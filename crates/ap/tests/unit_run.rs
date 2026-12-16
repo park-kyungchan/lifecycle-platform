@@ -10794,11 +10794,14 @@ fn r57_green_base_ci_records_known_base_failures_and_continues() {
 fn r57_green_base_reruns_only_the_named_tests() {
     // The base names a test of a library, a test of an integration binary, a unittest and one the
     // head does not fail; the head fails the first three.
-    let base = "     Running unittests src/lib.rs (target/debug/deps/widgets_core-77aa)\ntest core::one ... FAILED\n     Running tests/lists.rs (target/debug/deps/lists-12ef)\ntest lists::two ... FAILED\ntest lists::unrelated ... FAILED\nFAIL: test_page (tests.test_page.Page.test_page)\n";
+    // As Cargo writes it: each binary's `Running` header to standard error, its tests to standard
+    // output, so the base's two streams are told apart.
+    let base_out = "running 1 test\ntest core::one ... FAILED\n\nrunning 2 tests\ntest lists::two ... FAILED\ntest lists::unrelated ... FAILED\nFAIL: test_page (tests.test_page.Page.test_page)\n";
+    let base_err = "     Running unittests src/lib.rs (target/debug/deps/widgets_core-77aa)\n     Running tests/lists.rs (target/debug/deps/lists-12ef)\n";
     let head = "     Running unittests src/lib.rs (target/debug/deps/widgets_core-77aa)\ntest core::one ... FAILED\n     Running tests/lists.rs (target/debug/deps/lists-12ef)\ntest lists::two ... FAILED\nFAIL: test_page (tests.test_page.Page.test_page)\n";
     let then = [
         (1, head, ""),
-        (1, base, ""),
+        (1, base_out, base_err),
         (101, "test core::one ... FAILED\n", ""),
         (101, "test lists::two ... FAILED\n", ""),
         (1, "FAIL: test_page (tests.test_page.Page.test_page)\n", ""),

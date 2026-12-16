@@ -158,6 +158,9 @@ struct CheckEnd {
     passed: bool,
     platform: bool,
     output: Vec<u8>,
+    /// `output` with each Cargo `Running` header of standard error put back before the section of
+    /// standard output it began (see `paired`), so that a failed test meets its binary.
+    paired: Vec<u8>,
 }
 impl CheckEnd {
     /// The run's first, failed, check of R17.
@@ -166,6 +169,7 @@ impl CheckEnd {
             exit,
             passed: false,
             platform: false,
+            paired: Vec::new(),
             output,
         }
     }
@@ -176,6 +180,7 @@ impl CheckEnd {
             Ok(r) => {
                 let platform =
                     !r.success && (r.exit.is_none() || platform_end(r.exit, &stdout, &stderr));
+                let paired = paired(&stdout, &stderr);
                 let mut output = stdout;
                 output.extend(stderr);
                 if output.is_empty() {
@@ -185,6 +190,7 @@ impl CheckEnd {
                     exit: r.exit.map(Value::from).unwrap_or(Value::Null),
                     passed: r.success,
                     platform,
+                    paired,
                     output,
                 }
             }
@@ -192,6 +198,7 @@ impl CheckEnd {
                 exit: Value::Null,
                 passed: false,
                 platform: true,
+                paired: Vec::new(),
                 output: f.code.as_bytes().to_vec(),
             },
         }
@@ -349,6 +356,45 @@ fn bounded(names: &[&str], tail: &str) -> String {
         kept -= 1;
     }
 }
+/// A test binary's header line of Cargo's standard error (`Running ...`, `Doc-tests ...`).
+fn cargo_header(line: &str) -> bool {
+    let line = line.trim_start();
+    line.starts_with("Running ") || line.starts_with("Doc-tests ")
+}
+/// Whether a line of a test binary's standard output opens its section (`running 3 tests`).
+fn section_start(line: &str) -> bool {
+    let n = line.strip_prefix("running ");
+    n.and_then(|n| n.strip_suffix(" tests").or_else(|| n.strip_suffix(" test")))
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+/// The two streams of one `ap check` as one text in which a test meets its binary (R57): Cargo
+/// writes `Running ...` to standard error and the tests' lines to standard output, one section per
+/// binary in the order of those headers, so the n-th header goes before the n-th `running N tests`
+/// line, and the other lines of standard error follow. Without a header, the streams in a row.
+fn paired(stdout: &[u8], stderr: &[u8]) -> Vec<u8> {
+    let (out, err) = (
+        String::from_utf8_lossy(stdout),
+        String::from_utf8_lossy(stderr),
+    );
+    let (headers, rest): (Vec<&str>, Vec<&str>) = err.split('\n').partition(|l| cargo_header(l));
+    let mut headers = headers.into_iter();
+    let mut text = String::new();
+    for line in out.split('\n') {
+        if section_start(line.strip_suffix('\r').unwrap_or(line))
+            && let Some(h) = headers.next()
+        {
+            text.push_str(h);
+            text.push('\n');
+        }
+        text.push_str(line);
+        text.push('\n');
+    }
+    for line in rest {
+        text.push_str(line);
+        text.push('\n');
+    }
+    text.into_bytes()
+}
 /// The names of the failed tests of an output (R57), each as the key's hash reads a line: runs that
 /// begin with `/tmp/` and durations replaced by `X`, so that two runs of one test name it alike.
 fn test_names(output: &[u8]) -> std::collections::BTreeSet<String> {
@@ -409,6 +455,8 @@ fn named_tests(output: &[u8]) -> std::collections::BTreeMap<String, Option<Vec<S
         let line = line.strip_suffix('\r').unwrap_or(line);
         if let Some(b) = cargo_binary(line) {
             binary = Some(b);
+        } else if line.trim_start().starts_with("Doc-tests ") {
+            binary = None;
         } else if let Some(name) = failed_test(line) {
             let command = rerun_command(line, &binary);
             let entry = found.entry(normalized(name)).or_insert(None);
@@ -3459,7 +3507,7 @@ impl Run {
         if base_ci(s, &self.repo, base) != "green" {
             return Ok(false);
         }
-        let on_base = named_tests(&checked.output);
+        let on_base = named_tests(&checked.paired);
         if on_base.is_empty() {
             return Ok(false);
         }
