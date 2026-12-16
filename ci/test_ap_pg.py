@@ -2,7 +2,8 @@
 """Offline tests of scripts/ap-pg (the host's PostgreSQL with pgvector in the container ap-pg) and of its unit files
 deploy/ap-pg.service, deploy/ap-pg-dump.{service,timer}. No container starts and no host file is read: the script
 runs as a subprocess against a fake `docker` and a fake `systemctl` on PATH that note every argv and stdin, with
-AP_PG_DIR and RUNTIME_DIRECTORY in temporary directories."""
+AP_PG_DIR and RUNTIME_DIRECTORY in temporary directories; probe's socket answers from a mock server on a Unix socket in
+RUNTIME_DIRECTORY."""
 import base64
 import hashlib
 import hmac
@@ -11,11 +12,14 @@ import importlib.util
 import json
 import os
 import re
+import socket
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -30,24 +34,43 @@ loader.exec_module(appg)
 
 # The fake docker: notes {"argv", "stdin"} per call in $FAKE_LOG and answers as a running ap-pg would. FAKE_READY
 # (pg_isready's exit), FAKE_PSQL_RC, FAKE_PORT (docker port's lines, "\n"-joined), FAKE_VECTOR (the available version,
-# empty for none) and FAKE_RM_RC change its answers.
+# empty for none), FAKE_HBA_ERRORS and FAKE_HBA_TRUST (error and trust rows the readback adds) and FAKE_RM_RC change its
+# answers. Its psql and pg_dump admit only `exec --user postgres` (peer), and its readback of pg_hba_file_rules and
+# pg_ident_file_mappings reads $AP_PG_DIR/data/pg_hba.conf and pg_ident.conf.
 FAKE_DOCKER = r'''#!PYTHON
 import json, os, sys
 argv = sys.argv[1:]
 stdin = ""
-if argv[:2] == ["exec", "-i"]:
+env = os.environ.get
+opts = {}
+rest = argv[1:]
+while argv[:1] == ["exec"] and rest and rest[0].startswith("-"):
+    if rest[0] in ("--user", "-u"):
+        opts["user"], rest = rest[1], rest[2:]
+    else:
+        opts[rest[0]], rest = True, rest[1:]
+if "-i" in opts:
     stdin = sys.stdin.read()
 with open(os.environ["FAKE_LOG"], "a") as fh:
     fh.write(json.dumps({"prog": "docker", "argv": argv, "stdin": stdin}) + "\n")
-env = os.environ.get
+
+def rules(name):
+    path = os.path.join(env("AP_PG_DIR"), "data", name)
+    if not os.path.exists(path):
+        return []
+    with open(path) as fh:
+        return [l.split() for l in fh if l.strip() and not l.lstrip().startswith("#")]
+
 if argv[:1] == ["exec"]:
-    rest = argv[2:] if argv[1] == "-i" else argv[1:]
     name, cmd = rest[0], rest[1:]
     if name != env("FAKE_NAME", "ap-pg"):
         sys.stderr.write("Error: No such container: %s\n" % name)
         sys.exit(1)
     if cmd[0] == "pg_isready":
         sys.exit(int(env("FAKE_READY", "0")))
+    if cmd[0] in ("psql", "pg_dump") and opts.get("user") != "postgres":
+        sys.stderr.write('FATAL:  Peer authentication failed for user "postgres"\n')
+        sys.exit(2)
     if cmd[0] == "pg_dump":
         db = cmd[cmd.index("-d") + 1]
         sys.stdout.buffer.write(b"PGDMP fake archive of " + db.encode())
@@ -61,6 +84,14 @@ if argv[:1] == ["exec"]:
             print("1\t17.12 (Debian 17.12-1.pgdg120+1)\t%s" % env("FAKE_VECTOR", "1.0.0"))
         elif "FROM pg_database WHERE datallowconn" in stdin:
             print("corpus\npostgres")
+        elif "pg_hba_file_rules" in stdin:
+            hba, ident = rules("pg_hba.conf"), rules("pg_ident.conf")
+            errors, trust = int(env("FAKE_HBA_ERRORS", "0")), int(env("FAKE_HBA_TRUST", "0"))
+            trust += sum(1 for r in hba if "trust" in r)
+            maps = sum(1 for r in ident if len(r) == 3 and r[0] == "ont" and r[2] == "ont_engine")
+            print("%d\t%d\t%d\t0\t%d" % (errors, trust, len(hba) + errors + int(env("FAKE_HBA_TRUST", "0")), maps))
+        elif "pg_reload_conf" in stdin:
+            print("t")
         elif "FROM pg_extension" in stdin:
             if env("FAKE_VECTOR", "1.0.0"):
                 print(env("FAKE_VECTOR", "1.0.0"))
@@ -144,6 +175,73 @@ class Bed(unittest.TestCase):
         return json.loads((self.pg / "secrets.json").read_text())
 
 
+HBA = "local all postgres peer\nlocal all ont_engine peer map=ont\nhost all all all scram-sha-256\n"
+# What the image's initdb leaves: synthetic, with the trust lines roles replaces.
+INITDB_HBA = "# synthetic\nlocal all all trust\nhost all all 127.0.0.1/32 trust\nhost all all all scram-sha-256\n"
+
+
+class PgSocket:
+    """A mock server on a Unix socket: answers `auth` (0: AuthenticationOk, as peer does) to every startup, then
+    SELECT 1; notes each startup's parameters in `startups`."""
+
+    def __init__(self, path, auth=0):
+        self.path, self.auth, self.startups = str(path), auth, []
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.bind(self.path)
+        self.sock.listen(4)
+        self.sock.settimeout(30)
+        self.thread = threading.Thread(target=self.serve, daemon=True)
+        self.thread.start()
+
+    @staticmethod
+    def read(conn, n):
+        data = b""
+        while len(data) < n:
+            chunk = conn.recv(n - len(data))
+            if not chunk:
+                raise OSError("closed")
+            data += chunk
+        return data
+
+    @staticmethod
+    def send(conn, tag, body):
+        conn.sendall(tag + struct.pack("!i", len(body) + 4) + body)
+
+    def serve(self):
+        try:
+            conn = self.sock.accept()[0]
+        except OSError:
+            return
+        with conn:
+            try:
+                (length,) = struct.unpack("!i", self.read(conn, 4))
+                body = self.read(conn, length - 4)
+                words = body[4:].split(b"\0")
+                self.startups.append(dict(zip((w.decode() for w in words[0::2]), (w.decode() for w in words[1::2]))))
+                self.send(conn, b"R", struct.pack("!i", self.auth) + (b"SCRAM-SHA-256\0\0" if self.auth == 10 else b""))
+                if self.auth != 0:
+                    self.read(conn, 1)
+                    return
+                self.send(conn, b"S", b"server_version\x0017.12\x00")
+                self.send(conn, b"Z", b"I")
+                head = self.read(conn, 5)
+                query = self.read(conn, struct.unpack("!i", head[1:])[0] - 4)
+                if head[:1] == b"Q" and query == b"SELECT 1\0":
+                    self.send(conn, b"T", b"\x00\x01?column?\x00" + bytes(6) + struct.pack("!ihih", 23, 4, -1, 0))
+                    self.send(conn, b"D", struct.pack("!hi", 1, 1) + b"1")
+                    self.send(conn, b"C", b"SELECT 1\0")
+                else:
+                    self.send(conn, b"E", b"SERROR\0C42601\0Msyntax error\0\0")
+                self.send(conn, b"Z", b"I")
+                self.read(conn, 5)
+            except OSError:
+                pass
+
+    def close(self):
+        self.sock.close()
+        self.thread.join(30)
+
+
 class Prepare(Bed):
     def test_prepare_makes_the_directory_and_the_secrets_file_once(self):
         code, out, _ = self.ap_pg("prepare")
@@ -161,14 +259,19 @@ class Prepare(Bed):
         boot = (self.run_dir / "bootstrap-password").read_text()
         self.assertNotIn(boot, pw.values())
         self.assertEqual(stat.S_IMODE((self.run_dir / "bootstrap-password").stat().st_mode), 0o400)
+        # The socket directory the container's /var/run/postgresql is mounted from.
+        self.assertTrue((self.run_dir / "socket").is_dir())
+        self.assertEqual(stat.S_IMODE((self.run_dir / "socket").stat().st_mode), 0o700)
 
         os.chmod(self.pg, 0o755)
+        os.chmod(self.run_dir / "socket", 0o755)
         code, out, _ = self.ap_pg("prepare")
         self.assertEqual((code, out["secrets"]), (0, "kept"))
         self.assertEqual((path.read_bytes(), path.stat().st_ino, path.stat().st_mtime_ns), before)
         self.assertEqual(stat.S_IMODE(self.pg.stat().st_mode), 0o700)
         # A fresh throwaway bootstrap at each start, never a password of the secrets file.
         self.assertNotEqual((self.run_dir / "bootstrap-password").read_text(), boot)
+        self.assertEqual(stat.S_IMODE((self.run_dir / "socket").stat().st_mode), 0o700)
 
     def test_prepare_never_rewrites_an_invalid_secrets_file(self):
         self.pg.mkdir(parents=True)
@@ -184,7 +287,9 @@ class Roles(Bed):
         code, out, _ = self.ap_pg("roles")
         self.assertEqual((code, out["ok"], out["database"], out["vector"]), (0, True, "corpus", "1.0.0"))
         psql = [c for c in self.calls("docker") if "psql" in c["argv"]]
-        self.assertEqual([c["argv"][c["argv"].index("-d") + 1] for c in psql], ["postgres", "corpus"])
+        self.assertEqual([c["argv"][c["argv"].index("-d") + 1] for c in psql], ["postgres", "corpus", "postgres",
+                                                                                 "postgres"])
+        self.assertTrue(all(c["argv"][:5] == ["exec", "-i", "--user", "postgres", "ap-pg"] for c in psql))
         cluster, database = psql[0]["stdin"], psql[1]["stdin"]
         pw = self.passwords()
         for user in ("postgres", "corpus_writer", "corpus_reader"):
@@ -208,6 +313,61 @@ class Roles(Bed):
         # Idempotent: a second run answers the same.
         code, again, _ = self.ap_pg("roles")
         self.assertEqual((code, again), (0, out))
+
+    def test_roles_write_peer_hba_without_trust(self):
+        self.ap_pg("prepare")
+        data = self.pg / "data"
+        (data / "pg_hba.conf").write_text(INITDB_HBA)
+        code, out, _ = self.ap_pg("roles")
+        self.assertEqual((code, out["ok"]), (0, True), out)
+        self.assertEqual(out["roles"], ["corpus_reader", "corpus_writer", "ont_engine"])
+        # The whole of both files: local peer only, TCP scram-sha-256 only, no trust anywhere.
+        hba = (data / "pg_hba.conf").read_text()
+        self.assertEqual(hba, HBA)
+        self.assertNotIn("trust", hba)
+        self.assertEqual((data / "pg_ident.conf").read_text(), "ont root ont_engine\n")
+        for name in ("pg_hba.conf", "pg_ident.conf"):
+            self.assertEqual(stat.S_IMODE((data / name).stat().st_mode), 0o600, name)
+        # The replaced file is kept once, with its stamp; no new file is left behind.
+        before = sorted(n for n in os.listdir(data) if n.startswith("pg_hba.conf.before-"))
+        self.assertEqual(len(before), 1, before)
+        self.assertRegex(before[0], r"^pg_hba\.conf\.before-\d{8}T\d{6}Z$")
+        self.assertEqual((data / before[0]).read_text(), INITDB_HBA)
+        self.assertEqual(stat.S_IMODE((data / before[0]).stat().st_mode), 0o600)
+        self.assertEqual(sorted(os.listdir(data)), sorted(["pg_hba.conf", "pg_ident.conf", before[0]]))
+        self.assertEqual(out["hba"], {"rules": 3, "before": before[0]})
+        # The role, then the reload, then the readback.
+        psql = [c["stdin"] for c in self.calls("docker") if "psql" in c["argv"]]
+        cluster, database = psql[0], psql[1]
+        self.assertIn("CREATE ROLE ont_engine;", cluster)
+        self.assertIn("ALTER ROLE ont_engine WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS"
+                      " PASSWORD NULL;", cluster)
+        self.assertIn("GRANT CONNECT, CREATE ON DATABASE corpus TO ont_engine;", cluster)
+        self.assertIn("GRANT USAGE ON SCHEMA corpus TO ont_engine;", database)
+        self.assertNotIn("ont_engine", database.replace("TO ont_engine;", ""))
+        self.assertIn("SELECT pg_reload_conf()", psql[2])
+        self.assertIn("pg_hba_file_rules", psql[3])
+        self.assertIn("auth_method = 'trust'", psql[3])
+        # The readers' grants stay as they were.
+        self.assertIn("GRANT CONNECT ON DATABASE corpus TO corpus_reader;", cluster)
+        self.assertIn("GRANT CONNECT, TEMPORARY ON DATABASE corpus TO corpus_writer;", cluster)
+        # A second run keeps the first file it replaced and adds none.
+        code, again, _ = self.ap_pg("roles")
+        self.assertEqual((code, again), (0, out))
+        self.assertEqual(sorted(n for n in os.listdir(data) if n.startswith("pg_hba.conf.before-")), before)
+        # A readback with an error row or a trust row fails.
+        for env in ({"FAKE_HBA_ERRORS": "1"}, {"FAKE_HBA_TRUST": "1"}):
+            code, bad, _ = self.ap_pg("roles", **env)
+            self.assertEqual((code, bad["ok"], bad["error"]), (1, False, "hba_unreadable"), env)
+        # The script writes exactly these texts.
+        self.assertEqual(appg.HBA, HBA)
+        self.assertEqual(appg.IDENT, "ont root ont_engine\n")
+
+    def test_roles_write_no_backup_when_there_was_no_file(self):
+        self.ap_pg("prepare")
+        code, out, _ = self.ap_pg("roles")
+        self.assertEqual((code, out["hba"]), (0, {"rules": 3, "before": None}))
+        self.assertEqual((self.pg / "data" / "pg_hba.conf").read_text(), HBA)
 
     def test_roles_wait_for_the_server_and_fail_when_it_never_answers(self):
         self.ap_pg("prepare")
@@ -241,7 +401,8 @@ class Probe(Bed):
         self.assertEqual(code, 0)
         self.assertEqual(
             out,
-            {"ok": True, "version": "17.12", "vector": "1.0.0", "listen": ["127.0.0.1:5432"], "memory": None},
+            {"ok": True, "version": "17.12", "vector": "1.0.0", "listen": ["127.0.0.1:5432"], "memory": None,
+             "socket": False},
         )
         call = [c for c in self.calls("docker") if "psql" in c["argv"]][0]
         self.assertIn("SELECT 1", call["stdin"])
@@ -270,6 +431,7 @@ class Probe(Bed):
                     "shmem_bytes": 30070272,
                     "limit_bytes": 1610612736,
                 },
+                "socket": False,
             },
         )
 
@@ -302,14 +464,37 @@ class Probe(Bed):
         for port in ("0.0.0.0:5432", "127.0.0.1:5432\n[::]:5432", "100.64.0.1:5432"):
             code, out, _ = self.ap_pg("probe", FAKE_PORT=port)
             self.assertEqual((code, out["ok"]), (1, False), port)
-            self.assertEqual(sorted(out), ["listen", "memory", "ok", "vector", "version"])
+            self.assertEqual(sorted(out), ["listen", "memory", "ok", "socket", "vector", "version"])
 
     def test_probe_fails_without_vector_or_server(self):
         code, out, _ = self.ap_pg("probe", FAKE_VECTOR="")
         self.assertEqual((code, out["ok"], out["vector"]), (1, False, None))
         code, out, _ = self.ap_pg("probe", FAKE_NAME="other")
-        self.assertEqual(out, {"ok": False, "version": None, "vector": None, "listen": [], "memory": None})
+        self.assertEqual(out, {"ok": False, "version": None, "vector": None, "listen": [], "memory": None,
+                               "socket": False})
         self.assertEqual(code, 1)
+
+    def serve(self, auth=0):
+        sock_dir = self.run_dir / "socket"
+        sock_dir.mkdir(parents=True, exist_ok=True)
+        server = PgSocket(sock_dir / ".s.PGSQL.5432", auth)
+        self.addCleanup(server.close)
+        return server
+
+    def test_probe_answers_socket_when_select_1_answers_as_ont_engine(self):
+        server = self.serve()
+        code, out, _ = self.ap_pg("probe")
+        self.assertEqual((code, out["ok"], out["socket"]), (0, True, True), out)
+        server.close()
+        self.assertEqual(len(server.startups), 1)
+        self.assertEqual((server.startups[0]["user"], server.startups[0]["database"]), ("ont_engine", "corpus"))
+
+    def test_probe_socket_is_false_when_the_socket_asks_a_password(self):
+        server = self.serve(auth=10)
+        code, out, _ = self.ap_pg("probe")
+        self.assertEqual((code, out["ok"], out["socket"]), (0, True, False), out)
+        server.close()
+        self.assertEqual(server.startups[0]["user"], "ont_engine")
 
 
 class Dump(Bed):
@@ -332,7 +517,7 @@ class Dump(Bed):
             self.assertEqual(tar.getnames(), ["corpus.dump", "postgres.dump"])
             self.assertEqual(tar.extractfile("corpus.dump").read(), b"PGDMP fake archive of corpus")
         dumped = [c["argv"] for c in self.calls("docker") if "pg_dump" in c["argv"]]
-        self.assertEqual(dumped, [["exec", "ap-pg", "pg_dump", "-Fc", "-U", "postgres", "-d", db]
+        self.assertEqual(dumped, [["exec", "--user", "postgres", "ap-pg", "pg_dump", "-Fc", "-U", "postgres", "-d", db]
                                   for db in ("corpus", "postgres")])
 
     def test_a_failed_dump_leaves_no_file(self):
@@ -443,7 +628,8 @@ class UnitFiles(unittest.TestCase):
         self.assertFalse(any(a in ("--network", "--net", "-P", "--publish-all") for a in argv))
         for pair in (("--memory", "1536m"), ("--memory-swap", "1536m"), ("--oom-score-adj", "-500"),
                      ("--cpus", "1"), ("-c", "shared_buffers=384MB"), ("-c", "maintenance_work_mem=256MB"),
-                     ("--volume", "/var/lib/agent-platform/pg/data:/var/lib/postgresql/data")):
+                     ("--volume", "/var/lib/agent-platform/pg/data:/var/lib/postgresql/data"),
+                     ("--volume", "/run/ap-pg/socket:/var/run/postgresql")):
             self.assertIn(pair, list(zip(argv, argv[1:])))
         self.assertIn("POSTGRES_PASSWORD_FILE=/run/secrets/ap-pg-bootstrap", argv)
         self.assertFalse(any(a.startswith("POSTGRES_PASSWORD=") for a in argv))
@@ -454,6 +640,9 @@ class UnitFiles(unittest.TestCase):
         self.assertIn("RuntimeDirectory=ap-pg", lines)
         self.assertIn("WantedBy=multi-user.target", lines)
         self.assertNotIn("Environment=ONT_ROLE=", "\n".join(lines))
+        # The socket directory lies under the runtime directory, which only root can enter.
+        self.assertIn("RuntimeDirectoryMode=0700", lines)
+        self.assertNotIn("trust", "\n".join(lines))
 
     def test_the_dump_timer_and_service(self):
         svc, tmr = self.lines("ap-pg-dump.service"), self.lines("ap-pg-dump.timer")
