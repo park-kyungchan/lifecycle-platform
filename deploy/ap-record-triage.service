@@ -1,0 +1,31 @@
+[Unit]
+Description=ap watch --triage-records: matches the hits of the record scan with the host's credential values, counts only
+Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/specs/ap/watch.md
+
+[Service]
+Type=oneshot
+# Runs as root, outside any agent session; started by delivery, never by a session (R54).
+ExecStart=/usr/local/bin/ap watch --triage-records
+Nice=10
+# The records it reads again are bounded by the scan's own entries; the store's calls are bound to 30 seconds.
+TimeoutStartSec=900
+Environment=TZ=UTC
+Environment=HOME=/root
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=ONT_ROLE=watch
+NoNewPrivileges=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+ProtectSystem=full
+PrivateTmp=yes
+
+[Install]
+# `ap deliver`'s `enable --now` runs it once at its first install.
+WantedBy=multi-user.target
