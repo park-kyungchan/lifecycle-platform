@@ -1,7 +1,7 @@
 {
  "format": "ontology-schema/v1",
  "domain": "work",
- "version": 47,
+ "version": 48,
  "namespace": {
   "instance": "vps://palantirkc",
   "account": "root"
@@ -16903,6 +16903,7 @@
     "merge_unit",
     "note_unit_wait",
     "open_finding",
+    "ready_unit",
     "record_check_run",
     "record_head",
     "record_host_readings",

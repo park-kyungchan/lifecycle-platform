@@ -304,6 +304,15 @@ impl F {
                     &json!({"function": name, "domain": "work", "answer": answer, "elapsed_ms": 1}),
                 )
             }
+            "search" => {
+                // The live bars of the routing map (`specs/ap/routing.md` R6): none.
+                assert_eq!(input["object_type"], "finding", "{input}");
+                reply(
+                    true,
+                    &json!({"status": "ok", "result": {"basis": {"qualified": true},
+                    "objects": [], "continuation": null}}),
+                )
+            }
             "render" => reply(
                 true,
                 &json!({"status": "ok", "markdown": "| Key |\n| --- |\n", "rows": 0, "truncated": false}),
@@ -1067,4 +1076,284 @@ fn wave_plan_flags_empty_acceptance_needs_writer_and_write_flag_skips_page_look(
         f.bodies("start_unit_review").is_empty(),
         "repo unit must not run a page look"
     );
+}
+
+/// A block of a compiled plan (R9): no free-text `use`, a typed `use_check` of the kind `owed`.
+fn compiled_block(key: &str, deps: &[&str]) -> Value {
+    let mut b = unit_block(key, deps, true);
+    b.as_object_mut().unwrap().remove("use");
+    b["use_check"] = json!({"kind": "owed", "event": format!("{key}_used")});
+    b
+}
+impl F {
+    /// The plan `doc` written as `name`, its digest stored as the wave's `plan_digest`: the wave compiled.
+    fn compiled(&mut self, name: &str, doc: &Value) -> String {
+        let path = self.write_plan(name, doc);
+        let digest = sha(&std::fs::read(&path).unwrap());
+        self.modify("wave", "w8b", json!({"plan_digest": digest}));
+        path
+    }
+}
+
+// spec: specs/ap/wave.md#R9
+#[test]
+fn wave_plan_refuses_a_compiled_plan_that_is_not_strict() {
+    let cases: Vec<(&str, Value, &str, Value)> = vec![
+        (
+            "open",
+            json!({"open": ["Which widget first?"], "units": [compiled_block("u1", &[])]}),
+            "open",
+            json!(["Which widget first?"]),
+        ),
+        (
+            "block open",
+            json!({"units": [{"open": "Who uses it?"}]}),
+            "units.0.open",
+            json!("Who uses it?"),
+        ),
+        (
+            "objective",
+            json!({"units": [{"objective": " "}]}),
+            "units.0.objective",
+            Value::Null,
+        ),
+        (
+            "no acceptance",
+            json!({"units": [{"acceptance": null}]}),
+            "units.0.acceptance",
+            Value::Null,
+        ),
+        (
+            "empty acceptance",
+            json!({"units": [{"acceptance": []}]}),
+            "units.0.acceptance",
+            Value::Null,
+        ),
+        (
+            "acceptance kind",
+            json!({"units": [{"acceptance": [{"check": "true", "kind": "manual"}]}]}),
+            "units.0.acceptance",
+            Value::Null,
+        ),
+        (
+            "free text use",
+            json!({"units": [{"use": "Run it."}]}),
+            "units.0.use",
+            json!("free_text"),
+        ),
+        (
+            "no use_check",
+            json!({"units": [{"use_check": null}]}),
+            "units.0.use_check",
+            json!("missing"),
+        ),
+        (
+            "text use_check",
+            json!({"units": [{"use_check": "Run u1 after deploy."}]}),
+            "units.0.use_check",
+            json!("not_typed"),
+        ),
+        (
+            "unknown kind",
+            json!({"units": [{"use_check": {"kind": "manual"}}]}),
+            "units.0.use_check",
+            json!("kind"),
+        ),
+        (
+            "owed without event",
+            json!({"units": [{"use_check": {"kind": "owed", "event": ""}}]}),
+            "units.0.use_check",
+            json!("event"),
+        ),
+        (
+            "owed too long",
+            json!({"units": [{"use_check": {"kind": "owed", "event": "e".repeat(201)}}]}),
+            "units.0.use_check",
+            json!("event"),
+        ),
+        (
+            "owed other member",
+            json!({"units": [{"use_check": {"kind": "owed", "event": "e", "argv": ["/bin/true"]}}]}),
+            "units.0.use_check",
+            json!("unknown_member_argv"),
+        ),
+    ];
+    for (name, change, field, detail) in cases {
+        let mut f = F::new();
+        let mut doc = json!({"units": [compiled_block("u1", &[])]});
+        // A change of `units` changes the first block's members; any other member is the plan's.
+        for (k, v) in change.as_object().unwrap() {
+            if k == "units" && v[0].get("unit").is_none() {
+                for (m, x) in v[0].as_object().unwrap() {
+                    doc["units"][0][m] = x.clone();
+                }
+            } else {
+                doc[k] = v.clone();
+            }
+        }
+        let path = f.compiled("plan.json", &doc);
+        let err = plan(&mut f, &plan_args("w8b", &path)).unwrap_err();
+        assert_eq!(
+            (err.code, err.field.as_str(), err.detail.clone()),
+            ("plan_not_compiled", field, detail),
+            "{name}"
+        );
+        assert!(f.actions().is_empty(), "{name}: {:?}", f.actions());
+        assert!(!f.t.join("units/waves/w8b.json").exists(), "{name}");
+    }
+    // A plan not of the stored digest.
+    let mut f = F::new();
+    let path = f.compiled("plan.json", &json!({"units": [compiled_block("u1", &[])]}));
+    let other = f.write_plan("other.json", &json!({"units": [compiled_block("u2", &[])]}));
+    let err = plan(&mut f, &plan_args("w8b", &other)).unwrap_err();
+    assert_eq!(
+        (err.code, err.field.as_str()),
+        ("plan_digest_mismatch", "plan_file")
+    );
+    assert!(f.actions().is_empty());
+    // The stored digest's plan passes; a store and a command check are typed as well.
+    let mut doc = json!({"units": [compiled_block("u1", &[]), compiled_block("u2", &["u1"]),
+        compiled_block("u3", &["u1"])]});
+    doc["units"][1]["use_check"] = json!({"kind": "command", "argv": ["/usr/bin/true"]});
+    doc["units"][2]["use_check"] =
+        json!({"kind": "store", "fn": "sql_wave_brief", "pointer": "", "equals": true});
+    let path = f.compiled("plan.json", &doc);
+    let (s, code) = plan(&mut f, &plan_args("w8b", &path)).unwrap();
+    assert_eq!(code, 0, "{s}");
+    assert_eq!(s["added"], json!(["u1", "u2", "u3"]));
+    assert_eq!(s["errors"], json!([]));
+}
+
+// spec: specs/ap/wave.md#R9
+// spec: specs/ap/wave.md#R5
+// spec: specs/ap/wave.md#R11
+#[test]
+fn wave_plan_admits_an_owed_use_check_and_keeps_the_compiled_plan() {
+    let mut f = F::new();
+    let doc =
+        json!({"wave": "w8b", "units": [compiled_block("u1", &[]), compiled_block("u2", &["u1"])]});
+    let path = f.compiled("plan-w8b.json", &doc);
+    // A dry run keeps no copy.
+    let mut dry = plan_args("w8b", &path);
+    dry.dry_run = true;
+    let (sd, cd) = plan(&mut f, &dry).unwrap();
+    assert_eq!(cd, 0, "{sd}");
+    assert!(!f.t.join("units/waves/w8b.json").exists());
+    let (s, code) = plan(&mut f, &plan_args("w8b", &path)).unwrap();
+    assert_eq!(code, 0, "{s}");
+    assert_eq!(s["added"], json!(["u1", "u2"]));
+    assert_eq!(s["readied"], json!(["u1"]));
+    assert_eq!(s["errors"], json!([]));
+    assert_eq!(
+        f.get("unit", "u2")["use"],
+        r#"use_check: {"event":"u2_used","kind":"owed"}"#
+    );
+    // The copy `ap work` reads: the plan's bytes, mode 0600, its directory 0700.
+    let kept = f.t.join("units/waves/w8b.json");
+    assert_eq!(std::fs::read(&kept).unwrap(), std::fs::read(&path).unwrap());
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&kept), 0o600);
+    assert_eq!(mode(&f.t.join("units/waves")), 0o700);
+    assert!(!f.t.join("units/waves/w8b.json.new").exists());
+}
+
+// spec: specs/ap/wave.md#R7
+// spec: specs/ap/wave.md#R9
+#[test]
+fn wave_plan_of_a_compiled_wave_never_falls_back_to_the_writer() {
+    let mut f = F::new();
+    let mut block = compiled_block("u1", &[]);
+    block["acceptance"] = json!([]);
+    let path = f.compiled("plan.json", &json!({"units": [block]}));
+    let mut with_write = plan_args("w8b", &path);
+    with_write.write = true;
+    let err = plan(&mut f, &with_write).unwrap_err();
+    assert_eq!(err.code, "plan_not_compiled");
+    assert!(f.actions().is_empty());
+    assert!(f.writer_answers.is_empty());
+}
+
+// spec: specs/ap/wave.md#R10
+#[test]
+fn wave_plan_fills_the_omitted_tiers_from_the_routing_map() {
+    let mut doc = json!({"units": [compiled_block("u1", &[]), compiled_block("u2", &["u1"])]});
+    for k in ["implementer", "verifier"] {
+        doc["units"][0].as_object_mut().unwrap().remove(k);
+    }
+    // u2 names its implementer, the map fills only its verifier.
+    doc["units"][1].as_object_mut().unwrap().remove("verifier");
+    // Without the member `routing` an omitted tier is refused.
+    let mut f = F::new();
+    let path = f.compiled("plan.json", &doc);
+    let err = plan(&mut f, &plan_args("w8b", &path)).unwrap_err();
+    assert_eq!(
+        (err.code, err.field.as_str(), err.detail.clone()),
+        (
+            "plan_not_compiled",
+            "units.0.implementer",
+            json!("no_routing")
+        )
+    );
+    assert!(f.actions().is_empty());
+    // With it: the row of the kind, else `default`, at effort `high`.
+    let mut f = F::new();
+    let policy_path = f.t.join("policy.json");
+    let mut policy: Value = serde_json::from_slice(&std::fs::read(&policy_path).unwrap()).unwrap();
+    policy["routing"] = json!({"order": [["claude", "sonnet"], ["claude", "opus"]],
+        "large_lines": 400,
+        "map": {
+            "default": {"small": {"implementer": ["claude", "sonnet"], "verifier": ["claude", "opus"]},
+                "large": {"implementer": ["claude", "opus"], "verifier": ["claude", "opus"]}}},
+        "bar": {"rate": 0.4, "window_days": 7, "min_merged": 3}});
+    std::fs::write(&policy_path, policy.to_string()).unwrap();
+    let path = f.compiled("plan.json", &doc);
+    let (s, code) = plan(&mut f, &plan_args("w8b", &path)).unwrap();
+    assert_eq!(code, 0, "{s}");
+    assert_eq!(s["added"], json!(["u1", "u2"]));
+    assert_eq!(s["errors"], json!([]));
+    let u1 = f.get("unit", "u1");
+    assert_eq!(
+        (u1["implementer"].clone(), u1["verifier"].clone()),
+        (
+            json!({"runtime": "claude", "model": "sonnet", "effort": "high"}),
+            json!({"runtime": "claude", "model": "opus", "effort": "high"})
+        )
+    );
+    let u2 = f.get("unit", "u2");
+    assert_eq!(
+        u2["implementer"],
+        json!({"runtime": "claude", "model": "opus", "effort": "high"})
+    );
+    assert_eq!(
+        u2["verifier"],
+        json!({"runtime": "claude", "model": "opus", "effort": "high"})
+    );
+}
+
+// spec: specs/ap/wave.md#R12
+// spec: specs/ap/wave.md#R6
+#[test]
+fn wave_plan_readies_no_draft_of_a_blocked_wave() {
+    let mut f = F::new();
+    f.modify("wave", "w8b", json!({"state": "blocked"}));
+    let path = f.write_plan(
+        "plan.json",
+        &json!({"units": [unit_block("u1", &[], true)]}),
+    );
+    let (s, code) = plan(&mut f, &plan_args("w8b", &path)).unwrap();
+    assert_eq!(code, 0, "{s}");
+    assert_eq!(s["added"], json!(["u1"]));
+    assert_eq!(s["readied"], json!([]));
+    assert_eq!(s["wave_blocked"], json!(["u1"]));
+    assert_eq!(f.get("unit", "u1")["state"], "draft");
+    assert!(f.bodies("ready_unit").is_empty());
+    // The wave running again: the next run readies it.
+    f.modify("wave", "w8b", json!({"state": "running"}));
+    let (s, code) = plan(&mut f, &plan_args("w8b", &path)).unwrap();
+    assert_eq!(code, 0, "{s}");
+    assert_eq!(s["readied"], json!(["u1"]));
+    assert_eq!(s["wave_blocked"], json!([]));
+    // A wave without a plan_digest keeps no copy and reads a free-text `use` as before.
+    assert!(!f.t.join("units/waves").exists());
+    assert_eq!(f.get("unit", "u1")["use"], "Run u1 after deploy.");
 }

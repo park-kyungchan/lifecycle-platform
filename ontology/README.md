@@ -3302,6 +3302,35 @@ answer no row. The last line of standard output of
 the rehearsal is `v47 ont-sql rehearsal: ok`.
 
 
+## Version 48: the dispatcher readies the drafts of a compiled wave
+Version 47 remains pinned at
+`1c236ca39b862e44b120c61f8f8cdb7a619318ad:ontology/work.schema.json`,
+sha256 `6553f2634d156d598dfe078edc20bacf88e490359dda2f69e3ceca92da273f7b`.
+Version 48 only widens one grant. Why: a compiled wave (one whose plan the Lead verified and whose digest the wave
+stores) advances without a standing Lead session: each pass of `ap work` readies the drafts of such a wave whose
+dependencies are merged (`specs/ap/work.md` R30). Every value type, object type, link type, action type, view, source,
+function and grant not named below reads as on version 47 in canonical JSON; `version` is `48`.
+
+1. **Grants**: the grant of role `dispatch` gains the single action `ready_unit` (`specs/ap/roles.md` R2). It gains
+   neither `add_unit` nor `approve_unit`: what a wave holds and what merges past a guard stay the Lead's. No stage, no
+   event rule and no principal of the PC gains `add_unit`, `ready_unit` or `approve_unit`.
+
+### What the store does not check
+- That a `ready_unit` applied as `dispatch` is one of a compiled wave, or that the wave's plan digest was verified:
+  `ap work` checks both before it applies (`specs/ap/work.md` R30); the criteria of `ready_unit` are those of version
+  47 whoever applies it.
+
+### The migration and the rehearsal
+`ont schema plan` from version 47 is non-breaking and names `/grants` only, at 0 heads. `ontology/migrate` knows
+version 48 (`HIGHEST = 48`, `48: empty_step`): there is no row to carry; `47 48` prints
+`{"carried": 0, "already": 0, "without_role": 0}` and `48 49` exits 2 (`unknown_pair`). `ontology/rehearsal.sh`
+installs `work@48`. The schema of version 47 is this file without the grant above; the rehearsal holds its bytes to
+the sha256 pinned above, section 23 installs it, and the schema of version 46 is read from it. Its section 24, in the
+scratch store of section 23 at version 47: the plan of version 48 is not breaking and names `/grants` only; after the
+install and the migration, a draft of the intent is readied by `ready_unit` applied as `dispatch`, and (run as root)
+`add_unit` and `approve_unit` applied as `dispatch` are refused `not_granted`. The last line of standard output of the
+rehearsal is `v48 ont-sql rehearsal: ok`.
+
 ## Domain corpus
 `ontology/corpus.schema.json` declares the separate `corpus` domain (version 1, in the `work` schema's namespace) for
 public corpus custody and operational decisions (`publication` indexed from `palantir/index/items.jsonl` and
