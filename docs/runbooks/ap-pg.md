@@ -9,10 +9,10 @@ one tool of the service; each verb prints one JSON line on stdout and exits 0 do
 
 | Verb | What it does |
 | --- | --- |
-| `prepare` | (`ExecStartPre`) makes `AP_PG_DIR` (default `/var/lib/agent-platform/pg`, mode 0700) with `data/`, `dumps/` and `secrets.json` (0600, root): generated passwords of `postgres`, `corpus_writer` and `corpus_reader`, written once and never rewritten (an invalid file fails the verb and stays as it is). Writes a fresh throwaway bootstrap password to `/run/ap-pg/bootstrap-password` (systemd's `RuntimeDirectory`, 0700) for the image's first `initdb`. |
-| `roles` | (`ExecStartPost`) waits until the server answers on TCP inside the container (`AP_PG_WAIT`, default 480 seconds), then over `docker exec -i ap-pg psql` with SQL on stdin: creates or updates the login roles `corpus_writer` and `corpus_reader` and sets the `postgres` password, all from `secrets.json` as SCRAM-SHA-256 verifiers computed by the script (no password reaches the server, its log or the journal); creates the database `corpus` when absent; in it, `CREATE EXTENSION IF NOT EXISTS vector`, `corpus_writer` usage and create on `public` and DML on its tables, `corpus_reader` `SELECT` on `public`'s tables now and, by default privileges of `postgres` and `corpus_writer`, later. Removes the bootstrap file. Idempotent. |
-| `probe` | `{"ok","version","vector","listen","memory"}`: `ok` only when `SELECT 1` answers, extension `vector` is available and `docker port ap-pg 5432/tcp` is `127.0.0.1:5432` alone; `memory` holds `{"current_bytes","anon_bytes","file_bytes","shmem_bytes","limit_bytes"}` read from the container's cgroup v2 `memory.current`, `memory.stat` (`anon`/`file`/`shmem`) and `memory.max` (`"max"` as `null`) under `AP_PG_CGROUP_ROOT` (default `/sys/fs/cgroup`, checking `system.slice/docker-<id>.scope` then `docker/<id>`), or `null` when the container id or cgroup directory is absent. The deliver health gate of lifecycle-platform runs it beside its other probes (`crates/ap/src/deliver_apollo.rs`). |
-| `dump` | one `pg_dump -Fc` per database (every connectable non-template database: `corpus`, `postgres`) as members `<database>.dump` of one tar file `dumps/ap-pg-<UTC stamp>.dump` (0600); keeps the newest 3. |
+| `prepare` | (`ExecStartPre`) makes `AP_PG_DIR` (default `/var/lib/agent-platform/pg`, mode 0700) with `data/`, `dumps/` and `secrets.json` (0600, root): generated passwords of `postgres`, `corpus_writer` and `corpus_reader`, written once and never rewritten (an invalid file fails the verb and stays as it is). Writes a fresh throwaway bootstrap password to `/run/ap-pg/bootstrap-password` (systemd's `RuntimeDirectory`, 0700) for the image's first `initdb`, and makes `/run/ap-pg/socket` (0700, owner postgres), mounted as the container's `/var/run/postgresql`. |
+| `roles` | (`ExecStartPost`) waits until the server answers on TCP inside the container (`AP_PG_WAIT`, default 480 seconds), then over `docker exec -i --user postgres ap-pg psql` (peer) with SQL on stdin: creates or updates the login roles `corpus_writer` and `corpus_reader` and sets the `postgres` password, all from `secrets.json` as SCRAM-SHA-256 verifiers computed by the script (no password reaches the server, its log or the journal); creates the database `corpus` when absent; in it, `CREATE EXTENSION IF NOT EXISTS vector`, `corpus_writer` usage and create on `public` and DML on its tables, `corpus_reader` `SELECT` on `public`'s tables now and, by default privileges of `postgres` and `corpus_writer`, later; creates or updates `ont_engine` (section "The engine's socket"). Then writes `pg_hba.conf` and `pg_ident.conf` in the data directory (keeping the first `pg_hba.conf` it replaces as `pg_hba.conf.before-<UTC stamp>`), runs `SELECT pg_reload_conf()` and reads back `pg_hba_file_rules` and `pg_ident_file_mappings`: an error row, a `trust` row, other than 3 rules or other than the one mapping fails the verb with `hba_unreadable`. Removes the bootstrap file. Idempotent. |
+| `probe` | `{"ok","version","vector","listen","memory","socket"}`: `ok` only when `SELECT 1` answers, extension `vector` is available and `docker port ap-pg 5432/tcp` is `127.0.0.1:5432` alone; `memory` holds `{"current_bytes","anon_bytes","file_bytes","shmem_bytes","limit_bytes"}` read from the container's cgroup v2 `memory.current`, `memory.stat` (`anon`/`file`/`shmem`) and `memory.max` (`"max"` as `null`) under `AP_PG_CGROUP_ROOT` (default `/sys/fs/cgroup`, checking `system.slice/docker-<id>.scope` then `docker/<id>`), or `null` when the container id or cgroup directory is absent; `socket` is true when `SELECT 1` answers as `ont_engine` in the database `corpus` through `/run/ap-pg/socket/.s.PGSQL.5432` without a password, and does not enter `ok`. The deliver health gate of lifecycle-platform runs it beside its other probes (`crates/ap/src/deliver_apollo.rs`). |
+| `dump` | as the container's `postgres` (`docker exec --user postgres`, peer), one `pg_dump -Fc` per database (every connectable non-template database: `corpus`, `postgres`) as members `<database>.dump` of one tar file `dumps/ap-pg-<UTC stamp>.dump` (0600); keeps the newest 3. |
 | `undo [--remove-data --confirm]` | `systemctl disable --now ap-pg-dump.timer`, `stop ap-pg-dump.service`, `disable --now ap-pg.service` (named by `AP_PG_CONTAINER`), reads back that none is active or enabled, `docker rm --force ap-pg`; keeps `AP_PG_DIR` unless both flags are given. |
 
 `AP_PG_CONTAINER` (default `ap-pg`), `AP_PG_DIR` and `AP_PG_CGROUP_ROOT` (default `/sys/fs/cgroup`) name another container, directory and cgroup root, for tests and scratch runs.
@@ -22,12 +22,66 @@ one tool of the service; each verb prints one JSON line on stdout and exits 0 do
 `/var/lib/agent-platform/pg/secrets.json` is the only file that holds the passwords. They are never in Git, argv,
 stdout, stderr, the journal, a record or a page: `roles` sends verifiers on psql's stdin, and the container's only
 password input is the bootstrap file, whose value is a throwaway the first `initdb` gives `postgres` until `roles`
-replaces it. Release imports run as the container's `postgres` over `docker exec` (local socket, no password); the two
-login roles are for later TCP clients on `127.0.0.1:5432`, which read their password from the file as root:
+replaces it. Release imports run as the container's `postgres` over `docker exec --user postgres` (local socket, peer,
+no password); the engine logs in as `ont_engine` on the host's socket without one; the two login roles are for TCP
+clients on `127.0.0.1:5432`, which read their password from the file as root:
 
 ```sh
 python3 -c 'import json; print(json.load(open("/var/lib/agent-platform/pg/secrets.json"))["corpus_reader"])'   # never into a record or a page
 ```
+
+## The engine's socket
+
+The server's Unix socket is `/run/ap-pg/socket/.s.PGSQL.5432` on the host (`--volume /run/ap-pg/socket:/var/run/postgresql`;
+`/run/ap-pg` is 0700 root, so only root reaches it). `roles` writes `/var/lib/agent-platform/pg/data/pg_hba.conf`
+(0600, owner postgres) as exactly
+
+```
+local all postgres peer
+local all ont_engine peer map=ont
+host all all all scram-sha-256
+```
+
+and `pg_ident.conf` (0600, owner postgres) as
+
+```
+ont root ont_engine
+```
+
+each by a new file renamed over the old one. Over the socket, `postgres` is admitted as the container's OS user
+`postgres` and `ont_engine` as the OS user `root` through the map `ont` (the host's root, the engine, connecting on the
+mounted socket; inside the container, `docker exec` as root); every other local login is refused. TCP, published on
+`127.0.0.1:5432` alone, asks SCRAM-SHA-256 of every role. No line admits without a password check. A `docker exec` of
+`psql`, `pg_dump` or `pg_restore` as `postgres` therefore needs `--user postgres`.
+
+`ont_engine` has `LOGIN`, no password, `NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`, `CONNECT` and
+`CREATE` on the database `corpus` (its schema per domain), and `USAGE` and `SELECT` on the schema `corpus`'s tables when
+that schema exists. The engine's tool connects with the socket directory as host:
+
+```sh
+ont-pg-corpus bench-reads --sqlite-dir <dir> --host /run/ap-pg/socket --user ont_engine   # no --secrets-json for its own login
+```
+
+Read back:
+
+```sh
+docker exec --user postgres ap-pg psql -U postgres -At -c "SELECT line_number, type, user_name, auth_method, options, error FROM pg_hba_file_rules"
+docker exec --user postgres ap-pg psql -U postgres -At -c "SELECT count(*) FROM pg_hba_file_rules WHERE auth_method = 'trust'"   # 0
+python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-pg probe   # "socket":true
+```
+
+Undo of the socket's login, with the server running: put back the file `roles` kept, then reload. It holds until the
+next start of `ap-pg.service`, whose `roles` writes the three lines again; to keep it, revert this change's
+`scripts/ap-pg` first. (The kept file is the image's own, whose local lines admit without a password check.)
+
+```sh
+B=$(ls /var/lib/agent-platform/pg/data/pg_hba.conf.before-* | LC_ALL=C sort | head -n 1)
+cp -p -- "$B" /var/lib/agent-platform/pg/data/pg_hba.conf
+docker exec --user postgres ap-pg psql -U postgres -c 'SELECT pg_reload_conf()'
+docker exec --user postgres ap-pg psql -U postgres -c 'DROP ROLE ont_engine'   # optional; after its objects are gone
+```
+
+`pg_ident.conf`'s map `ont` stays and admits nobody once no `pg_hba.conf` line names it.
 
 ## Install and read back
 
@@ -36,7 +90,7 @@ python3 -c 'import json; print(json.load(open("/var/lib/agent-platform/pg/secret
 
 ```sh
 systemctl is-active ap-pg.service                                   # active
-python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-pg probe   # {"ok":true,...,"listen":["127.0.0.1:5432"]}
+python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-pg probe   # {"ok":true,...,"listen":["127.0.0.1:5432"],...,"socket":true}
 ss -ltn | grep ':5432 '                                             # 127.0.0.1:5432 alone
 systemctl is-enabled ap-pg-dump.timer                               # enabled
 stat -c '%a %U %n' /var/lib/agent-platform/pg /var/lib/agent-platform/pg/secrets.json   # 700 root, 600 root
@@ -46,7 +100,8 @@ The first start pulls the image by digest when the host does not hold it (`Timeo
 
 ## The first use: the served corpus release
 
-With lifecycle-corpus's own tool, as the container's `postgres` into the database `corpus`:
+With lifecycle-corpus's own tool, as the container's `postgres` into the database `corpus` (its `docker exec` must run
+as the container's OS user `postgres`, which peer admits; as root it is refused):
 
 ```sh
 /usr/bin/time -v python3 tools/release_pg.py --container ap-pg import <served release>      # seconds, max RSS of the client
@@ -63,7 +118,7 @@ Record the seconds, the container's peak memory and the data directory's size wi
 ```sh
 F=$(ls /var/lib/agent-platform/pg/dumps/ap-pg-*.dump | LC_ALL=C sort | tail -n 1)
 W=$(mktemp -d) && tar -xf "$F" -C "$W" && ls "$W"                  # corpus.dump postgres.dump
-docker exec -i ap-pg pg_restore -U postgres -d corpus --clean --if-exists < "$W/corpus.dump"
+docker exec -i --user postgres ap-pg pg_restore -U postgres -d corpus --clean --if-exists < "$W/corpus.dump"
 python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-pg roles   # grants and default privileges again
 rm -rf -- "$W"
 ```

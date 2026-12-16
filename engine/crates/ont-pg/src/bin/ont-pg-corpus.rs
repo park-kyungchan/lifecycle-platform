@@ -6,9 +6,12 @@
 //! derived indexes and statistics, and print one JSON summary with the
 //! median times of each side. `ont-pg-corpus bench-reads` (R32) only reads:
 //! it times the per-key head loop against `heads_by_keys` over every head
-//! of the domain on both stores and compares the four answers. Passwords
-//! come only from `--secrets-json` and appear in no argument, output or
-//! error.
+//! of the domain on both stores and compares the four answers. Both
+//! connect as `--user` (`postgres` by default) on `--host`, a host name or
+//! a socket directory (R35); over a socket directory a role other than
+//! `postgres` needs no password (peer), and `--secrets-json` is then read
+//! by the reader check only. Passwords come only from `--secrets-json` and
+//! appear in no argument, output or error.
 use ont_core::schema::{FunctionKind, PropertyType, ScalarType, Schema};
 use ont_pg::ddl::{derived_names, pg_ident, quoted};
 use ont_pg::store::{DEFAULT_READER_ROLE, DOMAIN};
@@ -24,8 +27,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
-const USAGE: &str = "usage: ont-pg-corpus sync-and-bench --sqlite-dir <dir> --secrets-json <path> [--domain corpus] [--schema <domain>] [--host 127.0.0.1] [--port 5432] [--database corpus] [--runs 5]
-       ont-pg-corpus bench-reads --sqlite-dir <dir> --secrets-json <path> [--domain corpus] [--schema <domain>] [--host 127.0.0.1] [--port 5432] [--database corpus] [--runs 5]";
+const USAGE: &str = "usage: ont-pg-corpus sync-and-bench --sqlite-dir <dir> [--secrets-json <path>] [--user postgres] [--domain corpus] [--schema <domain>] [--host 127.0.0.1] [--port 5432] [--database corpus] [--runs 5]
+       ont-pg-corpus bench-reads --sqlite-dir <dir> [--secrets-json <path>] [--user postgres] [--domain corpus] [--schema <domain>] [--host 127.0.0.1] [--port 5432] [--database corpus] [--runs 5]
+--secrets-json is required unless --host is a socket directory (beginning with /) and --user is not postgres";
 /// The one reader role, of the domain `corpus` only; no other domain has one.
 const READER_ROLE: &str = DEFAULT_READER_ROLE;
 /// The reader must be refused these base tables with SQLSTATE 42501.
@@ -49,7 +53,10 @@ enum Verb {
 struct Args {
     verb: Verb,
     sqlite_dir: PathBuf,
-    secrets_json: PathBuf,
+    /// Required unless the connection needs no password (`password_user`).
+    secrets_json: Option<PathBuf>,
+    /// The role of the copy and the store's connections.
+    user: String,
     domain: String,
     schema: String,
     host: String,
@@ -68,7 +75,8 @@ fn parse(argv: &[String]) -> Result<Args, String> {
     let mut args = Args {
         verb,
         sqlite_dir: PathBuf::new(),
-        secrets_json: PathBuf::new(),
+        secrets_json: None,
+        user: "postgres".to_string(),
         domain: DOMAIN.to_string(),
         schema: String::new(),
         host: "127.0.0.1".to_string(),
@@ -76,14 +84,15 @@ fn parse(argv: &[String]) -> Result<Args, String> {
         database: "corpus".to_string(),
         runs: 5,
     };
-    let (mut dir, mut secrets, mut schema) = (false, false, false);
+    let (mut dir, mut schema) = (false, false);
     while let Some(flag) = it.next() {
         let value = it
             .next()
             .ok_or_else(|| format!("{flag} needs a value\n{USAGE}"))?;
         match flag.as_str() {
             "--sqlite-dir" => (args.sqlite_dir, dir) = (PathBuf::from(value), true),
-            "--secrets-json" => (args.secrets_json, secrets) = (PathBuf::from(value), true),
+            "--secrets-json" => args.secrets_json = Some(PathBuf::from(value)),
+            "--user" => args.user = value.clone(),
             "--domain" => args.domain = value.clone(),
             "--schema" => (args.schema, schema) = (value.clone(), true),
             "--host" => args.host = value.clone(),
@@ -99,8 +108,11 @@ fn parse(argv: &[String]) -> Result<Args, String> {
             _ => return Err(format!("unknown argument {flag}\n{USAGE}")),
         }
     }
-    if !dir || !secrets {
+    if !dir || (args.secrets_json.is_none() && args.password_user().is_some()) {
         return Err(USAGE.to_string());
+    }
+    if !ont_core::schema::valid_name(&args.user) {
+        return Err("--user is not a role name".to_string());
     }
     if !ont_core::schema::valid_name(&args.domain) {
         return Err("--domain is not a domain name".to_string());
@@ -115,6 +127,18 @@ fn parse(argv: &[String]) -> Result<Args, String> {
 }
 
 impl Args {
+    /// Whether `--host` is a socket directory (R35).
+    fn socket(&self) -> bool {
+        self.host.starts_with('/')
+    }
+
+    /// The role whose password the connection needs: `--user`, unless the
+    /// host is a socket directory and the role is not `postgres`, which the
+    /// server authenticates by peer.
+    fn password_user(&self) -> Option<&str> {
+        (!self.socket() || self.user == "postgres").then_some(self.user.as_str())
+    }
+
     /// The reader role of the domain: `corpus_reader` for `corpus`, else none.
     fn reader_role(&self) -> Option<&'static str> {
         (self.domain == DOMAIN).then_some(READER_ROLE)
@@ -132,9 +156,18 @@ impl Args {
     }
 }
 
-/// The passwords of `postgres` and, when `reader`, of the reader from the
-/// secrets file; no error names a password.
-fn secrets(path: &PathBuf, reader: bool) -> Result<(Password, Option<Password>), String> {
+/// The passwords of `args.password_user()` (when there is one) and, when
+/// `reader`, of the reader from the secrets file, which is read only when
+/// one of them is asked for; no error names a password.
+fn secrets(args: &Args, reader: bool) -> Result<(Option<Password>, Option<Password>), String> {
+    let user = args.password_user();
+    if user.is_none() && !reader {
+        return Ok((None, None));
+    }
+    let path = args
+        .secrets_json
+        .as_ref()
+        .ok_or_else(|| format!("the reader check of {READER_ROLE} needs --secrets-json"))?;
     let mut bytes = std::fs::read(path).map_err(|_| "the secrets file is unreadable")?;
     let parsed: Result<Value, _> = serde_json::from_slice(&bytes);
     bytes.iter_mut().for_each(|b| *b = 0);
@@ -147,9 +180,8 @@ fn secrets(path: &PathBuf, reader: bool) -> Result<(Password, Option<Password>),
             .map(Password::new)
             .ok_or_else(|| format!("the secrets file has no password of {name}"))
     };
-    let postgres = get("postgres")?;
     Ok((
-        postgres,
+        user.map(&get).transpose()?,
         if reader {
             Some(get(READER_ROLE)?)
         } else {
@@ -313,11 +345,24 @@ fn reconcile_json(lite: &Reconciled, pg: &Reconciled) -> (Value, bool) {
     )
 }
 
-/// The reader's rights: the view answers, each base table is SQLSTATE 42501.
-fn reader_check(args: &Args, password: Password) -> (Value, bool) {
-    let mut config = PgConfig::new(&args.host, args.port, READER_ROLE, &args.database);
+/// The reader's connection: SCRAM over TCP, on `127.0.0.1` and the same
+/// port when `--host` is a socket directory, since the socket admits no
+/// reader.
+fn reader_wire(args: &Args, password: Password) -> PgConfig {
+    let host = if args.socket() {
+        "127.0.0.1"
+    } else {
+        args.host.as_str()
+    };
+    let mut config = PgConfig::new(host, args.port, READER_ROLE, &args.database);
     config.password = Some(password);
     config.application_name = "ont-pg-corpus".to_string();
+    config
+}
+
+/// The reader's rights: the view answers, each base table is SQLSTATE 42501.
+fn reader_check(args: &Args, password: Password) -> (Value, bool) {
+    let config = reader_wire(args, password);
     let mut conn = match PgConn::connect(&config) {
         Ok(c) => c,
         Err(e) => {
@@ -611,10 +656,11 @@ fn timed<T>(runs: usize, read: impl Fn() -> T) -> (f64, T) {
     (median(times), first)
 }
 
-/// The connection settings of `user` on the arguments' server.
-fn wire(args: &Args, user: &str, password: Password) -> PgConfig {
-    let mut wire = PgConfig::new(&args.host, args.port, user, &args.database);
-    wire.password = Some(password);
+/// The connection settings of `--user` on the arguments' server; no
+/// password over a socket directory as a role other than `postgres`.
+fn wire(args: &Args, password: Option<Password>) -> PgConfig {
+    let mut wire = PgConfig::new(&args.host, args.port, &args.user, &args.database);
+    wire.password = password;
     wire.application_name = "ont-pg-corpus".to_string();
     wire
 }
@@ -632,7 +678,7 @@ fn copy_wire(wire: &PgConfig) -> PgConfig {
 /// `bench-reads` (R32): no DDL, `TRUNCATE`, `INSERT` or `COPY`; both
 /// stores are only read, PostgreSQL in a read-only snapshot.
 fn run_bench_reads(args: &Args) -> Result<bool, String> {
-    let (postgres, _) = secrets(&args.secrets_json, false)?;
+    let (password, _) = secrets(args, false)?;
     let lite_store = ont_sql::Store::open_read_only(&args.sqlite_dir)
         .map_err(|e| format!("cannot open the SQLite store: {e}"))?;
     let schema = lite_store
@@ -644,7 +690,7 @@ fn run_bench_reads(args: &Args) -> Result<bool, String> {
         .snapshot(&args.domain)
         .map_err(|e| format!("SQLite snapshot: {e}"))?;
     let keys = head_keys(&schema, &lite)?;
-    let config = args.store_config(wire(args, "postgres", postgres))?;
+    let config = args.store_config(wire(args, password))?;
     let store =
         PgStore::open(config).map_err(|e| format!("cannot open the PostgreSQL store: {e}"))?;
     let pg = store
@@ -685,7 +731,7 @@ fn run(argv: &[String]) -> Result<bool, String> {
         return run_bench_reads(&args);
     }
     let reader_role = args.reader_role();
-    let (postgres, reader) = secrets(&args.secrets_json, reader_role.is_some())?;
+    let (password, reader) = secrets(&args, reader_role.is_some())?;
     let lite_store = ont_sql::Store::open_read_only(&args.sqlite_dir)
         .map_err(|e| format!("cannot open the SQLite store: {e}"))?;
     let set = lite_store.schema_set();
@@ -701,7 +747,7 @@ fn run(argv: &[String]) -> Result<bool, String> {
         .snapshot(&args.domain)
         .map_err(|e| format!("SQLite snapshot: {e}"))?;
 
-    let wire = wire(&args, "postgres", postgres);
+    let wire = wire(&args, password);
     let mut conn = PgConn::connect(&copy_wire(&wire))
         .map_err(|e| format!("cannot connect to PostgreSQL: {e}"))?;
     let start = Instant::now();
@@ -789,7 +835,7 @@ mod tests {
         let Ok(args) = parse(&argv) else {
             panic!("the arguments parse");
         };
-        let wire = wire(&args, "postgres", Password::new("synthetic"));
+        let wire = wire(&args, Some(Password::new("synthetic")));
         let sixty = Some(Duration::from_secs(60));
         assert_eq!(wire.io_timeout, sixty);
         let copy = copy_wire(&wire);
@@ -808,5 +854,51 @@ mod tests {
             panic!("the store configuration");
         };
         assert_eq!(store.wire.io_timeout, sixty);
+    }
+
+    fn argv(words: &[&str]) -> Vec<String> {
+        words.iter().map(ToString::to_string).collect()
+    }
+
+    // spec: specs/ont/store-pg.md#R32
+    // spec: specs/ont/store-pg.md#R35
+    #[test]
+    fn a_socket_role_other_than_postgres_needs_no_secrets() {
+        let socket = ["bench-reads", "--sqlite-dir", "d", "--host", "/run/pg"];
+        let Ok(args) = parse(&argv(&[&socket[..], &["--user", "ont_engine"]].concat())) else {
+            panic!("a socket role without --secrets-json parses");
+        };
+        assert_eq!(args.password_user(), None);
+        assert!(matches!(secrets(&args, false), Ok((None, None))));
+        let wire = wire(&args, None);
+        assert_eq!(
+            (wire.host.as_str(), wire.port, wire.user.as_str()),
+            ("/run/pg", 5432, "ont_engine")
+        );
+        assert!(wire.password.is_none());
+        // Only the reader check reads the secrets file; without one it refuses.
+        let Err(e) = secrets(&args, true) else {
+            panic!("the reader needs the secrets file");
+        };
+        assert!(e.contains("--secrets-json"), "{e}");
+        // The reader connects over TCP on the same port.
+        let reader = reader_wire(&args, Password::new("synthetic"));
+        assert_eq!(
+            (reader.host.as_str(), reader.port, reader.user.as_str()),
+            ("127.0.0.1", 5432, READER_ROLE)
+        );
+        // `postgres`, or any role over TCP, still needs the secrets file.
+        for words in [
+            &socket[..],
+            &["bench-reads", "--sqlite-dir", "d", "--user", "ont_engine"][..],
+            &["sync-and-bench", "--sqlite-dir", "d"][..],
+        ] {
+            assert!(parse(&argv(words)).is_err(), "{words:?}");
+        }
+        let Ok(args) = parse(&argv(&[&socket[..], &["--secrets-json", "s"]].concat())) else {
+            panic!("postgres over a socket with --secrets-json parses");
+        };
+        assert_eq!(args.password_user(), Some("postgres"));
+        assert!(parse(&argv(&[&socket[..], &["--user", "Bad role"]].concat())).is_err());
     }
 }

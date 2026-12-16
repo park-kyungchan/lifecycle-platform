@@ -1,5 +1,6 @@
 //! The wire client against a mock PostgreSQL server on a loopback socket
-//! (`specs/ont/store-pg.md` R1 to R8); offline.
+//! or a Unix socket in a temporary directory (`specs/ont/store-pg.md` R1 to
+//! R8, R35); offline.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use ont_pg::scram::{ScramClient, base64_decode, base64_encode, hi, hmac_sha256};
 use ont_pg::wire::{OID_TEXT, OID_UNKNOWN};
@@ -7,11 +8,13 @@ use ont_pg::{Password, PgConfig, PgConn, PgError, PgParam, code_of};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::unix::net::UnixListener;
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 const PASSWORD: &str = "s3cret-Synthetic-PW";
 
-fn read_msg(s: &mut TcpStream) -> Option<(u8, Vec<u8>)> {
+fn read_msg(s: &mut impl Read) -> Option<(u8, Vec<u8>)> {
     let mut head = [0u8; 5];
     s.read_exact(&mut head).ok()?;
     let len = i32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize - 4;
@@ -20,7 +23,7 @@ fn read_msg(s: &mut TcpStream) -> Option<(u8, Vec<u8>)> {
     Some((head[0], body))
 }
 
-fn send(s: &mut TcpStream, tag: u8, body: &[u8]) {
+fn send(s: &mut impl Write, tag: u8, body: &[u8]) {
     let mut out = vec![tag];
     out.extend_from_slice(&(body.len() as i32 + 4).to_be_bytes());
     out.extend_from_slice(body);
@@ -32,7 +35,7 @@ fn auth(kind: i32, rest: &[u8]) -> Vec<u8> {
 }
 
 /// The startup message's parameters.
-fn read_startup(s: &mut TcpStream) -> Vec<(String, String)> {
+fn read_startup(s: &mut impl Read) -> Vec<(String, String)> {
     let mut len = [0u8; 4];
     s.read_exact(&mut len).unwrap();
     let mut body = vec![0u8; i32::from_be_bytes(len) as usize - 4];
@@ -49,11 +52,11 @@ fn read_startup(s: &mut TcpStream) -> Vec<(String, String)> {
         .collect()
 }
 
-fn ready(s: &mut TcpStream, status: u8) {
+fn ready(s: &mut impl Write, status: u8) {
     send(s, b'Z', &[status]);
 }
 
-fn after_auth(s: &mut TcpStream) {
+fn after_auth(s: &mut impl Write) {
     send(s, b'R', &auth(0, &[]));
     send(s, b'S', b"server_version\x0017.2\x00");
     send(s, b'K', &[0, 0, 0, 1, 0, 0, 0, 2]);
@@ -467,5 +470,93 @@ fn keeps_the_password_out_of_sight_and_breaks_on_bad_frames() {
     assert_eq!(Password::from_file(&file).unwrap(), Password::new(PASSWORD));
     let missing = Password::from_file(&dir.join("none")).unwrap_err();
     assert!(!missing.message.contains("none"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+// spec: specs/ont/store-pg.md#R35
+#[test]
+fn connects_over_unix_socket() {
+    let dir = std::env::temp_dir().join(format!("ont-pg-unix-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let host = dir.to_str().unwrap().to_string();
+    // Peer authentication: AuthenticationOk without SASL, then a query.
+    let listener = UnixListener::bind(dir.join(".s.PGSQL.5432")).unwrap();
+    let server = std::thread::spawn(move || {
+        let mut s = listener.accept().unwrap().0;
+        let startup = read_startup(&mut s);
+        after_auth(&mut s);
+        let query = read_msg(&mut s).unwrap();
+        send(&mut s, b'T', b"\x00\x01x\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x17\x00\x04\xff\xff\xff\xff\x00\x00");
+        send(&mut s, b'D', b"\x00\x01\x00\x00\x00\x011");
+        send(&mut s, b'C', b"SELECT 1\0");
+        ready(&mut s, b'I');
+        (startup, query, read_msg(&mut s))
+    });
+    let mut c = PgConfig::new(&host, 5432, "ont_engine", "corpus");
+    c.connect_timeout = Duration::from_secs(5);
+    let mut conn = PgConn::connect(&c).unwrap();
+    assert_eq!(conn.server_parameter("server_version"), Some("17.2"));
+    let sets = conn.simple_query("SELECT 1 AS x").unwrap();
+    assert_eq!(sets[0].rows[0].get(0), Some("1"));
+    drop(conn);
+    let (startup, query, last) = server.join().unwrap();
+    assert!(startup.contains(&("user".to_string(), "ont_engine".to_string())));
+    assert!(startup.contains(&("database".to_string(), "corpus".to_string())));
+    assert_eq!(query, (b'Q', b"SELECT 1 AS x\0".to_vec()));
+    assert_eq!(last.map(|m| m.0), Some(b'X'), "terminate on drop");
+    std::fs::remove_file(dir.join(".s.PGSQL.5432")).unwrap();
+    // A socket that asks for SCRAM gets no password it does not have.
+    let listener = UnixListener::bind(dir.join(".s.PGSQL.5433")).unwrap();
+    let server = std::thread::spawn(move || {
+        let mut s = listener.accept().unwrap().0;
+        read_startup(&mut s);
+        send(&mut s, b'R', &auth(10, b"SCRAM-SHA-256\x00\x00"));
+        read_msg(&mut s)
+    });
+    let err = PgConn::connect(&PgConfig::new(&host, 5433, "ont_engine", "corpus")).unwrap_err();
+    assert_eq!(err.code, "store_failure");
+    assert!(err.message.contains("password"), "{err}");
+    assert_eq!(server.join().unwrap(), None);
+    std::fs::remove_file(dir.join(".s.PGSQL.5433")).unwrap();
+    // The read timeout applies as over TCP: a silent server breaks the call.
+    let listener = UnixListener::bind(dir.join(".s.PGSQL.5434")).unwrap();
+    let (done, wait) = std::sync::mpsc::channel::<()>();
+    let server = std::thread::spawn(move || {
+        let mut s = listener.accept().unwrap().0;
+        read_startup(&mut s);
+        after_auth(&mut s);
+        read_msg(&mut s);
+        let _ = wait.recv_timeout(Duration::from_secs(30));
+    });
+    let mut c = PgConfig::new(&host, 5434, "ont_engine", "corpus");
+    c.io_timeout = Some(Duration::from_millis(200));
+    let mut conn = PgConn::connect(&c).unwrap();
+    let err = conn.simple_query("SELECT 1").unwrap_err();
+    assert_eq!(err.code, "store_failure");
+    assert!(err.message.contains("store connection failed"), "{err}");
+    assert!(
+        conn.simple_query("SELECT 1")
+            .unwrap_err()
+            .message
+            .contains("broken")
+    );
+    drop(conn);
+    done.send(()).unwrap();
+    server.join().unwrap();
+    std::fs::remove_file(dir.join(".s.PGSQL.5434")).unwrap();
+    // No socket, or no directory: the same refusal as a closed TCP port.
+    for missing in [host.clone(), format!("{host}/none")] {
+        let err =
+            PgConn::connect(&PgConfig::new(&missing, 5432, "ont_engine", "corpus")).unwrap_err();
+        assert_eq!(err.code, "store_failure");
+        assert_eq!(err.message, "cannot connect to the store");
+        assert!(!err.message.contains(&host), "no path in the error");
+    }
+    let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = closed.local_addr().unwrap().port();
+    drop(closed);
+    let tcp = PgConn::connect(&PgConfig::new("127.0.0.1", port, "u", "d")).unwrap_err();
+    assert_eq!(tcp.code, "store_failure");
+    assert_eq!(tcp.message, "cannot connect to the store");
     std::fs::remove_dir_all(&dir).unwrap();
 }

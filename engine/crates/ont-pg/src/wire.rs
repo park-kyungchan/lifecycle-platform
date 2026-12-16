@@ -1,5 +1,6 @@
 //! A synchronous client of the PostgreSQL protocol 3.0 over
-//! `std::net::TcpStream` (`specs/ont/store-pg.md` R1 to R8): startup,
+//! `std::net::TcpStream`, or `std::os::unix::net::UnixStream` for a host
+//! that is a socket directory (`specs/ont/store-pg.md` R1 to R8, R35): startup,
 //! SCRAM-SHA-256, the simple and the extended query with text parameters,
 //! transactions and the mapping of SQLSTATE to the store's codes.
 use crate::scram::{ScramClient, base64_encode};
@@ -8,6 +9,9 @@ use ont_sql::Refusal;
 use std::fmt;
 use std::io::{BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::sync::mpsc;
 use std::time::Duration;
 
 const PROTOCOL_3: i32 = 196_608;
@@ -65,6 +69,8 @@ impl fmt::Debug for Password {
 /// Where and as whom to connect. `Debug` shows no password.
 #[derive(Debug, Clone)]
 pub struct PgConfig {
+    /// A host name or address for TCP, or a directory (beginning with `/`)
+    /// holding the server's socket `.s.PGSQL.<port>` (R35).
     pub host: String,
     pub port: u16,
     pub user: String,
@@ -356,11 +362,102 @@ fn parse_error(body: &[u8]) -> PgError {
     PgError::server(&code, &message)
 }
 
+/// The socket of a connection: TCP (R2) or a Unix socket (R35).
+enum Stream {
+    Tcp(TcpStream),
+    Unix(UnixStream),
+}
+
+impl Stream {
+    fn try_clone(&self) -> std::io::Result<Self> {
+        match self {
+            Self::Tcp(s) => s.try_clone().map(Self::Tcp),
+            Self::Unix(s) => s.try_clone().map(Self::Unix),
+        }
+    }
+
+    fn set_timeouts(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        match self {
+            Self::Tcp(s) => {
+                s.set_read_timeout(timeout)?;
+                s.set_write_timeout(timeout)
+            }
+            Self::Unix(s) => {
+                s.set_read_timeout(timeout)?;
+                s.set_write_timeout(timeout)
+            }
+        }
+    }
+}
+
+impl Read for Stream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.read(buf),
+            Self::Unix(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for Stream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.write(buf),
+            Self::Unix(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.flush(),
+            Self::Unix(s) => s.flush(),
+        }
+    }
+}
+
+/// The socket of a configuration: `<host>/.s.PGSQL.<port>` for a host that
+/// begins with `/` (R35), else TCP to the first address of `host:port` that
+/// answers within `connect_timeout` (R2). Both fail with the same codes.
+fn open_stream(config: &PgConfig) -> Result<Stream, PgError> {
+    if config.host.starts_with('/') {
+        let path = Path::new(&config.host).join(format!(".s.PGSQL.{}", config.port));
+        return unix_connect(path, config.connect_timeout).map(Stream::Unix);
+    }
+    let addrs = (config.host.as_str(), config.port)
+        .to_socket_addrs()
+        .map_err(|_| PgError::client("cannot resolve the store host"))?;
+    let stream = addrs
+        .into_iter()
+        .find_map(|a| TcpStream::connect_timeout(&a, config.connect_timeout).ok())
+        .ok_or_else(|| PgError::client("cannot connect to the store"))?;
+    stream
+        .set_nodelay(true)
+        .map_err(|_| PgError::client("cannot set up the socket"))?;
+    Ok(Stream::Tcp(stream))
+}
+
+/// A Unix socket connect bounded by `timeout`: `std` has no
+/// `connect_timeout` for it, so a helper thread connects and this one waits
+/// at most `timeout` for its answer (a late stream is dropped by the thread).
+fn unix_connect(path: std::path::PathBuf, timeout: Duration) -> Result<UnixStream, PgError> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("ont-pg-connect".to_string())
+        .spawn(move || {
+            let _ = tx.send(UnixStream::connect(path));
+        })
+        .map_err(|_| PgError::client("cannot connect to the store"))?;
+    match rx.recv_timeout(timeout) {
+        Ok(Ok(stream)) => Ok(stream),
+        _ => Err(PgError::client("cannot connect to the store")),
+    }
+}
+
 /// A connection. A socket or protocol failure breaks it: every later call
 /// answers `store_failure` (R8).
 pub struct PgConn {
-    reader: BufReader<TcpStream>,
-    writer: TcpStream,
+    reader: BufReader<Stream>,
+    writer: Stream,
     status: u8,
     broken: bool,
     suspended: bool,
@@ -385,19 +482,12 @@ impl Drop for PgConn {
 }
 
 impl PgConn {
-    /// Connect, authenticate and wait for the first ReadyForQuery (R2, R3).
+    /// Connect, authenticate and wait for the first ReadyForQuery (R2, R3);
+    /// a host beginning with `/` is a socket directory (R35).
     pub fn connect(config: &PgConfig) -> Result<Self, PgError> {
-        let addrs = (config.host.as_str(), config.port)
-            .to_socket_addrs()
-            .map_err(|_| PgError::client("cannot resolve the store host"))?;
-        let stream = addrs
-            .into_iter()
-            .find_map(|a| TcpStream::connect_timeout(&a, config.connect_timeout).ok())
-            .ok_or_else(|| PgError::client("cannot connect to the store"))?;
-        let setup = |s: &TcpStream| -> std::io::Result<TcpStream> {
-            s.set_nodelay(true)?;
-            s.set_read_timeout(config.io_timeout)?;
-            s.set_write_timeout(config.io_timeout)?;
+        let stream = open_stream(config)?;
+        let setup = |s: &Stream| -> std::io::Result<Stream> {
+            s.set_timeouts(config.io_timeout)?;
             s.try_clone()
         };
         let writer = setup(&stream).map_err(|_| PgError::client("cannot set up the socket"))?;

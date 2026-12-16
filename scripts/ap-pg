@@ -4,13 +4,21 @@
 Verbs (each prints one JSON line on stdout; exit 0 done, 1 failed, 2 usage):
   prepare                       make AP_PG_DIR (0700) with data/, dumps/ and secrets.json (0600), the generated
                                 passwords of postgres, corpus_writer and corpus_reader, written once and never
-                                rewritten; write the one-start bootstrap password the image's first initdb reads
+                                rewritten; write the one-start bootstrap password the image's first initdb reads;
+                                make the socket directory <RUNTIME_DIRECTORY>/socket (0700, owner postgres)
   roles                         wait for the server, then create or update the login roles corpus_writer and
-                                corpus_reader and the postgres password from secrets.json, the database corpus,
-                                extension vector and the grants (corpus_reader reads public's tables now and later)
-  probe                         {"ok","version","vector","listen","memory"}: ok only when SELECT 1 answers,
-                                extension vector is available and the published address is 127.0.0.1:5432 alone;
-                                memory holds cgroup v2 current/anon/file/shmem/limit bytes or null when absent
+                                corpus_reader and the postgres password from secrets.json, the login role
+                                ont_engine without a password, the database corpus, extension vector and the
+                                grants (corpus_reader reads public's tables now and later; ont_engine has CREATE on
+                                corpus and reads the schema corpus when it exists); then write data/pg_hba.conf
+                                (local peer for postgres and, through the map ont, root as ont_engine; TCP
+                                scram-sha-256 only) and data/pg_ident.conf, keep the first pg_hba.conf it replaces
+                                as pg_hba.conf.before-<UTC stamp>, reload and read pg_hba_file_rules back
+  probe                         {"ok","version","vector","listen","memory","socket"}: ok only when SELECT 1
+                                answers, extension vector is available and the published address is
+                                127.0.0.1:5432 alone; memory holds cgroup v2 current/anon/file/shmem/limit bytes or
+                                null when absent; socket is true when SELECT 1 answers as ont_engine through
+                                <RUNTIME_DIRECTORY>/socket/.s.PGSQL.5432 (peer), else false
   dump                          pg_dump -Fc of every database into dumps/ap-pg-<UTC stamp>.dump; keeps the newest 3
   undo [--remove-data --confirm]
                                 stop and disable ap-pg.service and the dump timer (<container>.service and
@@ -18,10 +26,11 @@ Verbs (each prints one JSON line on stdout; exit 0 done, 1 failed, 2 usage):
                                 --remove-data --confirm
 
 Environment: AP_PG_DIR (default /var/lib/agent-platform/pg), AP_PG_CONTAINER (default ap-pg), RUNTIME_DIRECTORY
-(systemd's, default /run/ap-pg: where the bootstrap password lies), AP_PG_WAIT (seconds roles waits for the server,
-default 480), AP_PG_CGROUP_ROOT (default /sys/fs/cgroup: cgroup v2 root read by probe). The docker CLI and systemctl
-are found on PATH.
+(systemd's, default /run/ap-pg: where the bootstrap password and the socket directory lie), AP_PG_WAIT (seconds roles
+waits for the server, default 480), AP_PG_CGROUP_ROOT (default /sys/fs/cgroup: cgroup v2 root read by probe). The
+docker CLI and systemctl are found on PATH.
 
+psql and pg_dump run in the container as its OS user postgres, admitted by peer on its local socket.
 No password is ever put in argv, stdout, stderr or a record: psql reads SQL on stdin, and roles sends SCRAM-SHA-256
 verifiers computed here, never a password, so no server log line can hold one either. The only file that holds the
 passwords is secrets.json. The bootstrap password is a throwaway: it is fresh at each start, roles replaces it with
@@ -36,7 +45,9 @@ import os
 import re
 import secrets
 import shutil
+import socket
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
@@ -44,6 +55,17 @@ import time
 
 USERS = ("postgres", "corpus_writer", "corpus_reader")
 DATABASE = "corpus"
+ENGINE_ROLE = "ont_engine"  # the engine's role: no password, admitted on the socket by peer as the host's root
+SOCKET_DIR = "socket"  # under RUNTIME_DIRECTORY, mounted as the container's /var/run/postgresql
+PORT = 5432
+# The whole of pg_hba.conf and pg_ident.conf that roles writes: local peer only, TCP scram-sha-256 only.
+HBA = (
+    "local all postgres peer\n"
+    f"local all {ENGINE_ROLE} peer map=ont\n"
+    "host all all all scram-sha-256\n"
+)
+IDENT = f"ont root {ENGINE_ROLE}\n"
+HBA_RULES = 3
 SECRETS = "secrets.json"
 BOOTSTRAP = "bootstrap-password"
 KEEP = 3
@@ -101,10 +123,10 @@ def run(argv, stdin=None, timeout=120, stdout=subprocess.PIPE):
 
 
 def psql(sql, db="postgres", timeout=120, quiet_errors=False):
-    """SQL on psql's stdin inside the container as its postgres (the image's local socket); returns stdout."""
+    """SQL on psql's stdin inside the container as its OS user postgres (peer on its local socket); returns stdout."""
     cp = run(
-        ["docker", "exec", "-i", container(), "psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-A", "-t", "-F", "\t",
-         "-U", "postgres", "-d", db],
+        ["docker", "exec", "-i", "--user", "postgres", container(),
+         "psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-A", "-t", "-F", "\t", "-U", "postgres", "-d", db],
         stdin=sql.encode(), timeout=timeout)
     if cp.returncode != 0:
         # roles' statements carry SCRAM verifiers: its psql errors are not echoed, only the exit status.
@@ -197,6 +219,15 @@ def prepare(_args):
             os.chown(boot, PG_UID, PG_UID)
         except OSError:
             pass  # the entrypoint reads the file as root before it drops to postgres; the owner is a second door
+    # The socket directory: the container's /var/run/postgresql, where the server makes .s.PGSQL.5432.
+    sock = os.path.join(rd, SOCKET_DIR)
+    make_dir(sock)
+    os.chmod(sock, 0o700)
+    if os.geteuid() == 0:
+        try:
+            os.chown(sock, PG_UID, PG_UID)
+        except OSError:
+            pass  # the entrypoint chowns /var/run/postgresql to postgres as root at each start; 0700 holds either way
     emit({"ok": True, "verb": "prepare", "dir": d, "secrets": state})
     return 0
 
@@ -239,16 +270,20 @@ def roles_sql(passwords):
         "DO $$ BEGIN\n"
         "  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'corpus_writer') THEN CREATE ROLE corpus_writer; END IF;\n"
         "  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'corpus_reader') THEN CREATE ROLE corpus_reader; END IF;\n"
+        f"  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{ENGINE_ROLE}') THEN CREATE ROLE {ENGINE_ROLE}; END IF;\n"
         "END $$;\n"
         f"ALTER ROLE postgres PASSWORD {v['postgres']};\n"
         "ALTER ROLE corpus_writer WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS"
         f" PASSWORD {v['corpus_writer']};\n"
         "ALTER ROLE corpus_reader WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS"
         f" PASSWORD {v['corpus_reader']};\n"
+        f"ALTER ROLE {ENGINE_ROLE} WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS"
+        " PASSWORD NULL;\n"
         f"SELECT 'CREATE DATABASE {DATABASE}' WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = '{DATABASE}')"
         " \\gexec\n"
         f"GRANT CONNECT, TEMPORARY ON DATABASE {DATABASE} TO corpus_writer;\n"
         f"GRANT CONNECT ON DATABASE {DATABASE} TO corpus_reader;\n"
+        f"GRANT CONNECT, CREATE ON DATABASE {DATABASE} TO {ENGINE_ROLE};\n"
     )
     dml = "SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER"
     database = (
@@ -264,9 +299,105 @@ def roles_sql(passwords):
         " TO corpus_writer;\n"
         "ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public GRANT SELECT ON TABLES TO corpus_reader;\n"
         "ALTER DEFAULT PRIVILEGES FOR ROLE corpus_writer IN SCHEMA public GRANT SELECT ON TABLES TO corpus_reader;\n"
+        # The engine reads the domain corpus that ont-pg-corpus copied into the schema corpus, when it is there.
+        "DO $$ BEGIN\n"
+        f"  IF EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = '{DATABASE}') THEN\n"
+        f"    GRANT USAGE ON SCHEMA {DATABASE} TO {ENGINE_ROLE};\n"
+        f"    GRANT SELECT ON ALL TABLES IN SCHEMA {DATABASE} TO {ENGINE_ROLE};\n"
+        "  END IF;\n"
+        "END $$;\n"
         "SELECT extversion FROM pg_extension WHERE extname = 'vector';\n"
     )
     return cluster, database
+
+
+HBA_READBACK_SQL = (
+    "SELECT (SELECT count(*) FROM pg_hba_file_rules WHERE error IS NOT NULL),"
+    " (SELECT count(*) FROM pg_hba_file_rules WHERE auth_method = 'trust'),"
+    " (SELECT count(*) FROM pg_hba_file_rules),"
+    " (SELECT count(*) FROM pg_ident_file_mappings WHERE error IS NOT NULL),"
+    f" (SELECT count(*) FROM pg_ident_file_mappings WHERE map_name = 'ont' AND pg_username = '{ENGINE_ROLE}');\n"
+)
+
+
+def fsync_dir(path):
+    dfd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+
+def data_owner(path):
+    """The owner to give a file in `path` (the data directory) when root: the directory's, postgres (PG_UID) once the
+    image has started on it; an unchanged file owner when not root."""
+    if os.geteuid() != 0:
+        return None
+    st = os.stat(path)
+    return st.st_uid, st.st_gid
+
+
+def replace_file(path, data, owner=None):
+    """Write `data` to `path` atomically: a new file (0600, `owner` when given), fsynced, renamed over it."""
+    tmp = f"{path}.new"
+    try:
+        os.unlink(tmp)
+    except FileNotFoundError:
+        pass
+    write_new(tmp, data, 0o600)
+    try:
+        os.chmod(tmp, 0o600)
+        if owner is not None:
+            os.chown(tmp, *owner)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
+    fsync_dir(os.path.dirname(path))
+
+
+def write_hba():
+    """data/pg_hba.conf and data/pg_ident.conf as HBA and IDENT; the pg_hba.conf they first replace is kept once.
+
+    Answers the name of the kept file, or None when there is none."""
+    data = os.path.join(pg_dir(), "data")
+    hba = os.path.join(data, "pg_hba.conf")
+    if not os.path.isdir(data) or os.path.islink(data):
+        raise Fail("dir_missing", f"{data} is absent: run prepare and start the service")
+    owner = data_owner(data)
+    before = sorted(n for n in os.listdir(data) if n.startswith("pg_hba.conf.before-"))
+    try:
+        with open(hba, "rb") as fh:
+            old = fh.read()
+    except FileNotFoundError:
+        old = None
+    if not before and old is not None and old != HBA.encode():
+        stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        name = f"pg_hba.conf.before-{stamp}"
+        path = os.path.join(data, name)
+        write_new(path, old, 0o600)
+        if owner is not None:
+            os.chown(path, *owner)
+        before = [name]
+    replace_file(os.path.join(data, "pg_ident.conf"), IDENT.encode(), owner)
+    replace_file(hba, HBA.encode(), owner)
+    return before[0] if before else None
+
+
+def check_hba():
+    """pg_hba_file_rules and pg_ident_file_mappings read back: no error row, no trust row, the written rules."""
+    cols = (first_line(psql(HBA_READBACK_SQL, "postgres")) or "").split("\t")
+    try:
+        errors, trust, rules, ident_errors, maps = (int(c) for c in cols)
+    except ValueError:
+        raise Fail("hba_unreadable", "pg_hba_file_rules did not answer") from None
+    if errors or trust or rules != HBA_RULES or ident_errors or maps != 1:
+        raise Fail("hba_unreadable", f"pg_hba_file_rules: {rules} rules, {errors} with an error, {trust} trust;"
+                                     f" pg_ident_file_mappings: {maps} of ont, {ident_errors} with an error")
+    return rules
 
 
 def roles(_args):
@@ -278,12 +409,15 @@ def roles(_args):
     vector = first_line(out)
     if not vector:
         raise Fail("vector_missing", "extension vector is not installed in the database corpus")
+    before = write_hba()
+    psql("SELECT pg_reload_conf();\n", "postgres")
+    rules = check_hba()
     try:
         os.unlink(os.path.join(run_dir(), BOOTSTRAP))
     except FileNotFoundError:
         pass
-    emit({"ok": True, "verb": "roles", "roles": ["corpus_reader", "corpus_writer"], "database": DATABASE,
-          "vector": vector})
+    emit({"ok": True, "verb": "roles", "roles": ["corpus_reader", "corpus_writer", ENGINE_ROLE],
+          "database": DATABASE, "vector": vector, "hba": {"rules": rules, "before": before}})
     return 0
 
 
@@ -341,8 +475,73 @@ def probe_memory():
     }
 
 
+def socket_message(tag, body):
+    return tag + struct.pack("!i", len(body) + 4) + body
+
+
+def socket_read(sock, n):
+    data = b""
+    while len(data) < n:
+        chunk = sock.recv(n - len(data))
+        if not chunk:
+            raise OSError("closed")
+        data += chunk
+    return data
+
+
+def socket_messages(sock):
+    """The server's messages up to ReadyForQuery: (tag, body) pairs."""
+    while True:
+        head = socket_read(sock, 5)
+        (length,) = struct.unpack("!i", head[1:])
+        if length < 4 or length > 1 << 20:
+            raise OSError("bad length")
+        body = socket_read(sock, length - 4)
+        yield head[:1], body
+        if head[:1] == b"Z":
+            return
+
+
+def probe_socket(timeout=5.0):
+    """Whether SELECT 1 answers as ont_engine through the host's socket (peer: AuthenticationOk, no password)."""
+    path = os.path.join(run_dir(), SOCKET_DIR, f".s.PGSQL.{PORT}")
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(timeout)
+            sock.connect(path)
+            params = b"".join(k + b"\0" + v + b"\0" for k, v in (
+                (b"user", ENGINE_ROLE.encode()), (b"database", DATABASE.encode()),
+                (b"application_name", b"ap-pg-probe")))
+            body = struct.pack("!i", 196608) + params + b"\0"
+            sock.sendall(struct.pack("!i", len(body) + 4) + body)
+            authenticated = False
+            for tag, body in socket_messages(sock):
+                if tag == b"R":
+                    if body[:4] != struct.pack("!i", 0):
+                        return False  # a password or any other method: not peer
+                    authenticated = True
+                elif tag == b"E":
+                    return False
+            if not authenticated:
+                return False
+            sock.sendall(socket_message(b"Q", b"SELECT 1\0"))
+            answered = False
+            for tag, body in socket_messages(sock):
+                if tag == b"E":
+                    return False
+                if tag == b"D" and body == struct.pack("!hi", 1, 1) + b"1":
+                    answered = True
+            try:
+                sock.sendall(socket_message(b"X", b""))
+            except OSError:
+                pass
+            return answered
+    except (OSError, ValueError, struct.error):
+        return False
+
+
 def probe(_args):
-    answer = {"ok": False, "version": None, "vector": None, "listen": [], "memory": None}
+    answer = {"ok": False, "version": None, "vector": None, "listen": [], "memory": None, "socket": False}
     selected = False
     try:
         cp = run(["docker", "port", container(), "5432/tcp"], timeout=30)
@@ -356,6 +555,7 @@ def probe(_args):
     except Fail:
         pass
     answer["memory"] = probe_memory()
+    answer["socket"] = probe_socket()
     answer["ok"] = bool(selected and answer["vector"] and answer["listen"] == ["127.0.0.1:5432"])
     emit(answer)
     return 0 if answer["ok"] else 1
@@ -385,8 +585,8 @@ def dump(_args):
                 part = os.path.join(dumps, f".ap-pg-{stamp}.{name}.part")
                 parts.append(part)
                 with open(part, "wb") as fh:
-                    cp = run(["docker", "exec", container(), "pg_dump", "-Fc", "-U", "postgres", "-d", name],
-                             stdout=fh, timeout=3000)
+                    cp = run(["docker", "exec", "--user", "postgres", container(),
+                              "pg_dump", "-Fc", "-U", "postgres", "-d", name], stdout=fh, timeout=3000)
                 if cp.returncode != 0:
                     raise Fail("pg_dump_failed", f"{name}: {first_line(cp.stderr) or f'exit status {cp.returncode}'}")
                 tar.add(part, arcname=f"{name}.dump", recursive=False)
