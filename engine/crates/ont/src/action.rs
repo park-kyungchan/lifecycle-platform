@@ -2153,6 +2153,12 @@ fn collect_linked_scans(
 pub(crate) trait SnapshotSource {
     fn fetch_access(&mut self, id: &Id) -> Result<Option<HeadAccess>, Failure>;
     fn fetch_head(&mut self, access: &HeadAccess) -> Result<Option<SchemaHead>, Failure>;
+    /// One answer per access, in order, each equal to `fetch_head` of that
+    /// access: the admitted heads of a scan page loaded at once
+    /// (`specs/ont/read-sql.md` R45). The second store core batches them.
+    fn fetch_heads(&mut self, accesses: &[HeadAccess]) -> Vec<Result<Option<SchemaHead>, Failure>> {
+        accesses.iter().map(|a| self.fetch_head(a)).collect()
+    }
     #[allow(clippy::too_many_arguments)]
     fn fetch_linked(
         &mut self,
@@ -2346,19 +2352,72 @@ fn load_access(
     max: usize,
     source: &mut dyn SnapshotSource,
 ) -> Result<(), Failure> {
-    let key = Snapshot::key(&access.id);
     if access.retracted {
         return Ok(());
     }
     if !admit_scope(principal, &access.id, &access.scope, now)? {
         return Ok(());
     }
-    if !snap.heads.contains_key(&key)
-        && let Some(h) = source.fetch_head(&access)?
-    {
+    load_admitted(snap, access, None, principal, now, max, source)
+}
+/// The rest of `load_access` for an access admitted by `admit_scope`, its
+/// head `fetched` beforehand by a scan page's batched load or fetched here.
+#[allow(clippy::too_many_arguments)]
+fn load_admitted(
+    snap: &mut Snapshot,
+    access: HeadAccess,
+    fetched: Option<Result<Option<SchemaHead>, Failure>>,
+    principal: &Principal,
+    now: u64,
+    max: usize,
+    source: &mut dyn SnapshotSource,
+) -> Result<(), Failure> {
+    let key = Snapshot::key(&access.id);
+    if snap.heads.contains_key(&key) {
+        return Ok(());
+    }
+    let fetched = match fetched {
+        Some(fetched) => fetched,
+        None => source.fetch_head(&access),
+    };
+    if let Some(h) = fetched? {
         // Store rechecks admitted metadata before fetching this payload.
         if !h.retracted && admit_scope(principal, &h.id, &h.scope, now)? {
             insert_snap(snap, h, max)?;
+        }
+    }
+    Ok(())
+}
+/// `load_access` of each access of a scan page in order, the heads of the
+/// page's admitted accesses not yet held fetched by one `fetch_heads` call
+/// (`specs/ont/read-sql.md` R45) after `admit_scope` of each access up to
+/// the first failure; an access refused by admission, or retracted, is
+/// never fetched.
+fn load_page(
+    snap: &mut Snapshot,
+    page: Vec<HeadAccess>,
+    principal: &Principal,
+    now: u64,
+    max: usize,
+    source: &mut dyn SnapshotSource,
+) -> Result<(), Failure> {
+    let (admitted, mut failed) = crate::around::admit_page(&page, |access| {
+        admit_scope(principal, &access.id, &access.scope, now)
+    });
+    let wanted: Vec<usize> = (0..admitted.len())
+        .filter(|&i| admitted[i] && !snap.heads.contains_key(&Snapshot::key(&page[i].id)))
+        .collect();
+    let mut fetched = crate::around::prefetch(&page, &wanted, |w| source.fetch_heads(w));
+    for (i, access) in page.into_iter().enumerate() {
+        let Some(&admit) = admitted.get(i) else {
+            if let Some(e) = failed.take() {
+                return Err(e);
+            }
+            break;
+        };
+        if admit {
+            let fetched = fetched.get_mut(i).and_then(Option::take);
+            load_admitted(snap, access, fetched, principal, now, max, source)?;
         }
     }
     Ok(())
@@ -2593,9 +2652,7 @@ fn load_snapshot(
             };
             let full = heads.len() == page;
             after = heads.last().map(|h| h.id.clone());
-            for h in heads {
-                load_access(&mut snap, h, principal, ctx.now, max, source)?;
-            }
+            load_page(&mut snap, heads, principal, ctx.now, max, source)?;
             if !full {
                 break;
             }
@@ -3907,6 +3964,7 @@ fn batch_found_sql(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store_types::SchemaObservation;
     use ont_core::schema::{ActionRule, Schema};
     use std::path::PathBuf;
 
@@ -3946,6 +4004,209 @@ mod tests {
         ) -> Result<Vec<HeadAccess>, Failure> {
             self.scans += 1;
             panic!("scan from unadmitted source")
+        }
+    }
+
+    /// A synthetic source of `set_hold`: the named task and the holds linked
+    /// to it, every head in memory, served in pages of `fetch_linked`; it
+    /// counts the single head fetches and the length of each batched one.
+    struct PagedSource {
+        heads: BTreeMap<String, SchemaHead>,
+        holds: Vec<HeadAccess>,
+        batch: bool,
+        singles: usize,
+        batches: Vec<usize>,
+    }
+    impl PagedSource {
+        fn head(&self, access: &HeadAccess) -> Option<SchemaHead> {
+            self.heads
+                .get(&access.id.native_key)
+                .filter(|h| !h.retracted && h.scope == access.scope)
+                .cloned()
+        }
+    }
+    impl SnapshotSource for PagedSource {
+        fn fetch_access(&mut self, id: &Id) -> Result<Option<HeadAccess>, Failure> {
+            Ok(self.heads.get(&id.native_key).map(|h| HeadAccess {
+                id: h.id.clone(),
+                scope: h.scope.clone(),
+                retracted: h.retracted,
+            }))
+        }
+        fn fetch_head(&mut self, access: &HeadAccess) -> Result<Option<SchemaHead>, Failure> {
+            self.singles += 1;
+            Ok(self.head(access))
+        }
+        fn fetch_heads(
+            &mut self,
+            accesses: &[HeadAccess],
+        ) -> Vec<Result<Option<SchemaHead>, Failure>> {
+            if !self.batch {
+                return accesses.iter().map(|a| self.fetch_head(a)).collect();
+            }
+            for a in accesses {
+                assert!(!a.retracted, "a retracted access reached a batched load");
+                assert!(
+                    matches!(&a.scope, Scope::Domain { keys, .. }
+                        if keys.get("tenant").map(String::as_str) == Some("allowed")),
+                    "an unadmitted access reached a batched load"
+                );
+            }
+            self.batches.push(accesses.len());
+            accesses.iter().map(|a| Ok(self.head(a))).collect()
+        }
+        fn fetch_linked(
+            &mut self,
+            ty: &str,
+            _: &str,
+            _: &Id,
+            _: &[Scope],
+            _: u64,
+            limit: usize,
+            after: Option<&Id>,
+        ) -> Result<Vec<HeadAccess>, Failure> {
+            assert_eq!(ty, "hold");
+            Ok(self
+                .holds
+                .iter()
+                .filter(|a| after.is_none_or(|after| a.id.native_key > after.native_key))
+                .take(limit)
+                .cloned()
+                .collect())
+        }
+        fn fetch_scan(
+            &mut self,
+            _: &str,
+            _: usize,
+            _: Option<&Id>,
+        ) -> Result<Vec<HeadAccess>, Failure> {
+            Ok(vec![])
+        }
+    }
+
+    #[test]
+    fn action_scan_page_loads_in_one_batch() {
+        // spec: specs/ont/read-sql.md#R45
+        let mut wire: Value =
+            serde_json::from_slice(include_bytes!("../tests/fixtures/action-work.json")).unwrap();
+        wire["scope_keys"] = json!(["tenant"]);
+        wire["grants"][0]["scope"] = json!({"tenant":"allowed"});
+        wire["object_types"]["task"]["owner"] = json!("ontology");
+        wire["object_types"]["task"]["primary_key"] = json!({"from":"$action_id"});
+        for prop in wire["object_types"]["task"]["properties"]
+            .as_object_mut()
+            .unwrap()
+            .values_mut()
+        {
+            prop.as_object_mut().unwrap().remove("from");
+        }
+        let checked =
+            Schema::check_bytes(&serde_json::to_vec(&wire).unwrap(), &BTreeSet::new()).unwrap();
+        let at = checked.schema().action_types["set_hold"].clone();
+        let set = SchemaSet::new(vec![checked]).unwrap();
+        let schema = set.schema("work").unwrap();
+        let principal = Principal::bind(&set).unwrap();
+        let head = |ty: &str, key: &str, tenant: &str, retracted: bool| {
+            let id = Id {
+                object_type: ty.into(),
+                namespace: schema.namespace.clone(),
+                native_key: key.into(),
+            };
+            let pin = ont_core::schema::SchemaPin {
+                domain: "work".into(),
+                version: schema.version,
+                sha256: "0".repeat(64),
+            };
+            SchemaHead {
+                scope: Scope::domain(
+                    id.namespace.clone(),
+                    "work",
+                    BTreeMap::from([("tenant".into(), tenant.into())]),
+                )
+                .unwrap(),
+                id,
+                head: SchemaObservation {
+                    observation: serde_json::from_value(json!({
+                        "revision":"r0","source_revision":"s0","observed_at":1,"fresh_until":2000,
+                        "change":"initial","coverage":"complete","fields":{},
+                        "lineage":{"artifact_sha256":"a".repeat(64),"pointer":"/synthetic"}
+                    }))
+                    .unwrap(),
+                    ingested_at: 1,
+                    schema_pin: pin.clone(),
+                },
+                retracted,
+                schema_pin: pin,
+            }
+        };
+        let task = head("task", "t", "allowed", false);
+        let params = BTreeMap::from([
+            ("task".into(), serde_json::to_value(&task.id).unwrap()),
+            ("effect".into(), json!("e")),
+            ("until".into(), json!("u")),
+        ]);
+        // 20 holds in pages of 8: h03 retracted, h05 and h06 unreadable.
+        let mut heads = BTreeMap::from([("t".to_string(), task)]);
+        let mut holds = Vec::new();
+        for i in 0..20 {
+            let key = format!("h{i:02}");
+            let tenant = if i == 5 || i == 6 {
+                "blocked"
+            } else {
+                "allowed"
+            };
+            let h = head("hold", &key, tenant, i == 3);
+            holds.push(HeadAccess {
+                id: h.id.clone(),
+                scope: h.scope.clone(),
+                retracted: h.retracted,
+            });
+            heads.insert(key, h);
+        }
+        for max in [1000, 12] {
+            let ctx = Context::with_snapshot_bounds(PathBuf::new(), 1000, 8, max);
+            let mut answers = Vec::new();
+            for batch in [true, false] {
+                let mut source = PagedSource {
+                    heads: heads.clone(),
+                    holds: holds.clone(),
+                    batch,
+                    singles: 0,
+                    batches: vec![],
+                };
+                let snap = load_snapshot(
+                    &ctx,
+                    &set,
+                    schema,
+                    &principal,
+                    &at,
+                    &params,
+                    &None,
+                    &mut source,
+                )
+                .map(|snap| (snap.heads, snap.unreadable_occupied))
+                .map_err(|e| format!("{e:?}"));
+                if batch {
+                    // The named task alone is read singly; each scan page's
+                    // admitted heads are read by one batched call.
+                    // The bound of 12 heads refuses inside the second page.
+                    assert_eq!(source.singles, 1);
+                    let pages = if max == 1000 {
+                        vec![5, 8, 4]
+                    } else {
+                        vec![5, 8]
+                    };
+                    assert_eq!(source.batches, pages);
+                } else if max == 1000 {
+                    assert_eq!(source.singles, 1 + 17);
+                }
+                answers.push(snap);
+            }
+            assert_eq!(answers[0], answers[1], "{max}");
+            match &answers[0] {
+                Ok((heads, _)) => assert_eq!((max, heads.len()), (1000, 1 + 17)),
+                Err(e) => assert!(max == 12 && e.contains("snapshot_too_large"), "{e}"),
+            }
         }
     }
 

@@ -769,13 +769,13 @@ impl Page<'_, '_> {
             if page.is_empty() {
                 break;
             }
-            for access in page {
-                cursor = Some(access.id.clone());
-                if access.retracted {
-                    continue;
-                }
-                // Admit metadata before fetching any observation payload, including
-                // the lookahead used to decide continuation or scan overflow.
+            // Admit metadata before fetching any observation payload, including
+            // the lookahead used to decide continuation or scan overflow: the
+            // page's accesses are admitted first, up to the first failure, and
+            // the admitted payloads are loaded by one batched call
+            // (`specs/ont/read-sql.md` R45), no more of them than the scan
+            // bound leaves room for.
+            let (admitted, mut failed) = crate::around::admit_page(&page, |access| {
                 let metadata = Object {
                     id: access.id.clone(),
                     scope: access.scope.clone(),
@@ -789,9 +789,29 @@ impl Page<'_, '_> {
                     },
                     ctx.now,
                 ) {
-                    Ok(Response::Ok { .. }) => {}
-                    Ok(Response::Refused { .. }) | Err(ont_core::Error::Unavailable) => continue,
-                    _ => return Err(Failure::Internal(internal!("authority_failure"))),
+                    Ok(Response::Ok { .. }) => Ok(true),
+                    Ok(Response::Refused { .. }) | Err(ont_core::Error::Unavailable) => Ok(false),
+                    _ => Err(Failure::Internal(internal!("authority_failure"))),
+                }
+            });
+            let room = usize::try_from((self.scan_limit as u64).saturating_sub(basis.scanned))
+                .unwrap_or(usize::MAX);
+            let wanted: Vec<usize> = (0..admitted.len())
+                .filter(|&i| admitted[i])
+                .take(room)
+                .collect();
+            let mut fetched = crate::around::prefetch(&page, &wanted, |w| tx.heads_after_access(w));
+            for (i, access) in page.into_iter().enumerate() {
+                cursor = Some(access.id.clone());
+                let Some(&admit) = admitted.get(i) else {
+                    if let Some(e) = failed.take() {
+                        return Err(e);
+                    }
+                    break;
+                };
+                // A retracted or refused access is skipped as before.
+                if !admit {
+                    continue;
                 }
                 if objects.len() == self.limit {
                     return Ok(true);
@@ -799,7 +819,8 @@ impl Page<'_, '_> {
                 if basis.scanned == self.scan_limit as u64 {
                     return Err(Refusal::new("result_too_large").into());
                 }
-                let head = match tx.head_after_access(&access) {
+                let fetched = fetched.get_mut(i).and_then(Option::take);
+                let head = match fetched.unwrap_or_else(|| tx.head_after_access(&access)) {
                     Ok(Some(head)) => head,
                     Ok(None) => continue,
                     Err(e) if e.code == ont_core::Error::ObservationTooLarge.code() => {

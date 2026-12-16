@@ -29,6 +29,7 @@ pub const OID_FLOAT4: u32 = 700;
 pub const OID_FLOAT8: u32 = 701;
 pub const OID_NUMERIC: u32 = 1700;
 pub const OID_JSONB: u32 = 3802;
+pub const OID_TEXT_ARRAY: u32 = 1009;
 
 /// A password: its bytes are zeroed on drop and never shown by `Debug`.
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -168,6 +169,30 @@ impl PgParam {
         Self {
             type_oid: OID_TEXT,
             value: Some(value.into()),
+        }
+    }
+    /// A `text[]` of `values` in the array's text form: each element
+    /// double-quoted, a backslash and `"` escaped by a backslash, so no element is
+    /// read as NULL or split (`specs/ont/store-pg.md` R31).
+    pub fn text_array<S: AsRef<str>>(values: &[S]) -> Self {
+        let mut literal = String::from("{");
+        for (i, v) in values.iter().enumerate() {
+            if i > 0 {
+                literal.push(',');
+            }
+            literal.push('"');
+            for c in v.as_ref().chars() {
+                if c == '\\' || c == '"' {
+                    literal.push('\\');
+                }
+                literal.push(c);
+            }
+            literal.push('"');
+        }
+        literal.push('}');
+        Self {
+            type_oid: OID_TEXT_ARRAY,
+            value: Some(literal),
         }
     }
     pub fn untyped(value: impl Into<String>) -> Self {

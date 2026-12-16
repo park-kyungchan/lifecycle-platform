@@ -158,6 +158,18 @@ pub(crate) trait AroundSource {
         scopes: &[Scope],
     ) -> Result<Vec<HeadAccess>, StoreRefusal>;
     fn head_after_access(&self, access: &HeadAccess) -> Result<Option<SchemaHead>, StoreRefusal>;
+    /// One answer per access, in order, each equal to [`head_after_access`]
+    /// of that access: a page of admitted accesses loaded at once
+    /// (`specs/ont/read-sql.md` R45). The second store core reads it in one
+    /// `heads_by_keys` call per `HEADS_BY_KEYS_MAX` accesses.
+    ///
+    /// [`head_after_access`]: AroundSource::head_after_access
+    fn heads_after_access(
+        &self,
+        accesses: &[HeadAccess],
+    ) -> Vec<Result<Option<SchemaHead>, StoreRefusal>> {
+        accesses.iter().map(|a| self.head_after_access(a)).collect()
+    }
     /// Whether a search reads an absent optional property of an
     /// Ontology-owned type as null (`specs/ont/read-sql.md` R11): only the
     /// second store core's search turns it on.
@@ -193,7 +205,22 @@ impl Reader<'_, '_> {
         }
     }
     fn load(&mut self, access: HeadAccess) -> Result<Option<Arc<SchemaHead>>, Failure> {
-        if access.retracted || !self.allowed(&access.id, &access.scope)? {
+        if access.retracted {
+            return Ok(None);
+        }
+        let allowed = self.allowed(&access.id, &access.scope)?;
+        self.load_admitted(access, allowed, None)
+    }
+    /// The rest of [`Reader::load`] once the access, not retracted, has
+    /// been admitted (`allowed`), its payload `fetched` beforehand by a
+    /// page's batched load or read here when absent.
+    fn load_admitted(
+        &mut self,
+        access: HeadAccess,
+        allowed: bool,
+        fetched: Option<Result<Option<SchemaHead>, StoreRefusal>>,
+    ) -> Result<Option<Arc<SchemaHead>>, Failure> {
+        if !allowed {
             return Ok(None);
         }
         if self.oversized.contains(&access.id) {
@@ -209,7 +236,11 @@ impl Reader<'_, '_> {
         if *count == SCAN_LIMIT {
             return Err(Refusal::new("result_too_large").into());
         }
-        let head = match self.tx.head_after_access(&access) {
+        let fetched = match fetched {
+            Some(fetched) => fetched,
+            None => self.tx.head_after_access(&access),
+        };
+        let head = match fetched {
             Ok(Some(head)) => head,
             Ok(None) => return Ok(None),
             Err(e) if e.code == ont_core::Error::ObservationTooLarge.code() => {
@@ -269,14 +300,78 @@ impl Reader<'_, '_> {
                 break;
             }
             after = page.last().map(|a| a.id.clone());
-            for access in page {
-                if let Some(head) = self.load(access)? {
+            // Admission first, for every access up to the first failure;
+            // then the admitted payloads of the page in one batched load
+            // (`specs/ont/read-sql.md` R45); then each access in order as
+            // `load` answers it.
+            let (admitted, failed) = admit_page(&page, |a| self.allowed(&a.id, &a.scope));
+            let wanted: Vec<usize> = (0..admitted.len())
+                .filter(|&i| {
+                    admitted[i]
+                        && !self.oversized.contains(&page[i].id)
+                        && !self.loaded.contains_key(&page[i].id)
+                })
+                .collect();
+            let mut fetched = prefetch(&page, &wanted, |w| self.tx.heads_after_access(w));
+            let mut failed = failed;
+            for (i, access) in page.into_iter().enumerate() {
+                let Some(&allowed) = admitted.get(i) else {
+                    if let Some(e) = failed.take() {
+                        return Err(e);
+                    }
+                    break;
+                };
+                let fetched = fetched.get_mut(i).and_then(Option::take);
+                if let Some(head) = self.load_admitted(access, allowed, fetched)? {
                     heads.push(head);
                 }
             }
         }
         Ok(heads)
     }
+}
+/// Pass one of a batched page (`specs/ont/read-sql.md` R45): the metadata
+/// admission of each access of `page` in order, a retracted access counted
+/// refused without asking, up to the first failure, which is answered with
+/// it. An access at or after the failure is neither admitted nor loaded.
+pub(crate) fn admit_page<E>(
+    page: &[HeadAccess],
+    mut admit: impl FnMut(&HeadAccess) -> Result<bool, E>,
+) -> (Vec<bool>, Option<E>) {
+    let mut admitted = Vec::with_capacity(page.len());
+    for access in page {
+        if access.retracted {
+            admitted.push(false);
+            continue;
+        }
+        match admit(access) {
+            Ok(ok) => admitted.push(ok),
+            Err(e) => return (admitted, Some(e)),
+        }
+    }
+    (admitted, None)
+}
+/// The payloads of the accesses of `page` at `wanted`, read by one call of
+/// `load` and set at their indexes; every other index holds none, and its
+/// payload, if needed, is read singly. An answer of the wrong length sets
+/// none.
+pub(crate) fn prefetch<T>(
+    page: &[HeadAccess],
+    wanted: &[usize],
+    load: impl FnOnce(&[HeadAccess]) -> Vec<T>,
+) -> Vec<Option<T>> {
+    let mut out: Vec<Option<T>> = (0..page.len()).map(|_| None).collect();
+    if wanted.is_empty() {
+        return out;
+    }
+    let accesses: Vec<HeadAccess> = wanted.iter().map(|&i| page[i].clone()).collect();
+    let answers = load(&accesses);
+    if answers.len() == wanted.len() {
+        for (&i, answer) in wanted.iter().zip(answers) {
+            out[i] = Some(answer);
+        }
+    }
+    out
 }
 fn refs<'a>(
     head: &'a SchemaHead,

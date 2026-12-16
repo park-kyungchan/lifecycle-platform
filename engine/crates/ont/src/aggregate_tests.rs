@@ -3,7 +3,7 @@ use super::*;
 use crate::sql::{SqlRead, TestStore as Store};
 use crate::store_types::{Append, CandidateCondition, HeadAccess, SchemaHead, StoreRefusal};
 use ont_core::{Id, Scope};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 fn schema() -> Value {
     json!({"format":"ontology-schema/v1","domain":"test","version":1,
@@ -87,6 +87,145 @@ impl AroundSource for Probe<'_, '_> {
         }
         AroundSource::head_after_access(self.tx, a)
     }
+}
+/// The second core's reads with a count of the single payload reads and
+/// the length of each batched one.
+struct Batches<'a, 'b> {
+    tx: &'a SqlRead<'b>,
+    singles: Cell<usize>,
+    batches: RefCell<Vec<usize>>,
+}
+impl AroundSource for Batches<'_, '_> {
+    fn schema_set(&self) -> &ont_core::schema::SchemaSet {
+        AroundSource::schema_set(self.tx)
+    }
+    fn head_access(&self, id: &Id) -> Result<Option<HeadAccess>, StoreRefusal> {
+        AroundSource::head_access(self.tx, id)
+    }
+    fn candidate_access(
+        &self,
+        ty: &str,
+        condition: Option<&CandidateCondition>,
+        now: u64,
+        limit: usize,
+        after: Option<&Id>,
+        scopes: &[Scope],
+    ) -> Result<Vec<HeadAccess>, StoreRefusal> {
+        AroundSource::candidate_access(self.tx, ty, condition, now, limit, after, scopes)
+    }
+    fn head_after_access(&self, a: &HeadAccess) -> Result<Option<SchemaHead>, StoreRefusal> {
+        self.singles.set(self.singles.get() + 1);
+        AroundSource::head_after_access(self.tx, a)
+    }
+    fn heads_after_access(
+        &self,
+        accesses: &[HeadAccess],
+    ) -> Vec<Result<Option<SchemaHead>, StoreRefusal>> {
+        assert!(
+            accesses
+                .iter()
+                .all(|a| !a.retracted && a.native_key_public()),
+            "a refused or retracted access reached a batched load"
+        );
+        self.batches.borrow_mut().push(accesses.len());
+        AroundSource::heads_after_access(self.tx, accesses)
+    }
+}
+trait PublicKey {
+    fn native_key_public(&self) -> bool;
+}
+impl PublicKey for HeadAccess {
+    /// The synthetic rows of `batch_store` name their hidden keys `h…`.
+    fn native_key_public(&self) -> bool {
+        !self.id.native_key.starts_with('h')
+    }
+}
+/// 300 readable rows after 5 hidden ones, in key order: the read scopes leave
+/// the hidden ones out of the candidates, two pages of 256 and 44.
+fn batch_store() -> Store {
+    let mut store = memory(&schema());
+    let mut rows: Vec<Append> = (0..5).map(|i| row(&format!("h{i}"), true)).collect();
+    rows.extend((0..300).map(|i| row(&format!("p{i:03}"), false)));
+    store.append_schema(&rows, 10).unwrap();
+    store
+}
+#[test]
+fn search_page_loads_in_one_batch() {
+    // spec: specs/ont/read-sql.md#R45
+    let mut store = batch_store();
+    store
+        .read_schema(|tx| {
+            let principal = crate::principal::Principal::bind(tx.schema_set()).unwrap();
+            let ctx = Context::new("unused".into(), 10);
+            let search = |source: &dyn AroundSource, limit: usize, scan_limit: usize| {
+                let req = search::SearchRequest::parse(
+                    json!({"object_type":"node","limit":limit})
+                        .to_string()
+                        .as_bytes(),
+                )
+                .unwrap();
+                crate::cli::render(
+                    search::read_search(&ctx, &req, limit, scan_limit, source, &principal),
+                    10,
+                )
+                .stdout
+            };
+            for (limit, scan_limit, pages) in [
+                (1000, SCAN_LIMIT, vec![256, 44]),
+                (10, SCAN_LIMIT, vec![256]),
+                (1000, 20, vec![20]),
+            ] {
+                let batches = Batches {
+                    tx,
+                    singles: Cell::new(0),
+                    batches: RefCell::new(vec![]),
+                };
+                let single = Probe {
+                    tx,
+                    metadata: Cell::new(0),
+                    payload: Cell::new(0),
+                    poison: false,
+                };
+                // The per-access loop of the trait's default answers alike.
+                let batched = search(&batches, limit, scan_limit);
+                assert_eq!(
+                    batched,
+                    search(&single, limit, scan_limit),
+                    "{limit} {scan_limit}"
+                );
+                assert_eq!(*batches.batches.borrow(), pages, "{limit} {scan_limit}");
+                assert_eq!(batches.singles.get(), 0);
+                let a: Value = serde_json::from_str(&batched).unwrap();
+                if scan_limit == 20 {
+                    assert_eq!(a["code"], "result_too_large");
+                } else {
+                    assert_eq!(
+                        a["result"]["objects"].as_array().unwrap().len(),
+                        limit.min(300)
+                    );
+                    assert_eq!(a["result"]["basis"]["scanned"], limit.min(300));
+                }
+            }
+            // Aggregate loads the same pages by one batched call each.
+            let batches = Batches {
+                tx,
+                singles: Cell::new(0),
+                batches: RefCell::new(vec![]),
+            };
+            let single = Probe {
+                tx,
+                metadata: Cell::new(0),
+                payload: Cell::new(0),
+                poison: false,
+            };
+            let batched = read(&request(&["status"]), &batches).stdout;
+            assert_eq!(batched, read(&request(&["status"]), &single).stdout);
+            assert_eq!(*batches.batches.borrow(), vec![256, 44]);
+            assert_eq!((batches.singles.get(), single.payload.get()), (0, 300));
+            let a: Value = serde_json::from_str(&batched).unwrap();
+            assert_eq!(a["result"]["basis"]["scanned"], 300);
+        })
+        .unwrap();
 }
 #[test]
 fn example_zero_buckets_two_keys_and_unresolved() {

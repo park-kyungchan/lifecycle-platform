@@ -1,10 +1,11 @@
 //! The write transaction: appends, the action log and function calls.
 use crate::read::{
-    ActionLogQuery, AppliedAction, DomainRead, Head, HeadAccess, HistoryRow, InstallProvenance,
-    LoggedAction, ObjectViewRow, RefusedAction, RefusedActionsQuery, Snapshot, count_applied,
-    decode_word, read_action_log_page, read_head, read_head_access, read_head_row, read_history,
-    read_history_page, read_last_applied_seq, read_latest_install_provenance, read_live_keys,
-    read_logged, read_object_view_page, read_refused_actions_page, read_scan_heads, word,
+    ActionLogQuery, AppliedAction, DomainRead, Head, HeadAccess, HeadWithRow, HistoryRow,
+    InstallProvenance, LoggedAction, ObjectViewRow, RefusedAction, RefusedActionsQuery, Snapshot,
+    count_applied, decode_word, read_action_log_page, read_head, read_head_access, read_head_row,
+    read_heads_by_keys, read_history, read_history_page, read_last_applied_seq,
+    read_latest_install_provenance, read_live_keys, read_logged, read_object_view_page,
+    read_refused_actions_page, read_scan_heads, word,
 };
 use crate::select::{
     SelectRefusal, SelectRows, run_select as select_run, types_read as select_types,
@@ -593,6 +594,9 @@ impl DomainRead for Write<'_> {
     }
     fn head_row(&self, head: &Head) -> Result<HistoryRow, Refusal> {
         read_head_row(&self.tx, self.domain, head)
+    }
+    fn heads_by_keys(&self, keys: &[(&str, &str)]) -> Result<Vec<HeadWithRow>, Refusal> {
+        read_heads_by_keys(&self.tx, self.domain, keys)
     }
     fn head_access(&self, object_type: &str, key: &str) -> Result<Option<HeadAccess>, Refusal> {
         read_head_access(&self.tx, self.domain, object_type, key)

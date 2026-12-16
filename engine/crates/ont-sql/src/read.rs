@@ -208,12 +208,29 @@ pub(crate) fn read_head(
     let Some((fields, revision, sequence, scope, retracted)) = row else {
         return Ok(None);
     };
+    head_of(
+        domain,
+        object_type,
+        key,
+        (fields, revision, sequence, scope, retracted),
+    )
+    .map(Some)
+}
+
+/// The columns `fields`, `revision`, `sequence`, `scope` and `retracted` of a
+/// `heads` row, as read.
+type HeadRaw = (String, String, i64, String, i64);
+
+/// One head decoded from its row: fields with an empty name, a retracted head
+/// with fields, or a scope not of `domain` is `store_failure`.
+fn head_of(domain: &str, object_type: &str, key: &str, raw: HeadRaw) -> Result<Head, Refusal> {
+    let (fields, revision, sequence, scope, retracted) = raw;
     let retracted = decode_retracted(retracted)?;
     let fields: BTreeMap<String, Knowledge> = decode(&fields)?;
     if fields.keys().any(String::is_empty) || (retracted && !fields.is_empty()) {
         return Err(Refusal::store_failure());
     }
-    Ok(Some(Head {
+    Ok(Head {
         object_type: object_type.to_string(),
         key: key.to_string(),
         fields,
@@ -221,7 +238,7 @@ pub(crate) fn read_head(
         sequence,
         scope: decode_scope(&scope, domain)?,
         retracted,
-    }))
+    })
 }
 
 /// Admission metadata of an object's head without reading or decoding `fields`.
@@ -593,23 +610,6 @@ fn query_history_rows(
     values: impl rusqlite::Params,
 ) -> Result<Vec<HistoryRow>, Refusal> {
     let mut stmt = db(connection.prepare(sql))?;
-    type Raw = (
-        i64,
-        String,
-        String,
-        String,
-        String,
-        i64,
-        i64,
-        String,
-        Option<String>,
-        String,
-        String,
-        String,
-        i64,
-        i64,
-        String,
-    );
     let raw = db(stmt.query_map(values, |r| {
         Ok((
             r.get(0)?,
@@ -631,45 +631,69 @@ fn query_history_rows(
     }))?;
     let mut rows = Vec::new();
     for r in raw {
-        let (
-            sequence,
-            object_type,
-            key,
-            revision,
-            source_revision,
-            observed_at,
-            fresh_until,
-            change,
-            supersedes,
-            coverage,
-            changes,
-            lineage,
-            ingested_at,
-            schema_version,
-            sha256,
-        ): Raw = db(r)?;
-        rows.push(HistoryRow {
-            sequence,
-            object_type,
-            key,
-            revision,
-            source_revision,
-            observed_at: to_u64(observed_at)?,
-            fresh_until: to_u64(fresh_until)?,
-            change: decode_word(change)?,
-            supersedes,
-            coverage: decode_word(coverage)?,
-            changes: decode(&changes)?,
-            lineage: decode(&lineage)?,
-            ingested_at: to_u64(ingested_at)?,
-            schema: SchemaPin {
-                domain: domain.to_string(),
-                version: to_u64(schema_version)?,
-                sha256,
-            },
-        });
+        rows.push(history_row(domain, db(r)?)?);
     }
     Ok(rows)
+}
+
+/// The columns of `ROW_SQL`, as read.
+type HistoryRaw = (
+    i64,
+    String,
+    String,
+    String,
+    String,
+    i64,
+    i64,
+    String,
+    Option<String>,
+    String,
+    String,
+    String,
+    i64,
+    i64,
+    String,
+);
+
+/// One history row decoded from the columns of `ROW_SQL`.
+fn history_row(domain: &str, raw: HistoryRaw) -> Result<HistoryRow, Refusal> {
+    let (
+        sequence,
+        object_type,
+        key,
+        revision,
+        source_revision,
+        observed_at,
+        fresh_until,
+        change,
+        supersedes,
+        coverage,
+        changes,
+        lineage,
+        ingested_at,
+        schema_version,
+        sha256,
+    ) = raw;
+    Ok(HistoryRow {
+        sequence,
+        object_type,
+        key,
+        revision,
+        source_revision,
+        observed_at: to_u64(observed_at)?,
+        fresh_until: to_u64(fresh_until)?,
+        change: decode_word(change)?,
+        supersedes,
+        coverage: decode_word(coverage)?,
+        changes: decode(&changes)?,
+        lineage: decode(&lineage)?,
+        ingested_at: to_u64(ingested_at)?,
+        schema: SchemaPin {
+            domain: domain.to_string(),
+            version: to_u64(schema_version)?,
+            sha256,
+        },
+    })
 }
 
 /// The history rows a `WHERE` clause over `h` selects, decoded, in `sequence` order.
@@ -835,6 +859,12 @@ pub trait DomainRead {
     /// The history row of a head: the row with its `sequence`, of its object
     /// and revision; none is `store_failure`.
     fn head_row(&self, head: &Head) -> Result<HistoryRow, Refusal>;
+    /// The heads of `keys` (`(object_type, key)` pairs, at most
+    /// [`HEADS_BY_KEYS_MAX`], more refused before any read) in their order,
+    /// each with its history row as `head_row` answers it, none for an
+    /// unknown object, a pair's own refusal in its slot; one statement a
+    /// call (`specs/ont/store-sql.md` R43).
+    fn heads_by_keys(&self, keys: &[(&str, &str)]) -> Result<Vec<HeadWithRow>, Refusal>;
     /// Admission metadata (`scope`, `retracted`) of one head without decoding `fields`.
     fn head_access(&self, object_type: &str, key: &str) -> Result<Option<HeadAccess>, Refusal>;
     /// Heads of `object_type` in key order (retracted included), after `after_key`, up to `limit`.
@@ -905,6 +935,9 @@ impl DomainRead for Snapshot {
     }
     fn head_row(&self, head: &Head) -> Result<HistoryRow, Refusal> {
         Snapshot::head_row(self, head)
+    }
+    fn heads_by_keys(&self, keys: &[(&str, &str)]) -> Result<Vec<HeadWithRow>, Refusal> {
+        read_heads_by_keys(&self.connection, &self.domain, keys)
     }
     fn head_access(&self, object_type: &str, key: &str) -> Result<Option<HeadAccess>, Refusal> {
         read_head_access(&self.connection, &self.domain, object_type, key)
@@ -1000,16 +1033,129 @@ pub(crate) fn read_head_row(
 ) -> Result<HistoryRow, Refusal> {
     let mut rows = rows_where(connection, domain, "h.sequence=?1", params![head.sequence])?;
     match rows.pop() {
-        Some(row)
-            if rows.is_empty()
-                && row.object_type == head.object_type
-                && row.key == head.key
-                && row.revision == head.revision =>
-        {
-            Ok(row)
-        }
+        Some(row) if rows.is_empty() && row_of(head, &row) => Ok(row),
         _ => Err(Refusal::store_failure()),
     }
+}
+
+/// Whether `row` is the history row of `head`: of its object and revision.
+fn row_of(head: &Head, row: &HistoryRow) -> bool {
+    row.object_type == head.object_type && row.key == head.key && row.revision == head.revision
+}
+
+/// At most this many `(object_type, key)` pairs a `heads_by_keys` call reads
+/// (`specs/ont/store-sql.md` R43); more is refused before any read.
+pub const HEADS_BY_KEYS_MAX: usize = 1000;
+
+/// The answer of one pair of `heads_by_keys`: the head (a retracted one too)
+/// with its history row as `head_row` answers it, none for an unknown
+/// object, or the refusal that pair alone would get.
+pub type HeadWithRow = Result<Option<(Head, HistoryRow)>, Refusal>;
+
+/// The heads of `keys` with their history rows, in the order of `keys`, by
+/// one statement (`specs/ont/store-sql.md` R43): the pairs bound as a
+/// `VALUES` list joined to `heads`, `history` and `schema_installs`.
+pub(crate) fn read_heads_by_keys(
+    connection: &Connection,
+    domain: &str,
+    keys: &[(&str, &str)],
+) -> Result<Vec<HeadWithRow>, Refusal> {
+    if keys.len() > HEADS_BY_KEYS_MAX {
+        return Err(Refusal::new("limit_too_large"));
+    }
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let values = (0..keys.len())
+        .map(|i| format!("({i},?{},?{})", 2 * i + 1, 2 * i + 2))
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql = format!(
+        "WITH k(i,t,ky) AS (VALUES {values}) \
+         SELECT k.i,hd.fields,hd.revision,hd.sequence,hd.scope,hd.retracted,\
+         h.sequence,h.type,h.key,h.revision,h.source_revision,h.observed_at,h.fresh_until,\
+         h.change,h.supersedes,h.coverage,h.fields,h.lineage,h.ingested_at,h.schema_version,\
+         s.sha256 \
+         FROM k CROSS JOIN heads hd ON hd.type=k.t AND hd.key=k.ky \
+         LEFT JOIN history h ON h.sequence=hd.sequence \
+         LEFT JOIN schema_installs s ON s.version=h.schema_version"
+    );
+    let mut stmt = db(connection.prepare(&sql))?;
+    let bound = keys.iter().flat_map(|(t, k)| [*t, *k]);
+    let raw = db(stmt.query_map(params_from_iter(bound), |r| {
+        (0..21)
+            .map(|c| r.get::<_, SqlValue>(c))
+            .collect::<rusqlite::Result<Vec<SqlValue>>>()
+    }))?;
+    let mut slots: Vec<Option<HeadWithRow>> = (0..keys.len()).map(|_| None).collect();
+    for r in raw {
+        let cells = db(r)?;
+        let slot = match cells.first() {
+            Some(SqlValue::Integer(i)) => usize::try_from(*i).ok(),
+            _ => None,
+        };
+        let Some((slot, (object_type, key))) =
+            slot.and_then(|i| Some((slots.get_mut(i)?, keys.get(i)?)))
+        else {
+            return Err(Refusal::store_failure());
+        };
+        // A second row for one pair cannot be (`heads` and `history` keys).
+        *slot = Some(match slot {
+            Some(_) => Err(Refusal::store_failure()),
+            None => head_with_row(domain, object_type, key, &cells),
+        });
+    }
+    Ok(slots
+        .into_iter()
+        .map(|slot| slot.unwrap_or(Ok(None)))
+        .collect())
+}
+
+/// One row of `read_heads_by_keys` decoded as `head` then `head_row` would.
+fn head_with_row(domain: &str, object_type: &str, key: &str, cells: &[SqlValue]) -> HeadWithRow {
+    let text = |c: usize| match cells.get(c) {
+        Some(SqlValue::Text(s)) => Ok(s.clone()),
+        _ => Err(Refusal::store_failure()),
+    };
+    let int = |c: usize| match cells.get(c) {
+        Some(SqlValue::Integer(i)) => Ok(*i),
+        _ => Err(Refusal::store_failure()),
+    };
+    let head = head_of(
+        domain,
+        object_type,
+        key,
+        (text(1)?, text(2)?, int(3)?, text(4)?, int(5)?),
+    )?;
+    let supersedes = match cells.get(14) {
+        Some(SqlValue::Null) => None,
+        Some(SqlValue::Text(s)) => Some(s.clone()),
+        _ => return Err(Refusal::store_failure()),
+    };
+    let row = history_row(
+        domain,
+        (
+            int(6)?,
+            text(7)?,
+            text(8)?,
+            text(9)?,
+            text(10)?,
+            int(11)?,
+            int(12)?,
+            text(13)?,
+            supersedes,
+            text(15)?,
+            text(16)?,
+            text(17)?,
+            int(18)?,
+            int(19)?,
+            text(20)?,
+        ),
+    )?;
+    if !row_of(&head, &row) {
+        return Err(Refusal::store_failure());
+    }
+    Ok(Some((head, row)))
 }
 
 /// One row of `action_log` found by its action id (`specs/ont/store-sql.md` R30).
