@@ -99,6 +99,15 @@ else
   mkdir -m 0700 -- "$work_dir/gnupg"
 fi
 
+# Best-effort pre-launch of gpg-agent inside the ephemeral GNUPGHOME before running gpg,
+# reducing autostart races under concurrent CPU load while remaining compatible with callers
+# that provide fake gpg/gpgconf binaries or paths without a live gpg-agent.
+warm_gpg_agent() {
+  local homedir=$1
+  env -u GPG_AGENT_INFO -u GPG_TTY -u DISPLAY -u DBUS_SESSION_BUS_ADDRESS \
+    GNUPGHOME="$homedir" gpgconf --launch gpg-agent > /dev/null 2>&1 || true
+}
+
 base=$remote
 case "$base" in *:|*/) ;; *) base=$base/ ;; esac
 
@@ -127,16 +136,40 @@ fi
 
 # 3. Fetch decryption key from Secret Manager into ephemeral /dev/shm GNUPGHOME (never echoed or written elsewhere).
 if [ -z "$fail_code" ]; then
-  if ! (gcloud secrets versions access latest --secret "$secret" --project "$project" 2> /dev/null \
-    | GNUPGHOME="$work_dir/gnupg" gpg --batch --no-tty --quiet --import > /dev/null 2>&1); then
+  if ! gcloud secrets versions access latest --secret "$secret" --project "$project" > "$work_dir/key.asc" 2> /dev/null \
+    || [ ! -s "$work_dir/key.asc" ]; then
+    rm -f -- "$work_dir/key.asc"
     fail_code=key_import_failed
+  else
+    imported=0
+    for attempt in 1 2 3; do
+      warm_gpg_agent "$work_dir/gnupg"
+      if env -u GPG_AGENT_INFO -u GPG_TTY -u DISPLAY -u DBUS_SESSION_BUS_ADDRESS \
+        GNUPGHOME="$work_dir/gnupg" gpg --batch --no-tty --quiet \
+        --ignore-time-conflict --ignore-valid-from \
+        --import < "$work_dir/key.asc" > /dev/null 2>&1; then
+        imported=1
+        break
+      fi
+      env -u GPG_AGENT_INFO -u GPG_TTY -u DISPLAY -u DBUS_SESSION_BUS_ADDRESS \
+        GNUPGHOME="$work_dir/gnupg" gpgconf --kill gpg-agent > /dev/null 2>&1 || true
+      sleep 0.2
+    done
+    rm -f -- "$work_dir/key.asc"
+    if [ "$imported" -ne 1 ]; then
+      fail_code=key_import_failed
+    fi
   fi
 fi
 
 # 4. Decrypt backup inside /dev/shm.
 if [ -z "$fail_code" ]; then
+  warm_gpg_agent "$work_dir/gnupg"
   # gpg's own diagnostics (no key material) go to stderr on failure so a failed run names its cause.
-  if ! GNUPGHOME="$work_dir/gnupg" gpg --batch --no-tty --quiet --output "$work_dir/work.sqlite" \
+  if ! env -u GPG_AGENT_INFO -u GPG_TTY -u DISPLAY -u DBUS_SESSION_BUS_ADDRESS \
+    GNUPGHOME="$work_dir/gnupg" gpg --batch --no-tty --quiet \
+    --ignore-time-conflict --ignore-valid-from \
+    --output "$work_dir/work.sqlite" \
     --decrypt "$work_dir/backup.sqlite.gpg" < /dev/null > /dev/null 2> "$work_dir/gpg-decrypt.err" \
     || [ ! -s "$work_dir/work.sqlite" ]; then
     fail_code=decrypt_failed
