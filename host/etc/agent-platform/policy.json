@@ -327,44 +327,12 @@
     },
     "order": [
       [
-        "agy",
-        "gemini-4-hydrogen-low"
-      ],
-      [
-        "agy",
-        "gemini-4-hydrogen-medium"
-      ],
-      [
-        "agy",
-        "gemini-4-hydrogen-high"
-      ],
-      [
         "claude",
         "sonnet"
       ],
       [
-        "codex",
-        "gpt-6.1-terra"
-      ],
-      [
-        "agy",
-        "gemini-4-neon-low"
-      ],
-      [
-        "agy",
-        "gemini-4-neon-medium"
-      ],
-      [
         "claude",
         "opus"
-      ],
-      [
-        "agy",
-        "gemini-4-neon-high"
-      ],
-      [
-        "codex",
-        "gpt-6.2-sol"
       ]
     ],
     "large_lines": 500,
@@ -377,8 +345,8 @@
       "default": {
         "small": {
           "implementer": [
-            "agy",
-            "gemini-4-hydrogen-low"
+            "claude",
+            "sonnet"
           ],
           "verifier": [
             "claude",
@@ -421,8 +389,8 @@
       "instructions": {
         "small": {
           "implementer": [
-            "agy",
-            "gemini-4-hydrogen-low"
+            "claude",
+            "sonnet"
           ],
           "verifier": [
             "claude",
@@ -443,8 +411,8 @@
       "removal": {
         "small": {
           "implementer": [
-            "agy",
-            "gemini-4-hydrogen-low"
+            "claude",
+            "sonnet"
           ],
           "verifier": [
             "claude",
@@ -465,8 +433,8 @@
       "config": {
         "small": {
           "implementer": [
-            "agy",
-            "gemini-4-hydrogen-low"
+            "claude",
+            "sonnet"
           ],
           "verifier": [
             "claude",
@@ -487,8 +455,8 @@
       "import": {
         "small": {
           "implementer": [
-            "agy",
-            "gemini-4-hydrogen-low"
+            "claude",
+            "sonnet"
           ],
           "verifier": [
             "claude",
@@ -509,8 +477,8 @@
       "typescript": {
         "small": {
           "implementer": [
-            "agy",
-            "gemini-4-hydrogen-low"
+            "claude",
+            "sonnet"
           ],
           "verifier": [
             "claude",
@@ -531,8 +499,8 @@
       "script": {
         "small": {
           "implementer": [
-            "agy",
-            "gemini-4-hydrogen-low"
+            "claude",
+            "sonnet"
           ],
           "verifier": [
             "claude",
@@ -553,8 +521,8 @@
       "python": {
         "small": {
           "implementer": [
-            "agy",
-            "gemini-4-hydrogen-low"
+            "claude",
+            "sonnet"
           ],
           "verifier": [
             "claude",
@@ -580,19 +548,19 @@
     }
   },
   "writer": {
-    "runtime": "agy",
-    "model": "gemini-4-hydrogen-high",
+    "runtime": "claude",
+    "model": "sonnet",
     "effort": "high",
     "permission_mode": "bypassPermissions",
     "timeout_seconds": 2400,
     "small": {
-      "runtime": "agy",
-      "model": "gemini-4-hydrogen-high",
+      "runtime": "claude",
+      "model": "sonnet",
       "effort": "high"
     },
     "large": {
-      "runtime": "agy",
-      "model": "gemini-4-neon-high",
+      "runtime": "claude",
+      "model": "opus",
       "effort": "high"
     }
   },
@@ -607,56 +575,16 @@
     "tiers": {
       "large": [
         {
-          "runtime": "codex",
-          "model": "gpt-6.2-sol",
-          "effort": "high"
-        },
-        {
-          "runtime": "agy",
-          "model": "gemini-4-neon-high",
-          "effort": "high"
-        },
-        {
-          "runtime": "agy",
-          "model": "gemini-4-neon-low",
-          "effort": "low"
-        },
-        {
           "runtime": "claude",
           "model": "opus",
-          "effort": "high"
-        },
-        {
-          "runtime": "agy",
-          "model": "claude-opus-5-5-high",
           "effort": "high"
         }
       ],
       "medium": [
         {
-          "runtime": "codex",
-          "model": "gpt-6.1-terra",
-          "effort": "high"
-        },
-        {
-          "runtime": "agy",
-          "model": "gemini-4-hydrogen-high",
-          "effort": "high"
-        },
-        {
-          "runtime": "agy",
-          "model": "gemini-4-hydrogen-low",
-          "effort": "low"
-        },
-        {
           "runtime": "claude",
           "model": "sonnet",
           "effort": "high"
-        },
-        {
-          "runtime": "agy",
-          "model": "claude-sonnet-5-5-low",
-          "effort": "low"
         }
       ]
     }
