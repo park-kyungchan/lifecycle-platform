@@ -207,7 +207,7 @@ rm -f /var/lib/agent-platform/deliver/etc.tip
 
 ## The PC checks engine
 
-With the member `pc` (`specs/ap/deliver.md` R60 to R63), after every call that ends `current` or `installed` and is not a rollback, delivery pushes the host's installed `ont` binary over `tailscale ssh` to the PC checks account (`apcheck@ap-checks`, and nowhere else on the PC: `ap` refuses any SSH user other than `apcheck`), recording one `install` object on host `pc` with digest and `--version` readback and automatic rollback to `.before-<12 hex>`. An offline PC ends the `pc` step `unreachable` and never changes the VPS call's `end`, `code` or exit.
+With the member `pc` (`specs/ap/deliver.md` R60 to R63), after every call that ends `current` or `installed` and is not a rollback, delivery pushes the host's installed `ont` binary over `tailscale ssh` to the PC checks account (`apcheck@ap-checks`) and, with the member `pc_stage`, the same bytes to the PC stage account (`apstage@ap-stages`, bin `/home/apstage/.cargo/bin/ont`, host `pc-stage`), and nowhere else on the PC: the SSH users are `apcheck` and `apstage`, and `ap` refuses any other (`root` included), recording one `install` object per target (on host `pc`, and on host `pc-stage` for `pc_stage`, each with its own attempts, limits and request ids) with digest and `--version` readback and automatic rollback to `.before-<12 hex>`. An offline PC ends the `pc` step `unreachable` and never changes the VPS call's `end`, `code` or exit.
 
 Add the member `pc` to `/etc/agent-platform/deliver.json` once, after delivery installed an `ap` that knows it (keeping existing members such as `checkouts`):
 
@@ -222,6 +222,8 @@ python3 -I -c 'import json; print(sorted(json.load(open("/etc/agent-platform/del
 ```
 
 Read the state in `last.json` or the journal (`r.get("pc")`: `host`, `target`, `from`, `to`, `sha256`, `install`, `result`, `code`). Undo: remove the `pc` member from `/etc/agent-platform/deliver.json` after checking with `ap deliver check`.
+
+The member `pc_stage` is added the same way, and read back with `tailscale ssh apstage@ap-stages /home/apstage/.cargo/bin/ont --version`, as `host/deployments/pc-stage-account/README.md` ("The engine and the authors' cargo") says.
 
 The user's own account on the PC is never pushed to from the VPS; the user updates their own `ap` and `ont` binaries by running `scripts/pc-pull.sh` directly on the PC (`specs/ap/deliver.md` R64).
 

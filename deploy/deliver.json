@@ -18,6 +18,11 @@
     "ssh": "apcheck@ap-checks",
     "bin": "/home/apcheck/.cargo/bin/ont"
   },
+  "pc_stage": {
+    "host": "pc-stage",
+    "ssh": "apstage@ap-stages",
+    "bin": "/home/apstage/.cargo/bin/ont"
+  },
   "cloud": {
     "host": "cloud",
     "ssh": "apcheck@gce-checks",
