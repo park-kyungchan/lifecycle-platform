@@ -1154,18 +1154,7 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
     );
     assert_eq!(
         p["routing"]["order"],
-        json!([
-            ["agy", "gemini-4-hydrogen-low"],
-            ["agy", "gemini-4-hydrogen-medium"],
-            ["agy", "gemini-4-hydrogen-high"],
-            ["claude", "sonnet"],
-            ["codex", "gpt-6.1-terra"],
-            ["agy", "gemini-4-neon-low"],
-            ["agy", "gemini-4-neon-medium"],
-            ["claude", "opus"],
-            ["agy", "gemini-4-neon-high"],
-            ["codex", "gpt-6.2-sol"]
-        ])
+        json!([["claude", "sonnet"], ["claude", "opus"]])
     );
     let map = p["routing"]["map"]
         .as_object()
@@ -1180,12 +1169,10 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
         for size in ["small", "large"] {
             for role in ["implementer", "verifier"] {
                 let tier = &row[size][role];
-                // Claude-first (owner request act-rq-ffbbfe514d36e92f76533af66d847a12): schema units run
-                // implementer and verifier on claude/opus; other kinds start small agy implementers and large
-                // claude/sonnet implementers, verified on claude/opus.
+                // Claude only: schema units run implementer and verifier on claude/opus; every other kind runs
+                // its implementers on claude/sonnet, verified on claude/opus; no row names agy or codex.
                 let lowest = match (kind.as_str(), size, role) {
                     ("schema", _, _) => json!(["claude", "opus"]),
-                    (_, "small", "implementer") => json!(["agy", "gemini-4-hydrogen-low"]),
                     (_, _, "implementer") => json!(["claude", "sonnet"]),
                     _ => json!(["claude", "opus"]),
                 };
@@ -1263,6 +1250,14 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
     assert!(r.guarded.contains(&"engine/**".to_owned()));
     // Multi-provider quota_routing tiers (large + medium), all efforts <= high.
     assert_eq!(p["quota_routing"]["min_remaining_percent"], json!(15));
+    // Claude only: each tier keeps its claude entry alone.
+    assert_eq!(
+        p["quota_routing"]["tiers"],
+        json!({
+            "large": [{"runtime": "claude", "model": "opus", "effort": "high"}],
+            "medium": [{"runtime": "claude", "model": "sonnet", "effort": "high"}]
+        })
+    );
     for tier_name in ["large", "medium"] {
         let entries = p["quota_routing"]["tiers"][tier_name]
             .as_array()
@@ -1292,19 +1287,19 @@ fn r12_the_repository_policy_sets_every_stage_compaction() {
     assert_eq!(
         p["writer"],
         json!({
-            "runtime": "agy",
-            "model": "gemini-4-hydrogen-high",
+            "runtime": "claude",
+            "model": "sonnet",
             "effort": "high",
             "permission_mode": "bypassPermissions",
             "timeout_seconds": 2400,
             "small": {
-                "runtime": "agy",
-                "model": "gemini-4-hydrogen-high",
+                "runtime": "claude",
+                "model": "sonnet",
                 "effort": "high"
             },
             "large": {
-                "runtime": "agy",
-                "model": "gemini-4-neon-high",
+                "runtime": "claude",
+                "model": "opus",
                 "effort": "high"
             }
         })
