@@ -67,7 +67,8 @@ PROTECTED_TREES = (
     "host",
 )
 
-PAGE_TEXT_MEMBERS = ("objective", "interface", "invariants", "not_built", "notes", "verifier_questions")
+# A unit's `notes` is restricted (ontology/work.schema.json) and never answered by the export read below.
+PAGE_TEXT_MEMBERS = ("objective", "interface", "invariants", "not_built", "verifier_questions")
 PAGE_MEMBERS = (
     "objective",
     "interface",
@@ -77,7 +78,6 @@ PAGE_MEMBERS = (
     "write_set",
     "read_first",
     "specs",
-    "notes",
     "verifier_questions",
 )
 
@@ -273,6 +273,15 @@ def engine(store):
     e = L.Engine(store, AGENT)
     e.env = dict(os.environ)
     return e
+
+
+# The units whose pages the requests carry, read with the export projection (lib.py, EXPORT; evals/batch/README.md,
+# the export rule): no property the schema marks restricted reaches a request.
+READ = {"export": True}
+
+
+def search_units(eng):
+    return M.search_units(eng, READ)
 
 
 def read_findings(eng):

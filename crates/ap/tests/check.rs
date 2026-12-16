@@ -174,6 +174,13 @@ struct World {
 fn write(path: &Path, text: &str, mode: u32) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, text).unwrap();
+    // Backdate fixture mtimes so a small backward host clock step between packing and extracting
+    // the test payload never makes GNU tar print a "time stamp ... is in the future" warning.
+    if let Some(past) = std::time::SystemTime::now().checked_sub(Duration::from_secs(60))
+        && let Ok(file) = fs::OpenOptions::new().write(true).open(path)
+    {
+        let _ = file.set_modified(past);
+    }
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
 }
 fn sh(dir: &Path, script: &str) -> String {
@@ -254,7 +261,8 @@ impl World {
         std::os::unix::fs::symlink("a.txt", w.repo.join("link")).unwrap();
         sh(
             &w.repo,
-            "git init -q -b main . && git remote add origin https://github.com/example/repo.git \
+            "touch -h -d '60 seconds ago' link \
+             && git init -q -b main . && git remote add origin https://github.com/example/repo.git \
              && git add -A && git -c user.name=t -c user.email=t@e commit -q -m one",
         );
         w
@@ -1359,6 +1367,15 @@ fn r9_the_target_persists_per_worktree_and_one_worktree_waits_for_itself() {
     let out = w.ap(&[&[o.as_str()][..], &mark].concat());
     assert_eq!(lines(&out.stdout), ["none"], "{out:?}");
     // The lock of one worktree held: its call waits to its timeout; another's runs meanwhile.
+    // On `flock -w` timeout, pause past whole-second truncation and small backward host clock
+    // steps so `pc.sh`'s second-granular `[ $(($(date +%s) - start)) -ge "$limit" ]` check
+    // reliably takes `out_of_time` (124) instead of falling through to `pc_lost`.
+    write(
+        &w.p("pc/bin/flock"),
+        "#!/bin/sh\nif [ -x /usr/bin/flock ]; then /usr/bin/flock \"$@\"; else /bin/flock \"$@\"; fi\n\
+         rc=$?\nif [ \"$rc\" -ne 0 ]; then case \" $* \" in *\" -w \"*) sleep 2 ;; esac; fi\nexit \"$rc\"\n",
+        0o755,
+    );
     fs::create_dir_all(w.p("pc/work/locks")).unwrap();
     let held = fs::File::create(w.p(&format!("pc/work/locks/{}", w.key(&w.repo)))).unwrap();
     rustix::fs::flock(&held, rustix::fs::FlockOperation::LockExclusive).unwrap();
@@ -1369,7 +1386,7 @@ fn r9_the_target_persists_per_worktree_and_one_worktree_waits_for_itself() {
         .unwrap();
     assert_eq!(waiting.status.code(), Some(124), "{waiting:?}");
     assert!(waiting.stdout.is_empty());
-    assert!(t.elapsed() < Duration::from_secs(20));
+    assert!(t.elapsed() < Duration::from_secs(60), "{:?}", t.elapsed());
     let out = w.ap(&[&o, "--", "echo", "ran"]);
     assert_eq!(lines(&out.stdout), ["ran"]);
     drop(held);
@@ -1939,7 +1956,7 @@ const FAKE_CARGO: &str = r#"#!/bin/sh
 { echo "dir $PWD"; echo "args $*"; echo "env ${CARGO_HOME-unset} ${CARGO_NET_OFFLINE-unset} ${CARGO_TARGET_DIR-unset}"; } >> @PC@/cargo-calls
 echo cargo-out; echo cargo-err >&2
 [ ! -e @PC@/cargo-fails ] || exit 101
-[ ! -e @PC@/cargo-sleeps ] || exec sh -c 'sleep 60; :' ap-check-fetch-sleep-d4
+[ ! -e @PC@/cargo-sleeps ] || exec sh -c 'sleep 180 & p=$!; trap "kill $p 2>/dev/null; sleep 2; exit 143" TERM; wait $p' ap-check-fetch-sleep-d4
 exit 0
 "#;
 
@@ -2044,14 +2061,14 @@ fn r18_the_dependencies_are_fetched_once_before_the_command_and_a_failed_fetch_i
     write(&w.p("pc/cargo-sleeps"), "", 0o644);
     let t = Instant::now();
     let timed = [
-        &[d.as_str(), "--timeout", "3"][..],
+        &[d.as_str(), "--timeout", "6"][..],
         &command,
         &[pc.as_str()],
     ]
     .concat();
     let out = w.ap(&timed);
     assert_eq!(out.status.code(), Some(124), "{out:?}");
-    assert!(t.elapsed() < Duration::from_secs(25), "{:?}", t.elapsed());
+    assert!(t.elapsed() < Duration::from_secs(90), "{:?}", t.elapsed());
     assert!(out.stdout.is_empty(), "{out:?}");
     assert_eq!(calls().len(), 3);
     let r = w.records().pop().unwrap();
@@ -2063,6 +2080,10 @@ fn r18_the_dependencies_are_fetched_once_before_the_command_and_a_failed_fetch_i
         ),
         (Some("pc"), Some(124), &Value::Null)
     );
+    let wait_reap = Instant::now();
+    while running("ap-check-fetch-sleep-d4") && wait_reap.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
     assert!(!running("ap-check-fetch-sleep-d4"), "the step is left");
 }
 

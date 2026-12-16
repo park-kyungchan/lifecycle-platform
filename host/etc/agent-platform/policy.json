@@ -94,7 +94,7 @@
     "effort": "high",
     "account": "/root/.claude",
     "permission_mode": "auto",
-    "compact_window": 500000,
+    "compact_window": 150000,
     "compact_percent": 90,
     "models": [
       "gpt-6.2-sol",
@@ -112,7 +112,7 @@
       "verifier": 7200,
       "fixer": 7200
     },
-    "compact_window": 500000,
+    "compact_window": 150000,
     "compact_percent": 90,
     "github": {
       "lead_app": {
@@ -167,27 +167,7 @@
         "scripts/install-edu-ops.sh",
         "scripts/ap-batch-claude",
         "scripts/ap-batch-vertex",
-        "crates/ap/src/deliver.rs",
-        "crates/ap/src/deliver_apollo.rs",
-        "crates/ap/src/run.rs",
-        "crates/ap/src/run/**",
-        "crates/ap/src/door.rs",
-        "crates/ap/src/store.rs",
-        "crates/ap/src/unit/drive.rs",
-        "crates/ap/src/unit/scan.rs",
-        "crates/ap/src/unit/object.rs",
-        "crates/ap/src/unit/risk.rs",
-        "crates/ap/src/review.rs",
-        "crates/ap/src/merge.rs",
-        "crates/ap/src/merge/**",
-        "crates/ap/src/gate.rs",
-        "crates/ap/src/policy.rs",
-        "crates/ap/src/accept.rs",
-        "crates/ap/src/orchestrate.rs",
-        "crates/ap/src/check.rs",
-        "crates/ap/src/check/**",
-        "crates/ap/src/work.rs",
-        "crates/ap/src/unit/frames/**",
+        "crates/ap/src/**",
         "crates/ap/Cargo.toml",
         "crates/ap/build.rs",
         "rust-toolchain.toml",
@@ -321,22 +301,22 @@
     }
   },
   "routing": {
-    "cross_family": true,
+    "cross_family": false,
     "claude_verifiers": {
       "guarded": [
-        "agy",
-        "gemini-4-neon-high",
+        "claude",
+        "opus",
         "high"
       ],
       "large": [
-        "agy",
-        "gemini-4-neon-high",
+        "claude",
+        "opus",
         "high"
       ],
       "small": [
-        "agy",
-        "gemini-4-neon-medium",
-        "medium"
+        "claude",
+        "opus",
+        "high"
       ]
     },
     "order": [
@@ -401,8 +381,8 @@
         },
         "large": {
           "implementer": [
-            "agy",
-            "gemini-4-neon-low"
+            "claude",
+            "sonnet"
           ],
           "verifier": [
             "claude",
@@ -417,8 +397,8 @@
             "opus"
           ],
           "verifier": [
-            "agy",
-            "gemini-4-neon-high"
+            "claude",
+            "opus"
           ]
         },
         "large": {
@@ -427,8 +407,8 @@
             "opus"
           ],
           "verifier": [
-            "agy",
-            "gemini-4-neon-high"
+            "claude",
+            "opus"
           ]
         }
       },
@@ -445,8 +425,8 @@
         },
         "large": {
           "implementer": [
-            "agy",
-            "gemini-4-neon-low"
+            "claude",
+            "sonnet"
           ],
           "verifier": [
             "claude",
@@ -467,8 +447,8 @@
         },
         "large": {
           "implementer": [
-            "agy",
-            "gemini-4-neon-low"
+            "claude",
+            "sonnet"
           ],
           "verifier": [
             "claude",
@@ -489,8 +469,8 @@
         },
         "large": {
           "implementer": [
-            "agy",
-            "gemini-4-neon-low"
+            "claude",
+            "sonnet"
           ],
           "verifier": [
             "claude",
@@ -511,8 +491,8 @@
         },
         "large": {
           "implementer": [
-            "agy",
-            "gemini-4-neon-low"
+            "claude",
+            "sonnet"
           ],
           "verifier": [
             "claude",
@@ -533,8 +513,8 @@
         },
         "large": {
           "implementer": [
-            "agy",
-            "gemini-4-neon-low"
+            "claude",
+            "sonnet"
           ],
           "verifier": [
             "claude",
@@ -555,8 +535,8 @@
         },
         "large": {
           "implementer": [
-            "agy",
-            "gemini-4-neon-low"
+            "claude",
+            "sonnet"
           ],
           "verifier": [
             "claude",
@@ -577,8 +557,8 @@
         },
         "large": {
           "implementer": [
-            "agy",
-            "gemini-4-neon-low"
+            "claude",
+            "sonnet"
           ],
           "verifier": [
             "claude",

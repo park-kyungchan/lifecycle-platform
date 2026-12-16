@@ -152,7 +152,10 @@ fn record_window(
 
 /// The `run` rows started within 90 days of the pass, by one search of every page (R51), each with
 /// its `started_at` in seconds.
-fn recent_runs(s: &mut impl System, now: u64) -> Result<Vec<(String, Value, u64)>, String> {
+pub(crate) fn recent_runs(
+    s: &mut impl System,
+    now: u64,
+) -> Result<Vec<(String, Value, u64)>, String> {
     let cutoff = now.saturating_sub(RUN_WINDOW);
     let since = utc(cutoff);
     let runs = store::search_bulk(s, None, "run", vec![json!({"ge": ["started_at", since]})])
@@ -327,10 +330,13 @@ fn collect_limits(now: u64, runs: &[(String, Value, u64)], out: &mut Vec<Signal>
 
 /// `accounts` (R20 to R22, R51): Claude sign-in expiry, recent `run` usage limits and sign-ins unused
 /// for 30 days, the last two from one search of `run`.
+pub(crate) type RunsCache = Option<Result<Vec<(String, Value, u64)>, String>>;
+
 pub(crate) fn detect(
     s: &mut impl System,
     now: u64,
     policy: &Result<Option<Value>, String>,
+    runs_cache: &mut RunsCache,
 ) -> Reading {
     let policy = match policy {
         Ok(Some(p)) => p,
@@ -356,7 +362,16 @@ pub(crate) fn detect(
             policy_sign_ins(accounts)
         }
     };
-    let runs = recent_runs(s, now)?;
+    let runs = match runs_cache {
+        Some(Ok(r)) => r.clone(),
+        Some(Err(e)) => return Err(e.clone()),
+        None => {
+            let res = recent_runs(s, now);
+            let out = res.clone();
+            *runs_cache = Some(res);
+            out?
+        }
+    };
     collect_limits(now, &runs, &mut r.signals);
     if !collect_unused(now, &named, &runs, &mut r.signals)
         && !r.unknown.iter().any(|u| u == "unused")

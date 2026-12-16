@@ -155,7 +155,7 @@ def run(argv):
     clones = {name: X.Clone(name, path) for name, path in clones_resolved}
 
     eng = X.engine(store)
-    units = M.search_units(eng)
+    units = X.search_units(eng)
     intents = M.search_intents(eng)
     academy = M.Academy(units, intents)
 
