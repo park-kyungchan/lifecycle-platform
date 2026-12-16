@@ -1125,13 +1125,13 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
         for size in ["small", "large"] {
             for role in ["implementer", "verifier"] {
                 let tier = &row[size][role];
-                // Schema units run implementer on claude/opus and verify on agy/gemini-4-neon-high;
-                // other kinds start agy implementers verified cross-family on claude/opus.
+                // Claude-first (owner request act-rq-ffbbfe514d36e92f76533af66d847a12): schema units run
+                // implementer and verifier on claude/opus; other kinds start small agy implementers and large
+                // claude/sonnet implementers, verified on claude/opus.
                 let lowest = match (kind.as_str(), size, role) {
-                    ("schema", _, "implementer") => json!(["claude", "opus"]),
-                    ("schema", _, _) => json!(["agy", "gemini-4-neon-high"]),
+                    ("schema", _, _) => json!(["claude", "opus"]),
                     (_, "small", "implementer") => json!(["agy", "gemini-4-hydrogen-low"]),
-                    (_, _, "implementer") => json!(["agy", "gemini-4-neon-low"]),
+                    (_, _, "implementer") => json!(["claude", "sonnet"]),
                     _ => json!(["claude", "opus"]),
                 };
                 assert_eq!(tier, &lowest, "routing.map.{kind}.{size}.{role} is {tier}");
@@ -1147,8 +1147,9 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
     assert_eq!(p["reviews"]["account"], json!("/root/.claude"));
     // A Claude look runs as root in `auto`: `bypassPermissions` is refused there.
     assert_eq!(p["reviews"]["permission_mode"], json!("auto"));
-    // Verifiers and looks stay cross-family, and opus is a large-tier candidate.
-    assert_eq!(p["routing"]["cross_family"], json!(true));
+    // Claude-first routing (owner request act-rq-ffbbfe514d36e92f76533af66d847a12): same-family verification is
+    // admitted, and opus is a large-tier candidate.
+    assert_eq!(p["routing"]["cross_family"], json!(false));
     assert!(
         p["quota_routing"]["tiers"]["large"].as_array().is_some_and(
             |l| l.contains(&json!({"runtime": "claude", "model": "opus", "effort": "high"}))
@@ -1176,13 +1177,13 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
             && models.contains(&json!("gemini-4-carbon-high")),
         "reviews.models lacks expected models: {models:?}"
     );
-    // The verifier of a Claude-authored unit (`specs/ap/routing.md` R15): agy gemini-4-neon-high at effort high for a
-    // guarded or a large unit, gemini-4-neon-medium at effort medium for a small one; each pair is of the order.
+    // The verifier of a Claude-authored unit (`specs/ap/routing.md` R15): claude opus at effort high for a guarded,
+    // a large or a small unit (owner request act-rq-ffbbfe514d36e92f76533af66d847a12); each pair is of the order.
     assert_eq!(
         p["routing"]["claude_verifiers"],
-        json!({"guarded": ["agy", "gemini-4-neon-high", "high"],
-            "large": ["agy", "gemini-4-neon-high", "high"],
-            "small": ["agy", "gemini-4-neon-medium", "medium"]})
+        json!({"guarded": ["claude", "opus", "high"],
+            "large": ["claude", "opus", "high"],
+            "small": ["claude", "opus", "high"]})
     );
     let r = ap::unit::routing::routing(&p).unwrap().unwrap();
     let cv = r
@@ -1191,15 +1192,19 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
         .expect("claude_verifiers is read");
     assert_eq!(
         (&r.order[cv.guarded.verifier], cv.guarded.effort.as_str()),
-        (&("agy".to_owned(), "gemini-4-neon-high".to_owned()), "high")
+        (&("claude".to_owned(), "opus".to_owned()), "high")
     );
     assert_eq!(
         (&r.order[cv.small.verifier], cv.small.effort.as_str()),
-        (
-            &("agy".to_owned(), "gemini-4-neon-medium".to_owned()),
-            "medium"
-        )
+        (&("claude".to_owned(), "opus".to_owned()), "high")
     );
+    // A large unit with a claude/sonnet implementer and a claude/opus verifier, both at effort high, is accepted
+    // with no refusal under cross_family=false (`specs/ap/unit-run.md` R19).
+    let tier = |m: &str| json!({"runtime": "claude", "model": m, "effort": "high"});
+    let large = json!({"kind": "rust", "estimate_lines": 900, "write_set": ["src/list/**"],
+        "implementer": tier("sonnet"), "verifier": tier("opus")});
+    let live = std::collections::BTreeSet::new();
+    assert!(ap::unit::routing::judge(&r, &live, &large).is_ok());
     assert!(r.guarded.contains(&"engine/**".to_owned()));
     // Multi-provider quota_routing tiers (large + medium), all efforts <= high.
     assert_eq!(p["quota_routing"]["min_remaining_percent"], json!(15));
@@ -1252,7 +1257,7 @@ fn r12_the_repository_policy_sets_every_stage_compaction() {
     for member in ["units", "reviews"] {
         assert_eq!(
             (&p[member]["compact_window"], &p[member]["compact_percent"]),
-            (&json!(500_000), &json!(90)),
+            (&json!(150_000), &json!(90)),
             "{member}"
         );
     }
