@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fast ont-sql v44 schema rehearsal for ontology/work.schema.json.
+# Fast ont-sql v45 schema rehearsal for ontology/work.schema.json.
 # Usage: bash ontology/rehearsal.sh /path/to/ont
 set -euo pipefail
 [[ $# == 1 ]] || { echo 'usage: rehearsal.sh /path/to/ont' >&2; exit 2; }
@@ -12,7 +12,7 @@ mkdir -m 0700 "$store"
 unset ONT_AGENT ONT_ROLE
 
 exec python3 -I -B - "$ont_bin" "$repo_root" "$store" <<'PY'
-import datetime, json, os, subprocess, sys
+import datetime, hashlib, json, os, subprocess, sys
 from pathlib import Path
 
 ONT, REPO, STORE = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
@@ -75,7 +75,7 @@ def created(res, kind):
     return next(e["id"] for e in res["edits"] if e["id"]["object_type"] == kind and e["change"] == "initial")
 
 
-# 1. Seed roles.json from deploy/roles.json and install work@44 into the fresh ont-sql store.
+# 1. Seed roles.json from deploy/roles.json and install work@45 into the fresh ont-sql store.
 all_roles = sorted(json.loads(ROLES_SRC.read_text(encoding="utf-8"))["principals"]["uid:0"])
 principals = {"uid:0": all_roles}
 if os.geteuid() != 0:
@@ -84,12 +84,12 @@ if os.geteuid() != 0:
 (STORE / "roles.json").chmod(0o644)
 
 schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
-assert schema["version"] == 44, schema["version"]
+assert schema["version"] == 45, schema["version"]
 inst = ok(["schema", "install", str(SCHEMA)])
-assert inst["result"]["domain"] == "work" and inst["result"]["version"] == 44 and (STORE / "work.sqlite").is_file(), inst
+assert inst["result"]["domain"] == "work" and inst["result"]["version"] == 45 and (STORE / "work.sqlite").is_file(), inst
 
 desc = ok(["describe"])
-assert desc["schema"]["work"]["version"] == 44
+assert desc["schema"]["work"]["version"] == 45
 assert len(desc["result"]["object_types"]) == len(schema["object_types"])
 assert len(desc["result"]["action_types"]) == len(schema["action_types"])
 
@@ -908,6 +908,33 @@ apply("lift_hold", "n-lift-unit", {"hold": hold_unit, "reason": "Answered.", "ow
 after = next_units("watch")
 assert (after["n-f"]["decision"], after["n-k"]["constraint"], after["n-k"]["blocker"]) == ("start_now", "write_set_wait", "n-f"), after
 
+# The schema of version 44: this file less the additions of version 45 (section 21), held there to the bytes
+# ontology/README.md pins for version 44. Section 20 reads the schema before version 44 from it.
+CARRIES = ("carry_hold_role", "carry_install_role")
+
+
+def before_45(s):
+    b = json.loads(json.dumps(s))
+    b["version"] = 44
+    del b["value_types"]["role_source"]
+    del b["value_types"]["word_class"]
+    for t in ("install", "hold"):
+        for p in ("role", "role_from"):
+            del b["object_types"][t]["properties"][p]
+    for a in ("start_install", "lift_hold"):
+        for p in ("role", "role_from"):
+            del b["action_types"][a]["rules"][0]["set"][p]
+    for a in CARRIES:
+        del b["action_types"][a]
+    for g in b["grants"]:
+        g["actions"] = [a for a in g["actions"] if a not in CARRIES]
+    f = b["functions"]["sql_owner_words"]
+    del f["parameters"]["class"]
+    f["sql"] = f["sql"].split("\nUNION ALL SELECT 'installs_by_class'")[0] + "\nORDER BY measure ASC, key ASC"
+    f["description"] = f["description"].split("; installs and hold lifts by class")[0] + "."
+    return b
+
+
 # 20. work@44: nine properties carry restricted (engine specs/ont/schema-language.md R36). The plan from the version
 # before, this schema without the nine marks, is nine restricted_added changes, none breaking and none uncovered; a
 # search or get with export: true answers none of the nine (engine specs/ont/read-sql.md R44) while one without it
@@ -917,8 +944,12 @@ RESTRICTED = {"request": ["reading", "words"], "hold": ["effect", "lift_reason"]
 marked = {t: sorted(p for p, d in o["properties"].items() if d.get("restricted") is True)
           for t, o in schema["object_types"].items()}
 assert {t: ps for t, ps in marked.items() if ps} == RESTRICTED, marked
-prior = json.loads(SCHEMA.read_text(encoding="utf-8"))
-prior["version"] = schema["version"] - 1
+# The plan of version 44 itself: this schema less the additions of version 45, over its version before.
+schema_44 = before_45(schema)
+schema_44_file = STORE.parent / "work-44.schema.json"
+schema_44_file.write_text(json.dumps(schema_44, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+prior = json.loads(json.dumps(schema_44))
+prior["version"] -= 1
 for t, ps in RESTRICTED.items():
     for p in ps:
         del prior["object_types"][t]["properties"][p]["restricted"]
@@ -937,14 +968,14 @@ def ont_prior(args):
 
 
 ont_prior(["schema", "install", str(prior_file)])
-plan_r = ont_prior(["schema", "plan", str(SCHEMA)])
+plan_r = ont_prior(["schema", "plan", str(schema_44_file)])
 want = sorted("/object_types/%s/properties/%s" % (t, p) for t, ps in RESTRICTED.items() for p in ps)
 assert sorted(c["pointer"] for c in plan_r["changes"]) == want, plan_r
 assert all(c["kind"] == "restricted_added" and c["breaking"] is False and c["heads"] == 0 and c["migration"] is None
            for c in plan_r["changes"]), plan_r
 assert plan_r["breaking"] is False and plan_r["uncovered"] == [], plan_r
 print("work@%d -> work@%d plan: %d restricted_added, breaking: no, uncovered: 0, plan_sha256: %s"
-      % (prior["version"], schema["version"], len(plan_r["changes"]), plan_r["plan_sha256"]))
+      % (prior["version"], schema_44["version"], len(plan_r["changes"]), plan_r["plan_sha256"]))
 
 # A value in each of the nine: a unit with notes stopped with a detail, an intent's notes; the request words and
 # reading, the lifted hold's effect and lift reason and the answered question's text and answer are written above.
@@ -1000,5 +1031,99 @@ refused(["search"], "restricted_property_in_export",
         body={"object_type": "hold", "where": {"eq": ["effect", "dispatch"]}, "export": True})
 refused(["log"], "export_forbidden_on_log", body={"action_type": "set_hold", "parameters": True, "export": True})
 
-print("v44 ont-sql rehearsal: ok")
+# 21. work@45: an install and a hold lift keep the role that applied the act. lift_hold writes `role` from
+# $actor.role with role_from `rule`; carry_hold_role refuses a hold that keeps a role and a hold not lifted;
+# sql_owner_words classes every hold lift (needs_word unless the role is deliver) and keeps its version 33 keys.
+# (No install is started here: its target is an installed file of the host's index.)
+def fields_of(ident):
+    got = ok(["get"], body={"id": ident})["result"]["objects"][0]["observations"][-1]["fields"]
+    return {k: v.get("value") for k, v in got.items()}
+
+
+# Two holds are lifted above, both as `lead` with a word: hold_u (section 7) and hold_unit (section 19).
+for lifted in (hold_u, hold_unit):
+    lifted_fields = fields_of(lifted)
+    assert lifted_fields["role"] == "lead" and lifted_fields["role_from"] == "rule", lifted_fields
+words_45 = fn("sql_owner_words", {"since": "2026-01-01T00:00:00Z", "until": "2027-01-01T00:00:00Z"}, "lead")
+assert [r for r in words_45 if r["measure"] == "holds_lifted_by_class"] == [
+    {"count": 2, "key": "needs_word/with_word/rule", "measure": "holds_lifted_by_class"}], words_45
+V33 = ("words", "holds_lifted", "installs_by_word")
+assert [r for r in words_45 if r["measure"] in V33] == [
+    {"count": 2, "key": "with_word", "measure": "holds_lifted"}, {"count": 2, "key": "hold_lift/used", "measure": "words"}], words_45
+assert not [r for r in words_45 if r["measure"] == "installs_by_class"], words_45
+# `class` narrows the two class measures only.
+words_need = fn("sql_owner_words", {"since": "2026-01-01T00:00:00Z", "until": "2027-01-01T00:00:00Z", "class": "needs_word"}, "lead")
+assert words_need == words_45, (words_need, words_45)
+words_none = fn("sql_owner_words", {"since": "2026-01-01T00:00:00Z", "until": "2027-01-01T00:00:00Z", "class": "no_word_needed"}, "lead")
+assert words_none == [r for r in words_45 if r["measure"] in V33], words_none
+
+
+def carry_refused(rid, params, failed):
+    refused(["action", "apply", "--client", "rehearsal"], "submission_criteria", now=tick(), failed=failed,
+            body={"action_type": "carry_hold_role", "request_id": rid, "agent": "rehearsal", "session": "rehearsal-migrate",
+                  "role": "deliver", "parameters": params})
+
+
+carry_refused("carry-kept", {"hold": hold_u, "role": "watch"}, "role_kept")
+hold_45 = created(apply("set_hold", "hold-45", {"subject": host_id, "effect": "rehearsal-45", "until": "rehearsal"}), "hold")
+carry_refused("carry-active", {"hold": hold_45, "role": "lead"}, "hold_not_lifted")
+
+# The migration from version 44: a store at the schema without the additions of version 45 (derived from this file and
+# held to it below) lifts a hold, which keeps no role. `ont schema plan` of version 45 over it is not breaking and
+# touches no head; after `schema install`, `ontology/migrate <store> 44 45` carries the role the action log keeps for
+# the lift_hold apply (applied as deliver, role_from `log`), leaves an active hold as it is, changes nothing on a
+# second run, and refuses 45 46.
+before = before_45(schema)
+assert "$actor.role" not in json.dumps(before) and "role_from" not in json.dumps(before)
+BEFORE = STORE.parent / "work44.schema.json"
+before_text = json.dumps(before, indent=1, ensure_ascii=False) + "\n"
+# The bytes of version 44 that ontology/README.md pins.
+assert hashlib.sha256(before_text.encode()).hexdigest() == "7605ce89e74225b579d99dbb82baf7c798d42de97a3c33eb358f118b28fd7f96"
+BEFORE.write_text(before_text, encoding="utf-8")
+STORE = STORE.parent / "store44"
+STORE.mkdir(mode=0o700)
+(STORE / "roles.json").write_text(json.dumps({"principals": principals}) + "\n", encoding="utf-8")
+(STORE / "roles.json").chmod(0o644)
+assert ok(["schema", "install", str(BEFORE)])["result"]["version"] == 44
+apply("declare_host", "m-host", {"host": host_id, "node": "pc-tailnet", "machine": "linux-x86_64"})
+m_lifted = created(apply("set_hold", "m-hold-lifted", {"subject": host_id, "effect": "migrate-lifted", "until": "rehearsal"}), "hold")
+m_active = created(apply("set_hold", "m-hold-active", {"subject": host_id, "effect": "migrate-active", "until": "rehearsal"}), "hold")
+m_req = created(apply("record_request", "m-req", dict(req_p, words="Lift the migrated hold.", record="/tmp/rehearsal.jsonl", said_at=utc(NOW + 5))), "request")
+m_word = created(apply("grant_owner_word", "m-word", {"request": m_req, "act_class": "hold_lift", "hold": m_lifted}), "owner_word")
+apply("lift_hold", "m-lift", {"hold": m_lifted, "reason": "done", "owner_word": m_word})
+assert "role" not in fields_of(m_lifted), fields_of(m_lifted)
+
+plan_45 = ok(["schema", "plan", str(SCHEMA)])
+assert plan_45["breaking"] is False and plan_45["uncovered"] == [], plan_45
+assert all(c["heads"] == 0 and c["breaking"] is False for c in plan_45["changes"]), plan_45
+pointers = {c["pointer"] for c in plan_45["changes"]}
+for added in ("/value_types/role_source", "/value_types/word_class", "/action_types/carry_hold_role", "/action_types/carry_install_role",
+              "/object_types/hold/properties/role", "/object_types/hold/properties/role_from",
+              "/object_types/install/properties/role", "/object_types/install/properties/role_from"):
+    assert added in pointers, (added, plan_45)
+assert ok(["schema", "install", str(SCHEMA)])["result"]["version"] == 45
+
+
+def migrate(before_v, after_v):
+    p = subprocess.run([sys.executable, "-I", "-B", str(REPO / "ontology" / "migrate"), str(STORE), str(before_v), str(after_v)],
+                       text=True, capture_output=True, env=dict(BASE_ENV, ONT_BIN=ONT), timeout=300)
+    lines = p.stdout.strip().splitlines()
+    assert lines, f"migrate {before_v} {after_v}: rc={p.returncode} err={p.stderr!r}"
+    return p.returncode, json.loads(lines[-1]), p.stderr
+
+
+assert migrate(44, 45)[:2] == (0, {"carried": 1, "already": 0, "without_role": 0}), migrate
+m_fields = fields_of(m_lifted)
+assert m_fields["role"] == "lead" and m_fields["role_from"] == "log", m_fields
+assert "role" not in fields_of(m_active), fields_of(m_active)
+assert migrate(44, 45)[:2] == (0, {"carried": 0, "already": 1, "without_role": 0})
+assert migrate(45, 46)[:2] == (2, {"status": "unknown_pair"})
+carry_refused("m-carry-again", {"hold": m_lifted, "role": "watch"}, "role_kept")
+m_words = fn("sql_owner_words", {"since": "2026-01-01T00:00:00Z", "until": "2027-01-01T00:00:00Z"}, "lead")
+assert {"count": 1, "key": "with_word", "measure": "holds_lifted"} in m_words, m_words
+assert [r for r in m_words if r["measure"] == "holds_lifted_by_class"] == [
+    {"count": 1, "key": "needs_word/with_word/log", "measure": "holds_lifted_by_class"}], m_words
+
+print("v45 ont-sql rehearsal: ok")
+print("v45 ont-sql rehearsal: ok")
 PY
