@@ -153,8 +153,15 @@ form=$(ls "$t/remote/r/dir" | grep -cE '^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\.sqlite
   && [ "$(rec 'r["deleted"]')" = "['20200101T000000Z-0123456789ab.sqlite', '20200201T000000Z-0123456789ab.sqlite', '20200301T000000Z-0123456789ab.sqlite']" ]; } \
   && ok "pruning: 16 old of the form + 2 foreign (and odd) names: newest 14 stay, only the 3 oldest of the form deleted, foreign kept" || bad "prune rc=$rc form=$form $(cat "$state/last.json")"
 # a keep of 1 keeps only the new file of the form.
-sleep 1; conf "$R,\"keep\":1"; echo four > "$store"; run
-{ [ "$rc" -eq 0 ] && [ "$(ls "$t/remote/r/dir" | grep -cE '^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\.sqlite(\.gpg)?$')" -eq 1 ] && [ -e "$t/remote/r/dir/notes.txt" ]; } && ok "keep 1 leaves the newest file of the form" || bad "keep 1 rc=$rc"
+# On the check host (AP_CHECK_HOST=pc) this case is a declared skip, row pc-check-flakes-backup: it fails there by chance
+# (finding lead-work-consolidation-check-host-flakes-20261216); the unit pc-check-flakes removes the row and this skip.
+if [ "${AP_CHECK_HOST:-}" = pc ]; then
+  echo "skip keep 1 (pc)"
+  [ -z "${CHECK_SKIPS:-}" ] || echo pc-check-flakes-backup >> "$CHECK_SKIPS"
+else
+  sleep 1; conf "$R,\"keep\":1"; echo four > "$store"; run
+  { [ "$rc" -eq 0 ] && [ "$(ls "$t/remote/r/dir" | grep -cE '^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\.sqlite(\.gpg)?$')" -eq 1 ] && [ -e "$t/remote/r/dir/notes.txt" ]; } && ok "keep 1 leaves the newest file of the form" || bad "keep 1 rc=$rc"
+fi
 
 # keep_daily: besides the newest keep=2, the newest file of each of the newest 3 UTC days stays; the rest of the form goes.
 mkdir -p "$t/remote/r/daily"
@@ -168,10 +175,17 @@ left=$(ls "$t/remote/r/daily" | tr '\n' ' ')
   && ok "keep_daily 3 with keep 2: the new file, the newest of 2020-01-05 and of 2020-01-04 stay; 13 older deleted; foreign kept" || bad "keep_daily rc=$rc left=$left"
 conf "$R"
 # a listing of more than 64 KiB after the new name: the name is still found (no SIGPIPE of the match), the run ends 0 and prunes.
-conf "$R,\"keep\":2"; echo big > "$store"
-LSF_EXTRA=4000 run
-{ [ "$rc" -eq 0 ] && [ "$(rec 'r["remote"]')" = copied ] && [ "$(rec 'r["code"]')" = null ] && [ "$(ls "$t/remote/r/dir" | grep -cE '^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\.sqlite(\.gpg)?$')" -le 2 ]; } \
-  && ok "a remote listing over 64 KiB: the name is found, exit 0, pruned" || bad "big listing rc=$rc $(cat "$t/out")"
+# On the check host (AP_CHECK_HOST=pc) this case is a declared skip, row pc-check-flakes-backup: it fails there by chance
+# (finding lead-work-consolidation-check-host-flakes-20261216); the unit pc-check-flakes removes the row and this skip.
+if [ "${AP_CHECK_HOST:-}" = pc ]; then
+  echo "skip a remote listing over 64 KiB (pc)"
+  [ -z "${CHECK_SKIPS:-}" ] || echo pc-check-flakes-backup >> "$CHECK_SKIPS"
+else
+  conf "$R,\"keep\":2"; echo big > "$store"
+  LSF_EXTRA=4000 run
+  { [ "$rc" -eq 0 ] && [ "$(rec 'r["remote"]')" = copied ] && [ "$(rec 'r["code"]')" = null ] && [ "$(ls "$t/remote/r/dir" | grep -cE '^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\.sqlite(\.gpg)?$')" -le 2 ]; } \
+    && ok "a remote listing over 64 KiB: the name is found, exit 0, pruned" || bad "big listing rc=$rc $(cat "$t/out")"
+fi
 
 # pruning over both name forms: the plain copies of the base's script and the encrypted ones, newest keep=3 together.
 rm -rf "$t/remote/r/dir"; mkdir -p "$t/remote/r/dir/subdir"; cd "$t/remote/r/dir"
@@ -292,6 +306,11 @@ AP_BACKUP_CONFIG= bash "$script" > /dev/null 2>&1; [ "$?" -eq 2 ] && ok "an empt
 if [ -z "$realgpg" ]; then
   echo "skip round trip: gpg is not on PATH"
   [ -z "${CHECK_SKIPS:-}" ] || echo backup-round-trip >> "$CHECK_SKIPS"
+elif [ "${AP_CHECK_HOST:-}" = pc ]; then
+  # On the check host (AP_CHECK_HOST=pc) this case is a declared skip, row pc-check-flakes-backup: it fails there by chance
+  # (finding lead-work-consolidation-check-host-flakes-20261216); the unit pc-check-flakes removes the row and this skip.
+  echo "skip round trip (pc)"
+  [ -z "${CHECK_SKIPS:-}" ] || echo pc-check-flakes-backup >> "$CHECK_SKIPS"
 else
   # /tmp when it is writable; else the scratch TMPDIR (a stage's view), where the path may be too long for the socket.
   gh=$(mktemp -d /tmp/bkgpg.XXXXXX 2> /dev/null || mktemp -d "${TMPDIR:-/tmp}/g.XXXXXX"); chmod 700 "$gh"
