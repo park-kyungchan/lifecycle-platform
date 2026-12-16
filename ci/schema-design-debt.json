@@ -72,7 +72,13 @@
   "string_key": [
    "review.account",
    "run.account",
-   "agent_session.account"
+   "agent_session.account",
+   "review.repository",
+   "install.repository",
+   "unit.repository",
+   "check_run.repository",
+   "trunk.repository",
+   "merge.repository"
   ],
   "unreferenced_type": [],
   "single_property_action": [

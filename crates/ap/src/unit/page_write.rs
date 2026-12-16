@@ -2,8 +2,10 @@
 //! `limits` with its scratch directory alone) is given the page as the Lead added it, the pages of its
 //! dependencies and the repository at `origin/main`; its one output is an amendment, refused when it
 //! names a member the Lead keeps or a path outside the write set the call read, applied by the code of
-//! `ap unit amend`, then looked at by the code of `ap unit review`. A refusal or a repair prompts a
-//! second launch (`specs/ap/unit-write.md` R10).
+//! `ap unit amend`. For a repo-less `contract` or `effect` unit (`specs/ap/unit.md` R21), the applied
+//! amendment is then looked at by the code of `ap unit review`; a unit with a repository (or a `plain`
+//! unit without one) runs no page look and ends `accept` once amended. A refusal or a repair prompts a
+//! second launch (`specs/ap/unit-write.md` R9, R10).
 use super::drive::{key_form, racing};
 use super::object::{self, Call, clone_of};
 use super::page_review::{self, stage_unit, unit_ended};
@@ -1116,7 +1118,12 @@ fn launches(
                         *amendments += 1;
                         work.read(s)?;
                         mark(stages.home, &work.revision)?;
-                        // R9: the look at the page.
+                        // R9 / `specs/ap/unit.md` R21: only a repo-less `contract` or `effect` unit
+                        // runs a page look; a unit with a repository is reviewed once on its diff.
+                        if !needs_page_look(&work.unit) {
+                            refusal = Value::Null;
+                            break End::Accept;
+                        }
                         match look(s, work, prior_repair.as_deref())? {
                             Look::Accept(k) => {
                                 if !reviews.contains(&k) {
@@ -1205,6 +1212,14 @@ enum Look {
     PageRefused(Value),
     /// Any other refusal: it ends the call.
     Refused(Value),
+}
+/// Whether the unit needs a page look after an amendment (`specs/ap/unit.md` R21,
+/// `specs/ap/unit-write.md` R9): only a unit without a repository whose class is `contract` or
+/// `effect`.
+fn needs_page_look(u: &Value) -> bool {
+    let no_repo = u["repository"].as_str().is_none_or(str::is_empty);
+    let guarded_class = u["class"] == "contract" || u["class"] == "effect";
+    no_repo && guarded_class
 }
 /// One look by the code of `ap unit review`, repeated after a refusal `fetch_failed` (R9).
 fn look(s: &mut impl System, work: &mut Work, prior_repair: Option<&str>) -> Result<Look, Stop> {

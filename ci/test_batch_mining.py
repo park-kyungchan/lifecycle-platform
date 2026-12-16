@@ -30,6 +30,11 @@ def load(name, path):
 
 
 LIB = load("batch_lib", REPO / "evals" / "batch" / "lib.py")
+# The properties ontology/work.schema.json marks restricted: the fake engine leaves them out of a search with
+# "export": true, as the engine does (engine specs/ont/read-sql.md R44), and refuses a log with export.
+RESTRICTED = {t: sorted(p for p, d in o["properties"].items() if d.get("restricted") is True)
+              for t, o in json.loads((REPO / "ontology" / "work.schema.json").read_text())["object_types"].items()}
+RESTRICTED = {t: ps for t, ps in RESTRICTED.items() if ps}
 READOUT = load("readout", REPO / "evals" / "readout.py")
 CAUSES = [c["cause"] for c in json.loads((MINING / "causes.json").read_text())]
 
@@ -59,6 +64,9 @@ def take(flag):
 store, client = take("--store"), take("--client")
 def fields_of(f):
     return {p: {"kind": "value", "value": v} for p, v in f.items()}
+RESTRICTED = @RESTRICTED@
+def exported(kind, f):
+    return {p: v for p, v in f.items() if body.get("export") is not True or p not in RESTRICTED.get(kind, [])}
 if args == ["search"]:
     kind = body["object_type"]
     if st.get("unqualified") == kind:
@@ -77,9 +85,12 @@ if args == ["search"]:
     page = min(int(body.get("limit", 15)), st.get("page", 4))
     chunk = rows[start:start + page]
     nxt = str(start + page) if start + page < len(rows) else None
-    objs = [{"id": {"object_type": kind, "native_key": k}, "head": {"fields": fields_of(f)}} for k, f in chunk]
+    objs = [{"id": {"object_type": kind, "native_key": k}, "head": {"fields": fields_of(exported(kind, f))}}
+            for k, f in chunk]
     out({"status": "ok", "result": {"objects": objs, "basis": {"qualified": True}, "continuation": nxt}})
 if args == ["log"]:
+    if "export" in body:
+        out({"status": "refused", "code": "export_forbidden_on_log"}, 2)
     if st.get("log_fails"):
         out({"status": "refused", "code": "store_unavailable"}, 3)
     rows = st.get("rows", [])
@@ -182,7 +193,7 @@ class Case(unittest.TestCase):
         self.tmp = Path(os.path.realpath(tmp.name))
         self.bin = self.tmp / "bin"
         self.bin.mkdir()
-        (self.bin / "ont").write_text(FAKE_ONT.replace("@PY@", PY))
+        (self.bin / "ont").write_text(FAKE_ONT.replace("@PY@", PY).replace("@RESTRICTED@", json.dumps(RESTRICTED)))
         (self.bin / "ont").chmod(0o755)
         self.reports = self.tmp / "reports"
         self.reports.mkdir()
@@ -349,15 +360,14 @@ class BatchMiningTest(Case):
                        "blocking check: the acceptance check passes on the base.\n  evidence line"),
             "rq-a#2": ("blocking", "write_set", "rq-a", "u1", "i1", "2026-11-17T10:00:00Z",
                        "- blocking write_set: needs ci/x.py."),
-            "stop-1": ("stop", "limit", None, "u1", "i1", "2026-11-18T08:00:00Z", "cause: limit\ndetail: hit the limit"),
+            "stop-1": ("stop", "limit", None, "u1", "i1", "2026-11-18T08:00:00Z", "cause: limit"),
             "rq-b#1": ("blocking", None, "rq-b", "u2", "i1", "2026-11-18T09:00:00Z",
                        "1. blocking dependency: named for a plan, not a page\ndetail line"),
             "rq-c#1": ("blocking", "dependency", "rq-c", None, "i1", "2026-11-19T10:00:00Z",
                        "blocking dependency: unit u3 is missing from the plan.\n  Add it.\n"),
             "rq-d": ("repair", None, "rq-d", "u1", "i1", "2026-11-20T10:00:00Z", "note: only a note\nWhat I ran\nran"),
             "rq-e": ("repair", None, "rq-e", "u2", "i1", "2026-11-20T12:00:00Z", "blocking wrong behaviour: x\nmore"),
-            "stop-2": ("stop", "failed_check", None, "u2", "i1", "2026-11-21T23:59:59Z",
-                       "cause: failed_check\ndetail: line one\nline two"),
+            "stop-2": ("stop", "failed_check", None, "u2", "i1", "2026-11-21T23:59:59Z", "cause: failed_check"),
         }
         for item_id, (kind, name, review, unit, intent, at, text) in want.items():
             i = by[item_id]
@@ -368,6 +378,7 @@ class BatchMiningTest(Case):
         # The queries: every page of three searches, and the log with the day after the window's end.
         searches = [c["body"] for c in self.calls() if c["argv"][-1:] == ["search"]]
         self.assertEqual({s["object_type"] for s in searches}, {"review", "unit", "intent"})
+        self.assertTrue(all(s.get("export") is True for s in searches))  # the export projection
         reviews = [s for s in searches if s["object_type"] == "review"]
         self.assertEqual(reviews[0]["where"], {"all": [{"eq": ["status", "closed"]}]})
         self.assertGreater(len(reviews), 1)
@@ -383,6 +394,10 @@ class BatchMiningTest(Case):
                          {"action_type": "stop_unit", "outcome": "applied", "since": "2026-11-16T00:00:00Z",
                           "until": "2026-11-23T00:00:00Z", "parameters": True, "limit": 1000})
         self.assertEqual(logs[1]["continuation"], "2")
+        # A stop's detail writes the restricted unit.stop_detail: it reaches no file.
+        for p in out.iterdir():
+            for detail in ("hit the limit", "line one", "detail:"):
+                self.assertNotIn(detail, p.read_text())
         # The requests.
         schema = json.loads((MINING / "classify.schema.json").read_text())
         system = (MINING / "classify.md").read_text().rstrip("\n") + "\n\n" + "\n".join(

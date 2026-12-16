@@ -192,6 +192,8 @@ struct Call<'a> {
     pair_installed: Option<(String, Option<String>)>,
     /// The first-parent commits of `from..tip` walked in step 6 for the delivered repository (R76).
     step6_commits: Vec<String>,
+    /// For each commit validated in step 6, its second parent and accepting packet review (R44).
+    step6_reviews: HashMap<String, (String, Value)>,
     /// `base` and `to` of the scripts step (R77), set where the read found the pair at `to` after an
     /// install or a rollback, or at T on `current`.
     scripts_at: Option<(String, String)>,
@@ -211,6 +213,15 @@ fn hex40(s: &str) -> bool {
 }
 fn hex64(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+}
+/// 1 to 128 of `[A-Za-z0-9._:-]`, the first alphanumeric (`engine/specs/ont/schema-plan.md` R13).
+fn valid_accepted_by(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 128
+        && key.as_bytes()[0].is_ascii_alphanumeric()
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
 }
 fn valid_pc_host(s: &str) -> bool {
     (1..=59).contains(&s.len())
@@ -880,6 +891,7 @@ fn accepted(
     from: &str,
     tip: &str,
     walked: Option<&mut Vec<String>>,
+    validated: Option<&mut HashMap<String, (String, Value)>>,
 ) -> Step<Accepted> {
     let (past, repository) = (&w.past, w.repository);
     let range = format!("{from}..{tip}");
@@ -903,6 +915,10 @@ fn accepted(
     if let Some(out) = walked {
         out.clear();
         out.extend(chain.iter().map(|l| l[0].to_owned()));
+    }
+    let mut validated = validated;
+    if let Some(map) = validated.as_deref_mut() {
+        map.clear();
     }
     let (mut reviews, mut last) = (vec![], (String::new(), Value::Null, String::new()));
     for l in &chain {
@@ -941,6 +957,9 @@ fn accepted(
             return Err(no(commit, "no_checked_merge"));
         }
         reviews.push(review["id"].clone());
+        if let Some(map) = validated.as_deref_mut() {
+            map.insert(commit.to_owned(), (l[2].to_owned(), review.clone()));
+        }
         let named = field(review, "repository").as_str().unwrap_or(repository);
         last = (l[2].to_owned(), review["id"].clone(), named.to_owned());
     }
@@ -1225,8 +1244,18 @@ fn deliver(s: &mut impl System, c: &mut Call) -> Step<()> {
         code: "not_accepted",
     };
     let mut step6_commits = vec![];
-    let accepted = accepted(s, c, &own, &from, &tip, Some(&mut step6_commits))?;
+    let mut step6_reviews = HashMap::new();
+    let accepted = accepted(
+        s,
+        c,
+        &own,
+        &from,
+        &tip,
+        Some(&mut step6_commits),
+        Some(&mut step6_reviews),
+    )?;
     c.step6_commits = step6_commits;
+    c.step6_reviews = step6_reviews;
     let pin = pin.unwrap_or_default();
     if c.r.get("by").is_none() {
         limits(s, c, &target, Some(&tip))?;
@@ -1247,7 +1276,7 @@ fn deliver(s: &mut impl System, c: &mut Call) -> Step<()> {
     }
     roles_step(s, c, &tip)?;
     if let (true, Some(to_v), Some(from_v)) = (higher, to_v, from_v) {
-        schema_step(s, c, &tip, from_v, to_v)?;
+        schema_step(s, c, &from, &tip, from_v, to_v)?;
     }
     // 8. The attempt, applied before any installer.
     deliver_pair(s, c, &target, &tip, &from, accepted)
@@ -1880,10 +1909,76 @@ fn roles_result(s: &mut impl System, c: &Call, tip: &str, dir: &str) -> &'static
         "failed"
     }
 }
-/// The schema from `from` up to T's `to`: the marker when T holds `ontology/migrate`, the backup,
-/// the install, the read back, the migration.
-fn schema_step(s: &mut impl System, c: &mut Call, tip: &str, from: u64, to: u64) -> Step<()> {
-    c.rec["schema"] = json!({"from": from, "to": to, "backup": null, "migrate": "none"});
+/// Resolves `--accepted-by` for a breaking schema plan (R44): explicit deliver request `by` when
+/// valid for `--accepted-by`, else every first-parent merge commit on `from_commit..tip` that
+/// touched `ontology/work.schema.json` must have a step-6 accepting packet review naming a unit
+/// whose `ont get` has `approved_by == "lead"` and `approved_head == commit second parent`, using
+/// the newest such commit's accepting review native key.
+fn resolve_schema_accepted_by(
+    s: &mut impl System,
+    c: &Call,
+    from_commit: &str,
+    tip: &str,
+) -> Option<String> {
+    if let Some(by) =
+        c.r.get("by")
+            .and_then(Value::as_str)
+            .filter(|b| valid_accepted_by(b))
+    {
+        return Some(by.to_owned());
+    }
+    let range = format!("{from_commit}..{tip}");
+    let touched = git(s, c, &["rev-list", "--first-parent", &range, "--", SCHEMA])?;
+    let commits: Vec<&str> = touched
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if commits.is_empty() {
+        return None;
+    }
+    let mut newest_key: Option<String> = None;
+    for (idx, commit) in commits.iter().enumerate() {
+        let (second_parent, review) = c.step6_reviews.get(*commit)?;
+        let unit = field(review, "unit");
+        if !complete_id(unit) || unit["object_type"] != "unit" {
+            return None;
+        }
+        let unit_fields = crate::review::fields(s, c.r, unit, "store_unreadable", "unit").ok()?;
+        if unit_fields["approved_by"].as_str() != Some("lead")
+            || unit_fields["approved_head"].as_str() != Some(second_parent.as_str())
+        {
+            return None;
+        }
+        if idx == 0 {
+            let key = review["id"]["native_key"]
+                .as_str()
+                .filter(|k| valid_accepted_by(k))?;
+            newest_key = Some(key.to_owned());
+        }
+    }
+    newest_key
+}
+/// The schema from `from` up to T's `to`: plan first, verify breaking acceptance before any effect,
+/// then the backup, the marker when T holds `ontology/migrate`, the install, the read back, the
+/// migration (R44).
+fn schema_step(
+    s: &mut impl System,
+    c: &mut Call,
+    from_commit: &str,
+    tip: &str,
+    from: u64,
+    to: u64,
+) -> Step<()> {
+    c.rec["schema"] = json!({
+        "from": from,
+        "to": to,
+        "backup": null,
+        "migrate": "none",
+        "breaking": null,
+        "plan_sha256": null,
+        "accepted_by": null,
+    });
     let failed = |store: Value| {
         No(
             "schema_install_failed",
@@ -1892,6 +1987,51 @@ fn schema_step(s: &mut impl System, c: &mut Call, tip: &str, from: u64, to: u64)
     };
     // Whether a migration is owed is read before any effect: unreadable is not "absent".
     let owed = executable(s, c, tip).ok_or_else(|| failed(json!(from)))?;
+    let schema_path = format!("{}/{SCHEMA}", c.clone);
+    let plan = ont_ok(s, &["schema", "plan", &schema_path]).ok_or_else(|| failed(json!(from)))?;
+    let breaking = plan["breaking"]
+        .as_bool()
+        .ok_or_else(|| failed(json!(from)))?;
+    let plan_sha256 = plan["plan_sha256"]
+        .as_str()
+        .filter(|d| hex64(d))
+        .ok_or_else(|| failed(json!(from)))?
+        .to_owned();
+    let uncovered = plan["uncovered"]
+        .as_array()
+        .ok_or_else(|| failed(json!(from)))?;
+    c.rec["schema"]["breaking"] = json!(breaking);
+    c.rec["schema"]["plan_sha256"] = json!(plan_sha256);
+    let accepted_by = if breaking {
+        if !uncovered.is_empty() {
+            return Err(No(
+                "schema_install_failed",
+                json!({
+                    "from": from,
+                    "to": to,
+                    "store": from,
+                    "plan_sha256": plan_sha256,
+                    "uncovered": uncovered,
+                }),
+            ));
+        }
+        let Some(key) = resolve_schema_accepted_by(s, c, from_commit, tip) else {
+            return Err(No(
+                "schema_install_failed",
+                json!({
+                    "from": from,
+                    "to": to,
+                    "store": from,
+                    "plan_sha256": plan_sha256,
+                    "why": "plan_not_accepted",
+                }),
+            ));
+        };
+        c.rec["schema"]["accepted_by"] = json!(key);
+        Some(key)
+    } else {
+        None
+    };
     let backup = ont_ok(s, &["backup"]).and_then(|v| {
         if let Some(files) = v["result"]["files"].as_array() {
             files
@@ -1910,9 +2050,13 @@ fn schema_step(s: &mut impl System, c: &mut Call, tip: &str, from: u64, to: u64)
         return Err(failed(json!(from)));
     }
     let clone = c.clone.clone();
-    let words = [
+    let mut words = vec![
         "schema", "install", "--from", &clone, "--commit", tip, "--path", SCHEMA,
     ];
+    if let Some(ref key) = accepted_by {
+        words.push("--accepted-by");
+        words.push(key);
+    }
     let installed = ont_ok(s, &words).is_some();
     let store = store_version(s, c).unwrap_or(Value::Null);
     if !installed || store != to {
@@ -2097,7 +2241,7 @@ fn configuration(s: &mut impl System, c: &mut Call) -> Value {
             past: vec![],
             code: "not_accepted",
         };
-        match base.and_then(|b| accepted(s, c, &chain, &b, &tip, None)) {
+        match base.and_then(|b| accepted(s, c, &chain, &b, &tip, None, None)) {
             Ok(_) => {}
             Err(No("store_unreadable", _)) => {
                 (out["result"], out["code"]) = (json!("failed"), json!("store_unreadable"));
@@ -3641,6 +3785,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
         failed: None,
         pair_installed: None,
         step6_commits: vec![],
+        step6_reviews: HashMap::new(),
         scripts_at: None,
         install_lock: var(&env, "AP_INSTALL_LOCK", "/run/lock/ap-install.lock"),
         env,

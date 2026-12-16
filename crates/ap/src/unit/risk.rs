@@ -215,8 +215,8 @@ mod tests {
         }
     }
 
-    /// The tracked policy guards the paths that decide readiness, review, approval, merge, policy,
-    /// routing and quota admission.
+    /// The tracked policy guards the control paths that decide readiness, review, approval, merge,
+    /// policy, delivery, and execution.
     #[test]
     fn tracked_policy_guards_the_control_paths() {
         let file = concat!(
@@ -232,19 +232,53 @@ mod tests {
             .filter_map(Value::as_str)
             .map(str::to_owned)
             .collect();
-        assert!(!guarded.is_empty(), "the guarded list is read");
+        assert_eq!(guarded.len(), 61, "the guarded list is read");
+        // The whole ap source tree is guarded by one pattern, with no narrower entry under it.
+        assert!(
+            guarded.iter().any(|g| g == "crates/ap/src/**"),
+            "crates/ap/src/** is listed"
+        );
+        assert!(
+            guarded
+                .iter()
+                .all(|g| g == "crates/ap/src/**" || !g.starts_with("crates/ap/src/")),
+            "no other entry begins with crates/ap/src/"
+        );
+        // The build inputs and toolchain outside crates/ap/src/ are listed by name; paths under
+        // crates/ap/src/ are guarded through crates/ap/src/** (classified below).
+        for pattern in [
+            "crates/ap/Cargo.toml",
+            "crates/ap/build.rs",
+            "rust-toolchain.toml",
+        ] {
+            assert!(guarded.iter().any(|g| g == pattern), "{pattern} is listed");
+        }
         for path in [
             "specs/ap/unit-run.md",
             "specs/ap/policy.md",
-            "specs/ap/routing.md",
+            "crates/ap/src/unit/drive.rs",
             "crates/ap/src/unit/risk.rs",
             "crates/ap/src/review.rs",
             "crates/ap/src/policy.rs",
-            "crates/ap/src/status/quota.rs",
+            "crates/ap/src/work.rs",
+            "crates/ap/src/unit/frames/implementer.md",
+            "crates/ap/Cargo.toml",
+            "crates/ap/build.rs",
+            "rust-toolchain.toml",
         ] {
             let u = json!({"class": "contract", "kind": "rust", "write_set": [path], "estimate_lines": 10});
             assert_eq!(classify(&u, &guarded), RiskTier::High, "{path}");
+            assert!(
+                high_reasons(&u, &guarded).contains(&"guarded"),
+                "{path} should be guarded"
+            );
         }
+        // Every file under crates/ap/src/ is guarded, listed or not.
+        let u = json!({"class": "contract", "kind": "rust", "write_set": ["crates/ap/src/status/quota.rs"], "estimate_lines": 10});
+        assert_eq!(classify(&u, &guarded), RiskTier::High);
+        // A path outside the guarded set is not.
+        let unguarded = json!({"class": "contract", "kind": "rust", "write_set": ["crates/other/src/lib.rs"], "estimate_lines": 10});
+        assert_eq!(classify(&unguarded, &guarded), RiskTier::Medium);
         let u = json!({"class": "contract", "kind": "rust", "write_set": ["specs/ap/measure.md"], "estimate_lines": 10});
         assert_eq!(classify(&u, &guarded), RiskTier::High);
     }

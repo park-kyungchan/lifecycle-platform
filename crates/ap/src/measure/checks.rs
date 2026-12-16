@@ -25,6 +25,27 @@ const MAX_REPOSITORY_BYTES: usize = 200;
 const MAX_EVENT_BYTES: usize = 40;
 const MAX_EXTERNAL_ID_BYTES: usize = 100;
 const MAX_CONCLUSION_BYTES: usize = 40;
+/// The `record_check_run` parameters the pass can send, compared with a stored `check_run`'s
+/// properties of the same names (`specs/ap/measure.md` R29).
+const SENT_FIELDS: [&str; 17] = [
+    "host",
+    "command",
+    "exit_code",
+    "duration_seconds",
+    "lock_wait_seconds",
+    "started_at",
+    "ended_at",
+    "reason",
+    "reported_by",
+    "repository",
+    "head",
+    "event",
+    "external_id",
+    "conclusion",
+    "queued_seconds",
+    "pull_request",
+    "run_kind",
+];
 /// `jq` filter projecting only the fields R21 needs from `actions/runs`, keeping output small.
 const RUNS_JQ: &str = ".workflow_runs[] | {id,name,event,conclusion,status,head_branch,head_sha,run_attempt,created_at,run_started_at,updated_at,pull_requests:[(.pull_requests // [])[] | {number}]}";
 /// `jq` filter projecting only the fields R21 needs from `actions/runs/{id}/attempts/{n}/jobs`.
@@ -45,6 +66,35 @@ pub(super) struct ChecksStore {
     pub latest_local_end: Option<u64>,
     pub known_external_ids: BTreeSet<String>,
     pub repositories: Vec<String>,
+    /// The digests of the sent fields of every stored `check_run` with an `external_id`, by that id
+    /// (R29).
+    pub held_by_external_id: BTreeMap<String, BTreeSet<String>>,
+    /// The digests of the sent fields of every stored `check_run` without an `external_id` (R29).
+    pub held_local: BTreeSet<String>,
+}
+
+/// One field's value as the comparison of R29 reads it: a reference by its type and native key
+/// (the store may answer it with more members than the pass sends), anything else as it is.
+fn held_value(v: &Value) -> Value {
+    match v.get("native_key") {
+        Some(key) => json!({"object_type": v["object_type"], "native_key": key}),
+        None => v.clone(),
+    }
+}
+
+/// The digest of the fields of R29 of a `record_check_run` parameter object or of a stored
+/// `check_run`: each of `SENT_FIELDS` that is present and not null, in that order.
+fn held_digest(fields: &Value) -> String {
+    let mut held = Map::new();
+    for name in SENT_FIELDS {
+        match fields.get(name) {
+            None | Some(Value::Null) => {}
+            Some(v) => {
+                held.insert(name.to_owned(), held_value(v));
+            }
+        }
+    }
+    digest(Value::Object(held).to_string().as_bytes())
 }
 
 /// Reads existing `check_run` objects (for R20's cursor and R21's held `external_id` set) and
@@ -54,11 +104,20 @@ pub(super) fn read_store(s: &mut impl System, st: Option<&str>) -> Result<Checks
     let (runs, _) = store::search_every(s, st, "check_run", store::BULK_PAGE)?;
     let mut latest_local_end: Option<u64> = None;
     let mut known_external_ids = BTreeSet::new();
+    let mut held_by_external_id: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut held_local = BTreeSet::new();
     for (_, f) in &runs {
         if let Some(ext) = f["external_id"].as_str().filter(|v| !v.is_empty()) {
             known_external_ids.insert(ext.to_owned());
-        } else if let Some(end) = f["ended_at"].as_str().and_then(parse_rfc3339) {
-            latest_local_end = Some(latest_local_end.map_or(end, |prev| prev.max(end)));
+            held_by_external_id
+                .entry(ext.to_owned())
+                .or_default()
+                .insert(held_digest(f));
+        } else {
+            held_local.insert(held_digest(f));
+            if let Some(end) = f["ended_at"].as_str().and_then(parse_rfc3339) {
+                latest_local_end = Some(latest_local_end.map_or(end, |prev| prev.max(end)));
+            }
         }
     }
     let (trunks, _) = store::search_every(s, st, "trunk", store::PAGE)?;
@@ -72,6 +131,8 @@ pub(super) fn read_store(s: &mut impl System, st: Option<&str>) -> Result<Checks
         latest_local_end,
         known_external_ids,
         repositories: repositories.into_iter().collect(),
+        held_by_external_id,
+        held_local,
     })
 }
 
@@ -288,6 +349,9 @@ struct IngestCtx<'a> {
     actor: &'a Actor<'a>,
     tally: ChecksTally,
     failed: &'a mut BTreeMap<String, u64>,
+    /// The sent fields the store held before the pass (R29).
+    held_by_external_id: &'a BTreeMap<String, BTreeSet<String>>,
+    held_local: &'a BTreeSet<String>,
 }
 
 /// Builds `record_check_run` parameters for one completed GitHub Actions workflow run attempt or
@@ -333,9 +397,13 @@ fn github_params(row: &GithubRow<'_>) -> Option<Value> {
     Some(p)
 }
 
-/// Applies one GitHub Actions `record_check_run` row with request id
+/// Applies one GitHub Actions `record_check_run` row. A row whose `external_id` the store held
+/// before the pass with the same sent fields is not sent and counts `already_applied` (R29); one
+/// it held with other fields goes under request id `measure-gh-<first 32 hex of
+/// SHA-256(external_id, newline, the fields' digest)>`, and one it did not hold under
 /// `measure-gh-<first 32 hex of SHA-256(external_id)>`. Returns `true` when the row is now held
-/// (`applied`, `already_applied`, or `request_id_reused` for an `external_id` already held).
+/// (`applied`, `already_applied`, not sent, or `request_id_reused` for an `external_id` already
+/// held).
 fn apply_github_row(
     s: &mut impl System,
     ctx: &mut IngestCtx<'_>,
@@ -343,7 +411,18 @@ fn apply_github_row(
     params: Value,
     known_external_ids: &mut BTreeSet<String>,
 ) -> bool {
-    let rid = format!("measure-gh-{}", &digest(external_id.as_bytes())[..32]);
+    let rid = match ctx.held_by_external_id.get(external_id) {
+        Some(held) => {
+            let fields = held_digest(&params);
+            if held.contains(&fields) {
+                ctx.tally.already_applied += 1;
+                return true;
+            }
+            let changed = format!("{external_id}\n{fields}");
+            format!("measure-gh-{}", &digest(changed.as_bytes())[..32])
+        }
+        None => format!("measure-gh-{}", &digest(external_id.as_bytes())[..32]),
+    };
     match store::unit_action(s, ctx.st, ctx.actor, "record_check_run", rid, params) {
         Ok(a) if a.outcome == "applied" => {
             ctx.tally.recorded += 1;
@@ -406,6 +485,11 @@ fn ingest_log(
             ctx.tally.unparsed += 1;
             continue;
         };
+        // A run the store already holds with these fields is not sent again (R29).
+        if ctx.held_local.contains(&held_digest(&p)) {
+            ctx.tally.already_applied += 1;
+            continue;
+        }
         let rid = format!("measure-check-{}", &digest(raw.as_bytes())[..32]);
         match store::unit_action(s, ctx.st, ctx.actor, "record_check_run", rid, p) {
             Ok(a) if a.outcome == "applied" => ctx.tally.recorded += 1,
@@ -609,6 +693,8 @@ pub(super) fn ingest(
         actor: &actor,
         tally: ChecksTally::default(),
         failed,
+        held_by_external_id: &store.held_by_external_id,
+        held_local: &store.held_local,
     };
     ingest_log(s, &mut ctx, since_epoch, store.latest_local_end);
     ingest_github(

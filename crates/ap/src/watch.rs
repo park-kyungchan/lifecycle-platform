@@ -14,6 +14,7 @@ pub mod login;
 pub mod quota_feed;
 pub mod record_scan;
 pub mod runtimes;
+pub mod storage;
 
 use crate::host::{Failure, Host, LIMIT, System, digest, fail, id, new_session_id};
 use crate::run::stamp;
@@ -37,8 +38,9 @@ pub const DIRECTORY: &str = "/var/lib/agent-platform/watch";
 pub const DETECTORS: [&str; 9] = [
     "delivery", "login", "services", "host", "records", "accounts", "checks", "runtimes", "drift",
 ];
-/// The detectors in the order of a pass (R4): those of `DETECTORS`, then `transcripts` (R50).
-pub const PASS_ORDER: [&str; 10] = [
+/// The detectors in the order of a pass (R4): those of `DETECTORS`, then `storage` (R52), then
+/// `transcripts` (R50).
+pub const PASS_ORDER: [&str; 11] = [
     DETECTORS[0],
     DETECTORS[1],
     DETECTORS[2],
@@ -48,6 +50,7 @@ pub const PASS_ORDER: [&str; 10] = [
     DETECTORS[6],
     DETECTORS[7],
     DETECTORS[8],
+    "storage",
     "transcripts",
 ];
 /// Fixed CLI flags `ap run` invokes per runtime (R26).
@@ -157,6 +160,7 @@ pub fn families(detector: &str) -> Vec<String> {
         ],
         "runtimes" => &["cli"],
         "drift" => &["drift", "drift pc ont", "drift cloud", "inventory"],
+        "storage" => &["stage3"],
         "transcripts" => &["secret"],
         _ => &[],
     };
@@ -696,8 +700,9 @@ fn pass(s: &mut impl System, dir: &Path) -> (Value, u8) {
             "accounts" => accounts::detect(s, now, &policy),
             "checks" => checks::detect(s, dir, now, &policy),
             "runtimes" => runtimes::detect(s, member(d)),
-            "transcripts" => record_scan::detect(s, now, member(d)),
-            _ => drift::detect(s, &policy),
+            "drift" => drift::detect(s, &policy),
+            "storage" => storage::detect(s, now, &policy),
+            _ => record_scan::detect(s, now, member(d)),
         };
         readings.push((d, reading));
     }

@@ -25,12 +25,9 @@ use crate::store_types::{
     StoreRefusal,
 };
 use crate::{Answer, Context, Failure, Internal, Refusal, internal};
-use ont_core::schema::{
-    FunctionDef, ObjectType, Schema, SchemaPin, SchemaSet, Violation, codes, valid_name,
-};
+use ont_core::schema::{FunctionDef, ObjectType, Schema, SchemaSet, Violation, codes};
 use ont_core::{Coverage, Id, Knowledge, Observation, Scope};
-use ont_sql::rusqlite::{OptionalExtension, params};
-use ont_sql::{DomainRead, Head, Snapshot as SqlSnapshot, Store};
+use ont_sql::{DomainRead, Head, ObjectViewRow, Snapshot as SqlSnapshot, Store};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -41,7 +38,7 @@ const MAX_HISTORY: u64 = MAX_HISTORY_OBSERVATIONS as u64;
 /// The most names of one `select` (R9).
 const MAX_SELECT: usize = 64;
 /// The rows of the view one SQL page reads.
-const PAGE: i64 = 256;
+const PAGE: usize = 256;
 
 /// The get request of the SQL core: `GetRequest` and `history`, `select`.
 #[derive(Debug, Deserialize)]
@@ -54,6 +51,9 @@ struct SqlGetRequest {
     history: Option<u64>,
     #[serde(default)]
     select: Option<Vec<String>>,
+    /// The export projection (R44).
+    #[serde(default)]
+    export: bool,
 }
 impl SqlGetRequest {
     fn parse(bytes: &[u8]) -> Result<Self, Refusal> {
@@ -84,6 +84,9 @@ struct SqlSearchRequest {
     continuation: Option<String>,
     #[serde(default)]
     select: Option<Vec<String>>,
+    /// The export projection (R44).
+    #[serde(default)]
+    export: bool,
 }
 impl SqlSearchRequest {
     fn parse(bytes: &[u8]) -> Result<Self, Refusal> {
@@ -460,6 +463,20 @@ pub(crate) fn get(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer, F
         }
         Some(n) => n,
     };
+    // R44: an export answers the head observation only.
+    let history = if req.export {
+        if history > 1 && req.history.is_some() {
+            return Err(Refusal::input(
+                "history_forbidden_in_export",
+                "/history",
+                "an export answers the head only: history 0 or 1, or no history",
+            )
+            .into());
+        }
+        1
+    } else {
+        history
+    };
     check_select_form(req.select.as_deref())?;
     let store = open_read_only(dir)?;
     let set = store.schema_set();
@@ -487,8 +504,148 @@ pub(crate) fn get(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer, F
             select_observations(result, names);
         }
     }
+    if req.export {
+        let restricted = restricted_of(set, &req.id.object_type);
+        refuse_restricted(req.select.as_deref(), None, &restricted)?;
+        if let Answer::Enveloped { result, .. } = &mut answer {
+            export_observations(result, &restricted);
+        }
+    }
     attach_immutable(&mut answer, &immutable);
     Ok(answer)
+}
+
+/// The properties `object_type` declares `restricted: true` (R44,
+/// `schema-language.md` R36); none for a name no installed schema declares.
+fn restricted_of(set: &SchemaSet, object_type: &str) -> BTreeSet<String> {
+    set.schema_of(object_type)
+        .and_then(|s| s.object_types.get(object_type))
+        .map(|t| {
+            t.properties
+                .iter()
+                .filter(|(_, d)| d.restricted)
+                .map(|(n, _)| n.clone())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The restricted properties of a searched name: a type's own, or, for an
+/// interface, every property restricted in a type that implements it (R44).
+fn restricted_searched(set: &SchemaSet, name: &str) -> BTreeSet<String> {
+    if set.schema_of(name).is_some() {
+        return restricted_of(set, name);
+    }
+    match set.schema_of_interface(name) {
+        Some(schema) => schema
+            .implementers(name)
+            .into_iter()
+            .flat_map(|t| restricted_of(set, t))
+            .collect(),
+        None => BTreeSet::new(),
+    }
+}
+
+/// The property names a filter compares, each once.
+fn filter_properties<'a>(filter: &'a Filter, out: &mut BTreeSet<&'a str>) {
+    match filter {
+        Filter::Eq(p, _)
+        | Filter::Ne(p, _)
+        | Filter::In(p, _)
+        | Filter::Lt(p, _)
+        | Filter::Le(p, _)
+        | Filter::Gt(p, _)
+        | Filter::Ge(p, _)
+        | Filter::Prefix(p, _)
+        | Filter::Unresolved(p) => {
+            out.insert(p);
+        }
+        Filter::All(fs) | Filter::Any(fs) | Filter::NoneOf(fs) => {
+            for f in fs {
+                filter_properties(f, out);
+            }
+        }
+    }
+}
+
+/// R44: under `export`, a `select` naming a restricted property is
+/// `restricted_property_in_export` at `/select/<i>` of the first such name,
+/// and a filter comparing one is the same refusal at `/where`.
+fn refuse_restricted(
+    select: Option<&[String]>,
+    filter: Option<&Filter>,
+    restricted: &BTreeSet<String>,
+) -> Result<(), Failure> {
+    const RULE: &str =
+        "an export never reads a restricted property: leave it out of select and where";
+    if let Some(i) = select
+        .unwrap_or_default()
+        .iter()
+        .position(|n| restricted.contains(n))
+    {
+        return Err(Refusal::input(
+            "restricted_property_in_export",
+            &format!("/select/{i}"),
+            RULE,
+        )
+        .into());
+    }
+    let mut used = BTreeSet::new();
+    if let Some(f) = filter {
+        filter_properties(f, &mut used);
+    }
+    if used.iter().any(|p| restricted.contains(*p)) {
+        return Err(Refusal::input("restricted_property_in_export", "/where", RULE).into());
+    }
+    Ok(())
+}
+
+/// Drop every restricted member from each observation's `fields` (R44).
+fn export_observations(result: &mut Value, restricted: &BTreeSet<String>) {
+    let Some(objects) = result.get_mut("objects").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for view in objects {
+        let Some(observations) = view.get_mut("observations").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for obs in observations {
+            if let Some(Value::Object(fields)) = obs.get_mut("fields") {
+                fields.retain(|name, _| !restricted.contains(name));
+            }
+        }
+    }
+}
+
+/// Drop every restricted member of the row's own type from each search
+/// row's `head.fields`, and answer the native key as the `title` of a row
+/// whose type's title property is restricted (R44).
+fn export_rows(result: &mut Value, set: &SchemaSet) {
+    let Some(objects) = result.get_mut("objects").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for row in objects {
+        let id = row.get("id");
+        let ty = id
+            .and_then(|i| i.get("object_type"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let key = id.and_then(|i| i.get("native_key")).cloned();
+        let restricted = restricted_of(set, &ty);
+        if let Some(Value::Object(fields)) = row.get_mut("head").and_then(|h| h.get_mut("fields")) {
+            fields.retain(|name, _| !restricted.contains(name));
+        }
+        let title = set
+            .schema_of(&ty)
+            .and_then(|s| s.object_types.get(&ty))
+            .and_then(|t| t.title.as_ref());
+        if let (Some(title), Some(key)) = (title, key)
+            && restricted.contains(title)
+        {
+            row["title"] = key;
+        }
+    }
 }
 
 /// Keep in each observation's `fields` only the members `names` names.
@@ -613,6 +770,7 @@ pub(crate) fn search(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer
         limit: given,
         continuation,
         select,
+        export,
     } = req;
     let search = SearchRequest {
         op,
@@ -630,6 +788,13 @@ pub(crate) fn search(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer
         &source,
         &principal,
     )?;
+    if export {
+        let restricted = restricted_searched(set, &search.object_type);
+        refuse_restricted(select.as_deref(), search.filter.as_ref(), &restricted)?;
+        if let Answer::Enveloped { result, .. } = &mut answer {
+            export_rows(result, set);
+        }
+    }
     attach_immutable(&mut answer, &immutable);
     Ok(answer)
 }
@@ -869,12 +1034,23 @@ struct SqlLogRequest {
     domain: Option<String>,
     #[serde(default)]
     basis: Option<bool>,
+    /// Refused when true (R44, `log.md` R34).
+    #[serde(default)]
+    export: bool,
 }
 
 /// `log` (R17 to R22): applied rows from the `action_log` of each domain
 /// file, refused rows from `DIR/refusals.jsonl`.
 pub(crate) fn log(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer, Failure> {
     let req: SqlLogRequest = crate::cli::parse_request(request)?;
+    if req.export {
+        return Err(Refusal::input(
+            "export_forbidden_on_log",
+            "/export",
+            "the log answers raw parameters: export reads objects with get or search",
+        )
+        .into());
+    }
     let SqlLogRequest {
         outcome,
         action_type,
@@ -888,6 +1064,7 @@ pub(crate) fn log(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer, F
         action_id,
         domain,
         basis,
+        export: _,
     } = req;
     let log = crate::log::LogRequest {
         outcome,
@@ -932,22 +1109,6 @@ pub(crate) fn render(ctx: &Context, req: &RenderRequest, dir: &Path) -> Result<A
     crate::render::read_render(ctx, req, &source, &principal)
 }
 
-/// SQLITE_BUSY is `store_busy`, any other SQLite error `store_failure`.
-#[track_caller]
-fn sqlite_err(e: ont_sql::rusqlite::Error) -> Failure {
-    match e {
-        ont_sql::rusqlite::Error::SqliteFailure(f, _)
-            if f.code == ont_sql::rusqlite::ErrorCode::DatabaseBusy =>
-        {
-            Refusal::new("store_busy").into()
-        }
-        _ => sql_err(ont_sql::Refusal {
-            code: "store_failure",
-            violations: Vec::new(),
-        }),
-    }
-}
-
 /// `describe` (R26 to R28, R40 to R43): the request is checked before the
 /// open; the provenance is each domain's latest install, read in its own
 /// snapshot. `describe` from a typed [`DescribeRequest`] on `dir`.
@@ -979,19 +1140,13 @@ fn describe_with(ctx: &Context, describe: &DescribeRequest, dir: &Path) -> Resul
             Ok(snapshot) => snapshot,
             Err(e) => return Err(sql_err(e)),
         };
-        let row = match snapshot.connection().query_row(
-            "SELECT source_repository,source_commit,source_path FROM schema_installs ORDER BY version DESC LIMIT 1",
-            [],
-            |r| {
-                Ok(InstallProvenance {
-                    repository: r.get(0)?,
-                    commit: r.get(1)?,
-                    path: r.get(2)?,
-                })
+        let row = match snapshot.latest_install_provenance() {
+            Ok(p) => InstallProvenance {
+                repository: p.source_repository,
+                commit: p.source_commit,
+                path: p.source_path,
             },
-        ) {
-            Ok(row) => row,
-            Err(e) => return Err(sqlite_err(e)),
+            Err(e) => return Err(sql_err(e)),
         };
         provenance.insert(domain.to_string(), row);
     }
@@ -1037,16 +1192,6 @@ pub(crate) struct SqlRead<'a> {
     window: usize,
 }
 
-/// A row of the view, with what the candidate rule reads.
-struct Row {
-    key: String,
-    scope: Scope,
-    fields: BTreeMap<String, Knowledge>,
-    coverage: Coverage,
-    fresh_until: u64,
-    pin: SchemaPin,
-}
-
 impl SqlRead<'_> {
     /// The head of `id`, when its namespace is the domain schema's.
     fn head(&self, id: &Id) -> Result<Option<Head>, StoreRefusal> {
@@ -1062,85 +1207,16 @@ impl SqlRead<'_> {
             .map_err(store_refusal)
     }
 
-    /// A stored scope: a `Scope::Domain` of the snapshot's domain.
-    fn scope(raw: &str, schema: &Schema) -> Result<Scope, StoreRefusal> {
-        let scope: Scope = serde_json::from_str(raw).map_err(|_| store_failure())?;
-        match &scope {
-            Scope::Domain { domain, .. } if *domain == schema.domain => Ok(scope),
-            _ => Err(store_failure()),
-        }
-    }
-
-    /// One page of the view `object_<ty>` after `after`, in key order.
-    fn rows(
-        snapshot: &dyn DomainRead,
-        schema: &Schema,
-        ty: &str,
-        after: &str,
-    ) -> Result<Vec<Row>, StoreRefusal> {
-        if !valid_name(ty) {
-            return Err(store_failure());
-        }
-        let sql = format!(
-            "SELECT o._key, o._scope, hd.fields, hi.coverage, hi.fresh_until, hi.schema_version, s.sha256 \
-             FROM \"object_{ty}\" o JOIN heads hd ON hd.sequence=o._sequence \
-             JOIN history hi ON hi.sequence=o._sequence \
-             JOIN schema_installs s ON s.version=hi.schema_version \
-             WHERE o._key > ?1 ORDER BY o._key LIMIT ?2"
-        );
-        let db = |e: ont_sql::rusqlite::Error| match e {
-            ont_sql::rusqlite::Error::SqliteFailure(f, _)
-                if f.code == ont_sql::rusqlite::ErrorCode::DatabaseBusy =>
-            {
-                StoreRefusal::busy()
-            }
-            _ => store_failure(),
-        };
-        let connection = snapshot.connection();
-        let mut stmt = connection.prepare(&sql).map_err(db)?;
-        let raw = stmt
-            .query_map(params![after, PAGE], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, i64>(4)?,
-                    r.get::<_, i64>(5)?,
-                    r.get::<_, String>(6)?,
-                ))
-            })
-            .map_err(db)?;
-        let mut rows = Vec::new();
-        for r in raw {
-            let (key, scope, fields, coverage, fresh_until, version, sha256) = r.map_err(db)?;
-            rows.push(Row {
-                key,
-                scope: Self::scope(&scope, schema)?,
-                fields: serde_json::from_str(&fields).map_err(|_| store_failure())?,
-                coverage: serde_json::from_value(Value::String(coverage))
-                    .map_err(|_| store_failure())?,
-                fresh_until: u64::try_from(fresh_until).map_err(|_| store_failure())?,
-                pin: SchemaPin {
-                    domain: schema.domain.clone(),
-                    version: u64::try_from(version).map_err(|_| store_failure())?,
-                    sha256,
-                },
-            });
-        }
-        Ok(rows)
-    }
-
     /// Whether a live head is a candidate for `condition` (R6): exactly the
     /// heads ont-store's projection lists.
     fn candidate(
         &self,
         ty: &ObjectType,
         condition: &CandidateCondition,
-        row: &Row,
+        row: &ObjectViewRow,
         now: u64,
     ) -> bool {
-        let current = self.set.pin(&row.pin.domain) == Some(&row.pin);
+        let current = self.set.pin(&row.schema.domain) == Some(&row.schema);
         let exact = row.coverage == Coverage::Complete && current;
         let declared = |p: &String| ty.properties.contains_key(p);
         if declared(&condition.property)
@@ -1206,13 +1282,15 @@ impl SqlRead<'_> {
         if limit == 0 {
             return Ok(out);
         }
-        let mut cursor = after.map(|id| id.native_key.clone()).unwrap_or_default();
+        let mut cursor = after.map(|id| id.native_key.clone());
         loop {
-            let rows = Self::rows(snapshot, schema, ty, &cursor)?;
+            let rows = snapshot
+                .object_view_page(ty, cursor.as_deref(), PAGE)
+                .map_err(store_refusal)?;
             let Some(last) = rows.last() else {
                 return Ok(out);
             };
-            cursor = last.key.clone();
+            cursor = Some(last.key.clone());
             for row in rows {
                 if !scopes.iter().any(|s| s.matches(&row.scope)) {
                     continue;
@@ -1252,12 +1330,12 @@ impl SqlRead<'_> {
         ty: &ObjectType,
         ranges: &[&Filter],
         used: &BTreeSet<String>,
-        row: &Row,
+        row: &ObjectViewRow,
         now: u64,
     ) -> bool {
         if row.fresh_until < now
             || row.coverage != Coverage::Complete
-            || self.set.pin(&row.pin.domain) != Some(&row.pin)
+            || self.set.pin(&row.schema.domain) != Some(&row.schema)
         {
             return false;
         }
@@ -1455,15 +1533,6 @@ pub(crate) fn action_err(e: ont_sql::Refusal) -> Failure {
     })
 }
 
-/// `retracted` of a `heads` row: 0 or 1, else `store_failure`.
-fn retracted_flag(value: i64) -> Result<bool, Failure> {
-    match value {
-        0 => Ok(false),
-        1 => Ok(true),
-        _ => Err(Failure::Internal(internal!("store_failure"))),
-    }
-}
-
 /// The admission metadata of `id` in the file of its schema: `scope` and
 /// `retracted` of `heads`, the fields not read (`action.md` R31); an id not
 /// in the schema's namespace, or with an empty type or key, has no head.
@@ -1475,33 +1544,17 @@ fn file_access(
     if id.namespace != schema.namespace || id.object_type.is_empty() || id.native_key.is_empty() {
         return Ok(None);
     }
-    let row: Option<(String, i64)> = file
-        .connection()
-        .query_row(
-            "SELECT scope,retracted FROM heads WHERE type=?1 AND key=?2",
-            params![id.object_type, id.native_key],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()
-        .map_err(sqlite_err)?;
-    let Some((scope, retracted)) = row else {
+    let Some(meta) = file
+        .head_access(&id.object_type, &id.native_key)
+        .map_err(sql_err)?
+    else {
         return Ok(None);
     };
     Ok(Some(HeadAccess {
         id: id.clone(),
-        scope: file_scope(&scope, schema)?,
-        retracted: retracted_flag(retracted)?,
+        scope: meta.scope,
+        retracted: meta.retracted,
     }))
-}
-
-/// A stored scope of the action layer: read-sql's, and one that fails
-/// `Scope::validate` is `store_failure`, as `ont-sql` decodes a scope.
-fn file_scope(raw: &str, schema: &Schema) -> Result<Scope, Failure> {
-    let scope = SqlRead::scope(raw, schema).map_err(store_err)?;
-    if scope.validate().is_err() {
-        return Err(Failure::Internal(internal!("store_failure")));
-    }
-    Ok(scope)
 }
 
 /// The heads of `ty` after `after`'s key in key order, retracted ones
@@ -1513,37 +1566,20 @@ fn file_scan(
     limit: usize,
     after: Option<&Id>,
 ) -> Result<Vec<HeadAccess>, Failure> {
-    let after = after.map_or("", |id| id.native_key.as_str());
-    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-    let mut stmt = file
-        .connection()
-        .prepare(
-            "SELECT key,scope,retracted FROM heads WHERE type=?1 AND key>?2 ORDER BY key LIMIT ?3",
-        )
-        .map_err(sqlite_err)?;
-    let rows = stmt
-        .query_map(params![ty, after, limit], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-            ))
-        })
-        .map_err(sqlite_err)?;
-    let mut out = Vec::new();
-    for row in rows {
-        let (key, scope, retracted) = row.map_err(sqlite_err)?;
-        out.push(HeadAccess {
+    let after_key = after.map(|id| id.native_key.as_str());
+    let rows = file.scan_heads(ty, after_key, limit).map_err(sql_err)?;
+    Ok(rows
+        .into_iter()
+        .map(|meta| HeadAccess {
             id: Id {
                 object_type: ty.to_string(),
                 namespace: schema.namespace.clone(),
-                native_key: key,
+                native_key: meta.key,
             },
-            scope: file_scope(&scope, schema)?,
-            retracted: retracted_flag(retracted)?,
-        });
-    }
-    Ok(out)
+            scope: meta.scope,
+            retracted: meta.retracted,
+        })
+        .collect())
 }
 
 /// The reader of an action over the file of one domain (R7): heads through
@@ -1734,10 +1770,11 @@ impl ActionSource for SqlActionRead<'_> {
         let snapshot = self.snapshot(&schema.domain)?;
         // The views the text reads, each read by a grant that applies
         // (`specs/ont/fn.md` R40), before the SELECT runs.
-        let types = ont_sql::types_read(snapshot.connection(), schema, def)
+        let types = snapshot
+            .types_read(schema, def)
             .map_err(crate::function::select_refusal)?;
         crate::function::select_granted(grants, schema, &types)?;
-        let rows = ont_sql::run_select(snapshot.connection(), schema, def, args, now);
+        let rows = snapshot.run_select(schema, def, args, now);
         crate::function::sql_function_answer(schema, def, rows).map_err(Failure::from)
     }
     fn last_applied_seq(&mut self, domain: &str) -> Result<Option<u64>, Failure> {
@@ -1913,10 +1950,12 @@ impl ActionSource for SqlActionTx<'_, '_> {
         }
         // The views the text reads, each read by a grant that applies
         // (`specs/ont/fn.md` R40), before the SELECT runs.
-        let types = ont_sql::types_read(DomainRead::connection(&*self.w), schema, def)
+        let types = self
+            .w
+            .types_read(schema, def)
             .map_err(crate::function::select_refusal)?;
         crate::function::select_granted(grants, schema, &types)?;
-        let rows = ont_sql::run_select(DomainRead::connection(&*self.w), schema, def, args, now);
+        let rows = self.w.run_select(schema, def, args, now);
         crate::function::sql_function_answer(schema, def, rows).map_err(Failure::from)
     }
     /// Inside the transaction (`store-sql.md` R37).
@@ -2374,7 +2413,7 @@ mod tests {
             })
         );
         // A changed scope cannot authorize a payload with the old admission.
-        let raw = ont_sql::rusqlite::Connection::open(t.0.join("work.sqlite")).unwrap();
+        let raw = rusqlite::Connection::open(t.0.join("work.sqlite")).unwrap();
         raw.execute(
             "UPDATE heads SET scope=?1",
             [serde_json::to_string(&scope("t2")).unwrap()],
@@ -2417,7 +2456,7 @@ mod tests {
         drop(read);
         // A stored scope that does not validate: the admission and the scan
         // fail `store_failure`.
-        let raw = ont_sql::rusqlite::Connection::open(t.0.join("work.sqlite")).unwrap();
+        let raw = rusqlite::Connection::open(t.0.join("work.sqlite")).unwrap();
         raw.execute(
             "UPDATE heads SET scope=?1",
             [r#"{"namespace":{"instance":"vps://synthetic","account":"root"},"domain":"work","keys":{"tenant":""}}"#],

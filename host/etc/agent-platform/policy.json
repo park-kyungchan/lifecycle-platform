@@ -65,13 +65,27 @@
   },
   "repositories": {
     "park-kyungchan/lifecycle-platform": {
-      "clone": "/root/workspace/platforms/lifecycle-platform"
+      "clone": "/root/workspace/platforms/lifecycle-platform",
+      "shared_docs": [
+        "crates/ap/README.md",
+        "deploy/README.md"
+      ]
     },
     "park-kyungchan/academy-platform": {
       "clone": "/root/workspace/platforms/academy-platform"
     },
     "park-kyungchan/lifecycle-corpus": {
-      "clone": "/root/workspace/external/reference-docs"
+      "clone": "/root/workspace/external/reference-docs",
+      "generated": [
+        {
+          "path": "SHA256SUMS",
+          "regenerate": [
+            "sh",
+            "-c",
+            "git ls-files -z | grep -zvx SHA256SUMS | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS"
+          ]
+        }
+      ]
     }
   },
   "reviews": {
@@ -80,12 +94,13 @@
     "effort": "high",
     "account": "/root/.claude",
     "permission_mode": "auto",
-    "compact_window": 500000,
+    "compact_window": 150000,
     "compact_percent": 90,
     "models": [
       "gpt-6.2-sol",
       "gemini-4-neon-high",
-      "opus"
+      "opus",
+      "gemini-4-carbon-high"
     ],
     "directory": "/var/lib/agent-platform/reviews",
     "task": "workspace-strategy-reassessment-20261109"
@@ -97,7 +112,7 @@
       "verifier": 7200,
       "fixer": 7200
     },
-    "compact_window": 500000,
+    "compact_window": 150000,
     "compact_percent": 90,
     "github": {
       "lead_app": {
@@ -121,63 +136,55 @@
         "github/**",
         "git/**",
         ".github/**",
-        "ci/**",
-        "scripts/**",
+        "deployments/**",
         "check",
         "Cargo.toml",
         "Cargo.lock",
+        "build.rs",
+        ".cargo/**",
         "AGENTS.md",
         "REVIEW.md",
         "content/AGENTS.md",
-        "content/skills/**",
-        "content/runtime-references/**",
-        "crates/ap/src/deliver.rs",
-        "crates/ap/src/run.rs",
-        "crates/ap/src/run/**",
-        "crates/ap/src/door.rs",
-        "crates/ap/src/store.rs",
-        "crates/ap/src/unit/drive.rs",
-        "deployments/**",
-        "crates/ap/src/unit/**",
-        "crates/ap/src/unit.rs",
-        "crates/ap/src/review.rs",
-        "crates/ap/src/merge.rs",
-        "crates/ap/src/merge/**",
-        "crates/ap/src/gate.rs",
-        "crates/ap/src/policy.rs",
-        "crates/ap/src/check.rs",
-        "crates/ap/src/check/**",
-        "crates/ap/src/accept.rs",
-        "crates/ap/src/work.rs",
-        "crates/ap/src/status/**",
-        "crates/ap/src/status.rs",
-        "crates/ap/src/orchestrate.rs",
-        "crates/ap/src/deliver_apollo.rs",
-        "crates/ap/src/client.rs",
-        "crates/ap/src/host.rs",
-        "crates/ap/src/watch.rs",
-        "crates/ap/src/watch/**",
-        "crates/ap/src/main.rs",
-        "crates/ap/src/lib.rs",
+        "ci/skips.json",
+        "ci/skips.py",
+        "ci/check-citations.py",
+        "ci/check-content.py",
+        "ci/check-host.py",
+        "ci/check-map.py",
+        "ci/check-schema-design.py",
+        "ci/check-schema-use.py",
+        "ci/check-spec-trace.py",
+        "ci/check_anthropic.py",
+        "ci/check_official.py",
+        "ci/check_palantir.py",
+        "ci/check_transcripts.py",
+        "ci/check_youtube.py",
+        "ci/engine.sh",
+        "ci/host-run-scope.sh",
+        "ci/tree-checked.sh",
+        "scripts/install-ap.sh",
+        "scripts/install-content.sh",
+        "scripts/install-edu-ops.sh",
+        "scripts/ap-batch-claude",
+        "scripts/ap-batch-vertex",
+        "crates/ap/src/**",
+        "crates/ap/Cargo.toml",
+        "crates/ap/build.rs",
+        "rust-toolchain.toml",
         "specs/ap/unit.md",
         "specs/ap/unit-run.md",
-        "specs/ap/unit-review.md",
-        "specs/ap/unit-write.md",
+        "specs/ap/run.md",
+        "specs/ap/run-limits.md",
+        "specs/ap/pc-egress.md",
+        "specs/ap/orchestrate.md",
+        "specs/ap/door.md",
+        "specs/ap/roles.md",
         "specs/ap/policy.md",
-        "specs/ap/check.md",
-        "specs/ap/gate.md",
         "specs/ap/merge.md",
         "specs/ap/review.md",
-        "specs/ap/work.md",
-        "specs/ap/roles.md",
-        "specs/ap/run-limits.md",
+        "specs/ap/gate.md",
         "specs/ap/deliver.md",
-        "specs/ap/run.md",
-        "specs/ap/door.md",
-        "specs/ap/pc-egress.md",
-        "specs/ap/routing.md",
-        "specs/ap/orchestrate.md",
-        "specs/ap/client.md",
+        "specs/ap/check.md",
         "modules/academy-workbench/tools/edu-ops/src/alimtalk.ts",
         "modules/academy-workbench/tools/edu-ops/src/exam.ts",
         "apps/academy/dc-gang-a/src/lms/dailyReportAlimtalkProtocol.ts",
@@ -290,11 +297,28 @@
         "gemini-4-carbon",
         "gemini-embedding-001"
       ],
-      "day_cap_usd": 65
+      "day_cap_usd": 25
     }
   },
   "routing": {
-    "cross_family": true,
+    "cross_family": false,
+    "claude_verifiers": {
+      "guarded": [
+        "claude",
+        "opus",
+        "high"
+      ],
+      "large": [
+        "claude",
+        "opus",
+        "high"
+      ],
+      "small": [
+        "claude",
+        "opus",
+        "high"
+      ]
+    },
     "order": [
       [
         "agy",
@@ -357,8 +381,8 @@
         },
         "large": {
           "implementer": [
-            "agy",
-            "gemini-4-neon-low"
+            "claude",
+            "sonnet"
           ],
           "verifier": [
             "claude",
@@ -373,8 +397,8 @@
             "opus"
           ],
           "verifier": [
-            "agy",
-            "gemini-4-neon-high"
+            "claude",
+            "opus"
           ]
         },
         "large": {
@@ -383,8 +407,8 @@
             "opus"
           ],
           "verifier": [
-            "agy",
-            "gemini-4-neon-high"
+            "claude",
+            "opus"
           ]
         }
       },
@@ -401,8 +425,8 @@
         },
         "large": {
           "implementer": [
-            "agy",
-            "gemini-4-neon-low"
+            "claude",
+            "sonnet"
           ],
           "verifier": [
             "claude",
@@ -423,8 +447,8 @@
         },
         "large": {
           "implementer": [
-            "agy",
-            "gemini-4-neon-low"
+            "claude",
+            "sonnet"
           ],
           "verifier": [
             "claude",
@@ -445,8 +469,8 @@
         },
         "large": {
           "implementer": [
-            "agy",
-            "gemini-4-neon-low"
+            "claude",
+            "sonnet"
           ],
           "verifier": [
             "claude",
@@ -467,8 +491,8 @@
         },
         "large": {
           "implementer": [
-            "agy",
-            "gemini-4-neon-low"
+            "claude",
+            "sonnet"
           ],
           "verifier": [
             "claude",
@@ -489,8 +513,8 @@
         },
         "large": {
           "implementer": [
-            "agy",
-            "gemini-4-neon-low"
+            "claude",
+            "sonnet"
           ],
           "verifier": [
             "claude",
@@ -511,8 +535,8 @@
         },
         "large": {
           "implementer": [
-            "agy",
-            "gemini-4-neon-low"
+            "claude",
+            "sonnet"
           ],
           "verifier": [
             "claude",
@@ -533,8 +557,8 @@
         },
         "large": {
           "implementer": [
-            "agy",
-            "gemini-4-neon-low"
+            "claude",
+            "sonnet"
           ],
           "verifier": [
             "claude",

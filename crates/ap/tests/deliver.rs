@@ -81,6 +81,63 @@ fn output_locked(cmd: &mut Command) -> std::io::Result<Output> {
 fn status_locked(cmd: &mut Command) -> std::io::Result<ExitStatus> {
     spawn_locked(cmd)?.wait()
 }
+/// Runs `program` with `argv` and optional JSON `input` under `ap::host::LAUNCH` via `marked`,
+/// matching `Host::call`'s `Reply` shape while preventing any child from inheriting another
+/// test's `AP_DELIVER_LOCK` descriptor across fork-to-exec or installer launches.
+fn call_locked(program: &str, argv: &[String], input: &Value) -> Answer {
+    use std::os::unix::process::ExitStatusExt;
+    let failed = || Failure {
+        code: "process_failed",
+        field: program.into(),
+        detail: Value::Null,
+    };
+    let mut cmd = marked(program);
+    cmd.args(argv);
+    let out = if input.is_null() {
+        output_locked(&mut cmd).map_err(|_| failed())?
+    } else {
+        let body = serde_json::to_vec(input).map_err(|_| failed())?;
+        let mut child = spawn_locked(
+            cmd.stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        )
+        .map_err(|_| failed())?;
+        if let Some(mut stdin) = child.stdin.take() {
+            std::io::Write::write_all(&mut stdin, &body).map_err(|_| failed())?;
+        }
+        child.wait_with_output().map_err(|_| failed())?
+    };
+    let exit = out
+        .status
+        .code()
+        .or_else(|| out.status.signal().map(|n| 128 + n));
+    let bytes = if out.stdout.is_empty() {
+        out.stderr
+    } else {
+        out.stdout.clone()
+    };
+    Ok(Reply {
+        success: out.status.success(),
+        exit,
+        bytes,
+        stdout: out.stdout,
+    })
+}
+/// Real `System` for R75 scratch-repo calls that synchronizes every subprocess spawn with
+/// `ap::host::LAUNCH` so parallel `deliver` tests never inherit another test's deliver lock.
+struct LockedHost;
+impl System for LockedHost {
+    fn call(&mut self, program: &str, args: &[String], input: &Value, _ms: u64) -> Answer {
+        call_locked(program, args, input)
+    }
+    fn cwd(&self) -> std::io::Result<PathBuf> {
+        Host.cwd()
+    }
+    fn environment(&self) -> Vec<(String, String)> {
+        Host.environment()
+    }
+}
 
 static NEXT: AtomicU32 = AtomicU32::new(0);
 const TARGET: &str = "/usr/local/bin/ap";
@@ -234,6 +291,18 @@ struct W {
     backup_fails: bool,
     legacy_backup_shape: bool,
     schema_install_fails: bool,
+    /// `ont schema plan` fails (refused).
+    schema_plan_fails: bool,
+    /// `ont schema plan` breaking flag, uncovered pointers, and plan digest.
+    schema_breaking: bool,
+    schema_uncovered: Vec<String>,
+    schema_plan_sha256: String,
+    /// `--accepted-by` passed to each `ont schema install` (None when omitted).
+    schema_accepted_by: Vec<Option<String>>,
+    /// Commits returned by `git rev-list --first-parent <from>..<tip> -- ontology/work.schema.json`.
+    schema_commits: Vec<String>,
+    /// Unit objects answered by `ont get`.
+    units_store: Vec<Value>,
     /// The install answers ok and the store's version stays.
     schema_noop: bool,
     /// The marker as it was at each `ont schema install`.
@@ -409,6 +478,13 @@ impl W {
             backup_fails: false,
             legacy_backup_shape: false,
             schema_install_fails: false,
+            schema_plan_fails: false,
+            schema_breaking: false,
+            schema_uncovered: vec![],
+            schema_plan_sha256: "d".repeat(64),
+            schema_accepted_by: vec![],
+            schema_commits: vec![],
+            units_store: vec![],
             schema_noop: false,
             marker_at_install: vec![],
             ls_tree_fails: false,
@@ -818,7 +894,7 @@ impl W {
                 let real_canon = std::fs::canonicalize(&real_obj).unwrap_or(real_obj);
                 if alt_canon == real_canon {
                     self.temp_owner.insert(temp_dir, fake_clone.clone());
-                    return Host.call("/usr/bin/env", a, body, ms);
+                    return call_locked("/usr/bin/env", a, body);
                 }
             }
             let clone = self.p(&format!("state/{}", self.name));
@@ -841,7 +917,7 @@ impl W {
             }
             let mut rewritten = a.to_vec();
             rewritten[git_pos + 2] = real_dir;
-            return Host.call("/usr/bin/env", &rewritten, body, ms);
+            return call_locked("/usr/bin/env", &rewritten, body);
         }
         self.git(git_args, ms)
     }
@@ -912,6 +988,20 @@ impl W {
                         format!("{mode} {kind} {}\t{path}\n", &sha(&b)[..40])
                     });
                 Self::text(true, &line)
+            }
+            [
+                "rev-list",
+                "--first-parent",
+                range,
+                "--",
+                "ontology/work.schema.json",
+            ] if range.contains("..") => {
+                let lines = if self.schema_commits.is_empty() {
+                    String::new()
+                } else {
+                    format!("{}\n", self.schema_commits.join("\n"))
+                };
+                Self::text(true, &lines)
             }
             ["rev-list", "--first-parent", base, "--", path] => {
                 let name = path.strip_prefix("deploy/").unwrap_or(path);
@@ -1104,13 +1194,80 @@ impl W {
                 };
                 Self::ok(json!({"status": status, "result": result, "schema": schema}))
             }
+            "get" => {
+                assert_eq!(a, args(&["get"]));
+                let target_id = &body["id"];
+                let objects: Vec<Value> = self
+                    .units_store
+                    .iter()
+                    .filter(|u| &u["id"] == target_id)
+                    .map(|u| {
+                        let fields: serde_json::Map<String, Value> = u
+                            .as_object()
+                            .unwrap()
+                            .iter()
+                            .filter(|(k, _)| *k != "id")
+                            .map(|(k, v)| (k.clone(), json!({"kind": "value", "value": v})))
+                            .collect();
+                        json!({
+                            "id": u["id"],
+                            "head": "rev-1",
+                            "observations": [{
+                                "revision": "rev-1",
+                                "change": "initial",
+                                "fields": fields,
+                            }]
+                        })
+                    })
+                    .collect();
+                Self::ok(json!({"status": "ok", "result": {"objects": objects}, "schema": schema}))
+            }
             "schema" => {
                 let (clone, tip) = (self.p(&format!("state/{}", self.name)), self.tip());
-                let want = ["schema", "install", "--from", &clone, "--commit", &tip];
-                assert_eq!(
-                    a,
-                    args(&[&want[..], &["--path", "ontology/work.schema.json"]].concat())
-                );
+                if a.get(1).map(String::as_str) == Some("plan") {
+                    assert_eq!(
+                        a,
+                        args(&[
+                            "schema",
+                            "plan",
+                            &format!("{clone}/ontology/work.schema.json")
+                        ])
+                    );
+                    if self.schema_plan_fails {
+                        return Self::ok(json!({"status": "refused", "code": "schema_violation"}));
+                    }
+                    return Self::ok(json!({
+                        "status": "ok",
+                        "domain": "work",
+                        "from": {"version": self.schema, "sha256": "e".repeat(64)},
+                        "to": {"version": self.tip_schema, "sha256": "f".repeat(64)},
+                        "breaking": self.schema_breaking,
+                        "changes": [],
+                        "uncovered": self.schema_uncovered,
+                        "plan_sha256": self.schema_plan_sha256,
+                    }));
+                }
+                let want = args(&[
+                    "schema",
+                    "install",
+                    "--from",
+                    &clone,
+                    "--commit",
+                    &tip,
+                    "--path",
+                    "ontology/work.schema.json",
+                ]);
+                let accepted_by = if a == want {
+                    None
+                } else if a.len() == want.len() + 2
+                    && a[..want.len()] == want[..]
+                    && a[want.len()] == "--accepted-by"
+                {
+                    Some(a[want.len() + 1].clone())
+                } else {
+                    panic!("unexpected ont schema call {a:?}");
+                };
+                self.schema_accepted_by.push(accepted_by);
                 let marker = std::fs::read_to_string(self.p("state/migrate.pending")).ok();
                 self.marker_at_install.push(marker);
                 if self.schema_install_fails {
@@ -4243,6 +4400,20 @@ impl W {
                 || b["action_type"] == what
         })
     }
+    fn at_schema_plan(&self) -> Option<usize> {
+        self.calls.iter().position(|(p, a, _)| {
+            p == "ont"
+                && a.first().map(String::as_str) == Some("schema")
+                && a.get(1).map(String::as_str) == Some("plan")
+        })
+    }
+    fn at_schema_install(&self) -> Option<usize> {
+        self.calls.iter().position(|(p, a, _)| {
+            p == "ont"
+                && a.first().map(String::as_str) == Some("schema")
+                && a.get(1).map(String::as_str) == Some("install")
+        })
+    }
     /// `install-ont.sh` (it keeps the file it replaces as `ont.before-<12 hex>`) and
     /// `ontology/migrate`.
     fn launch_engine(
@@ -4500,12 +4671,25 @@ fn e_schema_higher_is_backed_up_then_installed_and_the_pair_follows() {
     let backup = w.p("ont-state/ont/v2/backup/work-20261117T000000Z.sqlite");
     assert_eq!(
         v["schema"],
-        json!({"from": 8, "to": 9, "backup": backup, "migrate": "none"})
+        json!({
+            "from": 8,
+            "to": 9,
+            "backup": backup,
+            "migrate": "none",
+            "breaking": false,
+            "plan_sha256": w.schema_plan_sha256,
+            "accepted_by": null,
+        })
     );
     assert_eq!(w.schema, 9);
-    let (b, i) = (w.at("backup").unwrap(), w.at("schema").unwrap());
+    assert_eq!(w.schema_accepted_by, [None]);
+    let (p, b, i) = (
+        w.at_schema_plan().unwrap(),
+        w.at("backup").unwrap(),
+        w.at_schema_install().unwrap(),
+    );
     assert!(
-        b < i && i < w.at("start_install").unwrap(),
+        p < b && b < i && i < w.at("start_install").unwrap(),
         "{:#?}",
         w.calls
     );
@@ -4571,7 +4755,7 @@ fn e_schema_install_failed_installs_nothing_else() {
         assert_eq!(v["outcome"], Value::Null);
         assert!(w.launched().is_empty() && w.applies("start_install").is_empty());
         assert_eq!(v["detail"]["from"], 8);
-        assert_eq!(w.at("schema").is_some(), n < 2, "{v}");
+        assert_eq!(w.at_schema_install().is_some(), n < 2, "{v}");
     }
 }
 
@@ -4915,6 +5099,249 @@ fn e_schema_with_an_unreadable_migrate_entry_installs_nothing() {
     assert_eq!((w.schema, v["schema"]["migrate"].clone()), (9, json!("ok")));
     assert_eq!(w.migrates.len(), 1);
     assert_eq!(w.marker(), None);
+}
+
+// spec: specs/ap/deliver.md#R44
+// spec: specs/ap/deliver.md#R46
+#[test]
+fn r44_breaking_schema_passes_accepted_by_from_lead_approved_unit() {
+    // Timer request (no explicit `by`): two schema-changing merges on from..tip, each backed by
+    // an accepting packet review naming a Lead-approved unit (`approved_by == "lead"`,
+    // `approved_head == commit second parent`). Passes `--accepted-by <newest review native_key>`.
+    let mut w = W::at_pin();
+    w.tip_schema = 9;
+    w.schema_breaking = true;
+    // Newest first, as `git rev-list --first-parent from..tip -- ontology/work.schema.json` returns.
+    w.schema_commits = vec![c(2), c(1)];
+    let u1 = oid("unit", "u-schema-1");
+    let u2 = oid("unit", "u-schema-2");
+    w.units_store.push(json!({
+        "id": u1,
+        "approved_by": "lead",
+        "approved_head": h(1),
+    }));
+    w.units_store.push(json!({
+        "id": u2,
+        "approved_by": "lead",
+        "approved_head": h(2),
+    }));
+    let mut newest_review_key = String::new();
+    for r in &mut w.reviews {
+        if r["repository"] == "o/r" && r["verdict"] == "accept" && r["status"] == "closed" {
+            if r["head"] == h(1) {
+                r["unit"] = u1.clone();
+            } else if r["head"] == h(2) {
+                r["unit"] = u2.clone();
+                newest_review_key = r["id"]["native_key"].as_str().unwrap().to_owned();
+            }
+        }
+    }
+    assert!(!newest_review_key.is_empty());
+    let req = w.timer();
+    let (v, exit) = w.run_with(&req);
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(w.schema, 9);
+    assert_eq!(w.schema_accepted_by, [Some(newest_review_key.clone())]);
+    assert_eq!(
+        v["schema"],
+        json!({
+            "from": 8,
+            "to": 9,
+            "backup": w.p("ont-state/ont/v2/backup/work-20261117T000000Z.sqlite"),
+            "migrate": "none",
+            "breaking": true,
+            "plan_sha256": w.schema_plan_sha256,
+            "accepted_by": newest_review_key,
+        })
+    );
+    let (p, b, i) = (
+        w.at_schema_plan().unwrap(),
+        w.at("backup").unwrap(),
+        w.at_schema_install().unwrap(),
+    );
+    assert!(p < b && b < i, "{:#?}", w.calls);
+
+    // Explicit Lead request `by`: accepted even without a unit on the accepting review.
+    let mut w = W::at_pin();
+    w.tip_schema = 9;
+    w.schema_breaking = true;
+    let mut req = w.timer();
+    req["by"] = json!("lead-session-42");
+    req["reason"] = json!("install breaking schema");
+    let (v, exit) = w.run_with(&req);
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(w.schema, 9);
+    assert_eq!(w.schema_accepted_by, [Some("lead-session-42".into())]);
+    assert_eq!(v["schema"]["breaking"], true);
+    assert_eq!(v["schema"]["plan_sha256"], w.schema_plan_sha256);
+    assert_eq!(v["schema"]["accepted_by"], "lead-session-42");
+}
+
+// spec: specs/ap/deliver.md#R44
+// spec: specs/ap/deliver.md#R46
+#[test]
+fn r44_breaking_schema_without_lead_approval_refuses_before_backup() {
+    // 1. Policy-approved unit on schema-changing commit -> plan_not_accepted before backup/marker.
+    let mut w = W::at_pin();
+    (w.tip_schema, w.schema_breaking, w.migrate_mode) = (9, true, Some("100755"));
+    w.schema_commits = vec![c(2)];
+    let u2 = oid("unit", "u-policy");
+    w.units_store.push(json!({
+        "id": u2,
+        "approved_by": "policy",
+        "approved_head": h(2),
+    }));
+    for r in &mut w.reviews {
+        if r["repository"] == "o/r" && r["verdict"] == "accept" && r["head"] == h(2) {
+            r["unit"] = u2.clone();
+        }
+    }
+    let req = w.timer();
+    let (v, exit) = w.run_with(&req);
+    assert_eq!(
+        (end(&v), exit),
+        (("failed", "schema_install_failed"), 4),
+        "{v}"
+    );
+    assert_eq!(
+        v["detail"],
+        json!({
+            "from": 8,
+            "to": 9,
+            "store": 8,
+            "plan_sha256": w.schema_plan_sha256,
+            "why": "plan_not_accepted",
+        })
+    );
+    assert_eq!(v["schema"]["breaking"], true);
+    assert_eq!(v["schema"]["plan_sha256"], w.schema_plan_sha256);
+    assert_eq!(v["schema"]["accepted_by"], Value::Null);
+    assert!(w.at("backup").is_none());
+    assert!(w.at_schema_install().is_none());
+    assert_eq!(w.marker(), None);
+    assert_eq!(w.schema, 8);
+
+    // 2. Unit-less accepting review without explicit `by` -> plan_not_accepted before backup/marker.
+    let mut w = W::at_pin();
+    (w.tip_schema, w.schema_breaking, w.migrate_mode) = (9, true, Some("100755"));
+    w.schema_commits = vec![c(2)];
+    let req = w.timer();
+    let (v, exit) = w.run_with(&req);
+    assert_eq!(
+        (end(&v), exit),
+        (("failed", "schema_install_failed"), 4),
+        "{v}"
+    );
+    assert_eq!(v["detail"]["why"], "plan_not_accepted");
+    assert!(w.at("backup").is_none() && w.at_schema_install().is_none() && w.marker().is_none());
+
+    // 3. Multi-commit where newest commit is Lead-approved, but older schema commit is policy-approved.
+    let mut w = W::at_pin();
+    (w.tip_schema, w.schema_breaking, w.migrate_mode) = (9, true, Some("100755"));
+    w.schema_commits = vec![c(2), c(1)];
+    let u1 = oid("unit", "u-old-policy");
+    let u2 = oid("unit", "u-new-lead");
+    w.units_store
+        .push(json!({"id": u1, "approved_by": "policy", "approved_head": h(1)}));
+    w.units_store
+        .push(json!({"id": u2, "approved_by": "lead", "approved_head": h(2)}));
+    for r in &mut w.reviews {
+        if r["repository"] == "o/r" && r["verdict"] == "accept" {
+            if r["head"] == h(1) {
+                r["unit"] = u1.clone();
+            } else if r["head"] == h(2) {
+                r["unit"] = u2.clone();
+            }
+        }
+    }
+    let req = w.timer();
+    let (v, exit) = w.run_with(&req);
+    assert_eq!(
+        (end(&v), exit),
+        (("failed", "schema_install_failed"), 4),
+        "{v}"
+    );
+    assert_eq!(v["detail"]["why"], "plan_not_accepted");
+    assert!(w.at("backup").is_none() && w.at_schema_install().is_none() && w.marker().is_none());
+
+    // 4. Lead-approved unit with mismatched approved_head -> plan_not_accepted before backup/marker.
+    let mut w = W::at_pin();
+    (w.tip_schema, w.schema_breaking, w.migrate_mode) = (9, true, Some("100755"));
+    w.schema_commits = vec![c(2)];
+    let u2 = oid("unit", "u-wrong-head");
+    w.units_store
+        .push(json!({"id": u2, "approved_by": "lead", "approved_head": h(1)}));
+    for r in &mut w.reviews {
+        if r["repository"] == "o/r" && r["verdict"] == "accept" && r["head"] == h(2) {
+            r["unit"] = u2.clone();
+        }
+    }
+    let req = w.timer();
+    let (v, exit) = w.run_with(&req);
+    assert_eq!(
+        (end(&v), exit),
+        (("failed", "schema_install_failed"), 4),
+        "{v}"
+    );
+    assert_eq!(v["detail"]["why"], "plan_not_accepted");
+    assert!(w.at("backup").is_none() && w.at_schema_install().is_none() && w.marker().is_none());
+
+    // 5. No schema-changing commit found -> plan_not_accepted before backup/marker.
+    let mut w = W::at_pin();
+    (w.tip_schema, w.schema_breaking, w.migrate_mode) = (9, true, Some("100755"));
+    let req = w.timer();
+    let (v, exit) = w.run_with(&req);
+    assert_eq!(
+        (end(&v), exit),
+        (("failed", "schema_install_failed"), 4),
+        "{v}"
+    );
+    assert_eq!(v["detail"]["why"], "plan_not_accepted");
+    assert!(w.at("backup").is_none() && w.at_schema_install().is_none() && w.marker().is_none());
+
+    // 6. Breaking plan with uncovered changes -> schema_install_failed with uncovered before backup/marker,
+    // even with explicit Lead `by`.
+    let mut w = W::at_pin();
+    (w.tip_schema, w.schema_breaking, w.migrate_mode) = (9, true, Some("100755"));
+    w.schema_uncovered = vec!["/object_types/retired_thing".into()];
+    let mut req = w.timer();
+    req["by"] = json!("lead-session-42");
+    req["reason"] = json!("try breaking with uncovered");
+    let (v, exit) = w.run_with(&req);
+    assert_eq!(
+        (end(&v), exit),
+        (("failed", "schema_install_failed"), 4),
+        "{v}"
+    );
+    assert_eq!(
+        v["detail"],
+        json!({
+            "from": 8,
+            "to": 9,
+            "store": 8,
+            "plan_sha256": w.schema_plan_sha256,
+            "uncovered": ["/object_types/retired_thing"],
+        })
+    );
+    assert_eq!(v["schema"]["breaking"], true);
+    assert_eq!(v["schema"]["plan_sha256"], w.schema_plan_sha256);
+    assert_eq!(v["schema"]["accepted_by"], Value::Null);
+    assert!(w.at("backup").is_none() && w.at_schema_install().is_none() && w.marker().is_none());
+
+    // 7. Failed `ont schema plan` -> schema_install_failed before backup/marker, plan fields null.
+    let mut w = W::at_pin();
+    (w.tip_schema, w.schema_plan_fails, w.migrate_mode) = (9, true, Some("100755"));
+    let (v, exit) = w.run();
+    assert_eq!(
+        (end(&v), exit),
+        (("failed", "schema_install_failed"), 4),
+        "{v}"
+    );
+    assert_eq!(v["detail"], json!({"from": 8, "to": 9, "store": 8}));
+    assert_eq!(v["schema"]["breaking"], Value::Null);
+    assert_eq!(v["schema"]["plan_sha256"], Value::Null);
+    assert_eq!(v["schema"]["accepted_by"], Value::Null);
+    assert!(w.at("backup").is_none() && w.at_schema_install().is_none() && w.marker().is_none());
 }
 
 // ---- D2 `checkouts`: the fast-forward of the host's main checkouts ----------------------------------
@@ -8881,11 +9308,11 @@ fn r75_tree_function_and_accepts_cli_on_real_scratch_repo() {
     ];
     for &(dir, commit, want_tree, want_exit) in cases {
         assert_eq!(
-            ap::accept::tree(&mut Host, dir, commit),
+            ap::accept::tree(&mut LockedHost, dir, commit),
             want_tree,
             "accept::tree({dir}, {commit})"
         );
-        let (v, exit) = accepts_request(&mut Host, dir, commit);
+        let (v, exit) = accepts_request(&mut LockedHost, dir, commit);
         assert_eq!(
             (v, exit),
             (
@@ -8980,7 +9407,7 @@ fn r75_local_git_config_and_replace_objects_cannot_change_merge_tree() {
     let merge_commit = r75_git_ok(&repo, &["rev-parse", "HEAD"]);
     let merge_tree_id = r75_git_ok(&repo, &["rev-parse", &format!("{merge_commit}^{{tree}}")]);
     assert_eq!(
-        ap::accept::merge_tree(&mut Host, &repo, &main_tip, &pr),
+        ap::accept::merge_tree(&mut LockedHost, &repo, &main_tip, &pr),
         ap::accept::MergeTree::Tree(merge_tree_id)
     );
 
@@ -9009,14 +9436,14 @@ fn r75_local_git_config_and_replace_objects_cannot_change_merge_tree() {
         temp_dirs: Vec<String>,
     }
     impl System for EnvCheck {
-        fn call(&mut self, program: &str, args: &[String], input: &Value, ms: u64) -> Answer {
+        fn call(&mut self, program: &str, args: &[String], input: &Value, _ms: u64) -> Answer {
             self.seen_calls.push((program.to_owned(), args.to_vec()));
             if let Some(dir) = args.iter().find_map(|a| a.strip_prefix("GIT_DIR="))
                 && !self.temp_dirs.iter().any(|d| d == dir)
             {
                 self.temp_dirs.push(dir.to_owned());
             }
-            Host.call(program, args, input, ms)
+            call_locked(program, args, input)
         }
     }
     let mut env_check = EnvCheck {
@@ -9210,13 +9637,13 @@ fn r75_decision7_isolation_temp_bare_repo_and_positive_control() {
         temps: Vec<String>,
     }
     impl System for TempRecorder {
-        fn call(&mut self, program: &str, args: &[String], input: &Value, ms: u64) -> Answer {
+        fn call(&mut self, program: &str, args: &[String], input: &Value, _ms: u64) -> Answer {
             if let Some(dir) = args.iter().find_map(|a| a.strip_prefix("GIT_DIR="))
                 && !self.temps.iter().any(|d| d == dir)
             {
                 self.temps.push(dir.to_owned());
             }
-            Host.call(program, args, input, ms)
+            call_locked(program, args, input)
         }
     }
     let assert_m1_m2 = |label: &str| {

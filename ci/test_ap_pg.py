@@ -71,6 +71,14 @@ if argv[:1] == ["port"]:
         sys.exit(1)
     print(env("FAKE_PORT", "127.0.0.1:5432"))
     sys.exit(0)
+if argv[:1] == ["inspect"]:
+    if argv[-1] != env("FAKE_NAME", "ap-pg"):
+        sys.exit(1)
+    cid = env("FAKE_CID", "")
+    if not cid:
+        sys.exit(1)
+    print(cid)
+    sys.exit(0)
 if argv[:1] == ["rm"]:
     sys.exit(int(env("FAKE_RM_RC", "0")))
 if argv[:2] == ["container", "inspect"]:
@@ -105,11 +113,13 @@ class Bed(unittest.TestCase):
             p.chmod(0o755)
         self.pg = root / "var" / "pg"
         self.run_dir = root / "run"
+        self.cgroup_root = root / "cgroup"
         self.log = root / "log.jsonl"
         self.env = {
             "PATH": f"{self.bin}:/usr/bin:/bin",
             "AP_PG_DIR": str(self.pg),
             "RUNTIME_DIRECTORY": str(self.run_dir),
+            "AP_PG_CGROUP_ROOT": str(self.cgroup_root),
             "AP_PG_WAIT": "0",
             "FAKE_LOG": str(self.log),
         }
@@ -218,24 +228,87 @@ class Roles(Bed):
 
 
 class Probe(Bed):
+    def make_cgroup(self, rel: str, current: str, stat_body: str, max_body: str) -> Path:
+        cg = self.cgroup_root / rel
+        cg.mkdir(parents=True)
+        (cg / "memory.current").write_text(current)
+        (cg / "memory.stat").write_text(stat_body)
+        (cg / "memory.max").write_text(max_body)
+        return cg
+
     def test_probe_ok_on_loopback_with_vector(self):
         code, out, _ = self.ap_pg("probe")
         self.assertEqual(code, 0)
-        self.assertEqual(out, {"ok": True, "version": "17.12", "vector": "1.0.0", "listen": ["127.0.0.1:5432"]})
+        self.assertEqual(
+            out,
+            {"ok": True, "version": "17.12", "vector": "1.0.0", "listen": ["127.0.0.1:5432"], "memory": None},
+        )
         call = [c for c in self.calls("docker") if "psql" in c["argv"]][0]
         self.assertIn("SELECT 1", call["stdin"])
+
+    def test_probe_reports_memory_from_systemd_scope_cgroup_v2(self):
+        cid = "a" * 64
+        self.make_cgroup(
+            f"system.slice/docker-{cid}.scope",
+            "524288000\n",
+            "anon 134217728\nfile 360000000\nshmem 30070272\nkernel_stack 1048576\n",
+            "1610612736\n",
+        )
+        code, out, _ = self.ap_pg("probe", FAKE_CID=cid)
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            out,
+            {
+                "ok": True,
+                "version": "17.12",
+                "vector": "1.0.0",
+                "listen": ["127.0.0.1:5432"],
+                "memory": {
+                    "current_bytes": 524288000,
+                    "anon_bytes": 134217728,
+                    "file_bytes": 360000000,
+                    "shmem_bytes": 30070272,
+                    "limit_bytes": 1610612736,
+                },
+            },
+        )
+
+    def test_probe_reports_memory_from_docker_cgroup_fallback_and_max_limit(self):
+        cid = "b" * 64
+        self.make_cgroup(
+            f"docker/{cid}",
+            "200000000\n",
+            "anon 50000000\nfile 140000000\nshmem 10000000\n",
+            "max\n",
+        )
+        code, out, _ = self.ap_pg("probe", FAKE_CID=cid)
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            out["memory"],
+            {
+                "current_bytes": 200000000,
+                "anon_bytes": 50000000,
+                "file_bytes": 140000000,
+                "shmem_bytes": 10000000,
+                "limit_bytes": None,
+            },
+        )
+
+    def test_probe_returns_null_memory_when_cgroup_dir_absent(self):
+        code, out, _ = self.ap_pg("probe", FAKE_CID="c" * 64)
+        self.assertEqual((code, out["ok"], out["memory"]), (0, True, None))
 
     def test_probe_fails_on_any_other_published_address(self):
         for port in ("0.0.0.0:5432", "127.0.0.1:5432\n[::]:5432", "100.64.0.1:5432"):
             code, out, _ = self.ap_pg("probe", FAKE_PORT=port)
             self.assertEqual((code, out["ok"]), (1, False), port)
-            self.assertEqual(sorted(out), ["listen", "ok", "vector", "version"])
+            self.assertEqual(sorted(out), ["listen", "memory", "ok", "vector", "version"])
 
     def test_probe_fails_without_vector_or_server(self):
         code, out, _ = self.ap_pg("probe", FAKE_VECTOR="")
         self.assertEqual((code, out["ok"], out["vector"]), (1, False, None))
         code, out, _ = self.ap_pg("probe", FAKE_NAME="other")
-        self.assertEqual(out, {"ok": False, "version": None, "vector": None, "listen": []})
+        self.assertEqual(out, {"ok": False, "version": None, "vector": None, "listen": [], "memory": None})
         self.assertEqual(code, 1)
 
 
@@ -368,7 +441,8 @@ class UnitFiles(unittest.TestCase):
         published = [argv[i + 1] for i, a in enumerate(argv) if a in ("--publish", "-p")]
         self.assertEqual(published, ["127.0.0.1:5432:5432"])
         self.assertFalse(any(a in ("--network", "--net", "-P", "--publish-all") for a in argv))
-        for pair in (("--memory", "1g"), ("--cpus", "1"), ("-c", "shared_buffers=256MB"),
+        for pair in (("--memory", "1536m"), ("--memory-swap", "1536m"), ("--oom-score-adj", "-500"),
+                     ("--cpus", "1"), ("-c", "shared_buffers=384MB"), ("-c", "maintenance_work_mem=256MB"),
                      ("--volume", "/var/lib/agent-platform/pg/data:/var/lib/postgresql/data")):
             self.assertIn(pair, list(zip(argv, argv[1:])))
         self.assertIn("POSTGRES_PASSWORD_FILE=/run/secrets/ap-pg-bootstrap", argv)

@@ -43,3 +43,9 @@ pub mod door;
 pub mod measure;
 
 pub mod client;
+
+pub mod wave;
+
+pub mod program;
+
+pub mod lead;

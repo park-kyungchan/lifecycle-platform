@@ -18,7 +18,7 @@ use std::{
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::ExitCode,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 /// The longest wait for the pass's lock, and the step of that wait (R4).
@@ -29,7 +29,11 @@ const WAITS_ON: usize = 300;
 /// The states of a run unit that is live (R5).
 const LIVE: [&str; 4] = ["active", "activating", "deactivating", "reloading"];
 /// The states of the units the pass reads (R5).
-const READ: [&str; 3] = ["ready", "running", "accepted"];
+const READ: [&str; 4] = ["ready", "running", "accepted", "stopped"];
+/// Delay in seconds before retrying a cut run or retryable merge refusal once per revision.
+const RETRY_DELAY_SECS: u64 = 60;
+/// Merge refusal codes eligible for one-shot delayed retry.
+const RETRYABLE_MERGE_REFUSALS: [&str; 2] = ["merge_base_moved", "github_unreadable"];
 /// The orphan runs one pass closes at most (R28).
 const CLOSES: usize = 3;
 /// The time after the sweep's first close within which it may begin another (R28).
@@ -573,6 +577,85 @@ fn started_at(root: &Path, key: &str, revision: &str) -> bool {
     let is_file = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file());
     is_file && std::fs::read(&path).is_ok_and(|b| b == revision.as_bytes())
 }
+fn wall_epoch(wall: SystemTime) -> u64 {
+    wall.duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+struct LastRefusal {
+    code: String,
+    revision: String,
+}
+struct RetryState {
+    revision: String,
+    first_seen: u64,
+    retried: bool,
+}
+fn read_json_no_link(path: &Path) -> Option<Value> {
+    if !std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
+        return None;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
+    options.custom_flags(flags.bits() as i32);
+    let file = options.open(path).ok()?;
+    let mut bytes = vec![];
+    file.take(4096 + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > 4096 {
+        return None;
+    }
+    serde_json::from_slice(&bytes).ok()
+}
+fn read_last_refusal(root: &Path, key: &str) -> Option<LastRefusal> {
+    let v = read_json_no_link(&root.join(key).join("last_refusal.json"))?;
+    Some(LastRefusal {
+        code: v["code"].as_str()?.to_owned(),
+        revision: v["revision"].as_str()?.to_owned(),
+    })
+}
+fn read_retry(root: &Path, key: &str) -> Option<RetryState> {
+    let v = read_json_no_link(&root.join(key).join("retry.json"))?;
+    Some(RetryState {
+        revision: v["revision"].as_str()?.to_owned(),
+        first_seen: v["first_seen"].as_u64()?,
+        retried: v["retried"].as_bool()?,
+    })
+}
+fn write_retry(
+    root: &Path,
+    key: &str,
+    revision: &str,
+    first_seen: u64,
+    retried: bool,
+) -> std::io::Result<()> {
+    let home = root.join(key);
+    let mut dirs = std::fs::DirBuilder::new();
+    dirs.mode(0o700);
+    match dirs.create(&home) {
+        Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(e),
+        _ if !std::fs::symlink_metadata(&home).is_ok_and(|m| m.is_dir()) => {
+            return Err(std::io::Error::other("not a directory"));
+        }
+        _ => {}
+    }
+    let new = home.join("retry.json.new");
+    match std::fs::remove_file(&new) {
+        Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let body = json!({
+        "revision": revision,
+        "first_seen": first_seen,
+        "retried": retried,
+    });
+    let bytes = serde_json::to_vec(&body).map_err(std::io::Error::other)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true).mode(0o600);
+    options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    options.open(&new)?.write_all(&bytes)?;
+    std::fs::rename(&new, home.join("retry.json"))
+}
 /// What `observe` reads of given units.
 #[derive(Debug, Default, PartialEq)]
 pub struct Observed {
@@ -621,6 +704,12 @@ pub fn overlap(a: &str, b: &str) -> bool {
         None => other == p || other.strip_prefix(p).is_some_and(|r| r.starts_with('/')),
     };
     within(a, b) || within(b, a)
+}
+/// Two write-set patterns overlap (R11) somewhere other than a shared document of `shared_docs`: a
+/// pattern that is itself a shared document meets the other only in that document.
+pub fn overlap_beyond(a: &str, b: &str, shared_docs: &[String]) -> bool {
+    let shared = |p: &str| shared_docs.iter().any(|d| d == p);
+    overlap(a, b) && !shared(a) && !shared(b)
 }
 /// The first `max` bytes of `t`, cut back to a character boundary.
 fn cut_to(t: &str, max: usize) -> String {
@@ -757,7 +846,44 @@ impl Pass {
     fn run(&mut self, s: &mut impl System) -> Result<Value, Failure> {
         let all = vec![json!({"in": ["state", READ]})];
         let found = store::at(store::search(s, self.store(), "unit", all), "units")?;
-        let live = live_units(s, &self.work.prefix)?;
+        let raw_live = live_units(s, &self.work.prefix)?;
+        let state_by_key: BTreeMap<String, String> = found
+            .iter()
+            .filter(|(k, _)| key_form(k))
+            .map(|(k, f)| {
+                (
+                    k.clone(),
+                    f["state"].as_str().unwrap_or_default().to_owned(),
+                )
+            })
+            .collect();
+        // Stop any live transient unit whose store state is `stopped` or `dropped`.
+        let mut live: Vec<(String, Option<String>)> = vec![];
+        let mut stopped_units: Vec<String> = vec![];
+        for (name, key_opt) in raw_live {
+            let should_stop = match key_opt.as_deref() {
+                Some(k) => match state_by_key.get(k).map(String::as_str) {
+                    Some("stopped") => true,
+                    Some("ready" | "running" | "accepted") => false,
+                    Some(_) => false,
+                    None => match store::at(store::get(s, self.store(), "unit", k), "unit")? {
+                        Some(f) => matches!(f["state"].as_str(), Some("stopped" | "dropped")),
+                        None => false,
+                    },
+                },
+                None => false,
+            };
+            if should_stop {
+                let called = s.call("systemctl", &args(&["stop", &name]), &Value::Null, 30_000);
+                if called.is_ok_and(|r| r.success) {
+                    if let Some(k) = key_opt {
+                        stopped_units.push(k);
+                    }
+                    continue;
+                }
+            }
+            live.push((name, key_opt));
+        }
         let mut units: Vec<Read> = vec![];
         for (key, f) in found.into_iter().filter(|(k, _)| key_form(k)) {
             let running = live.iter().any(|(_, k)| k.as_deref() == Some(key.as_str()));
@@ -777,11 +903,47 @@ impl Pass {
             .collect();
         let flying = in_flight.len() + others.len();
         in_flight.extend(others);
-        let cut: Vec<String> = units
+        let cut_keys: Vec<String> = units
             .iter()
             .filter(|u| !u.in_flight && u.f["state"] == "running")
             .map(|u| u.key.clone())
             .collect();
+        let mut cut: Vec<String> = vec![];
+        let now_secs = wall_epoch(s.wall());
+        for key in cut_keys {
+            let Some((revision, f)) =
+                store::at(store::head(s, self.store(), "unit", &key), "unit")?
+            else {
+                continue;
+            };
+            if f["state"] != "running" {
+                continue;
+            }
+            match read_retry(&self.root, &key).filter(|r| r.revision == revision) {
+                Some(r) if r.retried => {
+                    cut.push(key.clone());
+                    self.emit_unit_stalled(s, &key, "running", &revision, "cut");
+                }
+                Some(r) if now_secs.saturating_sub(r.first_seen) >= RETRY_DELAY_SECS => {
+                    let _ = write_retry(&self.root, &key, &revision, r.first_seen, true);
+                    let argv = self.command(s, &key, false);
+                    let called = s.call("systemd-run", &argv, &Value::Null, 60_000);
+                    if called.is_ok_and(|res| res.success) {
+                        self.started.push(key);
+                    } else {
+                        let _ = write_retry(&self.root, &key, &revision, r.first_seen, false);
+                        cut.push(key);
+                    }
+                }
+                Some(_) => {
+                    cut.push(key);
+                }
+                None => {
+                    let _ = write_retry(&self.root, &key, &revision, now_secs, false);
+                    cut.push(key);
+                }
+            }
+        }
         let state = |u: &&Read, st: &str| u.f["state"] == st && !u.in_flight;
         let mut accepted: Vec<&Read> = units
             .iter()
@@ -808,7 +970,69 @@ impl Pass {
                 continue;
             }
             if started_at(&self.root, &u.key, &revision) {
-                not_restarted.push(u.key.clone());
+                let state_str = f["state"].as_str().unwrap_or_default();
+                let refusal =
+                    read_last_refusal(&self.root, &u.key).filter(|r| r.revision == revision);
+                let retryable_code = refusal
+                    .as_ref()
+                    .filter(|r| merge && RETRYABLE_MERGE_REFUSALS.contains(&r.code.as_str()))
+                    .map(|r| r.code.as_str());
+                if let Some(code) = retryable_code {
+                    match read_retry(&self.root, &u.key).filter(|r| r.revision == revision) {
+                        Some(r) if r.retried => {
+                            not_restarted.push(u.key.clone());
+                            self.emit_unit_stalled(s, &u.key, state_str, &revision, code);
+                        }
+                        Some(r) if now_secs.saturating_sub(r.first_seen) >= RETRY_DELAY_SECS => {
+                            match self.constraints(s, &u.key, &f, &units, flying)? {
+                                Some(why) => {
+                                    waiting.push(
+                                        json!({"unit": u.key, "waits_on": cut_to(&why, WAITS_ON)}),
+                                    );
+                                }
+                                None => {
+                                    let _ = write_retry(
+                                        &self.root,
+                                        &u.key,
+                                        &revision,
+                                        r.first_seen,
+                                        true,
+                                    );
+                                    let argv = self.command(s, &u.key, false);
+                                    let called = s.call("systemd-run", &argv, &Value::Null, 60_000);
+                                    if called.is_ok_and(|res| res.success) {
+                                        self.started.push(u.key.clone());
+                                    } else {
+                                        let _ = write_retry(
+                                            &self.root,
+                                            &u.key,
+                                            &revision,
+                                            r.first_seen,
+                                            false,
+                                        );
+                                        waiting.push(
+                                            json!({"unit": u.key, "waits_on": "start failed"}),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        Some(_) => {
+                            not_restarted.push(u.key.clone());
+                        }
+                        None => {
+                            let _ = write_retry(&self.root, &u.key, &revision, now_secs, false);
+                            not_restarted.push(u.key.clone());
+                        }
+                    }
+                } else {
+                    let cause = refusal
+                        .as_ref()
+                        .map(|r| r.code.as_str())
+                        .unwrap_or("not_restarted");
+                    not_restarted.push(u.key.clone());
+                    self.emit_unit_stalled(s, &u.key, state_str, &revision, cause);
+                }
                 continue;
             }
             let end = match self.constraints(s, &u.key, &f, &units, flying)? {
@@ -840,11 +1064,45 @@ impl Pass {
         };
         let mut answer = json!({"started": self.started, "cut": cut, "not_restarted": not_restarted,
             "waiting": waiting, "in_flight": in_flight, "busy": busy, "outside": outside});
+        if !stopped_units.is_empty() {
+            answer["stopped_units"] = json!(stopped_units);
+        }
         if let Some(pages) = self.pages.clone() {
             answer["pages"] = self.writers(s, &pages)?;
         }
         answer["runs"] = self.orphans(s)?;
         Ok(answer)
+    }
+
+    /// Emit one `unit_stalled` event into `ap orchestrate`; errors are ignored so emit failures
+    /// never abort or fail a pass.
+    fn emit_unit_stalled(
+        &self,
+        s: &impl System,
+        key: &str,
+        state: &str,
+        revision: &str,
+        cause: &str,
+    ) {
+        let dir = match variable(s, "AP_ORCHESTRATE_DIR") {
+            Some(d) => d,
+            None if self.store.is_none() => crate::orchestrate::DEFAULT_STATE_DIR.to_owned(),
+            None => return,
+        };
+        let orch = crate::orchestrate::Orchestrator::new(dir);
+        let req = crate::orchestrate::EmitRequest {
+            id: Some(format!("unit_stalled:{key}:{revision}")),
+            event_kind: "unit_stalled".to_owned(),
+            session: None,
+            signal_kind: None,
+            payload: json!({
+                "unit": key,
+                "state": state,
+                "revision": revision,
+                "cause": cause,
+            }),
+        };
+        let _ = orch.emit_event(&req, s.wall());
     }
 
     /// The orphan runs (R28): the `running` runs of the store, oldest first, each given to the close
@@ -1073,12 +1331,19 @@ impl Pass {
             let busy = o.in_flight
                 || self.started.contains(&o.key)
                 || o.f["state"] == "running"
-                || o.f["state"] == "accepted";
+                || o.f["state"] == "accepted"
+                || o.f["state"] == "stopped";
             o.key != key && busy && o.f["repository"] == repository
         });
+        // A pair whose only meeting is a shared document of the repository is no overlap (R11).
+        let shared = crate::policy::resolvable_of(&self.policy, repository);
+        let shared = shared.unwrap_or_default().shared_docs;
         for o in others {
             let theirs = strings(&o.f["write_set"]);
-            if mine.iter().any(|a| theirs.iter().any(|b| overlap(a, b))) {
+            if mine
+                .iter()
+                .any(|a| theirs.iter().any(|b| overlap_beyond(a, b, &shared)))
+            {
                 return Ok(Some(format!("write set overlaps {}", o.key)));
             }
         }

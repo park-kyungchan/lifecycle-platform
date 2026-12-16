@@ -2905,15 +2905,214 @@ are listed; after the close and the retirement the first two are no longer liste
 before, in the function's order. The last line of standard output of the rehearsal is `v41 ont-sql rehearsal: ok`.
 
 
-## Version 42: the role of an act and the class of its word
+
+## Version 42: waves, questions, decisions and repositories
 Version 41 remains pinned at
 `06b58b853fe523cf3c842996304c88f3373c3b17:ontology/work.schema.json`,
 sha256 `4e254e9e6762b4b491e864cfae448e5cd2add71b7df392b130db21e8acfa659b`.
-Version 42 lets `sql_owner_words` class every install and every hold lift as needing an owner's word or not. Why: the
+Version 42 only adds. Why: what a wave is, which questions are owed and to whom, what a Lead decided within a wave,
+and which paths of a repository are generated or shared change in the world and were read from files and session
+text; one store call now answers each (corpus: `palantir/docs/foundry/ontology/ontology-structural-guidance.md:20-24`,
+`:73-76`; `ontology-anti-patterns.md:196-205`, `:349-360`; `dynamic-scheduling/scheduling-overview.md:28-32`).
+`session_event`, `release_plan`, `disposition`, `sql_release_plans`, `sql_stop_disposition` and the integer
+`unit.wave` read as on version 41.
+
+1. **Value types** `wave_state` (`planned`, `running`, `blocked`, `done`), `question_target` (`user`, `design_lead`),
+   `question_class` (`decision`, `parked_act`, `clarification`, `reminder`), `question_state` (`open`, `answered`,
+   `withdrawn`) and `decision_kind` (`departure`, `choice_where_silent`, `waive`, `defer`, `repair_route`,
+   `approval_with_reason`, `review_verdict`, `request_routing`, `finding_triage`, `scope_split`, `escalation`).
+2. **Object types**, each Ontology-owned, keyed `/native_key`, every property described:
+   - `wave` (implements `subject`, title `design_heading`): `intent`, `number`, `priority`, `design_path` (300),
+     `design_heading` (200), `design_digest`, `limits` (200), `opened_by` (a request), `opened_at`, `state`
+     required; `plan_digest`, `lead_session` (64), `lead_lease_until`, `limits_extra` (600), `ended_at`,
+     `end_reason` (600) optional. Links `wave_intent`, `wave_opened_by`.
+   - `question` (implements `subject`, title `text`): `from` (64), `to`, `class`, `state`, `text` (1200), `asked_at`
+     required; `intent`, `wave`, `unit`, `default_answer` (600), `answer` (1200), `answered_by_request`,
+     `answered_by_session` (64), `command`, `readback`, `undo` (600 each), `due_at`, `answered_at` optional. Links
+     `question_intent`, `question_wave`, `question_unit`, `question_answered_by_request`.
+   - `decision` (title `statement`): `wave`, `kind`, `statement` (600), `reason` (600), `basis` (300), `session`
+     (64), `at` required; `unit` optional. Links `decision_wave`, `decision_unit`.
+   - `repository` (implements `subject`, title `name`): `name` (200), `updated_at` required; `generated_paths`,
+     `shared_doc_paths` (arrays of `write_pattern`) optional.
+3. **Optional properties** `unit.wave_ref` (a reference to a wave, link `unit_wave`, beside the integer `wave`),
+   `intent.priority` (written by `amend_intent_metadata`'s new optional parameter `priority`) and
+   `credit_pool.soft_used_pct`, `hard_used_pct`, `reserve_floor_pct`, `budget_floor_usd_micros` (integers, written by
+   `upsert_credit_pool`'s four new optional parameters; an absent one leaves the stored value).
+4. **Actions**, granted to `lead` alone:
+   - `open_wave`: creates a `planned` wave of an open intent by a current request (`wave_exists`, `intent_closed`,
+     `by_not_current`).
+   - `take_wave`: sets the wave `running` with `lead_session` and `lead_lease_until`, and the intent's
+     `lead_session` and `lead_named_by`, by a current request of kind order, decision or delegation (`wave_unknown`,
+     `wave_done`, `intent_differs`, `intent_closed`, `by_not_the_users_word`, `lease_not_ahead`; `leased_to_another`
+     while another session's lease runs).
+   - `block_wave`: a planned or running wave becomes `blocked` with `end_reason` (`wave_not_live`); `take_wave` runs
+     it again.
+   - `close_wave`: a wave not done becomes `done`, `ended_at` and `lead_lease_until` now, `end_reason` given.
+   - `ask_question`: creates an `open` question (`question_exists`; `intent_unknown`, `wave_unknown`, `unit_unknown`
+     for a named absent object; `parked_act_unnamed` when a parked act lacks `command`, `readback` or `undo`).
+   - `answer_question`: an open question becomes `answered` (`question_not_open`); one `to` the user needs `by`, a
+     current request whose words are verified (`by_not_the_users_word`), one `to` the design Lead the answering
+     `session` (`session_missing`).
+   - `withdraw_question`: an open question becomes `withdrawn`, its reason in `answer`, with the session and the time.
+   - `record_decision`: creates a decision of an existing wave (`decision_exists`, `wave_unknown`, `unit_unknown`).
+   - `upsert_repository`: creates or updates a repository with `updated_at` now.
+5. **Functions** of kind sql, granted on `grants[0]` (no role), `lead` and `dispatch`:
+   - `sql_wave_brief(wave)`: one row of the wave (none for an unknown key) with its intent, number, priority, state,
+     design section and digests, lease, limits, and the counts `units`, `units_open`, `units_merged`,
+     `open_questions`, `open_user_questions`, `decisions` and `active_holds`. A unit is of the wave when its
+     `wave_ref` names it, or, without `wave_ref`, when its integer `wave` is the wave's `number` and its intent the
+     wave's.
+   - `sql_wave_result(wave)`: rows `{kind, key, state, detail, at}` of the wave, its units (`detail` the merged
+     commit), its decisions (the statement) and its questions (the answer, else the text), ordered by kind, time, key.
+   - `sql_open_questions(to?, wave?)`: the open questions, of one target and one wave when given, the earliest
+     `due_at` first (none last), then `asked_at` and key.
+6. **Grants**: the four types join `read` and `derive` of `grants[0]` and `read` of every role grant that lists an
+   action.
+
+### What the store does not check
+- No action of version 42 writes `unit.wave_ref`: `add_unit` and `amend_unit` are built by `ap` as typed requests, so
+  a parameter there waits for the verb that sets it; until then a unit is placed in a wave by its integer `wave`.
+- That a lease is honoured off the store: `take_wave` refuses another session only while the lease runs.
+- That a question's `command`, `readback` and `undo` are right, or that a decision's `basis` exists.
+- Ordinary properties cannot be cleared (engine `action.md` R73): `close_wave` ends the lease by setting
+  `lead_lease_until` to the close, and keeps `lead_session` as the last session that led.
+
+### The migration and the rehearsal
+Migration: none (`ont schema plan` from version 41 is non-breaking: every change is `added` or `changed` and touches no
+head). `ontology/migrate` knows version 42 with an empty step (`HIGHEST = 42`, `42: empty_step`), so delivery
+migrating from 41 to 42 answers ok with zero carried rows, changes no existing object's values, and `42 43` exits 2
+(`unknown_pair`).
+`ontology/rehearsal.sh` installs `work@42` and holds, against the real engine: a wave opened, taken (another session's
+take refused while the lease runs, a lease in the past refused), blocked and closed (its lease ends at the close);
+questions to the user and to the design Lead asked, answered (without the user's verified word refused, without a
+session refused) and withdrawn; a decision, a hold on the wave and a repository recorded; `sql_open_questions`,
+`sql_wave_brief` and `sql_wave_result` answering with and without a role; `intent.priority` and the credit pool's
+pacing and floors written. The last line of standard output of the rehearsal is `v42 ont-sql rehearsal: ok`.
+
+
+## Version 43: the queue of ready units
+Version 42 remains pinned at
+`eae5fdd07c91ebf8b0a516c132ec8545f9c87a74:ontology/work.schema.json`,
+sha256 `6a6bd3de37bd0776c66ad1f186ae9bae8c8144648ffbe9792c17a780cd6f733f`.
+Version 43 only adds the function `sql_next_units`. Why: which ready unit may start now, and on what each other one
+waits, was read by a Lead from `sql_write_set_overlap`, holds, pools and the order of waves by hand; one deterministic
+store call now answers it, so the order of work is a query and not a judgement (corpus:
+`palantir/docs/foundry/dynamic-scheduling/scheduling-overview.md:28-32`). Every value type, link type, view, source,
+object type, action type and every other function reads as on version 42 in canonical JSON; only `version` (`43`), the
+added function and the `functions` of four grants differ.
+
+1. **`sql_next_units()`**, kind sql, no parameter, returns an array of `{unit, intent, wave, repository, priority,
+   ready_at, decision, constraint, blocker, queue_pos}` (`answer_bytes` 262144). It reads every unit in state `ready`
+   with a non-empty `repository`, ordered by `priority`, then `ready_at` (none first), then key; `queue_pos` is the
+   row's place in that order, from 1. A unit's wave is the wave its `wave_ref` names, or, without `wave_ref`, the wave
+   of its intent whose `number` is its integer `wave` (as `sql_wave_brief` reads it; `""` for none); its `priority` is
+   the wave's priority, else its intent's `priority`, else 99. `decision` is `wait` when one of the constraints below
+   holds, the first that holds giving `constraint` and `blocker`; else `start_now` with both `""`:
+   - `held`: an active hold whose `unit` or `subject` is the unit, whose `intent` or `subject` is its intent, or whose
+     `subject` is its wave; `blocker` the hold's key (the smallest).
+   - `dependency_not_merged`: a unit of its `depends_on` that is not in the store in state `merged` or `done`;
+     `blocker` that unit's key (the first in `depends_on`).
+   - `write_set_overlap`: its write set meets that of another unit of the same repository in state `running`,
+     `accepted` or `stopped`; `blocker` that unit's key (the smallest).
+   - `write_set_wait`: its write set meets that of another `ready` unit of the same repository whose (`ready_at`, key)
+     is strictly smaller; `blocker` that older unit's key (the oldest). It holds whatever that older unit waits on, so
+     a younger unit never starts while an older one it meets is ready.
+   - `pool_hard`: a credit pool whose `provider` is the `runtime` of the unit's `implementer` or `verifier` holds
+     `hard_used_pct` and `remaining_pct`, and `100 - remaining_pct >= hard_used_pct`; `blocker` the pool's key (the
+     smallest).
+   - `pool_soft`: as `pool_hard` with `soft_used_pct`, when the unit's priority is above 1.
+
+   Two write sets meet as in `sql_write_set_overlap`: the same pattern, or one pattern `<dir>/**` holding the other.
+   A meeting is not counted when the paths both hold (the narrower pattern) are a path, or lie under a `<dir>/**`
+   path, of the repository's `shared_doc_paths` or `generated_paths` (the `repository` object whose key or `name` is
+   the unit's `repository`).
+2. **Grants**: `sql_next_units` joins the `functions` of `grants[0]` (no role), `lead`, `dispatch` and `watch`. The text
+   reads `object_unit`, `object_wave`, `object_intent`, `object_repository`, `object_credit_pool` and `object_hold`,
+   each in `read` of those grants (engine `specs/ont/fn.md` R40).
+
+### What the store does not check
+- That a unit is started in this order: no action refuses `start_unit` for a row that says `wait` (`start_unit`
+  keeps its own `held` and `dependency_not_merged`); `ap unit run` and `ap work` do not yet read the function.
+- A hold on a host: a unit names no host, so such a hold is not read here.
+- That a pool's numbers are fresh: a pool without `remaining_pct` holds no unit; one written `-1` (unknown) reads
+  as used past every threshold, and so holds.
+
+### The migration and the rehearsal
+Migration: none (`ont schema plan` from version 42 is non-breaking: its entries are the added
+`/functions/sql_next_units` and `/grants`, and none touches a head). `ontology/migrate` knows version 43 with an empty
+step (`HIGHEST = 43`, `43: empty_step`), so delivery migrating from 42 to 43 answers ok with zero carried rows,
+changes no existing object's values, and `43 44` exits 2 (`unknown_pair`).
+`ontology/rehearsal.sh` installs `work@43` and holds, against the real engine, for ready units of one repository with
+a generated and a shared path: a unit met by a running unit waits `write_set_overlap`; of two ready units that meet,
+the younger waits `write_set_wait` on the older, also when the older is itself held; two units that meet only on
+the generated and the shared path both start; a unit held directly, and one whose wave is held, wait `held` on the
+hold; a unit whose dependency runs waits `dependency_not_merged`; units whose runtime's pool is past its hard or soft
+threshold wait `pool_hard` and `pool_soft`, and a unit of priority 1 is not held by the soft threshold; rows come in
+order of the wave's, else the intent's, else the default priority, then `ready_at`, with `queue_pos` 1, 2, ...; the
+answer is the same without a role and with `lead`, `dispatch` and `watch`; after the unit's hold is lifted that unit
+starts and the younger one still waits on it. The last line of standard output of the rehearsal is
+`v43 ont-sql rehearsal: ok`.
+
+
+## Version 44: nine restricted properties
+Version 43 remains pinned at
+`b9ce42418e7181a280614daf8ce08267eb5c0073:ontology/work.schema.json`,
+sha256 `cf9ecb22d37a3c17b41a293a94cfe330b5a7777bc49b0b84f1a5281c38c7caa5`.
+Version 44 only marks. Why: a user's own words, an agent's reading of them, the free text of holds, questions, units
+and intents are private text that a read for an outside model must never carry, and a reader that left them out by
+hand could forget one; the store now leaves them out of every export read (corpus:
+`palantir/docs/foundry/object-permissioning/object-security-policies.md:20-26`;
+`palantir/docs/foundry/security/property-security-markings.md:9-25`). Every value type, link type, view, source,
+function, action type and grant reads as on version 43 in canonical JSON; only `version` (`44`) and the member
+`restricted: true` (engine `specs/ont/schema-language.md` R36) on nine properties differ:
+
+| Object type | Restricted properties |
+| --- | --- |
+| `request` | `words`, `reading` |
+| `hold` | `effect`, `lift_reason` |
+| `question` | `text`, `answer` |
+| `unit` | `notes`, `stop_detail` |
+| `intent` | `notes` |
+
+1. **A read without `export`** answers each of the nine as on version 43: `ap`, the Lead and every role read them as
+   before, and no action, criterion, function or view changes.
+2. **A `get` or `search` with `export: true`** (engine `specs/ont/read-sql.md` R44) answers none of the nine; a `where`
+   or `select` naming one is refused `restricted_property_in_export`. A `log` with `export: true` is refused
+   `export_forbidden_on_log`: a row's parameters are the raw words of a call, so a reader for an outside model drops
+   the parameters that write one of the nine (`evals/batch/README.md`).
+
+### What the store does not check
+- That a reader for an outside model asks `export: true`: the batch builders of `evals/batch/` do; the mark is no
+  grant and hides nothing from a read without it.
+- Text copied from one of the nine into another property (a finding's summary, a criterion's evidence) is not
+  marked by the copy.
+
+### The migration and the rehearsal
+Migration: none (`ont schema plan` from version 43 is non-breaking: its nine entries are `restricted_added` at
+`/object_types/<type>/properties/<property>`, each with `heads` 0, and `uncovered` is empty; a mark removed later is
+`restricted_removed`, breaking, engine `specs/ont/schema-plan.md` R17). `ontology/migrate` knows version 44 with an
+empty step (`HIGHEST = 44`, `44: empty_step`), so delivery migrating from 43 to 44 answers ok with zero carried rows,
+changes no existing object's values, and `44 45` exits 2 (`unknown_pair`). An `ont` older than the mark refuses this
+schema (`unknown_field`), so the engine that reads `restricted` is installed first.
+`ontology/rehearsal.sh` installs `work@44` and holds, against the real engine: the nine marks and no other; the plan
+from this schema without the nine marks at version 43 (byte for byte version 43) is the nine `restricted_added`
+changes, `breaking` false and `uncovered` empty, its line `work@43 -> work@44 plan: 9 restricted_added, breaking: no,
+uncovered: 0, plan_sha256: <digest>` on standard output; with a value in each of the nine, a `search` of each of the
+five types with `export: true` answers the same objects with the same fields less the restricted ones and a `get`
+answers none of them, while without `export` (or with `export: false`) every one is answered; a `where` on `effect`
+with `export: true` is refused `restricted_property_in_export` and a `log` with `export: true`
+`export_forbidden_on_log`. The last line of standard output of the rehearsal is `v44 ont-sql rehearsal: ok`.
+
+
+## Version 45: the role of an act and the class of its word
+Version 44 remains pinned at
+`a45f897ecde5946af5378a62260148c391b1e7fd:ontology/work.schema.json`,
+sha256 `7605ce89e74225b579d99dbb82baf7c798d42de97a3c33eb358f118b28fd7f96`.
+Version 45 lets `sql_owner_words` class every install and every hold lift as needing an owner's word or not. Why: the
 measure of High acts without a word counted every install without a word, those of `ap deliver` (which need none,
 `install_needs_word`) with those of a Lead, so the Lead reading it could not tell an act that skipped its word from one
 that needed none. Every value type, link type, view, source and every object type, action type, function and grant
-not named below reads as on version 41 in canonical JSON; `version` is `42`.
+not named below reads as on version 44 in canonical JSON; `version` is `45`.
 
 **The rule.** An install and a hold keep the role that applied the act: `start_install` and `lift_hold` write it, by
 their rule, from `$actor.role` (engine `specs/ont/action.md` R120: the role the action log records for the call's
@@ -2930,7 +3129,7 @@ is the role the log keeps for the row's own `start_install` or `lift_hold` apply
    `hold.role_from` (`role_source`, optional).
 3. **`start_install`** sets `role` to `$actor.role` and `role_from` to `rule` on the install it creates;
    **`lift_hold`** sets them on the hold it lifts. Their parameters, criteria (`install_needs_word` among them) and
-   every other value they write are as on version 41, and so is who may apply them.
+   every other value they write are as on version 44, and so is who may apply them.
 4. **`carry_install_role(install, role)`** and **`carry_hold_role(hold, role)`** (roles `deliver`, which
    `ontology/migrate` claims, and `lead`, which holds every action type, `specs/ap/roles.md` R2): set `role` (the
    parameter, `nonempty_text`, 40 bytes) and `role_from` `log` on one install, or on one hold whose status is
@@ -2940,7 +3139,7 @@ is the role the log keeps for the row's own `start_install` or `lift_hold` apply
    supplies (engine `specs/ont/action.md` R108), so one action cannot edit an install or a hold as the call chooses.
 5. **`sql_owner_words`** adds two measures and one optional parameter; its parameters `since` and `until`, its
    returned struct, its order and every row of its version 33 measures (`words`, `holds_lifted`,
-   `installs_by_word`) are as on version 41:
+   `installs_by_word`) are as on version 44:
    - `installs_by_class`: the installs started in the window (`started_at`, as `installs_by_word`);
    - `holds_lifted_by_class`: the holds lifted in the window (`coalesce(lifted_at, set_at)`, as `holds_lifted`);
    each counted by the key `<class>/<word>/<role_from>`: class `needs_word` or `no_word_needed` by the rule above,
@@ -2958,32 +3157,34 @@ is the role the log keeps for the row's own `start_install` or `lift_hold` apply
 - An active hold keeps no role until `lift_hold` lifts it; a hold is classed only when lifted.
 
 ### The migration and the rehearsal
-`ont schema plan` from version 41 is non-breaking: it names the added value types, the four properties, the two
+`ont schema plan` from version 44 is non-breaking: it names the added value types, the four properties, the two
 actions and the function's parameter, and no change touches a head (`heads` 0). No engine migration (`backfill`) is
 declared: a `backfill` sets one value on every head (engine `specs/ont/schema-plan.md` R1, R9), and each row needs its
 own logged role; a required property would make the plan breaking, which `ap deliver`'s install refuses without an
 accepted plan (`plan_not_accepted`, `specs/ap/deliver.md` R44). The backfill is the data step of `ontology/migrate`:
-`ontology/migrate` knows version 42 (`HIGHEST = 42`, `42: step_42`). Its touched heads are every install (status
-`running` or `closed`) and every hold of status `lifted` without a role: the rows written before this version. For each,
-it reads from `ont log` (no role; every page) the role the actor of its own `start_install` or `lift_hold` apply
-claimed (the row whose edits name the install or the hold) and applies `carry_install_role` or `carry_hold_role` with
-it, as every apply of `ontology/migrate`, with `--client migrate` and the role `deliver` (request id
-`migrate-42-<install|hold>-<key>`): it never writes a role from its own `$actor.role` and never changes a row that has a
-role. A row whose apply has no logged role (or one over the 40 bytes of `role`) keeps none and is counted. It prints
-`{"carried": n, "already": m, "without_role": k}` (`already`: rows that keep a `log` role already); a second run
-carries nothing; `42 43` exits 2 (`unknown_pair`). Between the schema install and the migration, a row without a role
-is classed `needs_word/<word>/none`.
-`ontology/rehearsal.sh` installs `work@42` and holds, against the real engine: `lift_hold` as `lead` writes `role`
-`lead` and `role_from` `rule`; `sql_owner_words` answers `holds_lifted_by_class` `needs_word/with_word/rule` and its
-version 33 rows unchanged, the same with `class` `needs_word` and no class row with `no_word_needed`; `carry_hold_role` refuses a hold that keeps a role (`role_kept`) and an active hold
-(`hold_not_lifted`). Then, in a second scratch store at version 41 (this file without the additions above, which
-gives the bytes of version 41), a hold lifted as `lead` keeps no role; `ont schema plan` of version 42 is
-not breaking, touches no head and names the added members; after the install, `ontology/migrate` 41 42 answers
-`{"carried": 1, "already": 0, "without_role": 0}` and the hold keeps `lead` with `role_from` `log`, an active hold
-stays without a role, a second run answers `{"carried": 0, "already": 1, "without_role": 0}`, 42 43 exits 2, and
-`sql_owner_words` answers `needs_word/with_word/log`. No install is started (its target is a file of the host's index);
-`start_install` writes its role by the same rule form. The last line of standard output of the rehearsal is
-`v42 ont-sql rehearsal: ok`.
+`ontology/migrate` knows version 45 (`HIGHEST = 45`, `45: step_45`; versions 42 to 44 keep their empty steps). Its
+touched heads are every install (status `running` or `closed`) and every hold of status `lifted` without a role: the
+rows written before this version. For each, it reads from `ont log` (no role; every page) the role the actor of its own
+`start_install` or `lift_hold` apply claimed (the row whose edits name the install or the hold) and applies
+`carry_install_role` or `carry_hold_role` with it, as every apply of `ontology/migrate`, with `--client migrate` and the
+role `deliver` (request id `migrate-45-<install|hold>-<key>`): it never writes a role from its own `$actor.role` and
+never changes a row that has a role. A row whose apply has no logged role (or one over the 40 bytes of `role`) keeps
+none and is counted. It prints `{"carried": n, "already": m, "without_role": k}` (`already`: rows that keep a `log` role
+already); a second run carries nothing; `45 46` exits 2 (`unknown_pair`). Between the schema install and the migration,
+a row without a role is classed `needs_word/<word>/none`.
+`ontology/rehearsal.sh` installs `work@45` and holds, against the real engine (its section 21, after the sections of
+versions 42 to 44): `lift_hold` as `lead` writes `role` `lead` and `role_from` `rule` on both holds the rehearsal
+lifts; `sql_owner_words` answers `holds_lifted_by_class` with the one key `needs_word/with_word/rule` (count 2) and its
+version 33 rows unchanged, the same with `class` `needs_word` and no class row with `no_word_needed`;
+`carry_hold_role` refuses a hold that keeps a role (`role_kept`) and an active hold (`hold_not_lifted`). The schema of
+version 44 is this file without the additions above; the rehearsal holds its bytes to the sha256 pinned above, and
+section 20 reads the schema of version 43 from it. Then, in a second scratch store at version 44, a hold lifted as
+`lead` keeps no role; `ont schema plan` of version 45 is not breaking, touches no head and names the added members;
+after the install, `ontology/migrate` 44 45 answers `{"carried": 1, "already": 0, "without_role": 0}` and the hold
+keeps `lead` with `role_from` `log`, an active hold stays without a role, a second run answers
+`{"carried": 0, "already": 1, "without_role": 0}`, 45 46 exits 2, and `sql_owner_words` answers
+`needs_word/with_word/log`. No install is started (its target is a file of the host's index); `start_install` writes
+its role by the same rule form. The last line of standard output of the rehearsal is `v45 ont-sql rehearsal: ok`.
 
 
 ## Domain corpus

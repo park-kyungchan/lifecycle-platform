@@ -1,0 +1,280 @@
+//! The DDL of a domain (`specs/ont/store-pg.md` R9 to R14): the text of
+//! the statements of a synthetic schema and of the corpus and work schemas.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+use ont_core::schema::Schema;
+use ont_pg::ddl::{MAX_IDENT_BYTES, derived_names, pg_ident};
+use ont_pg::install_ddl;
+use serde_json::json;
+use std::path::Path;
+
+fn desk() -> Schema {
+    let v = json!({"format":"ontology-schema/v1","domain":"desk","version":1,
+        "namespace":{"instance":"test","account":"root"},
+        "value_types":{"task_status":{"base":"string","enum":["open","done"]}},
+        "object_types":{
+            "desk_task":{"owner":"ontology","primary_key":{"from":"$action_id"},
+                "properties":{"title":{"type":"string","required":true},
+                    "minutes":{"type":"integer","required":true},
+                    "due":{"type":"timestamp","required":true},
+                    "urgent":{"type":"boolean","required":false},
+                    "status":{"type":{"value_type":"task_status"},"required":true},
+                    "owner":{"type":{"ref":"desk_person"},"required":false},
+                    "helpers":{"type":{"array":{"ref":"desk_person"}},"required":false}}},
+            "desk_person":{"owner":"ontology","primary_key":{"from":"$action_id"},
+                "properties":{"name":{"type":"string","required":true}}}},
+        "link_types":{
+            "task_owner":{"from":"desk_task","via":"owner","to":"desk_person","cardinality":"many_to_one",
+                "names":{"forward":"owner","reverse":"tasks"}},
+            "task_helpers":{"from":"desk_task","via":"helpers","to":"desk_person","cardinality":"many_to_many",
+                "names":{"forward":"helpers","reverse":"helping"}}}});
+    Schema::parse(v.to_string().as_bytes()).unwrap()
+}
+
+fn repo_schema(name: &str) -> Schema {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../ontology")
+        .join(name);
+    Schema::parse(&std::fs::read(path).unwrap()).unwrap()
+}
+
+fn find<'a>(ddl: &'a [String], prefix: &str) -> &'a str {
+    ddl.iter()
+        .find(|s| s.starts_with(prefix))
+        .unwrap_or_else(|| panic!("no statement {prefix}"))
+}
+
+// spec: specs/ont/store-pg.md#R9
+#[test]
+fn checks_names_and_is_deterministic_and_rerunnable() {
+    let schema = desk();
+    let ddl = install_ddl(&schema, "ont_desk", "ont_reader").unwrap();
+    assert_eq!(ddl, install_ddl(&schema, "ont_desk", "ont_reader").unwrap());
+    for s in &ddl {
+        let rerunnable = s.contains("IF NOT EXISTS")
+            || s.starts_with("CREATE OR REPLACE")
+            || s.starts_with("CREATE VIEW") // after the DO block drops every view
+            || s.starts_with("DO ")
+            || s.starts_with("REVOKE")
+            || s.starts_with("GRANT");
+        assert!(rerunnable, "{s}");
+        assert!(
+            !s.contains(';') || s.starts_with("DO "),
+            "one statement an element: {s}"
+        );
+    }
+    for (pg, reader) in [("Bad", "r"), ("s", "bad-role"), ("", "r"), ("s", "")] {
+        assert_eq!(
+            install_ddl(&schema, pg, reader).unwrap_err().code,
+            "store_failure"
+        );
+    }
+    let long = format!("idx_ont_{}_{}", "t".repeat(60), "p".repeat(60));
+    let short = pg_ident(&long);
+    assert!(short.len() <= MAX_IDENT_BYTES);
+    assert!(short.starts_with(&long[..46]));
+    assert_ne!(short, pg_ident(&format!("{long}x")));
+    assert_eq!(pg_ident("object_desk_task"), "object_desk_task");
+}
+
+// spec: specs/ont/store-pg.md#R10
+#[test]
+fn creates_the_tables_and_the_time_functions() {
+    let ddl = install_ddl(&desk(), "ont_desk", "ont_reader").unwrap();
+    assert_eq!(ddl[0], "CREATE SCHEMA IF NOT EXISTS \"ont_desk\"");
+    for table in [
+        "schema_installs",
+        "history",
+        "heads",
+        "action_log",
+        "action_edits",
+        "fn_calls",
+    ] {
+        find(
+            &ddl,
+            &format!("CREATE TABLE IF NOT EXISTS \"ont_desk\".{table} ("),
+        );
+    }
+    let heads = find(&ddl, "CREATE TABLE IF NOT EXISTS \"ont_desk\".heads");
+    for column in [
+        "type TEXT COLLATE \"C\" NOT NULL",
+        "key TEXT COLLATE \"C\" NOT NULL",
+        "fields JSONB NOT NULL",
+        "revision TEXT COLLATE \"C\" NOT NULL",
+        "sequence BIGINT NOT NULL UNIQUE",
+        "scope TEXT NOT NULL",
+        "retracted BOOLEAN NOT NULL",
+        "PRIMARY KEY (type, key)",
+    ] {
+        assert!(heads.contains(column), "{column}");
+    }
+    assert!(
+        find(&ddl, "CREATE TABLE IF NOT EXISTS \"ont_desk\".history")
+            .contains("fields JSONB NOT NULL")
+    );
+    find(
+        &ddl,
+        "CREATE INDEX IF NOT EXISTS fn_calls_by_call ON \"ont_desk\".fn_calls(function, parameters_sha256, seq)",
+    );
+    let day = find(
+        &ddl,
+        "CREATE OR REPLACE FUNCTION \"ont_desk\".ont_day(t bigint) RETURNS text",
+    );
+    assert!(
+        day.contains("IMMUTABLE STRICT")
+            && day.contains("253402300799")
+            && day.contains("'YYYY-MM-DD'")
+    );
+    let minutes = find(
+        &ddl,
+        "CREATE OR REPLACE FUNCTION \"ont_desk\".ont_minutes(a bigint, b bigint) RETURNS bigint",
+    );
+    assert!(minutes.contains("(b - a) / 60") && minutes.contains("9223372036854775807"));
+}
+
+// spec: specs/ont/store-pg.md#R11
+#[test]
+fn indexes_and_statistics_per_type() {
+    let ddl = install_ddl(&desk(), "ont_desk", "ont_reader").unwrap();
+    assert!(ddl.contains(&"CREATE INDEX IF NOT EXISTS \"idx_ont_desk_task_status\" ON \"ont_desk\".heads ((((fields #>> '{status,value}') COLLATE \"C\"))) WHERE type = 'desk_task' AND NOT retracted".to_string()));
+    assert!(ddl.contains(&"CREATE INDEX IF NOT EXISTS \"idx_ont_desk_task_due\" ON \"ont_desk\".heads ((CAST((fields #>> '{due,value}') AS bigint))) WHERE type = 'desk_task' AND NOT retracted".to_string()));
+    assert!(
+        ddl.iter().any(|s| s.contains("\"idx_ont_desk_task_owner\"")
+            && s.contains("(fields #> '{owner,value}')"))
+    );
+    assert!(
+        ddl.iter()
+            .any(|s| s.contains("\"idx_ont_desk_task_urgent\""))
+    );
+    for not_indexed in ["title", "minutes", "helpers"] {
+        assert!(
+            !ddl.iter()
+                .any(|s| s.contains(&format!("idx_ont_desk_task_{not_indexed}")))
+        );
+    }
+    assert!(ddl.contains(&"CREATE STATISTICS IF NOT EXISTS \"ont_desk\".\"stat_ont_desk_person\" ON type, retracted FROM \"ont_desk\".heads".to_string()));
+    let stat = find(
+        &ddl,
+        "CREATE STATISTICS IF NOT EXISTS \"ont_desk\".\"stat_ont_desk_task\" ON type, retracted, (CAST((fields #>> '{due,value}') AS bigint))",
+    );
+    assert!(stat.ends_with("FROM \"ont_desk\".heads"));
+    let (indexes, stats) = derived_names(&desk()).unwrap();
+    assert_eq!(
+        indexes,
+        [
+            "idx_ont_desk_task_due",
+            "idx_ont_desk_task_owner",
+            "idx_ont_desk_task_status",
+            "idx_ont_desk_task_urgent"
+        ]
+    );
+    assert_eq!(stats, ["stat_ont_desk_person", "stat_ont_desk_task"]);
+    for name in indexes {
+        assert!(
+            ddl.iter()
+                .any(|s| s.starts_with(&format!("CREATE INDEX IF NOT EXISTS \"{name}\"")))
+        );
+    }
+    // At most 8 columns and expressions.
+    let work = install_ddl(&repo_schema("work.schema.json"), "work", "ont_reader").unwrap();
+    for s in work.iter().filter(|s| s.starts_with("CREATE STATISTICS")) {
+        assert!(s.matches("(fields").count() <= 6, "{s}");
+    }
+}
+
+// spec: specs/ont/store-pg.md#R12
+#[test]
+fn owner_rights_views() {
+    let ddl = install_ddl(&desk(), "ont_desk", "ont_reader").unwrap();
+    assert_eq!(
+        find(&ddl, "CREATE VIEW \"ont_desk\".\"object_desk_task\""),
+        "CREATE VIEW \"ont_desk\".\"object_desk_task\" WITH (security_invoker = false) AS SELECT key AS _key, revision AS _revision, sequence AS _sequence, scope AS _scope, \
+CAST((fields #>> '{due,value}') AS bigint) AS \"due\", (fields #> '{helpers,value}') AS \"helpers\", CAST((fields #>> '{minutes,value}') AS bigint) AS \"minutes\", \
+(fields #> '{owner,value}') AS \"owner\", ((fields #>> '{status,value}') COLLATE \"C\") AS \"status\", ((fields #>> '{title,value}') COLLATE \"C\") AS \"title\", \
+CAST(CAST((fields #>> '{urgent,value}') AS boolean) AS integer) AS \"urgent\" FROM \"ont_desk\".heads WHERE type = 'desk_task' AND NOT retracted"
+    );
+    let one = find(&ddl, "CREATE VIEW \"ont_desk\".\"link_task_owner\"");
+    assert!(
+        one.contains("fields #>> '{owner,value,object_type}' AS _to_type")
+            && one.contains("jsonb_typeof(fields #> '{owner,value}') = 'object'")
+    );
+    let many = find(&ddl, "CREATE VIEW \"ont_desk\".\"link_task_helpers\"");
+    assert!(
+        many.contains("CROSS JOIN LATERAL jsonb_array_elements(")
+            && many.contains("j.value #>> '{native_key}' AS _to_key")
+    );
+    assert!(many.contains("WHERE h.type = 'desk_task' AND NOT h.retracted"));
+    for s in ddl.iter().filter(|s| s.starts_with("CREATE VIEW")) {
+        assert!(s.contains("WITH (security_invoker = false)"));
+    }
+}
+
+// spec: specs/ont/store-pg.md#R13
+#[test]
+fn drops_stale_views_indexes_and_statistics_first() {
+    let ddl = install_ddl(&desk(), "ont_desk", "ont_reader").unwrap();
+    let at = |p: &str| ddl.iter().position(|s| s.starts_with(p)).unwrap();
+    let block = &ddl[at("DO $ont$")];
+    assert!(at("DO $ont$") < at("CREATE INDEX IF NOT EXISTS \"idx_ont_"));
+    assert!(at("DO $ont$") < at("CREATE VIEW"));
+    assert!(block.contains("c.relname LIKE 'object\\_%' OR c.relname LIKE 'link\\_%'"));
+    assert!(block.contains("DROP VIEW %I.%I"));
+    assert!(block.contains(
+        "c.relname LIKE 'idx\\_ont\\_%' AND c.relname <> ALL (ARRAY['idx_ont_desk_task_due',"
+    ));
+    assert!(
+        block.contains(
+            "x.stxname <> ALL (ARRAY['stat_ont_desk_person','stat_ont_desk_task']::text[])"
+        )
+    );
+    assert!(block.ends_with("END $ont$"));
+    assert_eq!(block.matches('(').count(), block.matches(')').count());
+}
+
+// spec: specs/ont/store-pg.md#R14
+#[test]
+fn reader_role_reads_views_only() {
+    let ddl = install_ddl(&desk(), "ont_desk", "ont_reader").unwrap();
+    let tail: Vec<&String> = ddl
+        .iter()
+        .filter(|s| s.starts_with("REVOKE") || s.starts_with("GRANT"))
+        .collect();
+    assert_eq!(
+        tail,
+        [
+            "REVOKE ALL ON ALL TABLES IN SCHEMA \"ont_desk\" FROM PUBLIC",
+            "REVOKE ALL ON TABLE \"ont_desk\".schema_installs, \"ont_desk\".history, \"ont_desk\".heads, \"ont_desk\".action_log, \"ont_desk\".action_edits, \"ont_desk\".fn_calls FROM PUBLIC, \"ont_reader\"",
+            "REVOKE ALL ON ALL SEQUENCES IN SCHEMA \"ont_desk\" FROM PUBLIC, \"ont_reader\"",
+            "REVOKE CREATE ON SCHEMA \"ont_desk\" FROM PUBLIC, \"ont_reader\"",
+            "REVOKE ALL ON FUNCTION \"ont_desk\".ont_day(bigint), \"ont_desk\".ont_minutes(bigint, bigint) FROM PUBLIC",
+            "GRANT USAGE ON SCHEMA \"ont_desk\" TO \"ont_reader\"",
+            "GRANT EXECUTE ON FUNCTION \"ont_desk\".ont_day(bigint), \"ont_desk\".ont_minutes(bigint, bigint) TO \"ont_reader\"",
+            "GRANT SELECT ON \"ont_desk\".\"object_desk_person\", \"ont_desk\".\"object_desk_task\", \"ont_desk\".\"link_task_helpers\", \"ont_desk\".\"link_task_owner\" TO \"ont_reader\"",
+        ]
+    );
+    // The corpus and work schemas give a view a type and a link, all granted.
+    for (file, pg) in [
+        ("corpus.schema.json", "corpus"),
+        ("work.schema.json", "work"),
+    ] {
+        let schema = repo_schema(file);
+        let ddl = install_ddl(&schema, pg, "ont_reader").unwrap();
+        let grant = ddl.last().unwrap();
+        assert!(grant.starts_with("GRANT SELECT ON"));
+        for t in schema.object_types.keys() {
+            assert!(
+                grant.contains(&format!(
+                    "\"{pg}\".\"{}\"",
+                    pg_ident(&format!("object_{t}"))
+                )),
+                "{t}"
+            );
+        }
+        for l in schema.link_types.keys() {
+            assert!(
+                grant.contains(&format!("\"{}\"", pg_ident(&format!("link_{l}")))),
+                "{l}"
+            );
+        }
+        assert!(!grant.contains(".heads") && !grant.contains(".history"));
+    }
+}

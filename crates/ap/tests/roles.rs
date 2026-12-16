@@ -41,7 +41,7 @@ fn sorted(mut v: Vec<String>) -> Vec<String> {
 #[test]
 fn grants_hold_the_roles_of_the_table() {
     let s = schema();
-    assert_eq!(s["version"], 42);
+    assert_eq!(s["version"], 45);
     let grants = s["grants"].as_array().unwrap();
     assert_eq!(grants.len(), 12);
     // The grant without a role: the reads and derivations of all kept OTs, no actions, and every work function.
@@ -170,6 +170,7 @@ fn grants_hold_the_roles_of_the_table() {
             "sql_check_host",
             "sql_merge_clearance",
             "sql_merge_queue",
+            "sql_next_units",
             "sql_open_sessions",
             "sql_route_model",
             "sql_stop_disposition",
@@ -186,11 +187,15 @@ fn grants_hold_the_roles_of_the_table() {
             "sql_check_host",
             "sql_merge_clearance",
             "sql_merge_queue",
+            "sql_next_units",
+            "sql_open_questions",
             "sql_open_sessions",
             "sql_route_model",
             "sql_stop_disposition",
             "sql_unit_trace",
             "sql_units_owing_use",
+            "sql_wave_brief",
+            "sql_wave_result",
             "sql_work_brief",
             "sql_write_set_overlap"
         ]
@@ -350,6 +355,7 @@ fn every_service_names_its_role() {
                 | "ont-serve"
                 | "ap-disk-series"
                 | "ap-load-series"
+                | "ap-size-report"
                 | "ap-pg"
                 | "ap-pg-dump"
                 | "ap-store-archive"

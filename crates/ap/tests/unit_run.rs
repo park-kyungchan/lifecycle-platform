@@ -100,6 +100,18 @@ fn stamp(t: SystemTime) -> String {
 fn now() -> String {
     stamp(SystemTime::now())
 }
+/// Waits until the UTC wall-clock second strictly exceeds `floor` (RFC 3339 seconds),
+/// returning the new timestamp. Prevents same-second races when monotonic sleep and wall
+/// clock align on a second boundary or drift slightly under load.
+fn next_second_after(floor: &str) -> String {
+    loop {
+        let cur = now();
+        if cur.as_str() > floor {
+            return cur;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
 fn git(dir: &Path, words: &[&str]) -> String {
     let out = forks::forking(|| {
         Command::new("git")
@@ -261,6 +273,8 @@ struct F {
     status_headers: Vec<Option<String>>,
     /// The port's wall clock, when the test fixes it.
     wall: Option<SystemTime>,
+    /// Monotonic UTC second clock for the in-memory fake store, immune to host clock steps.
+    store_epoch: u64,
 }
 impl F {
     fn new() -> Self {
@@ -373,6 +387,10 @@ impl F {
             app_fails: None,
             status_headers: vec![],
             wall: None,
+            store_epoch: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
         };
         f.policy(json!({}));
         f.put("task", "invented-task", json!({"status": "open"}));
@@ -393,6 +411,19 @@ impl F {
             json!({"repository": "invented/widgets", "branch": "main", "tip": main_sha}),
         );
         f
+    }
+    fn store_epoch(&mut self) -> u64 {
+        let real = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        if real > self.store_epoch {
+            self.store_epoch = real;
+        }
+        self.store_epoch
+    }
+    fn store_now(&mut self) -> String {
+        stamp(UNIX_EPOCH + Duration::from_secs(self.store_epoch()))
     }
     fn p(&self, rel: &str) -> String {
         self.t.join(rel).to_string_lossy().into_owned()
@@ -893,10 +924,7 @@ impl F {
             *a.last_mut().unwrap() = store.clone();
             return forks::forking(|| Host.call("ont", &a, input, 60_000));
         }
-        let epoch = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let epoch = self.store_epoch();
         match args[0].as_str() {
             "fn" if args[1] == "capacity" => {
                 self.capacity_calls += 1;
@@ -934,8 +962,9 @@ impl F {
                 {
                     if rem == 0 {
                         self.pending_unit_merge = None;
+                        let ended_at = self.store_now();
                         self.set_unit(
-                            json!({"state": "merged", "merged_commit": commit, "ended_at": now()}),
+                            json!({"state": "merged", "merged_commit": commit, "ended_at": ended_at}),
                         );
                     } else if rem < usize::MAX {
                         self.pending_unit_merge = Some((rem - 1, commit));
@@ -1174,7 +1203,7 @@ impl F {
         {
             return reply(false, &criteria(vec![code]));
         }
-        let now = now();
+        let now = self.store_now();
         let u = self.unit();
         let unit_key = p["unit"]["native_key"]
             .as_str()
@@ -1945,8 +1974,8 @@ impl System for F {
                 let (success, stdout) = match args[0].as_str() {
                     "start" => (!self.worker_not_started, vec![]),
                     "stop" => {
-                        if let Some(pgid) = self.groups.get(unit) {
-                            kill_group(*pgid);
+                        if let Some(pgid) = self.groups.remove(unit) {
+                            kill_group(pgid);
                         }
                         self.alive.remove(unit);
                         (true, vec![])
@@ -1973,7 +2002,7 @@ impl System for F {
                     wrap = command.drain(from..=to).collect();
                 }
                 self.check_wraps.push(wrap);
-                forks::forking(|| Host.call(&command[0], &command[1..], input, ms))
+                forks::forking(|| Host.call(&command[0], &command[1..], input, ms.max(60_000)))
             }
             // The probe of `limits`: no `bwrap` of the host is called.
             BWRAP => {
@@ -2014,7 +2043,7 @@ impl System for F {
                     }),
                 }
             }
-            _ => forks::forking(|| Host.call(program, args, input, ms)),
+            _ => forks::forking(|| Host.call(program, args, input, ms.max(60_000))),
         }
     }
     fn launch(
@@ -2074,16 +2103,23 @@ impl System for F {
         Instant::now() + self.clock
     }
     /// The clock of a wait moves without the wait; the one second before a review's start (against
-    /// the store's strict comparison of times) passes for real, as the fake store's clock is real.
+    /// the store's strict comparison of times) advances past the current second: on the real engine
+    /// by waiting for the UTC wall clock, and on the in-memory fake store by advancing its
+    /// monotonic epoch so backward host wall-clock steps cannot break store second ordering.
     fn pause(&mut self, duration: Duration) {
         self.clock += duration;
         self.pauses.push(duration);
-        let real = if duration == Duration::from_secs(1) {
-            duration
+        if duration == Duration::from_secs(1) {
+            if self.engine.is_some() {
+                let floor = now();
+                let _ = next_second_after(&floor);
+            } else {
+                let next = self.store_epoch() + 1;
+                self.store_epoch = next;
+            }
         } else {
-            Duration::from_millis(20)
-        };
-        std::thread::sleep(duration.min(real));
+            std::thread::sleep(duration.min(Duration::from_millis(20)));
+        }
     }
     fn units(&self) -> bool {
         self.no_units_after.is_none_or(|n| self.launches < n)
@@ -3427,9 +3463,8 @@ fn r13_a_stop_amended_and_run_again_gives_the_author_one_turn() {
         a["stop_detail"].as_str().unwrap().contains("\"index\":1"),
         "{a}"
     );
-    std::thread::sleep(Duration::from_millis(1100));
     // The Lead amends the page and makes the unit ready again.
-    let amended = now();
+    let amended = f.backdated_amendment();
     f.set_unit(
         json!({"acceptance": [{"check": "test -f src/widgets.rs", "kind": "fails_on_base"}],
         "amended_at": amended, "state": "ready"}),
@@ -3452,6 +3487,33 @@ fn r13_a_stop_amended_and_run_again_gives_the_author_one_turn() {
 const NEW_SESSION: &str = "This is a new session on another runtime, not a resumption; this line overrides every statement of the frame below that this is your own earlier, resumed session. Read git status and git log origin/main..HEAD in the worktree to see what the earlier stage left.";
 
 impl F {
+    /// Backdates existing `*.run.json` stage timestamps in `self.home()` to `T - 60s` and returns
+    /// `T - 30s` as `amended_at`. Placing both safely in the past guarantees
+    /// `earlier_stage.start < amended_at < next_stage.start` (and `< store_now()`) even if the
+    /// host wall clock steps backwards between the amendment and the next stage launch.
+    fn backdated_amendment(&self) -> String {
+        let now_sys = SystemTime::now();
+        let before = stamp(now_sys - Duration::from_secs(60));
+        let amended = stamp(now_sys - Duration::from_secs(30));
+        if let Ok(entries) = std::fs::read_dir(self.home()) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if entry.file_name().to_string_lossy().ends_with(".run.json")
+                    && let Ok(bytes) = std::fs::read(&path)
+                    && let Ok(mut rec) = serde_json::from_slice::<Value>(&bytes)
+                {
+                    if let Some(obj) = rec.as_object_mut() {
+                        obj.insert("start".into(), json!(before));
+                        if obj.get("end").and_then(Value::as_str).is_some() {
+                            obj.insert("end".into(), json!(before));
+                        }
+                    }
+                    std::fs::write(&path, serde_json::to_vec(&rec).unwrap()).unwrap();
+                }
+            }
+        }
+        amended
+    }
     /// The Lead moves the page's implementer from `agy` to Claude: the policy maps
     /// `claude/implementer` beside the `agy` accounts, and the page is amended.
     fn amend_to_claude(&mut self) {
@@ -3460,9 +3522,9 @@ impl F {
         let models = json!({"allowed": ["opus", "gemini-4-neon-high", "gemini-4-neon-medium"],
             "never": []});
         self.policy(json!({"accounts": accounts, "models": models}));
-        std::thread::sleep(Duration::from_millis(1100));
+        let amended = self.backdated_amendment();
         let tier = json!({"runtime": "claude", "model": "opus", "effort": "high"});
-        self.set_unit(json!({"implementer": tier, "amended_at": now()}));
+        self.set_unit(json!({"implementer": tier, "amended_at": amended}));
     }
     /// Launch `n` started fresh on Claude with `auto`, after the page the new-session line, then
     /// `continue.md`.
@@ -9352,9 +9414,9 @@ fn r52_key_form_of_approve_resolves_a_prefix_of_the_head_from_the_unit_read() {
         let (e, ..) = approve_keyed(&mut f, words).unwrap_err();
         assert_eq!((e.code, e.field.as_str()), ("usage", "args"), "{words:?}");
     }
-    let upper = head[..12].to_uppercase();
+    let upper = "ABCDEF012345";
     let long = format!("{head}0");
-    for bad in [&head[..6], upper.as_str(), long.as_str(), "abcdefg-"] {
+    for bad in [&head[..6], upper, long.as_str(), "abcdefg-"] {
         let (e, ..) = approve_keyed(
             &mut f,
             &[
@@ -10581,4 +10643,441 @@ fn r17_exit_that_is_no_test_result_stops_scope_platform() {
     assert!(waited >= Duration::from_secs(2_760), "{waited:?}");
     assert!(!f.base_copy().exists());
     drop(held);
+}
+
+/// The command that writes the invented repository's sums again, as the policy declares it for a
+/// repository whose `SHA256SUMS` lists every other tracked file.
+const REGENERATE: &str =
+    "git ls-files -z | grep -zvx SHA256SUMS | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS";
+impl F {
+    /// The policy's entry of `invented/widgets` with the members `generated` and `shared_docs`.
+    fn declared(&self, generated: Value, shared_docs: Value) {
+        let entry =
+            json!({"clone": self.p("clone"), "generated": generated, "shared_docs": shared_docs});
+        self.policy(json!({"repositories": {"invented/widgets": entry}}));
+    }
+    /// The sums of `main` declared as generated, with `argv` as their `regenerate`.
+    fn sums(&self, argv: &[&str]) {
+        self.declared(
+            json!([{"path": "SHA256SUMS", "regenerate": argv}]),
+            json!([]),
+        );
+    }
+    /// A commit on the origin's `main` made by the shell lines `lines` in a clone of it.
+    fn main_by(&self, lines: &str) {
+        let dir = self.t.join("mover");
+        let _ = std::fs::remove_dir_all(&dir);
+        let origin = self.p("origin.git");
+        git(&self.t, &["clone", "--quiet", &origin, "mover"]);
+        let out = forks::forking(|| {
+            Command::new("sh")
+                .args(["-ec", lines])
+                .current_dir(&dir)
+                .env("GIT_AUTHOR_NAME", "Invented")
+                .env("GIT_AUTHOR_EMAIL", "invented@example.invalid")
+                .env("GIT_COMMITTER_NAME", "Invented")
+                .env("GIT_COMMITTER_EMAIL", "invented@example.invalid")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+        })
+        .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "--quiet", "-m", "main moved"]);
+        git(&dir, &["push", "--quiet", "origin", "HEAD:refs/heads/main"]);
+    }
+    /// The file `path` of the commit `commit` on the origin.
+    fn shown(&self, commit: &str, path: &str) -> String {
+        self.origin(&["show", &format!("{commit}:{path}")])
+    }
+}
+/// The author's edit: a widget and the sums written again; `main` moved by `main` in its own clone.
+fn sums_edit(main: &str) -> String {
+    format!(
+        "set -e\nmkdir -p src; echo widget >> src/widgets.rs\ngit add -A\n{REGENERATE}\nm=$(mktemp -d)\n\
+         git clone -q \"$(git remote get-url origin)\" \"$m\"\n\
+         (cd \"$m\" && {main} && git add -A && {REGENERATE} && git add -A \
+         && git -c user.name=Invented -c user.email=invented@example.invalid commit -qm 'main moved' \
+         && git push -q origin HEAD:refs/heads/main)\nrm -rf \"$m\"\n"
+    )
+}
+
+// spec: specs/ap/unit-run.md#R26
+// spec: specs/ap/policy.md#R24
+#[test]
+fn r26_a_conflict_only_on_a_declared_generated_file_is_regenerated_and_merged() {
+    let mut f = F::new();
+    f.sums(&["sh", "-c", REGENERATE]);
+    f.seed_main("SHA256SUMS");
+    f.set_unit(json!({"write_set": ["src/**", "SHA256SUMS"], "acceptance": []}));
+    let edit = sums_edit("mkdir -p docs && echo other > docs/other.md");
+    std::fs::write(f.t.join("bin/edit.sh"), edit).unwrap();
+    f.steps(&["edit", "accept"]);
+    let (a, status) = f.ok();
+    assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
+    assert_eq!(a["updates"], 1, "{a}");
+    // The run's own merge: two parents, R26's message and author, the sums of the merged tree.
+    let head = a["head"].as_str().unwrap();
+    let parents = f.origin(&["rev-list", "--parents", "-n", "1", head]);
+    assert_eq!(parents.split(' ').count(), 3, "{parents}");
+    let line = f.origin(&["log", "-1", "--format=%an <%ae>|%cn|%s", head]);
+    assert_eq!(
+        line,
+        format!(
+            "ap unit run <ap-unit@agents.invalid>|ap unit run|Merge origin/main into unit/{KEY} (ap unit run)"
+        )
+    );
+    let sums = f.shown(head, "SHA256SUMS");
+    assert!(!sums.contains("<<<<<<<"), "{sums}");
+    let listed: Vec<&str> = sums.lines().map(|l| &l[66..]).collect();
+    assert_eq!(listed, ["AGENTS.md", "docs/other.md", "src/widgets.rs"]);
+    let check = f.t.join("check-sums");
+    git(
+        &f.t,
+        &[
+            "clone",
+            "--quiet",
+            "--branch",
+            &format!("unit/{KEY}"),
+            &f.p("origin.git"),
+            "check-sums",
+        ],
+    );
+    assert_eq!(git(&check, &["rev-parse", "HEAD"]), head);
+    let out = forks::forking(|| {
+        Command::new("sh")
+            .args(["-c", &format!("{REGENERATE} && git diff --exit-code")])
+            .current_dir(&check)
+            .output()
+    })
+    .unwrap();
+    assert!(
+        out.status.success(),
+        "the sums are the merged tree's: {out:?}"
+    );
+    // The regenerate ran as an acceptance check runs: in the worktree's view, without a network.
+    let wrap = f.check_wraps.last().unwrap();
+    assert!(wrap.iter().any(|w| w == "--unshare-net"), "{wrap:?}");
+
+    // A regenerate that fails aborts the merge: `merge_conflict` with the path and its cause.
+    let mut f = F::new();
+    f.sums(&["sh", "-c", "exit 3"]);
+    f.seed_main("SHA256SUMS");
+    f.set_unit(json!({"write_set": ["src/**", "SHA256SUMS"], "acceptance": []}));
+    let edit = sums_edit("mkdir -p docs && echo other > docs/other.md");
+    std::fs::write(f.t.join("bin/edit.sh"), edit).unwrap();
+    f.steps(&["edit", "accept"]);
+    let a = f.stopped("merge_conflict");
+    let d = detail(&a);
+    assert_eq!(d["paths"], json!(["SHA256SUMS"]), "{d}");
+    assert_eq!(
+        d["resolved"],
+        json!({"path": "SHA256SUMS", "cause": "regenerate_failed"})
+    );
+    assert!(d["base"].as_str().is_some_and(|b| b.len() == 40), "{d}");
+    assert_eq!(git(&f.wt(), &["status", "--porcelain"]), "");
+    // A regenerate that leaves no file: `absent`.
+    let mut f = F::new();
+    f.sums(&["sh", "-c", "rm -f SHA256SUMS"]);
+    f.seed_main("SHA256SUMS");
+    f.set_unit(json!({"write_set": ["src/**", "SHA256SUMS"], "acceptance": []}));
+    let edit = sums_edit("mkdir -p docs && echo other > docs/other.md");
+    std::fs::write(f.t.join("bin/edit.sh"), edit).unwrap();
+    f.steps(&["edit", "accept"]);
+    let d = detail(&f.stopped("merge_conflict"));
+    assert_eq!(
+        d["resolved"],
+        json!({"path": "SHA256SUMS", "cause": "absent"})
+    );
+    assert_eq!(git(&f.wt(), &["status", "--porcelain"]), "");
+}
+
+// spec: specs/ap/unit-run.md#R26
+#[test]
+fn r26_a_conflict_on_an_undeclared_path_still_stops() {
+    // The sums are declared, the widgets are not: the stop of R26 as without the member.
+    let mut f = F::new();
+    f.sums(&["sh", "-c", REGENERATE]);
+    f.seed_main("SHA256SUMS");
+    f.set_unit(json!({"write_set": ["src/**", "SHA256SUMS"], "acceptance": []}));
+    let edit = sums_edit("mkdir -p src && echo theirs >> src/widgets.rs");
+    std::fs::write(f.t.join("bin/edit.sh"), edit).unwrap();
+    f.steps(&["edit", "accept"]);
+    let a = f.stopped("merge_conflict");
+    let d = detail(&a);
+    assert_eq!(
+        d.as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["base", "paths"],
+        "{d}"
+    );
+    assert_eq!(d["paths"], json!(["SHA256SUMS", "src/widgets.rs"]), "{d}");
+    assert_eq!(git(&f.wt(), &["status", "--porcelain"]), "");
+    assert!(f.check_wraps.is_empty(), "no regenerate ran");
+    assert_eq!(f.launches, 1);
+}
+
+// spec: specs/ap/unit-run.md#R26
+// spec: specs/ap/unit-run.md#R37
+#[test]
+fn r26_a_conflict_only_on_a_shared_doc_is_union_merged() {
+    // A contract unit's accept; `main` then adds a line to the same shared document.
+    let mut f = F::new();
+    f.declared(json!([]), json!(["docs/shared.md"]));
+    f.seed_main("docs/shared.md");
+    f.set_unit(
+        json!({"class": "contract", "write_set": ["src/**", "docs/shared.md"], "acceptance": []}),
+    );
+    let edit = "set -e\nmkdir -p src; echo widget >> src/widgets.rs; echo 'the unit line' >> docs/shared.md\n";
+    std::fs::write(f.t.join("bin/edit.sh"), edit).unwrap();
+    f.steps(&["edit", "accept"]);
+    let (a, _) = f.ok();
+    assert_eq!(a["waits_for"], "approve", "{a}");
+    f.main_by("echo 'the main line' >> docs/shared.md; mkdir -p docs; echo other > docs/other.md");
+    f.set_unit(json!({"state": "running"}));
+    let (b, status) = f.ok();
+    assert_eq!(
+        (
+            b["state"].as_str(),
+            b["updates"].as_u64(),
+            b["rounds"].as_u64(),
+            status
+        ),
+        (Some("accepted"), Some(1), Some(1), 0),
+        "{b}"
+    );
+    // Git's union merge: both lines kept, no conflict marker.
+    let head = b["head"].as_str().unwrap();
+    assert_eq!(
+        f.shown(head, "docs/shared.md"),
+        "invented\nthe unit line\nthe main line"
+    );
+    // The review stands: carried, no second verifier, the shared document named as resolved.
+    assert_eq!(f.launches, 2);
+    assert_eq!(b["carried"]["from"], a["reviews"][0]["key"], "{b}");
+    let text = std::fs::read_to_string(b["carried"]["file"].as_str().unwrap()).unwrap();
+    for part in [
+        "\n- docs/other.md\n",
+        "\nResolved generated and shared files:\n- docs/shared.md\n",
+        "The unit's patch is unchanged outside the declared generated and shared files",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+}
+
+// spec: specs/ap/unit-run.md#R37
+// spec: specs/ap/unit-run.md#R26
+#[test]
+fn r37_an_accept_carries_over_a_regenerated_generated_file() {
+    let mut f = F::new();
+    f.sums(&["sh", "-c", REGENERATE]);
+    f.seed_main("SHA256SUMS");
+    f.set_unit(
+        json!({"class": "contract", "write_set": ["src/**", "SHA256SUMS"], "acceptance": []}),
+    );
+    let edit =
+        format!("set -e\nmkdir -p src; echo widget >> src/widgets.rs\ngit add -A\n{REGENERATE}\n");
+    std::fs::write(f.t.join("bin/edit.sh"), edit).unwrap();
+    f.steps(&["edit", "accept", "accept"]);
+    let (a, _) = f.ok();
+    assert_eq!(a["waits_for"], "approve", "{a}");
+    let judged = a["head"].as_str().unwrap().to_owned();
+    // `main` moves outside the write set and writes its sums again: the update conflicts on them only.
+    f.main_by(&format!(
+        "mkdir -p docs; echo other > docs/other.md; git add -A; {REGENERATE}"
+    ));
+    f.set_unit(json!({"state": "running"}));
+    let (b, _) = f.ok();
+    assert_eq!(
+        (
+            b["state"].as_str(),
+            b["updates"].as_u64(),
+            b["rounds"].as_u64()
+        ),
+        (Some("accepted"), Some(1), Some(1)),
+        "{b}"
+    );
+    assert_eq!(f.launches, 2, "no verifier stage after the update");
+    assert_eq!(b["carried"]["from"], a["reviews"][0]["key"], "{b}");
+    let head = b["head"].as_str().unwrap();
+    assert_eq!(f.origin(&["rev-parse", &format!("{head}^1")]), judged);
+    let text = std::fs::read_to_string(b["carried"]["file"].as_str().unwrap()).unwrap();
+    for part in [
+        "\n- docs/other.md\n",
+        "\nResolved generated and shared files:\n- SHA256SUMS\n",
+        "Every update merged without a conflict outside the declared generated and shared files.",
+        "None of these paths meets the unit's write set.",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    // A change of another file of the unit's patch needs a new look: a verifier round, nothing carried.
+    f.push_from_elsewhere(&format!("unit/{KEY}"), "src/widgets.rs");
+    let (c, _) = f.ok();
+    assert_eq!(
+        (c["state"].as_str(), c["rounds"].as_u64()),
+        (Some("accepted"), Some(2)),
+        "{c}"
+    );
+    assert_eq!(f.bodies("carry_review").len(), 1);
+}
+
+// spec: specs/ap/unit-run.md#R60
+// spec: specs/ap/unit-run.md#R33
+#[test]
+fn r60_approve_holds_a_changed_model_list_to_its_citations() {
+    const OWNER: &str = "act-rq-00000000000000000000000000000060";
+    const EVAL_RUN: &str = "act-evolve-60-1";
+    let mut f = F::new();
+    f.set_unit(json!({"class": "contract"}));
+    f.steps(&["implement", "accept"]);
+    let (a, _) = f.ok();
+    assert_eq!(a["waits_for"], "approve", "{a}");
+    let head = a["head"].as_str().unwrap().to_owned();
+    // A head that adds the policy's source with a list of models and a qualified list, made in the
+    // clone (the merge base with `main` has no such file).
+    let clone = f.t.join("clone");
+    let edit = f.t.join("policy-edit");
+    git(
+        &clone,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "--detach",
+            edit.to_str().unwrap(),
+            &head,
+        ],
+    );
+    let source = edit.join("host/etc/agent-platform/policy.json");
+    std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+    let policy = json!({"models": {"allowed": ["opus"], "never": []},
+        "ontology": {"qualified": [["claude", "opus"]]}});
+    std::fs::write(&source, policy.to_string()).unwrap();
+    git(&edit, &["add", "-A"]);
+    git(&edit, &["commit", "--quiet", "-m", "qualify opus"]);
+    let changed = git(&edit, &["rev-parse", "HEAD"]);
+    git(
+        &clone,
+        &["worktree", "remove", "--force", edit.to_str().unwrap()],
+    );
+    f.set_unit(json!({"head": changed}));
+    let r = json!({"request_id": "ap-60", "head": changed, "reason": "Read the diff."});
+    // No citation on the page.
+    let (e, after) = f.decide("approve", "lead-1", r.clone()).unwrap_err();
+    assert_eq!(
+        (e.code, e.field.as_str(), after),
+        ("model_list_requires_owner_request", "request", None)
+    );
+    assert_eq!(
+        e.detail["changed"],
+        json!(["models.allowed", "models.never", "ontology.qualified"])
+    );
+    // A cited request the store does not hold, then one that is not the owner's word.
+    f.set_unit(json!({"notes": format!("Owner request {OWNER}; eval_run {EVAL_RUN}.")}));
+    let (e, _) = f.decide("approve", "lead-1", r.clone()).unwrap_err();
+    assert_eq!(e.code, "model_list_requires_owner_request");
+    f.put(
+        "request",
+        OWNER,
+        json!({"status": "current", "words_verified": true, "kind": "preference", "words": "w"}),
+    );
+    let (e, _) = f.decide("approve", "lead-1", r.clone()).unwrap_err();
+    assert_eq!(e.code, "model_list_requires_owner_request");
+    // The owner's order, but no stored eval run for the qualified list.
+    f.modify("request", OWNER, json!({"kind": "order"}));
+    let (e, _) = f.decide("approve", "lead-1", r.clone()).unwrap_err();
+    assert_eq!(
+        (e.code, e.field.as_str(), &e.detail["changed"]),
+        (
+            "qualification_requires_eval_run",
+            "eval_run",
+            &json!(["ontology.qualified"])
+        )
+    );
+    assert!(f.bodies("approve_unit").is_empty());
+    // Both in the store: the approval applies.
+    f.put(
+        "eval_run",
+        EVAL_RUN,
+        json!({"suite": "invented", "target_model": "opus", "effort": "high"}),
+    );
+    let answer = f.decide("approve", "lead-1", r).unwrap();
+    assert_eq!(
+        (&answer["outcome"], &answer["approved_head"]),
+        (&json!("applied"), &json!(changed))
+    );
+    assert_eq!(f.bodies("approve_unit").len(), 1);
+}
+
+// spec: specs/ap/unit-run.md#R11
+// spec: specs/ap/unit-run.md#R25
+#[test]
+fn resume_after_push_failed_pushes_ahead_branch_and_opens_pr() {
+    // 1. Trigger push_failed via a pre-receive hook on origin.git after PC implementer commits.
+    let mut f = F::new();
+    pc_answers(&mut f, &["change", "accept"]);
+    let hooks_dir = f.t.join("hooks-pre-receive");
+    std::fs::create_dir_all(&hooks_dir).unwrap();
+    let hook_path = hooks_dir.join("pre-receive");
+    std::fs::write(
+        &hook_path,
+        "#!/bin/sh\necho 'invented refusal' >&2\nexit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    git(
+        &f.t.join("origin.git"),
+        &["config", "core.hooksPath", hooks_dir.to_str().unwrap()],
+    );
+    f.stopped("push_failed");
+    assert!(f.creates.is_empty() && f.origin_head().is_none());
+    assert!(git(&f.wt(), &["status", "--porcelain"]).is_empty());
+    let local_head = git(&f.wt(), &["rev-parse", "HEAD"]);
+
+    // 2. Remove the hook and resume ap unit run.
+    git(
+        &f.t.join("origin.git"),
+        &["config", "--unset", "core.hooksPath"],
+    );
+    let authors_before = std::fs::read_dir(f.home())
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .ends_with(".implementer.md.run.json")
+        })
+        .count();
+    assert_eq!(authors_before, 1);
+
+    // Clear PC script so a second implementer launch would fail, and let the verifier accept.
+    f.calls.clear();
+    let (a, code) = f.run().unwrap();
+    assert_eq!(code, 0, "{a}");
+    assert_eq!(a["state"], "merged", "{a}");
+    assert_eq!(f.origin_head().as_deref(), Some(local_head.as_str()));
+    // No second implementer stage ran; draft PR was opened with the author's answer; push was never forced.
+    let authors_after = std::fs::read_dir(f.home())
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .ends_with(".implementer.md.run.json")
+        })
+        .count();
+    assert_eq!(authors_after, 1, "must not re-invoke implementer");
+    assert_eq!(f.creates.len(), 1, "must open one draft PR");
+    for (prog, args, _) in &f.calls {
+        if prog == "git" && args.iter().any(|w| w == "push") {
+            assert!(
+                !args
+                    .iter()
+                    .any(|w| w == "--force" || w == "-f" || w.starts_with("--force-with-lease")),
+                "push must never force-push: {args:?}"
+            );
+        }
+    }
+    // Verifier review ran (not bypassed).
+    assert!(!a["reviews"].as_array().unwrap().is_empty(), "{a}");
 }

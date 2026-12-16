@@ -18,6 +18,7 @@ use ap::watch::drift::{
     DEFAULT_PC_ONT, DELIVER_CLONE, HOST_TREE, INSTALLED_AP, INSTALLED_ONT, INVENTORY_PATH, UNIT_DIR,
 };
 use ap::watch::runtimes::flag_on_line;
+use ap::watch::storage::STORAGE_CHECK;
 use ap::watch::{epoch, execute, family, key, utc};
 use serde_json::{Value, json};
 use std::{
@@ -2878,7 +2879,11 @@ fn r17_the_answer_and_the_exits() {
         .keys()
         .map(String::as_str)
         .collect();
-    assert_eq!(names.len(), 9);
+    assert_eq!(names.len(), 10);
+    assert_eq!(
+        v["detectors"]["storage"],
+        json!({"state": "ok", "signals": 0})
+    );
     for d in ap::watch::DETECTORS {
         let want = match d {
             "host" => json!({"state": "ok", "signals": 0, "busy": null}),
@@ -2903,7 +2908,7 @@ fn r17_the_answer_and_the_exits() {
     let (v, exit) = f.run(&[]);
     assert_eq!(exit, 1);
     assert_eq!(v["failed"][0]["key"], "watch:delivery");
-    assert_eq!(v["failed"].as_array().unwrap().len(), 9);
+    assert_eq!(v["failed"].as_array().unwrap().len(), 10);
     assert!(f.dir.join("state.json").exists());
 }
 
@@ -6236,6 +6241,69 @@ fn r39_feed_quota_reads_live_and_observed_quota_and_applies_one_batch() {
     );
 }
 
+// spec: specs/ap/watch.md#R39
+// spec: specs/ap/status.md#R57
+#[test]
+fn r39_feed_quota_notes_every_pool_drops_passed_resets_and_counts_a_pc_stage_claude_run() {
+    let mut f = F::quiet();
+    let work_root = f.dir.parent().unwrap().to_path_buf();
+    let agy_dir = work_root.join(".agy-accounts").join("a");
+    let agy_token = agy_dir.join(".gemini/antigravity-cli/antigravity-oauth-token");
+    std::fs::create_dir_all(agy_token.parent().unwrap()).unwrap();
+    std::fs::write(&agy_token, "synthetic-agy").unwrap();
+    set_policy(
+        &mut f,
+        json!({"accounts": {
+            "agy": [agy_dir.to_string_lossy()],
+            "claude/opus": ["/invented/.claude"]
+        }}),
+    );
+    f.agy_quota = json_reply(
+        true,
+        &json!({"command": {"data": {"groups": [
+            {"name": "Gemini Models", "buckets": [
+                {"window": "5h", "remaining_fraction": 0.9, "reset_time": "2026-11-19T05:00:00Z"}
+            ]},
+            {"name": "Claude and GPT models", "buckets": [
+                {"window": "5h", "remaining_fraction": 0.1, "reset_time": "2026-11-18T23:00:00Z"},
+                {"window": "weekly", "remaining_fraction": 0.4, "reset_time": "2026-11-23T00:00:00Z"}
+            ]}
+        ]}}}),
+    );
+    // The only Claude run of the last hours ran on the PC: its account is the PC stage host's label.
+    f.runs.insert(
+        "run-claude-pc".into(),
+        json!({
+            "runtime": "claude",
+            "account": "pc-stages",
+            "started_at": utc(BASE - 120),
+            "ended_at": utc(BASE - 60),
+            "limit": json!({"windows": {
+                "five_hour": {"utilization": 0.35, "resets_at": BASE - 1},
+                "seven_day": {"utilization": 0.83, "resets_at": BASE + 172_800}
+            }}).to_string()
+        }),
+    );
+    let (v, exit) = f.run(&["--feed-quota"]);
+    assert_eq!(exit, 0, "{v}");
+    assert_eq!(f.batches.borrow().len(), 1);
+    let agy = &f.credit_pools["quota-agy"];
+    assert_eq!(agy["remaining_pct"], 90);
+    assert_eq!(agy["resets_at"], "2026-11-19T05:00:00Z");
+    assert_eq!(
+        agy["notes"],
+        "a Gemini Models/5h 90 reset 2026-11-19T05:00:00Z; a Claude and GPT models/weekly 40 reset 2026-11-23T00:00:00Z"
+    );
+    let claude = &f.credit_pools["quota-claude"];
+    assert_eq!(claude["remaining_pct"], 17);
+    assert_eq!(claude["priority"], 1);
+    assert_eq!(claude["resets_at"], utc(BASE + 172_800));
+    assert_eq!(
+        claude["notes"],
+        format!("claude seven_day 17 reset {}", utc(BASE + 172_800))
+    );
+}
+
 /// A feed fixture with three accounts under the weekly bound: AGY `c` at 16.4, Codex at 2 and Claude at 15.
 fn weekly_low_fixture() -> F {
     let mut f = F::quiet();
@@ -7030,13 +7098,17 @@ fn r39_feed_quota_writes_read_time_on_missing_reset_and_marks_live_null_window_u
     assert_eq!(f.credit_pools["quota-agy"]["priority"], 99);
     assert_eq!(
         f.credit_pools["quota-agy"]["notes"],
-        "unknown: Gemini Models/weekly null; resets_at stale"
+        "unknown: Gemini Models/weekly null; resets_at stale; agy-acct Gemini Models/5h 99 reset 2026-11-19T05:00:00Z; agy-acct Gemini Models/weekly - reset 2026-11-23T00:00:00Z"
     );
     assert_eq!(f.credit_pools["quota-codex"]["remaining_pct"], -1);
     assert_eq!(f.credit_pools["quota-codex"]["priority"], 99);
     assert_eq!(
         f.credit_pools["quota-codex"]["notes"],
-        "unknown: codex/secondary null; resets_at stale"
+        format!(
+            "unknown: codex/secondary null; resets_at stale; codex-acct codex/primary 99 reset {}; codex-acct codex/secondary - reset {}",
+            utc(BASE + 10_800),
+            utc(BASE + 86_400)
+        )
     );
 }
 
@@ -7305,7 +7377,8 @@ fn everything(f: &F, v: &Value) -> String {
 fn transcripts_hit_names_path_and_line_never_the_text() {
     let order = ap::watch::PASS_ORDER;
     assert_eq!(order[..9], ap::watch::DETECTORS);
-    assert_eq!(order[9], "transcripts");
+    assert_eq!(order[9], "storage");
+    assert_eq!(order[10], "transcripts");
     let mut f = F::quiet();
     // No record in the window and none kept: the detector is idle, with no search and no entry.
     f.reset();
@@ -7737,4 +7810,276 @@ fn transcripts_reads_appended_bytes_only_and_bounds_a_pass() {
         fifth.state,
         json!({a.clone(): entry(4), c.clone(): entry(4)})
     );
+}
+
+// ---- The detector `storage` (R52).
+
+/// One line of the storage check's record, at `at`, with these Stage 3 triggers.
+fn storage_line(at: u64, triggers: &Value) -> String {
+    let status = if triggers.as_array().unwrap().is_empty() {
+        "ok"
+    } else {
+        "warn"
+    };
+    json!({"at": utc(at), "status": status, "stage3_triggers": triggers,
+        "measurement_failed": [], "thresholds": {"db_mib": 500}})
+    .to_string()
+}
+fn put_storage(f: &mut F, path: &str, lines: &[String]) {
+    f.files
+        .insert(path.into(), format!("{}\n", lines.join("\n")).into_bytes());
+}
+fn db_trigger() -> Value {
+    json!({"metric": "db_mib", "target": "work", "value": 612.5, "threshold": 500})
+}
+fn describe_trigger() -> Value {
+    json!({"metric": "describe_bytes", "target": "all_domains", "value": 240_000,
+        "threshold": 235_930})
+}
+fn sorted(v: &Value) -> Vec<String> {
+    let mut keys: Vec<String> = serde_json::from_value(v.clone()).unwrap();
+    keys.sort();
+    keys
+}
+
+// spec: specs/ap/watch.md#R52
+// spec: specs/ap/watch.md#R4
+// spec: specs/ap/watch.md#R5
+// spec: specs/ap/watch.md#R6
+#[test]
+fn a_met_stage3_trigger_opens_one_storage_finding() {
+    let mut f = F::quiet();
+    let (db, describe) = (
+        k("storage", "stage3 db_mib work"),
+        k("storage", "stage3 describe_bytes all_domains"),
+    );
+    // Only the newest line counts: the older line's `heads` trigger opens nothing.
+    f.at(5);
+    let older = storage_line(
+        f.now() - 86_400,
+        &json!([{"metric": "heads", "target": "all_domains", "value": 60_000, "threshold": 50_000}]),
+    );
+    let at = f.now() - 3_600;
+    let newest = storage_line(at, &json!([db_trigger(), describe_trigger()]));
+    put_storage(&mut f, STORAGE_CHECK, &[older.clone(), newest.clone()]);
+    let v = f.pass();
+    assert_eq!(
+        v["detectors"]["storage"],
+        json!({"state": "ok", "signals": 2})
+    );
+    let mut want = vec![db.clone(), describe.clone()];
+    want.sort();
+    assert_eq!(sorted(&v["opened"]), want, "{v}");
+    let found = f.finding(&db).clone();
+    assert_eq!(found["detector"], "watch:storage");
+    assert_eq!(found["kind"], "incident");
+    assert_eq!(found["severity"], "act");
+    assert!(
+        found["summary"]
+            .as_str()
+            .unwrap()
+            .starts_with("stage3 db_mib work: ")
+    );
+    let ev = found["evidence"].as_str().unwrap();
+    assert!(
+        ev.contains(&format!("at {}", utc(at))) && ev.contains("612.5") && ev.contains("500"),
+        "{ev}"
+    );
+    assert!(
+        f.finding(&describe)["evidence"]
+            .as_str()
+            .unwrap()
+            .contains("value 240000, threshold 235930")
+    );
+    // While it stays met it is one finding: nothing within the hour, seen again after it.
+    f.at(10);
+    let v = f.pass();
+    assert_eq!(
+        (&v["opened"], &v["seen"], &v["closed"]),
+        (&json!([]), &json!([]), &json!([])),
+        "{v}"
+    );
+    f.at(70);
+    let v = f.pass();
+    assert_eq!(sorted(&v["seen"]), want, "{v}");
+    assert_eq!(v["opened"], json!([]));
+    // A trigger no longer met closes its finding; an empty list closes the rest.
+    let only = storage_line(f.now() - 60, &json!([describe_trigger()]));
+    put_storage(&mut f, STORAGE_CHECK, &[newest.clone(), only]);
+    f.at(75);
+    let v = f.pass();
+    assert_eq!(v["closed"], json!([db.clone()]), "{v}");
+    assert!(
+        f.finding(&db)["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("not seen by ap watch storage at ")
+    );
+    let none = storage_line(f.now() - 60, &json!([]));
+    put_storage(&mut f, STORAGE_CHECK, &[newest.clone(), none]);
+    f.at(80);
+    let v = f.pass();
+    assert_eq!(v["closed"], json!([describe.clone()]), "{v}");
+    // Met again: the closed findings reopen.
+    put_storage(&mut f, STORAGE_CHECK, std::slice::from_ref(&newest));
+    f.at(85);
+    let v = f.pass();
+    assert_eq!(sorted(&v["reopened"]), want, "{v}");
+    // No record: the family is unknown, and the open finding is neither seen nor closed.
+    f.files.remove(STORAGE_CHECK);
+    f.at(200);
+    let v = f.pass();
+    assert_eq!(
+        v["detectors"]["storage"],
+        json!({"state": "ok", "signals": 0})
+    );
+    assert!(!v["closed"].as_array().unwrap().contains(&json!(db)), "{v}");
+    assert!(!v["seen"].as_array().unwrap().contains(&json!(db)), "{v}");
+    assert_eq!(f.finding(&db)["state"], "open");
+    // Storage findings come only through the four finding actions of the pass (R19).
+    for (action, key) in f.actions() {
+        if key.starts_with("watch-storage-") {
+            assert!(
+                [
+                    "open_finding",
+                    "see_finding_again",
+                    "reopen_finding",
+                    "close_finding"
+                ]
+                .contains(&action.as_str()),
+                "{action}"
+            );
+        }
+    }
+}
+
+// spec: specs/ap/watch.md#R52
+// spec: specs/ap/watch.md#R6
+#[test]
+fn a_stale_or_bad_storage_line_makes_the_detector_unreadable() {
+    let mut f = F::quiet();
+    let db = k("storage", "stage3 db_mib work");
+    let unreadable = k("storage", "unreadable");
+    f.at(5);
+    let fresh = storage_line(f.now() - 60, &json!([db_trigger()]));
+    put_storage(&mut f, STORAGE_CHECK, std::slice::from_ref(&fresh));
+    let v = f.pass();
+    assert_eq!(v["opened"], json!([db.clone()]), "{v}");
+    // A newest line older than 48 hours: unreadable, its own finding, nothing closed.
+    f.at(10);
+    let stale = storage_line(f.now() - 48 * 3_600 - 1, &json!([]));
+    put_storage(&mut f, STORAGE_CHECK, &[fresh.clone(), stale]);
+    let v = f.pass();
+    assert_eq!(
+        v["detectors"]["storage"],
+        json!({"state": "unreadable", "signals": 1})
+    );
+    assert_eq!(v["opened"], json!([unreadable.clone()]), "{v}");
+    assert_eq!(v["closed"], json!([]));
+    assert_eq!(f.finding(&db)["state"], "open");
+    assert_eq!(f.finding(&unreadable)["severity"], "act");
+    assert!(
+        f.finding(&unreadable)["evidence"]
+            .as_str()
+            .unwrap()
+            .contains("over 48 hours")
+    );
+    // A line exactly 48 hours old still reads.
+    f.at(15);
+    let edge = storage_line(f.now() - 48 * 3_600, &json!([db_trigger()]));
+    put_storage(&mut f, STORAGE_CHECK, &[edge]);
+    let v = f.pass();
+    assert_eq!(v["detectors"]["storage"]["state"], "ok", "{v}");
+    assert_eq!(v["closed"], json!([unreadable.clone()]), "{v}");
+    // A newest line that is not JSON, one without `stage3_triggers`, a trigger without a metric
+    // and a record that cannot be read are each unreadable.
+    let bad = [
+        "not json".to_owned(),
+        json!({"at": utc(f.now())}).to_string(),
+        storage_line(f.now(), &json!([{"value": 1}])),
+        json!({"at": "yesterday", "stage3_triggers": []}).to_string(),
+    ];
+    for (i, line) in bad.iter().enumerate() {
+        put_storage(&mut f, STORAGE_CHECK, &[fresh.clone(), line.clone()]);
+        f.at(20 + 5 * u64::try_from(i).unwrap());
+        let v = f.pass();
+        assert_eq!(v["detectors"]["storage"]["state"], "unreadable", "{line}");
+    }
+    f.unreadable.insert(STORAGE_CHECK.into());
+    f.at(60);
+    let v = f.pass();
+    assert_eq!(v["detectors"]["storage"]["state"], "unreadable", "{v}");
+}
+
+// spec: specs/ap/watch.md#R52
+#[test]
+fn the_storage_record_is_the_one_the_policys_measure_member_names() {
+    let mut f = F::quiet();
+    let custom = "/invented/storage-check.jsonl";
+    f.policy = Some(PathBuf::from("/invented/policy.json"));
+    f.files.insert(
+        "/invented/policy.json".into(),
+        json!({"measure": {"storage_check": custom}})
+            .to_string()
+            .into_bytes(),
+    );
+    f.at(5);
+    // The default record says nothing is met; the named one holds the trigger.
+    let quiet = storage_line(f.now() - 60, &json!([]));
+    put_storage(&mut f, STORAGE_CHECK, std::slice::from_ref(&quiet));
+    let met = storage_line(f.now() - 60, &json!([db_trigger()]));
+    put_storage(&mut f, custom, &[met]);
+    f.reset();
+    let v = f.pass();
+    let db = k("storage", "stage3 db_mib work");
+    assert!(v["opened"].as_array().unwrap().contains(&json!(db)), "{v}");
+    let reads = f.reads.borrow().clone();
+    assert!(reads.iter().any(|p| p == custom));
+    assert!(!reads.iter().any(|p| p == STORAGE_CHECK));
+    // A member that is no absolute path leaves the default.
+    f.files.insert(
+        "/invented/policy.json".into(),
+        json!({"measure": {"storage_check": "storage-check.jsonl"}})
+            .to_string()
+            .into_bytes(),
+    );
+    f.at(10);
+    f.reset();
+    let v = f.pass();
+    assert!(v["closed"].as_array().unwrap().contains(&json!(db)), "{v}");
+    assert!(f.reads.borrow().iter().any(|p| p == STORAGE_CHECK));
+}
+
+// spec: specs/ap/watch.md#R11
+#[test]
+fn r11_ap_pg_dump_and_ap_store_archive_are_read_once_installed() {
+    for name in ["ap-pg-dump", "ap-store-archive"] {
+        let mut f = F::quiet();
+        f.files
+            .insert("/proc/uptime".into(), b"260000.00 190000.00\n".to_vec());
+        f.show(
+            &format!("{name}.timer"),
+            &[("LoadState", "loaded"), ("ActiveState", "active")],
+        );
+        let v = f.pass();
+        assert_eq!(
+            v["opened"],
+            json!([k("services", &format!("timer {name}"))])
+        );
+        // A daily timer: three intervals are 259,200 seconds.
+        f.trigger_age.insert(format!("{name}.timer"), 259_100);
+        f.at(5);
+        let v = f.pass();
+        assert_eq!(
+            v["closed"],
+            json!([k("services", &format!("timer {name}"))])
+        );
+        f.trigger_age.insert(format!("{name}.timer"), 259_201);
+        f.at(10);
+        let v = f.pass();
+        assert_eq!(
+            v["reopened"],
+            json!([k("services", &format!("timer {name}"))])
+        );
+    }
 }

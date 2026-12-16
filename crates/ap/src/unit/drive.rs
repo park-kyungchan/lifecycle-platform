@@ -9,6 +9,7 @@ use super::page_review::{self, key_ok, stage_unit, unit_ended};
 use super::render::{self, Role};
 use super::scan;
 use crate::host::{Answer, Failure, Host, System, args, digest, error, fail, new_session_id};
+use crate::policy;
 use crate::review::{self, DIFF_OPTIONS, GIT_SAFE};
 use crate::status::quota::{self, Avoid, SelectedRoute, select_judged_route};
 use crate::store::work::{self, Action, Id, ObjectType, actions, objects, properties, values};
@@ -902,6 +903,7 @@ pub fn execute(
         other => Err(fail("unit_not_runnable", "unit", json!(other))),
     };
     begun.map_err(|f| refusal(f, 2, false))?;
+    run.clear_last_refusal();
     let driven = run.leftovers(s).and_then(|()| match ended {
         true => Ok(Outcome {
             cleanup: Some(run.cleanup(s)),
@@ -1069,6 +1071,7 @@ struct Run {
     session: String,
     prefix: String,
     u: Value,
+    rev: String,
     repo: String,
     branch: String,
     clone: String,
@@ -1089,6 +1092,8 @@ struct Run {
     merge_check_minutes: u64,
     /// `units.check_rerun` of the policy is 1 (R56, R57).
     check_rerun: bool,
+    /// The generated and shared documentation files the policy declares for the repository (R26, R37).
+    resolvable: crate::policy::Resolvable,
     base: String,
     applied: bool,
     /// True when this call resumed a unit stopped with `check_not_started`.
@@ -1414,6 +1419,14 @@ impl Tier {
         Ok((req, live.same_family))
     }
 }
+/// One word of a shell command line, single-quoted.
+fn shell_quote(word: &str) -> String {
+    format!("'{}'", word.replace('\'', "'\\''"))
+}
+/// The pathspec that names exactly `path`, from the root (R26).
+fn literal(path: &str) -> String {
+    format!(":(top,literal){path}")
+}
 /// The policy file as one JSON object, or null.
 fn policy_of(s: &impl System) -> Value {
     let file = s
@@ -1463,6 +1476,7 @@ pub(crate) struct Checked {
     approval: Option<Approval>,
     merge_check_minutes: u64,
     check_rerun: bool,
+    resolvable: crate::policy::Resolvable,
 }
 /// The checks `ap unit run` makes on the unit `u` of the key `key` before any action (R2 to R4): the
 /// key, the repository, the branch, the policy's entries and the tiers. The dispatch pass
@@ -1490,11 +1504,13 @@ pub(crate) fn checked(s: &mut impl System, key: &str, u: &Value) -> Result<Check
     let github = github(&policy)?;
     let approval = approval(&policy)?;
     let merge_check_minutes = crate::policy::merge(&policy)?.check_minutes;
+    let resolvable = crate::policy::resolvable_of(&policy, repo)?;
     let implementer = tier(u, "implementer", "implementer", &policy)?;
     quota::config(&policy)?;
     let verifier = tier(u, "verifier", "reviewer", &policy)?;
     Ok(Checked {
         check_rerun,
+        resolvable,
         github,
         approval,
         merge_check_minutes,
@@ -1550,7 +1566,9 @@ fn prepare(s: &mut impl System, store: Option<&str>, key: &str) -> Result<(Run, 
         approval: c.approval,
         merge_check_minutes: c.merge_check_minutes,
         check_rerun: c.check_rerun,
+        resolvable: c.resolvable,
         u,
+        rev: String::new(),
         base: String::new(),
         applied: false,
         resumed_not_started: false,
@@ -1631,11 +1649,43 @@ impl Run {
     }
     fn reread(&mut self, s: &mut impl System) -> Result<(), Failure> {
         let u = at(
-            store::get_of::<objects::Unit>(s, self.store(), &self.key),
+            store::head_of::<objects::Unit>(s, self.store(), &self.key),
             "unit",
         )?;
-        self.u = u.ok_or_else(|| error("store_answer_unreadable", "unit"))?;
+        let (rev, u) = u.ok_or_else(|| error("store_answer_unreadable", "unit"))?;
+        self.u = u;
+        self.rev = rev;
         Ok(())
+    }
+    /// Write `<units_dir>/<key>/last_refusal.json` (mode 0600, atomic rename) on a refused run.
+    fn write_last_refusal(&self, code: &str, wall: std::time::SystemTime) {
+        let new = self.home.join("last_refusal.json.new");
+        let target = self.home.join("last_refusal.json");
+        let _ = std::fs::remove_file(&new);
+        let body = json!({
+            "code": code,
+            "revision": self.rev,
+            "at": crate::run::stamp(wall),
+        });
+        let Ok(bytes) = serde_json::to_vec(&body) else {
+            return;
+        };
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true).mode(0o600);
+        options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+        if options
+            .open(&new)
+            .and_then(|mut f| f.write_all(&bytes))
+            .is_ok()
+        {
+            let _ = std::fs::rename(&new, &target);
+        } else {
+            let _ = std::fs::remove_file(&new);
+        }
+    }
+    /// Remove `<units_dir>/<key>/last_refusal.json` when a run starts or ends merged/accepted/stopped.
+    fn clear_last_refusal(&self) {
+        let _ = std::fs::remove_file(self.home.join("last_refusal.json"));
     }
     /// `start_unit` from `ready`, `resume_unit` from `stopped` (R6).
     fn begin(&mut self, s: &mut impl System) -> Result<(), Failure> {
@@ -2805,6 +2855,57 @@ impl Run {
             false => unreadable("form"),
         }
     }
+    /// Resume after `push_failed` (R11/R12): when there is no open pull request and the worktree is
+    /// clean, on the unit branch, and ahead of base with an existing completed author stage, push
+    /// `HEAD:refs/heads/<branch>` (never forced) and open the draft pull request with the last
+    /// completed author's answer file as body, before calling `implement()`.
+    fn publish_ahead(&mut self, s: &mut impl System, author: &Author) -> Step {
+        let head = self.git(s, &self.wt, &["rev-parse", "HEAD"])?;
+        let to = format!("HEAD:refs/heads/{}", self.branch);
+        let mut push = vec!["--no-replace-objects", "-C", self.wt.as_str()];
+        push.extend(GIT_SAFE);
+        push.extend(["push", "--quiet", "origin", to.as_str()]);
+        let pushed = s.call("git", &args(&push), &Value::Null, 120_000);
+        if !pushed.is_ok_and(|r| r.success) {
+            return stop("push_failed", json!({"head": head}));
+        }
+        let answer_path = author
+            .path
+            .strip_suffix(".run.json")
+            .unwrap_or(&author.path);
+        let answer = std::fs::read(answer_path).unwrap_or_default();
+        let text = scrubbed(&String::from_utf8_lossy(&answer));
+        let n = self.next();
+        let file = self.prompt(&format!("{n}.{}.body.md", author.role), &cut(&text, BODY))?;
+        let create = [
+            "pr",
+            "create",
+            "--repo",
+            &self.repo,
+            "--base",
+            "main",
+            "--head",
+            &self.branch,
+            "--draft",
+            "--title",
+            &self.title(),
+            "--body-file",
+            &file,
+        ];
+        match s.call("gh", &args(&create), &Value::Null, 60_000) {
+            Ok(r) if r.success => {}
+            Ok(r) => {
+                let reply = crate::unit::redact(&r.bytes);
+                return said(
+                    "pull_request_failed",
+                    json!({"head": head, "reply": reply}),
+                    reply,
+                );
+            }
+            Err(_) => return stop("pull_request_failed", json!({"head": head})),
+        }
+        self.wait(s)
+    }
     /// No pull request: the implementer, fresh or resumed (R11), stopped `page_cannot_hold` by the first
     /// line of its answer (R58).
     fn implement(&mut self, s: &mut impl System, t: &Tree) -> Step {
@@ -2937,6 +3038,19 @@ impl Run {
         let set: Vec<String> = set.filter_map(|p| p.as_str().map(str::to_owned)).collect();
         let by_policy = (self.approval.as_ref())
             .map(|a| review::outside(&a.guarded, &paths).len() != paths.len());
+        // R60: a head that changes a guarded model list of the policy's source is guarded; a failed
+        // read counts as a change.
+        let by_policy = match by_policy {
+            Some(false) if paths.contains(&policy::POLICY_SOURCE) => {
+                let (b, h) = (policy_at(s, wt, base), policy_at(s, wt, head));
+                let changed = match (b, h) {
+                    (Ok(b), Ok(h)) => !policy::changes(&b, &h).is_empty(),
+                    _ => true,
+                };
+                Some(changed)
+            }
+            other => other,
+        };
         let outside = review::outside(&set, &paths);
         if !outside.is_empty() {
             let shown: Vec<&&str> = outside.iter().take(10).collect();
@@ -3753,7 +3867,10 @@ impl Run {
         let Ok(diff) = review::git(s, &wt, &words) else {
             return Ok(None);
         };
-        let theirs: Vec<&str> = diff.split_terminator('\0').collect();
+        // The declared generated and shared files the other side changed are left out of (c) (R37).
+        let (resolved, theirs): (Vec<&str>, Vec<&str>) = diff
+            .split_terminator('\0')
+            .partition(|p| self.resolvable.declares(p));
         let set = self.u["write_set"].as_array().into_iter().flatten();
         let set: Vec<String> = set.filter_map(|p| p.as_str().map(str::to_owned)).collect();
         if review::outside(&set, &theirs).len() != theirs.len() {
@@ -3791,8 +3908,21 @@ impl Run {
         for path in &theirs {
             text.push_str(&format!("- {path}\n"));
         }
+        let conflict = if resolved.is_empty() {
+            "Every update merged without a conflict."
+        } else {
+            text.push_str("\nResolved generated and shared files:\n");
+            for path in &resolved {
+                text.push_str(&format!("- {path}\n"));
+            }
+            "Every update merged without a conflict outside the declared generated and shared files."
+        };
+        let outside = match self.resolvable.paths().is_empty() {
+            true => "",
+            false => " outside the declared generated and shared files",
+        };
         text.push_str(&format!(
-            "\nNone of these paths meets the unit's write set.\nEvery update merged without a conflict.\nThe unit's patch is unchanged: git diff {before} {judged} and git diff {base} {head} are byte for byte the same.\nR16 on {head}: passed (the write set, the protected paths, the acceptance checks, the worktree clean).\nR17 on {head}: passed (the required check, no unresolved review thread).\n"
+            "\nNone of these paths meets the unit's write set.\n{conflict}\nThe unit's patch is unchanged{outside}: git diff {before} {judged} and git diff {base} {head} are byte for byte the same.\nR16 on {head}: passed (the write set, the protected paths, the acceptance checks, the worktree clean).\nR17 on {head}: passed (the required check, no unresolved review thread).\n"
         ));
         Ok(Some((review, from, text)))
     }
@@ -3842,7 +3972,18 @@ impl Run {
             from,
             to,
         ];
-        let out = s.call("git", &args(&words), &Value::Null, 120_000).ok()?;
+        let mut words = args(&words);
+        // The declared generated and shared files are left out of the comparison (R37 (b)).
+        let declared = self.resolvable.paths();
+        if !declared.is_empty() {
+            words.push("--".into());
+            words.extend(
+                declared
+                    .iter()
+                    .map(|p| format!(":(top,exclude,literal){p}")),
+            );
+        }
+        let out = s.call("git", &words, &Value::Null, 120_000).ok()?;
         out.success.then_some(out.stdout)
     }
     /// One second passes when the store's clock reads `floor` or earlier: the store writes and compares
@@ -3914,7 +4055,19 @@ impl Run {
             }
             let t = self.tree(s)?;
             let Some((number, head)) = pr else {
-                self.implement(s, &t)?;
+                if t.clean
+                    && t.on_branch
+                    && t.ahead != "0"
+                    && let Some(author) = self
+                        .authors()
+                        .into_iter()
+                        .rev()
+                        .find(|a| a.rec["state"] == "ok")
+                {
+                    self.publish_ahead(s, &author)?;
+                } else {
+                    self.implement(s, &t)?;
+                }
                 continue;
             };
             let pending = self.own_merge(s, &t, &head);
@@ -4091,16 +4244,208 @@ impl Run {
         if merged.is_ok_and(|r| r.success) {
             return self.git(s, &self.wt, &["rev-parse", "HEAD"]);
         }
-        let paths = [
+        let unmerged = self.unmerged(s);
+        let r = &self.resolvable;
+        let declared = !unmerged.is_empty() && unmerged.iter().all(|p| r.declares(p));
+        if !declared {
+            let paths = [
+                "diff",
+                "--ignore-submodules=all",
+                "--name-only",
+                "--diff-filter=U",
+            ];
+            let paths = review::git(s, &self.wt, &paths).unwrap_or_default();
+            self.git(s, &self.wt, &["merge", "--abort"])?;
+            let paths: Vec<&str> = paths.lines().take(10).collect();
+            return stop("merge_conflict", json!({"base": self.base, "paths": paths}));
+        }
+        // Every conflicting path is declared: resolved, added and committed as the run's merge (R26).
+        let resolved = match self.resolve(s, t, &unmerged, &message) {
+            Ok(()) => return self.git(s, &self.wt, &["rev-parse", "HEAD"]),
+            Err(r) => r,
+        };
+        self.git(s, &self.wt, &["merge", "--abort"])?;
+        let (path, cause) = resolved;
+        let paths: Vec<&str> = unmerged.iter().take(10).map(String::as_str).collect();
+        let detail = json!({"base": self.base, "paths": paths,
+            "resolved": {"path": path, "cause": cause}});
+        stop("merge_conflict", detail)
+    }
+    /// The paths the merge in progress left unmerged, each once, in Git's order.
+    fn unmerged(&self, s: &mut impl System) -> Vec<String> {
+        let words = [
             "diff",
             "--ignore-submodules=all",
+            "--no-relative",
             "--name-only",
+            "-z",
             "--diff-filter=U",
         ];
-        let paths = review::git(s, &self.wt, &paths).unwrap_or_default();
-        self.git(s, &self.wt, &["merge", "--abort"])?;
-        let paths: Vec<&str> = paths.lines().take(10).collect();
-        stop("merge_conflict", json!({"base": self.base, "paths": paths}))
+        let out = review::git(s, &self.wt, &words).unwrap_or_default();
+        let mut paths: Vec<String> = vec![];
+        for p in out.split_terminator('\0') {
+            if !paths.iter().any(|q| q == p) {
+                paths.push(p.to_owned());
+            }
+        }
+        paths
+    }
+    /// The conflict of the merge in progress on declared paths only, resolved (R26): each shared
+    /// document by `git merge-file --union` of its three stages, then each generated file written again
+    /// by its `regenerate` in the worktree's root (as an acceptance check runs: within 300 seconds,
+    /// without a network), each added; then the merge committed with R26's message and author. The
+    /// path and the cause of the first failure, the merge left in progress for the caller's abort.
+    fn resolve(
+        &self,
+        s: &mut impl System,
+        t: &Tree,
+        unmerged: &[String],
+        message: &str,
+    ) -> Result<(), (String, &'static str)> {
+        let r = &self.resolvable;
+        for path in unmerged.iter().filter(|p| r.is_shared(p)) {
+            self.union(s, path).map_err(|c| (path.clone(), c))?;
+        }
+        let generated = r.generated.iter().filter(|(p, _)| unmerged.contains(p));
+        for (i, (path, argv)) in generated.enumerate() {
+            let quoted: Vec<String> = argv.iter().map(|w| shell_quote(w)).collect();
+            let command = format!("exec {}", quoted.join(" "));
+            let name = format!("{}-{}-{i}.regenerate.out", self.prefix, self.done.updates);
+            let output = self.home.join(name).to_string_lossy().into_owned();
+            let commits = (t.head.as_str(), self.base.as_str());
+            let status = object::run_check(s, &self.wt, commits, &output, &command);
+            let cause = match status {
+                Ok(Some(0)) => None,
+                Ok(Some(124 | 137)) => Some("regenerate_timeout"),
+                Ok(Some(_)) => Some("regenerate_failed"),
+                Ok(None) | Err(_) => Some("regenerate_not_runnable"),
+            };
+            if let Some(cause) = cause {
+                return Err((path.clone(), cause));
+            }
+            let file = std::path::Path::new(&self.wt).join(path);
+            let is_file = std::fs::symlink_metadata(&file).is_ok_and(|m| m.file_type().is_file());
+            let added = is_file && self.git_ok(s, &self.wt, &["add", "--", &literal(path)]);
+            if !added {
+                return Err((path.clone(), "absent"));
+            }
+        }
+        if let Some(left) = self.unmerged(s).into_iter().next() {
+            return Err((left, "unmerged"));
+        }
+        let mut words = MERGER.to_vec();
+        words.extend(["git", "--no-replace-objects", "-C", &self.wt]);
+        words.extend(GIT_SAFE);
+        words.extend(["commit", "--no-verify", "--quiet", "-m", message]);
+        let committed = s.call("env", &args(&words), &Value::Null, 120_000);
+        if !committed.is_ok_and(|r| r.success) {
+            return Err((unmerged[0].clone(), "commit_failed"));
+        }
+        Ok(())
+    }
+    /// One shared document of the merge in progress resolved by Git's union merge of its three stages
+    /// (an absent base read as empty), written to the index and the worktree; the cause otherwise.
+    fn union(&self, s: &mut impl System, path: &str) -> Result<(), &'static str> {
+        let spec = literal(path);
+        let listed = review::git(s, &self.wt, &["ls-files", "-u", "-z", "--", &spec]);
+        let listed = listed.map_err(|_| "unmerged")?;
+        // Each entry: `<mode> <object> <stage>\t<path>`.
+        let mut stages: [Option<(String, String)>; 3] = [None, None, None];
+        for entry in listed.split_terminator('\0') {
+            let Some((head, named)) = entry.split_once('\t') else {
+                return Err("unmerged");
+            };
+            let [mode, object, stage] = head.split(' ').collect::<Vec<_>>()[..] else {
+                return Err("unmerged");
+            };
+            let at = match stage {
+                "1" => 0,
+                "2" => 1,
+                "3" => 2,
+                _ => return Err("unmerged"),
+            };
+            if named == path {
+                stages[at] = Some((mode.to_owned(), object.to_owned()));
+            }
+        }
+        let regular = |m: &(String, String)| m.0 == "100644" || m.0 == "100755";
+        let [base, Some(ours), Some(theirs)] = stages else {
+            return Err("absent");
+        };
+        if !regular(&ours) || !regular(&theirs) || base.as_ref().is_some_and(|b| !regular(b)) {
+            return Err("absent");
+        }
+        // The three stages as files of the unit's directory, outside the worktree, merged by
+        // `git merge-file -p --union` (every Git release has it); the files removed after.
+        let file = |part: &str| {
+            let name = format!("{}-{}.union.{part}", self.prefix, self.done.updates);
+            self.home.join(name)
+        };
+        let files = [file("base"), file("ours"), file("theirs"), file("merged")];
+        let merged = self.union_files(s, [base.map(|b| b.1), Some(ours.1), Some(theirs.1)], &files);
+        for f in &files {
+            let _ = std::fs::remove_file(f);
+        }
+        let merged = merged?;
+        let info = format!("{},{merged},{path}", ours.0);
+        let words = ["update-index", "--cacheinfo", &info];
+        if !self.git_ok(s, &self.wt, &words) {
+            return Err("union_failed");
+        }
+        if !self.git_ok(s, &self.wt, &["checkout-index", "-f", "--", path]) {
+            return Err("union_failed");
+        }
+        Ok(())
+    }
+    /// The union of the blobs `stages` (base, ours, theirs; an absent base read as empty) through the
+    /// files `files` (base, ours, theirs, merged), written to the object store: its object id.
+    fn union_files(
+        &self,
+        s: &mut impl System,
+        stages: [Option<String>; 3],
+        files: &[PathBuf; 4],
+    ) -> Result<String, &'static str> {
+        for (object, file) in stages.iter().zip(files) {
+            let bytes = match object {
+                Some(object) => {
+                    let mut words = args(&["--no-replace-objects", "-C", &self.wt]);
+                    words.extend(args(&GIT_SAFE));
+                    words.extend(args(&["cat-file", "blob", object]));
+                    let out = s.call("git", &words, &Value::Null, 30_000);
+                    let out = out.ok().filter(|r| r.success).ok_or("union_failed")?;
+                    out.stdout
+                }
+                None => vec![],
+            };
+            std::fs::write(file, bytes).map_err(|_| "union_failed")?;
+        }
+        let path = |i: usize| files[i].to_string_lossy().into_owned();
+        let (base, ours, theirs, merged) = (path(0), path(1), path(2), path(3));
+        let mut words = args(&["--no-replace-objects", "-C", &self.wt]);
+        words.extend(args(&GIT_SAFE));
+        words.extend(args(&[
+            "merge-file",
+            "-p",
+            "--union",
+            &ours,
+            &base,
+            &theirs,
+        ]));
+        let out = s.call("git", &words, &Value::Null, 30_000);
+        // A union merge writes no conflict marker: an exit of 1 to 127 (a count of conflicts in
+        // some releases) still gives the merged text; an exit of 128 or more, or none, is a failure.
+        let out = out
+            .ok()
+            .filter(|r| r.success || r.exit.is_some_and(|e| (1..128).contains(&e)));
+        let out = out.ok_or("union_failed")?;
+        std::fs::write(&merged, out.stdout).map_err(|_| "union_failed")?;
+        let words = ["hash-object", "-w", "--no-filters", "--", &merged];
+        let object = review::git(s, &self.wt, &words).map_err(|_| "union_failed")?;
+        let object = object.trim_end();
+        match hex40(object) {
+            true => Ok(object.to_owned()),
+            false => Err("union_failed"),
+        }
     }
 
     /// An accepted unit: the pull request read, then the merge through the train, the reopen on a
@@ -4648,15 +4993,20 @@ impl Run {
             a["cleanup"] = c.clone();
         }
         if let Some((cause, detail)) = stopped {
+            self.clear_last_refusal();
             (a["stop_cause"], a["stop_detail"]) = (json!(cause), json!(detail));
             return Ok((a, 3));
         }
         if let Some(code) = &out.refused {
+            self.write_last_refusal(code, s.wall());
             a["refused"] = json!(code);
             if let Some(reply) = &out.detail {
                 a["detail"] = json!(reply);
             }
             return Ok((a, 3));
+        }
+        if matches!(u["state"].as_str(), Some("merged" | "accepted" | "stopped")) {
+            self.clear_last_refusal();
         }
         if u["state"] == "accepted" {
             let approve = u["class"] == "contract" || u["class"] == "effect";
@@ -4666,6 +5016,80 @@ impl Run {
     }
 }
 
+/// The policy's source at `commit` in the repository `dir` (R60): an absent file, or one that is not
+/// one JSON object, reads as holding no member.
+fn policy_at(s: &mut impl System, dir: &str, commit: &str) -> Result<Value, Failure> {
+    let path = policy::POLICY_SOURCE;
+    let listed = review::git(s, dir, &["ls-tree", commit, "--", path])?;
+    if listed.trim().is_empty() {
+        return Ok(json!({}));
+    }
+    let text = review::git(s, dir, &["show", &format!("{commit}:{path}")])?;
+    let v = serde_json::from_str::<Value>(&text).ok();
+    Ok(v.filter(Value::is_object).unwrap_or_else(|| json!({})))
+}
+/// The members of a unit's page whose text may cite an owner request or an eval run (R60).
+const PAGE_TEXT: [&str; 8] = [
+    "objective",
+    "interface",
+    "invariants",
+    "not_built",
+    "notes",
+    "use",
+    "report",
+    "verifier_questions",
+];
+/// R60: when the diff from the merge base of `refs/remotes/origin/main` and `head` to `head` changes
+/// a guarded model list of the policy's source, the unit's page cites a current, verified owner
+/// request in the store (and a stored eval run for a qualification list), else the guard's refusal:
+/// `model_list_requires_owner_request` or `qualification_requires_eval_run`, and `policy_diff_unread`
+/// for a failed read of the clone.
+fn model_lists_cited(
+    s: &mut impl System,
+    store: Option<&str>,
+    u: &Value,
+    head: &str,
+) -> Result<(), Failure> {
+    let Some(repository) = u["repository"].as_str() else {
+        return Ok(());
+    };
+    let Ok(clone) = clone_of(s, repository) else {
+        return Ok(());
+    };
+    let unread = |_| error("policy_diff_unread", "head");
+    let main = "refs/remotes/origin/main";
+    let base = review::git(s, &clone, &["merge-base", main, head]).map_err(unread)?;
+    let base = base.trim().to_owned();
+    let path = policy::POLICY_SOURCE;
+    let words = [
+        "diff",
+        "--no-renames",
+        "--name-only",
+        "-z",
+        &base,
+        head,
+        "--",
+        path,
+    ];
+    let names = review::git(s, &clone, &words).map_err(unread)?;
+    if !names.split('\0').any(|n| n == path) {
+        return Ok(());
+    }
+    let before = policy_at(s, &clone, &base).map_err(unread)?;
+    let after = policy_at(s, &clone, head).map_err(unread)?;
+    let mut text = String::new();
+    for member in PAGE_TEXT {
+        if let Some(v) = u[member].as_str() {
+            text.push_str(v);
+            text.push('\n');
+        }
+    }
+    if let Some(origin) = u["origin"]["native_key"].as_str() {
+        text.push_str(origin);
+    }
+    let cited = policy::citations(&text);
+    policy::guard(s, store, &before, &after, &cited, true).map(drop)
+}
 /// The arguments after `approve` or `reject`: none, or `--store <absolute path>` (R33).
 fn store_argument(argv: &[OsString]) -> Result<Option<String>, Failure> {
     let words: Option<Vec<&str>> = argv.iter().map(|a| a.to_str()).collect();
@@ -4808,6 +5232,10 @@ fn decide_as(
             Some(full) if hex40(full) && full.starts_with(head) => full.to_owned(),
             _ => format!("{head:0<40}"),
         };
+        // R60: the guard of the policy's model lists, on the head the unit holds.
+        if u["state"] == "accepted" && u["head"].as_str() == Some(head.as_str()) {
+            model_lists_cited(s, store, &u, &head)?;
+        }
         let action = actions::ApproveUnit {
             head: values::CommitOrDigest(head),
             reason: reason.to_owned(),

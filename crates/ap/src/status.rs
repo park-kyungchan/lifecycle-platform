@@ -56,7 +56,8 @@ pub enum Call {
     /// `--brief` without an intent, with `--directory <path>` or without: the block of each open intent of
     /// that directory, or of the working directory.
     Open(Option<String>),
-    /// `--sql-brief`: deterministic pre-turn context packet from `sql_work_brief`, `sql_route_model`, and `sql_write_set_overlap`.
+    /// `--sql-brief`: deterministic pre-turn context packet from `sql_work_brief`, `sql_route_model`,
+    /// `sql_write_set_overlap` and `sql_next_units`.
     SqlBrief,
 }
 pub struct Args {
@@ -1144,7 +1145,43 @@ fn first_overlaps(raw: Value) -> Value {
     Value::Array(out)
 }
 
-/// Deterministic fast pre-turn context packet (R58): three SQL function calls, zero writes.
+/// The rows of `sql_write_set_overlap` whose shared pattern is not a shared documentation file the
+/// host's policy declares (`repositories.<name>.shared_docs`, `specs/ap/policy.md` R24): the rows name
+/// no repository, so a path any repository declares is left out (R58). A policy that cannot be read
+/// leaves every row.
+fn without_shared_docs(s: &impl System, rows: Value) -> Value {
+    let policy = crate::work::policy(s).ok().flatten().unwrap_or_default();
+    let all = policy.get("repositories").and_then(Value::as_object);
+    let mut shared: Vec<String> = vec![];
+    for (name, entry) in all.into_iter().flatten() {
+        if let Ok(r) = crate::policy::resolvable(name, entry) {
+            shared.extend(r.shared_docs);
+        }
+    }
+    match rows {
+        Value::Array(rows) if !shared.is_empty() => Value::Array(
+            rows.into_iter()
+                .filter(|r| {
+                    !r["pattern"]
+                        .as_str()
+                        .is_some_and(|p| shared.iter().any(|d| d == p))
+                })
+                .collect(),
+        ),
+        rows => rows,
+    }
+}
+
+/// The queue of ready units of `sql_next_units` (schema version 43), or null when the store's
+/// schema has no such function yet (`unknown_function`); any other refusal passes on (R58).
+fn next_units(s: &mut impl System, store: Option<&str>) -> Result<Value, Failure> {
+    match store::function_with_default_role(s, store, "sql_next_units", &json!({}), "watch") {
+        Err(f) if store::code(&f) == "unknown_function" => Ok(Value::Null),
+        answer => answer,
+    }
+}
+
+/// Deterministic fast pre-turn context packet (R58): four SQL function calls, zero writes.
 fn sql_brief(s: &mut impl System, store: Option<&str>) -> Result<Value, Failure> {
     let intents =
         store::function_with_default_role(s, store, "sql_work_brief", &json!({}), "watch")?;
@@ -1157,6 +1194,7 @@ fn sql_brief(s: &mut impl System, store: Option<&str>) -> Result<Value, Failure>
     )?;
     let overlaps =
         store::function_with_default_role(s, store, "sql_write_set_overlap", &json!({}), "watch")?;
+    let next_units = next_units(s, store)?;
     let first_intent = intents.as_array().and_then(|rows| rows.first());
     let active_holds = first_intent
         .and_then(|row| row["active_holds"].as_u64())
@@ -1169,7 +1207,7 @@ fn sql_brief(s: &mut impl System, store: Option<&str>) -> Result<Value, Failure>
         .and_then(|rows| rows.first())
         .cloned()
         .unwrap_or(Value::Null);
-    let write_set_overlaps = first_overlaps(overlaps);
+    let write_set_overlaps = first_overlaps(without_shared_docs(s, overlaps));
     Ok(json!({
         "intents": intents,
         "active_holds": active_holds,
@@ -1177,6 +1215,7 @@ fn sql_brief(s: &mut impl System, store: Option<&str>) -> Result<Value, Failure>
         "top_pool": top_pool,
         "routes": routes,
         "write_set_overlaps": write_set_overlaps,
+        "next_units": next_units,
     }))
 }
 
@@ -2040,6 +2079,29 @@ fn sql_brief_text(v: &Value) -> String {
             state("other_state"),
             one(text(&overlap["pattern"])),
         ));
+    }
+    match v["next_units"].as_array() {
+        None => out.push_str("next unreadable\n"),
+        Some(rows) => {
+            for row in rows {
+                let wait = match row["decision"].as_str() {
+                    Some("wait") => format!(
+                        " {} on {}",
+                        one(text(&row["constraint"])),
+                        one(text(&row["blocker"]))
+                    ),
+                    _ => String::new(),
+                };
+                out.push_str(&format!(
+                    "next {} {} [{}] {}{wait} ready {}\n",
+                    cell(&row["queue_pos"]),
+                    one(text(&row["unit"])),
+                    one(text(&row["intent"])),
+                    one(text(&row["decision"])),
+                    one(text(&row["ready_at"])),
+                ));
+            }
+        }
     }
     out
 }

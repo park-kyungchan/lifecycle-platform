@@ -942,6 +942,162 @@ fn r5_an_implementer_effort_outside_the_list_is_refused() {
     assert_eq!(routing::wait_text(&e), "effort not allowed");
 }
 
+/// The map of R15: the three Claude tiers with agy gemini-4-neon-medium and gemini-4-neon-high among them, and the
+/// floors of a Claude-authored unit.
+fn claude_floors() -> Value {
+    let mut r = map();
+    r["order"] = json!([
+        ["claude", HAIKU],
+        ["claude", SONNET],
+        ["agy", "gemini-4-neon-medium"],
+        ["claude", OPUS],
+        ["agy", "gemini-4-neon-high"]
+    ]);
+    r["claude_verifiers"] = json!({"guarded": ["agy", "gemini-4-neon-high", "high"],
+        "large": ["agy", "gemini-4-neon-high", "high"],
+        "small": ["agy", "gemini-4-neon-medium", "medium"]});
+    r
+}
+
+// spec: specs/ap/routing.md#R1
+// spec: specs/ap/routing.md#R3
+// spec: specs/ap/routing.md#R5
+// spec: specs/ap/routing.md#R8
+// spec: specs/ap/routing.md#R15
+#[test]
+fn r15_a_claude_authored_units_verifier_meets_the_floor_of_its_size_or_guarding() {
+    let neon =
+        |model: &str, effort: &str| json!({"runtime": "agy", "model": model, "effort": effort});
+    let medium = || neon("gemini-4-neon-medium", "medium");
+    let high = || neon("gemini-4-neon-high", "high");
+    let mut f = Fake::new();
+    f.policy(claude_floors());
+    // A small, unguarded Claude-authored unit: the row's claude verifier is under the floor, which names its pair.
+    let e = op(&mut f, &["add"], unit("u-small", "rust", HAIKU, SONNET)).unwrap_err();
+    assert_eq!(
+        refusal(&e),
+        (
+            "tier_below_map".into(),
+            "verifier".into(),
+            json!({"lowest": ["agy", "gemini-4-neon-medium"]})
+        )
+    );
+    assert!(!f.objects.contains_key(&("unit".into(), "u-small".into())));
+    // On agy gemini-4-neon-medium at effort medium it passes: the floor replaces the row's verifier tier.
+    let mut ok = unit("u-small", "rust", HAIKU, SONNET);
+    ok["verifier"] = medium();
+    ok["implementer"]["effort"] = json!("medium");
+    assert_eq!(op(&mut f, &["add"], ok).unwrap()["state"], "draft");
+    // The effort of either tier under the floor's: effort_below_floor, the implementer's first.
+    let mut low = unit("u-low", "rust", HAIKU, SONNET);
+    low["verifier"] = neon("gemini-4-neon-medium", "low");
+    let e = op(&mut f, &["add"], low.clone()).unwrap_err();
+    assert_eq!(
+        refusal(&e),
+        (
+            "effort_below_floor".into(),
+            "verifier".into(),
+            json!({"lowest": "medium"})
+        )
+    );
+    low["implementer"]["effort"] = json!("low");
+    let e = op(&mut f, &["add"], low).unwrap_err();
+    assert_eq!(
+        refusal(&e),
+        (
+            "effort_below_floor".into(),
+            "implementer".into(),
+            json!({"lowest": "medium"})
+        )
+    );
+    // A large one: agy gemini-4-neon-high at effort high.
+    let mut large = unit("u-large", "rust", SONNET, SONNET);
+    large["estimate_lines"] = json!(400);
+    large["verifier"] = medium();
+    let e = op(&mut f, &["add"], large.clone()).unwrap_err();
+    assert_eq!(
+        refusal(&e),
+        (
+            "tier_below_map".into(),
+            "verifier".into(),
+            json!({"lowest": ["agy", "gemini-4-neon-high"]})
+        )
+    );
+    large["verifier"] = neon("gemini-4-neon-high", "medium");
+    let e = op(&mut f, &["add"], large.clone()).unwrap_err();
+    assert_eq!(
+        refusal(&e),
+        (
+            "effort_below_floor".into(),
+            "verifier".into(),
+            json!({"lowest": "high"})
+        )
+    );
+    large["verifier"] = high();
+    op(&mut f, &["add"], large).unwrap();
+
+    // judge, as the dispatch pass runs it, over the floors with the policy's guarded patterns.
+    let mut policy = json!({"routing": claude_floors(),
+        "units": {"approval": {"contract": "verifier", "guarded": ["src/door.rs"], "sample": 5}}});
+    let r = routing::routing(&policy).unwrap().unwrap();
+    let live = std::collections::BTreeSet::new();
+    let small = |write_set: Value, kind: &str, verifier: Value| json!({"kind": kind, "write_set": write_set, "implementer": tier(OPUS), "verifier": verifier});
+    let judged = |u: &Value| {
+        routing::judge(&r, &live, u)
+            .err()
+            .map(|e| (e.code, e.detail))
+    };
+    let below_high = Some((
+        "tier_below_map",
+        json!({"lowest": ["agy", "gemini-4-neon-high"]}),
+    ));
+    // Small and unguarded: medium passes.
+    assert_eq!(
+        judged(&small(json!(["src/list/**"]), "rust", medium())),
+        None
+    );
+    // Guarded by a pattern of `units.approval.guarded`, by the engine, the schema or the deployment, by the kind
+    // schema: the floor of a guarded unit, however small.
+    for (set, kind) in [
+        (json!(["src/door.rs"]), "rust"),
+        (json!(["src/**"]), "rust"),
+        (json!(["engine/src/lib.rs"]), "rust"),
+        (json!(["ontology/**"]), "rust"),
+        (json!(["deploy/ap.service"]), "config"),
+        (json!(["src/list/**"]), "schema"),
+    ] {
+        let u = small(set.clone(), kind, medium());
+        assert_eq!(judged(&u), below_high.clone(), "{set} {kind}");
+        let u = small(set.clone(), kind, high());
+        assert_eq!(judged(&u), None, "{set} {kind}");
+    }
+    let e = routing::judge(
+        &r,
+        &live,
+        &small(
+            json!(["engine/**"]),
+            "rust",
+            neon("gemini-4-neon-high", "low"),
+        ),
+    )
+    .unwrap_err();
+    assert_eq!(routing::wait_text(&e), "effort below floor");
+    // An implementer on another runtime meets the row alone: no floor, no effort tested.
+    let agy = json!({"kind": "rust", "write_set": ["engine/**"],
+        "implementer": {"runtime": "agy", "model": "gemini-4-neon-medium", "effort": "low"},
+        "verifier": tier(SONNET)});
+    assert_eq!(judged(&agy), None);
+    // Without the member, a Claude-authored unit meets the row as before.
+    policy["routing"]
+        .as_object_mut()
+        .unwrap()
+        .remove("claude_verifiers");
+    let r = routing::routing(&policy).unwrap().unwrap();
+    assert!(r.claude_verifiers.is_none());
+    let u = small(json!(["engine/**"]), "rust", tier(SONNET));
+    assert!(routing::judge(&r, &live, &u).is_ok());
+}
+
 // ---- The pass `ap measure routing` ----
 
 /// The merged units of the window: `(key, kind, implementer model, stopped, repaired)`.

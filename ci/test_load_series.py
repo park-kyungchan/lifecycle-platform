@@ -46,12 +46,14 @@ class Base(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="test-load-series-"))
         self.out = self.tmp / "measure" / "load.jsonl"
+        self.slice_cgroup = self.tmp / "absent-agents.slice"
 
     def tearDown(self) -> None:
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def run_main(self, now: dt.datetime = NOW, host=lambda: (0.73, 2)) -> int:
-        return MOD.main(["--output", str(self.out)], now=now, host=host)
+    def run_main(self, now: dt.datetime = NOW, host=lambda: (0.73, 2), slice_cgroup: Path | None = None) -> int:
+        cg = self.slice_cgroup if slice_cgroup is None else slice_cgroup
+        return MOD.main(["--output", str(self.out), "--slice-cgroup", str(cg)], now=now, host=host)
 
     def lines(self) -> list[dict]:
         return [json.loads(x) for x in self.out.read_text(encoding="utf-8").splitlines()]
@@ -59,16 +61,65 @@ class Base(unittest.TestCase):
 
 # spec: specs/ap/measure.md#R28
 class TestAppend(Base):
-    def test_appends_one_line_of_three_members_and_creates_the_file_owner_only(self) -> None:
+    def test_appends_one_line_of_four_members_and_creates_the_file_owner_only(self) -> None:
         self.assertEqual(self.run_main(), 0)
-        self.assertEqual(self.lines(), [{"at": "2026-12-14T12:00:00Z", "load1": 0.73, "cpus": 2}])
+        self.assertEqual(self.lines(), [{"at": "2026-12-14T12:00:00Z", "load1": 0.73, "cpus": 2, "agents_slice": None}])
         self.assertEqual(stat.S_IMODE(self.out.stat().st_mode), 0o600)
         self.assertEqual(self.run_main(NOW + dt.timedelta(minutes=1), host=lambda: (1.9, 2)), 0)
         self.assertEqual(
             self.lines(),
             [
-                {"at": "2026-12-14T12:00:00Z", "load1": 0.73, "cpus": 2},
-                {"at": "2026-12-14T12:01:00Z", "load1": 1.9, "cpus": 2},
+                {"at": "2026-12-14T12:00:00Z", "load1": 0.73, "cpus": 2, "agents_slice": None},
+                {"at": "2026-12-14T12:01:00Z", "load1": 1.9, "cpus": 2, "agents_slice": None},
+            ],
+        )
+
+    def test_reads_agents_slice_memory_when_cgroup_dir_exists(self) -> None:
+        cg = self.tmp / "agents.slice"
+        cg.mkdir()
+        (cg / "memory.current").write_text("4294967296\n", encoding="utf-8")
+        (cg / "memory.stat").write_text("anon 3000000000\nfile 1200000000\nkernel 94967296\n", encoding="utf-8")
+        (cg / "memory.events").write_text("low 0\nhigh 7\nmax 0\noom 0\n", encoding="utf-8")
+        self.assertEqual(self.run_main(slice_cgroup=cg), 0)
+        self.assertEqual(
+            self.lines(),
+            [
+                {
+                    "at": "2026-12-14T12:00:00Z",
+                    "load1": 0.73,
+                    "cpus": 2,
+                    "agents_slice": {
+                        "current_bytes": 4294967296,
+                        "anon_bytes": 3000000000,
+                        "file_bytes": 1200000000,
+                        "high_events": 7,
+                        "kernel_bytes": 94967296,
+                    },
+                }
+            ],
+        )
+
+    def test_reads_agents_slice_memory_without_kernel_key(self) -> None:
+        cg = self.tmp / "agents-no-kernel.slice"
+        cg.mkdir()
+        (cg / "memory.current").write_text("4294967296\n", encoding="utf-8")
+        (cg / "memory.stat").write_text("anon 3000000000\nfile 1200000000\n", encoding="utf-8")
+        (cg / "memory.events").write_text("low 0\nhigh 7\nmax 0\noom 0\n", encoding="utf-8")
+        self.assertEqual(self.run_main(slice_cgroup=cg), 0)
+        self.assertEqual(
+            self.lines(),
+            [
+                {
+                    "at": "2026-12-14T12:00:00Z",
+                    "load1": 0.73,
+                    "cpus": 2,
+                    "agents_slice": {
+                        "current_bytes": 4294967296,
+                        "anon_bytes": 3000000000,
+                        "file_bytes": 1200000000,
+                        "high_events": 7,
+                    },
+                }
             ],
         )
 
@@ -109,14 +160,35 @@ class TestCommandLine(Base):
         )
 
     def test_appends_and_exits_0_with_nothing_on_stdout(self) -> None:
-        proc = self.cli("--output", str(self.out))
+        proc = self.cli("--output", str(self.out), "--slice-cgroup", str(self.slice_cgroup))
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(proc.stdout, "")
         (row,) = self.lines()
-        self.assertEqual(set(row), {"at", "load1", "cpus"})
+        self.assertEqual(set(row), {"at", "load1", "cpus", "agents_slice"})
         self.assertRegex(row["at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
         self.assertIsInstance(row["load1"], (int, float))
         self.assertIsInstance(row["cpus"], int)
+        self.assertIsNone(row["agents_slice"])
+
+    def test_existing_malformed_slice_cgroup_is_one_line_on_stderr_and_exit_1(self) -> None:
+        cases = [
+            ("missing_files", {}),
+            ("missing_stat_key", {"memory.current": "100\n", "memory.stat": "anon 50\n", "memory.events": "high 0\n"}),
+            ("missing_event_key", {"memory.current": "100\n", "memory.stat": "anon 50\nfile 50\n", "memory.events": "low 0\n"}),
+            ("bad_int", {"memory.current": "not-an-int\n", "memory.stat": "anon 50\nfile 50\n", "memory.events": "high 0\n"}),
+            ("bad_kernel_int", {"memory.current": "100\n", "memory.stat": "anon 50\nfile 50\nkernel bad\n", "memory.events": "high 0\n"}),
+        ]
+        for name, files in cases:
+            cg = self.tmp / f"bad-{name}"
+            cg.mkdir()
+            for fname, body in files.items():
+                (cg / fname).write_text(body, encoding="utf-8")
+            proc = self.cli("--output", str(self.out), "--slice-cgroup", str(cg))
+            self.assertEqual(proc.returncode, 1, name)
+            self.assertEqual(proc.stdout, "", name)
+            self.assertEqual(len(proc.stderr.splitlines()), 1, (name, proc.stderr))
+            self.assertTrue(proc.stderr.startswith("error: "), (name, proc.stderr))
+        self.assertFalse(self.out.exists())
 
     def test_an_unwritable_path_is_one_line_on_stderr_and_exit_1(self) -> None:
         blocker = self.tmp / "file"
@@ -165,7 +237,7 @@ class TestRetention(Base):
         cutoff = at(NOW - dt.timedelta(days=30))
         self.assertTrue(all(r["at"] >= cutoff for r in kept))
         self.assertEqual(kept[0]["at"], cutoff)
-        self.assertEqual(kept[-1], {"at": at(NOW), "load1": 0.73, "cpus": 2})
+        self.assertEqual(kept[-1], {"at": at(NOW), "load1": 0.73, "cpus": 2, "agents_slice": None})
         self.assertEqual(sorted(p.name for p in self.out.parent.iterdir()), ["load.jsonl"])
 
     def test_at_most_one_rewrite_a_day_over_minutely_runs(self) -> None:
