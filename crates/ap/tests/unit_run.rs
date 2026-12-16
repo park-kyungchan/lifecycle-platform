@@ -199,6 +199,8 @@ struct F {
     split_dirs: Vec<String>,
     /// The words after `--` of each `ap check` of the rerun and the base check, in order.
     split_commands: Vec<Vec<String>>,
+    /// A file (path in the base copy) the base copy holds when an `ap check` runs there.
+    copy_file: Option<&'static str>,
     /// The answer of the read of the base's check runs (R57); `None`: the read fails.
     base_ci: Option<Value>,
     /// Optional workflow run URL for the required check (defaults to `https://example.invalid/1`).
@@ -356,6 +358,7 @@ impl F {
             split_checks: vec![],
             split_dirs: vec![],
             split_commands: vec![],
+            copy_file: None,
             base_ci: None,
             check_run_url: None,
             check_jobs: None,
@@ -1903,6 +1906,11 @@ impl System for F {
                 assert_eq!(&args[5..7], ["ap", "check"], "{args:?}");
                 let dir = args[7].clone();
                 let head = git(Path::new(&dir), &["rev-parse", "HEAD"]);
+                if let Some(file) = self.copy_file.filter(|_| dir.contains("_base")) {
+                    let path = Path::new(&dir).join(file);
+                    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    std::fs::write(path, "").unwrap();
+                }
                 self.split_dirs.push(dir);
                 self.split_commands
                     .push(match args.get(8).map(String::as_str) {
@@ -10860,6 +10868,33 @@ fn r57_green_base_reruns_only_the_named_tests() {
             .iter()
             .flatten()
             .any(|w| w.contains("unrelated"))
+    );
+}
+
+// spec: specs/ap/unit-run.md#R57
+#[test]
+fn r57_green_base_reruns_a_unittest_of_a_directory_with_its_package() {
+    // `unittest discover -s ci` names a test without its directory: the module is `ci/test_page.py`
+    // of the base copy, so the rerun names `ci.test_page...` and its output names it so.
+    let id = "test_page.Page.test_page";
+    let head = format!("FAIL: test_page ({id})\n");
+    let again = format!("FAIL: test_page (ci.{id})\n");
+    let first: &'static str = Box::leak(head.clone().into_boxed_str());
+    let mut f = F::failing(first, &[(1, &head, ""), (1, &head, ""), (1, &again, "")]);
+    f.copy_file = Some("ci/test_page.py");
+    f.base_ci = Some(base_runs("completed", Some("success")));
+    f.steps(&["implement", "accept"]);
+    let (a, status) = f.ok();
+    assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
+    assert_eq!(
+        a["known_base_failures"],
+        json!([format!("test_page ({id})")]),
+        "{a}"
+    );
+    let words = |w: &[&str]| w.iter().map(|w| (*w).to_owned()).collect::<Vec<String>>();
+    assert_eq!(
+        f.split_commands.last().unwrap(),
+        &words(&["python3", "-m", "unittest", "ci.test_page.Page.test_page"])
     );
 }
 

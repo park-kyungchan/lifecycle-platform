@@ -428,6 +428,47 @@ fn rerun_command(line: &str, binary: &Option<Vec<String>>) -> Option<Vec<String>
     c.push(id);
     Some(c)
 }
+/// A unittest command as `rerun_command` made it, with its id led by the package (`ci.`) when its
+/// module is no module of the copy's root but the file `<module>.py` of a directory of the copy
+/// (`unittest discover -s <dir>` puts that directory on the path, so the name in its output has no
+/// prefix, and `python3 -m unittest` at the root cannot import it); the prefix, with its dot, is
+/// returned too (empty when none). Any other command is returned as it is.
+fn package_qualified(command: &[String], copy: &str) -> (Vec<String>, String) {
+    let same = (command.to_vec(), String::new());
+    let [python, m, unittest, id] = command else {
+        return same;
+    };
+    if python != "python3" || m != "-m" || unittest != "unittest" {
+        return same;
+    }
+    let module = id.split('.').next().unwrap_or(id);
+    let root = std::path::Path::new(copy);
+    if root.join(format!("{module}.py")).is_file() || root.join(module).is_dir() {
+        return same;
+    }
+    let mut dirs: Vec<String> = std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().join(format!("{module}.py")).is_file())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|d| !d.starts_with('.') && !d.contains('.') && !d.contains('-'))
+        .collect();
+    dirs.sort();
+    match dirs.first() {
+        Some(d) => {
+            let prefix = format!("{d}.");
+            let qualified = vec![
+                python.clone(),
+                m.clone(),
+                unittest.clone(),
+                format!("{prefix}{id}"),
+            ];
+            (qualified, prefix)
+        }
+        None => same,
+    }
+}
 /// The selector of the test binary a Cargo `Running` line names: `--test <name>` of
 /// `tests/<name>.rs`, `--lib` of a library's unit tests, `--bin <name>` of a binary's.
 fn cargo_binary(line: &str) -> Option<Vec<String>> {
@@ -3528,11 +3569,15 @@ impl Run {
             let Some(command) = &on_base[name] else {
                 return diff(at);
             };
-            let end = self.split_command(s, "base-rerun", copy, command);
+            let (command, package) = package_qualified(command, copy);
+            let end = self.split_command(s, "base-rerun", copy, &command);
             if end.platform {
                 return stop("check_failed", end.detail(at, json!({"scope": "platform"})));
             }
-            if end.passed || !test_names(&end.output).contains(name) {
+            // A unittest run as `<package>.<id>` names its test with that prefix.
+            let as_run = name.replacen('(', &format!("({package}"), 1);
+            let seen = test_names(&end.output);
+            if end.passed || !(seen.contains(name) || seen.contains(&as_run)) {
                 return diff(at);
             }
         }
