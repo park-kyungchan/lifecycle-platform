@@ -1203,7 +1203,7 @@ fn wave_plan_refuses_a_compiled_plan_that_is_not_strict() {
     }
     // A plan not of the stored digest.
     let mut f = F::new();
-    let path = f.compiled("plan.json", &json!({"units": [compiled_block("u1", &[])]}));
+    f.compiled("plan.json", &json!({"units": [compiled_block("u1", &[])]}));
     let other = f.write_plan("other.json", &json!({"units": [compiled_block("u2", &[])]}));
     let err = plan(&mut f, &plan_args("w8b", &other)).unwrap_err();
     assert_eq!(

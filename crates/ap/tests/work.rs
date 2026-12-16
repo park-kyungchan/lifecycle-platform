@@ -3881,7 +3881,7 @@ fn r30_a_plan_file_missing_or_of_another_digest_stalls_once_and_readies_nothing(
             .unwrap()
             .to_owned();
         let id = format!("wave_stalled:w1:{cause}:{}", &digest[..16]);
-        assert_eq!(inbox(&orch), [id.clone()]);
+        assert_eq!(inbox(&orch), std::slice::from_ref(&id));
         // The next pass stalls again, and the event stays one.
         w.reset();
         let v = w.ok();
