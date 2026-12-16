@@ -1726,8 +1726,8 @@ fn second_domain_writes_and_reads() {
     assert_eq!(history.params[0].as_deref(), Some("host"));
     assert_eq!(history.params[1].as_deref(), Some("n1"));
     let written = mock.find("INSERT INTO \"work\".heads");
-    let scope: Scope = serde_json::from_str(written.params[5].as_deref().unwrap()).unwrap();
-    assert_eq!(scope, work_scope());
+    let written_scope: Scope = serde_json::from_str(written.params[5].as_deref().unwrap()).unwrap();
+    assert_eq!(written_scope, work_scope());
     let log = mock.find("INSERT INTO \"work\".action_log");
     assert_eq!(log.params[2].as_deref(), Some("work"));
     assert_eq!(
