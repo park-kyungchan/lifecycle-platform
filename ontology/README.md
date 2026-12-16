@@ -3187,6 +3187,55 @@ keeps `lead` with `role_from` `log`, an active hold stays without a role, a seco
 its role by the same rule form. The last line of standard output of the rehearsal is `v45 ont-sql rehearsal: ok`.
 
 
+## Version 46: unused types removed
+Version 45 remains pinned at
+`40d01900b8fe8d99cbf736c381660cb1f816df25:ontology/work.schema.json`,
+sha256 `0fb31cc8770097328d84b4c993a989103fb2fd883fd822ab5929c0deb6b1c8b3`.
+Version 46 only removes. Why: three object types were declared with an action to write each and one
+function to read one, and no caller of `ap` or of the content ever applied the action or called the function; the
+store holds no head of them. A type nothing writes still costs every reader of the schema, every grant and every
+check that walks it. Every value type, object type, link type, action type, view, source and function not named
+below reads as on version 45 in canonical JSON; `sql_stop_disposition` (which reads units, reviews and runs, not
+`disposition`) is unchanged; `version` is `46`.
+
+1. **Object types** `session_event`, `release_plan` and `disposition`.
+2. **Link types** `session_event_session` (`session_event` to `agent_session`) and `disposition_subject`
+   (`disposition` to `subject`).
+3. **Action types** `record_session_event`, `record_release_plan` and `record_disposition`.
+4. **Function** `sql_release_plans`.
+5. **Value types** `session_event_kind`, `release_action`, `release_plan_status`, `disposition_verdict` and
+   `spoke_mode`, which only the removed members used. The name `spoke_mode` in `crates/ap` names a mode of the code,
+   not this value type, and stays.
+6. **Grants**: every grant loses the removed names from `read`, `derive`, `actions` and `functions`: `grants[0]`
+   its reads, derives and `sql_release_plans`, `lead` its reads, the three actions and the function; `dispatch` `record_session_event`; `deliver` `record_release_plan` and
+   `sql_release_plans`; `watch` `record_disposition`; `measure` and `train` their reads (`specs/ap/roles.md` R2).
+   No grant gains a name.
+
+### What the store does not check
+- That no caller outside this repository names a removed member: such a call is now refused (`unknown_function` for
+  `sql_release_plans`, engine `specs/ont/fn.md` R5; an unknown action or object type for the others).
+- `agent_session` and `automation_rule` stay; nothing here judges whether they are used.
+
+### The migration and the rehearsal
+`ont schema plan` from version 45 is breaking (a removal is, engine `specs/ont/schema-plan.md` R4): it names the 14
+removed members and `/grants`; every removal touches 0 heads (R5) and declares no migration, so `uncovered` is empty
+(R6). The install takes the accepted plan (`--accepted-by`, R8 and R13); `ap deliver` delivers it as an accepted
+breaking plan (`specs/ap/deliver.md` R44). `ontology/migrate` knows version 46 (`HIGHEST = 46`, `46: empty_step`):
+there is no row to carry; `45 46` prints `{"carried": 0, "already": 0, "without_role": 0}` and `46 47` exits 2
+(`unknown_pair`).
+`ontology/rehearsal.sh` installs `work@46`; its sections 3, 4 and 6 no longer apply or call the removed members (the
+`not_granted` refusal of section 4 is now that of `record_eval_run` as `watch`). The schema of version 45 is this
+file with the removed members put back in their places and names (the rehearsal holds them); the rehearsal holds its
+bytes to the sha256 pinned above, and sections 20 and 21 read the schemas of versions 44 and 45 from it. Its section
+22, in the scratch store of section 21 at version 45: `ont schema plan` of version 46 is breaking with `uncovered`
+empty and names exactly the removed members, each at 0 heads, and `/grants`; the install without `--accepted-by` is
+refused `plan_not_accepted` and with it answers `breaking` and the plan's sha256; `ontology/migrate` 45 46 carries
+nothing; `ont describe` of each removed member answers no entry of its kind and that of
+`sql_stop_disposition` its one entry; `ont fn sql_release_plans` is
+refused `unknown_function`; `sql_stop_disposition` still answers. The last line of standard output of the rehearsal is
+`v46 ont-sql rehearsal: ok`.
+
+
 ## Domain corpus
 `ontology/corpus.schema.json` declares the separate `corpus` domain (version 1, in the `work` schema's namespace) for
 public corpus custody and operational decisions (`publication` indexed from `palantir/index/items.jsonl` and

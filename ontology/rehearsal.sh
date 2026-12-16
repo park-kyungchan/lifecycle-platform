@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fast ont-sql v45 schema rehearsal for ontology/work.schema.json.
+# Fast ont-sql v46 schema rehearsal for ontology/work.schema.json.
 # Usage: bash ontology/rehearsal.sh /path/to/ont
 set -euo pipefail
 [[ $# == 1 ]] || { echo 'usage: rehearsal.sh /path/to/ont' >&2; exit 2; }
@@ -75,7 +75,7 @@ def created(res, kind):
     return next(e["id"] for e in res["edits"] if e["id"]["object_type"] == kind and e["change"] == "initial")
 
 
-# 1. Seed roles.json from deploy/roles.json and install work@45 into the fresh ont-sql store.
+# 1. Seed roles.json from deploy/roles.json and install work@46 into the fresh ont-sql store.
 all_roles = sorted(json.loads(ROLES_SRC.read_text(encoding="utf-8"))["principals"]["uid:0"])
 principals = {"uid:0": all_roles}
 if os.geteuid() != 0:
@@ -84,12 +84,12 @@ if os.geteuid() != 0:
 (STORE / "roles.json").chmod(0o644)
 
 schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
-assert schema["version"] == 45, schema["version"]
+assert schema["version"] == 46, schema["version"]
 inst = ok(["schema", "install", str(SCHEMA)])
-assert inst["result"]["domain"] == "work" and inst["result"]["version"] == 45 and (STORE / "work.sqlite").is_file(), inst
+assert inst["result"]["domain"] == "work" and inst["result"]["version"] == 46 and (STORE / "work.sqlite").is_file(), inst
 
 desc = ok(["describe"])
-assert desc["schema"]["work"]["version"] == 45
+assert desc["schema"]["work"]["version"] == 46
 assert len(desc["result"]["object_types"]) == len(schema["object_types"])
 assert len(desc["result"]["action_types"]) == len(schema["action_types"])
 
@@ -136,30 +136,26 @@ apply("close_run", "run-close", {"run": run_id, "state": "ok", "input_tokens": 1
 host_id = oid("host", "pc")
 apply("declare_host", "host-pc", {"host": host_id, "node": "pc-tailnet", "machine": "linux-x86_64"})
 
-# 3. All 8 new work@30 actions.
+# 3. The work@30 actions that version 46 keeps (it removed record_session_event, record_disposition and
+# record_release_plan, which nothing applied).
 sess_id = oid("agent_session", "sess-v30")
 apply("start_agent_session", "sess-1", {"agent_session": sess_id, "unit": unit_id, "intent": intent_id, "risk_tier": "high",
                                         "runtime": "claude", "model": "fixture-model", "effort": "high", "account": "acct-a"}, role="dispatch")
 apply("transition_agent_session", "sess-2", {"agent_session": sess_id, "state": "waiting_signal", "signal_kind": "review_ready", "ledger_seq": 2}, role="dispatch")
-apply("record_session_event", "sess-ev-1", {"session": sess_id, "seq": 2, "kind": "signal_wait", "idempotency_key": "idem-sess-v30-2",
-                                            "step_name": "wait-review", "outcome": "suspended", "payload_digest": "a" * 64}, role="dispatch")
 apply("upsert_automation_rule", "rule-1", {"automation_rule": oid("automation_rule", "rule-v30"), "event_kind": "review_ready",
                                            "condition": "state == waiting_signal", "effect_action": "resume_session", "enabled": True, "cooldown_seconds": 60}, role="dispatch")
-apply("record_disposition", "disp-1", {"subject": unit_id, "verdict": "allow", "reason": "Rehearsal gate passed.", "by": "rehearsal"}, role="watch")
 apply("record_check_run", "chk-1", {"unit": unit_id, "host": host_id, "command": "./check", "exit_code": 0,
                                     "duration_seconds": 8, "lock_wait_seconds": 1, "started_at": "2026-11-29T00:00:00Z",
                                     "ended_at": "2026-11-29T00:00:08Z"}, role="dispatch")
-apply("record_release_plan", "rel-1", {"product": "ap", "channel": "stable", "spoke": "vps", "spoke_mode": "connected",
-                                       "to_commit": "b" * 40, "action": "upgrade", "status": "planned", "recalled": False}, role="deliver")
-apply("record_eval_run", "eval-1", {"suite": "intake", "target_model": "fixture-model", "effort": "high",
-                                    "passed": 10, "failed": 0, "stopped": 0, "score_bps": 10000, "cost_usd_micros": 150000}, role="measure")
+eval_p = {"suite": "intake", "target_model": "fixture-model", "effort": "high",
+          "passed": 10, "failed": 0, "stopped": 0, "score_bps": 10000, "cost_usd_micros": 150000}
+apply("record_eval_run", "eval-1", eval_p, role="measure")
 
 # 4. Role grant & missing-object refusals.
 if os.geteuid() == 0:
     refused(["action", "apply", "--client", "rehearsal"], "not_granted", now=tick(),
-            body={"action_type": "record_release_plan", "request_id": "rel-denied", "agent": "rehearsal", "session": "rehearsal-watch", "role": "watch",
-                  "parameters": {"product": "ap", "channel": "stable", "spoke": "vps", "spoke_mode": "connected",
-                                 "to_commit": "b" * 40, "action": "upgrade", "status": "planned", "recalled": False}})
+            body={"action_type": "record_eval_run", "request_id": "eval-denied", "agent": "rehearsal", "session": "rehearsal-watch", "role": "watch",
+                  "parameters": eval_p})
     refused(["action", "apply", "--client", "rehearsal"], "role_not_admitted", now=tick(),
             body={"action_type": "record_request", "request_id": "req-unlisted", "agent": "rehearsal", "session": "rehearsal-x", "role": "nobody", "parameters": req_p})
 else:
@@ -177,7 +173,7 @@ v_units = ok(["render"], body={"view": "units_live", "args": {}})
 v_units = v_units.get("result", v_units)
 assert v_units["rows"] == 1 and "u-v30" in v_units["markdown"], v_units
 
-# 6. All 5 work@30 SQL functions.
+# 6. The work@30 SQL functions that version 46 keeps (it removed sql_release_plans).
 fn_cost = fn("sql_cost_by_role", {}, "measure")
 assert fn_cost == [{"role": "implementer", "runs": 1, "usd": "2.500000", "messages": 0}], fn_cost
 
@@ -194,9 +190,6 @@ assert fn_host_held["active_holds"] == 1 and fn_host_held["admitted"] is False, 
 fn_sess = fn("sql_open_sessions", {"risk_tier": "high"}, "watch")
 assert fn_sess == [{"id": "sess-v30", "state": "waiting_signal", "risk_tier": "high", "runtime": "claude",
                     "model": "fixture-model", "effort": "high", "account": "acct-a", "signal_kind": "review_ready", "ledger_seq": 2}], fn_sess
-
-fn_rel = fn("sql_release_plans", {"product": "ap", "limit": 10}, "deliver")
-assert len(fn_rel) == 1 and fn_rel[0]["product"] == "ap" and fn_rel[0]["action"] == "upgrade" and fn_rel[0]["recalled"] is False, fn_rel
 
 # 7. work@31 additions: credit_pool, upsert_credit_pool, view credit_pools, and 3 SQL decision functions.
 pool_5h = oid("credit_pool", "agy-ultra-5h")
@@ -908,6 +901,53 @@ apply("lift_hold", "n-lift-unit", {"hold": hold_unit, "reason": "Answered.", "ow
 after = next_units("watch")
 assert (after["n-f"]["decision"], after["n-k"]["constraint"], after["n-k"]["blocker"]) == ("start_now", "write_set_wait", "n-f"), after
 
+# The schema of version 45: this file with the members version 46 removed put back where they were and their names
+# back in the grants, held to the bytes ontology/README.md pins for version 45. Sections 20 to 22 read the schemas of
+# versions 43 to 45 from it.
+REMOVED_46 = [  # (member, the member it follows, name, its JSON on version 45), in the order of version 45
+    ('value_types', 'session_risk_tier', 'session_event_kind', json.loads(r'''{"base":"string","enum":["step_run","signal_wait","signal_recv","checkpoint","error"]}''')),
+    ('value_types', 'session_event_kind', 'disposition_verdict', json.loads(r'''{"base":"string","enum":["allow","defer","block","escalate","dismiss"]}''')),
+    ('value_types', 'disposition_verdict', 'spoke_mode', json.loads(r'''{"base":"string","enum":["connected","intermittent","detached"]}''')),
+    ('value_types', 'spoke_mode', 'release_action', json.loads(r'''{"base":"string","enum":["install","upgrade","rollback","no_op"]}''')),
+    ('value_types', 'release_action', 'release_plan_status', json.loads(r'''{"base":"string","enum":["planned","blocked","deferred"]}''')),
+    ('object_types', 'agent_session', 'session_event', json.loads(r'''{"description":"One append-only durable execution ledger entry for an agent_session (step_run, signal_wait, signal_recv, checkpoint, error).","owner":"ontology","primary_key":{"from":"$action_id"},"title":"step_name","properties":{"session":{"type":{"ref":"agent_session"},"required":true,"description":"Session owning this ledger event."},"seq":{"type":"integer","required":true,"description":"Monotonic ledger sequence number."},"kind":{"type":{"value_type":"session_event_kind"},"required":true,"description":"Durable event kind."},"idempotency_key":{"type":"string","required":true,"max_bytes":200,"description":"Key guaranteeing exactly-once replay deduplication."},"step_name":{"type":"string","required":true,"max_bytes":128,"description":"Logical step or signal name."},"outcome":{"type":"string","required":true,"max_bytes":128,"description":"Short outcome code."},"payload_digest":{"type":{"value_type":"sha256_hex"},"required":true,"description":"SHA-256 digest of canonical event payload JSON."},"at":{"type":{"value_type":"utc_time"},"required":true,"description":"UTC timestamp when recorded."}}}''')),
+    ('object_types', 'automation_rule', 'disposition', json.loads(r'''{"description":"Recorded triage or gate disposition on a subject (intent, unit, finding, host or agent_session).","owner":"ontology","primary_key":{"from":"$action_id"},"title":"verdict","properties":{"subject":{"type":{"ref":"subject"},"required":true,"description":"Subject the disposition applies to."},"verdict":{"type":{"value_type":"disposition_verdict"},"required":true,"description":"Disposition decision."},"reason":{"type":"string","required":true,"max_bytes":600,"description":"Concise rationale for the disposition."},"by":{"type":"string","required":true,"max_bytes":120,"description":"Actor or service recording the disposition."},"at":{"type":{"value_type":"utc_time"},"required":true,"description":"UTC timestamp when recorded."}}}''')),
+    ('object_types', 'check_run', 'release_plan', json.loads(r'''{"description":"Apollo-grade release plan evaluation record with spoke mode, blocking constraints and recall outcome.","owner":"ontology","primary_key":{"from":"$action_id"},"title":"product","properties":{"product":{"type":"string","required":true,"max_bytes":128,"description":"Target product name (e.g. lifecycle-platform, academy-platform, lifecycle-corpus)."},"channel":{"type":"string","required":true,"max_bytes":64,"description":"Apollo release channel (release, canary, dev)."},"spoke":{"type":"string","required":true,"max_bytes":128,"description":"Target deployment spoke (e.g. vps, pc)."},"spoke_mode":{"type":{"value_type":"spoke_mode"},"required":true,"description":"Connectivity posture of the target spoke."},"from_commit":{"type":{"value_type":"commit_or_digest"},"required":false,"description":"Previously installed commit, if any."},"to_commit":{"type":{"value_type":"commit_or_digest"},"required":true,"description":"Target commit to install, upgrade or roll back to."},"action":{"type":{"value_type":"release_action"},"required":true,"description":"Computed plan action."},"status":{"type":{"value_type":"release_plan_status"},"required":true,"description":"Plan resolution status (planned, blocked, deferred)."},"blocking_constraints":{"type":{"array":"string"},"required":false,"description":"Constraint codes blocking execution, when blocked."},"recalled":{"type":"boolean","required":true,"description":"True when post-install health gate triggered AutoRecall."},"at":{"type":{"value_type":"utc_time"},"required":true,"description":"UTC timestamp when evaluated."}}}''')),
+    ('link_types', 'agent_session_intent', 'session_event_session', json.loads(r'''{"from":"session_event","via":"session","to":"agent_session","cardinality":"many_to_one","names":{"forward":"session_event_session","reverse":"agent_session_events"}}''')),
+    ('link_types', 'session_event_session', 'disposition_subject', json.loads(r'''{"from":"disposition","via":"subject","to":"subject","cardinality":"many_to_one","names":{"forward":"disposition_subject","reverse":"subject_dispositions"}}''')),
+    ('action_types', 'transition_agent_session', 'record_session_event', json.loads(r'''{"description":"Append one durable ledger event for an existing agent_session.","parameters":{"session":{"type":{"ref":"agent_session"},"required":true},"seq":{"type":"integer","required":true},"kind":{"type":{"value_type":"session_event_kind"},"required":true},"idempotency_key":{"type":{"value_type":"nonempty_text"},"required":true,"max_bytes":200},"step_name":{"type":{"value_type":"nonempty_text"},"required":true,"max_bytes":128},"outcome":{"type":{"value_type":"nonempty_text"},"required":true,"max_bytes":128},"payload_digest":{"type":{"value_type":"sha256_hex"},"required":true}},"submission_criteria":[{"code":"session_not_found","message":"Choose an existing agent_session.","all":[{"exists":"$session"}]}],"rules":[{"create_object":"session_event","set":{"session":"$session","seq":"$seq","kind":"$kind","idempotency_key":"$idempotency_key","step_name":"$step_name","outcome":"$outcome","payload_digest":"$payload_digest","at":"$now"}}]}''')),
+    ('action_types', 'upsert_automation_rule', 'record_disposition', json.loads(r'''{"description":"Record a triage or gate disposition against a subject.","parameters":{"subject":{"type":{"ref":"subject"},"required":true},"verdict":{"type":{"value_type":"disposition_verdict"},"required":true},"reason":{"type":{"value_type":"nonempty_text"},"required":true,"max_bytes":600},"by":{"type":{"value_type":"nonempty_text"},"required":true,"max_bytes":120}},"submission_criteria":[{"code":"subject_not_found","message":"Choose an existing subject.","all":[{"exists":"$subject"}]}],"rules":[{"create_object":"disposition","set":{"subject":"$subject","verdict":"$verdict","reason":"$reason","by":"$by","at":"$now"}}]}''')),
+    ('action_types', 'record_check_run', 'record_release_plan', json.loads(r'''{"description":"Record one Apollo CD release plan evaluation and optional recall outcome.","parameters":{"product":{"type":{"value_type":"nonempty_text"},"required":true,"max_bytes":128},"channel":{"type":{"value_type":"nonempty_text"},"required":true,"max_bytes":64},"spoke":{"type":{"value_type":"nonempty_text"},"required":true,"max_bytes":128},"spoke_mode":{"type":{"value_type":"spoke_mode"},"required":true},"from_commit":{"type":{"value_type":"commit_or_digest"},"required":false},"to_commit":{"type":{"value_type":"commit_or_digest"},"required":true},"action":{"type":{"value_type":"release_action"},"required":true},"status":{"type":{"value_type":"release_plan_status"},"required":true},"blocking_constraints":{"type":{"array":"string"},"required":false},"recalled":{"type":"boolean","required":true}},"submission_criteria":[],"rules":[{"create_object":"release_plan","set":{"product":"$product","channel":"$channel","spoke":"$spoke","spoke_mode":"$spoke_mode","from_commit":"$from_commit","to_commit":"$to_commit","action":"$action","status":"$status","blocking_constraints":"$blocking_constraints","recalled":"$recalled","at":"$now"}}]}''')),
+    ('functions', 'sql_open_sessions', 'sql_release_plans', json.loads(r'''{"kind":"sql","description":"List recent object_release_plan rows ordered by at descending.","parameters":{"product":{"type":"string","required":false,"description":"Optional product name filter."},"limit":{"type":"integer","required":false,"description":"Maximum rows to return (default 50)."}},"returns":{"array":{"struct":{"key":"string","product":"string","channel":"string","spoke":"string","spoke_mode":"string","action":"string","status":"string","to_commit":"string","recalled":"boolean","at":"string"}}},"sql":"SELECT p._key AS key, p.product AS product, p.channel AS channel, p.spoke AS spoke, p.spoke_mode AS spoke_mode, p.action AS action, p.status AS status, p.to_commit AS to_commit, iif(p.recalled = 1, 1, 0) AS recalled, p.at AS at FROM object_release_plan AS p WHERE (:product IS NULL OR p.product = :product) ORDER BY p.at DESC, p._key DESC LIMIT coalesce(:limit, 50)","answer_bytes":65536}''')),
+]
+GRANTS_46 = [{"read": ["disposition", "release_plan", "session_event"], "derive": ["disposition", "release_plan", "session_event"], "functions": ["sql_release_plans"]}, {"read": ["disposition", "release_plan", "session_event"], "actions": ["record_disposition", "record_release_plan", "record_session_event"], "functions": ["sql_release_plans"]}, {"read": ["disposition", "release_plan", "session_event"], "actions": ["record_session_event"]}, {"read": ["disposition", "release_plan", "session_event"], "actions": ["record_release_plan"], "functions": ["sql_release_plans"]}, {"read": ["disposition", "release_plan", "session_event"], "actions": ["record_disposition"]}, {"read": ["disposition", "release_plan", "session_event"]}, {"read": ["disposition", "release_plan", "session_event"]}, {}, {}, {}, {}, {}]  # per grant, in order: what it held of the removed members
+
+
+def put_after(members, after, name, value):
+    items = list(members.items())
+    at = [k for k, _ in items].index(after) + 1 if after else 0
+    items.insert(at, (name, value))
+    members.clear()
+    members.update(items)
+
+
+def before_46(s):
+    b = json.loads(json.dumps(s))
+    b["version"] = 45
+    for member, after, name, value in REMOVED_46:
+        put_after(b[member], after, name, value)
+    for g, held in zip(b["grants"], GRANTS_46):
+        for k, names in held.items():
+            g[k] = sorted(g[k] + names)
+    return b
+
+
+schema_45 = before_46(schema)
+SCHEMA_45 = STORE.parent / "work45.schema.json"
+schema_45_text = json.dumps(schema_45, indent=1, ensure_ascii=False) + "\n"
+assert hashlib.sha256(schema_45_text.encode()).hexdigest() == "0fb31cc8770097328d84b4c993a989103fb2fd883fd822ab5929c0deb6b1c8b3"
+SCHEMA_45.write_text(schema_45_text, encoding="utf-8")
+
 # The schema of version 44: this file less the additions of version 45 (section 21), held there to the bytes
 # ontology/README.md pins for version 44. Section 20 reads the schema before version 44 from it.
 CARRIES = ("carry_hold_role", "carry_install_role")
@@ -945,7 +985,7 @@ marked = {t: sorted(p for p, d in o["properties"].items() if d.get("restricted")
           for t, o in schema["object_types"].items()}
 assert {t: ps for t, ps in marked.items() if ps} == RESTRICTED, marked
 # The plan of version 44 itself: this schema less the additions of version 45, over its version before.
-schema_44 = before_45(schema)
+schema_44 = before_45(schema_45)
 schema_44_file = STORE.parent / "work-44.schema.json"
 schema_44_file.write_text(json.dumps(schema_44, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
 prior = json.loads(json.dumps(schema_44))
@@ -1072,8 +1112,8 @@ carry_refused("carry-active", {"hold": hold_45, "role": "lead"}, "hold_not_lifte
 # held to it below) lifts a hold, which keeps no role. `ont schema plan` of version 45 over it is not breaking and
 # touches no head; after `schema install`, `ontology/migrate <store> 44 45` carries the role the action log keeps for
 # the lift_hold apply (applied as deliver, role_from `log`), leaves an active hold as it is, changes nothing on a
-# second run, and refuses 45 46.
-before = before_45(schema)
+# second run.
+before = before_45(schema_45)
 assert "$actor.role" not in json.dumps(before) and "role_from" not in json.dumps(before)
 BEFORE = STORE.parent / "work44.schema.json"
 before_text = json.dumps(before, indent=1, ensure_ascii=False) + "\n"
@@ -1093,7 +1133,7 @@ m_word = created(apply("grant_owner_word", "m-word", {"request": m_req, "act_cla
 apply("lift_hold", "m-lift", {"hold": m_lifted, "reason": "done", "owner_word": m_word})
 assert "role" not in fields_of(m_lifted), fields_of(m_lifted)
 
-plan_45 = ok(["schema", "plan", str(SCHEMA)])
+plan_45 = ok(["schema", "plan", str(SCHEMA_45)])
 assert plan_45["breaking"] is False and plan_45["uncovered"] == [], plan_45
 assert all(c["heads"] == 0 and c["breaking"] is False for c in plan_45["changes"]), plan_45
 pointers = {c["pointer"] for c in plan_45["changes"]}
@@ -1101,7 +1141,7 @@ for added in ("/value_types/role_source", "/value_types/word_class", "/action_ty
               "/object_types/hold/properties/role", "/object_types/hold/properties/role_from",
               "/object_types/install/properties/role", "/object_types/install/properties/role_from"):
     assert added in pointers, (added, plan_45)
-assert ok(["schema", "install", str(SCHEMA)])["result"]["version"] == 45
+assert ok(["schema", "install", str(SCHEMA_45)])["result"]["version"] == 45
 
 
 def migrate(before_v, after_v):
@@ -1117,13 +1157,45 @@ m_fields = fields_of(m_lifted)
 assert m_fields["role"] == "lead" and m_fields["role_from"] == "log", m_fields
 assert "role" not in fields_of(m_active), fields_of(m_active)
 assert migrate(44, 45)[:2] == (0, {"carried": 0, "already": 1, "without_role": 0})
-assert migrate(45, 46)[:2] == (2, {"status": "unknown_pair"})
 carry_refused("m-carry-again", {"hold": m_lifted, "role": "watch"}, "role_kept")
 m_words = fn("sql_owner_words", {"since": "2026-01-01T00:00:00Z", "until": "2027-01-01T00:00:00Z"}, "lead")
 assert {"count": 1, "key": "with_word", "measure": "holds_lifted"} in m_words, m_words
 assert [r for r in m_words if r["measure"] == "holds_lifted_by_class"] == [
     {"count": 1, "key": "needs_word/with_word/log", "measure": "holds_lifted_by_class"}], m_words
 
-print("v45 ont-sql rehearsal: ok")
-print("v45 ont-sql rehearsal: ok")
+
+# 22. work@46: the object types session_event, release_plan and disposition, their links, the actions that recorded
+# them, the function sql_release_plans and the value types only they used are removed; nothing applied them. Over the
+# store above (version 45, no head of a removed type), `ont schema plan` of this file is breaking, each removal touches
+# no head and none is uncovered; the install is refused without an accepting request and done with one;
+# `ontology/migrate <store> 45 46` carries nothing and 46 47 is refused; sql_stop_disposition answers as before.
+REMOVED_POINTERS = sorted("/%s/%s" % (member, name) for member, _, name, _ in REMOVED_46)
+plan_46 = ok(["schema", "plan", str(SCHEMA)])
+assert plan_46["breaking"] is True and plan_46["uncovered"] == [], plan_46
+removals = [c for c in plan_46["changes"] if c["kind"] == "removed"]
+assert sorted(c["pointer"] for c in removals) == REMOVED_POINTERS, plan_46
+assert all(c["breaking"] is True and c["heads"] == 0 and c["keys"] == [] and c["migration"] is None for c in removals), plan_46
+assert [c["pointer"] for c in plan_46["changes"] if c["kind"] != "removed"] == ["/grants"], plan_46
+print("work@45 -> work@46 plan: %d removed, breaking: yes, uncovered: 0, plan_sha256: %s"
+      % (len(removals), plan_46["plan_sha256"]))
+refused(["schema", "install", str(SCHEMA)], "plan_not_accepted")
+inst_46 = ok(["schema", "install", str(SCHEMA), "--accepted-by", "rehearsal-46"])["result"]
+assert inst_46["version"] == 46 and inst_46["breaking"] is True and inst_46["accepted_by"] == "rehearsal-46", inst_46
+assert inst_46["plan_sha256"] == plan_46["plan_sha256"], inst_46
+assert migrate(45, 46)[:2] == (0, {"carried": 0, "already": 0, "without_role": 0})
+assert migrate(46, 47)[:2] == (2, {"status": "unknown_pair"})
+assert ok(["describe"])["schema"]["work"]["version"] == 46
+# A describe of a name the schema lacks answers no entry of its kind (as one the reader may not read).
+for kind, names in (("object_type", ("session_event", "release_plan", "disposition")),
+                    ("action_type", ("record_session_event", "record_release_plan", "record_disposition")),
+                    ("function", ("sql_release_plans",))):
+    for name in names:
+        assert ok(["describe"], body={kind: name})["result"][kind + "s"] == [], (kind, name)
+kept_46 = ok(["describe"], body={"function": "sql_stop_disposition"})["result"]["functions"]
+assert [f["name"] for f in kept_46] == ["sql_stop_disposition"], kept_46
+refused(["fn", "sql_release_plans"], "unknown_function", body={"parameters": {}}, role_env="deliver")
+sd_46 = fn("sql_stop_disposition", {"unit": "absent"}, "deliver")
+assert sd_46["unit_key"] == "absent" and sd_46["unit_state"] == "missing", sd_46
+
+print("v46 ont-sql rehearsal: ok")
 PY

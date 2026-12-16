@@ -41,7 +41,7 @@ fn sorted(mut v: Vec<String>) -> Vec<String> {
 #[test]
 fn grants_hold_the_roles_of_the_table() {
     let s = schema();
-    assert_eq!(s["version"], 45);
+    assert_eq!(s["version"], 46);
     let grants = s["grants"].as_array().unwrap();
     assert_eq!(grants.len(), 12);
     // The grant without a role: the reads and derivations of all kept OTs, no actions, and every work function.
@@ -133,7 +133,6 @@ fn grants_hold_the_roles_of_the_table() {
             "carry_install_role",
             "close_install",
             "mark_merge_installed",
-            "record_release_plan",
             "start_install"
         ])
     );
@@ -144,7 +143,6 @@ fn grants_hold_the_roles_of_the_table() {
             "share",
             "sql_check_host",
             "sql_merge_clearance",
-            "sql_release_plans",
             "sql_route_model",
             "sql_stop_disposition",
             "sql_units_owing_use",
@@ -156,7 +154,6 @@ fn grants_hold_the_roles_of_the_table() {
         json!([
             "close_finding",
             "open_finding",
-            "record_disposition",
             "reopen_finding",
             "see_finding_again",
             "upsert_credit_pool"
@@ -213,7 +210,6 @@ fn grants_hold_the_roles_of_the_table() {
         "carry_review",
         "start_agent_session",
         "transition_agent_session",
-        "record_session_event",
         "upsert_automation_rule",
         "record_check_run",
         "record_host_readings",
