@@ -12115,6 +12115,18 @@ fn approval_packet_keeps_the_accept_when_a_read_or_the_record_fails_and_cuts_a_l
             && notice.contains("lines"),
         "{notice}"
     );
+    // A later call on the accepted unit, which never took the base, rebuilds the packet whole
+    // (the record is refused again, so no digest stands for the first one).
+    let (b, _) = f.ok();
+    assert!(b["approval_packet_error"].is_string(), "{b}");
+    let again = std::fs::read_to_string(f.packet_path(&b)).unwrap();
+    assert!(!again.contains("diff not read"), "{again}");
+    assert!(!again.contains("changed paths unread"), "{again}");
+    assert!(!again.contains("- base: \n"), "{again}");
+    assert!(
+        again.contains("diff --git a/src/widgets.rs b/src/widgets.rs"),
+        "{again}"
+    );
 }
 
 // spec: specs/ap/unit-run.md#R64

@@ -5474,6 +5474,14 @@ impl Run {
         if kept.is_some() && kept.as_deref() == self.u["approval_packet_digest"].as_str() {
             return Some((shown, None));
         }
+        // A call that began on an accepted unit went to the landing without taking the base: the
+        // diff, the changed paths and the owed skips are read against it, so it is taken here.
+        if !hex40(&self.base) && self.take_base(s).is_err() {
+            return Some((
+                shown,
+                Some("approval packet not written: base unread".into()),
+            ));
+        }
         let text = self.packet_text(s, v, &head);
         let new = self.home.join(format!("{head}.approval.md.new"));
         if renamed(&new, &path, text.as_bytes()).is_err() {
