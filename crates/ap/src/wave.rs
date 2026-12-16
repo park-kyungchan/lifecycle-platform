@@ -931,7 +931,7 @@ fn fill_tiers(r: &crate::unit::routing::Routing, block: &mut Map<String, Value>)
     if !block.get("implementer").is_some_and(Value::is_object) {
         let mut e = effort.clone();
         if let Some(list) = &r.implementer_efforts
-            && !list.iter().any(|a| *a == e)
+            && !list.contains(&e)
             && let Some(first) = list.first()
         {
             e = first.clone();
