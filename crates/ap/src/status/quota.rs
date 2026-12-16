@@ -2143,7 +2143,7 @@ mod tests {
 
     // spec: specs/ap/policy.md#R22
     #[test]
-    fn the_hosts_policy_admits_anthropic_while_agy_and_codex_read_under_fifteen() {
+    fn the_hosts_policy_is_claude_only_so_no_look_leaves_anthropic() {
         let policy: Value = serde_json::from_slice(include_bytes!(
             "../../../../host/etc/agent-platform/policy.json"
         ))
@@ -2160,39 +2160,44 @@ mod tests {
                 ("agy", "/root/.agy-accounts/b", agy_window(json!(agy))),
             ])
         };
-        assert!(others_short(&policy, &snapshot(12.0), "anthropic"));
+        // The tiers hold claude candidates alone: no candidate is of another family than Anthropic, so
+        // `others_short` fails closed whatever AGY and Codex read.
+        assert!(!others_short(&policy, &snapshot(12.0), "anthropic"));
         assert!(!others_short(&policy, &snapshot(16.0), "anthropic"));
-        // Claude itself at 60 is not short: Google's other families are not all short.
+        // Claude at 60 is not short: the only candidates of another family than Google's are not all short.
         assert!(!others_short(&policy, &snapshot(12.0), "google"));
-        // With the avoid list lifted only while others_short holds, a Claude-judged look moves from a short AGY
-        // route to Claude; else it keeps the AGY route or goes to another family.
+        // No candidate of any tier names agy or codex.
         let cfg = config(&policy).unwrap().unwrap();
-        let requested = SelectedRoute {
-            runtime: "agy".into(),
-            model: "gemini-4-neon-high".into(),
-            effort: "high".into(),
-            accounts: vec!["/root/.agy-accounts/a".into()],
+        for list in cfg.tiers.values() {
+            assert!(list.iter().all(|c| c.runtime == "claude"), "{list:?}");
+        }
+        // A short claude route stays claude, on its own accounts, whatever AGY and Codex read: with no candidate
+        // left of its tier the static route stays (no stop, no wait).
+        let low_claude = |agy: f64, codex: f64| {
+            short_snapshot(&[
+                ("agy", "/root/.agy-accounts/a", agy_window(json!(agy))),
+                (
+                    "claude",
+                    "/root/.claude",
+                    json!({"window": "five_hour", "remaining_percent": 3.0}),
+                ),
+                ("codex", "/root/.codex-template", codex_window(json!(codex))),
+            ])
         };
-        let avoid = ["claude".to_owned()];
-        let look = |snapshot: &Value| {
-            let admitted = others_short(&policy, snapshot, "anthropic");
-            select_route(&policy, &cfg, snapshot, "reviewer", &requested, None, |c| {
-                !admitted && avoid.contains(&c.runtime)
-            })
-        };
-        let moved = look(&snapshot(12.0));
-        assert_eq!(
-            (moved.runtime.as_str(), moved.model.as_str()),
-            ("claude", "opus")
-        );
-        assert_eq!(look(&snapshot(16.0)), requested);
-        let mut codex_up = snapshot(12.0);
-        codex_up["accounts"][2]["windows"][0]["remaining_percent"] = json!(40.0);
-        let other = look(&codex_up);
-        assert_eq!(
-            (other.runtime.as_str(), other.model.as_str()),
-            ("codex", "gpt-6.2-sol")
-        );
+        for model in ["opus", "sonnet"] {
+            for role in ["implementer", "fixer", "reviewer", "writer"] {
+                let requested = SelectedRoute {
+                    runtime: "claude".into(),
+                    model: model.into(),
+                    effort: "high".into(),
+                    accounts: vec!["/root/.claude".into()],
+                };
+                for snap in [snapshot(12.0), low_claude(99.0, 99.0), low_claude(0.0, 0.0)] {
+                    let r = select_route(&policy, &cfg, &snap, role, &requested, None, |_| false);
+                    assert_eq!(r, requested, "{role} {model}");
+                }
+            }
+        }
     }
 
     /// A host whose store answers the Claude quota read with `(account, utilization)` observations, and that
@@ -2827,7 +2832,7 @@ mod tests {
 
     // spec: specs/ap/policy.md#R22
     #[test]
-    fn the_host_policy_moves_a_short_agy_gemini_route_to_agy_claude() {
+    fn the_host_policy_moves_a_short_agy_gemini_route_to_claude_not_agy_claude() {
         let policy: Value = serde_json::from_slice(include_bytes!(
             "../../../../host/etc/agent-platform/policy.json"
         ))
@@ -2854,10 +2859,8 @@ mod tests {
             None,
             |_| false,
         );
-        assert_eq!(
-            (r.runtime.as_str(), r.model.as_str(), r.effort.as_str()),
-            ("agy", "claude-sonnet-5-5-low", "low")
-        );
+        // The `Claude and GPT models` pool of AGY reads 93, but no AGY candidate is left in the tiers.
+        assert_eq!((r.runtime.as_str(), r.model.as_str()), ("claude", "sonnet"));
     }
 
     // spec: specs/ap/policy.md#R22
