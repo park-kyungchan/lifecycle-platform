@@ -6585,3 +6585,137 @@ fn plain_of_high_kind_is_refused() {
         with(added("u-ok"), json!({"kind": "rust"})),
     );
 }
+
+/// A worktree under `t` holding `files` (path and text), for the stage packet.
+fn packet_tree(t: &Tmp, files: &[(&str, &str)]) -> PathBuf {
+    let wt = t.at("wt");
+    for (rel, body) in files {
+        let at = wt.join(rel);
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::fs::write(at, body).unwrap();
+    }
+    wt
+}
+
+// spec: specs/ap/unit-run.md#R61
+#[test]
+fn r61_the_stage_packet_packs_clauses_ranges_and_signatures_from_the_worktree() {
+    use ap::unit::packet::{BUDGET, HEADING, REACHED, build};
+    let t = Tmp::new();
+    std::fs::write(t.at("outside.rs"), "pub fn outside_secret() {}\n").unwrap();
+    let wt = packet_tree(
+        &t,
+        &[
+            (
+                "specs/w.md",
+                "# W\n\n## Requirements\n\n- R1: A widget is listed once.\n  It holds a name.\n- R10: Ten.\n- R2 [draft]: Two.\n\n## Interface\n",
+            ),
+            (
+                "src/lib.rs",
+                "//! Widgets.\npub fn list() -> u8 {\n    0\n}\nfn hidden() {}\nimpl W {\n    pub fn inner() {}\n}\npub struct Widget;\npub enum Kind {}\npub trait Show {}\n",
+            ),
+            (
+                "tools/run.py",
+                "import os\ndef main():\n    pass\nclass Runner:\n    def go(self):\n        pass\n",
+            ),
+            (
+                "docs/guide.md",
+                "# Guide\n\n## One\n\ntext\n### Deep\n## Two\n",
+            ),
+            (
+                "src/keys.rs",
+                concat!(
+                    "pub fn key() {}\nconst T: &str = \"",
+                    "ghp_",
+                    "abcdefghijklmnopqrstuvwxyz0123456789",
+                    "\";\n"
+                ),
+            ),
+        ],
+    );
+    std::os::unix::fs::symlink(t.at("outside.rs"), wt.join("src/link.rs")).unwrap();
+    let u = json!({
+        "specs": ["specs/w.md#R1", "specs/w.md#R2", "specs/w.md#R9", "specs/w.md", "specs/none.md#R1"],
+        "read_first": ["src/lib.rs:1-3 the list", "src/keys.rs:1-2", "../outside.rs:1-1", "src/link.rs:1-1", "src/lib.rs"],
+        "write_set": ["src/lib.rs", "tools/run.py", "docs/guide.md", "src/new.rs", "src/**", "src/link.rs",
+                      "../outside.rs", "Cargo.toml"],
+    });
+    let p = build(&u, &wt);
+    let want = format!(
+        "{HEADING}\n\nRead from the worktree when this stage started, each line as `<line number>: <text>`; the files themselves stay the truth, and a line that holds a secret's form is withheld.\n\
+         \n### Cited clauses\n\
+         specs/w.md#R1\n5: - R1: A widget is listed once.\n6:   It holds a name.\n\
+         specs/w.md#R2\n8: - R2 [draft]: Two.\n\
+         specs/w.md#R9 (no such clause)\n\
+         specs/none.md#R1 (no such file)\n\
+         \n### Read first\n\
+         src/lib.rs:1-3\n1: //! Widgets.\n2: pub fn list() -> u8 {{\n3:     0\n\
+         src/keys.rs:1-2\n1: pub fn key() {{}}\n2: (withheld: github_token)\n\
+         ../outside.rs:1-1 (path refused)\n\
+         src/link.rs:1-1 (path refused)\n\
+         \n### Write set signatures\n\
+         src/lib.rs\n2: pub fn list() -> u8 {{\n9: pub struct Widget;\n10: pub enum Kind {{}}\n11: pub trait Show {{}}\n\
+         tools/run.py\n2: def main():\n4: class Runner:\n\
+         docs/guide.md\n3: ## One\n7: ## Two\n\
+         src/new.rs (new file)\n\
+         src/link.rs (path refused)\n\
+         ../outside.rs (path refused)\n"
+    );
+    assert_eq!(p, want);
+    assert!(!p.contains("outside_secret") && !p.contains("ghp_"));
+    // Deterministic: the same page and files give the same bytes.
+    assert_eq!(build(&u, &wt), p);
+    // Nothing to pack, or no worktree: no section.
+    assert_eq!(build(&json!({"write_set": ["src/**"]}), &wt), "");
+    assert_eq!(build(&u, &t.at("absent")), "");
+    // The budget: at most 16,000 bytes, cut after a whole line.
+    let long: String = (1..=60)
+        .map(|i| format!("{}{i}\n", "x".repeat(400)))
+        .collect();
+    let wt = packet_tree(&t, &[("big.txt", &long)]);
+    let ranges: Vec<String> = (0..4).map(|_| "big.txt:1-80".to_owned()).collect();
+    let p = build(&json!({"read_first": ranges}), &wt);
+    assert!(p.len() <= BUDGET, "{}", p.len());
+    assert!(p.ends_with(&format!("\n{REACHED}\n")));
+    assert!(p.contains("big.txt:1-80 (lines 1-60 packed)"));
+    // A file over 512 KiB is not read.
+    let wt = packet_tree(&t, &[("huge.md", &"## h\n".repeat(120_000))]);
+    let p = build(&json!({"write_set": ["huge.md"]}), &wt);
+    assert!(p.ends_with("huge.md (larger than 512 KiB)\n"), "{p}");
+}
+
+// spec: specs/ap/unit-run.md#R61
+#[test]
+fn r61_the_page_and_its_digest_never_hold_the_packet() {
+    use ap::store::{get_of, work::objects::Unit};
+    use ap::unit::render::{Role, page_text, page_text_packed};
+    let (mut f, _r) = fixture();
+    let store = Some("/scratch/store.sqlite");
+    let digest = text(&mut f, &["page", "page-fixture", "--digest"]);
+    let u = get_of::<Unit>(&mut f, store, "page-fixture")
+        .unwrap()
+        .unwrap();
+    for (word, role) in [
+        ("implementer", Role::Implementer),
+        ("verifier", Role::Verifier),
+        ("reviewer", Role::Reviewer),
+    ] {
+        let page = text(&mut f, &["page", "page-fixture", "--for", word]);
+        assert!(!page.contains("Stage packet"), "{word}");
+        // No packet: the page as `ap unit page` gives it.
+        let (plain, _) = page_text(&mut f, store, "page-fixture", &u, Some(role)).unwrap();
+        let (empty, _) =
+            page_text_packed(&mut f, store, "page-fixture", &u, Some(role), "").unwrap();
+        assert_eq!((&plain, &empty), (&page, &page), "{word}");
+        // A packet: after an empty line, between the page and the frame, and nothing else moves.
+        let packet = "## Stage packet (auto-packed)\n\nP\n";
+        let (packed, _) =
+            page_text_packed(&mut f, store, "page-fixture", &u, Some(role), packet).unwrap();
+        let frame = page.rfind("\n## How you work\n").unwrap();
+        let want = format!("{}\n{packet}{}", &page[..frame], &page[frame..]);
+        assert_eq!(packed, want, "{word}");
+    }
+    let page = text(&mut f, &["page", "page-fixture"]);
+    assert!(!page.contains("Stage packet"));
+    assert_eq!(text(&mut f, &["page", "page-fixture", "--digest"]), digest);
+}
