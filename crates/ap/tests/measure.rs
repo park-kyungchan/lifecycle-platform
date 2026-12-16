@@ -3663,8 +3663,33 @@ fn engine_the_kpi_pass_records_once_a_day_and_flow_and_share_answer() {
         "c1",
         json!({"intent": intent, "statement": "The board lists 3 widgets.", "check": "fixture-check --count 3", "baseline": "0 widgets"}),
     );
-    std::thread::sleep(Duration::from_millis(1_100));
-    let r3 = request("r3", "decision");
+    // The request that confirms the intent is said after the intent's last amendment as the store
+    // reads it back, and not after now: it is said one second after that time, and recorded once
+    // the wall clock stands 5 s past it (a clock that steps back by up to 5 s in between still
+    // leaves it not in the future). No fixed sleep orders the two.
+    let amended = {
+        let v = ont_call(&["get"], &json!({"id": intent}).to_string());
+        let o = &v["result"]["objects"][0];
+        let t =
+            o["observations"].as_array().unwrap().last().unwrap()["fields"]["amended_at"]["value"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{v}"))
+                .to_owned();
+        ap::watch::epoch(&t).unwrap_or_else(|| panic!("amended_at {t}"))
+    };
+    let said = amended + 1;
+    while now() < said + 5 {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let r3 = made(
+        &apply(
+            "record_request",
+            "r3",
+            json!({"words": "Invented words of r3.", "words_verified": true, "reading": "The user says r3.",
+                "kind": "decision", "topic": "kpi-engine", "said_at": ap::watch::utc(said), "session": "fixture-session", "runtime": "fixture-cli"}),
+        ),
+        "request",
+    );
     apply(
         "route_request",
         "route-r3",

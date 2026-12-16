@@ -974,6 +974,29 @@ fn r6_the_pc_tree_is_the_worktree_as_git_lists_it() {
     assert!(!w.payload_members().contains(&"head.bundle".to_owned()));
 }
 
+// spec: specs/ap/check.md#R6
+#[test]
+fn r6_a_file_stamped_in_the_future_reaches_the_pc_without_a_line() {
+    let w = World::new();
+    let d = w.dir();
+    // One tracked and one untracked file whose modification time is an hour ahead of now.
+    sh(
+        &w.repo,
+        "echo more >> a.txt && echo n > ahead.txt && touch -d '+1 hour' a.txt ahead.txt",
+    );
+    let stamp = |dir: &Path| sh(dir, "stat -c '%n %Y' a.txt ahead.txt");
+    let sent = stamp(&w.repo);
+    let ahead: u64 = sent.split_whitespace().nth(1).unwrap().parse().unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert!(ahead > now + 3000, "{sent}");
+    let args = [&[d.as_str()][..], &WHERE].concat();
+    w.ran_on_pc("a file stamped in the future", &w.ap(&args));
+    assert_eq!(stamp(&w.tree()), sent);
+}
+
 // spec: specs/ap/check.md#R7
 #[test]
 fn r7_only_the_payload_and_the_script_reach_the_pc() {
@@ -2688,6 +2711,138 @@ fn r19_an_engine_neither_host_has_installed_is_placed_on_the_pc() {
         .unwrap();
     w.ran_on_pc("ONT_BIN", &out);
     assert!(!named.join("host-ont-calls").exists());
+}
+
+/// A `ci/engine.sh` of the tests: notes where it ran in `engine-runs`, says one line on standard error, ends 3 when
+/// `engine-fails` exists, else prints one path. `@W@` is the world's scratch root.
+const FAKE_ENGINE_SH: &str = r#"#!/bin/sh
+echo "$PWD" >> @W@/engine-runs
+echo "engine of the tree" >&2
+[ ! -e @W@/engine-fails ] || exit 3
+echo /engine/of/the/tree/ont
+"#;
+
+/// A fake `cargo`: notes that it started, prints the `ONT_BIN` it sees and one line on standard error.
+const PIN_CARGO: &str = r#"#!/bin/sh
+echo started >> @W@/cargo-ran
+echo "cargo ONT_BIN=${ONT_BIN-unset}"
+echo "cargo err" >&2
+"#;
+
+// spec: specs/ap/check.md#R36
+#[test]
+fn r36_a_cargo_command_runs_with_the_engine_of_its_tree() {
+    for on_pc in [true, false] {
+        let w = World::new();
+        let d = w.dir();
+        let id_of = |w: &World| sh(&w.repo, "git rev-parse HEAD:engine").trim().to_owned();
+        write(&w.repo.join("engine/Cargo.toml"), "[workspace]\n", 0o644);
+        write(
+            &w.repo.join("ci/engine.sh"),
+            &FAKE_ENGINE_SH.replace("@W@", &w.s("")),
+            0o755,
+        );
+        w.commit("engine");
+        let id = id_of(&w);
+        let other = "fedcba9876543210fedcba9876543210fedcba98";
+        write(
+            &w.p("pc/bin/ont"),
+            &FAKE_ONT.replace("@PC@", &w.s("pc")),
+            0o755,
+        );
+        write(
+            &w.p("pc/ont-version"),
+            &format!("ont 0.1.0 {other}\n"),
+            0o644,
+        );
+        if !on_pc {
+            // An engine this host has that the PC lacks: the call runs here as pc_engine_differs.
+            w.host_ont(&format!("bin/ont-{id}"), &w.root, &id, 0o755);
+        }
+        let cargo = PIN_CARGO.replace("@W@", &w.s(""));
+        write(&w.p("bin/cargo"), &cargo, 0o755);
+        write(&w.p("pc/bin/cargo"), &cargo, 0o755);
+        let place = if on_pc {
+            "check: on pc (4 CPUs, load 0.10, 8192 MB available)"
+        } else {
+            "check: on this host (pc_engine_differs)"
+        };
+        let top = if on_pc { w.tree() } else { w.repo.clone() };
+        let top = top.to_str().unwrap().to_owned();
+        let run = |what: &str, words: &[&str], caller_bin: Option<&str>| {
+            let _ = fs::remove_file(w.p("engine-runs"));
+            let _ = fs::remove_file(w.p("cargo-ran"));
+            let args = [&[d.as_str(), "--"][..], words].concat();
+            let mut c = w.command(&args);
+            c.env_remove("ONT_BIN");
+            if let Some(v) = caller_bin {
+                c.env("ONT_BIN", v);
+            }
+            let out = c.output().unwrap();
+            assert_eq!(
+                lines(&out.stderr).first().map(String::as_str),
+                Some(place),
+                "{what}: {out:?}"
+            );
+            out
+        };
+        let engine_runs = || {
+            lines(
+                fs::read_to_string(w.p("engine-runs"))
+                    .unwrap_or_default()
+                    .as_bytes(),
+            )
+        };
+        // A cargo command sees the path the script printed, and its standard error is relayed.
+        let out = run("cargo", &["cargo", "test"], None);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert_eq!(
+            lines(&out.stdout),
+            ["cargo ONT_BIN=/engine/of/the/tree/ont"]
+        );
+        assert_eq!(
+            lines(&out.stderr),
+            [place, "engine of the tree", "cargo err"]
+        );
+        assert_eq!(engine_runs(), std::slice::from_ref(&top));
+        // A script that ends 3 ends the call with 3, and cargo does not start.
+        write(&w.p("engine-fails"), "", 0o644);
+        let out = run("a failing script", &["cargo", "test"], None);
+        assert_eq!(out.status.code(), Some(3), "{out:?}");
+        assert!(out.stdout.is_empty(), "{out:?}");
+        assert_eq!(lines(&out.stderr), [place, "engine of the tree"]);
+        assert_eq!(engine_runs(), std::slice::from_ref(&top));
+        assert!(!w.p("cargo-ran").exists());
+        fs::remove_file(w.p("engine-fails")).unwrap();
+        // Another first word runs as before: no script, no ONT_BIN.
+        let show = "echo \"sh ONT_BIN=${ONT_BIN-unset}\"";
+        let out = run("sh", &["sh", "-c", show], None);
+        assert_eq!(lines(&out.stdout), ["sh ONT_BIN=unset"], "{out:?}");
+        assert_eq!(lines(&out.stderr), [place]);
+        assert!(!w.p("engine-runs").exists());
+        if !on_pc {
+            // Here a caller's ONT_BIN is kept and the script is not run; an empty one is not kept.
+            let out = run("ONT_BIN", &["cargo", "test"], Some("/caller/ont"));
+            assert_eq!(lines(&out.stdout), ["cargo ONT_BIN=/caller/ont"], "{out:?}");
+            assert_eq!(lines(&out.stderr), [place, "cargo err"]);
+            assert!(!w.p("engine-runs").exists());
+            let out = run("empty ONT_BIN", &["cargo", "test"], Some(""));
+            assert_eq!(
+                lines(&out.stdout),
+                ["cargo ONT_BIN=/engine/of/the/tree/ont"],
+                "{out:?}"
+            );
+            assert_eq!(engine_runs(), std::slice::from_ref(&top));
+        }
+        // A tree without ci/engine.sh: cargo runs with no ONT_BIN and no script.
+        sh(&w.repo, "git rm -q ci/engine.sh");
+        w.commit("without");
+        let out = run("no script", &["cargo", "test"], None);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert_eq!(lines(&out.stdout), ["cargo ONT_BIN=unset"]);
+        assert_eq!(lines(&out.stderr), [place, "cargo err"]);
+        assert!(!w.p("engine-runs").exists());
+    }
 }
 
 // spec: specs/ap/check.md#R19

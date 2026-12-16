@@ -51,7 +51,7 @@ out_of_time() {
   exit 0
 }
 mkdir -p -- "$work/trees" "$work/repos" "$work/targets" "$home" "$bun_cache" "$work/locks" "$work/used" "$in" "$tmp" || { say "work directory"; exit 3; }
-tar -x -C "$in" -f - || { say "payload"; exit 3; }
+tar -x --warning=no-timestamp -C "$in" -f - || { say "payload"; exit 3; }
 cat >/dev/null
 
 # One call per worktree at a time (R9): the lock of the key, held to the end.
@@ -98,7 +98,7 @@ if [ -f "$in/head.bundle" ]; then
 fi
 g update-ref --no-deref HEAD "$head" && [ "$(g rev-parse -q --verify HEAD)" = "$head" ] || { say "head"; exit 3; }
 mkdir -p -- "$tree" && find "$tree" -mindepth 1 -maxdepth 1 -print0 | while IFS= read -r -d '' old; do clean "$old"; done
-tar -x -p -C "$tree" -f "$in/tree.tar" || { say "files"; exit 3; }
+tar -x -p --warning=no-timestamp -C "$tree" -f "$in/tree.tar" || { say "files"; exit 3; }
 [ ! -e "$tree/.git" ] && [ ! -L "$tree/.git" ] && mkdir -- "$tree/.git" || { say "files"; exit 3; }
 g update-index -z --index-info < "$in/index-info" || { say "index"; exit 3; }
 g update-index -q --refresh >/dev/null 2>&1
@@ -235,6 +235,15 @@ else
       done' ap-check-sampler "$low" "$$" "$first" "$((start + limit))" </dev/null >/dev/null 2>&1 &
     sampler=$!
   fi
+  # A cargo command of a tree that holds engine/ and ci/engine.sh runs with the engine of its tree (R36):
+  # ONT_BIN is what `bash ci/engine.sh` prints at the tree's top level, in this same sandbox, so that the
+  # build a whole ./check left in the target directory is reused; its standard error is the call's, and
+  # its failure is the call's status (3 for engine_missing) with the command not started.
+  cmd=("$@")
+  if [ "$1" = cargo ] && [ -d "$tree/engine" ] && [ ! -L "$tree/engine" ] && [ ! -L "$tree/ci" ] &&
+    [ -f "$tree/ci/engine.sh" ] && [ ! -L "$tree/ci/engine.sh" ]; then
+    cmd=(bash -c 'e=$(bash ci/engine.sh) || exit $?; [ -z "$e" ] || export ONT_BIN=$e; exec "$@"' ap-check-engine "$@")
+  fi
   # The command (R8): the view above, a network namespace of its own with the loopback alone, the
   # tree and the target directory writable, the cargo home read-only, the network off for cargo; the
   # bun cache read-only and named by BUN_INSTALL_CACHE_DIR, so that ./check installs offline from it.
@@ -243,7 +252,7 @@ else
     --setenv CARGO_TARGET_DIR "$target" --setenv CARGO_HOME "$home" --setenv BUN_INSTALL_CACHE_DIR "$bun_cache" --setenv TMPDIR /tmp \
     --setenv AP_CHECK_HOST pc --setenv CARGO_INCREMENTAL 0 --setenv CARGO_PROFILE_DEV_DEBUG 0 --setenv CARGO_PROFILE_TEST_DEBUG 0 \
     --setenv CARGO_NET_OFFLINE true \
-    --chdir "$tree" -- "$@" </dev/null
+    --chdir "$tree" -- "${cmd[@]}" </dev/null
   rc=$?
   case $rc in 124 | 137) [ $(($(now) - start)) -lt "$limit" ] || rc=124 ;; esac
 fi

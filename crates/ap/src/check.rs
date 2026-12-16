@@ -2357,6 +2357,49 @@ fn own_temp_dir() -> Option<Stage> {
     Some(Stage(dir))
 }
 
+/// Whether the tree holds `engine/` as a directory and `ci/engine.sh` as a regular file, no link among them (R36).
+fn holds_engine_script(tree: &Path) -> bool {
+    let kind = |rel: &str| fs::symlink_metadata(tree.join(rel)).map(|m| m.file_type());
+    kind("engine").is_ok_and(|t| t.is_dir())
+        && kind("ci").is_ok_and(|t| t.is_dir())
+        && kind("ci/engine.sh").is_ok_and(|t| t.is_file())
+}
+
+/// The engine step of R36: `bash ci/engine.sh` at the tree's top level, in the command's environment, its
+/// standard error the call's own; the line it prints becomes the `ONT_BIN` of `command`. Err is the call's
+/// exit and whether the step ran, when it does not end 0 (127 where it cannot be started, 124 at the deadline).
+fn engine_of_tree(
+    shape: &dyn Fn(&mut Command),
+    temp: Option<&Stage>,
+    deadline: Instant,
+    command: &mut Command,
+) -> Result<(), (i32, bool)> {
+    let out_file = temp.map(|t| t.0.join("engine-out"));
+    let out = out_file.as_ref().and_then(|f| File::create(f).ok());
+    let Some(out) = out else {
+        say("check: the command could not be started");
+        return Err((127, false));
+    };
+    let mut step = Command::new("bash");
+    step.arg("ci/engine.sh");
+    shape(&mut step);
+    let Ok(mut child) = step.stdout(out).spawn() else {
+        say("check: the command could not be started");
+        return Err((127, false));
+    };
+    let status = wait_until(&Ctx::own(), &mut child, deadline).ok_or((124, true))?;
+    if !status.success() {
+        return Err((code(status), true));
+    }
+    let text = fs::read(out_file.as_deref().unwrap_or(Path::new(""))).unwrap_or_default();
+    let line = String::from_utf8_lossy(&text);
+    let line = line.trim_end_matches('\n');
+    if !line.is_empty() {
+        command.env("ONT_BIN", line);
+    }
+    Ok(())
+}
+
 /// The command in the worktree on this host (R5), bounded by the deadline (R10).
 fn here(call: &Call, tree: &Tree, deadline: Instant) -> Ran {
     let not_started = |exit| Ran {
@@ -2389,52 +2432,67 @@ fn here(call: &Call, tree: &Tree, deadline: Instant) -> Ran {
     } else {
         PathBuf::from(program)
     };
-    let mut command = Command::new(path);
-    // A wrapped command holds the lock: a `./check` inside it, or a copy of its lock block, does not take
-    // it again; a command that is not wrapped holds none, whatever this process inherited (R5).
-    match wrapped {
-        true => command.env("CHECK_LOCKED", "1"),
-        false => command.env_remove("CHECK_LOCKED"),
-    };
     // The file `./check` writes its wait for the lock into, in a directory of this call's own (R15); a
     // marker of `./check`'s own is never inherited.
     let temp = own_temp_dir();
     let wait_file = temp.as_ref().map(|t| t.0.join("lock-wait"));
-    command.env_remove("CHECK_LOCK_ASKED_MS");
-    match &wait_file {
-        Some(file) => command.env("AP_CHECK_LOCK_WAIT_FILE", file),
-        None => command.env_remove("AP_CHECK_LOCK_WAIT_FILE"),
-    };
     // Propagate CHECK_FIXTURE_BASE from TMPDIR when unset so `./check` does not fall back to the
     // read-only build-lock directory inside a worker sandbox (`ap-check-host-fallback-readonly-in-worker`).
     let fixture_unset = std::env::var_os("CHECK_FIXTURE_BASE").is_none_or(|v| v.is_empty());
-    if fixture_unset && let Some(tmp) = std::env::var_os("TMPDIR").filter(|v| !v.is_empty()) {
-        command.env("CHECK_FIXTURE_BASE", tmp);
-    }
     // Expose the offline bun cache read-only when present and not already set by the caller (`p04-03`).
     let bun_unset = std::env::var_os("BUN_INSTALL_CACHE_DIR").is_none_or(|v| v.is_empty());
-    if bun_unset {
-        let bun_cache = variable("AP_BUN_CACHE", crate::run::BUN_CACHE_DEFAULT);
-        if bun_cache.starts_with('/') && Path::new(&bun_cache).is_dir() {
-            command.env("BUN_INSTALL_CACHE_DIR", bun_cache);
+    // The command's environment, shared by the command and by the engine step of R36 that runs before it.
+    let shape = |command: &mut Command| {
+        // A wrapped command holds the lock: a `./check` inside it, or a copy of its lock block, does not take
+        // it again; a command that is not wrapped holds none, whatever this process inherited (R5).
+        match wrapped {
+            true => command.env("CHECK_LOCKED", "1"),
+            false => command.env_remove("CHECK_LOCKED"),
+        };
+        command.env_remove("CHECK_LOCK_ASKED_MS");
+        match &wait_file {
+            Some(file) => command.env("AP_CHECK_LOCK_WAIT_FILE", file),
+            None => command.env_remove("AP_CHECK_LOCK_WAIT_FILE"),
+        };
+        if fixture_unset && let Some(tmp) = std::env::var_os("TMPDIR").filter(|v| !v.is_empty()) {
+            command.env("CHECK_FIXTURE_BASE", tmp);
         }
-    }
-    let child = command
-        .arg0(program)
-        .args(rest)
-        .current_dir(&tree.dir)
-        // The marker of the PC is `ap check`'s own, never inherited here; the cargo settings are those
-        // `./check` exports under the build lock, so that every cargo command shares its artifacts (R17).
-        .env_remove("AP_CHECK_HOST")
-        // No program of a worktree reaches a stage's door (R20).
-        .env_remove("AP_DOOR")
-        .env("CARGO_INCREMENTAL", "0")
-        .env("CARGO_PROFILE_DEV_DEBUG", "0")
-        .env("CARGO_PROFILE_TEST_DEBUG", "0")
-        .stdin(Stdio::null())
-        .process_group(0)
-        .spawn();
+        if bun_unset {
+            let bun_cache = variable("AP_BUN_CACHE", crate::run::BUN_CACHE_DEFAULT);
+            if bun_cache.starts_with('/') && Path::new(&bun_cache).is_dir() {
+                command.env("BUN_INSTALL_CACHE_DIR", bun_cache);
+            }
+        }
+        command
+            .current_dir(&tree.dir)
+            // The marker of the PC is `ap check`'s own, never inherited here; the cargo settings are those
+            // `./check` exports under the build lock, so that every cargo command shares its artifacts (R17).
+            .env_remove("AP_CHECK_HOST")
+            // No program of a worktree reaches a stage's door (R20).
+            .env_remove("AP_DOOR")
+            .env("CARGO_INCREMENTAL", "0")
+            .env("CARGO_PROFILE_DEV_DEBUG", "0")
+            .env("CARGO_PROFILE_TEST_DEBUG", "0")
+            .stdin(Stdio::null())
+            .process_group(0);
+    };
     let own_wait = held.as_ref().map(|(_, waited)| seconds_of(*waited));
+    let mut command = Command::new(path);
+    shape(&mut command);
+    // A cargo command of a tree that holds engine/ and ci/engine.sh runs with the engine of its tree (R36).
+    if program == "cargo"
+        && holds_engine_script(Path::new(&tree.dir))
+        && !std::env::var_os("ONT_BIN").is_some_and(|v| !v.is_empty())
+        && let Err((exit, started)) = engine_of_tree(&shape, temp.as_ref(), deadline, &mut command)
+    {
+        drop(held);
+        return Ran {
+            exit,
+            started,
+            lock_wait: own_wait.or_else(|| wait_file.as_deref().and_then(written_wait)),
+        };
+    }
+    let child = command.arg0(program).args(rest).spawn();
     let Ok(mut child) = child else {
         say("check: the command could not be started");
         return Ran {
