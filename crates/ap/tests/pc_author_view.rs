@@ -19,9 +19,9 @@ const SESSION: &str = "01234567-89ab-cdef-0123-456789abcdef";
 const EGRESS: &str = "import os, socket, sys, time\np = sys.argv[2]\nos.chdir(os.path.dirname(p))\ns = socket.socket(socket.AF_UNIX)\ns.bind(os.path.basename(p))\ns.listen(1)\ntime.sleep(600)\n";
 const BWRAP: &str =
     "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$AP_TEST_BWRAP_LOG\"\ncat > /dev/null\nexit 0\n";
-const LINE: &str =
-    "stage: pc: cargo: this account's registry cannot be read here; the stage goes on without it";
-const NEITHER: &str = "stage: pc: cargo: this account's registry and git cannot be read here; the stage goes on without it";
+const ONLINE: &str = "stage: pc: cargo: this account's registry cannot be read here; cargo stays online through the proxy";
+const NO_GIT: &str =
+    "stage: pc: cargo: this account's git cannot be read here; the stage goes on without it";
 
 struct T {
     t: PathBuf,
@@ -303,60 +303,7 @@ fn r84_an_author_on_the_pc_reads_the_registry_read_only_and_offline() {
         assert_eq!(env(&words, "CARGO_NET_OFFLINE"), Some("true"), "{role}");
     }
 
-    // 2. What this account cannot read there (a registry absent or a link, no cargo home at all): the
-    //    stage goes on without it, cargo still offline in its own home, and one line says so.
-    for case in ["absent", "link", "none"] {
-        let t = T::new(case);
-        let home = own_home(&t, "account/cargo");
-        if case == "absent" {
-            std::fs::remove_dir_all(format!("{home}/registry")).unwrap();
-        }
-        if case == "link" {
-            std::fs::rename(format!("{home}/registry"), t.p("elsewhere")).unwrap();
-            std::os::unix::fs::symlink(t.p("elsewhere"), format!("{home}/registry")).unwrap();
-        }
-        let given = (case != "none").then_some(home.as_str());
-        let (code, err, words) = stage(&t, "implementer", given);
-        assert_eq!(code, 0, "{case}: {err}");
-        assert!(!words.is_empty(), "{case}: the sandbox ran: {err}");
-        let line = if case == "none" { NEITHER } else { LINE };
-        assert_eq!(
-            err.lines().filter(|l| *l == line).count(),
-            1,
-            "{case}: {err}"
-        );
-        assert_eq!(
-            err.lines().filter(|l| l.contains("cargo:")).count(),
-            1,
-            "{case}: {err}"
-        );
-        assert!(
-            !words.iter().any(|w| w.contains("registry")),
-            "{case}: {words:?}"
-        );
-        assert!(
-            !words.iter().any(|w| w.contains("elsewhere")),
-            "{case}: {words:?}"
-        );
-        assert_eq!(env(&words, "CARGO_NET_OFFLINE"), Some("true"), "{case}");
-        let cargo = format!("{}/cargo", t.p("scratch"));
-        assert_eq!(env(&words, "CARGO_HOME"), Some(cargo.as_str()), "{case}");
-        // The Git cache is bound by itself where it can be read.
-        assert_eq!(
-            has(
-                &words,
-                &[
-                    "--ro-bind",
-                    &format!("{home}/git"),
-                    &format!("{}/cargo/git", t.p("scratch"))
-                ]
-            ),
-            case != "none",
-            "{case}: {words:?}"
-        );
-    }
-
-    // 3. A reviewer's and a writer's view are unchanged: none of it, the request's CARGO_HOME.
+    // 2. A reviewer's and a writer's view are unchanged: none of it, the request's CARGO_HOME.
     for role in ["reviewer", "writer"] {
         let t = T::new(role);
         let home = own_home(&t, "account/cargo");
@@ -376,4 +323,124 @@ fn r84_an_author_on_the_pc_reads_the_registry_read_only_and_offline() {
         assert_eq!(env(&words, "CARGO_NET_OFFLINE"), None, "{role}");
         assert_eq!(env(&words, "CARGO_HOME"), Some("/given/cargo"), "{role}");
     }
+}
+
+// spec: specs/ap/run.md#R84
+#[test]
+fn r84_an_author_without_a_readable_registry_keeps_the_online_cargo() {
+    // A registry absent or a link, or no cargo home at all: nothing of cargo is bound or set (the
+    // request's CARGO_HOME stays, cargo is not offline, the Git cache is not bound either), and one
+    // line says that cargo stays online through the proxy.
+    for (case, role) in [
+        ("absent", "implementer"),
+        ("absent", "fixer"),
+        ("link", "implementer"),
+        ("link", "fixer"),
+        ("none", "implementer"),
+        ("none", "fixer"),
+    ] {
+        let t = T::new(&format!("online-{case}-{role}"));
+        let home = own_home(&t, "account/cargo");
+        if case == "absent" {
+            std::fs::remove_dir_all(format!("{home}/registry")).unwrap();
+        }
+        if case == "link" {
+            std::fs::rename(format!("{home}/registry"), t.p("elsewhere")).unwrap();
+            std::os::unix::fs::symlink(t.p("elsewhere"), format!("{home}/registry")).unwrap();
+        }
+        let given = (case != "none").then_some(home.as_str());
+        let (code, err, words) = stage(&t, role, given);
+        assert_eq!(code, 0, "{case} {role}: {err}");
+        assert!(!words.is_empty(), "{case} {role}: the sandbox ran: {err}");
+        assert_eq!(
+            err.lines().filter(|l| *l == ONLINE).count(),
+            1,
+            "{case} {role}: {err}"
+        );
+        assert_eq!(
+            err.lines().filter(|l| l.contains("cargo:")).count(),
+            1,
+            "{case} {role}: {err}"
+        );
+        // No cargo bind: nothing of that home, nothing at the scratch's cargo.
+        assert!(
+            !words.iter().any(|w| w.starts_with(&home)),
+            "{case} {role}: {words:?}"
+        );
+        assert!(
+            !words.iter().any(|w| w.contains("elsewhere")),
+            "{case} {role}: {words:?}"
+        );
+        let cargo = format!("{}/cargo", t.p("scratch"));
+        assert!(
+            !words.iter().any(|w| w.starts_with(&cargo)),
+            "{case} {role}: {words:?}"
+        );
+        // No CARGO_NET_OFFLINE, and the one CARGO_HOME the request's.
+        assert_eq!(env(&words, "CARGO_NET_OFFLINE"), None, "{case} {role}");
+        assert_eq!(
+            words
+                .windows(2)
+                .filter(|x| x[0] == "--setenv" && x[1] == "CARGO_HOME")
+                .count(),
+            1,
+            "{case} {role}: {words:?}"
+        );
+        assert_eq!(
+            env(&words, "CARGO_HOME"),
+            Some("/given/cargo"),
+            "{case} {role}"
+        );
+        // The stage's proxy stays the way out.
+        assert!(env(&words, "HTTPS_PROXY").is_some(), "{case} {role}");
+    }
+}
+
+// spec: specs/ap/run.md#R84
+#[test]
+fn r84_an_author_with_the_registry_alone_is_offline() {
+    // A registry that can be read and no Git cache: the author's own CARGO_HOME, offline, with the
+    // registry alone bound read-only, and one line that names `git`.
+    let t = T::new("registry-alone");
+    let home = own_home(&t, "account/cargo");
+    std::fs::remove_dir_all(format!("{home}/git")).unwrap();
+    let scratch = t.p("scratch");
+    let (code, err, words) = stage(&t, "implementer", Some(&home));
+    assert_eq!(code, 0, "{err}");
+    assert!(!words.is_empty(), "the sandbox ran: {err}");
+    assert_eq!(err.lines().filter(|l| *l == NO_GIT).count(), 1, "{err}");
+    assert_eq!(
+        err.lines().filter(|l| l.contains("cargo:")).count(),
+        1,
+        "{err}"
+    );
+    assert!(
+        has(
+            &words,
+            &[
+                "--ro-bind",
+                &format!("{home}/registry"),
+                &format!("{scratch}/cargo/registry")
+            ]
+        ),
+        "{words:?}"
+    );
+    assert!(
+        !words
+            .iter()
+            .any(|w| w.contains("/git") && w.starts_with(&home)),
+        "{words:?}"
+    );
+    assert!(
+        !words.iter().any(|w| w == &format!("{scratch}/cargo/git")),
+        "{words:?}"
+    );
+    assert_eq!(
+        words.iter().filter(|w| w.starts_with(&home)).count(),
+        1,
+        "{words:?}"
+    );
+    let cargo = format!("{scratch}/cargo");
+    assert_eq!(env(&words, "CARGO_HOME"), Some(cargo.as_str()));
+    assert_eq!(env(&words, "CARGO_NET_OFFLINE"), Some("true"));
 }
