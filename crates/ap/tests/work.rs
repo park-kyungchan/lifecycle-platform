@@ -48,6 +48,8 @@ const PAGES: &str = "aptestpg";
 const SLICE: &str = "aptest.slice";
 const CPU_STAT: &str = "/sys/fs/cgroup/aptest.slice/cpu.stat";
 const UUID: &str = "0123abcd-4567-89ef-0123-456789abcdef";
+/// The reads of the fake's `/proc/sys/kernel/random/uuid`, in this process.
+static UUIDS: AtomicU32 = AtomicU32::new(0);
 /// The request of delivery, and the record of its default state directory (R26).
 const DELIVER: &str = "/etc/agent-platform/deliver.json";
 const DEFAULT_RECORD: &str = "/var/lib/agent-platform/deliver/last.json";
@@ -684,7 +686,13 @@ impl System for W {
     fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
         self.reads.borrow_mut().push(path.to_owned());
         match path {
-            "/proc/sys/kernel/random/uuid" => Ok(format!("{UUID}\n").into_bytes()),
+            // The pass's session and request ids take the first 16 hex digits; the rest is new at every
+            // read, so that two tests at once never share a scratch directory named by it (`ap-ready-<id>`).
+            "/proc/sys/kernel/random/uuid" => {
+                let n = UUIDS.fetch_add(1, Ordering::SeqCst);
+                let (pid, n) = (std::process::id() & 0xff_ffff, n & 0xff_ffff);
+                Ok(format!("{}-{pid:06x}{n:06x}\n", &UUID[..23]).into_bytes())
+            }
             DELIVER => self
                 .deliver
                 .clone()
@@ -1525,6 +1533,7 @@ fn r13_a_start_waits_while_the_slice_is_full() {
         "busy",
         "outside",
         "runs",
+        "waves",
     ]
     .map(str::to_owned)
     .into();
@@ -3314,7 +3323,8 @@ fn r28_the_three_oldest_orphans_are_closed_by_r14_and_the_next_pass_closes_the_r
     assert_eq!(
         v,
         json!({"started": [], "cut": [], "not_restarted": [], "waiting": [], "in_flight": [],
-            "busy": null, "outside": null, "runs": v["runs"]})
+            "busy": null, "outside": null, "runs": v["runs"],
+            "waves": {"readied": [], "held": [], "stalled": [], "refused": []}})
     );
     let bodies = w.closes();
     assert_eq!(bodies.len(), 3);
