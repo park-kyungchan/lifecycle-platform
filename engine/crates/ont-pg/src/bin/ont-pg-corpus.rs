@@ -3,15 +3,19 @@
 //! reconcile both, answer every function of kind sql and the head and
 //! object-view reads on both and compare them, check the reader role's
 //! rights and the derived indexes and statistics, and print one JSON
-//! summary with the median times of each side. Passwords come only from
-//! `--secrets-json` and appear in no argument, output or error.
+//! summary with the median times of each side. `ont-pg-corpus bench-reads`
+//! (R32) only reads: it times the per-key head loop against `heads_by_keys`
+//! over every corpus head on both stores and compares the four answers.
+//! Passwords come only from `--secrets-json` and appear in no argument,
+//! output or error.
 use ont_core::schema::{FunctionKind, PropertyType, ScalarType, Schema};
 use ont_pg::ddl::{derived_names, pg_ident, quoted};
 use ont_pg::store::DOMAIN;
 use ont_pg::sync::{Reconciled, copy_domain, reconcile_pg, reconcile_sqlite};
 use ont_pg::{Password, PgConfig, PgConn, PgParam, PgStore, PgStoreConfig};
 use ont_sql::{
-    DomainRead, Head, ObjectViewRow, Refusal, SelectRefusal, SelectRows, SqlCell, StoreBackend,
+    DomainRead, HEADS_BY_KEYS_MAX, Head, HeadWithRow, ObjectViewRow, Refusal, SelectRefusal,
+    SelectRows, SqlCell, StoreBackend,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -19,7 +23,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
-const USAGE: &str = "usage: ont-pg-corpus sync-and-bench --sqlite-dir <dir> --secrets-json <path> [--schema corpus] [--host 127.0.0.1] [--port 5432] [--database corpus] [--runs 5]";
+const USAGE: &str = "usage: ont-pg-corpus sync-and-bench --sqlite-dir <dir> --secrets-json <path> [--schema corpus] [--host 127.0.0.1] [--port 5432] [--database corpus] [--runs 5]
+       ont-pg-corpus bench-reads --sqlite-dir <dir> --secrets-json <path> [--schema corpus] [--host 127.0.0.1] [--port 5432] [--database corpus] [--runs 5]";
 const READER_ROLE: &str = "corpus_reader";
 /// The reader must be refused these base tables with SQLSTATE 42501.
 const READER_DENIED: [&str; 3] = ["heads", "history", "action_log"];
@@ -30,7 +35,17 @@ const PAGE: usize = 1000;
 /// A native key no object has, asked of every reference parameter.
 const ABSENT_KEY: &str = "ont-pg-corpus-absent";
 
+/// The verb of the command line.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Verb {
+    /// R30: copy, reconcile, compare and time.
+    SyncAndBench,
+    /// R32: time and compare the head reads only; nothing is written.
+    BenchReads,
+}
+
 struct Args {
+    verb: Verb,
     sqlite_dir: PathBuf,
     secrets_json: PathBuf,
     schema: String,
@@ -42,10 +57,13 @@ struct Args {
 
 fn parse(argv: &[String]) -> Result<Args, String> {
     let mut it = argv.iter();
-    if it.next().map(String::as_str) != Some("sync-and-bench") {
-        return Err(USAGE.to_string());
-    }
+    let verb = match it.next().map(String::as_str) {
+        Some("sync-and-bench") => Verb::SyncAndBench,
+        Some("bench-reads") => Verb::BenchReads,
+        _ => return Err(USAGE.to_string()),
+    };
     let mut args = Args {
+        verb,
         sqlite_dir: PathBuf::new(),
         secrets_json: PathBuf::new(),
         schema: "corpus".to_string(),
@@ -85,9 +103,9 @@ fn parse(argv: &[String]) -> Result<Args, String> {
     Ok(args)
 }
 
-/// The passwords of `postgres` and of the reader from the secrets file;
-/// no error names a password.
-fn secrets(path: &PathBuf) -> Result<(Password, Password), String> {
+/// The passwords of `postgres` and, when `reader`, of the reader from the
+/// secrets file; no error names a password.
+fn secrets(path: &PathBuf, reader: bool) -> Result<(Password, Option<Password>), String> {
     let mut bytes = std::fs::read(path).map_err(|_| "the secrets file is unreadable")?;
     let parsed: Result<Value, _> = serde_json::from_slice(&bytes);
     bytes.iter_mut().for_each(|b| *b = 0);
@@ -100,7 +118,15 @@ fn secrets(path: &PathBuf) -> Result<(Password, Password), String> {
             .map(Password::new)
             .ok_or_else(|| format!("the secrets file has no password of {name}"))
     };
-    Ok((get("postgres")?, get(READER_ROLE)?))
+    let postgres = get("postgres")?;
+    Ok((
+        postgres,
+        if reader {
+            Some(get(READER_ROLE)?)
+        } else {
+            None
+        },
+    ))
 }
 
 fn ms(start: Instant) -> f64 {
@@ -446,14 +472,9 @@ fn both<T: PartialEq>(
     (equal, median(tl), median(tp))
 }
 
-/// `head` of every key of every type, and every page of every
-/// `object_<type>`, on both sides `runs` times.
-fn bench_reads(
-    schema: &Schema,
-    lite: &ont_sql::Snapshot,
-    pg: &ont_pg::PgSnapshot,
-    runs: usize,
-) -> Result<(Value, bool), String> {
+/// Every head key (a retracted one too) of every object type of the SQLite
+/// snapshot, in type then key order.
+fn head_keys(schema: &Schema, lite: &ont_sql::Snapshot) -> Result<Vec<(String, String)>, String> {
     let mut keys: Vec<(String, String)> = Vec::new();
     for t in schema.object_types.keys() {
         let mut after: Option<String> = None;
@@ -469,6 +490,18 @@ fn bench_reads(
             }
         }
     }
+    Ok(keys)
+}
+
+/// `head` of every key of every type, and every page of every
+/// `object_<type>`, on both sides `runs` times.
+fn bench_reads(
+    schema: &Schema,
+    lite: &ont_sql::Snapshot,
+    pg: &ont_pg::PgSnapshot,
+    runs: usize,
+) -> Result<(Value, bool), String> {
+    let keys = head_keys(schema, lite)?;
     let heads = |snap: &dyn DomainRead| -> Vec<Result<Option<Head>, Refusal>> {
         keys.iter().map(|(t, k)| snap.head(t, k)).collect()
     };
@@ -507,9 +540,114 @@ fn bench_reads(
     Ok((Value::Object(out), ok))
 }
 
+/// The head and history row of each key by `head` then `head_row`: two
+/// reads a key.
+fn heads_by_loop(snap: &dyn DomainRead, keys: &[(String, String)]) -> Vec<HeadWithRow> {
+    keys.iter()
+        .map(|(t, k)| match snap.head(t, k) {
+            Ok(Some(head)) => snap.head_row(&head).map(|row| Some((head, row))),
+            Ok(None) => Ok(None),
+            Err(e) => Err(e),
+        })
+        .collect()
+}
+
+/// The same answers by `heads_by_keys`, `HEADS_BY_KEYS_MAX` keys a call; a
+/// refused call answers its refusal in each of its slots.
+fn heads_by_batch(snap: &dyn DomainRead, keys: &[(String, String)]) -> Vec<HeadWithRow> {
+    let mut out = Vec::with_capacity(keys.len());
+    for chunk in keys.chunks(HEADS_BY_KEYS_MAX) {
+        let pairs: Vec<(&str, &str)> = chunk
+            .iter()
+            .map(|(t, k)| (t.as_str(), k.as_str()))
+            .collect();
+        match snap.heads_by_keys(&pairs) {
+            Ok(answers) => out.extend(answers),
+            Err(e) => out.extend(chunk.iter().map(|_| Err(e.clone()))),
+        }
+    }
+    out
+}
+
+/// The median time of `runs` calls of `read` and the first call's answer.
+fn timed<T>(runs: usize, read: impl Fn() -> T) -> (f64, T) {
+    let start = Instant::now();
+    let first = read();
+    let mut times = vec![ms(start)];
+    for _ in 1..runs {
+        let start = Instant::now();
+        drop(std::hint::black_box(read()));
+        times.push(ms(start));
+    }
+    (median(times), first)
+}
+
+/// The connection settings of `user` on the arguments' server.
+fn wire(args: &Args, user: &str, password: Password) -> PgConfig {
+    let mut wire = PgConfig::new(&args.host, args.port, user, &args.database);
+    wire.password = Some(password);
+    wire.application_name = "ont-pg-corpus".to_string();
+    wire
+}
+
+/// `bench-reads` (R32): no DDL, `TRUNCATE`, `INSERT` or `COPY`; both
+/// stores are only read, PostgreSQL in a read-only snapshot.
+fn run_bench_reads(args: &Args) -> Result<bool, String> {
+    let (postgres, _) = secrets(&args.secrets_json, false)?;
+    let lite_store = ont_sql::Store::open_read_only(&args.sqlite_dir)
+        .map_err(|e| format!("cannot open the SQLite store: {e}"))?;
+    let schema = lite_store
+        .schema_set()
+        .schema(DOMAIN)
+        .cloned()
+        .ok_or("the SQLite store has no domain corpus")?;
+    let lite = lite_store
+        .snapshot(DOMAIN)
+        .map_err(|e| format!("SQLite snapshot: {e}"))?;
+    let keys = head_keys(&schema, &lite)?;
+    let mut config = PgStoreConfig::new(wire(args, "postgres", postgres));
+    config.pg_schema = args.schema.clone();
+    config.reader_role = READER_ROLE.to_string();
+    let store =
+        PgStore::open(config).map_err(|e| format!("cannot open the PostgreSQL store: {e}"))?;
+    let pg = store
+        .snapshot(DOMAIN)
+        .map_err(|e| format!("PostgreSQL snapshot: {e}"))?;
+    let (lite_loop_ms, lite_loop) = timed(args.runs, || heads_by_loop(&lite, &keys));
+    let (lite_batch_ms, lite_batch) = timed(args.runs, || heads_by_batch(&lite, &keys));
+    let (pg_loop_ms, pg_loop) = timed(args.runs, || heads_by_loop(&pg, &keys));
+    let (pg_batch_ms, pg_batch) = timed(args.runs, || heads_by_batch(&pg, &keys));
+    let equal = [&lite_batch, &pg_loop, &pg_batch]
+        .iter()
+        .all(|answer| **answer == lite_loop);
+    if !equal {
+        // The first key whose answers differ, named on standard error.
+        let at = (0..keys.len()).find(|&i| {
+            let a = lite_loop.get(i);
+            a != lite_batch.get(i) || a != pg_loop.get(i) || a != pg_batch.get(i)
+        });
+        if let Some((t, k)) = at.and_then(|i| keys.get(i)) {
+            eprintln!("ont-pg-corpus: the answers of {t} {k} differ");
+        }
+    }
+    let summary = json!({
+        "sqlite": {"loop_ms": lite_loop_ms, "batch_ms": lite_batch_ms},
+        "pg": {"loop_ms": pg_loop_ms, "batch_ms": pg_batch_ms},
+        "keys": keys.len(),
+        "equal": equal,
+        "load_1m": load_1m(),
+    });
+    println!("{summary}");
+    Ok(equal)
+}
+
 fn run(argv: &[String]) -> Result<bool, String> {
     let args = parse(argv)?;
-    let (postgres, reader) = secrets(&args.secrets_json)?;
+    if args.verb == Verb::BenchReads {
+        return run_bench_reads(&args);
+    }
+    let (postgres, reader) = secrets(&args.secrets_json, true)?;
+    let reader = reader.ok_or("the secrets file has no password of corpus_reader")?;
     let lite_store = ont_sql::Store::open_read_only(&args.sqlite_dir)
         .map_err(|e| format!("cannot open the SQLite store: {e}"))?;
     let set = lite_store.schema_set();
@@ -522,9 +660,7 @@ fn run(argv: &[String]) -> Result<bool, String> {
         .snapshot(DOMAIN)
         .map_err(|e| format!("SQLite snapshot: {e}"))?;
 
-    let mut wire = PgConfig::new(&args.host, args.port, "postgres", &args.database);
-    wire.password = Some(postgres);
-    wire.application_name = "ont-pg-corpus".to_string();
+    let wire = wire(&args, "postgres", postgres);
     let mut conn =
         PgConn::connect(&wire).map_err(|e| format!("cannot connect to PostgreSQL: {e}"))?;
     let start = Instant::now();

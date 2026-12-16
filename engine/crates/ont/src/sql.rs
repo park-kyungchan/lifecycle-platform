@@ -1448,6 +1448,35 @@ impl AroundSource for SqlRead<'_> {
             return Ok(None);
         }
         let row = snapshot.head_row(&head).map_err(store_refusal)?;
+        SqlRead::payload(access, head, row)
+    }
+    fn heads_after_access(
+        &self,
+        accesses: &[HeadAccess],
+    ) -> Vec<Result<Option<SchemaHead>, StoreRefusal>> {
+        let asked: Vec<&HeadAccess> = accesses.iter().collect();
+        self.heads_batched(&asked)
+            .into_iter()
+            .zip(accesses)
+            .map(|(answer, access)| match answer {
+                Some(head) => Ok(head),
+                None => self.head_after_access(access),
+            })
+            .collect()
+    }
+    fn null_rule(&self) -> bool {
+        self.null_rule
+    }
+}
+
+impl SqlRead<'_> {
+    /// The payload `head_after_access` answers for `access` from its live
+    /// head and that head's history row.
+    fn payload(
+        access: &HeadAccess,
+        head: Head,
+        row: ont_sql::HistoryRow,
+    ) -> Result<Option<SchemaHead>, StoreRefusal> {
         let observation = Observation {
             revision: row.revision,
             source_revision: row.source_revision,
@@ -1474,8 +1503,60 @@ impl AroundSource for SqlRead<'_> {
             schema_pin: row.schema,
         }))
     }
-    fn null_rule(&self) -> bool {
-        self.null_rule
+
+    /// The answers of `head_after_access` for `accesses`, in order, read by
+    /// one `heads_by_keys` call per `HEADS_BY_KEYS_MAX` accesses asked
+    /// (`specs/ont/read-sql.md` R45): none for an access that answers none
+    /// without a read. An access whose answer is not a payload or none
+    /// read this way (a refused slot, a refused call) is left undecided
+    /// (`None`), for the caller to read singly, so that every refusal is
+    /// the one the single read answers.
+    fn heads_batched(&self, accesses: &[&HeadAccess]) -> Vec<Option<Option<SchemaHead>>> {
+        let mut out: Vec<Option<Option<SchemaHead>>> = (0..accesses.len()).map(|_| None).collect();
+        let Some((snapshot, schema)) = self.source else {
+            return accesses.iter().map(|_| Some(None)).collect();
+        };
+        let mut asked = Vec::new();
+        for (i, access) in accesses.iter().enumerate() {
+            let id = &access.id;
+            if access.retracted
+                || id.namespace != schema.namespace
+                || id.object_type.is_empty()
+                || id.native_key.is_empty()
+            {
+                out[i] = Some(None);
+            } else {
+                asked.push(i);
+            }
+        }
+        for chunk in asked.chunks(ont_sql::HEADS_BY_KEYS_MAX) {
+            let keys: Vec<(&str, &str)> = chunk
+                .iter()
+                .map(|&i| {
+                    let id = &accesses[i].id;
+                    (id.object_type.as_str(), id.native_key.as_str())
+                })
+                .collect();
+            let Ok(found) = snapshot.heads_by_keys(&keys) else {
+                continue;
+            };
+            if found.len() != chunk.len() {
+                continue;
+            }
+            for (&i, slot) in chunk.iter().zip(found) {
+                let access = accesses[i];
+                let answer = match slot {
+                    Ok(None) => Ok(None),
+                    Ok(Some((head, _))) if head.retracted || head.scope != access.scope => Ok(None),
+                    Ok(Some((head, row))) => SqlRead::payload(access, head, row),
+                    Err(_) => continue,
+                };
+                if let Ok(answer) = answer {
+                    out[i] = Some(answer);
+                }
+            }
+        }
+        out
     }
 }
 
@@ -1517,6 +1598,12 @@ impl AroundSource for Narrowed<'_> {
     }
     fn head_after_access(&self, access: &HeadAccess) -> Result<Option<SchemaHead>, StoreRefusal> {
         self.read.head_after_access(access)
+    }
+    fn heads_after_access(
+        &self,
+        accesses: &[HeadAccess],
+    ) -> Vec<Result<Option<SchemaHead>, StoreRefusal>> {
+        self.read.heads_after_access(accesses)
     }
     fn null_rule(&self) -> bool {
         AroundSource::null_rule(self.read)
@@ -1610,6 +1697,40 @@ fn file_head(
     file_read(set, file, schema)
         .head_after_access(access)
         .map_err(store_err)
+}
+
+/// `fetch_heads` of an action source with `parts` (`specs/ont/read-sql.md`
+/// R45): the accesses of each declared type read by `heads_batched` over
+/// the file of its domain, as `file_head` answers them (the scope and
+/// retraction a batched head carries are those `file_access` reads, in the
+/// same snapshot), and every access left undecided read by `fetch_head`.
+macro_rules! fetch_heads_by_type {
+    ($source:ident, $accesses:ident) => {{
+        let mut out: Vec<Option<Option<SchemaHead>>> = (0..$accesses.len()).map(|_| None).collect();
+        let mut types: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        for (i, access) in $accesses.iter().enumerate() {
+            types
+                .entry(access.id.object_type.as_str())
+                .or_default()
+                .push(i);
+        }
+        for (ty, indexes) in types {
+            if let Ok((set, Some((file, schema)))) = $source.parts(ty) {
+                let group: Vec<&HeadAccess> = indexes.iter().map(|&i| &$accesses[i]).collect();
+                let answers = file_read(set, file, schema).heads_batched(&group);
+                for (&i, answer) in indexes.iter().zip(answers) {
+                    out[i] = answer;
+                }
+            }
+        }
+        out.into_iter()
+            .zip($accesses)
+            .map(|(answer, access)| match answer {
+                Some(head) => Ok(head),
+                None => $source.fetch_head(access),
+            })
+            .collect()
+    }};
 }
 
 /// The candidates of `ty` whose `via` holds `target`, as the present core's
@@ -1706,6 +1827,9 @@ impl SnapshotSource for SqlActionRead<'_> {
             (set, Some((file, schema))) => file_head(set, file, schema, access),
             (_, None) => Ok(None),
         }
+    }
+    fn fetch_heads(&mut self, accesses: &[HeadAccess]) -> Vec<Result<Option<SchemaHead>, Failure>> {
+        fetch_heads_by_type!(self, accesses)
     }
     fn fetch_linked(
         &mut self,
@@ -1884,6 +2008,9 @@ impl SnapshotSource for SqlActionTx<'_, '_> {
             (set, Some((file, schema))) => file_head(set, file, schema, access),
             (_, None) => Ok(None),
         }
+    }
+    fn fetch_heads(&mut self, accesses: &[HeadAccess]) -> Vec<Result<Option<SchemaHead>, Failure>> {
+        fetch_heads_by_type!(self, accesses)
     }
     fn fetch_linked(
         &mut self,

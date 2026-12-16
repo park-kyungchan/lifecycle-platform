@@ -10,7 +10,8 @@ use ont_pg::sync::{copy_domain, reconcile_pg, reconcile_sqlite};
 use ont_pg::wire::{OID_BOOL, OID_FLOAT8, OID_INT4, OID_INT8, OID_JSONB, OID_NUMERIC, OID_TEXT};
 use ont_pg::{Password, PgConfig, PgConn, PgStore, PgStoreConfig, install_ddl};
 use ont_sql::{
-    ActionRow, DomainRead, DomainWrite, Edit, FnCall, Install, SelectRefusal, SqlCell, StoreBackend,
+    ActionRow, DomainRead, DomainWrite, Edit, FnCall, HEADS_BY_KEYS_MAX, Install, SelectRefusal,
+    SqlCell, StoreBackend,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -962,6 +963,301 @@ fn reads_decode_the_rows_of_the_schema() {
     let provenance = snap.latest_install_provenance().unwrap();
     assert_eq!(provenance.source_repository.as_deref(), Some("repo"));
     assert_eq!(provenance.source_commit, None);
+}
+
+/// The history row of the head `a` of the tests of `heads_by_keys`, in
+/// `ROW_SQL`'s columns from `h.sequence` on.
+fn row_a() -> Vec<Option<&'static str>> {
+    vec![
+        Some("7"),
+        Some("publication"),
+        Some("a"),
+        Some("r1"),
+        Some("src-r1"),
+        Some("10"),
+        Some("20"),
+        Some("initial"),
+        None,
+        Some("complete"),
+        Some("{\"path\": {\"kind\": \"value\", \"value\": \"a.md\"}}"),
+        Some("{\"artifact_sha256\": \"0000\", \"pointer\": \"/r1\"}"),
+        Some("30"),
+        Some("2"),
+        Some("abc"),
+    ]
+}
+const HISTORY_COLUMNS: [(&str, u32); 15] = [
+    ("sequence", OID_INT8),
+    ("type", OID_TEXT),
+    ("key", OID_TEXT),
+    ("revision", OID_TEXT),
+    ("source_revision", OID_TEXT),
+    ("observed_at", OID_INT8),
+    ("fresh_until", OID_INT8),
+    ("change", OID_TEXT),
+    ("supersedes", OID_TEXT),
+    ("coverage", OID_TEXT),
+    ("fields", OID_TEXT),
+    ("lineage", OID_TEXT),
+    ("ingested_at", OID_INT8),
+    ("schema_version", OID_INT8),
+    ("sha256", OID_TEXT),
+];
+
+#[test]
+fn heads_by_keys_one_round_trip() {
+    // spec: specs/ont/store-pg.md#R31
+    let scope_text = serde_json::to_string(&scope()).unwrap();
+    let st = scope_text.clone();
+    let mock = corpus_mock(move |sql, params| {
+        let st = st.as_str();
+        let fields = "{\"path\": {\"kind\": \"value\", \"value\": \"a.md\"}}";
+        let head = [Some(fields), Some("r1"), Some("7"), Some(st), Some("f")];
+        if sql.starts_with("SELECT fields::text,revision,sequence,scope,retracted") {
+            let found = params.get(1).and_then(|p| p.as_deref()) == Some("a");
+            let cells: &[&[Option<&str>]] = if found { &[&head] } else { &[] };
+            return rows(
+                &[
+                    ("fields", OID_TEXT),
+                    ("revision", OID_TEXT),
+                    ("sequence", OID_INT8),
+                    ("scope", OID_TEXT),
+                    ("retracted", OID_BOOL),
+                ],
+                cells,
+            );
+        }
+        if sql.starts_with("SELECT h.sequence") {
+            return rows(&HISTORY_COLUMNS, &[&row_a()]);
+        }
+        if sql.starts_with("SELECT k.i,") {
+            let mut columns = vec![
+                ("i", OID_INT8),
+                ("fields", OID_TEXT),
+                ("revision", OID_TEXT),
+                ("sequence", OID_INT8),
+                ("scope", OID_TEXT),
+                ("retracted", OID_BOOL),
+            ];
+            columns.extend(HISTORY_COLUMNS);
+            let at = |i: &'static str, scope: &str| -> Vec<Option<String>> {
+                let mut r = vec![
+                    Some(i),
+                    Some(fields),
+                    Some("r1"),
+                    Some("7"),
+                    Some(scope),
+                    Some("f"),
+                ];
+                r.extend(row_a());
+                r.into_iter().map(|c| c.map(str::to_string)).collect()
+            };
+            // The rows come in no order of the keys; the pair 4's scope
+            // does not decode.
+            return Reply::Rows(columns, vec![at("3", st), at("1", st), at("4", "{}")]);
+        }
+        Reply::Done("OK")
+    });
+    let store = PgStore::open(mock.config()).unwrap();
+    let snap = store.snapshot(DOMAIN).unwrap();
+    let keys = [
+        ("publication", "a"),
+        ("publication", "absent"),
+        ("publication", "a"),
+        ("publication", "q\"o\\te"),
+    ];
+    mock.clear();
+    let got = snap.heads_by_keys(&keys).unwrap();
+    // One extended query for every pair, the pairs as two text[] parameters.
+    let seen = mock.seen();
+    assert_eq!(seen.len(), 1, "{:#?}", mock.sqls());
+    assert!(seen[0].sql.contains(
+        "FROM unnest($1::text[],$2::text[]) WITH ORDINALITY AS k(t,ky,i) JOIN \"corpus\".heads hd"
+    ));
+    assert_eq!(
+        seen[0].params,
+        [
+            Some("{\"publication\",\"publication\",\"publication\",\"publication\"}".into()),
+            Some("{\"a\",\"absent\",\"a\",\"q\\\"o\\\\te\"}".into()),
+        ]
+    );
+    assert_eq!(got.len(), 4);
+    // Each slot answers as head then head_row of its pair.
+    let head = snap.head("publication", "a").unwrap().unwrap();
+    let row = snap.head_row(&head).unwrap();
+    assert_eq!(got[0], Ok(Some((head, row))));
+    assert_eq!(got[1], Ok(None));
+    assert_eq!(got[2], got[0]);
+    assert_eq!(got[3].as_ref().unwrap_err().code, "store_failure");
+    // More pairs than the bound are refused before any statement.
+    mock.clear();
+    let many = vec![("publication", "a"); HEADS_BY_KEYS_MAX + 1];
+    assert_eq!(
+        snap.heads_by_keys(&many).unwrap_err().code,
+        "limit_too_large"
+    );
+    assert_eq!(snap.heads_by_keys(&[]).unwrap(), Vec::new());
+    assert!(mock.seen().is_empty(), "{:#?}", mock.sqls());
+}
+
+/// The text cells of a SQLite row as the mock sends them.
+fn text_cells(r: &ont_sql::rusqlite::Row<'_>, n: usize) -> Vec<Option<String>> {
+    (0..n)
+        .map(
+            |i| match r.get::<_, ont_sql::rusqlite::types::Value>(i).unwrap() {
+                ont_sql::rusqlite::types::Value::Integer(n) => Some(n.to_string()),
+                ont_sql::rusqlite::types::Value::Text(t) => Some(t),
+                _ => None,
+            },
+        )
+        .collect()
+}
+
+// spec: specs/ont/store-pg.md#R32
+#[test]
+fn bench_reads_compares_both_stores_and_writes_nothing() {
+    let bin = env!("CARGO_BIN_EXE_ont-pg-corpus");
+    let usage = std::process::Command::new(bin).output().unwrap();
+    assert!(String::from_utf8_lossy(&usage.stderr).contains("bench-reads --sqlite-dir"));
+
+    let temp = Temp::new();
+    let store_dir = temp.0.join("store");
+    std::fs::create_dir(&store_dir).unwrap();
+    // The PostgreSQL side answers the head and history row the SQLite file
+    // holds.
+    let (head, history) = {
+        let store = scratch_store(&store_dir);
+        let snapshot = store.snapshot(DOMAIN).unwrap();
+        let lite = snapshot.connection();
+        let mut head = lite
+            .query_row(
+                "SELECT fields,revision,sequence,scope,retracted FROM heads WHERE type='publication' AND key='item-1'",
+                [],
+                |r| Ok(text_cells(r, 5)),
+            )
+            .unwrap();
+        head[4] = Some(
+            if head[4].as_deref() == Some("1") {
+                "t"
+            } else {
+                "f"
+            }
+            .to_string(),
+        );
+        let history = lite
+            .query_row(
+                "SELECT h.sequence,h.type,h.key,h.revision,h.source_revision,h.observed_at,h.fresh_until,h.change,h.supersedes,h.coverage,h.fields,h.lineage,h.ingested_at,h.schema_version,s.sha256 FROM history h LEFT JOIN schema_installs s ON s.version=h.schema_version ORDER BY h.sequence DESC LIMIT 1",
+                [],
+                |r| Ok(text_cells(r, 15)),
+            )
+            .unwrap();
+        (head, history)
+    };
+    let secrets = temp.0.join("secrets.json");
+    // The postgres password alone suffices.
+    std::fs::write(&secrets, json!({"postgres": PASSWORD}).to_string()).unwrap();
+    let mock_of = |found: bool| {
+        let (head, history) = (head.clone(), history.clone());
+        corpus_mock(move |sql, params| {
+            let head_columns = [
+                ("fields", OID_TEXT),
+                ("revision", OID_TEXT),
+                ("sequence", OID_INT8),
+                ("scope", OID_TEXT),
+                ("retracted", OID_BOOL),
+            ];
+            if sql.starts_with("SELECT fields::text,revision,sequence,scope,retracted") {
+                let cells = if found { vec![head.clone()] } else { vec![] };
+                return Reply::Rows(head_columns.to_vec(), cells);
+            }
+            if sql.starts_with("SELECT h.sequence") {
+                return Reply::Rows(HISTORY_COLUMNS.to_vec(), vec![history.clone()]);
+            }
+            if sql.starts_with("SELECT k.i,") {
+                let mut columns = vec![("i", OID_INT8)];
+                columns.extend(head_columns);
+                columns.extend(HISTORY_COLUMNS);
+                let n = params[1].as_deref().unwrap_or("{}").split(',').count();
+                let cells = (1..=n)
+                    .filter(|_| found)
+                    .map(|i| {
+                        let mut row = vec![Some(i.to_string())];
+                        row.extend(head.clone());
+                        row.extend(history.clone());
+                        row
+                    })
+                    .collect();
+                return Reply::Rows(columns, cells);
+            }
+            Reply::Done("OK")
+        })
+    };
+    let run = |port: u16| {
+        std::process::Command::new(bin)
+            .args(["bench-reads", "--sqlite-dir"])
+            .arg(&store_dir)
+            .arg("--secrets-json")
+            .arg(&secrets)
+            .args(["--port", &port.to_string(), "--runs", "3"])
+            .output()
+            .unwrap()
+    };
+    for found in [true, false] {
+        let mock = mock_of(found);
+        let out = run(mock.port);
+        let (stdout, stderr) = (
+            String::from_utf8_lossy(&out.stdout).to_string(),
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(if found { 0 } else { 1 }),
+            "{stderr}"
+        );
+        let summary: Value = serde_json::from_str(stdout.trim()).unwrap();
+        assert_eq!(summary["keys"], 1);
+        assert_eq!(summary["equal"], found);
+        for side in ["sqlite", "pg"] {
+            for time in ["loop_ms", "batch_ms"] {
+                assert!(summary[side][time].is_number(), "{summary}");
+            }
+        }
+        assert!(summary.get("load_1m").is_some());
+        if !found {
+            assert!(stderr.contains("publication item-1 differ"), "{stderr}");
+        }
+        // Each run is one head and one head_row a key in the loop and one
+        // batched query; nothing is written.
+        let sqls = mock.sqls();
+        let count = |prefix: &str| sqls.iter().filter(|s| s.starts_with(prefix)).count();
+        assert_eq!(count("SELECT k.i,"), 3, "{sqls:#?}");
+        assert_eq!(count("SELECT fields::text,revision"), 3, "{sqls:#?}");
+        assert_eq!(count("SELECT h.sequence"), if found { 3 } else { 0 });
+        for word in [
+            "CREATE",
+            "TRUNCATE",
+            "INSERT",
+            "COPY",
+            "ALTER",
+            "DROP",
+            "GRANT",
+            "ANALYZE",
+            "SELECT setval",
+        ] {
+            assert!(sqls.iter().all(|s| !s.contains(word)), "{word}: {sqls:#?}");
+        }
+        assert!(sqls.iter().any(|s| s.contains("READ ONLY")), "{sqls:#?}");
+        for text in [stdout, stderr] {
+            assert!(!text.contains(PASSWORD));
+        }
+    }
+    // A secrets file without the postgres password is a usage failure.
+    std::fs::write(&secrets, json!({"corpus_reader": PASSWORD}).to_string()).unwrap();
+    let out = run(1);
+    let err = String::from_utf8_lossy(&out.stderr).to_string();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(err.contains("no password of postgres"), "{err}");
+    assert!(!err.contains(PASSWORD));
 }
 
 // spec: specs/ont/store-pg.md#R29
