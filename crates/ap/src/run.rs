@@ -2876,9 +2876,11 @@ struct Seen {
     /// The tokens of this launch read from the stream as the lines arrive: input, output, cache
     /// reads and cache creation. A Claude launch sums its assistant messages (`claude_tokens`
     /// keeps what each message id gave), a Codex launch its turns, an `agy` launch the
-    /// conversation's usage less `agy_before`, the tokens of the conversation before the launch.
+    /// steps' usage (the greatest read for each step index, floored by the result's conversation
+    /// usage less `agy_before`, the tokens of the conversation before the launch).
     streamed: u64,
     claude_tokens: std::collections::HashMap<String, u64>,
+    agy_tokens: std::collections::HashMap<u64, u64>,
     agy_before: u64,
 }
 impl Seen {
@@ -2887,7 +2889,7 @@ impl Seen {
     }
     /// The tokens of the call so far.
     fn total(&self) -> u64 {
-        self.before + self.streamed
+        self.before.saturating_add(self.streamed)
     }
     /// The call's sum has passed the role's ceiling.
     fn over(&self) -> bool {
@@ -2947,9 +2949,31 @@ impl Seen {
             None => self.streamed = self.streamed.saturating_add(tokens),
         }
     }
-    /// The usage an `agy` line reports for the conversation (`step_update.usage` or
-    /// `result.usage`): this launch's tokens are the conversation's, less those before it.
-    fn agy_usage(&mut self, u: &Value) {
+    /// The usage of an `agy` step (`step_update.usage` is the step's own): counted once per step
+    /// index, the greatest sum read for it.
+    fn agy_step_usage(&mut self, step: &Value) {
+        let u = &step["usage"];
+        if !u.is_object() {
+            return;
+        }
+        let n = |k: &str| u[k].as_u64().unwrap_or(0);
+        let tokens = n("input_tokens")
+            .saturating_add(n("output_tokens"))
+            .saturating_add(n("cache_read_tokens"));
+        match step["step_index"].as_u64() {
+            Some(idx) => {
+                let seen = self.agy_tokens.entry(idx).or_insert(0);
+                if tokens > *seen {
+                    self.streamed = self.streamed.saturating_add(tokens - *seen);
+                    *seen = tokens;
+                }
+            }
+            None => self.streamed = self.streamed.saturating_add(tokens),
+        }
+    }
+    /// The usage of an `agy` result is the conversation's: this launch's tokens are those less the
+    /// ones before it, which floors what the steps gave.
+    fn agy_result_usage(&mut self, u: &Value) {
         if !u.is_object() {
             return;
         }
@@ -2971,7 +2995,7 @@ impl Seen {
             }
             Some("step_update") => {
                 let su = &e["step_update"];
-                self.agy_usage(&su["usage"]);
+                self.agy_step_usage(su);
                 self.worked |= su["step_type"] == "tool";
                 if su["step_type"] == "agent_response"
                     && let (Some(idx), Some(delta)) =
@@ -2989,7 +3013,7 @@ impl Seen {
                 let last_text = std::mem::take(&mut self.agy_text);
                 self.agy_step = None;
                 let r = &e["result"];
-                self.agy_usage(&r["usage"]);
+                self.agy_result_usage(&r["usage"]);
                 let n = |k: &str| r["usage"][k].as_u64().unwrap_or(0);
                 let own = |v: u64, i: usize| self.spent.map(|s| v.saturating_sub(s[i]));
                 let done = r["status"] == "SUCCESS";
@@ -4738,7 +4762,10 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                 last = record;
                 ask_spent = true;
             }
-            lost = clean && (last["state"] != "ok" || !last["patch_reason"].is_null());
+            // A launch ended at its token ceiling is not made again here (R86).
+            let at_ceiling = last["unmet"] == "token_ceiling" || !last["token_ceiling"].is_null();
+            lost =
+                clean && !at_ceiling && (last["state"] != "ok" || !last["patch_reason"].is_null());
             // An author's launch on the PC that ended other than `ok` gives no patch (R84).
             if lost && author && last["patch_reason"].is_null() {
                 last["patch_reason"] = json!("launch");

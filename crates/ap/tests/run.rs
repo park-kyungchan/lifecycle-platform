@@ -11253,6 +11253,12 @@ case $(cat "$here/mode" 2>/dev/null) in
   # The fake clock moves 120 s, so the launch on the PC ends `timeout` at `ap run`'s next poll.
   hang) init; echo 120 > @T@/clock; sleep 600 ;;
   nores) exit 1 ;;
+  # Two messages of 600000 cache reads each, then a session that waits (the token ceiling, R86).
+  tokens) init
+    for m in m1 m2; do
+      printf '{"type":"assistant","message":{"id":"%s","role":"assistant","content":[{"type":"text","text":"working"}],"usage":{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":600000,"cache_creation_input_tokens":0}},"session_id":"%s"}\n' "$m" "$sid"
+    done
+    sleep 600 ;;
   firstline) init; if [ "$resumed" = 1 ]; then result 'Verdict: accept\nhead'; else result 'no verdict here'; fi ;;
   build) init
     ap check "$PWD" -- sh -c 'echo "$AP_CHECK_HOST $CARGO_INCREMENTAL" > "$PWD/built"; exit 7'; echo $? > "$here/build.rc"
@@ -17522,4 +17528,69 @@ fn a_role_without_a_ceiling_runs_on() {
         assert!(v.get("token_ceiling").is_none(), "{v}");
         assert_eq!(std::fs::read_to_string(f.p(&out)).unwrap(), "Done.");
     }
+}
+
+// spec: specs/ap/run.md#R86
+#[test]
+fn stage_tokens_ceiling_on_a_launch_on_the_pc_is_not_made_again_here() {
+    let mut f = Fake::new();
+    f.pc();
+    f.pc_mode("tokens");
+    let mut policy = f.open_policy();
+    policy["hosts"] = f.hosts(true);
+    policy["stage_tokens"] = json!({"verifier": 1_000_000});
+    f.policy_is(&policy);
+    let (v, status) = f.run(&f.look("x.md")).unwrap();
+    assert_eq!(
+        (status, v["state"].as_str(), v["unmet"].as_str()),
+        (3, Some("failed"), Some("token_ceiling")),
+        "{v}"
+    );
+    assert_eq!(
+        v["token_ceiling"],
+        json!({"limit": 1_000_000, "spent": 1_200_000}),
+        "{v}"
+    );
+    // One launch, on the PC: no second launch here, no pc_lost.
+    assert_eq!(v["host"], "pc", "{v}");
+    assert!(v["host_reason"] != "pc_lost", "{v}");
+    assert_eq!(v["attempts"].as_array().unwrap().len(), 1, "{v}");
+    assert_eq!(f.ts_launches().len(), 1, "{:?}", f.ts_launches());
+}
+
+/// The lines of an `agy` step that reports its own usage.
+fn agy_step(idx: u64, input: u64, cache: u64) -> Value {
+    json!({"event":"step_update","step_update":{"conversation_id":"c","step_index":idx,
+        "state":"DONE","step_type":"agent_response","text_delta":"w",
+        "usage":{"input_tokens":input,"output_tokens":1000,"cache_read_tokens":cache}}})
+}
+
+// spec: specs/ap/run.md#R86
+#[test]
+fn stage_tokens_ceiling_sums_the_steps_of_an_agy_launch() {
+    let mut f = Fake::new();
+    // Four steps of 351000 tokens each (1404000 in all) and then a launch that waits: the sum of
+    // the steps passes the ceiling before any result line.
+    let steps: Vec<Value> = (1..=4).map(|i| agy_step(i, 100_000, 250_000)).collect();
+    f.agy_lines_then(&steps, true, 0);
+    let mut policy = f.open_policy();
+    policy["models"]["allowed"] = json!([AGY_MODEL]);
+    policy["accounts"] = json!({"agy": [f.agy_home("g1")]});
+    policy["stage_tokens"] = json!({"implementer": 1_000_000});
+    f.policy_is(&policy);
+    let mut r = f.agy_limited("o.md");
+    r["role"] = json!("implementer");
+    r["timeout_seconds"] = json!(30);
+    let (v, status) = f.run(&r).unwrap();
+    assert_eq!(
+        (status, v["state"].as_str(), v["unmet"].as_str()),
+        (3, Some("failed"), Some("token_ceiling")),
+        "{v}"
+    );
+    assert_eq!(v["token_ceiling"]["limit"], 1_000_000, "{v}");
+    assert!(
+        v["token_ceiling"]["spent"].as_u64().unwrap() > 1_000_000,
+        "{v}"
+    );
+    assert!(f.alive.is_empty(), "{:?}", f.alive);
 }
