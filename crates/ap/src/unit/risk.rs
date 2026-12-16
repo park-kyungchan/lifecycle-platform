@@ -232,11 +232,21 @@ mod tests {
             .filter_map(Value::as_str)
             .map(str::to_owned)
             .collect();
-        assert_eq!(guarded.len(), 81, "the guarded list is read");
-        // The added control paths (work, frames, build inputs, toolchain) are listed.
+        assert_eq!(guarded.len(), 61, "the guarded list is read");
+        // The whole ap source tree is guarded by one pattern, with no narrower entry under it.
+        assert!(
+            guarded.iter().any(|g| g == "crates/ap/src/**"),
+            "crates/ap/src/** is listed"
+        );
+        assert!(
+            guarded
+                .iter()
+                .all(|g| g == "crates/ap/src/**" || !g.starts_with("crates/ap/src/")),
+            "no other entry begins with crates/ap/src/"
+        );
+        // The build inputs and toolchain outside crates/ap/src/ are listed by name; paths under
+        // crates/ap/src/ are guarded through crates/ap/src/** (classified below).
         for pattern in [
-            "crates/ap/src/work.rs",
-            "crates/ap/src/unit/frames/**",
             "crates/ap/Cargo.toml",
             "crates/ap/build.rs",
             "rust-toolchain.toml",
@@ -263,8 +273,11 @@ mod tests {
                 "{path} should be guarded"
             );
         }
-        // Removed non-control paths are no longer guarded.
-        let unguarded = json!({"class": "contract", "kind": "rust", "write_set": ["crates/ap/src/status/quota.rs"], "estimate_lines": 10});
+        // Every file under crates/ap/src/ is guarded, listed or not.
+        let u = json!({"class": "contract", "kind": "rust", "write_set": ["crates/ap/src/status/quota.rs"], "estimate_lines": 10});
+        assert_eq!(classify(&u, &guarded), RiskTier::High);
+        // A path outside the guarded set is not.
+        let unguarded = json!({"class": "contract", "kind": "rust", "write_set": ["crates/other/src/lib.rs"], "estimate_lines": 10});
         assert_eq!(classify(&unguarded, &guarded), RiskTier::Medium);
         let u = json!({"class": "contract", "kind": "rust", "write_set": ["specs/ap/measure.md"], "estimate_lines": 10});
         assert_eq!(classify(&u, &guarded), RiskTier::High);
