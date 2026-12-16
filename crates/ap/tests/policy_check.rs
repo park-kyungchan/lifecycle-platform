@@ -429,6 +429,57 @@ fn api_key_accounts_of_each_form() {
     assert_eq!(first(json!({"/ok": stage, "/bad": batch})), entry("/bad"));
 }
 
+// spec: specs/ap/policy.md#R29
+#[test]
+fn stage_tokens_of_each_form() {
+    let plain = check(&Fake::json(&host()), None).unwrap();
+    // The tracked shape: valid roles and bounds pass, with the readers and the answer's shape as before.
+    let mut p = host();
+    p["stage_tokens"] = json!({"implementer": 40000000, "fixer": 1000000, "verifier": 2000000000,
+        "reviewer": 20000000, "writer": 5000000});
+    let with = check(&Fake::json(&p), None).unwrap();
+    assert_eq!(with["readers"], plain["readers"]);
+    assert_eq!(with["status"], "ok");
+    // A member with fewer roles, or none, passes: an absent role is no ceiling.
+    p["stage_tokens"] = json!({"verifier": 1000000});
+    assert_eq!(check(&Fake::json(&p), None).unwrap()["status"], "ok");
+    p["stage_tokens"] = json!({});
+    assert_eq!(check(&Fake::json(&p), None).unwrap()["status"], "ok");
+    // Each other form is `policy_invalid` of the reader `models`, its detail beginning `stage_tokens`.
+    let begins = |v: Value| {
+        let (reader, code, field, detail) = refused("stage_tokens", v);
+        assert_eq!(
+            (reader, code.as_str(), field.as_str()),
+            (Some("models"), "policy_invalid", "policy")
+        );
+        assert!(
+            detail.as_str().unwrap().starts_with("stage_tokens"),
+            "{detail}"
+        );
+    };
+    for value in [json!("on"), json!([40000000]), json!(null), json!(7)] {
+        begins(value);
+    }
+    for key in ["planner", "", "Implementer", "reviewers"] {
+        begins(json!({ (key): 40000000 }));
+    }
+    for value in [
+        json!(0),
+        json!(999999),
+        json!(2000000001),
+        json!(-1),
+        json!(40000000.5),
+        json!("40000000"),
+        json!(null),
+        json!(true),
+        json!([40000000]),
+    ] {
+        begins(json!({"implementer": value.clone()}));
+    }
+    // One bad entry beside good ones refuses the member.
+    begins(json!({"implementer": 40000000, "fixer": 5}));
+}
+
 // spec: specs/ap/policy.md#R12
 // spec: specs/ap/policy.md#R12
 // spec: specs/ap/policy.md#R13

@@ -731,6 +731,21 @@ fn said<T>(cause: &str, detail: impl ToString, reply: String) -> Step<T> {
 fn stop<T>(cause: &str, detail: impl ToString) -> Step<T> {
     Err(Halt::Stop(cause.to_owned(), detail.to_string()))
 }
+/// A stage record `ap run` ended at the token ceiling of its role (`specs/ap/run.md` R86): the unit
+/// stops `token_ceiling` with the role, the limit, the sum and the record, and runs nothing more
+/// for it (`specs/ap/unit-run.md`); the worktree and the branch stay as they are.
+fn ceiling(role: &str, rec: &Value, out: &str) -> Step<()> {
+    if rec["unmet"] != "token_ceiling" {
+        return Ok(());
+    }
+    let detail = json!({
+        "role": role,
+        "limit": rec["token_ceiling"]["limit"],
+        "spent": rec["token_ceiling"]["spent"],
+        "record": format!("{out}.run.json"),
+    });
+    stop("token_ceiling", detail)
+}
 fn failed<T>(code: &'static str, field: &str, detail: Value) -> Step<T> {
     Err(Halt::Fail(fail(code, field, detail)))
 }
@@ -2904,6 +2919,8 @@ impl Run {
             self.done.credentials.push(admitted);
             // The stage's commits reach `<G>` before anything reads the branch (R51).
             self.import(s)?;
+            // A stage ended at its token ceiling is not run again, resumed or settled.
+            ceiling(role, &rec, &out)?;
             if role == "fixer" {
                 self.done.fixer_answer = Some(out.clone());
             }
@@ -3949,6 +3966,10 @@ impl Run {
             self.record_head(s, number, &now, session.as_deref(), None)?;
             let detail = json!({"review": review, "head": now, "worktree": t.shown()});
             return stop("verifier_wrote", detail);
+        }
+        if let Err(h) = ceiling("verifier", &rec, &out) {
+            self.close(s, &review, abandon())?;
+            return Err(h);
         }
         let bytes = std::fs::read(&out).unwrap_or_default();
         let sha = digest(&bytes);

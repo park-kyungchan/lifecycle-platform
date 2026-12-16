@@ -286,6 +286,30 @@ fn member_object<'a>(
     Ok(Some(m))
 }
 
+/// The roles `stage_tokens` may name (`specs/ap/policy.md` R29).
+pub const STAGE_TOKEN_ROLES: [&str; 5] = ["implementer", "fixer", "verifier", "reviewer", "writer"];
+/// The least and the most a ceiling of `stage_tokens` may be (R29).
+const STAGE_TOKENS_RANGE: std::ops::RangeInclusive<u64> = 1_000_000..=2_000_000_000;
+
+/// The optional top-level member `stage_tokens` (R29): the token ceiling of a stage run by role, in
+/// the order of the keys. Absent: no ceiling for any role. Any other form is `policy_invalid`, the
+/// detail beginning with `stage_tokens`.
+pub fn stage_tokens(policy: &Value) -> Result<Vec<(String, u64)>, Failure> {
+    let Some(all) = member_object(policy, "stage_tokens", &STAGE_TOKEN_ROLES)? else {
+        return Ok(vec![]);
+    };
+    all.iter()
+        .map(
+            |(role, v)| match v.as_u64().filter(|n| STAGE_TOKENS_RANGE.contains(n)) {
+                Some(n) => Ok((role.clone(), n)),
+                None => Err(invalid(format!(
+                    "stage_tokens.{role} is not an integer from 1000000 to 2000000000"
+                ))),
+            },
+        )
+        .collect()
+}
+
 /// The optional top-level member `roles` (R25): each lead role's entry, in the order of the keys.
 pub fn roles(policy: &Value) -> Result<Vec<(String, RolePolicy)>, Failure> {
     let Some(all) = member_object(policy, "roles", &ROLE_NAMES)? else {

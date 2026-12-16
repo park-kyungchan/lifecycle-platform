@@ -11464,3 +11464,94 @@ fn resume_after_push_failed_pushes_ahead_branch_and_opens_pr() {
     // Verifier review ran (not bypassed).
     assert!(!a["reviews"].as_array().unwrap().is_empty(), "{a}");
 }
+
+/// A fake `claude` of the stage scripts (`fixtures/fake-claude.sh`'s mode `script`) whose launch <n>
+/// passes a ceiling of 1000000 tokens when the file `over-<n>` exists: the step's own work is done
+/// first, then two messages of 600015 tokens each (cache reads and creation among them) are
+/// streamed and the session waits, as one that has more to do does.
+const FAKE_OVER: &str = r#"#!/usr/bin/env bash
+here=$(cd "$(dirname "$0")" && pwd)
+n=$(( $(cat "$here/count" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$here/count"
+printf '%s|%s\n' "$CLAUDE_CONFIG_DIR" "$*" >> "$here/calls.log"
+cat > "$here/prompt.$n"
+case $CLAUDE_CONFIG_DIR in */homes/*) CLAUDE_CONFIG_DIR=${CLAUDE_CONFIG_DIR%/homes/*} ;; esac
+sid=; prev=; for a in "$@"; do case "$prev" in --session-id|--resume) sid=$a ;; esac; prev=$a; done
+printf '{"type":"system","subtype":"init","session_id":"%s","mcp_servers":[]}\n' "$sid"
+printf '{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"true"}}]},"session_id":"%s"}\n' "$sid"
+text=$(bash "$here/script-$(basename "$CLAUDE_CONFIG_DIR").sh")
+msg() { printf '{"type":"assistant","message":{"id":"%s","role":"assistant","content":[{"type":"text","text":"working"}],"usage":{"input_tokens":5,"output_tokens":10,"cache_read_input_tokens":600000,"cache_creation_input_tokens":0}},"session_id":"%s"}\n' "$1" "$sid"; }
+if [ -f "$here/over-$n" ]; then
+  msg m1; msg m2
+  /bin/bash -c 'sleep 600; :' & wait $!
+fi
+python3 -I -c 'import json,sys; print(json.dumps({"type":"result","subtype":"success","is_error":False,"num_turns":2,"result":sys.argv[1],"session_id":sys.argv[2],"usage":{"input_tokens":1,"output_tokens":1},"permission_denials":[]}))' "$text" "$sid"
+"#;
+
+impl F {
+    fn fake_over(&self, launches: &[usize]) {
+        let fake = self.t.join("bin/claude");
+        std::fs::write(&fake, FAKE_OVER).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for n in launches {
+            std::fs::write(self.t.join(format!("bin/over-{n}")), "").unwrap();
+        }
+        forks::settled();
+    }
+}
+
+// spec: specs/ap/unit-run.md#R61
+// spec: specs/ap/run.md#R86
+#[test]
+fn token_ceiling_stops_the_unit_without_retry() {
+    let mut f = F::new();
+    f.policy(json!({"stage_tokens": {"implementer": 1_000_000, "verifier": 20_000_000}}));
+    f.fake_over(&[1]);
+    f.steps(&["implement", "implement", "accept"]);
+    let a = f.stopped("token_ceiling");
+    let detail: Value = serde_json::from_str(a["stop_detail"].as_str().unwrap()).unwrap();
+    let record = f.home().join("1.implementer.md.run.json");
+    assert_eq!(
+        detail,
+        json!({"role": "implementer", "limit": 1_000_000, "spent": 1_200_030,
+            "record": record.to_string_lossy()}),
+        "{a}"
+    );
+    assert_eq!(f.unit()["stop_cause"], "token_ceiling");
+    // The record the stop names is the stage's: failed, unmet `token_ceiling`.
+    let rec: Value = serde_json::from_str(&std::fs::read_to_string(&record).unwrap()).unwrap();
+    assert_eq!(
+        (rec["state"].as_str(), rec["unmet"].as_str()),
+        (Some("failed"), Some("token_ceiling")),
+        "{rec}"
+    );
+    // The stage's work stays: the worktree and its branch hold the commit it made, and nothing was
+    // launched again, resumed, settled or reviewed.
+    assert_eq!(f.launches, 1);
+    assert!(f.wt().join("src/widgets.rs").is_file());
+    assert_eq!(
+        git(&f.wt(), &["rev-parse", "--abbrev-ref", "HEAD"]),
+        format!("unit/{KEY}")
+    );
+    assert!(f.bodies("start_unit_review").is_empty());
+}
+
+// spec: specs/ap/unit-run.md#R61
+// spec: specs/ap/run.md#R86
+#[test]
+fn token_ceiling_of_a_verifier_abandons_the_review_and_stops_the_unit() {
+    let mut f = F::new();
+    f.policy(json!({"stage_tokens": {"implementer": 20_000_000, "verifier": 1_000_000}}));
+    f.fake_over(&[2]);
+    f.steps(&["implement", "accept", "accept"]);
+    let a = f.stopped("token_ceiling");
+    let detail: Value = serde_json::from_str(a["stop_detail"].as_str().unwrap()).unwrap();
+    assert_eq!(detail["role"], "verifier", "{a}");
+    assert_eq!(detail["limit"], 1_000_000, "{a}");
+    let record = detail["record"].as_str().unwrap();
+    assert!(
+        record.contains("/reviews/") && record.ends_with(".md.run.json"),
+        "{a}"
+    );
+    assert_eq!(f.packets()[0].1["verdict"], "abandoned");
+    assert_eq!(f.launches, 2);
+}

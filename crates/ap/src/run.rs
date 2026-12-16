@@ -268,6 +268,10 @@ struct Request {
     runtime: Runtime,
     /// An `agy` stage on a resume: the conversation's tokens before this run.
     spent: Option<[u64; 4]>,
+    /// The policy's `stage_tokens` ceiling of the stage's role, and the tokens of the records the
+    /// call resumes (`specs/ap/run.md` R86).
+    token_ceiling: Option<u64>,
+    token_before: u64,
     /// The compaction window the stated `CLAUDE_CODE_AUTO_COMPACT_WINDOW` gets (a Claude stage).
     compact_window: Option<u64>,
     /// True when an `agy` request supplied `compact_window` (accepted as warn/no-op).
@@ -1244,6 +1248,8 @@ pub(crate) struct Policy {
     batch_key_file: Option<String>,
     /// `hosts.pc`, read only for a request with `host` (`specs/ap/run.md` R57, R78).
     pc: Option<crate::check::Pc>,
+    /// `stage_tokens`: the token ceiling of a stage's role (`specs/ap/policy.md` R29).
+    stage_tokens: Vec<(String, u64)>,
 }
 fn invalid(member: &str, why: &str) -> Failure {
     fail("policy_invalid", "policy", json!(format!("{member} {why}")))
@@ -1347,6 +1353,7 @@ fn policy_for(s: &impl System, hosts: bool) -> Result<Option<Policy>, Failure> {
     } else {
         None
     };
+    let stage_tokens = crate::policy::stage_tokens(&value)?;
     Ok(Some(Policy {
         path,
         sha256,
@@ -1356,6 +1363,7 @@ fn policy_for(s: &impl System, hosts: bool) -> Result<Option<Policy>, Failure> {
         key_accounts,
         batch_key_file,
         pc,
+        stage_tokens,
     }))
 }
 /// An account directory as `api_key_accounts` names it (`specs/ap/policy.md` R17): absolute, no NUL
@@ -1881,6 +1889,14 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
         p.admit(runtime, role, &model, &accounts)?;
     }
     let pc = policy.as_ref().and_then(|p| p.pc.clone());
+    let token_ceiling = policy.as_ref().and_then(|p| {
+        let found = p.stage_tokens.iter().find(|(r, _)| r == actor_role);
+        found.map(|(_, n)| *n)
+    });
+    let token_before = earlier
+        .as_ref()
+        .and_then(|(_, (_, _, file))| spent(file))
+        .map_or(0, |t| t.iter().sum());
     let pc_env: Vec<(String, String)> = if host {
         let mut all = env.clone();
         all.extend(
@@ -1912,6 +1928,8 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
             (Runtime::Agy, Some((_, (_, _, file)))) => spent(file),
             (Runtime::Agy, None) | (Runtime::Claude | Runtime::Codex, _) => Some([0; 4]),
         },
+        token_ceiling,
+        token_before,
         resume: earlier.map(|(_, r)| r),
         moved,
         expect_before,
@@ -2851,13 +2869,32 @@ struct Seen {
     codex_message: Option<String>,
     codex_items: u64,
     codex_error: Option<String>,
+    /// The ceiling of the call's role, and the tokens the call spent before this launch (the
+    /// launches before it and the records it resumes) (`specs/ap/run.md` R86).
+    ceiling: Option<u64>,
+    before: u64,
+    /// The tokens of this launch read from the stream as the lines arrive: input, output, cache
+    /// reads and cache creation. A Claude launch sums its assistant messages (`claude_tokens`
+    /// keeps what each message id gave), a Codex launch its turns, an `agy` launch the
+    /// conversation's usage less `agy_before`, the tokens of the conversation before the launch.
+    streamed: u64,
+    claude_tokens: std::collections::HashMap<String, u64>,
+    agy_before: u64,
 }
 impl Seen {
     fn done(&self) -> bool {
         self.first_only && !self.results.is_empty()
     }
+    /// The tokens of the call so far.
+    fn total(&self) -> u64 {
+        self.before + self.streamed
+    }
+    /// The call's sum has passed the role's ceiling.
+    fn over(&self) -> bool {
+        self.ceiling.is_some_and(|c| self.total() > c)
+    }
     fn line(&mut self, line: &[u8]) {
-        if self.done() {
+        if self.done() || self.over() {
             return;
         }
         let Ok(e) = serde_json::from_slice::<Value>(line) else {
@@ -2875,6 +2912,7 @@ impl Seen {
             Some("assistant") => {
                 let tools = e["message"]["content"].as_array().into_iter().flatten();
                 self.worked |= tools.into_iter().any(|b| b["type"] == "tool_use");
+                self.claude_usage(&e["message"]);
             }
             Some("rate_limit_event") => {
                 let rejected = e["rate_limit_info"]["status"] == "rejected";
@@ -2885,6 +2923,41 @@ impl Seen {
             }
             _ => (),
         }
+    }
+    /// The usage of an assistant message, counted once per message id (the events of one message
+    /// repeat its usage, the last giving its final output): the greatest sum read for the id.
+    fn claude_usage(&mut self, message: &Value) {
+        let u = &message["usage"];
+        if !u.is_object() {
+            return;
+        }
+        let n = |k: &str| u[k].as_u64().unwrap_or(0);
+        let tokens = n("input_tokens")
+            .saturating_add(n("output_tokens"))
+            .saturating_add(n("cache_read_input_tokens"))
+            .saturating_add(n("cache_creation_input_tokens"));
+        match message["id"].as_str() {
+            Some(id) => {
+                let seen = self.claude_tokens.entry(id.to_owned()).or_insert(0);
+                if tokens > *seen {
+                    self.streamed = self.streamed.saturating_add(tokens - *seen);
+                    *seen = tokens;
+                }
+            }
+            None => self.streamed = self.streamed.saturating_add(tokens),
+        }
+    }
+    /// The usage an `agy` line reports for the conversation (`step_update.usage` or
+    /// `result.usage`): this launch's tokens are the conversation's, less those before it.
+    fn agy_usage(&mut self, u: &Value) {
+        if !u.is_object() {
+            return;
+        }
+        let n = |k: &str| u[k].as_u64().unwrap_or(0);
+        let all = n("input_tokens")
+            .saturating_add(n("output_tokens"))
+            .saturating_add(n("cache_read_tokens"));
+        self.streamed = self.streamed.max(all.saturating_sub(self.agy_before));
     }
     /// An `agy` line, read into the shape of a `result`: `init` names the conversation, a `tool`
     /// step is work, the `result` line is one (its `response` the answer when its `status` is
@@ -2898,6 +2971,7 @@ impl Seen {
             }
             Some("step_update") => {
                 let su = &e["step_update"];
+                self.agy_usage(&su["usage"]);
                 self.worked |= su["step_type"] == "tool";
                 if su["step_type"] == "agent_response"
                     && let (Some(idx), Some(delta)) =
@@ -2915,6 +2989,7 @@ impl Seen {
                 let last_text = std::mem::take(&mut self.agy_text);
                 self.agy_step = None;
                 let r = &e["result"];
+                self.agy_usage(&r["usage"]);
                 let n = |k: &str| r["usage"][k].as_u64().unwrap_or(0);
                 let own = |v: u64, i: usize| self.spent.map(|s| v.saturating_sub(s[i]));
                 let done = r["status"] == "SUCCESS";
@@ -2978,6 +3053,11 @@ impl Seen {
                 let cached = u("cached_input_tokens");
                 let input = u("input_tokens").saturating_sub(cached);
                 let output = u("output_tokens");
+                self.streamed = self
+                    .streamed
+                    .saturating_add(input)
+                    .saturating_add(output)
+                    .saturating_add(cached);
                 self.results.push(json!({
                     "type": "result",
                     "is_error": false,
@@ -3168,6 +3248,8 @@ enum End {
     Result,
     Exit,
     Timeout,
+    /// The call's tokens passed the role's ceiling (`specs/ap/run.md` R86).
+    Ceiling,
 }
 /// Stops the whole unit (every process in its control group), reaps the CLI and confirms the
 /// unit is no longer active. False when that cannot be confirmed.
@@ -3417,6 +3499,12 @@ fn key_of(s: &impl System, q: &Request, file: &str, account: &str) -> Result<Str
         _ => Err("sign_in_present".into()),
     }
 }
+/// The tokens of one call, shared by its launches: the sum so far, and what the last launch gave.
+#[derive(Default)]
+struct Tally {
+    call: std::cell::Cell<u64>,
+    last: std::cell::Cell<u64>,
+}
 struct Launch<'a> {
     /// The entries of `attempts` of the launches before it.
     earlier: &'a [Value],
@@ -3432,6 +3520,10 @@ struct Launch<'a> {
     proxy: Option<&'a egress::Proxy>,
     /// The host's Git hooks directory when R4 made the stage's `hooks/pre-commit` (R16 (k)).
     hooks: Option<&'a Path>,
+    /// The tokens of the call: what it spent before the launch (the records it resumes, the launches
+    /// before it) is read at its start, and what the launch streamed is left at its end, with the
+    /// part of it that came from the launch alone (`specs/ap/run.md` R86).
+    tally: &'a Tally,
     /// Its time bound.
     bound: Duration,
     /// The stage account of a launch on the PC (`specs/ap/run.md` R59); none for a launch here.
@@ -3468,6 +3560,7 @@ fn attempt(
         ready,
         proxy,
         hooks,
+        tally,
         bound,
         pc,
         reason,
@@ -3955,10 +4048,21 @@ fn attempt(
     };
     // A reviewer's or a writer's stage ends at its first result; an implementer's or a fixer's only
     // at the CLI's exit or the bound, because a result is not final while a shell it started lives.
+    // An `agy` launch that resumes its conversation in the same call (R70) reads the conversation's
+    // usage, which holds the launch before it.
+    let agy_before = q.spent.map_or(0, |t| t.iter().sum::<u64>())
+        + if agy_resume.is_some() {
+            tally.last.get()
+        } else {
+            0
+        };
     let mut seen = Seen {
         first_only: first_result(&q.role),
         runtime: q.runtime,
         spent: q.spent,
+        ceiling: q.token_ceiling,
+        before: tally.call.get(),
+        agy_before,
         ..Seen::default()
     };
     let (mut offset, mut partial, mut kept) = (0, vec![], true);
@@ -3968,6 +4072,9 @@ fn attempt(
         let exited = !matches!(child.try_wait(), Ok(None));
         follow(reader, &mut offset, &mut partial, &mut seen);
         kept &= named(&q.out, &mut record, &seen);
+        if seen.over() {
+            break End::Ceiling;
+        }
         if seen.done() {
             break End::Result;
         }
@@ -4053,6 +4160,15 @@ fn attempt(
         }
     };
     record["state"] = json!(state);
+    // The ceiling ends the call: the launch is a failed one of its own cause, never moved,
+    // continued or resumed (R86).
+    if let (true, Some(limit)) = (seen.over(), q.token_ceiling) {
+        record["state"] = json!("failed");
+        record["unmet"] = json!("token_ceiling");
+        record["token_ceiling"] = json!({"limit": limit, "spent": seen.total()});
+    }
+    tally.call.set(seen.total());
+    tally.last.set(seen.streamed);
     if !stopped {
         // Something of the stage may still live: never `ok`.
         record["state"] = json!("failed");
@@ -4449,7 +4565,10 @@ fn agy_auto_resume(
     if q.runtime != Runtime::Agy || last["state"] != "failed" {
         return None;
     }
-    if matches!(last["unmet"].as_str(), Some("stop" | "launch" | "write")) {
+    if matches!(
+        last["unmet"].as_str(),
+        Some("stop" | "launch" | "write" | "token_ceiling")
+    ) {
         return None;
     }
     let left = Duration::from_secs(q.timeout).saturating_sub(spent);
@@ -4558,6 +4677,9 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
         let mut began = s.now();
         // The calls of `claude auth status` of this call, by account (`specs/ap/run-limits.md` R15).
         let mut renewed = Renewed::default();
+        // The tokens of the call, which the records it resumes already hold (R86).
+        let tally = Tally::default();
+        tally.call.set(q.token_before);
         // An ask spent on the PC is not given again (R62).
         let (mut ask_spent, mut lost) = (false, false);
         if let Some(p) = placed.as_deref() {
@@ -4570,6 +4692,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                 ready: true,
                 proxy: None,
                 hooks: None,
+                tally: &tally,
                 bound: Duration::from_secs(q.timeout),
                 pc: Some(p),
                 reason: None,
@@ -4600,6 +4723,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                     ready: true,
                     proxy: None,
                     hooks: None,
+                    tally: &tally,
                     bound: left,
                     pc: Some(p),
                     reason: None,
@@ -4656,6 +4780,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                     ready,
                     proxy: here.proxy.as_ref(),
                     hooks: hooks.as_deref(),
+                    tally: &tally,
                     bound: Duration::from_secs(q.timeout),
                     pc: None,
                     reason,
@@ -4698,6 +4823,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                     ready,
                     proxy: here.proxy.as_ref(),
                     hooks: hooks.as_deref(),
+                    tally: &tally,
                     bound: target.left,
                     pc: None,
                     reason,
@@ -4738,6 +4864,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                     ready,
                     proxy: here.proxy.as_ref(),
                     hooks: hooks.as_deref(),
+                    tally: &tally,
                     bound: left,
                     pc: None,
                     reason,
