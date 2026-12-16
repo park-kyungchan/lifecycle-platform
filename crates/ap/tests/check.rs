@@ -974,6 +974,29 @@ fn r6_the_pc_tree_is_the_worktree_as_git_lists_it() {
     assert!(!w.payload_members().contains(&"head.bundle".to_owned()));
 }
 
+// spec: specs/ap/check.md#R6
+#[test]
+fn r6_a_file_stamped_in_the_future_reaches_the_pc_without_a_line() {
+    let w = World::new();
+    let d = w.dir();
+    // One tracked and one untracked file whose modification time is an hour ahead of now.
+    sh(
+        &w.repo,
+        "echo more >> a.txt && echo n > ahead.txt && touch -d '+1 hour' a.txt ahead.txt",
+    );
+    let stamp = |dir: &Path| sh(dir, "stat -c '%n %Y' a.txt ahead.txt");
+    let sent = stamp(&w.repo);
+    let ahead: u64 = sent.split_whitespace().nth(1).unwrap().parse().unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert!(ahead > now + 3000, "{sent}");
+    let args = [&[d.as_str()][..], &WHERE].concat();
+    w.ran_on_pc("a file stamped in the future", &w.ap(&args));
+    assert_eq!(stamp(&w.tree()), sent);
+}
+
 // spec: specs/ap/check.md#R7
 #[test]
 fn r7_only_the_payload_and_the_script_reach_the_pc() {
