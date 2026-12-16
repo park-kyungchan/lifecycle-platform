@@ -1367,15 +1367,6 @@ fn r9_the_target_persists_per_worktree_and_one_worktree_waits_for_itself() {
     let out = w.ap(&[&[o.as_str()][..], &mark].concat());
     assert_eq!(lines(&out.stdout), ["none"], "{out:?}");
     // The lock of one worktree held: its call waits to its timeout; another's runs meanwhile.
-    // On `flock -w` timeout, pause past whole-second truncation and small backward host clock
-    // steps so `pc.sh`'s second-granular `[ $(($(date +%s) - start)) -ge "$limit" ]` check
-    // reliably takes `out_of_time` (124) instead of falling through to `pc_lost`.
-    write(
-        &w.p("pc/bin/flock"),
-        "#!/bin/sh\nif [ -x /usr/bin/flock ]; then /usr/bin/flock \"$@\"; else /bin/flock \"$@\"; fi\n\
-         rc=$?\nif [ \"$rc\" -ne 0 ]; then case \" $* \" in *\" -w \"*) sleep 2 ;; esac; fi\nexit \"$rc\"\n",
-        0o755,
-    );
     fs::create_dir_all(w.p("pc/work/locks")).unwrap();
     let held = fs::File::create(w.p(&format!("pc/work/locks/{}", w.key(&w.repo)))).unwrap();
     rustix::fs::flock(&held, rustix::fs::FlockOperation::LockExclusive).unwrap();
@@ -1850,6 +1841,35 @@ fn release(mut holder: std::process::Child) {
         .status();
     let _ = holder.wait();
 }
+/// The build lock `lock` held until a process waits for it, then `after` longer: that process waits at
+/// least `after`, however long its own start takes. The thread returned releases the holder; a minute
+/// with no waiter releases it as well.
+fn hold_until_waited(lock: &Path, after: Duration) -> std::thread::JoinHandle<()> {
+    use std::os::unix::fs::MetadataExt;
+    let holder = hold(lock, "120");
+    let meta = fs::metadata(lock).unwrap();
+    // The lock's file as /proc/locks names it: <major>:<minor>:<inode>, the device numbers in hex.
+    let dev = meta.dev();
+    let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
+    let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
+    let file = format!("{major:02x}:{minor:02x}:{}", meta.ino());
+    // A blocked request is a line `<n>: -> FLOCK ...` of the file.
+    let waited = move || {
+        fs::read_to_string("/proc/locks")
+            .unwrap_or_default()
+            .lines()
+            .map(|l| l.split_whitespace().collect::<Vec<_>>())
+            .any(|f| f.get(1) == Some(&"->") && f.contains(&file.as_str()))
+    };
+    std::thread::spawn(move || {
+        let start = Instant::now();
+        while !waited() && start.elapsed() < Duration::from_secs(60) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(after);
+        release(holder);
+    })
+}
 /// The block of the repository's own `./check` that opens with `opening`, to its first `fi` at the
 /// start of a line.
 fn block_of(check: &str, opening: &str) -> String {
@@ -1862,15 +1882,6 @@ fn block_of(check: &str, opening: &str) -> String {
 // spec: specs/ap/check.md#R15
 #[test]
 fn r15_the_row_holds_the_lock_wait() {
-    // On the check host this test is a declared skip, row pc-check-flakes-r15: it fails there by chance (finding
-    // lead-work-consolidation-check-host-flakes-20261216); the unit pc-check-flakes removes the row and this skip.
-    if std::env::var("AP_CHECK_HOST").is_ok_and(|v| v == "pc") {
-        eprintln!(
-            "skipped: a chance failure here, lead-work-consolidation-check-host-flakes-20261216"
-        );
-        skipped(CHECK_SKIPS, "pc-check-flakes-r15");
-        return;
-    }
     let w = World::new();
     w.no_policy();
     let d = w.dir();
@@ -1880,12 +1891,13 @@ fn r15_the_row_holds_the_lock_wait() {
     let out = w.ap(&[&d, "--", "true"]);
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert_eq!(last_wait(&w), Value::Null);
-    // A command `ap check` wraps: it waits for the lock in its own process and passes it on.
+    // A command `ap check` wraps: it waits for the lock in its own process and passes it on. The lock
+    // is released 0.6 s after the call asked for it, so its wait is at least that.
     write(&lock, "", 0o644);
-    let holder = hold(&lock, "1.5");
+    let holder = hold_until_waited(&lock, Duration::from_millis(600));
     let probe = "if flock -n \"$HOST_CARGO_LOCK\" true; then echo free; else echo held; fi";
     let out = w.ap(&[&d, "--", "sh", "-c", probe]);
-    release(holder);
+    holder.join().unwrap();
     assert_eq!(lines(&out.stdout), ["held"], "{out:?}");
     let wait = last_wait(&w).as_f64().unwrap();
     assert!((0.5..30.0).contains(&wait), "{wait}");
@@ -1916,9 +1928,24 @@ fn r15_the_row_holds_the_lock_wait() {
          echo \"past ${{CHECK_LOCKED:-unset}} ${{CHECK_LOCK_ASKED_MS:-unset}}\"\n"
     );
     write(&w.repo.join("check"), &script, 0o755);
-    let holder = hold(&lock, "1.5");
+    // `./check` reads its times with `date +%s%3N`, which a step of the wall clock moves: here that
+    // `date` answers from the clock since the boot, and every other call goes to the system's own.
+    let date = ["/usr/bin/date", "/bin/date"]
+        .into_iter()
+        .find(|p| Path::new(p).exists())
+        .unwrap();
+    fs::create_dir_all(w.p("bin")).unwrap();
+    write(
+        &w.p("bin/date"),
+        &format!(
+            "#!/bin/sh\nif [ \"$*\" = +%s%3N ]; then read -r u _ < /proc/uptime && echo \"${{u%.*}}${{u#*.}}0\"; exit; fi\n\
+             exec {date} \"$@\"\n"
+        ),
+        0o755,
+    );
+    let holder = hold_until_waited(&lock, Duration::from_millis(600));
     let out = w.command(&[&d]).env_remove("CI").output().unwrap();
-    release(holder);
+    holder.join().unwrap();
     assert_eq!(
         (out.status.code(), lines(&out.stdout)),
         (Some(0), vec!["past 1 unset".to_owned()]),
