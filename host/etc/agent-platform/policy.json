@@ -201,6 +201,12 @@
     "floor": 60,
     "ceiling": 120
   },
+  "stage_tokens": {
+    "implementer": 40000000,
+    "fixer": 40000000,
+    "verifier": 20000000,
+    "reviewer": 20000000
+  },
   "work": {
     "slots": 4,
     "slice": "agents.slice",
