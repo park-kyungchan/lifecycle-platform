@@ -791,6 +791,9 @@ impl F {
     }
     fn apply_batch(&mut self, b: &Value) -> Answer {
         assert_eq!(b["role"], "watch", "{b}");
+        if b["agent"] == "ap-record-triage" {
+            return self.apply_triage(b);
+        }
         assert_eq!(b["agent"], "ap-watch", "{b}");
         self.batches.borrow_mut().push(b.clone());
         if let Some(code) = self.refuse.get("action_batch") {
@@ -824,6 +827,48 @@ impl F {
             items.push(
                 json!({"outcome": "applied", "action_type": "upsert_credit_pool", "edits": []}),
             );
+        }
+        json_reply(
+            true,
+            &json!({"status": "ok", "result": {"outcome": "applied", "request_id": b["request_id"], "items": items}}),
+        )
+    }
+    /// The batch of `ap watch --triage-records` (R54): finding actions of `watch:triage`, each
+    /// applied as `apply` would; the first refused one refuses the whole batch.
+    fn apply_triage(&mut self, b: &Value) -> Answer {
+        self.batches.borrow_mut().push(b.clone());
+        if let Some(code) = self.refuse.get("action_batch") {
+            return json_reply(false, &json!({"status": "refused", "code": code}));
+        }
+        let actions = b["actions"].as_array().unwrap();
+        assert!(!actions.is_empty() && actions.len() <= 64);
+        let mut items = Vec::new();
+        // As the engine's batch does: an action without its own request_id is refused.
+        if actions
+            .iter()
+            .any(|a| a["request_id"].as_str().is_none_or(str::is_empty))
+        {
+            let mut reply = json_reply(
+                false,
+                &json!({"status": "refused", "code": "invalid_request"}),
+            )
+            .unwrap();
+            reply.exit = Some(2);
+            return Ok(reply);
+        }
+        for item in actions {
+            let action = item["action_type"].as_str().unwrap();
+            assert!(
+                ["open_finding", "see_finding_again", "reopen_finding"].contains(&action),
+                "{item}"
+            );
+            let one = json!({"action_type": action, "role": "watch",
+                "parameters": item["parameters"]});
+            let reply = self.apply(&one).unwrap();
+            if !reply.success {
+                return Ok(reply);
+            }
+            items.push(json!({"outcome": "applied", "action_type": action, "edits": []}));
         }
         json_reply(
             true,
@@ -8289,4 +8334,378 @@ fn pc_flow_a_failed_run_search_makes_only_pc_flow_idle_unknown_watch_md_r53() {
     );
     assert_eq!(f.finding(&idle)["state"], "open");
     assert!(f.state()["host"]["flow_at"].as_u64().unwrap() > first_at);
+}
+
+// ---- The triage of the scan's hits (R54): `ap watch --triage-records`.
+
+/// The credential directory of a triage test, beside the fake's watch directory and home.
+fn credentials_dir(f: &F) -> PathBuf {
+    let dir = f.dir.parent().unwrap().join("credentials");
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+/// The triage of `f`, with `creds` for `/etc/agent-platform/credentials/`.
+fn triage(f: &mut F, creds: &std::path::Path) -> (Value, u8) {
+    let dir = f.dir.clone();
+    ap::watch::record_scan::triage(f, &dir, creds)
+}
+/// Writes `text` to `path`, making its directories.
+fn put_file(path: &std::path::Path, text: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+// spec: specs/ap/watch.md#R54
+// spec: specs/ap/watch.md#R19
+// spec: specs/ap/watch.md#R1
+#[test]
+fn record_triage_prints_counts_never_the_text() {
+    let mut f = F::quiet();
+    let now = f.now();
+    let secret = github_secret();
+    let code = oauth_secret();
+    let line = format!("{{\"type\":\"user\",\"message\":{{\"content\":\"use {secret} now\"}}}}");
+    let text = format!("{{\"type\":\"user\"}}\n{{\"type\":\"assistant\"}}\n{line}\n");
+    let rec = put_record(&f, ".claude/projects/-root-work/s1.jsonl", &text, now - 60);
+    let pasted = format!("{{\"type\":\"user\",\"message\":{{\"content\":\"{code}\"}}}}\n");
+    put_record(
+        &f,
+        ".claude/projects/-root-work/s2.jsonl",
+        &pasted,
+        now - 120,
+    );
+    f.at(5);
+    let v = f.pass();
+    let kg = k("transcripts", "secret github_token");
+    let ko = k("transcripts", "secret oauth code");
+    assert_eq!(v["opened"], json!([kg.clone(), ko.clone()]), "{v}");
+    let before = f.findings.clone();
+    let state = std::fs::read(f.dir.join("state.json")).unwrap();
+
+    // In an agent session it is refused before any read or call.
+    for name in [
+        "CLAUDE_CODE_SESSION_ID",
+        "AGY_CONVERSATION_ID",
+        "AP_SESSION_ID",
+    ] {
+        f.extra_env = vec![(name.to_owned(), "s".to_owned())];
+        f.reset();
+        let (v, exit) = f.run(&["--triage-records"]);
+        assert_eq!(exit, 2, "{v}");
+        assert_eq!(
+            v,
+            json!({"error": {"code": "role_in_environment", "field": "environment", "detail": name}})
+        );
+        assert!(f.reads.borrow().is_empty() && f.calls.borrow().is_empty());
+    }
+    f.extra_env = vec![];
+    // Not root: refused after reading only its status.
+    for (status, uid) in [
+        (None, Value::Null),
+        (Some("Uid:\t1000\t1000\t1000\t1000\n"), json!(1000)),
+    ] {
+        if let Some(s) = status {
+            f.files
+                .insert("/proc/self/status".into(), s.as_bytes().to_vec());
+        }
+        f.reset();
+        let (v, exit) = f.run(&["--triage-records"]);
+        assert_eq!(exit, 2, "{v}");
+        assert_eq!(
+            v,
+            json!({"error": {"code": "not_root", "field": "euid", "detail": uid}})
+        );
+        assert_eq!(*f.reads.borrow(), vec!["/proc/self/status".to_owned()]);
+        assert!(f.calls.borrow().is_empty());
+    }
+    // Another argument beside it is a usage error.
+    let (v, exit) = f.run(&["--triage-records", "--feed-quota"]);
+    assert_eq!(
+        (exit, &v["error"]["code"]),
+        (2, &json!("invalid_usage")),
+        "{v}"
+    );
+
+    // Root, with credential files none of whose values a hit holds.
+    f.files
+        .insert("/proc/self/status".into(), b"Uid:\t0\t0\t0\t0\n".to_vec());
+    let creds = credentials_dir(&f);
+    put_file(
+        &creds.join("api-key"),
+        "Unrelated7Value0Of40Bytes0000000000000000\n",
+    );
+    put_file(&creds.join("short"), "tiny\n");
+    std::os::unix::fs::symlink(f.home.join("elsewhere"), creds.join("linked")).unwrap();
+    let account = f.dir.parent().unwrap().join("accounts/claude-a");
+    put_file(
+        &account.join(".credentials.json"),
+        &json!({"claudeAiOauth": {"accessToken": "Unrelated7Access0Token000000", "expiresAt": 1}})
+            .to_string(),
+    );
+    put_file(
+        &account.join("settings.json"),
+        &json!({"k": secret}).to_string(),
+    );
+    set_policy(
+        &mut f,
+        json!({"accounts": {"claude/a": [account.to_string_lossy()]}}),
+    );
+    put_file(
+        &f.home.join(".config/gh/hosts.yml"),
+        "github.com:\n    oauth_token: Unrelated7Gh0Token00000000\n    user: someone\n",
+    );
+    f.reset();
+    let (v, exit) = triage(&mut f, &creds);
+    assert_eq!(exit, 0, "{v}");
+    let counts = json!({
+        "findings": [
+            {"finding": kg, "form": "github_token", "hits": 1, "records": 1, "hits_lost": 0, "matches": 0},
+            {"finding": ko, "form": "oauth code", "hits": 1, "records": 1, "hits_lost": 0, "matches": 0},
+        ],
+        // api-key, short, .credentials.json and hosts.yml; the link is not followed.
+        "credentials_read": 4,
+        "credentials_unreadable": 1,
+        "matched_credentials": 0,
+    });
+    assert_eq!(v, counts);
+    // Nothing is applied, searched or written: the findings and state.json are as they were.
+    assert!(f.batches.borrow().is_empty());
+    assert!(f.calls.borrow().is_empty(), "{:?}", f.calls.borrow());
+    assert_eq!(f.findings, before);
+    assert_eq!(std::fs::read(f.dir.join("state.json")).unwrap(), state);
+    assert!(std::fs::read_to_string(&rec).unwrap().contains(&secret));
+    let all = everything(&f, &v);
+    for leak in [
+        secret.clone(),
+        code.clone(),
+        "Zq9Marker".to_owned(),
+        "Oc7Marker".to_owned(),
+        "Unrelated7".to_owned(),
+        line.clone(),
+        sha(&secret),
+        sha(&code),
+        sha(&line),
+    ] {
+        assert!(!all.contains(&leak), "leaked: {leak}");
+    }
+
+    // The record rewritten: its hit is lost, and still nothing is applied.
+    std::fs::write(
+        &rec,
+        "{\"type\":\"user\"}\n{\"type\":\"assistant\"}\n{\"m\":\"gone\"}\n",
+    )
+    .unwrap();
+    let (v, exit) = triage(&mut f, &creds);
+    assert_eq!(exit, 0, "{v}");
+    assert_eq!(
+        v["findings"][0],
+        json!({"finding": kg, "form": "github_token", "hits": 1, "records": 1, "hits_lost": 1, "matches": 0})
+    );
+    assert_eq!(v["findings"][1]["hits_lost"], 0, "{v}");
+    std::fs::remove_file(&rec).unwrap();
+    let (v, _) = triage(&mut f, &creds);
+    assert_eq!(v["findings"][0]["hits_lost"], 1, "{v}");
+    assert!(f.batches.borrow().is_empty());
+}
+
+// spec: specs/ap/watch.md#R54
+#[test]
+fn record_triage_batch_gives_each_action_a_request_id() {
+    let mut f = F::quiet();
+    let now = f.now();
+    let secret = github_secret();
+    let line = format!("{{\"type\":\"user\",\"message\":{{\"content\":\"use {secret} now\"}}}}");
+    put_record(
+        &f,
+        ".claude/projects/-root-work/s1.jsonl",
+        &format!("{{\"type\":\"user\"}}\n{line}\n"),
+        now - 60,
+    );
+    f.at(5);
+    f.pass();
+    f.files
+        .insert("/proc/self/status".into(), b"Uid:\t0\t0\t0\t0\n".to_vec());
+    let creds = credentials_dir(&f);
+    put_file(&creds.join("github-token"), &format!("{secret}\n"));
+    put_file(&creds.join("second-token"), &format!("{secret}\n"));
+    set_policy(&mut f, json!({"accounts": {}}));
+    f.reset();
+    let (v, exit) = triage(&mut f, &creds);
+    assert_eq!((exit, &v["matched_credentials"]), (0, &json!(2)), "{v}");
+    let batches = f.batches.borrow();
+    assert_eq!(batches.len(), 1);
+    let ids: Vec<&str> = batches[0]["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["request_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["1", "2"]);
+    assert_eq!(batches[0]["agent"], "ap-record-triage");
+    assert_eq!(batches[0]["role"], "watch");
+    assert!(batches[0]["request_id"].is_string());
+}
+
+// spec: specs/ap/watch.md#R54
+#[test]
+fn record_triage_match_opens_one_urgent_finding_per_credential() {
+    let mut f = F::quiet();
+    let now = f.now();
+    let secret = github_secret();
+    let line = format!("{{\"type\":\"user\",\"message\":{{\"content\":\"use {secret} now\"}}}}");
+    let text = format!("{{\"type\":\"user\"}}\n{line}\n{line}\n");
+    put_record(&f, ".claude/projects/-root-work/s1.jsonl", &text, now - 60);
+    put_record(
+        &f,
+        ".claude/projects/-root-work/s2.jsonl",
+        &format!("{line}\n"),
+        now - 90,
+    );
+    f.at(5);
+    let v = f.pass();
+    let kg = k("transcripts", "secret github_token");
+    assert_eq!(v["opened"], json!([kg.clone()]), "{v}");
+    f.files
+        .insert("/proc/self/status".into(), b"Uid:\t0\t0\t0\t0\n".to_vec());
+    let creds = credentials_dir(&f);
+    // Equal digests: the file's trimmed content is the value.
+    put_file(&creds.join("github-token"), &format!("{secret}\n"));
+    let account = f.dir.parent().unwrap().join("accounts/claude-a");
+    // A JSON leaf equal to the hit, and a leaf holding it at depth 2.
+    put_file(
+        &account.join(".credentials.json"),
+        &json!({"oauth": {"token": secret}}).to_string(),
+    );
+    put_file(
+        &account.join("sub/gh-auth.json"),
+        &json!({"header": format!("Bearer {secret}")}).to_string(),
+    );
+    // Not listed: a name without a word, and a file at depth 3.
+    put_file(
+        &account.join("sub/other.json"),
+        &json!({"v": secret}).to_string(),
+    );
+    put_file(
+        &account.join("sub/deep/token.json"),
+        &json!({"v": secret}).to_string(),
+    );
+    set_policy(
+        &mut f,
+        json!({"accounts": {"claude/a": account.to_string_lossy()}}),
+    );
+    put_file(
+        &f.home.join(".config/rclone/rclone.conf"),
+        "[remote]\ntype = drive\ntoken = {\"access_token\":\"Unrelated7Drive0Token00000\"}\n",
+    );
+    f.reset();
+    let (v, exit) = triage(&mut f, &creds);
+    assert_eq!(exit, 0, "{v}");
+    assert_eq!(
+        v,
+        json!({
+            "findings": [{"finding": kg, "form": "github_token", "hits": 3, "records": 2,
+                "hits_lost": 0, "matches": 3}],
+            "credentials_read": 4,
+            "credentials_unreadable": 0,
+            "matched_credentials": 3,
+        })
+    );
+    let labels = [
+        format!(
+            "{}#oauth.token",
+            account.join(".credentials.json").display()
+        ),
+        format!("{}#header", account.join("sub/gh-auth.json").display()),
+        creds.join("github-token").display().to_string(),
+    ];
+    for label in &labels {
+        let o = f.finding(&k("triage", label));
+        assert_eq!(o["detector"], "watch:triage");
+        assert_eq!(o["kind"], "security");
+        assert_eq!(o["severity"], "urgent");
+        assert_eq!(o["state"], "open");
+        assert_eq!(
+            o["summary"],
+            format!("credential match {label}: rotation owed (3 hits in 2 records)")
+        );
+        assert_eq!(
+            o["evidence"],
+            format!("3 hits in 2 records, of the findings {kg} (3)")
+        );
+    }
+    let triaged: Vec<&String> = f
+        .findings
+        .iter()
+        .filter(|(_, o)| o["detector"] == "watch:triage")
+        .map(|(key, _)| key)
+        .collect();
+    assert_eq!(triaged.len(), 3);
+    assert!(
+        triaged
+            .iter()
+            .all(|key| key.starts_with("watch-triage-") && key.len() == 29)
+    );
+    // One batch, claiming `watch` as `ap-record-triage`; the finding of R50 is left as it was.
+    {
+        let batches = f.batches.borrow();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0]["agent"], "ap-record-triage");
+        assert_eq!(batches[0]["role"], "watch");
+        let kinds: Vec<&str> = batches[0]["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["action_type"].as_str().unwrap())
+            .collect();
+        assert_eq!(kinds, vec!["open_finding"; 3]);
+    }
+    assert_eq!(f.finding(&kg)["state"], "open");
+    assert_eq!(f.finding(&kg)["severity"], "act");
+
+    // Again: each is seen again; then a closed one is reopened.
+    let (v, exit) = triage(&mut f, &creds);
+    assert_eq!((exit, &v["matched_credentials"]), (0, &json!(3)), "{v}");
+    let again = k("triage", &labels[0]);
+    f.findings.get_mut(&again).unwrap()["state"] = json!("closed");
+    let (v, exit) = triage(&mut f, &creds);
+    assert_eq!(exit, 0, "{v}");
+    {
+        let batches = f.batches.borrow();
+        assert_eq!(batches.len(), 3);
+        let kinds = |b: &Value| -> Vec<String> {
+            b["actions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| a["action_type"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        assert_eq!(kinds(&batches[1]), vec!["see_finding_again"; 3]);
+        let mut third = kinds(&batches[2]);
+        third.sort();
+        assert_eq!(
+            third,
+            ["reopen_finding", "see_finding_again", "see_finding_again"]
+        );
+    }
+    assert_eq!(f.finding(&again)["state"], "open");
+    // A refused batch is named by its code, exit 1.
+    f.refuse.insert("action_batch".into(), "busy".into());
+    let (v, exit) = triage(&mut f, &creds);
+    assert_eq!(exit, 1, "{v}");
+    assert_eq!(v["failed"], json!({"code": "busy"}));
+    assert_eq!(v["matched_credentials"], 3);
+
+    let mut all = everything(&f, &v);
+    all.push_str(&format!("{:?}", f.batches.borrow()));
+    for leak in [
+        secret.clone(),
+        "Zq9Marker".to_owned(),
+        "Unrelated7".to_owned(),
+        line.clone(),
+        sha(&secret),
+        sha(&line),
+    ] {
+        assert!(!all.contains(&leak), "leaked: {leak}");
+    }
 }

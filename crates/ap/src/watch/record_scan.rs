@@ -4,11 +4,17 @@
 //! two forms of pasted sign-in output. Only the bytes a record added since the last pass are read,
 //! at most `BOUND` bytes per pass. Record bytes are held in memory only: of a hit only its path,
 //! its line and its form are kept.
-use super::{EVIDENCE, Read, Reading, Signal};
-use crate::host::System;
+use super::{EVIDENCE, Read, Reading, SUMMARY, Signal, cut, key, refusal};
+use crate::host::{System, digest, effective_uid, id, new_session_id};
+use crate::store::{
+    self,
+    work::{Action, actions},
+};
 use crate::unit::scan;
 use serde_json::{Map, Value, json};
 use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{ErrorKind, Read as _, Seek, SeekFrom},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
@@ -484,4 +490,749 @@ pub(crate) fn detect(s: &impl System, now: u64, prior: Option<&Value>) -> Readin
         unknown: vec![],
         state: Some(scanned.state),
     })
+}
+
+// ---- The triage of the scan's hits (R54): `ap watch --triage-records`.
+
+/// The directory whose regular files are credential files (R54 (c)).
+pub const CREDENTIALS: &str = "/etc/agent-platform/credentials/";
+/// The variables that mark an agent session (R54 (a)).
+const SESSION_VARIABLES: [&str; 3] = [
+    "CLAUDE_CODE_SESSION_ID",
+    "AGY_CONVERSATION_ID",
+    "AP_SESSION_ID",
+];
+/// A credential value shorter than this is dropped.
+const SHORTEST: usize = 16;
+/// Containment matches only when the shorter of the two is at least this long.
+const CONTAINED: usize = 20;
+/// The most bytes of one credential file read; a longer file is unreadable.
+const CREDENTIAL_BOUND: u64 = 4 * 1024 * 1024;
+/// The words one of which the name of a `*.json` file of an account directory holds.
+const ACCOUNT_WORDS: [&str; 4] = ["cred", "oauth", "token", "auth"];
+/// The endings of a file read as `key = value`, `key: value` or `KEY=value` lines.
+const KEY_VALUE_ENDINGS: [&str; 7] = [".conf", ".ini", ".cfg", ".yml", ".yaml", ".env", ".toml"];
+
+/// Bytes that are zeroed when dropped: a credential value or the bytes of a hit.
+struct Secret(Vec<u8>);
+impl Drop for Secret {
+    fn drop(&mut self) {
+        self.0.fill(0);
+    }
+}
+/// One credential value: its label (the file's path, then `#` and the member's name), the value
+/// and its digest.
+struct Credential {
+    label: String,
+    value: Secret,
+    digest: Secret,
+}
+/// The credential values of the host and the counts of the files listed.
+#[derive(Default)]
+struct Credentials {
+    values: Vec<Credential>,
+    labels: BTreeSet<String>,
+    paths: BTreeSet<PathBuf>,
+    read: u64,
+    unreadable: u64,
+}
+/// The bytes of a regular file, read without following a symbolic link: None when it is absent;
+/// Err when it is a link, not a regular file, longer than `CREDENTIAL_BOUND` or cannot be read.
+fn read_regular(path: &Path) -> Result<Option<Secret>, ()> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() => {}
+        Ok(_) => return Err(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(()),
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    options
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32);
+    let file = match options.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    let meta = file.metadata().map_err(|_| ())?;
+    if !meta.is_file() || meta.len() > CREDENTIAL_BOUND {
+        return Err(());
+    }
+    let mut bytes = Secret(Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0)));
+    file.take(CREDENTIAL_BOUND + 1)
+        .read_to_end(&mut bytes.0)
+        .map_err(|_| ())?;
+    if bytes.0.len() as u64 > CREDENTIAL_BOUND {
+        return Err(());
+    }
+    Ok(Some(bytes))
+}
+fn trim(bytes: &[u8]) -> &[u8] {
+    bytes.trim_ascii()
+}
+/// The string leaves of a JSON value, each with its member's name (the keys and indexes on the way
+/// to it, joined by `.`).
+fn leaves(v: &Value, member: &str, out: &mut Vec<(String, Secret)>) {
+    let join = |m: &str| match member {
+        "" => m.to_owned(),
+        _ => format!("{member}.{m}"),
+    };
+    match v {
+        Value::String(t) => out.push((member.to_owned(), Secret(t.as_bytes().to_vec()))),
+        Value::Array(items) => {
+            for (i, item) in items.iter().enumerate() {
+                leaves(item, &join(&i.to_string()), out);
+            }
+        }
+        Value::Object(members) => {
+            for (k, item) in members {
+                leaves(item, &join(k), out);
+            }
+        }
+        _ => {}
+    }
+}
+/// The values of the `key = value`, `key: value` and `KEY=value` lines of a text, each with its
+/// member's name: the key, after the section of an ini file (`[name]`) and the keys of the lines a
+/// yaml file nests it under. A value in quotes loses them; a value that parses as a JSON object or
+/// array gives its string leaves.
+fn key_values(text: &[u8], out: &mut Vec<(String, Secret)>) {
+    let mut section = String::new();
+    let mut nest: Vec<(usize, String)> = vec![];
+    for raw in text.split(|b| *b == b'\n') {
+        let indent = raw
+            .iter()
+            .take_while(|b| **b == b' ' || **b == b'\t')
+            .count();
+        let line = trim(raw);
+        if line.is_empty() || line[0] == b'#' || line[0] == b';' {
+            continue;
+        }
+        if line[0] == b'[' && line.ends_with(b"]") {
+            section = String::from_utf8_lossy(trim(&line[1..line.len() - 1])).into_owned();
+            nest.clear();
+            continue;
+        }
+        let line = line.strip_prefix(b"export ").unwrap_or(line);
+        let Some(at) = line.iter().position(|b| *b == b'=' || *b == b':') else {
+            continue;
+        };
+        let key = String::from_utf8_lossy(trim(&line[..at])).into_owned();
+        if key.is_empty() {
+            continue;
+        }
+        while nest.last().is_some_and(|(i, _)| *i >= indent) {
+            nest.pop();
+        }
+        let mut names: Vec<&str> = vec![];
+        if !section.is_empty() {
+            names.push(&section);
+        }
+        names.extend(nest.iter().map(|(_, k)| k.as_str()));
+        names.push(&key);
+        let member = names.join(".");
+        let mut value = trim(&line[at + 1..]);
+        if value.is_empty() {
+            nest.push((indent, key));
+            continue;
+        }
+        if value.len() >= 2
+            && (value[0] == b'"' || value[0] == b'\'')
+            && value.last() == Some(&value[0])
+        {
+            value = &value[1..value.len() - 1];
+        }
+        match serde_json::from_slice::<Value>(value) {
+            Ok(v) if v.is_object() || v.is_array() => leaves(&v, &member, out),
+            _ => out.push((member, Secret(value.to_vec()))),
+        }
+    }
+}
+impl Credentials {
+    /// Reads one listed file once and keeps its values; a file that cannot be read is counted.
+    fn take(&mut self, path: &Path) {
+        if !self.paths.insert(path.to_path_buf()) {
+            return;
+        }
+        let bytes = match read_regular(path) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return,
+            Err(()) => {
+                self.unreadable += 1;
+                return;
+            }
+        };
+        self.read += 1;
+        let text = path.to_string_lossy().into_owned();
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        let mut found: Vec<(String, Secret)> = vec![];
+        let json = name
+            .ends_with(".json")
+            .then(|| serde_json::from_slice::<Value>(&bytes.0).ok())
+            .flatten();
+        if let Some(v) = json {
+            leaves(&v, "", &mut found);
+        } else if KEY_VALUE_ENDINGS.iter().any(|e| name.ends_with(e)) || name.starts_with(".env") {
+            key_values(&bytes.0, &mut found);
+        } else {
+            found.push((String::new(), Secret(trim(&bytes.0).to_vec())));
+        }
+        for (member, value) in found {
+            if value.0.len() < SHORTEST {
+                continue;
+            }
+            let mut label = match member.as_str() {
+                "" => text.clone(),
+                m => format!("{text}#{m}"),
+            };
+            let mut n = 1;
+            while self.labels.contains(&label) {
+                n += 1;
+                label = format!("{text}#{member} ({n})");
+            }
+            self.labels.insert(label.clone());
+            let digest = Secret(digest(&value.0).into_bytes());
+            self.values.push(Credential {
+                label,
+                value,
+                digest,
+            });
+        }
+    }
+    /// Every regular file directly under `dir`; a link among them is counted and not followed.
+    fn take_directory(&mut self, dir: &Path) {
+        match fs::symlink_metadata(dir) {
+            Ok(m) if m.is_dir() => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => return,
+            _ => {
+                self.unreadable += 1;
+                return;
+            }
+        }
+        let Ok(entries) = fs::read_dir(dir) else {
+            self.unreadable += 1;
+            return;
+        };
+        let mut files = vec![];
+        for entry in entries {
+            let Ok(entry) = entry else {
+                self.unreadable += 1;
+                continue;
+            };
+            match entry.metadata() {
+                Ok(m) if m.is_dir() => {}
+                Ok(m) if m.is_file() || m.is_symlink() => files.push(entry.path()),
+                Ok(_) => {}
+                Err(_) => self.unreadable += 1,
+            }
+        }
+        files.sort();
+        for path in files {
+            self.take(&path);
+        }
+    }
+    /// Of an account directory: `.credentials.json`, then every `*.json` at depth 1 or 2 whose name
+    /// holds a word of `ACCOUNT_WORDS`; a linked directory is not entered.
+    fn take_account(&mut self, dir: &Path) {
+        match fs::symlink_metadata(dir) {
+            Ok(m) if m.is_dir() => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => return,
+            _ => {
+                self.unreadable += 1;
+                return;
+            }
+        }
+        self.take(&dir.join(".credentials.json"));
+        let named = |p: &Path| {
+            p.file_name().is_some_and(|n| {
+                let n = n.to_string_lossy().to_ascii_lowercase();
+                n.ends_with(".json") && ACCOUNT_WORDS.iter().any(|w| n.contains(w))
+            })
+        };
+        let mut dirs = vec![(dir.to_path_buf(), 1)];
+        let mut files = vec![];
+        while let Some((d, depth)) = dirs.pop() {
+            let Ok(entries) = fs::read_dir(&d) else {
+                self.unreadable += 1;
+                continue;
+            };
+            for entry in entries {
+                let Ok(entry) = entry else {
+                    self.unreadable += 1;
+                    continue;
+                };
+                let path = entry.path();
+                match entry.metadata() {
+                    Ok(m) if m.is_dir() => {
+                        if depth < 2 {
+                            dirs.push((path, depth + 1));
+                        }
+                    }
+                    Ok(m) if (m.is_file() || m.is_symlink()) && named(&path) => files.push(path),
+                    Ok(_) => {}
+                    Err(_) => self.unreadable += 1,
+                }
+            }
+        }
+        files.sort();
+        for path in files {
+            self.take(&path);
+        }
+    }
+}
+/// The account directories the policy's `accounts` names (an array of directories per route, or
+/// one directory).
+fn account_dirs(policy: &Value) -> BTreeSet<String> {
+    let mut dirs = BTreeSet::new();
+    if let Some(routes) = policy.get("accounts").and_then(Value::as_object) {
+        for v in routes.values() {
+            let named: Vec<&Value> = match v {
+                Value::Array(items) => items.iter().collect(),
+                other => vec![other],
+            };
+            for d in named.into_iter().filter_map(Value::as_str) {
+                if d.starts_with('/') {
+                    dirs.insert(d.to_owned());
+                }
+            }
+        }
+    }
+    dirs
+}
+/// The credential values of the fixed list of R54 (c), with `credentials` for
+/// `/etc/agent-platform/credentials/`.
+fn credentials(s: &impl System, credentials: &Path) -> Credentials {
+    let mut c = Credentials::default();
+    c.take_directory(credentials);
+    match super::read_policy(s) {
+        Ok(Some(policy)) => {
+            for dir in account_dirs(&policy) {
+                c.take_account(Path::new(&dir));
+            }
+        }
+        Ok(None) => {}
+        Err(_) => c.unreadable += 1,
+    }
+    match s.home() {
+        Some(home) => {
+            c.take(&home.join(".config/rclone/rclone.conf"));
+            c.take(&home.join(".config/gh/hosts.yml"));
+        }
+        None => c.unreadable += 2,
+    }
+    c
+}
+
+/// The line with the JSON escapes of one character undone (`\n`, `\t`, `\r`, `\b`, `\f`, `\"`,
+/// `\\`, `\/`), as a record holds pasted text in a JSON string.
+fn unescape(bytes: &[u8]) -> Secret {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            let c = match bytes[i + 1] {
+                b'n' => Some(b'\n'),
+                b't' => Some(b'\t'),
+                b'r' => Some(b'\r'),
+                b'b' => Some(8),
+                b'f' => Some(12),
+                b'"' | b'\\' | b'/' => Some(bytes[i + 1]),
+                _ => None,
+            };
+            if let Some(c) = c {
+                out.push(c);
+                i += 2;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    Secret(out)
+}
+fn run_of(line: &[u8], from: usize, class: impl Fn(u8) -> bool) -> usize {
+    line.get(from..)
+        .map_or(0, |rest| rest.iter().take_while(|b| class(**b)).count())
+}
+fn find(hay: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
+    hay.get(from..)?
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .map(|p| from + p)
+}
+/// The words of a name that make a value a secret (`unit::scan`'s, form `assigned_value`).
+const NAMES: [&str; 9] = [
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "apikey",
+    "api_key",
+    "api-key",
+    "private_key",
+    "access_key",
+];
+fn value_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"+/=_.~-".contains(&b)
+}
+/// The values of the form `assigned_value` on a line: after each name that holds a word of
+/// `NAMES`, a quote, blanks, a separator, blanks and a quote, a run of at least 32 value bytes
+/// holding a digit and a letter.
+fn assigned_spans(line: &[u8], out: &mut Vec<Secret>) {
+    let blank = |b: u8| b == b' ' || b == b'\t';
+    let quote = |b: u8| b == b'"' || b == b'\'';
+    let mut i = 0;
+    while i < line.len() {
+        let n = run_of(line, i, |b| {
+            b.is_ascii_alphanumeric() || b"_.-".contains(&b)
+        });
+        if n == 0 {
+            i += 1;
+            continue;
+        }
+        let name = line[i..i + n].to_ascii_lowercase();
+        if NAMES
+            .iter()
+            .any(|w| name.windows(w.len()).any(|x| x == w.as_bytes()))
+        {
+            let mut at = i + n;
+            if line.get(at).is_some_and(|b| quote(*b)) {
+                at += 1;
+            }
+            at += run_of(line, at, blank);
+            for sep in [&b":="[..], b"=", b":"] {
+                if !line[at.min(line.len())..].starts_with(sep) {
+                    continue;
+                }
+                let mut v = at + sep.len();
+                v += run_of(line, v, blank);
+                if line.get(v).is_some_and(|b| quote(*b)) {
+                    v += 1;
+                }
+                let len = run_of(line, v, value_byte);
+                let value = &line[v..v + len];
+                if len >= 32
+                    && value.iter().any(u8::is_ascii_digit)
+                    && value.iter().any(u8::is_ascii_alphabetic)
+                {
+                    out.push(Secret(value.to_vec()));
+                }
+            }
+        }
+        i += n;
+    }
+}
+/// The hit bytes of a line: every span that any form of `form` finds on it (a private key from its
+/// header to the end of its footer, or of the line, also with its JSON escapes undone; a token of
+/// the prefixed forms; an assigned value; a pasted code; an encoded token and the string leaves of
+/// its decoding).
+fn spans(line: &[u8]) -> Vec<Secret> {
+    let mut out = vec![];
+    let boundary = |i: usize| i == 0 || !name_byte(line[i - 1]);
+    let alnum = |b: u8| b.is_ascii_alphanumeric();
+    let before = |b: u8| b.is_ascii_alphanumeric() || b == b'+' || b == b'/';
+    let after = |b: u8| name_byte(b) || b"+/=".contains(&b);
+    for i in 0..line.len() {
+        let rest = &line[i..];
+        let mut push = |end: usize| out.push(Secret(line[i..end].to_vec()));
+        if rest.starts_with(b"-----BEGIN ") {
+            let from = i + 11;
+            let n = run_of(line, from, |b| {
+                b.is_ascii_uppercase() || b.is_ascii_digit() || b == b' '
+            });
+            if line[from..from + n]
+                .windows(11)
+                .any(|w| w == b"PRIVATE KEY")
+            {
+                let end = find(line, from + n, b"-----END ")
+                    .and_then(|e| find(line, e + 9, b"-----"))
+                    .map_or(line.len(), |e| e + 5);
+                push(end);
+                if line[i..end].contains(&b'\\') {
+                    out.push(unescape(&line[i..end]));
+                }
+            }
+            continue;
+        }
+        if boundary(i) {
+            let ends = [
+                (rest.len() > 3
+                    && rest.starts_with(b"gh")
+                    && b"opsur".contains(&rest[2])
+                    && rest[3] == b'_')
+                    .then(|| (4, run_of(line, i + 4, alnum), 36)),
+                rest.starts_with(b"github_pat_")
+                    .then(|| (11, run_of(line, i + 11, |b| alnum(b) || b == b'_'), 22)),
+                rest.starts_with(b"sk-")
+                    .then(|| (3, run_of(line, i + 3, name_byte), 32)),
+                rest.starts_with(b"AIza")
+                    .then(|| (4, run_of(line, i + 4, name_byte), 35)),
+                rest.starts_with(b"tskey-")
+                    .then(|| (6, run_of(line, i + 6, |b| alnum(b) || b == b'-'), 20)),
+            ];
+            if let Some((p, n, _)) = ends.into_iter().flatten().find(|(_, n, min)| n >= min) {
+                push(i + p + n);
+                continue;
+            }
+        }
+        if rest.starts_with(b"4/0") && !(i > 0 && before(line[i - 1])) {
+            let n = run_of(line, i + 3, name_byte);
+            if n >= 20 && line.get(i + 3 + n).is_none_or(|b| !after(*b)) {
+                push(i + 3 + n);
+                continue;
+            }
+        }
+        let begins = i == 0
+            || !base64_byte(line[i - 1])
+            || (i >= 2 && line[i - 2] == b'\\' && b"ntrbf".contains(&line[i - 1]));
+        if rest.starts_with(b"eyJ") && begins {
+            let n = run_of(line, i, base64_byte);
+            if n >= 40 && token_object(&line[i..i + n]) {
+                push(i + n);
+                if let Some(decoded) = decode(&line[i..i + n]).map(Secret)
+                    && let Ok(v) = serde_json::from_slice::<Value>(&decoded.0)
+                {
+                    let mut found = vec![];
+                    leaves(&v, "", &mut found);
+                    out.extend(found.into_iter().map(|(_, s)| s));
+                }
+            }
+        }
+    }
+    assigned_spans(line, &mut out);
+    out
+}
+/// Whether `short` is in `long` and is at least `CONTAINED` bytes.
+fn contains(long: &[u8], short: &[u8]) -> bool {
+    short.len() >= CONTAINED
+        && short.len() <= long.len()
+        && long.windows(short.len()).any(|w| w == short)
+}
+/// The indexes of the credential values a line's hit bytes match: equal digests, or one holding
+/// the other with the shorter at least `CONTAINED` bytes.
+fn matched(line: &[u8], values: &[Credential]) -> BTreeSet<usize> {
+    let mut found = BTreeSet::new();
+    for span in spans(line) {
+        let d = Secret(digest(&span.0).into_bytes());
+        for (i, c) in values.iter().enumerate() {
+            if d.0 == c.digest.0 || contains(&span.0, &c.value.0) || contains(&c.value.0, &span.0) {
+                found.insert(i);
+            }
+        }
+    }
+    found
+}
+
+/// The counts of one form's hits.
+#[derive(Default)]
+struct Tally {
+    hits: u64,
+    records: BTreeSet<String>,
+    lost: u64,
+    matches: u64,
+}
+/// The hits one credential value matched: their count, their records and their count per form.
+#[derive(Default)]
+struct Matched {
+    hits: u64,
+    records: BTreeSet<String>,
+    forms: BTreeMap<&'static str, u64>,
+}
+/// The triage (R54): refused in an agent session or when not root; else the hits of the member
+/// `transcripts` of `dir/state.json` judged again and matched against the credential values of the
+/// host (`credentials` for `/etc/agent-platform/credentials/`), the counts, and per matched
+/// credential its finding opened, seen again or reopened in one `ont action batch`.
+pub fn triage(s: &mut impl System, dir: &Path, credentials_dir: &Path) -> (Value, u8) {
+    if let Some((name, _)) = s
+        .environment()
+        .into_iter()
+        .find(|(k, _)| SESSION_VARIABLES.contains(&k.as_str()))
+    {
+        return refusal("role_in_environment", "environment", json!(name), 2);
+    }
+    let uid = s
+        .read("/proc/self/status")
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+        .and_then(|t| effective_uid(&t));
+    if uid != Some(0) {
+        return refusal("not_root", "euid", json!(uid), 2);
+    }
+    let state: Value = match fs::read(dir.join("state.json")) {
+        Ok(b) => match serde_json::from_slice::<Value>(&b) {
+            Ok(v) if v.is_object() => v,
+            _ => return refusal("state_unreadable", "state", Value::Null, 3),
+        },
+        Err(e) if e.kind() == ErrorKind::NotFound => json!({}),
+        Err(_) => return refusal("state_unreadable", "state", Value::Null, 3),
+    };
+    let creds = credentials(s, credentials_dir);
+    let mut tally: BTreeMap<&'static str, Tally> = BTreeMap::new();
+    // Per credential value: the hits it matched and their records.
+    let mut per: BTreeMap<usize, Matched> = BTreeMap::new();
+    let records = state
+        .get("transcripts")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    for (path, v) in &records {
+        let Some(e) = Entry::of(v) else {
+            continue;
+        };
+        let Some(until) = e.hits.iter().map(|h| h.0).max() else {
+            continue;
+        };
+        for (_, f) in &e.hits {
+            let t = tally.entry(*f).or_default();
+            t.hits += 1;
+            t.records.insert(path.clone());
+        }
+        let wanted: BTreeMap<u64, &'static str> = e.hits.iter().copied().collect();
+        let judged: RefCell<BTreeMap<u64, Option<BTreeSet<usize>>>> = RefCell::default();
+        let judge = |n: u64, line: &[u8]| {
+            if let Some(f) = wanted.get(&n) {
+                let held = (form(line) == Some(*f)).then(|| matched(line, &creds.values));
+                judged.borrow_mut().insert(n, held);
+            }
+            None
+        };
+        if !matches!(read_from(path, 0, e.length, 0, until, judge), Ok(Some(_))) {
+            judged.borrow_mut().clear();
+        }
+        let judged = judged.into_inner();
+        for (line, f) in &e.hits {
+            let t = tally.entry(*f).or_default();
+            match judged.get(line) {
+                Some(Some(found)) => {
+                    if !found.is_empty() {
+                        t.matches += 1;
+                    }
+                    for i in found {
+                        let p = per.entry(*i).or_default();
+                        p.hits += 1;
+                        p.records.insert(path.clone());
+                        *p.forms.entry(*f).or_default() += 1;
+                    }
+                }
+                _ => t.lost += 1,
+            }
+        }
+    }
+    let findings: Vec<Value> = FORMS
+        .iter()
+        .filter_map(|f| {
+            let t = tally.get(f)?;
+            Some(
+                json!({"finding": key("transcripts", &format!("secret {f}")), "form": f,
+                "hits": t.hits, "records": t.records.len(), "hits_lost": t.lost,
+                "matches": t.matches}),
+            )
+        })
+        .collect();
+    let mut answer = json!({"findings": findings, "credentials_read": creds.read,
+        "credentials_unreadable": creds.unreadable, "matched_credentials": per.len()});
+    if per.is_empty() {
+        return (answer, 0);
+    }
+    let owed: Vec<(String, String, String)> = per
+        .iter()
+        .map(
+            |(
+                i,
+                Matched {
+                    hits: n,
+                    records: recs,
+                    forms,
+                },
+            )| {
+                let label = &creds.values[*i].label;
+                let summary = format!(
+                    "credential match {label}: rotation owed ({n} hits in {} records)",
+                    recs.len()
+                );
+                let of: Vec<String> = forms
+                    .iter()
+                    .map(|(f, k)| format!("{} ({k})", key("transcripts", &format!("secret {f}"))))
+                    .collect();
+                let evidence = format!(
+                    "{n} hits in {} records, of the findings {}",
+                    recs.len(),
+                    of.join(", ")
+                );
+                (
+                    key("triage", label),
+                    cut(&summary, SUMMARY),
+                    cut(&evidence, EVIDENCE),
+                )
+            },
+        )
+        .collect();
+    drop(creds);
+    match apply(s, &owed) {
+        Ok(()) => (answer, 0),
+        Err(code) => {
+            answer["failed"] = json!({"code": code});
+            (answer, 1)
+        }
+    }
+}
+/// One `ont action batch` of agent `ap-record-triage`, role `watch`: per matched credential, its
+/// finding opened when absent, seen again when open or planned, reopened when closed; a finding in
+/// another state is left. Err with the store's code.
+fn apply(s: &mut impl System, matched: &[(String, String, String)]) -> Result<(), String> {
+    let all = vec![json!({"eq": ["detector", "watch:triage"]})];
+    let found: BTreeMap<String, Value> = store::search(s, None, "finding", all)
+        .map_err(|f| store::code(&f))?
+        .into_iter()
+        .filter(|(_, f)| f["detector"] == "watch:triage")
+        .collect();
+    let mut items = vec![];
+    for (k, summary, evidence) in matched {
+        let finding = id("finding", k);
+        let f = found.get(k);
+        let mut push = |action: &str, p: Value| {
+            let n = items.len() + 1;
+            items.push(json!({"action_type": action, "request_id": format!("{n}"),
+                "parameters": p}));
+        };
+        match f.and_then(|f| f["state"].as_str()) {
+            None => push(
+                actions::OpenFinding::NAME,
+                json!({"finding": finding, "kind": "security", "detector": "watch:triage",
+                    "summary": summary, "evidence": evidence, "severity": "urgent"}),
+            ),
+            Some("open" | "planned") => push(
+                actions::SeeFindingAgain::NAME,
+                json!({"finding": finding, "evidence": evidence, "severity": "urgent"}),
+            ),
+            Some("closed") => {
+                push(
+                    actions::ReopenFinding::NAME,
+                    json!({"finding": finding.clone(), "evidence": evidence}),
+                );
+                if f.is_some_and(|f| f["severity"] != "urgent") {
+                    push(
+                        actions::SeeFindingAgain::NAME,
+                        json!({"finding": finding, "evidence": evidence, "severity": "urgent"}),
+                    );
+                }
+            }
+            Some(_) => {}
+        }
+    }
+    if items.is_empty() {
+        return Ok(());
+    }
+    let drawn = new_session_id(s)
+        .map_err(|f| f.code.to_owned())?
+        .replace('-', "");
+    let batch = format!("wt-{}", &drawn[..16]);
+    let body = json!({"agent": "ap-record-triage", "session": batch, "role": "watch",
+        "request_id": batch, "actions": items});
+    store::batch(s, None, &body)
+        .map(|_| ())
+        .map_err(|f| store::code(&f))
 }
