@@ -244,10 +244,9 @@ mod tests {
                 .all(|g| g == "crates/ap/src/**" || !g.starts_with("crates/ap/src/")),
             "no other entry begins with crates/ap/src/"
         );
-        // The added control paths (work, frames, build inputs, toolchain) are listed.
+        // The build inputs and toolchain outside crates/ap/src/ are listed by name; paths under
+        // crates/ap/src/ are guarded through crates/ap/src/** (classified below).
         for pattern in [
-            "crates/ap/src/work.rs",
-            "crates/ap/src/unit/frames/**",
             "crates/ap/Cargo.toml",
             "crates/ap/build.rs",
             "rust-toolchain.toml",
