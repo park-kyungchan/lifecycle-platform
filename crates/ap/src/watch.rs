@@ -5,6 +5,8 @@
 //! `see_finding_again`, `reopen_finding`, `close_finding`, agent `ap-watch`). A finding whose
 //! detector does not begin with `watch:` is never read for closing and never changed.
 //! `ap watch --record-login` records the login reading the detector `login` compares with.
+//! `ap watch --triage-records` matches the hits of the detector `transcripts` with the host's
+//! credential values (R54, `record_scan::triage`).
 pub mod accounts;
 pub mod checks;
 pub mod credit_expiry;
@@ -226,8 +228,9 @@ enum Mode {
     Record { totp: String, replace: bool },
     ReadSettings,
     FeedQuota,
+    Triage,
 }
-/// No argument, `--read-settings` alone, `--feed-quota` alone, or
+/// No argument, `--read-settings` alone, `--feed-quota` alone, `--triage-records` alone, or
 /// `--record-login --totp-file <absolute path> [--replace]` in any order, each once.
 fn arguments(argv: &[OsString]) -> Option<Mode> {
     let words: Vec<&str> = argv.iter().map(|a| a.to_str()).collect::<Option<_>>()?;
@@ -236,6 +239,9 @@ fn arguments(argv: &[OsString]) -> Option<Mode> {
     }
     if words == ["--feed-quota"] {
         return Some(Mode::FeedQuota);
+    }
+    if words == ["--triage-records"] {
+        return Some(Mode::Triage);
     }
     let (mut record, mut totp, mut replace) = (false, None, false);
     let mut words = words.into_iter();
@@ -310,6 +316,8 @@ pub fn execute(s: &mut impl System, dir: &Path, argv: &[OsString]) -> (Value, u8
         return refusal("invalid_usage", "args", Value::Null, 2);
     };
     let (lock_name, busy_status) = match mode {
+        // The triage takes no lock and writes nothing of the watch directory (R54).
+        Mode::Triage => return record_scan::triage(s, dir, Path::new(record_scan::CREDENTIALS)),
         Mode::ReadSettings => ("settings.lock", "settings_busy"),
         Mode::FeedQuota => ("quota.lock", "quota_busy"),
         Mode::Pass | Mode::Record { .. } => ("pass.lock", "watch_busy"),
@@ -324,6 +332,7 @@ pub fn execute(s: &mut impl System, dir: &Path, argv: &[OsString]) -> (Value, u8
         Mode::Record { totp, replace } => record(s, dir, &totp, replace),
         Mode::ReadSettings => read_settings(s, dir),
         Mode::FeedQuota => quota_feed::run(s),
+        Mode::Triage => unreachable!("the triage is answered before the lock"),
     };
     drop(held);
     answer

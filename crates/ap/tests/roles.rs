@@ -329,6 +329,7 @@ fn every_service_names_its_role() {
         ("ap-watch-settings", "watch"),
         ("ap-quota-feed", "watch"),
         ("ap-credit-feed", "watch"),
+        ("ap-record-triage", "watch"),
         ("ap-measure-sessions", "measure"),
         ("ap-restore-drill", "measure"),
         ("ap-storage-check", "verifier"),
