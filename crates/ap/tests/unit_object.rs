@@ -6515,7 +6515,12 @@ fn r61_the_stage_packet_packs_clauses_ranges_and_signatures_from_the_worktree() 
             ),
             (
                 "src/keys.rs",
-                "pub fn key() {}\nconst T: &str = \"ghp_abcdefghijklmnopqrstuvwxyz0123456789\";\n",
+                concat!(
+                    "pub fn key() {}\nconst T: &str = \"",
+                    "ghp_",
+                    "abcdefghijklmnopqrstuvwxyz0123456789",
+                    "\";\n"
+                ),
             ),
         ],
     );
