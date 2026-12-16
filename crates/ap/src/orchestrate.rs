@@ -32,7 +32,7 @@ pub const DEFAULT_STATE_DIR: &str = "/var/lib/agent-platform/orchestrator";
 pub const DEFAULT_STORE_DIR: &str = "/var/lib/ontology-platform/ont/v2";
 
 /// Closed list of effect actions accepted by `ap orchestrate rule` (`specs/ap/orchestrate.md` R6, R21).
-pub const ALLOWED_EFFECTS: &[&str] = &["notify:local", UNIT_USED, DELIVER_RUN];
+pub const ALLOWED_EFFECTS: &[&str] = &["notify:local", UNIT_USED, DELIVER_RUN, LEAD_START];
 
 /// Closed list of fallback actions accepted by `ap orchestrate rule` (`specs/ap/orchestrate.md` R6).
 pub const ALLOWED_FALLBACKS: &[&str] = &["notify:local"];
@@ -49,6 +49,40 @@ pub const DELIVER_RUN: &str = "deliver:run";
 
 /// The event kinds a `deliver:run` rule may watch (`specs/ap/orchestrate.md` R22).
 pub const DELIVER_RUN_EVENT_KINDS: &[&str] = &["unit_merged"];
+
+/// The action effect that starts a Lead for a wave's exception (`specs/ap/orchestrate.md` R23): one
+/// structured turn over a guarded head's approval packet, or a bounded exception Lead session.
+pub const LEAD_START: &str = "lead:start";
+
+/// The event kinds a `lead:start` rule may name (`specs/ap/orchestrate.md` R23): a label, since the
+/// rule reads `sql_wave_exceptions` on each tick and consumes no inbox event.
+pub const LEAD_START_EVENT_KINDS: &[&str] = &["wave_exception"];
+
+/// Seconds a wave exception stays in the read before `lead:start` acts on it, and between two
+/// starts for one subject (`specs/ap/orchestrate.md` R23, P13).
+pub const LEAD_HOLDBACK_SECONDS: u64 = 600;
+
+/// The most `lead:start` launches for one subject; the next is one question to `design_lead` and
+/// `block_wave` (`specs/ap/orchestrate.md` R23).
+pub const LEAD_STARTS_MAX: u8 = 2;
+
+/// The bound of an exception Lead session in minutes (`specs/ap/orchestrate.md` R23).
+pub const LEAD_EXCEPTION_MINUTES: u64 = 60;
+
+/// The bound of the approve form's one structured turn in seconds (the `reviewer` default of
+/// `specs/ap/run.md` R2).
+pub const LEAD_TURN_SECONDS: u64 = 3_300;
+
+/// The lease the approve form takes on its wave, in seconds: longer than its turn, ended at once
+/// after the decision (`specs/ap/orchestrate.md` R23).
+pub const LEAD_LEASE_SECONDS: u64 = 3_600;
+
+/// The program the approve form's turn and the exception form run (`deploy/ap-orchestrate.service`).
+pub const AP_PROGRAM: &str = "/usr/local/bin/ap";
+
+/// The role a `lead:start` effect claims for its actions and reads (`take_wave`, `approve_unit`,
+/// `record_decision`, `sql_wave_exceptions`): the role whose grant holds them.
+pub const LEAD_START_ROLE: &str = "lead";
 
 /// The event kind `deliver:run` emits on a terminal end of a delivery (`specs/ap/orchestrate.md` R22).
 pub const DELIVER_TERMINAL: &str = "deliver_terminal";
@@ -78,6 +112,20 @@ pub const DELIVER_FAILED_CODES: &[&str] = &[
 
 /// The most events one pending delivery names as coalesced.
 const DELIVER_COALESCED_MAX: usize = 100;
+
+/// The id prefix of a `deliver:run` case read from the store: a merge landed and not installed
+/// (`specs/ap/orchestrate.md` R22). Never an inbox event.
+const LEVEL_MERGE_PREFIX: &str = "level:merge:";
+
+/// The id prefix of a `unit:used` case read from the store: an installed unit with a typed
+/// `use_check` and no use (`specs/ap/orchestrate.md` R21). Never an inbox event.
+const LEVEL_USE_PREFIX: &str = "level:use:";
+
+/// The most level cases one tick decides; the rest wait for a later tick, losing nothing.
+const LEVEL_DECISIONS_MAX: usize = 16;
+
+/// The most objects one level read takes from a search (pages of 100).
+const LEVEL_READ_MAX: usize = 1_000;
 
 /// The bound of one `use_check` in seconds: `RuntimeMaxSec` of a `command` check's transient unit
 /// (`specs/ap/orchestrate.md` R21).
@@ -270,6 +318,10 @@ pub struct AutomationRule {
     /// (`/root/workspace/external/reference-docs/palantir/docs/foundry/automate/retries.md:79-80`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_retries: Option<u8>,
+    /// The request a `lead:start` rule takes a wave by (`take_wave`'s `by`): the user's word that
+    /// names this rule (`specs/ap/orchestrate.md` R23); required for that effect, refused on others.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<String>,
 }
 
 impl AutomationRule {
@@ -296,6 +348,7 @@ pub fn default_check_host_switch_rule() -> AutomationRule {
         cooldown_seconds: 0,
         last_fired_at: None,
         max_retries: None,
+        request: None,
     }
 }
 
@@ -315,6 +368,7 @@ pub fn default_quota_weekly_low_rule() -> AutomationRule {
         cooldown_seconds: 0,
         last_fired_at: None,
         max_retries: None,
+        request: None,
     }
 }
 
@@ -335,6 +389,7 @@ pub fn default_unit_stalled_rule() -> AutomationRule {
         cooldown_seconds: 0,
         last_fired_at: None,
         max_retries: None,
+        request: None,
     }
 }
 
@@ -449,6 +504,48 @@ pub struct DurableState {
     /// The one delivery `deliver:run` asked for and has not concluded (`specs/ap/orchestrate.md` R22).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deliver_run: Option<DeliverPending>,
+    /// The wave exceptions `lead:start` has seen, by `<wave>|<kind>|<subject>`
+    /// (`specs/ap/orchestrate.md` R23): when first seen, the starts and whether the question was asked.
+    #[serde(default)]
+    pub lead_cases: BTreeMap<String, LeadCase>,
+    /// The approve form's turns in flight, by wave (`specs/ap/orchestrate.md` R23).
+    #[serde(default)]
+    pub lead_turns: BTreeMap<String, LeadTurn>,
+    /// The waves an exception Lead session was started for, with the end of its bound (UTC seconds).
+    #[serde(default)]
+    pub lead_busy: BTreeMap<String, u64>,
+    /// The `<question>|<due_at>` pairs a `question_due` line was staged for (R23): once each.
+    #[serde(default)]
+    pub question_notified: BTreeSet<String>,
+}
+
+/// One wave exception `lead:start` has seen (`specs/ap/orchestrate.md` R23).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeadCase {
+    pub first_seen: u64,
+    #[serde(default)]
+    pub starts: u8,
+    #[serde(default)]
+    pub last_start: u64,
+    #[serde(default)]
+    pub asked: bool,
+}
+
+/// One approve turn in flight (`specs/ap/orchestrate.md` R23): the wave it took, the unit, head and
+/// packet it judges, the lease's session, the transient unit that runs `ap run`, and its files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeadTurn {
+    pub rule: String,
+    pub case: String,
+    pub wave: String,
+    pub intent: String,
+    pub unit: String,
+    pub head: String,
+    pub digest: String,
+    pub session: String,
+    pub service: String,
+    pub out: String,
+    pub started: u64,
 }
 
 /// The delivery a `deliver:run` rule asked the delivery service for, kept until it concludes
@@ -533,6 +630,10 @@ impl Default for DurableState {
             not_executed_events: BTreeMap::new(),
             effect_attempts: BTreeMap::new(),
             deliver_run: None,
+            lead_cases: BTreeMap::new(),
+            lead_turns: BTreeMap::new(),
+            lead_busy: BTreeMap::new(),
+            question_notified: BTreeSet::new(),
         }
     }
 }
@@ -1607,7 +1708,29 @@ impl Orchestrator {
             return Err(OrchestrateError::new(
                 "invalid_effect",
                 "effect_action",
-                "effect_action must be one of: notify:local, unit:used, deliver:run",
+                "effect_action must be one of: notify:local, unit:used, deliver:run, lead:start",
+            ));
+        }
+        if rule.effect_action == LEAD_START {
+            if !LEAD_START_EVENT_KINDS.contains(&rule.event_kind.as_str()) {
+                return Err(OrchestrateError::new(
+                    "invalid_input",
+                    "event_kind",
+                    "a lead:start rule names wave_exception",
+                ));
+            }
+            if !rule.request.as_deref().is_some_and(valid_request_key) {
+                return Err(OrchestrateError::new(
+                    "invalid_input",
+                    "request",
+                    "a lead:start rule names the request it takes a wave by",
+                ));
+            }
+        } else if rule.request.is_some() {
+            return Err(OrchestrateError::new(
+                "invalid_input",
+                "request",
+                "only a lead:start rule names a request",
             ));
         }
         if rule.effect_action == DELIVER_RUN
@@ -1751,12 +1874,20 @@ impl Orchestrator {
         let current_week = iso_week_year(now);
         let needs_weekly_digest = has_weekly_digest_rule
             && state.last_digest_week.as_deref() != Some(current_week.as_str());
+        // The level rules (R21, R22, R23) read the store on each tick they are enabled; an approve
+        // turn under way is followed even with its rule disabled.
+        let has_level_work = state
+            .rules
+            .values()
+            .any(|r| r.enabled && is_level_effect(&r.effect_action))
+            || !state.lead_turns.is_empty();
 
         if state.outbox_pending.is_empty()
             && !has_unprocessed
             && !has_finding_urgent_rule
             && !needs_weekly_digest
             && state.deliver_run.is_none()
+            && !has_level_work
         {
             if notified_pruned {
                 self.save_state_atomic(&state)?;
@@ -1919,6 +2050,7 @@ impl Orchestrator {
             && pending_indices.is_empty()
             && synthetic_events.is_empty()
             && !state_dirty
+            && !has_level_work
         {
             let (ready, running, waiting) = classify_sessions(&state.sessions);
             return Ok(TickReport {
@@ -1938,30 +2070,12 @@ impl Orchestrator {
 
         // Read highest existing `n<seq>` in outbox.jsonl before staging so a rolled-back
         // `state.json` never reuses an existing id.
-        let file_max_outbox_seq = if pending_indices.is_empty() && synthetic_events.is_empty() {
-            0
-        } else {
-            self.max_outbox_seq_in_file()
-        };
-
-        // Count each action effect attempt before it runs and save it, so a tick cut during a
-        // `use_check` still spends one attempt of the rule's budget (`R21`).
-        let started = start_action_attempts(&mut state, &pending_indices);
-        if !started.is_empty() {
-            self.save_state_atomic(&state)?;
-            state_dirty = true;
-        }
-        let store_dir = self.store_dir.clone();
-        let mut act = |state: &mut DurableState,
-                       rule: &AutomationRule,
-                       event: &InboxEvent,
-                       request_id: &str| {
-            if rule.effect_action == DELIVER_RUN {
-                deliver_run_effect(sys, state, rule, event, epoch)
+        let file_max_outbox_seq =
+            if pending_indices.is_empty() && synthetic_events.is_empty() && !has_level_work {
+                0
             } else {
-                unit_used_effect(sys, &store_dir, rule, event, request_id)
-            }
-        };
+                self.max_outbox_seq_in_file()
+            };
 
         // 3. Decide in memory: drain persistent inbox events.
         for idx in pending_indices {
@@ -2014,7 +2128,6 @@ impl Orchestrator {
                 epoch,
                 file_max_outbox_seq,
                 &mut counters,
-                &mut act,
             );
             if outcome.all_resolved {
                 state.inbox[idx].processed = true;
@@ -2043,21 +2156,84 @@ impl Orchestrator {
                 epoch,
                 file_max_outbox_seq,
                 &mut counters,
-                &mut act,
             );
             if outcome.any_recorded || outcome.state_mutated {
                 counters.events_processed += 1;
                 state_dirty = true;
             }
         }
-        // An attempt counted above that did not run this tick (cooldown, an unmatched condition,
-        // a full outbox) gives its count back.
-        for (event_id, rule_name) in started {
-            if !counters
-                .effects_ran
-                .contains(&(event_id.clone(), rule_name.clone()))
-            {
-                return_action_attempt(&mut state, &event_id, &rule_name);
+        // 4b. The level rules (R21, R22, R23): read the store, decide what the read owes, consume
+        // no inbox event.
+        if has_level_work {
+            let store_dir = self.store_dir.clone();
+            let (cases, dirty) = read_level_cases(sys, &store_dir, &mut state, &ts, &mut counters);
+            state_dirty |= dirty;
+            let started: Vec<(InboxEvent, String)> = cases
+                .into_iter()
+                .filter(|(event, rule_name)| level_case_due(&state, event, rule_name, epoch))
+                .take(LEVEL_DECISIONS_MAX)
+                .collect();
+            // Count each attempt before it runs and save it, so a tick cut during an effect still
+            // spends one attempt of the rule's budget (`R21`).
+            if !started.is_empty() {
+                let pairs: Vec<(String, String)> = started
+                    .iter()
+                    .map(|(e, r)| (e.id.clone(), r.clone()))
+                    .collect();
+                start_action_attempts(&mut state, &pairs);
+                self.save_state_atomic(&state)?;
+                state_dirty = true;
+            }
+            for (event, rule_name) in &started {
+                let Some(rule) = state.rules.get(rule_name).cloned() else {
+                    continue;
+                };
+                let mut act = |state: &mut DurableState,
+                               rule: &AutomationRule,
+                               event: &InboxEvent,
+                               request_id: &str| {
+                    if rule.effect_action == DELIVER_RUN {
+                        deliver_run_effect(sys, state, rule, event, epoch)
+                    } else {
+                        unit_used_effect(sys, &store_dir, rule, event, request_id)
+                    }
+                };
+                if decide_action_effect(
+                    &mut state,
+                    event,
+                    &rule,
+                    &ts,
+                    epoch,
+                    file_max_outbox_seq,
+                    &mut counters,
+                    &mut act,
+                ) {
+                    counters.events_processed += 1;
+                    state_dirty = true;
+                }
+            }
+            // An attempt counted above that did not run to an end this tick (a full outbox, a
+            // command check still under way) gives its count back.
+            for (event, rule_name) in &started {
+                if !counters
+                    .effects_ran
+                    .contains(&(event.id.clone(), rule_name.clone()))
+                {
+                    return_action_attempt(&mut state, &event.id, rule_name);
+                }
+            }
+            if lead_step(
+                sys,
+                &store_dir,
+                &self.state_dir,
+                &mut state,
+                now,
+                &ts,
+                epoch,
+                file_max_outbox_seq,
+                &mut counters,
+            ) {
+                state_dirty = true;
             }
         }
 
@@ -2231,6 +2407,9 @@ pub enum EffectOutcome {
     Skipped(String),
     /// The effect failed for this reason; `true` when a later tick may try it again.
     Failed(String, bool),
+    /// The effect is under way (a `command` use check started on an earlier tick still runs): the
+    /// attempt is given back and a later tick reads its end.
+    Pending,
 }
 
 /// The action effect of one rule on one event, given the rule, the event and the request id
@@ -2238,9 +2417,20 @@ pub enum EffectOutcome {
 type ActionEffect<'a> =
     dyn FnMut(&mut DurableState, &AutomationRule, &InboxEvent, &str) -> EffectOutcome + 'a;
 
-/// Whether `action` is an action effect, decided by `decide_action_effect` (R21, R22).
-fn is_action_effect(action: &str) -> bool {
-    action == UNIT_USED || action == DELIVER_RUN
+/// Whether `action` is a level effect (R21, R22, R23): read from the store on each tick, never
+/// run on an inbox event, so an inbox event never waits on it and holding one back loses nothing.
+fn is_level_effect(action: &str) -> bool {
+    action == UNIT_USED || action == DELIVER_RUN || action == LEAD_START
+}
+
+/// Whether `key` can name a request (`take_wave`'s `by`): 1 to 128 ASCII letters, digits, `-`, `_`
+/// and `.`.
+fn valid_request_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 128
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
 fn parse_outbox_seq_id(id: &str) -> Option<u64> {
@@ -2286,7 +2476,8 @@ fn rule_will_stage_outbox_line(
     syn_kind: Option<&SyntheticKind>,
     epoch: u64,
 ) -> bool {
-    if !rule.enabled || rule.event_kind != event.event_kind {
+    if !rule.enabled || rule.event_kind != event.event_kind || is_level_effect(&rule.effect_action)
+    {
         return false;
     }
     if let Some(SyntheticKind::FindingUrgent(key)) = syn_kind
@@ -2363,7 +2554,7 @@ struct EvalOutcome {
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "internal decide step of one event: the state, the event, the clock, the outbox floor, the counters and the action effect"
+    reason = "internal decide step of one event: the state, the event, the clock, the outbox floor and the counters"
 )]
 fn evaluate_rules_for_event(
     state: &mut DurableState,
@@ -2373,7 +2564,6 @@ fn evaluate_rules_for_event(
     epoch: u64,
     file_max_outbox_seq: u64,
     counters: &mut TickCounters,
-    act: &mut ActionEffect<'_>,
 ) -> EvalOutcome {
     let mut any_recorded = false;
     let mut all_resolved = true;
@@ -2383,7 +2573,11 @@ fn evaluate_rules_for_event(
         let Some(rule) = state.rules.get(&rule_name).cloned() else {
             continue;
         };
-        if rule.event_kind != event.event_kind || !rule.enabled {
+        // A level effect reads the store on each tick and never runs on an inbox event.
+        if rule.event_kind != event.event_kind
+            || !rule.enabled
+            || is_level_effect(&rule.effect_action)
+        {
             continue;
         }
         if let Some(SyntheticKind::FindingUrgent(key)) = syn_kind
@@ -2441,28 +2635,6 @@ fn evaluate_rules_for_event(
                         .or_default()
                         .insert(rule.name.clone());
                 }
-            }
-            continue;
-        }
-
-        if is_action_effect(&rule.effect_action) {
-            if syn_kind.is_some() {
-                continue;
-            }
-            let decided = decide_action_effect(
-                state,
-                event,
-                &rule,
-                ts,
-                epoch,
-                file_max_outbox_seq,
-                counters,
-                act,
-            );
-            any_recorded |= decided.recorded;
-            state_mutated |= decided.recorded;
-            if !decided.resolved {
-                all_resolved = false;
             }
             continue;
         }
@@ -2695,15 +2867,10 @@ fn evaluate_rules_for_event(
     }
 }
 
-/// Whether a decided action effect recorded something and whether the rule is done with the event.
-struct Decided {
-    recorded: bool,
-    resolved: bool,
-}
-
-/// Decides one `unit:used` rule on one persistent inbox event (`specs/ap/orchestrate.md` R21): runs
-/// the effect at most once a tick within `1 + max_retries` attempts, records `fired`, `skipped` or
-/// `effect_failed` with its reason, and on a final failure stages the `notify:local` fallback once.
+/// Decides one level rule (`unit:used`, `deliver:run`) on one case its read gave
+/// (`specs/ap/orchestrate.md` R21, R22): runs the effect at most once a tick within
+/// `1 + max_retries` attempts, records `fired`, `skipped` or `effect_failed` with its reason, and on
+/// a final failure stages the `notify:local` fallback once. True when it recorded something.
 #[allow(
     clippy::too_many_arguments,
     reason = "internal decide step of one rule on one event, as evaluate_rules_for_event"
@@ -2717,13 +2884,10 @@ fn decide_action_effect(
     file_max_outbox_seq: u64,
     counters: &mut TickCounters,
     act: &mut ActionEffect<'_>,
-) -> Decided {
+) -> bool {
     let wants_fallback = rule.fallback_action.as_deref() == Some("notify:local");
     if wants_fallback && state.outbox_pending.len() >= OUTBOX_PENDING_LIMIT {
-        return Decided {
-            recorded: false,
-            resolved: false,
-        };
+        return false;
     }
     counters
         .effects_ran
@@ -2771,6 +2935,12 @@ fn decide_action_effect(
             .insert(rule.name.clone());
     };
     match outcome {
+        EffectOutcome::Pending => {
+            counters
+                .effects_ran
+                .remove(&(event.id.clone(), rule.name.clone()));
+            return false;
+        }
         EffectOutcome::Applied(applied) => {
             record(state, counters, "fired", &applied);
             counters.rules_fired += 1;
@@ -2817,10 +2987,7 @@ fn decide_action_effect(
                 record(state, counters, "effect_failed", &reason);
             }
             if retryable && attempt < budget {
-                return Decided {
-                    recorded: true,
-                    resolved: false,
-                };
+                return true;
             }
             if wants_fallback {
                 let unit = event
@@ -2853,33 +3020,13 @@ fn decide_action_effect(
             done(state);
         }
     }
-    Decided {
-        recorded: true,
-        resolved: true,
-    }
+    true
 }
 
-/// Counts one started attempt for each enabled action-effect rule of each pending inbox event the
-/// rule is not done with, and names the pairs counted (`specs/ap/orchestrate.md` R21).
-fn start_action_attempts(state: &mut DurableState, pending: &[usize]) -> Vec<(String, String)> {
-    let mut started = Vec::new();
-    for &idx in pending {
-        let event = &state.inbox[idx];
-        for rule in state.rules.values() {
-            if !rule.enabled
-                || !is_action_effect(&rule.effect_action)
-                || rule.event_kind != event.event_kind
-                || state
-                    .event_rule_done
-                    .get(&event.id)
-                    .is_some_and(|done| done.contains(&rule.name))
-            {
-                continue;
-            }
-            started.push((event.id.clone(), rule.name.clone()));
-        }
-    }
-    for (event_id, rule_name) in &started {
+/// Counts one started attempt for each `(event_id, rule)` pair of a level read the rule is not done
+/// with (`specs/ap/orchestrate.md` R21).
+fn start_action_attempts(state: &mut DurableState, started: &[(String, String)]) {
+    for (event_id, rule_name) in started {
         let n = state
             .effect_attempts
             .entry(event_id.clone())
@@ -2888,7 +3035,6 @@ fn start_action_attempts(state: &mut DurableState, pending: &[usize]) -> Vec<(St
             .or_insert(0);
         *n = n.saturating_add(1);
     }
-    started
 }
 
 /// Gives back one attempt counted by `start_action_attempts` that did not run.
@@ -2947,16 +3093,13 @@ pub fn use_check_command(text: &str) -> Option<&str> {
     })
 }
 
-/// The evidence of a passed `use_check`: the command and its trimmed standard output, at most
-/// 1,000 bytes (`record_use`'s bound).
-fn use_check_evidence(command: &str, stdout: &str) -> String {
-    let out = stdout.trim();
-    let text = if out.is_empty() {
-        format!("use_check: {command}; exit 0")
-    } else {
-        format!("use_check: {command}; exit 0; stdout: {out}")
-    };
-    truncate_utf8(&text, USE_EVIDENCE_MAX_BYTES)
+/// The evidence of a passed `command` use check: the check and its exit, at most 1,000 bytes
+/// (`record_use`'s bound). The check ran detached, so its output is in the journal, not here.
+fn use_check_evidence(command: &str) -> String {
+    truncate_utf8(
+        &format!("use_check: {command}; exit 0"),
+        USE_EVIDENCE_MAX_BYTES,
+    )
 }
 
 /// Where a `store` use check reads its value: an `ont fn` function or an `ont render` view.
@@ -2980,6 +3123,9 @@ pub enum UseCheck {
     /// `{"kind":"command","argv":["/abs/bin", ..]}`: run without a shell in a transient systemd
     /// unit with a read-only file system; passes iff it exits 0.
     Command { argv: Vec<String> },
+    /// `{"kind":"owed","event":<text>}`: the use is owed to an event no check can read yet; the
+    /// rule applies nothing and records `skipped` with reason `use_owed`.
+    Owed { event: String },
 }
 
 /// The programs a `command` use check may not name as a word that starts it or that is followed
@@ -3003,7 +3149,8 @@ fn use_check_name_ok(name: &str) -> bool {
 }
 
 /// Parses the text of a `use_check:` line (`specs/ap/orchestrate.md` R21, Design 11.7 K6): a JSON
-/// object of exactly one of the two kinds `store` and `command`, with no other member. A `store`
+/// object of exactly one of the kinds `store`, `command` and `owed`, with no other member. An
+/// `owed` check names its `event`, a string not empty after trimming. A `store`
 /// check names exactly one of `fn` and `view`, an optional object `args`, a `pointer` that is
 /// empty or starts with `/`, and `equals` (any JSON value, null included). A `command` check's
 /// `argv` is 1 to 64 strings without a NUL byte whose first is an absolute path, and no word of
@@ -3015,10 +3162,19 @@ pub fn parse_use_check(text: &str) -> Result<UseCheck, String> {
     let allowed: &[&str] = match o.get("kind").and_then(Value::as_str) {
         Some("store") => &["kind", "fn", "view", "args", "pointer", "equals"],
         Some("command") => &["kind", "argv"],
+        Some("owed") => &["kind", "event"],
         _ => return Err("kind".to_owned()),
     };
     if let Some(k) = o.keys().find(|k| !allowed.contains(&k.as_str())) {
         return Err(format!("unknown_member_{k}"));
+    }
+    if o["kind"] == "owed" {
+        return match o.get("event").and_then(Value::as_str).map(str::trim) {
+            Some(e) if !e.is_empty() => Ok(UseCheck::Owed {
+                event: e.to_owned(),
+            }),
+            _ => Err("event".to_owned()),
+        };
     }
     if o["kind"] == "command" {
         let words = o
@@ -3087,17 +3243,25 @@ pub fn parse_use_check(text: &str) -> Result<UseCheck, String> {
     })
 }
 
-/// The words `systemd-run` is called with for a `command` use check's `argv`: a transient unit
-/// outside the stage sandbox that waits, pipes its output, is collected, and keeps the file system
-/// read-only (`ProtectSystem=strict`, `ReadOnlyPaths=/`, a private `/tmp`, no new privileges),
-/// bound to `USE_CHECK_SECONDS` (`specs/ap/orchestrate.md` R21). No shell reads `argv`.
-pub fn use_check_unit_args(argv: &[String]) -> Vec<String> {
-    let runtime = format!("RuntimeMaxSec={USE_CHECK_SECONDS}");
+/// The words `systemd-run` is called with to start the `command` use check `argv` as the transient
+/// unit `service` (`use_check_service`) outside the stage sandbox (`specs/ap/orchestrate.md` R21):
+/// it returns at once (`--no-block`), runs once and stays loaded with its result
+/// (`Type=oneshot`, `RemainAfterExit=yes`) until a later tick reads it, is bound to
+/// `USE_CHECK_SECONDS` of its own, and keeps the file system read-only (`ProtectSystem=strict`,
+/// `ReadOnlyPaths=/`, a private `/tmp`, no new privileges). No shell reads `argv`.
+pub fn use_check_unit_args(service: &str, argv: &[String]) -> Vec<String> {
+    let timeout = format!("TimeoutStartSec={USE_CHECK_SECONDS}");
     let mut words = args(&[
-        "--wait",
-        "--pipe",
-        "--collect",
+        "--unit",
+        service,
+        "--no-block",
         "--quiet",
+        "-p",
+        "Type=oneshot",
+        "-p",
+        "RemainAfterExit=yes",
+        "-p",
+        &timeout,
         "-p",
         "ProtectSystem=strict",
         "-p",
@@ -3106,8 +3270,6 @@ pub fn use_check_unit_args(argv: &[String]) -> Vec<String> {
         "PrivateTmp=yes",
         "-p",
         "NoNewPrivileges=yes",
-        "-p",
-        &runtime,
         "--",
     ]);
     words.extend(argv.iter().cloned());
@@ -3117,9 +3279,10 @@ pub fn use_check_unit_args(argv: &[String]) -> Vec<String> {
 /// The `unit:used` effect of `rule` on `event` (`specs/ap/orchestrate.md` R21): reads the unit of
 /// the event's `unit`, skips a unit already used, not merged or done, or whose use names nothing,
 /// runs its typed `use_check` (a store read matched at a JSON pointer, or a command in a transient
-/// read-only systemd unit) or matches the event's closed `run` of that unit whose state is `ok`,
-/// skips a free-text use, refuses a malformed `use_check` (`invalid_use_check`) without running it,
-/// and applies `record_use` with request id `request_id` as role `lead`.
+/// read-only systemd unit started on one tick and read on a later one, `Pending` meanwhile),
+/// skips an owed use (`use_owed`) and a free-text use, refuses a malformed `use_check`
+/// (`invalid_use_check`) without running it, and applies `record_use` with request id
+/// `request_id` as role `lead`.
 fn unit_used_effect(
     sys: &mut impl System,
     store_dir: &Path,
@@ -3155,16 +3318,27 @@ fn unit_used_effect(
         return skipped("use_not_named");
     }
     let notes = fields["notes"].as_str().unwrap_or_default();
+    let mut service = None;
     let evidence =
         if let Some(text) = use_check_command(use_text).or_else(|| use_check_command(notes)) {
             let Ok(check) = parse_use_check(text) else {
                 return EffectOutcome::Failed("invalid_use_check".to_owned(), false);
             };
             match check {
-                UseCheck::Command { argv } => match run_use_check_unit(sys, &argv) {
-                    Ok(stdout) => use_check_evidence(text, &stdout),
-                    Err(reason) => return EffectOutcome::Failed(reason, false),
-                },
+                UseCheck::Owed { .. } => return skipped("use_owed"),
+                UseCheck::Command { argv } => {
+                    let name = use_check_service(&unit, text);
+                    match command_check_step(sys, &name, &argv) {
+                        CommandCheck::Running => return EffectOutcome::Pending,
+                        CommandCheck::Failed(reason, again) => {
+                            return EffectOutcome::Failed(reason, again);
+                        }
+                        CommandCheck::Passed => {
+                            service = Some(name);
+                            use_check_evidence(text)
+                        }
+                    }
+                }
                 UseCheck::Store {
                     source,
                     args,
@@ -3177,18 +3351,6 @@ fn unit_used_effect(
                     ),
                     Err(failed) => return failed,
                 },
-            }
-        } else if let Some(run) = nonempty("run") {
-            match store_get_fields(sys, store_dir, "run", &run) {
-                Ok(Some(r))
-                    if r["unit"]["native_key"] == unit.as_str()
-                        && r["status"] == "closed"
-                        && r["state"] == "ok" =>
-                {
-                    format!("run: {run}")
-                }
-                Ok(_) => return skipped("run_not_matching"),
-                Err(failed) => return failed,
             }
         } else {
             return skipped("free_text_use");
@@ -3204,7 +3366,7 @@ fn unit_used_effect(
         request_id.to_owned(),
         json!({"unit": crate::host::id("unit", &unit), "evidence": evidence}),
     );
-    match store_effect_call(
+    let outcome = match store_effect_call(
         sys,
         store_dir,
         &["action", "apply", "--client", "ap"],
@@ -3215,7 +3377,14 @@ fn unit_used_effect(
             _ => EffectOutcome::Failed("store_answer_unreadable".to_owned(), true),
         },
         Err(failed) => failed,
+    };
+    // A passed check's unit stays loaded until its use is recorded, so a retry reads it again.
+    if let Some(name) = service
+        && !matches!(outcome, EffectOutcome::Failed(_, true))
+    {
+        end_check_service(sys, &name);
     }
+    outcome
 }
 
 /// The class of one ended delivery by the record `ap deliver` printed and kept
@@ -3614,6 +3783,7 @@ fn poll_deliver_run(
             .iter()
             .find(|e| e.id == p.event)
             .and_then(|e| e.payload.get("unit").and_then(Value::as_str))
+            .or_else(|| p.event.strip_prefix(LEVEL_MERGE_PREFIX))
             .map_or_else(|| p.event.clone(), str::to_owned);
         stage_outbox_entry(
             state,
@@ -3888,27 +4058,6 @@ fn store_get_fields(
     ))
 }
 
-/// Runs one `command` use check (`specs/ap/orchestrate.md` R21, Design 11.7 K6) on the host,
-/// outside the stage sandbox, as a transient systemd unit (`use_check_unit_args`): `argv` is
-/// executed directly, never through a shell. Its standard output when it exits 0, else the reason:
-/// `use_check_exit_<n>`, `use_check_killed`, `use_check_timeout` (the call's bound passed) or
-/// `transient_unit_failed` (`systemd-run` could not be called).
-fn run_use_check_unit(sys: &mut impl System, argv: &[String]) -> Result<String, String> {
-    let words = use_check_unit_args(argv);
-    let within = (USE_CHECK_SECONDS + 30) * 1_000;
-    match sys.call("systemd-run", &words, &Value::Null, within) {
-        Ok(r) if r.success && r.exit == Some(0) => {
-            Ok(String::from_utf8_lossy(&r.stdout).into_owned())
-        }
-        Ok(r) => Err(match r.exit {
-            Some(n) => format!("use_check_exit_{n}"),
-            None => "use_check_killed".to_owned(),
-        }),
-        Err(f) if is_call_timeout(&f) => Err("use_check_timeout".to_owned()),
-        Err(_) => Err("transient_unit_failed".to_owned()),
-    }
-}
-
 /// Whether a failed call is the bound of `Host::call` passing: `process_failed` with the cause
 /// `timeout` (or a fake's code `timeout`).
 fn is_call_timeout(f: &crate::host::Failure) -> bool {
@@ -4022,10 +4171,11 @@ fn prune_notified_rules(state: &mut DurableState) -> bool {
     state.failing_conditions.retain(|kind, rules_set| {
         let before = rules_set.len();
         rules_set.retain(|rule_name| {
-            state
-                .rules
-                .get(rule_name)
-                .is_some_and(|r| r.enabled && r.event_kind == *kind)
+            state.rules.get(rule_name).is_some_and(|r| {
+                r.enabled
+                    && (r.event_kind == *kind
+                        || kind.strip_prefix("level:") == Some(r.effect_action.as_str()))
+            })
         });
         if rules_set.len() != before {
             changed = true;
@@ -4379,6 +4529,1317 @@ fn format_outbox_text(event: &InboxEvent) -> String {
     }
 }
 
+/// The first enabled rule by name whose effect is `effect`: the one rule that acts on a level read
+/// (`specs/ap/orchestrate.md` R21, R22, R23).
+fn level_rule(state: &DurableState, effect: &str) -> Option<AutomationRule> {
+    state
+        .rules
+        .values()
+        .find(|r| r.enabled && r.effect_action == effect)
+        .cloned()
+}
+
+/// The cases the level reads of the enabled `deliver:run` and `unit:used` rules owe this tick
+/// (`specs/ap/orchestrate.md` R21, R22), each an event never kept in the inbox with the rule that
+/// acts on it, and whether the state changed. A read that answers forgets every mark of a case it
+/// no longer lists; a read that fails records `evaluation_failed` once until one answers.
+fn read_level_cases(
+    sys: &mut impl System,
+    store_dir: &Path,
+    state: &mut DurableState,
+    ts: &str,
+    counters: &mut TickCounters,
+) -> (Vec<(InboxEvent, String)>, bool) {
+    let mut cases = Vec::new();
+    let mut dirty = false;
+    for (effect, prefix) in [
+        (DELIVER_RUN, LEVEL_MERGE_PREFIX),
+        (UNIT_USED, LEVEL_USE_PREFIX),
+    ] {
+        let Some(rule) = level_rule(state, effect) else {
+            continue;
+        };
+        let read = if effect == DELIVER_RUN {
+            read_merges_not_installed(sys, store_dir)
+        } else {
+            read_units_owing_check(sys, store_dir)
+        };
+        let kind = format!("level:{effect}");
+        match read {
+            Ok(found) => {
+                if state.failing_conditions.remove(&kind).is_some() {
+                    dirty = true;
+                }
+                let ids: BTreeSet<String> =
+                    found.iter().map(|(k, _)| format!("{prefix}{k}")).collect();
+                dirty |= retain_level_ids(state, prefix, &ids);
+                for (key, payload) in found {
+                    let event = InboxEvent {
+                        id: format!("{prefix}{key}"),
+                        event_kind: rule.event_kind.clone(),
+                        session: None,
+                        signal_kind: None,
+                        payload,
+                        emitted_at: ts.to_owned(),
+                        emitted_epoch: 0,
+                        processed: false,
+                    };
+                    cases.push((event, rule.name.clone()));
+                }
+            }
+            Err(_) => dirty |= record_level_failure(state, &kind, &rule, ts, counters),
+        }
+    }
+    (cases, dirty)
+}
+
+/// Whether the level rule `rule_name` acts on `event` this tick: it is not done with it, the
+/// rule's condition matches and its cooldown has passed (a case in cooldown waits, recording
+/// nothing, since the next read lists it again).
+fn level_case_due(state: &DurableState, event: &InboxEvent, rule_name: &str, epoch: u64) -> bool {
+    let Some(rule) = state.rules.get(rule_name) else {
+        return false;
+    };
+    let done = state
+        .event_rule_done
+        .get(&event.id)
+        .is_some_and(|d| d.contains(rule_name));
+    let cooling = rule.last_fired_at.is_some_and(|last| {
+        rule.cooldown_seconds > 0 && epoch < last.saturating_add(rule.cooldown_seconds)
+    });
+    !done && !cooling && rule.condition.matches(&event.payload)
+}
+
+/// Forgets the marks of the level cases of `prefix` a read no longer lists; true when one went.
+fn retain_level_ids(state: &mut DurableState, prefix: &str, ids: &BTreeSet<String>) -> bool {
+    let keep = |id: &String| !id.starts_with(prefix) || ids.contains(id);
+    let before = state.event_rule_done.len()
+        + state.effect_attempts.len()
+        + state.effect_retries.len()
+        + state.cooldown_skipped_events.len()
+        + state.not_executed_events.len();
+    state.event_rule_done.retain(|id, _| keep(id));
+    state.effect_attempts.retain(|id, _| keep(id));
+    state.effect_retries.retain(|id, _| keep(id));
+    state.cooldown_skipped_events.retain(|id, _| keep(id));
+    state.not_executed_events.retain(|id, _| keep(id));
+    let after = state.event_rule_done.len()
+        + state.effect_attempts.len()
+        + state.effect_retries.len()
+        + state.cooldown_skipped_events.len()
+        + state.not_executed_events.len();
+    before != after
+}
+
+/// Records `evaluation_failed` for the level rule `rule` once while its read (`kind`,
+/// `level:<effect>`) fails; true when it recorded.
+fn record_level_failure(
+    state: &mut DurableState,
+    kind: &str,
+    rule: &AutomationRule,
+    ts: &str,
+    counters: &mut TickCounters,
+) -> bool {
+    if !state
+        .failing_conditions
+        .entry(kind.to_owned())
+        .or_default()
+        .insert(rule.name.clone())
+    {
+        return false;
+    }
+    let exec = RuleExecution {
+        event_id: format!("store-refused:{kind}"),
+        rule: rule.name.clone(),
+        status: "evaluation_failed".to_owned(),
+        action: rule.effect_action.clone(),
+        at: ts.to_owned(),
+        reason: None,
+    };
+    push_rule_run(state, exec.clone());
+    counters.executions.push(exec);
+    true
+}
+
+/// The merges landed and not installed (`specs/ap/orchestrate.md` R22): closed, outcome `landed`,
+/// no `installed_at`; each its key and the payload `{merge, unit, merged_commit}`.
+fn read_merges_not_installed(
+    sys: &mut impl System,
+    store_dir: &Path,
+) -> Result<Vec<(String, Value)>, String> {
+    let found = search_objects(
+        sys,
+        store_dir,
+        "merge",
+        json!({"all": [
+            {"eq": ["status", "closed"]},
+            {"eq": ["outcome", "landed"]},
+            {"unresolved": "installed_at"}
+        ]}),
+        LEVEL_READ_MAX,
+    )?;
+    Ok(found
+        .into_iter()
+        .map(|(key, fields)| {
+            let payload = json!({
+                "merge": key,
+                "unit": field_ref(&fields, "unit"),
+                "merged_commit": field_str(&fields, "merged_commit"),
+            });
+            (key, payload)
+        })
+        .collect())
+}
+
+/// The installed units owing a checked use (`specs/ap/orchestrate.md` R21): state `merged` or
+/// `done`, no `used_at`, and a line `use_check:` in their `use` or `notes`; each its key and the
+/// payload `{unit}`. A free-text use is a Lead's and is not listed.
+fn read_units_owing_check(
+    sys: &mut impl System,
+    store_dir: &Path,
+) -> Result<Vec<(String, Value)>, String> {
+    let found = search_objects(
+        sys,
+        store_dir,
+        "unit",
+        json!({"all": [
+            {"in": ["state", ["merged", "done"]]},
+            {"unresolved": "used_at"}
+        ]}),
+        LEVEL_READ_MAX,
+    )?;
+    Ok(found
+        .into_iter()
+        .filter(|(_, fields)| {
+            let use_text = field_str(fields, "use").unwrap_or_default();
+            let notes = field_str(fields, "notes").unwrap_or_default();
+            !use_text.starts_with("none:")
+                && (use_check_command(&use_text).is_some() || use_check_command(&notes).is_some())
+        })
+        .map(|(key, _)| {
+            let payload = json!({ "unit": key });
+            (key, payload)
+        })
+        .collect())
+}
+
+/// The objects of one search: each key with its head's fields.
+type StoreObjects = Vec<(String, Map<String, Value>)>;
+
+/// `ont search` of the `object_type` objects matching `where_clause` as role `dispatch`, every
+/// page up to `max` objects: each object's key and its head's fields as the store gave them (read
+/// with `field_str`, `field_ref`).
+fn search_objects(
+    sys: &mut impl System,
+    store_dir: &Path,
+    object_type: &str,
+    where_clause: Value,
+    max: usize,
+) -> Result<StoreObjects, String> {
+    let mut q = json!({"object_type": object_type, "where": where_clause, "limit": 100});
+    let mut found = Vec::new();
+    loop {
+        let v = ont_dispatch_call(sys, store_dir, "search", &q)?;
+        let r = &v["result"];
+        if r["basis"]["qualified"] != true {
+            return Err("store_answer_unqualified".to_owned());
+        }
+        let objects = r["objects"]
+            .as_array()
+            .ok_or_else(|| "store_answer_unreadable".to_owned())?;
+        for o in objects {
+            let key = o["id"]["native_key"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "store_answer_unreadable".to_owned())?;
+            let fields = o["head"]["fields"]
+                .as_object()
+                .ok_or_else(|| "store_answer_unreadable".to_owned())?;
+            found.push((key.to_owned(), fields.clone()));
+        }
+        if found.len() >= max {
+            found.truncate(max);
+            return Ok(found);
+        }
+        match &r["continuation"] {
+            Value::Null => return Ok(found),
+            c if c == &q["continuation"] => return Err("store_answer_unreadable".to_owned()),
+            c => q["continuation"] = c.clone(),
+        }
+    }
+}
+
+/// The value of the field `name` as the store gave it: a bare value, or `{"kind":"value","value"}`
+/// (another kind, such as unresolved, is none).
+fn field_value<'a>(fields: &'a Map<String, Value>, name: &str) -> Option<&'a Value> {
+    let entry = fields.get(name)?;
+    match entry.get("kind").and_then(Value::as_str) {
+        Some("value") => entry.get("value"),
+        Some(_) => None,
+        None => match entry {
+            Value::Null => None,
+            Value::Object(o) if o.contains_key("value") => o.get("value"),
+            other => Some(other),
+        },
+    }
+}
+
+/// The key a reference field names (`{"native_key": ..}`, or a bare key).
+fn field_ref(fields: &Map<String, Value>, name: &str) -> Option<String> {
+    let v = field_value(fields, name)?;
+    v.get("native_key")
+        .and_then(Value::as_str)
+        .or_else(|| v.as_str())
+        .map(str::to_owned)
+}
+
+/// The rows of `ont fn <name>` with `{"parameters": params}` as role `lead` (the role whose grant
+/// holds `sql_wave_exceptions`), `store_busy` asked again up to five times.
+fn ont_fn_rows(
+    sys: &mut impl System,
+    store_dir: &Path,
+    name: &str,
+    params: &Value,
+) -> Result<Vec<Value>, String> {
+    let store_str = store_dir.to_string_lossy();
+    let cmd_args = args(&["fn", name, "--sql-store", store_str.as_ref()]);
+    let body = json!({ "parameters": params });
+    let mut tries = 0usize;
+    loop {
+        let reply = sys
+            .call_env(
+                "ont",
+                &cmd_args,
+                &body,
+                30_000,
+                &[("ONT_ROLE", LEAD_START_ROLE)],
+            )
+            .map_err(|f| f.code.to_owned())?;
+        let v: Value = serde_json::from_slice(&reply.bytes)
+            .map_err(|_| "store_answer_unreadable".to_owned())?;
+        if v["code"] == "store_busy" && tries < 5 {
+            tries += 1;
+            sys.pause(Duration::from_millis(200));
+            continue;
+        }
+        if v["status"] == "refused" || v["code"].is_string() || !reply.success {
+            return Err(v["code"].as_str().unwrap_or("store_refused").to_owned());
+        }
+        if v["function"] != name {
+            return Err("store_answer_unreadable".to_owned());
+        }
+        return v["answer"]
+            .as_array()
+            .cloned()
+            .ok_or_else(|| "store_answer_unreadable".to_owned());
+    }
+}
+
+/// The first 16 hex digits of the SHA-256 of `parts` joined by NUL bytes: a stable short name.
+fn short_hash(parts: &[&str]) -> String {
+    let mut h = Sha256::new();
+    for (i, p) in parts.iter().enumerate() {
+        if i > 0 {
+            h.update([0u8]);
+        }
+        h.update(p.as_bytes());
+    }
+    format!("{:x}", h.finalize())[..16].to_owned()
+}
+
+/// What `systemctl show` says of one unit: its `LoadState`, `ActiveState`, `Result` and
+/// `ExecMainStatus`.
+#[derive(Debug, Default)]
+struct UnitShow {
+    load: String,
+    active: String,
+    result: String,
+    status: Option<i32>,
+}
+
+/// `systemctl show <service>` read for its states; the reason when it cannot be read.
+fn systemd_show(sys: &mut impl System, service: &str) -> Result<UnitShow, String> {
+    let words = args(&[
+        "show",
+        service,
+        "--property=LoadState",
+        "--property=ActiveState",
+        "--property=Result",
+        "--property=ExecMainStatus",
+    ]);
+    let reply = sys
+        .call("systemctl", &words, &Value::Null, 30_000)
+        .map_err(|f| format!("systemctl_{}", f.code))?;
+    if !reply.success {
+        return Err(format!("systemctl_exit_{}", reply.exit.unwrap_or(-1)));
+    }
+    let text = String::from_utf8_lossy(&reply.stdout).into_owned();
+    let get = |key: &str| {
+        text.lines()
+            .find_map(|l| l.trim().strip_prefix(key)?.strip_prefix('='))
+            .unwrap_or_default()
+            .to_owned()
+    };
+    Ok(UnitShow {
+        load: get("LoadState"),
+        active: get("ActiveState"),
+        result: get("Result"),
+        status: get("ExecMainStatus").parse().ok(),
+    })
+}
+
+/// The transient unit of the `command` use check `text` of `unit` (`specs/ap/orchestrate.md`
+/// R21): `ap-use-check-<16 hex of SHA-256 of unit NUL text>.service`, the same on every tick.
+pub fn use_check_service(unit: &str, text: &str) -> String {
+    format!("ap-use-check-{}.service", short_hash(&[unit, text]))
+}
+
+/// Where a `command` use check stands this tick (`specs/ap/orchestrate.md` R21).
+enum CommandCheck {
+    /// Started this tick or still running: a later tick reads its end.
+    Running,
+    /// Exited 0; the unit stays loaded until `systemctl stop` after the use is recorded.
+    Passed,
+    /// Ended otherwise, with the reason; `true` when a later tick may try again.
+    Failed(String, bool),
+}
+
+/// One step of a `command` use check in two phases (`specs/ap/orchestrate.md` R21): the tick that
+/// finds no unit starts it with `systemd-run --no-block` and returns; a later tick reads its end
+/// from `systemctl show`. The check's 300 seconds are its own, never the tick's 120.
+fn command_check_step(sys: &mut impl System, service: &str, argv: &[String]) -> CommandCheck {
+    let show = match systemd_show(sys, service) {
+        Ok(s) => s,
+        Err(reason) => return CommandCheck::Failed(reason, true),
+    };
+    match show.active.as_str() {
+        "active" => return CommandCheck::Passed,
+        "failed" => {
+            let _ = sys.call(
+                "systemctl",
+                &args(&["reset-failed", service]),
+                &Value::Null,
+                30_000,
+            );
+            let reason = match show.result.as_str() {
+                "timeout" => "use_check_timeout".to_owned(),
+                "exit-code" => format!("use_check_exit_{}", show.status.unwrap_or(-1)),
+                "signal" | "core-dump" => "use_check_killed".to_owned(),
+                other => format!("use_check_{other}"),
+            };
+            return CommandCheck::Failed(reason, false);
+        }
+        "activating" | "deactivating" | "reloading" | "refreshing" => {
+            return CommandCheck::Running;
+        }
+        _ => {}
+    }
+    if show.load != "not-found" {
+        // Loaded and inactive: its start is still queued.
+        return CommandCheck::Running;
+    }
+    match sys.call(
+        "systemd-run",
+        &use_check_unit_args(service, argv),
+        &Value::Null,
+        30_000,
+    ) {
+        Ok(r) if r.success => CommandCheck::Running,
+        _ => CommandCheck::Failed("transient_unit_failed".to_owned(), true),
+    }
+}
+
+/// Ends the transient unit of a passed `command` check; a failure is left to systemd.
+fn end_check_service(sys: &mut impl System, service: &str) {
+    let _ = sys.call("systemctl", &args(&["stop", service]), &Value::Null, 30_000);
+}
+
+/// One record of `lead:start` or of `question_due` (`specs/ap/orchestrate.md` R23).
+fn lead_exec(
+    rule: &str,
+    event: &str,
+    status: &str,
+    action: &str,
+    reason: &str,
+    ts: &str,
+) -> RuleExecution {
+    RuleExecution {
+        event_id: event.to_owned(),
+        rule: rule.to_owned(),
+        status: status.to_owned(),
+        action: action.to_owned(),
+        at: ts.to_owned(),
+        reason: Some(reason.to_owned()),
+    }
+}
+
+/// Keeps one record of `lead:start` (`lead_exec`) in `rule_runs` and the tick's executions; a
+/// `fired` record also counts in the rule's statistics.
+fn lead_record(state: &mut DurableState, counters: &mut TickCounters, exec: RuleExecution) {
+    if exec.status == "fired" {
+        counters.rules_fired += 1;
+        let stats = state
+            .rule_stats
+            .entry(exec.rule.clone())
+            .or_insert(RuleRunSummary {
+                fired: 0,
+                last_fired_at: None,
+            });
+        stats.fired += 1;
+        stats.last_fired_at = Some(exec.at.clone());
+    }
+    push_rule_run(state, exec.clone());
+    counters.executions.push(exec);
+}
+
+/// One action of `lead:start` as agent `ap-orchestrate` claiming role `lead` in `session`, with
+/// request id `request_id`; the store's outcome or the failure's reason.
+fn lead_apply(
+    sys: &mut impl System,
+    store_dir: &Path,
+    session: &str,
+    action: &str,
+    request_id: &str,
+    params: Value,
+) -> Result<String, String> {
+    let actor = crate::store::Actor {
+        agent: "ap-orchestrate",
+        session,
+        role: LEAD_START_ROLE,
+    };
+    let body = crate::store::body(&actor, action, request_id.to_owned(), params);
+    match store_effect_call(
+        sys,
+        store_dir,
+        &["action", "apply", "--client", "ap"],
+        &body,
+    ) {
+        Ok(v) => match v["result"]["outcome"].as_str() {
+            Some(o @ ("applied" | "already_applied")) => Ok(o.to_owned()),
+            _ => Err(format!("{action}:store_answer_unreadable")),
+        },
+        Err(EffectOutcome::Failed(code, _)) => Err(format!("{action}:{code}")),
+        Err(_) => Err(format!("{action}:store_answer_unreadable")),
+    }
+}
+
+/// The answer schema of the approve form's turn (`specs/ap/orchestrate.md` R23).
+fn lead_answer_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "verdict": {"type": "string", "enum": ["approve", "reject"]},
+            "reason": {"type": "string", "minLength": 1, "maxLength": 600}
+        },
+        "required": ["verdict", "reason"],
+        "additionalProperties": false
+    })
+}
+
+/// The most bytes of an approval packet the approve form reads (`specs/ap/orchestrate.md` R23).
+pub const LEAD_PACKET_MAX_BYTES: u64 = 1 << 20;
+
+/// The approval packet of `unit`'s `head` (`specs/ap/unit-run.md` R64), read as the approve form's
+/// basis (`specs/ap/orchestrate.md` R23): `<units_dir>/<unit>/<head>.approval.md`, the unit's
+/// directory and the file each taken without following a link, a regular file of at most
+/// `LEAD_PACKET_MAX_BYTES`, whose SHA-256 is `digest`. Its path, or the reason no turn starts:
+/// `packet_missing` (no such file, a link, not a regular file, unreadable or over the bound) or
+/// `packet_digest_mismatch`.
+fn lead_packet(units_dir: &Path, unit: &str, head: &str, digest: &str) -> Result<PathBuf, String> {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt;
+    let missing = || "packet_missing".to_owned();
+    let word = |w: &str| {
+        !w.is_empty()
+            && !w.starts_with('.')
+            && w.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    let head40 = head.len() == 40 && head.bytes().all(|b| b.is_ascii_hexdigit());
+    if !word(unit) || !head40 || !units_dir.is_absolute() {
+        return Err(missing());
+    }
+    let dir = units_dir.join(unit);
+    match fs::symlink_metadata(&dir) {
+        Ok(m) if m.is_dir() => {}
+        _ => return Err(missing()),
+    }
+    let path = dir.join(format!("{head}.approval.md"));
+    let mut options = fs::OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    let file = options.open(&path).map_err(|_| missing())?;
+    let regular = file
+        .metadata()
+        .is_ok_and(|m| m.is_file() && m.len() <= LEAD_PACKET_MAX_BYTES);
+    if !regular {
+        return Err(missing());
+    }
+    let mut bytes = Vec::new();
+    file.take(LEAD_PACKET_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| missing())?;
+    if bytes.len() as u64 > LEAD_PACKET_MAX_BYTES {
+        return Err(missing());
+    }
+    if !sha256_hex(&bytes).eq_ignore_ascii_case(digest.trim()) {
+        return Err("packet_digest_mismatch".to_owned());
+    }
+    Ok(path)
+}
+
+/// The prompt of the approve form's turn: the unit's contract as the store holds it, its head, the
+/// approval packet's absolute path and digest, the sections the verdict rests on, and the one
+/// answer asked.
+fn lead_approve_prompt(
+    unit: &str,
+    head: &str,
+    digest: &str,
+    packet: &Path,
+    fields: &Value,
+) -> String {
+    let packet = packet.display();
+    let mut out = format!(
+        "You are the execution Lead of this wave, deciding one guarded head.\n\n\
+         Unit: {unit}\nHead: {head}\nApproval packet: {packet}\n\
+         Approval packet (sha256): {digest}\n\n\
+         Read the approval packet at {packet} first; it is the basis of your verdict. Judge \
+         whether the head of this unit may merge as its contract says, resting the verdict on \
+         the packet's sections Diff, Checks and Owed Skips, and Verifier Report. Do not change \
+         any file and do not run anything that writes. Answer with verdict approve or reject \
+         and one reason of at most 600 bytes that names the section of the packet it rests on \
+         (Diff, Checks and Owed Skips, or Verifier Report); a reject names what the amendment \
+         must change.\n"
+    );
+    for name in [
+        "class",
+        "objective",
+        "interface",
+        "invariants",
+        "acceptance",
+        "not_built",
+        "write_set",
+        "repository",
+        "branch",
+    ] {
+        let v = &fields[name];
+        if v.is_null() {
+            continue;
+        }
+        let text = match v {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        out.push_str(&format!("\n## {name}\n\n{}\n", text.trim_end()));
+    }
+    out
+}
+
+/// What the approve form's turn gave, read once it has ended: `None` while it runs.
+fn lead_turn_answer(
+    sys: &mut impl System,
+    turn: &LeadTurn,
+    epoch: u64,
+) -> Option<Result<(String, String), String>> {
+    let show = systemd_show(sys, &turn.service);
+    let running = show.as_ref().is_ok_and(|s| {
+        matches!(
+            s.active.as_str(),
+            "active" | "activating" | "deactivating" | "reloading" | "refreshing"
+        )
+    });
+    let in_grace = epoch < turn.started.saturating_add(DELIVER_START_GRACE_SECONDS);
+    let record = sys.read(&format!("{}.run.json", turn.out));
+    let Ok(record) = record else {
+        if running || in_grace {
+            return None;
+        }
+        return Some(Err("turn_unrecorded".to_owned()));
+    };
+    let Ok(record) = serde_json::from_slice::<Value>(&record) else {
+        return if running {
+            None
+        } else {
+            Some(Err("turn_record_unreadable".to_owned()))
+        };
+    };
+    let state = record["state"].as_str().unwrap_or("unreadable");
+    // `ap run` keeps the record `running` from before the launch to its end (`specs/ap/run.md`
+    // R11): the turn is followed while its unit runs, while `systemctl` cannot say, or within the
+    // start grace; a record still `running` once the unit has ended is `turn_running`.
+    if state == "running" && (running || show.is_err() || in_grace) {
+        return None;
+    }
+    if state != "ok" {
+        return Some(Err(format!("turn_{state}")));
+    }
+    let answer = sys
+        .read(&turn.out)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    let verdict = answer
+        .as_ref()
+        .and_then(|a| a["verdict"].as_str())
+        .filter(|v| matches!(*v, "approve" | "reject"));
+    let reason = answer
+        .as_ref()
+        .and_then(|a| a["reason"].as_str())
+        .map(str::trim)
+        .filter(|r| !r.is_empty());
+    Some(match (verdict, reason) {
+        (Some(v), Some(r)) => Ok((v.to_owned(), truncate_utf8(r, 600))),
+        _ => Err("turn_answer_unreadable".to_owned()),
+    })
+}
+
+/// Acts on the verdict of one approve turn (`specs/ap/orchestrate.md` R23): the decision, then
+/// `approve_unit` with the head, or for a reject the repair route of `specs/ap/unit-run.md` (the
+/// unit reopened, stopped and amended with the reason; never `reject_unit`). The reason of the
+/// outcome.
+fn lead_turn_act(
+    sys: &mut impl System,
+    store_dir: &Path,
+    turn: &LeadTurn,
+    verdict: &str,
+    reason: &str,
+) -> Result<String, String> {
+    let rid = |step: &str| effect_request_id(&format!("{}-{step}", turn.rule), &turn.session);
+    let approve = verdict == "approve";
+    let decision = format!(
+        "lead-{}-{}",
+        turn.session.rsplit('-').next().unwrap_or("x"),
+        verdict
+    );
+    lead_apply(
+        sys,
+        store_dir,
+        &turn.session,
+        "record_decision",
+        &rid("decision"),
+        json!({
+            "decision": crate::host::id("decision", &decision),
+            "wave": crate::host::id("wave", &turn.wave),
+            "unit": crate::host::id("unit", &turn.unit),
+            "kind": if approve { "approval_with_reason" } else { "repair_route" },
+            "statement": truncate_utf8(
+                &format!("{verdict} head {} of {}", turn.head, turn.unit),
+                600,
+            ),
+            "reason": reason,
+            "basis": truncate_utf8(&format!("approval packet {}", turn.digest), 300),
+            "session": turn.session,
+        }),
+    )?;
+    let unit = crate::host::id("unit", &turn.unit);
+    if approve {
+        lead_apply(
+            sys,
+            store_dir,
+            &turn.session,
+            "approve_unit",
+            &rid("approve"),
+            json!({"unit": unit, "head": turn.head, "reason": reason}),
+        )?;
+        return Ok("approved".to_owned());
+    }
+    // The repair route: the accepted unit goes back to running, then to stopped with the reason,
+    // then is amended with it; the next run starts from the amendment (`unit-run.md`).
+    lead_apply(
+        sys,
+        store_dir,
+        &turn.session,
+        "reopen_unit",
+        &rid("reopen"),
+        json!({"unit": unit, "cause": "lead_repair", "intent": crate::host::id("intent", &turn.intent)}),
+    )?;
+    lead_apply(
+        sys,
+        store_dir,
+        &turn.session,
+        "stop_unit",
+        &rid("stop"),
+        json!({"unit": unit, "cause": "lead_repair", "detail": truncate_utf8(reason, 1000)}),
+    )?;
+    let fields = match store_get_fields(sys, store_dir, "unit", &turn.unit) {
+        Ok(Some(f)) => f,
+        Ok(None) => return Err("amend_unit:unknown_unit".to_owned()),
+        Err(EffectOutcome::Failed(code, _)) => return Err(format!("amend_unit:{code}")),
+        Err(_) => return Err("amend_unit:store_answer_unreadable".to_owned()),
+    };
+    let old = fields["notes"].as_str().unwrap_or_default();
+    let notes = truncate_utf8(
+        &format!(
+            "{}Lead repair: {reason}",
+            if old.is_empty() {
+                String::new()
+            } else {
+                format!("{}\n", old.trim_end())
+            }
+        ),
+        3000,
+    );
+    let digest = crate::unit::render::page_digest(&turn.unit, &fields);
+    lead_apply(
+        sys,
+        store_dir,
+        &turn.session,
+        "amend_unit",
+        &rid("amend"),
+        json!({"unit": unit, "notes": notes, "page_digest": digest}),
+    )?;
+    Ok("repair_route".to_owned())
+}
+
+/// How far ahead of the clock the release's `lease_until` is set: `take_wave` admits only a lease
+/// ahead of the store's own clock, a whole-second stamp read when the store applies it.
+pub const LEAD_RELEASE_SECONDS: u64 = 5;
+
+/// Ends the wave lease the approve form took (`specs/ap/orchestrate.md` R23): `lease_until` a few
+/// seconds past the clock read now, at the call, not the tick's start, which the store calls of the
+/// tick may have left behind (`take_wave` needs a lease ahead of the store's clock).
+fn lead_lease_end(
+    sys: &mut impl System,
+    store_dir: &Path,
+    rule: &AutomationRule,
+    turn: &LeadTurn,
+    now: SystemTime,
+) -> Result<String, String> {
+    let clock = SystemTime::now().max(now);
+    lead_apply(
+        sys,
+        store_dir,
+        &turn.session,
+        "take_wave",
+        &effect_request_id(&format!("{}-release", rule.name), &turn.session),
+        json!({
+            "wave": crate::host::id("wave", &turn.wave),
+            "intent": crate::host::id("intent", &turn.intent),
+            "session": turn.session,
+            "lease_until": stamp(clock + Duration::from_secs(LEAD_RELEASE_SECONDS)),
+            "by": crate::host::id("request", rule.request.as_deref().unwrap_or_default()),
+        }),
+    )
+}
+
+/// One row of `sql_wave_exceptions`.
+#[derive(Debug, Clone)]
+struct WaveRow {
+    wave: String,
+    kind: String,
+    subject: String,
+    detail: String,
+}
+
+/// The `lead:start` effect and `question_due` of one tick (`specs/ap/orchestrate.md` R23); true
+/// when the state changed. It follows the approve turns in flight, then, with the rule enabled,
+/// reads `sql_wave_exceptions` for every wave not done or blocked, stages one `notify:local` line
+/// per due question and `due_at`, and starts at most one Lead per wave whose lease is not ahead.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal tick step: the host, the store, the state, the clock, the outbox floor and the counters"
+)]
+fn lead_step(
+    sys: &mut impl System,
+    store_dir: &Path,
+    state_dir: &Path,
+    state: &mut DurableState,
+    now: SystemTime,
+    ts: &str,
+    epoch: u64,
+    file_max_outbox_seq: u64,
+    counters: &mut TickCounters,
+) -> bool {
+    let mut dirty = false;
+    // 1. The approve turns in flight: read each that ended, act on its verdict, end the lease.
+    let turn_waves: Vec<String> = state.lead_turns.keys().cloned().collect();
+    for wave in turn_waves {
+        let Some(turn) = state.lead_turns.get(&wave).cloned() else {
+            continue;
+        };
+        let Some(answer) = lead_turn_answer(sys, &turn, epoch) else {
+            continue;
+        };
+        let rule = state.rules.get(&turn.rule).cloned();
+        let event = format!("lead-turn:{}", turn.case);
+        let acted = answer
+            .and_then(|(verdict, reason)| lead_turn_act(sys, store_dir, &turn, &verdict, &reason));
+        let (status, reason) = match &acted {
+            Ok(r) => ("fired", r.clone()),
+            Err(r) => ("effect_failed", r.clone()),
+        };
+        lead_record(
+            state,
+            counters,
+            lead_exec(&turn.rule, &event, status, LEAD_START, &reason, ts),
+        );
+        if let Some(rule) = rule
+            && rule.request.is_some()
+            && let Err(r) = lead_lease_end(sys, store_dir, &rule, &turn, now)
+        {
+            let reason = format!("lease_not_ended:{r}");
+            let exec = lead_exec(&turn.rule, &event, "effect_failed", LEAD_START, &reason, ts);
+            lead_record(state, counters, exec);
+        }
+        state.lead_turns.remove(&wave);
+        dirty = true;
+    }
+    // 2. The reads, with the rule enabled.
+    let Some(rule) = level_rule(state, LEAD_START) else {
+        return dirty;
+    };
+    let before = state.lead_busy.len();
+    state.lead_busy.retain(|_, until| *until > epoch);
+    dirty |= state.lead_busy.len() != before;
+    let kind = format!("level:{LEAD_START}");
+    let waves = match search_objects(
+        sys,
+        store_dir,
+        "wave",
+        json!({"in": ["state", ["planned", "running"]]}),
+        LEVEL_READ_MAX,
+    ) {
+        Ok(w) => w,
+        Err(_) => return dirty | record_level_failure(state, &kind, &rule, ts, counters),
+    };
+    let mut rows: Vec<WaveRow> = Vec::new();
+    let mut lease_ahead: BTreeSet<String> = BTreeSet::new();
+    let mut intents: BTreeMap<String, String> = BTreeMap::new();
+    for (wave, fields) in &waves {
+        let lease = field_str(fields, "lead_lease_until").and_then(|s| parse_utc_stamp(&s));
+        if lease.is_some_and(|until| until > epoch) {
+            lease_ahead.insert(wave.clone());
+        }
+        if let Some(intent) = field_ref(fields, "intent") {
+            intents.insert(wave.clone(), intent);
+        }
+        match ont_fn_rows(
+            sys,
+            store_dir,
+            "sql_wave_exceptions",
+            &json!({ "wave": wave }),
+        ) {
+            Ok(found) => rows.extend(found.iter().filter_map(|r| {
+                Some(WaveRow {
+                    wave: wave.clone(),
+                    kind: r["kind"].as_str()?.to_owned(),
+                    subject: r["subject"].as_str()?.to_owned(),
+                    detail: r["detail"].as_str().unwrap_or_default().to_owned(),
+                })
+            })),
+            Err(_) => return dirty | record_level_failure(state, &kind, &rule, ts, counters),
+        }
+    }
+    if state.failing_conditions.remove(&kind).is_some() {
+        dirty = true;
+    }
+    // 3. `question_due`: one line per question and `due_at`; the question is not changed.
+    let mut due_seen: BTreeSet<String> = BTreeSet::new();
+    for row in rows.iter().filter(|r| r.kind == "question_due") {
+        let mark = format!("{}|{}", row.subject, row.detail);
+        due_seen.insert(mark.clone());
+        if state.question_notified.contains(&mark)
+            || state.outbox_pending.len() >= OUTBOX_PENDING_LIMIT
+        {
+            continue;
+        }
+        let event = format!("question-due:{}", row.subject);
+        stage_outbox_entry(
+            state,
+            file_max_outbox_seq,
+            ts,
+            &rule.name,
+            &event,
+            format!(
+                "question_due: {} wave={} due_at={}",
+                row.subject, row.wave, row.detail
+            ),
+        );
+        let exec = lead_exec(
+            &rule.name,
+            &event,
+            "fired",
+            "notify:local",
+            "question_due",
+            ts,
+        );
+        lead_record(state, counters, exec);
+        state.question_notified.insert(mark);
+        dirty = true;
+    }
+    let before = state.question_notified.len();
+    state.question_notified.retain(|m| due_seen.contains(m));
+    dirty |= state.question_notified.len() != before;
+    // 4. The cases a Lead is started for: approve rows first, one start per wave per tick.
+    let mut cases: Vec<&WaveRow> = rows.iter().filter(|r| r.kind != "question_due").collect();
+    cases.sort_by_key(|r| {
+        (
+            r.kind != "approve",
+            r.wave.clone(),
+            r.kind.clone(),
+            r.subject.clone(),
+        )
+    });
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut started_waves: BTreeSet<String> = BTreeSet::new();
+    for row in cases {
+        let case = format!("{}|{}|{}", row.wave, row.kind, row.subject);
+        seen.insert(case.clone());
+        let entry = state.lead_cases.entry(case.clone()).or_insert_with(|| {
+            dirty = true;
+            LeadCase {
+                first_seen: epoch,
+                starts: 0,
+                last_start: 0,
+                asked: false,
+            }
+        });
+        let c = entry.clone();
+        if c.asked
+            || lease_ahead.contains(&row.wave)
+            || state.lead_turns.contains_key(&row.wave)
+            || state.lead_busy.contains_key(&row.wave)
+            || started_waves.contains(&row.wave)
+            || epoch < c.first_seen.saturating_add(LEAD_HOLDBACK_SECONDS)
+            || (c.starts > 0 && epoch < c.last_start.saturating_add(LEAD_HOLDBACK_SECONDS))
+        {
+            continue;
+        }
+        started_waves.insert(row.wave.clone());
+        let event = format!("lead-case:{case}");
+        let Some(intent) = intents.get(&row.wave).cloned() else {
+            lead_record(
+                state,
+                counters,
+                lead_exec(
+                    &rule.name,
+                    &event,
+                    "skipped",
+                    LEAD_START,
+                    "wave_without_intent",
+                    ts,
+                ),
+            );
+            dirty = true;
+            continue;
+        };
+        if c.starts >= LEAD_STARTS_MAX {
+            let reason = match lead_ask_and_block(sys, store_dir, &rule, row, &intent, &case) {
+                Ok(()) => "starts_exhausted_asked".to_owned(),
+                Err(r) => r,
+            };
+            let ok = reason == "starts_exhausted_asked";
+            if ok && let Some(e) = state.lead_cases.get_mut(&case) {
+                e.asked = true;
+            }
+            let status = if ok { "skipped" } else { "effect_failed" };
+            lead_record(
+                state,
+                counters,
+                lead_exec(&rule.name, &event, status, LEAD_START, &reason, ts),
+            );
+            dirty = true;
+            continue;
+        }
+        if let Some(e) = state.lead_cases.get_mut(&case) {
+            e.starts = e.starts.saturating_add(1);
+            e.last_start = epoch;
+        }
+        dirty = true;
+        let started = if row.kind == "approve" {
+            lead_start_approve(
+                sys, store_dir, state_dir, &rule, row, &intent, &case, now, epoch,
+            )
+            .map(|turn| {
+                state.lead_turns.insert(row.wave.clone(), turn);
+                "approve_turn_started".to_owned()
+            })
+        } else {
+            lead_start_exception(sys, store_dir, row).map(|()| {
+                state.lead_busy.insert(
+                    row.wave.clone(),
+                    epoch.saturating_add(LEAD_EXCEPTION_MINUTES * 60),
+                );
+                "exception_lead_started".to_owned()
+            })
+        };
+        let (status, reason) = match started {
+            Ok(r) => ("fired", r),
+            Err(r) => ("effect_failed", r),
+        };
+        lead_record(
+            state,
+            counters,
+            lead_exec(&rule.name, &event, status, LEAD_START, &reason, ts),
+        );
+        if status == "fired"
+            && let Some(r_mut) = state.rules.get_mut(&rule.name)
+        {
+            r_mut.last_fired_at = Some(epoch);
+        }
+    }
+    let before = state.lead_cases.len();
+    state.lead_cases.retain(|k, _| seen.contains(k));
+    dirty |= state.lead_cases.len() != before;
+    dirty
+}
+
+/// The third case of one subject (`specs/ap/orchestrate.md` R23): one question to `design_lead`,
+/// then `block_wave`.
+fn lead_ask_and_block(
+    sys: &mut impl System,
+    store_dir: &Path,
+    rule: &AutomationRule,
+    row: &WaveRow,
+    intent: &str,
+    case: &str,
+) -> Result<(), String> {
+    let question = format!("lead-start-{}", short_hash(&[case]));
+    let text = truncate_utf8(
+        &format!(
+            "Wave {} still owes its Lead {} for {} ({}) after {LEAD_STARTS_MAX} Lead starts; the wave is blocked until a design Lead decides.",
+            row.wave, row.kind, row.subject, row.detail
+        ),
+        1200,
+    );
+    lead_apply(
+        sys,
+        store_dir,
+        &rule.name,
+        "ask_question",
+        &effect_request_id(&format!("{}-ask", rule.name), &question),
+        json!({
+            "question": crate::host::id("question", &question),
+            "intent": crate::host::id("intent", intent),
+            "wave": crate::host::id("wave", &row.wave),
+            "from": "ap-orchestrate",
+            "to": "design_lead",
+            "class": "decision",
+            "text": text,
+        }),
+    )?;
+    lead_apply(
+        sys,
+        store_dir,
+        &rule.name,
+        "block_wave",
+        &effect_request_id(&format!("{}-block", rule.name), &question),
+        json!({
+            "wave": crate::host::id("wave", &row.wave),
+            "reason": truncate_utf8(
+                &format!("lead_starts_exhausted: {} {}; question {question}", row.kind, row.subject),
+                600,
+            ),
+        }),
+    )
+    .map(|_| ())
+}
+
+/// The model of the Lead: the first pair of `scheduling.lead_preference` on `cli` (any CLI when
+/// `cli` is none), as `(cli, model)`.
+fn lead_preference(
+    sys: &impl System,
+    cli: Option<&str>,
+) -> Result<(Value, String, String), String> {
+    let policy = crate::lead::policy(sys, None).map_err(|f| f.code.to_owned())?;
+    let pairs = crate::policy::scheduling(&policy)
+        .map_err(|f| f.code.to_owned())?
+        .unwrap_or_default();
+    let (c, m) = pairs
+        .into_iter()
+        .find(|(c, _)| cli.is_none_or(|want| c == want))
+        .ok_or_else(|| "no_lead_preference".to_owned())?;
+    Ok((policy, c, m))
+}
+
+/// The approve form (`specs/ap/orchestrate.md` R23): the wave taken by the rule's request, then one
+/// `ap run` turn over the packet in a transient systemd unit, which a later tick reads.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal start of one turn: the host, the store, the state dir, the rule, the case and the clock"
+)]
+fn lead_start_approve(
+    sys: &mut impl System,
+    store_dir: &Path,
+    state_dir: &Path,
+    rule: &AutomationRule,
+    row: &WaveRow,
+    intent: &str,
+    case: &str,
+    now: SystemTime,
+    epoch: u64,
+) -> Result<LeadTurn, String> {
+    let unit = row.subject.clone();
+    let digest = row.detail.clone();
+    let fields = match store_get_fields(sys, store_dir, "unit", &unit) {
+        Ok(Some(f)) => f,
+        Ok(None) => return Err("unknown_unit".to_owned()),
+        Err(EffectOutcome::Failed(code, _)) => return Err(code),
+        Err(_) => return Err("store_answer_unreadable".to_owned()),
+    };
+    let head = fields["head"]
+        .as_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| "unit_without_head".to_owned())?
+        .to_owned();
+    let (policy, _, model) = lead_preference(sys, Some("claude"))?;
+    // The packet is the basis: a packet missing or not the one the store recorded starts no turn.
+    let (units_dir, _) = crate::unit::drive::units(&policy).map_err(|f| f.code.to_owned())?;
+    let packet = lead_packet(Path::new(&units_dir), &unit, &head, &digest)?;
+    let packet_dir = packet
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| "packet_missing".to_owned())?;
+    let keys = [
+        "claude/reviewer".to_owned(),
+        format!("claude/{model}"),
+        "claude".to_owned(),
+    ];
+    let accounts = keys
+        .iter()
+        .find_map(|k| policy["accounts"].get(k.as_str()))
+        .and_then(Value::as_array)
+        .ok_or_else(|| "account_not_mapped".to_owned())?;
+    let accounts: Vec<&str> = accounts.iter().filter_map(Value::as_str).take(5).collect();
+    let Some((account, next_accounts)) = accounts.split_first() else {
+        return Err("account_not_mapped".to_owned());
+    };
+    let id = short_hash(&[case, &head, &digest, &epoch.to_string()]);
+    let session = format!("ap-orchestrate-lead-{id}");
+    let service = format!("ap-lead-turn-{id}.service");
+    let dir = state_dir.join("lead").join(&id);
+    let out = dir.join("answer.json");
+    let prompt_path = dir.join("prompt.md");
+    let schema_path = dir.join("schema.json");
+    let request_path = dir.join("request.json");
+    let mut request = json!({
+        "role": "reviewer",
+        "runtime": "claude",
+        "account": account,
+        "model": model,
+        "effort": "high",
+        "permission_mode": "dontAsk",
+        "timeout_seconds": LEAD_TURN_SECONDS,
+        "cwd": packet_dir.to_string_lossy(),
+        "prompt": prompt_path.to_string_lossy(),
+        "out": out.to_string_lossy(),
+        "answer_schema": schema_path.to_string_lossy(),
+    });
+    if !next_accounts.is_empty() {
+        request["next_accounts"] = json!(next_accounts);
+    }
+    let schema = serde_json::to_vec_pretty(&lead_answer_schema()).unwrap_or_default();
+    let prompt = lead_approve_prompt(&unit, &head, &digest, &packet, &fields);
+    fs::create_dir_all(&dir)
+        .and_then(|()| fs::write(&prompt_path, prompt))
+        .and_then(|()| fs::write(&schema_path, schema))
+        .and_then(|()| {
+            fs::write(
+                &request_path,
+                serde_json::to_vec_pretty(&request).unwrap_or_default(),
+            )
+        })
+        .map_err(|_| "turn_files_unwritable".to_owned())?;
+    let turn = LeadTurn {
+        rule: rule.name.clone(),
+        case: case.to_owned(),
+        wave: row.wave.clone(),
+        intent: intent.to_owned(),
+        unit,
+        head,
+        digest,
+        session: session.clone(),
+        service: service.clone(),
+        out: out.to_string_lossy().into_owned(),
+        started: epoch,
+    };
+    lead_apply(
+        sys,
+        store_dir,
+        &session,
+        "take_wave",
+        &effect_request_id(&format!("{}-take", rule.name), &session),
+        json!({
+            "wave": crate::host::id("wave", &row.wave),
+            "intent": crate::host::id("intent", intent),
+            "session": session,
+            "lease_until": stamp(now + Duration::from_secs(LEAD_LEASE_SECONDS)),
+            "by": crate::host::id("request", rule.request.as_deref().unwrap_or_default()),
+        }),
+    )?;
+    let input = format!("StandardInput=file:{}", request_path.to_string_lossy());
+    let runtime = format!("RuntimeMaxSec={LEAD_LEASE_SECONDS}");
+    let mut words = args(&[
+        "--unit",
+        &service,
+        "--no-block",
+        "--quiet",
+        "--collect",
+        "--expand-environment=no",
+        "-p",
+        &input,
+        "-p",
+        &runtime,
+    ]);
+    // The turn's environment as `ap work` passes a run's (`HOME`, `PATH` and the kept names): a
+    // transient unit inherits none of the tick's.
+    for (k, v) in sys.environment() {
+        if crate::run::KEEP.contains(&k.as_str()) || (k == "AP_POLICY_FILE" && !v.is_empty()) {
+            words.push("--setenv".to_owned());
+            words.push(format!("{k}={v}"));
+        }
+    }
+    words.extend(args(&["--", AP_PROGRAM, "run"]));
+    match sys.call("systemd-run", &words, &Value::Null, 30_000) {
+        Ok(r) if r.success => Ok(turn),
+        _ => {
+            let _ = lead_lease_end(sys, store_dir, rule, &turn, now);
+            Err("transient_unit_failed".to_owned())
+        }
+    }
+}
+
+/// The exception form (`specs/ap/orchestrate.md` R23): `ap lead start --role exception_lead` with
+/// the model of `scheduling.lead_preference`, bounded to 60 minutes.
+fn lead_start_exception(
+    sys: &mut impl System,
+    store_dir: &Path,
+    row: &WaveRow,
+) -> Result<(), String> {
+    let (_, cli, model) = lead_preference(sys, None)?;
+    let store_str = store_dir.to_string_lossy();
+    let minutes = LEAD_EXCEPTION_MINUTES.to_string();
+    let words = args(&[
+        "lead",
+        "start",
+        "--cli",
+        &cli,
+        "--model",
+        &model,
+        "--wave",
+        &row.wave,
+        "--role",
+        "exception_lead",
+        "--minutes",
+        &minutes,
+        "--store",
+        store_str.as_ref(),
+    ]);
+    match sys.call(AP_PROGRAM, &words, &Value::Null, 90_000) {
+        Ok(r) if r.success => Ok(()),
+        Ok(r) => {
+            let code = serde_json::from_slice::<Value>(&r.bytes)
+                .ok()
+                .and_then(|v| v["code"].as_str().map(str::to_owned));
+            Err(format!(
+                "lead_start_{}",
+                code.unwrap_or_else(|| format!("exit_{}", r.exit.unwrap_or(-1)))
+            ))
+        }
+        Err(f) => Err(format!("lead_start_{}", f.code)),
+    }
+}
+
 fn ont_dispatch_call(
     sys: &mut impl System,
     store_dir: &Path,
@@ -4409,24 +5870,11 @@ fn ont_dispatch_call(
     }
 }
 
+/// The text of the field `name` as the store gave it (`field_value`).
 fn field_str(fields: &Map<String, Value>, name: &str) -> Option<String> {
-    let entry = fields.get(name)?;
-    if let Some(s) = entry.as_str() {
-        return Some(s.to_owned());
-    }
-    if entry.get("kind").and_then(Value::as_str) == Some("value") {
-        return entry
-            .get("value")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-    }
-    if entry.get("kind").is_none() {
-        return entry
-            .get("value")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-    }
-    None
+    field_value(fields, name)
+        .and_then(Value::as_str)
+        .map(str::to_owned)
 }
 
 fn search_findings(
@@ -4434,40 +5882,18 @@ fn search_findings(
     store_dir: &Path,
     where_clause: Value,
 ) -> Result<Vec<FindingSummary>, String> {
-    let mut q = json!({"object_type": "finding", "where": where_clause, "limit": 100});
-    let mut found = Vec::new();
-    loop {
-        let v = ont_dispatch_call(sys, store_dir, "search", &q)?;
-        let r = &v["result"];
-        if r["basis"]["qualified"] != true {
-            return Err("store_answer_unqualified".to_owned());
-        }
-        let objects = r["objects"]
-            .as_array()
-            .ok_or_else(|| "store_answer_unreadable".to_owned())?;
-        for o in objects {
-            let key = o["id"]["native_key"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| "store_answer_unreadable".to_owned())?;
-            let fields = o["head"]["fields"]
-                .as_object()
-                .ok_or_else(|| "store_answer_unreadable".to_owned())?;
-            found.push(FindingSummary {
-                key: key.to_owned(),
-                severity: field_str(fields, "severity").unwrap_or_default(),
-                kind: field_str(fields, "kind").unwrap_or_default(),
-                detector: field_str(fields, "detector").unwrap_or_default(),
-                summary: field_str(fields, "summary").unwrap_or_default(),
-                first_seen_at: field_str(fields, "first_seen_at").unwrap_or_default(),
-            });
-        }
-        match &r["continuation"] {
-            Value::Null => return Ok(found),
-            c if c == &q["continuation"] => return Err("store_answer_unreadable".to_owned()),
-            c => q["continuation"] = c.clone(),
-        }
-    }
+    let found = search_objects(sys, store_dir, "finding", where_clause, usize::MAX)?;
+    Ok(found
+        .into_iter()
+        .map(|(key, fields)| FindingSummary {
+            key,
+            severity: field_str(&fields, "severity").unwrap_or_default(),
+            kind: field_str(&fields, "kind").unwrap_or_default(),
+            detector: field_str(&fields, "detector").unwrap_or_default(),
+            summary: field_str(&fields, "summary").unwrap_or_default(),
+            first_seen_at: field_str(&fields, "first_seen_at").unwrap_or_default(),
+        })
+        .collect())
 }
 
 fn fetch_open_urgent_findings(
@@ -4998,6 +6424,7 @@ mod tests {
             cooldown_seconds: 0,
             last_fired_at: None,
             max_retries: None,
+            request: None,
         };
         orch.upsert_rule(rule).unwrap();
         let mut state = orch.load_state().unwrap();
@@ -5020,9 +6447,6 @@ mod tests {
             1_796_000_000,
             0,
             &mut counters,
-            &mut |_: &mut DurableState, _: &AutomationRule, _: &InboxEvent, _: &str| {
-                EffectOutcome::Skipped("not_called".to_owned())
-            },
         );
         assert!(outcome.any_recorded);
         assert_eq!(state.outbox_seq, 1);

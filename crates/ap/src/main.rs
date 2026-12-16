@@ -86,7 +86,7 @@ const VERBS: [(&str, &str, &str); 22] = [
     ),
     (
         "lead",
-        "lead start --cli <claude|agy> --model <model> --wave <wave> [--account <dir>] [--role <execution_lead|exception_lead|program_lead>] [--dry-run] [--store <path>] [--policy <file>]",
+        "lead start --cli <claude|agy> --model <model> --wave <wave> [--account <dir>] [--role <execution_lead|exception_lead|program_lead>] [--minutes <1-60>] [--dry-run] [--store <path>] [--policy <file>]",
         "Leads",
     ),
 ];

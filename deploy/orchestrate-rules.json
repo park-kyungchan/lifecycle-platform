@@ -2,7 +2,7 @@
   "rules": [
     {
       "name": "unit-used-on-install",
-      "purpose": "Record the use of a unit whose merge is installed, by its use_check run in the sandbox (specs/ap/orchestrate.md R21).",
+      "purpose": "Each tick, read the installed (merged or done) units with a typed use_check and no use, and record the use by that check: a command check starts on one tick and its end is read on a later one; an owed check is skipped (specs/ap/orchestrate.md R21).",
       "event_kind": "merge_installed",
       "condition": {
         "always": true
@@ -15,7 +15,7 @@
     },
     {
       "name": "unit-used-on-run",
-      "purpose": "Record the use of a unit by its use_check, or by the closed run the event names (specs/ap/orchestrate.md R21).",
+      "purpose": "The same level read of units owing use as unit-used-on-install; only the first enabled unit:used rule by name acts, so this one stands in when that one is off (specs/ap/orchestrate.md R21).",
       "event_kind": "run_closed_for_use",
       "condition": {
         "always": true
@@ -28,13 +28,27 @@
     },
     {
       "name": "deliver-run-on-merge",
-      "purpose": "Ask ap-deliver.service through the door to install the merged tip, one delivery at a time, a second pass after an engine install, a finding and a deliver_terminal event on a terminal end (specs/ap/orchestrate.md R22).",
+      "purpose": "Each tick, read the merges landed and not installed and ask ap-deliver.service through the door to install the merged tip, one delivery at a time, a second pass after an engine install, a finding and a deliver_terminal event on a terminal end (specs/ap/orchestrate.md R22).",
       "event_kind": "unit_merged",
       "condition": {
         "always": true
       },
       "effect_action": "deliver:run",
       "fallback_action": "notify:local",
+      "enabled": false,
+      "cooldown_seconds": 0,
+      "max_retries": 3
+    },
+    {
+      "name": "lead-start",
+      "purpose": "Each tick, read sql_wave_exceptions for every wave not done or blocked and, after a 10-minute holdback, take the wave by the named request: an approve row gets one execution_lead turn over the approval packet, any other row a bounded exception_lead session of at most 60 minutes; at most 2 starts per subject, then one question to design_lead and block_wave; a due question is noted locally once (specs/ap/orchestrate.md R23).",
+      "event_kind": "wave_exception",
+      "condition": {
+        "always": true
+      },
+      "effect_action": "lead:start",
+      "fallback_action": "notify:local",
+      "request": "lead-start-request",
       "enabled": false,
       "cooldown_seconds": 0,
       "max_retries": 3

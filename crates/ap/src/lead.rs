@@ -8,7 +8,7 @@ use crate::store;
 use serde_json::{Map, Value, json};
 use std::{ffi::OsString, io::Write, process::ExitCode};
 
-pub const HELP: &str = "Usage: ap lead start --cli <claude|agy> --model <model> --wave <wave> [--account <dir>] [--role <execution_lead|exception_lead|program_lead>] [--dry-run] [--store <path>] [--policy <file>]\nStarts one Lead session of a wave in a new Herdr tab: the CLI claude or agy (codex and any other word are refused unsupported_cli), a model of models.allowed that matches no pattern of models.never (else model_not_allowed), the role's context window, compaction point, denied tools and limits from the policy's roles.<role> (else the defaults), and the wave brief as its first prompt. An agy Lead runs with HOME=<account> (default /root/.agy-accounts/a), GH_CONFIG_DIR=/root/.config/gh and GIT_CONFIG_GLOBAL=/root/.gitconfig. With --dry-run it prints the launch plan and starts nothing; without it, outside Herdr it is refused herdr_unavailable. It never sends input to a running session (specs/ap/program.md).\n";
+pub const HELP: &str = "Usage: ap lead start --cli <claude|agy> --model <model> --wave <wave> [--account <dir>] [--role <execution_lead|exception_lead|program_lead>] [--minutes <1-60>] [--dry-run] [--store <path>] [--policy <file>]\nStarts one Lead session of a wave in a new Herdr tab: the CLI claude or agy (codex and any other word are refused unsupported_cli), a model of models.allowed that matches no pattern of models.never (else model_not_allowed), the role's context window, compaction point, denied tools and limits from the policy's roles.<role> (else the defaults), and the wave brief as its first prompt. With --minutes the session's command runs under timeout and ends after at most that many minutes (1 to 60). An agy Lead runs with HOME=<account> (default /root/.agy-accounts/a), GH_CONFIG_DIR=/root/.config/gh and GIT_CONFIG_GLOBAL=/root/.gitconfig. With --dry-run it prints the launch plan and starts nothing; without it, outside Herdr it is refused herdr_unavailable. It never sends input to a running session (specs/ap/program.md).\n";
 
 /// The CLIs a Lead starts on (R4); `codex` is not one of them.
 pub const CLIS: [&str; 2] = ["claude", "agy"];
@@ -26,6 +26,8 @@ pub const AGY_PROMPT_FLAG: &str = "--prompt-interactive";
 pub const EFFORT: &str = "high";
 /// The bound of one call of `herdr` (R9).
 const HERDR_MS: u64 = 60_000;
+/// The longest bound `--minutes` admits: an exception Lead session is at most an hour.
+pub const MINUTES_MAX: u64 = 60;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StartArgs {
@@ -37,6 +39,8 @@ pub struct StartArgs {
     pub dry_run: bool,
     pub store: Option<String>,
     pub policy: Option<String>,
+    /// The bound of the session in minutes, 1 to [`MINUTES_MAX`]; none leaves it unbounded.
+    pub minutes: Option<u64>,
 }
 
 /// The context profile of a role (R5): the policy's `roles.<role>`, else the defaults.
@@ -83,6 +87,13 @@ fn absolute(p: &str) -> bool {
         && !p.split('/').any(|c| c == "..")
 }
 
+fn minutes_word(w: &str) -> bool {
+    w.len() <= 2
+        && w.bytes().all(|b| b.is_ascii_digit())
+        && w.parse::<u64>()
+            .is_ok_and(|m| (1..=MINUTES_MAX).contains(&m))
+}
+
 /// The arguments after `ap lead` (R1): `start`, the three required options, the optional ones, each
 /// at most once.
 pub fn parse(argv: &[OsString]) -> Result<StartArgs, Failure> {
@@ -95,6 +106,7 @@ pub fn parse(argv: &[OsString]) -> Result<StartArgs, Failure> {
     }
     let (mut cli, mut model, mut wave, mut account) = (None, None, None, None);
     let (mut role, mut dry_run, mut store, mut policy) = (None, false, None, None);
+    let mut minutes: Option<u64> = None;
     let mut it = rest.iter().copied();
     fn value<'a>(
         it: &mut impl Iterator<Item = &'a str>,
@@ -114,6 +126,10 @@ pub fn parse(argv: &[OsString]) -> Result<StartArgs, Failure> {
             }
             "--store" if store.is_none() => store = Some(value(&mut it, absolute)?),
             "--policy" if policy.is_none() => policy = Some(value(&mut it, absolute)?),
+            "--minutes" if minutes.is_none() => {
+                let m = value(&mut it, minutes_word)?;
+                minutes = Some(m.parse().map_err(|_| usage())?);
+            }
             "--dry-run" if !dry_run => dry_run = true,
             _ => return Err(usage()),
         }
@@ -130,11 +146,12 @@ pub fn parse(argv: &[OsString]) -> Result<StartArgs, Failure> {
         dry_run,
         store,
         policy,
+        minutes,
     })
 }
 
 /// The policy file as one JSON object (R5): `--policy`, else the host's path.
-fn policy(s: &impl System, given: Option<&str>) -> Result<Value, Failure> {
+pub(crate) fn policy(s: &impl System, given: Option<&str>) -> Result<Value, Failure> {
     let path = match given {
         Some(p) => p.to_owned(),
         None => {
@@ -280,7 +297,7 @@ pub fn plan(
         .into_iter()
         .map(|(k, v)| (k.to_owned(), json!(v)))
         .collect();
-    Ok(json!({
+    let mut plan = json!({
         "cli": a.cli,
         "model": a.model,
         "role": a.role,
@@ -304,7 +321,12 @@ pub fn plan(
         },
         "prompt": prompt,
         "label": label(&a.wave),
-    }))
+    });
+    // The bound is shown only when one is given, so a plan without `--minutes` is unchanged.
+    if let Some(m) = a.minutes {
+        plan["minutes"] = json!(m);
+    }
+    Ok(plan)
 }
 
 /// The Herdr label of the tab (R9): `lead-` and the wave's key, at most 32 bytes of
@@ -331,9 +353,14 @@ pub fn quote(w: &str) -> String {
     format!("'{}'", w.replace('\'', r"'\''"))
 }
 
-/// The command line the new tab's shell runs (R9): `env`, the plan's variables, then its argv.
+/// The command line the new tab's shell runs (R9): `env`, the plan's variables, then its argv;
+/// with a bound of minutes, `timeout` and the bound in seconds first, so the session ends then.
 pub fn command_line(plan: &Value) -> String {
-    let mut words = vec!["env".to_owned()];
+    let mut words = vec![];
+    if let Some(m) = plan["minutes"].as_u64() {
+        words.extend(["timeout".to_owned(), format!("{}s", m * 60)]);
+    }
+    words.push("env".to_owned());
     for (k, v) in plan["env"].as_object().into_iter().flatten() {
         words.push(quote(&format!("{k}={}", v.as_str().unwrap_or_default())));
     }

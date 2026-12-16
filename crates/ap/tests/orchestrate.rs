@@ -9,10 +9,10 @@
 use ap::host::{Answer, Failure, Reply, System};
 use ap::orchestrate::{
     AutomationRule, DELIVER_RUN, DELIVER_TERMINAL, DeliverClass, DurableState, EmitRequest,
-    EventKind, Orchestrator, OutboxEntry, RiskTier, RuleCondition, SessionAffinity, SessionState,
-    StartRequest, StepRequest, UNIT_USED, UseCheck, UseCheckSource, classify_deliver,
+    EventKind, LEAD_START, Orchestrator, OutboxEntry, RiskTier, RuleCondition, SessionAffinity,
+    SessionState, StartRequest, StepRequest, UNIT_USED, UseCheck, UseCheckSource, classify_deliver,
     default_quota_weekly_low_rule, effect_request_id, iso_week_year, parse_use_check,
-    use_check_command, use_check_unit_args,
+    use_check_command, use_check_service, use_check_unit_args,
 };
 use serde_json::{Value, json};
 use std::{
@@ -281,6 +281,7 @@ fn l3_session_affinity_immutable_across_steps_signals_and_ticks() {
         cooldown_seconds: 0,
         last_fired_at: None,
         max_retries: None,
+        request: None,
     })
     .unwrap();
     orch.emit_event(
@@ -331,6 +332,7 @@ fn automate_rule_matching_cooldown_and_fallback() {
         cooldown_seconds: 300,
         last_fired_at: None,
         max_retries: None,
+        request: None,
     })
     .unwrap();
 
@@ -590,6 +592,20 @@ struct FakeOnt {
     replies: VecDeque<(bool, Value)>,
     /// A program whose next call passes `Host::call`'s bound (`process_failed`, cause `timeout`).
     timeout_program: Option<&'static str>,
+    /// The level reads (R21, R22, R23): `ont search` of these object types answers these objects
+    /// without a scripted reply; other searches pop one.
+    searches: BTreeMap<String, Vec<Value>>,
+    /// `ont fn sql_wave_exceptions`: the rows of each wave (none when absent), unscripted.
+    wave_rows: BTreeMap<String, Vec<Value>>,
+    /// With `hosts`, `systemctl`, `systemd-run` and `ap` answer without a scripted reply:
+    /// `systemctl show` prints `units[<unit>]` (not-found when absent), `systemd-run` succeeds
+    /// unless `systemd_run_fails`, and `ap` answers `ap_reply` (success when none).
+    hosts: bool,
+    units: BTreeMap<String, String>,
+    systemd_run_fails: bool,
+    ap_reply: Option<(bool, Value)>,
+    /// The policy file `crate::lead::policy` reads.
+    policy: Option<PathBuf>,
 }
 
 impl FakeOnt {
@@ -618,17 +634,10 @@ impl System for FakeOnt {
                 detail: json!({"cause": "timeout", "ms": 330_000, "bound_ms": 330_000}),
             });
         }
-        let (success, body) = self
-            .replies
-            .pop_front()
-            .expect("FakeOnt ran out of scripted replies");
-        let bytes = serde_json::to_vec(&body).unwrap();
-        Ok(Reply {
-            success,
-            exit: Some(if success { 0 } else { 3 }),
-            bytes: bytes.clone(),
-            stdout: bytes,
-        })
+        if let Some(reply) = self.auto_reply(program, args, input) {
+            return Ok(reply);
+        }
+        self.scripted()
     }
 
     fn call_env(
@@ -648,23 +657,116 @@ impl System for FakeOnt {
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                 .collect(),
         });
-        let (success, body) = self
-            .replies
-            .pop_front()
-            .expect("FakeOnt ran out of scripted replies");
-        let bytes = serde_json::to_vec(&body).unwrap();
-        Ok(Reply {
-            success,
-            exit: Some(if success { 0 } else { 3 }),
-            bytes: bytes.clone(),
-            stdout: bytes,
-        })
+        if let Some(reply) = self.auto_reply(program, args, input) {
+            return Ok(reply);
+        }
+        self.scripted()
     }
 
     /// A fixed home without files, so the sandbox view of a `use_check` is the same on every host.
     fn home(&self) -> Option<PathBuf> {
         Some(PathBuf::from("/nonexistent-ap-orchestrate-test-home"))
     }
+
+    fn policy_file(&self) -> Option<PathBuf> {
+        self.policy.clone()
+    }
+
+    fn pause(&mut self, _duration: Duration) {}
+}
+
+fn json_reply(success: bool, body: &Value) -> Reply {
+    let bytes = serde_json::to_vec(body).unwrap();
+    Reply {
+        success,
+        exit: Some(if success { 0 } else { 3 }),
+        bytes: bytes.clone(),
+        stdout: bytes,
+    }
+}
+
+impl FakeOnt {
+    fn scripted(&mut self) -> Answer {
+        let (success, body) = self
+            .replies
+            .pop_front()
+            .expect("FakeOnt ran out of scripted replies");
+        Ok(json_reply(success, &body))
+    }
+
+    /// The unscripted answers of the level reads and the hosts, when set.
+    fn auto_reply(&self, program: &str, args: &[String], input: &Value) -> Option<Reply> {
+        if program == "ont" && args.first().map(String::as_str) == Some("search") {
+            let objects = self.searches.get(input["object_type"].as_str()?)?;
+            return Some(json_reply(
+                true,
+                &json!({"status": "ok", "result": {
+                    "objects": objects, "basis": {"qualified": true}, "continuation": null
+                }}),
+            ));
+        }
+        if program == "ont"
+            && args.first().map(String::as_str) == Some("fn")
+            && args.get(1).map(String::as_str) == Some("sql_wave_exceptions")
+        {
+            let wave = input["parameters"]["wave"].as_str()?;
+            let rows = self.wave_rows.get(wave).cloned().unwrap_or_default();
+            return Some(json_reply(
+                true,
+                &fn_answer("sql_wave_exceptions", json!(rows)),
+            ));
+        }
+        if !self.hosts {
+            return None;
+        }
+        match program {
+            "systemctl" if args.first().map(String::as_str) == Some("show") => {
+                let text = self.units.get(&args[1]).cloned().unwrap_or_else(|| {
+                    "LoadState=not-found\nActiveState=inactive\nResult=success\nExecMainStatus=0\n"
+                        .to_owned()
+                });
+                Some(Reply {
+                    success: true,
+                    exit: Some(0),
+                    bytes: text.clone().into_bytes(),
+                    stdout: text.into_bytes(),
+                })
+            }
+            "systemctl" => Some(json_reply(true, &Value::Null)),
+            "systemd-run" => Some(json_reply(!self.systemd_run_fails, &Value::Null)),
+            "/usr/local/bin/ap" => {
+                let (ok, body) = self
+                    .ap_reply
+                    .clone()
+                    .unwrap_or((true, json!({"status": "ok"})));
+                Some(json_reply(ok, &body))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The `systemctl show` text of a unit in `active` state `active` with `result` and `status`.
+fn unit_show(active: &str, result: &str, status: i32) -> String {
+    format!("LoadState=loaded\nActiveState={active}\nResult={result}\nExecMainStatus={status}\n")
+}
+
+/// One object of an `ont search` answer whose head holds `fields` (each a value).
+fn search_obj(kind: &str, key: &str, fields: &Value) -> Value {
+    let wrapped: serde_json::Map<String, Value> = fields
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(k, v)| (k.clone(), json!({"kind": "value", "value": v})))
+        .collect();
+    json!({
+        "id": {
+            "object_type": kind,
+            "namespace": {"instance": "vps://palantirkc", "account": "root"},
+            "native_key": key
+        },
+        "head": {"fields": wrapped}
+    })
 }
 
 fn finding_obj(
@@ -707,6 +809,7 @@ fn store_rule(name: &str, event_kind: &str, fallback: Option<&str>) -> Automatio
         cooldown_seconds: 0,
         last_fired_at: None,
         max_retries: None,
+        request: None,
     }
 }
 
@@ -767,6 +870,7 @@ fn rule_refuses_effect_outside_closed_list_and_keeps_legacy_readable() {
             cooldown_seconds: 0,
             last_fired_at: None,
             max_retries: None,
+            request: None,
         },
     );
     fs::write(
@@ -2232,6 +2336,7 @@ fn unmatched_synthetic_and_legacy_store_rules_stay_idle_and_bounded() {
         cooldown_seconds: 0,
         last_fired_at: None,
         max_retries: None,
+        request: None,
     })
     .unwrap();
     let state_before = fs::read(dir.path().join("state.json")).unwrap();
@@ -2274,6 +2379,7 @@ fn unmatched_synthetic_and_legacy_store_rules_stay_idle_and_bounded() {
             cooldown_seconds: 0,
             last_fired_at: None,
             max_retries: None,
+            request: None,
         },
     );
     legacy_state.rules.insert(
@@ -2291,6 +2397,7 @@ fn unmatched_synthetic_and_legacy_store_rules_stay_idle_and_bounded() {
             cooldown_seconds: 0,
             last_fired_at: None,
             max_retries: None,
+            request: None,
         },
     );
     fs::write(
@@ -3725,6 +3832,7 @@ fn cooldown_skipped_recorded_once_and_status_counts_survive_rule_runs_cap() {
             cooldown_seconds: 0,
             last_fired_at: None,
             max_retries: None,
+            request: None,
         },
     );
     leg_state.rules.insert(
@@ -3927,10 +4035,8 @@ fn effect_unit_used_runs_use_check_and_skips_free_text() {
     let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
     orch.upsert_rule(used_rule("unit-used-on-install", "merge_installed"))
         .unwrap();
-    orch.upsert_rule(used_rule("unit-used-on-run", "run_closed_for_use"))
-        .unwrap();
 
-    // The closed lists: `unit:used` watches only its two event kinds, and is never a fallback.
+    // The closed lists: `unit:used` names only its two event kinds, and is never a fallback.
     let err = orch
         .upsert_rule(used_rule("used-on-finding", "finding_urgent"))
         .unwrap_err();
@@ -3958,51 +4064,106 @@ fn effect_unit_used_runs_use_check_and_skips_free_text() {
     assert_eq!(use_check_command("see use_check: x in the notes"), None);
     assert_eq!(use_check_command("use_check:   "), None);
 
-    // 1. A merged unit whose notes declare a typed command use_check: it runs on the host in a
-    //    transient unit and
-    //    record_use applies with the command and its trimmed stdout, request id `<rule>-<event>`.
+    // 0. The rule reads the store on each tick; an inbox event of its kind is not its input: the
+    //    event is consumed by no effect of the rule and leaves no record of it.
     emit_unit_event(
         &orch,
-        "ev-a",
+        "ev-inbox",
         "merge_installed",
-        json!({"unit": "u-check"}),
-        1_796_000_000,
+        json!({"unit": "u-inbox"}),
+        1_795_999_990,
     );
-    let mut fake = FakeOnt::default();
-    fake.push_ok(get_answer(
-        "unit",
-        "u-check",
-        &json!({"state": "merged", "use": "The teacher's next lesson run.", "notes": "first line\nuse_check: {\"kind\":\"command\",\"argv\":[\"/usr/local/bin/ap\",\"--version\"]}"}),
-    ));
-    fake.push_ok(json!("ap 9.9"));
-    fake.push_ok(applied_answer("applied"));
-    let tick = orch.tick_with(&mut fake, t(1_796_000_010)).unwrap();
-    assert_eq!(tick.rules_fired, 1);
-    assert_eq!(tick.executions.len(), 1);
-    let exec = &tick.executions[0];
-    assert_eq!(
-        (
-            exec.status.as_str(),
-            exec.action.as_str(),
-            exec.reason.as_deref()
-        ),
-        ("fired", "unit:used", Some("applied"))
-    );
-    assert_eq!(fake.calls.len(), 3);
-    assert_eq!(fake.calls[0].program, "ont");
+    let mut fake = FakeOnt {
+        hosts: true,
+        ..FakeOnt::default()
+    };
+    fake.searches.insert("unit".to_owned(), Vec::new());
+    let tick = orch.tick_with(&mut fake, t(1_795_999_995)).unwrap();
+    assert!(tick.executions.is_empty(), "{:?}", tick.executions);
+    assert_eq!(fake.calls.len(), 1, "one level read, nothing else");
     assert_eq!(
         fake.calls[0].args,
+        ["search", "--sql-store", "/fake/sql-store"]
+    );
+    assert_eq!(fake.calls[0].input["object_type"], "unit");
+    assert_eq!(
+        fake.calls[0].input["where"],
+        json!({"all": [{"in": ["state", ["merged", "done"]]}, {"unresolved": "used_at"}]})
+    );
+    assert_eq!(
+        fake.calls[0].env,
+        [("ONT_ROLE".to_owned(), "dispatch".to_owned())]
+    );
+
+    // 1. A merged unit whose notes declare a typed command use_check, listed by the read. The
+    //    first tick finds no transient unit and starts one with `systemd-run --no-block`: nothing
+    //    is recorded and no attempt is spent.
+    let check = r#"{"kind":"command","argv":["/usr/local/bin/ap","--version"]}"#;
+    let page = json!({"state": "merged", "use": "The teacher's next lesson run.", "notes": format!("first line\nuse_check: {check}")});
+    let service = use_check_service("u-check", check);
+    assert!(
+        service.starts_with("ap-use-check-") && service.ends_with(".service"),
+        "{service}"
+    );
+    let mut fake = FakeOnt {
+        hosts: true,
+        ..FakeOnt::default()
+    };
+    let rows = used_tick(&orch, &mut fake, "u-check", &page, 1_796_000_010);
+    assert!(rows.is_empty(), "{rows:?}");
+    let programs: Vec<&str> = fake.calls.iter().map(|c| c.program.as_str()).collect();
+    assert_eq!(programs, ["ont", "ont", "systemctl", "systemd-run"]);
+    assert_eq!(
+        fake.calls[1].args,
         ["get", "--sql-store", "/fake/sql-store"]
     );
-    assert_eq!(fake.calls[0].input["id"]["native_key"], "u-check");
-    let host = &fake.calls[1];
-    assert_eq!(host.program, "systemd-run");
-    assert!(!host.args.iter().any(|w| w == "bash" || w == "-c"));
+    assert_eq!(fake.calls[1].input["id"]["native_key"], "u-check");
     assert_eq!(
-        host.args[host.args.len() - 3..],
-        ["--", "/usr/local/bin/ap", "--version"]
+        fake.calls[2].args[..2],
+        ["show".to_owned(), service.clone()]
     );
-    let apply = &fake.calls[2];
+    let host = &fake.calls[3];
+    let argv = vec!["/usr/local/bin/ap".to_owned(), "--version".to_owned()];
+    assert_eq!(host.args, use_check_unit_args(&service, &argv));
+    assert!(host.args.iter().any(|w| w == "--no-block"));
+    assert!(
+        !host
+            .args
+            .iter()
+            .any(|w| w == "--wait" || w == "bash" || w == "-c")
+    );
+    let state: DurableState =
+        serde_json::from_slice(&fs::read(dir.path().join("state.json")).unwrap()).unwrap();
+    assert!(state.effect_attempts.is_empty());
+    assert!(state.event_rule_done.is_empty());
+
+    // 2. While the unit runs a later tick records nothing and starts nothing.
+    let mut fake = FakeOnt {
+        hosts: true,
+        ..FakeOnt::default()
+    };
+    fake.units
+        .insert(service.clone(), unit_show("activating", "success", 0));
+    let rows = used_tick(&orch, &mut fake, "u-check", &page, 1_796_000_070);
+    assert!(rows.is_empty(), "{rows:?}");
+    assert!(!fake.calls.iter().any(|c| c.program == "systemd-run"));
+
+    // 3. Once it exited 0, a later tick reads its end: record_use applies with the check, request
+    //    id `effect_request_id(<rule>, level:use:<unit>)`, then the transient unit is stopped.
+    let mut fake = FakeOnt {
+        hosts: true,
+        ..FakeOnt::default()
+    };
+    fake.units
+        .insert(service.clone(), unit_show("active", "success", 0));
+    fake.push_ok(applied_answer("applied"));
+    let rows = used_tick(&orch, &mut fake, "u-check", &page, 1_796_000_130);
+    assert_eq!(rows, [row("fired", "unit:used", "applied")]);
+    let apply = fake
+        .calls
+        .iter()
+        .find(|c| c.input["action_type"] == "record_use")
+        .unwrap();
     assert_eq!(
         apply.args,
         [
@@ -4014,108 +4175,64 @@ fn effect_unit_used_runs_use_check_and_skips_free_text() {
             "/fake/sql-store"
         ]
     );
-    assert_eq!(apply.input["action_type"], "record_use");
-    assert_eq!(apply.input["request_id"], "unit-used-on-install-ev-a");
+    let sent = apply.input["request_id"].as_str().unwrap();
+    assert_eq!(
+        sent,
+        effect_request_id("unit-used-on-install", "level:use:u-check")
+    );
+    assert!(ont_admits_request_id(sent), "{sent}");
     assert_eq!(apply.input["role"], "lead");
     assert_eq!(apply.input["parameters"]["unit"]["native_key"], "u-check");
-    let evidence = apply.input["parameters"]["evidence"].as_str().unwrap();
-    assert!(
-        evidence.starts_with(
-            "use_check: {\"kind\":\"command\",\"argv\":[\"/usr/local/bin/ap\",\"--version\"]}; exit 0; stdout: "
-        ),
-        "{evidence}"
+    assert_eq!(
+        apply.input["parameters"]["evidence"],
+        format!("use_check: {check}; exit 0")
     );
-    assert!(evidence.contains("ap 9.9"), "{evidence}");
+    let last = fake.calls.last().unwrap();
+    assert_eq!(
+        (last.program.as_str(), last.args.as_slice()),
+        ("systemctl", ["stop".to_owned(), service.clone()].as_slice())
+    );
     let state: DurableState =
         serde_json::from_slice(&fs::read(dir.path().join("state.json")).unwrap()).unwrap();
     assert!(state.inbox.iter().all(|e| e.processed));
-    assert!(state.effect_attempts.is_empty());
+    // The case is done for the rule; its marks stay while the read lists it.
+    assert!(state.event_rule_done["level:use:u-check"].contains("unit-used-on-install"));
 
-    // 2. Replay of the same event id changes nothing and calls nothing.
-    emit_unit_event(
-        &orch,
-        "ev-a",
-        "merge_installed",
-        json!({"unit": "u-check"}),
-        1_796_000_020,
-    );
-    let mut fake = FakeOnt::default();
-    let tick = orch.tick_with(&mut fake, t(1_796_000_030)).unwrap();
-    assert!(tick.idle);
-    assert!(fake.calls.is_empty());
+    // 4. The read lists the unit again (its use not yet visible): the rule is done with it.
+    let mut fake = FakeOnt {
+        hosts: true,
+        ..FakeOnt::default()
+    };
+    let rows = used_tick(&orch, &mut fake, "u-check", &page, 1_796_000_140);
+    assert!(rows.is_empty());
+    fake.replies.clear();
+    assert_eq!(fake.calls.len(), 1, "the read only");
 
-    // 3. A free-text use without use_check and without a typed run stays owed: skipped, one read.
-    // 4. A use_check that exits non-zero never records use: effect_failed, then the fallback line.
-    // 5. An already used unit and 6. a unit not merged are skipped after one read.
-    emit_unit_event(
-        &orch,
-        "ev-b",
-        "merge_installed",
-        json!({"unit": "u-free"}),
-        1_796_000_040,
+    // 5. A check that exits non-zero never records use: effect_failed, then the fallback line;
+    //    the failed unit is reset. A used unit and one not merged are skipped after one read.
+    let fail = r#"{"kind":"command","argv":["/usr/bin/false"]}"#;
+    let fail_page = json!({"state": "merged", "use": format!("use_check: {fail}")});
+    let mut fake = FakeOnt {
+        hosts: true,
+        ..FakeOnt::default()
+    };
+    fake.units.insert(
+        use_check_service("u-fail", fail),
+        unit_show("failed", "exit-code", 3),
     );
-    emit_unit_event(
-        &orch,
-        "ev-c",
-        "merge_installed",
-        json!({"unit": "u-fail"}),
-        1_796_000_041,
-    );
-    emit_unit_event(
-        &orch,
-        "ev-d",
-        "merge_installed",
-        json!({"unit": "u-used"}),
-        1_796_000_042,
-    );
-    emit_unit_event(
-        &orch,
-        "ev-e",
-        "merge_installed",
-        json!({"unit": "u-open"}),
-        1_796_000_043,
-    );
-    let mut fake = FakeOnt::default();
-    fake.push_ok(get_answer(
-        "unit",
-        "u-free",
-        &json!({"state": "done", "use": "The teacher uses it in Thursday's lesson.", "notes": "no check"}),
-    ));
-    fake.push_ok(get_answer(
-        "unit",
-        "u-fail",
-        &json!({"state": "merged", "use": "use_check: {\"kind\":\"command\",\"argv\":[\"/usr/bin/false\"]}"}),
-    ));
-    fake.push_refused(json!(""));
-    fake.push_ok(get_answer(
-        "unit",
-        "u-used",
-        &json!({"state": "merged", "use": "use_check: {\"kind\":\"command\",\"argv\":[\"/usr/bin/true\"]}", "used_at": "2026-12-01T00:00:00Z"}),
-    ));
-    fake.push_ok(get_answer(
-        "unit",
-        "u-open",
-        &json!({"state": "accepted", "use": "use_check: {\"kind\":\"command\",\"argv\":[\"/usr/bin/true\"]}"}),
-    ));
-    let tick = orch.tick_with(&mut fake, t(1_796_000_050)).unwrap();
-    let seen: Vec<(&str, &str, Option<&str>)> = tick
-        .executions
-        .iter()
-        .map(|e| (e.event_id.as_str(), e.status.as_str(), e.reason.as_deref()))
-        .collect();
+    let rows = used_tick(&orch, &mut fake, "u-fail", &fail_page, 1_796_000_150);
     assert_eq!(
-        seen,
+        rows,
         [
-            ("ev-b", "skipped", Some("free_text_use")),
-            ("ev-c", "effect_failed", Some("use_check_exit_3")),
-            ("ev-c", "fallback_fired", Some("use_check_exit_3")),
-            ("ev-d", "skipped", Some("already_used")),
-            ("ev-e", "skipped", Some("unit_not_merged")),
+            row("effect_failed", "unit:used", "use_check_exit_3"),
+            row("fallback_fired", "notify:local", "use_check_exit_3"),
         ]
     );
-    assert_eq!(tick.rules_fired, 0);
-    assert_eq!(tick.executions[2].action, "notify:local");
-    assert_eq!(fake.calls.len(), 5);
+    assert!(
+        fake.calls
+            .iter()
+            .any(|c| c.program == "systemctl" && c.args[0] == "reset-failed")
+    );
     assert!(
         !fake
             .calls
@@ -4127,112 +4244,84 @@ fn effect_unit_used_runs_use_check_and_skips_free_text() {
         outbox.contains("[fallback] unit:used u-fail: use_check_exit_3"),
         "{outbox}"
     );
-
-    // 7. A closed run of the unit named by the event: record_use with the run's key.
-    emit_unit_event(
+    let true_check = r#"use_check: {"kind":"command","argv":["/usr/bin/true"]}"#;
+    let mut fake = FakeOnt {
+        hosts: true,
+        ..FakeOnt::default()
+    };
+    let rows = used_tick(
         &orch,
-        "ev-f",
-        "run_closed_for_use",
-        json!({"unit": "u-run", "run": "run-1"}),
-        1_796_000_060,
+        &mut fake,
+        "u-used",
+        &json!({"state": "merged", "use": true_check, "used_at": "2026-12-01T00:00:00Z"}),
+        1_796_000_160,
     );
-    let mut fake = FakeOnt::default();
-    fake.push_ok(get_answer(
-        "unit",
-        "u-run",
-        &json!({"state": "merged", "use": "The run of the lesson replay."}),
-    ));
-    fake.push_ok(get_answer(
-        "run",
-        "run-1",
-        &json!({"status": "closed", "state": "ok", "unit": {"object_type": "unit", "native_key": "u-run"}}),
-    ));
-    fake.push_ok(applied_answer("already_applied"));
-    let tick = orch.tick_with(&mut fake, t(1_796_000_070)).unwrap();
-    assert_eq!(tick.executions[0].status, "fired");
-    assert_eq!(
-        tick.executions[0].reason.as_deref(),
-        Some("already_applied")
-    );
-    assert_eq!(fake.calls[1].input["id"]["object_type"], "run");
-    assert_eq!(fake.calls[2].input["request_id"], "unit-used-on-run-ev-f");
-    assert_eq!(fake.calls[2].input["parameters"]["evidence"], "run: run-1");
-
-    // 7b. The event id of deploy/README.md (`merge-installed:<unit>`) holds a colon, which `ont`
-    //     refuses in a request id: the effect sends an admitted, deterministic one instead.
-    emit_unit_event(
+    assert_eq!(rows, [row("skipped", "unit:used", "already_used")]);
+    let mut fake = FakeOnt {
+        hosts: true,
+        ..FakeOnt::default()
+    };
+    let rows = used_tick(
         &orch,
-        "merge-installed:u-demo",
-        "merge_installed",
-        json!({"unit": "u-demo"}),
-        1_796_000_072,
+        &mut fake,
+        "u-open",
+        &json!({"state": "accepted", "use": true_check}),
+        1_796_000_170,
     );
-    let mut fake = FakeOnt::default();
-    fake.push_ok(get_answer(
-        "unit",
-        "u-demo",
-        &json!({"state": "merged", "use": "use_check: {\"kind\":\"command\",\"argv\":[\"/usr/bin/true\"]}"}),
-    ));
-    fake.push_ok(json!(""));
-    fake.push_ok(applied_answer("applied"));
-    let tick = orch.tick_with(&mut fake, t(1_796_000_074)).unwrap();
-    assert_eq!(tick.executions[0].status, "fired");
-    let sent = fake.calls[2].input["request_id"].as_str().unwrap();
-    assert!(ont_admits_request_id(sent), "{sent}");
-    assert_eq!(
-        sent,
-        effect_request_id("unit-used-on-install", "merge-installed:u-demo")
-    );
-    assert!(
-        sent.starts_with("unit-used-on-install-merge-installed_u-demo-"),
-        "{sent}"
-    );
+    assert_eq!(rows, [row("skipped", "unit:used", "unit_not_merged")]);
 
-    // 8. A store failure is tried again on a later tick, effect_failed recorded once.
-    emit_unit_event(
-        &orch,
-        "ev-h",
-        "merge_installed",
-        json!({"unit": "u-busy"}),
-        1_796_000_080,
+    // 6. A free-text use is not listed by the read: nothing runs.
+    let mut fake = FakeOnt {
+        hosts: true,
+        ..FakeOnt::default()
+    };
+    fake.searches.insert(
+        "unit".to_owned(),
+        vec![search_obj(
+            "unit",
+            "u-free",
+            &json!({"state": "done", "use": "The teacher uses it in Thursday's lesson.", "notes": "no check"}),
+        )],
     );
-    let mut fake = FakeOnt::default();
+    let tick = orch.tick_with(&mut fake, t(1_796_000_180)).unwrap();
+    assert!(tick.executions.is_empty());
+    assert_eq!(fake.calls.len(), 1);
+
+    // 7. A store failure of the effect is tried again on a later tick, effect_failed recorded once.
+    let busy_page = json!({"state": "merged", "use": true_check});
+    let mut fake = FakeOnt {
+        hosts: true,
+        ..FakeOnt::default()
+    };
+    fake.searches.insert(
+        "unit".to_owned(),
+        vec![search_obj("unit", "u-busy", &busy_page)],
+    );
     fake.push_ok(json!("not an answer"));
-    let tick = orch.tick_with(&mut fake, t(1_796_000_090)).unwrap();
+    let tick = orch.tick_with(&mut fake, t(1_796_000_190)).unwrap();
     assert_eq!(tick.executions.len(), 1);
     assert_eq!(
         tick.executions[0].reason.as_deref(),
         Some("store_answer_unreadable")
     );
-    let mut fake = FakeOnt::default();
-    fake.push_ok(get_answer(
-        "unit",
-        "u-busy",
-        &json!({"state": "merged", "use": "use_check: {\"kind\":\"command\",\"argv\":[\"/usr/bin/true\"]}"}),
-    ));
-    fake.push_ok(json!(""));
+    let mut fake = FakeOnt {
+        hosts: true,
+        ..FakeOnt::default()
+    };
+    fake.units.insert(
+        use_check_service("u-busy", r#"{"kind":"command","argv":["/usr/bin/true"]}"#),
+        unit_show("active", "success", 0),
+    );
     fake.push_ok(applied_answer("applied"));
-    let tick = orch.tick_with(&mut fake, t(1_796_000_100)).unwrap();
-    let statuses: Vec<&str> = tick.executions.iter().map(|e| e.status.as_str()).collect();
-    assert_eq!(statuses, ["fired"]);
-    assert_eq!(
-        fake.calls[2].input["parameters"]["evidence"],
-        "use_check: {\"kind\":\"command\",\"argv\":[\"/usr/bin/true\"]}; exit 0; stdout: \"\""
-    );
+    let rows = used_tick(&orch, &mut fake, "u-busy", &busy_page, 1_796_000_200);
+    assert_eq!(rows, [row("fired", "unit:used", "applied")]);
 
-    // 9. Attempts started by ticks that never finished (cut during a use_check) end the effect
-    //    once the budget `1 + max_retries` is spent, without running it or recording use.
-    emit_unit_event(
-        &orch,
-        "ev-g",
-        "merge_installed",
-        json!({"unit": "u-cut"}),
-        1_796_000_110,
-    );
+    // 8. Attempts started by ticks that never finished end the effect once the budget
+    //    `1 + max_retries` is spent, without running it or recording use.
     let mut state: DurableState =
         serde_json::from_slice(&fs::read(dir.path().join("state.json")).unwrap()).unwrap();
     state.effect_attempts.insert(
-        "ev-g".to_owned(),
+        "level:use:u-cut".to_owned(),
         BTreeMap::from([("unit-used-on-install".to_owned(), 4)]),
     );
     fs::write(
@@ -4240,19 +4329,48 @@ fn effect_unit_used_runs_use_check_and_skips_free_text() {
         serde_json::to_vec(&state).unwrap(),
     )
     .unwrap();
-    let mut fake = FakeOnt::default();
-    let tick = orch.tick_with(&mut fake, t(1_796_000_120)).unwrap();
-    assert!(fake.calls.is_empty());
+    let mut fake = FakeOnt {
+        hosts: true,
+        ..FakeOnt::default()
+    };
+    fake.searches.insert(
+        "unit".to_owned(),
+        vec![search_obj("unit", "u-cut", &busy_page)],
+    );
+    let tick = orch.tick_with(&mut fake, t(1_796_000_210)).unwrap();
+    assert_eq!(fake.calls.len(), 1, "the read only");
     assert_eq!(tick.executions[0].status, "effect_failed");
     assert_eq!(
         tick.executions[0].reason.as_deref(),
         Some("attempts_exhausted")
     );
     assert_eq!(tick.executions[1].status, "fallback_fired");
+
+    // 9. A read that fails records evaluation_failed once until one answers.
+    for at in [1_796_000_220, 1_796_000_230] {
+        let mut fake = FakeOnt::default();
+        fake.push_refused(json!({"status": "refused", "code": "store_unavailable"}));
+        let tick = orch.tick_with(&mut fake, t(at)).unwrap();
+        let rows: Vec<(&str, &str)> = tick
+            .executions
+            .iter()
+            .map(|e| (e.event_id.as_str(), e.status.as_str()))
+            .collect();
+        if at == 1_796_000_220 {
+            assert_eq!(
+                rows,
+                [("store-refused:level:unit:used", "evaluation_failed")]
+            );
+        } else {
+            assert!(rows.is_empty(), "{rows:?}");
+        }
+    }
     let state: DurableState =
         serde_json::from_slice(&fs::read(dir.path().join("state.json")).unwrap()).unwrap();
-    assert!(state.inbox.iter().all(|e| e.processed));
-    assert!(state.effect_attempts.is_empty());
+    assert!(
+        !state.rule_runs.iter().any(|r| r.event_id == "ev-inbox"),
+        "no record of the rule on an inbox event"
+    );
 }
 
 /// The `ont fn` answer line of a function.
@@ -4260,17 +4378,21 @@ fn fn_answer(name: &str, answer: Value) -> Value {
     json!({"function": name, "domain": "work", "answer": answer, "elapsed_ms": 3})
 }
 
-/// Emits one `merge_installed` event, ticks with `fake`, and gives the tick's
-/// `(status, action, reason)` rows.
+/// Lists `unit` with `fields` in the level read of `unit:used` (R21), scripts its `ont get` with
+/// the same fields first, ticks with `fake` at `at`, and gives the tick's `(status, action,
+/// reason)` rows.
 fn used_tick(
     orch: &Orchestrator,
     fake: &mut FakeOnt,
-    id: &str,
     unit: &str,
+    fields: &Value,
     at: u64,
 ) -> Vec<(String, String, Option<String>)> {
-    emit_unit_event(orch, id, "merge_installed", json!({"unit": unit}), at);
-    let tick = orch.tick_with(fake, t(at + 5)).unwrap();
+    fake.searches
+        .insert("unit".to_owned(), vec![search_obj("unit", unit, fields)]);
+    fake.replies
+        .push_front((true, get_answer("unit", unit, fields)));
+    let tick = orch.tick_with(fake, t(at)).unwrap();
     tick.executions
         .iter()
         .map(|e| (e.status.clone(), e.action.clone(), e.reason.clone()))
@@ -4342,16 +4464,38 @@ fn effect_unit_used_typed_store_and_host_command() {
     ] {
         assert!(parse_use_check(bad).is_err(), "{bad}");
     }
-    // The transient unit: outside the stage sandbox, read-only file system, 300 seconds, argv
-    // passed after `--` without a shell.
+    // The kind `owed`: an event named in text, no other member.
+    assert_eq!(
+        parse_use_check(r#"{"kind":"owed","event":"the teacher's Thursday lesson"}"#),
+        Ok(UseCheck::Owed {
+            event: "the teacher's Thursday lesson".to_owned(),
+        })
+    );
+    for bad in [
+        r#"{"kind":"owed"}"#,
+        r#"{"kind":"owed","event":"  "}"#,
+        r#"{"kind":"owed","event":1}"#,
+        r#"{"kind":"owed","event":"x","argv":["/bin/true"]}"#,
+    ] {
+        assert!(parse_use_check(bad).is_err(), "{bad}");
+    }
+    // The transient unit: outside the stage sandbox, started without waiting, run once and kept
+    // loaded with its result, read-only file system, 300 seconds of its own, argv passed after
+    // `--` without a shell.
     let argv = vec!["/usr/local/bin/ap".to_owned(), "--version".to_owned()];
     assert_eq!(
-        use_check_unit_args(&argv),
+        use_check_unit_args("ap-use-check-0123456789abcdef.service", &argv),
         [
-            "--wait",
-            "--pipe",
-            "--collect",
+            "--unit",
+            "ap-use-check-0123456789abcdef.service",
+            "--no-block",
             "--quiet",
+            "-p",
+            "Type=oneshot",
+            "-p",
+            "RemainAfterExit=yes",
+            "-p",
+            "TimeoutStartSec=300",
             "-p",
             "ProtectSystem=strict",
             "-p",
@@ -4360,45 +4504,46 @@ fn effect_unit_used_typed_store_and_host_command() {
             "PrivateTmp=yes",
             "-p",
             "NoNewPrivileges=yes",
-            "-p",
-            "RuntimeMaxSec=300",
             "--",
             "/usr/local/bin/ap",
             "--version",
         ]
     );
+    // One name per unit and check, the same on every tick.
+    assert_eq!(use_check_service("u-a", "x"), use_check_service("u-a", "x"));
+    assert_ne!(use_check_service("u-a", "x"), use_check_service("u-b", "x"));
 
     let dir = TempDir::new("unit-used-typed");
     let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
     orch.upsert_rule(used_rule("unit-used-on-install", "merge_installed"))
         .unwrap();
     let merged = |page: &str| json!({"state": "merged", "use": page});
+    let hosts = || FakeOnt {
+        hosts: true,
+        ..FakeOnt::default()
+    };
     let store_check = r#"{"kind":"store","fn":"sql_next_units","args":{"limit":1},"pointer":"/rows/0/key","equals":"u-store"}"#;
 
     // 1. Store: `ont fn` against `--sql-store`, the pointer matches, record_use applies.
-    let mut fake = FakeOnt::default();
-    fake.push_ok(get_answer(
-        "unit",
-        "u-store",
-        &merged(&format!(
-            "The teacher's next lesson.\n- use_check: {store_check}"
-        )),
-    ));
+    let mut fake = hosts();
     fake.push_ok(fn_answer(
         "sql_next_units",
         json!({"rows": [{"key": "u-store"}]}),
     ));
     fake.push_ok(applied_answer("applied"));
-    let rows = used_tick(&orch, &mut fake, "ev-s1", "u-store", 1_796_100_000);
+    let page = merged(&format!(
+        "The teacher's next lesson.\n- use_check: {store_check}"
+    ));
+    let rows = used_tick(&orch, &mut fake, "u-store", &page, 1_796_100_000);
     assert_eq!(rows, [row("fired", "unit:used", "applied")]);
-    assert_eq!(fake.calls.len(), 3);
-    assert_eq!(fake.calls[1].program, "ont");
+    assert_eq!(fake.calls.len(), 4);
+    assert_eq!(fake.calls[2].program, "ont");
     assert_eq!(
-        fake.calls[1].args,
+        fake.calls[2].args,
         ["fn", "sql_next_units", "--sql-store", "/fake/sql-store"]
     );
-    assert_eq!(fake.calls[1].input, json!({"parameters": {"limit": 1}}));
-    let apply = &fake.calls[2];
+    assert_eq!(fake.calls[2].input, json!({"parameters": {"limit": 1}}));
+    let apply = &fake.calls[3];
     assert_eq!(apply.input["action_type"], "record_use");
     assert_eq!(
         apply.input["parameters"]["evidence"],
@@ -4407,17 +4552,13 @@ fn effect_unit_used_typed_store_and_host_command() {
 
     // 2. Store: a value that differs is no use: effect_failed, the fallback line (its action is
     //    the fallback's own), no record_use.
-    let mut fake = FakeOnt::default();
-    fake.push_ok(get_answer(
-        "unit",
-        "u-miss",
-        &merged(&format!("use_check: {store_check}")),
-    ));
+    let mut fake = hosts();
     fake.push_ok(fn_answer(
         "sql_next_units",
         json!({"rows": [{"key": "u-other"}]}),
     ));
-    let rows = used_tick(&orch, &mut fake, "ev-s2", "u-miss", 1_796_100_100);
+    let page = merged(&format!("use_check: {store_check}"));
+    let rows = used_tick(&orch, &mut fake, "u-miss", &page, 1_796_100_100);
     assert_eq!(
         rows,
         [
@@ -4425,105 +4566,109 @@ fn effect_unit_used_typed_store_and_host_command() {
             row("fallback_fired", "notify:local", "use_check_mismatch"),
         ]
     );
-    assert_eq!(fake.calls.len(), 2);
+    assert_eq!(fake.calls.len(), 3);
 
     // 3. Store view: `ont render`; a pointer that resolves to nothing is no use.
     let view_check = r#"{"kind":"store","view":"units_used","args":{"unit":"u-view"},"pointer":"/rows","equals":1}"#;
-    let mut fake = FakeOnt::default();
-    fake.push_ok(get_answer(
-        "unit",
-        "u-view",
-        &merged(&format!("use_check: {view_check}")),
-    ));
+    let mut fake = hosts();
     fake.push_ok(json!({"status": "ok", "markdown": "", "truncated": false}));
-    let rows = used_tick(&orch, &mut fake, "ev-s3", "u-view", 1_796_100_200);
+    let page = merged(&format!("use_check: {view_check}"));
+    let rows = used_tick(&orch, &mut fake, "u-view", &page, 1_796_100_200);
     assert_eq!(
         rows[0],
         row("effect_failed", "unit:used", "use_check_pointer_absent")
     );
     assert_eq!(
-        fake.calls[1].args,
+        fake.calls[2].args,
         ["render", "--sql-store", "/fake/sql-store"]
     );
     assert_eq!(
-        fake.calls[1].input,
+        fake.calls[2].input,
         json!({"view": "units_used", "args": {"unit": "u-view"}})
     );
     // ... and one whose value at the pointer equals `equals` records use.
-    let mut fake = FakeOnt::default();
-    fake.push_ok(get_answer(
-        "unit",
-        "u-view2",
-        &merged(&format!("use_check: {view_check}")),
-    ));
+    let mut fake = hosts();
     fake.push_ok(json!({"status": "ok", "markdown": "| Key |", "rows": 1, "truncated": false}));
     fake.push_ok(applied_answer("applied"));
-    let rows = used_tick(&orch, &mut fake, "ev-s4", "u-view2", 1_796_100_300);
+    let page = merged(&format!("use_check: {view_check}"));
+    let rows = used_tick(&orch, &mut fake, "u-view2", &page, 1_796_100_300);
     assert_eq!(rows, [row("fired", "unit:used", "applied")]);
 
-    // 4. Command: argv runs in a transient systemd unit with the read-only flags, never a shell;
-    //    exit 0 records use.
+    // 4. Command: argv runs in a transient systemd unit with the read-only flags, never a shell,
+    //    started on one tick; exit 0, read on a later tick, records use. The tick never waits on
+    //    the check: no call of the first tick is `--wait` or carries the check's bound.
     let cmd_check = r#"{"kind":"command","argv":["/usr/local/bin/ap","--version"]}"#;
-    let mut fake = FakeOnt::default();
-    fake.push_ok(get_answer(
-        "unit",
-        "u-cmd",
-        &json!({"state": "done", "use": "The lesson run.", "notes": format!("* use_check: {cmd_check}")}),
-    ));
-    fake.push_ok(json!("ap 9.9"));
-    fake.push_ok(applied_answer("applied"));
-    let rows = used_tick(&orch, &mut fake, "ev-c1", "u-cmd", 1_796_100_400);
-    assert_eq!(rows, [row("fired", "unit:used", "applied")]);
-    let host = &fake.calls[1];
-    assert_eq!(host.program, "systemd-run");
-    assert_eq!(host.args, use_check_unit_args(&argv));
+    let page = json!({"state": "done", "use": "The lesson run.", "notes": format!("* use_check: {cmd_check}")});
+    let service = use_check_service("u-cmd", cmd_check);
+    let mut fake = hosts();
+    let rows = used_tick(&orch, &mut fake, "u-cmd", &page, 1_796_100_400);
+    assert!(rows.is_empty());
+    let host = fake
+        .calls
+        .iter()
+        .find(|c| c.program == "systemd-run")
+        .unwrap();
+    assert_eq!(host.args, use_check_unit_args(&service, &argv));
     assert!(host.args.iter().any(|w| w == "ProtectSystem=strict"));
     assert!(host.args.iter().any(|w| w == "ReadOnlyPaths=/"));
     assert!(
         !host
             .args
             .iter()
-            .any(|w| w == "bash" || w == "sh" || w == "-c")
+            .any(|w| w == "bash" || w == "sh" || w == "-c" || w == "--wait")
     );
     assert_eq!(host.input, Value::Null);
-    let evidence = fake.calls[2].input["parameters"]["evidence"]
-        .as_str()
+    let mut fake = hosts();
+    fake.units
+        .insert(service.clone(), unit_show("active", "success", 0));
+    fake.push_ok(applied_answer("applied"));
+    let rows = used_tick(&orch, &mut fake, "u-cmd", &page, 1_796_100_460);
+    assert_eq!(rows, [row("fired", "unit:used", "applied")]);
+    let apply = fake
+        .calls
+        .iter()
+        .find(|c| c.input["action_type"] == "record_use")
         .unwrap();
-    assert!(
-        evidence.starts_with(&format!("use_check: {cmd_check}; exit 0; stdout: ")),
-        "{evidence}"
+    assert_eq!(
+        apply.input["parameters"]["evidence"],
+        format!("use_check: {cmd_check}; exit 0")
     );
 
-    // 5. Command: a non-zero exit and a call past its bound (`process_failed`, cause `timeout`)
-    //    never record use.
-    let mut fake = FakeOnt::default();
-    fake.push_ok(get_answer(
-        "unit",
-        "u-exit",
-        &merged(&format!("use_check: {cmd_check}")),
-    ));
-    fake.push_refused(json!(""));
-    let rows = used_tick(&orch, &mut fake, "ev-c2", "u-exit", 1_796_100_500);
+    // 5. Command: a non-zero exit and a check past its own bound (`Result=timeout`) never record
+    //    use; a transient unit that cannot start is tried again on a later tick.
+    let page = merged(&format!("use_check: {cmd_check}"));
+    let mut fake = hosts();
+    fake.units.insert(
+        use_check_service("u-exit", cmd_check),
+        unit_show("failed", "exit-code", 3),
+    );
+    let rows = used_tick(&orch, &mut fake, "u-exit", &page, 1_796_100_500);
     assert_eq!(
         rows[0],
         row("effect_failed", "unit:used", "use_check_exit_3")
     );
-    let mut fake = FakeOnt {
-        timeout_program: Some("systemd-run"),
-        ..FakeOnt::default()
-    };
-    fake.push_ok(get_answer(
-        "unit",
-        "u-slow",
-        &merged(&format!("use_check: {cmd_check}")),
-    ));
-    let rows = used_tick(&orch, &mut fake, "ev-c3", "u-slow", 1_796_100_600);
+    let mut fake = hosts();
+    fake.units.insert(
+        use_check_service("u-slow", cmd_check),
+        unit_show("failed", "timeout", 0),
+    );
+    let rows = used_tick(&orch, &mut fake, "u-slow", &page, 1_796_100_600);
     assert_eq!(
         rows,
         [
             row("effect_failed", "unit:used", "use_check_timeout"),
             row("fallback_fired", "notify:local", "use_check_timeout"),
         ]
+    );
+    let mut fake = FakeOnt {
+        hosts: true,
+        systemd_run_fails: true,
+        ..FakeOnt::default()
+    };
+    let rows = used_tick(&orch, &mut fake, "u-nostart", &page, 1_796_100_650);
+    assert_eq!(
+        rows,
+        [row("effect_failed", "unit:used", "transient_unit_failed")]
     );
 
     // 6. A malformed typed use_check (here a shell wrapper) is refused without running anything.
@@ -4533,22 +4678,19 @@ fn effect_unit_used_typed_store_and_host_command() {
         r#"{"kind":"command","argv":["ap"]}"#,
         "/usr/local/bin/ap --version",
         r#"{"kind":"store","fn":"sql_next_units","pointer":"rows"}"#,
+        r#"{"kind":"owed"}"#,
     ]
     .iter()
     .enumerate()
     {
         let unit = format!("u-bad-{i}");
-        let mut fake = FakeOnt::default();
-        fake.push_ok(get_answer(
-            "unit",
-            &unit,
-            &merged(&format!("use_check: {bad}")),
-        ));
+        let mut fake = hosts();
+        let page = merged(&format!("use_check: {bad}"));
         let rows = used_tick(
             &orch,
             &mut fake,
-            &format!("ev-b{i}"),
             &unit,
+            &page,
             1_796_100_700 + i as u64 * 10,
         );
         assert_eq!(
@@ -4556,41 +4698,22 @@ fn effect_unit_used_typed_store_and_host_command() {
             row("effect_failed", "unit:used", "invalid_use_check"),
             "{bad}"
         );
-        assert_eq!(fake.calls.len(), 1, "{bad}: only the unit was read");
+        assert_eq!(fake.calls.len(), 2, "{bad}: only the read and the unit");
     }
 
-    // 7. A free-text use stays owed: skipped, no record_use.
-    let mut fake = FakeOnt::default();
-    fake.push_ok(get_answer(
-        "unit",
-        "u-free",
-        &merged("The teacher runs it on Thursday."),
-    ));
-    let rows = used_tick(&orch, &mut fake, "ev-f1", "u-free", 1_796_100_800);
-    assert_eq!(rows, [row("skipped", "unit:used", "free_text_use")]);
+    // 7. An owed use (`{"kind":"owed"}`): valid, nothing applied, skipped `use_owed`; the read
+    //    keeps listing it (sql_units_owing_use keeps it) and the rule, done with it, calls nothing
+    //    more than the read.
+    let owed = r#"{"kind":"owed","event":"the teacher's Thursday lesson"}"#;
+    let page = merged(&format!("use_check: {owed}"));
+    let mut fake = hosts();
+    let rows = used_tick(&orch, &mut fake, "u-owed", &page, 1_796_100_800);
+    assert_eq!(rows, [row("skipped", "unit:used", "use_owed")]);
+    assert_eq!(fake.calls.len(), 2);
+    let mut fake = hosts();
+    let rows = used_tick(&orch, &mut fake, "u-owed", &page, 1_796_100_900);
+    assert!(rows.is_empty());
     assert_eq!(fake.calls.len(), 1);
-
-    // 8. A closed run of the unit whose state is not `ok` does not match.
-    emit_unit_event(
-        &orch,
-        "ev-r1",
-        "merge_installed",
-        json!({"unit": "u-run", "run": "run-9"}),
-        1_796_100_900,
-    );
-    let mut fake = FakeOnt::default();
-    fake.push_ok(get_answer("unit", "u-run", &merged("The lesson replay.")));
-    fake.push_ok(get_answer(
-        "run",
-        "run-9",
-        &json!({"status": "closed", "state": "failed", "unit": {"object_type": "unit", "native_key": "u-run"}}),
-    ));
-    let tick = orch.tick_with(&mut fake, t(1_796_100_905)).unwrap();
-    assert_eq!(
-        tick.executions[0].reason.as_deref(),
-        Some("run_not_matching")
-    );
-    assert_eq!(tick.executions[0].status, "skipped");
 
     // No record_use was sent but for a verified match or exit 0.
     let state: DurableState =
@@ -4601,7 +4724,10 @@ fn effect_unit_used_typed_store_and_host_command() {
         .filter(|r| r.status == "fired")
         .map(|r| r.event_id.as_str())
         .collect();
-    assert_eq!(fired, ["ev-s1", "ev-s4", "ev-c1"]);
+    assert_eq!(
+        fired,
+        ["level:use:u-store", "level:use:u-view2", "level:use:u-cmd"]
+    );
 }
 
 /// The rule of `ont action apply` for a request id (`valid_request_id` of the engine).
@@ -4664,12 +4790,14 @@ fn declared_orchestrate_rules_ship_disabled_and_register() {
         assert!(r["purpose"].as_str().is_some_and(|p| !p.is_empty()), "{r}");
         let rule: AutomationRule = serde_json::from_value(r.clone()).unwrap();
         assert!(!rule.enabled, "rule {} ships disabled", rule.name);
-        let want = if rule.event_kind == "unit_merged" {
-            DELIVER_RUN
-        } else {
-            UNIT_USED
+        let want = match rule.event_kind.as_str() {
+            "unit_merged" => DELIVER_RUN,
+            "wave_exception" => LEAD_START,
+            _ => UNIT_USED,
         };
         assert_eq!(rule.effect_action, want);
+        // The lead:start rule names the request it takes a wave by; no other rule names one.
+        assert_eq!(rule.request.is_some(), want == LEAD_START, "{}", rule.name);
         assert_eq!(rule.fallback_action.as_deref(), Some("notify:local"));
         kinds.push(r["event_kind"].as_str().unwrap());
         orch.upsert_rule(rule).unwrap();
@@ -4677,7 +4805,12 @@ fn declared_orchestrate_rules_ship_disabled_and_register() {
     kinds.sort_unstable();
     assert_eq!(
         kinds,
-        ["merge_installed", "run_closed_for_use", "unit_merged"]
+        [
+            "merge_installed",
+            "run_closed_for_use",
+            "unit_merged",
+            "wave_exception"
+        ]
     );
     // Registered disabled, the rules leave an event unprocessed by no effect and the tick calls nothing.
     emit_unit_event(
@@ -4710,6 +4843,8 @@ struct DeliverHost {
     record: Option<Vec<u8>>,
     start_exit: i32,
     store: VecDeque<(bool, Value)>,
+    /// The merges landed and not installed the level read of `deliver:run` lists.
+    merges: Vec<Value>,
 }
 
 impl DeliverHost {
@@ -4721,7 +4856,19 @@ impl DeliverHost {
             record: record.map(|r| serde_json::to_vec(&r).unwrap()),
             start_exit: 0,
             store: VecDeque::new(),
+            merges: Vec::new(),
         }
+    }
+    /// The merge of `unit` landed and not installed: listed by the level read from now on.
+    fn merged(&mut self, unit: &str) {
+        self.merges.push(search_obj(
+            "merge",
+            &format!("m-{unit}"),
+            &json!({
+                "status": "closed", "outcome": "landed", "merged_commit": "c0ffee",
+                "unit": {"object_type": "unit", "native_key": unit}
+            }),
+        ));
     }
     fn ended(&mut self, record: Value, exit: i32) {
         self.active = "inactive";
@@ -4739,7 +4886,7 @@ impl DeliverHost {
     fn applies(&self) -> Vec<&Value> {
         self.calls
             .iter()
-            .filter(|c| c.program == "ont")
+            .filter(|c| c.program == "ont" && c.args.first().map(String::as_str) != Some("search"))
             .map(|c| &c.input)
             .collect()
     }
@@ -4770,6 +4917,16 @@ impl System for DeliverHost {
                 self.active, self.exit
             );
             return reply(true, 0, shown.into_bytes());
+        }
+        if args.first().map(String::as_str) == Some("search") {
+            assert_eq!(
+                input["object_type"], "merge",
+                "DeliverHost reads merges alone"
+            );
+            let body = json!({"status": "ok", "result": {
+                "objects": self.merges, "basis": {"qualified": true}, "continuation": null
+            }});
+            return reply(true, 0, serde_json::to_vec(&body).unwrap());
         }
         let (success, body) = self
             .store
@@ -5019,14 +5176,37 @@ fn r22_a_merge_asks_for_one_delivery_without_waiting_and_later_merges_coalesce()
     let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
     orch.upsert_rule(deliver_rule()).unwrap();
     let t0 = 1_796_000_000;
+    // An inbox event of the rule's kind asks for nothing: the rule reads the store, the merges
+    // landed and not installed, and consumes no event.
     emit_unit_event(
         &orch,
-        "merged:u-1",
+        "ev-merged",
         "unit_merged",
         json!({"unit": "u-1"}),
         t0,
     );
     let mut h = DeliverHost::new(Some(deliver_record(1, "current", None, json!({}))));
+    let tick = orch.tick_with(&mut h, t(t0 + 5)).unwrap();
+    assert!(tick.executions.is_empty());
+    assert_eq!(h.starts(), 0);
+    assert_eq!(h.calls.len(), 1);
+    assert_eq!(h.calls[0].args[0], "search");
+    assert_eq!(
+        h.calls[0].input["where"],
+        json!({"all": [
+            {"eq": ["status", "closed"]},
+            {"eq": ["outcome", "landed"]},
+            {"unresolved": "installed_at"}
+        ]})
+    );
+    assert!(
+        state_of(dir.path())
+            .rule_runs
+            .iter()
+            .all(|r| r.event_id != "ev-merged")
+    );
+    h.calls.clear();
+    h.merged("u-1");
 
     // The tick asks the door once and returns: the start is queued, not waited for.
     let tick = orch.tick_with(&mut h, t(t0 + 10)).unwrap();
@@ -5040,26 +5220,14 @@ fn r22_a_merge_asks_for_one_delivery_without_waiting_and_later_merges_coalesce()
     let pending = orch.status().unwrap().deliver_run.unwrap();
     assert_eq!(
         (pending.event.as_str(), pending.pass, pending.requested),
-        ("merged:u-1", 1, true)
+        ("level:merge:m-u-1", 1, true)
     );
     assert!(!pending.again);
 
     // While the service runs, a second and a third merge fold into the one delivery.
     h.active = "activating";
-    emit_unit_event(
-        &orch,
-        "merged:u-2",
-        "unit_merged",
-        json!({"unit": "u-2"}),
-        t0 + 20,
-    );
-    emit_unit_event(
-        &orch,
-        "merged:u-3",
-        "unit_merged",
-        json!({"unit": "u-3"}),
-        t0 + 21,
-    );
+    h.merged("u-2");
+    h.merged("u-3");
     let tick = orch.tick_with(&mut h, t(t0 + 30)).unwrap();
     assert_eq!(
         statuses(&tick),
@@ -5067,7 +5235,10 @@ fn r22_a_merge_asks_for_one_delivery_without_waiting_and_later_merges_coalesce()
     );
     assert_eq!(h.starts(), 1);
     let pending = orch.status().unwrap().deliver_run.unwrap();
-    assert_eq!(pending.coalesced, ["merged:u-2", "merged:u-3"]);
+    assert_eq!(
+        pending.coalesced,
+        ["level:merge:m-u-2", "level:merge:m-u-3"]
+    );
     assert!(pending.again);
     // A tick while it runs changes nothing and asks nothing more.
     let before = fs::read(dir.path().join("state.json")).unwrap();
@@ -5090,7 +5261,7 @@ fn r22_a_merge_asks_for_one_delivery_without_waiting_and_later_merges_coalesce()
     let pending = orch.status().unwrap().deliver_run.unwrap();
     assert_eq!(
         (pending.event.as_str(), pending.pass, pending.again),
-        ("merged:u-3", 1, false)
+        ("level:merge:m-u-3", 1, false)
     );
 
     // That one ends current: nothing is pending, the tick is idle again, no finding was opened.
@@ -5117,14 +5288,8 @@ fn r22_a_first_pass_that_installed_the_engine_runs_the_second_pass() {
     let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
     orch.upsert_rule(deliver_rule()).unwrap();
     let t0 = 1_796_000_000;
-    emit_unit_event(
-        &orch,
-        "merged:u-e",
-        "unit_merged",
-        json!({"unit": "u-e"}),
-        t0,
-    );
     let mut h = DeliverHost::new(None);
+    h.merged("u-e");
     orch.tick_with(&mut h, t(t0 + 10)).unwrap();
     assert_eq!(h.starts(), 1);
 
@@ -5149,13 +5314,7 @@ fn r22_a_first_pass_that_installed_the_engine_runs_the_second_pass() {
     assert!(orch.status().unwrap().deliver_run.is_none());
 
     // The usual case: the second pass installs the pair.
-    emit_unit_event(
-        &orch,
-        "merged:u-f",
-        "unit_merged",
-        json!({"unit": "u-f"}),
-        t0 + 40,
-    );
+    h.merged("u-f");
     orch.tick_with(&mut h, t(t0 + 41)).unwrap();
     h.ended(
         deliver_record(
@@ -5182,14 +5341,8 @@ fn r22_a_busy_delivery_is_asked_again_then_left_to_the_timer_without_a_finding()
     let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
     orch.upsert_rule(deliver_rule()).unwrap();
     let t0 = 1_796_000_000;
-    emit_unit_event(
-        &orch,
-        "merged:u-b",
-        "unit_merged",
-        json!({"unit": "u-b"}),
-        t0,
-    );
     let mut h = DeliverHost::new(None);
+    h.merged("u-b");
     orch.tick_with(&mut h, t(t0 + 10)).unwrap();
 
     let mut at = 10;
@@ -5236,14 +5389,8 @@ fn deliver_once(
     let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
     orch.upsert_rule(deliver_rule()).unwrap();
     let t0 = 1_796_000_000;
-    emit_unit_event(
-        &orch,
-        "merged:u-t",
-        "unit_merged",
-        json!({"unit": "u-t"}),
-        t0,
-    );
     let mut h = DeliverHost::new(Some(deliver_record(0, "current", None, json!({}))));
+    h.merged("u-t");
     orch.tick_with(&mut h, t(t0 + 10)).unwrap();
     match record {
         Some(r) => h.ended(r, exit),
@@ -5373,7 +5520,7 @@ fn r22_every_terminal_end_opens_a_finding_and_emits_deliver_terminal() {
         assert_eq!(ev.len(), 1, "{reason}");
         assert!(ev[0].id.starts_with("deliver-terminal:"));
         assert_eq!(ev[0].payload["reason"], reason);
-        assert_eq!(ev[0].payload["event"], "merged:u-t");
+        assert_eq!(ev[0].payload["event"], "level:merge:m-u-t");
         assert_eq!(ev[0].payload["finding"], key.as_str());
         assert_eq!(ev[0].payload["install"], install);
         assert!(state.deliver_run.is_none(), "{reason}");
@@ -5449,8 +5596,8 @@ fn r22_a_finding_in_use_is_seen_again_or_reopened_and_a_busy_store_waits() {
     let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
     orch.upsert_rule(deliver_rule()).unwrap();
     let t0 = 1_796_000_000;
-    emit_unit_event(&orch, "merged:u-l", "unit_merged", json!({}), t0);
     let mut h = DeliverHost::new(None);
+    h.merged("u-l");
     orch.tick_with(&mut h, t(t0 + 10)).unwrap();
     h.ended(failed, 4);
     h.store = vec![(true, json!("not an answer"))].into();
@@ -5473,14 +5620,8 @@ fn r22_a_service_that_ends_without_a_record_is_terminal_after_the_grace() {
     let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
     orch.upsert_rule(deliver_rule()).unwrap();
     let t0 = 1_796_000_000;
-    emit_unit_event(
-        &orch,
-        "merged:u-n",
-        "unit_merged",
-        json!({"unit": "u-n"}),
-        t0,
-    );
     let mut h = DeliverHost::new(Some(deliver_record(0, "current", None, json!({}))));
+    h.merged("u-n");
     orch.tick_with(&mut h, t(t0)).unwrap();
     // Inactive, the record unchanged: within the grace the start may still be queued.
     let tick = orch.tick_with(&mut h, t(t0 + 60)).unwrap();
@@ -5515,14 +5656,8 @@ fn r22_a_start_systemctl_refuses_is_retried_then_falls_back() {
     let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
     orch.upsert_rule(deliver_rule()).unwrap();
     let t0 = 1_796_000_000;
-    emit_unit_event(
-        &orch,
-        "merged:u-s",
-        "unit_merged",
-        json!({"unit": "u-s"}),
-        t0,
-    );
     let mut h = DeliverHost::new(None);
+    h.merged("u-s");
     h.start_exit = 5;
     let tick = orch.tick_with(&mut h, t(t0 + 10)).unwrap();
     assert_eq!(statuses(&tick), [st("effect_failed", "systemctl_exit_5")]);
@@ -5532,5 +5667,802 @@ fn r22_a_start_systemctl_refuses_is_retried_then_falls_back() {
     assert_eq!(statuses(&tick), [st("fallback_fired", "systemctl_exit_5")]);
     assert_eq!(h.starts(), 3);
     assert!(orch.status().unwrap().deliver_run.is_none());
-    assert!(state_of(dir.path()).inbox[0].processed);
+    // The level case is done for the rule while its merge stays listed: asked no more.
+    assert!(
+        state_of(dir.path()).event_rule_done["level:merge:m-u-s"].contains("deliver-run-on-merge")
+    );
+    orch.tick_with(&mut h, t(t0 + 40)).unwrap();
+    assert_eq!(h.starts(), 3);
+}
+
+fn lead_rule() -> AutomationRule {
+    AutomationRule {
+        effect_action: LEAD_START.to_owned(),
+        request: Some("req-lead-start".to_owned()),
+        ..store_rule("lead-start", "wave_exception", Some("notify:local"))
+    }
+}
+
+/// An orchestrator with the `lead-start` rule and a host whose store lists wave `w-1` of intent
+/// `i-1` (and `wave` members `extra`) with `rows` of `sql_wave_exceptions`, a policy that prefers
+/// `agy` then `claude`, and the hosts answering unscripted.
+fn lead_setup(tag: &str, extra: &Value, rows: Value) -> (TempDir, Orchestrator, FakeOnt) {
+    let dir = TempDir::new(tag);
+    let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
+    orch.upsert_rule(lead_rule()).unwrap();
+    let policy = dir.path().join("policy.json");
+    fs::write(
+        &policy,
+        serde_json::to_vec(&json!({
+            "models": {"allowed": ["claude-opus-4-1", "sonnet"], "never": []},
+            "scheduling": {"lead_preference": [["agy", "sonnet"], ["claude", "claude-opus-4-1"]]},
+            "accounts": {"claude": ["/fake/acct/a", "/fake/acct/b"]},
+            "units": {"directory": dir.path().join("units").to_string_lossy()}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut wave =
+        json!({"state": "running", "intent": {"object_type": "intent", "native_key": "i-1"}});
+    for (k, v) in extra.as_object().unwrap() {
+        wave[k] = v.clone();
+    }
+    let mut fake = FakeOnt {
+        hosts: true,
+        policy: Some(policy),
+        ..FakeOnt::default()
+    };
+    fake.searches
+        .insert("wave".to_owned(), vec![search_obj("wave", "w-1", &wave)]);
+    fake.wave_rows
+        .insert("w-1".to_owned(), rows.as_array().unwrap().clone());
+    (dir, orch, fake)
+}
+
+/// The store actions the host was asked to apply, in order: `(action_type, parameters)`.
+fn applied_actions(fake: &FakeOnt) -> Vec<(String, Value)> {
+    fake.calls
+        .iter()
+        .filter(|c| c.program == "ont" && c.args.first().map(String::as_str) == Some("action"))
+        .map(|c| {
+            (
+                c.input["action_type"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                c.input["parameters"].clone(),
+            )
+        })
+        .collect()
+}
+
+fn rows_of(tick: &ap::orchestrate::TickReport) -> Vec<(String, String, Option<String>)> {
+    tick.executions
+        .iter()
+        .map(|e| (e.status.clone(), e.action.clone(), e.reason.clone()))
+        .collect()
+}
+
+fn lead_row(status: &str, action: &str, reason: &str) -> (String, String, Option<String>) {
+    (
+        status.to_owned(),
+        action.to_owned(),
+        Some(reason.to_owned()),
+    )
+}
+
+// spec: specs/ap/orchestrate.md#R6
+// spec: specs/ap/orchestrate.md#R23
+#[test]
+fn r23_a_lead_start_rule_names_the_request_it_takes_a_wave_by() {
+    let dir = TempDir::new("lead-request");
+    let orch = Orchestrator::new(dir.path());
+    orch.upsert_rule(lead_rule()).unwrap();
+    let refused = |rule: AutomationRule| {
+        let err = orch.upsert_rule(rule).unwrap_err();
+        (err.code, err.field)
+    };
+    for bad in [None, Some(""), Some("two words"), Some("a/b")] {
+        let rule = AutomationRule {
+            request: bad.map(str::to_owned),
+            ..lead_rule()
+        };
+        assert_eq!(
+            refused(rule),
+            ("invalid_input", "request".to_owned()),
+            "{bad:?}"
+        );
+    }
+    let rule = AutomationRule {
+        event_kind: "unit_merged".to_owned(),
+        ..lead_rule()
+    };
+    assert_eq!(refused(rule), ("invalid_input", "event_kind".to_owned()));
+    // No other effect names a request.
+    let rule = AutomationRule {
+        request: Some("req-lead-start".to_owned()),
+        ..used_rule("unit-used-on-install", "merge_installed")
+    };
+    assert_eq!(refused(rule), ("invalid_input", "request".to_owned()));
+    // The rule kept names its request.
+    let kept = orch.status().unwrap();
+    assert!(
+        kept.rules
+            .iter()
+            .any(|r| r.name == "lead-start" && r.request.as_deref() == Some("req-lead-start"))
+    );
+}
+
+/// The head of unit `u-g` in the approve form's tests.
+const HEAD_G: &str = "0123456789abcdef0123456789abcdef01234567";
+
+/// The text of `u-g`'s approval packet in the approve form's tests.
+const PACKET_G: &str = "# Approval packet\n\n## Summary\n\n## Checks and Owed Skips\n\n## Verifier Report\n\n## Diff\n";
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    format!("{:x}", sha2::Sha256::digest(bytes))
+}
+
+/// Writes `text` as the approval packet of `u-g` at `HEAD_G` under the policy's units directory
+/// of `dir`; its path.
+fn write_packet(dir: &Path, text: &str) -> PathBuf {
+    let unit_dir = dir.join("units").join("u-g");
+    fs::create_dir_all(&unit_dir).unwrap();
+    let path = unit_dir.join(format!("{HEAD_G}.approval.md"));
+    fs::write(&path, text).unwrap();
+    path
+}
+
+/// The approve form started for unit `u-g` of wave `w-1`, head `HEAD_G`, packet `PACKET_G` (its
+/// digest the row's): the holdback held, the turn launched at `t0 + 600`. Gives the turn in flight.
+fn approve_started(tag: &str) -> (TempDir, Orchestrator, FakeOnt, ap::orchestrate::LeadTurn) {
+    let digest = sha256_hex(PACKET_G.as_bytes());
+    let rows = json!([{"kind": "approve", "subject": "u-g", "detail": digest}]);
+    let (dir, orch, mut fake) = lead_setup(tag, &json!({}), rows);
+    let packet = write_packet(dir.path(), PACKET_G);
+    let t0 = 1_796_000_000;
+    // The holdback: the first sight starts nothing, nor the tick before ten minutes.
+    for at in [t0, t0 + 599] {
+        let tick = orch.tick_with(&mut fake, t(at)).unwrap();
+        assert!(tick.executions.is_empty());
+    }
+    assert!(applied_actions(&fake).is_empty());
+    let read = fake
+        .calls
+        .iter()
+        .find(|c| c.args.first().map(String::as_str) == Some("search"))
+        .unwrap();
+    assert_eq!(read.input["object_type"], "wave");
+    assert_eq!(
+        read.input["where"],
+        json!({"in": ["state", ["planned", "running"]]})
+    );
+    let rows_read = fake
+        .calls
+        .iter()
+        .find(|c| c.args.get(1).map(String::as_str) == Some("sql_wave_exceptions"))
+        .unwrap();
+    assert_eq!(rows_read.args[0], "fn");
+    assert_eq!(rows_read.input, json!({"parameters": {"wave": "w-1"}}));
+    fake.calls.clear();
+
+    fake.push_ok(get_answer(
+        "unit",
+        "u-g",
+        &json!({"head": HEAD_G, "state": "accepted", "objective": "Ship the gate.", "notes": "first"}),
+    ));
+    fake.push_ok(applied_answer("applied"));
+    let tick = orch.tick_with(&mut fake, t(t0 + 600)).unwrap();
+    assert_eq!(
+        rows_of(&tick),
+        [lead_row("fired", LEAD_START, "approve_turn_started")]
+    );
+    let turn = state_of(dir.path()).lead_turns["w-1"].clone();
+    assert_eq!(
+        (turn.unit.as_str(), turn.head.as_str(), turn.digest.as_str()),
+        ("u-g", HEAD_G, digest.as_str())
+    );
+    // The wave is taken by the rule's request, the lease an hour ahead.
+    let acts = applied_actions(&fake);
+    assert_eq!(acts.len(), 1);
+    assert_eq!(acts[0].0, "take_wave");
+    assert_eq!(acts[0].1["wave"]["native_key"], "w-1");
+    assert_eq!(acts[0].1["intent"]["native_key"], "i-1");
+    assert_eq!(acts[0].1["by"]["native_key"], "req-lead-start");
+    assert_eq!(acts[0].1["session"], turn.session.as_str());
+    let take = fake
+        .calls
+        .iter()
+        .find(|c| c.input["action_type"] == "take_wave")
+        .unwrap();
+    assert_eq!(take.input["role"], "lead");
+    assert_eq!(
+        take.input["request_id"],
+        effect_request_id("lead-start-take", &turn.session).as_str()
+    );
+    // One `ap run` turn in a transient unit, its request read from a file of the state dir.
+    let run = fake
+        .calls
+        .iter()
+        .find(|c| c.program == "systemd-run")
+        .unwrap();
+    assert_eq!(run.args[..2], ["--unit".to_owned(), turn.service.clone()]);
+    assert_eq!(
+        run.args[run.args.len() - 3..],
+        ["--", "/usr/local/bin/ap", "run"]
+    );
+    // The turn's environment as `ap work` passes a run's: `HOME` and `PATH` of the tick's own.
+    for name in ["HOME", "PATH"] {
+        let given = run
+            .args
+            .windows(2)
+            .any(|w| w[0] == "--setenv" && w[1].starts_with(&format!("{name}=")));
+        assert!(given, "{name}");
+    }
+    let lead_dir = Path::new(&turn.out).parent().unwrap().to_path_buf();
+    assert!(lead_dir.starts_with(dir.path()));
+    let input = format!(
+        "StandardInput=file:{}",
+        lead_dir.join("request.json").display()
+    );
+    assert!(run.args.contains(&input), "{:?}", run.args);
+    let request: Value =
+        serde_json::from_slice(&fs::read(lead_dir.join("request.json")).unwrap()).unwrap();
+    assert_eq!(request["role"], "reviewer");
+    assert_eq!(request["runtime"], "claude");
+    assert_eq!(request["model"], "claude-opus-4-1");
+    assert_eq!(request["account"], "/fake/acct/a");
+    assert_eq!(request["next_accounts"], json!(["/fake/acct/b"]));
+    assert_eq!(request["permission_mode"], "dontAsk");
+    assert_eq!(request["out"], turn.out.as_str());
+    // The turn works in the packet's directory, so it can read the packet; it is a reviewer's.
+    assert_eq!(
+        request["cwd"],
+        packet.parent().unwrap().to_string_lossy().as_ref()
+    );
+    let schema: Value =
+        serde_json::from_slice(&fs::read(request["answer_schema"].as_str().unwrap()).unwrap())
+            .unwrap();
+    assert_eq!(
+        schema["properties"]["verdict"]["enum"],
+        json!(["approve", "reject"])
+    );
+    assert_eq!(schema["required"], json!(["verdict", "reason"]));
+    let prompt = fs::read_to_string(request["prompt"].as_str().unwrap()).unwrap();
+    let packet_path = packet.to_string_lossy();
+    for word in [
+        "u-g",
+        HEAD_G,
+        digest.as_str(),
+        "Ship the gate.",
+        packet_path.as_ref(),
+        "Diff",
+        "Checks and Owed Skips",
+        "Verifier Report",
+        "names the section",
+    ] {
+        assert!(prompt.contains(word), "{word}");
+    }
+
+    // While the turn runs (no record within the grace) nothing more starts or is applied.
+    fake.calls.clear();
+    let tick = orch.tick_with(&mut fake, t(t0 + 700)).unwrap();
+    assert!(tick.executions.is_empty());
+    assert!(applied_actions(&fake).is_empty());
+    assert!(fake.calls.iter().all(|c| c.program != "systemd-run"));
+    fake.calls.clear();
+    (dir, orch, fake, turn)
+}
+
+fn turn_ended(turn: &ap::orchestrate::LeadTurn, verdict: &str, reason: &str) {
+    fs::write(format!("{}.run.json", turn.out), br#"{"state":"ok"}"#).unwrap();
+    fs::write(
+        &turn.out,
+        serde_json::to_vec(&json!({"verdict": verdict, "reason": reason})).unwrap(),
+    )
+    .unwrap();
+}
+
+// spec: specs/ap/orchestrate.md#R23
+#[test]
+fn r23_the_approve_form_runs_one_turn_then_approves_the_head_and_ends_the_lease() {
+    let (dir, orch, mut fake, turn) = approve_started("lead-approve");
+    let t0 = 1_796_000_000;
+    turn_ended(&turn, "approve", "The head meets its contract.");
+    fake.wave_rows.insert("w-1".to_owned(), Vec::new());
+    for _ in 0..3 {
+        fake.push_ok(applied_answer("applied"));
+    }
+    let tick = orch.tick_with(&mut fake, t(t0 + 800)).unwrap();
+    assert_eq!(rows_of(&tick), [lead_row("fired", LEAD_START, "approved")]);
+    let acts = applied_actions(&fake);
+    let names: Vec<&str> = acts.iter().map(|(a, _)| a.as_str()).collect();
+    assert_eq!(names, ["record_decision", "approve_unit", "take_wave"]);
+    assert_eq!(acts[0].1["kind"], "approval_with_reason");
+    assert_eq!(acts[0].1["reason"], "The head meets its contract.");
+    assert_eq!(acts[0].1["unit"]["native_key"], "u-g");
+    assert_eq!(acts[1].1["unit"]["native_key"], "u-g");
+    assert_eq!(acts[1].1["head"], HEAD_G);
+    assert_eq!(acts[1].1["reason"], "The head meets its contract.");
+    // The lease ends by the same request.
+    assert_eq!(acts[2].1["by"]["native_key"], "req-lead-start");
+    assert_eq!(acts[2].1["session"], turn.session.as_str());
+    let release = acts[2].1["lease_until"].as_str().unwrap();
+    assert!(
+        release.ends_with('Z') && release.starts_with("20"),
+        "{release}"
+    );
+    let state = state_of(dir.path());
+    assert!(state.lead_turns.is_empty());
+    assert!(state.lead_cases.is_empty());
+    assert_eq!(orch.status().unwrap().rule_runs["lead-start"].fired, 2);
+    // Nothing more: the row is gone and no turn is in flight.
+    fake.calls.clear();
+    let tick = orch.tick_with(&mut fake, t(t0 + 2_000)).unwrap();
+    assert!(tick.executions.is_empty());
+    assert!(applied_actions(&fake).is_empty());
+}
+
+// spec: specs/ap/orchestrate.md#R23
+#[test]
+fn r23_a_missing_or_differing_packet_starts_no_turn_and_counts_as_a_start() {
+    let t0 = 1_796_000_000;
+    let digest = sha256_hex(PACKET_G.as_bytes());
+    let unit = json!({"head": HEAD_G, "state": "accepted", "objective": "Ship the gate."});
+    // (setup tag, packet written, reason)
+    let cases: [(&str, Option<&str>, &str); 3] = [
+        ("lead-packet-missing", None, "packet_missing"),
+        (
+            "lead-packet-differs",
+            Some("# Approval packet\n\n## Diff\nchanged\n"),
+            "packet_digest_mismatch",
+        ),
+        ("lead-packet-link", Some(PACKET_G), "packet_missing"),
+    ];
+    for (tag, text, reason) in cases {
+        let rows = json!([{"kind": "approve", "subject": "u-g", "detail": digest}]);
+        let (dir, orch, mut fake) = lead_setup(tag, &json!({}), rows);
+        if let Some(text) = text {
+            let path = write_packet(dir.path(), text);
+            if tag == "lead-packet-link" {
+                // A link to the right bytes is not followed.
+                let target = dir.path().join("elsewhere.md");
+                fs::rename(&path, &target).unwrap();
+                std::os::unix::fs::symlink(&target, &path).unwrap();
+            }
+        }
+        orch.tick_with(&mut fake, t(t0)).unwrap();
+        fake.push_ok(get_answer("unit", "u-g", &unit));
+        let tick = orch.tick_with(&mut fake, t(t0 + 600)).unwrap();
+        assert_eq!(
+            rows_of(&tick),
+            [lead_row("effect_failed", LEAD_START, reason)],
+            "{tag}"
+        );
+        // No turn, no wave taken, nothing applied.
+        assert!(applied_actions(&fake).is_empty(), "{tag}");
+        assert!(
+            fake.calls.iter().all(|c| c.program != "systemd-run"),
+            "{tag}"
+        );
+        let state = state_of(dir.path());
+        assert!(state.lead_turns.is_empty(), "{tag}");
+        assert_eq!(state.lead_cases["w-1|approve|u-g"].starts, 1, "{tag}");
+        assert!(!dir.path().join("lead").exists(), "{tag}");
+    }
+}
+
+// spec: specs/ap/orchestrate.md#R23
+#[test]
+fn r23_a_reject_takes_the_repair_route_and_never_rejects_the_unit() {
+    let (_dir, orch, mut fake, turn) = approve_started("lead-reject");
+    let t0 = 1_796_000_000;
+    turn_ended(&turn, "reject", "The gate skips its refusal test.");
+    fake.push_ok(applied_answer("applied")); // record_decision
+    fake.push_ok(applied_answer("applied")); // reopen_unit
+    fake.push_ok(applied_answer("applied")); // stop_unit
+    fake.push_ok(get_answer(
+        "unit",
+        "u-g",
+        &json!({"head": HEAD_G, "state": "stopped", "objective": "Ship the gate.", "notes": "first"}),
+    ));
+    fake.push_ok(applied_answer("applied")); // amend_unit
+    fake.push_ok(applied_answer("applied")); // take_wave (release)
+    let tick = orch.tick_with(&mut fake, t(t0 + 800)).unwrap();
+    assert_eq!(
+        rows_of(&tick)[0],
+        lead_row("fired", LEAD_START, "repair_route")
+    );
+    let acts = applied_actions(&fake);
+    let names: Vec<&str> = acts.iter().map(|(a, _)| a.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "record_decision",
+            "reopen_unit",
+            "stop_unit",
+            "amend_unit",
+            "take_wave"
+        ]
+    );
+    assert_eq!(acts[0].1["kind"], "repair_route");
+    assert_eq!(acts[1].1["cause"], "lead_repair");
+    assert_eq!(acts[2].1["detail"], "The gate skips its refusal test.");
+    assert_eq!(
+        acts[3].1["notes"],
+        "first\nLead repair: The gate skips its refusal test."
+    );
+    assert!(
+        acts[3].1["page_digest"]
+            .as_str()
+            .is_some_and(|d| !d.is_empty())
+    );
+    // Never reject_unit, never an end lead_rejected.
+    assert!(
+        fake.calls
+            .iter()
+            .all(|c| c.input["action_type"] != "reject_unit"
+                && !c.input.to_string().contains("lead_rejected"))
+    );
+}
+
+/// Seconds since the epoch of a stamp `YYYY-MM-DDTHH:MM:SSZ`.
+fn stamp_secs(text: &str) -> u64 {
+    let num = |r: std::ops::Range<usize>| text[r].parse::<i64>().unwrap();
+    let (y, m, d) = (num(0..4), num(5..7), num(8..10));
+    let (y, m) = if m <= 2 { (y - 1, m + 9) } else { (y, m - 3) };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * m + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    u64::try_from(days * 86_400 + num(11..13) * 3_600 + num(14..16) * 60 + num(17..19)).unwrap()
+}
+
+fn wall_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+// spec: specs/ap/orchestrate.md#R23
+#[test]
+fn r23_the_lease_ends_ahead_of_the_clock_at_the_release_not_the_ticks_start() {
+    // The store compares `lease_until` with its own clock when it applies the release: a stamp
+    // made from the tick's start is behind once the tick's store calls have taken a second.
+    let (_dir, orch, mut fake, turn) = approve_started("lead-release-clock");
+    let t0 = 1_796_000_000;
+    turn_ended(&turn, "approve", "The head meets its contract.");
+    fake.wave_rows.insert("w-1".to_owned(), Vec::new());
+    for _ in 0..3 {
+        fake.push_ok(applied_answer("applied"));
+    }
+    let before = wall_secs();
+    let tick = orch.tick_with(&mut fake, t(t0 + 800)).unwrap();
+    let after = wall_secs();
+    assert_eq!(rows_of(&tick), [lead_row("fired", LEAD_START, "approved")]);
+    let acts = applied_actions(&fake);
+    assert_eq!(acts[2].0, "take_wave");
+    let release = stamp_secs(acts[2].1["lease_until"].as_str().unwrap());
+    let ahead = ap::orchestrate::LEAD_RELEASE_SECONDS;
+    assert!(
+        release >= before + ahead && release <= after + ahead,
+        "{release} {before} {after}"
+    );
+    assert!(release > t0 + 801);
+}
+
+// spec: specs/ap/orchestrate.md#R23
+#[test]
+fn r23_a_turn_whose_record_says_running_is_followed_until_it_ends() {
+    // `ap run` writes its record `running` before the launch and keeps it to the end.
+    let (dir, orch, mut fake, turn) = approve_started("lead-turn-running");
+    let t0 = 1_796_000_000;
+    fs::write(format!("{}.run.json", turn.out), br#"{"state":"running"}"#).unwrap();
+    fake.units
+        .insert(turn.service.clone(), unit_show("active", "success", 0));
+    // Within the grace and long past it, while the unit runs: nothing acted on, nothing ended.
+    for at in [t0 + 800, t0 + 2_000] {
+        let tick = orch.tick_with(&mut fake, t(at)).unwrap();
+        assert!(tick.executions.is_empty(), "{at}");
+        assert!(applied_actions(&fake).is_empty(), "{at}");
+        assert!(state_of(dir.path()).lead_turns.contains_key("w-1"));
+    }
+    // The turn ends with its answer: the verdict is applied and the lease ends.
+    fake.units.remove(&turn.service);
+    turn_ended(&turn, "approve", "The head meets its contract.");
+    fake.wave_rows.insert("w-1".to_owned(), Vec::new());
+    for _ in 0..3 {
+        fake.push_ok(applied_answer("applied"));
+    }
+    let tick = orch.tick_with(&mut fake, t(t0 + 2_100)).unwrap();
+    assert_eq!(rows_of(&tick), [lead_row("fired", LEAD_START, "approved")]);
+    let names: Vec<String> = applied_actions(&fake).into_iter().map(|(a, _)| a).collect();
+    assert_eq!(names, ["record_decision", "approve_unit", "take_wave"]);
+    assert!(state_of(dir.path()).lead_turns.is_empty());
+}
+
+// spec: specs/ap/orchestrate.md#R23
+#[test]
+fn r23_a_record_left_running_after_its_unit_ended_fails_the_turn() {
+    let (_dir, orch, mut fake, turn) = approve_started("lead-turn-abandoned");
+    let t0 = 1_796_000_000;
+    fs::write(format!("{}.run.json", turn.out), br#"{"state":"running"}"#).unwrap();
+    // The unit is gone (not-found), but the start grace still holds.
+    let tick = orch.tick_with(&mut fake, t(t0 + 800)).unwrap();
+    assert!(tick.executions.is_empty());
+    assert!(applied_actions(&fake).is_empty());
+    fake.push_ok(applied_answer("applied")); // take_wave (release)
+    let tick = orch.tick_with(&mut fake, t(t0 + 1_000)).unwrap();
+    assert_eq!(
+        rows_of(&tick)[0],
+        lead_row("effect_failed", LEAD_START, "turn_running")
+    );
+    let names: Vec<String> = applied_actions(&fake).into_iter().map(|(a, _)| a).collect();
+    assert_eq!(names, ["take_wave"]);
+}
+
+// spec: specs/ap/orchestrate.md#R23
+#[test]
+fn r23_a_turn_that_ends_without_an_answer_acts_on_nothing() {
+    let (_dir, orch, mut fake, turn) = approve_started("lead-unanswered");
+    let t0 = 1_796_000_000;
+    fs::write(format!("{}.run.json", turn.out), br#"{"state":"failed"}"#).unwrap();
+    fake.push_ok(applied_answer("applied")); // take_wave (release)
+    let tick = orch.tick_with(&mut fake, t(t0 + 800)).unwrap();
+    assert_eq!(
+        rows_of(&tick)[0],
+        lead_row("effect_failed", LEAD_START, "turn_failed")
+    );
+    let names: Vec<String> = applied_actions(&fake).into_iter().map(|(a, _)| a).collect();
+    assert_eq!(names, ["take_wave"]);
+}
+
+// spec: specs/ap/orchestrate.md#R23
+#[test]
+fn r23_the_exception_lead_is_bounded_by_minutes_one_to_sixty() {
+    let argv = |minutes: &str| -> Vec<std::ffi::OsString> {
+        [
+            "start",
+            "--cli",
+            "claude",
+            "--model",
+            "m",
+            "--wave",
+            "w-1",
+            "--minutes",
+            minutes,
+        ]
+        .iter()
+        .map(Into::into)
+        .collect()
+    };
+    assert_eq!(ap::lead::parse(&argv("60")).unwrap().minutes, Some(60));
+    assert_eq!(ap::lead::parse(&argv("1")).unwrap().minutes, Some(1));
+    for refused in ["0", "61", "600", "-1", "x", ""] {
+        assert!(ap::lead::parse(&argv(refused)).is_err(), "{refused}");
+    }
+    let bounded = json!({"minutes": 60, "env": {"A": "b"}, "argv": ["claude"]});
+    assert_eq!(
+        ap::lead::command_line(&bounded),
+        "timeout 3600s env 'A=b' 'claude'"
+    );
+    let unbounded = json!({"env": {}, "argv": ["claude"]});
+    assert_eq!(ap::lead::command_line(&unbounded), "env 'claude'");
+}
+
+// spec: specs/ap/orchestrate.md#R23
+#[test]
+fn r23_the_exception_form_starts_a_bounded_lead_twice_then_asks_and_blocks() {
+    let rows = json!([{"kind": "stopped", "subject": "u-s", "detail": "stopped"}]);
+    let (dir, orch, mut fake) = lead_setup("lead-exception", &json!({}), rows);
+    let t0 = 1_796_000_000;
+    orch.tick_with(&mut fake, t(t0)).unwrap();
+    let ap_calls = |fake: &FakeOnt| -> Vec<Vec<String>> {
+        fake.calls
+            .iter()
+            .filter(|c| c.program == "/usr/local/bin/ap")
+            .map(|c| c.args.clone())
+            .collect()
+    };
+    assert!(ap_calls(&fake).is_empty());
+    let tick = orch.tick_with(&mut fake, t(t0 + 600)).unwrap();
+    assert_eq!(
+        rows_of(&tick),
+        [lead_row("fired", LEAD_START, "exception_lead_started")]
+    );
+    assert_eq!(tick.executions[0].event_id, "lead-case:w-1|stopped|u-s");
+    assert_eq!(
+        ap_calls(&fake),
+        [[
+            "lead",
+            "start",
+            "--cli",
+            "agy",
+            "--model",
+            "sonnet",
+            "--wave",
+            "w-1",
+            "--role",
+            "exception_lead",
+            "--minutes",
+            "60",
+            "--store",
+            "/fake/sql-store"
+        ]
+        .map(str::to_owned)
+        .to_vec()]
+    );
+    // Within its 60 minutes the wave's Lead is not started again.
+    let tick = orch.tick_with(&mut fake, t(t0 + 1_800)).unwrap();
+    assert!(tick.executions.is_empty());
+    // After them, a second start; a failure of it still counts.
+    fake.ap_reply = Some((
+        false,
+        json!({"status": "refused", "code": "herdr_unavailable"}),
+    ));
+    let tick = orch.tick_with(&mut fake, t(t0 + 4_300)).unwrap();
+    assert_eq!(
+        rows_of(&tick),
+        [lead_row(
+            "effect_failed",
+            LEAD_START,
+            "lead_start_herdr_unavailable"
+        )]
+    );
+    assert_eq!(ap_calls(&fake).len(), 2);
+    // Within the holdback after a start, nothing.
+    let tick = orch.tick_with(&mut fake, t(t0 + 4_500)).unwrap();
+    assert!(tick.executions.is_empty());
+    // The third: one question to design_lead, then block_wave; no third Lead.
+    fake.push_ok(applied_answer("applied"));
+    fake.push_ok(applied_answer("applied"));
+    let tick = orch.tick_with(&mut fake, t(t0 + 5_000)).unwrap();
+    assert_eq!(
+        rows_of(&tick),
+        [lead_row("skipped", LEAD_START, "starts_exhausted_asked")]
+    );
+    assert_eq!(ap_calls(&fake).len(), 2);
+    let acts = applied_actions(&fake);
+    let names: Vec<&str> = acts.iter().map(|(a, _)| a.as_str()).collect();
+    assert_eq!(names, ["ask_question", "block_wave"]);
+    assert_eq!(acts[0].1["to"], "design_lead");
+    assert_eq!(acts[0].1["wave"]["native_key"], "w-1");
+    assert_eq!(acts[0].1["intent"]["native_key"], "i-1");
+    assert_eq!(acts[1].1["wave"]["native_key"], "w-1");
+    assert!(
+        acts[1].1["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("lead_starts_exhausted")
+    );
+    // Asked once: a later tick neither asks again nor starts.
+    for at in [t0 + 6_000, t0 + 20_000] {
+        let tick = orch.tick_with(&mut fake, t(at)).unwrap();
+        assert!(tick.executions.is_empty());
+    }
+    assert_eq!(applied_actions(&fake).len(), 2);
+    assert_eq!(ap_calls(&fake).len(), 2);
+    assert!(state_of(dir.path()).lead_cases["w-1|stopped|u-s"].asked);
+}
+
+// spec: specs/ap/orchestrate.md#R23
+#[test]
+fn r23_a_lease_ahead_a_blocked_wave_no_row_or_no_intent_start_nothing() {
+    let t0 = 1_796_000_000;
+    let approve = json!([{"kind": "approve", "subject": "u-g", "detail": "sha-1"}]);
+    // A lease ahead: the row is seen, nothing starts while the lease holds.
+    let (_d, orch, mut fake) = lead_setup(
+        "lead-lease",
+        &json!({"lead_lease_until": "2030-01-01T00:00:00Z"}),
+        approve.clone(),
+    );
+    for at in [t0, t0 + 700, t0 + 5_000] {
+        let tick = orch.tick_with(&mut fake, t(at)).unwrap();
+        assert!(tick.executions.is_empty());
+    }
+    assert!(applied_actions(&fake).is_empty());
+    assert!(fake.calls.iter().all(|c| c.program == "ont"));
+    // A lease behind is no lease.
+    let (_d, orch, mut fake) = lead_setup(
+        "lead-lease-past",
+        &json!({"lead_lease_until": "2020-01-01T00:00:00Z"}),
+        json!([{"kind": "packet_missing", "subject": "u-g", "detail": ""}]),
+    );
+    orch.tick_with(&mut fake, t(t0)).unwrap();
+    let tick = orch.tick_with(&mut fake, t(t0 + 600)).unwrap();
+    assert_eq!(
+        rows_of(&tick)[0].2.as_deref(),
+        Some("exception_lead_started")
+    );
+
+    // A blocked wave is not read (the read asks for planned and running waves), and its rows,
+    // were any listed, are none.
+    let (_d, orch, mut fake) = lead_setup("lead-blocked", &json!({"state": "blocked"}), json!([]));
+    fake.searches.insert("wave".to_owned(), Vec::new());
+    for at in [t0, t0 + 700] {
+        let tick = orch.tick_with(&mut fake, t(at)).unwrap();
+        assert!(tick.executions.is_empty());
+    }
+    assert!(fake.calls.iter().all(|c| c.args[0] == "search"));
+
+    // No row: nothing.
+    let (_d, orch, mut fake) = lead_setup("lead-norow", &json!({}), json!([]));
+    for at in [t0, t0 + 700] {
+        let tick = orch.tick_with(&mut fake, t(at)).unwrap();
+        assert!(tick.executions.is_empty());
+    }
+    assert!(applied_actions(&fake).is_empty());
+
+    // A wave that names no intent cannot be taken: skipped, not started.
+    let (_d, orch, mut fake) = lead_setup("lead-nointent", &json!({"intent": null}), approve);
+    orch.tick_with(&mut fake, t(t0)).unwrap();
+    let tick = orch.tick_with(&mut fake, t(t0 + 600)).unwrap();
+    assert_eq!(
+        rows_of(&tick),
+        [lead_row("skipped", LEAD_START, "wave_without_intent")]
+    );
+    assert!(applied_actions(&fake).is_empty());
+
+    // The rule disabled: no read at all.
+    let (_d, orch, mut fake) = lead_setup("lead-off", &json!({}), json!([]));
+    orch.upsert_rule(AutomationRule {
+        enabled: false,
+        ..lead_rule()
+    })
+    .unwrap();
+    let tick = orch.tick_with(&mut fake, t(t0)).unwrap();
+    assert!(tick.idle);
+    assert!(fake.calls.is_empty());
+}
+
+// spec: specs/ap/orchestrate.md#R23
+#[test]
+fn r23_a_due_question_is_noted_locally_once_per_due_at() {
+    let due = |at: &str| json!([{"kind": "question_due", "subject": "q-1", "detail": at}]);
+    let (dir, orch, mut fake) = lead_setup("lead-due", &json!({}), due("2026-11-29T00:00:00Z"));
+    let t0 = 1_796_000_000;
+    let tick = orch.tick_with(&mut fake, t(t0)).unwrap();
+    assert_eq!(
+        rows_of(&tick),
+        [lead_row("fired", "notify:local", "question_due")]
+    );
+    assert_eq!(tick.executions[0].event_id, "question-due:q-1");
+    let lines = |dir: &Path| -> Vec<String> {
+        let state = state_of(dir);
+        let mut out: Vec<String> = state
+            .outbox_pending
+            .iter()
+            .map(|e| e.text.clone())
+            .collect();
+        if let Ok(text) = fs::read_to_string(dir.join("outbox.jsonl")) {
+            out.extend(
+                text.lines()
+                    .filter_map(|l| serde_json::from_str::<OutboxEntry>(l).ok().map(|e| e.text)),
+            );
+        }
+        out
+    };
+    assert_eq!(
+        lines(dir.path()),
+        ["question_due: q-1 wave=w-1 due_at=2026-11-29T00:00:00Z"]
+    );
+    // The question is not changed: nothing is applied. The same due_at is not noted again.
+    for at in [t0 + 60, t0 + 700] {
+        let tick = orch.tick_with(&mut fake, t(at)).unwrap();
+        assert!(tick.executions.is_empty());
+    }
+    assert!(applied_actions(&fake).is_empty());
+    assert_eq!(lines(dir.path()).len(), 1);
+    // A new due_at is noted once more.
+    fake.wave_rows.insert(
+        "w-1".to_owned(),
+        due("2026-12-01T00:00:00Z").as_array().unwrap().clone(),
+    );
+    let tick = orch.tick_with(&mut fake, t(t0 + 800)).unwrap();
+    assert_eq!(tick.executions.len(), 1);
+    assert_eq!(lines(dir.path()).len(), 2);
+    assert!(applied_actions(&fake).is_empty());
 }
