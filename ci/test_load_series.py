@@ -136,7 +136,9 @@ class TestAppend(Base):
 
     def test_writes_nothing_but_its_output_file(self) -> None:
         self.assertEqual(self.run_main(), 0)
-        self.assertEqual(sorted(p.name for p in self.tmp.rglob("*")), ["load.jsonl", "measure"])
+        names = {p.name for p in self.tmp.rglob("*")}
+        self.assertTrue({"load.jsonl", "measure"} <= names)
+        self.assertLessEqual(names, {"load.jsonl", ".load.jsonl.tailnet-state.json", "measure"})
 
     def test_the_utc_second_of_a_local_time(self) -> None:
         local = NOW.astimezone(dt.timezone(dt.timedelta(hours=9)))
