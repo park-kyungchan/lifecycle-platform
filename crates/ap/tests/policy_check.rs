@@ -1082,6 +1082,10 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
         "{answer}"
     );
     let p: Value = serde_json::from_slice(bytes).unwrap();
+    // The Lead's preference: claude opus first, then claude sonnet.
+    let lead = ap::policy::scheduling(&p).unwrap().unwrap();
+    let pair = |c: &str, m: &str| (c.to_owned(), m.to_owned());
+    assert_eq!(lead, [pair("claude", "opus"), pair("claude", "sonnet")]);
     // Multi-provider allowed models (codex, agy, claude sonnet/opus/haiku), no *-xhigh, no fable.
     // opus is allowed as the cross-family top-tier verifier/reviewer of agy work (user's word, 2026-12-08).
     let allowed = p["models"]["allowed"]
@@ -2321,10 +2325,12 @@ fn r26_the_command_compares_two_files() {
 
 // spec: specs/ap/policy.md#R25
 #[test]
-fn r25_the_repository_policy_holds_none_of_the_three_members() {
+fn r25_the_repository_policy_holds_scheduling_alone_of_the_three_members() {
     let bytes = include_bytes!("../../../host/etc/agent-platform/policy.json");
     let p: Value = serde_json::from_slice(bytes).unwrap();
-    for member in ["roles", "ontology", "scheduling"] {
+    for member in ["roles", "ontology"] {
         assert!(p.get(member).is_none(), "{member}");
     }
+    let scheduling = p["scheduling"].as_object().unwrap();
+    assert_eq!(scheduling.keys().collect::<Vec<_>>(), ["lead_preference"]);
 }

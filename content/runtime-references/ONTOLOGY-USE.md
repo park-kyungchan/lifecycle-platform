@@ -28,8 +28,8 @@ printf '{"id":{"object_type":"intent","namespace":{"instance":"vps://palantirkc"
 ```
 
 - Zero-arg views: `installs`, `requests_unrouted`, `intents_open`, `units_live`, `runs_running`, `findings_open`, `holds_on_work`, `principles`, `bottlenecks`, `credit_pools`, `eval_runs`, `merge_queue`.
-- Views with args: `requests_by_topic` (`topic`), `criteria_of_intent` (`intent`), `units_of_intent` (`intent`), `reviews_of_unit` (`unit`), `runs_of_unit` (`unit`).
-- Functions (`ont fn <name>`): `horizon`, `cost`, `flow`, `share`; SQL `sql_cost_by_role`, `sql_unit_trace`, `sql_check_host`, `sql_open_sessions`, `sql_merge_clearance`, `sql_stop_disposition`, `sql_route_model`, `sql_units_owing_use`, `sql_work_brief`, `sql_waste`, `sql_owner_words`, `sql_relevels`, `sql_merge_queue`, `sql_merge_flow`, `sql_ci_flow`, `sql_wave_brief`, `sql_wave_result`, `sql_open_questions`, `sql_next_units`, `sql_write_set_overlap`.
+- Views with args: `requests_by_topic` (`topic`), `criteria_of_intent` (`intent`), `units_of_intent` (`intent`), `waves_of_intent` (`intent`), `reviews_of_unit` (`unit`), `runs_of_unit` (`unit`).
+- Functions (`ont fn <name>`): `horizon`, `cost`, `flow`, `share`; SQL `sql_cost_by_role`, `sql_unit_trace`, `sql_check_host`, `sql_open_sessions`, `sql_merge_clearance`, `sql_stop_disposition`, `sql_route_model`, `sql_units_owing_use`, `sql_work_brief`, `sql_waste`, `sql_owner_words`, `sql_relevels`, `sql_merge_queue`, `sql_merge_flow`, `sql_ci_flow`, `sql_wave_brief`, `sql_wave_result`, `sql_open_questions`, `sql_wave_exceptions`, `sql_next_units`, `sql_write_set_overlap`.
 - Response: `search`/`around` -> `result.objects[].head.fields.<p>.value`; `get` -> `observations[]`; `render` -> `markdown`, `rows`, `truncated`. Check `basis.qualified`; loop `continuation` until null.
 
 ## 3. Ids
@@ -53,6 +53,7 @@ Full Id: `{"object_type","namespace":{"instance":"vps://palantirkc","account":"r
 | `request_merge`, `withdraw_merge`, `start_merge`, `permit_landing`, `close_merge`, `refuse_merge`, `sync_trunk`, `mark_merge_installed` | Merge train & `ap deliver` |
 | `start_agent_session`, `transition_agent_session`, `upsert_automation_rule` | Sessions, rules |
 | `record_check_run`, `record_eval_run`, `upsert_credit_pool` | Checks, evals, pools |
+| `record_approval_packet` | A unit's approval packet (time, digest) |
 | `open_wave`, `take_wave`, `block_wave`, `close_wave`, `record_decision`, `ask_question`, `answer_question`, `withdraw_question`, `upsert_repository` | Waves, questions |
 
 ## 5. Refusals and recovery

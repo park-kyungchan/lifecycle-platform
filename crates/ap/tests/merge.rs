@@ -236,6 +236,7 @@ struct FakeStore {
     intents: BTreeMap<String, Value>,
     holds: BTreeMap<String, Value>,
     findings: BTreeMap<String, Value>,
+    waves: BTreeMap<String, Value>,
     next_seq: u64,
     store_busy_remaining: usize,
     force_start_refusal: VecDeque<String>,
@@ -253,6 +254,7 @@ impl FakeStore {
             intents: BTreeMap::new(),
             holds: BTreeMap::new(),
             findings: BTreeMap::new(),
+            waves: BTreeMap::new(),
             next_seq: 1,
             store_busy_remaining: 0,
             force_start_refusal: VecDeque::new(),
@@ -289,6 +291,7 @@ impl FakeStore {
             "intent" => &self.intents,
             "hold" => &self.holds,
             "finding" => &self.findings,
+            "wave" => &self.waves,
             other => panic!("unexpected object_type: {other}"),
         }
     }
@@ -2863,6 +2866,59 @@ fn r7_up_to_date_judges_the_newest_run_of_the_required_check() {
 }
 
 // spec: specs/ap/merge.md#R14
+// spec: specs/ap/merge.md#R17
+#[test]
+fn r17_a_lease_ahead_on_the_units_wave_admits_only_its_session_to_approve() {
+    let repo = BareRepo::new("r17");
+    let mut bed = Bed::new(&repo);
+    let head = "a".repeat(40);
+    bed.store.intents.insert(
+        "int-1".to_owned(),
+        json!({"status": "confirmed", "lead_session": "lead-sess-1"}),
+    );
+    bed.store.units.insert(
+        "u-w".to_owned(),
+        json!({"state": "accepted", "head": head, "class": "plain", "repository": REPO,
+            "wave_ref": FakeStore::obj_id("wave", "w-1")}),
+    );
+    let lease = |session: &str, secs: u64| json!({"state": "running", "lead_session": session, "lead_lease_until": format_utc(secs)});
+    let now = bed.wall_base_secs;
+    bed.store
+        .waves
+        .insert("w-1".to_owned(), lease("s-holder", now + 3600));
+    let needs = |key: &str| {
+        json!({"status": "closed", "outcome": "needs_approval", "trunk": FakeStore::obj_id("trunk", TRUNK_KEY),
+            "repository": REPO, "pull_request": 7, "head": head, "head_branch": "feat/w",
+            "review": FakeStore::obj_id("review", key), "unit": FakeStore::obj_id("unit", "u-w"),
+            "intent": FakeStore::obj_id("intent", "int-1")})
+    };
+    bed.store.merges.insert("m-w".to_owned(), needs("rev-w"));
+    bed.add_accept_review("rev-w", 7, &head);
+    let approve = |session: &str| json!({"merge": "m-w", "agent": "lead", "session": session, "reason": "the overlap was read"});
+    // The intent's Lead is not the session that holds the lease: refused, naming the holder.
+    let e = bed.approve(&approve("lead-sess-1")).unwrap_err();
+    assert_eq!(
+        (e.code, e.field.as_str(), e.detail),
+        ("not_the_lead", "session", json!("s-holder"))
+    );
+    assert!(bed.store.applied_actions.is_empty());
+    // The holder is admitted, though it is not the intent's Lead.
+    let ok = bed.approve(&approve("s-holder")).unwrap();
+    assert_eq!(ok.exit, 0, "{}", ok.value);
+    // The lease ended: the intent's Lead alone, as without a wave.
+    bed.store
+        .waves
+        .insert("w-1".to_owned(), lease("s-holder", now - 60));
+    bed.store.merges.clear();
+    bed.store.merges.insert("m-w".to_owned(), needs("rev-w"));
+    assert_eq!(
+        bed.approve(&approve("s-holder")).unwrap_err().code,
+        "not_the_lead"
+    );
+    let ok = bed.approve(&approve("lead-sess-1")).unwrap();
+    assert_eq!(ok.exit, 0, "{}", ok.value);
+}
+
 // spec: specs/ap/merge.md#R16
 #[test]
 fn r14_no_admin() {

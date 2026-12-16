@@ -1034,7 +1034,7 @@ impl F {
             "search"
                 if matches!(
                     input["object_type"].as_str(),
-                    Some("run" | "finding" | "trunk" | "review" | "merge")
+                    Some("run" | "finding" | "trunk" | "review" | "merge" | "wave")
                 ) =>
             {
                 let kind = input["object_type"].as_str().unwrap();
@@ -4535,6 +4535,49 @@ fn r30_a_plain_unit_is_merged_in_the_call_that_accepts_it() {
         (a["cleanup"].clone(), status),
         (json!({"worktree": "nothing", "branch": "nothing"}), 0)
     );
+}
+
+// spec: specs/ap/unit-run.md#R63
+#[test]
+fn r63_a_lease_ahead_on_the_wave_admits_only_its_session_to_approve_and_reject() {
+    let mut f = F::new();
+    f.set_unit(json!({"class": "contract"}));
+    f.steps(&["implement", "accept"]);
+    let (a, _) = f.ok();
+    assert_eq!(a["waits_for"], "approve", "{a}");
+    let head = a["head"].clone();
+    // The unit's wave is held by another session than the intent's Lead, far ahead.
+    let lease = |until: &str| {
+        json!({"intent": oid("intent", "widgets"), "number": 2, "state": "running",
+            "lead_session": "s-holder", "lead_lease_until": until})
+    };
+    f.put("wave", "w-1", lease("2099-01-01T00:00:00Z"));
+    f.set_unit(json!({"wave_ref": oid("wave", "w-1")}));
+    let calls = f.actions().len();
+    let approve = json!({"request_id": "ap-1", "head": head, "reason": "Read the diff."});
+    let reject = json!({"request_id": "rj-1", "reason": "Not this way."});
+    for (op, r) in [("approve", &approve), ("reject", &reject)] {
+        let (e, after) = f.decide(op, "lead-1", r.clone()).unwrap_err();
+        assert_eq!(
+            (e.code, e.field.as_str(), &e.detail, after),
+            ("not_the_lead", "session", &json!("s-holder"), None),
+            "{op}"
+        );
+    }
+    assert_eq!(f.actions().len(), calls);
+    // The lease ended: the intent's Lead alone, as without a wave.
+    f.put("wave", "w-1", lease("2000-01-01T00:00:00Z"));
+    let (e, _) = f
+        .decide("approve", "s-holder", approve.clone())
+        .unwrap_err();
+    assert_eq!((e.code, &e.detail), ("not_the_lead", &json!("lead-1")));
+    assert_eq!(f.actions().len(), calls);
+    // The lease ahead again: its holder approves, though it is not the intent's Lead.
+    f.put("wave", "w-1", lease("2099-01-01T00:00:00Z"));
+    let answer = f.decide("approve", "s-holder", approve).unwrap();
+    assert_eq!(answer["outcome"], "applied", "{answer}");
+    let body = f.bodies("approve_unit")[0].clone();
+    assert_eq!(body["session"], "s-holder");
 }
 
 // spec: specs/ap/unit-run.md#R30
@@ -11575,6 +11618,7 @@ impl F {
 }
 
 // spec: specs/ap/run.md#R86
+// spec: specs/ap/unit-run.md#R62
 #[test]
 fn token_ceiling_stops_the_unit_without_retry() {
     let mut f = F::new();
@@ -11610,6 +11654,7 @@ fn token_ceiling_stops_the_unit_without_retry() {
 }
 
 // spec: specs/ap/run.md#R86
+// spec: specs/ap/unit-run.md#R62
 #[test]
 fn token_ceiling_of_a_verifier_abandons_the_review_and_stops_the_unit() {
     let mut f = F::new();

@@ -1402,6 +1402,9 @@ fn write(
             return Err(error("unknown_unit", "unit"));
         };
         revision = Some(read);
+        if op == "amend" || op == "drop" {
+            lease_admits(s, store, &stored, actor.session)?;
+        }
         if op == "done" && stored["lane"] == "objective" && !stored["intent"].is_null() {
             p["intent"] = stored["intent"].clone();
         }
@@ -1497,6 +1500,19 @@ fn read_back(s: &mut impl System, store: Option<&str>, key: &str) -> Result<Valu
     let back = at(store::get_of::<objects::Unit>(s, store, key), "unit")?;
     back.ok_or_else(|| error("store_answer_unreadable", "unit"))
 }
+/// R67: `amend`, `ready` and `drop` of a unit whose wave has a lease ahead admit only the session that holds
+/// it; `not_the_lead` names the holder. Without a lease ahead nothing is checked.
+fn lease_admits(
+    s: &mut impl System,
+    store: Option<&str>,
+    u: &Value,
+    session: &str,
+) -> Result<(), Failure> {
+    match super::drive::wave_lease_holder(s, store, u)? {
+        Some(holder) if holder != session => Err(fail("not_the_lead", "session", json!(holder))),
+        _ => Ok(()),
+    }
+}
 /// `ready` (R20 to R28): the unit read once, its page review, its checks on the base, the apply.
 fn ready(
     s: &mut impl System,
@@ -1508,6 +1524,7 @@ fn ready(
 ) -> Result<Value, Failure> {
     let read = at(store::head_of::<objects::Unit>(s, store, key), "unit")?;
     let (revision, u) = read.ok_or_else(|| error("unknown_unit", "unit"))?;
+    lease_admits(s, store, &u, actor.session)?;
     // The digest goes with every unit, so that the store names its first failed criterion (R21).
     let digest = render::page_digest(key, &u);
     let (mut base, mut checks) = (Value::Null, vec![]);

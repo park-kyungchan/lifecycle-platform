@@ -560,10 +560,21 @@ fn execute_approve(
         ));
     }
 
+    // R17: a unit whose wave has a lease ahead admits only the session that holds it.
+    let mut holder = None;
+    if let Some(unit_key) = m["unit"]["native_key"].as_str()
+        && let Some(u) = store::get_of::<objects::Unit>(s, store, unit_key)?
+    {
+        holder = drive::wave_lease_holder(s, store, &u)?;
+    }
     // R13 & Decision (7): admitted only for the Lead of the merge's intent; without an intent,
     // needs the role `lead`.
     let env_role = env_var(s, "ONT_ROLE");
-    if let Some(intent_key) = m["intent"]["native_key"].as_str() {
+    if let Some(holder) = holder {
+        if holder != session {
+            return Err(fail("not_the_lead", "session", json!(holder)));
+        }
+    } else if let Some(intent_key) = m["intent"]["native_key"].as_str() {
         let Some(intent_obj) = store::get_of::<objects::Intent>(s, store, intent_key)? else {
             return Err(error("not_the_lead", "session"));
         };

@@ -199,6 +199,32 @@ if [ -f "$in/extra/ro-paths" ]; then
   done < "$in/extra/ro-paths"
 fi
 
+# An author's cargo (specs/ap/run.md R84): a CARGO_HOME of its own under its scratch, writable, whose
+# `registry` and `git` are those of this account's own CARGO_HOME (its login environment's, else
+# `~/.cargo`), read-only, each bound only where it is a directory reached through no link that this
+# account can read; cargo runs offline. Nothing else of the account's CARGO_HOME is bound or copied (no
+# credentials file, no config). What cannot be read is left out with one line, and the stage goes on.
+# A reviewer's or a writer's view is unchanged.
+cargo_binds=() cargo_env=()
+if [ "$role" = implementer ] || [ "$role" = fixer ]; then
+  mkdir -m 0700 -- "$run/scratch/cargo" || bad "work directory"
+  cargo_env=(--setenv CARGO_HOME "$scratch/cargo" --setenv CARGO_NET_OFFLINE true)
+  own_cargo=${CARGO_HOME:-$account_home/.cargo}
+  case $own_cargo in /?*) own_cargo=${own_cargo%/} ;; *) own_cargo= ;; esac
+  left_out=
+  for sub in registry git; do
+    src=$own_cargo/$sub
+    if [ -n "$own_cargo" ] && [ "$(readlink -f -- "$src" 2>/dev/null)" = "$src" ] &&
+      [ -d "$src" ] && [ ! -L "$src" ] && [ -r "$src" ] && [ -x "$src" ]; then
+      mkdir -m 0700 -- "$run/scratch/cargo/$sub" || bad "work directory"
+      cargo_binds+=(--ro-bind "$src" "$scratch/cargo/$sub")
+    else
+      left_out=${left_out:+$left_out and }$sub
+    fi
+  done
+  [ -z "$left_out" ] || say "cargo: this account's $left_out cannot be read here; the stage goes on without it"
+fi
+
 # The look's `ap` (R61): the build of `ap check` in the look's own view, and nothing else of `ap`.
 {
   printf '#!/bin/bash\ncwd=%q\ndeadline=%s\n' "$cwd" "$((start + limit))"
@@ -601,6 +627,8 @@ esac
 setenv+=(--setenv PATH "/ap-bin:$PATH"
   --setenv TMPDIR "$scratch/tmp" --setenv CARGO_TARGET_DIR "$scratch/target"
   --setenv HTTPS_PROXY "$proxy" --setenv https_proxy "$proxy" --setenv HTTP_PROXY "$proxy" --setenv http_proxy "$proxy")
+# An author's own CARGO_HOME and offline cargo, after the request's `CARGO_HOME`, so that they win.
+setenv+=(${cargo_env[@]+"${cargo_env[@]}"})
 # Before the CLI the proxy's inside part must say `ready` on the loopback of the look's namespace.
 inner='exec 3< <(exec python3 -I -c "$1" inside "$2" "$3" 2>/dev/null); IFS= read -r line <&3 || exit 97; [ "$line" = ready ] || exit 97; exec 3<&-; shift 3; exec "$@"'
 
@@ -621,7 +649,7 @@ fi
 cat -- "$stdin" | timeout -k 10 "$left" nice -n 10 bwrap "${ns[@]}" "${view[@]}" \
   "$treebind" "$tree" "$cwd" --ro-bind "$repo" "$cwd/.git" \
   ${readonly_binds[@]+"${readonly_binds[@]}"} \
-  --bind "$run/scratch" "$scratch" \
+  --bind "$run/scratch" "$scratch" ${cargo_binds[@]+"${cargo_binds[@]}"} \
   --bind "$home" "$home" ${credentials[@]+"${credentials[@]}"} \
   --ro-bind "$run/sock" /ap-egress --ro-bind "$run/bin" /ap-bin \
   --remount-ro / "${setenv[@]}" --chdir "$cwd" -- \
