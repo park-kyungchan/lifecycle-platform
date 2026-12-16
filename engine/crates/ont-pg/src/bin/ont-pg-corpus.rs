@@ -619,6 +619,16 @@ fn wire(args: &Args, user: &str, password: Password) -> PgConfig {
     wire
 }
 
+/// The settings of the copy connection of `sync-and-bench` (R30): those
+/// of `wire` with no read or write timeout on the socket, since the
+/// `ANALYZE` after the copy's `COMMIT` may take minutes. The store's
+/// connections and the reader's keep their timeout.
+fn copy_wire(wire: &PgConfig) -> PgConfig {
+    let mut copy = wire.clone();
+    copy.io_timeout = None;
+    copy
+}
+
 /// `bench-reads` (R32): no DDL, `TRUNCATE`, `INSERT` or `COPY`; both
 /// stores are only read, PostgreSQL in a read-only snapshot.
 fn run_bench_reads(args: &Args) -> Result<bool, String> {
@@ -692,8 +702,8 @@ fn run(argv: &[String]) -> Result<bool, String> {
         .map_err(|e| format!("SQLite snapshot: {e}"))?;
 
     let wire = wire(&args, "postgres", postgres);
-    let mut conn =
-        PgConn::connect(&wire).map_err(|e| format!("cannot connect to PostgreSQL: {e}"))?;
+    let mut conn = PgConn::connect(&copy_wire(&wire))
+        .map_err(|e| format!("cannot connect to PostgreSQL: {e}"))?;
     let start = Instant::now();
     let copied = copy_domain(
         &mut conn,
@@ -753,5 +763,50 @@ fn main() -> ExitCode {
             eprintln!("ont-pg-corpus: {message}");
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    // spec: specs/ont/store-pg.md#R30
+    #[test]
+    fn the_copy_connection_has_no_io_timeout() {
+        let argv: Vec<String> = [
+            "sync-and-bench",
+            "--sqlite-dir",
+            "d",
+            "--secrets-json",
+            "s",
+            "--domain",
+            "work",
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+        let Ok(args) = parse(&argv) else {
+            panic!("the arguments parse");
+        };
+        let wire = wire(&args, "postgres", Password::new("synthetic"));
+        let sixty = Some(Duration::from_secs(60));
+        assert_eq!(wire.io_timeout, sixty);
+        let copy = copy_wire(&wire);
+        assert_eq!(copy.io_timeout, None);
+        assert_eq!(
+            (copy.host.as_str(), copy.port, copy.user.as_str()),
+            (wire.host.as_str(), wire.port, wire.user.as_str())
+        );
+        assert_eq!(
+            (copy.database.as_str(), copy.application_name.as_str()),
+            (wire.database.as_str(), wire.application_name.as_str())
+        );
+        assert_eq!(copy.statement_timeout_ms, wire.statement_timeout_ms);
+        assert!(copy.password.is_some());
+        let Ok(store) = args.store_config(wire) else {
+            panic!("the store configuration");
+        };
+        assert_eq!(store.wire.io_timeout, sixty);
     }
 }
