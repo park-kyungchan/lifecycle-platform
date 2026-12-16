@@ -193,13 +193,14 @@ pub fn param(kind: Kind, value: ValueRef<'_>) -> Result<PgParam, Refusal> {
 /// `schema` (R30): in one transaction the DDL of `install_ddl`, `TRUNCATE`
 /// of the six tables of that schema only, every row with its own keys, and
 /// the identity sequences set past the largest key; then `ANALYZE` of the
-/// six tables. The answer is the rows copied by table.
+/// six tables. The answer is the rows copied by table. With no
+/// `reader_role` the DDL grants no reader anything (R14).
 pub fn copy_domain(
     pg: &mut PgConn,
     sqlite: &Connection,
     schema: &Schema,
     pg_schema: &str,
-    reader_role: &str,
+    reader_role: Option<&str>,
 ) -> Result<BTreeMap<String, u64>, Refusal> {
     if !valid_name(pg_schema) {
         return Err(failure());

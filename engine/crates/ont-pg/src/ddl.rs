@@ -116,14 +116,15 @@ pub fn derived_names(schema: &Schema) -> Result<(Vec<String>, Vec<String>), Refu
 
 /// The DDL of `schema` in the PostgreSQL schema `pg_schema`, one statement
 /// an element, safe to run again (R9). A name that is not a schema name
-/// is `store_failure`.
+/// is `store_failure`. With no `reader_role` no statement names a reader:
+/// the revokes from `PUBLIC` stay and no grant is made (R14).
 pub fn install_ddl(
     schema: &Schema,
     pg_schema: &str,
-    reader_role: &str,
+    reader_role: Option<&str>,
 ) -> Result<Vec<String>, Refusal> {
     let s = quoted(checked(pg_schema)?);
-    let reader = quoted(checked(reader_role)?);
+    let reader = reader_role.map(checked).transpose()?.map(quoted);
     let mut out = vec![format!("CREATE SCHEMA IF NOT EXISTS {s}")];
     out.extend(
         TABLES
@@ -197,15 +198,21 @@ pub fn install_ddl(
     out.extend(tail);
     let bases: Vec<String> = BASE_TABLES.iter().map(|t| format!("{s}.{t}")).collect();
     let functions = format!("{s}.ont_day(bigint), {s}.ont_minutes(bigint, bigint)");
+    let from = match &reader {
+        Some(reader) => format!("PUBLIC, {reader}"),
+        None => "PUBLIC".to_string(),
+    };
     out.extend([
         format!("REVOKE ALL ON ALL TABLES IN SCHEMA {s} FROM PUBLIC"),
-        format!(
-            "REVOKE ALL ON TABLE {} FROM PUBLIC, {reader}",
-            bases.join(", ")
-        ),
-        format!("REVOKE ALL ON ALL SEQUENCES IN SCHEMA {s} FROM PUBLIC, {reader}"),
-        format!("REVOKE CREATE ON SCHEMA {s} FROM PUBLIC, {reader}"),
+        format!("REVOKE ALL ON TABLE {} FROM {from}", bases.join(", ")),
+        format!("REVOKE ALL ON ALL SEQUENCES IN SCHEMA {s} FROM {from}"),
+        format!("REVOKE CREATE ON SCHEMA {s} FROM {from}"),
         format!("REVOKE ALL ON FUNCTION {functions} FROM PUBLIC"),
+    ]);
+    let Some(reader) = reader else {
+        return Ok(out);
+    };
+    out.extend([
         format!("GRANT USAGE ON SCHEMA {s} TO {reader}"),
         format!("GRANT EXECUTE ON FUNCTION {functions} TO {reader}"),
     ]);

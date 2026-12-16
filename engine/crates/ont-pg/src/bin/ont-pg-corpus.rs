@@ -1,18 +1,19 @@
-//! `ont-pg-corpus sync-and-bench` (`specs/ont/store-pg.md` R30): copy the
-//! domain `corpus` of a SQLite store directory into a PostgreSQL schema,
-//! reconcile both, answer every function of kind sql and the head and
-//! object-view reads on both and compare them, check the reader role's
-//! rights and the derived indexes and statistics, and print one JSON
-//! summary with the median times of each side. `ont-pg-corpus bench-reads`
-//! (R32) only reads: it times the per-key head loop against `heads_by_keys`
-//! over every corpus head on both stores and compares the four answers.
-//! Passwords come only from `--secrets-json` and appear in no argument,
-//! output or error.
+//! `ont-pg-corpus sync-and-bench` (`specs/ont/store-pg.md` R30): copy one
+//! domain (`--domain`, `corpus` by default) of a SQLite store directory
+//! into a PostgreSQL schema, reconcile both, answer every function of kind
+//! sql and the head and object-view reads on both and compare them, check
+//! the reader role's rights (a domain with a reader role only) and the
+//! derived indexes and statistics, and print one JSON summary with the
+//! median times of each side. `ont-pg-corpus bench-reads` (R32) only reads:
+//! it times the per-key head loop against `heads_by_keys` over every head
+//! of the domain on both stores and compares the four answers. Passwords
+//! come only from `--secrets-json` and appear in no argument, output or
+//! error.
 use ont_core::schema::{FunctionKind, PropertyType, ScalarType, Schema};
 use ont_pg::ddl::{derived_names, pg_ident, quoted};
-use ont_pg::store::DOMAIN;
+use ont_pg::store::{DEFAULT_READER_ROLE, DOMAIN};
 use ont_pg::sync::{Reconciled, copy_domain, reconcile_pg, reconcile_sqlite};
-use ont_pg::{Password, PgConfig, PgConn, PgParam, PgStore, PgStoreConfig};
+use ont_pg::{Password, PgConfig, PgConn, PgDomain, PgParam, PgStore, PgStoreConfig};
 use ont_sql::{
     DomainRead, HEADS_BY_KEYS_MAX, Head, HeadWithRow, ObjectViewRow, Refusal, SelectRefusal,
     SelectRows, SqlCell, StoreBackend,
@@ -23,9 +24,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
-const USAGE: &str = "usage: ont-pg-corpus sync-and-bench --sqlite-dir <dir> --secrets-json <path> [--schema corpus] [--host 127.0.0.1] [--port 5432] [--database corpus] [--runs 5]
-       ont-pg-corpus bench-reads --sqlite-dir <dir> --secrets-json <path> [--schema corpus] [--host 127.0.0.1] [--port 5432] [--database corpus] [--runs 5]";
-const READER_ROLE: &str = "corpus_reader";
+const USAGE: &str = "usage: ont-pg-corpus sync-and-bench --sqlite-dir <dir> --secrets-json <path> [--domain corpus] [--schema <domain>] [--host 127.0.0.1] [--port 5432] [--database corpus] [--runs 5]
+       ont-pg-corpus bench-reads --sqlite-dir <dir> --secrets-json <path> [--domain corpus] [--schema <domain>] [--host 127.0.0.1] [--port 5432] [--database corpus] [--runs 5]";
+/// The one reader role, of the domain `corpus` only; no other domain has one.
+const READER_ROLE: &str = DEFAULT_READER_ROLE;
 /// The reader must be refused these base tables with SQLSTATE 42501.
 const READER_DENIED: [&str; 3] = ["heads", "history", "action_log"];
 /// The view the reader must read.
@@ -48,6 +50,7 @@ struct Args {
     verb: Verb,
     sqlite_dir: PathBuf,
     secrets_json: PathBuf,
+    domain: String,
     schema: String,
     host: String,
     port: u16,
@@ -66,13 +69,14 @@ fn parse(argv: &[String]) -> Result<Args, String> {
         verb,
         sqlite_dir: PathBuf::new(),
         secrets_json: PathBuf::new(),
-        schema: "corpus".to_string(),
+        domain: DOMAIN.to_string(),
+        schema: String::new(),
         host: "127.0.0.1".to_string(),
         port: 5432,
         database: "corpus".to_string(),
         runs: 5,
     };
-    let (mut dir, mut secrets) = (false, false);
+    let (mut dir, mut secrets, mut schema) = (false, false, false);
     while let Some(flag) = it.next() {
         let value = it
             .next()
@@ -80,7 +84,8 @@ fn parse(argv: &[String]) -> Result<Args, String> {
         match flag.as_str() {
             "--sqlite-dir" => (args.sqlite_dir, dir) = (PathBuf::from(value), true),
             "--secrets-json" => (args.secrets_json, secrets) = (PathBuf::from(value), true),
-            "--schema" => args.schema = value.clone(),
+            "--domain" => args.domain = value.clone(),
+            "--schema" => (args.schema, schema) = (value.clone(), true),
             "--host" => args.host = value.clone(),
             "--port" => args.port = value.parse().map_err(|_| "--port is not a port")?,
             "--database" => args.database = value.clone(),
@@ -97,10 +102,34 @@ fn parse(argv: &[String]) -> Result<Args, String> {
     if !dir || !secrets {
         return Err(USAGE.to_string());
     }
+    if !ont_core::schema::valid_name(&args.domain) {
+        return Err("--domain is not a domain name".to_string());
+    }
+    if !schema {
+        args.schema = args.domain.clone();
+    }
     if !ont_core::schema::valid_name(&args.schema) {
         return Err("--schema is not a schema name".to_string());
     }
     Ok(args)
+}
+
+impl Args {
+    /// The reader role of the domain: `corpus_reader` for `corpus`, else none.
+    fn reader_role(&self) -> Option<&'static str> {
+        (self.domain == DOMAIN).then_some(READER_ROLE)
+    }
+
+    /// The store configuration of the one domain in its schema.
+    fn store_config(&self, wire: PgConfig) -> Result<PgStoreConfig, String> {
+        let domain = PgDomain {
+            name: self.domain.clone(),
+            pg_schema: self.schema.clone(),
+            reader_role: self.reader_role().map(str::to_string),
+        };
+        PgStoreConfig::with_domains(wire, vec![domain])
+            .map_err(|e| format!("the store configuration: {e}"))
+    }
 }
 
 /// The passwords of `postgres` and, when `reader`, of the reader from the
@@ -598,20 +627,18 @@ fn run_bench_reads(args: &Args) -> Result<bool, String> {
         .map_err(|e| format!("cannot open the SQLite store: {e}"))?;
     let schema = lite_store
         .schema_set()
-        .schema(DOMAIN)
+        .schema(&args.domain)
         .cloned()
-        .ok_or("the SQLite store has no domain corpus")?;
+        .ok_or_else(|| format!("the SQLite store has no domain {}", args.domain))?;
     let lite = lite_store
-        .snapshot(DOMAIN)
+        .snapshot(&args.domain)
         .map_err(|e| format!("SQLite snapshot: {e}"))?;
     let keys = head_keys(&schema, &lite)?;
-    let mut config = PgStoreConfig::new(wire(args, "postgres", postgres));
-    config.pg_schema = args.schema.clone();
-    config.reader_role = READER_ROLE.to_string();
+    let config = args.store_config(wire(args, "postgres", postgres))?;
     let store =
         PgStore::open(config).map_err(|e| format!("cannot open the PostgreSQL store: {e}"))?;
     let pg = store
-        .snapshot(DOMAIN)
+        .snapshot(&args.domain)
         .map_err(|e| format!("PostgreSQL snapshot: {e}"))?;
     let (lite_loop_ms, lite_loop) = timed(args.runs, || heads_by_loop(&lite, &keys));
     let (lite_batch_ms, lite_batch) = timed(args.runs, || heads_by_batch(&lite, &keys));
@@ -631,6 +658,7 @@ fn run_bench_reads(args: &Args) -> Result<bool, String> {
         }
     }
     let summary = json!({
+        "domain": args.domain,
         "sqlite": {"loop_ms": lite_loop_ms, "batch_ms": lite_batch_ms},
         "pg": {"loop_ms": pg_loop_ms, "batch_ms": pg_batch_ms},
         "keys": keys.len(),
@@ -646,18 +674,21 @@ fn run(argv: &[String]) -> Result<bool, String> {
     if args.verb == Verb::BenchReads {
         return run_bench_reads(&args);
     }
-    let (postgres, reader) = secrets(&args.secrets_json, true)?;
-    let reader = reader.ok_or("the secrets file has no password of corpus_reader")?;
+    let reader_role = args.reader_role();
+    let (postgres, reader) = secrets(&args.secrets_json, reader_role.is_some())?;
     let lite_store = ont_sql::Store::open_read_only(&args.sqlite_dir)
         .map_err(|e| format!("cannot open the SQLite store: {e}"))?;
     let set = lite_store.schema_set();
     let pin = set
-        .pin(DOMAIN)
+        .pin(&args.domain)
         .cloned()
-        .ok_or("the SQLite store has no domain corpus")?;
-    let schema = set.schema(DOMAIN).cloned().ok_or("no corpus schema")?;
+        .ok_or_else(|| format!("the SQLite store has no domain {}", args.domain))?;
+    let schema = set
+        .schema(&args.domain)
+        .cloned()
+        .ok_or_else(|| format!("no schema of the domain {}", args.domain))?;
     let lite = lite_store
-        .snapshot(DOMAIN)
+        .snapshot(&args.domain)
         .map_err(|e| format!("SQLite snapshot: {e}"))?;
 
     let wire = wire(&args, "postgres", postgres);
@@ -669,7 +700,7 @@ fn run(argv: &[String]) -> Result<bool, String> {
         lite.connection(),
         &schema,
         &args.schema,
-        READER_ROLE,
+        reader_role,
     )
     .map_err(|e| format!("copy: {e}"))?;
     let copy_ms = ms(start);
@@ -678,23 +709,26 @@ fn run(argv: &[String]) -> Result<bool, String> {
         reconcile_pg(&mut conn, &args.schema).map_err(|e| format!("PostgreSQL sums: {e}"))?;
     let (sums, sums_ok) = reconcile_json(&lite_sums, &pg_sums);
 
-    let mut config = PgStoreConfig::new(wire);
-    config.pg_schema = args.schema.clone();
-    config.reader_role = READER_ROLE.to_string();
+    let config = args.store_config(wire)?;
     let store =
         PgStore::open(config).map_err(|e| format!("cannot open the PostgreSQL store: {e}"))?;
-    let pin_ok = store.schema_set().pin(DOMAIN) == Some(&pin);
+    let pin_ok = store.schema_set().pin(&args.domain) == Some(&pin);
     let pg = store
-        .snapshot(DOMAIN)
+        .snapshot(&args.domain)
         .map_err(|e| format!("PostgreSQL snapshot: {e}"))?;
     let (functions, functions_ok) = bench_functions(&schema, &lite, &pg, args.runs)?;
     let (reads, reads_ok) = bench_reads(&schema, &lite, &pg, args.runs)?;
     drop(pg);
-    let (reader_rights, reader_ok) = reader_check(&args, reader);
+    // A domain without a reader role has no reader to check: `reader: null`.
+    let (reader_rights, reader_ok) = match reader {
+        Some(password) => reader_check(&args, password),
+        None => (Value::Null, true),
+    };
     let (derived, derived_ok) = derived_check(&mut conn, &schema, &args.schema)?;
     let ok = sums_ok && pin_ok && functions_ok && reads_ok && reader_ok && derived_ok;
     let summary = json!({
         "ok": ok,
+        "domain": args.domain,
         "schema": args.schema,
         "pin": {"domain": pin.domain, "version": pin.version, "sha256": pin.sha256, "equal": pin_ok},
         "runs": args.runs,

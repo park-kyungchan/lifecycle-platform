@@ -1,8 +1,9 @@
-//! The PostgreSQL store backend of the domain `corpus`
-//! (`specs/ont/store-pg.md` R21 to R30): `PgStore` implements
+//! The PostgreSQL store backend of the configured domains
+//! (`specs/ont/store-pg.md` R21 to R30, R33, R34): `PgStore` implements
 //! `ont_sql::StoreBackend`, `PgSnapshot` `DomainRead`, and `PgWrite`
 //! `DomainWrite` and `DomainRead`, over the tables, views and functions of
-//! `ddl` in one PostgreSQL schema, with the codes of the SQLite backend.
+//! `ddl` in one PostgreSQL schema a domain, with the codes of the SQLite
+//! backend.
 use crate::ddl::{install_ddl, pg_ident, quoted};
 use crate::dialect::translate_select_views;
 use crate::wire::{
@@ -26,11 +27,11 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-/// The one domain this backend serves; any other is `unknown_domain`.
+/// The domain of `PgStoreConfig::new`.
 pub const DOMAIN: &str = "corpus";
-/// The PostgreSQL schema of the domain by default.
+/// The PostgreSQL schema of the domain of `PgStoreConfig::new`.
 pub const DEFAULT_PG_SCHEMA: &str = "corpus";
-/// The role that may read the views only, by default.
+/// The role that may read the views only, in `PgStoreConfig::new`.
 pub const DEFAULT_READER_ROLE: &str = "corpus_reader";
 /// The `statement_timeout` of one SELECT of a function of kind sql (H7).
 pub const DEFAULT_SELECT_TIMEOUT_MS: u64 = 5000;
@@ -40,27 +41,70 @@ const SELECT_SAVEPOINT: &str = "ont_select";
 const STEP_SAVEPOINT: &str = "ont_step";
 const MAX_MESSAGE_BYTES: usize = 200;
 
+/// One domain the store serves (R33): its name, the PostgreSQL schema that
+/// holds it, and the role that may read its views only, if any.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PgDomain {
+    pub name: String,
+    pub pg_schema: String,
+    pub reader_role: Option<String>,
+}
+
 /// Where the store is: the wire configuration (its password never shown),
-/// the PostgreSQL schema of the domain, the reader role of the views and
-/// the time limit of one SELECT of a function of kind sql.
+/// the domains it serves and the time limit of one SELECT of a function of
+/// kind sql.
 #[derive(Debug, Clone)]
 pub struct PgStoreConfig {
     pub wire: PgConfig,
-    pub pg_schema: String,
-    pub reader_role: String,
+    pub domains: Vec<PgDomain>,
     pub select_timeout_ms: u64,
 }
 impl PgStoreConfig {
-    /// `wire` with the schema `corpus`, the reader `corpus_reader` and a
-    /// SELECT time limit of 5000 ms.
+    /// `wire` with the one domain `corpus` in the schema `corpus`, the
+    /// reader `corpus_reader`, and a SELECT time limit of 5000 ms.
     pub fn new(wire: PgConfig) -> Self {
         Self {
             wire,
-            pg_schema: DEFAULT_PG_SCHEMA.to_string(),
-            reader_role: DEFAULT_READER_ROLE.to_string(),
+            domains: vec![PgDomain {
+                name: DOMAIN.to_string(),
+                pg_schema: DEFAULT_PG_SCHEMA.to_string(),
+                reader_role: Some(DEFAULT_READER_ROLE.to_string()),
+            }],
             select_timeout_ms: DEFAULT_SELECT_TIMEOUT_MS,
         }
     }
+
+    /// `wire` with `domains` and a SELECT time limit of 5000 ms (R33). A
+    /// name, schema or role that is not a schema name, or a name or schema
+    /// given twice, is `store_failure`.
+    pub fn with_domains(wire: PgConfig, domains: Vec<PgDomain>) -> Result<Self, Refusal> {
+        check_domains(&domains)?;
+        Ok(Self {
+            wire,
+            domains,
+            select_timeout_ms: DEFAULT_SELECT_TIMEOUT_MS,
+        })
+    }
+
+    /// The configured domain `name`.
+    pub fn domain(&self, name: &str) -> Option<&PgDomain> {
+        self.domains.iter().find(|d| d.name == name)
+    }
+}
+
+/// Every name a schema name, no name and no PostgreSQL schema twice.
+fn check_domains(domains: &[PgDomain]) -> Result<(), Refusal> {
+    let mut names = BTreeSet::new();
+    let mut schemas = BTreeSet::new();
+    for d in domains {
+        let valid = valid_name(&d.name)
+            && valid_name(&d.pg_schema)
+            && d.reader_role.as_deref().is_none_or(valid_name);
+        if !valid || !names.insert(d.name.as_str()) || !schemas.insert(d.pg_schema.as_str()) {
+            return Err(failure());
+        }
+    }
+    Ok(())
 }
 
 fn refusal(code: &'static str) -> Refusal {
@@ -213,18 +257,56 @@ fn latest_install(conn: &mut PgConn, s: &str, with_bytes: bool) -> Result<Option
 }
 
 /// The checked schema of an install row: its bytes check as installed
-/// bytes of the domain `corpus` with the row's version and sha256.
-fn checked_install(latest: &Latest) -> Result<CheckedSchema, Refusal> {
-    let checked =
-        Schema::check_installed_bytes(&latest.bytes, &BTreeSet::new()).map_err(schema_refusal)?;
+/// bytes of `domain`, beside the object types of the other domains
+/// `others`, with the row's version and sha256.
+fn checked_install(
+    latest: &Latest,
+    domain: &str,
+    others: &BTreeSet<String>,
+) -> Result<CheckedSchema, Refusal> {
+    let checked = Schema::check_installed_bytes(&latest.bytes, others).map_err(schema_refusal)?;
     let pin = checked.pin();
-    if pin.domain != DOMAIN {
+    if pin.domain != domain {
         return Err(failure());
     }
     if pin.version != to_u64(latest.version)? || pin.sha256 != latest.sha256 {
         return Err(refusal("schema_pin_mismatch"));
     }
     Ok(checked)
+}
+
+/// The object type names of every domain of `set` but `domain`.
+fn other_types(set: &SchemaSet, domain: &str) -> BTreeSet<String> {
+    set.pins()
+        .keys()
+        .filter(|d| d.as_str() != domain)
+        .filter_map(|d| set.schema(d))
+        .flat_map(|s| s.object_types.keys().cloned())
+        .collect()
+}
+
+/// The schema set of the latest install of each domain, each checked
+/// beside the other domains' object type names and against its own row.
+fn load_set(installs: &[(&str, Latest)]) -> Result<SchemaSet, Refusal> {
+    let types: Vec<BTreeSet<String>> = installs
+        .iter()
+        .map(|(_, latest)| {
+            Schema::parse(&latest.bytes)
+                .map(|s| s.object_types.keys().cloned().collect())
+                .unwrap_or_default()
+        })
+        .collect();
+    let mut checked = Vec::new();
+    for (i, (domain, latest)) in installs.iter().enumerate() {
+        let others: BTreeSet<String> = types
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| *j != i)
+            .flat_map(|(_, ts)| ts.iter().cloned())
+            .collect();
+        checked.push(checked_install(latest, domain, &others)?);
+    }
+    SchemaSet::new(checked).map_err(schema_refusal)
 }
 
 /// Whether the latest row is `pin`.
@@ -236,10 +318,9 @@ fn same_pin(latest: Option<&Latest>, pin: Option<&SchemaPin>) -> Result<bool, Re
 }
 
 /// The store: one connection of the writer, the schema set of the latest
-/// install of the domain `corpus` in the PostgreSQL schema.
+/// install of each configured domain in its PostgreSQL schema.
 pub struct PgStore {
     config: PgStoreConfig,
-    schema_q: String,
     conn: RefCell<PgConn>,
     set: SchemaSet,
     immutable: BTreeSet<String>,
@@ -255,28 +336,32 @@ impl std::fmt::Debug for PgStore {
 }
 
 impl PgStore {
-    /// Connect and read the latest `schema_installs` row of the schema
-    /// (R22): none, or no schema or table yet, is a store without domains;
-    /// a row of a domain other than `corpus` is `store_failure`.
+    /// Connect and read the latest `schema_installs` row of each
+    /// configured domain's schema, in name order (R22): none, or no schema
+    /// or table yet, leaves the domain uninstalled; a row of another domain
+    /// is `store_failure`. A configuration `with_domains` refuses is
+    /// `store_failure` before any connection.
     pub fn open(config: PgStoreConfig) -> Result<Self, Refusal> {
-        if !valid_name(&config.pg_schema) || !valid_name(&config.reader_role) {
-            return Err(failure());
-        }
-        let schema_q = quoted(&config.pg_schema);
+        check_domains(&config.domains)?;
         let mut conn = PgConn::connect(&config.wire).map_err(pg)?;
-        let set = match latest_install(&mut conn, &schema_q, true) {
-            Ok(None) => SchemaSet::default(),
-            Ok(Some(latest)) => {
-                SchemaSet::new(vec![checked_install(&latest)?]).map_err(schema_refusal)?
+        let ordered: BTreeMap<&str, &PgDomain> = config
+            .domains
+            .iter()
+            .map(|d| (d.name.as_str(), d))
+            .collect();
+        let mut installs = Vec::new();
+        for d in ordered.into_values() {
+            match latest_install(&mut conn, &quoted(&d.pg_schema), true) {
+                Ok(None) => {}
+                Ok(Some(latest)) => installs.push((d.name.as_str(), latest)),
+                Err(e) if matches!(e.sqlstate.as_deref(), Some("42P01" | "3F000")) => {}
+                Err(e) => return Err(pg(e)),
             }
-            Err(e) if matches!(e.sqlstate.as_deref(), Some("42P01" | "3F000")) => {
-                SchemaSet::default()
-            }
-            Err(e) => return Err(pg(e)),
-        };
+        }
+        let set = load_set(&installs)?;
+        drop(installs);
         Ok(Self {
             config,
-            schema_q,
             conn: RefCell::new(conn),
             set,
             immutable: BTreeSet::new(),
@@ -288,12 +373,13 @@ impl PgStore {
         &self.config
     }
 
-    /// The domain must be `corpus` and installed, else `unknown_domain`.
-    fn check_domain(&self, domain: &str) -> Result<(), Refusal> {
-        if domain != DOMAIN || self.set.pin(domain).is_none() {
-            return Err(refusal("unknown_domain"));
+    /// The domain must be configured and installed, else
+    /// `unknown_domain`; the answer is its configuration.
+    fn check_domain(&self, domain: &str) -> Result<PgDomain, Refusal> {
+        match self.config.domain(domain) {
+            Some(d) if self.set.pin(domain).is_some() => Ok(d.clone()),
+            _ => Err(refusal("unknown_domain")),
         }
-        Ok(())
     }
 
     /// The writer's connection, opened again when a failure broke it.
@@ -307,11 +393,13 @@ impl PgStore {
 
     fn tx<T>(
         &self,
+        domain: &PgDomain,
         set: &SchemaSet,
         keep: bool,
         f: impl FnOnce(&mut PgWrite<'_>) -> Result<T, Refusal>,
     ) -> Result<(T, Option<SchemaSet>), Refusal> {
         self.ready()?;
+        let schema_q = quoted(&domain.pg_schema);
         let rollback = |conn: &RefCell<PgConn>| {
             if let Ok(mut c) = conn.try_borrow_mut() {
                 let _ = c.rollback();
@@ -324,11 +412,10 @@ impl PgStore {
             c.batch_execute(&format!("SET LOCAL lock_timeout = {LOCK_TIMEOUT_MS}"))
                 .map_err(pg)?;
             c.batch_execute(&format!(
-                "LOCK TABLE {}.schema_installs IN EXCLUSIVE MODE",
-                self.schema_q
+                "LOCK TABLE {schema_q}.schema_installs IN EXCLUSIVE MODE"
             ))
             .map_err(pg)?;
-            refresh(&mut c, &self.schema_q, set)
+            refresh(&mut c, &schema_q, &domain.name, set)
         })();
         let refreshed = match begun {
             Ok(r) => r,
@@ -338,12 +425,7 @@ impl PgStore {
             }
         };
         let current = refreshed.as_ref().unwrap_or(set);
-        let out = match PgWrite::new(
-            &self.conn,
-            &self.config.pg_schema,
-            current,
-            self.config.select_timeout_ms,
-        ) {
+        let out = match PgWrite::new(&self.conn, &self.config, domain, current) {
             Ok(mut w) => f(&mut w),
             Err(e) => Err(e),
         };
@@ -364,30 +446,35 @@ impl PgStore {
         }
     }
 
-    /// Install a schema of the domain `corpus` without plan or gate
-    /// (R24): in one transaction the DDL of `install_ddl`, then, under the
-    /// lock of `schema_installs`, the latest row's bytes are a no-op (rolled
-    /// back), a version not above it `schema_version_conflict`, else the new
-    /// row.
+    /// Install a schema of a configured domain without plan or gate
+    /// (R24): in one transaction the DDL of `install_ddl` in the domain's
+    /// schema with its reader role, then, under the lock of
+    /// `schema_installs`, the latest row's bytes are a no-op (rolled back),
+    /// a version not above it `schema_version_conflict`, else the new row.
+    /// A domain not configured is `unknown_domain` before any statement.
     pub fn install_schema(
         &mut self,
         bytes: &[u8],
         install: &Install,
     ) -> Result<SchemaPin, Refusal> {
         let candidate = Schema::parse(bytes).map(|s| s.domain).unwrap_or_default();
-        if candidate != DOMAIN {
+        let Some(domain) = self.config.domain(&candidate).cloned() else {
             return Err(refusal("unknown_domain"));
-        }
-        let checked = Schema::check_bytes(bytes, &BTreeSet::new()).map_err(schema_refusal)?;
-        let next = SchemaSet::new(vec![checked.clone()]).map_err(schema_refusal)?;
+        };
+        let checked = Schema::check_bytes(bytes, &other_types(&self.set, &candidate))
+            .map_err(schema_refusal)?;
+        let next = self
+            .set
+            .with_domain(checked.clone())
+            .map_err(schema_refusal)?;
         let ddl = install_ddl(
             checked.schema(),
-            &self.config.pg_schema,
-            &self.config.reader_role,
+            &domain.pg_schema,
+            domain.reader_role.as_deref(),
         )?;
         self.ready()?;
         let pin = checked.pin().clone();
-        let s = self.schema_q.clone();
+        let s = quoted(&domain.pg_schema);
         let mut c = self.conn.try_borrow_mut().map_err(|_| failure())?;
         let run = (|| -> Result<bool, Refusal> {
             c.batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED")
@@ -453,20 +540,26 @@ impl PgStore {
     }
 }
 
-/// Inside a transaction: the set to use when the latest install differs
-/// from the cached pin (re-read and re-checked), else `None`.
-fn refresh(conn: &mut PgConn, s: &str, set: &SchemaSet) -> Result<Option<SchemaSet>, Refusal> {
+/// Inside a transaction: the set to use when the latest install of
+/// `domain` in the schema `s` differs from the cached pin (re-read and
+/// re-checked, the other domains kept), else `None`.
+fn refresh(
+    conn: &mut PgConn,
+    s: &str,
+    domain: &str,
+    set: &SchemaSet,
+) -> Result<Option<SchemaSet>, Refusal> {
     let latest = latest_install(conn, s, false)
         .map_err(pg)?
         .ok_or_else(failure)?;
-    if same_pin(Some(&latest), set.pin(DOMAIN))? {
+    if same_pin(Some(&latest), set.pin(domain))? {
         return Ok(None);
     }
     let latest = latest_install(conn, s, true)
         .map_err(pg)?
         .ok_or_else(failure)?;
-    let checked = checked_install(&latest)?;
-    Ok(Some(SchemaSet::new(vec![checked]).map_err(schema_refusal)?))
+    let checked = checked_install(&latest, domain, &other_types(set, domain))?;
+    Ok(Some(set.with_domain(checked).map_err(schema_refusal)?))
 }
 
 impl StoreBackend for PgStore {
@@ -483,16 +576,16 @@ impl StoreBackend for PgStore {
         &self.immutable
     }
     fn snapshot(&self, domain: &str) -> Result<PgSnapshot, Refusal> {
-        self.check_domain(domain)?;
-        PgSnapshot::begin(&self.config, self.set.pin(domain))
+        let d = self.check_domain(domain)?;
+        PgSnapshot::begin(&self.config, &d, self.set.pin(domain))
     }
     fn write<T>(
         &mut self,
         domain: &str,
         f: impl FnOnce(&mut Self::Write<'_>) -> Result<T, Refusal>,
     ) -> Result<T, Refusal> {
-        self.check_domain(domain)?;
-        let (out, fresh) = self.tx(&self.set, true, f)?;
+        let d = self.check_domain(domain)?;
+        let (out, fresh) = self.tx(&d, &self.set, true, f)?;
         if let Some(fresh) = fresh {
             self.set = fresh;
         }
@@ -503,19 +596,20 @@ impl StoreBackend for PgStore {
         domain: &str,
         f: impl FnOnce(&mut Self::Write<'_>) -> Result<T, Refusal>,
     ) -> Result<T, Refusal> {
-        self.check_domain(domain)?;
-        self.tx(&self.set, true, f).map(|(out, _)| out)
+        let d = self.check_domain(domain)?;
+        self.tx(&d, &self.set, true, f).map(|(out, _)| out)
     }
     fn trial<T>(
         &mut self,
         domain: &str,
         f: impl FnOnce(&mut Self::Write<'_>) -> Result<T, Refusal>,
     ) -> Result<T, Refusal> {
-        self.check_domain(domain)?;
-        self.tx(&self.set, false, f).map(|(out, _)| out)
+        let d = self.check_domain(domain)?;
+        self.tx(&d, &self.set, false, f).map(|(out, _)| out)
     }
     /// A copy of a PostgreSQL schema is `pg_dump`'s, outside the engine:
-    /// `unknown_domain` for another domain, else `store_failure` (R29).
+    /// `unknown_domain` for a domain not configured or not installed, else
+    /// `store_failure` (R29).
     fn backup_to(&self, domain: &str, _target: &Path) -> Result<(), Refusal> {
         self.check_domain(domain)?;
         Err(failure())
@@ -538,11 +632,12 @@ impl StoreBackend for PgStore {
     }
 }
 
-/// A read snapshot: its own connection inside one `REPEATABLE READ READ
-/// ONLY` transaction whose first read is the latest install, rolled back
-/// when dropped (R23).
+/// A read snapshot of one domain: its own connection inside one
+/// `REPEATABLE READ READ ONLY` transaction whose first read is the latest
+/// install of the domain, rolled back when dropped (R23).
 pub struct PgSnapshot {
     conn: RefCell<PgConn>,
+    domain: String,
     pg_schema: String,
     schema_q: String,
     select_timeout_ms: u64,
@@ -551,6 +646,7 @@ pub struct PgSnapshot {
 impl std::fmt::Debug for PgSnapshot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PgSnapshot")
+            .field("domain", &self.domain)
             .field("pg_schema", &self.pg_schema)
             .finish_non_exhaustive()
     }
@@ -566,14 +662,19 @@ impl Drop for PgSnapshot {
 }
 
 impl PgSnapshot {
-    fn begin(config: &PgStoreConfig, pin: Option<&SchemaPin>) -> Result<Self, Refusal> {
+    fn begin(
+        config: &PgStoreConfig,
+        domain: &PgDomain,
+        pin: Option<&SchemaPin>,
+    ) -> Result<Self, Refusal> {
         let mut conn = PgConn::connect(&config.wire).map_err(pg)?;
-        let schema_q = quoted(&config.pg_schema);
+        let schema_q = quoted(&domain.pg_schema);
         conn.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .map_err(pg)?;
         let snapshot = Self {
             conn: RefCell::new(conn),
-            pg_schema: config.pg_schema.clone(),
+            domain: domain.name.clone(),
+            pg_schema: domain.pg_schema.clone(),
             schema_q,
             select_timeout_ms: config.select_timeout_ms,
         };
@@ -590,6 +691,7 @@ impl PgSnapshot {
     fn rd(&self) -> Reader<'_> {
         Reader {
             conn: &self.conn,
+            domain: &self.domain,
             pg_schema: &self.pg_schema,
             s: &self.schema_q,
             select_timeout_ms: self.select_timeout_ms,
@@ -597,10 +699,12 @@ impl PgSnapshot {
     }
 }
 
-/// One write transaction on the domain `corpus` over the writer's
+/// One write transaction on one configured domain over the writer's
 /// connection (R27); its reads see its own appends.
 pub struct PgWrite<'a> {
     conn: &'a RefCell<PgConn>,
+    config: &'a PgStoreConfig,
+    domain: &'a str,
     pg_schema: &'a str,
     schema_q: String,
     set: &'a SchemaSet,
@@ -613,6 +717,7 @@ pub struct PgWrite<'a> {
 impl std::fmt::Debug for PgWrite<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PgWrite")
+            .field("domain", &self.domain)
             .field("pg_schema", &self.pg_schema)
             .field("pin", self.pin)
             .field("step", &self.step)
@@ -623,6 +728,7 @@ impl std::fmt::Debug for PgWrite<'_> {
 /// The reads of one connection (a snapshot's or a write's).
 struct Reader<'a> {
     conn: &'a RefCell<PgConn>,
+    domain: &'a str,
     pg_schema: &'a str,
     s: &'a str,
     select_timeout_ms: u64,
@@ -631,8 +737,8 @@ struct Reader<'a> {
 /// The columns of a history row, with its install's sha256; `{s}` is the schema.
 const ROW_SQL: &str = "SELECT h.sequence,h.type,h.key,h.revision,h.source_revision,h.observed_at,h.fresh_until,h.change,h.supersedes,h.coverage,h.fields::text,h.lineage,h.ingested_at,h.schema_version,s.sha256 FROM {s}.history h JOIN {s}.schema_installs s ON s.version=h.schema_version";
 
-/// The history row in the 15 columns of `ROW_SQL` from `base` on.
-fn history_row(r: &PgRow, base: usize) -> Result<HistoryRow, Refusal> {
+/// The history row of `domain` in the 15 columns of `ROW_SQL` from `base` on.
+fn history_row(r: &PgRow, base: usize, domain: &str) -> Result<HistoryRow, Refusal> {
     Ok(HistoryRow {
         sequence: int(r, base)?,
         object_type: txt(r, base + 1)?,
@@ -648,7 +754,7 @@ fn history_row(r: &PgRow, base: usize) -> Result<HistoryRow, Refusal> {
         lineage: decode!(&txt(r, base + 11)?)?,
         ingested_at: to_u64(int(r, base + 12)?)?,
         schema: SchemaPin {
-            domain: DOMAIN.to_string(),
+            domain: domain.to_string(),
             version: to_u64(int(r, base + 13)?)?,
             sha256: txt(r, base + 14)?,
         },
@@ -656,8 +762,15 @@ fn history_row(r: &PgRow, base: usize) -> Result<HistoryRow, Refusal> {
 }
 
 /// The head in the columns `fields::text`, `revision`, `sequence`, `scope`
-/// and `retracted` from `base` on, decoded as SQLite's.
-fn head_of(r: &PgRow, base: usize, object_type: &str, key: &str) -> Result<Head, Refusal> {
+/// and `retracted` from `base` on, decoded as SQLite's; its scope must be
+/// of `domain`.
+fn head_of(
+    r: &PgRow,
+    base: usize,
+    domain: &str,
+    object_type: &str,
+    key: &str,
+) -> Result<Head, Refusal> {
     let retracted = boolean(r, base + 4)?;
     let fields: BTreeMap<String, Knowledge> = decode!(&txt(r, base)?)?;
     if fields.keys().any(String::is_empty) || (retracted && !fields.is_empty()) {
@@ -669,7 +782,7 @@ fn head_of(r: &PgRow, base: usize, object_type: &str, key: &str) -> Result<Head,
         fields,
         revision: txt(r, base + 1)?,
         sequence: int(r, base + 2)?,
-        scope: decode_scope(&txt(r, base + 3)?, DOMAIN)?,
+        scope: decode_scope(&txt(r, base + 3)?, domain)?,
         retracted,
     })
 }
@@ -681,9 +794,9 @@ fn row_of(head: &Head, row: &HistoryRow) -> bool {
 
 /// One row of `heads_by_keys` (the ordinality, the head, the history row)
 /// decoded as `head` then `head_row` would answer.
-fn head_with_row(r: &PgRow, object_type: &str, key: &str) -> HeadWithRow {
-    let head = head_of(r, 1, object_type, key)?;
-    let row = history_row(r, 6)?;
+fn head_with_row(r: &PgRow, domain: &str, object_type: &str, key: &str) -> HeadWithRow {
+    let head = head_of(r, 1, domain, object_type, key)?;
+    let row = history_row(r, 6, domain)?;
     if !row_of(&head, &row) {
         return Err(failure());
     }
@@ -701,7 +814,7 @@ impl Reader<'_> {
         let rows = self.q(&sql, params)?;
         let mut out = Vec::with_capacity(rows.rows.len());
         for r in &rows.rows {
-            out.push(history_row(r, 0)?);
+            out.push(history_row(r, 0, self.domain)?);
         }
         Ok(out)
     }
@@ -717,7 +830,7 @@ impl Reader<'_> {
         let Some(r) = rows.rows.first() else {
             return Ok(None);
         };
-        head_of(r, 0, object_type, key).map(Some)
+        head_of(r, 0, self.domain, object_type, key).map(Some)
     }
 
     /// The heads of `keys` with their history rows in one extended query
@@ -761,7 +874,7 @@ impl Reader<'_> {
             // A second row for one pair cannot be (`heads` and `history` keys).
             *slot = Some(match slot {
                 Some(_) => Err(failure()),
-                None => head_with_row(r, object_type, key),
+                None => head_with_row(r, self.domain, object_type, key),
             });
         }
         Ok(slots
@@ -805,7 +918,7 @@ impl Reader<'_> {
         };
         Ok(Some(HeadAccess {
             key: key.to_string(),
-            scope: decode_scope(&txt(r, 0)?, DOMAIN)?,
+            scope: decode_scope(&txt(r, 0)?, self.domain)?,
             retracted: boolean(r, 1)?,
         }))
     }
@@ -836,7 +949,7 @@ impl Reader<'_> {
             .map(|r| {
                 Ok(HeadAccess {
                     key: txt(r, 0)?,
-                    scope: decode_scope(&txt(r, 1)?, DOMAIN)?,
+                    scope: decode_scope(&txt(r, 1)?, self.domain)?,
                     retracted: boolean(r, 2)?,
                 })
             })
@@ -886,12 +999,12 @@ impl Reader<'_> {
             .map(|r| {
                 Ok(ObjectViewRow {
                     key: txt(r, 0)?,
-                    scope: decode_scope(&txt(r, 1)?, DOMAIN)?,
+                    scope: decode_scope(&txt(r, 1)?, self.domain)?,
                     fields: decode!(&txt(r, 2)?)?,
                     coverage: decode_word!(txt(r, 3)?)?,
                     fresh_until: to_u64(int(r, 4)?)?,
                     schema: SchemaPin {
-                        domain: DOMAIN.to_string(),
+                        domain: self.domain.to_string(),
                         version: to_u64(int(r, 5)?)?,
                         sha256: txt(r, 6)?,
                     },
@@ -1432,20 +1545,22 @@ fn changes(
 impl<'a> PgWrite<'a> {
     fn new(
         conn: &'a RefCell<PgConn>,
-        pg_schema: &'a str,
+        config: &'a PgStoreConfig,
+        domain: &'a PgDomain,
         set: &'a SchemaSet,
-        select_timeout_ms: u64,
     ) -> Result<Self, Refusal> {
-        let schema = set.schema(DOMAIN).ok_or_else(failure)?;
-        let pin = set.pin(DOMAIN).ok_or_else(failure)?;
+        let schema = set.schema(&domain.name).ok_or_else(failure)?;
+        let pin = set.pin(&domain.name).ok_or_else(failure)?;
         Ok(Self {
             conn,
-            pg_schema,
-            schema_q: quoted(pg_schema),
+            config,
+            domain: &domain.name,
+            pg_schema: &domain.pg_schema,
+            schema_q: quoted(&domain.pg_schema),
             set,
             schema,
             pin,
-            select_timeout_ms,
+            select_timeout_ms: config.select_timeout_ms,
             step: false,
         })
     }
@@ -1453,6 +1568,7 @@ impl<'a> PgWrite<'a> {
     fn rd(&self) -> Reader<'_> {
         Reader {
             conn: self.conn,
+            domain: self.domain,
             pg_schema: self.pg_schema,
             s: &self.schema_q,
             select_timeout_ms: self.select_timeout_ms,
@@ -1806,7 +1922,7 @@ impl DomainWrite for PgWrite<'_> {
             &[
                 text(row.action_id.clone()),
                 PgParam::text(row.action_type.clone()),
-                PgParam::text(DOMAIN),
+                PgParam::text(self.domain),
                 PgParam::int8(to_i64(self.pin.version)?),
                 PgParam::text(json_text!(&row.actor)?),
                 PgParam::int8(to_i64(row.submitted_at)?),
@@ -1887,8 +2003,16 @@ impl DomainWrite for PgWrite<'_> {
         )
     }
 
-    /// One domain only: every domain is `unknown_domain` (R27).
-    fn snapshot_of(&self, _domain: &str) -> Result<PgSnapshot, Refusal> {
-        Err(refusal("unknown_domain"))
+    /// A read snapshot of another configured domain at this transaction's
+    /// pin of it, on its own connection (R34); this transaction's own
+    /// domain, or a domain its set has no pin for, is `unknown_domain`.
+    fn snapshot_of(&self, domain: &str) -> Result<PgSnapshot, Refusal> {
+        let Some(pin) = self.set.pin(domain).filter(|_| domain != self.domain) else {
+            return Err(refusal("unknown_domain"));
+        };
+        let Some(configured) = self.config.domain(domain) else {
+            return Err(refusal("unknown_domain"));
+        };
+        PgSnapshot::begin(self.config, configured, Some(pin))
     }
 }

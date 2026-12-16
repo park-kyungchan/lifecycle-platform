@@ -47,8 +47,11 @@ fn find<'a>(ddl: &'a [String], prefix: &str) -> &'a str {
 #[test]
 fn checks_names_and_is_deterministic_and_rerunnable() {
     let schema = desk();
-    let ddl = install_ddl(&schema, "ont_desk", "ont_reader").unwrap();
-    assert_eq!(ddl, install_ddl(&schema, "ont_desk", "ont_reader").unwrap());
+    let ddl = install_ddl(&schema, "ont_desk", Some("ont_reader")).unwrap();
+    assert_eq!(
+        ddl,
+        install_ddl(&schema, "ont_desk", Some("ont_reader")).unwrap()
+    );
     for s in &ddl {
         let rerunnable = s.contains("IF NOT EXISTS")
             || s.starts_with("CREATE OR REPLACE")
@@ -64,7 +67,7 @@ fn checks_names_and_is_deterministic_and_rerunnable() {
     }
     for (pg, reader) in [("Bad", "r"), ("s", "bad-role"), ("", "r"), ("s", "")] {
         assert_eq!(
-            install_ddl(&schema, pg, reader).unwrap_err().code,
+            install_ddl(&schema, pg, Some(reader)).unwrap_err().code,
             "store_failure"
         );
     }
@@ -79,7 +82,7 @@ fn checks_names_and_is_deterministic_and_rerunnable() {
 // spec: specs/ont/store-pg.md#R10
 #[test]
 fn creates_the_tables_and_the_time_functions() {
-    let ddl = install_ddl(&desk(), "ont_desk", "ont_reader").unwrap();
+    let ddl = install_ddl(&desk(), "ont_desk", Some("ont_reader")).unwrap();
     assert_eq!(ddl[0], "CREATE SCHEMA IF NOT EXISTS \"ont_desk\"");
     for table in [
         "schema_installs",
@@ -134,7 +137,7 @@ fn creates_the_tables_and_the_time_functions() {
 // spec: specs/ont/store-pg.md#R11
 #[test]
 fn indexes_and_statistics_per_type() {
-    let ddl = install_ddl(&desk(), "ont_desk", "ont_reader").unwrap();
+    let ddl = install_ddl(&desk(), "ont_desk", Some("ont_reader")).unwrap();
     assert!(ddl.contains(&"CREATE INDEX IF NOT EXISTS \"idx_ont_desk_task_status\" ON \"ont_desk\".heads ((((fields #>> '{status,value}') COLLATE \"C\"))) WHERE type = 'desk_task' AND NOT retracted".to_string()));
     assert!(ddl.contains(&"CREATE INDEX IF NOT EXISTS \"idx_ont_desk_task_due\" ON \"ont_desk\".heads ((CAST((fields #>> '{due,value}') AS bigint))) WHERE type = 'desk_task' AND NOT retracted".to_string()));
     assert!(
@@ -175,7 +178,7 @@ fn indexes_and_statistics_per_type() {
         );
     }
     // At most 8 columns and expressions.
-    let work = install_ddl(&repo_schema("work.schema.json"), "work", "ont_reader").unwrap();
+    let work = install_ddl(&repo_schema("work.schema.json"), "work", Some("ont_reader")).unwrap();
     for s in work.iter().filter(|s| s.starts_with("CREATE STATISTICS")) {
         assert!(s.matches("(fields").count() <= 6, "{s}");
     }
@@ -184,7 +187,7 @@ fn indexes_and_statistics_per_type() {
 // spec: specs/ont/store-pg.md#R12
 #[test]
 fn owner_rights_views() {
-    let ddl = install_ddl(&desk(), "ont_desk", "ont_reader").unwrap();
+    let ddl = install_ddl(&desk(), "ont_desk", Some("ont_reader")).unwrap();
     assert_eq!(
         find(&ddl, "CREATE VIEW \"ont_desk\".\"object_desk_task\""),
         "CREATE VIEW \"ont_desk\".\"object_desk_task\" WITH (security_invoker = false) AS SELECT key AS _key, revision AS _revision, sequence AS _sequence, scope AS _scope, \
@@ -211,7 +214,7 @@ CAST(CAST((fields #>> '{urgent,value}') AS boolean) AS integer) AS \"urgent\" FR
 // spec: specs/ont/store-pg.md#R13
 #[test]
 fn drops_stale_views_indexes_and_statistics_first() {
-    let ddl = install_ddl(&desk(), "ont_desk", "ont_reader").unwrap();
+    let ddl = install_ddl(&desk(), "ont_desk", Some("ont_reader")).unwrap();
     let at = |p: &str| ddl.iter().position(|s| s.starts_with(p)).unwrap();
     let block = &ddl[at("DO $ont$")];
     assert!(at("DO $ont$") < at("CREATE INDEX IF NOT EXISTS \"idx_ont_"));
@@ -233,7 +236,7 @@ fn drops_stale_views_indexes_and_statistics_first() {
 // spec: specs/ont/store-pg.md#R14
 #[test]
 fn reader_role_reads_views_only() {
-    let ddl = install_ddl(&desk(), "ont_desk", "ont_reader").unwrap();
+    let ddl = install_ddl(&desk(), "ont_desk", Some("ont_reader")).unwrap();
     let tail: Vec<&String> = ddl
         .iter()
         .filter(|s| s.starts_with("REVOKE") || s.starts_with("GRANT"))
@@ -257,7 +260,7 @@ fn reader_role_reads_views_only() {
         ("work.schema.json", "work"),
     ] {
         let schema = repo_schema(file);
-        let ddl = install_ddl(&schema, pg, "ont_reader").unwrap();
+        let ddl = install_ddl(&schema, pg, Some("ont_reader")).unwrap();
         let grant = ddl.last().unwrap();
         assert!(grant.starts_with("GRANT SELECT ON"));
         for t in schema.object_types.keys() {
@@ -277,4 +280,69 @@ fn reader_role_reads_views_only() {
         }
         assert!(!grant.contains(".heads") && !grant.contains(".history"));
     }
+}
+
+// spec: specs/ont/store-pg.md#R14
+#[test]
+fn install_ddl_without_reader_grants_nothing() {
+    for (schema, pg) in [
+        (desk(), "ont_desk"),
+        (repo_schema("corpus.schema.json"), "corpus"),
+        (repo_schema("work.schema.json"), "work"),
+    ] {
+        let none = install_ddl(&schema, pg, None).unwrap();
+        assert!(!none.iter().any(|s| s.starts_with("GRANT")), "{none:?}");
+        assert!(!none.iter().any(|s| s.contains("ont_reader")), "{none:?}");
+        let s = format!("\"{pg}\"");
+        let tail: Vec<String> = none
+            .iter()
+            .filter(|t| t.starts_with("REVOKE"))
+            .cloned()
+            .collect();
+        let functions = format!("{s}.ont_day(bigint), {s}.ont_minutes(bigint, bigint)");
+        assert_eq!(
+            tail,
+            [
+                format!("REVOKE ALL ON ALL TABLES IN SCHEMA {s} FROM PUBLIC"),
+                format!(
+                    "REVOKE ALL ON TABLE {s}.schema_installs, {s}.history, {s}.heads, {s}.action_log, {s}.action_edits, {s}.fn_calls FROM PUBLIC"
+                ),
+                format!("REVOKE ALL ON ALL SEQUENCES IN SCHEMA {s} FROM PUBLIC"),
+                format!("REVOKE CREATE ON SCHEMA {s} FROM PUBLIC"),
+                format!("REVOKE ALL ON FUNCTION {functions} FROM PUBLIC"),
+            ]
+        );
+        assert_eq!(none.last(), tail.last());
+
+        // With a reader the statements are the same ones as before a
+        // reader became optional: the three revokes also name the reader,
+        // then the usage, execute and view grants follow.
+        let some = install_ddl(&schema, pg, Some("ont_reader")).unwrap();
+        let reader = "\"ont_reader\"";
+        let mut expected: Vec<String> = none
+            .iter()
+            .map(|t| {
+                let named = t.starts_with("REVOKE ALL ON TABLE ")
+                    || t.starts_with("REVOKE ALL ON ALL SEQUENCES ")
+                    || t.starts_with("REVOKE CREATE ON SCHEMA ");
+                if named {
+                    format!("{t}, {reader}")
+                } else {
+                    t.clone()
+                }
+            })
+            .collect();
+        expected.push(format!("GRANT USAGE ON SCHEMA {s} TO {reader}"));
+        expected.push(format!("GRANT EXECUTE ON FUNCTION {functions} TO {reader}"));
+        let grant = some.last().unwrap();
+        assert!(grant.starts_with("GRANT SELECT ON ") && grant.ends_with(&format!(" TO {reader}")));
+        expected.push(grant.clone());
+        assert_eq!(some, expected);
+    }
+    assert_eq!(
+        install_ddl(&desk(), "ont_desk", Some("bad-role"))
+            .unwrap_err()
+            .code,
+        "store_failure"
+    );
 }
