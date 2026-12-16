@@ -8077,7 +8077,9 @@ fn r45_a_second_look_after_one_on_the_pc_starts_a_fresh_session() {
 /// lines that fails (null, run.md R60), and the patch the last launch left. A launch does the next
 /// line of `pcfake/steps`: `change` and `nothing` work in a copy of the worktree and leave the binary
 /// diff against `HEAD` as the patch, answering `pcfake/answer.<k>` or an invented report; `accept` and
-/// `repair` answer a verdict on the worktree's head; any other line loses the connection.
+/// `repair` answer a verdict on the worktree's head; `acceptclash` and `repairmain` first move `main`
+/// on the origin by one commit that sets `src/widgets.rs` (a conflict with the branch) or
+/// `src/other.rs` (none); any other line loses the connection.
 const PC_ANSWERS: &str = r#"#!/bin/bash
 st=@T@/pcfake
 n=$(( $(cat "$st/count" 2>/dev/null || echo 0) + 1 )); echo $n > "$st/count"
@@ -8100,6 +8102,15 @@ act=$(sed -n "${k}p" "$st/steps")
 sid=$(printf '%s\n' "$text" | grep -oE -- "--session-id'? '?[0-9a-f-]{36}" | grep -oE '[0-9a-f-]{36}$' | head -n 1)
 wt=$(cat "$st/wt")
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+mainmove() {
+  o=@T@/origin.git; base=$(git --git-dir="$o" rev-parse refs/heads/main); idx=$(mktemp -u)
+  GIT_INDEX_FILE=$idx git --git-dir="$o" read-tree "$base"
+  blob=$(printf '%s\n' "$2" | git --git-dir="$o" hash-object -w --stdin)
+  GIT_INDEX_FILE=$idx git --git-dir="$o" update-index --add --cacheinfo "100644,$blob,$1"
+  tree=$(GIT_INDEX_FILE=$idx git --git-dir="$o" write-tree); rm -f "$idx"
+  c=$(git --git-dir="$o" -c user.name=Invented -c user.email=invented@example.invalid commit-tree "$tree" -p "$base" -m "main moved $k")
+  git --git-dir="$o" update-ref refs/heads/main "$c"
+}
 answer() {
   printf '{"type":"system","subtype":"init","session_id":"%s","mcp_servers":[]}\n' "$sid"
   python3 -I -c 'import json,sys; print(json.dumps({"type":"result","subtype":"success","is_error":False,"num_turns":1,"result":sys.argv[1],"session_id":sys.argv[2],"usage":{"input_tokens":1,"output_tokens":1},"permission_denials":[]}))' "$1" "$sid"
@@ -8113,6 +8124,8 @@ case $act in
     mv "$st/patch.new" "$st/patch"; rm -rf "$d" "$idx"
     answer "$(cat "$st/answer.$k" 2>/dev/null || printf 'Plan: the widget list, as it ended.\nDepartures: none')" ;;
   accept | repair) answer "$(printf 'Verdict: %s\n%s\nAn invented report.' "$act" "$(git -C "$wt" rev-parse HEAD)")" ;;
+  acceptclash) mainmove src/widgets.rs "main's widget $k"; answer "$(printf 'Verdict: accept\n%s\nAn invented report.' "$(git -C "$wt" rev-parse HEAD)")" ;;
+  repairmain) mainmove src/other.rs "other $k"; answer "$(printf 'Verdict: repair\n%s\nAn invented report.' "$(git -C "$wt" rev-parse HEAD)")" ;;
   *) echo 'connection to pc-1 lost' >&2; exit 255 ;;
 esac
 "#;
@@ -8485,6 +8498,95 @@ fn r59_an_author_that_does_not_ask_publishes_as_today_and_a_resume_never_asks() 
     assert!(!resumed["resumes"].is_null(), "{resumed}");
     assert!(resumed.get("host").is_none(), "{resumed}");
     assert!(f.creates.is_empty());
+}
+
+/// The line after the page of an author round kept here by a conflict with the base (R59 (1)).
+const CONFLICT_LINE: &str = "The branch conflicts with main: merge origin/main into the branch, resolve every conflict inside the write set, commit, and push nothing else.";
+
+// spec: specs/ap/unit-run.md#R59
+// spec: specs/ap/unit-run.md#R13
+#[test]
+fn r59_an_author_round_on_a_head_that_conflicts_with_main_runs_here_and_a_clean_one_asks() {
+    // The implementer ran on the PC; `main` then moved over its file, and the update stops
+    // `merge_conflict`. The Lead amends the page: the author's one turn (R13) starts fresh, and since
+    // the head conflicts with the base it runs here without `host`, with the line that says why, and
+    // merges `main` itself; the unit then goes on to its merge.
+    let mut f = F::new();
+    pc_answers(&mut f, &["change", "acceptclash", "accept"]);
+    let a = f.stopped("merge_conflict");
+    assert!(
+        a["stop_detail"]
+            .as_str()
+            .unwrap()
+            .contains("src/widgets.rs"),
+        "{a}"
+    );
+    let resolve = "git -c user.name=Invented -c user.email=invented@example.invalid merge -q origin/main >/dev/null 2>&1; echo resolved > src/widgets.rs\n";
+    std::fs::write(f.t.join("bin/edit.sh"), resolve).unwrap();
+    f.steps(&["edit"]);
+    let amended = f.backdated_amendment();
+    f.set_unit(json!({"amended_at": amended, "state": "ready"}));
+    let (a, _) = f.ok();
+    assert_eq!(a["state"], "merged", "{a}");
+    let authors = author_records(&f);
+    let roles: Vec<&str> = authors.iter().map(|(_, r, _)| r.as_str()).collect();
+    assert_eq!(roles, ["implementer", "implementer"]);
+    assert_eq!(authors[0].2["host"], "pc", "{}", authors[0].2);
+    let (n, _, turn) = &authors[1];
+    assert!(turn.get("host").is_none(), "{turn}");
+    assert!(turn["resumes"].is_null(), "{turn}");
+    let read = |name: &str| std::fs::read_to_string(f.home().join(format!("{n}.{name}"))).unwrap();
+    assert_eq!(read("credential"), "host\n");
+    let prompt = read("implementer.prompt.md");
+    assert!(prompt.contains(CONFLICT_LINE), "{prompt}");
+    assert!(!prompt.contains("Do not commit"), "{prompt}");
+    // The `merge-tree` read the clone, and the head the turn pushed holds `main`.
+    assert!(f.calls.iter().any(|c| c.0 == "git"
+        && c.1.iter().any(|w| w == "merge-tree")
+        && c.1.iter().any(|w| w == "--write-tree")));
+    let log = f.origin(&["log", "--format=%s", &format!("refs/heads/unit/{KEY}")]);
+    assert!(log.lines().any(|l| l == "main moved 2"), "{log}");
+    // `main` moved beside the branch's file without a conflict: the author's turn after another stop
+    // still asks for the PC and runs there, its prompt without the line.
+    let mut f = F::new();
+    f.set_unit(json!({"acceptance": [{"check": "grep -q amended src/widgets.rs", "kind": "fails_on_base"}]}));
+    pc_answers(&mut f, &["change", "change", "accept"]);
+    f.stopped("acceptance_failed");
+    let other = f.t.join("other");
+    git(
+        &f.t,
+        &[
+            "clone",
+            "-q",
+            f.p("origin.git").as_str(),
+            other.to_str().unwrap(),
+        ],
+    );
+    std::fs::write(other.join("other.md"), "other\n").unwrap();
+    git(&other, &["add", "-A"]);
+    git(&other, &["commit", "-qm", "main moved beside"]);
+    git(&other, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+    let amended = f.backdated_amendment();
+    f.set_unit(
+        json!({"acceptance": [{"check": "test -f src/widgets.rs", "kind": "fails_on_base"}],
+        "amended_at": amended, "state": "ready"}),
+    );
+    let (a, _) = f.ok();
+    assert_eq!(a["state"], "merged", "{a}");
+    let authors = author_records(&f);
+    let roles: Vec<&str> = authors.iter().map(|(_, r, _)| r.as_str()).collect();
+    assert_eq!(roles, ["implementer", "implementer"]);
+    let (n, _, turn) = &authors[1];
+    assert_eq!(turn["host"], "pc", "{turn}");
+    let prompt =
+        std::fs::read_to_string(f.home().join(format!("{n}.implementer.prompt.md"))).unwrap();
+    assert!(!prompt.contains(CONFLICT_LINE), "{prompt}");
+    assert!(prompt.contains("Do not commit"), "{prompt}");
+    assert!(
+        f.calls
+            .iter()
+            .any(|c| c.1.iter().any(|w| w == "merge-tree"))
+    );
 }
 
 impl F {

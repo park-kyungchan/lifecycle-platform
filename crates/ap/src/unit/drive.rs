@@ -40,6 +40,9 @@ const CONTINUE: &str = include_str!("frames/continue.md");
 /// The frame after the others of an author stage that asks for the PC: files only, no commit, no
 /// push, no pull request; its final message is the description (R59).
 const PATCH: &str = include_str!("frames/patch.md");
+/// The line after the page of a fresh author round that runs here because the pull request's head
+/// conflicts with the base (R59 (1)).
+const CONFLICT: &str = "The branch conflicts with main: merge origin/main into the branch, resolve every conflict inside the write set, commit, and push nothing else.";
 /// The line before the frame of an author stage that starts fresh instead of resuming a record of an
 /// author that asked for the PC, whose session is not resumed (R59).
 const PATCH_FRESH: &str = "This is a new session, not a resumption: the earlier author's work came back as a patch, and its session is not resumed; this line overrides every statement of the frame below that this is your own earlier, resumed session. The worktree holds that work as the run committed it: read git status and git log origin/main..HEAD in the worktree to see it.";
@@ -1402,6 +1405,8 @@ struct Run {
     /// The generated and shared documentation files the policy declares for the repository (R26, R37).
     resolvable: crate::policy::Resolvable,
     base: String,
+    /// The pull request's head this pass read, none without a pull request (R9, R59 (1)).
+    pr_head: Option<String>,
     applied: bool,
     /// True when this call resumed a unit stopped with `check_not_started`.
     resumed_not_started: bool,
@@ -1877,6 +1882,7 @@ fn prepare(s: &mut impl System, store: Option<&str>, key: &str) -> Result<(Run, 
         u,
         rev: String::new(),
         base: String::new(),
+        pr_head: None,
         applied: false,
         resumed_not_started: false,
         done: Done::default(),
@@ -2936,8 +2942,16 @@ impl Run {
         let mut asks = from.is_none()
             && self.nothing_to_commit(s)?
             && super::pc::author(s, &self.stage(&tier, role, role, ("", "")), files);
+        // A head that does not merge cleanly with the base keeps the round here, with R38's limits
+        // and the Git directory, so that its author can take `main` in and resolve (R59 (1)).
+        let conflict = asks && self.conflicts(s);
+        asks &= !conflict;
+        let page = match conflict {
+            true => format!("{page}\n{CONFLICT}\n"),
+            false => page.to_owned(),
+        };
         let mut base = match (frame.is_empty(), new_session) {
-            (true, _) => page.to_owned(),
+            (true, _) => page,
             (false, None) => format!("{page}\n{frame}"),
             (false, Some(line)) => format!("{page}\n{line}\n\n{frame}"),
         };
@@ -3032,6 +3046,20 @@ impl Run {
             }
             return Ok((rec, out));
         }
+    }
+    /// Whether the pull request's head conflicts with the base (R59 (1)): `git merge-tree
+    /// --write-tree <base> <head>` in the clone, which changes no worktree and no ref. No pull request
+    /// and a head that contains the base do not conflict; any end of `merge-tree` but a clean one
+    /// (exit 1, another exit, a failed call) is read as a conflict, so the round runs here.
+    fn conflicts(&self, s: &mut impl System) -> bool {
+        let Some(head) = self.pr_head.clone() else {
+            return false;
+        };
+        if self.contains_base(s, &head) {
+            return false;
+        }
+        let words = ["merge-tree", "--write-tree", &self.base, &head];
+        !self.git_ok(s, &self.clone, &words)
     }
     /// Whether the worktree has nothing to commit, as `ap run` reads it for an author with `host`
     /// (`specs/ap/run.md` R84).
@@ -4541,6 +4569,7 @@ impl Run {
             }
             self.take_base(s)?;
             let pr = self.read(s)?;
+            self.pr_head = pr.as_ref().map(|(_, head)| head.clone());
             if Path::new(&self.wt).symlink_metadata().is_err() {
                 self.make_worktree(s)?;
                 continue;
