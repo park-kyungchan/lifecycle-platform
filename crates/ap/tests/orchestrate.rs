@@ -5937,7 +5937,7 @@ fn r23_the_approve_form_runs_one_turn_then_approves_the_head_and_ends_the_lease(
     assert_eq!(acts[1].1["unit"]["native_key"], "u-g");
     assert_eq!(acts[1].1["head"], "abc123");
     assert_eq!(acts[1].1["reason"], "The head meets its contract.");
-    // The lease ends at the next second, by the same request.
+    // The lease ends by the same request.
     assert_eq!(acts[2].1["by"]["native_key"], "req-lead-start");
     assert_eq!(acts[2].1["session"], turn.session.as_str());
     let release = acts[2].1["lease_until"].as_str().unwrap();
@@ -6008,6 +6008,103 @@ fn r23_a_reject_takes_the_repair_route_and_never_rejects_the_unit() {
             .all(|c| c.input["action_type"] != "reject_unit"
                 && !c.input.to_string().contains("lead_rejected"))
     );
+}
+
+/// Seconds since the epoch of a stamp `YYYY-MM-DDTHH:MM:SSZ`.
+fn stamp_secs(text: &str) -> u64 {
+    let num = |r: std::ops::Range<usize>| text[r].parse::<i64>().unwrap();
+    let (y, m, d) = (num(0..4), num(5..7), num(8..10));
+    let (y, m) = if m <= 2 { (y - 1, m + 9) } else { (y, m - 3) };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * m + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    u64::try_from(days * 86_400 + num(11..13) * 3_600 + num(14..16) * 60 + num(17..19)).unwrap()
+}
+
+fn wall_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+// spec: specs/ap/orchestrate.md#R23
+#[test]
+fn r23_the_lease_ends_ahead_of_the_clock_at_the_release_not_the_ticks_start() {
+    // The store compares `lease_until` with its own clock when it applies the release: a stamp
+    // made from the tick's start is behind once the tick's store calls have taken a second.
+    let (_dir, orch, mut fake, turn) = approve_started("lead-release-clock");
+    let t0 = 1_796_000_000;
+    turn_ended(&turn, "approve", "The head meets its contract.");
+    fake.wave_rows.insert("w-1".to_owned(), Vec::new());
+    for _ in 0..3 {
+        fake.push_ok(applied_answer("applied"));
+    }
+    let before = wall_secs();
+    let tick = orch.tick_with(&mut fake, t(t0 + 800)).unwrap();
+    let after = wall_secs();
+    assert_eq!(rows_of(&tick), [lead_row("fired", LEAD_START, "approved")]);
+    let acts = applied_actions(&fake);
+    assert_eq!(acts[2].0, "take_wave");
+    let release = stamp_secs(acts[2].1["lease_until"].as_str().unwrap());
+    let ahead = ap::orchestrate::LEAD_RELEASE_SECONDS;
+    assert!(
+        release >= before + ahead && release <= after + ahead,
+        "{release} {before} {after}"
+    );
+    assert!(release > t0 + 801);
+}
+
+// spec: specs/ap/orchestrate.md#R23
+#[test]
+fn r23_a_turn_whose_record_says_running_is_followed_until_it_ends() {
+    // `ap run` writes its record `running` before the launch and keeps it to the end.
+    let (dir, orch, mut fake, turn) = approve_started("lead-turn-running");
+    let t0 = 1_796_000_000;
+    fs::write(format!("{}.run.json", turn.out), br#"{"state":"running"}"#).unwrap();
+    fake.units
+        .insert(turn.service.clone(), unit_show("active", "success", 0));
+    // Within the grace and long past it, while the unit runs: nothing acted on, nothing ended.
+    for at in [t0 + 800, t0 + 2_000] {
+        let tick = orch.tick_with(&mut fake, t(at)).unwrap();
+        assert!(tick.executions.is_empty(), "{at}");
+        assert!(applied_actions(&fake).is_empty(), "{at}");
+        assert!(state_of(dir.path()).lead_turns.contains_key("w-1"));
+    }
+    // The turn ends with its answer: the verdict is applied and the lease ends.
+    fake.units.remove(&turn.service);
+    turn_ended(&turn, "approve", "The head meets its contract.");
+    fake.wave_rows.insert("w-1".to_owned(), Vec::new());
+    for _ in 0..3 {
+        fake.push_ok(applied_answer("applied"));
+    }
+    let tick = orch.tick_with(&mut fake, t(t0 + 2_100)).unwrap();
+    assert_eq!(rows_of(&tick), [lead_row("fired", LEAD_START, "approved")]);
+    let names: Vec<String> = applied_actions(&fake).into_iter().map(|(a, _)| a).collect();
+    assert_eq!(names, ["record_decision", "approve_unit", "take_wave"]);
+    assert!(state_of(dir.path()).lead_turns.is_empty());
+}
+
+// spec: specs/ap/orchestrate.md#R23
+#[test]
+fn r23_a_record_left_running_after_its_unit_ended_fails_the_turn() {
+    let (_dir, orch, mut fake, turn) = approve_started("lead-turn-abandoned");
+    let t0 = 1_796_000_000;
+    fs::write(format!("{}.run.json", turn.out), br#"{"state":"running"}"#).unwrap();
+    // The unit is gone (not-found), but the start grace still holds.
+    let tick = orch.tick_with(&mut fake, t(t0 + 800)).unwrap();
+    assert!(tick.executions.is_empty());
+    assert!(applied_actions(&fake).is_empty());
+    fake.push_ok(applied_answer("applied")); // take_wave (release)
+    let tick = orch.tick_with(&mut fake, t(t0 + 1_000)).unwrap();
+    assert_eq!(
+        rows_of(&tick)[0],
+        lead_row("effect_failed", LEAD_START, "turn_running")
+    );
+    let names: Vec<String> = applied_actions(&fake).into_iter().map(|(a, _)| a).collect();
+    assert_eq!(names, ["take_wave"]);
 }
 
 // spec: specs/ap/orchestrate.md#R23

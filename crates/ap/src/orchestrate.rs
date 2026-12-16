@@ -5077,15 +5077,17 @@ fn lead_turn_answer(
     turn: &LeadTurn,
     epoch: u64,
 ) -> Option<Result<(String, String), String>> {
-    let running = systemd_show(sys, &turn.service).is_ok_and(|s| {
+    let show = systemd_show(sys, &turn.service);
+    let running = show.as_ref().is_ok_and(|s| {
         matches!(
             s.active.as_str(),
             "active" | "activating" | "deactivating" | "reloading" | "refreshing"
         )
     });
+    let in_grace = epoch < turn.started.saturating_add(DELIVER_START_GRACE_SECONDS);
     let record = sys.read(&format!("{}.run.json", turn.out));
     let Ok(record) = record else {
-        if running || epoch < turn.started.saturating_add(DELIVER_START_GRACE_SECONDS) {
+        if running || in_grace {
             return None;
         }
         return Some(Err("turn_unrecorded".to_owned()));
@@ -5098,6 +5100,12 @@ fn lead_turn_answer(
         };
     };
     let state = record["state"].as_str().unwrap_or("unreadable");
+    // `ap run` keeps the record `running` from before the launch to its end (`specs/ap/run.md`
+    // R11): the turn is followed while its unit runs, while `systemctl` cannot say, or within the
+    // start grace; a record still `running` once the unit has ended is `turn_running`.
+    if state == "running" && (running || show.is_err() || in_grace) {
+        return None;
+    }
     if state != "ok" {
         return Some(Err(format!("turn_{state}")));
     }
@@ -5218,7 +5226,13 @@ fn lead_turn_act(
     Ok("repair_route".to_owned())
 }
 
-/// Ends the wave lease the approve form took, at the next second (`take_wave` needs a lease ahead).
+/// How far ahead of the clock the release's `lease_until` is set: `take_wave` admits only a lease
+/// ahead of the store's own clock, a whole-second stamp read when the store applies it.
+pub const LEAD_RELEASE_SECONDS: u64 = 5;
+
+/// Ends the wave lease the approve form took (`specs/ap/orchestrate.md` R23): `lease_until` a few
+/// seconds past the clock read now, at the call, not the tick's start, which the store calls of the
+/// tick may have left behind (`take_wave` needs a lease ahead of the store's clock).
 fn lead_lease_end(
     sys: &mut impl System,
     store_dir: &Path,
@@ -5226,6 +5240,7 @@ fn lead_lease_end(
     turn: &LeadTurn,
     now: SystemTime,
 ) -> Result<String, String> {
+    let clock = SystemTime::now().max(now);
     lead_apply(
         sys,
         store_dir,
@@ -5236,7 +5251,7 @@ fn lead_lease_end(
             "wave": crate::host::id("wave", &turn.wave),
             "intent": crate::host::id("intent", &turn.intent),
             "session": turn.session,
-            "lease_until": stamp(now + Duration::from_secs(1)),
+            "lease_until": stamp(clock + Duration::from_secs(LEAD_RELEASE_SECONDS)),
             "by": crate::host::id("request", rule.request.as_deref().unwrap_or_default()),
         }),
     )
