@@ -5696,7 +5696,8 @@ fn lead_setup(tag: &str, extra: &Value, rows: Value) -> (TempDir, Orchestrator, 
         serde_json::to_vec(&json!({
             "models": {"allowed": ["claude-opus-4-1", "sonnet"], "never": []},
             "scheduling": {"lead_preference": [["agy", "sonnet"], ["claude", "claude-opus-4-1"]]},
-            "accounts": {"claude": ["/fake/acct/a", "/fake/acct/b"]}
+            "accounts": {"claude": ["/fake/acct/a", "/fake/acct/b"]},
+            "units": {"directory": dir.path().join("units").to_string_lossy()}
         }))
         .unwrap(),
     )
@@ -5792,11 +5793,34 @@ fn r23_a_lead_start_rule_names_the_request_it_takes_a_wave_by() {
     );
 }
 
-/// The approve form started for unit `u-g` of wave `w-1`, head `abc123`, packet `sha-1`: the
-/// holdback held, the turn launched at `t0 + 600`. Gives the turn in flight.
+/// The head of unit `u-g` in the approve form's tests.
+const HEAD_G: &str = "0123456789abcdef0123456789abcdef01234567";
+
+/// The text of `u-g`'s approval packet in the approve form's tests.
+const PACKET_G: &str = "# Approval packet\n\n## Summary\n\n## Checks and Owed Skips\n\n## Verifier Report\n\n## Diff\n";
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    format!("{:x}", sha2::Sha256::digest(bytes))
+}
+
+/// Writes `text` as the approval packet of `u-g` at `HEAD_G` under the policy's units directory
+/// of `dir`; its path.
+fn write_packet(dir: &Path, text: &str) -> PathBuf {
+    let unit_dir = dir.join("units").join("u-g");
+    fs::create_dir_all(&unit_dir).unwrap();
+    let path = unit_dir.join(format!("{HEAD_G}.approval.md"));
+    fs::write(&path, text).unwrap();
+    path
+}
+
+/// The approve form started for unit `u-g` of wave `w-1`, head `HEAD_G`, packet `PACKET_G` (its
+/// digest the row's): the holdback held, the turn launched at `t0 + 600`. Gives the turn in flight.
 fn approve_started(tag: &str) -> (TempDir, Orchestrator, FakeOnt, ap::orchestrate::LeadTurn) {
-    let rows = json!([{"kind": "approve", "subject": "u-g", "detail": "sha-1"}]);
+    let digest = sha256_hex(PACKET_G.as_bytes());
+    let rows = json!([{"kind": "approve", "subject": "u-g", "detail": digest}]);
     let (dir, orch, mut fake) = lead_setup(tag, &json!({}), rows);
+    let packet = write_packet(dir.path(), PACKET_G);
     let t0 = 1_796_000_000;
     // The holdback: the first sight starts nothing, nor the tick before ten minutes.
     for at in [t0, t0 + 599] {
@@ -5826,7 +5850,7 @@ fn approve_started(tag: &str) -> (TempDir, Orchestrator, FakeOnt, ap::orchestrat
     fake.push_ok(get_answer(
         "unit",
         "u-g",
-        &json!({"head": "abc123", "state": "accepted", "objective": "Ship the gate.", "notes": "first"}),
+        &json!({"head": HEAD_G, "state": "accepted", "objective": "Ship the gate.", "notes": "first"}),
     ));
     fake.push_ok(applied_answer("applied"));
     let tick = orch.tick_with(&mut fake, t(t0 + 600)).unwrap();
@@ -5837,7 +5861,7 @@ fn approve_started(tag: &str) -> (TempDir, Orchestrator, FakeOnt, ap::orchestrat
     let turn = state_of(dir.path()).lead_turns["w-1"].clone();
     assert_eq!(
         (turn.unit.as_str(), turn.head.as_str(), turn.digest.as_str()),
-        ("u-g", "abc123", "sha-1")
+        ("u-g", HEAD_G, digest.as_str())
     );
     // The wave is taken by the rule's request, the lease an hour ahead.
     let acts = applied_actions(&fake);
@@ -5868,6 +5892,14 @@ fn approve_started(tag: &str) -> (TempDir, Orchestrator, FakeOnt, ap::orchestrat
         run.args[run.args.len() - 3..],
         ["--", "/usr/local/bin/ap", "run"]
     );
+    // The turn's environment as `ap work` passes a run's: `HOME` and `PATH` of the tick's own.
+    for name in ["HOME", "PATH"] {
+        let given = run
+            .args
+            .windows(2)
+            .any(|w| w[0] == "--setenv" && w[1].starts_with(&format!("{name}=")));
+        assert!(given, "{name}");
+    }
     let lead_dir = Path::new(&turn.out).parent().unwrap().to_path_buf();
     assert!(lead_dir.starts_with(dir.path()));
     let input = format!(
@@ -5884,6 +5916,11 @@ fn approve_started(tag: &str) -> (TempDir, Orchestrator, FakeOnt, ap::orchestrat
     assert_eq!(request["next_accounts"], json!(["/fake/acct/b"]));
     assert_eq!(request["permission_mode"], "dontAsk");
     assert_eq!(request["out"], turn.out.as_str());
+    // The turn works in the packet's directory, so it can read the packet; it is a reviewer's.
+    assert_eq!(
+        request["cwd"],
+        packet.parent().unwrap().to_string_lossy().as_ref()
+    );
     let schema: Value =
         serde_json::from_slice(&fs::read(request["answer_schema"].as_str().unwrap()).unwrap())
             .unwrap();
@@ -5893,7 +5930,18 @@ fn approve_started(tag: &str) -> (TempDir, Orchestrator, FakeOnt, ap::orchestrat
     );
     assert_eq!(schema["required"], json!(["verdict", "reason"]));
     let prompt = fs::read_to_string(request["prompt"].as_str().unwrap()).unwrap();
-    for word in ["u-g", "abc123", "sha-1", "Ship the gate."] {
+    let packet_path = packet.to_string_lossy();
+    for word in [
+        "u-g",
+        HEAD_G,
+        digest.as_str(),
+        "Ship the gate.",
+        packet_path.as_ref(),
+        "Diff",
+        "Checks and Owed Skips",
+        "Verifier Report",
+        "names the section",
+    ] {
         assert!(prompt.contains(word), "{word}");
     }
 
@@ -5935,7 +5983,7 @@ fn r23_the_approve_form_runs_one_turn_then_approves_the_head_and_ends_the_lease(
     assert_eq!(acts[0].1["reason"], "The head meets its contract.");
     assert_eq!(acts[0].1["unit"]["native_key"], "u-g");
     assert_eq!(acts[1].1["unit"]["native_key"], "u-g");
-    assert_eq!(acts[1].1["head"], "abc123");
+    assert_eq!(acts[1].1["head"], HEAD_G);
     assert_eq!(acts[1].1["reason"], "The head meets its contract.");
     // The lease ends by the same request.
     assert_eq!(acts[2].1["by"]["native_key"], "req-lead-start");
@@ -5958,6 +6006,55 @@ fn r23_the_approve_form_runs_one_turn_then_approves_the_head_and_ends_the_lease(
 
 // spec: specs/ap/orchestrate.md#R23
 #[test]
+fn r23_a_missing_or_differing_packet_starts_no_turn_and_counts_as_a_start() {
+    let t0 = 1_796_000_000;
+    let digest = sha256_hex(PACKET_G.as_bytes());
+    let unit = json!({"head": HEAD_G, "state": "accepted", "objective": "Ship the gate."});
+    // (setup tag, packet written, reason)
+    let cases: [(&str, Option<&str>, &str); 3] = [
+        ("lead-packet-missing", None, "packet_missing"),
+        (
+            "lead-packet-differs",
+            Some("# Approval packet\n\n## Diff\nchanged\n"),
+            "packet_digest_mismatch",
+        ),
+        ("lead-packet-link", Some(PACKET_G), "packet_missing"),
+    ];
+    for (tag, text, reason) in cases {
+        let rows = json!([{"kind": "approve", "subject": "u-g", "detail": digest}]);
+        let (dir, orch, mut fake) = lead_setup(tag, &json!({}), rows);
+        if let Some(text) = text {
+            let path = write_packet(dir.path(), text);
+            if tag == "lead-packet-link" {
+                // A link to the right bytes is not followed.
+                let target = dir.path().join("elsewhere.md");
+                fs::rename(&path, &target).unwrap();
+                std::os::unix::fs::symlink(&target, &path).unwrap();
+            }
+        }
+        orch.tick_with(&mut fake, t(t0)).unwrap();
+        fake.push_ok(get_answer("unit", "u-g", &unit));
+        let tick = orch.tick_with(&mut fake, t(t0 + 600)).unwrap();
+        assert_eq!(
+            rows_of(&tick),
+            [lead_row("effect_failed", LEAD_START, reason)],
+            "{tag}"
+        );
+        // No turn, no wave taken, nothing applied.
+        assert!(applied_actions(&fake).is_empty(), "{tag}");
+        assert!(
+            fake.calls.iter().all(|c| c.program != "systemd-run"),
+            "{tag}"
+        );
+        let state = state_of(dir.path());
+        assert!(state.lead_turns.is_empty(), "{tag}");
+        assert_eq!(state.lead_cases["w-1|approve|u-g"].starts, 1, "{tag}");
+        assert!(!dir.path().join("lead").exists(), "{tag}");
+    }
+}
+
+// spec: specs/ap/orchestrate.md#R23
+#[test]
 fn r23_a_reject_takes_the_repair_route_and_never_rejects_the_unit() {
     let (_dir, orch, mut fake, turn) = approve_started("lead-reject");
     let t0 = 1_796_000_000;
@@ -5968,7 +6065,7 @@ fn r23_a_reject_takes_the_repair_route_and_never_rejects_the_unit() {
     fake.push_ok(get_answer(
         "unit",
         "u-g",
-        &json!({"head": "abc123", "state": "stopped", "objective": "Ship the gate.", "notes": "first"}),
+        &json!({"head": HEAD_G, "state": "stopped", "objective": "Ship the gate.", "notes": "first"}),
     ));
     fake.push_ok(applied_answer("applied")); // amend_unit
     fake.push_ok(applied_answer("applied")); // take_wave (release)

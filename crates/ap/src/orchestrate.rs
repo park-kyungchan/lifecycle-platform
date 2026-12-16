@@ -5036,16 +5036,81 @@ fn lead_answer_schema() -> Value {
     })
 }
 
-/// The prompt of the approve form's turn: the unit's contract as the store holds it, its head and
-/// the digest of its approval packet, and the one answer asked.
-fn lead_approve_prompt(unit: &str, head: &str, digest: &str, fields: &Value) -> String {
+/// The most bytes of an approval packet the approve form reads (`specs/ap/orchestrate.md` R23).
+pub const LEAD_PACKET_MAX_BYTES: u64 = 1 << 20;
+
+/// The approval packet of `unit`'s `head` (`specs/ap/unit-run.md` R64), read as the approve form's
+/// basis (`specs/ap/orchestrate.md` R23): `<units_dir>/<unit>/<head>.approval.md`, the unit's
+/// directory and the file each taken without following a link, a regular file of at most
+/// `LEAD_PACKET_MAX_BYTES`, whose SHA-256 is `digest`. Its path, or the reason no turn starts:
+/// `packet_missing` (no such file, a link, not a regular file, unreadable or over the bound) or
+/// `packet_digest_mismatch`.
+fn lead_packet(units_dir: &Path, unit: &str, head: &str, digest: &str) -> Result<PathBuf, String> {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt;
+    let missing = || "packet_missing".to_owned();
+    let word = |w: &str| {
+        !w.is_empty()
+            && !w.starts_with('.')
+            && w.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    let head40 = head.len() == 40 && head.bytes().all(|b| b.is_ascii_hexdigit());
+    if !word(unit) || !head40 || !units_dir.is_absolute() {
+        return Err(missing());
+    }
+    let dir = units_dir.join(unit);
+    match fs::symlink_metadata(&dir) {
+        Ok(m) if m.is_dir() => {}
+        _ => return Err(missing()),
+    }
+    let path = dir.join(format!("{head}.approval.md"));
+    let mut options = fs::OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    let file = options.open(&path).map_err(|_| missing())?;
+    let regular = file
+        .metadata()
+        .is_ok_and(|m| m.is_file() && m.len() <= LEAD_PACKET_MAX_BYTES);
+    if !regular {
+        return Err(missing());
+    }
+    let mut bytes = Vec::new();
+    file.take(LEAD_PACKET_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| missing())?;
+    if bytes.len() as u64 > LEAD_PACKET_MAX_BYTES {
+        return Err(missing());
+    }
+    if !sha256_hex(&bytes).eq_ignore_ascii_case(digest.trim()) {
+        return Err("packet_digest_mismatch".to_owned());
+    }
+    Ok(path)
+}
+
+/// The prompt of the approve form's turn: the unit's contract as the store holds it, its head, the
+/// approval packet's absolute path and digest, the sections the verdict rests on, and the one
+/// answer asked.
+fn lead_approve_prompt(
+    unit: &str,
+    head: &str,
+    digest: &str,
+    packet: &Path,
+    fields: &Value,
+) -> String {
+    let packet = packet.display();
     let mut out = format!(
         "You are the execution Lead of this wave, deciding one guarded head.\n\n\
-         Unit: {unit}\nHead: {head}\nApproval packet (sha256): {digest}\n\n\
-         Judge whether the head of this unit may merge as its contract says. Read the unit's \
-         change at the head and its approval packet; do not change any file and do not run \
-         anything that writes. Answer with verdict approve or reject and one reason of at most \
-         600 bytes; a reject names what the amendment must change.\n"
+         Unit: {unit}\nHead: {head}\nApproval packet: {packet}\n\
+         Approval packet (sha256): {digest}\n\n\
+         Read the approval packet at {packet} first; it is the basis of your verdict. Judge \
+         whether the head of this unit may merge as its contract says, resting the verdict on \
+         the packet's sections Diff, Checks and Owed Skips, and Verifier Report. Do not change \
+         any file and do not run anything that writes. Answer with verdict approve or reject \
+         and one reason of at most 600 bytes that names the section of the packet it rests on \
+         (Diff, Checks and Owed Skips, or Verifier Report); a reject names what the amendment \
+         must change.\n"
     );
     for name in [
         "class",
@@ -5618,6 +5683,13 @@ fn lead_start_approve(
         .ok_or_else(|| "unit_without_head".to_owned())?
         .to_owned();
     let (policy, _, model) = lead_preference(sys, Some("claude"))?;
+    // The packet is the basis: a packet missing or not the one the store recorded starts no turn.
+    let (units_dir, _) = crate::unit::drive::units(&policy).map_err(|f| f.code.to_owned())?;
+    let packet = lead_packet(Path::new(&units_dir), &unit, &head, &digest)?;
+    let packet_dir = packet
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| "packet_missing".to_owned())?;
     let keys = [
         "claude/reviewer".to_owned(),
         format!("claude/{model}"),
@@ -5648,7 +5720,7 @@ fn lead_start_approve(
         "effort": "high",
         "permission_mode": "dontAsk",
         "timeout_seconds": LEAD_TURN_SECONDS,
-        "cwd": dir.to_string_lossy(),
+        "cwd": packet_dir.to_string_lossy(),
         "prompt": prompt_path.to_string_lossy(),
         "out": out.to_string_lossy(),
         "answer_schema": schema_path.to_string_lossy(),
@@ -5657,7 +5729,7 @@ fn lead_start_approve(
         request["next_accounts"] = json!(next_accounts);
     }
     let schema = serde_json::to_vec_pretty(&lead_answer_schema()).unwrap_or_default();
-    let prompt = lead_approve_prompt(&unit, &head, &digest, &fields);
+    let prompt = lead_approve_prompt(&unit, &head, &digest, &packet, &fields);
     fs::create_dir_all(&dir)
         .and_then(|()| fs::write(&prompt_path, prompt))
         .and_then(|()| fs::write(&schema_path, schema))
@@ -5697,20 +5769,27 @@ fn lead_start_approve(
     )?;
     let input = format!("StandardInput=file:{}", request_path.to_string_lossy());
     let runtime = format!("RuntimeMaxSec={LEAD_LEASE_SECONDS}");
-    let words = args(&[
+    let mut words = args(&[
         "--unit",
         &service,
         "--no-block",
         "--quiet",
         "--collect",
+        "--expand-environment=no",
         "-p",
         &input,
         "-p",
         &runtime,
-        "--",
-        AP_PROGRAM,
-        "run",
     ]);
+    // The turn's environment as `ap work` passes a run's (`HOME`, `PATH` and the kept names): a
+    // transient unit inherits none of the tick's.
+    for (k, v) in sys.environment() {
+        if crate::run::KEEP.contains(&k.as_str()) || (k == "AP_POLICY_FILE" && !v.is_empty()) {
+            words.push("--setenv".to_owned());
+            words.push(format!("{k}={v}"));
+        }
+    }
+    words.extend(args(&["--", AP_PROGRAM, "run"]));
     match sys.call("systemd-run", &words, &Value::Null, 30_000) {
         Ok(r) if r.success => Ok(turn),
         _ => {
