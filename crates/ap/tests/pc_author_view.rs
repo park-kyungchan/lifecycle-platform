@@ -19,7 +19,9 @@ const SESSION: &str = "01234567-89ab-cdef-0123-456789abcdef";
 const EGRESS: &str = "import os, socket, sys, time\np = sys.argv[2]\nos.chdir(os.path.dirname(p))\ns = socket.socket(socket.AF_UNIX)\ns.bind(os.path.basename(p))\ns.listen(1)\ntime.sleep(600)\n";
 const BWRAP: &str =
     "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$AP_TEST_BWRAP_LOG\"\ncat > /dev/null\nexit 0\n";
-const LINE: &str = "stage: pc: cargo: the check account's registry cannot be read here; the stage goes on without it";
+const LINE: &str =
+    "stage: pc: cargo: this account's registry cannot be read here; the stage goes on without it";
+const NEITHER: &str = "stage: pc: cargo: this account's registry and git cannot be read here; the stage goes on without it";
 
 struct T {
     t: PathBuf,
@@ -85,9 +87,9 @@ fn tar_of(dir: &str, members: &[&str], out: &str) -> Vec<u8> {
     std::fs::read(out).unwrap()
 }
 
-/// The check account's CARGO_HOME as `ap check` leaves it: its downloads and a credentials file.
-fn check_home(t: &T) -> String {
-    let home = t.p("check/cargo-home");
+/// The stage account's own CARGO_HOME at `rel`: its downloads, a credentials file and a config.
+fn own_home(t: &T, rel: &str) -> String {
+    let home = t.p(rel);
     for d in ["registry/index", "registry/cache", "git/db"] {
         std::fs::create_dir_all(format!("{home}/{d}")).unwrap();
     }
@@ -100,8 +102,9 @@ fn check_home(t: &T) -> String {
     home
 }
 
-/// One stage of `role` run by the side, the payload naming `cargo_home`: its exit, its standard error
-/// and the stand-in `bwrap`'s words, one per line.
+/// One stage of `role` run by the side, the account's login environment holding `CARGO_HOME`
+/// `cargo_home` (none: the account's `~/.cargo`): its exit, its standard error and the stand-in
+/// `bwrap`'s words, one per line.
 fn stage(t: &T, role: &str, cargo_home: Option<&str>) -> (i32, String, Vec<String>) {
     for d in ["bin", "home", "repo", "payload/in", "payload/extra"] {
         std::fs::create_dir_all(t.p(d)).unwrap();
@@ -146,12 +149,7 @@ fn stage(t: &T, role: &str, cargo_home: Option<&str>) -> (i32, String, Vec<Strin
     );
     let extra = t.p("payload/extra");
     std::fs::write(format!("{extra}/egress.py"), EGRESS).unwrap();
-    let mut members = vec!["egress.py"];
-    if let Some(home) = cargo_home {
-        std::fs::write(format!("{extra}/check-cargo-home"), home).unwrap();
-        members.push("check-cargo-home");
-    }
-    let second = tar_of(&extra, &members, &t.p("payload/second.tar"));
+    let second = tar_of(&extra, &["egress.py"], &t.p("payload/second.tar"));
     let mut payload = format!("tar {}\n", first.len()).into_bytes();
     payload.extend(&first);
     payload.extend(format!("extra {}\n", second.len()).bytes());
@@ -165,30 +163,33 @@ fn stage(t: &T, role: &str, cargo_home: Option<&str>) -> (i32, String, Vec<Strin
         std::env::var("PATH").unwrap_or_default()
     );
     let (work, cwd, scratch) = (t.p("work"), t.p("cwd"), t.p("scratch"));
-    let mut child = Command::new("bash")
-        .args([
-            "-c", STAGE, "ap-stage", &work, KEY, NONCE, "60", &cwd, &scratch, SESSION,
-        ])
-        .args([
-            "outside",
-            "/ap-egress.sock",
-            NONCE,
-            role,
-            "api.anthropic.com",
-            "-",
-            "1",
-        ])
-        .arg("CARGO_HOME=/given/cargo")
-        .args(["claude", "--print"])
-        .env_clear()
-        .env("HOME", t.p("home"))
-        .env("PATH", path)
-        .env("AP_TEST_BWRAP_LOG", &log)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut side = Command::new("bash");
+    side.args([
+        "-c", STAGE, "ap-stage", &work, KEY, NONCE, "60", &cwd, &scratch, SESSION,
+    ])
+    .args([
+        "outside",
+        "/ap-egress.sock",
+        NONCE,
+        role,
+        "api.anthropic.com",
+        "-",
+        "1",
+    ])
+    .arg("CARGO_HOME=/given/cargo")
+    .args(["claude", "--print"])
+    .env_clear()
+    .env("HOME", t.p("home"))
+    .env("PATH", path)
+    .env("AP_TEST_BWRAP_LOG", &log)
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    // The account's login environment's CARGO_HOME, when it names one.
+    if let Some(home) = cargo_home {
+        side.env("CARGO_HOME", home);
+    }
+    let mut child = side.spawn().unwrap();
     child.stdin.take().unwrap().write_all(&payload).unwrap();
     let out = child.wait_with_output().unwrap();
     let words = std::fs::read_to_string(&log)
@@ -219,47 +220,46 @@ fn env<'a>(words: &'a [String], name: &str) -> Option<&'a str> {
 }
 
 // spec: specs/ap/run.md#R84
-// spec: specs/ap/unit-run.md#R59
 #[test]
 fn r84_an_author_on_the_pc_reads_the_registry_read_only_and_offline() {
-    // 1. An implementer and a fixer: their own CARGO_HOME under the scratch, the check account's
-    //    registry and Git cache read-only in it, cargo offline, and no credentials file or config.
-    for role in ["implementer", "fixer"] {
-        let t = T::new(role);
-        let home = check_home(&t);
+    // 1. An implementer and a fixer: their own CARGO_HOME under the scratch, the stage account's own
+    //    registry and Git cache read-only in it (the login environment's CARGO_HOME, else
+    //    `~/.cargo`), cargo offline, and no credentials file or config.
+    for (role, given) in [
+        ("implementer", true),
+        ("fixer", true),
+        ("implementer", false),
+    ] {
+        let t = T::new(&format!("{role}-{given}"));
+        let home = if given {
+            own_home(&t, "account/cargo")
+        } else {
+            own_home(&t, "home/.cargo")
+        };
         let scratch = t.p("scratch");
-        let (code, err, words) = stage(&t, role, Some(&home));
+        let (code, err, words) = stage(&t, role, given.then_some(home.as_str()));
         assert_eq!(code, 0, "{role}: {err}");
         assert!(!words.is_empty(), "{role}: the sandbox ran: {err}");
         assert!(!err.contains("cargo:"), "{role}: {err}");
-        assert!(
-            has(
-                &words,
-                &[
-                    "--ro-bind",
-                    &format!("{home}/registry"),
-                    &format!("{scratch}/cargo/registry")
-                ]
-            ),
-            "{role}: {words:?}"
-        );
-        assert!(
-            has(
-                &words,
-                &[
-                    "--ro-bind",
-                    &format!("{home}/git"),
-                    &format!("{scratch}/cargo/git")
-                ]
-            ),
-            "{role}: {words:?}"
-        );
-        // Neither is ever bound writable, and nothing else of that home is bound.
-        assert!(
-            !has(&words, &["--bind", &format!("{home}/registry")]),
-            "{role}"
-        );
-        assert!(!has(&words, &["--bind", &format!("{home}/git")]), "{role}");
+        for sub in ["registry", "git"] {
+            assert!(
+                has(
+                    &words,
+                    &[
+                        "--ro-bind",
+                        &format!("{home}/{sub}"),
+                        &format!("{scratch}/cargo/{sub}")
+                    ]
+                ),
+                "{role} {sub}: {words:?}"
+            );
+            // Never bound writable.
+            assert!(
+                !has(&words, &["--bind", &format!("{home}/{sub}")]),
+                "{role} {sub}"
+            );
+        }
+        // Nothing else of that home is bound: no credentials file, no config.
         let binds_of_home = words.iter().filter(|w| w.starts_with(&home)).count();
         assert_eq!(binds_of_home, 2, "{role}: {words:?}");
         assert!(
@@ -303,11 +303,11 @@ fn r84_an_author_on_the_pc_reads_the_registry_read_only_and_offline() {
         assert_eq!(env(&words, "CARGO_NET_OFFLINE"), Some("true"), "{role}");
     }
 
-    // 2. A registry this account cannot read there (absent, a link, no path sent): the stage goes on
-    //    without it, cargo still offline in its own home, and one line says so.
-    for case in ["absent", "link", "unsent"] {
+    // 2. What this account cannot read there (a registry absent or a link, no cargo home at all): the
+    //    stage goes on without it, cargo still offline in its own home, and one line says so.
+    for case in ["absent", "link", "none"] {
         let t = T::new(case);
-        let home = check_home(&t);
+        let home = own_home(&t, "account/cargo");
         if case == "absent" {
             std::fs::remove_dir_all(format!("{home}/registry")).unwrap();
         }
@@ -315,12 +315,18 @@ fn r84_an_author_on_the_pc_reads_the_registry_read_only_and_offline() {
             std::fs::rename(format!("{home}/registry"), t.p("elsewhere")).unwrap();
             std::os::unix::fs::symlink(t.p("elsewhere"), format!("{home}/registry")).unwrap();
         }
-        let sent = (case != "unsent").then_some(home.as_str());
-        let (code, err, words) = stage(&t, "implementer", sent);
+        let given = (case != "none").then_some(home.as_str());
+        let (code, err, words) = stage(&t, "implementer", given);
         assert_eq!(code, 0, "{case}: {err}");
         assert!(!words.is_empty(), "{case}: the sandbox ran: {err}");
+        let line = if case == "none" { NEITHER } else { LINE };
         assert_eq!(
-            err.lines().filter(|l| *l == LINE).count(),
+            err.lines().filter(|l| *l == line).count(),
+            1,
+            "{case}: {err}"
+        );
+        assert_eq!(
+            err.lines().filter(|l| l.contains("cargo:")).count(),
             1,
             "{case}: {err}"
         );
@@ -345,7 +351,7 @@ fn r84_an_author_on_the_pc_reads_the_registry_read_only_and_offline() {
                     &format!("{}/cargo/git", t.p("scratch"))
                 ]
             ),
-            case != "unsent",
+            case != "none",
             "{case}: {words:?}"
         );
     }
@@ -353,7 +359,7 @@ fn r84_an_author_on_the_pc_reads_the_registry_read_only_and_offline() {
     // 3. A reviewer's and a writer's view are unchanged: none of it, the request's CARGO_HOME.
     for role in ["reviewer", "writer"] {
         let t = T::new(role);
-        let home = check_home(&t);
+        let home = own_home(&t, "account/cargo");
         let (code, err, words) = stage(&t, role, Some(&home));
         assert_eq!(code, 0, "{role}: {err}");
         assert!(!words.is_empty(), "{role}: the sandbox ran: {err}");

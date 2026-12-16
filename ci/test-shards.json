@@ -11,7 +11,8 @@
     "policy_check",
     "intent",
     "review",
-    "client"
+    "client",
+    "pc_author_view"
   ],
   "unit-run": [
     "unit_run",

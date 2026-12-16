@@ -1,8 +1,7 @@
 # The PC's side of a stage of `ap run` (specs/ap/run.md R59 to R61, R79, R80, R84), run as `bash -c` through `tailscale ssh`
 # with one payload on standard input: the section `tar <bytes>` (the worktree's state as specs/ap/check.md R7
-# sends it), the section `extra <bytes>` (a tar of the commit of origin/main, each read-only file, the
-# proxy's text and, for an author, the path of the check account's CARGO_HOME), then, to the end, the
-# bytes the CLI reads on its standard input. Arguments: <work> <key>
+# sends it), the section `extra <bytes>` (a tar of the commit of origin/main, each read-only file and the
+# proxy's text), then, to the end, the bytes the CLI reads on its standard input. Arguments: <work> <key>
 # <nonce> <seconds> <cwd> <scratch> <session> <the six words of the proxy's `outside` form, the socket
 # being the placeholder /ap-egress.sock> <n> <n words NAME=value> <the CLI's words: claude, agy or codex first>. The look runs in a
 # sandbox that is an allow-list; the proxy's lines go to <work>/egress/<nonce>.lines and nowhere else.
@@ -201,30 +200,29 @@ if [ -f "$in/extra/ro-paths" ]; then
 fi
 
 # An author's cargo (specs/ap/run.md R84): a CARGO_HOME of its own under its scratch, writable, whose
-# `registry` and `git` are those of the check account's CARGO_HOME (the payload's `check-cargo-home`),
-# read-only, each bound only where it is a directory reached through no link that this account can read;
-# cargo runs offline. Nothing else of either account's CARGO_HOME is bound or copied (no credentials
-# file, no config). A registry this account cannot read is left out with one line, and the stage goes
-# on. A reviewer's or a writer's view is unchanged.
+# `registry` and `git` are those of this account's own CARGO_HOME (its login environment's, else
+# `~/.cargo`), read-only, each bound only where it is a directory reached through no link that this
+# account can read; cargo runs offline. Nothing else of the account's CARGO_HOME is bound or copied (no
+# credentials file, no config). What cannot be read is left out with one line, and the stage goes on.
+# A reviewer's or a writer's view is unchanged.
 cargo_binds=() cargo_env=()
 if [ "$role" = implementer ] || [ "$role" = fixer ]; then
   mkdir -m 0700 -- "$run/scratch/cargo" || bad "work directory"
   cargo_env=(--setenv CARGO_HOME "$scratch/cargo" --setenv CARGO_NET_OFFLINE true)
-  check_home=
-  if [ -f "$in/extra/check-cargo-home" ] && [ ! -L "$in/extra/check-cargo-home" ]; then
-    check_home=$(head -c 4096 -- "$in/extra/check-cargo-home")
-  fi
-  case $check_home in /?*) ;; *) check_home= ;; esac
+  own_cargo=${CARGO_HOME:-$account_home/.cargo}
+  case $own_cargo in /?*) own_cargo=${own_cargo%/} ;; *) own_cargo= ;; esac
+  left_out=
   for sub in registry git; do
-    src=$check_home/$sub
-    if [ -n "$check_home" ] && [ "$(readlink -f -- "$src" 2>/dev/null)" = "$src" ] &&
+    src=$own_cargo/$sub
+    if [ -n "$own_cargo" ] && [ "$(readlink -f -- "$src" 2>/dev/null)" = "$src" ] &&
       [ -d "$src" ] && [ ! -L "$src" ] && [ -r "$src" ] && [ -x "$src" ]; then
       mkdir -m 0700 -- "$run/scratch/cargo/$sub" || bad "work directory"
       cargo_binds+=(--ro-bind "$src" "$scratch/cargo/$sub")
-    elif [ "$sub" = registry ]; then
-      say "cargo: the check account's registry cannot be read here; the stage goes on without it"
+    else
+      left_out=${left_out:+$left_out and }$sub
     fi
   done
+  [ -z "$left_out" ] || say "cargo: this account's $left_out cannot be read here; the stage goes on without it"
 fi
 
 # The look's `ap` (R61): the build of `ap check` in the look's own view, and nothing else of `ap`.

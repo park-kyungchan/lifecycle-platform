@@ -229,9 +229,6 @@ pub(super) struct Placed {
     head: Option<String>,
     /// The key of the look's `cwd` (`check.md` Interface).
     key: String,
-    /// The check account's CARGO_HOME, `<hosts.pc.work>/cargo-home` (`check.md`'s PC side), whose
-    /// `registry` and `git` an author's view holds read-only (R84).
-    check_cargo_home: String,
 }
 
 /// The words of a `tailscale` call as the port runs them (R58): `/usr/bin/env -i` with the four
@@ -491,7 +488,6 @@ fn decide(
         head: found.head,
         key,
         stages: stages.clone(),
-        check_cargo_home: format!("{}/cargo-home", pc.work.trim_end_matches('/')),
     }))
 }
 
@@ -552,7 +548,7 @@ pub(super) fn stage(
     let tree = check::worktree(&ctx, &q.cwd).map_err(|_| "worktree")?;
     let first = check::payload(&ctx, &tree, p.head.as_deref(), &dir).map_err(|_| "payload")?;
     // What `check.md` R7 does not carry: the commit of origin/main and the history the bundle lacks,
-    // each read-only file, the proxy's text and, for an author, the check account's CARGO_HOME.
+    // each read-only file, and the proxy's text.
     let x = dir.join("x");
     fs::DirBuilder::new()
         .mode(0o700)
@@ -603,12 +599,6 @@ pub(super) fn stage(
         }
         fs::write(x.join("ro-paths"), names).map_err(|_| "stage")?;
         members.extend(["ro", "ro-paths"]);
-    }
-    // An author's cargo reads the check account's registry and Git cache read-only (R84): the PC's
-    // side binds them from this path when it can read them.
-    if author(&q.role) {
-        fs::write(x.join("check-cargo-home"), &p.check_cargo_home).map_err(|_| "stage")?;
-        members.push("check-cargo-home");
     }
     let second = dir.join("extra.tar");
     if !tar(&ctx, &x, &second, &members) {
