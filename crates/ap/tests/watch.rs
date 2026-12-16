@@ -843,6 +843,19 @@ impl F {
         let actions = b["actions"].as_array().unwrap();
         assert!(!actions.is_empty() && actions.len() <= 64);
         let mut items = Vec::new();
+        // As the engine's batch does: an action without its own request_id is refused.
+        if actions
+            .iter()
+            .any(|a| a["request_id"].as_str().is_none_or(str::is_empty))
+        {
+            let mut reply = json_reply(
+                false,
+                &json!({"status": "refused", "code": "invalid_request"}),
+            )
+            .unwrap();
+            reply.exit = Some(2);
+            return Ok(reply);
+        }
         for item in actions {
             let action = item["action_type"].as_str().unwrap();
             assert!(
@@ -8493,6 +8506,44 @@ fn record_triage_prints_counts_never_the_text() {
     let (v, _) = triage(&mut f, &creds);
     assert_eq!(v["findings"][0]["hits_lost"], 1, "{v}");
     assert!(f.batches.borrow().is_empty());
+}
+
+// spec: specs/ap/watch.md#R54
+#[test]
+fn record_triage_batch_gives_each_action_a_request_id() {
+    let mut f = F::quiet();
+    let now = f.now();
+    let secret = github_secret();
+    let line = format!("{{\"type\":\"user\",\"message\":{{\"content\":\"use {secret} now\"}}}}");
+    put_record(
+        &f,
+        ".claude/projects/-root-work/s1.jsonl",
+        &format!("{{\"type\":\"user\"}}\n{line}\n"),
+        now - 60,
+    );
+    f.at(5);
+    f.pass();
+    f.files
+        .insert("/proc/self/status".into(), b"Uid:\t0\t0\t0\t0\n".to_vec());
+    let creds = credentials_dir(&f);
+    put_file(&creds.join("github-token"), &format!("{secret}\n"));
+    put_file(&creds.join("second-token"), &format!("{secret}\n"));
+    set_policy(&mut f, json!({"accounts": {}}));
+    f.reset();
+    let (v, exit) = triage(&mut f, &creds);
+    assert_eq!((exit, &v["matched_credentials"]), (0, &json!(2)), "{v}");
+    let batches = f.batches.borrow();
+    assert_eq!(batches.len(), 1);
+    let ids: Vec<&str> = batches[0]["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["request_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["1", "2"]);
+    assert_eq!(batches[0]["agent"], "ap-record-triage");
+    assert_eq!(batches[0]["role"], "watch");
+    assert!(batches[0]["request_id"].is_string());
 }
 
 // spec: specs/ap/watch.md#R54
