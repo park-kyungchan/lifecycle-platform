@@ -533,6 +533,10 @@ fn resolve_session(
 
 struct ParsedPlan {
     sha256: String,
+    /// The plan file's bytes, as read and digested.
+    bytes: Vec<u8>,
+    /// The plan's top-level `open`, null when absent (R9).
+    open: Value,
     default_lane: String,
     default_intent: Option<String>,
     blocks: Vec<(String, Map<String, Value>)>,
@@ -650,17 +654,22 @@ fn load_plan(s: &impl System, wave: &str, plan_file: &str) -> Result<ParsedPlan,
                 json!({"duplicate": key}),
             ));
         }
+        // A text, or a typed check (an object) that the strict compile of R9 reads.
         if let Some(uc) = map.get("use_check")
             && !uc.is_null()
             && !uc.is_string()
+            && !uc.is_object()
         {
             return Err(error("invalid_input", &format!("units.{i}.use_check")));
         }
         blocks.push((key.to_owned(), map.clone()));
     }
     let add_order = topological_order(&blocks)?;
+    let open = obj.get("open").cloned().unwrap_or(Value::Null);
     Ok(ParsedPlan {
         sha256,
+        bytes,
+        open,
         default_lane,
         default_intent,
         blocks,
@@ -726,14 +735,18 @@ fn build_add_request(
         req.insert("branch".into(), json!(format!("unit/{unit_key}")));
     }
 
-    // Fallback `use` from `use_check` when `use` is omitted.
-    if !req.contains_key("use")
-        && let Some(uc) = block
-            .get("use_check")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-    {
-        req.insert("use".into(), json!(uc));
+    // Fallback `use` from `use_check` when `use` is omitted: a text as it is, a typed check as the line
+    // `use_check: <compact JSON>` (R9).
+    if !req.contains_key("use") {
+        match block.get("use_check") {
+            Some(Value::String(uc)) if !uc.is_empty() => {
+                req.insert("use".into(), json!(uc));
+            }
+            Some(uc @ Value::Object(_)) => {
+                req.insert("use".into(), json!(format!("use_check: {uc}")));
+            }
+            _ => {}
+        }
     }
 
     Value::Object(req)
@@ -804,8 +817,9 @@ fn delivered(s: &mut impl System, files: &DeliveryFiles, d: &Value) -> bool {
     crate::review::git(s, &clone, &words).is_ok()
 }
 
-/// Checks whether all `depends_on` are `merged`/`done` and all `depends_delivered` are installed.
-fn deps_satisfied(
+/// Checks whether all `depends_on` are `merged`/`done` and all `depends_delivered` are installed; the
+/// dispatcher's wave-advance step reads the same (`specs/ap/work.md` R30).
+pub(crate) fn deps_satisfied(
     s: &mut impl System,
     store: Option<&str>,
     unit: &Value,
@@ -839,6 +853,190 @@ fn deps_satisfied(
     Ok(true)
 }
 
+/// The most bytes of an `owed` check's event (R9).
+const OWED_EVENT_MAX: usize = 200;
+/// The most bytes of a unit's `use` (the schema's bound), which holds a typed check as `use_check: <JSON>`.
+const USE_MAX: usize = 600;
+/// The effort words in rank order (`specs/ap/routing.md` R15).
+const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+/// The effort a tier filled from the routing map names, unless a floor asks more (R10).
+const FILLED_EFFORT: &str = "high";
+
+fn not_compiled(field: &str, detail: Value) -> Failure {
+    fail("plan_not_compiled", field, detail)
+}
+/// Whether `v` holds something: not null, not an empty text, list or object.
+fn non_empty(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::String(t) => !t.trim().is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+        _ => true,
+    }
+}
+/// The typed `use_check` of a compiled plan (R9): `{"kind":"owed","event":<1 to 200 bytes>}` with no other
+/// member, or a check of the kind `store` or `command` that `ap orchestrate` reads
+/// (`crate::orchestrate::parse_use_check`). The reason of a refusal, else None.
+fn typed_use_check(v: &Value) -> Option<String> {
+    let Some(o) = v.as_object() else {
+        return Some("not_typed".to_owned());
+    };
+    if o.get("kind").and_then(Value::as_str) == Some("owed") {
+        if let Some(k) = o.keys().find(|k| *k != "kind" && *k != "event") {
+            return Some(format!("unknown_member_{k}"));
+        }
+        let event = o.get("event").and_then(Value::as_str);
+        return match event.filter(|e| (1..=OWED_EVENT_MAX).contains(&e.len())) {
+            Some(_) => None,
+            None => Some("event".to_owned()),
+        };
+    }
+    crate::orchestrate::parse_use_check(&v.to_string()).err()
+}
+/// Whether a block's `acceptance` is a non-empty list of checks, each a non-empty `check` and a `kind` of
+/// `fails_on_base` or `invariant` (R9).
+fn command_acceptance(v: Option<&Value>) -> bool {
+    let check = |c: &Value| {
+        c["check"].as_str().is_some_and(|t| !t.trim().is_empty())
+            && matches!(c["kind"].as_str(), Some("fails_on_base" | "invariant"))
+    };
+    v.and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty() && a.iter().all(check))
+}
+/// A tier of the routing map's order as a unit holds it.
+fn tier(pair: &crate::unit::routing::Pair, effort: &str) -> Value {
+    json!({"runtime": pair.0, "model": pair.1, "effort": effort})
+}
+/// The implementer and verifier tiers a block omits, filled from the routing map (R10): the row of the block's
+/// `kind` (else `default`), large when `estimate_lines` reaches `large_lines`; the implementer the row's lowest,
+/// the verifier the row's lowest or the floor of `claude_verifiers`, moved up the order to another runtime under
+/// `cross_family`; the effort `high`, or a floor's when it is higher, or the first of `implementer_efforts` when
+/// that list does not hold it.
+fn fill_tiers(r: &crate::unit::routing::Routing, block: &mut Map<String, Value>) {
+    let rank = |e: &str| EFFORTS.iter().position(|w| *w == e);
+    let kind = block
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("default");
+    let Some(row) = r.map.get(kind).or_else(|| r.map.get("default")) else {
+        return;
+    };
+    let large = block
+        .get("estimate_lines")
+        .and_then(Value::as_u64)
+        .is_some_and(|n| n >= r.large_lines);
+    let lowest = if large { row.large } else { row.small };
+    let mut effort = FILLED_EFFORT.to_owned();
+    if !block.get("implementer").is_some_and(Value::is_object) {
+        let mut e = effort.clone();
+        if let Some(list) = &r.implementer_efforts
+            && !list.contains(&e)
+            && let Some(first) = list.first()
+        {
+            e = first.clone();
+        }
+        block.insert("implementer".into(), tier(&r.order[lowest.implementer], &e));
+    }
+    if !block.get("verifier").is_some_and(Value::is_object) {
+        let u = Value::Object(block.clone());
+        let floor = crate::unit::routing::claude_floor(r, &u, large);
+        let mut at = floor.map_or(lowest.verifier, |f| f.verifier);
+        if let Some(f) = floor
+            && rank(&f.effort) > rank(&effort)
+        {
+            effort = f.effort.clone();
+        }
+        let implementer = u["implementer"]["runtime"].as_str().unwrap_or_default();
+        if r.cross_family {
+            let other = (at..r.order.len()).find(|&i| r.order[i].0 != implementer);
+            at = other.unwrap_or(at);
+        }
+        block.insert("verifier".into(), tier(&r.order[at], &effort));
+    }
+}
+/// The strict checks of a compiled plan (R9) and the tiers filled from the routing map (R10), each block in
+/// plan order; the first refusal is `plan_not_compiled`.
+fn compile(s: &impl System, plan: &mut ParsedPlan) -> Result<(), Failure> {
+    if non_empty(&plan.open) {
+        return Err(not_compiled("open", plan.open.clone()));
+    }
+    let mut routing: Option<Option<crate::unit::routing::Routing>> = None;
+    for (i, (_, block)) in plan.blocks.iter_mut().enumerate() {
+        let at = |m: &str| format!("units.{i}.{m}");
+        if let Some(open) = block.get("open").filter(|v| non_empty(v)) {
+            return Err(not_compiled(&at("open"), open.clone()));
+        }
+        let objective = block.get("objective").and_then(Value::as_str);
+        if !objective.is_some_and(|o| !o.trim().is_empty()) {
+            return Err(not_compiled(&at("objective"), Value::Null));
+        }
+        if !command_acceptance(block.get("acceptance")) {
+            return Err(not_compiled(&at("acceptance"), Value::Null));
+        }
+        // A free-text `use` is refused: the use is the typed check.
+        if block.get("use").is_some_and(|u| !u.is_null()) {
+            return Err(not_compiled(&at("use"), json!("free_text")));
+        }
+        let Some(check) = block.get("use_check").filter(|v| !v.is_null()) else {
+            return Err(not_compiled(&at("use_check"), json!("missing")));
+        };
+        if let Some(why) = typed_use_check(check) {
+            return Err(not_compiled(&at("use_check"), json!(why)));
+        }
+        if format!("use_check: {check}").len() > USE_MAX {
+            return Err(not_compiled(&at("use_check"), json!("too_long")));
+        }
+        let omitted = ["implementer", "verifier"]
+            .into_iter()
+            .find(|k| !block.get(*k).is_some_and(Value::is_object));
+        let Some(omitted) = omitted else {
+            continue;
+        };
+        if routing.is_none() {
+            routing = Some(crate::unit::routing::of_host(s)?);
+        }
+        let Some(r) = routing.as_ref().and_then(Option::as_ref) else {
+            return Err(not_compiled(&at(omitted), json!("no_routing")));
+        };
+        fill_tiers(r, block);
+    }
+    Ok(())
+}
+/// Keeps a copy of the verified plan where `ap work` reads it (R11): `<units directory>/waves/<wave>.json`, the
+/// directory made with mode 0700, the file written new (mode 0600, no link followed) and renamed over the copy.
+/// Nothing without a policy file, which `ap work` needs as well.
+fn keep_plan(s: &impl System, wave: &str, bytes: &[u8]) -> Result<(), Failure> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let io = |what: &str| fail("io_error", "plan_file", json!(what));
+    if !crate::work::wave_file_key(wave) {
+        return Err(io("wave key"));
+    }
+    let Some(policy) = crate::work::policy(s)? else {
+        return Ok(());
+    };
+    let (directory, _) = crate::unit::drive::units(&policy)?;
+    let dir = PathBuf::from(directory).join("waves");
+    let mut dirs = std::fs::DirBuilder::new();
+    dirs.recursive(true).mode(0o700);
+    dirs.create(&dir).map_err(|_| io("the waves directory"))?;
+    if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return Err(io("the waves directory"));
+    }
+    let path = dir.join(format!("{wave}.json"));
+    let new = dir.join(format!("{wave}.json.new"));
+    match std::fs::remove_file(&new) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(io("the copy")),
+        _ => {}
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true).mode(0o600);
+    options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    let written = options.open(&new).and_then(|mut f| f.write_all(bytes));
+    written.map_err(|_| io("the copy"))?;
+    std::fs::rename(&new, &path).map_err(|_| io("the copy"))
+}
+
 /// Compiles a wave plan JSON into draft units and readies unblocked drafts (`specs/ap/wave.md` R3 to R7).
 pub fn plan(s: &mut impl System, args: &PlanArgs) -> Result<(Value, u8), Failure> {
     if !plain_key(&args.wave) {
@@ -847,13 +1045,27 @@ pub fn plan(s: &mut impl System, args: &PlanArgs) -> Result<(Value, u8), Failure
     guard_lead(s, args.store.as_deref())?;
     let session = resolve_session(s, args.session.as_deref(), args.dry_run)?;
     let agent = args.agent.as_deref().unwrap_or("lead");
-    let parsed = load_plan(s, &args.wave, &args.plan_file)?;
+    let mut parsed = load_plan(s, &args.wave, &args.plan_file)?;
 
     let store = args.store.as_deref();
     let wave_obj = at(store::get_of::<objects::Wave>(s, store, &args.wave), "wave")?
         .ok_or_else(|| fail("unknown_wave", "wave", json!(args.wave)))?;
     if wave_obj["state"] == "done" {
         return Err(fail("wave_done", "wave", json!(args.wave)));
+    }
+    // R9: a wave with a stored `plan_digest` is compiled; its plan is that digest's and passes the strict checks.
+    let compiled = wave_obj["plan_digest"]
+        .as_str()
+        .is_some_and(|d| !d.is_empty());
+    if compiled {
+        if wave_obj["plan_digest"] != parsed.sha256.as_str() {
+            return Err(fail(
+                "plan_digest_mismatch",
+                "plan_file",
+                json!({"expected": wave_obj["plan_digest"], "got": parsed.sha256}),
+            ));
+        }
+        compile(s, &mut parsed)?;
     }
     let wave_intent = wave_obj["intent"]["native_key"]
         .as_str()
@@ -868,7 +1080,22 @@ pub fn plan(s: &mut impl System, args: &PlanArgs) -> Result<(Value, u8), Failure
     let mut waiting_deps: Vec<String> = vec![];
     let mut needs_writer: Vec<String> = vec![];
     let mut errors: Vec<Value> = vec![];
+    let mut blocked: Vec<String> = vec![];
     let mut failed_add: BTreeSet<String> = BTreeSet::new();
+
+    // R11: the verified plan of a compiled wave kept where the dispatcher reads it.
+    if compiled
+        && !args.dry_run
+        && let Err(e) = keep_plan(s, &args.wave, &parsed.bytes)
+    {
+        errors.push(json!({
+            "unit": Value::Null,
+            "step": "plan_file",
+            "code": store::code(&e),
+            "field": e.field,
+            "detail": e.detail,
+        }));
+    }
     let mut existing_states: BTreeMap<String, Value> = BTreeMap::new();
 
     // Pass 1: Add missing units as `draft` in topological order.
@@ -943,6 +1170,18 @@ pub fn plan(s: &mut impl System, args: &PlanArgs) -> Result<(Value, u8), Failure
             continue;
         }
 
+        // R12: the drafts of a blocked wave stay drafts. A unit's wave is its `wave_ref`, else this plan's wave.
+        let state = match current["wave_ref"]["native_key"].as_str() {
+            Some(k) if k != args.wave => {
+                at(store::get_of::<objects::Wave>(s, store, k), "wave")?.map(|w| w["state"].clone())
+            }
+            _ => Some(wave_obj["state"].clone()),
+        };
+        if state.is_some_and(|st| st == "blocked") {
+            blocked.push(unit_key.clone());
+            continue;
+        }
+
         if !deps_satisfied(s, store, &current, &mut delivery_cache)? {
             waiting_deps.push(unit_key.clone());
             continue;
@@ -950,7 +1189,8 @@ pub fn plan(s: &mut impl System, args: &PlanArgs) -> Result<(Value, u8), Failure
 
         let mut unit_now = current;
         if !has_acceptance(&unit_now) {
-            if !args.write || args.dry_run {
+            // A compiled wave never falls back to `ap unit write` (R9).
+            if !args.write || args.dry_run || compiled {
                 needs_writer.push(unit_key.clone());
                 continue;
             }
@@ -1035,6 +1275,7 @@ pub fn plan(s: &mut impl System, args: &PlanArgs) -> Result<(Value, u8), Failure
         "readied": readied,
         "waiting_deps": waiting_deps,
         "needs_writer": needs_writer,
+        "wave_blocked": blocked,
         "errors": errors,
     });
     let status = if summary["errors"].as_array().is_some_and(Vec::is_empty) {
