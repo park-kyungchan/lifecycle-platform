@@ -11383,6 +11383,46 @@ fn r57_a_waived_test_does_not_cover_a_failed_step() {
     }
 }
 
+// spec: specs/ap/unit-run.md#R17
+// spec: specs/ap/unit-run.md#R57
+#[test]
+fn r57_a_waived_python_mode_does_not_spare_lint() {
+    let python = words(&["./check", "python"]);
+    let lint = words(&["./check", "lint"]);
+    let docs = "mkdir -p docs; echo x > docs/x.md";
+    // A change of no test whose `./check python` fails only in known base failures: `./check lint`
+    // still runs, and a failed step of it stops the unit though every named failure is the base's.
+    let lint_step = "error: invented lint failure\n";
+    for (lint_end, stops) in [(Some((1, lint_step)), true), (None, false)] {
+        let mut f = F::new();
+        f.rerun_policy(json!(1));
+        f.seed_text("ci/job-inputs.json", JOB_INPUTS);
+        f.local_check_ends = vec![(1, FLAKY_FIRST)];
+        f.local_check_ends.extend(lint_end);
+        f.split_checks = (again_twice().iter())
+            .map(|(e, o, r)| (*e, (*o).to_owned(), (*r).to_owned()))
+            .collect();
+        f.base_ci = Some(base_runs("completed", Some("success")));
+        let (a, status) = f.edit("plain", json!(["docs/**"]), &[], docs);
+        assert_eq!(f.local_commands, [python.clone(), lint.clone()], "{a}");
+        let copy = text(&f.base_copy());
+        let wt = f.wt_text();
+        assert_eq!(f.split_dirs, [wt.clone(), wt, copy.clone(), copy]);
+        if stops {
+            assert_eq!((a["state"].as_str(), status), (Some("stopped"), 3), "{a}");
+            assert_eq!(a["stop_cause"], "check_failed", "{a}");
+            assert_eq!(
+                detail(&a),
+                json!({"head": f.unit()["head"], "local": true, "exit": 1, "output": lint_step,
+                    "scope": "diff"})
+            );
+        } else {
+            assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
+            assert_eq!(a["known_base_failures"], json!(KNOWN), "{a}");
+        }
+    }
+}
+
 /// `ci/job-inputs.json` as the repository holds it: the paths of a change of no test (R17).
 const JOB_INPUTS: &str = r#"{"no_test": ["docs/**", "content/**", "specs/**", "README.md"], "no_test_exclude": ["specs/ap/roles.md", "specs/evals/questions.md"]}"#;
 
