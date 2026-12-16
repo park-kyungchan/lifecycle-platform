@@ -157,6 +157,8 @@ pub fn install_ddl(
                 exprs.push(format!("({expr})"));
             }
         }
+        // One kind, mcv (R11): with ndistinct and dependencies the ANALYZE
+        // of a schema with many types runs for minutes.
         let stat = pg_ident(&format!("stat_ont_{name}"));
         exprs.truncate(MAX_STAT_EXPRESSIONS);
         let on: Vec<String> = ["type".to_string(), "retracted".to_string()]
@@ -164,7 +166,7 @@ pub fn install_ddl(
             .chain(exprs)
             .collect();
         tail.push(format!(
-            "CREATE STATISTICS IF NOT EXISTS {s}.{} ON {} FROM {s}.heads",
+            "CREATE STATISTICS IF NOT EXISTS {s}.{} (mcv) ON {} FROM {s}.heads",
             quoted(&stat),
             on.join(", ")
         ));
@@ -224,8 +226,11 @@ pub fn install_ddl(
 }
 
 /// One `DO` block (R13): drop every `object_` and `link_` view of the
-/// schema, and every `idx_ont_` index and `stat_ont_` statistics object
-/// whose name the schema no longer gives.
+/// schema, every `idx_ont_` index whose name the schema no longer gives,
+/// and every `stat_ont_` statistics object whose name it no longer gives
+/// or whose kinds hold ndistinct (`d`) or dependencies (`f`), so that the
+/// `CREATE STATISTICS IF NOT EXISTS` after it makes the object anew with
+/// the one kind mcv.
 fn cleanup(pg_schema: &str, indexes: &[String], stats: &[String]) -> String {
     let array = |names: &[String]| {
         let items: Vec<String> = names.iter().map(|n| format!("'{n}'")).collect();
@@ -239,7 +244,8 @@ OR (c.relkind = 'i' AND c.relname LIKE 'idx\\_ont\\_%' AND c.relname <> ALL ({})
 IF r.relkind = 'v' THEN EXECUTE format('DROP VIEW %I.%I', '{pg_schema}', r.relname); \
 ELSE EXECUTE format('DROP INDEX %I.%I', '{pg_schema}', r.relname); END IF; END LOOP; \
 FOR r IN SELECT x.stxname FROM pg_catalog.pg_statistic_ext x JOIN pg_catalog.pg_namespace n ON n.oid = x.stxnamespace \
-WHERE n.nspname = '{pg_schema}' AND x.stxname LIKE 'stat\\_ont\\_%' AND x.stxname <> ALL ({}) LOOP \
+WHERE n.nspname = '{pg_schema}' AND x.stxname LIKE 'stat\\_ont\\_%' \
+AND (x.stxname <> ALL ({}) OR 'd' = ANY (x.stxkind) OR 'f' = ANY (x.stxkind)) LOOP \
 EXECUTE format('DROP STATISTICS %I.%I', '{pg_schema}', r.stxname); END LOOP; END $ont$",
         array(indexes),
         array(stats)
