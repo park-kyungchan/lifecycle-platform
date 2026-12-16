@@ -3,8 +3,8 @@
 
   python3 -I -B scripts/ap-load-series [--output <path>] [--slice-cgroup <path>]
 
-Appends one compact JSON line {"at", "load1", "cpus", "agents_slice"} to --output (default
-/var/lib/agent-platform/measure/load.jsonl):
+Appends one compact JSON line of five members {"at", "load1", "cpus", "agents_slice", "tailnet"} to --output
+(default /var/lib/agent-platform/measure/load.jsonl):
   - `at`: the UTC time of the reading to the second, `YYYY-MM-DDTHH:MM:SSZ`
   - `load1`: the host's one-minute load average (os.getloadavg, /proc/loadavg), to two decimals
   - `cpus`: the host's CPU count (os.cpu_count)
@@ -12,13 +12,19 @@ Appends one compact JSON line {"at", "load1", "cpus", "agents_slice"} to --outpu
     {"current_bytes", "anon_bytes", "file_bytes", "high_events", and optional "kernel_bytes"} from
     memory.current, memory.stat (anon, file, optional kernel) and memory.events (high); null when the
     directory does not exist
+  - `tailnet`: the established TCP sockets on this host's tailnet address, by peer and port, with
+    "opened_by", "bytes_in", "bytes_out", "sockets" and "new"; null when a command below fails
 
-The file is created owner-only (0600) when absent; a missing parent directory is made as ap-disk-series makes it.
-The line is appended under an exclusive lock of the file and synced. Retention: when the oldest dated line is more
-than 31 days old, every line older than 30 days is dropped by writing a new owner-only file beside the old one and
-renaming it over it, so a file is rewritten at most once a day and keeps between 30 and 31 days. A line whose `at`
-does not parse is kept. Standard library only; nothing is read but the load, the CPU count and the optional slice
-cgroup files, and nothing is written but the output file (and the new file of a rewrite, renamed over it).
+A run calls two commands: `tailscale status --json` (peer host names) and `ss` (`ss -tlnH` for the listening
+ports, `ss -tinH` for the established sockets and their byte counters). It writes two files: the output, created
+owner-only (0600) when absent (a missing parent directory is made as ap-disk-series makes it), and the owner-only
+state file `.<output name>.tailnet-state.json` beside it, the sockets of the previous minute that `new` counts
+against. The line is appended under an exclusive lock of the file and synced. Retention: when the oldest dated line
+is more than 31 days old, every line older than 30 days is dropped by writing a new owner-only file beside the old
+one and renaming it over it, so a file is rewritten at most once a day and keeps between 30 and 31 days. A line
+whose `at` does not parse is kept. Standard library only; nothing is read but the load, the CPU count, the optional
+slice cgroup files, the state file and the output of the two commands, and nothing is written but the two files (and the new file of a rewrite, renamed over it). The series is read by a Lead, by
+scripts/ap-size-report and by `ap watch`'s `host` detector (specs/ap/watch.md R53).
 
 Exits 0 after the line is written (nothing on standard output). An output that cannot be written, a load or CPU
 count that cannot be read, an existing slice cgroup directory whose required files or keys cannot be read or parsed,
@@ -369,7 +375,7 @@ class RewriteError(Exception):
     pass
 
 
-def main(argv: list[str] | None = None, now: dt.datetime | None = None, host=read_host) -> int:
+def main(argv: list[str] | None = None, now: dt.datetime | None = None, host=read_host, run_cmd=_run_cmd) -> int:
     parser = argparse.ArgumentParser(description="Append one line of this host's one-minute load.")
     parser.add_argument(
         "--output",
@@ -394,7 +400,7 @@ def main(argv: list[str] | None = None, now: dt.datetime | None = None, host=rea
         detail = " ".join(str(exc).splitlines())
         print(f"error: cannot read slice cgroup {args.slice_cgroup}: {detail}", file=sys.stderr)
         return 1
-    tailnet = read_tailnet(args.output)
+    tailnet = read_tailnet(args.output, run_cmd=run_cmd)
     try:
         append(args.output, record(now, load1, cpus, agents_slice, tailnet), now)
     except RewriteError as exc:
