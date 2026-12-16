@@ -3236,6 +3236,67 @@ refused `unknown_function`; `sql_stop_disposition` still answers. The last line 
 `v46 ont-sql rehearsal: ok`.
 
 
+## Version 47: what a wave owes its Lead, and the approval packet
+Version 46 remains pinned at
+`b35c1ac3f460722d63ba34cf662e80ccb8579cae:ontology/work.schema.json`,
+sha256 `b46affda6036e73384d20b0fd39b6d1c5094f16dd3fc195fa856d684b93549c3`.
+Version 47 only adds. Why: the cases in a wave that wait for its Lead (a stop, a refused merge, a guarded head
+without approval, a question past its time) were found by reading many objects one call at a time; one store call
+now lists them, and the approval packet a Lead reads before approving a guarded head is recorded on the unit. Every
+value type, object type, link type, action type, view, source, function and grant not named below reads as on
+version 46 in canonical JSON; `version` is `47`.
+
+1. **Properties** `unit.approval_packet_at` (`utc_time`) and `unit.approval_packet_digest` (`sha256_hex`), both
+   optional.
+2. **`record_approval_packet(unit, digest)`**: sets `approval_packet_at` to `$now` and `approval_packet_digest` to
+   `digest` on an accepted unit; a later call replaces both. Criteria `unit_not_accepted` (the unit exists and is
+   `accepted`) and `not_the_lead` (the actor's role is `lead`).
+3. **`sql_wave_exceptions(wave)`** answers rows `{kind, subject, detail}` ordered by `kind`, `subject` and `detail`
+   (at most 1000), for the units of the wave (by `wave_ref`, or without one by the integer `wave` and the intent, as
+   `sql_wave_result`) and its questions; a wave of state `blocked`, or none of that key, answers no row:
+   - `stopped`: a stopped unit; detail its `stop_cause`.
+   - `ready_waiting`: a ready unit whose `ready_at` is more than 30 minutes before `:now` and whose `waits_on` is
+     `start failed`, `no repository`, or begins `run refused: `, `tier over bar` or `dependency dropped: ` (the waits
+     the dispatcher does not clear by itself); detail the `waits_on`.
+   - `merge_refused`: an accepted unit whose newest merge at its head is closed with outcome `conflict`,
+     `check_failed`, `head_moved`, `review_missing`, `base_moved`, `needs_approval`, `held` or `failed`, and no merge
+     at that head is open; detail the outcome and the merge key.
+   - `approve` and `packet_missing`: an accepted unit whose head is guarded (`guarded` true) and not the
+     `approved_head`, with an approval packet (detail its digest) or without one (detail the head).
+   - `amended_after_stop`: a draft unit with a `stop_cause` (an amendment took it back from a stop); detail the cause.
+   - `effect_unguarded`: an accepted unit of class `effect` whose head is not guarded; detail the head.
+   - `install_failed`: a unit with a merge that shows `installed_at` and whose `install` closed `failed` or
+     `failed_restored`; detail the outcome and the install key.
+   - `finding_open`: an open finding (by `unit` or by a `subject` that is the unit) of a unit that is `done` or has a
+     merge with `installed_at`; subject the finding, detail the unit.
+   - `question_due`: an open question of the wave whose `due_at` is before `:now`; detail the `due_at`.
+4. **Grants**: `lead` gains `record_approval_packet` and `sql_wave_exceptions`, `grants[0]` gains
+   `sql_wave_exceptions` (`specs/ap/roles.md` R2).
+
+### What the store does not check
+- That the digest is that of a packet anyone read: `record_approval_packet` keeps what the Lead gives; nothing here
+  makes or reads the packet.
+- A unit's retries, a ready refused at `ap unit ready` and a running unit cut after its retry: the store holds no
+  count of retries and no refusal that was only printed, so no row reads them; a stopped unit is listed whatever its
+  retries were.
+- That `sql_wave_exceptions` is read: no rule or command calls it on this version.
+
+### The migration and the rehearsal
+`ont schema plan` from version 46 is non-breaking: it names the two properties, the action, the function and
+`/grants`, each at 0 heads. `ontology/migrate` knows version 47 (`HIGHEST = 47`, `47: empty_step`): there is no row
+to carry; `46 47` prints `{"carried": 0, "already": 0, "without_role": 0}` and `47 48` exits 2 (`unknown_pair`).
+`ontology/rehearsal.sh` installs `work@47`. The schema of version 46 is this file without the additions above; the
+rehearsal holds its bytes to the sha256 pinned above, section 22 installs it, and the schema of version 45 is read
+from it. Its section 23, in the scratch store of section 22 at version 46: the plan of version 47 is not breaking and
+names the added members; after the install and the migration, a wave of the intent with a stopped unit, a unit an
+amendment took back from a stop, a ready unit on `start failed` and one on a slot, a unit of another wave, a guarded
+accepted head and an accepted `effect` whose head is not guarded answers `amended_after_stop`, `effect_unguarded`,
+`packet_missing` and `stopped`, then 60 minutes later also `question_due` and `ready_waiting` (not the slot);
+`record_approval_packet` refuses a stopped unit (`unit_not_accepted`) and, applied, turns `packet_missing` into
+`approve` with the digest; a wave of no key and the blocked wave answer no row. The last line of standard output of
+the rehearsal is `v47 ont-sql rehearsal: ok`.
+
+
 ## Domain corpus
 `ontology/corpus.schema.json` declares the separate `corpus` domain (version 1, in the `work` schema's namespace) for
 public corpus custody and operational decisions (`publication` indexed from `palantir/index/items.jsonl` and

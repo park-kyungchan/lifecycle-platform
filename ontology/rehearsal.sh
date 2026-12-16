@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fast ont-sql v46 schema rehearsal for ontology/work.schema.json.
+# Fast ont-sql v47 schema rehearsal for ontology/work.schema.json.
 # Usage: bash ontology/rehearsal.sh /path/to/ont
 set -euo pipefail
 [[ $# == 1 ]] || { echo 'usage: rehearsal.sh /path/to/ont' >&2; exit 2; }
@@ -75,7 +75,7 @@ def created(res, kind):
     return next(e["id"] for e in res["edits"] if e["id"]["object_type"] == kind and e["change"] == "initial")
 
 
-# 1. Seed roles.json from deploy/roles.json and install work@46 into the fresh ont-sql store.
+# 1. Seed roles.json from deploy/roles.json and install work@47 into the fresh ont-sql store.
 all_roles = sorted(json.loads(ROLES_SRC.read_text(encoding="utf-8"))["principals"]["uid:0"])
 principals = {"uid:0": all_roles}
 if os.geteuid() != 0:
@@ -84,12 +84,12 @@ if os.geteuid() != 0:
 (STORE / "roles.json").chmod(0o644)
 
 schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
-assert schema["version"] == 46, schema["version"]
+assert schema["version"] == 47, schema["version"]
 inst = ok(["schema", "install", str(SCHEMA)])
-assert inst["result"]["domain"] == "work" and inst["result"]["version"] == 46 and (STORE / "work.sqlite").is_file(), inst
+assert inst["result"]["domain"] == "work" and inst["result"]["version"] == 47 and (STORE / "work.sqlite").is_file(), inst
 
 desc = ok(["describe"])
-assert desc["schema"]["work"]["version"] == 46
+assert desc["schema"]["work"]["version"] == 47
 assert len(desc["result"]["object_types"]) == len(schema["object_types"])
 assert len(desc["result"]["action_types"]) == len(schema["action_types"])
 
@@ -901,9 +901,34 @@ apply("lift_hold", "n-lift-unit", {"hold": hold_unit, "reason": "Answered.", "ow
 after = next_units("watch")
 assert (after["n-f"]["decision"], after["n-k"]["constraint"], after["n-k"]["blocker"]) == ("start_now", "write_set_wait", "n-f"), after
 
-# The schema of version 45: this file with the members version 46 removed put back where they were and their names
-# back in the grants, held to the bytes ontology/README.md pins for version 45. Sections 20 to 22 read the schemas of
-# versions 43 to 45 from it.
+# The schema of version 46: this file less the additions of version 47 (section 23), held to the bytes
+# ontology/README.md pins for version 46. Section 22 installs it.
+ADDED_47 = (("actions", "record_approval_packet"), ("functions", "sql_wave_exceptions"))
+
+
+def before_47(s):
+    b = json.loads(json.dumps(s))
+    b["version"] = 46
+    for p in ("approval_packet_at", "approval_packet_digest"):
+        del b["object_types"]["unit"]["properties"][p]
+    del b["action_types"]["record_approval_packet"]
+    del b["functions"]["sql_wave_exceptions"]
+    for g in b["grants"]:
+        for k, name in ADDED_47:
+            if name in g.get(k, []):
+                g[k] = [n for n in g[k] if n != name]
+    return b
+
+
+schema_46 = before_47(schema)
+SCHEMA_46 = STORE.parent / "work46.schema.json"
+schema_46_text = json.dumps(schema_46, indent=1, ensure_ascii=False) + "\n"
+assert hashlib.sha256(schema_46_text.encode()).hexdigest() == "b46affda6036e73384d20b0fd39b6d1c5094f16dd3fc195fa856d684b93549c3"
+SCHEMA_46.write_text(schema_46_text, encoding="utf-8")
+
+# The schema of version 45: the schema of version 46 with the members version 46 removed put back where they were and
+# their names back in the grants, held to the bytes ontology/README.md pins for version 45. Sections 20 to 22 read the
+# schemas of versions 43 to 45 from it.
 REMOVED_46 = [  # (member, the member it follows, name, its JSON on version 45), in the order of version 45
     ('value_types', 'session_risk_tier', 'session_event_kind', json.loads(r'''{"base":"string","enum":["step_run","signal_wait","signal_recv","checkpoint","error"]}''')),
     ('value_types', 'session_event_kind', 'disposition_verdict', json.loads(r'''{"base":"string","enum":["allow","defer","block","escalate","dismiss"]}''')),
@@ -942,7 +967,7 @@ def before_46(s):
     return b
 
 
-schema_45 = before_46(schema)
+schema_45 = before_46(schema_46)
 SCHEMA_45 = STORE.parent / "work45.schema.json"
 schema_45_text = json.dumps(schema_45, indent=1, ensure_ascii=False) + "\n"
 assert hashlib.sha256(schema_45_text.encode()).hexdigest() == "0fb31cc8770097328d84b4c993a989103fb2fd883fd822ab5929c0deb6b1c8b3"
@@ -1166,11 +1191,11 @@ assert [r for r in m_words if r["measure"] == "holds_lifted_by_class"] == [
 
 # 22. work@46: the object types session_event, release_plan and disposition, their links, the actions that recorded
 # them, the function sql_release_plans and the value types only they used are removed; nothing applied them. Over the
-# store above (version 45, no head of a removed type), `ont schema plan` of this file is breaking, each removal touches
-# no head and none is uncovered; the install is refused without an accepting request and done with one;
-# `ontology/migrate <store> 45 46` carries nothing and 46 47 is refused; sql_stop_disposition answers as before.
+# store above (version 45, no head of a removed type), `ont schema plan` of version 46 is breaking, each removal
+# touches no head and none is uncovered; the install is refused without an accepting request and done with one;
+# `ontology/migrate <store> 45 46` carries nothing; sql_stop_disposition answers as before.
 REMOVED_POINTERS = sorted("/%s/%s" % (member, name) for member, _, name, _ in REMOVED_46)
-plan_46 = ok(["schema", "plan", str(SCHEMA)])
+plan_46 = ok(["schema", "plan", str(SCHEMA_46)])
 assert plan_46["breaking"] is True and plan_46["uncovered"] == [], plan_46
 removals = [c for c in plan_46["changes"] if c["kind"] == "removed"]
 assert sorted(c["pointer"] for c in removals) == REMOVED_POINTERS, plan_46
@@ -1178,12 +1203,11 @@ assert all(c["breaking"] is True and c["heads"] == 0 and c["keys"] == [] and c["
 assert [c["pointer"] for c in plan_46["changes"] if c["kind"] != "removed"] == ["/grants"], plan_46
 print("work@45 -> work@46 plan: %d removed, breaking: yes, uncovered: 0, plan_sha256: %s"
       % (len(removals), plan_46["plan_sha256"]))
-refused(["schema", "install", str(SCHEMA)], "plan_not_accepted")
-inst_46 = ok(["schema", "install", str(SCHEMA), "--accepted-by", "rehearsal-46"])["result"]
+refused(["schema", "install", str(SCHEMA_46)], "plan_not_accepted")
+inst_46 = ok(["schema", "install", str(SCHEMA_46), "--accepted-by", "rehearsal-46"])["result"]
 assert inst_46["version"] == 46 and inst_46["breaking"] is True and inst_46["accepted_by"] == "rehearsal-46", inst_46
 assert inst_46["plan_sha256"] == plan_46["plan_sha256"], inst_46
 assert migrate(45, 46)[:2] == (0, {"carried": 0, "already": 0, "without_role": 0})
-assert migrate(46, 47)[:2] == (2, {"status": "unknown_pair"})
 assert ok(["describe"])["schema"]["work"]["version"] == 46
 # A describe of a name the schema lacks answers no entry of its kind (as one the reader may not read).
 for kind, names in (("object_type", ("session_event", "release_plan", "disposition")),
@@ -1197,5 +1221,93 @@ refused(["fn", "sql_release_plans"], "unknown_function", body={"parameters": {}}
 sd_46 = fn("sql_stop_disposition", {"unit": "absent"}, "deliver")
 assert sd_46["unit_key"] == "absent" and sd_46["unit_state"] == "missing", sd_46
 
-print("v46 ont-sql rehearsal: ok")
+# 23. work@47: the approval packet of a unit (approval_packet_at and approval_packet_digest, by record_approval_packet)
+# and sql_wave_exceptions, what in one wave waits for its Lead. Over the store above (version 46), `ont schema plan` of
+# this file adds the two properties, the action, the function and the grants and is not breaking; `ontology/migrate
+# <store> 46 47` carries nothing and 47 48 is refused. A wave of the intent with a stopped unit, a unit an amendment
+# took back from a stop, a ready unit on `start failed` and one on a slot, a guarded accepted head without and with a
+# packet, an accepted effect whose head is not guarded and an open question with a due_at: each in its row, the ready
+# one after 30 minutes and the question past its due_at only; a blocked wave lists nothing.
+plan_47 = ok(["schema", "plan", str(SCHEMA)])
+assert plan_47["breaking"] is False and plan_47["uncovered"] == [], plan_47
+assert all(c["breaking"] is False and c["heads"] == 0 for c in plan_47["changes"]), plan_47
+pointers_47 = {c["pointer"] for c in plan_47["changes"]}
+for added in ("/object_types/unit/properties/approval_packet_at", "/object_types/unit/properties/approval_packet_digest",
+              "/action_types/record_approval_packet", "/functions/sql_wave_exceptions", "/grants"):
+    assert added in pointers_47, (added, plan_47)
+inst_47 = ok(["schema", "install", str(SCHEMA)])["result"]
+assert inst_47["version"] == 47 and inst_47["breaking"] is False, inst_47
+assert migrate(46, 47)[:2] == (0, {"carried": 0, "already": 0, "without_role": 0})
+assert migrate(47, 48)[:2] == (2, {"status": "unknown_pair"})
+assert ok(["describe"])["schema"]["work"]["version"] == 47
+
+req_id = created(apply("record_request", "x-req", dict(req_p, words="Rehearse version 47.")), "request")
+intent_x, _ = owing_intent("rehearsal-v47")
+order_x = created(apply("record_request", "x-order", dict(req_p, words="Lead wave 7.")), "request")
+wave_x = oid("wave", "rehearsal-7")
+apply("open_wave", "x-open", dict(open_p, wave=wave_x, intent=intent_x, number=7, design_heading="Wave 7", by=order_x))
+apply("take_wave", "x-take", {"wave": wave_x, "intent": intent_x, "session": "rehearsal-lead", "lease_until": utc(NOW + 7200), "by": order_x})
+
+
+def wave_unit(key, cls="plain", running=True, wave_n=7):
+    u = oid("unit", key)
+    apply("add_unit", key + "-add", {"unit": u, "lane": "objective", "class": cls, "intent": intent_x, "objective": "A unit of wave 7.",
+                                     "wave": wave_n, "repository": "owner/repo", "write_set": ["src/" + key + "/**"],
+                                     "acceptance": [{"check": "./check", "kind": "invariant"}], "implementer": tier, "verifier": tier})
+    apply("ready_unit", key + "-ready", {"unit": u, "intent": intent_x})
+    if running:
+        apply("start_unit", key + "-start", {"unit": u, "intent": intent_x}, role="dispatch")
+    return u
+
+
+def accepted_unit(key, cls, guarded):
+    u = wave_unit(key, cls)
+    apply("record_head", key + "-head", {"unit": u, "head": head_sha, "writers": ["rehearsal-writer"], "guarded": guarded}, role="dispatch")
+    rev = created(apply("start_unit_review", key + "-rev", {"kind": "packet", "head": head_sha, "model": "fixture-model", "effort": "high",
+                                                            "prompt": "/tmp/" + key + ".md", "prompt_sha256": "d" * 64, "unit": u, "round": 1}, role="dispatch"), "review")
+    apply("close_unit_review", key + "-rev-close", {"review": rev, "verdict": "accept", "report": "/tmp/" + key + "-r.md", "report_sha256": "e" * 64,
+                                                    "session": "rehearsal-reviewer", "unit": u}, role="dispatch")
+    apply("accept_unit", key + "-acc", {"unit": u, "head": head_sha}, role="dispatch")
+    return u
+
+
+def exceptions(wave_key, now):
+    rc, out = ont_raw(["fn", "sql_wave_exceptions"], body={"parameters": {"wave": wave_key}}, now=now, role_env="lead")
+    assert rc == 0 and out.get("function") == "sql_wave_exceptions", out
+    return [(r["kind"], r["subject"], r["detail"]) for r in out["answer"]]
+
+
+x_ready = wave_unit("x-ready", running=False)
+apply("note_unit_wait", "x-ready-wait", {"unit": x_ready, "waits_on": "start failed"}, role="dispatch")
+x_slot = wave_unit("x-slot", running=False)
+apply("note_unit_wait", "x-slot-wait", {"unit": x_slot, "waits_on": "slots 1/1"}, role="dispatch")
+x_stop = wave_unit("x-stop")
+apply("stop_unit", "x-stop-stop", {"unit": x_stop, "cause": "failed_check", "detail": "The check failed."})
+x_amend = wave_unit("x-amend")
+apply("stop_unit", "x-amend-stop", {"unit": x_amend, "cause": "token_ceiling", "detail": "The ceiling."})
+apply("amend_unit", "x-amend-amend", {"unit": x_amend, "objective": "A unit of wave 7, amended.", "page_digest": "c" * 64})
+wave_unit("x-other", wave_n=8)
+apply("stop_unit", "x-other-stop", {"unit": oid("unit", "x-other"), "cause": "failed_check", "detail": "Another wave."})
+x_guard = accepted_unit("x-guard", "plain", True)
+x_effect = accepted_unit("x-effect", "effect", False)
+lead_refused("record_approval_packet", "x-packet-stopped", {"unit": x_stop, "digest": "f" * 64}, "unit_not_accepted")
+due = utc(NOW + 1200)
+apply("ask_question", "x-ask", {"question": oid("question", "x-q"), "wave": wave_x, "from": "rehearsal-lead", "to": "user",
+                                "class": "decision", "text": "Merge wave 7?", "due_at": due})
+
+base_rows = [("amended_after_stop", "x-amend", "token_ceiling"), ("effect_unguarded", "x-effect", head_sha),
+             ("packet_missing", "x-guard", head_sha), ("stopped", "x-stop", "failed_check")]
+assert exceptions("rehearsal-7", NOW) == base_rows, exceptions("rehearsal-7", NOW)
+late = sorted(base_rows + [("question_due", "x-q", due), ("ready_waiting", "x-ready", "start failed")])
+assert exceptions("rehearsal-7", NOW + 3600) == late, exceptions("rehearsal-7", NOW + 3600)
+apply("record_approval_packet", "x-packet", {"unit": x_guard, "digest": "f" * 64})
+x_fields = fields_of(x_guard)
+assert x_fields["approval_packet_digest"] == "f" * 64 and x_fields["approval_packet_at"] == utc(), x_fields
+packed = [("approve", "x-guard", "f" * 64) if r[0] == "packet_missing" else r for r in base_rows]
+assert exceptions("rehearsal-7", NOW) == sorted(packed), exceptions("rehearsal-7", NOW)
+assert exceptions("absent", NOW) == []
+apply("block_wave", "x-block", {"wave": wave_x, "reason": "Waits for the user."})
+assert exceptions("rehearsal-7", NOW + 3600) == []
+
+print("v47 ont-sql rehearsal: ok")
 PY
