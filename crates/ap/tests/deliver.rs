@@ -81,6 +81,63 @@ fn output_locked(cmd: &mut Command) -> std::io::Result<Output> {
 fn status_locked(cmd: &mut Command) -> std::io::Result<ExitStatus> {
     spawn_locked(cmd)?.wait()
 }
+/// Runs `program` with `argv` and optional JSON `input` under `ap::host::LAUNCH` via `marked`,
+/// matching `Host::call`'s `Reply` shape while preventing any child from inheriting another
+/// test's `AP_DELIVER_LOCK` descriptor across fork-to-exec or installer launches.
+fn call_locked(program: &str, argv: &[String], input: &Value) -> Answer {
+    use std::os::unix::process::ExitStatusExt;
+    let failed = || Failure {
+        code: "process_failed",
+        field: program.into(),
+        detail: Value::Null,
+    };
+    let mut cmd = marked(program);
+    cmd.args(argv);
+    let out = if input.is_null() {
+        output_locked(&mut cmd).map_err(|_| failed())?
+    } else {
+        let body = serde_json::to_vec(input).map_err(|_| failed())?;
+        let mut child = spawn_locked(
+            cmd.stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        )
+        .map_err(|_| failed())?;
+        if let Some(mut stdin) = child.stdin.take() {
+            std::io::Write::write_all(&mut stdin, &body).map_err(|_| failed())?;
+        }
+        child.wait_with_output().map_err(|_| failed())?
+    };
+    let exit = out
+        .status
+        .code()
+        .or_else(|| out.status.signal().map(|n| 128 + n));
+    let bytes = if out.stdout.is_empty() {
+        out.stderr
+    } else {
+        out.stdout.clone()
+    };
+    Ok(Reply {
+        success: out.status.success(),
+        exit,
+        bytes,
+        stdout: out.stdout,
+    })
+}
+/// Real `System` for R75 scratch-repo calls that synchronizes every subprocess spawn with
+/// `ap::host::LAUNCH` so parallel `deliver` tests never inherit another test's deliver lock.
+struct LockedHost;
+impl System for LockedHost {
+    fn call(&mut self, program: &str, args: &[String], input: &Value, _ms: u64) -> Answer {
+        call_locked(program, args, input)
+    }
+    fn cwd(&self) -> std::io::Result<PathBuf> {
+        Host.cwd()
+    }
+    fn environment(&self) -> Vec<(String, String)> {
+        Host.environment()
+    }
+}
 
 static NEXT: AtomicU32 = AtomicU32::new(0);
 const TARGET: &str = "/usr/local/bin/ap";
@@ -837,7 +894,7 @@ impl W {
                 let real_canon = std::fs::canonicalize(&real_obj).unwrap_or(real_obj);
                 if alt_canon == real_canon {
                     self.temp_owner.insert(temp_dir, fake_clone.clone());
-                    return Host.call("/usr/bin/env", a, body, ms);
+                    return call_locked("/usr/bin/env", a, body);
                 }
             }
             let clone = self.p(&format!("state/{}", self.name));
@@ -860,7 +917,7 @@ impl W {
             }
             let mut rewritten = a.to_vec();
             rewritten[git_pos + 2] = real_dir;
-            return Host.call("/usr/bin/env", &rewritten, body, ms);
+            return call_locked("/usr/bin/env", &rewritten, body);
         }
         self.git(git_args, ms)
     }
@@ -9251,11 +9308,11 @@ fn r75_tree_function_and_accepts_cli_on_real_scratch_repo() {
     ];
     for &(dir, commit, want_tree, want_exit) in cases {
         assert_eq!(
-            ap::accept::tree(&mut Host, dir, commit),
+            ap::accept::tree(&mut LockedHost, dir, commit),
             want_tree,
             "accept::tree({dir}, {commit})"
         );
-        let (v, exit) = accepts_request(&mut Host, dir, commit);
+        let (v, exit) = accepts_request(&mut LockedHost, dir, commit);
         assert_eq!(
             (v, exit),
             (
@@ -9350,7 +9407,7 @@ fn r75_local_git_config_and_replace_objects_cannot_change_merge_tree() {
     let merge_commit = r75_git_ok(&repo, &["rev-parse", "HEAD"]);
     let merge_tree_id = r75_git_ok(&repo, &["rev-parse", &format!("{merge_commit}^{{tree}}")]);
     assert_eq!(
-        ap::accept::merge_tree(&mut Host, &repo, &main_tip, &pr),
+        ap::accept::merge_tree(&mut LockedHost, &repo, &main_tip, &pr),
         ap::accept::MergeTree::Tree(merge_tree_id)
     );
 
@@ -9379,14 +9436,14 @@ fn r75_local_git_config_and_replace_objects_cannot_change_merge_tree() {
         temp_dirs: Vec<String>,
     }
     impl System for EnvCheck {
-        fn call(&mut self, program: &str, args: &[String], input: &Value, ms: u64) -> Answer {
+        fn call(&mut self, program: &str, args: &[String], input: &Value, _ms: u64) -> Answer {
             self.seen_calls.push((program.to_owned(), args.to_vec()));
             if let Some(dir) = args.iter().find_map(|a| a.strip_prefix("GIT_DIR="))
                 && !self.temp_dirs.iter().any(|d| d == dir)
             {
                 self.temp_dirs.push(dir.to_owned());
             }
-            Host.call(program, args, input, ms)
+            call_locked(program, args, input)
         }
     }
     let mut env_check = EnvCheck {
@@ -9580,13 +9637,13 @@ fn r75_decision7_isolation_temp_bare_repo_and_positive_control() {
         temps: Vec<String>,
     }
     impl System for TempRecorder {
-        fn call(&mut self, program: &str, args: &[String], input: &Value, ms: u64) -> Answer {
+        fn call(&mut self, program: &str, args: &[String], input: &Value, _ms: u64) -> Answer {
             if let Some(dir) = args.iter().find_map(|a| a.strip_prefix("GIT_DIR="))
                 && !self.temps.iter().any(|d| d == dir)
             {
                 self.temps.push(dir.to_owned());
             }
-            Host.call(program, args, input, ms)
+            call_locked(program, args, input)
         }
     }
     let assert_m1_m2 = |label: &str| {

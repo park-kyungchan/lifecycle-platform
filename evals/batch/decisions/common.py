@@ -94,6 +94,7 @@ class Vocab:
         self.views = set(schema.get("views") or {})
         self.roles = {g["role"] for g in schema.get("grants") or [] if isinstance(g, dict) and isinstance(g.get("role"), str)}
         self.enums = {k: v.get("enum") for k, v in (schema.get("value_types") or {}).items() if isinstance(v, dict)}
+        self.schema = schema
 
     def enum(self, name):
         values = self.enums.get(name)
@@ -152,8 +153,13 @@ def store_failed():
     return L.Refuse("store_failed", exit_code=3)
 
 
+# Every search asks the export projection: no property the schema marks restricted reaches an item (lib.py,
+# EXPORT; evals/batch/README.md, the export rule).
+READ = {"export": True}
+
+
 def search(engine, object_type, where):
-    found = engine.search(object_type, where)
+    found = engine.search(object_type, where, READ)
     if found is None:
         raise store_failed()
     return dict(found)
@@ -208,13 +214,15 @@ class Store:
         bounds = {"outcome": "applied", "since": since + "T00:00:00Z", "until": after + "T00:00:00Z", "limit": 1000}
         self.rows = {}
         for action, _ in LOG_KINDS:
+            # `ont log` refuses export: a row keeps only the parameters that write no restricted property.
+            keep = L.exportable_parameters(vocab.schema, action)
             rows = log_rows(engine, {"action_type": action, **bounds, "parameters": True})
             for row in rows:
                 params = row.get("parameters") if isinstance(row, dict) else None
                 if not isinstance(params, dict) or not isinstance(row.get("action_id"), str) \
                         or not isinstance(row.get("submitted_at"), str):
                     raise store_failed()
-            self.rows[action] = rows
+            self.rows[action] = [L.scrub_parameters(row, keep) for row in rows]
         # Every applied action of the window, without parameters: only the objects its edits name are counted.
         self.touches = collections.Counter()
         for row in log_rows(engine, bounds):
@@ -312,9 +320,9 @@ def make_items(store, academy, since, until):
             continue
         refs = [f.get(p) for p in ("intent", "unit", "finding", "subject")]
         add("request", nk, f["said_at"], first_ref(f, "subject", "unit", "finding", "intent"), refs,
-            [f.get("topic"), f.get("record"), f.get("reading")],
+            [f.get("topic"), f.get("record")],
             [("request_kind", f.get("kind")), ("status", f.get("status")), ("route", f.get("route")),
-             ("reading", f.get("reading"))])
+             ("topic", f.get("topic"))])
 
     for nk, f in sorted(s.reviews.items()):
         if f.get("status") != "closed" or not in_window(f.get("closed_at"), since, until):
@@ -353,9 +361,9 @@ def make_items(store, academy, since, until):
             continue
         subject = first_ref(f, "subject", "unit", "intent")
         add("hold_lift", nk, f["lifted_at"], subject, [f.get(p) for p in ("subject", "unit", "intent")],
-            [f.get("effect"), f.get("until"), f.get("scope"), f.get("lift_reason")],
-            [("subject_type", subject[0] if subject else None), ("effect", f.get("effect")),
-             ("until", f.get("until")), ("scope", f.get("scope")), ("lift_reason", f.get("lift_reason"))])
+            [f.get("until"), f.get("scope")],
+            [("subject_type", subject[0] if subject else None), ("until", f.get("until")),
+             ("scope", f.get("scope"))])
 
     for action, kind in LOG_KINDS:
         for row in s.rows[action]:
@@ -378,9 +386,9 @@ def make_items(store, academy, since, until):
             else:
                 subject = ref(p.get("subject"))
                 add(kind, row["action_id"], at, subject, [p.get("subject")],
-                    [p.get("effect"), p.get("until"), p.get("scope")],
-                    [("subject_type", subject[0] if subject else None), ("effect", p.get("effect")),
-                     ("until", p.get("until")), ("scope", p.get("scope"))])
+                    [p.get("until"), p.get("scope")],
+                    [("subject_type", subject[0] if subject else None), ("until", p.get("until")),
+                     ("scope", p.get("scope"))])
     items.sort(key=lambda i: (i["at"], i["key"]))
     return items
 
@@ -390,8 +398,8 @@ def tenth_of(key):
 
 
 # The request.
-LIMITS = {"reading": 1000, "reason": 1000, "summary": 300, "finding": 300, "criterion": 300, "lift_reason": 300,
-          "effect": 300, "until": 300, "scope": 200}
+LIMITS = {"reason": 1000, "summary": 300, "finding": 300, "criterion": 300, "topic": 120, "until": 300,
+          "scope": 200}
 
 
 def block(item):

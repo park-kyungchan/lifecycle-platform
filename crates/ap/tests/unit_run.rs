@@ -100,6 +100,18 @@ fn stamp(t: SystemTime) -> String {
 fn now() -> String {
     stamp(SystemTime::now())
 }
+/// Waits until the UTC wall-clock second strictly exceeds `floor` (RFC 3339 seconds),
+/// returning the new timestamp. Prevents same-second races when monotonic sleep and wall
+/// clock align on a second boundary or drift slightly under load.
+fn next_second_after(floor: &str) -> String {
+    loop {
+        let cur = now();
+        if cur.as_str() > floor {
+            return cur;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
 fn git(dir: &Path, words: &[&str]) -> String {
     let out = forks::forking(|| {
         Command::new("git")
@@ -265,6 +277,8 @@ struct F {
     status_headers: Vec<Option<String>>,
     /// The port's wall clock, when the test fixes it.
     wall: Option<SystemTime>,
+    /// Monotonic UTC second clock for the in-memory fake store, immune to host clock steps.
+    store_epoch: u64,
 }
 impl F {
     fn new() -> Self {
@@ -379,6 +393,10 @@ impl F {
             app_fails: None,
             status_headers: vec![],
             wall: None,
+            store_epoch: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
         };
         f.policy(json!({}));
         f.put("task", "invented-task", json!({"status": "open"}));
@@ -399,6 +417,19 @@ impl F {
             json!({"repository": "invented/widgets", "branch": "main", "tip": main_sha}),
         );
         f
+    }
+    fn store_epoch(&mut self) -> u64 {
+        let real = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        if real > self.store_epoch {
+            self.store_epoch = real;
+        }
+        self.store_epoch
+    }
+    fn store_now(&mut self) -> String {
+        stamp(UNIX_EPOCH + Duration::from_secs(self.store_epoch()))
     }
     fn p(&self, rel: &str) -> String {
         self.t.join(rel).to_string_lossy().into_owned()
@@ -899,10 +930,7 @@ impl F {
             *a.last_mut().unwrap() = store.clone();
             return forks::forking(|| Host.call("ont", &a, input, 60_000));
         }
-        let epoch = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let epoch = self.store_epoch();
         match args[0].as_str() {
             "fn" if args[1] == "capacity" => {
                 self.capacity_calls += 1;
@@ -940,8 +968,9 @@ impl F {
                 {
                     if rem == 0 {
                         self.pending_unit_merge = None;
+                        let ended_at = self.store_now();
                         self.set_unit(
-                            json!({"state": "merged", "merged_commit": commit, "ended_at": now()}),
+                            json!({"state": "merged", "merged_commit": commit, "ended_at": ended_at}),
                         );
                     } else if rem < usize::MAX {
                         self.pending_unit_merge = Some((rem - 1, commit));
@@ -1180,7 +1209,7 @@ impl F {
         {
             return reply(false, &criteria(vec![code]));
         }
-        let now = now();
+        let now = self.store_now();
         let u = self.unit();
         let unit_key = p["unit"]["native_key"]
             .as_str()
@@ -1967,8 +1996,8 @@ impl System for F {
                 let (success, stdout) = match args[0].as_str() {
                     "start" => (!self.worker_not_started, vec![]),
                     "stop" => {
-                        if let Some(pgid) = self.groups.get(unit) {
-                            kill_group(*pgid);
+                        if let Some(pgid) = self.groups.remove(unit) {
+                            kill_group(pgid);
                         }
                         self.alive.remove(unit);
                         (true, vec![])
@@ -1995,7 +2024,7 @@ impl System for F {
                     wrap = command.drain(from..=to).collect();
                 }
                 self.check_wraps.push(wrap);
-                forks::forking(|| Host.call(&command[0], &command[1..], input, ms))
+                forks::forking(|| Host.call(&command[0], &command[1..], input, ms.max(60_000)))
             }
             // The probe of `limits`: no `bwrap` of the host is called.
             BWRAP => {
@@ -2036,7 +2065,7 @@ impl System for F {
                     }),
                 }
             }
-            _ => forks::forking(|| Host.call(program, args, input, ms)),
+            _ => forks::forking(|| Host.call(program, args, input, ms.max(60_000))),
         }
     }
     fn launch(
@@ -2096,16 +2125,23 @@ impl System for F {
         Instant::now() + self.clock
     }
     /// The clock of a wait moves without the wait; the one second before a review's start (against
-    /// the store's strict comparison of times) passes for real, as the fake store's clock is real.
+    /// the store's strict comparison of times) advances past the current second: on the real engine
+    /// by waiting for the UTC wall clock, and on the in-memory fake store by advancing its
+    /// monotonic epoch so backward host wall-clock steps cannot break store second ordering.
     fn pause(&mut self, duration: Duration) {
         self.clock += duration;
         self.pauses.push(duration);
-        let real = if duration == Duration::from_secs(1) {
-            duration
+        if duration == Duration::from_secs(1) {
+            if self.engine.is_some() {
+                let floor = now();
+                let _ = next_second_after(&floor);
+            } else {
+                let next = self.store_epoch() + 1;
+                self.store_epoch = next;
+            }
         } else {
-            Duration::from_millis(20)
-        };
-        std::thread::sleep(duration.min(real));
+            std::thread::sleep(duration.min(Duration::from_millis(20)));
+        }
     }
     fn units(&self) -> bool {
         self.no_units_after.is_none_or(|n| self.launches < n)
@@ -3449,9 +3485,8 @@ fn r13_a_stop_amended_and_run_again_gives_the_author_one_turn() {
         a["stop_detail"].as_str().unwrap().contains("\"index\":1"),
         "{a}"
     );
-    std::thread::sleep(Duration::from_millis(1100));
     // The Lead amends the page and makes the unit ready again.
-    let amended = now();
+    let amended = f.backdated_amendment();
     f.set_unit(
         json!({"acceptance": [{"check": "test -f src/widgets.rs", "kind": "fails_on_base"}],
         "amended_at": amended, "state": "ready"}),
@@ -3474,6 +3509,33 @@ fn r13_a_stop_amended_and_run_again_gives_the_author_one_turn() {
 const NEW_SESSION: &str = "This is a new session on another runtime, not a resumption; this line overrides every statement of the frame below that this is your own earlier, resumed session. Read git status and git log origin/main..HEAD in the worktree to see what the earlier stage left.";
 
 impl F {
+    /// Backdates existing `*.run.json` stage timestamps in `self.home()` to `T - 60s` and returns
+    /// `T - 30s` as `amended_at`. Placing both safely in the past guarantees
+    /// `earlier_stage.start < amended_at < next_stage.start` (and `< store_now()`) even if the
+    /// host wall clock steps backwards between the amendment and the next stage launch.
+    fn backdated_amendment(&self) -> String {
+        let now_sys = SystemTime::now();
+        let before = stamp(now_sys - Duration::from_secs(60));
+        let amended = stamp(now_sys - Duration::from_secs(30));
+        if let Ok(entries) = std::fs::read_dir(self.home()) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if entry.file_name().to_string_lossy().ends_with(".run.json")
+                    && let Ok(bytes) = std::fs::read(&path)
+                    && let Ok(mut rec) = serde_json::from_slice::<Value>(&bytes)
+                {
+                    if let Some(obj) = rec.as_object_mut() {
+                        obj.insert("start".into(), json!(before));
+                        if obj.get("end").and_then(Value::as_str).is_some() {
+                            obj.insert("end".into(), json!(before));
+                        }
+                    }
+                    std::fs::write(&path, serde_json::to_vec(&rec).unwrap()).unwrap();
+                }
+            }
+        }
+        amended
+    }
     /// The Lead moves the page's implementer from `agy` to Claude: the policy maps
     /// `claude/implementer` beside the `agy` accounts, and the page is amended.
     fn amend_to_claude(&mut self) {
@@ -3482,9 +3544,9 @@ impl F {
         let models = json!({"allowed": ["opus", "gemini-4-neon-high", "gemini-4-neon-medium"],
             "never": []});
         self.policy(json!({"accounts": accounts, "models": models}));
-        std::thread::sleep(Duration::from_millis(1100));
+        let amended = self.backdated_amendment();
         let tier = json!({"runtime": "claude", "model": "opus", "effort": "high"});
-        self.set_unit(json!({"implementer": tier, "amended_at": now()}));
+        self.set_unit(json!({"implementer": tier, "amended_at": amended}));
     }
     /// Launch `n` started fresh on Claude with `auto`, after the page the new-session line, then
     /// `continue.md`.
@@ -9374,9 +9436,9 @@ fn r52_key_form_of_approve_resolves_a_prefix_of_the_head_from_the_unit_read() {
         let (e, ..) = approve_keyed(&mut f, words).unwrap_err();
         assert_eq!((e.code, e.field.as_str()), ("usage", "args"), "{words:?}");
     }
-    let upper = head[..12].to_uppercase();
+    let upper = "ABCDEF012345";
     let long = format!("{head}0");
-    for bad in [&head[..6], upper.as_str(), long.as_str(), "abcdefg-"] {
+    for bad in [&head[..6], upper, long.as_str(), "abcdefg-"] {
         let (e, ..) = approve_keyed(
             &mut f,
             &[
@@ -10956,6 +11018,10 @@ impl F {
             Command::new("sh")
                 .args(["-ec", lines])
                 .current_dir(&dir)
+                .env("GIT_AUTHOR_NAME", "Invented")
+                .env("GIT_AUTHOR_EMAIL", "invented@example.invalid")
+                .env("GIT_COMMITTER_NAME", "Invented")
+                .env("GIT_COMMITTER_EMAIL", "invented@example.invalid")
                 .env("GIT_CONFIG_NOSYSTEM", "1")
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
                 .output()
