@@ -146,6 +146,11 @@ const BASE_POLL: Duration = Duration::from_secs(10);
 const FLAKY: &str = "flaky-check-";
 /// The bound of a flaky finding's summary (R56).
 const SUMMARY: usize = 600;
+/// The required check of the hosting service whose run on the base R57 reads, the App that must
+/// have made it (GitHub Actions), and the bound of that read.
+const BASE_CI_CHECK: &str = "rust";
+const BASE_CI_APP: u64 = 15_368;
+const BASE_CI_MS: u64 = 30_000;
 /// How one `ap check` of R17, R56 or R57 ended: its exit (null without one), whether it passed,
 /// whether it is a platform end (no test result), and its output.
 struct CheckEnd {
@@ -153,6 +158,9 @@ struct CheckEnd {
     passed: bool,
     platform: bool,
     output: Vec<u8>,
+    /// `output` with each Cargo `Running` header of standard error put back before the section of
+    /// standard output it began (see `paired`), so that a failed test meets its binary.
+    paired: Vec<u8>,
 }
 impl CheckEnd {
     /// The run's first, failed, check of R17.
@@ -161,6 +169,7 @@ impl CheckEnd {
             exit,
             passed: false,
             platform: false,
+            paired: Vec::new(),
             output,
         }
     }
@@ -171,6 +180,7 @@ impl CheckEnd {
             Ok(r) => {
                 let platform =
                     !r.success && (r.exit.is_none() || platform_end(r.exit, &stdout, &stderr));
+                let paired = paired(&stdout, &stderr);
                 let mut output = stdout;
                 output.extend(stderr);
                 if output.is_empty() {
@@ -180,6 +190,7 @@ impl CheckEnd {
                     exit: r.exit.map(Value::from).unwrap_or(Value::Null),
                     passed: r.success,
                     platform,
+                    paired,
                     output,
                 }
             }
@@ -187,6 +198,7 @@ impl CheckEnd {
                 exit: Value::Null,
                 passed: false,
                 platform: true,
+                paired: Vec::new(),
                 output: f.code.as_bytes().to_vec(),
             },
         }
@@ -326,6 +338,11 @@ fn flaky_finding(repo: &str, unit: &str, lines: &[(String, String)]) -> (String,
         }
     }
     let tail = format!(" failed once and passed on the rerun, unit {unit}");
+    (key, bounded(&names, &tail))
+}
+/// `flaky check: <names><tail>`, as many names as keep it within 600 bytes, the rest counted as
+/// ` and <k> more` (R56, R57).
+fn bounded(names: &[&str], tail: &str) -> String {
     let mut kept = names.len();
     loop {
         let mut shown = names[..kept].join(", ");
@@ -334,9 +351,215 @@ fn flaky_finding(repo: &str, unit: &str, lines: &[(String, String)]) -> (String,
         }
         let summary = format!("flaky check: {shown}{tail}");
         if summary.len() <= SUMMARY || kept == 0 {
-            return (key, summary);
+            return summary;
         }
         kept -= 1;
+    }
+}
+/// A test binary's header line of Cargo's standard error (`Running ...`, `Doc-tests ...`).
+fn cargo_header(line: &str) -> bool {
+    let line = line.trim_start();
+    line.starts_with("Running ") || line.starts_with("Doc-tests ")
+}
+/// Whether a line of a test binary's standard output opens its section (`running 3 tests`).
+fn section_start(line: &str) -> bool {
+    let n = line.strip_prefix("running ");
+    n.and_then(|n| n.strip_suffix(" tests").or_else(|| n.strip_suffix(" test")))
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+/// The two streams of one `ap check` as one text in which a test meets its binary (R57): Cargo
+/// writes `Running ...` to standard error and the tests' lines to standard output, one section per
+/// binary in the order of those headers, so the n-th header goes before the n-th `running N tests`
+/// line, and the other lines of standard error follow. Without a header, the streams in a row.
+fn paired(stdout: &[u8], stderr: &[u8]) -> Vec<u8> {
+    let (out, err) = (
+        String::from_utf8_lossy(stdout),
+        String::from_utf8_lossy(stderr),
+    );
+    let (headers, rest): (Vec<&str>, Vec<&str>) = err.split('\n').partition(|l| cargo_header(l));
+    let mut headers = headers.into_iter();
+    let mut text = String::new();
+    for line in out.split('\n') {
+        if section_start(line.strip_suffix('\r').unwrap_or(line))
+            && let Some(h) = headers.next()
+        {
+            text.push_str(h);
+            text.push('\n');
+        }
+        text.push_str(line);
+        text.push('\n');
+    }
+    for line in rest {
+        text.push_str(line);
+        text.push('\n');
+    }
+    text.into_bytes()
+}
+/// The names of the failed tests of an output (R57), each as the key's hash reads a line: runs that
+/// begin with `/tmp/` and durations replaced by `X`, so that two runs of one test name it alike.
+fn test_names(output: &[u8]) -> std::collections::BTreeSet<String> {
+    let lines = failed_tests(output).into_iter();
+    lines.map(|(_, name)| normalized(&name)).collect()
+}
+/// The command, after `ap check <dir> --`, that runs again only the failed test of one line (R57),
+/// or `None` when no command selects exactly that test. `binary` is the selector of the test
+/// binary of the last Cargo `Running` line.
+fn rerun_command(line: &str, binary: &Option<Vec<String>>) -> Option<Vec<String>> {
+    let words = |w: &[&str]| w.iter().map(|w| (*w).to_owned()).collect::<Vec<String>>();
+    let cargo = line
+        .strip_prefix("test ")
+        .and_then(|l| l.strip_suffix(" ... FAILED"));
+    if let Some(name) = cargo {
+        let mut c = words(&["cargo", "test", "--locked"]);
+        c.extend(binary.clone()?);
+        c.extend(words(&["--", "--exact", name]));
+        return Some(c);
+    }
+    let name = line
+        .strip_prefix("FAIL: ")
+        .or_else(|| line.strip_prefix("ERROR: "))?;
+    let method = name.split(' ').next().filter(|m| m.starts_with("test"))?;
+    let inner = name.split_once('(')?.1.split_once(')')?.0;
+    let id = match inner.ends_with(&format!(".{method}")) {
+        true => inner.to_owned(),
+        false => format!("{inner}.{method}"),
+    };
+    let mut c = words(&["python3", "-m", "unittest"]);
+    c.push(id);
+    Some(c)
+}
+/// A unittest command as `rerun_command` made it, with its id led by the package (`ci.`) when its
+/// module is no module of the copy's root but the file `<module>.py` of a directory of the copy
+/// (`unittest discover -s <dir>` puts that directory on the path, so the name in its output has no
+/// prefix, and `python3 -m unittest` at the root cannot import it); the prefix, with its dot, is
+/// returned too (empty when none). Any other command is returned as it is.
+fn package_qualified(command: &[String], copy: &str) -> (Vec<String>, String) {
+    let same = (command.to_vec(), String::new());
+    let [python, m, unittest, id] = command else {
+        return same;
+    };
+    if python != "python3" || m != "-m" || unittest != "unittest" {
+        return same;
+    }
+    let module = id.split('.').next().unwrap_or(id);
+    let root = std::path::Path::new(copy);
+    if root.join(format!("{module}.py")).is_file() || root.join(module).is_dir() {
+        return same;
+    }
+    let mut dirs: Vec<String> = std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().join(format!("{module}.py")).is_file())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|d| !d.starts_with('.') && !d.contains('.') && !d.contains('-'))
+        .collect();
+    dirs.sort();
+    match dirs.first() {
+        Some(d) => {
+            let prefix = format!("{d}.");
+            let qualified = vec![
+                python.clone(),
+                m.clone(),
+                unittest.clone(),
+                format!("{prefix}{id}"),
+            ];
+            (qualified, prefix)
+        }
+        None => same,
+    }
+}
+/// The selector of the test binary a Cargo `Running` line names: `--test <name>` of
+/// `tests/<name>.rs`, `--lib` of a library's unit tests, `--bin <name>` of a binary's.
+fn cargo_binary(line: &str) -> Option<Vec<String>> {
+    let rest = line.trim_start().strip_prefix("Running ")?;
+    let (source, built) = rest.split_once(" (")?;
+    let file = built.trim_end_matches(')').rsplit('/').next()?;
+    let crate_name = file.rsplit_once('-').map_or(file, |(n, _)| n);
+    let selector = |a: &str, b: &str| vec![a.to_owned(), b.to_owned()];
+    if let Some(t) = source.strip_prefix("unittests ") {
+        return Some(match t.trim() {
+            "src/lib.rs" => vec!["--lib".to_owned()],
+            _ => selector("--bin", crate_name),
+        });
+    }
+    let path = source.strip_prefix("tests/")?;
+    let name = path.split('/').next()?.trim_end_matches(".rs");
+    Some(selector("--test", name))
+}
+/// The failed tests of an output (R57), by name as `test_names` has it, each with the command that
+/// runs again only that test (`None` when none does), the first line of a name deciding.
+fn named_tests(output: &[u8]) -> std::collections::BTreeMap<String, Option<Vec<String>>> {
+    let mut found = std::collections::BTreeMap::new();
+    let mut binary = None;
+    for line in String::from_utf8_lossy(output).split('\n') {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if let Some(b) = cargo_binary(line) {
+            binary = Some(b);
+        } else if line.trim_start().starts_with("Doc-tests ") {
+            binary = None;
+        } else if let Some(name) = failed_test(line) {
+            let command = rerun_command(line, &binary);
+            let entry = found.entry(normalized(name)).or_insert(None);
+            *entry = entry.take().or(command);
+        }
+    }
+    found
+}
+/// The key and the summary of the finding of the tests that failed at the head and at a base whose
+/// required CI passed (R57).
+fn known_finding(
+    repo: &str,
+    unit: &str,
+    base: &str,
+    names: &std::collections::BTreeSet<String>,
+) -> (String, String) {
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let hashed = format!("{repo}\n{base}\n{}", names.join("\n"));
+    let key = format!("{FLAKY}{}-{unit}", hex12(&hashed));
+    let tail = format!(
+        " failed on this host at the head and at the base {base}, whose required CI passed on \
+         the hosting service; the pull request's CI decides them, unit {unit}"
+    );
+    (key, bounded(&names, &tail))
+}
+/// The state of the required check `rust` of GitHub Actions on `commit` as the hosting service
+/// reads it (R57): `green` when its newest run completed with `success`; `red`, `pending`,
+/// `missing` or `unreadable` otherwise.
+fn base_ci(s: &mut impl System, repo: &str, commit: &str) -> &'static str {
+    let path = format!("repos/{repo}/commits/{commit}/check-runs?per_page=100");
+    let read = s.call("gh", &args(&["api", &path]), &Value::Null, BASE_CI_MS);
+    let Some(v) = read
+        .ok()
+        .filter(|r| r.success)
+        .and_then(|r| serde_json::from_slice::<Value>(&r.stdout).ok())
+    else {
+        return "unreadable";
+    };
+    let Some(runs) = v["check_runs"].as_array() else {
+        return "unreadable";
+    };
+    let actions = |r: &Value| match r["app"]["id"].as_u64() {
+        Some(id) => id == BASE_CI_APP,
+        None => r["app"]["slug"] == "github-actions",
+    };
+    let order = |(i, r): &(usize, &Value)| {
+        let text = |k: &str| r[k].as_str().unwrap_or_default().to_owned();
+        (
+            text("completed_at"),
+            text("started_at"),
+            r["id"].as_u64(),
+            *i,
+        )
+    };
+    let newest = (runs.iter().enumerate())
+        .filter(|(_, r)| r["name"] == BASE_CI_CHECK && actions(r))
+        .max_by_key(order);
+    match newest {
+        None => "missing",
+        Some((_, r)) if r["status"] != "completed" => "pending",
+        Some((_, r)) if r["conclusion"] == "success" => "green",
+        Some(_) => "red",
     }
 }
 /// A refusal (R25): exit 2 before the run applied anything, else 3.
@@ -1055,6 +1278,9 @@ struct Done {
     guarded: Option<(String, bool)>,
     /// Whether this call already triggered one automatic `gh run rerun <id> --failed` on a `check_not_started` resume.
     reran_not_started: bool,
+    /// The tests this call let fail on this host at a head because they failed at a base whose
+    /// required CI passed (R57), their names as the key's hash reads them.
+    known_base_failures: std::collections::BTreeSet<String>,
 }
 /// The heads this call's own fixer and updates moved, one after the other, from the head `from`
 /// (R19).
@@ -3174,12 +3400,27 @@ impl Run {
     /// `ap check <dir>` with its standard output and standard error in two files of the unit's
     /// directory (R56, R57), within the bound of the local check.
     fn split_check(&mut self, s: &mut impl System, what: &str, dir: &str) -> CheckEnd {
+        self.split_command(s, what, dir, &[])
+    }
+    /// `ap check <dir> -- <command>` as `split_check` runs `ap check <dir>` (R57): the command
+    /// empty means the whole check.
+    fn split_command(
+        &mut self,
+        s: &mut impl System,
+        what: &str,
+        dir: &str,
+        command: &[String],
+    ) -> CheckEnd {
         self.done.local_checks += 1;
         let name = format!("{}-{what}-{}.check", self.prefix, self.done.local_checks);
         let out = self.home.join(format!("{name}.out"));
         let err = self.home.join(format!("{name}.err"));
         let (o, e) = (out.to_string_lossy(), err.to_string_lossy());
-        let argv = args(&["-c", SPLIT_CHECK, "sh", &o, &e, "ap", "check", dir]);
+        let mut argv = args(&["-c", SPLIT_CHECK, "sh", &o, &e, "ap", "check", dir]);
+        if !command.is_empty() {
+            argv.push("--".to_owned());
+            argv.extend(command.iter().cloned());
+        }
         let res = s.call("sh", &argv, &Value::Null, LOCAL_CHECK_MS);
         let stdout = std::fs::read(&out).unwrap_or_default();
         let stderr = std::fs::read(&err).unwrap_or_default();
@@ -3259,7 +3500,6 @@ impl Run {
             return stop("git_failed", step);
         }
         let checked = self.split_check(s, "base", &copy);
-        drop(lock);
         if checked.platform {
             return stop(
                 "check_failed",
@@ -3267,6 +3507,12 @@ impl Run {
             );
         }
         if !checked.passed {
+            let ends = [first, rerun, &checked];
+            let known = self.known_base(s, head, &base, &copy, ends)?;
+            drop(lock);
+            if known {
+                return Ok(());
+            }
             let key = format!(
                 "base-check-failed-{}",
                 hex12(&format!("{}\n{base}", self.repo))
@@ -3283,6 +3529,63 @@ impl Run {
             "base": {"commit": base, "exit": 0}});
         more["exit"] = first.exit.clone();
         stop("check_failed", rerun.detail(at, more))
+    }
+    /// A failed base check whose required CI on the hosting service passed (R57): false when that CI
+    /// is not green or the base's output names no failed test, so that `base_check_failed` stands.
+    /// Else only the head's failed tests are run again on the base copy, each alone, never a binary
+    /// or a suite: a head with a failed test that is no known base failure (one the base's output
+    /// does not name, or that passes there again) or with a failed step that names no test stops
+    /// `check_failed` with scope `diff`; else the finding of the known tests is opened or seen
+    /// again, they are recorded, and the unit goes on (true).
+    fn known_base(
+        &mut self,
+        s: &mut impl System,
+        head: &str,
+        base: &str,
+        copy: &str,
+        [first, rerun, checked]: [&CheckEnd; 3],
+    ) -> Step<bool> {
+        if base_ci(s, &self.repo, base) != "green" {
+            return Ok(false);
+        }
+        let on_base = named_tests(&checked.paired);
+        if on_base.is_empty() {
+            return Ok(false);
+        }
+        let at = json!({"head": head, "local": true});
+        let diff = |at: Value| -> Step<bool> {
+            let mut more = json!({"scope": "diff", "rerun": {"exit": rerun.exit},
+                "base": {"commit": base, "exit": checked.exit, "ci": "green"}});
+            more["exit"] = first.exit.clone();
+            stop("check_failed", rerun.detail(at, more))
+        };
+        let (once, again) = (test_names(&first.output), test_names(&rerun.output));
+        let names: std::collections::BTreeSet<String> = once.union(&again).cloned().collect();
+        let held = !rerun.passed && !once.is_empty() && !again.is_empty();
+        if !held || names.iter().any(|n| !on_base.contains_key(n)) {
+            return diff(at);
+        }
+        for name in &names {
+            let Some(command) = &on_base[name] else {
+                return diff(at);
+            };
+            let (command, package) = package_qualified(command, copy);
+            let end = self.split_command(s, "base-rerun", copy, &command);
+            if end.platform {
+                return stop("check_failed", end.detail(at, json!({"scope": "platform"})));
+            }
+            // A unittest run as `<package>.<id>` names its test with that prefix.
+            let as_run = name.replacen('(', &format!("({package}"), 1);
+            let seen = test_names(&end.output);
+            if end.passed || !(seen.contains(name) || seen.contains(&as_run)) {
+                return diff(at);
+            }
+        }
+        let (key, summary) = known_finding(&self.repo, &self.key, base, &names);
+        self.open_incident(s, &key, summary)?;
+        self.done.known_base_failures.extend(names);
+        self.clean_at(s, head)?;
+        Ok(true)
     }
     /// `open_finding` of kind `incident`, detector `ap-unit`, severity `act`, the unit as subject
     /// (R56, R57): true when it opened, false when the store already holds the key
@@ -4991,6 +5294,9 @@ impl Run {
         }
         if let Some(c) = &out.cleanup {
             a["cleanup"] = c.clone();
+        }
+        if !self.done.known_base_failures.is_empty() {
+            a["known_base_failures"] = json!(self.done.known_base_failures);
         }
         if let Some((cause, detail)) = stopped {
             self.clear_last_refusal();
