@@ -15,8 +15,9 @@ pub use carry::{CarriedAction, CarriedEdit, CarriedInstall, Carry};
 pub use install::Install;
 pub use plan::{MAX_PLAN_KEYS, Plan, PlanChange, PlanPin, Planned};
 pub use read::{
-    ActionLogQuery, AppliedAction, DomainRead, Head, HeadAccess, HistoryRow, InstallProvenance,
-    LoggedAction, ObjectViewRow, RefusedAction, RefusedActionsQuery, Snapshot, fold,
+    ActionLogQuery, AppliedAction, DomainRead, HEADS_BY_KEYS_MAX, Head, HeadAccess, HeadWithRow,
+    HistoryRow, InstallProvenance, LoggedAction, ObjectViewRow, RefusedAction, RefusedActionsQuery,
+    Snapshot, fold,
 };
 pub use select::{
     MAX_SELECT_ROWS, MAX_SELECT_STEPS, SQL_FUNCTIONS, SelectRefusal, SelectRows, SqlCell,
