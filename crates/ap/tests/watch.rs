@@ -8259,7 +8259,10 @@ fn pc_flow_a_failed_run_search_makes_only_pc_flow_idle_unknown_watch_md_r53() {
     );
     let v = f.pass();
     let idle = k("host", "pc flow idle");
-    assert!(v["opened"].as_array().unwrap().contains(&json!(idle)), "{v}");
+    assert!(
+        v["opened"].as_array().unwrap().contains(&json!(idle)),
+        "{v}"
+    );
     let first_at = f.state()["host"]["flow_at"].as_u64().unwrap();
 
     // Second pass: the run search fails while the PC peer has a socket on port 8080.
@@ -8280,7 +8283,10 @@ fn pc_flow_a_failed_run_search_makes_only_pc_flow_idle_unknown_watch_md_r53() {
         "{v}"
     );
     // `pc flow idle` is unknown: neither judged anew nor closed as not seen.
-    assert!(!v["closed"].as_array().unwrap().contains(&json!(idle)), "{v}");
+    assert!(
+        !v["closed"].as_array().unwrap().contains(&json!(idle)),
+        "{v}"
+    );
     assert_eq!(f.finding(&idle)["state"], "open");
     assert!(f.state()["host"]["flow_at"].as_u64().unwrap() > first_at);
 }
