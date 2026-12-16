@@ -1,5 +1,5 @@
-//! The store backend of the domain corpus, the copy and the command
-//! `ont-pg-corpus` (`specs/ont/store-pg.md` R21 to R30) against a mock
+//! The store backend of the configured domains, the copy and the command
+//! `ont-pg-corpus` (`specs/ont/store-pg.md` R21 to R34) against a mock
 //! PostgreSQL server on a loopback socket that answers each statement by a
 //! rule of the test and notes what it received; offline.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -8,7 +8,7 @@ use ont_core::{Change, Coverage, Knowledge, Lineage, Observation, Scope};
 use ont_pg::store::{DOMAIN, cell, sha256_hex};
 use ont_pg::sync::{copy_domain, reconcile_pg, reconcile_sqlite};
 use ont_pg::wire::{OID_BOOL, OID_FLOAT8, OID_INT4, OID_INT8, OID_JSONB, OID_NUMERIC, OID_TEXT};
-use ont_pg::{Password, PgConfig, PgConn, PgStore, PgStoreConfig, install_ddl};
+use ont_pg::{Password, PgConfig, PgConn, PgDomain, PgStore, PgStoreConfig, install_ddl};
 use ont_sql::{
     ActionRow, DomainRead, DomainWrite, Edit, FnCall, HEADS_BY_KEYS_MAX, Install, SelectRefusal,
     SqlCell, StoreBackend,
@@ -342,8 +342,14 @@ fn publication(change: Change) -> Edit {
 fn config_defaults_and_no_password_in_sight() {
     let mock = corpus_mock(|_, _| Reply::Done("OK"));
     let config = mock.config();
-    assert_eq!(config.pg_schema, "corpus");
-    assert_eq!(config.reader_role, "corpus_reader");
+    assert_eq!(
+        config.domains,
+        [PgDomain {
+            name: "corpus".into(),
+            pg_schema: "corpus".into(),
+            reader_role: Some("corpus_reader".into()),
+        }]
+    );
     assert_eq!(config.select_timeout_ms, 5000);
     let store = PgStore::open(config.clone()).unwrap();
     for text in [format!("{config:?}"), format!("{store:?}")] {
@@ -352,7 +358,7 @@ fn config_defaults_and_no_password_in_sight() {
     let snapshot = store.snapshot(DOMAIN).unwrap();
     assert!(!format!("{snapshot:?}").contains(PASSWORD));
     let mut bad = mock.config();
-    bad.pg_schema = "Corpus; DROP".into();
+    bad.domains[0].pg_schema = "Corpus; DROP".into();
     assert_eq!(PgStore::open(bad).unwrap_err().code, "store_failure");
 }
 
@@ -491,7 +497,7 @@ fn installs_the_ddl_then_the_row_under_the_lock() {
     let pin = store.install_schema(&bytes, &install).unwrap();
     assert_eq!(pin.sha256, sha256_hex(&bytes));
     assert_eq!(store.domains(), ["corpus"]);
-    let ddl = install_ddl(&corpus(), "corpus", "corpus_reader").unwrap();
+    let ddl = install_ddl(&corpus(), "corpus", Some("corpus_reader")).unwrap();
     let sqls = mock.sqls();
     assert_eq!(sqls[0], "BEGIN ISOLATION LEVEL READ COMMITTED");
     assert_eq!(sqls[1], "SET LOCAL lock_timeout = 10000");
@@ -684,43 +690,40 @@ fn answers_cells_as_sqlite_does() {
     assert_eq!(cell(OID_TEXT, Some("x")), SqlCell::Text("x".into()));
 }
 
+/// The answers of a write in the PostgreSQL schema `s` whose one edit is
+/// `object_type` `key`.
+fn write_rule(s: &str, object_type: &str, key: &str, sql: &str) -> Reply {
+    if sql.starts_with("SELECT EXISTS(") {
+        return one("exists", OID_BOOL, "f");
+    }
+    if sql.starts_with("SELECT fields::text,revision") || sql.starts_with("SELECT answer_sha256") {
+        return rows(&[("fields", OID_TEXT)], &[]);
+    }
+    if sql.starts_with(&format!("INSERT INTO \"{s}\".history")) {
+        return one("sequence", OID_INT8, "7");
+    }
+    if sql.starts_with("SELECT type,key,revision,change FROM") {
+        return rows(
+            &[
+                ("type", OID_TEXT),
+                ("key", OID_TEXT),
+                ("revision", OID_TEXT),
+                ("change", OID_TEXT),
+            ],
+            &[&[Some(object_type), Some(key), Some("r1"), Some("initial")]],
+        );
+    }
+    if sql.starts_with(&format!("INSERT INTO \"{s}\".action_log")) {
+        return one("seq", OID_INT8, "3");
+    }
+    if sql.starts_with(&format!("INSERT INTO \"{s}\".fn_calls")) {
+        return one("seq", OID_INT8, "5");
+    }
+    Reply::Done("OK")
+}
+
 fn write_mock() -> Mock {
-    corpus_mock(|sql, _| {
-        if sql.starts_with("SELECT EXISTS(") {
-            return one("exists", OID_BOOL, "f");
-        }
-        if sql.starts_with("SELECT fields::text,revision")
-            || sql.starts_with("SELECT answer_sha256")
-        {
-            return rows(&[("fields", OID_TEXT)], &[]);
-        }
-        if sql.starts_with("INSERT INTO \"corpus\".history") {
-            return one("sequence", OID_INT8, "7");
-        }
-        if sql.starts_with("SELECT type,key,revision,change FROM") {
-            return rows(
-                &[
-                    ("type", OID_TEXT),
-                    ("key", OID_TEXT),
-                    ("revision", OID_TEXT),
-                    ("change", OID_TEXT),
-                ],
-                &[&[
-                    Some("publication"),
-                    Some("item-1"),
-                    Some("r1"),
-                    Some("initial"),
-                ]],
-            );
-        }
-        if sql.starts_with("INSERT INTO \"corpus\".action_log") {
-            return one("seq", OID_INT8, "3");
-        }
-        if sql.starts_with("INSERT INTO \"corpus\".fn_calls") {
-            return one("seq", OID_INT8, "5");
-        }
-        Reply::Done("OK")
-    })
+    corpus_mock(|sql, _| write_rule("corpus", "publication", "item-1", sql))
 }
 
 // spec: specs/ont/store-pg.md#R27
@@ -1215,6 +1218,7 @@ fn bench_reads_compares_both_stores_and_writes_nothing() {
             "{stderr}"
         );
         let summary: Value = serde_json::from_str(stdout.trim()).unwrap();
+        assert_eq!(summary["domain"], "corpus");
         assert_eq!(summary["keys"], 1);
         assert_eq!(summary["equal"], found);
         for side in ["sqlite", "pg"] {
@@ -1420,7 +1424,7 @@ fn copies_the_six_tables_and_reconciles_both_sides() {
     });
     let mut conn = PgConn::connect(&mock.wire()).unwrap();
     let schema = corpus();
-    let copied = copy_domain(&mut conn, lite, &schema, "corpus", "corpus_reader").unwrap();
+    let copied = copy_domain(&mut conn, lite, &schema, "corpus", Some("corpus_reader")).unwrap();
     assert_eq!(
         copied,
         BTreeMap::from([
@@ -1433,7 +1437,7 @@ fn copies_the_six_tables_and_reconciles_both_sides() {
         ])
     );
     let sqls = mock.sqls();
-    let ddl = install_ddl(&schema, "corpus", "corpus_reader").unwrap();
+    let ddl = install_ddl(&schema, "corpus", Some("corpus_reader")).unwrap();
     assert_eq!(sqls[0], "BEGIN ISOLATION LEVEL READ COMMITTED");
     assert_eq!(&sqls[2..2 + ddl.len()], &ddl[..]);
     assert_eq!(
@@ -1513,4 +1517,496 @@ fn the_command_keeps_passwords_out_of_its_output() {
     for text in [err, String::from_utf8_lossy(&out.stdout).to_string()] {
         assert!(!text.contains(PASSWORD));
     }
+}
+
+fn work_bytes() -> Vec<u8> {
+    repo_bytes("work.schema.json")
+}
+fn work_scope() -> Scope {
+    Scope::Domain {
+        namespace: Schema::parse(&work_bytes()).unwrap().namespace,
+        domain: "work".into(),
+        keys: BTreeMap::new(),
+    }
+}
+/// One `host` of the domain work.
+fn host() -> Edit {
+    let v = |x: Value| Knowledge::Value(x);
+    Edit {
+        object_type: "host".into(),
+        key: "n1".into(),
+        scope: work_scope(),
+        observation: Observation {
+            revision: "r1".into(),
+            source_revision: "src-r1".into(),
+            observed_at: 10,
+            fresh_until: 20,
+            change: Change::Initial,
+            supersedes: None,
+            coverage: Coverage::Complete,
+            fields: BTreeMap::from([
+                ("node".to_string(), v(json!("n1"))),
+                ("machine".to_string(), v(json!("m1"))),
+                ("declared_at".to_string(), v(json!("2026-01-01T00:00:00Z"))),
+            ]),
+            lineage: Lineage {
+                artifact_sha256: "a".repeat(64),
+                pointer: "/0".into(),
+            },
+        },
+        ingested_at: 30,
+    }
+}
+fn action(edits: Vec<i64>) -> ActionRow {
+    ActionRow {
+        action_id: Some("act-1".into()),
+        action_type: "declare_host".into(),
+        actor: json!({"principal": "test"}),
+        submitted_at: 40,
+        parameters: json!({}),
+        basis: json!({}),
+        edits,
+        outcome: "applied".into(),
+        code: None,
+        failed: None,
+        request_id: None,
+        elapsed_ms: None,
+        functions: vec![],
+    }
+}
+fn domain(name: &str, reader_role: Option<&str>) -> PgDomain {
+    PgDomain {
+        name: name.into(),
+        pg_schema: name.into(),
+        reader_role: reader_role.map(str::to_string),
+    }
+}
+/// corpus in `"corpus"` with its reader, work in `"work"` with none.
+fn two_domains(wire: PgConfig) -> PgStoreConfig {
+    PgStoreConfig::with_domains(
+        wire,
+        vec![domain("work", None), domain(DOMAIN, Some("corpus_reader"))],
+    )
+    .unwrap()
+}
+/// A server whose `"corpus"` holds the corpus schema and `"work"` the work
+/// schema as their latest installs; a write in either answers as
+/// `write_rule`, and a head read answers one row of the scope in `head`,
+/// if any.
+fn two_domain_mock(head: Arc<Mutex<Option<String>>>) -> Mock {
+    let (corpus, work) = (corpus_bytes(), work_bytes());
+    let (corpus_sha, work_sha) = (sha256_hex(&corpus), sha256_hex(&work));
+    Mock::new(move |sql, _| {
+        let (s, bytes, sha, object_type, key) = if sql.contains("\"work\".") {
+            ("work", &work, &work_sha, "host", "n1")
+        } else {
+            ("corpus", &corpus, &corpus_sha, "publication", "item-1")
+        };
+        if let Some(reply) = install_row(sql, bytes, sha) {
+            return reply;
+        }
+        if sql.starts_with("SELECT fields::text,revision,sequence,scope,retracted")
+            && let Some(scope) = head.lock().unwrap().clone()
+        {
+            return rows(
+                &[
+                    ("fields", OID_TEXT),
+                    ("revision", OID_TEXT),
+                    ("sequence", OID_INT8),
+                    ("scope", OID_TEXT),
+                    ("retracted", OID_BOOL),
+                ],
+                &[&[Some("{}"), Some("r1"), Some("7"), Some(&scope), Some("f")]],
+            );
+        }
+        write_rule(s, object_type, key, sql)
+    })
+}
+
+// spec: specs/ont/store-pg.md#R21
+// spec: specs/ont/store-pg.md#R33
+#[test]
+fn with_domains_refuses_names_that_are_not_schema_names_or_repeat() {
+    let mock = corpus_mock(|_, _| Reply::Done("OK"));
+    let config = two_domains(mock.wire());
+    assert_eq!(
+        config
+            .domains
+            .iter()
+            .map(|d| d.name.as_str())
+            .collect::<Vec<_>>(),
+        ["work", "corpus"]
+    );
+    assert_eq!(config.select_timeout_ms, 5000);
+    assert_eq!(config.domain("work"), Some(&domain("work", None)));
+    assert_eq!(config.domain("academy"), None);
+    let corpus_reader = Some("corpus_reader");
+    let refused = [
+        vec![domain("Work", None)],
+        vec![domain("work; DROP", None)],
+        vec![domain("", None)],
+        vec![PgDomain {
+            pg_schema: "Work".into(),
+            ..domain("work", None)
+        }],
+        vec![domain("work", Some("bad-role"))],
+        vec![domain("work", Some("Reader"))],
+        vec![domain("work", None), domain("work", None)],
+        vec![
+            domain(DOMAIN, corpus_reader),
+            PgDomain {
+                pg_schema: DOMAIN.into(),
+                ..domain("work", None)
+            },
+        ],
+    ];
+    for domains in refused {
+        let text = format!("{domains:?}");
+        let err = PgStoreConfig::with_domains(mock.wire(), domains).unwrap_err();
+        assert_eq!(err.code, "store_failure", "{text}");
+    }
+    // A configuration built field by field is checked again at open, before
+    // any statement.
+    let mut bad = mock.config();
+    bad.domains.push(domain(DOMAIN, None));
+    mock.clear();
+    assert_eq!(PgStore::open(bad).unwrap_err().code, "store_failure");
+    assert!(mock.sqls().is_empty(), "{:?}", mock.sqls());
+    // No domain at all serves nothing.
+    let none = PgStoreConfig::with_domains(mock.wire(), vec![]).unwrap();
+    let store = PgStore::open(none).unwrap();
+    assert!(store.domains().is_empty());
+    assert_eq!(store.snapshot(DOMAIN).unwrap_err().code, "unknown_domain");
+}
+
+// spec: specs/ont/store-pg.md#R22
+// spec: specs/ont/store-pg.md#R23
+// spec: specs/ont/store-pg.md#R27
+// spec: specs/ont/store-pg.md#R28
+// spec: specs/ont/store-pg.md#R33
+#[test]
+fn second_domain_writes_and_reads() {
+    let head = Arc::new(Mutex::new(None));
+    let mock = two_domain_mock(Arc::clone(&head));
+    let mut store = PgStore::open(two_domains(mock.wire())).unwrap();
+    assert_eq!(store.domains(), [DOMAIN, "work"]);
+    assert_eq!(
+        mock.sqls(),
+        [
+            "SELECT version, sha256, bytes FROM \"corpus\".schema_installs ORDER BY version DESC LIMIT 1",
+            "SELECT version, sha256, bytes FROM \"work\".schema_installs ORDER BY version DESC LIMIT 1",
+        ]
+    );
+    let pin = store.schema_set().pin("work").unwrap();
+    assert_eq!(pin.sha256, sha256_hex(&work_bytes()));
+    assert_eq!(pin.version.to_string(), version_of(&work_bytes()));
+
+    // A write of work locks and re-reads work only and writes its tables.
+    mock.clear();
+    let (seq, logged) = store
+        .write("work", |w| {
+            let seq = w.append(&host())?;
+            Ok((seq, w.log_action(&action(vec![seq]))?))
+        })
+        .unwrap();
+    assert_eq!((seq, logged), (7, 3));
+    let sqls = mock.sqls();
+    assert_eq!(
+        sqls[..4],
+        [
+            "BEGIN ISOLATION LEVEL READ COMMITTED",
+            "SET LOCAL lock_timeout = 10000",
+            "LOCK TABLE \"work\".schema_installs IN EXCLUSIVE MODE",
+            "SELECT version, sha256, NULL FROM \"work\".schema_installs ORDER BY version DESC LIMIT 1",
+        ]
+    );
+    assert_eq!(sqls.last().unwrap(), "COMMIT");
+    assert!(sqls.iter().all(|s| !s.contains("\"corpus\"")), "{sqls:#?}");
+    let history = mock.find("INSERT INTO \"work\".history");
+    assert_eq!(history.params[0].as_deref(), Some("host"));
+    assert_eq!(history.params[1].as_deref(), Some("n1"));
+    let written = mock.find("INSERT INTO \"work\".heads");
+    let written_scope: Scope = serde_json::from_str(written.params[5].as_deref().unwrap()).unwrap();
+    assert_eq!(written_scope, work_scope());
+    let log = mock.find("INSERT INTO \"work\".action_log");
+    assert_eq!(log.params[2].as_deref(), Some("work"));
+    assert_eq!(
+        log.params[3].as_deref(),
+        Some(version_of(&work_bytes()).as_str())
+    );
+    // An edit of corpus is not an edit of work.
+    mock.clear();
+    let refused = store.write("work", |w| w.append(&publication(Change::Initial)));
+    assert!(refused.is_err());
+    assert_eq!(mock.sqls().last().unwrap(), "ROLLBACK");
+    // trial and write_domain take work too; corpus still answers as before.
+    mock.clear();
+    assert_eq!(store.trial("work", |w| w.append(&host())).unwrap(), 7);
+    store.write_domain("work", |w| w.append(&host())).unwrap();
+    store
+        .write(DOMAIN, |w| w.append(&publication(Change::Initial)))
+        .unwrap();
+    assert!(mock.sqls().iter().any(|s| s.contains("\"work\".history")));
+    assert!(mock.sqls().iter().any(|s| s.contains("\"corpus\".history")));
+
+    // A snapshot of work reads work's tables and decodes work's scopes.
+    *head.lock().unwrap() = Some(serde_json::to_string(&work_scope()).unwrap());
+    mock.clear();
+    let snapshot = store.snapshot("work").unwrap();
+    assert_eq!(
+        mock.sqls(),
+        [
+            "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
+            "SELECT version, sha256, NULL FROM \"work\".schema_installs ORDER BY version DESC LIMIT 1"
+        ]
+    );
+    let got = snapshot.head("host", "n1").unwrap().unwrap();
+    assert_eq!(got.scope, work_scope());
+    assert_eq!(got.sequence, 7);
+    assert!(
+        mock.find("SELECT fields::text,revision,sequence,scope,retracted")
+            .sql
+            .contains("FROM \"work\".heads")
+    );
+    // A row whose scope names another domain is not work's.
+    *head.lock().unwrap() = Some(serde_json::to_string(&scope()).unwrap());
+    assert_eq!(
+        snapshot.head("host", "n1").unwrap_err().code,
+        "store_failure"
+    );
+    drop(snapshot);
+    assert_eq!(mock.sqls().last().unwrap(), "ROLLBACK");
+}
+
+// spec: specs/ont/store-pg.md#R34
+#[test]
+fn snapshot_of_other_domain() {
+    let head = Arc::new(Mutex::new(Some(
+        serde_json::to_string(&work_scope()).unwrap(),
+    )));
+    let mock = two_domain_mock(head);
+    let mut store = PgStore::open(two_domains(mock.wire())).unwrap();
+    mock.clear();
+    store
+        .write(DOMAIN, |w| {
+            assert_eq!(w.snapshot_of(DOMAIN).unwrap_err().code, "unknown_domain");
+            assert_eq!(w.snapshot_of("academy").unwrap_err().code, "unknown_domain");
+            let other = w.snapshot_of("work")?;
+            let got = other.head("host", "n1")?.unwrap();
+            assert_eq!(got.scope, work_scope());
+            Ok(())
+        })
+        .unwrap();
+    let sqls = mock.sqls();
+    let at = |s: &str| {
+        sqls.iter()
+            .position(|x| x == s)
+            .unwrap_or_else(|| panic!("{s}: {sqls:#?}"))
+    };
+    let begin = at("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+    assert_eq!(
+        sqls[begin + 1],
+        "SELECT version, sha256, NULL FROM \"work\".schema_installs ORDER BY version DESC LIMIT 1"
+    );
+    assert!(sqls[begin + 2].contains("FROM \"work\".heads"), "{sqls:#?}");
+    assert!(at("ROLLBACK") > begin);
+    assert_eq!(sqls.last().unwrap(), "COMMIT");
+    // The write's own domain stays locked and re-read alone.
+    assert!(sqls.iter().all(|s| !s.starts_with("LOCK TABLE \"work\"")));
+
+    // From a write of work, corpus is the other domain.
+    mock.clear();
+    store
+        .write("work", |w| {
+            assert_eq!(w.snapshot_of("work").unwrap_err().code, "unknown_domain");
+            let corpus = w.snapshot_of(DOMAIN)?;
+            // Scopes decode against the domain read: a row of corpus's heads
+            // whose scope is work's is not corpus's.
+            assert_eq!(
+                corpus.head("publication", "item-1").unwrap_err().code,
+                "store_failure"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let sqls = mock.sqls();
+    assert!(sqls.iter().any(|s| s
+        == "SELECT version, sha256, NULL FROM \"corpus\".schema_installs ORDER BY version DESC LIMIT 1"));
+    assert!(
+        sqls.iter().any(|s| s.contains("FROM \"corpus\".heads")),
+        "{sqls:#?}"
+    );
+}
+
+// spec: specs/ont/store-pg.md#R23
+// spec: specs/ont/store-pg.md#R24
+// spec: specs/ont/store-pg.md#R29
+// spec: specs/ont/store-pg.md#R34
+#[test]
+fn unconfigured_domain_is_unknown_domain() {
+    // Only corpus configured: work is unknown before any statement, though
+    // the server holds it.
+    let mock = two_domain_mock(Arc::new(Mutex::new(None)));
+    let mut store = PgStore::open(mock.config()).unwrap();
+    assert_eq!(store.domains(), [DOMAIN]);
+    assert!(mock.sqls().iter().all(|s| !s.contains("\"work\"")));
+    mock.clear();
+    let install = Install {
+        installed_at: 42,
+        ..Install::default()
+    };
+    assert_eq!(store.snapshot("work").unwrap_err().code, "unknown_domain");
+    assert_eq!(
+        store.write("work", |_| Ok(())).unwrap_err().code,
+        "unknown_domain"
+    );
+    assert_eq!(
+        store.write_domain("work", |_| Ok(())).unwrap_err().code,
+        "unknown_domain"
+    );
+    assert_eq!(
+        store.trial("work", |_| Ok(())).unwrap_err().code,
+        "unknown_domain"
+    );
+    assert_eq!(
+        store
+            .backup_to("work", Path::new("/nonexistent"))
+            .unwrap_err()
+            .code,
+        "unknown_domain"
+    );
+    assert_eq!(
+        store
+            .install_schema(&work_bytes(), &install)
+            .unwrap_err()
+            .code,
+        "unknown_domain"
+    );
+    assert!(mock.sqls().is_empty(), "{:?}", mock.sqls());
+    store
+        .write(DOMAIN, |w| {
+            assert_eq!(w.snapshot_of("work").unwrap_err().code, "unknown_domain");
+            Ok(())
+        })
+        .unwrap();
+    assert!(mock.sqls().iter().all(|s| !s.contains("\"work\"")));
+
+    // work configured but not installed: open passes it over; it is
+    // unknown until installed, and its install grants no reader anything.
+    let installed: Arc<Mutex<Option<(String, String)>>> = Arc::new(Mutex::new(None));
+    let latest = Arc::clone(&installed);
+    let (bytes, sha) = (corpus_bytes(), sha256_hex(&corpus_bytes()));
+    let half = Mock::new(move |sql, _| {
+        if sql.contains("\"work\".schema_installs") {
+            let cols = [("version", OID_INT8), ("sha256", OID_TEXT), ("bytes", 17)];
+            if sql.starts_with("SELECT version, sha256, bytes") {
+                return Reply::Error("42P01");
+            }
+            if sql.starts_with("SELECT version, sha256, NULL") {
+                return match latest.lock().unwrap().clone() {
+                    None => rows(&cols, &[]),
+                    Some((v, s)) => rows(&cols, &[&[Some(&v), Some(&s), None]]),
+                };
+            }
+        }
+        install_row(sql, &bytes, &sha).unwrap_or(Reply::Done("OK"))
+    });
+    let mut store = PgStore::open(two_domains(half.wire())).unwrap();
+    assert_eq!(store.domains(), [DOMAIN]);
+    half.clear();
+    assert_eq!(store.snapshot("work").unwrap_err().code, "unknown_domain");
+    assert_eq!(
+        store.write("work", |_| Ok(())).unwrap_err().code,
+        "unknown_domain"
+    );
+    assert!(half.sqls().is_empty(), "{:?}", half.sqls());
+    store
+        .write(DOMAIN, |w| {
+            assert_eq!(w.snapshot_of("work").unwrap_err().code, "unknown_domain");
+            Ok(())
+        })
+        .unwrap();
+    half.clear();
+    let work = work_bytes();
+    let pin = store.install_schema(&work, &install).unwrap();
+    assert_eq!(pin.sha256, sha256_hex(&work));
+    assert_eq!(store.domains(), [DOMAIN, "work"]);
+    let ddl = install_ddl(&Schema::parse(&work).unwrap(), "work", None).unwrap();
+    let sqls = half.sqls();
+    assert_eq!(&sqls[2..2 + ddl.len()], &ddl[..]);
+    assert!(sqls.iter().all(|s| !s.starts_with("GRANT")), "{sqls:#?}");
+    assert!(sqls.iter().all(|s| !s.contains("corpus_reader")));
+    assert!(
+        sqls.iter()
+            .all(|s| !s.contains("public.") && !s.contains("\"public\""))
+    );
+    assert_eq!(
+        sqls[2 + ddl.len()],
+        "LOCK TABLE \"work\".schema_installs IN EXCLUSIVE MODE"
+    );
+    half.find("INSERT INTO \"work\".schema_installs");
+    assert_eq!(sqls.last().unwrap(), "COMMIT");
+    *installed.lock().unwrap() = Some((pin.version.to_string(), pin.sha256.clone()));
+    half.clear();
+    drop(store.snapshot("work").unwrap());
+    assert_eq!(
+        half.sqls()[1],
+        "SELECT version, sha256, NULL FROM \"work\".schema_installs ORDER BY version DESC LIMIT 1"
+    );
+}
+
+// spec: specs/ont/store-pg.md#R30
+// spec: specs/ont/store-pg.md#R32
+#[test]
+fn the_command_takes_a_domain() {
+    let bin = env!("CARGO_BIN_EXE_ont-pg-corpus");
+    let usage = std::process::Command::new(bin).output().unwrap();
+    let text = String::from_utf8_lossy(&usage.stderr).to_string();
+    assert_eq!(
+        text.matches("[--domain corpus] [--schema <domain>]")
+            .count(),
+        2,
+        "{text}"
+    );
+
+    let temp = Temp::new();
+    let store_dir = temp.0.join("store");
+    std::fs::create_dir(&store_dir).unwrap();
+    drop(scratch_store(&store_dir));
+    // Only the password of postgres: a domain without a reader asks for no
+    // other.
+    let secrets = temp.0.join("secrets.json");
+    std::fs::write(&secrets, json!({"postgres": PASSWORD}).to_string()).unwrap();
+    let run = |verb: &str, domain: &[&str]| {
+        std::process::Command::new(bin)
+            .args([verb, "--sqlite-dir"])
+            .arg(&store_dir)
+            .arg("--secrets-json")
+            .arg(&secrets)
+            .args(domain)
+            .args(["--port", "1", "--runs", "1"])
+            .output()
+            .unwrap()
+    };
+    for verb in ["sync-and-bench", "bench-reads"] {
+        for bad in ["Work", "work;", ""] {
+            let out = run(verb, &["--domain", bad]);
+            let err = String::from_utf8_lossy(&out.stderr).to_string();
+            assert_eq!(out.status.code(), Some(2), "{err}");
+            assert!(err.contains("--domain is not a domain name"), "{err}");
+        }
+        // The SQLite side of work is <sqlite-dir>/work.sqlite, absent here.
+        let out = run(verb, &["--domain", "work"]);
+        let err = String::from_utf8_lossy(&out.stderr).to_string();
+        assert_eq!(out.status.code(), Some(2), "{err}");
+        assert!(err.contains("the SQLite store has no domain work"), "{err}");
+        assert!(!err.contains("corpus_reader"), "{err}");
+        let out = run(verb, &["--domain", "work", "--schema", "Bad"]);
+        let err = String::from_utf8_lossy(&out.stderr).to_string();
+        assert!(err.contains("--schema is not a schema name"), "{err}");
+        for text in [err, String::from_utf8_lossy(&out.stdout).to_string()] {
+            assert!(!text.contains(PASSWORD));
+        }
+    }
+    assert!(!store_dir.join("work.sqlite").exists());
 }
