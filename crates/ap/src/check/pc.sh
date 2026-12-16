@@ -235,6 +235,15 @@ else
       done' ap-check-sampler "$low" "$$" "$first" "$((start + limit))" </dev/null >/dev/null 2>&1 &
     sampler=$!
   fi
+  # A cargo command of a tree that holds engine/ and ci/engine.sh runs with the engine of its tree (R36):
+  # ONT_BIN is what `bash ci/engine.sh` prints at the tree's top level, in this same sandbox, so that the
+  # build a whole ./check left in the target directory is reused; its standard error is the call's, and
+  # its failure is the call's status (3 for engine_missing) with the command not started.
+  cmd=("$@")
+  if [ "$1" = cargo ] && [ -d "$tree/engine" ] && [ ! -L "$tree/engine" ] && [ ! -L "$tree/ci" ] &&
+    [ -f "$tree/ci/engine.sh" ] && [ ! -L "$tree/ci/engine.sh" ]; then
+    cmd=(bash -c 'e=$(bash ci/engine.sh) || exit $?; [ -z "$e" ] || export ONT_BIN=$e; exec "$@"' ap-check-engine "$@")
+  fi
   # The command (R8): the view above, a network namespace of its own with the loopback alone, the
   # tree and the target directory writable, the cargo home read-only, the network off for cargo; the
   # bun cache read-only and named by BUN_INSTALL_CACHE_DIR, so that ./check installs offline from it.
@@ -243,7 +252,7 @@ else
     --setenv CARGO_TARGET_DIR "$target" --setenv CARGO_HOME "$home" --setenv BUN_INSTALL_CACHE_DIR "$bun_cache" --setenv TMPDIR /tmp \
     --setenv AP_CHECK_HOST pc --setenv CARGO_INCREMENTAL 0 --setenv CARGO_PROFILE_DEV_DEBUG 0 --setenv CARGO_PROFILE_TEST_DEBUG 0 \
     --setenv CARGO_NET_OFFLINE true \
-    --chdir "$tree" -- "$@" </dev/null
+    --chdir "$tree" -- "${cmd[@]}" </dev/null
   rc=$?
   case $rc in 124 | 137) [ $(($(now) - start)) -lt "$limit" ] || rc=124 ;; esac
 fi
