@@ -610,6 +610,9 @@ impl F {
             "objects": objects, "continuation": null}))
     }
     fn render(&self, body: &Value) -> Answer {
+        if body["view"] == "waves_of_intent" {
+            return self.waves_of_intent(body);
+        }
         assert_eq!(body["view"], "reviews_of_unit");
         let unit = oid("unit", body["args"]["unit"].as_str().unwrap());
         let mut table = "<!-- ont:render reviews_of_unit -->\n| Key | Kind | Head | Round | Status | Verdict | Closed at |\n| --- | --- | --- | --- | --- | --- | --- |\n".to_owned();
@@ -631,6 +634,24 @@ impl F {
             true,
             json!({"status": "ok", "markdown": table, "rows": rows, "truncated": false,
             "view": "reviews_of_unit"}),
+        )
+    }
+    /// The view `waves_of_intent`: the waves of the intent `args.intent` (Key, Number, State).
+    fn waves_of_intent(&self, body: &Value) -> Answer {
+        let intent = oid("intent", body["args"]["intent"].as_str().unwrap());
+        let mut table = "| Key | Number | State |\n| --- | --- | --- |\n".to_owned();
+        let mut rows = 0;
+        for ((t, key), w) in &self.objects {
+            if t == "wave" && w["intent"] == intent {
+                rows += 1;
+                let state = w["state"].as_str().unwrap_or("(missing)");
+                table.push_str(&format!("| {key} | {} | {state} |\n", w["number"]));
+            }
+        }
+        reply(
+            true,
+            json!({"status": "ok", "markdown": table, "rows": rows, "truncated": false,
+            "view": "waves_of_intent"}),
         )
     }
     fn names(&self) -> Vec<String> {
@@ -5700,7 +5721,8 @@ fn r53_wave_ref_checks_wave_design_and_large_appended_intent_design_passes() {
             ),
             "{case}"
         );
-        assert_eq!(f.names(), ["get unit", "get wave"], "{case}");
+        // The wave read twice: for its lease (R67), then for its design record.
+        assert_eq!(f.names(), ["get unit", "get wave", "get wave"], "{case}");
     }
     // A wave_ref to a wave the store does not have: the intent's record and mark, as without one.
     std::fs::write(&design, &large).unwrap();
@@ -6502,6 +6524,76 @@ fn class_above_tier_refuses_contract_with_no_high_reason() {
             "class_above_tier"
         );
     }
+}
+
+// spec: specs/ap/unit.md#R67
+#[test]
+fn a_lease_ahead_on_the_wave_admits_only_its_session_to_amend_ready_and_drop() {
+    let mut f = F::new();
+    let lease =
+        |session: &str, until: &str| json!({"lead_session": session, "lead_lease_until": until});
+    // A wave named by wave_ref, its lease held by another session far ahead.
+    f.put("wave", "w-lease", lease("s-other", "2099-01-01T00:00:00Z"));
+    yes(&mut f, &["add"], added("u-l"));
+    f.modify("unit", "u-l", json!({"wave_ref": oid("wave", "w-lease")}));
+    let refused = |e: Box<Refusal>| (e.code, e.field, e.detail);
+    let want = (
+        "not_the_lead".to_owned(),
+        "session".to_owned(),
+        json!("s-other"),
+    );
+    let applied = f.applies().len();
+    let amend = |rid: &str| {
+        with(
+            writer(rid),
+            json!({"unit": "u-l", "objective": "Every widget is listed."}),
+        )
+    };
+    assert_eq!(refused(no(&mut f, &["amend"], amend("m1"))), want);
+    assert_eq!(refused(ready(&mut f, "u-l").unwrap_err()), want);
+    let drop = with(
+        writer("d1"),
+        json!({"unit": "u-l", "reason": "Not needed."}),
+    );
+    assert_eq!(refused(no(&mut f, &["drop"], drop.clone())), want);
+    assert_eq!(f.applies().len(), applied, "nothing applied");
+    // The session that holds the lease is admitted.
+    f.modify("wave", "w-lease", lease("s-lead", "2099-01-01T00:00:00Z"));
+    yes(&mut f, &["amend"], amend("m2"));
+    // A lease that ended: base behaviour, whoever holds it.
+    f.modify("wave", "w-lease", lease("s-other", "2000-01-01T00:00:00Z"));
+    yes(&mut f, &["amend"], amend("m3"));
+    // A wave found by the unit's number and intent, as without wave_ref.
+    let wave = json!({"intent": oid("intent", "widgets"), "number": 3,
+        "lead_session": "s-other", "lead_lease_until": "2099-01-01T00:00:00Z"});
+    f.put("wave", "w-three", wave);
+    // Another wave of the intent, with another number: its lease is not the unit's.
+    let five = json!({"intent": oid("intent", "widgets"), "number": 5,
+        "lead_session": "s-five", "lead_lease_until": "2099-01-01T00:00:00Z"});
+    f.put("wave", "w-five", five);
+    yes(&mut f, &["add"], with(added("u-n"), json!({"wave": 3})));
+    let e = no(
+        &mut f,
+        &["drop"],
+        with(
+            writer("d2"),
+            json!({"unit": "u-n", "reason": "Not needed."}),
+        ),
+    );
+    assert_eq!(refused(e), want);
+    // A unit of no wave reads none and is dropped as before.
+    yes(&mut f, &["add"], added("u-free"));
+    f.calls.clear();
+    yes(
+        &mut f,
+        &["drop"],
+        with(
+            writer("d3"),
+            json!({"unit": "u-free", "reason": "Not needed."}),
+        ),
+    );
+    let wave_read = |n: &String| n == "get wave" || n == "render";
+    assert!(!f.names().iter().any(wave_read), "{:?}", f.names());
 }
 
 // spec: specs/ap/unit.md#R66

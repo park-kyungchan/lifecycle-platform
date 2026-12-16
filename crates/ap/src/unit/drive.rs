@@ -5489,6 +5489,59 @@ pub fn decide(
 ) -> Result<Value, Failure> {
     decide_as(s, store, op, r, after, false)
 }
+/// The session that holds the lease of the wave of the unit `u` (R63): the wave's `lead_session` when its
+/// `lead_lease_until` is after the store's now. The wave is the one `wave_ref` names, else the waves of the
+/// unit's intent (view `waves_of_intent`) with the unit's number `wave`; a unit with neither reads nothing.
+/// None when no wave has a lease ahead: the caller keeps its check of the intent's Lead.
+pub fn wave_lease_holder(
+    s: &mut impl System,
+    store: Option<&str>,
+    u: &Value,
+) -> Result<Option<String>, Failure> {
+    let mut seen = store::Seen::default();
+    let waves = if let Some(key) = u["wave_ref"]["native_key"].as_str() {
+        let read = at(store::head_now_of::<objects::Wave>(s, store, key), "wave")?;
+        read.map(|(_, w, now)| {
+            seen.now = now;
+            w
+        })
+        .into_iter()
+        .collect()
+    } else if let (Some(number), Some(intent)) =
+        (u["wave"].as_u64(), u["intent"]["native_key"].as_str())
+    {
+        let args = json!({ "intent": intent });
+        let rows = at(store::view_rows(s, store, "waves_of_intent", args), "wave")?;
+        let mut waves = vec![];
+        for row in rows {
+            let key = row.get("Key").and_then(Value::as_str).unwrap_or_default();
+            let n = row.get("Number").and_then(Value::as_str);
+            if key.is_empty() || n.and_then(|n| n.parse::<u64>().ok()) != Some(number) {
+                continue;
+            }
+            let read = at(store::head_now_of::<objects::Wave>(s, store, key), "wave")?;
+            if let Some((_, w, now)) = read {
+                seen.now = seen.now.or(now);
+                waves.push(w);
+            }
+        }
+        waves
+    } else {
+        vec![]
+    };
+    let now = seen.now.unwrap_or_else(|| {
+        let since = s.wall().duration_since(std::time::UNIX_EPOCH);
+        since.map_or(0, |d| d.as_secs())
+    });
+    let ahead = |w: &Value| -> Option<String> {
+        let until = w["lead_lease_until"].as_str().and_then(crate::watch::epoch);
+        let holder = w["lead_session"].as_str().filter(|h| !h.is_empty());
+        holder
+            .filter(|_| until.is_some_and(|t| t > now))
+            .map(str::to_owned)
+    };
+    Ok(waves.iter().find_map(ahead))
+}
 /// A head of the key form of `approve` (R52): 7 to 40 lower-case hexadecimal digits.
 fn head_prefix(h: &str) -> bool {
     (7..=40).contains(&h.len())
@@ -5547,12 +5600,19 @@ fn decide_as(
     let u = u.ok_or_else(|| error("unknown_unit", "unit"))?;
     let intent = u["intent"]["native_key"].as_str();
     let intent = intent.ok_or_else(|| error("no_intent", "unit"))?;
+    // R63: the session that holds the lease of the unit's wave, when one is ahead, decides alone.
+    let holder = wave_lease_holder(s, store, &u)?;
+    if let Some(holder) = holder.as_deref()
+        && holder != actor.session
+    {
+        return Err(fail("not_the_lead", "session", json!(holder)));
+    }
     let read = at(
         store::head_of::<objects::Intent>(s, store, intent),
         "intent",
     )?;
     let (revision, i) = read.ok_or_else(|| error("unknown_intent", "intent"))?;
-    if i["lead_session"].as_str() != Some(actor.session) {
+    if holder.is_none() && i["lead_session"].as_str() != Some(actor.session) {
         return Err(fail("not_the_lead", "session", i["lead_session"].clone()));
     }
     if approve {

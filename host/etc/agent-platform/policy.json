@@ -694,5 +694,11 @@
         ]
       }
     }
+  },
+  "scheduling": {
+    "lead_preference": [
+      ["claude", "opus"],
+      ["claude", "sonnet"]
+    ]
   }
 }
