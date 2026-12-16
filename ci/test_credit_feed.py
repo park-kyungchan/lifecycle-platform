@@ -106,6 +106,25 @@ class Compute(unittest.TestCase):
         self.assertEqual(r1["role"], "watch")
         self.assertEqual(r1["parameters"]["credit_pool"]["native_key"], "pool-a")
 
+    # spec: specs/ap/batch-runners.md#R13
+    def test_a_stored_floor_passes_through_every_upsert(self):
+        stored = rows()
+        stored["pool-a"]["budget_floor_usd_micros"] = 5000000
+        stored["pool-b"]["budget_floor_usd_micros"] = None
+        out, _ = feed.compute(POOLS, stored, [], COVER)
+        by = {o["pool"]: o for o in out}
+        self.assertEqual(by["pool-a"]["budget_floor_usd_micros"], 5000000)
+        self.assertNotIn("budget_floor_usd_micros", by["pool-b"])
+        params = feed.request_of(by["pool-a"])["parameters"]
+        self.assertEqual(params["budget_floor_usd_micros"], 5000000)
+        self.assertNotIn("budget_floor_usd_micros", feed.request_of(by["pool-b"])["parameters"])
+        # The Claude pool keeps its floor too, also when its reading is unknown; a row without one sends none.
+        row = {"provider": "anthropic-claude-max", "pool_kind": "monthly_credit", "priority": 2, "budget_floor_usd_micros": 2500000}
+        for item in (feed.claude_item([], GRANT, row, NOW), feed.claude_item(None, GRANT, row, NOW)):
+            self.assertEqual(feed.request_of(item)["parameters"]["budget_floor_usd_micros"], 2500000)
+        self.assertNotIn("budget_floor_usd_micros", feed.request_of(feed.claude_item([], GRANT, None, NOW))["parameters"])
+        self.assertNotIn("budget_floor_usd_micros", feed.keep_floor({}, {"budget_floor_usd_micros": True}))
+
     def test_parse_units(self):
         self.assertEqual(feed.parse_units("KRW-100 of 400"), ("KRW", 100, 400))
         self.assertIsNone(feed.parse_units("KRW-400/mo"))

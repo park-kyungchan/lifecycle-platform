@@ -1,7 +1,7 @@
 {
  "format": "ontology-schema/v1",
  "domain": "work",
- "version": 42,
+ "version": 44,
  "namespace": {
   "instance": "vps://palantirkc",
   "account": "root"
@@ -495,7 +495,8 @@
      "type": "string",
      "required": true,
      "max_bytes": 300,
-     "description": "Change blocked by this hold; unique among active holds on the task."
+     "description": "Change blocked by this hold; unique among active holds on the task.",
+     "restricted": true
     },
     "until": {
      "type": "string",
@@ -514,7 +515,8 @@
      "type": "string",
      "required": false,
      "max_bytes": 300,
-     "description": "Optional explanation of why the hold condition was satisfied."
+     "description": "Optional explanation of why the hold condition was satisfied.",
+     "restricted": true
     },
     "set_at": {
      "type": {
@@ -934,7 +936,8 @@
      "type": "string",
      "required": true,
      "max_bytes": 24000,
-     "description": "The user's own text in the user's language, unchanged."
+     "description": "The user's own text in the user's language, unchanged.",
+     "restricted": true
     },
     "words_verified": {
      "type": "boolean",
@@ -956,7 +959,8 @@
      "type": "string",
      "required": true,
      "max_bytes": 1000,
-     "description": "What the agent took the message to mean, in English: the order, decision or answer in a sentence or two."
+     "description": "What the agent took the message to mean, in English: the order, decision or answer in a sentence or two.",
+     "restricted": true
     },
     "kind": {
      "type": {
@@ -1187,7 +1191,8 @@
      "type": "string",
      "required": false,
      "max_bytes": 4000,
-     "description": "The Lead's free text for the next Lead: the state, the next step, where things are. Replaced whole by note_intent."
+     "description": "The Lead's free text for the next Lead: the state, the next step, where things are. Replaced whole by note_intent.",
+     "restricted": true
     },
     "closed_at": {
      "type": {
@@ -1496,7 +1501,8 @@
      "type": "string",
      "required": false,
      "max_bytes": 3000,
-     "description": "Notes for the worker."
+     "description": "Notes for the worker.",
+     "restricted": true
     },
     "verifier_questions": {
      "type": "string",
@@ -1660,7 +1666,8 @@
      "type": "string",
      "required": false,
      "max_bytes": 1000,
-     "description": "The stop in words. Valid only while state is stopped."
+     "description": "The stop in words. Valid only while state is stopped.",
+     "restricted": true
     },
     "waits_on": {
      "type": "string",
@@ -3305,7 +3312,8 @@
      },
      "required": true,
      "max_bytes": 1200,
-     "description": "The question in words."
+     "description": "The question in words.",
+     "restricted": true
     },
     "default_answer": {
      "type": "string",
@@ -3317,7 +3325,8 @@
      "type": "string",
      "required": false,
      "max_bytes": 1200,
-     "description": "The answer given, or the reason the question was withdrawn."
+     "description": "The answer given, or the reason the question was withdrawn.",
+     "restricted": true
     },
     "answered_by_request": {
      "type": {
@@ -16816,6 +16825,29 @@
    "sql": "SELECT q._key AS question, q.\"to\" AS \"to\", q.\"from\" AS \"from\", q.class AS class, q.text AS text, coalesce(q.default_answer, '') AS default_answer, coalesce(q.command, '') AS command, coalesce(q.readback, '') AS readback, coalesce(q.undo, '') AS undo, coalesce(q.due_at, '') AS due_at, q.asked_at AS asked_at, coalesce(json_extract(q.intent, '$.native_key'), '') AS intent_key, coalesce(json_extract(q.wave, '$.native_key'), '') AS wave_key, coalesce(json_extract(q.unit, '$.native_key'), '') AS unit_key FROM object_question AS q WHERE q.state = 'open' AND (:to IS NULL OR q.\"to\" = :to) AND (:wave IS NULL OR json_extract(q.wave, '$.native_key') = :wave) ORDER BY coalesce(q.due_at, '9999-12-31T23:59:59Z') ASC, q.asked_at ASC, q._key ASC LIMIT 200",
    "answer_bytes": 262144
   },
+  "sql_next_units": {
+   "kind": "sql",
+   "description": "Every ready unit with a repository in queue order (priority of its wave, else intent, else 99; ready_at; key): start_now, or wait with the first constraint (held, dependency, write-set overlap, older ready unit, pool) and its blocker (version 43).",
+   "parameters": {},
+   "returns": {
+    "array": {
+     "struct": {
+      "unit": "string",
+      "intent": "string",
+      "wave": "string",
+      "repository": "string",
+      "priority": "integer",
+      "ready_at": "string",
+      "decision": "string",
+      "constraint": "string",
+      "blocker": "string",
+      "queue_pos": "integer"
+     }
+    }
+   },
+   "answer_bytes": 262144,
+   "sql": "SELECT q.unit AS unit, q.intent AS intent, q.wave AS wave, q.repository AS repository, q.priority AS priority, q.ready_at AS ready_at, CASE WHEN q.hold_key IS NOT NULL OR q.dep_key IS NOT NULL OR q.active_key IS NOT NULL OR q.older_key IS NOT NULL OR q.hard_key IS NOT NULL OR q.soft_key IS NOT NULL AND q.priority > 1 THEN 'wait' ELSE 'start_now' END AS decision, CASE WHEN q.hold_key IS NOT NULL THEN 'held' WHEN q.dep_key IS NOT NULL THEN 'dependency_not_merged' WHEN q.active_key IS NOT NULL THEN 'write_set_overlap' WHEN q.older_key IS NOT NULL THEN 'write_set_wait' WHEN q.hard_key IS NOT NULL THEN 'pool_hard' WHEN q.soft_key IS NOT NULL AND q.priority > 1 THEN 'pool_soft' ELSE '' END AS \"constraint\", CASE WHEN q.hold_key IS NOT NULL THEN q.hold_key WHEN q.dep_key IS NOT NULL THEN q.dep_key WHEN q.active_key IS NOT NULL THEN q.active_key WHEN q.older_key IS NOT NULL THEN q.older_key WHEN q.hard_key IS NOT NULL THEN q.hard_key WHEN q.soft_key IS NOT NULL AND q.priority > 1 THEN q.soft_key ELSE '' END AS blocker, q.queue_pos AS queue_pos FROM (SELECT a.*, (SELECT h._key FROM object_hold AS h WHERE h.status = 'active' AND (json_extract(h.unit, '$.native_key') = a.unit OR (json_extract(h.subject, '$.object_type') = 'unit' AND json_extract(h.subject, '$.native_key') = a.unit) OR (a.intent <> '' AND (json_extract(h.intent, '$.native_key') = a.intent OR (json_extract(h.subject, '$.object_type') = 'intent' AND json_extract(h.subject, '$.native_key') = a.intent))) OR (a.wave <> '' AND json_extract(h.subject, '$.object_type') = 'wave' AND json_extract(h.subject, '$.native_key') = a.wave)) ORDER BY h._key ASC LIMIT 1) AS hold_key, 1 + (SELECT count(*) FROM object_unit AS o WHERE o.state = 'ready' AND coalesce(o.repository, '') <> '' AND (coalesce((SELECT w.priority FROM object_wave AS w WHERE (json_extract(o.wave_ref, '$.native_key') = w._key OR (o.wave_ref IS NULL AND o.wave = w.number AND json_extract(w.intent, '$.native_key') = json_extract(o.intent, '$.native_key'))) ORDER BY w._key ASC LIMIT 1), (SELECT i.priority FROM object_intent AS i WHERE i._key = json_extract(o.intent, '$.native_key') ORDER BY i._key ASC LIMIT 1), 99), coalesce(o.ready_at, ''), o._key) < (a.priority, a.ready_at, a.unit)) AS queue_pos FROM (SELECT u._key AS unit, coalesce(json_extract(u.intent, '$.native_key'), '') AS intent, coalesce((SELECT w._key FROM object_wave AS w WHERE (json_extract(u.wave_ref, '$.native_key') = w._key OR (u.wave_ref IS NULL AND u.wave = w.number AND json_extract(w.intent, '$.native_key') = json_extract(u.intent, '$.native_key'))) ORDER BY w._key ASC LIMIT 1), '') AS wave, u.repository AS repository, coalesce((SELECT w.priority FROM object_wave AS w WHERE (json_extract(u.wave_ref, '$.native_key') = w._key OR (u.wave_ref IS NULL AND u.wave = w.number AND json_extract(w.intent, '$.native_key') = json_extract(u.intent, '$.native_key'))) ORDER BY w._key ASC LIMIT 1), (SELECT i.priority FROM object_intent AS i WHERE i._key = json_extract(u.intent, '$.native_key') ORDER BY i._key ASC LIMIT 1), 99) AS priority, coalesce(u.ready_at, '') AS ready_at, (SELECT json_extract(d.value, '$.native_key') FROM json_each(u.depends_on) AS d WHERE NOT EXISTS (SELECT 1 FROM object_unit AS du WHERE du._key = json_extract(d.value, '$.native_key') AND du.state IN ('merged', 'done')) ORDER BY d.key ASC LIMIT 1) AS dep_key, (SELECT b._key FROM object_unit AS b JOIN json_each(b.write_set) AS y JOIN json_each(u.write_set) AS x WHERE b._key <> u._key AND b.state IN ('running', 'accepted', 'stopped') AND coalesce(b.repository, '') = u.repository AND (x.value = y.value OR (x.value LIKE '%/**' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) OR (y.value LIKE '%/**' AND substr(x.value, 1, length(y.value) - 2) = substr(y.value, 1, length(y.value) - 2))) AND NOT EXISTS (SELECT 1 FROM object_repository AS r JOIN json_each(r.shared_doc_paths) AS l WHERE (r._key = u.repository OR r.name = u.repository) AND (l.value = (CASE WHEN (x.value LIKE '%/**' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) THEN y.value ELSE x.value END) OR (l.value LIKE '%/**' AND substr((CASE WHEN (x.value LIKE '%/**' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) THEN y.value ELSE x.value END), 1, length(l.value) - 2) = substr(l.value, 1, length(l.value) - 2)))) AND NOT EXISTS (SELECT 1 FROM object_repository AS r JOIN json_each(r.generated_paths) AS l WHERE (r._key = u.repository OR r.name = u.repository) AND (l.value = (CASE WHEN (x.value LIKE '%/**' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) THEN y.value ELSE x.value END) OR (l.value LIKE '%/**' AND substr((CASE WHEN (x.value LIKE '%/**' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) THEN y.value ELSE x.value END), 1, length(l.value) - 2) = substr(l.value, 1, length(l.value) - 2)))) ORDER BY b._key ASC LIMIT 1) AS active_key, (SELECT b._key FROM object_unit AS b JOIN json_each(b.write_set) AS y JOIN json_each(u.write_set) AS x WHERE b._key <> u._key AND b.state = 'ready' AND coalesce(b.repository, '') = u.repository AND (x.value = y.value OR (x.value LIKE '%/**' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) OR (y.value LIKE '%/**' AND substr(x.value, 1, length(y.value) - 2) = substr(y.value, 1, length(y.value) - 2))) AND NOT EXISTS (SELECT 1 FROM object_repository AS r JOIN json_each(r.shared_doc_paths) AS l WHERE (r._key = u.repository OR r.name = u.repository) AND (l.value = (CASE WHEN (x.value LIKE '%/**' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) THEN y.value ELSE x.value END) OR (l.value LIKE '%/**' AND substr((CASE WHEN (x.value LIKE '%/**' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) THEN y.value ELSE x.value END), 1, length(l.value) - 2) = substr(l.value, 1, length(l.value) - 2)))) AND NOT EXISTS (SELECT 1 FROM object_repository AS r JOIN json_each(r.generated_paths) AS l WHERE (r._key = u.repository OR r.name = u.repository) AND (l.value = (CASE WHEN (x.value LIKE '%/**' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) THEN y.value ELSE x.value END) OR (l.value LIKE '%/**' AND substr((CASE WHEN (x.value LIKE '%/**' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) THEN y.value ELSE x.value END), 1, length(l.value) - 2) = substr(l.value, 1, length(l.value) - 2)))) AND (coalesce(b.ready_at, ''), b._key) < (coalesce(u.ready_at, ''), u._key) ORDER BY coalesce(b.ready_at, '') ASC, b._key ASC LIMIT 1) AS older_key, (SELECT p._key FROM object_credit_pool AS p WHERE p.provider <> '' AND p.provider IN (coalesce(json_extract(u.implementer, '$.runtime'), ''), coalesce(json_extract(u.verifier, '$.runtime'), '')) AND p.hard_used_pct IS NOT NULL AND p.remaining_pct IS NOT NULL AND 100 - p.remaining_pct >= p.hard_used_pct ORDER BY p._key ASC LIMIT 1) AS hard_key, (SELECT p._key FROM object_credit_pool AS p WHERE p.provider <> '' AND p.provider IN (coalesce(json_extract(u.implementer, '$.runtime'), ''), coalesce(json_extract(u.verifier, '$.runtime'), '')) AND p.soft_used_pct IS NOT NULL AND p.remaining_pct IS NOT NULL AND 100 - p.remaining_pct >= p.soft_used_pct ORDER BY p._key ASC LIMIT 1) AS soft_key FROM object_unit AS u WHERE u.state = 'ready' AND coalesce(u.repository, '') <> '') AS a) AS q ORDER BY q.priority ASC, q.ready_at ASC, q.unit ASC"
+  },
   "sql_write_set_overlap": {
    "kind": "sql",
    "description": "Pairs of units of different intents in the states draft, ready, running, accepted and stopped, each with a non-empty write set, that hold the same pattern or one's pattern is a directory of the other's path; each row names the two units' states; at most 50 rows (version 38).",
@@ -16912,6 +16944,7 @@
     "sql_merge_clearance",
     "sql_merge_flow",
     "sql_merge_queue",
+    "sql_next_units",
     "sql_open_questions",
     "sql_open_sessions",
     "sql_owner_words",
@@ -17073,6 +17106,7 @@
     "sql_merge_clearance",
     "sql_merge_flow",
     "sql_merge_queue",
+    "sql_next_units",
     "sql_open_questions",
     "sql_open_sessions",
     "sql_owner_words",
@@ -17156,6 +17190,7 @@
     "sql_check_host",
     "sql_merge_clearance",
     "sql_merge_queue",
+    "sql_next_units",
     "sql_open_questions",
     "sql_open_sessions",
     "sql_route_model",
@@ -17270,6 +17305,7 @@
     "sql_check_host",
     "sql_merge_clearance",
     "sql_merge_queue",
+    "sql_next_units",
     "sql_open_sessions",
     "sql_route_model",
     "sql_stop_disposition",

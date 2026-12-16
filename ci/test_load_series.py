@@ -63,11 +63,14 @@ class Base(unittest.TestCase):
 class TestAppend(Base):
     def test_appends_one_line_of_four_members_and_creates_the_file_owner_only(self) -> None:
         self.assertEqual(self.run_main(), 0)
-        self.assertEqual(self.lines(), [{"at": "2026-12-14T12:00:00Z", "load1": 0.73, "cpus": 2, "agents_slice": None}])
+        rows = self.lines()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual({k: v for k, v in rows[0].items() if k != "tailnet"}, {"at": "2026-12-14T12:00:00Z", "load1": 0.73, "cpus": 2, "agents_slice": None})
+        self.assertIn("tailnet", rows[0])
         self.assertEqual(stat.S_IMODE(self.out.stat().st_mode), 0o600)
         self.assertEqual(self.run_main(NOW + dt.timedelta(minutes=1), host=lambda: (1.9, 2)), 0)
         self.assertEqual(
-            self.lines(),
+            [{k: v for k, v in r.items() if k != "tailnet"} for r in self.lines()],
             [
                 {"at": "2026-12-14T12:00:00Z", "load1": 0.73, "cpus": 2, "agents_slice": None},
                 {"at": "2026-12-14T12:01:00Z", "load1": 1.9, "cpus": 2, "agents_slice": None},
@@ -82,7 +85,32 @@ class TestAppend(Base):
         (cg / "memory.events").write_text("low 0\nhigh 7\nmax 0\noom 0\n", encoding="utf-8")
         self.assertEqual(self.run_main(slice_cgroup=cg), 0)
         self.assertEqual(
-            self.lines(),
+            [{k: v for k, v in r.items() if k != "tailnet"} for r in self.lines()],
+            [
+                {
+                    "at": "2026-12-14T12:00:00Z",
+                    "load1": 0.73,
+                    "cpus": 2,
+                    "agents_slice": {
+                        "current_bytes": 4294967296,
+                        "anon_bytes": 3000000000,
+                        "file_bytes": 1200000000,
+                        "high_events": 7,
+                        "kernel_bytes": 94967296,
+                    },
+                }
+            ],
+        )
+
+    def test_reads_agents_slice_memory_without_kernel_key(self) -> None:
+        cg = self.tmp / "agents-no-kernel.slice"
+        cg.mkdir()
+        (cg / "memory.current").write_text("4294967296\n", encoding="utf-8")
+        (cg / "memory.stat").write_text("anon 3000000000\nfile 1200000000\n", encoding="utf-8")
+        (cg / "memory.events").write_text("low 0\nhigh 7\nmax 0\noom 0\n", encoding="utf-8")
+        self.assertEqual(self.run_main(slice_cgroup=cg), 0)
+        self.assertEqual(
+            [{k: v for k, v in r.items() if k != "tailnet"} for r in self.lines()],
             [
                 {
                     "at": "2026-12-14T12:00:00Z",
@@ -108,7 +136,9 @@ class TestAppend(Base):
 
     def test_writes_nothing_but_its_output_file(self) -> None:
         self.assertEqual(self.run_main(), 0)
-        self.assertEqual(sorted(p.name for p in self.tmp.rglob("*")), ["load.jsonl", "measure"])
+        names = {p.name for p in self.tmp.rglob("*")}
+        self.assertTrue({"load.jsonl", "measure"} <= names)
+        self.assertLessEqual(names, {"load.jsonl", ".load.jsonl.tailnet-state.json", "measure"})
 
     def test_the_utc_second_of_a_local_time(self) -> None:
         local = NOW.astimezone(dt.timezone(dt.timedelta(hours=9)))
@@ -139,7 +169,7 @@ class TestCommandLine(Base):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(proc.stdout, "")
         (row,) = self.lines()
-        self.assertEqual(set(row), {"at", "load1", "cpus", "agents_slice"})
+        self.assertEqual(set(row), {"at", "load1", "cpus", "agents_slice", "tailnet"})
         self.assertRegex(row["at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
         self.assertIsInstance(row["load1"], (int, float))
         self.assertIsInstance(row["cpus"], int)
@@ -151,6 +181,7 @@ class TestCommandLine(Base):
             ("missing_stat_key", {"memory.current": "100\n", "memory.stat": "anon 50\n", "memory.events": "high 0\n"}),
             ("missing_event_key", {"memory.current": "100\n", "memory.stat": "anon 50\nfile 50\n", "memory.events": "low 0\n"}),
             ("bad_int", {"memory.current": "not-an-int\n", "memory.stat": "anon 50\nfile 50\n", "memory.events": "high 0\n"}),
+            ("bad_kernel_int", {"memory.current": "100\n", "memory.stat": "anon 50\nfile 50\nkernel bad\n", "memory.events": "high 0\n"}),
         ]
         for name, files in cases:
             cg = self.tmp / f"bad-{name}"
@@ -211,8 +242,10 @@ class TestRetention(Base):
         cutoff = at(NOW - dt.timedelta(days=30))
         self.assertTrue(all(r["at"] >= cutoff for r in kept))
         self.assertEqual(kept[0]["at"], cutoff)
-        self.assertEqual(kept[-1], {"at": at(NOW), "load1": 0.73, "cpus": 2, "agents_slice": None})
-        self.assertEqual(sorted(p.name for p in self.out.parent.iterdir()), ["load.jsonl"])
+        self.assertEqual({k: v for k, v in kept[-1].items() if k != "tailnet"}, {"at": at(NOW), "load1": 0.73, "cpus": 2, "agents_slice": None})
+        names = {p.name for p in self.out.parent.iterdir()}
+        self.assertIn("load.jsonl", names)
+        self.assertLessEqual(names, {"load.jsonl", ".load.jsonl.tailnet-state.json"})
 
     def test_at_most_one_rewrite_a_day_over_minutely_runs(self) -> None:
         start = NOW - dt.timedelta(days=31, hours=2)
@@ -281,6 +314,83 @@ class TestUnitsAndDocs(unittest.TestCase):
         self.assertIn("ap-load-series.timer", text)
         self.assertIn("/var/lib/agent-platform/measure/load.jsonl", text)
         self.assertIn("## Minute load series", text)
+
+
+class TailnetFlowTests(unittest.TestCase):
+    """measure.md#R28: tailnet socket counters in ap-load-series."""
+
+    def test_tailnet_aggregates_sockets_and_tracks_new(self) -> None:
+        mod = MOD
+        ts_json = json.dumps(
+            {
+                "Peer": {
+                    "k1": {"HostName": "ap-stages", "TailscaleIPs": ["100.64.0.2"]},
+                    "k2": {"HostName": "ap-checks", "TailscaleIPs": ["fd7a:115c:a1e0::3"]},
+                }
+            }
+        )
+        listen_out = "LISTEN 0 128 100.64.0.1:7432 0.0.0.0:*\n"
+        estab_out = "\n".join(
+            [
+                "ESTAB 0 0 100.64.0.1:7432 100.64.0.2:41000",
+                "\t cubic bytes_acked:120 bytes_received:45",
+                "ESTAB 0 0 100.64.0.1:7432 100.64.0.2:41001",
+                "\t cubic bytes_acked:80 bytes_received:55",
+                "ESTAB 0 0 [fd7a:115c:a1e0::1]:51000 [fd7a:115c:a1e0::3]:22",
+                "\t cubic bytes_acked:300 bytes_received:100",
+                "ESTAB 0 0 127.0.0.1:7432 127.0.0.1:41002",
+                "\t cubic bytes_acked:999 bytes_received:999",
+            ]
+        )
+
+        def fake_cmd(cmd: list[str], timeout: float = 5.0) -> str:
+            if cmd[:2] == ["tailscale", "status"]:
+                return ts_json
+            if cmd == ["ss", "-tlnH"]:
+                return listen_out
+            if cmd == ["ss", "-tinH"]:
+                return estab_out
+            raise AssertionError(f"unexpected cmd: {cmd}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = os.path.join(tmp, "load.jsonl")
+            first = mod.read_tailnet(out_path, run_cmd=fake_cmd)
+            self.assertEqual(
+                first,
+                [
+                    {
+                        "peer": "ap-checks",
+                        "port": 51000,
+                        "opened_by": "vps",
+                        "bytes_in": 100,
+                        "bytes_out": 300,
+                        "sockets": 1,
+                        "new": 1,
+                    },
+                    {
+                        "peer": "ap-stages",
+                        "port": 7432,
+                        "opened_by": "peer",
+                        "bytes_in": 100,
+                        "bytes_out": 200,
+                        "sockets": 2,
+                        "new": 2,
+                    },
+                ],
+            )
+            second = mod.read_tailnet(out_path, run_cmd=fake_cmd)
+            self.assertEqual(second[0]["new"], 0)
+            self.assertEqual(second[1]["new"], 0)
+
+    def test_tailnet_is_null_when_ss_or_tailscale_fails(self) -> None:
+        mod = MOD
+
+        def failing_cmd(cmd: list[str], timeout: float = 5.0) -> str:
+            raise OSError("no tailscale")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = os.path.join(tmp, "load.jsonl")
+            self.assertIsNone(mod.read_tailnet(out_path, run_cmd=failing_cmd))
 
 
 if __name__ == "__main__":

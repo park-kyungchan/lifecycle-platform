@@ -215,6 +215,10 @@ fn is_deprecated(value: &Value) -> bool {
     value.get("status").and_then(Value::as_str) == Some("deprecated")
 }
 
+fn is_restricted(value: &Value) -> bool {
+    value.get("restricted").and_then(Value::as_bool) == Some(true)
+}
+
 fn is_required(value: &Value) -> bool {
     value.get("required").and_then(Value::as_bool) == Some(true)
 }
@@ -400,7 +404,18 @@ fn object_type(a: &Value, b: &Value, ty: &str, pointer: &str, x: &Value, y: &Val
                 if narrowed(a, b, dx, dy) {
                     out.push(raw("narrowed", at.clone(), true, Touch::Refused(t, p)));
                 }
-                let compared = ["type", "max_bytes", "required", "status"];
+                // `schema-plan.md` R17: stripping the mark is breaking, adding
+                // it is not; neither touches a head.
+                match (is_restricted(dx), is_restricted(dy)) {
+                    (true, false) => {
+                        out.push(raw("restricted_removed", at.clone(), true, Touch::None));
+                    }
+                    (false, true) => {
+                        out.push(raw("restricted_added", at.clone(), false, Touch::None));
+                    }
+                    _ => {}
+                }
+                let compared = ["type", "max_bytes", "required", "status", "restricted"];
                 if without(dx, &compared) != without(dy, &compared) {
                     out.push(raw("changed", at, false, Touch::None));
                 }

@@ -1,7 +1,7 @@
 //! `ap watch --feed-quota` (`specs/ap/watch.md` R39): read live and observed quota the way
 //! `ap status --quota` does and write `quota-agy`, `quota-codex`, `quota-claude` (plus retirement
 //! of `agy-ultra-5h` when present and not yet retired) in one `ont action batch` claiming `watch`.
-use super::{cut, refusal};
+use super::{cut, epoch, refusal};
 use crate::host::{System, id, new_session_id};
 use crate::orchestrate::{EmitRequest, Orchestrator, iso_week_year};
 use crate::run::stamp;
@@ -9,7 +9,7 @@ use crate::status::quota::{self, AccountSummary, RoutedWindow};
 use crate::store::{self, work::Action};
 use crate::work;
 use serde_json::{Value, json};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const RUNTIMES: [&str; 3] = ["agy", "codex", "claude"];
 const RETIRE_KEY: &str = "agy-ultra-5h";
@@ -31,31 +31,110 @@ fn window_label(w: &RoutedWindow) -> String {
     }
 }
 
-fn format_notes(windows: &[RoutedWindow], reset_unknown: bool) -> String {
-    let parts: Vec<String> = windows
-        .iter()
-        .map(|w| {
-            let label = window_label(w);
-            let pct = match w.remaining_percent {
-                Some(p) => (p.floor() as i64).to_string(),
-                None => "-".to_owned(),
-            };
-            let reset = w.resets_at.as_deref().unwrap_or("-");
-            format!("{label} {pct} reset {reset}")
+/// The marker of notes cut at an entry boundary to fit [`NOTES_MAX`].
+const CUT: &str = "; cut";
+
+/// Every window of the row of `(runtime, account)` in `snapshot`, all pools, as the probe or the record gives it
+/// (a disabled window reads no percentage).
+fn all_windows(snapshot: &Value, runtime: &str, account: &str) -> Vec<RoutedWindow> {
+    let Some(row) = account_row(snapshot, runtime, account) else {
+        return Vec::new();
+    };
+    row["windows"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|w| RoutedWindow {
+            pool: w["pool"].as_str().map(str::to_owned),
+            limit_id: w["limit_id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            window: w["window"].as_str().unwrap_or("-").to_owned(),
+            remaining_percent: if w["disabled"] == true {
+                None
+            } else {
+                w["remaining_percent"].as_f64()
+            },
+            resets_at: w["resets_at"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            duration_minutes: w["duration_minutes"].as_u64(),
         })
-        .collect();
-    let text = parts.join("; ");
-    if reset_unknown {
-        const SUFFIX: &str = "; reset unknown";
-        let prefix = cut(&text, NOTES_MAX - SUFFIX.len());
-        if prefix.is_empty() {
-            "reset unknown".to_owned()
-        } else {
-            format!("{prefix}{SUFFIX}")
+        .collect()
+}
+
+/// One entry of the notes: `<account label> <pool>/<window> <floor pct> reset <time>`, `-` for a missing
+/// percentage or reset.
+fn note_entry(label: &str, w: &RoutedWindow) -> String {
+    let pct = match w.remaining_percent {
+        Some(p) => (p.floor() as i64).to_string(),
+        None => "-".to_owned(),
+    };
+    let reset = w.resets_at.as_deref().unwrap_or("-");
+    format!("{label} {} {pct} reset {reset}", window_label(w))
+}
+
+/// The entries of every window of every readable (`live` or `observed`) routed account of `runtime`, in policy
+/// order (`specs/ap/watch.md` R39).
+fn note_entries(policy: &Value, snapshot: &Value, runtime: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for account in quota::policy_runtime_accounts(policy, runtime) {
+        let readable = account_row(snapshot, runtime, &account)
+            .is_some_and(|r| matches!(r["status"].as_str(), Some("live" | "observed")));
+        if !readable {
+            continue;
         }
-    } else {
-        cut(&text, NOTES_MAX)
+        let label = account_label(&account);
+        out.extend(
+            all_windows(snapshot, runtime, &account)
+                .iter()
+                .map(|w| note_entry(&label, w)),
+        );
     }
+    out
+}
+
+/// `head` and the `entries`, joined by `; `, then `tail`, within [`NOTES_MAX`] bytes: entries that do not fit
+/// are left out at an entry boundary and [`CUT`] marks it.
+fn bounded_notes(head: &str, entries: &[String], tail: &str) -> String {
+    let join = |out: &mut String, part: &str| {
+        if !out.is_empty() {
+            out.push_str("; ");
+        }
+        out.push_str(part);
+    };
+    let mut full = head.to_owned();
+    for entry in entries {
+        join(&mut full, entry);
+    }
+    if full.len() + tail.len() <= NOTES_MAX {
+        full.push_str(tail);
+        return full;
+    }
+    let mut out = head.to_owned();
+    for entry in entries {
+        let sep = if out.is_empty() { 0 } else { 2 };
+        if out.len() + sep + entry.len() + CUT.len() + tail.len() > NOTES_MAX {
+            break;
+        }
+        join(&mut out, entry);
+    }
+    if out.is_empty() {
+        out.push_str(CUT.trim_start_matches("; "));
+    } else {
+        out.push_str(CUT);
+    }
+    out.push_str(tail);
+    cut(&out, NOTES_MAX)
+}
+
+fn account_row<'a>(snapshot: &'a Value, runtime: &str, account: &str) -> Option<&'a Value> {
+    snapshot["accounts"].as_array()?.iter().find(|r| {
+        r["runtime"].as_str() == Some(runtime)
+            && r["account"].as_str().map(|a| a.trim_end_matches('/')) == Some(account)
+    })
 }
 
 pub(crate) fn summarize_runtime(
@@ -71,13 +150,7 @@ pub(crate) fn summarize_runtime(
     let mut best: Option<(f64, AccountSummary)> = None;
     let mut first_reason: Option<String> = None;
     for account in &accounts {
-        let row = snapshot["accounts"].as_array().and_then(|rows| {
-            rows.iter().find(|r| {
-                r["runtime"].as_str() == Some(runtime)
-                    && r["account"].as_str().map(|a| a.trim_end_matches('/'))
-                        == Some(account.as_str())
-            })
-        });
+        let row = account_row(snapshot, runtime, account);
         let readable = matches!(
             row.and_then(|r| r["status"].as_str()),
             Some("live" | "observed")
@@ -115,6 +188,7 @@ pub(crate) fn summarize_runtime(
         }
     }
     let credit_pool = id("credit_pool", &format!("quota-{runtime}"));
+    let entries = note_entries(policy, snapshot, runtime);
     Some(if let Some((min_pct, summary)) = best {
         let reset_unknown = summary.resets_at.is_none();
         let resets_at = summary.resets_at.as_deref().unwrap_or(read_at);
@@ -125,11 +199,15 @@ pub(crate) fn summarize_runtime(
             "remaining_pct": min_pct.floor() as i64,
             "priority": 1,
             "resets_at": resets_at,
-            "notes": format_notes(&summary.windows, reset_unknown),
+            "notes": bounded_notes(
+                "",
+                &entries,
+                if reset_unknown { "; reset unknown" } else { "" },
+            ),
         })
     } else {
         let reason = first_reason.unwrap_or_else(|| "live_quota_unavailable".to_owned());
-        let notes = cut(&format!("unknown: {reason}; resets_at stale"), NOTES_MAX);
+        let notes = bounded_notes(&format!("unknown: {reason}; resets_at stale"), &entries, "");
         json!({
             "credit_pool": credit_pool,
             "provider": runtime,
@@ -176,6 +254,11 @@ pub(crate) fn plan_feed(
     existing_legacy: Option<&Value>,
     read_at: &str,
 ) -> FeedPlan {
+    // A window whose reset has passed by the read time is dropped, never written (R39).
+    let snapshot = &match epoch(read_at) {
+        Some(secs) => quota::drop_passed(snapshot, UNIX_EPOCH + Duration::from_secs(secs)),
+        None => snapshot.clone(),
+    };
     let mut actions = Vec::new();
     let mut pools = Vec::new();
     for runtime in RUNTIMES {
@@ -398,7 +481,6 @@ pub(crate) fn run(s: &mut impl System) -> (Value, u8) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::UNIX_EPOCH;
 
     // spec: specs/ap/watch.md#R39
     #[test]
@@ -447,7 +529,7 @@ mod tests {
         assert_eq!(agy_p["resets_at"], "2026-12-12T00:00:00Z");
         assert_eq!(
             agy_p["notes"],
-            "Gemini Models/5h 89 reset 2026-12-08T22:00:00Z; Gemini Models/weekly 70 reset 2026-12-12T00:00:00Z"
+            "agy-1 Gemini Models/5h 99 reset 2026-12-08T20:00:00Z; agy-1 Gemini Models/weekly 20 reset 2026-12-12T00:00:00Z; agy-2 Claude Models/5h 0 reset 2026-12-08T19:00:00Z; agy-2 Gemini Models/5h 89 reset 2026-12-08T22:00:00Z; agy-2 Gemini Models/weekly 70 reset 2026-12-12T00:00:00Z"
         );
 
         let codex_p = &plan.actions[1]["parameters"];
@@ -467,7 +549,7 @@ mod tests {
         assert_eq!(claude_p["resets_at"], "2026-12-13T00:00:00Z");
         assert_eq!(
             claude_p["notes"],
-            "five_hour - reset -; seven_day 42 reset 2026-12-13T00:00:00Z"
+            "claude-2 five_hour - reset -; claude-2 seven_day 42 reset 2026-12-13T00:00:00Z; claude-2 seven_day_sonnet 5 reset 2026-12-13T00:00:00Z"
         );
 
         let retire_p = &plan.actions[3]["parameters"];
@@ -505,7 +587,10 @@ mod tests {
         let p = &plan.actions[0]["parameters"];
         assert_eq!(p["remaining_pct"], -1);
         assert_eq!(p["priority"], 99);
-        assert_eq!(p["notes"], "unknown: no_routed_window; resets_at stale");
+        assert_eq!(
+            p["notes"],
+            "unknown: no_routed_window; resets_at stale; claude-z seven_day_sonnet 90 reset 2026-12-12T00:00:00Z"
+        );
 
         // Notes longer than 600 bytes are cut cleanly on a UTF-8 character boundary.
         let long_windows: Vec<RoutedWindow> = (0..10)
@@ -518,8 +603,10 @@ mod tests {
                 duration_minutes: None,
             })
             .collect();
-        let cut_notes = format_notes(&long_windows, false);
+        let entries: Vec<String> = long_windows.iter().map(|w| note_entry("a", w)).collect();
+        let cut_notes = bounded_notes("", &entries, "");
         assert!(cut_notes.len() <= NOTES_MAX);
+        assert!(cut_notes.ends_with("; cut"), "{cut_notes}");
         assert!(std::str::from_utf8(cut_notes.as_bytes()).is_ok());
 
         // Empty policy accounts and no unretired legacy row -> 0 actions.
@@ -557,12 +644,15 @@ mod tests {
         assert_eq!(agy_p["resets_at"], read_at);
         assert_eq!(
             agy_p["notes"],
-            "Gemini Models/5h 100 reset -; reset unknown"
+            "agy-1 Gemini Models/5h 100 reset -; reset unknown"
         );
         let codex_p = &plan.actions[1]["parameters"];
         assert_eq!(codex_p["remaining_pct"], 50);
         assert_eq!(codex_p["resets_at"], read_at);
-        assert_eq!(codex_p["notes"], "codex/primary 50 reset -; reset unknown");
+        assert_eq!(
+            codex_p["notes"],
+            "codex-1 codex/primary 50 reset -; reset unknown"
+        );
 
         // Long notes with missing reset keep "reset unknown" within the 600-byte bound.
         let long_windows: Vec<RoutedWindow> = (0..10)
@@ -575,9 +665,10 @@ mod tests {
                 duration_minutes: None,
             })
             .collect();
-        let long_notes = format_notes(&long_windows, true);
+        let entries: Vec<String> = long_windows.iter().map(|w| note_entry("a", w)).collect();
+        let long_notes = bounded_notes("", &entries, "; reset unknown");
         assert!(long_notes.len() <= NOTES_MAX);
-        assert!(long_notes.ends_with("; reset unknown"));
+        assert!(long_notes.ends_with("; cut; reset unknown"), "{long_notes}");
 
         // Live account with any routed window null is written unknown (-1, priority 99).
         let live_null = json!({"accounts": [
@@ -585,7 +676,7 @@ mod tests {
                 {"pool": "Gemini Models", "window": "5h", "remaining_percent": null, "resets_at": null, "disabled": false}
             ]},
             {"runtime": "codex", "account": "/codex-1", "status": "live", "reason": null, "windows": [
-                {"pool": "codex", "window": "primary", "remaining_percent": 99.0, "resets_at": "2026-12-08T23:00:00Z"},
+                {"pool": "codex", "window": "primary", "remaining_percent": 99.0, "resets_at": "2026-12-09T00:00:00Z"},
                 {"pool": "codex", "window": "secondary", "remaining_percent": null, "resets_at": null}
             ]}
         ]});
@@ -596,7 +687,7 @@ mod tests {
         assert!(agy_u.get("resets_at").is_none());
         assert_eq!(
             agy_u["notes"],
-            "unknown: Gemini Models/5h null; resets_at stale"
+            "unknown: Gemini Models/5h null; resets_at stale; agy-1 Gemini Models/5h - reset -"
         );
 
         let codex_u = &plan.actions[1]["parameters"];
@@ -605,7 +696,7 @@ mod tests {
         assert!(codex_u.get("resets_at").is_none());
         assert_eq!(
             codex_u["notes"],
-            "unknown: codex/secondary null; resets_at stale"
+            "unknown: codex/secondary null; resets_at stale; codex-1 codex/primary 99 reset 2026-12-09T00:00:00Z; codex-1 codex/secondary - reset -"
         );
     }
 
@@ -629,7 +720,7 @@ mod tests {
         assert_eq!(p["remaining_pct"], 60);
         assert_eq!(
             p["notes"],
-            "codex/codex_a/primary 90 reset 2026-12-09T00:00:00Z; codex/codex_b/primary 60 reset 2026-12-09T01:00:00Z"
+            "codex-1 codex/codex_a/primary 90 reset 2026-12-09T00:00:00Z; codex-1 codex/codex_b/primary 60 reset 2026-12-09T01:00:00Z"
         );
 
         let two_limits_null = json!({"accounts": [
@@ -644,8 +735,80 @@ mod tests {
         assert_eq!(u["priority"], 99);
         assert_eq!(
             u["notes"],
-            "unknown: codex/codex_b/primary null; resets_at stale"
+            "unknown: codex/codex_b/primary null; resets_at stale; codex-1 codex/codex_a/primary 90 reset 2026-12-09T00:00:00Z; codex-1 codex/codex_b/primary - reset -"
         );
+    }
+
+    // spec: specs/ap/watch.md#R39
+    #[test]
+    fn notes_hold_every_pool_of_every_account() {
+        let policy = json!({"accounts": {
+            "agy": ["/invented/.agy-accounts/a", "/invented/.agy-accounts/b", "/invented/.agy-accounts/c"],
+            "claude/opus": ["/invented/.claude"]
+        }});
+        let read_at = "2026-12-15T12:00:00Z";
+        let snapshot = json!({"accounts": [
+            {"runtime": "agy", "account": "/invented/.agy-accounts/a", "status": "live", "reason": null, "windows": [
+                {"pool": "Gemini Models", "window": "5h", "remaining_percent": 90.0, "resets_at": "2026-12-15T15:00:00Z", "disabled": false},
+                {"pool": "Claude and GPT models", "window": "5h", "remaining_percent": 40.5, "resets_at": "2026-12-15T14:00:00Z", "disabled": false},
+                {"pool": "Claude and GPT models", "window": "weekly", "remaining_percent": 12.0, "resets_at": "2026-12-15T11:00:00Z", "disabled": false}
+            ]},
+            {"runtime": "agy", "account": "/invented/.agy-accounts/b", "status": "live", "reason": null, "windows": [
+                {"pool": "Gemini Models", "window": "5h", "remaining_percent": 60.0, "resets_at": "2026-12-15T16:00:00Z", "disabled": false},
+                {"pool": "Claude and GPT models", "window": "weekly", "remaining_percent": null, "resets_at": "2026-12-20T00:00:00Z", "disabled": true}
+            ]},
+            {"runtime": "agy", "account": "/invented/.agy-accounts/c", "status": "unavailable", "reason": "live_quota_unavailable", "windows": []},
+            {"runtime": "claude", "account": "/invented/.claude", "status": "observed", "reason": null, "windows": [
+                {"window": "seven_day", "remaining_percent": 17.0, "resets_at": "2026-12-20T07:00:00Z", "observed_at": "2026-12-15T11:00:00Z"},
+                {"window": "five_hour", "remaining_percent": 80.0, "resets_at": "2026-12-15T12:00:00Z", "observed_at": "2026-12-15T11:00:00Z"}
+            ]}
+        ]});
+        let plan = plan_feed(&policy, &snapshot, None, read_at);
+        let agy = &plan.actions[0]["parameters"];
+        // The route's pool chooses as before: a's Gemini floor 90 beats b's 60.
+        assert_eq!(agy["remaining_pct"], 90);
+        assert_eq!(agy["resets_at"], "2026-12-15T15:00:00Z");
+        // Every pool of every readable account, by label; a's weekly reset at 11:00 has passed and is not carried.
+        assert_eq!(
+            agy["notes"],
+            "a Gemini Models/5h 90 reset 2026-12-15T15:00:00Z; a Claude and GPT models/5h 40 reset 2026-12-15T14:00:00Z; b Gemini Models/5h 60 reset 2026-12-15T16:00:00Z; b Claude and GPT models/weekly - reset 2026-12-20T00:00:00Z"
+        );
+        let claude = &plan.actions[1]["parameters"];
+        // The five_hour window reset at the read time: dropped; seven_day decides.
+        assert_eq!(claude["remaining_pct"], 17);
+        assert_eq!(
+            claude["notes"],
+            "claude seven_day 17 reset 2026-12-20T07:00:00Z"
+        );
+
+        // Too many entries: cut at an entry boundary, marked `; cut`, within 600 bytes.
+        let many: Vec<Value> = (0..20)
+            .map(|i| json!({"pool": "Claude and GPT models", "window": format!("w{i:02}"), "remaining_percent": 50.0, "resets_at": "2026-12-20T00:00:00Z"}))
+            .collect();
+        let crowded = json!({"accounts": [
+            {"runtime": "agy", "account": "/invented/.agy-accounts/a", "status": "live", "reason": null, "windows": many}
+        ]});
+        let plan = plan_feed(&policy, &crowded, None, read_at);
+        let notes = plan.actions[0]["parameters"]["notes"].as_str().unwrap();
+        assert!(notes.len() <= NOTES_MAX, "{notes}");
+        assert!(
+            notes.ends_with(" reset 2026-12-20T00:00:00Z; cut"),
+            "{notes}"
+        );
+        assert!(notes.starts_with(
+            "unknown: no_routed_window; resets_at stale; a Claude and GPT models/w00 50"
+        ));
+
+        // Every window of the only account has reset: unknown, `reset_passed`.
+        let passed = json!({"accounts": [
+            {"runtime": "claude", "account": "/invented/.claude", "status": "observed", "reason": null, "windows": [
+                {"window": "seven_day", "remaining_percent": 17.0, "resets_at": "2026-12-15T11:59:59Z"}
+            ]}
+        ]});
+        let plan = plan_feed(&policy, &passed, None, read_at);
+        let claude = &plan.actions[1]["parameters"];
+        assert_eq!(claude["remaining_pct"], -1);
+        assert_eq!(claude["notes"], "unknown: reset_passed; resets_at stale");
     }
 
     fn weekly_snapshot(windows: Value) -> (Value, Value) {

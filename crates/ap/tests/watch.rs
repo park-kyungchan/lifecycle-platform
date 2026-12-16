@@ -6241,6 +6241,69 @@ fn r39_feed_quota_reads_live_and_observed_quota_and_applies_one_batch() {
     );
 }
 
+// spec: specs/ap/watch.md#R39
+// spec: specs/ap/status.md#R57
+#[test]
+fn r39_feed_quota_notes_every_pool_drops_passed_resets_and_counts_a_pc_stage_claude_run() {
+    let mut f = F::quiet();
+    let work_root = f.dir.parent().unwrap().to_path_buf();
+    let agy_dir = work_root.join(".agy-accounts").join("a");
+    let agy_token = agy_dir.join(".gemini/antigravity-cli/antigravity-oauth-token");
+    std::fs::create_dir_all(agy_token.parent().unwrap()).unwrap();
+    std::fs::write(&agy_token, "synthetic-agy").unwrap();
+    set_policy(
+        &mut f,
+        json!({"accounts": {
+            "agy": [agy_dir.to_string_lossy()],
+            "claude/opus": ["/invented/.claude"]
+        }}),
+    );
+    f.agy_quota = json_reply(
+        true,
+        &json!({"command": {"data": {"groups": [
+            {"name": "Gemini Models", "buckets": [
+                {"window": "5h", "remaining_fraction": 0.9, "reset_time": "2026-11-19T05:00:00Z"}
+            ]},
+            {"name": "Claude and GPT models", "buckets": [
+                {"window": "5h", "remaining_fraction": 0.1, "reset_time": "2026-11-18T23:00:00Z"},
+                {"window": "weekly", "remaining_fraction": 0.4, "reset_time": "2026-11-23T00:00:00Z"}
+            ]}
+        ]}}}),
+    );
+    // The only Claude run of the last hours ran on the PC: its account is the PC stage host's label.
+    f.runs.insert(
+        "run-claude-pc".into(),
+        json!({
+            "runtime": "claude",
+            "account": "pc-stages",
+            "started_at": utc(BASE - 120),
+            "ended_at": utc(BASE - 60),
+            "limit": json!({"windows": {
+                "five_hour": {"utilization": 0.35, "resets_at": BASE - 1},
+                "seven_day": {"utilization": 0.83, "resets_at": BASE + 172_800}
+            }}).to_string()
+        }),
+    );
+    let (v, exit) = f.run(&["--feed-quota"]);
+    assert_eq!(exit, 0, "{v}");
+    assert_eq!(f.batches.borrow().len(), 1);
+    let agy = &f.credit_pools["quota-agy"];
+    assert_eq!(agy["remaining_pct"], 90);
+    assert_eq!(agy["resets_at"], "2026-11-19T05:00:00Z");
+    assert_eq!(
+        agy["notes"],
+        "a Gemini Models/5h 90 reset 2026-11-19T05:00:00Z; a Claude and GPT models/weekly 40 reset 2026-11-23T00:00:00Z"
+    );
+    let claude = &f.credit_pools["quota-claude"];
+    assert_eq!(claude["remaining_pct"], 17);
+    assert_eq!(claude["priority"], 1);
+    assert_eq!(claude["resets_at"], utc(BASE + 172_800));
+    assert_eq!(
+        claude["notes"],
+        format!("claude seven_day 17 reset {}", utc(BASE + 172_800))
+    );
+}
+
 /// A feed fixture with three accounts under the weekly bound: AGY `c` at 16.4, Codex at 2 and Claude at 15.
 fn weekly_low_fixture() -> F {
     let mut f = F::quiet();
@@ -7035,13 +7098,17 @@ fn r39_feed_quota_writes_read_time_on_missing_reset_and_marks_live_null_window_u
     assert_eq!(f.credit_pools["quota-agy"]["priority"], 99);
     assert_eq!(
         f.credit_pools["quota-agy"]["notes"],
-        "unknown: Gemini Models/weekly null; resets_at stale"
+        "unknown: Gemini Models/weekly null; resets_at stale; agy-acct Gemini Models/5h 99 reset 2026-11-19T05:00:00Z; agy-acct Gemini Models/weekly - reset 2026-11-23T00:00:00Z"
     );
     assert_eq!(f.credit_pools["quota-codex"]["remaining_pct"], -1);
     assert_eq!(f.credit_pools["quota-codex"]["priority"], 99);
     assert_eq!(
         f.credit_pools["quota-codex"]["notes"],
-        "unknown: codex/secondary null; resets_at stale"
+        format!(
+            "unknown: codex/secondary null; resets_at stale; codex-acct codex/primary 99 reset {}; codex-acct codex/secondary - reset {}",
+            utc(BASE + 10_800),
+            utc(BASE + 86_400)
+        )
     );
 }
 
@@ -8015,4 +8082,141 @@ fn r11_ap_pg_dump_and_ap_store_archive_are_read_once_installed() {
             json!([k("services", &format!("timer {name}"))])
         );
     }
+}
+
+// spec: specs/ap/watch.md#R53
+#[test]
+fn pc_flow_port_and_idle_open_findings_with_pc_subject_watch_md_r53() {
+    let mut f = F::quiet();
+    f.policy = Some("/etc/agent-platform/policy.json".into());
+    f.files.insert(
+        "/etc/agent-platform/policy.json".into(),
+        json!({
+            "hosts": {
+                "pc": {
+                    "ssh": "apcheck@ap-checks",
+                    "stages": {"ssh": "apstage@ap-stages"}
+                }
+            }
+        })
+        .to_string()
+        .into_bytes(),
+    );
+    f.files.insert(
+        "/var/lib/agent-platform/measure/load.jsonl".into(),
+        json!({
+            "at": "2026-11-18T23:55:00Z",
+            "load1": 0.5,
+            "cpus": 2,
+            "agents_slice": null,
+            "tailnet": [
+                {
+                    "peer": "ap-stages",
+                    "port": 8080,
+                    "opened_by": "peer",
+                    "bytes_in": 123,
+                    "bytes_out": 456,
+                    "sockets": 1,
+                    "new": 1
+                }
+            ]
+        })
+        .to_string()
+        .into_bytes(),
+    );
+    let v = f.pass();
+    let opened = v["opened"].as_array().unwrap();
+    assert!(
+        opened.contains(&json!(k("host", "pc flow port 8080"))),
+        "{v}"
+    );
+    assert!(opened.contains(&json!(k("host", "pc flow idle"))), "{v}");
+}
+
+// spec: specs/ap/watch.md#R53
+#[test]
+fn pc_flow_idle_respects_open_and_ended_pc_runs_watch_md_r53() {
+    let mut f = F::quiet();
+    f.policy = Some("/etc/agent-platform/policy.json".into());
+    f.files.insert(
+        "/etc/agent-platform/policy.json".into(),
+        json!({
+            "hosts": {
+                "pc": {
+                    "ssh": "apcheck@ap-checks",
+                    "stages": {"ssh": "apstage@ap-stages"}
+                }
+            }
+        })
+        .to_string()
+        .into_bytes(),
+    );
+    f.files.insert(
+        "/var/lib/agent-platform/measure/load.jsonl".into(),
+        json!({
+            "at": "2026-11-18T23:55:00Z",
+            "load1": 0.5,
+            "cpus": 2,
+            "agents_slice": null,
+            "tailnet": [
+                {
+                    "peer": "ap-stages",
+                    "port": 7432,
+                    "opened_by": "peer",
+                    "bytes_in": 100,
+                    "bytes_out": 200,
+                    "sockets": 1,
+                    "new": 0
+                }
+            ]
+        })
+        .to_string()
+        .into_bytes(),
+    );
+    // Open pc run covers 2026-11-18T23:55:00Z: no pc flow idle.
+    f.runs.insert(
+        "run-pc-open".into(),
+        json!({
+            "host": {"object_type": "host", "namespace": "ap", "native_key": "pc"},
+            "started_at": "2026-11-18T23:50:00Z"
+        }),
+    );
+    let v = f.pass();
+    let opened = v["opened"].as_array().unwrap();
+    assert!(!opened.contains(&json!(k("host", "pc flow idle"))), "{v}");
+
+    // Ended pc run before 2026-11-18T23:57:00Z: pc flow idle opens.
+    f.runs.insert(
+        "run-pc-open".into(),
+        json!({
+            "host": {"object_type": "host", "namespace": "ap", "native_key": "pc"},
+            "started_at": "2026-11-18T23:50:00Z",
+            "ended_at": "2026-11-18T23:56:00Z"
+        }),
+    );
+    f.files.insert(
+        "/var/lib/agent-platform/measure/load.jsonl".into(),
+        json!({
+            "at": "2026-11-18T23:57:00Z",
+            "load1": 0.5,
+            "cpus": 2,
+            "agents_slice": null,
+            "tailnet": [
+                {
+                    "peer": "ap-stages",
+                    "port": 7432,
+                    "opened_by": "peer",
+                    "bytes_in": 100,
+                    "bytes_out": 200,
+                    "sockets": 1,
+                    "new": 0
+                }
+            ]
+        })
+        .to_string()
+        .into_bytes(),
+    );
+    let v2 = f.pass();
+    let opened2 = v2["opened"].as_array().unwrap();
+    assert!(opened2.contains(&json!(k("host", "pc flow idle"))), "{v2}");
 }

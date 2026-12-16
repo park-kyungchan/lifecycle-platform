@@ -5520,10 +5520,11 @@ fn r53_design_not_reviewed_refuses_ready_until_a_plan_review_read_the_record() {
             &json!({"design": path, "reviewed": reviewed})
         )
     );
-    // A record that cannot be read: absent, a link as its last component, too large, not UTF-8.
+    // A record that cannot be read: absent, a link as its last component, not UTF-8; and one whose digest is of
+    // more bytes than the 1 MiB read.
     let link = t.at("LINK.md");
     std::os::unix::fs::symlink(&design, &link).unwrap();
-    std::fs::write(t.at("LARGE.md"), "x".repeat(60_001)).unwrap();
+    std::fs::write(t.at("LARGE.md"), "x".repeat((1 << 20) + 1)).unwrap();
     std::fs::write(t.at("BYTES.md"), [0xff, 0xfe]).unwrap();
     for name in ["ABSENT.md", "LINK.md", "LARGE.md", "BYTES.md"] {
         let p = t.at(name).to_str().unwrap().to_owned();
@@ -5610,6 +5611,114 @@ fn r53_design_with_appended_section_after_accepted_look_is_reviewed() {
         json!({"design": full.to_str().unwrap(), "plan_design": format!("{:x}", Sha256::digest(b"y"))}),
     );
     let v: Value = serde_json::from_str(&ready(&mut f, "u-p3").unwrap()).unwrap();
+    assert_eq!(v["state"], "ready");
+}
+
+// spec: specs/ap/unit.md#R53
+#[test]
+fn r53_wave_ref_checks_wave_design_and_large_appended_intent_design_passes() {
+    let t = Tmp::new();
+    let sha = |b: &[u8]| format!("{:x}", Sha256::digest(b));
+    // An intent's record whose reviewed text is followed by appended waves, past 60,000 bytes: ready.
+    let design = t.at("DESIGN.md");
+    let accepted = "# Design\n\n## 1. Wave one\n\nD1: one list.\n";
+    let path = design.to_str().unwrap().to_owned();
+    let mut f = F::new();
+    f.modify(
+        "intent",
+        "widgets",
+        json!({"design": path, "plan_design": sha(accepted.as_bytes())}),
+    );
+    for key in ["u-a", "u-b", "u-w1", "u-w2", "u-w3", "u-w4", "u-w5"] {
+        plain_unit(&mut f, key, check("test -f list.txt", "fails_on_base"));
+    }
+    let section = "## 8. Wave eight\n\nD8: sorted by name.\n\n### 8.1 Detail\n\nD8.1.\n";
+    let large = format!(
+        "{accepted}\n## 2. Wave two\n\n{}\n{section}## 9. Later\n\nD9.\n",
+        "D2. ".repeat(20_000)
+    );
+    assert!(large.len() > 60_000);
+    std::fs::write(&design, &large).unwrap();
+    let v: Value = serde_json::from_str(&ready(&mut f, "u-a").unwrap()).unwrap();
+    assert_eq!(v["state"], "ready");
+    // Past 1 MiB the tail is not read: a reviewed prefix in the first 1 MiB still reviews the record, a character
+    // cut at the bound is no fault.
+    let huge = format!("{accepted}{}é", "x".repeat((1 << 20) - accepted.len() - 1));
+    std::fs::write(&design, &huge).unwrap();
+    let v: Value = serde_json::from_str(&ready(&mut f, "u-b").unwrap()).unwrap();
+    assert_eq!(v["state"], "ready");
+    // A unit of a wave: the wave's record is read, whatever the intent's mark says.
+    std::fs::write(&design, &large).unwrap();
+    f.modify("intent", "widgets", json!({"plan_design": null}));
+    let wave = |digest: String| {
+        json!({"intent": oid("intent", "widgets"), "number": 8, "priority": 1, "design_path": path,
+            "design_heading": "8. Wave eight", "design_digest": digest, "state": "planned"})
+    };
+    // Its digest the digest of the section under its heading: ready, the intent not read.
+    f.put("wave", "w8", wave(sha(section.as_bytes())));
+    for key in ["u-w1", "u-w2", "u-w3", "u-w4", "u-w5"] {
+        f.modify("unit", key, json!({"wave_ref": oid("wave", "w8")}));
+    }
+    f.calls.clear();
+    let v: Value = serde_json::from_str(&ready(&mut f, "u-w1").unwrap()).unwrap();
+    assert_eq!(v["state"], "ready");
+    assert!(f.names().contains(&"get wave".to_owned()));
+    assert!(!f.names().contains(&"get intent".to_owned()));
+    // Its digest the digest of all of the record, or of a prefix of it, as the wave was opened: ready.
+    f.modify(
+        "wave",
+        "w8",
+        json!({"design_digest": sha(large.as_bytes())}),
+    );
+    let v: Value = serde_json::from_str(&ready(&mut f, "u-w2").unwrap()).unwrap();
+    assert_eq!(v["state"], "ready");
+    std::fs::write(&design, format!("{large}\n## 10. Appended\n")).unwrap();
+    let v: Value = serde_json::from_str(&ready(&mut f, "u-w3").unwrap()).unwrap();
+    assert_eq!(v["state"], "ready");
+    // The section edited, the record absent, or a digest of neither: refused, naming the wave.
+    let edited = large.replace("D8: sorted", "D8: unsorted");
+    let other = sha(b"no such text");
+    for (case, text, digest) in [
+        ("edited", Some(edited.as_str()), sha(section.as_bytes())),
+        ("absent", None, sha(section.as_bytes())),
+        ("neither", Some(large.as_str()), other),
+    ] {
+        match text {
+            Some(text) => std::fs::write(&design, text).unwrap(),
+            None => std::fs::remove_file(&design).unwrap(),
+        }
+        f.modify("wave", "w8", json!({"design_digest": digest}));
+        f.calls.clear();
+        let e = ready(&mut f, "u-w4").unwrap_err();
+        assert_eq!(
+            (e.code.as_str(), e.field.as_str(), &e.detail, &e.after),
+            (
+                "design_not_reviewed",
+                "unit",
+                &json!({"design": path, "reviewed": digest, "wave": "w8"}),
+                &None
+            ),
+            "{case}"
+        );
+        assert_eq!(f.names(), ["get unit", "get wave"], "{case}");
+    }
+    // A wave_ref to a wave the store does not have: the intent's record and mark, as without one.
+    std::fs::write(&design, &large).unwrap();
+    f.modify("unit", "u-w5", json!({"wave_ref": oid("wave", "w-none")}));
+    let e = ready(&mut f, "u-w5").unwrap_err();
+    assert_eq!(
+        (e.code.as_str(), &e.detail),
+        (
+            "design_not_reviewed",
+            &json!({"design": path, "reviewed": null})
+        )
+    );
+    f.modify(
+        "intent",
+        "widgets",
+        json!({"plan_design": sha(accepted.as_bytes())}),
+    );
+    let v: Value = serde_json::from_str(&ready(&mut f, "u-w5").unwrap()).unwrap();
     assert_eq!(v["state"], "ready");
 }
 
