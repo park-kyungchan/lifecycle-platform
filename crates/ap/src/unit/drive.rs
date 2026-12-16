@@ -1941,6 +1941,24 @@ impl Run {
         self.applied |= applied.is_ok();
         at(applied, A::NAME)
     }
+    /// One apply of `apply_as` with the role the action's grant names: a role is a claim among root
+    /// callers (`specs/ap/roles.md` R6), and `record_approval_packet` (R64) claims `lead`.
+    fn apply_claiming<A: Action>(
+        &mut self,
+        s: &mut impl System,
+        rid: String,
+        role: &str,
+        action: &A,
+    ) -> Result<Applied, Failure> {
+        let actor = Actor {
+            agent: "ap-unit",
+            session: &self.session,
+            role,
+        };
+        let applied = store::apply_action(s, self.store.as_deref(), &actor.call(rid), action);
+        self.applied |= applied.is_ok();
+        at(applied, A::NAME)
+    }
     /// The `intent` of an action of an objective unit, copied from the unit's head; the head is the store's, so
     /// what `Id::from_value` does not read ends the form before the action (`name`), nothing applied.
     fn intent(&self, name: &str) -> Result<Option<Id<objects::Intent>>, Failure> {
@@ -5432,6 +5450,259 @@ impl Run {
             .ok_or("git branch -D refused: the branch is checked out")
     }
 
+    /// Whether the accepted unit waits for the Lead's `approve_unit` on its head (R30, R47): a unit
+    /// of class `contract` or `effect` whose head no approval, the policy's included, covers.
+    fn waits_for_approve(&self) -> bool {
+        let u = &self.u;
+        let kind = u["class"] == "contract" || u["class"] == "effect";
+        let approved = u["approved_head"].is_string() && u["approved_head"] == u["head"];
+        u["state"] == "accepted" && kind && !approved
+    }
+    /// R64: the approval packet of the head the unit waits on, written beside the unit's files and
+    /// recorded by `record_approval_packet`: its path, and a line when the record was not made. Nothing
+    /// here changes the unit's state, the worktree's files or a ref, and nothing approves.
+    fn approval_packet(
+        &mut self,
+        s: &mut impl System,
+        v: &Verdicts,
+    ) -> Option<(String, Option<String>)> {
+        let head = self.u["head"].as_str().filter(|h| hex40(h))?.to_owned();
+        let path = self.home.join(format!("{head}.approval.md"));
+        let shown = path.to_string_lossy().into_owned();
+        // A packet this head already has, recorded with its own digest, stands.
+        let kept = std::fs::read(&path).ok().map(|b| digest(&b));
+        if kept.is_some() && kept.as_deref() == self.u["approval_packet_digest"].as_str() {
+            return Some((shown, None));
+        }
+        let text = self.packet_text(s, v, &head);
+        let new = self.home.join(format!("{head}.approval.md.new"));
+        if renamed(&new, &path, text.as_bytes()).is_err() {
+            let _ = std::fs::remove_file(&new);
+            return Some((shown, Some("approval packet not written".into())));
+        }
+        let action = actions::RecordApprovalPacket {
+            digest: values::Sha256Hex(digest(text.as_bytes())),
+            unit: Id::new(&self.key),
+        };
+        let rid = self.rid();
+        let line = match self.apply_claiming(s, rid, "lead", &action) {
+            Ok(_) => None,
+            Err(f) => Some(format!("record_approval_packet: {}", f.code)),
+        };
+        Some((shown, line))
+    }
+    /// The text of the packet of `head` (R64), its six sections in their order. A step that fails
+    /// leaves a line of its own in its section and never ends the others.
+    fn packet_text(&mut self, s: &mut impl System, v: &Verdicts, head: &str) -> String {
+        let (wt, base) = (self.wt.clone(), self.base.clone());
+        let mut words = vec!["diff"];
+        words.extend(DIFF_OPTIONS.into_iter().chain([base.as_str(), head]));
+        let listed = review::git(s, &wt, &words);
+        let names = listed.as_deref().unwrap_or_default();
+        let paths: Vec<&str> = names.split_terminator('\0').collect();
+        let matched = match &self.approval {
+            Some(a) => {
+                let outside = review::outside(&a.guarded, &paths);
+                paths
+                    .iter()
+                    .filter(|p| !outside.contains(p))
+                    .copied()
+                    .collect()
+            }
+            None => vec![],
+        };
+        let review = v.of(head).or_else(|| v.newest()).cloned();
+        let field = |r: &Value, k: &str| r[k].as_str().map_or("-".to_owned(), str::to_owned);
+        let nothing = (String::new(), Value::Null);
+        let (review_key, r) = review.clone().unwrap_or(nothing);
+        let list = |items: &[&str]| match items.is_empty() {
+            true => "none".to_owned(),
+            false => items.join(", "),
+        };
+        let mut out = String::from("# Approval packet\n\n## Summary\n\n");
+        let native = self.u["intent"]["native_key"].as_str().unwrap_or("-");
+        let pull = self.u["pull_request"]
+            .as_u64()
+            .map_or("-".to_owned(), |n| n.to_string());
+        for (k, val) in [
+            ("unit", self.key.clone()),
+            ("intent", native.to_owned()),
+            ("repository", self.repo.clone()),
+            ("pull_request", pull),
+            ("base", base.clone()),
+            ("head", head.to_owned()),
+            ("guarded patterns matched", list(&matched)),
+            ("review", review_key.clone()),
+            ("author_family", field(&r, "author_family")),
+            ("verifier family", field(&r, "family")),
+            (
+                "round",
+                r["round"]
+                    .as_u64()
+                    .map_or("-".to_owned(), |n| n.to_string()),
+            ),
+            ("verdict", field(&r, "verdict")),
+        ] {
+            out.push_str(&format!("- {k}: {val}\n"));
+        }
+        if let Err(f) = &listed {
+            out.push_str(&format!("- error: changed paths unread ({})\n", f.code));
+        }
+        out.push_str("\n## Page\n\n");
+        let u = self.u.clone();
+        match render::page_text(s, self.store(), &self.key, &u, None) {
+            Ok((page, _)) => {
+                out.push_str(page.trim_end());
+                let asked = u["verifier_questions"]
+                    .as_str()
+                    .filter(|q| !q.trim().is_empty());
+                if let Some(q) = asked.filter(|_| !page.contains("## Verifier questions")) {
+                    out.push_str(&format!("\n\n## Verifier questions\n\n{}", q.trim_end()));
+                }
+                out.push('\n');
+            }
+            Err(f) => out.push_str(&format!("error: page not rendered ({})\n", f.code)),
+        }
+        out.push_str("\n## Cited Specifications\n\n");
+        out.push_str(&self.packet_specs(s, head));
+        out.push_str("\n## Checks and Owed Skips\n\n");
+        out.push_str(&self.packet_checks(s, head, &paths));
+        out.push_str("\n## Verifier Report\n\n");
+        let read = self.report(&review_key).map(std::fs::read);
+        match read {
+            Some(Ok(b)) => out.push_str(String::from_utf8_lossy(&b).trim_end()),
+            Some(Err(_)) => out.push_str("error: the verifier report is unreadable"),
+            None => out.push_str("error: no accepting review of this head"),
+        }
+        out.push_str("\n\n## Diff\n\n");
+        let mut words = vec!["diff", "--no-ext-diff", "--no-textconv", "--no-color"];
+        words.extend(["--no-renames", "--ignore-submodules=none", &base, head]);
+        match review::git(s, &wt, &words) {
+            Ok(d) => out.push_str(&cut_diff(&d, PACKET_DIFF_BYTES)),
+            Err(f) => out.push_str(&format!("error: diff not read ({})\n", f.code)),
+        }
+        out
+    }
+    /// The exact text of each clause the page cites as `<path>#R<n>`, read from `head`.
+    fn packet_specs(&mut self, s: &mut impl System, head: &str) -> String {
+        let mut out = String::new();
+        let entries = self.u["specs"].as_array().cloned().unwrap_or_default();
+        for entry in entries.iter().filter_map(Value::as_str) {
+            out.push_str(&format!("### {entry}\n\n"));
+            let number = entry.split_once('#').map(|(p, a)| (p, a.strip_prefix('R')));
+            let Some((file, Some(n))) = number.filter(|(_, n)| {
+                n.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            }) else {
+                out.push_str("error: not of the form <path>#R<n>\n\n");
+                continue;
+            };
+            match review::git(s, &self.wt, &["show", &format!("{head}:{file}")]) {
+                Err(f) => out.push_str(&format!(
+                    "error: {file} unread at the head ({})\n\n",
+                    f.code
+                )),
+                Ok(text) => match clause_text(&text, n) {
+                    Some(c) => out.push_str(&format!("{c}\n\n")),
+                    None => out.push_str(&format!("error: no clause R{n} in {file}\n\n")),
+                },
+            }
+        }
+        if entries.is_empty() {
+            out.push_str("none\n");
+        }
+        out
+    }
+    /// The local check, the acceptance checks and the owed skips of the head, each skip row's command run
+    /// in the worktree's sandbox within 300 seconds when the head's tree is clean (R64).
+    fn packet_checks(&mut self, s: &mut impl System, head: &str, paths: &[&str]) -> String {
+        let local = match has_passed_local_check(s, &self.repo, head) {
+            true => "passed (`ap check` record of this head)",
+            false => "no passed record of this head",
+        };
+        let mut out = format!("- local check: {local}\n");
+        out.push_str("- acceptance checks (each passed before the verifier round):\n");
+        let list = self.u["acceptance"].as_array().cloned().unwrap_or_default();
+        for (i, c) in list.iter().enumerate() {
+            let (kind, check) = (c["kind"].as_str().unwrap_or("-"), c["check"].as_str());
+            out.push_str(&format!("  {}. [{kind}] {}\n", i + 1, check.unwrap_or("-")));
+        }
+        out.push_str("\n### Owed skips\n\n");
+        let base = self.base.clone();
+        let mut tables = vec![];
+        for commit in [base.as_str(), head] {
+            let text = review::git(s, &self.clone, &["show", &format!("{commit}:{SKIPS}")]);
+            let none = review::git(s, &self.clone, &["ls-tree", commit, "--", SKIPS]);
+            let table = match (text, none) {
+                (_, Ok(l)) if l.is_empty() => vec![],
+                (Ok(t), _) => match skip_rows(&t) {
+                    Some(rows) => skip_hows(&t, rows),
+                    None => {
+                        out.push_str(&format!("error: {SKIPS} at {commit} is not of its form\n"));
+                        vec![]
+                    }
+                },
+                _ => {
+                    out.push_str(&format!("error: {SKIPS} unread at {commit}\n"));
+                    vec![]
+                }
+            };
+            tables.push(table);
+        }
+        let owed = owed_skips(&tables[0], &tables[1], paths);
+        if owed.is_empty() {
+            out.push_str("none\n");
+            return out;
+        }
+        let merge_base = review::git(s, &self.wt, &["merge-base", &base, head]);
+        let merge_base = merge_base.map(|m| m.trim_end().to_owned()).unwrap_or(base);
+        let clean = match self.tree(s) {
+            Ok(t) => t.clean && t.head == head,
+            Err(_) => false,
+        };
+        let mut ran = false;
+        for (n, (row, hit)) in owed.iter().enumerate() {
+            out.push_str(&format!(
+                "- `{}` runs_on {}: covers {}; paths {}\n",
+                row.id,
+                row.runs_on,
+                row.covers.join(", "),
+                hit.join(", ")
+            ));
+            out.push_str(&format!("  - how: {}\n", row.how));
+            if !clean {
+                out.push_str("  - not run: the worktree is not clean at the head\n");
+                continue;
+            }
+            let name = format!("{}-packet-{}.check.out", self.prefix, n + 1);
+            let output = self.home.join(name).to_string_lossy().into_owned();
+            let status = object::run_check(s, &self.wt, (&merge_base, head), &output, &row.how);
+            ran = true;
+            let result = match status {
+                Err(f) => format!("not run ({})", f.code),
+                Ok(None) => "not runnable here".to_owned(),
+                Ok(Some(0)) => "passed (exit 0)".to_owned(),
+                Ok(Some(c @ (124 | 137))) => format!("timed out (exit {c}, bound 300 seconds)"),
+                Ok(Some(c)) => format!("failed (exit {c})"),
+            };
+            out.push_str(&format!("  - result: {result}\n"));
+            let bytes = std::fs::read(&output).unwrap_or_default();
+            let tail = tail_bytes(&bytes, 1000);
+            if !tail.trim().is_empty() {
+                out.push_str(&format!(
+                    "  - output tail:\n\n```\n{}\n```\n",
+                    tail.trim_end().replace("```", "'''")
+                ));
+            }
+        }
+        if ran && !matches!(self.tree(s), Ok(t) if t.clean && t.head == head) {
+            out.push_str(
+                "\nerror: the commands left the worktree changed; it is restored to the head\n",
+            );
+            let _ = review::git(s, &self.wt, &["reset", "--hard", "--quiet", head]);
+            let _ = review::git(s, &self.wt, &["clean", "-fdq"]);
+        }
+        out
+    }
     /// The answer (R25).
     fn answer(
         &mut self,
@@ -5489,10 +5760,133 @@ impl Run {
             let approve = u["class"] == "contract" || u["class"] == "effect";
             a["waits_for"] = json!(if approve { "approve" } else { "merge" });
         }
+        // R64: the packet of a head that waits for the Lead's approval; the accept stands without it.
+        if self.waits_for_approve()
+            && let Some((path, line)) = self.approval_packet(s, &v)
+        {
+            a["approval_packet"] = json!(path);
+            if let Some(line) = line {
+                a["approval_packet_error"] = json!(line);
+            }
+        }
         Ok((a, 0))
     }
 }
 
+/// The most of the diff the approval packet keeps (R64).
+const PACKET_DIFF_BYTES: usize = 200 * 1024;
+/// One row of `ci/skips.json` with its command, for the packet (R64).
+struct OwedRow {
+    id: String,
+    runs_on: String,
+    covers: Vec<String>,
+    how: String,
+}
+/// The rows of a valid text of `ci/skips.json` with the `how` each declares.
+fn skip_hows(text: &str, rows: Vec<SkipRow>) -> Vec<OwedRow> {
+    let table: Value = serde_json::from_str(text).unwrap_or_default();
+    let hows = table["rows"].as_array().cloned().unwrap_or_default();
+    let hows = hows
+        .iter()
+        .map(|r| r["how"].as_str().unwrap_or_default().to_owned());
+    let rows = rows.into_iter().zip(hows);
+    rows.map(|((id, runs_on, covers), how)| OwedRow {
+        id,
+        runs_on,
+        covers,
+        how,
+    })
+    .collect()
+}
+/// The rows owed at the head, each with the changed paths it covers (`specs/ap/check.md` R24): an id
+/// counts when its `runs_on` is not `ci` in the table of the base or of the head, with the covers of
+/// both, and its command is the head's when the head's row counts, else the base's.
+fn owed_skips<'p>(
+    at_base: &[OwedRow],
+    at_head: &[OwedRow],
+    paths: &[&'p str],
+) -> Vec<(OwedRow, Vec<&'p str>)> {
+    let mut ids: Vec<&str> = vec![];
+    for r in at_head.iter().chain(at_base) {
+        if !ids.contains(&r.id.as_str()) {
+            ids.push(&r.id);
+        }
+    }
+    let mut owed = vec![];
+    for id in ids {
+        let (b, h) = (
+            at_base.iter().find(|r| r.id == id),
+            at_head.iter().find(|r| r.id == id),
+        );
+        let counts = |r: Option<&OwedRow>| r.is_some_and(|r| r.runs_on != "ci");
+        if !counts(b) && !counts(h) {
+            continue;
+        }
+        let covers: Vec<String> = [b, h]
+            .into_iter()
+            .flatten()
+            .flat_map(|r| r.covers.clone())
+            .collect();
+        let outside = review::outside(&covers, paths);
+        let hit: Vec<&str> = paths
+            .iter()
+            .filter(|p| !outside.contains(p))
+            .copied()
+            .collect();
+        if hit.is_empty() {
+            continue;
+        }
+        let Some(row) = (if counts(h) { h } else { b }) else {
+            continue;
+        };
+        owed.push((
+            OwedRow {
+                id: row.id.clone(),
+                runs_on: row.runs_on.clone(),
+                covers,
+                how: row.how.clone(),
+            },
+            hit,
+        ));
+    }
+    owed
+}
+/// The paragraph `- R<n>:` (or `- R<n> [`) of a text: its line and the lines after it up to an empty
+/// line, a heading or the next item.
+fn clause_text(text: &str, number: &str) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let (colon, draft) = (format!("- R{number}:"), format!("- R{number} ["));
+    let at = lines
+        .iter()
+        .position(|l| l.starts_with(&colon) || l.starts_with(&draft))?;
+    let rest = lines[at + 1..]
+        .iter()
+        .take_while(|l| !(l.trim().is_empty() || l.starts_with("- ") || l.starts_with('#')));
+    Some(
+        std::iter::once(&lines[at])
+            .chain(rest)
+            .copied()
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+}
+/// A diff of at most `max` bytes: longer, it ends at the last whole line and says what it left out.
+fn cut_diff(diff: &str, max: usize) -> String {
+    if diff.len() <= max {
+        return diff.to_owned();
+    }
+    let mut end = max;
+    while !diff.is_char_boundary(end) {
+        end -= 1;
+    }
+    let kept = diff[..end].rfind('\n').map_or("", |i| &diff[..=i]);
+    let (bytes, lines) = (diff.len(), diff.lines().count());
+    let shown = (kept.len(), kept.lines().count());
+    format!(
+        "{kept}\n[diff truncated: {} of {bytes} bytes and {} of {lines} lines shown]\n",
+        shown.0, shown.1
+    )
+}
 /// The policy's source at `commit` in the repository `dir` (R60): an absent file, or one that is not
 /// one JSON object, reads as holding no member.
 fn policy_at(s: &mut impl System, dir: &str, commit: &str) -> Result<Value, Failure> {
