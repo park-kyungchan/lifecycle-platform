@@ -1365,6 +1365,21 @@ impl F {
                 }
                 json!([{"change": "update", "id": oid("unit", KEY)}])
             }
+            // Schema 47: the criteria of `record_approval_packet` in their order.
+            "record_approval_packet" => {
+                if state != "accepted" {
+                    failed.push("unit_not_accepted");
+                }
+                if body["role"] != "lead" {
+                    failed.push("not_the_lead");
+                }
+                if failed.is_empty() {
+                    self.set_unit(
+                        json!({"approval_packet_at": now, "approval_packet_digest": p["digest"]}),
+                    );
+                }
+                json!([{"change": "update", "id": oid("unit", KEY)}])
+            }
             "open_finding" => {
                 let key = p["finding"]["native_key"].as_str().unwrap().to_owned();
                 let mut o = p.clone();
@@ -11927,4 +11942,208 @@ fn token_ceiling_of_a_verifier_abandons_the_review_and_stops_the_unit() {
     );
     assert_eq!(f.packets()[0].1["verdict"], "abandoned");
     assert_eq!(f.launches, 2);
+}
+
+impl F {
+    /// A contract unit under the policy's member whose author writes a spec file, a source file and
+    /// an owed skip row's covers; the packet's read of each is in the sections.
+    fn packet_unit(&mut self, specs: Value, edit: &str) -> (Value, u8) {
+        self.approval(json!({"contract": "lead", "guarded": ["docs/**"], "sample": 2}));
+        let rows = json!({"rows": [
+            {"id": "owed-one", "file": "ci/owed.sh", "covers": ["src/**"], "runs_on": "vps",
+             "how": "echo owed-ran && test -f src/widgets.rs"},
+            {"id": "owed-ci", "file": "ci/ci.sh", "covers": ["src/**"], "runs_on": "ci",
+             "how": "echo never-run"},
+            {"id": "owed-other", "file": "ci/other.sh", "covers": ["docs/none/**"], "runs_on": "vps",
+             "how": "echo not-covered"}]});
+        self.seed_skips(&rows.to_string());
+        self.set_unit(json!({"specs": specs, "verifier_questions": "Invented question?"}));
+        self.edit("contract", json!(["src/**", "docs/**"]), &[], edit)
+    }
+    fn packet_path(&self, a: &Value) -> PathBuf {
+        self.home()
+            .join(format!("{}.approval.md", a["head"].as_str().unwrap()))
+    }
+}
+
+// spec: specs/ap/unit-run.md#R64
+// spec: specs/ap/unit-run.md#R30
+// spec: specs/ap/unit-run.md#R46
+// spec: specs/ap/unit-run.md#R47
+#[test]
+fn guarded_accepted_unit_writes_approval_packet_with_diff_report_specs_and_skips() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut f = F::new();
+    let edit = "mkdir -p src docs; echo widget-line > src/widgets.rs; \
+        printf '%s\\n' '# Rules' '' '- R7: the invented clause' '  and its second line' '' '- R8: another' > docs/rules.md";
+    let (a, status) = f.packet_unit(json!(["docs/rules.md#R7"]), edit);
+    assert_eq!(
+        (a["state"].as_str(), a["waits_for"].as_str(), status),
+        (Some("accepted"), Some("approve"), 0),
+        "{a}"
+    );
+    let path = f.packet_path(&a);
+    assert_eq!(a["approval_packet"], path.to_string_lossy().as_ref(), "{a}");
+    assert!(a.get("approval_packet_error").is_none(), "{a}");
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let bytes = std::fs::read(&path).unwrap();
+    let text = String::from_utf8(bytes.clone()).unwrap();
+    // The sections, in their order.
+    let at = |h: &str| text.find(h).unwrap_or_else(|| panic!("no {h} in:\n{text}"));
+    let order = [
+        "## Summary",
+        "## Page",
+        "## Cited Specifications",
+        "## Checks and Owed Skips",
+        "## Verifier Report",
+        "## Diff",
+    ];
+    let places: Vec<usize> = order.iter().map(|h| at(&format!("\n{h}\n"))).collect();
+    assert!(places.windows(2).all(|w| w[0] < w[1]), "{places:?}");
+    // The summary's members.
+    let summary = &text[places[0]..places[1]];
+    for want in [
+        format!("- unit: {KEY}"),
+        "- repository: invented/widgets".to_owned(),
+        format!("- head: {}", a["head"].as_str().unwrap()),
+        "- verdict: accept".to_owned(),
+        "- author_family:".to_owned(),
+        "- verifier family:".to_owned(),
+        "- round:".to_owned(),
+        "- guarded patterns matched:".to_owned(),
+    ] {
+        assert!(summary.contains(&want), "{want} not in {summary}");
+    }
+    // The page, with the Lead's questions.
+    assert!(text[places[1]..places[2]].contains("Invented question?"));
+    // The clause as the head holds it, and no other.
+    let specs = &text[places[2]..places[3]];
+    assert!(
+        specs.contains("- R7: the invented clause\n  and its second line"),
+        "{specs}"
+    );
+    assert!(!specs.contains("another"), "{specs}");
+    // The owed row that meets the changed paths ran; the CI row and the uncovered row did not.
+    let checks = &text[places[3]..places[4]];
+    assert!(checks.contains("`owed-one` runs_on vps"), "{checks}");
+    assert!(checks.contains("how: echo owed-ran && test -f src/widgets.rs"));
+    assert!(checks.contains("result: passed (exit 0)"), "{checks}");
+    assert!(checks.contains("owed-ran"), "{checks}");
+    assert!(
+        !checks.contains("owed-ci") && !checks.contains("owed-other"),
+        "{checks}"
+    );
+    // The accepting report, whole.
+    let review = a["reviews"].as_array().unwrap().last().unwrap()["key"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let report = std::fs::read_to_string(f.t.join("reviews").join(format!("{review}.md"))).unwrap();
+    assert!(!report.trim().is_empty());
+    assert!(text[places[4]..places[5]].contains(report.trim_end()));
+    // The diff of base..head.
+    let diff = &text[places[5]..];
+    assert!(
+        diff.contains("diff --git a/src/widgets.rs b/src/widgets.rs"),
+        "{diff}"
+    );
+    assert!(diff.contains("+widget-line"), "{diff}");
+    // The record: the lead's apply with the digest of the file's bytes, then the unit holds both.
+    let digest = format!("{:x}", Sha256::digest(&bytes));
+    let recorded = f.bodies("record_approval_packet");
+    assert_eq!(recorded.len(), 1, "{:?}", f.actions());
+    assert_eq!(
+        (&recorded[0]["role"], &recorded[0]["parameters"]["digest"]),
+        (&json!("lead"), &json!(digest))
+    );
+    let u = f.unit();
+    assert_eq!(u["approval_packet_digest"], digest.as_str());
+    assert!(u["approval_packet_at"].is_string());
+    // Nothing approved, the tree as it was, and the packet's apply came after the accept.
+    let actions = f.actions();
+    assert!(
+        !actions.iter().any(|x| x.starts_with("approve_unit")),
+        "{actions:?}"
+    );
+    let place = |n: &str| actions.iter().position(|x| x == n).unwrap();
+    assert!(place("accept_unit") < place("record_approval_packet"));
+    assert_eq!(u["state"], "accepted");
+    assert_eq!(git(&f.wt(), &["status", "--porcelain"]), "");
+    assert_eq!(
+        git(&f.wt(), &["rev-parse", "HEAD"]).trim(),
+        a["head"].as_str().unwrap()
+    );
+    // A second call on the same head keeps the file and records nothing again.
+    let (b, _) = f.ok();
+    assert_eq!(b["approval_packet"], a["approval_packet"], "{b}");
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert_eq!(f.bodies("record_approval_packet").len(), 1);
+}
+
+// spec: specs/ap/unit-run.md#R64
+#[test]
+fn approval_packet_keeps_the_accept_when_a_read_or_the_record_fails_and_cuts_a_long_diff() {
+    // A cited clause that is not there, a refused record and a diff over 200 KiB.
+    let mut f = F::new();
+    f.refuse = Some(("record_approval_packet", "not_the_lead"));
+    let edit = "mkdir -p src docs; yes invented-diff-line | head -n 20000 > src/widgets.rs; echo x > docs/rules.md";
+    let (a, status) = f.packet_unit(json!(["docs/rules.md#R9", "docs/absent.md#R1"]), edit);
+    assert_eq!(
+        (a["state"].as_str(), a["waits_for"].as_str(), status),
+        (Some("accepted"), Some("approve"), 0),
+        "{a}"
+    );
+    let line = a["approval_packet_error"].as_str().unwrap();
+    assert!(line.contains("record_approval_packet"), "{a}");
+    assert!(f.unit().get("approval_packet_digest").is_none());
+    let text = std::fs::read_to_string(f.packet_path(&a)).unwrap();
+    assert!(
+        text.contains("error: no clause R9 in docs/rules.md"),
+        "{text}"
+    );
+    assert!(
+        text.contains("error: docs/absent.md unread at the head"),
+        "{text}"
+    );
+    let diff = &text[text.find("\n## Diff\n").unwrap()..];
+    assert!(diff.len() < 200 * 1024 + 512, "{}", diff.len());
+    let notice = diff.lines().last().unwrap();
+    assert!(
+        notice.starts_with("[diff truncated:")
+            && notice.contains("bytes")
+            && notice.contains("lines"),
+        "{notice}"
+    );
+    // A later call on the accepted unit, which never took the base, rebuilds the packet whole
+    // (the record is refused again, so no digest stands for the first one).
+    let (b, _) = f.ok();
+    assert!(b["approval_packet_error"].is_string(), "{b}");
+    let again = std::fs::read_to_string(f.packet_path(&b)).unwrap();
+    assert!(!again.contains("diff not read"), "{again}");
+    assert!(!again.contains("changed paths unread"), "{again}");
+    assert!(!again.contains("- base: \n"), "{again}");
+    assert!(
+        again.contains("diff --git a/src/widgets.rs b/src/widgets.rs"),
+        "{again}"
+    );
+}
+
+// spec: specs/ap/unit-run.md#R64
+#[test]
+fn an_unguarded_policy_approved_unit_and_a_plain_unit_write_no_approval_packet() {
+    let mut f = F::new();
+    f.set_unit(json!({"class": "contract"}));
+    f.approval(json!({"contract": "verifier", "guarded": ["ci/**"], "sample": 100}));
+    f.steps(&["implement", "accept"]);
+    let (a, _) = f.ok();
+    assert_eq!(a["state"], "merged", "{a}");
+    assert!(a.get("approval_packet").is_none(), "{a}");
+    assert!(!f.actions().contains(&"record_approval_packet".to_owned()));
+    assert!(!f.packet_path(&a).exists());
+    let mut f = F::new();
+    f.steps(&["implement", "accept"]);
+    let (a, _) = f.ok();
+    assert!(a.get("approval_packet").is_none(), "{a}");
+    assert!(!f.actions().contains(&"record_approval_packet".to_owned()));
 }
