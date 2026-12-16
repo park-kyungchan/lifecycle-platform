@@ -21,7 +21,7 @@ Workspace root defaults to `/root/workspace` (`AP_WORKSPACE_ROOT` overrides in `
 | --- | --- | --- | --- |
 | `lifecycle-platform` | `crates/ap` | `ap` CLI: `unit`, `run`, `gate`, `review`, `deliver`, `orchestrate`, `request`, `intent`, `status`, `work`, `watch`, `check`, `measure`, `policy`, `fn`, `hook`, `version` | `README.md` (by section), `src/` |
 | | `content/` | Source of `/root/.agents/` (`AGENTS.md`, `runtime-references/`, `skills/`, `SHA256SUMS`) | `content/README.md` |
-| | `ontology/` | `work.schema.json` (13 core object types active; `work.schema.json` expands to 20 object types with Agent Stack/Apollo/Eval: `agent_session`, `session_event`, `automation_rule`, `disposition`, `check_run`, `release_plan`, `eval_run`) | `ontology/README.md` |
+| | `ontology/` | `work.schema.json` (the work object types, among them the Agent Stack and Eval types `agent_session`, `automation_rule`, `check_run`, `eval_run`) | `ontology/README.md` |
 | | `evals/` | Engineering, intake, Lead, ontology, routing, and lesson-replay suites; `readout.py` | `evals/README.md` |
 | | `deploy/` | Timers (`ap-deliver`, `ap-watch`, `ap-work` 5-min fallback, `ap-orchestrate` 5-min fallback, `ap-measure-sessions` hourly, `ont-backup`) + `ont-serve.service` + `deliver.json` + `roles.json` | `deploy/README.md` |
 | | `engine/` | Ontology workspace (`ont-core`, `ont-sql` per-domain WAL store, `ont`, `ont-gen`), specs, installer | `engine/README.md` |
