@@ -28,8 +28,11 @@ reports `failed ap-load-series.service`; a failed rewrite leaves the old file, w
 import argparse
 import datetime as dt
 import fcntl
+import ipaddress
 import json
 import os
+import re
+import subprocess
 import sys
 
 DEFAULT_OUTPUT = "/var/lib/agent-platform/measure/load.jsonl"
@@ -37,6 +40,9 @@ DEFAULT_SLICE_CGROUP = "/sys/fs/cgroup/agents.slice"
 KEEP = dt.timedelta(days=30)
 REWRITE_AFTER = dt.timedelta(days=31)
 AT_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+TAILNET_V4 = ipaddress.ip_network("100.64.0.0/10")
+TAILNET_V6 = ipaddress.ip_network("fd7a:115c:a1e0::/48")
+_BYTES_RE = re.compile(r"\bbytes_(acked|received):(\d+)\b")
 
 
 def read_host() -> tuple[float, int]:
@@ -87,12 +93,183 @@ def read_slice_memory(cgroup_dir: str) -> dict | None:
     return result
 
 
-def record(now: dt.datetime, load1: float, cpus: int, agents_slice: dict | None = None) -> dict:
+def _split_addr_port(endpoint: str) -> tuple[str, int] | None:
+    if ":" not in endpoint:
+        return None
+    addr, port_s = endpoint.rsplit(":", 1)
+    if addr.startswith("[") and addr.endswith("]"):
+        addr = addr[1:-1]
+    if "%" in addr:
+        addr = addr.split("%", 1)[0]
+    try:
+        return addr, int(port_s)
+    except ValueError:
+        return None
+
+
+def _is_tailnet_ip(addr: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(addr)
+    except ValueError:
+        return False
+    return ip in TAILNET_V4 or ip in TAILNET_V6
+
+
+def _run_cmd(cmd: list[str], timeout: float = 5.0) -> str:
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+    if proc.returncode != 0:
+        raise OSError(f"{cmd[0]} exited {proc.returncode}")
+    return proc.stdout
+
+
+def _tailnet_state_path(output_path: str) -> str:
+    abs_out = os.path.abspath(output_path)
+    return os.path.join(os.path.dirname(abs_out), f".{os.path.basename(abs_out)}.tailnet-state.json")
+
+
+def _load_prev_sockets(state_path: str) -> set[str]:
+    try:
+        with open(state_path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        if isinstance(data, list):
+            return {x for x in data if isinstance(x, str)}
+    except (OSError, ValueError):
+        pass
+    return set()
+
+
+def _save_prev_sockets(state_path: str, keys: set[str]) -> None:
+    parent = os.path.dirname(state_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp = f"{state_path}.{os.getpid()}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            json.dump(sorted(keys), out, separators=(",", ":"))
+            out.flush()
+            os.fsync(out.fileno())
+        os.rename(tmp, state_path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def read_tailnet(output_path: str, run_cmd=_run_cmd) -> list[dict] | None:
+    """Read tailnet TCP socket counters via ss and tailscale status --json, or None on failure."""
+    try:
+        ts_out = run_cmd(["tailscale", "status", "--json"])
+        ts_data = json.loads(ts_out)
+        listen_out = run_cmd(["ss", "-tlnH"])
+        estab_out = run_cmd(["ss", "-tinH"])
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+    peer_names: dict[str, str] = {}
+    peers_obj = ts_data.get("Peer") if isinstance(ts_data, dict) else None
+    if isinstance(peers_obj, dict):
+        for node in peers_obj.values():
+            if not isinstance(node, dict):
+                continue
+            name = node.get("HostName")
+            ips = node.get("TailscaleIPs")
+            if isinstance(name, str) and name and isinstance(ips, list):
+                for ip in ips:
+                    if isinstance(ip, str):
+                        peer_names[ip] = name
+
+    listening_ports: set[int] = set()
+    for line in listen_out.splitlines():
+        parts = line.split()
+        if len(parts) >= 5 and parts[0] == "LISTEN":
+            ep = _split_addr_port(parts[3])
+            if ep is not None:
+                listening_ports.add(ep[1])
+
+    state_path = _tailnet_state_path(output_path)
+    prev_sockets = _load_prev_sockets(state_path)
+    curr_sockets: set[str] = set()
+    groups: dict[tuple[str, int, str], list[int]] = {}
+
+    lines = estab_out.splitlines()
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        parts = line.split()
+        i += 1
+        if len(parts) < 5 or parts[0] != "ESTAB":
+            continue
+        local_ep = _split_addr_port(parts[3])
+        remote_ep = _split_addr_port(parts[4])
+        bytes_in = 0
+        bytes_out = 0
+        if i < len(lines) and (lines[i].startswith("\t") or lines[i].startswith(" ")):
+            for kind, val in _BYTES_RE.findall(lines[i]):
+                if kind == "received":
+                    bytes_in = int(val)
+                elif kind == "acked":
+                    bytes_out = int(val)
+            i += 1
+        if local_ep is None or remote_ep is None:
+            continue
+        local_ip, local_port = local_ep
+        remote_ip, remote_port = remote_ep
+        if not _is_tailnet_ip(local_ip):
+            continue
+        sock_key = f"{local_ip}:{local_port}->{remote_ip}:{remote_port}"
+        curr_sockets.add(sock_key)
+        is_new = 1 if sock_key not in prev_sockets else 0
+        peer = peer_names.get(remote_ip, remote_ip)
+        opened_by = "peer" if local_port in listening_ports else "vps"
+        gkey = (peer, local_port, opened_by)
+        acc = groups.get(gkey)
+        if acc is None:
+            groups[gkey] = [bytes_in, bytes_out, 1, is_new]
+        else:
+            acc[0] += bytes_in
+            acc[1] += bytes_out
+            acc[2] += 1
+            acc[3] += is_new
+
+    try:
+        _save_prev_sockets(state_path, curr_sockets)
+    except OSError:
+        pass
+
+    result = []
+    for (peer, port, opened_by), (b_in, b_out, socks, new_cnt) in sorted(
+        groups.items(), key=lambda item: (item[0][0], item[0][1])
+    ):
+        result.append(
+            {
+                "peer": peer,
+                "port": port,
+                "opened_by": opened_by,
+                "bytes_in": b_in,
+                "bytes_out": b_out,
+                "sockets": socks,
+                "new": new_cnt,
+            }
+        )
+    return result
+
+
+def record(
+    now: dt.datetime,
+    load1: float,
+    cpus: int,
+    agents_slice: dict | None = None,
+    tailnet: list[dict] | None = None,
+) -> dict:
     return {
         "at": now.astimezone(dt.timezone.utc).strftime(AT_FORMAT),
         "load1": load1,
         "cpus": cpus,
         "agents_slice": agents_slice,
+        "tailnet": tailnet,
     }
 
 
@@ -217,8 +394,9 @@ def main(argv: list[str] | None = None, now: dt.datetime | None = None, host=rea
         detail = " ".join(str(exc).splitlines())
         print(f"error: cannot read slice cgroup {args.slice_cgroup}: {detail}", file=sys.stderr)
         return 1
+    tailnet = read_tailnet(args.output)
     try:
-        append(args.output, record(now, load1, cpus, agents_slice), now)
+        append(args.output, record(now, load1, cpus, agents_slice, tailnet), now)
     except RewriteError as exc:
         print(f"error: failed to rewrite {args.output}: {exc}", file=sys.stderr)
         return 1
