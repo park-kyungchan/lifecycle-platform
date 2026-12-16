@@ -10799,6 +10799,75 @@ fn r26_a_conflict_only_on_a_shared_doc_is_union_merged() {
     }
 }
 
+impl F {
+    /// A commit on the origin's `main` that writes each of `files` (path and text) and the link `src/out.rs`
+    /// to a file outside every worktree, before any call.
+    fn seed_packet(&self, files: &[(&str, &str)]) {
+        let seed = self.t.join("seed");
+        for (rel, body) in files {
+            std::fs::create_dir_all(seed.join(rel).parent().unwrap()).unwrap();
+            std::fs::write(seed.join(rel), body).unwrap();
+        }
+        let outside = self.t.join("outside.rs");
+        std::fs::write(&outside, "pub fn outside_only() {}\n").unwrap();
+        std::os::unix::fs::symlink(&outside, seed.join("src/out.rs")).unwrap();
+        git(&seed, &["add", "-A"]);
+        git(
+            &seed,
+            &["commit", "--quiet", "-m", "invented packet sources"],
+        );
+        let origin = self.t.join("origin.git");
+        git(
+            &seed,
+            &["push", "--quiet", origin.to_str().unwrap(), "main"],
+        );
+    }
+}
+
+// spec: specs/ap/unit-run.md#R61
+#[test]
+fn r61_each_stage_prompt_holds_the_packet_between_the_page_and_the_frame() {
+    let mut f = F::new();
+    f.seed_packet(&[
+        (
+            "specs/w.md",
+            "# W\n\n- R1: A widget is listed once.\n- R2: Another.\n",
+        ),
+        (
+            "src/lib.rs",
+            "pub fn list() {}\nfn hidden() {}\npub struct Widget;\n",
+        ),
+    ]);
+    f.set_unit(json!({
+        "specs": ["specs/w.md#R1"],
+        "read_first": ["src/lib.rs:1-2 the list", "../outside.rs:1-1"],
+        "write_set": ["src/**", "src/lib.rs", "src/new.rs", "src/out.rs"],
+    }));
+    let digest = page_digest(KEY, &f.unit());
+    f.steps(&["implement", "accept"]);
+    let (a, _) = f.ok();
+    assert_eq!(a["state"], "merged", "{a}");
+    let packet = "## Stage packet (auto-packed)\n\n\
+        Read from the worktree when this stage started, each line as `<line number>: <text>`; the files themselves stay the truth, and a line that holds a secret's form is withheld.\n\
+        \n### Cited clauses\nspecs/w.md#R1\n3: - R1: A widget is listed once.\n\
+        \n### Read first\nsrc/lib.rs:1-2\n1: pub fn list() {}\n2: fn hidden() {}\n../outside.rs:1-1 (path refused)\n\
+        \n### Write set signatures\nsrc/lib.rs\n1: pub fn list() {}\n3: pub struct Widget;\n\
+        src/new.rs (new file)\nsrc/out.rs (path refused)\n";
+    for name in ["1.implementer.prompt.md", "2.verifier.prompt.md"] {
+        let prompt = std::fs::read_to_string(f.home().join(name)).unwrap();
+        assert_eq!(prompt.matches(packet).count(), 1, "{name}: {prompt}");
+        let at = prompt.find(packet).unwrap();
+        assert!(prompt[..at].ends_with("\n\n"), "{name}");
+        assert!(
+            prompt[at + packet.len()..].starts_with("\n## How you work\n"),
+            "{name}"
+        );
+        assert!(!prompt.contains("outside_only"), "{name}");
+    }
+    // The page's digest is the one before the run.
+    assert_eq!(page_digest(KEY, &f.unit()), digest);
+}
+
 // spec: specs/ap/unit-run.md#R37
 // spec: specs/ap/unit-run.md#R26
 #[test]
@@ -10941,73 +11010,4 @@ fn r60_approve_holds_a_changed_model_list_to_its_citations() {
         (&json!("applied"), &json!(changed))
     );
     assert_eq!(f.bodies("approve_unit").len(), 1);
-}
-
-impl F {
-    /// A commit on the origin's `main` that writes each of `files` (path and text) and the link `src/out.rs`
-    /// to a file outside every worktree, before any call.
-    fn seed_packet(&self, files: &[(&str, &str)]) {
-        let seed = self.t.join("seed");
-        for (rel, body) in files {
-            std::fs::create_dir_all(seed.join(rel).parent().unwrap()).unwrap();
-            std::fs::write(seed.join(rel), body).unwrap();
-        }
-        let outside = self.t.join("outside.rs");
-        std::fs::write(&outside, "pub fn outside_only() {}\n").unwrap();
-        std::os::unix::fs::symlink(&outside, seed.join("src/out.rs")).unwrap();
-        git(&seed, &["add", "-A"]);
-        git(
-            &seed,
-            &["commit", "--quiet", "-m", "invented packet sources"],
-        );
-        let origin = self.t.join("origin.git");
-        git(
-            &seed,
-            &["push", "--quiet", origin.to_str().unwrap(), "main"],
-        );
-    }
-}
-
-// spec: specs/ap/unit-run.md#R61
-#[test]
-fn r61_each_stage_prompt_holds_the_packet_between_the_page_and_the_frame() {
-    let mut f = F::new();
-    f.seed_packet(&[
-        (
-            "specs/w.md",
-            "# W\n\n- R1: A widget is listed once.\n- R2: Another.\n",
-        ),
-        (
-            "src/lib.rs",
-            "pub fn list() {}\nfn hidden() {}\npub struct Widget;\n",
-        ),
-    ]);
-    f.set_unit(json!({
-        "specs": ["specs/w.md#R1"],
-        "read_first": ["src/lib.rs:1-2 the list", "../outside.rs:1-1"],
-        "write_set": ["src/**", "src/lib.rs", "src/new.rs", "src/out.rs"],
-    }));
-    let digest = page_digest(KEY, &f.unit());
-    f.steps(&["implement", "accept"]);
-    let (a, _) = f.ok();
-    assert_eq!(a["state"], "merged", "{a}");
-    let packet = "## Stage packet (auto-packed)\n\n\
-        Read from the worktree when this stage started, each line as `<line number>: <text>`; the files themselves stay the truth, and a line that holds a secret's form is withheld.\n\
-        \n### Cited clauses\nspecs/w.md#R1\n3: - R1: A widget is listed once.\n\
-        \n### Read first\nsrc/lib.rs:1-2\n1: pub fn list() {}\n2: fn hidden() {}\n../outside.rs:1-1 (path refused)\n\
-        \n### Write set signatures\nsrc/lib.rs\n1: pub fn list() {}\n3: pub struct Widget;\n\
-        src/new.rs (new file)\nsrc/out.rs (path refused)\n";
-    for name in ["1.implementer.prompt.md", "2.verifier.prompt.md"] {
-        let prompt = std::fs::read_to_string(f.home().join(name)).unwrap();
-        assert_eq!(prompt.matches(packet).count(), 1, "{name}: {prompt}");
-        let at = prompt.find(packet).unwrap();
-        assert!(prompt[..at].ends_with("\n\n"), "{name}");
-        assert!(
-            prompt[at + packet.len()..].starts_with("\n## How you work\n"),
-            "{name}"
-        );
-        assert!(!prompt.contains("outside_only"), "{name}");
-    }
-    // The page's digest is the one before the run.
-    assert_eq!(page_digest(KEY, &f.unit()), digest);
 }
