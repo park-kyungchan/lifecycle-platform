@@ -355,6 +355,68 @@ fn test_names(output: &[u8]) -> std::collections::BTreeSet<String> {
     let lines = failed_tests(output).into_iter();
     lines.map(|(_, name)| normalized(&name)).collect()
 }
+/// The command, after `ap check <dir> --`, that runs again only the failed test of one line (R57),
+/// or `None` when no command selects exactly that test. `binary` is the selector of the test
+/// binary of the last Cargo `Running` line.
+fn rerun_command(line: &str, binary: &Option<Vec<String>>) -> Option<Vec<String>> {
+    let words = |w: &[&str]| w.iter().map(|w| (*w).to_owned()).collect::<Vec<String>>();
+    let cargo = line
+        .strip_prefix("test ")
+        .and_then(|l| l.strip_suffix(" ... FAILED"));
+    if let Some(name) = cargo {
+        let mut c = words(&["cargo", "test", "--locked"]);
+        c.extend(binary.clone()?);
+        c.extend(words(&["--", "--exact", name]));
+        return Some(c);
+    }
+    let name = line
+        .strip_prefix("FAIL: ")
+        .or_else(|| line.strip_prefix("ERROR: "))?;
+    let method = name.split(' ').next().filter(|m| m.starts_with("test"))?;
+    let inner = name.split_once('(')?.1.split_once(')')?.0;
+    let id = match inner.ends_with(&format!(".{method}")) {
+        true => inner.to_owned(),
+        false => format!("{inner}.{method}"),
+    };
+    let mut c = words(&["python3", "-m", "unittest"]);
+    c.push(id);
+    Some(c)
+}
+/// The selector of the test binary a Cargo `Running` line names: `--test <name>` of
+/// `tests/<name>.rs`, `--lib` of a library's unit tests, `--bin <name>` of a binary's.
+fn cargo_binary(line: &str) -> Option<Vec<String>> {
+    let rest = line.trim_start().strip_prefix("Running ")?;
+    let (source, built) = rest.split_once(" (")?;
+    let file = built.trim_end_matches(')').rsplit('/').next()?;
+    let crate_name = file.rsplit_once('-').map_or(file, |(n, _)| n);
+    let selector = |a: &str, b: &str| vec![a.to_owned(), b.to_owned()];
+    if let Some(t) = source.strip_prefix("unittests ") {
+        return Some(match t.trim() {
+            "src/lib.rs" => vec!["--lib".to_owned()],
+            _ => selector("--bin", crate_name),
+        });
+    }
+    let path = source.strip_prefix("tests/")?;
+    let name = path.split('/').next()?.trim_end_matches(".rs");
+    Some(selector("--test", name))
+}
+/// The failed tests of an output (R57), by name as `test_names` has it, each with the command that
+/// runs again only that test (`None` when none does), the first line of a name deciding.
+fn named_tests(output: &[u8]) -> std::collections::BTreeMap<String, Option<Vec<String>>> {
+    let mut found = std::collections::BTreeMap::new();
+    let mut binary = None;
+    for line in String::from_utf8_lossy(output).split('\n') {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if let Some(b) = cargo_binary(line) {
+            binary = Some(b);
+        } else if let Some(name) = failed_test(line) {
+            let command = rerun_command(line, &binary);
+            let entry = found.entry(normalized(name)).or_insert(None);
+            *entry = entry.take().or(command);
+        }
+    }
+    found
+}
 /// The key and the summary of the finding of the tests that failed at the head and at a base whose
 /// required CI passed (R57).
 fn known_finding(
@@ -3249,12 +3311,27 @@ impl Run {
     /// `ap check <dir>` with its standard output and standard error in two files of the unit's
     /// directory (R56, R57), within the bound of the local check.
     fn split_check(&mut self, s: &mut impl System, what: &str, dir: &str) -> CheckEnd {
+        self.split_command(s, what, dir, &[])
+    }
+    /// `ap check <dir> -- <command>` as `split_check` runs `ap check <dir>` (R57): the command
+    /// empty means the whole check.
+    fn split_command(
+        &mut self,
+        s: &mut impl System,
+        what: &str,
+        dir: &str,
+        command: &[String],
+    ) -> CheckEnd {
         self.done.local_checks += 1;
         let name = format!("{}-{what}-{}.check", self.prefix, self.done.local_checks);
         let out = self.home.join(format!("{name}.out"));
         let err = self.home.join(format!("{name}.err"));
         let (o, e) = (out.to_string_lossy(), err.to_string_lossy());
-        let argv = args(&["-c", SPLIT_CHECK, "sh", &o, &e, "ap", "check", dir]);
+        let mut argv = args(&["-c", SPLIT_CHECK, "sh", &o, &e, "ap", "check", dir]);
+        if !command.is_empty() {
+            argv.push("--".to_owned());
+            argv.extend(command.iter().cloned());
+        }
         let res = s.call("sh", &argv, &Value::Null, LOCAL_CHECK_MS);
         let stdout = std::fs::read(&out).unwrap_or_default();
         let stderr = std::fs::read(&err).unwrap_or_default();
@@ -3365,10 +3442,12 @@ impl Run {
         stop("check_failed", rerun.detail(at, more))
     }
     /// A failed base check whose required CI on the hosting service passed (R57): false when that CI
-    /// is not green or the base's output names no failed test, so that `base_check_failed` stands;
-    /// a head whose failed tests are not all among the base's stops `check_failed` with scope
-    /// `diff`; else the base is checked once more under the lock, the finding of the known tests
-    /// is opened or seen again, they are recorded, and the unit goes on (true).
+    /// is not green or the base's output names no failed test, so that `base_check_failed` stands.
+    /// Else only the head's failed tests are run again on the base copy, each alone, never a binary
+    /// or a suite: a head with a failed test that is no known base failure (one the base's output
+    /// does not name, or that passes there again) or with a failed step that names no test stops
+    /// `check_failed` with scope `diff`; else the finding of the known tests is opened or seen
+    /// again, they are recorded, and the unit goes on (true).
     fn known_base(
         &mut self,
         s: &mut impl System,
@@ -3380,26 +3459,34 @@ impl Run {
         if base_ci(s, &self.repo, base) != "green" {
             return Ok(false);
         }
-        let known = test_names(&checked.output);
-        if known.is_empty() {
+        let on_base = named_tests(&checked.output);
+        if on_base.is_empty() {
             return Ok(false);
         }
         let at = json!({"head": head, "local": true});
-        let (once, again) = (test_names(&first.output), test_names(&rerun.output));
-        let names: std::collections::BTreeSet<String> = once.union(&again).cloned().collect();
-        let held = !rerun.passed && !once.is_empty() && !again.is_empty();
-        if !held || !names.is_subset(&known) {
+        let diff = |at: Value| -> Step<bool> {
             let mut more = json!({"scope": "diff", "rerun": {"exit": rerun.exit},
                 "base": {"commit": base, "exit": checked.exit, "ci": "green"}});
             more["exit"] = first.exit.clone();
-            return stop("check_failed", rerun.detail(at, more));
+            stop("check_failed", rerun.detail(at, more))
+        };
+        let (once, again) = (test_names(&first.output), test_names(&rerun.output));
+        let names: std::collections::BTreeSet<String> = once.union(&again).cloned().collect();
+        let held = !rerun.passed && !once.is_empty() && !again.is_empty();
+        if !held || names.iter().any(|n| !on_base.contains_key(n)) {
+            return diff(at);
         }
-        let more = self.split_check(s, "base-rerun", copy);
-        if more.platform {
-            return stop(
-                "check_failed",
-                more.detail(at, json!({"scope": "platform"})),
-            );
+        for name in &names {
+            let Some(command) = &on_base[name] else {
+                return diff(at);
+            };
+            let end = self.split_command(s, "base-rerun", copy, command);
+            if end.platform {
+                return stop("check_failed", end.detail(at, json!({"scope": "platform"})));
+            }
+            if end.passed || !test_names(&end.output).contains(name) {
+                return diff(at);
+            }
         }
         let (key, summary) = known_finding(&self.repo, &self.key, base, &names);
         self.open_incident(s, &key, summary)?;

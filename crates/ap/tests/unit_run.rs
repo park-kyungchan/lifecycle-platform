@@ -185,6 +185,8 @@ struct F {
     split_checks: Vec<(i32, String, String)>,
     /// The directory of each `ap check` of the rerun and the base check, in order.
     split_dirs: Vec<String>,
+    /// The words after `--` of each `ap check` of the rerun and the base check, in order.
+    split_commands: Vec<Vec<String>>,
     /// The answer of the read of the base's check runs (R57); `None`: the read fails.
     base_ci: Option<Value>,
     /// Optional workflow run URL for the required check (defaults to `https://example.invalid/1`).
@@ -339,6 +341,7 @@ impl F {
             local_checks: vec![],
             split_checks: vec![],
             split_dirs: vec![],
+            split_commands: vec![],
             base_ci: None,
             check_run_url: None,
             check_jobs: None,
@@ -1872,6 +1875,14 @@ impl System for F {
                 let dir = args[7].clone();
                 let head = git(Path::new(&dir), &["rev-parse", "HEAD"]);
                 self.split_dirs.push(dir);
+                self.split_commands
+                    .push(match args.get(8).map(String::as_str) {
+                        Some("--") => args[9..].to_vec(),
+                        other => {
+                            assert_eq!(other, None, "{args:?}");
+                            vec![]
+                        }
+                    });
                 let (exit, stdout, stderr) = match self.split_checks.is_empty() {
                     true => (0, "check: ok\n".to_owned(), String::new()),
                     false => self.split_checks.remove(0),
@@ -10609,32 +10620,55 @@ fn base_runs(status: &str, conclusion: Option<&str>) -> Value {
             "app": {"id": 9, "slug": "invented-app"}}]})
 }
 /// A base output with the two tests of `FLAKY_FIRST`, unittest's at another scratch path and time.
-const BASE_FAILED: &str = "test widgets::lists_once ... FAILED\nFAIL: test_render (tests.test_page.Page) in /tmp/ap-b7/page.py 1.5s\n";
+const BASE_FAILED: &str = "     Running tests/widgets.rs (target/debug/deps/widgets-0123abcd)\ntest widgets::lists_once ... FAILED\nFAIL: test_render (tests.test_page.Page) in /tmp/ap-b7/page.py 1.5s\n";
 /// The names of `FLAKY_FIRST` as the key's hash reads them, in byte order.
 const KNOWN: [&str; 2] = [
     "test_render (tests.test_page.Page) in X X",
     "widgets::lists_once",
 ];
 
+/// The ends of the two reruns on the base of the tests of `BASE_FAILED`, in the byte order of
+/// their names: unittest's, then Cargo's, each failing again.
+const AGAIN: [(i32, &str, &str); 2] = [
+    (
+        1,
+        "FAIL: test_render (tests.test_page.Page) in /tmp/ap-c9/page.py 3.1s\n",
+        "",
+    ),
+    (101, "test widgets::lists_once ... FAILED\n", ""),
+];
+/// What `ap check <copy> --` runs for those two tests.
+fn known_commands() -> Vec<Vec<String>> {
+    let words = |w: &[&str]| w.iter().map(|w| (*w).to_owned()).collect::<Vec<String>>();
+    vec![
+        words(&[
+            "python3",
+            "-m",
+            "unittest",
+            "tests.test_page.Page.test_render",
+        ]),
+        words(&[
+            "cargo",
+            "test",
+            "--locked",
+            "--test",
+            "widgets",
+            "--",
+            "--exact",
+            "widgets::lists_once",
+        ]),
+    ]
+}
+
 // spec: specs/ap/unit-run.md#R57
 #[test]
 fn r57_green_base_ci_records_known_base_failures_and_continues() {
     let failed = "test widgets::lists_once ... FAILED\n";
-    // The base fails its rerun again, or passes it; the finding is new, or seen again.
-    for (base_again, held) in [(1, false), (1, true), (0, false)] {
-        let again = if base_again == 0 {
-            "check: ok\n"
-        } else {
-            failed
-        };
-        let mut f = F::failing(
-            FLAKY_FIRST,
-            &[
-                (1, failed, ""),
-                (1, BASE_FAILED, ""),
-                (base_again, again, ""),
-            ],
-        );
+    // The finding is new, or seen again.
+    for held in [false, true] {
+        let mut then = vec![(1, failed, ""), (1, BASE_FAILED, "")];
+        then.extend(AGAIN);
+        let mut f = F::failing(FLAKY_FIRST, &then);
         f.base_ci = Some(base_runs("completed", Some("success")));
         if held {
             f.refuse = Some(("open_finding", "revision_conflict"));
@@ -10644,9 +10678,16 @@ fn r57_green_base_ci_records_known_base_failures_and_continues() {
         let (a, status) = f.ok();
         assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
         assert_eq!(a["known_base_failures"], json!(KNOWN), "{a}");
-        // The rerun on the worktree, the base check and its rerun in the kept copy.
+        // The rerun on the worktree, the base check and the two tests' reruns in the kept copy.
         let copy = text(&f.base_copy());
-        assert_eq!(f.split_dirs, [f.wt_text(), copy.clone(), copy]);
+        assert_eq!(
+            f.split_dirs,
+            [f.wt_text(), copy.clone(), copy.clone(), copy]
+        );
+        // Only those two tests run again, each alone, never the whole check.
+        let mut commands = vec![vec![], vec![]];
+        commands.extend(known_commands());
+        assert_eq!(f.split_commands, commands);
         let read = format!("repos/invented/widgets/commits/{main}/check-runs?per_page=100");
         let reads = f
             .calls
@@ -10683,6 +10724,110 @@ fn r57_green_base_ci_records_known_base_failures_and_continues() {
             let prompt = std::fs::read_to_string(prompt).unwrap();
             assert!(prompt.ends_with(&format!("{summary}\n")), "{prompt}");
         }
+    }
+}
+
+// spec: specs/ap/unit-run.md#R57
+#[test]
+fn r57_green_base_reruns_only_the_named_tests() {
+    // The base names a test of a library, a test of an integration binary, a unittest and one the
+    // head does not fail; the head fails the first three.
+    let base = "     Running unittests src/lib.rs (target/debug/deps/widgets_core-77aa)\ntest core::one ... FAILED\n     Running tests/lists.rs (target/debug/deps/lists-12ef)\ntest lists::two ... FAILED\ntest lists::unrelated ... FAILED\nFAIL: test_page (tests.test_page.Page.test_page)\n";
+    let head = "     Running unittests src/lib.rs (target/debug/deps/widgets_core-77aa)\ntest core::one ... FAILED\n     Running tests/lists.rs (target/debug/deps/lists-12ef)\ntest lists::two ... FAILED\nFAIL: test_page (tests.test_page.Page.test_page)\n";
+    let then = [
+        (1, head, ""),
+        (1, base, ""),
+        (101, "test core::one ... FAILED\n", ""),
+        (101, "test lists::two ... FAILED\n", ""),
+        (1, "FAIL: test_page (tests.test_page.Page.test_page)\n", ""),
+    ];
+    let mut f = F::failing(head, &then);
+    f.base_ci = Some(base_runs("completed", Some("success")));
+    f.steps(&["implement", "accept"]);
+    let (a, status) = f.ok();
+    assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
+    assert_eq!(
+        a["known_base_failures"],
+        json!([
+            "core::one",
+            "lists::two",
+            "test_page (tests.test_page.Page.test_page)"
+        ]),
+        "{a}"
+    );
+    let words = |w: &[&str]| w.iter().map(|w| (*w).to_owned()).collect::<Vec<String>>();
+    // Its own rerun and the base check run the whole check; the base's three reruns one test each.
+    let expected = vec![
+        vec![],
+        vec![],
+        words(&[
+            "cargo",
+            "test",
+            "--locked",
+            "--lib",
+            "--",
+            "--exact",
+            "core::one",
+        ]),
+        words(&[
+            "cargo",
+            "test",
+            "--locked",
+            "--test",
+            "lists",
+            "--",
+            "--exact",
+            "lists::two",
+        ]),
+        words(&[
+            "python3",
+            "-m",
+            "unittest",
+            "tests.test_page.Page.test_page",
+        ]),
+    ];
+    assert_eq!(f.split_commands, expected);
+    for c in &f.split_commands {
+        assert!(!c.iter().any(|w| w.ends_with("check")), "{c:?}");
+    }
+    assert!(
+        !f.split_commands
+            .iter()
+            .flatten()
+            .any(|w| w.contains("unrelated"))
+    );
+}
+
+// spec: specs/ap/unit-run.md#R57
+#[test]
+fn r57_green_base_ci_and_a_named_test_that_passes_on_the_base_stops_check_failed_scope_diff() {
+    let failed = "test widgets::lists_once ... FAILED\n";
+    // Its rerun on the base passes, or fails with no failed test, or is no test result.
+    let ends: [(i32, &str, &str); 3] = [
+        (0, "test result: ok\n", ""),
+        (101, "error[E0425]: cannot find value `x`\n", ""),
+        (
+            1,
+            "FAIL: test_other (tests.test_page.Page) in /tmp/ap-c9/page.py 3.1s\n",
+            "",
+        ),
+    ];
+    for end in ends {
+        let mut f = F::failing(FLAKY_FIRST, &[(1, failed, ""), (1, BASE_FAILED, ""), end]);
+        f.base_ci = Some(base_runs("completed", Some("success")));
+        let main = f.main_commit();
+        f.steps(&["implement"]);
+        let d = detail(&f.stopped("check_failed"));
+        assert_eq!(
+            d,
+            json!({"head": f.unit()["head"], "local": true, "exit": 1, "output": failed,
+                "scope": "diff", "rerun": {"exit": 1},
+                "base": {"commit": main, "exit": 1, "ci": "green"}})
+        );
+        // The first rerun that clears a name ends it: no other test runs, no finding.
+        assert_eq!(f.split_dirs.len(), 3);
+        assert!(f.bodies("open_finding").is_empty());
+        assert_eq!(f.launches, 1, "no verifier");
     }
 }
 
