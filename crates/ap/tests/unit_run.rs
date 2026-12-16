@@ -192,15 +192,19 @@ struct F {
     local_check_output: &'static str,
     /// Heads for which `ap unit run` ran its own `ap check <wt>`.
     local_checks: Vec<String>,
-    /// The ends of the next `ap check` calls of the rerun and the base check (R56, R57), in order:
+    /// The command of each of those calls: the words after `--`, else `./check`.
+    local_commands: Vec<Vec<String>>,
+    /// The ends of the next of those calls, in order: the exit and the output; without one the
+    /// call ends with `local_check_exit` and `local_check_output`.
+    local_check_ends: Vec<(i32, &'static str)>,
+    /// The ends of the next `ap check <dir> -- <command>` calls of the runs alone on the head and on
+    /// the base (R56, R57), in order:
     /// the exit, the standard output, the standard error; without one the call passes.
     split_checks: Vec<(i32, String, String)>,
     /// The directory of each `ap check` of the rerun and the base check, in order.
     split_dirs: Vec<String>,
     /// The words after `--` of each `ap check` of the rerun and the base check, in order.
     split_commands: Vec<Vec<String>>,
-    /// A file (path in the base copy) the base copy holds when an `ap check` runs there.
-    copy_file: Option<&'static str>,
     /// The answer of the read of the base's check runs (R57); `None`: the read fails.
     base_ci: Option<Value>,
     /// Optional workflow run URL for the required check (defaults to `https://example.invalid/1`).
@@ -355,10 +359,11 @@ impl F {
             local_check_exit: 0,
             local_check_output: "invented local check failure\n",
             local_checks: vec![],
+            local_commands: vec![],
+            local_check_ends: vec![],
             split_checks: vec![],
             split_dirs: vec![],
             split_commands: vec![],
-            copy_file: None,
             base_ci: None,
             check_run_url: None,
             check_jobs: None,
@@ -1912,20 +1917,11 @@ impl System for F {
                 assert_eq!(&args[5..7], ["ap", "check"], "{args:?}");
                 let dir = args[7].clone();
                 let head = git(Path::new(&dir), &["rev-parse", "HEAD"]);
-                if let Some(file) = self.copy_file.filter(|_| dir.contains("_base")) {
-                    let path = Path::new(&dir).join(file);
-                    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-                    std::fs::write(path, "").unwrap();
-                }
                 self.split_dirs.push(dir);
-                self.split_commands
-                    .push(match args.get(8).map(String::as_str) {
-                        Some("--") => args[9..].to_vec(),
-                        other => {
-                            assert_eq!(other, None, "{args:?}");
-                            vec![]
-                        }
-                    });
+                assert_eq!(args.get(8).map(String::as_str), Some("--"), "{args:?}");
+                let command = args[9..].to_vec();
+                assert!(!command.is_empty() && command[0] != "./check", "{args:?}");
+                self.split_commands.push(command.clone());
                 let (exit, stdout, stderr) = match self.split_checks.is_empty() {
                     true => (0, "check: ok\n".to_owned(), String::new()),
                     false => self.split_checks.remove(0),
@@ -1933,7 +1929,7 @@ impl System for F {
                 std::fs::write(&args[3], &stdout).unwrap();
                 std::fs::write(&args[4], &stderr).unwrap();
                 let line = json!({"repository": "invented/widgets", "head": head,
-                    "command": ["./check"], "exit": exit});
+                    "command": command, "exit": exit});
                 let mut file = std::fs::OpenOptions::new()
                     .create(true)
                     .append(true)
@@ -1957,15 +1953,26 @@ impl System for F {
                 let wt = &args[6];
                 let head = git(Path::new(wt), &["rev-parse", "HEAD"]);
                 self.local_checks.push(head.clone());
+                let command = match args.get(7).map(String::as_str) {
+                    Some("--") => args[8..].to_vec(),
+                    other => {
+                        assert_eq!(other, None, "{args:?}");
+                        vec!["./check".to_owned()]
+                    }
+                };
+                self.local_commands.push(command.clone());
                 let output_path = &args[3];
-                let exit = self.local_check_exit;
+                let (exit, output) = match self.local_check_ends.is_empty() {
+                    true => (self.local_check_exit, self.local_check_output),
+                    false => self.local_check_ends.remove(0),
+                };
                 if exit != 0 {
-                    let _ = std::fs::write(output_path, self.local_check_output);
+                    let _ = std::fs::write(output_path, output);
                 }
                 let line = json!({
                     "repository": "invented/widgets",
                     "head": head,
-                    "command": ["./check"],
+                    "command": command,
                     "exit": exit,
                 });
                 if let Ok(mut file) = std::fs::OpenOptions::new()
@@ -1981,7 +1988,7 @@ impl System for F {
                     bytes: if exit == 0 {
                         vec![]
                     } else {
-                        self.local_check_output.as_bytes().to_vec()
+                        output.as_bytes().to_vec()
                     },
                     stdout: vec![],
                 })
@@ -3950,9 +3957,13 @@ fn r16_the_write_set_and_the_checks_on_the_head() {
 impl F {
     /// A commit on the origin's `main` that adds the file `rel`, before any call.
     fn seed_main(&self, rel: &str) {
+        self.seed_text(rel, "invented\n");
+    }
+    /// A commit on the origin's `main` that writes `text` to the file `rel`, before any call.
+    fn seed_text(&self, rel: &str, text: &str) {
         let seed = self.t.join("seed");
         std::fs::create_dir_all(seed.join(rel).parent().unwrap()).unwrap();
-        std::fs::write(seed.join(rel), "invented\n").unwrap();
+        std::fs::write(seed.join(rel), text).unwrap();
         git(&seed, &["add", "-A"]);
         git(&seed, &["commit", "--quiet", "-m", "invented seed"]);
         let origin = self.t.join("origin.git");
@@ -10384,9 +10395,9 @@ fn r37_a_carry_passes_the_admission_exactly_when_the_carried_review_holds_it() {
     );
 }
 
-/// A first output of `ap check` with failed-test lines: Cargo's twice for one test, unittest's with a
-/// scratch path and a duration (R56).
-const FLAKY_FIRST: &str = "running 2 tests\ntest widgets::lists_once ... FAILED\ntest widgets::sorted ... ok\nFAIL: test_render (tests.test_page.Page) in /tmp/ap-x1/page.py 0.25s\ntest widgets::lists_once ... FAILED\n";
+/// A first output of `ap check` with failed-test lines: Cargo's twice for one test of the binary its
+/// `Running` line names, unittest's with a scratch path and a duration (R56).
+const FLAKY_FIRST: &str = "     Running tests/widgets.rs (target/debug/deps/widgets-0123abcd)\nrunning 2 tests\ntest widgets::lists_once ... FAILED\ntest widgets::sorted ... ok\nFAIL: test_render (tests.test_page.Page) in /tmp/ap-x1/page.py 0.25s\ntest widgets::lists_once ... FAILED\n";
 /// The failed-test lines of `FLAKY_FIRST` as the key's hash reads them: replaced, then sorted.
 const FLAKY_LINES: &str = "FAIL: test_render (tests.test_page.Page) in X X\ntest widgets::lists_once ... FAILED\ntest widgets::lists_once ... FAILED";
 const FLAKY_SUMMARY: &str = "flaky check: test_render (tests.test_page.Page) in /tmp/ap-x1/page.py 0.25s, widgets::lists_once failed once and passed on the rerun, unit widgets-list";
@@ -10417,7 +10428,7 @@ impl F {
     fn wt_text(&self) -> String {
         self.wt().to_string_lossy().into_owned()
     }
-    /// A unit whose first local check fails with `first`, and the ends of the rerun and the base.
+    /// A unit whose first local check fails with `first`, and the ends of the runs of R56 and R57.
     fn failing(first: &'static str, then: &[(i32, &str, &str)]) -> Self {
         let f = F::new();
         f.rerun_policy(json!(1));
@@ -10429,13 +10440,66 @@ impl F {
             .collect();
         f
     }
+    /// The reads of the check runs of the base `commit` on the hosting service (R57).
+    fn base_ci_reads(&self, commit: &str) -> usize {
+        let path = format!("repos/invented/widgets/commits/{commit}/check-runs?per_page=100");
+        let reads = self.calls.iter();
+        reads
+            .filter(|c| c.0 == "gh" && c.1 == ["api", path.as_str()])
+            .count()
+    }
+}
+fn words(w: &[&str]) -> Vec<String> {
+    w.iter().map(|w| (*w).to_owned()).collect()
+}
+/// The ends of the runs alone of the two tests of `FLAKY_FIRST`, in the byte order of their names
+/// (unittest's, then Cargo's), each passing.
+const PASSED: [(i32, &str, &str); 2] = [
+    (0, "", "Ran 1 test\n\nOK\n"),
+    (0, "running 1 test\ntest widgets::lists_once ... ok\n", ""),
+];
+/// The ends of the runs alone of the two tests of `FLAKY_FIRST`, in the same order, each failing
+/// again, unittest's at another scratch path and time.
+const AGAIN: [(i32, &str, &str); 2] = [
+    (
+        1,
+        "FAIL: test_render (tests.test_page.Page) in /tmp/ap-c9/page.py 3.1s\n",
+        "",
+    ),
+    (101, "test widgets::lists_once ... FAILED\n", ""),
+];
+/// What `ap check <dir> --` runs for those two tests, each alone.
+fn known_commands() -> Vec<Vec<String>> {
+    vec![
+        words(&[
+            "python3",
+            "-B",
+            "-m",
+            "unittest",
+            "tests.test_page.Page.test_render",
+        ]),
+        words(&[
+            "cargo",
+            "test",
+            "--locked",
+            "--test",
+            "widgets",
+            "--",
+            "--exact",
+            "widgets::lists_once",
+        ]),
+    ]
+}
+/// `AGAIN` on the head, then on the base.
+fn again_twice() -> Vec<(i32, &'static str, &'static str)> {
+    AGAIN.iter().chain(AGAIN.iter()).copied().collect()
 }
 
 // spec: specs/ap/unit-run.md#R56
 // spec: specs/ap/policy.md#R23
 #[test]
 fn r17_rerun_that_passes_goes_on_and_opens_the_flaky_finding() {
-    let mut f = F::failing(FLAKY_FIRST, &[(0, "check: ok\n", "")]);
+    let mut f = F::failing(FLAKY_FIRST, &PASSED);
     // An open flaky finding of the unit from an earlier pass; one of another unit, a closed one and
     // one of another kind name no line.
     let earlier = "flaky-check-000000000000-widgets-list";
@@ -10459,9 +10523,10 @@ fn r17_rerun_that_passes_goes_on_and_opens_the_flaky_finding() {
     f.steps(&["implement", "accept"]);
     let (a, status) = f.ok();
     assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
-    // One first check, one rerun on the worktree, no base check.
+    // One first check, each failed test once alone on the worktree, no base check.
     assert_eq!(f.local_checks.len(), 1);
-    assert_eq!(f.split_dirs, [f.wt_text()]);
+    assert_eq!(f.split_dirs, [f.wt_text(), f.wt_text()]);
+    assert_eq!(f.split_commands, known_commands());
     assert!(!f.t.join("units/_base").exists());
     let key = format!(
         "flaky-check-{}-{KEY}",
@@ -10504,7 +10569,7 @@ fn r17_rerun_that_passes_goes_on_and_opens_the_flaky_finding() {
 // spec: specs/ap/unit-run.md#R56
 #[test]
 fn r17_second_flake_of_the_same_tests_stops_the_unit() {
-    let mut f = F::failing(FLAKY_FIRST, &[(0, "check: ok\n", "")]);
+    let mut f = F::failing(FLAKY_FIRST, &PASSED);
     f.refuse = Some(("open_finding", "revision_conflict"));
     f.steps(&["implement"]);
     let a = f.stopped("check_failed");
@@ -10519,11 +10584,11 @@ fn r17_second_flake_of_the_same_tests_stops_the_unit() {
             "scope": "flaky", "key": key})
     );
     assert_eq!(f.launches, 1, "no verifier");
-    assert_eq!(f.split_dirs, [f.wt_text()], "no base check");
+    assert_eq!(f.split_dirs, [f.wt_text(), f.wt_text()], "no base check");
     assert!(f.bodies("start_unit_review").is_empty());
 
     // Any other refusal of that apply ends the call as R22 says.
-    let mut f = F::failing(FLAKY_FIRST, &[(0, "check: ok\n", "")]);
+    let mut f = F::failing(FLAKY_FIRST, &PASSED);
     f.refuse = Some(("open_finding", "not_granted"));
     f.steps(&["implement"]);
     let e = f.refusal();
@@ -10535,8 +10600,7 @@ fn r17_second_flake_of_the_same_tests_stops_the_unit() {
 #[test]
 fn r17_rerun_and_base_fail_stops_base_check_failed() {
     for held in [false, true] {
-        let failed = "test widgets::lists_once ... FAILED\n";
-        let mut f = F::failing(FLAKY_FIRST, &[(1, failed, ""), (1, "base failed\n", "")]);
+        let mut f = F::failing(FLAKY_FIRST, &again_twice());
         if held {
             // The second failure of the same base: the key the store holds changes nothing.
             f.refuse = Some(("open_finding", "revision_conflict"));
@@ -10544,12 +10608,17 @@ fn r17_rerun_and_base_fail_stops_base_check_failed() {
         let main = f.main_commit();
         f.steps(&["implement"]);
         let a = f.stopped("base_check_failed");
+        // The detail of the last run on the base.
         assert_eq!(
             detail(&a),
-            json!({"base": main, "exit": 1, "output": "base failed\n", "scope": "base"})
+            json!({"base": main, "exit": 101, "output": AGAIN[1].1, "scope": "base"})
         );
         let copy = f.base_copy();
-        assert_eq!(f.split_dirs, [f.wt_text(), text(&copy)]);
+        let wt = f.wt_text();
+        assert_eq!(f.split_dirs, [wt.clone(), wt, text(&copy), text(&copy)]);
+        let mut commands = known_commands();
+        commands.extend(known_commands());
+        assert_eq!(f.split_commands, commands);
         let opened = f.bodies("open_finding");
         assert_eq!(opened.len(), 1, "{opened:?}");
         let p = &opened[0]["parameters"];
@@ -10590,6 +10659,7 @@ fn r17_rerun_and_base_fail_stops_base_check_failed() {
     }
 }
 
+// spec: specs/ap/unit-run.md#R56
 // spec: specs/ap/unit-run.md#R57
 // spec: specs/ap/policy.md#R23
 #[test]
@@ -10604,14 +10674,20 @@ fn r17_rerun_fails_and_base_passes_stops_check_failed_scope_diff() {
         json!({"head": f.unit()["head"], "local": true, "exit": 1, "output": FLAKY_FIRST})
     );
     assert!(f.split_dirs.is_empty());
+    assert_eq!(f.local_commands, [words(&["./check"])]);
 
-    // The rerun fails, the base passes: the cause lies in the diff. `output` is cut first, so that
-    // the detail holds within 1,000 bytes with `rerun` and `base` whole.
-    let long = format!("{}rerun tail\n", "\"".repeat(3000));
+    // Both tests fail again on the head, Cargo's passes on the base: the cause lies in the diff, with
+    // the output of the head's run that failed it again. `output` is cut first, so that the detail
+    // holds within 1,000 bytes with `rerun` and `base` whole.
+    let long = format!(
+        "test widgets::lists_once ... FAILED\n{}rerun tail\n",
+        "\"".repeat(3000)
+    );
     let long: &'static str = Box::leak(long.into_boxed_str());
+    let base_ok = (0, "test widgets::lists_once ... ok\n", "");
     let mut f = F::failing(
         FLAKY_FIRST,
-        &[(1, long, "\"quoted\"\n"), (0, "check: ok\n", "")],
+        &[AGAIN[0], (101, long, "\"quoted\"\n"), AGAIN[0], base_ok],
     );
     let main = f.main_commit();
     f.steps(&["implement"]);
@@ -10624,7 +10700,7 @@ fn r17_rerun_fails_and_base_passes_stops_check_failed_scope_diff() {
         (
             &json!("diff"),
             &json!(1),
-            &json!({"exit": 1}),
+            &json!({"exit": 101}),
             &json!({"commit": main, "exit": 0})
         ),
         "{d}"
@@ -10638,22 +10714,21 @@ fn r17_rerun_fails_and_base_passes_stops_check_failed_scope_diff() {
         "{d}"
     );
     assert!(f.bodies("open_finding").is_empty());
-    assert_eq!(f.split_dirs, [f.wt_text(), text(&f.base_copy())]);
+    let (wt, copy) = (f.wt_text(), text(&f.base_copy()));
+    assert_eq!(f.split_dirs, [wt.clone(), wt, copy.clone(), copy]);
+    assert_eq!(f.base_ci_reads(&main), 0);
 
-    // A first output without a failed-test line is never quarantined: a rerun that passes goes to
-    // the base, and a base that passes stops with scope `diff`, the rerun's output and exit 0.
-    let mut f = F::failing(
-        "invented local check failure\n",
-        &[(0, "rerun passed\n", ""), (0, "check: ok\n", "")],
-    );
-    let main = f.main_commit();
+    // A first output without a failed-test line is never quarantined, and nothing runs again.
+    let first = "invented local check failure\n";
+    let mut f = F::failing(first, &[]);
     f.steps(&["implement"]);
     let d = detail(&f.stopped("check_failed"));
     assert_eq!(
         d,
-        json!({"head": f.unit()["head"], "local": true, "exit": 1, "output": "rerun passed\n",
-            "scope": "diff", "rerun": {"exit": 0}, "base": {"commit": main, "exit": 0}})
+        json!({"head": f.unit()["head"], "local": true, "exit": 1, "output": first,
+            "scope": "diff"})
     );
+    assert!(f.split_dirs.is_empty());
     assert!(f.bodies("open_finding").is_empty());
     assert_eq!(f.launches, 1, "no verifier");
 }
@@ -10672,40 +10747,52 @@ fn r17_exit_that_is_no_test_result_stops_scope_platform() {
         assert!(f.bodies("open_finding").is_empty());
         assert_eq!(f.launches, 1, "no verifier");
     };
-    // The rerun is refused by `ap check` before any effect: no base check.
+    // The first check is refused by `ap check` before any effect: nothing runs again.
+    let mut f = F::failing(CHECK_REFUSAL, &[]);
+    f.local_check_exit = 2;
+    f.steps(&["implement"]);
+    platform(&mut f, 2, CHECK_REFUSAL);
+    assert!(f.split_dirs.is_empty());
+
+    // The run of the first test alone is refused: no other run, no base check.
     let mut f = F::failing(FLAKY_FIRST, &[(2, "", CHECK_REFUSAL)]);
     f.steps(&["implement"]);
     platform(&mut f, 2, CHECK_REFUSAL);
     assert_eq!(f.split_dirs, [f.wt_text()]);
 
-    // The rerun's engine could not be built.
+    // That run's engine could not be built.
     let missing = "engine_missing@ci/engine.sh: cargo build failed\n";
     let mut f = F::failing(FLAKY_FIRST, &[(3, "step: engine\n", missing)]);
     f.steps(&["implement"]);
     platform(&mut f, 3, &format!("step: engine\n{missing}"));
     assert_eq!(f.split_dirs, [f.wt_text()]);
 
-    // The rerun failed a step, the base check is refused: no `base_check_failed`, no finding.
-    let failed = "test widgets::lists_once ... FAILED\n";
-    let mut f = F::failing(FLAKY_FIRST, &[(1, failed, ""), (2, "", CHECK_REFUSAL)]);
+    // Both tests failed again, the first run on the base is refused: no `base_check_failed`, no
+    // finding.
+    let mut then = AGAIN.to_vec();
+    then.push((2, "", CHECK_REFUSAL));
+    let mut f = F::failing(FLAKY_FIRST, &then);
     f.steps(&["implement"]);
     platform(&mut f, 2, CHECK_REFUSAL);
-    assert_eq!(f.split_dirs.len(), 2);
+    assert_eq!(f.split_dirs.len(), 3);
 
-    // A tree without `engine/` (exit 2 without a JSON line) is a failed step: the base is checked.
+    // A tree without `engine/` (exit 2 without a JSON line) is a failed run that names none of its
+    // tests: the head's own failure once the head's runs end, and the base is not checked.
     let no_engine = "engine_missing@check: no engine/\n";
-    let mut f = F::failing(FLAKY_FIRST, &[(2, "", no_engine), (0, "check: ok\n", "")]);
+    let mut f = F::failing(FLAKY_FIRST, &[(2, "", no_engine)]);
     f.steps(&["implement"]);
     let d = detail(&f.stopped("check_failed"));
     assert_eq!(
-        (&d["scope"], &d["rerun"]),
-        (&json!("diff"), &json!({"exit": 2}))
+        d,
+        json!({"head": f.unit()["head"], "local": true, "exit": 1, "output": no_engine,
+            "scope": "diff", "rerun": {"exit": 2}})
     );
-    assert_eq!(d["output"], no_engine);
+    assert_eq!(f.split_dirs, [f.wt_text(), f.wt_text()]);
+    assert!(!f.base_copy().exists());
 
-    // Another run holds the base copy's lock past the wait: the rerun's exit and output, reason
-    // `base_busy`, no base check.
-    let mut f = F::failing(FLAKY_FIRST, &[(1, failed, "")]);
+    // Another run holds the base copy's lock past the wait: the exit and output of the head's last
+    // run, reason `base_busy`, no run on the base.
+    let mut f = F::failing(FLAKY_FIRST, &AGAIN);
     let base = f.t.join("units/_base");
     std::fs::create_dir_all(&base).unwrap();
     let held = std::fs::File::create(base.join("invented-widgets.lock")).unwrap();
@@ -10714,10 +10801,10 @@ fn r17_exit_that_is_no_test_result_stops_scope_platform() {
     let d = detail(&f.stopped("check_failed"));
     assert_eq!(
         d,
-        json!({"head": f.unit()["head"], "local": true, "exit": 1, "output": failed,
+        json!({"head": f.unit()["head"], "local": true, "exit": 101, "output": AGAIN[1].1,
             "scope": "platform", "reason": "base_busy"})
     );
-    assert_eq!(f.split_dirs, [f.wt_text()]);
+    assert_eq!(f.split_dirs, [f.wt_text(), f.wt_text()]);
     let waited: Duration = f.pauses.iter().sum();
     assert!(waited >= Duration::from_secs(2_760), "{waited:?}");
     assert!(!f.base_copy().exists());
@@ -10738,56 +10825,18 @@ fn base_runs(status: &str, conclusion: Option<&str>) -> Value {
             "started_at": "2026-01-03T00:00:00Z", "completed_at": "2026-01-03T00:10:00Z",
             "app": {"id": 9, "slug": "invented-app"}}]})
 }
-/// A base output with the two tests of `FLAKY_FIRST`, unittest's at another scratch path and time.
-const BASE_FAILED: &str = "     Running tests/widgets.rs (target/debug/deps/widgets-0123abcd)\ntest widgets::lists_once ... FAILED\nFAIL: test_render (tests.test_page.Page) in /tmp/ap-b7/page.py 1.5s\n";
 /// The names of `FLAKY_FIRST` as the key's hash reads them, in byte order.
 const KNOWN: [&str; 2] = [
     "test_render (tests.test_page.Page) in X X",
     "widgets::lists_once",
 ];
 
-/// The ends of the two reruns on the base of the tests of `BASE_FAILED`, in the byte order of
-/// their names: unittest's, then Cargo's, each failing again.
-const AGAIN: [(i32, &str, &str); 2] = [
-    (
-        1,
-        "FAIL: test_render (tests.test_page.Page) in /tmp/ap-c9/page.py 3.1s\n",
-        "",
-    ),
-    (101, "test widgets::lists_once ... FAILED\n", ""),
-];
-/// What `ap check <copy> --` runs for those two tests.
-fn known_commands() -> Vec<Vec<String>> {
-    let words = |w: &[&str]| w.iter().map(|w| (*w).to_owned()).collect::<Vec<String>>();
-    vec![
-        words(&[
-            "python3",
-            "-m",
-            "unittest",
-            "tests.test_page.Page.test_render",
-        ]),
-        words(&[
-            "cargo",
-            "test",
-            "--locked",
-            "--test",
-            "widgets",
-            "--",
-            "--exact",
-            "widgets::lists_once",
-        ]),
-    ]
-}
-
 // spec: specs/ap/unit-run.md#R57
 #[test]
 fn r57_green_base_ci_records_known_base_failures_and_continues() {
-    let failed = "test widgets::lists_once ... FAILED\n";
     // The finding is new, or seen again.
     for held in [false, true] {
-        let mut then = vec![(1, failed, ""), (1, BASE_FAILED, "")];
-        then.extend(AGAIN);
-        let mut f = F::failing(FLAKY_FIRST, &then);
+        let mut f = F::failing(FLAKY_FIRST, &again_twice());
         f.base_ci = Some(base_runs("completed", Some("success")));
         if held {
             f.refuse = Some(("open_finding", "revision_conflict"));
@@ -10797,22 +10846,15 @@ fn r57_green_base_ci_records_known_base_failures_and_continues() {
         let (a, status) = f.ok();
         assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
         assert_eq!(a["known_base_failures"], json!(KNOWN), "{a}");
-        // The rerun on the worktree, the base check and the two tests' reruns in the kept copy.
+        // Each test alone on the worktree, then each alone in the kept copy; never the whole check.
         let copy = text(&f.base_copy());
-        assert_eq!(
-            f.split_dirs,
-            [f.wt_text(), copy.clone(), copy.clone(), copy]
-        );
-        // Only those two tests run again, each alone, never the whole check.
-        let mut commands = vec![vec![], vec![]];
+        let wt = f.wt_text();
+        assert_eq!(f.split_dirs, [wt.clone(), wt, copy.clone(), copy]);
+        let mut commands = known_commands();
         commands.extend(known_commands());
         assert_eq!(f.split_commands, commands);
-        let read = format!("repos/invented/widgets/commits/{main}/check-runs?per_page=100");
-        let reads = f
-            .calls
-            .iter()
-            .filter(|c| c.0 == "gh" && c.1 == ["api", read.as_str()]);
-        assert_eq!(reads.count(), 1);
+        assert_eq!(f.local_commands, [words(&["./check"])]);
+        assert_eq!(f.base_ci_reads(&main), 1);
         let key = format!(
             "flaky-check-{}-{KEY}",
             hex12(&format!("invented/widgets\n{main}\n{}", KNOWN.join("\n")))
@@ -10846,91 +10888,77 @@ fn r57_green_base_ci_records_known_base_failures_and_continues() {
     }
 }
 
+// spec: specs/ap/unit-run.md#R56
 // spec: specs/ap/unit-run.md#R57
 #[test]
 fn r57_green_base_reruns_only_the_named_tests() {
-    // The base names a test of a library, a test of an integration binary, a unittest and one the
-    // head does not fail; the head fails the first three.
-    // As Cargo writes it: each binary's `Running` header to standard error, its tests to standard
-    // output, so the base's two streams are told apart.
-    let base_out = "running 1 test\ntest core::one ... FAILED\n\nrunning 2 tests\ntest lists::two ... FAILED\ntest lists::unrelated ... FAILED\nFAIL: test_page (tests.test_page.Page.test_page)\n";
-    let base_err = "     Running unittests src/lib.rs (target/debug/deps/widgets_core-77aa)\n     Running tests/lists.rs (target/debug/deps/lists-12ef)\n";
+    // The head names a test of a library, a test of an integration binary and a unittest; the
+    // integration test passes alone, so only the other two run on the base.
     let head = "     Running unittests src/lib.rs (target/debug/deps/widgets_core-77aa)\ntest core::one ... FAILED\n     Running tests/lists.rs (target/debug/deps/lists-12ef)\ntest lists::two ... FAILED\nFAIL: test_page (tests.test_page.Page.test_page)\n";
-    let then = [
-        (1, head, ""),
-        (1, base_out, base_err),
-        (101, "test core::one ... FAILED\n", ""),
-        (101, "test lists::two ... FAILED\n", ""),
-        (1, "FAIL: test_page (tests.test_page.Page.test_page)\n", ""),
-    ];
+    let core = (101, "test core::one ... FAILED\n", "");
+    let page = (1, "FAIL: test_page (tests.test_page.Page.test_page)\n", "");
+    let then = [core, (0, "test lists::two ... ok\n", ""), page, core, page];
     let mut f = F::failing(head, &then);
     f.base_ci = Some(base_runs("completed", Some("success")));
+    let main = f.main_commit();
     f.steps(&["implement", "accept"]);
     let (a, status) = f.ok();
     assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
-    assert_eq!(
-        a["known_base_failures"],
-        json!([
-            "core::one",
-            "lists::two",
-            "test_page (tests.test_page.Page.test_page)"
-        ]),
-        "{a}"
-    );
-    let words = |w: &[&str]| w.iter().map(|w| (*w).to_owned()).collect::<Vec<String>>();
-    // Its own rerun and the base check run the whole check; the base's three reruns one test each.
-    let expected = vec![
-        vec![],
-        vec![],
-        words(&[
-            "cargo",
-            "test",
-            "--locked",
-            "--lib",
-            "--",
-            "--exact",
-            "core::one",
-        ]),
-        words(&[
-            "cargo",
-            "test",
-            "--locked",
-            "--test",
-            "lists",
-            "--",
-            "--exact",
-            "lists::two",
-        ]),
-        words(&[
-            "python3",
-            "-m",
-            "unittest",
-            "tests.test_page.Page.test_page",
-        ]),
-    ];
+    let known = ["core::one", "test_page (tests.test_page.Page.test_page)"];
+    assert_eq!(a["known_base_failures"], json!(known), "{a}");
+    let core = words(&[
+        "cargo",
+        "test",
+        "--locked",
+        "--lib",
+        "--",
+        "--exact",
+        "core::one",
+    ]);
+    let lists = words(&[
+        "cargo",
+        "test",
+        "--locked",
+        "--test",
+        "lists",
+        "--",
+        "--exact",
+        "lists::two",
+    ]);
+    let page = words(&[
+        "python3",
+        "-B",
+        "-m",
+        "unittest",
+        "tests.test_page.Page.test_page",
+    ]);
+    let expected = vec![core.clone(), lists, page.clone(), core, page];
     assert_eq!(f.split_commands, expected);
     for c in &f.split_commands {
         assert!(!c.iter().any(|w| w.ends_with("check")), "{c:?}");
     }
-    assert!(
-        !f.split_commands
-            .iter()
-            .flatten()
-            .any(|w| w.contains("unrelated"))
+    // The finding names the tests that failed twice; the one that passed alone gets none.
+    let key = format!(
+        "flaky-check-{}-{KEY}",
+        hex12(&format!("invented/widgets\n{main}\n{}", known.join("\n")))
     );
+    let opened = f.bodies("open_finding");
+    assert_eq!(opened.len(), 1, "{opened:?}");
+    assert_eq!(opened[0]["parameters"]["finding"]["native_key"], key);
 }
 
+// spec: specs/ap/unit-run.md#R56
 // spec: specs/ap/unit-run.md#R57
 #[test]
 fn r57_green_base_reruns_a_unittest_of_a_directory_with_its_package() {
     // `unittest discover -s ci` names a test without its directory: the module is `ci/test_page.py`
-    // of the base copy, so the rerun names `ci.test_page...` and its output names it so.
+    // of the tree, so each run names `ci.test_page...` and its output names it so.
     let id = "test_page.Page.test_page";
     let head = format!("FAIL: test_page ({id})\n");
     let again = format!("FAIL: test_page (ci.{id})\n");
     let first: &'static str = Box::leak(head.clone().into_boxed_str());
-    let mut f = F::failing(first, &[(1, &head, ""), (1, &head, ""), (1, &again, "")]);
-    f.copy_file = Some("ci/test_page.py");
+    let mut f = F::failing(first, &[(1, &again, ""), (1, &again, "")]);
+    f.seed_main("ci/test_page.py");
     f.base_ci = Some(base_runs("completed", Some("success")));
     f.steps(&["implement", "accept"]);
     let (a, status) = f.ok();
@@ -10940,18 +10968,21 @@ fn r57_green_base_reruns_a_unittest_of_a_directory_with_its_package() {
         json!([format!("test_page ({id})")]),
         "{a}"
     );
-    let words = |w: &[&str]| w.iter().map(|w| (*w).to_owned()).collect::<Vec<String>>();
-    assert_eq!(
-        f.split_commands.last().unwrap(),
-        &words(&["python3", "-m", "unittest", "ci.test_page.Page.test_page"])
-    );
+    let command = words(&[
+        "python3",
+        "-B",
+        "-m",
+        "unittest",
+        "ci.test_page.Page.test_page",
+    ]);
+    assert_eq!(f.split_commands, [command.clone(), command]);
+    assert_eq!(f.split_dirs, [f.wt_text(), text(&f.base_copy())]);
 }
 
 // spec: specs/ap/unit-run.md#R57
 #[test]
 fn r57_green_base_ci_and_a_named_test_that_passes_on_the_base_stops_check_failed_scope_diff() {
-    let failed = "test widgets::lists_once ... FAILED\n";
-    // Its rerun on the base passes, or fails with no failed test, or is no test result.
+    // The run of Cargo's test on the base passes, or fails with no failed test, or names another.
     let ends: [(i32, &str, &str); 3] = [
         (0, "test result: ok\n", ""),
         (101, "error[E0425]: cannot find value `x`\n", ""),
@@ -10962,67 +10993,58 @@ fn r57_green_base_ci_and_a_named_test_that_passes_on_the_base_stops_check_failed
         ),
     ];
     for end in ends {
-        let mut f = F::failing(FLAKY_FIRST, &[(1, failed, ""), (1, BASE_FAILED, ""), end]);
+        let mut f = F::failing(FLAKY_FIRST, &[AGAIN[0], AGAIN[1], AGAIN[0], end]);
         f.base_ci = Some(base_runs("completed", Some("success")));
         let main = f.main_commit();
         f.steps(&["implement"]);
         let d = detail(&f.stopped("check_failed"));
         assert_eq!(
             d,
-            json!({"head": f.unit()["head"], "local": true, "exit": 1, "output": failed,
-                "scope": "diff", "rerun": {"exit": 1},
-                "base": {"commit": main, "exit": 1, "ci": "green"}})
+            json!({"head": f.unit()["head"], "local": true, "exit": 1, "output": AGAIN[1].1,
+                "scope": "diff", "rerun": {"exit": 101},
+                "base": {"commit": main, "exit": end.0}})
         );
-        // The first rerun that clears a name ends it: no other test runs, no finding.
-        assert_eq!(f.split_dirs.len(), 3);
+        // Each test ran once on the base; no CI is read and no finding is applied.
+        assert_eq!(f.split_dirs.len(), 4);
+        assert_eq!(f.base_ci_reads(&main), 0);
         assert!(f.bodies("open_finding").is_empty());
         assert_eq!(f.launches, 1, "no verifier");
     }
 }
 
+// spec: specs/ap/unit-run.md#R56
 // spec: specs/ap/unit-run.md#R57
 #[test]
 fn r57_green_base_ci_and_a_test_of_the_head_alone_stops_check_failed_scope_diff() {
-    // The head fails a test the base does not, or fails with no test named, or its first check
-    // named none, or its rerun passed: the cause lies in the diff, with no base rerun or finding.
-    let extra = "test widgets::lists_once ... FAILED\ntest widgets::extra ... FAILED\n";
-    let ends: [(&'static str, i32, &str); 4] = [
-        (FLAKY_FIRST, 1, extra),
-        (FLAKY_FIRST, 101, "error[E0425]: cannot find value `x`\n"),
-        (
-            "invented local check failure\n",
-            1,
-            "test widgets::lists_once ... FAILED\n",
-        ),
-        ("invented local check failure\n", 0, "rerun passed\n"),
+    // The run of Cargo's test alone on the head fails naming only another test, or fails with no
+    // test named, or passes without the line of its test: the cause lies in the diff, with no base
+    // run or finding.
+    let ends: [(i32, &str); 3] = [
+        (101, "test widgets::extra ... FAILED\n"),
+        (101, "error[E0425]: cannot find value `x`\n"),
+        (0, "running 0 tests\n"),
     ];
-    for (first, exit, out) in ends {
-        let mut f = F::failing(first, &[(exit, out, ""), (1, BASE_FAILED, "")]);
+    for (exit, out) in ends {
+        let mut f = F::failing(
+            FLAKY_FIRST,
+            &[AGAIN[0], (exit, out, ""), AGAIN[0], AGAIN[1]],
+        );
         f.base_ci = Some(base_runs("completed", Some("success")));
-        let main = f.main_commit();
         f.steps(&["implement"]);
         let d = detail(&f.stopped("check_failed"));
         assert_eq!(
             d,
             json!({"head": f.unit()["head"], "local": true, "exit": 1, "output": out,
-                "scope": "diff", "rerun": {"exit": exit},
-                "base": {"commit": main, "exit": 1, "ci": "green"}})
+                "scope": "diff", "rerun": {"exit": exit}})
         );
-        assert_eq!(f.split_dirs, [f.wt_text(), text(&f.base_copy())]);
+        assert_eq!(f.split_dirs, [f.wt_text(), f.wt_text()]);
+        assert!(!f.base_copy().exists());
         assert!(f.bodies("open_finding").is_empty());
         assert_eq!(f.launches, 1, "no verifier");
     }
 
-    // The base's rerun is no test result: `check_failed` with scope `platform`, no finding.
-    let failed = "test widgets::lists_once ... FAILED\n";
-    let mut f = F::failing(
-        FLAKY_FIRST,
-        &[
-            (1, failed, ""),
-            (1, BASE_FAILED, ""),
-            (2, "", CHECK_REFUSAL),
-        ],
-    );
+    // A run on the base is no test result: `check_failed` with scope `platform`, no finding.
+    let mut f = F::failing(FLAKY_FIRST, &[AGAIN[0], AGAIN[1], (2, "", CHECK_REFUSAL)]);
     f.base_ci = Some(base_runs("completed", Some("success")));
     f.steps(&["implement"]);
     let d = detail(&f.stopped("check_failed"));
@@ -11038,34 +11060,28 @@ fn r57_green_base_ci_and_a_test_of_the_head_alone_stops_check_failed_scope_diff(
 // spec: specs/ap/unit-run.md#R57
 #[test]
 fn r57_red_pending_missing_or_unreadable_base_ci_stops_base_check_failed() {
-    let failed = "test widgets::lists_once ... FAILED\n";
     let other_app = json!({"check_runs": [{"id": 4, "name": "rust", "status": "completed",
         "conclusion": "success", "app": {"id": 9, "slug": "invented-app"}}]});
     let cases = [
-        (Some(base_runs("completed", Some("failure"))), BASE_FAILED),
-        (Some(base_runs("in_progress", None)), BASE_FAILED),
-        (Some(json!({"check_runs": []})), BASE_FAILED),
-        (Some(other_app), BASE_FAILED),
-        (Some(json!({"message": "Not Found"})), BASE_FAILED),
-        (None, BASE_FAILED),
-        // Green, but the base's output names no failed test.
-        (
-            Some(base_runs("completed", Some("success"))),
-            "base failed\n",
-        ),
+        Some(base_runs("completed", Some("failure"))),
+        Some(base_runs("in_progress", None)),
+        Some(json!({"check_runs": []})),
+        Some(other_app),
+        Some(json!({"message": "Not Found"})),
+        None,
     ];
-    for (ci, base_out) in cases {
-        let mut f = F::failing(FLAKY_FIRST, &[(1, failed, ""), (1, base_out, "")]);
+    for ci in cases {
+        let mut f = F::failing(FLAKY_FIRST, &again_twice());
         f.base_ci = ci;
         let main = f.main_commit();
         f.steps(&["implement"]);
         let a = f.stopped("base_check_failed");
         assert_eq!(
             detail(&a),
-            json!({"base": main, "exit": 1, "output": base_out, "scope": "base"})
+            json!({"base": main, "exit": 101, "output": AGAIN[1].1, "scope": "base"})
         );
         assert!(a.get("known_base_failures").is_none(), "{a}");
-        assert_eq!(f.split_dirs, [f.wt_text(), text(&f.base_copy())]);
+        assert_eq!(f.split_dirs.len(), 4);
         let opened = f.bodies("open_finding");
         assert_eq!(opened.len(), 1, "{opened:?}");
         let key = format!(
@@ -11075,6 +11091,245 @@ fn r57_red_pending_missing_or_unreadable_base_ci_stops_base_check_failed() {
         assert_eq!(opened[0]["parameters"]["finding"]["native_key"], key);
         assert_eq!(f.launches, 1, "no verifier");
     }
+}
+
+// spec: specs/ap/unit-run.md#R56
+#[test]
+fn r56_a_build_failure_stops_without_a_rerun() {
+    // A compile, format or lint error, alone or beside a failed test; a test binary that failed
+    // without a failed test of its own; failed-test lines no command runs alone.
+    let firsts: [&'static str; 7] = [
+        "   Compiling widgets v0.1.0\nerror[E0425]: cannot find value `x` in this scope\nerror: could not compile `widgets`\n",
+        "Diff in src/lib.rs at line 3:\nerror: invented format step failed\n",
+        "     Running tests/widgets.rs (target/debug/deps/widgets-0123abcd)\ntest widgets::lists_once ... FAILED\nerror: invented clippy failure\n",
+        "     Running tests/widgets.rs (target/debug/deps/widgets-0123abcd)\ntest widgets::lists_once ... FAILED\n     Running unittests src/lib.rs (target/debug/deps/widgets-77aa)\nerror: test failed, to rerun pass `--lib`\n",
+        "test widgets::lists_once ... FAILED\n",
+        "ERROR: invented step\n",
+        "FAIL restore keeps the newest copy\n",
+    ];
+    for first in firsts {
+        let mut f = F::failing(first, &[]);
+        f.base_ci = Some(base_runs("completed", Some("success")));
+        f.steps(&["implement"]);
+        let d = detail(&f.stopped("check_failed"));
+        assert_eq!(
+            d,
+            json!({"head": f.unit()["head"], "local": true, "exit": 1, "output": first,
+                "scope": "diff"}),
+            "{first}"
+        );
+        assert!(f.split_dirs.is_empty(), "{first}");
+        assert!(!f.base_copy().exists());
+        assert!(f.bodies("open_finding").is_empty());
+        assert_eq!(f.local_commands, [words(&["./check"])]);
+        assert_eq!(f.launches, 1, "no verifier");
+    }
+}
+
+// spec: specs/ap/unit-run.md#R56
+#[test]
+fn r56_a_failed_test_is_run_again_alone_on_the_head() {
+    // Cargo's failed test with its captured output, whose `error:` line is the test's, not a step's;
+    // the binary's own `error: test failed` names the binary of that test.
+    let first = "     Running tests/widgets.rs (target/debug/deps/widgets-0123abcd)\nrunning 2 tests\ntest widgets::lists_once ... FAILED\ntest widgets::sorted ... ok\n\nfailures:\n\n---- widgets::lists_once stdout ----\nerror: invented assertion\n\nfailures:\n    widgets::lists_once\n\ntest result: FAILED. 1 passed; 1 failed\nerror: test failed, to rerun pass `--test widgets`\n";
+    let mut f = F::failing(first, &[PASSED[1]]);
+    f.steps(&["implement", "accept"]);
+    let (a, status) = f.ok();
+    assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
+    // One `./check`, then that test alone, never `./check` again.
+    assert_eq!(f.local_commands, [words(&["./check"])]);
+    assert_eq!(f.split_dirs, [f.wt_text()]);
+    assert_eq!(f.split_commands, [known_commands()[1].clone()]);
+    let key = format!(
+        "flaky-check-{}-{KEY}",
+        hex12("invented/widgets\ntest widgets::lists_once ... FAILED")
+    );
+    let opened = f.bodies("open_finding");
+    assert_eq!(opened.len(), 1, "{opened:?}");
+    let p = &opened[0]["parameters"];
+    assert_eq!(p["finding"]["native_key"], key);
+    assert_eq!(
+        p["summary"],
+        format!("flaky check: widgets::lists_once failed once and passed on the rerun, unit {KEY}")
+    );
+}
+
+// spec: specs/ap/unit-run.md#R56
+#[test]
+fn r56_a_script_fail_line_is_a_failed_test_line() {
+    // A script test's `FAIL <name>`, its script named by the summary line after it.
+    let first = "check: scripts\nFAIL restore keeps the newest copy\ntest-backup-store: 1 FAILED\n";
+    let script = words(&["bash", "scripts/test-backup-store.sh"]);
+    let name = "restore keeps the newest copy";
+
+    // It passes alone: a chance failure, its line in the key.
+    let mut f = F::failing(first, &[(0, "test-backup-store: ok\n", "")]);
+    f.seed_main("scripts/test-backup-store.sh");
+    f.steps(&["implement", "accept"]);
+    let (a, status) = f.ok();
+    assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
+    assert_eq!(f.split_commands, std::slice::from_ref(&script));
+    let key = format!(
+        "flaky-check-{}-{KEY}",
+        hex12(&format!("invented/widgets\nFAIL {name}"))
+    );
+    let opened = f.bodies("open_finding");
+    assert_eq!(opened.len(), 1, "{opened:?}");
+    assert_eq!(opened[0]["parameters"]["finding"]["native_key"], key);
+    assert_eq!(
+        opened[0]["parameters"]["summary"],
+        format!("flaky check: {name} failed once and passed on the rerun, unit {KEY}")
+    );
+
+    // It fails alone on the head and on the base, whose CI is green: a known base failure.
+    let again = (
+        1,
+        "FAIL restore keeps the newest copy\ntest-backup-store: 1 FAILED\n",
+        "",
+    );
+    let mut f = F::failing(first, &[again, again]);
+    f.seed_main("scripts/test-backup-store.sh");
+    f.base_ci = Some(base_runs("completed", Some("success")));
+    f.steps(&["implement", "accept"]);
+    let (a, status) = f.ok();
+    assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
+    assert_eq!(a["known_base_failures"], json!([name]), "{a}");
+    assert_eq!(f.split_commands, [script.clone(), script]);
+    assert_eq!(f.split_dirs, [f.wt_text(), text(&f.base_copy())]);
+
+    // A script the tree does not hold names no test: a failed step, nothing runs again.
+    let mut f = F::failing(first, &[]);
+    f.steps(&["implement"]);
+    let d = detail(&f.stopped("check_failed"));
+    assert_eq!((&d["scope"], &d["output"]), (&json!("diff"), &json!(first)));
+    assert!(f.split_dirs.is_empty());
+}
+
+// spec: specs/ap/unit-run.md#R57
+#[test]
+fn r57_a_test_failed_twice_runs_alone_on_the_base() {
+    // The unittest passes alone on the head, Cargo's test fails again: only Cargo's runs on the
+    // base, once, alone; it fails there and the base's CI is green.
+    let mut f = F::failing(FLAKY_FIRST, &[PASSED[0], AGAIN[1], AGAIN[1]]);
+    f.base_ci = Some(base_runs("completed", Some("success")));
+    let main = f.main_commit();
+    f.steps(&["implement", "accept"]);
+    let (a, status) = f.ok();
+    assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
+    assert_eq!(
+        a["known_base_failures"],
+        json!(["widgets::lists_once"]),
+        "{a}"
+    );
+    let wt = f.wt_text();
+    assert_eq!(f.split_dirs, [wt.clone(), wt, text(&f.base_copy())]);
+    let cargo = known_commands()[1].clone();
+    let mut commands = known_commands();
+    commands.push(cargo);
+    assert_eq!(f.split_commands, commands);
+    assert_eq!(f.base_ci_reads(&main), 1);
+    // One finding, of the test that failed twice.
+    let key = format!(
+        "flaky-check-{}-{KEY}",
+        hex12(&format!("invented/widgets\n{main}\nwidgets::lists_once"))
+    );
+    let opened = f.bodies("open_finding");
+    assert_eq!(opened.len(), 1, "{opened:?}");
+    assert_eq!(opened[0]["parameters"]["finding"]["native_key"], key);
+}
+
+// spec: specs/ap/unit-run.md#R56
+// spec: specs/ap/unit-run.md#R57
+#[test]
+fn r57_a_waived_test_does_not_cover_a_failed_step() {
+    // The head's tests fail as known base failures would, but its output also has a failed step
+    // that names no test: a lint error, or a test binary that failed without a failed test.
+    let steps = [
+        "error: invented lint failure\n",
+        "     Running unittests src/lib.rs (target/debug/deps/widgets-77aa)\nerror: test failed, to rerun pass `--lib`\n",
+    ];
+    for step in steps {
+        let first: &'static str = Box::leak(format!("{FLAKY_FIRST}{step}").into_boxed_str());
+        let mut f = F::failing(first, &again_twice());
+        f.base_ci = Some(base_runs("completed", Some("success")));
+        f.steps(&["implement", "accept"]);
+        let a = f.stopped("check_failed");
+        assert_eq!(
+            detail(&a),
+            json!({"head": f.unit()["head"], "local": true, "exit": 1, "output": first,
+                "scope": "diff"})
+        );
+        assert!(a.get("known_base_failures").is_none(), "{a}");
+        assert!(f.split_dirs.is_empty());
+        assert!(f.bodies("open_finding").is_empty());
+        assert_eq!(f.launches, 1, "no verifier");
+    }
+}
+
+/// `ci/job-inputs.json` as the repository holds it: the paths of a change of no test (R17).
+const JOB_INPUTS: &str = r#"{"no_test": ["docs/**", "content/**", "specs/**", "README.md"], "no_test_exclude": ["specs/ap/roles.md", "specs/evals/questions.md"]}"#;
+
+// spec: specs/ap/unit-run.md#R17
+// spec: specs/ap/policy.md#R23
+#[test]
+fn r17_a_no_test_change_runs_the_ci_steps_of_such_a_change() {
+    let python = words(&["./check", "python"]);
+    let lint = words(&["./check", "lint"]);
+    let docs = "mkdir -p docs; echo x > docs/x.md";
+    // A diff only in `no_test` paths: `./check python` and `./check lint`, both recorded, never
+    // the whole check.
+    let mut f = F::new();
+    f.rerun_policy(json!(1));
+    f.seed_text("ci/job-inputs.json", JOB_INPUTS);
+    let (a, status) = f.edit("plain", json!(["docs/**"]), &[], docs);
+    assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
+    assert_eq!(f.local_commands, [python.clone(), lint.clone()]);
+    assert!(f.split_dirs.is_empty());
+    let record = std::fs::read_to_string(f.t.join("checks.jsonl")).unwrap();
+    let recorded: Vec<Value> = (record.lines())
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|v| v["exit"] == 0)
+        .map(|v| v["command"].clone())
+        .collect();
+    assert_eq!(recorded, [json!(python), json!(lint)], "{record}");
+
+    // A path outside `no_test`, a path of `no_test_exclude`, no `ci/job-inputs.json`, or the
+    // member 0: the whole `./check`.
+    let excluded = r#"{"no_test": ["docs/**"], "no_test_exclude": ["docs/x.md"]}"#;
+    let both = "mkdir -p docs src; echo x > docs/x.md; echo y > src/y.rs";
+    let cases: [(u8, Option<&str>, Value, &str); 4] = [
+        (1, Some(JOB_INPUTS), json!(["docs/**", "src/**"]), both),
+        (1, Some(excluded), json!(["docs/**"]), docs),
+        (1, None, json!(["docs/**"]), docs),
+        (0, Some(JOB_INPUTS), json!(["docs/**"]), docs),
+    ];
+    for (rerun, inputs, write_set, edit) in cases {
+        let mut f = F::new();
+        f.rerun_policy(json!(rerun));
+        if let Some(inputs) = inputs {
+            f.seed_text("ci/job-inputs.json", inputs);
+        }
+        let (a, status) = f.edit("plain", write_set, &[], edit);
+        assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
+        assert_eq!(f.local_commands, [words(&["./check"])], "{inputs:?} {edit}");
+    }
+
+    // A failed `./check python` is judged by R56 (here a step that names no test), and
+    // `./check lint` does not run.
+    let mut f = F::new();
+    f.rerun_policy(json!(1));
+    f.seed_text("ci/job-inputs.json", JOB_INPUTS);
+    f.local_check_ends = vec![(1, "error: invented python step\n")];
+    let (a, status) = f.edit("plain", json!(["docs/**"]), &[], docs);
+    assert_eq!((a["state"].as_str(), status), (Some("stopped"), 3), "{a}");
+    assert_eq!(a["stop_cause"], "check_failed", "{a}");
+    assert_eq!(
+        detail(&a),
+        json!({"head": f.unit()["head"], "local": true, "exit": 1,
+            "output": "error: invented python step\n", "scope": "diff"})
+    );
+    assert_eq!(f.local_commands, [python]);
+    assert!(f.split_dirs.is_empty());
 }
 
 /// The command that writes the invented repository's sums again, as the policy declares it for a
