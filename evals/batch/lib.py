@@ -252,6 +252,65 @@ def write_files(out, files):
         raise Refuse("out_unwritable")
 
 
+# The export rule. A read whose answer goes to an outside model asks the export projection (engine
+# specs/ont/read-sql.md R44): no property marked `restricted` (specs/ont/schema-language.md R36) is answered.
+# `ont log` refuses `export` (specs/ont/log.md R34), its rows holding the raw parameters of each call, so such a
+# reader keeps of a row only the parameters of its action that write no restricted property.
+EXPORT = {"export": True}
+WORK_SCHEMA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "ontology", "work.schema.json")
+
+
+def load_work_schema():
+    """ontology/work.schema.json as JSON; `schema_unreadable` when it cannot be read."""
+    try:
+        with open(WORK_SCHEMA, encoding="utf-8") as f:
+            schema = json.load(f)
+    except (OSError, ValueError):
+        raise Refuse("schema_unreadable")
+    if not isinstance(schema, dict) or not isinstance(schema.get("object_types"), dict) \
+            or not isinstance(schema.get("action_types"), dict):
+        raise Refuse("schema_unreadable")
+    return schema
+
+
+def names_parameter(value, parameter):
+    """Whether a rule's value reads the parameter (`$p` or `$p.<path>`) at any depth."""
+    if isinstance(value, str):
+        return value == "$" + parameter or value.startswith("$" + parameter + ".")
+    if isinstance(value, dict):
+        return any(names_parameter(v, parameter) for v in value.values())
+    if isinstance(value, list):
+        return any(names_parameter(v, parameter) for v in value)
+    return False
+
+
+def exportable_parameters(schema, action):
+    """The parameters `action` declares less every one a rule writes into a restricted property; `schema_unreadable`
+    when the schema has no such action or a rule sets a type it does not declare (fail closed)."""
+    objects, a = schema["object_types"], schema["action_types"].get(action)
+    if not isinstance(a, dict) or not isinstance(a.get("parameters") or {}, dict):
+        raise Refuse("schema_unreadable")
+    params = set(a.get("parameters") or {})
+    for rule in a.get("rules") or []:
+        if not isinstance(rule, dict) or not isinstance(rule.get("set") or {}, dict):
+            raise Refuse("schema_unreadable")
+        if not rule.get("set"):
+            continue
+        kind = rule.get("create_object") or rule.get("modify_object") or rule.get("create_or_modify_object")
+        props = objects.get(kind, {}).get("properties") if isinstance(kind, str) else None
+        if not isinstance(props, dict):
+            raise Refuse("schema_unreadable")
+        for prop, value in rule["set"].items():
+            if isinstance(props.get(prop), dict) and props[prop].get("restricted") is True:
+                params -= {p for p in params if names_parameter(value, p)}
+    return params
+
+
+def scrub_parameters(row, keep):
+    """The row with only the parameters in `keep`."""
+    return {**row, "parameters": {k: v for k, v in row["parameters"].items() if k in keep}}
+
+
 # The store engine.
 def finding_id(native_key):
     return {"object_type": "finding", "namespace": NAMESPACE, "native_key": native_key}
@@ -284,10 +343,10 @@ class Engine:
                 continue
             return (v if isinstance(v, dict) else None), done.returncode == 0
 
-    def search(self, object_type, where):
+    def search(self, object_type, where, read=None):
         """Every object of every page as (native_key, fields), each field its value or None; None when an answer
-        is not `ok` and qualified."""
-        body = {"object_type": object_type, "where": {"all": where}, "limit": 15}
+        is not `ok` and qualified. `read` holds further members of each request, as EXPORT."""
+        body = {"object_type": object_type, "where": {"all": where}, "limit": 15, **(read or {})}
         found = []
         while True:
             v, ok = self.call(["search"], body)

@@ -47,6 +47,11 @@ def load(name, path):
 
 
 LIB = load("batch_lib", BATCH / "lib.py")
+# The properties ontology/work.schema.json marks restricted: the fake engine leaves them out of a search with
+# "export": true, as the engine does (engine specs/ont/read-sql.md R44), and refuses a log with export.
+RESTRICTED = {t: sorted(p for p, d in o["properties"].items() if d.get("restricted") is True)
+              for t, o in json.loads((REPO / "ontology" / "work.schema.json").read_text())["object_types"].items()}
+RESTRICTED = {t: ps for t, ps in RESTRICTED.items() if ps}
 
 
 def sha(text):
@@ -113,6 +118,9 @@ def take(flag):
 store, client = take("--store"), take("--client")
 def fields_of(f):
     return {p: {"kind": "value", "value": v} for p, v in f.items()}
+RESTRICTED = @RESTRICTED@
+def exported(kind, f):
+    return {p: v for p, v in f.items() if body.get("export") is not True or p not in RESTRICTED.get(kind, [])}
 if args == ["search"]:
     kind = body["object_type"]
     if st.get("unqualified") in (True, kind):
@@ -133,7 +141,8 @@ if args == ["search"]:
     page = min(int(body.get("limit", 15)), st.get("page", 4))
     chunk = rows[start:start + page]
     nxt = str(start + page) if start + page < len(rows) else None
-    objs = [{"id": {"object_type": kind, "native_key": k}, "head": {"fields": fields_of(f)}} for k, f in chunk]
+    objs = [{"id": {"object_type": kind, "native_key": k}, "head": {"fields": fields_of(exported(kind, f))}}
+            for k, f in chunk]
     out({"status": "ok", "result": {"objects": objs, "basis": {"qualified": True}, "continuation": nxt}})
 if args == ["action", "apply"]:
     rid = body["request_id"]
@@ -273,7 +282,7 @@ class Case(unittest.TestCase):
         self.tmp = Path(os.path.realpath(tmp.name))
         self.bin = self.tmp / "bin"
         self.bin.mkdir()
-        (self.bin / "ont").write_text(FAKE_ONT.replace("@PY@", PY))
+        (self.bin / "ont").write_text(FAKE_ONT.replace("@PY@", PY).replace("@RESTRICTED@", json.dumps(RESTRICTED)))
         (self.bin / "ont").chmod(0o755)
         (self.bin / "gh").write_text(FAKE_GH.replace("@PY@", PY))
         (self.bin / "gh").chmod(0o755)
@@ -405,7 +414,8 @@ class BatchMergeReviewTest(Case):
                   interface="CLI flag --bad exits 2.", invariants="No network.",
                   acceptance=[{"check": "python3 prog.py", "kind": "invariant"}],
                   not_built="No flags beyond --bad.", write_set=["prog.py"],
-                  read_first=["prog.py"], specs=["specs/prog.md"], notes="Small fix.",
+                  read_first=["prog.py"], specs=["specs/prog.md"], notes="Small fix, see specs/notes-only.md.",
+                  stop_detail="A restricted stop detail.",
                   verifier_questions="Does --bad still exit 2?")
 
         v, items, rm, rs, out = self.build({OWNER: repo})
@@ -424,9 +434,16 @@ class BatchMergeReviewTest(Case):
                                                          "schema": json.loads((MR / "verdict.schema.json").read_text())}})
         text = p["messages"][0]["content"]
         for needle in (OWNER, "42", "u1", mc, "Keep prog.py exiting 2 on --bad.", "CLI flag --bad exits 2.",
-                       "No network.", "python3 prog.py", "No flags beyond --bad.", "Small fix.",
+                       "No network.", "python3 prog.py", "No flags beyond --bad.",
                        "Does --bad still exit 2?", "specs/prog.md", r1, r2, "-    sys.exit(2)", "+    sys.exit(0)"):
             self.assertIn(needle, text)
+        # A unit's notes and stop detail are restricted: the export read answers neither, so neither the text nor
+        # a spec path named only in the notes reaches the request.
+        for restricted in ("Small fix", "notes-only", "## notes", "A restricted stop detail."):
+            self.assertNotIn(restricted, canon(p))
+        searches = [c["body"] for c in self.ont_state()["log"] if c["argv"][-1:] == ["search"]]
+        self.assertEqual({s["object_type"] for s in searches}, {"unit", "intent"})
+        self.assertTrue(all(s.get("export") is True for s in searches))
         # Order check: header -> page members -> spec requirements -> diff
         self.assertLess(text.index("objective"), text.index("specs/prog.md"))
         self.assertLess(text.index(r1), text.index("+    sys.exit(0)"))
