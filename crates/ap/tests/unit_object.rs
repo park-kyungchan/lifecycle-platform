@@ -584,12 +584,12 @@ impl F {
         ok(json!({"objects": [{"id": id, "head": head,
             "observations": [{"revision": "r#0", "fields": {}}, {"revision": head, "fields": fields}]}]}))
     }
-    /// `search` of the objects of `clause`, `finding` or `wave`, filtered by `eq` as the engine does, one page.
+    /// `search` of the objects of `clause` or `finding`, filtered by `eq` as the engine does, one page.
     fn search(&self, body: &Value) -> Answer {
         let kind = body["object_type"].as_str().unwrap();
         assert!(
-            ["clause", "finding", "wave"].contains(&kind),
-            "only clauses, findings and waves are searched"
+            kind == "clause" || kind == "finding",
+            "only clauses and findings are searched"
         );
         let all = body["where"]["all"].as_array().unwrap();
         let found = self.objects.iter().filter(|((t, _), o)| {
@@ -610,6 +610,9 @@ impl F {
             "objects": objects, "continuation": null}))
     }
     fn render(&self, body: &Value) -> Answer {
+        if body["view"] == "waves_of_intent" {
+            return self.waves_of_intent(body);
+        }
         assert_eq!(body["view"], "reviews_of_unit");
         let unit = oid("unit", body["args"]["unit"].as_str().unwrap());
         let mut table = "<!-- ont:render reviews_of_unit -->\n| Key | Kind | Head | Round | Status | Verdict | Closed at |\n| --- | --- | --- | --- | --- | --- | --- |\n".to_owned();
@@ -631,6 +634,24 @@ impl F {
             true,
             json!({"status": "ok", "markdown": table, "rows": rows, "truncated": false,
             "view": "reviews_of_unit"}),
+        )
+    }
+    /// The view `waves_of_intent`: the waves of the intent `args.intent` (Key, Number, State).
+    fn waves_of_intent(&self, body: &Value) -> Answer {
+        let intent = oid("intent", body["args"]["intent"].as_str().unwrap());
+        let mut table = "| Key | Number | State |\n| --- | --- | --- |\n".to_owned();
+        let mut rows = 0;
+        for ((t, key), w) in &self.objects {
+            if t == "wave" && w["intent"] == intent {
+                rows += 1;
+                let state = w["state"].as_str().unwrap_or("(missing)");
+                table.push_str(&format!("| {key} | {} | {state} |\n", w["number"]));
+            }
+        }
+        reply(
+            true,
+            json!({"status": "ok", "markdown": table, "rows": rows, "truncated": false,
+            "view": "waves_of_intent"}),
         )
     }
     fn names(&self) -> Vec<String> {
@@ -6546,6 +6567,10 @@ fn a_lease_ahead_on_the_wave_admits_only_its_session_to_amend_ready_and_drop() {
     let wave = json!({"intent": oid("intent", "widgets"), "number": 3,
         "lead_session": "s-other", "lead_lease_until": "2099-01-01T00:00:00Z"});
     f.put("wave", "w-three", wave);
+    // Another wave of the intent, with another number: its lease is not the unit's.
+    let five = json!({"intent": oid("intent", "widgets"), "number": 5,
+        "lead_session": "s-five", "lead_lease_until": "2099-01-01T00:00:00Z"});
+    f.put("wave", "w-five", five);
     yes(&mut f, &["add"], with(added("u-n"), json!({"wave": 3})));
     let e = no(
         &mut f,
@@ -6567,7 +6592,7 @@ fn a_lease_ahead_on_the_wave_admits_only_its_session_to_amend_ready_and_drop() {
             json!({"unit": "u-free", "reason": "Not needed."}),
         ),
     );
-    let wave_read = |n: &String| n == "get wave" || n == "search";
+    let wave_read = |n: &String| n == "get wave" || n == "render";
     assert!(!f.names().iter().any(wave_read), "{:?}", f.names());
 }
 

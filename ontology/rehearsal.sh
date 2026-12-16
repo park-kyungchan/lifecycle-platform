@@ -913,6 +913,7 @@ def before_47(s):
         del b["object_types"]["unit"]["properties"][p]
     del b["action_types"]["record_approval_packet"]
     del b["functions"]["sql_wave_exceptions"]
+    del b["views"]["waves_of_intent"]
     for g in b["grants"]:
         for k, name in ADDED_47:
             if name in g.get(k, []):
@@ -1223,17 +1224,18 @@ assert sd_46["unit_key"] == "absent" and sd_46["unit_state"] == "missing", sd_46
 
 # 23. work@47: the approval packet of a unit (approval_packet_at and approval_packet_digest, by record_approval_packet)
 # and sql_wave_exceptions, what in one wave waits for its Lead. Over the store above (version 46), `ont schema plan` of
-# this file adds the two properties, the action, the function and the grants and is not breaking; `ontology/migrate
+# this file adds the two properties, the action, the function, the view and the grants and is not breaking; `ontology/migrate
 # <store> 46 47` carries nothing and 47 48 is refused. A wave of the intent with a stopped unit, a unit an amendment
 # took back from a stop, a ready unit on `start failed` and one on a slot, a guarded accepted head without and with a
 # packet, an accepted effect whose head is not guarded and an open question with a due_at: each in its row, the ready
-# one after 30 minutes and the question past its due_at only; a blocked wave lists nothing.
+# one after 30 minutes and the question past its due_at only; a blocked wave lists nothing. waves_of_intent renders
+# the wave of the intent.
 plan_47 = ok(["schema", "plan", str(SCHEMA)])
 assert plan_47["breaking"] is False and plan_47["uncovered"] == [], plan_47
 assert all(c["breaking"] is False and c["heads"] == 0 for c in plan_47["changes"]), plan_47
 pointers_47 = {c["pointer"] for c in plan_47["changes"]}
 for added in ("/object_types/unit/properties/approval_packet_at", "/object_types/unit/properties/approval_packet_digest",
-              "/action_types/record_approval_packet", "/functions/sql_wave_exceptions", "/grants"):
+              "/action_types/record_approval_packet", "/functions/sql_wave_exceptions", "/views/waves_of_intent", "/grants"):
     assert added in pointers_47, (added, plan_47)
 inst_47 = ok(["schema", "install", str(SCHEMA)])["result"]
 assert inst_47["version"] == 47 and inst_47["breaking"] is False, inst_47
@@ -1306,6 +1308,10 @@ assert x_fields["approval_packet_digest"] == "f" * 64 and x_fields["approval_pac
 packed = [("approve", "x-guard", "f" * 64) if r[0] == "packet_missing" else r for r in base_rows]
 assert exceptions("rehearsal-7", NOW) == sorted(packed), exceptions("rehearsal-7", NOW)
 assert exceptions("absent", NOW) == []
+# The view waves_of_intent: the waves of one intent by number, as `ap` finds the wave of a unit without wave_ref.
+v_waves = ok(["render"], body={"view": "waves_of_intent", "args": {"intent": "rehearsal-v47"}}, role_env="lead")
+v_waves = v_waves.get("result", v_waves)
+assert v_waves["rows"] == 1 and "| rehearsal-7 | 7 | running |" in v_waves["markdown"], v_waves
 apply("block_wave", "x-block", {"wave": wave_x, "reason": "Waits for the user."})
 assert exceptions("rehearsal-7", NOW + 3600) == []
 

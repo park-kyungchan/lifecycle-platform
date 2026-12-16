@@ -16550,6 +16550,28 @@
    "sql": "SELECT q._key AS question, q.\"to\" AS \"to\", q.\"from\" AS \"from\", q.class AS class, q.text AS text, coalesce(q.default_answer, '') AS default_answer, coalesce(q.command, '') AS command, coalesce(q.readback, '') AS readback, coalesce(q.undo, '') AS undo, coalesce(q.due_at, '') AS due_at, q.asked_at AS asked_at, coalesce(json_extract(q.intent, '$.native_key'), '') AS intent_key, coalesce(json_extract(q.wave, '$.native_key'), '') AS wave_key, coalesce(json_extract(q.unit, '$.native_key'), '') AS unit_key FROM object_question AS q WHERE q.state = 'open' AND (:to IS NULL OR q.\"to\" = :to) AND (:wave IS NULL OR json_extract(q.wave, '$.native_key') = :wave) ORDER BY coalesce(q.due_at, '9999-12-31T23:59:59Z') ASC, q.asked_at ASC, q._key ASC LIMIT 200",
    "answer_bytes": 262144
   },
+  "sql_wave_exceptions": {
+   "kind": "sql",
+   "description": "What one wave owes its Lead, one row a case (kind, subject, detail), ordered; a blocked wave lists nothing. Kinds: stopped, ready_waiting, merge_refused, approve, packet_missing, amended_after_stop, effect_unguarded, install_failed, finding_open, question_due (ontology/README.md, version 47).",
+   "parameters": {
+    "wave": {
+     "type": "string",
+     "required": true,
+     "description": "Wave native key."
+    }
+   },
+   "returns": {
+    "array": {
+     "struct": {
+      "kind": "string",
+      "subject": "string",
+      "detail": "string"
+     }
+    }
+   },
+   "sql": "SELECT 'stopped' AS kind, u._key AS subject, coalesce(u.stop_cause, '') AS detail FROM object_unit AS u JOIN object_wave AS w ON w._key = :wave AND w.state != 'blocked' WHERE (json_extract(u.wave_ref, '$.native_key') = w._key OR (u.wave_ref IS NULL AND u.wave = w.number AND json_extract(u.intent, '$.native_key') = json_extract(w.intent, '$.native_key'))) AND u.state = 'stopped' UNION ALL SELECT 'ready_waiting', u._key, u.waits_on FROM object_unit AS u JOIN object_wave AS w ON w._key = :wave AND w.state != 'blocked' WHERE (json_extract(u.wave_ref, '$.native_key') = w._key OR (u.wave_ref IS NULL AND u.wave = w.number AND json_extract(u.intent, '$.native_key') = json_extract(w.intent, '$.native_key'))) AND u.state = 'ready' AND u.ready_at < ont_day(CAST((:now - 1800) AS INTEGER)) || 'T' || substr(printf('%d', 100 + (CAST((:now - 1800) AS INTEGER) % 86400) / 3600), 2) || ':' || substr(printf('%d', 100 + (CAST((:now - 1800) AS INTEGER) % 3600) / 60), 2) || ':' || substr(printf('%d', 100 + CAST((:now - 1800) AS INTEGER) % 60), 2) || 'Z' AND (u.waits_on IN ('start failed', 'no repository') OR substr(u.waits_on, 1, 13) IN ('run refused: ', 'tier over bar') OR substr(u.waits_on, 1, 20) = 'dependency dropped: ') UNION ALL SELECT 'merge_refused', u._key, m.outcome || ' ' || m._key FROM object_unit AS u JOIN object_wave AS w ON w._key = :wave AND w.state != 'blocked' JOIN object_merge AS m ON json_extract(m.unit, '$.native_key') = u._key WHERE (json_extract(u.wave_ref, '$.native_key') = w._key OR (u.wave_ref IS NULL AND u.wave = w.number AND json_extract(u.intent, '$.native_key') = json_extract(w.intent, '$.native_key'))) AND u.state = 'accepted' AND m.head = u.head AND m.status = 'closed' AND m.outcome IN ('conflict', 'check_failed', 'head_moved', 'review_missing', 'base_moved', 'needs_approval', 'held', 'failed') AND NOT EXISTS (SELECT 1 FROM object_merge AS m2 WHERE json_extract(m2.unit, '$.native_key') = u._key AND m2.head = u.head AND m2._key != m._key AND (m2.status != 'closed' OR m2.queued_at > m.queued_at OR (m2.queued_at = m.queued_at AND m2._key > m._key))) UNION ALL SELECT 'approve', u._key, u.approval_packet_digest FROM object_unit AS u JOIN object_wave AS w ON w._key = :wave AND w.state != 'blocked' WHERE (json_extract(u.wave_ref, '$.native_key') = w._key OR (u.wave_ref IS NULL AND u.wave = w.number AND json_extract(u.intent, '$.native_key') = json_extract(w.intent, '$.native_key'))) AND u.state = 'accepted' AND coalesce(u.guarded, 0) = 1 AND coalesce(u.approved_head, '') != coalesce(u.head, '') AND u.approval_packet_digest IS NOT NULL UNION ALL SELECT 'packet_missing', u._key, coalesce(u.head, '') FROM object_unit AS u JOIN object_wave AS w ON w._key = :wave AND w.state != 'blocked' WHERE (json_extract(u.wave_ref, '$.native_key') = w._key OR (u.wave_ref IS NULL AND u.wave = w.number AND json_extract(u.intent, '$.native_key') = json_extract(w.intent, '$.native_key'))) AND u.state = 'accepted' AND coalesce(u.guarded, 0) = 1 AND coalesce(u.approved_head, '') != coalesce(u.head, '') AND u.approval_packet_digest IS NULL UNION ALL SELECT 'amended_after_stop', u._key, u.stop_cause FROM object_unit AS u JOIN object_wave AS w ON w._key = :wave AND w.state != 'blocked' WHERE (json_extract(u.wave_ref, '$.native_key') = w._key OR (u.wave_ref IS NULL AND u.wave = w.number AND json_extract(u.intent, '$.native_key') = json_extract(w.intent, '$.native_key'))) AND u.state = 'draft' AND u.stop_cause IS NOT NULL UNION ALL SELECT 'effect_unguarded', u._key, coalesce(u.head, '') FROM object_unit AS u JOIN object_wave AS w ON w._key = :wave AND w.state != 'blocked' WHERE (json_extract(u.wave_ref, '$.native_key') = w._key OR (u.wave_ref IS NULL AND u.wave = w.number AND json_extract(u.intent, '$.native_key') = json_extract(w.intent, '$.native_key'))) AND u.state = 'accepted' AND u.class = 'effect' AND coalesce(u.guarded, 0) != 1 UNION ALL SELECT 'install_failed', u._key, i.outcome || ' ' || i._key FROM object_unit AS u JOIN object_wave AS w ON w._key = :wave AND w.state != 'blocked' JOIN object_merge AS m ON json_extract(m.unit, '$.native_key') = u._key JOIN object_install AS i ON i._key = json_extract(m.install, '$.native_key') WHERE (json_extract(u.wave_ref, '$.native_key') = w._key OR (u.wave_ref IS NULL AND u.wave = w.number AND json_extract(u.intent, '$.native_key') = json_extract(w.intent, '$.native_key'))) AND m.installed_at IS NOT NULL AND i.outcome IN ('failed', 'failed_restored') UNION ALL SELECT 'finding_open', f._key, u._key FROM object_unit AS u JOIN object_wave AS w ON w._key = :wave AND w.state != 'blocked' JOIN object_finding AS f ON (json_extract(f.unit, '$.native_key') = u._key OR (json_extract(f.subject, '$.object_type') = 'unit' AND json_extract(f.subject, '$.native_key') = u._key)) WHERE (json_extract(u.wave_ref, '$.native_key') = w._key OR (u.wave_ref IS NULL AND u.wave = w.number AND json_extract(u.intent, '$.native_key') = json_extract(w.intent, '$.native_key'))) AND f.state = 'open' AND (u.state = 'done' OR EXISTS (SELECT 1 FROM object_merge AS m WHERE json_extract(m.unit, '$.native_key') = u._key AND m.installed_at IS NOT NULL)) UNION ALL SELECT 'question_due', q._key, q.due_at FROM object_question AS q JOIN object_wave AS w ON w._key = :wave AND w.state != 'blocked' WHERE json_extract(q.wave, '$.native_key') = w._key AND q.state = 'open' AND q.due_at < ont_day(CAST(:now AS INTEGER)) || 'T' || substr(printf('%d', 100 + (CAST(:now AS INTEGER) % 86400) / 3600), 2) || ':' || substr(printf('%d', 100 + (CAST(:now AS INTEGER) % 3600) / 60), 2) || ':' || substr(printf('%d', 100 + CAST(:now AS INTEGER) % 60), 2) || 'Z' ORDER BY 1 ASC, 2 ASC, 3 ASC LIMIT 1000",
+   "answer_bytes": 262144
+  },
   "sql_next_units": {
    "kind": "sql",
    "description": "Every ready unit with a repository in queue order (priority of its wave, else intent, else 99; ready_at; key): start_now, or wait with the first constraint (held, dependency, write-set overlap, older ready unit, pool) and its blocker (version 43).",
@@ -16592,28 +16614,6 @@
    },
    "answer_bytes": 65536,
    "sql": "SELECT a._key AS unit, b._key AS other_unit, coalesce(json_extract(a.intent, '$.native_key'), '') AS intent, coalesce(json_extract(b.intent, '$.native_key'), '') AS other_intent, a.state AS state, b.state AS other_state, x.value AS pattern FROM object_unit AS a JOIN json_each(a.write_set) AS x JOIN object_unit AS b ON a._key < b._key JOIN json_each(b.write_set) AS y WHERE a.state IN ('draft', 'ready', 'running', 'accepted', 'stopped') AND b.state IN ('draft', 'ready', 'running', 'accepted', 'stopped') AND coalesce(a.repository, '') = coalesce(b.repository, '') AND coalesce(json_extract(a.intent, '$.native_key'), '') <> coalesce(json_extract(b.intent, '$.native_key'), '') AND (x.value = y.value OR (x.value LIKE '%/**' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) OR (y.value LIKE '%/**' AND substr(x.value, 1, length(y.value) - 2) = substr(y.value, 1, length(y.value) - 2))) ORDER BY 1, 2, 7 LIMIT 50"
-  },
-  "sql_wave_exceptions": {
-   "kind": "sql",
-   "description": "What one wave owes its Lead, one row a case (kind, subject, detail), ordered; a blocked wave lists nothing. Kinds: stopped, ready_waiting, merge_refused, approve, packet_missing, amended_after_stop, effect_unguarded, install_failed, finding_open, question_due (ontology/README.md, version 47).",
-   "parameters": {
-    "wave": {
-     "type": "string",
-     "required": true,
-     "description": "Wave native key."
-    }
-   },
-   "returns": {
-    "array": {
-     "struct": {
-      "kind": "string",
-      "subject": "string",
-      "detail": "string"
-     }
-    }
-   },
-   "sql": "SELECT 'stopped' AS kind, u._key AS subject, coalesce(u.stop_cause, '') AS detail FROM object_unit AS u JOIN object_wave AS w ON w._key = :wave AND w.state != 'blocked' WHERE (json_extract(u.wave_ref, '$.native_key') = w._key OR (u.wave_ref IS NULL AND u.wave = w.number AND json_extract(u.intent, '$.native_key') = json_extract(w.intent, '$.native_key'))) AND u.state = 'stopped' UNION ALL SELECT 'ready_waiting', u._key, u.waits_on FROM object_unit AS u JOIN object_wave AS w ON w._key = :wave AND w.state != 'blocked' WHERE (json_extract(u.wave_ref, '$.native_key') = w._key OR (u.wave_ref IS NULL AND u.wave = w.number AND json_extract(u.intent, '$.native_key') = json_extract(w.intent, '$.native_key'))) AND u.state = 'ready' AND u.ready_at < ont_day(CAST((:now - 1800) AS INTEGER)) || 'T' || substr(printf('%d', 100 + (CAST((:now - 1800) AS INTEGER) % 86400) / 3600), 2) || ':' || substr(printf('%d', 100 + (CAST((:now - 1800) AS INTEGER) % 3600) / 60), 2) || ':' || substr(printf('%d', 100 + CAST((:now - 1800) AS INTEGER) % 60), 2) || 'Z' AND (u.waits_on IN ('start failed', 'no repository') OR substr(u.waits_on, 1, 13) IN ('run refused: ', 'tier over bar') OR substr(u.waits_on, 1, 20) = 'dependency dropped: ') UNION ALL SELECT 'merge_refused', u._key, m.outcome || ' ' || m._key FROM object_unit AS u JOIN object_wave AS w ON w._key = :wave AND w.state != 'blocked' JOIN object_merge AS m ON json_extract(m.unit, '$.native_key') = u._key WHERE (json_extract(u.wave_ref, '$.native_key') = w._key OR (u.wave_ref IS NULL AND u.wave = w.number AND json_extract(u.intent, '$.native_key') = json_extract(w.intent, '$.native_key'))) AND u.state = 'accepted' AND m.head = u.head AND m.status = 'closed' AND m.outcome IN ('conflict', 'check_failed', 'head_moved', 'review_missing', 'base_moved', 'needs_approval', 'held', 'failed') AND NOT EXISTS (SELECT 1 FROM object_merge AS m2 WHERE json_extract(m2.unit, '$.native_key') = u._key AND m2.head = u.head AND m2._key != m._key AND (m2.status != 'closed' OR m2.queued_at > m.queued_at OR (m2.queued_at = m.queued_at AND m2._key > m._key))) UNION ALL SELECT 'approve', u._key, u.approval_packet_digest FROM object_unit AS u JOIN object_wave AS w ON w._key = :wave AND w.state != 'blocked' WHERE (json_extract(u.wave_ref, '$.native_key') = w._key OR (u.wave_ref IS NULL AND u.wave = w.number AND json_extract(u.intent, '$.native_key') = json_extract(w.intent, '$.native_key'))) AND u.state = 'accepted' AND coalesce(u.guarded, 0) = 1 AND coalesce(u.approved_head, '') != coalesce(u.head, '') AND u.approval_packet_digest IS NOT NULL UNION ALL SELECT 'packet_missing', u._key, coalesce(u.head, '') FROM object_unit AS u JOIN object_wave AS w ON w._key = :wave AND w.state != 'blocked' WHERE (json_extract(u.wave_ref, '$.native_key') = w._key OR (u.wave_ref IS NULL AND u.wave = w.number AND json_extract(u.intent, '$.native_key') = json_extract(w.intent, '$.native_key'))) AND u.state = 'accepted' AND coalesce(u.guarded, 0) = 1 AND coalesce(u.approved_head, '') != coalesce(u.head, '') AND u.approval_packet_digest IS NULL UNION ALL SELECT 'amended_after_stop', u._key, u.stop_cause FROM object_unit AS u JOIN object_wave AS w ON w._key = :wave AND w.state != 'blocked' WHERE (json_extract(u.wave_ref, '$.native_key') = w._key OR (u.wave_ref IS NULL AND u.wave = w.number AND json_extract(u.intent, '$.native_key') = json_extract(w.intent, '$.native_key'))) AND u.state = 'draft' AND u.stop_cause IS NOT NULL UNION ALL SELECT 'effect_unguarded', u._key, coalesce(u.head, '') FROM object_unit AS u JOIN object_wave AS w ON w._key = :wave AND w.state != 'blocked' WHERE (json_extract(u.wave_ref, '$.native_key') = w._key OR (u.wave_ref IS NULL AND u.wave = w.number AND json_extract(u.intent, '$.native_key') = json_extract(w.intent, '$.native_key'))) AND u.state = 'accepted' AND u.class = 'effect' AND coalesce(u.guarded, 0) != 1 UNION ALL SELECT 'install_failed', u._key, i.outcome || ' ' || i._key FROM object_unit AS u JOIN object_wave AS w ON w._key = :wave AND w.state != 'blocked' JOIN object_merge AS m ON json_extract(m.unit, '$.native_key') = u._key JOIN object_install AS i ON i._key = json_extract(m.install, '$.native_key') WHERE (json_extract(u.wave_ref, '$.native_key') = w._key OR (u.wave_ref IS NULL AND u.wave = w.number AND json_extract(u.intent, '$.native_key') = json_extract(w.intent, '$.native_key'))) AND m.installed_at IS NOT NULL AND i.outcome IN ('failed', 'failed_restored') UNION ALL SELECT 'finding_open', f._key, u._key FROM object_unit AS u JOIN object_wave AS w ON w._key = :wave AND w.state != 'blocked' JOIN object_finding AS f ON (json_extract(f.unit, '$.native_key') = u._key OR (json_extract(f.subject, '$.object_type') = 'unit' AND json_extract(f.subject, '$.native_key') = u._key)) WHERE (json_extract(u.wave_ref, '$.native_key') = w._key OR (u.wave_ref IS NULL AND u.wave = w.number AND json_extract(u.intent, '$.native_key') = json_extract(w.intent, '$.native_key'))) AND f.state = 'open' AND (u.state = 'done' OR EXISTS (SELECT 1 FROM object_merge AS m WHERE json_extract(m.unit, '$.native_key') = u._key AND m.installed_at IS NOT NULL)) UNION ALL SELECT 'question_due', q._key, q.due_at FROM object_question AS q JOIN object_wave AS w ON w._key = :wave AND w.state != 'blocked' WHERE json_extract(q.wave, '$.native_key') = w._key AND q.state = 'open' AND q.due_at < ont_day(CAST(:now AS INTEGER)) || 'T' || substr(printf('%d', 100 + (CAST(:now AS INTEGER) % 86400) / 3600), 2) || ':' || substr(printf('%d', 100 + (CAST(:now AS INTEGER) % 3600) / 60), 2) || ':' || substr(printf('%d', 100 + CAST(:now AS INTEGER) % 60), 2) || 'Z' ORDER BY 1 ASC, 2 ASC, 3 ASC LIMIT 1000",
-   "answer_bytes": 262144
   }
  },
  "grants": [
@@ -17486,6 +17486,42 @@
     {
      "header": "Waits on",
      "property": "waits_on"
+    }
+   ]
+  },
+  "waves_of_intent": {
+   "object_type": "wave",
+   "args": [
+    "intent"
+   ],
+   "filter": {
+    "all": [
+     {
+      "eq": [
+       "intent",
+       "$intent"
+      ]
+     }
+    ]
+   },
+   "order": [
+    {
+     "property": "number",
+     "direction": "asc"
+    }
+   ],
+   "columns": [
+    {
+     "header": "Key",
+     "property": "$key"
+    },
+    {
+     "header": "Number",
+     "property": "number"
+    },
+    {
+     "header": "State",
+     "property": "state"
     }
    ]
   },

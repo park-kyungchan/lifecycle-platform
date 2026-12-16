@@ -3242,7 +3242,8 @@ Version 46 remains pinned at
 sha256 `b46affda6036e73384d20b0fd39b6d1c5094f16dd3fc195fa856d684b93549c3`.
 Version 47 only adds. Why: the cases in a wave that wait for its Lead (a stop, a refused merge, a guarded head
 without approval, a question past its time) were found by reading many objects one call at a time; one store call
-now lists them, and the approval packet a Lead reads before approving a guarded head is recorded on the unit. Every
+now lists them, the approval packet a Lead reads before approving a guarded head is recorded on the unit, and the
+waves of an intent are listed by number for the wave lease. Every
 value type, object type, link type, action type, view, source, function and grant not named below reads as on
 version 46 in canonical JSON; `version` is `47`.
 
@@ -3272,6 +3273,9 @@ version 46 in canonical JSON; `version` is `47`.
    - `question_due`: an open question of the wave whose `due_at` is before `:now`; detail the `due_at`.
 4. **Grants**: `lead` gains `record_approval_packet` and `sql_wave_exceptions`, `grants[0]` gains
    `sql_wave_exceptions` (`specs/ap/roles.md` R2).
+5. **View `waves_of_intent`** (argument `intent`, the intent's key): the waves of the intent by `number`, columns
+   `Key`, `Number` and `State`. `ap` finds the wave of a unit without `wave_ref` through it, by the unit's intent and
+   integer `wave`, for the wave lease (`specs/ap/unit.md` R67, `specs/ap/unit-run.md` R63, `specs/ap/merge.md` R17).
 
 ### What the store does not check
 - That the digest is that of a packet anyone read: `record_approval_packet` keeps what the Lead gives; nothing here
@@ -3282,8 +3286,8 @@ version 46 in canonical JSON; `version` is `47`.
 - That `sql_wave_exceptions` is read: no rule or command calls it on this version.
 
 ### The migration and the rehearsal
-`ont schema plan` from version 46 is non-breaking: it names the two properties, the action, the function and
-`/grants`, each at 0 heads. `ontology/migrate` knows version 47 (`HIGHEST = 47`, `47: empty_step`): there is no row
+`ont schema plan` from version 46 is non-breaking: it names the two properties, the action, the function, the view
+and `/grants`, each at 0 heads. `ontology/migrate` knows version 47 (`HIGHEST = 47`, `47: empty_step`): there is no row
 to carry; `46 47` prints `{"carried": 0, "already": 0, "without_role": 0}` and `47 48` exits 2 (`unknown_pair`).
 `ontology/rehearsal.sh` installs `work@47`. The schema of version 46 is this file without the additions above; the
 rehearsal holds its bytes to the sha256 pinned above, section 22 installs it, and the schema of version 45 is read
@@ -3293,7 +3297,8 @@ amendment took back from a stop, a ready unit on `start failed` and one on a slo
 accepted head and an accepted `effect` whose head is not guarded answers `amended_after_stop`, `effect_unguarded`,
 `packet_missing` and `stopped`, then 60 minutes later also `question_due` and `ready_waiting` (not the slot);
 `record_approval_packet` refuses a stopped unit (`unit_not_accepted`) and, applied, turns `packet_missing` into
-`approve` with the digest; a wave of no key and the blocked wave answer no row. The last line of standard output of
+`approve` with the digest; `waves_of_intent` renders the wave of the intent; a wave of no key and the blocked wave
+answer no row. The last line of standard output of
 the rehearsal is `v47 ont-sql rehearsal: ok`.
 
 

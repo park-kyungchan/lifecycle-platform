@@ -5491,8 +5491,8 @@ pub fn decide(
 }
 /// The session that holds the lease of the wave of the unit `u` (R63): the wave's `lead_session` when its
 /// `lead_lease_until` is after the store's now. The wave is the one `wave_ref` names, else the waves of the
-/// unit's intent with the unit's number `wave`; a unit with neither reads nothing. None when no wave has a
-/// lease ahead: the caller keeps its check of the intent's Lead.
+/// unit's intent (view `waves_of_intent`) with the unit's number `wave`; a unit with neither reads nothing.
+/// None when no wave has a lease ahead: the caller keeps its check of the intent's Lead.
 pub fn wave_lease_holder(
     s: &mut impl System,
     store: Option<&str>,
@@ -5510,13 +5510,22 @@ pub fn wave_lease_holder(
     } else if let (Some(number), Some(intent)) =
         (u["wave"].as_u64(), u["intent"]["native_key"].as_str())
     {
-        let all = vec![
-            json!({"eq": ["intent", crate::host::id(objects::Intent::NAME, intent)]}),
-            json!({"eq": ["number", number]}),
-        ];
-        let found = store::search_seen(s, store, objects::Wave::NAME, all, &mut seen);
-        let found = at(found, "wave")?;
-        found.into_iter().map(|(_, w)| w).collect()
+        let args = json!({ "intent": intent });
+        let rows = at(store::view_rows(s, store, "waves_of_intent", args), "wave")?;
+        let mut waves = vec![];
+        for row in rows {
+            let key = row.get("Key").and_then(Value::as_str).unwrap_or_default();
+            let n = row.get("Number").and_then(Value::as_str);
+            if key.is_empty() || n.and_then(|n| n.parse::<u64>().ok()) != Some(number) {
+                continue;
+            }
+            let read = at(store::head_now_of::<objects::Wave>(s, store, key), "wave")?;
+            if let Some((_, w, now)) = read {
+                seen.now = seen.now.or(now);
+                waves.push(w);
+            }
+        }
+        waves
     } else {
         vec![]
     };
