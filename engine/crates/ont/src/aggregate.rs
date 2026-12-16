@@ -495,10 +495,11 @@ pub(crate) fn read_plan(
             break;
         }
         after = page.last().map(|a| a.id.clone());
-        for access in page {
-            if access.retracted {
-                continue;
-            }
+        // The page's accesses are admitted first, up to the first failure;
+        // the admitted payloads are then loaded by one batched call
+        // (`specs/ont/read-sql.md` R45), no more than the scan bound leaves
+        // room for, and each access is answered in order as before.
+        let (admitted, mut failed) = crate::around::admit_page(&page, |access| {
             let object = Object {
                 id: access.id.clone(),
                 scope: access.scope.clone(),
@@ -514,8 +515,8 @@ pub(crate) fn read_plan(
                 ctx.now,
             ) {
                 Ok(_) => {}
-                Err(ont_core::Error::Unavailable) => continue,
-                _ => return Err(internal!("authority_failure").into()),
+                Err(ont_core::Error::Unavailable) => return Ok(false),
+                _ => return Err(Failure::from(internal!("authority_failure"))),
             }
             // A readable object outside the derive scope refuses before loading.
             if let Err(e) = admission.query(
@@ -528,10 +529,29 @@ pub(crate) fn read_plan(
             ) {
                 return Err(Refusal::new(e.code()).into());
             }
+            Ok(true)
+        });
+        let wanted: Vec<usize> = (0..admitted.len())
+            .filter(|&i| admitted[i])
+            .take(SCAN_LIMIT.saturating_sub(scanned))
+            .collect();
+        let mut fetched = crate::around::prefetch(&page, &wanted, |w| tx.heads_after_access(w));
+        for (i, access) in page.into_iter().enumerate() {
+            let Some(&admit) = admitted.get(i) else {
+                if let Some(e) = failed.take() {
+                    return Err(e);
+                }
+                break;
+            };
+            // A retracted or unavailable access is skipped as before.
+            if !admit {
+                continue;
+            }
             if scanned == SCAN_LIMIT {
                 return Err(Refusal::new("result_too_large").into());
             }
-            let head = match tx.head_after_access(&access) {
+            let fetched = fetched.get_mut(i).and_then(Option::take);
+            let head = match fetched.unwrap_or_else(|| tx.head_after_access(&access)) {
                 Ok(Some(head)) => head,
                 Ok(None) => continue,
                 Err(e) if e.code == ont_core::Error::ObservationTooLarge.code() => {

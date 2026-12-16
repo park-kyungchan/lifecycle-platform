@@ -4,9 +4,9 @@
 use ont_core::{Change, Coverage, Knowledge, Lineage, Namespace, Observation, Scope};
 use ont_sql::rusqlite::{Connection, params};
 use ont_sql::{
-    ActionLogQuery, ActionRow, DomainRead, DomainWrite, Edit, FnCall, HeadAccess, Install,
-    InstallProvenance, LoggedAction, Refusal, RefusedActionsQuery, SqlCell, Store, StoreBackend,
-    fold,
+    ActionLogQuery, ActionRow, DomainRead, DomainWrite, Edit, FnCall, HEADS_BY_KEYS_MAX,
+    HeadAccess, HeadWithRow, Install, InstallProvenance, LoggedAction, Refusal,
+    RefusedActionsQuery, SqlCell, Store, StoreBackend, fold,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -1872,6 +1872,119 @@ fn domain_read_answers_in_a_snapshot_and_inside_a_write() {
             Ok(())
         })
         .unwrap();
+}
+
+/// The answer `heads_by_keys` must give for one pair: `head`, then
+/// `head_row` of a head found.
+fn one_by_one(read: &dyn DomainRead, object_type: &str, key: &str) -> HeadWithRow {
+    match read.head(object_type, key)? {
+        Some(head) => {
+            let row = read.head_row(&head)?;
+            Ok(Some((head, row)))
+        }
+        None => Ok(None),
+    }
+}
+
+/// The answers of `heads_by_keys`, asserted equal to `one_by_one` of each pair.
+fn check(read: &dyn DomainRead, keys: &[(&str, &str)]) -> Vec<HeadWithRow> {
+    let want: Vec<HeadWithRow> = keys.iter().map(|(t, k)| one_by_one(read, t, k)).collect();
+    assert_eq!(read.heads_by_keys(keys).unwrap(), want);
+    want
+}
+
+#[test]
+fn heads_by_keys_answers_as_head_and_head_row() {
+    // spec: specs/ont/store-sql.md#R43
+    let t = Temp::new();
+    let mut store = store_with(&t.0, &["alpha.schema.json"]);
+    for e in [
+        edit("shelf", "k1", label_obs("r1", Change::Initial, None, "a")),
+        edit(
+            "shelf",
+            "k1",
+            label_obs("r2", Change::Update, Some("r1"), "b"),
+        ),
+        edit("shelf", "k2", label_obs("r1", Change::Initial, None, "c")),
+        edit(
+            "shelf",
+            "k2",
+            obs("r2", Change::Retraction, Some("r1"), BTreeMap::new()),
+        ),
+        edit("shelf", "k3", label_obs("r1", Change::Initial, None, "d")),
+        edit("shelf", "k4", label_obs("r1", Change::Initial, None, "e")),
+    ] {
+        append(&mut store, &e).unwrap();
+    }
+    let keys = [
+        ("shelf", "k3"),
+        ("shelf", "absent"),
+        ("shelf", "k1"),
+        ("shelf", "k2"),
+        ("book", "k1"),
+        ("shelf", "k1"),
+        ("shelf", "k4"),
+    ];
+    let snapshot = store.snapshot("alpha").unwrap();
+    let want = check(&snapshot, &keys);
+    // The order of the keys; a retracted head with its row; an unknown
+    // object none; duplicates alike.
+    let revisions: Vec<Option<(String, bool)>> = want
+        .iter()
+        .map(|a| {
+            a.as_ref()
+                .unwrap()
+                .as_ref()
+                .map(|(h, r)| (r.revision.clone(), h.retracted))
+        })
+        .collect();
+    assert_eq!(
+        revisions,
+        vec![
+            Some(("r1".into(), false)),
+            None,
+            Some(("r2".into(), false)),
+            Some(("r2".into(), true)),
+            None,
+            Some(("r2".into(), false)),
+            Some(("r1".into(), false)),
+        ]
+    );
+    assert_eq!(snapshot.heads_by_keys(&[]).unwrap(), Vec::new());
+    // More than the bound is refused before any read.
+    let many = vec![("shelf", "k1"); HEADS_BY_KEYS_MAX + 1];
+    assert_eq!(
+        snapshot.heads_by_keys(&many).unwrap_err().code,
+        "limit_too_large"
+    );
+    let full = vec![("shelf", "k1"); HEADS_BY_KEYS_MAX];
+    assert_eq!(
+        snapshot.heads_by_keys(&full).unwrap().len(),
+        HEADS_BY_KEYS_MAX
+    );
+    drop(snapshot);
+    // Inside a write, its own appends read.
+    store
+        .write("alpha", |w| {
+            w.append(&edit(
+                "shelf",
+                "k3",
+                label_obs("r2", Change::Update, Some("r1"), "f"),
+            ))?;
+            let got = check(w, &keys);
+            assert_eq!(got[0].as_ref().unwrap().as_ref().unwrap().1.revision, "r2");
+            Ok(())
+        })
+        .unwrap();
+    // A pair whose head does not decode is refused in its own slot only.
+    let raw = Connection::open(t.0.join("alpha.sqlite")).unwrap();
+    raw.execute("UPDATE heads SET scope='{}' WHERE key='k4'", [])
+        .unwrap();
+    drop(raw);
+    let snapshot = store.snapshot("alpha").unwrap();
+    let got = check(&snapshot, &keys);
+    assert_eq!(got[6].as_ref().unwrap_err().code, "store_failure");
+    assert!(got[2].as_ref().unwrap().is_some());
 }
 
 #[test]
