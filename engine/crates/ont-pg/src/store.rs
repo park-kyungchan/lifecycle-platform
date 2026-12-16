@@ -15,10 +15,10 @@ use ont_core::schema::{
 };
 use ont_core::{Change, Id, Knowledge, Observation, Scope};
 use ont_sql::{
-    ActionLogQuery, ActionRow, AppliedAction, DomainRead, DomainWrite, Edit, FnCall, Head,
-    HeadAccess, HistoryRow, Install, InstallProvenance, LoggedAction, MAX_LOGGED_ANSWER_BYTES,
-    MAX_SELECT_ROWS, ObjectViewRow, Plan, Planned, Refusal, RefusedAction, RefusedActionsQuery,
-    SelectRefusal, SelectRows, SqlCell, StoreBackend, fold,
+    ActionLogQuery, ActionRow, AppliedAction, DomainRead, DomainWrite, Edit, FnCall,
+    HEADS_BY_KEYS_MAX, Head, HeadAccess, HeadWithRow, HistoryRow, Install, InstallProvenance,
+    LoggedAction, MAX_LOGGED_ANSWER_BYTES, MAX_SELECT_ROWS, ObjectViewRow, Plan, Planned, Refusal,
+    RefusedAction, RefusedActionsQuery, SelectRefusal, SelectRows, SqlCell, StoreBackend, fold,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -631,6 +631,65 @@ struct Reader<'a> {
 /// The columns of a history row, with its install's sha256; `{s}` is the schema.
 const ROW_SQL: &str = "SELECT h.sequence,h.type,h.key,h.revision,h.source_revision,h.observed_at,h.fresh_until,h.change,h.supersedes,h.coverage,h.fields::text,h.lineage,h.ingested_at,h.schema_version,s.sha256 FROM {s}.history h JOIN {s}.schema_installs s ON s.version=h.schema_version";
 
+/// The history row in the 15 columns of `ROW_SQL` from `base` on.
+fn history_row(r: &PgRow, base: usize) -> Result<HistoryRow, Refusal> {
+    Ok(HistoryRow {
+        sequence: int(r, base)?,
+        object_type: txt(r, base + 1)?,
+        key: txt(r, base + 2)?,
+        revision: txt(r, base + 3)?,
+        source_revision: txt(r, base + 4)?,
+        observed_at: to_u64(int(r, base + 5)?)?,
+        fresh_until: to_u64(int(r, base + 6)?)?,
+        change: decode_word!(txt(r, base + 7)?)?,
+        supersedes: opt(r, base + 8),
+        coverage: decode_word!(txt(r, base + 9)?)?,
+        changes: decode!(&txt(r, base + 10)?)?,
+        lineage: decode!(&txt(r, base + 11)?)?,
+        ingested_at: to_u64(int(r, base + 12)?)?,
+        schema: SchemaPin {
+            domain: DOMAIN.to_string(),
+            version: to_u64(int(r, base + 13)?)?,
+            sha256: txt(r, base + 14)?,
+        },
+    })
+}
+
+/// The head in the columns `fields::text`, `revision`, `sequence`, `scope`
+/// and `retracted` from `base` on, decoded as SQLite's.
+fn head_of(r: &PgRow, base: usize, object_type: &str, key: &str) -> Result<Head, Refusal> {
+    let retracted = boolean(r, base + 4)?;
+    let fields: BTreeMap<String, Knowledge> = decode!(&txt(r, base)?)?;
+    if fields.keys().any(String::is_empty) || (retracted && !fields.is_empty()) {
+        return Err(failure());
+    }
+    Ok(Head {
+        object_type: object_type.to_string(),
+        key: key.to_string(),
+        fields,
+        revision: txt(r, base + 1)?,
+        sequence: int(r, base + 2)?,
+        scope: decode_scope(&txt(r, base + 3)?, DOMAIN)?,
+        retracted,
+    })
+}
+
+/// Whether `row` is the history row of `head`: of its object and revision.
+fn row_of(head: &Head, row: &HistoryRow) -> bool {
+    row.object_type == head.object_type && row.key == head.key && row.revision == head.revision
+}
+
+/// One row of `heads_by_keys` (the ordinality, the head, the history row)
+/// decoded as `head` then `head_row` would answer.
+fn head_with_row(r: &PgRow, object_type: &str, key: &str) -> HeadWithRow {
+    let head = head_of(r, 1, object_type, key)?;
+    let row = history_row(r, 6)?;
+    if !row_of(&head, &row) {
+        return Err(failure());
+    }
+    Ok(Some((head, row)))
+}
+
 impl Reader<'_> {
     fn q(&self, sql: &str, params: &[PgParam]) -> Result<PgRows, Refusal> {
         let mut c = self.conn.try_borrow_mut().map_err(|_| failure())?;
@@ -642,26 +701,7 @@ impl Reader<'_> {
         let rows = self.q(&sql, params)?;
         let mut out = Vec::with_capacity(rows.rows.len());
         for r in &rows.rows {
-            out.push(HistoryRow {
-                sequence: int(r, 0)?,
-                object_type: txt(r, 1)?,
-                key: txt(r, 2)?,
-                revision: txt(r, 3)?,
-                source_revision: txt(r, 4)?,
-                observed_at: to_u64(int(r, 5)?)?,
-                fresh_until: to_u64(int(r, 6)?)?,
-                change: decode_word!(txt(r, 7)?)?,
-                supersedes: opt(r, 8),
-                coverage: decode_word!(txt(r, 9)?)?,
-                changes: decode!(&txt(r, 10)?)?,
-                lineage: decode!(&txt(r, 11)?)?,
-                ingested_at: to_u64(int(r, 12)?)?,
-                schema: SchemaPin {
-                    domain: DOMAIN.to_string(),
-                    version: to_u64(int(r, 13)?)?,
-                    sha256: txt(r, 14)?,
-                },
-            });
+            out.push(history_row(r, 0)?);
         }
         Ok(out)
     }
@@ -677,20 +717,57 @@ impl Reader<'_> {
         let Some(r) = rows.rows.first() else {
             return Ok(None);
         };
-        let retracted = boolean(r, 4)?;
-        let fields: BTreeMap<String, Knowledge> = decode!(&txt(r, 0)?)?;
-        if fields.keys().any(String::is_empty) || (retracted && !fields.is_empty()) {
-            return Err(failure());
+        head_of(r, 0, object_type, key).map(Some)
+    }
+
+    /// The heads of `keys` with their history rows in one extended query
+    /// (`specs/ont/store-pg.md` R31): the pairs as two `text[]` parameters,
+    /// unnested with their ordinality and joined to `heads`, `history` and
+    /// `schema_installs`; each row decoded as `head` then `head_row`.
+    fn heads_by_keys(&self, keys: &[(&str, &str)]) -> Result<Vec<HeadWithRow>, Refusal> {
+        if keys.len() > HEADS_BY_KEYS_MAX {
+            return Err(refusal("limit_too_large"));
         }
-        Ok(Some(Head {
-            object_type: object_type.to_string(),
-            key: key.to_string(),
-            fields,
-            revision: txt(r, 1)?,
-            sequence: int(r, 2)?,
-            scope: decode_scope(&txt(r, 3)?, DOMAIN)?,
-            retracted,
-        }))
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let types: Vec<&str> = keys.iter().map(|(t, _)| *t).collect();
+        let names: Vec<&str> = keys.iter().map(|(_, k)| *k).collect();
+        let s = self.s;
+        let rows = self.q(
+            &format!(
+                "SELECT k.i,hd.fields::text,hd.revision,hd.sequence,hd.scope,hd.retracted,\
+                 h.sequence,h.type,h.key,h.revision,h.source_revision,h.observed_at,h.fresh_until,\
+                 h.change,h.supersedes,h.coverage,h.fields::text,h.lineage,h.ingested_at,\
+                 h.schema_version,si.sha256 \
+                 FROM unnest($1::text[],$2::text[]) WITH ORDINALITY AS k(t,ky,i) \
+                 JOIN {s}.heads hd ON hd.type=k.t AND hd.key=k.ky \
+                 LEFT JOIN {s}.history h ON h.sequence=hd.sequence \
+                 LEFT JOIN {s}.schema_installs si ON si.version=h.schema_version"
+            ),
+            &[PgParam::text_array(&types), PgParam::text_array(&names)],
+        )?;
+        let mut slots: Vec<Option<HeadWithRow>> = (0..keys.len()).map(|_| None).collect();
+        for r in &rows.rows {
+            let at = int(r, 0)
+                .ok()
+                .and_then(|i| usize::try_from(i).ok())
+                .and_then(|i| i.checked_sub(1));
+            let Some((slot, (object_type, key))) =
+                at.and_then(|i| Some((slots.get_mut(i)?, keys.get(i)?)))
+            else {
+                return Err(failure());
+            };
+            // A second row for one pair cannot be (`heads` and `history` keys).
+            *slot = Some(match slot {
+                Some(_) => Err(failure()),
+                None => head_with_row(r, object_type, key),
+            });
+        }
+        Ok(slots
+            .into_iter()
+            .map(|slot| slot.unwrap_or(Ok(None)))
+            .collect())
     }
 
     fn history(&self, object_type: &str, key: &str) -> Result<Vec<HistoryRow>, Refusal> {
@@ -710,14 +787,7 @@ impl Reader<'_> {
             &[PgParam::int8(head.sequence)],
         )?;
         match rows.pop() {
-            Some(row)
-                if rows.is_empty()
-                    && row.object_type == head.object_type
-                    && row.key == head.key
-                    && row.revision == head.revision =>
-            {
-                Ok(row)
-            }
+            Some(row) if rows.is_empty() && row_of(head, &row) => Ok(row),
             _ => Err(failure()),
         }
     }
@@ -1213,6 +1283,9 @@ macro_rules! domain_read_methods {
         }
         fn head_row(&self, head: &Head) -> Result<HistoryRow, Refusal> {
             self.rd().head_row(head)
+        }
+        fn heads_by_keys(&self, keys: &[(&str, &str)]) -> Result<Vec<HeadWithRow>, Refusal> {
+            self.rd().heads_by_keys(keys)
         }
         fn head_access(&self, object_type: &str, key: &str) -> Result<Option<HeadAccess>, Refusal> {
             self.rd().head_access(object_type, key)
