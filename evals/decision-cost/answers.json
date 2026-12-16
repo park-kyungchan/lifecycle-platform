@@ -56,11 +56,6 @@
    "area": "sessions_requests"
   },
   {
-   "pattern": "ont fn sql_release_plans",
-   "call": "ont fn sql_release_plans",
-   "area": "releases_installs"
-  },
-  {
    "pattern": "ont fn sql_merge_clearance",
    "call": "ont fn sql_merge_clearance",
    "area": "releases_installs"
@@ -330,7 +325,6 @@
    "patterns": [
     "ap deliver plan",
     "ap deliver check",
-    "ont fn sql_release_plans",
     "ont render installs",
     "ont search install",
     "ont get install"

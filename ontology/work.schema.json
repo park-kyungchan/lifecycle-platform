@@ -1,7 +1,7 @@
 {
  "format": "ontology-schema/v1",
  "domain": "work",
- "version": 45,
+ "version": 46,
  "namespace": {
   "instance": "vps://palantirkc",
   "account": "root"
@@ -276,51 +276,6 @@
     "low",
     "medium",
     "high"
-   ]
-  },
-  "session_event_kind": {
-   "base": "string",
-   "enum": [
-    "step_run",
-    "signal_wait",
-    "signal_recv",
-    "checkpoint",
-    "error"
-   ]
-  },
-  "disposition_verdict": {
-   "base": "string",
-   "enum": [
-    "allow",
-    "defer",
-    "block",
-    "escalate",
-    "dismiss"
-   ]
-  },
-  "spoke_mode": {
-   "base": "string",
-   "enum": [
-    "connected",
-    "intermittent",
-    "detached"
-   ]
-  },
-  "release_action": {
-   "base": "string",
-   "enum": [
-    "install",
-    "upgrade",
-    "rollback",
-    "no_op"
-   ]
-  },
-  "release_plan_status": {
-   "base": "string",
-   "enum": [
-    "planned",
-    "blocked",
-    "deferred"
    ]
   },
   "credit_pool_kind": {
@@ -2329,67 +2284,6 @@
     }
    }
   },
-  "session_event": {
-   "description": "One append-only durable execution ledger entry for an agent_session (step_run, signal_wait, signal_recv, checkpoint, error).",
-   "owner": "ontology",
-   "primary_key": {
-    "from": "$action_id"
-   },
-   "title": "step_name",
-   "properties": {
-    "session": {
-     "type": {
-      "ref": "agent_session"
-     },
-     "required": true,
-     "description": "Session owning this ledger event."
-    },
-    "seq": {
-     "type": "integer",
-     "required": true,
-     "description": "Monotonic ledger sequence number."
-    },
-    "kind": {
-     "type": {
-      "value_type": "session_event_kind"
-     },
-     "required": true,
-     "description": "Durable event kind."
-    },
-    "idempotency_key": {
-     "type": "string",
-     "required": true,
-     "max_bytes": 200,
-     "description": "Key guaranteeing exactly-once replay deduplication."
-    },
-    "step_name": {
-     "type": "string",
-     "required": true,
-     "max_bytes": 128,
-     "description": "Logical step or signal name."
-    },
-    "outcome": {
-     "type": "string",
-     "required": true,
-     "max_bytes": 128,
-     "description": "Short outcome code."
-    },
-    "payload_digest": {
-     "type": {
-      "value_type": "sha256_hex"
-     },
-     "required": true,
-     "description": "SHA-256 digest of canonical event payload JSON."
-    },
-    "at": {
-     "type": {
-      "value_type": "utc_time"
-     },
-     "required": true,
-     "description": "UTC timestamp when recorded."
-    }
-   }
-  },
   "automation_rule": {
    "description": "Declarative Palantir Automate rule mapping an inbox event_kind and condition to an effect_action, optional fallback_action and cooldown.",
    "owner": "ontology",
@@ -2438,49 +2332,6 @@
      },
      "required": false,
      "description": "UTC timestamp when the rule last fired."
-    }
-   }
-  },
-  "disposition": {
-   "description": "Recorded triage or gate disposition on a subject (intent, unit, finding, host or agent_session).",
-   "owner": "ontology",
-   "primary_key": {
-    "from": "$action_id"
-   },
-   "title": "verdict",
-   "properties": {
-    "subject": {
-     "type": {
-      "ref": "subject"
-     },
-     "required": true,
-     "description": "Subject the disposition applies to."
-    },
-    "verdict": {
-     "type": {
-      "value_type": "disposition_verdict"
-     },
-     "required": true,
-     "description": "Disposition decision."
-    },
-    "reason": {
-     "type": "string",
-     "required": true,
-     "max_bytes": 600,
-     "description": "Concise rationale for the disposition."
-    },
-    "by": {
-     "type": "string",
-     "required": true,
-     "max_bytes": 120,
-     "description": "Actor or service recording the disposition."
-    },
-    "at": {
-     "type": {
-      "value_type": "utc_time"
-     },
-     "required": true,
-     "description": "UTC timestamp when recorded."
     }
    }
   },
@@ -2599,88 +2450,6 @@
      "required": false,
      "max_bytes": 10,
      "description": "run for a whole workflow run, job for one of its jobs: sums take one kind (version 34)."
-    }
-   }
-  },
-  "release_plan": {
-   "description": "Apollo-grade release plan evaluation record with spoke mode, blocking constraints and recall outcome.",
-   "owner": "ontology",
-   "primary_key": {
-    "from": "$action_id"
-   },
-   "title": "product",
-   "properties": {
-    "product": {
-     "type": "string",
-     "required": true,
-     "max_bytes": 128,
-     "description": "Target product name (e.g. lifecycle-platform, academy-platform, lifecycle-corpus)."
-    },
-    "channel": {
-     "type": "string",
-     "required": true,
-     "max_bytes": 64,
-     "description": "Apollo release channel (release, canary, dev)."
-    },
-    "spoke": {
-     "type": "string",
-     "required": true,
-     "max_bytes": 128,
-     "description": "Target deployment spoke (e.g. vps, pc)."
-    },
-    "spoke_mode": {
-     "type": {
-      "value_type": "spoke_mode"
-     },
-     "required": true,
-     "description": "Connectivity posture of the target spoke."
-    },
-    "from_commit": {
-     "type": {
-      "value_type": "commit_or_digest"
-     },
-     "required": false,
-     "description": "Previously installed commit, if any."
-    },
-    "to_commit": {
-     "type": {
-      "value_type": "commit_or_digest"
-     },
-     "required": true,
-     "description": "Target commit to install, upgrade or roll back to."
-    },
-    "action": {
-     "type": {
-      "value_type": "release_action"
-     },
-     "required": true,
-     "description": "Computed plan action."
-    },
-    "status": {
-     "type": {
-      "value_type": "release_plan_status"
-     },
-     "required": true,
-     "description": "Plan resolution status (planned, blocked, deferred)."
-    },
-    "blocking_constraints": {
-     "type": {
-      "array": "string"
-     },
-     "required": false,
-     "description": "Constraint codes blocking execution, when blocked."
-    },
-    "recalled": {
-     "type": "boolean",
-     "required": true,
-     "description": "True when post-install health gate triggered AutoRecall."
-    },
-    "at": {
-     "type": {
-      "value_type": "utc_time"
-     },
-     "required": true,
-     "description": "UTC timestamp when evaluated."
     }
    }
   },
@@ -3938,26 +3707,6 @@
    "names": {
     "forward": "agent_session_intent",
     "reverse": "intent_agent_sessions"
-   }
-  },
-  "session_event_session": {
-   "from": "session_event",
-   "via": "session",
-   "to": "agent_session",
-   "cardinality": "many_to_one",
-   "names": {
-    "forward": "session_event_session",
-    "reverse": "agent_session_events"
-   }
-  },
-  "disposition_subject": {
-   "from": "disposition",
-   "via": "subject",
-   "to": "subject",
-   "cardinality": "many_to_one",
-   "names": {
-    "forward": "disposition_subject",
-    "reverse": "subject_dispositions"
    }
   },
   "check_run_unit": {
@@ -12526,80 +12275,6 @@
     }
    ]
   },
-  "record_session_event": {
-   "description": "Append one durable ledger event for an existing agent_session.",
-   "parameters": {
-    "session": {
-     "type": {
-      "ref": "agent_session"
-     },
-     "required": true
-    },
-    "seq": {
-     "type": "integer",
-     "required": true
-    },
-    "kind": {
-     "type": {
-      "value_type": "session_event_kind"
-     },
-     "required": true
-    },
-    "idempotency_key": {
-     "type": {
-      "value_type": "nonempty_text"
-     },
-     "required": true,
-     "max_bytes": 200
-    },
-    "step_name": {
-     "type": {
-      "value_type": "nonempty_text"
-     },
-     "required": true,
-     "max_bytes": 128
-    },
-    "outcome": {
-     "type": {
-      "value_type": "nonempty_text"
-     },
-     "required": true,
-     "max_bytes": 128
-    },
-    "payload_digest": {
-     "type": {
-      "value_type": "sha256_hex"
-     },
-     "required": true
-    }
-   },
-   "submission_criteria": [
-    {
-     "code": "session_not_found",
-     "message": "Choose an existing agent_session.",
-     "all": [
-      {
-       "exists": "$session"
-      }
-     ]
-    }
-   ],
-   "rules": [
-    {
-     "create_object": "session_event",
-     "set": {
-      "session": "$session",
-      "seq": "$seq",
-      "kind": "$kind",
-      "idempotency_key": "$idempotency_key",
-      "step_name": "$step_name",
-      "outcome": "$outcome",
-      "payload_digest": "$payload_digest",
-      "at": "$now"
-     }
-    }
-   ]
-  },
   "upsert_automation_rule": {
    "description": "Create or update a declarative Palantir Automate rule.",
    "parameters": {
@@ -12662,60 +12337,6 @@
       "enabled": "$enabled",
       "cooldown_seconds": "$cooldown_seconds",
       "last_fired_at": "$last_fired_at"
-     }
-    }
-   ]
-  },
-  "record_disposition": {
-   "description": "Record a triage or gate disposition against a subject.",
-   "parameters": {
-    "subject": {
-     "type": {
-      "ref": "subject"
-     },
-     "required": true
-    },
-    "verdict": {
-     "type": {
-      "value_type": "disposition_verdict"
-     },
-     "required": true
-    },
-    "reason": {
-     "type": {
-      "value_type": "nonempty_text"
-     },
-     "required": true,
-     "max_bytes": 600
-    },
-    "by": {
-     "type": {
-      "value_type": "nonempty_text"
-     },
-     "required": true,
-     "max_bytes": 120
-    }
-   },
-   "submission_criteria": [
-    {
-     "code": "subject_not_found",
-     "message": "Choose an existing subject.",
-     "all": [
-      {
-       "exists": "$subject"
-      }
-     ]
-    }
-   ],
-   "rules": [
-    {
-     "create_object": "disposition",
-     "set": {
-      "subject": "$subject",
-      "verdict": "$verdict",
-      "reason": "$reason",
-      "by": "$by",
-      "at": "$now"
      }
     }
    ]
@@ -12860,91 +12481,6 @@
       "queued_seconds": "$queued_seconds",
       "pull_request": "$pull_request",
       "run_kind": "$run_kind"
-     }
-    }
-   ]
-  },
-  "record_release_plan": {
-   "description": "Record one Apollo CD release plan evaluation and optional recall outcome.",
-   "parameters": {
-    "product": {
-     "type": {
-      "value_type": "nonempty_text"
-     },
-     "required": true,
-     "max_bytes": 128
-    },
-    "channel": {
-     "type": {
-      "value_type": "nonempty_text"
-     },
-     "required": true,
-     "max_bytes": 64
-    },
-    "spoke": {
-     "type": {
-      "value_type": "nonempty_text"
-     },
-     "required": true,
-     "max_bytes": 128
-    },
-    "spoke_mode": {
-     "type": {
-      "value_type": "spoke_mode"
-     },
-     "required": true
-    },
-    "from_commit": {
-     "type": {
-      "value_type": "commit_or_digest"
-     },
-     "required": false
-    },
-    "to_commit": {
-     "type": {
-      "value_type": "commit_or_digest"
-     },
-     "required": true
-    },
-    "action": {
-     "type": {
-      "value_type": "release_action"
-     },
-     "required": true
-    },
-    "status": {
-     "type": {
-      "value_type": "release_plan_status"
-     },
-     "required": true
-    },
-    "blocking_constraints": {
-     "type": {
-      "array": "string"
-     },
-     "required": false
-    },
-    "recalled": {
-     "type": "boolean",
-     "required": true
-    }
-   },
-   "submission_criteria": [],
-   "rules": [
-    {
-     "create_object": "release_plan",
-     "set": {
-      "product": "$product",
-      "channel": "$channel",
-      "spoke": "$spoke",
-      "spoke_mode": "$spoke_mode",
-      "from_commit": "$from_commit",
-      "to_commit": "$to_commit",
-      "action": "$action",
-      "status": "$status",
-      "blocking_constraints": "$blocking_constraints",
-      "recalled": "$recalled",
-      "at": "$now"
      }
     }
    ]
@@ -16558,40 +16094,6 @@
    "sql": "SELECT s._key AS id, s.state AS state, s.risk_tier AS risk_tier, s.runtime AS runtime, s.model AS model, s.effort AS effort, s.account AS account, coalesce(s.signal_kind, '') AS signal_kind, coalesce(s.ledger_seq, 0) AS ledger_seq FROM object_agent_session AS s WHERE s.state NOT IN ('completed', 'failed') AND (:risk_tier IS NULL OR s.risk_tier = :risk_tier) ORDER BY s.updated_at DESC, s._key ASC",
    "answer_bytes": 65536
   },
-  "sql_release_plans": {
-   "kind": "sql",
-   "description": "List recent object_release_plan rows ordered by at descending.",
-   "parameters": {
-    "product": {
-     "type": "string",
-     "required": false,
-     "description": "Optional product name filter."
-    },
-    "limit": {
-     "type": "integer",
-     "required": false,
-     "description": "Maximum rows to return (default 50)."
-    }
-   },
-   "returns": {
-    "array": {
-     "struct": {
-      "key": "string",
-      "product": "string",
-      "channel": "string",
-      "spoke": "string",
-      "spoke_mode": "string",
-      "action": "string",
-      "status": "string",
-      "to_commit": "string",
-      "recalled": "boolean",
-      "at": "string"
-     }
-    }
-   },
-   "sql": "SELECT p._key AS key, p.product AS product, p.channel AS channel, p.spoke AS spoke, p.spoke_mode AS spoke_mode, p.action AS action, p.status AS status, p.to_commit AS to_commit, iif(p.recalled = 1, 1, 0) AS recalled, p.at AS at FROM object_release_plan AS p WHERE (:product IS NULL OR p.product = :product) ORDER BY p.at DESC, p._key DESC LIMIT coalesce(:limit, 50)",
-   "answer_bytes": 65536
-  },
   "sql_merge_clearance": {
    "kind": "sql",
    "description": "Deterministic merge clearance decision for a unit across object_unit, active object_hold, and object_review.",
@@ -17034,7 +16536,6 @@
     "credit_pool",
     "criterion",
     "decision",
-    "disposition",
     "eval_run",
     "finding",
     "hold",
@@ -17046,12 +16547,10 @@
     "owner_word",
     "principle",
     "question",
-    "release_plan",
     "repository",
     "request",
     "review",
     "run",
-    "session_event",
     "trunk",
     "unit",
     "wave"
@@ -17063,7 +16562,6 @@
     "check_run",
     "criterion",
     "decision",
-    "disposition",
     "eval_run",
     "finding",
     "hold",
@@ -17075,12 +16573,10 @@
     "owner_word",
     "principle",
     "question",
-    "release_plan",
     "repository",
     "request",
     "review",
     "run",
-    "session_event",
     "trunk",
     "unit",
     "wave"
@@ -17101,7 +16597,6 @@
     "sql_open_questions",
     "sql_open_sessions",
     "sql_owner_words",
-    "sql_release_plans",
     "sql_relevels",
     "sql_route_model",
     "sql_stop_disposition",
@@ -17126,7 +16621,6 @@
     "credit_pool",
     "criterion",
     "decision",
-    "disposition",
     "eval_run",
     "finding",
     "hold",
@@ -17138,12 +16632,10 @@
     "owner_word",
     "principle",
     "question",
-    "release_plan",
     "repository",
     "request",
     "review",
     "run",
-    "session_event",
     "trunk",
     "unit",
     "wave"
@@ -17206,15 +16698,12 @@
     "ready_unit",
     "record_check_run",
     "record_decision",
-    "record_disposition",
     "record_eval_run",
     "record_head",
     "record_host_readings",
     "record_principle",
-    "record_release_plan",
     "record_request",
     "record_session",
-    "record_session_event",
     "record_use",
     "refuse_merge",
     "reopen_finding",
@@ -17265,7 +16754,6 @@
     "sql_open_questions",
     "sql_open_sessions",
     "sql_owner_words",
-    "sql_release_plans",
     "sql_relevels",
     "sql_route_model",
     "sql_stop_disposition",
@@ -17290,7 +16778,6 @@
     "credit_pool",
     "criterion",
     "decision",
-    "disposition",
     "eval_run",
     "finding",
     "hold",
@@ -17302,12 +16789,10 @@
     "owner_word",
     "principle",
     "question",
-    "release_plan",
     "repository",
     "request",
     "review",
     "run",
-    "session_event",
     "trunk",
     "unit",
     "wave"
@@ -17326,7 +16811,6 @@
     "record_check_run",
     "record_head",
     "record_host_readings",
-    "record_session_event",
     "reopen_unit",
     "request_merge",
     "resume_unit",
@@ -17370,7 +16854,6 @@
     "credit_pool",
     "criterion",
     "decision",
-    "disposition",
     "eval_run",
     "finding",
     "hold",
@@ -17382,12 +16865,10 @@
     "owner_word",
     "principle",
     "question",
-    "release_plan",
     "repository",
     "request",
     "review",
     "run",
-    "session_event",
     "trunk",
     "unit",
     "wave"
@@ -17398,7 +16879,6 @@
     "carry_install_role",
     "close_install",
     "mark_merge_installed",
-    "record_release_plan",
     "start_install"
    ],
    "functions": [
@@ -17406,7 +16886,6 @@
     "share",
     "sql_check_host",
     "sql_merge_clearance",
-    "sql_release_plans",
     "sql_route_model",
     "sql_stop_disposition",
     "sql_units_owing_use",
@@ -17425,7 +16904,6 @@
     "credit_pool",
     "criterion",
     "decision",
-    "disposition",
     "eval_run",
     "finding",
     "hold",
@@ -17437,12 +16915,10 @@
     "owner_word",
     "principle",
     "question",
-    "release_plan",
     "repository",
     "request",
     "review",
     "run",
-    "session_event",
     "trunk",
     "unit",
     "wave"
@@ -17451,7 +16927,6 @@
    "actions": [
     "close_finding",
     "open_finding",
-    "record_disposition",
     "reopen_finding",
     "see_finding_again",
     "upsert_credit_pool"
@@ -17483,7 +16958,6 @@
     "credit_pool",
     "criterion",
     "decision",
-    "disposition",
     "eval_run",
     "finding",
     "hold",
@@ -17495,12 +16969,10 @@
     "owner_word",
     "principle",
     "question",
-    "release_plan",
     "repository",
     "request",
     "review",
     "run",
-    "session_event",
     "trunk",
     "unit",
     "wave"
@@ -17548,7 +17020,6 @@
     "credit_pool",
     "criterion",
     "decision",
-    "disposition",
     "eval_run",
     "finding",
     "hold",
@@ -17560,12 +17031,10 @@
     "owner_word",
     "principle",
     "question",
-    "release_plan",
     "repository",
     "request",
     "review",
     "run",
-    "session_event",
     "trunk",
     "unit",
     "wave"
