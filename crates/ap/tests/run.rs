@@ -11253,6 +11253,12 @@ case $(cat "$here/mode" 2>/dev/null) in
   # The fake clock moves 120 s, so the launch on the PC ends `timeout` at `ap run`'s next poll.
   hang) init; echo 120 > @T@/clock; sleep 600 ;;
   nores) exit 1 ;;
+  # Two messages of 600000 cache reads each, then a session that waits (the token ceiling, R86).
+  tokens) init
+    for m in m1 m2; do
+      printf '{"type":"assistant","message":{"id":"%s","role":"assistant","content":[{"type":"text","text":"working"}],"usage":{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":600000,"cache_creation_input_tokens":0}},"session_id":"%s"}\n' "$m" "$sid"
+    done
+    sleep 600 ;;
   firstline) init; if [ "$resumed" = 1 ]; then result 'Verdict: accept\nhead'; else result 'no verdict here'; fi ;;
   build) init
     ap check "$PWD" -- sh -c 'echo "$AP_CHECK_HOST $CARGO_INCREMENTAL" > "$PWD/built"; exit 7'; echo $? > "$here/build.rc"
@@ -17418,4 +17424,173 @@ fn pc_r84_a_cwd_that_moved_during_the_launch_refuses_the_patch_and_runs_here() {
         Some((head, index, "?? moved.txt".to_owned())),
     );
     assert_eq!(std::fs::read(f.p("cwd/a.txt")).unwrap(), b"one\n");
+}
+
+// ---- The token ceiling of a stage (specs/ap/run.md R86) ---------------------------------------
+
+/// A fake `claude` whose stream carries usage: one message of 600030 tokens (500000 of them cache
+/// reads), the same message again (counted once), a second one of 500000 cache reads, and then, when
+/// the file `hang` exists, a session that waits; else its result.
+const FAKE_TOKENS: &str = r#"#!/usr/bin/env bash
+here=$(cd "$(dirname "$0")" && pwd)
+printf '%s|%s\n' "$CLAUDE_CONFIG_DIR" "$*" >> "$here/calls.log"
+cat > /dev/null
+n=$(( $(cat "$here/count" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$here/count"
+sid=; prev=; for a in "$@"; do case "$prev" in --session-id|--resume) sid=$a ;; esac; prev=$a; done
+printf '{"type":"system","subtype":"init","session_id":"%s","mcp_servers":[]}\n' "$sid"
+msg() { printf '{"type":"assistant","message":{"id":"%s","role":"assistant","content":[{"type":"text","text":"working"}],"usage":{"input_tokens":%s,"output_tokens":%s,"cache_read_input_tokens":%s,"cache_creation_input_tokens":%s}},"session_id":"%s"}\n' "$1" "$2" "$3" "$4" "$5" "$sid"; }
+msg m1 10 20 500000 100000
+msg m1 10 20 500000 100000
+msg m2 0 0 500000 0
+if [ -f "$here/hang" ]; then /bin/bash -c 'sleep 600; :' & wait $!; fi
+printf '{"type":"result","subtype":"success","is_error":false,"num_turns":2,"result":"Done.","session_id":"%s","usage":{"input_tokens":10,"output_tokens":20,"cache_read_input_tokens":1000000,"cache_creation_input_tokens":100000},"permission_denials":[]}\n' "$sid"
+"#;
+
+impl Fake {
+    /// Replaces the fake `claude` with `text`, closed before any launch executes it.
+    fn claude_is(&self, text: &str) {
+        let fake = self.t.join("bin/claude");
+        std::fs::write(&fake, text).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        forks::settled();
+    }
+}
+
+// spec: specs/ap/run.md#R86
+// spec: specs/ap/policy.md#R29
+#[test]
+fn stage_tokens_ceiling_ends_the_launch_counting_cache_reads() {
+    let mut f = Fake::new();
+    f.claude_is(FAKE_TOKENS);
+    std::fs::write(f.t.join("bin/hang"), "").unwrap();
+    // The input and the output alone are 30 tokens; the cache reads and creation bring the sum of
+    // the two messages (the repeated one counted once) to 1100030, past the ceiling of 1000000.
+    let mut policy = f.open_policy();
+    policy["stage_tokens"] = json!({"implementer": 1_000_000});
+    f.policy_is(&policy);
+    let mut r = f.request("cap.md");
+    r["role"] = json!("implementer");
+    let (v, status) = f.run(&r).unwrap();
+    assert_eq!(
+        (status, v["state"].as_str(), v["unmet"].as_str()),
+        (3, Some("failed"), Some("token_ceiling")),
+        "{v}"
+    );
+    assert_eq!(
+        v["token_ceiling"],
+        json!({"limit": 1_000_000, "spent": 1_100_030}),
+        "{v}"
+    );
+    // The launch was ended, not left running, and nothing launched after it: no continuation, no
+    // move to the other account.
+    assert!(f.alive.is_empty(), "{:?}", f.alive);
+    assert_eq!(f.launches.len(), 1);
+    assert_eq!(f.accounts(), ["a1"]);
+    let kept: Value =
+        serde_json::from_str(&std::fs::read_to_string(f.p("cap.md.run.json")).unwrap()).unwrap();
+    assert_eq!(kept["token_ceiling"], v["token_ceiling"]);
+    // The sum without the cache reads would have been under the ceiling: a ceiling just above the
+    // whole sum lets the stage run on to its result.
+    std::fs::remove_file(f.t.join("bin/hang")).unwrap();
+    policy["stage_tokens"] = json!({"implementer": 1_100_030});
+    f.policy_is(&policy);
+    let mut r = f.request("under.md");
+    r["role"] = json!("implementer");
+    let (v, status) = f.run(&r).unwrap();
+    assert_eq!((status, v["state"].as_str()), (0, Some("ok")), "{v}");
+    assert!(
+        v.get("token_ceiling").is_none() && v["unmet"].is_null(),
+        "{v}"
+    );
+}
+
+// spec: specs/ap/run.md#R86
+#[test]
+fn a_role_without_a_ceiling_runs_on() {
+    let mut f = Fake::new();
+    f.claude_is(FAKE_TOKENS);
+    // No member, an empty member, and a member that names another role: each runs to its result.
+    let mut policy = f.open_policy();
+    for (n, members) in [
+        (0, None),
+        (1, Some(json!({}))),
+        (2, Some(json!({"verifier": 1_000_000, "fixer": 1_000_000}))),
+    ] {
+        if let Some(m) = members {
+            policy["stage_tokens"] = m;
+        }
+        f.policy_is(&policy);
+        let out = format!("free{n}.md");
+        let mut r = f.request(&out);
+        r["role"] = json!("implementer");
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!((status, v["state"].as_str()), (0, Some("ok")), "{n}: {v}");
+        assert!(v.get("token_ceiling").is_none(), "{v}");
+        assert_eq!(std::fs::read_to_string(f.p(&out)).unwrap(), "Done.");
+    }
+}
+
+// spec: specs/ap/run.md#R86
+#[test]
+fn stage_tokens_ceiling_on_a_launch_on_the_pc_is_not_made_again_here() {
+    let mut f = Fake::new();
+    f.pc();
+    f.pc_mode("tokens");
+    let mut policy = f.open_policy();
+    policy["hosts"] = f.hosts(true);
+    policy["stage_tokens"] = json!({"verifier": 1_000_000});
+    f.policy_is(&policy);
+    let (v, status) = f.run(&f.look("x.md")).unwrap();
+    assert_eq!(
+        (status, v["state"].as_str(), v["unmet"].as_str()),
+        (3, Some("failed"), Some("token_ceiling")),
+        "{v}"
+    );
+    assert_eq!(
+        v["token_ceiling"],
+        json!({"limit": 1_000_000, "spent": 1_200_000}),
+        "{v}"
+    );
+    // One launch, on the PC: no second launch here, no pc_lost.
+    assert_eq!(v["host"], "pc", "{v}");
+    assert!(v["host_reason"] != "pc_lost", "{v}");
+    assert_eq!(v["attempts"].as_array().unwrap().len(), 1, "{v}");
+    assert_eq!(f.ts_launches().len(), 1, "{:?}", f.ts_launches());
+}
+
+/// The lines of an `agy` step that reports its own usage.
+fn agy_step(idx: u64, input: u64, cache: u64) -> Value {
+    json!({"event":"step_update","step_update":{"conversation_id":"c","step_index":idx,
+        "state":"DONE","step_type":"agent_response","text_delta":"w",
+        "usage":{"input_tokens":input,"output_tokens":1000,"cache_read_tokens":cache}}})
+}
+
+// spec: specs/ap/run.md#R86
+#[test]
+fn stage_tokens_ceiling_sums_the_steps_of_an_agy_launch() {
+    let mut f = Fake::new();
+    // Four steps of 351000 tokens each (1404000 in all) and then a launch that waits: the sum of
+    // the steps passes the ceiling before any result line.
+    let steps: Vec<Value> = (1..=4).map(|i| agy_step(i, 100_000, 250_000)).collect();
+    f.agy_lines_then(&steps, true, 0);
+    let mut policy = f.open_policy();
+    policy["models"]["allowed"] = json!([AGY_MODEL]);
+    policy["accounts"] = json!({"agy": [f.agy_home("g1")]});
+    policy["stage_tokens"] = json!({"implementer": 1_000_000});
+    f.policy_is(&policy);
+    let mut r = f.agy_limited("o.md");
+    r["role"] = json!("implementer");
+    r["timeout_seconds"] = json!(30);
+    let (v, status) = f.run(&r).unwrap();
+    assert_eq!(
+        (status, v["state"].as_str(), v["unmet"].as_str()),
+        (3, Some("failed"), Some("token_ceiling")),
+        "{v}"
+    );
+    assert_eq!(v["token_ceiling"]["limit"], 1_000_000, "{v}");
+    assert!(
+        v["token_ceiling"]["spent"].as_u64().unwrap() > 1_000_000,
+        "{v}"
+    );
+    assert!(f.alive.is_empty(), "{:?}", f.alive);
 }
