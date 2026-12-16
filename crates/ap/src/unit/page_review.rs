@@ -1106,6 +1106,9 @@ fn look_at(
         }
         (None, None) => None,
     };
+    // The repository whose copy is the working directory, its `origin` put back (R12, R36): a page's, or
+    // the one repository of a fresh plan look's plan.
+    let mut origin = repository.clone();
     let (mut text, head, copy) = if look.page {
         let clone = repository.as_deref().map(|r| clone_of(s, r)).transpose()?;
         if let Some(clone) = &clone {
@@ -1119,11 +1122,16 @@ fn look_at(
             clone.zip(commit),
         )
     } else {
-        let planned = plan(s, look.store, look.key, &subject, design.as_ref())?;
+        let fresh = resumed.is_none();
+        let planned = plan(s, look.store, look.key, &subject, design.as_ref(), fresh)?;
         (read_only, blocks) = (planned.clones, planned.blocks);
         let head = digest(planned.part.as_bytes());
         let (part, rest) = (planned.part, planned.rest);
-        (format!("{part}\n{rest}\n{PLAN_REVIEWER}"), head, None)
+        let copy = planned.own.map(|(repo, clone, commit)| {
+            origin = Some(repo);
+            (clone, commit)
+        });
+        (format!("{part}\n{rest}\n{PLAN_REVIEWER}"), head, copy)
     };
     // The checks `ap unit ready` runs on the base, at the commit the text names (R23).
     if look.page {
@@ -1203,6 +1211,7 @@ fn look_at(
         // one the text names and the checks of R23 ran at; none for a plan or a unit without one.
         base: copy
             .as_ref()
+            .filter(|_| look.page)
             .map(|(_, commit)| values::CommitOrDigest(commit.clone())),
         effort,
         family,
@@ -1324,7 +1333,7 @@ fn look_at(
         Some((clone, commit)) => {
             let dir = wd.to_string_lossy().into_owned();
             let copied = object::copy(s, clone, &dir, commit).and_then(|()| {
-                let repo = repository.as_deref().unwrap_or_default();
+                let repo = origin.as_deref().unwrap_or_default();
                 let url = format!("https://github.com/{}.git", object::current_name(repo));
                 let words = crate::host::args(&["-C", &dir, "remote", "add", "origin", &url]);
                 s.call("git", &words, &Value::Null, 60_000)
@@ -1893,19 +1902,25 @@ struct Planned {
     part: String,
     /// `## Repositories` and `## States now`.
     rest: String,
-    /// The clones `## Repositories` names, in its order (R13).
+    /// The clones `## Repositories` names, in its order (R13); none when the look works in a copy of the one
+    /// clone (R36).
     clones: Vec<String>,
+    /// For a fresh look at a plan of exactly one repository: that repository, its clone and the commit of its
+    /// `origin/main` after the fetch, of which the working directory is a copy (R12, R36).
+    own: Option<(String, String, String)>,
     /// Each unit of the plan part in its order, with the digest of its block (R25).
     blocks: Vec<(String, String)>,
 }
 /// The plan part and the rest of the intent `key` read as `intent` (R7), with the section `## Design record`
-/// when the intent names one, its path and the bytes read (R26).
+/// when the intent names one, its path and the bytes read (R26). A `fresh` look (no `resume`) at a plan of exactly one
+/// repository works in a copy of its clone (R36).
 fn plan(
     s: &mut impl System,
     store: Option<&str>,
     key: &str,
     intent: &Value,
     design: Option<&Design>,
+    fresh: bool,
 ) -> Result<Planned, Failure> {
     let eq = |k: &str, v: Value| json!({"eq": [k, v]});
     let by = |o: &Found| {
@@ -2028,11 +2043,20 @@ fn plan(
         rest.push_str("No unit of the plan has a repository.\n");
     }
     let mut clones = vec![];
+    let mut own = None;
+    let one = fresh && repositories.len() == 1;
     for r in repositories {
         let clone = clone_of(s, r)?;
         let commit = object::fetch(s, &clone)?;
-        rest.push_str(&format!("- {r}: clone {clone}, origin/main at {commit}\n"));
-        clones.push(clone);
+        if one {
+            rest.push_str(&format!(
+                "- {r}: the working directory (cwd), origin/main at {commit}\n"
+            ));
+            own = Some((r.to_owned(), clone, commit));
+        } else {
+            rest.push_str(&format!("- {r}: clone {clone}, origin/main at {commit}\n"));
+            clones.push(clone);
+        }
     }
     rest.push_str("\n## States now\n\n");
     for (k, u) in &placed {
@@ -2051,6 +2075,7 @@ fn plan(
         part,
         rest,
         clones,
+        own,
         blocks,
     })
 }
