@@ -55,6 +55,7 @@ struct BareRepo {
     bare: PathBuf,
     work: PathBuf,
     lock: PathBuf,
+    requests_log: PathBuf,
     policy: PathBuf,
 }
 
@@ -67,6 +68,7 @@ impl BareRepo {
         let bare = root.join("origin.git");
         let work = root.join("seed");
         let lock = root.join("merge.lock");
+        let requests_log = root.join("merge-requests.jsonl");
         let policy = root.join("policy.json");
         fs::create_dir_all(&bare).unwrap();
         fs::create_dir_all(&work).unwrap();
@@ -84,6 +86,7 @@ impl BareRepo {
             bare,
             work,
             lock,
+            requests_log,
             policy,
         }
     }
@@ -1365,6 +1368,10 @@ impl System for Bed<'_> {
                 "AP_MERGE_LOCK".to_owned(),
                 self.repo.lock.to_str().unwrap().to_owned(),
             ),
+            (
+                "AP_MERGE_REQUESTS_LOG".to_owned(),
+                self.repo.requests_log.to_str().unwrap().to_owned(),
+            ),
         ];
         if let Some(role) = &self.env_role {
             env.push(("ONT_ROLE".to_owned(), role.clone()));
@@ -1547,6 +1554,88 @@ fn r2_unresolved_review_thread_is_refused_before_the_store() {
     let out = bed.req(&req_body(10, &head)).unwrap();
     assert_eq!(out.value["status"], "queued");
     assert_eq!(bed.store.applied_actions.len(), 1);
+}
+
+fn ledger_lines(repo: &BareRepo) -> Vec<Value> {
+    fs::read_to_string(&repo.requests_log)
+        .unwrap_or_default()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+// spec: specs/ap/merge.md#R21
+#[test]
+fn r21_every_request_past_validation_appends_one_ledger_line() {
+    let repo = BareRepo::new("r21");
+    let base = repo.tip("main");
+    let head = repo.commit_on("feat/r21", "a.txt", "new a\n", "pr change");
+    let mut bed = Bed::new(&repo);
+    bed.add_pr(10, "feat/r21", &head, &base);
+    bed.add_accept_review("rev-10", 10, &head);
+    bed.clock = Duration::from_secs(5);
+    let at = format_utc(bed.wall_base_secs + 5);
+
+    // A refusal before the store: one line with its code and field, no merge, no detail.
+    assert_eq!(
+        bed.req(&req_body(10, &base)).unwrap_err().code,
+        "head_differs"
+    );
+    let lines = ledger_lines(&repo);
+    assert_eq!(lines.len(), 1);
+    assert_eq!(
+        lines[0],
+        json!({
+            "at": at,
+            "repository": REPO,
+            "pull_request": 10,
+            "head": base,
+            "agent": "lead",
+            "session": "sess-lead",
+            "outcome": "head_differs",
+            "field": "head",
+            "merge": null,
+        })
+    );
+
+    // A refused review: one more line.
+    bed.store.reviews.get_mut("rev-10").unwrap()["verdict"] = json!("repair");
+    assert_eq!(
+        bed.req(&req_body(10, &head)).unwrap_err().code,
+        "review_missing"
+    );
+    let lines = ledger_lines(&repo);
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[1]["outcome"], "review_missing");
+    assert_eq!(lines[1]["field"], "review");
+    assert!(lines[1]["merge"].is_null());
+
+    // A queued request: outcome queued with the merge key.
+    bed.store.reviews.get_mut("rev-10").unwrap()["verdict"] = json!("accept");
+    let out = bed.req(&req_body(10, &head)).unwrap();
+    let lines = ledger_lines(&repo);
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[2]["outcome"], "queued");
+    assert!(lines[2]["field"].is_null());
+    assert_eq!(lines[2]["merge"], out.value["merge"]);
+    assert_eq!(lines[2]["head"], head);
+
+    // An invalid_input request (unknown member, unknown repository) appends nothing.
+    let mut bad = req_body(10, &head);
+    bad["extra"] = json!(1);
+    assert_eq!(bed.req(&bad).unwrap_err().code, "invalid_input");
+    let mut bad = req_body(10, &head);
+    bad["repository"] = json!("unknown/repo");
+    assert_eq!(bed.req(&bad).unwrap_err().code, "invalid_input");
+    assert_eq!(ledger_lines(&repo).len(), 3);
+
+    // A ledger that cannot be written changes neither the answer nor the code.
+    fs::remove_file(&repo.requests_log).unwrap();
+    fs::create_dir(&repo.requests_log).unwrap();
+    let err = bed.req(&req_body(10, &base)).unwrap_err();
+    assert_eq!(err.code, "head_differs");
+    let out = bed.status(false).unwrap();
+    assert!(out.value["trunks"][0]["health"]["requests"].is_null());
 }
 
 // spec: specs/ap/merge.md#R3
@@ -3168,6 +3257,80 @@ fn r20_status_health_counts_outcomes_and_p95_of_the_last_24_hours() {
     assert!(
         txt.ends_with("o/r:main 24h: 20 landed, 2/25 failed, p95 190s\n"),
         "{txt}"
+    );
+}
+
+// spec: specs/ap/merge.md#R20
+// spec: specs/ap/merge.md#R21
+#[test]
+fn r20_status_counts_the_refused_requests_of_the_last_24_hours_of_the_trunk() {
+    let repo = BareRepo::new("r20-requests");
+    let mut bed = Bed::new(&repo);
+    bed.clock = Duration::from_secs(100_000);
+    let now = bed.wall_base_secs + 100_000;
+    let health =
+        |bed: &mut Bed<'_>| bed.status(false).unwrap().value["trunks"][0]["health"].clone();
+
+    // No ledger: unknown, not zero; the text line is not printed.
+    let h = health(&mut bed);
+    assert!(h["requests"].is_null(), "{h}");
+    assert_eq!(
+        bed.status(true).unwrap().text.unwrap(),
+        "merge queue: empty\n"
+    );
+
+    // An empty ledger is known: zero.
+    fs::write(&repo.requests_log, "").unwrap();
+    assert_eq!(
+        health(&mut bed)["requests"],
+        json!({"queued": 0, "refused": {}})
+    );
+
+    let line = |secs: u64, repository: &str, outcome: &str| {
+        json!({"at": format_utc(secs), "repository": repository, "outcome": outcome}).to_string()
+    };
+    let lines = [
+        line(now - 10, REPO, "queued"),
+        line(now - 20, REPO, "head_differs"),
+        line(now - 30, REPO, "head_differs"),
+        line(now - 40, REPO, "review_missing"),
+        line(now - 86_000, REPO, "unresolved_review_threads"),
+        // Older than the window, and of another repository: not counted.
+        line(now - 86_401, REPO, "closed"),
+        line(now - 10, "other/repo", "head_differs"),
+        "not json".to_owned(),
+        "{\"at\": 1}".to_owned(),
+    ];
+    fs::write(&repo.requests_log, lines.join("\n") + "\n").unwrap();
+    assert_eq!(
+        health(&mut bed)["requests"],
+        json!({
+            "queued": 1,
+            "refused": {"head_differs": 2, "review_missing": 1, "unresolved_review_threads": 1},
+        })
+    );
+    // No merge closed: the line is still printed, for the refusals.
+    assert_eq!(
+        bed.status(true).unwrap().text.unwrap(),
+        "merge queue: empty\n\
+         o/r:main 24h: 0 landed, 0/0 failed, p95 -s, 4 refused (head_differs 2, review_missing 1, unresolved_review_threads 1)\n"
+    );
+
+    // With a closed merge the refusals follow the line of R20.
+    put_merge(
+        &mut bed,
+        "m-1",
+        1,
+        &"b".repeat(40),
+        "closed",
+        "landed",
+        99_000,
+        Some(99_010),
+    );
+    assert_eq!(
+        bed.status(true).unwrap().text.unwrap(),
+        "merge queue: empty\n\
+         o/r:main 24h: 1 landed, 0/1 failed, p95 10s, 4 refused (head_differs 2, review_missing 1, unresolved_review_threads 1)\n"
     );
 }
 
