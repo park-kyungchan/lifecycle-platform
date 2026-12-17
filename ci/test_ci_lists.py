@@ -1026,7 +1026,7 @@ class WorkflowDraftAndScopeTest(unittest.TestCase):
             git("-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qm", "init")
             base = git("rev-parse", "HEAD")
 
-            def run_scope(base_sha, head_sha, event="pull_request", ref="refs/pull/1/merge"):
+            def run_scope(base_sha, head_sha, event="push", ref="refs/heads/main"):
                 gh_out = root / "gh.out"
                 gh_out.unlink(missing_ok=True)
                 env = dict(
@@ -1089,7 +1089,7 @@ class WorkflowDraftAndScopeTest(unittest.TestCase):
                 ("empty_base", ("", c_doc, "push", "refs/heads/main")),
                 ("zero_base", ("0" * 40, c_doc, "push", "refs/heads/main")),
                 ("missing_base", ("1" * 40, c_doc, "push", "refs/heads/main")),
-                ("bad_head", (base, "2" * 40, "pull_request", "refs/pull/1/merge")),
+                ("bad_head", (base, "2" * 40, "push", "refs/heads/main")),
             ]:
                 with self.subTest(run=label):
                     out, gh = run_scope(*args)
@@ -1187,24 +1187,81 @@ class WorkflowMarkedRunTest(unittest.TestCase):
         self.assertNotIn("write", perms)
 
     # spec: specs/ap/ci.md#R10
-    def test_every_checkout_takes_the_merge_ref_of_a_dispatched_pull_request_with_the_pull_request_depth(self):
+    def test_scope_checks_out_the_merge_ref_and_every_later_job_the_commit_scope_pinned(self):
+        pin = "c" * 40
         checkouts = 0
         for name, lines in self.jobs.items():
-            for step in job_steps(lines):
+            steps = job_steps(lines)
+            for i, step in enumerate(steps):
                 if not any("uses: actions/checkout@" in ln for ln in step):
                     continue
                 checkouts += 1
                 ref = next(ln for ln in step if ln.strip().startswith("ref: ")).strip()[len("ref: "):]
                 depth = next(ln for ln in step if ln.strip().startswith("fetch-depth: ")).strip()[len("fetch-depth: "):]
                 with self.subTest(job=name):
-                    self.assertEqual(gha_eval(ref, ctx_for("workflow_dispatch", pr="42")), "refs/pull/42/merge")
-                    for ctx in (ctx_for("pull_request", draft=False), ctx_for("push"), ctx_for("schedule")):
-                        self.assertEqual(gha_eval(ref, ctx), "")
                     self.assertEqual(gha_eval(depth, ctx_for("workflow_dispatch")), 0)
                     self.assertEqual(gha_eval(depth, ctx_for("pull_request", draft=False)), 0)
                     self.assertEqual(gha_eval(depth, ctx_for("push")), 2)
                     self.assertEqual(gha_eval(depth, ctx_for("schedule")), 2)
+                    if name == "scope":
+                        self.assertEqual(gha_eval(ref, ctx_for("workflow_dispatch", pr="42")), "refs/pull/42/merge")
+                        for ctx in (ctx_for("pull_request", draft=False), ctx_for("push"), ctx_for("schedule")):
+                            self.assertEqual(gha_eval(ref, ctx), "")
+                        continue
+                    # later jobs: exactly the commit scope pinned, whatever the event, then verified
+                    for event in ("pull_request", "workflow_dispatch", "push", "schedule"):
+                        ctx = dict(ctx_for(event, draft=False), **{"needs.scope.outputs.commit": pin})
+                        self.assertEqual(gha_eval(ref, ctx), pin, event)
+                    self.assertEqual(steps[i + 1][0], "      - name: Verify the pinned commit")
         self.assertEqual(checkouts, 7)
+
+    # spec: specs/ap/ci.md#R10
+    def test_scope_outputs_the_commit_it_checked_out_for_every_event_and_later_jobs_fail_on_another(self):
+        scope = self.jobs["scope"]
+        self.assertIn("      commit: ${{ steps.pin.outputs.commit }}", scope)
+        names = [s[0] for s in job_steps(scope)]
+        # pinned after the head identity of a dispatched run, before any skip
+        self.assertLess(names.index("      - name: Check the head identity of the dispatched run"), names.index("      - name: Pin the checked-out commit"))
+        self.assertLess(names.index("      - name: Pin the checked-out commit"), names.index("      - name: Skip when the tree already passed rust"))
+        pin_step = next(s for s in job_steps(scope) if "        id: pin" in s)
+        self.assertFalse(any(ln.strip().startswith("if:") for ln in pin_step))  # every event, not only dispatch
+        pin_script = step_script(scope, "Pin the checked-out commit")
+        verify = step_script(self.jobs["python"], "Verify the pinned commit")
+        with tempfile.TemporaryDirectory(prefix="pin-commit.") as td:
+            root = Path(td)
+            repo, empty = root / "repo", root / "empty"
+            repo.mkdir()
+            empty.mkdir()
+            git_env = {"PATH": os.environ["PATH"], "HOME": str(root), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
+
+            def git(*args):
+                return subprocess.run(["git", *args], cwd=repo, env=git_env, check=True, capture_output=True, text=True).stdout.strip()
+
+            git("init", "-q", "-b", "main")
+            (repo / "a").write_text("1\n")
+            git("add", "a")
+            git("-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qm", "one")
+            one = git("rev-parse", "HEAD")
+            (repo / "a").write_text("2\n")
+            git("-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qam", "two")
+            two = git("rev-parse", "HEAD")
+            out = root / "out"
+            r = subprocess.run(["bash", "-c", pin_script], cwd=repo, env=dict(git_env, GITHUB_OUTPUT=str(out)), capture_output=True, text=True)
+            self.assertEqual((r.returncode, out.read_text()), (0, f"commit={two}\n"))
+            r = subprocess.run(["bash", "-c", pin_script], cwd=empty, env=dict(git_env, GITHUB_OUTPUT=str(out)), capture_output=True, text=True)
+            self.assertNotEqual(r.returncode, 0)
+
+            def run_verify(pinned):
+                return subprocess.run(["bash", "-c", verify], cwd=repo, env=dict(git_env, PINNED_COMMIT=pinned), capture_output=True, text=True)
+
+            self.assertEqual(run_verify(two).returncode, 0)
+            for bad in (one, "", "g" * 40, two[:39], "0" * 40):
+                with self.subTest(pinned=bad):
+                    r = run_verify(bad)
+                    self.assertNotEqual(r.returncode, 0)
+                    self.assertIn("commit_differs", r.stderr)
+        for name in ("engine-tree", "python", "lint", "test", "engine", "engine-pg"):
+            self.assertEqual(step_script(self.jobs[name], "Verify the pinned commit"), verify, name)
 
     # spec: specs/ap/ci.md#R10
     def test_a_dispatched_run_and_the_pull_requests_runs_share_one_cancelling_group(self):
@@ -1245,7 +1302,8 @@ class WorkflowMarkedRunTest(unittest.TestCase):
         names = [s[0] for s in steps]
         i_id = names.index("      - name: Check the head identity of the dispatched run")
         self.assertIn("actions/checkout@", names[i_id - 1])  # after the checkout of the merge ref
-        self.assertEqual(steps[i_id + 1][0], "      - name: Skip when the tree already passed rust")  # before any skip
+        self.assertEqual(steps[i_id + 1][0], "      - name: Pin the checked-out commit")
+        self.assertEqual(steps[i_id + 2][0], "      - name: Skip when the tree already passed rust")  # before any skip
         self.assertIn("        if: github.event_name == 'workflow_dispatch'", steps[i_id])
         script = step_script(self.jobs["scope"], "Check the head identity of the dispatched run")
         with tempfile.TemporaryDirectory(prefix="dispatch-identity.") as td:
@@ -1331,7 +1389,7 @@ class WorkflowMarkedRunTest(unittest.TestCase):
         self.assertEqual(gha_eval(base_env, ctx_for("workflow_dispatch")), "")
 
     # spec: specs/ap/ci.md#R10
-    def test_scope_of_a_dispatched_run_compares_the_first_parent_with_the_merge_commit_and_runs_all_when_unsure(self):
+    def test_scope_of_a_pull_request_or_dispatched_run_compares_the_first_parent_with_the_merge_commit_and_runs_all_when_unsure(self):
         script = extract_test_scope_script(self.text)
         with tempfile.TemporaryDirectory(prefix="dispatch-scope.") as td:
             root = Path(td)
@@ -1408,8 +1466,19 @@ class WorkflowMarkedRunTest(unittest.TestCase):
             gh = run_scope("workflow_dispatch", orphan)
             self.assertIn("run_rust=true", gh)
             self.assertIn("engine_changed=true", gh)
-            # The other events keep GITHUB_SHA and BASE_SHA.
-            self.assertIn("run_rust=true", run_scope("pull_request", docs_merge, base, code_head))
+            # A pull_request run takes the same HEAD^1 base (not the event's base sha), and runs all when it cannot read it.
+            for base_sha in ("", "0" * 40, code_head):
+                self.assertIn("run_rust=false", run_scope("pull_request", docs_merge, base_sha))
+            self.assertIn("run_rust=true", run_scope("pull_request", code_merge, base))
+            self.assertIn("engine_changed=true", run_scope("pull_request", engine_merge))
+            gh = run_scope("pull_request", empty_merge)
+            self.assertIn("run_rust=true", gh)
+            self.assertIn("engine_changed=true", gh)
+            gh = run_scope("pull_request", orphan)
+            self.assertIn("run_rust=true", gh)
+            self.assertIn("engine_changed=true", gh)
+            # A push keeps GITHUB_SHA and the event's before.
+            self.assertIn("run_rust=true", run_scope("push", docs_merge, base, code_head))
 
     # spec: specs/ap/ci.md#R10
     def test_a_dispatched_run_is_named_for_its_pull_request_and_head_and_other_events_keep_the_default(self):

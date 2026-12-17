@@ -2,8 +2,8 @@
 # Check whether HEAD (or its second parent when HEAD is a two-parent merge with identical tree)
 # already has a passed `rust` check of GitHub Actions, unless cache-relevant inputs changed.
 # With one argument, a 40-hex commit (the head of a pull request), check that commit alone: the newest
-# `rust` check run of GitHub Actions of that head that did not conclude `skipped` must be a completed
-# `success` read in this run; no cache exemption and no second-parent rule apply (specs/ap/ci.md#R1).
+# `rust` check run of GitHub Actions of that head that did not conclude `skipped` (ordered by `started_at`,
+# then id) must be a completed `success` read in this run; no cache exemption and no second-parent rule apply (specs/ap/ci.md#R1).
 # Prints one line: `checked <sha>` (`checked <sha> <check run id>` in the head form) or `not_checked <reason>`.
 set -euo pipefail
 
@@ -60,15 +60,18 @@ for idx, run in enumerate(runs):
     elif app.get("slug") != "github-actions":
         continue
     # A run that concluded skipped (a draft event) is no evidence either way. A run not yet completed
-    # is the newest evidence and is not a pass.
+    # that started last is the newest evidence and is not a pass.
     if run.get("status") == "completed" and run.get("conclusion") == "skipped":
         continue
     rid = run.get("id")
     if isinstance(rid, bool) or not isinstance(rid, int) or rid <= 0:
         sys.exit(2)
-    done = run.get("status") == "completed"
-    key = (0 if done else 1, str(run.get("completed_at") or run.get("started_at") or ""), rid, idx)
-    matching.append((key, run))
+    # The newest run is the one that started last (specs/ap/merge.md#R7, crates/ap/src/gate.rs), then the higher
+    # id; a run that has no start time cannot be ordered, so it is a doubt.
+    started = run.get("started_at")
+    if not isinstance(started, str) or not started:
+        sys.exit(2)
+    matching.append(((started, rid), run))
 
 if not matching:
     sys.exit(1)

@@ -69,7 +69,7 @@ def commit_file(repo, rel, content, message="commit"):
     return git(repo, "rev-parse", "HEAD")
 
 
-def check_run(name="rust", status="completed", conclusion="success", app_id=15368, slug="github-actions", run_id=1, completed_at=None, head_sha=None):
+def check_run(name="rust", status="completed", conclusion="success", app_id=15368, slug="github-actions", run_id=1, completed_at=None, head_sha=None, started_at=None):
     app = {"slug": slug}
     if app_id is not None:
         app["id"] = app_id
@@ -84,6 +84,8 @@ def check_run(name="rust", status="completed", conclusion="success", app_id=1536
         run["completed_at"] = completed_at
     if head_sha is not None:
         run["head_sha"] = head_sha
+    if started_at is not None:
+        run["started_at"] = started_at
     return run
 
 
@@ -339,6 +341,8 @@ class TreeCheckedScriptTest(unittest.TestCase):
 
     # The head form (specs/ap/ci.md#R1): the head of a pull request, given as the one argument.
     def head_run(self, head, **kw):
+        # A run starts when its id says; tests that order runs by time give started_at themselves.
+        kw.setdefault("started_at", f"2026-12-17T00:00:{(kw.get('run_id', 1) if isinstance(kw.get('run_id', 1), int) else 0) % 60:02d}Z")
         return check_run(head_sha=head, **kw)
 
     def test_head_form_checked_names_the_check_run_it_read_for_exactly_that_head(self):
@@ -371,12 +375,12 @@ class TreeCheckedScriptTest(unittest.TestCase):
             [self.head_run(pr_head, conclusion="skipped")],
             [self.head_run(pr_head, conclusion="skipped", run_id=1), self.head_run(pr_head, conclusion="skipped", run_id=2)],
             # the newest non-skipped run failed
-            [self.head_run(pr_head, run_id=1, completed_at=t1), self.head_run(pr_head, conclusion="failure", run_id=2, completed_at=t2)],
+            [self.head_run(pr_head, run_id=1, started_at=t1), self.head_run(pr_head, conclusion="failure", run_id=2, started_at=t2)],
             # a rerun still going is the newest, not a pass
-            [self.head_run(pr_head, run_id=1, completed_at=t1), self.head_run(pr_head, status="queued", conclusion=None, run_id=2)],
+            [self.head_run(pr_head, run_id=1, started_at=t1), self.head_run(pr_head, status="queued", conclusion=None, run_id=2, started_at=t2)],
             # a success that names another commit, or none, is no proof for this head
-            [check_run(head_sha="f" * 40)],
-            [check_run()],
+            [check_run(head_sha="f" * 40, started_at=t1)],
+            [check_run(started_at=t1)],
         ]
         for runs in cases:
             with self.subTest(runs=runs):
@@ -404,17 +408,17 @@ class TreeCheckedScriptTest(unittest.TestCase):
     def test_head_form_a_newer_skipped_run_does_not_hide_an_earlier_success(self):
         pr_head = "d" * 40
         runs = [
-            self.head_run(pr_head, run_id=1, completed_at="2026-12-17T01:00:00Z"),
-            self.head_run(pr_head, conclusion="skipped", run_id=2, completed_at="2026-12-17T02:00:00Z"),
+            self.head_run(pr_head, run_id=1, started_at="2026-12-17T01:00:00Z"),
+            self.head_run(pr_head, conclusion="skipped", run_id=2, started_at="2026-12-17T02:00:00Z"),
         ]
         for order in (runs, runs[::-1]):
             r = self.run_script({pr_head: {"check_runs": order}}, args=(pr_head,))
             self.assertEqual((r.returncode, r.stdout), (0, f"checked {pr_head} 1\n"))
         # A skipped run is no evidence of a pass either: success, then failure, then skipped is not a pass.
         runs3 = [
-            self.head_run(pr_head, run_id=1, completed_at="2026-12-17T01:00:00Z"),
-            self.head_run(pr_head, conclusion="failure", run_id=2, completed_at="2026-12-17T02:00:00Z"),
-            self.head_run(pr_head, conclusion="skipped", run_id=3, completed_at="2026-12-17T03:00:00Z"),
+            self.head_run(pr_head, run_id=1, started_at="2026-12-17T01:00:00Z"),
+            self.head_run(pr_head, conclusion="failure", run_id=2, started_at="2026-12-17T02:00:00Z"),
+            self.head_run(pr_head, conclusion="skipped", run_id=3, started_at="2026-12-17T03:00:00Z"),
         ]
         r = self.run_script({pr_head: {"check_runs": runs3}}, args=(pr_head,))
         self.assertEqual((r.returncode, r.stdout), (0, "not_checked not_passed\n"))
@@ -450,6 +454,42 @@ class TreeCheckedScriptTest(unittest.TestCase):
                 r_bad = self.run_script({}, args=args)
                 self.assertEqual((r_bad.returncode, r_bad.stdout), (2, ""))
                 self.assertIn("usage:", r_bad.stderr)
+
+    def test_head_form_orders_runs_by_start_not_by_completion_and_a_run_without_start_is_a_doubt(self):
+        pr_head = "9" * 40
+        # An earlier-started success that finishes later must not hide a newer-started failure.
+        runs = [
+            self.head_run(pr_head, run_id=1, started_at="2026-12-17T01:00:00Z", completed_at="2026-12-17T09:00:00Z"),
+            self.head_run(pr_head, conclusion="failure", run_id=2, started_at="2026-12-17T02:00:00Z", completed_at="2026-12-17T03:00:00Z"),
+        ]
+        for order in (runs, runs[::-1]):
+            r = self.run_script({pr_head: {"check_runs": order}}, args=(pr_head,))
+            self.assertEqual((r.returncode, r.stdout), (0, "not_checked not_passed\n"))
+        # The newer-started success after an earlier failure that finished later passes.
+        runs = [
+            self.head_run(pr_head, conclusion="failure", run_id=1, started_at="2026-12-17T01:00:00Z", completed_at="2026-12-17T09:00:00Z"),
+            self.head_run(pr_head, run_id=2, started_at="2026-12-17T02:00:00Z", completed_at="2026-12-17T03:00:00Z"),
+        ]
+        r = self.run_script({pr_head: {"check_runs": runs}}, args=(pr_head,))
+        self.assertEqual((r.returncode, r.stdout), (0, f"checked {pr_head} 2\n"))
+        # Runs that started together are ordered by id.
+        same = "2026-12-17T05:00:00Z"
+        runs = [
+            self.head_run(pr_head, run_id=7, started_at=same),
+            self.head_run(pr_head, conclusion="failure", run_id=8, started_at=same),
+        ]
+        r = self.run_script({pr_head: {"check_runs": runs}}, args=(pr_head,))
+        self.assertEqual(r.stdout, "not_checked not_passed\n")
+        # A run without started_at (or with a null one) cannot be ordered: doubt, the suite runs.
+        for bad in (None, ""):
+            run = self.head_run(pr_head, run_id=3)
+            run["started_at"] = bad
+            r = self.run_script({pr_head: {"check_runs": [self.head_run(pr_head, run_id=1), run]}}, args=(pr_head,))
+            self.assertEqual((r.returncode, r.stdout), (0, "not_checked read_failed\n"))
+        no_start = check_run(head_sha=pr_head)
+        r = self.run_script({pr_head: {"check_runs": [no_start]}}, args=(pr_head,))
+        self.assertEqual((r.returncode, r.stdout), (0, "not_checked read_failed\n"))
+
 
 class WorkflowTextTest(unittest.TestCase):
     """Text-level checks of .github/workflows/rust.yml against R1, R5 and R6 (no PyYAML)."""
@@ -505,7 +545,7 @@ class WorkflowTextTest(unittest.TestCase):
             cases = [
                 # event, ref, called with, skip
                 ("push", "refs/heads/main", [""], "true"),
-                ("push", "refs/heads/train/m1", [""], "true"),
+                ("push", "refs/heads/train/m1", None, "false"),  # a train candidate is never skipped
                 ("push", "refs/heads/other", None, "false"),
                 ("pull_request", "refs/pull/7/merge", [pr_head], "true"),
                 ("workflow_dispatch", "refs/heads/feature", [sha], "true"),
@@ -550,7 +590,7 @@ class WorkflowTextTest(unittest.TestCase):
             ("false", "true", "true", ("success",) * 7),
         ]
         for skip, run_rust, engine_changed, results in scenarios:
-            env = dict(os.environ, SKIP=skip, RUN_RUST=run_rust, ENGINE_CHANGED=engine_changed)
+            env = dict(os.environ, SKIP=skip, RUN_RUST=run_rust, ENGINE_CHANGED=engine_changed, COMMIT="3" * 40)
             env.update({job + "_RESULT": result for job, result in zip(jobs, results)})
             def run(overrides):
                 return subprocess.run(["bash", "-c", script], env=dict(env, **overrides), capture_output=True, text=True)
@@ -560,6 +600,9 @@ class WorkflowTextTest(unittest.TestCase):
                     with self.subTest(skip=skip, run_rust=run_rust, engine_changed=engine_changed, job=job, result=wrong):
                         self.assertNotEqual(run({job + "_RESULT": wrong}).returncode, 0)
             self.assertNotEqual(run({"SKIP": ""}).returncode, 0)
+            # A run that did not skip needs the commit scope pinned; a run that skipped does not.
+            for commit in ("", "3" * 39, "G" * 40, "3" * 40 + "0"):
+                self.assertEqual(run({"COMMIT": commit}).returncode == 0, skip == "true", (skip, commit))
             if skip == "false":
                 self.assertNotEqual(run({"RUN_RUST": ""}).returncode, 0)
                 self.assertNotEqual(run({"ENGINE_CHANGED": ""}).returncode, 0)
