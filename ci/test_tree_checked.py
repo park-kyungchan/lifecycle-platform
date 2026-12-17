@@ -29,16 +29,13 @@ endpoint = args[1]
 with open(os.environ["FAKE_GH_RESPONSES"], encoding="utf-8") as f:
     responses = json.load(f)
 
-# repos/<owner>/<name>/commits/<sha>/check-runs, repos/o/n/check-suites/<id>/check-runs and
-# repos/o/n/check-runs/<id>/annotations, each with a query; the answers are keyed by sha, "suite:<id>"
-# and "annotations:<id>".
+# repos/<owner>/<name>/commits/<sha>/check-runs and repos/o/n/check-runs/<id>/annotations, each with a query;
+# the answers are keyed by sha and "annotations:<id>".
 parts = endpoint.split("?", 1)[0].split("/")
 if len(parts) != 6 or parts[0] != "repos":
     sys.exit(2)
 if parts[3] == "commits" and parts[5] == "check-runs":
     key, default = parts[4], {"total_count": 0, "check_runs": []}
-elif parts[3] == "check-suites" and parts[5] == "check-runs":
-    key, default = "suite:" + parts[4], {"total_count": 0, "check_runs": []}
 elif parts[3] == "check-runs" and parts[5] == "annotations":
     key, default = "annotations:" + parts[4], []
 else:
@@ -78,7 +75,7 @@ def commit_file(repo, rel, content, message="commit"):
     return git(repo, "rev-parse", "HEAD")
 
 
-def check_run(name="rust", status="completed", conclusion="success", app_id=15368, slug="github-actions", run_id=1, completed_at=None, head_sha=None, started_at=None, suite_id=None):
+def check_run(name="rust", status="completed", conclusion="success", app_id=15368, slug="github-actions", run_id=1, completed_at=None, head_sha=None, started_at=None):
     app = {"slug": slug}
     if app_id is not None:
         app["id"] = app_id
@@ -95,8 +92,6 @@ def check_run(name="rust", status="completed", conclusion="success", app_id=1536
         run["head_sha"] = head_sha
     if started_at is not None:
         run["started_at"] = started_at
-    if suite_id is not None:
-        run["check_suite"] = {"id": suite_id}
     return run
 
 
@@ -351,14 +346,13 @@ class TreeCheckedScriptTest(unittest.TestCase):
         self.assertEqual((r_ok.returncode, r_ok.stdout), (0, f"checked {head_ok}\n"))
 
     # The head form (specs/ap/ci.md#R1, R11): the head of a pull request and the tree this run checked out.
-    SUITE, RUST_ID, SCOPE_ID = 900, 4711, 5000
+    RUST_ID = 4711
     TREE = "7" * 40
 
     def head_run(self, head, **kw):
         # A run starts when its id says; tests that order runs by time give started_at themselves.
         run_id = kw.get("run_id", 1)
         kw.setdefault("started_at", f"2026-12-17T00:00:{(run_id if isinstance(run_id, int) else 0) % 60:02d}Z")
-        kw.setdefault("suite_id", self.SUITE)
         return check_run(head_sha=head, **kw)
 
     @staticmethod
@@ -369,19 +363,17 @@ class TreeCheckedScriptTest(unittest.TestCase):
     def note(message, title="tested-tree", level="notice"):
         return {"title": title, "annotation_level": level, "message": message, "path": ".github", "start_line": 1}
 
-    def evidence(self, head, *, rust=None, scope=None, notes=None, tree=None):
-        """The three answers of a head whose earlier run tested `tree`."""
+    def evidence(self, head, *, rust=None, notes=None, tree=None):
+        """The answers for a head whose earlier runs tested `tree`: the runs, and the annotations of each run."""
         tree = tree or self.TREE
         rust = rust if rust is not None else [self.head_run(head, run_id=self.RUST_ID)]
-        scope = scope if scope is not None else [
-            check_run(name="scope", head_sha=head, run_id=self.SCOPE_ID, started_at="2026-12-17T00:00:01Z")
-        ]
         notes = notes if notes is not None else [self.note("something else", title="other"), self.note(tree)]
-        return {
-            head: rust if isinstance(rust, str) else self.listing(rust),
-            f"suite:{self.SUITE}": scope if isinstance(scope, str) else self.listing(scope),
-            f"annotations:{self.SCOPE_ID}": notes,
-        }
+        responses = {head: rust if isinstance(rust, str) else self.listing(rust)}
+        if isinstance(rust, list):
+            for run in rust:
+                if isinstance(run.get("id"), int):
+                    responses[f"annotations:{run['id']}"] = notes
+        return responses
 
     def head_form(self, head, responses, tree=None):
         return self.run_script(responses, args=(head, tree or self.TREE))
@@ -395,13 +387,12 @@ class TreeCheckedScriptTest(unittest.TestCase):
         r = self.head_form(pr_head, self.evidence(pr_head))
         self.assertEqual((r.returncode, r.stdout, r.stderr), (0, f"checked {pr_head} {self.RUST_ID} {self.TREE}\n", ""))
         calls = self.gh_calls()
-        self.assertEqual([c["token"] for c in calls], ["tok-123"] * 3)
+        self.assertEqual([c["token"] for c in calls], ["tok-123"] * 2)
         self.assertEqual(
             [c["args"] for c in calls],
             [
                 ["api", f"repos/owner/repo/commits/{pr_head}/check-runs?check_name=rust&filter=all&per_page=100"],
-                ["api", f"repos/owner/repo/check-suites/{self.SUITE}/check-runs?check_name=scope&per_page=100"],
-                ["api", f"repos/owner/repo/check-runs/{self.SCOPE_ID}/annotations?per_page=100"],
+                ["api", f"repos/owner/repo/check-runs/{self.RUST_ID}/annotations?per_page=100"],
             ],
         )
         self.assertNotIn(head, "".join(str(c) for c in calls))  # the checkout's HEAD is never read
@@ -429,34 +420,30 @@ class TreeCheckedScriptTest(unittest.TestCase):
             with self.subTest(notes=label):
                 self.assert_not_checked(self.head_form(pr_head, self.evidence(pr_head, notes=notes)), "not_passed")
 
-    def test_head_form_needs_the_check_run_scope_of_the_same_suite_to_have_succeeded(self):
+    def test_head_form_reads_the_annotations_of_the_chosen_rust_run_not_of_a_suite_or_an_older_attempt(self):
         pr_head = "a" * 40
-        t1 = "2026-12-17T00:00:01Z"
-
-        def scope(**kw):
-            kw.setdefault("name", "scope")
-            kw.setdefault("run_id", self.SCOPE_ID)
-            kw.setdefault("head_sha", pr_head)
-            kw.setdefault("started_at", t1)
-            return check_run(**kw)
-
-        for label, runs in {
-            "failed": [scope(conclusion="failure")],
-            "cancelled": [scope(conclusion="cancelled")],
-            "running": [scope(status="in_progress", conclusion=None)],
-            "skipped": [scope(conclusion="skipped")],
-            "missing": [],
-            "another name": [scope(name="lint")],
-            "another app": [scope(app_id=5863852, slug="lead-review")],
-            "another head": [scope(head_sha="f" * 40)],
-            "two scope runs": [scope(), scope(run_id=5001)],
-        }.items():
-            with self.subTest(scope=label):
-                self.assert_not_checked(self.head_form(pr_head, self.evidence(pr_head, scope=runs)), "not_passed")
-        # the rust run names no suite: nothing to look the scope run up in
-        no_suite = self.head_run(pr_head, run_id=self.RUST_ID)
-        del no_suite["check_suite"]
-        self.assert_not_checked(self.head_form(pr_head, self.evidence(pr_head, rust=[no_suite])), "read_failed")
+        old, new = "6" * 40, self.TREE
+        # an older attempt of the same workflow run (same suite) tested another tree; the newest run tested this one
+        runs = [
+            self.head_run(pr_head, run_id=3, started_at="2026-12-17T01:00:00Z"),
+            self.head_run(pr_head, run_id=9, started_at="2026-12-17T02:00:00Z"),
+        ]
+        responses = self.evidence(pr_head, rust=runs)
+        responses["annotations:3"] = [self.note(new)]
+        responses["annotations:9"] = [self.note(old)]
+        self.assert_not_checked(self.head_form(pr_head, responses), "not_passed")
+        self.assertEqual(self.gh_calls()[-1]["args"][1], "repos/owner/repo/check-runs/9/annotations?per_page=100")
+        responses["annotations:9"] = [self.note(new)]
+        r = self.head_form(pr_head, responses)
+        self.assertEqual(r.stdout, f"checked {pr_head} 9 {new}\n")
+        # tied successes: the highest id is the one that is read
+        tied = [self.head_run(pr_head, run_id=7, started_at="2026-12-17T05:00:00Z"), self.head_run(pr_head, run_id=8, started_at="2026-12-17T05:00:00Z")]
+        responses = self.evidence(pr_head, rust=tied)
+        responses["annotations:7"] = [self.note(new)]
+        responses["annotations:8"] = [self.note(old)]
+        self.assert_not_checked(self.head_form(pr_head, responses), "not_passed")
+        # no read of a check suite or of a check run `scope`
+        self.assertFalse(any("check-suites" in str(c["args"]) or "scope" in str(c["args"]) for c in self.gh_calls()))
 
     def test_head_form_not_passed_when_the_newest_non_skipped_run_is_not_a_success(self):
         pr_head = "b" * 40
@@ -477,8 +464,8 @@ class TreeCheckedScriptTest(unittest.TestCase):
             # a rerun still going is the newest, not a pass
             [self.head_run(pr_head, run_id=1, started_at=t1), self.head_run(pr_head, status="queued", conclusion=None, run_id=2, started_at=t2)],
             # a success that names another commit, or none, is no proof for this head
-            [check_run(head_sha="f" * 40, started_at=t1, suite_id=self.SUITE)],
-            [check_run(started_at=t1, suite_id=self.SUITE)],
+            [check_run(head_sha="f" * 40, started_at=t1)],
+            [check_run(started_at=t1)],
         ]
         for runs in cases:
             with self.subTest(runs=runs):
@@ -498,15 +485,15 @@ class TreeCheckedScriptTest(unittest.TestCase):
         # tied successes pass, naming the highest id; an older failure does not matter
         runs = [
             self.head_run(pr_head, conclusion="failure", run_id=3, started_at="2026-12-17T04:00:00Z"),
-            self.head_run(pr_head, run_id=7, started_at=same, suite_id=self.SUITE),
-            self.head_run(pr_head, run_id=8, started_at=same, suite_id=self.SUITE),
+            self.head_run(pr_head, run_id=7, started_at=same),
+            self.head_run(pr_head, run_id=8, started_at=same),
         ]
         r = self.head_form(pr_head, self.evidence(pr_head, rust=runs))
         self.assertEqual(r.stdout, f"checked {pr_head} 8 {self.TREE}\n")
 
     def test_head_form_read_failed_on_error_empty_and_malformed_answers(self):
         pr_head = "c" * 40
-        ok = self.head_run(pr_head)
+        ok = self.head_run(pr_head, run_id=self.RUST_ID)
         good = self.evidence(pr_head)
 
         def with_rust(resp):
@@ -515,6 +502,14 @@ class TreeCheckedScriptTest(unittest.TestCase):
         def bad_start(value):
             run = self.head_run(pr_head)
             run["started_at"] = value
+            return self.listing([run])
+
+        def without(run, *keys):
+            return {k: v for k, v in run.items() if k not in keys}
+
+        def app_of(value):
+            run = dict(ok)
+            run["app"] = value
             return self.listing([run])
 
         bad = {
@@ -527,13 +522,26 @@ class TreeCheckedScriptTest(unittest.TestCase):
             "check_runs not a list": {"total_count": 1, "check_runs": "x"},
             "total_count missing": {"check_runs": [ok]},
             "total_count a string": {"total_count": "1", "check_runs": [ok]},
+            "total_count a float": {"total_count": 1.0, "check_runs": [ok]},
             "total_count a bool": {"total_count": True, "check_runs": [ok]},
             "total_count null": {"total_count": None, "check_runs": [ok]},
-            "more runs than the page": {"total_count": 150, "check_runs": [ok]},
+            "total_count 0 with runs": {"total_count": 0, "check_runs": [ok]},
+            "total_count negative": {"total_count": -1, "check_runs": [ok]},
+            "total_count greater than the runs": {"total_count": 2, "check_runs": [ok]},
+            "total_count greater (a hidden page)": {"total_count": 150, "check_runs": [ok]},
+            "total_count less than the runs": {"total_count": 1, "check_runs": [ok, dict(ok, id=5)]},
+            "total_count positive with no run": {"total_count": 1, "check_runs": []},
+            "more than one page": {"total_count": 101, "check_runs": [dict(ok, id=100 + i, name="lint") for i in range(101)]},
             "a member that is no object": {"total_count": 2, "check_runs": [ok, "x"]},
+            "rust run without app": self.listing([without(ok, "app")]),
+            "rust run with app null": app_of(None),
+            "rust run with app a string": app_of("github-actions"),
+            "rust run with app without id": app_of({"slug": "github-actions"}),
+            "rust run with app id null": app_of({"id": None, "slug": "github-actions"}),
+            "rust run with app id a string": app_of({"id": "15368"}),
             "id zero": self.listing([self.head_run(pr_head, run_id=0)]),
             "id a string": self.listing([self.head_run(pr_head, run_id="12")]),
-            "started_at missing": self.listing([check_run(head_sha=pr_head, suite_id=self.SUITE)]),
+            "started_at missing": self.listing([check_run(head_sha=pr_head)]),
             "started_at null": bad_start(None),
             "started_at empty": bad_start(""),
             "started_at a number": bad_start(1765929600),
@@ -546,26 +554,29 @@ class TreeCheckedScriptTest(unittest.TestCase):
         for label, resp in bad.items():
             with self.subTest(runs=label):
                 self.assert_not_checked(self.head_form(pr_head, with_rust(resp)), "read_failed")
+        # a run of another name or of another app id is ignored (even when it has no app), not a doubt
+        other = [dict(without(ok, "app"), name="lint"), self.head_run(pr_head, app_id=99999, run_id=2), ok]
+        self.assertTrue(self.head_form(pr_head, with_rust(self.listing(other))).stdout.startswith("checked "))
         # a fractional second is an RFC 3339 UTC time
         run = self.head_run(pr_head, run_id=self.RUST_ID, started_at="2026-12-17T01:00:00.250Z")
         self.assertTrue(self.head_form(pr_head, with_rust(self.listing([run]))).stdout.startswith("checked "))
-        # the later reads fail the same way
-        for key in (f"suite:{self.SUITE}", f"annotations:{self.SCOPE_ID}"):
-            for resp in ("fail", "empty", "bad_json"):
-                with self.subTest(read=key, resp=resp):
-                    self.assert_not_checked(self.head_form(pr_head, dict(good, **{key: resp})), "read_failed")
-        scope_bad = {
-            "total_count missing": {"check_runs": good[f"suite:{self.SUITE}"]["check_runs"]},
-            "check_runs missing": {"total_count": 1},
-            "total_count too large": {"total_count": 120, "check_runs": good[f"suite:{self.SUITE}"]["check_runs"]},
+        # the read of the annotations fails the same way
+        key = f"annotations:{self.RUST_ID}"
+        for resp in ("fail", "empty", "bad_json"):
+            with self.subTest(read=key, resp=resp):
+                self.assert_not_checked(self.head_form(pr_head, dict(good, **{key: resp})), "read_failed")
+        many = lambda n: [self.note("x", title="o")] * (n - 1) + [self.note(self.TREE)]
+        notes_bad = {
+            "an object": {"message": self.TREE},
+            "a string": "x",
+            "a member that is no object": ["x"],
+            "50 annotations": many(50),
+            "100 annotations": many(100),
         }
-        for label, resp in scope_bad.items():
-            with self.subTest(scope=label):
-                self.assert_not_checked(self.head_form(pr_head, dict(good, **{f"suite:{self.SUITE}": resp})), "read_failed")
-        notes_bad = {"an object": {"message": self.TREE}, "a member that is no object": ["x"], "a full page": [self.note("x", title="o")] * 99 + [self.note(self.TREE)]}
         for label, resp in notes_bad.items():
             with self.subTest(annotations=label):
-                self.assert_not_checked(self.head_form(pr_head, dict(good, **{f"annotations:{self.SCOPE_ID}": resp})), "read_failed")
+                self.assert_not_checked(self.head_form(pr_head, dict(good, **{key: resp})), "read_failed")
+        self.assertTrue(self.head_form(pr_head, dict(good, **{key: many(49)})).stdout.startswith("checked "))
 
     def test_head_form_a_newer_skipped_run_does_not_hide_an_earlier_success(self):
         pr_head = "d" * 40
@@ -731,7 +742,7 @@ class WorkflowTextTest(unittest.TestCase):
             ("false", "true", "true", ("success",) * 7),
         ]
         for skip, run_rust, engine_changed, results in scenarios:
-            env = dict(os.environ, SKIP=skip, RUN_RUST=run_rust, ENGINE_CHANGED=engine_changed, COMMIT="3" * 40)
+            env = dict(os.environ, SKIP=skip, RUN_RUST=run_rust, ENGINE_CHANGED=engine_changed, COMMIT="3" * 40, TESTED_TREE="4" * 40)
             env.update({job + "_RESULT": result for job, result in zip(jobs, results)})
             def run(overrides):
                 return subprocess.run(["bash", "-c", script], env=dict(env, **overrides), capture_output=True, text=True)
@@ -744,6 +755,9 @@ class WorkflowTextTest(unittest.TestCase):
             # A run that did not skip needs the commit scope pinned; a run that skipped does not.
             for commit in ("", "3" * 39, "G" * 40, "3" * 40 + "0"):
                 self.assertEqual(run({"COMMIT": commit}).returncode == 0, skip == "true", (skip, commit))
+            # The same for the tested tree the aggregate annotates: a run that did not skip needs 40 hex.
+            for tree in ("", "4" * 39, "G" * 40, "4" * 40 + "0"):
+                self.assertEqual(run({"TESTED_TREE": tree}).returncode == 0, skip == "true", (skip, tree))
             if skip == "false":
                 self.assertNotEqual(run({"RUN_RUST": ""}).returncode, 0)
                 self.assertNotEqual(run({"ENGINE_CHANGED": ""}).returncode, 0)

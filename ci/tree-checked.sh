@@ -4,8 +4,8 @@
 # With two arguments, a head commit of a pull request and the tree of the commit this run checked out (both
 # 40-hex), skip only when the evidence is keyed by that tested tree (specs/ap/ci.md#R1, R11): every non-skipped
 # `rust` check run of GitHub Actions of the head that started last (ordered by `started_at`, ties judged together)
-# completed `success`, the check run `scope` of the chosen run's check suite completed `success`, and it holds
-# exactly one notice titled `tested-tree` whose message is that tree. No cache exemption and no second-parent rule.
+# completed `success`, and the chosen one holds exactly one notice titled `tested-tree` whose message is that tree
+# (the aggregate `rust` annotates its own check run). No cache exemption and no second-parent rule.
 # Prints one line: `checked <sha>` (`checked <head> <rust check run id> <tree>` in the head form) or `not_checked <reason>`.
 set -euo pipefail
 
@@ -74,7 +74,10 @@ def run_list():
         die(DOUBT)
     runs = data.get("check_runs")
     total = data.get("total_count")
-    if not isinstance(runs, list) or isinstance(total, bool) or not isinstance(total, int) or total > len(runs):
+    if not isinstance(runs, list) or isinstance(total, bool) or not isinstance(total, int):
+        die(DOUBT)
+    # One page of at most 100; the count must be exactly the runs returned (no hidden page, no invented run).
+    if len(runs) > 100 or total != len(runs):
         die(DOUBT)
     if not all(isinstance(run, dict) for run in runs):
         die(DOUBT)
@@ -82,14 +85,17 @@ def run_list():
 
 
 def of_actions(run, name):
+    """Whether the run is the named run of GitHub Actions (app id 15368). A run of that name whose app cannot be
+    read is a doubt, never silently dropped; a run of another app is ignored."""
     if run.get("name") != name:
         return False
     app = run.get("app")
     if not isinstance(app, dict):
-        return False
-    if "id" in app and app["id"] is not None:
-        return app["id"] == 15368
-    return app.get("slug") == "github-actions"
+        die(DOUBT)
+    app_id = app.get("id")
+    if isinstance(app_id, bool) or not isinstance(app_id, int):
+        die(DOUBT)
+    return app_id == 15368
 
 
 def success_on(run, head):
@@ -113,16 +119,11 @@ if mode == "runs":
     tied = [run for start, run in evidence if start == newest]
     if not all(success_on(run, want) for run in tied):
         die(NOT_PASSED)
-    chosen = max(tied, key=lambda run: run["id"])
-    suite = chosen.get("check_suite")
-    print(chosen["id"], positive_int(suite.get("id") if isinstance(suite, dict) else None))
-elif mode == "scope":
-    scopes = [run for run in run_list() if of_actions(run, "scope")]
-    if len(scopes) != 1 or not success_on(scopes[0], want):
-        die(NOT_PASSED)
-    print(positive_int(scopes[0].get("id")))
+    print(max(run["id"] for run in tied))
 elif mode == "annotations":
-    if not isinstance(data, list) or len(data) >= 100 or not all(isinstance(a, dict) for a in data):
+    # A job holds at most 50 annotations; a list of more than 49 may be cut, and a non-list or a member that is no
+    # object is malformed.
+    if not isinstance(data, list) or len(data) > 49 or not all(isinstance(a, dict) for a in data):
         die(DOUBT)
     notes = [a for a in data if a.get("title") == "tested-tree"]
     if len(notes) != 1 or notes[0].get("annotation_level") != "notice" or notes[0].get("message") != want:
@@ -146,13 +147,10 @@ PY
   }
   rc=0
   read_api "repos/${repo}/commits/${target}/check-runs?check_name=rust&filter=all&per_page=100"
-  picked=$(python3 -I -B -c "$py" runs "$target" <<< "$body") || rc=$?
+  rust_id=$(python3 -I -B -c "$py" runs "$target" <<< "$body") || rc=$?
   settle "$rc"
-  read -r rust_id suite_id <<< "$picked"
-  read_api "repos/${repo}/check-suites/${suite_id}/check-runs?check_name=scope&per_page=100"
-  scope_id=$(python3 -I -B -c "$py" scope "$target" <<< "$body") || rc=$?
-  settle "$rc"
-  read_api "repos/${repo}/check-runs/${scope_id}/annotations?per_page=100"
+  # The evidence is on the check run that concluded the attempt (reruns of a workflow run share one check suite).
+  read_api "repos/${repo}/check-runs/${rust_id}/annotations?per_page=100"
   python3 -I -B -c "$py" annotations "$tested_tree" <<< "$body" || rc=$?
   settle "$rc"
   echo "checked $target $rust_id $tested_tree"

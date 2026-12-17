@@ -1303,7 +1303,7 @@ class WorkflowMarkedRunTest(unittest.TestCase):
         i_id = names.index("      - name: Check the head identity of the dispatched run")
         self.assertIn("actions/checkout@", names[i_id - 1])  # after the checkout of the merge ref
         self.assertEqual(steps[i_id + 1][0], "      - name: Pin the checked-out commit")
-        self.assertEqual(steps[i_id + 2][0], "      - name: Annotate the tested tree")
+        self.assertEqual(steps[i_id + 2][0], "      - name: Read the tested tree")
         self.assertEqual(steps[i_id + 3][0], "      - name: Skip when the tree already passed rust")  # before any skip
         self.assertIn("        if: github.event_name == 'workflow_dispatch'", steps[i_id])
         script = step_script(self.jobs["scope"], "Check the head identity of the dispatched run")
@@ -1379,21 +1379,21 @@ class WorkflowMarkedRunTest(unittest.TestCase):
                     self.assertIn("head_unread", r.stderr)
 
     # spec: specs/ap/ci.md#R11
-    def test_scope_annotates_the_tested_tree_of_the_pinned_commit_after_the_identity_checks_and_passes_it_on(self):
+    def test_scope_reads_the_tested_tree_of_the_pinned_commit_and_hands_it_on_but_annotates_nothing(self):
         scope = self.jobs["scope"]
         steps = job_steps(scope)
         names = [s[0] for s in steps]
-        i = names.index("      - name: Annotate the tested tree")
-        self.assertLess(names.index("      - name: Check the inputs of a dispatched run"), i)
+        i = names.index("      - name: Read the tested tree")
         self.assertEqual(names[i - 1], "      - name: Pin the checked-out commit")  # right after the pin
         self.assertLess(names.index("      - name: Check the head identity of the dispatched run"), i)  # only after the identity checks
         self.assertLess(i, names.index("      - name: Skip when the tree already passed rust"))
         self.assertFalse(any(ln.strip().startswith("if:") for ln in steps[i]))  # every event
-        self.assertEqual(self.text.count("::notice"), 1)
-        script = step_script(scope, "Annotate the tested tree")
-        self.assertIn('echo "::notice title=tested-tree::$tree"', script)
+        # the notice is the aggregate's: reruns share one check suite, and the run that concludes carries the evidence
+        self.assertNotIn("::notice", "\n".join(scope))
+        self.assertNotIn("::warning", self.text)
+        self.assertIn("      tested_tree: ${{ steps.tested-tree.outputs.tree }}", scope)
+        script = step_script(scope, "Read the tested tree")
         self.assertIn("        id: tested-tree", steps[i])
-        # the step names the tree of the pinned commit; the skip step hands that very tree on
         skip = "\n".join(next(s for s in steps if "        id: tree-checked" in s))
         self.assertIn("TESTED_TREE: ${{ steps.tested-tree.outputs.tree }}", skip)
         self.assertEqual(skip.count('"$TESTED_TREE"'), 2)
@@ -1422,16 +1422,41 @@ class WorkflowMarkedRunTest(unittest.TestCase):
                 return subprocess.run(["bash", "-c", script], cwd=repo, env=dict(git_env, PINNED_COMMIT=commit, GITHUB_OUTPUT=str(out)), capture_output=True, text=True)
 
             r = run(git("rev-parse", "HEAD"))
-            self.assertEqual((r.returncode, r.stdout, out.read_text()), (0, f"::notice title=tested-tree::{tree}\n", f"tree={tree}\n"))
+            self.assertEqual((r.returncode, r.stdout, out.read_text()), (0, "", f"tree={tree}\n"))
             # the tree of the pinned commit, not of whatever HEAD is
             self.assertNotEqual(git("rev-parse", f"{one}^{{tree}}"), tree)
             r = run(one)
-            self.assertEqual(r.stdout, f"::notice title=tested-tree::{git('rev-parse', one + '^{tree}')}\n")
+            self.assertEqual(out.read_text(), f"tree={git('rev-parse', one + '^{tree}')}\n")
             for bad in ("", "0" * 40, "not-a-commit"):
                 with self.subTest(commit=bad):
-                    r = run(bad)
-                    self.assertNotEqual(r.returncode, 0)
-                    self.assertEqual(r.stdout, "")
+                    self.assertNotEqual(run(bad).returncode, 0)
+
+    # spec: specs/ap/ci.md#R11
+    def test_the_aggregate_annotates_the_tested_tree_once_after_it_passed_and_guards_it(self):
+        rust = self.jobs["rust"]
+        steps = job_steps(rust)
+        self.assertEqual([s[0] for s in steps], ["      - name: Require the results decided by scope", "      - name: Annotate the tested tree"])
+        self.assertEqual(self.text.count("::notice"), 1)
+        # the guard is in the step that requires the results: a run that did not skip needs 40 hex
+        require = "\n".join(steps[0])
+        self.assertIn("TESTED_TREE: ${{ needs.scope.outputs.tested_tree }}", require)
+        self.assertIn('[[ "$COMMIT" =~ ^[0-9a-f]{40}$ && "$TESTED_TREE" =~ ^[0-9a-f]{40}$ ]] || exit 1', require)
+        # the notice step runs only after the first one passed (no `if`), and says the tree of scope's output
+        self.assertFalse(any(ln.strip().startswith("if:") for ln in steps[1]))
+        self.assertIn("TESTED_TREE: ${{ needs.scope.outputs.tested_tree }}", "\n".join(steps[1]))
+        script = step_script(rust, "Annotate the tested tree")
+        tree = "5" * 40
+
+        def run(value):
+            return subprocess.run(["bash", "-c", script], env=dict(os.environ, TESTED_TREE=value), capture_output=True, text=True)
+
+        r = run(tree)
+        self.assertEqual((r.returncode, r.stdout), (0, f"::notice title=tested-tree::{tree}\n"))
+        # a skipped run annotates the tree its skip was proven for; an unreadable tree is never annotated
+        for bad in ("", "5" * 39, "G" * 40, "5" * 40 + "0", "x\n::notice title=tested-tree::" + tree):
+            with self.subTest(tree=bad):
+                r = run(bad)
+                self.assertEqual((r.returncode, r.stdout), (0, ""))
 
     # spec: specs/ap/ci.md#R10
     def test_the_base_of_a_dispatched_run_is_the_first_parent_of_the_merge_commit_not_an_api_read(self):

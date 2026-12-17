@@ -35,6 +35,7 @@ jobs:
     timeout-minutes: 20
     outputs:
       commit: ${{ steps.pin.outputs.commit }}
+      tested_tree: ${{ steps.tested-tree.outputs.tree }}
       skip: ${{ steps.tree-checked.outputs.skip }}
       run_rust: ${{ steps.scope.outputs.run_rust }}
       engine_changed: ${{ steps.scope.outputs.engine_changed }}
@@ -100,21 +101,20 @@ jobs:
             exit 1
           fi
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
-      - name: Annotate the tested tree
+      - name: Read the tested tree
         id: tested-tree
         shell: bash
         env:
           PINNED_COMMIT: ${{ steps.pin.outputs.commit }}
         run: |
           set -euo pipefail
-          # The evidence of a later skip is keyed by this tree (specs/ap/ci.md R1, R11): one notice on this job,
-          # emitted only after the identity checks and the pin passed.
+          # The evidence of a later skip is keyed by this tree (specs/ap/ci.md R1, R11). The aggregate `rust`, the
+          # check run that concludes this attempt, carries it as the annotation `tested-tree`.
           tree=$(git rev-parse --verify "${PINNED_COMMIT}^{tree}")
           if ! [[ "$tree" =~ ^[0-9a-f]{40}$ ]]; then
             echo "tree_unread@.github/workflows/rust.yml: no tree of ${PINNED_COMMIT}" >&2
             exit 1
           fi
-          echo "::notice title=tested-tree::$tree"
           echo "tree=$tree" >> "$GITHUB_OUTPUT"
       - name: Skip when the tree already passed rust
         id: tree-checked
@@ -556,6 +556,7 @@ jobs:
           SCOPE_RESULT: ${{ needs.scope.result }}
           SKIP: ${{ needs.scope.outputs.skip }}
           COMMIT: ${{ needs.scope.outputs.commit }}
+          TESTED_TREE: ${{ needs.scope.outputs.tested_tree }}
           RUN_RUST: ${{ needs.scope.outputs.run_rust }}
           ENGINE_CHANGED: ${{ needs.scope.outputs.engine_changed }}
           ENGINE_TREE_RESULT: ${{ needs.engine-tree.result }}
@@ -583,7 +584,7 @@ jobs:
               ;;
             false)
               # A run that did not skip needs the commit scope pinned for every job.
-              [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || exit 1
+              [[ "$COMMIT" =~ ^[0-9a-f]{40}$ && "$TESTED_TREE" =~ ^[0-9a-f]{40}$ ]] || exit 1
               case "$RUN_RUST" in
                 true) rust_result=success ;;
                 false) rust_result=skipped ;;
@@ -603,3 +604,15 @@ jobs:
               ;;
             *) exit 1 ;;
           esac
+      - name: Annotate the tested tree
+        shell: bash
+        env:
+          TESTED_TREE: ${{ needs.scope.outputs.tested_tree }}
+        run: |
+          set -euo pipefail
+          # Only a passing aggregate gets here. Reruns of a workflow run share one check suite, so the evidence is
+          # carried by the check run that concludes this attempt: the tree this attempt's jobs checked out (a
+          # skipped run: the tree its skip was proven for, the same tree).
+          if [[ "$TESTED_TREE" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::notice title=tested-tree::$TESTED_TREE"
+          fi
