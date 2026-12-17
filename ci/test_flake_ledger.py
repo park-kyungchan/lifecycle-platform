@@ -1,0 +1,223 @@
+"""Tests of ci/flake-ledger.py (specs/ap/ci.md R10): a temporary checks log and a fake gh on PATH.
+
+Run: python3 -I -B -m unittest discover -s ci -p test_flake_ledger.py
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+SCRIPT = REPO / "ci" / "flake-ledger.py"
+NOW = "2026-12-17T12:00:00Z"
+R = "park-kyungchan/lifecycle-platform"
+
+FAKE_GH = r"""#!/usr/bin/env python3
+import json
+import os
+import sys
+from pathlib import Path
+
+root = Path(os.environ["FAKE_GH_DIR"])
+args = sys.argv[1:]
+with open(root / "calls.log", "a", encoding="utf-8") as f:
+    f.write(json.dumps(args) + "\n")
+if args[:2] == ["run", "list"]:
+    status = args[args.index("--status") + 1]
+    if (root / "list-fails").exists():
+        sys.exit(1)
+    sys.stdout.write((root / f"list-{status}.json").read_text(encoding="utf-8"))
+    sys.exit(0)
+if args[:2] == ["run", "view"] and "--log-failed" in args:
+    attempt = args[args.index("--attempt") + 1] if "--attempt" in args else None
+    name = f"log-{args[2]}" + (f"-{attempt}" if attempt else "") + ".txt"
+    if not (root / name).exists():
+        sys.exit(1)
+    sys.stdout.write((root / name).read_text(encoding="utf-8"))
+    sys.exit(0)
+sys.exit(3)
+"""
+
+
+def line(head, exit_code, end, tests=None, command=("./check", "test"), repository=R, absent=False):
+    obj = {"repository": repository, "head": head, "command": list(command), "exit": exit_code, "end": end}
+    if not absent:
+        obj["failed_tests"] = tests
+    return obj
+
+
+class Ledger(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="flake-ledger."))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.gh = self.root / "gh-state"
+        self.gh.mkdir()
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        (self.bin / "gh").write_text(FAKE_GH, encoding="utf-8")
+        (self.bin / "gh").chmod(0o755)
+        self.log = self.root / "checks.jsonl"
+        self.set_runs([], [])
+
+    def write_log(self, lines, raw=()):
+        text = "".join(json.dumps(x) + "\n" for x in lines) + "".join(r + "\n" for r in raw)
+        self.log.write_text(text, encoding="utf-8")
+
+    def set_runs(self, failed, success):
+        (self.gh / "list-failure.json").write_text(json.dumps(failed), encoding="utf-8")
+        (self.gh / "list-success.json").write_text(json.dumps(success), encoding="utf-8")
+
+    def run_ledger(self, *words, expect=0):
+        env = {"PATH": f"{self.bin}:{os.environ.get('PATH', '/usr/bin:/bin')}", "FAKE_GH_DIR": str(self.gh), "HOME": str(self.root)}
+        done = subprocess.run([sys.executable, "-I", "-B", str(SCRIPT), *words], capture_output=True, text=True, timeout=60,
+                              cwd=self.root, env=env)
+        self.assertEqual(done.returncode, expect, done.stdout + done.stderr)
+        return json.loads(done.stdout) if expect == 0 else done
+
+    def rows_of(self, out):
+        return {(t["test"], t["repository"]): t for t in out["tests"]}
+
+    # spec: specs/ap/ci.md#R10
+    def test_a_failure_with_a_later_pass_of_the_same_head_and_command_is_a_chance_failure(self):
+        self.write_log([
+            line("h1", 1, "2026-12-15T10:00:00Z", ["t_flaky", "t_broken"]),
+            line("h1", 0, "2026-12-15T10:20:00Z"),
+            line("h2", 1, "2026-12-16T10:00:00Z", ["t_flaky"]),
+            line("h2", 0, "2026-12-16T10:30:00Z"),
+            line("h3", 1, "2026-12-16T11:00:00Z", ["t_broken"]),
+            line("h3", 1, "2026-12-16T11:30:00Z", ["t_broken"]),
+        ])
+        out = self.run_ledger(str(self.log), "--now", NOW)
+        self.assertEqual(out["window"]["days"], 7)
+        by = self.rows_of(out)
+        flaky = by[("t_flaky", R)]
+        self.assertEqual((flaky["host_failures"], flaky["ci_failures"], flaky["chance_failures"]), (2, 0, 2))
+        self.assertEqual(flaky["heads"], ["h1", "h2"])
+        self.assertTrue(flaky["quarantine_candidate"])
+        broken = by[("t_broken", R)]
+        self.assertEqual((broken["host_failures"], broken["chance_failures"], broken["heads"]), (3, 1, ["h1"]))
+        self.assertFalse(broken["quarantine_candidate"])
+        self.assertEqual([t["test"] for t in out["tests"]], ["t_flaky", "t_broken"])
+
+    # spec: specs/ap/ci.md#R10
+    def test_a_pass_must_be_later_and_of_the_same_repository_head_and_command(self):
+        self.write_log([
+            line("h1", 0, "2026-12-15T09:00:00Z"),
+            line("h1", 1, "2026-12-15T10:00:00Z", ["t_a"]),
+            line("h2", 1, "2026-12-15T10:00:00Z", ["t_b"], command=("./check", "test")),
+            line("h2", 0, "2026-12-15T11:00:00Z", command=("./check", "python")),
+            line("h3", 1, "2026-12-15T10:00:00Z", ["t_c"]),
+            line("h3", 0, "2026-12-15T11:00:00Z", repository="other/repo"),
+            line("h4", 1, "2026-12-15T10:00:00Z", ["t_d"]),
+            line("h4", 0, "2026-12-15T11:00:00Z"),
+        ])
+        by = self.rows_of(self.run_ledger(str(self.log), "--now", NOW))
+        self.assertEqual({k[0]: v["chance_failures"] for k, v in by.items()}, {"t_a": 0, "t_b": 0, "t_c": 0, "t_d": 1})
+
+    # spec: specs/ap/ci.md#R10
+    def test_the_window_old_lines_and_lines_without_failed_tests_are_left_out(self):
+        self.write_log([
+            line("h1", 1, "2026-12-01T10:00:00Z", ["t_old"]),
+            line("h1", 0, "2026-12-01T10:20:00Z"),
+            line("h2", 1, "2026-12-15T10:00:00Z", None),
+            line("h3", 1, "2026-12-15T10:00:00Z", absent=True),
+            line("h4", 1, "2026-12-15T10:00:00Z", ["t_in"]),
+            line("h4", 0, "2026-12-15T10:10:00Z"),
+        ], raw=["not json at all", '{"end": "2026-12-15T10:00:00Z"}'])
+        out = self.run_ledger(str(self.log), "--now", NOW)
+        self.assertEqual([t["test"] for t in out["tests"]], ["t_in"])
+        self.assertEqual(out["window"]["host_unreadable"], 2)
+        wide = self.run_ledger(str(self.log), "--now", NOW, "--days", "30")
+        self.assertEqual({t["test"] for t in wide["tests"]}, {"t_in", "t_old"})
+        self.assertNotIn("ci", out["window"])
+
+    # spec: specs/ap/ci.md#R10
+    def test_ci_failed_runs_count_by_head_and_a_later_successful_attempt_of_a_run(self):
+        self.write_log([])
+        self.set_runs(
+            failed=[
+                {"databaseId": 11, "headSha": "c1", "createdAt": "2026-12-15T10:00:00Z", "event": "pull_request"},
+                {"databaseId": 12, "headSha": "c2", "createdAt": "2026-12-16T10:00:00Z", "event": "push"},
+                {"databaseId": 13, "headSha": "c3", "createdAt": "2026-12-16T10:00:00Z", "event": "push"},
+                {"databaseId": 14, "headSha": "c4", "createdAt": "2026-11-01T10:00:00Z", "event": "push"},
+            ],
+            success=[
+                {"databaseId": 21, "headSha": "c1", "createdAt": "2026-12-15T11:00:00Z", "event": "pull_request", "attempt": 1},
+                {"databaseId": 22, "headSha": "c5", "createdAt": "2026-12-16T09:00:00Z", "event": "push", "attempt": 2},
+            ],
+        )
+        logs = {
+            "log-11.txt": "rust\ttest\t2026-12-15T10:05:00.123Z test r13_flaky ... FAILED\n"
+                          "rust\ttest\t2026-12-15T10:05:00Z test result: FAILED. 1 passed; 1 failed\n",
+            "log-12.txt": "rust\tpython\t2026-12-16T10:05:00Z FAIL: test_shape (test_mod.Shape.test_shape)\n"
+                          "rust\tpython\t2026-12-16T10:05:01Z ERROR: test_boom (test_mod.Shape.test_boom)\n",
+            "log-13.txt": "rust\ttest\t2026-12-16T10:05:00Z \x1b[31mtest r13_flaky ... FAILED\x1b[0m\n",
+            "log-14.txt": "test t_ancient ... FAILED\n",
+            "log-22-1.txt": "rust\ttest\t2026-12-16T09:05:00Z test r13_flaky ... FAILED\n",
+        }
+        for name, text in logs.items():
+            (self.gh / name).write_text(text, encoding="utf-8")
+        out = self.run_ledger(str(self.log), "--ci", "--now", NOW)
+        by = self.rows_of(out)
+        flaky = by[("r13_flaky", R)]
+        self.assertEqual((flaky["host_failures"], flaky["ci_failures"], flaky["chance_failures"]), (0, 3, 2))
+        self.assertEqual(flaky["heads"], ["c1", "c5"])
+        self.assertTrue(flaky["quarantine_candidate"])
+        shape = by[("test_shape (test_mod.Shape.test_shape)", R)]
+        self.assertEqual((shape["ci_failures"], shape["chance_failures"]), (1, 0))
+        self.assertIn(("test_boom (test_mod.Shape.test_boom)", R), by)
+        self.assertNotIn(("t_ancient", R), by)
+        self.assertNotIn(("result: FAILED. 1 passed; 1 failed", R), by)
+        self.assertEqual(out["window"]["ci"], {"runs_failed": 3, "runs_retried": 1, "unreadable": 0})
+        calls = [json.loads(x) for x in (self.gh / "calls.log").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(calls[0], ["run", "list", "--repo", R, "--status", "failure",
+                                    "--json", "databaseId,headSha,createdAt,event", "--limit", "500"])
+        self.assertTrue(all(c[0] == "run" and c[1] in ("list", "view") for c in calls), calls)
+
+    # spec: specs/ap/ci.md#R10
+    def test_host_and_ci_failures_of_one_test_add_up_in_one_row(self):
+        self.write_log([line("h1", 1, "2026-12-15T10:00:00Z", ["r13_flaky"]), line("h1", 0, "2026-12-15T10:20:00Z")])
+        self.set_runs([{"databaseId": 11, "headSha": "c1", "createdAt": "2026-12-15T10:00:00Z", "event": "push"}],
+                      [{"databaseId": 21, "headSha": "c1", "createdAt": "2026-12-15T11:00:00Z", "event": "push", "attempt": 1}])
+        (self.gh / "log-11.txt").write_text("test r13_flaky ... FAILED\n", encoding="utf-8")
+        out = self.run_ledger(str(self.log), "--ci", "--now", NOW, "--repo", R)
+        self.assertEqual(len(out["tests"]), 1)
+        row = out["tests"][0]
+        self.assertEqual((row["host_failures"], row["ci_failures"], row["chance_failures"], row["quarantine_candidate"]),
+                         (1, 1, 2, True))
+        self.assertEqual(sorted(row["heads"]), ["c1", "h1"])
+
+    # spec: specs/ap/ci.md#R10
+    def test_an_unreadable_run_log_is_counted_and_a_failed_listing_is_an_error(self):
+        self.write_log([])
+        self.set_runs([{"databaseId": 11, "headSha": "c1", "createdAt": "2026-12-15T10:00:00Z", "event": "push"}], [])
+        out = self.run_ledger(str(self.log), "--ci", "--now", NOW)
+        self.assertEqual(out["tests"], [])
+        self.assertEqual(out["window"]["ci"], {"runs_failed": 1, "runs_retried": 0, "unreadable": 1})
+        (self.gh / "list-fails").write_text("", encoding="utf-8")
+        done = self.run_ledger(str(self.log), "--ci", "--now", NOW, expect=1)
+        self.assertEqual(done.stdout, "")
+        self.assertTrue(done.stderr.startswith("gh_failed@flake-ledger:"), done.stderr)
+
+    # spec: specs/ap/ci.md#R10
+    def test_it_writes_nothing_prints_only_the_object_and_names_a_missing_log(self):
+        self.write_log([line("h1", 1, "2026-12-15T10:00:00Z", ["t_a"]), line("h1", 0, "2026-12-15T10:20:00Z")])
+        before = {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
+        done = subprocess.run([sys.executable, "-I", "-B", str(SCRIPT), str(self.log), "--now", NOW], capture_output=True,
+                              text=True, cwd=self.root)
+        self.assertEqual(done.stderr, "")
+        self.assertEqual(set(json.loads(done.stdout)), {"window", "tests"})
+        self.assertEqual({p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()}, before)
+        missing = self.run_ledger(str(self.root / "absent.jsonl"), "--now", NOW, expect=1)
+        self.assertEqual(missing.stdout, "")
+        self.assertEqual(missing.stderr.count("\n"), 1)
+        for bad in (["--days", "0"], ["--days", "x"], ["--now", "soon"], ["--nope"]):
+            self.assertEqual(self.run_ledger(str(self.log), *bad, expect=2).stdout, "", bad)
+
+
+if __name__ == "__main__":
+    unittest.main()
