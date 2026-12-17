@@ -26,4 +26,4 @@ Design basis (corpus citations):
 
 ## Not included
 
-- No self-hosted runner, no change of the required checks of a ruleset, no selection of single tests inside a job.
+- No self-hosted runner, no change of the required checks of a ruleset, no selection of single tests inside a job but the quarantine of `specs/ap/check.md` R37.
