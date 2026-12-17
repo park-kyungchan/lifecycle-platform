@@ -3,7 +3,7 @@
 //! domain's views, read as tokens, its functions, joins and `:name`
 //! bindings rewritten, its literals and identifiers kept.
 use crate::ddl::{pg_ident, quoted};
-use ont_core::schema::{MAX_SQL_BYTES, Schema, valid_name};
+use ont_core::schema::{MAX_SQL_BYTES, PropertyType, ScalarType, Schema, valid_name};
 use ont_sql::{SQL_FUNCTIONS, SelectRefusal};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -116,6 +116,31 @@ const NILADIC_FUNCTIONS: &[&str] = &[
     "session_user",
     "system_user",
     "user",
+];
+/// Words after a column that end it as a whole condition (R19): `THEN`,
+/// `AND`, `OR`, `END`, and the words that end its clause.
+const END_CONDITION: &[&str] = &[
+    "then",
+    "and",
+    "or",
+    "end",
+    "where",
+    "group",
+    "having",
+    "order",
+    "limit",
+    "offset",
+    "union",
+    "except",
+    "intersect",
+    "window",
+    "join",
+    "inner",
+    "left",
+    "right",
+    "full",
+    "cross",
+    "natural",
 ];
 /// Words that end a FROM clause at their depth.
 const END_FROM: &[&str] = &[
@@ -426,6 +451,110 @@ struct Rewrite {
     slots: BTreeMap<String, usize>,
     /// The views the text reads, as the FROM clauses name them.
     read: RefCell<BTreeSet<String>>,
+    /// Per table alias (or view name), its properties of base `boolean` (R19).
+    boolean: BTreeMap<String, BTreeSet<String>>,
+    /// The names whose `.key` the text names (R17).
+    keyed: BTreeSet<String>,
+}
+
+/// The base scalar of a property type, through a value type.
+fn base(schema: &Schema, ty: &PropertyType) -> Option<ScalarType> {
+    match ty {
+        PropertyType::Scalar(s) => Some(*s),
+        PropertyType::ValueType(v) => schema.value_types.get(&v.value_type).map(|d| d.base),
+        _ => None,
+    }
+}
+
+/// A word or quoted identifier, lowercased.
+fn name_at(t: &[Tok], i: Option<usize>) -> Option<String> {
+    match i.and_then(|i| t.get(i)) {
+        Some(Tok::Word(w) | Tok::Ident(w)) => Some(w.to_ascii_lowercase()),
+        _ => None,
+    }
+}
+
+/// Per alias or view name of an object view, the properties of base
+/// `boolean` in every object type the name stands for in the text; a name
+/// that is also the alias of anything else stands for no view (R19).
+fn boolean_columns(schema: &Schema, t: &[Tok]) -> BTreeMap<String, BTreeSet<String>> {
+    let mut types: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut other: BTreeSet<String> = BTreeSet::new();
+    for k in (0..t.len()).filter(|k| t.get(*k) != Some(&Tok::Space)) {
+        let (next, before) = (sig(t, k + 1), prev_sig(t, k));
+        let table = !is_punct(t, next, ".") && !is_punct(t, next, "(") && !is_punct(t, before, ".");
+        let view = name_at(t, Some(k))
+            .filter(|_| table)
+            .and_then(|n| Some((n.strip_prefix("object_")?.to_string(), n)))
+            .filter(|(ty, _)| schema.object_types.contains_key(ty));
+        let after_as = word(t, next).as_deref() == Some("as");
+        let alias_at = if after_as {
+            next.and_then(|j| sig(t, j + 1))
+        } else {
+            next
+        };
+        let alias = match alias_at.and_then(|j| t.get(j)) {
+            Some(Tok::Word(w))
+                if after_as || !AFTER_TABLE.contains(&w.to_ascii_lowercase().as_str()) =>
+            {
+                Some(w.to_ascii_lowercase())
+            }
+            Some(Tok::Ident(s)) => Some(s.to_ascii_lowercase()),
+            _ => None,
+        };
+        if let Some((ty, n)) = view {
+            types.entry(n).or_default().insert(ty.clone());
+            if let Some(a) = alias {
+                types.entry(a).or_default().insert(ty);
+            }
+        } else if let Some(a) = alias.filter(|_| after_as || is_punct(t, Some(k), ")")) {
+            // The alias of a subquery, a json_each, a column or a cast type.
+            other.insert(a);
+        }
+    }
+    let boolean_of = |ty: &String| -> BTreeSet<String> {
+        schema.object_types.get(ty).map_or_else(BTreeSet::new, |o| {
+            o.properties
+                .iter()
+                .filter(|(_, p)| base(schema, &p.ty) == Some(ScalarType::Boolean))
+                .map(|(name, _)| name.to_ascii_lowercase())
+                .collect()
+        })
+    };
+    types
+        .into_iter()
+        .filter(|(n, _)| !other.contains(n))
+        .filter_map(|(n, tys)| {
+            let mut each = tys.iter().map(boolean_of);
+            let first = each.next()?;
+            let cols: BTreeSet<String> =
+                each.fold(first, |c, own| c.intersection(&own).cloned().collect());
+            (!cols.is_empty()).then_some((n, cols))
+        })
+        .collect()
+}
+
+/// The names whose `.key` the text names (`<name>.key`), lowercased (R17).
+fn keyed_names(t: &[Tok]) -> BTreeSet<String> {
+    (0..t.len())
+        .filter(|k| !is_punct(t, prev_sig(t, *k), "."))
+        .filter(|k| is_punct(t, sig(t, k + 1), "."))
+        .filter(|k| {
+            let dot = sig(t, k + 1).unwrap_or(*k);
+            name_at(t, sig(t, dot + 1)).as_deref() == Some("key")
+        })
+        .filter_map(|k| name_at(t, Some(k)))
+        .collect()
+}
+
+/// The name and the argument tokens of a call that is the whole of `t`.
+fn whole_call(t: &[Tok]) -> Option<(String, &[Tok])> {
+    let first = sig(t, 0)?;
+    let open = sig(t, first + 1).filter(|o| is_punct(t, Some(*o), "("))?;
+    let end = close(t, open).ok()?;
+    let name = word(t, Some(first))?;
+    (sig(t, end + 1).is_none() && !KEYWORDS.contains(&name.as_str()))
+        .then(|| (name, &t[open + 1..end]))
 }
 
 #[derive(Default)]
@@ -445,6 +574,9 @@ impl Rewrite {
     fn seq_with(&self, t: &[Tok], mut st: Clause) -> Result<String, SelectRefusal> {
         let (mut out, mut operand, mut i) = (String::new(), false, 0);
         let mut prev = String::new();
+        // Open CASEs of this depth (true when searched), BETWEENs awaiting
+        // their AND, and whether the last AND was a BETWEEN's (R19).
+        let (mut cases, mut between, mut and_between) = (Vec::<bool>::new(), 0usize, false);
         while let Some(tok) = t.get(i) {
             if !matches!(tok, Tok::Space | Tok::Word(_)) {
                 prev.clear();
@@ -533,6 +665,24 @@ impl Rewrite {
                         (operand, i) = (true, end + 1);
                         continue;
                     }
+                    if let Some((col, end)) = self.boolean_condition(t, i, &cases, and_between) {
+                        out.push_str(&format!("({w}.{col} <> 0)"));
+                        (operand, i) = (true, end + 1);
+                        prev.clear();
+                        continue;
+                    }
+                    match lw.as_str() {
+                        "case" => cases.push(word(t, next).as_deref() == Some("when")),
+                        "end" => {
+                            cases.pop();
+                        }
+                        "between" => between += 1,
+                        "and" => {
+                            and_between = between > 0;
+                            between = between.saturating_sub(1);
+                        }
+                        _ => {}
+                    }
                     match lw.as_str() {
                         "select" => st = Clause::default(),
                         "from" => (st.in_from, st.expect_table) = (true, true),
@@ -596,7 +746,7 @@ impl Rewrite {
 
     /// One table of a FROM clause, its alias, and what follows (R17).
     fn table(&self, t: &[Tok], i: usize, out: &mut String) -> Result<usize, SelectRefusal> {
-        let mut func = false;
+        let mut func = None;
         let mut i = match &t[i] {
             Tok::Punct(p) if p == "(" => {
                 let end = close(t, i)?;
@@ -636,8 +786,7 @@ impl Rewrite {
                     }
                     let open = next.unwrap_or(i);
                     let end = close(t, open)?;
-                    out.push_str(&self.json_each(&t[open + 1..end])?);
-                    func = true;
+                    func = Some(self.json_each(&t[open + 1..end])?);
                     end + 1
                 } else {
                     if !self.views.contains(&name) {
@@ -665,11 +814,23 @@ impl Rewrite {
             _ if has_as => return Err(prepare("an alias is expected after AS")),
             _ => None,
         };
+        let keyed = j
+            .and_then(|j| name_at(t, Some(j)))
+            .filter(|_| alias.is_some())
+            .is_some_and(|a| self.keyed.contains(&a));
+        match (&func, &alias) {
+            // SQLite's key of an array element is its 0-based index (R17).
+            (Some(call), Some(a)) if keyed => out.push_str(&format!(
+                "LATERAL (SELECT {a}.value, {a}.ordinality - 1 AS key FROM {call} WITH ORDINALITY AS {a}(value, ordinality))"
+            )),
+            (Some(call), _) => out.push_str(call),
+            (None, _) => {}
+        }
         if let (Some(a), Some(j)) = (&alias, j) {
             out.push_str(&format!(" AS {a}"));
             i = j + 1;
         }
-        if func {
+        if func.is_some() && !keyed {
             out.push_str(if alias.is_some() {
                 "(value)"
             } else {
@@ -720,12 +881,100 @@ impl Rewrite {
         ))
     }
 
+    /// `<alias>.<column>` at `i` standing as a whole condition (after
+    /// `WHERE`, `ON`, `HAVING`, a searched `CASE`'s `WHEN`, an `AND` not of
+    /// `BETWEEN`, `OR`, a `NOT` not of `IS NOT`; before `THEN`, `AND`, `OR`,
+    /// `END` or the end of its clause) whose column is a property of base
+    /// `boolean`: the column as written and the index of its token (R19).
+    fn boolean_condition(
+        &self,
+        t: &[Tok],
+        i: usize,
+        cases: &[bool],
+        and_between: bool,
+    ) -> Option<(String, usize)> {
+        let alias = word(t, Some(i))?;
+        let dot = sig(t, i + 1).filter(|d| is_punct(t, Some(*d), "."))?;
+        let col = sig(t, dot + 1)?;
+        let Some(Tok::Word(written)) = t.get(col) else {
+            return None;
+        };
+        let name = written.to_ascii_lowercase();
+        if is_punct(t, sig(t, col + 1), ".") || is_punct(t, sig(t, col + 1), "(") {
+            return None;
+        }
+        if !self.boolean.get(&alias).is_some_and(|c| c.contains(&name)) {
+            return None;
+        }
+        let before = prev_sig(t, i);
+        let after_ok = match word(t, before).as_deref() {
+            Some("where" | "having" | "on" | "or") => true,
+            Some("when") => cases.last() == Some(&true),
+            Some("and") => !and_between,
+            Some("not") => word(t, before.and_then(|b| prev_sig(t, b))).as_deref() != Some("is"),
+            _ => false,
+        };
+        let next = sig(t, col + 1);
+        let end_ok =
+            next.is_none() || word(t, next).is_some_and(|w| END_CONDITION.contains(&w.as_str()));
+        (after_ok && end_ok).then(|| (written.clone(), col))
+    }
+
+    /// The argument of `sum`, `avg` or `total` when it is a `json_extract`,
+    /// or a `coalesce` or `ifnull` with a `json_extract` among its
+    /// arguments: each such `json_extract` as `numeric` (R18).
+    fn numeric(&self, arg: &[Tok]) -> Result<Option<String>, SelectRefusal> {
+        let extract = |a: &[Tok]| -> Result<Option<String>, SelectRefusal> {
+            match whole_call(a) {
+                Some((n, inner)) if n == "json_extract" => match split_args(inner).as_slice() {
+                    [x, p] => Ok(Some(format!(
+                        "CAST(CAST({} AS jsonb) #>> {} AS numeric)",
+                        self.seq(x)?.trim(),
+                        json_path(p)?
+                    ))),
+                    _ => Ok(None),
+                },
+                _ => Ok(None),
+            }
+        };
+        if let Some(x) = extract(arg)? {
+            return Ok(Some(x));
+        }
+        let Some((n, inner)) = whole_call(arg) else {
+            return Ok(None);
+        };
+        let parts = split_args(inner);
+        if !(n == "coalesce" || (n == "ifnull" && parts.len() == 2)) {
+            return Ok(None);
+        }
+        let mut fired = false;
+        let mut out = Vec::new();
+        for p in parts {
+            match extract(p)? {
+                Some(x) => {
+                    fired = true;
+                    out.push(x);
+                }
+                None => out.push(self.seq(p)?.trim().to_string()),
+            }
+        }
+        Ok(fired.then(|| format!("coalesce({})", out.join(", "))))
+    }
+
     /// A call of a function of `SQL_FUNCTIONS` (R18).
     fn call(&self, name: &str, inner: &[Tok]) -> Result<String, SelectRefusal> {
         if !SQL_FUNCTIONS.contains(&name) {
             return Err(denied("function", name));
         }
         let raw = split_args(inner);
+        if let ("sum" | "avg" | "total", [arg]) = (name, raw.as_slice())
+            && let Some(x) = self.numeric(arg)?
+        {
+            return Ok(match name {
+                "total" => format!("CAST(coalesce(sum({x}), 0) AS double precision)"),
+                _ => format!("{name}({x})"),
+            });
+        }
         let args = raw
             .iter()
             .map(|a| self.seq(a).map(|s| s.trim().to_string()))
@@ -860,6 +1109,8 @@ pub fn translate_select_views(
             .map(|(i, p)| (p.clone(), i + 1))
             .collect(),
         read: RefCell::new(BTreeSet::new()),
+        boolean: boolean_columns(schema, &t),
+        keyed: keyed_names(&t),
     };
     let sql = rewrite.seq(&t)?.trim().to_string();
     Ok((TranslatedSql { sql, params }, rewrite.read.into_inner()))
