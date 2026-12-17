@@ -2,7 +2,7 @@
 //! R15 to R20), on a synthetic schema and on every function of kind sql of
 //! the corpus and work schemas.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-use ont_core::schema::{FunctionKind, MAX_SQL_BYTES, Schema};
+use ont_core::schema::{FunctionKind, MAX_SQL_BYTES, PropertyType, ScalarType, Schema};
 use ont_pg::{TranslatedSql, translate_select, translate_select_views};
 use ont_sql::SelectRefusal;
 use serde_json::json;
@@ -692,4 +692,292 @@ fn names_the_views_a_text_reads() {
             .1
             .is_empty()
     );
+}
+
+/// A schema with boolean properties: `flag_task.done` (boolean),
+/// `flag_task.open` (value type of base boolean) and `flag_note.done`
+/// (string).
+fn flags() -> Schema {
+    let v = json!({"format":"ontology-schema/v1","domain":"flag","version":1,
+        "namespace":{"instance":"test","account":"root"},
+        "value_types":{"yes_no":{"base":"boolean"}},
+        "object_types":{
+            "flag_task":{"owner":"ontology","primary_key":{"from":"$action_id"},
+                "properties":{"done":{"type":"boolean","required":true},
+                    "open":{"type":{"value_type":"yes_no"},"required":false},
+                    "n":{"type":"integer","required":false},
+                    "label":{"type":"string","required":false}}},
+            "flag_note":{"owner":"ontology","primary_key":{"from":"$action_id"},
+                "properties":{"done":{"type":"string","required":false}}}},
+        "link_types":{}});
+    Schema::parse(v.to_string().as_bytes()).unwrap()
+}
+fn flag(sql: &str) -> String {
+    let order = vec!["a".to_string()];
+    translate_select(&flags(), "ont_flag", sql, &order)
+        .unwrap()
+        .sql
+}
+const FT: &str = "\"ont_flag\".\"object_flag_task\"";
+const FN: &str = "\"ont_flag\".\"object_flag_note\"";
+
+/// The schema with every boolean property and value type made integer: the
+/// views are the same, and the rule of R19 cannot fire.
+fn without_booleans(schema: &Schema) -> Schema {
+    let mut s = schema.clone();
+    for v in s.value_types.values_mut() {
+        if v.base == ScalarType::Boolean {
+            v.base = ScalarType::Integer;
+        }
+    }
+    for o in s.object_types.values_mut() {
+        for p in o.properties.values_mut() {
+            if p.ty == PropertyType::Scalar(ScalarType::Boolean) {
+                p.ty = PropertyType::Scalar(ScalarType::Integer);
+            }
+        }
+    }
+    s
+}
+
+/// Whether a `json_extract` was cast to `numeric` (R18): a path literal
+/// after `#>> ` and before ` AS numeric)`.
+fn numeric_extract(sql: &str) -> bool {
+    let parts: Vec<&str> = sql.split('\'').collect();
+    (1..parts.len().saturating_sub(1))
+        .step_by(2)
+        .any(|i| parts[i - 1].ends_with("#>> ") && parts[i + 1].starts_with(" AS numeric)"))
+}
+
+fn repo_function(name: &str) -> TranslatedSql {
+    let all = repo_functions();
+    let (_, schema, pg, sql, order) = all.iter().find(|f| f.0 == name).unwrap();
+    translate_select(schema, pg, sql, order).unwrap_or_else(|e| panic!("{name}: {e:?}"))
+}
+
+// spec: specs/ont/store-pg.md#R18
+// spec: specs/ont/store-pg.md#R20
+#[test]
+fn json_extract_in_a_sum_is_numeric() {
+    let n = "CAST(CAST(t.title AS jsonb) #>> '{n}' AS numeric)";
+    let from = format!("FROM {T} AS t");
+    let cases = [
+        (
+            "SELECT sum(json_extract(t.title, '$.n')) FROM object_desk_task AS t",
+            format!("SELECT sum({n}) {from}"),
+        ),
+        (
+            "SELECT AVG(json_extract(t.title, '$.n')) FROM object_desk_task AS t",
+            format!("SELECT avg({n}) {from}"),
+        ),
+        (
+            "SELECT total(json_extract(t.title, '$.n')) FROM object_desk_task AS t",
+            format!("SELECT CAST(coalesce(sum({n}), 0) AS double precision) {from}"),
+        ),
+        (
+            "SELECT sum(coalesce(json_extract(t.title, '$.n'), :a, 0)) FROM object_desk_task AS t",
+            format!("SELECT sum(coalesce({n}, $1, 0)) {from}"),
+        ),
+        (
+            "SELECT coalesce(sum(ifnull(json_extract(t.title, '$.n'), 0)), 0) FROM object_desk_task AS t",
+            format!("SELECT coalesce(sum(coalesce({n}, 0)), 0) {from}"),
+        ),
+    ];
+    for (sql, want) in &cases {
+        assert_eq!(ok(sql), *want, "{sql}");
+        assert!(numeric_extract(&ok(sql)), "{sql}");
+    }
+    // Any other use keeps the text of R18.
+    let text = "(CAST(t.title AS jsonb) #>> '{n}')";
+    for sql in [
+        "SELECT json_extract(t.title, '$.n') FROM object_desk_task AS t",
+        "SELECT sum(json_extract(t.title, '$.n') + 1) FROM object_desk_task AS t",
+        "SELECT sum(CAST(json_extract(t.title, '$.n') AS INTEGER)) FROM object_desk_task AS t",
+        "SELECT max(json_extract(t.title, '$.n')) FROM object_desk_task AS t",
+        "SELECT count(json_extract(t.title, '$.n')) FROM object_desk_task AS t",
+        "SELECT coalesce(json_extract(t.title, '$.n'), 0) FROM object_desk_task AS t",
+        "SELECT sum(coalesce(t.due, 0)), sum(abs(json_extract(t.title, '$.n'))) FROM object_desk_task AS t",
+        "SELECT sum(coalesce(json_extract(t.title, '$.n'), 0) + 1) FROM object_desk_task AS t",
+        "SELECT 'sum(json_extract(t.title, ''$.n''))' FROM object_desk_task AS t",
+    ] {
+        let out = ok(sql);
+        assert!(!numeric_extract(&out), "{sql}: {out}");
+        assert!(!out.contains("AS numeric"), "{sql}: {out}");
+        assert!(out.contains(text) || out.contains("'sum("), "{sql}: {out}");
+    }
+    let cost = repo_function("sql_cost_by_role");
+    assert_eq!(
+        cost,
+        TranslatedSql {
+            sql: "SELECT r.role AS role, count(DISTINCT r._key) AS runs, concat(round(CAST(coalesce(coalesce(sum(coalesce(CAST(CAST(d.value AS jsonb) #>> '{usd_micros}' AS numeric), r.settled_usd_micros, 0)), 0) / 1000000.0, 0) AS numeric), 6)) AS usd, coalesce(sum(coalesce(CAST(CAST(d.value AS jsonb) #>> '{messages}' AS numeric), 0)), 0) AS messages FROM \"work\".\"object_run\" AS r LEFT JOIN jsonb_array_elements_text(CASE WHEN jsonb_typeof(CAST(coalesce(r.days, '[]') AS jsonb)) = 'array' THEN CAST(coalesce(r.days, '[]') AS jsonb) ELSE CAST('[]' AS jsonb) END) AS d(value) ON TRUE WHERE ($1 IS NULL OR coalesce((CAST(d.value AS jsonb) #>> '{day}'), substr(CAST(r.started_at AS text), 1, 10)) >= $1) AND ($2 IS NULL OR coalesce((CAST(d.value AS jsonb) #>> '{day}'), substr(CAST(r.started_at AS text), 1, 10)) <= $2) GROUP BY r.role ORDER BY coalesce(sum(coalesce(CAST(CAST(d.value AS jsonb) #>> '{usd_micros}' AS numeric), r.settled_usd_micros, 0)), 0) DESC, role ASC".into(),
+            params: vec!["since".into(), "until".into()],
+        }
+    );
+}
+
+// spec: specs/ont/store-pg.md#R19
+#[test]
+fn boolean_column_as_condition_compares_with_zero() {
+    let cases = [
+        (
+            "SELECT 1 FROM object_flag_task AS f WHERE f.done",
+            format!("SELECT 1 FROM {FT} AS f WHERE (f.done <> 0)"),
+        ),
+        (
+            "SELECT CASE WHEN f.done THEN 'y' WHEN f.n > 0 THEN 'n' ELSE '' END FROM object_flag_task f",
+            format!(
+                "SELECT CASE WHEN (f.done <> 0) THEN 'y' WHEN f.n > 0 THEN 'n' ELSE '' END FROM {FT} AS f"
+            ),
+        ),
+        (
+            "SELECT 1 FROM object_flag_task AS f WHERE f.n > 0 AND f.open OR NOT f.done ORDER BY 1",
+            format!(
+                "SELECT 1 FROM {FT} AS f WHERE f.n > 0 AND (f.open <> 0) OR NOT (f.done <> 0) ORDER BY 1"
+            ),
+        ),
+        (
+            "SELECT 1 FROM object_flag_task AS f JOIN object_flag_task AS g ON g.done WHERE (f.n = 1 AND F.Done)",
+            format!(
+                "SELECT 1 FROM {FT} AS f JOIN {FT} AS g ON (g.done <> 0) WHERE (f.n = 1 AND (F.Done <> 0))"
+            ),
+        ),
+        (
+            "SELECT 1 FROM object_flag_task WHERE object_flag_task.done GROUP BY 1",
+            format!("SELECT 1 FROM {FT} WHERE (object_flag_task.done <> 0) GROUP BY 1"),
+        ),
+        (
+            "SELECT count(*) FROM object_flag_task AS f GROUP BY f.done HAVING f.done",
+            format!("SELECT count(*) FROM {FT} AS f GROUP BY f.done HAVING (f.done <> 0)"),
+        ),
+    ];
+    for (sql, want) in &cases {
+        assert_eq!(flag(sql), *want, "{sql}");
+    }
+    // A column compared explicitly, written elsewhere, not boolean in every
+    // type its alias names, or under an alias of something else is kept.
+    for sql in [
+        "SELECT f.done, f.open AS o FROM object_flag_task AS f",
+        "SELECT 1 FROM object_flag_task AS f WHERE f.done = 1",
+        "SELECT 1 FROM object_flag_task AS f WHERE f.done IS NULL",
+        "SELECT 1 FROM object_flag_task AS f WHERE f.done <> 0 AND f.open == 1",
+        "SELECT 1 FROM object_flag_task AS f WHERE f.n BETWEEN 0 AND f.done",
+        "SELECT 1 FROM object_flag_task AS f WHERE f.n AND f.label",
+        "SELECT 1 FROM object_flag_task AS f WHERE f.done + 0 > 0",
+        "SELECT CASE f.n WHEN f.done THEN 'y' END FROM object_flag_task AS f",
+        "SELECT 1 FROM object_flag_task AS a WHERE a.done UNION ALL SELECT 1 FROM object_flag_note AS a WHERE a.done",
+        "SELECT 1 AS f FROM object_flag_task AS f WHERE f.done",
+        "SELECT 1 FROM object_flag_task AS f WHERE f.done AND EXISTS (SELECT 1 FROM json_each(f.label) AS f)",
+        "SELECT 1 FROM object_flag_task AS f WHERE 'f.done' = \"f\".done",
+    ] {
+        let out = flag(sql);
+        assert!(!out.contains("<> 0)"), "{sql}: {out}");
+    }
+    assert_eq!(
+        flag("SELECT 1 FROM object_flag_task AS f WHERE f.n IS NOT f.done"),
+        format!("SELECT 1 FROM {FT} AS f WHERE f.n IS DISTINCT FROM f.done")
+    );
+    assert_eq!(
+        flag("SELECT 1 FROM object_flag_note AS n WHERE n.done = 'x'"),
+        format!("SELECT 1 FROM {FN} AS n WHERE n.done = 'x'")
+    );
+    let all = repo_functions();
+    let (_, schema, pg, sql, order) = all.iter().find(|f| f.0 == "sql_merge_flow").unwrap();
+    let merge = translate_select(schema, pg, sql, order).unwrap();
+    let kept = translate_select(&without_booleans(schema), pg, sql, order).unwrap();
+    assert!(
+        merge.sql.contains("SELECT 'overlap', CASE WHEN (m.overlap_guarded <> 0) THEN 'guarded' WHEN m.overlap_files > 0 THEN 'files' ELSE 'none' END, count(*), 0 FROM \"work\".\"object_merge\" AS m WHERE m.outcome = 'landed'"),
+        "{}",
+        merge.sql
+    );
+    assert_eq!(
+        merge.sql,
+        kept.sql.replace(
+            "CASE WHEN m.overlap_guarded THEN",
+            "CASE WHEN (m.overlap_guarded <> 0) THEN"
+        )
+    );
+    assert_eq!(merge.sql.matches("<> 0)").count(), 1, "{}", merge.sql);
+    assert_eq!(merge.params, ["repository", "since", "until"]);
+}
+
+// spec: specs/ont/store-pg.md#R17
+#[test]
+fn json_each_key_is_the_zero_based_index() {
+    let tags = "jsonb_array_elements_text(CASE WHEN jsonb_typeof(CAST(t.tags AS jsonb)) = 'array' THEN CAST(t.tags AS jsonb) ELSE CAST('[]' AS jsonb) END)";
+    let keyed = |a: &str| {
+        format!(
+            "LATERAL (SELECT {a}.value, {a}.ordinality - 1 AS key FROM {tags} WITH ORDINALITY AS {a}(value, ordinality)) AS {a}"
+        )
+    };
+    assert_eq!(
+        ok(
+            "SELECT d.key, d.value FROM object_desk_task AS t JOIN json_each(t.tags) AS d ORDER BY d.key"
+        ),
+        format!(
+            "SELECT d.key, d.value FROM {T} AS t JOIN {} ON TRUE ORDER BY d.key",
+            keyed("d")
+        )
+    );
+    assert_eq!(
+        ok(
+            "SELECT (SELECT e.value FROM json_each(t.tags) e WHERE e.key > 0 ORDER BY e.key LIMIT 1) FROM object_desk_task AS t"
+        ),
+        format!(
+            "SELECT (SELECT e.value FROM {} WHERE e.key > 0 ORDER BY e.key LIMIT 1) FROM {T} AS t",
+            keyed("e")
+        )
+    );
+    // A json_each whose `.key` is not named keeps its form.
+    assert_eq!(
+        ok("SELECT d.value FROM object_desk_task AS t JOIN json_each(t.tags) AS d ORDER BY t.key"),
+        format!("SELECT d.value FROM {T} AS t JOIN {tags} AS d(value) ON TRUE ORDER BY t.key")
+    );
+    assert_eq!(
+        ok("SELECT 'd.key', d.value FROM object_desk_task AS t, json_each(t.tags) AS d"),
+        format!("SELECT 'd.key', d.value FROM {T} AS t, {tags} AS d(value)")
+    );
+    let next = repo_function("sql_next_units");
+    assert!(
+        next.sql.contains("(SELECT (CAST(d.value AS jsonb) #>> '{native_key}') FROM LATERAL (SELECT d.value, d.ordinality - 1 AS key FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(CAST(u.depends_on AS jsonb)) = 'array' THEN CAST(u.depends_on AS jsonb) ELSE CAST('[]' AS jsonb) END) WITH ORDINALITY AS d(value, ordinality)) AS d WHERE NOT EXISTS (SELECT 1 FROM \"work\".\"object_unit\" AS du WHERE du._key = (CAST(d.value AS jsonb) #>> '{native_key}') AND du.state IN ('merged', 'done')) ORDER BY d.key ASC LIMIT 1) AS dep_key"),
+        "{}",
+        next.sql
+    );
+    assert_eq!(next.sql.matches("ORDINALITY").count(), 1, "{}", next.sql);
+    assert!(
+        next.sql.contains(
+            "ELSE CAST('[]' AS jsonb) END) AS y(value) ON TRUE JOIN jsonb_array_elements_text("
+        ),
+        "{}",
+        next.sql
+    );
+}
+
+// spec: specs/ont/store-pg.md#R17
+// spec: specs/ont/store-pg.md#R18
+// spec: specs/ont/store-pg.md#R19
+// spec: specs/ont/store-pg.md#R20
+#[test]
+fn the_three_rules_fire_on_their_functions_only() {
+    let fire = ["sql_cost_by_role", "sql_merge_flow", "sql_next_units"];
+    let all = repo_functions();
+    for f in fire {
+        assert!(all.iter().any(|a| a.0 == f), "{f}");
+    }
+    for (name, schema, pg, sql, order) in &all {
+        let t = translate_select(schema, pg, sql, order).unwrap();
+        let kept = translate_select(&without_booleans(schema), pg, sql, order).unwrap();
+        let outside: String = t.sql.split('\'').step_by(2).collect();
+        let fired = [
+            outside.to_ascii_lowercase().contains("ordinality"),
+            numeric_extract(&t.sql),
+            t != kept,
+        ];
+        let want = [
+            name == "sql_next_units",
+            name == "sql_cost_by_role",
+            name == "sql_merge_flow",
+        ];
+        assert_eq!(fired, want, "{name}: {}", t.sql);
+        assert_eq!(t.params, kept.params, "{name}");
+    }
 }
