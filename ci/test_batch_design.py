@@ -84,11 +84,11 @@ def user_text(line):
     return v["request"]["contents"][0]["parts"][0]["text"]
 
 
-def claude_result(key, text, kind="succeeded"):
+def claude_result(key, text, kind="succeeded", stop="end_turn"):
     if kind != "succeeded":
         return canon({"custom_id": key, "result": {"type": kind}})
     return canon({"custom_id": key, "result": {"type": "succeeded", "message": {
-        "model": "x", "stop_reason": "end_turn", "content": [{"type": "text", "text": text}]}}})
+        "model": "x", "stop_reason": stop, "content": [{"type": "text", "text": text}]}}})
 
 
 def vertex_result(key, text, error=False):
@@ -183,7 +183,9 @@ class Base(unittest.TestCase):
             b = self.bodies.index(user)
             per[b] = per.get(b, 0) + 1
             kind, text = decide(b, per[b])
-            if model.startswith("claude-"):
+            if model.startswith("claude-") and kind == "cut":
+                out.append(claude_result(key_of(line), text, stop="max_tokens"))
+            elif model.startswith("claude-"):
                 out.append(claude_result(key_of(line), text, "succeeded" if kind == "ok" else kind))
             else:
                 out.append(vertex_result(key_of(line), text, error=kind != "ok"))
@@ -732,6 +734,202 @@ class Score(Base):
         bad.write_text("{}\n")
         self.assertEqual(self.run_program("agree", bad), (2, {"status": "score_unreadable"}))
         self.assertEqual(self.run_program("agree", outs[0], outs[0]), (2, {"status": "usage"}))
+
+
+class Cut(Base):
+    """An answer that stopped at max_tokens is unmeasured, not incorrect (R13 to R16)."""
+    N = "2000"
+
+    def setUp(self):
+        self.log = self.fresh("ont").with_suffix(".log")
+        self.ont = self.tmp / "fake-ont"
+        if not self.ont.exists():
+            self.ont.write_text(FAKE_ONT)
+            self.ont.chmod(0o755)
+
+    def decide(self, b, s):
+        row = self.index[b]
+        good = answer_text(row["construct"], [ANTI + ":19-28"], "GOOD")
+        if b == 0:
+            return ("cut", "partial GOOD")
+        if b == 1:
+            return ("cut", "partial") if s == 3 else ("ok", good)
+        if b == 2:
+            return [("ok", good), ("ok", answer_text(row["construct"], [ANTI + ":19-28"], "BAD")),
+                    ("cut", "partial")][s - 1]
+        if b == 3:
+            return ("cut", "partial") if s == 3 else ("ok", answer_text(row["construct"], [ANTI + ":19-28"], "BAD"))
+        return "ok", good
+
+    def first_round(self, model="claude-opus-5-5", judge="gemini-4-carbon"):
+        _, lines = self.build(model, 3, None, "--max-tokens", self.N)
+        answers = self.answered(model, lines, self.decide)
+        out = self.fresh("judge")
+        rc, _ = self.run_program("judge", "--clone", self.clone, "--answers", answers, "--answer-model", model,
+                                 "--model", judge, "--out", out, "--max-tokens", self.N)
+        self.assertEqual(rc, 0)
+        judged = self.judged(judge, (out / "requests.jsonl").read_text().splitlines(), "ok")
+        return answers, judged
+
+    def retry(self, answers, decide, model="claude-opus-5-5", judge="gemini-4-carbon"):
+        out = self.fresh("cut")
+        rc, got = self.run_program("build", "--clone", self.clone, "--model", model, "--samples", 3, "--out", out,
+                                   "--max-tokens", self.N, "--cut-from", answers)
+        self.assertEqual(rc, 0, got)
+        lines = (out / "requests.jsonl").read_text().splitlines()
+        retry = self.answered(model, lines, decide)
+        jout = self.fresh("judge")
+        rc, _ = self.run_program("judge", "--clone", self.clone, "--answers", retry, "--answer-model", model,
+                                 "--model", judge, "--out", jout, "--max-tokens", str(2 * int(self.N)))
+        self.assertEqual(rc, 0)
+        judged = self.judged(judge, (jout / "requests.jsonl").read_text().splitlines(), "ok")
+        return retry, judged
+
+    def score(self, answers, judged, *extra, env=None, model="claude-opus-5-5"):
+        return self.run_program("score", "--clone", self.clone, "--answers", answers, "--judged", judged, "--model",
+                                model, "--corpus", self.corpus, "--max-tokens", self.N, *extra, env=env)
+
+    def test_cut_from_writes_the_cut_samples_again_at_twice_the_limit(self):
+        # spec: specs/evals/ontology.md#R13
+        answers, _ = self.first_round()
+        out = self.fresh("cut")
+        rc, got = self.run_program("build", "--clone", self.clone, "--model", "claude-opus-5-5", "--samples", 3,
+                                   "--out", out, "--max-tokens", self.N, "--cut-from", answers)
+        self.assertEqual((rc, got["status"], got["requests"], got["cut"], got["max_tokens"], got["briefs"]),
+                         (0, "ok", 6, 6, 4000, 4), got)
+        self.assertEqual(got["commit"], self.commit)
+        self.assertEqual(oct((out / "requests.jsonl").stat().st_mode & 0o777), "0o600")
+        lines = (out / "requests.jsonl").read_text().splitlines()
+        # Keyed as build keys any request: they are lines of a run at the doubled limit.
+        _, full = self.build("claude-opus-5-5", 3, None, "--max-tokens", "4000")
+        wanted = {key_of(x): x for x in full}
+        self.assertEqual(len(lines), 6)
+        for x in lines:
+            self.assertEqual(wanted[key_of(x)], x)
+            self.assertEqual(json.loads(x)["params"]["max_tokens"], 4000)
+        self.assertEqual(len({user_text(x) for x in lines}), 4)
+        # Nothing cut: no request and an empty file.
+        _, plain = self.build("claude-opus-5-5", 3, None, "--max-tokens", self.N)
+        done = self.answered("claude-opus-5-5", plain, lambda b, s: ("ok", "x"))
+        out = self.fresh("cut")
+        rc, got = self.run_program("build", "--clone", self.clone, "--model", "claude-opus-5-5", "--samples", 3,
+                                   "--out", out, "--max-tokens", self.N, "--cut-from", done)
+        self.assertEqual((rc, got["requests"], got["cut"], got["max_tokens"]), (0, 0, 0, 4000))
+        self.assertEqual((out / "requests.jsonl").read_text(), "")
+        # build without --cut-from writes what it wrote.
+        self.assertEqual(self.build("claude-opus-5-5", 3, None, "--max-tokens", self.N)[1], plain)
+
+    def test_cut_from_refusals_write_nothing(self):
+        # spec: specs/evals/ontology.md#R13
+        answers, _ = self.first_round()
+        for model, tokens in (("gemini-4-neon", self.N), ("claude-opus-5-5", "8001")):
+            out = self.fresh("cut")
+            rc, got = self.run_program("build", "--clone", self.clone, "--model", model, "--samples", 3, "--out",
+                                       out, "--max-tokens", tokens, "--cut-from", answers)
+            self.assertEqual((rc, got), (2, {"status": "usage"}), model)
+            self.assertFalse(out.exists(), model)
+        rc, got = self.run_program("build", "--clone", self.clone, "--model", "claude-opus-5-5", "--samples", 3,
+                                   "--out", self.fresh("cut"), "--max-tokens", self.N, "--cut-from", self.tmp / "m")
+        self.assertEqual((rc, got), (2, {"status": "results_unreadable"}))
+
+    def test_cut_samples_are_unmeasured_and_the_bar_is_over_the_measured_briefs(self):
+        # spec: specs/evals/ontology.md#R15
+        answers, judged = self.first_round()
+        rc, out = self.score(answers, judged)
+        self.assertEqual(rc, 0, out)
+        n = len(self.index)
+        # Brief 0 (3 cut) and brief 2 (1 correct, 1 cut) can still change; brief 1 holds, brief 3 cannot be right.
+        self.assertEqual((out["cut"], out["stopped"], out["unjudged"]), (6, 0, 0))
+        self.assertEqual(out["correct_briefs"], 1 + (n - 4))
+        self.assertEqual(out["measured_briefs"], n - 2)
+        self.assertEqual(out["bar_measured"], {"correct": n - 3, "measured": n - 2})
+        self.assertEqual(out["correct_briefs"], out["bar_measured"]["correct"])
+        by = {b["id"]: b for b in out["briefs"]}
+        self.assertEqual(by[self.index[0]["id"]]["constructs"], {"null": 3})
+        self.assertEqual(set(by[self.index[0]["id"]]), {"id", "samples", "correct", "constructs", "agreement"})
+        self.assertEqual(out["counts"]["answers"]["unreadable"], 6)
+        self.assertNotIn("retry_answers", out["counts"])
+
+    def test_cut_samples_are_read_from_their_retry_and_one_cut_twice_stays_unmeasured(self):
+        # spec: specs/evals/ontology.md#R15
+        answers, judged = self.first_round()
+        n = len(self.index)
+
+        def again(b, s):
+            row = self.index[b]
+            if b == 0:
+                return ("cut", "partial") if s == 1 else ("ok", answer_text(row["construct"], [ANTI + ":19-28"]))
+            return "ok", answer_text(row["construct"], [ANTI + ":19-28"], "GOOD")
+        retry, retry_judged = self.retry(answers, again)
+        rc, out = self.score(answers, judged, "--retry-answers", retry, "--retry-judged", retry_judged)
+        self.assertEqual(rc, 0, out)
+        by = {b["id"]: b for b in out["briefs"]}
+        ids = [r["id"] for r in self.index]
+        # Brief 0: two read, both GOOD, one cut twice; brief 2: its cut sample is now correct; brief 3: still not.
+        self.assertEqual((by[ids[0]]["correct"], by[ids[0]]["constructs"]), (2, {self.index[0]["construct"]: 2,
+                                                                                  "null": 1}))
+        self.assertEqual((by[ids[2]]["correct"], by[ids[3]]["correct"]), (2, 1))
+        self.assertEqual((out["cut"], out["stopped"], out["unjudged"]), (1, 0, 0))
+        self.assertEqual(out["correct_briefs"], n - 1)
+        self.assertEqual(out["measured_briefs"], n)
+        self.assertEqual(out["bar_measured"], {"correct": n - 1, "measured": n})
+        self.assertEqual(out["counts"]["retry_answers"]["read"], 5)
+        # The retry's keys are those at twice the limit: read at another limit it finds none.
+        rc, other = self.run_program("score", "--clone", self.clone, "--answers", answers, "--judged", judged,
+                                     "--model", "claude-opus-5-5", "--corpus", self.corpus, "--max-tokens", "1500",
+                                     "--retry-answers", retry, "--retry-judged", retry_judged)
+        self.assertEqual(rc, 0)
+        self.assertEqual(other["correct_briefs"], 0)
+
+    def test_retry_answers_and_retry_judged_come_both_or_neither(self):
+        # spec: specs/evals/ontology.md#R15
+        answers, judged = self.first_round()
+        for extra in (["--retry-answers", answers], ["--retry-judged", judged]):
+            self.assertEqual(self.score(answers, judged, *extra), (2, {"status": "usage"}), extra)
+        self.assertEqual(self.score(answers, judged, "--retry-answers", answers, "--retry-judged", judged,
+                                    model="gemini-4-neon"), (2, {"status": "usage"}))
+        self.assertEqual(self.run_program("score", "--clone", self.clone, "--answers", answers, "--judged", judged,
+                                          "--model", "claude-opus-5-5", "--corpus", self.corpus, "--max-tokens",
+                                          "9000", "--retry-answers", answers, "--retry-judged", judged),
+                         (2, {"status": "usage"}))
+        for extra in (["--max-tokens", "16001"], ):
+            self.assertEqual(self.run_program("judge", "--clone", self.clone, "--answers", answers, "--answer-model",
+                                              "claude-opus-5-5", "--model", "gemini-4-carbon", "--out",
+                                              self.fresh("judge"), *extra), (2, {"status": "usage"}))
+
+    def test_a_run_with_no_cut_sample_reports_and_records_the_base(self):
+        # spec: specs/evals/ontology.md#R15
+        # spec: specs/evals/ontology.md#R16
+        _, lines = self.build("claude-fable-5-2")
+        answers = self.answered("claude-fable-5-2", lines, lambda b, s: (
+            "errored" if (b, s) == (4, 1) else "ok",
+            answer_text(self.index[b]["construct"], [ANTI + ":19-28"], "GOOD" if b < 5 else "BAD")))
+        out = self.fresh("judge")
+        self.run_program("judge", "--clone", self.clone, "--answers", answers, "--answer-model", "claude-fable-5-2",
+                         "--model", "gemini-4-carbon", "--out", out)
+        judged = self.judged("gemini-4-carbon", (out / "requests.jsonl").read_text().splitlines(), "ok")
+        env = {"ONT_BIN": str(self.ont), "FAKE_ONT_LOG": str(self.log)}
+        rc, got = self.run_program("score", "--clone", self.clone, "--answers", answers, "--judged", judged,
+                                   "--model", "claude-fable-5-2", "--corpus", self.corpus, "--record", "--store",
+                                   self.tmp / "store", env=env)
+        self.assertEqual(rc, 0, got)
+        n = len(self.index)
+        self.assertEqual((got["cut"], got["measured_briefs"], got["stopped"], got["correct_briefs"]), (0, n, 1, 5))
+        self.assertEqual(got["bar_measured"], {"correct": 5, "measured": n})
+        params = json.loads(self.log.read_text().splitlines()[0])["body"]["parameters"]
+        self.assertEqual((params["passed"], params["failed"], params["stopped"], params["score_bps"]),
+                         (5, n - 5, 1, 50000 // n))
+
+    def test_record_counts_the_measured_briefs_and_the_cut_samples(self):
+        # spec: specs/evals/ontology.md#R16
+        answers, judged = self.first_round()
+        env = {"ONT_BIN": str(self.ont), "FAKE_ONT_LOG": str(self.log)}
+        rc, got = self.score(answers, judged, "--record", "--store", self.tmp / "store", env=env)
+        self.assertEqual(rc, 0, got)
+        n = len(self.index)
+        params = json.loads(self.log.read_text().splitlines()[0])["body"]["parameters"]
+        self.assertEqual((params["passed"], params["failed"], params["stopped"], params["score_bps"]),
+                         (n - 3, 1, 6, 10000 * (n - 3) // (n - 2)))
 
 
 class Programs(unittest.TestCase):

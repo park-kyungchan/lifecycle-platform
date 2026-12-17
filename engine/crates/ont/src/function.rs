@@ -22,7 +22,7 @@ use crate::principal::{
 };
 use crate::{Answer, Context, Failure, READ_ONLY_ENV, Refusal, internal};
 use ont_core::schema::{FunctionDef, FunctionKind, PropertyType, ScalarType, Schema, SchemaSet};
-use ont_sql::{DomainRead, SelectRefusal, SelectRows, SqlCell};
+use ont_sql::{DomainRead, DomainWrite, SelectRefusal, SelectRows, SqlCell, StoreBackend};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -609,7 +609,7 @@ fn call_found_sql(
     identity: &EngineIdentity,
     req: &FnRequest,
     dir: &Path,
-    store: &ont_sql::Store,
+    store: &crate::backend::Store,
     (set, domain, def): (&SchemaSet, &str, &FunctionDef),
     action_seq: &mut Option<u64>,
 ) -> Result<Answer, Failure> {

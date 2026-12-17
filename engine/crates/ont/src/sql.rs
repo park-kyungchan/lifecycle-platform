@@ -13,6 +13,7 @@
 use crate::action::{ActionSource, ActionTx, SnapshotSource};
 use crate::aggregate::{Bucket, GroupKey, MAX_GROUP_KEYS, Metric, Plan};
 use crate::around::{AroundRequest, AroundSource, MAX_HOPS};
+use crate::backend::{Snapshot as SqlSnapshot, Store};
 use crate::describe::DescribeRequest;
 use crate::get::{GetRequest, GetSource};
 use crate::principal::GrantView;
@@ -27,7 +28,7 @@ use crate::store_types::{
 use crate::{Answer, Context, Failure, Internal, Refusal, internal};
 use ont_core::schema::{FunctionDef, ObjectType, Schema, SchemaSet, Violation, codes};
 use ont_core::{Coverage, Id, Knowledge, Observation, Scope};
-use ont_sql::{DomainRead, Head, ObjectViewRow, Snapshot as SqlSnapshot, Store};
+use ont_sql::{DomainRead, DomainWrite, Head, ObjectViewRow, StoreBackend};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -203,7 +204,7 @@ fn busy_row(line: &[u8]) -> Option<(String, ont_sql::ActionRow)> {
 /// its lines. The file is then rewritten in one write: the kept lines, then
 /// every byte after the last complete line read. Nothing here changes the
 /// call's answer; no file is created when there is none.
-pub(crate) fn import_busy(store: &mut ont_sql::Store) {
+pub(crate) fn import_busy(store: &mut Store) {
     let dir = store.dir().to_path_buf();
     let domains: Vec<String> = store.domains().iter().map(|d| d.to_string()).collect();
     import_busy_with(&dir, &domains, |domain, rows| {
@@ -220,7 +221,7 @@ pub(crate) fn import_busy(store: &mut ont_sql::Store) {
 /// `specs/ont/action-sql.md` R19, R28): opens each affected domain file
 /// read-write only when `busy.jsonl` exists and holds rows for it; on a
 /// read-only directory the lock/file open fails silently.
-pub(crate) fn import_busy_read_only(store: &ont_sql::Store) {
+pub(crate) fn import_busy_read_only(store: &Store) {
     let dir = store.dir().to_path_buf();
     let domains: Vec<String> = store.domains().iter().map(|d| d.to_string()).collect();
     import_busy_with(&dir, &domains, |domain, rows| {
@@ -312,7 +313,7 @@ fn import_busy_with(
 }
 
 #[track_caller]
-fn map_open(result: Result<Store, ont_sql::Refusal>, dir: &Path) -> Result<Store, Failure> {
+pub(crate) fn map_open<T>(result: Result<T, ont_sql::Refusal>, dir: &Path) -> Result<T, Failure> {
     match result {
         Ok(store) => Ok(store),
         Err(e) if e.code == "store_not_found" => Err(Refusal::new("store_not_found")
@@ -328,16 +329,17 @@ fn map_open(result: Result<Store, ont_sql::Refusal>, dir: &Path) -> Result<Store
     }
 }
 
-/// Open the directory read-write (R3).
+/// Open the directory read-write (R3) on the backend its marker names
+/// (`specs/ont/store-pg.md` R36, R38).
 #[track_caller]
 pub(crate) fn open(dir: &Path) -> Result<Store, Failure> {
-    map_open(Store::open(dir), dir)
+    Store::open(dir)
 }
 
 /// Open the directory read-only (`specs/ont/read-sql.md` R39).
 #[track_caller]
 pub(crate) fn open_read_only(dir: &Path) -> Result<Store, Failure> {
-    map_open(Store::open_read_only(dir), dir)
+    Store::open_read_only(dir)
 }
 
 /// Domains opened with `immutable=1` during this call, sorted in name order.
@@ -1164,6 +1166,8 @@ fn describe_with(ctx: &Context, describe: &DescribeRequest, dir: &Path) -> Resul
 pub(crate) fn backup(ctx: &Context, dir: &Path) -> Result<Answer, Failure> {
     crate::refuse_read_only(ctx)?;
     let store = open(dir)?;
+    // store-pg.md R40: a backup is a copy of files, which PostgreSQL has not.
+    store.files_only()?;
     let revision = crate::principal::fresh_revision()?;
     let pins = store.schema_set().pins().clone();
     let (files, retention_failure) = crate::backup::take_domains(&store, dir, ctx.now)?;
@@ -1913,7 +1917,7 @@ impl ActionSource for SqlActionRead<'_> {
 /// type's domain file, a snapshot of each other domain file opened at its
 /// first read and kept, and the sequences of the appends in order.
 pub(crate) struct SqlActionTx<'t, 'w> {
-    w: &'t mut ont_sql::Write<'w>,
+    w: &'t mut crate::backend::Write<'w>,
     domain: String,
     now: u64,
     request_id: Option<String>,
@@ -1926,7 +1930,7 @@ pub(crate) struct SqlActionTx<'t, 'w> {
 
 impl<'t, 'w> SqlActionTx<'t, 'w> {
     pub(crate) fn new(
-        w: &'t mut ont_sql::Write<'w>,
+        w: &'t mut crate::backend::Write<'w>,
         domain: &str,
         now: u64,
         request_id: Option<String>,
@@ -2193,7 +2197,7 @@ impl ActionTx for SqlActionTx<'_, '_> {
 #[cfg(test)]
 pub(crate) struct TestStore {
     root: std::path::PathBuf,
-    store: Store,
+    store: ont_sql::Store,
     owned: bool,
 }
 #[cfg(test)]
@@ -2218,7 +2222,7 @@ impl TestStore {
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         let _ = std::fs::create_dir_all(&root);
-        let store = Store::open(&root)?;
+        let store = ont_sql::Store::open(&root)?;
         Ok(Self {
             root,
             store,
@@ -2227,7 +2231,7 @@ impl TestStore {
     }
     pub(crate) fn open_schema(dir: &Path) -> Result<Self, ont_sql::Refusal> {
         let _ = std::fs::create_dir_all(dir);
-        let store = Store::open(dir)?;
+        let store = ont_sql::Store::open(dir)?;
         Ok(Self {
             root: dir.to_path_buf(),
             store,
@@ -2394,7 +2398,7 @@ mod tests {
                 "properties":{"name":{"type":"string","required":true}}}}
         }))
         .unwrap();
-        let mut store = Store::open(&t.0).unwrap();
+        let mut store = Store::from_sql(ont_sql::Store::open(&t.0).unwrap());
         store
             .install_schema(
                 &bytes,

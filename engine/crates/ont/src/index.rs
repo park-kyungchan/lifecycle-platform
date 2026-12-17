@@ -20,7 +20,7 @@
 //! a located cause (`code@place`); the other sources still run. A busy or
 //! damaged store is not a source failure: it fails the whole command.
 //!
-//! Runs every source in one `ont_sql::Store::write` transaction on the file
+//! Runs every source in one `crate::backend::Store::write` transaction on the file
 //! of the domain that declares the source (`specs/ont/index.md` R44 to R47).
 use crate::principal::fresh_revision;
 use crate::sources::{self, Listing, Record};
@@ -30,7 +30,7 @@ use ont_core::schema::{
     Violation,
 };
 use ont_core::{Change, Coverage, Id, Knowledge, Lineage, Observation, Scope};
-use ont_sql::DomainRead;
+use ont_sql::{DomainRead, DomainWrite, StoreBackend};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -111,7 +111,7 @@ pub fn index(ctx: &Context, req: &IndexRequest) -> Result<Answer, Failure> {
 
 /// `index` on the second store core (`specs/ont/index.md` R44 to R47): the
 /// request and the plan as [`index`], each source in one
-/// `ont_sql::Store::write` on the file of the schema that declares it.
+/// `crate::backend::Store::write` on the file of the schema that declares it.
 pub fn index_sql(ctx: &Context, req: &IndexRequest, dir: &Path) -> Result<Answer, Failure> {
     crate::refuse_read_only(ctx)?;
     check_sources(req)?;
@@ -622,7 +622,7 @@ fn write_source<T: SourceTx>(
 /// `Write::append` with the run's time as `ingested_at`, a renewal one
 /// `Write::renew`.
 struct SqlTx<'t, 'a> {
-    w: &'t mut ont_sql::Write<'a>,
+    w: &'t mut crate::backend::Write<'a>,
     now: u64,
     pin: Option<SchemaPin>,
 }
@@ -681,11 +681,16 @@ impl SourceTx for SqlTx<'_, '_> {
 }
 
 /// Run one source on the SQL store core (`specs/ont/index.md` R44 to R46): one
-/// `ont_sql::Store::write` on the file of the schema that declares the source;
+/// `crate::backend::Store::write` on the file of the schema that declares the source;
 /// the retraction candidates are read inside it. The outer `Err` is a failure
 /// of the whole command (a busy or damaged store); the inner `Err` is a failed
 /// source.
-fn run_source_sql(store: &mut ont_sql::Store, schema: &Schema, name: &str, now: u64) -> SourceRun {
+fn run_source_sql(
+    store: &mut crate::backend::Store,
+    schema: &Schema,
+    name: &str,
+    now: u64,
+) -> SourceRun {
     let p = match prepare(schema, name, now)? {
         Ok(p) => p,
         Err(f) => return Ok(Err(f)),

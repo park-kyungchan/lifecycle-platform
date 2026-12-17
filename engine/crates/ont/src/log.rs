@@ -5,7 +5,7 @@ use crate::store_types::ActionLogEntry;
 use crate::{Answer, Context, Failure, Refusal};
 use ont_core::Id;
 use ont_core::schema::{SchemaSet, valid_name};
-use ont_sql::{ActionLogQuery, DomainRead, RefusedActionsQuery};
+use ont_sql::{ActionLogQuery, DomainRead, RefusedActionsQuery, StoreBackend};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -373,7 +373,7 @@ pub(crate) fn read_log_sql(
     req: &LogRequest,
     additions: &LogAdditions,
     dir: &Path,
-    open: impl FnOnce() -> Result<ont_sql::Store, Failure>,
+    open: impl FnOnce() -> Result<crate::backend::Store, Failure>,
 ) -> Result<Answer, Failure> {
     read_log_sql_bounded(ctx, req, additions, dir, open, SCAN_LIMIT)
 }
@@ -383,7 +383,7 @@ fn read_log_sql_bounded(
     req: &LogRequest,
     additions: &LogAdditions,
     dir: &Path,
-    open: impl FnOnce() -> Result<ont_sql::Store, Failure>,
+    open: impl FnOnce() -> Result<crate::backend::Store, Failure>,
     scan_limit: usize,
 ) -> Result<Answer, Failure> {
     let limit = limit_of(req)?;
@@ -533,7 +533,7 @@ struct RefusedEntry {
 /// The refused rows of one domain file, newest first.
 struct RefusedStream<'a> {
     domain: &'a str,
-    snapshot: ont_sql::Snapshot,
+    snapshot: crate::backend::Snapshot,
     bound: i64,
     inclusive: bool,
     buffer: VecDeque<(i64, RefusedEntry)>,
@@ -701,7 +701,7 @@ fn read_refused_sql(
 /// The applied rows of one domain file, newest first.
 struct Stream<'a> {
     domain: &'a str,
-    snapshot: ont_sql::Snapshot,
+    snapshot: crate::backend::Snapshot,
     /// The rows still to read have a `seq` below this, or equal to it when
     /// `inclusive`.
     bound: i64,
@@ -871,7 +871,7 @@ fn functions_admitted(
 /// (`read-sql.md` R33): every snapshot taken before the first row, at most
 /// `SCAN_LIMIT` rows a file, newest first and then by domain name.
 fn read_refused_by_id(
-    store: &ont_sql::Store,
+    store: &crate::backend::Store,
     domains: &[&str],
     filter: &Filter,
     set: &SchemaSet,

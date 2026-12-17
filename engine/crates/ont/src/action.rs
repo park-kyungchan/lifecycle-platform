@@ -11,6 +11,7 @@ use ont_core::schema::{
 use ont_core::{
     Change, Coverage, Id, Knowledge, Lineage, Object, Observation, Query, Response, Scope,
 };
+use ont_sql::{DomainWrite, StoreBackend};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -3508,7 +3509,7 @@ fn refused_failed(refusal: &Refusal) -> Option<Value> {
 /// only call. The answer never depends on it.
 fn append_busy_line(
     ctx: &Context,
-    store: &ont_sql::Store,
+    store: &crate::backend::Store,
     call: &RefusedCall,
     code: &str,
     failed: Option<Value>,
@@ -3521,7 +3522,12 @@ fn append_busy_line(
 /// The refused row of `refusal` in its own transaction after the call's
 /// (R10, R17); a write refused `store_busy` is a line of `busy.jsonl`
 /// (R18). The answer is the same whether or not either is written.
-fn write_refused(ctx: &Context, store: &mut ont_sql::Store, call: &RefusedCall, refusal: &Refusal) {
+fn write_refused(
+    ctx: &Context,
+    store: &mut crate::backend::Store,
+    call: &RefusedCall,
+    refusal: &Refusal,
+) {
     let failed = refused_failed(refusal);
     let row = call.row(ctx.now, refusal.code, failed.clone());
     if let Err(e) = store.write(&call.domain, |w| w.log_action(&row).map(|_| ()))
@@ -3536,7 +3542,7 @@ fn write_refused(ctx: &Context, store: &mut ont_sql::Store, call: &RefusedCall, 
 /// while still falling back to `busy.jsonl` on `store_busy`.
 fn write_refused_read_only(
     ctx: &Context,
-    store: &ont_sql::Store,
+    store: &crate::backend::Store,
     call: &RefusedCall,
     refusal: &Refusal,
 ) {
@@ -3620,7 +3626,7 @@ fn apply_found_sql(
     identity: &EngineIdentity,
     req: &ApplyActionRequest,
     dir: &Path,
-    store: &mut ont_sql::Store,
+    store: &mut crate::backend::Store,
     found: &mut Option<String>,
     calls: &mut FunctionCalls,
 ) -> Result<Answer, Failure> {
@@ -3852,7 +3858,7 @@ fn batch_found_sql(
     identity: &EngineIdentity,
     req: &ApplyBatchRequest,
     dir: &Path,
-    store: &mut ont_sql::Store,
+    store: &mut crate::backend::Store,
     found: &mut BatchFound,
 ) -> Result<Answer, Failure> {
     let set = store.schema_set().clone();
