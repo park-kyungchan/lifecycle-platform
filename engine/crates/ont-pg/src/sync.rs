@@ -1,13 +1,17 @@
 //! The copy of a domain's SQLite file into its PostgreSQL schema and the
 //! reconciliation of both (`specs/ont/store-pg.md` R30): the six tables of
 //! `store-sql.md` R8 row for row, in one transaction over the DDL of
-//! `ddl`, then counts and SHA-256 digests read from each side.
+//! `ddl`, then counts and SHA-256 digests read from each side; and the
+//! export back (R41): the six tables of a PostgreSQL schema read in one
+//! `REPEATABLE READ READ ONLY` transaction into a new SQLite file.
 use crate::ddl::{BASE_TABLES, install_ddl, quoted};
 use crate::store::{LOCK_TIMEOUT_MS, canonical_json, sha256_hex};
-use crate::wire::{OID_BOOL, OID_BYTEA, OID_INT8, OID_JSONB, OID_TEXT, PgConn, PgParam, PgRow};
+use crate::wire::{
+    OID_BOOL, OID_BYTEA, OID_INT8, OID_JSONB, OID_TEXT, PgConn, PgParam, PgRow, bytea_bytes,
+};
 use ont_core::schema::{Schema, valid_name};
 use ont_sql::Refusal;
-use ont_sql::rusqlite::types::ValueRef;
+use ont_sql::rusqlite::types::{Value as LiteValue, ValueRef};
 use ont_sql::rusqlite::{self, Connection};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -299,11 +303,14 @@ fn copy_table(
     Ok(count)
 }
 
-/// What one side holds: rows by table, the count and digest of the heads
-/// of each object type, and the digest of `history` in sequence order.
+/// What one side holds: rows by table, the highest key of each identity
+/// column (`history.sequence`, `action_log.seq`, `fn_calls.seq`; 0 when
+/// the table is empty), the count and digest of the heads of each object
+/// type, and the digest of `history` in sequence order.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Reconciled {
     pub tables: BTreeMap<String, u64>,
+    pub sequences: BTreeMap<String, i64>,
     pub heads: BTreeMap<String, (u64, String)>,
     pub history_sha256: String,
 }
@@ -368,6 +375,15 @@ pub fn reconcile_sqlite(sqlite: &Connection) -> Result<Reconciled, Refusal> {
             lite(sqlite.query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get(0)))?;
         tables.insert(t.to_string(), u64::try_from(n).map_err(|_| failure())?);
     }
+    let mut sequences = BTreeMap::new();
+    for (t, c) in IDENTITIES {
+        let n: i64 = lite(sqlite.query_row(
+            &format!("SELECT coalesce(max({c}), 0) FROM {t}"),
+            [],
+            |r| r.get(0),
+        ))?;
+        sequences.insert(format!("{t}.{c}"), n);
+    }
     let mut digests = Digests {
         heads: BTreeMap::new(),
     };
@@ -414,6 +430,7 @@ pub fn reconcile_sqlite(sqlite: &Connection) -> Result<Reconciled, Refusal> {
     }
     Ok(Reconciled {
         tables,
+        sequences,
         heads: digests.finish(),
         history_sha256: sha256_hex(&history),
     })
@@ -438,6 +455,12 @@ pub fn reconcile_pg(pg: &mut PgConn, pg_schema: &str) -> Result<Reconciled, Refu
         let rows = q(pg, &format!("SELECT count(*) FROM {s}.{t}"))?;
         let n = int(rows.rows.first().ok_or_else(failure)?, 0)?;
         tables.insert(t.to_string(), u64::try_from(n).map_err(|_| failure())?);
+    }
+    let mut sequences = BTreeMap::new();
+    for (t, c) in IDENTITIES {
+        let rows = q(pg, &format!("SELECT coalesce(max({c}), 0) FROM {s}.{t}"))?;
+        let n = int(rows.rows.first().ok_or_else(failure)?, 0)?;
+        sequences.insert(format!("{t}.{c}"), n);
     }
     let mut digests = Digests {
         heads: BTreeMap::new(),
@@ -482,7 +505,117 @@ pub fn reconcile_pg(pg: &mut PgConn, pg_schema: &str) -> Result<Reconciled, Refu
     }
     Ok(Reconciled {
         tables,
+        sequences,
         heads: digests.finish(),
         history_sha256: sha256_hex(&history),
     })
+}
+
+/// The rows one `FETCH` of the export asks for.
+const EXPORT_FETCH: usize = 5000;
+
+/// The SQLite value of one PostgreSQL text cell of `kind`: `int8` as an
+/// integer, `bool` as 0 or 1, `bytea` (hex) as a blob, `jsonb` as the
+/// compact JSON text of its value, `text` as itself; a cell that does not
+/// decode is `store_failure`.
+pub fn lite_value(kind: Kind, cell: Option<&str>) -> Result<LiteValue, Refusal> {
+    let Some(text) = cell else {
+        return Ok(LiteValue::Null);
+    };
+    Ok(match kind {
+        Int => LiteValue::Integer(text.parse().map_err(|_| failure())?),
+        Bool => match text {
+            "t" => LiteValue::Integer(1),
+            "f" => LiteValue::Integer(0),
+            _ => return Err(failure()),
+        },
+        Bytes => LiteValue::Blob(bytea_bytes(text).ok_or_else(failure)?),
+        Json => LiteValue::Text(serde_json::to_string(&parsed(text)?).map_err(|_| failure())?),
+        Text => LiteValue::Text(text.to_string()),
+    })
+}
+
+/// The export back (R41): in one `BEGIN ISOLATION LEVEL REPEATABLE READ
+/// READ ONLY` transaction of `pg`, every row of the six tables of
+/// `pg_schema` (in the order of [`TABLES`], each table in its key order,
+/// through a cursor) goes into the SQLite connection `sqlite` inside one
+/// transaction of its own over [`ont_sql::SCHEMA`], and the
+/// reconciliation of the PostgreSQL side is read in the same snapshot;
+/// then both commit. The answer is the rows written by table and that
+/// reconciliation. It sends no DDL, `TRUNCATE`, `INSERT` or `COPY` to
+/// PostgreSQL. On a failure neither side commits.
+pub fn export_domain(
+    pg: &mut PgConn,
+    pg_schema: &str,
+    sqlite: &mut Connection,
+) -> Result<(BTreeMap<String, u64>, Reconciled), Refusal> {
+    if !valid_name(pg_schema) {
+        return Err(failure());
+    }
+    let s = quoted(pg_schema);
+    let tx = lite(sqlite.transaction())?;
+    let read = (|| {
+        pg.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .map_err(|e| e.refusal())?;
+        lite(tx.execute_batch(ont_sql::SCHEMA))?;
+        let mut written = BTreeMap::new();
+        for table in &TABLES {
+            written.insert(table.name.to_string(), export_table(pg, &tx, &s, table)?);
+        }
+        let sums = reconcile_pg(pg, pg_schema)?;
+        pg.commit().map_err(|e| e.refusal())?;
+        Ok((written, sums))
+    })();
+    if read.is_err() && !pg.is_broken() {
+        let _ = pg.rollback();
+    }
+    let read = read?;
+    lite(tx.commit())?;
+    Ok(read)
+}
+
+fn export_table(pg: &mut PgConn, tx: &Connection, s: &str, table: &Table) -> Result<u64, Refusal> {
+    let names: Vec<&str> = table.columns.iter().map(|(n, _)| *n).collect();
+    let selected: Vec<String> = table
+        .columns
+        .iter()
+        .map(|(n, k)| match k {
+            Json => format!("{n}::text"),
+            _ => (*n).to_string(),
+        })
+        .collect();
+    pg.batch_execute(&format!(
+        "DECLARE ont_export NO SCROLL CURSOR FOR SELECT {} FROM {s}.{} ORDER BY {}",
+        selected.join(","),
+        table.name,
+        table.order
+    ))
+    .map_err(|e| e.refusal())?;
+    let marks: Vec<&str> = names.iter().map(|_| "?").collect();
+    let mut insert = lite(tx.prepare(&format!(
+        "INSERT INTO {}({}) VALUES ({})",
+        table.name,
+        names.join(","),
+        marks.join(",")
+    )))?;
+    let mut count = 0u64;
+    loop {
+        let rows = pg
+            .query(&format!("FETCH {EXPORT_FETCH} FROM ont_export"), &[])
+            .map_err(|e| e.refusal())?;
+        for r in &rows.rows {
+            let mut values = Vec::with_capacity(names.len());
+            for (i, (_, kind)) in table.columns.iter().enumerate() {
+                values.push(lite_value(*kind, r.get(i))?);
+            }
+            lite(insert.execute(rusqlite::params_from_iter(values)))?;
+            count += 1;
+        }
+        if rows.rows.len() < EXPORT_FETCH {
+            break;
+        }
+    }
+    pg.batch_execute("CLOSE ont_export")
+        .map_err(|e| e.refusal())?;
+    Ok(count)
 }

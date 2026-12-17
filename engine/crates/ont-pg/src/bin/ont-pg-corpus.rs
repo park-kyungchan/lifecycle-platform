@@ -6,7 +6,11 @@
 //! derived indexes and statistics, and print one JSON summary with the
 //! median times of each side. `ont-pg-corpus bench-reads` (R32) only reads:
 //! it times the per-key head loop against `heads_by_keys` over every head
-//! of the domain on both stores and compares the four answers. Both
+//! of the domain on both stores and compares the four answers.
+//! `ont-pg-corpus install-ddl` (R42) times the domain's DDL into a schema
+//! that does not exist yet, and `ont-pg-corpus export` (R41) writes the six
+//! tables of a schema, read in one `REPEATABLE READ READ ONLY` transaction,
+//! into a new SQLite file and reconciles it. All
 //! connect as `--user` (`postgres` by default) on `--host`, a host name or
 //! a socket directory (R35); over a socket directory a role other than
 //! `postgres` needs no password (peer), and `--secrets-json` is then read
@@ -14,8 +18,9 @@
 //! appear in no argument, output or error.
 use ont_core::schema::{FunctionKind, PropertyType, ScalarType, Schema};
 use ont_pg::ddl::{derived_names, pg_ident, quoted};
-use ont_pg::store::{DEFAULT_READER_ROLE, DOMAIN};
-use ont_pg::sync::{Reconciled, copy_domain, reconcile_pg, reconcile_sqlite};
+use ont_pg::install_ddl;
+use ont_pg::store::{DEFAULT_READER_ROLE, DOMAIN, LOCK_TIMEOUT_MS};
+use ont_pg::sync::{Reconciled, copy_domain, export_domain, reconcile_pg, reconcile_sqlite};
 use ont_pg::{Password, PgConfig, PgConn, PgDomain, PgParam, PgStore, PgStoreConfig};
 use ont_sql::{
     DomainRead, HEADS_BY_KEYS_MAX, Head, HeadWithRow, ObjectViewRow, Refusal, SelectRefusal,
@@ -23,12 +28,16 @@ use ont_sql::{
 };
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const USAGE: &str = "usage: ont-pg-corpus sync-and-bench --sqlite-dir <dir> [--secrets-json <path>] [--user postgres] [--domain corpus] [--schema <domain>] [--host 127.0.0.1] [--port 5432] [--database corpus] [--runs 5]
        ont-pg-corpus bench-reads --sqlite-dir <dir> [--secrets-json <path>] [--user postgres] [--domain corpus] [--schema <domain>] [--host 127.0.0.1] [--port 5432] [--database corpus] [--runs 5]
+       ont-pg-corpus install-ddl --sqlite-dir <dir> [--io-timeout-ms <n>] and the connection options above
+       ont-pg-corpus export --to <new.sqlite> [--sqlite-dir <dir>] [--io-timeout-ms <n>] and the connection options above
+sync-and-bench also takes [--io-timeout-ms <n>] (its copy connection; none by default)
 --secrets-json is required unless --host is a socket directory (beginning with /) and --user is not postgres";
 /// The one reader role, of the domain `corpus` only; no other domain has one.
 const READER_ROLE: &str = DEFAULT_READER_ROLE;
@@ -40,6 +49,10 @@ const READER_VIEW: &str = "object_publication";
 const PAGE: usize = 1000;
 /// A native key no object has, asked of every reference parameter.
 const ABSENT_KEY: &str = "ont-pg-corpus-absent";
+/// The largest `--io-timeout-ms`: one day.
+const MAX_IO_TIMEOUT_MS: u64 = 86_400_000;
+/// The sidecars of a SQLite file, which `export` refuses as it refuses the file.
+const SIDECARS: [&str; 3] = ["-wal", "-shm", "-journal"];
 
 /// The verb of the command line.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -48,11 +61,21 @@ enum Verb {
     SyncAndBench,
     /// R32: time and compare the head reads only; nothing is written.
     BenchReads,
+    /// R42: the domain's DDL into a schema that does not exist, timed.
+    InstallDdl,
+    /// R41: a schema read in one snapshot into a new SQLite file.
+    Export,
 }
 
 struct Args {
     verb: Verb,
-    sqlite_dir: PathBuf,
+    /// Required but by `export`, where it names the source to compare.
+    sqlite_dir: Option<PathBuf>,
+    /// The new SQLite file of `export` (required there, refused elsewhere).
+    to: Option<PathBuf>,
+    /// The socket timeout of the copy connection of `sync-and-bench` and of
+    /// the connection of `install-ddl` and `export` (refused by `bench-reads`).
+    io_timeout_ms: Option<u64>,
     /// Required unless the connection needs no password (`password_user`).
     secrets_json: Option<PathBuf>,
     /// The role of the copy and the store's connections.
@@ -70,11 +93,15 @@ fn parse(argv: &[String]) -> Result<Args, String> {
     let verb = match it.next().map(String::as_str) {
         Some("sync-and-bench") => Verb::SyncAndBench,
         Some("bench-reads") => Verb::BenchReads,
+        Some("install-ddl") => Verb::InstallDdl,
+        Some("export") => Verb::Export,
         _ => return Err(USAGE.to_string()),
     };
     let mut args = Args {
         verb,
-        sqlite_dir: PathBuf::new(),
+        sqlite_dir: None,
+        to: None,
+        io_timeout_ms: None,
         secrets_json: None,
         user: "postgres".to_string(),
         domain: DOMAIN.to_string(),
@@ -84,13 +111,23 @@ fn parse(argv: &[String]) -> Result<Args, String> {
         database: "corpus".to_string(),
         runs: 5,
     };
-    let (mut dir, mut schema) = (false, false);
+    let mut schema = false;
     while let Some(flag) = it.next() {
         let value = it
             .next()
             .ok_or_else(|| format!("{flag} needs a value\n{USAGE}"))?;
         match flag.as_str() {
-            "--sqlite-dir" => (args.sqlite_dir, dir) = (PathBuf::from(value), true),
+            "--sqlite-dir" => args.sqlite_dir = Some(PathBuf::from(value)),
+            "--to" if verb == Verb::Export => args.to = Some(PathBuf::from(value)),
+            "--io-timeout-ms" if verb != Verb::BenchReads => {
+                args.io_timeout_ms = Some(
+                    value
+                        .parse()
+                        .ok()
+                        .filter(|n| (1..=MAX_IO_TIMEOUT_MS).contains(n))
+                        .ok_or("--io-timeout-ms is not 1 to 86400000")?,
+                );
+            }
             "--secrets-json" => args.secrets_json = Some(PathBuf::from(value)),
             "--user" => args.user = value.clone(),
             "--domain" => args.domain = value.clone(),
@@ -108,7 +145,11 @@ fn parse(argv: &[String]) -> Result<Args, String> {
             _ => return Err(format!("unknown argument {flag}\n{USAGE}")),
         }
     }
-    if !dir || (args.secrets_json.is_none() && args.password_user().is_some()) {
+    let needed = match verb {
+        Verb::Export => args.to.is_some(),
+        _ => args.sqlite_dir.is_some(),
+    };
+    if !needed || (args.secrets_json.is_none() && args.password_user().is_some()) {
         return Err(USAGE.to_string());
     }
     if !ont_core::schema::valid_name(&args.user) {
@@ -127,6 +168,11 @@ fn parse(argv: &[String]) -> Result<Args, String> {
 }
 
 impl Args {
+    /// The SQLite store directory (`parse` makes sure of it where required).
+    fn dir(&self) -> Result<&Path, String> {
+        self.sqlite_dir.as_deref().ok_or_else(|| USAGE.to_string())
+    }
+
     /// Whether `--host` is a socket directory (R35).
     fn socket(&self) -> bool {
         self.host.starts_with('/')
@@ -304,6 +350,12 @@ fn side(r: &Reconciled, table: &str) -> u64 {
 }
 
 fn reconcile_json(lite: &Reconciled, pg: &Reconciled) -> (Value, bool) {
+    compared(lite, pg, "sqlite", "pg")
+}
+
+/// Both reconciliations side by side under the names `la` and `lb`, each
+/// table, highest key and head digest with whether they are equal.
+fn compared(lite: &Reconciled, pg: &Reconciled, la: &str, lb: &str) -> (Value, bool) {
     let mut ok = lite == pg;
     let tables: Map<String, Value> = lite
         .tables
@@ -313,7 +365,18 @@ fn reconcile_json(lite: &Reconciled, pg: &Reconciled) -> (Value, bool) {
         .into_iter()
         .map(|t| {
             let (a, b) = (side(lite, t), side(pg, t));
-            (t.clone(), json!({"sqlite": a, "pg": b, "equal": a == b}))
+            (t.clone(), json!({la: a, lb: b, "equal": a == b}))
+        })
+        .collect();
+    let sequences: Map<String, Value> = lite
+        .sequences
+        .keys()
+        .chain(pg.sequences.keys())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|c| {
+            let (a, b) = (lite.sequences.get(c), pg.sequences.get(c));
+            (c.clone(), json!({la: a, lb: b, "equal": a == b}))
         })
         .collect();
     let heads: Map<String, Value> = lite
@@ -330,7 +393,7 @@ fn reconcile_json(lite: &Reconciled, pg: &Reconciled) -> (Value, bool) {
             };
             (
                 t.clone(),
-                json!({"sqlite": show(a), "pg": show(b), "equal": a == b}),
+                json!({la: show(a), lb: show(b), "equal": a == b}),
             )
         })
         .collect();
@@ -338,8 +401,9 @@ fn reconcile_json(lite: &Reconciled, pg: &Reconciled) -> (Value, bool) {
     (
         json!({
             "tables": tables,
+            "sequences": sequences,
             "heads": heads,
-            "history_sha256": {"sqlite": lite.history_sha256, "pg": pg.history_sha256, "equal": lite.history_sha256 == pg.history_sha256},
+            "history_sha256": {la: lite.history_sha256, lb: pg.history_sha256, "equal": lite.history_sha256 == pg.history_sha256},
         }),
         ok,
     )
@@ -666,20 +730,235 @@ fn wire(args: &Args, password: Option<Password>) -> PgConfig {
 }
 
 /// The settings of the copy connection of `sync-and-bench` (R30): those
-/// of `wire` with no read or write timeout on the socket, since the
-/// `ANALYZE` after the copy's `COMMIT` may take minutes. The store's
+/// of `wire` with the socket timeout of `--io-timeout-ms`, else none, since
+/// the `ANALYZE` after the copy's `COMMIT` may take minutes. The store's
 /// connections and the reader's keep their timeout.
-fn copy_wire(wire: &PgConfig) -> PgConfig {
+fn copy_wire(wire: &PgConfig, io_timeout_ms: Option<u64>) -> PgConfig {
     let mut copy = wire.clone();
-    copy.io_timeout = None;
+    copy.io_timeout = io_timeout_ms.map(Duration::from_millis);
     copy
+}
+
+/// The settings of the one connection of `install-ddl` and `export` (R41,
+/// R42): those of `wire` with the socket timeout of `--io-timeout-ms`, else
+/// the default of `PgConfig::new`.
+fn own_wire(wire: &PgConfig, io_timeout_ms: Option<u64>) -> PgConfig {
+    let mut own = wire.clone();
+    if let Some(ms) = io_timeout_ms {
+        own.io_timeout = Some(Duration::from_millis(ms));
+    }
+    own
+}
+
+/// `install-ddl` (R42): the statements of `install_ddl` of the domain's
+/// schema (of the SQLite store) into `--schema`, which must not exist, in
+/// one transaction under `lock_timeout`, timed.
+fn run_install_ddl(args: &Args) -> Result<bool, String> {
+    let (password, _) = secrets(args, false)?;
+    let lite_store = ont_sql::Store::open_read_only(args.dir()?)
+        .map_err(|e| format!("cannot open the SQLite store: {e}"))?;
+    let schema = lite_store
+        .schema_set()
+        .schema(&args.domain)
+        .cloned()
+        .ok_or_else(|| format!("the SQLite store has no domain {}", args.domain))?;
+    let ddl = install_ddl(&schema, &args.schema, args.reader_role())
+        .map_err(|e| format!("the DDL: {e}"))?;
+    let mut conn = PgConn::connect(&own_wire(&wire(args, password), args.io_timeout_ms))
+        .map_err(|e| format!("cannot connect to PostgreSQL: {e}"))?;
+    let start = Instant::now();
+    let installed = (|| {
+        conn.batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .map_err(|e| format!("install: {e}"))?;
+        conn.batch_execute(&format!("SET LOCAL lock_timeout = {LOCK_TIMEOUT_MS}"))
+            .map_err(|e| format!("install: {e}"))?;
+        let rows = conn
+            .query(
+                "SELECT count(*) FROM pg_catalog.pg_namespace WHERE nspname = $1",
+                &[PgParam::text(&args.schema)],
+            )
+            .map_err(|e| format!("install: {e}"))?;
+        if rows.rows.first().and_then(|r| r.get(0)) != Some("0") {
+            return Err(format!("the schema {} exists", args.schema));
+        }
+        for statement in &ddl {
+            conn.batch_execute(statement)
+                .map_err(|e| format!("install: {e}"))?;
+        }
+        conn.commit().map_err(|e| format!("install: {e}"))
+    })();
+    if installed.is_err() && !conn.is_broken() {
+        let _ = conn.rollback();
+    }
+    installed?;
+    let summary = json!({
+        "ok": true,
+        "domain": args.domain,
+        "schema": args.schema,
+        "statements": ddl.len(),
+        "ms": ms(start),
+        "load_1m": load_1m(),
+    });
+    println!("{summary}");
+    Ok(true)
+}
+
+/// The path of a sidecar of `path`.
+fn sidecar(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+fn remove_with_sidecars(path: &Path) {
+    let _ = std::fs::remove_file(path);
+    for s in SIDECARS {
+        let _ = std::fs::remove_file(sidecar(path, s));
+    }
+}
+
+/// The read-write connection of the new file, in WAL mode as `ont_sql`
+/// keeps a domain file.
+fn open_export(path: &Path) -> Result<ont_sql::rusqlite::Connection, String> {
+    use ont_sql::rusqlite::{Connection, OpenFlags};
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let conn =
+        Connection::open_with_flags(path, flags).map_err(|e| format!("the new file: {e}"))?;
+    conn.execute_batch("PRAGMA page_size=16384;")
+        .map_err(|e| format!("the new file: {e}"))?;
+    let mode: String = conn
+        .query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))
+        .map_err(|e| format!("the new file: {e}"))?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        return Err("the new file is not in WAL mode".to_string());
+    }
+    conn.execute_batch("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")
+        .map_err(|e| format!("the new file: {e}"))?;
+    Ok(conn)
+}
+
+/// The pin of the latest install of the new file, its bytes checked as
+/// installed bytes.
+fn own_pin(path: &Path) -> Result<ont_core::schema::SchemaPin, String> {
+    let conn = open_export(path)?;
+    let bytes: Vec<u8> = conn
+        .query_row(
+            "SELECT bytes FROM schema_installs ORDER BY version DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|_| "the export has no schema install".to_string())?;
+    Schema::check_installed_bytes(&bytes, &BTreeSet::new())
+        .map(|c| c.pin().clone())
+        .map_err(|_| "the export's schema install does not check".to_string())
+}
+
+/// `export` (R41): `--to` must not exist (nor a sidecar of it); it is made
+/// with mode 0600, filled by `export_domain` from `--schema` in one
+/// `REPEATABLE READ READ ONLY` transaction, opened as `ont_sql` opens a
+/// copy (`verify_copy`, with the pin of `--sqlite-dir`'s domain when given,
+/// else of its own latest install) and reconciled against the PostgreSQL
+/// side and, with `--sqlite-dir`, against the source file. A failure
+/// removes the file; a difference keeps it and exits 1.
+fn run_export(args: &Args) -> Result<bool, String> {
+    let to = args.to.clone().ok_or_else(|| USAGE.to_string())?;
+    if std::fs::symlink_metadata(&to).is_ok()
+        || SIDECARS
+            .iter()
+            .any(|s| std::fs::symlink_metadata(sidecar(&to, s)).is_ok())
+    {
+        return Err(format!("--to {} exists", to.display()));
+    }
+    let (password, _) = secrets(args, false)?;
+    let source = match &args.sqlite_dir {
+        Some(dir) => {
+            let store = ont_sql::Store::open_read_only(dir)
+                .map_err(|e| format!("cannot open the SQLite store: {e}"))?;
+            let pin = store
+                .schema_set()
+                .pin(&args.domain)
+                .cloned()
+                .ok_or_else(|| format!("the SQLite store has no domain {}", args.domain))?;
+            let snapshot = store
+                .snapshot(&args.domain)
+                .map_err(|e| format!("SQLite snapshot: {e}"))?;
+            let sums =
+                reconcile_sqlite(snapshot.connection()).map_err(|e| format!("SQLite sums: {e}"))?;
+            Some((pin, sums))
+        }
+        None => None,
+    };
+    let mut conn = PgConn::connect(&own_wire(&wire(args, password), args.io_timeout_ms))
+        .map_err(|e| format!("cannot connect to PostgreSQL: {e}"))?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&to)
+        .map_err(|e| format!("cannot make --to {}: {e}", to.display()))?;
+    let start = Instant::now();
+    let exported = (|| {
+        let mut lite = open_export(&to)?;
+        let (rows, pg_sums) = export_domain(&mut conn, &args.schema, &mut lite)
+            .map_err(|e| format!("export: {e}"))?;
+        lite.close()
+            .map_err(|_| "the new file does not close".to_string())?;
+        let export_ms = ms(start);
+        let start = Instant::now();
+        let pin = match &source {
+            Some((pin, _)) => pin.clone(),
+            None => own_pin(&to)?,
+        };
+        let pin_ok = match ont_sql::verify_copy(&to, &pin) {
+            Ok(()) => true,
+            Err(e) if e.code == "backup_pin_mismatch" => false,
+            Err(e) => return Err(format!("the export does not open as a domain file: {e}")),
+        };
+        let lite = open_export(&to)?;
+        let sums = reconcile_sqlite(&lite).map_err(|e| format!("export sums: {e}"))?;
+        drop(lite);
+        Ok((rows, pg_sums, export_ms, ms(start), pin, pin_ok, sums))
+    })();
+    let (rows, pg_sums, export_ms, verify_ms, pin, pin_ok, sums) = match exported {
+        Ok(v) => v,
+        Err(e) => {
+            remove_with_sidecars(&to);
+            return Err(e);
+        }
+    };
+    let (reconcile, reconcile_ok) = compared(&sums, &pg_sums, "sqlite", "pg");
+    let (from_source, source_ok) = match &source {
+        Some((_, source_sums)) => {
+            let (v, ok) = compared(source_sums, &sums, "source", "export");
+            (v, ok)
+        }
+        None => (Value::Null, true),
+    };
+    let ok = pin_ok && reconcile_ok && source_ok;
+    let summary = json!({
+        "ok": ok,
+        "domain": args.domain,
+        "schema": args.schema,
+        "to": to.display().to_string(),
+        "pin": {"domain": pin.domain, "version": pin.version, "sha256": pin.sha256, "equal": pin_ok},
+        "rows": rows,
+        "export_ms": export_ms,
+        "verify_ms": verify_ms,
+        "reconcile": reconcile,
+        "source": from_source,
+        "load_1m": load_1m(),
+    });
+    println!("{summary}");
+    Ok(ok)
 }
 
 /// `bench-reads` (R32): no DDL, `TRUNCATE`, `INSERT` or `COPY`; both
 /// stores are only read, PostgreSQL in a read-only snapshot.
 fn run_bench_reads(args: &Args) -> Result<bool, String> {
     let (password, _) = secrets(args, false)?;
-    let lite_store = ont_sql::Store::open_read_only(&args.sqlite_dir)
+    let lite_store = ont_sql::Store::open_read_only(args.dir()?)
         .map_err(|e| format!("cannot open the SQLite store: {e}"))?;
     let schema = lite_store
         .schema_set()
@@ -727,12 +1006,15 @@ fn run_bench_reads(args: &Args) -> Result<bool, String> {
 
 fn run(argv: &[String]) -> Result<bool, String> {
     let args = parse(argv)?;
-    if args.verb == Verb::BenchReads {
-        return run_bench_reads(&args);
+    match args.verb {
+        Verb::BenchReads => return run_bench_reads(&args),
+        Verb::InstallDdl => return run_install_ddl(&args),
+        Verb::Export => return run_export(&args),
+        Verb::SyncAndBench => {}
     }
     let reader_role = args.reader_role();
     let (password, reader) = secrets(&args, reader_role.is_some())?;
-    let lite_store = ont_sql::Store::open_read_only(&args.sqlite_dir)
+    let lite_store = ont_sql::Store::open_read_only(args.dir()?)
         .map_err(|e| format!("cannot open the SQLite store: {e}"))?;
     let set = lite_store.schema_set();
     let pin = set
@@ -748,7 +1030,7 @@ fn run(argv: &[String]) -> Result<bool, String> {
         .map_err(|e| format!("SQLite snapshot: {e}"))?;
 
     let wire = wire(&args, password);
-    let mut conn = PgConn::connect(&copy_wire(&wire))
+    let mut conn = PgConn::connect(&copy_wire(&wire, args.io_timeout_ms))
         .map_err(|e| format!("cannot connect to PostgreSQL: {e}"))?;
     let start = Instant::now();
     let copied = copy_domain(
@@ -760,9 +1042,11 @@ fn run(argv: &[String]) -> Result<bool, String> {
     )
     .map_err(|e| format!("copy: {e}"))?;
     let copy_ms = ms(start);
+    let start = Instant::now();
     let lite_sums = reconcile_sqlite(lite.connection()).map_err(|e| format!("SQLite sums: {e}"))?;
     let pg_sums =
         reconcile_pg(&mut conn, &args.schema).map_err(|e| format!("PostgreSQL sums: {e}"))?;
+    let reconcile_ms = ms(start);
     let (sums, sums_ok) = reconcile_json(&lite_sums, &pg_sums);
 
     let config = args.store_config(wire)?;
@@ -791,6 +1075,7 @@ fn run(argv: &[String]) -> Result<bool, String> {
         "load_1m": load_1m(),
         "copy": {"ms": copy_ms, "rows": copied},
         "reconcile": sums,
+        "reconcile_ms": reconcile_ms,
         "functions": functions,
         "reads": reads,
         "reader": reader_rights,
@@ -815,7 +1100,6 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     // spec: specs/ont/store-pg.md#R30
     #[test]
@@ -838,7 +1122,7 @@ mod tests {
         let wire = wire(&args, Some(Password::new("synthetic")));
         let sixty = Some(Duration::from_secs(60));
         assert_eq!(wire.io_timeout, sixty);
-        let copy = copy_wire(&wire);
+        let copy = copy_wire(&wire, args.io_timeout_ms);
         assert_eq!(copy.io_timeout, None);
         assert_eq!(
             (copy.host.as_str(), copy.port, copy.user.as_str()),
@@ -900,5 +1184,101 @@ mod tests {
         };
         assert_eq!(args.password_user(), Some("postgres"));
         assert!(parse(&argv(&[&socket[..], &["--user", "Bad role"]].concat())).is_err());
+    }
+
+    // spec: specs/ont/store-pg.md#R30
+    // spec: specs/ont/store-pg.md#R41
+    // spec: specs/ont/store-pg.md#R42
+    #[test]
+    fn io_timeout_ms_bounds_the_copy_and_export_connections() {
+        let ten = Some(Duration::from_millis(600_000));
+        for verb in ["sync-and-bench", "install-ddl"] {
+            let Ok(args) = parse(&argv(&[
+                verb,
+                "--sqlite-dir",
+                "d",
+                "--host",
+                "/run/pg",
+                "--user",
+                "ont_engine",
+                "--io-timeout-ms",
+                "600000",
+            ])) else {
+                panic!("{verb} with --io-timeout-ms parses");
+            };
+            let wire = wire(&args, None);
+            assert_eq!(wire.io_timeout, Some(Duration::from_secs(60)));
+            assert_eq!(copy_wire(&wire, args.io_timeout_ms).io_timeout, ten);
+            assert_eq!(own_wire(&wire, args.io_timeout_ms).io_timeout, ten);
+        }
+        let export = [
+            "export",
+            "--to",
+            "/tmp/x/work.sqlite",
+            "--host",
+            "/run/pg",
+            "--user",
+            "ont_engine",
+            "--domain",
+            "work",
+        ];
+        let Ok(args) = parse(&argv(&export)) else {
+            panic!("export without --sqlite-dir parses");
+        };
+        assert!(args.sqlite_dir.is_none());
+        let wire = wire(&args, None);
+        assert_eq!(
+            own_wire(&wire, None).io_timeout,
+            Some(Duration::from_secs(60))
+        );
+        let Ok(args) = parse(&argv(
+            &[&export[..], &["--io-timeout-ms", "600000"]].concat(),
+        )) else {
+            panic!("export with --io-timeout-ms parses");
+        };
+        assert_eq!(own_wire(&wire, args.io_timeout_ms).io_timeout, ten);
+        // export needs --to; --to and --io-timeout-ms belong to their verbs;
+        // the timeout is bounded.
+        for words in [
+            &["export", "--host", "/run/pg", "--user", "ont_engine"][..],
+            &[
+                "sync-and-bench",
+                "--sqlite-dir",
+                "d",
+                "--secrets-json",
+                "s",
+                "--to",
+                "x",
+            ][..],
+            &[
+                "bench-reads",
+                "--sqlite-dir",
+                "d",
+                "--secrets-json",
+                "s",
+                "--io-timeout-ms",
+                "5",
+            ][..],
+            &[
+                "install-ddl",
+                "--sqlite-dir",
+                "d",
+                "--secrets-json",
+                "s",
+                "--io-timeout-ms",
+                "0",
+            ][..],
+            &[
+                "export",
+                "--to",
+                "x",
+                "--secrets-json",
+                "s",
+                "--io-timeout-ms",
+                "86400001",
+            ][..],
+        ] {
+            assert!(parse(&argv(words)).is_err(), "{words:?}");
+        }
     }
 }

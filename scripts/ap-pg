@@ -20,6 +20,10 @@ Verbs (each prints one JSON line on stdout; exit 0 done, 1 failed, 2 usage):
                                 null when absent; socket is true when SELECT 1 answers as ont_engine through
                                 <RUNTIME_DIRECTORY>/socket/.s.PGSQL.5432 (peer), else false
   dump                          pg_dump -Fc of every database into dumps/ap-pg-<UTC stamp>.dump; keeps the newest 3
+  scratch-create <name>         CREATE DATABASE <name> OWNER ont_engine, for a rehearsal on a scratch copy; a name that
+                                is not rehearse_ then 1 to 54 of [a-z0-9_] is refused (exit 2) before any statement
+  scratch-drop <name>           DROP DATABASE IF EXISTS <name> WITH (FORCE), the same names only: no other database is
+                                ever created or dropped by this script
   undo [--remove-data --confirm]
                                 stop and disable ap-pg.service and the dump timer (<container>.service and
                                 <container>-dump.timer), remove the container; keep AP_PG_DIR unless
@@ -73,7 +77,9 @@ PG_UID = 999  # the postgres user of the Debian-based postgres and pgvector imag
 SCRAM_ITERATIONS = 4096
 DUMP_NAME = re.compile(r"^ap-pg-\d{8}T\d{6}Z\.dump$")
 DB_NAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,62}$")
-USAGE = "ap-pg prepare | roles | probe | dump | undo [--remove-data --confirm]"
+SCRATCH_NAME = re.compile(r"^rehearse_[a-z0-9_]{1,54}$")
+USAGE = ("ap-pg prepare | roles | probe | dump | scratch-create <name> | scratch-drop <name>"
+         " | undo [--remove-data --confirm]")
 
 
 class Fail(Exception):
@@ -608,6 +614,22 @@ def dump(_args):
     return 0
 
 
+# ---- scratch databases ------------------------------------------------------------------------------------------
+
+def scratch_create(args):
+    name = args[0]
+    psql(f'CREATE DATABASE "{name}" OWNER {ENGINE_ROLE};\n', timeout=300)
+    emit({"ok": True, "verb": "scratch-create", "database": name, "owner": ENGINE_ROLE})
+    return 0
+
+
+def scratch_drop(args):
+    name = args[0]
+    psql(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE);\n', timeout=300)
+    emit({"ok": True, "verb": "scratch-drop", "database": name})
+    return 0
+
+
 # ---- undo ----------------------------------------------------------------------------------------------------------
 
 def undo(args):
@@ -648,7 +670,8 @@ def undo(args):
     return 0
 
 
-VERBS = {"prepare": prepare, "roles": roles, "probe": probe, "dump": dump, "undo": undo}
+VERBS = {"prepare": prepare, "roles": roles, "probe": probe, "dump": dump, "scratch-create": scratch_create,
+         "scratch-drop": scratch_drop, "undo": undo}
 
 
 def main(argv):
@@ -659,6 +682,14 @@ def main(argv):
     if verb == "undo":
         if sorted(args) not in ([], ["--confirm", "--remove-data"]):
             emit({"ok": False, "verb": verb, "error": "usage", "usage": USAGE})
+            return 2
+    elif verb.startswith("scratch-"):
+        if len(args) != 1:
+            emit({"ok": False, "verb": verb, "error": "usage", "usage": USAGE})
+            return 2
+        if not SCRATCH_NAME.match(args[0]):
+            emit({"ok": False, "verb": verb, "error": "name_refused",
+                  "detail": "a scratch database is rehearse_ then 1 to 54 of [a-z0-9_]"})
             return 2
     elif args:
         emit({"ok": False, "verb": verb, "error": "usage", "usage": USAGE})

@@ -1,12 +1,12 @@
 //! The store backend of the configured domains, the copy and the command
-//! `ont-pg-corpus` (`specs/ont/store-pg.md` R21 to R34) against a mock
+//! `ont-pg-corpus` (`specs/ont/store-pg.md` R21 to R34, R41, R42) against a mock
 //! PostgreSQL server on a loopback socket that answers each statement by a
 //! rule of the test and notes what it received; offline.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use ont_core::schema::Schema;
 use ont_core::{Change, Coverage, Knowledge, Lineage, Observation, Scope};
 use ont_pg::store::{DOMAIN, cell, sha256_hex};
-use ont_pg::sync::{copy_domain, reconcile_pg, reconcile_sqlite};
+use ont_pg::sync::{Kind, TABLES, copy_domain, export_domain, reconcile_pg, reconcile_sqlite};
 use ont_pg::wire::{OID_BOOL, OID_FLOAT8, OID_INT4, OID_INT8, OID_JSONB, OID_NUMERIC, OID_TEXT};
 use ont_pg::{Password, PgConfig, PgConn, PgDomain, PgStore, PgStoreConfig, install_ddl};
 use ont_sql::{
@@ -1410,9 +1410,30 @@ fn copies_the_six_tables_and_reconciles_both_sides() {
         ("action_edits", "1"),
         ("fn_calls", "0"),
     ]);
+    let maxima: BTreeMap<String, String> = [
+        ("history", "sequence"),
+        ("action_log", "seq"),
+        ("fn_calls", "seq"),
+    ]
+    .iter()
+    .map(|(t, c)| {
+        let n: i64 = lite
+            .query_row(&format!("SELECT coalesce(max({c}), 0) FROM {t}"), [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        (
+            format!("SELECT coalesce(max({c}), 0) FROM \"corpus\".{t}"),
+            n.to_string(),
+        )
+    })
+    .collect();
     let mock = Mock::new(move |sql, _| {
         if let Some(t) = sql.strip_prefix("SELECT count(*) FROM \"corpus\".") {
             return one("count", OID_INT8, counts[t]);
+        }
+        if let Some(n) = maxima.get(sql) {
+            return one("max", OID_INT8, n);
         }
         if sql.starts_with("SELECT type,key,fields::text") {
             return Reply::Rows(vec![("c", OID_TEXT); 7], heads.clone());
@@ -1469,6 +1490,8 @@ fn copies_the_six_tables_and_reconciles_both_sides() {
 
     let lite_sums = reconcile_sqlite(lite).unwrap();
     assert_eq!(lite_sums.tables["heads"], 1);
+    assert_eq!(lite_sums.sequences["history.sequence"], 1);
+    assert_eq!(lite_sums.sequences["fn_calls.seq"], 0);
     assert_eq!(lite_sums.heads["publication"].0, 1);
     let pg_sums = reconcile_pg(&mut conn, "corpus").unwrap();
     assert_eq!(pg_sums, lite_sums);
@@ -2009,4 +2032,309 @@ fn the_command_takes_a_domain() {
         }
     }
     assert!(!store_dir.join("work.sqlite").exists());
+}
+
+/// The rows of each of the six tables of a SQLite file as the PostgreSQL
+/// side prints them: integers in decimal, `bool` as `t` or `f`, `bytea` in
+/// hex, `jsonb` spaced, text as itself.
+fn pg_tables(lite: &ont_sql::rusqlite::Connection) -> BTreeMap<String, Vec<Vec<Option<String>>>> {
+    use ont_sql::rusqlite::types::Value as V;
+    let spaced =
+        |t: &str| serde_json::to_string_pretty(&serde_json::from_str::<Value>(t).unwrap()).unwrap();
+    TABLES
+        .iter()
+        .map(|table| {
+            let names: Vec<&str> = table.columns.iter().map(|(n, _)| *n).collect();
+            let mut stmt = lite
+                .prepare(&format!(
+                    "SELECT {} FROM {} ORDER BY {}",
+                    names.join(","),
+                    table.name,
+                    table.order
+                ))
+                .unwrap();
+            let data = stmt
+                .query_map([], |r| {
+                    Ok(table
+                        .columns
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (_, kind))| match (kind, r.get::<_, V>(i).unwrap()) {
+                            (_, V::Null) => None,
+                            (Kind::Bool, V::Integer(n)) => {
+                                Some(if n == 1 { "t" } else { "f" }.to_string())
+                            }
+                            (_, V::Integer(n)) => Some(n.to_string()),
+                            (Kind::Json, V::Text(t)) => Some(spaced(&t)),
+                            (Kind::Bytes, V::Text(t)) => Some(hex(t.as_bytes())),
+                            (_, V::Text(t)) => Some(t),
+                            (_, V::Blob(b)) => Some(hex(&b)),
+                            (_, V::Real(_)) => panic!("no real column"),
+                        })
+                        .collect::<Vec<_>>())
+                })
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            (table.name.to_string(), data)
+        })
+        .collect()
+}
+
+/// A mock of the PostgreSQL schema `corpus` holding `data`: the cursor of
+/// the export answers the rows of the table it was declared on, the
+/// reconciliation the counts, highest keys, heads and history of `data`;
+/// a `FETCH` is `fetch_error` when one is given.
+fn export_mock(
+    data: BTreeMap<String, Vec<Vec<Option<String>>>>,
+    fetch_error: Option<&'static str>,
+) -> Mock {
+    let cursor: Mutex<Option<String>> = Mutex::new(None);
+    Mock::new(move |sql, _| {
+        let column = |table: &str, name: &str| {
+            let t = TABLES.iter().find(|t| t.name == table).unwrap();
+            t.columns.iter().position(|(n, _)| *n == name).unwrap()
+        };
+        if let Some(rest) = sql.strip_prefix("DECLARE ont_export NO SCROLL CURSOR FOR SELECT ") {
+            let table = rest
+                .split(" FROM \"corpus\".")
+                .nth(1)
+                .and_then(|r| r.split(' ').next())
+                .unwrap()
+                .to_string();
+            *cursor.lock().unwrap() = Some(table);
+            return Reply::Done("DECLARE CURSOR");
+        }
+        if sql == "FETCH 5000 FROM ont_export" {
+            if let Some(code) = fetch_error {
+                return Reply::Error(code);
+            }
+            let table = cursor.lock().unwrap().clone().unwrap();
+            let width = TABLES
+                .iter()
+                .find(|t| t.name == table)
+                .unwrap()
+                .columns
+                .len();
+            return Reply::Rows(vec![("c", OID_TEXT); width], data[&table].clone());
+        }
+        if let Some(t) = sql.strip_prefix("SELECT count(*) FROM \"corpus\".") {
+            return one("count", OID_INT8, &data[t].len().to_string());
+        }
+        if let Some(rest) = sql.strip_prefix("SELECT coalesce(max(") {
+            let (c, t) = rest.split_once("), 0) FROM \"corpus\".").unwrap();
+            let i = column(t, c);
+            let n = data[t]
+                .iter()
+                .map(|r| r[i].as_deref().unwrap().parse::<i64>().unwrap())
+                .max()
+                .unwrap_or(0);
+            return one("max", OID_INT8, &n.to_string());
+        }
+        if sql.starts_with("SELECT type,key,fields::text") {
+            return Reply::Rows(vec![("c", OID_TEXT); 7], data["heads"].clone());
+        }
+        if sql.starts_with("SELECT sequence,type,key") {
+            return Reply::Rows(vec![("c", OID_TEXT); 14], data["history"].clone());
+        }
+        Reply::Done("OK")
+    })
+}
+
+/// A new SQLite file as `ont-pg-corpus export` opens it.
+fn new_lite(path: &Path) -> ont_sql::rusqlite::Connection {
+    std::fs::File::create_new(path).unwrap();
+    let conn = ont_sql::rusqlite::Connection::open(path).unwrap();
+    let mode: String = conn
+        .query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(mode, "wal");
+    conn
+}
+
+// spec: specs/ont/store-pg.md#R41
+#[test]
+fn export_is_one_repeatable_read_snapshot() {
+    let temp = Temp::new();
+    let source_dir = temp.0.join("store");
+    std::fs::create_dir(&source_dir).unwrap();
+    let store = scratch_store(&source_dir);
+    let pin = store.schema_set().pin(DOMAIN).unwrap().clone();
+    let snapshot = store.snapshot(DOMAIN).unwrap();
+    let source = reconcile_sqlite(snapshot.connection()).unwrap();
+    let data = pg_tables(snapshot.connection());
+    drop(snapshot);
+    drop(store);
+    let mock = export_mock(data.clone(), None);
+
+    // The library: one transaction, reads only, the reconciliation inside it.
+    let out_dir = temp.0.join("export");
+    std::fs::create_dir(&out_dir).unwrap();
+    let path = out_dir.join("corpus.sqlite");
+    let mut lite = new_lite(&path);
+    let mut conn = PgConn::connect(&mock.wire()).unwrap();
+    let (written, pg_sums) = export_domain(&mut conn, "corpus", &mut lite).unwrap();
+    drop(lite);
+    assert_eq!(
+        written,
+        data.iter()
+            .map(|(t, r)| (t.clone(), r.len() as u64))
+            .collect::<BTreeMap<_, _>>()
+    );
+    let sqls = mock.sqls();
+    assert_eq!(sqls[0], "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+    assert_eq!(sqls.last().map(String::as_str), Some("COMMIT"));
+    assert_eq!(sqls.iter().filter(|s| *s == "COMMIT").count(), 1);
+    assert!(
+        sqls[1..sqls.len() - 1].iter().all(|s| s
+            .starts_with("DECLARE ont_export NO SCROLL CURSOR FOR SELECT ")
+            || s == "FETCH 5000 FROM ont_export"
+            || s == "CLOSE ont_export"
+            || s.starts_with("SELECT ")),
+        "{sqls:#?}"
+    );
+    for word in [
+        "INSERT", "TRUNCATE", "CREATE", "COPY", "ANALYZE", "DELETE", "UPDATE",
+    ] {
+        assert!(sqls.iter().all(|s| !s.contains(word)), "{word}: {sqls:#?}");
+    }
+    let declared: Vec<&String> = sqls.iter().filter(|s| s.starts_with("DECLARE")).collect();
+    assert_eq!(declared.len(), 6);
+    assert!(declared[1].contains("fields::text"), "{}", declared[1]);
+    assert!(declared[1].ends_with("FROM \"corpus\".history ORDER BY sequence"));
+    // The counts and digests are read before the COMMIT, in the snapshot.
+    let last_count = sqls
+        .iter()
+        .rposition(|s| s.starts_with("SELECT sequence,type,key"))
+        .unwrap();
+    assert!(last_count < sqls.len() - 1);
+    assert_eq!(pg_sums, source);
+
+    // The file is a domain file ont_sql opens, holding what the source holds.
+    ont_sql::verify_copy(&path, &pin).unwrap();
+    let opened = ont_sql::Store::open_read_only(&out_dir).unwrap();
+    assert_eq!(opened.schema_set().pin(DOMAIN), Some(&pin));
+    let copy = opened.snapshot(DOMAIN).unwrap();
+    assert_eq!(reconcile_sqlite(copy.connection()).unwrap(), source);
+    drop(copy);
+    drop(opened);
+
+    // The command: a new file reconciled against both sides; an existing
+    // --to is refused before any connection and left as it was.
+    let bin = env!("CARGO_BIN_EXE_ont-pg-corpus");
+    let secrets = temp.0.join("secrets.json");
+    std::fs::write(&secrets, json!({"postgres": PASSWORD}).to_string()).unwrap();
+    let to = temp.0.join("bin.sqlite");
+    let run = |port: u16| {
+        std::process::Command::new(bin)
+            .args(["export", "--to"])
+            .arg(&to)
+            .arg("--sqlite-dir")
+            .arg(&source_dir)
+            .arg("--secrets-json")
+            .arg(&secrets)
+            .args(["--port", &port.to_string(), "--io-timeout-ms", "600000"])
+            .output()
+            .unwrap()
+    };
+    mock.clear();
+    let out = run(mock.port);
+    let err = String::from_utf8_lossy(&out.stderr).to_string();
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    let summary: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(summary["ok"], json!(true), "{summary}");
+    assert_eq!(summary["pin"]["equal"], json!(true));
+    assert_eq!(summary["rows"]["history"], json!(1));
+    assert_eq!(summary["reconcile"]["history_sha256"]["equal"], json!(true));
+    assert_eq!(summary["source"]["history_sha256"]["equal"], json!(true));
+    assert_eq!(
+        summary["source"]["sequences"]["history.sequence"]["equal"],
+        json!(true)
+    );
+    assert_eq!(
+        mock.sqls()[0],
+        "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"
+    );
+    let meta = std::fs::metadata(&to).unwrap();
+    assert_eq!(
+        std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o777,
+        0o600
+    );
+    let before = std::fs::read(&to).unwrap();
+    mock.clear();
+    let out = run(mock.port);
+    let err = String::from_utf8_lossy(&out.stderr).to_string();
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert!(err.contains("exists"), "{err}");
+    assert!(mock.seen().is_empty());
+    assert_eq!(std::fs::read(&to).unwrap(), before);
+    for text in [err, String::from_utf8_lossy(&out.stdout).to_string()] {
+        assert!(!text.contains(PASSWORD));
+    }
+
+    // A failure inside the snapshot removes the new file.
+    std::fs::remove_file(&to).unwrap();
+    let failing = export_mock(data, Some("57014"));
+    let out = run(failing.port);
+    let err = String::from_utf8_lossy(&out.stderr).to_string();
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert!(err.contains("export:"), "{err}");
+    assert!(!to.exists());
+    assert!(
+        failing.sqls().contains(&"ROLLBACK".to_string()),
+        "{:#?}",
+        failing.sqls()
+    );
+}
+
+// spec: specs/ont/store-pg.md#R42
+#[test]
+fn install_ddl_times_the_ddl_into_a_schema_that_does_not_exist() {
+    let temp = Temp::new();
+    let store_dir = temp.0.join("store");
+    std::fs::create_dir(&store_dir).unwrap();
+    drop(scratch_store(&store_dir));
+    let secrets = temp.0.join("secrets.json");
+    std::fs::write(&secrets, json!({"postgres": PASSWORD}).to_string()).unwrap();
+    let bin = env!("CARGO_BIN_EXE_ont-pg-corpus");
+    let ddl = install_ddl(&corpus(), "probe", Some("corpus_reader")).unwrap();
+    for (present, code) in [("0", 0), ("1", 2)] {
+        let mock = Mock::new(move |sql, _| {
+            if sql.starts_with("SELECT count(*) FROM pg_catalog.pg_namespace") {
+                return one("count", OID_INT8, present);
+            }
+            Reply::Done("OK")
+        });
+        let out = std::process::Command::new(bin)
+            .args(["install-ddl", "--sqlite-dir"])
+            .arg(&store_dir)
+            .arg("--secrets-json")
+            .arg(&secrets)
+            .args(["--schema", "probe", "--port", &mock.port.to_string()])
+            .args(["--io-timeout-ms", "600000"])
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).to_string();
+        assert_eq!(out.status.code(), Some(code), "{err}");
+        let sqls = mock.sqls();
+        assert_eq!(sqls[0], "BEGIN ISOLATION LEVEL READ COMMITTED");
+        assert!(sqls[1].starts_with("SET LOCAL lock_timeout = "));
+        assert_eq!(
+            mock.find("pg_namespace").params,
+            vec![Some("probe".to_string())]
+        );
+        if code == 0 {
+            assert_eq!(&sqls[3..3 + ddl.len()], &ddl[..]);
+            assert_eq!(sqls[3 + ddl.len()], "COMMIT");
+            let summary: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(summary["ok"], json!(true));
+            assert_eq!(summary["schema"], json!("probe"));
+            assert_eq!(summary["statements"], json!(ddl.len()));
+            assert!(summary["ms"].is_number());
+        } else {
+            assert!(err.contains("the schema probe exists"), "{err}");
+            assert!(sqls.iter().all(|s| !s.starts_with("CREATE")), "{sqls:#?}");
+            assert_eq!(sqls.last().map(String::as_str), Some("ROLLBACK"));
+        }
+    }
 }

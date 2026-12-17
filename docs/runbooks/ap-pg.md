@@ -13,6 +13,8 @@ one tool of the service; each verb prints one JSON line on stdout and exits 0 do
 | `roles` | (`ExecStartPost`) waits until the server answers on TCP inside the container (`AP_PG_WAIT`, default 480 seconds), then over `docker exec -i --user postgres ap-pg psql` (peer) with SQL on stdin: creates or updates the login roles `corpus_writer` and `corpus_reader` and sets the `postgres` password, all from `secrets.json` as SCRAM-SHA-256 verifiers computed by the script (no password reaches the server, its log or the journal); creates the database `corpus` when absent; in it, `CREATE EXTENSION IF NOT EXISTS vector`, `corpus_writer` usage and create on `public` and DML on its tables, `corpus_reader` `SELECT` on `public`'s tables now and, by default privileges of `postgres` and `corpus_writer`, later; creates or updates `ont_engine` (section "The engine's socket"). Then writes `pg_hba.conf` and `pg_ident.conf` in the data directory (keeping the first `pg_hba.conf` it replaces as `pg_hba.conf.before-<UTC stamp>`), runs `SELECT pg_reload_conf()` and reads back `pg_hba_file_rules` and `pg_ident_file_mappings`: an error row, a `trust` row, other than 3 rules or other than the one mapping fails the verb with `hba_unreadable`. Removes the bootstrap file. Idempotent. |
 | `probe` | `{"ok","version","vector","listen","memory","socket"}`: `ok` only when `SELECT 1` answers, extension `vector` is available and `docker port ap-pg 5432/tcp` is `127.0.0.1:5432` alone; `memory` holds `{"current_bytes","anon_bytes","file_bytes","shmem_bytes","limit_bytes"}` read from the container's cgroup v2 `memory.current`, `memory.stat` (`anon`/`file`/`shmem`) and `memory.max` (`"max"` as `null`) under `AP_PG_CGROUP_ROOT` (default `/sys/fs/cgroup`, checking `system.slice/docker-<id>.scope` then `docker/<id>`), or `null` when the container id or cgroup directory is absent; `socket` is true when `SELECT 1` answers as `ont_engine` in the database `corpus` through `/run/ap-pg/socket/.s.PGSQL.5432` without a password, and does not enter `ok`. The deliver health gate of lifecycle-platform runs it beside its other probes (`crates/ap/src/deliver_apollo.rs`). |
 | `dump` | as the container's `postgres` (`docker exec --user postgres`, peer), one `pg_dump -Fc` per database (every connectable non-template database: `corpus`, `postgres`) as members `<database>.dump` of one tar file `dumps/ap-pg-<UTC stamp>.dump` (0600); keeps the newest 3. |
+| `scratch-create <name>` | `CREATE DATABASE "<name>" OWNER ont_engine` over `docker exec -i --user postgres ap-pg psql` (peer) on the database `postgres`, for a rehearsal on a scratch copy; a name that is not `rehearse_` then 1 to 54 of `[a-z0-9_]` is `name_refused` (exit 2) before any call, so no other database is ever created. |
+| `scratch-drop <name>` | `DROP DATABASE IF EXISTS "<name>" WITH (FORCE)` the same way, the same names only (`name_refused` otherwise): `corpus`, `postgres` and every database not named `rehearse_*` are out of its reach. |
 | `undo [--remove-data --confirm]` | `systemctl disable --now ap-pg-dump.timer`, `stop ap-pg-dump.service`, `disable --now ap-pg.service` (named by `AP_PG_CONTAINER`), reads back that none is active or enabled, `docker rm --force ap-pg`; keeps `AP_PG_DIR` unless both flags are given. |
 
 `AP_PG_CONTAINER` (default `ap-pg`), `AP_PG_DIR` and `AP_PG_CGROUP_ROOT` (default `/sys/fs/cgroup`) name another container, directory and cgroup root, for tests and scratch runs.
@@ -122,6 +124,20 @@ docker exec -i --user postgres ap-pg pg_restore -U postgres -d corpus --clean --
 python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-pg roles   # grants and default privileges again
 rm -rf -- "$W"
 ```
+
+## Scratch databases: the rehearsal of the work store
+
+`scripts/ap-store-rehearse` (deploy/README.md, section "The work store's rehearsal") creates `rehearse_<UTC stamp>` and
+`rehearse_<stamp>_restore` with `scratch-create`, owned by `ont_engine`, which reaches them on the socket without a
+password, and drops both with `scratch-drop` at its end, also on failure. By hand:
+
+```sh
+python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-pg scratch-create rehearse_manual   # {"ok":true,"verb":"scratch-create","database":"rehearse_manual","owner":"ont_engine"}
+python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-pg scratch-drop rehearse_manual     # {"ok":true,"verb":"scratch-drop","database":"rehearse_manual"}
+docker exec --user postgres ap-pg psql -U postgres -At -c "SELECT datname FROM pg_database WHERE datname LIKE 'rehearse%'"   # none after a rehearsal
+```
+
+A rehearsal that was killed (SIGKILL) leaves its databases: drop each name the last query lists with `scratch-drop`.
 
 ## Undo
 
