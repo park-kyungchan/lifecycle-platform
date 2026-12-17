@@ -178,7 +178,7 @@ class CiEngineJob(unittest.TestCase):
         self.jobs = workflow_jobs(WORKFLOW.read_text())
 
     def test_ci_engine_job_check_engine_runs_only_in_job_engine(self):
-        self.assertEqual(list(self.jobs), ["scope", "engine-tree", "python", "lint", "test", "engine", "rust"])
+        self.assertEqual(list(self.jobs), ["scope", "engine-tree", "python", "lint", "test", "engine", "engine-pg", "rust"])
         holders = [name for name, lines in self.jobs.items() if "        run: ./check engine" in lines]
         self.assertEqual(holders, ["engine"])
         engine = "\n".join(self.jobs["engine"])
@@ -202,8 +202,8 @@ class CiEngineJob(unittest.TestCase):
             self.assertIn("GITHUB_PATH", job)
 
     def test_ci_engine_job_rust_needs_all_jobs(self):
-        self.assertIn("    needs: [scope, engine-tree, python, lint, test, engine]", self.jobs["rust"])
-        for job in ("scope", "engine-tree", "python", "lint", "test", "engine"):
+        self.assertIn("    needs: [scope, engine-tree, python, lint, test, engine, engine-pg]", self.jobs["rust"])
+        for job in ("scope", "engine-tree", "python", "lint", "test", "engine", "engine-pg"):
             variable = job.upper().replace("-", "_")
             self.assertIn(f"          {variable}_RESULT: ${{{{ needs.{job}.result }}}}", self.jobs["rust"])
 
