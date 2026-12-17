@@ -19,7 +19,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Child, Command, ExitCode, ExitStatus, Stdio},
-    sync::{Arc, mpsc},
+    sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -95,7 +95,10 @@ pub(crate) trait Io: Send + Sync {
 struct Own;
 impl Io for Own {
     fn out(&self, bytes: &[u8]) {
-        let _ = std::io::stdout().write_all(bytes);
+        // Flushed at once: a relayed chunk that ends in the middle of a line is not held back.
+        let mut out = std::io::stdout();
+        let _ = out.write_all(bytes);
+        let _ = out.flush();
     }
     fn err(&self, bytes: &[u8]) {
         let _ = std::io::stderr().write_all(bytes);
@@ -2298,6 +2301,8 @@ pub(crate) struct Ran {
     pub exit: i32,
     pub started: bool,
     pub lock_wait: Option<f64>,
+    /// The names of the failed tests of the output (R15), None where the output was not read whole.
+    pub failed: Option<Vec<String>>,
 }
 /// Seconds to the millisecond.
 fn seconds_of(d: Duration) -> f64 {
@@ -2400,12 +2405,15 @@ fn engine_of_tree(
     Ok(())
 }
 
-/// The command in the worktree on this host (R5), bounded by the deadline (R10).
-fn here(call: &Call, tree: &Tree, deadline: Instant) -> Ran {
+/// The command in the worktree on this host (R5), bounded by the deadline (R10). With `collect` its
+/// output is relayed as it comes, and the names of its failed tests are read from it (R15); a
+/// stream that is a terminal is left to the command, and its names are then unread.
+fn here(call: &Call, tree: &Tree, deadline: Instant, collect: bool) -> Ran {
     let not_started = |exit| Ran {
         exit,
         started: false,
         lock_wait: None,
+        failed: None,
     };
     if Instant::now() >= deadline {
         return not_started(124);
@@ -2490,9 +2498,39 @@ fn here(call: &Call, tree: &Tree, deadline: Instant) -> Ran {
             exit,
             started,
             lock_wait: own_wait.or_else(|| wait_file.as_deref().and_then(written_wait)),
+            failed: None,
         };
     }
-    let child = command.arg0(program).args(rest).spawn();
+    command.arg0(program).args(rest);
+    // The names are read from the relayed streams: a stream that is a terminal stays the command's.
+    // Where both streams are one file or one pipe of the caller (`>f 2>&1`, `2>&1 | tee`), the command
+    // gets one pipe for both and one thread relays it, so the bytes of the two streams stay in the
+    // order the command wrote them.
+    let names = Arc::new(Collector::default());
+    let mut merged = None;
+    if collect {
+        use std::io::IsTerminal;
+        let (out_tty, err_tty) = (
+            std::io::stdout().is_terminal(),
+            std::io::stderr().is_terminal(),
+        );
+        if !out_tty && !err_tty && same_file(&std::io::stdout(), &std::io::stderr()) {
+            merged = std::io::pipe().ok().and_then(|(r, w)| {
+                command.stdout(w.try_clone().ok()?).stderr(w);
+                Some(r)
+            });
+        } else {
+            if !out_tty {
+                command.stdout(Stdio::piped());
+            }
+            if !err_tty {
+                command.stderr(Stdio::piped());
+            }
+        }
+    }
+    let child = command.spawn();
+    // The command's own copies of the write end are the only ones left once it is spawned.
+    drop(command);
     let Ok(mut child) = child else {
         say("check: the command could not be started");
         return Ran {
@@ -2500,7 +2538,27 @@ fn here(call: &Call, tree: &Tree, deadline: Instant) -> Ran {
             ..not_started(127)
         };
     };
+    let ends: Vec<_> = match merged {
+        Some(pipe) => {
+            // One stream carries both: the other has nothing to end.
+            names.end(ERR);
+            vec![copy_to(pipe, false, &names)]
+        }
+        None => [
+            child.stdout.take().map(|p| copy_to(p, false, &names)),
+            child.stderr.take().map(|p| copy_to(p, true, &names)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect(),
+    };
     let exit = wait_until(&Ctx::own(), &mut child, deadline).map_or(124, code);
+    // The copies end with the pipes; a pipe a left-over process of the command holds open is not
+    // waited for beyond this bound, and its names are then unread.
+    let bound = Instant::now() + READ_BOUND;
+    for end in ends {
+        let _ = end.recv_timeout(bound.saturating_duration_since(Instant::now()));
+    }
     let lock_wait = own_wait.or_else(|| wait_file.as_deref().and_then(written_wait));
     drop(held);
     drop(temp);
@@ -2508,6 +2566,7 @@ fn here(call: &Call, tree: &Tree, deadline: Instant) -> Ran {
         exit,
         started: true,
         lock_wait,
+        failed: collect.then(|| names.of(exit)).flatten(),
     }
 }
 
@@ -2752,21 +2811,223 @@ impl Filter {
         std::mem::take(&mut self.pending)
     }
 }
-fn relay(io: &dyn Io, mut pipe: impl Read, nonce: &str) -> Option<(i32, Option<u64>)> {
+/// The longest a call waits, after its command ended, for the copies of its output to reach the end
+/// of their pipes (R15).
+const READ_BOUND: Duration = Duration::from_secs(2);
+/// The streams of the output, as the collector counts them.
+const OUT: usize = 0;
+const ERR: usize = 1;
+/// The most names of failed tests one line holds (R15), and the most bytes of one.
+const FAILED_NAMES: usize = 100;
+const FAILED_NAME_BYTES: usize = 300;
+/// Of a line the collector keeps its first `LINE_HEAD` bytes and its last `LINE_TAIL`: the name of a
+/// test is cut at `FAILED_NAME_BYTES`, so what is between decides nothing.
+const LINE_HEAD: usize = 1024;
+const LINE_TAIL: usize = 16;
+
+/// The bytes of the line being read from one stream, bounded.
+#[derive(Default)]
+struct LineBuf {
+    head: Vec<u8>,
+    /// The last bytes of the line past `head`.
+    tail: Vec<u8>,
+}
+impl LineBuf {
+    fn push(&mut self, part: &[u8]) {
+        let take = LINE_HEAD.saturating_sub(self.head.len()).min(part.len());
+        self.head.extend_from_slice(&part[..take]);
+        self.tail.extend_from_slice(&part[take..]);
+        if self.tail.len() > LINE_TAIL {
+            let cut = self.tail.len() - LINE_TAIL;
+            self.tail.drain(..cut);
+        }
+    }
+    /// The line, as far as the name of a test needs it, and the buffer emptied.
+    fn take(&mut self) -> Vec<u8> {
+        let mut line = std::mem::take(&mut self.head);
+        line.append(&mut self.tail);
+        line
+    }
+}
+/// The name of the test of a failed-test line, as the unit driver reads it
+/// (`unit/drive.rs`, `specs/ap/unit-run.md` R56), cut to `FAILED_NAME_BYTES` at a character boundary.
+fn failed_test_name(line: &[u8]) -> Option<String> {
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    let text = String::from_utf8_lossy(line);
+    let cargo = text
+        .strip_prefix("test ")
+        .and_then(|l| l.strip_suffix(" ... FAILED"));
+    let name = cargo
+        .or_else(|| text.strip_prefix("FAIL: "))
+        .or_else(|| text.strip_prefix("ERROR: "))
+        .or_else(|| text.strip_prefix("FAIL "))?;
+    if name.is_empty() {
+        return None;
+    }
+    let mut end = name.len().min(FAILED_NAME_BYTES);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(name[..end].to_owned())
+}
+#[derive(Default)]
+struct NamesRead {
+    lines: [LineBuf; 2],
+    names: Vec<String>,
+    /// Each stream was read to its end.
+    ended: [bool; 2],
+    /// A read or a write of a stream failed.
+    broken: bool,
+}
+/// The names of the failed tests of the output of one command (R15), read from its streams as they
+/// are relayed: a line of each stream is read when it ends, the names kept in the order the lines
+/// came, each once, at most `FAILED_NAMES`. Nothing here fails the call: a stream not read to its end
+/// leaves the names unread.
+#[derive(Default)]
+struct Collector(Mutex<NamesRead>);
+impl Collector {
+    fn reading(&self) -> std::sync::MutexGuard<'_, NamesRead> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn feed(&self, stream: usize, mut chunk: &[u8]) {
+        let mut r = self.reading();
+        while !chunk.is_empty() {
+            let end = chunk.iter().position(|b| *b == b'\n');
+            r.lines[stream].push(&chunk[..end.unwrap_or(chunk.len())]);
+            chunk = &chunk[end.map_or(chunk.len(), |i| i + 1)..];
+            if end.is_some() {
+                r.line_ends(stream);
+            }
+        }
+    }
+    /// The stream ended after its last byte: an unterminated last line counts as a line.
+    fn end(&self, stream: usize) {
+        let mut r = self.reading();
+        r.line_ends(stream);
+        r.ended[stream] = true;
+    }
+    /// A read or a write of a stream failed.
+    fn fail(&self) {
+        self.reading().broken = true;
+    }
+    /// The names for a command that ended with `exit`: none when it exited 0, else those of the
+    /// output when both streams were read to their end, else None (unknown is not none).
+    fn of(&self, exit: i32) -> Option<Vec<String>> {
+        if exit == 0 {
+            return Some(vec![]);
+        }
+        let r = self.reading();
+        (r.ended == [true, true] && !r.broken).then(|| r.names.clone())
+    }
+}
+impl NamesRead {
+    fn line_ends(&mut self, stream: usize) {
+        let line = self.lines[stream].take();
+        if self.names.len() >= FAILED_NAMES {
+            return;
+        }
+        if let Some(name) = failed_test_name(&line)
+            && !self.names.contains(&name)
+        {
+            self.names.push(name);
+        }
+    }
+}
+/// Whether two streams of this process are the same file or pipe (the same device and inode).
+fn same_file(a: &impl std::os::fd::AsFd, b: &impl std::os::fd::AsFd) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let id = |f: &dyn Fn() -> std::io::Result<std::os::fd::OwnedFd>| {
+        f().ok()
+            .and_then(|fd| File::from(fd).metadata().ok())
+            .map(|m| (m.dev(), m.ino()))
+    };
+    let (x, y) = (
+        id(&|| a.as_fd().try_clone_to_owned()),
+        id(&|| b.as_fd().try_clone_to_owned()),
+    );
+    x.is_some() && x == y
+}
+/// Copies a stream of a command run here to this process's own, chunk by chunk as it comes, and
+/// reads it for the collector. The receiver gets a message when the copy ends. A write that fails
+/// ends the copy and closes the pipe, as a command that wrote to a closed stream itself would find.
+fn copy_to(
+    mut pipe: impl Read + Send + 'static,
+    to_err: bool,
+    names: &Arc<Collector>,
+) -> mpsc::Receiver<()> {
+    let (tx, rx) = mpsc::channel();
+    let names = names.clone();
+    let stream = if to_err { ERR } else { OUT };
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 8192];
+        loop {
+            match pipe.read(&mut buf) {
+                Ok(0) => {
+                    names.end(stream);
+                    break;
+                }
+                Ok(n) => {
+                    let chunk = &buf[..n];
+                    let written = if to_err {
+                        let mut e = std::io::stderr();
+                        e.write_all(chunk).and_then(|()| e.flush())
+                    } else {
+                        let mut o = std::io::stdout();
+                        o.write_all(chunk).and_then(|()| o.flush())
+                    };
+                    names.feed(stream, chunk);
+                    if written.is_err() {
+                        names.fail();
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    names.fail();
+                    break;
+                }
+            }
+        }
+        let _ = tx.send(());
+    });
+    rx
+}
+fn relay(
+    io: &dyn Io,
+    mut pipe: impl Read,
+    nonce: &str,
+    names: &Collector,
+) -> Option<(i32, Option<u64>)> {
     let mut filter = Filter::new(nonce);
     let mut buf = [0u8; 8192];
+    let mut whole = true;
     loop {
         let n = match pipe.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
+            Err(_) => {
+                whole = false;
+                break;
+            }
         };
-        io.err(&filter.feed(&buf[..n]));
+        let passed = filter.feed(&buf[..n]);
+        io.err(&passed);
+        names.feed(ERR, &passed);
     }
-    io.err(&filter.finish());
+    let rest = filter.finish();
+    io.err(&rest);
+    names.feed(ERR, &rest);
+    if whole {
+        names.end(ERR);
+    } else {
+        names.fail();
+    }
     filter.status.map(|s| (s, filter.min_wsl_available_mb))
 }
+/// What a call run on the PC or cloud gives: its exit status, the lowest memory the host left, the
+/// skipped lines it named, and the failed tests its output named (R15).
+type OnPc = (i32, Option<u64>, Named, Option<Vec<String>>);
 
 /// The command on the PC (R6 to R11): Ok with its exit status, the lowest `MemAvailable` of the
 /// PC's Linux while it ran (None where no command ran) and what the PC's standard output named
@@ -2779,7 +3040,7 @@ fn on_pc(
     key: &str,
     pc_head: Option<&str>,
     deadline: Instant,
-) -> Result<(i32, Option<u64>, Named), ()> {
+) -> Result<OnPc, ()> {
     let say = |text: &str| ctx.say(text);
     let nonce = new_session_id(&Host).map_err(|_| say("check: pc: no nonce"))?;
     let stage = ctx.temp_dir().join(format!("ap-check.{nonce}"));
@@ -2804,15 +3065,13 @@ fn on_pc(
         remote.push_str(&quote(w));
     }
     let input = File::open(&payload).map_err(|_| say("check: pc: no payload"))?;
-    // `ap check` passes the PC's standard output on as its own; the door relays it.
-    let stdout = match ctx.vars {
-        None => Stdio::inherit(),
-        Some(_) => Stdio::piped(),
-    };
+    // `ap check` relays the PC's standard output as its own, as it comes (the door relays it on): the
+    // names of the failed tests are read from what is relayed (R15).
+    let names = Arc::new(Collector::default());
     let mut c = tailscale(ctx, &["ssh", &pc.ssh, &remote]);
     let child = ctx.spawn(
         c.stdin(input)
-            .stdout(stdout)
+            .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0),
     );
@@ -2823,26 +3082,33 @@ fn on_pc(
     if let Some(pipe) = child.stderr.take() {
         let nonce = nonce.clone();
         let io = ctx.io.clone();
+        let names = names.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(relay(&*io, pipe, &nonce));
+            let _ = tx.send(relay(&*io, pipe, &nonce, &names));
         });
     }
     let relayed = child.stdout.take().map(|mut pipe| {
         let (out_tx, out_rx) = mpsc::channel();
         let io = ctx.io.clone();
+        let names = names.clone();
         std::thread::spawn(move || {
             let mut buf = [0u8; 8192];
             let mut skipped = SkippedLine::default();
             loop {
                 match pipe.read(&mut buf) {
-                    Ok(0) => break,
+                    Ok(0) => {
+                        names.end(OUT);
+                        break;
+                    }
                     Ok(n) => {
                         io.out(&buf[..n]);
                         skipped.feed(&buf[..n]);
+                        names.feed(OUT, &buf[..n]);
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(_) => {
                         skipped.broken = true;
+                        names.fail();
                         break;
                     }
                 }
@@ -2859,9 +3125,9 @@ fn on_pc(
         .unwrap_or(Named::Unread);
     drop(stage);
     match (status, ended) {
-        (Some((s, low)), _) => Ok((s, low, named)),
+        (Some((s, low)), _) => Ok((s, low, named, names.of(s))),
         // Cut at the deadline's grace: the PC's own bound ends what is left there.
-        (None, None) => Ok((124, None, named)),
+        (None, None) => Ok((124, None, named, names.of(124))),
         (None, Some(_)) => Err(()),
     }
 }
@@ -2980,6 +3246,7 @@ fn record(
     probe: Option<&Probe>,
     min_wsl_available_mb: Option<u64>,
     lock_wait: Option<f64>,
+    failed: Option<Vec<String>>,
     door: Option<(&str, Option<&str>)>,
 ) {
     let mut line = json!({
@@ -3000,6 +3267,7 @@ fn record(
         "pc_available_mb": probe.map(Probe::available_mb),
         "pc_min_wsl_available_mb": min_wsl_available_mb,
         "lock_wait_seconds": lock_wait,
+        "failed_tests": failed,
     });
     if let Some((run, head_reported)) = door {
         line["run"] = json!(run);
@@ -3054,6 +3322,8 @@ pub(crate) fn record_reported(ctx: &Ctx, r: &Reported) {
         "pc_available_mb": r.probe.map(Probe::available_mb),
         "pc_min_wsl_available_mb": null,
         "lock_wait_seconds": r.lock_wait,
+        // The stage's output is the stage's: the names of its failed tests are unknown here.
+        "failed_tests": null,
         "run": r.run,
         "reported_by": "stage",
     });
@@ -3263,7 +3533,7 @@ pub(crate) fn for_door(
                 head.as_deref(),
                 deadline,
             ) {
-                Ok((exit, low, named)) => {
+                Ok((exit, low, named, failed)) => {
                     if served() {
                         let seconds = (arrival.elapsed().as_millis() as f64) / 1000.0;
                         let (host, reason) = ("pc", None);
@@ -3280,6 +3550,7 @@ pub(crate) fn for_door(
                             probe,
                             low,
                             None,
+                            failed,
                             Some(door),
                         );
                     }
@@ -3319,7 +3590,7 @@ pub(crate) fn for_door(
             let cloud_pc = cloud.as_pc();
             ctx.say(&on_host_line("cloud", &probe));
             let ended = match on_pc(ctx, &cloud_pc, call, &tree, &key, head.as_deref(), deadline) {
-                Ok((exit, low, _)) => {
+                Ok((exit, low, _, failed)) => {
                     if served() {
                         let seconds = (arrival.elapsed().as_millis() as f64) / 1000.0;
                         record(
@@ -3334,6 +3605,7 @@ pub(crate) fn for_door(
                             Some(&probe),
                             low,
                             None,
+                            failed,
                             Some(door),
                         );
                     }
@@ -3563,21 +3835,23 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
         }
     };
     let deadline = started + Duration::from_secs(call.timeout);
-    let local = |reason: &str| {
+    let local = |reason: &str, collect: bool| {
         say(&format!("check: on this host ({reason})"));
-        here(&call, &tree, deadline)
+        here(&call, &tree, deadline, collect)
     };
-    // Inside a stage with limits the door is asked on every call, and every row is the door's (R20).
+    // Inside a stage with limits the door is asked on every call, and every row is the door's (R20);
+    // the output of a command run here is the stage's, and the door's row has no names.
     if let Some(at) = std::env::var_os("AP_DOOR").filter(|v| !v.is_empty()) {
+        let local = |reason: &str| local(reason, false);
         return under_door(Path::new(&at), &call, &tree, (started, deadline), local);
     }
     let ctx = Ctx::own();
     let key = digest(tree.dir.as_bytes())[..16].to_owned();
     let local = |reason: &'static str| {
-        let ran = local(reason);
-        ("local", Some(reason), ran.exit, ran.lock_wait)
+        let ran = local(reason, true);
+        ("local", Some(reason), ran.exit, ran.lock_wait, ran.failed)
     };
-    let (probe, low, (host, reason, exit, lock_wait)) = match &configured {
+    let (probe, low, (host, reason, exit, lock_wait, failed)) = match &configured {
         None => (None, None, local("no_pc_in_policy")),
         Some(configured) => {
             let pin = worktree_engine(&ctx, &tree.dir);
@@ -3609,7 +3883,9 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
                         head.as_deref(),
                         deadline,
                     ) {
-                        Ok((exit, low, _)) => (Some(probe), low, ("pc", None, exit, None)),
+                        Ok((exit, low, _, failed)) => {
+                            (Some(probe), low, ("pc", None, exit, None, failed))
+                        }
                         Err(()) => (Some(probe), None, local("pc_lost")),
                     }
                 }
@@ -3630,9 +3906,11 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
                             head.as_deref(),
                             deadline,
                         ) {
-                            Ok((exit, low, _)) => {
-                                (Some(probe), low, ("cloud", Some(pc_reason), exit, None))
-                            }
+                            Ok((exit, low, _, failed)) => (
+                                Some(probe),
+                                low,
+                                ("cloud", Some(pc_reason), exit, None, failed),
+                            ),
                             Err(()) => (Some(probe), None, local("cloud_lost")),
                         }
                     } else {
@@ -3655,6 +3933,7 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
         probe.as_ref(),
         low,
         lock_wait,
+        failed,
         None,
     );
     ExitCode::from(u8::try_from(exit).unwrap_or(1))
@@ -3712,7 +3991,7 @@ fn under_door(
                     command: vec!["bash".into(), "-c".into(), row.how.clone()],
                     reason: None,
                 };
-                let ran = here(&how, tree, deadline);
+                let ran = here(&how, tree, deadline, false);
                 report(at, &row.call, &ran, seconds_of(begun.elapsed()), tree);
                 if first == 0 {
                     first = ran.exit;
@@ -7016,5 +7295,59 @@ mod tests {
             );
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // spec: specs/ap/check.md#R15
+    #[test]
+    fn the_names_of_failed_tests_are_read_wherever_the_streams_split_them() {
+        let text = b"test a::x ... FAILED\r\nFAIL: t (m.C.t)\ntest a::x ... FAILED\nERROR: \n\
+                     FAIL \ntest b ... ok\nFAIL script\ntest c ... FAILED";
+        let want = ["a::x", "t (m.C.t)", "script", "c"];
+        for cut in 0..=text.len() {
+            let names = Collector::default();
+            names.feed(OUT, &text[..cut]);
+            names.feed(OUT, &text[cut..]);
+            // The streams alternate: the other one holds nothing.
+            names.feed(ERR, b"");
+            assert_eq!(names.of(1), None, "{cut}: not read to the end");
+            names.end(OUT);
+            names.end(ERR);
+            assert_eq!(names.of(1), Some(want.map(str::to_owned).to_vec()), "{cut}");
+            assert_eq!(names.of(0), Some(vec![]), "{cut}");
+        }
+    }
+
+    // spec: specs/ap/check.md#R15
+    #[test]
+    fn a_failed_read_leaves_the_names_unknown_and_a_long_line_is_read_by_its_ends() {
+        let names = Collector::default();
+        names.feed(OUT, b"test a ... FAILED\n");
+        names.end(OUT);
+        names.end(ERR);
+        names.fail();
+        assert_eq!(names.of(2), None);
+        assert_eq!(names.of(0), Some(vec![]));
+
+        let long = format!(
+            "test {} ... FAILED\nFAIL: {}\n",
+            "x".repeat(5000),
+            "y".repeat(5000)
+        );
+        let names = Collector::default();
+        for chunk in long.as_bytes().chunks(7) {
+            names.feed(ERR, chunk);
+        }
+        names.end(OUT);
+        names.end(ERR);
+        assert_eq!(names.of(1), Some(vec!["x".repeat(300), "y".repeat(300)]));
+        // A long line that is no failed-test line names nothing.
+        let names = Collector::default();
+        names.feed(
+            OUT,
+            format!("test {} ... ok\n", "x".repeat(5000)).as_bytes(),
+        );
+        names.end(OUT);
+        names.end(ERR);
+        assert_eq!(names.of(1), Some(vec![]));
     }
 }
