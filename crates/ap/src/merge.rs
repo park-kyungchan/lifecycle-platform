@@ -35,7 +35,7 @@ use std::{
     ffi::OsString,
     fs::{File, OpenOptions},
     io::{Read, Write},
-    os::unix::fs::DirBuilderExt,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::PathBuf,
     process::ExitCode,
     sync::atomic::{AtomicU64, Ordering},
@@ -45,6 +45,7 @@ use std::{
 use github::{CheckOutcome, PullRequest};
 
 const DEFAULT_LOCK: &str = "/var/lib/agent-platform/merge.lock";
+const DEFAULT_REQUESTS_LOG: &str = "/var/lib/agent-platform/merge-requests.jsonl";
 const ENV_BIN: &str = "/usr/bin/env";
 const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 const DEFAULT_HOME: &str = "/nonexistent";
@@ -176,6 +177,10 @@ fn caller_role(s: &impl System) -> String {
 
 fn lock_path(s: &impl System) -> String {
     env_var(s, "AP_MERGE_LOCK").unwrap_or_else(|| DEFAULT_LOCK.to_owned())
+}
+
+fn requests_log_path(s: &impl System) -> String {
+    env_var(s, "AP_MERGE_REQUESTS_LOG").unwrap_or_else(|| DEFAULT_REQUESTS_LOG.to_owned())
 }
 
 fn new_rid(s: &impl System, prefix: &str) -> String {
@@ -371,7 +376,86 @@ fn execute_request(
     r: &Value,
 ) -> Result<(Value, u8), Failure> {
     let role = caller_role(s);
-    request(s, store, r, &role, None)
+    let result = request(s, store, r, &role, None);
+    record_request(s, r, &result);
+    result
+}
+
+/// R21: appends one line to the ledger of requests for a request that passed input validation.
+/// Best effort: a line that cannot be written is said on standard error and changes nothing else.
+/// The line holds no `detail` (it may carry the hosting service's reply).
+fn record_request(s: &impl System, r: &Value, result: &Result<(Value, u8), Failure>) {
+    let (outcome, field, merge) = match result {
+        Ok((v, _)) => ("queued", Value::Null, v["merge"].clone()),
+        Err(f) if f.code == "invalid_input" => return,
+        Err(f) => (
+            f.code,
+            Some(f.field.as_str())
+                .filter(|x| !x.is_empty())
+                .map_or(Value::Null, Value::from),
+            Value::Null,
+        ),
+    };
+    let line = json!({
+        "at": crate::run::stamp(s.wall()),
+        "repository": r["repository"],
+        "pull_request": r["pull_request"],
+        "head": r["head"],
+        "agent": r["agent"],
+        "session": r["session"],
+        "outcome": outcome,
+        "field": field,
+        "merge": merge,
+    });
+    let written = OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .open(requests_log_path(s))
+        .and_then(|mut f| f.write_all(format!("{line}\n").as_bytes()));
+    if written.is_err() {
+        let _ = writeln!(
+            std::io::stderr(),
+            "{}",
+            json!({"warning": "merge_requests_log_unwritable"})
+        );
+    }
+}
+
+/// R20, R21: the `(repository, outcome)` of the ledger lines at or after `since`; None when the
+/// ledger cannot be read (unknown is not zero).
+fn read_requests(s: &impl System, since: u64) -> Option<Vec<(String, String)>> {
+    let bytes = s.read(&requests_log_path(s)).ok()?;
+    Some(
+        String::from_utf8_lossy(&bytes)
+            .lines()
+            .filter_map(|l| {
+                let v: Value = serde_json::from_str(l).ok()?;
+                parse_utc_secs(v["at"].as_str()?).filter(|t| *t >= since)?;
+                Some((
+                    v["repository"].as_str()?.to_owned(),
+                    v["outcome"].as_str()?.to_owned(),
+                ))
+            })
+            .collect(),
+    )
+}
+
+/// R20: the requests of one repository's trunk, `null` when the ledger was not read.
+fn requests_summary(ledger: Option<&[(String, String)]>, repository: &str) -> Value {
+    let Some(ledger) = ledger else {
+        return Value::Null;
+    };
+    let mut queued = 0_u64;
+    let mut refused: BTreeMap<&str, u64> = BTreeMap::new();
+    for (_, outcome) in ledger.iter().filter(|(r, _)| r == repository) {
+        if outcome == "queued" {
+            queued += 1;
+        } else {
+            *refused.entry(outcome).or_default() += 1;
+        }
+    }
+    json!({"queued": queued, "refused": refused})
 }
 
 /// Core of `ap merge request` (`specs/ap/merge.md` R2, R15), callable in-process with an explicit
@@ -776,16 +860,20 @@ fn execute_status(s: &mut impl System, store: Option<&str>) -> Result<(Value, u8
         by_trunk.entry(tk).or_default().push(item);
     }
 
+    let ledger = read_requests(s, since);
     let mut trunk_rows = vec![];
     let mut queue_rows = vec![];
     for (tk, tf) in &trunks {
+        let mut health = merge_health(closed_by_trunk.get(tk).map_or(&[][..], Vec::as_slice));
+        health["requests"] =
+            requests_summary(ledger.as_deref(), tf["repository"].as_str().unwrap_or(""));
         trunk_rows.push(json!({
             "trunk": tk,
             "repository": tf["repository"],
             "branch": tf["branch"],
             "tip": tf["tip"],
             "active_merge": tf["active_merge"]["native_key"],
-            "health": merge_health(closed_by_trunk.get(tk).map_or(&[][..], Vec::as_slice)),
+            "health": health,
         }));
         let mut merges = by_trunk.remove(tk).unwrap_or_default();
         sort_open_merges(&mut merges);
@@ -905,9 +993,15 @@ fn format_status_text(v: &Value) -> String {
     for row in v["trunks"].as_array().map_or(&[][..], Vec::as_slice) {
         let h = &row["health"];
         let closed = h["closed"].as_u64().unwrap_or(0);
-        if closed > 0 {
+        let refused: Vec<(&str, u64)> = h["requests"]["refused"].as_object().map_or(vec![], |o| {
+            o.iter()
+                .map(|(code, n)| (code.as_str(), n.as_u64().unwrap_or(0)))
+                .collect()
+        });
+        let refused_total: u64 = refused.iter().map(|(_, n)| n).sum();
+        if closed > 0 || refused_total > 0 {
             out.push_str(&format!(
-                "{} 24h: {} landed, {}/{closed} failed, p95 {}s\n",
+                "{} 24h: {} landed, {}/{closed} failed, p95 {}s",
                 row["trunk"].as_str().unwrap_or(""),
                 h["landed"].as_u64().unwrap_or(0),
                 h["failed"].as_u64().unwrap_or(0),
@@ -915,6 +1009,11 @@ fn format_status_text(v: &Value) -> String {
                     .as_u64()
                     .map_or("-".to_owned(), |n| n.to_string()),
             ));
+            if refused_total > 0 {
+                let codes: Vec<String> = refused.iter().map(|(c, n)| format!("{c} {n}")).collect();
+                out.push_str(&format!(", {refused_total} refused ({})", codes.join(", ")));
+            }
+            out.push('\n');
         }
     }
     out
