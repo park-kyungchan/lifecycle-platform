@@ -1015,8 +1015,86 @@ fn gate_judges_the_newest_run_of_a_check() {
     let mut gh = Gh::new(vec![view("OPEN", false, H, checks, vec![])]);
     let (v, code) = gate(&mut gh, json!({}));
     assert_eq!((v["end"].as_str(), code), (Some("check_failed"), 11), "{v}");
-    // A ready pull request whose only entry is SKIPPED still fails.
+    // A ready pull request whose only entry is SKIPPED is no evidence: it waits to the bound.
     let checks = vec![started("rust", "SKIPPED", "2026-12-10T14:09:38Z")];
+    let mut gh = Gh::new(vec![view("OPEN", false, H, checks, vec![])]);
+    let (v, code) = gate(&mut gh, json!({"check_minutes": 1}));
+    assert_eq!(
+        (v["end"].as_str(), code),
+        (Some("check_timeout"), 11),
+        "{v}"
+    );
+}
+
+// spec: specs/ap/merge.md#R7
+/// A SKIPPED check run is no evidence either way: a newer one does not hide an older SUCCESS (the
+/// dispatched run beside a draft's skipped `pull_request` run) nor an older FAILURE, and a name
+/// with only SKIPPED runs waits to the bound, in a draft and in a ready pull request.
+#[test]
+fn skipped_run_is_no_evidence() {
+    // The newest run is SKIPPED, an older one SUCCESS: passed.
+    let checks = vec![
+        started("rust", "SUCCESS", "2026-12-10T14:09:38Z"),
+        started("rust", "SKIPPED", "2026-12-10T14:14:26Z"),
+    ];
+    let mut gh = Gh::new(vec![view(
+        "OPEN",
+        false,
+        H,
+        checks,
+        vec![bot(H, "completed")],
+    )]);
+    let (v, code) = gate(&mut gh, json!({}));
+    assert_eq!((v["end"].as_str(), code), (Some("passed"), 0), "{v}");
+    assert_eq!(
+        v["checks"],
+        json!([{"name":"rust","state":"SUCCESS","run":"https://github.com/o/r/actions/runs/rust"}])
+    );
+    // The same in a draft, where the gate marks the pull request ready.
+    let checks = vec![
+        started("rust", "SKIPPED", "2026-12-10T14:14:26Z"),
+        started("rust", "SUCCESS", "2026-12-10T14:09:38Z"),
+    ];
+    let mut gh = Gh::new(vec![view(
+        "OPEN",
+        true,
+        H,
+        checks.clone(),
+        vec![bot(H, "completed")],
+    )]);
+    let (v, code) = gate(&mut gh, json!({}));
+    assert_eq!((v["end"].as_str(), code), (Some("passed"), 0), "{v}");
+    // A newer SKIPPED run does not hide an older FAILURE.
+    let checks = vec![
+        started("rust", "FAILURE", "2026-12-10T14:09:38Z"),
+        started("rust", "SKIPPED", "2026-12-10T14:14:26Z"),
+    ];
+    let mut gh = Gh::new(vec![view("OPEN", false, H, checks, vec![])]);
+    let (v, code) = gate(&mut gh, json!({}));
+    assert_eq!((v["end"].as_str(), code), (Some("check_failed"), 11), "{v}");
+    // Only SKIPPED runs: waiting to the bound, never passed and never check_failed.
+    for draft in [true, false] {
+        let checks = vec![
+            started("rust", "SKIPPED", "2026-12-10T14:09:38Z"),
+            started("rust", "SKIPPED", "2026-12-10T14:14:26Z"),
+        ];
+        let mut gh = Gh::new(vec![
+            view("OPEN", draft, H, checks.clone(), vec![]),
+            view("OPEN", false, H, checks, vec![]),
+        ]);
+        let (v, code) = gate(&mut gh, json!({"check_minutes": 1}));
+        assert_eq!(
+            (v["end"].as_str(), code),
+            (Some("check_timeout"), 11),
+            "draft {draft}: {v}"
+        );
+    }
+    // A name's newer SKIPPED run does not hide its older FAILURE beside another name's SUCCESS.
+    let checks = vec![
+        started("rust", "SUCCESS", "2026-12-10T14:09:38Z"),
+        started("lint", "SKIPPED", "2026-12-10T14:09:38Z"),
+        started("lint", "FAILURE", "2026-12-10T14:01:00Z"),
+    ];
     let mut gh = Gh::new(vec![view("OPEN", false, H, checks, vec![])]);
     let (v, code) = gate(&mut gh, json!({}));
     assert_eq!((v["end"].as_str(), code), (Some("check_failed"), 11), "{v}");
