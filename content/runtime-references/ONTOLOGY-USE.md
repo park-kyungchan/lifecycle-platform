@@ -41,7 +41,6 @@ Full Id: `{"object_type","namespace":{"instance":"vps://palantirkc","account":"r
 - User words: `ap request` (`specs/ap/request.md`).
 - Intents (`draft`, `clarify`, `amend`, `answer`, `note`, `lead`, `design`, `assume`, `confirm`, `criterion`, `close`, `retire`, `end_delegation`): `ap intent` (`specs/ap/intent.md`).
 - Units (`add`, `amend`, `ready`, `drop`, `defer`, `undefer`, `used`, `done`, `run`, `approve`, `reject`): `ap unit` (`specs/ap/unit.md`, `specs/ap/unit-run.md`).
-- A reference parameter is an Id object `{object_type, namespace, native_key}` (namespace: one `ont search`); apply one action and read its answer before a batch. Plan each finding to its owner (`plan_finding_as_intent`), close or dismiss it: open means unowned.
 - Direct Lead actions via `ont action apply --client <cli>` (`action validate` for dry-run) with `request_id`, `"role":"lead"`, `agent`, `session`:
 
 | Action | Purpose |
