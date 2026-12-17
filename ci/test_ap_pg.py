@@ -563,6 +563,37 @@ class Undo(Bed):
         self.assertEqual((code, out["error"]), (1, "unit_running"))
 
 
+class Scratch(Bed):
+    def test_scratch_create_and_drop_name_a_rehearse_database_owned_by_ont_engine(self):
+        code, out, _ = self.ap_pg("scratch-create", "rehearse_20261217t120000z")
+        self.assertEqual((code, out), (0, {"ok": True, "verb": "scratch-create",
+                                           "database": "rehearse_20261217t120000z", "owner": "ont_engine"}))
+        code, out, _ = self.ap_pg("scratch-drop", "rehearse_20261217t120000z_restore")
+        self.assertEqual((code, out["ok"], out["database"]), (0, True, "rehearse_20261217t120000z_restore"))
+        psqls = [c for c in self.calls("docker") if "psql" in c["argv"]]
+        self.assertEqual([c["stdin"] for c in psqls], [
+            'CREATE DATABASE "rehearse_20261217t120000z" OWNER ont_engine;\n',
+            'DROP DATABASE IF EXISTS "rehearse_20261217t120000z_restore" WITH (FORCE);\n'])
+        for c in psqls:
+            self.assertEqual(c["argv"][:4], ["exec", "-i", "--user", "postgres"])
+            self.assertEqual(c["argv"][c["argv"].index("-d") + 1], "postgres")
+
+    def test_any_other_name_is_refused_before_any_statement(self):
+        for verb in ("scratch-create", "scratch-drop"):
+            for name in ("corpus", "postgres", "rehearse_", "Rehearse_x", "rehearse_X", 'rehearse_a"; DROP',
+                         "rehearse_a-b", "xrehearse_a", "rehearse_" + "a" * 55):
+                code, out, _ = self.ap_pg(verb, name)
+                self.assertEqual((code, out["ok"], out["error"]), (2, False, "name_refused"), (verb, name))
+            for args in ((), ("rehearse_a", "rehearse_b")):
+                code, out, _ = self.ap_pg(verb, *args)
+                self.assertEqual((code, out["error"]), (2, "usage"), (verb, args))
+        self.assertEqual(self.calls(), [])
+
+    def test_a_failed_statement_fails_the_verb(self):
+        code, out, _ = self.ap_pg("scratch-create", "rehearse_a", FAKE_PSQL_RC="1")
+        self.assertEqual((code, out["ok"], out["error"]), (1, False, "psql_failed"))
+
+
 class Usage(Bed):
     def test_usage_exits_2(self):
         for args in ((), ("start",), ("probe", "--x"), ("undo", "--confirm")):

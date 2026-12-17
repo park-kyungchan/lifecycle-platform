@@ -1,0 +1,505 @@
+#!/usr/bin/env python3
+"""ap-store-rehearse: rehearse the cutover of the work domain to PostgreSQL on scratch copies and measure it.
+
+Usage: ap-store-rehearse [--backup <file>] [--runs 5] [--keep]
+
+It touches no live store. The source is the newest hourly backup work-<UTC>.sqlite of
+/var/lib/ontology-platform/ont/v2/backup (or --backup <file>), read only by copying it into a scratch directory
+(cp, then chmod 0400); a source under /var/lib/ontology-platform/ont/v2 that is not under backup/ is refused (exit 2)
+before any read. The scratch databases rehearse_<UTC stamp> and rehearse_<stamp>_restore are created and dropped
+through `ap-pg scratch-create|scratch-drop`; every connection is the socket /run/ap-pg/socket as ont_engine (peer, no
+password) with a finite timeout (--io-timeout-ms 600000).
+
+Steps, each one JSON line {"step", "ok", "ms", ...} on stdout:
+  start      the backup chosen, the scratch directory and database names, load_1m
+  source     the copy of the backup (0400) and a writable copy of it for the SQLite timings
+  create     ap-pg scratch-create rehearse_<stamp>
+  install    ont-pg-corpus install-ddl: the work schema's DDL into the empty schema work_install
+  copy       ont-pg-corpus sync-and-bench --runs 1: the six tables into the schema work (copy.ms)
+  verify     its reconcile: rows, count and SHA-256 of each type's heads, highest keys, history SHA-256 equal
+  export     ont-pg-corpus export: PostgreSQL to a new SQLite file at one REPEATABLE READ snapshot, verified equal
+  dump       pg_dump -Fc of the scratch database
+  restore    pg_restore into rehearse_<stamp>_restore, then an export of it verified equal to the source
+  time       per command, --runs runs on the SQLite scratch directory and as many on a scratch directory whose
+             backend.json names the scratch database, each backend from the same state: ap status --sql-brief, one
+             ap work pass that starts nothing (a scratch policy: units directory under the scratch directory, work.pages
+             0, no repositories and a quota floor no host meets; systemd-run on PATH is a stub that records and
+             exits 1, systemctl one that passes only reading verbs), one ont action apply of record_check_run (an
+             action whose effect is a check_run of the work domain) and one ont search of units
+  cleanup    scratch-drop of both databases and removal of the scratch directory (kept with --keep), also on failure
+The last line is {"ok", "steps", "gate": [{"command", "sqlite_ms", "pg_ms", "limit_ms", "pass"}], "load_1m"}, each
+time a median and the limit max(1.5 x SQLite median, SQLite median + 15 ms). Exit 0 when every step and gate holds, 1
+when a gate fails, 2 on usage or a failed step (the rest is then skipped; cleanup still runs).
+
+Environment: AP_REHEARSE_BACKUP_DIR (where the default backup is looked for), AP_REHEARSE_SOCKET (default
+/run/ap-pg/socket), AP_REHEARSE_AP_PG (default ap-pg beside this script), AP_PG_CONTAINER (default ap-pg), TMPDIR (the
+scratch directory's parent). ap, ont, ont-pg-corpus, docker and systemctl are found on PATH.
+"""
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+
+LIVE = "/var/lib/ontology-platform/ont/v2"
+BACKUPS = LIVE + "/backup"
+BACKUP_NAME = re.compile(r"^work-\d{8}T\d{6}Z\.sqlite$")
+DOMAIN = "work"
+USER = "ont_engine"
+IO_TIMEOUT_MS = 600000
+INSTALL_SCHEMA = "work_install"
+ACTION = "record_check_run"
+SEARCH = {"object_type": "unit", "limit": 100}
+ROLES = ["academy", "deliver", "dispatch", "fixer", "implementer", "lead", "measure", "reviewer", "train",
+         "verifier", "watch", "writer"]
+READ_VERBS = "list-units|list-unit-files|is-active|is-failed|is-enabled|show|status|cat"
+RUNS_MAX = 50
+COMMANDS = ["ap status --sql-brief", "ap work", "ont action apply", "ont search"]
+# Seconds a program may take before the step fails.
+LONG = 4 * 3600
+SHORT = 900
+USAGE = "usage: ap-store-rehearse [--backup <file>] [--runs 5] [--keep]"
+# Variables of the caller that would point a child at a live store, a host policy or the orchestrator.
+DROPPED_ENV = ("AP_STORE_URL", "AP_ORCHESTRATE_DIR", "AP_POLICY_FILE", "ONT_ROLE", "ONT_FN_STORE",
+               "ONT_FN_SQL_STORE", "ONT_BIN")
+
+
+class Failure(Exception):
+    def __init__(self, step, detail, emitted=False):
+        super().__init__(detail)
+        self.step = step
+        self.detail = detail
+        self.emitted = emitted
+
+
+class Usage(Exception):
+    pass
+
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+
+def load_1m():
+    try:
+        return round(os.getloadavg()[0], 2)
+    except OSError:
+        return None
+
+
+def ms_since(start):
+    return round((time.monotonic() - start) * 1000, 1)
+
+
+def first_line(data):
+    text = data.decode("utf-8", "replace") if isinstance(data, bytes) else (data or "")
+    for line in text.splitlines():
+        if line.strip():
+            return line.strip()[:300]
+    return ""
+
+
+def under(path, root):
+    return path == root or path.startswith(root.rstrip("/") + "/")
+
+
+def parse(argv):
+    opts = {"backup": None, "runs": 5, "keep": False}
+    seen = set()
+    it = iter(argv)
+    for arg in it:
+        if arg in seen:
+            raise Usage(f"{arg} given twice")
+        seen.add(arg)
+        if arg == "--backup":
+            value = next(it, None)
+            if not value:
+                raise Usage("--backup needs a file")
+            opts["backup"] = value
+        elif arg == "--runs":
+            value = next(it, None)
+            if value is None or not re.fullmatch(r"[0-9]{1,3}", value) or not 1 <= int(value) <= RUNS_MAX:
+                raise Usage(f"--runs is an integer from 1 to {RUNS_MAX}")
+            opts["runs"] = int(value)
+        elif arg == "--keep":
+            opts["keep"] = True
+        else:
+            raise Usage(f"unknown argument {arg[:80]}")
+    return opts
+
+
+def refused_source(path):
+    """Why a source path is refused, or None: no file of the live store but its backups is ever read (by path, before
+    any open, both as given and with its links resolved)."""
+    for p in {os.path.abspath(path), os.path.realpath(path)}:
+        for live in {LIVE, os.path.realpath(LIVE)}:
+            backups = live + "/backup"
+            if under(p, live) and not (under(p, backups) and p != backups):
+                return f"{p} is in the live store and not under {backups}"
+    return None
+
+
+def choose_backup(opts):
+    if opts["backup"]:
+        path = opts["backup"]
+    else:
+        folder = os.environ.get("AP_REHEARSE_BACKUP_DIR") or BACKUPS
+        try:
+            names = sorted(n for n in os.listdir(folder) if BACKUP_NAME.match(n))
+        except OSError as e:
+            raise Failure("start", f"cannot list {folder}: {e.strerror}") from None
+        if not names:
+            raise Failure("start", f"no work-<UTC>.sqlite in {folder}")
+        path = os.path.join(folder, names[-1])
+    why = refused_source(path)
+    if why:
+        raise Usage(why)
+    return os.path.abspath(path)
+
+
+class Rehearsal:
+    def __init__(self, opts, root, stamp):
+        self.opts = opts
+        self.root = root
+        self.db = f"rehearse_{stamp}"
+        self.restore_db = f"rehearse_{stamp}_restore"
+        self.socket = os.environ.get("AP_REHEARSE_SOCKET") or "/run/ap-pg/socket"
+        here = os.path.dirname(os.path.abspath(__file__))
+        self.ap_pg = os.environ.get("AP_REHEARSE_AP_PG") or os.path.join(here, "ap-pg")
+        self.container = os.environ.get("AP_PG_CONTAINER") or "ap-pg"
+        self.created = []
+        self.steps = []
+        self.gate = []
+        self.source_dir = os.path.join(root, "source")
+        self.lite_dir = os.path.join(root, "sqlite")
+        self.pg_dir = os.path.join(root, "pg")
+        self.bin_dir = os.path.join(root, "bin")
+        self.started_log = os.path.join(root, "systemd-run.log")
+        self.refused_log = os.path.join(root, "systemctl-refused.log")
+        env = {k: v for k, v in os.environ.items() if k not in DROPPED_ENV}
+        self.env = env
+
+    # One step: its line, and its summary in the final line.
+    def step(self, name, ok, ms, **detail):
+        line = {"step": name, "ok": ok, "ms": ms}
+        line.update(detail)
+        emit(line)
+        self.steps.append({"step": name, "ok": ok, "ms": ms})
+        if not ok:
+            raise Failure(name, detail.get("error") or f"{name} does not hold", emitted=True)
+
+    def call(self, step, argv, timeout, stdin=None, stdout=subprocess.PIPE, env=None):
+        start = time.monotonic()
+        try:
+            cp = subprocess.run(argv, stdin=stdin if stdin is not None else subprocess.DEVNULL, stdout=stdout,
+                                stderr=subprocess.PIPE, timeout=timeout, cwd=self.root, env=env or self.env)
+        except FileNotFoundError:
+            raise Failure(step, f"{argv[0]} not found") from None
+        except subprocess.TimeoutExpired:
+            raise Failure(step, f"{os.path.basename(argv[0])} ran out of {timeout} seconds") from None
+        return cp, ms_since(start)
+
+    def answer(self, step, cp):
+        try:
+            value = json.loads(cp.stdout.decode("utf-8").strip().splitlines()[-1])
+        except (ValueError, IndexError, UnicodeDecodeError):
+            raise Failure(step, f"exit {cp.returncode}, no JSON answer: {first_line(cp.stderr)}") from None
+        if not isinstance(value, dict):
+            raise Failure(step, "the answer is not one JSON object")
+        return value
+
+    def ap_pg_verb(self, step, verb, name):
+        cp, ms = self.call(step, [sys.executable, "-I", "-B", self.ap_pg, verb, name], SHORT)
+        if cp.returncode != 0:
+            raise Failure(step, f"ap-pg {verb} {name}: exit {cp.returncode} {first_line(cp.stdout)}")
+        return ms
+
+    def corpus(self, verb, database, extra):
+        return ["ont-pg-corpus", verb, "--domain", DOMAIN, "--host", self.socket, "--user", USER,
+                "--database", database, "--io-timeout-ms", str(IO_TIMEOUT_MS)] + extra
+
+    def setup(self, backup):
+        start = time.monotonic()
+        for d in (self.source_dir, self.lite_dir, self.pg_dir, self.bin_dir):
+            os.mkdir(d, 0o700)
+        pristine = os.path.join(self.source_dir, f"{DOMAIN}.sqlite")
+        try:
+            shutil.copyfile(backup, pristine)
+        except OSError as e:
+            raise Failure("source", f"cannot copy the backup: {e.strerror}") from None
+        os.chmod(pristine, 0o400)
+        shutil.copyfile(pristine, os.path.join(self.lite_dir, f"{DOMAIN}.sqlite"))
+        os.chmod(os.path.join(self.lite_dir, f"{DOMAIN}.sqlite"), 0o600)
+        marker = {"backend": "postgresql", "socket_dir": self.socket, "port": 5432, "database": self.db,
+                  "user": USER, "domains": [{"name": DOMAIN, "pg_schema": DOMAIN}]}
+        write(os.path.join(self.pg_dir, "backend.json"), json.dumps(marker) + "\n")
+        roles = {"principals": {f"uid:{os.getuid()}": ROLES}}
+        for d in (self.source_dir, self.lite_dir, self.pg_dir):
+            write(os.path.join(d, "roles.json"), json.dumps(roles) + "\n")
+        self.stubs()
+        self.step("source", True, ms_since(start), bytes=os.path.getsize(pristine))
+
+    def stubs(self):
+        """systemd-run records its argv and exits 1; systemctl passes reading verbs to the host's and records and
+        refuses every other."""
+        real = shutil.which("systemctl", path=self.env.get("PATH", os.defpath))
+        log = shlex.quote(self.started_log)
+        write(os.path.join(self.bin_dir, "systemd-run"), f'#!/bin/sh\nprintf "%s\\n" "$*" >> {log}\nexit 1\n', 0o700)
+        passthrough = f"exec {shlex.quote(real)} \"$@\"" if real else "exit 1"
+        write(os.path.join(self.bin_dir, "systemctl"),
+              "#!/bin/sh\nverb=\nfor a in \"$@\"; do case \"$a\" in -*) ;; *) verb=$a; break;; esac; done\n"
+              f"case \"$verb\" in {READ_VERBS}) {passthrough};; esac\n"
+              f"printf \"%s\\n\" \"$*\" >> {shlex.quote(self.refused_log)}\nexit 1\n", 0o700)
+        self.env["PATH"] = self.bin_dir + os.pathsep + self.env.get("PATH", os.defpath)
+
+    def create(self):
+        self.created.append(self.db)
+        self.step("create", True, self.ap_pg_verb("create", "scratch-create", self.db), database=self.db)
+
+    def install(self):
+        cp, wall = self.call("install", self.corpus("install-ddl", self.db,
+                                                     ["--sqlite-dir", self.source_dir, "--schema", INSTALL_SCHEMA]),
+                             LONG)
+        a = self.answer("install", cp)
+        ok = cp.returncode == 0 and a.get("ok") is True
+        self.step("install", ok, a.get("ms", wall), schema=INSTALL_SCHEMA, statements=a.get("statements"),
+                  wall_ms=wall, **({} if ok else {"error": first_line(cp.stderr) or "install-ddl failed"}))
+
+    def copy(self):
+        cp, wall = self.call("copy", self.corpus("sync-and-bench", self.db,
+                                                  ["--sqlite-dir", self.source_dir, "--runs", "1"]), LONG)
+        a = self.answer("copy", cp)
+        copied = a.get("copy") or {}
+        self.step("copy", "ms" in copied, copied.get("ms", wall), rows=copied.get("rows"), wall_ms=wall,
+                  **({} if "ms" in copied else {"error": first_line(cp.stderr) or "no copy"}))
+        sums = a.get("reconcile") or {}
+        equal = bool(sums) and a.get("pin", {}).get("equal") is True and all_equal(sums)
+        # The copy's own bench (functions, reads, derived names) is in `bench_ok`; the step holds on its whole answer.
+        ok = cp.returncode == 0 and a.get("ok") is True and equal
+        self.step("verify", ok, a.get("reconcile_ms"), equal=equal, bench_ok=a.get("ok"),
+                  sequences=sums.get("sequences"), history_sha256=sums.get("history_sha256"),
+                  heads=len(sums.get("heads") or {}), tables=sums.get("tables"),
+                  **({} if ok else {"error": first_line(cp.stderr) or "the copy and its source differ"}))
+
+    def export(self, step, database, to):
+        os.mkdir(os.path.dirname(to), 0o700)
+        cp, wall = self.call(step, self.corpus("export", database, ["--to", to, "--sqlite-dir", self.source_dir]),
+                             LONG)
+        a = self.answer(step, cp)
+        ok = cp.returncode == 0 and a.get("ok") is True
+        return a, ok, wall, ({} if ok else {"error": first_line(cp.stderr) or "the export and its source differ"})
+
+    def export_back(self):
+        a, ok, wall, err = self.export("export", self.db, os.path.join(self.root, "export", f"{DOMAIN}.sqlite"))
+        self.step("export", ok, a.get("export_ms", wall), verify_ms=a.get("verify_ms"), rows=a.get("rows"),
+                  pin_equal=(a.get("pin") or {}).get("equal"), wall_ms=wall, **err)
+
+    def dump_restore(self):
+        dump_dir = os.path.join(self.root, "dump")
+        os.mkdir(dump_dir, 0o700)
+        dump = os.path.join(dump_dir, f"{self.db}.dump")
+        with open(dump, "wb") as fh:
+            cp, ms = self.call("dump", ["docker", "exec", "--user", "postgres", self.container, "pg_dump", "-Fc",
+                                        "-U", "postgres", "-d", self.db], LONG, stdout=fh)
+        ok = cp.returncode == 0 and os.path.getsize(dump) > 0
+        self.step("dump", ok, ms, bytes=os.path.getsize(dump),
+                  **({} if ok else {"error": f"pg_dump exit {cp.returncode}: {first_line(cp.stderr)}"}))
+        self.created.append(self.restore_db)
+        create_ms = self.ap_pg_verb("restore", "scratch-create", self.restore_db)
+        with open(dump, "rb") as fh:
+            cp, ms = self.call("restore", ["docker", "exec", "-i", "--user", "postgres", self.container,
+                                           "pg_restore", "--exit-on-error", "-U", "postgres", "-d", self.restore_db],
+                               LONG, stdin=fh)
+        if cp.returncode != 0:
+            self.step("restore", False, ms, error=f"pg_restore exit {cp.returncode}: {first_line(cp.stderr)}")
+        a, ok, wall, err = self.export("restore", self.restore_db,
+                                       os.path.join(self.root, "restore", f"{DOMAIN}.sqlite"))
+        self.step("restore", ok, ms, database=self.restore_db, create_ms=create_ms,
+                  verify_ms=round((a.get("export_ms") or 0) + (a.get("verify_ms") or 0), 1), wall_ms=wall, **err)
+
+    def policy(self, backend, i):
+        units = os.path.join(self.root, "units", f"{backend}-{i}")
+        os.makedirs(units, 0o700)
+        path = os.path.join(self.root, "policy", f"{backend}-{i}.json")
+        os.makedirs(os.path.dirname(path), 0o700, exist_ok=True)
+        # No `repositories`: every candidate waits on `run refused` (work.md R10); the floor of 6400% admits no
+        # start on any host (R13); pages 0 starts no writer; the prefixes match no unit of the host.
+        write(path, json.dumps({
+            "work": {"slots": 1, "slice": "rehearse.slice", "prefix": "rehearse", "pages": 0,
+                     "page_prefix": "rehearsepage"},
+            "units": {"directory": units},
+            "quota": {"slice": "rehearse.slice", "busy_limit": 10, "floor": 6400, "ceiling": 6400, "margin": 0},
+        }) + "\n")
+        return path
+
+    def timed(self, command, backend, i):
+        store = self.lite_dir if backend == "sqlite" else self.pg_dir
+        env = dict(self.env)
+        step = f"time {command}"
+        stdin = None
+        if command == "ap status --sql-brief":
+            argv = ["ap", "status", "--sql-brief", "--store", store]
+            env["AP_POLICY_FILE"] = self.policy(f"status-{backend}", i)
+        elif command == "ap work":
+            argv = ["ap", "work", "--store", store]
+            env["AP_POLICY_FILE"] = self.policy(backend, i)
+        elif command == "ont action apply":
+            argv = ["ont", "--sql-store", store, "action", "apply"]
+            env["ONT_ROLE"] = "measure"
+            stdin = json.dumps({"action_type": ACTION, "request_id": f"rehearse-apply-{i}", "parameters": {
+                "command": "ap-store-rehearse", "duration_seconds": 0, "started_at": "2026-01-01T00:00:00Z",
+                "ended_at": "2026-01-01T00:00:00Z"}}).encode()
+        else:
+            argv = ["ont", "--sql-store", store, "search"]
+            stdin = json.dumps(SEARCH).encode()
+        start = time.monotonic()
+        try:
+            cp = subprocess.run(argv, input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                timeout=SHORT, cwd=self.root, env=env)
+        except FileNotFoundError:
+            raise Failure(step, f"{argv[0]} not found") from None
+        except subprocess.TimeoutExpired:
+            raise Failure(step, f"{argv[0]} ran out of {SHORT} seconds") from None
+        ms = ms_since(start)
+        where = f"{command} on {backend}, run {i}"
+        if cp.returncode != 0:
+            raise Failure(step, f"{where}: exit {cp.returncode} {first_line(cp.stdout) or first_line(cp.stderr)}")
+        a = self.answer(step, cp)
+        if a.get("status") == "refused":
+            raise Failure(step, f"{where}: refused {a.get('code')}")
+        if command == "ap work":
+            if not isinstance(a.get("started"), list):
+                raise Failure(step, f"{where}: not a pass: {json.dumps(a)[:200]}")
+            if a["started"]:
+                raise Failure(step, f"{where}: the pass started {json.dumps(a['started'])[:200]}")
+            for log, what in ((self.started_log, "systemd-run"), (self.refused_log, "systemctl")):
+                if os.path.exists(log) and os.path.getsize(log):
+                    raise Failure(step, f"{where}: {what} was called: {first_line(open(log, 'rb').read())}")
+        return ms
+
+    def times(self):
+        runs = self.opts["runs"]
+        for command in COMMANDS:
+            start = time.monotonic()
+            spent = {b: [self.timed(command, b, i) for i in range(1, runs + 1)] for b in ("sqlite", "pg")}
+            lite = round(statistics.median(spent["sqlite"]), 1)
+            pg = round(statistics.median(spent["pg"]), 1)
+            limit = round(max(1.5 * lite, lite + 15), 1)
+            row = {"command": command, "sqlite_ms": lite, "pg_ms": pg, "limit_ms": limit, "pass": pg <= limit}
+            self.gate.append(row)
+            extra = {"action": ACTION} if command == "ont action apply" else {}
+            if command == "ont search":
+                extra = {"query": SEARCH}
+            self.step(f"time {command}", True, ms_since(start), runs=runs, sqlite_runs_ms=spent["sqlite"],
+                      pg_runs_ms=spent["pg"], **row, **extra)
+
+    def cleanup(self):
+        start = time.monotonic()
+        dropped, errors = [], []
+        for name in reversed(self.created):
+            try:
+                self.ap_pg_verb("cleanup", "scratch-drop", name)
+                dropped.append(name)
+            except Failure as e:
+                errors.append(e.detail)
+        kept = self.opts["keep"]
+        if not kept:
+            shutil.rmtree(self.root, ignore_errors=True)
+            if os.path.exists(self.root):
+                errors.append("the scratch directory remains")
+        line = {"step": "cleanup", "ok": not errors, "ms": ms_since(start), "dropped": dropped,
+                "scratch": self.root if kept else None}
+        if errors:
+            line["error"] = "; ".join(errors)[:300]
+        emit(line)
+        self.steps.append({"step": "cleanup", "ok": not errors, "ms": line["ms"]})
+        return not errors
+
+
+def all_equal(value):
+    """Every `equal` member of a reconcile answer is true."""
+    if isinstance(value, dict):
+        return all(v is True if k == "equal" else all_equal(v) for k, v in value.items())
+    if isinstance(value, list):
+        return all(all_equal(v) for v in value)
+    return True
+
+
+def write(path, text, mode=0o600):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+    with os.fdopen(fd, "w") as fh:
+        fh.write(text)
+
+
+def terminate(signum, _frame):
+    raise Failure("signal", f"signal {signum}")
+
+
+def main(argv):
+    if argv[:1] in (["--help"], ["-h"]):
+        print(__doc__.strip())
+        return 0
+    try:
+        opts = parse(argv)
+        backup = choose_backup(opts)
+    except Usage as e:
+        emit({"ok": False, "error": "usage", "detail": str(e)})
+        print(USAGE, file=sys.stderr)
+        return 2
+    except Failure as e:
+        emit({"ok": False, "error": e.step, "detail": e.detail})
+        return 2
+    signal.signal(signal.SIGTERM, terminate)
+    signal.signal(signal.SIGHUP, terminate)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dt%H%M%Sz")
+    root = tempfile.mkdtemp(prefix="ap-store-rehearse-")
+    r = Rehearsal(opts, root, stamp)
+    failure = None
+    try:
+        if not all(33 <= ord(c) <= 126 for c in root) or len(root) > 300:
+            raise Failure("start", "the scratch directory's path is not printable ASCII without spaces")
+        emit({"step": "start", "ok": True, "ms": 0, "backup": backup, "scratch": root, "runs": opts["runs"],
+              "databases": [r.db, r.restore_db], "load_1m": load_1m()})
+        r.setup(backup)
+        r.create()
+        r.install()
+        r.copy()
+        r.export_back()
+        r.dump_restore()
+        r.times()
+    except Failure as e:
+        failure = e
+    except KeyboardInterrupt:
+        failure = Failure("signal", "interrupted")
+    except OSError as e:
+        failure = Failure("scratch", f"{e.strerror}: {e.filename}")
+    finally:
+        if failure is not None and not failure.emitted:
+            emit({"step": failure.step, "ok": False, "ms": None, "error": failure.detail})
+            r.steps.append({"step": failure.step, "ok": False, "ms": None})
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        clean = r.cleanup()
+    gate_ok = all(g["pass"] for g in r.gate)
+    ok = failure is None and clean and gate_ok
+    final = {"ok": ok, "steps": r.steps, "gate": r.gate, "load_1m": load_1m()}
+    if failure is not None:
+        final["error"] = {"step": failure.step, "detail": failure.detail}
+    elif not clean:
+        final["error"] = {"step": "cleanup", "detail": "cleanup failed"}
+    emit(final)
+    if failure is not None or not clean:
+        return 2
+    return 0 if gate_ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

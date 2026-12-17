@@ -415,6 +415,38 @@ ss -ltn | grep ':5432 '                    # 127.0.0.1:5432 alone
 
 Undo: `scripts/ap-pg undo` stops and disables `ap-pg.service` and `ap-pg-dump.timer` and removes the container; `/var/lib/agent-platform/pg` (data, dumps, secrets) stays unless `--remove-data --confirm`. The unit files stay; the next delivery finds them `same` and enables nothing. Undo of the socket's login alone, with the server running: copy the kept `pg_hba.conf.before-<stamp>` over `pg_hba.conf` and run `SELECT pg_reload_conf()` (`docker exec --user postgres ap-pg psql -U postgres -c 'SELECT pg_reload_conf()'`); it holds until the next start of `ap-pg.service`, whose `roles` writes the lines again unless this change's `scripts/ap-pg` is reverted first (runbook section "The engine's socket").
 
+## The work store's rehearsal
+
+`scripts/ap-store-rehearse [--backup <file>] [--runs 5] [--keep]` (Python 3, standard library; test
+`ci/test_ap_store_rehearse.py`) rehearses the cutover of the work domain to `ap-pg` on scratch copies and measures it;
+no timer or unit runs it, and it touches no live store. Its source is the newest hourly backup
+`/var/lib/ontology-platform/ont/v2/backup/work-<UTC>.sqlite` (or `--backup`), read only by a copy into a `mktemp -d`
+scratch directory (then `chmod 0400`); a path under `/var/lib/ontology-platform/ont/v2` that is not under `backup/` is
+refused with exit 2 before any read. It creates `rehearse_<UTC stamp>` with `scripts/ap-pg scratch-create`, and every
+`ont-pg-corpus` call connects on `/run/ap-pg/socket` as `ont_engine` (peer, no password) with `--io-timeout-ms 600000`.
+Steps, each one JSON line with its `ms`: `source`; `create`; `install` (`ont-pg-corpus install-ddl`, the work schema's
+DDL into the empty schema `work_install`); `copy` and `verify` (`ont-pg-corpus sync-and-bench --domain work --runs 1`:
+the six tables, then rows, count and SHA-256 of each type's heads, highest keys and the history's SHA-256 equal);
+`export` (`ont-pg-corpus export`: back to a new SQLite file at one REPEATABLE READ snapshot, verified equal); `dump` and
+`restore` (`pg_dump -Fc`, `pg_restore` into `rehearse_<stamp>_restore`, then an export of it verified equal); then, per
+command, `--runs` runs on a SQLite scratch copy and as many on a scratch directory whose `backend.json` names the
+scratch database: `ap status --sql-brief`, one `ap work` pass under a scratch policy that admits no start (units
+directory under the scratch directory, `work.pages` 0, no `repositories`, a quota floor of 6400; `systemd-run` on
+`PATH` a stub that records and exits 1, `systemctl` one that passes only reading verbs: a start, a recorded call or an
+answer that is not a pass fails the rehearsal), one `ont action apply` of `record_check_run` and one `ont search` of
+units. `cleanup` drops both databases and removes the scratch directory (`--keep` keeps the directory), also on
+failure. The last line is `{"ok","steps","gate":[{"command","sqlite_ms","pg_ms","limit_ms","pass"}],"load_1m"}`, each
+time a median, the limit `max(1.5 x SQLite median, SQLite median + 15 ms)`; exit 0 when every step and gate holds, 1
+when a gate fails, 2 on usage or a failed step.
+
+Run once as root, with the merged `ap`, `ont` and `ont-pg-corpus` installed and nothing else in flight:
+
+```sh
+cat /proc/loadavg                                   # the first field at most 3
+nice -n 10 python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-store-rehearse --runs 5 | tee "$(mktemp)"
+docker exec --user postgres ap-pg psql -U postgres -At -c "SELECT datname FROM pg_database WHERE datname LIKE 'rehearse%'"   # none
+```
+
 ## Daily disk series
 
 `scripts/ap-disk-series` records a daily disk usage time series so growth rates are directly observable across `/` and the twelve default roots (`/root/workspace`, `/root/.claude`, `/var/lib/agent-platform`, `/var/lib/ontology-platform`, `/tmp`, `/root/.cache`, `/root/.local`, `/root/.agy-accounts`, `/root/.bun`, `/opt`, `/var/log`, `/var/cache`; none lies inside another, and all lie on the file system of `/`). Each run measures `/` (`size_bytes`, `used_bytes`, `free_bytes` via `df -B1`) and each existing root plus its immediate subdirectories using `du -x -B1 --max-depth=1` bounded with `nice -n 19`, `ionice -c 3` and `timeout`, appending one compact JSON line (`at`, `fs`, `top_dirs` holding the five largest immediate subdirectories across the roots, `roots` holding each root's `status`, `bytes`, and per-root `top_dirs` of its five largest immediate subdirectories, `measurement_failed`) to `/var/lib/agent-platform/measure/disk.jsonl`. The `du` of one root is bound by the smaller of `--timeout` (default 900 seconds) and what is left of `--total-timeout` (default 3000 seconds, whole seconds, rounded down); when less than one second is left, each existing root not yet measured records `status: "timeout"` without a `du`, the line is still written, and the exit is 1, so the roots never take longer than the total and the line is written before the unit's `TimeoutStartSec`. Absent roots record `status: "absent"`, total 0 and empty `top_dirs` without failing, even after the total ran out; a `df` failure or a `du` timeout/error records the cause in `measurement_failed` and exits 1 so `ap watch`'s `services` detector reports `failed ap-disk-series.service` (`/root/workspace/external/reference-docs/palantir/docs/foundry/health-checks/checks-reference.md:52-53`). `ap-disk-series.timer` starts `ap-disk-series.service` daily at `03:30:00 UTC` (`Persistent=true`); `ap deliver` installs and enables both (`specs/ap/deliver.md` R48 to R50).
