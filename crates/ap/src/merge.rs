@@ -719,6 +719,46 @@ fn execute_status(s: &mut impl System, store: Option<&str>) -> Result<(Value, u8
         .collect();
 
     let now = seen.now.unwrap_or_else(|| wall_secs(s));
+    // R19, R20: the merges closed in the last 24 hours.
+    let since = now.saturating_sub(HEALTH_WINDOW);
+    let closed: Vec<(Found, u64)> = store::search_bulk_seen(
+        s,
+        store,
+        "merge",
+        vec![
+            json!({"eq": ["status", "closed"]}),
+            json!({"ge": ["closed_at", crate::run::stamp(UNIX_EPOCH + Duration::from_secs(since))]}),
+        ],
+        &mut seen,
+    )?
+    .into_iter()
+    .filter_map(|m| {
+        let at = parse_utc_secs(m.1["closed_at"].as_str()?).filter(|t| *t >= since)?;
+        Some((m, at))
+    })
+    .collect();
+    let mut awaiting: BTreeMap<String, Vec<(Found, u64)>> = BTreeMap::new();
+    let mut closed_by_trunk: BTreeMap<String, Vec<&Found>> = BTreeMap::new();
+    for (m, at) in &closed {
+        let tk = m.1["trunk"]["native_key"].as_str().unwrap_or("").to_owned();
+        closed_by_trunk.entry(tk.clone()).or_default().push(m);
+        let followed = open
+            .iter()
+            .chain(closed.iter().map(|(c, _)| c))
+            .any(|(k, f)| {
+                *k != m.0
+                    && ["repository", "pull_request", "head"]
+                        .iter()
+                        .all(|member| f[*member] == m.1[*member])
+                    && f["queued_at"]
+                        .as_str()
+                        .and_then(parse_utc_secs)
+                        .is_some_and(|q| q >= *at)
+            });
+        if m.1["outcome"] == "needs_approval" && !followed {
+            awaiting.entry(tk).or_default().push((m.clone(), *at));
+        }
+    }
     let mut by_trunk: BTreeMap<String, Vec<Found>> = BTreeMap::new();
     for item in open {
         let tk = item.1["trunk"]["native_key"]
@@ -737,6 +777,7 @@ fn execute_status(s: &mut impl System, store: Option<&str>) -> Result<(Value, u8
             "branch": tf["branch"],
             "tip": tf["tip"],
             "active_merge": tf["active_merge"]["native_key"],
+            "health": merge_health(closed_by_trunk.get(tk).map_or(&[][..], Vec::as_slice)),
         }));
         let mut merges = by_trunk.remove(tk).unwrap_or_default();
         sort_open_merges(&mut merges);
@@ -763,6 +804,21 @@ fn execute_status(s: &mut impl System, store: Option<&str>) -> Result<(Value, u8
                 "waits_on": waits_on,
             }));
         }
+        let mut waiting = awaiting.remove(tk).unwrap_or_default();
+        waiting.sort_by(|a, b| (a.1, &a.0.0).cmp(&(b.1, &b.0.0)));
+        for ((mk, mf), closed_at) in waiting {
+            queue_rows.push(json!({
+                "trunk": tk,
+                "merge": mk,
+                "pull_request": mf["pull_request"],
+                "head": mf["head"],
+                "status": "needs_approval",
+                "mode": mf["mode"],
+                "queued_at": mf["queued_at"],
+                "waited_seconds": now.saturating_sub(closed_at),
+                "waits_on": "lead_approve",
+            }));
+        }
     }
 
     Ok((
@@ -774,12 +830,58 @@ fn execute_status(s: &mut impl System, store: Option<&str>) -> Result<(Value, u8
     ))
 }
 
+/// The window of R19 and R20, in seconds.
+const HEALTH_WINDOW: u64 = 86_400;
+
+/// R20: the counts by outcome and the 95th percentile (nearest rank) of the seconds from `queued_at` to `closed_at`
+/// over the merges of one trunk closed in the window.
+fn merge_health(closed: &[&Found]) -> Value {
+    const OUTCOMES: [&str; 10] = [
+        "landed",
+        "conflict",
+        "check_failed",
+        "head_moved",
+        "review_missing",
+        "base_moved",
+        "needs_approval",
+        "held",
+        "withdrawn",
+        "failed",
+    ];
+    let mut outcomes: BTreeMap<&str, u64> = OUTCOMES.iter().map(|o| (*o, 0)).collect();
+    let mut seconds = vec![];
+    for (_, f) in closed {
+        if let Some(n) = f["outcome"].as_str().and_then(|o| outcomes.get_mut(o)) {
+            *n += 1;
+        }
+        if let (Some(q), Some(c)) = (
+            f["queued_at"].as_str().and_then(parse_utc_secs),
+            f["closed_at"].as_str().and_then(parse_utc_secs),
+        ) {
+            seconds.push(c.saturating_sub(q));
+        }
+    }
+    seconds.sort_unstable();
+    let p95 = (seconds.len() * 95)
+        .div_ceil(100)
+        .checked_sub(1)
+        .map(|i| seconds[i]);
+    json!({
+        "window_seconds": HEALTH_WINDOW,
+        "closed": closed.len(),
+        "landed": outcomes["landed"],
+        "failed": outcomes["failed"] + outcomes["check_failed"],
+        "outcomes": outcomes,
+        "p95_seconds": p95,
+    })
+}
+
 fn format_status_text(v: &Value) -> String {
-    let queue = v["queue"].as_array();
-    let Some(rows) = queue.filter(|r| !r.is_empty()) else {
-        return "merge queue: empty\n".to_owned();
-    };
     let mut out = String::new();
+    let rows = v["queue"].as_array().map_or(&[][..], Vec::as_slice);
+    if rows.is_empty() {
+        out.push_str("merge queue: empty\n");
+    }
     for row in rows {
         let trunk = row["trunk"].as_str().unwrap_or("");
         let merge = row["merge"].as_str().unwrap_or("");
@@ -791,6 +893,21 @@ fn format_status_text(v: &Value) -> String {
         out.push_str(&format!(
             "{trunk} #{pr} {merge} {status} mode={mode} waited={waited}s waits_on={waits_on}\n"
         ));
+    }
+    for row in v["trunks"].as_array().map_or(&[][..], Vec::as_slice) {
+        let h = &row["health"];
+        let closed = h["closed"].as_u64().unwrap_or(0);
+        if closed > 0 {
+            out.push_str(&format!(
+                "{} 24h: {} landed, {}/{closed} failed, p95 {}s\n",
+                row["trunk"].as_str().unwrap_or(""),
+                h["landed"].as_u64().unwrap_or(0),
+                h["failed"].as_u64().unwrap_or(0),
+                h["p95_seconds"]
+                    .as_u64()
+                    .map_or("-".to_owned(), |n| n.to_string()),
+            ));
+        }
     }
     out
 }
