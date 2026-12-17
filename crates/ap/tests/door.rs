@@ -2266,11 +2266,12 @@ fn r20_without_hosts_pc_the_door_is_asked_and_answers_here() {
 }
 
 /// The keys of a row the door appends from a stage's report (`specs/ap/check.md` R15).
-const REPORTED_KEYS: [&str; 20] = [
+const REPORTED_KEYS: [&str; 21] = [
     "command",
     "dir",
     "end",
     "exit",
+    "failed_tests",
     "head",
     "head_reported",
     "host",
@@ -2385,6 +2386,7 @@ fn r20_a_check_run_here_under_the_door_leaves_one_row_through_the_door() {
         let mut keys = keys;
         keys.sort_unstable();
         assert_eq!(keys, REPORTED_KEYS, "{row}");
+        assert_eq!(row["failed_tests"], Value::Null, "{row}");
         assert_eq!(
             (&row["host"], &row["reported_by"], &row["run"]),
             (&json!("local"), &json!("stage"), &run)

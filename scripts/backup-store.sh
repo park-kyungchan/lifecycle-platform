@@ -15,10 +15,15 @@
 # multi-domain backups (pruned per domain, newest `keep` each and the newest of each of `keep_daily` days), or `<YYYYMMDDTHHMMSSZ>-<12 hex>.sqlite.gpg` for a
 # legacy single-file backup (pruning keeps newest `keep` of `.sqlite.gpg` and `.sqlite` together). No other name is deleted.
 # Exit 0: backup made, remote step copied, unchanged or none (also `backup: busy`). 3: backup made, a remote step
-# failed (code recipient_missing, encrypt_failed, remote_copy_failed, remote_list_failed, remote_prune_failed).
+# failed (code recipient_missing, encrypt_failed, remote_copy_failed, remote_list_failed, remote_verify_failed,
+# remote_prune_failed). remote_verify_failed: after the copies one listing (rclone lsf, hash MD5, size, path) must show
+# each new name with the size and MD5 of the local encrypted file; only then is an older file deleted.
 # 4: the backup failed. 2: the settings are refused (before the lock; nothing is run, no record written).
-# One line on stdout: `backup: <code or ok> <backup path or ->`. The output of gpg and of rclone is discarded, so
-# no credential or configuration text can reach an output or the record.
+# One line on stdout: `backup: <code or ok> <backup path or ->`. The output of gpg is discarded. The standard error of
+# rclone goes to a file of the run's working directory (removed at the end) and is only matched against fixed patterns:
+# when copyto, the listing or deletefile fails, last.json gains `remote_detail` {"step": copyto|lsf|deletefile,
+# "exit": rclone's status, "class": auth|quota|not_found|rate_limit|network|other}; the member is absent otherwise.
+# No credential or configuration text can reach an output or the record.
 set -euo pipefail
 
 cfg=${AP_BACKUP_CONFIG-/etc/agent-platform/backup.json}
@@ -80,6 +85,7 @@ for n in listed:
 }
 at=$(now +%Y-%m-%dT%H:%M:%SZ)
 backup=""; sha=""; bytes=""; retention=null; remote_state=none; remote_name=""; rsha=""; code=""; deleted=()
+detail_step=""; detail_exit=""; detail_class=""
 
 # finish <exit status>: remove the working files, write last.json by a rename of a temporary file, print the line, exit.
 finish() {
@@ -88,11 +94,14 @@ finish() {
   tmp=$(mktemp "$state/.last.json.XXXXXX")
   python3 -I -c '
 import json, sys
-at, store, backup, sha, bytes_, retention, remote, name, rsha, code, *deleted = sys.argv[1:]
-print(json.dumps({"at": at, "store": store, "backup": backup or None, "sha256": sha or None,
+at, store, backup, sha, bytes_, retention, remote, name, rsha, code, dstep, dexit, dclass, *deleted = sys.argv[1:]
+rec = {"at": at, "store": store, "backup": backup or None, "sha256": sha or None,
   "bytes": int(bytes_) if bytes_ else None, "retention_failure": json.loads(retention), "remote": remote,
-  "remote_name": name or None, "recipient_sha256": rsha or None, "deleted": deleted, "code": code or None}, indent=1))
-' "$at" "$store" "$backup" "$sha" "$bytes" "$retention" "$remote_state" "$remote_name" "$rsha" "$code" "${deleted[@]}" > "$tmp"
+  "remote_name": name or None, "recipient_sha256": rsha or None, "deleted": deleted, "code": code or None}
+if dstep:
+    rec["remote_detail"] = {"step": dstep, "exit": int(dexit), "class": dclass}
+print(json.dumps(rec, indent=1))
+' "$at" "$store" "$backup" "$sha" "$bytes" "$retention" "$remote_state" "$remote_name" "$rsha" "$code" "$detail_step" "$detail_exit" "$detail_class" "${deleted[@]}" > "$tmp"
   chmod 0644 "$tmp"
   mv -f -- "$tmp" "$state/last.json"
   echo "backup: ${code:-ok} ${backup:--}"
@@ -202,54 +211,117 @@ encrypt_one() {
     && [ "$(head -c 16 -- "$dst" | od -An -v -tx1 | tr -d ' \n')" != 53514c69746520666f726d6174203300 ]
 }
 
+# enc_facts <encrypted file>: enc_size (bytes) and enc_md5 of it, computed before the work directory goes.
+enc_facts() {
+  enc_size=$(stat -c %s -- "$1" 2> /dev/null) || return 1
+  enc_md5=$(md5sum < "$1" 2> /dev/null | cut -d' ' -f1) || return 1
+  [[ "$enc_size" =~ ^[0-9]+$ ]] && [[ "$enc_md5" =~ ^[0-9a-f]{32}$ ]]
+}
+
+# classify <file of rclone's standard error>: one of auth, quota, not_found, rate_limit, network, other by fixed
+# patterns; the text itself is read here and never printed or kept.
+classify() {
+  local e
+  e=$(tr '[:upper:]' '[:lower:]' < "$1" 2> /dev/null | head -c 65536) || e=""
+  if   grep -Eq 'quota|insufficient (storage|space)|storage (is )?full|no space left' <<< "$e"; then echo quota
+  elif grep -Eq 'rate ?limit|too many requests|\b429\b|slow down' <<< "$e"; then echo rate_limit
+  elif grep -Eq 'unauthori[sz]ed|unauthenticated|\b401\b|\b403\b|forbidden|invalid_grant|invalid credentials|oauth|token (has )?(been )?(expired|revoked)|permission denied|access denied|insufficient permission' <<< "$e"; then echo auth
+  elif grep -Eq 'not found|\b404\b|no such file|does not exist' <<< "$e"; then echo not_found
+  elif grep -Eq 'timeout|timed out|connection (refused|reset|closed)|no such host|dial tcp|network is unreachable|temporary failure in name resolution|tls handshake|unexpected eof|broken pipe' <<< "$e"; then echo network
+  else echo other; fi
+}
+# step_failed <step> <exit status>: the diagnostic for last.json, from the error file of this run.
+step_failed() { detail_step=$1; detail_exit=$2; detail_class=$(classify "$work/rclone.err"); }
+
+# list_remote: one listing of the remote, `hash;size;path` per line, into `listing` (a failure ends the run).
+list_remote() {
+  local rc=0
+  listing=$(rclone lsf --format hsp --hash MD5 "$remote" 2> "$work/rclone.err") || rc=$?
+  if [ "$rc" -ne 0 ]; then step_failed lsf "$rc"; code=remote_list_failed; finish 3; fi
+}
+
+# verify_listing <name> <size> <md5>...: every name in the listing with that size and MD5 (an empty hash fails).
+verify_listing() {
+  python3 -I -c '
+import sys
+a = sys.argv[1:]
+exp = {a[i]: (a[i + 1], a[i + 2].lower()) for i in range(0, len(a), 3)}
+seen = {n: [] for n in exp}
+for line in sys.stdin.read().split("\n"):
+    parts = line.split(";", 2)
+    if len(parts) == 3 and parts[2] in seen:
+        seen[parts[2]].append((parts[1].strip(), parts[0].strip().lower()))
+for n, (size, md5) in exp.items():
+    if not seen[n] or any(s != size or len(h) != 32 or h != md5 for s, h in seen[n]):
+        sys.exit(1)
+' "$@" <<< "$listing" > /dev/null 2>&1
+}
+
+# copy_one <source> <remote file>: copyto, the error text kept only in the work directory.
+copy_one() {
+  local rc=0
+  rclone copyto "$1" "$2" > /dev/null 2> "$work/rclone.err" || rc=$?
+  if [ "$rc" -ne 0 ]; then step_failed copyto "$rc"; code=remote_copy_failed; finish 3; fi
+}
+
+# delete_one <name>: deletefile; a failure ends the run as remote_prune_failed.
+delete_one() {
+  local rc=0
+  rclone deletefile "$base$1" > /dev/null 2> "$work/rclone.err" || rc=$?
+  if [ "$rc" -ne 0 ]; then remote_state=failed; step_failed deletefile "$rc"; code=remote_prune_failed; finish 3; fi
+  deleted+=("$1")
+}
+
+# candidates <regex>: the path field of the listing that matches, sorted, oldest first.
+candidates() { sed -n 's/^[^;]*;[^;]*;//p' <<< "$listing" | grep -E "$1" | LC_ALL=C sort || true; }
+
 stamp=$(now +%Y%m%dT%H%M%SZ)
 base=$remote; case "$base" in *:|*/) ;; *) base=$base/ ;; esac
 
 if [ "$mode" = sql ]; then
-  enc_paths=(); remote_names=(); domains=()
+  enc_paths=(); remote_names=(); domains=(); expect=()
   for entry in "${sql_entries[@]}"; do
     IFS=$'\t' read -r domain fsha fpath <<< "$entry"
     enc=$work/${domain}.gpg
     encrypt_one "$fpath" "$enc" || { code=encrypt_failed; finish 3; }
+    enc_facts "$enc" || { code=encrypt_failed; finish 3; }
     domains+=("$domain")
     enc_paths+=("$enc")
     remote_names+=("${domain}-${stamp}-${fsha:0:12}.sqlite.gpg")
+    expect+=("${remote_names[-1]}" "$enc_size" "$enc_md5")
   done
   for (( i = 0; i < ${#domains[@]}; i++ )); do
-    rclone copyto "${enc_paths[i]}" "$base${remote_names[i]}" > /dev/null 2>&1 || { code=remote_copy_failed; finish 3; }
+    copy_one "${enc_paths[i]}" "$base${remote_names[i]}"
   done
-  listing=$(rclone lsf "$remote" 2> /dev/null) || { code=remote_list_failed; finish 3; }
-  for name in "${remote_names[@]}"; do
-    grep -xF -- "$name" <<< "$listing" > /dev/null || { code=remote_list_failed; finish 3; }
-  done
+  list_remote
+  verify_listing "${expect[@]}" || { code=remote_verify_failed; finish 3; }
   remote_state=copied
   remote_name=$(IFS=,; printf '%s' "${remote_names[*]}")
   for (( i = 0; i < ${#domains[@]}; i++ )); do
     domain=${domains[i]}; name=${remote_names[i]}
-    mapfile -t old < <(printf '%s\n' "$listing" | grep -E "^${domain}-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\.sqlite(\.gpg)?$" | LC_ALL=C sort || true)
+    mapfile -t old < <(candidates "^${domain}-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\.sqlite(\.gpg)?$")
     mapfile -t gone < <(printf '%s\n' "${old[@]}" | prune_names "$keep" "$keep_daily" "$name")
     for g in "${gone[@]}"; do
       [ -n "$g" ] || continue
-      if rclone deletefile "$base$g" > /dev/null 2>&1; then deleted+=("$g")
-      else remote_state=failed; code=remote_prune_failed; finish 3; fi
+      delete_one "$g"
     done
   done
 else
   enc=$work/backup.gpg
   encrypt_one "$backup" "$enc" || { code=encrypt_failed; finish 3; }
+  enc_facts "$enc" || { code=encrypt_failed; finish 3; }
   name=${stamp}-${sha:0:12}.sqlite.gpg
-  rclone copyto "$enc" "$base$name" > /dev/null 2>&1 || { code=remote_copy_failed; finish 3; }
-  listing=$(rclone lsf "$remote" 2> /dev/null) || { code=remote_list_failed; finish 3; }
-  grep -xF -- "$name" <<< "$listing" > /dev/null || { code=remote_list_failed; finish 3; }   # a here-string: no pipe, so no SIGPIPE on a long listing
+  copy_one "$enc" "$base$name"
+  list_remote   # a here-string below: no pipe, so no SIGPIPE on a long listing
+  verify_listing "$name" "$enc_size" "$enc_md5" || { code=remote_verify_failed; finish 3; }
   remote_state=copied; remote_name=$name
   # Only names of the two forms this script writes or wrote are candidates; the newest `keep` and the daily ones stay;
   # the new file never goes.
-  mapfile -t old < <(printf '%s\n' "$listing" | grep -E '^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\.sqlite(\.gpg)?$' | LC_ALL=C sort || true)
+  mapfile -t old < <(candidates '^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\.sqlite(\.gpg)?$')
   mapfile -t gone < <(printf '%s\n' "${old[@]}" | prune_names "$keep" "$keep_daily" "$name")
   for g in "${gone[@]}"; do
     [ -n "$g" ] || continue
-    if rclone deletefile "$base$g" > /dev/null 2>&1; then deleted+=("$g")
-    else remote_state=failed; code=remote_prune_failed; finish 3; fi
+    delete_one "$g"
   done
 fi
 finish 0
