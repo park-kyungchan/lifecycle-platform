@@ -2987,6 +2987,9 @@ fn relay(
     }
     filter.status.map(|s| (s, filter.min_wsl_available_mb))
 }
+/// What a call run on the PC or cloud gives: its exit status, the lowest memory the host left, the
+/// skipped lines it named, and the failed tests its output named (R15).
+type OnPc = (i32, Option<u64>, Named, Option<Vec<String>>);
 
 /// The command on the PC (R6 to R11): Ok with its exit status, the lowest `MemAvailable` of the
 /// PC's Linux while it ran (None where no command ran) and what the PC's standard output named
@@ -2999,7 +3002,7 @@ fn on_pc(
     key: &str,
     pc_head: Option<&str>,
     deadline: Instant,
-) -> Result<(i32, Option<u64>, Named, Option<Vec<String>>), ()> {
+) -> Result<OnPc, ()> {
     let say = |text: &str| ctx.say(text);
     let nonce = new_session_id(&Host).map_err(|_| say("check: pc: no nonce"))?;
     let stage = ctx.temp_dir().join(format!("ap-check.{nonce}"));

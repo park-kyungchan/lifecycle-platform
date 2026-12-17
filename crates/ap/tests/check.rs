@@ -1716,9 +1716,10 @@ fn r15_a_failed_call_names_its_failed_tests_here_and_on_the_pc() {
             "{place}: {err}"
         );
         let r = w.records().pop().unwrap();
+        let host = if place == "here" { "local" } else { place };
         assert_eq!(
             (&r["host"], &r["exit"]),
-            (&Value::from(place), &Value::from(1))
+            (&Value::from(host), &Value::from(1))
         );
         assert_eq!(r["failed_tests"], want, "{place}");
     }
@@ -1737,17 +1738,26 @@ fn r15_a_passing_call_and_a_call_that_did_not_start_name_no_failed_test() {
         // Exit 0: no name, whatever its output holds.
         let out = w.ap(&[&d, "--", "sh", "-c", lie]);
         assert_eq!(out.status.code(), Some(0), "{place}");
-        assert_eq!(w.records().pop().unwrap()["failed_tests"], serde_json::json!([]));
+        assert_eq!(
+            w.records().pop().unwrap()["failed_tests"],
+            serde_json::json!([])
+        );
         // A failure whose output names no failed test.
         let out = w.ap(&[&d, "--", "sh", "-c", "echo boom; exit 4"]);
         assert_eq!(out.status.code(), Some(4), "{place}");
-        assert_eq!(w.records().pop().unwrap()["failed_tests"], serde_json::json!([]));
+        assert_eq!(
+            w.records().pop().unwrap()["failed_tests"],
+            serde_json::json!([])
+        );
     }
     // A command that did not start: unknown, not none.
     let out = w.ap(&[&d, "--", "./no-such-program"]);
     assert_eq!(out.status.code(), Some(127), "{out:?}");
     let r = w.records().pop().unwrap();
-    assert_eq!((&r["host"], &r["failed_tests"]), (&Value::from("local"), &Value::Null));
+    assert_eq!(
+        (&r["host"], &r["failed_tests"]),
+        (&Value::from("local"), &Value::Null)
+    );
 }
 
 // spec: specs/ap/check.md#R15
