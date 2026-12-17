@@ -566,7 +566,14 @@ fn poll_commit_check(
     after_id: Option<u64>,
 ) -> Result<(CheckOutcome, Value), Failure> {
     loop {
-        let run = match read_commit_check_run(s, repository, candidate, after_id)? {
+        // R18: while a rerun is judged, a read that fails (an error or a timeout of gh) is no answer
+        // yet: it is read again until the time of the check is over, which closes check_failed.
+        let read = match read_commit_check_run(s, repository, candidate, after_id) {
+            Ok(v) => v,
+            Err(_) if after_id.is_some() => None,
+            Err(f) => return Err(f),
+        };
+        let run = match read {
             Some(v) => v,
             None => {
                 if s.now() >= deadline {
