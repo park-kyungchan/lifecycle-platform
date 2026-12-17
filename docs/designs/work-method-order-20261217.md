@@ -179,6 +179,8 @@ Every row is a pull request reverted by a pull request. Points after which undo 
 
 ## 6. Open points only the owner can decide (each with the default this design proceeds on)
 
+Answered by the owner on 2026-12-17 (request act-rq-f704dfc566b0f0f2a3b6790bb79946aa, "all as recommended"): Q1 to Q8 and Q-R take their defaults as written below. Two defaults are not acts: the credential rotation stays owed by the owner, and the design branch stays unpushed until the owner says so.
+
 - Q1 Merge the rest of harness-waste-structure and of pc-first-placement into unit-pipeline-trust, and keep cicd-merge-lifecycle, unparked, as the CI/CD line's own intent with the pre-analysis. Default: yes.
 - Q2 One domain wave always live, epi-wave-1 first, then edu-decision-evidence, edu-math-theory-corpus, edu-exam-lms-write, edu-studyreport-create; the two LMS-write intents as standing waves with the owner's approval of each write. Default: yes, that order; the owner may put the LMS writes first.
 - Q3 The standing platform slot goes A, C, E, G, and wave E opens with a measure only; its three design questions return to a design session. Default: yes; the owner may put E before C.
