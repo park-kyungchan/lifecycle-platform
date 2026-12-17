@@ -9,13 +9,13 @@ The contract of each kept verb is its specification under `specs/ap/`; its secti
 | `unit` | `ap unit add`, `amend`, `ready`, `drop`, `done`, `defer`, `undefer`, `used`, `page`, `review`, `write`, `run`, `approve`, `reject` | `specs/ap/unit.md`, `specs/ap/unit-review.md`, `specs/ap/unit-run.md` |
 | `deliver` | `ap deliver [check\|plan] < request.json`, `ap deliver accepts --clone <dir> <commit>` | `specs/ap/deliver.md` |
 | `request` | `ap request [--store <path>] [--text] < request.json` | `specs/ap/request.md` |
-| `intent` | `ap intent [--store <path>] [--text] < request.json` | `specs/ap/intent.md` |
+| `intent` | `ap intent [--store <path>] [--text] < request.json`, `ap intent check-design <absolute path>` | `specs/ap/intent.md` |
 | `status` | `ap status [<key> [--requests] \| --term <word>]`, `--brief [<intent>] [--directory <path>]`, `--sql-brief`, `--wait <intent>` (units, findings and merges), `--indicators` | `specs/ap/status.md` |
 | `work` | `ap work [--store <path>]` | `specs/ap/work.md` |
 | `policy` | `ap policy check [<file>]`, `ap policy guard --base <file> --head <file> [--request <key>]... [--eval-run <key>]... [--verify-store] [--store <path>]` | `specs/ap/policy.md` R12 to R16, R25, R26 |
 | `watch` | `ap watch [--read-settings \| --record-login --totp-file <path> [--replace]]` | `specs/ap/watch.md` |
 | `check` | `ap check <dir> [--timeout <seconds>] [--reason <text>] [-- <command> [<arg>...]]` | `specs/ap/check.md` |
-| `measure` | `ap measure sessions [--since <YYYY-MM-DD>]` | `specs/ap/measure.md` |
+| `measure` | `ap measure sessions [--since <YYYY-MM-DD>]`, `ap measure catalog [--since <YYYY-MM-DD>]` | `specs/ap/measure.md` |
 | `orchestrate` | `ap orchestrate <start\|step\|signal\|emit\|rule\|tick\|status> [--state-dir <dir>] [--store <dir>]` | `specs/ap/orchestrate.md` |
 | `routing` | `ap routing [--store <path>] [--text]` | `specs/ap/routing.md` |
 | `door` | `ap door <socket>` | `specs/ap/door.md` |
@@ -235,7 +235,7 @@ What a case record means, for the read-out (`evals/readout.py`) and any other re
 
 ## One intent
 
-`ap intent [--store <path>] [--text] < request.json`: `specs/ap/intent.md`. The op `design` names an intent's design record by its absolute path (`name_design`) and reads no file; a plan review reads it (R25).
+`ap intent [--store <path>] [--text] < request.json`: `specs/ap/intent.md`. The op `design` names an intent's design record by its absolute path (`name_design`); for an intent of the lane `objective` (a unit of that lane, or no unit yet) it first reads the file and refuses, with nothing applied, a design without a section `## Ontology` (`design_ontology_missing`) or whose section is neither the one line `none: <reason>` nor a table with the header `| Decision | Data | Logic | Action | Security | Answered by |` and at least one row whose `Answered by` is a store call (`ap status`, `ont fn <name>`, `ont render <view>`, `ont search <type>`) or `gap <unit key>` (`design_ontology_malformed`, detail the first bad line); a file it cannot read is `design_unreadable`. The check reads form alone, calls no model, and runs only at `design`: a design named before is not checked again; a plan review still reads the record (R25). `ap intent check-design <absolute path>` is the same check, read-only, by its argument alone: no standard input, no store, no write; `{"status":"ok","path","ontology":"table"|"none","rows"}` and exit 0, or `{"status":"<code>","field","detail"}` and exit 2 (R26).
 
 ## The status
 
@@ -298,6 +298,8 @@ After `merge` come the readers `roles`, `ontology` and `scheduling` (`specs/ap/p
 ## Measures
 
 `ap measure sessions [--since <YYYY-MM-DD>] [--accounts <dir>]... [--work-root <dir>] [--platforms-root <dir>] [--stage-dir <dir>]... [--prices <file>] [--store <path>]`, and `ap` with no argument and `ONT_FN_NAME=cost`, `flow` or `share`, the programs of the store's functions `cost`, `flow` and `share` (`ont fn cost`): `specs/ap/measure.md` (its passes, its functions, and the timer's undo). A pass makes every session of this platform's agents and stages on this host (route `engineering` of `evals/readout.py`) a `run` with its list-price spend, refusals, reads and writes by UTC day: it measures the run `ap run` made for a stage (`measure_run`), records a session no `ap run` started as a closed run of `state` `session` (`record_session` carrying stage `end_state` and `duration_seconds` at `work@33`, holding back running stages without a store run up to `MAX_TIMEOUT`, and `extend_session`), and ingests `AP_CHECKS_LOG` (default `/var/lib/agent-platform/checks.jsonl`) and completed GitHub Actions workflow runs and jobs of declared trunks (host `github`, keyed by `external_id`, jobs before runs) via `record_check_run` (`specs/ap/measure.md` R20, R21), sending a run only when the store does not hold it with the same fields (R29); the Academy's directories are never opened without `AP_MEASURE_INCLUDE_ACADEMY=1`. The objects, actions and functions are those of schema versions 19, 33 and 34 (`ontology/README.md`). A second pass over the same records applies nothing new. The prices `evals/prices.tsv` carry alias rows for the short names `opus`, `sonnet` and `haiku`, equal to the rows of the ids the Claude CLI resolves them to, so a run that stores a short name is priced at list price; `ont fn cost`'s `unmeasured` also counts a started run that holds tokens and no spend in the window.
+
+`ap measure catalog [--since <YYYY-MM-DD>] [--records <dir>]... [--store <path>]`: `specs/ap/measure.md` R31, R32. One pass runs the question catalog `evals/decision-cost/mine` of the installed checkout (`python3 -I -B`, `--top 100000`, the records of the home accounts without the Academy's by default, seven days back by default), ranks the rows whose answer is no store answer by context tokens, and opens at most three findings of the detector `measure:catalog` (kind `bottleneck`, severity `info`) for the costliest rows that no finding of that detector holds yet; a second pass on the same records opens nothing new, and a closed or dismissed row stays closed. It prints `{"status":"ok","since","rows","opened","skipped_open","catalog_findings"}`; a catalog that fails is `mine_failed` (exit 2). No model is called and no timer runs it.
 
 ## Roles
 

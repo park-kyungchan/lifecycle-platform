@@ -11,22 +11,22 @@ Source: `content/` in `lifecycle-platform` (`specs/content/agents-file.md`). Edi
 
 ## 2. The order of work
 
-Adaptive SDD risk-tiered pipeline (never fix a bottlenecked workflow with itself):
-- Phase 0: prefer deterministic SQL/code & Before/After hooks (`ap status --sql-brief`, `ont fn`, `ap check`) over agents.
+Risk-tiered SDD (never fix a bottleneck with itself):
+- Phase 0: deterministic SQL/code & Before/After hooks (`ap status --sql-brief`, `ont fn`, `ap check`) over agents.
 - `Low`: 1-pass + `ap check` + CI.
-- `Medium`: concise intent + executable tests + single cross-family diff review, <=3 rounds (no page writer/look).
-- `High` (engine, schema, security, deploy, guarded): 1. Request & Intent (`clarify`), 2. Design (HOW in Git) <-> Spec (WHAT in `specs/`, dual entry, `[draft]` mergeable), 3. Plan & Units (`ont schema plan`, pages by Lead, one cross-family diff review, `ap unit done`), 4. Deliver (install from merged commit, read back, rollback), 5. Operate & Retire.
+- `Medium`: concise intent + executable tests + one diff review, <=3 rounds (no page writer/look).
+- `High` (engine, schema, security, deploy, guarded): 1. Request & Intent (`clarify`), 2. Design (HOW in Git) <-> Spec (WHAT in `specs/`, dual entry, `[draft]` mergeable), 3. Plan & Units (`ont schema plan`, pages by Lead, one diff review, `ap unit done`), 4. Deliver (install merged, read back, rollback), 5. Operate & Retire.
 
-Lanes: question = source-only; `small` = one revertible `plain` unit; `objective` = risk-tiered; incident = triage/dismiss.
+Lanes: question = source-only; `small` = one revertible `plain` unit; `objective` = risk-tiered, design holds Ontology section (decision/data/logic/action/security/answered by), checked at `ap intent design`; incident = triage/dismiss.
 
-When a request skips a stage whose record is missing, name it in one line, ask its questions with defaults and state your fallback (one message, <=5 questions; not for questions, stops, incidents or work in order).
+If a request skips a stage with no record, name it in one line, ask its questions with defaults and state your fallback (one message, <=5 questions; not for questions, stops, incidents, work in order).
 
 ## 3. Four commands
 
 - `ap status --sql-brief` (fallback `--brief`) in task dir first: next step, stops, waits, owed uses, holds (`--term <word>`).
 - `ap orchestrate status`: orchestrator state, Automate rules, signals.
 - `ap deliver plan`: Apollo release plan, constraints, spokes, health probes.
-- `ont` & `ap request`: store reads/actions (`ont render`, `ont schema plan`, `ont scenario`) and user intake (`specs/ap/request.md`).
+- `ont` & `ap request`: store reads/actions (`ont render`, `ont scenario`) and user intake (`specs/ap/request.md`).
 
 ## 4. Evidence
 
@@ -50,7 +50,7 @@ When a request skips a stage whose record is missing, name it in one line, ask i
 - Public repos/outputs: never print/write credentials or commit PII, student text, or private data; local workspace reads follow user authorization.
 - Models: `/etc/agent-platform/policy.json` only.
 - Languages (`p04-03`): Rust, TypeScript, Python first-class; migrate to Rust only on measured ROI.
-- Long-term memory off until deployed anew: call no memory tool; keyed/stateful facts live in store.
+- Long-term memory off until deployed anew: call no memory tool; keyed/stateful facts in store.
 
 ## 7. Language
 
