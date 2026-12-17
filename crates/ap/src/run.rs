@@ -4514,16 +4514,54 @@ fn make_here<'a>(s: &mut impl System, q: &'a Request, hooks: Option<&Path>) -> H
     }
 }
 /// The ask of R20: its sentence when the answer of `last` (the launch just ended) missed its first
-/// or its second line, and what is left of that launch's bound; no sentence for any other end.
-fn asked(q: &Request, last: &Value, spent: Duration) -> (Option<&'static str>, Duration) {
-    let left = Duration::from_secs(q.timeout).saturating_sub(spent);
+/// or its second line; no sentence for any other end.
+fn asked(q: &Request, last: &Value) -> Option<&'static str> {
     let lead = match last["unmet"].as_str() {
         Some("first_line") => Some(ASK),
         Some("second_line") => Some(ASK_SECOND),
         _ => None,
     };
-    let lead = lead.filter(|_| q.runtime == Runtime::Claude && last["state"] == "no_result");
-    (lead, left)
+    lead.filter(|_| q.runtime == Runtime::Claude && last["state"] == "no_result")
+}
+/// The deadline of a call (R20, R62): its first launch's instant plus `timeout_seconds`.
+/// What remains of it bounds every later launch, and none is made when less than the floor
+/// remains: `max(300 s, a tenth of timeout_seconds)`.
+struct Deadline {
+    at: Option<Instant>,
+    timeout: Duration,
+    floor: Duration,
+}
+impl Deadline {
+    fn new(q: &Request) -> Self {
+        Deadline {
+            at: None,
+            timeout: Duration::from_secs(q.timeout),
+            floor: Duration::from_secs((q.timeout / 10).max(300)),
+        }
+    }
+    /// The bound of the call's first launch, the whole `timeout_seconds`, which sets the deadline.
+    fn start(&mut self, s: &impl System) -> Duration {
+        self.at = Some(s.now() + self.timeout);
+        self.timeout
+    }
+    /// What remains of the deadline, in whole seconds.
+    fn remaining(&self, s: &impl System) -> Duration {
+        let left = self
+            .at
+            .map_or(self.timeout, |at| at.saturating_duration_since(s.now()));
+        Duration::from_secs(left.as_secs())
+    }
+    /// The bound of a launch after the first: what remains, `None` when less than the floor does.
+    fn launch(&self, s: &impl System) -> Option<Duration> {
+        Some(self.remaining(s)).filter(|left| *left >= self.floor)
+    }
+}
+/// The call ends out of its deadline: `timeout` with `unmet` `deadline`; its attempts stay.
+fn out_of_deadline(out: &str, last: &mut Value) -> bool {
+    last["state"] = json!("timeout");
+    last["unmet"] = json!("deadline");
+    last["expect_met"] = json!(false);
+    persist(out, last)
 }
 /// The fixed prompt passed to an `agy` automatic resume (`specs/ap/run.md` R70, R73).
 fn agy_not_found_prompt(original_prompt_path: &str) -> String {
@@ -4601,7 +4639,7 @@ fn agy_auto_resume(
     q: &Request,
     last: &Value,
     errs: &File,
-    spent: Duration,
+    left: Duration,
 ) -> Option<AgyAutoResume> {
     if q.runtime != Runtime::Agy || last["state"] != "failed" {
         return None;
@@ -4610,10 +4648,6 @@ fn agy_auto_resume(
         last["unmet"].as_str(),
         Some("stop" | "launch" | "write" | "token_ceiling")
     ) {
-        return None;
-    }
-    let left = Duration::from_secs(q.timeout).saturating_sub(spent);
-    if left.is_zero() {
         return None;
     }
     let reason = agy_resume_reason_err(errs)?;
@@ -4714,8 +4748,10 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
         // launch here, which for a request placed on the PC is the way back's (R62).
         let hooks = host_hooks(s, &q);
         let mut here = placed.is_none().then(|| make_here(s, &q, hooks.as_deref()));
-        // When the last launch began: it and its ask share one `timeout_seconds` (R20).
-        let mut began = s.now();
+        // The deadline of the call: its first launch plus `timeout_seconds`; every later launch
+        // gets what remains of it, and none is made under the floor (R20, R62).
+        let mut deadline = Deadline::new(&q);
+        let mut out_of_time = false;
         // The calls of `claude auth status` of this call, by account (`specs/ap/run-limits.md` R15).
         let mut renewed = Renewed::default();
         // The tokens of the call, which the records it resumes already hold (R86).
@@ -4734,27 +4770,28 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                 proxy: None,
                 hooks: None,
                 tally: &tally,
-                bound: Duration::from_secs(q.timeout),
+                bound: deadline.start(s),
                 pc: Some(p),
                 reason: None,
                 agy_resume: None,
                 reading: host_reading,
                 host_bound,
             };
-            began = s.now();
             let (record, _, saved) =
                 attempt(s, &q, &p.account, &files, &launch, &object, &mut renewed);
             clean &= saved;
             last = record;
-            let (lead, left) = asked(&q, &last, s.now().duration_since(began));
+            let lead = asked(&q, &last);
+            let left = deadline.launch(s);
             // An author's tree on the PC is placed anew by each launch, so it is never asked
             // there: its launch either gives its patch or is followed by the way back (R84).
             let author = pc::author(&q.role);
-            if let (true, Some(lead), Some(session)) = (
-                saved && !left.is_zero() && !author,
-                lead,
-                last["session"].as_str(),
-            ) {
+            if lead.is_some() && saved && !author && left.is_none() {
+                out_of_time = true;
+            }
+            if let (true, Some(lead), Some(session), Some(left)) =
+                (saved && !author, lead, last["session"].as_str(), left)
+            {
                 let earlier = last["attempts"].as_array().cloned().unwrap_or_default();
                 let launch = Launch {
                     earlier: &earlier,
@@ -4804,6 +4841,16 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
             let reason = if lost { Some("pc_lost") } else { reason };
             let ready = here.ready;
             for (i, account) in accounts.iter().enumerate() {
+                // The first launch of the call has the whole bound; each later one what remains of
+                // the deadline, and none is made under the floor.
+                let bound = if deadline.at.is_none() {
+                    deadline.start(s)
+                } else if let Some(left) = deadline.launch(s) {
+                    left
+                } else {
+                    out_of_time = true;
+                    break;
+                };
                 // Once a launch of an implementer or a fixer has worked, every later one gets the
                 // text; a launch of a resumed call after the first is a move and gets its own.
                 let lead = match &q.moved {
@@ -4825,14 +4872,13 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                     proxy: here.proxy.as_ref(),
                     hooks: hooks.as_deref(),
                     tally: &tally,
-                    bound: Duration::from_secs(q.timeout),
+                    bound,
                     pc: None,
                     reason,
                     agy_resume: None,
                     reading: host_reading,
                     host_bound,
                 };
-                began = s.now();
                 let (record, worked, saved) =
                     attempt(s, &q, account, &files, &launch, &object, &mut renewed);
                 clean &= saved;
@@ -4851,9 +4897,14 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
             // An `agy` launch that failed mid-turn with `AGY_ERROR` NOT_FOUND (404) or an expired
             // oauth2 token is resumed once in its own session and home within what remains of
             // `timeout_seconds` (`specs/ap/run.md` R70, R71, R72, R73).
+            let remaining = deadline.remaining(s);
             if clean
-                && let Some(target) =
-                    agy_auto_resume(s, &q, &last, &files.1, s.now().duration_since(began))
+                && !out_of_time
+                && let Some(target) = agy_auto_resume(s, &q, &last, &files.1, remaining)
+                && (target.left >= deadline.floor || {
+                    out_of_time = true;
+                    false
+                })
             {
                 let mut earlier = last["attempts"].as_array().cloned().unwrap_or_default();
                 if let Some(prev) = earlier.last_mut() {
@@ -4892,12 +4943,16 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
             // line missed `expect.second_line`, is asked once more, in its own session on its own
             // account, within what is left of the bound of the launch that answered; whatever the
             // ask ends in ends the call (R20).
-            let (lead, left) = asked(&q, &last, s.now().duration_since(began));
-            if let (true, Some(lead), Some(session), Some(account)) = (
-                clean && !ask_spent && !left.is_zero(),
+            let lead = asked(&q, &last).filter(|_| clean && !ask_spent && !out_of_time);
+            let left = deadline.launch(s);
+            if lead.is_some() && left.is_none() {
+                out_of_time = true;
+            }
+            if let (Some(lead), Some(session), Some(account), Some(left)) = (
                 lead,
                 last["session"].as_str(),
                 last["account"].as_str(),
+                left,
             ) {
                 let earlier = last["attempts"].as_array().cloned().unwrap_or_default();
                 let launch = Launch {
@@ -4922,6 +4977,10 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                 clean &= saved && persist(&q.out, &record);
                 last = record;
             }
+        }
+        // A call that ran out of its deadline before a launch ends `timeout`, `unmet` `deadline`.
+        if out_of_time && clean {
+            clean &= out_of_deadline(&q.out, &mut last);
         }
         // The proxy is closed after the last launch, before the scratch directory goes (R20); the
         // door too (R13).

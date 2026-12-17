@@ -59,7 +59,11 @@ fn fake_claude() -> String {
     let default = "  *)       init; said";
     let quiet = "  quiet)   # a verdict and no tool\n           init; said \"Verdict: accept\"; result false 'Verdict: accept\\nhead' 3 ;;\n  *)       init; said";
     assert!(FAKE.contains(init) && FAKE.contains(default));
-    FAKE.replacen(init, reads, 1).replacen(default, quiet, 1)
+    // `shiftcut`: a cut before any tool that moves the fake clock by the seconds of the file `shift-<account>`;
+    // `shifthang`: the same move, then a session that ends with no result after 20 s.
+    let shift = "  shiftcut) init; cat \"$here/shift-$(basename \"$CLAUDE_CONFIG_DIR\")\" > \"$here/../clock\"; rejected; result true 'You have hit your 5-hour limit · resets 6:30pm (UTC)' 1 ;;\n  shifthang) init; cat \"$here/shift-$(basename \"$CLAUDE_CONFIG_DIR\")\" > \"$here/../clock\"; sleep 20 ;;\n  *)       init; said";
+    let quiet = quiet.replacen("  *)       init; said", shift, 1);
+    FAKE.replacen(init, reads, 1).replacen(default, &quiet, 1)
 }
 const FAKE_CODEX: &str = r#"#!/usr/bin/env bash
 here=$(cd "$(dirname "$0")" && pwd)
@@ -1944,13 +1948,15 @@ fn asked_again_that_ends_cut_failed_or_timed_out_ends_the_call() {
     for (mode, state, exit, unmet) in [
         ("limit1", "cut", 75, None),
         ("noout", "failed", 3, Some("result_event")),
-        ("other", "timeout", 3, None),
+        // The ask moves the fake clock past the deadline (3000 s from the first launch).
+        ("shifthang", "timeout", 3, None),
     ] {
         let mut f = Fake::new();
         f.asked(first, mode);
+        std::fs::write(f.p("bin/shift-a1"), "3100").unwrap();
         let mut r = f.with_next("reviewer", "c.md", &["a2"]);
         r["expect"] = json!({"first_line": "Verdict: *"});
-        r["timeout_seconds"] = json!(3);
+        r["timeout_seconds"] = json!(3000);
         let s0 = Instant::now();
         let (v, status) = f.run(&r).unwrap();
         assert_eq!(
@@ -1974,7 +1980,7 @@ fn asked_again_that_ends_cut_failed_or_timed_out_ends_the_call() {
         );
         assert_eq!(
             f.runtime_max(),
-            [13, 13],
+            [3010, 3010],
             "{mode}: the scope's backstop is unchanged"
         );
         // The first answer stays in `out` and in the record; the turns and tokens include it.
@@ -11292,6 +11298,10 @@ result() { printf '{"type":"result","subtype":"%s","is_error":%s,"num_turns":1,"
 case $(cat "$here/mode" 2>/dev/null) in
   cut) init; printf '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"five_hour"},"session_id":"%s"}\n' "$sid"
        result 'You have hit your 5-hour limit · resets 6:30pm (UTC)' true error_during_execution ;;
+  # A cut after the fake clock moved by the seconds of the file `shift`.
+  slowcut) init; cat "$here/shift" > @T@/clock
+       printf '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"five_hour"},"session_id":"%s"}\n' "$sid"
+       result 'You have hit your 5-hour limit · resets 6:30pm (UTC)' true error_during_execution ;;
   # The fake clock moves 120 s, so the launch on the PC ends `timeout` at `ap run`'s next poll.
   hang) init; echo 120 > @T@/clock; sleep 600 ;;
   nores) exit 1 ;;
@@ -12163,7 +12173,12 @@ fn pc_r22_a_stage_stopped_during_the_renewal_leaves_no_renewal_home() {
     // The renewal call hangs and moves the clock past the bound: `ap run` stops the launch.
     std::fs::write(f.t.join("pcbin/renew-hang"), "").unwrap();
     let (v, status) = f.run(&f.pc_other("agy", "reviewer", "x.md")).unwrap();
-    assert_eq!(status, 0, "{v}");
+    // The clock has passed the deadline, so no launch follows the one on the PC (R62).
+    assert_eq!(
+        (status, v["state"].as_str(), v["unmet"].as_str()),
+        (3, Some("timeout"), Some("deadline")),
+        "{v}"
+    );
     assert_eq!(v["attempts"][0]["host"], "pc", "{v}");
     assert_ne!(v["attempts"][0]["state"], "ok", "{v}");
     assert_eq!(f.pc_seen("renew.count").trim(), "1");
@@ -13541,18 +13556,140 @@ fn pc_r62_a_launch_on_the_pc_that_ends_other_than_ok_is_followed_by_one_launch_h
     }
 }
 
+/// The call's one deadline: a launch on the PC that ends at the bound leaves nothing for the
+/// launch here, so the call ends `timeout` with `unmet` `deadline` and one attempt.
 // spec: specs/ap/run.md#R62
 #[test]
-fn pc_r62_a_timeout_on_the_pc_is_followed_by_one_launch_here() {
-    // The PC's timeout comes from the fake clock, which its stand-in moves by 120 s; the launch
-    // here has 120 real seconds and answers after 2.5 s, past the old bound of 2 s.
-    let (f, v) = way_back_here("timeout", None, "hang", "late", Some(json!(120)));
-    assert_eq!(v["attempts"][0]["state"], "timeout", "{v}");
-    assert_eq!(v["attempts"][1]["state"], "ok", "{v}");
+fn pc_r62_a_timeout_on_the_pc_leaves_no_launch_here() {
+    // The PC's timeout comes from the fake clock, which its stand-in moves by 120 s.
+    let mut f = Fake::new();
+    f.pc();
+    f.mode("a1", "answer");
+    std::fs::write(f.p("bin/answer"), "Verdict: accept\nhead").unwrap();
+    f.pc_mode("hang");
+    let mut r = f.look("x.md");
+    r["timeout_seconds"] = json!(120);
+    let (v, status) = f.run(&r).unwrap();
     assert_eq!(
-        std::fs::read_to_string(f.p("x.md")).unwrap(),
-        "Verdict: accept\nlate"
+        (status, v["state"].as_str(), v["unmet"].as_str()),
+        (3, Some("timeout"), Some("deadline")),
+        "{v}"
     );
+    let attempts = v["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 1, "{v}");
+    assert_eq!(
+        (attempts[0]["host"].clone(), attempts[0]["state"].clone()),
+        (json!("pc"), json!("timeout")),
+        "{v}"
+    );
+    assert!(attempts[0]["unmet"].is_null(), "{v}");
+    assert_eq!(f.launches.len(), 1, "only the launch on the PC");
+    assert_eq!(v, f.record("x.md"));
+}
+
+/// The launch here after a launch on the PC gets only what remains of the deadline: the PC's
+/// launch ends cut with the clock 1000 s on, so of 3000 s 2000 remain, and the clock's move to
+/// 3100 s ends the launch here at its bound.
+// spec: specs/ap/run.md#R62
+#[test]
+fn r62_the_way_back_gets_only_what_remains_of_the_deadline() {
+    let mut f = Fake::new();
+    f.pc();
+    f.pc_mode("slowcut");
+    std::fs::write(f.p("pcbin/shift"), "1000").unwrap();
+    f.mode("a1", "shifthang");
+    std::fs::write(f.p("bin/shift-a1"), "3100").unwrap();
+    let mut r = f.look("x.md");
+    r["timeout_seconds"] = json!(3000);
+    let s0 = Instant::now();
+    let (v, status) = f.run(&r).unwrap();
+    assert!(s0.elapsed().as_secs() < 15, "it ended at its bound");
+    assert_eq!((status, v["state"].as_str()), (3, Some("timeout")), "{v}");
+    assert!(v["unmet"].is_null(), "a launch that ran to its bound: {v}");
+    let attempts = v["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 2, "{v}");
+    assert_eq!(
+        (attempts[0]["host"].clone(), attempts[0]["state"].clone()),
+        (json!("pc"), json!("cut")),
+        "{v}"
+    );
+    assert_eq!(
+        (attempts[1]["host"].clone(), attempts[1]["state"].clone()),
+        (json!("local"), json!("timeout")),
+        "{v}"
+    );
+}
+
+/// A way back with less than the floor left is not launched: 3000 s of which 2800 are gone leave
+/// 200 s, under `max(300, 300)`.
+// spec: specs/ap/run.md#R62
+#[test]
+fn r62_the_way_back_under_the_floor_is_not_launched() {
+    let mut f = Fake::new();
+    f.pc();
+    f.pc_mode("slowcut");
+    std::fs::write(f.p("pcbin/shift"), "2800").unwrap();
+    f.mode("a1", "answer");
+    std::fs::write(f.p("bin/answer"), "Verdict: accept\nhead").unwrap();
+    let mut r = f.look("x.md");
+    r["timeout_seconds"] = json!(3000);
+    let (v, status) = f.run(&r).unwrap();
+    assert_eq!(
+        (status, v["state"].as_str(), v["unmet"].as_str()),
+        (3, Some("timeout"), Some("deadline")),
+        "{v}"
+    );
+    assert_eq!(v["attempts"].as_array().unwrap().len(), 1, "{v}");
+    assert_eq!(f.launches.len(), 1, "only the launch on the PC");
+}
+
+/// A move to a next account gets only what remains of the call's deadline: the first account is
+/// cut with the clock 1000 s on, and the clock's move to 3100 s ends the second launch at its bound
+/// (it had a whole `timeout_seconds` before).
+// spec: specs/ap/run.md#R20
+#[test]
+fn r20_a_move_to_a_next_account_gets_only_what_remains() {
+    let mut f = Fake::new();
+    f.mode("a1", "shiftcut");
+    f.mode("a2", "shifthang");
+    std::fs::write(f.p("bin/shift-a1"), "1000").unwrap();
+    std::fs::write(f.p("bin/shift-a2"), "3100").unwrap();
+    let mut r = f.with_next("reviewer", "m.md", &["a2"]);
+    r["timeout_seconds"] = json!(3000);
+    let s0 = Instant::now();
+    let (v, status) = f.run(&r).unwrap();
+    assert!(s0.elapsed().as_secs() < 15, "it ended at its bound");
+    assert_eq!((status, v["state"].as_str()), (3, Some("timeout")), "{v}");
+    assert!(v["unmet"].is_null(), "{v}");
+    let attempts = v["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 2, "{v}");
+    assert_eq!(attempts[0]["state"], "cut", "{v}");
+    assert_eq!(attempts[1]["state"], "timeout", "{v}");
+}
+
+/// A move with less than the floor left is not made: the call ends `timeout`, `unmet` `deadline`,
+/// with the one attempt it has.
+// spec: specs/ap/run.md#R20
+#[test]
+fn r20_a_move_under_the_floor_is_not_launched() {
+    let mut f = Fake::new();
+    f.mode("a1", "shiftcut");
+    f.mode("a2", "answer");
+    std::fs::write(f.p("bin/answer"), "Verdict: accept\nhead").unwrap();
+    std::fs::write(f.p("bin/shift-a1"), "2800").unwrap();
+    let mut r = f.with_next("reviewer", "m.md", &["a2"]);
+    r["timeout_seconds"] = json!(3000);
+    let (v, status) = f.run(&r).unwrap();
+    assert_eq!(
+        (status, v["state"].as_str(), v["unmet"].as_str()),
+        (3, Some("timeout"), Some("deadline")),
+        "{v}"
+    );
+    let attempts = v["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 1, "{v}");
+    assert_eq!(attempts[0]["state"], "cut", "{v}");
+    assert_eq!(f.accounts(), ["a1"], "the second account is not launched");
+    assert_eq!(v, f.record("m.md"));
 }
 
 // spec: specs/ap/run.md#R62
