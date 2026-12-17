@@ -482,7 +482,7 @@ class TreeCheckedScriptTest(unittest.TestCase):
         head, p2 = self.merge_with_equal_tree()
         other = dict(wf_run(p2, suite=suite_id(p2) + 1))
         missing = {k: v for k, v in wf_run(p2).items() if k != "check_suite_id"}
-        for run in (other, missing, wf_run(p2, suite=True)):
+        for run in (other, missing, wf_run(p2, suite=True), wf_run(p2, suite=suite_id(p2) + 0.0000000001), wf_run(p2, suite=float(suite_id(p2)))):
             with self.subTest(run=run):
                 r = self.run_script({
                     head: {"check_runs": []},
@@ -490,6 +490,20 @@ class TreeCheckedScriptTest(unittest.TestCase):
                     "suites": {str(suite_id(p2)): runs_of(run)},
                 })
                 self.assertEqual((r.returncode, r.stdout), (0, "not_checked parent_not_passed\n"))
+
+    def test_rust_in_progress_or_float_ids_never_pass(self):
+        head = commit_file(self.repo, "src.txt", "v1\n", "v1")
+        cases = [
+            [check_run(run_id=1) | {"completed_at": "2026-01-01T00:10:00Z"},
+             check_run(status="in_progress", conclusion=None, run_id=2) | {"started_at": "2026-01-02T00:00:00Z"}],
+            [check_run(app_id=15368.0)],
+            [check_run() | {"check_suite": {"id": float(suite_id(head))}}],
+        ]
+        for runs in cases:
+            with self.subTest(runs=runs):
+                r = self.run_script({head: {"check_runs": runs}})
+                self.assertEqual(r.returncode, 0)
+                self.assertIn(r.stdout, ("not_checked not_passed\n", "not_checked read_failed\n"))
 
     def test_push_run_that_itself_skipped_is_not_evidence(self):
         # A push success whose own run skipped the tree (no successful lint in its suite) never
@@ -503,6 +517,12 @@ class TreeCheckedScriptTest(unittest.TestCase):
             ({"total_count": 1, "check_runs": [lint_run(s, status="in_progress", conclusion=None)]}, "not_checked parent_not_passed\n"),
             ({"total_count": 1, "check_runs": [lint_run(s + 1)]}, "not_checked parent_not_passed\n"),
             ({"total_count": 1, "check_runs": [lint_run(s, app_id=1)]}, "not_checked parent_not_passed\n"),
+            ({"total_count": 1, "check_runs": [lint_run(s, app_id=15368.0)]}, "not_checked parent_not_passed\n"),
+            ({"total_count": 1, "check_runs": [lint_run(float(s))]}, "not_checked parent_not_passed\n"),
+            ({"total_count": 2, "check_runs": [
+                lint_run(s, run_id=1) | {"started_at": "2026-01-01T00:00:00Z", "completed_at": "2026-01-01T00:10:00Z"},
+                lint_run(s, status="in_progress", conclusion=None, run_id=2) | {"started_at": "2026-01-02T00:00:00Z"},
+            ]}, "not_checked parent_not_passed\n"),
             ({"total_count": 2, "check_runs": [
                 lint_run(s, run_id=1) | {"completed_at": "2026-01-01T00:00:00Z"},
                 lint_run(s, conclusion="failure", run_id=2) | {"completed_at": "2026-01-02T00:00:00Z"},

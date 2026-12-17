@@ -77,7 +77,7 @@ for idx, run in enumerate(runs):
     if not isinstance(app, dict):
         continue
     if "id" in app and app["id"] is not None:
-        if app["id"] != 15368:
+        if type(app["id"]) is not int or app["id"] != 15368:
             continue
     elif app.get("slug") != "github-actions":
         continue
@@ -95,13 +95,16 @@ for idx, run in enumerate(runs):
 
 if not matching:
     sys.exit(1)
+# A rust check not yet completed (a rerun in progress) is the newest one: nothing passed yet.
+if any(run.get("status") != "completed" for _, run in matching):
+    sys.exit(1)
 
 _, latest = max(matching, key=lambda item: item[0])
-if latest.get("status") != "completed" or latest.get("conclusion") != "success":
+if latest.get("conclusion") != "success":
     sys.exit(1)
 suite = latest.get("check_suite")
 sid = suite.get("id") if isinstance(suite, dict) else None
-if isinstance(sid, bool) or not isinstance(sid, int) or sid <= 0:
+if type(sid) is not int or sid <= 0:
     sys.exit(2)
 print(sid)
 ' <<< "$body") || rc=$?
@@ -130,7 +133,7 @@ run = runs[0]
 sid = run.get("check_suite_id")
 branch = run.get("head_branch")
 if (
-    not isinstance(sid, bool)
+    type(sid) is int
     and sid == suite
     and run.get("event") == "push"
     and isinstance(branch, str)
@@ -165,11 +168,11 @@ for idx, run in enumerate(runs):
     if not isinstance(run, dict) or run.get("name") != "lint":
         continue
     app = run.get("app")
-    if not isinstance(app, dict) or app.get("id") != 15368 or isinstance(app.get("id"), bool):
+    if not isinstance(app, dict) or type(app.get("id")) is not int or app["id"] != 15368:
         continue
     cs = run.get("check_suite")
     sid = cs.get("id") if isinstance(cs, dict) else None
-    if isinstance(sid, bool) or sid != suite:
+    if type(sid) is not int or sid != suite:
         continue
     try:
         rid = int(run.get("id") or 0)
@@ -178,8 +181,11 @@ for idx, run in enumerate(runs):
     matching.append(((str(run.get("completed_at") or ""), str(run.get("started_at") or ""), rid, idx), run))
 if not matching:
     sys.exit(1)
+# A lint not yet completed (a rerun in progress) is the newest one: nothing passed yet.
+if any(run.get("status") != "completed" for _, run in matching):
+    sys.exit(1)
 _, latest = max(matching, key=lambda item: item[0])
-if latest.get("status") == "completed" and latest.get("conclusion") == "success":
+if latest.get("conclusion") == "success":
     sys.exit(0)
 sys.exit(1)
 ' "$suite" <<< "$lint"
