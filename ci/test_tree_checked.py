@@ -572,6 +572,7 @@ class WorkflowTextTest(unittest.TestCase):
         perms = "\n".join(top_section(self.text, "permissions"))
         self.assertIn("contents: read", perms)
         self.assertIn("checks: read", perms)
+        self.assertIn("pull-requests: read", perms)
         self.assertIn("actions: read", perms)
         self.assertNotIn(": write", perms)
 
@@ -582,7 +583,10 @@ class WorkflowTextTest(unittest.TestCase):
         self.assertEqual(cron_match.group(1), "0 3 * * 1")
         self.assertEqual(self.text.count("ci/tree-checked.sh"), 1)
         scope = "\n".join(self.jobs["scope"])
-        self.assertIn("fetch-depth: ${{ github.event_name != 'pull_request' && 2 || 0 }}", scope)
+        self.assertEqual(
+            self.text.count("fetch-depth: ${{ github.event_name != 'pull_request' && github.event_name != 'workflow_dispatch' && 2 || 0 }}"), 7
+        )
+        self.assertNotIn("fetch-depth: ${{ github.event_name != 'pull_request' && 2 || 0 }}", self.text)
         self.assertIn('[[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ]]', scope)
         self.assertIn("GH_TOKEN: ${{ github.token }}", scope)
         for name in ("python", "lint", "test", "engine", "engine-tree", "engine-pg"):
@@ -591,13 +595,44 @@ class WorkflowTextTest(unittest.TestCase):
                 self.assertRegex(job_text, r"(?m)^    needs: .*scope")
                 self.assertRegex(job_text, r"(?m)^    if: .*needs.scope.outputs.skip == 'false'")
 
+    # spec: specs/ap/ci.md#R1
+    def test_r1_scope_asks_tree_checked_only_for_a_push_to_main_and_no_other_event_skips(self):
+        step = next(s for s in job_steps(self.jobs["scope"]) if "        id: tree-checked" in s)
+        script = "\n".join(line[10:] for line in step[step.index("        run: |") + 1:])
+        with tempfile.TemporaryDirectory(prefix="scope-tree-checked.") as td:
+            root = Path(td)
+            (root / "ci").mkdir()
+            # A stand-in that always answers `checked` and records its arguments.
+            (root / "ci" / "tree-checked.sh").write_text('echo "$*" >> calls.log\necho "checked HEAD"\n', encoding="utf-8")
+            cases = [
+                ("push", "refs/heads/main", [""], "true"),
+                ("push", "refs/heads/train/m1", None, "false"),  # a train candidate is never skipped
+                ("push", "refs/heads/other", None, "false"),
+                ("pull_request", "refs/pull/7/merge", None, "false"),
+                ("workflow_dispatch", "refs/heads/feature", None, "false"),
+                ("schedule", "refs/heads/main", None, "false"),
+            ]
+            for event, ref, called, skip in cases:
+                with self.subTest(event=event, ref=ref):
+                    (root / "calls.log").unlink(missing_ok=True)
+                    out = root / "out"
+                    out.unlink(missing_ok=True)
+                    env = dict(os.environ, GITHUB_EVENT_NAME=event, GITHUB_REF=ref, GITHUB_SHA="2" * 40, GITHUB_OUTPUT=str(out))
+                    r = subprocess.run(["bash", "-c", script], cwd=root, env=env, capture_output=True, text=True)
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    logged = (root / "calls.log").read_text().splitlines() if (root / "calls.log").exists() else None
+                    self.assertEqual(logged, called)
+                    self.assertEqual(out.read_text(), f"skip={skip}\n")
+
     # spec: specs/ap/ci.md#R5
     def test_r5_aggregate_requires_exact_scope_results(self):
         rust = self.jobs["rust"]
         rust_text = "\n".join(rust)
         self.assertIn("    name: rust", rust)
         self.assertIn("    needs: [scope, engine-tree, python, lint, test, engine, engine-pg]", rust)
-        self.assertIn("    if: always() && github.event.pull_request.draft == false", rust)
+        self.assertIn(
+            "    if: always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)", rust
+        )
         step = job_steps(rust)[0]
         script = "\n".join(line[10:] for line in step[step.index("        run: |") + 1:])
         jobs = ("SCOPE", "ENGINE_TREE", "PYTHON", "LINT", "TEST", "ENGINE", "ENGINE_PG")
@@ -608,7 +643,7 @@ class WorkflowTextTest(unittest.TestCase):
             ("false", "true", "true", ("success",) * 7),
         ]
         for skip, run_rust, engine_changed, results in scenarios:
-            env = dict(os.environ, SKIP=skip, RUN_RUST=run_rust, ENGINE_CHANGED=engine_changed)
+            env = dict(os.environ, SKIP=skip, RUN_RUST=run_rust, ENGINE_CHANGED=engine_changed, COMMIT="3" * 40)
             env.update({job + "_RESULT": result for job, result in zip(jobs, results)})
             def run(overrides):
                 return subprocess.run(["bash", "-c", script], env=dict(env, **overrides), capture_output=True, text=True)
@@ -618,6 +653,9 @@ class WorkflowTextTest(unittest.TestCase):
                     with self.subTest(skip=skip, run_rust=run_rust, engine_changed=engine_changed, job=job, result=wrong):
                         self.assertNotEqual(run({job + "_RESULT": wrong}).returncode, 0)
             self.assertNotEqual(run({"SKIP": ""}).returncode, 0)
+            # A run that did not skip needs the commit scope pinned; a run that skipped does not.
+            for commit in ("", "3" * 39, "G" * 40, "3" * 40 + "0"):
+                self.assertEqual(run({"COMMIT": commit}).returncode == 0, skip == "true", (skip, commit))
             if skip == "false":
                 self.assertNotEqual(run({"RUN_RUST": ""}).returncode, 0)
                 self.assertNotEqual(run({"ENGINE_CHANGED": ""}).returncode, 0)
