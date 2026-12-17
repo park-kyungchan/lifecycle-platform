@@ -91,6 +91,16 @@ const ENVELOPES: [&str; 8] = [
 fn envelope(text: &str) -> bool {
     ENVELOPES.iter().any(|p| text.starts_with(p))
 }
+/// A message of the general Lead (R27 (b)): `ORCH` followed by the end or a byte that is not an ASCII
+/// letter, digit or `_`. The hook skips it as an envelope; `words_from` still reads it (R7 (b)).
+fn lead_message(text: &str) -> bool {
+    text.strip_prefix("ORCH").is_some_and(|rest| {
+        !rest
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
+    })
+}
 /// The words of a session record at the second `at`: the strings of the user's lines of that second
 /// (`specs/ap/request.md` R7 (a) to (d)), byte-equal ones counted once; exactly one is the words.
 fn from_record(bytes: &[u8], at: &str) -> Result<String, Failure> {
@@ -752,7 +762,7 @@ fn agy_prompt_recorded(
     let Some(prompt) = r["lastUserInput"].as_str().filter(|p| !p.is_empty()) else {
         return Ok(None);
     };
-    if envelope(prompt) || slash_command(prompt) {
+    if envelope(prompt) || lead_message(prompt) || slash_command(prompt) {
         return Ok(None);
     }
     let session =
@@ -901,8 +911,8 @@ fn agy_stop_hook(s: &mut impl System, store: Option<&str>, r: &Value) -> String 
     );
     json!({"decision": "allow", "reason": reason}).to_string()
 }
-/// `UserPromptSubmit` (R27): the prompt recorded, verified or not, nothing for an envelope prompt,
-/// or why it is not recorded.
+/// `UserPromptSubmit` (R27): the prompt recorded, verified or not, nothing for an envelope prompt or a
+/// message of the general Lead (`ORCH`), or why it is not recorded.
 fn prompt_hook(s: &mut impl System, store: Option<&str>, r: &Value) -> Option<String> {
     let path = r["transcript_path"].as_str().filter(|p| admitted(s, p));
     match prompt_recorded(s, store, r, path) {
@@ -959,7 +969,7 @@ fn prompt_recorded(
         .ok_or_else(invalid)?;
     let not_found = || "words_not_found".to_owned();
     // The skip rules come before any file read or call to the store.
-    if envelope(prompt) {
+    if envelope(prompt) || lead_message(prompt) {
         return Ok(None);
     }
     if r.get("agent_id").is_some_and(|a| !a.is_null()) || slash_command(prompt) {
