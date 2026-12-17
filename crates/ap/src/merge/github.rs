@@ -570,6 +570,11 @@ fn poll_commit_check(
             Some(v) => v,
             None => {
                 if s.now() >= deadline {
+                    if after_id.is_some() {
+                        // R18: no answer about the rerun before the time of the check is over closes
+                        // check_failed (rerun_check_time), never an error that leaves the merge open.
+                        return Ok((CheckOutcome::TimedOut, Value::Null));
+                    }
                     return Err(gh_error("no_answer"));
                 }
                 s.pause(POLL);
