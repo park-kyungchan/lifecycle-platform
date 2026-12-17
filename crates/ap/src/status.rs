@@ -294,7 +294,13 @@ fn belongs(f: &Value, key: &str, named: impl Fn(&str) -> bool) -> bool {
         f["unit"]["native_key"].as_str().is_some_and(&named) || f["intent"]["native_key"] == key;
     subject || planned
 }
-/// Whether the finding `f` is open with a severity of `act` or `urgent` (R28, R46).
+/// Whether a new open finding `f` wakes the wait on the intent `key`, whose units `named` tells (R28): of
+/// severity `urgent`, or of severity `act` and about the intent (`belongs`) or about an object of type `host`.
+fn wakes_wait(f: &Value, key: &str, named: impl Fn(&str) -> bool) -> bool {
+    let host = subject_of(f).is_some_and(|(t, _)| t == "host");
+    f["severity"] == "urgent" || (f["severity"] == "act" && (host || belongs(f, key, named)))
+}
+/// Whether the finding `f` is open with a severity of `act` or `urgent` (R46).
 fn severe(f: &Value) -> bool {
     f["state"] == "open" && (f["severity"] == "act" || f["severity"] == "urgent")
 }
@@ -1508,7 +1514,10 @@ fn summarize(rows: &[&Value]) -> Value {
 struct Reading {
     at: u64,
     units: Vec<Found>,
+    /// The open findings of any intent whose severity is not `info`.
     findings: BTreeSet<String>,
+    /// Those of them a new key of which wakes the wait (R28): `urgent`, or `act` about the intent or the host.
+    wakes: BTreeSet<String>,
     merges: Vec<Found>,
     idle: BTreeSet<String>,
 }
@@ -1590,11 +1599,13 @@ fn reading(
     units.sort_by_key(|(k, _)| k.clone());
     let unit_keys: BTreeSet<&str> = units.iter().map(|(k, _)| k.as_str()).collect();
     let severe = |f: &Found| f.1["state"] == "open" && f.1["severity"] != "info";
-    let findings = open_findings(s, store)?
-        .into_iter()
-        .filter(severe)
-        .map(|f| f.0)
-        .collect();
+    let (mut findings, mut wakes) = (BTreeSet::new(), BTreeSet::new());
+    for (k, f) in open_findings(s, store)?.into_iter().filter(severe) {
+        if wakes_wait(&f, intent, |u| unit_keys.contains(u)) {
+            wakes.insert(k.clone());
+        }
+        findings.insert(k);
+    }
     let mut merges = all_merges(s, store)?;
     merges.retain(|(_, m)| {
         m["intent"]["native_key"] == intent
@@ -1609,6 +1620,7 @@ fn reading(
         at,
         units,
         findings,
+        wakes,
         merges,
         idle,
     })
@@ -1663,7 +1675,7 @@ fn reason(r: &Reading, b: &Reading, before: &BTreeSet<String>) -> Option<Value> 
             was(k, "stopped", "ended_at").as_ref() != Some(&f["ended_at"])
         })
         .map(|k| say("unit_stopped", Some(k), None)),
-        (r.findings.difference(&b.findings).next()).map(|f| say("finding", None, Some(f))),
+        (r.wakes.difference(&b.findings).next()).map(|f| say("finding", None, Some(f))),
         merge(&|(k, f)| {
             f["status"] == "closed"
                 && !f["installed_at"].is_null()

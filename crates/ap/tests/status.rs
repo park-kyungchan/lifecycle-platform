@@ -2891,6 +2891,117 @@ fn r28_an_open_finding_of_severity_act_or_urgent_that_is_new_ends_the_wait() {
     assert_eq!(w.pauses, 2);
 }
 
+// spec: specs/ap/status.md#R28
+#[test]
+fn r28_a_new_act_finding_wakes_only_when_about_the_intent_or_the_host() {
+    let seen = "2026-11-17T11:30:00Z";
+    // New act findings of another intent, of another intent's unit, of no subject and of a task: no reason.
+    let others = |w: &mut Wt| {
+        let f = &mut w.f;
+        finding(
+            f,
+            "f-other-intent",
+            "act",
+            "open",
+            seen,
+            json!({"subject": oid("intent", "elsewhere")}),
+        );
+        finding(
+            f,
+            "f-other-unit",
+            "act",
+            "open",
+            seen,
+            json!({"subject": oid("unit", "other")}),
+        );
+        finding(
+            f,
+            "f-planned-other",
+            "act",
+            "open",
+            seen,
+            json!({"intent": oid("intent", "elsewhere")}),
+        );
+        finding(f, "f-none", "act", "open", seen, json!({}));
+        finding(
+            f,
+            "f-task",
+            "act",
+            "open",
+            seen,
+            json!({"subject": oid("task", "t")}),
+        );
+    };
+    let mut w = Wt::new();
+    wu(&mut w.f, "u", "running", json!({"repository": null}));
+    w.then(others);
+    let v = w.answer(60);
+    assert_eq!(v, timeout_at(&w, 2));
+    // Each own kind wakes the wait, past the others: the intent, its unit, planned into either, the host.
+    let own = [
+        ("f-intent", json!({"subject": oid("intent", "walk")})),
+        ("f-unit", json!({"subject": oid("unit", "u")})),
+        ("f-planned-intent", json!({"intent": oid("intent", "walk")})),
+        ("f-planned-unit", json!({"unit": oid("unit", "u")})),
+        ("f-host", json!({"subject": oid("host", "h")})),
+    ];
+    for (key, more) in own {
+        let mut w = Wt::new();
+        wu(&mut w.f, "u", "running", json!({"repository": null}));
+        w.then(others);
+        w.then(move |w| finding(&mut w.f, key, "act", "open", seen, more));
+        let v = w.answer(600);
+        assert_eq!(
+            v,
+            json!({"reason": "finding", "unit": null, "finding": key, "at": w.at(2)}),
+            "{key}"
+        );
+    }
+    // A unit the intent gains later is its own: a finding about it wakes the wait.
+    let mut w = Wt::new();
+    wu(&mut w.f, "u", "running", json!({"repository": null}));
+    w.then(|w| {
+        wu(&mut w.f, "u-late", "draft", json!({"repository": null}));
+        finding(
+            &mut w.f,
+            "f-late",
+            "act",
+            "open",
+            seen,
+            json!({"subject": oid("unit", "u-late")}),
+        );
+    });
+    assert_eq!(w.answer(600)["finding"], "f-late");
+    // An urgent finding of another intent still wakes it.
+    let mut w = Wt::new();
+    wu(&mut w.f, "u", "running", json!({"repository": null}));
+    w.then(others);
+    w.then(|w| {
+        finding(
+            &mut w.f,
+            "f-urgent",
+            "urgent",
+            "open",
+            seen,
+            json!({"subject": oid("intent", "elsewhere")}),
+        );
+    });
+    assert_eq!(w.answer(600)["finding"], "f-urgent");
+    // A finding of the intent that was open at the first reading gives no reason again.
+    let mut w = Wt::new();
+    wu(&mut w.f, "u", "running", json!({"repository": null}));
+    finding(
+        &mut w.f,
+        "f-intent",
+        "act",
+        "open",
+        seen,
+        json!({"subject": oid("intent", "walk")}),
+    );
+    w.then(others);
+    assert_eq!(w.answer(60), timeout_at(&w, 2));
+}
+
 // spec: specs/ap/status.md#R29
 #[test]
 fn r29_an_intent_whose_units_all_ended_or_that_has_none_ends_the_wait_at_once() {
@@ -3370,7 +3481,7 @@ fn r32_of_two_reasons_at_one_reading_the_first_in_the_order_is_given_and_the_sma
             "act",
             "open",
             "2026-11-17T11:30:00Z",
-            json!({}),
+            json!({"subject": oid("intent", "walk")}),
         );
     });
     let v = w.answer(600);
@@ -3390,7 +3501,7 @@ fn r32_of_two_reasons_at_one_reading_the_first_in_the_order_is_given_and_the_sma
             "act",
             "open",
             "2026-11-17T11:30:00Z",
-            json!({}),
+            json!({"subject": oid("intent", "walk")}),
         );
     });
     let v = w.answer(600);
@@ -3422,7 +3533,7 @@ fn r32_of_two_reasons_at_one_reading_the_first_in_the_order_is_given_and_the_sma
             "act",
             "open",
             "2026-11-17T11:30:00Z",
-            json!({}),
+            json!({"subject": oid("intent", "walk")}),
         )
     });
     assert_eq!(w.answer(30)["reason"], "finding");
@@ -3468,7 +3579,7 @@ fn r32_merge_reasons_follow_finding_precede_all_ended_and_pick_smallest_key() {
             "act",
             "open",
             "2026-11-17T12:00:30Z",
-            json!({}),
+            json!({"subject": oid("intent", "walk")}),
         );
     });
     let v = w.answer(600);

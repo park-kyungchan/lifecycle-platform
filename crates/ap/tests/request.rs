@@ -2345,6 +2345,50 @@ fn r27_pre_flush_human_prompt_records_at_wall_and_non_human_inputs_skip() {
     let mut f = F::new();
     assert_eq!(hook(&mut f, None, &q), Some(unverified("rq3")));
 }
+// spec: specs/ap/request.md#R27
+#[test]
+fn r27_a_message_of_the_general_lead_prints_nothing_and_reads_and_calls_nothing() {
+    // `ORCH` then the end or a byte that is no ASCII letter, digit or `_`: skipped as an envelope.
+    for prompt in [
+        "ORCH",
+        "ORCH 14:43Z: start the unit",
+        "ORCH:\ngo",
+        "ORCH-1",
+        "ORCH\tx",
+    ] {
+        let mut f = holding(&[typed(T, prompt)]);
+        assert_eq!(hook(&mut f, None, &submitted(prompt)), None, "{prompt:?}");
+        assert_eq!((f.reads.get(), f.calls.len()), (0, 0), "{prompt:?}");
+    }
+    // A longer word, another case or a leading byte is a prompt as any other: recorded.
+    for prompt in [
+        "ORCHESTRA plays",
+        "ORCH_x",
+        "ORCH1 go",
+        "orch go",
+        "Orch go",
+        " ORCH go",
+    ] {
+        let mut f = holding(&[typed(T, prompt)]);
+        let line = hook(&mut f, None, &submitted(prompt)).unwrap();
+        assert!(
+            line.starts_with("ap request: recorded "),
+            "{prompt:?} {line}"
+        );
+        assert!(line.contains("(verified, unrouted)"), "{prompt:?} {line}");
+    }
+    // `words_from` still reads such a message: an agent records it with `ap request` when it is the user's.
+    assert_eq!(
+        from_record_words(&lines(&[typed(T, "ORCH go")]), AT),
+        "ORCH go"
+    );
+    // The Antigravity `PreInvocation` hook skips it too: `{}`, no call to the store.
+    let mut f = F::new();
+    let pre = json!({"hookEventName": "PreInvocation", "conversationId": "conv-9",
+        "lastUserInput": "ORCH 14:43Z: go", "cwd": "/work/ws-v4"});
+    assert_eq!(ap::request::hook(&mut f, None, &pre).unwrap(), "{}");
+    assert_eq!((f.reads.get(), f.calls.len()), (0, 0));
+}
 // spec: specs/ap/request.md#R7
 #[test]
 fn r7_envelopes_and_non_human_lines_do_not_count_and_a_human_queued_command_does() {

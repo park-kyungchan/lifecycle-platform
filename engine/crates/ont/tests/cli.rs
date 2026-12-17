@@ -1407,3 +1407,91 @@ fn store_parent_guard_checks_two_levels_but_allows_host_alias_above_them() {
         }
     }
 }
+
+/// A standard input that fails the test when it is read.
+struct Untouched;
+impl std::io::Read for Untouched {
+    fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+        panic!("standard input was read");
+    }
+}
+/// `ont` on a terminal: the answer, its exit code, and nothing read.
+fn on_terminal(args: &[&str]) -> (i32, String) {
+    let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    let out = ont::cli::run_from(&args, Untouched, true, 0, 0);
+    (out.code, out.stdout)
+}
+const TERMINAL_RULE: &str = "a JSON request on standard input, not a terminal";
+
+#[test]
+fn a_command_that_reads_a_request_refuses_a_terminal_at_once() {
+    // spec: specs/ont/cli.md#R16
+    let t = Temp::new();
+    assert_eq!(install_example(&t).0, 0);
+    let store = t.store();
+    // Every command whose usage reads a JSON request is refused before the read.
+    let (code, help) = run(&["help"], b"");
+    assert_eq!(code, 0);
+    let mut refused = vec![];
+    for c in help["commands"].as_array().unwrap() {
+        if c["stdin_json"] != true {
+            continue;
+        }
+        let command = c["command"].as_str().unwrap();
+        let mut argv = vec!["--store", store.as_str()];
+        argv.extend(command.split(' '));
+        if c["form"].as_str().unwrap().starts_with("fn NAME") {
+            argv.push("some_function");
+        }
+        let (code, out) = on_terminal(&argv);
+        let v: Value = serde_json::from_str(out.trim()).unwrap();
+        assert_eq!(code, 2, "{command}: {v}");
+        assert_eq!(
+            (v["code"].as_str(), v["field"].as_str(), v["rule"].as_str()),
+            (Some("invalid_request"), Some(""), Some(TERMINAL_RULE)),
+            "{command}: {v}"
+        );
+        assert!(!v["hint"].as_str().unwrap_or("").is_empty(), "{command}");
+        refused.push(command.to_owned());
+    }
+    assert!(refused.len() >= 13, "{refused:?}");
+    for command in ["get", "describe", "action apply", "fn", "render"] {
+        assert!(refused.iter().any(|r| r == command), "{command}");
+    }
+    // A refusal of an option comes first, as without a terminal.
+    let (code, out) = on_terminal(&["--store", &store, "get", "--bind", "x"]);
+    assert_eq!(code, 2);
+    assert!(!out.contains(TERMINAL_RULE), "{out}");
+    // A command that reads no request runs as before, and reads nothing.
+    let file = t.file("example.json", EXAMPLE);
+    let page = t.file("page.md", b"no blocks\n");
+    for argv in [
+        vec!["--store", &store, "schema", "check", &file],
+        vec!["--store", &store, "schema", "plan", &file],
+        vec!["schema", "gen", &file],
+        vec!["--store", &store, "backup"],
+        vec!["--store", &store, "render", "--check", &page],
+        vec!["--help"],
+        vec!["get", "--help"],
+        vec!["--version"],
+    ] {
+        let (_, out) = on_terminal(&argv);
+        assert!(!out.contains(TERMINAL_RULE), "{argv:?}: {out}");
+    }
+    let (code, out) = on_terminal(&["--store", &store, "schema", "check", &file]);
+    assert_eq!(code, 0, "{out}");
+    // `ont mcp` serves its protocol on its input, terminal or not.
+    let args: Vec<String> = ["--store", &store, "mcp"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let out = ont::cli::run_from(&args, &b""[..], true, 0, 0);
+    assert!(!out.stdout.contains(TERMINAL_RULE), "{}", out.stdout);
+    // Standard input that is no terminal is read as before.
+    let args: Vec<String> = ["--store", &store, "describe"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let out = ont::cli::run_from(&args, &b"{}"[..], false, 0, 0);
+    assert_eq!(out.code, 0, "{}", out.stdout);
+}

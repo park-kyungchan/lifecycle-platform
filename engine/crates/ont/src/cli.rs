@@ -65,6 +65,9 @@ struct Cli {
     /// `--accepted-by KEY`: the request that accepted the plan of a
     /// `schema install` on the second store core.
     accepted_by: Option<String>,
+    /// Standard input is a terminal: a command that reads a JSON request
+    /// from it is refused before the read (`specs/ont/cli.md` R16).
+    stdin_terminal: bool,
 }
 
 impl Cli {
@@ -127,6 +130,7 @@ fn parse_args(args: &[String]) -> Result<Cli, Refusal> {
         render_args: Default::default(),
         markdown: false,
         accepted_by: None,
+        stdin_terminal: false,
     };
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -251,6 +255,22 @@ pub(crate) fn now_seconds() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// Whether `command` reads a JSON request from standard input: the commands
+/// whose usage has `stdin_json` true, `render` only in its form without
+/// options or arguments (`specs/ont/cli.md` R16). `mcp` and `serve` are
+/// answered before `dispatch`.
+fn reads_request(cli: &Cli, command: crate::usage::Command) -> bool {
+    use crate::usage::Command::*;
+    match command {
+        Describe | Get | Search | Around | Aggregate | Log | ActionList | ActionValidate
+        | ActionApply | ActionBatch | Scenario | Fn => true,
+        Render => cli.render_options.is_empty() && cli.render_args.is_empty(),
+        SchemaCheck | SchemaInstall | SchemaPlan | SchemaGen | Backup | Index | Mcp | Serve => {
+            false
+        }
+    }
 }
 
 /// Read at most `MAX_REQUEST + 1` bytes; a longer request is refused.
@@ -452,6 +472,14 @@ fn dispatch_command(
 ) -> Result<Answer, Failure> {
     check_options(cli, command)?;
     check_legacy_default(cli)?;
+    if cli.stdin_terminal && reads_request(cli, command) {
+        return Err(Refusal::input(
+            "invalid_request",
+            "",
+            "a JSON request on standard input, not a terminal",
+        )
+        .into());
+    }
     let dir = cli.sql_dir();
     let is_file_install = command == crate::usage::Command::SchemaInstall && cli.command.len() == 3;
     let is_commit_install =
@@ -672,12 +700,27 @@ pub(crate) fn render(result: Result<Answer, Failure>, now: u64) -> Outcome {
 }
 
 /// Run one command. Exit 0 ok, 2 refused (input, admission, busy store),
-/// 1 internal (a damaged or foreign store, an I/O failure).
+/// 1 internal (a damaged or foreign store, an I/O failure). Standard input
+/// is taken as no terminal; the binary calls [`run_from`].
 pub fn run(args: &[String], stdin: impl Read, real_uid: u32, effective_uid: u32) -> Outcome {
-    let cli = match parse_args(args) {
+    run_from(args, stdin, false, real_uid, effective_uid)
+}
+
+/// [`run`] with whether standard input is a terminal: a command that reads
+/// a JSON request from it is then refused `invalid_request` at once instead
+/// of waiting on the terminal (`specs/ont/cli.md` R16).
+pub fn run_from(
+    args: &[String],
+    stdin: impl Read,
+    stdin_terminal: bool,
+    real_uid: u32,
+    effective_uid: u32,
+) -> Outcome {
+    let mut cli = match parse_args(args) {
         Ok(c) => c,
         Err(r) => return render(Err(r.into()), 0),
     };
+    cli.stdin_terminal = stdin_terminal;
     if cli.help || cli.command.first().is_some_and(|c| c == "help") {
         let words = if cli.command.first().is_some_and(|c| c == "help") {
             &cli.command[1..]

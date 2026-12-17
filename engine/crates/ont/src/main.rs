@@ -1,6 +1,7 @@
 //! Thin binary over the `ont` library. Standard input is read by `run`, and
-//! only for the commands that take a request.
-use std::io::Write;
+//! only for the commands that take a request; when it is a terminal such a
+//! command is refused at once instead of waiting on it.
+use std::io::{IsTerminal, Write};
 
 fn uids() -> (u32, u32) {
     // /proc/self/status: "Uid: real, effective, saved, fs".
@@ -24,7 +25,9 @@ fn uids() -> (u32, u32) {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (real, effective) = uids();
-    let outcome = ont::run(&args, std::io::stdin().lock(), real, effective);
+    let stdin = std::io::stdin();
+    let terminal = stdin.is_terminal();
+    let outcome = ont::cli::run_from(&args, stdin.lock(), terminal, real, effective);
     if !outcome.stdout.is_empty() {
         let _ = write!(std::io::stdout().lock(), "{}", outcome.stdout);
     }
