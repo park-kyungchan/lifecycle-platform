@@ -17,7 +17,7 @@ commits(last:1){nodes{commit{oid statusCheckRollup{contexts(first:100,after:$aft
 ... on CheckRun{name status conclusion startedAt isRequired(pullRequestNumber:$n) checkSuite{workflowRun{url}}}
 ... on StatusContext{context state targetUrl isRequired(pullRequestNumber:$n)}}}}}}}}}}";
 
-const REVIEW_THREADS_QUERY: &str = "query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){pullRequest(number:$n){reviewThreads(first:100){totalCount nodes{isResolved}}}}}";
+const REVIEW_THREADS_QUERY: &str = "query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){pullRequest(number:$n){reviewThreads(first:100){pageInfo{hasNextPage} nodes{isResolved}}}}}";
 
 /// Pull-request fields read via `gh pr view`.
 #[derive(Clone, Debug)]
@@ -101,8 +101,8 @@ pub(super) fn read_pr(
 }
 
 /// Counts the unresolved review threads of the pull request by one GraphQL read (R2): the
-/// unresolved among the first 100 read, plus every thread past them (unread, so not known to be
-/// resolved).
+/// unresolved among the first 100 read, plus one when a further page exists (its threads are not
+/// read, so not known to be resolved).
 pub(super) fn count_unresolved_threads(
     s: &mut impl System,
     repository: &str,
@@ -133,13 +133,11 @@ pub(super) fn count_unresolved_threads(
         .pointer("/data/repository/pullRequest/reviewThreads/nodes")
         .and_then(Value::as_array)
         .ok_or_else(|| gh_error("missing_review_threads"))?;
-    let total = v
-        .pointer("/data/repository/pullRequest/reviewThreads/totalCount")
-        .and_then(Value::as_u64)
+    let more = v
+        .pointer("/data/repository/pullRequest/reviewThreads/pageInfo/hasNextPage")
+        .and_then(Value::as_bool)
         .ok_or_else(|| gh_error("missing_review_threads"))?;
-    let unread = usize::try_from(total)
-        .unwrap_or(usize::MAX)
-        .saturating_sub(nodes.len());
+    let unread = usize::from(more);
     Ok(nodes.iter().filter(|t| t["isResolved"] != true).count() + unread)
 }
 

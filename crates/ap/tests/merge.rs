@@ -1148,7 +1148,7 @@ impl System for Bed<'_> {
                             .collect();
                         let bytes = serde_json::to_vec(&json!({"data": {"repository": {
                             "pullRequest": {"reviewThreads": {
-                                "totalCount": nodes.len() + pr.review_threads_unread,
+                                "pageInfo": {"hasNextPage": pr.review_threads_unread > 0},
                                 "nodes": nodes}}}}}))
                         .unwrap();
                         return Ok(Reply {
