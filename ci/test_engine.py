@@ -208,5 +208,25 @@ class CiEngineJob(unittest.TestCase):
             self.assertIn(f"          {variable}_RESULT: ${{{{ needs.{job}.result }}}}", self.jobs["rust"])
 
 
+# spec: specs/ap/ci.md#R9
+class CiEnginePgJob(unittest.TestCase):
+    """The job engine-pg tests the PostgreSQL store against a real PostgreSQL when engine/ changed, and cannot pass by skipping."""
+
+    def setUp(self):
+        self.jobs = workflow_jobs(WORKFLOW.read_text())
+
+    def test_engine_pg_runs_when_engine_runs_against_a_service_and_never_passes_by_skipping(self):
+        pg = "\n".join(self.jobs["engine-pg"])
+        engine = "\n".join(self.jobs["engine"])
+        cond = "if: needs.scope.outputs.skip == 'false' && needs.scope.outputs.engine_changed == 'true'"
+        self.assertIn(cond, pg)
+        self.assertIn(cond, engine)
+        self.assertIn("image: pgvector/pgvector:pg17", pg)
+        self.assertIn("cargo test --locked -p ont-pg --test real_pg", pg)
+        self.assertIn("grep -q 'skipped: no ONT_PG_TEST_'", pg)
+        for name in ("ONT_PG_TEST_HOST", "ONT_PG_TEST_PORT", "ONT_PG_TEST_USER", "ONT_PG_TEST_PASSWORD", "ONT_PG_TEST_DB"):
+            self.assertIn(name + ":", pg)
+
+
 if __name__ == "__main__":
     unittest.main()
