@@ -24,7 +24,7 @@ while i < len(rest):
     elif rest[i] == "--scratch-root": sroot = os.path.abspath(rest[i + 1]); i += 2
     elif rest[i] == "--floor": floor = float(rest[i + 1]); i += 2
     else: n, p = rest[i].split("=", 1); jobs.append((n, os.path.abspath(p))); i += 1
-os.makedirs(f"{out}/prompts", exist_ok=True); procs = {}; scratches = {}
+os.makedirs(f"{out}/prompts", exist_ok=True); os.makedirs(sroot, exist_ok=True); procs = {}; scratches = {}
 for n, p in jobs:
     scratch = scratches[n] = f"{sroot}/sweep-{n}-{int(time.time())}"
     req = {"role": "reviewer", "runtime": runtime, "model": model, "effort": "high", "account": account, "cwd": cwd, "prompt": p,

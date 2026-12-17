@@ -10,7 +10,7 @@ Whole-host design (engine, door, cutover, breaking schema, guarded paths, the or
 
 1. Pools: `ap status --quota | scripts/pool-room.py` ranks by remaining percent times the capacity of the policy file. Never rank by percent.
 2. Measures: `ap status --sql-brief`; `ont fn` `sql_cost_by_role`, `sql_waste`, `sql_merge_flow`, `sql_ci_flow`, `sql_relevels` (`since` and `until`), `sql_units_owing_use`, `sql_open_questions`.
-3. Evidence: `scripts/journal-extract.sh <evidence-dir>` (journals of every service, transient units, the check and merge ledgers).
+3. Evidence: `scripts/journal-extract.sh <evidence-dir>` (journals of every ap-* and ont-* unit with descriptions cut, the check, merge and storage ledgers, the last delivery).
 4. Sweeps: one question a sweep, run as read-only stages by `scripts/sweep.py` on the pool with the most room; counting goes to the low tier, judgment over code to the high tier. A prompt names the evidence paths, what is known, a scratch directory for its scripts, and the answer's form: first line, a line limit, cause at `path:line`, cost, smallest fix, "not verified". The script guards the pool's short window and flags a run that did no work: change that prompt, never rerun it unchanged.
 5. Read the answers, then open every range a decision rests on. Cut every output line; print no unit description and no whole JSON answer.
 
