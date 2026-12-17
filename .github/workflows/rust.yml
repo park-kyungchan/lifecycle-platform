@@ -5,7 +5,7 @@ on:
   push:
     branches: [main, 'train/**']
   schedule:
-    - cron: '0 3 */5 * *'
+    - cron: '0 3 * * 1'
 permissions:
   contents: read
   checks: read
@@ -13,11 +13,16 @@ concurrency:
   group: ${{ github.event_name == 'pull_request' && format('rust-pr-{0}', github.ref) || format('rust-push-{0}', github.sha) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
-  python:
-    name: python
+  scope:
+    name: scope
     if: github.event.pull_request.draft == false
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    outputs:
+      skip: ${{ steps.tree-checked.outputs.skip }}
+      run_rust: ${{ steps.scope.outputs.run_rust }}
+      engine_changed: ${{ steps.scope.outputs.engine_changed }}
+      tree: ${{ steps.rule.outputs.tree }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -25,78 +30,66 @@ jobs:
           persist-credentials: false
       - name: Skip when the tree already passed rust
         id: tree-checked
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          result=$(bash ci/tree-checked.sh)
+          result=not_checked
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ]]; then
+            result=$(bash ci/tree-checked.sh)
+          fi
           echo "$result"
           case "$result" in
             "checked "*) echo "skip=true" >> "$GITHUB_OUTPUT" ;;
             *) echo "skip=false" >> "$GITHUB_OUTPUT" ;;
           esac
-      - name: Python checks and unit tests
-        if: steps.tree-checked.outputs.skip != 'true'
-        run: ./check python
-  lint:
-    name: lint
-    if: github.event.pull_request.draft == false
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    env:
-      CARGO_INCREMENTAL: '0'
-      CARGO_BUILD_JOBS: '2'
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          fetch-depth: ${{ github.event_name != 'pull_request' && 2 || 0 }}
-          persist-credentials: false
-      - name: Skip when the tree already passed rust
-        id: tree-checked
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          result=$(bash ci/tree-checked.sh)
-          echo "$result"
-          case "$result" in
-            "checked "*) echo "skip=true" >> "$GITHUB_OUTPUT" ;;
-            *) echo "skip=false" >> "$GITHUB_OUTPUT" ;;
-          esac
-      - name: Apply docs-only paths-ignore semantics inside the always-run job
+      - name: Classify changed paths
         id: scope
         if: steps.tree-checked.outputs.skip != 'true'
         shell: bash
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          HEAD_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           if [[ "${GITHUB_REF:-}" == refs/heads/train/* ]]; then
             BASE_SHA=$(git rev-parse --verify HEAD^1 2>/dev/null || true)
           fi
           run_rust=true
-          if [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
-            if git diff --quiet "$BASE_SHA" "$HEAD_SHA" -- . ':!docs/**' ':!README.md'; then
-              run_rust=false
+          engine_changed=true
+          if [ "${GITHUB_EVENT_NAME:-}" != schedule ] \
+            && [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] && ! [[ "$BASE_SHA" =~ ^0+$ ]] \
+            && git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null \
+            && git cat-file -e "$HEAD_SHA^{commit}" 2>/dev/null; then
+            tmp=$(mktemp)
+            trap 'rm -f -- "$tmp"' EXIT
+            if git -c core.quotePath=false diff --no-renames --name-only -z "$BASE_SHA" "$HEAD_SHA" > "$tmp" 2>/dev/null; then
+              if classification=$(python3 -I -B -c '
+          import json, sys
+          cfg = json.load(open("ci/job-inputs.json", encoding="utf-8"))
+          no_test = cfg["no_test"]
+          exclude = cfg.get("no_test_exclude", [])
+          def matches(path, pat):
+              if pat.endswith("/**"):
+                  return path.startswith(pat[:-2])
+              return path == pat
+          paths = [p.decode("utf-8", "surrogateescape") for p in open(sys.argv[1], "rb").read().split(b"\0") if p]
+          in_no_test = lambda p: any(matches(p, pat) for pat in no_test) and not any(matches(p, pat) for pat in exclude)
+          print("run_rust=" + str(not all(in_no_test(p) for p in paths)).lower())
+          print("engine_changed=" + str(any(p == "engine" or p.startswith("engine/") for p in paths)).lower())
+          ' "$tmp"); then
+                run_rust=$(sed -n 's/^run_rust=//p' <<<"$classification")
+                engine_changed=$(sed -n 's/^engine_changed=//p' <<<"$classification")
+                if [ "$run_rust" = false ]; then
+                  echo "skipped test: every changed path is in the no-test set"
+                fi
+              fi
             fi
+            rm -f -- "$tmp"
           fi
           echo "run_rust=$run_rust" >> "$GITHUB_OUTPUT"
-      - name: Check without a Rust build (documents only)
-        if: steps.tree-checked.outputs.skip != 'true' && steps.scope.outputs.run_rust != 'true'
-        run: ./check content
-      - name: Install repository-pinned Rust
-        if: steps.tree-checked.outputs.skip != 'true' && steps.scope.outputs.run_rust == 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          toolchain="$(sed -n 's/^channel = "\([^"]*\)"/\1/p' rust-toolchain.toml)"
-          test -n "$toolchain"
-          rustup toolchain install "$toolchain" --profile minimal --component clippy --component rustfmt
+          echo "engine_changed=$engine_changed" >> "$GITHUB_OUTPUT"
       - name: The engine of this tree
         id: rule
         if: steps.tree-checked.outputs.skip != 'true' && steps.scope.outputs.run_rust == 'true'
@@ -112,31 +105,117 @@ jobs:
             exit 1
           fi
           echo "tree=$id" >> "$GITHUB_OUTPUT"
+  engine-tree:
+    name: engine-tree
+    needs: scope
+    if: needs.scope.outputs.skip == 'false' && needs.scope.outputs.run_rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: '2'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: ${{ github.event_name != 'pull_request' && 2 || 0 }}
+          persist-credentials: false
       - name: Restore the engine of the tree of engine/
         id: tree-cache
-        if: steps.tree-checked.outputs.skip != 'true' && steps.scope.outputs.run_rust == 'true'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # same pinned actions/cache commit
         with:
           path: ~/engine-tree/bin
-          key: engine-tree-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rule.outputs.tree }}
+          key: engine-tree-v1-${{ runner.os }}-${{ runner.arch }}-${{ needs.scope.outputs.tree }}
+      - name: Install repository-pinned Rust
+        if: steps.tree-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          toolchain="$(sed -n 's/^channel = "\([^"]*\)"/\1/p' rust-toolchain.toml)"
+          test -n "$toolchain"
+          rustup toolchain install "$toolchain" --profile minimal --component clippy --component rustfmt
       - name: Build the engine of the tree of engine/
-        if: steps.tree-checked.outputs.skip != 'true' && steps.scope.outputs.run_rust == 'true' && steps.tree-cache.outputs.cache-hit != 'true'
+        if: steps.tree-cache.outputs.cache-hit != 'true'
         shell: bash
         env:
-          TREE_ID: ${{ steps.rule.outputs.tree }}
+          TREE_ID: ${{ needs.scope.outputs.tree }}
         run: |
           set -euo pipefail
           # engine/rust-toolchain.toml names the root's channel, installed above.
-          # Built once per tree id: a pull request that does not touch engine/ restores it from the cache.
+          # Only this job builds and saves the binary on a cache miss.
           (cd engine && CARGO_TARGET_DIR="$RUNNER_TEMP/engine-tree-target" ONT_TREE_ID="$TREE_ID" cargo build --locked --release -p ont)
           mkdir -p "$HOME/engine-tree/bin"
           chmod 755 "$HOME/engine-tree" "$HOME/engine-tree/bin"
           install -m 755 "$RUNNER_TEMP/engine-tree-target/release/ont" "$HOME/engine-tree/bin/ont"
       - name: Put the engine of the tree on PATH
-        if: steps.tree-checked.outputs.skip != 'true' && steps.scope.outputs.run_rust == 'true'
         shell: bash
         env:
-          TREE_ID: ${{ steps.rule.outputs.tree }}
+          TREE_ID: ${{ needs.scope.outputs.tree }}
+        run: |
+          set -euo pipefail
+          version=$("$HOME/engine-tree/bin/ont" --version 2>/dev/null || true)
+          read -r w1 w2 w3 extra <<<"$version" || true
+          if [ "${w1:-}" != ont ] || [ -z "${w2:-}" ] || [ "${w3:-}" != "$TREE_ID" ] || [ -n "${extra:-}" ]; then
+            echo "engine_version_differs@.github/workflows/rust.yml" >&2
+            exit 1
+          fi
+          echo "$version"
+          echo "$HOME/engine-tree/bin" >> "$GITHUB_PATH"
+      - name: Save the engine of the tree of engine/
+        if: steps.tree-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # same pinned actions/cache commit
+        with:
+          path: ~/engine-tree/bin
+          key: engine-tree-v1-${{ runner.os }}-${{ runner.arch }}-${{ needs.scope.outputs.tree }}
+  python:
+    name: python
+    needs: scope
+    if: needs.scope.outputs.skip == 'false' && needs.scope.outputs.run_rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: ${{ github.event_name != 'pull_request' && 2 || 0 }}
+          persist-credentials: false
+      - name: Python checks and unit tests
+        run: ./check python
+  lint:
+    name: lint
+    needs: [scope, engine-tree]
+    if: always() && needs.scope.result == 'success' && needs.scope.outputs.skip == 'false' && (needs.scope.outputs.run_rust == 'false' || needs.engine-tree.result == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: '2'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: ${{ github.event_name != 'pull_request' && 2 || 0 }}
+          persist-credentials: false
+      - name: Check without a Rust build
+        if: needs.scope.outputs.run_rust == 'false'
+        run: ./check content
+      - name: Install repository-pinned Rust
+        if: needs.scope.outputs.run_rust == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          toolchain="$(sed -n 's/^channel = "\([^"]*\)"/\1/p' rust-toolchain.toml)"
+          test -n "$toolchain"
+          rustup toolchain install "$toolchain" --profile minimal --component clippy --component rustfmt
+      - name: Restore the engine of the tree of engine/
+        if: needs.scope.outputs.run_rust == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # same pinned actions/cache commit
+        with:
+          fail-on-cache-miss: true
+          path: ~/engine-tree/bin
+          key: engine-tree-v1-${{ runner.os }}-${{ runner.arch }}-${{ needs.scope.outputs.tree }}
+      - name: Put the engine of the tree on PATH
+        if: needs.scope.outputs.run_rust == 'true'
+        shell: bash
+        env:
+          TREE_ID: ${{ needs.scope.outputs.tree }}
         run: |
           set -euo pipefail
           version=$("$HOME/engine-tree/bin/ont" --version 2>/dev/null || true)
@@ -148,16 +227,17 @@ jobs:
           echo "$version"
           echo "$HOME/engine-tree/bin" >> "$GITHUB_PATH"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        if: steps.tree-checked.outputs.skip != 'true' && steps.scope.outputs.run_rust == 'true'
+        if: needs.scope.outputs.run_rust == 'true'
         with:
           shared-key: lint
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Lint
-        if: steps.tree-checked.outputs.skip != 'true' && steps.scope.outputs.run_rust == 'true'
+        if: needs.scope.outputs.run_rust == 'true'
         run: ./check lint
   test:
     name: test
-    if: github.event.pull_request.draft == false
+    needs: [scope, engine-tree]
+    if: needs.scope.outputs.skip == 'false' && needs.scope.outputs.run_rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
@@ -173,108 +253,23 @@ jobs:
         with:
           fetch-depth: ${{ github.event_name != 'pull_request' && 2 || 0 }}
           persist-credentials: false
-      - name: Skip when the tree already passed rust
-        id: tree-checked
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          result=$(bash ci/tree-checked.sh)
-          echo "$result"
-          case "$result" in
-            "checked "*) echo "skip=true" >> "$GITHUB_OUTPUT" ;;
-            *) echo "skip=false" >> "$GITHUB_OUTPUT" ;;
-          esac
-      - name: Skip test when every changed path is in the no-test set
-        id: scope
-        if: steps.tree-checked.outputs.skip != 'true'
-        shell: bash
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: |
-          set -euo pipefail
-          if [[ "${GITHUB_REF:-}" == refs/heads/train/* ]]; then
-            BASE_SHA=$(git rev-parse --verify HEAD^1 2>/dev/null || true)
-          fi
-          run_rust=true
-          if [ "${GITHUB_EVENT_NAME:-}" != schedule ] \
-            && [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] && ! [[ "$BASE_SHA" =~ ^0+$ ]] \
-            && git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null \
-            && git cat-file -e "$HEAD_SHA^{commit}" 2>/dev/null; then
-            tmp=$(mktemp)
-            trap 'rm -f -- "$tmp"' EXIT
-            if git -c core.quotePath=false diff --no-renames --name-only -z "$BASE_SHA" "$HEAD_SHA" > "$tmp" 2>/dev/null; then
-              if python3 -I -B -c '
-          import json, sys
-          cfg = json.load(open("ci/job-inputs.json", encoding="utf-8"))
-          no_test = cfg["no_test"]
-          exclude = cfg.get("no_test_exclude", [])
-          def matches(path, pat):
-              if pat.endswith("/**"):
-                  return path.startswith(pat[:-2])
-              return path == pat
-          paths = [p.decode("utf-8", "surrogateescape") for p in open(sys.argv[1], "rb").read().split(b"\0") if p]
-          in_no_test = lambda p: any(matches(p, pat) for pat in no_test) and not any(matches(p, pat) for pat in exclude)
-          sys.exit(0 if all(in_no_test(p) for p in paths) else 1)
-          ' "$tmp"; then
-                run_rust=false
-                echo "skipped test: every changed path is in the no-test set"
-              fi
-            fi
-            rm -f -- "$tmp"
-          fi
-          echo "run_rust=$run_rust" >> "$GITHUB_OUTPUT"
       - name: Install repository-pinned Rust
-        if: steps.tree-checked.outputs.skip != 'true' && steps.scope.outputs.run_rust == 'true'
         shell: bash
         run: |
           set -euo pipefail
           toolchain="$(sed -n 's/^channel = "\([^"]*\)"/\1/p' rust-toolchain.toml)"
           test -n "$toolchain"
           rustup toolchain install "$toolchain" --profile minimal --component clippy --component rustfmt
-      - name: The engine of this tree
-        id: rule
-        if: steps.tree-checked.outputs.skip != 'true' && steps.scope.outputs.run_rust == 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          # The engine is named by the Git tree id of engine/ at HEAD (specs/ap/check.md R26), read as data.
-          entry=$(git -c core.hooksPath=/dev/null -c core.fsmonitor=false ls-tree HEAD -- engine)
-          id=${entry#040000 tree }
-          id=${id%$'\t'engine}
-          if ! [[ "$entry" == "040000 tree "*$'\t'engine && "$id" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "engine_missing@.github/workflows/rust.yml: no engine/" >&2
-            exit 1
-          fi
-          echo "tree=$id" >> "$GITHUB_OUTPUT"
       - name: Restore the engine of the tree of engine/
-        id: tree-cache
-        if: steps.tree-checked.outputs.skip != 'true' && steps.scope.outputs.run_rust == 'true'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # same pinned actions/cache commit
         with:
+          fail-on-cache-miss: true
           path: ~/engine-tree/bin
-          key: engine-tree-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rule.outputs.tree }}
-      - name: Build the engine of the tree of engine/
-        if: steps.tree-checked.outputs.skip != 'true' && steps.scope.outputs.run_rust == 'true' && steps.tree-cache.outputs.cache-hit != 'true'
-        shell: bash
-        env:
-          TREE_ID: ${{ steps.rule.outputs.tree }}
-        run: |
-          set -euo pipefail
-          # engine/rust-toolchain.toml names the root's channel, installed above.
-          # Built once per tree id: a pull request that does not touch engine/ restores it from the cache.
-          (cd engine && CARGO_TARGET_DIR="$RUNNER_TEMP/engine-tree-target" ONT_TREE_ID="$TREE_ID" cargo build --locked --release -p ont)
-          mkdir -p "$HOME/engine-tree/bin"
-          chmod 755 "$HOME/engine-tree" "$HOME/engine-tree/bin"
-          install -m 755 "$RUNNER_TEMP/engine-tree-target/release/ont" "$HOME/engine-tree/bin/ont"
+          key: engine-tree-v1-${{ runner.os }}-${{ runner.arch }}-${{ needs.scope.outputs.tree }}
       - name: Put the engine of the tree on PATH
-        if: steps.tree-checked.outputs.skip != 'true' && steps.scope.outputs.run_rust == 'true'
         shell: bash
         env:
-          TREE_ID: ${{ steps.rule.outputs.tree }}
+          TREE_ID: ${{ needs.scope.outputs.tree }}
         run: |
           set -euo pipefail
           version=$("$HOME/engine-tree/bin/ont" --version 2>/dev/null || true)
@@ -286,16 +281,15 @@ jobs:
           echo "$version"
           echo "$HOME/engine-tree/bin" >> "$GITHUB_PATH"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        if: steps.tree-checked.outputs.skip != 'true' && steps.scope.outputs.run_rust == 'true'
         with:
           shared-key: test-${{ matrix.shard }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Test
-        if: steps.tree-checked.outputs.skip != 'true' && steps.scope.outputs.run_rust == 'true'
         run: ./check test --shard ${{ matrix.shard }}
   engine:
     name: engine
-    if: github.event.pull_request.draft == false
+    needs: scope
+    if: needs.scope.outputs.skip == 'false' && needs.scope.outputs.engine_changed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
@@ -306,65 +300,66 @@ jobs:
         with:
           fetch-depth: ${{ github.event_name != 'pull_request' && 2 || 0 }}
           persist-credentials: false
-      - name: Skip when the tree already passed rust
-        id: tree-checked
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          result=$(bash ci/tree-checked.sh)
-          echo "$result"
-          case "$result" in
-            "checked "*) echo "skip=true" >> "$GITHUB_OUTPUT" ;;
-            *) echo "skip=false" >> "$GITHUB_OUTPUT" ;;
-          esac
       - name: Install repository-pinned Rust
-        if: steps.tree-checked.outputs.skip != 'true'
         shell: bash
         run: |
           set -euo pipefail
           toolchain="$(sed -n 's/^channel = "\([^"]*\)"/\1/p' rust-toolchain.toml)"
           test -n "$toolchain"
           rustup toolchain install "$toolchain" --profile minimal --component clippy --component rustfmt
-      - name: The engine's steps when engine/ changed
-        if: steps.tree-checked.outputs.skip != 'true'
-        shell: bash
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: |
-          set -euo pipefail
-          # ./check engine runs when the change touches engine/, or when there is no base to compare with
-          # (absent, all zeros, or missing from the shallow checkout). engine/rust-toolchain.toml names the root's channel, installed above.
-          if [[ "${GITHUB_REF:-}" == refs/heads/train/* ]]; then
-            BASE_SHA=$(git rev-parse --verify HEAD^1 2>/dev/null || true)
-          fi
-          if [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] && ! [[ "$BASE_SHA" =~ ^0+$ ]] && git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
-            changed=$(git diff --name-only "$BASE_SHA" HEAD -- engine) || changed=diff_failed
-          else
-            changed=base_absent
-          fi
-          if [ -z "$changed" ]; then
-            echo "engine/ unchanged: ./check engine not run"
-            exit 0
-          fi
-          ./check engine
+      - name: The engine's steps
+        run: ./check engine
   rust:
     name: rust
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    needs: [python, lint, test, engine]
+    needs: [scope, engine-tree, python, lint, test, engine]
     if: always() && github.event.pull_request.draft == false
     steps:
-      - name: The four jobs succeeded
+      - name: Require the results decided by scope
         shell: bash
         env:
+          SCOPE_RESULT: ${{ needs.scope.result }}
+          SKIP: ${{ needs.scope.outputs.skip }}
+          RUN_RUST: ${{ needs.scope.outputs.run_rust }}
+          ENGINE_CHANGED: ${{ needs.scope.outputs.engine_changed }}
+          ENGINE_TREE_RESULT: ${{ needs.engine-tree.result }}
           PYTHON_RESULT: ${{ needs.python.result }}
           LINT_RESULT: ${{ needs.lint.result }}
           TEST_RESULT: ${{ needs.test.result }}
           ENGINE_RESULT: ${{ needs.engine.result }}
         run: |
           set -euo pipefail
-          echo "python: $PYTHON_RESULT, lint: $LINT_RESULT, test: $TEST_RESULT, engine: $ENGINE_RESULT"
-          [ "$PYTHON_RESULT" = success ] && [ "$LINT_RESULT" = success ] && [ "$TEST_RESULT" = success ] && [ "$ENGINE_RESULT" = success ]
+          expect() {
+            local job="$1" actual="$2" expected="$3"
+            echo "$job: $actual (expected $expected)"
+            [ "$actual" = "$expected" ]
+          }
+          expect scope "$SCOPE_RESULT" success
+          case "$SKIP" in
+            true)
+              expect engine-tree "$ENGINE_TREE_RESULT" skipped
+              expect python "$PYTHON_RESULT" skipped
+              expect lint "$LINT_RESULT" skipped
+              expect test "$TEST_RESULT" skipped
+              expect engine "$ENGINE_RESULT" skipped
+              ;;
+            false)
+              case "$RUN_RUST" in
+                true) rust_result=success ;;
+                false) rust_result=skipped ;;
+                *) exit 1 ;;
+              esac
+              case "$ENGINE_CHANGED" in
+                true) engine_result=success ;;
+                false) engine_result=skipped ;;
+                *) exit 1 ;;
+              esac
+              expect engine-tree "$ENGINE_TREE_RESULT" "$rust_result"
+              expect python "$PYTHON_RESULT" "$rust_result"
+              expect lint "$LINT_RESULT" success
+              expect test "$TEST_RESULT" "$rust_result"
+              expect engine "$ENGINE_RESULT" "$engine_result"
+              ;;
+            *) exit 1 ;;
+          esac
