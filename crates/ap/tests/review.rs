@@ -213,7 +213,10 @@ fn start_exact_calls_and_store() {
 fn close_exact_calls_and_store() {
     for (verdict, bytes) in [
         ("accept", VERDICT),
-        ("repair", b"Verdict: repair\nDetails\n".as_slice()),
+        (
+            "repair",
+            b"Verdict: repair\nhead\ncrates/x.rs:12\n".as_slice(),
+        ),
     ] {
         let h = hash(bytes);
         let a = apply(
@@ -385,6 +388,85 @@ fn exact_first_line_verdict() {
             "report",
         );
     }
+}
+// spec: specs/ap/review.md#R8
+#[test]
+fn repair_without_location_refused() {
+    for bytes in [
+        b"Verdict: repair\nhead\ncould not read the policy\n".as_slice(),
+        b"Verdict: repair\n",
+        b"Verdict: repair\ncrates/x.rs:12\n",
+        b"Verdict: repair\nhead\nat 12:30 or crates/x.rs: or x:5\n",
+    ] {
+        let mut s = Script::new(vec![]);
+        s.files.insert(REPORT.into(), bytes.to_vec());
+        refusal(
+            &mut s,
+            "close",
+            &json!({"review":id("review"),"report":REPORT}),
+            "review_report_lacks_finding",
+            "report",
+        );
+    }
+}
+// spec: specs/ap/review.md#R8
+#[test]
+fn repair_with_location_closes_repair() {
+    for line in ["crates/x.rs:12", "see `REVIEW.md:4` here"] {
+        let bytes = format!("Verdict: repair\nhead\n{line}\n").into_bytes();
+        let h = hash(&bytes);
+        let a = apply(
+            "close_unit_review",
+            format!(
+                "rv-close-{}",
+                &hash(format!("review\n{h}").as_bytes())[..40]
+            ),
+            json!({"review":id("review"),"verdict":"repair","report":REPORT,"report_sha256":h}),
+        );
+        let mut s = Script::new(vec![a]);
+        s.files.insert(REPORT.into(), bytes);
+        assert_eq!(
+            execute(
+                &mut s,
+                "close",
+                &json!({"review":id("review"),"report":REPORT})
+            )
+            .unwrap(),
+            (
+                json!({"status":"closed","verdict":"repair","report_sha256":h}),
+                0
+            )
+        );
+        s.finish();
+    }
+}
+// spec: specs/ap/review.md#R8
+#[test]
+fn accept_without_location_closes_accept() {
+    let h = hash(VERDICT);
+    let a = apply(
+        "close_unit_review",
+        format!(
+            "rv-close-{}",
+            &hash(format!("review\n{h}").as_bytes())[..40]
+        ),
+        json!({"review":id("review"),"verdict":"accept","report":REPORT,"report_sha256":h}),
+    );
+    let mut s = Script::new(vec![a]);
+    s.files.insert(REPORT.into(), VERDICT.to_vec());
+    assert_eq!(
+        execute(
+            &mut s,
+            "close",
+            &json!({"review":id("review"),"report":REPORT})
+        )
+        .unwrap(),
+        (
+            json!({"status":"closed","verdict":"accept","report_sha256":h}),
+            0
+        )
+    );
+    s.finish();
 }
 #[test]
 fn revoke_missing_repository_or_head() {
