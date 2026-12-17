@@ -6,13 +6,15 @@ Usage: flake-ledger.py [<checks log>] [--days N] [--ci] [--repo <owner>/<name>] 
 Reads the host's checks log (default /var/lib/agent-platform/checks.jsonl; one JSON object a line with repository,
 head, command, exit, end and, on newer lines, failed_tests, an array of test names; null or absent on older lines) and,
 with --ci, the failed GitHub Actions runs of --repo (default park-kyungchan/lifecycle-platform) through `gh`, over the
-last N days (default 7) up to now. Prints one JSON object
+last N days (1 to 365, default 7) up to now (each listing asks for at most 1000 runs from the window's first day on;
+one that reaches the cap sets window.ci.truncated). Everything is decoded strictly as UTF-8. Prints one JSON object
   {"window": {...}, "tests": [{"test", "repository", "host_failures", "ci_failures", "chance_failures", "heads",
                                "quarantine_candidate"}]}
 A failure of a test on a head is a chance failure when the same head also has a passing run of a command that runs the
 test: on the host a later line of the same repository, head and command with exit 0; in CI a successful run of the
 same head, or a later successful attempt of the same run. quarantine_candidate is chance_failures >= 2. It writes
-nothing and prints no log text but test names; a line or run it cannot read is counted in the window, not shown.
+nothing and prints no log text but test names; a line or run it cannot read is counted in the window, not shown; a bad
+option is exit 2 with one usage line.
 """
 import datetime
 import json
@@ -25,7 +27,12 @@ DEFAULT_REPO = "park-kyungchan/lifecycle-platform"
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 CARGO_RE = re.compile(r"(?:^|\s)test (\S+) \.\.\. FAILED\s*$")
 UNITTEST_RE = re.compile(r"(?:^|\s)(?:FAIL|ERROR): (test\w*\s+\(\S+\))(?:\s.*)?$")
-LIMIT = "500"
+LIMIT = 1000
+MAX_ATTEMPTS = 100
+MAX_DAYS = 365
+USAGE = "usage@flake-ledger: flake-ledger.py [<checks log>] [--days 1..365] [--ci] [--repo <owner>/<name>] [--now <RFC 3339 time>]"
+REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+DAYS_RE = re.compile(r"[0-9]{1,3}")
 
 
 def parse_time(value):
@@ -33,11 +40,11 @@ def parse_time(value):
         return None
     try:
         when = datetime.datetime.fromisoformat(value)
-    except ValueError:
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=datetime.timezone.utc)
+        return when.astimezone(datetime.timezone.utc)
+    except (ValueError, OverflowError):
         return None
-    if when.tzinfo is None:
-        when = when.replace(tzinfo=datetime.timezone.utc)
-    return when.astimezone(datetime.timezone.utc)
 
 
 def failed_names(text):
@@ -85,13 +92,13 @@ class Ledger:
 def read_host(path, start, end, ledger):
     """Add the host's failures of the window; returns (lines read, lines not read)."""
     lines, unread = [], 0
-    with open(path, encoding="utf-8", errors="replace") as handle:
+    with open(path, "rb") as handle:
         for raw in handle:
             if not raw.strip():
                 continue
             try:
-                obj = json.loads(raw)
-            except ValueError:
+                obj = json.loads(raw.decode("utf-8"))
+            except (ValueError, RecursionError):
                 unread += 1
                 continue
             when = parse_time(obj.get("end")) if isinstance(obj, dict) else None
@@ -102,7 +109,11 @@ def read_host(path, start, end, ledger):
             command = obj.get("command")
             key = json.dumps(command, sort_keys=True)
             tests = obj.get("failed_tests")
-            tests = [t for t in tests if isinstance(t, str) and t] if isinstance(tests, list) else []
+            if tests is None:
+                tests = []
+            elif not isinstance(tests, list) or not all(isinstance(t, str) and t for t in tests):
+                unread += 1
+                continue
             lines.append((when, obj["repository"], obj["head"], key, obj["exit"], tests))
     passes = {}
     for when, repository, head, key, code, _ in lines:
@@ -118,12 +129,16 @@ def read_host(path, start, end, ledger):
 
 
 def gh_json(args):
-    done = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=300)
-    if done.returncode != 0:
-        raise RuntimeError("gh " + " ".join(args[:2]))
-    data = json.loads(done.stdout)
+    """A listing of `gh` as a JSON array; raises RuntimeError with a fixed text when it is none."""
+    try:
+        done = subprocess.run(["gh", *args], capture_output=True, timeout=300)
+        data = json.loads(done.stdout.decode("utf-8")) if done.returncode == 0 else None
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("gh run list timed out")
+    except (subprocess.SubprocessError, OSError, ValueError, RecursionError):
+        raise RuntimeError("gh run list could not be run or read")
     if not isinstance(data, list):
-        raise RuntimeError("gh " + " ".join(args[:2]))
+        raise RuntimeError("gh run list gave no JSON array")
     return data
 
 
@@ -132,12 +147,12 @@ def gh_log(repo, run_id, attempt=None):
     if attempt is not None:
         args[3:3] = ["--attempt", str(attempt)]
     try:
-        done = subprocess.run(["gh", *args], capture_output=True, text=True, errors="replace", timeout=300)
+        done = subprocess.run(["gh", *args], capture_output=True, timeout=300)
+        if done.returncode != 0:
+            return None
+        return done.stdout.decode("utf-8")
     except (subprocess.SubprocessError, OSError, ValueError):
         return None
-    if done.returncode != 0:
-        return None
-    return done.stdout
 
 
 def log_names(repo, run_id, attempt=None):
@@ -151,18 +166,20 @@ def log_names(repo, run_id, attempt=None):
 
 def usable(run, start, end):
     when = parse_time(run.get("createdAt")) if isinstance(run, dict) else None
-    ok = when is not None and start <= when <= end and isinstance(run.get("headSha"), str) and run.get("databaseId") is not None
+    ok = when is not None and start <= when <= end and isinstance(run.get("headSha"), str) \
+        and isinstance(run.get("databaseId"), int) and not isinstance(run.get("databaseId"), bool)
     return when, ok
 
 
 def read_ci(repo, start, end, ledger):
     """Add the failed runs of the window and the earlier failed attempts of runs that later succeeded; returns the counts."""
-    failed = gh_json(["run", "list", "--repo", repo, "--status", "failure",
-                      "--json", "databaseId,headSha,createdAt,event", "--limit", LIMIT])
-    success = gh_json(["run", "list", "--repo", repo, "--status", "success",
-                       "--json", "databaseId,headSha,createdAt,event,attempt", "--limit", LIMIT])
+    since = f">={start.strftime('%Y-%m-%d')}"
+    failed = gh_json(["run", "list", "--repo", repo, "--status", "failure", "--created", since,
+                      "--json", "databaseId,headSha,createdAt,event", "--limit", str(LIMIT)])
+    success = gh_json(["run", "list", "--repo", repo, "--status", "success", "--created", since,
+                       "--json", "databaseId,headSha,createdAt,event,attempt", "--limit", str(LIMIT)])
     success_heads = {r["headSha"] for r in success if isinstance(r, dict) and isinstance(r.get("headSha"), str)}
-    counts = {"runs_failed": 0, "runs_retried": 0, "unreadable": 0}
+    counts = {"runs_failed": 0, "runs_retried": 0, "unreadable": 0, "truncated": len(failed) >= LIMIT or len(success) >= LIMIT}
     for run in failed:
         _, ok = usable(run, start, end)
         if not ok:
@@ -179,6 +196,10 @@ def read_ci(repo, start, end, ledger):
         attempts = run.get("attempt") if ok else None
         if not isinstance(attempts, int) or isinstance(attempts, bool) or attempts < 2:
             continue
+        if attempts > MAX_ATTEMPTS:
+            counts["runs_retried"] += 1
+            counts["unreadable"] += 1
+            continue
         for attempt in range(1, attempts):
             counts["runs_retried"] += 1
             names = log_names(repo, run["databaseId"], attempt)
@@ -188,6 +209,11 @@ def read_ci(repo, start, end, ledger):
             for test in names:
                 ledger.add(test, repo, "ci", run["headSha"], True)
     return counts
+
+
+def usage():
+    print(USAGE, file=sys.stderr)
+    return 2
 
 
 def main(argv):
@@ -200,27 +226,28 @@ def main(argv):
         elif word in ("--days", "--repo", "--now") and rest:
             value = rest.pop(0)
             if word == "--days":
-                if not value.isdigit() or int(value) < 1:
-                    print("usage@flake-ledger: --days is a whole number of days, at least 1", file=sys.stderr)
-                    return 2
+                if not DAYS_RE.fullmatch(value) or not 1 <= int(value) <= MAX_DAYS:
+                    return usage()
                 days = int(value)
             elif word == "--repo":
+                if not REPO_RE.fullmatch(value):
+                    return usage()
                 repo = value
             else:
                 now = parse_time(value)
                 if now is None:
-                    print("usage@flake-ledger: --now is not an RFC 3339 time", file=sys.stderr)
-                    return 2
-        elif not word.startswith("--"):
+                    return usage()
+        elif not word.startswith("--") and word != "":
             log = word
         else:
-            print("usage@flake-ledger: flake-ledger.py [<checks log>] [--days N] [--ci] [--repo <owner>/<name>] [--now <time>]",
-                  file=sys.stderr)
-            return 2
+            return usage()
     end = now or datetime.datetime.now(datetime.timezone.utc)
-    start = end - datetime.timedelta(days=days)
+    try:
+        start = end - datetime.timedelta(days=days)
+        window = {"from": start.strftime("%Y-%m-%dT%H:%M:%SZ"), "to": end.strftime("%Y-%m-%dT%H:%M:%SZ"), "days": days}
+    except OverflowError:
+        return usage()
     ledger = Ledger()
-    window = {"from": start.strftime("%Y-%m-%dT%H:%M:%SZ"), "to": end.strftime("%Y-%m-%dT%H:%M:%SZ"), "days": days}
     try:
         window["host_lines"], window["host_unreadable"] = read_host(log, start, end, ledger)
     except OSError:
@@ -229,7 +256,7 @@ def main(argv):
     if ci:
         try:
             window["ci"] = read_ci(repo, start, end, ledger)
-        except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
+        except RuntimeError as exc:
             print(f"gh_failed@flake-ledger: {exc}", file=sys.stderr)
             return 1
     print(json.dumps({"window": window, "tests": ledger.tests()}))

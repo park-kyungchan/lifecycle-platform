@@ -73,6 +73,9 @@ if os.environ.get("FAKE_MAIN_FAILS") == "1" and "--no-run" not in args:
 """
 
 
+MEMBERS_UNDER_TEST = ("test", "target", "entered", "until", "finding")
+
+
 class FileRules(unittest.TestCase):
     """The rules of the file, on the committed file and on bad fixtures."""
 
@@ -135,6 +138,23 @@ class FileRules(unittest.TestCase):
                               ("finding", "find ing"), ("entered", "2026-12-01\n"), ("until", "2026-12-10\n")]:
             with self.subTest(member=member, value=value):
                 self.assertNotEqual(self.errs([{**entry(), member: value}]), [])
+
+    # spec: specs/ap/check.md#R37
+    def test_every_control_and_non_printable_character_of_a_string_member_is_refused(self):
+        for char in ("\x00", "\x09", "\x0a", "\x1f", "\x7f", "\x80", "\x81", "\x85", "\x9f", "\u00ad", "\u200b",
+                     "\u2028", "\u2029", "\ufeff", "\ue000", "\u0378"):
+            for member in MEMBERS_UNDER_TEST:
+                with self.subTest(char=char, member=member):
+                    base = entry()[member]
+                    for value in (base + char, char + base, base[:2] + char + base[2:]):
+                        self.assertNotEqual(self.errs([{**entry(), member: value}]), [], repr(value))
+        self.assertEqual(self.errs([entry(finding="finding-\u00e9\u4e2d")]), [])
+
+    # spec: specs/ap/check.md#R37
+    def test_a_source_file_that_is_not_utf8_text_is_an_error(self):
+        (self.tests_dir / "check.rs").write_bytes(b"fn x() {} \xff\xfe")
+        found = self.errs([entry("only_here", "unit_run")])
+        self.assertTrue(any("cannot be read as UTF-8" in e for e in found), found)
 
     # spec: specs/ap/check.md#R37
     def test_a_test_name_that_another_binary_or_source_file_also_defines_is_refused(self):
@@ -215,6 +235,34 @@ class Selection(unittest.TestCase):
                     entry("dead", "check", "2020-01-01", "2020-01-10", "f-2")])
         code, out, _ = self.run_script("select", "--targets", "all")
         self.assertEqual((code, out), (0, f"unit_run\tlive\t{far.isoformat()}\tf-1\n"))
+
+    # spec: specs/ap/check.md#R37
+    def test_a_diagnostic_is_one_line_whatever_the_file_holds(self):
+        evil = {**entry(finding="a\nb\x85c"), "k\ney\x1b[2J": "v", "test": "t\u2028x\r"}
+        deep = "[" * 200000
+        cases = [json.dumps([evil]), json.dumps([{**entry(), "test": "x\x81"}]), json.dumps({"a\nb": 1}), deep, "{\n\n\n",
+                 json.dumps([entry(f"t{i}\n") for i in range(7)])]
+        for text in cases:
+            with self.subTest(text=text[:20]):
+                self.write(text)
+                code, out, err = self.run_script("check")
+                self.assertEqual((code, out), (2, ""))
+                self.assertEqual(err.count("\n"), 1, err)
+                self.assertNotIn("Traceback", err)
+                self.assertTrue(all(c.isprintable() for c in err[:-1]), repr(err))
+                self.assertTrue(err.startswith("quarantine_invalid@check: ci/quarantine.json: "), err)
+        code, out, err = self.run_script("check", "--file", "ci/a\nb\x85.json")
+        self.assertEqual((code, err.count("\n")), (2, 1))
+        self.assertTrue(all(c.isprintable() for c in err[:-1]), repr(err))
+        code, out, err = self.run_script("select", "--targets", "all", "--nope\nx")
+        self.assertEqual((code, err.count("\n")), (2, 1))
+        self.write([entry()])
+        for targets in ("a\nb", "unit run", "Unit_Run", "unit_run,../x", "ALL"):
+            with self.subTest(targets=targets):
+                code, out, err = self.run_script("select", "--targets", targets, "--today", "2026-12-05")
+                self.assertEqual((code, out, err.count("\n")), (2, "", 1))
+                self.assertTrue(err.startswith("quarantine_usage@check: "), err)
+        self.assertEqual(self.run_script("select", "--targets", "unit_run,", "--today", "2026-12-05")[0], 0)
 
     # spec: specs/ap/check.md#R37
     def test_a_malformed_or_unreadable_file_exits_2_with_one_line_naming_it(self):
@@ -418,13 +466,29 @@ class CheckSteps(unittest.TestCase):
     # spec: specs/ap/check.md#R37
     def test_every_mode_that_reads_a_malformed_file_ends_with_exit_2_and_its_one_line(self):
         self.write("{oops")
-        for args in (("python",), ("content",), ("all",), ("test",), ("test", "--shard", "unit-run"), ("test", "--shard", "tail")):
+        for args in (("python",), ("content",), ("all",), ("lint",), ("engine",), ("test",), ("test", "--shard", "unit-run"),
+                     ("test", "--shard", "tail")):
             with self.subTest(args=args):
                 done, calls = self.run_check(*args)
                 self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
                 self.assertEqual(calls, [])
                 self.assertEqual(len(done.stderr.splitlines()), 1, done.stderr)
                 self.assertTrue(done.stderr.startswith("quarantine_invalid@check: ci/quarantine.json: "), done.stderr)
+
+    # spec: specs/ap/check.md#R37
+    def test_a_malformed_file_is_reported_before_the_engine_selection_fails(self):
+        (self.repo / "ci" / "engine.sh").write_text("#!/bin/sh\necho 'engine_unavailable@check' >&2\nexit 3\n", encoding="utf-8")
+        for text in ("{oops", json.dumps([entry(target="no_such")])):
+            for args in (("test",), ("all",), ("test", "--shard", "tail")):
+                with self.subTest(text=text[:10], args=args):
+                    self.write(text)
+                    done, calls = self.run_check(*args)
+                    self.assertEqual((done.returncode, calls), (2, []))
+                    self.assertTrue(done.stderr.startswith("quarantine_invalid@check: ci/quarantine.json: "), done.stderr)
+                    self.assertNotIn("engine_unavailable", done.stderr)
+        self.write("[]")
+        done, _ = self.run_check("test")
+        self.assertEqual(done.returncode, 3, done.stdout + done.stderr)
 
     # spec: specs/ap/check.md#R37
     def test_a_malformed_file_fails_the_check_with_exit_2_before_any_cargo_run(self):

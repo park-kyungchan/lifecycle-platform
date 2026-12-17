@@ -37,7 +37,7 @@ if args[:2] == ["run", "view"] and "--log-failed" in args:
     name = f"log-{args[2]}" + (f"-{attempt}" if attempt else "") + ".txt"
     if not (root / name).exists():
         sys.exit(1)
-    sys.stdout.write((root / name).read_text(encoding="utf-8"))
+    sys.stdout.buffer.write((root / name).read_bytes())
     sys.exit(0)
 sys.exit(3)
 """
@@ -172,10 +172,11 @@ class Ledger(unittest.TestCase):
         self.assertIn(("test_boom (test_mod.Shape.test_boom)", R), by)
         self.assertNotIn(("t_ancient", R), by)
         self.assertNotIn(("result: FAILED. 1 passed; 1 failed", R), by)
-        self.assertEqual(out["window"]["ci"], {"runs_failed": 3, "runs_retried": 1, "unreadable": 0})
+        self.assertEqual(out["window"]["ci"], {"runs_failed": 3, "runs_retried": 1, "unreadable": 0, "truncated": False})
         calls = [json.loads(x) for x in (self.gh / "calls.log").read_text(encoding="utf-8").splitlines()]
         self.assertEqual(calls[0], ["run", "list", "--repo", R, "--status", "failure",
-                                    "--json", "databaseId,headSha,createdAt,event", "--limit", "500"])
+                                    "--created", ">=2026-12-10",
+                                    "--json", "databaseId,headSha,createdAt,event", "--limit", "1000"])
         self.assertTrue(all(c[0] == "run" and c[1] in ("list", "view") for c in calls), calls)
 
     # spec: specs/ap/ci.md#R10
@@ -197,7 +198,7 @@ class Ledger(unittest.TestCase):
         self.set_runs([{"databaseId": 11, "headSha": "c1", "createdAt": "2026-12-15T10:00:00Z", "event": "push"}], [])
         out = self.run_ledger(str(self.log), "--ci", "--now", NOW)
         self.assertEqual(out["tests"], [])
-        self.assertEqual(out["window"]["ci"], {"runs_failed": 1, "runs_retried": 0, "unreadable": 1})
+        self.assertEqual(out["window"]["ci"], {"runs_failed": 1, "runs_retried": 0, "unreadable": 1, "truncated": False})
         (self.gh / "list-fails").write_text("", encoding="utf-8")
         done = self.run_ledger(str(self.log), "--ci", "--now", NOW, expect=1)
         self.assertEqual(done.stdout, "")
@@ -222,7 +223,7 @@ class Ledger(unittest.TestCase):
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         runs = [{"databaseId": i, "headSha": f"c{i}", "createdAt": "2026-12-15T10:00:00Z", "event": "push"} for i in (11, 12, 13, 14)]
-        done = lambda out: subprocess.CompletedProcess([], 0, out, "")
+        done = lambda out: subprocess.CompletedProcess([], 0, out.encode("utf-8"), b"")
 
         def fake_run(argv, **kwargs):
             if argv[1:3] == ["run", "list"]:
@@ -244,8 +245,69 @@ class Ledger(unittest.TestCase):
             counts = mod.read_ci(R, start, end, ledger)
         finally:
             mod.subprocess.run = original
-        self.assertEqual(counts, {"runs_failed": 4, "runs_retried": 0, "unreadable": 3})
+        self.assertEqual(counts, {"runs_failed": 4, "runs_retried": 0, "unreadable": 3, "truncated": False})
         self.assertEqual([t["test"] for t in ledger.tests()], ["t_ok"])
+
+    # spec: specs/ap/ci.md#R10
+    def test_a_listing_that_hits_the_cap_is_marked_truncated_and_the_window_filter_is_asked_for(self):
+        self.write_log([])
+        old = {"databaseId": 1, "headSha": "c0", "createdAt": "2026-11-01T10:00:00Z", "event": "push"}
+        self.set_runs([old] * 1000, [])
+        out = self.run_ledger(str(self.log), "--ci", "--now", NOW)
+        self.assertEqual(out["window"]["ci"], {"runs_failed": 0, "runs_retried": 0, "unreadable": 0, "truncated": True})
+        self.set_runs([old] * 999, [])
+        out = self.run_ledger(str(self.log), "--ci", "--now", NOW)
+        self.assertFalse(out["window"]["ci"]["truncated"])
+        self.set_runs([], [{**old, "attempt": 1}] * 1000)
+        self.assertTrue(self.run_ledger(str(self.log), "--ci", "--now", NOW)["window"]["ci"]["truncated"])
+        calls = [json.loads(x) for x in (self.gh / "calls.log").read_text(encoding="utf-8").splitlines()]
+        self.assertTrue(all("--created" in c and c[c.index("--created") + 1] == ">=2026-12-10" for c in calls if c[1] == "list"), calls)
+
+    # spec: specs/ap/ci.md#R10
+    def test_a_run_without_an_integer_id_is_not_asked_for_its_log(self):
+        self.write_log([])
+        self.set_runs([{"databaseId": "11\n--x", "headSha": "c1", "createdAt": "2026-12-15T10:00:00Z", "event": "push"},
+                       {"databaseId": True, "headSha": "c1", "createdAt": "2026-12-15T10:00:00Z", "event": "push"}], [])
+        out = self.run_ledger(str(self.log), "--ci", "--now", NOW)
+        self.assertEqual(out["window"]["ci"]["runs_failed"], 0)
+        calls = [json.loads(x) for x in (self.gh / "calls.log").read_text(encoding="utf-8").splitlines()]
+        self.assertTrue(all(c[1] == "list" for c in calls), calls)
+
+    # spec: specs/ap/ci.md#R10
+    def test_a_log_that_is_not_valid_utf8_counts_the_run_unreadable(self):
+        self.write_log([])
+        self.set_runs([{"databaseId": 11, "headSha": "c1", "createdAt": "2026-12-15T10:00:00Z", "event": "push"},
+                       {"databaseId": 12, "headSha": "c2", "createdAt": "2026-12-15T10:00:00Z", "event": "push"}], [])
+        (self.gh / "log-11.txt").write_bytes(b"test t_bad ... FAILED\n\xff\xfe\n")
+        (self.gh / "log-12.txt").write_bytes(b"test t_good ... FAILED\n")
+        out = self.run_ledger(str(self.log), "--ci", "--now", NOW)
+        self.assertEqual([t["test"] for t in out["tests"]], ["t_good"])
+        self.assertEqual(out["window"]["ci"]["unreadable"], 1)
+
+    # spec: specs/ap/ci.md#R10
+    def test_a_host_line_that_is_not_utf8_or_has_a_bad_failed_tests_member_is_counted_unreadable(self):
+        self.write_log([line("h1", 1, "2026-12-15T10:00:00Z", "t_a"), line("h1", 1, "2026-12-15T10:00:00Z", ["t_a", 3])])
+        with open(self.log, "ab") as f:
+            f.write(b'{"repository": "r", "head": "h", "exit": 1, "end": "2026-12-15T10:00:00Z", "failed_tests": ["\xff"]}\n')
+        out = self.run_ledger(str(self.log), "--now", NOW)
+        self.assertEqual((out["tests"], out["window"]["host_unreadable"], out["window"]["host_lines"]), ([], 3, 0))
+
+    # spec: specs/ap/ci.md#R10
+    def test_every_bad_option_value_exits_2_with_one_usage_line_and_no_traceback(self):
+        self.write_log([])
+        bad = [["--days", "0"], ["--days", "366"], ["--days", "x"], ["--days", "1.5"], ["--days", "-1"], ["--days", " 3"],
+               ["--days", "\u0663"], ["--days", "0007"], ["--days"], ["--now", "soon"], ["--now", "0001-01-01T00:00:00+05:00"],
+               ["--now", "0001-01-02T00:00:00Z"], ["--repo", "no-slash"], ["--repo", "a b/c"], ["--repo", "a/b\nc"],
+               ["--repo"], ["--nope"], ["--"], [""]]
+        for words in bad:
+            with self.subTest(words=words):
+                done = self.run_ledger(str(self.log), *words, expect=2)
+                self.assertEqual(done.stdout, "")
+                self.assertEqual(done.stderr.count("\n"), 1, done.stderr)
+                self.assertTrue(done.stderr.startswith("usage@flake-ledger: "), done.stderr)
+        for words in (["--days", "365"], ["--days", "1"], ["--repo", "o.w-n_1/n.a-m_e"], ["--now", "2026-12-17T12:00:00+09:00"]):
+            with self.subTest(words=words):
+                self.run_ledger(str(self.log), *words)
 
     # spec: specs/ap/ci.md#R10
     def test_it_writes_nothing_prints_only_the_object_and_names_a_missing_log(self):

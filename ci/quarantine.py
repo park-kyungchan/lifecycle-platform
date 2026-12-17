@@ -23,8 +23,20 @@ MAX_DAYS = 14
 DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 TEST_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(::[A-Za-z_][A-Za-z0-9_]*)*")
 TARGET_RE = re.compile(r"[a-z0-9_]+")
-FINDING_RE = re.compile(r"[^\s\x00-\x1f\x7f]+")
+FINDING_RE = re.compile(r"\S+")
 DEFAULT_FILE = "ci/quarantine.json"
+
+
+def safe(text):
+    """The text on one line: every character that is not printable (control characters of any kind, line and paragraph
+    separators, unassigned code points) as its escape, so that no diagnostic holds a raw newline."""
+    return "".join(c if c.isprintable() else c.encode("unicode_escape").decode("ascii") for c in str(text))
+
+
+def printable(value):
+    """A string member holds printable text only: no control character (category Cc, C1 included), no separator but
+    the space (which the patterns below refuse) and nothing else `str.isprintable` refuses."""
+    return isinstance(value, str) and value.isprintable()
 
 
 def parse_date(value):
@@ -48,14 +60,15 @@ def defined_elsewhere(test, target, tests_dir, sources):
 
 
 def read_sources(tests_dir):
-    """Every (path, text) of the Rust files under the crates/ directory that holds the tests' crate."""
-    out = []
+    """Every (path, text) of the Rust files under the crates/ directory that holds the tests' crate, strictly decoded,
+    and the files that could not be read or decoded."""
+    out, unreadable = [], []
     for path in sorted(tests_dir.parent.parent.rglob("*.rs")):
         try:
-            out.append((path, path.read_text(encoding="utf-8", errors="replace")))
-        except OSError:
-            continue
-    return out
+            out.append((path, path.read_text(encoding="utf-8")))
+        except (OSError, UnicodeDecodeError):
+            unreadable.append(path)
+    return out, unreadable
 
 
 def errors(entries, tests_dir):
@@ -77,27 +90,35 @@ def errors(entries, tests_dir):
         if missing:
             found.append(f"{label} lacks {', '.join(missing)}")
         if extra:
-            found.append(f"{label} has other members: {', '.join(extra)}")
+            found.append(f"{label} has other members: {', '.join(safe(repr(k)) for k in extra)}")
         if missing:
             continue
         test, target, finding = entry["test"], entry["target"], entry["finding"]
-        if not isinstance(test, str) or not TEST_RE.fullmatch(test):
+        for member in MEMBERS:
+            if not printable(entry[member]):
+                found.append(f"{label} {member} is not printable text")
+        if not printable(test) or not TEST_RE.fullmatch(test):
             found.append(f"{label} test is not a Rust test name")
         elif test in seen:
             found.append(f"{label} test {test} is named twice")
         else:
             seen.add(test)
-        if not isinstance(target, str) or not TARGET_RE.fullmatch(target):
+        if not printable(target) or not TARGET_RE.fullmatch(target):
             found.append(f"{label} target is not a test binary name")
         elif not (tests_dir / f"{target}.rs").is_file():
             found.append(f"{label} target {target} names no file crates/ap/tests/{target}.rs")
-        elif isinstance(test, str) and TEST_RE.fullmatch(test):
+        elif printable(test) and TEST_RE.fullmatch(test):
             if sources is None:
-                sources = read_sources(tests_dir)
-            for other in defined_elsewhere(test, target, tests_dir, sources)[:3]:
-                found.append(f"{label} test {test} is also defined in {other.relative_to(tests_dir.parent.parent.parent)}: "
+                sources, unreadable = read_sources(tests_dir)
+                for path in unreadable:
+                    found.append(f"{safe(path)} cannot be read as UTF-8 text, so that no name can be checked against it")
+            others = defined_elsewhere(test, target, tests_dir, sources)
+            for other in others[:3]:
+                found.append(f"{label} test {test} is also defined in {safe(other.relative_to(tests_dir.parent.parent.parent))}: "
                              "a skip of its name would excuse that test too; rename one of them")
-        if not isinstance(finding, str) or not FINDING_RE.fullmatch(finding):
+            if len(others) > 3:
+                found.append(f"{label} test {test} is also defined in {len(others) - 3} more files")
+        if not printable(finding) or not FINDING_RE.fullmatch(finding):
             found.append(f"{label} finding is not a store key")
         entered, until = parse_date(entry["entered"]), parse_date(entry["until"])
         if entered is None:
@@ -119,10 +140,12 @@ def load(path, tests_dir):
     except (OSError, UnicodeDecodeError) as exc:
         raise ValueError(f"cannot be read ({type(exc).__name__})")
     except json.JSONDecodeError as exc:
-        raise ValueError(f"is not JSON ({exc.msg} at line {exc.lineno})")
+        raise ValueError(f"is not JSON ({safe(exc.msg)} at line {exc.lineno})")
+    except RecursionError:
+        raise ValueError("is not JSON that this check reads (nested too deep)")
     found = errors(entries, tests_dir)
     if found:
-        raise ValueError("; ".join(found))
+        raise ValueError(safe("; ".join(found)))
     return entries
 
 
@@ -142,7 +165,7 @@ def main(argv):
     rest = argv[2:]
     while rest:
         if rest[0] not in opts or len(rest) < 2:
-            print(f"quarantine_usage@check: {rest[0]}", file=sys.stderr)
+            print(f"quarantine_usage@check: {safe(rest[0])}", file=sys.stderr)
             return 2
         opts[rest[0]], rest = rest[1], rest[2:]
     path = opts["--file"]
@@ -150,7 +173,7 @@ def main(argv):
     try:
         entries = load(path, tests_dir)
     except ValueError as exc:
-        print(f"quarantine_invalid@check: {path}: {exc}", file=sys.stderr)
+        print(f"quarantine_invalid@check: {safe(path)}: {safe(exc)}", file=sys.stderr)
         return 2
     if argv[1] == "check":
         return 0
@@ -163,6 +186,10 @@ def main(argv):
         if today is None:
             print("quarantine_usage@check: --today is not a date", file=sys.stderr)
             return 2
+    if opts["--targets"] != "all" and not all(TARGET_RE.fullmatch(t) for t in opts["--targets"].split(",") if t) \
+            or "\n" in opts["--targets"]:
+        print("quarantine_usage@check: --targets is all or a comma list of test binary names", file=sys.stderr)
+        return 2
     targets = None if opts["--targets"] == "all" else {t for t in opts["--targets"].split(",") if t}
     for e in active(entries, today, targets):
         print("\t".join((e["target"], e["test"], e["until"], e["finding"])))
