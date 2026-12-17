@@ -331,6 +331,8 @@ class CheckShardDispatchTest(unittest.TestCase):
             (repo / d).mkdir(parents=True)
         shutil.copy2(CHECK_SCRIPT, repo / "check")
         shutil.copy2(SHARDS_FILE, repo / "ci" / "test-shards.json")
+        shutil.copy2(REPO / "ci" / "quarantine.py", repo / "ci" / "quarantine.py")
+        (repo / "ci" / "quarantine.json").write_text("[]\n", encoding="utf-8")
 
         (repo / "ci" / "engine.sh").write_text(
             "#!/bin/sh\n"
@@ -1515,7 +1517,7 @@ class WorkflowMarkedRunTest(unittest.TestCase):
     # spec: specs/ap/ci.md#R11
     def test_permissions_are_read_only_and_no_secret_or_variable_reaches_any_step(self):
         perms = [ln.strip() for ln in self.top("permissions") if ln.strip()]
-        self.assertEqual(sorted(perms), ["checks: read", "contents: read", "pull-requests: read"])
+        self.assertEqual(sorted(perms), ["actions: read", "checks: read", "contents: read", "pull-requests: read"])
         for needle in ("secrets.", "vars.", "secrets[", "vars["):
             self.assertNotIn(needle, self.text)
         for name, lines in self.jobs.items():

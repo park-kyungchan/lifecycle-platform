@@ -24,6 +24,7 @@ permissions:
   contents: read
   checks: read
   pull-requests: read
+  actions: read
 concurrency:
   group: ${{ github.event_name == 'pull_request' && format('rust-pr-{0}', github.ref) || github.event_name == 'workflow_dispatch' && format('rust-pr-refs/pull/{0}/merge', inputs.pull_request) || format('rust-push-{0}', github.sha) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' }}

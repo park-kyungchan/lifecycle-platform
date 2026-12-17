@@ -29,13 +29,46 @@ endpoint = args[1]
 with open(os.environ["FAKE_GH_RESPONSES"], encoding="utf-8") as f:
     responses = json.load(f)
 
-# Match repos/<owner>/<name>/commits/<sha>/check-runs?...
-parts = endpoint.split("?", 1)[0].split("/")
-if len(parts) < 6 or parts[0] != "repos" or parts[3] != "commits" or parts[5] != "check-runs":
-    sys.exit(2)
+def suite_of(sha):
+    return int(sha[:8], 16)
 
-sha = parts[4]
-entry = responses.get(sha, {"total_count": 0, "check_runs": []})
+
+parts = endpoint.split("?", 1)[0].split("/")
+query = endpoint.split("?", 1)[1] if "?" in endpoint else ""
+
+# repos/<owner>/<name>/actions/runs?check_suite_id=<id>: by default one push run of main whose
+# head_sha is the sha that owns the suite; responses["suites"][<id>] overrides the answer.
+if len(parts) == 5 and parts[0] == "repos" and parts[3:] == ["actions", "runs"]:
+    sid = query.split("check_suite_id=", 1)[1]
+    suites = responses.get("suites", {})
+    if sid in suites:
+        entry = suites[sid]
+    else:
+        owners = [k for k in responses if k not in ("suites", "lint") and suite_of(k) == int(sid)]
+        runs = [{"event": "push", "head_branch": "main", "head_sha": owners[0], "check_suite_id": int(sid)}] if owners else []
+        entry = {"total_count": len(runs), "workflow_runs": runs}
+# repos/<owner>/<name>/check-suites/<id>/check-runs?check_name=lint...: by default one successful
+# lint of GitHub Actions in that suite; responses["lint"][<id>] overrides the answer.
+elif len(parts) == 6 and parts[0] == "repos" and parts[3] == "check-suites" and parts[5] == "check-runs":
+    sid = parts[4]
+    lints = responses.get("lint", {})
+    if sid in lints:
+        entry = lints[sid]
+    else:
+        entry = {"total_count": 1, "check_runs": [{
+            "id": 9, "name": "lint", "status": "completed", "conclusion": "success",
+            "app": {"id": 15368, "slug": "github-actions"}, "check_suite": {"id": int(sid)},
+        }]}
+else:
+    # Match repos/<owner>/<name>/commits/<sha>/check-runs?...
+    if len(parts) < 6 or parts[0] != "repos" or parts[3] != "commits" or parts[5] != "check-runs":
+        sys.exit(2)
+    sha = parts[4]
+    entry = responses.get(sha, {"total_count": 0, "check_runs": []})
+    if isinstance(entry, dict):
+        for run in entry.get("check_runs", []):
+            if isinstance(run, dict) and "check_suite" not in run:
+                run["check_suite"] = {"id": suite_of(sha)}
 if entry == "fail":
     sys.stderr.write("fake gh error\n")
     sys.exit(1)
@@ -44,6 +77,35 @@ if entry == "bad_json":
     sys.exit(0)
 sys.stdout.write(json.dumps(entry) + "\n")
 """
+
+
+def suite_id(sha):
+    """The check suite id the fake gh gives a check run of `sha` (see FAKE_GH)."""
+    return int(sha[:8], 16)
+
+
+def runs_of(*runs):
+    return {"total_count": len(runs), "workflow_runs": list(runs)}
+
+
+def wf_run(sha, event="push", branch="main", suite=None):
+    return {
+        "event": event,
+        "head_branch": branch,
+        "head_sha": sha,
+        "check_suite_id": suite_id(sha) if suite is None else suite,
+    }
+
+
+def lint_run(suite, status="completed", conclusion="success", app_id=15368, run_id=9):
+    return {
+        "id": run_id,
+        "name": "lint",
+        "status": status,
+        "conclusion": conclusion,
+        "app": {"id": app_id, "slug": "github-actions"},
+        "check_suite": {"id": suite},
+    }
 
 
 def git(cwd, *args):
@@ -186,11 +248,18 @@ class TreeCheckedScriptTest(unittest.TestCase):
         r = self.run_script({head: {"check_runs": [check_run()]}})
         self.assertEqual((r.returncode, r.stdout, r.stderr), (0, f"checked {head}\n", ""))
         calls = self.gh_calls()
-        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(calls), 3)
         self.assertEqual(calls[0]["token"], "tok-123")
         self.assertEqual(
             calls[0]["args"],
             ["api", f"repos/owner/repo/commits/{head}/check-runs?check_name=rust&filter=latest"],
+        )
+        self.assertEqual(
+            calls[1]["args"], ["api", f"repos/owner/repo/actions/runs?check_suite_id={suite_id(head)}"]
+        )
+        self.assertEqual(
+            calls[2]["args"],
+            ["api", f"repos/owner/repo/check-suites/{suite_id(head)}/check-runs?check_name=lint&filter=latest"],
         )
 
     def test_two_parent_equal_tree_uses_second_parent_check(self):
@@ -206,7 +275,7 @@ class TreeCheckedScriptTest(unittest.TestCase):
             p2: {"check_runs": [check_run()]},
         })
         self.assertEqual((r.returncode, r.stdout, r.stderr), (0, f"checked {p2}\n", ""))
-        self.assertEqual(len(self.gh_calls()), 2)
+        self.assertEqual(len(self.gh_calls()), 4)
 
     def test_two_parent_differing_tree_checks_head_only(self):
         git(self.repo, "checkout", "-q", "-b", "feature")
@@ -330,6 +399,164 @@ class TreeCheckedScriptTest(unittest.TestCase):
         r_ok = self.run_script({head_ok: {"check_runs": [check_run()]}})
         self.assertEqual((r_ok.returncode, r_ok.stdout), (0, f"checked {head_ok}\n"))
 
+    def merge_with_equal_tree(self):
+        git(self.repo, "checkout", "-q", "-b", "feature")
+        p2 = commit_file(self.repo, "src.txt", "hello\n", "pr head")
+        git(self.repo, "checkout", "-q", "main")
+        git(self.repo, "-c", "user.name=t", "-c", "user.email=t@e", "merge", "--no-ff", "-qm", "merge", "feature")
+        return git(self.repo, "rev-parse", "HEAD"), p2
+
+    def test_parent_success_from_pull_request_run_is_not_evidence(self):
+        head, p2 = self.merge_with_equal_tree()
+        r = self.run_script({
+            head: {"check_runs": []},
+            p2: {"check_runs": [check_run()]},
+            "suites": {str(suite_id(p2)): runs_of(wf_run(p2, event="pull_request", branch="feature"))},
+        })
+        self.assertEqual((r.returncode, r.stdout), (0, "not_checked parent_not_passed\n"))
+
+    def test_parent_success_from_push_of_train_branch_is_evidence(self):
+        head, p2 = self.merge_with_equal_tree()
+        r = self.run_script({
+            head: {"check_runs": []},
+            p2: {"check_runs": [check_run()]},
+            "suites": {str(suite_id(p2)): runs_of(wf_run(p2, branch="train/x"))},
+        })
+        self.assertEqual((r.returncode, r.stdout), (0, f"checked {p2}\n"))
+
+    def test_parent_success_from_push_of_other_branch_is_not_evidence(self):
+        head, p2 = self.merge_with_equal_tree()
+        for branch in ("feature", "trains/x", "train", "maintenance"):
+            with self.subTest(branch=branch):
+                r = self.run_script({
+                    head: {"check_runs": []},
+                    p2: {"check_runs": [check_run()]},
+                    "suites": {str(suite_id(p2)): runs_of(wf_run(p2, branch=branch))},
+                })
+                self.assertEqual((r.returncode, r.stdout), (0, "not_checked parent_not_passed\n"))
+
+    def test_runs_lookup_failure_or_empty_answer_never_passes(self):
+        head, p2 = self.merge_with_equal_tree()
+        cases = [
+            ("fail", "not_checked read_failed\n"),
+            ("bad_json", "not_checked read_failed\n"),
+            ({"workflow_runs": "x"}, "not_checked read_failed\n"),
+            ({"total_count": 0, "workflow_runs": []}, "not_checked parent_not_passed\n"),
+            ({"workflow_runs": []}, "not_checked read_failed\n"),
+            ({"total_count": True, "workflow_runs": [wf_run(p2)]}, "not_checked read_failed\n"),
+            ({"total_count": "1", "workflow_runs": [wf_run(p2)]}, "not_checked read_failed\n"),
+            ({"total_count": 2, "workflow_runs": [wf_run(p2)]}, "not_checked parent_not_passed\n"),
+            ({"total_count": 1, "workflow_runs": []}, "not_checked parent_not_passed\n"),
+            ({}, "not_checked read_failed\n"),
+        ]
+        for answer, expected in cases:
+            with self.subTest(answer=answer):
+                r = self.run_script({
+                    head: {"check_runs": []},
+                    p2: {"check_runs": [check_run()]},
+                    "suites": {str(suite_id(p2)): answer},
+                })
+                self.assertEqual((r.returncode, r.stdout), (0, expected))
+
+    def test_several_workflow_runs_never_pass(self):
+        head, p2 = self.merge_with_equal_tree()
+        r = self.run_script({
+            head: {"check_runs": []},
+            p2: {"check_runs": [check_run()]},
+            "suites": {str(suite_id(p2)): runs_of(wf_run(p2), wf_run(p2))},
+        })
+        self.assertEqual((r.returncode, r.stdout), (0, "not_checked parent_not_passed\n"))
+
+    def test_run_of_another_sha_or_missing_suite_never_passes(self):
+        head, p2 = self.merge_with_equal_tree()
+        r = self.run_script({
+            head: {"check_runs": []},
+            p2: {"check_runs": [check_run()]},
+            "suites": {str(suite_id(p2)): runs_of(wf_run(head))},
+        })
+        self.assertEqual((r.returncode, r.stdout), (0, "not_checked parent_not_passed\n"))
+        r = self.run_script({head: {"check_runs": []}, p2: {"check_runs": [check_run() | {"check_suite": None}]}})
+        self.assertEqual((r.returncode, r.stdout), (0, "not_checked read_failed\n"))
+
+    def test_run_of_another_suite_or_without_suite_never_passes(self):
+        head, p2 = self.merge_with_equal_tree()
+        other = dict(wf_run(p2, suite=suite_id(p2) + 1))
+        missing = {k: v for k, v in wf_run(p2).items() if k != "check_suite_id"}
+        for run in (other, missing, wf_run(p2, suite=True), wf_run(p2, suite=suite_id(p2) + 0.0000000001), wf_run(p2, suite=float(suite_id(p2)))):
+            with self.subTest(run=run):
+                r = self.run_script({
+                    head: {"check_runs": []},
+                    p2: {"check_runs": [check_run()]},
+                    "suites": {str(suite_id(p2)): runs_of(run)},
+                })
+                self.assertEqual((r.returncode, r.stdout), (0, "not_checked parent_not_passed\n"))
+
+    def test_rust_in_progress_or_float_ids_never_pass(self):
+        head = commit_file(self.repo, "src.txt", "v1\n", "v1")
+        cases = [
+            [check_run(run_id=1) | {"completed_at": "2026-01-01T00:10:00Z"},
+             check_run(status="in_progress", conclusion=None, run_id=2) | {"started_at": "2026-01-02T00:00:00Z"}],
+            [check_run(app_id=15368.0)],
+            [check_run() | {"check_suite": {"id": float(suite_id(head))}}],
+        ]
+        for runs in cases:
+            with self.subTest(runs=runs):
+                r = self.run_script({head: {"check_runs": runs}})
+                self.assertEqual(r.returncode, 0)
+                self.assertIn(r.stdout, ("not_checked not_passed\n", "not_checked read_failed\n"))
+
+    def test_push_run_that_itself_skipped_is_not_evidence(self):
+        # A push success whose own run skipped the tree (no successful lint in its suite) never
+        # carries a skip on: only a run that tested the tree is evidence.
+        head, p2 = self.merge_with_equal_tree()
+        s = suite_id(p2)
+        cases = [
+            ({"total_count": 0, "check_runs": []}, "not_checked parent_not_passed\n"),
+            ({"total_count": 1, "check_runs": [lint_run(s, conclusion="skipped")]}, "not_checked parent_not_passed\n"),
+            ({"total_count": 1, "check_runs": [lint_run(s, conclusion="failure")]}, "not_checked parent_not_passed\n"),
+            ({"total_count": 1, "check_runs": [lint_run(s, status="in_progress", conclusion=None)]}, "not_checked parent_not_passed\n"),
+            ({"total_count": 1, "check_runs": [lint_run(s + 1)]}, "not_checked parent_not_passed\n"),
+            ({"total_count": 1, "check_runs": [lint_run(s, app_id=1)]}, "not_checked parent_not_passed\n"),
+            ({"total_count": 1, "check_runs": [lint_run(s, app_id=15368.0)]}, "not_checked parent_not_passed\n"),
+            ({"total_count": 1, "check_runs": [lint_run(float(s))]}, "not_checked parent_not_passed\n"),
+            ({"total_count": 2, "check_runs": [
+                lint_run(s, run_id=1) | {"started_at": "2026-01-01T00:00:00Z", "completed_at": "2026-01-01T00:10:00Z"},
+                lint_run(s, status="in_progress", conclusion=None, run_id=2) | {"started_at": "2026-01-02T00:00:00Z"},
+            ]}, "not_checked parent_not_passed\n"),
+            ({"total_count": 2, "check_runs": [
+                lint_run(s, run_id=1) | {"completed_at": "2026-01-01T00:00:00Z"},
+                lint_run(s, conclusion="failure", run_id=2) | {"completed_at": "2026-01-02T00:00:00Z"},
+            ]}, "not_checked parent_not_passed\n"),
+            ({"total_count": 2, "check_runs": [
+                lint_run(s, conclusion="failure", run_id=1) | {"completed_at": "2026-01-01T00:00:00Z"},
+                lint_run(s, run_id=2) | {"completed_at": "2026-01-02T00:00:00Z"},
+            ]}, f"checked {p2}\n"),
+            ("fail", "not_checked read_failed\n"),
+            ("bad_json", "not_checked read_failed\n"),
+            ({"check_runs": "x"}, "not_checked read_failed\n"),
+        ]
+        for answer, expected in cases:
+            with self.subTest(answer=answer):
+                r = self.run_script({
+                    head: {"check_runs": []},
+                    p2: {"check_runs": [check_run()]},
+                    "lint": {str(s): answer},
+                })
+                self.assertEqual((r.returncode, r.stdout), (0, expected))
+
+    def test_head_success_from_pull_request_run_is_not_checked(self):
+        head = commit_file(self.repo, "src.txt", "v1\n", "v1")
+        r = self.run_script({
+            head: {"check_runs": [check_run()]},
+            "suites": {str(suite_id(head)): runs_of(wf_run(head, event="pull_request", branch="feature"))},
+        })
+        self.assertEqual((r.returncode, r.stdout), (0, "not_checked not_passed\n"))
+        r = self.run_script({
+            head: {"check_runs": [check_run()]},
+            "suites": {str(suite_id(head)): runs_of(wf_run(head, event="workflow_dispatch"))},
+        })
+        self.assertEqual((r.returncode, r.stdout), (0, "not_checked not_passed\n"))
+
 
 class WorkflowTextTest(unittest.TestCase):
     """Text-level checks of .github/workflows/rust.yml against R1, R5 and R6 (no PyYAML)."""
@@ -346,6 +573,7 @@ class WorkflowTextTest(unittest.TestCase):
         self.assertIn("contents: read", perms)
         self.assertIn("checks: read", perms)
         self.assertIn("pull-requests: read", perms)
+        self.assertIn("actions: read", perms)
         self.assertNotIn(": write", perms)
 
         on_block = "\n".join(top_section(self.text, "on"))

@@ -62,6 +62,7 @@ if [ -f "$here/then" ]; then bash "$here/then" > "$here/then.out" 2> "$here/then
 if [ -e "$here/wait" ]; then for _ in $(seq 600); do [ -e "$here/go" ] && break; sleep 0.1; done; fi
 sid=; prev=; for a in "$@"; do case "$prev" in --session-id|--resume) sid=$a ;; esac; prev=$a; done
 printf '{"type":"system","subtype":"init","session_id":"%s","mcp_servers":[]}\n' "$sid"
+printf '{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"true"}}]},"session_id":"%s"}\n' "$sid"
 printf '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"Verdict: accept","session_id":"%s","usage":{"input_tokens":1,"output_tokens":1},"permission_denials":[]}\n' "$sid"
 "#;
 
@@ -2265,11 +2266,12 @@ fn r20_without_hosts_pc_the_door_is_asked_and_answers_here() {
 }
 
 /// The keys of a row the door appends from a stage's report (`specs/ap/check.md` R15).
-const REPORTED_KEYS: [&str; 20] = [
+const REPORTED_KEYS: [&str; 21] = [
     "command",
     "dir",
     "end",
     "exit",
+    "failed_tests",
     "head",
     "head_reported",
     "host",
@@ -2384,6 +2386,7 @@ fn r20_a_check_run_here_under_the_door_leaves_one_row_through_the_door() {
         let mut keys = keys;
         keys.sort_unstable();
         assert_eq!(keys, REPORTED_KEYS, "{row}");
+        assert_eq!(row["failed_tests"], Value::Null, "{row}");
         assert_eq!(
             (&row["host"], &row["reported_by"], &row["run"]),
             (&json!("local"), &json!("stage"), &run)

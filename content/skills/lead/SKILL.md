@@ -24,7 +24,7 @@ Count real domain use, not paperwork/merges; else unmeasured. Apply **Harness Me
 - Analysis & Design (HOW): measure first (`ont fn cost`, `flow`, `share`), read corpus routes (ROUTES.md), write Git-versioned `docs/designs/<topic>.md` via `ap intent` `design` (`references/judging.md` section 1).
 - Spec (WHAT): Adaptive SDD for `High`-risk work (engine, schema, security, deploy, guarded) — EARS contract in `specs/` (`contract`, `kind` `instructions`), citing ROUTES.md (`OFFICIAL-DOCS.md` section 4) as `path:line` (`- R<n> [draft]:` for spec-first `specs/ap/*.md` PRs), or cite `<path>#R<n>`. Dual entry: `Requirements-First` or `Design-First`.
 - Plan and pages: route by risk tier (`Low`: 1-pass + `ap check` + CI; `Medium`: concise intent + tests + one diff review <=3 rounds, no page writer/look; `High`: contract/spec + `ont schema plan` + one cross-family diff review). Write pages yourself via `ap unit add` (`references/unit-page.md`); `references/page-looks.md` only for `High` review/triage.
-- Hand over: next action in intent notes (`ap intent` `note`), nothing running.
+- Hand over: each wave as `references/design-session.md` says; next action in intent notes (`ap intent` `note`), nothing running.
 
 ### Execution mode
 
@@ -51,14 +51,14 @@ Count real domain use, not paperwork/merges; else unmeasured. Apply **Harness Me
 | Mid-course | Goes to | Answer |
 | --- | --- | --- |
 | Objective change, irreversible step, passed budget | User | One typed message via `ap request` |
-| Design gap or contract contradiction | Design owner | One message (<=5 Qs); one `notes` line |
+| Design gap, contract contradiction, design-invariant change | Design owner | `ask_question` to `design_lead`; defer the unit, go on |
 | Wrong scope, platform defect, changed requirement inside objective | Execution Lead | `references/page-looks.md` section 4 |
 
 Bounds: diff review <=3 rounds; workaround <=24 h; cause in 3 units -> finding; report unit blocked 4 h unasked; notify at 100% budget, hold at 150%.
 
 ## 4. Where the state is
 
-Store is home (questions, results: `references/judging.md` section 7): lessons as `finding` (`kind: lesson`); pages via `ap unit amend`; user words via `ap request`; incidents/holds/principles via `ont action apply` (`role: lead`: `open_finding`, `set_hold`, `record_principle`); orchestrator WAL/rules via `ap orchestrate`; release plans via `ap deliver plan`. Read `principles`/`bottlenecks` via `ont render`. Claude Code code mode: one turn = one script (`CLI-RUNTIMES.md` section 12). End session when idle. Next Lead may replace decisions with reason; user ones/holds stay.
+Store is home (questions, results: `references/judging.md` section 7): lessons as `finding` (`kind: lesson`); pages via `ap unit amend`; user words via `ap request`; incidents/holds/principles via `ont action apply` (`role: lead`: `open_finding`, `set_hold`, `record_principle`); orchestrator WAL/rules via `ap orchestrate`; release plans via `ap deliver plan`. Read `principles`/`bottlenecks` via `ont render`. Next Lead may replace decisions with reason; user ones/holds stay.
 
 - Ask the function before the file; apply its next as given or refuse with a reason.
 - A question to the design Lead or owner is an object: `ont action apply` `ask_question` with a default, never a QUESTIONS section; results: `ap wave result <wave> --text`.

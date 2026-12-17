@@ -185,6 +185,43 @@ class StorageScalingTests(unittest.TestCase):
             "host/poison PATH ont was invoked instead of explicit --ont",
         )
 
+    @staticmethod
+    def _write_fake_remote_tools(bin_dir: Path) -> None:
+        """A fake rclone over a directory (<name>:<path> is $TEST_REMOTE/<name>/<path>) and a fake gpg."""
+        rclone = bin_dir / "rclone"
+        rclone.write_text(
+            """#!/usr/bin/env bash
+set -euo pipefail
+dir() { printf '%s/%s/%s' "$TEST_REMOTE" "${1%%:*}" "${1#*:}"; }
+case "$1" in
+  lsf)
+    shift; dest=""
+    while [ $# -gt 0 ]; do case "$1" in --format|--hash) shift 2 ;; --*) shift ;; *) dest=$1; shift ;; esac; done
+    d=$(dir "$dest"); [ -d "$d" ] || exit 3
+    for f in "$d"/*; do
+      [ -f "$f" ] || continue
+      printf '%s;%s;%s\\n' "$(md5sum < "$f" | cut -d' ' -f1)" "$(stat -c %s "$f")" "$(basename "$f")"
+    done ;;
+  copyto) t=$(dir "$3"); mkdir -p "$(dirname "$t")"; cp "$2" "$t" ;;
+  *) exit 9 ;;
+esac
+""",
+            encoding="utf-8",
+        )
+        gpg = bin_dir / "gpg"
+        gpg.write_text(
+            """#!/usr/bin/env bash
+out=""; last=""
+while [ $# -gt 0 ]; do
+  case "$1" in --output) out=$2; shift 2 ;; *) last=$1; shift ;; esac
+done
+{ printf 'FAKEPGP\\n'; cat -- "$last"; } > "$out"
+""",
+            encoding="utf-8",
+        )
+        for tool in (rclone, gpg):
+            tool.chmod(0o755)
+
     def test_archive_export_checksum_and_prune_preserves_heads(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -263,6 +300,19 @@ class StorageScalingTests(unittest.TestCase):
             self.assertEqual(json.loads(refused.stdout)["code"], "prune_requires_confirm")
 
             # 3. --prune --confirm deletes archived rows, preserves all heads, passes FK check; VACUUM only with --vacuum.
+            # Pruning needs an off-host remote: a fake backup config over fake rclone and gpg (a directory as the remote).
+            fake_bin = root / "fake-bin"
+            fake_bin.mkdir()
+            remote_root = root / "remote"
+            remote_root.mkdir()
+            self._write_fake_remote_tools(fake_bin)
+            recipient = root / "recipient.asc"
+            recipient.write_text("PUBLIC KEY\n", encoding="utf-8")
+            backup_cfg = root / "backup.json"
+            backup_cfg.write_text(json.dumps({"remote": "r:enc", "recipient": str(recipient)}), encoding="utf-8")
+            prune_env = dict(self.isolated_env)
+            prune_env["PATH"] = f"{fake_bin}{os.pathsep}{prune_env.get('PATH', '')}"
+            prune_env["TEST_REMOTE"] = str(remote_root)
             pruned = subprocess.run(
                 [
                     sys.executable,
@@ -275,12 +325,15 @@ class StorageScalingTests(unittest.TestCase):
                     str(out_dir),
                     "--prune",
                     "--confirm",
+                    "--backup-config",
+                    str(backup_cfg),
                     "--now",
                     str(NOW),
                 ],
                 capture_output=True,
                 text=True,
                 check=False,
+                env=prune_env,
             )
             self.assertEqual(pruned.returncode, 0, pruned.stdout + pruned.stderr)
             pres = json.loads(pruned.stdout)

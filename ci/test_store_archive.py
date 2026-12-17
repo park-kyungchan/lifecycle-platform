@@ -172,10 +172,26 @@ echo "DECOY_RCLONE_SECRET" >&2
 echo "rclone $*" >> "$TEST_REMOTE/calls.log"
 dir() { printf '%s/%s/%s' "$TEST_REMOTE" "${1%%:*}" "${1#*:}"; }
 case "$1" in
-  lsf) d=$(dir "$2"); [ -d "$d" ] || exit 3; [ -z "${FAKE_RCLONE_FAIL_LSF:-}" ] || exit 1; ls -1 "$d" ;;
+  lsf)  # lsf [--format X] [--hash X] [--files-only] <dest>: one line md5;size;name a file
+    shift; dest=""; fmt=""
+    while [ $# -gt 0 ]; do case "$1" in --format) fmt=$2; shift 2 ;; --hash|--include) shift 2 ;; --*) shift ;; *) dest=$1; shift ;; esac; done
+    d=$(dir "$dest"); [ -d "$d" ] || exit 3; [ -z "${FAKE_RCLONE_FAIL_LSF:-}" ] || exit 1
+    for f in "$d"/*; do
+      [ -f "$f" ] || continue
+      [ -n "$fmt" ] || { basename "$f"; continue; }
+      h=$(md5sum < "$f" | cut -d' ' -f1); [ -z "${FAKE_RCLONE_EMPTY_HASH:-}" ] || h=""
+      printf '%s;%s;%s\\n' "$h" "$(stat -c %s "$f")" "$(basename "$f")"
+    done ;;
   copyto)
     [ -z "${FAKE_RCLONE_FAIL_COPY:-}" ] || exit 1
-    if [[ "$2" == /* ]]; then t=$(dir "$3"); mkdir -p "$(dirname "$t")"; cp "$2" "$t"; else cp "$(dir "$2")" "$3"; fi ;;
+    if [[ "$2" == /* ]]; then
+      [ -z "${FAKE_RCLONE_DROP_COPY:-}" ] || exit 0   # reports success, copies nothing
+      t=$(dir "$3"); mkdir -p "$(dirname "$t")"; cp "$2" "$t"
+      case "${FAKE_RCLONE_TAMPER:-}" in
+        size) printf 'x' >> "$t" ;;
+        md5) printf 'Z' | dd of="$t" bs=1 count=1 conv=notrunc 2> /dev/null ;;
+      esac
+    else cp "$(dir "$2")" "$3"; fi ;;
   *) exit 9 ;;
 esac
 """,
@@ -209,6 +225,19 @@ exit 0
         self.env["TEST_REMOTE"] = str(self.remote)
         self.remote.mkdir()
         self.addCleanup(lambda: self.assertFalse(self.poison.exists(), "ont was invoked"))
+        # The settings every pruning run of these tests passes: a remote on the fake rclone and a recipient file.
+        recipient = self.tmp / "default-recipient.asc"
+        recipient.write_text("PUBLIC KEY\n", encoding="utf-8")
+        self.cfg = self.tmp / "default-backup.json"
+        self.cfg.write_text(json.dumps({"remote": "r:enc", "recipient": str(recipient)}), encoding="utf-8")
+        self.dest = self.remote / "r" / "enc" / "store-archive"
+
+    def with_config(self, args) -> list:
+        """The arguments of a pruning run get the fake backup settings unless they carry their own."""
+        args = list(args)
+        if "--prune" in args and "--confirm" in args and "--backup-config" not in args:
+            args += ["--backup-config", str(self.cfg)]
+        return args
 
     def run_tool(self, *args, extra_env=None) -> subprocess.CompletedProcess:
         env = dict(self.env)
@@ -222,7 +251,7 @@ exit 0
         )
 
     def archive(self, db: Path, out: Path, *extra, now=NOW) -> tuple[int, dict]:
-        proc = self.run_tool("--store", str(db), "--out", str(out), "--now", str(now), *extra)
+        proc = self.run_tool("--store", str(db), "--out", str(out), "--now", str(now), *self.with_config(extra))
         self.assertNotIn("DECOY", proc.stdout + proc.stderr)
         lines = proc.stdout.splitlines()
         self.assertEqual(len(lines), 1, proc.stdout + proc.stderr)
@@ -231,7 +260,9 @@ exit 0
     def in_process(self, argv: list[str], tool=None, **patches) -> tuple[int, dict]:
         tool = tool or load_tool()
         out = io.StringIO()
+        argv = self.with_config(argv)
         with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.dict(os.environ, {"PATH": self.env["PATH"], "TEST_REMOTE": str(self.remote)}))
             for name, value in patches.items():
                 stack.enter_context(mock.patch.object(tool, name, value))
             stack.enter_context(contextlib.redirect_stdout(out))
@@ -523,7 +554,7 @@ class ArchiveTests(Base):
             self.assertEqual((dest / f"{name}.gpg").read_bytes(), b"FAKEPGP\n" + (out / name).read_bytes())
         self.assertFalse(list(out.glob(".enc.*")))
 
-        # The next run copies only its own new files; one without a recipient fails after the prune (exit 3).
+        # Each run copies and verifies its own files (and earlier ones the remote lacks); one without a recipient exits 3.
         code, res = self.archive(db, out, "--prune", "--confirm", "--backup-config", str(cfg), now=NOW + DAY)
         self.assertEqual((code, res["off_host"]["copied"]), (0, 6))
         cfg.write_text(json.dumps({"remote": "r:enc"}), encoding="utf-8")
@@ -549,6 +580,189 @@ class ArchiveTests(Base):
         cfg.write_text("{}", encoding="utf-8")
         code, res = self.archive(db, fresh, "--backup-config", str(cfg))
         self.assertEqual((code, res["off_host"]["remote"]), (0, "none"))
+
+    # --- the off-host copy and its verification come before the prune; a cut prune resumes from its marker
+
+    def prune_run(self, db: Path, out: Path, extra_env=None, now=NOW) -> tuple[int, dict]:
+        proc = self.run_tool("--store", str(db), "--out", str(out), "--now", str(now),
+                             *self.with_config(["--prune", "--confirm"]), extra_env=extra_env)
+        self.assertNotIn("DECOY", proc.stdout + proc.stderr)
+        self.assertEqual(len(proc.stdout.splitlines()), 1, proc.stdout + proc.stderr)
+        return proc.returncode, json.loads(proc.stdout)
+
+    def archive_files(self, out: Path) -> list[str]:
+        return sorted(p.name for p in out.iterdir() if p.is_file() and not p.name.startswith(".") and p.name != "prune-pending.json")
+
+    def assert_nothing_pruned(self, db, out, before, code, res, want_code):
+        self.assertEqual((code, res["status"], res["code"]), (3, "failed", want_code), res)
+        self.assertEqual(res["pruned_counts"], {t: 0 for t in TABLES})
+        self.assertNotEqual(res["mode"], "pruned")
+        self.assertEqual(table_rows(db), before)
+        self.assertFalse((out / "prune-pending.json").exists())
+        self.assertFalse(list(out.glob(".enc.*")))
+        self.assertEqual(len([n for n in self.archive_files(out) if n.endswith(".jsonl.gz")]), 4)  # files stay
+
+    def test_a_failed_copy_prunes_nothing(self):
+        for label, env, want in (
+            ("copy", {"FAKE_RCLONE_FAIL_COPY": "1"}, "remote_copy_failed"),
+            ("encrypt", {"FAKE_GPG_FAIL": "1"}, "encrypt_failed"),
+            ("listing", {"FAKE_RCLONE_FAIL_LSF": "1"}, "remote_list_failed"),
+        ):
+            with self.subTest(label):
+                db, out = self.tmp / f"{label}.sqlite", self.tmp / f"archive-{label}"
+                make_store(db, [(1, 10, DIGEST["a"], '{"n":1}')])
+                before = table_rows(db)
+                code, res = self.prune_run(db, out, env)
+                self.assert_nothing_pruned(db, out, before, code, res, want)
+                # The next run, the remote answering, copies, verifies and prunes the same rows.
+                code, res = self.prune_run(db, out, now=NOW + 60)
+                self.assertEqual((code, res["off_host"]["code"]), (0, None), res)
+                self.assertEqual(seqs(db, "fn_calls", "seq"), [])
+                self.assertFalse((out / "prune-pending.json").exists())
+
+    def test_a_copy_with_a_wrong_size_or_md5_prunes_nothing(self):
+        for label, env in (
+            ("size", {"FAKE_RCLONE_TAMPER": "size"}),
+            ("md5", {"FAKE_RCLONE_TAMPER": "md5"}),
+            ("empty_hash", {"FAKE_RCLONE_EMPTY_HASH": "1"}),
+            ("missing_name", {"FAKE_RCLONE_DROP_COPY": "1"}),
+        ):
+            with self.subTest(label):
+                db, out = self.tmp / f"{label}.sqlite", self.tmp / f"archive-{label}"
+                make_store(db, [(1, 10, DIGEST["a"], '{"n":1}')])
+                before = table_rows(db)
+                code, res = self.prune_run(db, out, env)
+                self.assert_nothing_pruned(db, out, before, code, res, "remote_verify_failed")
+
+        # Verified means size and MD5 of the encrypted file, as one listing shows them.
+        db, out = self.tmp / "ok.sqlite", self.tmp / "archive-ok"
+        make_store(db, [(1, 10, DIGEST["a"], '{"n":1}')])
+        code, res = self.prune_run(db, out)
+        self.assertEqual((code, res["off_host"]), (0, {"remote": "copied", "code": None, "copied": 6}), res)
+        self.assertIn("rclone lsf --format hsp --hash MD5 --files-only", (self.remote / "calls.log").read_text())
+        self.assertEqual(seqs(db, "fn_calls", "seq"), [])
+        self.assertFalse((out / "prune-pending.json").exists())
+
+    def cut_prune(self, db: Path, out: Path, after_transactions: int = 1) -> dict:
+        """A prune that stops after its first transaction (the busy store of a later batch), the rest left to the marker."""
+        tool = load_tool()
+
+        class Cut(tool.Pruner):
+            def batch(self, rows, work):
+                if self.transactions >= after_transactions:
+                    raise tool.PruneStopped("store_busy", "cut between two transactions")
+                return super().batch(rows, work)
+
+        code, res = self.in_process(
+            ["--store", str(db), "--out", str(out), "--now", str(NOW), "--prune", "--confirm"], tool=tool, Pruner=Cut
+        )
+        self.assertEqual((code, res["code"], res["transactions"]), (5, "store_busy", after_transactions), res)
+        return res
+
+    def test_a_prune_cut_between_transactions_resumes_from_its_marker(self):
+        db, out = self.tmp / "work.sqlite", self.tmp / "archive"
+        a = DIGEST["a"]
+        make_store(db, [(1, 10, a, '{"n":1}'), (2, 9, DIGEST["b"], '{"n":2}')])
+        res = self.cut_prune(db, out)
+        # action_edits went in the one transaction; the rest stays, and the marker holds it.
+        self.assertEqual(res["pruned_counts"], {"history": 0, "action_log": 0, "action_edits": 2, "fn_calls": 0})
+        self.assertEqual((seqs(db, "history", "sequence"), seqs(db, "action_log", "seq")), ([1, 2, 3], [1, 2]))
+        marker_path = out / "prune-pending.json"
+        text = marker_path.read_text(encoding="utf-8")
+        self.assertNotIn("DECOY", text)
+        marker = json.loads(text)
+        stem = Path(res["files"]["manifest"]).name[: -len(".manifest.json")]
+        self.assertEqual(marker["stem"], stem)
+        self.assertEqual(marker["keys"]["fn_calls"], [[1], [2]])
+        self.assertEqual(marker["keys"]["history"], [[1]])
+        self.assertEqual(sorted(e["name"] for e in marker["remote"]), [f"{n}.gpg" for n in self.archive_files(out)])
+        for e in marker["remote"]:
+            data = (self.dest / e["name"]).read_bytes()
+            self.assertEqual((e["size"], e["md5"]), (len(data), hashlib.md5(data).hexdigest()), e["name"])
+        self.assertFalse(list(out.glob(".prune-pending.json.*")))
+
+        # An engine call that repeats the text of row 1 arrives before the next run: the kept rules still hold.
+        con = sqlite3.connect(str(db))
+        fn_call(con, 30, 0, a, None)
+        con.commit()
+        con.close()
+
+        code, res = self.prune_run(db, out, now=NOW + 60)
+        self.assertEqual(code, 0, res)
+        self.assertEqual(
+            res["resumed"],
+            {"stem": stem, "pruned_counts": {"history": 1, "action_log": 1, "action_edits": 0, "fn_calls": 1}},
+        )
+        self.assertFalse(marker_path.exists())
+        self.assertEqual(seqs(db, "history", "sequence"), [2, 3])
+        self.assertEqual(seqs(db, "action_log", "seq"), [2])
+        self.assertEqual(seqs(db, "fn_calls", "seq"), [1, 30])  # row 2 went; row 1 is the text row row 30 resolves
+        self.assertEqual(fk_check(db), [])
+        # The run after the resume ran as usual: its own archive is copied and verified.
+        self.assertEqual(res["off_host"]["code"], None)
+        self.assertNotEqual(res["files"]["manifest"], str(out / f"{stem}.manifest.json"))
+        # A clean run has nothing to resume.
+        code, res = self.prune_run(db, out, now=NOW + 120)
+        self.assertEqual((code, res["resumed"]), (0, None))
+
+    def test_a_marker_that_the_remote_contradicts_or_that_cannot_be_read_deletes_nothing(self):
+        db, out = self.tmp / "work.sqlite", self.tmp / "archive"
+        make_store(db, [(1, 10, DIGEST["a"], '{"n":1}')])
+        self.cut_prune(db, out)
+        before = table_rows(db)
+        marker_path = out / "prune-pending.json"
+        marker_text = marker_path.read_text(encoding="utf-8")
+        victim = next(self.dest.glob("*.fn_calls.jsonl.gz.gpg"))
+        original = victim.read_bytes()
+
+        for label, change in (
+            ("md5", lambda: victim.write_bytes(b"Z" + original[1:])),
+            ("size", lambda: victim.write_bytes(original + b"x")),
+            ("missing", lambda: victim.unlink()),
+        ):
+            with self.subTest(label):
+                change()
+                code, res = self.prune_run(db, out, now=NOW + 60)
+                self.assertEqual((code, res["code"]), (3, "remote_verify_failed"), res)
+                self.assertEqual(table_rows(db), before)
+                self.assertEqual(marker_path.read_text(encoding="utf-8"), marker_text)
+                victim.write_bytes(original)
+
+        for label, bad in (("garbage", "not json"), ("wrong_shape", '{"version":1,"stem":"x"}'), ("empty", "")):
+            with self.subTest(label):
+                marker_path.write_text(bad, encoding="utf-8")
+                code, res = self.prune_run(db, out, now=NOW + 60)
+                self.assertEqual((code, res["status"], res["code"]), (4, "error", "marker_invalid"), res)
+                self.assertEqual(table_rows(db), before)
+                self.assertEqual(marker_path.read_text(encoding="utf-8"), bad)
+
+        marker_path.write_text(marker_text, encoding="utf-8")
+        code, res = self.prune_run(db, out, now=NOW + 60)
+        self.assertEqual((code, res["resumed"]["pruned_counts"]["fn_calls"]), (0, 1), res)
+        self.assertEqual(seqs(db, "fn_calls", "seq"), [])
+        self.assertFalse(marker_path.exists())
+
+    def test_prune_without_an_off_host_remote_is_refused(self):
+        db, out = self.tmp / "work.sqlite", self.tmp / "archive"
+        make_store(db, [(1, 10, DIGEST["a"], '{"n":1}')])
+        before = table_rows(db)
+        empty = self.tmp / "empty.json"
+        empty.write_text("{}", encoding="utf-8")
+        for label, extra in (("no_config", []), ("empty_remote", ["--backup-config", str(empty)]),
+                             ("missing_file", ["--backup-config", str(self.tmp / "absent.json")])):
+            with self.subTest(label):
+                proc = self.run_tool("--store", str(db), "--out", str(out), "--now", str(NOW), "--prune", "--confirm", *extra)
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                self.assertEqual(len(proc.stdout.splitlines()), 1)
+                self.assertEqual(json.loads(proc.stdout)["code"], "off_host_required")
+                self.assertEqual(table_rows(db), before)
+                self.assertFalse(out.exists())
+        # Refused before the store is opened: a store that is not there is the same refusal, not exit 1.
+        proc = self.run_tool("--store", str(self.tmp / "none.sqlite"), "--out", str(out), "--prune", "--confirm")
+        self.assertEqual((proc.returncode, json.loads(proc.stdout)["code"]), (2, "off_host_required"))
+        # Without --prune no remote is needed.
+        code, res = self.archive(db, out)
+        self.assertEqual((code, res["mode"], res["off_host"]), (0, "export_only", None))
 
     def test_service_and_timer(self):
         service = SERVICE.read_text(encoding="utf-8").splitlines()
