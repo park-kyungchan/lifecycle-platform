@@ -73,6 +73,8 @@ const CHECK_SECONDS: &str = "300";
 const CALL_MS: u64 = 330_000;
 const FETCH_MS: u64 = 120_000;
 const OUTPUT_TAIL: usize = 2000;
+/// The most bytes of a failed invariant's output that `ready` reads whole for its failed tests (R26).
+const NAMED_BYTES: u64 = 16 << 20;
 /// The states `systemctl is-active` answers while something of a unit may live.
 const ALIVE: [&str; 5] = [
     "active",
@@ -2163,7 +2165,7 @@ fn on_base(
     u: &Value,
 ) -> Result<(Value, Vec<Value>), Failure> {
     let Some(repository) = u["repository"].as_str().filter(|r| !r.is_empty()) else {
-        return checks_on_base(s, u, None, None);
+        return checks_judged(s, u, None, None);
     };
     // The fetch, then the citations on the base (R46), the cited clauses (R63), then the copy and
     // the checks.
@@ -2171,7 +2173,7 @@ fn on_base(
     let base = fetch(s, &clone)?;
     citations_judged(s, store, u, &clone, &base)?;
     clauses_judged(s, u, &clone, &base)?;
-    checks_on_base(s, u, Some(&clone), Some(&base))
+    checks_judged(s, u, Some((repository, &clone)), Some(&base))
 }
 /// The criteria of the store's `ready_unit` on the page itself, in the store's order, judged from the
 /// unit as read (`ap unit review`, `specs/ap/unit-review.md` R23): the first that fails, with every
@@ -2203,6 +2205,29 @@ pub(super) fn checks_on_base(
     clone: Option<&str>,
     fetched: Option<&str>,
 ) -> Result<(Value, Vec<Value>), Failure> {
+    checks_run(s, u, clone.map(|c| ("", c)), fetched, false)
+}
+/// The checks of `ready` (R23 to R27): `checks_on_base`, with `at` the repository and its clone, and
+/// the base check of an invariant's named failures (R26).
+fn checks_judged(
+    s: &mut impl System,
+    u: &Value,
+    at: Option<(&str, &str)>,
+    fetched: Option<&str>,
+) -> Result<(Value, Vec<Value>), Failure> {
+    checks_run(s, u, at, fetched, true)
+}
+/// The checks of `u` on the base, `at` the repository and its clone; with `known`, an invariant that
+/// fails on the base only in tests that fail again there alone, on a base whose required CI is green,
+/// passes with `known_base_failures` (R26).
+fn checks_run(
+    s: &mut impl System,
+    u: &Value,
+    at: Option<(&str, &str)>,
+    fetched: Option<&str>,
+    known: bool,
+) -> Result<(Value, Vec<Value>), Failure> {
+    let clone = at.map(|a| a.1);
     let scratch = Scratch::new(s)?;
     let dir = scratch.at("base");
     let base = match clone {
@@ -2238,15 +2263,44 @@ pub(super) fn checks_on_base(
             (Some(0), _) | (Some(_), "fails_on_base") => None,
             (Some(_), _) => Some("invariant_fails_on_base"),
         };
+        let mut entry = json!({"index": index, "kind": kind, "status": status, "seconds": seconds});
+        let named = match (code, at, base.is_empty()) {
+            (Some("invariant_fails_on_base"), Some((repo, clone)), false) if known => {
+                named_on_base(s, (repo, clone, base), (&dir, &output), &scratch)
+            }
+            _ => None,
+        };
+        if let Some(names) = named {
+            entry["known_base_failures"] = json!(names);
+            checks.push(entry);
+            continue;
+        }
         if let Some(code) = code {
             let detail = json!({"index": index, "kind": kind, "check": check, "status": status,
                 "output": tail(&output)});
             return Err(fail(code, "acceptance", detail));
         }
-        checks.push(json!({"index": index, "kind": kind, "status": status, "seconds": seconds}));
+        checks.push(entry);
     }
     drop(scratch);
     Ok((json!(base), checks))
+}
+/// The known base failures of an invariant check that failed on the base `commit` of `repo` (R26): its
+/// output read whole when it holds at most `NAMED_BYTES` (a longer one is judged by its tail alone and
+/// waives nothing), then judged as `specs/ap/unit-run.md` R56 and R57 judge a head's failure.
+fn named_on_base(
+    s: &mut impl System,
+    (repo, clone, commit): (&str, &str, &str),
+    (dir, output): (&str, &str),
+    scratch: &Scratch,
+) -> Option<Vec<String>> {
+    let size = std::fs::metadata(output).ok()?.len();
+    if size > NAMED_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(output).ok()?;
+    let at = (repo, clone, commit);
+    super::drive::ready_known_failures(s, at, dir, &bytes, Path::new(&scratch.at("")))
 }
 /// The last bytes of a check's output, cut forward to a character boundary: the file is opened and read
 /// from its last `OUTPUT_TAIL` bytes by a seek, never whole (a check may write without bound).
