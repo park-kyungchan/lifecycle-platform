@@ -15,11 +15,11 @@ Risk-tiered SDD (never fix a bottleneck with itself):
 - Phase 0: deterministic SQL/code & Before/After hooks (`ap status --sql-brief`, `ont fn`, `ap check`) over agents.
 - `Low`: 1-pass + `ap check` + CI.
 - `Medium`: concise intent + executable tests + one diff review, <=3 rounds.
-- `High` (engine, schema, security, deploy, guarded): 1. Request & Intent (`clarify`), 2. Design (HOW in Git; whole-host: owner-opened session, handed over per wave, `lead`) <-> Spec (WHAT in `specs/`, dual entry, `[draft]` mergeable), 3. Plan & Units (`ont schema plan`, pages by Lead, one diff review, `ap unit done`), 4. Deliver (install merged, read back, rollback), 5. Operate & Retire.
+- `High` (engine, schema, security, deploy, guarded): 1. Request & Intent (`clarify`), 2. Design (HOW in Git; whole-host: `lead`) <-> Spec (WHAT in `specs/`, dual entry, `[draft]` mergeable), 3. Plan & Units (`ont schema plan`, pages by Lead, one diff review, `ap unit done`), 4. Deliver (install merged, read back, rollback), 5. Operate & Retire.
 
 Lanes: question = source-only; `small` = one revertible `plain` unit; `objective` = risk-tiered, design holds Ontology section (decision/data/logic/action/security/answered by), checked at `ap intent design`; incident = triage/dismiss.
 
-If a request skips a stage with no record, name it in one line, ask its questions with defaults and state your fallback (one message, <=5 questions).
+If a request skips a stage with no record, name it in one line, ask its questions with defaults and state your fallback (one message, <=5 questions; not for questions, stops, incidents, work in order).
 
 ## 3. Four commands
 
