@@ -17,6 +17,8 @@ commits(last:1){nodes{commit{oid statusCheckRollup{contexts(first:100,after:$aft
 ... on CheckRun{name status conclusion startedAt isRequired(pullRequestNumber:$n) checkSuite{workflowRun{url}}}
 ... on StatusContext{context state targetUrl isRequired(pullRequestNumber:$n)}}}}}}}}}}";
 
+const REVIEW_THREADS_QUERY: &str = "query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){pullRequest(number:$n){reviewThreads(first:100){nodes{isResolved}}}}}";
+
 /// Pull-request fields read via `gh pr view`.
 #[derive(Clone, Debug)]
 pub(super) struct PullRequest {
@@ -96,6 +98,41 @@ pub(super) fn read_pr(
         head_oid,
         is_cross_repository,
     })
+}
+
+/// Counts the unresolved review threads among the first 100 of the pull request, by one GraphQL
+/// read (R2).
+pub(super) fn count_unresolved_threads(
+    s: &mut impl System,
+    repository: &str,
+    number: u64,
+) -> Result<usize, Failure> {
+    let (owner, name) = repository
+        .split_once('/')
+        .ok_or_else(|| gh_error("invalid_repository"))?;
+    let a = args(&[
+        "api",
+        "graphql",
+        "-f",
+        &format!("owner={owner}"),
+        "-f",
+        &format!("name={name}"),
+        "-F",
+        &format!("n={number}"),
+        "-f",
+        &format!("query={REVIEW_THREADS_QUERY}"),
+    ]);
+    let reply = s.call("gh", &a, &Value::Null, 30_000)?;
+    if !reply.success {
+        return Err(gh_error(&crate::unit::redact(&reply.bytes)));
+    }
+    let v: Value =
+        serde_json::from_slice(&reply.stdout).map_err(|_| gh_error("invalid_threads_json"))?;
+    let nodes = v
+        .pointer("/data/repository/pullRequest/reviewThreads/nodes")
+        .and_then(Value::as_array)
+        .ok_or_else(|| gh_error("missing_review_threads"))?;
+    Ok(nodes.iter().filter(|t| t["isResolved"] != true).count())
 }
 
 /// Reads REST `repos/<r>/pulls/<n>` `.base.sha` (DRILL.md, R9).
