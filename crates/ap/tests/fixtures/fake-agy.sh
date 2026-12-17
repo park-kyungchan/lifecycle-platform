@@ -80,6 +80,8 @@ case "$mode" in
     [ -f "$here/hang-$base.$n" ] && hang_file="$here/hang-$base.$n"
     exit_file="$here/exit-$base"
     [ -f "$here/exit-$base.$n" ] && exit_file="$here/exit-$base.$n"
+    # A reviewer can be stopped as soon as its result is read. Publish the error first.
+    [ -f "$err_file" ] && cat "$err_file" >&2
     if [ -f "$lines_file" ]; then
       while IFS= read -r l; do
         printf '%s\n' "${l//@CID@/$cid}"
@@ -88,7 +90,6 @@ case "$mode" in
       done < "$lines_file"
     elif [ "$again" = 1 ]; then emit "${resumed[@]}"
     else emit "${fresh[@]}"; fi
-    [ -f "$err_file" ] && cat "$err_file" >&2
     [ -f "$hang_file" ] && sleep 600
     exit "$(cat "$exit_file" 2>/dev/null || echo 0)" ;;
 esac
