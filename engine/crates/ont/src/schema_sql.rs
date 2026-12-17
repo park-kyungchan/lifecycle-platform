@@ -3,13 +3,14 @@
 //! as JSON or a Markdown table, and the install it gates, with the
 //! installer's identity, the accepting request and the backup kept until
 //! the next install.
+use crate::backend::Store;
 use crate::schema::{
     CommitInstallRequest, InstallRequest, candidate_domain, check_outcome, check_provenance,
     others_for, read_schema_file, schema_input_refusal,
 };
 use crate::{Answer, Context, Failure, Refusal, pin_json};
 use ont_core::schema::Schema;
-use ont_sql::{Install, Plan, Store};
+use ont_sql::{Install, Plan, StoreBackend};
 use serde_json::{Value, json};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -240,6 +241,8 @@ pub(crate) fn install(
         }
     };
     let mut store = crate::sql::open(dir)?;
+    // store-pg.md R40: no install on PostgreSQL yet, before any file.
+    store.files_only()?;
     let identity = crate::principal::engine_identity()?;
     // Taken before the commit: nothing after the install can fail the
     // answer of a committed install.

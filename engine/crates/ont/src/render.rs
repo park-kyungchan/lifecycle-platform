@@ -6,6 +6,7 @@ use ont_core::Knowledge;
 use ont_core::schema::{
     BlockBody, PropertyType, Schema, SchemaSet, View, ViewColumn, ViewDirection, ViewOrder,
 };
+use ont_sql::StoreBackend;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::cmp::Ordering;
