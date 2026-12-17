@@ -2974,3 +2974,28 @@ fn r14_no_admin() {
     assert_eq!(gate_err["error"]["code"], "invalid_input");
     assert_eq!(gate_err["error"]["field"], "repository");
 }
+
+// spec: specs/ap/merge.md#R9
+#[test]
+fn r9_up_to_date_refusal_of_gh_pr_merge_is_kept_as_the_failed_detail() {
+    let repo = BareRepo::new("r9-refused");
+    let base = repo.tip("main");
+    let head = repo.commit_on("feat/refused", "a.txt", "refused\n", "refused");
+    let mut bed = Bed::new(&repo);
+    // The fake gh answers the merge with a failure message and lands nothing.
+    bed.pr_merge_lands_on_origin = false;
+    bed.add_pr(13, "feat/refused", &head, &base);
+    bed.add_accept_review("rev-13", 13, &head);
+    bed.set_commit_check_success();
+    let m = bed.req(&req_body(13, &head)).unwrap().value["merge"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let out = bed.run_all().unwrap();
+    assert_eq!(bed.store.merges[&m]["mode"], "up_to_date", "{}", out.value);
+    assert_eq!(out.exit, 10, "{}", out.value);
+    assert_eq!(bed.store.merges[&m]["outcome"], "failed", "{}", out.value);
+    let detail = bed.store.merges[&m]["detail"].as_str().unwrap_or_default();
+    assert!(detail.starts_with("pr_merge:"), "{detail}");
+    assert!(detail.contains("merge button refused"), "{detail}");
+}

@@ -1882,8 +1882,10 @@ fn drive_from_r7(
                 "success",
                 &format!("review {} accept", sm.review_key),
             )?;
-            let _ = github::pr_merge(s, &sm.repository, sm.pull_request, &sm.head)?;
-            read_back_and_close(s, store, wt, &sm, Some(check_seconds), None)
+            let (ok, reply) = github::pr_merge(s, &sm.repository, sm.pull_request, &sm.head)?;
+            // A refused call keeps GitHub's redacted reply as the detail; a landing despite it still closes landed.
+            let refusal = (!ok).then(|| format!("pr_merge:{reply}"));
+            read_back_and_close(s, store, wt, &sm, Some(check_seconds), refusal.as_deref())
         }
         MergeMode::MachineMerge => {
             // R9 steps (1) & (2): read .base.sha and PATCH if stale, up to 3 reads 5s apart.
