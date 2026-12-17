@@ -163,7 +163,7 @@ class CiShardListsTest(unittest.TestCase):
         self.assertIn("shared-key: test-${{ matrix.shard }}", test_job)
         self.assertIn("run: ./check test --shard ${{ matrix.shard }}", test_job)
         rust_job = "\n".join(jobs["rust"])
-        self.assertIn("    needs: [scope, engine-tree, python, lint, test, engine]", rust_job)
+        self.assertIn("    needs: [scope, engine-tree, python, lint, test, engine, engine-pg]", rust_job)
         self.assertIn("TEST_RESULT: ${{ needs.test.result }}", rust_job)
         self.assertIn('expect test "$TEST_RESULT" "$rust_result"', rust_job)
 

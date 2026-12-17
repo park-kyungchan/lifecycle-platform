@@ -309,11 +309,65 @@ jobs:
           rustup toolchain install "$toolchain" --profile minimal --component clippy --component rustfmt
       - name: The engine's steps
         run: ./check engine
+  engine-pg:
+    name: engine-pg
+    needs: scope
+    if: needs.scope.outputs.skip == 'false' && needs.scope.outputs.engine_changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: '2'
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          # A fixed throwaway value for this disposable container; it holds no data and is gone with the job.
+          POSTGRES_PASSWORD: ont-pg-ci-throwaway
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: ${{ github.event_name != 'pull_request' && 2 || 0 }}
+          persist-credentials: false
+      - name: Install repository-pinned Rust
+        shell: bash
+        run: |
+          set -euo pipefail
+          toolchain="$(sed -n 's/^channel = "\([^"]*\)"/\1/p' rust-toolchain.toml)"
+          test -n "$toolchain"
+          rustup toolchain install "$toolchain" --profile minimal --component clippy --component rustfmt
+      - name: The PostgreSQL store against a real PostgreSQL
+        shell: bash
+        env:
+          ONT_PG_TEST_HOST: localhost
+          ONT_PG_TEST_PORT: '5432'
+          ONT_PG_TEST_USER: postgres
+          ONT_PG_TEST_PASSWORD: ont-pg-ci-throwaway
+          ONT_PG_TEST_DB: postgres
+        run: |
+          set -euo pipefail
+          cd engine
+          cargo test --locked -p ont-pg --test real_pg -- --nocapture 2>&1 | tee "$RUNNER_TEMP/real_pg.log"
+      - name: Fail when the test skipped for lack of a database
+        shell: bash
+        run: |
+          set -euo pipefail
+          if grep -q 'skipped: no ONT_PG_TEST_' "$RUNNER_TEMP/real_pg.log"; then
+            echo "engine_pg_skipped@.github/workflows/rust.yml: real_pg.rs skipped, so it did not reach a real PostgreSQL" >&2
+            exit 1
+          fi
   rust:
     name: rust
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    needs: [scope, engine-tree, python, lint, test, engine]
+    needs: [scope, engine-tree, python, lint, test, engine, engine-pg]
     if: always() && github.event.pull_request.draft == false
     steps:
       - name: Require the results decided by scope
@@ -328,6 +382,7 @@ jobs:
           LINT_RESULT: ${{ needs.lint.result }}
           TEST_RESULT: ${{ needs.test.result }}
           ENGINE_RESULT: ${{ needs.engine.result }}
+          ENGINE_PG_RESULT: ${{ needs.engine-pg.result }}
         run: |
           set -euo pipefail
           expect() {
@@ -343,6 +398,7 @@ jobs:
               expect lint "$LINT_RESULT" skipped
               expect test "$TEST_RESULT" skipped
               expect engine "$ENGINE_RESULT" skipped
+              expect engine-pg "$ENGINE_PG_RESULT" skipped
               ;;
             false)
               case "$RUN_RUST" in
@@ -360,6 +416,7 @@ jobs:
               expect lint "$LINT_RESULT" success
               expect test "$TEST_RESULT" "$rust_result"
               expect engine "$ENGINE_RESULT" "$engine_result"
+              expect engine-pg "$ENGINE_PG_RESULT" "$engine_result"
               ;;
             *) exit 1 ;;
           esac

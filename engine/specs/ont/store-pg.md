@@ -4,7 +4,7 @@ Purpose: the PostgreSQL 17 store of the engine, in the crate `ont-pg`: a synchro
 
 ## Crate
 
-- R1: `ont-pg` is a member of the engine workspace whose dependencies are only the workspace crates `ont-core`, `ont-sql`, `serde_json` and `sha2` (SQLite is read through `ont_sql::rusqlite`): it adds no external crate to `Cargo.toml` or `Cargo.lock`, forbids `unsafe` code, and its library spawns no process. Its tests run offline without Docker: a mock server on a loopback socket, or on a Unix socket in a temporary directory (R35), stands in for PostgreSQL, scratch directories for SQLite stores.
+- R1: `ont-pg` is a member of the engine workspace whose dependencies are only the workspace crates `ont-core`, `ont-sql`, `serde_json` and `sha2` (SQLite is read through `ont_sql::rusqlite`): it adds no external crate to `Cargo.toml` or `Cargo.lock`, forbids `unsafe` code, and its library spawns no process. Its tests run offline without Docker: a mock server on a loopback socket, or on a Unix socket in a temporary directory (R35), stands in for PostgreSQL, scratch directories for SQLite stores. `tests/real_pg.rs` is the one test file that may reach a real PostgreSQL: only when `ONT_PG_TEST_HOST`, `ONT_PG_TEST_PORT`, `ONT_PG_TEST_USER`, `ONT_PG_TEST_PASSWORD` and `ONT_PG_TEST_DB` are all set, each test in a database of its own that it drops; without them it prints `skipped: no ONT_PG_TEST_*` and passes.
 
 ## Wire client (`wire`, `scram`)
 

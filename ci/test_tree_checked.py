@@ -357,7 +357,7 @@ class WorkflowTextTest(unittest.TestCase):
         self.assertIn("fetch-depth: ${{ github.event_name != 'pull_request' && 2 || 0 }}", scope)
         self.assertIn('[[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ]]', scope)
         self.assertIn("GH_TOKEN: ${{ github.token }}", scope)
-        for name in ("python", "lint", "test", "engine", "engine-tree"):
+        for name in ("python", "lint", "test", "engine", "engine-tree", "engine-pg"):
             with self.subTest(job=name):
                 job_text = "\n".join(self.jobs[name])
                 self.assertRegex(job_text, r"(?m)^    needs: .*scope")
@@ -368,16 +368,16 @@ class WorkflowTextTest(unittest.TestCase):
         rust = self.jobs["rust"]
         rust_text = "\n".join(rust)
         self.assertIn("    name: rust", rust)
-        self.assertIn("    needs: [scope, engine-tree, python, lint, test, engine]", rust)
+        self.assertIn("    needs: [scope, engine-tree, python, lint, test, engine, engine-pg]", rust)
         self.assertIn("    if: always() && github.event.pull_request.draft == false", rust)
         step = job_steps(rust)[0]
         script = "\n".join(line[10:] for line in step[step.index("        run: |") + 1:])
-        jobs = ("SCOPE", "ENGINE_TREE", "PYTHON", "LINT", "TEST", "ENGINE")
+        jobs = ("SCOPE", "ENGINE_TREE", "PYTHON", "LINT", "TEST", "ENGINE", "ENGINE_PG")
         scenarios = [
-            ("true", "", "", ("success", "skipped", "skipped", "skipped", "skipped", "skipped")),
-            ("false", "false", "false", ("success", "skipped", "skipped", "success", "skipped", "skipped")),
-            ("false", "true", "false", ("success", "success", "success", "success", "success", "skipped")),
-            ("false", "true", "true", ("success",) * 6),
+            ("true", "", "", ("success", "skipped", "skipped", "skipped", "skipped", "skipped", "skipped")),
+            ("false", "false", "false", ("success", "skipped", "skipped", "success", "skipped", "skipped", "skipped")),
+            ("false", "true", "false", ("success", "success", "success", "success", "success", "skipped", "skipped")),
+            ("false", "true", "true", ("success",) * 7),
         ]
         for skip, run_rust, engine_changed, results in scenarios:
             env = dict(os.environ, SKIP=skip, RUN_RUST=run_rust, ENGINE_CHANGED=engine_changed)
