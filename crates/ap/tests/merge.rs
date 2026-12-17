@@ -836,6 +836,14 @@ struct Bed<'a> {
     /// Recorded `systemctl` calls.
     systemctl_calls: Vec<Vec<String>>,
     systemctl_ok: bool,
+    /// The workflow run of the candidate's check (R18): its `run_attempt`, whether it is
+    /// completed, the names of its failed jobs, whether GitHub accepts a rerun, and the paths of
+    /// the `rerun-failed-jobs` calls made.
+    run_attempt: u64,
+    run_completed: bool,
+    failed_jobs: Vec<String>,
+    rerun_accepted: bool,
+    rerun_posts: Vec<String>,
     /// When true, `gh pr merge` actually performs the merge on the bare origin (`up_to_date` mode).
     pr_merge_lands_on_origin: bool,
     /// Optional hook triggered on commit check read (e.g., to revoke review or set hold during R7).
@@ -886,6 +894,11 @@ impl<'a> Bed<'a> {
             git_pushes: vec![],
             systemctl_calls: vec![],
             systemctl_ok: true,
+            run_attempt: 1,
+            run_completed: true,
+            failed_jobs: vec![],
+            rerun_accepted: true,
+            rerun_posts: vec![],
             pr_merge_lands_on_origin: true,
             on_check_poll: None,
             land_extra_after_push: None,
@@ -1199,6 +1212,47 @@ impl System for Bed<'_> {
                         pr.base_shas.front().cloned().unwrap_or_default()
                     };
                     let bytes = serde_json::to_vec(&json!({"base": {"sha": sha}})).unwrap();
+                    return Ok(Reply {
+                        success: true,
+                        exit: Some(0),
+                        stdout: bytes.clone(),
+                        bytes,
+                    });
+                }
+                if argv.get(1).map(String::as_str) == Some("--method")
+                    && argv.get(2).map(String::as_str) == Some("POST")
+                    && argv[3].contains("/rerun-failed-jobs")
+                {
+                    self.rerun_posts.push(argv[3].clone());
+                    let ok = self.rerun_accepted;
+                    return Ok(Reply {
+                        success: ok,
+                        exit: Some(if ok { 0 } else { 1 }),
+                        stdout: vec![],
+                        bytes: if ok {
+                            vec![]
+                        } else {
+                            b"still running".to_vec()
+                        },
+                    });
+                }
+                if argv.len() == 2 && argv[1].contains("/actions/runs/") {
+                    let v = if argv[1].contains("/jobs") {
+                        let mut jobs: Vec<Value> = self
+                            .failed_jobs
+                            .iter()
+                            .map(|n| json!({"name": n, "conclusion": "failure"}))
+                            .collect();
+                        jobs.push(json!({"name": "rust", "conclusion": "failure"}));
+                        jobs.push(json!({"name": "python", "conclusion": "success"}));
+                        json!({"jobs": jobs})
+                    } else {
+                        json!({
+                            "run_attempt": self.run_attempt,
+                            "status": if self.run_completed { "completed" } else { "in_progress" },
+                        })
+                    };
+                    let bytes = serde_json::to_vec(&v).unwrap();
                     return Ok(Reply {
                         success: true,
                         exit: Some(0),
@@ -1679,6 +1733,200 @@ fn r7_machine_merge_pushes_train_branch_and_failed_check_deletes_it() {
     );
     // Main unchanged!
     assert_eq!(repo.tip("main"), tip);
+}
+
+const RERUN_PATH: &str = "repos/o/r/actions/runs/777/rerun-failed-jobs";
+
+/// A `rust` check run of the candidate as the check-runs API lists it.
+fn rust_run(id: u64, status: &str, conclusion: Value) -> Value {
+    json!({"id": id, "name": "rust", "status": status, "conclusion": conclusion,
+        "html_url": format!("https://github.com/o/r/actions/runs/777/job/{id}"),
+        "app": {"id": 15368, "slug": "github-actions"}})
+}
+
+/// A machine merge of pull request `n` with the given check-runs answers, in order.
+fn rerun_bed<'a>(repo: &'a BareRepo, n: u64, answers: &[Vec<Value>]) -> (Bed<'a>, String, String) {
+    let base = repo.tip("main");
+    let branch = format!("feat/rr{n}");
+    let head = repo.commit_from("main", &branch, "a.txt", "pr a\n", "pr a");
+    let tip = repo.commit_on("main", "b.txt", "main b\n", "main b");
+    let mut bed = Bed::new(repo);
+    bed.store.trunks.get_mut(TRUNK_KEY).unwrap()["tip"] = json!(tip);
+    bed.add_pr(n, &branch, &head, &base);
+    bed.prs.get_mut(&n).unwrap().base_shas = VecDeque::from([tip.clone()]);
+    bed.add_accept_review(&format!("rev-{n}"), n, &head);
+    bed.failed_jobs = vec!["test (run)".to_owned(), "lint".to_owned()];
+    bed.commit_checks.insert(
+        "*".to_owned(),
+        answers
+            .iter()
+            .map(|runs| json!({ "check_runs": runs }))
+            .collect(),
+    );
+    let m = bed.req(&req_body(n, &head)).unwrap().value["merge"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    (bed, m, tip)
+}
+
+// spec: specs/ap/merge.md#R18
+#[test]
+fn r18_a_failed_candidate_check_is_rerun_once_and_a_pass_lands_with_the_first_failure_named() {
+    let repo = BareRepo::new("r18-pass");
+    let (mut bed, m, _tip) = rerun_bed(
+        &repo,
+        18,
+        &[
+            vec![rust_run(10, "in_progress", Value::Null)],
+            vec![rust_run(10, "completed", json!("failure"))],
+            // The rerun has no check run yet: the failed one must not be read again.
+            vec![rust_run(10, "completed", json!("failure"))],
+            vec![
+                rust_run(10, "completed", json!("failure")),
+                rust_run(11, "in_progress", Value::Null),
+            ],
+            vec![
+                rust_run(10, "completed", json!("failure")),
+                rust_run(11, "completed", json!("success")),
+            ],
+        ],
+    );
+    let out = bed.run_all().unwrap();
+    assert_eq!(out.exit, 0, "{}", out.value);
+    let merge = &bed.store.merges[&m];
+    assert_eq!(merge["outcome"], "landed", "{}", out.value);
+    assert_eq!(merge["check_conclusion"], "success");
+    assert_eq!(merge["detail"], "rerun_passed:777:test (run),lint");
+    assert_eq!(
+        out.value["merges"][0]["detail"],
+        "rerun_passed:777:test (run),lint"
+    );
+    assert_eq!(bed.rerun_posts, vec![RERUN_PATH.to_owned()]);
+    assert!(
+        bed.gh_calls
+            .iter()
+            .any(|c| c.contains(&"POST".to_owned()) && c.contains(&RERUN_PATH.to_owned())),
+        "{:?}",
+        bed.gh_calls
+    );
+    // The rerun is waited for inside the same check window.
+    assert!(bed.clock >= Duration::from_secs(90));
+    // The candidate stays the checked commit: it is pushed to the train branch once (the rerun
+    // does not push again).
+    assert_eq!(
+        bed.git_pushes
+            .iter()
+            .filter(|p| p
+                .last()
+                .is_some_and(|a| !a.starts_with(':') && a.contains(":refs/heads/train/")))
+            .count(),
+        1,
+        "{:?}",
+        bed.git_pushes
+    );
+}
+
+// spec: specs/ap/merge.md#R18
+#[test]
+fn r18_a_second_failure_closes_check_failed_with_the_first_run_and_jobs() {
+    let repo = BareRepo::new("r18-twice");
+    let (mut bed, m, tip) = rerun_bed(
+        &repo,
+        19,
+        &[
+            vec![rust_run(10, "completed", json!("failure"))],
+            vec![
+                rust_run(10, "completed", json!("failure")),
+                rust_run(11, "completed", json!("failure")),
+            ],
+        ],
+    );
+    let out = bed.run_all().unwrap();
+    assert_eq!(out.exit, 10, "{}", out.value);
+    let merge = &bed.store.merges[&m];
+    assert_eq!(merge["outcome"], "check_failed");
+    assert_eq!(merge["check_conclusion"], "failure");
+    assert_eq!(merge["detail"], "rerun_failed:777:test (run),lint");
+    assert_eq!(
+        bed.rerun_posts.len(),
+        1,
+        "one rerun only: {:?}",
+        bed.rerun_posts
+    );
+    assert!(
+        !repo.has_branch(&format!("train/{m}")),
+        "train branch deleted"
+    );
+    assert_eq!(repo.tip("main"), tip);
+}
+
+// spec: specs/ap/merge.md#R18
+#[test]
+fn r18_a_cancelled_check_a_rerun_run_and_a_refused_rerun_are_not_rerun() {
+    // (a) cancelled (a newer push): no rerun, the detail stays empty.
+    {
+        let repo = BareRepo::new("r18-cancelled");
+        let (mut bed, m, _) = rerun_bed(
+            &repo,
+            20,
+            &[vec![rust_run(10, "completed", json!("cancelled"))]],
+        );
+        let out = bed.run_all().unwrap();
+        assert_eq!(out.exit, 10, "{}", out.value);
+        assert_eq!(bed.store.merges[&m]["outcome"], "check_failed");
+        assert_eq!(bed.store.merges[&m]["check_conclusion"], "cancelled");
+        assert!(
+            bed.store.merges[&m]
+                .get("detail")
+                .is_none_or(Value::is_null)
+        );
+        assert!(bed.rerun_posts.is_empty());
+    }
+    // (b) a run that was already rerun and is done: its failure is the second one.
+    {
+        let repo = BareRepo::new("r18-attempt2");
+        let (mut bed, m, _) = rerun_bed(
+            &repo,
+            21,
+            &[vec![rust_run(10, "completed", json!("failure"))]],
+        );
+        bed.run_attempt = 2;
+        let out = bed.run_all().unwrap();
+        assert_eq!(out.exit, 10, "{}", out.value);
+        assert_eq!(bed.store.merges[&m]["outcome"], "check_failed");
+        assert!(bed.rerun_posts.is_empty());
+    }
+    // (c) GitHub refuses the rerun (3 tries, 5 s apart): the first failure closes as before.
+    {
+        let repo = BareRepo::new("r18-refused");
+        let (mut bed, m, _) = rerun_bed(
+            &repo,
+            22,
+            &[vec![rust_run(10, "completed", json!("failure"))]],
+        );
+        bed.rerun_accepted = false;
+        let out = bed.run_all().unwrap();
+        assert_eq!(out.exit, 10, "{}", out.value);
+        assert_eq!(bed.store.merges[&m]["outcome"], "check_failed");
+        assert!(
+            bed.store.merges[&m]
+                .get("detail")
+                .is_none_or(Value::is_null)
+        );
+        assert_eq!(bed.rerun_posts.len(), 3);
+    }
+    // (d) a failed check run without a workflow run address cannot be rerun.
+    {
+        let repo = BareRepo::new("r18-noaddr");
+        let mut failed = rust_run(10, "completed", json!("failure"));
+        failed.as_object_mut().unwrap().remove("html_url");
+        let (mut bed, m, _) = rerun_bed(&repo, 23, &[vec![failed]]);
+        let out = bed.run_all().unwrap();
+        assert_eq!(out.exit, 10, "{}", out.value);
+        assert_eq!(bed.store.merges[&m]["outcome"], "check_failed");
+        assert!(bed.rerun_posts.is_empty());
+    }
 }
 
 // spec: specs/ap/merge.md#R8
