@@ -17,7 +17,7 @@ Whole-host design (engine, door, cutover, breaking schema, guarded paths, the or
 ## 3. Hand over each wave
 
 - Mode, unit rows (objective, cause at `path:line`, check, write set), the invariants the execution Lead may not change, the choices left to it, the bar with the call that measures it, the trip that stops it, and a kickoff.
-- No unit pages: the Lead that runs the wave writes them when it opens, after reading each cited range again.
+- No unit pages in the handover: they are written at the wave's open, in design mode (`references/unit-page.md`), after each cited range is read again: by the general Lead for a compiled wave, by the wave's own Lead for a standing one.
 - Waves that run side by side name which wave writes which files first; the dispatcher makes an overlapping unit wait, the naming avoids the wait.
 
 ## 4. The mode of a wave
@@ -28,7 +28,7 @@ Whole-host design (engine, door, cutover, breaking schema, guarded paths, the or
 
 ## 5. While executing
 
-- A design invariant is not yours to change: `ask_question` to `design_lead` with your default, defer the unit, go on. Units that depend on it wait on it; the rest of the wave goes on. In a standing wave you write the pages when you open it, as design mode does.
+- A design invariant is not yours to change: ask the design owner as `references/page-looks.md` section 2 does, kept as `ask_question` to `design_lead` with your default; defer the unit, go on, and put the answer in the unit's notes. Units that depend on it wait on it; the rest of the wave goes on.
 - A choice the design left open is yours: `record_decision` (`choice_where_silent`); the general Lead reads these against the invariants at the wave's close.
 - With no design session open, a question to `design_lead` waits for the owner's next session, unless the general Lead answers it by citing the design line that decides it (`path:line` in the answer; read again at the wave's close).
 - A bar is read from its named call or a kept offline proof, never from a report.
@@ -36,6 +36,6 @@ Whole-host design (engine, door, cutover, breaking schema, guarded paths, the or
 ## 6. The store makes the order a fact
 
 - A reference parameter is a full Id (`ONTOLOGY-USE.md`); apply one action and read its answer before a batch.
-- Every confirmed problem: `open_finding` with its cause at `path:line`. Every finding: `plan_finding_as_intent` to its owner, `close_finding` with the lines that fixed it, or `dismiss_finding` with a reason. Open then means: nobody owns this yet. One finding a cause; a later sighting is `see_finding_again`.
-- Every decision of the owner: `ask_question` with a default; a parked act with its command, read-back and undo.
+- Every confirmed problem: `open_finding` with its cause at `path:line`. Every finding: `plan_finding_as_intent` or `plan_finding_as_unit` to its owner, `close_finding` with the lines that fixed it, or `dismiss_finding` with a reason. Open then means nobody owns it yet, or it is kept open with its reason (`references/judging.md` section 5). One finding a cause; a later sighting is `see_finding_again`.
+- A decision of the owner that may proceed on a default: `ask_question` with that default. An irreversible act or one that needs the owner's word: a parked act with command, read-back and undo, done only on the owner's verified word (`references/owner-word.md`). A host step no unit can run: a finding naming command, read-back and undo (`references/unit-page.md`).
 - A cause seen in three units within six hours blocks the next ready of that repository, except for the unit that fixes it.
