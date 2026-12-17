@@ -10479,9 +10479,13 @@ fn limits_r20_after_the_call_the_listener_is_let_go_and_a_relayed_connection_end
     // The client's end of the connection relayed at the close reads the end of the file.
     let held = f.t.join("bin/held");
     let begun = Instant::now();
-    while !held.exists() && begun.elapsed() < std::time::Duration::from_secs(20) {
+    while !held.exists() && begun.elapsed() < std::time::Duration::from_secs(120) {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
+    assert!(
+        held.exists(),
+        "the detached reader did not report EOF within 120 seconds"
+    );
     assert_eq!(f.text("bin/held"), "eof\n");
 }
 

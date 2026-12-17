@@ -7101,7 +7101,14 @@ fn x_etc_is_checked() {
         );
         assert!(v.get("etc").is_none(), "{etc}");
         assert!(w.calls.is_empty() && !w.t.join("state").exists(), "{etc}");
-        assert_eq!(check_request(&r), (v, 2), "{etc}");
+        // Each refusal stamps its own second; all other fields must agree.
+        let (checked, checked_exit) = check_request(&r);
+        assert!(checked["at"].is_string() && v["at"].is_string(), "{etc}");
+        assert_eq!(
+            (without_at(checked), checked_exit),
+            (without_at(v), 2),
+            "{etc}"
+        );
     }
     // The engine's name is free for `etc` without `engine`; each form takes the member.
     let w = W::ops();
