@@ -1,17 +1,91 @@
 #!/usr/bin/env bash
 # Check whether HEAD (or its second parent when HEAD is a two-parent merge with identical tree)
 # already has a passed `rust` check of GitHub Actions, unless cache-relevant inputs changed.
-# Prints one line: `checked <sha>` or `not_checked <reason>`.
+# With one argument, a 40-hex commit (the head of a pull request), check that commit alone: the newest
+# `rust` check run of GitHub Actions of that head that did not conclude `skipped` must be a completed
+# `success` read in this run; no cache exemption and no second-parent rule apply (specs/ap/ci.md#R1).
+# Prints one line: `checked <sha>` (`checked <sha> <check run id>` in the head form) or `not_checked <reason>`.
 set -euo pipefail
 
-if [ "$#" -ne 0 ]; then
-  echo "usage: ci/tree-checked.sh" >&2
+target=
+if [ "$#" -gt 1 ] || { [ "$#" -eq 1 ] && ! [[ "$1" =~ ^[0-9a-f]{40}$ ]]; }; then
+  echo "usage: ci/tree-checked.sh [<40-hex commit>]" >&2
   exit 2
+fi
+if [ "$#" -eq 1 ]; then
+  target=$1
 fi
 
 repo=${GITHUB_REPOSITORY:-}
 if [ -z "$repo" ] || [[ ! "$repo" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
   echo "not_checked missing_repository"
+  exit 0
+fi
+
+if [ -n "$target" ]; then
+  # The head form: skip only on proof read in this run. Every run of the head is listed (`filter=all`, a newer
+  # skipped run must not hide an earlier success); any error, empty or malformed answer, a list one page cannot
+  # hold, or any doubt is `not_checked` and the suite runs.
+  out=
+  rc=0
+  if body=$(timeout 30 gh api "repos/${repo}/commits/${target}/check-runs?check_name=rust&filter=all&per_page=100" 2>/dev/null) \
+    && [ -n "$body" ]; then
+    out=$(python3 -I -B -c '
+import json, sys
+
+target = sys.argv[1]
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(2)
+if not isinstance(data, dict):
+    sys.exit(2)
+runs = data.get("check_runs")
+if not isinstance(runs, list):
+    sys.exit(2)
+total = data.get("total_count")
+if isinstance(total, int) and total > len(runs):
+    sys.exit(2)
+
+matching = []
+for idx, run in enumerate(runs):
+    if not isinstance(run, dict) or run.get("name") != "rust":
+        continue
+    app = run.get("app")
+    if not isinstance(app, dict):
+        continue
+    if "id" in app and app["id"] is not None:
+        if app["id"] != 15368:
+            continue
+    elif app.get("slug") != "github-actions":
+        continue
+    # A run that concluded skipped (a draft event) is no evidence either way. A run not yet completed
+    # is the newest evidence and is not a pass.
+    if run.get("status") == "completed" and run.get("conclusion") == "skipped":
+        continue
+    rid = run.get("id")
+    if isinstance(rid, bool) or not isinstance(rid, int) or rid <= 0:
+        sys.exit(2)
+    done = run.get("status") == "completed"
+    key = (0 if done else 1, str(run.get("completed_at") or run.get("started_at") or ""), rid, idx)
+    matching.append((key, run))
+
+if not matching:
+    sys.exit(1)
+latest = max(matching, key=lambda item: item[0])[1]
+if latest.get("status") == "completed" and latest.get("conclusion") == "success" and latest.get("head_sha") == target:
+    print(latest["id"])
+    sys.exit(0)
+sys.exit(1)
+' "$target" <<< "$body") || rc=$?
+  else
+    rc=2
+  fi
+  case "$rc" in
+    0) echo "checked $target $out" ;;
+    1) echo "not_checked not_passed" ;;
+    *) echo "not_checked read_failed" ;;
+  esac
   exit 0
 fi
 

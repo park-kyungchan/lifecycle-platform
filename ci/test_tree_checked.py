@@ -39,6 +39,8 @@ entry = responses.get(sha, {"total_count": 0, "check_runs": []})
 if entry == "fail":
     sys.stderr.write("fake gh error\n")
     sys.exit(1)
+if entry == "empty":
+    sys.exit(0)
 if entry == "bad_json":
     sys.stdout.write("{not-json\n")
     sys.exit(0)
@@ -67,17 +69,22 @@ def commit_file(repo, rel, content, message="commit"):
     return git(repo, "rev-parse", "HEAD")
 
 
-def check_run(name="rust", status="completed", conclusion="success", app_id=15368, slug="github-actions", run_id=1):
+def check_run(name="rust", status="completed", conclusion="success", app_id=15368, slug="github-actions", run_id=1, completed_at=None, head_sha=None):
     app = {"slug": slug}
     if app_id is not None:
         app["id"] = app_id
-    return {
+    run = {
         "id": run_id,
         "name": name,
         "status": status,
         "conclusion": conclusion,
         "app": app,
     }
+    if completed_at is not None:
+        run["completed_at"] = completed_at
+    if head_sha is not None:
+        run["head_sha"] = head_sha
+    return run
 
 
 def workflow_jobs(text):
@@ -153,7 +160,7 @@ class TreeCheckedScriptTest(unittest.TestCase):
         gh.write_text(FAKE_GH, encoding="utf-8")
         gh.chmod(0o755)
 
-    def run_script(self, responses=None, cwd=None, repo_slug="owner/repo", token="tok-123"):
+    def run_script(self, responses=None, cwd=None, repo_slug="owner/repo", token="tok-123", args=()):
         if responses is not None:
             self.responses.write_text(json.dumps(responses), encoding="utf-8")
         env = {
@@ -169,7 +176,7 @@ class TreeCheckedScriptTest(unittest.TestCase):
         if token is not None:
             env["GH_TOKEN"] = token
         return subprocess.run(
-            ["bash", str(SCRIPT)],
+            ["bash", str(SCRIPT), *args],
             cwd=cwd or self.repo,
             env=env,
             capture_output=True,
@@ -330,6 +337,119 @@ class TreeCheckedScriptTest(unittest.TestCase):
         r_ok = self.run_script({head_ok: {"check_runs": [check_run()]}})
         self.assertEqual((r_ok.returncode, r_ok.stdout), (0, f"checked {head_ok}\n"))
 
+    # The head form (specs/ap/ci.md#R1): the head of a pull request, given as the one argument.
+    def head_run(self, head, **kw):
+        return check_run(head_sha=head, **kw)
+
+    def test_head_form_checked_names_the_check_run_it_read_for_exactly_that_head(self):
+        head = commit_file(self.repo, "crates/ap/src/lib.rs", "fn a() {}\n", "feat")
+        pr_head = "a" * 40
+        r = self.run_script(
+            {pr_head: {"check_runs": [self.head_run(pr_head, run_id=4711)]}, head: {"check_runs": []}}, args=(pr_head,)
+        )
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, f"checked {pr_head} 4711\n", ""))
+        calls = self.gh_calls()
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["token"], "tok-123")
+        self.assertEqual(
+            calls[0]["args"],
+            ["api", f"repos/owner/repo/commits/{pr_head}/check-runs?check_name=rust&filter=all&per_page=100"],
+        )
+
+    def test_head_form_not_passed_when_the_newest_non_skipped_run_is_not_a_success(self):
+        pr_head = "b" * 40
+        t1, t2 = "2026-12-17T01:00:00Z", "2026-12-17T02:00:00Z"
+        cases = [
+            [],
+            [self.head_run(pr_head, conclusion="failure")],
+            [self.head_run(pr_head, conclusion="cancelled")],
+            [self.head_run(pr_head, status="in_progress", conclusion=None)],
+            [self.head_run(pr_head, app_id=5863852, slug="lead-review")],
+            [self.head_run(pr_head, app_id=99999)],
+            [self.head_run(pr_head, name="lint")],
+            # only skipped runs
+            [self.head_run(pr_head, conclusion="skipped")],
+            [self.head_run(pr_head, conclusion="skipped", run_id=1), self.head_run(pr_head, conclusion="skipped", run_id=2)],
+            # the newest non-skipped run failed
+            [self.head_run(pr_head, run_id=1, completed_at=t1), self.head_run(pr_head, conclusion="failure", run_id=2, completed_at=t2)],
+            # a rerun still going is the newest, not a pass
+            [self.head_run(pr_head, run_id=1, completed_at=t1), self.head_run(pr_head, status="queued", conclusion=None, run_id=2)],
+            # a success that names another commit, or none, is no proof for this head
+            [check_run(head_sha="f" * 40)],
+            [check_run()],
+        ]
+        for runs in cases:
+            with self.subTest(runs=runs):
+                r = self.run_script({pr_head: {"check_runs": runs}}, args=(pr_head,))
+                self.assertEqual((r.returncode, r.stdout), (0, "not_checked not_passed\n"))
+
+    def test_head_form_read_failed_on_error_empty_and_malformed_answers(self):
+        pr_head = "c" * 40
+        ok = self.head_run(pr_head)
+        for resp in (
+            "fail",
+            "empty",
+            "bad_json",
+            {},
+            [],
+            {"check_runs": "x"},
+            {"total_count": 150, "check_runs": [ok]},
+            {"check_runs": [self.head_run(pr_head, run_id=0)]},
+            {"check_runs": [self.head_run(pr_head, run_id="12")]},
+        ):
+            with self.subTest(resp=resp):
+                r = self.run_script({pr_head: resp}, args=(pr_head,))
+                self.assertEqual((r.returncode, r.stdout), (0, "not_checked read_failed\n"))
+
+    def test_head_form_a_newer_skipped_run_does_not_hide_an_earlier_success(self):
+        pr_head = "d" * 40
+        runs = [
+            self.head_run(pr_head, run_id=1, completed_at="2026-12-17T01:00:00Z"),
+            self.head_run(pr_head, conclusion="skipped", run_id=2, completed_at="2026-12-17T02:00:00Z"),
+        ]
+        for order in (runs, runs[::-1]):
+            r = self.run_script({pr_head: {"check_runs": order}}, args=(pr_head,))
+            self.assertEqual((r.returncode, r.stdout), (0, f"checked {pr_head} 1\n"))
+        # A skipped run is no evidence of a pass either: success, then failure, then skipped is not a pass.
+        runs3 = [
+            self.head_run(pr_head, run_id=1, completed_at="2026-12-17T01:00:00Z"),
+            self.head_run(pr_head, conclusion="failure", run_id=2, completed_at="2026-12-17T02:00:00Z"),
+            self.head_run(pr_head, conclusion="skipped", run_id=3, completed_at="2026-12-17T03:00:00Z"),
+        ]
+        r = self.run_script({pr_head: {"check_runs": runs3}}, args=(pr_head,))
+        self.assertEqual((r.returncode, r.stdout), (0, "not_checked not_passed\n"))
+
+    def test_head_form_has_no_cache_exemption_and_no_second_parent_rule(self):
+        # The commit form exempts a change of Cargo.lock; the head form checks the given commit only.
+        head = commit_file(self.repo, "Cargo.lock", "v1\n", "lock")
+        r_commit = self.run_script({head: {"check_runs": [check_run()]}})
+        self.assertEqual(r_commit.stdout, "not_checked cache_exempt\n")
+        r_head = self.run_script({head: {"check_runs": [self.head_run(head, run_id=9)]}}, args=(head,))
+        self.assertEqual((r_head.returncode, r_head.stdout), (0, f"checked {head} 9\n"))
+
+        git(self.repo, "checkout", "-q", "-b", "feature")
+        p2 = commit_file(self.repo, "src.txt", "hello\n", "pr head")
+        git(self.repo, "checkout", "-q", "main")
+        git(self.repo, "-c", "user.name=t", "-c", "user.email=t@e", "merge", "--no-ff", "-qm", "merge", "feature")
+        merge = git(self.repo, "rev-parse", "HEAD")
+        responses = {merge: {"check_runs": []}, p2: {"check_runs": [check_run()]}}
+        self.assertEqual(self.run_script(responses).stdout, f"checked {p2}\n")
+        r_merge = self.run_script(responses, args=(merge,))
+        self.assertEqual((r_merge.returncode, r_merge.stdout), (0, "not_checked not_passed\n"))
+
+    def test_head_form_needs_no_checkout_and_rejects_a_bad_argument(self):
+        pr_head = "e" * 40
+        empty = self.tmp / "empty"
+        empty.mkdir()
+        r = self.run_script({pr_head: {"check_runs": [self.head_run(pr_head)]}}, cwd=empty, args=(pr_head,))
+        self.assertEqual((r.returncode, r.stdout), (0, f"checked {pr_head} 1\n"))
+        r_norepo = self.run_script({pr_head: {"check_runs": [self.head_run(pr_head)]}}, repo_slug=None, args=(pr_head,))
+        self.assertEqual((r_norepo.returncode, r_norepo.stdout), (0, "not_checked missing_repository\n"))
+        for args in (("HEAD",), ("a" * 39,), ("A" * 40,), (pr_head, pr_head)):
+            with self.subTest(args=args):
+                r_bad = self.run_script({}, args=args)
+                self.assertEqual((r_bad.returncode, r_bad.stdout), (2, ""))
+                self.assertIn("usage:", r_bad.stderr)
 
 class WorkflowTextTest(unittest.TestCase):
     """Text-level checks of .github/workflows/rust.yml against R1, R5 and R6 (no PyYAML)."""
@@ -345,6 +465,7 @@ class WorkflowTextTest(unittest.TestCase):
         perms = "\n".join(top_section(self.text, "permissions"))
         self.assertIn("contents: read", perms)
         self.assertIn("checks: read", perms)
+        self.assertIn("pull-requests: read", perms)
         self.assertNotIn(": write", perms)
 
         on_block = "\n".join(top_section(self.text, "on"))
@@ -352,10 +473,15 @@ class WorkflowTextTest(unittest.TestCase):
         cron_match = re.search(r"^\s*-\s*cron:\s*['\"]([^'\"]+)['\"]", on_block, re.MULTILINE)
         self.assertIsNotNone(cron_match, "missing cron: entry under on.schedule")
         self.assertEqual(cron_match.group(1), "0 3 * * 1")
-        self.assertEqual(self.text.count("ci/tree-checked.sh"), 1)
         scope = "\n".join(self.jobs["scope"])
-        self.assertIn("fetch-depth: ${{ github.event_name != 'pull_request' && 2 || 0 }}", scope)
-        self.assertIn('[[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ]]', scope)
+        self.assertEqual(scope.count("ci/tree-checked.sh"), self.text.count("ci/tree-checked.sh"))
+        self.assertEqual(
+            [m for m in re.findall(r"bash ci/tree-checked\.sh[^)]*", scope)],
+            ["bash ci/tree-checked.sh", 'bash ci/tree-checked.sh "$PR_HEAD_SHA"', 'bash ci/tree-checked.sh "$GITHUB_SHA"'],
+        )
+        self.assertEqual(self.text.count("fetch-depth: ${{ github.event_name != 'pull_request' && github.event_name != 'workflow_dispatch' && 2 || 0 }}"), 7)
+        self.assertNotIn("fetch-depth: ${{ github.event_name != 'pull_request' && 2 || 0 }}", self.text)
+        self.assertIn("PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}", scope)
         self.assertIn("GH_TOKEN: ${{ github.token }}", scope)
         for name in ("python", "lint", "test", "engine", "engine-tree", "engine-pg"):
             with self.subTest(job=name):
@@ -363,13 +489,57 @@ class WorkflowTextTest(unittest.TestCase):
                 self.assertRegex(job_text, r"(?m)^    needs: .*scope")
                 self.assertRegex(job_text, r"(?m)^    if: .*needs.scope.outputs.skip == 'false'")
 
+    # spec: specs/ap/ci.md#R1
+    def test_r1_scope_asks_tree_checked_for_the_commit_of_each_event(self):
+        step = next(s for s in job_steps(self.jobs["scope"]) if "        id: tree-checked" in s)
+        script = "\n".join(line[10:] for line in step[step.index("        run: |") + 1:])
+        with tempfile.TemporaryDirectory(prefix="scope-tree-checked.") as td:
+            root = Path(td)
+            (root / "ci").mkdir()
+            # A stand-in that answers `checked <argument or none>` and records its arguments.
+            (root / "ci" / "tree-checked.sh").write_text(
+                'echo "$*" >> calls.log\nif [ "${FAKE_ANSWER:-checked}" = checked ]; then echo "checked ${1:-HEAD} 4711"; else echo "not_checked not_passed"; fi\n',
+                encoding="utf-8",
+            )
+            pr_head, sha = "1" * 40, "2" * 40
+            cases = [
+                # event, ref, called with, skip
+                ("push", "refs/heads/main", [""], "true"),
+                ("push", "refs/heads/train/m1", [""], "true"),
+                ("push", "refs/heads/other", None, "false"),
+                ("pull_request", "refs/pull/7/merge", [pr_head], "true"),
+                ("workflow_dispatch", "refs/heads/feature", [sha], "true"),
+                ("schedule", "refs/heads/main", None, "false"),
+            ]
+            for event, ref, called, skip in cases:
+                for answer in ("checked", "no"):
+                    with self.subTest(event=event, ref=ref, answer=answer):
+                        (root / "calls.log").unlink(missing_ok=True)
+                        out = root / "out"
+                        out.unlink(missing_ok=True)
+                        summary = root / "summary"
+                        summary.unlink(missing_ok=True)
+                        env = dict(
+                            os.environ, GITHUB_EVENT_NAME=event, GITHUB_REF=ref, GITHUB_SHA=sha, GITHUB_STEP_SUMMARY=str(summary),
+                            PR_HEAD_SHA=pr_head if event == "pull_request" else "",
+                            GITHUB_OUTPUT=str(out), FAKE_ANSWER=answer,
+                        )
+                        r = subprocess.run(["bash", "-c", script], cwd=root, env=env, capture_output=True, text=True)
+                        self.assertEqual(r.returncode, 0, r.stderr)
+                        logged = (root / "calls.log").read_text().splitlines() if (root / "calls.log").exists() else None
+                        self.assertEqual(logged, called)
+                        expected_skip = skip if answer == "checked" else "false"
+                        self.assertEqual(out.read_text(), f"skip={expected_skip}\n")
+
     # spec: specs/ap/ci.md#R5
     def test_r5_aggregate_requires_exact_scope_results(self):
         rust = self.jobs["rust"]
         rust_text = "\n".join(rust)
         self.assertIn("    name: rust", rust)
         self.assertIn("    needs: [scope, engine-tree, python, lint, test, engine, engine-pg]", rust)
-        self.assertIn("    if: always() && github.event.pull_request.draft == false", rust)
+        self.assertIn(
+            "    if: always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)", rust
+        )
         step = job_steps(rust)[0]
         script = "\n".join(line[10:] for line in step[step.index("        run: |") + 1:])
         jobs = ("SCOPE", "ENGINE_TREE", "PYTHON", "LINT", "TEST", "ENGINE", "ENGINE_PG")
