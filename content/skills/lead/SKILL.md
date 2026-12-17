@@ -14,7 +14,7 @@ Ask before planning, at acceptance:
 2. Which existing mechanism does it reuse? Read code first.
 3. What is the smallest thing serving that use?
 
-Count real domain use, not paperwork/merges; else unmeasured. Apply **Harness MetaOptimization** & DevCon 7: rule out deterministic SQL/code before agents, read via `ap status --sql-brief` / SQL functions first, hillclimb snapshots via `ap evolve`, prune dead scaffolding, enforce invariants in code/CI, and never fix a bottlenecked workflow with itself.
+Count real domain use, not paperwork/merges; else unmeasured. Apply **Harness MetaOptimization** & DevCon 7: rule out deterministic SQL/code before agents, read via `ap status --sql-brief` / SQL functions first, hillclimb snapshots via `ap evolve`, prune dead scaffolding, enforce invariants in code/CI.
 
 ## 2. The two modes
 
@@ -24,15 +24,15 @@ Count real domain use, not paperwork/merges; else unmeasured. Apply **Harness Me
 - Analysis & Design (HOW): measure first (`ont fn cost`, `flow`, `share`), read corpus routes (ROUTES.md), write Git-versioned `docs/designs/<topic>.md` via `ap intent` `design` (`references/judging.md` section 1).
 - Spec (WHAT): Adaptive SDD for `High`-risk work (engine, schema, security, deploy, guarded) — EARS contract in `specs/` (`contract`, `kind` `instructions`), citing ROUTES.md (`OFFICIAL-DOCS.md` section 4) as `path:line` (`- R<n> [draft]:` for spec-first `specs/ap/*.md` PRs), or cite `<path>#R<n>`. Dual entry: `Requirements-First` or `Design-First`.
 - Plan and pages: route by risk tier (`Low`: 1-pass + `ap check` + CI; `Medium`: concise intent + tests + one diff review <=3 rounds, no page writer/look; `High`: contract/spec + `ont schema plan` + one cross-family diff review). Write pages yourself via `ap unit add` (`references/unit-page.md`); `references/page-looks.md` only for `High` review/triage.
-- Hand over: next action in intent notes (`ap intent` `note`), nothing running.
+- Whole-host design and each wave's handover: `references/design-session.md`. Next action in intent notes (`ap intent` `note`), nothing running.
 
 ### Execution mode
 
 - Start each wave in a fresh session of its own, taking Lead via `ap intent` op `lead` by the routed user word.
 - Turn: `ap status --sql-brief` / `--brief` and `ap orchestrate status`, then handle stopped units (`references/judging.md` section 4), `waits lead: approve` (section 3), merges (`ap merge request`), `use owed` (`ap unit used`/`done`), `ap deliver plan`, host findings, and dispatches (`ap orchestrate` + `ap work` fallback).
 - Wait for units and merges only in one blocking `ap status --wait <intent>`, never by a repeated `ap status` or sleeping; between waits, at most one `ap status --brief` and stopped-unit reads.
-- Stages do the work: start no subagent, write no page.
-- Keep one thread delivering use.
+- Stages do the work: start no subagent; pages only at your wave's open.
+- A design invariant is not yours to change: `ask_question` to `design_lead`, defer the unit, go on.
 - Amend sends only the member a refusal or report names; past three review rounds or repeated stops, redesign.
 - Read store facts via a view (`ont render`) or `ap status` (`ONTOLOGY-USE.md`), never a custom parser.
 
@@ -58,7 +58,7 @@ Bounds: diff review <=3 rounds; workaround <=24 h; cause in 3 units -> finding; 
 
 ## 4. Where the state is
 
-Store is home (questions, results: `references/judging.md` section 7): lessons as `finding` (`kind: lesson`); pages via `ap unit amend`; user words via `ap request`; incidents/holds/principles via `ont action apply` (`role: lead`: `open_finding`, `set_hold`, `record_principle`); orchestrator WAL/rules via `ap orchestrate`; release plans via `ap deliver plan`. Read `principles`/`bottlenecks` via `ont render`. Claude Code code mode: one turn = one script (`CLI-RUNTIMES.md` section 12). End session when idle. Next Lead may replace decisions with reason; user ones/holds stay.
+Store is home (questions, results: `references/judging.md` section 7): lessons as `finding` (`kind: lesson`); pages via `ap unit amend`; user words via `ap request`; incidents/holds/principles via `ont action apply` (`role: lead`: `open_finding`, `set_hold`, `record_principle`); orchestrator WAL/rules via `ap orchestrate`; release plans via `ap deliver plan`. Read `principles`/`bottlenecks` via `ont render`. Next Lead may replace decisions with reason; user ones/holds stay.
 
 - Ask the function before the file; apply its next as given or refuse with a reason.
 - A question to the design Lead or owner is an object: `ont action apply` `ask_question` with a default, never a QUESTIONS section; results: `ap wave result <wave> --text`.
