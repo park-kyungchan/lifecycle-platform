@@ -44,13 +44,17 @@ while IFS= read -r path; do
   esac
 done <<< "$changed"
 
+# A newest successful `rust` check on a sha counts only when its workflow run is a push of main
+# or of train/** (that run tested the tree of the sha itself); a pull request's run tested
+# refs/pull/<n>/merge, whose tree can differ (specs/ap/ci.md#R1).
+# Returns 0 passed, 1 not passed, 2 read failed.
 sha_passed_rust() {
   local sha="$1"
-  local body
+  local body suite runs rc=0
   if ! body=$(timeout 30 gh api "repos/${repo}/commits/${sha}/check-runs?check_name=rust&filter=latest" 2>/dev/null); then
     return 2
   fi
-  python3 -I -B -c '
+  suite=$(python3 -I -B -c '
 import json, sys
 
 try:
@@ -93,10 +97,44 @@ if not matching:
     sys.exit(1)
 
 _, latest = max(matching, key=lambda item: item[0])
-if latest.get("status") == "completed" and latest.get("conclusion") == "success":
+if latest.get("status") != "completed" or latest.get("conclusion") != "success":
+    sys.exit(1)
+suite = latest.get("check_suite")
+sid = suite.get("id") if isinstance(suite, dict) else None
+if isinstance(sid, bool) or not isinstance(sid, int) or sid <= 0:
+    sys.exit(2)
+print(sid)
+' <<< "$body") || rc=$?
+  [ "$rc" -eq 0 ] || return "$rc"
+  if ! runs=$(timeout 30 gh api "repos/${repo}/actions/runs?check_suite_id=${suite}" 2>/dev/null); then
+    return 2
+  fi
+  python3 -I -B -c '
+import json, sys
+
+sha = sys.argv[1]
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(2)
+if not isinstance(data, dict):
+    sys.exit(2)
+runs = data.get("workflow_runs")
+if not isinstance(runs, list):
+    sys.exit(2)
+if len(runs) != 1 or not isinstance(runs[0], dict):
+    sys.exit(1)
+run = runs[0]
+branch = run.get("head_branch")
+if (
+    run.get("event") == "push"
+    and isinstance(branch, str)
+    and (branch == "main" or branch.startswith("train/"))
+    and run.get("head_sha") == sha
+):
     sys.exit(0)
 sys.exit(1)
-' <<< "$body"
+' "$sha" <<< "$runs"
 }
 
 rc=0
