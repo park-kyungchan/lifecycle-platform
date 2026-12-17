@@ -2,13 +2,14 @@
 //!
 //! `ap merge request` validates a pull request and its newest closed accepting packet review,
 //! applies `request_merge`, and starts `ap-merge.service` best-effort.
-//! `ap merge run` holds the train lock file (`AP_MERGE_LOCK`, default
-//! `/var/lib/agent-platform/merge.lock`), serves each declared trunk's queue in request order,
-//! builds deterministic merge candidates via `accept::merge_tree_kept` and `git commit-tree`,
+//! `ap merge run` serves each declared trunk once a pass under a lock file of its own (derived
+//! from `AP_MERGE_LOCK`, default `/var/lib/agent-platform/merge.lock`, and the trunk's key), one
+//! thread a trunk. It builds deterministic merge candidates via `accept::merge_tree_kept` and `git commit-tree`,
 //! runs required checks, applies `permit_landing`, lands without bypass or force push, reads the
 //! real branch back before `close_merge`, runs `merge_unit`, starts `ap-deliver.service`
 //! best-effort, and recovers started merges across restarts.
 mod github;
+mod shared;
 
 use crate::accept::{self, MergeTree, Tree};
 use crate::host::{
@@ -2852,8 +2853,95 @@ fn try_lock(path: &str) -> LockResult {
     }
 }
 
-fn execute_run(
+/// The lock file of one trunk: the train's lock path, a dot and the trunk's key with every byte
+/// outside letters, digits, `-` and `_` written `%XX`, so two keys never share a file.
+fn trunk_lock_path(lpath: &str, trunk_key: &str) -> String {
+    let mut name = String::new();
+    for b in trunk_key.bytes() {
+        if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' {
+            name.push(char::from(b));
+        } else {
+            name.push_str(&format!("%{b:02X}"));
+        }
+    }
+    format!("{lpath}.{name}")
+}
+
+/// What one trunk's part of a pass ended as.
+enum TrunkPass {
+    /// Another process holds the trunk's lock.
+    Busy,
+    /// Nothing queued or started on the trunk.
+    Idle,
+    /// One merge was tried: its answer (`outcome` says whether it landed).
+    Tried(Value),
+    /// The trunk's part ended in an error; `after_work` is true once a merge was in hand.
+    Failed { error: Failure, after_work: bool },
+}
+
+/// Serves one trunk once under its own lock (`specs/ap/merge.md` R3): recovers its started
+/// merge, else processes its first queued one.
+fn serve_trunk(
     s: &mut impl System,
+    store: Option<&str>,
+    lpath: &str,
+    trunk_key: &str,
+    cfg: &WorkerConfig,
+) -> TrunkPass {
+    let _lock = match try_lock(&trunk_lock_path(lpath, trunk_key)) {
+        LockResult::Acquired(f) => f,
+        LockResult::Busy => return TrunkPass::Busy,
+        LockResult::Error(error) => {
+            return TrunkPass::Failed {
+                error,
+                after_work: false,
+            };
+        }
+    };
+    let before = |error| TrunkPass::Failed {
+        error,
+        after_work: false,
+    };
+    let mut clones: BTreeMap<String, TrunkClone> = BTreeMap::new();
+    let trunk = match store::get_of::<objects::Trunk>(s, store, trunk_key) {
+        Ok(Some(t)) => t,
+        Ok(None) => return TrunkPass::Idle,
+        Err(e) => return before(e),
+    };
+    let served = if let Some(active_key) = trunk["active_merge"]["native_key"].as_str() {
+        recover_started_merge(s, store, &mut clones, trunk_key, &trunk, active_key, cfg).map(Some)
+    } else {
+        let open = match open_merges_of_trunk(s, store, trunk_key) {
+            Ok(o) => o,
+            Err(e) => return before(e),
+        };
+        match open.first() {
+            None => return TrunkPass::Idle,
+            Some((mk, mf)) if mf["status"] == "started" => {
+                recover_started_merge(s, store, &mut clones, trunk_key, &trunk, mk, cfg).map(Some)
+            }
+            Some((mk, _)) => process_queued_merge(s, store, &mut clones, trunk_key, mk, cfg),
+        }
+    };
+    match served {
+        Ok(Some(v)) => TrunkPass::Tried(v),
+        Ok(None) => TrunkPass::Idle,
+        Err(error) => TrunkPass::Failed {
+            error,
+            after_work: true,
+        },
+    }
+}
+
+fn trunk_error_row(trunk_key: &str, e: &Failure) -> Value {
+    json!({
+        "trunk": trunk_key,
+        "error": {"code": e.code, "field": e.field, "detail": e.detail},
+    })
+}
+
+fn execute_run(
+    s: &mut (impl System + Send),
     store: Option<&str>,
     once: bool,
 ) -> Result<(Value, u8), Failure> {
@@ -2868,109 +2956,90 @@ fn execute_run(
     };
 
     let lpath = lock_path(s);
-    let _lock = match try_lock(&lpath) {
-        LockResult::Acquired(f) => f,
-        LockResult::Busy => return Ok((json!({"status": "busy", "merges": []}), 0)),
-        LockResult::Error(f) => return Err(f),
-    };
+    let mut trunks = store::search_bulk(s, store, "trunk", vec![])?;
+    trunks.sort_by(|(a, _), (b, _)| a.cmp(b));
+    let keys: Vec<&str> = trunks.iter().map(|(k, _)| k.as_str()).collect();
 
-    let mut clones: BTreeMap<String, TrunkClone> = BTreeMap::new();
-    let mut served: Vec<Value> = vec![];
-    let mut had_non_landed = false;
-    let mut had_failure = false;
-
-    'outer: loop {
-        let mut trunks = store::search_bulk(s, store, "trunk", vec![])?;
-        trunks.sort_by(|(a, _), (b, _)| a.cmp(b));
-        let mut progressed = false;
-
-        for (trunk_key, _) in &trunks {
-            let Some(trunk) = store::get_of::<objects::Trunk>(s, store, trunk_key)? else {
-                continue;
+    let mut passes: Vec<TrunkPass> = vec![];
+    if once {
+        // At most one merge in all: the trunks in key order, the first with work.
+        for key in &keys {
+            let pass = serve_trunk(s, store, &lpath, key, &cfg);
+            let stop = match &pass {
+                TrunkPass::Tried(_)
+                | TrunkPass::Failed {
+                    after_work: true, ..
+                } => true,
+                TrunkPass::Busy | TrunkPass::Idle | TrunkPass::Failed { .. } => false,
             };
-            let outcome = if let Some(active_key) = trunk["active_merge"]["native_key"].as_str() {
-                progressed = true;
-                Some(recover_started_merge(
-                    s,
-                    store,
-                    &mut clones,
-                    trunk_key,
-                    &trunk,
-                    active_key,
-                    &cfg,
-                ))
-            } else {
-                let open = open_merges_of_trunk(s, store, trunk_key)?;
-                if let Some((mk, mf)) = open.first() {
-                    progressed = true;
-                    if mf["status"] == "started" {
-                        Some(recover_started_merge(
-                            s,
-                            store,
-                            &mut clones,
-                            trunk_key,
-                            &trunk,
-                            mk,
-                            &cfg,
-                        ))
-                    } else {
-                        match process_queued_merge(s, store, &mut clones, trunk_key, mk, &cfg) {
-                            Ok(Some(v)) => Some(Ok(v)),
-                            Ok(None) => None,
-                            Err(e) => Some(Err(e)),
-                        }
-                    }
-                } else {
-                    None
-                }
-            };
-
-            if let Some(res) = outcome {
-                match res {
-                    Ok(v) => {
-                        if v["outcome"] != "landed" {
-                            had_non_landed = true;
-                        }
-                        served.push(v);
-                    }
-                    Err(e) => {
-                        had_failure = true;
-                        served.push(json!({
-                            "trunk": trunk_key,
-                            "error": {
-                                "code": e.code,
-                                "field": e.field,
-                                "detail": e.detail,
-                            }
-                        }));
-                        break 'outer;
-                    }
-                }
-                if once {
-                    break 'outer;
-                }
+            passes.push(pass);
+            if stop {
+                break;
             }
         }
-
-        if !progressed {
-            break;
-        }
+    } else {
+        // One thread a trunk, so that a wait for one trunk's check holds no other trunk.
+        let real_clock = shared::follows_wall_clock(&*s);
+        let port = std::sync::Mutex::new(&mut *s);
+        let port = &port;
+        let (lpath, cfg) = (&lpath, &cfg);
+        passes = std::thread::scope(|scope| {
+            let handles: Vec<_> = keys
+                .iter()
+                .map(|key| {
+                    scope.spawn(move || {
+                        let mut shared = shared::Shared::new(port, real_clock);
+                        serve_trunk(&mut shared, store, lpath, key, cfg)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| match h.join() {
+                    Ok(pass) => pass,
+                    Err(panic) => std::panic::resume_unwind(panic),
+                })
+                .collect()
+        });
     }
 
-    let status_code = if had_failure {
+    let mut rows: Vec<Value> = vec![];
+    let (mut tried, mut landed, mut failed, mut busy) = (0usize, 0usize, false, 0usize);
+    for (key, pass) in keys.iter().zip(passes) {
+        match pass {
+            TrunkPass::Idle => {}
+            TrunkPass::Busy => {
+                busy += 1;
+                rows.push(json!({"trunk": key, "status": "busy"}));
+            }
+            TrunkPass::Tried(v) => {
+                tried += 1;
+                if v["outcome"] == "landed" {
+                    landed += 1;
+                }
+                rows.push(v);
+            }
+            TrunkPass::Failed { error, .. } => {
+                failed = true;
+                rows.push(trunk_error_row(key, &error));
+            }
+        }
+    }
+    let status_code = if failed {
         12
-    } else if had_non_landed {
+    } else if tried > 0 && landed == 0 {
+        11
+    } else if landed < tried {
         10
     } else {
         0
     };
-    Ok((
-        json!({
-            "status": "done",
-            "merges": served,
-        }),
-        status_code,
-    ))
+    let status = if busy > 0 && busy == rows.len() {
+        "busy"
+    } else {
+        "done"
+    };
+    Ok((json!({"status": status, "merges": rows}), status_code))
 }
 
 // ---- Public Entrypoints & CLI ------------------------------------------------------------------
@@ -3009,7 +3078,7 @@ pub struct Output {
 
 /// Executes one `ap merge` invocation against `s` (and optional `store` path for tests).
 pub fn execute_in(
-    s: &mut impl System,
+    s: &mut (impl System + Send),
     store: Option<&str>,
     argv: &[OsString],
     stdin: &[u8],
@@ -3072,7 +3141,11 @@ pub fn execute_in(
 }
 
 /// Executes one `ap merge` invocation against `s` using the default store.
-pub fn execute(s: &mut impl System, argv: &[OsString], stdin: &[u8]) -> Result<Output, Failure> {
+pub fn execute(
+    s: &mut (impl System + Send),
+    argv: &[OsString],
+    stdin: &[u8],
+) -> Result<Output, Failure> {
     execute_in(s, None, argv, stdin)
 }
 
