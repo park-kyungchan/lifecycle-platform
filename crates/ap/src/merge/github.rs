@@ -469,17 +469,22 @@ fn gh_json(s: &mut impl System, path: &str) -> Option<Value> {
 /// R18: asks GitHub to rerun only the failed jobs of the workflow run of the failed check run
 /// `failed`, once. Returns the id of the failed check run (the rerun's check run is newer) and
 /// `<run id>:<names of the failed jobs>`; `None` when no rerun was asked (no run id, a run that
-/// was already rerun and is done, or GitHub refused), and the failure then stands.
+/// was already rerun and is done, GitHub refused, or the `deadline` passed), and the failure then
+/// stands.
 fn rerun_failed_jobs(
     s: &mut impl System,
     repository: &str,
     failed: &Value,
+    deadline: Instant,
 ) -> Option<(u64, String)> {
     let check_id = failed["id"].as_u64()?;
-    let url = failed["html_url"]
-        .as_str()
-        .or_else(|| failed["details_url"].as_str())?;
-    let run_id = workflow_run_id(url)?;
+    // The first of the two addresses that names a workflow run.
+    let run_id = ["html_url", "details_url"]
+        .iter()
+        .find_map(|k| failed[k].as_str().and_then(workflow_run_id))?;
+    if s.now() >= deadline {
+        return None;
+    }
     let run = gh_json(s, &format!("repos/{repository}/actions/runs/{run_id}"))?;
     let jobs = gh_json(
         s,
@@ -506,6 +511,10 @@ fn rerun_failed_jobs(
         if attempt > 0 {
             // The run can still read as running for a moment after its last job ended.
             s.pause(BASE_SYNC_PAUSE);
+        }
+        if s.now() >= deadline {
+            // No rerun is asked once the time of the check is over: the failure stands.
+            return None;
         }
         let reply = s
             .call(
@@ -540,7 +549,7 @@ pub(super) fn wait_commit_checks(
     if !failed {
         return Ok((first, None));
     }
-    let Some((check_id, note)) = rerun_failed_jobs(s, repository, &run) else {
+    let Some((check_id, note)) = rerun_failed_jobs(s, repository, &run, deadline) else {
         return Ok((first, None));
     };
     let (second, _) = poll_commit_check(s, repository, candidate, deadline, Some(check_id))?;
@@ -568,6 +577,10 @@ fn poll_commit_check(
             }
         };
         if run.is_object() && run["status"] == "completed" {
+            if after_id.is_some() && s.now() >= deadline {
+                // R18: a rerun's result read after the time of the check is over is not judged.
+                return Ok((CheckOutcome::TimedOut, Value::Null));
+            }
             let conclusion = run["conclusion"]
                 .as_str()
                 .unwrap_or("failure")

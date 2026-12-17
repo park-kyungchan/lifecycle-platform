@@ -1567,7 +1567,7 @@ fn finish_non_landed(
         "pull_request": sm.pull_request,
         "mode": sm.mode.as_str(),
         "outcome": outcome.as_str(),
-        "detail": detail,
+        "detail": detail.map(clamp_detail),
     }))
 }
 
@@ -1645,7 +1645,7 @@ fn finish_landed(
         "deliver": deliver,
     });
     if let Some(flake) = &sm.flake {
-        out["detail"] = json!(flake);
+        out["detail"] = json!(clamp_detail(flake));
     }
     Ok(out)
 }

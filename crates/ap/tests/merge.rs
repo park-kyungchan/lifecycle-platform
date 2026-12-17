@@ -844,6 +844,8 @@ struct Bed<'a> {
     failed_jobs: Vec<String>,
     rerun_accepted: bool,
     rerun_posts: Vec<String>,
+    /// Seconds the clock jumps at each read of the check runs, in order (R18 deadline tests).
+    check_read_jumps: VecDeque<u64>,
     /// When true, `gh pr merge` actually performs the merge on the bare origin (`up_to_date` mode).
     pr_merge_lands_on_origin: bool,
     /// Optional hook triggered on commit check read (e.g., to revoke review or set hold during R7).
@@ -899,6 +901,7 @@ impl<'a> Bed<'a> {
             failed_jobs: vec![],
             rerun_accepted: true,
             rerun_posts: vec![],
+            check_read_jumps: VecDeque::new(),
             pr_merge_lands_on_origin: true,
             on_check_poll: None,
             land_extra_after_push: None,
@@ -1261,6 +1264,9 @@ impl System for Bed<'_> {
                     });
                 }
                 if argv.len() == 2 && argv[1].contains("/check-runs") {
+                    if let Some(jump) = self.check_read_jumps.pop_front() {
+                        self.clock += Duration::from_secs(jump);
+                    }
                     if let Some(mut hook) = self.on_check_poll.take() {
                         hook(&mut self.store);
                     }
@@ -1926,6 +1932,153 @@ fn r18_a_cancelled_check_a_rerun_run_and_a_refused_rerun_are_not_rerun() {
         assert_eq!(out.exit, 10, "{}", out.value);
         assert_eq!(bed.store.merges[&m]["outcome"], "check_failed");
         assert!(bed.rerun_posts.is_empty());
+    }
+}
+
+// spec: specs/ap/merge.md#R18
+#[test]
+fn r18_no_rerun_is_asked_and_no_pass_is_judged_after_the_check_time() {
+    // (a) the first failure is read when the time of the check is over: no rerun, the failure stands.
+    {
+        let repo = BareRepo::new("r18-late-ask");
+        let (mut bed, m, _) = rerun_bed(
+            &repo,
+            24,
+            &[vec![rust_run(10, "completed", json!("failure"))]],
+        );
+        bed.check_read_jumps = VecDeque::from([6_000]);
+        let out = bed.run_all().unwrap();
+        assert_eq!(out.exit, 10, "{}", out.value);
+        assert_eq!(bed.store.merges[&m]["outcome"], "check_failed");
+        assert_eq!(bed.store.merges[&m]["check_conclusion"], "failure");
+        assert!(bed.rerun_posts.is_empty(), "{:?}", bed.rerun_posts);
+    }
+    // (b) the rerun is asked in time but its pass is read after the time is over: not landed.
+    {
+        let repo = BareRepo::new("r18-late-pass");
+        let (mut bed, m, tip) = rerun_bed(
+            &repo,
+            25,
+            &[
+                vec![rust_run(10, "completed", json!("failure"))],
+                vec![
+                    rust_run(10, "completed", json!("failure")),
+                    rust_run(11, "completed", json!("success")),
+                ],
+            ],
+        );
+        bed.check_read_jumps = VecDeque::from([0, 6_000]);
+        let out = bed.run_all().unwrap();
+        assert_eq!(out.exit, 10, "{}", out.value);
+        assert_eq!(bed.rerun_posts.len(), 1);
+        let merge = &bed.store.merges[&m];
+        assert_eq!(merge["outcome"], "check_failed", "{}", out.value);
+        assert_eq!(merge["check_conclusion"], "timed_out");
+        assert_eq!(merge["detail"], "rerun_check_time:777:test (run),lint");
+        assert_eq!(repo.tip("main"), tip);
+    }
+}
+
+// spec: specs/ap/merge.md#R18
+#[test]
+fn r18_the_run_id_falls_back_to_details_url_when_html_url_names_no_run() {
+    let pass = |first: Value| {
+        vec![
+            vec![first],
+            vec![
+                rust_run(10, "completed", json!("failure")),
+                rust_run(11, "completed", json!("success")),
+            ],
+        ]
+    };
+    // (a) html_url is absent.
+    // (b) html_url is present but names no workflow run.
+    for (n, html) in [
+        (26, None),
+        (27, Some("https://github.com/o/r/pull/1/checks")),
+    ] {
+        let repo = BareRepo::new(&format!("r18-details-{n}"));
+        let mut failed = rust_run(10, "completed", json!("failure"));
+        let o = failed.as_object_mut().unwrap();
+        o.remove("html_url");
+        if let Some(h) = html {
+            o.insert("html_url".to_owned(), json!(h));
+        }
+        o.insert(
+            "details_url".to_owned(),
+            json!("https://github.com/o/r/actions/runs/777/job/10"),
+        );
+        let (mut bed, m, _) = rerun_bed(&repo, n, &pass(failed));
+        let out = bed.run_all().unwrap();
+        assert_eq!(out.exit, 0, "{}", out.value);
+        assert_eq!(bed.store.merges[&m]["outcome"], "landed");
+        assert_eq!(
+            bed.store.merges[&m]["detail"],
+            "rerun_passed:777:test (run),lint"
+        );
+        assert_eq!(bed.rerun_posts, vec![RERUN_PATH.to_owned()]);
+    }
+    // (c) neither address names a run: no rerun.
+    let repo = BareRepo::new("r18-details-none");
+    let mut failed = rust_run(10, "completed", json!("failure"));
+    let o = failed.as_object_mut().unwrap();
+    o.insert(
+        "html_url".to_owned(),
+        json!("https://github.com/o/r/pull/1/checks"),
+    );
+    o.insert("details_url".to_owned(), json!("https://example.com/x"));
+    let (mut bed, m, _) = rerun_bed(&repo, 28, &[vec![failed]]);
+    let out = bed.run_all().unwrap();
+    assert_eq!(out.exit, 10, "{}", out.value);
+    assert_eq!(bed.store.merges[&m]["outcome"], "check_failed");
+    assert!(bed.rerun_posts.is_empty());
+}
+
+// spec: specs/ap/merge.md#R18
+#[test]
+fn r18_the_printed_detail_is_the_clamped_detail_that_is_stored() {
+    let long = ["a".repeat(60), "b".repeat(60)];
+    // Landed after a rerun.
+    {
+        let repo = BareRepo::new("r18-clamp-landed");
+        let (mut bed, m, _) = rerun_bed(
+            &repo,
+            29,
+            &[
+                vec![rust_run(10, "completed", json!("failure"))],
+                vec![
+                    rust_run(10, "completed", json!("failure")),
+                    rust_run(11, "completed", json!("success")),
+                ],
+            ],
+        );
+        bed.failed_jobs = long.to_vec();
+        let out = bed.run_all().unwrap();
+        assert_eq!(out.exit, 0, "{}", out.value);
+        let stored = bed.store.merges[&m]["detail"].as_str().unwrap().to_owned();
+        assert_eq!(stored.len(), 100, "{stored}");
+        assert_eq!(out.value["merges"][0]["detail"], json!(stored));
+    }
+    // Closed check_failed after the second failure.
+    {
+        let repo = BareRepo::new("r18-clamp-failed");
+        let (mut bed, m, _) = rerun_bed(
+            &repo,
+            30,
+            &[
+                vec![rust_run(10, "completed", json!("failure"))],
+                vec![
+                    rust_run(10, "completed", json!("failure")),
+                    rust_run(11, "completed", json!("failure")),
+                ],
+            ],
+        );
+        bed.failed_jobs = long.to_vec();
+        let out = bed.run_all().unwrap();
+        assert_eq!(out.exit, 10, "{}", out.value);
+        let stored = bed.store.merges[&m]["detail"].as_str().unwrap().to_owned();
+        assert_eq!(stored.len(), 100, "{stored}");
+        assert_eq!(out.value["merges"][0]["detail"], json!(stored));
     }
 }
 
