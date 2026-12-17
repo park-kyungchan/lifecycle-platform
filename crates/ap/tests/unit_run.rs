@@ -8666,6 +8666,124 @@ fn r46_policy_head_guarded_is_recorded_once_more_after_the_checks_pass() {
     }
 }
 
+// spec: specs/ap/unit-run.md#R46
+#[test]
+fn r46_added_ci_or_test_file_is_not_guarded_while_modified_or_deleted_is_guarded() {
+    let write_set = json!(["ci/**", "tests/**", "crates/**", "engine/**", "src/**"]);
+    // (guarded patterns, files on the base, the author's edit, the recorded `guarded`)
+    let cases: [(Value, &[&str], &str, bool); 12] = [
+        // A ci-or-test path the head only adds does not guard, whatever pattern it meets.
+        (
+            json!(["ci/**"]),
+            &[],
+            "mkdir -p ci; echo x > ci/new.sh",
+            false,
+        ),
+        (
+            json!(["tests/**"]),
+            &[],
+            "mkdir -p tests; echo x > tests/new.rs",
+            false,
+        ),
+        (
+            json!(["crates/**"]),
+            &[],
+            "mkdir -p crates/x/tests; echo x > crates/x/tests/new.rs",
+            false,
+        ),
+        // ... unless it equals an exact entry of the guarded list.
+        (
+            json!(["ci/**", "ci/exact.sh"]),
+            &[],
+            "mkdir -p ci; echo x > ci/exact.sh",
+            true,
+        ),
+        // A ci-or-test path the head modifies, deletes or changes in type always guards, even
+        // when it meets no pattern.
+        (
+            json!(["docs/**"]),
+            &["ci/old.sh"],
+            "echo y >> ci/old.sh",
+            true,
+        ),
+        (
+            json!(["docs/**"]),
+            &["tests/old.rs"],
+            "git rm -q tests/old.rs",
+            true,
+        ),
+        (
+            json!(["docs/**"]),
+            &["crates/x/tests/old.rs"],
+            "echo y >> crates/x/tests/old.rs",
+            true,
+        ),
+        (
+            json!(["docs/**"]),
+            &["crates/x/tests/old.rs"],
+            "rm crates/x/tests/old.rs; ln -s other.rs crates/x/tests/old.rs",
+            true,
+        ),
+        // An added path that is not a ci-or-test path guards when it meets a pattern, as before.
+        (
+            json!(["engine/**"]),
+            &[],
+            "mkdir -p engine; echo x > engine/new.rs",
+            true,
+        ),
+        (
+            json!(["crates/x/src/drive.rs"]),
+            &[],
+            "mkdir -p crates/x/src; echo x > crates/x/src/drive.rs",
+            true,
+        ),
+        // A name that only looks like a tests directory is not one.
+        (
+            json!(["crates/**"]),
+            &[],
+            "mkdir -p crates/x/mytests; echo x > crates/x/mytests/new.rs",
+            true,
+        ),
+        // A modified path that is not a ci-or-test path and meets no pattern does not guard.
+        (
+            json!(["docs/**"]),
+            &["src/old.rs"],
+            "echo y >> src/old.rs",
+            false,
+        ),
+    ];
+    for (patterns, seed, edit, want) in cases {
+        let mut f = F::new();
+        f.approval(json!({"contract": "lead", "guarded": patterns, "sample": 2}));
+        let (a, _) = f.edit("contract", write_set.clone(), seed, edit);
+        assert_eq!(a["state"], "accepted", "{edit}: {a}");
+        let last = f.guarded_heads().last().cloned();
+        assert_eq!(last, Some((a["head"].clone(), Some(json!(want)))), "{edit}");
+        assert_eq!(f.unit()["guarded"], want, "{edit}");
+    }
+    // With `contract` `verifier`, the head that only adds a test lands by policy, and the head that
+    // modifies one waits for the Lead.
+    for (seed, edit, approved) in [
+        (&[][..], "mkdir -p tests; echo x > tests/new.rs", true),
+        (&["tests/old.rs"][..], "echo y >> tests/old.rs", false),
+    ] {
+        let mut f = F::new();
+        f.approval(json!({"contract": "verifier", "guarded": ["tests/**"], "sample": 100}));
+        let (a, _) = f.edit("contract", write_set.clone(), seed, edit);
+        let actions = f.actions();
+        let by_policy = actions.iter().any(|a| a == "approve_unit_by_policy");
+        assert_eq!(by_policy, approved, "{edit}: {actions:?}");
+        match approved {
+            true => assert_eq!(a["state"], "merged", "{edit}: {a}"),
+            false => assert_eq!(
+                (&a["state"], &a["waits_for"]),
+                (&json!("accepted"), &json!("approve")),
+                "{edit}: {a}"
+            ),
+        }
+    }
+}
+
 // spec: specs/ap/unit-run.md#R47
 #[test]
 fn r47_policy_approval_merges_an_unguarded_contract_unit_in_the_call_that_accepts_it() {

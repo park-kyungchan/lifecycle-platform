@@ -791,6 +791,44 @@ pub(super) fn protected(path: &str) -> bool {
         || protected_tree(&path)
         || config
 }
+/// The changed paths of `git diff --no-renames --name-status -z`, each with its status letter
+/// (`A`, `M`, `D`, `T`, ...; R16, R46). A status of two paths (`R`, `C`, which `--no-renames` does
+/// not print) gives both, each with that status.
+fn name_status(diff: &str) -> Vec<(&str, &str)> {
+    let mut fields = diff.split_terminator('\0');
+    let mut out = vec![];
+    while let Some(status) = fields.next() {
+        let two = status.starts_with(['R', 'C']);
+        for _ in 0..if two { 2 } else { 1 } {
+            if let Some(path) = fields.next() {
+                out.push((status, path));
+            }
+        }
+    }
+    out
+}
+/// A path under `ci/` or under a directory `tests` (`tests/**`, `**/tests/**`; R46).
+fn ci_or_test(path: &str) -> bool {
+    path.starts_with("ci/") || path.starts_with("tests/") || path.contains("/tests/")
+}
+/// Whether the changes guard the head by `units.approval.guarded` (R46): a path that is not a
+/// ci-or-test path guards when it meets a pattern; a ci-or-test path the head adds (`A`) guards only
+/// when it equals an exact entry (one without `/**`); a ci-or-test path of any other status always
+/// guards, so an existing test or ci file is never weakened or removed under approval by policy.
+fn guarded_by_policy(guarded: &[String], changes: &[(&str, &str)]) -> bool {
+    let exact: Vec<String> = (guarded.iter())
+        .filter(|g| !g.ends_with("/**"))
+        .cloned()
+        .collect();
+    changes.iter().any(|&(status, path)| {
+        let meets = |patterns: &[String]| review::outside(patterns, &[path]).is_empty();
+        match (ci_or_test(path), status) {
+            (false, _) => meets(guarded),
+            (true, "A") => meets(&exact),
+            (true, _) => true,
+        }
+    })
+}
 /// The table of the declared skips of `./check` in a unit's repository (`specs/ap/check.md` R23).
 pub(crate) const SKIPS: &str = "ci/skips.json";
 /// One row of `ci/skips.json` as its readers take it: its id, its `runs_on` as written (`vps-root`,
@@ -3486,14 +3524,19 @@ impl Run {
     fn checks(&mut self, s: &mut impl System, head: &str) -> Step<Option<bool>> {
         self.clean_at(s, head)?;
         let (wt, base) = (self.wt.as_str(), self.base.as_str());
+        // R16, R36, R46: one reading of the changed paths, each with its status letter.
         let mut words = vec!["diff"];
-        words.extend(DIFF_OPTIONS.into_iter().chain([base, head]));
+        words.extend(DIFF_OPTIONS.into_iter().map(|w| match w {
+            "--name-only" => "--name-status",
+            w => w,
+        }));
+        words.extend([base, head]);
         let diff = self.git(s, wt, &words)?;
-        let paths: Vec<&str> = diff.split_terminator('\0').collect();
+        let changes = name_status(&diff);
+        let paths: Vec<&str> = changes.iter().map(|(_, p)| *p).collect();
         let set = self.u["write_set"].as_array().into_iter().flatten();
         let set: Vec<String> = set.filter_map(|p| p.as_str().map(str::to_owned)).collect();
-        let by_policy = (self.approval.as_ref())
-            .map(|a| review::outside(&a.guarded, &paths).len() != paths.len());
+        let by_policy = (self.approval.as_ref()).map(|a| guarded_by_policy(&a.guarded, &changes));
         // R60: a head that changes a guarded model list of the policy's source is guarded; a failed
         // read counts as a change.
         let by_policy = match by_policy {
