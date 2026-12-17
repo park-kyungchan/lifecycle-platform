@@ -50,6 +50,17 @@ mod roles_file;
 static NEXT: AtomicU32 = AtomicU32::new(0);
 const FAKE: &str = include_str!("fixtures/fake-claude.sh");
 const FAKE_AGY: &str = include_str!("fixtures/fake-agy.sh");
+/// The fake `claude` of these tests: a session of a role that must read runs a tool (a `tool_use`
+/// after `init`) in every mode but the ones that stand for a stage that never ran one. Only `quiet`, a verdict with no tool,
+/// is new; the shared fixture is unchanged.
+fn fake_claude() -> String {
+    let init = r#"init() { printf '{"type":"system","subtype":"init","session_id":"%s","mcp_servers":[]}\n' "$sid"; }"#;
+    let reads = r#"init() { printf '{"type":"system","subtype":"init","session_id":"%s","mcp_servers":[]}\n' "$sid"; case $ONT_ROLE in implementer|fixer|writer|verifier) case $mode in limit1|limitok|limitrej|quiet|noout|other|typed) ;; *) tool ;; esac ;; esac; }"#;
+    let default = "  *)       init; said";
+    let quiet = "  quiet)   # a verdict and no tool\n           init; said \"Verdict: accept\"; result false 'Verdict: accept\\nhead' 3 ;;\n  *)       init; said";
+    assert!(FAKE.contains(init) && FAKE.contains(default));
+    FAKE.replacen(init, reads, 1).replacen(default, quiet, 1)
+}
 const FAKE_CODEX: &str = r#"#!/usr/bin/env bash
 here=$(cd "$(dirname "$0")" && pwd)
 n=$(( $(cat "$here/count" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$here/count"
@@ -430,7 +441,11 @@ impl Fake {
         for d in ["bin", "a1", "a2", "cwd"] {
             std::fs::create_dir_all(t.join(d)).unwrap();
         }
-        for (name, text) in [("claude", FAKE), ("agy", FAKE_AGY), ("codex", FAKE_CODEX)] {
+        for (name, text) in [
+            ("claude", fake_claude()),
+            ("agy", FAKE_AGY.to_owned()),
+            ("codex", FAKE_CODEX.to_owned()),
+        ] {
             let fake = t.join("bin").join(name);
             std::fs::write(&fake, text).unwrap();
             std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1603,7 +1618,11 @@ fn p3_a_preamble_before_the_verdict_is_no_result() {
     }
     // A later result with a preamble does not replace an earlier matching result.
     let mut f = Fake::new();
-    std::fs::write(f.t.join("bin/skeleton"), "result success\nresult success\n").unwrap();
+    std::fs::write(
+        f.t.join("bin/skeleton"),
+        "assistant tool_use\nresult success\nresult success\n",
+    )
+    .unwrap();
     std::fs::write(
         f.t.join("bin/answers"),
         "Verdict: accept\\nfirst\npreamble\\nVerdict: accept\\nsecond",
@@ -7263,7 +7282,14 @@ impl Fake {
     /// account of the home it is given (`specs/ap/run-limits.md` R14) and exports that home as
     /// `STAGE_HOME` (to the file `then` too).
     fn limits_fake(&self) {
-        std::fs::write(self.t.join("bin/claude-limits"), FAKE_LIMITS).unwrap();
+        // A stage that answers has run a tool, as an author or a verifier must (R17).
+        let reads = FAKE_LIMITS.replacen(
+            "else\n  printf '{\"type\":\"result\",\"subtype\":\"success\"",
+            "else\n  printf '{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Bash\",\"input\":{}}]},\"session_id\":\"%s\"}\\n' \"$sid\"\n  printf '{\"type\":\"result\",\"subtype\":\"success\"",
+            1,
+        );
+        assert_ne!(reads, FAKE_LIMITS);
+        std::fs::write(self.t.join("bin/claude-limits"), reads).unwrap();
         std::fs::write(self.t.join("bin/claude"), LIMITS_WRAPPER).unwrap();
         for name in ["claude", "claude-limits"] {
             let mode = std::fs::Permissions::from_mode(0o755);
@@ -10150,7 +10176,14 @@ impl Fake {
     /// The fake of `fixtures/run_limits/fake-egress.sh` in place of the CLI, asking `asks` of its
     /// proxy, and the five names of R18 resolving to a global address.
     fn egress(&self, asks: &[&str]) {
-        std::fs::write(self.t.join("bin/claude"), FAKE_EGRESS).unwrap();
+        // The stage that answers has run a tool, as an author or a verifier must (R17).
+        let reads = FAKE_EGRESS.replacen(
+            "else\n  printf '{\"type\":\"result\",\"subtype\":\"success\"",
+            "else\n  printf '{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Bash\",\"input\":{}}]},\"session_id\":\"%s\"}\\n' \"$sid\"\n  printf '{\"type\":\"result\",\"subtype\":\"success\"",
+            1,
+        );
+        assert_ne!(reads, FAKE_EGRESS);
+        std::fs::write(self.t.join("bin/claude"), reads).unwrap();
         let mode = std::fs::Permissions::from_mode(0o755);
         std::fs::set_permissions(self.t.join("bin/claude"), mode).unwrap();
         let mut text = asks.join("\n");
@@ -11253,7 +11286,8 @@ env > "$here/env.$n"; printf '%s\n' "$*" > "$here/args.$n"; date +%s.%N > "$here
 cat > "$here/prompt.$n"
 sid= prev= resumed=0
 for a; do case $prev in --session-id) sid=$a ;; --resume) sid=$a; resumed=1 ;; esac; prev=$a; done
-init() { printf '{"type":"system","subtype":"init","session_id":"%s","mcp_servers":[]}\n' "$sid"; }
+init() { printf '{"type":"system","subtype":"init","session_id":"%s","mcp_servers":[]}\n' "$sid"
+  case $(cat "$here/mode" 2>/dev/null) in cut|nores) ;; *) printf '{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"true"}}]},"session_id":"%s"}\n' "$sid" ;; esac; }
 result() { printf '{"type":"result","subtype":"%s","is_error":%s,"num_turns":1,"result":"%s","session_id":"%s","usage":{"input_tokens":2,"cache_creation_input_tokens":3,"cache_read_input_tokens":4,"output_tokens":5},"permission_denials":[],"api_error_status":null}\n' "${3:-success}" "${2:-false}" "$1" "$sid"; }
 case $(cat "$here/mode" 2>/dev/null) in
   cut) init; printf '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"five_hour"},"session_id":"%s"}\n' "$sid"
@@ -11329,6 +11363,7 @@ done
 cid=$(cat /proc/sys/kernel/random/uuid)
 printf '{"event":"init","conversation_id":"%s","init":{"model":"m","cwd":"/x","tools":[],"permission_mode":"always-proceed"}}\n' "$cid"
 printf '{"event":"step_update","step_update":{"conversation_id":"%s","step_index":0,"state":"DONE","step_type":"user_input"}}\n' "$cid"
+printf '{"event":"step_update","step_update":{"conversation_id":"%s","step_index":1,"state":"DONE","step_type":"tool"}}\n' "$cid"
 printf '{"event":"result","result":{"conversation_id":"%s","status":"SUCCESS","response":"Verdict: accept\\nhead","duration_seconds":1,"num_turns":1,"usage":{"input_tokens":1,"output_tokens":1,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":2}}}\n' "$cid"
 "#;
 /// The stand-in `codex` of the PC: records its words (NUL-separated), its prompt, its environment and
@@ -11347,6 +11382,7 @@ done
 tid=$(cat /proc/sys/kernel/random/uuid)
 printf '{"type":"thread.started","thread_id":"%s"}\n' "$tid"
 printf '{"type":"turn.started"}\n'
+printf '{"type":"item.completed","item":{"id":"item_1","type":"command_execution","command":"true","exit_code":0,"status":"completed"}}\n'
 printf '{"type":"item.completed","item":{"id":"item_3","type":"agent_message","text":"Verdict: accept\\nhead"}}\n'
 printf '{"type":"turn.completed","usage":{"input_tokens":1000,"cached_input_tokens":400,"output_tokens":50}}\n'
 "#;
@@ -17446,7 +17482,7 @@ cat > /dev/null
 n=$(( $(cat "$here/count" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$here/count"
 sid=; prev=; for a in "$@"; do case "$prev" in --session-id|--resume) sid=$a ;; esac; prev=$a; done
 printf '{"type":"system","subtype":"init","session_id":"%s","mcp_servers":[]}\n' "$sid"
-msg() { printf '{"type":"assistant","message":{"id":"%s","role":"assistant","content":[{"type":"text","text":"working"}],"usage":{"input_tokens":%s,"output_tokens":%s,"cache_read_input_tokens":%s,"cache_creation_input_tokens":%s}},"session_id":"%s"}\n' "$1" "$2" "$3" "$4" "$5" "$sid"; }
+msg() { printf '{"type":"assistant","message":{"id":"%s","role":"assistant","content":[{"type":"text","text":"working"},{"type":"tool_use","id":"t1","name":"Bash","input":{}}],"usage":{"input_tokens":%s,"output_tokens":%s,"cache_read_input_tokens":%s,"cache_creation_input_tokens":%s}},"session_id":"%s"}\n' "$1" "$2" "$3" "$4" "$5" "$sid"; }
 msg m1 10 20 500000 100000
 msg m1 10 20 500000 100000
 msg m2 0 0 500000 0
@@ -17601,4 +17637,143 @@ fn stage_tokens_ceiling_sums_the_steps_of_an_agy_launch() {
         "{v}"
     );
     assert!(f.alive.is_empty(), "{:?}", f.alive);
+}
+
+// ---- R17: a call that must read and ran no tool is not ok --------------------------------------
+
+/// The record of a call that must read, ended with `no_result` and `no_tool_call`: its answer is
+/// saved, `expect_met` is false and the exit is that of `no_result`.
+fn no_tool_call(f: &Fake, v: &Value, status: u8, out: &str) {
+    assert_eq!(
+        (status, v["state"].as_str(), v["unmet"].as_str()),
+        (3, Some("no_result"), Some("no_tool_call")),
+        "{v}"
+    );
+    assert_eq!(v["expect_met"], false, "{v}");
+    assert_eq!(v["answer"]["path"], f.p(out), "{v}");
+    assert_eq!(v["answer"]["sha256"], f.sha(out), "{v}");
+    assert_eq!(v["attempts"][0]["worked"], false, "{v}");
+    assert_eq!(v["attempts"][0]["state"], "no_result", "{v}");
+    assert_eq!(f.record(out), *v);
+}
+
+// spec: specs/ap/run.md#R17
+#[test]
+fn r17_a_verifier_that_ran_no_tool_is_not_ok() {
+    let mut f = Fake::new();
+    f.mode("a1", "quiet");
+    let mut r = f.request("v.md");
+    r["ont_role"] = json!("verifier");
+    let (v, status) = f.run(&r).unwrap();
+    no_tool_call(&f, &v, status, "v.md");
+    assert_eq!(
+        std::fs::read(f.p("v.md")).unwrap(),
+        b"Verdict: accept\nhead"
+    );
+    // One launch: this end is not asked again (R20 asks only for `first_line`).
+    assert_eq!(f.calls().len(), 1);
+    // The same answer with a tool run is ok, and says so in `attempts`.
+    f.mode("a1", "");
+    let mut r = f.request("w.md");
+    r["ont_role"] = json!("verifier");
+    let (v, status) = f.run(&r).unwrap();
+    assert_eq!((status, v["state"].as_str()), (0, Some("ok")), "{v}");
+    assert_eq!(v["attempts"][0]["worked"], true);
+    assert_eq!(v["expect_met"], true);
+    // A reviewer that is not a verifier keeps today's state without a tool.
+    f.mode("a1", "quiet");
+    let (v, status) = f.run(&f.request("x.md")).unwrap();
+    assert_eq!((status, v["state"].as_str()), (0, Some("ok")), "{v}");
+    assert_eq!(v["attempts"][0]["worked"], false);
+}
+
+// spec: specs/ap/run.md#R17
+#[test]
+fn r17_an_implementer_that_ran_no_tool_is_not_ok() {
+    for role in ["implementer", "fixer", "writer"] {
+        let mut f = Fake::new();
+        f.mode("a1", "quiet");
+        let mut r = f.request("i.md");
+        r["role"] = json!(role);
+        r["limits"] = json!({"scratch": f.p("scratch")});
+        let (v, status) = f.run(&r).unwrap();
+        no_tool_call(&f, &v, status, "i.md");
+        // With a tool run it is ok.
+        f.mode("a1", "");
+        let mut r = f.request("j.md");
+        r["role"] = json!(role);
+        r["limits"] = json!({"scratch": f.p("scratch")});
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!(
+            (status, v["state"].as_str()),
+            (0, Some("ok")),
+            "{role}: {v}"
+        );
+        assert_eq!(v["attempts"][0]["worked"], true, "{role}");
+    }
+    // A matching `expect` does not change it, and the rule replaces only an `ok`: a cut stays cut,
+    // a missing result stays failed, and a missed first line is still asked again (R20).
+    let mut f = Fake::new();
+    f.mode("a1", "quiet");
+    let mut r = f.request("e.md");
+    r["role"] = json!("implementer");
+    r["expect"] = json!({"first_line": "Verdict: *"});
+    let (v, status) = f.run(&r).unwrap();
+    no_tool_call(&f, &v, status, "e.md");
+    f.mode("a1", "limit1");
+    let mut r = f.request("c.md");
+    r["role"] = json!("implementer");
+    let (v, status) = f.run(&r).unwrap();
+    assert_eq!((status, v["state"].as_str()), (75, Some("cut")), "{v}");
+    f.mode("a1", "noout");
+    let mut r = f.request("n.md");
+    r["role"] = json!("implementer");
+    let (v, _) = f.run(&r).unwrap();
+    assert_eq!(v["state"], "failed");
+    assert_eq!(v["unmet"], "result_event");
+    f.mode("a1", "quiet");
+    f.reset_calls();
+    let mut r = f.request("m.md");
+    r["role"] = json!("implementer");
+    r["expect"] = json!({"first_line": "Done*"});
+    let (v, _) = f.run(&r).unwrap();
+    assert_eq!(v["unmet"], "first_line", "{v}");
+    assert_eq!(f.calls().len(), 2, "the missed line is asked once");
+}
+
+// spec: specs/ap/run.md#R2
+// spec: specs/ap/run.md#R17
+#[test]
+fn r17_expect_tool_call_puts_a_reviewer_under_the_rule() {
+    let mut f = Fake::new();
+    f.mode("a1", "quiet");
+    let mut r = f.request("t.md");
+    r["expect"] = json!({"tool_call": true});
+    let (v, status) = f.run(&r).unwrap();
+    no_tool_call(&f, &v, status, "t.md");
+    // With the other members of `expect`, in the same request.
+    let mut r = f.request("t2.md");
+    r["expect"] = json!({"tool_call": true, "first_line": "Verdict: *"});
+    let (v, status) = f.run(&r).unwrap();
+    no_tool_call(&f, &v, status, "t2.md");
+    // False is the default: no tool is ok.
+    let mut r = f.request("t3.md");
+    r["expect"] = json!({"tool_call": false});
+    let (v, status) = f.run(&r).unwrap();
+    assert_eq!((status, v["state"].as_str()), (0, Some("ok")), "{v}");
+    // A tool run meets it.
+    f.mode("a1", "file");
+    let mut r = f.request("t4.md");
+    r["expect"] = json!({"tool_call": true});
+    let (v, status) = f.run(&r).unwrap();
+    assert_eq!((status, v["state"].as_str()), (0, Some("ok")), "{v}");
+    assert_eq!(v["attempts"][0]["worked"], true);
+    // A value that is not a boolean is refused before anything starts.
+    f.reset_calls();
+    for bad in [json!("true"), json!(1), json!(null)] {
+        let mut r = f.request("t5.md");
+        r["expect"] = json!({"tool_call": bad});
+        assert_eq!(code(f.run(&r)), "invalid_input@expect", "{bad}");
+    }
+    assert!(f.calls().is_empty(), "nothing started");
 }

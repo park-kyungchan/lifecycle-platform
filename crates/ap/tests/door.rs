@@ -62,6 +62,7 @@ if [ -f "$here/then" ]; then bash "$here/then" > "$here/then.out" 2> "$here/then
 if [ -e "$here/wait" ]; then for _ in $(seq 600); do [ -e "$here/go" ] && break; sleep 0.1; done; fi
 sid=; prev=; for a in "$@"; do case "$prev" in --session-id|--resume) sid=$a ;; esac; prev=$a; done
 printf '{"type":"system","subtype":"init","session_id":"%s","mcp_servers":[]}\n' "$sid"
+printf '{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"true"}}]},"session_id":"%s"}\n' "$sid"
 printf '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"Verdict: accept","session_id":"%s","usage":{"input_tokens":1,"output_tokens":1},"permission_denials":[]}\n' "$sid"
 "#;
 
