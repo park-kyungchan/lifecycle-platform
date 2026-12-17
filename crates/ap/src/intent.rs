@@ -181,7 +181,8 @@ fn repo_design_ok(path: &str) -> bool {
             .any(|c| c.is_empty() || c == "." || c == "..")
 }
 /// The path of a design record (R25): either an absolute host path (`/...`) or a repo-relative
-/// Git path `<owner>/<repo>:<path>[@<sha>]`, 1 to 300 bytes, no component `..`. The file is not read.
+/// Git path `<owner>/<repo>:<path>[@<sha>]`, 1 to 300 bytes, no component `..`. The file is read by `write`
+/// only for an intent of the lane `objective` (`design_checked`).
 fn design(r: &Value) -> Result<&str, Failure> {
     let path = r["design"].as_str().filter(|p| {
         !p.is_empty()
@@ -189,6 +190,172 @@ fn design(r: &Value) -> Result<&str, Failure> {
             && ((p.starts_with('/') && !p.split('/').any(|c| c == "..")) || repo_design_ok(p))
     });
     path.ok_or_else(|| bad("design"))
+}
+/// The header of the table of a design's section `## Ontology` (R25).
+pub const ONTOLOGY_HEADER: &str = "| Decision | Data | Logic | Action | Security | Answered by |";
+/// The cells of one table line: the text between its pipes, trimmed, `\|` an escaped pipe; none when the
+/// line does not start and end with a pipe.
+fn cells(line: &str) -> Option<Vec<String>> {
+    let inner = line.trim().strip_prefix('|')?;
+    let (mut cells, mut cell, mut escaped) = (vec![], String::new(), false);
+    for c in inner.chars() {
+        if c == '|' && !escaped {
+            cells.push(std::mem::take(&mut cell).trim().to_owned());
+        } else {
+            cell.push(c);
+        }
+        escaped = c == '\\' && !escaped;
+    }
+    cell.trim().is_empty().then_some(cells)
+}
+/// Whether `s` has the form of a unit key: 1 to 59 bytes, a lowercase letter first, then lowercase
+/// letters, digits and `-`.
+fn unit_key_form(s: &str) -> bool {
+    (1..=59).contains(&s.len())
+        && s.starts_with(|c: char| c.is_ascii_lowercase())
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+/// Whether a cell "Answered by" names a store call (`ap status ...`, `ont fn <name>`, `ont render <view>`,
+/// `ont search <type>`, arguments after the name allowed) or a gap (`gap <unit key>`), in backticks or not.
+fn answered_by(cell: &str) -> bool {
+    let c = cell.trim();
+    let c = c
+        .strip_prefix('`')
+        .and_then(|c| c.strip_suffix('`'))
+        .unwrap_or(c)
+        .trim();
+    let words: Vec<&str> = c.split_whitespace().collect();
+    let name = |w: &&str| {
+        w.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    };
+    match words.as_slice() {
+        ["ap", "status", ..] => true,
+        ["ont", "fn" | "render" | "search", n, ..] => name(n),
+        ["gap", key] => unit_key_form(key),
+        _ => false,
+    }
+}
+/// The section `## Ontology` of a design (R25), read for its form only: the first line that is that heading,
+/// then (after blank lines) the one line `none: <reason>` with a reason, or a table with the header
+/// `ONTOLOGY_HEADER`, its separator line and at least one row of six cells, the first five not empty and the
+/// last a store call or a gap. The form `"table"` or `"none"` and the count of rows; `design_unreadable` over
+/// 1 MiB, `design_ontology_missing` without the heading, `design_ontology_malformed` with the number of the
+/// first line that breaks the form. No model, no store: the bytes alone.
+pub fn ontology(bytes: &[u8]) -> Result<(&'static str, usize), Failure> {
+    if bytes.len() as u64 > crate::host::LIMIT {
+        return Err(fail("design_unreadable", "design", json!(bytes.len())));
+    }
+    let text = String::from_utf8_lossy(bytes);
+    let lines: Vec<&str> = text.split('\n').map(|l| l.trim_end_matches('\r')).collect();
+    let heading = lines.iter().position(|l| l.trim_end() == "## Ontology");
+    let heading = heading.ok_or_else(|| error("design_ontology_missing", "design"))?;
+    let malformed = |n: usize| fail("design_ontology_malformed", "design", json!(n + 1));
+    let mut n = heading + 1;
+    while n < lines.len() && lines[n].trim().is_empty() {
+        n += 1;
+    }
+    let Some(first) = lines.get(n) else {
+        return Err(malformed(n.min(lines.len().saturating_sub(1))));
+    };
+    if let Some(reason) = first.trim().strip_prefix("none:") {
+        return match reason.trim().is_empty() {
+            true => Err(malformed(n)),
+            false => Ok(("none", 0)),
+        };
+    }
+    if first.trim() != ONTOLOGY_HEADER {
+        return Err(malformed(n));
+    }
+    let dashes = |c: &String| {
+        let d = c.trim_start_matches(':').trim_end_matches(':');
+        !d.is_empty() && d.bytes().all(|b| b == b'-')
+    };
+    match lines.get(n + 1).and_then(|l| cells(l)) {
+        Some(sep) if sep.len() == 6 && sep.iter().all(dashes) => {}
+        _ => return Err(malformed(n + 1)),
+    }
+    let mut rows = 0;
+    for (i, line) in lines.iter().enumerate().skip(n + 2) {
+        if !line.trim_start().starts_with('|') {
+            break;
+        }
+        match cells(line) {
+            Some(c)
+                if c.len() == 6 && c[..5].iter().all(|x| !x.is_empty()) && answered_by(&c[5]) =>
+            {
+                rows += 1;
+            }
+            _ => return Err(malformed(i)),
+        }
+    }
+    match rows {
+        0 => Err(malformed(n + 2)),
+        _ => Ok(("table", rows)),
+    }
+}
+/// Whether intent `key` is of the lane `objective` (R25): one of its units is of that lane, or it has no
+/// unit yet.
+fn objective(s: &mut impl System, store: Option<&str>, key: &str) -> Result<bool, Failure> {
+    let view = "units_of_intent";
+    let units = at(
+        store::view_keys(s, store, view, json!({"intent": key})),
+        view,
+    )?;
+    for unit in units.iter().map(String::as_str) {
+        if at(store::get(s, store, "unit", unit), "unit")?.is_some_and(|u| u["lane"] == "objective")
+        {
+            return Ok(true);
+        }
+    }
+    Ok(units.is_empty())
+}
+/// The design file at `path` read through the port, then its section `## Ontology` (R25): a path that is not
+/// a host path, or a file that cannot be read, is `design_unreadable`.
+fn design_checked(s: &impl System, path: &str) -> Result<(&'static str, usize), Failure> {
+    if !path.starts_with('/') {
+        return Err(fail(
+            "design_unreadable",
+            "design",
+            json!("not a host path"),
+        ));
+    }
+    let bytes = s.read(path);
+    let bytes =
+        bytes.map_err(|e| fail("design_unreadable", "design", json!(e.kind().to_string())))?;
+    ontology(&bytes)
+}
+/// The file at `path`, a regular file of at most 1 MiB (`design_unreadable` otherwise), read with the file
+/// system alone.
+fn read_design(path: &str) -> Result<Vec<u8>, Failure> {
+    use std::io::Read;
+    let unreadable = |d: String| fail("design_unreadable", "path", json!(d));
+    let meta = std::fs::metadata(path).map_err(|e| unreadable(e.kind().to_string()))?;
+    if !meta.is_file() {
+        return Err(unreadable("not a regular file".into()));
+    }
+    let file = std::fs::File::open(path).map_err(|e| unreadable(e.kind().to_string()))?;
+    let mut bytes = vec![];
+    let read = file.take(crate::host::LIMIT + 1).read_to_end(&mut bytes);
+    read.map_err(|e| unreadable(e.kind().to_string()))?;
+    if bytes.len() as u64 > crate::host::LIMIT {
+        return Err(unreadable("over 1 MiB".into()));
+    }
+    Ok(bytes)
+}
+/// `ap intent check-design <absolute path>` (R26): the verdict of `ontology` on that one file, by its
+/// arguments alone: no standard input, no store, no write.
+pub fn check_design(argv: &[OsString]) -> Result<Value, Failure> {
+    let [path] = argv else {
+        return Err(fail("usage", "args", json!(argv.len())));
+    };
+    let lossy = path.to_string_lossy();
+    let path = (path.to_str())
+        .filter(|p| p.starts_with('/'))
+        .ok_or_else(|| fail("usage", "args", json!(lossy)))?;
+    let (form, rows) = ontology(&read_design(path)?)?;
+    Ok(json!({"status": "ok", "path": path, "ontology": form, "rows": rows}))
 }
 fn entry_mode(r: &Value) -> Result<Option<&str>, Failure> {
     match r.get("entry_mode") {
@@ -594,6 +761,9 @@ fn write<S: System>(
         _ if lead_in_environment(s) => return Err(error("role_in_environment", "ONT_ROLE")),
         _ => None,
     };
+    if op == "design" && objective(s, store, plan.key.as_deref().unwrap_or_default())? {
+        design_checked(s, plan.p["design"].as_str().unwrap_or_default())?;
+    }
     if op == "answer" {
         plan.p["questions"] = answered(s, store, plan.key.as_deref().unwrap_or_default(), &given)?;
     }
@@ -772,6 +942,16 @@ pub fn execute(s: &mut impl System, store: Option<&str>, r: &Value) -> Result<Va
     result.map_err(|f| refusal(f, done))
 }
 pub fn cli(argv: &[OsString]) -> ExitCode {
+    if argv.first().is_some_and(|v| v == "check-design") {
+        let (v, status) = match check_design(&argv[1..]) {
+            Ok(v) => (v, 0),
+            Err(f) => (
+                json!({"status": f.code, "field": f.field, "detail": f.detail}),
+                2,
+            ),
+        };
+        return crate::host::print_json(&v, true, status);
+    }
     let called = store::input(argv, "show").map_err(|f| refusal(f, Done::default()));
     let result = called.and_then(|(store, text, r)| {
         let v = execute(&mut Host, store.as_deref(), &r)?;

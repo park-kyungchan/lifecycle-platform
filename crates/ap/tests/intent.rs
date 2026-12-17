@@ -78,6 +78,8 @@ struct F {
     rows: Vec<Value>,
     /// The rows of one `log` answer.
     page: usize,
+    /// The files the port reads, by path (R25: a design of an intent of the lane `objective`).
+    files: BTreeMap<String, Vec<u8>>,
 }
 impl F {
     fn new() -> Self {
@@ -99,6 +101,7 @@ impl F {
             keys: vec![],
             rows: vec![],
             page: 200,
+            files: BTreeMap::new(),
         };
         // Requests of the user, invented: q-* are current and unrouted unless routed below.
         for (key, kind, said) in [
@@ -153,6 +156,7 @@ impl F {
             "action" => format!("apply {}", b["action_type"].as_str().unwrap()),
             "get" => format!("get {}", b["id"]["object_type"].as_str().unwrap()),
             "log" => format!("log {}", b["action_type"].as_str().unwrap()),
+            "render" => format!("render {}", b["view"].as_str().unwrap()),
             other => format!("{other} {}", b["object_type"].as_str().unwrap()),
         };
         self.calls.iter().map(name).collect()
@@ -537,6 +541,23 @@ impl F {
         )
     }
 }
+impl F {
+    /// `ont render units_of_intent`: the keys of the units of the intent `args.intent`.
+    fn render(&self, body: &Value) -> Answer {
+        assert_eq!(body["view"], "units_of_intent", "{body}");
+        let intent = oid("intent", body["args"]["intent"].as_str().unwrap());
+        let keys: Vec<&String> = (self.objects.iter())
+            .filter(|(_, o)| o["object_type"] == "unit" && o["intent"] == intent)
+            .map(|(k, _)| k)
+            .collect();
+        let rows: String = keys.iter().map(|k| format!("| {k} | draft |\n")).collect();
+        let markdown = format!("| Key | State |\n| --- | --- |\n{rows}");
+        reply(
+            true,
+            json!({"status": "ok", "truncated": false, "markdown": markdown, "rows": keys.len()}),
+        )
+    }
+}
 impl System for F {
     fn call(&mut self, program: &str, args: &[String], input: &Value, _ms: u64) -> Answer {
         assert_eq!(program, "ont", "only the store is called");
@@ -560,11 +581,12 @@ impl System for F {
             "get" => self.get(input),
             "search" => self.search(input),
             "log" => self.log(input),
+            "render" => self.render(input),
             other => panic!("ont {other}"),
         }
     }
     fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
-        panic!("no file is read: {path}")
+        (self.files.get(path).cloned()).ok_or_else(|| std::io::ErrorKind::NotFound.into())
     }
     fn pause(&mut self, _: std::time::Duration) {
         self.pauses += 1;
@@ -2219,9 +2241,10 @@ fn r24_answer_questions_passes_on_the_store_refusals_and_ont_role_refuses_it() {
 
 // spec: specs/ap/intent.md#R25
 #[test]
-fn r25_a_design_named_by_its_absolute_path_keeps_the_intent_and_reads_no_file() {
+fn r25_a_design_named_by_its_absolute_path_keeps_the_intent() {
     let mut f = led();
     let design = "/invented/nowhere/DESIGN.md";
+    f.files.insert(design.into(), TABLE.as_bytes().to_vec());
     let before = f.o("widget-report").clone();
     let q = with(
         writer("design", "g1"),
@@ -2242,7 +2265,12 @@ fn r25_a_design_named_by_its_absolute_path_keeps_the_intent_and_reads_no_file() 
         json!({"intent": oid("intent", "widget-report"), "design": design})
     );
     assert!(b.get("expected").is_none());
-    // The file does not exist: the op reads none. The status, the amendment and the confirmation stay.
+    // The intent has no unit yet: its lane is `objective`, and its design's section `## Ontology` was read.
+    assert_eq!(
+        f.names()[..2],
+        ["render units_of_intent", "apply name_design"]
+    );
+    // The status, the amendment and the confirmation stay.
     let after = f.o("widget-report");
     assert_eq!(after["design"], design);
     for k in [
@@ -2312,4 +2340,292 @@ fn r25_a_design_named_by_its_absolute_path_keeps_the_intent_and_reads_no_file() 
         (e.code.as_str(), e.after.as_deref()),
         ("intent_closed", None)
     );
+}
+
+/// A design whose section `## Ontology` is a table of two rows: line 5 the header, 6 the separator, 7 and 8 rows.
+const TABLE: &str = "# An invented design\n\n## Ontology\n\n| Decision | Data | Logic | Action | Security | Answered by |\n|---|:---|---:|:-:|---|---|\n| Which unit runs next | unit, wave | the first ready unit | ap work | lead only | `ap status --sql-brief` |\n| Is a widget listed \\| twice | widget | count | none | read | gap widget-count |\n\n## Next\n";
+/// The design `TABLE` with line `n` (from 1) replaced by `line`, or cut after line `n - 1` when `line` is None.
+fn table_with(n: usize, line: Option<&str>) -> String {
+    let mut lines: Vec<&str> = TABLE.split('\n').collect();
+    match line {
+        Some(l) => lines[n - 1] = l,
+        None => lines.truncate(n - 1),
+    }
+    lines.join("\n")
+}
+/// The intent `widget-report` of `led()` with a design at `path` of `body`, and the op `design` naming it.
+fn designed(body: &str) -> (F, Value) {
+    let mut f = led();
+    let path = "/invented/DESIGN.md";
+    f.files.insert(path.into(), body.as_bytes().to_vec());
+    let q = with(
+        writer("design", "g1"),
+        json!({"intent": "widget-report", "design": path}),
+    );
+    (f, q)
+}
+fn unit_of(f: &mut F, key: &str, lane: &str) {
+    f.put(
+        key,
+        json!({"object_type": "unit", "intent": oid("intent", "widget-report"), "lane": lane, "state": "draft"}),
+    );
+}
+
+// spec: specs/ap/intent.md#R25
+#[test]
+fn r25_design_ontology_missing_heading_is_refused_with_nothing_applied() {
+    for body in [
+        "# An invented design\n\nNo section of that name.\n",
+        "### Ontology\n\nnone: a heading of another level\n",
+        "",
+    ] {
+        let (mut f, q) = designed(body);
+        let e = refusal(&mut f, &q);
+        assert_eq!(
+            (e.code.as_str(), e.field.as_str(), e.after.as_deref()),
+            ("design_ontology_missing", "design", None),
+            "{body:?}"
+        );
+        assert!(f.applies().is_empty(), "{body:?}");
+        assert!(f.o("widget-report").get("design").is_none());
+    }
+    // A file the port cannot read is `design_unreadable`; so is a repo-relative design of an objective intent.
+    let (mut f, _) = designed(TABLE);
+    let q = with(
+        writer("design", "g1"),
+        json!({"intent": "widget-report", "design": "/invented/elsewhere.md"}),
+    );
+    assert_eq!(refusal(&mut f, &q).code, "design_unreadable");
+    let q = with(
+        writer("design", "g1"),
+        json!({"intent": "widget-report", "design": "owner/repo:DESIGN.md"}),
+    );
+    assert_eq!(refusal(&mut f, &q).code, "design_unreadable");
+    assert!(f.applies().is_empty());
+}
+
+// spec: specs/ap/intent.md#R25
+#[test]
+fn r25_design_ontology_malformed_table_names_the_line() {
+    let row = |cells: &str| format!("| {cells} |");
+    for (body, line) in [
+        (
+            table_with(
+                5,
+                Some("| Decision | Data | Logic | Action | Answered by |"),
+            ),
+            5,
+        ),
+        (table_with(5, Some("Some prose instead.")), 5),
+        (
+            table_with(6, Some(&row("a | b | c | d | e | ap status"))),
+            6,
+        ),
+        (table_with(6, Some("|---|---|---|---|---|")), 6),
+        (table_with(7, Some(&row(" | b | c | d | e | ap status"))), 7),
+        (
+            table_with(7, Some(&row("a | b | c | d | e | ask the user"))),
+            7,
+        ),
+        (table_with(7, Some(&row("a | b | c | d | e | ont fn"))), 7),
+        (
+            table_with(7, Some(&row("a | b | c | d | e | ap status | f"))),
+            7,
+        ),
+        (table_with(7, Some("| a | b | c | d | e | ap status")), 7),
+        (
+            table_with(8, Some(&row("a | b | c | d | e | gap Widget_Count"))),
+            8,
+        ),
+        (table_with(7, None), 7),
+        (table_with(7, Some("")), 7),
+        (table_with(5, Some("none:  ")), 5),
+    ] {
+        let e = ap::intent::ontology(body.as_bytes()).unwrap_err();
+        assert_eq!(
+            (e.code, e.field.as_str(), &e.detail),
+            ("design_ontology_malformed", "design", &json!(line)),
+            "{body}"
+        );
+    }
+    // Through the op: the refusal names the line, and nothing is applied.
+    let (mut f, q) = designed(&table_with(
+        7,
+        Some(&row("a | b | c | d | e | ask the user")),
+    ));
+    let e = refusal(&mut f, &q);
+    assert_eq!(
+        (e.code.as_str(), e.field.as_str(), &e.detail),
+        ("design_ontology_malformed", "design", &json!(7))
+    );
+    assert!(f.applies().is_empty());
+    // Over 1 MiB is not read for its form.
+    let big = format!("{TABLE}{}", " ".repeat(1_048_577));
+    assert_eq!(
+        ap::intent::ontology(big.as_bytes()).unwrap_err().code,
+        "design_unreadable"
+    );
+}
+
+// spec: specs/ap/intent.md#R25
+#[test]
+fn r25_design_ontology_none_line_is_accepted() {
+    let body =
+        "# An invented design\n\n## Ontology\n\nnone: this work makes no recurring decision.\n";
+    assert_eq!(ap::intent::ontology(body.as_bytes()).unwrap(), ("none", 0));
+    let (mut f, q) = designed(body);
+    unit_of(&mut f, "widget-one", "objective");
+    let v = run(&mut f, &q);
+    assert_eq!(v["outcome"], "applied");
+    assert_eq!(f.o("widget-report")["design"], "/invented/DESIGN.md");
+}
+
+// spec: specs/ap/intent.md#R25
+#[test]
+fn r25_design_ontology_table_is_accepted_and_a_small_lane_is_not_read() {
+    assert_eq!(
+        ap::intent::ontology(TABLE.as_bytes()).unwrap(),
+        ("table", 2)
+    );
+    for answered in [
+        "ap status",
+        "`ont fn cost`",
+        "ont render units_of_intent",
+        "ont search finding",
+        "gap widget-count",
+    ] {
+        let body = table_with(7, Some(&format!("| a | b | c | d | e | {answered} |")));
+        assert_eq!(
+            ap::intent::ontology(body.as_bytes()).unwrap(),
+            ("table", 2),
+            "{answered}"
+        );
+    }
+    let (mut f, q) = designed(TABLE);
+    unit_of(&mut f, "widget-one", "small");
+    unit_of(&mut f, "widget-two", "objective");
+    let v = run(&mut f, &q);
+    assert_eq!(v["outcome"], "applied");
+    // An intent whose units are all of the lane `small` is not checked: its design is not read.
+    let (mut f, q) = designed("No section at all.");
+    unit_of(&mut f, "widget-one", "small");
+    f.files.clear();
+    let v = run(&mut f, &q);
+    assert_eq!(v["outcome"], "applied");
+    assert_eq!(f.names()[0], "render units_of_intent");
+}
+
+/// A new empty directory under the temporary directory, removed when dropped.
+struct Dir(std::path::PathBuf);
+impl Dir {
+    fn new(name: &str) -> Self {
+        let p = std::env::temp_dir().join(format!("ap-intent-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        Self(p)
+    }
+    fn file(&self, name: &str, body: &[u8]) -> String {
+        let p = self.0.join(name);
+        std::fs::write(&p, body).unwrap();
+        p.to_str().unwrap().to_owned()
+    }
+    /// Every entry with its length and modification time.
+    fn listing(&self) -> Vec<(String, u64, std::time::SystemTime)> {
+        let mut l: Vec<_> = std::fs::read_dir(&self.0)
+            .unwrap()
+            .map(|e| {
+                let e = e.unwrap();
+                let m = e.metadata().unwrap();
+                (
+                    e.file_name().to_string_lossy().into_owned(),
+                    m.len(),
+                    m.modified().unwrap(),
+                )
+            })
+            .collect();
+        l.sort();
+        l
+    }
+}
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+fn check_design(args: &[&str]) -> (Option<i32>, Value) {
+    let mut all = vec!["check-design"];
+    all.extend(args);
+    let (status, out, err) = ap(&all, b"{\"op\": \"show\"}");
+    assert_eq!(err, Value::Null, "nothing on standard error");
+    (status, serde_json::from_slice(&out).unwrap())
+}
+
+// spec: specs/ap/intent.md#R26
+#[test]
+fn r25_check_design_is_ok_on_a_table_and_on_a_none_line() {
+    let dir = Dir::new("ok");
+    let path = dir.file("DESIGN.md", TABLE.as_bytes());
+    assert_eq!(
+        check_design(&[&path]),
+        (
+            Some(0),
+            json!({"status": "ok", "path": path, "ontology": "table", "rows": 2})
+        )
+    );
+    let path = dir.file("NONE.md", b"## Ontology\nnone: no recurring decision\n");
+    assert_eq!(
+        check_design(&[&path]),
+        (
+            Some(0),
+            json!({"status": "ok", "path": path, "ontology": "none", "rows": 0})
+        )
+    );
+}
+
+// spec: specs/ap/intent.md#R26
+#[test]
+fn r25_check_design_refuses_each_case_with_its_code() {
+    let dir = Dir::new("refusals");
+    let good = dir.file("DESIGN.md", TABLE.as_bytes());
+    let missing = dir.file("MISSING.md", b"# No section\n");
+    let bad = dir.file("BAD.md", table_with(6, Some("| a |")).as_bytes());
+    let big = dir.file("BIG.md", &vec![b' '; 1_048_577]);
+    let sub = dir.0.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let sub = sub.to_str().unwrap().to_owned();
+    let nowhere = format!("{sub}/nowhere.md");
+    for (args, code, field) in [
+        (vec![], "usage", "args"),
+        (vec![good.as_str(), good.as_str()], "usage", "args"),
+        (vec!["DESIGN.md"], "usage", "args"),
+        (vec![nowhere.as_str()], "design_unreadable", "path"),
+        (vec![sub.as_str()], "design_unreadable", "path"),
+        (vec![big.as_str()], "design_unreadable", "path"),
+        (vec![missing.as_str()], "design_ontology_missing", "design"),
+        (vec![bad.as_str()], "design_ontology_malformed", "design"),
+    ] {
+        let (status, v) = check_design(&args);
+        assert_eq!(status, Some(2), "{args:?}");
+        assert_eq!(
+            (&v["status"], &v["field"]),
+            (&json!(code), &json!(field)),
+            "{args:?} {v}"
+        );
+        assert!(v.get("detail").is_some(), "{v}");
+    }
+    let (_, v) = check_design(&[&bad]);
+    assert_eq!(v["detail"], 6);
+}
+
+// spec: specs/ap/intent.md#R26
+#[test]
+fn r25_check_design_writes_nothing_and_calls_no_store() {
+    let dir = Dir::new("writes");
+    let path = dir.file("DESIGN.md", TABLE.as_bytes());
+    let bad = dir.file("BAD.md", b"## Ontology\n| x |\n");
+    let before = dir.listing();
+    // `PATH` names no program: a call of the store would fail, and the answers are the file's verdicts.
+    assert_eq!(check_design(&[&path]).0, Some(0));
+    assert_eq!(check_design(&[&bad]).0, Some(2));
+    assert_eq!(dir.listing(), before);
 }

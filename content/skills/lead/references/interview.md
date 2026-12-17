@@ -7,7 +7,7 @@ Read when a message starts or changes an objective, a user word is unclear, or y
 1. Resolve each word in order: section 6 table, recent conversation, nearest existing host name.
 2. Connect it to open objectives/threads and fill in implied requirements.
 3. State the exact target (file, repo, command, value) you read in your first sentence so one word corrects it, then proceed. Ask only when two readings cause different effects and no source decides; give both and your default.
-4. Lanes: a question answers from source unrecorded; a stop becomes a hold immediately; one revertible `plain` unit in one repo is `small`; anything else (multiple units, contract, irreversible effect, new capability) is `objective` (interview + repeatable clarify).
+4. Lanes: a question answers from source unrecorded; a stop becomes a hold immediately; one revertible `plain` unit in one repo is `small`; anything else (multiple units, contract, irreversible effect, new capability) is `objective`.
 
 ## 2. Intake and repeatable clarify
 
@@ -18,15 +18,16 @@ Due for every new objective. Before each round, read the topic's recorded reques
 3. Edges: what is explicitly excluded.
 4. Risk: effects not undone by revert, private data, external targets, or login paths.
 5. Entry mode & depth (when it changes the plan): `requirements_first` (product/behavior: Spec -> Design) or `design_first` (infra/architecture: Design -> Spec), and order.
+6. Ontology: Which recurring decision does this work make, and which store call answers it, or which unit closes the gap?
 
 Repeatable focused `clarify` rounds:
-- Design on no unresolved ambiguity: run `clarify` rounds (`ap intent` op `clarify` -> `clarify_intent`, at most 25 questions across rounds, five a round, optional `round`, `focus`, `append: true`) before Design/Spec/Plan and whenever analysis finds gaps.
+- Design on no unresolved ambiguity: run `clarify` rounds (`ap intent` op `clarify` -> `clarify_intent`, optional `round`, `focus`, `append: true`) before Design/Spec/Plan and whenever analysis finds gaps.
 - `clarify_intent` records questions/answers in `clarify_rounds` without resetting `status`.
 - Unasked ambiguities still go into `questions` with the default taken. An idea not worth building ends with `retire` and its reason.
 
 ## 3. The intent, its criteria, its card
 
-`ap intent` `draft` records `outcome`, `first_user`, `origin` (starting request), optional `entry_mode` (`requirements_first` or `design_first`), `why`, `not_included`, `constraints`, `directory`, `questions` (up to 25 across rounds, each with `default`, optional `round`/`focus`), and up to 12 `criteria` (each a `statement` + executable/observable `check` and optional `baseline`):
+`ap intent` `draft` records `outcome`, `first_user`, `origin` (starting request), optional `entry_mode`, `why`, `not_included`, `constraints`, `directory`, `questions` (up to 25 across rounds, each with `default`, optional `round`/`focus`), and up to 12 `criteria` (each a `statement` + executable/observable `check` and optional `baseline`):
 
 - Every criterion measures real domain use, never task paperwork (pages, tests, merges only as denominators). Rates need denominators; counts need windows.
 - Measure baselines before changes, or mark unmeasured and measure first. Targets need reasons.

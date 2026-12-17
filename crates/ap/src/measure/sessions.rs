@@ -194,7 +194,7 @@ pub(super) fn variable(s: &impl System, name: &str) -> Option<String> {
 }
 
 /// Each directory `$HOME/.claude*` that holds a directory `projects`, by name.
-fn default_accounts_of(s: &impl System) -> Vec<PathBuf> {
+pub(super) fn default_accounts_of(s: &impl System) -> Vec<PathBuf> {
     let Some(home) = variable(s, "HOME") else {
         return vec![];
     };
