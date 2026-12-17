@@ -230,6 +230,8 @@ struct FakePr {
     review_threads: Vec<bool>,
     /// The review-threads read fails.
     review_threads_fail: bool,
+    /// Threads past the first page of 100 (counted in `totalCount`, not in `nodes`).
+    review_threads_unread: usize,
 }
 
 struct FakeStore {
@@ -927,6 +929,7 @@ impl<'a> Bed<'a> {
                 is_cross_repository: false,
                 review_threads: vec![],
                 review_threads_fail: false,
+                review_threads_unread: 0,
                 base_shas: VecDeque::from([base_sha.to_owned()]),
                 patch_syncs_to: Some(self.repo.tip("main")),
                 pr_checks: VecDeque::from([json!([{
@@ -1144,7 +1147,9 @@ impl System for Bed<'_> {
                             .map(|r| json!({"isResolved": r}))
                             .collect();
                         let bytes = serde_json::to_vec(&json!({"data": {"repository": {
-                            "pullRequest": {"reviewThreads": {"nodes": nodes}}}}}))
+                            "pullRequest": {"reviewThreads": {
+                                "totalCount": nodes.len() + pr.review_threads_unread,
+                                "nodes": nodes}}}}}))
                         .unwrap();
                         return Ok(Reply {
                             success: true,
@@ -1526,9 +1531,18 @@ fn r2_unresolved_review_thread_is_refused_before_the_store() {
     assert_eq!(err.code, "process_failed");
     assert!(bed.store.applied_actions.is_empty());
 
-    // All threads resolved: admitted.
+    // 100 resolved threads read and one past the first page: not known resolved, refused.
     let pr = bed.prs.get_mut(&10).unwrap();
     pr.review_threads_fail = false;
+    pr.review_threads = vec![true; 100];
+    pr.review_threads_unread = 1;
+    let err = bed.req(&req_body(10, &head)).unwrap_err();
+    assert_eq!(err.code, "unresolved_review_threads");
+    assert!(bed.store.applied_actions.is_empty());
+
+    // All threads resolved: admitted.
+    let pr = bed.prs.get_mut(&10).unwrap();
+    pr.review_threads_unread = 0;
     pr.review_threads = vec![true, true];
     let out = bed.req(&req_body(10, &head)).unwrap();
     assert_eq!(out.value["status"], "queued");

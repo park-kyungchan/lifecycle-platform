@@ -17,7 +17,7 @@ commits(last:1){nodes{commit{oid statusCheckRollup{contexts(first:100,after:$aft
 ... on CheckRun{name status conclusion startedAt isRequired(pullRequestNumber:$n) checkSuite{workflowRun{url}}}
 ... on StatusContext{context state targetUrl isRequired(pullRequestNumber:$n)}}}}}}}}}}";
 
-const REVIEW_THREADS_QUERY: &str = "query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){pullRequest(number:$n){reviewThreads(first:100){nodes{isResolved}}}}}";
+const REVIEW_THREADS_QUERY: &str = "query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){pullRequest(number:$n){reviewThreads(first:100){totalCount nodes{isResolved}}}}}";
 
 /// Pull-request fields read via `gh pr view`.
 #[derive(Clone, Debug)]
@@ -100,8 +100,9 @@ pub(super) fn read_pr(
     })
 }
 
-/// Counts the unresolved review threads among the first 100 of the pull request, by one GraphQL
-/// read (R2).
+/// Counts the unresolved review threads of the pull request by one GraphQL read (R2): the
+/// unresolved among the first 100 read, plus every thread past them (unread, so not known to be
+/// resolved).
 pub(super) fn count_unresolved_threads(
     s: &mut impl System,
     repository: &str,
@@ -132,7 +133,14 @@ pub(super) fn count_unresolved_threads(
         .pointer("/data/repository/pullRequest/reviewThreads/nodes")
         .and_then(Value::as_array)
         .ok_or_else(|| gh_error("missing_review_threads"))?;
-    Ok(nodes.iter().filter(|t| t["isResolved"] != true).count())
+    let total = v
+        .pointer("/data/repository/pullRequest/reviewThreads/totalCount")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| gh_error("missing_review_threads"))?;
+    let unread = usize::try_from(total)
+        .unwrap_or(usize::MAX)
+        .saturating_sub(nodes.len());
+    Ok(nodes.iter().filter(|t| t["isResolved"] != true).count() + unread)
 }
 
 /// Reads REST `repos/<r>/pulls/<n>` `.base.sha` (DRILL.md, R9).
