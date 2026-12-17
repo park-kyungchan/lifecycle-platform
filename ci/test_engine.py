@@ -172,49 +172,40 @@ def workflow_jobs(text):
 
 # spec: specs/ap/check.md#R26
 class CiEngineJob(unittest.TestCase):
-    """The engine's steps run in the CI job `engine`, beside `python`, `lint` and `test`; the job `rust` requires all four."""
+    """The engine's steps run in the CI job `engine`, beside `python`, `lint` and `test`; the job `rust` requires the results decided by scope."""
 
     def setUp(self):
         self.jobs = workflow_jobs(WORKFLOW.read_text())
 
     def test_ci_engine_job_check_engine_runs_only_in_job_engine(self):
-        self.assertEqual(list(self.jobs), ["python", "lint", "test", "engine", "rust"])
-        py_holders = [name for name, lines in self.jobs.items() if any(x.strip() == "run: ./check python" for x in lines)]
-        self.assertEqual(py_holders, ["python"])
-        python_job = "\n".join(self.jobs["python"])
-        for word in ("rustup", "cargo", "rust-cache", "engine-tree", "needs:"):
-            with self.subTest(job="python", word=word):
-                self.assertNotIn(word, python_job)
-        holders = [name for name, lines in self.jobs.items() if any(x.strip() == "./check engine" for x in lines)]
+        self.assertEqual(list(self.jobs), ["scope", "engine-tree", "python", "lint", "test", "engine", "rust"])
+        holders = [name for name, lines in self.jobs.items() if "        run: ./check engine" in lines]
         self.assertEqual(holders, ["engine"])
         engine = "\n".join(self.jobs["engine"])
-        self.assertIn("BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}", engine)
-        for word in ("rust-cache", "actions/cache", "engine-tree", "GITHUB_PATH", "cargo build", "needs:",
-                     "steps.scope"):
-            with self.subTest(word=word):
-                self.assertNotIn(word, engine)
-        for name, lines in self.jobs.items():
-            with self.subTest(job=name):
-                ifs = [x for x in lines if x.startswith("    if:")]
-                expected_if = (
-                    "    if: always() && github.event.pull_request.draft == false"
-                    if name == "rust"
-                    else "    if: github.event.pull_request.draft == false"
-                )
-                self.assertEqual(ifs, [expected_if])
-                self.assertEqual(sum(1 for x in lines if x.startswith("    timeout-minutes:")), 1)
-                self.assertEqual(lines.count("    timeout-minutes: 20"), 1)
+        self.assertIn("needs.scope.outputs.engine_changed == 'true'", engine)
+        self.assertNotIn("cargo build", engine)
 
-    def test_ci_engine_job_rust_needs_python_lint_test_and_engine(self):
-        self.assertIn("    needs: [python, lint, test, engine]", self.jobs["rust"])
-        self.assertIn("    if: always() && github.event.pull_request.draft == false", self.jobs["rust"])
+    # spec: specs/ap/ci.md#R8
+    def test_ci_engine_tree_builds_and_saves_once(self):
+        for needle in ("cargo build --locked --release -p ont", "actions/cache/save@"):
+            holders = [name for name, lines in self.jobs.items() if needle in "\n".join(lines)]
+            self.assertEqual(holders, ["engine-tree"])
+        producer = "\n".join(self.jobs["engine-tree"])
+        self.assertIn("actions/cache/restore@", producer)
+        self.assertIn("if: steps.tree-cache.outputs.cache-hit != 'true'", producer)
+        for name in ("lint", "test"):
+            job = "\n".join(self.jobs[name])
+            self.assertIn("needs: [scope, engine-tree]", job)
+            self.assertIn("actions/cache/restore@", job)
+            self.assertIn("fail-on-cache-miss: true", job)
+            self.assertIn("needs.scope.outputs.tree", job)
+            self.assertIn("GITHUB_PATH", job)
 
-    def test_ci_engine_job_rust_requires_each_of_the_four_results(self):
-        rust = "\n".join(self.jobs["rust"])
-        for job in ("python", "lint", "test", "engine"):
-            with self.subTest(job=job):
-                self.assertIn(f"{job.upper()}_RESULT: ${{{{ needs.{job}.result }}}}", rust)
-                self.assertIn(f'[ "${job.upper()}_RESULT" = success ]', rust)
+    def test_ci_engine_job_rust_needs_all_jobs(self):
+        self.assertIn("    needs: [scope, engine-tree, python, lint, test, engine]", self.jobs["rust"])
+        for job in ("scope", "engine-tree", "python", "lint", "test", "engine"):
+            variable = job.upper().replace("-", "_")
+            self.assertIn(f"          {variable}_RESULT: ${{{{ needs.{job}.result }}}}", self.jobs["rust"])
 
 
 if __name__ == "__main__":

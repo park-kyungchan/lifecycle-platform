@@ -18,7 +18,7 @@ acct=${CLAUDE_CONFIG_DIR%/homes/*}
 hp=${HTTPS_PROXY#http://}; host=${hp%:*}; port=${hp##*:}
 said=$here/said.$n; : > "$said"
 exchange() {
-  local line=$1 hold= req extra= status= blank m e out
+  local line=$1 hold= req extra= status= blank m e out i
   case $line in hold\ *) hold=1; line=${line#hold } ;; esac
   if ! exec 3<>"/dev/tcp/$host/$port"; then echo "no connection" >> "$said"; return; fi
   case $line in
@@ -34,7 +34,22 @@ exchange() {
     IFS= read -r -t 5 m <&3; out="$out | $m"
     if [ -n "$extra" ]; then IFS= read -r -t 5 e <&3; out="$out | $e"; fi
     if [ -n "$hold" ]; then
-      setsid bash -c 'timeout 60 cat > /dev/null; echo eof > "$1"' _ "$here/held" <&3 > /dev/null 2>&1 &
+      # Wait until the reader is outside the stage's process group before emitting the result.
+      setsid bash -c '
+        touch "$1.ready"
+        if timeout 120 cat > /dev/null; then
+          printf "eof\n" > "$1.tmp"
+          mv "$1.tmp" "$1"
+        fi
+      ' _ "$here/held" <&3 > /dev/null 2>&1 &
+      for ((i=0; i<1200; i++)); do
+        [ -e "$here/held.ready" ] && break
+        sleep 0.1
+      done
+      if [ ! -e "$here/held.ready" ]; then
+        echo "detached reader did not start" >> "$said"
+        return
+      fi
     fi
   fi
   exec 3<&-

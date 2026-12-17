@@ -351,40 +351,48 @@ class WorkflowTextTest(unittest.TestCase):
         self.assertIn("schedule:", on_block)
         cron_match = re.search(r"^\s*-\s*cron:\s*['\"]([^'\"]+)['\"]", on_block, re.MULTILINE)
         self.assertIsNotNone(cron_match, "missing cron: entry under on.schedule")
-        fields = cron_match.group(1).split()
-        self.assertEqual(len(fields), 5)
-        self.assertEqual(fields[2], "*/5")
-
-        for name in ("python", "lint", "test", "engine"):
+        self.assertEqual(cron_match.group(1), "0 3 * * 1")
+        self.assertEqual(self.text.count("ci/tree-checked.sh"), 1)
+        scope = "\n".join(self.jobs["scope"])
+        self.assertIn("fetch-depth: ${{ github.event_name != 'pull_request' && 2 || 0 }}", scope)
+        self.assertIn('[[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ]]', scope)
+        self.assertIn("GH_TOKEN: ${{ github.token }}", scope)
+        for name in ("python", "lint", "test", "engine", "engine-tree"):
             with self.subTest(job=name):
                 job_text = "\n".join(self.jobs[name])
-                self.assertIn("fetch-depth: ${{ github.event_name != 'pull_request' && 2 || 0 }}", job_text)
-                steps = job_steps(self.jobs[name])
-                self.assertGreaterEqual(len(steps), 2)
-                self.assertIn("actions/checkout@", "\n".join(steps[0]))
-                gate = "\n".join(steps[1])
-                self.assertIn("id: tree-checked", gate)
-                self.assertIn("if: github.event_name == 'push' && github.ref == 'refs/heads/main'", gate)
-                self.assertIn("GH_TOKEN: ${{ github.token }}", gate)
-                self.assertIn("ci/tree-checked.sh", gate)
-                for idx, step in enumerate(steps[2:], start=2):
-                    step_text = "\n".join(step)
-                    self.assertIn(
-                        "steps.tree-checked.outputs.skip != 'true'",
-                        step_text,
-                        f"{name} step {idx} missing skip guard",
-                    )
+                self.assertRegex(job_text, r"(?m)^    needs: .*scope")
+                self.assertRegex(job_text, r"(?m)^    if: .*needs.scope.outputs.skip == 'false'")
 
     # spec: specs/ap/ci.md#R5
-    def test_r5_aggregate_rust_needs_all_jobs_and_passes_on_success(self):
+    def test_r5_aggregate_requires_exact_scope_results(self):
         rust = self.jobs["rust"]
         rust_text = "\n".join(rust)
         self.assertIn("    name: rust", rust)
-        self.assertIn("    needs: [python, lint, test, engine]", rust)
+        self.assertIn("    needs: [scope, engine-tree, python, lint, test, engine]", rust)
         self.assertIn("    if: always() && github.event.pull_request.draft == false", rust)
-        for job in ("python", "lint", "test", "engine"):
-            self.assertIn(f"{job.upper()}_RESULT: ${{{{ needs.{job}.result }}}}", rust_text)
-            self.assertIn(f'[ "${job.upper()}_RESULT" = success ]', rust_text)
+        step = job_steps(rust)[0]
+        script = "\n".join(line[10:] for line in step[step.index("        run: |") + 1:])
+        jobs = ("SCOPE", "ENGINE_TREE", "PYTHON", "LINT", "TEST", "ENGINE")
+        scenarios = [
+            ("true", "", "", ("success", "skipped", "skipped", "skipped", "skipped", "skipped")),
+            ("false", "false", "false", ("success", "skipped", "skipped", "success", "skipped", "skipped")),
+            ("false", "true", "false", ("success", "success", "success", "success", "success", "skipped")),
+            ("false", "true", "true", ("success",) * 6),
+        ]
+        for skip, run_rust, engine_changed, results in scenarios:
+            env = dict(os.environ, SKIP=skip, RUN_RUST=run_rust, ENGINE_CHANGED=engine_changed)
+            env.update({job + "_RESULT": result for job, result in zip(jobs, results)})
+            def run(overrides):
+                return subprocess.run(["bash", "-c", script], env=dict(env, **overrides), capture_output=True, text=True)
+            self.assertEqual(run({}).returncode, 0)
+            for job, expected in zip(jobs, results):
+                for wrong in {"success", "skipped", "failure", "cancelled", ""} - {expected}:
+                    with self.subTest(skip=skip, run_rust=run_rust, engine_changed=engine_changed, job=job, result=wrong):
+                        self.assertNotEqual(run({job + "_RESULT": wrong}).returncode, 0)
+            self.assertNotEqual(run({"SKIP": ""}).returncode, 0)
+            if skip == "false":
+                self.assertNotEqual(run({"RUN_RUST": ""}).returncode, 0)
+                self.assertNotEqual(run({"ENGINE_CHANGED": ""}).returncode, 0)
 
     # spec: specs/ap/ci.md#R6
     def test_r6_train_branches_and_head_parent_base(self):
@@ -394,12 +402,10 @@ class WorkflowTextTest(unittest.TestCase):
         self.assertIn("main", branches_line[0])
         self.assertIn("train/**", branches_line[0])
 
-        for name in ("lint", "test", "engine"):
-            with self.subTest(job=name):
-                job_text = "\n".join(self.jobs[name])
-                self.assertIn("refs/heads/train/*", job_text)
-                self.assertIn("HEAD^1", job_text)
-                self.assertIn("git cat-file -e", job_text)
+        scope = "\n".join(self.jobs["scope"])
+        self.assertIn("refs/heads/train/*", scope)
+        self.assertIn("HEAD^1", scope)
+        self.assertIn("git cat-file -e", scope)
 
 
 if __name__ == "__main__":
