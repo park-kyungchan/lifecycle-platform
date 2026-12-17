@@ -62,7 +62,8 @@ case "$verb" in
   copyto) [ "$(head -c 15 "$2")" != "SQLite format 3" ] || echo PLAIN_COPIED >> "$FAKE_LOG"; cp "$2" "$(dir "${3%/*}")/${3##*/}" ;;
   lsf) [ "$2 $3 $4 $5" = "--format hsp --hash MD5" ] || exit 9
        [ -z "${KILL_PIDFILE:-}" ] || kill -9 "$(cat "$KILL_PIDFILE")"; d=$(dir "$6")
-       ls -p "$d" | { [ -z "${LSF_HIDE:-}" ] || { ! grep -q "$LSF_HIDE" || exit 1; } ; } || exit 1
+       # the names are read into a variable first: no pipe whose reader may stop early (SIGPIPE under pipefail)
+       names=$(ls -p "$d"); [ -z "${LSF_HIDE:-}" ] || ! grep -q "$LSF_HIDE" <<< "$names" || exit 1
        ls -p "$d" | { [ -z "${LSF_DROP:-}" ] && cat || grep -v "$LSF_DROP"; } | while IFS= read -r e; do
          case "$e" in */) printf ';-1;%s\n' "$e"; continue ;; esac
          h=$(md5sum < "$d/$e" | cut -d' ' -f1); z=$(stat -c %s "$d/$e")
