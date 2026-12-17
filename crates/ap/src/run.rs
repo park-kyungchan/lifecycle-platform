@@ -248,6 +248,9 @@ struct Request {
     expect_line: Option<String>,
     /// `expect.second_line`: given only with `expect_line` (R2).
     expect_second: Option<String>,
+    /// The call must read: its role is an implementer, fixer, writer or verifier, or `expect.tool_call`
+    /// is true. An answer with no tool run in any launch of the call is then not `ok` (R17).
+    must_read: bool,
     /// The file of `answer_schema`: its path, text and digest as read.
     schema: Option<(String, String, String)>,
     mcp: Vec<String>,
@@ -1635,12 +1638,18 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
         }
     };
     let (mut expect_file, mut expect_line, mut expect_second) = (None, None, None);
+    let mut tool_call = false;
     if let Some(e) = r.get("expect") {
-        let members = ["file", "first_line", "second_line"];
+        let members = ["file", "first_line", "second_line", "tool_call"];
         let o = e
             .as_object()
             .filter(|o| !o.is_empty() && o.keys().all(|k| members.contains(&k.as_str())))
             .ok_or_else(|| error("invalid_input", "expect"))?;
+        if let Some(v) = o.get("tool_call") {
+            tool_call = v
+                .as_bool()
+                .ok_or_else(|| error("invalid_input", "expect"))?;
+        }
         if o.contains_key("file") {
             expect_file = Some(path(e, "file").map_err(|_| error("invalid_input", "expect"))?);
         }
@@ -1922,6 +1931,8 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
         expect_file,
         expect_line,
         expect_second,
+        must_read: tool_call
+            || matches!(actor_role, "implementer" | "fixer" | "writer" | "verifier"),
         schema,
         mcp,
         spent: match (runtime, &earlier) {
@@ -3180,6 +3191,7 @@ fn judge(
     seen: &Seen,
     e: &Value,
     write_failed: &mut bool,
+    worked: bool,
 ) -> &'static str {
     let sum = |pick: &dyn Fn(&Value) -> &Value| -> Value {
         seen.results
@@ -3262,6 +3274,9 @@ fn judge(
             "no_result"
         } else if !second_met(q, e["result"].as_str().unwrap_or("")) {
             record["unmet"] = json!("second_line");
+            "no_result"
+        } else if q.must_read && !worked {
+            record["unmet"] = json!("no_tool_call");
             "no_result"
         } else {
             "ok"
@@ -4177,7 +4192,9 @@ fn attempt(
             "failed"
         }
         Some(e) => {
-            let judged = judge(q, &mut record, &seen, e, &mut write_failed);
+            // A tool run in this launch or in an earlier one of the call counts (R17).
+            let worked = seen.worked || earlier.iter().any(|a| a["worked"] == true);
+            let judged = judge(q, &mut record, &seen, e, &mut write_failed, worked);
             record["expect_met"] = json!(judged == "ok");
             // A session that never exits keeps its last answer, but its state is the bound's.
             if timed_out { "timeout" } else { judged }

@@ -50,6 +50,8 @@ python3 -I - "$here" "$sid" <<'PY'
 import json, sys
 here, sid = sys.argv[1], sys.argv[2]
 print(json.dumps({"type": "system", "subtype": "init", "session_id": sid, "mcp_servers": []}), flush=True)
+print(json.dumps({"type": "assistant", "session_id": sid, "message": {"role": "assistant", "content": [
+    {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "true"}}]}}), flush=True)
 e = {"type": "result", "subtype": "success", "is_error": False, "num_turns": 1, "session_id": sid,
      "usage": {"input_tokens": 1, "output_tokens": 1}, "permission_denials": [], "api_error_status": None}
 if open(here + "/pc-kind").read().strip() == "writer":
@@ -856,6 +858,7 @@ impl System for F {
             let lines = [
                 json!({"type": "thread.started", "thread_id": unit}),
                 json!({"type": "turn.started"}),
+                json!({"type": "item.completed", "item": {"type": "command_execution", "command": "true", "exit_code": 0}}),
                 json!({"type": "item.completed", "item": {"type": "agent_message", "text": codex_text}}),
                 json!({"type": "turn.completed", "usage": {"input_tokens": 2, "output_tokens": 1}}),
             ];
@@ -1040,6 +1043,7 @@ set -eu
 python3 - "$(dirname "$0")/object" <<'PYTHON'
 import json,sys
 print('{"event":"init","conversation_id":"agy-writer-test"}')
+print('{"event":"step_update","step_update":{"conversation_id":"agy-writer-test","step_index":0,"state":"DONE","step_type":"tool"}}')
 answer=open(sys.argv[1]).readline().strip()
 print(json.dumps({"event":"result","result":{"status":"SUCCESS","response":answer}}))
 PYTHON
@@ -1126,6 +1130,7 @@ set -eu
 python3 - "$(dirname "$0")/object" <<'PYTHON'
 import json,sys
 print('{"event":"init","conversation_id":"agy-writer-test"}')
+print('{"event":"step_update","step_update":{"conversation_id":"agy-writer-test","step_index":0,"state":"DONE","step_type":"tool"}}')
 answer=open(sys.argv[1]).readline().strip()
 print(json.dumps({"event":"result","result":{"status":"SUCCESS","response":answer}}))
 PYTHON

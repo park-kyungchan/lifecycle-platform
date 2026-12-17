@@ -43,6 +43,7 @@ done
 digest=$(tr -d '\0' | grep -a '^Digest: ' | tail -n 1 | sed 's/^Digest: //')
 verdict=$(cat "$here/verdict" 2>/dev/null || echo accept)
 printf '{"type":"system","subtype":"init","session_id":"%s","mcp_servers":[]}\n' "$sid"
+printf '{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"true"}}]},"session_id":"%s"}\n' "$sid"
 printf '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"Verdict: %s\\nDigest: %s","session_id":"%s","usage":{"input_tokens":2,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":5},"permission_denials":[],"api_error_status":null}\n' "$verdict" "$digest" "$sid"
 "#;
 const SCRIPT: &str = include_str!("fixtures/unit_review/script.sh");

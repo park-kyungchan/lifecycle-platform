@@ -2786,6 +2786,7 @@ import json, sys
 n, answer = sys.argv[1:]
 print(json.dumps({"type":"thread.started","thread_id":"stage-"+n}))
 print(json.dumps({"type":"turn.started"}))
+print(json.dumps({"type":"item.completed","item":{"type":"command_execution","command":"true","exit_code":0}}))
 print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":open(answer).read()}}))
 print(json.dumps({"type":"turn.completed"}))
 PYTHON
@@ -8113,6 +8114,7 @@ mainmove() {
 }
 answer() {
   printf '{"type":"system","subtype":"init","session_id":"%s","mcp_servers":[]}\n' "$sid"
+  printf '{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"true"}}]},"session_id":"%s"}\n' "$sid"
   python3 -I -c 'import json,sys; print(json.dumps({"type":"result","subtype":"success","is_error":False,"num_turns":1,"result":sys.argv[1],"session_id":sys.argv[2],"usage":{"input_tokens":1,"output_tokens":1},"permission_denials":[]}))' "$1" "$sid"
 }
 case $act in

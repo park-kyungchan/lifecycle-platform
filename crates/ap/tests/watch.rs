@@ -4497,6 +4497,16 @@ impl RunFake {
             ("claude", include_str!("fixtures/watch/fake-claude.sh")),
             ("agy", include_str!("fixtures/watch/fake-agy.sh")),
         ] {
+            // A stage that must read (R17 of run) ran a tool before its answer: the fake `claude`
+            // calls `tool` after `init` for such a role, in the modes that answer.
+            let init = r#"init() { printf '{"type":"system","subtype":"init","session_id":"%s","mcp_servers":[]}\n' "$sid"; }"#;
+            let reads = r#"init() { printf '{"type":"system","subtype":"init","session_id":"%s","mcp_servers":[]}\n' "$sid"; case $ONT_ROLE in implementer|fixer|writer|verifier) case $mode in limit1|limitok|limitrej|noout|other|typed) ;; *) tool ;; esac ;; esac; }"#;
+            let text = if name == "claude" {
+                assert!(text.contains(init));
+                text.replacen(init, reads, 1)
+            } else {
+                text.to_owned()
+            };
             let fake = t.join("bin").join(name);
             std::fs::write(&fake, text).unwrap();
             std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
