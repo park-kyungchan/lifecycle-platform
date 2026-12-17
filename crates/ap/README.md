@@ -122,7 +122,8 @@ refuses `review_carry_refused`). Example stdin for `ap review start`:
 
 `close` reads a regular report file below the work root, at most 1 MiB. Its
 first line must be exactly `Verdict: accept` or `Verdict: repair`. It hashes the
-bytes and applies `close_review`; optional `account` and `session` are recorded.
+bytes and applies `close_review`; a repair report must name a `<path>:<line>` location
+after its second line (`specs/ap/review.md` R8); optional `account` and `session` are recorded.
 Alternatively, supply `verdict: abandoned` with no report. The answer contains
 `status: closed`, `verdict` and `report_sha256` (null for abandoned). The stable
 close request id hashes the review key and report hash (`abandoned` without a
@@ -162,6 +163,7 @@ Refusals (local checks precede writes and status posts):
 - `store_refused`: the store refused an attempted action; detail carries its codes; no retry occurs.
 - `review_report_unreadable`: close report is unreadable, outside the work root or larger than 1 MiB.
 - `review_report_lacks_verdict`: the report's first line is not one of the two exact verdict lines.
+- `review_report_lacks_finding`: a `Verdict: repair` report has no `<path>:<line>` location after its second line; close the review with `verdict: abandoned` instead.
 - `review_not_accepting`: required review state or evidence is absent; detail names the first failing member.
 - `store_review_unreadable`: the exact review's current observation cannot be read.
 - `store_answer_unreadable`: an action reply is malformed or does not confirm the expected create.

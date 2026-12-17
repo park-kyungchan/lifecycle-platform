@@ -1017,6 +1017,29 @@ pub(crate) fn start(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
         json!({"status":"started","outcome":"applied","review":edits[0]["id"],"prompt_sha256":prompt_sha256}),
     )
 }
+/// A repair report names a finding: some line after the second holds `<path>:<line>`, a path
+/// token with a slash or a dot extension, a colon and digits (`specs/ap/review.md` R8).
+fn names_location(report: &[u8]) -> bool {
+    let path_byte = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b'-');
+    let is_path = |p: &[u8]| {
+        p.contains(&b'/')
+            || p.iter()
+                .rposition(|b| *b == b'.')
+                .is_some_and(|i| i > 0 && p[i + 1..].iter().any(u8::is_ascii_alphabetic))
+    };
+    report.split(|b| *b == b'\n').skip(2).any(|line| {
+        line.iter().enumerate().any(|(i, b)| {
+            *b == b':'
+                && line.get(i + 1).is_some_and(u8::is_ascii_digit)
+                && is_path(
+                    &line[line[..i]
+                        .iter()
+                        .rposition(|b| !path_byte(*b))
+                        .map_or(0, |j| j + 1)..i],
+                )
+        })
+    })
+}
 pub(crate) fn close(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
     let mut parameters = json!({"review":r["review"]});
     let report_sha256;
@@ -1034,6 +1057,7 @@ pub(crate) fn close(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
             Some(b"Verdict: repair") => "repair",
             _ => return Err(error("review_report_lacks_verdict", "report")),
         };
+        require!(verdict == "accept" || names_location(&bytes) => "review_report_lacks_finding", "report");
         report_sha256 = json!(digest(&bytes));
         parameters["report"] = json!(report);
         parameters["report_sha256"] = report_sha256.clone();
