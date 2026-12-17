@@ -84,6 +84,9 @@ fn default_hint(code: &str, extra: &Map<String, Value>) -> &'static str {
             "Upgrade the domain schema to set an explicit \"target\": \"$<param>\" on the rule."
         }
         "application_time_out_of_range" => "Use a UTC timestamp at or before year 9999.",
+        "backend_marker_invalid" => {
+            "Fix <store>/backend.json: only backend, socket_dir, port, database, user and domains, no secret."
+        }
         "backup_pin_mismatch" => "Retry ont backup after any concurrent schema install finishes.",
         "backup_target_exists" => "Retry ont backup; the target backup path already exists.",
         "batch_domain_mismatch" => {

@@ -2,6 +2,7 @@
 //! (`specs/ont/read-sql.md` R30, R31).
 use crate::refusal::io;
 use crate::{Answer, Context, Failure, sha256_hex};
+use ont_sql::StoreBackend;
 use serde_json::{Value, json};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -156,7 +157,7 @@ fn taken(path: &Path) -> bool {
 /// `VACUUM INTO <private>/<domain>.sqlite`, mode 0600, the readback of the
 /// pin, then the sha256 of the bytes.
 fn copy_domains<'a>(
-    store: &'a ont_sql::Store,
+    store: &'a crate::backend::Store,
     private: &Path,
 ) -> Result<Vec<(&'a str, PathBuf, String)>, Failure> {
     let mut copies = Vec::new();
@@ -230,7 +231,7 @@ fn publish(
 /// are kept; the first failure of that step is `retention_failure`. Each
 /// answer's `path` is `DIR/backup/<name>` with DIR as given.
 pub(crate) fn take_domains(
-    store: &ont_sql::Store,
+    store: &crate::backend::Store,
     dir: &Path,
     now: u64,
 ) -> Result<(Vec<Value>, Option<String>), Failure> {

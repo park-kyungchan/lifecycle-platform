@@ -15,7 +15,7 @@ use crate::function::{
 use crate::principal::{EngineIdentity, Principal, ROLES_FILE, RoleResolver, role_checked};
 use crate::{Answer, Context, Failure, Refusal, internal};
 use ont_core::schema::{FunctionKind, Schema};
-use ont_sql::DomainRead;
+use ont_sql::{DomainRead, DomainWrite, StoreBackend};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::os::unix::fs::DirBuilderExt;
@@ -207,6 +207,8 @@ fn run_scenario_sql_inner(
         None => None,
     };
     let mut store = crate::sql::open(dir)?;
+    // store-pg.md R40: a scenario copies files, which PostgreSQL has not.
+    store.files_only()?;
     if !store.domains().contains(&req.domain.as_str()) {
         return Err(Refusal::input(
             "unknown_domain",
@@ -246,7 +248,7 @@ fn run_scenario_sql_inner(
     }
     drop(store);
     let mut copy = match ont_sql::Store::open(&private.0) {
-        Ok(copy) => copy,
+        Ok(copy) => crate::backend::Store::from_sql(copy),
         Err(e) => return Err(crate::sql::sql_err(e)),
     };
     let install = ont_sql::Install {
@@ -273,7 +275,7 @@ fn run_steps(
     identity: &EngineIdentity,
     req: &ScenarioRequest,
     dir: &Path,
-    store: &mut ont_sql::Store,
+    store: &mut crate::backend::Store,
     candidate: bool,
 ) -> Result<Answer, Failure> {
     let domain = req.domain.as_str();
@@ -363,7 +365,7 @@ fn action_step(
     roles: &RoleResolver<'_>,
     actor: &Value,
     req: &ScenarioRequest,
-    w: &mut ont_sql::Write<'_>,
+    w: &mut crate::backend::Write<'_>,
     step: &ActionStep,
 ) -> Result<Map<String, Value>, Failure> {
     let domain = req.domain.as_str();
@@ -417,7 +419,7 @@ fn call_step(
     identity: &EngineIdentity,
     dir: &Path,
     domain: &str,
-    w: &ont_sql::Write<'_>,
+    w: &crate::backend::Write<'_>,
     step: &CallStep,
 ) -> Result<Map<String, Value>, Failure> {
     let name = step.function.as_str();
