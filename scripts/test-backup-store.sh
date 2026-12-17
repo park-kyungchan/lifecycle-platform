@@ -48,15 +48,30 @@ else
 fi
 FAKE
 # fake rclone: the remote `r:dir` is the directory $t/remote/r/dir; it prints a secret on both streams.
+# lsf answers `rclone lsf --format hsp --hash MD5 <remote>`: `<md5>;<size>;<path>` per entry (a directory: empty hash,
+# size -1, a path ending /). Modes: RCLONE_FAIL=<verb> exits RCLONE_EXIT (default 1), after printing RCLONE_ERR (a known
+# error text) on stderr; LSF_HIDE=<regex> makes a listing that holds such an entry fail (a truncated listing);
+# LSF_DROP=<regex> leaves the entries out; LSF_BAD=size|md5|emptyhash corrupts the entries of regular files whose path
+# matches LSF_BAD_RE (default: all).
 cat > "$fake/rclone" <<'FAKE'
 #!/usr/bin/env bash
 verb=$1; echo "rclone $*" >> "$FAKE_LOG"; echo SECRET_TOKEN; echo SECRET_TOKEN >&2
 dir() { printf '%s/remote/%s' "$FAKE_DIR" "${1/:/\/}"; }
-[ "${RCLONE_FAIL:-}" != "$verb" ] || exit 1
+[ "${RCLONE_FAIL:-}" != "$verb" ] || { [ -z "${RCLONE_ERR:-}" ] || echo "$RCLONE_ERR" >&2; exit "${RCLONE_EXIT:-1}"; }
 case "$verb" in
   copyto) [ "$(head -c 15 "$2")" != "SQLite format 3" ] || echo PLAIN_COPIED >> "$FAKE_LOG"; cp "$2" "$(dir "${3%/*}")/${3##*/}" ;;
-  lsf) [ -z "${KILL_PIDFILE:-}" ] || kill -9 "$(cat "$KILL_PIDFILE")"; ls -p "$(dir "$2")" | { [ -z "${LSF_HIDE:-}" ] && cat || grep -v "$LSF_HIDE"; }
-       [ -z "${LSF_EXTRA:-}" ] || seq 1 "$LSF_EXTRA" | sed 's/^/zz-foreign-name-of-some-length-/' ;;
+  lsf) [ "$2 $3 $4 $5" = "--format hsp --hash MD5" ] || exit 9
+       [ -z "${KILL_PIDFILE:-}" ] || kill -9 "$(cat "$KILL_PIDFILE")"; d=$(dir "$6")
+       ls -p "$d" | { [ -z "${LSF_HIDE:-}" ] || { ! grep -q "$LSF_HIDE" || exit 1; } ; } || exit 1
+       ls -p "$d" | { [ -z "${LSF_DROP:-}" ] && cat || grep -v "$LSF_DROP"; } | while IFS= read -r e; do
+         case "$e" in */) printf ';-1;%s\n' "$e"; continue ;; esac
+         h=$(md5sum < "$d/$e" | cut -d' ' -f1); z=$(stat -c %s "$d/$e")
+         if [ -n "${LSF_BAD:-}" ] && [[ "$e" =~ ${LSF_BAD_RE:-.} ]]; then
+           case "$LSF_BAD" in size) z=$((z + 1)) ;; md5) h=00000000000000000000000000000000 ;; emptyhash) h="" ;; esac
+         fi
+         printf '%s;%s;%s\n' "$h" "$z" "$e"
+       done
+       [ -z "${LSF_EXTRA:-}" ] || seq 1 "$LSF_EXTRA" | sed 's/^/;0;zz-foreign-name-of-some-length-/' ;;
   deletefile) rm "$(dir "${2%/*}")/${2##*/}" ;;
   *) exit 9 ;;
 esac
@@ -252,6 +267,66 @@ echo hide > "$store"; LSF_HIDE='gpg$' run
 { [ "$rc" -eq 4 ] && [ "$(rec 'r["code"]')" = backup_failed ] && [ "$(rec 'r["backup"]')" = null ] && [ "$(cat "$t/out")" = "backup: backup_failed -" ] && [ "$(calls '')" -eq 0 ] && [ "$(gcalls)" -eq 0 ] && state_clean; } \
   && ok "backup_failed: exit 4, line 'backup: backup_failed -', nothing copied or deleted" || bad "backup_failed rc=$rc"
 ! grep -q '^ont .*\(compact\|schema\|action\)' "$t/calls.log" && ok "the script runs only 'ont --store S backup'" || bad "other ont verb"
+
+# the new file is verified on the remote before anything is deleted: the listing (hash, size, path) must show every new
+# name with the size and MD5 of the local encrypted file. A missing name, a wrong size, a wrong MD5 or an empty hash:
+# remote_verify_failed, exit 3, remote failed, nothing deleted, no remote_detail, no secret anywhere.
+leak_free() { ! grep -rq SECRET_TOKEN "$t/out" "$t/err" "$state" && { [ -z "${1:-}" ] || ! grep -rqF -- "$1" "$t/out" "$t/err" "$state" "$t/remote"; }; }
+vclean() { rm -rf "$t/remote/r/dir"; mkdir -p "$t/remote/r/dir"; for i in 1 2 3; do : > "$t/remote/r/dir/2020010${i}T000000Z-0123456789ab.sqlite"; done; : > "$t/remote/r/dir/notes.txt"; }
+conf "$R,\"keep\":1"
+for pair in "LSF_BAD=size" "LSF_BAD=md5" "LSF_BAD=emptyhash" "LSF_DROP=gpg\$"; do
+  vclean; echo "verify-$pair" > "$store"; : > "$t/calls.log"
+  env "$pair" bash -c 'AP_BACKUP_CONFIG=$1 bash "$2" > "$3" 2> "$4"' x "$t/c.json" "$script" "$t/out" "$t/err"; rc=$?; p=$(rec 'r["backup"]')
+  { [ "$rc" -eq 3 ] && [ "$(rec 'r["code"]')" = remote_verify_failed ] && [ "$(rec 'r["remote"]')" = failed ] && [ "$(rec 'r["deleted"]')" = '[]' ] \
+    && [ "$(rec '"remote_detail" in r')" = False ] && [ "$(calls deletefile)" -eq 0 ] && [ "$(calls lsf)" -eq 1 ] && [ -f "$p" ] \
+    && [ "$(cat "$t/out")" = "backup: remote_verify_failed $p" ] && [ "$(ls "$t/remote/r/dir" | grep -c '^2020010')" -eq 3 ] && state_clean && leak_free; } \
+    && ok "remote_verify_failed ($pair): exit 3, remote failed, nothing deleted, no detail, no secret" || bad "verify $pair rc=$rc $(cat "$t/out" "$t/err")"
+done
+# the same with several domains: one domain's file wrong (LSF_BAD_RE) fails the run, nothing deleted.
+vsql=$t/vsql; mkdir -p "$vsql"; printf 'SQLite format 3\0w1' > "$vsql/work.sqlite"; printf 'SQLite format 3\0a1' > "$vsql/academy_memory.sqlite"
+rm -rf "$t/remote/r/dir"; mkdir -p "$t/remote/r/dir"; : > "$t/remote/r/dir/work-20200101T000000Z-cccccccccccc.sqlite.gpg"; : > "$t/remote/r/dir/work-20200201T000000Z-dddddddddddd.sqlite.gpg"
+printf '{"store":"%s","state":"%s","remote":"r:dir","recipient":"%s","keep":1}\n' "$vsql" "$state" "$rcp" > "$t/c.json"; : > "$t/calls.log"
+LSF_BAD=md5 LSF_BAD_RE='^work-2026' run
+{ [ "$rc" -eq 3 ] && [ "$(rec 'r["code"]')" = remote_verify_failed ] && [ "$(calls copyto)" -eq 2 ] && [ "$(calls lsf)" -eq 1 ] && [ "$(calls deletefile)" -eq 0 ] \
+  && [ "$(ls "$t/remote/r/dir" | grep -c '^work-2020')" -eq 2 ] && state_clean && leak_free; } \
+  && ok "remote_verify_failed, two domains: one wrong MD5 stops every deletion" || bad "verify sql rc=$rc $(cat "$t/out" "$t/err")"
+sleep 1; : > "$t/calls.log"; run   # a new second: new names; the files of the failed run above are older candidates too
+{ [ "$rc" -eq 0 ] && [ "$(rec 'r["remote"]')" = copied ] && [ "$(rec '"remote_detail" in r')" = False ] && [ "$(calls lsf)" -eq 1 ] && [ "$(calls deletefile)" -eq 4 ] \
+  && grep -q '^rclone lsf --format hsp --hash MD5 r:dir$' "$t/calls.log" && [ "$(rec 'len(r["deleted"])')" -eq 4 ] && [ "$(ls "$t/remote/r/dir" | wc -l)" -eq 2 ]; } \
+  && ok "two domains verified: one listing (hash, size, path), the older files of both domains deleted, no remote_detail" || bad "verify sql ok rc=$rc del=$(calls deletefile) lsf=$(calls lsf) $(grep '^rclone' "$t/calls.log") $(cat "$state/last.json")"
+
+# a failed copy, listing or deletefile: remote_detail {step, exit, class}, the class from rclone's error text, which is
+# printed nowhere and kept in no file; the decoy secret neither.
+conf "$R,\"keep\":1"
+cls() { # <error text> <expected class>
+  local txt=$1 want=$2
+  vclean; echo "detail-$want-$RANDOM" > "$store"; : > "$t/calls.log"
+  RCLONE_FAIL=copyto RCLONE_ERR="$txt" RCLONE_EXIT=7 run; p=$(rec 'r["backup"]')
+  { [ "$rc" -eq 3 ] && [ "$(rec 'r["code"]')" = remote_copy_failed ] && [ "$(rec 'r["remote_detail"]')" = "{'step': 'copyto', 'exit': 7, 'class': '$want'}" ] \
+    && [ "$(cat "$t/out")" = "backup: remote_copy_failed $p" ] && state_clean && leak_free "$txt"; } \
+    && ok "remote_detail copyto: class $want, exit 7, the error text and the decoy nowhere" || bad "detail $want rc=$rc $(cat "$t/out" "$t/err" "$state/last.json")"
+}
+cls 'Failed to copy: googleapi: Error 403: The user has exceeded their Drive storage quota, storageQuotaExceeded' quota
+cls 'Failed to copy: googleapi: Error 403: Rate Limit Exceeded, rateLimitExceeded' rate_limit
+cls 'Failed to create file system: couldn'"'"'t get token: oauth2: cannot fetch token: 400 Bad Request {"error": "invalid_grant"}' auth
+cls 'Failed to copy: googleapi: Error 401: Invalid Credentials, authError' auth
+cls 'Failed to copy: directory not found' not_found
+cls 'Failed to copy: Put "https://example.invalid/upload": dial tcp: lookup example.invalid: no such host' network
+cls 'Failed to copy: something odd happened' other
+cls '' other
+# the listing and the deletefile fail with their own step, exit and class.
+vclean; echo detail-lsf > "$store"; : > "$t/calls.log"
+RCLONE_FAIL=lsf RCLONE_ERR='error listing: i/o timeout' RCLONE_EXIT=5 run
+{ [ "$rc" -eq 3 ] && [ "$(rec 'r["code"]')" = remote_list_failed ] && [ "$(rec 'r["remote_detail"]')" = "{'step': 'lsf', 'exit': 5, 'class': 'network'}" ] && state_clean && leak_free 'i/o timeout'; } \
+  && ok "remote_detail lsf: step lsf, exit 5, class network" || bad "detail lsf rc=$rc $(cat "$state/last.json")"
+vclean; echo detail-del > "$store"; : > "$t/calls.log"
+RCLONE_FAIL=deletefile RCLONE_ERR='object not found: 404' RCLONE_EXIT=4 run
+{ [ "$rc" -eq 3 ] && [ "$(rec 'r["code"]')" = remote_prune_failed ] && [ "$(rec 'r["remote_detail"]')" = "{'step': 'deletefile', 'exit': 4, 'class': 'not_found'}" ] && state_clean && leak_free 'object not found'; } \
+  && ok "remote_detail deletefile: step deletefile, exit 4, class not_found" || bad "detail deletefile rc=$rc $(cat "$state/last.json")"
+# a run that does not fail the remote step has no remote_detail (absent: null to a reader).
+vclean; echo detail-none > "$store"; run
+{ [ "$rc" -eq 0 ] && [ "$(rec 'r.get("remote_detail")')" = null ] && [ "$(rec '"remote_detail" in r')" = False ]; } && ok "no remote failure: remote_detail absent (null)" || bad "detail none rc=$rc"
+conf "$R"
 
 # a busy lock: exit 0, `backup: busy`, the record untouched.
 cp "$state/last.json" "$t/before.json"; : > "$t/calls.log"
