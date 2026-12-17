@@ -1303,7 +1303,8 @@ class WorkflowMarkedRunTest(unittest.TestCase):
         i_id = names.index("      - name: Check the head identity of the dispatched run")
         self.assertIn("actions/checkout@", names[i_id - 1])  # after the checkout of the merge ref
         self.assertEqual(steps[i_id + 1][0], "      - name: Pin the checked-out commit")
-        self.assertEqual(steps[i_id + 2][0], "      - name: Skip when the tree already passed rust")  # before any skip
+        self.assertEqual(steps[i_id + 2][0], "      - name: Annotate the tested tree")
+        self.assertEqual(steps[i_id + 3][0], "      - name: Skip when the tree already passed rust")  # before any skip
         self.assertIn("        if: github.event_name == 'workflow_dispatch'", steps[i_id])
         script = step_script(self.jobs["scope"], "Check the head identity of the dispatched run")
         with tempfile.TemporaryDirectory(prefix="dispatch-identity.") as td:
@@ -1376,6 +1377,61 @@ class WorkflowMarkedRunTest(unittest.TestCase):
                     r = run(pr_head=bad)
                     self.assertNotEqual(r.returncode, 0)
                     self.assertIn("head_unread", r.stderr)
+
+    # spec: specs/ap/ci.md#R11
+    def test_scope_annotates_the_tested_tree_of_the_pinned_commit_after_the_identity_checks_and_passes_it_on(self):
+        scope = self.jobs["scope"]
+        steps = job_steps(scope)
+        names = [s[0] for s in steps]
+        i = names.index("      - name: Annotate the tested tree")
+        self.assertLess(names.index("      - name: Check the inputs of a dispatched run"), i)
+        self.assertEqual(names[i - 1], "      - name: Pin the checked-out commit")  # right after the pin
+        self.assertLess(names.index("      - name: Check the head identity of the dispatched run"), i)  # only after the identity checks
+        self.assertLess(i, names.index("      - name: Skip when the tree already passed rust"))
+        self.assertFalse(any(ln.strip().startswith("if:") for ln in steps[i]))  # every event
+        self.assertEqual(self.text.count("::notice"), 1)
+        script = step_script(scope, "Annotate the tested tree")
+        self.assertIn('echo "::notice title=tested-tree::$tree"', script)
+        self.assertIn("        id: tested-tree", steps[i])
+        # the step names the tree of the pinned commit; the skip step hands that very tree on
+        skip = "\n".join(next(s for s in steps if "        id: tree-checked" in s))
+        self.assertIn("TESTED_TREE: ${{ steps.tested-tree.outputs.tree }}", skip)
+        self.assertEqual(skip.count('"$TESTED_TREE"'), 2)
+        self.assertIn("PINNED_COMMIT: ${{ steps.pin.outputs.commit }}", "\n".join(steps[i]))
+        with tempfile.TemporaryDirectory(prefix="tested-tree.") as td:
+            root = Path(td)
+            repo = root / "repo"
+            repo.mkdir()
+            git_env = {"PATH": os.environ["PATH"], "HOME": str(root), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
+
+            def git(*args):
+                return subprocess.run(["git", *args], cwd=repo, env=git_env, check=True, capture_output=True, text=True).stdout.strip()
+
+            git("init", "-q", "-b", "main")
+            (repo / "a").write_text("1\n")
+            git("add", "a")
+            git("-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qm", "one")
+            one = git("rev-parse", "HEAD")
+            (repo / "a").write_text("2\n")
+            git("-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qam", "two")
+            tree = git("rev-parse", "HEAD^{tree}")
+            out = root / "out"
+
+            def run(commit):
+                out.unlink(missing_ok=True)
+                return subprocess.run(["bash", "-c", script], cwd=repo, env=dict(git_env, PINNED_COMMIT=commit, GITHUB_OUTPUT=str(out)), capture_output=True, text=True)
+
+            r = run(git("rev-parse", "HEAD"))
+            self.assertEqual((r.returncode, r.stdout, out.read_text()), (0, f"::notice title=tested-tree::{tree}\n", f"tree={tree}\n"))
+            # the tree of the pinned commit, not of whatever HEAD is
+            self.assertNotEqual(git("rev-parse", f"{one}^{{tree}}"), tree)
+            r = run(one)
+            self.assertEqual(r.stdout, f"::notice title=tested-tree::{git('rev-parse', one + '^{tree}')}\n")
+            for bad in ("", "0" * 40, "not-a-commit"):
+                with self.subTest(commit=bad):
+                    r = run(bad)
+                    self.assertNotEqual(r.returncode, 0)
+                    self.assertEqual(r.stdout, "")
 
     # spec: specs/ap/ci.md#R10
     def test_the_base_of_a_dispatched_run_is_the_first_parent_of_the_merge_commit_not_an_api_read(self):

@@ -1,19 +1,23 @@
 #!/usr/bin/env bash
 # Check whether HEAD (or its second parent when HEAD is a two-parent merge with identical tree)
 # already has a passed `rust` check of GitHub Actions, unless cache-relevant inputs changed.
-# With one argument, a 40-hex commit (the head of a pull request), check that commit alone: the newest
-# `rust` check run of GitHub Actions of that head that did not conclude `skipped` (ordered by `started_at`,
-# then id) must be a completed `success` read in this run; no cache exemption and no second-parent rule apply (specs/ap/ci.md#R1).
-# Prints one line: `checked <sha>` (`checked <sha> <check run id>` in the head form) or `not_checked <reason>`.
+# With two arguments, a head commit of a pull request and the tree of the commit this run checked out (both
+# 40-hex), skip only when the evidence is keyed by that tested tree (specs/ap/ci.md#R1, R11): every non-skipped
+# `rust` check run of GitHub Actions of the head that started last (ordered by `started_at`, ties judged together)
+# completed `success`, the check run `scope` of the chosen run's check suite completed `success`, and it holds
+# exactly one notice titled `tested-tree` whose message is that tree. No cache exemption and no second-parent rule.
+# Prints one line: `checked <sha>` (`checked <head> <rust check run id> <tree>` in the head form) or `not_checked <reason>`.
 set -euo pipefail
 
 target=
-if [ "$#" -gt 1 ] || { [ "$#" -eq 1 ] && ! [[ "$1" =~ ^[0-9a-f]{40}$ ]]; }; then
-  echo "usage: ci/tree-checked.sh [<40-hex commit>]" >&2
+tested_tree=
+if [ "$#" -ne 0 ] && { [ "$#" -ne 2 ] || ! [[ "$1" =~ ^[0-9a-f]{40}$ && "$2" =~ ^[0-9a-f]{40}$ ]]; }; then
+  echo "usage: ci/tree-checked.sh [<40-hex head commit> <40-hex tested tree>]" >&2
   exit 2
 fi
-if [ "$#" -eq 1 ]; then
+if [ "$#" -eq 2 ]; then
   target=$1
+  tested_tree=$2
 fi
 
 repo=${GITHUB_REPOSITORY:-}
@@ -26,69 +30,132 @@ if [ -n "$target" ]; then
   # The head form: skip only on proof read in this run. Every run of the head is listed (`filter=all`, a newer
   # skipped run must not hide an earlier success); any error, empty or malformed answer, a list one page cannot
   # hold, or any doubt is `not_checked` and the suite runs.
-  out=
-  rc=0
-  if body=$(timeout 30 gh api "repos/${repo}/commits/${target}/check-runs?check_name=rust&filter=all&per_page=100" 2>/dev/null) \
-    && [ -n "$body" ]; then
-    out=$(python3 -I -B -c '
-import json, sys
+  py=$(cat <<'PY'
+import json, re, sys
+from datetime import datetime
+from fractions import Fraction
 
-target = sys.argv[1]
+mode = sys.argv[1]
+want = sys.argv[2]
+NOT_PASSED, DOUBT = 1, 2
+
+
+def die(code):
+    sys.exit(code)
+
+
 try:
     data = json.load(sys.stdin)
 except Exception:
-    sys.exit(2)
-if not isinstance(data, dict):
-    sys.exit(2)
-runs = data.get("check_runs")
-if not isinstance(runs, list):
-    sys.exit(2)
-total = data.get("total_count")
-if isinstance(total, int) and total > len(runs):
-    sys.exit(2)
+    die(DOUBT)
 
-matching = []
-for idx, run in enumerate(runs):
-    if not isinstance(run, dict) or run.get("name") != "rust":
-        continue
+
+def parse_time(value):
+    """An RFC 3339 UTC time (`...Z`) as a comparable value; anything else is a doubt."""
+    m = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?Z", value) if isinstance(value, str) else None
+    if not m:
+        die(DOUBT)
+    try:
+        moment = datetime(*(int(m.group(i)) for i in range(1, 7)))
+    except ValueError:
+        die(DOUBT)
+    frac = m.group(7)
+    return (moment, Fraction(int(frac), 10 ** len(frac)) if frac else Fraction(0))
+
+
+def positive_int(value):
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        die(DOUBT)
+    return value
+
+
+def run_list():
+    if not isinstance(data, dict):
+        die(DOUBT)
+    runs = data.get("check_runs")
+    total = data.get("total_count")
+    if not isinstance(runs, list) or isinstance(total, bool) or not isinstance(total, int) or total > len(runs):
+        die(DOUBT)
+    if not all(isinstance(run, dict) for run in runs):
+        die(DOUBT)
+    return runs
+
+
+def of_actions(run, name):
+    if run.get("name") != name:
+        return False
     app = run.get("app")
     if not isinstance(app, dict):
-        continue
+        return False
     if "id" in app and app["id"] is not None:
-        if app["id"] != 15368:
-            continue
-    elif app.get("slug") != "github-actions":
-        continue
-    # A run that concluded skipped (a draft event) is no evidence either way. A run not yet completed
-    # that started last is the newest evidence and is not a pass.
-    if run.get("status") == "completed" and run.get("conclusion") == "skipped":
-        continue
-    rid = run.get("id")
-    if isinstance(rid, bool) or not isinstance(rid, int) or rid <= 0:
-        sys.exit(2)
-    # The newest run is the one that started last (specs/ap/merge.md#R7, crates/ap/src/gate.rs), then the higher
-    # id; a run that has no start time cannot be ordered, so it is a doubt.
-    started = run.get("started_at")
-    if not isinstance(started, str) or not started:
-        sys.exit(2)
-    matching.append(((started, rid), run))
+        return app["id"] == 15368
+    return app.get("slug") == "github-actions"
 
-if not matching:
-    sys.exit(1)
-latest = max(matching, key=lambda item: item[0])[1]
-if latest.get("status") == "completed" and latest.get("conclusion") == "success" and latest.get("head_sha") == target:
-    print(latest["id"])
-    sys.exit(0)
-sys.exit(1)
-' "$target" <<< "$body") || rc=$?
-  else
-    rc=2
-  fi
-  case "$rc" in
-    0) echo "checked $target $out" ;;
-    1) echo "not_checked not_passed" ;;
-    *) echo "not_checked read_failed" ;;
-  esac
+
+def success_on(run, head):
+    return run.get("status") == "completed" and run.get("conclusion") == "success" and run.get("head_sha") == head
+
+
+if mode == "runs":
+    # A run that concluded skipped (a draft event) is no evidence either way. Of the others the newest start
+    # decides, and every run tied at the newest start must be a completed success (specs/ap/merge.md#R7).
+    evidence = []
+    for run in run_list():
+        if not of_actions(run, "rust"):
+            continue
+        if run.get("status") == "completed" and run.get("conclusion") == "skipped":
+            continue
+        positive_int(run.get("id"))
+        evidence.append((parse_time(run.get("started_at")), run))
+    if not evidence:
+        die(NOT_PASSED)
+    newest = max(start for start, _ in evidence)
+    tied = [run for start, run in evidence if start == newest]
+    if not all(success_on(run, want) for run in tied):
+        die(NOT_PASSED)
+    chosen = max(tied, key=lambda run: run["id"])
+    suite = chosen.get("check_suite")
+    print(chosen["id"], positive_int(suite.get("id") if isinstance(suite, dict) else None))
+elif mode == "scope":
+    scopes = [run for run in run_list() if of_actions(run, "scope")]
+    if len(scopes) != 1 or not success_on(scopes[0], want):
+        die(NOT_PASSED)
+    print(positive_int(scopes[0].get("id")))
+elif mode == "annotations":
+    if not isinstance(data, list) or len(data) >= 100 or not all(isinstance(a, dict) for a in data):
+        die(DOUBT)
+    notes = [a for a in data if a.get("title") == "tested-tree"]
+    if len(notes) != 1 or notes[0].get("annotation_level") != "notice" or notes[0].get("message") != want:
+        die(NOT_PASSED)
+else:
+    die(DOUBT)
+PY
+)
+  settle() {
+    case "$1" in
+      0) return 0 ;;
+      1) echo "not_checked not_passed" ;;
+      *) echo "not_checked read_failed" ;;
+    esac
+    exit 0
+  }
+  read_api() {
+    # One read of the hosting service: an error or an empty answer is a doubt.
+    body=$(timeout 30 gh api "$1" 2>/dev/null) || settle 2
+    [ -n "$body" ] || settle 2
+  }
+  rc=0
+  read_api "repos/${repo}/commits/${target}/check-runs?check_name=rust&filter=all&per_page=100"
+  picked=$(python3 -I -B -c "$py" runs "$target" <<< "$body") || rc=$?
+  settle "$rc"
+  read -r rust_id suite_id <<< "$picked"
+  read_api "repos/${repo}/check-suites/${suite_id}/check-runs?check_name=scope&per_page=100"
+  scope_id=$(python3 -I -B -c "$py" scope "$target" <<< "$body") || rc=$?
+  settle "$rc"
+  read_api "repos/${repo}/check-runs/${scope_id}/annotations?per_page=100"
+  python3 -I -B -c "$py" annotations "$tested_tree" <<< "$body" || rc=$?
+  settle "$rc"
+  echo "checked $target $rust_id $tested_tree"
   exit 0
 fi
 

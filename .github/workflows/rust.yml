@@ -100,12 +100,29 @@ jobs:
             exit 1
           fi
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
+      - name: Annotate the tested tree
+        id: tested-tree
+        shell: bash
+        env:
+          PINNED_COMMIT: ${{ steps.pin.outputs.commit }}
+        run: |
+          set -euo pipefail
+          # The evidence of a later skip is keyed by this tree (specs/ap/ci.md R1, R11): one notice on this job,
+          # emitted only after the identity checks and the pin passed.
+          tree=$(git rev-parse --verify "${PINNED_COMMIT}^{tree}")
+          if ! [[ "$tree" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "tree_unread@.github/workflows/rust.yml: no tree of ${PINNED_COMMIT}" >&2
+            exit 1
+          fi
+          echo "::notice title=tested-tree::$tree"
+          echo "tree=$tree" >> "$GITHUB_OUTPUT"
       - name: Skip when the tree already passed rust
         id: tree-checked
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          TESTED_TREE: ${{ steps.tested-tree.outputs.tree }}
         run: |
           set -euo pipefail
           result=not_checked
@@ -113,10 +130,10 @@ jobs:
             # A train candidate (refs/heads/train/**) is never skipped: the suite runs in full.
             result=$(bash ci/tree-checked.sh)
           elif [ "$GITHUB_EVENT_NAME" = pull_request ]; then
-            # The head of the pull request, not the merge commit the checkout makes.
-            result=$(bash ci/tree-checked.sh "$PR_HEAD_SHA")
+            # The head of the pull request (not the merge commit the checkout makes) with the tree this run tests.
+            result=$(bash ci/tree-checked.sh "$PR_HEAD_SHA" "$TESTED_TREE")
           elif [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
-            result=$(bash ci/tree-checked.sh "$GITHUB_SHA")
+            result=$(bash ci/tree-checked.sh "$GITHUB_SHA" "$TESTED_TREE")
           fi
           echo "$result"
           case "$result" in
