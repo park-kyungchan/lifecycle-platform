@@ -2871,6 +2871,222 @@ fn r12_status_lists_queue_waited_seconds_and_holding_criterion_without_writes() 
     assert!(txt.contains("waits_on=held"), "{txt}");
 }
 
+/// Puts a merge into the fake store; times are seconds after the bed's wall base.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one fixture row of the fake store"
+)]
+fn put_merge(
+    bed: &mut Bed<'_>,
+    key: &str,
+    pr: u64,
+    head: &str,
+    status: &str,
+    outcome: &str,
+    queued: u64,
+    closed: Option<u64>,
+) {
+    let at = |o: u64| format_utc(bed.wall_base_secs + o);
+    let mut m = json!({
+        "trunk": FakeStore::obj_id("trunk", TRUNK_KEY),
+        "repository": REPO,
+        "pull_request": pr,
+        "head": head,
+        "status": status,
+        "outcome": outcome,
+        "queued_at": at(queued),
+    });
+    if let Some(c) = closed {
+        m["closed_at"] = json!(at(c));
+    }
+    bed.store.merges.insert(key.to_owned(), m);
+}
+
+// spec: specs/ap/merge.md#R19
+#[test]
+fn r19_status_lists_needs_approval_until_a_later_merge_of_the_head_follows() {
+    let repo = BareRepo::new("r19");
+    let mut bed = Bed::new(&repo);
+    bed.clock = Duration::from_secs(100_000);
+    let (h7, h8, h9) = ("7".repeat(40), "8".repeat(40), "9".repeat(40));
+
+    // Only a merge that waits for the Lead: the queue is not empty.
+    put_merge(
+        &mut bed,
+        "m-na7",
+        7,
+        &h7,
+        "closed",
+        "needs_approval",
+        99_000,
+        Some(99_300),
+    );
+    let st = bed.status(false).unwrap();
+    let q = st.value["queue"].as_array().unwrap();
+    assert_eq!(q.len(), 1, "{}", st.value);
+    assert_eq!(q[0]["merge"], "m-na7");
+    assert_eq!(q[0]["trunk"], TRUNK_KEY);
+    assert_eq!(q[0]["pull_request"], 7);
+    assert_eq!(q[0]["status"], "needs_approval");
+    assert_eq!(q[0]["waits_on"], "lead_approve");
+    assert_eq!(q[0]["waited_seconds"], 700);
+    let txt = bed.status(true).unwrap().text.unwrap();
+    assert_ne!(txt, "merge queue: empty\n");
+    assert!(txt.contains("o/r:main #7 m-na7 needs_approval"), "{txt}");
+    assert!(txt.contains("waits_on=lead_approve"), "{txt}");
+
+    // An earlier merge of the same head does not follow; an approved one (a later merge of the
+    // same head) and one closed more than 24 hours ago are not listed.
+    put_merge(
+        &mut bed,
+        "m-w7",
+        7,
+        &h7,
+        "closed",
+        "withdrawn",
+        98_000,
+        Some(98_100),
+    );
+    put_merge(
+        &mut bed,
+        "m-na8",
+        8,
+        &h8,
+        "closed",
+        "needs_approval",
+        99_000,
+        Some(99_400),
+    );
+    put_merge(&mut bed, "m-ap8", 8, &h8, "queued", "pending", 99_500, None);
+    put_merge(
+        &mut bed,
+        "m-old9",
+        9,
+        &h9,
+        "closed",
+        "needs_approval",
+        500,
+        Some(1_000),
+    );
+    let st = bed.status(false).unwrap();
+    let rows: Vec<(String, String)> = st.value["queue"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r["merge"].as_str().unwrap().to_owned(),
+                r["status"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("m-ap8".to_owned(), "queued".to_owned()),
+            ("m-na7".to_owned(), "needs_approval".to_owned()),
+        ],
+        "{}",
+        st.value
+    );
+}
+
+// spec: specs/ap/merge.md#R20
+#[test]
+fn r20_status_health_counts_outcomes_and_p95_of_the_last_24_hours() {
+    let repo = BareRepo::new("r20");
+    let mut bed = Bed::new(&repo);
+    bed.clock = Duration::from_secs(100_000);
+
+    // No closed merge: counts are zero, p95 is null and the text is the empty queue alone.
+    let st = bed.status(false).unwrap();
+    let h = &st.value["trunks"][0]["health"];
+    assert_eq!(
+        (h["closed"].clone(), h["landed"].clone()),
+        (json!(0), json!(0))
+    );
+    assert!(h["p95_seconds"].is_null(), "{h}");
+    assert_eq!(
+        bed.status(true).unwrap().text.unwrap(),
+        "merge queue: empty\n"
+    );
+
+    // 20 landed (10 s to 200 s), one of each other outcome (5 s to 9 s) and one landed merge
+    // closed before the window.
+    for i in 1..=20_u64 {
+        let head = format!("{i:040x}");
+        let queued = 90_000 + i;
+        put_merge(
+            &mut bed,
+            &format!("m-l{i}"),
+            100 + i,
+            &head,
+            "closed",
+            "landed",
+            queued,
+            Some(queued + 10 * i),
+        );
+    }
+    for (i, outcome) in [
+        "failed",
+        "check_failed",
+        "withdrawn",
+        "needs_approval",
+        "conflict",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let head = format!("{:040x}", 1_000 + i);
+        let queued = 91_000 + i as u64;
+        put_merge(
+            &mut bed,
+            &format!("m-o{i}"),
+            200 + i as u64,
+            &head,
+            "closed",
+            outcome,
+            queued,
+            Some(queued + 5 + i as u64),
+        );
+    }
+    put_merge(
+        &mut bed,
+        "m-old",
+        300,
+        &"a".repeat(40),
+        "closed",
+        "landed",
+        100,
+        Some(2_000),
+    );
+
+    let st = bed.status(false).unwrap();
+    let h = &st.value["trunks"][0]["health"];
+    assert_eq!(h["window_seconds"], 86_400);
+    assert_eq!(h["closed"], 25);
+    assert_eq!(h["landed"], 20);
+    assert_eq!(h["failed"], 2);
+    assert_eq!(h["p95_seconds"], 190);
+    for (outcome, n) in [
+        ("landed", 20),
+        ("failed", 1),
+        ("check_failed", 1),
+        ("withdrawn", 1),
+        ("needs_approval", 1),
+        ("conflict", 1),
+        ("held", 0),
+        ("base_moved", 0),
+    ] {
+        assert_eq!(h["outcomes"][outcome], n, "{outcome}: {h}");
+    }
+    let txt = bed.status(true).unwrap().text.unwrap();
+    assert!(
+        txt.ends_with("o/r:main 24h: 20 landed, 2/25 failed, p95 190s\n"),
+        "{txt}"
+    );
+}
+
 // spec: specs/ap/merge.md#R13
 // spec: specs/ap/merge.md#R14
 #[test]
