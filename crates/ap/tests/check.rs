@@ -1762,6 +1762,39 @@ fn r15_a_passing_call_and_a_call_that_did_not_start_name_no_failed_test() {
 
 // spec: specs/ap/check.md#R15
 #[test]
+fn r15_both_streams_of_the_caller_in_one_file_keep_the_order_the_command_wrote_them() {
+    let w = World::new();
+    w.no_policy();
+    let d = w.dir();
+    // Cargo's lines are on standard output and its `Running` lines on standard error: a caller that
+    // sends both to one file reads them in the order the command wrote them, and the names are read.
+    let script = "i=0; while [ $i -lt 300 ]; do echo \"O$i\"; echo \"E$i\" >&2; \
+                  echo \"test t$i ... FAILED\"; i=$((i+1)); done; exit 1";
+    let mut want = String::new();
+    for i in 0..300 {
+        want.push_str(&format!("O{i}\nE{i}\ntest t{i} ... FAILED\n"));
+    }
+    for round in 0..5 {
+        let file = w.p("merged.out");
+        let out = fs::File::create(&file).unwrap();
+        let status = w
+            .command(&[&d, "--", "sh", "-c", script])
+            .stdout(out.try_clone().unwrap())
+            .stderr(out)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(1), "{round}");
+        let got = fs::read_to_string(&file).unwrap();
+        let got = got.lines().filter(|l| !l.starts_with("check: ")).collect::<Vec<_>>();
+        assert_eq!(got.join("\n") + "\n", want, "{round}");
+        let names = w.records().pop().unwrap()["failed_tests"].clone();
+        assert_eq!(names.as_array().map(Vec::len), Some(100), "{round}: {names}");
+        assert_eq!(names[0], "t0", "{round}");
+    }
+}
+
+// spec: specs/ap/check.md#R15
+#[test]
 fn r15_the_names_are_at_most_100_each_at_most_300_bytes_cut_at_a_character() {
     let w = World::new();
     let d = w.dir();

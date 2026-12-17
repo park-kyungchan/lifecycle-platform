@@ -2503,17 +2503,34 @@ fn here(call: &Call, tree: &Tree, deadline: Instant, collect: bool) -> Ran {
     }
     command.arg0(program).args(rest);
     // The names are read from the relayed streams: a stream that is a terminal stays the command's.
+    // Where both streams are one file or one pipe of the caller (`>f 2>&1`, `2>&1 | tee`), the command
+    // gets one pipe for both and one thread relays it, so the bytes of the two streams stay in the
+    // order the command wrote them.
     let names = Arc::new(Collector::default());
+    let mut merged = None;
     if collect {
         use std::io::IsTerminal;
-        if !std::io::stdout().is_terminal() {
-            command.stdout(Stdio::piped());
-        }
-        if !std::io::stderr().is_terminal() {
-            command.stderr(Stdio::piped());
+        let (out_tty, err_tty) = (
+            std::io::stdout().is_terminal(),
+            std::io::stderr().is_terminal(),
+        );
+        if !out_tty && !err_tty && same_file(&std::io::stdout(), &std::io::stderr()) {
+            merged = std::io::pipe().ok().and_then(|(r, w)| {
+                command.stdout(w.try_clone().ok()?).stderr(w);
+                Some(r)
+            });
+        } else {
+            if !out_tty {
+                command.stdout(Stdio::piped());
+            }
+            if !err_tty {
+                command.stderr(Stdio::piped());
+            }
         }
     }
     let child = command.spawn();
+    // The command's own copies of the write end are the only ones left once it is spawned.
+    drop(command);
     let Ok(mut child) = child else {
         say("check: the command could not be started");
         return Ran {
@@ -2521,13 +2538,20 @@ fn here(call: &Call, tree: &Tree, deadline: Instant, collect: bool) -> Ran {
             ..not_started(127)
         };
     };
-    let ends: Vec<_> = [
-        child.stdout.take().map(|p| copy_to(p, false, &names)),
-        child.stderr.take().map(|p| copy_to(p, true, &names)),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
+    let ends: Vec<_> = match merged {
+        Some(pipe) => {
+            // One stream carries both: the other has nothing to end.
+            names.end(ERR);
+            vec![copy_to(pipe, false, &names)]
+        }
+        None => [
+            child.stdout.take().map(|p| copy_to(p, false, &names)),
+            child.stderr.take().map(|p| copy_to(p, true, &names)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect(),
+    };
     let exit = wait_until(&Ctx::own(), &mut child, deadline).map_or(124, code);
     // The copies end with the pipes; a pipe a left-over process of the command holds open is not
     // waited for beyond this bound, and its names are then unread.
@@ -2908,6 +2932,18 @@ impl NamesRead {
             self.names.push(name);
         }
     }
+}
+/// Whether two streams of this process are the same file or pipe (the same device and inode).
+fn same_file(a: &impl std::os::fd::AsFd, b: &impl std::os::fd::AsFd) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let id = |f: &dyn Fn() -> std::io::Result<std::os::fd::OwnedFd>| {
+        f().ok().and_then(|fd| File::from(fd).metadata().ok()).map(|m| (m.dev(), m.ino()))
+    };
+    let (x, y) = (
+        id(&|| a.as_fd().try_clone_to_owned()),
+        id(&|| b.as_fd().try_clone_to_owned()),
+    );
+    x.is_some() && x == y
 }
 /// Copies a stream of a command run here to this process's own, chunk by chunk as it comes, and
 /// reads it for the collector. The receiver gets a message when the copy ends. A write that fails
