@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""Hourly audit of ruleset bypasses on main (scripts/ap-bypass-audit; specs/ap/watch.md R55).
+
+Owner decision act-rq-371195d4 (intent github-cicd-refit, break-glass option b): a push to main that a ruleset let
+through as a bypass is a security finding unless a Lead closes it with the owner's word. For each repository (default:
+park-kyungchan/lifecycle-platform, park-kyungchan/academy-platform, park-kyungchan/lifecycle-corpus) one read-only
+`gh api` of the rule suites of refs/heads/main of the last day (the host's gh login; no ruleset is ever
+written) keeps the suites whose result is "bypass". For each such suite whose finding is not yet in the store, the
+suite's own record is read (`rule_evaluations`: the rule that failed) and one `ont action apply` of open_finding
+claiming the role watch (specs/ap/roles.md R6: the request names the role, ONT_ROLE is dropped) opens the finding
+bypass-<repo name>-<rule suite id>: kind security, severity act, detector watch:bypass-audit, summary naming the
+repository, ref, actor, pushed_at and the failed rule, evidence the rule suite's URL. The request id is the finding's
+key, so a rerun is answered already_applied; a finding the Lead closed is never opened again. A store record of a
+break-glass does not explain a bypass: every bypass opens a finding.
+
+Prints one JSON line {at, repos: {<repo>: {bypasses, opened, seen}}, failed: [{repo, id?, reason}]}; exits 0, or 1 when a
+read or an apply failed (the unit fails and ap watch's services detector opens "failed ap-bypass-audit.service").
+Credentials are never read or printed: gh and ont use their own logins.
+"""
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import subprocess
+import sys
+
+REPOS = ("park-kyungchan/lifecycle-platform", "park-kyungchan/academy-platform", "park-kyungchan/lifecycle-corpus")
+NAMESPACE = {"instance": "vps://palantirkc", "account": "root"}
+ROLE = "watch"
+AGENT = "ap-bypass-audit"
+DETECTOR = "watch:bypass-audit"
+REF = "refs/heads/main"
+
+
+def run(cmd, body=None, env=None):
+    """(exit code, stdout); 127 when the program is missing or hangs."""
+    try:
+        r = subprocess.run(cmd, input=body, capture_output=True, text=True, timeout=120, env=env)
+    except (OSError, subprocess.SubprocessError):
+        return 127, ""
+    return r.returncode, r.stdout
+
+
+def gh_json(path, paginate=False):
+    """The JSON a read-only GET of the GitHub API answers, or None."""
+    cmd = ["gh", "api", "-H", "Accept: application/vnd.github+json"] + (["--paginate", "--slurp"] if paginate else []) + [path]
+    code, out = run(cmd)
+    if code != 0:
+        return None
+    try:
+        return json.loads(out)
+    except ValueError:
+        return None
+
+
+def bypasses(repo):
+    """The rule suites of main of the last day whose result is bypass (a list of dicts), or None when unreadable."""
+    pages = gh_json("repos/%s/rulesets/rule-suites?ref=%s&time_period=day&per_page=100" % (repo, REF), paginate=True)
+    if not isinstance(pages, list):
+        return None
+    suites = [s for p in pages for s in (p if isinstance(p, list) else [p])]
+    return [s for s in suites if isinstance(s, dict) and s.get("result") == "bypass" and isinstance(s.get("id"), int)]
+
+
+def failed_rules(repo, suite_id):
+    """The rule types of the suite that failed (or that the bypass overrode), or "unknown"."""
+    d = gh_json("repos/%s/rulesets/rule-suites/%d" % (repo, suite_id))
+    evals = d.get("rule_evaluations") if isinstance(d, dict) else None
+    if not isinstance(evals, list):
+        return "unknown"
+    names = []
+    for e in evals:
+        if isinstance(e, dict) and e.get("result") == "fail":
+            src = e.get("rule_source") if isinstance(e.get("rule_source"), dict) else {}
+            name = "%s (ruleset %s)" % (e.get("rule_type") or "unknown", src.get("name") or src.get("id") or "unknown")
+            if name not in names:
+                names.append(name)
+    return ", ".join(names) or "none recorded"
+
+
+def clean(value, limit=120):
+    """Text of GitHub for a sentence of the store: printable, short."""
+    text = re.sub(r"[^\x20-\x7e]", "?", str(value if value is not None else "unknown"))
+    return text[:limit] or "unknown"
+
+
+def cut(text, limit):
+    return text.encode()[:limit].decode(errors="ignore")
+
+
+def finding_key(repo, suite_id):
+    return "bypass-%s-%d" % (repo.split("/")[-1], suite_id)
+
+
+def finding_id(key):
+    return {"object_type": "finding", "namespace": NAMESPACE, "native_key": key}
+
+
+def ont(args, body):
+    """One ont call with ONT_ROLE dropped (the role is in the request); (exit code, answer object)."""
+    env = {k: v for k, v in os.environ.items() if k not in ("ONT_ROLE", "ONT_AGENT")}
+    code, out = run(["ont"] + args, json.dumps(body), env)
+    try:
+        answer = json.loads(out or "{}")
+    except ValueError:
+        return code, {}
+    return code, answer if isinstance(answer, dict) else {}
+
+
+def in_store(key):
+    """True when the store holds the finding (open or closed): a closed one is never opened again."""
+    code, d = ont(["get"], {"id": finding_id(key)})
+    objs = (d.get("result") or {}).get("objects") if isinstance(d.get("result"), dict) else None
+    return code == 0 and bool(objs)
+
+
+def request_of(repo, suite, rule):
+    key = finding_key(repo, suite["id"])
+    url = "https://github.com/%s/rule-suites/%d" % (repo, suite["id"])
+    summary = "bypass of the rules of main on %s: ref %s, actor %s, pushed_at %s, rule failed: %s; rule suite %d" % (
+        repo, clean(suite.get("ref") or REF), clean(suite.get("actor_name")), clean(suite.get("pushed_at")),
+        clean(rule, 200), suite["id"])
+    params = {"finding": finding_id(key), "kind": "security", "severity": "act", "detector": DETECTOR,
+              "summary": cut(summary, 600), "evidence": cut(url, 2000)}
+    return {"action_type": "open_finding", "agent": AGENT, "session": AGENT, "role": ROLE, "request_id": key,
+            "parameters": params}
+
+
+def audit(repo, result):
+    stat = {"bypasses": 0, "opened": 0, "seen": 0}
+    result["repos"][repo] = stat
+    found = bypasses(repo)
+    if found is None:
+        result["failed"].append({"repo": repo, "reason": "gh_unreadable"})
+        return
+    stat["bypasses"] = len(found)
+    for suite in sorted(found, key=lambda s: s["id"]):
+        key = finding_key(repo, suite["id"])
+        if in_store(key):
+            stat["seen"] += 1
+            continue
+        code, d = ont(["action", "apply"], request_of(repo, suite, failed_rules(repo, suite["id"])))
+        outcome = (d.get("result") or {}).get("outcome") if isinstance(d.get("result"), dict) else None
+        if code == 0 and d.get("status") == "ok":
+            stat["seen" if outcome == "already_applied" else "opened"] += 1
+        else:
+            result["failed"].append({"repo": repo, "id": suite["id"], "reason": d.get("code") or "ont_exit_%d" % code})
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description="One finding per ruleset bypass on main.")
+    p.add_argument("--repo", action="append", help="owner/name; repeatable; default the three repositories")
+    args = p.parse_args(argv)
+    result = {"at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "repos": {}, "failed": []}
+    for repo in args.repo or REPOS:
+        audit(repo, result)
+    print(json.dumps(result))
+    return 1 if result["failed"] else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
