@@ -595,7 +595,7 @@ fn known_finding(
 /// The state of the required check `rust` of GitHub Actions on `commit` as the hosting service
 /// reads it (R57): `green` when its newest run completed with `success`; `red`, `pending`,
 /// `missing` or `unreadable` otherwise.
-fn base_ci(s: &mut impl System, repo: &str, commit: &str) -> &'static str {
+pub(crate) fn base_ci(s: &mut impl System, repo: &str, commit: &str) -> &'static str {
     let path = format!("repos/{repo}/commits/{commit}/check-runs?per_page=100");
     let read = s.call("gh", &args(&["api", &path]), &Value::Null, BASE_CI_MS);
     let Some(v) = read
@@ -630,6 +630,102 @@ fn base_ci(s: &mut impl System, repo: &str, commit: &str) -> &'static str {
         Some((_, r)) if r["conclusion"] == "success" => "green",
         Some(_) => "red",
     }
+}
+/// `ap check <dir> -- <command>` with its standard output and standard error in the files `out`
+/// and `err` (R56, R57), within the bound of the local check.
+fn split_check(
+    s: &mut impl System,
+    dir: &str,
+    (out, err): (&Path, &Path),
+    command: &[String],
+) -> CheckEnd {
+    let (o, e) = (out.to_string_lossy(), err.to_string_lossy());
+    let mut argv = args(&["-c", SPLIT_CHECK, "sh", &o, &e, "ap", "check", dir, "--"]);
+    argv.extend(command.iter().cloned());
+    let res = s.call("sh", &argv, &Value::Null, LOCAL_CHECK_MS);
+    let stdout = std::fs::read(out).unwrap_or_default();
+    let stderr = std::fs::read(err).unwrap_or_default();
+    CheckEnd::of(res, stdout, stderr)
+}
+/// The names of `names` that failed in the run alone `end` (R56, R57): the run failed and its
+/// output holds a failed-test line of that name, a unittest run led by `package` naming its test
+/// with that prefix.
+fn failed_alone(end: &CheckEnd, names: &[String], package: &str) -> Vec<String> {
+    let seen = test_names(&end.output);
+    let fails = |n: &String| {
+        let as_run = n.replacen('(', &format!("({package}"), 1);
+        !end.passed && (seen.contains(n) || seen.contains(&as_run))
+    };
+    names.iter().filter(|n| fails(n)).cloned().collect()
+}
+/// The exclusive lock of the kept base copy `<dir>/<name>` (R57), on the file `<dir>/<name>.lock`:
+/// `None` when it is not taken within `BASE_WAIT`; an error when the file cannot be opened.
+fn base_lock(s: &mut impl System, dir: &Path, name: &str) -> std::io::Result<Option<File>> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).mode(0o600);
+    options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    let lock = options.open(dir.join(format!("{name}.lock")))?;
+    let since = s.now();
+    while rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive).is_err() {
+        if s.now().saturating_duration_since(since) >= BASE_WAIT {
+            return Ok(None);
+        }
+        s.pause(BASE_POLL);
+    }
+    Ok(Some(lock))
+}
+/// The base check of `ap unit ready` (`specs/ap/unit.md` R26): the failed tests of the output of an
+/// invariant check that failed on the base `commit` of `repo`, read as R56 reads a first output
+/// (`dir` the throwaway copy at that commit, whose `scripts/<name>.sh` a summary line names), are
+/// known base failures when the output has no failed step that names no test, the base's required
+/// CI is green as R57 reads it, and each of them fails again when run once alone, by R56's command,
+/// in the kept base copy of R57 under its lock (made from `clone`): their names, each once, sorted
+/// bytewise. `None` otherwise, without a run on the base when the output or the CI already says no.
+/// The runs' outputs go to `scratch`. Nothing is applied to the store.
+pub(crate) fn ready_known_failures(
+    s: &mut impl System,
+    (repo, clone, commit): (&str, &str, &str),
+    dir: &str,
+    output: &[u8],
+    scratch: &Path,
+) -> Option<Vec<String>> {
+    let (named, unnamed) = named_tests(output, dir);
+    if named.is_empty() || unnamed || base_ci(s, repo, commit) != "green" {
+        return None;
+    }
+    let named: Vec<(String, Vec<String>)> = (named.into_iter())
+        .map(|(n, c)| Some((n, c?)))
+        .collect::<Option<_>>()?;
+    let (directory, _) = units(&policy_of(s)).ok()?;
+    let root = Path::new(&directory).join(BASE_COPIES);
+    let mut dirs = std::fs::DirBuilder::new();
+    dirs.recursive(true).mode(0o700);
+    if dirs.create(&root).is_err() || !real_dir(&root) {
+        return None;
+    }
+    let name = repo.replacen('/', "-", 1);
+    let _lock = base_lock(s, &root, &name).ok()??;
+    let copy = root.join(&name).to_string_lossy().into_owned();
+    object::base_copy(s, clone, &copy, repo, commit).ok()?;
+    let mut commands: Vec<(&Vec<String>, Vec<String>)> = vec![];
+    for (name, command) in &named {
+        match commands.iter_mut().find(|(c, _)| *c == command) {
+            Some((_, n)) => n.push(name.clone()),
+            None => commands.push((command, vec![name.clone()])),
+        }
+    }
+    for (i, (command, names)) in commands.into_iter().enumerate() {
+        let (command, package) = package_qualified(command, &copy);
+        let (out, err) = (
+            scratch.join(format!("base-{i}.out")),
+            scratch.join(format!("base-{i}.err")),
+        );
+        let end = split_check(s, &copy, (&out, &err), &command);
+        if end.platform || failed_alone(&end, &names, &package).len() != names.len() {
+            return None;
+        }
+    }
+    Some(named.into_iter().map(|(n, _)| n).collect())
 }
 /// A refusal (R25): exit 2 before the run applied anything, else 3.
 #[derive(Debug)]
@@ -3536,7 +3632,10 @@ impl Run {
                 }
             };
             if self.check_rerun {
-                return self.judge(s, head, CheckEnd::first(&res, bytes));
+                // A mode R56 or R57 lets go on spares no later mode: `./check lint` still runs after a
+                // waived `./check python`, and a failed step of it stops the unit.
+                self.judge(s, head, CheckEnd::first(&res, bytes))?;
+                continue;
             }
             let exit = match &res {
                 Ok(r) => r.exit.map(Value::from).unwrap_or(Value::Null),
@@ -3600,13 +3699,7 @@ impl Run {
         let name = format!("{}-{what}-{}.check", self.prefix, self.done.local_checks);
         let out = self.home.join(format!("{name}.out"));
         let err = self.home.join(format!("{name}.err"));
-        let (o, e) = (out.to_string_lossy(), err.to_string_lossy());
-        let mut argv = args(&["-c", SPLIT_CHECK, "sh", &o, &e, "ap", "check", dir, "--"]);
-        argv.extend(command.iter().cloned());
-        let res = s.call("sh", &argv, &Value::Null, LOCAL_CHECK_MS);
-        let stdout = std::fs::read(&out).unwrap_or_default();
-        let stderr = std::fs::read(&err).unwrap_or_default();
-        CheckEnd::of(res, stdout, stderr)
+        split_check(s, dir, (&out, &err), command)
     }
     /// Runs each command of `names` once, alone, in `dir` (R56, R57): for each run, its end and the
     /// names that failed in it (the run failed and its output holds a failed-test line of that
@@ -3637,12 +3730,7 @@ impl Run {
                     end.detail(at.clone(), json!({"scope": "platform"})),
                 );
             }
-            let seen = test_names(&end.output);
-            let fails = |n: &String| {
-                let as_run = n.replacen('(', &format!("({package}"), 1);
-                !end.passed && (seen.contains(n) || seen.contains(&as_run))
-            };
-            let failed: Vec<String> = names.iter().filter(|n| fails(n)).cloned().collect();
+            let failed = failed_alone(&end, &names, &package);
             ends.push((end, names, failed));
         }
         Ok(ends)
@@ -3744,22 +3832,11 @@ impl Run {
             return Err(io("the base copies").into());
         }
         let name = self.repo.replacen('/', "-", 1);
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true).write(true).create(true).mode(0o600);
-        options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
-        let lock = options
-            .open(dir.join(format!("{name}.lock")))
-            .map_err(|_| io("the lock of the base copy"))?;
-        let since = s.now();
-        while rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
-            .is_err()
-        {
-            if s.now().saturating_duration_since(since) >= BASE_WAIT {
-                let more = json!({"scope": "platform", "reason": "base_busy"});
-                return stop("check_failed", rerun.detail(at, more));
-            }
-            s.pause(BASE_POLL);
-        }
+        let lock = base_lock(s, &dir, &name).map_err(|_| io("the lock of the base copy"))?;
+        let Some(lock) = lock else {
+            let more = json!({"scope": "platform", "reason": "base_busy"});
+            return stop("check_failed", rerun.detail(at, more));
+        };
         let copy = dir.join(&name).to_string_lossy().into_owned();
         if let Err(f) = object::base_copy(s, &clone, &copy, &self.repo, &base) {
             let step = f

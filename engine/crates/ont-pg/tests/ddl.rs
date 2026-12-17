@@ -154,10 +154,10 @@ fn indexes_and_statistics_per_type() {
                 .any(|s| s.contains(&format!("idx_ont_desk_task_{not_indexed}")))
         );
     }
-    assert!(ddl.contains(&"CREATE STATISTICS IF NOT EXISTS \"ont_desk\".\"stat_ont_desk_person\" ON type, retracted FROM \"ont_desk\".heads".to_string()));
+    assert!(ddl.contains(&"CREATE STATISTICS IF NOT EXISTS \"ont_desk\".\"stat_ont_desk_person\" (mcv) ON type, retracted FROM \"ont_desk\".heads".to_string()));
     let stat = find(
         &ddl,
-        "CREATE STATISTICS IF NOT EXISTS \"ont_desk\".\"stat_ont_desk_task\" ON type, retracted, (CAST((fields #>> '{due,value}') AS bigint))",
+        "CREATE STATISTICS IF NOT EXISTS \"ont_desk\".\"stat_ont_desk_task\" (mcv) ON type, retracted, (CAST((fields #>> '{due,value}') AS bigint))",
     );
     assert!(stat.ends_with("FROM \"ont_desk\".heads"));
     let (indexes, stats) = derived_names(&desk()).unwrap();
@@ -345,4 +345,86 @@ fn install_ddl_without_reader_grants_nothing() {
             .code,
         "store_failure"
     );
+}
+
+/// The DDL of `schema` with every `CREATE STATISTICS` statement and the
+/// `DO` block masked, one statement a line, as SHA-256 hex.
+fn masked_sha256(schema: &Schema, pg: &str, reader: Option<&str>) -> String {
+    use sha2::{Digest, Sha256};
+    let ddl = install_ddl(schema, pg, reader).unwrap();
+    let masked: Vec<&str> = ddl
+        .iter()
+        .map(|s| {
+            if s.starts_with("CREATE STATISTICS ") {
+                "<stat>"
+            } else if s.starts_with("DO $ont$") {
+                "<do>"
+            } else {
+                s.as_str()
+            }
+        })
+        .collect();
+    let digest = Sha256::digest(masked.join("\n").as_bytes());
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+// spec: specs/ont/store-pg.md#R11
+#[test]
+fn statements_other_than_statistics_and_cleanup_are_unchanged() {
+    // Pinned on the DDL before the statistics became mcv only: every
+    // statement but the statistics objects and the DO block is the same.
+    let with_reader = masked_sha256(&desk(), "ont_desk", Some("ont_reader"));
+    let without = masked_sha256(&desk(), "ont_desk", None);
+    assert_eq!(
+        (with_reader.as_str(), without.as_str()),
+        (
+            "460a434bc0034eb8c48d1f876727558d783007b628a9ecfba1a8ccab3312bd87",
+            "4cb0f121151116b3eae17aaec8ad7e5e69f3fd092640dd363e7239d3c820b887"
+        )
+    );
+}
+
+// spec: specs/ont/store-pg.md#R11
+#[test]
+fn statistics_objects_are_mcv_only() {
+    for (schema, pg) in [
+        (desk(), "ont_desk"),
+        (repo_schema("corpus.schema.json"), "corpus"),
+        (repo_schema("work.schema.json"), "work"),
+    ] {
+        let ddl = install_ddl(&schema, pg, Some("ont_reader")).unwrap();
+        let stats: Vec<&String> = ddl
+            .iter()
+            .filter(|s| s.contains("STATISTICS") && !s.starts_with("DO "))
+            .collect();
+        let (_, names) = derived_names(&schema).unwrap();
+        assert_eq!(stats.len(), names.len());
+        for (s, name) in stats.iter().zip(&names) {
+            let head = format!(
+                "CREATE STATISTICS IF NOT EXISTS \"{pg}\".\"{name}\" (mcv) ON type, retracted"
+            );
+            assert!(s.starts_with(&head), "{s}");
+            assert!(s.ends_with(&format!(" FROM \"{pg}\".heads")), "{s}");
+            for other in ["ndistinct", "dependencies"] {
+                assert!(!s.contains(other), "{s}");
+            }
+        }
+    }
+}
+
+// spec: specs/ont/store-pg.md#R13
+#[test]
+fn cleanup_drops_statistics_of_other_kinds() {
+    let ddl = install_ddl(&desk(), "ont_desk", Some("ont_reader")).unwrap();
+    let at = |p: &str| ddl.iter().position(|s| s.starts_with(p)).unwrap();
+    let block = &ddl[at("DO $ont$")];
+    assert!(at("DO $ont$") < at("CREATE STATISTICS"));
+    assert!(block.contains(
+        "AND (x.stxname <> ALL (ARRAY['stat_ont_desk_person','stat_ont_desk_task']::text[]) \
+OR 'd' = ANY (x.stxkind) OR 'f' = ANY (x.stxkind)) LOOP \
+EXECUTE format('DROP STATISTICS %I.%I', 'ont_desk', r.stxname)"
+    ));
+    // The indexes are still dropped by name only.
+    assert!(!block.contains("indkey") && block.matches("stxkind").count() == 2);
+    assert_eq!(block.matches('(').count(), block.matches(')').count());
 }
