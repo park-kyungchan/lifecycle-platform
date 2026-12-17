@@ -9,6 +9,7 @@ on:
 permissions:
   contents: read
   checks: read
+  actions: read
 concurrency:
   group: ${{ github.event_name == 'pull_request' && format('rust-pr-{0}', github.ref) || format('rust-push-{0}', github.sha) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
