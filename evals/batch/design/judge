@@ -3,13 +3,14 @@
 judge of the other family.
 
   judge --clone <lifecycle-platform> [--rev origin/main] --answers <results file> --answer-model <id>
-        --model <judge id> --out <dir> [--samples <3..9>] [--max-tokens <1024..8000>]
+        --model <judge id> --out <dir> [--samples <3..9>] [--max-tokens <1024..16000>]
         [--thinking-level <minimal|low|medium|high>] [--judge-max-tokens <1024..8000>]
         [--judge-thinking-level <minimal|low|medium|high>]
 
 `--samples`, `--max-tokens` and `--thinking-level` are those the answers were built with (defaults as `build`'s: 3,
 8000 and low; the limit read for claude-* answers only, the level for gemini-* answers only): the answer requests
-are built again to know the brief of each key. `--judge-max-tokens` (default 8000) is a Claude judge's max_tokens; a
+are built again to know the brief of each key. The limit goes up to 16000 so that the answers of a retry
+(`build --cut-from`, at twice the limit of the run) can be judged: pass that retry file and its limit. `--judge-max-tokens` (default 8000) is a Claude judge's max_tokens; a
 Gemini judge gets {"maxOutputTokens": 8192, "thinkingConfig": {"thinkingLevel": <--judge-thinking-level, default
 low>}} instead. They are in the request and so in its key. Writes <dir>/requests.jsonl and prints one JSON line.
 Calls no model and opens no socket. Every refusal is {"status":"<code>"} with exit 2 and nothing written. Contract:
@@ -62,7 +63,8 @@ def run(argv):
     clone, answers, out = E.paths(a.clone, a.answers, a.out)
     if D.family(a.answer_model) == D.family(a.model):
         raise L.Refuse("same_family")
-    a.max_tokens, a.thinking_level = D.limits(a.answer_model, a.max_tokens, a.thinking_level, D.THINKING_LEVEL)
+    a.max_tokens, a.thinking_level = D.limits(a.answer_model, a.max_tokens, a.thinking_level, D.THINKING_LEVEL,
+                                                    high=D.MAX_RETRY)
     a.judge_max_tokens, a.judge_thinking_level = D.limits(a.model, a.judge_max_tokens, a.judge_thinking_level,
                                                           D.JUDGE_THINKING_LEVEL, D.JUDGE_MAX_TOKENS)
     repo = D.Repo(clone, a.rev)

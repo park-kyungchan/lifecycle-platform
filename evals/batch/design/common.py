@@ -45,6 +45,8 @@ JUDGE_THINKING_LEVEL = "low"
 SUBMIT_CAP = 8192
 CORRECT_POINTS = 7
 CACHE = {"type": "ephemeral", "ttl": "1h"}
+CUT = "cut"
+MAX_RETRY = 16000
 COUNT_WORDS = ("read", "refused", "errored", "unreadable", "stale", "duplicate", "skipped")
 JUDGE_SCHEMA = {
     "type": "object",
@@ -81,14 +83,15 @@ def family(model):
     return model.split("-", 1)[0]
 
 
-def limits(model, max_tokens, level, default_level=THINKING_LEVEL, default_max=MAX_TOKENS):
+def limits(model, max_tokens, level, default_level=THINKING_LEVEL, default_max=MAX_TOKENS, high=8000):
     """(max_tokens, level) of a request of `model` from the options' texts (None when not given). The level is one of
-    LEVELS and the limit 1024..8000 for either family (`usage` otherwise); the level is read for a gemini-* id only,
-    the limit for a claude-* id only: a gemini-* request's maxOutputTokens is SUBMIT_CAP."""
+    LEVELS and the limit 1024..`high` (8000; 16000 where a retry's keys at twice the limit are read) for either
+    family (`usage` otherwise); the level is read for a gemini-* id only, the limit for a claude-* id only: a
+    gemini-* request's maxOutputTokens is SUBMIT_CAP."""
     lv = default_level if level is None else level
     if lv not in LEVELS:
         raise L.Refuse("usage")
-    m = E.integer(str(default_max) if max_tokens is None else max_tokens, 1024, 8000)
+    m = E.integer(str(default_max) if max_tokens is None else max_tokens, 1024, high)
     if family(model) == "claude":
         return m, lv
     return SUBMIT_CAP, lv
@@ -267,8 +270,8 @@ def judge_key(repo, judge_family, case, answer_key, answer_text, system, max_tok
 
 # The result lines of both forms.
 def result_of(text):
-    """(key, how, text) of one line, or None when it is no result line. `how` is `read`, `errored`, `refused` or
-    `unreadable`. A Message Batches line (`custom_id`, `result`) or a Vertex prediction line (`key`, `response` or a
+    """(key, how, text) of one line, or None when it is no result line. `how` is `read`, `errored`, `refused`,
+    `unreadable` or `cut` (a Message Batches answer whose stop reason is max_tokens: unmeasured, not incorrect). A Message Batches line (`custom_id`, `result`) or a Vertex prediction line (`key`, `response` or a
     non-empty `status`)."""
     try:
         v = json.loads(text)
@@ -281,6 +284,9 @@ def result_of(text):
         if parsed is None:
             return None
         how, answer = E.free_answer(parsed[1])
+        if how == "unreadable" and parsed[1]["type"] == "succeeded" \
+                and parsed[1]["message"].get("stop_reason") == "max_tokens":
+            how = CUT
         return parsed[0], how, answer
     k = v.get("key")
     if not isinstance(k, str):
@@ -334,7 +340,7 @@ def results(path, keys):
             if parsed[1] == "read" and chosen[parsed[0]][0] != "read":
                 chosen[parsed[0]] = parsed[1:]
     for how, _ in chosen.values():
-        counts[how] += 1
+        counts["unreadable" if how == CUT else how] += 1
     return counts, chosen
 
 
@@ -403,10 +409,10 @@ class Corpus:
 # The record.
 def record(store, model, report, cost_micros):
     """One `record_eval_run` of the run; (outcome, parameters). `store_failed`, exit 3, on any refusal."""
-    briefs = len(report["briefs"])
+    measured = report["measured_briefs"]
     params = {"suite": SUITE, "target_model": model, "effort": "batch", "passed": report["correct_briefs"],
-              "failed": briefs - report["correct_briefs"], "stopped": report["stopped"],
-              "score_bps": (10000 * report["correct_briefs"]) // briefs if briefs else 0,
+              "failed": measured - report["correct_briefs"], "stopped": report["stopped"] + report["cut"],
+              "score_bps": (10000 * report["correct_briefs"]) // measured if measured else 0,
               "cost_usd_micros": cost_micros}
     engine = L.Engine(store, CLIENT, role=ROLE)
     body = {"action_type": "record_eval_run", "parameters": params, "agent": AGENT,

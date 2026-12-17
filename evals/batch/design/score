@@ -3,7 +3,8 @@
 model gets right, the agreement of its samples on the construct and the citations that do not resolve.
 
   score --clone <lifecycle-platform> [--rev origin/main] --answers <results file> --judged <results file>
-        --model <id> [--corpus <reference-docs root>] [--samples <3..9>] [--max-tokens <1024..8000>]
+        --model <id> [--corpus <reference-docs root>] [--samples <3..9>] [--max-tokens <1024..16000>]
+        [--retry-answers <results file> --retry-judged <results file>]
         [--judge-max-tokens <1024..8000>] [--thinking-level <minimal|low|medium|high>]
         [--judge-thinking-level <minimal|low|medium|high>]
         [--record [--store <path>] [--cost-usd <x>]]
@@ -13,7 +14,10 @@ requests again to know the brief and sample of each key (`--judge-max-tokens` th
 8000, read for a Claude judge only; `--thinking-level` the answers' and `--judge-thinking-level` the judge's, both
 default low, each read for a gemini-* model only), skips thought parts, reads the first line of an answer in the
 canonical ANSWER form, resolves every cited range in the corpus at the commit of ci/corpus-pin.txt, and prints one
-JSON line. With --record it applies one record_eval_run through ONT_BIN (default `ont`). Writes no file. Every
+JSON line. A sample whose answer stopped at max_tokens is unmeasured, not incorrect: with --retry-answers and
+--retry-judged (the results of `build --cut-from` and of `judge` on them, both or neither) it is read from its retry,
+keyed at twice --max-tokens; one cut in both stays unmeasured and is counted in "cut". The report holds
+"measured_briefs" (the briefs whose majority no unmeasured sample can change) and "bar_measured". With --record it applies one record_eval_run through ONT_BIN (default `ont`). Writes no file. Every
 refusal is {"status":"<code>"} with exit 2 and nothing applied; a refusal of the store is `store_failed`, exit 3.
 Contract: evals/batch/design/README.md.
 """
@@ -54,12 +58,16 @@ def parse(argv):
     p.add_argument("--judge-max-tokens")
     p.add_argument("--thinking-level")
     p.add_argument("--judge-thinking-level")
+    p.add_argument("--retry-answers")
+    p.add_argument("--retry-judged")
     p.add_argument("--record", action="store_true")
     p.add_argument("--store")
     p.add_argument("--cost-usd")
     a = p.parse_args(argv)
     if not a.clone or not a.answers or not a.judged or not a.corpus or not a.rev or a.rev.startswith("-") \
             or a.store == "":
+        raise L.Refuse("usage")
+    if (a.retry_answers is None) != (a.retry_judged is None) or a.retry_answers == "" or a.retry_judged == "":
         raise L.Refuse("usage")
     if not a.record and (a.store is not None or a.cost_usd is not None):
         raise L.Refuse("usage")
@@ -79,10 +87,14 @@ def agreement(constructs, samples):
 
 def run(argv):
     a = parse(argv)
-    clone, answers, judged, corpus_dir, store = E.paths(a.clone, a.answers, a.judged, a.corpus, a.store)
+    clone, answers, judged, corpus_dir, store, retry_answers, retry_judged = E.paths(
+        a.clone, a.answers, a.judged, a.corpus, a.store, a.retry_answers, a.retry_judged)
     fam = D.family(a.model)
     judge_family = "gemini" if fam == "claude" else "claude"
-    a.max_tokens, a.thinking_level = D.limits(a.model, a.max_tokens, a.thinking_level, D.THINKING_LEVEL)
+    a.max_tokens, a.thinking_level = D.limits(a.model, a.max_tokens, a.thinking_level, D.THINKING_LEVEL,
+                                              high=D.MAX_RETRY)
+    if retry_answers is not None and (fam != "claude" or 2 * a.max_tokens > D.MAX_RETRY):
+        raise L.Refuse("usage")
     a.judge_max_tokens, a.judge_thinking_level = D.limits(judge_family + "-x", a.judge_max_tokens,
                                                           a.judge_thinking_level, D.JUDGE_THINKING_LEVEL,
                                                           D.JUDGE_MAX_TOKENS)
@@ -97,15 +109,43 @@ def run(argv):
             judge_keys[key] = D.judge_key(repo, judge_family, case, key, text, system, a.judge_max_tokens,
                                           a.judge_thinking_level)
     judge_counts, verdicts = D.results(judged, set(judge_keys.values()))
+    # The retry: a sample cut in the answers is read from its answer at twice the limit.
+    retry_of, retry_got, retry_judge_keys, retry_counts = {}, {}, {}, None
+    if retry_answers is not None:
+        again = {(r[0]["id"], r[1]): r[2] for r in D.answer_requests(repo, a.model, a.samples, 2 * a.max_tokens,
+                                                                      a.thinking_level)}
+        retry_of = {key: again[(case["id"], s)] for case, s, key, _ in asked
+                    if got.get(key, (None, None))[0] == D.CUT}
+        retry_counts, retry_got = D.results(retry_answers, set(retry_of.values()))
+        for case, s, key, _ in asked:
+            rkey = retry_of.get(key)
+            how, text = retry_got.get(rkey, (None, None))
+            if how == "read":
+                retry_judge_keys[rkey] = D.judge_key(repo, judge_family, case, rkey, text, system,
+                                                     a.judge_max_tokens, a.judge_thinking_level)
+        retry_judge_counts, retry_verdicts = D.results(retry_judged, set(retry_judge_keys.values()))
     corpus = D.Corpus(corpus_dir, repo)
 
     briefs, unresolved, disagreements = {}, [], []
-    stopped = unjudged = 0
+    stopped = unjudged = cut = 0
     for case, s, key, _ in asked:
-        entry = briefs.setdefault(case["id"], {"id": case["id"], "samples": 0, "correct": 0, "constructs": {}})
+        entry = briefs.setdefault(case["id"], {"id": case["id"], "samples": 0, "correct": 0, "constructs": {},
+                                               "cut": 0})
         entry["samples"] += 1
         how, text = got.get(key, (None, None))
-        if how in (None, "errored"):
+        verdict_of = verdicts.get
+        jkey = judge_keys.get(key)
+        if how == D.CUT:
+            rkey = retry_of.get(key)
+            how, text = retry_got.get(rkey, (None, None))
+            if how != "read":
+                # Cut in both (or no retry): unmeasured, neither correct nor incorrect.
+                how = D.CUT
+                entry["cut"] += 1
+                cut += 1
+            else:
+                verdict_of, jkey = retry_verdicts.get, retry_judge_keys[rkey]
+        elif how in (None, "errored"):
             stopped += 1
         parsed = D.answer_line(text) if how == "read" else None
         construct = parsed["construct"] if parsed else "null"
@@ -115,7 +155,7 @@ def run(argv):
                 unresolved.append({"brief": case["id"], "sample": s, "cite": cite})
         if how != "read":
             continue
-        jhow, jtext = verdicts.get(judge_keys[key], (None, None))
+        jhow, jtext = verdict_of(jkey, (None, None))
         v = D.verdict(jtext) if jhow == "read" else None
         if v is None:
             unjudged += 1
@@ -125,16 +165,26 @@ def run(argv):
             if construct != case["construct"]:
                 disagreements.append({"brief": case["id"], "sample": s, "construct": None if construct == "null"
                                       else construct, "expected": case["construct"]})
-    rows = []
+    rows, measured = [], 0
     for cid in sorted(briefs):
         e = briefs[cid]
+        # A brief is measured when no unmeasured sample can change its majority.
+        unmeasured = e.pop("cut")
+        if 2 * e["correct"] > e["samples"] or 2 * (e["correct"] + unmeasured) <= e["samples"]:
+            measured += 1
         e["constructs"] = dict(sorted(e["constructs"].items()))
         e["agreement"] = agreement(e["constructs"], e["samples"])
         rows.append(e)
     report = {"status": "ok", "model": a.model, "commit": repo.commit, "briefs": rows,
               "correct_briefs": sum(1 for e in rows if 2 * e["correct"] > e["samples"]),
+              "cut": cut, "measured_briefs": measured,
+              "bar_measured": {"correct": sum(1 for e in rows if 2 * e["correct"] > e["samples"]),
+                               "measured": measured},
               "stopped": stopped, "unjudged": unjudged, "unresolved": unresolved,
               "judge_disagreements": disagreements, "counts": {"answers": answer_counts, "judged": judge_counts}}
+    if retry_answers is not None:
+        report["counts"]["retry_answers"] = retry_counts
+        report["counts"]["retry_judged"] = retry_judge_counts
     if a.record:
         outcome, params = D.record(store, a.model, dict(report, digest=L.sha256(L.canon(report))), a.cost_micros)
         report["recorded"] = {"outcome": outcome, "parameters": params}
