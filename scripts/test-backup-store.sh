@@ -334,14 +334,20 @@ cp "$state/last.json" "$t/before.json"; : > "$t/calls.log"
 flock "$state/lock" sleep 20 & holder=$!; sleep 0.5; run; pkill -P "$holder"; kill "$holder" 2> /dev/null; wait "$holder" 2> /dev/null
 { [ "$rc" -eq 0 ] && [ "$(cat "$t/out")" = "backup: busy" ] && cmp -s "$state/last.json" "$t/before.json" && [ ! -s "$t/calls.log" ]; } && ok "busy lock: exit 0, 'backup: busy', nothing run, record untouched" || bad "busy rc=$rc $(cat "$t/out")"
 
+# lock_free: the fake rclone that ends a killed run outlives it and holds the inherited lock descriptor for a moment; the next
+# run would answer `backup: busy` and remove nothing. Wait (bounded) until the lock can be taken, then release it.
+lock_free() { flock -w 20 "$state/lock" true; }
+
 # a kill between the copy and the listing: last.json is the previous record, whole; with no previous one, absent (never partial).
 echo kill1 > "$store"; run; cp "$state/last.json" "$t/before.json"; echo kill2 > "$store"
 krc=$( (KILL_PIDFILE=$t/pid AP_BACKUP_CONFIG=$t/c.json bash -c 'echo $$ > "$1"; exec bash "$2"' x "$t/pid" "$script" > /dev/null 2>&1; echo $?) 2> /dev/null)
+lock_free
 { [ "$krc" -eq 137 ] && cmp -s "$state/last.json" "$t/before.json" && python3 -I -c 'import json, sys; json.load(open(sys.argv[1]))' "$state/last.json" \
   && [ -z "$(ls -A "$state" | grep '^\.last')" ] && ls -A "$state" | grep -q '^\.enc\.'; } && ok "kill between copy and listing: last.json is the previous record, whole (the working files of the killed run are left)" || bad "kill rc=$krc"
 run; { [ "$rc" -eq 0 ] && [ "$(rec 'r["remote"]')" = copied ] && state_clean; } && ok "the run after a kill recovers (the lock is free, the digest is copied, the left working files are removed)" || bad "after kill rc=$rc $(ls -A "$state")"
 rm -rf "$state"; echo kill3 > "$store"
 : $( (KILL_PIDFILE=$t/pid AP_BACKUP_CONFIG=$t/c.json bash -c 'echo $$ > "$1"; exec bash "$2"' x "$t/pid" "$script" > /dev/null 2>&1; echo $?) 2> /dev/null)
+lock_free
 [ ! -e "$state/last.json" ] && [ -z "$(ls -A "$state" | grep '^\.last')" ] && ok "kill on the first run: no last.json and no partial file" || bad "kill first run"
 run; { [ "$rc" -eq 0 ] && state_clean; } && ok "the first run after that kill leaves lock and last.json only" || bad "after first kill rc=$rc $(ls -A "$state")"
 
