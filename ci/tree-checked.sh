@@ -50,7 +50,7 @@ done <<< "$changed"
 # Returns 0 passed, 1 not passed, 2 read failed.
 sha_passed_rust() {
   local sha="$1"
-  local body suite runs rc=0
+  local body suite runs lint rc=0
   if ! body=$(timeout 30 gh api "repos/${repo}/commits/${sha}/check-runs?check_name=rust&filter=latest" 2>/dev/null); then
     return 2
   fi
@@ -109,32 +109,80 @@ print(sid)
   if ! runs=$(timeout 30 gh api "repos/${repo}/actions/runs?check_suite_id=${suite}" 2>/dev/null); then
     return 2
   fi
+  rc=0
   python3 -I -B -c '
 import json, sys
 
-sha = sys.argv[1]
+sha, suite = sys.argv[1], int(sys.argv[2])
 try:
     data = json.load(sys.stdin)
 except Exception:
     sys.exit(2)
 if not isinstance(data, dict):
     sys.exit(2)
+total = data.get("total_count")
 runs = data.get("workflow_runs")
-if not isinstance(runs, list):
+if isinstance(total, bool) or not isinstance(total, int) or not isinstance(runs, list):
     sys.exit(2)
-if len(runs) != 1 or not isinstance(runs[0], dict):
+if total != 1 or len(runs) != 1 or not isinstance(runs[0], dict):
     sys.exit(1)
 run = runs[0]
+sid = run.get("check_suite_id")
 branch = run.get("head_branch")
 if (
-    run.get("event") == "push"
+    not isinstance(sid, bool)
+    and sid == suite
+    and run.get("event") == "push"
     and isinstance(branch, str)
     and (branch == "main" or branch.startswith("train/"))
     and run.get("head_sha") == sha
 ):
     sys.exit(0)
 sys.exit(1)
-' "$sha" <<< "$runs"
+' "$sha" "$suite" <<< "$runs" || rc=$?
+  [ "$rc" -eq 0 ] || return "$rc"
+  # The push run must have tested the tree itself: a run that skipped by this script has no
+  # successful `lint` (lint runs whenever scope did not skip the tree), so a skip is never
+  # evidence for another skip (specs/ap/ci.md#R1).
+  if ! lint=$(timeout 30 gh api "repos/${repo}/check-suites/${suite}/check-runs?check_name=lint&filter=latest" 2>/dev/null); then
+    return 2
+  fi
+  python3 -I -B -c '
+import json, sys
+
+suite = int(sys.argv[1])
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(2)
+if not isinstance(data, dict):
+    sys.exit(2)
+runs = data.get("check_runs")
+if not isinstance(runs, list):
+    sys.exit(2)
+matching = []
+for idx, run in enumerate(runs):
+    if not isinstance(run, dict) or run.get("name") != "lint":
+        continue
+    app = run.get("app")
+    if not isinstance(app, dict) or app.get("id") != 15368 or isinstance(app.get("id"), bool):
+        continue
+    cs = run.get("check_suite")
+    sid = cs.get("id") if isinstance(cs, dict) else None
+    if isinstance(sid, bool) or sid != suite:
+        continue
+    try:
+        rid = int(run.get("id") or 0)
+    except (TypeError, ValueError):
+        rid = 0
+    matching.append(((str(run.get("completed_at") or ""), str(run.get("started_at") or ""), rid, idx), run))
+if not matching:
+    sys.exit(1)
+_, latest = max(matching, key=lambda item: item[0])
+if latest.get("status") == "completed" and latest.get("conclusion") == "success":
+    sys.exit(0)
+sys.exit(1)
+' "$suite" <<< "$lint"
 }
 
 rc=0
