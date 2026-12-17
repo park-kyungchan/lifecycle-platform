@@ -163,9 +163,9 @@ class CiShardListsTest(unittest.TestCase):
         self.assertIn("shared-key: test-${{ matrix.shard }}", test_job)
         self.assertIn("run: ./check test --shard ${{ matrix.shard }}", test_job)
         rust_job = "\n".join(jobs["rust"])
-        self.assertIn("    needs: [python, lint, test, engine]", rust_job)
+        self.assertIn("    needs: [scope, engine-tree, python, lint, test, engine]", rust_job)
         self.assertIn("TEST_RESULT: ${{ needs.test.result }}", rust_job)
-        self.assertIn('[ "$TEST_RESULT" = success ]', rust_job)
+        self.assertIn('expect test "$TEST_RESULT" "$rust_result"', rust_job)
 
     # spec: specs/ap/ci.md#R2
     def test_validate_shards_rejects_missing_duplicate_and_mismatched_entries(self):
@@ -729,19 +729,10 @@ def eval_gha_draft_eq_false(draft_val):
     return coerce_num(draft_val) == coerce_num(False)
 
 
-def eval_gha_job_if(expr, draft_val, always_ok=True):
-    """Evaluate the two allowed job-level `if:` expressions from rust.yml."""
-    if expr == "github.event.pull_request.draft == false":
-        return eval_gha_draft_eq_false(draft_val)
-    if expr == "always() && github.event.pull_request.draft == false":
-        return always_ok and eval_gha_draft_eq_false(draft_val)
-    raise AssertionError(f"unexpected job if expression: {expr!r}")
-
-
 def extract_test_scope_script(workflow_text):
-    """Extract the `run:` shell script from the `test` job's `id: scope` step."""
+    """Extract the `run:` shell script from the `scope` job's `id: scope` step."""
     jobs = workflow_jobs(workflow_text)
-    test_lines = jobs["test"]
+    test_lines = jobs["scope"]
     in_scope = False
     in_run = False
     script_lines = []
@@ -759,7 +750,7 @@ def extract_test_scope_script(workflow_text):
                 break
             script_lines.append(line[10:] if line.startswith("          ") else "")
     if not script_lines:
-        raise AssertionError("missing `run: |` in `test` job's `id: scope` step")
+        raise AssertionError("missing `run: |` in `scope` job's `id: scope` step")
     return "\n".join(script_lines) + "\n"
 
 
@@ -902,15 +893,15 @@ class WorkflowDraftAndScopeTest(unittest.TestCase):
         self.jobs = workflow_jobs(self.text)
 
     # spec: specs/ap/ci.md#R3
-    def test_python_and_lint_run_for_every_change_and_lint_keeps_docs_branch(self):
+    def test_content_scope_runs_python_and_shell_checks_once(self):
         python_job = "\n".join(self.jobs["python"])
-        self.assertNotIn("job-inputs.json", python_job)
+        self.assertIn("needs.scope.outputs.run_rust == 'true'", python_job)
         self.assertIn("run: ./check python", python_job)
 
         lint_job = "\n".join(self.jobs["lint"])
-        self.assertNotIn("job-inputs.json", lint_job)
-        self.assertIn("run: ./check content", lint_job)
-        self.assertIn("run: ./check lint", lint_job)
+        self.assertIn("if: needs.scope.outputs.run_rust == 'false'\n        run: ./check content", lint_job)
+        self.assertIn("if: needs.scope.outputs.run_rust == 'true'\n        run: ./check lint", lint_job)
+        self.assertEqual(self.text.count("ci/job-inputs.json"), 1)
 
     # spec: specs/ap/ci.md#R3
     def test_test_scope_step_skips_only_no_test_paths_with_valid_base(self):
@@ -975,6 +966,7 @@ class WorkflowDraftAndScopeTest(unittest.TestCase):
                     out, gh = run_scope(base, sha)
                     self.assertEqual(out.strip(), "skipped test: every changed path is in the no-test set")
                     self.assertIn("run_rust=false", gh)
+                    self.assertIn("engine_changed=false", gh)
 
             # Paths outside no_test or explicitly excluded must run test.
             for label, rel in [
@@ -990,6 +982,7 @@ class WorkflowDraftAndScopeTest(unittest.TestCase):
                     out, gh = run_scope(c_root_readme, c_next)
                     self.assertEqual(out, "")
                     self.assertIn("run_rust=true", gh)
+                    self.assertIn("engine_changed=false", gh)
                     c_root_readme = c_next
 
             # Moving a file from outside no_test into no_test deletes an outside path and must run test.
@@ -1013,6 +1006,12 @@ class WorkflowDraftAndScopeTest(unittest.TestCase):
                     out, gh = run_scope(*args)
                     self.assertEqual(out, "")
                     self.assertIn("run_rust=true", gh)
+                    self.assertIn("engine_changed=true", gh)
+
+            c_engine = commit("engine/src/lib.rs", "engine change")
+            _, gh = run_scope(c_after_mv, c_engine)
+            self.assertIn("run_rust=true", gh)
+            self.assertIn("engine_changed=true", gh)
 
             # Train branch takes HEAD^1 as base.
             c_train_skip = commit("content/new.md", "train skip\n")
@@ -1031,28 +1030,17 @@ class WorkflowDraftAndScopeTest(unittest.TestCase):
             self.text,
             r"(?ms)^on:\n  pull_request:\n    types: \[opened, synchronize, reopened, ready_for_review\]\n",
         )
-        job_ifs = {}
-        for name in ("python", "lint", "test", "engine", "rust"):
-            ifs = [ln.strip() for ln in self.jobs[name] if ln.startswith("    if:")]
-            self.assertEqual(len(ifs), 1, f"{name}: {ifs}")
-            expr = ifs[0][len("if: ") :]
-            if name == "rust":
-                self.assertEqual(expr, "always() && github.event.pull_request.draft == false")
-            else:
-                self.assertEqual(expr, "github.event.pull_request.draft == false")
-            job_ifs[name] = expr
-
-        # Draft PR (draft=true): no job runs, including rust.
-        for name, expr in job_ifs.items():
-            self.assertFalse(eval_gha_job_if(expr, True), f"{name} should not run on draft PR")
-
-        # Ready PR (draft=false, including ready_for_review): all jobs run.
-        for name, expr in job_ifs.items():
-            self.assertTrue(eval_gha_job_if(expr, False), f"{name} should run on non-draft PR")
-
-        # Push and schedule (draft=null -> coerces to 0 == false -> true): all jobs run.
-        for name, expr in job_ifs.items():
-            self.assertTrue(eval_gha_job_if(expr, None), f"{name} should run when draft is null")
+        self.assertIn("    if: github.event.pull_request.draft == false", self.jobs["scope"])
+        self.assertIn("    if: always() && github.event.pull_request.draft == false", self.jobs["rust"])
+        for name, lines in self.jobs.items():
+            if name in ("scope", "rust"):
+                continue
+            with self.subTest(job=name):
+                self.assertTrue(any("needs:" in line and "scope" in line for line in lines))
+                self.assertTrue(any("if:" in line and "needs.scope.outputs.skip == 'false'" in line for line in lines))
+        self.assertFalse(eval_gha_draft_eq_false(True))
+        self.assertTrue(eval_gha_draft_eq_false(False))
+        self.assertTrue(eval_gha_draft_eq_false(None))
 
 
 if __name__ == "__main__":
