@@ -1490,6 +1490,9 @@ struct StartedMerge {
     candidate: String,
     started_at_secs: u64,
     permitted: bool,
+    /// R18: `rerun_passed|rerun_failed|rerun_check_time:<first failed run id>:<failed jobs>`
+    /// once the worker has asked GitHub to rerun the failed jobs of the candidate's run.
+    flake: Option<String>,
 }
 
 impl StartedMerge {
@@ -1529,6 +1532,8 @@ fn finish_non_landed(
         check_conclusion,
         check_seconds,
     } = info;
+    // R18: a close after a rerun keeps the first failed run and its jobs in its detail.
+    let detail = detail.or(sm.flake.as_deref());
     let landing_seconds = wall_secs(s).saturating_sub(sm.started_at_secs) as i64;
     apply_close_merge(
         s,
@@ -1562,7 +1567,7 @@ fn finish_non_landed(
         "pull_request": sm.pull_request,
         "mode": sm.mode.as_str(),
         "outcome": outcome.as_str(),
-        "detail": detail,
+        "detail": detail.map(clamp_detail),
     }))
 }
 
@@ -1590,7 +1595,7 @@ fn finish_landed(
             check_conclusion: Some("success"),
             check_seconds,
             landing_seconds,
-            detail: None,
+            detail: sm.flake.as_deref(),
         },
     )?;
     if new_tip != landed_commit {
@@ -1629,7 +1634,7 @@ fn finish_landed(
     if sm.mode == MergeMode::MachineMerge {
         delete_train_branch_best_effort(s, wt, &sm.key);
     }
-    Ok(json!({
+    let mut out = json!({
         "merge": sm.key,
         "trunk": sm.trunk_key,
         "pull_request": sm.pull_request,
@@ -1638,7 +1643,11 @@ fn finish_landed(
         "merged_commit": landed_commit,
         "unit_merged": unit_merged,
         "deliver": deliver,
-    }))
+    });
+    if let Some(flake) = &sm.flake {
+        out["detail"] = json!(clamp_detail(flake));
+    }
+    Ok(out)
 }
 
 /// R10 read-back after a landing attempt (or on restart after permit).
@@ -1699,10 +1708,11 @@ fn drive_from_r7(
     let deadline = check_start + remaining_check;
 
     // R7: Required check
-    let check_outcome = match sm.mode {
-        MergeMode::UpToDate => {
-            github::wait_pr_checks(s, &sm.repository, sm.pull_request, &sm.head, deadline)?
-        }
+    let (check_outcome, rerun) = match sm.mode {
+        MergeMode::UpToDate => (
+            github::wait_pr_checks(s, &sm.repository, sm.pull_request, &sm.head, deadline)?,
+            None,
+        ),
         MergeMode::MachineMerge => {
             let train_ref = format!("refs/heads/train/{}", sm.key);
             let remote = remote_url_for(&sm.repository);
@@ -1721,6 +1731,14 @@ fn drive_from_r7(
             github::wait_commit_checks(s, &sm.repository, &sm.candidate, deadline)?
         }
     };
+    if let Some(first) = rerun {
+        let label = match &check_outcome {
+            CheckOutcome::Passed => "rerun_passed",
+            CheckOutcome::Failed { .. } => "rerun_failed",
+            _ => "rerun_check_time",
+        };
+        sm.flake = Some(format!("{label}:{first}"));
+    }
     let check_seconds = s.now().saturating_duration_since(check_start).as_secs() as i64;
 
     match check_outcome {
@@ -1747,7 +1765,7 @@ fn drive_from_r7(
                 &sm,
                 NonLanded {
                     outcome: MergeOutcome::CheckFailed,
-                    detail: Some("check_time"),
+                    detail: sm.flake.as_deref().or(Some("check_time")),
                     check_conclusion: Some("timed_out"),
                     check_seconds: Some(check_seconds),
                 },
@@ -2098,6 +2116,7 @@ fn recover_started_merge(
         candidate: candidate.clone(),
         started_at_secs,
         permitted,
+        flake: None,
     };
 
     let wt = ensure_trunk_clone(s, clones, &repository)?.to_owned();
@@ -2486,6 +2505,7 @@ fn process_queued_merge(
                     candidate: built.candidate,
                     started_at_secs: wall_secs(s),
                     permitted: false,
+                    flake: None,
                 };
                 let res = drive_from_r7(
                     s,
