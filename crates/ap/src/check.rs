@@ -7290,7 +7290,11 @@ mod tests {
         assert_eq!(names.of(2), None);
         assert_eq!(names.of(0), Some(vec![]));
 
-        let long = format!("test {} ... FAILED\nFAIL: {}\n", "x".repeat(5000), "y".repeat(5000));
+        let long = format!(
+            "test {} ... FAILED\nFAIL: {}\n",
+            "x".repeat(5000),
+            "y".repeat(5000)
+        );
         let names = Collector::default();
         for chunk in long.as_bytes().chunks(7) {
             names.feed(ERR, chunk);
@@ -7300,7 +7304,10 @@ mod tests {
         assert_eq!(names.of(1), Some(vec!["x".repeat(300), "y".repeat(300)]));
         // A long line that is no failed-test line names nothing.
         let names = Collector::default();
-        names.feed(OUT, format!("test {} ... ok\n", "x".repeat(5000)).as_bytes());
+        names.feed(
+            OUT,
+            format!("test {} ... ok\n", "x".repeat(5000)).as_bytes(),
+        );
         names.end(OUT);
         names.end(ERR);
         assert_eq!(names.of(1), Some(vec![]));
