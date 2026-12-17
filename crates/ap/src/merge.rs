@@ -419,6 +419,14 @@ pub(crate) fn request(
     if pr.head_ref.is_empty() || pr.head_ref.len() > 200 {
         return Err(fail("process_failed", "gh", json!("invalid_head_branch")));
     }
+    let unresolved = github::count_unresolved_threads(s, &repository, pull_request)?;
+    if unresolved > 0 {
+        return Err(fail(
+            "unresolved_review_threads",
+            "pull_request",
+            json!({"unresolved": unresolved}),
+        ));
+    }
 
     // Check PR base against the declared trunk branch (or fall through to store's unknown_trunk).
     let trunk_key = match find_trunk_for_repo(s, store, &repository)? {

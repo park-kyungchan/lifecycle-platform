@@ -226,6 +226,12 @@ struct FakePr {
     patch_syncs_to: Option<String>,
     /// GraphQL required checks for `up_to_date` mode.
     pr_checks: VecDeque<Value>,
+    /// `isResolved` of each review thread of the pull request (default: no threads).
+    review_threads: Vec<bool>,
+    /// The review-threads read fails.
+    review_threads_fail: bool,
+    /// Threads past the first page of 100 (counted in `totalCount`, not in `nodes`).
+    review_threads_unread: usize,
 }
 
 struct FakeStore {
@@ -921,6 +927,9 @@ impl<'a> Bed<'a> {
                 head_ref: branch.to_owned(),
                 head_oid: head.to_owned(),
                 is_cross_repository: false,
+                review_threads: vec![],
+                review_threads_fail: false,
+                review_threads_unread: 0,
                 base_shas: VecDeque::from([base_sha.to_owned()]),
                 patch_syncs_to: Some(self.repo.tip("main")),
                 pr_checks: VecDeque::from([json!([{
@@ -1116,6 +1125,39 @@ impl System for Bed<'_> {
             }
             if argv.first().map(String::as_str) == Some("api") {
                 if argv.get(1).map(String::as_str) == Some("graphql") {
+                    if argv.last().is_some_and(|q| q.contains("reviewThreads")) {
+                        let num: u64 = argv
+                            .iter()
+                            .find_map(|a| a.strip_prefix("n="))
+                            .unwrap()
+                            .parse()
+                            .unwrap();
+                        let pr = &self.prs[&num];
+                        if pr.review_threads_fail {
+                            return Ok(Reply {
+                                success: false,
+                                exit: Some(1),
+                                stdout: vec![],
+                                bytes: b"HTTP 502".to_vec(),
+                            });
+                        }
+                        let nodes: Vec<Value> = pr
+                            .review_threads
+                            .iter()
+                            .map(|r| json!({"isResolved": r}))
+                            .collect();
+                        let bytes = serde_json::to_vec(&json!({"data": {"repository": {
+                            "pullRequest": {"reviewThreads": {
+                                "pageInfo": {"hasNextPage": pr.review_threads_unread > 0},
+                                "nodes": nodes}}}}}))
+                        .unwrap();
+                        return Ok(Reply {
+                            success: true,
+                            exit: Some(0),
+                            stdout: bytes.clone(),
+                            bytes,
+                        });
+                    }
                     if let Some(mut hook) = self.on_check_poll.take() {
                         hook(&mut self.store);
                     }
@@ -1463,6 +1505,48 @@ fn r2_request_queues_and_reports_worker_not_started_and_refusals() {
         bed.req(&req_body(10, &head)).unwrap_err().code,
         "unknown_trunk"
     );
+}
+
+// spec: specs/ap/merge.md#R2
+#[test]
+fn r2_unresolved_review_thread_is_refused_before_the_store() {
+    let repo = BareRepo::new("r2-threads");
+    let base = repo.tip("main");
+    let head = repo.commit_on("feat/r2t", "a.txt", "new a\n", "pr change");
+    let mut bed = Bed::new(&repo);
+    bed.add_pr(10, "feat/r2t", &head, &base);
+    bed.add_accept_review("rev-10", 10, &head);
+
+    // One thread of two is open: refused, nothing applied.
+    bed.prs.get_mut(&10).unwrap().review_threads = vec![true, false];
+    let err = bed.req(&req_body(10, &head)).unwrap_err();
+    assert_eq!(err.code, "unresolved_review_threads");
+    assert_eq!(err.field, "pull_request");
+    assert!(bed.store.applied_actions.is_empty());
+    assert!(bed.systemctl_calls.is_empty());
+
+    // A failed read is a failed hosting read, nothing applied.
+    bed.prs.get_mut(&10).unwrap().review_threads_fail = true;
+    let err = bed.req(&req_body(10, &head)).unwrap_err();
+    assert_eq!(err.code, "process_failed");
+    assert!(bed.store.applied_actions.is_empty());
+
+    // 100 resolved threads read and one past the first page: not known resolved, refused.
+    let pr = bed.prs.get_mut(&10).unwrap();
+    pr.review_threads_fail = false;
+    pr.review_threads = vec![true; 100];
+    pr.review_threads_unread = 1;
+    let err = bed.req(&req_body(10, &head)).unwrap_err();
+    assert_eq!(err.code, "unresolved_review_threads");
+    assert!(bed.store.applied_actions.is_empty());
+
+    // All threads resolved: admitted.
+    let pr = bed.prs.get_mut(&10).unwrap();
+    pr.review_threads_unread = 0;
+    pr.review_threads = vec![true, true];
+    let out = bed.req(&req_body(10, &head)).unwrap();
+    assert_eq!(out.value["status"], "queued");
+    assert_eq!(bed.store.applied_actions.len(), 1);
 }
 
 // spec: specs/ap/merge.md#R3
