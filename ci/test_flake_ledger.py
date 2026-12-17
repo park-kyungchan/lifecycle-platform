@@ -204,6 +204,50 @@ class Ledger(unittest.TestCase):
         self.assertTrue(done.stderr.startswith("gh_failed@flake-ledger:"), done.stderr)
 
     # spec: specs/ap/ci.md#R10
+    def test_a_unittest_failure_with_a_subtest_suffix_counts_under_the_tests_name(self):
+        self.write_log([])
+        self.set_runs([{"databaseId": 11, "headSha": "c1", "createdAt": "2026-12-15T10:00:00Z", "event": "push"}], [])
+        (self.gh / "log-11.txt").write_text(
+            "py\tunit\t2026-12-15T10:05:00Z FAIL: test_x (mod.Class.test_x) (case=1)\n"
+            "py\tunit\t2026-12-15T10:05:01Z FAIL: test_x (mod.Class.test_x) (case=2)\n"
+            "py\tunit\t2026-12-15T10:05:02Z ERROR: test_y (mod.Class.test_y) (i=3, j='a b')\n", encoding="utf-8")
+        by = self.rows_of(self.run_ledger(str(self.log), "--ci", "--now", NOW))
+        self.assertEqual(sorted(k[0] for k in by), ["test_x (mod.Class.test_x)", "test_y (mod.Class.test_y)"])
+        self.assertEqual(by[("test_x (mod.Class.test_x)", R)]["ci_failures"], 1)
+
+    # spec: specs/ap/ci.md#R10
+    def test_a_timeout_or_any_error_reading_one_run_counts_it_unreadable_and_goes_on(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("flake_ledger", SCRIPT)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        runs = [{"databaseId": i, "headSha": f"c{i}", "createdAt": "2026-12-15T10:00:00Z", "event": "push"} for i in (11, 12, 13, 14)]
+        done = lambda out: subprocess.CompletedProcess([], 0, out, "")
+
+        def fake_run(argv, **kwargs):
+            if argv[1:3] == ["run", "list"]:
+                return done(json.dumps(runs if "failure" in argv else []))
+            run_id = argv[3]
+            if run_id == "11":
+                raise subprocess.TimeoutExpired(argv, 300)
+            if run_id == "12":
+                raise OSError("no gh")
+            if run_id == "13":
+                raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad")
+            return done("test t_ok ... FAILED\n")
+
+        ledger = mod.Ledger()
+        start, end = mod.parse_time("2026-12-10T00:00:00Z"), mod.parse_time(NOW)
+        original = mod.subprocess.run
+        mod.subprocess.run = fake_run
+        try:
+            counts = mod.read_ci(R, start, end, ledger)
+        finally:
+            mod.subprocess.run = original
+        self.assertEqual(counts, {"runs_failed": 4, "runs_retried": 0, "unreadable": 3})
+        self.assertEqual([t["test"] for t in ledger.tests()], ["t_ok"])
+
+    # spec: specs/ap/ci.md#R10
     def test_it_writes_nothing_prints_only_the_object_and_names_a_missing_log(self):
         self.write_log([line("h1", 1, "2026-12-15T10:00:00Z", ["t_a"]), line("h1", 0, "2026-12-15T10:20:00Z")])
         before = {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()}

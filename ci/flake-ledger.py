@@ -24,7 +24,7 @@ DEFAULT_LOG = "/var/lib/agent-platform/checks.jsonl"
 DEFAULT_REPO = "park-kyungchan/lifecycle-platform"
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 CARGO_RE = re.compile(r"(?:^|\s)test (\S+) \.\.\. FAILED\s*$")
-UNITTEST_RE = re.compile(r"(?:^|\s)(?:FAIL|ERROR): (test\w*\s+\(\S+\))\s*$")
+UNITTEST_RE = re.compile(r"(?:^|\s)(?:FAIL|ERROR): (test\w*\s+\(\S+\))(?:\s.*)?$")
 LIMIT = "500"
 
 
@@ -131,10 +131,22 @@ def gh_log(repo, run_id, attempt=None):
     args = ["run", "view", str(run_id), "--repo", repo, "--log-failed"]
     if attempt is not None:
         args[3:3] = ["--attempt", str(attempt)]
-    done = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=300)
+    try:
+        done = subprocess.run(["gh", *args], capture_output=True, text=True, errors="replace", timeout=300)
+    except (subprocess.SubprocessError, OSError, ValueError):
+        return None
     if done.returncode != 0:
         return None
     return done.stdout
+
+
+def log_names(repo, run_id, attempt=None):
+    """The failed-test names of one run's failed log, or None when that log cannot be read for any reason."""
+    try:
+        text = gh_log(repo, run_id, attempt)
+        return None if text is None else failed_names(text)
+    except Exception:
+        return None
 
 
 def usable(run, start, end):
@@ -156,11 +168,11 @@ def read_ci(repo, start, end, ledger):
         if not ok:
             continue
         counts["runs_failed"] += 1
-        text = gh_log(repo, run["databaseId"])
-        if text is None:
+        names = log_names(repo, run["databaseId"])
+        if names is None:
             counts["unreadable"] += 1
             continue
-        for test in failed_names(text):
+        for test in names:
             ledger.add(test, repo, "ci", run["headSha"], run["headSha"] in success_heads)
     for run in success:
         _, ok = usable(run, start, end)
@@ -169,11 +181,11 @@ def read_ci(repo, start, end, ledger):
             continue
         for attempt in range(1, attempts):
             counts["runs_retried"] += 1
-            text = gh_log(repo, run["databaseId"], attempt)
-            if text is None:
+            names = log_names(repo, run["databaseId"], attempt)
+            if names is None:
                 counts["unreadable"] += 1
                 continue
-            for test in failed_names(text):
+            for test in names:
                 ledger.add(test, repo, "ci", run["headSha"], True)
     return counts
 

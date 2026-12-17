@@ -20,20 +20,42 @@ from pathlib import Path
 MEMBERS = ("test", "target", "entered", "until", "finding")
 MAX_ENTRIES = 5
 MAX_DAYS = 14
-DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
-TEST_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(::[A-Za-z_][A-Za-z0-9_]*)*$")
-TARGET_RE = re.compile(r"^[a-z0-9_]+$")
-FINDING_RE = re.compile(r"^[^\s\x00-\x1f\x7f]+$")
+DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+TEST_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(::[A-Za-z_][A-Za-z0-9_]*)*")
+TARGET_RE = re.compile(r"[a-z0-9_]+")
+FINDING_RE = re.compile(r"[^\s\x00-\x1f\x7f]+")
 DEFAULT_FILE = "ci/quarantine.json"
 
 
 def parse_date(value):
-    if not isinstance(value, str) or not DATE_RE.match(value):
+    if not isinstance(value, str) or not DATE_RE.fullmatch(value):
         return None
     try:
         return datetime.date.fromisoformat(value)
     except ValueError:
         return None
+
+
+def defined_elsewhere(test, target, tests_dir, sources):
+    """The Rust files under crates/ other than the target's own that define a function of the test's last name.
+
+    libtest's `--skip <name> --exact` of the main cargo run applies to every test binary of the run, while the retry
+    names one binary: a name that two binaries share would be excused in both and retried in one."""
+    last = test.rsplit("::", 1)[-1]
+    pattern = re.compile(r"\bfn\s+" + re.escape(last) + r"\s*[(<]")
+    own = tests_dir / f"{target}.rs"
+    return [path for path, text in sources if path != own and pattern.search(text)]
+
+
+def read_sources(tests_dir):
+    """Every (path, text) of the Rust files under the crates/ directory that holds the tests' crate."""
+    out = []
+    for path in sorted(tests_dir.parent.parent.rglob("*.rs")):
+        try:
+            out.append((path, path.read_text(encoding="utf-8", errors="replace")))
+        except OSError:
+            continue
+    return out
 
 
 def errors(entries, tests_dir):
@@ -44,6 +66,7 @@ def errors(entries, tests_dir):
     if len(entries) > MAX_ENTRIES:
         found.append(f"{len(entries)} quarantined tests, at most {MAX_ENTRIES} (trip M9: fix tests, do not quarantine more)")
     seen = set()
+    sources = None
     for i, entry in enumerate(entries):
         label = f"entry {i}"
         if not isinstance(entry, dict):
@@ -58,17 +81,23 @@ def errors(entries, tests_dir):
         if missing:
             continue
         test, target, finding = entry["test"], entry["target"], entry["finding"]
-        if not isinstance(test, str) or not TEST_RE.match(test):
+        if not isinstance(test, str) or not TEST_RE.fullmatch(test):
             found.append(f"{label} test is not a Rust test name")
         elif test in seen:
             found.append(f"{label} test {test} is named twice")
         else:
             seen.add(test)
-        if not isinstance(target, str) or not TARGET_RE.match(target):
+        if not isinstance(target, str) or not TARGET_RE.fullmatch(target):
             found.append(f"{label} target is not a test binary name")
         elif not (tests_dir / f"{target}.rs").is_file():
             found.append(f"{label} target {target} names no file crates/ap/tests/{target}.rs")
-        if not isinstance(finding, str) or not FINDING_RE.match(finding):
+        elif isinstance(test, str) and TEST_RE.fullmatch(test):
+            if sources is None:
+                sources = read_sources(tests_dir)
+            for other in defined_elsewhere(test, target, tests_dir, sources)[:3]:
+                found.append(f"{label} test {test} is also defined in {other.relative_to(tests_dir.parent.parent.parent)}: "
+                             "a skip of its name would excuse that test too; rename one of them")
+        if not isinstance(finding, str) or not FINDING_RE.fullmatch(finding):
             found.append(f"{label} finding is not a store key")
         entered, until = parse_date(entry["entered"]), parse_date(entry["until"])
         if entered is None:

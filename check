@@ -80,6 +80,9 @@ say_skips() {
 
 after_build="test_lesson_replay.py test_intake_suite.py test_question_set.py"
 python_steps() {
+  # The quarantine file first (specs/ap/check.md R37): a malformed one ends the check with exit 2 and its one line,
+  # not with a failed test of the steps below.
+  python3 -I -B ci/quarantine.py check
   python3 -I -B ci/check-content.py
   python3 -I -B -m unittest discover -s github -p 'test_*.py'
   # host/, the host's configuration files: the steps of the operations repository's own check (its JSON parses, its

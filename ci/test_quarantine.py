@@ -129,6 +129,31 @@ class FileRules(unittest.TestCase):
         self.assertEqual(self.errs([entry(entered="2026-12-01", until="2026-12-15")]), [])
 
     # spec: specs/ap/check.md#R37
+    def test_a_name_date_target_or_finding_with_a_newline_or_control_character_is_refused(self):
+        for member, value in [("test", "a_test\n"), ("test", "a\ttest"), ("test", "a_test\x00"), ("test", "a test"),
+                              ("target", "unit_run\n"), ("finding", "finding-1\n"), ("finding", "find\x1fing"),
+                              ("finding", "find ing"), ("entered", "2026-12-01\n"), ("until", "2026-12-10\n")]:
+            with self.subTest(member=member, value=value):
+                self.assertNotEqual(self.errs([{**entry(), member: value}]), [])
+
+    # spec: specs/ap/check.md#R37
+    def test_a_test_name_that_another_binary_or_source_file_also_defines_is_refused(self):
+        (self.tests_dir / "unit_run.rs").write_text("#[test]\nfn shared_name() {}\n#[test]\nfn only_here() {}\n", encoding="utf-8")
+        (self.tests_dir / "check.rs").write_text("#[test]\nfn shared_name() {}\n", encoding="utf-8")
+        src = self.root / "crates" / "ap" / "src"
+        src.mkdir()
+        (src / "lib.rs").write_text("mod m { #[test] fn only_here() {} }\n", encoding="utf-8")
+        found = self.errs([entry("shared_name", "unit_run")])
+        self.assertTrue(any("shared_name" in e and "crates/ap/tests/check.rs" in e for e in found), found)
+        found = self.errs([entry("only_here", "unit_run")])
+        self.assertTrue(any("only_here" in e and "crates/ap/src/lib.rs" in e for e in found), found)
+        found = self.errs([entry("m::shared_name", "unit_run")])
+        self.assertTrue(any("check.rs" in e for e in found), found)
+        (self.tests_dir / "check.rs").write_text("", encoding="utf-8")
+        (src / "lib.rs").write_text("", encoding="utf-8")
+        self.assertEqual(self.errs([entry("shared_name", "unit_run"), entry("only_here", "unit_run")]), [])
+
+    # spec: specs/ap/check.md#R37
     def test_no_test_twice_even_in_two_targets(self):
         found = self.errs([entry("same", "unit_run"), entry("same", "check")])
         self.assertTrue(any("twice" in e for e in found), found)
@@ -377,6 +402,29 @@ class CheckSteps(unittest.TestCase):
         self.assertEqual(calls[1], ["test", "--locked", "-p", "ap", "--doc"])
         self.assertEqual(self.quarantine_lines(done), [])
         self.assertTrue(all("--skip" not in c for c in calls))
+
+    # spec: specs/ap/check.md#R37
+    def test_a_name_that_two_binaries_share_fails_the_check_with_exit_2_before_any_cargo_run(self):
+        for name in ("unit_run", "check"):
+            (self.repo / "crates/ap/tests" / f"{name}.rs").write_text("#[test]\nfn shared_name() {}\n", encoding="utf-8")
+        self.write([entry("shared_name", "unit_run", *self.FUTURE, "finding-9")])
+        for args in (("test", "--shard", "unit-run"), ("test",)):
+            with self.subTest(args=args):
+                done, calls = self.run_check(*args)
+                self.assertEqual((done.returncode, calls), (2, []))
+                self.assertTrue(done.stderr.startswith("quarantine_invalid@check: ci/quarantine.json: "), done.stderr)
+                self.assertIn("crates/ap/tests/check.rs", done.stderr)
+
+    # spec: specs/ap/check.md#R37
+    def test_every_mode_that_reads_a_malformed_file_ends_with_exit_2_and_its_one_line(self):
+        self.write("{oops")
+        for args in (("python",), ("content",), ("all",), ("test",), ("test", "--shard", "unit-run"), ("test", "--shard", "tail")):
+            with self.subTest(args=args):
+                done, calls = self.run_check(*args)
+                self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+                self.assertEqual(calls, [])
+                self.assertEqual(len(done.stderr.splitlines()), 1, done.stderr)
+                self.assertTrue(done.stderr.startswith("quarantine_invalid@check: ci/quarantine.json: "), done.stderr)
 
     # spec: specs/ap/check.md#R37
     def test_a_malformed_file_fails_the_check_with_exit_2_before_any_cargo_run(self):
