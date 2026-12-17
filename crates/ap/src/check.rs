@@ -2937,7 +2937,9 @@ impl NamesRead {
 fn same_file(a: &impl std::os::fd::AsFd, b: &impl std::os::fd::AsFd) -> bool {
     use std::os::unix::fs::MetadataExt;
     let id = |f: &dyn Fn() -> std::io::Result<std::os::fd::OwnedFd>| {
-        f().ok().and_then(|fd| File::from(fd).metadata().ok()).map(|m| (m.dev(), m.ino()))
+        f().ok()
+            .and_then(|fd| File::from(fd).metadata().ok())
+            .map(|m| (m.dev(), m.ino()))
     };
     let (x, y) = (
         id(&|| a.as_fd().try_clone_to_owned()),

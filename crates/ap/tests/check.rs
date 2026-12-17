@@ -1785,10 +1785,17 @@ fn r15_both_streams_of_the_caller_in_one_file_keep_the_order_the_command_wrote_t
             .unwrap();
         assert_eq!(status.code(), Some(1), "{round}");
         let got = fs::read_to_string(&file).unwrap();
-        let got = got.lines().filter(|l| !l.starts_with("check: ")).collect::<Vec<_>>();
+        let got = got
+            .lines()
+            .filter(|l| !l.starts_with("check: "))
+            .collect::<Vec<_>>();
         assert_eq!(got.join("\n") + "\n", want, "{round}");
         let names = w.records().pop().unwrap()["failed_tests"].clone();
-        assert_eq!(names.as_array().map(Vec::len), Some(100), "{round}: {names}");
+        assert_eq!(
+            names.as_array().map(Vec::len),
+            Some(100),
+            "{round}: {names}"
+        );
         assert_eq!(names[0], "t0", "{round}");
     }
 }
