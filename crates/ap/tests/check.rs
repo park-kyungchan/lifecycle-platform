@@ -1678,6 +1678,110 @@ fn r12_a_tree_unused_for_seven_days_is_removed_under_its_lock() {
     assert!(w.tree().join("check").exists());
 }
 
+/// A command that reports failed tests on both streams, a line of each form, one name twice, with a
+/// pause between the lines so that the order of the streams is the order of the lines. Its standard
+/// output ends in a line with no line feed.
+const FAILS: &str = "echo 'test a::one ... FAILED'; sleep 0.3; echo 'FAIL: test_x (m.C.test_x)' >&2; \
+     sleep 0.3; echo 'test a::one ... FAILED'; sleep 0.3; echo 'ERROR: m.Broken' >&2; \
+     sleep 0.3; printf 'FAIL script one\\r\\nnot a test: FAILED\\ntest b::two ... ok\\ntest c::last ... FAILED'; exit 1";
+
+// spec: specs/ap/check.md#R15
+#[test]
+fn r15_a_failed_call_names_its_failed_tests_here_and_on_the_pc() {
+    let w = World::new();
+    let d = w.dir();
+    let want = serde_json::json!([
+        "a::one",
+        "test_x (m.C.test_x)",
+        "m.Broken",
+        "script one",
+        "c::last"
+    ]);
+    for place in ["pc", "here"] {
+        if place == "here" {
+            w.no_policy();
+        }
+        let out = w.ap(&[&d, "--", "sh", "-c", FAILS]);
+        // What the caller sees is the command's: its bytes on each stream, its exit status.
+        assert_eq!(out.status.code(), Some(1), "{place}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "test a::one ... FAILED\ntest a::one ... FAILED\nFAIL script one\r\n\
+             not a test: FAILED\ntest b::two ... ok\ntest c::last ... FAILED",
+            "{place}"
+        );
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(
+            err.ends_with("FAIL: test_x (m.C.test_x)\nERROR: m.Broken\n"),
+            "{place}: {err}"
+        );
+        let r = w.records().pop().unwrap();
+        assert_eq!(
+            (&r["host"], &r["exit"]),
+            (&Value::from(place), &Value::from(1))
+        );
+        assert_eq!(r["failed_tests"], want, "{place}");
+    }
+}
+
+// spec: specs/ap/check.md#R15
+#[test]
+fn r15_a_passing_call_and_a_call_that_did_not_start_name_no_failed_test() {
+    let w = World::new();
+    let d = w.dir();
+    let lie = "echo 'test a::one ... FAILED'; echo 'FAIL: x (m.C.x)' >&2";
+    for place in ["pc", "here"] {
+        if place == "here" {
+            w.no_policy();
+        }
+        // Exit 0: no name, whatever its output holds.
+        let out = w.ap(&[&d, "--", "sh", "-c", lie]);
+        assert_eq!(out.status.code(), Some(0), "{place}");
+        assert_eq!(w.records().pop().unwrap()["failed_tests"], serde_json::json!([]));
+        // A failure whose output names no failed test.
+        let out = w.ap(&[&d, "--", "sh", "-c", "echo boom; exit 4"]);
+        assert_eq!(out.status.code(), Some(4), "{place}");
+        assert_eq!(w.records().pop().unwrap()["failed_tests"], serde_json::json!([]));
+    }
+    // A command that did not start: unknown, not none.
+    let out = w.ap(&[&d, "--", "./no-such-program"]);
+    assert_eq!(out.status.code(), Some(127), "{out:?}");
+    let r = w.records().pop().unwrap();
+    assert_eq!((&r["host"], &r["failed_tests"]), (&Value::from("local"), &Value::Null));
+}
+
+// spec: specs/ap/check.md#R15
+#[test]
+fn r15_the_names_are_at_most_100_each_at_most_300_bytes_cut_at_a_character() {
+    let w = World::new();
+    let d = w.dir();
+    // 120 distinct names after a name of 400 bytes of 3-byte characters (a cut at 300 falls on a
+    // boundary) and one of 301 bytes whose 300th and 301st bytes are one 2-byte character.
+    let script = "printf 'test %s ... FAILED\\n' \"$(printf 'é%.0s' $(seq 200))\" \
+                  \"$(printf 'a%.0s' $(seq 299))é\" \"$(printf '€%.0s' $(seq 134))\"; \
+                  for i in $(seq 120); do echo \"test n$i ... FAILED\"; done; exit 1";
+    for place in ["pc", "here"] {
+        if place == "here" {
+            w.no_policy();
+        }
+        let out = w.ap(&[&d, "--", "bash", "-c", script]);
+        assert_eq!(out.status.code(), Some(1), "{place}");
+        let r = w.records().pop().unwrap();
+        let names: Vec<&str> = r["failed_tests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n.as_str().unwrap())
+            .collect();
+        assert_eq!(names.len(), 100, "{place}");
+        assert_eq!(names[0], "é".repeat(150), "{place}");
+        assert_eq!(names[1], "a".repeat(299), "{place}");
+        assert_eq!(names[2], "€".repeat(100), "{place}");
+        assert_eq!(names[3], "n1", "{place}");
+        assert_eq!(names[99], "n97", "{place}");
+    }
+}
+
 // spec: specs/ap/check.md#R13
 #[test]
 fn r13_output_streams_back_each_to_its_own() {
@@ -1733,6 +1837,7 @@ fn r15_each_call_appends_one_record_line() {
         "dir",
         "end",
         "exit",
+        "failed_tests",
         "head",
         "host",
         "lock_wait_seconds",
@@ -1769,6 +1874,9 @@ fn r15_each_call_appends_one_record_line() {
         ),
         (Some("pc"), &Value::Null, Some(7))
     );
+    // Neither output named a failed test.
+    assert_eq!(r[0]["failed_tests"], serde_json::json!([]));
+    assert_eq!(r[1]["failed_tests"], serde_json::json!([]));
     // The PC's own wait is not measured; here no lock file exists.
     assert_eq!(r[0]["lock_wait_seconds"], Value::Null);
     assert_eq!(r[1]["lock_wait_seconds"], Value::Null);
