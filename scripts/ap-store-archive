@@ -22,16 +22,32 @@ Safety:
     writer, docs/adr/ADR-001-storage-scaling-osv2-cloudsql.md section 5).
   - Every file is re-read from disk (gzip decompression, line count and keys equal to the rows selected, SHA-256
     equal to the .sha256 manifest) before any delete; a failed verification deletes nothing (exit 4).
+  - Order of a run with --prune --confirm: export and the local read-back, manifest, the optional GCS upload, the
+    off-host copy and its verification, then the prune. A row is deleted only after the archive files that hold it
+    are on the remote and one remote listing (`rclone lsf --format hsp --hash MD5 --files-only`) shows each file
+    this run encrypted with the size and MD5 computed locally; a failed encryption, copy, listing or verification
+    (`encrypt_failed`, `remote_copy_failed`, `remote_list_failed`, `remote_verify_failed`: a missing name, another
+    size or MD5, an empty hash) exits 3, deletes nothing, keeps the local files and reports mode `export_only`.
+  - --prune --confirm needs a remote: without --backup-config, or with settings whose remote is empty, it is
+    refused before the store is opened (exit 2, `off_host_required`). Runs without --prune need no remote.
+  - The marker `<out>/prune-pending.json` (written atomically after the verification and before the first delete)
+    holds the archive's stem, the keys to delete per table and each verified remote name with its size and MD5; it
+    is removed after the prune and its foreign_key_check end without error. A run with --prune --confirm that finds
+    it (under the out directory's lock) lists the remote again; a name, size or MD5 that differs exits 3
+    `remote_verify_failed` and deletes nothing; else it deletes the rows still present with the same kept rules,
+    removes the marker, reports `resumed` {stem, pruned_counts} and then runs as usual. A marker that cannot be
+    read exits 4 `marker_invalid`, nothing deleted.
   - Deletes go in transactions of at most 500 rows (BEGIN IMMEDIATE, busy timeout 5 s, foreign keys on); a batch
     still busy after its attempts stops the run (`store_busy`, exit 5) with the earlier batches committed.
   - VACUUM only with --vacuum; `PRAGMA foreign_key_check` is read after the prune (non-empty: exit 5).
-  - With --backup-config, every archive file the remote lacks is encrypted with gpg to the settings' `recipient`
-    and copied to `<remote>/store-archive/<name>.gpg` (as scripts/backup-store.sh copies a backup); the output of
-    gpg and rclone is discarded, so no credential reaches an output.
+  - With --backup-config, every archive file of this run and every earlier one the remote lacks is encrypted with
+    gpg to the settings' `recipient` and copied to `<remote>/store-archive/<name>.gpg` (as scripts/backup-store.sh
+    copies a backup); the output of gpg and rclone is discarded, so no credential reaches an output or the marker.
 
 Exit: 0 ok (also `busy`: another run holds the out directory's lock); 1 store not found, or --read found nothing
-(nothing on stdout); 2 refused arguments or settings; 3 the off-host copy failed (the local files stay);
-4 verification failed (nothing deleted); 5 the prune stopped (store_busy, a constraint, foreign_key_check).
+(nothing on stdout); 2 refused arguments or settings (also `off_host_required`); 3 the off-host copy, its listing or
+its verification failed (the local files stay, nothing deleted); 4 verification failed or the marker is invalid
+(nothing deleted); 5 the prune stopped (store_busy, a constraint, foreign_key_check, the marker not written).
 One compact JSON line on stdout (a --read prints the archived row instead).
 """
 import argparse
@@ -56,6 +72,8 @@ BUSY_TIMEOUT_MS = 5000
 BATCH_ATTEMPTS = 3
 BATCH_PAUSE_S = 0.02
 REMOTE_SUBDIR = "store-archive"
+MARKER_NAME = "prune-pending.json"
+STEM = re.compile(r"[a-z][a-z0-9_]*-archive-[0-9]{8}T[0-9]{6}Z(?:-[0-9]+)?")
 
 HISTORY_COLS = [
     "sequence",
@@ -479,33 +497,68 @@ def quiet(cmd: list[str]) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def remote_names(dest: str) -> set[str] | None:
+def remote_dest(remote: str) -> str:
+    base = remote if remote.endswith((":", "/")) else remote + "/"
+    return f"{base}{REMOTE_SUBDIR}/"
+
+
+def remote_listing(dest: str) -> dict[str, list[tuple[int, str]]] | None:
+    """One listing of the destination: name -> [(size, md5)] (an empty md5 stays empty); None when it fails."""
     proc = subprocess.run(
-        ["rclone", "lsf", dest], stdin=subprocess.DEVNULL, capture_output=True, text=True
+        ["rclone", "lsf", "--format", "hsp", "--hash", "MD5", "--files-only", dest],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
     )
     if proc.returncode != 0:
         return None
-    return {line.strip() for line in proc.stdout.splitlines() if line.strip()}
+    found: dict[str, list[tuple[int, str]]] = {}
+    for line in proc.stdout.splitlines():
+        if not line.strip():
+            continue
+        parts = line.rstrip("\r").split(";", 2)
+        if len(parts) != 3 or not parts[1].strip().isdigit():
+            return None
+        found.setdefault(parts[2], []).append((int(parts[1]), parts[0].strip().lower()))
+    return found
 
 
-def copy_off_host(settings: dict, out_dir: Path) -> dict:
-    """Encrypt and copy every archive file the remote lacks; answer {remote, code, copied}."""
+def size_and_md5(path: Path) -> tuple[int, str]:
+    h = hashlib.md5(usedforsecurity=False)
+    size = 0
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+            size += len(chunk)
+    return size, h.hexdigest()
+
+
+def differing(listing: dict[str, list[tuple[int, str]]], wanted: dict[str, tuple[int, str]]) -> list[str]:
+    """The names whose remote entry is missing, empty of hash, or not exactly the wanted size and MD5."""
+    return sorted(
+        n for n, (size, md5) in wanted.items() if not md5 or listing.get(n) != [(size, md5)]
+    )
+
+
+def copy_off_host(settings: dict, out_dir: Path, stem: str) -> tuple[dict, dict[str, tuple[int, str]]]:
+    """Encrypt and copy this run's archive files and every earlier one the remote lacks, then verify them by one
+    listing of size and MD5. Answer ({remote, code, copied}, {remote name: (size, md5)} of the verified files)."""
     remote = settings["remote"]
     if not remote:
-        return {"remote": "none", "code": None, "copied": 0}
+        return {"remote": "none", "code": None, "copied": 0}, {}
+    failed = lambda code: ({"remote": "failed", "code": code, "copied": 0}, {})  # noqa: E731
     recipient = settings["recipient"]
     if not recipient:
-        return {"remote": "failed", "code": "recipient_missing", "copied": 0}
+        return failed("recipient_missing")
     rpath = Path(recipient)
     if not rpath.is_file() or rpath.stat().st_size == 0 or shutil.which("gpg") is None:
-        return {"remote": "failed", "code": "encrypt_failed", "copied": 0}
-    base = remote if remote.endswith((":", "/")) else remote + "/"
-    dest = f"{base}{REMOTE_SUBDIR}/"
-    present = remote_names(dest) or set()  # a missing folder lists as a failure: copy everything
+        return failed("encrypt_failed")
+    dest = remote_dest(remote)
+    present = set(remote_listing(dest) or {})  # a missing folder lists as a failure: copy everything
     local = sorted(p.name for p in out_dir.iterdir() if p.is_file() and ARCHIVE_NAME.fullmatch(p.name))
-    todo = [n for n in local if f"{n}.gpg" not in present]
-    if not todo:
-        return {"remote": "unchanged", "code": None, "copied": 0}
+    # This run's own files are always copied and verified; earlier ones only when the remote lacks them.
+    todo = [n for n in local if n.startswith(stem + ".") or f"{n}.gpg" not in present]
+    wanted: dict[str, tuple[int, str]] = {}
     work = Path(tempfile.mkdtemp(prefix=".enc.", dir=out_dir))
     try:
         home = work / "home"
@@ -519,20 +572,113 @@ def copy_off_host(settings: dict, out_dir: Path) -> dict:
             )
             # The encrypted file must exist, be nonempty and not begin as the plain file does.
             if proc.returncode != 0 or not enc.is_file() or enc.stat().st_size == 0:
-                return {"remote": "failed", "code": "encrypt_failed", "copied": 0}
+                return failed("encrypt_failed")
             with src.open("rb") as a, enc.open("rb") as b:
                 head = a.read(16)
                 if head and b.read(len(head)) == head:
-                    return {"remote": "failed", "code": "encrypt_failed", "copied": 0}
+                    return failed("encrypt_failed")
+            wanted[f"{name}.gpg"] = size_and_md5(enc)  # before the encrypted file goes
             if quiet(["rclone", "copyto", str(enc), f"{dest}{name}.gpg"]).returncode != 0:
-                return {"remote": "failed", "code": "remote_copy_failed", "copied": 0}
+                return failed("remote_copy_failed")
             enc.unlink()
-        listing = remote_names(dest)
-        if listing is None or any(f"{n}.gpg" not in listing for n in todo):
-            return {"remote": "failed", "code": "remote_list_failed", "copied": 0}
-        return {"remote": "copied", "code": None, "copied": len(todo)}
+        listing = remote_listing(dest)
+        if listing is None:
+            return failed("remote_list_failed")
+        if differing(listing, wanted):
+            return failed("remote_verify_failed")
+        return {"remote": "copied", "code": None, "copied": len(todo)}, wanted
     finally:
         shutil.rmtree(work, ignore_errors=True)
+
+
+def write_marker(out_dir: Path, stem: str, exported: dict, verified: dict[str, tuple[int, str]]) -> None:
+    """<out>/prune-pending.json, atomically: temporary file, fsync, rename, fsync of the directory."""
+    marker = {
+        "version": 1,
+        "stem": stem,
+        "keys": {t: [list(k) for k in exported["keys"][t]] for t in TABLES},
+        "max_fn_seq": exported["max_fn_seq"],
+        "with_text_digest": {str(k): v for k, v in exported["with_text_digest"].items()},
+        "remote": [
+            {"name": n, "size": size, "md5": md5}
+            for n, (size, md5) in sorted(verified.items())
+            if n.startswith(stem + ".")
+        ],
+    }
+    tmp = out_dir / f".{MARKER_NAME}.{os.getpid()}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(marker, sort_keys=True, separators=(",", ":")) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.rename(tmp, out_dir / MARKER_NAME)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    sync_dir(out_dir)
+
+
+def sync_dir(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def remove_marker(out_dir: Path) -> None:
+    (out_dir / MARKER_NAME).unlink(missing_ok=True)
+    sync_dir(out_dir)
+
+
+def read_marker(path: Path) -> dict:
+    """The marker as the pruner and the verification use it; ValueError when it is not a marker this tool wrote."""
+    try:
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("not a file")
+        d = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(d, dict) or d.get("version") != 1:
+            raise ValueError("version")
+        stem = d["stem"]
+        if not isinstance(stem, str) or not STEM.fullmatch(stem):
+            raise ValueError("stem")
+        keys: dict[str, list[tuple]] = {}
+        for t in TABLES:
+            rows = d["keys"][t]
+            if not isinstance(rows, list):
+                raise ValueError("keys")
+            keys[t] = []
+            for row in rows:
+                ok = isinstance(row, list) and len(row) == len(KEY_COLS[t])
+                if not ok or not all(type(v) is int for v in row):
+                    raise ValueError("keys")
+                keys[t].append(tuple(row))
+        if type(d["max_fn_seq"]) is not int or not isinstance(d["with_text_digest"], dict):
+            raise ValueError("fn_calls")
+        with_text = {}
+        for k, v in d["with_text_digest"].items():
+            if not isinstance(v, str):
+                raise ValueError("fn_calls")
+            with_text[int(k)] = v
+        remote: dict[str, tuple[int, str]] = {}
+        for e in d["remote"]:
+            name, size, md5 = e["name"], e["size"], e["md5"]
+            good = isinstance(name, str) and name.endswith(".gpg") and ARCHIVE_NAME.fullmatch(name[:-4])
+            if not good or not name.startswith(stem + ".") or type(size) is not int or size < 0:
+                raise ValueError("remote")
+            if not isinstance(md5, str) or not re.fullmatch(r"[0-9a-f]{32}", md5):
+                raise ValueError("remote")
+            remote[name] = (size, md5)
+        if not remote:
+            raise ValueError("remote")
+        return {
+            "stem": stem,
+            "remote": remote,
+            "exported": {"keys": keys, "with_text_digest": with_text, "max_fn_seq": d["max_fn_seq"]},
+        }
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise ValueError(type(exc).__name__) from None
 
 
 def read_archived(spec: str, out_dir: Path) -> int:
@@ -638,6 +784,8 @@ def main(argv: list[str]) -> int:
             settings = load_backup_settings(Path(args.backup_config))
         except Exception:
             return refuse("settings_invalid", "the backup settings file is not valid")
+    if args.prune and args.confirm and (settings is None or not settings["remote"]):
+        return refuse("off_host_required", "--prune --confirm needs --backup-config with a remote; nothing was opened")
 
     store_path = Path(args.store)
     if store_path.is_symlink() or not store_path.is_file():
@@ -659,11 +807,66 @@ def main(argv: list[str]) -> int:
             return 0
         for stale in out_dir.glob(".enc.*"):  # working files a killed run left; this run holds the lock
             shutil.rmtree(stale, ignore_errors=True)
+        for stale in out_dir.glob(f".{MARKER_NAME}.*.tmp"):
+            stale.unlink(missing_ok=True)
         return archive_run(args, store_path, out_dir, settings, started, now_epoch, log_cutoff, fn_cutoff, ts_label)
+
+
+def finish(summary: dict, started: float, code: int) -> int:
+    summary["started_at_epoch"] = int(started)
+    summary["ended_at_epoch"] = int(time.time())
+    emit(summary)
+    return code
+
+
+def resume_pending(args, store_path: Path, out_dir: Path, settings: dict, started: float) -> tuple[dict | None, int | None]:
+    """Finish a prune a run left cut (<out>/prune-pending.json). Answer (resumed, None) when there is no marker or it
+    is done, else (None, exit code) after the summary of the stop was printed."""
+    path = out_dir / MARKER_NAME
+    if not (args.prune and args.confirm) or not os.path.lexists(path):
+        return None, None
+    zero = {t: 0 for t in TABLES}
+    stop = {"status": "failed", "mode": "export_only", "code": None, "domain": store_path.stem,
+            "store": str(store_path), "pruned_counts": dict(zero), "resumed": None}
+    try:
+        marker = read_marker(path)
+    except ValueError as exc:
+        stop.update(status="error", code="marker_invalid", detail=str(exc))
+        return None, finish(stop, started, 4)
+    stem = marker["stem"]
+    listing = remote_listing(remote_dest(settings["remote"]))
+    if listing is None:
+        stop.update(code="remote_list_failed")
+        return None, finish(stop, started, 3)
+    if differing(listing, marker["remote"]):
+        stop.update(code="remote_verify_failed")
+        return None, finish(stop, started, 3)
+    pruned = dict(zero)
+    kept = {"fn_calls_text_of_kept_rows": 0, "fn_calls_written_after_snapshot": 0}
+    con = open_writer(store_path)
+    try:
+        pruner = Pruner(con)
+        try:
+            prune_archived(pruner, marker["exported"], pruned, kept)
+        except PruneStopped as exc:
+            stop.update(code=exc.code, detail=exc.detail, resumed={"stem": stem, "pruned_counts": pruned})
+            return None, finish(stop, started, 5)
+        fk = con.execute("PRAGMA foreign_key_check").fetchall()
+        if fk:
+            stop.update(code="foreign_key_check_failed", foreign_key_check=[list(r) for r in fk[:5]],
+                        resumed={"stem": stem, "pruned_counts": pruned})
+            return None, finish(stop, started, 5)
+    finally:
+        con.close()
+    remove_marker(out_dir)
+    return {"stem": stem, "pruned_counts": pruned}, None
 
 
 def archive_run(args, store_path, out_dir, settings, started, now_epoch, log_cutoff, fn_cutoff, ts_label) -> int:
     domain = store_path.stem
+    resumed, stopped = resume_pending(args, store_path, out_dir, settings, started)
+    if stopped is not None:
+        return stopped
     prefix = free_prefix(out_dir, f"{domain}-archive-{ts_label}")
     exported = export_candidates(store_path, out_dir, prefix, log_cutoff, fn_cutoff)
     files: dict[str, Path] = exported["files"]
@@ -698,6 +901,7 @@ def archive_run(args, store_path, out_dir, settings, started, now_epoch, log_cut
         "vacuumed": False,
         "uploaded_gcs": None,
         "off_host": None,
+        "resumed": resumed,
         "files": {**{t: str(files[t]) for t in TABLES}, "sha256": str(sha_file), "manifest": str(manifest_file)},
     }
 
@@ -735,8 +939,21 @@ def archive_run(args, store_path, out_dir, settings, started, now_epoch, log_cut
             args.upload_gcs, [*(files[t] for t in TABLES), sha_file, manifest_file]
         )
 
+    # The off-host copy and its verification come before any delete.
+    verified: dict[str, tuple[int, str]] = {}
+    if settings is not None:
+        summary["off_host"], verified = copy_off_host(settings, out_dir, prefix)
+        if summary["off_host"]["code"]:
+            summary.update(status="failed", code=summary["off_host"]["code"])
+            return finish(summary, started, 3)
+
     exit_code = 0
     if args.prune and args.confirm:
+        try:
+            write_marker(out_dir, prefix, exported, verified)
+        except OSError as exc:
+            summary.update(status="failed", code="marker_write_failed", detail=type(exc).__name__)
+            return finish(summary, started, 5)
         summary["mode"] = "pruned"
         con = open_writer(store_path)
         try:
@@ -754,6 +971,8 @@ def archive_run(args, store_path, out_dir, settings, started, now_epoch, log_cut
             if fk and exit_code == 0:
                 summary.update(status="failed", code="foreign_key_check_failed")
                 exit_code = 5
+            if exit_code == 0:
+                remove_marker(out_dir)  # the prune and its foreign_key_check ended without error
             if args.vacuum and exit_code == 0:
                 con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
                 con.execute("VACUUM")
@@ -766,16 +985,7 @@ def archive_run(args, store_path, out_dir, settings, started, now_epoch, log_cut
         finally:
             con.close()
 
-    if settings is not None:
-        summary["off_host"] = copy_off_host(settings, out_dir)
-        if summary["off_host"]["code"] and exit_code == 0:
-            summary.update(status="failed", code=summary["off_host"]["code"])
-            exit_code = 3
-
-    summary["started_at_epoch"] = int(started)
-    summary["ended_at_epoch"] = int(time.time())
-    emit(summary)
-    return exit_code
+    return finish(summary, started, exit_code)
 
 
 if __name__ == "__main__":
