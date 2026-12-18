@@ -3371,6 +3371,71 @@ migration carries nothing; a review recorded with `author_family` `dependabot` a
 schema does not hold (`bot`, as `author_family` or as `family`) is refused `invalid_parameter`. The last line of
 standard output of the rehearsal is `v49 ont-sql rehearsal: ok`.
 
+## Version 50: the design lead, and the handover and cap of a wave
+Version 49 remains pinned at
+`3cba65dcaccff3b01837d8ef682643e55de0272c:ontology/work.schema.json`,
+sha256 `470712d2adfc07886e955e33a53dbe7ebeefbad797ec77e10509272759d54b22`.
+Version 50 adds a role, the handover a wave is opened with, and the cap on active waves. Why: a session that designs
+for the Lead asks and answers questions and records the decisions its design makes, but neither plans, readies nor
+approves; a wave is opened with what the session that takes it needs to know; and the number of waves that run at once,
+and the paths they write, are held by the store rather than by each session's care. Every value type, object type,
+link type, action type, view, source, function, grant and criterion not named below reads as on version 49 in
+canonical JSON; `version` is `50`.
+
+1. **Value types** `wave_mode` (`compiled`, `standing`), `wave_line` (`platform`, `domain`) and `wave_key` (pattern
+   `^[A-Za-z0-9._:/-]{1,80}$`, a key a rendered table carries without escape).
+2. **`wave`** gains eight optional properties: `wave_key`, `mode`, `line`, `close_bar`, `stop_condition`, `baseline`,
+   `write_paths` (`write_pattern[]`) and `first_units` (unit keys). They are optional on the object: no stored wave is
+   backfilled, and a wave opened before version 50 reads without them.
+3. **`open_wave`** requires the eight as parameters and sets them. Each text (`close_bar`, `stop_condition`,
+   `baseline`) is at most 500 bytes (`invalid_parameter`); `baseline` is a baseline or `none: <reason>`. New criteria,
+   appended: `wave_key_differs` (`wave_key` equals the wave's native key, `sql_wave_key`), `mode_disagrees_plan`
+   (`mode` is `compiled` exactly when `plan_digest` is not empty), `write_paths_too_many` (at most 10),
+   `write_path_too_long` (each at most 120 bytes), `first_units_too_many` (at most 8), `first_unit_too_long` (each
+   at most 80 bytes), `handover_too_large` (the eight members as a handover renders them, escaped as `ont render`
+   escapes a cell and arrays joined by `, `, at most 3,600 bytes, `sql_handover_bytes`), `wave_over_cap`
+   (`sql_wave_cap_room` of its mode and line is above 0) and `wave_paths_overlap` (no write path overlaps one of an
+   active wave, `sql_wave_paths_overlap`). A unit named in `first_units` need not exist yet; both arrays may be empty.
+4. **The cap.** `sql_wave_cap_room(mode, line)` holds the caps in one place: line `platform` mode `standing` 2,
+   `platform` `compiled` 1, `domain` (either mode) 1; it answers the cap less the active waves of that class. A wave
+   is active when it is not done and has a unit `ready` or `running`; a blocked wave with such a unit counts. A wave
+   without `line` (one opened before version 50) counts as `platform`, without `mode` as `standing`. Missing
+   parameters read `standing` and `platform`. Given `unit`, it answers for that unit's wave and answers 1 when the
+   wave is absent, done or already active (the unit adds no active wave).
+5. **`ready_unit`, `resume_unit` and `reopen_unit`** gain `wave_over_cap` and `wave_paths_overlap` for the unit's
+   wave: an act that would make an idle wave active is refused past the cap of its class, or when the wave's paths
+   overlap those of another active wave. `take_wave` and `block_wave` are unchanged.
+6. **`decision`**: `wave` becomes optional and `intent` is new. **`record_decision`** takes an optional `intent` and
+   gains `wave_or_intent` (exactly one of `wave` and `intent`), `intent_unknown` and, appended,
+   `kind_not_for_design_lead` (applied as `design_lead`, only `departure` and `choice_where_silent`); `wave_unknown`
+   now refuses a named wave that does not exist.
+7. **Functions** `sql_handover_bytes`, `sql_list_size`, `sql_list_widest`, `sql_wave_cap_room`, `sql_wave_key` and
+   `sql_wave_paths_overlap`, held by the grant without a role and by `lead`.
+8. **Grants**: a grant of role `design_lead` right after `lead`'s (`specs/ap/roles.md` R2): actions `answer_question`,
+   `ask_question`, `open_finding`, `plan_finding_as_intent`, `record_decision`, `see_finding_again`,
+   `withdraw_question`, functions `sql_open_questions`, `sql_open_sessions`, `sql_write_set_overlap`, the reads of the
+   grant without a role. It holds none of `add_unit`, `ready_unit`, `approve_unit`, `approve_unit_by_policy`,
+   `name_lead`, `open_wave`, `take_wave` and `block_wave`. `deploy/roles.json` gives `uid:0` the role.
+
+### What the store does not check
+- That `close_bar`, `stop_condition` and `baseline` say something true, or that `first_units` become units.
+- The cap of an act that does not ready, resume or reopen a unit: a unit that `start_unit` runs was ready already.
+
+### The migration and the rehearsal
+`ont schema plan` from version 49 is non-breaking and names the added value types, properties, functions, the action
+types above and `/grants`, at 0 heads. `ontology/migrate` knows version 50 (`HIGHEST = 50`, `50: empty_step`): there
+is no row to carry; `49 50` prints `{"carried": 0, "already": 0, "without_role": 0}` and `50 51` exits 2
+(`unknown_pair`). `ontology/rehearsal.sh` installs `work@50`. The schema of version 49 is this file without the members
+above; the rehearsal holds its bytes to the sha256 pinned above, section 25 installs it, and the schema of version 48
+is read from it. Its section 26, in the scratch store of section 25 at version 49: the plan of version 50 is not
+breaking; after the install and the migration units read as before and a stored wave gains no member; `open_wave`
+refuses each missing or ill-formed member, each bound one item or byte past it, a key that differs, a mode that
+disagrees with the plan and a handover past 3,600 bytes, and opens one at every bound; the caps of each class refuse
+`open_wave`, `ready_unit`, `resume_unit` and `reopen_unit` past them, overlapping paths are refused, and a ready in a
+wave already active passes; `record_decision` takes a wave or an intent, and as `design_lead` only its two kinds; and
+(run as root) every action `design_lead` never holds is refused `not_granted` to it. The last line of standard output
+of the rehearsal is `v50 ont-sql rehearsal: ok`.
+
 ## Domain corpus
 `ontology/corpus.schema.json` declares the separate `corpus` domain (version 1, in the `work` schema's namespace) for
 public corpus custody and operational decisions (`publication` indexed from `palantir/index/items.jsonl` and

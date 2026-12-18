@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fast ont-sql v49 schema rehearsal for ontology/work.schema.json.
+# Fast ont-sql v50 schema rehearsal for ontology/work.schema.json.
 # Usage: bash ontology/rehearsal.sh /path/to/ont
 set -euo pipefail
 [[ $# == 1 ]] || { echo 'usage: rehearsal.sh /path/to/ont' >&2; exit 2; }
@@ -75,7 +75,7 @@ def created(res, kind):
     return next(e["id"] for e in res["edits"] if e["id"]["object_type"] == kind and e["change"] == "initial")
 
 
-# 1. Seed roles.json from deploy/roles.json and install work@49 into the fresh ont-sql store.
+# 1. Seed roles.json from deploy/roles.json and install work@50 into the fresh ont-sql store.
 all_roles = sorted(json.loads(ROLES_SRC.read_text(encoding="utf-8"))["principals"]["uid:0"])
 principals = {"uid:0": all_roles}
 if os.geteuid() != 0:
@@ -84,12 +84,12 @@ if os.geteuid() != 0:
 (STORE / "roles.json").chmod(0o644)
 
 schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
-assert schema["version"] == 49, schema["version"]
+assert schema["version"] == 50, schema["version"]
 inst = ok(["schema", "install", str(SCHEMA)])
-assert inst["result"]["domain"] == "work" and inst["result"]["version"] == 49 and (STORE / "work.sqlite").is_file(), inst
+assert inst["result"]["domain"] == "work" and inst["result"]["version"] == 50 and (STORE / "work.sqlite").is_file(), inst
 
 desc = ok(["describe"])
-assert desc["schema"]["work"]["version"] == 49
+assert desc["schema"]["work"]["version"] == 50
 assert len(desc["result"]["object_types"]) == len(schema["object_types"])
 assert len(desc["result"]["action_types"]) == len(schema["action_types"])
 
@@ -731,8 +731,16 @@ intent_w, _ = owing_intent("rehearsal-v42")
 wave = oid("wave", "rehearsal-3a")
 open_p = {"wave": wave, "intent": intent_w, "number": 3, "priority": 1, "design_path": "docs/designs/rehearsal.md",
           "design_heading": "Wave 3a", "design_digest": "a" * 64, "limits": "Three units, one hour.", "by": req_id}
-apply("open_wave", "w-open", open_p)
-lead_refused("open_wave", "w-open-again", open_p, "wave_exists")
+
+
+# The handover of a wave that open_wave takes from version 50 (section 26); open_p alone opens a wave on version 47.
+def handover(key, paths, mode="standing", line="platform"):
+    return {"wave_key": key, "mode": mode, "line": line, "close_bar": "Every unit merged and used.", "stop_condition": "Two failed rounds.",
+            "baseline": "none: a rehearsal.", "write_paths": list(paths), "first_units": [key + "-u1"]}
+
+
+apply("open_wave", "w-open", dict(open_p, **handover("rehearsal-3a", ["src/w3a/**"])))
+lead_refused("open_wave", "w-open-again", dict(open_p, **handover("rehearsal-3a", ["src/w3a/**"])), "wave_exists")
 assert fields(wave)["state"] == "planned", fields(wave)
 order = created(apply("record_request", "w-order", dict(req_p, words="Lead wave 3a.")), "request")
 apply("take_wave", "w-take", {"wave": wave, "intent": intent_w, "session": "rehearsal-lead", "lease_until": utc(NOW + 3600), "by": order})
@@ -826,7 +834,8 @@ for number, priority in ((5, 1), (6, 3)):
     apply("open_wave", "n-wave-%d" % number, {"wave": oid("wave", "rehearsal-n%d" % number), "intent": intent_n, "number": number,
                                               "priority": priority, "design_path": "docs/designs/rehearsal.md",
                                               "design_heading": "Wave n%d" % number, "design_digest": "a" * 64,
-                                              "limits": "Rehearsal.", "by": req_id})
+                                              "limits": "Rehearsal.", "by": req_id,
+                                              **handover("rehearsal-n%d" % number, ["src/n%d/**" % number])})
 
 
 def next_unit(key, write_set, intent=intent_n, runtime="rt-next", ready=True, **extra):
@@ -901,7 +910,57 @@ apply("lift_hold", "n-lift-unit", {"hold": hold_unit, "reason": "Answered.", "ow
 after = next_units("watch")
 assert (after["n-f"]["decision"], after["n-k"]["constraint"], after["n-k"]["blocker"]) == ("start_now", "write_set_wait", "n-f"), after
 
-# The schema of version 48: this file less the model family of version 49 (section 25), held to the bytes
+# The schema of version 49: this file less the members of version 50 (section 26), held to the bytes
+# ontology/README.md pins for version 49. Section 25 installs it.
+ADDED_50 = ("sql_handover_bytes", "sql_list_size", "sql_list_widest", "sql_wave_cap_room", "sql_wave_key", "sql_wave_paths_overlap")
+HANDOVER_50 = ("wave_key", "mode", "line", "close_bar", "stop_condition", "baseline", "write_paths", "first_units")
+CAPS_50 = ("wave_over_cap", "wave_paths_overlap")
+CODES_50 = {"record_decision": ("wave_or_intent", "intent_unknown", "kind_not_for_design_lead"),
+            "open_wave": ("wave_key_differs", "mode_disagrees_plan", "write_paths_too_many", "write_path_too_long",
+                          "first_units_too_many", "first_unit_too_long", "handover_too_large") + CAPS_50,
+            "ready_unit": CAPS_50, "resume_unit": CAPS_50, "reopen_unit": CAPS_50}
+
+
+def before_50(s):
+    b = json.loads(json.dumps(s))
+    b["version"] = 49
+    for name in ("wave_mode", "wave_line", "wave_key"):
+        del b["value_types"][name]
+    for name in HANDOVER_50:
+        del b["object_types"]["wave"]["properties"][name]
+        del b["action_types"]["open_wave"]["parameters"][name]
+        del b["action_types"]["open_wave"]["rules"][0]["set"][name]
+    dp = b["object_types"]["decision"]["properties"]
+    del dp["intent"]
+    dp["wave"].update(required=True, description="The wave the decision was made in.")
+    rd = b["action_types"]["record_decision"]
+    rd["description"] = "Record one decision of a wave, with its kind, reason and basis, by the deciding session."
+    rd["parameters"]["wave"]["required"] = True
+    del rd["parameters"]["intent"]
+    del rd["rules"][0]["set"]["intent"]
+    b["action_types"]["open_wave"]["description"] = ("Open a wave of an intent: its number, priority, design section and digest, "
+                                                     "and limits, by a current request; the wave starts planned.")
+    for name, codes in CODES_50.items():
+        crit = b["action_types"][name]["submission_criteria"]
+        crit[:] = [c for c in crit if c["code"] not in codes]
+    rd["submission_criteria"] = [{"code": "wave_unknown", "message": "Name an existing wave.", "all": [{"exists": "$wave"}]}
+                                 if c["code"] == "wave_unknown" else c for c in rd["submission_criteria"]]
+    for name in ADDED_50:
+        del b["functions"][name]
+    b["grants"] = [g for g in b["grants"] if g.get("role") != "design_lead"]
+    for g in b["grants"]:
+        if "functions" in g:
+            g["functions"] = [n for n in g["functions"] if n not in ADDED_50]
+    return b
+
+
+schema_49 = before_50(schema)
+SCHEMA_49 = STORE.parent / "work49.schema.json"
+schema_49_text = json.dumps(schema_49, indent=1, ensure_ascii=False) + "\n"
+assert hashlib.sha256(schema_49_text.encode()).hexdigest() == "470712d2adfc07886e955e33a53dbe7ebeefbad797ec77e10509272759d54b22"
+SCHEMA_49.write_text(schema_49_text, encoding="utf-8")
+
+# The schema of version 48: the schema of version 49 less the model family of version 49 (section 25), held to the bytes
 # ontology/README.md pins for version 48. Section 24 installs it.
 def before_49(s):
     b = json.loads(json.dumps(s))
@@ -910,7 +969,7 @@ def before_49(s):
     return b
 
 
-schema_48 = before_49(schema)
+schema_48 = before_49(schema_49)
 SCHEMA_48 = STORE.parent / "work48.schema.json"
 schema_48_text = json.dumps(schema_48, indent=1, ensure_ascii=False) + "\n"
 assert hashlib.sha256(schema_48_text.encode()).hexdigest() == "aa51019bfaedb01b233db85f5ead3729337f91795f3130a1b6ea0c04d5d81b01"
@@ -1293,8 +1352,8 @@ def wave_unit(key, cls="plain", running=True, wave_n=7):
     return u
 
 
-def accepted_unit(key, cls, guarded):
-    u = wave_unit(key, cls)
+def accepted_unit(key, cls, guarded, wave_n=7):
+    u = wave_unit(key, cls, wave_n=wave_n)
     apply("record_head", key + "-head", {"unit": u, "head": head_sha, "writers": ["rehearsal-writer"], "guarded": guarded}, role="dispatch")
     rev = created(apply("start_unit_review", key + "-rev", {"kind": "packet", "head": head_sha, "model": "fixture-model", "effort": "high",
                                                             "prompt": "/tmp/" + key + ".md", "prompt_sha256": "d" * 64, "unit": u, "round": 1}, role="dispatch"), "review")
@@ -1381,19 +1440,18 @@ else:
 
 # 25. work@49: the value type model_family gains `dependabot`, the author family `ap review start` records for a
 # Dependabot pull request (the unit wd-dependabot-admission); no model maps to it. Over the store above (version 48),
-# `ont schema plan` of this file names the value type only, at 0 heads, and is not breaking; the rows read the same
-# after the install, `ontology/migrate <store> 48 49` carries nothing and 49 50 is refused. A review recorded with
+# `ont schema plan` of version 49 names the value type only, at 0 heads, and is not breaking; the rows read the same
+# after the install, `ontology/migrate <store> 48 49` carries nothing. A review recorded with
 # author_family `dependabot` and family `openai` passes request_merge's review_same_family; a family value the schema
 # does not hold is still refused, as either family.
-plan_49 = ok(["schema", "plan", str(SCHEMA)])
+plan_49 = ok(["schema", "plan", str(SCHEMA_49)])
 assert plan_49["breaking"] is False and plan_49["uncovered"] == [], plan_49
 assert [c["pointer"] for c in plan_49["changes"]] == ["/value_types/model_family"], plan_49
 assert all(c["breaking"] is False and c["heads"] == 0 for c in plan_49["changes"]), plan_49
 rows_48 = {k: fields_of(oid("unit", k)) for k in ("y-draft",)}
-inst_49 = ok(["schema", "install", str(SCHEMA)])["result"]
+inst_49 = ok(["schema", "install", str(SCHEMA_49)])["result"]
 assert inst_49["version"] == 49 and inst_49["breaking"] is False, inst_49
 assert migrate(48, 49)[:2] == (0, {"carried": 0, "already": 0, "without_role": 0})
-assert migrate(49, 50)[:2] == (2, {"status": "unknown_pair"})
 assert ok(["describe"])["schema"]["work"]["version"] == 49
 assert {k: fields_of(oid("unit", k)) for k in rows_48} == rows_48, rows_48
 assert schema["value_types"]["model_family"]["enum"] == ["anthropic", "google", "openai", "dependabot"], schema["value_types"]["model_family"]
@@ -1415,5 +1473,197 @@ for i, (family, author_family) in enumerate([("openai", "bot"), ("bot", "dependa
                                  "prompt": f"/tmp/dep-bad-{i}.md", "prompt_sha256": "d" * 64, "round": 1,
                                  "family": family, "author_family": author_family}})
 
-print("v49 ont-sql rehearsal: ok")
+# 26. work@50: the role design_lead; record_decision names a wave or an intent, and as design_lead records only a
+# departure or a choice where the design is silent; open_wave takes the handover of a wave (wave_key, mode, line,
+# close_bar, stop_condition, baseline, write_paths, first_units) in bounds, refuses a mode that disagrees with
+# plan_digest, and refuses wave_over_cap past the cap of its class (sql_wave_cap_room: platform standing 2, platform
+# compiled 1, domain 1, counting the waves not done with a unit ready or running, blocked ones too) and
+# wave_paths_overlap on paths an active wave holds; ready_unit, resume_unit and reopen_unit that would make an idle wave
+# active are refused by the same two rules. Over the store above (version 49), `ont schema plan` of this file adds
+# members and is not breaking; no wave gains a member it did not have; `ontology/migrate <store> 49 50` carries nothing.
+plan_50 = ok(["schema", "plan", str(SCHEMA)])
+assert plan_50["breaking"] is False and plan_50["uncovered"] == [], plan_50
+assert all(c["breaking"] is False for c in plan_50["changes"]), plan_50
+pointers_50 = {c["pointer"] for c in plan_50["changes"]}
+for added in (["/value_types/" + n for n in ("wave_mode", "wave_line", "wave_key")]
+              + ["/object_types/wave/properties/" + n for n in HANDOVER_50] + ["/object_types/decision/properties/intent"]
+              + ["/functions/" + n for n in ADDED_50] + ["/action_types/" + n for n in CODES_50] + ["/grants"]):
+    assert added in pointers_50, (added, plan_50)
+rows_49 = {k: fields_of(oid("unit", k)) for k in ("x-ready", "x-stop", "y-draft")}
+inst_50 = ok(["schema", "install", str(SCHEMA)])["result"]
+assert inst_50["version"] == 50 and inst_50["breaking"] is False, inst_50
+assert migrate(49, 50)[:2] == (0, {"carried": 0, "already": 0, "without_role": 0})
+assert migrate(50, 51)[:2] == (2, {"status": "unknown_pair"})
+assert ok(["describe"])["schema"]["work"]["version"] == 50
+assert {k: fields_of(oid("unit", k)) for k in rows_49} == rows_49, rows_49
+assert not set(HANDOVER_50) & set(fields_of(wave_x)), fields_of(wave_x)
+
+# The grant of design_lead: the questions, the findings and record_decision, three functions; never a unit or a wave act.
+dl = next(g for g in schema["grants"] if g.get("role") == "design_lead")
+assert dl["actions"] == ["answer_question", "ask_question", "open_finding", "plan_finding_as_intent", "record_decision",
+                         "see_finding_again", "withdraw_question"], dl
+assert dl["functions"] == ["sql_open_questions", "sql_open_sessions", "sql_write_set_overlap"], dl
+assert "design_lead" in all_roles, all_roles
+
+
+def as_role(role, action, rid, params, code, failed=None):
+    refused(["action", "apply", "--client", "rehearsal"], code, now=tick(), failed=failed,
+            body={"action_type": action, "request_id": rid, "agent": "rehearsal", "session": "rehearsal-" + role,
+                  "role": role, "parameters": params})
+
+
+# The cap of each class, read once: rehearsal-7 is blocked and has ready units, so it is active and platform standing
+# (no line, no plan_digest).
+assert fn("sql_wave_cap_room", {"mode": "compiled", "line": "platform"}, None) == 1
+assert fn("sql_wave_cap_room", {"mode": "standing", "line": "platform"}, None) == 1
+assert fn("sql_wave_cap_room", {"mode": "standing", "line": "domain"}, "design_lead") == 1
+assert fn("sql_wave_cap_room", {}, None) == 1
+
+
+def esc(text):
+    for a, b in (("\\", "\\\\"), ("|", "\\|"), ("\r\n", " "), ("\r", " "), ("\n", " "), ("<!--", "<\\!--"), ("-->", "--\\>")):
+        text = text.replace(a, b)
+    return text
+
+
+def handover_bytes(p):
+    return sum(len(esc(", ".join(p[k]) if isinstance(p[k], list) else p[k]).encode()) for k in HANDOVER_50)
+
+
+def wave_p(key, number, paths, mode="standing", line="platform", **extra):
+    p = dict(open_p, wave=oid("wave", key), intent=intent_x, number=number, design_heading="Wave %d" % number, by=order_x,
+             **handover(key, paths, mode, line))
+    if mode == "compiled":
+        p["plan_digest"] = "b" * 64
+    p.update(extra)
+    return p
+
+
+odd = dict(handover("rehearsal-odd", ["a/**", "b"]), close_bar="x|y\\z é", stop_condition="<!--a-->", baseline="l1\r\nl2\nl3")
+assert fn("sql_handover_bytes", odd, None) == handover_bytes(odd) > sum(len(", ".join(v) if isinstance(v, list) else v) for v in odd.values())
+
+# Each member is required, each text is at most 500 bytes, wave_key, mode and line hold their forms.
+good = wave_p("rehearsal-p1", 21, ["src/p1/**"])
+for member in HANDOVER_50:
+    as_role("lead", "open_wave", "p-miss-" + member, {k: v for k, v in good.items() if k != member}, "invalid_parameter")
+for member in ("close_bar", "stop_condition", "baseline"):
+    as_role("lead", "open_wave", "p-long-" + member, dict(good, **{member: "x" * 501}), "invalid_parameter")
+for member, value in (("wave_key", "rehearsal p1"), ("wave_key", "r|1"), ("wave_key", "r" * 81), ("wave_key", ""),
+                      ("mode", "rolling"), ("line", "both"), ("write_paths", ["/abs/**"]), ("first_units", [""])):
+    as_role("lead", "open_wave", "p-form-%s-%d" % (member, len(str(value))), dict(good, **{member: value}), "invalid_parameter")
+lead_refused("open_wave", "p-key-differs", dict(good, wave_key="rehearsal-p9"), "wave_key_differs")
+lead_refused("open_wave", "p-mode-compiled", dict(good, mode="compiled"), "mode_disagrees_plan")
+lead_refused("open_wave", "p-mode-standing", dict(good, plan_digest="b" * 64), "mode_disagrees_plan")
+
+# The bounds: 10 write paths of 120 bytes, 8 first units of 80 bytes and 500-byte texts open (3,400 bytes of handover);
+# one more of each, or texts that escape past 3,600 bytes, are refused.
+paths = [("src/p4/%02d/" % i).ljust(120, "x") for i in range(10)]
+firsts = [("p4-u%d-" % i).ljust(80, "x") for i in range(8)]
+bound = wave_p("rehearsal-p4", 24, paths, first_units=firsts, close_bar="c" * 500, stop_condition="s" * 500, baseline="b" * 500)
+lead_refused("open_wave", "p-paths-many", dict(bound, write_paths=paths + ["src/p4/10/x"]), "write_paths_too_many")
+lead_refused("open_wave", "p-path-long", dict(bound, write_paths=paths[:9] + [paths[9] + "x"]), "write_path_too_long")
+lead_refused("open_wave", "p-firsts-many", dict(bound, first_units=firsts + ["p4-u8"]), "first_units_too_many")
+lead_refused("open_wave", "p-first-long", dict(bound, first_units=firsts[:7] + [firsts[7] + "x"]), "first_unit_too_long")
+escaped = dict(bound, close_bar="|" * 500)
+assert handover_bytes(escaped) == 3900 and fn("sql_handover_bytes", {k: escaped[k] for k in HANDOVER_50}, None) == 3900
+lead_refused("open_wave", "p-handover", escaped, "handover_too_large")
+assert handover_bytes(bound) == 3400 and fn("sql_handover_bytes", {k: bound[k] for k in HANDOVER_50}, None) == 3400
+apply("open_wave", "p4-open", bound)
+p4 = fields_of(oid("wave", "rehearsal-p4"))
+assert (p4["wave_key"], p4["mode"], p4["line"], p4["write_paths"], p4["first_units"]) == ("rehearsal-p4", "standing", "platform", paths, firsts), p4
+
+# Three idle standing waves open beside the active rehearsal-7: opening makes no wave active.
+apply("open_wave", "p1-open", good)
+apply("open_wave", "p2-open", wave_p("rehearsal-p2", 22, ["src/p2/**"]))
+apply("open_wave", "p5-open", wave_p("rehearsal-p5", 25, ["src/p1/deep/**"]))
+assert fn("sql_wave_cap_room", {"mode": "standing", "line": "platform"}, None) == 1
+
+# rehearsal-p2 holds a stopped unit, an accepted unit and a draft, and goes idle; rehearsal-p1 turns active (2 of 2).
+p2_stop = wave_unit("p2-stop", wave_n=22)
+apply("stop_unit", "p2-stop-stop", {"unit": p2_stop, "cause": "failed_check", "detail": "The check failed."})
+p2_acc = accepted_unit("p2-acc", "plain", False, wave_n=22)
+p2_draft = oid("unit", "p2-draft")
+apply("add_unit", "p2-draft-add", {"unit": p2_draft, "lane": "objective", "class": "plain", "intent": intent_x, "objective": "A draft of p2.",
+                                   "wave": 22, "repository": "owner/repo", "write_set": ["src/p2-draft/**"],
+                                   "acceptance": [{"check": "./check", "kind": "invariant"}], "implementer": tier, "verifier": tier})
+assert fn("sql_wave_cap_room", {"mode": "standing", "line": "platform"}, None) == 1
+wave_unit("p1-a", running=False, wave_n=21)
+assert fn("sql_wave_cap_room", {"mode": "standing", "line": "platform"}, None) == 0
+assert fn("sql_wave_cap_room", {"unit": oid("unit", "p2-draft")}, None) == 0
+lead_refused("ready_unit", "p2-draft-ready", {"unit": p2_draft, "intent": intent_x}, "wave_over_cap")
+as_role("dispatch", "ready_unit", "p2-draft-ready-dispatch", {"unit": p2_draft, "intent": intent_x}, "submission_criteria", "wave_over_cap")
+lead_refused("resume_unit", "p2-stop-resume", {"unit": p2_stop, "intent": intent_x}, "wave_over_cap")
+lead_refused("reopen_unit", "p2-acc-reopen", {"unit": p2_acc, "cause": "A late finding.", "intent": intent_x}, "wave_over_cap")
+lead_refused("open_wave", "p3-open", wave_p("rehearsal-p3", 23, ["src/p3/**"]), "wave_over_cap")
+# A unit of a wave already active, or of no wave, readies at the cap.
+wave_unit("p1-b", running=False, wave_n=21)
+
+# Platform compiled: one active wave, its paths apart from those of an active wave.
+lead_refused("open_wave", "c1-overlap", wave_p("rehearsal-c1", 31, ["src/p1/x.rs"], mode="compiled"), "wave_paths_overlap")
+lead_refused("open_wave", "c1-overlap-glob", wave_p("rehearsal-c1", 31, ["src/**"], mode="compiled"), "wave_paths_overlap")
+apply("open_wave", "c1-open", wave_p("rehearsal-c1", 31, ["src/c1/**"], mode="compiled"))
+wave_unit("c1-a", running=False, wave_n=31)
+assert fn("sql_wave_cap_room", {"mode": "compiled", "line": "platform"}, None) == 0
+lead_refused("open_wave", "c2-open", wave_p("rehearsal-c2", 32, ["src/c2/**"], mode="compiled"), "wave_over_cap")
+
+# Domain: one active wave, whatever its mode.
+apply("open_wave", "d1-open", wave_p("rehearsal-d1", 41, ["dom/d1/**"], line="domain"))
+wave_unit("d1-a", running=False, wave_n=41)
+assert fn("sql_wave_cap_room", {"mode": "standing", "line": "domain"}, None) == 0
+lead_refused("open_wave", "d2-open", wave_p("rehearsal-d2", 42, ["dom/d2/**"], mode="compiled", line="domain"), "wave_over_cap")
+
+# rehearsal-7 closes: room for one standing wave. A ready unit of rehearsal-p5 is refused on the paths of rehearsal-p1
+# only; the stopped unit of rehearsal-p2 resumes and its accepted unit reopens in a wave active again.
+apply("close_wave", "x-close", {"wave": wave_x, "reason": "Wave 7 ended."})
+assert fn("sql_wave_cap_room", {"mode": "standing", "line": "platform"}, None) == 1
+p5_a = oid("unit", "p5-a")
+apply("add_unit", "p5-a-add", {"unit": p5_a, "lane": "objective", "class": "plain", "intent": intent_x, "objective": "A unit of p5.",
+                               "wave": 25, "repository": "owner/repo", "write_set": ["src/p1/deep/a.rs"],
+                               "acceptance": [{"check": "./check", "kind": "invariant"}], "implementer": tier, "verifier": tier})
+assert fn("sql_wave_paths_overlap", {"unit": p5_a}, None) == 1
+rc, out = ont_raw(["action", "apply", "--client", "rehearsal"], now=tick(),
+                  body={"action_type": "ready_unit", "request_id": "p5-a-ready", "agent": "rehearsal", "session": "rehearsal-lead",
+                        "role": "lead", "parameters": {"unit": p5_a, "intent": intent_x}})
+assert out.get("code") == "submission_criteria" and out.get("failed") == ["wave_paths_overlap"], out
+apply("resume_unit", "p2-stop-resume-room", {"unit": p2_stop, "intent": intent_x})
+apply("reopen_unit", "p2-acc-reopen-active", {"unit": p2_acc, "cause": "A late finding.", "intent": intent_x})
+assert (fields_of(p2_stop)["state"], fields_of(p2_acc)["state"]) == ("running", "running")
+assert fn("sql_wave_cap_room", {"mode": "standing", "line": "platform"}, None) == 0
+
+# record_decision: exactly one of wave and intent, each existing; as design_lead a departure or a choice where silent only.
+dec = {"kind": "choice_where_silent", "statement": "Take the second heading.", "reason": "The design is silent.",
+       "basis": "the design", "session": "rehearsal-design"}
+wave_p1 = oid("wave", "rehearsal-p1")
+lead_refused("record_decision", "dec-both", dict(dec, decision=oid("decision", "dec-both"), wave=wave_p1, intent=intent_x), "wave_or_intent")
+lead_refused("record_decision", "dec-none", dict(dec, decision=oid("decision", "dec-none")), "wave_or_intent")
+lead_refused("record_decision", "dec-intent-absent", dict(dec, decision=oid("decision", "dec-ia"), intent=oid("intent", "absent")), "intent_unknown")
+lead_refused("record_decision", "dec-wave-absent", dict(dec, decision=oid("decision", "dec-wa"), wave=oid("wave", "absent")), "wave_unknown")
+apply("record_decision", "dec-intent", dict(dec, decision=oid("decision", "dec-intent"), intent=intent_x))
+got = fields_of(oid("decision", "dec-intent"))
+assert got["intent"]["native_key"] == "rehearsal-v47" and "wave" not in got, got
+for kind in ("waive", "scope_split", "approval_with_reason"):
+    as_role("design_lead", "record_decision", "dec-dl-" + kind, dict(dec, decision=oid("decision", "dec-dl-" + kind), wave=wave_p1, kind=kind),
+            "submission_criteria", "kind_not_for_design_lead")
+for kind in ("departure", "choice_where_silent"):
+    apply("record_decision", "dec-dl-ok-" + kind, dict(dec, decision=oid("decision", "dec-dl-ok-" + kind), intent=intent_x, kind=kind), role="design_lead")
+apply("record_decision", "dec-lead-waive", dict(dec, decision=oid("decision", "dec-lead-waive"), wave=wave_p1, kind="waive"))
+apply("ask_question", "dl-ask", {"question": oid("question", "dl-q"), "wave": wave_p1, "from": "rehearsal-design", "to": "user",
+                                 "class": "clarification", "text": "Which line?"}, role="design_lead")
+assert fn("sql_write_set_overlap", {}, "design_lead") is not None
+if os.geteuid() == 0:
+    for action, params in (("add_unit", {"unit": oid("unit", "dl-u"), "lane": "small", "class": "plain", "objective": "Not added.",
+                                         "repository": "owner/repo", "write_set": ["src/dl/**"],
+                                         "acceptance": [{"check": "./check", "kind": "invariant"}], "implementer": tier, "verifier": tier}),
+                           ("ready_unit", {"unit": p2_draft, "intent": intent_x}),
+                           ("approve_unit", {"unit": p2_draft, "head": head_sha}),
+                           ("approve_unit_by_policy", {"unit": p2_draft, "head": head_sha}),
+                           ("name_lead", {"intent": intent_x, "session": "rehearsal-design", "by": order_x}),
+                           ("open_wave", wave_p("rehearsal-dl", 51, ["src/dl/**"])),
+                           ("take_wave", {"wave": wave_p1, "intent": intent_x, "session": "rehearsal-design", "lease_until": utc(NOW + 3600), "by": order_x}),
+                           ("block_wave", {"wave": wave_p1, "reason": "Not mine."})):
+        as_role("design_lead", action, "dl-" + action, params, "not_granted")
+else:
+    with open(os.environ.get("CHECK_SKIPS") or os.devnull, "a", encoding="utf-8") as skips: skips.write("rehearsal-actor-role\n")
+
+print("v50 ont-sql rehearsal: ok")
 PY
