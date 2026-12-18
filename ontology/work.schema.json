@@ -1,7 +1,7 @@
 {
  "format": "ontology-schema/v1",
  "domain": "work",
- "version": 48,
+ "version": 49,
  "namespace": {
   "instance": "vps://palantirkc",
   "account": "root"
@@ -312,7 +312,8 @@
    "enum": [
     "anthropic",
     "google",
-    "openai"
+    "openai",
+    "dependabot"
    ]
   },
   "merge_status": {
