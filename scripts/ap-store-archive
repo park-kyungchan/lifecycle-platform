@@ -77,7 +77,7 @@ REMOTE_SUBDIR = "store-archive"
 MARKER_NAME = "prune-pending.json"
 BACKEND_MARKER_NAME = "backend.json"
 BACKEND_MARKER_MAX_BYTES = 4096
-SCHEMA_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+SCHEMA_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}\Z")
 PG_MARKER_KEYS = frozenset({"backend", "socket_dir", "port", "database", "user", "domains"})
 DOMAIN_MARKER_KEYS = frozenset({"name", "pg_schema"})
 STEM = re.compile(r"[a-z][a-z0-9_]*-archive-[0-9]{8}T[0-9]{6}Z(?:-[0-9]+)?")
@@ -266,9 +266,9 @@ def pg_domains_for_store_dir(store_dir: Path) -> set[str]:
     port = data["port"]
     if type(port) is not int or not (1 <= port <= 65535):
         raise BackendMarkerError("backend_marker_invalid")
-    if not (isinstance(data["database"], str) and SCHEMA_NAME_RE.match(data["database"])):
+    if not (isinstance(data["database"], str) and SCHEMA_NAME_RE.fullmatch(data["database"])):
         raise BackendMarkerError("backend_marker_invalid")
-    if not (isinstance(data["user"], str) and SCHEMA_NAME_RE.match(data["user"])):
+    if not (isinstance(data["user"], str) and SCHEMA_NAME_RE.fullmatch(data["user"])):
         raise BackendMarkerError("backend_marker_invalid")
     items = data["domains"]
     if not isinstance(items, list) or not items:
@@ -279,9 +279,9 @@ def pg_domains_for_store_dir(store_dir: Path) -> set[str]:
         if not isinstance(item, dict) or set(item.keys()) != DOMAIN_MARKER_KEYS:
             raise BackendMarkerError("backend_marker_invalid")
         name, pg_schema = item["name"], item["pg_schema"]
-        if not (isinstance(name, str) and SCHEMA_NAME_RE.match(name)):
+        if not (isinstance(name, str) and SCHEMA_NAME_RE.fullmatch(name)):
             raise BackendMarkerError("backend_marker_invalid")
-        if not (isinstance(pg_schema, str) and SCHEMA_NAME_RE.match(pg_schema)):
+        if not (isinstance(pg_schema, str) and SCHEMA_NAME_RE.fullmatch(pg_schema)):
             raise BackendMarkerError("backend_marker_invalid")
         if name in domains or pg_schema in schemas:
             raise BackendMarkerError("backend_marker_invalid")

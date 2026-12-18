@@ -1,5 +1,5 @@
 [Unit]
-Description=Scheduled pg_dump -Fc of every database of ap-pg into /var/lib/agent-platform/pg/dumps (H12 e 15m cadence; retention follows PR #837)
+Description=Daily pg_dump -Fc of every database of ap-pg into /var/lib/agent-platform/pg/dumps (the newest 3 kept)
 Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/docs/runbooks/ap-pg.md
 After=ap-pg.service
 

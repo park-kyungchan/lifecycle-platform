@@ -123,7 +123,17 @@ class StoreArchiveBackendMarkerTest(unittest.TestCase):
             create_minimal_store(work_db)
             marker_path = store_dir / "backend.json"
 
-            for bad in ('{bad', '{"backend":"sqlite","x":1}', '{"backend":"sqlite","backend":"sqlite"}'):
+            trailing_nl_marker = json.dumps(
+                {
+                    "backend": "postgresql",
+                    "socket_dir": "/run/ap-pg/socket",
+                    "port": 5432,
+                    "database": "work",
+                    "user": "ont_engine",
+                    "domains": [{"name": "work\n", "pg_schema": "work"}],
+                }
+            )
+            for bad in ('{bad', '{"backend":"sqlite","x":1}', '{"backend":"sqlite","backend":"sqlite"}', trailing_nl_marker):
                 marker_path.write_text(bad, encoding="utf-8")
                 proc = run_archive(["--store", str(work_db), "--out", str(out_dir), "--now", str(NOW)])
                 self.assertEqual(proc.returncode, 2, bad)

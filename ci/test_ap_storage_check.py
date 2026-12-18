@@ -233,6 +233,8 @@ class StorageCheckPgAndVectorsTest(unittest.TestCase):
                 self.assertEqual(len(srv.queries), 1)
                 self.assertIn("relkind IN ('r', 'm')", srv.queries[0])
                 self.assertIn('"work"."heads"', srv.queries[0])
+                self.assertIn("NOT retracted", srv.queries[0])
+                self.assertNotIn("retracted = 0", srv.queries[0])
 
             data = json.loads(proc.stdout)
             self.assertEqual(data["status"], "ok")
@@ -352,10 +354,23 @@ class StorageCheckPgAndVectorsTest(unittest.TestCase):
             data = json.loads(proc.stdout)
             self.assertEqual(data["measurement_failed"][0]["cause"], "auth_not_peer")
 
-            # 3. Invalid marker (duplicate key / extra key / symlink).
+            # 3. Invalid marker (duplicate key / extra key / trailing newline in schema name / symlink).
             for label, bad_text in [
                 ("dup", '{"backend":"sqlite","backend":"sqlite"}'),
                 ("extra", '{"backend":"sqlite","extra":"secret-val"}'),
+                (
+                    "trailing_nl_schema",
+                    json.dumps(
+                        {
+                            "backend": "postgresql",
+                            "socket_dir": str(sock_dir),
+                            "port": 5432,
+                            "database": "work",
+                            "user": "ont_engine",
+                            "domains": [{"name": "work", "pg_schema": "work\n"}],
+                        }
+                    ),
+                ),
             ]:
                 marker_path.write_text(bad_text, encoding="utf-8")
                 proc = run_check(
@@ -411,6 +426,17 @@ class StorageCheckPgAndVectorsTest(unittest.TestCase):
             self.assertEqual(data["vectors"]["reason"], "current_json_invalid")
             self.assertIsNone(data["vectors"]["release_id"])
 
+            # Trailing newline in release_id -> rejected cleanly (fullmatch / \Z).
+            (releases_dir / "current.json").write_text(json.dumps({"release_id": RELEASE_ID + "\n"}), encoding="utf-8")
+            proc = run_check(
+                ["--store-dir", str(store_dir), "--corpus-releases-dir", str(releases_dir), "--ont", str(fake_ont)],
+                self.base_env,
+            )
+            data = json.loads(proc.stdout)
+            self.assertFalse(data["vectors"]["present"])
+            self.assertEqual(data["vectors"]["reason"], "current_json_invalid")
+            self.assertIsNone(data["vectors"]["release_id"])
+
             # Valid release_id but missing index.sqlite -> explicit reason and release_id kept.
             (releases_dir / "current.json").write_text(json.dumps({"release_id": RELEASE_ID}), encoding="utf-8")
             proc = run_check(
@@ -436,9 +462,10 @@ class StorageCheckPgAndVectorsTest(unittest.TestCase):
             self.assertFalse(data["vectors"]["present"])
             self.assertEqual(data["vectors"]["reason"], "release_index_invalid")
 
-    def test_pg_dump_timer_has_15_minute_cadence(self):
+    def test_pg_dump_timer_stays_daily_until_tiered_retention(self):
         lines = DUMP_TIMER.read_text(encoding="utf-8").splitlines()
-        self.assertIn("OnCalendar=*-*-* *:00,15,30,45:00 UTC", lines)
+        self.assertIn("OnCalendar=*-*-* 03:40:00 UTC", lines)
+        self.assertFalse(any("*:00,15,30,45" in line for line in lines))
         self.assertIn("Persistent=true", lines)
 
 

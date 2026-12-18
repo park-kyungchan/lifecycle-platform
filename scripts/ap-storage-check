@@ -49,8 +49,8 @@ MARKER_NAME = "backend.json"
 MARKER_MAX_BYTES = 4096
 CURRENT_JSON_MAX_BYTES = 65536
 PG_TIMEOUT_SECONDS = 10.0
-SCHEMA_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
-RELEASE_ID_RE = re.compile(r"^[0-9a-f]{16}$")
+SCHEMA_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}\Z")
+RELEASE_ID_RE = re.compile(r"^[0-9a-f]{16}\Z")
 PG_MARKER_KEYS = frozenset({"backend", "socket_dir", "port", "database", "user", "domains"})
 DOMAIN_MARKER_KEYS = frozenset({"name", "pg_schema"})
 
@@ -169,9 +169,9 @@ def read_backend_marker(store_dir: Path) -> dict:
         raise BackendMarkerError("backend_marker_invalid")
     database = data["database"]
     user = data["user"]
-    if not (isinstance(database, str) and SCHEMA_NAME_RE.match(database)):
+    if not (isinstance(database, str) and SCHEMA_NAME_RE.fullmatch(database)):
         raise BackendMarkerError("backend_marker_invalid")
-    if not (isinstance(user, str) and SCHEMA_NAME_RE.match(user)):
+    if not (isinstance(user, str) and SCHEMA_NAME_RE.fullmatch(user)):
         raise BackendMarkerError("backend_marker_invalid")
     items = data["domains"]
     if not isinstance(items, list) or not items:
@@ -182,9 +182,9 @@ def read_backend_marker(store_dir: Path) -> dict:
         if not isinstance(item, dict) or set(item.keys()) != DOMAIN_MARKER_KEYS:
             raise BackendMarkerError("backend_marker_invalid")
         name, pg_schema = item["name"], item["pg_schema"]
-        if not (isinstance(name, str) and SCHEMA_NAME_RE.match(name)):
+        if not (isinstance(name, str) and SCHEMA_NAME_RE.fullmatch(name)):
             raise BackendMarkerError("backend_marker_invalid")
-        if not (isinstance(pg_schema, str) and SCHEMA_NAME_RE.match(pg_schema)):
+        if not (isinstance(pg_schema, str) and SCHEMA_NAME_RE.fullmatch(pg_schema)):
             raise BackendMarkerError("backend_marker_invalid")
         if name in domains or pg_schema in schemas_seen:
             raise BackendMarkerError("backend_marker_invalid")
@@ -307,10 +307,11 @@ def pg_query_unix(socket_dir: str, port: int, user: str, database: str, sql: str
 
 def inspect_pg_domain(marker: dict, domain: str, pg_schema: str, timeout: float = PG_TIMEOUT_SECONDS) -> dict:
     """Measure one PostgreSQL-backed ontology domain via the marker's Unix socket."""
-    if not SCHEMA_NAME_RE.match(pg_schema):
+    if not SCHEMA_NAME_RE.fullmatch(pg_schema):
         raise PgQueryError("invalid_schema")
     # relkind IN ('r', 'm'): pg_total_relation_size already includes indexes and TOAST for tables,
     # and leaf partitions of partitioned tables are relkind='r'.
+    # In ont-pg schema.sql, `retracted` is BOOLEAN NOT NULL (not INTEGER).
     sql = (
         "SELECT "
         "pg_database_size(current_database()), "
@@ -318,7 +319,7 @@ def inspect_pg_domain(marker: dict, domain: str, pg_schema: str, timeout: float 
         "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
         f"WHERE n.nspname = '{pg_schema}' AND c.relkind IN ('r', 'm')), 0), "
         f'(SELECT COUNT(*) FROM "{pg_schema}"."heads"), '
-        f'(SELECT COUNT(*) FROM "{pg_schema}"."heads" WHERE retracted = 0), '
+        f'(SELECT COUNT(*) FROM "{pg_schema}"."heads" WHERE NOT retracted), '
         f'(SELECT COUNT(*) FROM "{pg_schema}"."history"), '
         f'(SELECT COUNT(*) FROM "{pg_schema}"."action_log"), '
         f"(SELECT COUNT(*) FROM pg_indexes WHERE schemaname = '{pg_schema}' AND indexname LIKE 'idx_ont_%')"
@@ -464,7 +465,7 @@ def inspect_corpus_release_vectors(releases_dir: Path) -> dict:
     if not isinstance(data, dict):
         return absent("current_json_invalid")
     release_id = data.get("release_id")
-    if not isinstance(release_id, str) or not RELEASE_ID_RE.match(release_id):
+    if not isinstance(release_id, str) or not RELEASE_ID_RE.fullmatch(release_id):
         return absent("current_json_invalid")
     index_path = releases_dir / release_id / "index.sqlite"
     try:
