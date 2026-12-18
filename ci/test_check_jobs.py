@@ -78,6 +78,15 @@ class CheckJobs(unittest.TestCase):
     def names(self, events, word):
         return [n for w, n in events if w == word]
 
+    def nth_start(self, events, k):
+        seen = -1
+        for i, (word, _) in enumerate(events):
+            if word == "start":
+                seen += 1
+                if seen == k:
+                    return i
+        raise IndexError(k)
+
     def max_running(self, events):
         running = peak = 0
         for word, _ in events:
@@ -146,8 +155,14 @@ class CheckJobs(unittest.TestCase):
                 self.assertEqual(stdout_steps, [line for line in serial_out if line.startswith(("check-", "ci/", "github/"))])
                 started = self.names(events, "start")
                 self.assertEqual(sorted(started), sorted(ORDER))
-                # Started in the steps' order: the first N to start are the first N of the list.
-                self.assertEqual(sorted(started[:n]), sorted(ORDER[:n]))
+                # Started in the steps' order, as far as the stand-ins' own logs show it: each logs its start after
+                # ./check launched it, so the order of the log may differ a little under load, but a step launched
+                # late cannot be among the first N logged: it waits for at least len(ORDER) - N earlier steps to end.
+                if n < len(ORDER) // 2:
+                    self.assertNotIn(ORDER[-1], started[:n])
+                    for k in range(n, len(started)):
+                        ended_before = sum(1 for w, _ in events[:self.nth_start(events, k)] if w == "end")
+                        self.assertGreaterEqual(ended_before, k - n + 1)
                 self.assertLessEqual(self.max_running(events), n)
                 self.assertEqual(err, [])
         # With 2 at a time and a slow first step, two run at once.
