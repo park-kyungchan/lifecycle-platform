@@ -10,6 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// The name of the file written beside the review's prompt.
 pub(crate) const FILE: &str = "dependency-changes.md";
+/// The heading of the section of the review's prompt that names the file (`Path:` and `SHA-256:` lines).
+pub(crate) const SECTION: &str = "\n## Dependency changes\n";
 /// The mark of a package or action the base does not hold.
 const NEW: &str = "NEW";
 
@@ -402,4 +404,159 @@ pub(crate) fn names(reason: &str, name: &str) -> bool {
                     .next()
                     .is_some_and(char::is_alphanumeric))
     })
+}
+
+/// The path and the SHA-256 the last dependency section of the review's prompt records.
+pub(crate) fn recorded(prompt: &str) -> Option<(String, String)> {
+    let section = &prompt[prompt.rfind(SECTION)? + SECTION.len()..];
+    let line = |key: &str| {
+        section
+            .lines()
+            .find_map(|l| l.strip_prefix(key))
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+    };
+    Some((line("Path: ")?, line("SHA-256: ")?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `compute` over two trees given as `(path, text)` lists, with a fake `git`.
+    fn changes(base: &[(&str, &str)], head: &[(&str, &str)]) -> String {
+        let tree = |rev: &str| if rev == "base" { base } else { head };
+        let mut git = |args: &[&str]| -> Result<String, Failure> {
+            Ok(match args[0] {
+                "ls-tree" => tree(args[args.len() - 1])
+                    .iter()
+                    .map(|(p, _)| format!("{p}\0"))
+                    .collect(),
+                "diff" => {
+                    let (b, h) = (tree("base"), tree("head"));
+                    let mut paths: BTreeSet<&str> = BTreeSet::new();
+                    fn at<'a>(s: &[(&'a str, &'a str)], p: &str) -> Option<&'a str> {
+                        s.iter().find(|(q, _)| *q == p).map(|x| x.1)
+                    }
+                    for (p, _) in b.iter().chain(h) {
+                        if at(b, p) != at(h, p) {
+                            paths.insert(p);
+                        }
+                    }
+                    paths.into_iter().map(|p| format!("{p}\0")).collect()
+                }
+                "show" => {
+                    let (rev, path) = args[1].split_once(':').unwrap();
+                    tree(rev)
+                        .iter()
+                        .find(|(p, _)| *p == path)
+                        .map(|x| x.1.to_owned())
+                        .unwrap()
+                }
+                other => panic!("{other}"),
+            })
+        };
+        compute(&mut git, "base", "head").unwrap_or_else(|_| panic!("compute"))
+    }
+
+    fn line_of<'a>(out: &'a str, name: &str) -> &'a str {
+        out.lines()
+            .find(|l| l.starts_with(&format!("- {name}: ")))
+            .unwrap_or_else(|| panic!("no line for {name} in {out}"))
+    }
+
+    /// A bumped package carries no mark, a new one carries NEW, and an untouched one is absent.
+    fn assert_bump_and_new(out: &str, bumped: (&str, &str), new: &str) {
+        let l = line_of(out, bumped.0);
+        assert!(l.contains(bumped.1) && !l.ends_with(" NEW"), "{l}");
+        assert!(line_of(out, new).ends_with(" NEW"), "{out}");
+        assert_eq!(new_names(out), BTreeSet::from([new.to_owned()]), "{out}");
+    }
+
+    #[test]
+    fn cargo_lock_marks_a_new_package_and_not_a_bump() {
+        let old = "[[package]]\nname = \"serde\"\nversion = \"1.0.1\"\n\n[[package]]\nname = \"same\"\nversion = \"2.0.0\"\n";
+        let new = "[[package]]\nname = \"serde\"\nversion = \"1.0.2\"\n\n[[package]]\nname = \"same\"\nversion = \"2.0.0\"\n\n[[package]]\nname = \"fresh\"\nversion = \"0.1.0\"\n";
+        let out = changes(&[("Cargo.lock", old)], &[("Cargo.lock", new)]);
+        assert_bump_and_new(&out, ("serde", "1.0.1 -> 1.0.2"), "fresh");
+        assert!(!out.contains("same"));
+    }
+
+    #[test]
+    fn cargo_toml_workspace_and_target_dependencies() {
+        let old = "[workspace.dependencies]\nserde = \"1.0.1\"\n\n[target.'cfg(unix)'.dependencies]\nlibc = { version = \"0.2.1\", features = [\"x\"] }\n";
+        let new = "[workspace.dependencies]\nserde = \"1.0.2\"\nnewdep = \"0.3.0\"\n\n[target.'cfg(unix)'.dependencies]\nlibc = { version = \"0.2.2\", features = [\"x\"] }\n";
+        // The lock file of the base holds serde and libc, so the bumps are unmarked.
+        let lock = "[[package]]\nname = \"serde\"\nversion = \"1.0.1\"\n\n[[package]]\nname = \"libc\"\nversion = \"0.2.1\"\n";
+        let out = changes(
+            &[("Cargo.toml", old), ("Cargo.lock", lock)],
+            &[("Cargo.toml", new), ("Cargo.lock", lock)],
+        );
+        assert_bump_and_new(&out, ("serde", "1.0.1 -> 1.0.2"), "newdep");
+        let l = line_of(&out, "libc");
+        assert!(l.contains("0.2.1 -> 0.2.2") && !l.ends_with(" NEW"), "{l}");
+        // A new package of a target table is marked too.
+        let new2 = format!("{new}\n[target.'cfg(windows)'.dependencies]\nwinapi = \"0.3.9\"\n");
+        let out = changes(
+            &[("Cargo.toml", old), ("Cargo.lock", lock)],
+            &[("Cargo.toml", &new2), ("Cargo.lock", lock)],
+        );
+        assert!(line_of(&out, "winapi").ends_with(" NEW"), "{out}");
+    }
+
+    #[test]
+    fn bun_lock_marks_a_new_package_and_not_a_bump() {
+        let old = "{\n  \"lockfileVersion\": 1,\n  \"packages\": {\n    \"left-pad\": [\"left-pad@1.0.0\", \"\", {}, \"sha512-a\"],\n  }\n}\n";
+        let new = "{\n  \"lockfileVersion\": 1,\n  \"packages\": {\n    \"left-pad\": [\"left-pad@1.1.0\", \"\", {}, \"sha512-b\"],\n    \"@scope/fresh\": [\"@scope/fresh@2.0.0\", \"\", {}, \"sha512-c\"],\n  }\n}\n";
+        let out = changes(&[("bun.lock", old)], &[("bun.lock", new)]);
+        assert_bump_and_new(&out, ("left-pad", "1.0.0 -> 1.1.0"), "@scope/fresh");
+    }
+
+    #[test]
+    fn package_lock_marks_a_new_package_and_not_a_bump() {
+        let old = r#"{"packages":{"":{"name":"app"},"node_modules/chalk":{"version":"4.0.0"}}}"#;
+        let new = r#"{"packages":{"":{"name":"app"},"node_modules/chalk":{"version":"4.1.0"},"node_modules/chalk/node_modules/fresh":{"version":"1.0.0"}}}"#;
+        let out = changes(&[("package-lock.json", old)], &[("package-lock.json", new)]);
+        assert_bump_and_new(&out, ("chalk", "4.0.0 -> 4.1.0"), "fresh");
+    }
+
+    #[test]
+    fn package_json_marks_a_new_package_and_not_a_bump() {
+        let old = r#"{"dependencies":{"chalk":"^4.0.0"},"devDependencies":{"jest":"^29.0.0"}}"#;
+        let new = r#"{"dependencies":{"chalk":"^4.1.0"},"devDependencies":{"jest":"^29.0.0","fresh":"^1.0.0"}}"#;
+        // The lock file of the base holds chalk, so the bump is not new.
+        let lock = r#"{"packages":{"node_modules/chalk":{"version":"4.0.0"}}}"#;
+        let out = changes(
+            &[("package.json", old), ("package-lock.json", lock)],
+            &[("package.json", new), ("package-lock.json", lock)],
+        );
+        assert_bump_and_new(&out, ("chalk", "^4.0.0 -> ^4.1.0"), "fresh");
+        assert!(!out.contains("jest"));
+    }
+
+    #[test]
+    fn workflow_marks_a_new_action_and_not_a_repin() {
+        let old = "jobs:\n  a:\n    steps:\n      - uses: actions/checkout@111 # v3\n";
+        let new = "jobs:\n  a:\n    steps:\n      - uses: actions/checkout@222 # v4\n      - uses: actions/cache@abc # v4\n      - uses: ./local\n";
+        let out = changes(
+            &[(".github/workflows/ci.yml", old)],
+            &[(".github/workflows/ci.yml", new)],
+        );
+        assert_bump_and_new(
+            &out,
+            ("actions/checkout", "111 # v3 -> 222 # v4"),
+            "actions/cache",
+        );
+    }
+
+    #[test]
+    fn recorded_reads_the_last_section_of_a_prompt() {
+        let prompt = format!("text\n{SECTION}\nPath: /a/b.md\nSHA-256: abc\n");
+        assert_eq!(
+            recorded(&prompt),
+            Some(("/a/b.md".to_owned(), "abc".to_owned()))
+        );
+        assert_eq!(recorded("text\n"), None);
+        assert_eq!(recorded(&format!("{SECTION}\nPath: /a\n")), None);
+    }
 }

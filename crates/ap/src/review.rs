@@ -926,7 +926,7 @@ const DEPENDABOT_ID: u64 = 49_699_333;
 /// The most commits of a pull request a Dependabot admission reads (`specs/ap/review.md` R9).
 const DEPENDABOT_COMMITS: usize = 250;
 const DEPENDABOT_PAGE: usize = 100;
-const DEPENDENCY_SECTION: &str = "\n## Dependency changes\n";
+const DEPENDENCY_SECTION: &str = crate::merge::dependencies::SECTION;
 
 fn not_dependabot(reason: &str) -> Failure {
     fail("author_not_dependabot", "author_family", json!(reason))

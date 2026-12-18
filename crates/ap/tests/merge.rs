@@ -3584,16 +3584,32 @@ fn r13_r14_withdraw_and_approve_guarded_overlap_without_bypass() {
     }
 }
 
+const DEPENDENCY_CHANGES: &str = "# Dependency changes\n\nbase: b\nhead: h\n\n## Cargo.lock\n\n- newcrate: (none) -> 0.1.0 NEW\n- serde: 1.0.1 -> 1.0.2\n\n## .github/workflows/ci.yml\n\n- actions/cache: (none) -> abc # v4 NEW\n- actions/checkout: 111 # v3 -> 222 # v4\n";
+
+/// The prompt of a Dependabot review: its text and the section that records `path` and the digest of `file`.
+fn dependabot_prompt(path: &Path, file: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let sha: String = Sha256::digest(file.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!(
+        "Review this head\n\n## Dependency changes\n\nPath: {}\nSHA-256: {sha}\n",
+        path.display()
+    )
+}
+
 /// A review of the bed that records `author_family` `dependabot`, with a `dependency-changes.md`
-/// beside its prompt in a directory of its own.
+/// beside its prompt in a directory of its own, named by the prompt's section with its digest.
 fn dependabot_review(bed: &mut Bed<'_>, repo: &BareRepo, key: &str, pr: u64, head: &str) {
     bed.add_accept_review(key, pr, head);
     let dir = repo.root.join(format!("task-{key}"));
     fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("prompt.md"), "Review this head\n").unwrap();
+    let file = dir.join("dependency-changes.md");
+    fs::write(&file, DEPENDENCY_CHANGES).unwrap();
     fs::write(
-        dir.join("dependency-changes.md"),
-        "# Dependency changes\n\nbase: b\nhead: h\n\n## Cargo.lock\n\n- newcrate: (none) -> 0.1.0 NEW\n- serde: 1.0.1 -> 1.0.2\n\n## .github/workflows/ci.yml\n\n- actions/cache: (none) -> abc # v4 NEW\n- actions/checkout: 111 # v3 -> 222 # v4\n",
+        dir.join("prompt.md"),
+        dependabot_prompt(&file, DEPENDENCY_CHANGES),
     )
     .unwrap();
     let review = bed.store.reviews.get_mut(key).unwrap();
@@ -3678,18 +3694,19 @@ fn r23_a_dependabot_head_needs_one_approve_naming_every_new_package_then_lands()
 
 // spec: specs/ap/merge.md#R24
 #[test]
-fn r23_a_dependabot_review_without_its_file_or_with_no_new_package_and_other_reviews() {
+fn r23_a_dependabot_review_whose_file_differs_from_its_record_or_marks_no_new_package_and_other_reviews() {
     let repo = BareRepo::new("r23b");
     let tip = repo.tip("main");
     let mut bed = Bed::new(&repo);
     bed.env_role = Some("lead".to_owned());
 
-    // The file cannot be read: no package is named, the approve is refused.
+    // The file cannot be read: the approve is refused `dependency_changes_differ`, nothing applied.
     let head1 = repo.commit_from("main", "dependabot/a", "a.txt", "a\n", "a");
     bed.add_pr(61, "dependabot/a", &head1, &tip);
     dependabot_review(&mut bed, &repo, "rev-61", 61, &head1);
     let dir = repo.root.join("task-rev-61");
-    fs::remove_file(dir.join("dependency-changes.md")).unwrap();
+    let file = dir.join("dependency-changes.md");
+    fs::remove_file(&file).unwrap();
     bed.set_commit_check_success();
     let m1 = bed.req(&req_body(61, &head1)).unwrap().value["merge"]
         .as_str()
@@ -3697,19 +3714,40 @@ fn r23_a_dependabot_review_without_its_file_or_with_no_new_package_and_other_rev
         .to_owned();
     bed.run_all().unwrap();
     assert_eq!(bed.store.merges[&m1]["detail"], "dependabot");
-    let e = bed
-        .approve(
-            &json!({"merge": m1, "agent": "lead", "session": "s", "reason": "anything at all"}),
-        )
-        .unwrap_err();
-    assert_eq!(e.code, "new_package_not_named");
+    let approve = json!({"merge": m1, "agent": "lead", "session": "s", "reason": "newcrate and actions/cache"});
+    let merges = bed.store.merges.len();
+    let e = bed.approve(&approve).unwrap_err();
+    assert_eq!((e.code, e.field.as_str()), ("dependency_changes_differ", "reason"));
+    assert_eq!(bed.store.merges.len(), merges);
 
-    // A file that marks nothing NEW needs only the approve turn: any reason lands it.
+    // Another digest is refused: the file is not the one the prompt's section records.
+    fs::write(&file, DEPENDENCY_CHANGES.replace("0.1.0", "0.1.1")).unwrap();
+    let e = bed.approve(&approve).unwrap_err();
+    assert_eq!(e.code, "dependency_changes_differ");
+    assert_eq!(e.detail, json!("sha256"));
+
+    // Another path is refused: a file of the prompt's own directory is read only when recorded.
+    let other = dir.join("elsewhere.md");
+    fs::write(&other, DEPENDENCY_CHANGES).unwrap();
     fs::write(
-        dir.join("dependency-changes.md"),
-        "# Dependency changes\n\n## Cargo.lock\n\n- serde: 1.0.1 -> 1.0.2\n",
+        dir.join("prompt.md"),
+        dependabot_prompt(&dir.join("gone.md"), DEPENDENCY_CHANGES),
     )
     .unwrap();
+    fs::write(&file, DEPENDENCY_CHANGES).unwrap();
+    let e = bed.approve(&approve).unwrap_err();
+    assert_eq!(e.code, "dependency_changes_differ");
+    assert_eq!(e.detail, json!("file"));
+    // A prompt with no section records no file at all.
+    fs::write(dir.join("prompt.md"), "Review this head\n").unwrap();
+    let e = bed.approve(&approve).unwrap_err();
+    assert_eq!(e.code, "dependency_changes_differ");
+    assert_eq!(bed.store.merges.len(), merges);
+
+    // A file that marks nothing NEW needs only the approve turn: any reason lands it.
+    let plain = "# Dependency changes\n\n## Cargo.lock\n\n- serde: 1.0.1 -> 1.0.2\n";
+    fs::write(&file, plain).unwrap();
+    fs::write(dir.join("prompt.md"), dependabot_prompt(&file, plain)).unwrap();
     let app = bed
         .approve(&json!({"merge": m1, "agent": "lead", "session": "s", "reason": "bumps read"}))
         .unwrap();

@@ -763,21 +763,26 @@ fn execute_approve(
 }
 
 /// The packages and actions the review's `dependency-changes.md` marks NEW that `reason` does not
-/// name (`specs/ap/merge.md` R24). A file that cannot be read names every package unread: refused.
+/// name (`specs/ap/merge.md` R24). The file is read only from the path the review's prompt section
+/// records, and only when its SHA-256 is the one that section records: else `dependency_changes_differ`.
 fn unnamed_new_packages(
     s: &mut impl System,
     review: &Value,
     reason: &str,
 ) -> Result<Vec<String>, Failure> {
-    let unreadable = || fail("new_package_not_named", "reason", json!("unreadable"));
-    let prompt = review["prompt"].as_str().ok_or_else(unreadable)?;
-    let dir = prompt.rsplit_once('/').map_or("", |(d, _)| d);
-    let path = format!("{dir}/{}", dependencies::FILE);
-    let text = s
-        .read(&path)
+    let differ = |detail: &str| fail("dependency_changes_differ", "reason", json!(detail));
+    let prompt = review["prompt"].as_str().ok_or_else(|| differ("prompt"))?;
+    let prompt_text = s
+        .read(prompt)
         .ok()
         .and_then(|b| String::from_utf8(b).ok())
-        .ok_or_else(unreadable)?;
+        .ok_or_else(|| differ("prompt"))?;
+    let (path, sha256) = dependencies::recorded(&prompt_text).ok_or_else(|| differ("section"))?;
+    let bytes = s.read(&path).map_err(|_| differ("file"))?;
+    if digest(&bytes) != sha256 {
+        return Err(differ("sha256"));
+    }
+    let text = String::from_utf8(bytes).map_err(|_| differ("file"))?;
     Ok(dependencies::new_names(&text)
         .into_iter()
         .filter(|name| !dependencies::names(reason, name))
