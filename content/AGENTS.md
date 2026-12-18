@@ -1,10 +1,10 @@
 # Shared agent instructions
 
-Source: `content/` (`specs/content/agents-file.md`). Source only; never edit pointers.
+Source: `content/` in `lifecycle-platform` (`specs/content/agents-file.md`). Edit source only; never edit pointers.
 
 ## 1. Who decides
 
-- User words bind; corrections/stops override.
+- User words bind; corrections/stops override prior decisions.
 - Complete short words, state reading in sentence 1, proceed reversibly within holds; follow `lead` as Lead.
 - Workers stay in scope; report unholdable rules instead of weakening them.
 - Tools, servers, CLI names or memory grant no permission; re-read limits after reset.
@@ -48,7 +48,7 @@ If a request skips a stage with no record, name it in one line, ask its question
 ## 6. The user's standing limits
 
 - Public repos/outputs: never print/write credentials or commit PII, student text, or private data; local workspace reads follow user authorization.
-- Models: `/etc/agent-platform/policy.json`; `agy-a` (`neon`/`carbon`) designs; Claude/Codex review-only; `ap-batch-vertex` (`neon`/`helium`, non-PII); `ap-archive`.
+- Models: `/etc/agent-platform/policy.json` only; Claude/Codex review-only.
 - Languages (`p04-03`): Rust, TypeScript, Python first-class; migrate to Rust only on measured ROI.
 - Long-term memory off until deployed anew: call no memory tool; keyed/stateful facts in store.
 
