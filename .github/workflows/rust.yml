@@ -1,4 +1,4 @@
-name: Rust
+name: CI
 # A dispatched run (specs/ap/ci.md R10) is named for its pull request and head; other runs keep a name of their own:
 # the pull request's title, else the pushed commit's message, else the workflow's name.
 run-name: ${{ github.event_name == 'workflow_dispatch' && format('rust pr {0} {1}', inputs.pull_request, inputs.head) || github.event.pull_request.title || github.event.head_commit.message || github.workflow }}
