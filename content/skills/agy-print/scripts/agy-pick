@@ -2,8 +2,8 @@
 """agy-pick: choose the Antigravity (agy) model, effort and account for one headless run.
 
 Usage:
-  agy-pick --task <extract|bounded|debug|review|design> [--family helium|neon] [--effort low|medium|high|xhigh] [--account <label|home>]
-  agy-pick <model> [--account <label|home>]
+  agy-pick --task <extract|bounded|debug|review|design> [--family helium|neon|carbon] [--effort low|medium|high|xhigh] [--floor <frac>] [--account <label|home>]
+  agy-pick <model> [--floor <frac>] [--account <label|home>]
 
 Task classes are distinct from effort levels:
   extract -> (helium, low)    bounded -> (helium, medium)   debug -> (helium, high)
@@ -14,8 +14,8 @@ Override family (--family) or effort (--effort low|medium|high|xhigh); models.al
 Reads agy accounts of /etc/agent-platform/policy.json (key "agy", in policy order), reads each account's quota
 with "agy usage --json" in a throwaway HOME holding only a copy of the OAuth token, and answers ONE JSON line:
   {"status":"ok","account":"a","home":"/root/.agy-accounts/a","model":...,"effort":...,
-   "task":...,"family":...,"group":...,"weekly":0.80,"five_hour":0.19,"min_weekly":0.02,"reason":...,"accounts":[...]}
-An account is usable when weekly > AGY_PICK_MIN_WEEKLY (default 0.02 = 98% cap) and 5h > 0 (absent 5h does not
+   "task":...,"family":...,"group":...,"weekly":0.80,"five_hour":0.19,"min_weekly":0.0,"reason":...,"accounts":[...]}
+An account is usable when weekly > floor (--floor else AGY_PICK_MIN_WEEKLY, default 0.0) and 5h > 0 (absent 5h does not
 limit). Largest weekly share wins; ties go to policy order. Forced --account also stops with "exhausted" (exit 3)
 when at/below floor or unreadable. Refusals: "refused" (exit 2). Never prints tokens.
 Test hooks: AGY_PICK_POLICY, AGY_PICK_AGY, AGY_PICK_MIN_WEEKLY.
@@ -36,6 +36,7 @@ TASK_ROUTES = {
 FAMILIES = {
     "helium": "gemini-helium-",
     "neon": "gemini-4-neon-",
+    "carbon": "gemini-4-carbon-",
 }
 EFFORTS = ("low", "medium", "high", "xhigh")
 RETIRED_PREFIXES = ("gemini-4-hydrogen-",)
@@ -70,8 +71,8 @@ def family_of(model):
     return None
 
 
-def parse_min_weekly():
-    raw = os.environ.get("AGY_PICK_MIN_WEEKLY", "0.02")
+def parse_min_weekly(override=None):
+    raw = os.environ.get("AGY_PICK_MIN_WEEKLY", "0.0") if override is None else override
     try:
         val = float(raw)
     except ValueError:
@@ -82,10 +83,10 @@ def parse_min_weekly():
 
 
 def parse_args(argv):
-    USAGE = "agy-pick (--task <extract|bounded|debug|review|design> [--family helium|neon] [--effort low|medium|high|xhigh] | <model>) [--account <label|home>]"
+    USAGE = "agy-pick (--task <extract|bounded|debug|review|design> [--family helium|neon|carbon] [--effort low|medium|high|xhigh] | <model>) [--floor <frac>] [--account <label|home>]"
     if not argv:
         refuse("usage", USAGE)
-    model = task = family = effort = forced = None
+    model = task = family = effort = forced = floor = None
     i = 0
     if argv[0] == "--task":
         if len(argv) < 2 or argv[1] not in TASK_ROUTES:
@@ -109,6 +110,11 @@ def parse_args(argv):
                 refuse("usage", USAGE)
             effort = argv[i + 1]
             i += 2
+        elif argv[i] == "--floor":
+            if floor is not None or i + 1 >= len(argv):
+                refuse("usage", USAGE)
+            floor = argv[i + 1]
+            i += 2
         elif argv[i] == "--account":
             if forced is not None or i + 1 >= len(argv):
                 refuse("usage", USAGE)
@@ -121,7 +127,7 @@ def parse_args(argv):
     else:
         family = family_of(model)
         effort = effort_of(model)
-    return model, task, family, effort, forced
+    return model, task, family, effort, forced, floor
 
 
 def usage(home):
@@ -169,8 +175,8 @@ def usage(home):
 
 
 def main(argv):
-    model, task, family, effort, forced = parse_args(argv)
-    min_weekly = parse_min_weekly()
+    model, task, family, effort, forced, floor = parse_args(argv)
+    min_weekly = parse_min_weekly(floor)
     if any(model.startswith(p) for p in RETIRED_PREFIXES):
         refuse("model_retired", model)
     try:
