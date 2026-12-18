@@ -639,15 +639,18 @@ pub(crate) fn config(policy: &Value) -> Result<Option<QuotaRouting>, Failure> {
         .ok_or_else(|| {
             policy_invalid(
                 "quota_routing.tiers",
-                "is not a non-empty object of large/medium tiers",
+                "is not a non-empty object of large/medium/review_large/review_medium tiers",
             )
         })?;
     let mut tiers = BTreeMap::new();
     for (tier_name, list) in tiers_obj {
-        if !matches!(tier_name.as_str(), "large" | "medium") {
+        if !matches!(
+            tier_name.as_str(),
+            "large" | "medium" | "review_large" | "review_medium"
+        ) {
             return Err(policy_invalid(
                 &format!("quota_routing.tiers.{tier_name}"),
-                "must be large or medium",
+                "must be large, medium, review_large or review_medium",
             ));
         }
         let arr = list
@@ -727,11 +730,42 @@ fn family_tier(model: &str) -> Option<&'static str> {
     }
 }
 
-fn tier_for<'a>(cfg: &'a QuotaRouting, runtime: &str, model: &str) -> Option<&'a [RouteCandidate]> {
-    for list in cfg.tiers.values() {
-        if list
-            .iter()
-            .any(|c| c.runtime == runtime && c.model == model)
+fn is_review_role(role: &str) -> bool {
+    role == "reviewer"
+}
+
+fn tier_for<'a>(
+    cfg: &'a QuotaRouting,
+    role: &str,
+    runtime: &str,
+    model: &str,
+) -> Option<&'a [RouteCandidate]> {
+    if is_review_role(role) {
+        for name in ["review_large", "review_medium"] {
+            if let Some(list) = cfg.tiers.get(name)
+                && list
+                    .iter()
+                    .any(|c| c.runtime == runtime && c.model == model)
+            {
+                return Some(list.as_slice());
+            }
+        }
+        if let Some(base) = family_tier(model) {
+            let review_name = if base == "large" {
+                "review_large"
+            } else {
+                "review_medium"
+            };
+            if let Some(list) = cfg.tiers.get(review_name) {
+                return Some(list.as_slice());
+            }
+        }
+    }
+    for name in ["large", "medium"] {
+        if let Some(list) = cfg.tiers.get(name)
+            && list
+                .iter()
+                .any(|c| c.runtime == runtime && c.model == model)
         {
             return Some(list.as_slice());
         }
@@ -1018,7 +1052,7 @@ fn select_route(
     if !matches!(requested.runtime.as_str(), "claude" | "agy" | "codex") {
         return requested.clone();
     }
-    let Some(candidates) = tier_for(cfg, &requested.runtime, &requested.model) else {
+    let Some(candidates) = tier_for(cfg, role, &requested.runtime, &requested.model) else {
         return requested.clone();
     };
     let own = RouteCandidate {
@@ -1243,7 +1277,7 @@ pub(crate) fn select_judged_route(
         });
     };
     if !matches!(requested.runtime.as_str(), "claude" | "agy" | "codex")
-        || tier_for(&cfg, &requested.runtime, &requested.model).is_none()
+        || tier_for(&cfg, role, &requested.runtime, &requested.model).is_none()
     {
         let same_family = judged(requested).map(|f| {
             let snapshot = report_with_store(s, policy, store);
@@ -1830,15 +1864,190 @@ mod tests {
         ))
         .expect("shipped policy parses");
         let cfg = config(&pol).expect("quota_routing valid").expect("some");
-        let med = tier_for(&cfg, "agy", "gemini-helium-medium").expect("medium tier");
+        let med =
+            tier_for(&cfg, "implementer", "agy", "gemini-helium-medium").expect("medium tier");
         assert!(
             med.iter()
                 .any(|c| c.runtime == "codex" && c.model == "gpt-6.2-sol" && c.effort == "medium"),
             "medium tier lacks codex gpt-6.2-sol medium fallback: {med:?}"
         );
         // Document current lookup precedence: tier_for matches (runtime, model) without effort, so codex hits large first.
-        let codex_hit = tier_for(&cfg, "codex", "gpt-6.2-sol").expect("codex tier");
+        let codex_hit = tier_for(&cfg, "implementer", "codex", "gpt-6.2-sol").expect("codex tier");
         assert!(codex_hit.iter().any(|c| c.effort == "high"));
+    }
+
+    // spec: specs/ap/policy.md#R22
+    #[test]
+    fn quota_routing_split_review_tiers_validation_and_rejection() {
+        let mut pol = sample_quota_policy();
+        pol["quota_routing"]["tiers"]["review_large"] = json!([
+            {"runtime": "codex", "model": "gpt-6.2-sol", "effort": "high"},
+            {"runtime": "agy", "model": "gemini-4-neon-high", "effort": "high"}
+        ]);
+        pol["quota_routing"]["tiers"]["review_medium"] = json!([
+            {"runtime": "codex", "model": "gpt-6.1-terra", "effort": "medium"},
+            {"runtime": "agy", "model": "gemini-4-hydrogen-high", "effort": "high"}
+        ]);
+        let parsed = config(&pol)
+            .expect("split review tiers valid")
+            .expect("some");
+        assert_eq!(parsed.tiers["review_large"].len(), 2);
+        assert_eq!(parsed.tiers["review_medium"].len(), 2);
+
+        // Unknown tier key is strictly rejected.
+        for bad_name in ["small", "review", "review_small", "reviewer_large"] {
+            let mut bad = sample_quota_policy();
+            bad["quota_routing"]["tiers"][bad_name] = json!([
+                {"runtime": "claude", "model": "opus", "effort": "high"}
+            ]);
+            let err = config(&bad).unwrap_err();
+            assert_eq!(
+                (err.code, err.field.as_str()),
+                ("policy_invalid", "policy"),
+                "for tier {bad_name}"
+            );
+            assert_eq!(
+                err.detail.as_str().unwrap(),
+                format!(
+                    "quota_routing.tiers.{bad_name} must be large, medium, review_large or review_medium"
+                ),
+                "for tier {bad_name}"
+            );
+        }
+
+        // Empty array and disallowed model in review_large are rejected.
+        let mut empty_review = pol.clone();
+        empty_review["quota_routing"]["tiers"]["review_large"] = json!([]);
+        let err = config(&empty_review).unwrap_err();
+        assert_eq!(err.code, "policy_invalid");
+        assert!(
+            err.detail
+                .as_str()
+                .unwrap()
+                .starts_with("quota_routing.tiers.review_large")
+        );
+
+        let mut bad_model = pol.clone();
+        bad_model["quota_routing"]["tiers"]["review_medium"][0]["model"] = json!("unknown-model");
+        let err = config(&bad_model).unwrap_err();
+        assert_eq!(err.code, "policy_invalid");
+        assert!(
+            err.detail
+                .as_str()
+                .unwrap()
+                .starts_with("quota_routing.tiers.review_medium[0].model")
+        );
+
+        // Invalid effort (xhigh) in review_large is rejected.
+        let mut bad_effort = pol;
+        bad_effort["quota_routing"]["tiers"]["review_large"][0]["effort"] = json!("xhigh");
+        let err = config(&bad_effort).unwrap_err();
+        assert_eq!(err.code, "policy_invalid");
+        assert!(
+            err.detail
+                .as_str()
+                .unwrap()
+                .starts_with("quota_routing.tiers.review_large[0].effort")
+        );
+    }
+
+    // spec: specs/ap/policy.md#R22
+    #[test]
+    fn tier_for_distinguishes_review_and_non_review_when_split_tiers_present() {
+        let mut pol = sample_quota_policy();
+        pol["quota_routing"]["tiers"]["review_large"] = json!([
+            {"runtime": "codex", "model": "gpt-6.2-sol", "effort": "high"},
+            {"runtime": "agy", "model": "gemini-4-neon-high", "effort": "high"}
+        ]);
+        pol["quota_routing"]["tiers"]["review_medium"] = json!([
+            {"runtime": "codex", "model": "gpt-6.1-terra", "effort": "medium"},
+            {"runtime": "agy", "model": "gemini-4-hydrogen-high", "effort": "high"}
+        ]);
+        let cfg = config(&pol).expect("valid").expect("some");
+
+        // Reviewer requesting claude/opus (in large, not review_large) uses family fallback to review_large.
+        let rev_large = tier_for(&cfg, "reviewer", "claude", "opus").expect("reviewer large tier");
+        assert_eq!(rev_large.len(), 2);
+        assert_eq!(rev_large[0].runtime, "codex");
+        assert_eq!(rev_large[0].model, "gpt-6.2-sol");
+
+        // Reviewer requesting claude/sonnet uses family fallback to review_medium.
+        let rev_med = tier_for(&cfg, "reviewer", "claude", "sonnet").expect("reviewer medium tier");
+        assert_eq!(rev_med.len(), 2);
+        assert_eq!(rev_med[0].runtime, "codex");
+        assert_eq!(rev_med[0].model, "gpt-6.1-terra");
+
+        // Non-reviewer (implementer/writer) requesting claude/opus uses base large tier.
+        let impl_large =
+            tier_for(&cfg, "implementer", "claude", "opus").expect("implementer large tier");
+        assert_eq!(impl_large.len(), 3);
+        assert_eq!(impl_large[0].runtime, "agy");
+        let writer_large = tier_for(&cfg, "writer", "claude", "opus").expect("writer large tier");
+        assert_eq!(writer_large.len(), 3);
+
+        // Legacy policy without review_* tiers falls back to large/medium for reviewer too.
+        let legacy_cfg = config(&sample_quota_policy())
+            .expect("valid")
+            .expect("some");
+        let legacy_rev =
+            tier_for(&legacy_cfg, "reviewer", "claude", "opus").expect("legacy reviewer tier");
+        assert_eq!(legacy_rev.len(), 3);
+        assert_eq!(legacy_rev[0].runtime, "agy");
+
+        // Partial split (only review_large): reviewer large uses review_large, reviewer medium falls back to medium.
+        let mut partial = sample_quota_policy();
+        partial["quota_routing"]["tiers"]["review_large"] = json!([
+            {"runtime": "codex", "model": "gpt-6.2-sol", "effort": "high"}
+        ]);
+        let partial_cfg = config(&partial).expect("valid").expect("some");
+        assert_eq!(
+            tier_for(&partial_cfg, "reviewer", "claude", "opus")
+                .expect("review_large")
+                .len(),
+            1
+        );
+        assert_eq!(
+            tier_for(&partial_cfg, "reviewer", "claude", "sonnet")
+                .expect("fallback medium")
+                .len(),
+            3
+        );
+    }
+
+    // spec: specs/ap/policy.md#R22
+    #[test]
+    fn select_route_uses_review_tiers_only_for_reviewer_role() {
+        let mut pol = sample_quota_policy();
+        pol["quota_routing"]["tiers"]["review_large"] = json!([
+            {"runtime": "codex", "model": "gpt-6.2-sol", "effort": "high"}
+        ]);
+        let cfg = config(&pol).expect("valid").expect("some");
+        let snap = json!({"accounts": [
+            {"runtime": "claude", "account": "/claude-a", "windows": [
+                {"window": "five_hour", "remaining_percent": 0.0}
+            ]},
+            {"runtime": "agy", "account": "/agy-a", "windows": [
+                {"pool": "Gemini Models", "window": "5h", "remaining_percent": 90.0, "disabled": false}
+            ]},
+            {"runtime": "codex", "account": "/codex-a", "windows": [
+                {"pool": "codex", "window": "primary", "remaining_percent": 50.0}
+            ]}
+        ]});
+        let req = SelectedRoute {
+            runtime: "claude".into(),
+            model: "opus".into(),
+            effort: "high".into(),
+            accounts: vec!["/claude-a".into()],
+        };
+        // Reviewer picks from review_large (codex at 50%), not large (agy at 90%).
+        let rev = select_route(&pol, &cfg, &snap, "reviewer", &req, None, |_| false);
+        assert_eq!(rev.runtime, "codex");
+        assert_eq!(rev.model, "gpt-6.2-sol");
+
+        // Implementer picks from large (agy at 90%), not review_large.
+        let imp = select_route(&pol, &cfg, &snap, "implementer", &req, None, |_| false);
+        assert_eq!(imp.runtime, "agy");
+        assert_eq!(imp.model, "gemini-4-neon-high");
     }
 
     // spec: specs/ap/policy.md#R22
