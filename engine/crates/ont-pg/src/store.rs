@@ -519,6 +519,9 @@ impl PgStore {
             .map_err(pg)?;
             Ok(true)
         })();
+        // DDL may drop and recreate views; discard cached statements so later
+        // queries never hit 0A000 (cached plan must not change result type).
+        c.clear_prepared();
         match run {
             Ok(true) => {
                 c.commit().map_err(pg)?;
@@ -809,9 +812,14 @@ impl Reader<'_> {
         c.query(sql, params).map_err(pg)
     }
 
+    fn qp(&self, sql: &str, params: &[PgParam]) -> Result<PgRows, Refusal> {
+        let mut c = self.conn.try_borrow_mut().map_err(|_| failure())?;
+        c.query_prepared(sql, params).map_err(pg)
+    }
+
     fn history_rows(&self, tail: &str, params: &[PgParam]) -> Result<Vec<HistoryRow>, Refusal> {
         let sql = format!("{} {tail}", ROW_SQL.replace("{s}", self.s));
-        let rows = self.q(&sql, params)?;
+        let rows = self.qp(&sql, params)?;
         let mut out = Vec::with_capacity(rows.rows.len());
         for r in &rows.rows {
             out.push(history_row(r, 0, self.domain)?);
@@ -820,7 +828,7 @@ impl Reader<'_> {
     }
 
     fn head(&self, object_type: &str, key: &str) -> Result<Option<Head>, Refusal> {
-        let rows = self.q(
+        let rows = self.qp(
             &format!(
                 "SELECT fields::text,revision,sequence,scope,retracted FROM {}.heads WHERE type=$1 AND key=$2",
                 self.s
@@ -847,7 +855,7 @@ impl Reader<'_> {
         let types: Vec<&str> = keys.iter().map(|(t, _)| *t).collect();
         let names: Vec<&str> = keys.iter().map(|(_, k)| *k).collect();
         let s = self.s;
-        let rows = self.q(
+        let rows = self.qp(
             &format!(
                 "SELECT k.i,hd.fields::text,hd.revision,hd.sequence,hd.scope,hd.retracted,\
                  h.sequence,h.type,h.key,h.revision,h.source_revision,h.observed_at,h.fresh_until,\
@@ -906,7 +914,7 @@ impl Reader<'_> {
     }
 
     fn head_access(&self, object_type: &str, key: &str) -> Result<Option<HeadAccess>, Refusal> {
-        let rows = self.q(
+        let rows = self.qp(
             &format!(
                 "SELECT scope,retracted FROM {}.heads WHERE type=$1 AND key=$2",
                 self.s
@@ -931,7 +939,7 @@ impl Reader<'_> {
     ) -> Result<Vec<HeadAccess>, Refusal> {
         let s = self.s;
         let rows = match after_key {
-            Some(after) => self.q(
+            Some(after) => self.qp(
                 &format!("SELECT key,scope,retracted FROM {s}.heads WHERE type=$1 AND key>$2 ORDER BY key LIMIT $3"),
                 &[
                     PgParam::text(object_type),
@@ -939,7 +947,7 @@ impl Reader<'_> {
                     PgParam::int8(limit_i64(limit)),
                 ],
             )?,
-            None => self.q(
+            None => self.qp(
                 &format!("SELECT key,scope,retracted FROM {s}.heads WHERE type=$1 ORDER BY key LIMIT $2"),
                 &[PgParam::text(object_type), PgParam::int8(limit_i64(limit))],
             )?,
@@ -957,7 +965,7 @@ impl Reader<'_> {
     }
 
     fn live_keys(&self, object_type: &str, limit: usize) -> Result<Vec<String>, Refusal> {
-        let rows = self.q(
+        let rows = self.qp(
             &format!(
                 "SELECT key FROM {}.heads WHERE type=$1 AND NOT retracted ORDER BY key LIMIT $2",
                 self.s
@@ -978,18 +986,19 @@ impl Reader<'_> {
         }
         let s = self.s;
         let view = quoted(&pg_ident(&format!("object_{object_type}")));
+        let part = quoted(&pg_ident(&format!("heads_t_{object_type}")));
         let head = format!(
             "SELECT o._key, o._scope, hd.fields::text, hi.coverage, hi.fresh_until, hi.schema_version, si.sha256 \
-             FROM {s}.{view} o JOIN {s}.heads hd ON hd.sequence=o._sequence \
+             FROM {s}.{view} o JOIN {s}.{part} hd ON hd.key=o._key \
              JOIN {s}.history hi ON hi.sequence=o._sequence \
              JOIN {s}.schema_installs si ON si.version=hi.schema_version"
         );
         let rows = match after_key {
-            Some(after) => self.q(
+            Some(after) => self.qp(
                 &format!("{head} WHERE o._key > $1 ORDER BY o._key LIMIT $2"),
                 &[PgParam::text(after), PgParam::int8(limit_i64(limit))],
             )?,
-            None => self.q(
+            None => self.qp(
                 &format!("{head} ORDER BY o._key LIMIT $1"),
                 &[PgParam::int8(limit_i64(limit))],
             )?,
@@ -1306,7 +1315,7 @@ pub fn bounded_select(
     let max = u32::try_from(MAX_SELECT_ROWS + 1).unwrap_or(u32::MAX);
     let answer = conn
         .batch_execute(&format!("SET LOCAL statement_timeout = {timeout_ms}"))
-        .and_then(|()| conn.query_bounded(sql, params, max));
+        .and_then(|()| conn.query_bounded_prepared(sql, params, max));
     let restored = conn
         .rollback_to_savepoint(SELECT_SAVEPOINT)
         .and_then(|()| conn.release_savepoint(SELECT_SAVEPOINT));
@@ -1579,13 +1588,17 @@ impl<'a> PgWrite<'a> {
         self.rd().q(sql, params)
     }
 
+    fn qp(&self, sql: &str, params: &[PgParam]) -> Result<PgRows, Refusal> {
+        self.rd().qp(sql, params)
+    }
+
     fn exists(&self, sql: &str, params: &[PgParam]) -> Result<bool, Refusal> {
-        let rows = self.q(sql, params)?;
+        let rows = self.qp(sql, params)?;
         boolean(rows.rows.first().ok_or_else(failure)?, 0)
     }
 
     fn returning(&self, sql: &str, params: &[PgParam]) -> Result<i64, Refusal> {
-        let rows = self.q(sql, params)?;
+        let rows = self.qp(sql, params)?;
         int(rows.rows.first().ok_or_else(failure)?, 0)
     }
 
@@ -1665,7 +1678,7 @@ impl<'a> PgWrite<'a> {
                 PgParam::int8(to_i64(self.pin.version)?),
             ],
         )?;
-        self.q(
+        self.qp(
             &format!("INSERT INTO {s}.heads(type,key,fields,revision,sequence,scope,retracted) VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (type,key) DO UPDATE SET fields=excluded.fields,revision=excluded.revision,sequence=excluded.sequence,scope=excluded.scope,retracted=excluded.retracted"),
             &[
                 PgParam::text(object_type.clone()),
@@ -1683,7 +1696,7 @@ impl<'a> PgWrite<'a> {
     /// Whether `digest` is the `answer_sha256` of the newest earlier
     /// answered `fn_calls` row of the call (`specs/ont/fn.md` R43).
     fn repeats(&self, call: &FnCall, digest: &str) -> Result<bool, Refusal> {
-        let rows = self.q(
+        let rows = self.qp(
             &format!(
                 "SELECT answer_sha256 FROM {}.fn_calls WHERE function=$1 AND parameters_sha256=$2 AND outcome='answered' ORDER BY seq DESC LIMIT 1",
                 self.schema_q
@@ -1875,7 +1888,7 @@ impl DomainWrite for PgWrite<'_> {
             if !seen.insert(*sequence) {
                 return Err(refusal("unknown_edit"));
             }
-            let found = self.q(
+            let found = self.qp(
                 &format!("SELECT type,key,revision,change FROM {s}.history WHERE sequence=$1"),
                 &[PgParam::int8(*sequence)],
             )?;
@@ -1939,7 +1952,7 @@ impl DomainWrite for PgWrite<'_> {
         )?;
         for (ordinal, sequence) in row.edits.iter().enumerate() {
             let ordinal = i64::try_from(ordinal).map_err(|_| refusal("value_out_of_range"))?;
-            self.q(
+            self.qp(
                 &format!("INSERT INTO {s}.action_edits(action_seq,ordinal,history_sequence) VALUES ($1,$2,$3)"),
                 &[
                     PgParam::int8(seq),

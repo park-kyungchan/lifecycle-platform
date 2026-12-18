@@ -3,7 +3,7 @@
 //! R8, R35); offline.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use ont_pg::scram::{ScramClient, base64_decode, base64_encode, hi, hmac_sha256};
-use ont_pg::wire::{OID_TEXT, OID_UNKNOWN};
+use ont_pg::wire::{MAX_PREPARED_STATEMENTS, OID_TEXT, OID_UNKNOWN};
 use ont_pg::{Password, PgConfig, PgConn, PgError, PgParam, code_of};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
@@ -559,4 +559,270 @@ fn connects_over_unix_socket() {
     assert_eq!(tcp.code, "store_failure");
     assert_eq!(tcp.message, "cannot connect to the store");
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+fn cstr_at(b: &[u8], at: &mut usize) -> String {
+    let end = *at + b[*at..].iter().position(|x| *x == 0).unwrap();
+    let s = String::from_utf8(b[*at..end].to_vec()).unwrap();
+    *at = end + 1;
+    s
+}
+
+fn send_one_row(s: &mut impl Write, val: &str) {
+    send(
+        s,
+        b'T',
+        b"\x00\x01x\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x19\xff\xff\xff\xff\xff\xff\x00\x00",
+    );
+    let mut body = vec![0, 1];
+    body.extend_from_slice(&(val.len() as i32).to_be_bytes());
+    body.extend_from_slice(val.as_bytes());
+    send(s, b'D', &body);
+    send(s, b'C', b"SELECT 1\0");
+}
+
+// spec: specs/ont/store-pg.md#R4
+// spec: specs/ont/store-pg.md#R5
+#[test]
+fn prepared_cache_hits_separates_oids_and_handles_errors() {
+    let (port, server) = mock(|mut s| {
+        read_startup(&mut s);
+        after_auth(&mut s);
+        let mut batches: Vec<Vec<(u8, String)>> = Vec::new();
+        let mut cur: Vec<(u8, String)> = Vec::new();
+        let mut call = 0usize;
+        while let Some((tag, body)) = read_msg(&mut s) {
+            match tag {
+                b'P' => {
+                    let mut at = 0;
+                    let name = cstr_at(&body, &mut at);
+                    let sql = cstr_at(&body, &mut at);
+                    cur.push((b'P', format!("{name}:{sql}")));
+                }
+                b'B' => {
+                    let mut at = 0;
+                    cstr_at(&body, &mut at);
+                    let name = cstr_at(&body, &mut at);
+                    cur.push((b'B', name));
+                }
+                b'C' => {
+                    let mut at = 1;
+                    let name = cstr_at(&body, &mut at);
+                    cur.push((b'C', name));
+                }
+                b'S' => {
+                    call += 1;
+                    let has_parse = cur.iter().any(|(t, _)| *t == b'P');
+                    let has_close = cur.iter().any(|(t, _)| *t == b'C');
+                    if has_close {
+                        send(&mut s, b'3', &[]);
+                    }
+                    match call {
+                        // 1: miss, ok
+                        // 2: hit, ok (no Parse)
+                        // 3: different param_oid -> miss, ok
+                        1..=3 => {
+                            if has_parse {
+                                send(&mut s, b'1', &[]);
+                            }
+                            send(&mut s, b'2', &[]);
+                            send_one_row(&mut s, &format!("ok-{call}"));
+                            ready(&mut s, b'I');
+                        }
+                        // 4: Parse error (no ParseComplete!)
+                        4 => {
+                            send(&mut s, b'E', &error_body("42601", "syntax error"));
+                            ready(&mut s, b'I');
+                        }
+                        // 5: retry same bad SQL -> MUST re-Parse (not cached)
+                        5 => {
+                            if has_parse {
+                                send(&mut s, b'1', &[]);
+                            }
+                            send(&mut s, b'2', &[]);
+                            send_one_row(&mut s, "fixed");
+                            ready(&mut s, b'I');
+                        }
+                        // 6: Parse succeeds, Execute fails (must stay cached!)
+                        6 => {
+                            send(&mut s, b'1', &[]);
+                            send(&mut s, b'2', &[]);
+                            send(&mut s, b'E', &error_body("57014", "timeout"));
+                            ready(&mut s, b'I');
+                        }
+                        // 7: same SQL+oids -> cache hit (omits Parse!)
+                        7 => {
+                            assert!(!has_parse, "statement should be cached after ParseComplete");
+                            send(&mut s, b'2', &[]);
+                            send_one_row(&mut s, "after-exec-err");
+                            ready(&mut s, b'I');
+                        }
+                        // 8: after clear_prepared -> Close pipelined + Parse sent
+                        8 => {
+                            assert!(has_close, "clear_prepared should pipeline Close");
+                            assert!(has_parse, "clear_prepared should force Parse");
+                            send(&mut s, b'1', &[]);
+                            send(&mut s, b'2', &[]);
+                            send_one_row(&mut s, "after-clear");
+                            ready(&mut s, b'I');
+                        }
+                        _ => unreachable!("unexpected call {call}"),
+                    }
+                    batches.push(std::mem::take(&mut cur));
+                }
+                b'X' => break,
+                _ => {}
+            }
+        }
+        batches
+    });
+    let mut conn = PgConn::connect(&config(port)).unwrap();
+    // 1: miss
+    let r1 = conn
+        .query_prepared("SELECT $1", &[PgParam::text("a")])
+        .unwrap();
+    assert_eq!(r1.rows[0].get(0), Some("ok-1"));
+    // 2: hit
+    let r2 = conn
+        .query_prepared("SELECT $1", &[PgParam::text("b")])
+        .unwrap();
+    assert_eq!(r2.rows[0].get(0), Some("ok-2"));
+    // 3: different param_oid -> miss
+    let r3 = conn
+        .query_prepared("SELECT $1", &[PgParam::int8(1)])
+        .unwrap();
+    assert_eq!(r3.rows[0].get(0), Some("ok-3"));
+    // 4: Parse error -> not cached
+    let e4 = conn.query_prepared("BAD SQL", &[]).unwrap_err();
+    assert_eq!(e4.sqlstate.as_deref(), Some("42601"));
+    // 5: re-Parses
+    let r5 = conn.query_prepared("BAD SQL", &[]).unwrap();
+    assert_eq!(r5.rows[0].get(0), Some("fixed"));
+    // 6: ParseComplete then Execute error -> stays cached
+    let e6 = conn.query_prepared("SELECT 'slow'", &[]).unwrap_err();
+    assert_eq!(e6.sqlstate.as_deref(), Some("57014"));
+    // 7: cache hit
+    let r7 = conn.query_prepared("SELECT 'slow'", &[]).unwrap();
+    assert_eq!(r7.rows[0].get(0), Some("after-exec-err"));
+    // 8: clear_prepared pipelines Close for all cached statements and re-Parses
+    conn.clear_prepared();
+    let r8 = conn.query_prepared("SELECT 'slow'", &[]).unwrap();
+    assert_eq!(r8.rows[0].get(0), Some("after-clear"));
+    drop(conn);
+    let batches = server.join().unwrap();
+    assert!(batches[0].iter().any(|(t, _)| *t == b'P'));
+    assert!(!batches[1].iter().any(|(t, _)| *t == b'P'));
+    assert_eq!(batches[0][0].1, "ont_s1:SELECT $1");
+    assert_eq!(batches[1][0].1, "ont_s1");
+    assert!(batches[2].iter().any(|(t, _)| *t == b'P'));
+    assert_eq!(batches[2][0].1, "ont_s2:SELECT $1");
+    assert!(batches[3].iter().any(|(t, _)| *t == b'P'));
+    assert!(batches[4].iter().any(|(t, _)| *t == b'P'));
+    assert!(batches[5].iter().any(|(t, _)| *t == b'P'));
+    assert!(!batches[6].iter().any(|(t, _)| *t == b'P'));
+    let closed_count = batches[7].iter().filter(|(t, _)| *t == b'C').count();
+    assert_eq!(closed_count, 4);
+}
+
+// spec: specs/ont/store-pg.md#R4
+#[test]
+fn prepared_cache_evicts_lru_and_retries_stale_once() {
+    let (port, server) = mock(|mut s| {
+        read_startup(&mut s);
+        after_auth(&mut s);
+        let mut closed = Vec::new();
+        let mut parses = Vec::new();
+        let mut cur: Vec<(u8, String)> = Vec::new();
+        let mut call = 0usize;
+        while let Some((tag, body)) = read_msg(&mut s) {
+            match tag {
+                b'P' => {
+                    let mut at = 0;
+                    let name = cstr_at(&body, &mut at);
+                    let sql = cstr_at(&body, &mut at);
+                    cur.push((b'P', format!("{name}:{sql}")));
+                    parses.push((call + 1, name, sql));
+                }
+                b'C' => {
+                    let mut at = 1;
+                    let name = cstr_at(&body, &mut at);
+                    cur.push((b'C', name.clone()));
+                    closed.push((call + 1, name));
+                }
+                b'S' => {
+                    call += 1;
+                    let has_parse = cur.iter().any(|(t, _)| *t == b'P');
+                    let has_close = cur.iter().any(|(t, _)| *t == b'C');
+                    if has_close {
+                        send(&mut s, b'3', &[]);
+                    }
+                    // Calls 1..=65: fill cache (64) + touch 0 + insert 64 (evicts 1).
+                    // Call 66: 26000 on hit -> 67 retry succeeds.
+                    // Call 68: 0A000 on hit -> 69 retry succeeds (with Close).
+                    // Call 70: 26000 -> 71 retry also 26000 -> returns error (no 2nd retry).
+                    match call {
+                        67 => {
+                            assert!(!has_parse, "expected hit on stmt_64");
+                            send(&mut s, b'E', &error_body("26000", "missing"));
+                            ready(&mut s, b'I');
+                        }
+                        69 => {
+                            assert!(!has_parse, "expected hit after 26000 retry");
+                            send(&mut s, b'E', &error_body("0A000", "plan changed"));
+                            ready(&mut s, b'I');
+                        }
+                        70 => {
+                            assert!(has_close, "0A000 retry must pipeline Close");
+                            assert!(has_parse);
+                            send(&mut s, b'1', &[]);
+                            send(&mut s, b'2', &[]);
+                            send_one_row(&mut s, "rebuilt");
+                            ready(&mut s, b'I');
+                        }
+                        71 | 72 => {
+                            send(&mut s, b'E', &error_body("26000", "still missing"));
+                            ready(&mut s, b'I');
+                        }
+                        _ => {
+                            if has_parse {
+                                send(&mut s, b'1', &[]);
+                            }
+                            send(&mut s, b'2', &[]);
+                            send_one_row(&mut s, "ok");
+                            ready(&mut s, b'I');
+                        }
+                    }
+                    cur.clear();
+                }
+                b'X' => break,
+                _ => {}
+            }
+        }
+        (closed, parses)
+    });
+    let mut conn = PgConn::connect(&config(port)).unwrap();
+    for i in 0..MAX_PREPARED_STATEMENTS {
+        conn.query_prepared(&format!("SELECT {i}"), &[]).unwrap();
+    }
+    // Touch SQL 0 so SQL 1 becomes LRU (call 65).
+    conn.query_prepared("SELECT 0", &[]).unwrap();
+    // Insert SQL 64 -> evicts ont_s2 ("SELECT 1") (call 66).
+    conn.query_prepared("SELECT 64", &[]).unwrap();
+    // 26000 on SELECT 64 -> retries once and succeeds (calls 67, 68).
+    assert_eq!(
+        conn.query_prepared("SELECT 64", &[]).unwrap().rows[0].get(0),
+        Some("ok")
+    );
+    // 0A000 on SELECT 64 -> queues Close, retries once and succeeds (calls 69, 70).
+    assert_eq!(
+        conn.query_prepared("SELECT 64", &[]).unwrap().rows[0].get(0),
+        Some("rebuilt")
+    );
+    // Double 26000 -> fails after single retry (calls 71, 72).
+    let err = conn.query_prepared("SELECT 64", &[]).unwrap_err();
+    assert_eq!(err.sqlstate.as_deref(), Some("26000"));
+    drop(conn);
+    let (closed, _) = server.join().unwrap();
+    assert_eq!(closed[0], (66, "ont_s2".to_string()));
+    assert!(closed.iter().any(|(c, _)| *c == 70));
 }

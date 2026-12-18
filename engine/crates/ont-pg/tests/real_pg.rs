@@ -11,8 +11,10 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use ont_core::schema::Schema;
 use ont_core::{Change, Coverage, Knowledge, Lineage, Namespace, Observation, Scope};
+use ont_pg::ddl::{derived_names, install_ddl, pg_ident};
 use ont_pg::store::{DOMAIN, sha256_hex};
-use ont_pg::{Password, PgConfig, PgConn, PgDomain, PgStore, PgStoreConfig};
+use ont_pg::sync::{copy_domain, reconcile_pg, reconcile_sqlite};
+use ont_pg::{Password, PgConfig, PgConn, PgDomain, PgParam, PgStore, PgStoreConfig};
 use ont_sql::{DomainRead, DomainWrite, Edit, Install, StoreBackend};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -335,4 +337,295 @@ fn a_refused_write_leaves_no_row() {
         })
         .unwrap();
     assert!(ok > 0);
+}
+
+fn two_type_schema(version: u64, keep_second: bool) -> Vec<u8> {
+    let mut object_types = serde_json::Map::new();
+    object_types.insert(
+        "alpha".into(),
+        json!({
+            "owner": "ontology",
+            "primary_key": {"from": "$action_id"},
+            "properties": {"status": {"type": "string", "required": true}}
+        }),
+    );
+    if keep_second {
+        object_types.insert(
+            "beta".into(),
+            json!({
+                "owner": "ontology",
+                "primary_key": {"from": "$action_id"},
+                "properties": {"status": {"type": "string", "required": true}}
+            }),
+        );
+    }
+    json!({
+        "format": "ontology-schema/v1",
+        "domain": DOMAIN,
+        "version": version,
+        "namespace": {"instance": "test", "account": "root"},
+        "object_types": object_types
+    })
+    .to_string()
+    .into_bytes()
+}
+
+fn alpha_beta_edit(object_type: &str, key: &str, ns: Namespace) -> Edit {
+    Edit {
+        object_type: object_type.into(),
+        key: key.into(),
+        scope: Scope::Domain {
+            namespace: ns,
+            domain: DOMAIN.into(),
+            keys: BTreeMap::new(),
+        },
+        observation: Observation {
+            revision: "r1".into(),
+            source_revision: "src-r1".into(),
+            observed_at: 10,
+            fresh_until: 20,
+            change: Change::Initial,
+            supersedes: None,
+            coverage: Coverage::Complete,
+            fields: BTreeMap::from([("status".to_string(), Knowledge::Value(json!("open")))]),
+            lineage: Lineage {
+                artifact_sha256: "a".repeat(64),
+                pointer: "/0".into(),
+            },
+        },
+        ingested_at: 30,
+    }
+}
+
+// spec: specs/ont/store-pg.md#R10
+// spec: specs/ont/store-pg.md#R11
+// spec: specs/ont/store-pg.md#R12
+#[test]
+fn heads_is_list_partitioned_with_per_type_indexes() {
+    let Some(db) = database() else { return };
+    let bytes = corpus_bytes();
+    let schema = Schema::parse(&bytes).unwrap();
+    let mut store = PgStore::open(db.config()).unwrap();
+    store.install_schema(&bytes, &install()).unwrap();
+    let mut conn = db.conn();
+
+    // Parent heads is LIST-partitioned ('p').
+    let rk = conn
+        .query(
+            "SELECT c.relkind::text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'corpus' AND c.relname = 'heads'",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(rk.rows[0].get(0), Some("p"));
+
+    // heads_default and every heads_t_<type> exist as partitions.
+    let parts = conn
+        .query(
+            "SELECT c.relname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'corpus' AND c.relispartition ORDER BY c.relname",
+            &[],
+        )
+        .unwrap();
+    let part_names: Vec<&str> = parts.rows.iter().filter_map(|r| r.get(0)).collect();
+    assert!(part_names.contains(&"heads_default"));
+    for t in schema.object_types.keys() {
+        let want = pg_ident(&format!("heads_t_{t}"));
+        assert!(part_names.contains(&want.as_str()), "missing {want}");
+    }
+
+    // All idx_ont_ indexes and stat_ont_ stats live on leaf partitions, not parent heads.
+    let (want_idx, want_stat) = derived_names(&schema).unwrap();
+    let parent_idx = conn
+        .query(
+            "SELECT c.relname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN pg_catalog.pg_index ix ON ix.indexrelid = c.oid JOIN pg_catalog.pg_class t ON t.oid = ix.indrelid WHERE n.nspname = 'corpus' AND c.relname LIKE 'idx\\_ont\\_%' AND t.relname = 'heads'",
+            &[],
+        )
+        .unwrap();
+    assert!(parent_idx.rows.is_empty());
+    let leaf_idx = conn
+        .query(
+            "SELECT c.relname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN pg_catalog.pg_index ix ON ix.indexrelid = c.oid JOIN pg_catalog.pg_class t ON t.oid = ix.indrelid WHERE n.nspname = 'corpus' AND c.relkind = 'i' AND c.relname LIKE 'idx\\_ont\\_%' AND t.relispartition",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(leaf_idx.rows.len(), want_idx.len());
+    let leaf_stat = conn
+        .query(
+            "SELECT x.stxname FROM pg_catalog.pg_statistic_ext x JOIN pg_catalog.pg_namespace n ON n.oid = x.stxnamespace JOIN pg_catalog.pg_class t ON t.oid = x.stxrelid WHERE n.nspname = 'corpus' AND x.stxname LIKE 'stat\\_ont\\_%' AND t.relispartition",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(leaf_stat.rows.len(), want_stat.len());
+
+    // EXPLAIN of object_publication reads only heads_t_publication (no Append).
+    let plan_rows = conn
+        .query("EXPLAIN SELECT * FROM corpus.object_publication", &[])
+        .unwrap();
+    let plan: String = plan_rows
+        .rows
+        .iter()
+        .filter_map(|r| r.get(0))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(plan.contains("heads_t_publication"), "{plan}");
+    assert!(!plan.contains("Append"), "{plan}");
+}
+
+// spec: specs/ont/store-pg.md#R13
+#[test]
+fn removed_type_keeps_heads_and_drops_view_index() {
+    let Some(db) = database() else { return };
+    let v1 = two_type_schema(1, true);
+    let v2 = two_type_schema(2, false);
+    let ns = Schema::parse(&v1).unwrap().namespace;
+    let mut store = PgStore::open(db.config()).unwrap();
+    store.install_schema(&v1, &install()).unwrap();
+    let alpha = alpha_beta_edit("alpha", "a1", ns.clone());
+    let beta = alpha_beta_edit("beta", "b1", ns);
+    store
+        .write(DOMAIN, |w| {
+            w.append(&alpha)?;
+            w.append(&beta)
+        })
+        .unwrap();
+    store.install_schema(&v2, &install()).unwrap();
+
+    // beta's head row and partition remain; its view, index, and stats are gone.
+    let snap = store.snapshot(DOMAIN).unwrap();
+    assert!(snap.head("beta", "b1").unwrap().is_some());
+    drop(snap);
+    let mut conn = db.conn();
+    let objs = conn
+        .query(
+            "SELECT c.relname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'corpus' AND c.relname IN ('heads_t_beta', 'object_beta', 'idx_ont_beta_status')",
+            &[],
+        )
+        .unwrap();
+    let names: Vec<&str> = objs.rows.iter().filter_map(|r| r.get(0)).collect();
+    assert_eq!(names, ["heads_t_beta"]);
+    let beta_stat = conn
+        .query(
+            "SELECT x.stxname FROM pg_catalog.pg_statistic_ext x JOIN pg_catalog.pg_namespace n ON n.oid = x.stxnamespace WHERE n.nspname = 'corpus' AND x.stxname = 'stat_ont_beta'",
+            &[],
+        )
+        .unwrap();
+    assert!(beta_stat.rows.is_empty());
+}
+
+// spec: specs/ont/store-pg.md#R10
+#[test]
+fn unpartitioned_heads_guard_refuses_cleanly() {
+    let Some(db) = database() else { return };
+    let mut conn = db.conn();
+    conn.batch_execute(
+        "CREATE SCHEMA corpus; CREATE TABLE corpus.heads (type TEXT NOT NULL, key TEXT NOT NULL)",
+    )
+    .unwrap();
+    let schema = Schema::parse(&corpus_bytes()).unwrap();
+    let ddl = install_ddl(&schema, "corpus", None).unwrap();
+    let mut saw_42809 = false;
+    for stmt in ddl {
+        if let Err(e) = conn.batch_execute(&stmt) {
+            assert_eq!(e.sqlstate.as_deref(), Some("42809"), "{e}");
+            saw_42809 = true;
+            break;
+        }
+    }
+    assert!(saw_42809, "expected SQLSTATE 42809 on unpartitioned heads");
+}
+
+// spec: specs/ont/store-pg.md#R30
+#[test]
+fn sync_truncate_insert_analyze_on_partitioned_heads() {
+    let Some(db) = database() else { return };
+    let dir = std::env::temp_dir().join(format!(
+        "ont_pg_sync_part_{}_{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let bytes = corpus_bytes();
+    let schema = Schema::parse(&bytes).unwrap();
+    let mut lite_store = ont_sql::Store::open(&dir).unwrap();
+    lite_store.install_schema(&bytes, &install()).unwrap();
+    let edit = publication("item-sync-1", Change::Initial);
+    lite_store.write(DOMAIN, |w| w.append(&edit)).unwrap();
+    let lite_snap = lite_store.snapshot(DOMAIN).unwrap();
+    let mut conn = db.conn();
+
+    // Run copy_domain twice to verify idempotent TRUNCATE + INSERT + ANALYZE.
+    copy_domain(&mut conn, lite_snap.connection(), &schema, "corpus", None).unwrap();
+    copy_domain(&mut conn, lite_snap.connection(), &schema, "corpus", None).unwrap();
+    let lite_sum = reconcile_sqlite(lite_snap.connection()).unwrap();
+    let pg_sum = reconcile_pg(&mut conn, "corpus").unwrap();
+    assert_eq!(pg_sum, lite_sum);
+    let analyzed = conn
+        .query(
+            "SELECT last_analyze IS NOT NULL FROM pg_catalog.pg_stat_user_tables WHERE schemaname = 'corpus' AND relname = 'heads_t_publication'",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(analyzed.rows[0].get(0), Some("t"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// spec: specs/ont/store-pg.md#R4
+// spec: specs/ont/store-pg.md#R28
+#[test]
+fn prepared_statement_cache_hits_and_recovers() {
+    let Some(db) = database() else { return };
+    let mut store = PgStore::open(db.config()).unwrap();
+    store.install_schema(&corpus_bytes(), &install()).unwrap();
+    let edit = publication("prep-1", Change::Initial);
+    store.write(DOMAIN, |w| w.append(&edit)).unwrap();
+
+    // Call head() > 6 times on a snapshot to cross PG17's generic-plan threshold.
+    let snap = store.snapshot(DOMAIN).unwrap();
+    for _ in 0..8 {
+        let h = snap.head("publication", "prep-1").unwrap().unwrap();
+        assert_eq!(h.revision, "r1");
+    }
+    drop(snap);
+
+    // Raw PgConn: verify pg_prepared_statements holds ont_s*, then DEALLOCATE ALL
+    // and verify query_prepared recovers via single 26000 retry.
+    let mut conn = db.conn();
+    let r = conn
+        .query_prepared("SELECT $1::text", &[PgParam::text("hi")])
+        .unwrap();
+    assert_eq!(r.rows[0].get(0), Some("hi"));
+    let stmts = conn
+        .query(
+            "SELECT name FROM pg_catalog.pg_prepared_statements WHERE name LIKE 'ont_s%'",
+            &[],
+        )
+        .unwrap();
+    assert!(!stmts.rows.is_empty());
+    conn.batch_execute("DEALLOCATE ALL").unwrap();
+    let r2 = conn
+        .query_prepared("SELECT $1::text", &[PgParam::text("recovered")])
+        .unwrap();
+    assert_eq!(r2.rows[0].get(0), Some("recovered"));
+}
+
+// spec: specs/ont/store-pg.md#R10
+#[test]
+fn default_partition_and_cross_type_sequence_unique_smoke() {
+    let Some(db) = database() else { return };
+    let mut store = PgStore::open(db.config()).unwrap();
+    store.install_schema(&corpus_bytes(), &install()).unwrap();
+    let edit = publication("seq-1", Change::Initial);
+    let seq = store.write(DOMAIN, |w| w.append(&edit)).unwrap();
+    let mut conn = db.conn();
+    let def_count = conn
+        .query("SELECT count(*)::text FROM corpus.heads_default", &[])
+        .unwrap();
+    assert_eq!(def_count.rows[0].get(0), Some("0"));
+    // Duplicate (type, sequence) must be rejected with 23505.
+    let dup = conn.query(
+        "INSERT INTO corpus.heads(type, key, fields, revision, sequence, scope, retracted) \
+         VALUES ('publication', 'seq-dup', '{}'::jsonb, 'r1', $1, '{}', false)",
+        &[PgParam::int8(seq)],
+    );
+    assert_eq!(dup.unwrap_err().sqlstate.as_deref(), Some("23505"));
 }

@@ -195,9 +195,13 @@ pub fn param(kind: Kind, value: ValueRef<'_>) -> Result<PgParam, Refusal> {
 /// Copy the six tables of the domain file `sqlite` (read inside its own
 /// transaction by the caller) into the PostgreSQL schema `pg_schema` of
 /// `schema` (R30): in one transaction the DDL of `install_ddl`, `TRUNCATE`
-/// of the six tables of that schema only, every row with its own keys, and
+/// of the six tables of that schema only (on partitioned `heads`, PG17
+/// truncates `heads_default` and every `heads_t_*` partition), every row
+/// with its own keys via batched parameterized `INSERT` (PG17 routes
+/// `heads` rows to partitions automatically, ordered by `type, key`), and
 /// the identity sequences set past the largest key; then `ANALYZE` of the
-/// six tables. The answer is the rows copied by table. With no
+/// six tables (PG17 recurses into leaf partitions and updates per-partition
+/// `stat_ont_*` statistics). The answer is the rows copied by table. With no
 /// `reader_role` the DDL grants no reader anything (R14).
 pub fn copy_domain(
     pg: &mut PgConn,

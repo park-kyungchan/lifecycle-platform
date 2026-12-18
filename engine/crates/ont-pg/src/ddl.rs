@@ -20,7 +20,7 @@ pub const BASE_TABLES: [&str; 6] = [
 /// PostgreSQL's longest identifier, in bytes.
 pub const MAX_IDENT_BYTES: usize = 63;
 /// The most property expressions one `stat_ont_<type>` carries (with
-/// `type` and `retracted`, PostgreSQL's limit of 8).
+/// `retracted`, PostgreSQL's limit of 8).
 pub const MAX_STAT_EXPRESSIONS: usize = 6;
 /// Property names that receive a partial expression index (as `ont-sql`).
 const INDEXED_PROPERTY_NAMES: &[&str] = &[
@@ -124,7 +124,8 @@ pub fn install_ddl(
     reader_role: Option<&str>,
 ) -> Result<Vec<String>, Refusal> {
     let s = quoted(checked(pg_schema)?);
-    let reader = reader_role.map(checked).transpose()?.map(quoted);
+    let reader_raw = reader_role.map(checked).transpose()?;
+    let reader = reader_raw.map(quoted);
     let mut out = vec![format!("CREATE SCHEMA IF NOT EXISTS {s}")];
     out.extend(
         TABLES
@@ -133,9 +134,28 @@ pub fn install_ddl(
             .filter(|t| !t.is_empty())
             .map(|t| t.replace("@S@", &s)),
     );
-    let (mut indexes, mut stats, mut views, mut tail) = (vec![], vec![], vec![], vec![]);
+    // Refuse an existing unpartitioned heads heap before PARTITION OF fails
+    // with a less clear 42809 error.
+    out.push(format!(
+        "DO $ont$ BEGIN \
+IF EXISTS (SELECT 1 FROM pg_catalog.pg_class c \
+JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+WHERE n.nspname = '{pg_schema}' AND c.relname = 'heads' AND c.relkind <> 'p') THEN \
+RAISE EXCEPTION 'heads is not partitioned; re-sync schema {pg_schema}' USING ERRCODE = '42809'; \
+END IF; END $ont$"
+    ));
+    out.push(format!(
+        "CREATE TABLE IF NOT EXISTS {s}.heads_default PARTITION OF {s}.heads DEFAULT"
+    ));
+    let (mut partitions, mut indexes, mut stats, mut tail) = (vec![], vec![], vec![], vec![]);
+    let mut views = Vec::new();
     for (name, ty) in &schema.object_types {
         let name = checked(name)?;
+        let part = pg_ident(&format!("heads_t_{name}"));
+        let part_q = quoted(&part);
+        partitions.push(format!(
+            "CREATE TABLE IF NOT EXISTS {s}.{part_q} PARTITION OF {s}.heads FOR VALUES IN ('{name}')"
+        ));
         let mut columns = vec![
             "key AS _key".to_string(),
             "revision AS _revision".to_string(),
@@ -150,7 +170,7 @@ pub fn install_ddl(
             if indexed(schema, property, &def.ty) {
                 let idx = pg_ident(&format!("idx_ont_{name}_{property}"));
                 tail.push(format!(
-                    "CREATE INDEX IF NOT EXISTS {} ON {s}.heads (({expr})) WHERE type = '{name}' AND NOT retracted",
+                    "CREATE INDEX IF NOT EXISTS {} ON {s}.{part_q} (({expr})) WHERE NOT retracted",
                     quoted(&idx)
                 ));
                 indexes.push(idx);
@@ -158,22 +178,20 @@ pub fn install_ddl(
             }
         }
         // One kind, mcv (R11): with ndistinct and dependencies the ANALYZE
-        // of a schema with many types runs for minutes.
+        // of a schema with many types runs for minutes. `type` is constant
+        // inside a LIST partition, so omit it from the statistics list.
         let stat = pg_ident(&format!("stat_ont_{name}"));
         exprs.truncate(MAX_STAT_EXPRESSIONS);
-        let on: Vec<String> = ["type".to_string(), "retracted".to_string()]
-            .into_iter()
-            .chain(exprs)
-            .collect();
+        let on: Vec<String> = ["retracted".to_string()].into_iter().chain(exprs).collect();
         tail.push(format!(
-            "CREATE STATISTICS IF NOT EXISTS {s}.{} (mcv) ON {} FROM {s}.heads",
+            "CREATE STATISTICS IF NOT EXISTS {s}.{} (mcv) ON {} FROM {s}.{part_q}",
             quoted(&stat),
             on.join(", ")
         ));
         stats.push(stat);
         let view = pg_ident(&format!("object_{name}"));
         tail.push(format!(
-            "CREATE VIEW {s}.{} WITH (security_invoker = false) AS SELECT {} FROM {s}.heads WHERE type = '{name}' AND NOT retracted",
+            "CREATE VIEW {s}.{} WITH (security_invoker = false) AS SELECT {} FROM {s}.{part_q} WHERE NOT retracted",
             quoted(&view),
             columns.join(", ")
         ));
@@ -182,12 +200,13 @@ pub fn install_ddl(
     for (name, link) in &schema.link_types {
         let view = pg_ident(&format!("link_{}", checked(name)?));
         let (from, via) = (checked(&link.from)?, checked(&link.via)?);
+        let from_part = quoted(&pg_ident(&format!("heads_t_{from}")));
         let body = match link.cardinality {
             Cardinality::ManyToOne => format!(
-                "SELECT key AS _from_key, fields #>> '{{{via},value,object_type}}' AS _to_type, fields #>> '{{{via},value,native_key}}' AS _to_key FROM {s}.heads WHERE type = '{from}' AND NOT retracted AND jsonb_typeof(fields #> '{{{via},value}}') = 'object'"
+                "SELECT key AS _from_key, fields #>> '{{{via},value,object_type}}' AS _to_type, fields #>> '{{{via},value,native_key}}' AS _to_key FROM {s}.{from_part} WHERE NOT retracted AND jsonb_typeof(fields #> '{{{via},value}}') = 'object'"
             ),
             Cardinality::ManyToMany => format!(
-                "SELECT h.key AS _from_key, j.value #>> '{{object_type}}' AS _to_type, j.value #>> '{{native_key}}' AS _to_key FROM {s}.heads AS h CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(h.fields #> '{{{via},value}}') = 'array' THEN h.fields #> '{{{via},value}}' ELSE '[]'::jsonb END) AS j(value) WHERE h.type = '{from}' AND NOT h.retracted"
+                "SELECT h.key AS _from_key, j.value #>> '{{object_type}}' AS _to_type, j.value #>> '{{native_key}}' AS _to_key FROM {s}.{from_part} AS h CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(h.fields #> '{{{via},value}}') = 'array' THEN h.fields #> '{{{via},value}}' ELSE '[]'::jsonb END) AS j(value) WHERE NOT h.retracted"
             ),
         };
         tail.push(format!(
@@ -196,6 +215,7 @@ pub fn install_ddl(
         ));
         views.push(view);
     }
+    out.extend(partitions);
     out.push(cleanup(pg_schema, &indexes, &stats));
     out.extend(tail);
     let bases: Vec<String> = BASE_TABLES.iter().map(|t| format!("{s}.{t}")).collect();
@@ -211,9 +231,19 @@ pub fn install_ddl(
         format!("REVOKE CREATE ON SCHEMA {s} FROM {from}"),
         format!("REVOKE ALL ON FUNCTION {functions} FROM PUBLIC"),
     ]);
-    let Some(reader) = reader else {
+    let (Some(reader_raw), Some(reader)) = (reader_raw, reader) else {
         return Ok(out);
     };
+    out.push(format!(
+        "DO $ont$ DECLARE r record; BEGIN \
+FOR r IN SELECT c.relname FROM pg_catalog.pg_inherits i \
+JOIN pg_catalog.pg_class p ON p.oid = i.inhparent \
+JOIN pg_catalog.pg_class c ON c.oid = i.inhrelid \
+JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+WHERE n.nspname = '{pg_schema}' AND p.relnamespace = n.oid AND p.relname = 'heads' AND c.relispartition LOOP \
+EXECUTE format('REVOKE ALL ON TABLE %I.%I FROM %I', '{pg_schema}', r.relname, '{reader_raw}'); \
+END LOOP; END $ont$"
+    ));
     out.extend([
         format!("GRANT USAGE ON SCHEMA {s} TO {reader}"),
         format!("GRANT EXECUTE ON FUNCTION {functions} TO {reader}"),
@@ -226,11 +256,13 @@ pub fn install_ddl(
 }
 
 /// One `DO` block (R13): drop every `object_` and `link_` view of the
-/// schema, every `idx_ont_` index whose name the schema no longer gives,
-/// and every `stat_ont_` statistics object whose name it no longer gives
-/// or whose kinds hold ndistinct (`d`) or dependencies (`f`), so that the
-/// `CREATE STATISTICS IF NOT EXISTS` after it makes the object anew with
-/// the one kind mcv.
+/// schema, every `idx_ont_` index whose name the schema no longer gives or
+/// that is attached to the parent `heads` table instead of a partition,
+/// and every `stat_ont_` statistics object whose name it no longer gives,
+/// whose kinds hold ndistinct (`d`) or dependencies (`f`), or that is bound
+/// to the parent `heads` table, so that the `CREATE STATISTICS IF NOT EXISTS`
+/// after it makes the object anew with the one kind mcv on its partition.
+/// Partitions (`heads_t_*` and `heads_default`) are never dropped (R13).
 fn cleanup(pg_schema: &str, indexes: &[String], stats: &[String]) -> String {
     let array = |names: &[String]| {
         let items: Vec<String> = names.iter().map(|n| format!("'{n}'")).collect();
@@ -240,12 +272,12 @@ fn cleanup(pg_schema: &str, indexes: &[String], stats: &[String]) -> String {
         "DO $ont$ DECLARE r record; BEGIN \
 FOR r IN SELECT c.relname, c.relkind FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
 WHERE n.nspname = '{pg_schema}' AND ((c.relkind = 'v' AND (c.relname LIKE 'object\\_%' OR c.relname LIKE 'link\\_%')) \
-OR (c.relkind = 'i' AND c.relname LIKE 'idx\\_ont\\_%' AND c.relname <> ALL ({}))) LOOP \
+OR (c.relkind IN ('i', 'I') AND c.relname LIKE 'idx\\_ont\\_%' AND (c.relname <> ALL ({}) OR EXISTS (SELECT 1 FROM pg_catalog.pg_index ix JOIN pg_catalog.pg_class t ON t.oid = ix.indrelid WHERE ix.indexrelid = c.oid AND t.relname = 'heads')))) LOOP \
 IF r.relkind = 'v' THEN EXECUTE format('DROP VIEW %I.%I', '{pg_schema}', r.relname); \
 ELSE EXECUTE format('DROP INDEX %I.%I', '{pg_schema}', r.relname); END IF; END LOOP; \
 FOR r IN SELECT x.stxname FROM pg_catalog.pg_statistic_ext x JOIN pg_catalog.pg_namespace n ON n.oid = x.stxnamespace \
 WHERE n.nspname = '{pg_schema}' AND x.stxname LIKE 'stat\\_ont\\_%' \
-AND (x.stxname <> ALL ({}) OR 'd' = ANY (x.stxkind) OR 'f' = ANY (x.stxkind)) LOOP \
+AND (x.stxname <> ALL ({}) OR 'd' = ANY (x.stxkind) OR 'f' = ANY (x.stxkind) OR EXISTS (SELECT 1 FROM pg_catalog.pg_class t WHERE t.oid = x.stxrelid AND t.relname = 'heads')) LOOP \
 EXECUTE format('DROP STATISTICS %I.%I', '{pg_schema}', r.stxname); END LOOP; END $ont$",
         array(indexes),
         array(stats)
