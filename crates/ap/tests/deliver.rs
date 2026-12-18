@@ -10765,7 +10765,7 @@ fn parse_one_pass_line(stderr: &str) -> Value {
     );
     let line = lines[0];
     assert!(
-        line.len() + 1 <= 32 * 1024,
+        line.len() < 32 * 1024,
         "AP_PASS line exceeds 32 KiB: {} bytes",
         line.len() + 1
     );
