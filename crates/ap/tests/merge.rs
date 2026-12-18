@@ -3766,6 +3766,61 @@ fn r7_up_to_date_judges_the_newest_run_of_the_required_check() {
     }
 }
 
+// spec: specs/ap/merge.md#R7
+/// A SKIPPED `rust` run is no evidence: beside an older SUCCESS (newer or not) the head lands; with
+/// no other run the merge waits to the bound and closes `check_failed` only by that timeout, never
+/// lands.
+#[test]
+fn r7_up_to_date_takes_no_evidence_from_a_skipped_run() {
+    let run = |conclusion: &str, at: &str, n: u32| {
+        json!({"__typename":"CheckRun","name":"rust","status":"COMPLETED","conclusion":conclusion,
+            "startedAt":at,"isRequired":true,
+            "checkSuite":{"workflowRun":{"url":format!("https://example.invalid/runs/{n}")}}})
+    };
+    let cases = [
+        (
+            "success-then-skipped",
+            vec![
+                run("SUCCESS", "2026-12-10T14:09:38Z", 1),
+                run("SKIPPED", "2026-12-10T14:14:26Z", 2),
+            ],
+            true,
+        ),
+        (
+            "only-skipped",
+            vec![
+                run("SKIPPED", "2026-12-10T14:09:38Z", 1),
+                run("SKIPPED", "2026-12-10T14:14:26Z", 2),
+            ],
+            false,
+        ),
+    ];
+    for (label, rollup, landed) in cases {
+        let repo = BareRepo::new(&format!("r7-skipped-{label}"));
+        let base = repo.tip("main");
+        let head = repo.commit_on("feat/skipped", "a.txt", "n\n", "skipped");
+        let mut bed = Bed::new(&repo);
+        bed.add_pr(71, "feat/skipped", &head, &base);
+        bed.prs.get_mut(&71).unwrap().pr_checks = VecDeque::from([json!(rollup)]);
+        bed.add_accept_review("rev-71", 71, &head);
+        bed.set_commit_check_success();
+        let m = bed.req(&req_body(71, &head)).unwrap().value["merge"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let out = bed.run_all().unwrap();
+        assert_eq!(bed.store.merges[&m]["mode"], "up_to_date", "{}", out.value);
+        let outcome = &bed.store.merges[&m]["outcome"];
+        assert_eq!(outcome == "landed", landed, "{label}: {}", out.value);
+        if !landed {
+            // Waited for to the bound, not failed at once.
+            let merge = &bed.store.merges[&m];
+            assert_eq!(merge["check_conclusion"], "timed_out", "{label}: {merge}");
+            assert_eq!(merge["detail"], "check_time", "{label}: {merge}");
+        }
+    }
+}
+
 // spec: specs/ap/merge.md#R14
 // spec: specs/ap/merge.md#R17
 #[test]

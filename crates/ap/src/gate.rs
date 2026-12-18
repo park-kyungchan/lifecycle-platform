@@ -148,27 +148,43 @@ fn login(author: &Value) -> Value {
         _ => Value::Null,
     }
 }
-/// The entries of a required check as GitHub judges them: of the check runs of one name on the
-/// head, only the newest decides (`specs/ap/merge.md` R7). A pull request opened as a draft has the
-/// draft run's `SKIPPED` check run beside the one of the run after its ready mark; that older entry
-/// is not judged. Only check runs are grouped (a status context is kept as it is). A pending run
-/// without `startedAt` (queued) is newer than every started one; when a completed run of a name
-/// has no `startedAt` the runs of that name cannot be ordered and every entry is judged, as
-/// before; runs tied at the newest start are all judged. Order of first appearance is kept and the
-/// members `started` and `check_run` are removed.
+/// The entries of a required check as judged here (`specs/ap/merge.md` R7): of the check runs of
+/// one name on the head, the runs that concluded `SKIPPED` are set aside first (a skipped run is no
+/// evidence either way: a draft's `pull_request` run is skipped beside the dispatched run), and of
+/// the rest only the newest decides. A name whose runs are all `SKIPPED` is returned as one `PENDING`
+/// entry, which every reader waits for. Only check runs are grouped (a status context is kept as it is). A
+/// pending run without `startedAt` (queued) is newer than every started one; when a completed run
+/// of a name has no `startedAt` the runs of that name cannot be ordered and every entry is judged,
+/// as before; runs tied at the newest start are all judged. Order of first appearance is kept and
+/// the members `started` and `check_run` are removed.
 pub(crate) fn latest_per_name(entries: Vec<Value>) -> Vec<Value> {
     let run = |e: &Value| e["check_run"] == true;
     let name = |e: &Value| e["name"].as_str().unwrap_or_default().to_owned();
     let started = |e: &Value| e["started"].as_str().map(str::to_owned);
+    let skipped = |e: &Value| e["state"] == "SKIPPED";
     let mut keep = vec![true; entries.len()];
+    let mut waiting = vec![false; entries.len()];
     for (i, e) in entries.iter().enumerate() {
         if !run(e) {
             continue;
         }
-        let same: Vec<&Value> = entries
+        let named: Vec<&Value> = entries
             .iter()
             .filter(|o| run(o) && name(o) == name(e))
             .collect();
+        let same: Vec<&Value> = named.iter().copied().filter(|o| !skipped(o)).collect();
+        if same.is_empty() {
+            // Only SKIPPED runs: one entry of the name remains, as a pending one, so that every
+            // reader waits for it (the gate and the train alike) and none passes or fails it.
+            let first = entries.iter().position(|o| run(o) && name(o) == name(e));
+            keep[i] = first == Some(i);
+            waiting[i] = keep[i];
+            continue;
+        }
+        if skipped(e) {
+            keep[i] = false;
+            continue;
+        }
         let unordered = same
             .iter()
             .any(|o| started(o).is_none() && o["state"] != "PENDING");
@@ -183,12 +199,15 @@ pub(crate) fn latest_per_name(entries: Vec<Value>) -> Vec<Value> {
     }
     entries
         .into_iter()
-        .zip(keep)
-        .filter(|(_, k)| *k)
-        .map(|(mut e, _)| {
+        .zip(keep.into_iter().zip(waiting))
+        .filter(|(_, (k, _))| *k)
+        .map(|(mut e, (_, w))| {
             if let Some(o) = e.as_object_mut() {
                 o.remove("started");
                 o.remove("check_run");
+                if w {
+                    o.insert("state".to_owned(), json!("PENDING"));
+                }
             }
             e
         })
@@ -423,11 +442,9 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
         // The checks are judged at every reading, also while the gate waits for the review: a
         // rerun that is pending is waited for (until the bound of the phase).
         a["checks"] = json!(v.checks);
-        // After this gate's ready mark, a check whose only entry is the draft run's SKIPPED one
-        // waits for the run the mark starts (`specs/ap/merge.md` R7).
-        let waits = |c: &Value| {
-            c["state"] == "PENDING" || (a["marked_ready"] == true && c["state"] == "SKIPPED")
-        };
+        // A check whose runs are all SKIPPED has no evidence either way: `latest_per_name` returns
+        // it as a pending one, which waits, ready mark or not (`specs/ap/merge.md` R7).
+        let waits = |c: &Value| c["state"] == "PENDING";
         let judged: Vec<_> = v.checks.iter().filter(|c| c["judged"] != false).collect();
         let bad = judged.iter().find(|c| c["state"] != "SUCCESS" && !waits(c));
         if let Some(c) = bad {
