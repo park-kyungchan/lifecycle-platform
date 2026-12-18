@@ -1081,6 +1081,23 @@ class TestVertexBatchRunner(unittest.TestCase):
         ):
             self.assertNotIn(private, proc.stdout)
 
+        # Retired generative models in batch.vertex.models are omitted by describe.
+        self.write_policy(
+            models=[
+                "gemini-3-flash-preview",
+                "gemini-4-carbon",
+                "gemini-4-neon",
+                "gemini-helium",
+                "gemini-embedding-001",
+            ]
+        )
+        rc, out_retired = self.dry_run("describe", env={"PATH": str(empty)})
+        self.assertEqual(rc, 0, out_retired)
+        self.assertEqual(
+            [m["name"] for m in out_retired["models"]],
+            ["gemini-4-neon", "gemini-helium", "gemini-embedding-001"],
+        )
+
     # spec: specs/ap/batch-runners.md#R5
     # spec: specs/ap/batch-runners.md#R9
     def test_vertex_describe_shows_caps_ledger_and_policy_refusals(self) -> None:
@@ -2125,7 +2142,7 @@ class TestVertexBatchRunner(unittest.TestCase):
         self.assertEqual(out_def["samples"], 3)
         self.assertEqual(out_def["estimate_usd_micros"], 7_200)
 
-        # Live submit under a tight day cap where worst_case (~122,925 micros) exceeds day_cap ($0.02 = 20,000 micros),
+        # Live submit under a tight day cap where worst_case (123,000 micros) exceeds day_cap ($0.02 = 20,000 micros),
         # but observed reservation (6,000 micros) admits multiple submits and writes display_name/basis/samples/worst_case_usd_micros.
         self.write_policy(day_cap_usd=0.02)
         write_ledger(

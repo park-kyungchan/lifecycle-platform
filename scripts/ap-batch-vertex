@@ -1647,10 +1647,13 @@ def describe_runner() -> dict[str, Any]:
 
     models_out = []
     for entry in vertex_cfg["models"]:
+        short = short_model_name(entry)
+        if short not in SUPPORTED_MODELS:
+            continue
         resource = model_resource_of(entry)
         models_out.append(
             {
-                "name": short_model_name(entry),
+                "name": short,
                 "resource": resource,
                 "default_location": default_location(resource),
             }
