@@ -246,6 +246,8 @@ struct FakeStore {
     holds: BTreeMap<String, Value>,
     findings: BTreeMap<String, Value>,
     waves: BTreeMap<String, Value>,
+    owner_words: BTreeMap<String, Value>,
+    requests: BTreeMap<String, Value>,
     next_seq: u64,
     store_busy_remaining: usize,
     force_start_refusal: VecDeque<String>,
@@ -264,6 +266,8 @@ impl FakeStore {
             holds: BTreeMap::new(),
             findings: BTreeMap::new(),
             waves: BTreeMap::new(),
+            owner_words: BTreeMap::new(),
+            requests: BTreeMap::new(),
             next_seq: 1,
             store_busy_remaining: 0,
             force_start_refusal: VecDeque::new(),
@@ -301,6 +305,8 @@ impl FakeStore {
             "hold" => &self.holds,
             "finding" => &self.findings,
             "wave" => &self.waves,
+            "owner_word" => &self.owner_words,
+            "request" => &self.requests,
             other => panic!("unexpected object_type: {other}"),
         }
     }
@@ -798,6 +804,33 @@ impl FakeStore {
                 u["merged_commit"] = p["merged_commit"].clone();
                 json!({"status": "ok", "result": {"outcome": "applied", "edits": []}})
             }
+            "use_owner_word" => {
+                if role != "lead" {
+                    return Self::refuse("not_the_lead");
+                }
+                let wk = p["owner_word"]["native_key"].as_str().unwrap();
+                let Some(w) = self.owner_words.get_mut(wk) else {
+                    return Self::refuse("word_not_granted");
+                };
+                if w["status"] != "granted" {
+                    return Self::refuse("word_not_granted");
+                }
+                if w["act_class"] != p["act_class"] {
+                    return Self::refuse("word_other_act");
+                }
+                if w["target"] != p["target"] {
+                    return Self::refuse("word_other_target");
+                }
+                w["status"] = json!("used");
+                w["used_at"] = json!(now);
+                json!({
+                    "status": "ok",
+                    "result": {
+                        "outcome": "applied",
+                        "edits": [{"change": "update", "id": Self::obj_id("owner_word", wk)}],
+                    }
+                })
+            }
             "open_finding" => {
                 let fk = p["finding"]["native_key"].as_str().unwrap();
                 if self.findings.contains_key(fk) {
@@ -838,6 +871,8 @@ struct Bed<'a> {
     commit_checks: BTreeMap<String, VecDeque<Value>>,
     /// Recorded `lead-review` status posts: `(commit, state, description)`.
     status_posts: Vec<(String, String, String)>,
+    /// When true, a POST of a status is refused by GitHub (it is not recorded).
+    status_post_fails: bool,
     /// Recorded `gh` calls.
     gh_calls: Vec<Vec<String>>,
     /// Recorded `git` push calls.
@@ -904,6 +939,7 @@ impl<'a> Bed<'a> {
             prs: BTreeMap::new(),
             commit_checks: BTreeMap::new(),
             status_posts: vec![],
+            status_post_fails: false,
             gh_calls: vec![],
             git_pushes: vec![],
             systemctl_calls: vec![],
@@ -1011,6 +1047,14 @@ impl<'a> Bed<'a> {
 
     fn approve(&mut self, body: &Value) -> Result<merge::Output, Failure> {
         merge::execute(self, &os_args(&["approve"]), body.to_string().as_bytes())
+    }
+
+    fn break_glass(&mut self, body: &Value) -> Result<merge::Output, Failure> {
+        merge::execute(
+            self,
+            &os_args(&["break-glass"]),
+            body.to_string().as_bytes(),
+        )
     }
 }
 
@@ -1232,6 +1276,14 @@ impl System for Bed<'_> {
                     && argv.get(2).map(String::as_str) == Some("POST")
                     && argv[3].contains("/statuses/")
                 {
+                    if self.status_post_fails {
+                        return Ok(Reply {
+                            success: false,
+                            exit: Some(1),
+                            stdout: vec![],
+                            bytes: b"HTTP 502 Bad Gateway".to_vec(),
+                        });
+                    }
                     let sha = argv[3].rsplit('/').next().unwrap().to_owned();
                     let state = argv
                         .iter()
@@ -4186,4 +4238,483 @@ fn train_per_trunk_once_serves_one_merge_of_the_first_trunk_with_work() {
     assert_eq!(rows[1]["trunk"], TRUNK_KEY);
     assert_eq!(bed.store.merges[&m1]["outcome"], "landed");
     assert_eq!(bed.store.merges[&m2]["status"], "queued");
+}
+
+// ---- break-glass (R22) and the finding of a failed lead-review post (R23) ----
+
+const GLASS_PR: u64 = 21;
+const GLASS_WORD: &str = "ow-1";
+
+fn glass_target(head: &str) -> String {
+    format!("{REPO}#{GLASS_PR}@{head}")
+}
+
+fn glass_body(head: &str) -> Value {
+    json!({
+        "repository": REPO,
+        "pull_request": GLASS_PR,
+        "head": head,
+        "owner_word": GLASS_WORD,
+        "agent": "lead",
+        "session": "sess-lead",
+    })
+}
+
+fn check_run(id: u64, conclusion: &str, started: &str) -> Value {
+    json!({
+        "id": id,
+        "name": "rust",
+        "status": "completed",
+        "conclusion": conclusion,
+        "started_at": started,
+        "app": {"id": 15368, "slug": "github-actions"},
+    })
+}
+
+/// An open pull request whose head passed `rust`, and a granted, verified word of the class
+/// `bypass_merge` for exactly that target, granted one hour before the store's now.
+fn glass_bed(repo: &BareRepo) -> (Bed<'_>, String) {
+    let base = repo.tip("main");
+    let head = repo.commit_on("feat/g1", "g.txt", "g\n", "g1");
+    let mut bed = Bed::new(repo);
+    bed.add_pr(GLASS_PR, "feat/g1", &head, &base);
+    bed.set_commit_check_success();
+    bed.store.requests.insert(
+        "rq-1".to_owned(),
+        json!({"words_verified": true, "status": "open"}),
+    );
+    bed.store.owner_words.insert(
+        GLASS_WORD.to_owned(),
+        json!({
+            "request": FakeStore::obj_id("request", "rq-1"),
+            "act_class": "bypass_merge",
+            "target": glass_target(&head),
+            "status": "granted",
+            "granted_at": format_utc(bed.wall_base_secs - 3600),
+        }),
+    );
+    (bed, head)
+}
+
+/// Nothing was posted and nothing was written to the store.
+fn nothing_done(bed: &Bed<'_>) {
+    assert!(bed.status_posts.is_empty(), "{:?}", bed.status_posts);
+    assert!(
+        bed.store.applied_actions.is_empty(),
+        "{:?}",
+        bed.store.applied_actions
+    );
+    assert_eq!(bed.store.owner_words[GLASS_WORD]["status"], "granted");
+    assert!(bed.store.findings.is_empty());
+}
+
+// spec: specs/ap/merge.md#R22
+#[test]
+fn break_glass_uses_the_word_posts_lead_review_and_owes_the_cross_family_review() {
+    let repo = BareRepo::new("glass-ok");
+    let (mut bed, head) = glass_bed(&repo);
+    let out = bed.break_glass(&glass_body(&head)).unwrap();
+    assert_eq!(out.exit, 0, "{}", out.value);
+    assert_eq!(out.value["posted"], true);
+    let finding = out.value["finding"].as_str().unwrap().to_owned();
+    assert_eq!(out.value.as_object().unwrap().len(), 2);
+
+    // The word is used first, then the status, then the finding; in the Lead's role.
+    let acts: Vec<(&str, &str)> = bed
+        .store
+        .applied_actions
+        .iter()
+        .map(|(a, r, _)| (a.as_str(), r.as_str()))
+        .collect();
+    assert_eq!(acts, [("use_owner_word", "lead"), ("open_finding", "lead")]);
+    let used = &bed.store.applied_actions[0].2;
+    assert_eq!(used["owner_word"]["native_key"], GLASS_WORD);
+    assert_eq!(used["act_class"], "bypass_merge");
+    assert_eq!(used["target"], glass_target(&head));
+    assert_eq!(bed.store.owner_words[GLASS_WORD]["status"], "used");
+
+    assert_eq!(
+        bed.status_posts,
+        vec![(
+            head.clone(),
+            "success".to_owned(),
+            format!("break-glass {GLASS_WORD}")
+        )]
+    );
+
+    // The finding stays open and names the repository, pull request, head and word.
+    let f = &bed.store.findings[&finding];
+    assert_eq!(f["state"], "open");
+    assert_eq!(f["detector"], "break_glass");
+    let said = format!("{} {}", f["summary"], f["evidence"]);
+    for part in [REPO, "21", head.as_str(), GLASS_WORD] {
+        assert!(said.contains(part), "{part} not in {said}");
+    }
+
+    // It merges nothing: no pull-request merge, no push, no merge object, and no bypass flag.
+    assert!(bed.store.merges.is_empty());
+    assert!(bed.git_pushes.is_empty());
+    assert!(
+        !bed.gh_calls
+            .iter()
+            .any(|c| c.iter().any(|a| a == "merge" || a.starts_with("--ad"))),
+        "{:?}",
+        bed.gh_calls
+    );
+
+    // The word is spent: a second command is refused and posts nothing more.
+    let again = bed.break_glass(&glass_body(&head)).unwrap_err();
+    assert_eq!(again.code, "word_not_granted");
+    assert_eq!(bed.status_posts.len(), 1);
+}
+
+// spec: specs/ap/merge.md#R22
+#[test]
+fn break_glass_refuses_each_case_with_its_code_and_field_and_writes_nothing() {
+    type Spoil = Box<dyn Fn(&mut Bed<'_>, &str)>;
+    let cases: Vec<(&str, &str, &str, Spoil)> = vec![
+        (
+            "word_not_granted",
+            "owner_word",
+            "unknown word",
+            Box::new(|b, _| {
+                b.store.owner_words.clear();
+            }),
+        ),
+        (
+            "word_not_granted",
+            "owner_word",
+            "revoked word",
+            Box::new(|b, _| {
+                b.store.owner_words.get_mut(GLASS_WORD).unwrap()["status"] = json!("revoked")
+            }),
+        ),
+        (
+            "word_not_granted",
+            "owner_word",
+            "used word",
+            Box::new(|b, _| {
+                b.store.owner_words.get_mut(GLASS_WORD).unwrap()["status"] = json!("used")
+            }),
+        ),
+        (
+            "word_other_act",
+            "owner_word",
+            "another act class",
+            Box::new(|b, _| {
+                b.store.owner_words.get_mut(GLASS_WORD).unwrap()["act_class"] = json!("merge")
+            }),
+        ),
+        (
+            "word_other_target",
+            "owner_word",
+            "another head",
+            Box::new(|b, _| {
+                b.store.owner_words.get_mut(GLASS_WORD).unwrap()["target"] =
+                    json!(glass_target(&"0".repeat(40)))
+            }),
+        ),
+        (
+            "word_other_target",
+            "owner_word",
+            "another pull request",
+            Box::new(|b, head| {
+                b.store.owner_words.get_mut(GLASS_WORD).unwrap()["target"] =
+                    json!(format!("{REPO}#22@{head}"))
+            }),
+        ),
+        (
+            "word_not_verified",
+            "owner_word",
+            "request without verified words",
+            Box::new(|b, _| {
+                b.store.requests.get_mut("rq-1").unwrap()["words_verified"] = json!(false)
+            }),
+        ),
+        (
+            "word_not_verified",
+            "owner_word",
+            "no request",
+            Box::new(|b, _| {
+                b.store.requests.clear();
+            }),
+        ),
+        (
+            "word_expired",
+            "owner_word",
+            "granted 25 hours ago",
+            Box::new(|b, _| {
+                let at = format_utc(b.wall_base_secs - 25 * 3600);
+                b.store.owner_words.get_mut(GLASS_WORD).unwrap()["granted_at"] = json!(at)
+            }),
+        ),
+        (
+            "closed",
+            "pull_request",
+            "merged pull request",
+            Box::new(|b, _| b.prs.get_mut(&GLASS_PR).unwrap().state = "MERGED".to_owned()),
+        ),
+        (
+            "head_differs",
+            "head",
+            "the head moved",
+            Box::new(|b, _| b.prs.get_mut(&GLASS_PR).unwrap().head_oid = "1".repeat(40)),
+        ),
+        (
+            "check_not_passed",
+            "head",
+            "check failed",
+            Box::new(|b, _| {
+                b.commit_checks.insert(
+                    "*".to_owned(),
+                    VecDeque::from([
+                        json!({"check_runs": [check_run(1, "failure", "2026-12-10T00:00:00Z")]}),
+                    ]),
+                );
+            }),
+        ),
+        (
+            "check_not_passed",
+            "head",
+            "check not yet run",
+            Box::new(|b, _| {
+                b.commit_checks.clear();
+            }),
+        ),
+    ];
+    for (code, field, what, spoil) in cases {
+        let repo = BareRepo::new("glass-refuse");
+        let (mut bed, head) = glass_bed(&repo);
+        spoil(&mut bed, &head);
+        let before = bed.store.owner_words.get(GLASS_WORD).cloned();
+        let err = bed.break_glass(&glass_body(&head)).unwrap_err();
+        assert_eq!((err.code, err.field.as_str()), (code, field), "{what}");
+        assert!(bed.status_posts.is_empty(), "{what}");
+        assert!(bed.store.applied_actions.is_empty(), "{what}");
+        assert!(bed.store.findings.is_empty(), "{what}");
+        assert_eq!(
+            bed.store.owner_words.get(GLASS_WORD).cloned(),
+            before,
+            "{what}"
+        );
+    }
+}
+
+// spec: specs/ap/merge.md#R22
+#[test]
+fn break_glass_refuses_in_the_order_of_the_page() {
+    // Everything is wrong at once; each fix reveals the next refusal, in order.
+    let repo = BareRepo::new("glass-order");
+    let (mut bed, head) = glass_bed(&repo);
+    bed.store.owner_words.get_mut(GLASS_WORD).unwrap()["status"] = json!("used");
+    bed.store.owner_words.get_mut(GLASS_WORD).unwrap()["act_class"] = json!("merge");
+    bed.store.owner_words.get_mut(GLASS_WORD).unwrap()["target"] = json!("x/y#1@abc");
+    bed.store.requests.get_mut("rq-1").unwrap()["words_verified"] = json!(false);
+    bed.store.owner_words.get_mut(GLASS_WORD).unwrap()["granted_at"] =
+        json!(format_utc(bed.wall_base_secs - 48 * 3600));
+    bed.prs.get_mut(&GLASS_PR).unwrap().state = "CLOSED".to_owned();
+    bed.prs.get_mut(&GLASS_PR).unwrap().head_oid = "1".repeat(40);
+    bed.commit_checks.clear();
+
+    let mut seen = vec![];
+    for step in 0..8 {
+        let err = bed.break_glass(&glass_body(&head)).unwrap_err();
+        seen.push(err.code);
+        let w = bed.store.owner_words.get_mut(GLASS_WORD).unwrap();
+        match step {
+            0 => w["status"] = json!("granted"),
+            1 => w["act_class"] = json!("bypass_merge"),
+            2 => w["target"] = json!(glass_target(&head)),
+            3 => bed.store.requests.get_mut("rq-1").unwrap()["words_verified"] = json!(true),
+            4 => w["granted_at"] = json!(format_utc(bed.wall_base_secs - 60)),
+            5 => bed.prs.get_mut(&GLASS_PR).unwrap().state = "OPEN".to_owned(),
+            6 => bed.prs.get_mut(&GLASS_PR).unwrap().head_oid = head.clone(),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        seen,
+        [
+            "word_not_granted",
+            "word_other_act",
+            "word_other_target",
+            "word_not_verified",
+            "word_expired",
+            "closed",
+            "head_differs",
+            "check_not_passed",
+        ]
+    );
+    assert!(bed.status_posts.is_empty());
+    assert!(bed.store.applied_actions.is_empty());
+}
+
+// spec: specs/ap/merge.md#R22
+#[test]
+fn break_glass_judges_the_newest_unskipped_run_of_rust_by_started_at() {
+    let repo = BareRepo::new("glass-runs");
+    let (mut bed, head) = glass_bed(&repo);
+    let runs = |v: Vec<Value>| VecDeque::from([json!({ "check_runs": v })]);
+
+    // An older failure does not count against a newer success; a skipped newest is set aside.
+    bed.commit_checks.insert(
+        "*".to_owned(),
+        runs(vec![
+            check_run(9, "success", "2026-12-10T00:10:00Z"),
+            check_run(8, "failure", "2026-12-10T00:01:00Z"),
+            check_run(10, "skipped", "2026-12-10T00:20:00Z"),
+        ]),
+    );
+    // A check of another app named `rust` is no evidence.
+    let mut other = check_run(11, "failure", "2026-12-10T00:30:00Z");
+    other["app"] = json!({"id": 1, "slug": "other"});
+    bed.commit_checks.get_mut("*").unwrap()[0]["check_runs"]
+        .as_array_mut()
+        .unwrap()
+        .push(other);
+    assert_eq!(bed.break_glass(&glass_body(&head)).unwrap().exit, 0);
+
+    // A newer failure after an older success is a failed check.
+    let repo = BareRepo::new("glass-runs-2");
+    let (mut bed, head) = glass_bed(&repo);
+    bed.commit_checks.insert(
+        "*".to_owned(),
+        runs(vec![
+            check_run(9, "success", "2026-12-10T00:10:00Z"),
+            check_run(12, "failure", "2026-12-10T00:40:00Z"),
+        ]),
+    );
+    let err = bed.break_glass(&glass_body(&head)).unwrap_err();
+    assert_eq!(err.code, "check_not_passed");
+    nothing_done(&bed);
+
+    // A run that has not completed is not passed, and a run of only skipped is not passed.
+    for pending in [
+        json!({"id": 13, "name": "rust", "status": "in_progress", "conclusion": null,
+               "started_at": "2026-12-10T00:50:00Z", "app": {"id": 15368}}),
+        check_run(14, "skipped", "2026-12-10T00:50:00Z"),
+    ] {
+        bed.commit_checks
+            .insert("*".to_owned(), runs(vec![pending]));
+        let err = bed.break_glass(&glass_body(&head)).unwrap_err();
+        assert_eq!(err.code, "check_not_passed");
+        nothing_done(&bed);
+    }
+}
+
+// spec: specs/ap/merge.md#R22
+#[test]
+fn break_glass_checks_its_input_before_any_call() {
+    let repo = BareRepo::new("glass-input");
+    let (mut bed, head) = glass_bed(&repo);
+    let mut cases: Vec<(&str, Value)> = vec![];
+    for member in [
+        "repository",
+        "pull_request",
+        "head",
+        "owner_word",
+        "agent",
+        "session",
+    ] {
+        let mut b = glass_body(&head);
+        b.as_object_mut().unwrap().remove(member);
+        cases.push((member, b));
+    }
+    let mut extra = glass_body(&head);
+    extra["merge"] = json!(true);
+    cases.push(("merge", extra));
+    let mut short = glass_body(&head);
+    short["head"] = json!("abc");
+    cases.push(("head", short));
+    let mut upper = glass_body(&head);
+    upper["head"] = json!(head.to_uppercase());
+    cases.push(("head", upper));
+    let mut zero = glass_body(&head);
+    zero["pull_request"] = json!(0);
+    cases.push(("pull_request", zero));
+    let mut spaced = glass_body(&head);
+    spaced["owner_word"] = json!("ow 1");
+    cases.push(("owner_word", spaced));
+    let mut unknown = glass_body(&head);
+    unknown["repository"] = json!("x/y");
+    for (field, body) in cases {
+        let err = bed.break_glass(&body).unwrap_err();
+        assert_eq!((err.code, err.field.as_str()), ("invalid_input", field));
+    }
+    // A repository the policy does not know is refused before the store is read.
+    assert!(bed.break_glass(&unknown).is_err());
+    nothing_done(&bed);
+    assert!(bed.gh_calls.is_empty(), "{:?}", bed.gh_calls);
+}
+
+// spec: specs/ap/merge.md#R22
+#[test]
+fn break_glass_post_failed_leaves_the_word_used_and_says_a_new_word_is_needed() {
+    let repo = BareRepo::new("glass-post-failed");
+    let (mut bed, head) = glass_bed(&repo);
+    bed.status_post_fails = true;
+    let err = bed.break_glass(&glass_body(&head)).unwrap_err();
+    assert_eq!(err.code, "post_failed");
+    assert_eq!(err.detail["word_used"], true);
+    assert!(
+        err.detail["next"]
+            .as_str()
+            .unwrap()
+            .contains("new owner word")
+    );
+    assert_eq!(bed.store.owner_words[GLASS_WORD]["status"], "used");
+    assert!(bed.status_posts.is_empty());
+    // The finding is not opened for a post that was not made.
+    assert!(bed.store.findings.is_empty());
+    let acts: Vec<&str> = bed
+        .store
+        .applied_actions
+        .iter()
+        .map(|(a, _, _)| a.as_str())
+        .collect();
+    assert_eq!(acts, ["use_owner_word"]);
+
+    // The used word does not serve a second try.
+    bed.status_post_fails = false;
+    let again = bed.break_glass(&glass_body(&head)).unwrap_err();
+    assert_eq!(again.code, "word_not_granted");
+}
+
+// spec: specs/ap/merge.md#R23
+#[test]
+fn a_failed_lead_review_post_of_the_train_opens_one_finding_a_merge() {
+    let repo = BareRepo::new("glass-train-post");
+    let base = repo.tip("main");
+    let head = repo.commit_from("main", "feat/t1", "a.txt", "t1\n", "t1");
+    let mut bed = Bed::new(&repo);
+    bed.add_pr(31, "feat/t1", &head, &base);
+    bed.add_accept_review("rev-31", 31, &head);
+    bed.set_commit_check_success();
+    let m = bed.req(&req_body(31, &head)).unwrap().value["merge"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    bed.status_post_fails = true;
+    let _ = bed.run_all();
+    let count = |bed: &Bed<'_>| {
+        bed.store
+            .findings
+            .values()
+            .filter(|f| f["detector"] == "lead_review_post_failed")
+            .count()
+    };
+    assert_eq!(count(&bed), 1, "{:?}", bed.store.findings);
+    assert_ne!(bed.store.merges[&m]["outcome"], "landed");
+    assert!(bed.status_posts.is_empty());
+    let (_, role, _) = bed
+        .store
+        .applied_actions
+        .iter()
+        .find(|(a, _, _)| a == "open_finding")
+        .unwrap();
+    assert_eq!(role, "train");
+
+    // A further pass of the same merge opens no second finding.
+    let _ = bed.run_all();
+    assert_eq!(count(&bed), 1, "{:?}", bed.store.findings);
 }
