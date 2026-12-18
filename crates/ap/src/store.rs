@@ -1009,6 +1009,37 @@ pub fn logged(s: &mut impl System, store: Option<&str>, action: &str) -> Result<
         }
     }
 }
+/// The derived `action_id` (`action.md` R9) for `(client, agent, request_id)`: `act-rq-` plus the
+/// first 32 hex digits of SHA-256 over each field prefixed by `<byte_len>:`.
+pub fn request_action_id(client: &str, agent: &str, request_id: &str) -> String {
+    let input = format!(
+        "{}:{client}{}:{agent}{}:{request_id}",
+        client.len(),
+        agent.len(),
+        request_id.len()
+    );
+    format!("act-rq-{}", &crate::host::digest(input.as_bytes())[..32])
+}
+/// True when `action_log` already holds an `applied` row of `action_type` for the derived
+/// `action_id` of `(client, agent, request_id)` (one `ont log` lookup, `limit: 1`).
+pub fn action_applied(
+    s: &mut impl System,
+    store: Option<&str>,
+    client: &str,
+    agent: &str,
+    request_id: &str,
+    action_type: &str,
+) -> Result<bool, Failure> {
+    let action_id = request_action_id(client, agent, request_id);
+    let q = json!({"action_id": action_id, "outcome": "applied", "limit": 1});
+    let v = call(s, store, &["log"], &q)?;
+    let rows = v["result"]["rows"]
+        .as_array()
+        .ok_or_else(|| error("store_answer_unreadable", "log"))?;
+    Ok(rows
+        .iter()
+        .any(|row| row["action_type"] == action_type && row["outcome"] == "applied"))
+}
 /// The milliseconds one `ont fn` call is bound to: the engine's own bound for a function is 600 seconds.
 const FUNCTION_MS: u64 = 630_000;
 /// `ont fn <name>` with `{"parameters": <parameters>}`: the member `answer` of the engine's line
