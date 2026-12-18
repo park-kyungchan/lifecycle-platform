@@ -41,7 +41,7 @@ Purpose: the Lead of an objective drafts the user's `intent` from the request th
 - `answer`: `intent`, `by` (the key of a request) and `answers`, 1 to 5 objects of exactly `question` (an integer from 1: the position in the stored list) and `answer` (1 to 600 bytes).
 - `note`: `intent`, `notes`.
 - `lead`: `intent`, `lead_session`, `by`.
-- `design`: `intent`, `design` (an absolute host path or `<owner>/<repo>:<path>[@<40-hex-sha>]`; for an intent of the lane `objective` a file with a section `## Ontology`, R25).
+- `design`: `intent`, `design` (an absolute host path or `<owner>/<repo>:<path>[@<7-40 hex sha>]`; for an intent of the lane `objective` a file with a section `## Ontology`, R25).
 - `assume`: `intent`, `reason`.
 - `confirm`: `intent` and exactly one of `by` and `delegation` (with `reason`).
 - `criterion`: `do` `add` (`intent`, `statement`, `check`, optional `baseline`), `check` (`criterion`, `state`, `evidence`) or `waive` (`criterion`, `by`, `reason`).
