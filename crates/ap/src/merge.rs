@@ -1,4 +1,4 @@
-//! The merge train (`specs/ap/merge.md`): `ap merge request|run|status|withdraw|approve`.
+//! The merge train (`specs/ap/merge.md`): `ap merge request|run|status|withdraw|approve|break-glass`.
 //!
 //! `ap merge request` validates a pull request and its newest closed accepting packet review,
 //! applies `request_merge`, and starts `ap-merge.service` best-effort.
@@ -8,6 +8,7 @@
 //! runs required checks, applies `permit_landing`, lands without bypass or force push, reads the
 //! real branch back before `close_merge`, runs `merge_unit`, starts `ap-deliver.service`
 //! best-effort, and recovers started merges across restarts.
+mod break_glass;
 mod github;
 mod shared;
 
@@ -50,6 +51,8 @@ const DEFAULT_REQUESTS_LOG: &str = "/var/lib/agent-platform/merge-requests.jsonl
 const ENV_BIN: &str = "/usr/bin/env";
 const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 const DEFAULT_HOME: &str = "/nonexistent";
+/// The detector of the finding the train opens when its post of `lead-review` fails (R22).
+const LEAD_REVIEW_POST_FAILED: &str = "lead_review_post_failed";
 const MAX_START_RETRIES: usize = 5;
 
 const REQUEST_MEMBERS: [&str; 7] = [
@@ -75,7 +78,9 @@ fn refusal_status(f: &Failure) -> u8 {
         "git_failed"
         | "process_failed"
         | "store_answer_unreadable"
-        | "store_answer_unqualified" => 12,
+        | "store_answer_unqualified"
+        | "post_failed"
+        | "finding_failed" => 12,
         _ => 10,
     }
 }
@@ -121,6 +126,9 @@ fn leak_or_static_store_code(code: &str) -> &'static str {
         "role_not_admitted" => "role_not_admitted",
         "unavailable" => "unavailable",
         "revision_conflict" => "revision_conflict",
+        "word_not_granted" => "word_not_granted",
+        "word_other_act" => "word_other_act",
+        "word_other_target" => "word_other_target",
         _ => store::REFUSED,
     }
 }
@@ -1683,6 +1691,86 @@ fn open_incident_finding_best_effort(
     let _ = store::apply_action(s, store, &actor.call(rid), &action);
 }
 
+/// Opens the finding `key` as `actor` (R9, R22). A key used before is refused by the store
+/// (`revision_conflict`), which is how a finding is opened once.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one open_finding with its seven members and its caller"
+)]
+fn open_finding_as(
+    s: &mut impl System,
+    store: Option<&str>,
+    actor: &Actor<'_>,
+    key: &str,
+    (kind, severity): (FindingKind, FindingSeverity),
+    detector: &str,
+    summary: &str,
+    evidence: Option<&str>,
+) -> Result<(), Failure> {
+    let clip = |t: &str, max: usize| {
+        let mut out = String::new();
+        for ch in t.chars() {
+            if out.len() + ch.len_utf8() > max {
+                break;
+            }
+            out.push(ch);
+        }
+        out
+    };
+    let action = actions::OpenFinding {
+        finding: Id::new(key),
+        kind,
+        detector: detector.to_owned(),
+        summary: clip(summary, 600),
+        evidence: evidence.map(|e| clip(e, 2000)),
+        severity,
+        subject: None,
+    };
+    let rid = new_rid(s, "mfnd");
+    store::apply_action(s, store, &actor.call(rid), &action)
+        .map(drop)
+        .map_err(store_refusal)
+}
+
+/// R22: the train's post of `lead-review` `success` on `status_commit`. A post that fails while the
+/// store answers is recorded once for the merge as one finding of the detector
+/// `lead_review_post_failed`; the failure is then returned as it always was.
+fn post_lead_review_success(
+    s: &mut impl System,
+    store: Option<&str>,
+    sm: &StartedMerge,
+    status_commit: &str,
+) -> Result<(), Failure> {
+    let target = json!({"repository": sm.repository, "head": status_commit});
+    let Err(f) = review::post(
+        s,
+        &target,
+        "success",
+        &format!("review {} accept", sm.review_key),
+    ) else {
+        return Ok(());
+    };
+    let reply = crate::unit::redact(f.detail.to_string().as_bytes());
+    let key = format!(
+        "lead-review-post-failed-{}",
+        &digest(sm.key.as_bytes())[..16]
+    );
+    let _ = open_finding_as(
+        s,
+        store,
+        &train_actor(),
+        &key,
+        (FindingKind::Incident, FindingSeverity::Act),
+        LEAD_REVIEW_POST_FAILED,
+        &format!(
+            "merge {} on {}: the train could not post lead-review success on {}",
+            sm.key, sm.trunk_key, status_commit
+        ),
+        Some(&reply),
+    );
+    Err(f)
+}
+
 fn post_lead_review_failure_best_effort(
     s: &mut impl System,
     repository: &str,
@@ -2118,13 +2206,7 @@ fn drive_from_r7(
     // lead-review success -> push / merge button -> R10 read-back).
     match sm.mode {
         MergeMode::UpToDate => {
-            let target = json!({"repository": sm.repository, "head": sm.head});
-            review::post(
-                s,
-                &target,
-                "success",
-                &format!("review {} accept", sm.review_key),
-            )?;
+            post_lead_review_success(s, store, &sm, &sm.head)?;
             let (ok, reply) = github::pr_merge(s, &sm.repository, sm.pull_request, &sm.head)?;
             // A refused call keeps GitHub's redacted reply as the detail; a landing despite it still closes landed.
             let refusal = (!ok).then(|| format!("pr_merge:{reply}"));
@@ -2156,13 +2238,7 @@ fn drive_from_r7(
             }
 
             // Post lead-review success on candidate through the Lead's App.
-            let target = json!({"repository": sm.repository, "head": sm.candidate});
-            review::post(
-                s,
-                &target,
-                "success",
-                &format!("review {} accept", sm.review_key),
-            )?;
+            post_lead_review_success(s, store, &sm, &sm.candidate)?;
 
             // R9 step (3): fast-forward push of candidate to trunk branch (never force, no bypass).
             let push_spec = format!("{}:refs/heads/{}", sm.candidate, sm.trunk_branch);
@@ -3063,6 +3139,7 @@ enum Command {
     Status { text: bool },
     Withdraw,
     Approve,
+    BreakGlass,
 }
 
 fn parse_args(argv: &[OsString]) -> Result<Command, Failure> {
@@ -3075,6 +3152,7 @@ fn parse_args(argv: &[OsString]) -> Result<Command, Failure> {
         Some(["status", "--text"]) => Ok(Command::Status { text: true }),
         Some(["withdraw"]) => Ok(Command::Withdraw),
         Some(["approve"]) => Ok(Command::Approve),
+        Some(["break-glass"]) => Ok(Command::BreakGlass),
         _ => Err(error("usage", "args")),
     }
 }
@@ -3149,6 +3227,19 @@ pub fn execute_in(
                 exit,
             })
         }
+        Command::BreakGlass => {
+            if stdin.len() as u64 > LIMIT {
+                return Err(error("input_too_large", "stdin"));
+            }
+            let r: Value =
+                serde_json::from_slice(stdin).map_err(|_| error("invalid_input", "stdin"))?;
+            let (value, exit) = break_glass::execute(s, store, &r)?;
+            Ok(Output {
+                value,
+                text: None,
+                exit,
+            })
+        }
     }
 }
 
@@ -3168,7 +3259,10 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
         Err(e) => return print_json(&refusal_json(&e), false, refusal_status(&e)),
     };
     let mut stdin = vec![];
-    if matches!(cmd, Command::Request | Command::Withdraw | Command::Approve) {
+    if matches!(
+        cmd,
+        Command::Request | Command::Withdraw | Command::Approve | Command::BreakGlass
+    ) {
         let read = std::io::stdin().take(LIMIT + 1).read_to_end(&mut stdin);
         if read.is_err() {
             let e = error("io_error", "stdin");

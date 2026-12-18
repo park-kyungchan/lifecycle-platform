@@ -87,7 +87,28 @@ const MERGER: [&str; 4] = [
 /// unresolved review threads, or a required check failed and goes to repair (R21).
 enum GateEnd {
     Passed,
-    CheckFailed(Value),
+    /// A required check failed: its record and the attribution of the failure the report states
+    /// (R65): `diff` (the head's own) or `unknown`.
+    CheckFailed(Value, &'static str),
+}
+/// The summary of the finding of a chance failure of the required check (R65), at most 600 bytes.
+fn flaky_ci_summary(check: &str, unit: &str) -> String {
+    let tail = format!(" failed once and passed on the rerun of its failed jobs, unit {unit}");
+    let mut name = check;
+    while format!("flaky CI: {name}{tail}").len() > SUMMARY {
+        let mut cut = name.len() - 1;
+        while !name.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        name = &name[..cut];
+    }
+    format!("flaky CI: {name}{tail}")
+}
+/// The numeric id of the workflow run of a required check's `run` URL (`.../actions/runs/<id>`).
+fn failed_run_id(check: &Value) -> Option<&str> {
+    let rest = check["run"].as_str()?.split_once("/actions/runs/")?.1;
+    let id = rest.split(['/', '?', '#']).next()?;
+    (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())).then_some(id)
 }
 /// Whether a recorded `ap check` command is a whole `./check` run (`specs/ap/ci.md` R7).
 fn is_whole_local_check(command: &[Value]) -> bool {
@@ -1541,6 +1562,9 @@ struct Done {
     guarded: Option<(String, bool)>,
     /// Whether this call already triggered one automatic `gh run rerun <id> --failed` on a `check_not_started` resume.
     reran_not_started: bool,
+    /// The heads whose failed required check this call already had rerun by its failed jobs
+    /// (R65): one rerun a head.
+    reran_failed: std::collections::BTreeSet<String>,
     /// The tests this call let fail on this host at a head because they failed at a base whose
     /// required CI passed (R57), their names as the key's hash reads them.
     known_base_failures: std::collections::BTreeSet<String>,
@@ -4009,6 +4033,8 @@ impl Run {
     /// On a resume after `check_not_started`, allows one automatic `gh run rerun <id> --failed` before stopping.
     fn gate(&mut self, s: &mut impl System, number: u64, head: &str) -> Step<GateEnd> {
         let req = json!({"repository": self.repo, "pull_request": number, "head": head});
+        // The name of the required check whose failed jobs this gate had rerun (R65).
+        let mut rerun_of: Option<String> = None;
         loop {
             let gated = crate::gate::execute(s, &req);
             let (a, _) =
@@ -4028,7 +4054,29 @@ impl Run {
                 }
             }
             if end == "check_failed" {
-                return Ok(GateEnd::CheckFailed(a["failed_check"].clone()));
+                let failed = a["failed_check"].clone();
+                // R65: one rerun of the failed jobs a head, unless a report of that head already
+                // holds the attribution of an earlier call.
+                if self.done.reran_failed.contains(head)
+                    || self.check_repairs().iter().any(|(h, _)| h == head)
+                {
+                    return Ok(GateEnd::CheckFailed(failed, "diff"));
+                }
+                let Some(run_id) = failed_run_id(&failed) else {
+                    return Ok(GateEnd::CheckFailed(failed, "unknown"));
+                };
+                self.done.reran_failed.insert(head.to_owned());
+                let rerun = args(&["run", "rerun", run_id, "--failed", "--repo", &self.repo]);
+                if !s
+                    .call("gh", &rerun, &Value::Null, 60_000)
+                    .is_ok_and(|r| r.success)
+                {
+                    return Ok(GateEnd::CheckFailed(failed, "unknown"));
+                }
+                rerun_of = Some(failed["name"].as_str().unwrap_or("unknown").to_owned());
+                // The hosting service may still show the failed run for a moment.
+                s.pause(Duration::from_secs(5));
+                continue;
             }
             if end != "passed" {
                 let mut detail = json!({"head": a["head"], "failed_check": a["failed_check"]});
@@ -4036,6 +4084,16 @@ impl Run {
                     detail["run_id"] = a["run_id"].clone();
                 }
                 return stop(end, detail);
+            }
+            if let Some(name) = rerun_of.take() {
+                // A chance failure (R65): an incident finding, no repair counted; a held key is
+                // no stop.
+                let key = format!(
+                    "flaky-ci-{}-{}",
+                    hex12(&format!("{}\n{name}", self.repo)),
+                    self.key
+                );
+                self.open_incident(s, &key, flaky_ci_summary(&name, &self.key))?;
             }
             let threads = a["threads"].as_array();
             if !threads.is_some_and(Vec::is_empty) {
@@ -4437,6 +4495,7 @@ impl Run {
         s: &mut impl System,
         head: &str,
         failed_check: &Value,
+        attribution: &str,
     ) -> Step<String> {
         if let Some((_, existing)) = self.check_repairs().into_iter().find(|(h, _)| h == head) {
             return Ok(existing);
@@ -4451,7 +4510,7 @@ impl Run {
         let state = failed_check["state"].as_str().unwrap_or("FAILURE");
         let run = failed_check["run"].as_str().unwrap_or("none");
         let text = format!(
-            "# Required check failed\n\nHead: {head}\nRecorded at: {recorded_at}\nCheck: {name}\nState: {state}\nRun: {run}\n\nThe verifier accepted this head, the pull request was marked ready, and the hosting service's required check failed on this head. Fix the cause of the failure, commit and push a new head.\n"
+            "# Required check failed\n\nHead: {head}\nRecorded at: {recorded_at}\nCheck: {name}\nState: {state}\nRun: {run}\nAttribution: {attribution}\n\nThe verifier accepted this head, the pull request was marked ready, and the hosting service's required check failed on this head. Fix the cause of the failure, commit and push a new head.\n"
         );
         self.prompt(&format!("{}.check-repair.md", self.next()), &text)
     }
@@ -4494,9 +4553,10 @@ impl Run {
         s: &mut impl System,
         head: &str,
         failed_check: &Value,
+        attribution: &str,
         v: &Verdicts,
     ) -> Step {
-        let report = self.ensure_check_repair_report(s, head, failed_check)?;
+        let report = self.ensure_check_repair_report(s, head, failed_check, attribution)?;
         let repairs = self.total_repairs(v);
         if repairs >= 3 {
             return stop("repair_limit", json!({"repairs": repairs}));
@@ -4824,9 +4884,9 @@ impl Run {
                 // a draft pull request ready once and wait for the hosting service's required check.
                 match self.gate(s, number, &head)? {
                     GateEnd::Passed => {}
-                    GateEnd::CheckFailed(failed_check) => {
+                    GateEnd::CheckFailed(failed_check, attribution) => {
                         let v = self.verdicts(s)?;
-                        self.check_repair(s, &head, &failed_check, &v)?;
+                        self.check_repair(s, &head, &failed_check, attribution, &v)?;
                         continue;
                     }
                 }

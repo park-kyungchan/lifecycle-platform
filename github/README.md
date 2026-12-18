@@ -215,6 +215,30 @@ condition: an author's push of its merge of `origin/main` after `main` gained a 
 frames order that merge first) is refused too. The run's own update (R26) pushes with the host's login,
 which holds the OAuth scope `workflow`, so it is expected, not measured, not to be refused.
 
+## Rotating the Lead App key
+
+The Lead App's private key (`units.github.lead_app.key`, "The Lead's App and the stage tokens", (ii)) is
+rotated by the owner's act; no agent mints, copies or prints it. Each step is by the one named:
+
+1. The owner mints a new private key on the App's settings page on GitHub and downloads the file. The old
+   key still works.
+2. The owner installs the file at the path the host policy's `units.github.lead_app.key` names, with mode
+   `0400` and the owner the credentials directory prescribes (the file's name and place do not change, so
+   the policy is not edited). Only `ap review`'s `post` reads that file.
+3. The owner (or the Lead on the owner's word) reads one post back on a test head: a `lead-review` status
+   posted through the App on a head of a throwaway branch, then `gh api repos/<r>/commits/<head>/statuses`
+   shows it with the App as its creator. A post that fails is not followed by step 4: the old key is
+   still the one that works, and the file is put back.
+4. The owner revokes the old key on the App's settings page. A post made afterwards still succeeds with
+   the new key.
+5. The owner writes in the pull request or the finding that asked for the rotation the minutes the four
+   steps took, from the first to the revocation.
+
+While the key is lost or its post fails, the train opens a finding for each merge it could not post for
+(`lead_review_post_failed`, `specs/ap/merge.md` R23), and the Lead's `ap merge break-glass` under an owner
+word of the class `bypass_merge` posts `lead-review` on one head at a time (`specs/ap/merge.md` R22); it
+merges nothing and does not replace the required check.
+
 ## What an undo does not take back
 
 - Alerts raised and Dependabot pull requests opened while the settings were on: they stay and are closed
