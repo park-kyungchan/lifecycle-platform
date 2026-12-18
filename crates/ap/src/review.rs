@@ -323,66 +323,283 @@ fn pr_packet_reviews(
 /// The most closed reviews with the verdict `repair` a subject takes before a new one needs the user's word
 /// (`specs/ap/review.md` R7, `specs/ap/unit-review.md` R34).
 pub(crate) const REPAIR_CAP: usize = 3;
-/// Why `again` does not pass the cap of R7 (and of a plan look, `specs/ap/unit-review.md` R34), or none when it
-/// does: its first word, a trailing `:` dropped, names a request of the store that is `current`, of kind `order`,
-/// `decision` or `answer`, said strictly after `after` (the `closed_at` of the newest repair), and, when `intent`
-/// is given, routed to it (`route` `intent` with that `intent`, or `route` `subject` with that intent as
-/// `subject`). One `get` of the request; it writes nothing.
-pub(crate) fn again_refused(
+/// A passing delegated decision that cleared the repair cap (`specs/ap/review.md` R7,
+/// `specs/ap/unit-review.md` R34): the gate queues a confirmation question to the user before
+/// applying `start_unit_review`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DelegatedCap {
+    pub decision: String,
+    pub intent: String,
+    pub subject: String,
+    pub repairs: usize,
+}
+impl DelegatedCap {
+    pub(crate) fn question_key(&self) -> String {
+        format!("q-cap-{}", &digest(self.decision.as_bytes())[..32])
+    }
+    pub(crate) fn text(&self) -> String {
+        format!(
+            "Delegate decision {} passed the repair cap of {} after {} repairs; confirm or revoke.",
+            self.decision, self.subject, self.repairs
+        )
+    }
+    pub(crate) fn readback(&self) -> String {
+        format!("ont get decision {}", self.decision)
+    }
+    pub(crate) fn undo(&self) -> String {
+        format!("revoke review {}", self.decision)
+    }
+}
+/// Outcome of checking `again` against the repair cap of R7 (and R34 for a plan look).
+pub(crate) enum AgainCheck {
+    /// Passed via an owner `request` (no confirmation question).
+    Request,
+    /// Passed via a delegated `approval_with_reason` `decision` (must queue `ask_question`).
+    Delegated(DelegatedCap),
+    /// Refused with the given `again` reason code.
+    Refused(&'static str),
+}
+/// Whether a `store_refused` failure reports `question_exists` alone (idempotent `ask_question`).
+pub(crate) fn is_question_exists(f: &Failure) -> bool {
+    if f.code != crate::store::REFUSED {
+        return false;
+    }
+    let list = if f.detail.get("codes").is_some() {
+        f.detail["codes"].clone()
+    } else {
+        codes(&f.detail)["codes"].clone()
+    };
+    let Some(xs) = list.as_array() else {
+        return false;
+    };
+    xs.iter().any(|x| x == "question_exists")
+        && xs
+            .iter()
+            .all(|x| x == "question_exists" || x == "submission_criteria")
+}
+fn ref_key<'a>(v: &'a Value, expected_type: &str) -> Option<&'a str> {
+    v["native_key"]
+        .as_str()
+        .filter(|k| !k.is_empty() && v.get("object_type").is_none_or(|t| t == expected_type))
+}
+fn routed_to_intent(q: &Value, intent: &str) -> bool {
+    (q["route"] == "intent" && ref_key(&q["intent"], "intent") == Some(intent))
+        || (q["route"] == "subject" && ref_key(&q["subject"], "intent") == Some(intent))
+}
+/// Check `again` against the repair cap of R7 (and of a plan look, `specs/ap/unit-review.md` R34):
+/// tries a `request` key first (unchanged owner-word path); otherwise tries a `decision` key
+/// (delegated path requiring `kind == "approval_with_reason"`, matching `basis` first line
+/// `review-cap <subject>`, matching `intent` directly or via `wave.intent`, `at > after`, and
+/// a current verified `delegation` `decision.request` routed to that `intent`). Reads only;
+/// writes nothing.
+pub(crate) fn check_again(
     s: &mut impl System,
     store: Option<&str>,
     again: &str,
     intent: Option<&str>,
     after: &str,
-) -> Result<Option<&'static str>, Failure> {
+    subject: &str,
+    repairs: usize,
+) -> Result<AgainCheck, Failure> {
     let key = again.split_whitespace().next().unwrap_or_default();
     let key = key.strip_suffix(':').unwrap_or(key);
     if key.is_empty() {
-        return Ok(Some("unknown_request"));
+        return Ok(AgainCheck::Refused("unknown_request"));
     }
-    let read = crate::store::get_of::<crate::store::work::objects::Request>(s, store, key);
-    let Some(q) = read.map_err(|mut f| {
-        f.field = "again".into();
-        f
-    })?
-    else {
-        return Ok(Some("unknown_request"));
+    let read_req = crate::store::get_of::<crate::store::work::objects::Request>(s, store, key)
+        .map_err(|mut f| {
+            f.field = "again".into();
+            f
+        })?;
+    if let Some(q) = read_req {
+        if q["status"] != "current" {
+            return Ok(AgainCheck::Refused("request_not_current"));
+        }
+        if !matches!(q["kind"].as_str(), Some("order" | "decision" | "answer")) {
+            return Ok(AgainCheck::Refused("not_the_users_word"));
+        }
+        if q["said_at"].as_str().is_none_or(|said| said <= after) {
+            return Ok(AgainCheck::Refused("said_before_the_newest_repair"));
+        }
+        if q["route"] == "aside" {
+            return Ok(AgainCheck::Refused("not_routed_here"));
+        }
+        if let Some(intent) = intent
+            && !routed_to_intent(&q, intent)
+        {
+            return Ok(AgainCheck::Refused("not_routed_here"));
+        }
+        return Ok(AgainCheck::Request);
+    }
+    let read_dec = crate::store::get_of::<crate::store::work::objects::Decision>(s, store, key)
+        .map_err(|mut f| {
+            f.field = "again".into();
+            f
+        })?;
+    let Some(d) = read_dec else {
+        return Ok(AgainCheck::Refused("unknown_request"));
     };
-    if q["status"] != "current" {
-        return Ok(Some("request_not_current"));
+    // (1) kind == "approval_with_reason"
+    if d["kind"] != "approval_with_reason" {
+        return Ok(AgainCheck::Refused("not_a_delegated_decision"));
     }
-    if !matches!(q["kind"].as_str(), Some("order" | "decision" | "answer")) {
-        return Ok(Some("not_the_users_word"));
+    // (2) decision's intent (or wave -> wave.intent) equals review's intent; no review intent cannot pass.
+    let Some(review_intent) = intent.filter(|i| !i.is_empty()) else {
+        return Ok(AgainCheck::Refused("not_routed_here"));
+    };
+    let intent_matches = if !d["intent"].is_null() {
+        ref_key(&d["intent"], "intent") == Some(review_intent)
+    } else if let Some(wave_key) = ref_key(&d["wave"], "wave") {
+        let wave = crate::store::get_of::<crate::store::work::objects::Wave>(s, store, wave_key)
+            .map_err(|mut f| {
+                f.field = "again".into();
+                f
+            })?;
+        wave.as_ref()
+            .is_some_and(|w| ref_key(&w["intent"], "intent") == Some(review_intent))
+    } else {
+        false
+    };
+    if !intent_matches {
+        return Ok(AgainCheck::Refused("not_routed_here"));
     }
-    if q["said_at"].as_str().is_none_or(|said| said <= after) {
-        return Ok(Some("said_before_the_newest_repair"));
+    // (3) decision.at strictly later than newest repair's closed_at
+    if d["at"].as_str().is_none_or(|at| at <= after) {
+        return Ok(AgainCheck::Refused("decided_before_the_newest_repair"));
     }
-    if q["route"] == "aside" {
-        return Ok(Some("not_routed_here"));
+    // (4) decision.request is current, kind == delegation, words_verified == true, routed to intent, not aside.
+    let Some(delegation_key) = ref_key(&d["request"], "request") else {
+        return Ok(AgainCheck::Refused("delegation_not_current"));
+    };
+    let delegation =
+        crate::store::get_of::<crate::store::work::objects::Request>(s, store, delegation_key)
+            .map_err(|mut f| {
+                f.field = "again".into();
+                f
+            })?;
+    let Some(rq) = delegation else {
+        return Ok(AgainCheck::Refused("delegation_not_current"));
+    };
+    if rq["status"] != "current" || rq["kind"] != "delegation" || rq["words_verified"] != true {
+        return Ok(AgainCheck::Refused("delegation_not_current"));
     }
-    if let Some(intent) = intent {
-        let named = |v: &Value| {
-            v["native_key"] == intent && v.get("object_type").is_none_or(|t| t == "intent")
-        };
-        let routed = (q["route"] == "intent" && named(&q["intent"]))
-            || (q["route"] == "subject" && named(&q["subject"]));
-        if !routed {
-            return Ok(Some("not_routed_here"));
+    if rq["route"] == "aside" || !routed_to_intent(&rq, review_intent) {
+        return Ok(AgainCheck::Refused("not_routed_here"));
+    }
+    // (5) first line of decision.basis equals `review-cap <subject>`
+    let expected_basis = format!("review-cap {subject}");
+    let first_line = d["basis"]
+        .as_str()
+        .and_then(|b| b.split('\n').next())
+        .map(|l| l.strip_suffix('\r').unwrap_or(l));
+    if first_line != Some(expected_basis.as_str()) {
+        return Ok(AgainCheck::Refused("not_a_delegated_decision"));
+    }
+    Ok(AgainCheck::Delegated(DelegatedCap {
+        decision: key.to_owned(),
+        intent: review_intent.to_owned(),
+        subject: subject.to_owned(),
+        repairs,
+    }))
+}
+fn derived_review_key(client: &str, agent: &str, request_id: &str) -> String {
+    let input = format!(
+        "{}:{client}{}:{agent}{}:{request_id}",
+        client.len(),
+        agent.len(),
+        request_id.len()
+    );
+    format!("act-rq-{}", &digest(input.as_bytes())[..32])
+}
+/// Validate `start_unit_review` before queuing `ask_question` on the delegated path.
+/// Returns `Ok(true)` when valid, `Ok(false)` when `duplicate_running_review` is caused by an
+/// existing review of this exact `request_id` (idempotent retry — skip `ask_question` and let
+/// `apply` return `already_applied`), and `Err(store_refused)` otherwise with zero writes.
+fn validate_start(
+    s: &mut impl System,
+    r: &Value,
+    request: &str,
+    parameters: &Value,
+) -> Result<bool, Failure> {
+    let body = json!({
+        "action_type": "start_unit_review",
+        "request_id": request,
+        "role": "lead",
+        "parameters": parameters,
+    });
+    let v = apply_answer(
+        ont(s, r, &["action", "validate", "--client", "lead"], &body)?,
+        "store_answer_unreadable",
+    )?;
+    if refused(&v) {
+        return Err(fail("store_refused", "apply", codes(&v)));
+    }
+    require!(v["status"] == "ok" && v.get("error").is_none() => "store_answer_unreadable", "apply");
+    let valid = v["result"]["valid"]
+        .as_bool()
+        .ok_or_else(|| error("store_answer_unreadable", "apply"))?;
+    if valid {
+        return Ok(true);
+    }
+    let failed = codes(&v);
+    let only_dup = failed["codes"]
+        .as_array()
+        .is_some_and(|xs| xs.len() == 1 && xs[0] == "duplicate_running_review");
+    if only_dup {
+        let store = r.get("store").and_then(Value::as_str);
+        let env = s.environment();
+        let agent = env
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "ONT_AGENT")
+            .map(|(_, v)| v.as_str())
+            .filter(|v| !v.is_empty())
+            .unwrap_or("");
+        let key = derived_review_key("lead", agent, request);
+        if crate::store::get_of::<crate::store::work::objects::Review>(s, store, &key)?.is_some() {
+            return Ok(false);
         }
     }
-    Ok(None)
+    Err(fail("store_refused", "apply", failed))
+}
+/// Queue the confirmation question for a delegated cap override; treats both `already_applied`
+/// and `question_exists` alone as idempotent success. Never withdraws on a subsequent race refusal
+/// because a losing concurrent call would destroy the winning review's question.
+fn queue_cap_question(s: &mut impl System, r: &Value, cap: &DelegatedCap) -> Result<(), Failure> {
+    let q_key = cap.question_key();
+    let req_id = format!("rv-q-cap-{}", &digest(cap.decision.as_bytes())[..32]);
+    let params = json!({
+        "question": crate::host::id("question", &q_key),
+        "intent": crate::host::id("intent", &cap.intent),
+        "from": "ap-review",
+        "to": "user",
+        "class": "decision",
+        "text": cap.text(),
+        "default_answer": "confirm",
+        "readback": cap.readback(),
+        "undo": cap.undo(),
+    });
+    match apply(s, r, "ask_question", req_id, params) {
+        Ok(v) => {
+            let _ = v["result"]["outcome"] == "applied";
+            Ok(())
+        }
+        Err(f) if is_question_exists(&f) => Ok(()),
+        Err(f) => Err(f),
+    }
 }
 /// R7: a pull request without a unit whose packet reviews hold `REPAIR_CAP` or more with the verdict `repair`
 /// (any status: a revoked review still counts; an abandoned one has no verdict; a carried one is `accept`) takes
-/// a new review only when `again` passes `again_refused` against the newest of them, else `review_round_cap`.
+/// a new review only when `again` passes `check_again` against the newest of them, else `review_round_cap`.
 /// Judged after the request's members and the prompt are read and before the pull request is read from the
-/// hosting service and anything is applied.
+/// hosting service and anything is applied. Returns the delegated cap metadata when `again` passed via a
+/// delegated decision so the caller queues `ask_question` before `start_unit_review`.
 fn repair_cap(
     s: &mut impl System,
     r: &Value,
     repository: &str,
     number: u64,
-) -> Result<(), Failure> {
+) -> Result<Option<DelegatedCap>, Failure> {
     let again = match r.get("again") {
         None => None,
         Some(v) => {
@@ -398,7 +615,7 @@ fn repair_cap(
         .filter(|o| field(o, "verdict") == "repair")
         .collect();
     if repairs.len() < REPAIR_CAP {
-        return Ok(());
+        return Ok(None);
     }
     let newest = repairs
         .iter()
@@ -415,9 +632,11 @@ fn repair_cap(
         Value::String(t) => Some(t.as_str()),
         other => other["native_key"].as_str(),
     });
-    match again_refused(s, store, again, intent, &newest)? {
-        None => Ok(()),
-        Some(why) => {
+    let subject = format!("{repository}#{number}");
+    match check_again(s, store, again, intent, &newest, &subject, repairs.len())? {
+        AgainCheck::Request => Ok(None),
+        AgainCheck::Delegated(cap) => Ok(Some(cap)),
+        AgainCheck::Refused(why) => {
             detail["again"] = json!(why);
             Err(fail("review_round_cap", "again", detail))
         }
@@ -1156,12 +1375,13 @@ pub(crate) fn start(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
             parameters[key] = v.clone();
         }
     }
+    let mut delegated_cap = None;
     if let Some(number) = r.get("pull_request") {
         let repository = text(r, "repository")?;
         require!(number.as_u64().is_some_and(|n| n > 0) => "invalid_input", "pull_request");
         // The cap of R7, for a pull request without a unit, before the hosting service is read.
         if !names_unit(r) {
-            repair_cap(s, r, repository, number.as_u64().unwrap_or_default())?;
+            delegated_cap = repair_cap(s, r, repository, number.as_u64().unwrap_or_default())?;
         }
         let p = pr(s, repository, number)?;
         if p["state"] != "OPEN" || p["headRefOid"] != head {
@@ -1173,6 +1393,11 @@ pub(crate) fn start(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
         input.push_str(&format!("\n{attempt}"));
     }
     let request = format!("rv-start-{}", &digest(input.as_bytes())[..40]);
+    if let Some(cap) = &delegated_cap
+        && validate_start(s, r, &request, &parameters)?
+    {
+        queue_cap_question(s, r, cap)?;
+    }
     let v = apply(s, r, "start_unit_review", request, parameters)?;
     let edits = v["result"]["edits"]
         .as_array()

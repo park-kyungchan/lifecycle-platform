@@ -899,7 +899,9 @@ fn look_at(
     // The cap of a plan look (R34): after REPAIR_CAP looks with the verdict `repair` (closed or revoked: a revoked
     // look keeps its verdict and still counts) since the
     // intent's newest accepting look (or since its first look), a new one needs `again` naming a request of
-    // the user said after the newest of them; a changed digest alone does not pass it.
+    // the user said after the newest of them or a delegated `approval_with_reason` decision; a changed digest
+    // alone does not pass it.
+    let mut delegated_cap = None;
     if !look.page {
         let closed_at = |v: &Value| v["closed_at"].as_str().unwrap_or_default().to_owned();
         let closed = |v: &Value| v["status"] == "closed";
@@ -919,10 +921,22 @@ fn look_at(
             let Some(again) = new.again else {
                 return Err(fail("review_round_cap", look.member(), detail));
             };
-            let why = crate::review::again_refused(s, look.store, again, Some(look.key), &newest)?;
-            if let Some(why) = why {
-                detail["again"] = json!(why);
-                return Err(fail("review_round_cap", "again", detail));
+            let subject = format!("intent:{}", look.key);
+            match crate::review::check_again(
+                s,
+                look.store,
+                again,
+                Some(look.key),
+                &newest,
+                &subject,
+                repairs.len(),
+            )? {
+                crate::review::AgainCheck::Request => {}
+                crate::review::AgainCheck::Delegated(cap) => delegated_cap = Some(cap),
+                crate::review::AgainCheck::Refused(why) => {
+                    detail["again"] = json!(why);
+                    return Err(fail("review_round_cap", "again", detail));
+                }
             }
         }
     }
@@ -1309,6 +1323,31 @@ fn look_at(
         true => fail(f.code, &format!("reviewer.{}", f.field), f.detail),
         false => f,
     })?;
+    if let Some(cap) = &delegated_cap {
+        let q_action = actions::AskQuestion {
+            question: Id::new(cap.question_key()),
+            intent: Some(Id::new(cap.intent.clone())),
+            wave: None,
+            unit: None,
+            from: values::NonemptyText("ap-unit-review".to_owned()),
+            to: values::QuestionTarget::User,
+            class: values::QuestionClass::Decision,
+            text: values::NonemptyText(cap.text()),
+            default_answer: Some("confirm".to_owned()),
+            command: None,
+            readback: Some(cap.readback()),
+            undo: Some(cap.undo()),
+            due_at: None,
+        };
+        let q_call = look.actor.call(format!("{}-q-cap", look.rid));
+        match store::apply_action(s, look.store, &q_call, &q_action) {
+            Ok(applied) => {
+                let _ = applied.outcome == "applied";
+            }
+            Err(f) if crate::review::is_question_exists(&f) => {}
+            Err(f) => return Err(refused(s, f)),
+        }
+    }
     trace.sent = true;
     let applied = match store::apply_action(s, look.store, &call, &action) {
         Ok(a) => a,
