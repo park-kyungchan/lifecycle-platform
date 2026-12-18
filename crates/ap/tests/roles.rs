@@ -263,6 +263,11 @@ fn grants_hold_the_roles_of_the_table() {
     assert_eq!(
         held["design_lead"]["functions"],
         json!([
+            "sql_design_amendments",
+            "sql_design_depth",
+            "sql_design_depth_level",
+            "sql_design_forest",
+            "sql_design_ledger",
             "sql_open_questions",
             "sql_open_sessions",
             "sql_write_set_overlap"

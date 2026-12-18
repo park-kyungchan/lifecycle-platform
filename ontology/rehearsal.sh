@@ -84,12 +84,12 @@ if os.geteuid() != 0:
 (STORE / "roles.json").chmod(0o644)
 
 schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
-assert schema["version"] == 50, schema["version"]
+assert schema["version"] == 51, schema["version"]
 inst = ok(["schema", "install", str(SCHEMA)])
-assert inst["result"]["domain"] == "work" and inst["result"]["version"] == 50 and (STORE / "work.sqlite").is_file(), inst
+assert inst["result"]["domain"] == "work" and inst["result"]["version"] == 51 and (STORE / "work.sqlite").is_file(), inst
 
 desc = ok(["describe"])
-assert desc["schema"]["work"]["version"] == 50
+assert desc["schema"]["work"]["version"] == 51
 assert len(desc["result"]["object_types"]) == len(schema["object_types"])
 assert len(desc["result"]["action_types"]) == len(schema["action_types"])
 
@@ -954,7 +954,37 @@ def before_50(s):
     return b
 
 
-schema_49 = before_50(schema)
+ADDED_51 = ("sql_design_amendments", "sql_design_depth", "sql_design_depth_level",
+            "sql_design_forest", "sql_design_ledger", "sql_first_units_valid")
+DEC_FIELDS_51 = ("depth", "proposed_depth", "request", "depth_intents", "depth_paths", "depth_method")
+RD_CODES_51 = ("depth_incomplete", "depth_not_proposed", "depth_request_not_owners",
+               "depth_request_not_routed_here", "depth_fields_without_kind")
+
+
+def before_51(s):
+    b = json.loads(json.dumps(s))
+    b["version"] = 50
+    del b["value_types"]["depth_tier"]
+    b["value_types"]["decision_kind"]["enum"] = [k for k in b["value_types"]["decision_kind"]["enum"] if k != "depth"]
+    for name in DEC_FIELDS_51:
+        del b["object_types"]["decision"]["properties"][name]
+        del b["action_types"]["record_decision"]["parameters"][name]
+        del b["action_types"]["record_decision"]["rules"][0]["set"][name]
+    rd_crit = b["action_types"]["record_decision"]["submission_criteria"]
+    rd_crit[:] = [c for c in rd_crit if c["code"] not in RD_CODES_51]
+    ow_crit = b["action_types"]["open_wave"]["submission_criteria"]
+    ow_crit[:] = [c for c in ow_crit if c["code"] != "first_unit_form"]
+    del b["views"]["wave_handover"]
+    for name in ADDED_51:
+        del b["functions"][name]
+    for g in b["grants"]:
+        if "functions" in g:
+            g["functions"] = [n for n in g["functions"] if n not in ADDED_51]
+    return b
+
+
+schema_50 = before_51(schema)
+schema_49 = before_50(schema_50)
 SCHEMA_49 = STORE.parent / "work49.schema.json"
 schema_49_text = json.dumps(schema_49, indent=1, ensure_ascii=False) + "\n"
 assert hashlib.sha256(schema_49_text.encode()).hexdigest() == "470712d2adfc07886e955e33a53dbe7ebeefbad797ec77e10509272759d54b22"
@@ -1491,18 +1521,20 @@ for added in (["/value_types/" + n for n in ("wave_mode", "wave_line", "wave_sel
     assert added in pointers_50, (added, plan_50)
 rows_49 = {k: fields_of(oid("unit", k)) for k in ("x-ready", "x-stop", "y-draft")}
 inst_50 = ok(["schema", "install", str(SCHEMA)])["result"]
-assert inst_50["version"] == 50 and inst_50["breaking"] is False, inst_50
+assert inst_50["version"] == 51 and inst_50["breaking"] is False, inst_50
 assert migrate(49, 50)[:2] == (0, {"carried": 0, "already": 0, "without_role": 0})
-assert migrate(50, 51)[:2] == (2, {"status": "unknown_pair"})
-assert ok(["describe"])["schema"]["work"]["version"] == 50
+assert migrate(50, 51)[:2] == (0, {"carried": 0, "already": 0, "without_role": 0})
+assert migrate(51, 52)[:2] == (2, {"status": "unknown_pair"})
+assert ok(["describe"])["schema"]["work"]["version"] == 51
 assert {k: fields_of(oid("unit", k)) for k in rows_49} == rows_49, rows_49
 assert not set(HANDOVER_50) & set(fields_of(wave_x)), fields_of(wave_x)
 
-# The grant of design_lead: the questions, the findings and record_decision, three functions; never a unit or a wave act.
+# The grant of design_lead: questions, findings, record_decision and v51 design functions; never a unit or a wave act.
 dl = next(g for g in schema["grants"] if g.get("role") == "design_lead")
 assert dl["actions"] == ["answer_question", "ask_question", "open_finding", "plan_finding_as_intent", "record_decision",
                          "see_finding_again", "withdraw_question"], dl
-assert dl["functions"] == ["sql_open_questions", "sql_open_sessions", "sql_write_set_overlap"], dl
+assert dl["functions"] == ["sql_design_amendments", "sql_design_depth", "sql_design_depth_level", "sql_design_forest",
+                           "sql_design_ledger", "sql_open_questions", "sql_open_sessions", "sql_write_set_overlap"], dl
 assert "design_lead" in all_roles, all_roles
 
 
@@ -1665,5 +1697,89 @@ if os.geteuid() == 0:
 else:
     with open(os.environ.get("CHECK_SKIPS") or os.devnull, "a", encoding="utf-8") as skips: skips.write("rehearsal-actor-role\n")
 
-print("v50 ont-sql rehearsal: ok")
+# --- Version 51 (dmo-2-functions): forest, amendments, depth provenance, ledger, wave_handover, first_unit_form ---
+import re as _re
+_repo_dir = SCHEMA.parent.parent
+with open(_repo_dir / "ontology" / "work.schema.json", encoding="utf-8") as sf:
+    v51_schema = json.load(sf)
+with open(_repo_dir / "host" / "etc" / "agent-platform" / "policy.json", encoding="utf-8") as pf:
+    pol_guarded = set(json.load(pf)["units"]["approval"]["guarded"]) | {"engine/**", "ontology/**", "deploy/**"}
+
+# Drift guard 1: sql_design_forest embeds sql_next_units SQL verbatim.
+nu_sql = v51_schema["functions"]["sql_next_units"]["sql"]
+assert nu_sql in v51_schema["functions"]["sql_design_forest"]["sql"], "sql_design_forest drifted from sql_next_units"
+
+# Drift guard 2: policy.json guarded list ∪ {engine/**, ontology/**, deploy/**} ⊆ sql_design_depth's guarded JSON list.
+depth_sql = v51_schema["functions"]["sql_design_depth"]["sql"]
+m_guard = _re.search(r"json_each\('(\[.*?\])'\)", depth_sql)
+assert m_guard, "guarded JSON list missing from sql_design_depth"
+schema_guarded = set(json.loads(m_guard.group(1).replace("''", "'")))
+assert pol_guarded.issubset(schema_guarded), f"guarded drift: missing {sorted(pol_guarded - schema_guarded)}"
+
+# Depth boundary & guarded path tests (host/etc/agent-platform/policy.json, crates/**, specs/ap/review.md, docs/x.md).
+d_pol = fn("sql_design_depth", {"intent": "rehearsal-v47", "intents": json.dumps(["rehearsal-v47"]), "paths": json.dumps(["host/etc/agent-platform/policy.json"])}, "design_lead")
+assert d_pol["guarded"] == 1 and d_pol["level"] >= 2, d_pol
+d_crates = fn("sql_design_depth", {"intent": "rehearsal-v47", "intents": json.dumps(["rehearsal-v47"]), "paths": json.dumps(["crates/**"])}, "design_lead")
+assert d_crates["guarded"] == 1 and d_crates["level"] >= 2, d_crates
+d_rev = fn("sql_design_depth", {"intent": "rehearsal-v47", "intents": json.dumps(["rehearsal-v47"]), "paths": json.dumps(["specs/ap/review.md"])}, "design_lead")
+assert d_rev["guarded"] == 1 and d_rev["level"] >= 2, d_rev
+d_doc = fn("sql_design_depth", {"intent": "rehearsal-v47", "intents": json.dumps(["rehearsal-v47"]), "paths": json.dumps(["docs/x.md"])}, "design_lead")
+assert d_doc["guarded"] == 0, d_doc
+assert fn("sql_design_depth_level", {"intent": intent_x, "intents": json.dumps(["other"]), "paths": json.dumps(["docs/x.md"])}, "design_lead") == 0
+assert fn("sql_design_depth_level", {"intent": intent_x, "intents": "{}", "paths": json.dumps(["docs/x.md"])}, "design_lead") == 0
+d_m = fn("sql_design_depth", {"intent": "rehearsal-v47", "intents": json.dumps(["rehearsal-v47"]), "paths": json.dumps(["docs/x.md"]), "method": True}, "design_lead")
+assert d_m["depth"] == "T3" and d_m["level"] == 3, d_m
+
+# record_decision depth criteria (incomplete, not_proposed, not_owners, not_routed_here, fields_without_kind excludes request).
+depth_req_base = {"kind": "depth", "statement": "Set depth.", "reason": "Verified.", "basis": "rehearsal", "session": "rehearsal-lead", "intent": intent_x}
+lead_refused("record_decision", "dmo2-inc", dict(depth_req_base, decision=oid("decision", "dmo2-inc"), depth="T2"), "depth_incomplete")
+lead_refused("record_decision", "dmo2-np", dict(depth_req_base, decision=oid("decision", "dmo2-np"), depth="T2", proposed_depth="T1", request=order_x,
+                                                 depth_intents=json.dumps(["rehearsal-v47"]), depth_paths=json.dumps(["docs/x.md"]), depth_method=True), "depth_not_proposed")
+# Passing depth without optional depth_method: first confirm unrouted request is refused depth_request_not_routed_here,
+# then route a verified owner request to intent_x and verify apply succeeds when proposed_depth matches computed depth.
+d_nom = fn("sql_design_depth", {"intent": "rehearsal-v47", "intents": json.dumps(["rehearsal-v47"]), "paths": json.dumps(["host/etc/agent-platform/policy.json"])}, "design_lead")
+lead_refused("record_decision", "dmo2-unrouted", dict(depth_req_base, decision=oid("decision", "dmo2-unrouted"), depth=d_nom["depth"], proposed_depth=d_nom["depth"],
+                                                       request=order_x, depth_intents=json.dumps(["rehearsal-v47"]), depth_paths=json.dumps(["host/etc/agent-platform/policy.json"])),
+             "depth_request_not_routed_here")
+dmo2_order = created(apply("record_request", "dmo2-req-rec", {"words": "Depth confirmed for rehearsal.", "words_verified": True,
+                                                               "record": "rehearsal", "reading": "Depth confirmed.", "kind": "order", "topic": "rehearsal-v47",
+                                                               "said_at": utc(NOW), "session": "rehearsal-lead", "runtime": "claude"}), "request")
+apply("route_request", "dmo2-req-rt", {"request": dmo2_order, "subject": intent_x})
+apply("record_decision", "dmo2-ok-nomethod", dict(depth_req_base, decision=oid("decision", "dmo2-ok-nomethod"), depth=d_nom["depth"], proposed_depth=d_nom["depth"],
+                                                  request=dmo2_order, depth_intents=json.dumps(["rehearsal-v47"]), depth_paths=json.dumps(["host/etc/agent-platform/policy.json"])))
+lead_refused("record_decision", "dmo2-fwk", {"kind": "waive", "statement": "No.", "reason": "No.", "basis": "r", "session": "rehearsal-lead",
+                                              "intent": intent_x, "decision": oid("decision", "dmo2-fwk"), "depth": "T2"}, "depth_fields_without_kind")
+apply("record_decision", "dmo2-req-reuse", {"kind": "approval_with_reason", "statement": "Reuse request.", "reason": "Allowed.", "basis": "r", "session": "rehearsal-lead",
+                                             "intent": intent_x, "decision": oid("decision", "dmo2-req-reuse"), "request": order_x})
+as_role("design_lead", "record_decision", "dmo2-dl-depth", dict(depth_req_base, decision=oid("decision", "dmo2-dl-depth"), depth="T3", proposed_depth="T3",
+                                                                 request=order_x, depth_intents=json.dumps(["rehearsal-v47"]), depth_paths=json.dumps(["docs/x.md"]), depth_method=True),
+        "submission_criteria", "kind_not_for_design_lead")
+
+# open_wave first_unit_form refusal.
+bad_w = wave_p("rehearsal-bad-fu", 52, ["src/badfu/**"])
+bad_w["first_units"] = ["bad/slash"]
+lead_refused("open_wave", "dmo2-bad-fu", bad_w, "first_unit_form")
+
+# sql_design_forest checks: header, head row, scoped =, byte budget under Python default json.dumps.
+forest_un = fn("sql_design_forest", {}, "design_lead")
+assert forest_un[0]["row"] == "wave intent lead state mode line live stopped questions overlap wait wait_lead", forest_un[0]
+assert forest_un[1]["row"].startswith("* * ~ - - - "), forest_un[1]
+assert len(json.dumps(forest_un)) < 4000, len(json.dumps(forest_un))
+forest_sc = fn("sql_design_forest", {"intent": "rehearsal-v47"}, "lead")
+assert forest_sc[1]["row"].startswith("* rehearsal-v47 "), forest_sc[1]
+assert len(json.dumps(forest_sc)) < 4000, len(json.dumps(forest_sc))
+
+# sql_design_amendments checks: newest first, clamped to <=10, statement_bytes preserved.
+for idx in range(11):
+    apply("record_decision", f"dmo2-am-{idx}", {"decision": oid("decision", f"dmo2-am-{idx}"), "wave": wave_p1,
+                                                "kind": "departure", "statement": f"Amend {idx} " + ("x" * 240),
+                                                "reason": "Rehearsal.", "basis": "r", "session": "rehearsal-design"}, role="design_lead")
+ams = fn("sql_design_amendments", {"intent": "rehearsal-v47"}, "design_lead")
+assert len(ams) == 10 and ams[0]["statement_bytes"] > 200 and len(ams[0]["statement"]) == 200, (len(ams), ams[0])
+
+# sql_design_ledger check.
+led = fn("sql_design_ledger", {"intent": "rehearsal-v47"}, "design_lead")
+assert led[0]["kind"] == "_questions", led[0]
+
+print("v51 ont-sql rehearsal: ok")
 PY
