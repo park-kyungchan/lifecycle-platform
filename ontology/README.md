@@ -3457,3 +3457,14 @@ verifying the plan digest before any write, with `--file` admitted only on a non
 `proposal.md` (proposal form v1, parts C to K). Nothing in `ontology/corpus/` is installed by merging or by
 `ap deliver`; the Lead installs it from the merged commit after the user's typed acceptance of `install.sh --plan`'s
 digest.
+
+## Version 51: forest, amendments, depth provenance, ledger and handover view (dmo-2-functions)
+
+Version 51 adds additive schema support for `design-method-ontology` (`dmo-2-functions`):
+
+- Value types: `depth_tier` (`T1|T2|T3`); `decision_kind` gains `depth`.
+- `decision` gains optional `depth`, `proposed_depth`, `request` (reusable across decision kinds), `depth_intents`, `depth_paths` and `depth_method`.
+- `record_decision` adds `depth_incomplete`, `depth_not_proposed` (calling `sql_design_depth_level`), `depth_request_not_owners`, `depth_request_not_routed_here` and `depth_fields_without_kind` (excluding `request`).
+- `open_wave` adds `first_unit_form` via `sql_first_units_valid` (`^[A-Za-z0-9._-]{1,80}$`).
+- View `wave_handover` (args `[selector]`) renders the eight handover members in `sql_handover_bytes` order.
+- SQL functions granted to `lead` and `design_lead` (`sql_first_units_valid` to `lead`): `sql_design_forest` (`answer_bytes` 4000, space-delimited rows embedding `sql_next_units` verbatim), `sql_design_amendments` (`answer_bytes` 32768, newest 1..10), `sql_design_depth` and `sql_design_depth_level` (guarded list ⊇ `policy.json` `units.approval.guarded`), and `sql_design_ledger` (`answer_bytes` 4096).
