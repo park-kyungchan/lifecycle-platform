@@ -22,8 +22,7 @@
     "unit",
     "routing",
     "gate",
-    "deliver",
-    "status"
+    "deliver"
   ],
   "check": [
     "check",
@@ -36,7 +35,8 @@
     "request",
     "wave",
     "program",
-    "scope"
+    "scope",
+    "status"
   ],
   "tail": []
 }
