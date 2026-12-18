@@ -807,6 +807,51 @@ fn name_status(diff: &str) -> Vec<(&str, &str)> {
     }
     out
 }
+/// The file the scoped run is (`specs/ap/scope.md` R5).
+const SCOPED_RUN: &str = "crates/ap/src/check/scoped.py";
+/// The tests of each component of a `map.json` text, by component name; a text that does not parse is none.
+fn map_tests(text: &str) -> Vec<(String, Vec<String>)> {
+    let map: Value = serde_json::from_str(text).unwrap_or(Value::Null);
+    let strings = |v: &Value| -> Vec<String> {
+        (v.as_array().into_iter().flatten())
+            .filter_map(|x| x.as_str().map(str::to_owned))
+            .collect()
+    };
+    (map["components"].as_array().into_iter().flatten())
+        .filter_map(|c| Some((c["name"].as_str()?.to_owned(), strings(&c["tests"]))))
+        .collect()
+}
+/// The packet's line on the scoped run (`specs/ap/scope.md` R5): `None` unless the diff changes
+/// `crates/ap/src/check/scoped.py` or removes a test from the `tests` of a component of `map.json`
+/// (a component dropped with its tests too), else the line naming which, without its newline.
+/// `base_map` and `head_map` are the texts of `map.json` at the two commits (`None`: not read).
+pub fn scoped_run_line(
+    paths: &[&str],
+    base_map: Option<&str>,
+    head_map: Option<&str>,
+) -> Option<String> {
+    let mut named = vec![];
+    if paths.contains(&SCOPED_RUN) {
+        named.push(format!("{SCOPED_RUN} changed"));
+    }
+    if let (Some(base), Some(head)) = (base_map, head_map) {
+        let after = map_tests(head);
+        for (name, tests) in map_tests(base) {
+            let kept = after.iter().find(|(n, _)| *n == name).map(|(_, t)| t);
+            let gone: Vec<&str> = (tests.iter())
+                .filter(|t| !kept.is_some_and(|k| k.contains(t)))
+                .map(String::as_str)
+                .collect();
+            if !gone.is_empty() {
+                named.push(format!("component {name} lost {}", gone.join(", ")));
+            }
+        }
+    }
+    match named.is_empty() {
+        true => None,
+        false => Some(format!("scoped run weakened: {}", named.join("; "))),
+    }
+}
 /// A path under `ci/` or under a directory `tests` (`tests/**`, `**/tests/**`; R46).
 fn ci_or_test(path: &str) -> bool {
     path.starts_with("ci/") || path.starts_with("tests/") || path.contains("/tests/")
@@ -5676,6 +5721,14 @@ impl Run {
             true => "none".to_owned(),
             false => items.join(", "),
         };
+        let scoped = {
+            let mut show = |commit: &str| match paths.contains(&"map.json") {
+                true => review::git(s, &wt, &["show", &format!("{commit}:map.json")]).ok(),
+                false => None,
+            };
+            let (before, after) = (show(&base), show(head));
+            scoped_run_line(&paths, before.as_deref(), after.as_deref())
+        };
         let mut out = String::from("# Approval packet\n\n## Summary\n\n");
         let native = self.u["intent"]["native_key"].as_str().unwrap_or("-");
         let pull = self.u["pull_request"]
@@ -5701,6 +5754,9 @@ impl Run {
             ("verdict", field(&r, "verdict")),
         ] {
             out.push_str(&format!("- {k}: {val}\n"));
+        }
+        if let Some(line) = &scoped {
+            out.push_str(&format!("- {line}\n"));
         }
         if let Err(f) = &listed {
             out.push_str(&format!("- error: changed paths unread ({})\n", f.code));
