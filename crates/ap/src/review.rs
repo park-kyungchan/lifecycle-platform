@@ -547,7 +547,15 @@ fn validate_start(
         .is_some_and(|xs| xs.len() == 1 && xs[0] == "duplicate_running_review");
     if only_dup {
         let store = r.get("store").and_then(Value::as_str);
-        let key = derived_review_key("lead", "", request);
+        let env = s.environment();
+        let agent = env
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "ONT_AGENT")
+            .map(|(_, v)| v.as_str())
+            .filter(|v| !v.is_empty())
+            .unwrap_or("");
+        let key = derived_review_key("lead", agent, request);
         if crate::store::get_of::<crate::store::work::objects::Review>(s, store, &key)?.is_some() {
             return Ok(false);
         }

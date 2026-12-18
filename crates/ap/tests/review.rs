@@ -55,6 +55,7 @@ struct Script {
     cwd: PathBuf,
     calls: Vec<(String, Vec<String>, Value)>,
     policy: bool,
+    env: Vec<(String, String)>,
 }
 impl Script {
     fn new(steps: Vec<Step>) -> Self {
@@ -67,6 +68,7 @@ impl Script {
             cwd: TASK.into(),
             calls: vec![],
             policy: false,
+            env: vec![],
         }
     }
     /// The host's policy file holds `policy` (none without this call).
@@ -115,6 +117,9 @@ impl System for Script {
     }
     fn wall(&self) -> std::time::SystemTime {
         std::time::UNIX_EPOCH + std::time::Duration::from_secs(NOW)
+    }
+    fn environment(&self) -> Vec<(String, String)> {
+        self.env.clone()
     }
 }
 fn get(kind: &str, fields: Value) -> Step {
@@ -2750,13 +2755,13 @@ fn validate_start_step(parameters: Value, valid: bool, failed: &[&str]) -> Step 
         json!({"status":"ok","result":{"valid":valid,"criteria":criteria}}),
     )
 }
-fn derived_start_key() -> String {
+fn derived_start_key(agent: &str) -> String {
     let prompt_hash = hash(b"Review this head\n");
     let request = format!(
         "rv-start-{}",
         &hash(format!("example\npacket\n{HEAD}\n{prompt_hash}").as_bytes())[..40]
     );
-    let input = format!("4:lead0:{}:{request}", request.len());
+    let input = format!("4:lead{}:{agent}{}:{request}", agent.len(), request.len());
     format!("act-rq-{}", &hash(input.as_bytes())[..32])
 }
 
@@ -2900,7 +2905,7 @@ fn r7_delegated_decision_passes_repair_cap_and_queues_question() {
     refusal(&mut s, "start", &r, "review_head_differs", "head");
 
     // 6. start_unit_review invalid at validate (duplicate_running_review from another review) applies NO ask_question.
-    let dkey = derived_start_key();
+    let dkey = derived_start_key("");
     let mut s = Script::new(vec![
         search_reviews(three_repairs()),
         unavailable_get("request", dec_key),
@@ -2931,6 +2936,32 @@ fn r7_delegated_decision_passes_repair_cap_and_queues_question() {
         replay,
         get("review", json!({"status": "running"})),
     ]);
+    let (v, code) = execute(&mut s, "start", &r).unwrap();
+    assert_eq!((code, v["outcome"].as_str()), (0, Some("already_applied")));
+    s.finish();
+
+    // 7b. Same idempotent retry with ONT_AGENT set uses that agent in the derived key.
+    let agent = "custom-lead-agent";
+    let agent_dkey = derived_start_key(agent);
+    assert_ne!(agent_dkey, dkey);
+    let mut replay = start_with_intent();
+    replay.bytes = serde_json::to_vec(&json!({
+        "status": "ok",
+        "result": {"outcome": "already_applied", "edits": [{"change": "initial", "id": id("review")}]},
+    }))
+    .unwrap();
+    let mut s = Script::new(vec![
+        search_reviews(three_repairs()),
+        unavailable_get("request", dec_key),
+        get_of("decision", dec_key, valid_decision.clone()),
+        get_of("request", del_key, valid_delegation.clone()),
+        pr(HEAD, "OPEN", "main"),
+        validate_start_step(start_params.clone(), false, &["duplicate_running_review"]),
+        get_of("review", &agent_dkey, json!({"status": "running"})),
+        replay,
+        get("review", json!({"status": "running"})),
+    ]);
+    s.env.push(("ONT_AGENT".into(), agent.into()));
     let (v, code) = execute(&mut s, "start", &r).unwrap();
     assert_eq!((code, v["outcome"].as_str()), (0, Some("already_applied")));
     s.finish();
