@@ -118,8 +118,7 @@ Config dir: `~/.gemini` (multi-account profiles: section 1).
 | Isolation | Disposable `HOME=<dir>` linking only `.gemini/antigravity-cli/antigravity-oauth-token` + pointers, no `.gemini/config/` (never edit `mcp_config.json`, `agy mcp disable/remove`, or `HOME=` a stage home); `--disable-slash-commands`, `--settings '<json>'` |
 | Compaction & events | Auto-checkpoint near limit; `/compact`; `/context` (TUI). `conversation_id` on `init`/`step_update`/`result`; `result.{response,status,error,usage}` |
 | Resume & quota | `--conversation <conversation_id>` in same cwd & `HOME` (`--continue` latest). `agy usage` (`--json`) or `agy --print /usage` |
-| One-off run from Claude Code | Skill `agy-print`: `skills/agy-print/scripts/agy-pick --task extract\|bounded\|debug\|review\|design` picks family, effort and account (`a`/`b`) with weekly floor |
-| One-off run from AGY / Codex | Skill `claude-print`: `skills/claude-print/scripts/claude-pick --task lookup\|check\|review\|design\|arch` picks tier, effort and subscription account (`api_key_accounts` excluded) |
+| One-off runs | `agy-print` (`agy-pick --task ...`): Claude→AGY; `claude-print` (`claude-pick --task ...`): AGY/Codex→Claude (no API keys) |
 
 ## 12. Claude Code's code mode
 
