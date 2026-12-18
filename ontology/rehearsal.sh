@@ -1722,43 +1722,44 @@ assert m_guard, "guarded JSON list missing from sql_design_depth"
 schema_guarded = set(json.loads(m_guard.group(1).replace("''", "'")))
 assert pol_guarded.issubset(schema_guarded), f"guarded drift: missing {sorted(pol_guarded - schema_guarded)}"
 
-# Depth boundary & guarded path tests (host/etc/agent-platform/policy.json, crates/**, specs/ap/review.md, docs/x.md).
-d_pol = fn("sql_design_depth", {"intent": "rehearsal-v47", "intents": json.dumps(["rehearsal-v47"]), "paths": json.dumps(["host/etc/agent-platform/policy.json"])}, "design_lead")
+# Depth boundary & guarded path tests (host/etc/agent-platform/policy.json, crates/**, specs/ap/review.md, docs/x.md, apostrophe path).
+d_pol = fn("sql_design_depth", {"intent": "rehearsal-v47", "intents": ["rehearsal-v47"], "paths": ["host/etc/agent-platform/policy.json"]}, "design_lead")
 assert d_pol["guarded"] == 1 and d_pol["level"] >= 2, d_pol
-d_crates = fn("sql_design_depth", {"intent": "rehearsal-v47", "intents": json.dumps(["rehearsal-v47"]), "paths": json.dumps(["crates/**"])}, "design_lead")
+d_crates = fn("sql_design_depth", {"intent": "rehearsal-v47", "intents": ["rehearsal-v47"], "paths": ["crates/**"]}, "design_lead")
 assert d_crates["guarded"] == 1 and d_crates["level"] >= 2, d_crates
-d_rev = fn("sql_design_depth", {"intent": "rehearsal-v47", "intents": json.dumps(["rehearsal-v47"]), "paths": json.dumps(["specs/ap/review.md"])}, "design_lead")
+d_rev = fn("sql_design_depth", {"intent": "rehearsal-v47", "intents": ["rehearsal-v47"], "paths": ["specs/ap/review.md"]}, "design_lead")
 assert d_rev["guarded"] == 1 and d_rev["level"] >= 2, d_rev
-d_doc = fn("sql_design_depth", {"intent": "rehearsal-v47", "intents": json.dumps(["rehearsal-v47"]), "paths": json.dumps(["docs/x.md"])}, "design_lead")
+d_doc = fn("sql_design_depth", {"intent": "rehearsal-v47", "intents": ["rehearsal-v47"], "paths": ["docs/x.md"]}, "design_lead")
 assert d_doc["guarded"] == 0, d_doc
-assert fn("sql_design_depth_level", {"intent": intent_x, "intents": json.dumps(["other"]), "paths": json.dumps(["docs/x.md"])}, "design_lead") == 0
-assert fn("sql_design_depth_level", {"intent": intent_x, "intents": "{}", "paths": json.dumps(["docs/x.md"])}, "design_lead") == 0
-d_m = fn("sql_design_depth", {"intent": "rehearsal-v47", "intents": json.dumps(["rehearsal-v47"]), "paths": json.dumps(["docs/x.md"]), "method": True}, "design_lead")
+d_ap = fn("sql_design_depth", {"intent": "rehearsal-v47", "intents": ["rehearsal-v47"], "paths": ["docs/teacher's-guide.md"]}, "design_lead")
+assert d_ap["level"] >= 1 and d_ap["guarded"] == 0, d_ap
+assert fn("sql_design_depth_level", {"intent": intent_x, "intents": ["other"], "paths": ["docs/x.md"]}, "design_lead") == 0
+d_m = fn("sql_design_depth", {"intent": "rehearsal-v47", "intents": ["rehearsal-v47"], "paths": ["docs/x.md"], "method": True}, "design_lead")
 assert d_m["depth"] == "T3" and d_m["level"] == 3, d_m
 
 # record_decision depth criteria (incomplete, not_proposed, not_owners, not_routed_here, fields_without_kind excludes request).
 depth_req_base = {"kind": "depth", "statement": "Set depth.", "reason": "Verified.", "basis": "rehearsal", "session": "rehearsal-lead", "intent": intent_x}
 lead_refused("record_decision", "dmo2-inc", dict(depth_req_base, decision=oid("decision", "dmo2-inc"), depth="T2"), "depth_incomplete")
 lead_refused("record_decision", "dmo2-np", dict(depth_req_base, decision=oid("decision", "dmo2-np"), depth="T2", proposed_depth="T1", request=order_x,
-                                                 depth_intents=json.dumps(["rehearsal-v47"]), depth_paths=json.dumps(["docs/x.md"]), depth_method=True), "depth_not_proposed")
+                                                 depth_intents=["rehearsal-v47"], depth_paths=["docs/x.md"], depth_method=True), "depth_not_proposed")
 # Passing depth without optional depth_method: first confirm unrouted request is refused depth_request_not_routed_here,
 # then route a verified owner request to intent_x and verify apply succeeds when proposed_depth matches computed depth.
-d_nom = fn("sql_design_depth", {"intent": "rehearsal-v47", "intents": json.dumps(["rehearsal-v47"]), "paths": json.dumps(["host/etc/agent-platform/policy.json"])}, "design_lead")
+d_nom = fn("sql_design_depth", {"intent": "rehearsal-v47", "intents": ["rehearsal-v47"], "paths": ["host/etc/agent-platform/policy.json"]}, "design_lead")
 lead_refused("record_decision", "dmo2-unrouted", dict(depth_req_base, decision=oid("decision", "dmo2-unrouted"), depth=d_nom["depth"], proposed_depth=d_nom["depth"],
-                                                       request=order_x, depth_intents=json.dumps(["rehearsal-v47"]), depth_paths=json.dumps(["host/etc/agent-platform/policy.json"])),
+                                                       request=order_x, depth_intents=["rehearsal-v47"], depth_paths=["host/etc/agent-platform/policy.json"]),
              "depth_request_not_routed_here")
 dmo2_order = created(apply("record_request", "dmo2-req-rec", {"words": "Depth confirmed for rehearsal.", "words_verified": True,
                                                                "record": "rehearsal", "reading": "Depth confirmed.", "kind": "order", "topic": "rehearsal-v47",
                                                                "said_at": utc(NOW), "session": "rehearsal-lead", "runtime": "claude"}), "request")
 apply("route_request", "dmo2-req-rt", {"request": dmo2_order, "subject": intent_x})
 apply("record_decision", "dmo2-ok-nomethod", dict(depth_req_base, decision=oid("decision", "dmo2-ok-nomethod"), depth=d_nom["depth"], proposed_depth=d_nom["depth"],
-                                                  request=dmo2_order, depth_intents=json.dumps(["rehearsal-v47"]), depth_paths=json.dumps(["host/etc/agent-platform/policy.json"])))
+                                                  request=dmo2_order, depth_intents=["rehearsal-v47"], depth_paths=["host/etc/agent-platform/policy.json"]))
 lead_refused("record_decision", "dmo2-fwk", {"kind": "waive", "statement": "No.", "reason": "No.", "basis": "r", "session": "rehearsal-lead",
                                               "intent": intent_x, "decision": oid("decision", "dmo2-fwk"), "depth": "T2"}, "depth_fields_without_kind")
 apply("record_decision", "dmo2-req-reuse", {"kind": "approval_with_reason", "statement": "Reuse request.", "reason": "Allowed.", "basis": "r", "session": "rehearsal-lead",
                                              "intent": intent_x, "decision": oid("decision", "dmo2-req-reuse"), "request": order_x})
 as_role("design_lead", "record_decision", "dmo2-dl-depth", dict(depth_req_base, decision=oid("decision", "dmo2-dl-depth"), depth="T3", proposed_depth="T3",
-                                                                 request=order_x, depth_intents=json.dumps(["rehearsal-v47"]), depth_paths=json.dumps(["docs/x.md"]), depth_method=True),
+                                                                 request=order_x, depth_intents=["rehearsal-v47"], depth_paths=["docs/x.md"], depth_method=True),
         "submission_criteria", "kind_not_for_design_lead")
 
 # open_wave first_unit_form refusal (including embedded NUL bypass attempt).
@@ -1768,11 +1769,11 @@ lead_refused("open_wave", "dmo2-bad-fu", bad_w, "first_unit_form")
 assert fn("sql_first_units_valid", {"list": ["a\x00bad!"]}, "lead") == 0
 assert fn("sql_first_units_valid", {"list": ["ok-1.2_x"]}, "lead") == 1
 
-# Depth JSON validation & parity between sql_design_depth and sql_design_depth_level.
-for bad_j in ('["rehearsal-v47",]', '["rehearsal-v47", 1]', "['rehearsal-v47']", '["rehearsal-v47", /* c */]', '["rehearsal-v47"]\x00junk', '{}', '"rehearsal-v47"'):
-    assert fn("sql_design_depth_level", {"intent": intent_x, "intents": bad_j, "paths": '["docs/x.md"]'}, "design_lead") == 0, repr(bad_j)
-assert fn("sql_design_depth_level", {"intent": intent_x, "intents": '\t["rehearsal-v47"]\n', "paths": '["docs/x.md"]'}, "design_lead") >= 1
-assert fn("sql_design_depth_level", {"intent": intent_x, "intents": '["rehearsal-v47"]', "paths": '["docs/x.md"]', "method": True}, "design_lead") == d_m["level"]
+# Non-array / mixed-type rejection is enforced by typed array<string> at the engine boundary; verify parity.
+for bad_j in ("{}", '"rehearsal-v47"', ["rehearsal-v47", 1]):
+    rc_b, out_b = ont_raw(["fn", "sql_design_depth_level"], body={"parameters": {"intent": intent_x, "intents": bad_j, "paths": ["docs/x.md"]}}, role_env="design_lead")
+    assert rc_b != 0 and out_b.get("code") == "invalid_parameter", (bad_j, rc_b, out_b)
+assert fn("sql_design_depth_level", {"intent": intent_x, "intents": ["rehearsal-v47"], "paths": ["docs/x.md"], "method": True}, "design_lead") == d_m["level"]
 
 # depth_request_not_owners refusal (unverified request).
 unver_req = created(apply("record_request", "dmo2-unver-rec", {"words": "Unverified.", "words_verified": False,
@@ -1780,7 +1781,7 @@ unver_req = created(apply("record_request", "dmo2-unver-rec", {"words": "Unverif
                                                                  "topic": "rehearsal-v47", "said_at": utc(NOW), "session": "rehearsal-lead", "runtime": "claude"}), "request")
 apply("route_request", "dmo2-unver-rt", {"request": unver_req, "subject": intent_x})
 lead_refused("record_decision", "dmo2-unver", dict(depth_req_base, decision=oid("decision", "dmo2-unver"), depth=d_nom["depth"], proposed_depth=d_nom["depth"],
-                                                   request=unver_req, depth_intents=json.dumps(["rehearsal-v47"]), depth_paths=json.dumps(["host/etc/agent-platform/policy.json"])),
+                                                   request=unver_req, depth_intents=["rehearsal-v47"], depth_paths=["host/etc/agent-platform/policy.json"]),
              "depth_request_not_owners")
 
 # sql_design_forest checks: header, head row, scoped =, embedded NUL / non-ASCII projected to ?, byte budget under Python default json.dumps.

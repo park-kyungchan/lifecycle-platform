@@ -74,4 +74,4 @@ Fix `code`, `field`, `rule`, `hint`; never retry unchanged.
 | `projection_stale` | Repair schema |
 | `store_busy` | Wait & retry |
 
-Reconnect `ont` MCP after engine installs (`BUILD-AND-DELIVERY.md` s5). Backups: `backup/`. Archival: `ap-store-archive`, `ap-storage-check`.
+Reconnect `ont` MCP after engine installs (`BUILD-AND-DELIVERY.md` s5). Backups: `backup/` (authorized Lead restores only). Archival: `ap-store-archive`, `ap-storage-check`.
