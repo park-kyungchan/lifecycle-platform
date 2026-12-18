@@ -1375,6 +1375,16 @@ fn hoists_correlated_and_repeated_non_pk_subqueries_into_materialized_ctes() {
         union_branch.sql,
         "WITH \"_ont_cte_0\" AS MATERIALIZED (SELECT \"_key\" FROM \"ont_desk\".\"object_item\") SELECT x._key FROM \"ont_desk\".\"object_item\" AS x UNION ALL SELECT x._from_key FROM \"ont_desk\".\"link_child_of\" AS x WHERE EXISTS (SELECT 1 FROM \"_ont_cte_0\" AS y WHERE y._key = x._to_key)"
     );
+
+    // NATURAL JOIN scopes are never hoisted with narrowed projections.
+    for nat in [
+        "SELECT d._key FROM object_desk_task AS d WHERE EXISTS (SELECT 1 FROM object_desk_task AS a NATURAL JOIN object_desk_task AS b WHERE a.title = d.title)",
+        "SELECT (SELECT count(*) FROM object_desk_task AS a NATURAL JOIN object_desk_task AS b), (SELECT count(*) FROM object_desk_task AS c)",
+        "SELECT d._key FROM object_desk_task AS d WHERE EXISTS (SELECT 1 FROM (object_desk_task AS a NATURAL LEFT JOIN object_desk_task AS b) WHERE a.title = d.title)",
+    ] {
+        let out = translate_select(&s, "ont_desk", nat, &[]).unwrap();
+        assert!(!out.sql.starts_with("WITH "), "{nat}: {}", out.sql);
+    }
 }
 
 // spec: specs/ont/store-pg.md#R17

@@ -724,8 +724,20 @@ fn length_cast_blob_and_first_units_valid_on_real_pg() {
 
 fn search_release(key: &str, status: &str, replaces: Option<&str>) -> Edit {
     let mut fields = BTreeMap::from([
+        (
+            "manifest_digest".to_string(),
+            Knowledge::Value(json!(format!("sha256-{key}"))),
+        ),
+        (
+            "corpus_commit".to_string(),
+            Knowledge::Value(json!("0".repeat(40))),
+        ),
+        ("recipe".to_string(), Knowledge::Value(json!("test-recipe"))),
         ("status".to_string(), Knowledge::Value(json!(status))),
-        ("created_at".to_string(), Knowledge::Value(json!(10))),
+        (
+            "proposed_at".to_string(),
+            Knowledge::Value(json!("2026-12-18T00:00:00Z")),
+        ),
     ]);
     if let Some(prev) = replaces {
         fields.insert(
@@ -781,7 +793,7 @@ fn materialized_cte_matches_sqlite_and_cuts_subplan_loops() {
     let edits = [
         search_release("rel-1", "published", None),
         search_release("rel-2", "published", Some("rel-1")),
-        search_release("rel-3", "draft", Some("rel-2")),
+        search_release("rel-3", "candidate", Some("rel-2")),
     ];
     lite_store
         .write(DOMAIN, |w| {

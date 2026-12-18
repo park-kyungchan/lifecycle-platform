@@ -650,6 +650,7 @@ struct ScopeInfo {
     parent: Option<(usize, usize)>,
     is_derived_from: bool,
     correlated: bool,
+    has_natural: bool,
     aliases: BTreeMap<(usize, String), Option<usize>>,
     wheres: BTreeMap<usize, Vec<(usize, usize)>>,
     select_stars: BTreeSet<usize>,
@@ -664,6 +665,7 @@ impl ScopeInfo {
             parent,
             is_derived_from,
             correlated: false,
+            has_natural: false,
             aliases: BTreeMap::new(),
             wheres: BTreeMap::new(),
             select_stars: BTreeSet::new(),
@@ -1011,6 +1013,9 @@ fn scan_scope_tokens(
                 {
                     scopes[scope].unqual_idents.push((*branch, lw.clone()));
                 }
+                if !prev_was_as && !prev_is_dot && st.in_from && lw == "natural" {
+                    scopes[scope].has_natural = true;
+                }
                 if rel_depth == 0 {
                     match lw.as_str() {
                         "select" => {
@@ -1275,7 +1280,9 @@ fn plan_view_ctes(schema: &Schema, t: &[Tok]) -> CtePlan {
         }
     }
 
-    let is_expr_subquery = |s: usize| scopes[s].parent.is_some() && !scopes[s].is_derived_from;
+    let is_expr_subquery = |s: usize| {
+        scopes[s].parent.is_some() && !scopes[s].is_derived_from && !scopes[s].has_natural
+    };
     for occ in &mut occs {
         if is_expr_subquery(occ.scope)
             && let Some(spans) = scopes[occ.scope].wheres.get(&occ.branch)
