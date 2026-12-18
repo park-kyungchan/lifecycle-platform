@@ -1755,12 +1755,29 @@ as_role("design_lead", "record_decision", "dmo2-dl-depth", dict(depth_req_base, 
                                                                  request=order_x, depth_intents=json.dumps(["rehearsal-v47"]), depth_paths=json.dumps(["docs/x.md"]), depth_method=True),
         "submission_criteria", "kind_not_for_design_lead")
 
-# open_wave first_unit_form refusal.
+# open_wave first_unit_form refusal (including embedded NUL bypass attempt).
 bad_w = wave_p("rehearsal-bad-fu", 52, ["src/badfu/**"])
 bad_w["first_units"] = ["bad/slash"]
 lead_refused("open_wave", "dmo2-bad-fu", bad_w, "first_unit_form")
+assert fn("sql_first_units_valid", {"list": ["a\x00bad!"]}, "lead") == 0
+assert fn("sql_first_units_valid", {"list": ["ok-1.2_x"]}, "lead") == 1
 
-# sql_design_forest checks: header, head row, scoped =, byte budget under Python default json.dumps.
+# Depth JSON validation & parity between sql_design_depth and sql_design_depth_level.
+for bad_j in ('["rehearsal-v47",]', '["rehearsal-v47", 1]', '{}', '"rehearsal-v47"'):
+    assert fn("sql_design_depth_level", {"intent": intent_x, "intents": bad_j, "paths": '["docs/x.md"]'}, "design_lead") == 0, bad_j
+assert fn("sql_design_depth_level", {"intent": intent_x, "intents": '\t["rehearsal-v47"]\n', "paths": '["docs/x.md"]'}, "design_lead") >= 1
+assert fn("sql_design_depth_level", {"intent": intent_x, "intents": '["rehearsal-v47"]', "paths": '["docs/x.md"]', "method": True}, "design_lead") == d_m["level"]
+
+# depth_request_not_owners refusal (unverified request).
+unver_req = created(apply("record_request", "dmo2-unver-rec", {"words": "Unverified.", "words_verified": False,
+                                                                 "record": "rehearsal", "reading": "Unverified.", "kind": "order",
+                                                                 "topic": "rehearsal-v47", "said_at": utc(NOW), "session": "rehearsal-lead", "runtime": "claude"}), "request")
+apply("route_request", "dmo2-unver-rt", {"request": unver_req, "subject": intent_x})
+lead_refused("record_decision", "dmo2-unver", dict(depth_req_base, decision=oid("decision", "dmo2-unver"), depth=d_nom["depth"], proposed_depth=d_nom["depth"],
+                                                   request=unver_req, depth_intents=json.dumps(["rehearsal-v47"]), depth_paths=json.dumps(["host/etc/agent-platform/policy.json"])),
+             "depth_request_not_owners")
+
+# sql_design_forest checks: header, head row, scoped =, embedded NUL / non-ASCII projected to ?, byte budget under Python default json.dumps.
 forest_un = fn("sql_design_forest", {}, "design_lead")
 assert forest_un[0]["row"] == "wave intent lead state mode line live stopped questions overlap wait wait_lead", forest_un[0]
 assert forest_un[1]["row"].startswith("* * ~ - - - "), forest_un[1]
@@ -1769,7 +1786,11 @@ forest_sc = fn("sql_design_forest", {"intent": "rehearsal-v47"}, "lead")
 assert forest_sc[1]["row"].startswith("* rehearsal-v47 "), forest_sc[1]
 assert len(json.dumps(forest_sc)) < 4000, len(json.dumps(forest_sc))
 
-# sql_design_amendments checks: newest first, clamped to <=10, statement_bytes preserved.
+# wave_handover view renders cleanly for a selector.
+wh = ok(["render"], body={"view": "wave_handover", "args": {"selector": fields_of(wave_p1)["selector"]}})
+assert wh["status"] == "ok", wh
+
+# sql_design_amendments checks: newest first, clamped to <=10, statement_bytes preserved, includes unit membership.
 for idx in range(11):
     apply("record_decision", f"dmo2-am-{idx}", {"decision": oid("decision", f"dmo2-am-{idx}"), "wave": wave_p1,
                                                 "kind": "departure", "statement": f"Amend {idx} " + ("x" * 240),
@@ -1777,9 +1798,14 @@ for idx in range(11):
 ams = fn("sql_design_amendments", {"intent": "rehearsal-v47"}, "design_lead")
 assert len(ams) == 10 and ams[0]["statement_bytes"] > 200 and len(ams[0]["statement"]) == 200, (len(ams), ams[0])
 
-# sql_design_ledger check.
-led = fn("sql_design_ledger", {"intent": "rehearsal-v47"}, "design_lead")
-assert led[0]["kind"] == "_questions", led[0]
+# sql_design_ledger check: struct {asked, answered, open, decisions(JSON)} and since filter (open ignores since).
+q_open = oid("question", "dmo2-q-open")
+apply("ask_question", "dmo2-q-open", {"question": q_open, "wave": wave_p1, "from": "rehearsal-lead", "to": "design_lead",
+                                      "class": "clarification", "text": "Open question?"}, role="lead")
+led_all = fn("sql_design_ledger", {"intent": "rehearsal-v47"}, "design_lead")
+assert isinstance(led_all, dict) and led_all["open"] >= 1 and isinstance(json.loads(led_all["decisions"]), list), led_all
+led_fut = fn("sql_design_ledger", {"intent": "rehearsal-v47", "since": utc(NOW + 86400)}, "design_lead")
+assert led_fut["asked"] == 0 and led_fut["answered"] == 0 and led_fut["open"] >= 1 and json.loads(led_fut["decisions"]) == [], led_fut
 
 print("v51 ont-sql rehearsal: ok")
 PY
