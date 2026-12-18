@@ -233,11 +233,24 @@ const ADMITTED_PREFIXES: [&str; 4] = [
     ".gemini/antigravity/brain/",
     ".gemini/antigravity-ide/brain/",
 ];
-/// A session record whose words count as verified (R25): `<home>/.claude/projects/` or
-/// `<home>/.gemini/antigravity{,-cli,-ide}/brain/` and one or more components, none empty, `.` or
-/// `..`, no control character, at most 400 bytes. `<home>` is the port's (the passwd entry of the
-/// effective user), not `HOME` or `CLAUDE_CONFIG_DIR`; the string is compared, no link is
-/// resolved; without a home nothing is admitted.
+const AGY_BRAIN_PREFIXES: [&str; 3] = [
+    ".gemini/antigravity-cli/brain/",
+    ".gemini/antigravity/brain/",
+    ".gemini/antigravity-ide/brain/",
+];
+fn valid_rest(rest: &str) -> bool {
+    !rest.is_empty()
+        && rest
+            .split('/')
+            .all(|c| !c.is_empty() && c != "." && c != "..")
+}
+/// A session record whose words count as verified (R25): `<home>/.claude/projects/`,
+/// `<home>/.gemini/antigravity{,-cli,-ide}/brain/`, or
+/// `<home>/.agy-accounts/<account>/.gemini/antigravity{,-cli,-ide}/brain/` (one account component
+/// of ASCII `[A-Za-z0-9._-]`, neither `.` nor `..`), followed by one or more components, none
+/// empty, `.` or `..`, no control character, at most 400 bytes. `<home>` is the port's (the passwd
+/// entry of the effective user), not `HOME` or `CLAUDE_CONFIG_DIR`; the string is compared, no
+/// link is resolved; without a home nothing is admitted.
 fn admitted(s: &impl System, path: &str) -> bool {
     let Some(home) = s.home() else {
         return false;
@@ -249,15 +262,31 @@ fn admitted(s: &impl System, path: &str) -> bool {
         return false;
     }
     let home = home.trim_end_matches('/');
-    ADMITTED_PREFIXES.iter().any(|rel| {
+    if ADMITTED_PREFIXES.iter().any(|rel| {
         let dir = format!("{home}/{rel}");
-        path.strip_prefix(&dir).is_some_and(|rest| {
-            !rest.is_empty()
-                && rest
-                    .split('/')
-                    .all(|c| !c.is_empty() && c != "." && c != "..")
-        })
-    })
+        path.strip_prefix(&dir).is_some_and(valid_rest)
+    }) {
+        return true;
+    }
+    let agy_accounts = format!("{home}/.agy-accounts/");
+    let Some(after_accounts) = path.strip_prefix(&agy_accounts) else {
+        return false;
+    };
+    let Some((account, under_account)) = after_accounts.split_once('/') else {
+        return false;
+    };
+    if account.is_empty()
+        || account == "."
+        || account == ".."
+        || !account
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return false;
+    }
+    AGY_BRAIN_PREFIXES
+        .iter()
+        .any(|rel| under_account.strip_prefix(rel).is_some_and(valid_rest))
 }
 fn require_none(r: &Value, k: &str) -> Result<(), Failure> {
     r.get(k).map_or(Ok(()), |_| Err(bad(k)))
