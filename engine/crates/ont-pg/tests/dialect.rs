@@ -620,7 +620,14 @@ fn rewrites_every_corpus_and_work_function() {
     for (name, schema, pg, sql, order) in &all {
         let t =
             translate_select(schema, pg, sql, order).unwrap_or_else(|e| panic!("{name}: {e:?}"));
-        for gone in ["json_extract(", "iif(", "printf(", "json_each(", ":", "chr(0)"] {
+        for gone in [
+            "json_extract(",
+            "iif(",
+            "printf(",
+            "json_each(",
+            ":",
+            "chr(0)",
+        ] {
             let outside: String = t.sql.split('\'').step_by(2).collect();
             let outside = if gone == "json_each(" {
                 outside.replace(" AS json_each(value)", "")
@@ -1074,6 +1081,10 @@ fn translates_sqlite_glob_character_classes_and_rejects_compound_patterns() {
             "SELECT 1 FROM object_desk_task WHERE title GLOB 'a' AND title NOT GLOB 'b'",
             format!("SELECT 1 FROM {T} WHERE title ~ '(?s)^(?:a)$' AND title !~ '(?s)^(?:b)$'"),
         ),
+        (
+            "SELECT 1 FROM object_desk_task ORDER BY 'a' GLOB 'a' DESC, 'b' GLOB 'b' ASC",
+            format!("SELECT 1 FROM {T} ORDER BY 'a' ~ '(?s)^(?:a)$' DESC, 'b' ~ '(?s)^(?:b)$' ASC"),
+        ),
     ] {
         assert_eq!(ok(sql), want, "{sql}");
     }
@@ -1103,4 +1114,43 @@ fn handles_char_zero_without_emitting_chr_zero() {
     ] {
         assert!(prepare_err(bad).contains("char(0)"), "{bad}");
     }
+}
+
+// spec: specs/ont/store-pg.md#R18
+#[test]
+fn rewrites_length_cast_blob_to_utf8_octet_length() {
+    assert_eq!(
+        ok("SELECT length(CAST(title AS BLOB)) FROM object_desk_task"),
+        format!("SELECT octet_length(convert_to(CAST(title AS text), 'UTF8')) FROM {T}")
+    );
+    assert_eq!(
+        ok("SELECT length(CAST(coalesce(title, '') AS BLOB)) FROM object_desk_task"),
+        format!(
+            "SELECT octet_length(convert_to(CAST(coalesce(title, '') AS text), 'UTF8')) FROM {T}"
+        )
+    );
+    assert_eq!(
+        ok("SELECT length(CAST(title AS TEXT)) FROM object_desk_task"),
+        format!("SELECT length(CAST(CAST(title AS text) AS text)) FROM {T}")
+    );
+    assert_eq!(
+        ok("SELECT length(CAST(title AS BLOB) || 'a') FROM object_desk_task"),
+        format!("SELECT length(CAST(CAST(title AS bytea) || 'a' AS text)) FROM {T}")
+    );
+    let valid = repo_function("sql_first_units_valid");
+    assert!(
+        valid
+            .sql
+            .contains("octet_length(convert_to(CAST(value AS text), 'UTF8'))"),
+        "{}",
+        valid.sql
+    );
+    let amendments = repo_function("sql_design_amendments");
+    assert!(
+        amendments
+            .sql
+            .contains("octet_length(convert_to(CAST(coalesce(d.statement, '') AS text), 'UTF8')) AS statement_bytes"),
+        "{}",
+        amendments.sql
+    );
 }

@@ -247,7 +247,7 @@ fn glob_pattern_end(t: &[Tok], after: Option<usize>) -> bool {
             END_CONDITION.contains(&lw.as_str())
                 || matches!(
                     lw.as_str(),
-                    "as" | "else" | "from" | "is" | "on" | "using" | "when"
+                    "as" | "asc" | "desc" | "else" | "from" | "is" | "on" | "using" | "when"
                 )
         }
         _ => false,
@@ -268,7 +268,44 @@ fn rewrite_glob(
         return Err(bad());
     }
     let op = if negated { "!~" } else { "~" };
-    Ok((format!("{op} {}", literal(&glob_to_pg_regex(pat)?)), idx + 1))
+    Ok((
+        format!("{op} {}", literal(&glob_to_pg_regex(pat)?)),
+        idx + 1,
+    ))
+}
+
+/// If `t` is exactly `CAST(expr AS BLOB)`, return the token slice for `expr`.
+fn cast_blob_expr(t: &[Tok]) -> Option<&[Tok]> {
+    let first = sig(t, 0)?;
+    let last = prev_sig(t, t.len())?;
+    if word(t, Some(first)).as_deref() != Some("cast") {
+        return None;
+    }
+    let open = sig(t, first + 1)?;
+    if !is_punct(t, Some(open), "(") {
+        return None;
+    }
+    let end = close(t, open).ok()?;
+    if end != last {
+        return None;
+    }
+    let inner = &t[open + 1..end];
+    let mut depth = 0usize;
+    let mut as_at = None;
+    for (i, tok) in inner.iter().enumerate() {
+        match tok {
+            Tok::Punct(p) if p == "(" => depth += 1,
+            Tok::Punct(p) if p == ")" => depth = depth.saturating_sub(1),
+            Tok::Word(w) if depth == 0 && w.eq_ignore_ascii_case("as") => as_at = Some(i),
+            _ => {}
+        }
+    }
+    let at = as_at?;
+    let mut ty = inner[at + 1..].iter().filter(|x| **x != Tok::Space);
+    match (ty.next(), ty.next()) {
+        (Some(Tok::Word(w)), None) if w.eq_ignore_ascii_case("blob") => Some(&inner[..at]),
+        _ => None,
+    }
 }
 
 fn is_zero_int_literal(num: &str) -> bool {
@@ -1127,6 +1164,17 @@ impl Rewrite {
             // is NULL when x is NULL and 0 for every other representable value.
             let x = self.seq(haystack)?.trim().to_string();
             return Ok(format!("CASE WHEN ({x}) IS NULL THEN NULL ELSE 0 END"));
+        }
+        if name == "length"
+            && let [arg] = raw.as_slice()
+            && let Some(expr) = cast_blob_expr(arg)
+        {
+            // SQLite length(CAST(x AS BLOB)) measures UTF-8 byte length; PG bytea::text
+            // emits hex escapes, so convert text to UTF-8 bytes with convert_to instead.
+            let x = self.seq(expr)?.trim().to_string();
+            return Ok(format!(
+                "octet_length(convert_to(CAST({x} AS text), 'UTF8'))"
+            ));
         }
         if let ("sum" | "avg" | "total", [arg]) = (name, raw.as_slice())
             && let Some(x) = self.numeric(arg)?

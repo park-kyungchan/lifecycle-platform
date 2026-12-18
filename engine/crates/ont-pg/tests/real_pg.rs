@@ -14,7 +14,9 @@ use ont_core::{Change, Coverage, Knowledge, Lineage, Namespace, Observation, Sco
 use ont_pg::ddl::{derived_names, install_ddl, pg_ident};
 use ont_pg::store::{DOMAIN, sha256_hex};
 use ont_pg::sync::{copy_domain, reconcile_pg, reconcile_sqlite};
-use ont_pg::{Password, PgConfig, PgConn, PgDomain, PgParam, PgStore, PgStoreConfig};
+use ont_pg::{
+    Password, PgConfig, PgConn, PgDomain, PgParam, PgStore, PgStoreConfig, translate_select,
+};
 use ont_sql::{DomainRead, DomainWrite, Edit, Install, StoreBackend};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -678,4 +680,44 @@ fn glob_regex_matches_identically_including_newlines() {
     assert_eq!(rows.rows[0].get(0), Some("true"));
     assert_eq!(rows.rows[0].get(1), Some("true"));
     assert_eq!(rows.rows[0].get(2), Some("true"));
+}
+
+// spec: specs/ont/store-pg.md#R18
+// spec: specs/ont/store-pg.md#R19
+#[test]
+fn length_cast_blob_and_first_units_valid_on_real_pg() {
+    let Some(db) = database() else { return };
+    let mut conn = db.conn();
+    let lengths = conn
+        .query(
+            "SELECT \
+               octet_length(convert_to(CAST('abc' AS text), 'UTF8'))::text, \
+               octet_length(convert_to(CAST('한글' AS text), 'UTF8'))::text, \
+               octet_length(convert_to(CAST(NULL AS text), 'UTF8'))::text",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(lengths.rows[0].get(0), Some("3"));
+    assert_eq!(lengths.rows[0].get(1), Some("6"));
+    assert_eq!(lengths.rows[0].get(2), None);
+
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../ontology/work.schema.json");
+    let schema = Schema::parse(&std::fs::read(path).unwrap()).unwrap();
+    let def = &schema.functions["sql_first_units_valid"];
+    let order: Vec<String> = def.parameters.keys().cloned().collect();
+    let translated = translate_select(&schema, "work", &def.sql, &order).unwrap();
+    for (list, want) in [
+        (r#"["abc"]"#, "1"),
+        (r#"["한글"]"#, "0"),
+        (r#"["a b"]"#, "0"),
+        (r#"[]"#, "1"),
+    ] {
+        let rows = conn.query(&translated.sql, &[PgParam::text(list)]).unwrap();
+        assert_eq!(
+            rows.rows[0].get(0),
+            Some(want),
+            "{list}: {}",
+            translated.sql
+        );
+    }
 }
