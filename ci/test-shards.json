@@ -21,7 +21,8 @@
     "unit_write",
     "unit",
     "routing",
-    "gate"
+    "gate",
+    "deliver"
   ],
   "check": [
     "check",
@@ -34,10 +35,8 @@
     "request",
     "wave",
     "program",
-    "scope"
-  ],
-  "tail": [
-    "deliver",
+    "scope",
     "status"
-  ]
+  ],
+  "tail": []
 }
