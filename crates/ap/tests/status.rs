@@ -5624,8 +5624,9 @@ fn r58_sql_brief_runs_sql_functions_and_formats_json_and_text() {
     );
 
     let rendered = text_of(&Call::SqlBrief, &v);
-    assert!(rendered.contains("sql-brief intents=1 active_holds=1 open_findings=3 top_pool=agy-ultra-5h (frontier_high, 85%)\n"), "{rendered}");
+    assert!(rendered.contains("sql-brief intents=1 active_holds=1 open_findings=3 top_pool=agy-ultra-5h (frontier_high, 85%) overlaps=2 next=unreadable\n"), "{rendered}");
     assert!(rendered.contains("intent psul-v32 [confirmed] merged=2 draft=1 owing_use=1: Fast SQL brief with newline\n"), "{rendered}");
+    assert!(rendered.contains("owed: 1 units_owing_use\n"), "{rendered}");
     assert!(
         rendered.contains(
             "route agy-ultra-5h rank=1 tier=frontier_high pct=85 reason=rolling_5h_preferred\n"
@@ -5703,10 +5704,12 @@ fn r58_sql_brief_includes_next_units_queue() {
         members,
         BTreeSet::from([
             "intents",
+            "intents_total",
             "active_holds",
             "open_findings",
             "top_pool",
             "routes",
+            "routes_total",
             "write_set_overlaps",
             "next_units"
         ])
@@ -5791,4 +5794,143 @@ fn shared_docs_are_no_overlap_in_the_brief() {
         .insert("/etc/invented-policy.json".into(), "not json".into());
     let v = run(&mut f, &Call::SqlBrief);
     assert_eq!(v["write_set_overlaps"].as_array().unwrap().len(), 3, "{v}");
+}
+
+// spec: specs/ap/status.md#R58
+#[test]
+fn r58_sql_brief_caps_intents_routes_and_text_lines() {
+    let mut f = F::empty();
+    let intent_row = |i: usize, draft: u64, owing: u64, holds: u64, findings: u64| {
+        json!({
+            "intent_key": format!("intent-{i:02}"),
+            "status": "confirmed",
+            "outcome": format!("outcome {i}"),
+            "units_merged": i,
+            "units_draft": draft,
+            "units_owing_use": owing,
+            "active_holds": holds,
+            "open_findings": findings,
+        })
+    };
+    let route_row = |i: usize| {
+        json!({
+            "pool_key": format!("pool-{i:02}"),
+            "tier_rank": i + 1,
+            "recommended_tier": "frontier_high",
+            "remaining_pct": 90 - i * 10,
+            "route_reason": format!("reason_{i}"),
+        })
+    };
+
+    // 10 intents (row 0 holds active_holds=2/open_findings=5 but is inactive; rows 7, 8, 9 are active).
+    let intents_10: Vec<Value> = (0..10)
+        .map(|i| match i {
+            0 => intent_row(i, 0, 0, 2, 5),
+            7 => intent_row(i, 1, 0, 0, 0),
+            8 => intent_row(i, 0, 2, 0, 0),
+            9 => intent_row(i, 1, 1, 0, 0),
+            _ => intent_row(i, 0, 0, 0, 0),
+        })
+        .collect();
+    let routes_6: Vec<Value> = (0..6).map(route_row).collect();
+    let overlaps_50: Vec<Value> = (0..50)
+        .map(|i| {
+            json!({
+                "unit": format!("u-{i:02}"),
+                "other_unit": format!("v-{i:02}"),
+                "intent": "i-1",
+                "other_intent": "i-2",
+                "state": "ready",
+                "other_state": "running",
+                "pattern": format!("src/f{i:02}.rs"),
+            })
+        })
+        .collect();
+    let next_20: Vec<Value> = (0..20)
+        .map(|i| {
+            json!({
+                "unit": format!("n-{i:02}"),
+                "intent": "i-1",
+                "wave": "w-1",
+                "repository": "o/r",
+                "priority": 1,
+                "ready_at": format!("2026-12-15T00:00:{i:02}Z"),
+                "decision": if i == 0 { "start_now" } else { "wait" },
+                "constraint": if i == 0 { "" } else { "held" },
+                "blocker": if i == 0 { "" } else { "h-1" },
+                "queue_pos": i + 1,
+            })
+        })
+        .collect();
+
+    f.fns.insert("sql_work_brief".into(), json!(intents_10));
+    f.fns.insert("sql_route_model".into(), json!(routes_6));
+    f.fns
+        .insert("sql_write_set_overlap".into(), json!(overlaps_50));
+    f.fns.insert("sql_next_units".into(), json!(next_20));
+
+    let v = execute(&mut f, None, &Call::SqlBrief).unwrap();
+    assert_eq!(v["intents_total"], 10);
+    assert_eq!(v["intents"].as_array().unwrap().len(), 6);
+    assert_eq!(v["active_holds"], 2);
+    assert_eq!(v["open_findings"], 5);
+    let shown_keys: Vec<&str> = v["intents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["intent_key"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        shown_keys,
+        [
+            "intent-07",
+            "intent-08",
+            "intent-09",
+            "intent-00",
+            "intent-01",
+            "intent-02"
+        ]
+    );
+    assert_eq!(v["routes_total"], 6);
+    assert_eq!(v["routes"].as_array().unwrap().len(), 3);
+    assert_eq!(v["top_pool"]["pool_key"], "pool-00");
+    assert_eq!(v["top_pool"], v["routes"][0]);
+
+    let rendered = text_of(&Call::SqlBrief, &v);
+    let line_count = rendered.lines().count();
+    assert!(
+        line_count <= 40,
+        "expected <= 40 lines, got {line_count}:\n{rendered}"
+    );
+    assert!(rendered.contains("intents (+4 more)\n"), "{rendered}");
+    assert!(rendered.contains("routes (+3 more)\n"), "{rendered}");
+    assert!(
+        rendered.contains("wait: 19 waiting, 1 start_now; owed: 3 units_owing_use\n"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("overlaps (+"), "{rendered}");
+    assert!(rendered.contains("next (+"), "{rendered}");
+
+    // Under-cap fixtures keep exact order and omit truncation markers.
+    let intents_3: Vec<Value> = (0..3).map(|i| intent_row(i, 0, 0, 0, 0)).collect();
+    let routes_2: Vec<Value> = (0..2).map(route_row).collect();
+    f.fns.insert("sql_work_brief".into(), json!(intents_3));
+    f.fns.insert("sql_route_model".into(), json!(routes_2));
+    f.fns.insert("sql_write_set_overlap".into(), json!([]));
+    f.fns.insert("sql_next_units".into(), json!([]));
+
+    let under = execute(&mut f, None, &Call::SqlBrief).unwrap();
+    assert_eq!(under["intents_total"], 3);
+    assert_eq!(under["routes_total"], 2);
+    let under_keys: Vec<&str> = under["intents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["intent_key"].as_str().unwrap())
+        .collect();
+    assert_eq!(under_keys, ["intent-00", "intent-01", "intent-02"]);
+    let under_text = text_of(&Call::SqlBrief, &under);
+    assert!(!under_text.contains("more)"), "{under_text}");
+    assert!(!under_text.contains("wait:"), "{under_text}");
+    assert!(!under_text.contains("owed:"), "{under_text}");
 }

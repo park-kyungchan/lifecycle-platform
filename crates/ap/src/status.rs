@@ -1130,6 +1130,45 @@ fn dispatch(
 
 /// Maximum number of overlapping unit pairs reported by `--sql-brief`.
 const OVERLAP_LIMIT: usize = 50;
+/// Maximum number of intents reported by `--sql-brief`.
+const INTENT_LIMIT: usize = 6;
+/// Maximum number of credit-pool routes reported by `--sql-brief`.
+const ROUTE_LIMIT: usize = 3;
+/// Maximum number of lines emitted by `--sql-brief --text`.
+const TEXT_MAX_LINES: usize = 40;
+
+/// Cap `sql_work_brief` rows to `INTENT_LIMIT`, preferring rows with `units_draft > 0` or
+/// `units_owing_use > 0` while preserving relative SQL order. Returns `(capped_rows, total)`.
+fn cap_intents(raw: Value) -> (Value, usize) {
+    let Some(rows) = raw.as_array() else {
+        return (raw, 0);
+    };
+    let total = rows.len();
+    if total <= INTENT_LIMIT {
+        return (raw, total);
+    }
+    let is_active = |row: &Value| {
+        row["units_draft"].as_u64().unwrap_or(0) > 0
+            || row["units_owing_use"].as_u64().unwrap_or(0) > 0
+    };
+    let (mut active, rest): (Vec<Value>, Vec<Value>) = rows.iter().cloned().partition(is_active);
+    active.extend(rest);
+    active.truncate(INTENT_LIMIT);
+    (Value::Array(active), total)
+}
+
+/// Cap `sql_route_model` rows to `ROUTE_LIMIT`, keeping the top SQL order. Returns
+/// `(capped_rows, total)`.
+fn cap_routes(raw: Value) -> (Value, usize) {
+    let Some(rows) = raw.as_array() else {
+        return (raw, 0);
+    };
+    let total = rows.len();
+    if total <= ROUTE_LIMIT {
+        return (raw, total);
+    }
+    (Value::Array(rows[..ROUTE_LIMIT].to_vec()), total)
+}
 
 /// Keep the first row for each `(unit, other_unit)` pair (the first shared pattern in SQL order),
 /// whole (so `state` and `other_state` stay), capped at `OVERLAP_LIMIT` pairs. The function itself
@@ -1214,12 +1253,16 @@ fn sql_brief(s: &mut impl System, store: Option<&str>) -> Result<Value, Failure>
         .cloned()
         .unwrap_or(Value::Null);
     let write_set_overlaps = first_overlaps(without_shared_docs(s, overlaps));
+    let (intents, intents_total) = cap_intents(intents);
+    let (routes, routes_total) = cap_routes(routes);
     Ok(json!({
         "intents": intents,
+        "intents_total": intents_total,
         "active_holds": active_holds,
         "open_findings": open_findings,
         "top_pool": top_pool,
         "routes": routes,
+        "routes_total": routes_total,
         "write_set_overlaps": write_set_overlaps,
         "next_units": next_units,
     }))
@@ -2035,10 +2078,21 @@ fn indicators_text(v: &Value) -> String {
 /// Compact deterministic plain-text pre-turn context packet for `--sql-brief --text` (R58).
 fn sql_brief_text(v: &Value) -> String {
     let intents = v["intents"].as_array().map_or(&[][..], Vec::as_slice);
+    let intents_total = v["intents_total"]
+        .as_u64()
+        .map_or(intents.len(), |n| n as usize);
     let routes = v["routes"].as_array().map_or(&[][..], Vec::as_slice);
+    let routes_total = v["routes_total"]
+        .as_u64()
+        .map_or(routes.len(), |n| n as usize);
     let overlaps = v["write_set_overlaps"]
         .as_array()
         .map_or(&[][..], Vec::as_slice);
+    let next_rows = v["next_units"].as_array().map(Vec::as_slice);
+    let next_label = match next_rows {
+        Some(rows) => rows.len().to_string(),
+        None => "unreadable".to_owned(),
+    };
     let top_pool = if v["top_pool"].is_object() {
         format!(
             "{} ({}, {}%)",
@@ -2049,15 +2103,18 @@ fn sql_brief_text(v: &Value) -> String {
     } else {
         "none".to_owned()
     };
-    let mut out = format!(
-        "sql-brief intents={} active_holds={} open_findings={} top_pool={top_pool}\n",
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "sql-brief intents={} active_holds={} open_findings={} top_pool={top_pool} overlaps={} next={next_label}",
         intents.len(),
         cell(&v["active_holds"]),
         cell(&v["open_findings"]),
-    );
-    for row in intents {
-        out.push_str(&format!(
-            "intent {} [{}] merged={} draft={} owing_use={}: {}\n",
+        overlaps.len(),
+    ));
+    let shown_intents = &intents[..intents.len().min(INTENT_LIMIT)];
+    for row in shown_intents {
+        lines.push(format!(
+            "intent {} [{}] merged={} draft={} owing_use={}: {}",
             one(text(&row["intent_key"])),
             one(text(&row["status"])),
             cell(&row["units_merged"]),
@@ -2066,9 +2123,16 @@ fn sql_brief_text(v: &Value) -> String {
             one(text(&row["outcome"])),
         ));
     }
-    for route in routes {
-        out.push_str(&format!(
-            "route {} rank={} tier={} pct={} reason={}\n",
+    if intents_total > shown_intents.len() {
+        lines.push(format!(
+            "intents (+{} more)",
+            intents_total - shown_intents.len()
+        ));
+    }
+    let shown_routes = &routes[..routes.len().min(ROUTE_LIMIT)];
+    for route in shown_routes {
+        lines.push(format!(
+            "route {} rank={} tier={} pct={} reason={}",
             one(text(&route["pool_key"])),
             cell(&route["tier_rank"]),
             one(text(&route["recommended_tier"])),
@@ -2076,13 +2140,55 @@ fn sql_brief_text(v: &Value) -> String {
             one(text(&route["route_reason"])),
         ));
     }
-    for overlap in overlaps {
+    if routes_total > shown_routes.len() {
+        lines.push(format!(
+            "routes (+{} more)",
+            routes_total - shown_routes.len()
+        ));
+    }
+    let mut hints = Vec::new();
+    if let Some(rows) = next_rows
+        && !rows.is_empty()
+    {
+        let waiting = rows
+            .iter()
+            .filter(|r| r["decision"].as_str() == Some("wait"))
+            .count();
+        let start_now = rows
+            .iter()
+            .filter(|r| r["decision"].as_str() == Some("start_now"))
+            .count();
+        hints.push(format!("wait: {waiting} waiting, {start_now} start_now"));
+    }
+    let owing_use: u64 = intents
+        .iter()
+        .map(|r| r["units_owing_use"].as_u64().unwrap_or(0))
+        .sum();
+    if owing_use > 0 {
+        hints.push(format!("owed: {owing_use} units_owing_use"));
+    }
+    if !hints.is_empty() {
+        lines.push(hints.join("; "));
+    }
+    let next_needed = next_rows.map_or(1, |rows| rows.len());
+    let remaining = TEXT_MAX_LINES.saturating_sub(lines.len());
+    let overlap_budget = if overlaps.len() + next_needed <= remaining {
+        overlaps.len()
+    } else {
+        remaining.saturating_sub(next_needed.min(remaining / 2))
+    };
+    let overlap_show = if overlaps.len() > overlap_budget {
+        overlap_budget.saturating_sub(1)
+    } else {
+        overlaps.len()
+    };
+    for overlap in &overlaps[..overlap_show] {
         let state = |key: &str| match overlap[key].as_str() {
             Some(s) if !s.is_empty() => format!(" ({})", one(s)),
             _ => String::new(),
         };
-        out.push_str(&format!(
-            "overlap {} [{}]{} <-> {} [{}]{}: {}\n",
+        lines.push(format!(
+            "overlap {} [{}]{} <-> {} [{}]{}: {}",
             one(text(&overlap["unit"])),
             one(text(&overlap["intent"])),
             state("state"),
@@ -2092,10 +2198,22 @@ fn sql_brief_text(v: &Value) -> String {
             one(text(&overlap["pattern"])),
         ));
     }
-    match v["next_units"].as_array() {
-        None => out.push_str("next unreadable\n"),
+    if overlaps.len() > overlap_show {
+        lines.push(format!(
+            "overlaps (+{} more)",
+            overlaps.len() - overlap_show
+        ));
+    }
+    let next_budget = TEXT_MAX_LINES.saturating_sub(lines.len());
+    match next_rows {
+        None => lines.push("next unreadable".to_owned()),
         Some(rows) => {
-            for row in rows {
+            let next_show = if rows.len() > next_budget {
+                next_budget.saturating_sub(1)
+            } else {
+                rows.len()
+            };
+            for row in &rows[..next_show] {
                 let wait = match row["decision"].as_str() {
                     Some("wait") => format!(
                         " {} on {}",
@@ -2104,8 +2222,8 @@ fn sql_brief_text(v: &Value) -> String {
                     ),
                     _ => String::new(),
                 };
-                out.push_str(&format!(
-                    "next {} {} [{}] {}{wait} ready {}\n",
+                lines.push(format!(
+                    "next {} {} [{}] {}{wait} ready {}",
                     cell(&row["queue_pos"]),
                     one(text(&row["unit"])),
                     one(text(&row["intent"])),
@@ -2113,8 +2231,13 @@ fn sql_brief_text(v: &Value) -> String {
                     one(text(&row["ready_at"])),
                 ));
             }
+            if rows.len() > next_show {
+                lines.push(format!("next (+{} more)", rows.len() - next_show));
+            }
         }
     }
+    let mut out = lines.join("\n");
+    out.push('\n');
     out
 }
 /// The plain lines of an answer.
