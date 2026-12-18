@@ -105,6 +105,9 @@ fn default_hint(code: &str, extra: &Map<String, Value>) -> &'static str {
         "domain_exists" => {
             "This domain already exists in the store; install a higher schema version instead."
         }
+        "door_not_admitted" => {
+            "Pass a root-owned pipe or sealed memfd containing one JSON line {\"principal\":\"uid:<nonzero>\"} as root."
+        }
         "duplicate_action_id" => "Use a fresh request_id for a distinct action.",
         "duplicate_revision" => "Use a new revision identifier that has not been appended.",
         "filter_too_large" => {

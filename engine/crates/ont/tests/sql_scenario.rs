@@ -293,7 +293,10 @@ fn scenario_takes_sql_store_only() {
         .find(|c| c["command"] == "scenario")
         .unwrap()
         .clone();
-    assert_eq!(entry["options"], json!(["--client", "--sql-store"]));
+    assert_eq!(
+        entry["options"],
+        json!(["--client", "--sql-store", "--door-assertion-fd"])
+    );
     assert_eq!(entry["stdin_json"], true);
     let out = ont::run(
         &["scenario".to_string(), "--help".to_string()],

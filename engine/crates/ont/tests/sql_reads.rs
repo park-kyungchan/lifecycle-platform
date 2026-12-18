@@ -1099,7 +1099,7 @@ fn sql_store_option_and_open_refusals() {
     assert_eq!(code, 0);
     assert_eq!(
         help["commands"][0]["options"],
-        json!(["--sql-store"]),
+        json!(["--sql-store", "--door-assertion-fd"]),
         "{help}"
     );
     assert_eq!(help["options"]["--sql-store"], "DIR");

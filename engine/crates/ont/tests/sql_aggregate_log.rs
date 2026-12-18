@@ -1524,7 +1524,7 @@ fn help_lists_sql_store_for_aggregate_and_log() {
         assert_eq!(code, 0);
         assert_eq!(
             help["commands"][0]["options"],
-            json!(["--sql-store"]),
+            json!(["--sql-store", "--door-assertion-fd"]),
             "{help}"
         );
     }

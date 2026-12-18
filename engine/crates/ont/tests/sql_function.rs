@@ -543,7 +543,7 @@ fn fn_takes_sql_store() {
     let help: Value = serde_json::from_str(&out.stdout).unwrap();
     assert_eq!(
         help["commands"][0]["options"],
-        json!(["--sql-store"]),
+        json!(["--sql-store", "--door-assertion-fd"]),
         "{help}"
     );
     // Not with --store.

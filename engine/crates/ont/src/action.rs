@@ -406,7 +406,7 @@ pub(crate) fn actor_json(
     m.insert("host".into(), json!(identity.host));
     m.insert("claimed".into(), json!(claimed));
     m.insert("client".into(), json!(client));
-    m.insert("actor_trust".into(), json!("self_reported"));
+    m.insert("actor_trust".into(), json!(ctx.actor_trust()));
     if let Some(a) = agent {
         m.insert("agent".into(), json!(a));
     }
@@ -3687,7 +3687,7 @@ fn apply_found_sql(
     Ok(Answer::Enveloped {
         pins: pins_for(&set, &schema.domain),
         revision,
-        result: json!({"outcome":outcome,"action_id":action_id,"edits":edits,"action_type":req.action_type,"actor_trust":"self_reported"}),
+        result: json!({"outcome":outcome,"action_id":action_id,"edits":edits,"action_type":req.action_type,"actor_trust":ctx.actor_trust()}),
     })
 }
 
@@ -3962,7 +3962,7 @@ fn batch_found_sql(
             "outcome": if replayed { "already_applied" } else { "applied" },
             "request_id": req.request_id,
             "items": items,
-            "actor_trust": "self_reported"
+            "actor_trust": ctx.actor_trust()
         }),
     })
 }

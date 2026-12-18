@@ -101,7 +101,7 @@ fn expected_actor(
     role: Option<&str>,
 ) -> Value {
     let mut a = json!({
-        "actor_trust":"self_reported","client":client,
+        "actor_trust":"uid","client":client,
         "host":kernel_node(),"principal":format!("uid:{}", kernel_uid())
     });
     let mut claimed = vec!["client"];
@@ -1210,7 +1210,7 @@ fn sql_engine_writes_principal_and_host_into_the_actor() {
         }
         let (code, ans) = t.apply(body);
         assert_eq!(code, 0, "{ans}");
-        assert_eq!(ans["result"]["actor_trust"], "self_reported");
+        assert_eq!(ans["result"]["actor_trust"], "uid");
         assert!(ans["result"].get("host").is_none() && ans["result"].get("claimed").is_none());
     }
     // Through the library with a Context the test builds.
@@ -1480,10 +1480,16 @@ fn sql_store_is_taken_by_action_validate_and_apply() {
     };
     assert_eq!(
         options("action validate"),
-        json!(["--client", "--sql-store"])
+        json!(["--client", "--sql-store", "--door-assertion-fd"])
     );
-    assert_eq!(options("action apply"), json!(["--client", "--sql-store"]));
-    assert_eq!(options("action list"), json!(["--client"]));
+    assert_eq!(
+        options("action apply"),
+        json!(["--client", "--sql-store", "--door-assertion-fd"])
+    );
+    assert_eq!(
+        options("action list"),
+        json!(["--client", "--door-assertion-fd"])
+    );
     assert_eq!(options("mcp"), json!(["--client", "--sql-store"]));
     let t = setup();
     // `action list` does not take it.

@@ -181,7 +181,7 @@ fn uid() -> String {
 }
 /// The whole actor the engine builds for a caller that claims the given members.
 fn actor(agent: Option<&str>, session: Option<&str>, role: Option<&str>) -> Value {
-    let mut a = json!({"actor_trust":"self_reported","client":"cli","host":node(),"principal":format!("uid:{}", uid())});
+    let mut a = json!({"actor_trust":"uid","client":"cli","host":node(),"principal":format!("uid:{}", uid())});
     let mut claimed = vec!["client"];
     for (name, value) in [("agent", agent), ("role", role), ("session", session)] {
         if let Some(v) = value {
@@ -842,7 +842,7 @@ fn the_role_comes_from_the_request_or_the_environment() {
         }
         let (code, answer) = apply(&t, request);
         assert_eq!(code, 0, "{answer}");
-        assert_eq!(answer["result"]["actor_trust"], "self_reported");
+        assert_eq!(answer["result"]["actor_trust"], "uid");
     }
     let actors = t.applied_actors();
     let roles: Vec<&str> = actors.iter().map(|a| a["role"].as_str().unwrap()).collect();
@@ -1003,12 +1003,12 @@ fn without_a_role_ids_and_lines_are_as_before() {
     let (_, b) = apply(&without, request);
     assert_eq!(a["result"]["action_id"], b["result"]["action_id"]);
     assert_eq!(a["result"]["edits"], b["result"]["edits"]);
-    assert_eq!(a["result"]["actor_trust"], "self_reported");
+    assert_eq!(a["result"]["actor_trust"], "uid");
     let without_actor = without.applied_actors().remove(0);
     assert_eq!(without_actor, actor(Some("ag"), None, None));
     let with_actor = with.applied_actors().remove(0);
     assert_eq!(with_actor["role"], "lead");
-    assert_eq!(with_actor["actor_trust"], "self_reported");
+    assert_eq!(with_actor["actor_trust"], "uid");
 }
 
 #[test]
