@@ -553,7 +553,7 @@ fn every_apply_of_ap_claims_its_role() {
     let table: [(&str, &[&str]); 12] = [
         ("request.rs", &["lead", "lead", "lead"]),
         ("intent.rs", &["lead"]),
-        ("review.rs", &["lead"]),
+        ("review.rs", &["lead", "lead"]),
         ("watch.rs", &["watch"]),
         ("watch/quota_feed.rs", &["watch"]),
         ("work.rs", &["dispatch", "dispatch", "dispatch"]),
