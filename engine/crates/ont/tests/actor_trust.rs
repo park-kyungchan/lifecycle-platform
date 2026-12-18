@@ -11,6 +11,21 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const NOW: u64 = 1_760_000_000;
 const ONT: &str = env!("CARGO_BIN_EXE_ont");
 
+fn uids() -> (u32, u32) {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let line = status.lines().find_map(|l| l.strip_prefix("Uid:")).unwrap();
+    let mut f = line.split_whitespace().map(|u| u.parse::<u32>().unwrap());
+    (f.next().unwrap(), f.next().unwrap())
+}
+
+fn kernel_principal() -> String {
+    format!("uid:{}", uids().0)
+}
+
+fn is_root() -> bool {
+    uids() == (0, 0)
+}
+
 struct Temp(PathBuf);
 impl Temp {
     fn new() -> Self {
@@ -110,12 +125,7 @@ impl Temp {
         (out.code, val)
     }
 
-    fn run_with_door_pipe(
-        &self,
-        payload: &[u8],
-        args: &[&str],
-        stdin: &Value,
-    ) -> (i32, Value) {
+    fn run_with_door_pipe(&self, payload: &[u8], args: &[&str], stdin: &Value) -> (i32, Value) {
         // Spawn `ont` via python3 so an anonymous pipe fd (>= 3) is inherited without unsafe Rust.
         let script = r#"
 import os, subprocess, sys
@@ -149,8 +159,8 @@ sys.exit(proc.returncode)
             .args(args)
             .output()
             .unwrap();
-        let val = serde_json::from_str(&String::from_utf8_lossy(&out.stdout))
-            .unwrap_or_else(|_| {
+        let val =
+            serde_json::from_str(&String::from_utf8_lossy(&out.stdout)).unwrap_or_else(|_| {
                 panic!(
                     "code={:?} stdout={:?} stderr={:?}",
                     out.status.code(),
@@ -208,8 +218,8 @@ sys.exit(proc.returncode)
             .args(args)
             .output()
             .unwrap();
-        let val = serde_json::from_str(&String::from_utf8_lossy(&out.stdout))
-            .unwrap_or_else(|_| {
+        let val =
+            serde_json::from_str(&String::from_utf8_lossy(&out.stdout)).unwrap_or_else(|_| {
                 panic!(
                     "code={:?} stdout={:?} stderr={:?}",
                     out.status.code(),
@@ -220,7 +230,12 @@ sys.exit(proc.returncode)
         (out.status.code().unwrap_or(-1), val)
     }
 
-    fn run_with_door_path_fd(&self, path: &std::path::Path, args: &[&str], stdin: &Value) -> (i32, Value) {
+    fn run_with_door_path_fd(
+        &self,
+        path: &std::path::Path,
+        args: &[&str],
+        stdin: &Value,
+    ) -> (i32, Value) {
         let script = r#"
 import os, subprocess, sys
 path = sys.argv[1]
@@ -249,8 +264,8 @@ sys.exit(proc.returncode)
             .args(args)
             .output()
             .unwrap();
-        let val = serde_json::from_str(&String::from_utf8_lossy(&out.stdout))
-            .unwrap_or_else(|_| {
+        let val =
+            serde_json::from_str(&String::from_utf8_lossy(&out.stdout)).unwrap_or_else(|_| {
                 panic!(
                     "code={:?} stdout={:?} stderr={:?}",
                     out.status.code(),
@@ -271,8 +286,9 @@ impl Drop for Temp {
 #[test]
 fn local_root_apply_records_actor_trust_uid() {
     let t = Temp::new();
+    let kp = kernel_principal();
     t.install_role_checked_schema();
-    t.write_roles(json!({"uid:0": ["lead"]}));
+    t.write_roles(json!({ kp.clone(): ["lead"] }));
 
     let (code, ans) = t.run_in_proc(
         &["action", "apply"],
@@ -290,12 +306,16 @@ fn local_root_apply_records_actor_trust_uid() {
     assert_eq!(code, 0, "{log}");
     let rows = log["result"]["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0]["actor"]["principal"], "uid:0");
+    assert_eq!(rows[0]["actor"]["principal"], kp);
     assert_eq!(rows[0]["actor"]["actor_trust"], "uid");
 }
 
 #[test]
 fn door_assertion_valid_records_actor_trust_door_and_principal() {
+    if !is_root() {
+        eprintln!("skipping: requires real and effective uid 0");
+        return;
+    }
     let t = Temp::new();
     t.install_role_checked_schema();
     t.write_roles(json!({"uid:970": ["rule"], "uid:971": ["rule"]}));
@@ -373,53 +393,7 @@ fn door_assertion_rejects_uid_zero_and_malformed_and_oversized() {
     assert_eq!(body["code"], "door_not_admitted", "{body}");
     assert_eq!(body["detail"], "not_root", "{body}");
 
-    // Bad pipe payloads.
-    let oversized = format!(r#"{{"principal":"uid:970","pad":"{}"}}"#, "x".repeat(250));
-    let bad_payloads: &[(&str, &[u8])] = &[
-        ("uid_zero", br#"{"principal":"uid:0"}"#),
-        ("uid_zero_nl", b"{\"principal\":\"uid:0\"}\n"),
-        ("uid_double_zero", br#"{"principal":"uid:00"}"#),
-        ("uid_leading_zero", br#"{"principal":"uid:0970"}"#),
-        ("empty", b""),
-        ("malformed_json", b"{not json"),
-        ("extra_field", br#"{"principal":"uid:970","role":"lead"}"#),
-        ("trailing_line", b"{\"principal\":\"uid:970\"}\nextra"),
-        ("double_newline", b"{\"principal\":\"uid:970\"}\n\n"),
-        ("trailing_bytes", b"{\"principal\":\"uid:970\"} junk"),
-        ("ts_principal", br#"{"principal":"ts:node"}"#),
-        ("oversized", oversized.as_bytes()),
-    ];
-    for (label, payload) in bad_payloads {
-        let (code, body) = t.run_with_door_pipe(payload, &["action", "apply"], &req);
-        assert_eq!(code, 2, "{label}: {body}");
-        assert_eq!(body["code"], "door_not_admitted", "{label}: {body}");
-    }
-
-    // Unsealed memfd must be rejected.
-    let (code, body) = t.run_with_door_memfd(
-        br#"{"principal":"uid:970"}"#,
-        false,
-        &["action", "apply"],
-        &req,
-    );
-    assert_eq!(code, 2, "{body}");
-    assert_eq!(body["code"], "door_not_admitted", "{body}");
-
-    // Regular disk file must be rejected.
-    let reg = t.write_file("assertion.json", r#"{"principal":"uid:970"}"#, 0o600);
-    let (code, body) = t.run_with_door_path_fd(&reg, &["action", "apply"], &req);
-    assert_eq!(code, 2, "{body}");
-    assert_eq!(body["code"], "door_not_admitted", "{body}");
-
-    // Named FIFO on disk must be rejected.
-    let fifo = t.0.join("assertion.fifo");
-    let status = Command::new("mkfifo").arg(&fifo).status().unwrap();
-    assert!(status.success());
-    let (code, body) = t.run_with_door_path_fd(&fifo, &["action", "apply"], &req);
-    assert_eq!(code, 2, "{body}");
-    assert_eq!(body["code"], "door_not_admitted", "{body}");
-
-    // Std fd (< 3), leading zero fd, and missing fd must be rejected.
+    // Std fd (< 3), leading zero fd, and missing fd must be rejected with invalid_fd.
     for bad_fd in ["0", "1", "2", "03", "9999"] {
         let args: Vec<String> = [
             "--store",
@@ -438,11 +412,112 @@ fn door_assertion_rejects_uid_zero_and_malformed_and_oversized() {
         assert_eq!(out.code, 2, "{bad_fd}: {}", out.stdout);
         let body: Value = serde_json::from_str(&out.stdout).unwrap();
         assert_eq!(body["code"], "door_not_admitted", "{bad_fd}: {body}");
+        assert_eq!(body["detail"], "invalid_fd", "{bad_fd}: {body}");
     }
+
+    if !is_root() {
+        eprintln!("skipping subprocess door fd checks: requires real and effective uid 0");
+        return;
+    }
+
+    // Bad pipe payloads with exact expected refusal detail.
+    let oversized = format!(r#"{{"principal":"uid:970","pad":"{}"}}"#, "x".repeat(250));
+    let bad_payloads: &[(&str, &[u8], &str)] = &[
+        (
+            "uid_zero",
+            br#"{"principal":"uid:0"}"#,
+            "uid_zero_forbidden",
+        ),
+        (
+            "uid_zero_nl",
+            b"{\"principal\":\"uid:0\"}\n",
+            "uid_zero_forbidden",
+        ),
+        (
+            "uid_max",
+            br#"{"principal":"uid:4294967295"}"#,
+            "uid_zero_forbidden",
+        ),
+        (
+            "uid_double_zero",
+            br#"{"principal":"uid:00"}"#,
+            "malformed_assertion",
+        ),
+        (
+            "uid_leading_zero",
+            br#"{"principal":"uid:0970"}"#,
+            "malformed_assertion",
+        ),
+        ("empty", b"", "malformed_assertion"),
+        ("malformed_json", b"{not json", "malformed_assertion"),
+        (
+            "extra_field",
+            br#"{"principal":"uid:970","role":"lead"}"#,
+            "malformed_assertion",
+        ),
+        (
+            "trailing_line",
+            b"{\"principal\":\"uid:970\"}\nextra",
+            "malformed_assertion",
+        ),
+        (
+            "double_newline",
+            b"{\"principal\":\"uid:970\"}\n\n",
+            "malformed_assertion",
+        ),
+        (
+            "trailing_bytes",
+            b"{\"principal\":\"uid:970\"} junk",
+            "malformed_assertion",
+        ),
+        (
+            "ts_principal",
+            br#"{"principal":"ts:node"}"#,
+            "malformed_assertion",
+        ),
+        ("oversized", oversized.as_bytes(), "oversized"),
+    ];
+    for (label, payload, expected_detail) in bad_payloads {
+        let (code, body) = t.run_with_door_pipe(payload, &["action", "apply"], &req);
+        assert_eq!(code, 2, "{label}: {body}");
+        assert_eq!(body["code"], "door_not_admitted", "{label}: {body}");
+        assert_eq!(body["detail"], *expected_detail, "{label}: {body}");
+    }
+
+    // Unsealed memfd must be rejected.
+    let (code, body) = t.run_with_door_memfd(
+        br#"{"principal":"uid:970"}"#,
+        false,
+        &["action", "apply"],
+        &req,
+    );
+    assert_eq!(code, 2, "{body}");
+    assert_eq!(body["code"], "door_not_admitted", "{body}");
+    assert_eq!(body["detail"], "invalid_stat", "{body}");
+
+    // Regular disk file must be rejected.
+    let reg = t.write_file("assertion.json", r#"{"principal":"uid:970"}"#, 0o600);
+    let (code, body) = t.run_with_door_path_fd(&reg, &["action", "apply"], &req);
+    assert_eq!(code, 2, "{body}");
+    assert_eq!(body["code"], "door_not_admitted", "{body}");
+    assert_eq!(body["detail"], "invalid_fd", "{body}");
+
+    // Named FIFO on disk must be rejected.
+    let fifo = t.0.join("assertion.fifo");
+    let status = Command::new("mkfifo").arg(&fifo).status().unwrap();
+    assert!(status.success());
+    let (code, body) = t.run_with_door_path_fd(&fifo, &["action", "apply"], &req);
+    assert_eq!(code, 2, "{body}");
+    assert_eq!(body["code"], "door_not_admitted", "{body}");
+    assert_eq!(body["detail"], "invalid_fd", "{body}");
 }
 
 #[test]
 fn single_role_uid_claiming_lead_is_refused_role_not_admitted() {
+    if !is_root() {
+        eprintln!("skipping: requires real and effective uid 0");
+        return;
+    }
     let t = Temp::new();
     t.install_role_checked_schema();
     t.write_roles(json!({"uid:970": ["rule"]}));
@@ -501,8 +576,9 @@ fn single_role_uid_claiming_lead_is_refused_role_not_admitted() {
 #[test]
 fn ont_log_filters_by_actor_trust() {
     let t = Temp::new();
+    let kp = kernel_principal();
     t.install_role_checked_schema();
-    t.write_roles(json!({"uid:0": ["lead"], "uid:970": ["rule"]}));
+    t.write_roles(json!({ kp.clone(): ["lead"], "uid:970": ["rule"] }));
 
     let (code, ans) = t.run_in_proc(
         &["action", "apply"],
@@ -514,6 +590,27 @@ fn ont_log_filters_by_actor_trust() {
         Some("lead"),
     );
     assert_eq!(code, 0, "{ans}");
+
+    let (code, uid_log) = t.run_in_proc(&["log"], &json!({"actor_trust": "uid"}), None);
+    assert_eq!(code, 0, "{uid_log}");
+    let uid_rows = uid_log["result"]["rows"].as_array().unwrap();
+    assert_eq!(uid_rows.len(), 1);
+    assert_eq!(uid_rows[0]["actor"]["actor_trust"], "uid");
+    assert_eq!(uid_rows[0]["actor"]["principal"], kp);
+
+    let (code, sr_log) = t.run_in_proc(&["log"], &json!({"actor_trust": "self_reported"}), None);
+    assert_eq!(code, 0, "{sr_log}");
+    assert_eq!(sr_log["result"]["rows"].as_array().unwrap().len(), 0);
+
+    let (code, bad) = t.run_in_proc(&["log"], &json!({"actor_trust": "invalid"}), None);
+    assert_eq!(code, 2, "{bad}");
+    assert_eq!(bad["code"], "invalid_request", "{bad}");
+    assert_eq!(bad["field"], "/actor_trust", "{bad}");
+
+    if !is_root() {
+        eprintln!("skipping door log filter check: requires real and effective uid 0");
+        return;
+    }
 
     let (code, ans) = t.run_with_door_pipe(
         br#"{"principal":"uid:970"}"#,
@@ -527,26 +624,10 @@ fn ont_log_filters_by_actor_trust() {
     );
     assert_eq!(code, 0, "{ans}");
 
-    let (code, uid_log) = t.run_in_proc(&["log"], &json!({"actor_trust": "uid"}), None);
-    assert_eq!(code, 0, "{uid_log}");
-    let uid_rows = uid_log["result"]["rows"].as_array().unwrap();
-    assert_eq!(uid_rows.len(), 1);
-    assert_eq!(uid_rows[0]["actor"]["actor_trust"], "uid");
-    assert_eq!(uid_rows[0]["actor"]["principal"], "uid:0");
-
     let (code, door_log) = t.run_in_proc(&["log"], &json!({"actor_trust": "door"}), None);
     assert_eq!(code, 0, "{door_log}");
     let door_rows = door_log["result"]["rows"].as_array().unwrap();
     assert_eq!(door_rows.len(), 1);
     assert_eq!(door_rows[0]["actor"]["actor_trust"], "door");
     assert_eq!(door_rows[0]["actor"]["principal"], "uid:970");
-
-    let (code, sr_log) = t.run_in_proc(&["log"], &json!({"actor_trust": "self_reported"}), None);
-    assert_eq!(code, 0, "{sr_log}");
-    assert_eq!(sr_log["result"]["rows"].as_array().unwrap().len(), 0);
-
-    let (code, bad) = t.run_in_proc(&["log"], &json!({"actor_trust": "invalid"}), None);
-    assert_eq!(code, 2, "{bad}");
-    assert_eq!(bad["code"], "invalid_request", "{bad}");
-    assert_eq!(bad["field"], "/actor_trust", "{bad}");
 }

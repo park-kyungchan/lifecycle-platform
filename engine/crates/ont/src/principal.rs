@@ -151,12 +151,7 @@ pub(crate) fn read_door_assertion(fd_str: &str) -> Result<EngineIdentity, Failur
                 }
             }
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                if bytes.is_empty() {
-                    return Err(fail("malformed_assertion"));
-                }
-                break;
-            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => return Err(fail("malformed_assertion")),
             Err(_) => return Err(fail("invalid_fd")),
         }
     }
@@ -187,7 +182,7 @@ pub(crate) fn read_door_assertion(fd_str: &str) -> Result<EngineIdentity, Failur
     if digits != uid.to_string() {
         return Err(fail("malformed_assertion"));
     }
-    if uid == 0 {
+    if uid == 0 || uid == u32::MAX {
         return Err(fail("uid_zero_forbidden"));
     }
     let mut identity = engine_identity()?;
