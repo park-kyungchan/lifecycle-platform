@@ -3694,7 +3694,7 @@ fn r23_a_dependabot_head_needs_one_approve_naming_every_new_package_then_lands()
 
 // spec: specs/ap/merge.md#R24
 #[test]
-fn r23_a_dependabot_review_whose_file_differs_from_its_record_or_marks_no_new_package_and_other_reviews() {
+fn r23_a_dependabot_file_that_differs_from_its_record_is_refused_and_other_reviews() {
     let repo = BareRepo::new("r23b");
     let tip = repo.tip("main");
     let mut bed = Bed::new(&repo);
@@ -3717,7 +3717,10 @@ fn r23_a_dependabot_review_whose_file_differs_from_its_record_or_marks_no_new_pa
     let approve = json!({"merge": m1, "agent": "lead", "session": "s", "reason": "newcrate and actions/cache"});
     let merges = bed.store.merges.len();
     let e = bed.approve(&approve).unwrap_err();
-    assert_eq!((e.code, e.field.as_str()), ("dependency_changes_differ", "reason"));
+    assert_eq!(
+        (e.code, e.field.as_str()),
+        ("dependency_changes_differ", "reason")
+    );
     assert_eq!(bed.store.merges.len(), merges);
 
     // Another digest is refused: the file is not the one the prompt's section records.
