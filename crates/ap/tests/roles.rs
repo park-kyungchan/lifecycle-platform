@@ -70,9 +70,9 @@ fn grants_hold_the_roles_of_the_table() {
         "measure",
         "train",
     ]
-        .into_iter()
-        .chain(STAGES)
-        .collect();
+    .into_iter()
+    .chain(STAGES)
+    .collect();
     let roles: Vec<&str> = grants[1..]
         .iter()
         .map(|g| g["role"].as_str().unwrap())
