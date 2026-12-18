@@ -1,7 +1,7 @@
 {
  "format": "ontology-schema/v1",
  "domain": "work",
- "version": 50,
+ "version": 51,
  "namespace": {
   "instance": "vps://palantirkc",
   "account": "root"
@@ -411,7 +411,16 @@
     "request_routing",
     "finding_triage",
     "scope_split",
-    "escalation"
+    "escalation",
+    "depth"
+   ]
+  },
+  "depth_tier": {
+   "base": "string",
+   "enum": [
+    "T1",
+    "T2",
+    "T3"
    ]
   }
  },
@@ -3361,6 +3370,46 @@
      },
      "required": true,
      "description": "When record_decision applied."
+    },
+    "depth": {
+     "type": {
+      "value_type": "depth_tier"
+     },
+     "required": false,
+     "description": "Recorded depth tier (T1/T2/T3) for kind depth."
+    },
+    "proposed_depth": {
+     "type": {
+      "value_type": "depth_tier"
+     },
+     "required": false,
+     "description": "Store-verified proposed depth tier (T1/T2/T3) for kind depth."
+    },
+    "request": {
+     "type": {
+      "ref": "request"
+     },
+     "required": false,
+     "description": "Referenced owner or delegation request."
+    },
+    "depth_intents": {
+     "type": {
+      "array": "string"
+     },
+     "required": false,
+     "description": "Array of intent keys used to compute proposed_depth."
+    },
+    "depth_paths": {
+     "type": {
+      "array": "string"
+     },
+     "required": false,
+     "description": "Array of write patterns used to compute proposed_depth."
+    },
+    "depth_method": {
+     "type": "boolean",
+     "required": false,
+     "description": "Method flag used to compute proposed_depth."
     }
    }
   },
@@ -15527,6 +15576,23 @@
        ]
       }
      ]
+    },
+    {
+     "code": "first_unit_form",
+     "message": "Each first unit key must match ^[A-Za-z0-9._-]{1,80}$.",
+     "all": [
+      {
+       "eq": [
+        {
+         "fn": "sql_first_units_valid",
+         "args": {
+          "list": "$first_units"
+         }
+        },
+        1
+       ]
+      }
+     ]
     }
    ],
    "rules": [
@@ -16255,6 +16321,40 @@
      },
      "required": true,
      "max_bytes": 64
+    },
+    "depth": {
+     "type": {
+      "value_type": "depth_tier"
+     },
+     "required": false
+    },
+    "proposed_depth": {
+     "type": {
+      "value_type": "depth_tier"
+     },
+     "required": false
+    },
+    "request": {
+     "type": {
+      "ref": "request"
+     },
+     "required": false
+    },
+    "depth_intents": {
+     "type": {
+      "array": "string"
+     },
+     "required": false
+    },
+    "depth_paths": {
+     "type": {
+      "array": "string"
+     },
+     "required": false
+    },
+    "depth_method": {
+     "type": "boolean",
+     "required": false
     }
    },
    "submission_criteria": [
@@ -16388,6 +16488,429 @@
        ]
       }
      ]
+    },
+    {
+     "code": "depth_incomplete",
+     "message": "Kind depth requires intent, depth, proposed_depth, request, depth_intents and depth_paths.",
+     "none": [
+      {
+       "all": [
+        {
+         "eq": [
+          "$kind",
+          "depth"
+         ]
+        },
+        {
+         "any": [
+          {
+           "none": [
+            {
+             "present": "$intent"
+            }
+           ]
+          },
+          {
+           "none": [
+            {
+             "present": "$depth"
+            }
+           ]
+          },
+          {
+           "none": [
+            {
+             "present": "$proposed_depth"
+            }
+           ]
+          },
+          {
+           "none": [
+            {
+             "present": "$request"
+            }
+           ]
+          },
+          {
+           "none": [
+            {
+             "present": "$depth_intents"
+            }
+           ]
+          },
+          {
+           "none": [
+            {
+             "present": "$depth_paths"
+            }
+           ]
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "code": "depth_not_proposed",
+     "message": "proposed_depth must match sql_design_depth_level (1=T1, 2=T2, 3=T3) on the recorded inputs.",
+     "none": [
+      {
+       "all": [
+        {
+         "eq": [
+          "$kind",
+          "depth"
+         ]
+        },
+        {
+         "present": "$intent"
+        },
+        {
+         "present": "$proposed_depth"
+        },
+        {
+         "present": "$depth_intents"
+        },
+        {
+         "present": "$depth_paths"
+        },
+        {
+         "none": [
+          {
+           "any": [
+            {
+             "all": [
+              {
+               "present": "$depth_method"
+              },
+              {
+               "any": [
+                {
+                 "all": [
+                  {
+                   "eq": [
+                    "$proposed_depth",
+                    "T1"
+                   ]
+                  },
+                  {
+                   "eq": [
+                    {
+                     "fn": "sql_design_depth_level",
+                     "args": {
+                      "intent": "$intent",
+                      "intents": "$depth_intents",
+                      "paths": "$depth_paths",
+                      "method": "$depth_method"
+                     }
+                    },
+                    1
+                   ]
+                  }
+                 ]
+                },
+                {
+                 "all": [
+                  {
+                   "eq": [
+                    "$proposed_depth",
+                    "T2"
+                   ]
+                  },
+                  {
+                   "eq": [
+                    {
+                     "fn": "sql_design_depth_level",
+                     "args": {
+                      "intent": "$intent",
+                      "intents": "$depth_intents",
+                      "paths": "$depth_paths",
+                      "method": "$depth_method"
+                     }
+                    },
+                    2
+                   ]
+                  }
+                 ]
+                },
+                {
+                 "all": [
+                  {
+                   "eq": [
+                    "$proposed_depth",
+                    "T3"
+                   ]
+                  },
+                  {
+                   "eq": [
+                    {
+                     "fn": "sql_design_depth_level",
+                     "args": {
+                      "intent": "$intent",
+                      "intents": "$depth_intents",
+                      "paths": "$depth_paths",
+                      "method": "$depth_method"
+                     }
+                    },
+                    3
+                   ]
+                  }
+                 ]
+                }
+               ]
+              }
+             ]
+            },
+            {
+             "all": [
+              {
+               "none": [
+                {
+                 "present": "$depth_method"
+                }
+               ]
+              },
+              {
+               "any": [
+                {
+                 "all": [
+                  {
+                   "eq": [
+                    "$proposed_depth",
+                    "T1"
+                   ]
+                  },
+                  {
+                   "eq": [
+                    {
+                     "fn": "sql_design_depth_level",
+                     "args": {
+                      "intent": "$intent",
+                      "intents": "$depth_intents",
+                      "paths": "$depth_paths"
+                     }
+                    },
+                    1
+                   ]
+                  }
+                 ]
+                },
+                {
+                 "all": [
+                  {
+                   "eq": [
+                    "$proposed_depth",
+                    "T2"
+                   ]
+                  },
+                  {
+                   "eq": [
+                    {
+                     "fn": "sql_design_depth_level",
+                     "args": {
+                      "intent": "$intent",
+                      "intents": "$depth_intents",
+                      "paths": "$depth_paths"
+                     }
+                    },
+                    2
+                   ]
+                  }
+                 ]
+                },
+                {
+                 "all": [
+                  {
+                   "eq": [
+                    "$proposed_depth",
+                    "T3"
+                   ]
+                  },
+                  {
+                   "eq": [
+                    {
+                     "fn": "sql_design_depth_level",
+                     "args": {
+                      "intent": "$intent",
+                      "intents": "$depth_intents",
+                      "paths": "$depth_paths"
+                     }
+                    },
+                    3
+                   ]
+                  }
+                 ]
+                }
+               ]
+              }
+             ]
+            }
+           ]
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "code": "depth_request_not_owners",
+     "message": "Depth request must be a current, words_verified owner request of kind order, decision or answer.",
+     "none": [
+      {
+       "all": [
+        {
+         "eq": [
+          "$kind",
+          "depth"
+         ]
+        },
+        {
+         "present": "$request"
+        },
+        {
+         "none": [
+          {
+           "all": [
+            {
+             "exists": "$request"
+            },
+            {
+             "eq": [
+              "$request.status",
+              "current"
+             ]
+            },
+            {
+             "eq": [
+              "$request.words_verified",
+              true
+             ]
+            },
+            {
+             "in": [
+              "$request.kind",
+              [
+               "order",
+               "decision",
+               "answer"
+              ]
+             ]
+            }
+           ]
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "code": "depth_request_not_routed_here",
+     "message": "Route the depth request to this intent first (route_request).",
+     "none": [
+      {
+       "all": [
+        {
+         "eq": [
+          "$kind",
+          "depth"
+         ]
+        },
+        {
+         "present": "$request"
+        },
+        {
+         "present": "$intent"
+        },
+        {
+         "exists": "$request"
+        },
+        {
+         "none": [
+          {
+           "any": [
+            {
+             "all": [
+              {
+               "eq": [
+                "$request.route",
+                "intent"
+               ]
+              },
+              {
+               "present": "$request.intent"
+              },
+              {
+               "eq": [
+                "$request.intent",
+                "$intent"
+               ]
+              }
+             ]
+            },
+            {
+             "all": [
+              {
+               "eq": [
+                "$request.route",
+                "subject"
+               ]
+              },
+              {
+               "present": "$request.subject"
+              },
+              {
+               "eq": [
+                "$request.subject",
+                "$intent"
+               ]
+              }
+             ]
+            }
+           ]
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "code": "depth_fields_without_kind",
+     "message": "depth, proposed_depth and depth_* fields apply only to kind depth (request may be reused).",
+     "none": [
+      {
+       "all": [
+        {
+         "ne": [
+          "$kind",
+          "depth"
+         ]
+        },
+        {
+         "any": [
+          {
+           "present": "$depth"
+          },
+          {
+           "present": "$proposed_depth"
+          },
+          {
+           "present": "$depth_intents"
+          },
+          {
+           "present": "$depth_paths"
+          },
+          {
+           "present": "$depth_method"
+          }
+         ]
+        }
+       ]
+      }
+     ]
     }
    ],
    "rules": [
@@ -16402,7 +16925,13 @@
       "reason": "$reason",
       "basis": "$basis",
       "session": "$session",
-      "at": "$now"
+      "at": "$now",
+      "depth": "$depth",
+      "proposed_depth": "$proposed_depth",
+      "request": "$request",
+      "depth_intents": "$depth_intents",
+      "depth_paths": "$depth_paths",
+      "depth_method": "$depth_method"
      }
     }
    ]
@@ -17302,6 +17831,178 @@
    },
    "answer_bytes": 65536,
    "sql": "SELECT a._key AS unit, b._key AS other_unit, coalesce(json_extract(a.intent, '$.native_key'), '') AS intent, coalesce(json_extract(b.intent, '$.native_key'), '') AS other_intent, a.state AS state, b.state AS other_state, x.value AS pattern FROM object_unit AS a JOIN json_each(a.write_set) AS x JOIN object_unit AS b ON a._key < b._key JOIN json_each(b.write_set) AS y WHERE a.state IN ('draft', 'ready', 'running', 'accepted', 'stopped') AND b.state IN ('draft', 'ready', 'running', 'accepted', 'stopped') AND coalesce(a.repository, '') = coalesce(b.repository, '') AND coalesce(json_extract(a.intent, '$.native_key'), '') <> coalesce(json_extract(b.intent, '$.native_key'), '') AND (x.value = y.value OR (x.value LIKE '%/**' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) OR (y.value LIKE '%/**' AND substr(x.value, 1, length(y.value) - 2) = substr(y.value, 1, length(y.value) - 2))) ORDER BY 1, 2, 7 LIMIT 50"
+  },
+  "sql_design_depth": {
+   "kind": "sql",
+   "description": "Compute design depth (T1/T2/T3, level 0..3) and its counts from intents, write paths and method flag.",
+   "parameters": {
+    "intent": {
+     "type": "string",
+     "required": true,
+     "description": "Target intent key (must be in intents)."
+    },
+    "intents": {
+     "type": {
+      "array": "string"
+     },
+     "required": true,
+     "description": "Array of intent keys."
+    },
+    "paths": {
+     "type": {
+      "array": "string"
+     },
+     "required": true,
+     "description": "Array of write patterns."
+    },
+    "method": {
+     "type": "boolean",
+     "required": false,
+     "description": "True when the change sets or changes the method."
+    }
+   },
+   "returns": {
+    "struct": {
+     "depth": "string",
+     "level": "integer",
+     "intents": "integer",
+     "waves": "integer",
+     "lines": "integer",
+     "sessions": "integer",
+     "guarded": "integer",
+     "shared": "integer"
+    }
+   },
+   "answer_bytes": 512,
+   "sql": "SELECT CASE level WHEN 3 THEN 'T3' WHEN 2 THEN 'T2' WHEN 1 THEN 'T1' ELSE '' END AS depth, level, intents, waves, lines, sessions, guarded, shared FROM (SELECT *, CASE WHEN ok = 0 THEN 0 WHEN intents >= 3 OR lines >= 2 OR sessions >= 2 OR coalesce(:method, 0) <> 0 THEN 3 WHEN waves >= 2 OR guarded >= 1 OR shared >= 1 THEN 2 ELSE 1 END AS level FROM (SELECT (CASE WHEN EXISTS (SELECT 1 FROM json_each(:intents) AS je WHERE je.type = 'text' AND je.value = :intent) THEN 1 ELSE 0 END) AS ok, (SELECT count(*) FROM (SELECT DISTINCT je.value AS intent_key FROM json_each(:intents) AS je WHERE (CASE WHEN EXISTS (SELECT 1 FROM json_each(:intents) AS je WHERE je.type = 'text' AND je.value = :intent) THEN 1 ELSE 0 END) = 1 AND je.type = 'text' AND je.value <> '')) AS intents, (SELECT count(*) FROM object_wave AS w JOIN (SELECT DISTINCT je.value AS intent_key FROM json_each(:intents) AS je WHERE (CASE WHEN EXISTS (SELECT 1 FROM json_each(:intents) AS je WHERE je.type = 'text' AND je.value = :intent) THEN 1 ELSE 0 END) = 1 AND je.type = 'text' AND je.value <> '') AS ii ON json_extract(w.intent, '$.native_key') = ii.intent_key WHERE w.state IN ('planned', 'running', 'blocked')) AS waves, (SELECT count(DISTINCT CASE WHEN coalesce(w.line, '') = '' THEN 'platform' ELSE w.line END) FROM object_wave AS w JOIN (SELECT DISTINCT je.value AS intent_key FROM json_each(:intents) AS je WHERE (CASE WHEN EXISTS (SELECT 1 FROM json_each(:intents) AS je WHERE je.type = 'text' AND je.value = :intent) THEN 1 ELSE 0 END) = 1 AND je.type = 'text' AND je.value <> '') AS ii ON json_extract(w.intent, '$.native_key') = ii.intent_key WHERE w.state IN ('planned', 'running', 'blocked')) AS lines, (SELECT count(DISTINCT i.lead_session) FROM object_intent AS i JOIN (SELECT DISTINCT je.value AS intent_key FROM json_each(:intents) AS je WHERE (CASE WHEN EXISTS (SELECT 1 FROM json_each(:intents) AS je WHERE je.type = 'text' AND je.value = :intent) THEN 1 ELSE 0 END) = 1 AND je.type = 'text' AND je.value <> '') AS ii ON i._key = ii.intent_key WHERE coalesce(i.lead_session, '') <> '') AS sessions, (SELECT count(DISTINCT p.pat) FROM (SELECT DISTINCT je.value AS pat FROM json_each(:paths) AS je WHERE (CASE WHEN EXISTS (SELECT 1 FROM json_each(:intents) AS je WHERE je.type = 'text' AND je.value = :intent) THEN 1 ELSE 0 END) = 1 AND je.type = 'text' AND je.value <> '') AS p JOIN json_each('[\".cargo/**\", \".github/**\", \"AGENTS.md\", \"Cargo.lock\", \"Cargo.toml\", \"REVIEW.md\", \"apps/academy/dc-gang-a/src/lms/dailyReportAlimtalkProtocol.ts\", \"apps/academy/dc-gang-a/src/lms/examPaperWrite.ts\", \"build.rs\", \"check\", \"ci/check-citations.py\", \"ci/check-content.py\", \"ci/check-host.py\", \"ci/check-map.py\", \"ci/check-schema-design.py\", \"ci/check-schema-use.py\", \"ci/check-spec-trace.py\", \"ci/check_anthropic.py\", \"ci/check_official.py\", \"ci/check_palantir.py\", \"ci/check_transcripts.py\", \"ci/check_youtube.py\", \"ci/engine.sh\", \"ci/host-run-scope.sh\", \"ci/skips.json\", \"ci/skips.py\", \"ci/tree-checked.sh\", \"content/AGENTS.md\", \"crates/ap/Cargo.toml\", \"crates/ap/build.rs\", \"crates/ap/src/**\", \"deploy/**\", \"deployments/**\", \"engine/**\", \"etc/**\", \"git/**\", \"github/**\", \"host/**\", \"modules/academy-workbench/tools/edu-ops/src/alimtalk.ts\", \"modules/academy-workbench/tools/edu-ops/src/exam.ts\", \"ontology/**\", \"rust-toolchain.toml\", \"scripts/ap-batch-claude\", \"scripts/ap-batch-vertex\", \"scripts/install-ap.sh\", \"scripts/install-content.sh\", \"scripts/install-edu-ops.sh\", \"specs/ap/check.md\", \"specs/ap/deliver.md\", \"specs/ap/door.md\", \"specs/ap/gate.md\", \"specs/ap/merge.md\", \"specs/ap/orchestrate.md\", \"specs/ap/pc-egress.md\", \"specs/ap/policy.md\", \"specs/ap/review.md\", \"specs/ap/roles.md\", \"specs/ap/run-limits.md\", \"specs/ap/run.md\", \"specs/ap/unit-run.md\", \"specs/ap/unit.md\"]') AS g ON (p.pat = g.value OR (p.pat LIKE '%/**' AND substr(g.value, 1, length(p.pat) - 2) = substr(p.pat, 1, length(p.pat) - 2)) OR (g.value LIKE '%/**' AND substr(p.pat, 1, length(g.value) - 2) = substr(g.value, 1, length(g.value) - 2)))) AS guarded,  (SELECT count(DISTINCT x.value) FROM object_unit AS a JOIN (SELECT DISTINCT je.value AS intent_key FROM json_each(:intents) AS je WHERE (CASE WHEN EXISTS (SELECT 1 FROM json_each(:intents) AS je WHERE je.type = 'text' AND je.value = :intent) THEN 1 ELSE 0 END) = 1 AND je.type = 'text' AND je.value <> '') AS ia ON json_extract(a.intent, '$.native_key') = ia.intent_key JOIN json_each(a.write_set) AS x JOIN object_unit AS b ON a._key < b._key JOIN (SELECT DISTINCT je.value AS intent_key FROM json_each(:intents) AS je WHERE (CASE WHEN EXISTS (SELECT 1 FROM json_each(:intents) AS je WHERE je.type = 'text' AND je.value = :intent) THEN 1 ELSE 0 END) = 1 AND je.type = 'text' AND je.value <> '') AS ib ON json_extract(b.intent, '$.native_key') = ib.intent_key JOIN json_each(b.write_set) AS y WHERE a.state NOT IN ('merged', 'done', 'dropped') AND b.state NOT IN ('merged', 'done', 'dropped') AND coalesce(a.repository, '') = coalesce(b.repository, '') AND json_extract(a.intent, '$.native_key') <> json_extract(b.intent, '$.native_key') AND (x.value = y.value OR (x.value LIKE '%/**' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) OR (y.value LIKE '%/**' AND substr(x.value, 1, length(y.value) - 2) = substr(y.value, 1, length(y.value) - 2)))) AS shared))"
+  },
+  "sql_design_depth_level": {
+   "kind": "sql",
+   "description": "Scalar level (0..3) of sql_design_depth for store submission criteria (takes intent ref).",
+   "parameters": {
+    "intent": {
+     "type": {
+      "ref": "intent"
+     },
+     "required": true,
+     "description": "Target intent ref (must be in intents)."
+    },
+    "intents": {
+     "type": {
+      "array": "string"
+     },
+     "required": true,
+     "description": "Array of intent keys."
+    },
+    "paths": {
+     "type": {
+      "array": "string"
+     },
+     "required": true,
+     "description": "Array of write patterns."
+    },
+    "method": {
+     "type": "boolean",
+     "required": false,
+     "description": "True when the change sets or changes the method."
+    }
+   },
+   "returns": "integer",
+   "answer_bytes": 16,
+   "sql": "SELECT level FROM (SELECT *, CASE WHEN ok = 0 THEN 0 WHEN intents >= 3 OR lines >= 2 OR sessions >= 2 OR coalesce(:method, 0) <> 0 THEN 3 WHEN waves >= 2 OR guarded >= 1 OR shared >= 1 THEN 2 ELSE 1 END AS level FROM (SELECT (CASE WHEN EXISTS (SELECT 1 FROM json_each(:intents) AS je WHERE je.type = 'text' AND je.value = json_extract(:intent, '$.native_key')) THEN 1 ELSE 0 END) AS ok, (SELECT count(*) FROM (SELECT DISTINCT je.value AS intent_key FROM json_each(:intents) AS je WHERE (CASE WHEN EXISTS (SELECT 1 FROM json_each(:intents) AS je WHERE je.type = 'text' AND je.value = json_extract(:intent, '$.native_key')) THEN 1 ELSE 0 END) = 1 AND je.type = 'text' AND je.value <> '')) AS intents, (SELECT count(*) FROM object_wave AS w JOIN (SELECT DISTINCT je.value AS intent_key FROM json_each(:intents) AS je WHERE (CASE WHEN EXISTS (SELECT 1 FROM json_each(:intents) AS je WHERE je.type = 'text' AND je.value = json_extract(:intent, '$.native_key')) THEN 1 ELSE 0 END) = 1 AND je.type = 'text' AND je.value <> '') AS ii ON json_extract(w.intent, '$.native_key') = ii.intent_key WHERE w.state IN ('planned', 'running', 'blocked')) AS waves, (SELECT count(DISTINCT CASE WHEN coalesce(w.line, '') = '' THEN 'platform' ELSE w.line END) FROM object_wave AS w JOIN (SELECT DISTINCT je.value AS intent_key FROM json_each(:intents) AS je WHERE (CASE WHEN EXISTS (SELECT 1 FROM json_each(:intents) AS je WHERE je.type = 'text' AND je.value = json_extract(:intent, '$.native_key')) THEN 1 ELSE 0 END) = 1 AND je.type = 'text' AND je.value <> '') AS ii ON json_extract(w.intent, '$.native_key') = ii.intent_key WHERE w.state IN ('planned', 'running', 'blocked')) AS lines, (SELECT count(DISTINCT i.lead_session) FROM object_intent AS i JOIN (SELECT DISTINCT je.value AS intent_key FROM json_each(:intents) AS je WHERE (CASE WHEN EXISTS (SELECT 1 FROM json_each(:intents) AS je WHERE je.type = 'text' AND je.value = json_extract(:intent, '$.native_key')) THEN 1 ELSE 0 END) = 1 AND je.type = 'text' AND je.value <> '') AS ii ON i._key = ii.intent_key WHERE coalesce(i.lead_session, '') <> '') AS sessions, (SELECT count(DISTINCT p.pat) FROM (SELECT DISTINCT je.value AS pat FROM json_each(:paths) AS je WHERE (CASE WHEN EXISTS (SELECT 1 FROM json_each(:intents) AS je WHERE je.type = 'text' AND je.value = json_extract(:intent, '$.native_key')) THEN 1 ELSE 0 END) = 1 AND je.type = 'text' AND je.value <> '') AS p JOIN json_each('[\".cargo/**\", \".github/**\", \"AGENTS.md\", \"Cargo.lock\", \"Cargo.toml\", \"REVIEW.md\", \"apps/academy/dc-gang-a/src/lms/dailyReportAlimtalkProtocol.ts\", \"apps/academy/dc-gang-a/src/lms/examPaperWrite.ts\", \"build.rs\", \"check\", \"ci/check-citations.py\", \"ci/check-content.py\", \"ci/check-host.py\", \"ci/check-map.py\", \"ci/check-schema-design.py\", \"ci/check-schema-use.py\", \"ci/check-spec-trace.py\", \"ci/check_anthropic.py\", \"ci/check_official.py\", \"ci/check_palantir.py\", \"ci/check_transcripts.py\", \"ci/check_youtube.py\", \"ci/engine.sh\", \"ci/host-run-scope.sh\", \"ci/skips.json\", \"ci/skips.py\", \"ci/tree-checked.sh\", \"content/AGENTS.md\", \"crates/ap/Cargo.toml\", \"crates/ap/build.rs\", \"crates/ap/src/**\", \"deploy/**\", \"deployments/**\", \"engine/**\", \"etc/**\", \"git/**\", \"github/**\", \"host/**\", \"modules/academy-workbench/tools/edu-ops/src/alimtalk.ts\", \"modules/academy-workbench/tools/edu-ops/src/exam.ts\", \"ontology/**\", \"rust-toolchain.toml\", \"scripts/ap-batch-claude\", \"scripts/ap-batch-vertex\", \"scripts/install-ap.sh\", \"scripts/install-content.sh\", \"scripts/install-edu-ops.sh\", \"specs/ap/check.md\", \"specs/ap/deliver.md\", \"specs/ap/door.md\", \"specs/ap/gate.md\", \"specs/ap/merge.md\", \"specs/ap/orchestrate.md\", \"specs/ap/pc-egress.md\", \"specs/ap/policy.md\", \"specs/ap/review.md\", \"specs/ap/roles.md\", \"specs/ap/run-limits.md\", \"specs/ap/run.md\", \"specs/ap/unit-run.md\", \"specs/ap/unit.md\"]') AS g ON (p.pat = g.value OR (p.pat LIKE '%/**' AND substr(g.value, 1, length(p.pat) - 2) = substr(p.pat, 1, length(p.pat) - 2)) OR (g.value LIKE '%/**' AND substr(p.pat, 1, length(g.value) - 2) = substr(g.value, 1, length(g.value) - 2)))) AS guarded,  (SELECT count(DISTINCT x.value) FROM object_unit AS a JOIN (SELECT DISTINCT je.value AS intent_key FROM json_each(:intents) AS je WHERE (CASE WHEN EXISTS (SELECT 1 FROM json_each(:intents) AS je WHERE je.type = 'text' AND je.value = json_extract(:intent, '$.native_key')) THEN 1 ELSE 0 END) = 1 AND je.type = 'text' AND je.value <> '') AS ia ON json_extract(a.intent, '$.native_key') = ia.intent_key JOIN json_each(a.write_set) AS x JOIN object_unit AS b ON a._key < b._key JOIN (SELECT DISTINCT je.value AS intent_key FROM json_each(:intents) AS je WHERE (CASE WHEN EXISTS (SELECT 1 FROM json_each(:intents) AS je WHERE je.type = 'text' AND je.value = json_extract(:intent, '$.native_key')) THEN 1 ELSE 0 END) = 1 AND je.type = 'text' AND je.value <> '') AS ib ON json_extract(b.intent, '$.native_key') = ib.intent_key JOIN json_each(b.write_set) AS y WHERE a.state NOT IN ('merged', 'done', 'dropped') AND b.state NOT IN ('merged', 'done', 'dropped') AND coalesce(a.repository, '') = coalesce(b.repository, '') AND json_extract(a.intent, '$.native_key') <> json_extract(b.intent, '$.native_key') AND (x.value = y.value OR (x.value LIKE '%/**' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) OR (y.value LIKE '%/**' AND substr(x.value, 1, length(y.value) - 2) = substr(y.value, 1, length(y.value) - 2)))) AS shared))"
+  },
+  "sql_design_forest": {
+   "kind": "sql",
+   "description": "Bounded forest overview (<= 4000 bytes) of open waves (<=10 scoped, <=8 unscoped) with header, head row (* ... more:<n>), cross-intent overlap and wait/wait_lead from sql_next_units.",
+   "parameters": {
+    "intent": {
+     "type": "string",
+     "required": false,
+     "description": "Optional intent key to scope the forest."
+    }
+   },
+   "returns": {
+    "array": {
+     "struct": {
+      "row": "string"
+     }
+    }
+   },
+   "answer_bytes": 4000,
+   "sql": "SELECT row FROM (SELECT 0 AS s0, 0 AS s1, '' AS s2, 0 AS s3, 0 AS s4, '' AS s5, 'wave intent lead state mode line live stopped questions overlap wait wait_lead' AS row UNION ALL SELECT 1, 0, '', 0, 0, '', '* ' || CASE WHEN coalesce(:intent, '') = '' THEN '*' ELSE CASE WHEN coalesce(:intent, '') = '' THEN '~' WHEN length(CAST(:intent AS BLOB))<=64 AND length(CAST(:intent AS BLOB))=length(:intent) AND :intent NOT GLOB '*[^A-Za-z0-9._:-]*' THEN :intent ELSE '?' END END || ' ' || CASE WHEN coalesce(:intent, '') = '' THEN '~' ELSE CASE WHEN coalesce((SELECT i.lead_session FROM object_intent AS i WHERE i._key = :intent ORDER BY i._key ASC LIMIT 1), '') = '' THEN '~' WHEN length(CAST((SELECT i.lead_session FROM object_intent AS i WHERE i._key = :intent ORDER BY i._key ASC LIMIT 1) AS BLOB))<=64 AND length(CAST((SELECT i.lead_session FROM object_intent AS i WHERE i._key = :intent ORDER BY i._key ASC LIMIT 1) AS BLOB))=length((SELECT i.lead_session FROM object_intent AS i WHERE i._key = :intent ORDER BY i._key ASC LIMIT 1)) AND (SELECT i.lead_session FROM object_intent AS i WHERE i._key = :intent ORDER BY i._key ASC LIMIT 1) NOT GLOB '*[^A-Za-z0-9._:-]*' THEN (SELECT i.lead_session FROM object_intent AS i WHERE i._key = :intent ORDER BY i._key ASC LIMIT 1) ELSE '?' END END || ' - - - 0 0 ' || min((SELECT count(*) FROM object_question AS q WHERE q.state = 'open' AND q.\"to\" = 'design_lead' AND q.wave IS NULL AND (coalesce(:intent, '') = '' OR json_extract(q.intent, '$.native_key') = :intent OR EXISTS (SELECT 1 FROM object_unit AS qu WHERE qu._key = json_extract(q.unit, '$.native_key') AND json_extract(qu.intent, '$.native_key') = :intent))), 999) || ' 0 more:' || max(0, (SELECT count(*) FROM object_wave AS wc WHERE wc.state IN ('planned', 'running', 'blocked') AND (coalesce(:intent, '') = '' OR json_extract(wc.intent, '$.native_key') = :intent)) - (CASE WHEN coalesce(:intent, '') = '' THEN 8 ELSE 10 END)) || ' ~' UNION ALL SELECT 2, wl.iprio, wl.ik, wl.wprio, wl.wnum, wl.wkey, wl.wave_tok || ' ' || CASE WHEN coalesce(:intent, '') = '' THEN wl.intent_tok ELSE '=' END || ' ' || CASE WHEN coalesce(:intent, '') = '' THEN wl.lead_tok ELSE '=' END || ' ' || wl.state || ' ' || wl.mode || ' ' || wl.line || ' ' || wl.live_n || ' ' || wl.stopped_n || ' ' || wl.q_n || ' ' || wl.overlap_n || ' ' || wl.wait_pair FROM (SELECT * FROM (SELECT w._key AS wkey, CASE WHEN coalesce(w.selector,'')<>'' AND length(CAST(w.selector AS BLOB))<=80 AND length(CAST(w.selector AS BLOB))=length(w.selector) AND w.selector NOT GLOB '*[^A-Za-z0-9._:/-]*' THEN w.selector WHEN length(CAST(w._key AS BLOB))<=80 AND length(CAST(w._key AS BLOB))=length(w._key) AND w._key NOT GLOB '*[^A-Za-z0-9._:/-]*' THEN w._key ELSE '?' END AS wave_tok, coalesce(json_extract(w.intent, '$.native_key'), '') AS ik, CASE WHEN coalesce(json_extract(w.intent, '$.native_key'), '') = '' THEN '~' WHEN length(CAST(json_extract(w.intent, '$.native_key') AS BLOB))<=64 AND length(CAST(json_extract(w.intent, '$.native_key') AS BLOB))=length(json_extract(w.intent, '$.native_key')) AND json_extract(w.intent, '$.native_key') NOT GLOB '*[^A-Za-z0-9._:-]*' THEN json_extract(w.intent, '$.native_key') ELSE '?' END AS intent_tok, coalesce((SELECT i.priority FROM object_intent AS i WHERE i._key = json_extract(w.intent, '$.native_key') ORDER BY i._key ASC LIMIT 1), 99) AS iprio, CASE WHEN coalesce((SELECT i.lead_session FROM object_intent AS i WHERE i._key = json_extract(w.intent, '$.native_key') ORDER BY i._key ASC LIMIT 1), '') = '' THEN '~' WHEN length(CAST((SELECT i.lead_session FROM object_intent AS i WHERE i._key = json_extract(w.intent, '$.native_key') ORDER BY i._key ASC LIMIT 1) AS BLOB))<=64 AND length(CAST((SELECT i.lead_session FROM object_intent AS i WHERE i._key = json_extract(w.intent, '$.native_key') ORDER BY i._key ASC LIMIT 1) AS BLOB))=length((SELECT i.lead_session FROM object_intent AS i WHERE i._key = json_extract(w.intent, '$.native_key') ORDER BY i._key ASC LIMIT 1)) AND (SELECT i.lead_session FROM object_intent AS i WHERE i._key = json_extract(w.intent, '$.native_key') ORDER BY i._key ASC LIMIT 1) NOT GLOB '*[^A-Za-z0-9._:-]*' THEN (SELECT i.lead_session FROM object_intent AS i WHERE i._key = json_extract(w.intent, '$.native_key') ORDER BY i._key ASC LIMIT 1) ELSE '?' END AS lead_tok, w.state AS state, coalesce(nullif(w.mode, ''), '~') AS mode, coalesce(nullif(w.line, ''), 'platform') AS line, w.priority AS wprio, w.number AS wnum, min((SELECT count(*) FROM object_unit AS u WHERE u.state IN ('ready', 'running', 'accepted') AND (json_extract(u.wave_ref, '$.native_key') = w._key OR (u.wave_ref IS NULL AND u.wave = w.number AND json_extract(u.intent, '$.native_key') = json_extract(w.intent, '$.native_key')))), 999) AS live_n, min((SELECT count(*) FROM object_unit AS u WHERE u.state = 'stopped' AND (json_extract(u.wave_ref, '$.native_key') = w._key OR (u.wave_ref IS NULL AND u.wave = w.number AND json_extract(u.intent, '$.native_key') = json_extract(w.intent, '$.native_key')))), 999) AS stopped_n, min((SELECT count(*) FROM object_question AS q WHERE q.state = 'open' AND q.\"to\" = 'design_lead' AND (json_extract(q.wave, '$.native_key') = w._key OR (q.wave IS NULL AND json_extract(q.unit, '$.native_key') IN (SELECT u2._key FROM object_unit AS u2 WHERE json_extract(u2.wave_ref, '$.native_key') = w._key OR (u2.wave_ref IS NULL AND u2.wave = w.number AND json_extract(u2.intent, '$.native_key') = json_extract(w.intent, '$.native_key')))))), 999) AS q_n, min((SELECT count(DISTINCT x.value) FROM object_unit AS a JOIN json_each(a.write_set) AS x JOIN object_unit AS b ON a._key <> b._key JOIN json_each(b.write_set) AS y WHERE a.state IN ('ready', 'running') AND b.state IN ('ready', 'running') AND coalesce(a.repository, '') = coalesce(b.repository, '') AND coalesce(json_extract(a.intent, '$.native_key'), '') <> coalesce(json_extract(b.intent, '$.native_key'), '') AND (json_extract(a.wave_ref, '$.native_key') = w._key OR (a.wave_ref IS NULL AND a.wave = w.number AND json_extract(a.intent, '$.native_key') = json_extract(w.intent, '$.native_key'))) AND (x.value = y.value OR (x.value LIKE '%/**' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) OR (y.value LIKE '%/**' AND substr(x.value, 1, length(y.value) - 2) = substr(y.value, 1, length(y.value) - 2)))), 999) AS overlap_n, coalesce((SELECT CASE WHEN nu.\"constraint\" = 'dependency_not_merged' THEN 'dep:' ELSE 'ws:' END || CASE WHEN length(CAST(nu.blocker AS BLOB))<=80 AND length(CAST(nu.blocker AS BLOB))=length(nu.blocker) AND nu.blocker NOT GLOB '*[^A-Za-z0-9._:/-]*' THEN nu.blocker ELSE '?' END || ' ' || CASE WHEN coalesce((SELECT bi.lead_session FROM object_intent AS bi WHERE bi._key = json_extract(bu.intent, '$.native_key') ORDER BY bi._key ASC LIMIT 1), '') = '' THEN '~' WHEN length(CAST((SELECT bi.lead_session FROM object_intent AS bi WHERE bi._key = json_extract(bu.intent, '$.native_key') ORDER BY bi._key ASC LIMIT 1) AS BLOB))<=64 AND length(CAST((SELECT bi.lead_session FROM object_intent AS bi WHERE bi._key = json_extract(bu.intent, '$.native_key') ORDER BY bi._key ASC LIMIT 1) AS BLOB))=length((SELECT bi.lead_session FROM object_intent AS bi WHERE bi._key = json_extract(bu.intent, '$.native_key') ORDER BY bi._key ASC LIMIT 1)) AND (SELECT bi.lead_session FROM object_intent AS bi WHERE bi._key = json_extract(bu.intent, '$.native_key') ORDER BY bi._key ASC LIMIT 1) NOT GLOB '*[^A-Za-z0-9._:-]*' THEN (SELECT bi.lead_session FROM object_intent AS bi WHERE bi._key = json_extract(bu.intent, '$.native_key') ORDER BY bi._key ASC LIMIT 1) ELSE '?' END FROM (SELECT q.unit AS unit, q.intent AS intent, q.wave AS wave, q.repository AS repository, q.priority AS priority, q.ready_at AS ready_at, CASE WHEN q.hold_key IS NOT NULL OR q.dep_key IS NOT NULL OR q.active_key IS NOT NULL OR q.older_key IS NOT NULL OR q.hard_key IS NOT NULL OR q.soft_key IS NOT NULL AND q.priority > 1 THEN 'wait' ELSE 'start_now' END AS decision, CASE WHEN q.hold_key IS NOT NULL THEN 'held' WHEN q.dep_key IS NOT NULL THEN 'dependency_not_merged' WHEN q.active_key IS NOT NULL THEN 'write_set_overlap' WHEN q.older_key IS NOT NULL THEN 'write_set_wait' WHEN q.hard_key IS NOT NULL THEN 'pool_hard' WHEN q.soft_key IS NOT NULL AND q.priority > 1 THEN 'pool_soft' ELSE '' END AS \"constraint\", CASE WHEN q.hold_key IS NOT NULL THEN q.hold_key WHEN q.dep_key IS NOT NULL THEN q.dep_key WHEN q.active_key IS NOT NULL THEN q.active_key WHEN q.older_key IS NOT NULL THEN q.older_key WHEN q.hard_key IS NOT NULL THEN q.hard_key WHEN q.soft_key IS NOT NULL AND q.priority > 1 THEN q.soft_key ELSE '' END AS blocker, q.queue_pos AS queue_pos FROM (SELECT a.*, (SELECT h._key FROM object_hold AS h WHERE h.status = 'active' AND (json_extract(h.unit, '$.native_key') = a.unit OR (json_extract(h.subject, '$.object_type') = 'unit' AND json_extract(h.subject, '$.native_key') = a.unit) OR (a.intent <> '' AND (json_extract(h.intent, '$.native_key') = a.intent OR (json_extract(h.subject, '$.object_type') = 'intent' AND json_extract(h.subject, '$.native_key') = a.intent))) OR (a.wave <> '' AND json_extract(h.subject, '$.object_type') = 'wave' AND json_extract(h.subject, '$.native_key') = a.wave)) ORDER BY h._key ASC LIMIT 1) AS hold_key, 1 + (SELECT count(*) FROM object_unit AS o WHERE o.state = 'ready' AND coalesce(o.repository, '') <> '' AND (coalesce((SELECT w.priority FROM object_wave AS w WHERE (json_extract(o.wave_ref, '$.native_key') = w._key OR (o.wave_ref IS NULL AND o.wave = w.number AND json_extract(w.intent, '$.native_key') = json_extract(o.intent, '$.native_key'))) ORDER BY w._key ASC LIMIT 1), (SELECT i.priority FROM object_intent AS i WHERE i._key = json_extract(o.intent, '$.native_key') ORDER BY i._key ASC LIMIT 1), 99), coalesce(o.ready_at, ''), o._key) < (a.priority, a.ready_at, a.unit)) AS queue_pos FROM (SELECT u._key AS unit, coalesce(json_extract(u.intent, '$.native_key'), '') AS intent, coalesce((SELECT w._key FROM object_wave AS w WHERE (json_extract(u.wave_ref, '$.native_key') = w._key OR (u.wave_ref IS NULL AND u.wave = w.number AND json_extract(w.intent, '$.native_key') = json_extract(u.intent, '$.native_key'))) ORDER BY w._key ASC LIMIT 1), '') AS wave, u.repository AS repository, coalesce((SELECT w.priority FROM object_wave AS w WHERE (json_extract(u.wave_ref, '$.native_key') = w._key OR (u.wave_ref IS NULL AND u.wave = w.number AND json_extract(w.intent, '$.native_key') = json_extract(u.intent, '$.native_key'))) ORDER BY w._key ASC LIMIT 1), (SELECT i.priority FROM object_intent AS i WHERE i._key = json_extract(u.intent, '$.native_key') ORDER BY i._key ASC LIMIT 1), 99) AS priority, coalesce(u.ready_at, '') AS ready_at, (SELECT json_extract(d.value, '$.native_key') FROM json_each(u.depends_on) AS d WHERE NOT EXISTS (SELECT 1 FROM object_unit AS du WHERE du._key = json_extract(d.value, '$.native_key') AND du.state IN ('merged', 'done')) ORDER BY d.key ASC LIMIT 1) AS dep_key, (SELECT b._key FROM object_unit AS b JOIN json_each(b.write_set) AS y JOIN json_each(u.write_set) AS x WHERE b._key <> u._key AND b.state IN ('running', 'accepted', 'stopped') AND coalesce(b.repository, '') = u.repository AND (x.value = y.value OR (x.value LIKE '%/**' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) OR (y.value LIKE '%/**' AND substr(x.value, 1, length(y.value) - 2) = substr(y.value, 1, length(y.value) - 2))) AND NOT EXISTS (SELECT 1 FROM object_repository AS r JOIN json_each(r.shared_doc_paths) AS l WHERE (r._key = u.repository OR r.name = u.repository) AND (l.value = (CASE WHEN (x.value LIKE '%/**' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) THEN y.value ELSE x.value END) OR (l.value LIKE '%/**' AND substr((CASE WHEN (x.value LIKE '%/**' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) THEN y.value ELSE x.value END), 1, length(l.value) - 2) = substr(l.value, 1, length(l.value) - 2)))) AND NOT EXISTS (SELECT 1 FROM object_repository AS r JOIN json_each(r.generated_paths) AS l WHERE (r._key = u.repository OR r.name = u.repository) AND (l.value = (CASE WHEN (x.value LIKE '%/**' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) THEN y.value ELSE x.value END) OR (l.value LIKE '%/**' AND substr((CASE WHEN (x.value LIKE '%/**' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) THEN y.value ELSE x.value END), 1, length(l.value) - 2) = substr(l.value, 1, length(l.value) - 2)))) ORDER BY b._key ASC LIMIT 1) AS active_key, (SELECT b._key FROM object_unit AS b JOIN json_each(b.write_set) AS y JOIN json_each(u.write_set) AS x WHERE b._key <> u._key AND b.state = 'ready' AND coalesce(b.repository, '') = u.repository AND (x.value = y.value OR (x.value LIKE '%/**' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) OR (y.value LIKE '%/**' AND substr(x.value, 1, length(y.value) - 2) = substr(y.value, 1, length(y.value) - 2))) AND NOT EXISTS (SELECT 1 FROM object_repository AS r JOIN json_each(r.shared_doc_paths) AS l WHERE (r._key = u.repository OR r.name = u.repository) AND (l.value = (CASE WHEN (x.value LIKE '%/**' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) THEN y.value ELSE x.value END) OR (l.value LIKE '%/**' AND substr((CASE WHEN (x.value LIKE '%/**' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) THEN y.value ELSE x.value END), 1, length(l.value) - 2) = substr(l.value, 1, length(l.value) - 2)))) AND NOT EXISTS (SELECT 1 FROM object_repository AS r JOIN json_each(r.generated_paths) AS l WHERE (r._key = u.repository OR r.name = u.repository) AND (l.value = (CASE WHEN (x.value LIKE '%/**' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) THEN y.value ELSE x.value END) OR (l.value LIKE '%/**' AND substr((CASE WHEN (x.value LIKE '%/**' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) THEN y.value ELSE x.value END), 1, length(l.value) - 2) = substr(l.value, 1, length(l.value) - 2)))) AND (coalesce(b.ready_at, ''), b._key) < (coalesce(u.ready_at, ''), u._key) ORDER BY coalesce(b.ready_at, '') ASC, b._key ASC LIMIT 1) AS older_key, (SELECT p._key FROM object_credit_pool AS p WHERE p.provider <> '' AND p.provider IN (coalesce(json_extract(u.implementer, '$.runtime'), ''), coalesce(json_extract(u.verifier, '$.runtime'), '')) AND p.hard_used_pct IS NOT NULL AND p.remaining_pct IS NOT NULL AND 100 - p.remaining_pct >= p.hard_used_pct ORDER BY p._key ASC LIMIT 1) AS hard_key, (SELECT p._key FROM object_credit_pool AS p WHERE p.provider <> '' AND p.provider IN (coalesce(json_extract(u.implementer, '$.runtime'), ''), coalesce(json_extract(u.verifier, '$.runtime'), '')) AND p.soft_used_pct IS NOT NULL AND p.remaining_pct IS NOT NULL AND 100 - p.remaining_pct >= p.soft_used_pct ORDER BY p._key ASC LIMIT 1) AS soft_key FROM object_unit AS u WHERE u.state = 'ready' AND coalesce(u.repository, '') <> '') AS a) AS q ORDER BY q.priority ASC, q.ready_at ASC, q.unit ASC) AS nu JOIN object_unit AS bu ON bu._key = nu.blocker WHERE nu.wave = w._key AND nu.\"constraint\" IN ('dependency_not_merged', 'write_set_overlap', 'write_set_wait') AND coalesce(json_extract(bu.intent, '$.native_key'), '') <> coalesce(json_extract(w.intent, '$.native_key'), '') ORDER BY nu.queue_pos ASC, nu.unit ASC LIMIT 1), '~ ~') AS wait_pair FROM object_wave AS w WHERE w.state IN ('planned', 'running', 'blocked') AND (coalesce(:intent, '') = '' OR json_extract(w.intent, '$.native_key') = :intent)) ORDER BY iprio ASC, ik ASC, wprio ASC, wnum ASC, wkey ASC LIMIT CASE WHEN coalesce(:intent, '') = '' THEN 8 ELSE 10 END) AS wl) ORDER BY s0 ASC, s1 ASC, s2 ASC, s3 ASC, s4 ASC, s5 ASC"
+  },
+  "sql_design_amendments": {
+   "kind": "sql",
+   "description": "Newest departure and choice_where_silent decisions of an intent (direct, wave, or unit), clamped limit 1..10, statement truncated to 200 chars with original byte length.",
+   "parameters": {
+    "intent": {
+     "type": "string",
+     "required": true,
+     "description": "Intent key."
+    },
+    "limit": {
+     "type": "integer",
+     "required": false,
+     "description": "Max rows (clamped 1..10, default 10)."
+    }
+   },
+   "returns": {
+    "array": {
+     "struct": {
+      "decision": "string",
+      "kind": "string",
+      "wave": "string",
+      "unit": "string",
+      "at": "string",
+      "statement": "string",
+      "statement_bytes": "integer"
+     }
+    }
+   },
+   "answer_bytes": 32768,
+   "sql": "SELECT CASE WHEN coalesce(d._key, '') = '' THEN '' WHEN length(CAST(d._key AS BLOB)) <= 80 AND length(CAST(d._key AS BLOB)) = length(d._key) AND instr(d._key, char(0)) = 0 AND d._key NOT GLOB '*[^A-Za-z0-9._:/-]*' THEN d._key ELSE '?' END AS decision, d.kind AS kind, CASE WHEN coalesce(json_extract(d.wave, '$.native_key'), '') = '' THEN '' WHEN length(CAST(json_extract(d.wave, '$.native_key') AS BLOB)) <= 80 AND length(CAST(json_extract(d.wave, '$.native_key') AS BLOB)) = length(json_extract(d.wave, '$.native_key')) AND instr(json_extract(d.wave, '$.native_key'), char(0)) = 0 AND json_extract(d.wave, '$.native_key') NOT GLOB '*[^A-Za-z0-9._:/-]*' THEN json_extract(d.wave, '$.native_key') ELSE '?' END AS wave, CASE WHEN coalesce(json_extract(d.unit, '$.native_key'), '') = '' THEN '' WHEN length(CAST(json_extract(d.unit, '$.native_key') AS BLOB)) <= 80 AND length(CAST(json_extract(d.unit, '$.native_key') AS BLOB)) = length(json_extract(d.unit, '$.native_key')) AND instr(json_extract(d.unit, '$.native_key'), char(0)) = 0 AND json_extract(d.unit, '$.native_key') NOT GLOB '*[^A-Za-z0-9._:/-]*' THEN json_extract(d.unit, '$.native_key') ELSE '?' END AS unit, coalesce(d.at, '') AS at, substr(coalesce(d.statement, ''), 1, 200) AS statement, length(CAST(coalesce(d.statement, '') AS BLOB)) AS statement_bytes FROM object_decision AS d WHERE d.kind IN ('departure', 'choice_where_silent') AND (json_extract(d.intent, '$.native_key') = :intent OR EXISTS (SELECT 1 FROM object_wave AS w WHERE w._key = json_extract(d.wave, '$.native_key') AND json_extract(w.intent, '$.native_key') = :intent) OR EXISTS (SELECT 1 FROM object_unit AS u WHERE u._key = json_extract(d.unit, '$.native_key') AND json_extract(u.intent, '$.native_key') = :intent)) ORDER BY d.at DESC, d._key DESC LIMIT max(1, min(10, coalesce(:limit, 10)))"
+  },
+  "sql_design_ledger": {
+   "kind": "sql",
+   "description": "Design rounds ledger: {asked, answered, open, decisions} where decisions is a JSON array string of {kind, count}; asked/answered/decisions filter by since, open ignores since.",
+   "parameters": {
+    "intent": {
+     "type": "string",
+     "required": false,
+     "description": "Optional intent key."
+    },
+    "since": {
+     "type": "string",
+     "required": false,
+     "description": "Optional UTC timestamp lower bound."
+    }
+   },
+   "returns": {
+    "struct": {
+     "asked": "integer",
+     "answered": "integer",
+     "open": "integer",
+     "decisions": "string"
+    }
+   },
+   "answer_bytes": 4096,
+   "sql": "SELECT (SELECT count(*) FROM object_question AS q WHERE q.\"to\" = 'design_lead' AND (coalesce(:intent, '') = '' OR json_extract(q.intent, '$.native_key') = :intent OR EXISTS (SELECT 1 FROM object_wave AS w WHERE w._key = json_extract(q.wave, '$.native_key') AND json_extract(w.intent, '$.native_key') = :intent) OR EXISTS (SELECT 1 FROM object_unit AS u WHERE u._key = json_extract(q.unit, '$.native_key') AND json_extract(u.intent, '$.native_key') = :intent)) AND (coalesce(:since, '') = '' OR q.asked_at >= :since)) AS asked, (SELECT count(*) FROM object_question AS q WHERE q.\"to\" = 'design_lead' AND (coalesce(:intent, '') = '' OR json_extract(q.intent, '$.native_key') = :intent OR EXISTS (SELECT 1 FROM object_wave AS w WHERE w._key = json_extract(q.wave, '$.native_key') AND json_extract(w.intent, '$.native_key') = :intent) OR EXISTS (SELECT 1 FROM object_unit AS u WHERE u._key = json_extract(q.unit, '$.native_key') AND json_extract(u.intent, '$.native_key') = :intent)) AND q.state = 'answered' AND (coalesce(:since, '') = '' OR q.answered_at >= :since)) AS answered, (SELECT count(*) FROM object_question AS q WHERE q.\"to\" = 'design_lead' AND (coalesce(:intent, '') = '' OR json_extract(q.intent, '$.native_key') = :intent OR EXISTS (SELECT 1 FROM object_wave AS w WHERE w._key = json_extract(q.wave, '$.native_key') AND json_extract(w.intent, '$.native_key') = :intent) OR EXISTS (SELECT 1 FROM object_unit AS u WHERE u._key = json_extract(q.unit, '$.native_key') AND json_extract(u.intent, '$.native_key') = :intent)) AND q.state = 'open') AS open, '[' || coalesce((SELECT group_concat(item, ',') FROM (SELECT '{\"kind\":\"' || d.kind || '\",\"count\":' || count(*) || '}' AS item FROM object_decision AS d WHERE (coalesce(:intent, '') = '' OR json_extract(d.intent, '$.native_key') = :intent OR EXISTS (SELECT 1 FROM object_wave AS w WHERE w._key = json_extract(d.wave, '$.native_key') AND json_extract(w.intent, '$.native_key') = :intent) OR EXISTS (SELECT 1 FROM object_unit AS u WHERE u._key = json_extract(d.unit, '$.native_key') AND json_extract(u.intent, '$.native_key') = :intent)) AND (coalesce(:since, '') = '' OR d.at >= :since) GROUP BY d.kind ORDER BY d.kind ASC)), '') || ']' AS decisions"
+  },
+  "sql_first_units_valid": {
+   "kind": "sql",
+   "description": "Return 1 when every item of list matches ^[A-Za-z0-9._-]{1,80}$, else 0.",
+   "parameters": {
+    "list": {
+     "type": {
+      "array": "string"
+     },
+     "required": true,
+     "description": "The first_units list."
+    }
+   },
+   "returns": "integer",
+   "answer_bytes": 16,
+   "sql": "SELECT CASE WHEN EXISTS (SELECT 1 FROM json_each(:list) WHERE length(CAST(value AS BLOB)) < 1 OR length(CAST(value AS BLOB)) > 80 OR length(CAST(value AS BLOB)) <> length(value) OR instr(value, char(0)) <> 0 OR value GLOB '*[^A-Za-z0-9._-]*') THEN 0 ELSE 1 END"
   }
  },
  "grants": [
@@ -17370,6 +18071,12 @@
     "sql_check_host",
     "sql_ci_flow",
     "sql_cost_by_role",
+    "sql_design_amendments",
+    "sql_design_depth",
+    "sql_design_depth_level",
+    "sql_design_forest",
+    "sql_design_ledger",
+    "sql_first_units_valid",
     "sql_handover_bytes",
     "sql_list_size",
     "sql_list_widest",
@@ -17535,6 +18242,12 @@
     "sql_check_host",
     "sql_ci_flow",
     "sql_cost_by_role",
+    "sql_design_amendments",
+    "sql_design_depth",
+    "sql_design_depth_level",
+    "sql_design_forest",
+    "sql_design_ledger",
+    "sql_first_units_valid",
     "sql_handover_bytes",
     "sql_list_size",
     "sql_list_widest",
@@ -17603,6 +18316,11 @@
     "withdraw_question"
    ],
    "functions": [
+    "sql_design_amendments",
+    "sql_design_depth",
+    "sql_design_depth_level",
+    "sql_design_forest",
+    "sql_design_ledger",
     "sql_open_questions",
     "sql_open_sessions",
     "sql_write_set_overlap"
@@ -18824,6 +19542,62 @@
     {
      "header": "By",
      "property": "requested_by"
+    }
+   ]
+  },
+  "wave_handover": {
+   "object_type": "wave",
+   "args": [
+    "selector"
+   ],
+   "filter": {
+    "all": [
+     {
+      "eq": [
+       "selector",
+       "$selector"
+      ]
+     }
+    ]
+   },
+   "order": [
+    {
+     "property": "number",
+     "direction": "asc"
+    }
+   ],
+   "columns": [
+    {
+     "header": "Selector",
+     "property": "selector"
+    },
+    {
+     "header": "Mode",
+     "property": "mode"
+    },
+    {
+     "header": "Line",
+     "property": "line"
+    },
+    {
+     "header": "Close bar",
+     "property": "close_bar"
+    },
+    {
+     "header": "Stop condition",
+     "property": "stop_condition"
+    },
+    {
+     "header": "Baseline",
+     "property": "baseline"
+    },
+    {
+     "header": "Write paths",
+     "property": "write_paths"
+    },
+    {
+     "header": "First units",
+     "property": "first_units"
     }
    ]
   }
