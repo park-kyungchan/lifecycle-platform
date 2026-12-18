@@ -426,6 +426,7 @@ fn every_service_names_its_role() {
                 | "ap-pg"
                 | "ap-pg-dump"
                 | "ap-store-archive"
+                | "ap-door"
         ) {
             assert!(lines.is_empty(), "{service}");
             continue;
