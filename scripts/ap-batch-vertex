@@ -1624,8 +1624,8 @@ def cmd_collect(args: argparse.Namespace) -> None:
 
 
 def describe_runner() -> dict[str, Any]:
-    """What the runner accepts, from policy batch.vertex.models, ledger, and credit pools.
-    Offline: no network, no token, and no project, bucket or account (rules: R5, R9)."""
+    """What the runner accepts, from batch.vertex.models intersected with SUPPORTED_MODELS,
+    ledger, and credit pools. Offline: no network, no token, and no project, bucket or account (rules: R5, R9)."""
     _, vertex_cfg = load_vertex_policy()
     now = utc_now()
     lp = ledger_path()
