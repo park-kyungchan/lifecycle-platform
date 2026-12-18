@@ -1042,6 +1042,11 @@ fn r3_an_agy_lead_conversation_is_a_lead_run() {
     assert_eq!(line["files"]["agy_read"], 2, "{line}");
     assert_eq!(line["files"]["agy_unreadable"], 1, "{line}");
     assert_eq!(line["files"]["unreadable_lines"], 1, "{line}");
+    assert_eq!(
+        line["unpriced_models"],
+        json!({"gemini-9-unpriced": 1}),
+        "{line}"
+    );
     assert_eq!(line["failed"], json!({}));
     let run = f.run_of("session", "conv-lead");
     for (field, want) in [
@@ -1197,6 +1202,192 @@ fn r3_an_agy_conversation_that_is_no_lead_is_not_read() {
     let claude = f.run_of("session", "s-claude");
     assert_eq!(claude["runtime"], "claude");
     assert_eq!(claude["intent"], oid("intent", "by-claude"));
+}
+
+fn agy_subagent_response(at: &str, conversation: &str) -> Value {
+    json!({
+        "step_index": 4,
+        "type": "GENERIC",
+        "source": "MODEL",
+        "created_at": at,
+        "content": format!(
+            "Created At: {at}\nCompleted At: {at}\nCreated the following subagent:\n{{\n  \"conversationId\": \"{conversation}\",\n  \"logAbsoluteUri\": \"file:///secret/{conversation}/log\"\n}}"
+        )
+    })
+}
+
+// spec: specs/ap/measure.md#R3
+// spec: specs/ap/measure.md#R8
+#[test]
+fn agy_subagents_are_discovered_deduplicated_and_linked_to_parent_intent() {
+    let bed = Bed::new();
+    let mut f = Fake::new(&bed.dir);
+    agy_policy(&bed, &mut f);
+    f.put(
+        "intent",
+        "parent-intent",
+        json!({"lead_session": "conv-lead", "status": "confirmed"}),
+    );
+    let helium = "gemini-helium-high";
+    // Lead spawns sub-1 twice (dedup), sub-missing (absent log), sub-staged (stage owns it),
+    // and emits a shell output line with exit_code referencing sub-shell (ignored).
+    bed.file(
+        &agy_transcript("b", "conv-lead"),
+        &[
+            agy_line("2026-11-18T05:00:00Z", helium, [1000, 0, 200]),
+            agy_subagent_response("2026-11-18T05:01:00Z", "sub-1"),
+            agy_subagent_response("2026-11-18T05:02:00Z", "sub-1"),
+            agy_subagent_response("2026-11-18T05:03:00Z", "sub-missing"),
+            agy_subagent_response("2026-11-18T05:04:00Z", "sub-staged"),
+            json!({
+                "step_index": 5,
+                "type": "GENERIC",
+                "source": "MODEL",
+                "exit_code": 0,
+                "created_at": "2026-11-18T05:05:00Z",
+                "content": "Created the following subagent:\n{\"conversationId\": \"sub-shell\"}"
+            }),
+        ],
+        "2026-11-18T05:06:00Z",
+    );
+    // sub-1 uses gemini-helium-high + an unpriced model, spawns nested sub-2, and references conv-lead (cycle guard).
+    bed.file(
+        &agy_transcript("a", "sub-1"),
+        &[
+            agy_line("2026-11-18T05:10:00Z", helium, [2000, 1000, 400]),
+            agy_line("2026-11-18T05:11:00Z", "gemini-9-sub-unpriced", [50, 0, 10]),
+            agy_subagent_response("2026-11-18T05:12:00Z", "sub-2"),
+            agy_subagent_response("2026-11-18T05:13:00Z", "conv-lead"),
+        ],
+        "2026-11-18T05:14:00Z",
+    );
+    // Nested sub-2.
+    bed.file(
+        &agy_transcript("b", "sub-2"),
+        &[agy_line("2026-11-18T05:20:00Z", helium, [1000, 0, 100])],
+        "2026-11-18T05:21:00Z",
+    );
+    // False-positive transcript from shell output line must never be opened (unparseable if read).
+    let shell_log = bed.dir.at(&agy_transcript("a", "sub-shell"));
+    std::fs::create_dir_all(shell_log.parent().unwrap()).unwrap();
+    std::fs::write(&shell_log, "not json\n").unwrap();
+    touch(&shell_log, "2026-11-18T05:05:01Z");
+    // Stage-owned subagent must remain measured by its stage record.
+    let record = bed.dir.at("units/u-sub/1.implementer.md.run.json");
+    std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+    std::fs::write(
+        &record,
+        json!({"role": "implementer", "runtime": "agy", "model": helium, "session": "sub-staged",
+            "account": bed.dir.path("agy/a"), "cwd": bed.dir.path("elsewhere"),
+            "start": "2026-11-18T06:00:00Z", "end": "2026-11-18T06:10:00Z", "state": "ok", "turns": 1,
+            "tokens": {"input": 100, "output": 20, "cache_read": 0, "cache_creation": 0}})
+        .to_string(),
+    )
+    .unwrap();
+    bed.file(
+        &agy_transcript("a", "sub-staged"),
+        &[agy_line("2026-11-18T06:05:00Z", helium, [999, 0, 999])],
+        "2026-11-18T06:10:00Z",
+    );
+
+    let line = bed.pass(&mut f, "2026-11-18");
+    assert_eq!(line["files"]["agy_read"], 3, "{line}");
+    assert_eq!(line["files"]["agy_missing"], 1, "{line}");
+    assert_eq!(line["files"]["agy_unreadable"], 0, "{line}");
+    assert_eq!(
+        line["unpriced_models"],
+        json!({"gemini-9-sub-unpriced": 1}),
+        "{line}"
+    );
+    assert_eq!(line["failed"], json!({}));
+
+    let lead = f.run_of("session", "conv-lead");
+    assert_eq!(lead["role"], "lead");
+    assert_eq!(lead["intent"], oid("intent", "parent-intent"));
+    // gemini-helium-high: input 1.5, output 7.5, cache_read 0.15 USD per MTok.
+    assert_eq!(day(&lead, "2026-11-18")["usd_micros"], 1500 + 1500);
+
+    let sub1 = f.run_of("session", "sub-1");
+    assert_eq!(sub1["runtime"], "agy");
+    assert_eq!(sub1["role"], "subagent");
+    assert_eq!(sub1["intent"], oid("intent", "parent-intent"));
+    assert_eq!(sub1["account"], "a");
+    assert_eq!(sub1["input_tokens"], 2050);
+    assert_eq!(sub1["cache_read_tokens"], 1000);
+    assert_eq!(sub1["output_tokens"], 410);
+    assert_eq!(
+        day(&sub1, "2026-11-18")["usd_micros"],
+        (2000.0 * 1.5 + 1000.0 * 0.15 + 400.0 * 7.5) as i64
+    );
+
+    let sub2 = f.run_of("session", "sub-2");
+    assert_eq!(sub2["runtime"], "agy");
+    assert_eq!(sub2["role"], "subagent");
+    assert_eq!(sub2["intent"], oid("intent", "parent-intent"));
+    assert_eq!(day(&sub2, "2026-11-18")["usd_micros"], 1500 + 750);
+
+    let staged = f.run_of("session", "sub-staged");
+    assert_eq!(staged["role"], "implementer");
+    assert_eq!(staged["input_tokens"], 100);
+
+    let sent =
+        serde_json::to_string(&(f.calls.iter().map(|(_, b)| b).collect::<Vec<_>>())).unwrap();
+    assert!(
+        !sent.contains("logAbsoluteUri") && !sent.contains("/secret/"),
+        "{sent}"
+    );
+
+    // Second pass is idempotent and does not double-count.
+    let again = bed.pass(&mut f, "2026-11-18");
+    assert_eq!(
+        (
+            &again["runs"]["recorded"],
+            &again["runs"]["extended"],
+            &again["runs"]["measured"]
+        ),
+        (&json!(0), &json!(0), &json!(0)),
+        "{again}"
+    );
+}
+
+// spec: specs/ap/measure.md#R3
+// spec: specs/ap/measure.md#R8
+#[test]
+fn unpriced_models_and_helium_stage_pricing_are_reported() {
+    let bed = Bed::new();
+    let mut f = Fake::new(&bed.dir);
+    let rec_dir = bed.dir.at("units/u-price");
+    std::fs::create_dir_all(&rec_dir).unwrap();
+    std::fs::write(
+        rec_dir.join("1.implementer.md.run.json"),
+        json!({"role": "implementer", "runtime": "agy", "model": "gemini-helium-medium",
+            "session": "s-helium", "account": "a", "cwd": bed.dir.path("work/t"),
+            "start": "2026-11-18T08:00:00Z", "end": "2026-11-18T08:10:00Z", "state": "ok", "turns": 2,
+            "tokens": {"input": 1000, "output": 200, "cache_read": 4000, "cache_creation": 0}})
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        rec_dir.join("2.reviewer.md.run.json"),
+        json!({"role": "reviewer", "runtime": "codex", "model": "gpt-6-luna",
+            "session": "s-luna", "account": "a", "cwd": bed.dir.path("work/t"),
+            "start": "2026-11-18T09:00:00Z", "end": "2026-11-18T09:10:00Z", "state": "ok", "turns": 1,
+            "tokens": {"input": 500, "output": 100, "cache_read": 0, "cache_creation": 0}})
+        .to_string(),
+    )
+    .unwrap();
+
+    let line = bed.pass(&mut f, "2026-11-18");
+    assert_eq!(line["failed"], json!({}));
+    assert_eq!(line["unpriced_models"], json!({"gpt-6-luna": 1}), "{line}");
+    let helium_run = f.run_of("session", "s-helium");
+    // gemini-helium-medium: input 1.5, output 7.5, cache_read 0.15 USD per MTok.
+    assert_eq!(
+        day(&helium_run, "2026-11-18")["usd_micros"],
+        (1000.0 * 1.5 + 200.0 * 7.5 + 4000.0 * 0.15) as i64
+    );
+    let luna_run = f.run_of("session", "s-luna");
+    assert_eq!(day(&luna_run, "2026-11-18")["usd_micros"], 0);
 }
 
 // spec: specs/ap/measure.md#R4
@@ -2147,6 +2338,7 @@ fn r10_cost_by_role_per_merged_unit_and_the_leads_share() {
     assert_eq!(v["usd_a_pr"], 10.0);
     assert_eq!(v["usd_stages_a_pr"], 4.0);
     assert_eq!(v["usd_lead_a_pr"], 6.0);
+    assert_eq!(v["usd_subagent_a_pr"], 0.0);
     assert_eq!(v["lead_share"], 60.0);
     assert_eq!(v["lead_refusals_a_pr"], 3.0);
     assert_eq!(v["api"], json!({"settled_usd": 1.5, "reserved_usd": 0.25}));
@@ -2165,6 +2357,40 @@ fn r10_cost_by_role_per_merged_unit_and_the_leads_share() {
         ),
         (Some(0), &Value::Null, &Value::Null)
     );
+}
+
+// spec: specs/ap/measure.md#R10
+#[test]
+fn r10_cost_separates_subagent_from_lead_share_and_stages() {
+    let bed = Bed::new();
+    let mut f = cost_store(&bed);
+    f.put(
+        "run",
+        "r-subagent",
+        json!({"role": "subagent", "runtime": "agy", "model": "gemini-helium-high",
+            "status": "closed", "state": "session", "session": "sub-1",
+            "started_at": "2026-11-18T10:00:00Z", "measured_at": "2026-11-18T11:00:00Z",
+            "days": [{"day": "2026-11-18", "messages": 2, "usd_micros": 2_000_000}]}),
+    );
+    let v = cost(
+        &mut f,
+        json!({"since": "2026-11-16", "until": "2026-11-22"}),
+    );
+    assert_eq!(v["total_usd"], 12.0);
+    assert_eq!(v["usd_a_pr"], 12.0);
+    assert_eq!(v["usd_stages_a_pr"], 4.0);
+    assert_eq!(v["usd_lead_a_pr"], 6.0);
+    assert_eq!(v["usd_subagent_a_pr"], 2.0);
+    // subagent spend is excluded from the lead_share denominator (6 / (12 - 2) = 60.0%).
+    assert_eq!(v["lead_share"], 60.0);
+    let sub_group = v["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["key"] == "subagent")
+        .unwrap();
+    assert_eq!(sub_group["usd"], 2.0);
+    assert_eq!(sub_group["runs"], 1);
 }
 
 // spec: specs/ap/measure.md#R10
