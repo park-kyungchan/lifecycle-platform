@@ -2682,6 +2682,387 @@ fn r7_a_fourth_review_after_three_repairs_needs_the_users_word() {
     refusal(&mut s, "start", &rn, "review_round_cap", "pull_request");
 }
 
+fn id_of(kind: &str, key: &str) -> Value {
+    json!({"object_type": kind, "namespace": {"instance": "vps://palantirkc", "account": "root"}, "native_key": key})
+}
+fn get_of(kind: &str, key: &str, fields: Value) -> Step {
+    let fields: serde_json::Map<String, Value> = fields
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(k, v)| (k.clone(), json!({"kind": "value", "value": v})))
+        .collect();
+    step(
+        "ont",
+        "get",
+        json!({"id": id_of(kind, key)}),
+        json!({"status": "ok", "result": {"objects": [{"id": id_of(kind, key), "head": "current", "observations": [{"revision": "current", "change": "update", "fields": fields}]}]}}),
+    )
+}
+fn unavailable_get(kind: &str, key: &str) -> Step {
+    let mut s = step(
+        "ont",
+        "get",
+        json!({"id": id_of(kind, key)}),
+        json!({"status": "refused", "code": "unavailable"}),
+    );
+    s.success = false;
+    s
+}
+fn cap_question_apply(decision_key: &str, intent_key: &str, subject: &str, repairs: usize) -> Step {
+    let h = &hash(decision_key.as_bytes())[..32];
+    let q_key = format!("q-cap-{h}");
+    let req_id = format!("rv-q-cap-{h}");
+    let params = json!({
+        "question": id_of("question", &q_key),
+        "intent": id_of("intent", intent_key),
+        "from": "ap-review",
+        "to": "user",
+        "class": "decision",
+        "text": format!("Delegate decision {decision_key} passed the repair cap of {subject} after {repairs} repairs; confirm or revoke."),
+        "default_answer": "confirm",
+        "readback": format!("ont get decision {decision_key}"),
+        "undo": format!("revoke review {decision_key}"),
+    });
+    let mut st = apply("ask_question", req_id, params);
+    st.bytes = serde_json::to_vec(&json!({
+        "status": "ok",
+        "result": {"outcome": "applied", "edits": [{"change": "initial", "id": id_of("question", &q_key)}]},
+    }))
+    .unwrap();
+    st
+}
+
+// spec: specs/ap/review.md#R7
+#[test]
+fn r7_delegated_decision_passes_repair_cap_and_queues_question() {
+    let dec_key = "dec-cap-1";
+    let del_key = "rq-del-1";
+    let intent_key = "my-intent";
+    let intent_id = id_of("intent", intent_key);
+    let mut r = start_request();
+    r["intent"] = intent_id.clone();
+    r["again"] = json!(format!("{dec_key}: delegate approved one more round"));
+
+    let valid_decision = json!({
+        "kind": "approval_with_reason",
+        "basis": "review-cap owner/repo#12\nmore details here",
+        "intent": intent_id,
+        "at": "2026-11-14T09:00:00Z",
+        "request": id_of("request", del_key),
+    });
+    let valid_delegation = json!({
+        "status": "current",
+        "kind": "delegation",
+        "words_verified": true,
+        "route": "intent",
+        "intent": intent_id,
+    });
+    let start_with_intent = || {
+        let mut st = start_apply();
+        st.body["parameters"]["intent"] = intent_id.clone();
+        st
+    };
+
+    // 1. Direct decision.intent + route="intent": queues ask_question BEFORE start_unit_review.
+    let mut s = Script::new(vec![
+        search_reviews(three_repairs()),
+        unavailable_get("request", dec_key),
+        get_of("decision", dec_key, valid_decision.clone()),
+        get_of("request", del_key, valid_delegation.clone()),
+        pr(HEAD, "OPEN", "main"),
+        cap_question_apply(dec_key, intent_key, "owner/repo#12", 3),
+        start_with_intent(),
+    ]);
+    assert_eq!(execute(&mut s, "start", &r).unwrap().1, 0);
+    s.finish();
+
+    // Verify exact ordering: ask_question precedes start_unit_review.
+    let actions: Vec<&str> = s
+        .calls
+        .iter()
+        .filter(|(p, a, _)| p == "ont" && a.first().is_some_and(|x| x == "action"))
+        .map(|(_, _, b)| b["action_type"].as_str().unwrap())
+        .collect();
+    assert_eq!(actions, vec!["ask_question", "start_unit_review"]);
+
+    // 2. decision.wave -> wave.intent + route="subject" + CRLF basis line.
+    let mut via_wave = valid_decision.clone();
+    via_wave.as_object_mut().unwrap().remove("intent");
+    via_wave["wave"] = id_of("wave", "w-1");
+    via_wave["basis"] = json!("review-cap owner/repo#12\r\nsecond line");
+    let mut subject_delegation = valid_delegation.clone();
+    subject_delegation.as_object_mut().unwrap().remove("intent");
+    subject_delegation["route"] = json!("subject");
+    subject_delegation["subject"] = intent_id.clone();
+    let mut s = Script::new(vec![
+        search_reviews(three_repairs()),
+        unavailable_get("request", dec_key),
+        get_of("decision", dec_key, via_wave),
+        get_of("wave", "w-1", json!({"intent": intent_id})),
+        get_of("request", del_key, subject_delegation),
+        pr(HEAD, "OPEN", "main"),
+        cap_question_apply(dec_key, intent_key, "owner/repo#12", 3),
+        start_with_intent(),
+    ]);
+    assert_eq!(execute(&mut s, "start", &r).unwrap().1, 0);
+    s.finish();
+
+    // 3. question_exists alone is idempotent and proceeds to start_unit_review.
+    let mut exists_q = cap_question_apply(dec_key, intent_key, "owner/repo#12", 3);
+    exists_q.success = false;
+    exists_q.bytes = serde_json::to_vec(&json!({
+        "status": "refused",
+        "code": "submission_criteria",
+        "failed": ["question_exists"],
+    }))
+    .unwrap();
+    let mut s = Script::new(vec![
+        search_reviews(three_repairs()),
+        unavailable_get("request", dec_key),
+        get_of("decision", dec_key, valid_decision.clone()),
+        get_of("request", del_key, valid_delegation.clone()),
+        pr(HEAD, "OPEN", "main"),
+        exists_q,
+        start_with_intent(),
+    ]);
+    assert_eq!(execute(&mut s, "start", &r).unwrap().1, 0);
+    s.finish();
+
+    // 4. question_exists alongside another refusal code is NOT treated as idempotent.
+    let mut mixed_q = cap_question_apply(dec_key, intent_key, "owner/repo#12", 3);
+    mixed_q.success = false;
+    mixed_q.bytes = serde_json::to_vec(&json!({
+        "status": "refused",
+        "code": "submission_criteria",
+        "failed": ["question_exists", "intent_unknown"],
+    }))
+    .unwrap();
+    let mut s = Script::new(vec![
+        search_reviews(three_repairs()),
+        unavailable_get("request", dec_key),
+        get_of("decision", dec_key, valid_decision.clone()),
+        get_of("request", del_key, valid_delegation.clone()),
+        pr(HEAD, "OPEN", "main"),
+        mixed_q,
+    ]);
+    let e = execute(&mut s, "start", &r).unwrap_err();
+    assert_eq!((e.code, e.field.as_str()), ("store_refused", "apply"));
+    s.finish();
+
+    // 5. review_head_differs after delegated check passes queues NO question.
+    let mut s = Script::new(vec![
+        search_reviews(three_repairs()),
+        unavailable_get("request", dec_key),
+        get_of("decision", dec_key, valid_decision),
+        get_of("request", del_key, valid_delegation),
+        pr(BASE, "OPEN", "main"),
+    ]);
+    refusal(&mut s, "start", &r, "review_head_differs", "head");
+}
+
+// spec: specs/ap/review.md#R7
+#[test]
+fn r7_delegated_decision_refusals_apply_nothing() {
+    let dec_key = "dec-cap-bad";
+    let del_key = "rq-del-bad";
+    let intent_key = "my-intent";
+    let intent_id = id_of("intent", intent_key);
+
+    let mut req = start_request();
+    req["intent"] = intent_id.clone();
+    req["again"] = json!(format!("{dec_key}: try again"));
+
+    let base_dec = json!({
+        "kind": "approval_with_reason",
+        "basis": "review-cap owner/repo#12",
+        "intent": intent_id,
+        "at": "2026-11-14T09:00:00Z",
+        "request": id_of("request", del_key),
+    });
+    let base_del = json!({
+        "status": "current",
+        "kind": "delegation",
+        "words_verified": true,
+        "route": "intent",
+        "intent": intent_id,
+    });
+    let with = |obj: &Value, extra: Value| {
+        let mut o = obj.clone();
+        o.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        o
+    };
+
+    // Neither a request nor a decision -> unknown_request.
+    let mut s = Script::new(vec![
+        search_reviews(three_repairs()),
+        unavailable_get("request", dec_key),
+        unavailable_get("decision", dec_key),
+    ]);
+    let detail = refusal(&mut s, "start", &req, "review_round_cap", "again");
+    assert_eq!(detail["again"], "unknown_request");
+
+    // Wrong kind / wrong basis -> not_a_delegated_decision (no extra store reads).
+    for (dec, label) in [
+        (with(&base_dec, json!({"kind": "departure"})), "wrong kind"),
+        (
+            with(&base_dec, json!({"basis": "review-cap owner/repo#99"})),
+            "wrong pr",
+        ),
+        (with(&base_dec, json!({"basis": ""})), "empty basis"),
+        (
+            with(
+                &base_dec,
+                json!({"basis": "other\nreview-cap owner/repo#12"}),
+            ),
+            "not first line",
+        ),
+        (
+            with(
+                &base_dec,
+                json!({"basis": "review-cap owner/repo#12 extra"}),
+            ),
+            "trailing text",
+        ),
+    ] {
+        let mut s = Script::new(vec![
+            search_reviews(three_repairs()),
+            unavailable_get("request", dec_key),
+            get_of("decision", dec_key, dec),
+        ]);
+        let detail = refusal(&mut s, "start", &req, "review_round_cap", "again");
+        assert_eq!(detail["again"], "not_a_delegated_decision", "{label}");
+    }
+
+    // Review with no intent cannot take the delegated path -> not_routed_here.
+    let mut no_intent_req = req.clone();
+    no_intent_req.as_object_mut().unwrap().remove("intent");
+    let mut s = Script::new(vec![
+        search_reviews(three_repairs()),
+        unavailable_get("request", dec_key),
+        get_of("decision", dec_key, base_dec.clone()),
+    ]);
+    let detail = refusal(&mut s, "start", &no_intent_req, "review_round_cap", "again");
+    assert_eq!(detail["again"], "not_routed_here");
+
+    // Decision intent mismatch -> not_routed_here.
+    let mut s = Script::new(vec![
+        search_reviews(three_repairs()),
+        unavailable_get("request", dec_key),
+        get_of(
+            "decision",
+            dec_key,
+            with(&base_dec, json!({"intent": id_of("intent", "other")})),
+        ),
+    ]);
+    let detail = refusal(&mut s, "start", &req, "review_round_cap", "again");
+    assert_eq!(detail["again"], "not_routed_here");
+
+    // Decision wave missing or wrong intent -> not_routed_here.
+    let mut wave_dec = base_dec.clone();
+    wave_dec.as_object_mut().unwrap().remove("intent");
+    wave_dec["wave"] = id_of("wave", "w-other");
+    let mut s = Script::new(vec![
+        search_reviews(three_repairs()),
+        unavailable_get("request", dec_key),
+        get_of("decision", dec_key, wave_dec.clone()),
+        get_of(
+            "wave",
+            "w-other",
+            json!({"intent": id_of("intent", "other")}),
+        ),
+    ]);
+    let detail = refusal(&mut s, "start", &req, "review_round_cap", "again");
+    assert_eq!(detail["again"], "not_routed_here");
+    let mut s = Script::new(vec![
+        search_reviews(three_repairs()),
+        unavailable_get("request", dec_key),
+        get_of("decision", dec_key, wave_dec),
+        unavailable_get("wave", "w-other"),
+    ]);
+    let detail = refusal(&mut s, "start", &req, "review_round_cap", "again");
+    assert_eq!(detail["again"], "not_routed_here");
+
+    // decision.at <= newest repair closed_at -> decided_before_the_newest_repair.
+    for at in ["2026-11-14T08:00:00Z", "2026-11-14T07:59:59Z"] {
+        let mut s = Script::new(vec![
+            search_reviews(three_repairs()),
+            unavailable_get("request", dec_key),
+            get_of("decision", dec_key, with(&base_dec, json!({"at": at}))),
+        ]);
+        let detail = refusal(&mut s, "start", &req, "review_round_cap", "again");
+        assert_eq!(detail["again"], "decided_before_the_newest_repair", "{at}");
+    }
+
+    // decision.request absent or unavailable -> delegation_not_current.
+    let mut no_req_dec = base_dec.clone();
+    no_req_dec.as_object_mut().unwrap().remove("request");
+    let mut s = Script::new(vec![
+        search_reviews(three_repairs()),
+        unavailable_get("request", dec_key),
+        get_of("decision", dec_key, no_req_dec),
+    ]);
+    let detail = refusal(&mut s, "start", &req, "review_round_cap", "again");
+    assert_eq!(detail["again"], "delegation_not_current");
+    let mut s = Script::new(vec![
+        search_reviews(three_repairs()),
+        unavailable_get("request", dec_key),
+        get_of("decision", dec_key, base_dec.clone()),
+        unavailable_get("request", del_key),
+    ]);
+    let detail = refusal(&mut s, "start", &req, "review_round_cap", "again");
+    assert_eq!(detail["again"], "delegation_not_current");
+
+    // decision.request not current / wrong kind / unverified -> delegation_not_current.
+    for (del, label) in [
+        (with(&base_del, json!({"status": "superseded"})), "status"),
+        (with(&base_del, json!({"kind": "order"})), "kind"),
+        (
+            with(&base_del, json!({"words_verified": false})),
+            "unverified",
+        ),
+    ] {
+        let mut s = Script::new(vec![
+            search_reviews(three_repairs()),
+            unavailable_get("request", dec_key),
+            get_of("decision", dec_key, base_dec.clone()),
+            get_of("request", del_key, del),
+        ]);
+        let detail = refusal(&mut s, "start", &req, "review_round_cap", "again");
+        assert_eq!(detail["again"], "delegation_not_current", "{label}");
+    }
+
+    // decision.request aside or routed elsewhere -> not_routed_here.
+    for (del, label) in [
+        (with(&base_del, json!({"route": "aside"})), "aside"),
+        (
+            with(
+                &base_del,
+                json!({"route": "intent", "intent": id_of("intent", "other")}),
+            ),
+            "other intent",
+        ),
+        (
+            with(
+                &base_del,
+                json!({"route": "subject", "subject": id_of("intent", "other")}),
+            ),
+            "other subject",
+        ),
+    ] {
+        let mut s = Script::new(vec![
+            search_reviews(three_repairs()),
+            unavailable_get("request", dec_key),
+            get_of("decision", dec_key, base_dec.clone()),
+            get_of("request", del_key, del),
+        ]);
+        let detail = refusal(&mut s, "start", &req, "review_round_cap", "again");
+        assert_eq!(detail["again"], "not_routed_here", "{label}");
+    }
+}
+
 // ---- Dependabot admission (specs/ap/review.md R9) ----------------------------------------------
 
 /// The work root of one test: `<root>/work/example/prompt.md` holds the prompt of the request.

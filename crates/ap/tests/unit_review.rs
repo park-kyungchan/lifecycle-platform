@@ -837,6 +837,14 @@ impl F {
                 self.modify(kind, &key, json!({set: p["digest"]}));
                 json!([{"change": "update", "id": oid(kind, &key)}])
             }
+            "ask_question" => {
+                let key = p["question"]["native_key"].as_str().unwrap().to_owned();
+                if self.objects.contains_key(&k("question", &key)) {
+                    return reply(false, &criteria(vec!["question_exists"]));
+                }
+                self.put("question", &key, p.clone());
+                json!([{"change": "initial", "id": oid("question", &key)}])
+            }
             "record_host_readings" => {
                 // The PC's reading of `ap run`'s probe claims `dispatch` (run.md R76, roles.md R3).
                 assert_eq!(
@@ -5237,6 +5245,145 @@ fn r34_hard_three_round_review_cap_for_pages_and_plans_with_again_override() {
     );
     let v = keyed_ok(&mut pf, &me);
     assert_eq!(v["kind"], "plan");
+}
+
+// spec: specs/ap/unit-review.md#R34
+#[test]
+fn r34_plan_look_delegated_decision_passes_cap_and_queues_question_idempotently() {
+    use sha2::{Digest, Sha256};
+    let mut pf = F::new();
+    plan_fixture(&mut pf);
+    let me = ["--intent", "widgets", "--session", "lead-1"];
+    for (n, at) in [
+        "2030-01-01T01:00:00Z",
+        "2030-01-01T02:00:00Z",
+        "2030-01-01T03:00:00Z",
+    ]
+    .iter()
+    .enumerate()
+    {
+        pf.put(
+            "review",
+            &format!("plan-repair-{n}"),
+            json!({"kind": "plan", "intent": oid("intent", "widgets"), "status": "closed",
+                "verdict": "repair", "head": "1".repeat(64), "started_at": at, "closed_at": at}),
+        );
+    }
+    pf.put(
+        "request",
+        "rq-del-ok",
+        json!({"words": "Delegated to design lead", "kind": "delegation", "status": "current",
+            "words_verified": true, "route": "intent", "intent": oid("intent", "widgets")}),
+    );
+    pf.put(
+        "request",
+        "rq-del-stale",
+        json!({"words": "Old delegation", "kind": "delegation", "status": "superseded",
+            "words_verified": true, "route": "intent", "intent": oid("intent", "widgets")}),
+    );
+    pf.put(
+        "decision",
+        "dec-plan-bad-basis",
+        json!({"kind": "approval_with_reason", "basis": "review-cap owner/repo#12",
+            "intent": oid("intent", "widgets"), "at": "2030-01-01T04:00:00Z",
+            "request": oid("request", "rq-del-ok")}),
+    );
+    pf.put(
+        "decision",
+        "dec-plan-old",
+        json!({"kind": "approval_with_reason", "basis": "review-cap intent:widgets",
+            "intent": oid("intent", "widgets"), "at": "2030-01-01T03:00:00Z",
+            "request": oid("request", "rq-del-ok")}),
+    );
+    pf.put(
+        "decision",
+        "dec-plan-stale-del",
+        json!({"kind": "approval_with_reason", "basis": "review-cap intent:widgets",
+            "intent": oid("intent", "widgets"), "at": "2030-01-01T04:00:00Z",
+            "request": oid("request", "rq-del-stale")}),
+    );
+    pf.put(
+        "decision",
+        "dec-plan-other",
+        json!({"kind": "approval_with_reason", "basis": "review-cap intent:widgets",
+            "intent": oid("intent", "other"), "at": "2030-01-01T04:00:00Z",
+            "request": oid("request", "rq-del-ok")}),
+    );
+    pf.put(
+        "decision",
+        "dec-plan-ok",
+        json!({"kind": "approval_with_reason", "basis": "review-cap intent:widgets\none more look",
+            "intent": oid("intent", "widgets"), "at": "2030-01-01T04:00:00Z",
+            "request": oid("request", "rq-del-ok")}),
+    );
+
+    let before = spent(&pf);
+    for (dec, why) in [
+        ("dec-plan-bad-basis", "not_a_delegated_decision"),
+        ("dec-plan-old", "decided_before_the_newest_repair"),
+        ("dec-plan-stale-del", "delegation_not_current"),
+        ("dec-plan-other", "not_routed_here"),
+    ] {
+        let again = [&me[..], &["--again", dec]].concat();
+        let e = keyed(&mut pf, &again).unwrap_err();
+        assert_eq!(code(&e), ("review_round_cap".into(), "again".into()));
+        assert_eq!(e.detail["again"], why, "{dec}");
+        assert_eq!(spent(&pf), before);
+    }
+    assert!(pf.bodies("apply", "ask_question").is_empty());
+
+    // Passing delegated decision queues ask_question BEFORE start_unit_review.
+    let again = [
+        &me[..],
+        &["--again", "dec-plan-ok: delegate allowed one more look"],
+    ]
+    .concat();
+    let p = keyed_ok(&mut pf, &again);
+    assert_eq!(p["kind"], "plan");
+    let q_hash = format!("{:x}", Sha256::digest(b"dec-plan-ok"));
+    let q_key = format!("q-cap-{}", &q_hash[..32]);
+    let qs = pf.bodies("apply", "ask_question");
+    assert_eq!(qs.len(), 1);
+    assert_eq!(qs[0]["parameters"]["question"], oid("question", &q_key));
+    assert_eq!(qs[0]["parameters"]["intent"], oid("intent", "widgets"));
+    assert_eq!(qs[0]["parameters"]["from"], "ap-unit-review");
+    assert_eq!(qs[0]["parameters"]["to"], "user");
+    assert_eq!(qs[0]["parameters"]["class"], "decision");
+    assert_eq!(
+        qs[0]["parameters"]["text"],
+        "Delegate decision dec-plan-ok passed the repair cap of intent:widgets after 3 repairs; confirm or revoke."
+    );
+    assert_eq!(qs[0]["parameters"]["default_answer"], "confirm");
+    assert_eq!(
+        qs[0]["parameters"]["readback"],
+        "ont get decision dec-plan-ok"
+    );
+    assert_eq!(qs[0]["parameters"]["undo"], "revoke review dec-plan-ok");
+    assert!(
+        qs[0]["request_id"]
+            .as_str()
+            .is_some_and(|id| id.ends_with("-q-cap"))
+    );
+
+    // Ordering check: ask_question call occurred before start_unit_review apply.
+    let applies: Vec<&str> = pf
+        .calls
+        .iter()
+        .filter(|(p, a, _)| p == "ont" && a.starts_with(&["action".into(), "apply".into()]))
+        .map(|(_, _, b)| b["action_type"].as_str().unwrap())
+        .collect();
+    let ask_pos = applies.iter().position(|a| *a == "ask_question").unwrap();
+    let start_pos = applies
+        .iter()
+        .position(|a| *a == "start_unit_review")
+        .unwrap();
+    assert!(ask_pos < start_pos, "{applies:?}");
+
+    // Second pass with the same decision hits `question_exists` and still succeeds idempotently.
+    pf.tick(5);
+    let p2 = keyed_ok(&mut pf, &again);
+    assert_eq!(p2["kind"], "plan");
+    assert_eq!(pf.bodies("apply", "ask_question").len(), 2);
 }
 
 // spec: specs/ap/unit-review.md#R35
