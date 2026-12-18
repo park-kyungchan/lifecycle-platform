@@ -581,7 +581,7 @@ class Scratch(Bed):
     def test_any_other_name_is_refused_before_any_statement(self):
         for verb in ("scratch-create", "scratch-drop"):
             for name in ("corpus", "postgres", "rehearse_", "Rehearse_x", "rehearse_X", 'rehearse_a"; DROP',
-                         "rehearse_a-b", "xrehearse_a", "rehearse_" + "a" * 55):
+                         "rehearse_a-b", "xrehearse_a", "rehearse_a\n", "rehearse_" + "a" * 55):
                 code, out, _ = self.ap_pg(verb, name)
                 self.assertEqual((code, out["ok"], out["error"]), (2, False, "name_refused"), (verb, name))
             for args in ((), ("rehearse_a", "rehearse_b")):

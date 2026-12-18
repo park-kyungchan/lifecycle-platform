@@ -274,8 +274,8 @@ fn rewrite_glob(
     ))
 }
 
-/// If `t` is exactly `CAST(expr AS BLOB)`, return the token slice for `expr`.
-fn cast_blob_expr(t: &[Tok]) -> Option<&[Tok]> {
+/// If `t` is exactly `CAST(expr AS BLOB)`, return the token offset and slice for `expr`.
+fn cast_blob_expr(t: &[Tok]) -> Option<(usize, &[Tok])> {
     let first = sig(t, 0)?;
     let last = prev_sig(t, t.len())?;
     if word(t, Some(first)).as_deref() != Some("cast") {
@@ -303,7 +303,9 @@ fn cast_blob_expr(t: &[Tok]) -> Option<&[Tok]> {
     let at = as_at?;
     let mut ty = inner[at + 1..].iter().filter(|x| **x != Tok::Space);
     match (ty.next(), ty.next()) {
-        (Some(Tok::Word(w)), None) if w.eq_ignore_ascii_case("blob") => Some(&inner[..at]),
+        (Some(Tok::Word(w)), None) if w.eq_ignore_ascii_case("blob") => {
+            Some((open + 1, &inner[..at]))
+        }
         _ => None,
     }
 }
@@ -510,8 +512,8 @@ fn close(t: &[Tok], open: usize) -> Result<usize, SelectRefusal> {
     }
     Err(prepare("unbalanced parentheses"))
 }
-/// The arguments of a call: the tokens between commas at depth 0.
-fn split_args(t: &[Tok]) -> Vec<&[Tok]> {
+/// The arguments of a call: `(start_offset, slice)` between commas at depth 0.
+fn split_args_off(t: &[Tok]) -> Vec<(usize, &[Tok])> {
     if sig(t, 0).is_none() {
         return Vec::new();
     }
@@ -521,14 +523,18 @@ fn split_args(t: &[Tok]) -> Vec<&[Tok]> {
             Tok::Punct(p) if p == "(" => depth += 1,
             Tok::Punct(p) if p == ")" => depth -= 1,
             Tok::Punct(p) if p == "," && depth == 0 => {
-                args.push(&t[from..i]);
+                args.push((from, &t[from..i]));
                 from = i + 1;
             }
             _ => {}
         }
     }
-    args.push(&t[from..]);
+    args.push((from, &t[from..]));
     args
+}
+/// The arguments of a call: the tokens between commas at depth 0.
+fn split_args(t: &[Tok]) -> Vec<&[Tok]> {
+    split_args_off(t).into_iter().map(|(_, s)| s).collect()
 }
 /// The one string literal an argument is, or `None`.
 fn only_literal(t: &[Tok]) -> Option<&str> {
@@ -629,6 +635,737 @@ struct Rewrite {
     boolean: BTreeMap<String, BTreeSet<String>>,
     /// The names whose `.key` the text names (R17).
     keyed: BTreeSet<String>,
+    /// Global token index of a hoisted view ref -> its materialized CTE name.
+    hoisted: BTreeMap<usize, String>,
+}
+
+/// Planned `WITH "<cte>" AS MATERIALIZED (SELECT <cols> FROM "<pg>"."<view>")`
+/// clauses for correlated and repeated non-PK expression-subquery view refs.
+struct CtePlan {
+    ctes: Vec<(String, String, BTreeSet<String>)>,
+    sites: BTreeMap<usize, String>,
+}
+
+struct ScopeInfo {
+    parent: Option<(usize, usize)>,
+    is_derived_from: bool,
+    correlated: bool,
+    has_natural: bool,
+    aliases: BTreeMap<(usize, String), Option<usize>>,
+    wheres: BTreeMap<usize, Vec<(usize, usize)>>,
+    select_stars: BTreeSet<usize>,
+    qual_stars: Vec<(usize, String)>,
+    qual_refs: Vec<(usize, String, String)>,
+    unqual_idents: Vec<(usize, String)>,
+}
+
+impl ScopeInfo {
+    fn new(parent: Option<(usize, usize)>, is_derived_from: bool) -> Self {
+        Self {
+            parent,
+            is_derived_from,
+            correlated: false,
+            has_natural: false,
+            aliases: BTreeMap::new(),
+            wheres: BTreeMap::new(),
+            select_stars: BTreeSet::new(),
+            qual_stars: Vec::new(),
+            qual_refs: Vec::new(),
+            unqual_idents: Vec::new(),
+        }
+    }
+}
+
+struct TableOcc {
+    tok_idx: usize,
+    view: String,
+    scope: usize,
+    branch: usize,
+    eff: String,
+    is_pk_pinned: bool,
+    select_all: bool,
+    cols: BTreeSet<String>,
+}
+
+/// All columns exposed by every view (`object_<T>` and `link_<L>`) of `schema`.
+fn view_columns(schema: &Schema) -> BTreeMap<String, BTreeSet<String>> {
+    let mut out = BTreeMap::new();
+    for (ty, obj) in &schema.object_types {
+        let mut cols: BTreeSet<String> = ["_key", "_revision", "_sequence", "_scope"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        cols.extend(obj.properties.keys().cloned());
+        out.insert(format!("object_{ty}"), cols);
+    }
+    for link in schema.link_types.keys() {
+        let cols: BTreeSet<String> = ["_from_key", "_to_type", "_to_key"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        out.insert(format!("link_{link}"), cols);
+    }
+    out
+}
+
+fn sig_before(t: &[Tok], mut i: usize, end: usize) -> Option<usize> {
+    while i < end {
+        if t.get(i) != Some(&Tok::Space) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn prev_sig_from(t: &[Tok], i: usize, start: usize) -> Option<usize> {
+    if i <= start {
+        return None;
+    }
+    t.get(start..i)?
+        .iter()
+        .rposition(|x| *x != Tok::Space)
+        .map(|k| start + k)
+}
+
+fn parse_optional_alias(t: &[Tok], from: usize, end: usize) -> (Option<String>, usize) {
+    let mut j = sig_before(t, from, end);
+    let has_as = word(t, j).as_deref() == Some("as");
+    if has_as {
+        j = j.and_then(|k| sig_before(t, k + 1, end));
+    }
+    match j.and_then(|idx| t.get(idx).map(|tok| (idx, tok))) {
+        Some((idx, Tok::Word(w)))
+            if has_as || !AFTER_TABLE.contains(&w.to_ascii_lowercase().as_str()) =>
+        {
+            (Some(w.to_ascii_lowercase()), idx + 1)
+        }
+        Some((idx, Tok::Ident(s))) => (Some(s.to_ascii_lowercase()), idx + 1),
+        _ => (None, from),
+    }
+}
+
+fn is_non_col_word(lw: &str) -> bool {
+    KEYWORDS.contains(&lw)
+        || AFTER_TABLE.contains(&lw)
+        || matches!(
+            lw,
+            "true" | "false" | "distinctrow" | "nulls" | "first" | "last"
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_scope_tokens(
+    t: &[Tok],
+    start: usize,
+    end: usize,
+    scope: usize,
+    branch: &mut usize,
+    next_branch: &mut usize,
+    rel_depth: usize,
+    mut st: Clause,
+    view_cols: &BTreeMap<String, BTreeSet<String>>,
+    scopes: &mut Vec<ScopeInfo>,
+    occs: &mut Vec<TableOcc>,
+) {
+    let mut i = start;
+    let mut operand = false;
+    let mut prev_was_as = false;
+    let mut open_where: Option<(usize, usize)> = None;
+    let close_where = |ow: &mut Option<(usize, usize)>, at: usize, scopes: &mut [ScopeInfo]| {
+        if let Some((b, ws)) = ow.take() {
+            scopes[scope].wheres.entry(b).or_default().push((ws, at));
+        }
+    };
+    while i < end {
+        let Some(tok) = t.get(i) else { break };
+        if *tok == Tok::Space {
+            i += 1;
+            continue;
+        }
+        let prev_is_dot = is_punct(t, prev_sig_from(t, i, start), ".");
+        if st.expect_table {
+            match tok {
+                Tok::Punct(p) if p == "(" => {
+                    let Ok(end_p) = close(t, i) else { break };
+                    let first = sig_before(t, i + 1, end_p);
+                    if word(t, first).as_deref() == Some("select") {
+                        let child = scopes.len();
+                        scopes.push(ScopeInfo::new(Some((scope, *branch)), true));
+                        let mut cb = 0usize;
+                        let mut cnb = 0usize;
+                        scan_scope_tokens(
+                            t,
+                            i + 1,
+                            end_p,
+                            child,
+                            &mut cb,
+                            &mut cnb,
+                            0,
+                            Clause::default(),
+                            view_cols,
+                            scopes,
+                            occs,
+                        );
+                        let (alias, next_i) = parse_optional_alias(t, end_p + 1, end);
+                        if let Some(a) = alias {
+                            scopes[scope].aliases.insert((*branch, a), None);
+                        }
+                        i = next_i;
+                    } else {
+                        let mut b_local = *branch;
+                        scan_scope_tokens(
+                            t,
+                            i + 1,
+                            end_p,
+                            scope,
+                            &mut b_local,
+                            next_branch,
+                            rel_depth + 1,
+                            Clause {
+                                in_from: true,
+                                expect_table: true,
+                                cross: false,
+                                join_on: false,
+                            },
+                            view_cols,
+                            scopes,
+                            occs,
+                        );
+                        let (alias, next_i) = parse_optional_alias(t, end_p + 1, end);
+                        if let Some(a) = alias {
+                            scopes[scope].aliases.insert((*branch, a), None);
+                        }
+                        i = next_i;
+                    }
+                    st.expect_table = false;
+                    operand = true;
+                    prev_was_as = false;
+                    continue;
+                }
+                Tok::Word(_) | Tok::Ident(_) => {
+                    let name = match tok {
+                        Tok::Ident(s) => s.clone(),
+                        Tok::Word(w) => w.to_ascii_lowercase(),
+                        _ => unreachable!(),
+                    };
+                    let next = sig_before(t, i + 1, end);
+                    if is_punct(t, next, "(") {
+                        let open = next.unwrap_or(i);
+                        let Ok(end_p) = close(t, open) else { break };
+                        let mut b_local = *branch;
+                        scan_scope_tokens(
+                            t,
+                            open + 1,
+                            end_p,
+                            scope,
+                            &mut b_local,
+                            next_branch,
+                            rel_depth + 1,
+                            Clause::default(),
+                            view_cols,
+                            scopes,
+                            occs,
+                        );
+                        let (alias, next_i) = parse_optional_alias(t, end_p + 1, end);
+                        let eff = alias.unwrap_or_else(|| name.to_ascii_lowercase());
+                        scopes[scope].aliases.insert((*branch, eff), None);
+                        i = next_i;
+                    } else if is_punct(t, next, ".") {
+                        i += 1;
+                    } else {
+                        let (alias, next_i) = parse_optional_alias(t, i + 1, end);
+                        if view_cols.contains_key(&name) {
+                            let eff = alias.unwrap_or_else(|| name.clone());
+                            let occ_idx = occs.len();
+                            occs.push(TableOcc {
+                                tok_idx: i,
+                                view: name,
+                                scope,
+                                branch: *branch,
+                                eff: eff.clone(),
+                                is_pk_pinned: false,
+                                select_all: false,
+                                cols: BTreeSet::new(),
+                            });
+                            scopes[scope].aliases.insert((*branch, eff), Some(occ_idx));
+                        }
+                        i = next_i;
+                    }
+                    st.expect_table = false;
+                    operand = true;
+                    prev_was_as = false;
+                    continue;
+                }
+                _ => {
+                    st.expect_table = false;
+                }
+            }
+        }
+        match tok {
+            Tok::Str(_) | Tok::Num(_) | Tok::Param(_) => {
+                operand = true;
+                prev_was_as = false;
+            }
+            Tok::Punct(p) => {
+                operand = p == "(";
+                match p.as_str() {
+                    "(" => {
+                        let Ok(end_p) = close(t, i) else { break };
+                        let first = sig_before(t, i + 1, end_p);
+                        if word(t, first).as_deref() == Some("select") {
+                            let child = scopes.len();
+                            scopes.push(ScopeInfo::new(Some((scope, *branch)), false));
+                            let mut cb = 0usize;
+                            let mut cnb = 0usize;
+                            scan_scope_tokens(
+                                t,
+                                i + 1,
+                                end_p,
+                                child,
+                                &mut cb,
+                                &mut cnb,
+                                0,
+                                Clause::default(),
+                                view_cols,
+                                scopes,
+                                occs,
+                            );
+                        } else {
+                            let mut b_local = *branch;
+                            scan_scope_tokens(
+                                t,
+                                i + 1,
+                                end_p,
+                                scope,
+                                &mut b_local,
+                                next_branch,
+                                rel_depth + 1,
+                                Clause::default(),
+                                view_cols,
+                                scopes,
+                                occs,
+                            );
+                        }
+                        i = end_p + 1;
+                        operand = true;
+                        prev_was_as = false;
+                        continue;
+                    }
+                    "," => {
+                        if st.in_from {
+                            st.expect_table = true;
+                        }
+                    }
+                    "*" if rel_depth == 0 && !st.in_from && open_where.is_none() => {
+                        let prev = prev_sig_from(t, i, start);
+                        let is_select_star = is_punct(t, prev, ",")
+                            || matches!(
+                                word(t, prev).as_deref(),
+                                Some("select" | "distinct" | "all")
+                            );
+                        if is_select_star {
+                            scopes[scope].select_stars.insert(*branch);
+                        }
+                    }
+                    _ => {}
+                }
+                prev_was_as = false;
+            }
+            Tok::Word(w) => {
+                let lw = w.to_ascii_lowercase();
+                let next = sig_before(t, i + 1, end);
+                if operand && !prev_is_dot && lw == "is" {
+                    let not = next.filter(|_| word(t, next).as_deref() == Some("not"));
+                    let after = not.map_or(next, |n| sig_before(t, n + 1, end));
+                    if word(t, after).as_deref() == Some("distinct") {
+                        let from = after.and_then(|d| sig_before(t, d + 1, end));
+                        if word(t, from).as_deref() == Some("from") {
+                            operand = false;
+                            prev_was_as = false;
+                            i = from.unwrap_or(i) + 1;
+                            continue;
+                        }
+                    }
+                }
+                if !prev_is_dot && is_punct(t, next, ".") {
+                    let dot = next.unwrap_or(i);
+                    let after_dot = sig_before(t, dot + 1, end);
+                    if is_punct(t, after_dot, "*") {
+                        scopes[scope].qual_stars.push((*branch, lw));
+                        i = after_dot.unwrap_or(dot) + 1;
+                        operand = true;
+                        prev_was_as = false;
+                        continue;
+                    }
+                    if let Some(col_idx) = after_dot
+                        && !is_punct(t, sig_before(t, col_idx + 1, end), "(")
+                        && let Some(col) = name_at(t, Some(col_idx))
+                    {
+                        scopes[scope].qual_refs.push((*branch, lw, col));
+                        i = col_idx + 1;
+                        operand = true;
+                        prev_was_as = false;
+                        continue;
+                    }
+                }
+                if !prev_was_as && !prev_is_dot && !is_punct(t, next, "(") && !is_non_col_word(&lw)
+                {
+                    scopes[scope].unqual_idents.push((*branch, lw.clone()));
+                }
+                if !prev_was_as && !prev_is_dot && st.in_from && lw == "natural" {
+                    scopes[scope].has_natural = true;
+                }
+                if rel_depth == 0 {
+                    match lw.as_str() {
+                        "select" => {
+                            close_where(&mut open_where, i, scopes);
+                            if i != sig_before(t, start, end).unwrap_or(start) {
+                                *next_branch += 1;
+                                *branch = *next_branch;
+                            }
+                            st = Clause::default();
+                        }
+                        "from" => (st.in_from, st.expect_table) = (true, true),
+                        "join" if st.in_from => st.expect_table = true,
+                        "where" => {
+                            close_where(&mut open_where, i, scopes);
+                            (st.in_from, st.expect_table) = (false, false);
+                            open_where = Some((*branch, i + 1));
+                        }
+                        _ if END_FROM.contains(&lw.as_str()) => {
+                            close_where(&mut open_where, i, scopes);
+                            (st.in_from, st.expect_table) = (false, false);
+                        }
+                        _ => {}
+                    }
+                } else if lw == "from" {
+                    (st.in_from, st.expect_table) = (true, true);
+                } else if lw == "join" && st.in_from {
+                    st.expect_table = true;
+                } else if END_FROM.contains(&lw.as_str()) {
+                    (st.in_from, st.expect_table) = (false, false);
+                }
+                prev_was_as = lw == "as";
+                operand = !KEYWORDS.contains(&lw.as_str())
+                    || matches!(lw.as_str(), "end" | "null")
+                    || prev_is_dot;
+            }
+            Tok::Ident(s) => {
+                let ls = s.to_ascii_lowercase();
+                let next = sig_before(t, i + 1, end);
+                if !prev_is_dot && is_punct(t, next, ".") {
+                    let dot = next.unwrap_or(i);
+                    let after_dot = sig_before(t, dot + 1, end);
+                    if is_punct(t, after_dot, "*") {
+                        scopes[scope].qual_stars.push((*branch, ls));
+                        i = after_dot.unwrap_or(dot) + 1;
+                        operand = true;
+                        prev_was_as = false;
+                        continue;
+                    }
+                    if let Some(col_idx) = after_dot
+                        && !is_punct(t, sig_before(t, col_idx + 1, end), "(")
+                        && let Some(col) = name_at(t, Some(col_idx))
+                    {
+                        scopes[scope].qual_refs.push((*branch, ls, col));
+                        i = col_idx + 1;
+                        operand = true;
+                        prev_was_as = false;
+                        continue;
+                    }
+                }
+                if !prev_was_as && !prev_is_dot && !is_punct(t, next, "(") {
+                    scopes[scope].unqual_idents.push((*branch, ls));
+                }
+                operand = true;
+                prev_was_as = false;
+            }
+            Tok::Space => unreachable!(),
+        }
+        i += 1;
+    }
+    if rel_depth == 0 {
+        close_where(&mut open_where, end, scopes);
+    }
+}
+
+/// Whether `t[ws..we]` contains a standalone top-level conjunctive predicate
+/// `<eff>._key = <param|str|num>` and no top-level `OR` (outside parens/`CASE`).
+fn where_pins_pk(t: &[Tok], ws: usize, we: usize, eff: &str) -> bool {
+    let mut i = ws;
+    let mut depth = 0usize;
+    let mut case_depth = 0usize;
+    let mut pinned = false;
+    while i < we {
+        let Some(tok) = t.get(i) else { break };
+        match tok {
+            Tok::Punct(p) if p == "(" => {
+                depth += 1;
+                i += 1;
+                continue;
+            }
+            Tok::Punct(p) if p == ")" => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+                continue;
+            }
+            Tok::Word(w) if depth == 0 => {
+                let lw = w.to_ascii_lowercase();
+                if lw == "case" {
+                    case_depth += 1;
+                    i += 1;
+                    continue;
+                }
+                if lw == "end" {
+                    case_depth = case_depth.saturating_sub(1);
+                    i += 1;
+                    continue;
+                }
+                if case_depth == 0 && lw == "or" {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        if depth == 0
+            && case_depth == 0
+            && let Some(alias) = name_at(t, Some(i))
+            && alias == eff
+        {
+            let before = prev_sig_from(t, i, ws);
+            let before_ok = before.is_none() || word(t, before).as_deref() == Some("and");
+            if before_ok
+                && let Some(dot) = sig_before(t, i + 1, we)
+                && is_punct(t, Some(dot), ".")
+                && let Some(col) = sig_before(t, dot + 1, we)
+                && name_at(t, Some(col)).as_deref() == Some("_key")
+                && let Some(op) = sig_before(t, col + 1, we)
+                && (is_punct(t, Some(op), "=") || is_punct(t, Some(op), "=="))
+                && let Some(rhs) = sig_before(t, op + 1, we)
+                && matches!(t.get(rhs), Some(Tok::Param(_) | Tok::Str(_) | Tok::Num(_)))
+            {
+                let after = sig_before(t, rhs + 1, we);
+                if after.is_none() || word(t, after).as_deref() == Some("and") {
+                    pinned = true;
+                }
+            }
+        }
+        i += 1;
+    }
+    pinned
+}
+
+fn resolve_alias(
+    scopes: &[ScopeInfo],
+    mut scope: usize,
+    mut branch: usize,
+    alias: &str,
+) -> Option<(usize, Option<usize>)> {
+    loop {
+        if let Some(&target) = scopes[scope].aliases.get(&(branch, alias.to_string())) {
+            return Some((scope, target));
+        }
+        let (p_scope, p_branch) = scopes[scope].parent?;
+        scope = p_scope;
+        branch = p_branch;
+    }
+}
+
+/// Analyze the token stream of a `SELECT` and plan `MATERIALIZED` CTEs for
+/// schema views referenced inside correlated or repeated non-PK expression
+/// subqueries. Never fails; invalid SQL is still refused by `Rewrite`.
+fn plan_view_ctes(schema: &Schema, t: &[Tok]) -> CtePlan {
+    let view_cols = view_columns(schema);
+    let mut scopes = vec![ScopeInfo::new(None, false)];
+    let mut occs = Vec::new();
+    let mut b = 0usize;
+    let mut nb = 0usize;
+    scan_scope_tokens(
+        t,
+        0,
+        t.len(),
+        0,
+        &mut b,
+        &mut nb,
+        0,
+        Clause::default(),
+        &view_cols,
+        &mut scopes,
+        &mut occs,
+    );
+
+    // Resolve qualified references: mark correlated ancestor chain and collect columns.
+    for s in 0..scopes.len() {
+        let qual_refs = std::mem::take(&mut scopes[s].qual_refs);
+        for (br, ident, col) in qual_refs {
+            if let Some((decl_scope, target)) = resolve_alias(&scopes, s, br, &ident) {
+                let mut cur = s;
+                while cur != decl_scope {
+                    scopes[cur].correlated = true;
+                    let Some((p, _)) = scopes[cur].parent else {
+                        break;
+                    };
+                    cur = p;
+                }
+                if let Some(occ_idx) = target {
+                    let view = &occs[occ_idx].view;
+                    if view_cols.get(view).is_some_and(|cols| cols.contains(&col)) {
+                        occs[occ_idx].cols.insert(col);
+                    }
+                }
+            }
+        }
+        let qual_stars = std::mem::take(&mut scopes[s].qual_stars);
+        for (br, ident) in qual_stars {
+            if let Some((_, Some(occ_idx))) = resolve_alias(&scopes, s, br, &ident) {
+                occs[occ_idx].select_all = true;
+            }
+        }
+    }
+
+    // Mark SELECT * tables and match unqualified column identifiers per branch.
+    let mut by_scope_branch: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
+    for (idx, occ) in occs.iter().enumerate() {
+        by_scope_branch
+            .entry((occ.scope, occ.branch))
+            .or_default()
+            .push(idx);
+    }
+    for s in 0..scopes.len() {
+        for &br in &scopes[s].select_stars {
+            if let Some(idxs) = by_scope_branch.get(&(s, br)) {
+                for &idx in idxs {
+                    occs[idx].select_all = true;
+                }
+            }
+        }
+        let unqual = std::mem::take(&mut scopes[s].unqual_idents);
+        for (br, ident) in unqual {
+            let mut matched_here = false;
+            if let Some(idxs) = by_scope_branch.get(&(s, br)) {
+                for &idx in idxs {
+                    let view = &occs[idx].view;
+                    if view_cols
+                        .get(view)
+                        .is_some_and(|cols| cols.contains(&ident))
+                    {
+                        occs[idx].cols.insert(ident.clone());
+                        matched_here = true;
+                    }
+                }
+            }
+            if !matched_here {
+                let mut cur = scopes[s].parent;
+                while let Some((ps, pb)) = cur {
+                    let mut matched = false;
+                    if let Some(idxs) = by_scope_branch.get(&(ps, pb)) {
+                        for &idx in idxs {
+                            let view = &occs[idx].view;
+                            if view_cols
+                                .get(view)
+                                .is_some_and(|cols| cols.contains(&ident))
+                            {
+                                occs[idx].cols.insert(ident.clone());
+                                matched = true;
+                            }
+                        }
+                    }
+                    if matched {
+                        break;
+                    }
+                    cur = scopes[ps].parent;
+                }
+            }
+        }
+    }
+
+    let is_expr_subquery = |s: usize| {
+        scopes[s].parent.is_some() && !scopes[s].is_derived_from && !scopes[s].has_natural
+    };
+    for occ in &mut occs {
+        if is_expr_subquery(occ.scope)
+            && let Some(spans) = scopes[occ.scope].wheres.get(&occ.branch)
+        {
+            occ.is_pk_pinned = spans
+                .iter()
+                .any(|&(ws, we)| where_pins_pk(t, ws, we, &occ.eff));
+        }
+    }
+
+    let mut non_pk_scopes: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+    for occ in &occs {
+        if is_expr_subquery(occ.scope) && !occ.is_pk_pinned {
+            non_pk_scopes
+                .entry(occ.view.clone())
+                .or_default()
+                .insert(occ.scope);
+        }
+    }
+    let mut by_view: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (idx, occ) in occs.iter().enumerate() {
+        if is_expr_subquery(occ.scope)
+            && !occ.is_pk_pinned
+            && (scopes[occ.scope].correlated
+                || non_pk_scopes
+                    .get(&occ.view)
+                    .is_some_and(|set| set.len() >= 2))
+        {
+            by_view.entry(occ.view.clone()).or_default().push(idx);
+        }
+    }
+    if by_view.is_empty() {
+        return CtePlan {
+            ctes: Vec::new(),
+            sites: BTreeMap::new(),
+        };
+    }
+
+    let mut used_names: BTreeSet<String> = t
+        .iter()
+        .filter_map(|tok| match tok {
+            Tok::Word(w) | Tok::Ident(w) => Some(w.to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect();
+    let mut next_id = 0usize;
+    let mut ctes = Vec::new();
+    let mut sites = BTreeMap::new();
+    for (view, idxs) in by_view {
+        let mut cols = BTreeSet::new();
+        for &idx in &idxs {
+            if occs[idx].select_all {
+                if let Some(all) = view_cols.get(&view) {
+                    cols.extend(all.iter().cloned());
+                }
+                break;
+            }
+            cols.extend(occs[idx].cols.iter().cloned());
+        }
+        if cols.is_empty() {
+            cols.insert(
+                if view.starts_with("object_") {
+                    "_key"
+                } else {
+                    "_from_key"
+                }
+                .to_string(),
+            );
+        }
+        let cte_name = loop {
+            let cand = format!("_ont_cte_{next_id}");
+            next_id += 1;
+            if !used_names.contains(&cand) {
+                break cand;
+            }
+        };
+        used_names.insert(cte_name.clone());
+        for idx in idxs {
+            sites.insert(occs[idx].tok_idx, cte_name.clone());
+        }
+        ctes.push((cte_name, view, cols));
+    }
+    CtePlan { ctes, sites }
 }
 
 /// The base scalar of a property type, through a value type.
@@ -721,14 +1458,14 @@ fn keyed_names(t: &[Tok]) -> BTreeSet<String> {
         .collect()
 }
 
-/// The name and the argument tokens of a call that is the whole of `t`.
-fn whole_call(t: &[Tok]) -> Option<(String, &[Tok])> {
+/// The name, inner token offset, and argument tokens of a call that is the whole of `t`.
+fn whole_call_off(t: &[Tok]) -> Option<(String, usize, &[Tok])> {
     let first = sig(t, 0)?;
     let open = sig(t, first + 1).filter(|o| is_punct(t, Some(*o), "("))?;
     let end = close(t, open).ok()?;
     let name = word(t, Some(first))?;
     (sig(t, end + 1).is_none() && !KEYWORDS.contains(&name.as_str()))
-        .then(|| (name, &t[open + 1..end]))
+        .then(|| (name, open + 1, &t[open + 1..end]))
 }
 
 #[derive(Default)]
@@ -741,11 +1478,11 @@ struct Clause {
 
 impl Rewrite {
     /// The tokens of one depth; each parenthesis is a depth of its own.
-    fn seq(&self, t: &[Tok]) -> Result<String, SelectRefusal> {
-        self.seq_with(t, Clause::default())
+    fn seq(&self, t: &[Tok], offset: usize) -> Result<String, SelectRefusal> {
+        self.seq_with(t, offset, Clause::default())
     }
 
-    fn seq_with(&self, t: &[Tok], mut st: Clause) -> Result<String, SelectRefusal> {
+    fn seq_with(&self, t: &[Tok], offset: usize, mut st: Clause) -> Result<String, SelectRefusal> {
         let (mut out, mut operand, mut i) = (String::new(), false, 0);
         let mut prev = String::new();
         // Open CASEs of this depth (true when searched), BETWEENs awaiting
@@ -756,7 +1493,7 @@ impl Rewrite {
                 prev.clear();
             }
             if st.expect_table && *tok != Tok::Space {
-                i = self.table(t, i, &mut out)?;
+                i = self.table(t, i, offset, &mut out)?;
                 st.expect_table = false;
                 if std::mem::take(&mut st.join_on)
                     && !matches!(word(t, sig(t, i)).as_deref(), Some("on" | "using"))
@@ -788,7 +1525,10 @@ impl Rewrite {
                     match p.as_str() {
                         "(" => {
                             let end = close(t, i)?;
-                            out.push_str(&format!("({})", self.seq(&t[i + 1..end])?));
+                            out.push_str(&format!(
+                                "({})",
+                                self.seq(&t[i + 1..end], offset + i + 1)?
+                            ));
                             i = end;
                         }
                         ")" => return Err(prepare("unbalanced parentheses")),
@@ -827,7 +1567,7 @@ impl Rewrite {
                     if is_punct(t, next, "(") && !KEYWORDS.contains(&lw.as_str()) && !as_operator {
                         let open = next.unwrap_or(i);
                         let end = close(t, open)?;
-                        out.push_str(&self.call(&lw, &t[open + 1..end])?);
+                        out.push_str(&self.call(&lw, &t[open + 1..end], offset + open + 1)?);
                         i = end + 1;
                         operand = true;
                         continue;
@@ -835,7 +1575,7 @@ impl Rewrite {
                     if lw == "cast" && is_punct(t, next, "(") {
                         let open = next.unwrap_or(i);
                         let end = close(t, open)?;
-                        out.push_str(&self.cast(&t[open + 1..end])?);
+                        out.push_str(&self.cast(&t[open + 1..end], offset + open + 1)?);
                         (operand, i) = (true, end + 1);
                         continue;
                     }
@@ -934,18 +1674,26 @@ impl Rewrite {
     }
 
     /// One table of a FROM clause, its alias, and what follows (R17).
-    fn table(&self, t: &[Tok], i: usize, out: &mut String) -> Result<usize, SelectRefusal> {
+    fn table(
+        &self,
+        t: &[Tok],
+        i: usize,
+        offset: usize,
+        out: &mut String,
+    ) -> Result<usize, SelectRefusal> {
         let mut func = None;
+        let mut hoisted_view: Option<String> = None;
         let mut i = match &t[i] {
             Tok::Punct(p) if p == "(" => {
                 let end = close(t, i)?;
                 let inner = &t[i + 1..end];
                 let first = sig(inner, 0).ok_or_else(|| prepare("a table is expected"))?;
                 let body = if word(inner, Some(first)).as_deref() == Some("select") {
-                    self.seq(inner)?
+                    self.seq(inner, offset + i + 1)?
                 } else {
                     self.seq_with(
                         inner,
+                        offset + i + 1,
                         Clause {
                             in_from: true,
                             expect_table: true,
@@ -975,14 +1723,19 @@ impl Rewrite {
                     }
                     let open = next.unwrap_or(i);
                     let end = close(t, open)?;
-                    func = Some(self.json_each(&t[open + 1..end])?);
+                    func = Some(self.json_each(&t[open + 1..end], offset + open + 1)?);
                     end + 1
                 } else {
                     if !self.views.contains(&name) {
                         return Err(denied("read", &name));
                     }
                     self.read.borrow_mut().insert(name.clone());
-                    out.push_str(&format!("{}.{}", self.schema, quoted(&pg_ident(&name))));
+                    if let Some(cte_name) = self.hoisted.get(&(offset + i)) {
+                        out.push_str(&quoted(cte_name));
+                        hoisted_view = Some(name);
+                    } else {
+                        out.push_str(&format!("{}.{}", self.schema, quoted(&pg_ident(&name))));
+                    }
                     i + 1
                 }
             }
@@ -1018,6 +1771,8 @@ impl Rewrite {
         if let (Some(a), Some(j)) = (&alias, j) {
             out.push_str(&format!(" AS {a}"));
             i = j + 1;
+        } else if let Some(view_name) = hoisted_view {
+            out.push_str(&format!(" AS {}", quoted(&pg_ident(&view_name))));
         }
         if func.is_some() && !keyed {
             out.push_str(if alias.is_some() {
@@ -1030,7 +1785,7 @@ impl Rewrite {
     }
 
     /// `CAST(x AS type)` with SQLite's type names (R19).
-    fn cast(&self, inner: &[Tok]) -> Result<String, SelectRefusal> {
+    fn cast(&self, inner: &[Tok], offset: usize) -> Result<String, SelectRefusal> {
         let at = (0..inner.len())
             .rev()
             .find(|k| word(inner, Some(*k)).as_deref() == Some("as"))
@@ -1050,17 +1805,20 @@ impl Rewrite {
             "blob" => "bytea",
             other => return Err(prepare(format!("CAST to {other} is not supported"))),
         };
-        Ok(format!("CAST({} AS {ty})", self.seq(&inner[..at])?.trim()))
+        Ok(format!(
+            "CAST({} AS {ty})",
+            self.seq(&inner[..at], offset)?.trim()
+        ))
     }
 
     /// `json_each(x[, path])`: the elements of a JSON array as text.
-    fn json_each(&self, inner: &[Tok]) -> Result<String, SelectRefusal> {
-        let raw = split_args(inner);
+    fn json_each(&self, inner: &[Tok], offset: usize) -> Result<String, SelectRefusal> {
+        let raw = split_args_off(inner);
         let x = match raw.as_slice() {
-            [x] => format!("CAST({} AS jsonb)", self.seq(x)?.trim()),
-            [x, p] => format!(
+            [(xo, x)] => format!("CAST({} AS jsonb)", self.seq(x, offset + xo)?.trim()),
+            [(xo, x), (_, p)] => format!(
                 "(CAST({} AS jsonb) #> {})",
-                self.seq(x)?.trim(),
+                self.seq(x, offset + xo)?.trim(),
                 json_path(p)?
             ),
             _ => return Err(prepare("json_each takes one or two arguments")),
@@ -1112,81 +1870,85 @@ impl Rewrite {
     /// The argument of `sum`, `avg` or `total` when it is a `json_extract`,
     /// or a `coalesce` or `ifnull` with a `json_extract` among its
     /// arguments: each such `json_extract` as `numeric` (R18).
-    fn numeric(&self, arg: &[Tok]) -> Result<Option<String>, SelectRefusal> {
-        let extract = |a: &[Tok]| -> Result<Option<String>, SelectRefusal> {
-            match whole_call(a) {
-                Some((n, inner)) if n == "json_extract" => match split_args(inner).as_slice() {
-                    [x, p] => Ok(Some(format!(
-                        "CAST(CAST({} AS jsonb) #>> {} AS numeric)",
-                        self.seq(x)?.trim(),
-                        json_path(p)?
-                    ))),
-                    _ => Ok(None),
-                },
+    fn numeric(&self, arg: &[Tok], offset: usize) -> Result<Option<String>, SelectRefusal> {
+        let extract = |a: &[Tok], a_off: usize| -> Result<Option<String>, SelectRefusal> {
+            match whole_call_off(a) {
+                Some((n, inner_off, inner)) if n == "json_extract" => {
+                    match split_args_off(inner).as_slice() {
+                        [(xo, x), (_, p)] => Ok(Some(format!(
+                            "CAST(CAST({} AS jsonb) #>> {} AS numeric)",
+                            self.seq(x, a_off + inner_off + xo)?.trim(),
+                            json_path(p)?
+                        ))),
+                        _ => Ok(None),
+                    }
+                }
                 _ => Ok(None),
             }
         };
-        if let Some(x) = extract(arg)? {
+        if let Some(x) = extract(arg, offset)? {
             return Ok(Some(x));
         }
-        let Some((n, inner)) = whole_call(arg) else {
+        let Some((n, inner_off, inner)) = whole_call_off(arg) else {
             return Ok(None);
         };
-        let parts = split_args(inner);
+        let parts = split_args_off(inner);
         if !(n == "coalesce" || (n == "ifnull" && parts.len() == 2)) {
             return Ok(None);
         }
         let mut fired = false;
         let mut out = Vec::new();
-        for p in parts {
-            match extract(p)? {
+        for (po, p) in parts {
+            let p_off = offset + inner_off + po;
+            match extract(p, p_off)? {
                 Some(x) => {
                     fired = true;
                     out.push(x);
                 }
-                None => out.push(self.seq(p)?.trim().to_string()),
+                None => out.push(self.seq(p, p_off)?.trim().to_string()),
             }
         }
         Ok(fired.then(|| format!("coalesce({})", out.join(", "))))
     }
 
     /// A call of a function of `SQL_FUNCTIONS` (R18).
-    fn call(&self, name: &str, inner: &[Tok]) -> Result<String, SelectRefusal> {
+    fn call(&self, name: &str, inner: &[Tok], offset: usize) -> Result<String, SelectRefusal> {
         if !SQL_FUNCTIONS.contains(&name) {
             return Err(denied("function", name));
         }
-        let raw = split_args(inner);
+        let raw_off = split_args_off(inner);
+        let raw: Vec<&[Tok]> = raw_off.iter().map(|(_, s)| *s).collect();
         if name == "instr"
-            && let [haystack, needle] = raw.as_slice()
+            && let [(ho, haystack), (_, needle)] = raw_off.as_slice()
             && is_char_zero(needle)
         {
             // PostgreSQL text and jsonb cannot contain NUL bytes, so instr(x, char(0))
             // is NULL when x is NULL and 0 for every other representable value.
-            let x = self.seq(haystack)?.trim().to_string();
+            let x = self.seq(haystack, offset + ho)?.trim().to_string();
             return Ok(format!("CASE WHEN ({x}) IS NULL THEN NULL ELSE 0 END"));
         }
         if name == "length"
-            && let [arg] = raw.as_slice()
-            && let Some(expr) = cast_blob_expr(arg)
+            && let [(ao, arg)] = raw_off.as_slice()
+            && let Some((eo, expr)) = cast_blob_expr(arg)
         {
             // SQLite length(CAST(x AS BLOB)) measures UTF-8 byte length; PG bytea::text
             // emits hex escapes, so convert text to UTF-8 bytes with convert_to instead.
-            let x = self.seq(expr)?.trim().to_string();
+            let x = self.seq(expr, offset + ao + eo)?.trim().to_string();
             return Ok(format!(
                 "octet_length(convert_to(CAST({x} AS text), 'UTF8'))"
             ));
         }
-        if let ("sum" | "avg" | "total", [arg]) = (name, raw.as_slice())
-            && let Some(x) = self.numeric(arg)?
+        if let ("sum" | "avg" | "total", [(ao, arg)]) = (name, raw_off.as_slice())
+            && let Some(x) = self.numeric(arg, offset + ao)?
         {
             return Ok(match name {
                 "total" => format!("CAST(coalesce(sum({x}), 0) AS double precision)"),
                 _ => format!("{name}({x})"),
             });
         }
-        let args = raw
+        let args = raw_off
             .iter()
-            .map(|a| self.seq(a).map(|s| s.trim().to_string()))
+            .map(|(ao, a)| self.seq(a, offset + ao).map(|s| s.trim().to_string()))
             .collect::<Result<Vec<_>, _>>()?;
         let a = |k: usize| args.get(k).map(String::as_str).unwrap_or_default();
         let all = args.join(", ");
@@ -1312,8 +2074,10 @@ pub fn translate_select_views(
         .map(|t| format!("object_{t}"))
         .chain(schema.link_types.keys().map(|l| format!("link_{l}")))
         .collect();
+    let cte_plan = plan_view_ctes(schema, &t);
+    let schema_q = quoted(pg_schema);
     let rewrite = Rewrite {
-        schema: quoted(pg_schema),
+        schema: schema_q.clone(),
         views,
         slots: params
             .iter()
@@ -1323,7 +2087,29 @@ pub fn translate_select_views(
         read: RefCell::new(BTreeSet::new()),
         boolean: boolean_columns(schema, &t),
         keyed: keyed_names(&t),
+        hoisted: cte_plan.sites,
     };
-    let sql = rewrite.seq(&t)?.trim().to_string();
+    let body = rewrite.seq(&t, 0)?.trim().to_string();
+    let sql = if cte_plan.ctes.is_empty() {
+        body
+    } else {
+        let defs: Vec<String> = cte_plan
+            .ctes
+            .iter()
+            .map(|(cte_name, view, cols)| {
+                let col_list = cols
+                    .iter()
+                    .map(|c| quoted(c))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "{} AS MATERIALIZED (SELECT {col_list} FROM {schema_q}.{})",
+                    quoted(cte_name),
+                    quoted(&pg_ident(view))
+                )
+            })
+            .collect();
+        format!("WITH {} {body}", defs.join(", "))
+    };
     Ok((TranslatedSql { sql, params }, rewrite.read.into_inner()))
 }

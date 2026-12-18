@@ -649,7 +649,7 @@ fn rewrites_every_corpus_and_work_function() {
     assert_eq!(
         translate_select(schema, pg, sql, order).unwrap(),
         TranslatedSql {
-            sql: "SELECT count(*) AS count FROM \"corpus\".\"object_search_release\" AS r WHERE r.status = 'published' AND ($1 IS NULL OR r._key != (CAST($1 AS jsonb) #>> '{native_key}')) AND NOT EXISTS (SELECT 1 FROM \"corpus\".\"object_search_release\" AS newer WHERE newer.status = 'published' AND (CAST(newer.replaces AS jsonb) #>> '{native_key}') = r._key)".into(),
+            sql: "WITH \"_ont_cte_0\" AS MATERIALIZED (SELECT \"replaces\", \"status\" FROM \"corpus\".\"object_search_release\") SELECT count(*) AS count FROM \"corpus\".\"object_search_release\" AS r WHERE r.status = 'published' AND ($1 IS NULL OR r._key != (CAST($1 AS jsonb) #>> '{native_key}')) AND NOT EXISTS (SELECT 1 FROM \"_ont_cte_0\" AS newer WHERE newer.status = 'published' AND (CAST(newer.replaces AS jsonb) #>> '{native_key}') = r._key)".into(),
             params: vec!["except".into()],
         }
     );
@@ -973,7 +973,7 @@ fn json_each_key_is_the_zero_based_index() {
     );
     let next = repo_function("sql_next_units");
     assert!(
-        next.sql.contains("(SELECT (CAST(d.value AS jsonb) #>> '{native_key}') FROM LATERAL (SELECT d.value, d.ordinality - 1 AS key FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(CAST(u.depends_on AS jsonb)) = 'array' THEN CAST(u.depends_on AS jsonb) ELSE CAST('[]' AS jsonb) END) WITH ORDINALITY AS d(value, ordinality)) AS d WHERE NOT EXISTS (SELECT 1 FROM \"work\".\"object_unit\" AS du WHERE du._key = (CAST(d.value AS jsonb) #>> '{native_key}') AND du.state IN ('merged', 'done')) ORDER BY d.key ASC LIMIT 1) AS dep_key"),
+        next.sql.contains("(SELECT (CAST(d.value AS jsonb) #>> '{native_key}') FROM LATERAL (SELECT d.value, d.ordinality - 1 AS key FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(CAST(u.depends_on AS jsonb)) = 'array' THEN CAST(u.depends_on AS jsonb) ELSE CAST('[]' AS jsonb) END) WITH ORDINALITY AS d(value, ordinality)) AS d WHERE NOT EXISTS (SELECT 1 FROM \"_ont_cte_4\" AS du WHERE du._key = (CAST(d.value AS jsonb) #>> '{native_key}') AND du.state IN ('merged', 'done')) ORDER BY d.key ASC LIMIT 1) AS dep_key"),
         "{}",
         next.sql
     );
@@ -1153,4 +1153,328 @@ fn rewrites_length_cast_blob_to_utf8_octet_length() {
         "{}",
         amendments.sql
     );
+}
+
+fn link_desk() -> Schema {
+    let v = json!({
+        "format": "ontology-schema/v1",
+        "domain": "desk",
+        "version": 1,
+        "namespace": {"instance": "test", "account": "root"},
+        "object_types": {
+            "item": {
+                "owner": "ontology",
+                "primary_key": {"from": "$action_id"},
+                "properties": {
+                    "title": {"type": "string", "required": true},
+                    "state": {"type": "string", "required": false},
+                    "parent": {"type": {"ref": "item"}, "required": false}
+                }
+            }
+        },
+        "link_types": {
+            "child_of": {
+                "cardinality": "many_to_one",
+                "from": "item",
+                "to": "item",
+                "via": "parent",
+                "names": {"forward": "parent_item", "reverse": "child_items"}
+            }
+        }
+    });
+    Schema::parse(v.to_string().as_bytes()).unwrap()
+}
+
+// spec: specs/ont/store-pg.md#R15
+// spec: specs/ont/store-pg.md#R17
+// spec: specs/ont/store-pg.md#R26
+#[test]
+fn hoists_correlated_and_repeated_non_pk_subqueries_into_materialized_ctes() {
+    let s = desk();
+    let order = |a: &[&str]| a.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+
+    // P1 correlated subquery with minimal column projection and preserved params.
+    let p1 = translate_select_views(
+        &s,
+        "ont_desk",
+        "SELECT d._key FROM object_desk_task AS d WHERE d.title = :b AND EXISTS (SELECT 1 FROM object_desk_task AS u WHERE u.title = d.title AND u.due > :a)",
+        &order(&["a", "b"]),
+    )
+    .unwrap();
+    assert_eq!(
+        p1.0.sql,
+        "WITH \"_ont_cte_0\" AS MATERIALIZED (SELECT \"due\", \"title\" FROM \"ont_desk\".\"object_desk_task\") SELECT d._key FROM \"ont_desk\".\"object_desk_task\" AS d WHERE d.title = $2 AND EXISTS (SELECT 1 FROM \"_ont_cte_0\" AS u WHERE u.title = d.title AND u.due > $1)"
+    );
+    assert_eq!(p1.0.params, ["a", "b"]);
+    assert_eq!(p1.1.into_iter().collect::<Vec<_>>(), ["object_desk_task"]);
+
+    // P2 repeated uncorrelated non-PK subqueries across distinct scopes hoist once.
+    let p2 = translate_select(
+        &s,
+        "ont_desk",
+        "SELECT (SELECT count(*) FROM object_desk_task AS t WHERE t.title = :a), (SELECT count(*) FROM object_desk_task AS t2 WHERE t2.due = :b)",
+        &order(&["a", "b"]),
+    )
+    .unwrap();
+    assert_eq!(
+        p2.sql,
+        "WITH \"_ont_cte_0\" AS MATERIALIZED (SELECT \"due\", \"title\" FROM \"ont_desk\".\"object_desk_task\") SELECT (SELECT count(*) FROM \"_ont_cte_0\" AS t WHERE t.title = $1), (SELECT count(*) FROM \"_ont_cte_0\" AS t2 WHERE t2.due = $2)"
+    );
+    assert_eq!(p2.params, ["a", "b"]);
+
+    // Single uncorrelated subquery (even self-joined twice in one scope) stays inline.
+    let single = translate_select(
+        &s,
+        "ont_desk",
+        "SELECT EXISTS (SELECT 1 FROM object_desk_task AS a JOIN object_desk_task AS b ON a._key = b._key)",
+        &[],
+    )
+    .unwrap();
+    assert!(!single.sql.starts_with("WITH "), "{}", single.sql);
+
+    // P3 PK-pinned subqueries stay inline; top-level OR disables pinning; parens/CASE OR keeps pinning.
+    for pinned in [
+        "SELECT (SELECT t.title FROM object_desk_task AS t WHERE t._key = :a), (SELECT t2.title FROM object_desk_task AS t2 WHERE t2._key = :b)",
+        "SELECT (SELECT t.title FROM object_desk_task AS t WHERE t._key = 'k1'), (SELECT t2.title FROM object_desk_task AS t2 WHERE t2._key = 42)",
+        "SELECT (SELECT t.title FROM object_desk_task AS t WHERE t._key = :a AND (t.title = 'x' OR t.title = 'y')), (SELECT t2.title FROM object_desk_task AS t2 WHERE t2._key = :b AND CASE WHEN t2.due = 1 OR t2.due = 2 THEN 1 ELSE 0 END = 1)",
+    ] {
+        let out = translate_select(&s, "ont_desk", pinned, &order(&["a", "b"])).unwrap();
+        assert!(!out.sql.starts_with("WITH "), "{pinned}: {}", out.sql);
+    }
+    let or_unpinned = translate_select(
+        &s,
+        "ont_desk",
+        "SELECT (SELECT count(*) FROM object_desk_task AS t WHERE t._key = :a OR t.title = 'x'), (SELECT count(*) FROM object_desk_task AS t2 WHERE t2._key = :b OR t2.title = 'y')",
+        &order(&["a", "b"]),
+    )
+    .unwrap();
+    assert!(
+        or_unpinned
+            .sql
+            .starts_with("WITH \"_ont_cte_0\" AS MATERIALIZED (SELECT \"_key\", \"title\" FROM "),
+        "{}",
+        or_unpinned.sql
+    );
+
+    // Unaliased view appends AS "<view>" and empty projection uses "_key" (object_*) / "_from_key" (link_*).
+    let unaliased = translate_select(
+        &s,
+        "ont_desk",
+        "SELECT (SELECT count(*) FROM object_desk_task), (SELECT count(*) FROM object_desk_task)",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        unaliased.sql,
+        "WITH \"_ont_cte_0\" AS MATERIALIZED (SELECT \"_key\" FROM \"ont_desk\".\"object_desk_task\") SELECT (SELECT count(*) FROM \"_ont_cte_0\" AS \"object_desk_task\"), (SELECT count(*) FROM \"_ont_cte_0\" AS \"object_desk_task\")"
+    );
+
+    let ls = link_desk();
+    let link_empty = translate_select(
+        &ls,
+        "ont_desk",
+        "SELECT (SELECT count(*) FROM link_child_of), (SELECT count(*) FROM link_child_of)",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        link_empty.sql,
+        "WITH \"_ont_cte_0\" AS MATERIALIZED (SELECT \"_from_key\" FROM \"ont_desk\".\"link_child_of\") SELECT (SELECT count(*) FROM \"_ont_cte_0\" AS \"link_child_of\"), (SELECT count(*) FROM \"_ont_cte_0\" AS \"link_child_of\")"
+    );
+
+    // CTE name collision skips existing identifiers in the query.
+    let collide = translate_select(
+        &s,
+        "ont_desk",
+        "SELECT (SELECT count(*) FROM object_desk_task AS _ont_cte_0), (SELECT count(*) FROM object_desk_task AS _ont_cte_1)",
+        &[],
+    )
+    .unwrap();
+    assert!(
+        collide
+            .sql
+            .starts_with("WITH \"_ont_cte_2\" AS MATERIALIZED "),
+        "{}",
+        collide.sql
+    );
+
+    // SELECT * and alias.* expand all view columns.
+    let star = translate_select(
+        &s,
+        "ont_desk",
+        "SELECT (SELECT t._key FROM (SELECT 1) AS x WHERE EXISTS (SELECT * FROM object_desk_task AS t WHERE t.title = 'a')), (SELECT count(*) FROM object_desk_task AS u)",
+        &[],
+    )
+    .unwrap();
+    assert!(
+        star.sql.contains(
+            "SELECT \"_key\", \"_revision\", \"_scope\", \"_sequence\", \"due\", \"tags\", \"title\" FROM \"ont_desk\".\"object_desk_task\""
+        ),
+        "{}",
+        star.sql
+    );
+    let alias_star = translate_select(
+        &s,
+        "ont_desk",
+        "SELECT (SELECT count(*) FROM object_desk_task AS t WHERE EXISTS (SELECT t.*)), (SELECT count(*) FROM object_desk_task AS u)",
+        &[],
+    )
+    .unwrap();
+    assert!(
+        alias_star.sql.contains(
+            "SELECT \"_key\", \"_revision\", \"_scope\", \"_sequence\", \"due\", \"tags\", \"title\" FROM \"ont_desk\".\"object_desk_task\""
+        ),
+        "{}",
+        alias_star.sql
+    );
+
+    // NULL / empty / ORDER BY / LIMIT 1 subqueries remain unflattened with CTEs.
+    let lim = translate_select(
+        &s,
+        "ont_desk",
+        "SELECT coalesce((SELECT t.title FROM object_desk_task AS t WHERE t.due > d.due ORDER BY t.due DESC, t._key ASC LIMIT 1), '') FROM object_desk_task AS d",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        lim.sql,
+        "WITH \"_ont_cte_0\" AS MATERIALIZED (SELECT \"_key\", \"due\", \"title\" FROM \"ont_desk\".\"object_desk_task\") SELECT coalesce((SELECT t.title FROM \"_ont_cte_0\" AS t WHERE t.due > d.due ORDER BY t.due DESC, t._key ASC LIMIT 1), '') FROM \"ont_desk\".\"object_desk_task\" AS d"
+    );
+
+    // Shadowing: inner alias shadows outer alias; nested unshadowed ref correlates ancestor chain.
+    let shadow = translate_select(
+        &s,
+        "ont_desk",
+        "SELECT d._key FROM object_desk_task AS d WHERE EXISTS (SELECT 1 FROM object_desk_task AS d WHERE d.title = 'x')",
+        &[],
+    )
+    .unwrap();
+    assert!(!shadow.sql.starts_with("WITH "), "{}", shadow.sql);
+
+    let nested = translate_select(
+        &ls,
+        "ont_desk",
+        "SELECT a._key FROM object_item AS a WHERE EXISTS (SELECT 1 FROM object_item AS b WHERE b.state = 'open' AND EXISTS (SELECT 1 FROM link_child_of AS l WHERE l._from_key = b._key AND l._to_key = a._key))",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        nested.sql,
+        "WITH \"_ont_cte_0\" AS MATERIALIZED (SELECT \"_from_key\", \"_to_key\" FROM \"ont_desk\".\"link_child_of\"), \"_ont_cte_1\" AS MATERIALIZED (SELECT \"_key\", \"state\" FROM \"ont_desk\".\"object_item\") SELECT a._key FROM \"ont_desk\".\"object_item\" AS a WHERE EXISTS (SELECT 1 FROM \"_ont_cte_1\" AS b WHERE b.state = 'open' AND EXISTS (SELECT 1 FROM \"_ont_cte_0\" AS l WHERE l._from_key = b._key AND l._to_key = a._key))"
+    );
+
+    // UNION ALL branches keep independent alias scopes.
+    let union_branch = translate_select(
+        &ls,
+        "ont_desk",
+        "SELECT x._key FROM object_item AS x UNION ALL SELECT x._from_key FROM link_child_of AS x WHERE EXISTS (SELECT 1 FROM object_item AS y WHERE y._key = x._to_key)",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        union_branch.sql,
+        "WITH \"_ont_cte_0\" AS MATERIALIZED (SELECT \"_key\" FROM \"ont_desk\".\"object_item\") SELECT x._key FROM \"ont_desk\".\"object_item\" AS x UNION ALL SELECT x._from_key FROM \"ont_desk\".\"link_child_of\" AS x WHERE EXISTS (SELECT 1 FROM \"_ont_cte_0\" AS y WHERE y._key = x._to_key)"
+    );
+
+    // NATURAL JOIN scopes are never hoisted with narrowed projections.
+    for nat in [
+        "SELECT d._key FROM object_desk_task AS d WHERE EXISTS (SELECT 1 FROM object_desk_task AS a NATURAL JOIN object_desk_task AS b WHERE a.title = d.title)",
+        "SELECT (SELECT count(*) FROM object_desk_task AS a NATURAL JOIN object_desk_task AS b), (SELECT count(*) FROM object_desk_task AS c)",
+        "SELECT d._key FROM object_desk_task AS d WHERE EXISTS (SELECT 1 FROM (object_desk_task AS a NATURAL LEFT JOIN object_desk_task AS b) WHERE a.title = d.title)",
+    ] {
+        let out = translate_select(&s, "ont_desk", nat, &[]).unwrap();
+        assert!(!out.sql.starts_with("WITH "), "{nat}: {}", out.sql);
+    }
+}
+
+// spec: specs/ont/store-pg.md#R17
+// spec: specs/ont/store-pg.md#R26
+#[test]
+fn work_and_corpus_cte_hoisting_preserves_inline_and_pk_paths() {
+    // Non-subquery and single uncorrelated functions stay unchanged without WITH.
+    for name in [
+        "release_gate",
+        "sql_cost_by_role",
+        "sql_merge_flow",
+        "sql_write_set_overlap",
+    ] {
+        let f = repo_function(name);
+        assert!(!f.sql.starts_with("WITH "), "{name}: {}", f.sql);
+    }
+
+    // P1: sql_work_brief hoists object_unit with only referenced columns; keeps hold/finding/credit_pool inline.
+    let brief = repo_function("sql_work_brief");
+    assert!(
+        brief.sql.starts_with(
+            "WITH \"_ont_cte_0\" AS MATERIALIZED (SELECT \"intent\", \"state\", \"use\", \"used_at\" FROM \"work\".\"object_unit\") "
+        ),
+        "{}",
+        brief.sql
+    );
+    assert!(
+        brief.sql.contains("FROM \"work\".\"object_hold\""),
+        "{}",
+        brief.sql
+    );
+    assert!(
+        brief.sql.contains("FROM \"work\".\"object_finding\""),
+        "{}",
+        brief.sql
+    );
+    assert!(
+        brief.sql.contains("FROM \"work\".\"object_credit_pool\""),
+        "{}",
+        brief.sql
+    );
+    assert!(brief.params.is_empty(), "{:?}", brief.params);
+
+    // P1: sql_units_owing_use hoists object_intent(_key, status).
+    let owing = repo_function("sql_units_owing_use");
+    assert!(
+        owing.sql.starts_with(
+            "WITH \"_ont_cte_0\" AS MATERIALIZED (SELECT \"_key\", \"status\" FROM \"work\".\"object_intent\") "
+        ),
+        "{}",
+        owing.sql
+    );
+
+    // P2: sql_relevels hoists object_review and object_unit.
+    let relevels = repo_function("sql_relevels");
+    assert!(
+        relevels
+            .sql
+            .starts_with("WITH \"_ont_cte_0\" AS MATERIALIZED (")
+            && relevels.sql.contains("FROM \"work\".\"object_review\")")
+            && relevels.sql.contains("FROM \"work\".\"object_unit\")"),
+        "{}",
+        relevels.sql
+    );
+
+    // P3: PK-pinned lookups (object_host in sql_check_host; object_unit in sql_stop_disposition & sql_merge_clearance) stay inline,
+    // while repeated non-PK subqueries (object_hold in sql_check_host) are hoisted.
+    for (name, pinned_view) in [
+        ("sql_check_host", "object_host"),
+        ("sql_stop_disposition", "object_unit"),
+        ("sql_merge_clearance", "object_unit"),
+    ] {
+        let f = repo_function(name);
+        assert!(f.sql.starts_with("WITH "), "{name}: {}", f.sql);
+        let (cte_head, body) = f.sql.split_once(" SELECT ").unwrap();
+        assert!(
+            !cte_head.contains(&format!("\"work\".\"{pinned_view}\"")),
+            "{name} hoisted PK-pinned {pinned_view}: {cte_head}"
+        );
+        assert!(
+            body.contains(&format!("FROM \"work\".\"{pinned_view}\"")),
+            "{name}: {body}"
+        );
+    }
+
+    // types_read retains hoisted views on served_releases and sql_work_brief.
+    let all = repo_functions();
+    let (_, schema, pg, sql, order) = all.iter().find(|f| f.0 == "sql_work_brief").unwrap();
+    let (_, views) = translate_select_views(schema, pg, sql, order).unwrap();
+    assert!(views.contains("object_unit"), "{views:?}");
+    assert!(views.contains("object_intent"), "{views:?}");
+    assert!(views.contains("object_hold"), "{views:?}");
 }

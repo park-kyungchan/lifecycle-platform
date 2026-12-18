@@ -47,13 +47,15 @@ elif "pg_restore" in argv:
     sys.exit(int(os.environ.get("FAKE_RESTORE_RC", "0")))
 '''
 
-# ont-pg-corpus: install-ddl, sync-and-bench and export answer as the real ones on equal sides; FAKE_UNEQUAL makes the
-# reconcile of sync-and-bench differ.
+# ont-pg-corpus: install-ddl, sync-and-bench, bench-gate and export answer as the real ones on equal sides;
+# FAKE_UNEQUAL makes the reconcile of sync-and-bench differ; FAKE_GATE_FAIL/FAKE_GATE_RC/FAKE_GATE_BAD_JSON control bench-gate.
 FAKE_CORPUS = PRELUDE + r'''
 verb = argv[0]
 lite = os.path.join(opt("--sqlite-dir") or "", "work.sqlite")
 mode = oct(os.stat(lite).st_mode & 0o777) if os.path.exists(lite) else None
-note(source_mode=mode, source_bytes=open(lite, "rb").read().decode() if mode else None)
+inp = opt("--input")
+inp_mode = oct(os.stat(inp).st_mode & 0o777) if inp and os.path.exists(inp) else None
+note(source_mode=mode, source_bytes=open(lite, "rb").read().decode() if mode else None, input_mode=inp_mode)
 eq = {"sqlite": 1, "pg": 1, "equal": True}
 sums = {"tables": {"heads": eq}, "sequences": {"history.sequence": eq}, "heads": {"unit": eq},
         "history_sha256": {"sqlite": "a", "pg": "a", "equal": True}}
@@ -64,8 +66,22 @@ elif verb == "sync-and-bench":
         sums["history_sha256"] = {"sqlite": "a", "pg": "b", "equal": False}
     ok = not os.environ.get("FAKE_UNEQUAL")
     print(json.dumps({"ok": ok, "domain": "work", "schema": "work", "pin": {"equal": True}, "copy": {"ms": 900.0,
-          "rows": {"heads": 1}}, "reconcile": sums, "reconcile_ms": 300.0}))
+          "rows": {"heads": 1}}, "reconcile": sums, "reconcile_ms": 300.0,
+          "functions": {"sql_work_brief": {"calls": 1, "equal": True, "sqlite_median_ms": 10.0, "pg_median_ms": 12.0}}}))
     sys.exit(0 if ok else 1)
+elif verb == "bench-gate":
+    if os.environ.get("FAKE_GATE_RC"):
+        print("ont-pg-corpus: invalid input", file=sys.stderr)
+        sys.exit(int(os.environ["FAKE_GATE_RC"]))
+    if os.environ.get("FAKE_GATE_BAD_JSON"):
+        print("not-json")
+        sys.exit(0)
+    if os.environ.get("FAKE_GATE_FAIL"):
+        print(json.dumps({"ok": False, "checked": 1, "passed": 0, "failed": 1,
+                          "failures": [{"name": "sql_work_brief", "reason": "over_threshold"}]}))
+        sys.exit(1)
+    print(json.dumps({"ok": True, "checked": 1, "passed": 1, "failed": 0, "failures": []}))
+    sys.exit(0)
 elif verb == "export":
     to = opt("--to")
     if os.path.exists(to):
@@ -89,7 +105,14 @@ note(policy=json.load(open(policy)) if policy else None,
      marker=json.load(open(os.path.join(store, "backend.json"))) if os.path.exists(os.path.join(store, "backend.json")) else None,
      units_exists=os.path.isdir(json.load(open(policy))["units"]["directory"]) if policy else None)
 pause(store, int(os.environ.get("FAKE_AP_PG_EXTRA_MS", "0")))
+is_pg = os.path.exists(os.path.join(store, "backend.json"))
 if argv[0] == "status":
+    if is_pg and os.environ.get("FAKE_STATUS_PG_REFUSED"):
+        print(json.dumps({"status": "refused", "code": "function_step_bound"}))
+        sys.exit(int(os.environ.get("FAKE_STATUS_PG_RC", "1")))
+    if not is_pg and os.environ.get("FAKE_STATUS_SQLITE_REFUSED"):
+        print(json.dumps({"status": "refused", "code": "function_step_bound"}))
+        sys.exit(0)
     print(json.dumps({"intents": [], "next_units": []}))
 elif argv[0] == "work":
     subprocess.run(["systemctl", "list-units", "--all", "--plain", "--no-legend", "rehearse-*"])
@@ -97,6 +120,9 @@ elif argv[0] == "work":
         subprocess.run(["systemd-run", "--unit", "rehearse-x", "ap", "unit", "run", "x"])
     if os.environ.get("FAKE_WORK_STOP"):
         subprocess.run(["systemctl", "stop", "ap-unit-x"])
+    if is_pg and os.environ.get("FAKE_WORK_PG_EXIT"):
+        print("boom", file=sys.stderr)
+        sys.exit(int(os.environ["FAKE_WORK_PG_EXIT"]))
     if os.environ.get("FAKE_WORK_SKIP"):
         print(json.dumps({"skipped": "no service manager"}))
     else:
@@ -193,15 +219,18 @@ class Rehearsal(Bed):
         cp, lines = self.run_script("--runs", "3")
         self.assertEqual(cp.returncode, 0, cp.stdout + cp.stderr)
         final = lines[-1]
-        self.assertEqual(set(final), {"ok", "steps", "gate", "load_1m"})
+        self.assertEqual(set(final), {"ok", "steps", "gate", "functions_gate", "load_1m"})
         self.assertTrue(final["ok"])
+        self.assertEqual(final["functions_gate"], {"ok": True, "checked": 1, "passed": 1, "failed": 0, "failures": []})
         names = [line["step"] for line in lines[:-1]]
-        self.assertEqual(names, ["start", "source", "create", "install", "copy", "verify", "export", "dump",
-                                 "restore", "time ap status --sql-brief", "time ap work", "time ont action apply",
-                                 "time ont search", "cleanup"])
+        self.assertEqual(names, ["start", "source", "create", "install", "copy", "verify", "bench_gate", "export",
+                                 "dump", "restore", "time ap status --sql-brief", "time ap work",
+                                 "time ont action apply", "time ont search", "cleanup"])
         for line in lines[:-1]:
             self.assertTrue(line["ok"], line)
             self.assertIn("ms", line)
+        self.assertTrue(lines[6]["pass"])
+        self.assertEqual(lines[6]["checked"], 1)
         self.assertEqual([s["step"] for s in final["steps"]], names[1:])
         self.assertEqual([g["command"] for g in final["gate"]],
                          ["ap status --sql-brief", "ap work", "ont action apply", "ont search"])
@@ -216,7 +245,7 @@ class Rehearsal(Bed):
         self.assertEqual(restore, db + "_restore")
         self.assertEqual(lines[3]["schema"], "work_install")
         self.assertEqual(lines[5]["sequences"], {"history.sequence": {"sqlite": 1, "pg": 1, "equal": True}})
-        self.assertEqual(lines[11]["action"], "record_check_run")
+        self.assertEqual(lines[12]["action"], "record_check_run")
 
         # The scratch databases: created and dropped through ap-pg, by psql on the postgres database as postgres.
         creates = [s for s in self.psql() if s.startswith("CREATE DATABASE")]
@@ -236,9 +265,14 @@ class Rehearsal(Bed):
         # ont-pg-corpus: on the socket as ont_engine with a finite timeout, no secrets; the source is the 0400 copy
         # of the newest backup.
         corpus = self.calls("ont-pg-corpus")
-        self.assertEqual([c["argv"][0] for c in corpus], ["install-ddl", "sync-and-bench", "export", "export"])
+        self.assertEqual([c["argv"][0] for c in corpus],
+                         ["install-ddl", "sync-and-bench", "bench-gate", "export", "export"])
         for c in corpus:
             a = c["argv"]
+            if a[0] == "bench-gate":
+                self.assertEqual(c["input_mode"], "0o600")
+                self.assertTrue(a[a.index("--input") + 1].endswith("sync-and-bench.json"))
+                continue
             self.assertEqual(a[a.index("--host") + 1], self.env["AP_REHEARSE_SOCKET"])
             self.assertEqual(a[a.index("--user") + 1], "ont_engine")
             self.assertEqual(a[a.index("--domain") + 1], "work")
@@ -246,9 +280,10 @@ class Rehearsal(Bed):
             self.assertNotIn("--secrets-json", a)
             self.assertEqual(c["source_mode"], "0o400")
             self.assertEqual(c["source_bytes"], "newest")
-        self.assertEqual([c["argv"][c["argv"].index("--database") + 1] for c in corpus], [db, db, db, restore])
+        db_corpus = [c for c in corpus if c["argv"][0] != "bench-gate"]
+        self.assertEqual([c["argv"][c["argv"].index("--database") + 1] for c in db_corpus], [db, db, db, restore])
         sync = corpus[1]["argv"]
-        self.assertEqual(sync[sync.index("--runs") + 1], "1")
+        self.assertEqual(sync[sync.index("--runs") + 1], "3")
 
         # The timed commands: each on both scratch stores, runs times, from a scratch directory, never with the
         # caller's store, orchestrator or role variables.
@@ -324,7 +359,38 @@ class Rehearsal(Bed):
         kept = Path(cleanup["scratch"])
         self.assertTrue((kept / "pg" / "backend.json").is_file())
         self.assertEqual(stat.S_IMODE((kept / "source" / "work.sqlite").stat().st_mode), 0o400)
+        self.assertEqual(stat.S_IMODE((kept / "sync-and-bench.json").stat().st_mode), 0o600)
         self.assert_dropped(*lines[0]["databases"])
+
+    def test_bench_gate_failure_continues_and_exits_1(self):
+        cp, lines = self.run_script("--runs", "1", FAKE_GATE_FAIL="1")
+        self.assertEqual(cp.returncode, 1, cp.stdout + cp.stderr)
+        final = lines[-1]
+        self.assertFalse(final["ok"])
+        self.assertFalse(final["functions_gate"]["ok"])
+        self.assertEqual(final["functions_gate"]["failed"], 1)
+        self.assertNotIn("error", final)
+        self.assertEqual([g["command"] for g in final["gate"]],
+                         ["ap status --sql-brief", "ap work", "ont action apply", "ont search"])
+        self.assertTrue(all(g["pass"] for g in final["gate"]))
+        self.assert_dropped(*lines[0]["databases"])
+        self.assert_clean()
+
+    def test_pg_refusal_records_gate_fail_and_continues_all_commands(self):
+        cp, lines = self.run_script("--runs", "2", FAKE_STATUS_PG_REFUSED="1", FAKE_STATUS_PG_RC="1")
+        self.assertEqual(cp.returncode, 1, cp.stdout + cp.stderr)
+        final = lines[-1]
+        self.assertFalse(final["ok"])
+        self.assertNotIn("error", final)
+        self.assertEqual([g["command"] for g in final["gate"]],
+                         ["ap status --sql-brief", "ap work", "ont action apply", "ont search"])
+        first = final["gate"][0]
+        self.assertIsNone(first["pg_ms"])
+        self.assertFalse(first["pass"])
+        self.assertEqual(first["refused"], "refused function_step_bound")
+        self.assertTrue(all(g["pass"] for g in final["gate"][1:]))
+        self.assert_dropped(*lines[0]["databases"])
+        self.assert_clean()
 
 
 class Failures(Bed):
@@ -382,6 +448,25 @@ class Failures(Bed):
         self.assert_failed_at(lines, cp, "install")
         self.assertIn("not found", lines[-1]["error"]["detail"])
         self.assert_dropped(lines[0]["databases"][0])
+
+    def test_bench_gate_exit_2_fails_with_exit_2(self):
+        cp, lines = self.run_script("--runs", "1", FAKE_GATE_RC="2")
+        self.assert_failed_at(lines, cp, "bench_gate")
+        self.assert_dropped(lines[0]["databases"][0])
+
+    def test_bench_gate_invalid_json_fails_with_exit_2(self):
+        cp, lines = self.run_script("--runs", "1", FAKE_GATE_BAD_JSON="1")
+        self.assert_failed_at(lines, cp, "bench_gate")
+        self.assert_dropped(lines[0]["databases"][0])
+
+    def test_sqlite_refusal_still_fails_with_exit_2(self):
+        cp, lines = self.run_script("--runs", "1", FAKE_STATUS_SQLITE_REFUSED="1")
+        self.assert_failed_at(lines, cp, "time ap status --sql-brief")
+
+    def test_stub_trip_on_pg_exit_still_fails_with_exit_2(self):
+        cp, lines = self.run_script("--runs", "1", FAKE_WORK_RUN="1", FAKE_WORK_PG_EXIT="1")
+        self.assert_failed_at(lines, cp, "time ap work")
+        self.assertIn("systemd-run was called", lines[-1]["error"]["detail"])
 
 
 class Refusals(Bed):
