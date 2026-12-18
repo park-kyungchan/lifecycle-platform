@@ -2059,6 +2059,59 @@ fn block_of(check: &str, opening: &str) -> String {
     check[start..end].to_owned()
 }
 
+// spec: specs/ap/check.md#R43
+// spec: specs/ap/check.md#R10
+/// `AP_CHECK_MAX_SECONDS` caps the timeout, the default one too, and with it the wait for the build lock:
+/// a wait past the cap ends as a call not started (124, the command never runs); a cap above the timeout
+/// shortens nothing; unset, or not a whole number from 1, changes nothing.
+#[test]
+fn check_max_seconds_caps_the_lock_wait() {
+    let w = World::new();
+    w.no_policy();
+    let d = w.dir();
+    let lock = w.p("build.lock");
+    write(&lock, "", 0o644);
+    let call = |cap: Option<&str>, more: &[&str]| {
+        let mut c = w.command(&[&[d.as_str()][..], more].concat());
+        c.env_remove("AP_CHECK_MAX_SECONDS");
+        if let Some(cap) = cap {
+            c.env("AP_CHECK_MAX_SECONDS", cap);
+        }
+        let t = Instant::now();
+        let out = c.output().unwrap();
+        (out, t.elapsed())
+    };
+    let ran = ["--", "sh", "-c", "echo ran"];
+    // The default timeout (2,700 s) and an explicit one of 60 s, both ended by the cap of 2 s.
+    let holder = hold(&lock, "120");
+    for more in [&ran[..], &[&["--timeout", "60"][..], &ran[..]].concat()] {
+        let (out, took) = call(Some("2"), more);
+        assert_eq!(out.status.code(), Some(124), "{more:?}: {out:?}");
+        assert!(out.stdout.is_empty(), "{out:?}");
+        assert!(took < Duration::from_secs(30), "{took:?}");
+        let row = w.records().pop().unwrap();
+        assert_eq!(row["exit"], 124, "{row}");
+        assert!(row.get("lock_wait_seconds").is_some(), "{row}");
+        assert!(row["seconds"].as_f64().unwrap() >= 1.5, "{row}");
+    }
+    // A cap above the timeout keeps the timeout.
+    let (out, took) = call(Some("100"), &[&["--timeout", "2"][..], &ran[..]].concat());
+    assert_eq!(out.status.code(), Some(124), "{out:?}");
+    assert!((1.5..30.0).contains(&took.as_secs_f64()), "{took:?}");
+    // Not a cap: the timeout stays what it was.
+    for bad in ["", "0", "x", "-3", "1.5", "007"] {
+        let (out, took) = call(Some(bad), &[&["--timeout", "3"][..], &ran[..]].concat());
+        assert_eq!(out.status.code(), Some(124), "{bad}: {out:?}");
+        assert!(took.as_secs_f64() >= 2.5, "{bad}: {took:?}");
+    }
+    release(holder);
+    // The lock free: the command runs under the cap, and without one.
+    for cap in [Some("30"), None] {
+        let (out, _) = call(cap, &ran);
+        assert_eq!(lines(&out.stdout), ["ran"], "{cap:?}: {out:?}");
+    }
+}
+
 // spec: specs/ap/check.md#R5
 // spec: specs/ap/check.md#R15
 #[test]

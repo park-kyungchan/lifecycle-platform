@@ -597,6 +597,16 @@ pub fn arguments(argv: &[OsString]) -> Result<Call, Failure> {
             .ok_or_else(|| invalid_input("command"))?,
         _ => return Err(usage()),
     };
+    // A stage's own cap, lock wait included (R10): `AP_CHECK_MAX_SECONDS`, a whole number of seconds
+    // from 1; unset, empty or any other text changes nothing.
+    if let Some(cap) = std::env::var("AP_CHECK_MAX_SECONDS")
+        .ok()
+        .filter(|v| (1..=5).contains(&v.len()) && v.bytes().all(|c| c.is_ascii_digit()))
+        .filter(|v| !v.starts_with('0'))
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        timeout = timeout.min(cap);
+    }
     Ok(Call {
         dir: dir.to_owned(),
         timeout,

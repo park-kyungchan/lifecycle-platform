@@ -8180,6 +8180,72 @@ fn r45_no_stages_or_a_large_file_gives_no_host_and_an_agy_verifier_asks_as_claud
     run(&mut f, "large file", false);
 }
 
+// spec: specs/ap/unit-run.md#R67
+// spec: specs/ap/unit-run.md#R45
+/// A look whose questions name, in a backticked span, a command the PC does not serve (`ap` with a verb
+/// but `check`, `ont`, `gh`, `herdr`, `systemctl`, `journalctl`, `sqlite3`, `psql`) does not ask for the PC:
+/// its record says `local`, `command_not_on_pc` and the command. Questions that name only `ap check`,
+/// `git`, `cargo` or reads, and a unit without questions, are placed as before. Every look gets
+/// `AP_CHECK_MAX_SECONDS` 540.
+#[test]
+fn verifier_naming_an_ap_verb_stays_here() {
+    let cases: [(&str, Option<&str>); 9] = [
+        (
+            "Run `ap unit page k --for verifier` and read it.",
+            Some("ap unit page k --for verifier"),
+        ),
+        (
+            "Does `ap check /w -- cargo test` pass?\nThen `ont render runs_of_unit`.",
+            Some("ont render runs_of_unit"),
+        ),
+        ("Ask `gh pr view 3` for the body.", Some("gh pr view 3")),
+        (
+            "`git log` and `systemctl status ap`.",
+            Some("systemctl status ap"),
+        ),
+        ("Use `psql -c x`.", Some("psql -c x")),
+        (
+            "Run `ap check /w -- cargo test --locked -p ap` and read `crates/ap/src/run.rs`.",
+            None,
+        ),
+        (
+            "`git diff` and `cargo test --locked -p ap`; the word ont and gh without ticks.",
+            None,
+        ),
+        ("`ap` alone, and `ap  check /w`.", None),
+        ("", None),
+    ];
+    for (questions, command) in cases {
+        let mut f = F::new();
+        pc_world(&mut f, None);
+        f.set_unit(json!({"verifier_questions": questions}));
+        f.steps(&["implement", "accept"]);
+        let (a, _) = f.ok();
+        assert_eq!(a["state"], "merged", "{questions} {a}");
+        let look = &look_records(&f)[0];
+        match command {
+            Some(command) => assert_eq!(
+                (&look["host"], &look["host_reason"], &look["host_command"]),
+                (
+                    &json!("local"),
+                    &json!("command_not_on_pc"),
+                    &json!(command)
+                ),
+                "{questions} {look}"
+            ),
+            // Placed as before: it asked, and `ap run` kept it here as the PC does not answer.
+            None => assert_eq!(look["host_reason"], "pc_unreachable", "{questions} {look}"),
+        }
+        assert_eq!(
+            env_of(&f, 1, "AP_CHECK_MAX_SECONDS").as_deref(),
+            Some("540"),
+            "{questions}"
+        );
+        // An author's stage has no cap.
+        assert_eq!(env_of(&f, 0, "AP_CHECK_MAX_SECONDS"), None, "{questions}");
+    }
+}
+
 // spec: specs/ap/unit-run.md#R45
 #[test]
 fn r45_a_second_look_after_one_on_the_pc_starts_a_fresh_session() {

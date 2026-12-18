@@ -2644,6 +2644,72 @@ fn an_out_named_like_a_derived_file_is_refused() {
 
 // ---- AP-GATE -----------------------------------------------------------------------------------
 
+/// A Claude stage of role `verifier` (a `reviewer` that says so by `ont_role`) has the Bash tool bound at
+/// ten minutes; every other role keeps 45 minutes. A look that stayed here for a command the PC does not
+/// serve (`not_on_pc`) says so in its record; the member is a reviewer's alone, with no `host`.
+// spec: specs/ap/run.md#R87
+// spec: specs/ap/run.md#R12
+#[test]
+fn verifier_bash_bound_is_ten_minutes() {
+    let mut f = Fake::new();
+    for (role, ont_role, ms) in [
+        ("reviewer", Some("verifier"), "600000"),
+        ("reviewer", None, "2700000"),
+        ("implementer", None, "2700000"),
+        ("fixer", None, "2700000"),
+    ] {
+        f.reset_calls();
+        let mut r = f.request(&format!("{role}-{ms}.md"));
+        r["role"] = json!(role);
+        if let Some(o) = ont_role {
+            r["ont_role"] = json!(o);
+        }
+        let (v, _) = f.run(&r).unwrap();
+        assert_eq!(v["state"], "ok", "{v}");
+        let call = &f.calls()[0];
+        let at = call.find("--settings ").unwrap() + "--settings ".len();
+        let json_end = at + call[at..].find(" --").unwrap();
+        let settings: Value = serde_json::from_str(&call[at..json_end]).unwrap();
+        assert_eq!(
+            settings["env"],
+            json!({"BASH_DEFAULT_TIMEOUT_MS": ms, "BASH_MAX_TIMEOUT_MS": ms,
+                "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1"}),
+            "{role} {ont_role:?}"
+        );
+    }
+    // `not_on_pc`: the record of a look kept here for the command of its questions.
+    let mut r = f.request("kept.md");
+    r["ont_role"] = json!("verifier");
+    r["not_on_pc"] = json!("ap unit page <key>");
+    let (v, _) = f.run(&r).unwrap();
+    assert_eq!(v["state"], "ok", "{v}");
+    let rec = f.record("kept.md");
+    assert_eq!(
+        (&rec["host"], &rec["host_reason"], &rec["host_command"]),
+        (
+            &json!("local"),
+            &json!("command_not_on_pc"),
+            &json!("ap unit page <key>")
+        )
+    );
+    // No such member on a record that asked for nothing, and no other form of it.
+    let plain = f.record("reviewer-2700000.md");
+    assert!(plain.get("host_reason").is_none() && plain.get("host_command").is_none());
+    for (name, bad) in [
+        ("empty", json!("")),
+        ("number", json!(3)),
+        ("control", json!("ap\nont")),
+        ("long", json!("x".repeat(201))),
+    ] {
+        let mut r = f.request(&format!("bad-{name}.md"));
+        r["not_on_pc"] = bad;
+        assert_eq!(code(f.run(&r)), "invalid_input@not_on_pc", "{name}");
+    }
+    let mut r = f.request("bad-implementer.md");
+    (r["role"], r["not_on_pc"]) = (json!("implementer"), json!("ont"));
+    assert_eq!(code(f.run(&r)), "invalid_input@not_on_pc");
+}
+
 /// Invariant 1 and 3: an implementer's and a fixer's launch carries the CLI's own settings with
 /// nothing in the request: the Bash time limits, no move to the background, no `Monitor`, no
 /// listing of skills and no auto-memory. `skills` and `memory` bring the two back; `bind` binds.

@@ -256,6 +256,15 @@ if [ "$#" -gt 0 ]; then
   shift
   cmd=("$@")
 fi
+# A stage's own cap (AP_CHECK_MAX_SECONDS, whole seconds from 1): the timeout never goes past it.
+case ${AP_CHECK_MAX_SECONDS-} in
+'' | *[!0-9]* | 0*) ;;
+*)
+  if [ "${#AP_CHECK_MAX_SECONDS}" -le 5 ] && [ "$timeout" -gt "$AP_CHECK_MAX_SECONDS" ]; then
+    timeout=$AP_CHECK_MAX_SECONDS
+  fi
+  ;;
+esac
 left=$((deadline - $(date +%s)))
 [ "$left" -ge 1 ] || exit 124
 [ "$left" -ge "$timeout" ] || timeout=$left

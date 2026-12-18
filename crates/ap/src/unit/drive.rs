@@ -30,6 +30,9 @@ use std::{
 
 const FIXER: &str = include_str!("frames/fixer.md");
 /// The line that names a verifier round's description file, after `## The change` (R19).
+/// The seconds a verifier's `ap check` may take, a queue wait included: under the stage's Bash bound of
+/// 600 s (`specs/ap/run.md` R87), so a wait ends typed before the tool cuts it.
+const VERIFIER_CHECK_SECONDS: &str = "540";
 const DESCRIPTION: &str = "Description of the pull request: ";
 const DESCRIPTION_TAIL: &str =
     " (its body as the run read it before this round; a CLAIM to check, not a fact)";
@@ -4352,9 +4355,17 @@ impl Run {
         (req["limits"], req["env"]) = self.limits(s, n, false, false, &files)?;
         if let Some((record, ..)) = &resumed {
             req["resume"] = json!({"record": record});
+        } else if let Some(command) = self.u["verifier_questions"]
+            .as_str()
+            .and_then(super::pc::unserved)
+        {
+            // A question the PC cannot answer keeps the look here, and its record says which (R67).
+            req["not_on_pc"] = json!(command);
         } else if super::pc::free(s, &req, &files) {
             req["host"] = json!("pc");
         }
+        // `ap check` ends its own wait before the Bash bound of the stage cuts the call.
+        req["env"]["AP_CHECK_MAX_SECONDS"] = json!(VERIFIER_CHECK_SECONDS);
         let review = self.start_review(s, (&call, &action), &mut req)?;
         let out = req["out"].as_str().unwrap_or_default().to_owned();
         let rec = match crate::run::execute(s, &req) {
