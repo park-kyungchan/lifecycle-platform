@@ -3519,35 +3519,53 @@ esac
 fn r25_admits_agy_account_brain_transcripts_and_refuses_traversal() {
     let mut f = F::new();
     let home = f.home.as_ref().unwrap().to_str().unwrap().to_owned();
-    let agy_record = format!(
-        "{home}/.agy-accounts/a/.gemini/antigravity-cli/brain/conv-acct/.system_generated/logs/transcript.jsonl"
-    );
     let transcript = concat!(
-        r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-18T19:00:00Z","content":"approve helium policy"}"#,
+        r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-16T03:04:05Z","content":"approve helium policy"}"#,
         "\n"
     );
-    f.files
-        .insert(agy_record.clone(), transcript.as_bytes().to_vec());
 
-    let q = json!({
-        "op": "record", "request_id": "agy-acct-1", "agent": "lead", "session": "conv-acct",
-        "runtime": "agy", "topic": "ws-wc", "kind": "order", "reading": "Approve Helium.",
-        "words_from": {"record": agy_record, "at": "2026-12-18T19:00:00"}
-    });
-    let v = run(&mut f, &q);
-    assert_eq!(v["words_verified"], true, "{v}");
-    let key = v["request"].as_str().unwrap();
-    assert_eq!(f.request(key)["words"], "approve helium policy");
+    let mut q_sample = None;
+    for (i, (acct, sub)) in [
+        ("a", "antigravity-cli"),
+        ("acct_1-2.x", "antigravity"),
+        ("b", "antigravity-ide"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let agy_record = format!(
+            "{home}/.agy-accounts/{acct}/.gemini/{sub}/brain/conv-{i}/.system_generated/logs/transcript.jsonl"
+        );
+        f.files
+            .insert(agy_record.clone(), transcript.as_bytes().to_vec());
+        let q = json!({
+            "op": "record", "request_id": format!("agy-acct-{i}"), "agent": "lead", "session": format!("conv-{i}"),
+            "runtime": "agy", "topic": "ws-wc", "kind": "order", "reading": "Approve Helium.",
+            "words_from": {"record": agy_record, "at": "2026-11-16T03:04:05"}
+        });
+        let v = run(&mut f, &q);
+        assert_eq!(v["words_verified"], true, "{agy_record}: {v}");
+        let key = v["request"].as_str().unwrap();
+        assert_eq!(f.request(key)["words"], "approve helium policy");
+        q_sample = Some(q);
+    }
+    let q = q_sample.unwrap();
 
     for bad_path in [
         format!("{home}/.agy-accounts/../.gemini/antigravity-cli/brain/c/t.jsonl"),
         format!("{home}/.agy-accounts/./.gemini/antigravity-cli/brain/c/t.jsonl"),
+        format!("{home}/.agy-accounts//.gemini/antigravity-cli/brain/c/t.jsonl"),
+        format!("{home}/.agy-accounts/a b/.gemini/antigravity-cli/brain/c/t.jsonl"),
+        format!("{home}/.agy-accounts/a@b/.gemini/antigravity-cli/brain/c/t.jsonl"),
         format!("{home}/.agy-accounts/a/b/.gemini/antigravity-cli/brain/c/t.jsonl"),
         format!("{home}/.agy-accounts/a/.gemini/antigravity-cli/antigravity-oauth-token"),
         format!("{home}/.agy-accounts/a/.gemini/config/hooks.json"),
         format!("{home}/.agy-accounts/a/.claude/projects/p/s.jsonl"),
         format!("{home}/.agy-accounts/a/.gemini/antigravity-cli/brain/../antigravity-oauth-token"),
     ] {
+        // Insert every forbidden path so refusal proves admitted() rejected it, not a missing file.
+        f.files
+            .insert(bad_path.clone(), transcript.as_bytes().to_vec());
         let mut bad = q.clone();
         bad["request_id"] = json!("agy-acct-bad");
         bad["words_from"]["record"] = json!(bad_path);
