@@ -1,27 +1,44 @@
 #!/usr/bin/env python3
-"""agy-pick: choose the Antigravity (agy) account for one headless run.
+"""agy-pick: choose the Antigravity (agy) model, effort and account for one headless run.
 
-Usage: agy-pick <model> [--account <label|home>]
+Usage:
+  agy-pick --task <extract|bounded|debug|review|design> [--family helium|neon] [--effort low|medium|high|xhigh] [--account <label|home>]
+  agy-pick <model> [--account <label|home>]
 
-Reads the agy accounts of /etc/agent-platform/policy.json (key "agy", in policy order), reads each
-account's quota with "agy usage --json" in a throwaway HOME holding only a copy of the account's
-OAuth token (no log or config lands in the account), and answers ONE JSON line:
-  {"status":"ok","account":"a","home":"/root/.agy-accounts/a","model":...,"group":...,
-   "weekly":0.80,"five_hour":0.19,"reason":...,"accounts":[...]}
-The model must be in the policy's models.allowed. Its quota group is "Gemini Models" for a slug
-starting with "gemini", else "Claude and GPT models". An account is usable when both windows of
-that group are above 0 (a 5h window without a number does not limit); among usable accounts the
-one with the larger weekly share wins, ties go to policy order. --account forces one account
-(label = last path component, e.g. a or b) and is answered even when its quota is spent, with
-"warning". No usable account: status "exhausted" (exit 3) with each account's reset times.
-Refusals: status "refused" with "code" (exit 2). Never prints a token.
-Test hooks: AGY_PICK_POLICY (policy path), AGY_PICK_AGY (agy binary).
+Task classes are distinct from effort levels:
+  extract -> (helium, low)    bounded -> (helium, medium)   debug -> (helium, high)
+  review  -> (neon, high)     design  -> (neon, high)
+Override family (--family) or effort (--effort low|medium|high|xhigh); models.allowed still gates the final slug
+(no silent downgrade). Retired gemini-4-hydrogen-* slugs are always refused (model_retired, exit 2).
+
+Reads agy accounts of /etc/agent-platform/policy.json (key "agy", in policy order), reads each account's quota
+with "agy usage --json" in a throwaway HOME holding only a copy of the OAuth token, and answers ONE JSON line:
+  {"status":"ok","account":"a","home":"/root/.agy-accounts/a","model":...,"effort":...,
+   "task":...,"family":...,"group":...,"weekly":0.80,"five_hour":0.19,"min_weekly":0.02,"reason":...,"accounts":[...]}
+An account is usable when weekly > AGY_PICK_MIN_WEEKLY (default 0.02 = 98% cap) and 5h > 0 (absent 5h does not
+limit). Largest weekly share wins; ties go to policy order. Forced --account also stops with "exhausted" (exit 3)
+when at/below floor or unreadable. Refusals: "refused" (exit 2). Never prints tokens.
+Test hooks: AGY_PICK_POLICY, AGY_PICK_AGY, AGY_PICK_MIN_WEEKLY.
 """
-import json, os, shutil, subprocess, sys, tempfile
+import json, math, os, shutil, subprocess, sys, tempfile
 
 POLICY = os.environ.get("AGY_PICK_POLICY", "/etc/agent-platform/policy.json")
 AGY = os.environ.get("AGY_PICK_AGY", "/root/.local/bin/agy")
 TOKEN = os.path.join(".gemini", "antigravity-cli", "antigravity-oauth-token")
+
+TASK_ROUTES = {
+    "extract": ("helium", "low"),
+    "bounded": ("helium", "medium"),
+    "debug": ("helium", "high"),
+    "review": ("neon", "high"),
+    "design": ("neon", "high"),
+}
+FAMILIES = {
+    "helium": "gemini-helium-",
+    "neon": "gemini-4-neon-",
+}
+EFFORTS = ("low", "medium", "high", "xhigh")
+RETIRED_PREFIXES = ("gemini-4-hydrogen-",)
 
 
 def out(obj, code=0):
@@ -41,6 +58,72 @@ def group_of(model):
     return "Gemini Models" if model.startswith("gemini") else "Claude and GPT models"
 
 
+def effort_of(model):
+    tail = model.rsplit("-", 1)[-1]
+    return tail if tail in EFFORTS else None
+
+
+def family_of(model):
+    for name, prefix in FAMILIES.items():
+        if model.startswith(prefix):
+            return name
+    return None
+
+
+def parse_min_weekly():
+    raw = os.environ.get("AGY_PICK_MIN_WEEKLY", "0.02")
+    try:
+        val = float(raw)
+    except ValueError:
+        refuse("invalid_min_weekly", raw)
+    if not math.isfinite(val) or val < 0.0 or val >= 1.0:
+        refuse("invalid_min_weekly", raw)
+    return val
+
+
+def parse_args(argv):
+    USAGE = "agy-pick (--task <extract|bounded|debug|review|design> [--family helium|neon] [--effort low|medium|high|xhigh] | <model>) [--account <label|home>]"
+    if not argv:
+        refuse("usage", USAGE)
+    model = task = family = effort = forced = None
+    i = 0
+    if argv[0] == "--task":
+        if len(argv) < 2 or argv[1] not in TASK_ROUTES:
+            refuse("usage", USAGE)
+        task = argv[1]
+        family, effort = TASK_ROUTES[task]
+        i = 2
+    elif argv[0].startswith("-"):
+        refuse("usage", USAGE)
+    else:
+        model = argv[0]
+        i = 1
+    while i < len(argv):
+        if argv[i] == "--family":
+            if task is None or i + 1 >= len(argv) or argv[i + 1] not in FAMILIES:
+                refuse("usage", USAGE)
+            family = argv[i + 1]
+            i += 2
+        elif argv[i] == "--effort":
+            if task is None or i + 1 >= len(argv) or argv[i + 1] not in EFFORTS:
+                refuse("usage", USAGE)
+            effort = argv[i + 1]
+            i += 2
+        elif argv[i] == "--account":
+            if forced is not None or i + 1 >= len(argv):
+                refuse("usage", USAGE)
+            forced = argv[i + 1]
+            i += 2
+        else:
+            refuse("usage", USAGE)
+    if task is not None:
+        model = f"{FAMILIES[family]}{effort}"
+    else:
+        family = family_of(model)
+        effort = effort_of(model)
+    return model, task, family, effort, forced
+
+
 def usage(home):
     """Return {group: {"weekly": (frac|None, reset), "5h": (frac|None, reset)}} or raise."""
     tok = os.path.join(home, TOKEN)
@@ -57,31 +140,39 @@ def usage(home):
         r = subprocess.run([AGY, "usage", "--json"], env=env, capture_output=True, text=True, timeout=60)
         if r.returncode != 0:
             raise RuntimeError("agy_usage_failed")
-        data = json.loads(r.stdout)["command"]["data"]["groups"]
+        parsed = json.loads(r.stdout)
+        if not isinstance(parsed, dict):
+            raise RuntimeError("agy_usage_unreadable")
+        data = parsed["command"]["data"]["groups"]
+        if not isinstance(data, list):
+            raise RuntimeError("agy_usage_unreadable")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     res = {}
     for g in data:
+        if not isinstance(g, dict):
+            raise RuntimeError("agy_usage_unreadable")
+        buckets = g.get("buckets", [])
+        if not isinstance(buckets, list):
+            raise RuntimeError("agy_usage_unreadable")
         w = {}
-        for b in g.get("buckets", []):
+        for b in buckets:
+            if not isinstance(b, dict):
+                raise RuntimeError("agy_usage_unreadable")
             f = b.get("remaining_fraction")
             if b.get("disabled") is True:
                 f = 0.0
-            ok = isinstance(f, (int, float)) and not isinstance(f, bool)
+            ok = isinstance(f, (int, float)) and not isinstance(f, bool) and math.isfinite(f)
             w[b.get("window")] = (float(f) if ok else None, b.get("reset_time"))
         res[g.get("name")] = w
     return res
 
 
 def main(argv):
-    if not argv or argv[0].startswith("-"):
-        refuse("usage", "agy-pick <model> [--account <label|home>]")
-    model, forced = argv[0], None
-    rest = argv[1:]
-    if rest:
-        if len(rest) != 2 or rest[0] != "--account":
-            refuse("usage", "agy-pick <model> [--account <label|home>]")
-        forced = rest[1]
+    model, task, family, effort, forced = parse_args(argv)
+    min_weekly = parse_min_weekly()
+    if any(model.startswith(p) for p in RETIRED_PREFIXES):
+        refuse("model_retired", model)
     try:
         with open(POLICY) as fh:
             pol = json.load(fh)
@@ -95,9 +186,9 @@ def main(argv):
         refuse("model_not_allowed", model)
     if not homes:
         refuse("no_agy_accounts")
-    if forced is not None:
-        match = [h for h in homes if forced in (h, label(h))]
-        if not match:
+    forced_norm = os.path.normpath(forced) if forced is not None else None
+    if forced_norm is not None:
+        if not any(forced_norm in (os.path.normpath(h), label(h)) for h in homes):
             refuse("account_unknown", forced)
     grp = group_of(model)
     rows = []
@@ -109,25 +200,33 @@ def main(argv):
             row["five_hour"], row["five_hour_reset"] = w.get("5h", (None, None))
             wk = row["weekly"]
             fh = row["five_hour"]
-            row["usable"] = wk is not None and wk > 0 and (fh is None or fh > 0)
+            row["usable"] = wk is not None and wk > min_weekly and (fh is None or fh > 0)
         except Exception as e:  # noqa: BLE001 - one unreadable account must not stop the others
             row["error"] = str(e) if str(e).startswith("agy_") else "agy_usage_unreadable"
             row["usable"] = False
         rows.append(row)
-    base = {"model": model, "group": grp, "accounts": rows}
-    if forced is not None:
-        r = next(r for r in rows if forced in (r["home"], r["account"]))
-        ans = dict(base, status="ok", account=r["account"], home=r["home"], weekly=r.get("weekly"),
-                   five_hour=r.get("five_hour"), reason="named by the user")
+    base = {
+        "model": model,
+        "effort": effort,
+        "task": task,
+        "family": family,
+        "group": grp,
+        "min_weekly": min_weekly,
+        "accounts": rows,
+    }
+    if forced_norm is not None:
+        r = next(r for r in rows if forced_norm in (os.path.normpath(r["home"]), r["account"]))
         if not r["usable"]:
-            ans["warning"] = "the named account has no quota left for this group (or could not be read)"
-        out(ans)
+            out(dict(base, status="exhausted", account=r["account"], home=r["home"],
+                     weekly=r.get("weekly"), five_hour=r.get("five_hour")), 3)
+        out(dict(base, status="ok", account=r["account"], home=r["home"],
+                 weekly=r.get("weekly"), five_hour=r.get("five_hour"), reason="named by the user"))
     usable = [r for r in rows if r["usable"]]
     if not usable:
         out(dict(base, status="exhausted"), 3)
     best = max(usable, key=lambda r: (r["weekly"], -rows.index(r)))
     out(dict(base, status="ok", account=best["account"], home=best["home"], weekly=best["weekly"],
-             five_hour=best["five_hour"], reason="largest weekly share among accounts with both windows left"))
+             five_hour=best["five_hour"], reason="largest weekly share above floor with 5h room"))
 
 
 if __name__ == "__main__":
