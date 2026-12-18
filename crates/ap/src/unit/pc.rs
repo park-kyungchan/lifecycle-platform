@@ -48,7 +48,7 @@ fn asks(
 /// The first command of a unit's `verifier_questions`, a backticked span, that the PC does not serve
 /// (`specs/ap/unit-run.md` R67): the PC's `ap` serves `ap check` alone (`specs/ap/run.md` R61), and
 /// it has no `ont`, `gh`, `herdr`, `systemctl`, `journalctl`, `sqlite3` or `psql` to run. A span's
-/// first word is read as written; a span of no word, or of another program, is no such command.
+/// first word is read as written; the command returned is the span's first line, cut at 200 bytes on a character boundary; a span of no word, or of another program, is no such command.
 pub fn unserved(questions: &str) -> Option<String> {
     const NOT_HERE: [&str; 7] = [
         "ont",
@@ -66,6 +66,14 @@ pub fn unserved(questions: &str) -> Option<String> {
             "ap" => words.next().is_some_and(|second| second != "check"),
             _ => NOT_HERE.contains(&first),
         };
-        not_served.then(|| span.trim().chars().take(200).collect())
+        not_served.then(|| {
+            // One line, at most 200 bytes, cut on a character boundary: what `ap run` takes as `not_on_pc`.
+            let line = span.trim().lines().next().unwrap_or_default().trim_end();
+            let mut end = line.len().min(200);
+            while !line.is_char_boundary(end) {
+                end -= 1;
+            }
+            line[..end].trim_end().to_owned()
+        })
     })
 }

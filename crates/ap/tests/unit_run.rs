@@ -8189,7 +8189,14 @@ fn r45_no_stages_or_a_large_file_gives_no_host_and_an_agy_verifier_asks_as_claud
 /// `AP_CHECK_MAX_SECONDS` 540.
 #[test]
 fn verifier_naming_an_ap_verb_stays_here() {
-    let cases: [(&str, Option<&str>); 9] = [
+    let long = format!("Run `ont {}` now.", "é".repeat(150));
+    let cut = format!("ont {}", "é".repeat(98));
+    let cases: [(&str, Option<&str>); 11] = [
+        (
+            "1. Run:\n```\ngh pr view 3\nont render runs_of_unit\n```\n",
+            Some("gh pr view 3"),
+        ),
+        (&long, Some(&cut)),
         (
             "Run `ap unit page k --for verifier` and read it.",
             Some("ap unit page k --for verifier"),
