@@ -5,42 +5,55 @@
 # when the file system has less than 10,240 MiB free.
 #   ./check          everything
 #   ./check content  only the steps that need no Rust build (a change of content/ or documents)
-#   ./check python   only the non-engine Python checks and unit tests (the CI job `python`)
+#   ./check python   only the non-engine Python checks and unit tests (the CI job `python`, as `./check python --jobs 4`)
 #   ./check lint     the non-Python content steps, then rustfmt and clippy (the CI job `lint`)
 #   ./check test [--shard <name>]
 #                    everything of ./check but the content steps, rustfmt and clippy (the CI job `test`), or one entry of ci/test-shards.json
+#   --jobs <N>       (modes all, content and python; N is 1 to 16) runs the Python steps as up to N processes at once,
+#                    each step's output printed whole in the steps' order; without it, or with 1, they run one by one
 #   ./check engine   only the engine's steps: rustfmt, clippy and the tests of the workspace engine/, its trace of
 #                    specs/ont/ and the test of its installer (the CI job `engine` when engine/ changed)
 set -euo pipefail
 self=$(realpath "$0")
 cd "$(dirname "$self")"
-mode=${1:-all}
+usage_line="usage: ./check [all|content|python|lint|test [--shard <name>]|engine] [--jobs <N>] (--jobs <N>, N 1 to 16, only with all, content or python)"
+mode=all
 shard=""
-case "$#" in
+jobs=1
+rest=("$@")
+if [ "$#" -gt 0 ] && [ "$1" != --jobs ]; then
+  mode=$1
+  rest=("${@:2}")
+fi
+case "$mode" in
+  all|content|python|lint|test|engine) ;;
+  *) echo "$usage_line" >&2; exit 2 ;;
+esac
+case "${#rest[@]}" in
   0) ;;
-  1)
-    case "$mode" in
-      all|content|python|lint|test|engine) ;;
-      *) echo "usage: ./check [all|content|python|lint|test [--shard <name>]|engine]" >&2; exit 2 ;;
-    esac
-    ;;
-  3)
-    if [ "$mode" != test ] || [ "$2" != --shard ] || [ -z "$3" ]; then
-      echo "usage: ./check [all|content|python|lint|test [--shard <name>]|engine]" >&2; exit 2
-    fi
-    shard=$3
-    if ! python3 -I -B -c '
+  2)
+    if [ "${rest[0]}" = --shard ] && [ "$mode" = test ] && [ -n "${rest[1]}" ]; then
+      shard=${rest[1]}
+      if ! python3 -I -B -c '
 import json, sys
 data = json.load(open(sys.argv[1], encoding="utf-8"))
 if not isinstance(data, dict) or sys.argv[2] not in data:
     sys.exit(1)
 ' ci/test-shards.json "$shard" 2>/dev/null; then
-      echo "usage: ./check test --shard <name> (unknown shard: $shard)" >&2
-      exit 2
+        echo "usage: ./check test --shard <name> (unknown shard: $shard)" >&2
+        exit 2
+      fi
+    elif [ "${rest[0]}" = --jobs ] && { [ "$mode" = all ] || [ "$mode" = content ] || [ "$mode" = python ]; }; then
+      case "${rest[1]}" in
+        [1-9]|1[0-6]) jobs=${rest[1]} ;;
+        *) echo "$usage_line" >&2; exit 2 ;;
+      esac
+    else
+      echo "$usage_line" >&2; exit 2
     fi
     ;;
   *)
-    echo "usage: ./check [all|content|python|lint|test [--shard <name>]|engine]" >&2; exit 2
+    echo "$usage_line" >&2; exit 2
     ;;
 esac
 # The declared skips (ci/skips.json, specs/ap/check.md R22): a step that cannot run here appends its row's id as one
@@ -82,39 +95,108 @@ say_skips() {
 }
 
 after_build="test_lesson_replay.py test_intake_suite.py test_question_set.py"
-python_steps() {
-  python3 -I -B ci/check-content.py
-  python3 -I -B -m unittest discover -s github -p 'test_*.py'
-  # host/, the host's configuration files: the steps of the operations repository's own check (its JSON parses, its
-  # shell scripts pass bash -n, the inventory's copies match their digests, nothing unlisted under deployments/).
-  python3 -I -B ci/check-host.py
-  # The guarded model lists of the host's policy (specs/ap/policy.md R26, R27): a change of a guarded list between the
-  # base commit and HEAD cites an owner request (act-rq-...), and an eval_run key for a qualification list; without a
-  # base commit nothing is compared. Its tests, ci/test_policy_model_lists.py, run with the other ci/test_*.py below.
-  # The script is an entry of map.json, so check-map.py refuses a tree without it; a copy of this file in a scratch
-  # tree without it (ci/test_skips.py) runs the other steps.
-  if [ -f ci/check-policy-model-lists.py ]; then
-    python3 -I -B ci/check-policy-model-lists.py --git >/dev/null
-  fi
-  python3 -I -B ci/check-map.py crates/ ci/ content/ deploy/ engine/ evals/ github/ host/ ontology/ scripts/ specs/ .github/ check rust-toolchain.toml Cargo.toml Cargo.lock
-  python3 -I -B ci/check-spec-trace.py
-  python3 -I -B ci/check-citations.py
-  # The work schema declares no action type and no view that the code, the content and the host's scripts do not name.
-  # It also refuses a frame, content file, eval or specification naming a member the schema lacks, apart from ci/schema-use-allow.txt.
-  python3 -I -B ci/check-schema-use.py
-  # The work schema's five design anti-patterns (ci/check-schema-design.py) stay within ci/schema-design-debt.json
-  # and the waivers of its debt file; the corpus schema holds zero offenders without a debt list.
-  python3 -I -B ci/check-schema-design.py
-  python3 -I -B ci/check-schema-design.py --schema ontology/corpus.schema.json
-  # Every skip site appends a declared id of ci/skips.json, and every declared id has its site.
-  python3 -I -B ci/skips.py declared
+# The Python steps, the one list of them: python_step_list prints one step per line, as the shell runs it (a line that
+# is empty or starts with `#` is no step). python_steps runs them one by one, in this order, and stops at the first
+# that fails; with `--jobs <N>` above 1 they run as up to N processes at once (python_steps_parallel).
+python_step_list() {
+  cat <<'STEPS'
+python3 -I -B ci/check-content.py
+python3 -I -B -m unittest discover -s github -p 'test_*.py'
+# host/, the host's configuration files: the steps of the operations repository's own check (its JSON parses, its
+# shell scripts pass bash -n, the inventory's copies match their digests, nothing unlisted under deployments/).
+python3 -I -B ci/check-host.py
+# The guarded model lists of the host's policy (specs/ap/policy.md R26, R27): a change of a guarded list between the
+# base commit and HEAD cites an owner request (act-rq-...), and an eval_run key for a qualification list; without a
+# base commit nothing is compared. Its tests, ci/test_policy_model_lists.py, run with the other ci/test_*.py below.
+# The script is an entry of map.json, so check-map.py refuses a tree without it; a copy of this file in a scratch
+# tree without it (ci/test_skips.py) runs the other steps.
+[ ! -f ci/check-policy-model-lists.py ] || python3 -I -B ci/check-policy-model-lists.py --git >/dev/null
+python3 -I -B ci/check-map.py crates/ ci/ content/ deploy/ engine/ evals/ github/ host/ ontology/ scripts/ specs/ .github/ check rust-toolchain.toml Cargo.toml Cargo.lock
+python3 -I -B ci/check-spec-trace.py
+python3 -I -B ci/check-citations.py
+# The work schema declares no action type and no view that the code, the content and the host's scripts do not name.
+# It also refuses a frame, content file, eval or specification naming a member the schema lacks, apart from ci/schema-use-allow.txt.
+python3 -I -B ci/check-schema-use.py
+# The work schema's five design anti-patterns (ci/check-schema-design.py) stay within ci/schema-design-debt.json
+# and the waivers of its debt file; the corpus schema holds zero offenders without a debt list.
+python3 -I -B ci/check-schema-design.py
+python3 -I -B ci/check-schema-design.py --schema ontology/corpus.schema.json
+# Every skip site appends a declared id of ci/skips.json, and every declared id has its site.
+python3 -I -B ci/skips.py declared
+STEPS
   # Every ci/test_*.py in sorted order, but those that build their stores with the engine: each of these has a step
   # of its own after the build.
   local test
   for test in $(cd ci && printf '%s\n' test_*.py | LC_ALL=C sort); do
     case " $after_build " in *" $test "*) continue ;; esac
-    python3 -I -B -m unittest discover -s ci -p "$test"
+    printf 'python3 -I -B -m unittest discover -s ci -p %s\n' "$test"
   done
+}
+python_steps_load() {
+  local line
+  python_step_lines=()
+  while IFS= read -r line; do
+    case "$line" in ''|'#'*) ;; *) python_step_lines+=("$line") ;; esac
+  done < <(python_step_list)
+}
+python_steps() {
+  local step
+  python_steps_load
+  if [ "$jobs" -gt 1 ]; then
+    python_steps_parallel "$jobs"
+    return
+  fi
+  for step in "${python_step_lines[@]}"; do
+    eval "$step"
+  done
+}
+# The steps as up to $1 processes at once, started in their order. Each one's output (standard output and standard
+# error together) goes to a file, and is printed whole, in the steps' order, once that step and every step before it
+# have ended; the ids of the declared skips that a step appends go to a file of its own, and to the file of the check in
+# the steps' order, so that the line of the skips is as one by one. All started steps run to their end; then each failed step has one line on standard error, and the check
+# ends with exit 1.
+python_steps_parallel() {
+  local n=$1 total=${#python_step_lines[@]} dir i started=0 finished=0 printed=0 waited
+  local ids_file=$CHECK_SKIPS
+  dir=$(mktemp -d "$skips_dir/steps.XXXXXXXX")
+  while [ "$printed" -lt "$total" ]; do
+    while [ "$started" -lt "$total" ] && [ $((started - finished)) -lt "$n" ]; do
+      (
+        rc=0
+        : > "$dir/$started.skips"
+        CHECK_SKIPS="$dir/$started.skips" bash -c "set -e; ${python_step_lines[$started]}" > "$dir/$started.out" 2>&1 || rc=$?
+        echo "$rc" > "$dir/$started.rc.tmp"
+        mv -- "$dir/$started.rc.tmp" "$dir/$started.rc"
+      ) &
+      started=$((started + 1))
+    done
+    waited=0
+    wait -n || waited=$?
+    if [ "$waited" -eq 127 ]; then
+      # No process is left: a step that never wrote its status was killed.
+      for ((i = 0; i < started; i++)); do
+        [ -e "$dir/$i.rc" ] || echo 1 > "$dir/$i.rc"
+      done
+    fi
+    finished=0
+    for ((i = 0; i < started; i++)); do
+      if [ -e "$dir/$i.rc" ]; then finished=$((finished + 1)); fi
+    done
+    while [ "$printed" -lt "$total" ] && [ -e "$dir/$printed.rc" ]; do
+      cat -- "$dir/$printed.out"
+      cat -- "$dir/$printed.skips" >> "$ids_file"
+      printed=$((printed + 1))
+    done
+  done
+  local failed=0
+  for ((i = 0; i < total; i++)); do
+    if [ "$(cat -- "$dir/$i.rc")" != 0 ]; then
+      echo "python_step_failed@check: ${python_step_lines[$i]}" >&2
+      failed=1
+    fi
+  done
+  rm -rf -- "$dir"
+  if [ "$failed" -ne 0 ]; then exit 1; fi
 }
 shell_steps() {
   bash scripts/test-install-content.sh

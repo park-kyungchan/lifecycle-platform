@@ -987,12 +987,21 @@ class WorkflowDraftAndScopeTest(unittest.TestCase):
     def test_content_scope_runs_python_and_shell_checks_once(self):
         python_job = "\n".join(self.jobs["python"])
         self.assertIn("needs.scope.outputs.run_rust == 'true'", python_job)
-        self.assertIn("run: ./check python", python_job)
+        self.assertIn("run: ./check python --jobs 4\n", python_job + "\n")
 
         lint_job = "\n".join(self.jobs["lint"])
         self.assertIn("if: needs.scope.outputs.run_rust == 'false'\n        run: ./check content", lint_job)
         self.assertIn("if: needs.scope.outputs.run_rust == 'true'\n        run: ./check lint", lint_job)
         self.assertEqual(self.text.count("ci/job-inputs.json"), 1)
+
+    # spec: specs/ap/ci.md#R13
+    def test_python_job_is_one_job_of_four_processes_without_a_matrix(self):
+        python_job = "\n".join(self.jobs["python"])
+        self.assertEqual(python_job.count("./check python"), 1)
+        self.assertIn("run: ./check python --jobs 4\n", python_job + "\n")
+        self.assertNotIn("matrix", python_job)
+        self.assertNotIn("shard", python_job)
+        self.assertFalse((REPO / "ci" / "python-shards.json").exists())
 
     # spec: specs/ap/ci.md#R3
     def test_test_scope_step_skips_only_no_test_paths_with_valid_base(self):
