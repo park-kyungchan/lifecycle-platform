@@ -3792,24 +3792,70 @@ fn sanitize_pass_str(s: &str, max_bytes: usize) -> String {
     truncate_utf8(&cleaned, max_bytes)
 }
 
-fn checkout_member_name(path: &str) -> String {
-    let full = format!("checkout:{path}");
-    if full.len() <= PASS_MAX_MEMBER_BYTES {
-        sanitize_pass_str(&full, PASS_MAX_MEMBER_BYTES)
-    } else {
-        let h = &digest(path.as_bytes())[..12];
-        let prefix = format!("checkout:{h}:");
-        let rem = PASS_MAX_MEMBER_BYTES.saturating_sub(prefix.len());
-        let tail_start = {
-            let mut i = path.len().saturating_sub(rem);
-            while i < path.len() && !path.is_char_boundary(i) {
-                i += 1;
-            }
-            i
-        };
-        let tail = sanitize_pass_str(&path[tail_start..], rem);
-        format!("{prefix}{tail}")
+fn allow_invalid_field(field: &str) -> &'static str {
+    match field {
+        "repository" => "repository",
+        "url" => "url",
+        "state" => "state",
+        "build_lock" => "build_lock",
+        "build_wait_seconds" => "build_wait_seconds",
+        "engine" => "engine",
+        "etc" => "etc",
+        "checkouts" => "checkouts",
+        "by" => "by",
+        "reason" => "reason",
+        "past" => "past",
+        "rollback" => "rollback",
+        "pc" => "pc",
+        "pc.host" => "pc.host",
+        "pc.ssh" => "pc.ssh",
+        "pc.bin" => "pc.bin",
+        "pc_stage" => "pc_stage",
+        "pc_stage.host" => "pc_stage.host",
+        "pc_stage.ssh" => "pc_stage.ssh",
+        "pc_stage.bin" => "pc_stage.bin",
+        "cloud" => "cloud",
+        "cloud.host" => "cloud.host",
+        "cloud.ssh" => "cloud.ssh",
+        "cloud.bin" => "cloud.bin",
+        "args" => "args",
+        "stdin" => "stdin",
+        _ => "field_invalid",
     }
+}
+
+fn allow_why(why: &str) -> &'static str {
+    match why {
+        "not_on_chain" => "not_on_chain",
+        "not_a_merge" => "not_a_merge",
+        "tree_differs" => "tree_differs",
+        "no_accepting_review" => "no_accepting_review",
+        "no_checked_merge" => "no_checked_merge",
+        "report_missing" => "report_missing",
+        "report_differs" => "report_differs",
+        "no engine/" => "no_engine",
+        "plan_not_accepted" => "plan_not_accepted",
+        _ => "",
+    }
+}
+
+fn allow_installer_name(name: &str) -> &'static str {
+    match name {
+        "ap" => "ap",
+        "content" => "content",
+        "ap-rollback" => "ap-rollback",
+        "content-rollback" => "content-rollback",
+        "ont" => "ont",
+        "ont-rollback" => "ont-rollback",
+        "migrate" => "migrate",
+        "etc-check" => "etc-check",
+        "etc" => "etc",
+        _ => "unknown",
+    }
+}
+
+fn checkout_member_name(path: &str) -> String {
+    format!("checkout:{}", &digest(path.as_bytes())[..12])
 }
 
 fn invocation_id(env: &[(String, String)]) -> Option<&str> {
@@ -3901,10 +3947,10 @@ fn collect_pass_members(rec: &Value, is_rollback: bool) -> Vec<PassMember> {
         ("skipped", code, String::new())
     } else if end == "refused" && code == "invalid_input" {
         let field = rec["detail"]["field"].as_str().unwrap_or("");
-        ("failed", "invalid_input", field.to_owned())
+        ("failed", "invalid_input", allow_invalid_field(field).to_owned())
     } else {
         let reason = if code.is_empty() { end } else { code };
-        let detail = rec["detail"]["why"].as_str().unwrap_or("").to_owned();
+        let detail = allow_why(rec["detail"]["why"].as_str().unwrap_or("")).to_owned();
         ("failed", reason, detail)
     };
     members.push(PassMember {
@@ -3913,6 +3959,50 @@ fn collect_pass_members(rec: &Value, is_rollback: bool) -> Vec<PassMember> {
         reason_code: deliver_reason.to_owned(),
         detail: deliver_detail,
     });
+
+    if let Some(installers) = rec["installers"].as_array() {
+        let mut by_name: Vec<(&'static str, bool, String, usize)> = Vec::new();
+        for row in installers {
+            let name = allow_installer_name(row["name"].as_str().unwrap_or(""));
+            let exit = row["exit"].as_i64();
+            let icode = row["code"].as_str().unwrap_or("");
+            let row_failed = match (name, exit) {
+                (_, Some(0)) => false,
+                ("etc-check", Some(1)) => false,
+                _ => true,
+            };
+            let row_reason = if !row_failed {
+                "ok".to_owned()
+            } else if !icode.is_empty() {
+                icode.to_owned()
+            } else if let Some(n) = exit {
+                format!("exit_{n}")
+            } else {
+                "spawn_failed".to_owned()
+            };
+            if let Some(entry) = by_name.iter_mut().find(|(n, _, _, _)| *n == name) {
+                entry.3 += 1;
+                if row_failed && !entry.1 {
+                    entry.1 = true;
+                    entry.2 = row_reason;
+                }
+            } else {
+                by_name.push((name, row_failed, row_reason, 1));
+            }
+        }
+        for (name, failed, reason, runs) in by_name {
+            members.push(PassMember {
+                member: format!("installer:{name}"),
+                member_result: if failed { "failed" } else { "ok" },
+                reason_code: reason,
+                detail: if runs > 1 {
+                    format!("runs={runs}")
+                } else {
+                    String::new()
+                },
+            });
+        }
+    }
 
     if let Some(roles) = rec["roles"].as_object() {
         let res = roles
@@ -3954,22 +4044,25 @@ fn collect_pass_members(rec: &Value, is_rollback: bool) -> Vec<PassMember> {
     }
 
     if let Some(units) = rec["units"].as_array() {
-        let mut failed_names = Vec::new();
-        let mut differs_names = Vec::new();
+        let mut failed_count = 0usize;
+        let mut differs_count = 0usize;
         for u in units {
-            let name = u["name"].as_str().unwrap_or("");
             let res = u["result"].as_str().unwrap_or("");
             let enabled = u["enabled"].as_bool();
             if res == "failed" || enabled == Some(false) {
-                failed_names.push(name);
+                failed_count += 1;
             } else if res == "host_differs" {
-                differs_names.push(name);
+                differs_count += 1;
             }
         }
-        let (mr, rc, detail) = if !failed_names.is_empty() || code == "units_failed" {
-            ("failed", "units_failed", failed_names.join(","))
-        } else if !differs_names.is_empty() || code == "units_host_differs" {
-            ("failed", "units_host_differs", differs_names.join(","))
+        let (mr, rc, detail) = if failed_count > 0 || code == "units_failed" {
+            ("failed", "units_failed", format!("failed={failed_count}"))
+        } else if differs_count > 0 || code == "units_host_differs" {
+            (
+                "failed",
+                "units_host_differs",
+                format!("host_differs={differs_count}"),
+            )
         } else {
             ("ok", "ok", String::new())
         };
@@ -3988,11 +4081,12 @@ fn collect_pass_members(rec: &Value, is_rollback: bool) -> Vec<PassMember> {
                 .and_then(Value::as_str)
                 .unwrap_or("failed");
             let ecode = obj.get("code").and_then(Value::as_str).unwrap_or("");
-            let why = obj
-                .get("detail")
-                .and_then(|d| d.get("why"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
+            let why = allow_why(
+                obj.get("detail")
+                    .and_then(|d| d.get("why"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+            );
             let (mr, rc) = if matches!(res, "same" | "installed") {
                 ("ok", res)
             } else {
@@ -4016,7 +4110,11 @@ fn collect_pass_members(rec: &Value, is_rollback: bool) -> Vec<PassMember> {
 
     if let Some(scripts) = rec["scripts"].as_array() {
         for row in scripts {
-            let name = row["name"].as_str().unwrap_or("unknown");
+            let name = match row["name"].as_str().unwrap_or("") {
+                "ap-batch-claude" => "ap-batch-claude",
+                "ap-batch-vertex" => "ap-batch-vertex",
+                _ => "unknown",
+            };
             let res = row["result"].as_str().unwrap_or("failed");
             let mr = match res {
                 "same" | "written" | "absent" => "ok",
@@ -4046,7 +4144,7 @@ fn collect_pass_members(rec: &Value, is_rollback: bool) -> Vec<PassMember> {
                     member: checkout_member_name(path),
                     member_result: mr,
                     reason_code: res.to_owned(),
-                    detail: path.to_owned(),
+                    detail: String::new(),
                 });
             }
         } else {
@@ -4091,7 +4189,6 @@ fn collect_pass_members(rec: &Value, is_rollback: bool) -> Vec<PassMember> {
                     .and_then(Value::as_str)
                     .unwrap_or("failed");
                 let scode = obj.get("code").and_then(Value::as_str).unwrap_or("");
-                let host = obj.get("host").and_then(Value::as_str).unwrap_or("");
                 let mr = match res {
                     "installed" | "same" => "ok",
                     "suppressed" if scode == "attempt_exists" => "skipped",
@@ -4105,7 +4202,7 @@ fn collect_pass_members(rec: &Value, is_rollback: bool) -> Vec<PassMember> {
                     } else {
                         scode.to_owned()
                     },
-                    detail: host.to_owned(),
+                    detail: String::new(),
                 });
             } else {
                 members.push(PassMember {
@@ -4364,7 +4461,9 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
         out
     } else if !read {
         let out = invalid("stdin");
-        emit_pass_line(&Host.environment(), &out.0, false);
+        if !only_check && !only_plan {
+            emit_pass_line(&Host.environment(), &out.0, false);
+        }
         out
     } else if only_check {
         check_request(&serde_json::from_slice(&bytes).unwrap_or(Value::Null))

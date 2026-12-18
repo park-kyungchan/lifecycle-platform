@@ -40,14 +40,31 @@ pass_encrypt=""
 pass_encrypt_code=""
 pass_copy=""
 pass_copy_code=""
+pass_list=""
+pass_list_code=""
 pass_verify=""
 pass_verify_code=""
 pass_prune=""
 pass_prune_code=""
+pass_finish=""
+pass_finish_code=""
 detail_step=""
 detail_exit=""
 detail_class=""
 remote=""
+
+_pass_clean() {
+  local s=$1 cap=$2 out="" i ch len=${#1}
+  [ "$len" -le "$cap" ] || len=$cap
+  for (( i = 0; i < len; i++ )); do
+    ch=${s:i:1}
+    case "$ch" in
+      [A-Za-z0-9._=,:-]) out+=$ch ;;
+      *) out+=_ ;;
+    esac
+  done
+  REPLY=$out
+}
 
 emit_pass() {
   local rc=$?
@@ -56,11 +73,13 @@ emit_pass() {
   [ -n "${INVOCATION_ID:-}" ] || return 0
   pass_emitted=1
   set +e
-  python3 -I -c '
+  local line=""
+  if command -v python3 > /dev/null 2>&1; then
+    line=$(python3 -I -c '
 import json, sys
 (inv, rc_s, cfg_r, cfg_c, lock_r, lock_c, bkp_r, bkp_c, ret_r, ret_c,
- enc_r, enc_c, copy_r, copy_c, ver_r, ver_c, prn_r, prn_c,
- dstep, dexit, dclass) = sys.argv[1:]
+ enc_r, enc_c, copy_r, copy_c, list_r, list_c, ver_r, ver_c, prn_r, prn_c,
+ fin_r, fin_c, dstep, dexit, dclass) = sys.argv[1:]
 MAX_BYTES = 32768
 MAX_LINE = MAX_BYTES - 1  # reserve 1 byte for trailing newline
 def clean(s, cap):
@@ -71,31 +90,32 @@ def clean(s, cap):
     return b[:cap].decode("utf-8", errors="ignore")
 rdetail = f"step={dstep},exit={dexit},class={dclass}" if dstep else ""
 members = []
+seen = set()
 def add(name, res, code, detail=""):
-    if not res:
+    if not res or name in seen:
         return
+    seen.add(name)
     members.append({
         "member": clean(name, 128),
         "member_result": res,
         "reason_code": clean(code or res, 128),
         "detail": clean(detail, 512),
     })
-if cfg_r == "failed":
-    add("config", cfg_r, cfg_c)
-if lock_r in ("skipped", "failed"):
-    add("lock", lock_r, lock_c)
+add("config", cfg_r, cfg_c)
+add("lock", lock_r, lock_c)
 add("backup", bkp_r, bkp_c)
-if ret_r == "failed":
-    add("retention", ret_r, ret_c)
+add("retention", ret_r, ret_c)
 add("remote_encrypt", enc_r, enc_c)
 add("remote_copy", copy_r, copy_c, rdetail if dstep == "copyto" else "")
-add("remote_verify", ver_r, ver_c, rdetail if dstep == "lsf" else "")
+add("remote_list", list_r, list_c, rdetail if dstep == "lsf" else "")
+add("remote_verify", ver_r, ver_c)
 add("remote_prune", prn_r, prn_c, rdetail if dstep == "deletefile" else "")
+add("finish", fin_r, fin_c)
 rc = int(rc_s) if rc_s.isdigit() else 1
 if rc != 0 and not any(m["member_result"] == "failed" for m in members):
-    add("backup", "failed", f"exit_{rc}")
+    add("exit", "failed", f"exit_{rc}")
 if not members:
-    add("backup", "ok" if rc == 0 else "failed", "ok" if rc == 0 else f"exit_{rc}")
+    add("exit", "ok" if rc == 0 else "failed", "ok" if rc == 0 else f"exit_{rc}")
 inv_clean = clean(inv, 128)
 def render():
     obj = {"schema": 1, "service": "ont-backup.service", "invocation": inv_clean, "members": members}
@@ -108,7 +128,7 @@ if len(line.encode("utf-8")) > MAX_LINE:
         line = render()
         if len(line.encode("utf-8")) <= MAX_LINE:
             break
-sys.stdout.write(line + "\n")
+sys.stdout.write(line)
 ' "$INVOCATION_ID" "$rc" \
   "$pass_config" "$pass_config_code" \
   "$pass_lock" "$pass_lock_code" \
@@ -116,9 +136,53 @@ sys.stdout.write(line + "\n")
   "$pass_retention" "$pass_retention_code" \
   "$pass_encrypt" "$pass_encrypt_code" \
   "$pass_copy" "$pass_copy_code" \
+  "$pass_list" "$pass_list_code" \
   "$pass_verify" "$pass_verify_code" \
   "$pass_prune" "$pass_prune_code" \
-  "$detail_step" "$detail_exit" "$detail_class" >&2 2>/dev/null || true
+  "$pass_finish" "$pass_finish_code" \
+  "$detail_step" "$detail_exit" "$detail_class" 2>/dev/null) || line=""
+  fi
+  if [ -n "$line" ]; then
+    printf '%s\n' "$line" >&2
+    return 0
+  fi
+  # Pure-bash fallback when python3 is unavailable or fails: uses builtins only.
+  local inv_safe json="" any_failed=0 sep="" rdetail=""
+  _pass_clean "$INVOCATION_ID" 128; inv_safe=$REPLY
+  if [ -n "$detail_step" ]; then
+    local ds de dc
+    _pass_clean "$detail_step" 32; ds=$REPLY
+    _pass_clean "$detail_exit" 16; de=$REPLY
+    _pass_clean "$detail_class" 32; dc=$REPLY
+    rdetail="step=${ds},exit=${de},class=${dc}"
+  fi
+  _add_fb() {
+    local name=$1 res=$2 code=$3 det=${4:-} c_safe d_safe
+    [ -n "$res" ] || return 0
+    case "$res" in ok|failed|skipped) ;; *) res=failed ;; esac
+    [ "$res" != failed ] || any_failed=1
+    _pass_clean "${code:-$res}" 128; c_safe=$REPLY
+    _pass_clean "$det" 128; d_safe=$REPLY
+    json+="${sep}{\"member\":\"${name}\",\"member_result\":\"${res}\",\"reason_code\":\"${c_safe}\",\"detail\":\"${d_safe}\"}"
+    sep=","
+  }
+  _add_fb config "$pass_config" "$pass_config_code"
+  _add_fb lock "$pass_lock" "$pass_lock_code"
+  _add_fb backup "$pass_backup" "$pass_backup_code"
+  _add_fb retention "$pass_retention" "$pass_retention_code"
+  _add_fb remote_encrypt "$pass_encrypt" "$pass_encrypt_code"
+  _add_fb remote_copy "$pass_copy" "$pass_copy_code" "$( [ "$detail_step" = copyto ] && printf '%s' "$rdetail" || true )"
+  _add_fb remote_list "$pass_list" "$pass_list_code" "$( [ "$detail_step" = lsf ] && printf '%s' "$rdetail" || true )"
+  _add_fb remote_verify "$pass_verify" "$pass_verify_code"
+  _add_fb remote_prune "$pass_prune" "$pass_prune_code" "$( [ "$detail_step" = deletefile ] && printf '%s' "$rdetail" || true )"
+  _add_fb finish "$pass_finish" "$pass_finish_code"
+  if [ "$rc" -ne 0 ] && [ "$any_failed" -eq 0 ]; then
+    _add_fb exit failed "exit_${rc}"
+  fi
+  if [ -z "$json" ]; then
+    if [ "$rc" -eq 0 ]; then _add_fb exit ok ok; else _add_fb exit failed "exit_${rc}"; fi
+  fi
+  printf 'AP_PASS {"schema":1,"service":"ont-backup.service","invocation":"%s","members":[%s]}\n' "$inv_safe" "$json" >&2
 }
 trap emit_pass EXIT
 
@@ -150,7 +214,7 @@ print(store, state, remote, keep, keep_daily, recipient, sep="\n")
 [ "${#cfgv[@]}" -eq 6 ] || { pass_config=failed; pass_config_code=config_invalid; echo "refuse: the settings file is not valid" >&2; exit 2; }
 store=${cfgv[0]}; state=${cfgv[1]}; remote=${cfgv[2]}; keep=${cfgv[3]}; keep_daily=${cfgv[4]}; recipient=${cfgv[5]}
 [ -n "$store" ] && [ -n "$state" ] || { pass_config=failed; pass_config_code=config_invalid; echo "refuse: a path setting is empty" >&2; exit 2; }
-pass_config=ok
+pass_config=ok; pass_config_code=ok
 
 mkdir -p -- "$state" || { pass_lock=failed; pass_lock_code=state_dir_failed; exit 4; }
 exec 9> "$state/lock"
@@ -161,7 +225,7 @@ if ! flock -n 9; then
   echo "backup: busy"
   exit 0
 fi
-pass_lock=ok
+pass_lock=ok; pass_lock_code=ok
 rm -rf -- "$state"/.last.json.* "$state"/.enc.*   # files a killed run left; this run holds the lock
 
 now() { date -u "$1"; }
@@ -194,6 +258,7 @@ detail_step=""; detail_exit=""; detail_class=""
 # finish <exit status>: remove the working files, write last.json by a rename of a temporary file, print the line, exit.
 finish() {
   local tmp
+  pass_finish=failed; pass_finish_code=finish_failed
   rm -rf -- "$state"/.enc.*
   tmp=$(mktemp "$state/.last.json.XXXXXX")
   python3 -I -c '
@@ -208,6 +273,7 @@ print(json.dumps(rec, indent=1))
 ' "$at" "$store" "$backup" "$sha" "$bytes" "$retention" "$remote_state" "$remote_name" "$rsha" "$code" "$detail_step" "$detail_exit" "$detail_class" "${deleted[@]}" > "$tmp"
   chmod 0644 "$tmp"
   mv -f -- "$tmp" "$state/last.json"
+  pass_finish=ok; pass_finish_code=ok
   echo "backup: ${code:-ok} ${backup:--}"
   exit "$1"
 }
@@ -307,6 +373,8 @@ try:
     print(v if isinstance(v, str) and v else "retention_failed")
 except Exception:
     print("retention_failed")' "$retention" 2>/dev/null || echo retention_failed)
+else
+  pass_retention=ok; pass_retention_code=ok
 fi
 
 [ -n "$remote" ] || finish 0
@@ -364,7 +432,8 @@ step_failed() { detail_step=$1; detail_exit=$2; detail_class=$(classify "$work/r
 list_remote() {
   local rc=0
   listing=$(rclone lsf --format hsp --hash MD5 "$remote" 2> "$work/rclone.err") || rc=$?
-  if [ "$rc" -ne 0 ]; then pass_verify=failed; pass_verify_code=remote_list_failed; step_failed lsf "$rc"; code=remote_list_failed; finish 3; fi
+  if [ "$rc" -ne 0 ]; then pass_list=failed; pass_list_code=remote_list_failed; step_failed lsf "$rc"; code=remote_list_failed; finish 3; fi
+  pass_list=ok; pass_list_code=ok
 }
 
 # verify_listing <name> <size> <md5>...: every name in the listing with that size and MD5 (an empty hash fails).

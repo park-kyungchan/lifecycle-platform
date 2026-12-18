@@ -10869,9 +10869,13 @@ fn r80_pass_line_failed_spoke_followed_by_ok_spoke() {
     let pc = pass_member(&p, "spoke:pc");
     assert_eq!(pc["member_result"], "failed", "{p}");
     assert_eq!(pc["reason_code"], "pc_unreachable", "{p}");
+    assert_eq!(pc["detail"], "", "{p}");
     let stage = pass_member(&p, "spoke:pc_stage");
     assert_eq!(stage["member_result"], "ok", "{p}");
     assert_eq!(stage["reason_code"], "installed", "{p}");
+    assert_eq!(stage["detail"], "", "{p}");
+    assert!(!err.contains("pc-stage"), "hostname leaked: {err}");
+    assert!(!err.contains("apcheck"), "ssh user leaked: {err}");
 }
 
 // spec: specs/ap/deliver.md#R80
@@ -10916,6 +10920,9 @@ fn r80_pass_line_twenty_long_checkouts_stay_bounded() {
         .collect();
     assert_eq!(unique.len(), 20, "checkout member names must be unique");
     for (i, m) in checkouts.iter().enumerate() {
+        let name = m["member"].as_str().unwrap();
+        assert_eq!(name.len(), "checkout:".len() + 12, "{name}");
+        assert_eq!(m["detail"], "", "{m}");
         if i % 2 == 0 {
             assert_eq!(m["member_result"], "ok", "{m}");
             assert_eq!(m["reason_code"], "forwarded", "{m}");
@@ -10924,6 +10931,7 @@ fn r80_pass_line_twenty_long_checkouts_stay_bounded() {
             assert_eq!(m["reason_code"], "fetch_failed", "{m}");
         }
     }
+    assert!(!err.contains("/repo-"), "raw checkout path leaked: {err}");
     assert_eq!(pass_member(&p, "deliver")["member_result"], "ok", "{p}");
 }
 
@@ -10934,7 +10942,7 @@ fn r80_pass_line_invalid_input_emits_once() {
     if std::env::var(CASE).is_ok() {
         let mut w = W::at_pin();
         w.invocation = Some("inv-invalid-789".into());
-        let (v, exit) = w.run_with(&json!({"unknown": 1}));
+        let (v, exit) = w.run_with(&json!({"secret_key_name": 1}));
         assert_eq!((exit, v["code"].as_str()), (2, Some("invalid_input")), "{v}");
         return;
     }
@@ -10944,5 +10952,64 @@ fn r80_pass_line_invalid_input_emits_once() {
     let d = pass_member(&p, "deliver");
     assert_eq!(d["member_result"], "failed", "{p}");
     assert_eq!(d["reason_code"], "invalid_input", "{p}");
-    assert_eq!(d["detail"], "unknown", "{p}");
+    assert_eq!(d["detail"], "field_invalid", "{p}");
+    assert!(!err.contains("secret_key_name"), "raw field leaked: {err}");
+}
+
+// spec: specs/ap/deliver.md#R80
+#[test]
+fn r80_pass_line_records_installer_failure_when_end_installed() {
+    const CASE: &str = "AP_TEST_R80_INST_FAIL";
+    if std::env::var(CASE).is_ok() {
+        let mut w = W::new();
+        w.invocation = Some("inv-inst-fail".into());
+        w.same_content = true;
+        let content = w.inst.get_mut("content").unwrap();
+        (content.tree, content.exit, content.out) = (None, 2, String::new());
+        let (v, exit) = w.run();
+        assert_eq!(
+            (end(&v), exit),
+            (("installed", "content_refused"), 0),
+            "{v}"
+        );
+        return;
+    }
+    let err = run_pass_case(
+        "r80_pass_line_records_installer_failure_when_end_installed",
+        CASE,
+        "1",
+    );
+    let p = parse_one_pass_line(&err);
+    assert_eq!(p["invocation"], "inv-inst-fail", "{p}");
+    assert_eq!(pass_member(&p, "deliver")["member_result"], "ok", "{p}");
+    assert_eq!(pass_member(&p, "installer:ap")["member_result"], "ok", "{p}");
+    let content = pass_member(&p, "installer:content");
+    assert_eq!(content["member_result"], "failed", "{p}");
+    assert_eq!(content["reason_code"], "content_refused", "{p}");
+}
+
+// spec: specs/ap/deliver.md#R80
+#[test]
+fn r80_pass_line_check_and_plan_never_emit_on_stdin_failure() {
+    use std::io::Write;
+    let exe = env!("CARGO_BIN_EXE_ap");
+    let oversized = vec![b'x'; 2 * 1024 * 1024];
+    for sub in ["check", "plan"] {
+        let mut child = marked(exe)
+            .args(["deliver", sub])
+            .env("INVOCATION_ID", "inv-readonly-sub")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let _ = child.stdin.take().unwrap().write_all(&oversized);
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{sub}: {out:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !err.contains("AP_PASS "),
+            "read-only subcommand `deliver {sub}` emitted AP_PASS: {err}"
+        );
+    }
 }
