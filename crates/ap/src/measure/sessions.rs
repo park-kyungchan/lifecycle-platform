@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     ffi::OsString,
     io::Write,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
@@ -1024,12 +1024,11 @@ fn role_without_stage(cwd: &str, o: &Options) -> &'static str {
     }
 }
 
-/// USD at list price in millionths (the read-out's `cost`): the `+long` rate past `long_over_tokens`, 0 without a price.
+/// USD at list price in millionths (the read-out's `cost`): the `+long` rate past `long_over_tokens`,
+/// `None` without a price so callers can report unpriced model names instead of hiding them as 0.
 /// The lookup is by exact name: a short Claude name (`opus`, `sonnet`, `haiku`) is priced by its alias rows in `evals/prices.tsv`.
-fn micros(model: Option<&str>, tok: &[u64; KINDS], rates: &Rates) -> i64 {
-    let Some(mut r) = model.and_then(|m| rates.get(m)) else {
-        return 0;
-    };
+fn micros_priced(model: Option<&str>, tok: &[u64; KINDS], rates: &Rates) -> Option<i64> {
+    let mut r = model.and_then(|m| rates.get(m))?;
     let prompt = tok[0] + tok[2] + tok[3] + tok[4];
     if r.get("long_over_tokens")
         .is_some_and(|over| prompt as f64 > *over)
@@ -1049,7 +1048,27 @@ fn micros(model: Option<&str>, tok: &[u64; KINDS], rates: &Rates) -> i64 {
         .zip(tok)
         .map(|(k, n)| *n as f64 * r.get(*k).copied().unwrap_or(0.0))
         .sum();
-    sum.round() as i64
+    Some(sum.round() as i64)
+}
+
+/// Prices a model call in micro-USD; when the model has no row in `rates` and tokens are non-zero,
+/// increments `unpriced[model]` and returns 0.
+fn price_or_track(
+    model: Option<&str>,
+    tok: &[u64; KINDS],
+    rates: &Rates,
+    unpriced: &mut BTreeMap<String, u64>,
+) -> i64 {
+    match micros_priced(model, tok, rates) {
+        Some(usd) => usd,
+        None => {
+            if tok.iter().any(|&n| n > 0) {
+                let name = model.filter(|m| !m.is_empty()).unwrap_or("unknown");
+                *unpriced.entry(name.to_owned()).or_default() += 1;
+            }
+            0
+        }
+    }
 }
 
 struct Pass<'a> {
@@ -1061,6 +1080,7 @@ struct Pass<'a> {
     owner: BTreeMap<String, String>,
     runs: BTreeMap<Key, Run>,
     skipped_route: BTreeSet<Key>,
+    unpriced_models: BTreeMap<String, u64>,
 }
 impl Pass<'_> {
     fn cwd(&self, session: &str, fallback: &str) -> String {
@@ -1177,6 +1197,7 @@ fn assemble(
         owner,
         runs: BTreeMap::new(),
         skipped_route: BTreeSet::new(),
+        unpriced_models: BTreeMap::new(),
     };
     let mids: Vec<String> = p
         .read
@@ -1193,8 +1214,11 @@ fn assemble(
             continue;
         };
         let (ts, model, tok, cwd) = (m.ts.clone(), m.model.clone(), m.tok, m.cwd.clone());
-        let usd = micros(model.as_deref(), &tok, &o.rates);
-        let Some(run) = p.run_of(&session, &ts, &cwd) else {
+        let Some(key) = p.key_of(&session, &ts, &cwd) else {
+            continue;
+        };
+        let usd = price_or_track(model.as_deref(), &tok, &o.rates, &mut p.unpriced_models);
+        let Some(run) = p.runs.get_mut(&key) else {
             continue;
         };
         run.messages.push((ts.clone(), tok));
@@ -1300,7 +1324,12 @@ fn assemble(
         if day < o.since.as_str() {
             continue;
         }
-        let usd = micros(Some(&st.model), &st.tokens, &o.rates);
+        let usd = price_or_track(
+            Some(&st.model),
+            &st.tokens,
+            &o.rates,
+            &mut p.unpriced_models,
+        );
         let msgs = if st.turns > 0 {
             st.turns
         } else if st.has_tokens || usd > 0 {
@@ -1504,6 +1533,10 @@ fn agy_accounts(root: &Value) -> Vec<PathBuf> {
 const RUNTIME_AGY: &str = "agy";
 /// The role of a run of an `agy` Lead's conversation (R3): the stored `run.role`, not an apply's claim.
 const LEAD: &str = "lead";
+/// The role of a run discovered via `invoke_subagent` in an `agy` Lead's transcript.
+const SUBAGENT: &str = "subagent";
+/// The marker emitted in `GENERIC` tool-response lines when `invoke_subagent` creates a subagent.
+const SUBAGENT_MARKER: &str = "Created the following subagent:";
 /// The transcript of conversation `<id>` under an `agy` account directory.
 fn agy_transcript(account: &Path, conversation: &str) -> PathBuf {
     account
@@ -1521,8 +1554,15 @@ fn conversation_id(id: &str) -> bool {
         && !id.contains('\0')
 }
 /// The members of a transcript line the pass keeps; serde skips every other member.
+/// `content` is inspected only to extract validated `invoke_subagent` conversation ids and never stored.
 #[derive(serde::Deserialize)]
 struct AgyLine {
+    #[serde(default, rename = "type")]
+    kind: Option<Value>,
+    #[serde(default)]
+    content: Option<Value>,
+    #[serde(default)]
+    exit_code: Option<Value>,
     #[serde(default)]
     model: Option<Value>,
     #[serde(default)]
@@ -1547,8 +1587,7 @@ fn agy_count(v: Option<&Value>) -> Option<u64> {
 /// tokens. `Err` for a line that is not such a call as it should be.
 /// A call: its time, its model and its tokens.
 type AgyCall = (String, String, [u64; KINDS]);
-fn agy_call(raw: &str) -> Result<Option<AgyCall>, ()> {
-    let line: AgyLine = serde_json::from_str(raw).map_err(|_| ())?;
+fn agy_call_from_line(line: &AgyLine) -> Result<Option<AgyCall>, ()> {
     let Some(input) = line.input_tokens.as_ref() else {
         return Ok(None);
     };
@@ -1566,17 +1605,98 @@ fn agy_call(raw: &str) -> Result<Option<AgyCall>, ()> {
         .to_owned();
     Ok(Some((utc(at), model, [input, output, read, 0, 0])))
 }
+/// Subagent `conversationId` values returned by `invoke_subagent` in a `GENERIC` tool-response line.
+/// Lines with `exit_code` are shell command outputs and are ignored to prevent false positives.
+fn agy_subagents_from_line(line: &AgyLine) -> Vec<String> {
+    if line.kind.as_ref().and_then(Value::as_str) != Some("GENERIC") || line.exit_code.is_some() {
+        return vec![];
+    }
+    let Some(text) = line.content.as_ref().and_then(Value::as_str) else {
+        return vec![];
+    };
+    let mut out = vec![];
+    for (idx, _) in text.match_indices(SUBAGENT_MARKER) {
+        let after = text[idx + SUBAGENT_MARKER.len()..].trim_start();
+        if !after.starts_with('{') {
+            continue;
+        }
+        if let Some(Ok(Value::Object(obj))) = serde_json::Deserializer::from_str(after)
+            .into_iter::<Value>()
+            .next()
+            && let Some(cid) = obj.get("conversationId").and_then(Value::as_str)
+            && conversation_id(cid)
+        {
+            out.push(cid.to_owned());
+        }
+    }
+    out
+}
 #[derive(Default)]
 struct AgyRead {
-    /// By conversation: the account directory's last component and the calls.
+    /// By Lead conversation: the account directory's last component and the calls.
     conversations: BTreeMap<String, (String, Vec<AgyCall>)>,
+    /// By discovered subagent conversation: the account directory's last component, parent Lead's intent, and the calls.
+    subagents: BTreeMap<String, (String, String, Vec<AgyCall>)>,
     read: u64,
     unreadable: u64,
     unreadable_lines: u64,
 }
-/// The transcripts of the `agy` Lead conversations: for each `lead_session` of an intent that no stage record names
-/// as its `session`, the first account (by path) that holds its transcript, when that file was modified at or after
-/// `since_epoch`. No other conversation is opened.
+/// Reads one `agy` conversation transcript from the first account (by path) that holds it when modified
+/// at or after `since_epoch`. Returns `(account_name, calls, discovered_subagent_ids)` when read.
+fn read_agy_transcript(
+    accounts: &[PathBuf],
+    conversation: &str,
+    since_epoch: u64,
+    r: &mut AgyRead,
+) -> Option<(String, Vec<AgyCall>, Vec<String>)> {
+    for account in accounts {
+        let path = agy_transcript(account, conversation);
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        let mtime = (meta.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs());
+        if mtime < since_epoch {
+            return None;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            r.unreadable += 1;
+            return None;
+        };
+        r.read += 1;
+        let (mut calls, mut subs, mut bad) = (vec![], vec![], 0);
+        for raw in String::from_utf8_lossy(&bytes).lines() {
+            if raw.trim().is_empty() {
+                continue;
+            }
+            let Ok(line) = serde_json::from_str::<AgyLine>(raw) else {
+                bad += 1;
+                continue;
+            };
+            match agy_call_from_line(&line) {
+                Ok(Some(call)) => calls.push(call),
+                Ok(None) => {}
+                Err(()) => bad += 1,
+            }
+            subs.extend(agy_subagents_from_line(&line));
+        }
+        if bad > 0 {
+            r.unreadable += 1;
+            r.unreadable_lines += bad;
+        }
+        let name = (account.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        return Some((name, calls, subs));
+    }
+    None
+}
+/// The transcripts of the `agy` Lead conversations and any subagents they spawned via `invoke_subagent`:
+/// for each `lead_session` of an intent that no stage record names as its `session`, reads the first account
+/// (by path) that holds its transcript when modified at or after `since_epoch`, then follows validated
+/// `invoke_subagent` `conversationId`s breadth-first (deduplicated; skipping staged, Lead, and academy ids).
+/// No unreferenced conversation is opened.
 fn read_agy_leads(
     accounts: &[PathBuf],
     leads: &BTreeMap<String, String>,
@@ -1589,7 +1709,9 @@ fn read_agy_leads(
     if accounts.is_empty() {
         return r;
     }
-    for conversation in leads.keys() {
+    let mut seen: BTreeSet<String> = leads.keys().cloned().collect();
+    let mut pending: VecDeque<(String, String)> = VecDeque::new();
+    for (conversation, intent) in leads {
         if staged.contains(conversation.as_str()) || !conversation_id(conversation) {
             continue;
         }
@@ -1597,77 +1719,91 @@ fn read_agy_leads(
             *skipped += 1;
             continue;
         }
-        for account in accounts {
-            let path = agy_transcript(account, conversation);
-            let Ok(meta) = std::fs::metadata(&path) else {
+        let Some((name, calls, subs)) = read_agy_transcript(accounts, conversation, since_epoch, &mut r)
+        else {
+            continue;
+        };
+        r.conversations.insert(conversation.clone(), (name, calls));
+        for sub in subs {
+            if staged.contains(sub.as_str()) || leads.contains_key(&sub) || !seen.insert(sub.clone()) {
                 continue;
-            };
-            let mtime = (meta.modified().ok())
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_secs());
-            if mtime < since_epoch {
-                break;
             }
-            let Ok(bytes) = std::fs::read(&path) else {
-                r.unreadable += 1;
-                break;
-            };
-            r.read += 1;
-            let (mut calls, mut bad) = (vec![], 0);
-            for raw in String::from_utf8_lossy(&bytes).lines() {
-                if raw.trim().is_empty() {
-                    continue;
-                }
-                match agy_call(raw) {
-                    Ok(Some(call)) => calls.push(call),
-                    Ok(None) => {}
-                    Err(()) => bad += 1,
-                }
+            if !include_academy && academy(&sub, false) {
+                *skipped += 1;
+                continue;
             }
-            if bad > 0 {
-                r.unreadable += 1;
-                r.unreadable_lines += bad;
+            pending.push_back((sub, intent.clone()));
+        }
+    }
+    while let Some((sub_conv, parent_intent)) = pending.pop_front() {
+        let Some((name, calls, nested)) = read_agy_transcript(accounts, &sub_conv, since_epoch, &mut r)
+        else {
+            continue;
+        };
+        r.subagents
+            .insert(sub_conv, (name, parent_intent.clone(), calls));
+        for child in nested {
+            if staged.contains(child.as_str())
+                || leads.contains_key(&child)
+                || !seen.insert(child.clone())
+            {
+                continue;
             }
-            let name = (account.file_name())
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            r.conversations.insert(conversation.clone(), (name, calls));
-            break;
+            if !include_academy && academy(&child, false) {
+                *skipped += 1;
+                continue;
+            }
+            pending.push_back((child, parent_intent.clone()));
         }
     }
     r
 }
-/// The runs of the `agy` Lead conversations (R3, R5): runtime `agy`, role `lead`, the intent whose `lead_session`
-/// it is, one message per call of a day at or after `--since`.
-fn add_agy_leads(p: &mut Pass<'_>, agy: AgyRead, leads: &BTreeMap<String, String>) {
-    for (conversation, (account, calls)) in agy.conversations {
-        let key = Key::Session(conversation.clone());
-        if p.runs.contains_key(&key) {
+fn insert_agy_run(
+    p: &mut Pass<'_>,
+    conversation: String,
+    account: String,
+    role: &str,
+    lead_of: Option<String>,
+    calls: Vec<AgyCall>,
+) {
+    let key = Key::Session(conversation.clone());
+    if p.runs.contains_key(&key) {
+        return;
+    }
+    let mut run = Run {
+        runtime: RUNTIME_AGY.to_owned(),
+        session: conversation,
+        role: role.to_owned(),
+        account,
+        lead_of,
+        ..Run::default()
+    };
+    for (ts, model, tok) in calls {
+        let day = ts[..10].to_owned();
+        if day.as_str() < p.o.since.as_str() {
             continue;
         }
-        let mut run = Run {
-            runtime: RUNTIME_AGY.to_owned(),
-            session: conversation.clone(),
-            role: LEAD.to_owned(),
-            account,
-            lead_of: leads.get(&conversation).cloned(),
-            ..Run::default()
-        };
-        for (ts, model, tok) in calls {
-            let day = ts[..10].to_owned();
-            if day.as_str() < p.o.since.as_str() {
-                continue;
-            }
-            let usd = micros(Some(&model), &tok, &p.o.rates);
-            run.messages.push((ts, tok));
-            *run.models.entry(model).or_default() += 1;
-            let d = run.days.entry(day).or_default();
-            d.messages += 1;
-            d.usd_micros += usd;
-        }
-        if !run.messages.is_empty() {
-            p.runs.insert(key, run);
-        }
+        let usd = price_or_track(Some(&model), &tok, &p.o.rates, &mut p.unpriced_models);
+        run.messages.push((ts, tok));
+        *run.models.entry(model).or_default() += 1;
+        let d = run.days.entry(day).or_default();
+        d.messages += 1;
+        d.usd_micros += usd;
+    }
+    if !run.messages.is_empty() {
+        p.runs.insert(key, run);
+    }
+}
+/// The runs of the `agy` Lead conversations (R3, R5) and their discovered `invoke_subagent` conversations:
+/// runtime `agy`, role `lead` (or `subagent`), linked to the Lead's intent, one message per call of a day
+/// at or after `--since`.
+fn add_agy_leads(p: &mut Pass<'_>, agy: AgyRead, leads: &BTreeMap<String, String>) {
+    for (conversation, (account, calls)) in agy.conversations {
+        let lead_of = leads.get(&conversation).cloned();
+        insert_agy_run(p, conversation, account, LEAD, lead_of, calls);
+    }
+    for (conversation, (account, parent_intent, calls)) in agy.subagents {
+        insert_agy_run(p, conversation, account, SUBAGENT, Some(parent_intent), calls);
     }
 }
 
@@ -1971,6 +2107,7 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
         "files": {"read": files, "cached": cached, "skipped_academy": skipped, "unreadable_lines": unreadable,
             "agy_read": agy_read, "agy_unreadable": agy_unreadable},
         "skipped_route": p.skipped_route.len(),
+        "unpriced_models": p.unpriced_models,
         "runs": {"recorded": t.recorded, "extended": t.extended, "measured": t.measured, "unchanged": unchanged},
         "checks": {"read": checks_tally.read, "recorded": checks_tally.recorded, "already_applied": checks_tally.already_applied, "unparsed": checks_tally.unparsed, "failed": checks_tally.failed},
         "failed": t.failed});
