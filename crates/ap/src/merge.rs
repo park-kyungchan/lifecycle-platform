@@ -9,6 +9,7 @@
 //! real branch back before `close_merge`, runs `merge_unit`, starts `ap-deliver.service`
 //! best-effort, and recovers started merges across restarts.
 mod break_glass;
+pub(crate) mod dependencies;
 mod github;
 mod shared;
 
@@ -707,6 +708,20 @@ fn execute_approve(
     let unit_key = m["unit"]["native_key"].as_str();
     let intent_key = m["intent"]["native_key"].as_str();
 
+    // R24: the approval of a Dependabot head names every package or action its review marks NEW.
+    if let Some(rv) = store::get_of::<objects::Review>(s, store, review_key)?
+        && rv["author_family"] == "dependabot"
+    {
+        let missing = unnamed_new_packages(s, &rv, &reason)?;
+        if !missing.is_empty() {
+            let mut detail = missing.join(" ");
+            while detail.len() > 100 {
+                detail.pop();
+            }
+            return Err(fail("new_package_not_named", "reason", json!(detail)));
+        }
+    }
+
     let actor = Actor {
         agent: &agent,
         session: &session,
@@ -745,6 +760,28 @@ fn execute_approve(
         }),
         0,
     ))
+}
+
+/// The packages and actions the review's `dependency-changes.md` marks NEW that `reason` does not
+/// name (`specs/ap/merge.md` R24). A file that cannot be read names every package unread: refused.
+fn unnamed_new_packages(
+    s: &mut impl System,
+    review: &Value,
+    reason: &str,
+) -> Result<Vec<String>, Failure> {
+    let unreadable = || fail("new_package_not_named", "reason", json!("unreadable"));
+    let prompt = review["prompt"].as_str().ok_or_else(unreadable)?;
+    let dir = prompt.rsplit_once('/').map_or("", |(d, _)| d);
+    let path = format!("{dir}/{}", dependencies::FILE);
+    let text = s
+        .read(&path)
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+        .ok_or_else(unreadable)?;
+    Ok(dependencies::new_names(&text)
+        .into_iter()
+        .filter(|name| !dependencies::names(reason, name))
+        .collect())
 }
 
 // ---- Subcommand: status (R12) ------------------------------------------------------------------
@@ -2675,6 +2712,9 @@ fn process_queued_merge(
         // R4: Verify newest closed packet review still accepts and the recorded review is still closed accept.
         let newest = newest_closed_packet_review(s, store, &repository, pull_request, &head)?;
         let recorded_rev = store::get_of::<objects::Review>(s, store, &review_key)?;
+        let dependabot = recorded_rev
+            .as_ref()
+            .is_some_and(|rv| rv["author_family"] == "dependabot");
         let review_ok = newest.is_some_and(|(_, f)| f["verdict"] == "accept")
             && recorded_rev.is_some_and(|rv| rv["status"] == "closed" && rv["verdict"] == "accept");
         if !review_ok {
@@ -2684,6 +2724,26 @@ fn process_queued_merge(
                 "trunk": trunk_key,
                 "pull_request": pull_request,
                 "outcome": "review_missing",
+            })));
+        }
+
+        // R24: a head whose review records `author_family` `dependabot` takes one approve turn,
+        // before a candidate is built.
+        if dependabot && !approved {
+            apply_refuse_merge(
+                s,
+                store,
+                merge_key,
+                MergeOutcome::NeedsApproval,
+                None,
+                Some("dependabot"),
+            )?;
+            return Ok(Some(json!({
+                "merge": merge_key,
+                "trunk": trunk_key,
+                "pull_request": pull_request,
+                "outcome": "needs_approval",
+                "detail": "dependabot",
             })));
         }
 
