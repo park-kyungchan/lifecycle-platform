@@ -1,7 +1,7 @@
 {
  "format": "ontology-schema/v1",
  "domain": "work",
- "version": 51,
+ "version": 52,
  "namespace": {
   "instance": "vps://palantirkc",
   "account": "root"
@@ -422,6 +422,27 @@
     "T2",
     "T3"
    ]
+  },
+  "pass_outcome": {
+   "base": "string",
+   "enum": [
+    "ok",
+    "degraded",
+    "failed"
+   ]
+  },
+  "member_result": {
+   "base": "string",
+   "enum": [
+    "ok",
+    "failed",
+    "skipped",
+    "expected_offline"
+   ]
+  },
+  "service_unit": {
+   "base": "string",
+   "pattern": "^[a-z0-9-]+\\.service$"
   }
  },
  "sources": {
@@ -3458,6 +3479,82 @@
      "description": "When upsert_repository applied last."
     }
    }
+  },
+  "service_pass": {
+   "description": "Per-invocation evidence record of a scheduled service pass, its member results, aggregate outcome, and next due deadline (work@52, ohb-pass-schema).",
+   "owner": "ontology",
+   "primary_key": {
+    "from": "$action_id"
+   },
+   "title": "service",
+   "properties": {
+    "service": {
+     "type": {
+      "value_type": "service_unit"
+     },
+     "required": true,
+     "description": "Systemd unit name whose pass executed."
+    },
+    "host": {
+     "type": {
+      "ref": "host"
+     },
+     "required": true,
+     "description": "Host where the service pass executed."
+    },
+    "trigger": {
+     "type": "string",
+     "required": true,
+     "max_bytes": 200,
+     "description": "What triggered the pass (for example timer, manual, or invocation trigger)."
+    },
+    "started_at": {
+     "type": {
+      "value_type": "utc_time"
+     },
+     "required": true,
+     "description": "UTC timestamp when the pass started."
+    },
+    "ended_at": {
+     "type": {
+      "value_type": "utc_time"
+     },
+     "required": true,
+     "description": "UTC timestamp when the pass ended."
+    },
+    "next_due_by": {
+     "type": {
+      "value_type": "utc_time"
+     },
+     "required": true,
+     "description": "UTC deadline by which the next pass is expected; past this deadline without a newer pass the service reads silent."
+    },
+    "outcome": {
+     "type": {
+      "value_type": "pass_outcome"
+     },
+     "required": true,
+     "description": "Aggregate outcome matching sql_pass_outcome_of(members)."
+    },
+    "members": {
+     "type": {
+      "array": {
+       "struct": {
+        "member": {
+         "value_type": "nonempty_text"
+        },
+        "member_result": {
+         "value_type": "member_result"
+        },
+        "reason_code": "string",
+        "detail": "string"
+       }
+      }
+     },
+     "required": true,
+     "description": "Per-member results recorded for this pass (no max_bytes on struct fields per ont-core StructType)."
+    }
+   }
   }
  },
  "link_types": {
@@ -4079,6 +4176,16 @@
    "names": {
     "forward": "unit_wave",
     "reverse": "wave_units"
+   }
+  },
+  "service_pass_host": {
+   "from": "service_pass",
+   "via": "host",
+   "to": "host",
+   "cardinality": "many_to_one",
+   "names": {
+    "forward": "service_pass_host",
+    "reverse": "service_passes"
    }
   }
  },
@@ -17037,6 +17144,144 @@
      }
     }
    ]
+  },
+  "record_service_pass": {
+   "description": "Record one service pass invocation with its per-member results, aggregate outcome, and next_due_by deadline.",
+   "parameters": {
+    "service": {
+     "type": {
+      "value_type": "service_unit"
+     },
+     "required": true,
+     "description": "Systemd unit name whose pass ran."
+    },
+    "host": {
+     "type": {
+      "ref": "host"
+     },
+     "required": true,
+     "description": "Host where the service pass ran."
+    },
+    "trigger": {
+     "type": "string",
+     "required": true,
+     "max_bytes": 200,
+     "description": "What triggered the pass."
+    },
+    "started_at": {
+     "type": {
+      "value_type": "utc_time"
+     },
+     "required": true,
+     "description": "UTC start timestamp."
+    },
+    "ended_at": {
+     "type": {
+      "value_type": "utc_time"
+     },
+     "required": true,
+     "description": "UTC end timestamp."
+    },
+    "next_due_by": {
+     "type": {
+      "value_type": "utc_time"
+     },
+     "required": true,
+     "description": "UTC deadline for the next pass."
+    },
+    "outcome": {
+     "type": {
+      "value_type": "pass_outcome"
+     },
+     "required": true,
+     "description": "Aggregate outcome matching sql_pass_outcome_of(members)."
+    },
+    "members": {
+     "type": {
+      "array": {
+       "struct": {
+        "member": {
+         "value_type": "nonempty_text"
+        },
+        "member_result": {
+         "value_type": "member_result"
+        },
+        "reason_code": "string",
+        "detail": "string"
+       }
+      }
+     },
+     "required": true,
+     "description": "Non-empty per-member results array."
+    }
+   },
+   "submission_criteria": [
+    {
+     "code": "host_unknown",
+     "message": "Name an existing host.",
+     "all": [
+      {
+       "exists": "$host"
+      }
+     ]
+    },
+    {
+     "code": "members_empty",
+     "message": "Record at least one member result.",
+     "all": [
+      {
+       "ne": [
+        "$members",
+        []
+       ]
+      }
+     ]
+    },
+    {
+     "code": "ended_before_started",
+     "message": "ended_at must not be before started_at.",
+     "all": [
+      {
+       "ge": [
+        "$ended_at",
+        "$started_at"
+       ]
+      }
+     ]
+    },
+    {
+     "code": "outcome_mismatch",
+     "message": "outcome must match sql_pass_outcome_of(members).",
+     "all": [
+      {
+       "eq": [
+        {
+         "fn": "sql_pass_outcome_of",
+         "args": {
+          "members": "$members"
+         }
+        },
+        "$outcome"
+       ]
+      }
+     ]
+    }
+   ],
+   "rules": [
+    {
+     "create_object": "service_pass",
+     "set": {
+      "service": "$service",
+      "host": "$host",
+      "trigger": "$trigger",
+      "started_at": "$started_at",
+      "ended_at": "$ended_at",
+      "next_due_by": "$next_due_by",
+      "outcome": "$outcome",
+      "members": "$members"
+     }
+    }
+   ]
   }
  },
  "functions": {
@@ -18003,6 +18248,60 @@
    "returns": "integer",
    "answer_bytes": 16,
    "sql": "SELECT CASE WHEN EXISTS (SELECT 1 FROM json_each(:list) WHERE length(CAST(value AS BLOB)) < 1 OR length(CAST(value AS BLOB)) > 80 OR length(CAST(value AS BLOB)) <> length(value) OR instr(value, char(0)) <> 0 OR value GLOB '*[^A-Za-z0-9._-]*') THEN 0 ELSE 1 END"
+  },
+  "sql_pass_outcome_of": {
+   "kind": "sql",
+   "description": "Compute the aggregate pass outcome from a members array: failed if >=1 failed and 0 ok; degraded if >=1 failed and >=1 ok; else ok (skipped and expected_offline never fail).",
+   "parameters": {
+    "members": {
+     "type": {
+      "array": {
+       "struct": {
+        "member": {
+         "value_type": "nonempty_text"
+        },
+        "member_result": {
+         "value_type": "member_result"
+        },
+        "reason_code": "string",
+        "detail": "string"
+       }
+      }
+     },
+     "required": true,
+     "description": "Per-member results array of a service pass."
+    }
+   },
+   "returns": "string",
+   "answer_bytes": 64,
+   "sql": "SELECT CASE WHEN sum(CASE WHEN json_extract(m.value, '$.member_result') = 'failed' THEN 1 ELSE 0 END) > 0 AND sum(CASE WHEN json_extract(m.value, '$.member_result') = 'ok' THEN 1 ELSE 0 END) = 0 THEN 'failed' WHEN sum(CASE WHEN json_extract(m.value, '$.member_result') = 'failed' THEN 1 ELSE 0 END) > 0 AND sum(CASE WHEN json_extract(m.value, '$.member_result') = 'ok' THEN 1 ELSE 0 END) > 0 THEN 'degraded' ELSE 'ok' END FROM json_each(:members) AS m"
+  },
+  "sql_service_health": {
+   "kind": "sql",
+   "description": "Per-service health summary from recorded service_pass objects: last_outcome, last_ended_at, last_ok_at, next_due_by, silent (now > next_due_by), failed_reasons (latest failed codes), and repeated_failed_reasons (codes failed in both last 2 passes).",
+   "parameters": {
+    "service": {
+     "type": "string",
+     "required": false,
+     "description": "Optional systemd unit name filter; omitted or empty returns every service with a recorded pass."
+    }
+   },
+   "returns": {
+    "array": {
+     "struct": {
+      "service": "string",
+      "last_outcome": "string",
+      "last_ended_at": "string",
+      "last_ok_at": "string",
+      "next_due_by": "string",
+      "silent": "boolean",
+      "failed_reasons": "string",
+      "repeated_failed_reasons": "string"
+     }
+    }
+   },
+   "answer_bytes": 16384,
+   "sql": "SELECT s.service AS service, coalesce((SELECT p.outcome FROM object_service_pass AS p WHERE p.service = s.service ORDER BY p.ended_at DESC, p._key DESC LIMIT 1), '') AS last_outcome, coalesce((SELECT p.ended_at FROM object_service_pass AS p WHERE p.service = s.service ORDER BY p.ended_at DESC, p._key DESC LIMIT 1), '') AS last_ended_at, coalesce((SELECT p.ended_at FROM object_service_pass AS p WHERE p.service = s.service AND p.outcome = 'ok' ORDER BY p.ended_at DESC, p._key DESC LIMIT 1), '') AS last_ok_at, coalesce((SELECT p.next_due_by FROM object_service_pass AS p WHERE p.service = s.service ORDER BY p.ended_at DESC, p._key DESC LIMIT 1), '') AS next_due_by, CASE WHEN coalesce((SELECT p.next_due_by FROM object_service_pass AS p WHERE p.service = s.service ORDER BY p.ended_at DESC, p._key DESC LIMIT 1), '') <> '' AND (SELECT p.next_due_by FROM object_service_pass AS p WHERE p.service = s.service ORDER BY p.ended_at DESC, p._key DESC LIMIT 1) < (ont_day(:now) || 'T' || CASE WHEN ((:now % 86400) / 3600) < 10 THEN '0' || CAST(((:now % 86400) / 3600) AS TEXT) ELSE CAST(((:now % 86400) / 3600) AS TEXT) END || ':' || CASE WHEN (((:now % 86400) % 3600) / 60) < 10 THEN '0' || CAST((((:now % 86400) % 3600) / 60) AS TEXT) ELSE CAST((((:now % 86400) % 3600) / 60) AS TEXT) END || ':' || CASE WHEN (:now % 60) < 10 THEN '0' || CAST((:now % 60) AS TEXT) ELSE CAST((:now % 60) AS TEXT) END || 'Z') THEN 1 ELSE 0 END AS silent, coalesce((SELECT group_concat(DISTINCT json_extract(m.value, '$.reason_code')) FROM object_service_pass AS p JOIN json_each(p.members) AS m WHERE p._key = (SELECT q._key FROM object_service_pass AS q WHERE q.service = s.service ORDER BY q.ended_at DESC, q._key DESC LIMIT 1) AND json_extract(m.value, '$.member_result') = 'failed' AND coalesce(json_extract(m.value, '$.reason_code'), '') <> ''), '') AS failed_reasons, coalesce((SELECT group_concat(DISTINCT json_extract(m1.value, '$.reason_code')) FROM object_service_pass AS p1 JOIN json_each(p1.members) AS m1 WHERE p1._key = (SELECT q1._key FROM object_service_pass AS q1 WHERE q1.service = s.service ORDER BY q1.ended_at DESC, q1._key DESC LIMIT 1) AND json_extract(m1.value, '$.member_result') = 'failed' AND coalesce(json_extract(m1.value, '$.reason_code'), '') <> '' AND EXISTS (SELECT 1 FROM object_service_pass AS p2 JOIN json_each(p2.members) AS m2 WHERE p2._key = (SELECT q2._key FROM object_service_pass AS q2 WHERE q2.service = s.service ORDER BY q2.ended_at DESC, q2._key DESC LIMIT 1 OFFSET 1) AND json_extract(m2.value, '$.member_result') = 'failed' AND json_extract(m2.value, '$.reason_code') = json_extract(m1.value, '$.reason_code'))), '') AS repeated_failed_reasons FROM (SELECT DISTINCT sp.service AS service FROM object_service_pass AS sp WHERE (:service IS NULL OR :service = '' OR sp.service = :service)) AS s ORDER BY s.service"
   }
  },
  "grants": [
@@ -18032,6 +18331,7 @@
     "request",
     "review",
     "run",
+    "service_pass",
     "trunk",
     "unit",
     "wave"
@@ -18058,6 +18358,7 @@
     "request",
     "review",
     "run",
+    "service_pass",
     "trunk",
     "unit",
     "wave"
@@ -18087,8 +18388,10 @@
     "sql_open_questions",
     "sql_open_sessions",
     "sql_owner_words",
+    "sql_pass_outcome_of",
     "sql_relevels",
     "sql_route_model",
+    "sql_service_health",
     "sql_stop_disposition",
     "sql_unit_trace",
     "sql_units_owing_use",
@@ -18130,6 +18433,7 @@
     "request",
     "review",
     "run",
+    "service_pass",
     "trunk",
     "unit",
     "wave"
@@ -18198,6 +18502,7 @@
     "record_host_readings",
     "record_principle",
     "record_request",
+    "record_service_pass",
     "record_session",
     "record_use",
     "refuse_merge",
@@ -18258,8 +18563,10 @@
     "sql_open_questions",
     "sql_open_sessions",
     "sql_owner_words",
+    "sql_pass_outcome_of",
     "sql_relevels",
     "sql_route_model",
+    "sql_service_health",
     "sql_stop_disposition",
     "sql_unit_trace",
     "sql_units_owing_use",
@@ -18301,6 +18608,7 @@
     "request",
     "review",
     "run",
+    "service_pass",
     "trunk",
     "unit",
     "wave"
@@ -18353,6 +18661,7 @@
     "request",
     "review",
     "run",
+    "service_pass",
     "trunk",
     "unit",
     "wave"
@@ -18430,6 +18739,7 @@
     "request",
     "review",
     "run",
+    "service_pass",
     "trunk",
     "unit",
     "wave"
@@ -18480,6 +18790,7 @@
     "request",
     "review",
     "run",
+    "service_pass",
     "trunk",
     "unit",
     "wave"
@@ -18488,6 +18799,7 @@
    "actions": [
     "close_finding",
     "open_finding",
+    "record_service_pass",
     "reopen_finding",
     "see_finding_again",
     "upsert_credit_pool"
@@ -18501,6 +18813,7 @@
     "sql_next_units",
     "sql_open_sessions",
     "sql_route_model",
+    "sql_service_health",
     "sql_stop_disposition",
     "sql_units_owing_use",
     "sql_work_brief",
@@ -18534,6 +18847,7 @@
     "request",
     "review",
     "run",
+    "service_pass",
     "trunk",
     "unit",
     "wave"
@@ -18596,6 +18910,7 @@
     "request",
     "review",
     "run",
+    "service_pass",
     "trunk",
     "unit",
     "wave"

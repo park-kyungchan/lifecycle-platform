@@ -41,7 +41,7 @@ fn sorted(mut v: Vec<String>) -> Vec<String> {
 #[test]
 fn grants_hold_the_roles_of_the_table() {
     let s = schema();
-    assert_eq!(s["version"], 51);
+    assert_eq!(s["version"], 52);
     let grants = s["grants"].as_array().unwrap();
     assert_eq!(grants.len(), 13);
     // The grant without a role: the reads and derivations of all kept OTs, no actions, and every work function.
@@ -162,6 +162,7 @@ fn grants_hold_the_roles_of_the_table() {
         json!([
             "close_finding",
             "open_finding",
+            "record_service_pass",
             "reopen_finding",
             "see_finding_again",
             "upsert_credit_pool"
@@ -178,11 +179,30 @@ fn grants_hold_the_roles_of_the_table() {
             "sql_next_units",
             "sql_open_sessions",
             "sql_route_model",
+            "sql_service_health",
             "sql_stop_disposition",
             "sql_units_owing_use",
             "sql_work_brief",
             "sql_write_set_overlap"
         ]
+    );
+    // Schema version 52: only `lead` and `watch` hold `record_service_pass` and `sql_service_health`
+    // (`sql_pass_outcome_of` is held via `grants[0]` and `lead`).
+    for (name, field) in [
+        ("record_service_pass", "actions"),
+        ("sql_service_health", "functions"),
+    ] {
+        let owners: Vec<&str> = held
+            .iter()
+            .filter(|(_, g)| strings(&g[field]).iter().any(|x| x == name))
+            .map(|(r, _)| *r)
+            .collect();
+        assert_eq!(owners, ["lead", "watch"], "{name}");
+    }
+    assert!(
+        strings(&base["functions"])
+            .iter()
+            .any(|x| x == "sql_pass_outcome_of")
     );
     assert_eq!(
         strings(&held["dispatch"]["functions"]),

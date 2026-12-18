@@ -84,12 +84,12 @@ if os.geteuid() != 0:
 (STORE / "roles.json").chmod(0o644)
 
 schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
-assert schema["version"] == 51, schema["version"]
+assert schema["version"] == 52, schema["version"]
 inst = ok(["schema", "install", str(SCHEMA)])
-assert inst["result"]["domain"] == "work" and inst["result"]["version"] == 51 and (STORE / "work.sqlite").is_file(), inst
+assert inst["result"]["domain"] == "work" and inst["result"]["version"] == 52 and (STORE / "work.sqlite").is_file(), inst
 
 desc = ok(["describe"])
-assert desc["schema"]["work"]["version"] == 51
+assert desc["schema"]["work"]["version"] == 52
 assert len(desc["result"]["object_types"]) == len(schema["object_types"])
 assert len(desc["result"]["action_types"]) == len(schema["action_types"])
 
@@ -983,7 +983,36 @@ def before_51(s):
     return b
 
 
-schema_50 = before_51(schema)
+ADDED_52 = ("sql_pass_outcome_of", "sql_service_health")
+TYPES_52 = ("pass_outcome", "member_result", "service_unit")
+
+
+def before_52(s):
+    b = json.loads(json.dumps(s))
+    b["version"] = 51
+    for name in TYPES_52:
+        del b["value_types"][name]
+    del b["object_types"]["service_pass"]
+    del b["link_types"]["service_pass_host"]
+    del b["action_types"]["record_service_pass"]
+    for name in ADDED_52:
+        del b["functions"][name]
+    for g in b["grants"]:
+        if "read" in g:
+            g["read"] = [n for n in g["read"] if n != "service_pass"]
+        if "derive" in g:
+            g["derive"] = [n for n in g["derive"] if n != "service_pass"]
+        if "actions" in g:
+            g["actions"] = [n for n in g["actions"] if n != "record_service_pass"]
+        if "functions" in g:
+            g["functions"] = [n for n in g["functions"] if n not in ADDED_52]
+    return b
+
+
+schema_51 = before_52(schema)
+schema_51_text = json.dumps(schema_51, indent=1, ensure_ascii=False) + "\n"
+assert hashlib.sha256(schema_51_text.encode()).hexdigest() == "3d9914b4070493185ddfab87f2352c1a0e49fc4d3bb53da6d3e0cf423ba9a09f"
+schema_50 = before_51(schema_51)
 schema_49 = before_50(schema_50)
 SCHEMA_49 = STORE.parent / "work49.schema.json"
 schema_49_text = json.dumps(schema_49, indent=1, ensure_ascii=False) + "\n"
@@ -1524,14 +1553,23 @@ SCHEMA_50 = STORE.parent / "work50.schema.json"
 SCHEMA_50.write_text(json.dumps(schema_50, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
 inst_only_50 = ok(["schema", "install", str(SCHEMA_50)])["result"]
 assert inst_only_50["version"] == 50 and inst_only_50["breaking"] is False, inst_only_50
-plan_51 = ok(["schema", "plan", str(SCHEMA)])
+SCHEMA_51 = STORE.parent / "work51.schema.json"
+SCHEMA_51.write_text(schema_51_text, encoding="utf-8")
+plan_51 = ok(["schema", "plan", str(SCHEMA_51)])
 assert plan_51["from"]["version"] == 50 and plan_51["to"]["version"] == 51 and plan_51["breaking"] is False and plan_51["uncovered"] == [], plan_51
-inst_50 = ok(["schema", "install", str(SCHEMA)])["result"]
+inst_50 = ok(["schema", "install", str(SCHEMA_51)])["result"]
 assert inst_50["version"] == 51 and inst_50["breaking"] is False, inst_50
 assert migrate(49, 50)[:2] == (0, {"carried": 0, "already": 0, "without_role": 0})
 assert migrate(50, 51)[:2] == (0, {"carried": 0, "already": 0, "without_role": 0})
-assert migrate(51, 52)[:2] == (2, {"status": "unknown_pair"})
 assert ok(["describe"])["schema"]["work"]["version"] == 51
+plan_52 = ok(["schema", "plan", str(SCHEMA)])
+assert plan_52["from"]["version"] == 51 and plan_52["to"]["version"] == 52 and plan_52["breaking"] is False and plan_52["uncovered"] == [], plan_52
+assert all(c["breaking"] is False and c["heads"] == 0 for c in plan_52["changes"]), plan_52
+inst_52 = ok(["schema", "install", str(SCHEMA)])["result"]
+assert inst_52["version"] == 52 and inst_52["breaking"] is False, inst_52
+assert migrate(51, 52)[:2] == (0, {"carried": 0, "already": 0, "without_role": 0})
+assert migrate(52, 53)[:2] == (2, {"status": "unknown_pair"})
+assert ok(["describe"])["schema"]["work"]["version"] == 52
 assert {k: fields_of(oid("unit", k)) for k in rows_49} == rows_49, rows_49
 assert not set(HANDOVER_50) & set(fields_of(wave_x)), fields_of(wave_x)
 
@@ -1815,5 +1853,74 @@ assert isinstance(led_all, dict) and led_all["open"] >= 1 and isinstance(json.lo
 led_fut = fn("sql_design_ledger", {"intent": "rehearsal-v47", "since": utc(NOW + 86400)}, "design_lead")
 assert led_fut["asked"] == 0 and led_fut["answered"] == 0 and led_fut["open"] >= 1 and json.loads(led_fut["decisions"]) == [], led_fut
 
-print("v51 ont-sql rehearsal: ok")
+# 28. work@52 (ohb-pass-schema): service_pass evidence, record_service_pass, sql_pass_outcome_of, sql_service_health.
+watch_grant = next(g for g in schema["grants"] if g.get("role") == "watch")
+assert "record_service_pass" in watch_grant["actions"] and "sql_service_health" in watch_grant["functions"], watch_grant
+assert "sql_pass_outcome_of" not in watch_grant["functions"], watch_grant
+assert "sql_pass_outcome_of" in schema["grants"][0]["functions"], schema["grants"][0]["functions"]
+
+def sp_member(name, res, code="", detail=""):
+    return {"member": name, "member_result": res, "reason_code": code, "detail": detail}
+
+# sql_pass_outcome_of: ok (incl. skipped/expected_offline), degraded (failed+ok), failed (failed, no ok).
+assert fn("sql_pass_outcome_of", {"members": [sp_member("a", "ok"), sp_member("b", "skipped")]}, None) == "ok"
+assert fn("sql_pass_outcome_of", {"members": [sp_member("a", "expected_offline"), sp_member("b", "skipped")]}, None) == "ok"
+assert fn("sql_pass_outcome_of", {"members": [sp_member("a", "ok"), sp_member("b", "failed", "r1")]}, None) == "degraded"
+assert fn("sql_pass_outcome_of", {"members": [sp_member("a", "failed", "r1"), sp_member("b", "skipped")]}, None) == "failed"
+
+# Ensure a host exists for record_service_pass.
+sp_host = oid("host", "sp-vps")
+apply("declare_host", "sp-host-1", {"host": sp_host, "node": "sp-vps", "machine": "linux-x86_64"})
+
+def sp_body(service, started, ended, due, outcome, members, trigger="timer"):
+    return {"service": service, "host": sp_host, "trigger": trigger,
+            "started_at": utc(started), "ended_at": utc(ended), "next_due_by": utc(due),
+            "outcome": outcome, "members": members}
+
+# Refusals: empty members, ended_at < started_at, disagreeing outcome, bad service_unit, unauthorized role.
+as_role("watch", "record_service_pass", "sp-ref-empty", sp_body("ap-deliver.service", NOW, NOW + 1, NOW + 300, "ok", []),
+        "submission_criteria", "members_empty")
+as_role("watch", "record_service_pass", "sp-ref-time", sp_body("ap-deliver.service", NOW + 10, NOW, NOW + 300, "ok", [sp_member("a", "ok")]),
+        "submission_criteria", "ended_before_started")
+as_role("watch", "record_service_pass", "sp-ref-out", sp_body("ap-deliver.service", NOW, NOW + 1, NOW + 300, "ok", [sp_member("a", "failed", "boom")]),
+        "submission_criteria", "outcome_mismatch")
+as_role("watch", "record_service_pass", "sp-ref-unit", sp_body("bad_unit", NOW, NOW + 1, NOW + 300, "ok", [sp_member("a", "ok")]),
+        "invalid_parameter")
+if os.geteuid() == 0:
+    as_role("dispatch", "record_service_pass", "sp-ref-role", sp_body("ap-deliver.service", NOW, NOW + 1, NOW + 300, "ok", [sp_member("a", "ok")]),
+            "not_granted")
+
+sp_now = NOW
+# Record passes: ok pass, then two degraded passes sharing r_rep (second adds r_new) and a silent service.
+apply("record_service_pass", "sp-d-ok", sp_body("ap-deliver.service", sp_now - 600, sp_now - 590, sp_now - 300, "ok",
+      [sp_member("config", "ok"), sp_member("lock", "skipped", "busy")]), role="watch")
+apply("record_service_pass", "sp-d-f1", sp_body("ap-deliver.service", sp_now - 300, sp_now - 290, sp_now - 60, "degraded",
+      [sp_member("config", "ok"), sp_member("pc", "failed", "r_rep"), sp_member("cloud", "failed", "r_once")]), role="watch")
+apply("record_service_pass", "sp-d-f2", sp_body("ap-deliver.service", sp_now - 100, sp_now - 90, sp_now + 120, "degraded",
+      [sp_member("config", "ok"), sp_member("pc", "failed", "r_rep"), sp_member("stage", "failed", "r_new")]), role="watch")
+# Backup service: one failed pass whose next_due_by is 30 seconds before sp_now (sub-day silent check).
+apply("record_service_pass", "sp-b-f1", sp_body("ont-backup.service", sp_now - 120, sp_now - 110, sp_now - 30, "failed",
+      [sp_member("remote_copy", "failed", "copy_err"), sp_member("skip_m", "expected_offline")]), role="watch")
+
+def health(params, now_ts):
+    rc, out = ont_raw(["fn", "sql_service_health"], body={"parameters": params}, now=now_ts, role_env="watch")
+    assert rc == 0 and out.get("function") == "sql_service_health", f"expected sql_service_health: rc={rc} out={out}"
+    return out["answer"]
+
+h_all = health({}, sp_now)
+h_map = {r["service"]: r for r in h_all}
+assert set(h_map) == {"ap-deliver.service", "ont-backup.service"}, h_map
+d_h = h_map["ap-deliver.service"]
+assert d_h["last_outcome"] == "degraded" and d_h["last_ok_at"] == utc(sp_now - 590) and d_h["silent"] is False, d_h
+assert set(d_h["failed_reasons"].split(",")) == {"r_rep", "r_new"}, d_h
+assert d_h["repeated_failed_reasons"] == "r_rep", d_h
+b_h = h_map["ont-backup.service"]
+assert b_h["last_outcome"] == "failed" and b_h["last_ok_at"] == "" and b_h["silent"] is True, b_h
+assert b_h["failed_reasons"] == "copy_err" and b_h["repeated_failed_reasons"] == "", b_h
+# Sub-day boundary: at sp_now - 45 (before next_due_by sp_now - 30), ont-backup.service is not silent.
+assert health({"service": "ont-backup.service"}, sp_now - 45)[0]["silent"] is False
+h_one = health({"service": "ont-backup.service"}, sp_now)
+assert len(h_one) == 1 and h_one[0]["service"] == "ont-backup.service", h_one
+
+print("v52 ont-sql rehearsal: ok")
 PY
