@@ -148,7 +148,8 @@ pub(super) fn cost(s: &mut impl System, st: Option<&str>, p: &Value) -> Result<V
         .collect();
     let in_window = |d: &str| w.since.as_str() <= d && d <= w.until.as_str();
     let mut groups: BTreeMap<Option<String>, Group> = BTreeMap::new();
-    let (mut total, mut stages, mut lead, mut lead_refusals) = (0i64, 0i64, 0i64, 0u64);
+    let (mut total, mut stages, mut lead, mut subagent, mut lead_refusals) =
+        (0i64, 0i64, 0i64, 0i64, 0u64);
     for (k, f) in &mine {
         let role = f["role"].as_str().unwrap_or_default();
         for d in f["days"].as_array().into_iter().flatten() {
@@ -174,6 +175,9 @@ pub(super) fn cost(s: &mut impl System, st: Option<&str>, p: &Value) -> Result<V
             }
             if LEAD.contains(&role) {
                 lead += micros;
+            }
+            if role == "subagent" {
+                subagent += micros;
             }
             if role == "lead" {
                 lead_refusals += d["refusals"].as_u64().unwrap_or(0);
@@ -241,7 +245,7 @@ pub(super) fn cost(s: &mut impl System, st: Option<&str>, p: &Value) -> Result<V
                     || (holds_tokens(f) && !spends_in_window(f, &in_window)))
         })
         .count();
-    let share = match total {
+    let share = match total.saturating_sub(subagent) {
         0 => Value::Null,
         t => json!((lead as f64 / t as f64 * 1000.0).round() / 10.0),
     };
@@ -249,7 +253,8 @@ pub(super) fn cost(s: &mut impl System, st: Option<&str>, p: &Value) -> Result<V
         json!({"since": w.since, "until": w.until, "by": w.by, "intent": w.intent, "groups": listed,
         "total_usd": usd(total), "merged": merged,
         "usd_a_pr": per_usd(total, merged), "usd_stages_a_pr": per_usd(stages, merged),
-        "usd_lead_a_pr": per_usd(lead, merged), "lead_share": share,
+        "usd_lead_a_pr": per_usd(lead, merged), "usd_subagent_a_pr": per_usd(subagent, merged),
+        "lead_share": share,
         "lead_refusals_a_pr": per(lead_refusals as f64, merged),
         "api": {"settled_usd": usd(settled), "reserved_usd": usd(reserved)}, "unmeasured": unmeasured}),
     )

@@ -1042,7 +1042,11 @@ fn r3_an_agy_lead_conversation_is_a_lead_run() {
     assert_eq!(line["files"]["agy_read"], 2, "{line}");
     assert_eq!(line["files"]["agy_unreadable"], 1, "{line}");
     assert_eq!(line["files"]["unreadable_lines"], 1, "{line}");
-    assert_eq!(line["unpriced_models"], json!({"gemini-9-unpriced": 1}), "{line}");
+    assert_eq!(
+        line["unpriced_models"],
+        json!({"gemini-9-unpriced": 1}),
+        "{line}"
+    );
     assert_eq!(line["failed"], json!({}));
     let run = f.run_of("session", "conv-lead");
     for (field, want) in [
@@ -1212,6 +1216,8 @@ fn agy_subagent_response(at: &str, conversation: &str) -> Value {
     })
 }
 
+// spec: specs/ap/measure.md#R3
+// spec: specs/ap/measure.md#R8
 #[test]
 fn agy_subagents_are_discovered_deduplicated_and_linked_to_parent_intent() {
     let bed = Bed::new();
@@ -1286,6 +1292,7 @@ fn agy_subagents_are_discovered_deduplicated_and_linked_to_parent_intent() {
 
     let line = bed.pass(&mut f, "2026-11-18");
     assert_eq!(line["files"]["agy_read"], 3, "{line}");
+    assert_eq!(line["files"]["agy_missing"], 1, "{line}");
     assert_eq!(line["files"]["agy_unreadable"], 0, "{line}");
     assert_eq!(
         line["unpriced_models"],
@@ -1325,7 +1332,10 @@ fn agy_subagents_are_discovered_deduplicated_and_linked_to_parent_intent() {
 
     let sent =
         serde_json::to_string(&(f.calls.iter().map(|(_, b)| b).collect::<Vec<_>>())).unwrap();
-    assert!(!sent.contains("logAbsoluteUri") && !sent.contains("/secret/"), "{sent}");
+    assert!(
+        !sent.contains("logAbsoluteUri") && !sent.contains("/secret/"),
+        "{sent}"
+    );
 
     // Second pass is idempotent and does not double-count.
     let again = bed.pass(&mut f, "2026-11-18");
@@ -1340,6 +1350,8 @@ fn agy_subagents_are_discovered_deduplicated_and_linked_to_parent_intent() {
     );
 }
 
+// spec: specs/ap/measure.md#R3
+// spec: specs/ap/measure.md#R8
 #[test]
 fn unpriced_models_and_helium_stage_pricing_are_reported() {
     let bed = Bed::new();
@@ -2326,6 +2338,7 @@ fn r10_cost_by_role_per_merged_unit_and_the_leads_share() {
     assert_eq!(v["usd_a_pr"], 10.0);
     assert_eq!(v["usd_stages_a_pr"], 4.0);
     assert_eq!(v["usd_lead_a_pr"], 6.0);
+    assert_eq!(v["usd_subagent_a_pr"], 0.0);
     assert_eq!(v["lead_share"], 60.0);
     assert_eq!(v["lead_refusals_a_pr"], 3.0);
     assert_eq!(v["api"], json!({"settled_usd": 1.5, "reserved_usd": 0.25}));
@@ -2344,6 +2357,40 @@ fn r10_cost_by_role_per_merged_unit_and_the_leads_share() {
         ),
         (Some(0), &Value::Null, &Value::Null)
     );
+}
+
+// spec: specs/ap/measure.md#R10
+#[test]
+fn r10_cost_separates_subagent_from_lead_share_and_stages() {
+    let bed = Bed::new();
+    let mut f = cost_store(&bed);
+    f.put(
+        "run",
+        "r-subagent",
+        json!({"role": "subagent", "runtime": "agy", "model": "gemini-helium-high",
+            "status": "closed", "state": "session", "session": "sub-1",
+            "started_at": "2026-11-18T10:00:00Z", "measured_at": "2026-11-18T11:00:00Z",
+            "days": [{"day": "2026-11-18", "messages": 2, "usd_micros": 2_000_000}]}),
+    );
+    let v = cost(
+        &mut f,
+        json!({"since": "2026-11-16", "until": "2026-11-22"}),
+    );
+    assert_eq!(v["total_usd"], 12.0);
+    assert_eq!(v["usd_a_pr"], 12.0);
+    assert_eq!(v["usd_stages_a_pr"], 4.0);
+    assert_eq!(v["usd_lead_a_pr"], 6.0);
+    assert_eq!(v["usd_subagent_a_pr"], 2.0);
+    // subagent spend is excluded from the lead_share denominator (6 / (12 - 2) = 60.0%).
+    assert_eq!(v["lead_share"], 60.0);
+    let sub_group = v["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["key"] == "subagent")
+        .unwrap();
+    assert_eq!(sub_group["usd"], 2.0);
+    assert_eq!(sub_group["runs"], 1);
 }
 
 // spec: specs/ap/measure.md#R10

@@ -1638,6 +1638,7 @@ struct AgyRead {
     /// By discovered subagent conversation: the account directory's last component, parent Lead's intent, and the calls.
     subagents: BTreeMap<String, (String, String, Vec<AgyCall>)>,
     read: u64,
+    missing: u64,
     unreadable: u64,
     unreadable_lines: u64,
 }
@@ -1647,6 +1648,7 @@ fn read_agy_transcript(
     accounts: &[PathBuf],
     conversation: &str,
     since_epoch: u64,
+    count_missing: bool,
     r: &mut AgyRead,
 ) -> Option<(String, Vec<AgyCall>, Vec<String>)> {
     for account in accounts {
@@ -1690,6 +1692,9 @@ fn read_agy_transcript(
             .unwrap_or_default();
         return Some((name, calls, subs));
     }
+    if count_missing {
+        r.missing += 1;
+    }
     None
 }
 /// The transcripts of the `agy` Lead conversations and any subagents they spawned via `invoke_subagent`:
@@ -1719,13 +1724,17 @@ fn read_agy_leads(
             *skipped += 1;
             continue;
         }
-        let Some((name, calls, subs)) = read_agy_transcript(accounts, conversation, since_epoch, &mut r)
+        let Some((name, calls, subs)) =
+            read_agy_transcript(accounts, conversation, since_epoch, false, &mut r)
         else {
             continue;
         };
         r.conversations.insert(conversation.clone(), (name, calls));
         for sub in subs {
-            if staged.contains(sub.as_str()) || leads.contains_key(&sub) || !seen.insert(sub.clone()) {
+            if staged.contains(sub.as_str())
+                || leads.contains_key(&sub)
+                || !seen.insert(sub.clone())
+            {
                 continue;
             }
             if !include_academy && academy(&sub, false) {
@@ -1736,7 +1745,8 @@ fn read_agy_leads(
         }
     }
     while let Some((sub_conv, parent_intent)) = pending.pop_front() {
-        let Some((name, calls, nested)) = read_agy_transcript(accounts, &sub_conv, since_epoch, &mut r)
+        let Some((name, calls, nested)) =
+            read_agy_transcript(accounts, &sub_conv, since_epoch, true, &mut r)
         else {
             continue;
         };
@@ -1803,7 +1813,14 @@ fn add_agy_leads(p: &mut Pass<'_>, agy: AgyRead, leads: &BTreeMap<String, String
         insert_agy_run(p, conversation, account, LEAD, lead_of, calls);
     }
     for (conversation, (account, parent_intent, calls)) in agy.subagents {
-        insert_agy_run(p, conversation, account, SUBAGENT, Some(parent_intent), calls);
+        insert_agy_run(
+            p,
+            conversation,
+            account,
+            SUBAGENT,
+            Some(parent_intent),
+            calls,
+        );
     }
 }
 
@@ -1856,7 +1873,7 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
     );
     let (files, cached) = (read.files, read.cached);
     let unreadable = read.unreadable + agy.unreadable_lines;
-    let (agy_read, agy_unreadable) = (agy.read, agy.unreadable);
+    let (agy_read, agy_missing, agy_unreadable) = (agy.read, agy.missing, agy.unreadable);
     let mut p = assemble(&o, include_academy, read, stages, now);
     add_agy_leads(&mut p, agy, &leads);
     let stage_by_path: BTreeMap<String, usize> = p
@@ -2105,7 +2122,7 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
     let unchanged = found.iter().filter(|(k, _)| !changed.contains(k)).count();
     let line = json!({"at": utc(now), "since": o.since,
         "files": {"read": files, "cached": cached, "skipped_academy": skipped, "unreadable_lines": unreadable,
-            "agy_read": agy_read, "agy_unreadable": agy_unreadable},
+            "agy_read": agy_read, "agy_missing": agy_missing, "agy_unreadable": agy_unreadable},
         "skipped_route": p.skipped_route.len(),
         "unpriced_models": p.unpriced_models,
         "runs": {"recorded": t.recorded, "extended": t.extended, "measured": t.measured, "unchanged": unchanged},
