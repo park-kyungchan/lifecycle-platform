@@ -1086,13 +1086,24 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
     // The Lead's preference: claude opus first, then agy gemini-helium-high.
     let lead = ap::policy::scheduling(&p).unwrap().unwrap();
     let pair = |c: &str, m: &str| (c.to_owned(), m.to_owned());
-    assert_eq!(lead, [pair("claude", "opus"), pair("agy", "gemini-helium-high")]);
+    assert_eq!(
+        lead,
+        [pair("claude", "opus"), pair("agy", "gemini-helium-high")]
+    );
     // Multi-provider allowed models (codex, agy, claude sonnet/opus/haiku), no *-xhigh, no fable.
     // opus is allowed as the cross-family top-tier verifier/reviewer of agy work (user's word, 2026-12-08).
     let allowed = p["models"]["allowed"]
         .as_array()
         .expect("models.allowed is an array");
-    for required in ["gpt-6.2-sol", "gpt-6.1-terra", "gemini-helium-low", "gemini-helium-medium", "gemini-helium-high", "opus", "haiku"] {
+    for required in [
+        "gpt-6.2-sol",
+        "gpt-6.1-terra",
+        "gemini-helium-low",
+        "gemini-helium-medium",
+        "gemini-helium-high",
+        "opus",
+        "haiku",
+    ] {
         assert!(
             allowed.contains(&json!(required)),
             "models.allowed lacks {required}: {allowed:?}"
@@ -1130,12 +1141,11 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
     );
     // claude/opus is admitted for the implementer, fixer and writer roles too: this lifts the earlier
     // guard "opus for review only" by the user's word that stages run mainly on Claude.
-    assert!(accounts.get("claude/sonnet").is_none(), "accounts.claude/sonnet is removed");
-    for key in [
-        "claude/opus",
-        "claude/haiku",
-        "claude/reviewer",
-    ] {
+    assert!(
+        accounts.get("claude/sonnet").is_none(),
+        "accounts.claude/sonnet is removed"
+    );
+    for key in ["claude/opus", "claude/haiku", "claude/reviewer"] {
         assert_eq!(
             accounts.get(key),
             Some(&json!(["/root/.claude"])),
@@ -1161,6 +1171,7 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
             ["agy", "gemini-helium-low"],
             ["agy", "gemini-helium-medium"],
             ["agy", "gemini-helium-high"],
+            ["codex", "gpt-6.2-sol"],
             ["claude", "opus"]
         ])
     );
@@ -1181,10 +1192,13 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
                 // its implementers on claude/sonnet, verified on claude/opus; no row names agy or codex.
                 let lowest = match (kind.as_str(), size, role) {
                     (_, _, "verifier") => json!(["claude", "opus"]),
-                    ("schema", "small", "implementer") => json!(["agy", "gemini-helium-high"]),
-                    ("schema", "large", "implementer") => json!(["claude", "opus"]),
-                    ("removal" | "config" | "import" | "script", "small", "implementer") => json!(["agy", "gemini-helium-low"]),
-                    ("removal" | "config" | "import" | "script", "large", "implementer") => json!(["agy", "gemini-helium-medium"]),
+                    ("schema", _, "implementer") => json!(["claude", "opus"]),
+                    ("removal" | "config" | "import" | "script", "small", "implementer") => {
+                        json!(["agy", "gemini-helium-low"])
+                    }
+                    ("removal" | "config" | "import" | "script", "large", "implementer") => {
+                        json!(["agy", "gemini-helium-medium"])
+                    }
                     (_, "small", "implementer") => json!(["agy", "gemini-helium-medium"]),
                     (_, "large", "implementer") => json!(["agy", "gemini-helium-high"]),
                     _ => json!(["claude", "opus"]),
@@ -1268,26 +1282,47 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
         json!({
             "large": [
                 {"runtime": "claude", "model": "opus", "effort": "high"},
-                {"runtime": "agy", "model": "gemini-helium-high", "effort": "high"}
+                {"runtime": "agy", "model": "gemini-helium-high", "effort": "high"},
+                {"runtime": "codex", "model": "gpt-6.2-sol", "effort": "high"}
             ],
             "medium": [
                 {"runtime": "agy", "model": "gemini-helium-medium", "effort": "medium"},
-                {"runtime": "agy", "model": "gemini-helium-low", "effort": "low"}
+                {"runtime": "agy", "model": "gemini-helium-low", "effort": "low"},
+                {"runtime": "codex", "model": "gpt-6.2-sol", "effort": "medium"},
+                {"runtime": "claude", "model": "opus", "effort": "medium"}
             ]
         })
     );
+    let order = p["routing"]["order"].as_array().expect("routing.order");
     for tier_name in ["large", "medium"] {
         let entries = p["quota_routing"]["tiers"][tier_name]
             .as_array()
             .unwrap_or_else(|| panic!("quota_routing.tiers.{tier_name} is not an array"));
         assert!(!entries.is_empty(), "quota_routing.tiers.{tier_name} empty");
+        let mut pools = std::collections::BTreeSet::new();
         for entry in entries {
             let effort = entry["effort"].as_str().expect("effort is a string");
+            let runtime = entry["runtime"].as_str().expect("runtime is a string");
+            let model = entry["model"].as_str().expect("model is a string");
             assert!(
                 matches!(effort, "low" | "medium" | "high"),
                 "quota_routing.tiers.{tier_name} has effort {effort}"
             );
+            assert!(
+                order.contains(&json!([runtime, model])),
+                "quota_routing.tiers.{tier_name} pair ({runtime}, {model}) missing from routing.order"
+            );
+            let pool = match runtime {
+                "agy" if model.starts_with("gemini") => "agy:gemini",
+                "agy" => "agy:claude-gpt",
+                other => other,
+            };
+            pools.insert(pool);
         }
+        assert!(
+            pools.len() >= 2,
+            "quota_routing.tiers.{tier_name} spans only {pools:?}; expected >= 2 quota pools"
+        );
     }
     assert_eq!(p["batch"]["vertex"]["day_cap_usd"], json!(25));
     assert_eq!(p["api"]["jobs"]["evals"]["cap_usd"], json!(60));

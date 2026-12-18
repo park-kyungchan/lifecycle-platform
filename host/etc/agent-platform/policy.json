@@ -350,6 +350,10 @@
         "gemini-helium-high"
       ],
       [
+        "codex",
+        "gpt-6.2-sol"
+      ],
+      [
         "claude",
         "opus"
       ]
@@ -386,8 +390,8 @@
       "schema": {
         "small": {
           "implementer": [
-            "agy",
-            "gemini-helium-high"
+            "claude",
+            "opus"
           ],
           "verifier": [
             "claude",
@@ -602,6 +606,11 @@
           "runtime": "agy",
           "model": "gemini-helium-high",
           "effort": "high"
+        },
+        {
+          "runtime": "codex",
+          "model": "gpt-6.2-sol",
+          "effort": "high"
         }
       ],
       "medium": [
@@ -614,6 +623,16 @@
           "runtime": "agy",
           "model": "gemini-helium-low",
           "effort": "low"
+        },
+        {
+          "runtime": "codex",
+          "model": "gpt-6.2-sol",
+          "effort": "medium"
+        },
+        {
+          "runtime": "claude",
+          "model": "opus",
+          "effort": "medium"
         }
       ]
     }

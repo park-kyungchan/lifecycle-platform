@@ -1823,6 +1823,24 @@ mod tests {
         assert!(err.detail.as_str().unwrap().starts_with("quota_routing"));
     }
 
+    #[test]
+    fn tier_for_medium_helium_reaches_codex_fallback_in_medium_tier() {
+        let pol: Value = serde_json::from_slice(include_bytes!(
+            "../../../../host/etc/agent-platform/policy.json"
+        ))
+        .expect("shipped policy parses");
+        let cfg = config(&pol).expect("quota_routing valid").expect("some");
+        let med = tier_for(&cfg, "agy", "gemini-helium-medium").expect("medium tier");
+        assert!(
+            med.iter()
+                .any(|c| c.runtime == "codex" && c.model == "gpt-6.2-sol" && c.effort == "medium"),
+            "medium tier lacks codex gpt-6.2-sol medium fallback: {med:?}"
+        );
+        // Document current lookup precedence: tier_for matches (runtime, model) without effort, so codex hits large first.
+        let codex_hit = tier_for(&cfg, "codex", "gpt-6.2-sol").expect("codex tier");
+        assert!(codex_hit.iter().any(|c| c.effort == "high"));
+    }
+
     // spec: specs/ap/policy.md#R22
     #[test]
     fn quota_routing_capacity_rejects_bad_shapes_and_unknown_accounts() {
