@@ -1449,12 +1449,16 @@ fn r4_a_pc_down_busy_or_lost_closes_here_without_a_row_or_a_command() {
     let command = ["sh", "-c", &format!(": > {marker}")];
     let cases = [
         ("down", "pc_unreachable"),
-        ("busy", "pc_busy"),
+        ("low", "pc_memory_low"),
         ("lose", "pc_lost"),
     ];
     for (how, reason) in cases {
         match how {
-            "busy" => fs::write(t.join("pc/loadavg"), "9.00 9.00 9.00 1/100 1\n").unwrap(),
+            "low" => fs::write(
+                t.join("pc/meminfo"),
+                "MemTotal: 32000000 kB\nMemAvailable:   1048576 kB\n",
+            )
+            .unwrap(),
             other => fs::write(t.join("pc").join(other), "").unwrap(),
         }
         let (out, err, closing) = ask(&door, &check_request(&repo, &command));
@@ -1464,7 +1468,11 @@ fn r4_a_pc_down_busy_or_lost_closes_here_without_a_row_or_a_command() {
             assert!(text(&err).starts_with("check: on pc ("), "{}", text(&err));
         }
         let _ = fs::remove_file(t.join("pc/down"));
-        fs::write(t.join("pc/loadavg"), "0.10 0.10 0.10 1/100 1\n").unwrap();
+        fs::write(
+            t.join("pc/meminfo"),
+            "MemTotal: 32000000 kB\nMemAvailable:   16777216 kB\n",
+        )
+        .unwrap();
     }
     // A worktree the door's own reading refuses: `here` with the refusal's code.
     let (f, result) = running.finish();
@@ -1477,7 +1485,7 @@ fn r4_a_pc_down_busy_or_lost_closes_here_without_a_row_or_a_command() {
         reasons,
         [
             &json!("pc_unreachable"),
-            &json!("pc_busy"),
+            &json!("pc_memory_low"),
             &json!("pc_lost")
         ]
     );
@@ -2496,11 +2504,15 @@ fn r15_a_stage_report_of_a_call_placed_here_keeps_the_probe_readings() {
     let meminfo = "MemTotal: 32000000 kB\nMemAvailable:   16777216 kB\n";
     let r = f.request("implementer");
     let running = f.start(r, true);
-    // Busy: the probe answered, the load is over the policy's.
+    // High instantaneous load still routes to the PC slot queue when memory is sufficient.
     fs::write(t.join("pc/loadavg"), "9.00 9.00 9.00 1/100 1\n").unwrap();
     let busy = check_client(&t, &door, &[&repo, "--", "true"]);
     assert_eq!(busy.status.code(), Some(0), "{busy:?}");
-    assert_eq!(text(&busy.stderr), "check: on this host (pc_busy)\n");
+    assert!(
+        text(&busy.stderr).starts_with("check: on pc ("),
+        "{}",
+        text(&busy.stderr)
+    );
     fs::write(t.join("pc/loadavg"), "0.10 0.10 0.10 1/100 1\n").unwrap();
     // Low memory: 1,024 MB of Linux, under the floor.
     fs::write(
@@ -2528,9 +2540,21 @@ fn r15_a_stage_report_of_a_call_placed_here_keeps_the_probe_readings() {
     fs::remove_file(t.join("pc/down")).unwrap();
     let (f, result) = running.finish();
     assert_eq!(result.unwrap().1, 0);
-    let rows = f.lines("checks.jsonl");
-    assert_eq!(rows.len(), 4, "{rows:?}");
-    for row in &rows {
+    let all_rows = f.lines("checks.jsonl");
+    assert_eq!(all_rows.len(), 4, "{all_rows:?}");
+    assert_eq!(
+        (
+            &all_rows[0]["host"],
+            &all_rows[0]["reason"],
+            &all_rows[0]["pc_load"]
+        ),
+        (&json!("pc"), &Value::Null, &json!(9.0)),
+        "{}",
+        all_rows[0]
+    );
+    let rows = &all_rows[1..];
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    for row in rows {
         let mut keys: Vec<&str> = row
             .as_object()
             .unwrap()
@@ -2561,22 +2585,13 @@ fn r15_a_stage_report_of_a_call_placed_here_keeps_the_probe_readings() {
     assert_eq!(
         reasons,
         [
-            &json!("pc_busy"),
             &json!("pc_memory_low"),
             &json!("pc_lost"),
             &json!("pc_unreachable")
         ]
     );
-    // Busy, low and lost keep what the probe read; unreachable, whose probe never answered, none.
-    let expected: [[Value; 6]; 4] = [
-        [
-            json!(4),
-            json!(9.0),
-            json!(16384),
-            json!(8192),
-            json!(8192),
-            Value::Null,
-        ],
+    // Low and lost keep what the probe read; unreachable, whose probe never answered, none.
+    let expected: [[Value; 6]; 3] = [
         [
             json!(4),
             json!(0.1),
@@ -3779,11 +3794,19 @@ fn r27_a_red_lost_or_busy_pc_check_owes_nothing() {
     );
     assert_eq!(readings(&last), fake_readings().each_ref(), "{last}");
     fs::remove_file(t.join("pc/lose")).unwrap();
-    // Busy: here.
-    fs::write(t.join("pc/loadavg"), "9.00 9.00 9.00 1/100 1\n").unwrap();
+    // Low memory: here.
+    fs::write(
+        t.join("pc/meminfo"),
+        "MemTotal: 32000000 kB\nMemAvailable:   1048576 kB\n",
+    )
+    .unwrap();
     let (_, _, closing) = ask(&door, &check_request(&repo, PLACED));
-    assert_eq!(split(closing).0, Some(json!({"here": "pc_busy"})));
-    fs::write(t.join("pc/loadavg"), "0.10 0.10 0.10 1/100 1\n").unwrap();
+    assert_eq!(split(closing).0, Some(json!({"here": "pc_memory_low"})));
+    fs::write(
+        t.join("pc/meminfo"),
+        "MemTotal: 32000000 kB\nMemAvailable:   16777216 kB\n",
+    )
+    .unwrap();
     // A worktree table not of its form: here before the ping.
     write(&t.join("repo/ci/skips.json"), "{}", 0o644);
     let before = pings(&t);

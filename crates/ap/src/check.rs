@@ -48,6 +48,15 @@ const DEFAULT_CLOUD_USAGE_FILE: &str = "/var/lib/agent-platform/cloud-usage.json
 /// `hosts.pc.min_available_mb` and `hosts.cloud.min_available_mb` when omitted (R16).
 const DEFAULT_MIN_AVAILABLE_MB: u64 = 2_048;
 const MAX_MIN_AVAILABLE_MB: u64 = 1_048_576;
+/// `hosts.pc.max_slots`, `hosts.pc.cargo_jobs`, and `hosts.pc.slot_wait_seconds` defaults and bounds (R16).
+const DEFAULT_PC_MAX_SLOTS: u64 = 3;
+const MIN_PC_MAX_SLOTS: u64 = 1;
+const MAX_PC_MAX_SLOTS: u64 = 32;
+const DEFAULT_PC_CARGO_JOBS: u64 = 6;
+const MIN_PC_CARGO_JOBS: u64 = 1;
+const MAX_PC_CARGO_JOBS: u64 = 64;
+const DEFAULT_PC_SLOT_WAIT_SECONDS: u64 = 180;
+const MAX_PC_SLOT_WAIT_SECONDS: u64 = 3_600;
 /// `hosts.cloud.wait_seconds` bounds and default (R16).
 const DEFAULT_CLOUD_WAIT_SECONDS: u64 = 240;
 const MIN_CLOUD_WAIT_SECONDS: u64 = 30;
@@ -229,6 +238,9 @@ pub struct Pc {
     pub work: String,
     pub busy_load: f64,
     pub min_available_mb: u64,
+    pub max_slots: u64,
+    pub cargo_jobs: u64,
+    pub slot_wait_seconds: u64,
     /// The stage account of `hosts.pc.stages` (R16): where a look of `ap run` runs; `ap check`
     /// reads it and ignores it.
     pub stages: Option<Stages>,
@@ -278,6 +290,9 @@ impl Cloud {
             work: self.work.clone(),
             busy_load: self.busy_load,
             min_available_mb: self.min_available_mb,
+            max_slots: DEFAULT_PC_MAX_SLOTS,
+            cargo_jobs: DEFAULT_PC_CARGO_JOBS,
+            slot_wait_seconds: DEFAULT_PC_SLOT_WAIT_SECONDS,
             stages: None,
         }
     }
@@ -335,13 +350,23 @@ pub fn all_hosts(policy: &Value) -> Result<Option<Hosts>, Failure> {
                 .iter()
                 .all(|k| m.contains_key(*k))
                 && m.keys().all(|k| {
-                    ["ssh", "work", "busy_load", "min_available_mb", "stages"].contains(&k.as_str())
+                    [
+                        "ssh",
+                        "work",
+                        "busy_load",
+                        "min_available_mb",
+                        "stages",
+                        "max_slots",
+                        "cargo_jobs",
+                        "slot_wait_seconds",
+                    ]
+                    .contains(&k.as_str())
                 })
         })
         .ok_or_else(|| {
             invalid(
                 "hosts.pc",
-                "is not an object with exactly ssh, work and busy_load, and at most min_available_mb and stages besides",
+                "is not an object with exactly ssh, work and busy_load, and at most min_available_mb, stages, max_slots, cargo_jobs and slot_wait_seconds besides",
             )
         })?;
     let ssh = (m["ssh"].as_str())
@@ -365,6 +390,32 @@ pub fn all_hosts(policy: &Value) -> Result<Option<Hosts>, Failure> {
                 invalid(
                     "hosts.pc.min_available_mb",
                     "is not a whole number from 0 to 1048576",
+                )
+            })?,
+    };
+    let max_slots = match m.get("max_slots") {
+        None => DEFAULT_PC_MAX_SLOTS,
+        Some(v) => v
+            .as_u64()
+            .filter(|n| (MIN_PC_MAX_SLOTS..=MAX_PC_MAX_SLOTS).contains(n))
+            .ok_or_else(|| invalid("hosts.pc.max_slots", "is not a whole number from 1 to 32"))?,
+    };
+    let cargo_jobs = match m.get("cargo_jobs") {
+        None => DEFAULT_PC_CARGO_JOBS,
+        Some(v) => v
+            .as_u64()
+            .filter(|n| (MIN_PC_CARGO_JOBS..=MAX_PC_CARGO_JOBS).contains(n))
+            .ok_or_else(|| invalid("hosts.pc.cargo_jobs", "is not a whole number from 1 to 64"))?,
+    };
+    let slot_wait_seconds = match m.get("slot_wait_seconds") {
+        None => DEFAULT_PC_SLOT_WAIT_SECONDS,
+        Some(v) => v
+            .as_u64()
+            .filter(|n| *n <= MAX_PC_SLOT_WAIT_SECONDS)
+            .ok_or_else(|| {
+                invalid(
+                    "hosts.pc.slot_wait_seconds",
+                    "is not a whole number from 0 to 3600",
                 )
             })?,
     };
@@ -400,6 +451,9 @@ pub fn all_hosts(policy: &Value) -> Result<Option<Hosts>, Failure> {
         work: work.to_owned(),
         busy_load,
         min_available_mb,
+        max_slots,
+        cargo_jobs,
+        slot_wait_seconds,
         stages,
     };
     let cloud = match obj.get("cloud") {
@@ -2293,12 +2347,10 @@ fn place_cloud<S: System>(
         }
     }
 }
-/// None when the PC takes the call: its load below `busy_load` times its CPUs and its available
-/// memory at least `min_available_mb`; else the reason it runs here (R4).
+/// None when the PC takes the call: its available memory is at least `min_available_mb`.
+/// High instantaneous load routes into the PC slot queue instead of spilling here (R4, R9).
 pub fn placement(pc: &Pc, probe: &Probe) -> Option<&'static str> {
-    if probe.load_value() >= pc.busy_load * probe.cpus as f64 {
-        Some("pc_busy")
-    } else if probe.available_mb() < pc.min_available_mb {
+    if probe.available_mb() < pc.min_available_mb {
         Some("pc_memory_low")
     } else {
         None
@@ -2760,6 +2812,7 @@ pub struct Filter {
     done: bool,
     pub status: Option<i32>,
     pub min_wsl_available_mb: Option<u64>,
+    pub queue_timeout: bool,
 }
 impl Filter {
     pub fn new(nonce: &str) -> Self {
@@ -2769,6 +2822,7 @@ impl Filter {
             done: false,
             status: None,
             min_wsl_available_mb: None,
+            queue_timeout: false,
         }
     }
     /// The bytes to pass on now; a tail that may begin the status line is held back.
@@ -2782,6 +2836,12 @@ impl Filter {
             let emit = self.pending[..i].to_vec();
             let tail = &self.pending[i + m..];
             if let Some(nl) = tail.iter().position(|b| *b == b'\n') {
+                if &tail[..nl] == b"queue_timeout -" {
+                    self.queue_timeout = true;
+                    self.done = true;
+                    self.pending.clear();
+                    return emit;
+                }
                 let fields = std::str::from_utf8(&tail[..nl])
                     .ok()
                     .and_then(|s| s.split_once(' '))
@@ -3002,12 +3062,15 @@ fn copy_to(
     });
     rx
 }
-fn relay(
-    io: &dyn Io,
-    mut pipe: impl Read,
-    nonce: &str,
-    names: &Collector,
-) -> Option<(i32, Option<u64>)> {
+enum Trailer {
+    Exit(i32, Option<u64>),
+    QueueTimeout,
+}
+enum PcErr {
+    Lost,
+    QueueTimeout,
+}
+fn relay(io: &dyn Io, mut pipe: impl Read, nonce: &str, names: &Collector) -> Option<Trailer> {
     let mut filter = Filter::new(nonce);
     let mut buf = [0u8; 8192];
     let mut whole = true;
@@ -3033,7 +3096,13 @@ fn relay(
     } else {
         names.fail();
     }
-    filter.status.map(|s| (s, filter.min_wsl_available_mb))
+    if filter.queue_timeout {
+        Some(Trailer::QueueTimeout)
+    } else {
+        filter
+            .status
+            .map(|s| Trailer::Exit(s, filter.min_wsl_available_mb))
+    }
 }
 /// What a call run on the PC or cloud gives: its exit status, the lowest memory the host left, the
 /// skipped lines it named, and the failed tests its output named (R15).
@@ -3041,7 +3110,8 @@ type OnPc = (i32, Option<u64>, Named, Option<Vec<String>>);
 
 /// The command on the PC (R6 to R11): Ok with its exit status, the lowest `MemAvailable` of the
 /// PC's Linux while it ran (None where no command ran) and what the PC's standard output named
-/// skipped (R27), Err when that status never came back.
+/// skipped (R27), Err(PcErr::QueueTimeout) when the PC slot queue wait expired, or Err(PcErr::Lost)
+/// when that status never came back.
 fn on_pc(
     ctx: &Ctx,
     pc: &Pc,
@@ -3050,23 +3120,34 @@ fn on_pc(
     key: &str,
     pc_head: Option<&str>,
     deadline: Instant,
-) -> Result<OnPc, ()> {
+) -> Result<OnPc, PcErr> {
     let say = |text: &str| ctx.say(text);
-    let nonce = new_session_id(&Host).map_err(|_| say("check: pc: no nonce"))?;
+    let nonce = new_session_id(&Host).map_err(|_| {
+        say("check: pc: no nonce");
+        PcErr::Lost
+    })?;
     let stage = ctx.temp_dir().join(format!("ap-check.{nonce}"));
     fs::DirBuilder::new()
         .mode(0o700)
         .create(&stage)
-        .map_err(|_| say("check: pc: no staging directory"))?;
+        .map_err(|_| {
+            say("check: pc: no staging directory");
+            PcErr::Lost
+        })?;
     let stage = Stage(stage);
-    let payload = payload(ctx, tree, pc_head, &stage.0)
-        .map_err(|step| say(&format!("check: pc: the payload failed at {step}")))?;
+    let payload = payload(ctx, tree, pc_head, &stage.0).map_err(|step| {
+        say(&format!("check: pc: the payload failed at {step}"));
+        PcErr::Lost
+    })?;
     let left = deadline
         .saturating_duration_since(Instant::now())
         .as_secs()
         .max(1);
     let mut remote = format!(
-        "bash -c {} ap-check {} {key} {nonce} {left}",
+        "AP_MAX_SLOTS={} AP_CARGO_JOBS={} AP_SLOT_WAIT_SECONDS={} bash -c {} ap-check {} {key} {nonce} {left}",
+        pc.max_slots,
+        pc.cargo_jobs,
+        pc.slot_wait_seconds,
         quote(PC_SCRIPT),
         quote(&pc.work)
     );
@@ -3074,7 +3155,10 @@ fn on_pc(
         remote.push(' ');
         remote.push_str(&quote(w));
     }
-    let input = File::open(&payload).map_err(|_| say("check: pc: no payload"))?;
+    let input = File::open(&payload).map_err(|_| {
+        say("check: pc: no payload");
+        PcErr::Lost
+    })?;
     // `ap check` relays the PC's standard output as its own, as it comes (the door relays it on): the
     // names of the failed tests are read from what is relayed (R15).
     let names = Arc::new(Collector::default());
@@ -3086,7 +3170,7 @@ fn on_pc(
             .process_group(0),
     );
     let Ok(mut child) = child else {
-        return Err(());
+        return Err(PcErr::Lost);
     };
     let (tx, rx) = mpsc::channel();
     if let Some(pipe) = child.stderr.take() {
@@ -3135,10 +3219,11 @@ fn on_pc(
         .unwrap_or(Named::Unread);
     drop(stage);
     match (status, ended) {
-        (Some((s, low)), _) => Ok((s, low, named, names.of(s))),
+        (Some(Trailer::Exit(s, low)), _) => Ok((s, low, named, names.of(s))),
+        (Some(Trailer::QueueTimeout), _) => Err(PcErr::QueueTimeout),
         // Cut at the deadline's grace: the PC's own bound ends what is left there.
         (None, None) => Ok((124, None, named, names.of(124))),
-        (None, Some(_)) => Err(()),
+        (None, Some(_)) => Err(PcErr::Lost),
     }
 }
 /// What the PC's standard output named skipped (`specs/ap/check.md` R27): no `check: skipped ` line,
@@ -3585,7 +3670,8 @@ pub(crate) fn for_door(
                         _ => Ended::Exit("pc", exit),
                     }
                 }
-                Err(()) => Ended::Here("pc_lost"),
+                Err(PcErr::Lost) => Ended::Here("pc_lost"),
+                Err(PcErr::QueueTimeout) => Ended::Here("pc_queue_timeout"),
             };
             (ended, Some(probe))
         }
@@ -3624,7 +3710,8 @@ pub(crate) fn for_door(
                         _ => Ended::Exit("cloud", exit),
                     }
                 }
-                Err(()) => Ended::Here("cloud_lost"),
+                Err(PcErr::Lost) => Ended::Here("cloud_lost"),
+                Err(PcErr::QueueTimeout) => Ended::Here("cloud_queue_timeout"),
             };
             (ended, Some(probe))
         }
@@ -3896,7 +3983,8 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
                         Ok((exit, low, _, failed)) => {
                             (Some(probe), low, ("pc", None, exit, None, failed))
                         }
-                        Err(()) => (Some(probe), None, local("pc_lost")),
+                        Err(PcErr::Lost) => (Some(probe), None, local("pc_lost")),
+                        Err(PcErr::QueueTimeout) => (Some(probe), None, local("pc_queue_timeout")),
                     }
                 }
                 Place::Cloud {
@@ -3921,7 +4009,10 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
                                 low,
                                 ("cloud", Some(pc_reason), exit, None, failed),
                             ),
-                            Err(()) => (Some(probe), None, local("cloud_lost")),
+                            Err(PcErr::Lost) => (Some(probe), None, local("cloud_lost")),
+                            Err(PcErr::QueueTimeout) => {
+                                (Some(probe), None, local("cloud_queue_timeout"))
+                            }
                         }
                     } else {
                         (Some(probe), None, local("cloud_unreachable"))
@@ -4198,6 +4289,18 @@ mod tests {
         out.extend(f.finish());
         assert_eq!(out, other);
         assert_eq!(f.status, None);
+        // Slot-queue timeout marker is parsed separately from exit statuses.
+        let qt = format!("check: pc: pc_queue_timeout\n\0ap-check {nonce} queue_timeout -\n");
+        let bytes = qt.as_bytes();
+        for cut in 0..=bytes.len() {
+            let mut f = Filter::new(nonce);
+            let mut out = f.feed(&bytes[..cut]);
+            out.extend(f.feed(&bytes[cut..]));
+            out.extend(f.finish());
+            assert_eq!(out, b"check: pc: pc_queue_timeout\n", "cut at {cut}");
+            assert!(f.queue_timeout, "cut at {cut}");
+            assert_eq!(f.status, None, "cut at {cut}");
+        }
     }
 
     // spec: specs/ap/check.md#R2
@@ -4231,6 +4334,9 @@ mod tests {
                 work: "/home/u/work/ap-checks".into(),
                 busy_load: 0.75,
                 min_available_mb: 2048,
+                max_slots: 3,
+                cargo_jobs: 6,
+                slot_wait_seconds: 180,
                 stages: None,
             })
         );
@@ -4279,6 +4385,48 @@ mod tests {
         for good in [0, 4096, 1_048_576] {
             let read = hosts(&json!({"hosts": with("min_available_mb", json!(good))}));
             assert_eq!(read.unwrap().unwrap().min_available_mb, good);
+        }
+        for bad in [json!(0), json!(33), json!(3.5), json!("3"), json!(null)] {
+            starts(with("max_slots", bad), "hosts.pc.max_slots");
+        }
+        for good in [1, 3, 32] {
+            assert_eq!(
+                hosts(&json!({"hosts": with("max_slots", json!(good))}))
+                    .unwrap()
+                    .unwrap()
+                    .max_slots,
+                good
+            );
+        }
+        for bad in [json!(0), json!(65), json!(6.5), json!("6"), json!(null)] {
+            starts(with("cargo_jobs", bad), "hosts.pc.cargo_jobs");
+        }
+        for good in [1, 6, 64] {
+            assert_eq!(
+                hosts(&json!({"hosts": with("cargo_jobs", json!(good))}))
+                    .unwrap()
+                    .unwrap()
+                    .cargo_jobs,
+                good
+            );
+        }
+        for bad in [
+            json!(-1),
+            json!(3601),
+            json!(1.5),
+            json!("180"),
+            json!(null),
+        ] {
+            starts(with("slot_wait_seconds", bad), "hosts.pc.slot_wait_seconds");
+        }
+        for good in [0, 180, 3600] {
+            assert_eq!(
+                hosts(&json!({"hosts": with("slot_wait_seconds", json!(good))}))
+                    .unwrap()
+                    .unwrap()
+                    .slot_wait_seconds,
+                good
+            );
         }
         // Any other new member is refused as before.
         starts(with("max_jobs", json!(4)), "hosts.pc");
@@ -4388,6 +4536,9 @@ mod tests {
             work: "/w".into(),
             busy_load: 0.75,
             min_available_mb: 2048,
+            max_slots: 3,
+            cargo_jobs: 6,
+            slot_wait_seconds: 180,
             stages: None,
         };
         let probe = |load: &str, wsl: u64, windows: Option<u64>| Probe {
@@ -4398,9 +4549,14 @@ mod tests {
         };
         assert_eq!(placement(&pc, &probe("2.99", 2048, None)), None);
         assert_eq!(placement(&pc, &probe("2.99", 9000, Some(2048))), None);
-        assert_eq!(placement(&pc, &probe("3.00", 9000, None)), Some("pc_busy"));
-        // Busy and short of memory: busy.
-        assert_eq!(placement(&pc, &probe("3.00", 10, None)), Some("pc_busy"));
+        // High instantaneous load still routes to the PC slot queue when memory is sufficient.
+        assert_eq!(placement(&pc, &probe("3.00", 9000, None)), None);
+        assert_eq!(placement(&pc, &probe("12.00", 2048, Some(4096))), None);
+        // Low memory falls back regardless of load.
+        assert_eq!(
+            placement(&pc, &probe("3.00", 10, None)),
+            Some("pc_memory_low")
+        );
         assert_eq!(
             placement(&pc, &probe("0.1", 2047, Some(9000))),
             Some("pc_memory_low")
@@ -4723,6 +4879,9 @@ mod tests {
                     work: "/home/apcheck/work/ap-checks".into(),
                     busy_load: 1.0,
                     min_available_mb: 2048,
+                    max_slots: 3,
+                    cargo_jobs: 6,
+                    slot_wait_seconds: 180,
                     stages: None,
                 },
                 cloud: Some(Cloud {

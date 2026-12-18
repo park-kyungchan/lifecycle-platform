@@ -7,6 +7,9 @@
 # then one step for each bun.lock of the tree fetches its packages into the bun cache (R18).
 work=$1 key=$2 nonce=$3 limit=$4
 shift 4
+max_slots=${AP_MAX_SLOTS:-3}
+cargo_jobs=${AP_CARGO_JOBS:-6}
+slot_wait_seconds=${AP_SLOT_WAIT_SECONDS:-180}
 # Every time of the call's bound is read in whole seconds since the boot (/proc/uptime, now() below):
 # a clock no step of the wall clock moves (the PC's WSL clock steps, back and forth).
 start=
@@ -25,6 +28,14 @@ case $key in ????????????????) ;; *) say "bad key"; exit 3 ;; esac
 case $key in *[!0-9a-f]*) say "bad key"; exit 3 ;; esac
 case $nonce in '' | *[!0-9a-f-]*) say "bad nonce"; exit 3 ;; esac
 case $limit in '' | *[!0-9]*) say "bad limit"; exit 3 ;; esac
+case $max_slots in '' | *[!0-9]* | 0) say "bad max_slots"; exit 3 ;; esac
+case $cargo_jobs in '' | *[!0-9]* | 0) say "bad cargo_jobs"; exit 3 ;; esac
+case $slot_wait_seconds in '' | *[!0-9]*) say "bad slot_wait_seconds"; exit 3 ;; esac
+max_slots=$((10#$max_slots))
+cargo_jobs=$((10#$cargo_jobs))
+slot_wait_seconds=$((10#$slot_wait_seconds))
+[ "$max_slots" -ge 1 ] || { say "bad max_slots"; exit 3; }
+[ "$cargo_jobs" -ge 1 ] || { say "bad cargo_jobs"; exit 3; }
 case $work in /*) ;; *) say "bad work"; exit 3 ;; esac
 case $start in '' | *[!0-9]*) say "clock"; exit 3 ;; esac
 tree=$work/trees/$key repo=$work/repos/$key target=$work/targets/$key home=$work/cargo-home
@@ -50,6 +61,12 @@ out_of_time() {
   printf '\0ap-check %s %s -\n' "$nonce" 124 >&2
   exit 0
 }
+queue_timeout() {
+  clean "$in" "$tmp"; trap - EXIT
+  printf 'check: pc: pc_queue_timeout\n' >&2
+  printf '\0ap-check %s queue_timeout -\n' "$nonce" >&2
+  exit 75
+}
 mkdir -p -- "$work/trees" "$work/repos" "$work/targets" "$home" "$bun_cache" "$work/locks" "$work/used" "$in" "$tmp" || { say "work directory"; exit 3; }
 tar -x --warning=no-timestamp -C "$in" -f - || { say "payload"; exit 3; }
 cat >/dev/null
@@ -65,19 +82,102 @@ if ! flock -w "$wait" 9; then
 fi
 touch -- "$work/used/$key"
 
-# A tree or target directory no call has used for seven days goes, under its key's lock (R12).
-stale() {
-  if [ -e "$work/used/$1" ]; then set -- "$work/used/$1"; else set -- "$work/trees/$1" "$work/repos/$1" "$work/targets/$1"; fi
-  for p; do [ ! -e "$p" ] || [ -n "$(find "$p" -maxdepth 0 -mtime +6)" ] || return 1; done
-}
-for d in "$work"/trees/* "$work"/repos/* "$work"/targets/*; do
-  k=${d##*/}
-  case $k in "$key" | *[!0-9a-f]*) continue ;; ????????????????) ;; *) continue ;; esac
-  [ -e "$d" ] || continue
-  ( flock -n 8 || exit 0; stale "$k" || exit 0; clean "$work/trees/$k" "$work/repos/$k" "$work/targets/$k" "$work/used/$k" ) 8>"$work/locks/$k"
+# Bounded FIFO slot semaphore across all keys (R9): callers serialize admission on queue.lock
+# (kernel flock FIFO wait queue) and probe slot.{0..max_slots-1} while holding it so the head
+# waiter always takes the next freed slot. Wait is bounded by min(slot_wait_seconds, remaining limit).
+rem=$((start + limit - $(now)))
+[ "$rem" -ge 0 ] || rem=0
+if [ "$slot_wait_seconds" -lt "$rem" ]; then
+  qbudget=$slot_wait_seconds
+else
+  qbudget=$rem
+fi
+qdeadline=$(($(now) + qbudget))
+exec 10>"$work/locks/queue.lock" || { say "queue lock"; exit 3; }
+if [ "$qbudget" -le 0 ]; then
+  if ! flock -n 10; then
+    exec 10>&-
+    [ $(($(now) - start)) -lt "$limit" ] || out_of_time
+    queue_timeout
+  fi
+else
+  if ! flock -w "$qbudget" 10; then
+    exec 10>&-
+    [ $(($(now) - start)) -lt "$limit" ] || out_of_time
+    if [ "$(now)" -ge "$qdeadline" ]; then
+      queue_timeout
+    fi
+    say "queue lock"; exit 3
+  fi
+fi
+slot_acquired=0
+while [ "$slot_acquired" -eq 0 ]; do
+  i=0
+  while [ "$i" -lt "$max_slots" ]; do
+    exec 11>"$work/locks/slot.$i" || { exec 10>&-; say "slot lock"; exit 3; }
+    if flock -n 11; then
+      slot_acquired=1
+      break
+    fi
+    exec 11>&-
+    i=$((i + 1))
+  done
+  if [ "$slot_acquired" -eq 1 ]; then
+    break
+  fi
+  t=$(now)
+  if [ $((t - start)) -ge "$limit" ]; then
+    exec 10>&-
+    out_of_time
+  fi
+  if [ "$t" -ge "$qdeadline" ]; then
+    exec 10>&-
+    queue_timeout
+  fi
+  sleep 0.25
 done
-# A temporary directory of a call that ended without its own cleanup, a day later (calls last at most 4 hours).
-find "$work/tmp" -mindepth 1 -maxdepth 1 -mmin +1440 -print0 | while IFS= read -r -d '' old; do clean "$old"; done
+exec 10>&-
+
+# Cached worktree sweep (R12), throttled to at most once per 15 minutes via $work/used/.last-sweep:
+# 1. Remove any key unused for >3 days (-mtime +2), under its key's lock.
+# 2. Enforce a soft LRU cap of 64 keys (sorted by $work/used/* mtime, oldest evicted under flock -n 8).
+# 3. Remove orphaned temporary directories older than a day (calls last at most 4 hours).
+sweep_stamp=$work/used/.last-sweep
+(
+  flock -n 12 || exit 0
+  if [ -e "$sweep_stamp" ] && [ -z "$(find "$sweep_stamp" -maxdepth 0 -mmin +14 2>/dev/null)" ]; then
+    exit 0
+  fi
+  touch -- "$sweep_stamp"
+  stale() {
+    if [ -e "$work/used/$1" ]; then set -- "$work/used/$1"; else set -- "$work/trees/$1" "$work/repos/$1" "$work/targets/$1"; fi
+    for p; do [ ! -e "$p" ] || [ -n "$(find "$p" -maxdepth 0 -mtime +2)" ] || return 1; done
+  }
+  for d in "$work"/trees/* "$work"/repos/* "$work"/targets/*; do
+    k=${d##*/}
+    case $k in "$key" | *[!0-9a-f]*) continue ;; ????????????????) ;; *) continue ;; esac
+    [ -e "$d" ] || continue
+    ( flock -n 8 || exit 0; stale "$k" || exit 0; clean "$work/trees/$k" "$work/repos/$k" "$work/targets/$k" "$work/used/$k" ) 8>"$work/locks/$k"
+  done
+  max_keys=64
+  used_list=$(
+    find "$work/used" -maxdepth 1 -type f -name '[0-9a-f]*' -printf '%T@ %f\n' 2>/dev/null |
+      sort -n |
+      awk 'length($2) == 16 && $2 ~ /^[0-9a-f]+$/ { print $2 }'
+  )
+  total_keys=$(printf '%s\n' "$used_list" | sed '/^$/d' | wc -l)
+  if [ "$total_keys" -gt "$max_keys" ]; then
+    excess=$((total_keys - max_keys))
+    printf '%s\n' "$used_list" | sed '/^$/d' | while IFS= read -r k; do
+      [ "$excess" -gt 0 ] || break
+      [ "$k" != "$key" ] || continue
+      if ( flock -n 8 || exit 1; clean "$work/trees/$k" "$work/repos/$k" "$work/targets/$k" "$work/used/$k" ) 8>"$work/locks/$k"; then
+        excess=$((excess - 1))
+      fi
+    done
+  fi
+  find "$work/tmp" -mindepth 1 -maxdepth 1 -mmin +1440 -print0 | while IFS= read -r -d '' old; do clean "$old"; done
+) 12>"$work/locks/sweep.lock" 9>&- 11>&-
 
 # The repository: kept outside the tree under repos/<key>, which no command can write (the tree's
 # .git is a read-only bind of it), and still reset before each use: no hook, a config of this
@@ -159,7 +259,7 @@ step() {
     --ro-bind "$tree" "$tree" --ro-bind "$repo" "$tree/.git" --bind "$rw" "$rw" --remount-ro / \
     --setenv CARGO_HOME "$home" --setenv BUN_INSTALL_CACHE_DIR "$bun_cache" --setenv TMPDIR /tmp \
     --unsetenv CARGO_NET_OFFLINE --unsetenv CARGO_TARGET_DIR \
-    --chdir /tmp -- "$@" </dev/null >&2
+    --chdir /tmp -- "$@" </dev/null >&2 9>&- 11>&-
   stepped=$?
   case $stepped in 124 | 137) [ $(($(now) - start)) -lt "$limit" ] || out_of_time ;; esac
   return "$stepped"
@@ -232,7 +332,7 @@ else
         case $m in "" | *[!0-9]*) continue ;; esac
         [ "$m" -lt "$low" ] || continue
         low=$m; printf "%s\n" "$low" > "$1.new" && mv -f -- "$1.new" "$1"
-      done' ap-check-sampler "$low" "$$" "$first" "$((start + limit))" </dev/null >/dev/null 2>&1 &
+      done' ap-check-sampler "$low" "$$" "$first" "$((start + limit))" </dev/null >/dev/null 2>&1 9>&- 11>&- &
     sampler=$!
   fi
   # A cargo command of a tree that holds engine/ and ci/engine.sh runs with the engine of its tree (R36):
@@ -251,8 +351,9 @@ else
     --bind "$tree" "$tree" --ro-bind "$repo" "$tree/.git" --bind "$target" "$target" --ro-bind "$home" "$home" --ro-bind "$bun_cache" "$bun_cache" --remount-ro / \
     --setenv CARGO_TARGET_DIR "$target" --setenv CARGO_HOME "$home" --setenv BUN_INSTALL_CACHE_DIR "$bun_cache" --setenv TMPDIR /tmp \
     --setenv AP_CHECK_HOST pc --setenv CARGO_INCREMENTAL 0 --setenv CARGO_PROFILE_DEV_DEBUG 0 --setenv CARGO_PROFILE_TEST_DEBUG 0 \
+    --setenv CARGO_BUILD_JOBS "$cargo_jobs" \
     --setenv CARGO_NET_OFFLINE true \
-    --chdir "$tree" -- "${cmd[@]}" </dev/null
+    --chdir "$tree" -- "${cmd[@]}" </dev/null 9>&- 11>&-
   rc=$?
   case $rc in 124 | 137) [ $(($(now) - start)) -lt "$limit" ] || rc=124 ;; esac
 fi

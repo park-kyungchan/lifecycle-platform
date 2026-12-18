@@ -591,7 +591,7 @@ fn r4_the_pc_runs_the_call_when_it_answers_and_is_not_busy() {
         let r = w.records().pop().unwrap();
         (r["host"].clone(), r["reason"].clone())
     };
-    // 3.00 is 0.75 of 4 CPUs: busy; just below it is not.
+    // 3.00 is 0.75 of 4 CPUs: still routes to the PC slot queue when memory suffices.
     write(&w.p("pc/loadavg"), "2.99 0.10 0.10 1/100 1\n", 0o644);
     assert_eq!(
         run("check: on pc (4 CPUs, load 2.99, 8192 MB available)", tree),
@@ -599,8 +599,8 @@ fn r4_the_pc_runs_the_call_when_it_answers_and_is_not_busy() {
     );
     write(&w.p("pc/loadavg"), "3.00 0.10 0.10 1/100 1\n", 0o644);
     assert_eq!(
-        run("check: on this host (pc_busy)", &d),
-        ("local".into(), "pc_busy".into())
+        run("check: on pc (4 CPUs, load 3.00, 8192 MB available)", tree),
+        ("pc".into(), Value::Null)
     );
     write(&w.p("pc/probe-fails"), "", 0o644);
     assert_eq!(
@@ -654,11 +654,11 @@ fn r4_the_pc_runs_the_call_when_it_answers_and_is_not_busy() {
         memory(&w.records().pop().unwrap()),
         serde_json::json!([4, 0.2, 2047, 8192, 2047])
     );
-    // Busy and short of memory: busy, with what the probe read.
+    // High load and short of memory: pc_memory_low, with what the probe read.
     write(&w.p("pc/loadavg"), "3.00 0.10 0.10 1/100 1\n", 0o644);
     assert_eq!(
-        run("check: on this host (pc_busy)", &d),
-        ("local".into(), "pc_busy".into())
+        run("check: on this host (pc_memory_low)", &d),
+        ("local".into(), "pc_memory_low".into())
     );
     assert_eq!(
         memory(&w.records().pop().unwrap()),
@@ -1062,7 +1062,9 @@ fn r7_only_the_payload_and_the_script_reach_the_pc() {
     // The command line is the fixed script and its arguments: nothing of this host's environment.
     let remote = fs::read_to_string(w.p("pc/remote")).unwrap();
     assert!(
-        remote.starts_with("bash -c '# The PC'\\''s side of `ap check`"),
+        remote.starts_with(
+            "AP_MAX_SLOTS=3 AP_CARGO_JOBS=6 AP_SLOT_WAIT_SECONDS=180 bash -c '# The PC'\\''s side of `ap check`"
+        ),
         "{remote}"
     );
     assert!(!remote.contains(secret));
@@ -1676,6 +1678,137 @@ fn r12_a_tree_unused_for_seven_days_is_removed_under_its_lock() {
     }
     assert!(w.p("pc/outside/f").exists());
     assert!(w.tree().join("check").exists());
+}
+
+// spec: specs/ap/check.md#R8
+// spec: specs/ap/check.md#R9
+// spec: specs/ap/check.md#R16
+#[test]
+fn r9_slot_queue_bounds_concurrency_sets_cargo_jobs_and_falls_back_on_queue_timeout() {
+    let w = World::new();
+    let d = w.dir();
+    w.policy(&format!(
+        r#"{{"hosts": {{"pc": {{"ssh": "tester@fake-pc", "work": "{}", "busy_load": 0.75, "max_slots": 2, "cargo_jobs": 4, "slot_wait_seconds": 1}}}}}}"#,
+        w.s("pc/work")
+    ));
+    // Default CARGO_BUILD_JOBS comes from hosts.pc.cargo_jobs inside bwrap.
+    let out = w.ap(&[
+        &d,
+        "--",
+        "sh",
+        "-c",
+        "echo \"jobs=${CARGO_BUILD_JOBS:-unset}\"",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(lines(&out.stdout), ["jobs=4"]);
+    // All 2 slots held: slot_wait_seconds=1 expires before the 30s timeout and falls back with pc_queue_timeout.
+    fs::create_dir_all(w.p("pc/work/locks")).unwrap();
+    let s0 = fs::File::create(w.p("pc/work/locks/slot.0")).unwrap();
+    let s1 = fs::File::create(w.p("pc/work/locks/slot.1")).unwrap();
+    rustix::fs::flock(&s0, rustix::fs::FlockOperation::LockExclusive).unwrap();
+    rustix::fs::flock(&s1, rustix::fs::FlockOperation::LockExclusive).unwrap();
+    let t = Instant::now();
+    let out = w.ap(&[&d, "--timeout", "30", "--", "sh", "-c", "echo \"in $PWD\""]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+    assert_eq!(lines(&out.stdout), [format!("in {d}")]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("check: on this host (pc_queue_timeout)"),
+        "{err}"
+    );
+    let r = w.records().pop().unwrap();
+    assert_eq!(
+        (&r["host"], &r["reason"]),
+        (
+            &serde_json::json!("local"),
+            &serde_json::json!("pc_queue_timeout")
+        )
+    );
+    assert_eq!(r["pc_cpus"], serde_json::json!(4));
+    // Releasing one slot admits the next call immediately on PC.
+    drop(s1);
+    let tree = w.tree();
+    let out = w.ap(&[&d, "--timeout", "30", "--", "sh", "-c", "echo \"in $PWD\""]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(
+        lines(&out.stdout),
+        [format!("in {}", tree.to_str().unwrap())]
+    );
+    let r = w.records().pop().unwrap();
+    assert_eq!(
+        (&r["host"], &r["reason"]),
+        (&serde_json::json!("pc"), &Value::Null)
+    );
+    drop(s0);
+}
+
+// spec: specs/ap/check.md#R12
+#[test]
+fn r12_sweep_uses_3d_ttl_64_key_lru_cap_and_15m_throttle() {
+    let w = World::new();
+    let work = w.p("pc/work");
+    let make_key = |idx: usize, age: &str| {
+        let k = format!("{idx:016x}");
+        let p = work.join(format!("trees/{k}"));
+        fs::create_dir_all(&p).unwrap();
+        write(&p.join("f"), "x", 0o644);
+        write(&work.join(format!("used/{k}")), "", 0o644);
+        sh(
+            &w.root,
+            &format!(
+                "touch -d '{age}' '{}' '{}'",
+                p.to_str().unwrap(),
+                work.join(format!("used/{k}")).to_str().unwrap()
+            ),
+        );
+        k
+    };
+    // 4-day-old key is removed by 3d TTL (-mtime +2); 2-day-old key is kept.
+    let stale_4d = make_key(1, "4 days ago");
+    let fresh_2d = make_key(2, "2 days ago");
+    let out = w.ap(&[&w.dir(), "--", "true"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(!work.join(format!("trees/{stale_4d}")).exists());
+    assert!(work.join(format!("trees/{fresh_2d}")).exists());
+    assert!(work.join("used/.last-sweep").exists());
+
+    // Throttled: a newly stale key is NOT swept while .last-sweep is fresh (<15m).
+    let throttled = make_key(3, "4 days ago");
+    let out = w.ap(&[&w.dir(), "--", "true"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(work.join(format!("trees/{throttled}")).exists());
+
+    // Populate 68 recent keys (all within 3 days) and expire .last-sweep (>15m) to trigger LRU cap (64).
+    let mut oldest = Vec::new();
+    for i in 10..78 {
+        // i=10 is oldest (70 min ago), i=77 is newest (3 min ago).
+        let k = make_key(i, &format!("{} minutes ago", 80 - i));
+        oldest.push(k);
+    }
+    sh(
+        &w.root,
+        "touch -d '16 minutes ago' pc/work/used/.last-sweep",
+    );
+    let out = w.ap(&[&w.dir(), "--", "true"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    // Throttled key (>3d) is removed now.
+    assert!(!work.join(format!("trees/{throttled}")).exists());
+    // Count remaining 16-hex key stamps in used/: should be capped at 64.
+    let remaining = fs::read_dir(work.join("used"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.len() == 16 && n.bytes().all(|b| b.is_ascii_hexdigit()))
+        .count();
+    assert_eq!(remaining, 64, "expected soft LRU cap of 64 keys");
+    // Oldest unlocked keys (stale 2d and earliest minutes) should have been evicted first.
+    assert!(!work.join(format!("trees/{fresh_2d}")).exists());
+    assert!(!work.join(format!("trees/{}", oldest[0])).exists());
+    assert!(
+        work.join(format!("trees/{}", oldest[oldest.len() - 1]))
+            .exists()
+    );
 }
 
 /// A command that reports failed tests on both streams, a line of each form, one name twice, with a
