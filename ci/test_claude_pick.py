@@ -81,6 +81,11 @@ class ClaudePickTest(unittest.TestCase):
         self.assertEqual((code, out["status"]), (3, "exhausted"))
         code, out = self.run_pick(self.quota(2.1), "--task", "design")
         self.assertEqual((code, out["status"]), (0, "ok"))
+        # Regression: decimal precision at custom fractional floor (0.9% == 0.009, not > 0.009)
+        code, out = self.run_pick(self.quota(0.9), "--task", "check", min_weekly="0.009")
+        self.assertEqual((code, out["status"]), (3, "exhausted"))
+        code, out = self.run_pick(self.quota(0.9), "--task", "check", "--account", ".claude", min_weekly="0.009")
+        self.assertEqual((code, out["status"]), (3, "exhausted"))
 
     def test_refusals(self):
         self.assertEqual(self.run_pick(self.quota(20.0))[1]["code"], "usage")

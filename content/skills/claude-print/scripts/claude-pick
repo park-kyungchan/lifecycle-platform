@@ -17,6 +17,7 @@ At or below CLAUDE_PICK_MIN_WEEKLY (default 0.02 = 98% cap) or 5h <= 0 (auto or 
 status "exhausted" (exit 3). Refusals: status "refused" (exit 2). Never prints tokens.
 Test hooks: CLAUDE_PICK_POLICY, CLAUDE_PICK_QUOTA, CLAUDE_PICK_MIN_WEEKLY.
 """
+from decimal import Decimal, InvalidOperation
 import json, math, os, subprocess, sys
 
 POLICY = os.environ.get("CLAUDE_PICK_POLICY", "/etc/agent-platform/policy.json")
@@ -47,10 +48,10 @@ def label(home):
 def parse_min_weekly():
     raw = os.environ.get("CLAUDE_PICK_MIN_WEEKLY", "0.02")
     try:
-        val = float(raw)
-    except ValueError:
+        val = Decimal(raw)
+    except InvalidOperation:
         refuse("invalid_min_weekly", raw)
-    if not math.isfinite(val) or val < 0.0 or val >= 1.0:
+    if not val.is_finite() or val < 0 or val >= 1:
         refuse("invalid_min_weekly", raw)
     return val
 
@@ -127,9 +128,9 @@ def claude_windows(quota, home):
                 raise ValueError("window_not_object")
             pct = w.get("remaining_percent")
             if w.get("disabled") is True:
-                val = 0.0
+                val = Decimal(0)
             elif isinstance(pct, (int, float)) and not isinstance(pct, bool) and math.isfinite(pct):
-                val = float(pct) / 100.0
+                val = Decimal(str(pct)) / Decimal(100)
             else:
                 val = None
             if w.get("window") == "seven_day":
@@ -171,10 +172,16 @@ def main(argv):
         for h in homes:
             wk, fh = claude_windows(quota, h)
             usable = wk is not None and wk > min_weekly and (fh is None or fh > 0)
-            rows.append({"account": label(h), "home": h, "weekly": wk, "five_hour": fh, "usable": usable})
+            rows.append({
+                "account": label(h),
+                "home": h,
+                "weekly": float(wk) if wk is not None else None,
+                "five_hour": float(fh) if fh is not None else None,
+                "usable": usable,
+            })
     except Exception:  # noqa: BLE001
         refuse("quota_unreadable")
-    base = {"model": model, "effort": effort, "task": task, "min_weekly": min_weekly, "accounts": rows}
+    base = {"model": model, "effort": effort, "task": task, "min_weekly": float(min_weekly), "accounts": rows}
     if forced is not None:
         r = next(r for r in rows if forced_norm in (os.path.normpath(r["home"]), r["account"]))
         if not r["usable"]:
