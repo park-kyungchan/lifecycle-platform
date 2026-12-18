@@ -6,6 +6,7 @@
 use crate::scram::{ScramClient, base64_encode};
 use ont_core::schema::valid_name;
 use ont_sql::Refusal;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io::{BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -17,8 +18,22 @@ use std::time::Duration;
 const PROTOCOL_3: i32 = 196_608;
 /// The largest backend message read; a longer one breaks the connection.
 pub const MAX_MESSAGE_BYTES: usize = 1 << 30;
+/// The most named prepared statements cached on one connection (LRU).
+pub const MAX_PREPARED_STATEMENTS: usize = 64;
 const MAX_ERROR_BYTES: usize = 200;
 const SCRAM: &str = "SCRAM-SHA-256";
+
+#[derive(Debug, Clone, Hash, PartialEq, Eq)]
+struct StmtKey {
+    sql: String,
+    param_oids: Vec<u32>,
+}
+
+#[derive(Debug, Clone)]
+struct PreparedStmt {
+    name: String,
+    last_used: u64,
+}
 
 pub const OID_UNKNOWN: u32 = 0;
 pub const OID_BOOL: u32 = 16;
@@ -462,6 +477,12 @@ pub struct PgConn {
     broken: bool,
     suspended: bool,
     parameters: Vec<(String, String)>,
+    prepared: HashMap<StmtKey, PreparedStmt>,
+    pending_close: Vec<String>,
+    in_flight_close: VecDeque<String>,
+    pending_parse: Option<(StmtKey, String)>,
+    next_stmt_id: u64,
+    stmt_clock: u64,
 }
 
 impl fmt::Debug for PgConn {
@@ -498,8 +519,14 @@ impl PgConn {
             broken: false,
             suspended: false,
             parameters: Vec::new(),
+            prepared: HashMap::new(),
+            pending_close: Vec::new(),
+            in_flight_close: VecDeque::new(),
+            pending_parse: None,
+            next_stmt_id: 0,
+            stmt_clock: 0,
         };
-        conn.startup(config).inspect_err(|_| conn.broken = true)?;
+        conn.startup(config).inspect_err(|_| conn.mark_broken())?;
         Ok(conn)
     }
 
@@ -639,46 +666,110 @@ impl PgConn {
         self.extended(sql, params, max_rows)
     }
 
+    /// [`Self::query`] using a per-connection LRU cache of named prepared
+    /// statements (keyed by SQL text and parameter type OIDs).
+    pub fn query_prepared(&mut self, sql: &str, params: &[PgParam]) -> Result<PgRows, PgError> {
+        self.extended_prepared(sql, params, 0).map(|(rows, _)| rows)
+    }
+
+    /// [`Self::query_bounded`] using a per-connection LRU cache of named
+    /// prepared statements (keyed by SQL text and parameter type OIDs).
+    pub fn query_bounded_prepared(
+        &mut self,
+        sql: &str,
+        params: &[PgParam],
+        max_rows: u32,
+    ) -> Result<(PgRows, bool), PgError> {
+        self.extended_prepared(sql, params, max_rows)
+    }
+
+    /// Drop every cached prepared statement on this connection and queue
+    /// pipelined `Close` messages to send with the next prepared query.
+    pub fn clear_prepared(&mut self) {
+        for (_, stmt) in self.prepared.drain() {
+            self.pending_close.push(stmt.name);
+        }
+    }
+
     fn extended(
         &mut self,
         sql: &str,
         params: &[PgParam],
         max_rows: u32,
     ) -> Result<(PgRows, bool), PgError> {
-        let n = i16::try_from(params.len()).map_err(|_| PgError::client("too many parameters"))?;
-        let mut parse = Vec::new();
-        cstr(&mut parse, "")?;
-        cstr(&mut parse, sql)?;
-        parse.extend_from_slice(&n.to_be_bytes());
-        let mut bind = vec![0, 0, 0, 0];
-        bind.extend_from_slice(&n.to_be_bytes());
-        for p in params {
-            parse.extend_from_slice(&p.type_oid.to_be_bytes());
-            match &p.value {
-                None => bind.extend_from_slice(&(-1i32).to_be_bytes()),
-                Some(v) => {
-                    if v.contains('\0') {
-                        return Err(PgError::client("text holds a NUL byte"));
-                    }
-                    let len = i32::try_from(v.len())
-                        .map_err(|_| PgError::client("parameter too long"))?;
-                    bind.extend_from_slice(&len.to_be_bytes());
-                    bind.extend_from_slice(v.as_bytes());
-                }
-            }
-        }
-        bind.extend_from_slice(&[0, 0]);
-        let mut out = Vec::new();
-        frame(&mut out, Some(b'P'), &parse)?;
-        frame(&mut out, Some(b'B'), &bind)?;
-        frame(&mut out, Some(b'D'), b"P\0")?;
-        let mut execute = vec![0];
-        execute.extend_from_slice(&max_rows.to_be_bytes());
-        frame(&mut out, Some(b'E'), &execute)?;
-        frame(&mut out, Some(b'S'), &[])?;
+        let out = build_extended("", Some(sql), params, max_rows, &[])?;
         self.send(&out)?;
         self.suspended = false;
         let rows = self.collect()?.pop().unwrap_or_default();
+        Ok((rows, std::mem::take(&mut self.suspended)))
+    }
+
+    fn extended_prepared(
+        &mut self,
+        sql: &str,
+        params: &[PgParam],
+        max_rows: u32,
+    ) -> Result<(PgRows, bool), PgError> {
+        validate_extended(sql, params)?;
+        let key = StmtKey {
+            sql: sql.to_string(),
+            param_oids: params.iter().map(|p| p.type_oid).collect(),
+        };
+        if let Some(entry) = self.prepared.get_mut(&key) {
+            self.stmt_clock += 1;
+            entry.last_used = self.stmt_clock;
+            let name = entry.name.clone();
+            match self.send_prepared(&name, None, params, max_rows) {
+                Ok(ans) => return Ok(ans),
+                Err(e) if matches!(e.sqlstate.as_deref(), Some("26000" | "0A000")) => {
+                    let is_plan_change = e.sqlstate.as_deref() == Some("0A000");
+                    self.prepared.remove(&key);
+                    if is_plan_change {
+                        self.pending_close.push(name);
+                    }
+                    // Inside a failed transaction (status 'E'), retrying would
+                    // fail with 25P02 and mask the original error.
+                    if self.broken || self.status == b'E' {
+                        return Err(e);
+                    }
+                    // Retry once via the cache-miss path below.
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if self.prepared.len() >= MAX_PREPARED_STATEMENTS
+            && let Some(evict_key) = self
+                .prepared
+                .iter()
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(k, _)| k.clone())
+            && let Some(evicted) = self.prepared.remove(&evict_key)
+        {
+            self.pending_close.push(evicted.name);
+        }
+        self.next_stmt_id += 1;
+        let name = format!("ont_s{}", self.next_stmt_id);
+        self.send_prepared(&name, Some((key, sql)), params, max_rows)
+    }
+
+    fn send_prepared(
+        &mut self,
+        stmt_name: &str,
+        parse: Option<(StmtKey, &str)>,
+        params: &[PgParam],
+        max_rows: u32,
+    ) -> Result<(PgRows, bool), PgError> {
+        let parse_sql = parse.as_ref().map(|(_, sql)| *sql);
+        let out = build_extended(stmt_name, parse_sql, params, max_rows, &self.pending_close)?;
+        self.in_flight_close.extend(self.pending_close.drain(..));
+        self.send(&out)?;
+        // PostgreSQL prepared statements survive ROLLBACK; track the pending
+        // Parse so handle_message inserts it immediately upon ParseComplete.
+        self.pending_parse = parse.map(|(key, _)| (key, stmt_name.to_string()));
+        self.suspended = false;
+        let res = self.collect();
+        self.pending_parse = None;
+        let rows = res?.pop().unwrap_or_default();
         Ok((rows, std::mem::take(&mut self.suspended)))
     }
 
@@ -719,14 +810,21 @@ impl PgConn {
             };
             if tag == b'Z' {
                 let Some(&status) = body.first() else {
-                    self.broken = true;
+                    self.mark_broken();
                     return Err(short());
                 };
                 self.status = status;
+                // Re-queue any Close frames the server skipped (e.g. an error
+                // earlier in the pipeline made PG discard until Sync).
+                if !self.in_flight_close.is_empty() {
+                    let mut retry: Vec<String> = self.in_flight_close.drain(..).collect();
+                    retry.append(&mut self.pending_close);
+                    self.pending_close = retry;
+                }
                 return error.map_or(Ok(sets), Err);
             }
             if let Err(e) = self.handle_message(tag, &body, &mut sets, &mut current, &mut error) {
-                self.broken = true;
+                self.mark_broken();
                 return Err(e);
             }
         }
@@ -742,7 +840,22 @@ impl PgConn {
     ) -> Result<(), PgError> {
         let mut b = Body(body);
         match tag {
-            b'1' | b'2' | b'3' | b'n' | b't' | b'N' | b'A' | b'K' => {}
+            b'1' => {
+                if let Some((key, name)) = self.pending_parse.take() {
+                    self.stmt_clock += 1;
+                    self.prepared.insert(
+                        key,
+                        PreparedStmt {
+                            name,
+                            last_used: self.stmt_clock,
+                        },
+                    );
+                }
+            }
+            b'3' => {
+                self.in_flight_close.pop_front();
+            }
+            b'2' | b'n' | b't' | b'N' | b'A' | b'K' => {}
             b's' => {
                 self.suspended = true;
                 sets.push(std::mem::take(current));
@@ -811,7 +924,7 @@ impl PgConn {
             .and_then(|l| l.checked_sub(4))
             .filter(|l| *l <= MAX_MESSAGE_BYTES)
             .ok_or_else(|| {
-                self.broken = true;
+                self.mark_broken();
                 PgError::client("protocol violation: bad message length")
             })?;
         let mut body = vec![0u8; len];
@@ -819,10 +932,86 @@ impl PgConn {
         Ok((head[0], body))
     }
 
-    fn io(&mut self, e: &std::io::Error) -> PgError {
+    fn mark_broken(&mut self) {
         self.broken = true;
+        self.prepared.clear();
+        self.pending_close.clear();
+        self.in_flight_close.clear();
+        self.pending_parse = None;
+    }
+
+    fn io(&mut self, e: &std::io::Error) -> PgError {
+        self.mark_broken();
         PgError::client(&format!("store connection failed: {}", e.kind()))
     }
+}
+
+fn validate_extended(sql: &str, params: &[PgParam]) -> Result<(), PgError> {
+    i16::try_from(params.len()).map_err(|_| PgError::client("too many parameters"))?;
+    if sql.contains('\0') {
+        return Err(PgError::client("text holds a NUL byte"));
+    }
+    for p in params {
+        if let Some(v) = &p.value {
+            if v.contains('\0') {
+                return Err(PgError::client("text holds a NUL byte"));
+            }
+            i32::try_from(v.len()).map_err(|_| PgError::client("parameter too long"))?;
+        }
+    }
+    Ok(())
+}
+
+fn build_extended(
+    stmt_name: &str,
+    parse_sql: Option<&str>,
+    params: &[PgParam],
+    max_rows: u32,
+    pending_close: &[String],
+) -> Result<Vec<u8>, PgError> {
+    let n = i16::try_from(params.len()).map_err(|_| PgError::client("too many parameters"))?;
+    let mut out = Vec::new();
+    for name in pending_close {
+        let mut close = vec![b'S'];
+        cstr(&mut close, name)?;
+        frame(&mut out, Some(b'C'), &close)?;
+    }
+    if let Some(sql) = parse_sql {
+        let mut parse = Vec::new();
+        cstr(&mut parse, stmt_name)?;
+        cstr(&mut parse, sql)?;
+        parse.extend_from_slice(&n.to_be_bytes());
+        for p in params {
+            parse.extend_from_slice(&p.type_oid.to_be_bytes());
+        }
+        frame(&mut out, Some(b'P'), &parse)?;
+    }
+    let mut bind = vec![0]; // unnamed portal
+    cstr(&mut bind, stmt_name)?;
+    bind.extend_from_slice(&0i16.to_be_bytes()); // text param format codes
+    bind.extend_from_slice(&n.to_be_bytes());
+    for p in params {
+        match &p.value {
+            None => bind.extend_from_slice(&(-1i32).to_be_bytes()),
+            Some(v) => {
+                if v.contains('\0') {
+                    return Err(PgError::client("text holds a NUL byte"));
+                }
+                let len =
+                    i32::try_from(v.len()).map_err(|_| PgError::client("parameter too long"))?;
+                bind.extend_from_slice(&len.to_be_bytes());
+                bind.extend_from_slice(v.as_bytes());
+            }
+        }
+    }
+    bind.extend_from_slice(&[0, 0]); // text result format codes
+    frame(&mut out, Some(b'B'), &bind)?;
+    frame(&mut out, Some(b'D'), b"P\0")?;
+    let mut execute = vec![0];
+    execute.extend_from_slice(&max_rows.to_be_bytes());
+    frame(&mut out, Some(b'E'), &execute)?;
+    frame(&mut out, Some(b'S'), &[])?;
+    Ok(out)
 }
 
 fn savepoint_name(name: &str) -> Result<&str, PgError> {

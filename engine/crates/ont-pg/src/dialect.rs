@@ -165,6 +165,180 @@ fn denied(action: &'static str, name: &str) -> SelectRefusal {
         name: Some(name.to_string()),
     }
 }
+fn push_glob_class_char(out: &mut String, ch: char) {
+    match ch {
+        '\\' | ']' | '-' | '[' | '^' => {
+            out.push('\\');
+            out.push(ch);
+        }
+        _ => out.push(ch),
+    }
+}
+
+/// Rewrite a SQLite `GLOB` literal pattern into a PostgreSQL ARE regex (R19).
+/// SQLite `GLOB` is case-sensitive, matches the whole string (including
+/// newlines), treats `\` as a literal character, and parses `[...]` with
+/// `^` negation, literal initial `]`, non-chaining ranges (`[a-b-c]`), and
+/// empty reversed ranges (`[z-a]`).
+fn glob_to_pg_regex(pat: &str) -> Result<String, SelectRefusal> {
+    let mut out = String::from("(?s)^(?:");
+    let mut chars = pat.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '*' => out.push_str(".*"),
+            '?' => out.push('.'),
+            '[' => {
+                out.push('[');
+                if chars.peek() == Some(&'^') {
+                    chars.next();
+                    out.push('^');
+                }
+                let mut prior: Option<char> = None;
+                if chars.peek() == Some(&']') {
+                    chars.next();
+                    out.push_str("\\]");
+                }
+                let mut closed = false;
+                while let Some(ch) = chars.next() {
+                    if ch == ']' {
+                        out.push(']');
+                        closed = true;
+                        break;
+                    }
+                    if ch == '-'
+                        && let Some(start) = prior
+                        && let Some(&end) = chars.peek()
+                        && end != ']'
+                    {
+                        chars.next();
+                        prior = None;
+                        if start < end {
+                            out.push('-');
+                            push_glob_class_char(&mut out, end);
+                        }
+                        continue;
+                    }
+                    push_glob_class_char(&mut out, ch);
+                    prior = Some(ch);
+                }
+                if !closed {
+                    return Err(prepare("glob has an unterminated character class"));
+                }
+            }
+            '.' | '+' | '^' | '$' | '{' | '}' | '(' | ')' | '|' | '\\' | ']' => {
+                out.push('\\');
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    out.push_str(")$");
+    Ok(out)
+}
+
+/// Whether `after` ends a `GLOB` literal pattern without continuing it into a
+/// tighter or compound expression (such as `'a' || 'b'`).
+fn glob_pattern_end(t: &[Tok], after: Option<usize>) -> bool {
+    match after.and_then(|k| t.get(k)) {
+        None => true,
+        Some(Tok::Punct(p)) => matches!(p.as_str(), "," | ")" | ";"),
+        Some(Tok::Word(w)) => {
+            let lw = w.to_ascii_lowercase();
+            END_CONDITION.contains(&lw.as_str())
+                || matches!(
+                    lw.as_str(),
+                    "as" | "asc" | "desc" | "else" | "from" | "is" | "on" | "using" | "when"
+                )
+        }
+        _ => false,
+    }
+}
+
+fn rewrite_glob(
+    t: &[Tok],
+    pat_idx: Option<usize>,
+    negated: bool,
+) -> Result<(String, usize), SelectRefusal> {
+    let bad = || prepare("glob requires a literal pattern in PostgreSQL");
+    let idx = pat_idx.ok_or_else(bad)?;
+    let Some(Tok::Str(pat)) = t.get(idx) else {
+        return Err(bad());
+    };
+    if !glob_pattern_end(t, sig(t, idx + 1)) {
+        return Err(bad());
+    }
+    let op = if negated { "!~" } else { "~" };
+    Ok((
+        format!("{op} {}", literal(&glob_to_pg_regex(pat)?)),
+        idx + 1,
+    ))
+}
+
+/// If `t` is exactly `CAST(expr AS BLOB)`, return the token slice for `expr`.
+fn cast_blob_expr(t: &[Tok]) -> Option<&[Tok]> {
+    let first = sig(t, 0)?;
+    let last = prev_sig(t, t.len())?;
+    if word(t, Some(first)).as_deref() != Some("cast") {
+        return None;
+    }
+    let open = sig(t, first + 1)?;
+    if !is_punct(t, Some(open), "(") {
+        return None;
+    }
+    let end = close(t, open).ok()?;
+    if end != last {
+        return None;
+    }
+    let inner = &t[open + 1..end];
+    let mut depth = 0usize;
+    let mut as_at = None;
+    for (i, tok) in inner.iter().enumerate() {
+        match tok {
+            Tok::Punct(p) if p == "(" => depth += 1,
+            Tok::Punct(p) if p == ")" => depth = depth.saturating_sub(1),
+            Tok::Word(w) if depth == 0 && w.eq_ignore_ascii_case("as") => as_at = Some(i),
+            _ => {}
+        }
+    }
+    let at = as_at?;
+    let mut ty = inner[at + 1..].iter().filter(|x| **x != Tok::Space);
+    match (ty.next(), ty.next()) {
+        (Some(Tok::Word(w)), None) if w.eq_ignore_ascii_case("blob") => Some(&inner[..at]),
+        _ => None,
+    }
+}
+
+fn is_zero_int_literal(num: &str) -> bool {
+    let digits = num
+        .strip_prefix("0x")
+        .or_else(|| num.strip_prefix("0X"))
+        .unwrap_or(num);
+    !digits.is_empty() && digits.bytes().all(|b| b == b'0')
+}
+
+fn is_single_zero_num(t: &[Tok]) -> bool {
+    let mut s = t.iter().filter(|x| **x != Tok::Space);
+    matches!((s.next(), s.next()), (Some(Tok::Num(n)), None) if is_zero_int_literal(n))
+}
+
+/// Whether `t` is the single-argument call `char(0)` (optional spaces / hex zero).
+fn is_char_zero(t: &[Tok]) -> bool {
+    let mut s = t.iter().filter(|x| **x != Tok::Space);
+    matches!(
+        (s.next(), s.next(), s.next(), s.next(), s.next()),
+        (
+            Some(Tok::Word(name)),
+            Some(Tok::Punct(open)),
+            Some(Tok::Num(num)),
+            Some(Tok::Punct(close)),
+            None
+        ) if name.eq_ignore_ascii_case("char")
+            && open == "("
+            && close == ")"
+            && is_zero_int_literal(num)
+    )
+}
+
 fn literal(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
 }
@@ -697,6 +871,21 @@ impl Rewrite {
                             prev.clear();
                             continue;
                         }
+                        "not" if operand && word(t, next).as_deref() == Some("glob") => {
+                            let glob_idx = next.unwrap_or(i);
+                            let (rewritten, next_i) = rewrite_glob(t, sig(t, glob_idx + 1), true)?;
+                            out.push_str(&rewritten);
+                            (operand, i) = (true, next_i);
+                            prev.clear();
+                            continue;
+                        }
+                        "glob" if operand => {
+                            let (rewritten, next_i) = rewrite_glob(t, next, false)?;
+                            out.push_str(&rewritten);
+                            (operand, i) = (true, next_i);
+                            prev.clear();
+                            continue;
+                        }
                         "glob" | "regexp" | "match" => {
                             return Err(prepare(format!("{lw} has no PostgreSQL form")));
                         }
@@ -967,6 +1156,26 @@ impl Rewrite {
             return Err(denied("function", name));
         }
         let raw = split_args(inner);
+        if name == "instr"
+            && let [haystack, needle] = raw.as_slice()
+            && is_char_zero(needle)
+        {
+            // PostgreSQL text and jsonb cannot contain NUL bytes, so instr(x, char(0))
+            // is NULL when x is NULL and 0 for every other representable value.
+            let x = self.seq(haystack)?.trim().to_string();
+            return Ok(format!("CASE WHEN ({x}) IS NULL THEN NULL ELSE 0 END"));
+        }
+        if name == "length"
+            && let [arg] = raw.as_slice()
+            && let Some(expr) = cast_blob_expr(arg)
+        {
+            // SQLite length(CAST(x AS BLOB)) measures UTF-8 byte length; PG bytea::text
+            // emits hex escapes, so convert text to UTF-8 bytes with convert_to instead.
+            let x = self.seq(expr)?.trim().to_string();
+            return Ok(format!(
+                "octet_length(convert_to(CAST({x} AS text), 'UTF8'))"
+            ));
+        }
         if let ("sum" | "avg" | "total", [arg]) = (name, raw.as_slice())
             && let Some(x) = self.numeric(arg)?
         {
@@ -1002,6 +1211,9 @@ impl Rewrite {
             ("length", 1) => format!("length(CAST({} AS text))", a(0)),
             ("instr", 2) => format!("strpos(CAST({} AS text), CAST({} AS text))", a(0), a(1)),
             ("char", n) if n >= 1 => {
+                if raw.iter().any(|arg| is_single_zero_num(arg)) {
+                    return Err(prepare("char(0) has no PostgreSQL form"));
+                }
                 let chars: Vec<String> = args.iter().map(|x| format!("chr({x})")).collect();
                 format!("concat({})", chars.join(", "))
             }

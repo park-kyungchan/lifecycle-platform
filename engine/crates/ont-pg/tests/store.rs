@@ -14,7 +14,7 @@ use ont_sql::{
     SqlCell, StoreBackend,
 };
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -49,6 +49,8 @@ struct Seen {
     sql: String,
     params: Vec<Option<String>>,
     max_rows: i32,
+    parsed: bool,
+    closed: Vec<String>,
 }
 
 type Rule = Arc<dyn Fn(&str, &[Option<String>]) -> Reply + Send + Sync>;
@@ -194,6 +196,8 @@ fn serve(mut s: TcpStream, rule: &Rule, log: &Mutex<Vec<Seen>>) {
     send(&mut s, b'S', b"server_version\x0017.2\x00");
     send(&mut s, b'Z', b"I");
     let (mut sql, mut params, mut max_rows) = (String::new(), Vec::new(), 0);
+    let mut stmts: HashMap<String, String> = HashMap::new();
+    let (mut parsed, mut closed) = (false, Vec::new());
     while let Some((tag, body)) = read_msg(&mut s) {
         let mut at = 0;
         match tag {
@@ -203,17 +207,28 @@ fn serve(mut s: TcpStream, rule: &Rule, log: &Mutex<Vec<Seen>>) {
                     sql: text.clone(),
                     params: Vec::new(),
                     max_rows: 0,
+                    parsed: false,
+                    closed: Vec::new(),
                 });
                 answer(&mut s, &rule(&text, &[]), 0);
                 send(&mut s, b'Z', b"I");
             }
             b'P' => {
-                cstr(&body, &mut at);
+                let name = cstr(&body, &mut at);
                 sql = cstr(&body, &mut at);
+                if !name.is_empty() {
+                    stmts.insert(name, sql.clone());
+                }
+                parsed = true;
             }
             b'B' => {
                 cstr(&body, &mut at);
-                cstr(&body, &mut at);
+                let name = cstr(&body, &mut at);
+                if !name.is_empty()
+                    && let Some(cached) = stmts.get(&name)
+                {
+                    sql = cached.clone();
+                }
                 let formats = i16_at(&body, &mut at);
                 at += 2 * formats as usize;
                 let n = i16_at(&body, &mut at);
@@ -228,6 +243,16 @@ fn serve(mut s: TcpStream, rule: &Rule, log: &Mutex<Vec<Seen>>) {
                     })
                     .collect();
             }
+            b'C' => {
+                let kind = body[0];
+                at = 1;
+                let name = cstr(&body, &mut at);
+                if kind == b'S' {
+                    stmts.remove(&name);
+                    closed.push(name);
+                }
+                send(&mut s, b'3', &[]);
+            }
             b'E' => {
                 cstr(&body, &mut at);
                 max_rows = i32_at(&body, &mut at);
@@ -237,7 +262,10 @@ fn serve(mut s: TcpStream, rule: &Rule, log: &Mutex<Vec<Seen>>) {
                     sql: sql.clone(),
                     params: params.clone(),
                     max_rows,
+                    parsed,
+                    closed: std::mem::take(&mut closed),
                 });
+                parsed = false;
                 send(&mut s, b'1', &[]);
                 send(&mut s, b'2', &[]);
                 answer(&mut s, &rule(&sql, &params), max_rows);
@@ -954,7 +982,7 @@ fn reads_decode_the_rows_of_the_schema() {
     assert!(
         mock.find("SELECT o._key")
             .sql
-            .contains("FROM \"corpus\".\"object_publication\" o JOIN \"corpus\".heads hd")
+            .contains("FROM \"corpus\".\"object_publication\" o JOIN \"corpus\".\"heads_t_publication\" hd ON hd.key=o._key")
     );
     assert_eq!(
         snap.object_view_page("Bad name", None, 5).unwrap_err().code,
@@ -2337,4 +2365,65 @@ fn install_ddl_times_the_ddl_into_a_schema_that_does_not_exist() {
             assert_eq!(sqls.last().map(String::as_str), Some("ROLLBACK"));
         }
     }
+}
+
+// spec: specs/ont/store-pg.md#R4
+// spec: specs/ont/store-pg.md#R28
+#[test]
+fn hot_reads_reuse_prepared_statements_and_install_clears_cache() {
+    let mock = write_mock();
+    let mut store = PgStore::open(mock.config()).unwrap();
+    let schema = corpus();
+    let snap = store.snapshot(DOMAIN).unwrap();
+    mock.clear();
+    let _ = snap.head("publication", "k1").unwrap();
+    let _ = snap.head("publication", "k2").unwrap();
+    let _ = snap.object_view_page("publication", None, 5).unwrap();
+    let _ = snap.object_view_page("publication", None, 5).unwrap();
+    let seen = mock.seen();
+    let heads: Vec<&Seen> = seen
+        .iter()
+        .filter(|s| {
+            s.sql
+                .contains("FROM \"corpus\".heads WHERE type=$1 AND key=$2")
+        })
+        .collect();
+    assert_eq!(heads.len(), 2);
+    assert!(heads[0].parsed && !heads[1].parsed);
+    let pages: Vec<&Seen> = seen
+        .iter()
+        .filter(|s| {
+            s.sql
+                .contains("JOIN \"corpus\".\"heads_t_publication\" hd ON hd.key=o._key")
+        })
+        .collect();
+    assert_eq!(pages.len(), 2);
+    assert!(pages[0].parsed && !pages[1].parsed);
+    drop(snap);
+
+    // On the store's writer connection, a prepared statement is cached by
+    // write(), then cleared by install_schema(), so the next write closes
+    // and re-parses it.
+    let edit = publication(Change::Initial);
+    store.write(DOMAIN, |w| w.append(&edit)).unwrap();
+    mock.clear();
+    store
+        .install_schema(&corpus_bytes(), &Install::default())
+        .unwrap();
+    mock.clear();
+    store.write(DOMAIN, |w| w.append(&edit)).unwrap();
+    let after = mock.seen();
+    assert!(
+        after.iter().any(|s| !s.closed.is_empty()),
+        "install_schema must clear cached prepared statements: {after:#?}"
+    );
+    let dup_check = after
+        .iter()
+        .find(|s| {
+            s.sql
+                .contains("FROM \"corpus\".history WHERE type=$1 AND key=$2 AND revision=$3")
+        })
+        .unwrap();
+    assert!(dup_check.parsed);
+    let _ = schema;
 }

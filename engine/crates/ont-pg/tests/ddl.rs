@@ -97,19 +97,35 @@ fn creates_the_tables_and_the_time_functions() {
             &format!("CREATE TABLE IF NOT EXISTS \"ont_desk\".{table} ("),
         );
     }
-    let heads = find(&ddl, "CREATE TABLE IF NOT EXISTS \"ont_desk\".heads");
+    let heads = find(&ddl, "CREATE TABLE IF NOT EXISTS \"ont_desk\".heads (");
     for column in [
         "type TEXT COLLATE \"C\" NOT NULL",
         "key TEXT COLLATE \"C\" NOT NULL",
         "fields JSONB NOT NULL",
         "revision TEXT COLLATE \"C\" NOT NULL",
-        "sequence BIGINT NOT NULL UNIQUE",
+        "sequence BIGINT NOT NULL REFERENCES \"ont_desk\".history(sequence)",
         "scope TEXT NOT NULL",
         "retracted BOOLEAN NOT NULL",
         "PRIMARY KEY (type, key)",
+        "UNIQUE (type, sequence)",
+        ") PARTITION BY LIST (type)",
     ] {
         assert!(heads.contains(column), "{column}");
     }
+    let guard = find(&ddl, "DO $ont$ BEGIN");
+    assert!(guard.contains("c.relkind <> 'p'") && guard.contains("ERRCODE = '42809'"));
+    find(
+        &ddl,
+        "CREATE TABLE IF NOT EXISTS \"ont_desk\".heads_default PARTITION OF \"ont_desk\".heads DEFAULT",
+    );
+    find(
+        &ddl,
+        "CREATE TABLE IF NOT EXISTS \"ont_desk\".\"heads_t_desk_task\" PARTITION OF \"ont_desk\".heads FOR VALUES IN ('desk_task')",
+    );
+    find(
+        &ddl,
+        "CREATE TABLE IF NOT EXISTS \"ont_desk\".\"heads_t_desk_person\" PARTITION OF \"ont_desk\".heads FOR VALUES IN ('desk_person')",
+    );
     assert!(
         find(&ddl, "CREATE TABLE IF NOT EXISTS \"ont_desk\".history")
             .contains("fields JSONB NOT NULL")
@@ -138,15 +154,16 @@ fn creates_the_tables_and_the_time_functions() {
 #[test]
 fn indexes_and_statistics_per_type() {
     let ddl = install_ddl(&desk(), "ont_desk", Some("ont_reader")).unwrap();
-    assert!(ddl.contains(&"CREATE INDEX IF NOT EXISTS \"idx_ont_desk_task_status\" ON \"ont_desk\".heads ((((fields #>> '{status,value}') COLLATE \"C\"))) WHERE type = 'desk_task' AND NOT retracted".to_string()));
-    assert!(ddl.contains(&"CREATE INDEX IF NOT EXISTS \"idx_ont_desk_task_due\" ON \"ont_desk\".heads ((CAST((fields #>> '{due,value}') AS bigint))) WHERE type = 'desk_task' AND NOT retracted".to_string()));
-    assert!(
-        ddl.iter().any(|s| s.contains("\"idx_ont_desk_task_owner\"")
-            && s.contains("(fields #> '{owner,value}')"))
-    );
+    assert!(ddl.contains(&"CREATE INDEX IF NOT EXISTS \"idx_ont_desk_task_status\" ON \"ont_desk\".\"heads_t_desk_task\" ((((fields #>> '{status,value}') COLLATE \"C\"))) WHERE NOT retracted".to_string()));
+    assert!(ddl.contains(&"CREATE INDEX IF NOT EXISTS \"idx_ont_desk_task_due\" ON \"ont_desk\".\"heads_t_desk_task\" ((CAST((fields #>> '{due,value}') AS bigint))) WHERE NOT retracted".to_string()));
+    assert!(ddl.iter().any(|s| s.contains("\"idx_ont_desk_task_owner\"")
+        && s.contains("(fields #> '{owner,value}')")
+        && s.contains("ON \"ont_desk\".\"heads_t_desk_task\"")
+        && s.ends_with("WHERE NOT retracted")));
     assert!(
         ddl.iter()
-            .any(|s| s.contains("\"idx_ont_desk_task_urgent\""))
+            .any(|s| s.contains("\"idx_ont_desk_task_urgent\"")
+                && s.contains("ON \"ont_desk\".\"heads_t_desk_task\""))
     );
     for not_indexed in ["title", "minutes", "helpers"] {
         assert!(
@@ -154,12 +171,15 @@ fn indexes_and_statistics_per_type() {
                 .any(|s| s.contains(&format!("idx_ont_desk_task_{not_indexed}")))
         );
     }
-    assert!(ddl.contains(&"CREATE STATISTICS IF NOT EXISTS \"ont_desk\".\"stat_ont_desk_person\" (mcv) ON type, retracted FROM \"ont_desk\".heads".to_string()));
+    assert!(
+        !ddl.iter().any(|s| s.contains("\"stat_ont_desk_person\"")),
+        "zero-index type must not emit 1-column CREATE STATISTICS"
+    );
     let stat = find(
         &ddl,
-        "CREATE STATISTICS IF NOT EXISTS \"ont_desk\".\"stat_ont_desk_task\" (mcv) ON type, retracted, (CAST((fields #>> '{due,value}') AS bigint))",
+        "CREATE STATISTICS IF NOT EXISTS \"ont_desk\".\"stat_ont_desk_task\" (mcv) ON retracted, (CAST((fields #>> '{due,value}') AS bigint))",
     );
-    assert!(stat.ends_with("FROM \"ont_desk\".heads"));
+    assert!(stat.ends_with("FROM \"ont_desk\".\"heads_t_desk_task\""));
     let (indexes, stats) = derived_names(&desk()).unwrap();
     assert_eq!(
         indexes,
@@ -170,7 +190,7 @@ fn indexes_and_statistics_per_type() {
             "idx_ont_desk_task_urgent"
         ]
     );
-    assert_eq!(stats, ["stat_ont_desk_person", "stat_ont_desk_task"]);
+    assert_eq!(stats, ["stat_ont_desk_task"]);
     for name in indexes {
         assert!(
             ddl.iter()
@@ -193,19 +213,21 @@ fn owner_rights_views() {
         "CREATE VIEW \"ont_desk\".\"object_desk_task\" WITH (security_invoker = false) AS SELECT key AS _key, revision AS _revision, sequence AS _sequence, scope AS _scope, \
 CAST((fields #>> '{due,value}') AS bigint) AS \"due\", (fields #> '{helpers,value}') AS \"helpers\", CAST((fields #>> '{minutes,value}') AS bigint) AS \"minutes\", \
 (fields #> '{owner,value}') AS \"owner\", ((fields #>> '{status,value}') COLLATE \"C\") AS \"status\", ((fields #>> '{title,value}') COLLATE \"C\") AS \"title\", \
-CAST(CAST((fields #>> '{urgent,value}') AS boolean) AS integer) AS \"urgent\" FROM \"ont_desk\".heads WHERE type = 'desk_task' AND NOT retracted"
+CAST(CAST((fields #>> '{urgent,value}') AS boolean) AS integer) AS \"urgent\" FROM \"ont_desk\".\"heads_t_desk_task\" WHERE NOT retracted"
     );
     let one = find(&ddl, "CREATE VIEW \"ont_desk\".\"link_task_owner\"");
     assert!(
-        one.contains("fields #>> '{owner,value,object_type}' AS _to_type")
+        one.contains("FROM \"ont_desk\".\"heads_t_desk_task\" WHERE NOT retracted")
+            && one.contains("fields #>> '{owner,value,object_type}' AS _to_type")
             && one.contains("jsonb_typeof(fields #> '{owner,value}') = 'object'")
     );
     let many = find(&ddl, "CREATE VIEW \"ont_desk\".\"link_task_helpers\"");
     assert!(
-        many.contains("CROSS JOIN LATERAL jsonb_array_elements(")
-            && many.contains("j.value #>> '{native_key}' AS _to_key")
+        many.contains(
+            "FROM \"ont_desk\".\"heads_t_desk_task\" AS h CROSS JOIN LATERAL jsonb_array_elements("
+        ) && many.contains("j.value #>> '{native_key}' AS _to_key")
     );
-    assert!(many.contains("WHERE h.type = 'desk_task' AND NOT h.retracted"));
+    assert!(many.contains("WHERE NOT h.retracted"));
     for s in ddl.iter().filter(|s| s.starts_with("CREATE VIEW")) {
         assert!(s.contains("WITH (security_invoker = false)"));
     }
@@ -216,19 +238,19 @@ CAST(CAST((fields #>> '{urgent,value}') AS boolean) AS integer) AS \"urgent\" FR
 fn drops_stale_views_indexes_and_statistics_first() {
     let ddl = install_ddl(&desk(), "ont_desk", Some("ont_reader")).unwrap();
     let at = |p: &str| ddl.iter().position(|s| s.starts_with(p)).unwrap();
-    let block = &ddl[at("DO $ont$")];
-    assert!(at("DO $ont$") < at("CREATE INDEX IF NOT EXISTS \"idx_ont_"));
-    assert!(at("DO $ont$") < at("CREATE VIEW"));
+    let cleanup_at = at("DO $ont$ DECLARE");
+    let block = &ddl[cleanup_at];
+    assert!(at("DO $ont$ BEGIN") < at("CREATE TABLE IF NOT EXISTS \"ont_desk\".heads_default"));
+    assert!(at("CREATE TABLE IF NOT EXISTS \"ont_desk\".\"heads_t_desk_task\"") < cleanup_at);
+    assert!(cleanup_at < at("CREATE INDEX IF NOT EXISTS \"idx_ont_"));
+    assert!(cleanup_at < at("CREATE VIEW"));
     assert!(block.contains("c.relname LIKE 'object\\_%' OR c.relname LIKE 'link\\_%'"));
     assert!(block.contains("DROP VIEW %I.%I"));
-    assert!(block.contains(
-        "c.relname LIKE 'idx\\_ont\\_%' AND c.relname <> ALL (ARRAY['idx_ont_desk_task_due',"
-    ));
-    assert!(
-        block.contains(
-            "x.stxname <> ALL (ARRAY['stat_ont_desk_person','stat_ont_desk_task']::text[])"
-        )
-    );
+    assert!(block.contains("c.relkind IN ('i', 'I') AND c.relname LIKE 'idx\\_ont\\_%'"));
+    assert!(block.contains("c.relname <> ALL (ARRAY['idx_ont_desk_task_due',"));
+    assert!(block.contains("t.relname = 'heads'"));
+    assert!(block.contains("x.stxname <> ALL (ARRAY['stat_ont_desk_task']::text[])"));
+    assert!(!block.contains("DROP TABLE"));
     assert!(block.ends_with("END $ont$"));
     assert_eq!(block.matches('(').count(), block.matches(')').count());
 }
@@ -314,9 +336,9 @@ fn install_ddl_without_reader_grants_nothing() {
         );
         assert_eq!(none.last(), tail.last());
 
-        // With a reader the statements are the same ones as before a
-        // reader became optional: the three revokes also name the reader,
-        // then the usage, execute and view grants follow.
+        // With a reader the statements are the same ones as before, plus
+        // the three revokes also name the reader, the partition revoke DO
+        // block, then the usage, execute and view grants follow.
         let some = install_ddl(&schema, pg, Some("ont_reader")).unwrap();
         let reader = "\"ont_reader\"";
         let mut expected: Vec<String> = none
@@ -332,6 +354,13 @@ fn install_ddl_without_reader_grants_nothing() {
                 }
             })
             .collect();
+        let revoke_parts = some
+            .iter()
+            .find(|s| s.contains("REVOKE ALL ON TABLE %I.%I FROM %I"))
+            .unwrap();
+        assert!(revoke_parts.contains("c.relispartition"));
+        assert!(revoke_parts.contains("'ont_reader'"));
+        expected.push(revoke_parts.clone());
         expected.push(format!("GRANT USAGE ON SCHEMA {s} TO {reader}"));
         expected.push(format!("GRANT EXECUTE ON FUNCTION {functions} TO {reader}"));
         let grant = some.last().unwrap();
@@ -371,15 +400,15 @@ fn masked_sha256(schema: &Schema, pg: &str, reader: Option<&str>) -> String {
 // spec: specs/ont/store-pg.md#R11
 #[test]
 fn statements_other_than_statistics_and_cleanup_are_unchanged() {
-    // Pinned on the DDL before the statistics became mcv only: every
-    // statement but the statistics objects and the DO block is the same.
+    // Pinned on the C1 DDL (LIST-partitioned heads, per-partition indexes,
+    // Option B views over heads_t_<type>, and partition revoke DO block).
     let with_reader = masked_sha256(&desk(), "ont_desk", Some("ont_reader"));
     let without = masked_sha256(&desk(), "ont_desk", None);
     assert_eq!(
         (with_reader.as_str(), without.as_str()),
         (
-            "460a434bc0034eb8c48d1f876727558d783007b628a9ecfba1a8ccab3312bd87",
-            "4cb0f121151116b3eae17aaec8ad7e5e69f3fd092640dd363e7239d3c820b887"
+            "856ad1d390559dfbf217e5014c6d4d4aaff96cfb03a6b901605779c438a4c9ed",
+            "86182d40a6aed756a9ad394f71036d5dcd2e839e73eb5914572645f4ea95dc9f"
         )
     );
 }
@@ -401,15 +430,24 @@ fn statistics_objects_are_mcv_only() {
         assert_eq!(stats.len(), names.len());
         for (s, name) in stats.iter().zip(&names) {
             let head = format!(
-                "CREATE STATISTICS IF NOT EXISTS \"{pg}\".\"{name}\" (mcv) ON type, retracted"
+                "CREATE STATISTICS IF NOT EXISTS \"{pg}\".\"{name}\" (mcv) ON retracted, ("
             );
             assert!(s.starts_with(&head), "{s}");
-            assert!(s.ends_with(&format!(" FROM \"{pg}\".heads")), "{s}");
+            assert!(s.contains(&format!(" FROM \"{pg}\".\"heads_t_")), "{s}");
             for other in ["ndistinct", "dependencies"] {
                 assert!(!s.contains(other), "{s}");
             }
         }
     }
+    // work.schema.json has installed_artifact with 0 indexed properties.
+    let work_schema = repo_schema("work.schema.json");
+    let (_, work_stats) = derived_names(&work_schema).unwrap();
+    assert!(
+        !work_stats
+            .iter()
+            .any(|n| n == "stat_ont_installed_artifact"),
+        "zero-index type must not appear in derived_names"
+    );
 }
 
 // spec: specs/ont/store-pg.md#R13
@@ -417,14 +455,53 @@ fn statistics_objects_are_mcv_only() {
 fn cleanup_drops_statistics_of_other_kinds() {
     let ddl = install_ddl(&desk(), "ont_desk", Some("ont_reader")).unwrap();
     let at = |p: &str| ddl.iter().position(|s| s.starts_with(p)).unwrap();
-    let block = &ddl[at("DO $ont$")];
-    assert!(at("DO $ont$") < at("CREATE STATISTICS"));
+    let cleanup_at = at("DO $ont$ DECLARE");
+    let block = &ddl[cleanup_at];
+    assert!(cleanup_at < at("CREATE STATISTICS"));
     assert!(block.contains(
-        "AND (x.stxname <> ALL (ARRAY['stat_ont_desk_person','stat_ont_desk_task']::text[]) \
-OR 'd' = ANY (x.stxkind) OR 'f' = ANY (x.stxkind)) LOOP \
+        "AND (x.stxname <> ALL (ARRAY['stat_ont_desk_task']::text[]) \
+OR 'd' = ANY (x.stxkind) OR 'f' = ANY (x.stxkind) \
+OR EXISTS (SELECT 1 FROM pg_catalog.pg_class t WHERE t.oid = x.stxrelid AND t.relname = 'heads')) LOOP \
 EXECUTE format('DROP STATISTICS %I.%I', 'ont_desk', r.stxname)"
     ));
-    // The indexes are still dropped by name only.
     assert!(!block.contains("indkey") && block.matches("stxkind").count() == 2);
     assert_eq!(block.matches('(').count(), block.matches(')').count());
+}
+
+// spec: specs/ont/store-pg.md#R10
+// spec: specs/ont/store-pg.md#R13
+#[test]
+fn default_type_name_does_not_collide_with_default_partition() {
+    let v = json!({"format":"ontology-schema/v1","domain":"desk","version":1,
+        "namespace":{"instance":"test","account":"root"},
+        "object_types":{
+            "default":{"owner":"ontology","primary_key":{"from":"$action_id"},
+                "properties":{"name":{"type":"string","required":true}}}}});
+    let schema = Schema::parse(v.to_string().as_bytes()).unwrap();
+    let ddl = install_ddl(&schema, "ont_desk", None).unwrap();
+    find(
+        &ddl,
+        "CREATE TABLE IF NOT EXISTS \"ont_desk\".heads_default PARTITION OF \"ont_desk\".heads DEFAULT",
+    );
+    find(
+        &ddl,
+        "CREATE TABLE IF NOT EXISTS \"ont_desk\".\"heads_t_default\" PARTITION OF \"ont_desk\".heads FOR VALUES IN ('default')",
+    );
+    let view = find(&ddl, "CREATE VIEW \"ont_desk\".\"object_default\"");
+    assert!(view.contains("FROM \"ont_desk\".\"heads_t_default\" WHERE NOT retracted"));
+    // Removed types keep their partitions: cleanup never emits DROP TABLE.
+    let v2 = json!({"format":"ontology-schema/v1","domain":"desk","version":2,
+        "namespace":{"instance":"test","account":"root"},
+        "object_types":{
+            "other":{"owner":"ontology","primary_key":{"from":"$action_id"},
+                "properties":{"name":{"type":"string","required":true}}}}});
+    let ddl2 = install_ddl(
+        &Schema::parse(v2.to_string().as_bytes()).unwrap(),
+        "ont_desk",
+        None,
+    )
+    .unwrap();
+    let cleanup = find(&ddl2, "DO $ont$ DECLARE");
+    assert!(!cleanup.contains("DROP TABLE"));
+    assert!(!cleanup.contains("heads_t_default") && !cleanup.contains("heads_default"));
 }
