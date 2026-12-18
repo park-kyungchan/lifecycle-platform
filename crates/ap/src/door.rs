@@ -691,8 +691,222 @@ fn head_of(o: &serde_json::Map<String, Value>) -> Result<Option<String>, Refusal
         },
     }
 }
-/// A `check` request (R3): its form, then the stage's role, then the reason of a verifier's whole
-/// check, then its `dir`. Once the form is read it is kept in `form`.
+/// The words of a shell script, split at blanks outside quotes, with `&&`, `||`, `;`, `|`, `&` and
+/// line feeds as the ends of a command: one list of words per simple command (R15).
+fn script_commands(script: &str) -> Vec<Vec<String>> {
+    let (mut all, mut words, mut word) = (Vec::new(), Vec::<String>::new(), String::new());
+    let (mut quote, mut open) = (None::<char>, false);
+    let mut chars = script.chars().peekable();
+    let end_word = |words: &mut Vec<String>, word: &mut String, open: &mut bool| {
+        if *open || !word.is_empty() {
+            words.push(std::mem::take(word));
+        }
+        *open = false;
+    };
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some('"'), '\\') => {
+                if let Some(n) = chars.next() {
+                    word.push(n);
+                }
+            }
+            (Some(_), c) => word.push(c),
+            (None, '\'' | '"') => {
+                quote = Some(c);
+                open = true;
+            }
+            (None, '\\') => {
+                if let Some(n) = chars.next() {
+                    word.push(n);
+                }
+            }
+            (None, ' ' | '\t') => end_word(&mut words, &mut word, &mut open),
+            (None, '\n' | ';' | '&' | '|' | '(' | ')') => {
+                end_word(&mut words, &mut word, &mut open);
+                if !words.is_empty() {
+                    all.push(std::mem::take(&mut words));
+                }
+            }
+            (None, c) => word.push(c),
+        }
+    }
+    end_word(&mut words, &mut word, &mut open);
+    if !words.is_empty() {
+        all.push(words);
+    }
+    all
+}
+/// Whether `command` is a whole-suite command (`specs/ap/door.md` R15): `./check` with no second
+/// word, with `all`, or with `test` and no `--shard`; `cargo test` of the workspace or of a crate
+/// with no target and no test name; `ap check <dir>` with no command; or any of these as the
+/// script of `bash -c` or `sh -c`. The partial suites (`./check content`, `python`, `lint`,
+/// `engine`, `test --shard <name>`) are none. The one predicate of the door's `check` admission and
+/// of every other place that refuses a whole suite of a stage.
+pub(crate) fn whole_suite(command: &[String]) -> bool {
+    whole_suite_in(command, 0)
+}
+fn whole_suite_in(command: &[String], depth: u8) -> bool {
+    let mut words = command;
+    // `VAR=value` words before the program, as a shell script may have them.
+    while words
+        .first()
+        .is_some_and(|w| w.split_once('=').is_some_and(|(k, _)| env_name(k)))
+    {
+        words = &words[1..];
+    }
+    let Some(first) = words.first() else {
+        return false;
+    };
+    let program = first.rsplit('/').next().unwrap_or(first);
+    match program {
+        _ if first == "./check" => match words.get(1) {
+            None => true,
+            Some(w) if w == "all" => true,
+            Some(w) if w == "test" => !words[2..]
+                .iter()
+                .any(|a| a == "--shard" || a.starts_with("--shard=")),
+            _ => false,
+        },
+        "cargo" => cargo_test_whole(&words[1..]),
+        "ap" => ap_check_whole(&words[1..]),
+        "bash" | "sh" if depth < 4 => {
+            // `-c` alone or among the short flags (`-ec`, `-lc`), then the script.
+            let mut rest = &words[1..];
+            while let Some(f) = rest.first() {
+                let short = f.starts_with('-') && !f.starts_with("--") && f.len() > 1;
+                if !short && f != "-o" && f != "+o" {
+                    break;
+                }
+                let takes_name = f == "-o" || f == "+o";
+                let has_c = short && f[1..].contains('c');
+                rest = &rest[1..];
+                if takes_name {
+                    rest = rest.get(1..).unwrap_or(&[]);
+                }
+                if has_c {
+                    return rest.first().is_some_and(|script| {
+                        script_commands(script)
+                            .iter()
+                            .any(|c| whole_suite_in(c, depth + 1))
+                    });
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+fn env_name(k: &str) -> bool {
+    !k.is_empty()
+        && !k.starts_with(|c: char| c.is_ascii_digit())
+        && k.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+}
+/// `ap check <dir> [--timeout <n>] [--reason <text>]` with no `--` command.
+fn ap_check_whole(args: &[String]) -> bool {
+    let [verb, dir, rest @ ..] = args else {
+        return false;
+    };
+    if verb != "check" || dir.starts_with('-') {
+        return false;
+    }
+    let mut rest = rest;
+    while let [flag, _, more @ ..] = rest {
+        if flag != "--timeout" && flag != "--reason" {
+            break;
+        }
+        rest = more;
+    }
+    rest.is_empty()
+}
+/// `cargo [+toolchain] [global flags] test ...` that runs a whole workspace or crate (R15).
+fn cargo_test_whole(args: &[String]) -> bool {
+    let mut i = 0;
+    while let Some(w) = args.get(i) {
+        if w.starts_with('+')
+            || matches!(
+                w.as_str(),
+                "--locked" | "--offline" | "--frozen" | "-q" | "--quiet" | "-v" | "--verbose"
+            )
+        {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if !args.get(i).is_some_and(|w| w == "test" || w == "t") {
+        return false;
+    }
+    // Options of cargo that take a value as the next word.
+    const VALUE: &[&str] = &[
+        "--features",
+        "-F",
+        "--jobs",
+        "-j",
+        "--profile",
+        "--target",
+        "--manifest-path",
+        "--target-dir",
+        "--exclude",
+        "--color",
+        "--message-format",
+        "--config",
+        "-Z",
+        "--lockfile-path",
+        "--artifact-dir",
+        "--build-dir",
+    ];
+    // Options of the test harness, after `--`, that take a value.
+    const HARNESS: &[&str] = &[
+        "--test-threads",
+        "--skip",
+        "--format",
+        "--color",
+        "--logfile",
+        "--report-time",
+        "--shuffle-seed",
+    ];
+    let (mut workspace, mut target, mut name) = (false, false, false);
+    let mut harness = false;
+    let mut it = args[i + 1..].iter();
+    while let Some(w) = it.next() {
+        if harness {
+            if HARNESS.contains(&w.as_str()) {
+                it.next();
+            } else if !w.starts_with('-') {
+                name = true;
+            }
+            continue;
+        }
+        let bare = w.split_once('=').map_or(w.as_str(), |(k, _)| k);
+        match bare {
+            "--" => harness = true,
+            "--workspace" | "--all" => workspace = true,
+            "-p" | "--package" => {
+                if !w.contains('=') {
+                    it.next();
+                }
+            }
+            "--test" | "--bin" | "--example" | "--bench" => {
+                target = true;
+                if !w.contains('=') {
+                    it.next();
+                }
+            }
+            "--lib" | "--bins" | "--doc" | "--tests" => target = true,
+            b if VALUE.contains(&b) => {
+                if !w.contains('=') {
+                    it.next();
+                }
+            }
+            b if b.starts_with('-') => {}
+            _ => name = true,
+        }
+    }
+    workspace || !(target || name)
+}
+/// A `check` request (R3): its form, then the stage's role, then a whole-suite command (R17), then
+/// its `dir`. Once the form is read it is kept in `form`.
 fn check_of(
     shared: &Shared,
     o: &serde_json::Map<String, Value>,
@@ -732,9 +946,10 @@ fn check_of(
     if !CHECKERS.contains(&shared.stage.role.as_str()) {
         return not_admitted("role");
     }
-    // A verifier's whole check names its doubt (R3), whatever its `dir`.
-    if shared.stage.role == "verifier" && check::whole(&command) && reason.is_none() {
-        return Err(("reason_required", "reason"));
+    // A whole-suite command of a stage is refused, with or without a reason (R17), whatever its
+    // `dir`: no call, nothing runs and no row is written.
+    if whole_suite(&command) {
+        return Err(("whole_suite_refused", "command"));
     }
     // The worktree is the door's own resolved `cwd`: no path of a request is opened.
     let Some(cwd) = shared.cwd.as_ref().filter(|c| c.as_str() == dir) else {

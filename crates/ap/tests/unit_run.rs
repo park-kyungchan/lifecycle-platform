@@ -2529,8 +2529,9 @@ fn r19_a_verifier_runs_the_whole_check_only_for_a_doubt_of_the_gate() {
         "a command without a shell",
         "in the foreground",
         "Never call the build tool directly",
-        "Run the whole `ap check <worktree>` only when you have a reason to doubt that check's result on this head, and name that reason in the report.",
-        "A whole check passes that doubt as `--reason <text>` (`ap check <worktree> --reason '<the doubt>'`), without which the stage's door refuses it.",
+        "Check your own questions with the scoped call `ap check <worktree> -- python3 -I -B crates/ap/src/check/scoped.py` or a partial mode",
+        "CI and the driver run the whole suite, not you",
+        "as `whole_suite_refused`, with or without a reason, so name a doubt of the gate's result in the report instead.",
     ] {
         assert!(item.contains(words), "{words}: {item}");
     }
@@ -2548,13 +2549,16 @@ fn r19_a_verifier_runs_the_whole_check_only_for_a_doubt_of_the_gate() {
             && second.contains(SECOND_LOOK),
         "{second}"
     );
-    // An author still runs the whole check.
+    // An author runs the scoped call, never the whole suite.
+    let implementer = include_str!("../src/unit/frames/implementer.md");
     assert!(
-        include_str!("../src/unit/frames/implementer.md")
-            .contains("`ap check <worktree>` runs `./check`")
+        implementer.contains(
+            "check your own change with the scoped call `ap check <worktree> -- python3 -I -B crates/ap/src/check/scoped.py`, once a head"
+        ) && implementer.contains("CI and the driver run the whole suite, not you")
     );
+    assert!(!implementer.contains("`ap check <worktree>` runs `./check`"));
     assert!(FIXER.contains(
-        "the whole `ap check <worktree>`, once a head; run it again only after a commit that changed the head, until it passes"
+        "the scoped call `ap check <worktree> -- python3 -I -B crates/ap/src/check/scoped.py`, once a head"
     ));
 }
 
@@ -2568,10 +2572,10 @@ fn r24_an_author_runs_one_full_check_a_head_and_after_a_clean_merge_the_shared_f
     // In this order: the whole check once a head, the merge, the shared files' tests after a clean
     // merge or the whole check after a conflict, then the acceptance checks.
     let order = [
-        "On your committed head with a clean worktree: the whole `ap check <worktree>`, once a head; run it again only after a commit that changed the head, until it passes.",
+        "On your committed head with a clean worktree, check your own change with the scoped call `ap check <worktree> -- python3 -I -B crates/ap/src/check/scoped.py`, once a head; run it again only after a commit that changed the head, until it passes.",
         "`git fetch origin`; when `origin/main` is not an ancestor of your head, `git merge origin/main` (no rebase).",
         "After a merge without a conflict, not the whole check (the gate's CI checks the merged head) but `ap check <worktree> -- cargo test --locked <the tests of the files changed on both sides>`",
-        "After a merge with a conflict, the whole `ap check <worktree>` again on the committed merge.",
+        "After a merge with a conflict, the scoped call `ap check <worktree> -- python3 -I -B crates/ap/src/check/scoped.py` again on the committed merge.",
         "- Then each acceptance check of the page, run in the worktree as `AP_BASE=$(git merge-base origin/main HEAD) AP_HEAD=$(git rev-parse HEAD) bash -c '<the check>'`, ends as the page says.",
     ];
     let at: Vec<usize> = order
@@ -2602,10 +2606,11 @@ fn r24_an_author_runs_one_full_check_a_head_and_after_a_clean_merge_the_shared_f
         .find(|l| l.starts_with("- Then, in this order: "))
         .unwrap();
     let order = [
-        "on your committed head with a clean worktree, the whole `ap check <worktree>`, once a head; run it again only after a commit that changed the head, until it passes;",
+        "on your committed head with a clean worktree, the scoped call `ap check <worktree> -- python3 -I -B crates/ap/src/check/scoped.py`, once a head",
+        "run it again only after a commit that changed the head, until it passes;",
         "`git fetch origin`, and when `origin/main` is not an ancestor of your head, `git merge origin/main`;",
         "after a merge without a conflict, not the whole check (the gate's CI checks the merged head) but `ap check <worktree> -- cargo test --locked <the tests of the files changed on both sides>`",
-        "after a merge with a conflict, the whole `ap check <worktree>` again on the committed merge;",
+        "after a merge with a conflict, the scoped call `ap check <worktree> -- python3 -I -B crates/ap/src/check/scoped.py` again on the committed merge;",
         "each acceptance check of the page as before;",
         "`git push origin HEAD` as one command of its own;",
     ];
