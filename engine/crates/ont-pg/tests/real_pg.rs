@@ -660,3 +660,22 @@ fn zero_indexed_property_type_installs_without_stat_error() {
         .unwrap();
     assert!(stats.rows.is_empty());
 }
+
+// spec: specs/ont/store-pg.md#R19
+#[test]
+fn glob_regex_matches_identically_including_newlines() {
+    let Some(db) = database() else { return };
+    let mut conn = db.conn();
+    let rows = conn
+        .query(
+            "SELECT \
+               ('abc-1.2_x:y' !~ '(?s)^(?:.*[^A-Za-z0-9._:-].*)$')::text, \
+               ('abc\ndef' ~ '(?s)^(?:.*[^A-Za-z0-9._:-].*)$')::text, \
+               ('a\nb' ~ '(?s)^(?:a.b)$')::text",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(rows.rows[0].get(0), Some("t"));
+    assert_eq!(rows.rows[0].get(1), Some("t"));
+    assert_eq!(rows.rows[0].get(2), Some("t"));
+}

@@ -85,7 +85,28 @@ fn refuses_what_is_not_one_select_over_views() {
     assert!(prepare_err("SELECT $a").contains("not supported"));
     assert!(prepare_err("SELECT 1::text").contains("not supported"));
     assert!(prepare_err("SELECT title->>'$.a' FROM object_desk_task").contains("->"));
-    assert!(prepare_err("SELECT title GLOB 'a*' FROM object_desk_task").contains("glob"));
+    assert!(prepare_err("SELECT title GLOB title FROM object_desk_task").contains("glob"));
+    assert!(matches!(
+        tr("SELECT title GLOB :p FROM object_desk_task", &["p"]),
+        Err(SelectRefusal::Prepare(ref m)) if m.contains("glob")
+    ));
+    assert!(matches!(
+        tr("SELECT title NOT GLOB :p FROM object_desk_task", &["p"]),
+        Err(SelectRefusal::Prepare(ref m)) if m.contains("glob")
+    ));
+    assert!(prepare_err("SELECT title GLOB '[abc' FROM object_desk_task").contains("glob"));
+    assert_eq!(
+        ok("SELECT title GLOB 'a*' FROM object_desk_task"),
+        "SELECT title ~ '(?s)^(?:a.*)$' FROM \"ont_desk\".\"object_desk_task\""
+    );
+    assert_eq!(
+        ok("SELECT title NOT GLOB '*[^A-Za-z0-9._:-]*' FROM object_desk_task"),
+        "SELECT title !~ '(?s)^(?:.*[^A-Za-z0-9._:-].*)$' FROM \"ont_desk\".\"object_desk_task\""
+    );
+    assert_eq!(
+        ok("SELECT title GLOB 'a.b+c?()|\\\\d' FROM object_desk_task"),
+        "SELECT title ~ '(?s)^(?:a\\.b\\+c.\\(\\)\\|\\\\\\\\d)$' FROM \"ont_desk\".\"object_desk_task\""
+    );
     assert!(prepare_err("SELECT typeof(title) FROM object_desk_task").contains("typeof"));
     assert!(prepare_err("SELECT X'00'").contains("prefix"));
     assert!(prepare_err("SELECT 'a").contains("unterminated"));
@@ -980,7 +1001,7 @@ fn the_three_rules_fire_on_their_functions_only() {
             t != kept,
         ];
         let want = [
-            name == "sql_next_units",
+            matches!(name.as_str(), "sql_next_units" | "sql_design_forest"),
             name == "sql_cost_by_role",
             name == "sql_merge_flow",
         ];

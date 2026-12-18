@@ -165,6 +165,54 @@ fn denied(action: &'static str, name: &str) -> SelectRefusal {
         name: Some(name.to_string()),
     }
 }
+/// Rewrite a SQLite `GLOB` literal pattern into a PostgreSQL ARE regex (R19).
+/// SQLite `GLOB` is case-sensitive, matches the whole string (including
+/// newlines), and treats `\` as a literal character.
+fn glob_to_pg_regex(pat: &str) -> Result<String, SelectRefusal> {
+    let mut out = String::from("(?s)^(?:");
+    let mut chars = pat.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '*' => out.push_str(".*"),
+            '?' => out.push('.'),
+            '[' => {
+                out.push('[');
+                if chars.peek() == Some(&'^') {
+                    chars.next();
+                    out.push('^');
+                }
+                if chars.peek() == Some(&']') {
+                    chars.next();
+                    out.push_str("\\]");
+                }
+                let mut closed = false;
+                for ch in chars.by_ref() {
+                    if ch == ']' {
+                        out.push(']');
+                        closed = true;
+                        break;
+                    }
+                    if ch == '\\' {
+                        out.push_str("\\\\");
+                    } else {
+                        out.push(ch);
+                    }
+                }
+                if !closed {
+                    return Err(prepare("glob has an unterminated character class"));
+                }
+            }
+            '.' | '+' | '^' | '$' | '{' | '}' | '(' | ')' | '|' | '\\' | ']' => {
+                out.push('\\');
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    out.push_str(")$");
+    Ok(out)
+}
+
 fn literal(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
 }
@@ -694,6 +742,32 @@ impl Rewrite {
                         "like" => {
                             out.push_str("ILIKE");
                             (operand, i) = (false, i + 1);
+                            prev.clear();
+                            continue;
+                        }
+                        "not" if operand && word(t, next).as_deref() == Some("glob") => {
+                            let glob_idx = next.unwrap_or(i);
+                            let pat_idx = sig(t, glob_idx + 1);
+                            let Some(Tok::Str(pat)) = pat_idx.and_then(|k| t.get(k)) else {
+                                return Err(prepare(
+                                    "glob requires a literal pattern in PostgreSQL",
+                                ));
+                            };
+                            let regex = glob_to_pg_regex(pat)?;
+                            out.push_str(&format!("!~ {}", literal(&regex)));
+                            (operand, i) = (true, pat_idx.unwrap_or(glob_idx) + 1);
+                            prev.clear();
+                            continue;
+                        }
+                        "glob" if operand => {
+                            let Some(Tok::Str(pat)) = next.and_then(|k| t.get(k)) else {
+                                return Err(prepare(
+                                    "glob requires a literal pattern in PostgreSQL",
+                                ));
+                            };
+                            let regex = glob_to_pg_regex(pat)?;
+                            out.push_str(&format!("~ {}", literal(&regex)));
+                            (operand, i) = (true, next.unwrap_or(i) + 1);
                             prev.clear();
                             continue;
                         }
