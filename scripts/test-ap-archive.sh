@@ -121,12 +121,26 @@ def answer(result):
 def refused(code, **kw):
     print(json.dumps(dict(status="refused", code=code, hint="h", **kw))); sys.exit(2)
 if args == ["search"]:
+    ot = body.get("object_type")
+    if ot in ("intent", "hold"):
+        sp = os.path.join(d, "store.json")
+        store = json.load(open(sp)) if os.path.exists(sp) else {}
+        rows = store.get(ot, [])
+        qual = env("FAKE_UNQUALIFIED") != "1"
+        answer({"objects": rows, "basis": {"qualified": qual}, "continuation": None})
     rows = words + [w for w in words if w["key"] == env("FAKE_DUP_KEY")]
     page, start = int(env("FAKE_PAGE", "2")), int(body.get("continuation", "c1:0").split(":")[1])
     cont = f"c1:{start + page}" if start + page < len(rows) else None
     answer({"objects": [{"id": ident(w["key"]), "title": w["act_class"], "head": {"revision": "r1", "fields": fields(w)}}
                         for w in rows[start:start + page]], "basis": {"qualified": True}, "continuation": cont})
 if args == ["get"]:
+    if body.get("id", {}).get("object_type") == "unit":
+        sp = os.path.join(d, "store.json")
+        store = json.load(open(sp)) if os.path.exists(sp) else {}
+        found = [u for u in store.get("unit", []) if u.get("id") == body["id"]]
+        if not found:
+            refused("unavailable")
+        answer({"objects": found})
     found = [w for w in words if body["id"] == ident(w["key"])]
     if not found:
         refused("unavailable")
@@ -254,7 +268,7 @@ run check-restore x --key-file "$key"; [ "$rc" -eq 2 ] && err_is unknown_record 
 run check-restore --key-file "$key" x; [ "$rc" -eq 2 ] && err_is unknown_record && ok "the options of a verb come in any order (check-restore --key-file <path> <id>)" || bad "order2 rc=$rc"
 
 # spec: specs/ap/archive.md#R5
-run plan task-dirs; p1=$rc; e1=$(cat "$t/err"); run upload task-dirs
+run plan no-such-class; p1=$rc; e1=$(cat "$t/err"); run upload no-such-class
 { [ "$p1" -eq 2 ] && [ "$e1" = '{"error":{"code":"unknown_class"}}' ] && [ "$rc" -eq 2 ] && err_is unknown_class && [ ! -s "$t/out" ]; } \
   && ok "a class that is not a row of the table: unknown_class (exit 2), by plan as by upload" || bad "unknown_class $p1 $rc"
 
@@ -732,6 +746,188 @@ test_no_gpg_agent_outlives_the_verb() {
     && ok "upload, check-restore and restore: gpgconf --homedir <home> --kill all before each GnuPG home of the run is removed; no home left" || bad "gpg agent $u$c$r $(grep gpgconf-call "$FAKE_LOG")"
 }
 
+# spec: specs/ap/archive.md#R40
+test_task_dirs_plan_upload_verify_and_prune() {
+  local work=$t/work td_remote=$t/remote/r/vps-task-dirs-enc td_state=$t/state-td
+  local old8=$(( $(ep 2026-12-11T14:00:00Z) - 8 * 86400 ))
+  local new2=$(( $(ep 2026-12-11T14:00:00Z) - 2 * 86400 ))
+  mkdir -p "$work" "$t/proc-td" "$t/git-remotes"
+  # 1. Eligible old dir (with a skipped symlink inside)
+  mk "$work/eligible-old/notes.txt" 'eligible content' "$old8"
+  ln -s /etc/hostname "$work/eligible-old/ext-link"
+  # 2. Eligible old dir with a clean pushed git repo
+  mkdir -p "$work/eligible-git/wt"
+  git init -q --bare "$t/git-remotes/clean.git"
+  git init -q -b main "$work/eligible-git/wt"
+  git -C "$work/eligible-git/wt" config user.email t@example.com
+  git -C "$work/eligible-git/wt" config user.name t
+  git -C "$work/eligible-git/wt" remote add origin "$t/git-remotes/clean.git"
+  mk "$work/eligible-git/wt/a.txt" 'clean git file' "$old8"
+  git -C "$work/eligible-git/wt" add a.txt
+  git -C "$work/eligible-git/wt" commit -q -m init
+  git -C "$work/eligible-git/wt" push -q -u origin main
+  find "$work/eligible-git" -exec touch -h -d "@$old8" {} +
+  # 3. Protected edu-lessons
+  mk "$work/edu-lessons/keep.txt" 'lesson' "$old8"
+  # 4. Recent dir (< 7 days)
+  mk "$work/recent-dir/now.txt" 'fresh' "$new2"
+  # 5. Open intent dir
+  mk "$work/open-intent-dir/a.txt" 'open' "$old8"
+  # 6. Held by unit->intent active hold
+  mk "$work/held-unit-dir/a.txt" 'held' "$old8"
+  # 7. Protected by hold effect text
+  mk "$work/effect-protected/a.txt" 'protected' "$old8"
+  # 8. Symlink task dir escaping root
+  mk "$t/escape-target/x.txt" 'escape' "$old8"
+  ln -s "$t/escape-target" "$work/symlink-dir"
+  # 9. Running process cwd
+  mk "$work/cwd-busy/a.txt" 'busy' "$old8"
+  mkdir -p "$t/proc-td/555"
+  ln -s "$work/cwd-busy" "$t/proc-td/555/cwd"
+  # 10. Dirty git worktree
+  mkdir -p "$work/dirty-git/wt"
+  git init -q --bare "$t/git-remotes/dirty.git"
+  git init -q -b main "$work/dirty-git/wt"
+  git -C "$work/dirty-git/wt" config user.email t@example.com
+  git -C "$work/dirty-git/wt" config user.name t
+  git -C "$work/dirty-git/wt" remote add origin "$t/git-remotes/dirty.git"
+  mk "$work/dirty-git/wt/a.txt" 'init' "$old8"
+  git -C "$work/dirty-git/wt" add a.txt
+  git -C "$work/dirty-git/wt" commit -q -m init
+  git -C "$work/dirty-git/wt" push -q -u origin main
+  printf 'dirty\n' >> "$work/dirty-git/wt/a.txt"
+  find "$work/dirty-git" -exec touch -h -d "@$old8" {} +
+  # 11. Untracked non-ignored file in git worktree
+  mkdir -p "$work/untracked-git/wt"
+  git init -q --bare "$t/git-remotes/untracked.git"
+  git init -q -b main "$work/untracked-git/wt"
+  git -C "$work/untracked-git/wt" config user.email t@example.com
+  git -C "$work/untracked-git/wt" config user.name t
+  git -C "$work/untracked-git/wt" remote add origin "$t/git-remotes/untracked.git"
+  mk "$work/untracked-git/wt/a.txt" 'init' "$old8"
+  git -C "$work/untracked-git/wt" add a.txt
+  git -C "$work/untracked-git/wt" commit -q -m init
+  git -C "$work/untracked-git/wt" push -q -u origin main
+  mk "$work/untracked-git/wt/untracked.txt" 'untracked' "$old8"
+  find "$work/untracked-git" -exec touch -h -d "@$old8" {} +
+  # 12. Detached HEAD git worktree
+  mkdir -p "$work/detached-git/wt"
+  git init -q --bare "$t/git-remotes/detached.git"
+  git init -q -b main "$work/detached-git/wt"
+  git -C "$work/detached-git/wt" config user.email t@example.com
+  git -C "$work/detached-git/wt" config user.name t
+  git -C "$work/detached-git/wt" remote add origin "$t/git-remotes/detached.git"
+  mk "$work/detached-git/wt/a.txt" 'init' "$old8"
+  git -C "$work/detached-git/wt" add a.txt
+  git -C "$work/detached-git/wt" commit -q -m init
+  git -C "$work/detached-git/wt" push -q -u origin main
+  git -C "$work/detached-git/wt" checkout -q --detach HEAD
+  find "$work/detached-git" -exec touch -h -d "@$old8" {} +
+  # 13. Unpushed commit git worktree
+  mkdir -p "$work/unpushed-git/wt"
+  git init -q --bare "$t/git-remotes/unpushed.git"
+  git init -q -b main "$work/unpushed-git/wt"
+  git -C "$work/unpushed-git/wt" config user.email t@example.com
+  git -C "$work/unpushed-git/wt" config user.name t
+  git -C "$work/unpushed-git/wt" remote add origin "$t/git-remotes/unpushed.git"
+  mk "$work/unpushed-git/wt/a.txt" 'init' "$old8"
+  git -C "$work/unpushed-git/wt" add a.txt
+  git -C "$work/unpushed-git/wt" commit -q -m init
+  git -C "$work/unpushed-git/wt" push -q -u origin main
+  mk "$work/unpushed-git/wt/b.txt" 'unpushed' "$old8"
+  git -C "$work/unpushed-git/wt" add b.txt
+  git -C "$work/unpushed-git/wt" commit -q -m local
+  find "$work/unpushed-git" -exec touch -h -d "@$old8" {} +
+
+  # Write fake store.json with open intent, closed intent (held by unit), and effect hold
+  python3 -I -c '
+import json, sys
+work, out = sys.argv[1], sys.argv[2]
+NS = {"instance": "vps://palantirkc", "account": "root"}
+v = lambda x: {"kind": "value", "value": x}
+def obj(ot, k, fields):
+    return {"id": {"object_type": ot, "namespace": NS, "native_key": k}, "head": {"revision": "r1", "fields": fields}}
+store = {
+  "intent": [
+    obj("intent", "i-open", {"status": v("confirmed"), "directory": v(work + "/open-intent-dir")}),
+    obj("intent", "i-closed-held", {"status": v("met"), "directory": v(work + "/held-unit-dir")}),
+    obj("intent", "i-closed-ok", {"status": v("retired"), "directory": v(work + "/eligible-old")}),
+  ],
+  "unit": [
+    {"id": {"object_type": "unit", "namespace": NS, "native_key": "u-held"},
+     "head": "r1", "observations": [{"revision": "r1", "fields": {"intent": v({"object_type": "intent", "namespace": NS, "native_key": "i-closed-held"})}}]},
+  ],
+  "hold": [
+    obj("hold", "h-unit", {"status": v("active"), "subject": v({"object_type": "unit", "namespace": NS, "native_key": "u-held"}), "effect": v("freeze unit")}),
+    obj("hold", "h-effect", {"status": v("active"), "effect": v("protected edits in effect-protected")}),
+  ],
+}
+json.dump(store, open(out, "w"))' "$work" "$t/store.json"
+
+  # Unqualified store answer refuses with store_unqualified (exit 2)
+  reset
+  AP_ARCHIVE_WORK=$work AP_ARCHIVE_PROC=$t/proc-td AP_ARCHIVE_STATE=$td_state FAKE_UNQUALIFIED=1 run plan task-dirs
+  { [ "$rc" -eq 2 ] && err_is store_unqualified && [ ! -s "$t/out" ]; } \
+    && ok "task-dirs: unqualified store answer refuses store_unqualified (exit 2)" || bad "task-dirs unqualified rc=$rc $(cat "$t/err")"
+
+  # plan lists unresolved hold h-effect and selects ONLY eligible-old and eligible-git
+  reset
+  AP_ARCHIVE_WORK=$work AP_ARCHIVE_PROC=$t/proc-td AP_ARCHIVE_STATE=$td_state run plan task-dirs
+  local td_plan; td_plan=$(out)
+  { [ "$rc" -eq 0 ] && [ "$(js "$td_plan" 'r["class"]')" = task-dirs ] && [ "$(js "$td_plan" 'r["sessions"]')" = 2 ] \
+    && [ "$(js "$td_plan" 'r["links_skipped"]')" = 1 ] && [ "$(js "$td_plan" 'r["unresolved_holds"]')" = "['h-effect']" ] \
+    && [ ! -e "$td_state" ]; } \
+    && ok "task-dirs plan: selects only eligible-old and eligible-git (2 dirs, 1 link skipped), lists unresolved hold, read-only" || bad "task-dirs plan rc=$rc $td_plan $(cat "$t/err")"
+
+  # upload refuses holds_unresolved (exit 2) while h-effect is unresolved
+  reset
+  AP_ARCHIVE_WORK=$work AP_ARCHIVE_PROC=$t/proc-td AP_ARCHIVE_STATE=$td_state run upload task-dirs
+  { [ "$rc" -eq 2 ] && err_is holds_unresolved && [ ! -s "$t/out" ] && [ ! -e "$td_state/log.jsonl" ]; } \
+    && ok "task-dirs upload: refuses holds_unresolved (exit 2) before any write" || bad "task-dirs holds_unresolved rc=$rc $(cat "$t/err")"
+
+  # Resolve h-effect to an intent subject so upload can proceed while still protecting effect-protected
+  python3 -I -c '
+import json, sys
+p = sys.argv[1]; s = json.load(open(p)); NS = {"instance": "vps://palantirkc", "account": "root"}
+v = lambda x: {"kind": "value", "value": x}
+s["intent"].append({"id": {"object_type": "intent", "namespace": NS, "native_key": "i-eff"}, "head": {"revision": "r1", "fields": {"status": v("met"), "directory": v(sys.argv[2] + "/effect-protected")}}})
+s["hold"][1]["head"]["fields"]["subject"] = v({"object_type": "intent", "namespace": NS, "native_key": "i-eff"})
+json.dump(s, open(p, "w"))' "$t/store.json" "$work"
+
+  reset
+  AP_ARCHIVE_WORK=$work AP_ARCHIVE_PROC=$t/proc-td AP_ARCHIVE_STATE=$td_state run upload task-dirs
+  local td_rec td_id
+  td_rec=$(out); td_id=$(js "$td_rec" 'r["id"]')
+  { [ "$rc" -eq 0 ] && [ "$(js "$td_rec" 'r["state"]')" = verified ] && [ "$(js "$td_rec" 'r["sessions"]')" = 2 ] \
+    && [ "$(js "$td_rec" 'r["remote"]')" = "r:vps-task-dirs-enc/$td_id.tar.zst.gpg" ] \
+    && [ "$(head -c 1 "$td_remote/$td_id.tar.zst.gpg" | od -An -tx1 | tr -d ' ')" = 85 ]; } \
+    && ok "task-dirs upload: encrypted archive verified on vps-task-dirs-enc (ciphertext 0x85)" || bad "task-dirs upload rc=$rc $td_rec $(cat "$t/err")"
+
+  # Manifest contains ONLY eligible-old and eligible-git
+  local td_paths
+  td_paths=$(python3 -I -c 'import gzip, json, sys; print("\n".join(json.loads(l)["path"] for l in gzip.decompress(open(sys.argv[1], "rb").read()).splitlines()))' "$td_state/$td_id.manifest.gz")
+  { echo "$td_paths" | grep -q 'eligible-old/notes.txt' && echo "$td_paths" | grep -q 'eligible-git/wt/a.txt' \
+    && ! echo "$td_paths" | grep -qE 'edu-lessons|recent-dir|open-intent-dir|held-unit-dir|effect-protected|symlink-dir|escape-target|cwd-busy|dirty-git|untracked-git|detached-git|unpushed-git'; } \
+    && ok "task-dirs manifest: excludes edu-lessons, recent, open-intent, held-unit, effect, symlink, cwd-busy, dirty/untracked/detached/unpushed git" || bad "task-dirs manifest paths: $td_paths"
+
+  # check-restore -> restorable, then prune under owner word -> closed
+  reset
+  AP_ARCHIVE_WORK=$work AP_ARCHIVE_PROC=$t/proc-td AP_ARCHIVE_STATE=$td_state run check-restore "$td_id" --key-file "$key"
+  [ "$rc" -eq 0 ] && [ "$(js "$(out)" 'r["state"]')" = restorable ] || bad "task-dirs check-restore rc=$rc $(cat "$t/err")"
+  word w-td granted deletion "ap-archive:task-dirs:$td_id"
+  reset
+  AP_ARCHIVE_WORK=$work AP_ARCHIVE_PROC=$t/proc-td AP_ARCHIVE_STATE=$td_state run prune "$td_id" --owner-word w-td --client lead-cli --agent lead-agent --session sess-td
+  { [ "$rc" -eq 0 ] && [ "$(js "$(out)" 'r["state"]')" = closed ] \
+    && [ "$(js "$(out)" 'r["deleted"]')" = 30 ] \
+    && [ ! -e "$work/eligible-git/wt/a.txt" ] && [ ! -e "$work/eligible-old/notes.txt" ] \
+    && [ -z "$(find "$work/eligible-git" "$work/eligible-old" -type f)" ] \
+    && [ -d "$work/edu-lessons" ] && [ -d "$work/recent-dir" ] && [ -d "$work/open-intent-dir" ] \
+    && [ -d "$work/held-unit-dir" ] && [ -d "$work/effect-protected" ] && [ -L "$work/symlink-dir" ] \
+    && [ -d "$work/cwd-busy" ] && [ -d "$work/dirty-git" ] && [ -d "$work/untracked-git" ] \
+    && [ -d "$work/detached-git" ] && [ -d "$work/unpushed-git" ] && [ -L "$work/eligible-old/ext-link" ]; } \
+    && ok "task-dirs prune: all 30 manifest files removed, eligible-old symlink kept, all excluded dirs untouched; closed" || bad "task-dirs prune rc=$rc $(out) $(cat "$t/err")"
+}
+
 test_prune_refuses_a_record_that_is_not_restorable
 test_prune_refuses_a_word_of_another_target
 test_prune_refuses_a_word_the_store_would_refuse
@@ -741,6 +937,7 @@ test_a_session_changed_during_its_deletes_stops_and_counts
 test_close_applies_the_use_once_after_a_cut_prune
 test_restore_refuses_an_unsafe_member_and_compares_sha256
 test_no_gpg_agent_outlives_the_verb
+test_task_dirs_plan_upload_verify_and_prune
 state=$t/state; export AP_ARCHIVE_STATE=$state; unset ONT_ROLE ONT_AGENT AP_ARCHIVE_PROC
 
 # The invariants across every run.
