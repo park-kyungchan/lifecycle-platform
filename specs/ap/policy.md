@@ -61,7 +61,7 @@ The member `merge` (optional; holds optional `check_minutes`, integer 1 to 1440,
 
 The members `roles` (the context window, compaction point, denied tools, limits, effort and qualified models of each lead role), `ontology` (`qualified`, the `[cli, model]` pairs qualified for a schema decision) and `scheduling` (`lead_preference`, the `[cli, model]` pairs a Lead starts on, never `codex`) are validated by the readers of the same names of `ap policy check` (R25); no verb reads them yet. A file without them is read by every verb as before.
 
-`ap policy guard` (R26) holds a change of a model list to an owner request, and of a qualification list also to an eval run: `./check` (R27), the installer (R28) and `ap unit approve` (`specs/ap/unit-run.md` R60) each run that rule.
+`ap policy guard` (R26) holds a change of a model list to an owner request, and of a qualification list also to an eval run: `./check` (R27), the installer (R28) and `ap unit approve` (`specs/ap/unit-run.md` R60) each run that rule. Record: PR #813 (`21c9cc0b`, Sonnet to `gemini-helium-{low,medium,high}` and multi-pool routing, `*-xhigh` kept forbidden) was authorized by `act-rq-646de324aafcded39719143ced9fd1a5` and `act-rq-2f9c33f2633cb157bd79a5ed3702fa97`.
 
 Refusals, all exit 2 before any effect, `{"error":{"code","field","detail"}}` on stderr:
 
