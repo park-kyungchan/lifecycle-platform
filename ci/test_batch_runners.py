@@ -710,9 +710,8 @@ class TestVertexBatchRunner(unittest.TestCase):
                     "models": models
                     if models is not None
                     else [
-                        "gemini-3-flash-preview",
+                        "gemini-helium",
                         "gemini-4-neon",
-                        "gemini-4-carbon",
                         "gemini-embedding-001",
                     ],
                     "day_cap_usd": day_cap_usd,
@@ -731,6 +730,9 @@ class TestVertexBatchRunner(unittest.TestCase):
             "gemini-4-neon@global\tinput\t3",
             "gemini-4-neon@global\toutput\t15",
             "gemini-4-neon@global\tcache_read\t0.15",
+            "gemini-helium@global\tinput\t1.5",
+            "gemini-helium@global\toutput\t7.5",
+            "gemini-helium@global\tcache_read\t0.15",
             "gemini-4-neon@europe-west4\tinput\t3",
             "gemini-4-neon@europe-west4\toutput\t15",
             "gemini-4-neon@us-east5\tinput\t3",
@@ -838,9 +840,9 @@ class TestVertexBatchRunner(unittest.TestCase):
     def dry_run(self, *args: str, env: dict[str, str] | None = None) -> tuple[int, dict]:
         return run_cmd([str(VERTEX_BIN), *args], env=self.vertex_env(env))
 
-    def test_vertex_dry_run_flash_and_embedding(self) -> None:
+    def test_vertex_dry_run_helium_and_embedding(self) -> None:
         req = self.request_file()
-        for model in ("gemini-3-flash-preview", "gemini-embedding-001"):
+        for model in ("gemini-helium", "gemini-embedding-001"):
             rc, out = self.dry_run("submit", "--model", model, "--requests", str(req), "--dry-run")
             self.assertEqual(rc, 0, out)
             self.assertTrue(out["dry_run"])
@@ -851,13 +853,17 @@ class TestVertexBatchRunner(unittest.TestCase):
     # spec: specs/ap/batch-runners.md#R1
     def test_vertex_generative_models_default_to_global(self) -> None:
         req = self.request_file()
-        for model in ("gemini-4-neon", "gemini-3-flash-preview"):
+        for model in ("gemini-4-neon", "gemini-helium"):
             rc, out = self.dry_run("submit", "--model", model, "--requests", str(req), "--dry-run")
             self.assertEqual(rc, 0, out)
             self.assertEqual(out["location"], "global")
             self.assertEqual(out["payload"]["model"], f"publishers/google/models/{model}")
         rc, out = self.dry_run(
             "submit", "--model", "publishers/google/models/gemini-4-neon", "--requests", str(req), "--dry-run"
+        )
+        self.assertEqual((rc, out["location"]), (0, "global"))
+        rc, out = self.dry_run(
+            "submit", "--model", "publishers/google/models/gemini-helium", "--requests", str(req), "--dry-run"
         )
         self.assertEqual((rc, out["location"]), (0, "global"))
 
@@ -930,7 +936,7 @@ class TestVertexBatchRunner(unittest.TestCase):
     # spec: specs/ap/batch-runners.md#R3
     def test_vertex_short_names_and_help(self) -> None:
         req = self.request_file()
-        for model in ("gemini-4-neon", "gemini-4-carbon", "gemini-3-flash-preview", "gemini-embedding-001"):
+        for model in ("gemini-4-neon", "gemini-helium", "gemini-embedding-001"):
             rc, out = self.dry_run("submit", "--model", model, "--requests", str(req), "--dry-run")
             self.assertEqual(rc, 0, out)
             self.assertEqual(out["payload"]["model"], f"publishers/google/models/{model}")
@@ -941,8 +947,10 @@ class TestVertexBatchRunner(unittest.TestCase):
             check=False,
         )
         flat = " ".join(proc.stdout.split())
-        for model in ("gemini-3-flash-preview", "gemini-embedding-001", "gemini-4-neon", "gemini-4-carbon"):
+        for model in ("gemini-helium", "gemini-4-neon", "gemini-embedding-001"):
             self.assertIn(model, flat)
+        for retired in ("gemini-3-flash-preview", "gemini-4-carbon"):
+            self.assertNotIn(retired, flat)
 
     # spec: specs/ap/batch-runners.md#R3
     # spec: specs/ap/batch-runners.md#R8
@@ -952,9 +960,31 @@ class TestVertexBatchRunner(unittest.TestCase):
             rc, out = self.dry_run("submit", "--model", bad, "--requests", str(req), "--dry-run")
             self.assertEqual((rc, out["code"]), (2, "unsupported_model"), bad)
 
+        # Retired generative models are refused on new submit even if still present in policy.
+        self.write_policy(
+            models=[
+                "gemini-3-flash-preview",
+                "gemini-4-carbon",
+                "gemini-4-neon",
+                "gemini-helium",
+                "gemini-embedding-001",
+            ]
+        )
+        for retired in (
+            "gemini-3-flash-preview",
+            "publishers/google/models/gemini-3-flash-preview",
+            "gemini-4-carbon",
+            "publishers/google/models/gemini-4-carbon",
+        ):
+            rc, out = self.dry_run("submit", "--model", retired, "--requests", str(req), "--dry-run")
+            self.assertEqual((rc, out["code"]), (2, "unsupported_model"), retired)
+
         # Narrowing batch.vertex.models refuses models removed from it.
-        self.write_policy(models=["gemini-3-flash-preview"])
+        self.write_policy(models=["gemini-helium"])
         rc, out = self.dry_run("submit", "--model", "gemini-4-neon", "--requests", str(req), "--dry-run")
+        self.assertEqual((rc, out["code"]), (2, "unsupported_model"))
+        self.write_policy(models=["gemini-4-neon"])
+        rc, out = self.dry_run("submit", "--model", "gemini-helium", "--requests", str(req), "--dry-run")
         self.assertEqual((rc, out["code"]), (2, "unsupported_model"))
 
     # spec: specs/ap/batch-runners.md#R4
@@ -1037,10 +1067,9 @@ class TestVertexBatchRunner(unittest.TestCase):
         self.assertEqual(
             {m["name"]: (m["resource"], m["default_location"]) for m in out["models"]},
             {
-                "gemini-3-flash-preview": ("publishers/google/models/gemini-3-flash-preview", "global"),
+                "gemini-helium": ("publishers/google/models/gemini-helium", "global"),
                 "gemini-embedding-001": ("publishers/google/models/gemini-embedding-001", "us-central1"),
                 "gemini-4-neon": ("publishers/google/models/gemini-4-neon", "global"),
-                "gemini-4-carbon": ("publishers/google/models/gemini-4-carbon", "global"),
             },
         )
         for private in (
@@ -1202,7 +1231,7 @@ class TestVertexBatchRunner(unittest.TestCase):
         def run_live() -> tuple[int, dict]:
             buf = io.StringIO()
             args = vx.build_parser().parse_args(
-                ["submit", "--model", "gemini-3-flash-preview", "--requests", str(req)]
+                ["submit", "--model", "gemini-helium", "--requests", str(req)]
             )
             with contextlib.redirect_stdout(buf), self.assertRaises(SystemExit) as ctx:
                 args.func(args)
@@ -1620,7 +1649,7 @@ class TestVertexBatchRunner(unittest.TestCase):
         rc, out = self.dry_run(
             "submit",
             "--model",
-            "gemini-3-flash-preview",
+            "gemini-helium",
             "--requests",
             str(req),
             "--dry-run",
@@ -1633,45 +1662,45 @@ class TestVertexBatchRunner(unittest.TestCase):
 
         # 1) Stale updated_at (> 24h old).
         self.write_fake_ont(self.default_pools(updated_at="2026-12-12T11:59:59Z"))
-        rc, out = self.dry_run("submit", "--model", "gemini-3-flash-preview", "--requests", str(req), "--dry-run")
+        rc, out = self.dry_run("submit", "--model", "gemini-helium", "--requests", str(req), "--dry-run")
         self.assertEqual((rc, out["code"]), (2, "balance_unknown"))
 
         # 2) Absent pool row.
         pools = self.default_pools()
         pools["gcp-free-trial"] = None
         self.write_fake_ont(pools)
-        rc, out = self.dry_run("submit", "--model", "gemini-3-flash-preview", "--requests", str(req), "--dry-run")
+        rc, out = self.dry_run("submit", "--model", "gemini-helium", "--requests", str(req), "--dry-run")
         self.assertEqual((rc, out["code"]), (2, "balance_unknown"))
 
         # 3) Negative remaining_pct.
         pools = self.default_pools()
         pools["gcp-gdp-monthly"]["remaining_pct"] = -1
         self.write_fake_ont(pools)
-        rc, out = self.dry_run("submit", "--model", "gemini-3-flash-preview", "--requests", str(req), "--dry-run")
+        rc, out = self.dry_run("submit", "--model", "gemini-helium", "--requests", str(req), "--dry-run")
         self.assertEqual((rc, out["code"]), (2, "balance_unknown"))
 
         # 4) Notes not from billing_export.
         pools = self.default_pools()
         pools["gcp-gdp-monthly"]["notes"] = "source: declared manually"
         self.write_fake_ont(pools)
-        rc, out = self.dry_run("submit", "--model", "gemini-3-flash-preview", "--requests", str(req), "--dry-run")
+        rc, out = self.dry_run("submit", "--model", "gemini-helium", "--requests", str(req), "--dry-run")
         self.assertEqual((rc, out["code"]), (2, "balance_unknown"))
 
         # 5) Non-KRW remaining_units.
         pools = self.default_pools()
         pools["gcp-gdp-monthly"]["remaining_units"] = "USD-100 of 100"
         self.write_fake_ont(pools)
-        rc, out = self.dry_run("submit", "--model", "gemini-3-flash-preview", "--requests", str(req), "--dry-run")
+        rc, out = self.dry_run("submit", "--model", "gemini-helium", "--requests", str(req), "--dry-run")
         self.assertEqual((rc, out["code"]), (2, "balance_unknown"))
 
     # spec: specs/ap/batch-runners.md#R7
     def test_vertex_refuses_project_bucket_override_and_unsupported_input(self) -> None:
         req = self.request_file()
         for argv, extra_env in (
-            (["--project", "other-proj", "submit", "--model", "gemini-3-flash-preview", "--requests", str(req), "--dry-run"], {}),
-            (["--bucket", "other-bkt", "submit", "--model", "gemini-3-flash-preview", "--requests", str(req), "--dry-run"], {}),
-            (["submit", "--model", "gemini-3-flash-preview", "--requests", str(req), "--dry-run"], {"VERTEX_PROJECT": "other-proj"}),
-            (["submit", "--model", "gemini-3-flash-preview", "--requests", str(req), "--dry-run"], {"VERTEX_BATCH_BUCKET": "other-bkt"}),
+            (["--project", "other-proj", "submit", "--model", "gemini-helium", "--requests", str(req), "--dry-run"], {}),
+            (["--bucket", "other-bkt", "submit", "--model", "gemini-helium", "--requests", str(req), "--dry-run"], {}),
+            (["submit", "--model", "gemini-helium", "--requests", str(req), "--dry-run"], {"VERTEX_PROJECT": "other-proj"}),
+            (["submit", "--model", "gemini-helium", "--requests", str(req), "--dry-run"], {"VERTEX_BATCH_BUCKET": "other-bkt"}),
             (["--project", "other-proj", "status", "--job", "projects/p/locations/global/batchPredictionJobs/1"], {}),
             (["--bucket", "other-bkt", "collect", "--job", "projects/p/locations/global/batchPredictionJobs/1", "--out", str(self.base / "o.jsonl")], {}),
             (["init-bucket"], {"VERTEX_PROJECT": "other-proj"}),
@@ -1691,7 +1720,7 @@ class TestVertexBatchRunner(unittest.TestCase):
             rc, out = self.dry_run(
                 "submit",
                 "--model",
-                "gemini-3-flash-preview",
+                "gemini-helium",
                 "--requests",
                 str(bad_req),
                 "--dry-run",
@@ -1745,11 +1774,11 @@ class TestVertexBatchRunner(unittest.TestCase):
         )
         self.assertEqual((rc, out["code"]), (2, "unpriced_model"))
 
-        # Priced model at global succeeds against real evals/prices.tsv.
+        # Priced model (gemini-helium@global) succeeds against real evals/prices.tsv.
         rc, out = self.dry_run(
             "submit",
             "--model",
-            "gemini-4-carbon",
+            "gemini-helium",
             "--requests",
             str(req),
             "--dry-run",
@@ -1758,11 +1787,25 @@ class TestVertexBatchRunner(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertGreater(out["estimate_usd_micros"], 0)
 
+        # Unpriced location for gemini-helium -> unpriced_model.
+        rc, out = self.dry_run(
+            "--location",
+            "us-central1",
+            "submit",
+            "--model",
+            "gemini-helium",
+            "--requests",
+            str(req),
+            "--dry-run",
+            env={"AP_VERTEX_PRICES": str(real_prices)},
+        )
+        self.assertEqual((rc, out["code"]), (2, "unpriced_model"))
+
         # Missing explicit AP_VERTEX_PRICES -> prices_not_found.
         rc, out = self.dry_run(
             "submit",
             "--model",
-            "gemini-3-flash-preview",
+            "gemini-helium",
             "--requests",
             str(req),
             "--dry-run",
@@ -1781,7 +1824,7 @@ class TestVertexBatchRunner(unittest.TestCase):
         installed_bin.chmod(0o755)
         self.write_policy(repositories={"park-kyungchan/lifecycle-platform": {"clone": str(clone_dir)}})
         rc, out = run_cmd(
-            [str(installed_bin), "submit", "--model", "gemini-3-flash-preview", "--requests", str(req), "--dry-run"],
+            [str(installed_bin), "submit", "--model", "gemini-helium", "--requests", str(req), "--dry-run"],
             env=self.vertex_env({"AP_VERTEX_PRICES": ""}),
         )
         self.assertEqual(rc, 0, out)
@@ -1789,7 +1832,7 @@ class TestVertexBatchRunner(unittest.TestCase):
         # Without clone prices either, installed script refuses prices_not_found.
         clone_prices.unlink()
         rc, out = run_cmd(
-            [str(installed_bin), "submit", "--model", "gemini-3-flash-preview", "--requests", str(req), "--dry-run"],
+            [str(installed_bin), "submit", "--model", "gemini-helium", "--requests", str(req), "--dry-run"],
             env=self.vertex_env({"AP_VERTEX_PRICES": ""}),
         )
         self.assertEqual((rc, out["code"]), (2, "prices_not_found"))
@@ -1804,7 +1847,7 @@ class TestVertexBatchRunner(unittest.TestCase):
         gcloud.chmod(0o755)
 
         def submit(*extra: str) -> tuple[int, dict]:
-            return self.dry_run("submit", "--model", "gemini-3-flash-preview", "--requests", str(req), *extra)
+            return self.dry_run("submit", "--model", "gemini-helium", "--requests", str(req), *extra)
 
         def pools(gdp: object = None, trial: object = None, **kw: object) -> dict:
             out = self.default_pools(**kw)
@@ -1896,7 +1939,7 @@ class TestVertexBatchRunner(unittest.TestCase):
             "ap-batch-gemini-4-neon",
         )
 
-        # Build a 4-request file for gemini-3-flash-preview@global (in=0.5, out=3, default maxOutputTokens=8192).
+        # Build a 4-request file for gemini-helium@global (in=1.5, out=7.5, default maxOutputTokens=8192).
         req = self.request_file(
             name="ctx.jsonl",
             lines=[{"request": {"contents": [{"role": "user", "parts": [{"text": f"doc {i}"}]}]}} for i in range(4)],
@@ -1906,7 +1949,7 @@ class TestVertexBatchRunner(unittest.TestCase):
         rc, base_out = self.dry_run(
             "submit",
             "--model",
-            "gemini-3-flash-preview",
+            "gemini-helium",
             "--requests",
             str(req),
             "--display-name",
@@ -1928,7 +1971,7 @@ class TestVertexBatchRunner(unittest.TestCase):
             rid: str,
             *,
             display_name: str | None = "corpus-context-part-001",
-            model: str = "gemini-3-flash-preview",
+            model: str = "gemini-helium",
             requests: int = 10,
             settled_micros: int = 10_000,
             settled_at: str = "2026-12-12T12:00:00Z",
@@ -1977,7 +2020,7 @@ class TestVertexBatchRunner(unittest.TestCase):
                     "at": "2026-12-12T10:00:00Z",
                     "rid": "r-open-only",
                     "display_name": "corpus-context-part-7",
-                    "model": "gemini-3-flash-preview",
+                    "model": "gemini-helium",
                     "location": "global",
                     "requests": 10,
                     "usd_micros": 5_000,
@@ -1989,7 +2032,7 @@ class TestVertexBatchRunner(unittest.TestCase):
         rc, out2 = self.dry_run(
             "submit",
             "--model",
-            "gemini-3-flash-preview",
+            "gemini-helium",
             "--requests",
             str(req),
             "--display-name",
@@ -2016,7 +2059,7 @@ class TestVertexBatchRunner(unittest.TestCase):
         rc, out3 = self.dry_run(
             "submit",
             "--model",
-            "gemini-3-flash-preview",
+            "gemini-helium",
             "--requests",
             str(req),
             "--display-name",
@@ -2051,7 +2094,7 @@ class TestVertexBatchRunner(unittest.TestCase):
         rc, out20 = self.dry_run(
             "submit",
             "--model",
-            "gemini-3-flash-preview",
+            "gemini-helium",
             "--requests",
             str(req),
             "--display-name",
@@ -2070,19 +2113,19 @@ class TestVertexBatchRunner(unittest.TestCase):
             rid = f"20261212T10000{i}Z-abcdef01234{i}"
             default_rows += settled_pair(
                 rid,
-                display_name=f"ap-batch-gemini-3-flash-preview-{rid}",
+                display_name=f"ap-batch-gemini-helium-{rid}",
                 requests=2,
                 settled_micros=micros,
             )
         write_ledger(default_rows)
-        rc, out_def = self.dry_run("submit", "--model", "gemini-3-flash-preview", "--requests", str(req), "--dry-run")
+        rc, out_def = self.dry_run("submit", "--model", "gemini-helium", "--requests", str(req), "--dry-run")
         self.assertEqual(rc, 0, out_def)
         # per-req costs: 1000, 1250, 1500 -> p95 = 1500 -> ceil(1500 * 4 * 1.2) = 7200.
         self.assertEqual(out_def["basis"], "observed")
         self.assertEqual(out_def["samples"], 3)
         self.assertEqual(out_def["estimate_usd_micros"], 7_200)
 
-        # Live submit under a tight day cap where worst_case (~49,170 micros) exceeds day_cap ($0.02 = 20,000 micros),
+        # Live submit under a tight day cap where worst_case (~122,925 micros) exceeds day_cap ($0.02 = 20,000 micros),
         # but observed reservation (6,000 micros) admits multiple submits and writes display_name/basis/samples/worst_case_usd_micros.
         self.write_policy(day_cap_usd=0.02)
         write_ledger(
@@ -2122,7 +2165,7 @@ class TestVertexBatchRunner(unittest.TestCase):
                 [
                     "submit",
                     "--model",
-                    "gemini-3-flash-preview",
+                    "gemini-helium",
                     "--requests",
                     str(req),
                     "--display-name",
@@ -2151,7 +2194,7 @@ class TestVertexBatchRunner(unittest.TestCase):
         rc, out_ref = self.dry_run(
             "submit",
             "--model",
-            "gemini-3-flash-preview",
+            "gemini-helium",
             "--requests",
             str(req),
             "--display-name",
@@ -2392,7 +2435,7 @@ class TestBatchInputScan(unittest.TestCase):
                     },
                     "batch": {
                         "vertex": {
-                            "models": ["gemini-3-flash-preview", "gemini-4-neon"],
+                            "models": ["gemini-helium", "gemini-4-neon"],
                             "day_cap_usd": 10,
                         }
                     },
@@ -2401,9 +2444,9 @@ class TestBatchInputScan(unittest.TestCase):
             encoding="utf-8",
         )
         self.prices.write_text(
-            "gemini-3-flash-preview@global\tinput\t0.5\n"
-            "gemini-3-flash-preview@global\toutput\t3\n"
-            "gemini-3-flash-preview@global\tcache_read\t0.05\n",
+            "gemini-helium@global\tinput\t1.5\n"
+            "gemini-helium@global\toutput\t7.5\n"
+            "gemini-helium@global\tcache_read\t0.15\n",
             encoding="utf-8",
         )
         self._write_fake_ont()
@@ -2538,7 +2581,7 @@ class TestBatchInputScan(unittest.TestCase):
             for extra in (["--dry-run"], []):
                 for runner_cmd, env in (
                     (
-                        [str(VERTEX_BIN), "submit", "--model", "gemini-3-flash-preview", "--requests", str(vreq), *extra],
+                        [str(VERTEX_BIN), "submit", "--model", "gemini-helium", "--requests", str(vreq), *extra],
                         self._vertex_env(offline=True),
                     ),
                     (
@@ -2580,7 +2623,7 @@ class TestBatchInputScan(unittest.TestCase):
         cclean.write_text(json.dumps(self._claude_line("clean-1", admitted_text)) + "\n", encoding="utf-8")
 
         rc, out = run_cmd(
-            [str(VERTEX_BIN), "submit", "--model", "gemini-3-flash-preview", "--requests", str(vclean), "--dry-run"],
+            [str(VERTEX_BIN), "submit", "--model", "gemini-helium", "--requests", str(vclean), "--dry-run"],
             env=self._vertex_env(offline=False),
         )
         self.assertEqual(rc, 0, out)
@@ -2693,7 +2736,7 @@ class TestBatchInputScan(unittest.TestCase):
         )
         self.assertEqual((rc, out["code"]), (2, "requests_invalid_json"))
         rc, out = run_cmd(
-            [str(VERTEX_BIN), "submit", "--model", "gemini-3-flash-preview", "--requests", str(bad_json), "--dry-run"],
+            [str(VERTEX_BIN), "submit", "--model", "gemini-helium", "--requests", str(bad_json), "--dry-run"],
             env=self._vertex_env(offline=True),
         )
         self.assertEqual((rc, out["code"]), (2, "requests_invalid_json"))
@@ -2753,7 +2796,7 @@ class TestBatchInputScan(unittest.TestCase):
             p = self.base / f"v-order-{idx}.jsonl"
             p.write_text(raw_line + "\n", encoding="utf-8")
             rc, out = run_cmd(
-                [str(VERTEX_BIN), "submit", "--model", "gemini-3-flash-preview", "--requests", str(p), "--dry-run"],
+                [str(VERTEX_BIN), "submit", "--model", "gemini-helium", "--requests", str(p), "--dry-run"],
                 env=self._vertex_env(offline=True),
             )
             self.assertEqual((rc, out["code"], out["detail"]), (2, exp_code, {"line": 1, "form": exp_form}))
