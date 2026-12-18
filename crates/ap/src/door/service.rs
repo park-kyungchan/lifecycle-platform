@@ -54,6 +54,10 @@ const CAPS_FILE: &str = "capabilities.json";
 const SERVICE_AT_ONCE: usize = 8;
 /// Maximum wall time for one served request (630 seconds).
 const SERVICE_BOUND: Duration = Duration::from_secs(630);
+/// Maximum stall duration allowed for a single socket write before ending the request `bound`.
+const WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(5);
+/// Short write timeout used when returning `busy` or closing an already-ended connection.
+const CLOSING_SHORT_TIMEOUT: Duration = Duration::from_millis(500);
 /// Maximum bytes forwarded per stream (`stdout` and `stderr` independently: 2 MiB).
 const SERVICE_STREAM_MAX: usize = 2 * 1024 * 1024;
 /// Maximum bytes read from `roles.json` (engine `specs/ont/action.md` R113).
@@ -297,6 +301,21 @@ fn run_service(cfg: ServiceConfig) -> std::io::Result<()> {
     res
 }
 
+fn is_transient_accept_error(e: &std::io::Error) -> bool {
+    if e.kind() == ErrorKind::Interrupted || e.kind() == ErrorKind::ConnectionAborted {
+        return true;
+    }
+    matches!(
+        rustix::io::Errno::from_io_error(e),
+        Some(
+            rustix::io::Errno::MFILE
+                | rustix::io::Errno::NFILE
+                | rustix::io::Errno::CONNABORTED
+                | rustix::io::Errno::NOBUFS
+        )
+    )
+}
+
 fn accept_loop(listener: &UnixListener, shared: &Arc<ServiceShared>) -> std::io::Result<()> {
     for incoming in listener.incoming() {
         if shared.stop.load(Ordering::SeqCst) {
@@ -304,7 +323,10 @@ fn accept_loop(listener: &UnixListener, shared: &Arc<ServiceShared>) -> std::io:
         }
         let stream = match incoming {
             Ok(s) => s,
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if is_transient_accept_error(&e) => {
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            }
             Err(e) => return Err(e),
         };
         reap_finished(&shared.handlers);
@@ -323,7 +345,7 @@ fn accept_loop(listener: &UnixListener, shared: &Arc<ServiceShared>) -> std::io:
             };
             let closing = Closing::Refused("busy".to_owned(), "door".to_owned());
             write_audit(shared, &entry, &closing);
-            send_closing(&stream, &closing);
+            send_closing(&stream, &closing, CLOSING_SHORT_TIMEOUT);
             continue;
         }
         let conn_shared = Arc::clone(shared);
@@ -370,20 +392,29 @@ fn send_frame(stream: &mut UnixStream, tag: u8, bytes: &[u8]) -> std::io::Result
     stream.write_all(&bytes[..len as usize])
 }
 
-fn send_closing(stream: &UnixStream, closing: &Closing) {
+fn send_closing(stream: &UnixStream, closing: &Closing, write_timeout: Duration) {
     if let Ok(mut s) = stream.try_clone() {
+        let _ = s.set_write_timeout(Some(write_timeout.max(Duration::from_millis(1))));
         let body = closing.to_json().to_string();
         let _ = send_frame(&mut s, TAG_END, body.as_bytes());
-        let _ = s.shutdown(Shutdown::Write);
+        let _ = s.shutdown(Shutdown::Both);
+    } else {
+        let _ = stream.shutdown(Shutdown::Both);
     }
 }
 
 fn serve_connection(shared: &Arc<ServiceShared>, mut stream: UnixStream, peer_uid: Option<u32>) {
     let at = SystemTime::now();
+    let deadline = Instant::now() + SERVICE_BOUND;
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(READ_WITHIN));
     let raw_line = read_line(&mut stream);
     let _ = stream.set_read_timeout(None);
+    let init_write_timeout = deadline
+        .saturating_duration_since(Instant::now())
+        .min(WRITE_STALL_TIMEOUT)
+        .max(Duration::from_millis(1));
+    let _ = stream.set_write_timeout(Some(init_write_timeout));
 
     let mut entry = AuditEntry {
         at,
@@ -397,7 +428,7 @@ fn serve_connection(shared: &Arc<ServiceShared>, mut stream: UnixStream, peer_ui
     let Some(uid) = peer_uid else {
         let closing = Closing::Refused("not_admitted".to_owned(), "uid".to_owned());
         write_audit(shared, &entry, &closing);
-        send_closing(&stream, &closing);
+        send_closing(&stream, &closing, CLOSING_SHORT_TIMEOUT);
         return;
     };
 
@@ -407,14 +438,20 @@ fn serve_connection(shared: &Arc<ServiceShared>, mut stream: UnixStream, peer_ui
         Err((code, field)) => {
             let closing = Closing::Refused(code.to_owned(), field.to_owned());
             write_audit(shared, &entry, &closing);
-            send_closing(&stream, &closing);
+            send_closing(&stream, &closing, CLOSING_SHORT_TIMEOUT);
             return;
         }
     };
 
     let closing = dispatch_request(shared, &stream, uid, what, &mut entry);
     write_audit(shared, &entry, &closing);
-    send_closing(&stream, &closing);
+    let close_timeout = match closing {
+        Closing::Ended(_) => CLOSING_SHORT_TIMEOUT,
+        _ => deadline
+            .saturating_duration_since(Instant::now())
+            .min(WRITE_STALL_TIMEOUT),
+    };
+    send_closing(&stream, &closing, close_timeout);
 }
 
 fn parse_service_request(
@@ -1093,6 +1130,7 @@ fn run_child_streaming(
         let _inherit = match inherit_fd.as_ref() {
             Some(fd) => {
                 if rustix::io::fcntl_setfd(fd, rustix::io::FdFlags::empty()).is_err() {
+                    done.store(true, Ordering::SeqCst);
                     return Closing::Exit(127);
                 }
                 Some(std::mem::DropGuard::new(fd, |fd| {
@@ -1144,13 +1182,39 @@ fn run_child_streaming(
                 let keep = n.min(SERVICE_STREAM_MAX - total);
                 if keep > 0 {
                     let mut guard = lock(&out_stream);
-                    if let Some(s) = guard.as_mut()
-                        && send_frame(s, tag, &buf[..keep]).is_err()
-                    {
+                    if req_r.ended().is_some() {
                         *guard = None;
-                        drop(guard);
-                        req_r.end("client_gone");
                         break;
+                    }
+                    if let Some(s) = guard.as_mut() {
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        if left.is_zero() {
+                            *guard = None;
+                            drop(guard);
+                            req_r.end("bound");
+                            break;
+                        }
+                        let _ = s.set_write_timeout(Some(left.min(WRITE_STALL_TIMEOUT)));
+                        match send_frame(s, tag, &buf[..keep]) {
+                            Ok(()) => {}
+                            Err(e)
+                                if matches!(
+                                    e.kind(),
+                                    ErrorKind::WouldBlock | ErrorKind::TimedOut
+                                ) =>
+                            {
+                                *guard = None;
+                                drop(guard);
+                                req_r.end("bound");
+                                break;
+                            }
+                            Err(_) => {
+                                *guard = None;
+                                drop(guard);
+                                req_r.end("client_gone");
+                                break;
+                            }
+                        }
                     }
                     total += keep;
                 }
@@ -1360,6 +1424,7 @@ fn eq_hex_ct(a: &str, b: &str) -> bool {
 }
 
 fn write_audit(shared: &Arc<ServiceShared>, entry: &AuditEntry, closing: &Closing) {
+    use rustix::fs::{FileType, Mode, OFlags};
     let (exit, reason) = match closing {
         Closing::Exit(n) => (json!(n), Value::Null),
         Closing::Owed(_) => (json!(0), Value::Null),
@@ -1377,12 +1442,30 @@ fn write_audit(shared: &Arc<ServiceShared>, entry: &AuditEntry, closing: &Closin
         "reason": reason,
     });
     let _guard = lock(&shared.log_lock);
-    let _ = OpenOptions::new()
-        .append(true)
-        .create(true)
-        .mode(0o600)
-        .open(&shared.cfg.log_path)
-        .and_then(|mut f| f.write_all(format!("{line}\n").as_bytes()));
+    let Ok(fd) = rustix::fs::open(
+        &shared.cfg.log_path,
+        OFlags::WRONLY
+            | OFlags::APPEND
+            | OFlags::CREATE
+            | OFlags::NOFOLLOW
+            | OFlags::NONBLOCK
+            | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    ) else {
+        return;
+    };
+    let Ok(st) = rustix::fs::fstat(&fd) else {
+        return;
+    };
+    let self_uid = rustix::process::getuid().as_raw();
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile
+        || (st.st_uid != 0 && st.st_uid != self_uid)
+        || (st.st_mode & 0o077) != 0
+    {
+        return;
+    }
+    let mut file = File::from(fd);
+    let _ = file.write_all(format!("{line}\n").as_bytes());
 }
 
 /// Client helper used by `crates/ap/src/store.rs` to route non-root store calls through the door
@@ -1396,7 +1479,7 @@ pub fn call_service(socket_path: &Path, request: &Value, ms: u64) -> Result<Repl
     let mut line = request.to_string().into_bytes();
     line.push(b'\n');
     if let Err(e) = stream.write_all(&line)
-        && e.kind() != ErrorKind::BrokenPipe
+        && !matches!(e.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset)
     {
         return Err(error("no_door", "AP_DOOR_SERVICE"));
     }

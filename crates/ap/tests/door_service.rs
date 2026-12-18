@@ -28,6 +28,21 @@ const NOBODY_GID: u32 = 65_534;
 const TAG_OUT: u8 = 1;
 const TAG_ERR: u8 = 2;
 const TAG_END: u8 = 3;
+/// The variable that names the file of the skips of `./check` (`specs/ap/check.md` R22).
+const CHECK_SKIPS: &str = "CHECK_SKIPS";
+
+/// Records a skipped test's declared row id (`ci/skips.json`) when `var` is set and non-empty.
+fn skipped(var: &str, id: &str) {
+    let Some(path) = std::env::var_os(var).filter(|p| !p.is_empty()) else {
+        return;
+    };
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(path)
+        .expect(var);
+    writeln!(file, "{id}").expect(var);
+}
 
 fn is_root() -> bool {
     rustix::process::geteuid().as_raw() == 0
@@ -144,6 +159,15 @@ with open({calls_log:?}, "a", encoding="utf-8") as f:
 
 if argv and argv[0] == "fn":
     name = argv[1]
+    if "flood_bytes" in body:
+        remaining = int(body["flood_bytes"])
+        chunk = b"x" * 8192
+        while remaining > 0:
+            n = min(len(chunk), remaining)
+            sys.stdout.buffer.write(chunk[:n])
+            sys.stdout.buffer.flush()
+            remaining -= n
+        sys.exit(0)
     if name == "sql_work_brief":
         ans = {{"brief": "stub-ok", "principal": assertion["principal"] if assertion else None}}
     elif name == "sql_next_units":
@@ -487,6 +511,7 @@ fn r11_malformed_frames_and_socket_mode() {
 fn r11_uid_zero_rejected_on_store_verbs_and_admitted_for_run_caps() {
     if !is_root() {
         eprintln!("door_service: skipped (non-root)");
+        skipped(CHECK_SKIPS, "door-service-root");
         return;
     }
     let env = TempEnv::new("uid0");
@@ -675,6 +700,7 @@ fn r11_uid_zero_rejected_on_store_verbs_and_admitted_for_run_caps() {
 fn r13_assertion_fd_minimal_env_roles_live_reread_and_deliver_run() {
     if !is_root() {
         eprintln!("door_service: skipped (non-root)");
+        skipped(CHECK_SKIPS, "door-service-root");
         return;
     }
     let env = TempEnv::new("assertion-roles");
@@ -820,6 +846,7 @@ fn r13_assertion_fd_minimal_env_roles_live_reread_and_deliver_run() {
 fn r11_busy_after_eight_concurrent_requests() {
     if !is_root() {
         eprintln!("door_service: skipped (non-root)");
+        skipped(CHECK_SKIPS, "door-service-root");
         return;
     }
     let env = TempEnv::new("busy");
@@ -896,6 +923,7 @@ while True:
 fn r11_store_rs_routes_non_root_ap_over_door_service() {
     if !is_root() {
         eprintln!("door_service: skipped (non-root)");
+        skipped(CHECK_SKIPS, "door-service-root");
         return;
     }
     let env = TempEnv::new("store-route");
@@ -931,4 +959,106 @@ fn r11_store_rs_routes_non_root_ap_over_door_service() {
             .iter()
             .any(|c| c["argv"][0] == "fn" && c["argv"][1] == "sql_work_brief")
     );
+}
+
+// spec: specs/ap/door.md#R11
+#[test]
+fn r11_non_reading_client_times_out_and_releases_slot() {
+    if !is_root() {
+        eprintln!("door_service: skipped (non-root)");
+        skipped(CHECK_SKIPS, "door-service-root");
+        return;
+    }
+    let env = TempEnv::new("slow-reader");
+    env.write_roles(json!({ "uid:65534": ["rule"] }), 0o644);
+    let _daemon = env.start_daemon();
+
+    // Send a 1.5 MiB response request (well above AF_UNIX send buffer) and never read from the socket.
+    let req = json!({
+        "door": 1,
+        "verb": "fn",
+        "name": "sql_work_brief",
+        "input": {"flood_bytes": 1_572_864}
+    })
+    .to_string();
+    let sleeper = Command::new("setpriv")
+        .args([
+            &format!("--reuid={NOBODY_UID}"),
+            &format!("--regid={NOBODY_GID}"),
+            "--clear-groups",
+            "python3",
+            "-I",
+            "-c",
+            r#"
+import socket, sys, time
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(sys.argv[1])
+s.sendall((sys.argv[2] + "\n").encode("utf-8"))
+time.sleep(20)
+"#,
+            env.sock.to_str().unwrap(),
+            &req,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let _sleeper = DaemonGuard { child: sleeper };
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(12);
+    let mut saw_bound = false;
+    while Instant::now() < deadline {
+        let audit = TempEnv::read_jsonl(&env.log_path);
+        if audit
+            .iter()
+            .any(|l| l["verb"] == "fn" && l["reason"] == "bound")
+        {
+            saw_bound = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        saw_bound,
+        "non-reading client did not time out as bound within {:?}; audit={:?}",
+        started.elapsed(),
+        TempEnv::read_jsonl(&env.log_path)
+    );
+
+    // Slot must be released immediately so a subsequent request succeeds (not `busy`).
+    let (_, _, end) = env.send_as_nobody(
+        &json!({"door": 1, "verb": "fn", "name": "sql_work_brief", "input": {}}).to_string(),
+    );
+    assert_eq!(end, json!({"exit": 0}));
+}
+
+// spec: specs/ap/door.md#R11
+#[test]
+fn r11_audit_log_refuses_symlink_and_group_writable_file() {
+    let env = TempEnv::new("audit-safety");
+    env.write_roles(json!({}), 0o644);
+    let victim = env.root.join("victim.txt");
+    fs::write(&victim, "").unwrap();
+    std::os::unix::fs::symlink(&victim, &env.log_path).unwrap();
+    let _daemon = env.start_daemon();
+
+    let (_, _, end) = env.send_as_root("not-json");
+    assert_eq!(
+        end,
+        json!({"refused": {"code": "invalid_request", "field": "request"}})
+    );
+    assert!(fs::read_to_string(&victim).unwrap().is_empty());
+
+    fs::remove_file(&env.log_path).unwrap();
+    fs::write(&env.log_path, "").unwrap();
+    fs::set_permissions(&env.log_path, fs::Permissions::from_mode(0o660)).unwrap();
+
+    let (_, _, end) = env.send_as_root("not-json");
+    assert_eq!(
+        end,
+        json!({"refused": {"code": "invalid_request", "field": "request"}})
+    );
+    assert!(fs::read_to_string(&env.log_path).unwrap().is_empty());
 }
