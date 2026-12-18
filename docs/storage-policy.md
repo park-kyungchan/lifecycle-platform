@@ -9,20 +9,26 @@ One row a kind of data. A kind of data that has no row has no home yet: it gets 
 | Kind of data | Home | Remote and path | Rule |
 | --- | --- | --- | --- |
 | The store backups (`ont backup` copies of every domain) | Drive | `gdrive-lifecycle`, `00-system/vps-store-backup-enc` | Encrypted with `gpg` to the recipient of `/etc/agent-platform/backup.json`, the plain copy never leaves the host. Keep 24 and 30 daily (`keep`, `keep_daily` of that file). The script deletes on the remote only names of its own form, beyond that count. |
-| The archives of the classes of `specs/ap/archive.md`: `session-records` (R5) and `task-dirs` (R40), each with its manifest and, for `task-dirs`, the git bundles of commits no ref reaches | Drive | `gdrive-lifecycle`, `00-system/vps-session-records-enc` | Encrypted to the same recipient, one object an archive, read back and proved restorable before anything local is deleted. Never deleted on the remote by a tool. The local files are pruned only under an owner word naming `ap-archive:<class>:<id>`. |
+| The archives of the classes of `specs/ap/archive.md`: `session-records` (R5) and `task-dirs` (R40), each with its manifest | Drive | `gdrive-lifecycle`, `00-system/vps-session-records-enc` (`session-records`) and `00-system/vps-task-dirs-enc` (`task-dirs`) | Encrypted to the same recipient, one object an archive, read back and proved restorable before anything local is deleted. Never deleted on the remote by a tool. The local files are pruned only under an owner word naming `ap-archive:<class>:<id>`. `ap-disk-series.service` runs non-destructive `plan`/`upload --verify`/`upload` only (never `prune`). |
+| PostgreSQL dumps (`pg/dumps/`) | VPS + Drive | local newest 1–2 in `/var/lib/agent-platform/pg/dumps/`; older dumps in `gdrive-lifecycle`, `00-system/vps-pg-dumps-enc` (pending writer) | Encrypted to the same recipient before older dumps leave the host; live `pg/data` never leaves the VPS. |
+| Evaluation and unit evidence (`evals/`, `units/`) | Drive (cold) | `gdrive-lifecycle`, `00-system/vps-evals-units-enc` (pending writer) | Active/recent runs stay on the VPS; cold runs leave only as encrypted archives after manifest verification. |
+| Unattached Docker volumes | Inspect then Drive (if non-reproducible) | `gdrive-lifecycle`, `00-system/vps-docker-volumes-enc` (pending writer) | Never delete blindly; confirm no container mounts the volume and snapshot non-reproducible data encrypted before removal. |
+| Superseded releases (`/opt/phone-agent.old`, old `corpus-releases/`) | Drive (cold) | `gdrive-lifecycle`, `00-system/vps-releases-enc` (pending writer) | Keep `current` + `previous` (2 releases) of `corpus-releases/` local; archive older releases and confirmed-unused `.old` trees encrypted before removal. |
+| `ont/v2/backup/*.sqlite` hourly snapshots | VPS + Drive | `gdrive-lifecycle`, `00-system/vps-store-backup-enc` | Keep newest 3 local hourly snapshots plus `work-install.sqlite` once Drive copy verified (retention 24 + 30 daily on remote). |
+| `install/ap.before-*` rollback binaries | VPS only | `/var/lib/agent-platform/install` | Keep newest 10 `ap.before-*` copies plus `policy.json` and `vps-ops` matching `ap deliver` rollback window (`specs/ap/deliver.md` R17 and R18). |
 | Academy reports and papers | Drive | `gdrive-academy`, by the uploader's folder id, in `10-academy` | Written by the Academy uploader alone. Student papers are student text: see the last row. |
 | Engineering documents | Drive | `20-engineering`, through `gdrive-20-engineering` | Moved and read by the Lead. No timer writes here. |
 | Personal files | Drive | `30-personal`, through `gdrive-30-personal` | Moved and read by the Lead. No timer writes here. |
 | Batch input and output of cloud jobs | GCS | a bucket of the job | Not an archive home: a job's objects are not the copy of record of anything this host deleted. |
 | Working state: the stores, worktrees, sessions younger than the class age | The VPS only | this host's disk | The Drive is never mounted as working storage. |
-| Rebuildable build output: `target`, `node_modules`, `.venv` | Nowhere | none | Rebuilt by a build. `task-dirs` lists such a directory as a `rebuildable` row with its bytes and never uploads it; its removal waits for the owner's word and the checks of `specs/ap/archive.md` R40 and R41. |
+| Rebuildable build output: `target`, `node_modules`, `.venv` | Nowhere | none | Rebuilt by a build. Removed only by hand via `ap-archive plan-rebuildable` and `prune-rebuildable <id>` (`specs/ap/archive.md` R41: >3 days untouched, ignored by Git or outside a Git tree with zero tracked files, outside `edu-lessons`, no open intent/active hold, no `/proc` cwd or open fd, `AP_BUILD_LOCK` free, granted `owner_word` of `act_class=deletion`). |
 | Student or private text | Never leaves the host unencrypted | the VPS, or an encrypted object of a row above | A class that holds it reaches the Drive only as an encrypted archive; nothing of it is written to a public repository, a log or a message. |
 
 ## The areas
 
 The Ultra Drive's root holds four areas, each a folder:
 
-- `00-system`: what this host writes by timer or tool: the store backups (`vps-store-backup-enc`), the archives (`vps-session-records-enc`) and the older backup folders moved from the old layout.
+- `00-system`: what this host writes by timer or tool: the store backups (`vps-store-backup-enc`), the archives (`vps-session-records-enc`, `vps-task-dirs-enc`), and the older backup folders moved from the old layout.
 - `10-academy`: the Academy's reports and papers and the folders of the teaching work.
 - `20-engineering`: engineering documents and the ontology and platform material.
 - `30-personal`: personal and family files and the rest.
@@ -40,9 +46,16 @@ The root of `gdrive-lifecycle` is the folder `00-system` by its `root_folder_id`
 
 ## Retention
 
+- **VPS `/` free-space floor:** target `>= 23 GiB` free on `/`, hard floor `>= 10 GiB` free. `ap-disk-series.service` triggers non-destructive ciphertext offload (`plan`, `upload --verify`, `upload`) to `gdrive-lifecycle:` whenever `/` free `< 30 GiB` or reclaimable bytes `>= 1 GiB` (never `prune`).
 - Session records: archived after 14 days; the local files are pruned afterwards on the owner's word for that archive, one word an archive.
-- Task directories of closed intents (the later class of R40): archived when no open intent names them and they are untouched for over 7 days (the cutoff of R40), then pruned on the owner's word.
-- Install binaries: those older than the rollback window of `ap deliver` (the kept copies a rollback restores, `specs/ap/deliver.md` R17 and R18) may leave the host; none of this is built yet and it takes its row when a writer exists.
+- Task directories of closed intents (R40): archived to `00-system/vps-task-dirs-enc` when no open intent or active hold names them and they are untouched for over 7 days, then pruned on the owner's word.
+- Rebuildable build output (`target`, `node_modules`, `.venv`, R41): never uploaded; planned after 3 days untouched and pruned only under `owner_word` and `AP_BUILD_LOCK`.
+- Store backups (`ont/v2/backup/`): keep newest 3 local hourly snapshots plus `work-install.sqlite` after Drive verification; remote keeps 24 hourly and 30 daily.
+- PostgreSQL dumps (`pg/dumps/`): keep newest 1–2 local dumps; older dumps move encrypted to `00-system/vps-pg-dumps-enc` before local removal. Live `pg/data` stays on the VPS.
+- Evaluation and unit evidence (`evals/`, `units/`): archive cold runs encrypted to `00-system/vps-evals-units-enc` before local removal (pending writer).
+- Docker volumes: unattached volumes are inspected before pruning; non-reproducible data is archived encrypted first (pending writer).
+- Releases (`corpus-releases/`, `/opt/phone-agent.old`): keep `current` + `previous` (2 releases) of `corpus-releases/` local; archive older releases and confirmed-unused `.old` trees encrypted before removal (pending writer).
+- Install binaries (`install/ap.before-*`): keep newest 10 rollback copies plus `policy.json` and `vps-ops` (`specs/ap/deliver.md` R17 and R18); prune older copies only after confirming rollback window.
 - The remote archives are kept: no tool deletes them. The store backups keep 24 and 30 daily.
 
 ## The risk
