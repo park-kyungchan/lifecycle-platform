@@ -66,7 +66,7 @@ class ScopeConflictPrecheckTest(unittest.TestCase):
             (root / "bin").mkdir()
             gh = root / "bin" / "gh"
             gh.write_text(
-                '#!/bin/sh\necho "$*" >> "$FAKE_GH_CALLS"\ncase "$FAKE_GH" in\n  fail) exit 1 ;;\n  *) printf "%s\\n" "$FAKE_GH" ;;\nesac\n',
+                '#!/bin/sh\necho "$*" >> "$FAKE_GH_CALLS"\ncase "$FAKE_GH" in\n  fail) exit 1 ;;\n  fail_false) printf "false\\n"; exit 1 ;;\n  *) printf "%s\\n" "$FAKE_GH" ;;\nesac\n',
                 encoding="utf-8",
             )
             gh.chmod(0o755)
@@ -91,7 +91,7 @@ class ScopeConflictPrecheckTest(unittest.TestCase):
             self.assertIn("merge_conflict@.github/workflows/rust.yml: pull request 42 has conflicts", r.stderr)
             self.assertEqual(calls, ["api repos/owner/repo/pulls/42 --jq .mergeable"])
 
-            for ok_val in ("true", "null", "fail", ""):
+            for ok_val in ("true", "null", "fail", "fail_false", ""):
                 with self.subTest(fake_gh=ok_val):
                     r, calls = run_case(ok_val)
                     self.assertEqual((r.returncode, r.stderr), (0, ""))
@@ -109,7 +109,7 @@ class ScopeConflictPrecheckTest(unittest.TestCase):
             (root / "bin").mkdir()
             gh = root / "bin" / "gh"
             gh.write_text(
-                '#!/bin/sh\necho "$*" >> "$FAKE_GH_CALLS"\ncase "$FAKE_GH" in\n  fail) exit 1 ;;\n  *) printf "%s\\n" "$FAKE_GH" ;;\nesac\n',
+                '#!/bin/sh\necho "$*" >> "$FAKE_GH_CALLS"\ncase "$FAKE_GH" in\n  fail) exit 1 ;;\n  fail_false) printf "false\\n"; exit 1 ;;\n  *) printf "%s\\n" "$FAKE_GH" ;;\nesac\n',
                 encoding="utf-8",
             )
             gh.chmod(0o755)
@@ -157,6 +157,12 @@ class ScopeConflictPrecheckTest(unittest.TestCase):
                     r, calls = run_case(f"{head}\t{mergeable}")
                     self.assertEqual((r.returncode, r.stderr), (0, ""))
                     self.assertEqual(len(calls), 1)
+
+            r, calls = run_case("fail_false")
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("head_unread@.github/workflows/rust.yml", r.stderr)
+            self.assertNotIn("merge_conflict", r.stderr)
+            self.assertEqual(len(calls), 1)
 
             r, calls = run_case("fail")
             self.assertEqual(r.returncode, 1)

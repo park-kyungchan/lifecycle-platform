@@ -66,7 +66,10 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
-          pr_mergeable=$(timeout 30 gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq .mergeable 2>/dev/null || true)
+          pr_mergeable=""
+          if ! pr_mergeable=$(timeout 30 gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq .mergeable 2>/dev/null); then
+            pr_mergeable=""
+          fi
           if [ "$pr_mergeable" = "false" ]; then
             echo "merge_conflict@.github/workflows/rust.yml: pull request ${PR_NUMBER} has conflicts" >&2
             exit 1
@@ -83,7 +86,10 @@ jobs:
           # The head the driver checked, GITHUB_SHA, the pull request's head read now and the second parent of the
           # checked-out merge ref must be one commit (the merge ref lags a push and stays stale on a conflict).
           # Read both head.sha and mergeable in one call so a conflicting PR fails before later jobs start.
-          pr_info=$(timeout 30 gh api "repos/${GITHUB_REPOSITORY}/pulls/${INPUT_PULL_REQUEST}" --jq '[.head.sha // "", (.mergeable | tostring)] | @tsv' 2>/dev/null || true)
+          pr_info=""
+          if ! pr_info=$(timeout 30 gh api "repos/${GITHUB_REPOSITORY}/pulls/${INPUT_PULL_REQUEST}" --jq '[.head.sha // "", (.mergeable | tostring)] | @tsv' 2>/dev/null); then
+            pr_info=""
+          fi
           pr_head=""
           pr_mergeable=""
           IFS=$'\t' read -r pr_head pr_mergeable <<< "$pr_info" || true
