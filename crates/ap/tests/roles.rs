@@ -41,9 +41,9 @@ fn sorted(mut v: Vec<String>) -> Vec<String> {
 #[test]
 fn grants_hold_the_roles_of_the_table() {
     let s = schema();
-    assert_eq!(s["version"], 49);
+    assert_eq!(s["version"], 50);
     let grants = s["grants"].as_array().unwrap();
-    assert_eq!(grants.len(), 12);
+    assert_eq!(grants.len(), 13);
     // The grant without a role: the reads and derivations of all kept OTs, no actions, and every work function.
     let functions = sorted(
         s["functions"]
@@ -61,10 +61,18 @@ fn grants_hold_the_roles_of_the_table() {
     assert_eq!(strings(&base["functions"]), functions);
     let read = base["read"].clone();
     assert!(!strings(&read).is_empty() && !strings(&base["derive"]).is_empty());
-    let table: Vec<&str> = ["lead", "dispatch", "deliver", "watch", "measure", "train"]
-        .into_iter()
-        .chain(STAGES)
-        .collect();
+    let table: Vec<&str> = [
+        "lead",
+        "design_lead",
+        "dispatch",
+        "deliver",
+        "watch",
+        "measure",
+        "train",
+    ]
+    .into_iter()
+    .chain(STAGES)
+    .collect();
     let roles: Vec<&str> = grants[1..]
         .iter()
         .map(|g| g["role"].as_str().unwrap())
@@ -236,6 +244,43 @@ fn grants_hold_the_roles_of_the_table() {
             &["lead"]
         };
         assert_eq!(owners, want, "{a}");
+    }
+    // Schema version 50: `design_lead` answers and asks the questions of a design, sees its findings and records its
+    // decisions (as itself only a departure or a choice where the design is silent); it never adds, readies or
+    // approves a unit, names a Lead, or opens, takes or blocks a wave.
+    assert_eq!(
+        held["design_lead"]["actions"],
+        json!([
+            "answer_question",
+            "ask_question",
+            "open_finding",
+            "plan_finding_as_intent",
+            "record_decision",
+            "see_finding_again",
+            "withdraw_question"
+        ])
+    );
+    assert_eq!(
+        held["design_lead"]["functions"],
+        json!([
+            "sql_open_questions",
+            "sql_open_sessions",
+            "sql_write_set_overlap"
+        ])
+    );
+    let design_actions = strings(&held["design_lead"]["actions"]);
+    for a in [
+        "add_unit",
+        "ready_unit",
+        "approve_unit",
+        "approve_unit_by_policy",
+        "name_lead",
+        "open_wave",
+        "take_wave",
+        "block_wave",
+    ] {
+        assert!(types.contains(&a.to_owned()), "{a}");
+        assert!(!design_actions.contains(&a.to_owned()), "{a}");
     }
     assert_eq!(
         held["measure"]["actions"],

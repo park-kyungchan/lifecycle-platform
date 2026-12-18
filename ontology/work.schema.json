@@ -1,7 +1,7 @@
 {
  "format": "ontology-schema/v1",
  "domain": "work",
- "version": 49,
+ "version": 50,
  "namespace": {
   "instance": "vps://palantirkc",
   "account": "root"
@@ -355,6 +355,24 @@
     "blocked",
     "done"
    ]
+  },
+  "wave_mode": {
+   "base": "string",
+   "enum": [
+    "compiled",
+    "standing"
+   ]
+  },
+  "wave_line": {
+   "base": "string",
+   "enum": [
+    "platform",
+    "domain"
+   ]
+  },
+  "wave_selector": {
+   "base": "string",
+   "pattern": "^[A-Za-z0-9._:/-]{1,80}$"
   },
   "question_target": {
    "base": "string",
@@ -3066,6 +3084,69 @@
      "required": false,
      "max_bytes": 600,
      "description": "Why the wave was blocked or closed."
+    },
+    "selector": {
+     "type": {
+      "value_type": "wave_selector"
+     },
+     "required": false,
+     "description": "The wave's native key again, render-safe, so a view filters on it (open_wave checks it equals the key; version 50). Named selector, not wave_key: a text property named after an object type plus _key reads as a key kept as text in place of a reference."
+    },
+    "mode": {
+     "type": {
+      "value_type": "wave_mode"
+     },
+     "required": false,
+     "description": "compiled when the wave has a plan_digest, else standing (open_wave checks it; version 50)."
+    },
+    "line": {
+     "type": {
+      "value_type": "wave_line"
+     },
+     "required": false,
+     "description": "The line the wave works for: platform or domain; a wave without one counts as platform."
+    },
+    "close_bar": {
+     "type": {
+      "value_type": "nonempty_text"
+     },
+     "required": false,
+     "max_bytes": 500,
+     "description": "What closes the wave: the bar its result must meet."
+    },
+    "stop_condition": {
+     "type": {
+      "value_type": "nonempty_text"
+     },
+     "required": false,
+     "max_bytes": 500,
+     "description": "When the wave stops short of its bar."
+    },
+    "baseline": {
+     "type": {
+      "value_type": "nonempty_text"
+     },
+     "required": false,
+     "max_bytes": 500,
+     "description": "The measure the wave starts from, or `none: <reason>`."
+    },
+    "write_paths": {
+     "type": {
+      "array": {
+       "value_type": "write_pattern"
+      }
+     },
+     "required": false,
+     "description": "The paths the wave's units may change (globs, at most 10 of 120 bytes); two active waves never overlap."
+    },
+    "first_units": {
+     "type": {
+      "array": {
+       "value_type": "nonempty_text"
+      }
+     },
+     "required": false,
+     "description": "The keys of the units the wave starts with (at most 8 of 80 bytes)."
     }
    }
   },
@@ -3218,8 +3299,15 @@
      "type": {
       "ref": "wave"
      },
-     "required": true,
-     "description": "The wave the decision was made in."
+     "required": false,
+     "description": "The wave the decision was made in; a decision names its wave or its intent, not both."
+    },
+    "intent": {
+     "type": {
+      "ref": "intent"
+     },
+     "required": false,
+     "description": "The intent the decision was made for, when it names no wave (version 50)."
     },
     "unit": {
      "type": {
@@ -7743,6 +7831,40 @@
        ]
       }
      ]
+    },
+    {
+     "code": "wave_over_cap",
+     "message": "This would make the unit's wave active over the cap of its class: end an active wave first.",
+     "all": [
+      {
+       "gt": [
+        {
+         "fn": "sql_wave_cap_room",
+         "args": {
+          "unit": "$unit"
+         }
+        },
+        0
+       ]
+      }
+     ]
+    },
+    {
+     "code": "wave_paths_overlap",
+     "message": "This would make the unit's wave active on write paths an active wave holds.",
+     "all": [
+      {
+       "eq": [
+        {
+         "fn": "sql_wave_paths_overlap",
+         "args": {
+          "unit": "$unit"
+         }
+        },
+        0
+       ]
+      }
+     ]
     }
    ],
    "rules": [
@@ -8616,6 +8738,40 @@
           }
          ]
         }
+       ]
+      }
+     ]
+    },
+    {
+     "code": "wave_over_cap",
+     "message": "This would make the unit's wave active over the cap of its class: end an active wave first.",
+     "all": [
+      {
+       "gt": [
+        {
+         "fn": "sql_wave_cap_room",
+         "args": {
+          "unit": "$unit"
+         }
+        },
+        0
+       ]
+      }
+     ]
+    },
+    {
+     "code": "wave_paths_overlap",
+     "message": "This would make the unit's wave active on write paths an active wave holds.",
+     "all": [
+      {
+       "eq": [
+        {
+         "fn": "sql_wave_paths_overlap",
+         "args": {
+          "unit": "$unit"
+         }
+        },
+        0
        ]
       }
      ]
@@ -9608,6 +9764,40 @@
           }
          ]
         }
+       ]
+      }
+     ]
+    },
+    {
+     "code": "wave_over_cap",
+     "message": "This would make the unit's wave active over the cap of its class: end an active wave first.",
+     "all": [
+      {
+       "gt": [
+        {
+         "fn": "sql_wave_cap_room",
+         "args": {
+          "unit": "$unit"
+         }
+        },
+        0
+       ]
+      }
+     ]
+    },
+    {
+     "code": "wave_paths_overlap",
+     "message": "This would make the unit's wave active on write paths an active wave holds.",
+     "all": [
+      {
+       "eq": [
+        {
+         "fn": "sql_wave_paths_overlap",
+         "args": {
+          "unit": "$unit"
+         }
+        },
+        0
        ]
       }
      ]
@@ -14989,7 +15179,7 @@
    ]
   },
   "open_wave": {
-   "description": "Open a wave of an intent: its number, priority, design section and digest, and limits, by a current request; the wave starts planned.",
+   "description": "Open a wave of an intent: its number, priority, design section and digest, limits, and its handover (selector, mode, line, close bar, stop condition, baseline, write paths, first units), by a current request; refused over the cap of its class or on paths an active wave holds; the wave starts planned.",
    "parameters": {
     "wave": {
      "type": {
@@ -15049,6 +15239,61 @@
      "required": false,
      "max_bytes": 600
     },
+    "selector": {
+     "type": {
+      "value_type": "wave_selector"
+     },
+     "required": true
+    },
+    "mode": {
+     "type": {
+      "value_type": "wave_mode"
+     },
+     "required": true
+    },
+    "line": {
+     "type": {
+      "value_type": "wave_line"
+     },
+     "required": true
+    },
+    "close_bar": {
+     "type": {
+      "value_type": "nonempty_text"
+     },
+     "required": true,
+     "max_bytes": 500
+    },
+    "stop_condition": {
+     "type": {
+      "value_type": "nonempty_text"
+     },
+     "required": true,
+     "max_bytes": 500
+    },
+    "baseline": {
+     "type": {
+      "value_type": "nonempty_text"
+     },
+     "required": true,
+     "max_bytes": 500
+    },
+    "write_paths": {
+     "type": {
+      "array": {
+       "value_type": "write_pattern"
+      }
+     },
+     "required": true
+    },
+    "first_units": {
+     "type": {
+      "array": {
+       "value_type": "nonempty_text"
+      }
+     },
+     "required": true
+    },
     "by": {
      "type": {
       "ref": "request"
@@ -15102,6 +15347,186 @@
        ]
       }
      ]
+    },
+    {
+     "code": "selector_differs",
+     "message": "selector must be the wave's own key.",
+     "all": [
+      {
+       "eq": [
+        {
+         "fn": "sql_wave_key",
+         "args": {
+          "wave": "$wave"
+         }
+        },
+        "$selector"
+       ]
+      }
+     ]
+    },
+    {
+     "code": "mode_disagrees_plan",
+     "message": "mode is compiled when plan_digest is given and standing when it is not.",
+     "any": [
+      {
+       "all": [
+        {
+         "eq": [
+          "$mode",
+          "compiled"
+         ]
+        },
+        {
+         "present": "$plan_digest"
+        }
+       ]
+      },
+      {
+       "all": [
+        {
+         "eq": [
+          "$mode",
+          "standing"
+         ]
+        },
+        {
+         "none": [
+          {
+           "present": "$plan_digest"
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "code": "write_paths_too_many",
+     "message": "Name at most 10 write paths.",
+     "all": [
+      {
+       "le": [
+        {
+         "fn": "sql_list_size",
+         "args": {
+          "list": "$write_paths"
+         }
+        },
+        10
+       ]
+      }
+     ]
+    },
+    {
+     "code": "write_path_too_long",
+     "message": "Each write path is at most 120 bytes.",
+     "all": [
+      {
+       "le": [
+        {
+         "fn": "sql_list_widest",
+         "args": {
+          "list": "$write_paths"
+         }
+        },
+        120
+       ]
+      }
+     ]
+    },
+    {
+     "code": "first_units_too_many",
+     "message": "Name at most 8 first units.",
+     "all": [
+      {
+       "le": [
+        {
+         "fn": "sql_list_size",
+         "args": {
+          "list": "$first_units"
+         }
+        },
+        8
+       ]
+      }
+     ]
+    },
+    {
+     "code": "first_unit_too_long",
+     "message": "Each first unit key is at most 80 bytes.",
+     "all": [
+      {
+       "le": [
+        {
+         "fn": "sql_list_widest",
+         "args": {
+          "list": "$first_units"
+         }
+        },
+        80
+       ]
+      }
+     ]
+    },
+    {
+     "code": "handover_too_large",
+     "message": "The handover renders to more than 3,600 bytes: shorten it.",
+     "all": [
+      {
+       "le": [
+        {
+         "fn": "sql_handover_bytes",
+         "args": {
+          "selector": "$selector",
+          "mode": "$mode",
+          "line": "$line",
+          "close_bar": "$close_bar",
+          "stop_condition": "$stop_condition",
+          "baseline": "$baseline",
+          "write_paths": "$write_paths",
+          "first_units": "$first_units"
+         }
+        },
+        3600
+       ]
+      }
+     ]
+    },
+    {
+     "code": "wave_over_cap",
+     "message": "No room under the cap of the wave's class: end or block-and-idle an active wave first.",
+     "all": [
+      {
+       "gt": [
+        {
+         "fn": "sql_wave_cap_room",
+         "args": {
+          "mode": "$mode",
+          "line": "$line"
+         }
+        },
+        0
+       ]
+      }
+     ]
+    },
+    {
+     "code": "wave_paths_overlap",
+     "message": "An active wave holds one of these write paths.",
+     "all": [
+      {
+       "eq": [
+        {
+         "fn": "sql_wave_paths_overlap",
+         "args": {
+          "write_paths": "$write_paths"
+         }
+        },
+        0
+       ]
+      }
+     ]
     }
    ],
    "rules": [
@@ -15117,6 +15542,14 @@
       "plan_digest": "$plan_digest",
       "limits": "$limits",
       "limits_extra": "$limits_extra",
+      "selector": "$selector",
+      "mode": "$mode",
+      "line": "$line",
+      "close_bar": "$close_bar",
+      "stop_condition": "$stop_condition",
+      "baseline": "$baseline",
+      "write_paths": "$write_paths",
+      "first_units": "$first_units",
       "opened_by": "$by",
       "state": "planned",
       "opened_at": "$now"
@@ -15763,7 +16196,7 @@
    ]
   },
   "record_decision": {
-   "description": "Record one decision of a wave, with its kind, reason and basis, by the deciding session.",
+   "description": "Record one decision of a wave or of an intent (exactly one of them), with its kind, reason and basis, by the deciding session; as design_lead only the kinds departure and choice_where_silent.",
    "parameters": {
     "decision": {
      "type": {
@@ -15775,7 +16208,13 @@
      "type": {
       "ref": "wave"
      },
-     "required": true
+     "required": false
+    },
+    "intent": {
+     "type": {
+      "ref": "intent"
+     },
+     "required": false
     },
     "unit": {
      "type": {
@@ -15829,11 +16268,76 @@
      ]
     },
     {
-     "code": "wave_unknown",
-     "message": "Name an existing wave.",
-     "all": [
+     "code": "wave_or_intent",
+     "message": "Name exactly one of wave and intent.",
+     "any": [
       {
-       "exists": "$wave"
+       "all": [
+        {
+         "present": "$wave"
+        },
+        {
+         "none": [
+          {
+           "present": "$intent"
+          }
+         ]
+        }
+       ]
+      },
+      {
+       "all": [
+        {
+         "present": "$intent"
+        },
+        {
+         "none": [
+          {
+           "present": "$wave"
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "code": "wave_unknown",
+     "message": "Name an existing wave, or none.",
+     "none": [
+      {
+       "all": [
+        {
+         "present": "$wave"
+        },
+        {
+         "none": [
+          {
+           "exists": "$wave"
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "code": "intent_unknown",
+     "message": "Name an existing intent, or none.",
+     "none": [
+      {
+       "all": [
+        {
+         "present": "$intent"
+        },
+        {
+         "none": [
+          {
+           "exists": "$intent"
+          }
+         ]
+        }
+       ]
       }
      ]
     },
@@ -15856,6 +16360,34 @@
        ]
       }
      ]
+    },
+    {
+     "code": "kind_not_for_design_lead",
+     "message": "As design_lead record only a departure or a choice where the design is silent.",
+     "none": [
+      {
+       "all": [
+        {
+         "actor": {
+          "role": "design_lead"
+         }
+        },
+        {
+         "none": [
+          {
+           "in": [
+            "$kind",
+            [
+             "departure",
+             "choice_where_silent"
+            ]
+           ]
+          }
+         ]
+        }
+       ]
+      }
+     ]
     }
    ],
    "rules": [
@@ -15863,6 +16395,7 @@
      "create_object": "decision",
      "set": {
       "wave": "$wave",
+      "intent": "$intent",
       "unit": "$unit",
       "kind": "$kind",
       "statement": "$statement",
@@ -16596,6 +17129,160 @@
    "answer_bytes": 262144,
    "sql": "SELECT q.unit AS unit, q.intent AS intent, q.wave AS wave, q.repository AS repository, q.priority AS priority, q.ready_at AS ready_at, CASE WHEN q.hold_key IS NOT NULL OR q.dep_key IS NOT NULL OR q.active_key IS NOT NULL OR q.older_key IS NOT NULL OR q.hard_key IS NOT NULL OR q.soft_key IS NOT NULL AND q.priority > 1 THEN 'wait' ELSE 'start_now' END AS decision, CASE WHEN q.hold_key IS NOT NULL THEN 'held' WHEN q.dep_key IS NOT NULL THEN 'dependency_not_merged' WHEN q.active_key IS NOT NULL THEN 'write_set_overlap' WHEN q.older_key IS NOT NULL THEN 'write_set_wait' WHEN q.hard_key IS NOT NULL THEN 'pool_hard' WHEN q.soft_key IS NOT NULL AND q.priority > 1 THEN 'pool_soft' ELSE '' END AS \"constraint\", CASE WHEN q.hold_key IS NOT NULL THEN q.hold_key WHEN q.dep_key IS NOT NULL THEN q.dep_key WHEN q.active_key IS NOT NULL THEN q.active_key WHEN q.older_key IS NOT NULL THEN q.older_key WHEN q.hard_key IS NOT NULL THEN q.hard_key WHEN q.soft_key IS NOT NULL AND q.priority > 1 THEN q.soft_key ELSE '' END AS blocker, q.queue_pos AS queue_pos FROM (SELECT a.*, (SELECT h._key FROM object_hold AS h WHERE h.status = 'active' AND (json_extract(h.unit, '$.native_key') = a.unit OR (json_extract(h.subject, '$.object_type') = 'unit' AND json_extract(h.subject, '$.native_key') = a.unit) OR (a.intent <> '' AND (json_extract(h.intent, '$.native_key') = a.intent OR (json_extract(h.subject, '$.object_type') = 'intent' AND json_extract(h.subject, '$.native_key') = a.intent))) OR (a.wave <> '' AND json_extract(h.subject, '$.object_type') = 'wave' AND json_extract(h.subject, '$.native_key') = a.wave)) ORDER BY h._key ASC LIMIT 1) AS hold_key, 1 + (SELECT count(*) FROM object_unit AS o WHERE o.state = 'ready' AND coalesce(o.repository, '') <> '' AND (coalesce((SELECT w.priority FROM object_wave AS w WHERE (json_extract(o.wave_ref, '$.native_key') = w._key OR (o.wave_ref IS NULL AND o.wave = w.number AND json_extract(w.intent, '$.native_key') = json_extract(o.intent, '$.native_key'))) ORDER BY w._key ASC LIMIT 1), (SELECT i.priority FROM object_intent AS i WHERE i._key = json_extract(o.intent, '$.native_key') ORDER BY i._key ASC LIMIT 1), 99), coalesce(o.ready_at, ''), o._key) < (a.priority, a.ready_at, a.unit)) AS queue_pos FROM (SELECT u._key AS unit, coalesce(json_extract(u.intent, '$.native_key'), '') AS intent, coalesce((SELECT w._key FROM object_wave AS w WHERE (json_extract(u.wave_ref, '$.native_key') = w._key OR (u.wave_ref IS NULL AND u.wave = w.number AND json_extract(w.intent, '$.native_key') = json_extract(u.intent, '$.native_key'))) ORDER BY w._key ASC LIMIT 1), '') AS wave, u.repository AS repository, coalesce((SELECT w.priority FROM object_wave AS w WHERE (json_extract(u.wave_ref, '$.native_key') = w._key OR (u.wave_ref IS NULL AND u.wave = w.number AND json_extract(w.intent, '$.native_key') = json_extract(u.intent, '$.native_key'))) ORDER BY w._key ASC LIMIT 1), (SELECT i.priority FROM object_intent AS i WHERE i._key = json_extract(u.intent, '$.native_key') ORDER BY i._key ASC LIMIT 1), 99) AS priority, coalesce(u.ready_at, '') AS ready_at, (SELECT json_extract(d.value, '$.native_key') FROM json_each(u.depends_on) AS d WHERE NOT EXISTS (SELECT 1 FROM object_unit AS du WHERE du._key = json_extract(d.value, '$.native_key') AND du.state IN ('merged', 'done')) ORDER BY d.key ASC LIMIT 1) AS dep_key, (SELECT b._key FROM object_unit AS b JOIN json_each(b.write_set) AS y JOIN json_each(u.write_set) AS x WHERE b._key <> u._key AND b.state IN ('running', 'accepted', 'stopped') AND coalesce(b.repository, '') = u.repository AND (x.value = y.value OR (x.value LIKE '%/**' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) OR (y.value LIKE '%/**' AND substr(x.value, 1, length(y.value) - 2) = substr(y.value, 1, length(y.value) - 2))) AND NOT EXISTS (SELECT 1 FROM object_repository AS r JOIN json_each(r.shared_doc_paths) AS l WHERE (r._key = u.repository OR r.name = u.repository) AND (l.value = (CASE WHEN (x.value LIKE '%/**' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) THEN y.value ELSE x.value END) OR (l.value LIKE '%/**' AND substr((CASE WHEN (x.value LIKE '%/**' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) THEN y.value ELSE x.value END), 1, length(l.value) - 2) = substr(l.value, 1, length(l.value) - 2)))) AND NOT EXISTS (SELECT 1 FROM object_repository AS r JOIN json_each(r.generated_paths) AS l WHERE (r._key = u.repository OR r.name = u.repository) AND (l.value = (CASE WHEN (x.value LIKE '%/**' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) THEN y.value ELSE x.value END) OR (l.value LIKE '%/**' AND substr((CASE WHEN (x.value LIKE '%/**' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) THEN y.value ELSE x.value END), 1, length(l.value) - 2) = substr(l.value, 1, length(l.value) - 2)))) ORDER BY b._key ASC LIMIT 1) AS active_key, (SELECT b._key FROM object_unit AS b JOIN json_each(b.write_set) AS y JOIN json_each(u.write_set) AS x WHERE b._key <> u._key AND b.state = 'ready' AND coalesce(b.repository, '') = u.repository AND (x.value = y.value OR (x.value LIKE '%/**' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) OR (y.value LIKE '%/**' AND substr(x.value, 1, length(y.value) - 2) = substr(y.value, 1, length(y.value) - 2))) AND NOT EXISTS (SELECT 1 FROM object_repository AS r JOIN json_each(r.shared_doc_paths) AS l WHERE (r._key = u.repository OR r.name = u.repository) AND (l.value = (CASE WHEN (x.value LIKE '%/**' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) THEN y.value ELSE x.value END) OR (l.value LIKE '%/**' AND substr((CASE WHEN (x.value LIKE '%/**' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) THEN y.value ELSE x.value END), 1, length(l.value) - 2) = substr(l.value, 1, length(l.value) - 2)))) AND NOT EXISTS (SELECT 1 FROM object_repository AS r JOIN json_each(r.generated_paths) AS l WHERE (r._key = u.repository OR r.name = u.repository) AND (l.value = (CASE WHEN (x.value LIKE '%/**' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) THEN y.value ELSE x.value END) OR (l.value LIKE '%/**' AND substr((CASE WHEN (x.value LIKE '%/**' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) THEN y.value ELSE x.value END), 1, length(l.value) - 2) = substr(l.value, 1, length(l.value) - 2)))) AND (coalesce(b.ready_at, ''), b._key) < (coalesce(u.ready_at, ''), u._key) ORDER BY coalesce(b.ready_at, '') ASC, b._key ASC LIMIT 1) AS older_key, (SELECT p._key FROM object_credit_pool AS p WHERE p.provider <> '' AND p.provider IN (coalesce(json_extract(u.implementer, '$.runtime'), ''), coalesce(json_extract(u.verifier, '$.runtime'), '')) AND p.hard_used_pct IS NOT NULL AND p.remaining_pct IS NOT NULL AND 100 - p.remaining_pct >= p.hard_used_pct ORDER BY p._key ASC LIMIT 1) AS hard_key, (SELECT p._key FROM object_credit_pool AS p WHERE p.provider <> '' AND p.provider IN (coalesce(json_extract(u.implementer, '$.runtime'), ''), coalesce(json_extract(u.verifier, '$.runtime'), '')) AND p.soft_used_pct IS NOT NULL AND p.remaining_pct IS NOT NULL AND 100 - p.remaining_pct >= p.soft_used_pct ORDER BY p._key ASC LIMIT 1) AS soft_key FROM object_unit AS u WHERE u.state = 'ready' AND coalesce(u.repository, '') <> '') AS a) AS q ORDER BY q.priority ASC, q.ready_at ASC, q.unit ASC"
   },
+  "sql_handover_bytes": {
+   "kind": "sql",
+   "description": "The bytes the handover of a wave renders to: its eight members (selector among them), arrays joined by `, `, each text escaped as engine render.rs escapes a cell; open_wave refuses over 3,600 (version 50).",
+   "parameters": {
+    "selector": {
+     "type": "string",
+     "required": true,
+     "description": "The wave's selector."
+    },
+    "mode": {
+     "type": "string",
+     "required": true,
+     "description": "compiled or standing."
+    },
+    "line": {
+     "type": "string",
+     "required": true,
+     "description": "platform or domain."
+    },
+    "close_bar": {
+     "type": "string",
+     "required": true,
+     "description": "The close bar."
+    },
+    "stop_condition": {
+     "type": "string",
+     "required": true,
+     "description": "The stop condition."
+    },
+    "baseline": {
+     "type": "string",
+     "required": true,
+     "description": "The baseline."
+    },
+    "write_paths": {
+     "type": {
+      "array": "string"
+     },
+     "required": true,
+     "description": "The write paths."
+    },
+    "first_units": {
+     "type": {
+      "array": "string"
+     },
+     "required": true,
+     "description": "The first units."
+    }
+   },
+   "returns": "integer",
+   "answer_bytes": 64,
+   "sql": "SELECT length(CAST(replace(replace(replace(replace(replace(replace(replace(:selector, '\\', '\\\\'), '|', '\\|'), char(13) || char(10), ' '), char(13), ' '), char(10), ' '), '<!--', '<\\!--'), '-->', '--\\>') AS BLOB)) + length(CAST(replace(replace(replace(replace(replace(replace(replace(:mode, '\\', '\\\\'), '|', '\\|'), char(13) || char(10), ' '), char(13), ' '), char(10), ' '), '<!--', '<\\!--'), '-->', '--\\>') AS BLOB)) + length(CAST(replace(replace(replace(replace(replace(replace(replace(:line, '\\', '\\\\'), '|', '\\|'), char(13) || char(10), ' '), char(13), ' '), char(10), ' '), '<!--', '<\\!--'), '-->', '--\\>') AS BLOB)) + length(CAST(replace(replace(replace(replace(replace(replace(replace(:close_bar, '\\', '\\\\'), '|', '\\|'), char(13) || char(10), ' '), char(13), ' '), char(10), ' '), '<!--', '<\\!--'), '-->', '--\\>') AS BLOB)) + length(CAST(replace(replace(replace(replace(replace(replace(replace(:stop_condition, '\\', '\\\\'), '|', '\\|'), char(13) || char(10), ' '), char(13), ' '), char(10), ' '), '<!--', '<\\!--'), '-->', '--\\>') AS BLOB)) + length(CAST(replace(replace(replace(replace(replace(replace(replace(:baseline, '\\', '\\\\'), '|', '\\|'), char(13) || char(10), ' '), char(13), ' '), char(10), ' '), '<!--', '<\\!--'), '-->', '--\\>') AS BLOB)) + length(CAST(replace(replace(replace(replace(replace(replace(replace(coalesce((SELECT group_concat(value, ', ') FROM json_each(:write_paths)), ''), '\\', '\\\\'), '|', '\\|'), char(13) || char(10), ' '), char(13), ' '), char(10), ' '), '<!--', '<\\!--'), '-->', '--\\>') AS BLOB)) + length(CAST(replace(replace(replace(replace(replace(replace(replace(coalesce((SELECT group_concat(value, ', ') FROM json_each(:first_units)), ''), '\\', '\\\\'), '|', '\\|'), char(13) || char(10), ' '), char(13), ' '), char(10), ' '), '<!--', '<\\!--'), '-->', '--\\>') AS BLOB))"
+  },
+  "sql_list_size": {
+   "kind": "sql",
+   "description": "The number of items of a list of strings, as open_wave bounds write_paths and first_units (version 50).",
+   "parameters": {
+    "list": {
+     "type": {
+      "array": "string"
+     },
+     "required": true,
+     "description": "The list."
+    }
+   },
+   "returns": "integer",
+   "answer_bytes": 64,
+   "sql": "SELECT count(*) FROM json_each(:list)"
+  },
+  "sql_list_widest": {
+   "kind": "sql",
+   "description": "The UTF-8 bytes of the longest item of a list of strings, 0 for none, as open_wave bounds each write path and first unit (version 50).",
+   "parameters": {
+    "list": {
+     "type": {
+      "array": "string"
+     },
+     "required": true,
+     "description": "The list."
+    }
+   },
+   "returns": "integer",
+   "answer_bytes": 64,
+   "sql": "SELECT coalesce(max(length(CAST(value AS BLOB))), 0) FROM json_each(:list)"
+  },
+  "sql_wave_cap_room": {
+   "kind": "sql",
+   "description": "Room under the cap of a class of waves (platform standing 2, platform compiled 1, domain 1) less its active waves: not done, a unit ready or running; no line is platform. With unit, the class of its wave, 1 when that wave is done, absent or active (version 50).",
+   "parameters": {
+    "mode": {
+     "type": {
+      "value_type": "wave_mode"
+     },
+     "required": false,
+     "description": "compiled or standing."
+    },
+    "line": {
+     "type": {
+      "value_type": "wave_line"
+     },
+     "required": false,
+     "description": "platform or domain."
+    },
+    "unit": {
+     "type": {
+      "ref": "unit"
+     },
+     "required": false,
+     "description": "A unit whose wave would turn active."
+    }
+   },
+   "returns": "integer",
+   "answer_bytes": 64,
+   "sql": "SELECT iif(q.skip = 1, 1, (CASE q.cls WHEN 'domain' THEN 1 WHEN 'platform:compiled' THEN 1 ELSE 2 END) - (SELECT count(*) FROM object_wave AS w WHERE (w.state <> 'done' AND EXISTS (SELECT 1 FROM object_unit AS u WHERE u.state IN ('ready', 'running') AND (json_extract(u.wave_ref, '$.native_key') = w._key OR (u.wave_ref IS NULL AND json_extract(u.intent, '$.native_key') = json_extract(w.intent, '$.native_key') AND u.wave = w.number)))) AND CASE WHEN coalesce(w.line, 'platform') = 'domain' THEN 'domain' WHEN coalesce(w.mode, iif(coalesce(w.plan_digest, '') <> '', 'compiled', 'standing')) = 'compiled' THEN 'platform:compiled' ELSE 'platform:standing' END = q.cls)) FROM (SELECT iif(:unit IS NULL, 0, iif(t.k IS NULL OR t.active, 1, 0)) AS skip, iif(:unit IS NULL, CASE WHEN coalesce(:line, 'platform') = 'domain' THEN 'domain' WHEN coalesce(:mode, 'standing') = 'compiled' THEN 'platform:compiled' ELSE 'platform:standing' END, t.cls) AS cls FROM (SELECT 1 AS one) AS o LEFT JOIN (SELECT t._key AS k, CASE WHEN coalesce(t.line, 'platform') = 'domain' THEN 'domain' WHEN coalesce(t.mode, iif(coalesce(t.plan_digest, '') <> '', 'compiled', 'standing')) = 'compiled' THEN 'platform:compiled' ELSE 'platform:standing' END AS cls, (t.state <> 'done' AND EXISTS (SELECT 1 FROM object_unit AS a WHERE a.state IN ('ready', 'running') AND (json_extract(a.wave_ref, '$.native_key') = t._key OR (a.wave_ref IS NULL AND json_extract(a.intent, '$.native_key') = json_extract(t.intent, '$.native_key') AND a.wave = t.number)))) AS active, t.write_paths AS write_paths FROM object_unit AS m JOIN object_wave AS t ON (json_extract(m.wave_ref, '$.native_key') = t._key OR (m.wave_ref IS NULL AND json_extract(m.intent, '$.native_key') = json_extract(t.intent, '$.native_key') AND m.wave = t.number)) WHERE m._key = json_extract(:unit, '$.native_key') AND t.state <> 'done' ORDER BY t._key LIMIT 1) AS t ON 1) AS q"
+  },
+  "sql_wave_key": {
+   "kind": "sql",
+   "description": "The native key of a wave id, as open_wave checks selector against it (version 50).",
+   "parameters": {
+    "wave": {
+     "type": {
+      "ref": "wave"
+     },
+     "required": true,
+     "description": "The wave."
+    }
+   },
+   "returns": "string",
+   "answer_bytes": 256,
+   "sql": "SELECT json_extract(:wave, '$.native_key')"
+  },
+  "sql_wave_paths_overlap": {
+   "kind": "sql",
+   "description": "Active waves whose write_paths overlap write_paths, or with unit those of its wave, compared as sql_write_set_overlap compares; 0 when that wave is done, absent or active (version 50).",
+   "parameters": {
+    "write_paths": {
+     "type": {
+      "array": "string"
+     },
+     "required": false,
+     "description": "The paths of a wave to open."
+    },
+    "unit": {
+     "type": {
+      "ref": "unit"
+     },
+     "required": false,
+     "description": "A unit whose wave would turn active."
+    }
+   },
+   "returns": "integer",
+   "answer_bytes": 64,
+   "sql": "SELECT count(*) FROM object_wave AS w WHERE (w.state <> 'done' AND EXISTS (SELECT 1 FROM object_unit AS u WHERE u.state IN ('ready', 'running') AND (json_extract(u.wave_ref, '$.native_key') = w._key OR (u.wave_ref IS NULL AND json_extract(u.intent, '$.native_key') = json_extract(w.intent, '$.native_key') AND u.wave = w.number)))) AND EXISTS (SELECT 1 FROM json_each(w.write_paths) AS y JOIN json_each(coalesce(iif(:unit IS NULL, :write_paths, (SELECT iif(t.active, NULL, t.write_paths) FROM (SELECT t._key AS k, CASE WHEN coalesce(t.line, 'platform') = 'domain' THEN 'domain' WHEN coalesce(t.mode, iif(coalesce(t.plan_digest, '') <> '', 'compiled', 'standing')) = 'compiled' THEN 'platform:compiled' ELSE 'platform:standing' END AS cls, (t.state <> 'done' AND EXISTS (SELECT 1 FROM object_unit AS a WHERE a.state IN ('ready', 'running') AND (json_extract(a.wave_ref, '$.native_key') = t._key OR (a.wave_ref IS NULL AND json_extract(a.intent, '$.native_key') = json_extract(t.intent, '$.native_key') AND a.wave = t.number)))) AS active, t.write_paths AS write_paths FROM object_unit AS m JOIN object_wave AS t ON (json_extract(m.wave_ref, '$.native_key') = t._key OR (m.wave_ref IS NULL AND json_extract(m.intent, '$.native_key') = json_extract(t.intent, '$.native_key') AND m.wave = t.number)) WHERE m._key = json_extract(:unit, '$.native_key') AND t.state <> 'done' ORDER BY t._key LIMIT 1) AS t)), '[]')) AS x WHERE (x.value = y.value OR (x.value LIKE '%/**' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) OR (y.value LIKE '%/**' AND substr(x.value, 1, length(y.value) - 2) = substr(y.value, 1, length(y.value) - 2))))"
+  },
   "sql_write_set_overlap": {
    "kind": "sql",
    "description": "Pairs of units of different intents in the states draft, ready, running, accepted and stopped, each with a non-empty write set, that hold the same pattern or one's pattern is a directory of the other's path; each row names the two units' states; at most 50 rows (version 38).",
@@ -16683,6 +17370,9 @@
     "sql_check_host",
     "sql_ci_flow",
     "sql_cost_by_role",
+    "sql_handover_bytes",
+    "sql_list_size",
+    "sql_list_widest",
     "sql_merge_clearance",
     "sql_merge_flow",
     "sql_merge_queue",
@@ -16697,7 +17387,10 @@
     "sql_units_owing_use",
     "sql_waste",
     "sql_wave_brief",
+    "sql_wave_cap_room",
     "sql_wave_exceptions",
+    "sql_wave_key",
+    "sql_wave_paths_overlap",
     "sql_wave_result",
     "sql_work_brief",
     "sql_write_set_overlap"
@@ -16842,6 +17535,9 @@
     "sql_check_host",
     "sql_ci_flow",
     "sql_cost_by_role",
+    "sql_handover_bytes",
+    "sql_list_size",
+    "sql_list_widest",
     "sql_merge_clearance",
     "sql_merge_flow",
     "sql_merge_queue",
@@ -16856,9 +17552,59 @@
     "sql_units_owing_use",
     "sql_waste",
     "sql_wave_brief",
+    "sql_wave_cap_room",
     "sql_wave_exceptions",
+    "sql_wave_key",
+    "sql_wave_paths_overlap",
     "sql_wave_result",
     "sql_work_brief",
+    "sql_write_set_overlap"
+   ]
+  },
+  {
+   "principal": "agent",
+   "role": "design_lead",
+   "scope": {},
+   "read": [
+    "account",
+    "agent_session",
+    "automation_rule",
+    "check_run",
+    "credit_pool",
+    "criterion",
+    "decision",
+    "eval_run",
+    "finding",
+    "hold",
+    "host",
+    "install",
+    "installed_artifact",
+    "intent",
+    "merge",
+    "owner_word",
+    "principle",
+    "question",
+    "repository",
+    "request",
+    "review",
+    "run",
+    "trunk",
+    "unit",
+    "wave"
+   ],
+   "derive": [],
+   "actions": [
+    "answer_question",
+    "ask_question",
+    "open_finding",
+    "plan_finding_as_intent",
+    "record_decision",
+    "see_finding_again",
+    "withdraw_question"
+   ],
+   "functions": [
+    "sql_open_questions",
+    "sql_open_sessions",
     "sql_write_set_overlap"
    ]
   },
