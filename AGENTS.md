@@ -4,7 +4,7 @@ Start at `map.json` (components, entries, specs, tests) and `README.md`. This re
 
 ## The check
 
-Run through `ap check <worktree>` before pushing (`specs/ap/check.md`); it routes `./check` (or any Cargo command after `--`) to the PC check host when configured and free, else queues on `/var/lib/agent-platform/build.lock` on this host (never run bare `./check` when `ap check` is available, and never wrap `ap check` or `./check` in `flock`):
+Run through `ap check <worktree>` before pushing (`specs/ap/check.md`); it routes `./check` (or any Cargo command after `--`) to the PC check host through a bounded FIFO slot queue (default `max_slots=3`, `cargo_jobs=6`) when configured and admitted, else queues on `/var/lib/agent-platform/build.lock` on this host (never run bare `./check` when `ap check` is available, and never wrap `ap check` or `./check` in `flock`):
 
 - `ap check <worktree> --timeout 2700`: full suite (`check: ok`); CI `rust` requires `python`, `lint`, `test`, `engine`.
 - `ap check <worktree> -- ./check content`: Python and shell steps, no Rust build (`check: ok (content)`); enough for `content/` or doc edits.
@@ -16,7 +16,7 @@ Run through `ap check <worktree>` before pushing (`specs/ap/check.md`); it route
 
 ## The command `ap`
 
-Active verbs (`ap --help`): `version`, `run`, `gate`, `review`, `unit`, `deliver`, `request`, `intent`, `status`, `work`, `policy`, `watch`, `check`, `fn`, `hook`, `orchestrate`, `measure`. Documented in `crates/ap/README.md` and `specs/ap/`. Keeps no registry of what Git, GitHub, Herdr, or the filesystem already list; grows only for a named domain use.
+Active verbs (`ap --help`): `version`, `run`, `gate`, `review`, `unit`, `deliver`, `request`, `intent`, `status`, `work`, `policy`, `watch`, `check`, `fn`, `hook`, `measure`, `orchestrate`, `evolve`, `merge`, `wave`, `program`, `lead`. Documented in `crates/ap/README.md` and `specs/ap/`. Keeps no registry of what Git, GitHub, Herdr, or the filesystem already list; grows only for a named domain use.
 
 ## Contracts you can break
 
