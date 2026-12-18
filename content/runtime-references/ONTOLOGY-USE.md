@@ -56,22 +56,22 @@ Full Id: `{"object_type","namespace":{"instance":"vps://palantirkc","account":"r
 | `record_approval_packet` | A unit's approval packet (time, digest) |
 | `open_wave`, `take_wave`, `block_wave`, `close_wave`, `record_decision`, `ask_question`, `answer_question`, `withdraw_question`, `upsert_repository` | Waves, questions |
 
-## 5. Refusals and recovery
+## 5. Refusals
 
-Fix `code`, `field`, `rule`, `hint`; never retry refused calls unchanged.
+Fix `code`, `field`, `rule`, `hint`; never retry unchanged.
 
-| Refusal | Cause & fix |
+| Refusal | Fix |
 | --- | --- |
 | Uncertain end / `after` | Retry exact body + `request_id` |
-| `request_id_reused` | New body needs new `request_id` |
-| `not_granted`, `role_not_admitted` | Missing/unlisted `role` |
-| `role_in_environment` | Unset `ONT_ROLE` before `ap` writes |
+| `request_id_reused` | New `request_id` |
+| `not_granted`, `role_not_admitted` | Set `role` |
+| `role_in_environment` | Unset `ONT_ROLE` for `ap` |
 | `not_the_lead` | Session != `lead_session` |
-| `invalid_parameter` / `submission_criteria` | Fix invalid field or `failed` criterion |
-| `revision_conflict` | Key exists/concurrent update: re-read or pick new key |
-| `wrong_value_type` (`/where`) | Pass full Id in ref filter |
-| `result_too_large` | Narrow by `status` or ref filter |
-| `projection_stale` | Repair schema/projection mismatch |
-| `store_busy` | Retry after short wait (`ap` retries) |
+| `invalid_parameter` / `submission_criteria` | Fix field / `failed` criterion |
+| `revision_conflict` | Re-read or new key |
+| `wrong_value_type` | Full Id in ref filter |
+| `result_too_large` | Narrow filter |
+| `projection_stale` | Repair schema |
+| `store_busy` | Wait & retry |
 
-Reconnect `ont` MCP after engine installs (`BUILD-AND-DELIVERY.md` section 5). Backups: `backup/` beside the store (authorized Lead restores only). Archival: `ap-store-archive`, `ap-storage-check`, `docs/adr/ADR-001-storage-scaling-osv2-cloudsql.md`.
+Reconnect `ont` MCP after engine installs (`BUILD-AND-DELIVERY.md` s5). Backups: `backup/`. Archival: `ap-store-archive`, `ap-storage-check`.

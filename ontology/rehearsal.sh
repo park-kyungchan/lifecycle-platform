@@ -1520,6 +1520,12 @@ for added in (["/value_types/" + n for n in ("wave_mode", "wave_line", "wave_sel
               + ["/functions/" + n for n in ADDED_50] + ["/action_types/" + n for n in CODES_50] + ["/grants"]):
     assert added in pointers_50, (added, plan_50)
 rows_49 = {k: fields_of(oid("unit", k)) for k in ("x-ready", "x-stop", "y-draft")}
+SCHEMA_50 = STORE.parent / "work50.schema.json"
+SCHEMA_50.write_text(json.dumps(schema_50, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+inst_only_50 = ok(["schema", "install", str(SCHEMA_50)])["result"]
+assert inst_only_50["version"] == 50 and inst_only_50["breaking"] is False, inst_only_50
+plan_51 = ok(["schema", "plan", str(SCHEMA)])
+assert plan_51["from"]["version"] == 50 and plan_51["to"]["version"] == 51 and plan_51["breaking"] is False and plan_51["uncovered"] == [], plan_51
 inst_50 = ok(["schema", "install", str(SCHEMA)])["result"]
 assert inst_50["version"] == 51 and inst_50["breaking"] is False, inst_50
 assert migrate(49, 50)[:2] == (0, {"carried": 0, "already": 0, "without_role": 0})
@@ -1763,8 +1769,8 @@ assert fn("sql_first_units_valid", {"list": ["a\x00bad!"]}, "lead") == 0
 assert fn("sql_first_units_valid", {"list": ["ok-1.2_x"]}, "lead") == 1
 
 # Depth JSON validation & parity between sql_design_depth and sql_design_depth_level.
-for bad_j in ('["rehearsal-v47",]', '["rehearsal-v47", 1]', '{}', '"rehearsal-v47"'):
-    assert fn("sql_design_depth_level", {"intent": intent_x, "intents": bad_j, "paths": '["docs/x.md"]'}, "design_lead") == 0, bad_j
+for bad_j in ('["rehearsal-v47",]', '["rehearsal-v47", 1]', "['rehearsal-v47']", '["rehearsal-v47", /* c */]', '["rehearsal-v47"]\x00junk', '{}', '"rehearsal-v47"'):
+    assert fn("sql_design_depth_level", {"intent": intent_x, "intents": bad_j, "paths": '["docs/x.md"]'}, "design_lead") == 0, repr(bad_j)
 assert fn("sql_design_depth_level", {"intent": intent_x, "intents": '\t["rehearsal-v47"]\n', "paths": '["docs/x.md"]'}, "design_lead") >= 1
 assert fn("sql_design_depth_level", {"intent": intent_x, "intents": '["rehearsal-v47"]', "paths": '["docs/x.md"]', "method": True}, "design_lead") == d_m["level"]
 
@@ -1786,9 +1792,10 @@ forest_sc = fn("sql_design_forest", {"intent": "rehearsal-v47"}, "lead")
 assert forest_sc[1]["row"].startswith("* rehearsal-v47 "), forest_sc[1]
 assert len(json.dumps(forest_sc)) < 4000, len(json.dumps(forest_sc))
 
-# wave_handover view renders cleanly for a selector.
-wh = ok(["render"], body={"view": "wave_handover", "args": {"selector": fields_of(wave_p1)["selector"]}})
-assert wh["status"] == "ok", wh
+# wave_handover view renders cleanly for a selector and includes its selector text.
+sel_p1 = fields_of(wave_p1)["selector"]
+wh = ok(["render"], body={"view": "wave_handover", "args": {"selector": sel_p1}})
+assert wh["status"] == "ok" and sel_p1 in json.dumps(wh), wh
 
 # sql_design_amendments checks: newest first, clamped to <=10, statement_bytes preserved, includes unit membership.
 for idx in range(11):
