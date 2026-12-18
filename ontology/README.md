@@ -3331,6 +3331,46 @@ install and the migration, a draft of the intent is readied by `ready_unit` appl
 `add_unit` and `approve_unit` applied as `dispatch` are refused `not_granted`. The last line of standard output of the
 rehearsal is `v48 ont-sql rehearsal: ok`.
 
+## Version 49: the author family of a Dependabot pull request
+Version 48 remains pinned at
+`2b7463cfbaffa0290b1318b31674aab0a4efdace:ontology/work.schema.json`,
+sha256 `aa51019bfaedb01b233db85f5ead3729337f91795f3130a1b6ea0c04d5d81b01`.
+Version 49 adds one value to one value type. Why: a review of a Dependabot pull request has no model family as its
+author, so without a value for it `request_merge`'s `review_same_family` refused every such review
+(`specs/ap/merge.md` R2). The value names Dependabot alone, not bots in general: a bot that is not Dependabot is not
+admitted by it. Every value type not named below, every object type, link type, action type, view, source, function,
+grant and criterion reads as on version 48 in canonical JSON; `version` is `49`.
+
+1. **`model_family`** gains the value `dependabot`, appended last: `anthropic`, `google`, `openai`, `dependabot`.
+   The change is additive: no value is renamed or removed, and every property and parameter of the type
+   (`review.family` and `review.author_family`, and the parameters `family` and `author_family` of
+   `start_unit_review` that set them; `carry_review` copies both from the carried review) admits it as it admits the
+   other three.
+2. **Who records it.** Only `ap review start`'s identity check of a Dependabot pull request (the unit
+   `wd-dependabot-admission`) records `author_family` `dependabot`, after it has checked that the pull request's author
+   is Dependabot. No model maps to the value (the family function of `specs/ap/review.md` R5 maps none to it), so it is
+   never a reviewer's `family`.
+3. **`request_merge`** is unchanged: `review_same_family` passes a review that records both families when they differ,
+   so a review with `author_family` `dependabot` and any model family as `family` passes it.
+
+### What the store does not check
+- That a review recorded with `author_family` `dependabot` is of a pull request Dependabot opened: `ap` checks the
+  author before it records the value; no criterion reads the pull request's author.
+- That `family` is never `dependabot`: no model maps to it, so `ap` never records it there.
+
+### The migration and the rehearsal
+`ont schema plan` from version 48 is non-breaking and names `/value_types/model_family` only, at 0 heads; the stored
+rows of every object read the same before and after. `ontology/migrate` knows version 49 (`HIGHEST = 49`,
+`49: empty_step`): there is no row to carry; `48 49` prints `{"carried": 0, "already": 0, "without_role": 0}` and
+`49 50` exits 2 (`unknown_pair`). `ontology/rehearsal.sh` installs `work@49`. The schema of version 48 is this file
+without the value above; the rehearsal holds its bytes to the sha256 pinned above, section 24 installs it, and the
+schema of version 47 is read from it. Its section 25, in the scratch store of section 24 at version 48: the plan of
+version 49 is not breaking and names the value type only; after the install a unit's row reads as before it and the
+migration carries nothing; a review recorded with `author_family` `dependabot` and `family` `openai` (and one with
+`family` `anthropic`) passes `request_merge`'s `review_same_family`; `start_unit_review` with a family value the
+schema does not hold (`bot`, as `author_family` or as `family`) is refused `invalid_parameter`. The last line of
+standard output of the rehearsal is `v49 ont-sql rehearsal: ok`.
+
 ## Domain corpus
 `ontology/corpus.schema.json` declares the separate `corpus` domain (version 1, in the `work` schema's namespace) for
 public corpus custody and operational decisions (`publication` indexed from `palantir/index/items.jsonl` and

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fast ont-sql v48 schema rehearsal for ontology/work.schema.json.
+# Fast ont-sql v49 schema rehearsal for ontology/work.schema.json.
 # Usage: bash ontology/rehearsal.sh /path/to/ont
 set -euo pipefail
 [[ $# == 1 ]] || { echo 'usage: rehearsal.sh /path/to/ont' >&2; exit 2; }
@@ -75,7 +75,7 @@ def created(res, kind):
     return next(e["id"] for e in res["edits"] if e["id"]["object_type"] == kind and e["change"] == "initial")
 
 
-# 1. Seed roles.json from deploy/roles.json and install work@48 into the fresh ont-sql store.
+# 1. Seed roles.json from deploy/roles.json and install work@49 into the fresh ont-sql store.
 all_roles = sorted(json.loads(ROLES_SRC.read_text(encoding="utf-8"))["principals"]["uid:0"])
 principals = {"uid:0": all_roles}
 if os.geteuid() != 0:
@@ -84,12 +84,12 @@ if os.geteuid() != 0:
 (STORE / "roles.json").chmod(0o644)
 
 schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
-assert schema["version"] == 48, schema["version"]
+assert schema["version"] == 49, schema["version"]
 inst = ok(["schema", "install", str(SCHEMA)])
-assert inst["result"]["domain"] == "work" and inst["result"]["version"] == 48 and (STORE / "work.sqlite").is_file(), inst
+assert inst["result"]["domain"] == "work" and inst["result"]["version"] == 49 and (STORE / "work.sqlite").is_file(), inst
 
 desc = ok(["describe"])
-assert desc["schema"]["work"]["version"] == 48
+assert desc["schema"]["work"]["version"] == 49
 assert len(desc["result"]["object_types"]) == len(schema["object_types"])
 assert len(desc["result"]["action_types"]) == len(schema["action_types"])
 
@@ -901,8 +901,23 @@ apply("lift_hold", "n-lift-unit", {"hold": hold_unit, "reason": "Answered.", "ow
 after = next_units("watch")
 assert (after["n-f"]["decision"], after["n-k"]["constraint"], after["n-k"]["blocker"]) == ("start_now", "write_set_wait", "n-f"), after
 
-# The schema of version 47: this file less the grant of version 48 (section 24), held to the bytes ontology/README.md
-# pins for version 47. Section 23 installs it.
+# The schema of version 48: this file less the model family of version 49 (section 25), held to the bytes
+# ontology/README.md pins for version 48. Section 24 installs it.
+def before_49(s):
+    b = json.loads(json.dumps(s))
+    b["version"] = 48
+    b["value_types"]["model_family"]["enum"].remove("dependabot")
+    return b
+
+
+schema_48 = before_49(schema)
+SCHEMA_48 = STORE.parent / "work48.schema.json"
+schema_48_text = json.dumps(schema_48, indent=1, ensure_ascii=False) + "\n"
+assert hashlib.sha256(schema_48_text.encode()).hexdigest() == "aa51019bfaedb01b233db85f5ead3729337f91795f3130a1b6ea0c04d5d81b01"
+SCHEMA_48.write_text(schema_48_text, encoding="utf-8")
+
+# The schema of version 47: the schema of version 48 less the grant of version 48 (section 24), held to the bytes
+# ontology/README.md pins for version 47. Section 23 installs it.
 def before_48(s):
     b = json.loads(json.dumps(s))
     b["version"] = 47
@@ -912,7 +927,7 @@ def before_48(s):
     return b
 
 
-schema_47 = before_48(schema)
+schema_47 = before_48(schema_48)
 SCHEMA_47 = STORE.parent / "work47.schema.json"
 schema_47_text = json.dumps(schema_47, indent=1, ensure_ascii=False) + "\n"
 assert hashlib.sha256(schema_47_text.encode()).hexdigest() == "6553f2634d156d598dfe078edc20bacf88e490359dda2f69e3ceca92da273f7b"
@@ -1333,16 +1348,15 @@ assert exceptions("rehearsal-7", NOW + 3600) == []
 
 # 24. work@48: the role dispatch gains ready_unit, so `ap work` readies the drafts of a compiled wave without a Lead
 # (specs/ap/work.md R30); it gains neither add_unit nor approve_unit. Over the store above (version 47), `ont schema plan`
-# of this file changes /grants only and is not breaking; `ontology/migrate <store> 47 48` carries nothing and 48 49 is
-# refused. As dispatch, ready_unit readies a draft of the wave; add_unit and approve_unit are refused not_granted.
-plan_48 = ok(["schema", "plan", str(SCHEMA)])
+# of version 48 changes /grants only and is not breaking; `ontology/migrate <store> 47 48` carries nothing. As
+# dispatch, ready_unit readies a draft of the wave; add_unit and approve_unit are refused not_granted.
+plan_48 = ok(["schema", "plan", str(SCHEMA_48)])
 assert plan_48["breaking"] is False and plan_48["uncovered"] == [], plan_48
 assert [c["pointer"] for c in plan_48["changes"]] == ["/grants"], plan_48
 assert all(c["breaking"] is False and c["heads"] == 0 for c in plan_48["changes"]), plan_48
-inst_48 = ok(["schema", "install", str(SCHEMA)])["result"]
+inst_48 = ok(["schema", "install", str(SCHEMA_48)])["result"]
 assert inst_48["version"] == 48 and inst_48["breaking"] is False, inst_48
 assert migrate(47, 48)[:2] == (0, {"carried": 0, "already": 0, "without_role": 0})
-assert migrate(48, 49)[:2] == (2, {"status": "unknown_pair"})
 assert ok(["describe"])["schema"]["work"]["version"] == 48
 dispatch_grant = next(g for g in schema["grants"] if g.get("role") == "dispatch")
 assert "ready_unit" in dispatch_grant["actions"] and not {"add_unit", "approve_unit"} & set(dispatch_grant["actions"]), dispatch_grant
@@ -1365,5 +1379,41 @@ if os.geteuid() == 0:
 else:
     with open(os.environ.get("CHECK_SKIPS") or os.devnull, "a", encoding="utf-8") as skips: skips.write("rehearsal-actor-role\n")
 
-print("v48 ont-sql rehearsal: ok")
+# 25. work@49: the value type model_family gains `dependabot`, the author family `ap review start` records for a
+# Dependabot pull request (the unit wd-dependabot-admission); no model maps to it. Over the store above (version 48),
+# `ont schema plan` of this file names the value type only, at 0 heads, and is not breaking; the rows read the same
+# after the install, `ontology/migrate <store> 48 49` carries nothing and 49 50 is refused. A review recorded with
+# author_family `dependabot` and family `openai` passes request_merge's review_same_family; a family value the schema
+# does not hold is still refused, as either family.
+plan_49 = ok(["schema", "plan", str(SCHEMA)])
+assert plan_49["breaking"] is False and plan_49["uncovered"] == [], plan_49
+assert [c["pointer"] for c in plan_49["changes"]] == ["/value_types/model_family"], plan_49
+assert all(c["breaking"] is False and c["heads"] == 0 for c in plan_49["changes"]), plan_49
+rows_48 = {k: fields_of(oid("unit", k)) for k in ("y-draft",)}
+inst_49 = ok(["schema", "install", str(SCHEMA)])["result"]
+assert inst_49["version"] == 49 and inst_49["breaking"] is False, inst_49
+assert migrate(48, 49)[:2] == (0, {"carried": 0, "already": 0, "without_role": 0})
+assert migrate(49, 50)[:2] == (2, {"status": "unknown_pair"})
+assert ok(["describe"])["schema"]["work"]["version"] == 49
+assert {k: fields_of(oid("unit", k)) for k in rows_48} == rows_48, rows_48
+assert schema["value_types"]["model_family"]["enum"] == ["anthropic", "google", "openai", "dependabot"], schema["value_types"]["model_family"]
+
+apply("declare_trunk", "dep-trunk", {"trunk": trunk_id, "repository": "owner/repo", "branch": "main", "tip": base_sha})
+for i, family in enumerate(["openai", "anthropic"]):
+    tag, pr, head = f"dep-{i}", 490 + i, f"{0xdeb000 + i:040x}"
+    rev = admission_review(tag, pr, head, family, "dependabot", None)
+    got = fields_of(rev)
+    assert (got["author_family"], got["family"]) == ("dependabot", family), got
+    made = created(apply("request_merge", f"{tag}-mreq", merge_body(tag, pr, head, rev)["parameters"]), "merge")
+    assert made["object_type"] == "merge", (tag, made)
+for i, (family, author_family) in enumerate([("openai", "bot"), ("bot", "dependabot")]):
+    refused(["action", "apply", "--client", "rehearsal"], "invalid_parameter", now=tick(),
+            body={"action_type": "start_unit_review", "request_id": f"dep-bad-{i}", "agent": "rehearsal",
+                  "session": "rehearsal-dispatch", "role": "dispatch",
+                  "parameters": {"kind": "packet", "repository": "owner/repo", "pull_request": 495 + i,
+                                 "head": f"{0xdeb100 + i:040x}", "model": "fixture-model", "effort": "high",
+                                 "prompt": f"/tmp/dep-bad-{i}.md", "prompt_sha256": "d" * 64, "round": 1,
+                                 "family": family, "author_family": author_family}})
+
+print("v49 ont-sql rehearsal: ok")
 PY
