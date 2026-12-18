@@ -3788,7 +3788,10 @@ fn r7_up_to_date_takes_no_evidence_from_a_skipped_run() {
         ),
         (
             "only-skipped",
-            vec![run("SKIPPED", "2026-12-10T14:09:38Z", 1)],
+            vec![
+                run("SKIPPED", "2026-12-10T14:09:38Z", 1),
+                run("SKIPPED", "2026-12-10T14:14:26Z", 2),
+            ],
             false,
         ),
     ];
@@ -3809,6 +3812,12 @@ fn r7_up_to_date_takes_no_evidence_from_a_skipped_run() {
         assert_eq!(bed.store.merges[&m]["mode"], "up_to_date", "{}", out.value);
         let outcome = &bed.store.merges[&m]["outcome"];
         assert_eq!(outcome == "landed", landed, "{label}: {}", out.value);
+        if !landed {
+            // Waited for to the bound, not failed at once.
+            let merge = &bed.store.merges[&m];
+            assert_eq!(merge["check_conclusion"], "timed_out", "{label}: {merge}");
+            assert_eq!(merge["detail"], "check_time", "{label}: {merge}");
+        }
     }
 }
 
