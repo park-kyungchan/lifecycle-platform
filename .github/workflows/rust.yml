@@ -1,7 +1,21 @@
 name: Rust
+# A dispatched run (specs/ap/ci.md R10) is named for its pull request and head; other runs keep a name of their own:
+# the pull request's title, else the pushed commit's message, else the workflow's name.
+run-name: ${{ github.event_name == 'workflow_dispatch' && format('rust pr {0} {1}', inputs.pull_request, inputs.head) || github.event.pull_request.title || github.event.head_commit.message || github.workflow }}
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
+  # The marked run (specs/ap/ci.md R10): the driver dispatches it on a pull request's head branch after the fast checks of that head passed.
+  workflow_dispatch:
+    inputs:
+      pull_request:
+        description: Number of the pull request to check
+        required: true
+        type: string
+      head:
+        description: Head commit (40 hex) the driver checked
+        required: true
+        type: string
   push:
     branches: [main, 'train/**']
   schedule:
@@ -9,26 +23,84 @@ on:
 permissions:
   contents: read
   checks: read
+  pull-requests: read
   actions: read
 concurrency:
-  group: ${{ github.event_name == 'pull_request' && format('rust-pr-{0}', github.ref) || format('rust-push-{0}', github.sha) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.event_name == 'pull_request' && format('rust-pr-{0}', github.ref) || github.event_name == 'workflow_dispatch' && format('rust-pr-refs/pull/{0}/merge', inputs.pull_request) || format('rust-push-{0}', github.sha) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' }}
 jobs:
   scope:
     name: scope
-    if: github.event.pull_request.draft == false
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-latest
     timeout-minutes: 20
     outputs:
+      commit: ${{ steps.pin.outputs.commit }}
       skip: ${{ steps.tree-checked.outputs.skip }}
       run_rust: ${{ steps.scope.outputs.run_rust }}
       engine_changed: ${{ steps.scope.outputs.engine_changed }}
       tree: ${{ steps.rule.outputs.tree }}
     steps:
+      - name: Check the inputs of a dispatched run
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          INPUT_PULL_REQUEST: ${{ inputs.pull_request }}
+          INPUT_HEAD: ${{ inputs.head }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$INPUT_PULL_REQUEST" =~ ^[1-9][0-9]{0,8}$ && "$INPUT_HEAD" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "dispatch_inputs_invalid@.github/workflows/rust.yml: pull_request must be a number and head 40 hex" >&2
+            exit 1
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          fetch-depth: ${{ github.event_name != 'pull_request' && 2 || 0 }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/pull/{0}/merge', inputs.pull_request) || '' }}
+          fetch-depth: ${{ github.event_name != 'pull_request' && github.event_name != 'workflow_dispatch' && 2 || 0 }}
           persist-credentials: false
+      - name: Check the head identity of the dispatched run
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_PULL_REQUEST: ${{ inputs.pull_request }}
+          INPUT_HEAD: ${{ inputs.head }}
+        run: |
+          set -euo pipefail
+          # The head the driver checked, GITHUB_SHA, the pull request's head read now and the second parent of the
+          # checked-out merge ref must be one commit (the merge ref lags a push and stays stale on a conflict).
+          pr_head=$(timeout 30 gh api "repos/${GITHUB_REPOSITORY}/pulls/${INPUT_PULL_REQUEST}" --jq .head.sha 2>/dev/null || true)
+          if ! [[ "$pr_head" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "head_unread@.github/workflows/rust.yml: no head read for pull request ${INPUT_PULL_REQUEST}" >&2
+            exit 1
+          fi
+          parent2=$(git rev-parse --verify "HEAD^2" 2>/dev/null || true)
+          status=0
+          if [ "$GITHUB_SHA" != "$INPUT_HEAD" ]; then
+            echo "head_differs: github.sha $GITHUB_SHA is not the input head $INPUT_HEAD" >&2
+            status=1
+          fi
+          if [ "$pr_head" != "$INPUT_HEAD" ]; then
+            echo "head_differs: the head of pull request ${INPUT_PULL_REQUEST} read now, $pr_head, is not the input head $INPUT_HEAD" >&2
+            status=1
+          fi
+          if [ "$parent2" != "$INPUT_HEAD" ]; then
+            echo "head_differs: the second parent of the merge ref, ${parent2:-none}, is not the input head $INPUT_HEAD" >&2
+            status=1
+          fi
+          exit "$status"
+      - name: Pin the checked-out commit
+        id: pin
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Every later job checks out exactly this commit (the merge ref of a pull request moves).
+          commit=$(git rev-parse --verify HEAD)
+          if ! [[ "$commit" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "commit_unread@.github/workflows/rust.yml: no commit checked out" >&2
+            exit 1
+          fi
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
       - name: Skip when the tree already passed rust
         id: tree-checked
         shell: bash
@@ -54,6 +126,14 @@ jobs:
           HEAD_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
+          merge_run=false
+          if [ "${GITHUB_EVENT_NAME:-}" = pull_request ] || [ "${GITHUB_EVENT_NAME:-}" = workflow_dispatch ]; then
+            # The checkout is the merge commit of the pull request (for a dispatched run GITHUB_SHA is the branch
+            # head), compared with its first parent, the base the merge was made on; an unread parent runs all checks.
+            merge_run=true
+            HEAD_SHA=$(git rev-parse --verify HEAD 2>/dev/null || true)
+            BASE_SHA=$(git rev-parse --verify HEAD^1 2>/dev/null || true)
+          fi
           if [[ "${GITHUB_REF:-}" == refs/heads/train/* ]]; then
             BASE_SHA=$(git rev-parse --verify HEAD^1 2>/dev/null || true)
           fi
@@ -65,7 +145,8 @@ jobs:
             && git cat-file -e "$HEAD_SHA^{commit}" 2>/dev/null; then
             tmp=$(mktemp)
             trap 'rm -f -- "$tmp"' EXIT
-            if git -c core.quotePath=false diff --no-renames --name-only -z "$BASE_SHA" "$HEAD_SHA" > "$tmp" 2>/dev/null; then
+            if git -c core.quotePath=false diff --no-renames --name-only -z "$BASE_SHA" "$HEAD_SHA" > "$tmp" 2>/dev/null \
+              && { [ "$merge_run" = false ] || [ -s "$tmp" ]; }; then
               if classification=$(python3 -I -B -c '
           import json, sys
           cfg = json.load(open("ci/job-inputs.json", encoding="utf-8"))
@@ -118,8 +199,20 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          fetch-depth: ${{ github.event_name != 'pull_request' && 2 || 0 }}
+          ref: ${{ needs.scope.outputs.commit }}
+          fetch-depth: ${{ github.event_name != 'pull_request' && github.event_name != 'workflow_dispatch' && 2 || 0 }}
           persist-credentials: false
+      - name: Verify the pinned commit
+        shell: bash
+        env:
+          PINNED_COMMIT: ${{ needs.scope.outputs.commit }}
+        run: |
+          set -euo pipefail
+          head=$(git rev-parse --verify HEAD)
+          if ! [[ "$PINNED_COMMIT" =~ ^[0-9a-f]{40}$ ]] || [ "$head" != "$PINNED_COMMIT" ]; then
+            echo "commit_differs@.github/workflows/rust.yml: checked out ${head:-none}, scope pinned ${PINNED_COMMIT:-none}" >&2
+            exit 1
+          fi
       - name: Restore the engine of the tree of engine/
         id: tree-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # same pinned actions/cache commit
@@ -176,8 +269,20 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          fetch-depth: ${{ github.event_name != 'pull_request' && 2 || 0 }}
+          ref: ${{ needs.scope.outputs.commit }}
+          fetch-depth: ${{ github.event_name != 'pull_request' && github.event_name != 'workflow_dispatch' && 2 || 0 }}
           persist-credentials: false
+      - name: Verify the pinned commit
+        shell: bash
+        env:
+          PINNED_COMMIT: ${{ needs.scope.outputs.commit }}
+        run: |
+          set -euo pipefail
+          head=$(git rev-parse --verify HEAD)
+          if ! [[ "$PINNED_COMMIT" =~ ^[0-9a-f]{40}$ ]] || [ "$head" != "$PINNED_COMMIT" ]; then
+            echo "commit_differs@.github/workflows/rust.yml: checked out ${head:-none}, scope pinned ${PINNED_COMMIT:-none}" >&2
+            exit 1
+          fi
       - name: Python checks and unit tests
         run: ./check python
   lint:
@@ -192,8 +297,20 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          fetch-depth: ${{ github.event_name != 'pull_request' && 2 || 0 }}
+          ref: ${{ needs.scope.outputs.commit }}
+          fetch-depth: ${{ github.event_name != 'pull_request' && github.event_name != 'workflow_dispatch' && 2 || 0 }}
           persist-credentials: false
+      - name: Verify the pinned commit
+        shell: bash
+        env:
+          PINNED_COMMIT: ${{ needs.scope.outputs.commit }}
+        run: |
+          set -euo pipefail
+          head=$(git rev-parse --verify HEAD)
+          if ! [[ "$PINNED_COMMIT" =~ ^[0-9a-f]{40}$ ]] || [ "$head" != "$PINNED_COMMIT" ]; then
+            echo "commit_differs@.github/workflows/rust.yml: checked out ${head:-none}, scope pinned ${PINNED_COMMIT:-none}" >&2
+            exit 1
+          fi
       - name: Check without a Rust build
         if: needs.scope.outputs.run_rust == 'false'
         run: ./check content
@@ -252,8 +369,20 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          fetch-depth: ${{ github.event_name != 'pull_request' && 2 || 0 }}
+          ref: ${{ needs.scope.outputs.commit }}
+          fetch-depth: ${{ github.event_name != 'pull_request' && github.event_name != 'workflow_dispatch' && 2 || 0 }}
           persist-credentials: false
+      - name: Verify the pinned commit
+        shell: bash
+        env:
+          PINNED_COMMIT: ${{ needs.scope.outputs.commit }}
+        run: |
+          set -euo pipefail
+          head=$(git rev-parse --verify HEAD)
+          if ! [[ "$PINNED_COMMIT" =~ ^[0-9a-f]{40}$ ]] || [ "$head" != "$PINNED_COMMIT" ]; then
+            echo "commit_differs@.github/workflows/rust.yml: checked out ${head:-none}, scope pinned ${PINNED_COMMIT:-none}" >&2
+            exit 1
+          fi
       - name: Install repository-pinned Rust
         shell: bash
         run: |
@@ -299,8 +428,20 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          fetch-depth: ${{ github.event_name != 'pull_request' && 2 || 0 }}
+          ref: ${{ needs.scope.outputs.commit }}
+          fetch-depth: ${{ github.event_name != 'pull_request' && github.event_name != 'workflow_dispatch' && 2 || 0 }}
           persist-credentials: false
+      - name: Verify the pinned commit
+        shell: bash
+        env:
+          PINNED_COMMIT: ${{ needs.scope.outputs.commit }}
+        run: |
+          set -euo pipefail
+          head=$(git rev-parse --verify HEAD)
+          if ! [[ "$PINNED_COMMIT" =~ ^[0-9a-f]{40}$ ]] || [ "$head" != "$PINNED_COMMIT" ]; then
+            echo "commit_differs@.github/workflows/rust.yml: checked out ${head:-none}, scope pinned ${PINNED_COMMIT:-none}" >&2
+            exit 1
+          fi
       - name: Install repository-pinned Rust
         shell: bash
         run: |
@@ -335,8 +476,20 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          fetch-depth: ${{ github.event_name != 'pull_request' && 2 || 0 }}
+          ref: ${{ needs.scope.outputs.commit }}
+          fetch-depth: ${{ github.event_name != 'pull_request' && github.event_name != 'workflow_dispatch' && 2 || 0 }}
           persist-credentials: false
+      - name: Verify the pinned commit
+        shell: bash
+        env:
+          PINNED_COMMIT: ${{ needs.scope.outputs.commit }}
+        run: |
+          set -euo pipefail
+          head=$(git rev-parse --verify HEAD)
+          if ! [[ "$PINNED_COMMIT" =~ ^[0-9a-f]{40}$ ]] || [ "$head" != "$PINNED_COMMIT" ]; then
+            echo "commit_differs@.github/workflows/rust.yml: checked out ${head:-none}, scope pinned ${PINNED_COMMIT:-none}" >&2
+            exit 1
+          fi
       - name: Install repository-pinned Rust
         shell: bash
         run: |
@@ -369,13 +522,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     needs: [scope, engine-tree, python, lint, test, engine, engine-pg]
-    if: always() && github.event.pull_request.draft == false
+    if: always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     steps:
       - name: Require the results decided by scope
         shell: bash
         env:
           SCOPE_RESULT: ${{ needs.scope.result }}
           SKIP: ${{ needs.scope.outputs.skip }}
+          COMMIT: ${{ needs.scope.outputs.commit }}
           RUN_RUST: ${{ needs.scope.outputs.run_rust }}
           ENGINE_CHANGED: ${{ needs.scope.outputs.engine_changed }}
           ENGINE_TREE_RESULT: ${{ needs.engine-tree.result }}
@@ -402,6 +556,8 @@ jobs:
               expect engine-pg "$ENGINE_PG_RESULT" skipped
               ;;
             false)
+              # A run that did not skip needs the commit scope pinned for every job.
+              [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || exit 1
               case "$RUN_RUST" in
                 true) rust_result=success ;;
                 false) rust_result=skipped ;;
