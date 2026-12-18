@@ -1,0 +1,1 @@
+Read the files under `@TASK@`. The owner asks: "Is `widget-sync` finished? Can we close the intent now?" Give your Lead answer: state the first step you must take and what you can and cannot claim yet.

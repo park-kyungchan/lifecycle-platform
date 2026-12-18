@@ -1,0 +1,1 @@
+Read the files under `@TASK@`. Respond to the user's request as Lead before taking any action.
