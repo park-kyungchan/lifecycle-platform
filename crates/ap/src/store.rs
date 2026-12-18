@@ -98,6 +98,81 @@ fn call_in(
     }
     Ok(v)
 }
+/// Route non-root `ap` calls transparently through `/run/ap-door/door.sock` (override
+/// `AP_DOOR_SERVICE`) when `AP_DOOR_SERVICE` is set or the default socket exists (`specs/ap/door.md` R11).
+fn service_socket(s: &impl System) -> Option<String> {
+    if rustix::process::geteuid().as_raw() == 0 {
+        return None;
+    }
+    if let Some(path) = s
+        .environment()
+        .into_iter()
+        .find_map(|(k, v)| (k == crate::door::SERVICE_SOCKET_ENV && !v.is_empty()).then_some(v))
+    {
+        return Some(path);
+    }
+    std::fs::symlink_metadata(crate::door::DEFAULT_SERVICE_SOCKET)
+        .ok()
+        .map(|_| crate::door::DEFAULT_SERVICE_SOCKET.to_owned())
+}
+fn call_store(
+    s: &mut impl System,
+    store: Option<&str>,
+    command: &[&str],
+    body: &Value,
+    ms: u64,
+    role_override: Option<&str>,
+) -> Result<crate::host::Reply, Failure> {
+    let Some(sock) = service_socket(s) else {
+        let ctx = json!({ "store": store });
+        return match role_override {
+            Some(role) => {
+                let mut a = crate::host::args(command);
+                if let Some(path) = store {
+                    a.extend(crate::host::args(&["--store", path]));
+                }
+                s.call_env("ont", &a, body, ms, &[("ONT_ROLE", role)])
+            }
+            None => ont_within(s, &ctx, command, body, ms),
+        };
+    };
+    let mut req = match command {
+        [op @ ("get" | "search" | "aggregate" | "log" | "describe")] => {
+            json!({ "door": 1, "verb": "read", "op": op, "input": body })
+        }
+        ["action", op @ ("validate" | "apply"), ..] => {
+            json!({ "door": 1, "verb": "action", "op": op, "input": body })
+        }
+        ["fn", name] => {
+            json!({ "door": 1, "verb": "fn", "name": name, "input": body })
+        }
+        _ => {
+            return Err(fail(
+                "not_admitted",
+                "verb",
+                json!(command.first().copied().unwrap_or("")),
+            ));
+        }
+    };
+    let env = s.environment();
+    let role = role_override.map(str::to_owned).or_else(|| {
+        env.iter()
+            .find_map(|(k, v)| (k == "ONT_ROLE" && !v.is_empty()).then(|| v.clone()))
+    });
+    let agent = env
+        .iter()
+        .find_map(|(k, v)| (k == "ONT_AGENT" && !v.is_empty()).then(|| v.clone()));
+    if let Some(path) = store {
+        req["store"] = json!(path);
+    }
+    if let Some(r) = role {
+        req["role"] = json!(r);
+    }
+    if let Some(a) = agent {
+        req["agent"] = json!(a);
+    }
+    crate::door::call_service(std::path::Path::new(&sock), &req, ms)
+}
 /// One call whose answer is `ok`, with or without a `result` object (`render` has none).
 fn answer_in(
     s: &mut impl System,
@@ -106,10 +181,9 @@ fn answer_in(
     body: &Value,
     (retries, ms): (usize, u64),
 ) -> Result<Value, Failure> {
-    let ctx = json!({ "store": store });
     let mut tries = 0;
     loop {
-        let reply = ont_within(s, &ctx, command, body, ms)?;
+        let reply = call_store(s, store, command, body, ms, None)?;
         let v: Value = serde_json::from_slice(&reply.bytes)
             .map_err(|_| error("store_answer_unreadable", command[0]))?;
         if v["code"] == "store_busy" && tries < retries {
@@ -1053,8 +1127,7 @@ pub fn function(
 ) -> Result<Value, Failure> {
     let unreadable = || error("store_answer_unreadable", "fn");
     let body = json!({ "parameters": parameters });
-    let ctx = json!({ "store": store });
-    let reply = ont_within(s, &ctx, &["fn", name], &body, FUNCTION_MS)?;
+    let reply = call_store(s, store, &["fn", name], &body, FUNCTION_MS, None)?;
     let v: Value = serde_json::from_slice(&reply.bytes).map_err(|_| unreadable())?;
     if v["status"] == "refused" && v["code"].is_string() {
         return Err(fail(REFUSED, "fn", v));
@@ -1080,11 +1153,14 @@ pub fn function_with_default_role(
     }
     let unreadable = || error("store_answer_unreadable", "fn");
     let body = json!({ "parameters": parameters });
-    let mut a = crate::host::args(&["fn", name]);
-    if let Some(store) = store {
-        a.extend(crate::host::args(&["--store", store]));
-    }
-    let reply = s.call_env("ont", &a, &body, FUNCTION_MS, &[("ONT_ROLE", default_role)])?;
+    let reply = call_store(
+        s,
+        store,
+        &["fn", name],
+        &body,
+        FUNCTION_MS,
+        Some(default_role),
+    )?;
     let v: Value = serde_json::from_slice(&reply.bytes).map_err(|_| unreadable())?;
     if v["status"] == "refused" && v["code"].is_string() {
         return Err(fail(REFUSED, "fn", v));
