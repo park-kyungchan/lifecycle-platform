@@ -1141,6 +1141,43 @@ def prune_session(key, rows, counts):
     remove_dirs(key, rows)
 
 
+def file_absent(row):
+    """True when `row`'s path does not exist on disk, walked from / without following symlinks."""
+    got = walk_parent(row["path"])
+    if got == "absent":
+        return True
+    if isinstance(got, str):
+        return False
+    fd, name = got
+    try:
+        try:
+            os.stat(name, dir_fd=fd, follow_symlinks=False)
+            return False
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+    finally:
+        os.close(fd)
+
+
+def check_task_dir_guards(rec, counts):
+    """Re-read store intents/holds and /proc cwds before processing a task-dir group (R40).
+    Refuses (exit 2) before any deletion; fails (exit 3, leaving `rec` restorable) after deletions began."""
+    try:
+        exclusions = task_dir_exclusions()
+        if exclusions["unresolved_holds"]:
+            raise refuse("holds_unresolved")
+        cwds = proc_cwds()
+        if cwds is None:
+            raise refuse("proc_unreadable")
+        return exclusions, cwds
+    except Stop as s:
+        if counts["deleted"] > 0:
+            raise fail(s.code, rec)
+        raise
+
+
 def do_prune(rid, opts):
     state = State()
     state.lock()
@@ -1170,16 +1207,15 @@ def do_prune(rid, opts):
     counts = {"deleted": 0, "kept_changed": 0, "kept_open": 0, "kept_with_session": 0, "already_absent": 0,
               "bytes_freed": 0}
     if rec["class"] == "task-dirs":
-        exclusions = task_dir_exclusions()
-        if exclusions["unresolved_holds"]:
-            raise refuse("holds_unresolved")
-        cwds = proc_cwds()
-        if cwds is None:
-            raise refuse("proc_unreadable")
         for key, rs in task_dirs_of(rows, rel(os.path.abspath(rec["work_root"]))):
+            exclusions, cwds = check_task_dir_guards(rec, counts)
             abs_dir = "/" + key
             if os.path.lexists(abs_dir) and task_dir_protected_now(abs_dir, exclusions, cwds):
-                counts["kept_with_session"] += len(rs)
+                for r in rs:
+                    if file_absent(r):
+                        counts["already_absent"] += 1
+                    else:
+                        counts["kept_with_session"] += 1
                 continue
             prune_session(key, rs, counts)
     else:

@@ -986,6 +986,140 @@ open(p, "a").write(json.dumps(rec, separators=(",", ":")) + "\n")' "$td_state/lo
     && ok "task-dirs upload: leaves another class's uploading record untouched (not abandoned)" || bad "task-dirs cross-class abandon rc=$rc other_state=$other_state"
 }
 
+# spec: specs/ap/archive.md#R40
+# spec: specs/ap/archive.md#R27
+test_task_dirs_mid_prune_recheck_and_partial_git_retry() {
+  local old8=$(( $(ep 2026-12-11T14:00:00Z) - 8 * 86400 ))
+  # P1 regression (r2): mid-prune protection change (intent + /proc cwd) and mid-prune store failure
+  local work_mid=$t/work-mid td_state_mid=$t/state-td-mid proc_mid=$t/proc-td-mid
+  mkdir -p "$work_mid" "$proc_mid" "$t/bin-mid"
+  mk "$work_mid/dir-a/a.txt" 'alpha' "$old8"
+  mk "$work_mid/dir-b/b.txt" 'beta' "$old8"
+  mk "$work_mid/dir-c/c.txt" 'gamma' "$old8"
+  cp "$t/store.json" "$t/store.mid-saved"
+  python3 -I -c 'import json, sys; json.dump({"intent": [], "hold": [], "unit": []}, open(sys.argv[1], "w"))' "$t/store.json"
+  reset
+  AP_ARCHIVE_WORK=$work_mid AP_ARCHIVE_PROC=$proc_mid AP_ARCHIVE_STATE=$td_state_mid AP_ARCHIVE_NOW=2026-12-11T14:30:00Z run upload task-dirs
+  local mid_id; mid_id=$(js "$(out)" 'r["id"]')
+  AP_ARCHIVE_WORK=$work_mid AP_ARCHIVE_PROC=$proc_mid AP_ARCHIVE_STATE=$td_state_mid run check-restore "$mid_id" --key-file "$key"
+  [ "$rc" -eq 0 ] && [ "$(js "$(out)" 'r["state"]')" = restorable ] || bad "task-dirs mid check-restore rc=$rc"
+  word w-td-mid granted deletion "ap-archive:task-dirs:$mid_id"
+  cat > "$t/bin-mid/ont" <<'WRAP'
+#!/usr/bin/env bash
+if [ ! -e "$MID_A" ] && [ ! -e "$MID_FLAG" ]; then
+  : > "$MID_FLAG"
+  python3 -I -c '
+import json, sys
+p, dir_b = sys.argv[1], sys.argv[2]
+NS = {"instance": "vps://palantirkc", "account": "root"}
+v = lambda x: {"kind": "value", "value": x}
+json.dump({"intent": [{"id": {"object_type": "intent", "namespace": NS, "native_key": "i-mid"},
+                       "head": {"revision": "r1", "fields": {"status": v("confirmed"), "directory": v(dir_b)}}}],
+           "hold": [], "unit": []}, open(p, "w"))' "$FAKE_DIR/store.json" "$MID_B"
+  mkdir -p "$MID_PROC/999"
+  ln -s "$MID_C" "$MID_PROC/999/cwd"
+fi
+exec "$FAKE_BIN/ont" "$@"
+WRAP
+  chmod +x "$t/bin-mid/ont"
+  local P0=$PATH
+  reset
+  PATH="$t/bin-mid:$PATH" FAKE_BIN="$fake" MID_A="$work_mid/dir-a/a.txt" MID_B="$work_mid/dir-b" MID_C="$work_mid/dir-c" MID_PROC="$proc_mid" MID_FLAG="$t/mid-triggered" \
+    AP_ARCHIVE_WORK=$work_mid AP_ARCHIVE_PROC=$proc_mid AP_ARCHIVE_STATE=$td_state_mid \
+    run prune "$mid_id" --owner-word w-td-mid --client lead-cli --agent lead-agent --session sess-mid
+  PATH=$P0
+  local mid_out; mid_out=$(out)
+  { [ "$rc" -eq 0 ] && [ -e "$t/mid-triggered" ] && [ "$(js "$mid_out" 'r["state"]')" = closed ] \
+    && [ "$(js "$mid_out" 'r["deleted"]')" = 1 ] && [ "$(js "$mid_out" 'r["kept_with_session"]')" = 2 ] \
+    && [ "$(js "$mid_out" 'r["already_absent"]')" = 0 ] \
+    && [ ! -e "$work_mid/dir-a/a.txt" ] && [ -f "$work_mid/dir-b/b.txt" ] && [ -f "$work_mid/dir-c/c.txt" ]; } \
+    && ok "task-dirs prune: mid-prune new open intent and /proc cwd protect dir-b and dir-c after dir-a is deleted" \
+    || bad "task-dirs mid-prune protect rc=$rc $mid_out $(cat "$t/err")"
+
+  # P1 regression (r2): mid-prune store failure (unqualified) fails exit 3, leaves restorable and word granted
+  local work_mf=$t/work-mid-fail td_state_mf=$t/state-td-mf proc_mf=$t/proc-td-mf
+  mkdir -p "$work_mf" "$proc_mf" "$t/bin-mid-fail"
+  mk "$work_mf/dir-a/a.txt" 'alpha' "$old8"
+  mk "$work_mf/dir-b/b.txt" 'beta' "$old8"
+  python3 -I -c 'import json, sys; json.dump({"intent": [], "hold": [], "unit": []}, open(sys.argv[1], "w"))' "$t/store.json"
+  reset
+  AP_ARCHIVE_WORK=$work_mf AP_ARCHIVE_PROC=$proc_mf AP_ARCHIVE_STATE=$td_state_mf AP_ARCHIVE_NOW=2026-12-11T14:35:00Z run upload task-dirs
+  local mf_id; mf_id=$(js "$(out)" 'r["id"]')
+  AP_ARCHIVE_WORK=$work_mf AP_ARCHIVE_PROC=$proc_mf AP_ARCHIVE_STATE=$td_state_mf run check-restore "$mf_id" --key-file "$key"
+  [ "$rc" -eq 0 ] && [ "$(js "$(out)" 'r["state"]')" = restorable ] || bad "task-dirs mid-fail check-restore rc=$rc"
+  word w-td-mf granted deletion "ap-archive:task-dirs:$mf_id"
+  cat > "$t/bin-mid-fail/ont" <<'WRAP'
+#!/usr/bin/env bash
+if [ ! -e "$MID_A" ]; then
+  export FAKE_UNQUALIFIED=1
+fi
+exec "$FAKE_BIN/ont" "$@"
+WRAP
+  chmod +x "$t/bin-mid-fail/ont"
+  reset
+  PATH="$t/bin-mid-fail:$PATH" FAKE_BIN="$fake" MID_A="$work_mf/dir-a/a.txt" \
+    AP_ARCHIVE_WORK=$work_mf AP_ARCHIVE_PROC=$proc_mf AP_ARCHIVE_STATE=$td_state_mf \
+    run prune "$mf_id" --owner-word w-td-mf --client lead-cli --agent lead-agent --session sess-mf
+  PATH=$P0
+  local mf_state
+  mf_state=$(python3 -I -c 'import json, sys; recs = {}; [recs.__setitem__(r["id"], r) for r in (json.loads(l) for l in open(sys.argv[1]))]; print(recs[sys.argv[2]]["state"])' "$td_state_mf/log.jsonl" "$mf_id")
+  { [ "$rc" -eq 3 ] && err_is store_unqualified && [ "$mf_state" = restorable ] \
+    && [ "$(word_status w-td-mf)" = granted ] && [ ! -e "$work_mf/dir-a/a.txt" ] && [ -f "$work_mf/dir-b/b.txt" ]; } \
+    && ok "task-dirs prune: mid-prune store_unqualified fails exit 3, leaves record restorable and word granted, keeps dir-b" \
+    || bad "task-dirs mid-prune store_unqualified rc=$rc state=$mf_state word=$(word_status w-td-mf) $(cat "$t/err")"
+  reset
+  AP_ARCHIVE_WORK=$work_mf AP_ARCHIVE_PROC=$proc_mf AP_ARCHIVE_STATE=$td_state_mf \
+    run prune "$mf_id" --owner-word w-td-mf --client lead-cli --agent lead-agent --session sess-mf
+  local mf_out; mf_out=$(out)
+  { [ "$rc" -eq 0 ] && [ "$(js "$mf_out" 'r["state"]')" = closed ] \
+    && [ "$(js "$mf_out" 'r["already_absent"]')" = 1 ] && [ "$(js "$mf_out" 'r["deleted"]')" = 1 ] \
+    && [ ! -e "$work_mf/dir-b/b.txt" ]; } \
+    && ok "task-dirs prune: retry after mid-prune failure counts dir-a already_absent and deletes dir-b" \
+    || bad "task-dirs mid-prune retry rc=$rc $mf_out $(cat "$t/err")"
+
+  # P2 regression (r2): interrupted git prune retry counts already-absent files as already_absent, not kept_with_session
+  local work_pg=$t/work-partial-git td_state_pg=$t/state-td-pg proc_pg=$t/proc-td-pg
+  mkdir -p "$work_pg/partial-git/wt" "$proc_pg" "$t/git-remotes-pg"
+  git init -q --bare "$t/git-remotes-pg/clean.git"
+  git init -q -b main "$work_pg/partial-git/wt"
+  git -C "$work_pg/partial-git/wt" config user.email t@example.com
+  git -C "$work_pg/partial-git/wt" config user.name t
+  git -C "$work_pg/partial-git/wt" remote add origin "$t/git-remotes-pg/clean.git"
+  mk "$work_pg/partial-git/wt/a.txt" 'alpha' "$old8"
+  mk "$work_pg/partial-git/wt/b.txt" 'beta' "$old8"
+  git -C "$work_pg/partial-git/wt" add a.txt b.txt
+  git -C "$work_pg/partial-git/wt" commit -q -m init
+  git -C "$work_pg/partial-git/wt" push -q -u origin main
+  find "$work_pg/partial-git" -exec touch -h -d "@$old8" {} +
+  reset
+  AP_ARCHIVE_WORK=$work_pg AP_ARCHIVE_PROC=$proc_pg AP_ARCHIVE_STATE=$td_state_pg AP_ARCHIVE_NOW=2026-12-11T14:40:00Z run upload task-dirs
+  local pg_id; pg_id=$(js "$(out)" 'r["id"]')
+  local pg_total; pg_total=$(js "$(out)" 'r["files"]')
+  AP_ARCHIVE_WORK=$work_pg AP_ARCHIVE_PROC=$proc_pg AP_ARCHIVE_STATE=$td_state_pg run check-restore "$pg_id" --key-file "$key"
+  [ "$rc" -eq 0 ] && [ "$(js "$(out)" 'r["state"]')" = restorable ] || bad "task-dirs partial-git check-restore rc=$rc"
+  local pg_paths
+  pg_paths=$(python3 -I -c 'import gzip, json, sys; print("\n".join(json.loads(l)["path"] for l in gzip.decompress(open(sys.argv[1], "rb").read()).splitlines()))' "$td_state_pg/$pg_id.manifest.gz")
+  { echo "$pg_paths" | grep -q 'partial-git/wt/a.txt' && echo "$pg_paths" | grep -q 'partial-git/wt/\.git/HEAD'; } \
+    || bad "task-dirs partial-git manifest missing expected files"
+  # Simulate interrupted prune that deleted 2 files (breaking .git so git_worktree_safe returns False on retry)
+  rm -- "$work_pg/partial-git/wt/a.txt" "$work_pg/partial-git/wt/.git/HEAD"
+  word w-td-pg granted deletion "ap-archive:task-dirs:$pg_id"
+  reset
+  AP_ARCHIVE_WORK=$work_pg AP_ARCHIVE_PROC=$proc_pg AP_ARCHIVE_STATE=$td_state_pg \
+    run prune "$pg_id" --owner-word w-td-pg --client lead-cli --agent lead-agent --session sess-pg
+  local pg_out pg_kept want_kept
+  pg_out=$(out)
+  want_kept=$(( pg_total - 2 ))
+  { [ "$rc" -eq 0 ] && [ "$(js "$pg_out" 'r["state"]')" = closed ] \
+    && [ "$(js "$pg_out" 'r["deleted"]')" = 0 ] \
+    && [ "$(js "$pg_out" 'r["already_absent"]')" = 2 ] \
+    && [ "$(js "$pg_out" 'r["kept_with_session"]')" = "$want_kept" ] \
+    && [ -f "$work_pg/partial-git/wt/b.txt" ] && [ -d "$work_pg/partial-git/wt/.git" ]; } \
+    && ok "task-dirs prune: interrupted git retry counts 2 absent files already_absent and $want_kept present files kept_with_session; closed" \
+    || bad "task-dirs partial-git retry rc=$rc want_kept=$want_kept $pg_out $(cat "$t/err")"
+  cp "$t/store.mid-saved" "$t/store.json"
+}
+
 test_prune_refuses_a_record_that_is_not_restorable
 test_prune_refuses_a_word_of_another_target
 test_prune_refuses_a_word_the_store_would_refuse
@@ -996,6 +1130,7 @@ test_close_applies_the_use_once_after_a_cut_prune
 test_restore_refuses_an_unsafe_member_and_compares_sha256
 test_no_gpg_agent_outlives_the_verb
 test_task_dirs_plan_upload_verify_and_prune
+test_task_dirs_mid_prune_recheck_and_partial_git_retry
 state=$t/state; export AP_ARCHIVE_STATE=$state; unset ONT_ROLE ONT_AGENT AP_ARCHIVE_PROC
 
 # The invariants across every run.
