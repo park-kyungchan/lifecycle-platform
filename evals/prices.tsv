@@ -24,11 +24,27 @@ claude-opus-5-5	output	20
 claude-opus-5-5	cache_read	0.2
 claude-opus-5-5	cache_write_5m	5
 claude-opus-5-5	cache_write_1h	8
+# Effort-suffixed aliases for Claude models whose base rates are listed above.
+claude-opus-5-5-high	input	4
+claude-opus-5-5-high	output	20
+claude-opus-5-5-high	cache_read	0.2
+claude-opus-5-5-high	cache_write_5m	5
+claude-opus-5-5-high	cache_write_1h	8
+claude-opus-5-5-low	input	4
+claude-opus-5-5-low	output	20
+claude-opus-5-5-low	cache_read	0.2
+claude-opus-5-5-low	cache_write_5m	5
+claude-opus-5-5-low	cache_write_1h	8
 claude-sonnet-5-5	input	2
 claude-sonnet-5-5	output	10
 claude-sonnet-5-5	cache_read	0.1
 claude-sonnet-5-5	cache_write_5m	2.5
 claude-sonnet-5-5	cache_write_1h	4
+claude-sonnet-5-5-medium	input	2
+claude-sonnet-5-5-medium	output	10
+claude-sonnet-5-5-medium	cache_read	0.1
+claude-sonnet-5-5-medium	cache_write_5m	2.5
+claude-sonnet-5-5-medium	cache_write_1h	4
 claude-sonnet-5	input	2
 claude-sonnet-5	output	10
 claude-sonnet-5	cache_read	0.2
@@ -97,7 +113,7 @@ gemini-4-neon-low	output	15
 gemini-4-neon-low	cache_read	0.25
 gemini-4-neon-low	cache_write_5m	2.5
 gemini-4-neon-low	cache_write_1h	2.5
-# Owner-stated reference rates (2026-12-18, act-rq-5138475817ffe5364950aeb0c2bfb7ca): input 1.5, output 7.5.
+# Owner-stated reference rates (2026-12-18, act-rq-5138475817ffe5364950aeb0c2bfb7ca): input 1.5, output 7.5 (Helium = Hydrogen).
 # Cache rates provisional following the Gemini 4 Antigravity ratio (0.1x input read, 1x input write).
 gemini-helium-high	input	1.5
 gemini-helium-high	output	7.5
@@ -114,21 +130,21 @@ gemini-helium-low	output	7.5
 gemini-helium-low	cache_read	0.15
 gemini-helium-low	cache_write_5m	1.5
 gemini-helium-low	cache_write_1h	1.5
-gemini-4-hydrogen-high	input	1.25
-gemini-4-hydrogen-high	output	10
-gemini-4-hydrogen-high	cache_read	0.125
-gemini-4-hydrogen-high	cache_write_5m	1.25
-gemini-4-hydrogen-high	cache_write_1h	1.25
-gemini-4-hydrogen-medium	input	1.25
-gemini-4-hydrogen-medium	output	10
-gemini-4-hydrogen-medium	cache_read	0.125
-gemini-4-hydrogen-medium	cache_write_5m	1.25
-gemini-4-hydrogen-medium	cache_write_1h	1.25
-gemini-4-hydrogen-low	input	1.25
-gemini-4-hydrogen-low	output	10
-gemini-4-hydrogen-low	cache_read	0.125
-gemini-4-hydrogen-low	cache_write_5m	1.25
-gemini-4-hydrogen-low	cache_write_1h	1.25
+gemini-4-hydrogen-high	input	1.5
+gemini-4-hydrogen-high	output	7.5
+gemini-4-hydrogen-high	cache_read	0.15
+gemini-4-hydrogen-high	cache_write_5m	1.5
+gemini-4-hydrogen-high	cache_write_1h	1.5
+gemini-4-hydrogen-medium	input	1.5
+gemini-4-hydrogen-medium	output	7.5
+gemini-4-hydrogen-medium	cache_read	0.15
+gemini-4-hydrogen-medium	cache_write_5m	1.5
+gemini-4-hydrogen-medium	cache_write_1h	1.5
+gemini-4-hydrogen-low	input	1.5
+gemini-4-hydrogen-low	output	7.5
+gemini-4-hydrogen-low	cache_read	0.15
+gemini-4-hydrogen-low	cache_write_5m	1.5
+gemini-4-hydrogen-low	cache_write_1h	1.5
 gemini-4-argon-high	input	0.5
 gemini-4-argon-high	output	3
 gemini-4-argon-high	cache_read	0.05

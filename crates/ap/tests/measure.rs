@@ -1390,6 +1390,43 @@ fn unpriced_models_and_helium_stage_pricing_are_reported() {
     assert_eq!(day(&luna_run, "2026-11-18")["usd_micros"], 0);
 }
 
+// spec: specs/ap/measure.md#R2
+#[test]
+fn effort_suffixed_claude_aliases_and_hydrogen_match_base_rates() {
+    let table: Vec<(String, String, String)> = include_str!("../../../evals/prices.tsv")
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
+        .map(|l| {
+            let mut cols = l.split('\t');
+            (
+                cols.next().unwrap().to_owned(),
+                cols.next().unwrap().to_owned(),
+                cols.next().unwrap().trim().to_owned(),
+            )
+        })
+        .collect();
+    let rows_of = |model: &str| -> std::collections::BTreeMap<String, String> {
+        table
+            .iter()
+            .filter(|(m, _, _)| m == model)
+            .map(|(_, k, v)| (k.clone(), v.clone()))
+            .collect()
+    };
+    for (alias, base) in [
+        ("claude-opus-5-5-high", "claude-opus-5-5"),
+        ("claude-opus-5-5-low", "claude-opus-5-5"),
+        ("claude-sonnet-5-5-medium", "claude-sonnet-5-5"),
+        ("gemini-4-hydrogen-high", "gemini-helium-high"),
+        ("gemini-4-hydrogen-medium", "gemini-helium-medium"),
+        ("gemini-4-hydrogen-low", "gemini-helium-low"),
+    ] {
+        let a = rows_of(alias);
+        let b = rows_of(base);
+        assert!(!a.is_empty(), "missing rows for {alias}");
+        assert_eq!(a, b, "{alias} should match {base}");
+    }
+}
+
 // spec: specs/ap/measure.md#R4
 #[test]
 fn r4_a_fork_repeats_messages_and_a_later_pass_counts_no_day_twice() {
@@ -4512,7 +4549,7 @@ fn multi_runtime_and_pages_run_json_are_measured_directly() {
     assert_eq!(day(&codex, "2026-11-18")["messages"], 2);
     assert_eq!(day(&codex, "2026-11-18")["usd_micros"], 210_000);
 
-    // Verify pages/ writer run recorded with runtime=agy, account=b, cost: 80k*1.25 + 4k*10 = 140_000 micros.
+    // Verify pages/ writer run recorded with runtime=agy, account=b, cost: 80k*1.5 + 4k*7.5 = 150_000 micros.
     let writer = f.run_of("record", &writer_rec);
     assert_eq!(writer["runtime"], "agy");
     assert_eq!(writer["role"], "writer");
@@ -4524,7 +4561,7 @@ fn multi_runtime_and_pages_run_json_are_measured_directly() {
     assert_eq!(writer["end_state"], "ok");
     assert_eq!(writer["duration_seconds"], 300);
     assert_eq!(day(&writer, "2026-11-18")["messages"], 3);
-    assert_eq!(day(&writer, "2026-11-18")["usd_micros"], 140_000);
+    assert_eq!(day(&writer, "2026-11-18")["usd_micros"], 150_000);
 
     // Verify Claude stage without JSONL measured directly: 10k*4 + 2k*20 = 80_000 micros.
     let claude = f.run_of("record", &claude_no_jsonl);
