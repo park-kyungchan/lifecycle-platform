@@ -1,6 +1,6 @@
 # A unit's page as an object of the store: `ap unit add|amend|ready|drop|page|defer|undefer|used`
 
-Purpose: the Lead writes the page of a unit as a `unit` of the store (schema version 25) instead of a page file with a block, makes it ready only after its acceptance checks ended on the base as their kinds require (and, for the classes `contract` and `effect`, after a review accepted the exact page), and every later stage of the unit is given the one text `ap unit page` renders from that object.
+Purpose: the Lead writes the page of a unit as a `unit` of the store (introduced at schema version 25; live schema is `ontology/work.schema.json`) instead of a page file with a block, makes it ready only after its acceptance checks ended on the base as their kinds require (and, for the classes `contract` and `effect` without a repository, after a review accepted the exact page; units with a repository are exempt per R21), and every later stage of the unit is given the one text `ap unit page` renders from that object.
 
 ## Requirements
 
