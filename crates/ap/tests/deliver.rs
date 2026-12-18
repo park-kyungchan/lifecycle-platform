@@ -10734,3 +10734,338 @@ fn scripts_busy_lock_writes_nothing_and_sets_no_code() {
         ]
     );
 }
+
+// ---- R80 AP_PASS stderr contract ---------------------------------------------------------------
+
+fn run_pass_case(test_name: &str, env_key: &str, case: &str) -> String {
+    let out = output_locked(
+        marked(std::env::current_exe().unwrap())
+            .args(["--exact", test_name, "--nocapture"])
+            .env(env_key, case),
+    )
+    .unwrap();
+    assert!(
+        out.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stderr).unwrap()
+}
+
+fn parse_one_pass_line(stderr: &str) -> Value {
+    let lines: Vec<&str> = stderr
+        .lines()
+        .filter(|l| l.starts_with("AP_PASS "))
+        .collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "expected exactly 1 AP_PASS line in: {stderr}"
+    );
+    let line = lines[0];
+    assert!(
+        line.len() < 32 * 1024,
+        "AP_PASS line exceeds 32 KiB: {} bytes",
+        line.len() + 1
+    );
+    let v: Value = serde_json::from_str(&line["AP_PASS ".len()..]).unwrap();
+    assert_eq!(v["schema"], 1, "{v}");
+    assert_eq!(v["service"], "ap-deliver.service", "{v}");
+    v
+}
+
+fn pass_member<'a>(v: &'a Value, name: &str) -> &'a Value {
+    v["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["member"] == name)
+        .unwrap_or_else(|| panic!("missing member {name} in {v}"))
+}
+
+// spec: specs/ap/deliver.md#R80
+#[test]
+fn r80_pass_line_omitted_when_invocation_id_unset() {
+    const CASE: &str = "AP_TEST_R80_UNSET";
+    if std::env::var(CASE).is_ok() {
+        let mut w = W::at_pin();
+        (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+        w.invocation = None;
+        let (v, exit) = w.run();
+        assert_eq!((exit, end(&v)), (0, ("current", "")), "{v}");
+        return;
+    }
+    let err = run_pass_case("r80_pass_line_omitted_when_invocation_id_unset", CASE, "1");
+    assert!(
+        !err.contains("AP_PASS "),
+        "unexpected AP_PASS when INVOCATION_ID unset: {err}"
+    );
+}
+
+// spec: specs/ap/deliver.md#R80
+#[test]
+fn r80_pass_line_busy_records_skipped() {
+    const CASE: &str = "AP_TEST_R80_BUSY";
+    if std::env::var(CASE).is_ok() {
+        let mut w = W::at_pin();
+        (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+        w.invocation = Some("inv-busy-123".into());
+        w.pc = Some(pc_target(&w));
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&w.lock)
+            .unwrap();
+        rustix::fs::flock(&held, rustix::fs::FlockOperation::LockExclusive).unwrap();
+        let mut req = w.timer();
+        req["checkouts"] = json!([w.co_path("a")]);
+        let (v, exit) = w.run_with(&req);
+        assert_eq!((exit, end(&v)), (2, ("refused", "busy")), "{v}");
+        drop(held);
+        return;
+    }
+    let err = run_pass_case("r80_pass_line_busy_records_skipped", CASE, "1");
+    let p = parse_one_pass_line(&err);
+    assert_eq!(p["invocation"], "inv-busy-123", "{p}");
+    for name in ["deliver", "checkouts", "spoke:pc"] {
+        let m = pass_member(&p, name);
+        assert_eq!(m["member_result"], "skipped", "{name}: {p}");
+        assert_eq!(m["reason_code"], "busy", "{name}: {p}");
+    }
+    assert!(
+        p["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["member_result"] != "failed"),
+        "{p}"
+    );
+}
+
+// spec: specs/ap/deliver.md#R80
+#[test]
+fn r80_pass_line_failed_spoke_followed_by_ok_spoke() {
+    const CASE: &str = "AP_TEST_R80_SPOKES";
+    if std::env::var(CASE).is_ok() {
+        let mut w = W::at_pin();
+        (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+        let v2 = fake_ont_script(&ec(2));
+        std::fs::write(w.p("ont-bin/ont"), &v2).unwrap();
+        plant_local_ont_installed(&mut w, &ec(2), 2);
+        w.pc = Some(pc_target(&w));
+        w.pc_ssh = PcSsh::LocalExcept("apcheck@ap-checks".into());
+        w.invocation = Some("inv-spokes-456".into());
+        let mut req = w.request();
+        req["pc_stage"] = stage_target(&w);
+        let (v, exit) = w.run_with(&req);
+        assert_eq!((exit, end(&v)), (0, ("current", "")), "{v}");
+        assert_eq!(v["pc"]["result"], "unreachable", "{v}");
+        assert_eq!(v["pc_stage"]["result"], "installed", "{v}");
+        return;
+    }
+    let err = run_pass_case("r80_pass_line_failed_spoke_followed_by_ok_spoke", CASE, "1");
+    let p = parse_one_pass_line(&err);
+    assert_eq!(p["invocation"], "inv-spokes-456", "{p}");
+    assert_eq!(pass_member(&p, "deliver")["member_result"], "ok", "{p}");
+    let pc = pass_member(&p, "spoke:pc");
+    assert_eq!(pc["member_result"], "failed", "{p}");
+    assert_eq!(pc["reason_code"], "pc_unreachable", "{p}");
+    assert_eq!(pc["detail"], "", "{p}");
+    let stage = pass_member(&p, "spoke:pc_stage");
+    assert_eq!(stage["member_result"], "ok", "{p}");
+    assert_eq!(stage["reason_code"], "installed", "{p}");
+    assert_eq!(stage["detail"], "", "{p}");
+    assert!(!err.contains("pc-stage"), "hostname leaked: {err}");
+    assert!(!err.contains("apcheck"), "ssh user leaked: {err}");
+}
+
+// spec: specs/ap/deliver.md#R80
+#[test]
+fn r80_pass_line_twenty_long_checkouts_stay_bounded() {
+    const CASE: &str = "AP_TEST_R80_CHECKOUTS";
+    if std::env::var(CASE).is_ok() {
+        let mut w = W::at_pin();
+        (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+        w.invocation = Some("inv-20-checkouts".into());
+        let mut cos = Vec::new();
+        for i in 0..20 {
+            let suffix = format!("/repo-{i:02}");
+            let pad_len = 4096 - 1 - suffix.len();
+            let path = format!("/{}{}", "a".repeat(pad_len), suffix);
+            assert_eq!(path.len(), 4096);
+            let co = if i % 2 == 0 {
+                Co::new(path)
+            } else {
+                Co::new(path).failing("fetch")
+            };
+            cos.push(co);
+        }
+        let req = w.with_checkouts(cos);
+        let (v, exit) = w.run_with(&req);
+        assert_eq!((exit, end(&v)), (0, ("current", "")), "{v}");
+        assert_eq!(v["checkouts"].as_array().unwrap().len(), 20);
+        return;
+    }
+    let err = run_pass_case(
+        "r80_pass_line_twenty_long_checkouts_stay_bounded",
+        CASE,
+        "1",
+    );
+    let p = parse_one_pass_line(&err);
+    assert_eq!(p["invocation"], "inv-20-checkouts", "{p}");
+    let members = p["members"].as_array().unwrap();
+    let checkouts: Vec<&Value> = members
+        .iter()
+        .filter(|m| m["member"].as_str().unwrap().starts_with("checkout:"))
+        .collect();
+    assert_eq!(checkouts.len(), 20, "{p}");
+    let unique: std::collections::HashSet<&str> = checkouts
+        .iter()
+        .map(|m| m["member"].as_str().unwrap())
+        .collect();
+    assert_eq!(unique.len(), 20, "checkout member names must be unique");
+    for (i, m) in checkouts.iter().enumerate() {
+        let name = m["member"].as_str().unwrap();
+        assert_eq!(name.len(), "checkout:".len() + 12, "{name}");
+        assert_eq!(m["detail"], "", "{m}");
+        if i % 2 == 0 {
+            assert_eq!(m["member_result"], "ok", "{m}");
+            assert_eq!(m["reason_code"], "forwarded", "{m}");
+        } else {
+            assert_eq!(m["member_result"], "failed", "{m}");
+            assert_eq!(m["reason_code"], "fetch_failed", "{m}");
+        }
+    }
+    assert!(!err.contains("/repo-"), "raw checkout path leaked: {err}");
+    assert_eq!(pass_member(&p, "deliver")["member_result"], "ok", "{p}");
+}
+
+// spec: specs/ap/deliver.md#R80
+#[test]
+fn r80_pass_line_invalid_input_emits_once() {
+    const CASE: &str = "AP_TEST_R80_INVALID";
+    if std::env::var(CASE).is_ok() {
+        let mut w = W::at_pin();
+        w.invocation = Some("inv-invalid-789".into());
+        let (v, exit) = w.run_with(&json!({"secret_key_name": 1}));
+        assert_eq!(
+            (exit, v["code"].as_str()),
+            (2, Some("invalid_input")),
+            "{v}"
+        );
+        return;
+    }
+    let err = run_pass_case("r80_pass_line_invalid_input_emits_once", CASE, "1");
+    let p = parse_one_pass_line(&err);
+    assert_eq!(p["invocation"], "inv-invalid-789", "{p}");
+    let d = pass_member(&p, "deliver");
+    assert_eq!(d["member_result"], "failed", "{p}");
+    assert_eq!(d["reason_code"], "invalid_input", "{p}");
+    assert_eq!(d["detail"], "field_invalid", "{p}");
+    assert!(!err.contains("secret_key_name"), "raw field leaked: {err}");
+}
+
+// spec: specs/ap/deliver.md#R80
+#[test]
+fn r80_pass_line_records_installer_failure_when_end_installed() {
+    const CASE: &str = "AP_TEST_R80_INST_FAIL";
+    if std::env::var(CASE).is_ok() {
+        let mut w = W::new();
+        w.invocation = Some("inv-inst-fail".into());
+        w.same_content = true;
+        let content = w.inst.get_mut("content").unwrap();
+        (content.tree, content.exit, content.out) = (None, 2, String::new());
+        let (v, exit) = w.run();
+        assert_eq!(
+            (end(&v), exit),
+            (("installed", "content_refused"), 0),
+            "{v}"
+        );
+        return;
+    }
+    let err = run_pass_case(
+        "r80_pass_line_records_installer_failure_when_end_installed",
+        CASE,
+        "1",
+    );
+    let p = parse_one_pass_line(&err);
+    assert_eq!(p["invocation"], "inv-inst-fail", "{p}");
+    assert_eq!(pass_member(&p, "deliver")["member_result"], "ok", "{p}");
+    assert_eq!(
+        pass_member(&p, "installer:ap")["member_result"],
+        "ok",
+        "{p}"
+    );
+    let content = pass_member(&p, "installer:content");
+    assert_eq!(content["member_result"], "failed", "{p}");
+    assert_eq!(content["reason_code"], "content_refused", "{p}");
+}
+
+// spec: specs/ap/deliver.md#R80
+#[test]
+fn r80_pass_line_check_and_plan_never_emit_on_stdin_failure() {
+    use std::io::Write;
+    let exe = env!("CARGO_BIN_EXE_ap");
+    let oversized = vec![b'x'; 2 * 1024 * 1024];
+    for sub in ["check", "plan"] {
+        let mut child = marked(exe)
+            .args(["deliver", sub])
+            .env("INVOCATION_ID", "inv-readonly-sub")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let _ = child.stdin.take().unwrap().write_all(&oversized);
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{sub}: {out:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !err.contains("AP_PASS "),
+            "read-only subcommand `deliver {sub}` emitted AP_PASS: {err}"
+        );
+    }
+}
+
+// spec: specs/ap/deliver.md#R80
+#[test]
+fn r80_pass_line_redacts_unknown_installer_stderr_code() {
+    const CASE: &str = "AP_TEST_R80_SECRET_CODE";
+    if let Ok(case) = std::env::var(CASE) {
+        let mut w = W::ops();
+        w.invocation = Some("inv-secret-code".into());
+        let stderr = if case == "lower" {
+            "secretword extra context\n"
+        } else {
+            "SECRETWORD extra context\n"
+        };
+        w.xruns = vec![(2, stderr.into())];
+        let (v, exit) = w.run();
+        assert_eq!((exit, end(&v)), (0, ("installed", "")), "{v}");
+        assert_eq!(v["etc"]["result"], "failed", "{v}");
+        return;
+    }
+    for (case, want_etc_check, want_etc) in [
+        ("lower", "installer_exit_2", "installer_exit_2"),
+        ("upper", "etc_exit_2", "etc_exit_2"),
+    ] {
+        let err = run_pass_case(
+            "r80_pass_line_redacts_unknown_installer_stderr_code",
+            CASE,
+            case,
+        );
+        let p = parse_one_pass_line(&err);
+        assert_eq!(p["invocation"], "inv-secret-code", "{p}");
+        assert!(!err.contains("secretword"), "lowercase word leaked: {err}");
+        assert!(!err.contains("SECRETWORD"), "uppercase word leaked: {err}");
+        let ic = pass_member(&p, "installer:etc-check");
+        assert_eq!(ic["member_result"], "failed", "{p}");
+        assert_eq!(ic["reason_code"], want_etc_check, "{p}");
+        let etc = pass_member(&p, "etc");
+        assert_eq!(etc["member_result"], "failed", "{p}");
+        assert_eq!(etc["reason_code"], want_etc, "{p}");
+    }
+}

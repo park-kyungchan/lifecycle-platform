@@ -3758,13 +3758,610 @@ fn keep_output(c: &Call) -> Value {
         Value::Null
     }
 }
+const PASS_PREFIX: &str = "AP_PASS ";
+const PASS_SERVICE: &str = "ap-deliver.service";
+const PASS_MAX_BYTES: usize = 32 * 1024;
+const PASS_MAX_INVOCATION_BYTES: usize = 128;
+const PASS_MAX_MEMBER_BYTES: usize = 128;
+const PASS_MAX_REASON_BYTES: usize = 128;
+const PASS_MAX_DETAIL_BYTES: usize = 512;
+
+struct PassMember {
+    member: String,
+    member_result: &'static str,
+    reason_code: String,
+    detail: String,
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_owned()
+}
+
+fn sanitize_pass_str(s: &str, max_bytes: usize) -> String {
+    let cleaned: String = s
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    truncate_utf8(&cleaned, max_bytes)
+}
+
+fn allow_invalid_field(field: &str) -> &'static str {
+    match field {
+        "repository" => "repository",
+        "url" => "url",
+        "state" => "state",
+        "build_lock" => "build_lock",
+        "build_wait_seconds" => "build_wait_seconds",
+        "engine" => "engine",
+        "etc" => "etc",
+        "checkouts" => "checkouts",
+        "by" => "by",
+        "reason" => "reason",
+        "past" => "past",
+        "rollback" => "rollback",
+        "pc" => "pc",
+        "pc.host" => "pc.host",
+        "pc.ssh" => "pc.ssh",
+        "pc.bin" => "pc.bin",
+        "pc_stage" => "pc_stage",
+        "pc_stage.host" => "pc_stage.host",
+        "pc_stage.ssh" => "pc_stage.ssh",
+        "pc_stage.bin" => "pc_stage.bin",
+        "cloud" => "cloud",
+        "cloud.host" => "cloud.host",
+        "cloud.ssh" => "cloud.ssh",
+        "cloud.bin" => "cloud.bin",
+        "args" => "args",
+        "stdin" => "stdin",
+        _ => "field_invalid",
+    }
+}
+
+fn allow_why(why: &str) -> &'static str {
+    match why {
+        "not_on_chain" => "not_on_chain",
+        "not_a_merge" => "not_a_merge",
+        "tree_differs" => "tree_differs",
+        "no_accepting_review" => "no_accepting_review",
+        "no_checked_merge" => "no_checked_merge",
+        "report_missing" => "report_missing",
+        "report_differs" => "report_differs",
+        "no engine/" => "no_engine",
+        "plan_not_accepted" => "plan_not_accepted",
+        _ => "",
+    }
+}
+
+fn allow_installer_name(name: &str) -> &'static str {
+    match name {
+        "ap" => "ap",
+        "content" => "content",
+        "ap-rollback" => "ap-rollback",
+        "content-rollback" => "content-rollback",
+        "ont" => "ont",
+        "ont-rollback" => "ont-rollback",
+        "migrate" => "migrate",
+        "etc-check" => "etc-check",
+        "etc" => "etc",
+        _ => "unknown",
+    }
+}
+
+fn allow_installer_code(code: &str, exit: Option<i64>) -> String {
+    const ALLOWED: &[&str] = &[
+        // deliver.rs & end states
+        "installed",
+        "current",
+        "not_started",
+        "failed_restored",
+        "failed",
+        "unrecorded",
+        "refused",
+        "same",
+        "differs",
+        "dead_call",
+        "invalid_input",
+        "busy",
+        "attempt_running",
+        "fetch_failed",
+        "pair_differs",
+        "engine_differs",
+        "schema_differs",
+        "engine_missing",
+        "not_accepted",
+        "past_not_on_chain",
+        "suppressed",
+        "held_by_rollback",
+        "attempt_exists",
+        "attempts_exhausted",
+        "disk_low",
+        "build_busy",
+        "store_refused",
+        "store_unreadable",
+        "nothing_to_roll_back",
+        "schema_install_failed",
+        "migrate_failed",
+        "roles_install_failed",
+        "units_failed",
+        "units_host_differs",
+        "content_refused",
+        "content_failed_restored",
+        "engine_refused",
+        // scripts/install-ap.sh
+        "install_lock_unavailable",
+        "install_busy",
+        "install_dir_unusable",
+        "backup_dir_unusable",
+        "build_dir_unsafe",
+        "build_dir_unusable",
+        "install_requires_expected_commit",
+        "invalid_expected_commit",
+        "missing_cargo_target_dir",
+        "cargo_target_dir_not_absolute",
+        "cargo_target_dir_inside_repo",
+        "origin_main_unavailable",
+        "expected_not_origin_main",
+        "worktree_add_failed",
+        "build_failed",
+        "built_binary_missing",
+        "installed_sha_unavailable",
+        "backup_failed",
+        "install_failed",
+        "staged_version_mismatch",
+        "install_move_failed",
+        "installed_version_mismatch_restored",
+        "restore_failed",
+        "rollback_requires_before_file",
+        "rollback_source_missing",
+        "rollback_invalid_before_file",
+        "rollback_backup_hash_mismatch",
+        "rollback_install_failed",
+        "rollback_move_failed",
+        "unknown_mode",
+        "check_takes_no_arguments",
+        // host/scripts/install-etc.sh
+        "etc_root_invalid",
+        "target_not_regular",
+        "record_invalid",
+        "repository_invalid",
+        "tree_differs",
+        "commit_unknown",
+        "not_forward",
+        "history_unreadable",
+        "kept_exists",
+        "kept_failed",
+        "kept_unreadable",
+        "kept_invalid",
+        "kept_changed",
+        "staged_changed",
+        "readback_failed",
+        "verify_failed",
+        "guard_failed",
+        "model_list_requires_owner_request",
+        "qualification_requires_eval_run",
+        "missing_owner_request",
+        "source_missing",
+        "target_changed",
+        "usage",
+    ];
+    let is_numeric_exit = |p: &str| {
+        code.strip_prefix(p)
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    if ALLOWED.contains(&code)
+        || is_numeric_exit("etc_exit_")
+        || is_numeric_exit("engine_exit_")
+        || is_numeric_exit("migrate_exit_")
+        || is_numeric_exit("content_exit_")
+        || is_numeric_exit("installer_exit_")
+        || is_numeric_exit("exit_")
+    {
+        return code.to_owned();
+    }
+    match exit {
+        Some(n) => format!("installer_exit_{n}"),
+        None => "installer_failed".to_owned(),
+    }
+}
+
+fn checkout_member_name(path: &str) -> String {
+    format!("checkout:{}", &digest(path.as_bytes())[..12])
+}
+
+fn invocation_id(env: &[(String, String)]) -> Option<&str> {
+    env.iter()
+        .find(|(k, v)| k == "INVOCATION_ID" && !v.is_empty())
+        .map(|(_, v)| v.as_str())
+}
+
+fn format_pass_line(invocation: &str, mut members: Vec<PassMember>) -> String {
+    let inv = sanitize_pass_str(invocation, PASS_MAX_INVOCATION_BYTES);
+    for m in &mut members {
+        m.member = sanitize_pass_str(&m.member, PASS_MAX_MEMBER_BYTES);
+        m.reason_code = sanitize_pass_str(&m.reason_code, PASS_MAX_REASON_BYTES);
+        m.detail = sanitize_pass_str(&m.detail, PASS_MAX_DETAIL_BYTES);
+    }
+    let render = |ms: &[PassMember]| -> String {
+        let items: Vec<Value> = ms
+            .iter()
+            .map(|m| {
+                json!({
+                    "member": m.member,
+                    "member_result": m.member_result,
+                    "reason_code": m.reason_code,
+                    "detail": m.detail,
+                })
+            })
+            .collect();
+        let obj = json!({
+            "schema": 1,
+            "service": PASS_SERVICE,
+            "invocation": inv,
+            "members": items,
+        });
+        format!("{PASS_PREFIX}{obj}")
+    };
+    let mut line = render(&members);
+    // Reserve 1 byte for the trailing newline written by writeln!.
+    let max_line = PASS_MAX_BYTES - 1;
+    if line.len() > max_line {
+        // Progressively shrink detail fields while keeping every member, member_result, and
+        // reason_code intact.
+        for cap in [256, 128, 64, 32, 16, 0] {
+            for m in &mut members {
+                if m.detail.len() > cap {
+                    m.detail = truncate_utf8(&m.detail, cap);
+                }
+            }
+            line = render(&members);
+            if line.len() <= max_line {
+                break;
+            }
+        }
+    }
+    if line.len() > max_line {
+        for (i, m) in members.iter_mut().enumerate() {
+            if m.member.len() > 64 {
+                let h = &digest(m.member.as_bytes())[..12];
+                m.member = format!("m{i}:{h}");
+            }
+            m.reason_code = truncate_utf8(&m.reason_code, 48);
+        }
+        line = render(&members);
+    }
+    line
+}
+
+fn collect_pass_members(rec: &Value, is_rollback: bool) -> Vec<PassMember> {
+    let mut members = Vec::new();
+    let end = rec["end"].as_str().unwrap_or("unknown");
+    let code = rec["code"].as_str().unwrap_or("");
+    let outcome_failed = rec["outcome"] == "failed";
+    let not_run_reason = if code == "busy" {
+        "busy"
+    } else if is_rollback {
+        "rollback"
+    } else {
+        "not_run"
+    };
+
+    let (deliver_result, deliver_reason, deliver_detail) = if outcome_failed || end == "failed" {
+        (
+            "failed",
+            allow_installer_code(if code.is_empty() { end } else { code }, None),
+            String::new(),
+        )
+    } else if matches!(end, "installed" | "current") {
+        ("ok", end.to_owned(), String::new())
+    } else if end == "refused" && matches!(code, "busy" | "attempt_exists") {
+        ("skipped", code.to_owned(), String::new())
+    } else if end == "refused" && code == "invalid_input" {
+        let field = rec["detail"]["field"].as_str().unwrap_or("");
+        (
+            "failed",
+            "invalid_input".to_owned(),
+            allow_invalid_field(field).to_owned(),
+        )
+    } else {
+        let reason = allow_installer_code(if code.is_empty() { end } else { code }, None);
+        let detail = allow_why(rec["detail"]["why"].as_str().unwrap_or("")).to_owned();
+        ("failed", reason, detail)
+    };
+    members.push(PassMember {
+        member: "deliver".to_owned(),
+        member_result: deliver_result,
+        reason_code: deliver_reason,
+        detail: deliver_detail,
+    });
+
+    if let Some(installers) = rec["installers"].as_array() {
+        let mut by_name: Vec<(&'static str, bool, String, usize)> = Vec::new();
+        for row in installers {
+            let name = allow_installer_name(row["name"].as_str().unwrap_or(""));
+            let exit = row["exit"].as_i64();
+            let icode = row["code"].as_str().unwrap_or("");
+            let row_failed = !matches!((name, exit), (_, Some(0)) | ("etc-check", Some(1)));
+            let row_reason = if !row_failed {
+                "ok".to_owned()
+            } else if !icode.is_empty() {
+                allow_installer_code(icode, exit)
+            } else if let Some(n) = exit {
+                format!("exit_{n}")
+            } else {
+                "spawn_failed".to_owned()
+            };
+            if let Some(entry) = by_name.iter_mut().find(|(n, _, _, _)| *n == name) {
+                entry.3 += 1;
+                if row_failed && !entry.1 {
+                    entry.1 = true;
+                    entry.2 = row_reason;
+                }
+            } else {
+                by_name.push((name, row_failed, row_reason, 1));
+            }
+        }
+        for (name, failed, reason, runs) in by_name {
+            members.push(PassMember {
+                member: format!("installer:{name}"),
+                member_result: if failed { "failed" } else { "ok" },
+                reason_code: reason,
+                detail: if runs > 1 {
+                    format!("runs={runs}")
+                } else {
+                    String::new()
+                },
+            });
+        }
+    }
+
+    if let Some(roles) = rec["roles"].as_object() {
+        let res = roles
+            .get("result")
+            .and_then(Value::as_str)
+            .unwrap_or("failed");
+        members.push(PassMember {
+            member: "roles".to_owned(),
+            member_result: if res == "failed" { "failed" } else { "ok" },
+            reason_code: if res == "failed" {
+                "roles_install_failed".to_owned()
+            } else {
+                res.to_owned()
+            },
+            detail: String::new(),
+        });
+    }
+
+    if let Some(schema) = rec["schema"].as_object() {
+        let migrate = schema
+            .get("migrate")
+            .and_then(Value::as_str)
+            .unwrap_or("none");
+        let (mr, rc) = if migrate == "failed" {
+            ("failed", "migrate_failed")
+        } else if code == "schema_install_failed" {
+            ("failed", "schema_install_failed")
+        } else if migrate == "ok" {
+            ("ok", "migrated")
+        } else {
+            ("ok", "ok")
+        };
+        members.push(PassMember {
+            member: "schema".to_owned(),
+            member_result: mr,
+            reason_code: rc.to_owned(),
+            detail: String::new(),
+        });
+    }
+
+    if let Some(units) = rec["units"].as_array() {
+        let mut failed_count = 0usize;
+        let mut differs_count = 0usize;
+        for u in units {
+            let res = u["result"].as_str().unwrap_or("");
+            let enabled = u["enabled"].as_bool();
+            if res == "failed" || enabled == Some(false) {
+                failed_count += 1;
+            } else if res == "host_differs" {
+                differs_count += 1;
+            }
+        }
+        let (mr, rc, detail) = if failed_count > 0 || code == "units_failed" {
+            ("failed", "units_failed", format!("failed={failed_count}"))
+        } else if differs_count > 0 || code == "units_host_differs" {
+            (
+                "failed",
+                "units_host_differs",
+                format!("host_differs={differs_count}"),
+            )
+        } else {
+            ("ok", "ok", String::new())
+        };
+        members.push(PassMember {
+            member: "units".to_owned(),
+            member_result: mr,
+            reason_code: rc.to_owned(),
+            detail,
+        });
+    }
+
+    if let Some(etc) = rec.get("etc") {
+        if let Some(obj) = etc.as_object() {
+            let res = obj
+                .get("result")
+                .and_then(Value::as_str)
+                .unwrap_or("failed");
+            let ecode = obj.get("code").and_then(Value::as_str).unwrap_or("");
+            let why = allow_why(
+                obj.get("detail")
+                    .and_then(|d| d.get("why"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+            );
+            let (mr, rc) = if matches!(res, "same" | "installed") {
+                ("ok", res.to_owned())
+            } else {
+                let etc_exit = rec["installers"].as_array().and_then(|rows| {
+                    rows.iter()
+                        .find(|r| {
+                            matches!(r["name"].as_str(), Some("etc" | "etc-check"))
+                                && r["code"].as_str() == Some(ecode)
+                                && !ecode.is_empty()
+                        })
+                        .and_then(|r| r["exit"].as_i64())
+                });
+                let raw = if ecode.is_empty() { res } else { ecode };
+                ("failed", allow_installer_code(raw, etc_exit))
+            };
+            members.push(PassMember {
+                member: "etc".to_owned(),
+                member_result: mr,
+                reason_code: rc,
+                detail: why.to_owned(),
+            });
+        } else {
+            members.push(PassMember {
+                member: "etc".to_owned(),
+                member_result: "skipped",
+                reason_code: not_run_reason.to_owned(),
+                detail: String::new(),
+            });
+        }
+    }
+
+    if let Some(scripts) = rec["scripts"].as_array() {
+        for row in scripts {
+            let name = match row["name"].as_str().unwrap_or("") {
+                "ap-batch-claude" => "ap-batch-claude",
+                "ap-batch-vertex" => "ap-batch-vertex",
+                _ => "unknown",
+            };
+            let res = row["result"].as_str().unwrap_or("failed");
+            let mr = match res {
+                "same" | "written" | "absent" => "ok",
+                "busy" => "skipped",
+                _ => "failed",
+            };
+            members.push(PassMember {
+                member: format!("scripts:{name}"),
+                member_result: mr,
+                reason_code: res.to_owned(),
+                detail: String::new(),
+            });
+        }
+    }
+
+    if let Some(checkouts_val) = rec.get("checkouts") {
+        if let Some(rows) = checkouts_val.as_array() {
+            for row in rows {
+                let path = row["path"].as_str().unwrap_or("");
+                let res = row["result"].as_str().unwrap_or("git_failed");
+                let mr = if matches!(res, "current" | "forwarded") {
+                    "ok"
+                } else {
+                    "failed"
+                };
+                members.push(PassMember {
+                    member: checkout_member_name(path),
+                    member_result: mr,
+                    reason_code: res.to_owned(),
+                    detail: String::new(),
+                });
+            }
+        } else {
+            members.push(PassMember {
+                member: "checkouts".to_owned(),
+                member_result: "skipped",
+                reason_code: not_run_reason.to_owned(),
+                detail: String::new(),
+            });
+        }
+    }
+
+    if let Some(merges) = rec["merges"].as_object() {
+        let failed = merges.get("failed").and_then(Value::as_u64).unwrap_or(0);
+        let err = merges.get("error").and_then(Value::as_str).unwrap_or("");
+        if failed > 0 {
+            members.push(PassMember {
+                member: "merges".to_owned(),
+                member_result: "failed",
+                reason_code: if err.is_empty() {
+                    "merges_failed".to_owned()
+                } else {
+                    err.to_owned()
+                },
+                detail: format!("failed={failed}"),
+            });
+        } else {
+            members.push(PassMember {
+                member: "merges".to_owned(),
+                member_result: "ok",
+                reason_code: "ok".to_owned(),
+                detail: String::new(),
+            });
+        }
+    }
+
+    for spoke in ["pc", "pc_stage", "cloud"] {
+        if let Some(val) = rec.get(spoke) {
+            if let Some(obj) = val.as_object() {
+                let res = obj
+                    .get("result")
+                    .and_then(Value::as_str)
+                    .unwrap_or("failed");
+                let scode = obj.get("code").and_then(Value::as_str).unwrap_or("");
+                let mr = match res {
+                    "installed" | "same" => "ok",
+                    "suppressed" if scode == "attempt_exists" => "skipped",
+                    _ => "failed",
+                };
+                members.push(PassMember {
+                    member: format!("spoke:{spoke}"),
+                    member_result: mr,
+                    reason_code: if scode.is_empty() {
+                        res.to_owned()
+                    } else {
+                        scode.to_owned()
+                    },
+                    detail: String::new(),
+                });
+            } else {
+                members.push(PassMember {
+                    member: format!("spoke:{spoke}"),
+                    member_result: "skipped",
+                    reason_code: not_run_reason.to_owned(),
+                    detail: String::new(),
+                });
+            }
+        }
+    }
+
+    members
+}
+
+fn emit_pass_line(env: &[(String, String)], rec: &Value, is_rollback: bool) {
+    if let Some(inv) = invocation_id(env) {
+        let members = collect_pass_members(rec, is_rollback);
+        let line = format_pass_line(inv, members);
+        let _ = writeln!(std::io::stderr(), "{line}");
+    }
+}
+
 /// One call: the record and the exit code. The record is in `<state>/last.json` for every end but
 /// `invalid_input`.
 pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
-    if let Err(field) = check(r) {
-        return invalid(&field);
-    }
     let env = s.environment();
+    if let Err(field) = check(r) {
+        let out = invalid(&field);
+        emit_pass_line(&env, &out.0, false);
+        return out;
+    }
     let text = |k: &str| r[k].as_str().unwrap_or_default().to_owned();
     let name = text("repository")
         .split_once('/')
@@ -3938,6 +4535,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
         );
     }
     drop(c.lock);
+    emit_pass_line(&c.env, &c.rec, r.get("rollback").is_some());
     (c.rec, exit)
 }
 /// `ap deliver check`: the request check of `execute` and nothing after it: no state directory, no
@@ -3985,9 +4583,15 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
         .is_ok()
         && bytes.len() as u64 <= LIMIT;
     let (rec, exit) = if !argv.is_empty() && !only_check && !only_plan {
-        invalid("args")
+        let out = invalid("args");
+        emit_pass_line(&Host.environment(), &out.0, false);
+        out
     } else if !read {
-        invalid("stdin")
+        let out = invalid("stdin");
+        if !only_check && !only_plan {
+            emit_pass_line(&Host.environment(), &out.0, false);
+        }
+        out
     } else if only_check {
         check_request(&serde_json::from_slice(&bytes).unwrap_or(Value::Null))
     } else if only_plan {
