@@ -1117,6 +1117,41 @@ WRAP
     && [ -f "$work_pg/partial-git/wt/b.txt" ] && [ -d "$work_pg/partial-git/wt/.git" ]; } \
     && ok "task-dirs prune: interrupted git retry counts 2 absent files already_absent and $want_kept present files kept_with_session; closed" \
     || bad "task-dirs partial-git retry rc=$rc want_kept=$want_kept $pg_out $(cat "$t/err")"
+  # P2 regression (r3): rmdir of an empty dir-a (0 files deleted) still counts as an effect, so dir-b guard failure exits 3
+  local work_rm=$t/work-mid-rmdir td_state_rm=$t/state-td-rm proc_rm=$t/proc-td-rm
+  mkdir -p "$work_rm" "$proc_rm" "$t/bin-mid-rm"
+  mk "$work_rm/dir-a/a.txt" 'alpha' "$old8"
+  mk "$work_rm/dir-b/b.txt" 'beta' "$old8"
+  python3 -I -c 'import json, sys; json.dump({"intent": [], "hold": [], "unit": []}, open(sys.argv[1], "w"))' "$t/store.json"
+  reset
+  AP_ARCHIVE_WORK=$work_rm AP_ARCHIVE_PROC=$proc_rm AP_ARCHIVE_STATE=$td_state_rm AP_ARCHIVE_NOW=2026-12-11T14:45:00Z run upload task-dirs
+  local rm_id; rm_id=$(js "$(out)" 'r["id"]')
+  AP_ARCHIVE_WORK=$work_rm AP_ARCHIVE_PROC=$proc_rm AP_ARCHIVE_STATE=$td_state_rm run check-restore "$rm_id" --key-file "$key"
+  [ "$rc" -eq 0 ] && [ "$(js "$(out)" 'r["state"]')" = restorable ] || bad "task-dirs rmdir check-restore rc=$rc"
+  # Remove dir-a's manifest file so dir-a is empty and remove_dirs removes dir-a with deleted=0
+  rm -- "$work_rm/dir-a/a.txt"
+  word w-td-rm granted deletion "ap-archive:task-dirs:$rm_id"
+  cat > "$t/bin-mid-rm/ont" <<'WRAP'
+#!/usr/bin/env bash
+if [ ! -e "$MID_DIR_A" ]; then
+  export FAKE_UNQUALIFIED=1
+fi
+exec "$FAKE_BIN/ont" "$@"
+WRAP
+  chmod +x "$t/bin-mid-rm/ont"
+  reset
+  PATH="$t/bin-mid-rm:$PATH" FAKE_BIN="$fake" MID_DIR_A="$work_rm/dir-a" \
+    AP_ARCHIVE_WORK=$work_rm AP_ARCHIVE_PROC=$proc_rm AP_ARCHIVE_STATE=$td_state_rm \
+    run prune "$rm_id" --owner-word w-td-rm --client lead-cli --agent lead-agent --session sess-rm
+  PATH=$P0
+  local rm_state
+  rm_state=$(python3 -I -c 'import json, sys; recs = {}; [recs.__setitem__(r["id"], r) for r in (json.loads(l) for l in open(sys.argv[1]))]; print(recs[sys.argv[2]]["state"])' "$td_state_rm/log.jsonl" "$rm_id")
+  { [ "$rc" -eq 3 ] && err_is store_unqualified && [ -s "$t/out" ] && [ "$(js "$(out)" 'r["state"]')" = restorable ] \
+    && [ "$rm_state" = restorable ] && [ "$(word_status w-td-rm)" = granted ] \
+    && [ ! -e "$work_rm/dir-a" ] && [ -f "$work_rm/dir-b/b.txt" ]; } \
+    && ok "task-dirs prune: empty dir-a rmdir + dir-b store_unqualified fails exit 3 with restorable record, word granted, dir-b intact" \
+    || bad "task-dirs rmdir mid-fail rc=$rc state=$rm_state word=$(word_status w-td-rm) $(cat "$t/out") $(cat "$t/err")"
+
   cp "$t/store.mid-saved" "$t/store.json"
 }
 

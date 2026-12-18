@@ -1089,7 +1089,8 @@ def sessions_of(rows):
 
 def remove_dirs(key, rows):
     """After every file of a session was deleted: its emptied directories below and with `P/`, deepest first; a
-    directory that is not empty, or no longer a directory, is left."""
+    directory that is not empty, or no longer a directory, is left. Returns the number of directories removed."""
+    removed = 0
     dirs = set()
     for r in rows:
         parts = r["path"].split("/")
@@ -1105,22 +1106,25 @@ def remove_dirs(key, rows):
         fd, name = got
         try:
             os.rmdir(name, dir_fd=fd)
+            removed += 1
         except OSError:
             pass
         finally:
             os.close(fd)
+    return removed
 
 
 def prune_session(key, rows, counts):
     """R26: a session pruned whole or not at all. Read whole first; when any file differs or is held open, none is
-    deleted. Then each file is tested again directly before its delete; a failed test stops the session."""
+    deleted. Then each file is tested again directly before its delete; a failed test stops the session.
+    Returns the number of emptied directories removed."""
     held = open_inodes()
     seen = [(r, probe(r, held)) for r in rows]
     if any(s in ("changed", "open") for _, s in seen):
         for _, s in seen:
             counts[{"absent": "already_absent", "changed": "kept_changed", "open": "kept_open",
                     "same": "kept_with_session"}[s]] += 1
-        return
+        return 0
     todo = []
     for r, s in seen:
         if s == "absent":
@@ -1137,8 +1141,8 @@ def prune_session(key, rows, counts):
         else:
             counts["kept_changed" if s == "changed" else "kept_open"] += 1
             counts["kept_with_session"] += len(todo) - n - 1
-            return
-    remove_dirs(key, rows)
+            return 0
+    return remove_dirs(key, rows)
 
 
 def file_absent(row):
@@ -1161,9 +1165,9 @@ def file_absent(row):
         os.close(fd)
 
 
-def check_task_dir_guards(rec, counts):
+def check_task_dir_guards(rec, effect_occurred):
     """Re-read store intents/holds and /proc cwds before processing a task-dir group (R40).
-    Refuses (exit 2) before any deletion; fails (exit 3, leaving `rec` restorable) after deletions began."""
+    Refuses (exit 2) before any effect; fails (exit 3, leaving `rec` restorable) after deletions or rmdirs began."""
     try:
         exclusions = task_dir_exclusions()
         if exclusions["unresolved_holds"]:
@@ -1173,7 +1177,7 @@ def check_task_dir_guards(rec, counts):
             raise refuse("proc_unreadable")
         return exclusions, cwds
     except Stop as s:
-        if counts["deleted"] > 0:
+        if effect_occurred:
             raise fail(s.code, rec)
         raise
 
@@ -1207,8 +1211,9 @@ def do_prune(rid, opts):
     counts = {"deleted": 0, "kept_changed": 0, "kept_open": 0, "kept_with_session": 0, "already_absent": 0,
               "bytes_freed": 0}
     if rec["class"] == "task-dirs":
+        effect_occurred = False
         for key, rs in task_dirs_of(rows, rel(os.path.abspath(rec["work_root"]))):
-            exclusions, cwds = check_task_dir_guards(rec, counts)
+            exclusions, cwds = check_task_dir_guards(rec, effect_occurred)
             abs_dir = "/" + key
             if os.path.lexists(abs_dir) and task_dir_protected_now(abs_dir, exclusions, cwds):
                 for r in rs:
@@ -1217,7 +1222,8 @@ def do_prune(rid, opts):
                     else:
                         counts["kept_with_session"] += 1
                 continue
-            prune_session(key, rs, counts)
+            dirs_removed = prune_session(key, rs, counts)
+            effect_occurred = effect_occurred or counts["deleted"] > 0 or dirs_removed > 0
     else:
         for key, rs in sessions_of(rows):
             prune_session(key, rs, counts)
