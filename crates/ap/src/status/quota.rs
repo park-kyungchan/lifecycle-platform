@@ -712,12 +712,14 @@ fn family_tier(model: &str) -> Option<&'static str> {
     if model == "opus"
         || model == "gpt-6.2-sol"
         || model.starts_with("gemini-4-neon-")
-        || model.starts_with("gemini-helium-")
+        || model == "gemini-helium-high"
     {
         Some("large")
     } else if model == "sonnet"
         || model == "gpt-6.1-terra"
         || model.starts_with("gemini-4-hydrogen-")
+        || model == "gemini-helium-medium"
+        || model == "gemini-helium-low"
     {
         Some("medium")
     } else {
@@ -1821,6 +1823,24 @@ mod tests {
         assert!(err.detail.as_str().unwrap().starts_with("quota_routing"));
     }
 
+    #[test]
+    fn tier_for_medium_helium_reaches_codex_fallback_in_medium_tier() {
+        let pol: Value = serde_json::from_slice(include_bytes!(
+            "../../../../host/etc/agent-platform/policy.json"
+        ))
+        .expect("shipped policy parses");
+        let cfg = config(&pol).expect("quota_routing valid").expect("some");
+        let med = tier_for(&cfg, "agy", "gemini-helium-medium").expect("medium tier");
+        assert!(
+            med.iter()
+                .any(|c| c.runtime == "codex" && c.model == "gpt-6.2-sol" && c.effort == "medium"),
+            "medium tier lacks codex gpt-6.2-sol medium fallback: {med:?}"
+        );
+        // Document current lookup precedence: tier_for matches (runtime, model) without effort, so codex hits large first.
+        let codex_hit = tier_for(&cfg, "codex", "gpt-6.2-sol").expect("codex tier");
+        assert!(codex_hit.iter().any(|c| c.effort == "high"));
+    }
+
     // spec: specs/ap/policy.md#R22
     #[test]
     fn quota_routing_capacity_rejects_bad_shapes_and_unknown_accounts() {
@@ -2164,19 +2184,19 @@ mod tests {
                 ("agy", "/root/.agy-accounts/b", agy_window(json!(agy))),
             ])
         };
-        // The tiers hold claude candidates alone: no candidate is of another family than Anthropic, so
-        // `others_short` fails closed whatever AGY and Codex read.
-        assert!(!others_short(&policy, &snapshot(12.0), "anthropic"));
+        // Multi-pool tiers (claude, agy, codex): others_short reflects non-anthropic pools directly.
+        assert!(others_short(&policy, &snapshot(12.0), "anthropic"));
         assert!(!others_short(&policy, &snapshot(16.0), "anthropic"));
-        // Claude at 60 is not short: the only candidates of another family than Google's are not all short.
+        // Claude at 60 is not short: the non-Google pool has room.
         assert!(!others_short(&policy, &snapshot(12.0), "google"));
-        // No candidate of any tier names agy or codex.
+        // Every tier spans at least two runtimes.
         let cfg = config(&policy).unwrap().unwrap();
         for list in cfg.tiers.values() {
-            assert!(list.iter().all(|c| c.runtime == "claude"), "{list:?}");
+            let runtimes: std::collections::BTreeSet<&str> =
+                list.iter().map(|c| c.runtime.as_str()).collect();
+            assert!(runtimes.len() >= 2, "{list:?}");
         }
-        // A short claude route stays claude, on its own accounts, whatever AGY and Codex read: with no candidate
-        // left of its tier the static route stays (no stop, no wait).
+        // A short claude opus route shifts to another pool when AGY/Codex have room, and stays when they are spent.
         let low_claude = |agy: f64, codex: f64| {
             short_snapshot(&[
                 ("agy", "/root/.agy-accounts/a", agy_window(json!(agy))),
@@ -2188,19 +2208,33 @@ mod tests {
                 ("codex", "/root/.codex-template", codex_window(json!(codex))),
             ])
         };
-        for model in ["opus", "sonnet"] {
-            for role in ["implementer", "fixer", "reviewer", "writer"] {
-                let requested = SelectedRoute {
-                    runtime: "claude".into(),
-                    model: model.into(),
-                    effort: "high".into(),
-                    accounts: vec!["/root/.claude".into()],
-                };
-                for snap in [snapshot(12.0), low_claude(99.0, 99.0), low_claude(0.0, 0.0)] {
-                    let r = select_route(&policy, &cfg, &snap, role, &requested, None, |_| false);
-                    assert_eq!(r, requested, "{role} {model}");
-                }
-            }
+        let requested = SelectedRoute {
+            runtime: "claude".into(),
+            model: "opus".into(),
+            effort: "high".into(),
+            accounts: vec!["/root/.claude".into()],
+        };
+        let swapped = select_route(
+            &policy,
+            &cfg,
+            &low_claude(99.0, 99.0),
+            "implementer",
+            &requested,
+            None,
+            |_| false,
+        );
+        assert_ne!(swapped.runtime, "claude", "{swapped:?}");
+        for snap in [snapshot(12.0), low_claude(0.0, 0.0)] {
+            let r = select_route(
+                &policy,
+                &cfg,
+                &snap,
+                "implementer",
+                &requested,
+                None,
+                |_| false,
+            );
+            assert_eq!(r, requested, "{r:?}");
         }
     }
 
@@ -2863,8 +2897,8 @@ mod tests {
             None,
             |_| false,
         );
-        // The `Claude and GPT models` pool of AGY reads 93, but no AGY candidate is left in the tiers.
-        assert_eq!((r.runtime.as_str(), r.model.as_str()), ("claude", "sonnet"));
+        // Sonnet is removed; the fallback candidate in medium tier is claude/opus (effort medium).
+        assert_eq!((r.runtime.as_str(), r.model.as_str()), ("claude", "opus"));
     }
 
     // spec: specs/ap/policy.md#R22
@@ -2908,7 +2942,7 @@ mod tests {
             None,
             |_| false,
         );
-        assert_eq!((r.runtime.as_str(), r.model.as_str()), ("claude", "sonnet"));
+        assert_eq!((r.runtime.as_str(), r.model.as_str()), ("claude", "opus"));
     }
 
     // spec: specs/ap/policy.md#R22
