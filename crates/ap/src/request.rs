@@ -841,11 +841,20 @@ fn agy_prompt_recorded(
         session,
         role: "lead",
     };
-    let applied = match store::record_request(s, store, &actor, format!("{rid}-record"), p) {
+    let apply_rid = format!("{rid}-record");
+    // Check action_log before calling record_request so repeated PreInvocation fires for the same
+    // (conversationId, lastUserInput) do not emit request_id_reused refusals when said_at advances.
+    if matches!(
+        store::action_applied(s, store, "ap", actor.agent, &apply_rid, "record_request"),
+        Ok(true)
+    ) {
+        return Ok(None);
+    }
+    let applied = match store::record_request(s, store, &actor, apply_rid, p) {
         Ok(a) => a,
         Err(f) => {
             let code = store::code(&f);
-            // Same (conversationId, lastUserInput) already recorded in an earlier second of the same turn.
+            // Concurrent race: same (conversationId, lastUserInput) committed after the log check.
             if code == "request_id_reused" {
                 return Ok(None);
             }

@@ -40,6 +40,12 @@ struct F {
     files: BTreeMap<String, Vec<u8>>,
     objects: BTreeMap<String, Value>,
     applied: BTreeMap<String, (Value, Value)>,
+    /// Applied rows indexed by derived R9 `action_id`, as `ont log` returns them.
+    applied_log: BTreeMap<String, Value>,
+    /// Count of `request_id_reused` refusals emitted by `apply`.
+    refused_reused: usize,
+    /// Fail `ont log` calls when true (simulates transient read failure).
+    fail_log: bool,
     /// The next this many calls answer `store_busy`.
     busy: usize,
     pauses: usize,
@@ -91,6 +97,9 @@ impl F {
             files: BTreeMap::new(),
             objects: BTreeMap::new(),
             applied: BTreeMap::new(),
+            applied_log: BTreeMap::new(),
+            refused_reused: 0,
+            fail_log: false,
             busy: 0,
             pauses: 0,
             alter_words: false,
@@ -131,6 +140,7 @@ impl F {
         let name = |(a, b): &(Vec<String>, Value)| match a[0].as_str() {
             "action" => format!("apply {}", b["action_type"].as_str().unwrap()),
             "get" => format!("get {}", b["id"]["object_type"].as_str().unwrap()),
+            "log" => "log".to_owned(),
             other => format!("{other} {}", b["object_type"].as_str().unwrap()),
         };
         self.calls.iter().map(name).collect()
@@ -198,6 +208,7 @@ impl F {
             if *first == content {
                 return ok(json!({"outcome": "already_applied", "edits": edits}));
             }
+            self.refused_reused += 1;
             return refused("request_id_reused");
         }
         if self.cut == Some(action) {
@@ -256,6 +267,18 @@ impl F {
         }
         self.applied
             .insert(derived, (content, json!(edits.clone())));
+        let agent = body["agent"].as_str().unwrap_or("");
+        let request_id = body["request_id"].as_str().unwrap_or("");
+        let action_id = ap::store::request_action_id("ap", agent, request_id);
+        self.applied_log.insert(
+            action_id.clone(),
+            json!({
+                "action_id": action_id,
+                "action_type": action,
+                "outcome": "applied",
+                "edits": edits,
+            }),
+        );
         ok(json!({"outcome": "applied", "edits": edits}))
     }
     fn fields(o: &Value) -> Value {
@@ -264,6 +287,27 @@ impl F {
         fields
             .map(|(k, v)| (k.clone(), json!({"kind": "value", "value": v})))
             .collect()
+    }
+    fn log(&self, body: &Value) -> Answer {
+        if self.fail_log {
+            return Err(Failure {
+                code: "process_failed",
+                field: "ont".into(),
+                detail: Value::Null,
+            });
+        }
+        let rows: Vec<Value> = body["action_id"]
+            .as_str()
+            .and_then(|aid| self.applied_log.get(aid))
+            .filter(|row| {
+                body.get("outcome")
+                    .and_then(Value::as_str)
+                    .is_none_or(|o| row["outcome"] == o)
+            })
+            .cloned()
+            .into_iter()
+            .collect();
+        ok(json!({"rows": rows, "withheld": 0, "continuation": null}))
     }
     fn get(&self, body: &Value) -> Answer {
         let id = &body["id"];
@@ -340,6 +384,7 @@ impl System for F {
                 self.apply(input)
             }
             "get" => self.get(input),
+            "log" => self.log(input),
             "search" => self.search(input),
             other => panic!("ont {other}"),
         }
@@ -3005,11 +3050,18 @@ fn r30_antigravity_transcript_verified_and_dual_hooks_with_dedup() {
     assert!(msg1.contains("(verified, unrouted) by the hook"), "{msg1}");
     assert!(msg1.contains(&agy_record), "{msg1}");
 
-    // Second invocation in the same turn (invocationNum: 2, same conversationId + lastUserInput) deduplicates to `{}`!
+    // Second invocation in the same turn (invocationNum: 2, same conversationId + lastUserInput) deduplicates to `{}` with zero extra apply writes!
+    let writes_before_v2 = f.writes();
     let mut pre2 = pre.clone();
     pre2["invocationNum"] = json!(2);
     let out2 = ap::request::hook(&mut f, None, &pre2).unwrap();
     assert_eq!(out2, "{}", "second PreInvocation must deduplicate");
+    assert_eq!(
+        f.writes(),
+        writes_before_v2,
+        "deduplicated verified repeat must not call action apply"
+    );
+    assert_eq!(f.refused_reused, 0);
 
     // Unverified PreInvocation (no matching line in transcript): records once, deduplicates on second invocation even in later second.
     let pre_unv = json!({
@@ -3028,12 +3080,22 @@ fn r30_antigravity_transcript_verified_and_dual_hooks_with_dedup() {
         msgu1.contains("(unverified, unrouted) by the hook"),
         "{msgu1}"
     );
-    // Advance wall clock by 5s so `said_at` differs: store returns `request_id_reused`, hook deduplicates to `{}`!
+    // Advance wall clock by 5s so `said_at` would differ: pre-check hits action_log, zero record_request calls and zero request_id_reused refusals!
+    let writes_before_u2 = f.writes();
     f.wall += std::time::Duration::from_secs(5);
     let out_u2 = ap::request::hook(&mut f, None, &pre_unv).unwrap();
     assert_eq!(
         out_u2, "{}",
         "unverified repeat in later second must deduplicate"
+    );
+    assert_eq!(
+        f.writes(),
+        writes_before_u2,
+        "unverified repeat must not issue record_request"
+    );
+    assert_eq!(
+        f.refused_reused, 0,
+        "unverified repeat must emit zero request_id_reused refusals"
     );
 
     // Skips: empty lastUserInput, slash command, envelope -> `{}` without calling store.
@@ -3576,4 +3638,90 @@ fn r25_admits_agy_account_brain_transcripts_and_refuses_traversal() {
             "{bad_path}"
         );
     }
+}
+
+// spec: specs/ap/request.md#R30
+#[test]
+fn r30_preinvocation_idempotent_zero_reused_refusals_and_preserves_distinct_and_errors() {
+    // Matches engine `action.md` R9 derivation verbatim (verified against live work.sqlite).
+    assert_eq!(
+        ap::store::request_action_id(
+            "ap",
+            "hook",
+            "hook-4a5beb7a40ad6f9c2140959f6f1c31a4026868bc-record"
+        ),
+        "act-rq-4e9be365c20e1511a27a7ac278cf3178"
+    );
+
+    let mut f = F::new();
+    // Start 60s before mock `NOW` so advancing wall time across tool turns stays in the past.
+    f.wall -= std::time::Duration::from_secs(60);
+    let pre = json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": "conv-idem",
+        "lastUserInput": "first prompt",
+        "cwd": "/work/ws-v4"
+    });
+    let out1 = ap::request::hook(&mut f, None, &pre).unwrap();
+    assert!(
+        out1.contains("(unverified, unrouted) by the hook"),
+        "{out1}"
+    );
+    assert_eq!((f.writes(), f.refused_reused), (1, 0));
+
+    // Repeated identical invocations across advancing wall seconds emit 0 writes and 0 refusals.
+    for dt in [1u64, 7, 30] {
+        f.wall += std::time::Duration::from_secs(dt);
+        assert_eq!(ap::request::hook(&mut f, None, &pre).unwrap(), "{}");
+    }
+    assert_eq!(
+        (f.writes(), f.refused_reused, f.requests().len()),
+        (1, 0, 1)
+    );
+
+    // Distinct prompt in the same session is still recorded cleanly.
+    let mut pre_distinct = pre.clone();
+    pre_distinct["lastUserInput"] = json!("second distinct prompt");
+    let out_d = ap::request::hook(&mut f, None, &pre_distinct).unwrap();
+    assert!(
+        out_d.contains("(unverified, unrouted) by the hook"),
+        "{out_d}"
+    );
+    assert_eq!(
+        (f.writes(), f.refused_reused, f.requests().len()),
+        (2, 0, 2)
+    );
+
+    // Transient `ont log` failure falls through to `record_request`: new prompt still records,
+    // and existing prompt still deduplicates via `request_id_reused`.
+    f.fail_log = true;
+    f.wall += std::time::Duration::from_secs(3);
+    assert_eq!(ap::request::hook(&mut f, None, &pre).unwrap(), "{}");
+    assert_eq!((f.writes(), f.refused_reused), (3, 1));
+
+    let mut pre_new = pre.clone();
+    pre_new["lastUserInput"] = json!("third prompt during log blip");
+    let out_n = ap::request::hook(&mut f, None, &pre_new).unwrap();
+    assert!(
+        out_n.contains("(unverified, unrouted) by the hook"),
+        "{out_n}"
+    );
+    assert_eq!(
+        (f.writes(), f.refused_reused, f.requests().len()),
+        (4, 1, 3)
+    );
+    f.fail_log = false;
+
+    // Non-duplicate `record_request` refusal is never swallowed.
+    let mut pre_err = pre.clone();
+    pre_err["lastUserInput"] = json!("prompt hitting non-duplicate error");
+    f.refuse = Some((
+        "record_request",
+        json!({"status": "refused", "code": "submission_criteria"}),
+    ));
+    let out_err = ap::request::hook(&mut f, None, &pre_err).unwrap();
+    assert!(
+        out_err.contains("not recorded by the hook (submission_criteria)"),
+        "{out_err}"
+    );
 }
