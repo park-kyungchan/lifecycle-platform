@@ -54,17 +54,54 @@ unsample() {
   wait "$sampler" 2>/dev/null
   sampler=
 }
+emitted=0
+cmd_pid=
+low=$in/low
+first=
+lowest_mb() {
+  local lowest=- sampled=
+  if [ -n "${first:-}" ]; then
+    lowest=$first
+    sampled=$(cat -- "$low" 2>/dev/null)
+    case $sampled in "" | *[!0-9]*) ;; *) [ "$sampled" -ge "$lowest" ] || lowest=$sampled ;; esac
+    lowest=$((lowest / 1024))
+  fi
+  printf '%s\n' "$lowest"
+}
+emit_trailer() {
+  local trc=$1
+  [ "$emitted" -eq 0 ] || return 0
+  emitted=1
+  trap '' TERM HUP
+  if [ -n "$cmd_pid" ]; then
+    kill -TERM "$cmd_pid" 2>/dev/null
+    wait "$cmd_pid" 2>/dev/null
+    cmd_pid=
+  fi
+  unsample
+  local lmb
+  lmb=$(lowest_mb)
+  printf '\0ap-check %s %s %s\n' "$nonce" "$trc" "$lmb" >&2
+  clean "$in" "$tmp"
+  trap - EXIT TERM HUP
+}
 trap 'unsample; clean "$in" "$tmp"' EXIT
 # The bound ran out before any command (the lock wait of R9, the step of R18): the call ends with 124 and `-`.
 out_of_time() {
-  clean "$in" "$tmp"; trap - EXIT
+  [ "$emitted" -eq 0 ] || exit 0
+  emitted=1
+  trap '' TERM HUP
   printf '\0ap-check %s %s -\n' "$nonce" 124 >&2
+  clean "$in" "$tmp"; trap - EXIT TERM HUP
   exit 0
 }
 queue_timeout() {
-  clean "$in" "$tmp"; trap - EXIT
+  [ "$emitted" -eq 0 ] || exit 75
+  emitted=1
+  trap '' TERM HUP
   printf 'check: pc: pc_queue_timeout\n' >&2
   printf '\0ap-check %s queue_timeout -\n' "$nonce" >&2
+  clean "$in" "$tmp"; trap - EXIT TERM HUP
   exit 75
 }
 mkdir -p -- "$work/trees" "$work/repos" "$work/targets" "$home" "$bun_cache" "$work/locks" "$work/used" "$in" "$tmp" || { say "work directory"; exit 3; }
@@ -255,13 +292,15 @@ step() {
   case $r in /etc/* | '') ;; /*) [ ! -f "$r" ] || resolv=(--ro-bind "$r" "$r") ;; esac
   left=$((start + limit - $(now)))
   [ "$left" -ge 1 ] || out_of_time
-  timeout -k 10 "$left" nice -n 10 bwrap "${ns[@]}" "${view[@]}" ${resolv[@]+"${resolv[@]}"} \
+  cmd_left=$(( left > 25 ? left - 20 : 1 ))
+  step_start=$(now)
+  timeout -k 10 "$cmd_left" nice -n 10 bwrap "${ns[@]}" "${view[@]}" ${resolv[@]+"${resolv[@]}"} \
     --ro-bind "$tree" "$tree" --ro-bind "$repo" "$tree/.git" --bind "$rw" "$rw" --remount-ro / \
     --setenv CARGO_HOME "$home" --setenv BUN_INSTALL_CACHE_DIR "$bun_cache" --setenv TMPDIR /tmp \
     --unsetenv CARGO_NET_OFFLINE --unsetenv CARGO_TARGET_DIR \
     --chdir /tmp -- "$@" </dev/null >&2 9>&- 11>&-
   stepped=$?
-  case $stepped in 124 | 137) [ $(($(now) - start)) -lt "$limit" ] || out_of_time ;; esac
+  case $stepped in 124 | 137) [ $(($(now) - step_start)) -lt "$cmd_left" ] || out_of_time ;; esac
   return "$stepped"
 }
 fetch() { step "$home" cargo fetch --locked --manifest-path "$1" || { say "fetch"; exit 3; }; }
@@ -319,11 +358,12 @@ fi
 # The sampler writes nothing to the session's streams; it is killed before the status line and at
 # this script's exit, and ends by itself at the call's deadline or once this script is gone (R10).
 mem() { sed -n 's/^MemAvailable: *\([0-9][0-9]*\) kB$/\1/p' /proc/meminfo 2>/dev/null; }
-low=$in/low first=
 left=$((start + limit - $(now)))
 if [ "$left" -lt 1 ]; then
   rc=124
 else
+  # Post-start termination always emits the trailer before cleanup (R11).
+  trap 'emit_trailer 124; exit 124' TERM HUP
   first=$(mem)
   case $first in *[!0-9]*) first= ;; esac
   if [ -n "$first" ]; then
@@ -347,27 +387,21 @@ else
   # The command (R8): the view above, a network namespace of its own with the loopback alone, the
   # tree and the target directory writable, the cargo home read-only, the network off for cargo; the
   # bun cache read-only and named by BUN_INSTALL_CACHE_DIR, so that ./check installs offline from it.
-  timeout -k 10 "$left" nice -n 10 bwrap "${ns[@]}" --unshare-net "${view[@]}" \
+  # Keep a 20 s buffer (with -k 10) so timeout finishes >=10 s before check.rs cuts SSH at deadline + GRACE (30 s).
+  cmd_left=$(( left > 25 ? left - 20 : 1 ))
+  cmd_start=$(now)
+  timeout -k 10 "$cmd_left" nice -n 10 bwrap "${ns[@]}" --unshare-net "${view[@]}" \
     --bind "$tree" "$tree" --ro-bind "$repo" "$tree/.git" --bind "$target" "$target" --ro-bind "$home" "$home" --ro-bind "$bun_cache" "$bun_cache" --remount-ro / \
     --setenv CARGO_TARGET_DIR "$target" --setenv CARGO_HOME "$home" --setenv BUN_INSTALL_CACHE_DIR "$bun_cache" --setenv TMPDIR /tmp \
     --setenv AP_CHECK_HOST pc --setenv CARGO_INCREMENTAL 0 --setenv CARGO_PROFILE_DEV_DEBUG 0 --setenv CARGO_PROFILE_TEST_DEBUG 0 \
     --setenv CARGO_BUILD_JOBS "$cargo_jobs" \
     --setenv CARGO_NET_OFFLINE true \
-    --chdir "$tree" -- "${cmd[@]}" </dev/null 9>&- 11>&-
+    --chdir "$tree" -- "${cmd[@]}" </dev/null 9>&- 11>&- &
+  cmd_pid=$!
+  wait "$cmd_pid"
   rc=$?
-  case $rc in 124 | 137) [ $(($(now) - start)) -lt "$limit" ] || rc=124 ;; esac
-fi
-unsample
-# The lowest reading in MB: the sampler's file where it holds a lower number, else the first
-# reading; `-` where no command ran or that first reading failed.
-lowest=-
-if [ -n "$first" ]; then
-  lowest=$first
-  sampled=$(cat -- "$low" 2>/dev/null)
-  case $sampled in "" | *[!0-9]*) ;; *) [ "$sampled" -ge "$lowest" ] || lowest=$sampled ;; esac
-  lowest=$((lowest / 1024))
+  cmd_pid=
+  case $rc in 124 | 137) [ $(($(now) - cmd_start)) -lt "$cmd_left" ] || rc=124 ;; esac
 fi
 touch -- "$work/used/$key"
-clean "$in" "$tmp"
-trap - EXIT
-printf '\0ap-check %s %s %s\n' "$nonce" "$rc" "$lowest" >&2
+emit_trailer "$rc"
