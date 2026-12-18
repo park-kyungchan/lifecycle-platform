@@ -10,8 +10,10 @@
 //! `ont-pg-corpus install-ddl` (R42) times the domain's DDL into a schema
 //! that does not exist yet, and `ont-pg-corpus export` (R41) writes the six
 //! tables of a schema, read in one `REPEATABLE READ READ ONLY` transaction,
-//! into a new SQLite file and reconciles it. All
-//! connect as `--user` (`postgres` by default) on `--host`, a host name or
+//! into a new SQLite file and reconciles it. `ont-pg-corpus bench-gate` (R43)
+//! is a pure offline gate over the JSON output of `sync-and-bench`. All
+//! database verbs connect as `--user` (`postgres` by default) on `--host`, a
+//! host name or
 //! a socket directory (R35); over a socket directory a role other than
 //! `postgres` needs no password (peer), and `--secrets-json` is then read
 //! by the reader check only. Passwords come only from `--secrets-json` and
@@ -28,6 +30,7 @@ use ont_sql::{
 };
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -37,6 +40,7 @@ const USAGE: &str = "usage: ont-pg-corpus sync-and-bench --sqlite-dir <dir> [--s
        ont-pg-corpus bench-reads --sqlite-dir <dir> [--secrets-json <path>] [--user postgres] [--domain corpus] [--schema <domain>] [--host 127.0.0.1] [--port 5432] [--database corpus] [--runs 5]
        ont-pg-corpus install-ddl --sqlite-dir <dir> [--io-timeout-ms <n>] and the connection options above
        ont-pg-corpus export --to <new.sqlite> [--sqlite-dir <dir>] [--io-timeout-ms <n>] and the connection options above
+       ont-pg-corpus bench-gate --input <path|-> [--factor 1.5] [--floor-ms 15.0] [--include-reads]
 sync-and-bench also takes [--io-timeout-ms <n>] (its copy connection; none by default)
 --secrets-json is required unless --host is a socket directory (beginning with /) and --user is not postgres";
 /// The one reader role, of the domain `corpus` only; no other domain has one.
@@ -67,6 +71,21 @@ enum Verb {
     Export,
 }
 
+struct GateArgs {
+    input: String,
+    factor: f64,
+    floor_ms: f64,
+    include_reads: bool,
+}
+
+enum Parsed {
+    Db(Args),
+    Gate(GateArgs),
+}
+
+const DEFAULT_GATE_FACTOR: f64 = 1.5;
+const DEFAULT_GATE_FLOOR_MS: f64 = 15.0;
+
 struct Args {
     verb: Verb,
     /// Required but by `export`, where it names the source to compare.
@@ -86,6 +105,54 @@ struct Args {
     port: u16,
     database: String,
     runs: usize,
+}
+
+fn parse_cli(argv: &[String]) -> Result<Parsed, String> {
+    if argv.first().map(String::as_str) == Some("bench-gate") {
+        return parse_gate(&argv[1..]).map(Parsed::Gate);
+    }
+    parse(argv).map(Parsed::Db)
+}
+
+fn parse_gate(rest: &[String]) -> Result<GateArgs, String> {
+    let mut input: Option<String> = None;
+    let mut factor = DEFAULT_GATE_FACTOR;
+    let mut floor_ms = DEFAULT_GATE_FLOOR_MS;
+    let mut include_reads = false;
+    let mut it = rest.iter();
+    while let Some(flag) = it.next() {
+        match flag.as_str() {
+            "--include-reads" => include_reads = true,
+            "--input" => {
+                let value = it.next().ok_or("--input needs a value")?;
+                input = Some(value.clone());
+            }
+            "--factor" => {
+                let value = it.next().ok_or("--factor needs a value")?;
+                let v: f64 = value.parse().map_err(|_| "--factor is not a number")?;
+                if !v.is_finite() || v < 1.0 {
+                    return Err("--factor must be a finite number >= 1.0".to_string());
+                }
+                factor = v;
+            }
+            "--floor-ms" => {
+                let value = it.next().ok_or("--floor-ms needs a value")?;
+                let v: f64 = value.parse().map_err(|_| "--floor-ms is not a number")?;
+                if !v.is_finite() || v < 0.0 {
+                    return Err("--floor-ms must be a finite number >= 0.0".to_string());
+                }
+                floor_ms = v;
+            }
+            other => return Err(format!("unknown argument {other}")),
+        }
+    }
+    let input = input.ok_or("--input is required")?;
+    Ok(GateArgs {
+        input,
+        factor,
+        floor_ms,
+        include_reads,
+    })
 }
 
 fn parse(argv: &[String]) -> Result<Args, String> {
@@ -485,21 +552,44 @@ fn derived_check(
         conn,
         "SELECT x.stxname FROM pg_catalog.pg_statistic_ext x JOIN pg_catalog.pg_namespace n ON n.oid = x.stxnamespace WHERE n.nspname = $1 AND x.stxname LIKE 'stat\\_ont\\_%'",
     )?;
+    let heads_rows = conn
+        .query(
+            "SELECT c.relkind::text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = 'heads'",
+            &[PgParam::text(pg_schema)],
+        )
+        .map_err(|e| format!("catalog: {e}"))?;
+    let heads_partitioned = heads_rows.rows.first().and_then(|r| r.get(0)) == Some("p");
+    let have_parts = names(
+        conn,
+        "SELECT c.relname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relkind = 'r' AND c.relispartition",
+    )?;
+    let mut expected_parts = Vec::with_capacity(schema.object_types.len() + 1);
+    expected_parts.push("heads_default".to_string());
+    for name in schema.object_types.keys() {
+        expected_parts.push(pg_ident(&format!("heads_t_{name}")));
+    }
     let missing = |want: &[String], have: &BTreeSet<String>| -> Vec<String> {
         want.iter()
             .filter(|n| !have.contains(*n))
             .cloned()
             .collect()
     };
-    let (mi, mst) = (
+    let (mi, mst, mp) = (
         missing(&indexes, &have_indexes),
         missing(&stats, &have_stats),
+        missing(&expected_parts, &have_parts),
     );
-    let ok = mi.is_empty() && mst.is_empty();
+    let ok = mi.is_empty() && mst.is_empty() && heads_partitioned && mp.is_empty();
     Ok((
         json!({
             "idx_ont": {"expected": indexes.len(), "present": have_indexes.len(), "missing": mi},
             "stat_ont": {"expected": stats.len(), "present": have_stats.len(), "missing": mst},
+            "partitions": {
+                "heads_partitioned": heads_partitioned,
+                "expected": expected_parts.len(),
+                "present": have_parts.len(),
+                "missing": mp,
+            },
         }),
         ok,
     ))
@@ -1004,8 +1094,175 @@ fn run_bench_reads(args: &Args) -> Result<bool, String> {
     Ok(equal)
 }
 
+fn fmt_num(v: f64) -> String {
+    if v.fract() == 0.0 {
+        format!("{v:.1}")
+    } else {
+        format!("{v}")
+    }
+}
+
+fn finite_non_neg(obj: &Map<String, Value>, field: &str, entry_label: &str) -> Result<f64, String> {
+    let val = obj
+        .get(field)
+        .and_then(Value::as_f64)
+        .ok_or_else(|| format!("{entry_label}: missing or non-numeric {field}"))?;
+    if !val.is_finite() || val < 0.0 {
+        return Err(format!("{entry_label}: {field} must be finite and >= 0"));
+    }
+    Ok(val)
+}
+
+fn eval_gate_group(
+    group: &Map<String, Value>,
+    kind: &str,
+    factor: f64,
+    floor_ms: f64,
+    results: &mut Vec<Value>,
+    failures: &mut Vec<Value>,
+) -> Result<(usize, usize), String> {
+    let mut names: Vec<&String> = group.keys().collect();
+    names.sort();
+    let (mut passed, mut failed) = (0usize, 0usize);
+    for name in names {
+        let label = format!("{kind}.{name}");
+        let entry = group[name]
+            .as_object()
+            .ok_or_else(|| format!("{label}: entry must be an object"))?;
+        let equal = entry
+            .get("equal")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| format!("{label}: missing or non-boolean equal"))?;
+        let sqlite_median_ms = finite_non_neg(entry, "sqlite_median_ms", &label)?;
+        let pg_median_ms = finite_non_neg(entry, "pg_median_ms", &label)?;
+        let calls = match entry.get("calls") {
+            None => None,
+            Some(v) => Some(
+                v.as_u64()
+                    .ok_or_else(|| format!("{label}: calls must be an integer"))?,
+            ),
+        };
+        let threshold_ms = (factor * sqlite_median_ms).max(sqlite_median_ms + floor_ms);
+        let ok = equal && pg_median_ms <= threshold_ms;
+        let reason = if !equal {
+            json!("not_equal")
+        } else if pg_median_ms > threshold_ms {
+            json!("over_threshold")
+        } else {
+            Value::Null
+        };
+        let mut rec = Map::new();
+        rec.insert("name".into(), json!(name));
+        rec.insert("kind".into(), json!(kind));
+        if let Some(c) = calls {
+            rec.insert("calls".into(), json!(c));
+        }
+        rec.insert("ok".into(), json!(ok));
+        rec.insert("equal".into(), json!(equal));
+        rec.insert("sqlite_median_ms".into(), json!(sqlite_median_ms));
+        rec.insert("pg_median_ms".into(), json!(pg_median_ms));
+        rec.insert("threshold_ms".into(), json!(threshold_ms));
+        rec.insert("reason".into(), reason);
+        let rec = Value::Object(rec);
+        if ok {
+            passed += 1;
+        } else {
+            failed += 1;
+            failures.push(rec.clone());
+        }
+        results.push(rec);
+    }
+    Ok((passed, failed))
+}
+
+fn eval_bench_gate(raw: &str, args: &GateArgs) -> Result<(Value, bool), String> {
+    let doc: Value =
+        serde_json::from_str(raw).map_err(|e| format!("invalid JSON: {e}").replace('\n', " "))?;
+    let root = doc
+        .as_object()
+        .ok_or("input JSON must be an object".to_string())?;
+    let functions = root
+        .get("functions")
+        .and_then(Value::as_object)
+        .ok_or("input JSON missing object field functions".to_string())?;
+    if functions.is_empty() {
+        return Err("input JSON functions object is empty".to_string());
+    }
+    let mut results = Vec::new();
+    let mut failures = Vec::new();
+    let (mut passed, mut failed) = eval_gate_group(
+        functions,
+        "function",
+        args.factor,
+        args.floor_ms,
+        &mut results,
+        &mut failures,
+    )?;
+    if args.include_reads {
+        let reads = root
+            .get("reads")
+            .and_then(Value::as_object)
+            .ok_or("input JSON missing object field reads".to_string())?;
+        for required in ["head", "object_view_page"] {
+            if !reads.contains_key(required) {
+                return Err(format!("input JSON reads missing required key {required}"));
+            }
+        }
+        let (rp, rf) = eval_gate_group(
+            reads,
+            "read",
+            args.factor,
+            args.floor_ms,
+            &mut results,
+            &mut failures,
+        )?;
+        passed += rp;
+        failed += rf;
+    }
+    let ok = failed == 0;
+    let formula = format!(
+        "pg_median_ms <= max({} * sqlite_median_ms, sqlite_median_ms + {})",
+        fmt_num(args.factor),
+        fmt_num(args.floor_ms)
+    );
+    Ok((
+        json!({
+            "ok": ok,
+            "formula": formula,
+            "factor": args.factor,
+            "floor_ms": args.floor_ms,
+            "include_reads": args.include_reads,
+            "checked": passed + failed,
+            "passed": passed,
+            "failed": failed,
+            "failures": failures,
+            "results": results,
+        }),
+        ok,
+    ))
+}
+
+fn run_bench_gate(args: &GateArgs) -> Result<bool, String> {
+    let raw = if args.input == "-" {
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buf)
+            .map_err(|e| format!("cannot read stdin: {}", e.kind()))?;
+        buf
+    } else {
+        std::fs::read_to_string(&args.input)
+            .map_err(|e| format!("cannot read {}: {}", args.input, e.kind()))?
+    };
+    let (summary, ok) = eval_bench_gate(&raw, args)?;
+    println!("{summary}");
+    Ok(ok)
+}
+
 fn run(argv: &[String]) -> Result<bool, String> {
-    let args = parse(argv)?;
+    let args = match parse_cli(argv)? {
+        Parsed::Gate(gate) => return run_bench_gate(&gate),
+        Parsed::Db(args) => args,
+    };
     match args.verb {
         Verb::BenchReads => return run_bench_reads(&args),
         Verb::InstallDdl => return run_install_ddl(&args),
@@ -1279,6 +1536,141 @@ mod tests {
             ][..],
         ] {
             assert!(parse(&argv(words)).is_err(), "{words:?}");
+        }
+    }
+
+    // spec: specs/ont/store-pg.md#R43
+    #[test]
+    fn bench_gate_parses_offline_and_rejects_db_flags() {
+        let Parsed::Gate(g) = parse_cli(&argv(&["bench-gate", "--input", "-"])).unwrap() else {
+            panic!("expected Gate");
+        };
+        assert_eq!(g.input, "-");
+        assert!((g.factor - 1.5).abs() < f64::EPSILON);
+        assert!((g.floor_ms - 15.0).abs() < f64::EPSILON);
+        assert!(!g.include_reads);
+
+        let Parsed::Gate(g) = parse_cli(&argv(&[
+            "bench-gate",
+            "--input",
+            "out.json",
+            "--factor",
+            "2.0",
+            "--floor-ms",
+            "5",
+            "--include-reads",
+        ]))
+        .unwrap() else {
+            panic!("expected Gate");
+        };
+        assert_eq!(g.input, "out.json");
+        assert!((g.factor - 2.0).abs() < f64::EPSILON);
+        assert!((g.floor_ms - 5.0).abs() < f64::EPSILON);
+        assert!(g.include_reads);
+
+        for bad in [
+            &["bench-gate"][..],
+            &["bench-gate", "--input", "-", "--factor", "0.9"][..],
+            &["bench-gate", "--input", "-", "--factor", "NaN"][..],
+            &["bench-gate", "--input", "-", "--factor", "inf"][..],
+            &["bench-gate", "--input", "-", "--floor-ms", "-1"][..],
+            &["bench-gate", "--input", "-", "--floor-ms", "NaN"][..],
+            &["bench-gate", "--input", "-", "--sqlite-dir", "d"][..],
+            &["bench-gate", "--input", "-", "--secrets-json", "s"][..],
+            &["bench-gate", "--input", "-", "--user", "u"][..],
+            &["bench-gate", "--input", "-", "--domain", "corpus"][..],
+            &["bench-gate", "--input", "-", "--schema", "corpus"][..],
+            &["bench-gate", "--input", "-", "--host", "127.0.0.1"][..],
+            &["bench-gate", "--input", "-", "--port", "5432"][..],
+            &["bench-gate", "--input", "-", "--database", "corpus"][..],
+            &["bench-gate", "--input", "-", "--runs", "5"][..],
+            &["bench-gate", "--input", "-", "--to", "x"][..],
+            &["bench-gate", "--input", "-", "--io-timeout-ms", "100"][..],
+            &["sync-and-bench", "--sqlite-dir", "d", "--input", "-"][..],
+        ] {
+            assert!(parse_cli(&argv(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    // spec: specs/ont/store-pg.md#R43
+    #[test]
+    fn bench_gate_evaluates_formula_reasons_and_errors() {
+        let default = GateArgs {
+            input: "-".into(),
+            factor: 1.5,
+            floor_ms: 15.0,
+            include_reads: false,
+        };
+        let passing = json!({
+            "functions": {
+                "fast_fn": {"calls": 3, "equal": true, "sqlite_median_ms": 2.0, "pg_median_ms": 17.0},
+                "slow_fn": {"calls": 1, "equal": true, "sqlite_median_ms": 40.0, "pg_median_ms": 60.0}
+            },
+            "reads": {
+                "head": {"equal": false, "sqlite_median_ms": 1.0, "pg_median_ms": 99.0},
+                "object_view_page": {"equal": true, "sqlite_median_ms": 2.0, "pg_median_ms": 3.0}
+            }
+        })
+        .to_string();
+        let (out, ok) = eval_bench_gate(&passing, &default).unwrap();
+        assert!(ok);
+        assert_eq!(out["checked"], 2);
+        assert_eq!(out["passed"], 2);
+        assert_eq!(out["failed"], 0);
+        assert_eq!(
+            out["formula"],
+            "pg_median_ms <= max(1.5 * sqlite_median_ms, sqlite_median_ms + 15.0)"
+        );
+
+        let with_reads = GateArgs {
+            input: "-".into(),
+            factor: 1.5,
+            floor_ms: 15.0,
+            include_reads: true,
+        };
+        let (out, ok) = eval_bench_gate(&passing, &with_reads).unwrap();
+        assert!(!ok);
+        assert_eq!(out["checked"], 4);
+        assert_eq!(out["failed"], 1);
+        assert_eq!(out["failures"][0]["name"], "head");
+        assert_eq!(out["failures"][0]["kind"], "read");
+        assert_eq!(out["failures"][0]["reason"], "not_equal");
+
+        let mixed_fail = json!({
+            "functions": {
+                "over": {"calls": 2, "equal": true, "sqlite_median_ms": 7.4, "pg_median_ms": 22.5},
+                "wrong": {"calls": 1, "equal": false, "sqlite_median_ms": 5.0, "pg_median_ms": 100.0}
+            }
+        })
+        .to_string();
+        let (out, ok) = eval_bench_gate(&mixed_fail, &default).unwrap();
+        assert!(!ok);
+        assert_eq!(out["failed"], 2);
+        assert_eq!(out["failures"][0]["name"], "over");
+        assert_eq!(out["failures"][0]["reason"], "over_threshold");
+        assert_eq!(out["failures"][0]["calls"], 2);
+        assert_eq!(out["failures"][1]["name"], "wrong");
+        assert_eq!(out["failures"][1]["reason"], "not_equal");
+
+        for bad in [
+            "not json",
+            "[]",
+            "{}",
+            r#"{"functions":{}}"#,
+            r#"{"functions":{"a":{"equal":"true","sqlite_median_ms":1.0,"pg_median_ms":1.0}}}"#,
+            r#"{"functions":{"a":{"equal":true,"sqlite_median_ms":-1.0,"pg_median_ms":1.0}}}"#,
+            r#"{"functions":{"a":{"equal":true,"sqlite_median_ms":1.0,"pg_median_ms":-0.1}}}"#,
+            r#"{"functions":{"a":{"equal":true,"sqlite_median_ms":1.0,"pg_median_ms":1.0,"calls":"x"}}}"#,
+        ] {
+            assert!(eval_bench_gate(bad, &default).is_err(), "{bad}");
+        }
+        for bad in [
+            r#"{"functions":{"a":{"equal":true,"sqlite_median_ms":1.0,"pg_median_ms":1.0}}}"#,
+            r#"{"functions":{"a":{"equal":true,"sqlite_median_ms":1.0,"pg_median_ms":1.0}},"reads":{}}"#,
+            r#"{"functions":{"a":{"equal":true,"sqlite_median_ms":1.0,"pg_median_ms":1.0}},"reads":{"head":{"equal":true,"sqlite_median_ms":1.0,"pg_median_ms":1.0}}}"#,
+            r#"{"functions":{"a":{"equal":true,"sqlite_median_ms":1.0,"pg_median_ms":1.0}},"reads":{"object_view_page":{"equal":true,"sqlite_median_ms":1.0,"pg_median_ms":1.0}}}"#,
+        ] {
+            assert!(eval_bench_gate(bad, &with_reads).is_err(), "{bad}");
         }
     }
 }
