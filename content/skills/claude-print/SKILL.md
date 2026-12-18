@@ -1,15 +1,16 @@
 ---
 name: claude-print
-description: One headless Claude Code run from Antigravity or Codex ("claude -p", "설계 맡겨", "claude로 리뷰"): routes task class (lookup, check, review, design, arch) separately from effort level via scripts/claude-pick, enforces weekly floor and api_key_accounts hold, runs read-only plan mode.
+description: One headless Claude Code run from Antigravity or Codex ("claude -p", "claude로 리뷰"): reserved for cross-family review by default (override for owner-directed tasks) via scripts/claude-pick with configurable weekly floor and api_key_accounts hold; runs read-only plan mode.
 ---
 
 # claude-print
 
 One prompt, one non-interactive `claude -p` run. Unit stages use `ap run`; routine work uses helium in AGY.
 
-1. **Route.** Run `scripts/claude-pick --task <lookup|check|review|design|arch> [--effort <level>] [--account <label|home>]`.
+1. **Route.** Run `scripts/claude-pick --task <review|lookup|check|design|arch> [--effort <level>] [--floor <frac>] [--allow-non-review] [--account <label|home>]`.
+   - Default policy reserves Claude for `review`; use `agy-print` (`neon`/`carbon`) for Corpus SSoT deep designs and plans. Non-review tasks require `--allow-non-review` at the owner's direction.
    - Task class selects tier and effort separately: `lookup` (light tier, low), `check` (primary tier, medium), `review` and `design` (primary tier, high), `arch` (primary tier, top effort).
-   - `review`, `design` and `arch` always use the primary tier. Excludes `api_key_accounts` (batch hold `act-rq-5803d722`). Stops (`exhausted`, exit 3) at or below `CLAUDE_PICK_MIN_WEEKLY` in `scripts/claude-pick` (auto or named `--account`).
+   - `review`, `design` and `arch` always use the primary tier. Excludes `api_key_accounts` (batch hold `act-rq-5803d722`). Stops (`exhausted`, exit 3) at or below `--floor` / `CLAUDE_PICK_MIN_WEEKLY` (default `0.0`, pool exhaustion only) or when quota is unreadable (auto or named `--account`).
 2. **Run** from a scratch dir with prompt on stdin, in background:
    `CLAUDE_CONFIG_DIR=<home> timeout <s> claude -p --model <model> --effort <effort> --permission-mode plan --allowedTools "Read,Bash" < prompt.md > out.md 2> run.err`
    Stdout buffers until exit (0 bytes while running is normal). Never switch model silently after failure. No repo or store writes unless asked.

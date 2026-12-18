@@ -318,7 +318,7 @@
     }
   },
   "routing": {
-    "cross_family": false,
+    "cross_family": true,
     "claude_verifiers": {
       "guarded": [
         "claude",
@@ -390,8 +390,8 @@
       "schema": {
         "small": {
           "implementer": [
-            "claude",
-            "opus"
+            "agy",
+            "gemini-helium-medium"
           ],
           "verifier": [
             "claude",
@@ -400,8 +400,8 @@
         },
         "large": {
           "implementer": [
-            "claude",
-            "opus"
+            "agy",
+            "gemini-helium-high"
           ],
           "verifier": [
             "claude",
@@ -582,26 +582,21 @@
       "effort": "medium"
     },
     "large": {
-      "runtime": "claude",
-      "model": "opus",
+      "runtime": "agy",
+      "model": "gemini-4-neon-high",
       "effort": "high"
     }
   },
   "quota_routing": {
     "min_remaining_percent": 15,
     "capacity": {
-      "/root/.agy-accounts/a": 5,
+      "/root/.agy-accounts/a": 20,
       "/root/.agy-accounts/b": 1,
       "/root/.codex-template": 0.8,
       "/root/.claude": 5
     },
     "tiers": {
       "large": [
-        {
-          "runtime": "claude",
-          "model": "opus",
-          "effort": "high"
-        },
         {
           "runtime": "agy",
           "model": "gemini-helium-high",
@@ -610,6 +605,11 @@
         {
           "runtime": "codex",
           "model": "gpt-6.2-sol",
+          "effort": "high"
+        },
+        {
+          "runtime": "claude",
+          "model": "opus",
           "effort": "high"
         }
       ],

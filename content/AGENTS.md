@@ -11,15 +11,15 @@ Source: `content/` in `lifecycle-platform` (`specs/content/agents-file.md`). Edi
 
 ## 2. The order of work
 
-Risk-tiered SDD (never fix a bottleneck with itself):
-- Phase 0: deterministic SQL/code & Before/After hooks (`ap status --sql-brief`, `ont fn`, `ap check`) over agents.
+Risk-tiered SDD:
+- Phase 0: deterministic SQL/code & hooks (`ap status --sql-brief`, `ont fn`, `ap check`) over agents.
 - `Low`: 1-pass + `ap check` + CI.
-- `Medium`: concise intent + executable tests + one diff review, <=3 rounds.
-- `High` (engine, schema, security, deploy, guarded): 1. Request & Intent (`clarify`), 2. Design (HOW in Git; whole-host: `lead`) <-> Spec (WHAT in `specs/`, dual entry, `[draft]` mergeable), 3. Plan & Units (`ont schema plan`, pages by Lead, one diff review, `ap unit done`), 4. Deliver (install merged, read back, rollback), 5. Operate & Retire.
+- `Medium`: concise intent + tests + one diff review, <=3 rounds.
+- `High` (engine, schema, security, deploy, guarded): 1. Intent (`clarify`), 2. Design (HOW, Git; host: `lead`) <-> Spec (WHAT, `specs/`, dual entry, `[draft]` mergeable), 3. Plan (`ont schema plan`, Lead pages, diff review, `ap unit done`), 4. Deliver (install, readback, rollback), 5. Operate.
 
-Lanes: question = source-only; `small` = one revertible `plain` unit; `objective` = risk-tiered, design holds Ontology section (decision/data/logic/action/security/answered by), checked at `ap intent design`; incident = triage/dismiss.
+Lanes: question = source-only; `small` = one revertible `plain` unit; `objective` = risk-tiered, design has Ontology section (decision/data/logic/action/security/answered by), checked at `ap intent design`; incident = triage/dismiss.
 
-If a request skips a stage with no record, name it in one line, ask its questions with defaults and state your fallback (one message, <=5 questions; not for questions, stops, incidents, work in order).
+On an unrecorded stage skip, name it, ask <=5 defaulted questions + fallback (skip for questions, stops, incidents).
 
 ## 3. Four commands
 
@@ -48,7 +48,7 @@ If a request skips a stage with no record, name it in one line, ask its question
 ## 6. The user's standing limits
 
 - Public repos/outputs: never print/write credentials or commit PII, student text, or private data; local workspace reads follow user authorization.
-- Models: `/etc/agent-platform/policy.json` only.
+- Models: `/etc/agent-platform/policy.json`; `agy-a` (`agy-print` `neon`/`carbon`) designs/plans; Claude/Codex review-only; `ap-batch-vertex` (50% off, `neon`/`helium` only) non-PII bulk audits/evals/triage; `ap-archive`.
 - Languages (`p04-03`): Rust, TypeScript, Python first-class; migrate to Rust only on measured ROI.
 - Long-term memory off until deployed anew: call no memory tool; keyed/stateful facts in store.
 

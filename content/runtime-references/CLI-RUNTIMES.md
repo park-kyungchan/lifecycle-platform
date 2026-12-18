@@ -13,7 +13,7 @@ Sections: 1 files; 2 start/resume; 3 records; 4 compaction; 5 MCP; 6 hooks; 7 sk
 | Grok Build | `~/.grok/AGENTS.md` (symlink) | `~/.grok/config.toml` / `[mcp_servers.<name>]` | `/root/.agents/skills/`, native |
 | Codex | `~/.codex/AGENTS.md` (symlink) | `~/.codex/config.toml` / `[mcp_servers.<name>]` | `/root/.agents/skills/`, native |
 
-All pointers resolve to `/root/.agents/AGENTS.md`; repair broken ones instead of pasting. Antigravity multi-account profiles (`/root/.agy-accounts/<acct>`) override `HOME`: prefix `HOME=/root` for `gh`, `gcloud`, or `rclone` so they read `/root/.config/`. Agents start Antigravity as `agy-a`; only skill `agy-print` picks `HOME` of account a or b by quota. Grok Build and Codex exist where `command -v grok|codex` answers; Grok also reads Claude's files, so facts can load twice.
+All pointers resolve to `/root/.agents/AGENTS.md`; repair broken ones instead of pasting. Antigravity multi-account profiles (`/root/.agy-accounts/<acct>`) override `HOME`: prefix `HOME=/root` for `gh`, `gcloud`, or `rclone` so they read `/root/.config/`. Agents start Antigravity as `agy-a` (AI Ultra primary pool); only skill `agy-print` picks `HOME` of account a or b by quota. Grok Build and Codex exist where `command -v grok|codex` answers; Grok also reads Claude's files, so facts can load twice.
 
 ## 2. Start, run without a terminal UI, resume
 
@@ -118,7 +118,7 @@ Config dir: `~/.gemini` (multi-account profiles: section 1).
 | Isolation | Disposable `HOME=<dir>` linking only `.gemini/antigravity-cli/antigravity-oauth-token` + pointers, no `.gemini/config/` (never edit `mcp_config.json`, `agy mcp disable/remove`, or `HOME=` a stage home); `--disable-slash-commands`, `--settings '<json>'` |
 | Compaction & events | Auto-checkpoint near limit; `/compact`; `/context` (TUI). `conversation_id` on `init`/`step_update`/`result`; `result.{response,status,error,usage}` |
 | Resume & quota | `--conversation <conversation_id>` in same cwd & `HOME` (`--continue` latest). `agy usage` (`--json`) or `agy --print /usage` |
-| One-off runs | `agy-print` (`agy-pick --task ...`): Claude→AGY; `claude-print` (`claude-pick --task ...`): AGY/Codex→Claude (no API keys) |
+| One-off runs | `agy-print` (`agy-pick --task ...`, floor default `0.0`): primary for Corpus SSoT designs/plans (`neon`/`carbon`); `claude-print` (`claude-pick --task review`, floor default `0.0`): review-only by default (`--allow-non-review` override, no API keys); bulk non-PII audits/evals/triage: `ap-batch-vertex` |
 
 ## 12. Claude Code's code mode
 

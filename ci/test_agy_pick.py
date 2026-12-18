@@ -35,6 +35,7 @@ class AgyPick(unittest.TestCase):
         (self.t / "policy.json").write_text(json.dumps({
             "models": {"allowed": [
                 "gemini-4-hydrogen-high",
+                "gemini-4-carbon-low", "gemini-4-carbon-medium", "gemini-4-carbon-high",
                 "gemini-4-neon-low", "gemini-4-neon-medium", "gemini-4-neon-high",
                 "gemini-helium-low", "gemini-helium-medium", "gemini-helium-high",
                 "claude-opus-5-5-high",
@@ -72,18 +73,32 @@ class AgyPick(unittest.TestCase):
                                    "tok-b": {"gemini": [0.1, 0.5], "other": [1, 1]}}, "gemini-4-neon-medium")
         self.assertEqual(out["account"], "b")
 
-    def test_exhausted_at_or_below_two_percent_weekly_floor_auto_and_forced(self):
+    def test_default_floor_is_zero_and_explicit_floor_enforced(self):
+        q_zero = {"tok-a": {"gemini": [0.0, 0.8], "other": [1, 1]},
+                  "tok-b": {"gemini": [0.0, 0.8], "other": [1, 1]}}
+        code, out = self.run_pick(q_zero, "--task", "bounded")
+        self.assertEqual((code, out["status"], out["min_weekly"]), (3, "exhausted", 0.0))
+        self.assertNotIn("account", out)
+        q_tiny = {"tok-a": {"gemini": [0.001, 0.8], "other": [1, 1]},
+                  "tok-b": {"gemini": [0.0, 0.8], "other": [1, 1]}}
+        code, out = self.run_pick(q_tiny, "--task", "bounded")
+        self.assertEqual((code, out["status"], out["account"], out["min_weekly"]), (0, "ok", "a", 0.0))
+        # Explicit env floor and CLI --floor override (auto and forced)
         q = {"tok-a": {"gemini": [0.02, 0.8], "other": [1, 1]},
              "tok-b": {"gemini": [0.01, 0.8], "other": [1, 1]}}
-        code, out = self.run_pick(q, "--task", "bounded")
+        code, out = self.run_pick(q, "--task", "bounded", min_weekly="0.02")
         self.assertEqual((code, out["status"]), (3, "exhausted"))
-        self.assertNotIn("account", out)
-        code, out = self.run_pick(q, "--task", "bounded", "--account", "a")
+        code, out = self.run_pick(q, "--task", "bounded", "--floor", "0.02")
+        self.assertEqual((code, out["status"]), (3, "exhausted"))
+        code, out = self.run_pick(q, "--task", "bounded", "--floor", "0.02", "--account", "a")
         self.assertEqual((code, out["status"], out["account"]), (3, "exhausted", "a"))
         q_ok = {"tok-a": {"gemini": [0.021, 0.8], "other": [1, 1]},
                 "tok-b": {"gemini": [0.01, 0.8], "other": [1, 1]}}
-        code, out = self.run_pick(q_ok, "--task", "bounded")
+        code, out = self.run_pick(q_ok, "--task", "bounded", "--floor", "0.02")
         self.assertEqual((code, out["status"], out["account"]), (0, "ok", "a"))
+        # CLI --floor overrides AGY_PICK_MIN_WEEKLY
+        code, out = self.run_pick(q, "--task", "bounded", "--floor", "0.0", min_weekly="0.05")
+        self.assertEqual((code, out["status"], out["account"], out["min_weekly"]), (0, "ok", "a", 0.0))
 
     def test_task_class_routing_separates_family_and_effort(self):
         q = {"tok-a": {"gemini": [0.8, 0.5], "other": [1, 1]}, "tok-b": {"gemini": [0.2, 0.5], "other": [1, 1]}}
@@ -97,6 +112,9 @@ class AgyPick(unittest.TestCase):
             code, out = self.run_pick(q, "--task", task)
             self.assertEqual((code, out["model"], out["family"], out["effort"], out["task"], out["account"]),
                              (0, model, family, effort, task, "a"))
+        code, out = self.run_pick(q, "--task", "design", "--family", "carbon")
+        self.assertEqual((code, out["model"], out["family"], out["effort"]),
+                         (0, "gemini-4-carbon-high", "carbon", "high"))
         code, out = self.run_pick(q, "--task", "design", "--family", "helium", "--effort", "medium")
         self.assertEqual((code, out["model"], out["family"], out["effort"]),
                          (0, "gemini-helium-medium", "helium", "medium"))
@@ -114,6 +132,8 @@ class AgyPick(unittest.TestCase):
         self.assertEqual(self.run_pick(q, "--task", "bogus")[1]["code"], "usage")
         for bad in ("abc", "-0.1", "nan", "inf", "1.0"):
             code, out = self.run_pick(q, "--task", "bounded", min_weekly=bad)
+            self.assertEqual((code, out["code"]), (2, "invalid_min_weekly"), bad)
+            code, out = self.run_pick(q, "--task", "bounded", "--floor", bad)
             self.assertEqual((code, out["code"]), (2, "invalid_min_weekly"), bad)
 
     def test_a_missing_token_marks_only_that_account(self):
