@@ -1,14 +1,18 @@
 ---
 name: agy-print
-description: One headless Antigravity run from Claude Code ("agy로", "neon/hydrogen에게 시켜", "agy -p"): the caller picks the model by task complexity, scripts/agy-pick picks the account with quota left unless the user names one; run, wait, read, report.
+description: One headless Antigravity run from Claude Code ("agy로", "helium/neon에게 시켜", "agy -p"): routes task class (extract, bounded, debug, review, design) to helium or neon and effort level separately via scripts/agy-pick, enforces weekly floor, picks account; run, wait, read, report.
 ---
 
 # agy-print
 
 One prompt, one non-interactive run. Unit stages use `ap run`.
 
-1. **Model.** You, the caller, choose by the task among slugs both `agy models` lists and the policy's `models.allowed` holds: hydrogen (low/medium) for extraction, transcription, one lookup; neon medium for read-only research with evidence; neon high (xhigh rarely) for hard reasoning, review, design. A model the user names wins. Say the choice in one line; never switch it silently after a failure.
-2. **Account.** `scripts/agy-pick <model> [--account a|b]` answers one JSON line: `home` of the account whose weekly and 5-hour windows of the model's group both have quota, larger weekly share first (a = `/root/.agy-accounts/a`, b = `/root/.agy-accounts/b`). A user-named account is passed with `--account`; on its `warning` tell the user first. `exhausted` (exit 3): run nothing, report the reset times.
-3. **Run** from a task scratch dir holding the prompt file, in the background, awaited in the same script: `HOME=<home> AGY_CLI_DISABLE_AUTO_UPDATE=true timeout <s> agy -p "<prompt>" --model <slug> --output-format stream-json --print-timeout <n>m > run.jsonl 2>&1`. Add `--dangerously-skip-permissions` only for a task the user asked for and a prompt that bounds it. Wrap in `bwrap` (`runtime-references/CLI-RUNTIMES.md` section 11) unless a host tool needs its own lock or state (`edu-ops` fails inside it). agy makes no commit, PR, LMS write, message or store action.
-4. **Prompt** (English): goal; facts already known; allowed and forbidden commands; an output report file in the scratch dir (per finding: command, key fields, one-line conclusion; then what was not reached); a bound on commands; never print credentials, tokens, cookies or student names.
-5. **Report.** Read the report (else the last `result` event of run.jsonl), verify the claim a decision rests on with one read of your own, then tell the user model, account, duration and answer.
+1. **Route.** Run `scripts/agy-pick --task <extract|bounded|debug|review|design> [--family helium|neon] [--effort <level>] [--account a|b]` (or `<slug> [--account a|b]`).
+   - Task class selects family and effort separately: `extract` (`helium`, low), `bounded` (`helium`, medium), `debug` (`helium`, high), `review` and `design` (`neon`, high).
+   - Override `--family` or `--effort` explicitly; `models.allowed` gates the final slug (never silently downgrade). Retired model families are refused (`model_retired`, exit 2).
+2. **Account.** `agy-pick` prints one JSON line (`model`, `effort`, `task`, `family`, `account`, `home`, `weekly`, `five_hour`, `min_weekly`). Stops (`exhausted`, exit 3) at or below `AGY_PICK_MIN_WEEKLY` in `scripts/agy-pick` (auto or named `--account`).
+3. **Run** from a scratch dir holding the prompt file, in background, awaited:
+   `HOME=<home> AGY_CLI_DISABLE_AUTO_UPDATE=true timeout <s> agy -p "<prompt>" --model <model> --output-format stream-json --print-timeout <n>m > run.jsonl 2>&1`
+   Add `--dangerously-skip-permissions` only when asked and bounded. Wrap in `bwrap` (`runtime-references/CLI-RUNTIMES.md` section 11) unless a tool needs its own lock (`edu-ops`). No commits, PRs, LMS writes, messages or store actions.
+4. **Prompt** (English): goal, known facts, allowed/forbidden commands, output path, command bound; never print credentials, tokens, cookies or student names.
+5. **Report.** Read the output file (else last `result` event of run.jsonl), verify the deciding claim with one read, and report task, model, effort, account, duration and answer.
