@@ -1188,11 +1188,10 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
         for size in ["small", "large"] {
             for role in ["implementer", "verifier"] {
                 let tier = &row[size][role];
-                // Claude only (owner request act-rq-889623a0c573ff82b6c55982a27951dc): schema units run implementer and verifier on claude/opus; every other kind runs
-                // its implementers on claude/sonnet, verified on claude/opus; no row names agy or codex.
+                // AGY-first routing (owner requests act-rq-74a3227f5cf2b0bee7e56753532ae12f,
+                // act-rq-a2f181b69f94c6855525e42f4b7c59ac): implementers run on AGY helium; verifiers stay claude/opus.
                 let lowest = match (kind.as_str(), size, role) {
                     (_, _, "verifier") => json!(["claude", "opus"]),
-                    ("schema", _, "implementer") => json!(["claude", "opus"]),
                     ("removal" | "config" | "import" | "script", "small", "implementer") => {
                         json!(["agy", "gemini-helium-low"])
                     }
@@ -1216,9 +1215,9 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
     assert_eq!(p["reviews"]["account"], json!("/root/.claude"));
     // A Claude look runs as root in `auto`: `bypassPermissions` is refused there.
     assert_eq!(p["reviews"]["permission_mode"], json!("auto"));
-    // Claude-first routing (owner request act-rq-ffbbfe514d36e92f76533af66d847a12): same-family verification is
-    // admitted, and opus is a large-tier candidate.
-    assert_eq!(p["routing"]["cross_family"], json!(false));
+    // Cross-family verification (owner requests act-rq-74a3227f5cf2b0bee7e56753532ae12f,
+    // act-rq-a2f181b69f94c6855525e42f4b7c59ac): implementers on AGY, verifiers cross-family on claude/opus.
+    assert_eq!(p["routing"]["cross_family"], json!(true));
     assert!(
         p["quota_routing"]["tiers"]["large"].as_array().is_some_and(
             |l| l.contains(&json!({"runtime": "claude", "model": "opus", "effort": "high"}))
@@ -1351,8 +1350,8 @@ fn r12_the_repository_policy_sets_every_stage_compaction() {
                 "effort": "medium"
             },
             "large": {
-                "runtime": "claude",
-                "model": "opus",
+                "runtime": "agy",
+                "model": "gemini-4-neon-high",
                 "effort": "high"
             }
         })

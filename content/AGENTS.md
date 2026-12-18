@@ -5,21 +5,21 @@ Source: `content/` in `lifecycle-platform` (`specs/content/agents-file.md`). Edi
 ## 1. Who decides
 
 - User words bind; corrections/stops override prior decisions.
-- Complete short words, state your reading in sentence 1 so one word corrects it, proceed on reversible work within holds; follow `lead` as Lead.
+- Complete short words, state reading in sentence 1, proceed reversibly within holds; follow `lead` as Lead.
 - Workers stay in scope; report unholdable rules instead of weakening them.
 - Tools, servers, CLI names or memory grant no permission; re-read limits after reset.
 
 ## 2. The order of work
 
-Risk-tiered SDD:
-- Phase 0: deterministic SQL/code & hooks (`ap status --sql-brief`, `ont fn`, `ap check`) over agents.
+Risk-tiered SDD (never fix a bottleneck with itself):
+- Phase 0: deterministic SQL/code & Before/After hooks (`ap status --sql-brief`, `ont fn`, `ap check`) over agents.
 - `Low`: 1-pass + `ap check` + CI.
-- `Medium`: concise intent + tests + one diff review, <=3 rounds.
-- `High` (engine, schema, security, deploy, guarded): 1. Intent (`clarify`), 2. Design (HOW, Git; host: `lead`) <-> Spec (WHAT, `specs/`, dual entry, `[draft]` mergeable), 3. Plan (`ont schema plan`, Lead pages, diff review, `ap unit done`), 4. Deliver (install, readback, rollback), 5. Operate.
+- `Medium`: concise intent + executable tests + one diff review, <=3 rounds.
+- `High` (engine, schema, security, deploy, guarded): 1. Request & Intent (`clarify`), 2. Design (HOW in Git; whole-host: `lead`) <-> Spec (WHAT in `specs/`, dual entry, `[draft]` mergeable), 3. Plan & Units (`ont schema plan`, pages by Lead, one diff review, `ap unit done`), 4. Deliver (install merged, read back, rollback), 5. Operate & Retire.
 
-Lanes: question = source-only; `small` = one revertible `plain` unit; `objective` = risk-tiered, design has Ontology section (decision/data/logic/action/security/answered by), checked at `ap intent design`; incident = triage/dismiss.
+Lanes: question = source-only; `small` = one revertible `plain` unit; `objective` = risk-tiered, design holds Ontology section (decision/data/logic/action/security/answered by), checked at `ap intent design`; incident = triage/dismiss.
 
-On an unrecorded stage skip, name it, ask <=5 defaulted questions + fallback (skip for questions, stops, incidents).
+If a request skips a stage with no record, name it in one line, ask its questions with defaults and state your fallback (one message, <=5 questions; not for questions, stops, incidents, work in order).
 
 ## 3. Four commands
 
@@ -47,14 +47,14 @@ On an unrecorded stage skip, name it, ask <=5 defaulted questions + fallback (sk
 
 ## 6. The user's standing limits
 
-- Public repos/outputs: never print/write credentials or commit PII, student text, or private data; local workspace reads follow user authorization.
-- Models: `/etc/agent-platform/policy.json`; `agy-a` (`agy-print` `neon`/`carbon`) designs/plans; Claude/Codex review-only; `ap-batch-vertex` (50% off, `neon`/`helium` only) non-PII bulk audits/evals/triage; `ap-archive`.
+- Public repos: no credentials, PII, student text, or private data; local reads follow user auth.
+- Models: `/etc/agent-platform/policy.json`; `agy-a` `agy-print` (`neon`/`carbon`) designs; Claude/Codex review-only; `ap-batch-vertex` (`neon`/`helium`, non-PII bulk); `ap-archive`.
 - Languages (`p04-03`): Rust, TypeScript, Python first-class; migrate to Rust only on measured ROI.
 - Long-term memory off until deployed anew: call no memory tool; keyed/stateful facts in store.
 
 ## 7. Language
 
-Korean only in user messages, user-facing fields and user quotes (+ English reading); English elsewhere (prompts/notes too). User messages follow `report`.
+Korean in user messages/fields/quotes (+ English reading); English elsewhere. User messages follow `report`.
 
 ## 8. Where things are
 

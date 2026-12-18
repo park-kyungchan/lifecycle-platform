@@ -309,9 +309,8 @@
   "batch": {
     "vertex": {
       "models": [
-        "gemini-3-flash-preview",
         "gemini-4-neon",
-        "gemini-4-carbon",
+        "gemini-helium",
         "gemini-embedding-001"
       ],
       "day_cap_usd": 25
@@ -674,12 +673,12 @@
   "scheduling": {
     "lead_preference": [
       [
-        "claude",
-        "opus"
-      ],
-      [
         "agy",
         "gemini-helium-high"
+      ],
+      [
+        "claude",
+        "opus"
       ]
     ]
   }
