@@ -1083,12 +1083,12 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
         "{answer}"
     );
     let p: Value = serde_json::from_slice(bytes).unwrap();
-    // The Lead's preference: claude opus first, then agy gemini-helium-high.
+    // The Lead's preference: agy gemini-helium-high first (AI Ultra x20), then claude opus.
     let lead = ap::policy::scheduling(&p).unwrap().unwrap();
     let pair = |c: &str, m: &str| (c.to_owned(), m.to_owned());
     assert_eq!(
         lead,
-        [pair("claude", "opus"), pair("agy", "gemini-helium-high")]
+        [pair("agy", "gemini-helium-high"), pair("claude", "opus")]
     );
     // Multi-provider allowed models (codex, agy, claude sonnet/opus/haiku), no *-xhigh, no fable.
     // opus is allowed as the cross-family top-tier verifier/reviewer of agy work (user's word, 2026-12-08).
@@ -1188,11 +1188,10 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
         for size in ["small", "large"] {
             for role in ["implementer", "verifier"] {
                 let tier = &row[size][role];
-                // Claude only (owner request act-rq-889623a0c573ff82b6c55982a27951dc): schema units run implementer and verifier on claude/opus; every other kind runs
-                // its implementers on claude/sonnet, verified on claude/opus; no row names agy or codex.
+                // AGY-first routing (owner requests act-rq-74a3227f5cf2b0bee7e56753532ae12f,
+                // act-rq-a2f181b69f94c6855525e42f4b7c59ac): implementers run on AGY helium; verifiers stay claude/opus.
                 let lowest = match (kind.as_str(), size, role) {
                     (_, _, "verifier") => json!(["claude", "opus"]),
-                    ("schema", _, "implementer") => json!(["claude", "opus"]),
                     ("removal" | "config" | "import" | "script", "small", "implementer") => {
                         json!(["agy", "gemini-helium-low"])
                     }
@@ -1216,9 +1215,9 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
     assert_eq!(p["reviews"]["account"], json!("/root/.claude"));
     // A Claude look runs as root in `auto`: `bypassPermissions` is refused there.
     assert_eq!(p["reviews"]["permission_mode"], json!("auto"));
-    // Claude-first routing (owner request act-rq-ffbbfe514d36e92f76533af66d847a12): same-family verification is
-    // admitted, and opus is a large-tier candidate.
-    assert_eq!(p["routing"]["cross_family"], json!(false));
+    // Cross-family verification (owner requests act-rq-74a3227f5cf2b0bee7e56753532ae12f,
+    // act-rq-a2f181b69f94c6855525e42f4b7c59ac): implementers on AGY, verifiers cross-family on claude/opus.
+    assert_eq!(p["routing"]["cross_family"], json!(true));
     assert!(
         p["quota_routing"]["tiers"]["large"].as_array().is_some_and(
             |l| l.contains(&json!({"runtime": "claude", "model": "opus", "effort": "high"}))
@@ -1276,14 +1275,14 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
     assert!(r.guarded.contains(&"engine/**".to_owned()));
     // Multi-provider quota_routing tiers (large + medium), all efforts <= high.
     assert_eq!(p["quota_routing"]["min_remaining_percent"], json!(15));
-    // Claude only: each tier keeps its claude entry alone.
+    // AGY-first quota_routing tiers (codex/claude stay behind agy for shared cross-family/others_short pool checks).
     assert_eq!(
         p["quota_routing"]["tiers"],
         json!({
             "large": [
-                {"runtime": "claude", "model": "opus", "effort": "high"},
                 {"runtime": "agy", "model": "gemini-helium-high", "effort": "high"},
-                {"runtime": "codex", "model": "gpt-6.2-sol", "effort": "high"}
+                {"runtime": "codex", "model": "gpt-6.2-sol", "effort": "high"},
+                {"runtime": "claude", "model": "opus", "effort": "high"}
             ],
             "medium": [
                 {"runtime": "agy", "model": "gemini-helium-medium", "effort": "medium"},
@@ -1351,8 +1350,8 @@ fn r12_the_repository_policy_sets_every_stage_compaction() {
                 "effort": "medium"
             },
             "large": {
-                "runtime": "claude",
-                "model": "opus",
+                "runtime": "agy",
+                "model": "gemini-4-neon-high",
                 "effort": "high"
             }
         })

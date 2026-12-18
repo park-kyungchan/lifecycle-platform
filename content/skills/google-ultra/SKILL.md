@@ -14,7 +14,7 @@ Consume renewable and expiring pools in this order before spending durable budge
 1. **Rolling-window pools first**: send interactive coding, review, and reasoning bursts to Antigravity (`agy`) subscription pools before touching weekly caps or metered API credits; read the windows with `ap status --quota`.
 2. **Monthly expiring GCP / GenAI cloud credits**: route eligible workloads across all 6 multi-purpose axes below so monthly credits never expire unused; prioritize earliest-expiring pools.
 3. **Colab GPU units**: read units from the pool's row in the view; when the view has no Colab row, Colab is not a route. Otherwise run GPU-bound training, embedding, or heavy evaluation there instead of on the CPU-bound VPS.
-4. **Large cloud storage offload (GCS / Drive)**: move cold archives, dataset snapshots, and build/backup artifacts off the VPS root filesystem to stay safely above the 10,240 MiB disk floor (`BUILD-AND-DELIVERY.md` section 2). Drive's size and every pool's remainder are read from the view: `printf '{"view":"credit_pools"}\n' | ont render`.
+4. **Large cloud storage offload (GCS / Drive)**: move cold archives, dataset snapshots, task-dir archives (`ap-archive plan task-dirs`, indexed in `archive/INDEX.md`), and build/backup artifacts off the VPS root filesystem to stay safely above the 10,240 MiB disk floor (`BUILD-AND-DELIVERY.md` section 2). Drive's size and every pool's remainder are read from the view: `printf '{"view":"credit_pools"}\n' | ont render`.
 5. **Creative studio tools**: reserve media/creative studio quotas for user-directed multimedia tasks.
 
 ## 2. Six multi-purpose GCP credit axes & multimodal tools
@@ -32,8 +32,8 @@ Use monthly GCP/GenAI credits flexibly across six complementary workloads:
 
 For non-urgent async workloads (turnaround <24h, typically <1h), route through the two batch runners instead of burning interactive real-time quotas. What a runner accepts (models, default locations, caps) is what its `describe` prints; call it by name; only when the name's `describe` exits non-zero, call `/var/lib/agent-platform/deliver/lifecycle-platform/scripts/<name> describe`, the delivery clone's copy:
 
-- **Claude (`ap-batch-claude`)**: `ap-batch-claude describe`. Non-PII only (Academy student paths refused). Best for: `evals/batch/drift` spec-to-test semantic audits, Production Snapshot / `ap evolve` shadow hillclimbing LLM-as-judge (`evals`), cross-family PR merge reviews (`merge-review`), and weekly friction mining (`mining`). Never use interactive stage API keys (`anthropic-stage-key` stays on hold; interactive Claude stays on subscription `/root/.claude`).
-- **Vertex AI (`ap-batch-vertex`)**: `ap-batch-vertex describe`. Auth is ADC. Best for: bulk corpus semantic re-indexing, multimodal video/PDF batch extraction, and Contextual Retrieval chunk-prefix synthesis.
+- **Vertex AI (`ap-batch-vertex`)**: `ap-batch-vertex describe`. Auth is ADC. Primary 50%-off batch pool for non-PII workloads: bulk doc/spec drift audits, finding triage, evals, corpus semantic re-indexing, multimodal video/PDF batch extraction, and Contextual Retrieval chunk-prefix synthesis. Generative batch jobs use **only `neon`** (complex bulk tasks) **and `helium`** (simpler/standard bulk tasks) — never older preview flash or carbon batch models; corpus embeddings keep the embedding model (`ap-batch-vertex describe`).
+- **Claude (`ap-batch-claude`)**: `ap-batch-claude describe`. Non-PII only (Academy student paths refused). Available for `merge-review`, `mining`, `evals`, and `drift` when Claude-family judging is required; interactive Claude stays review-only on subscription `/root/.claude` (never interactive stage API keys; `anthropic-stage-key` stays on hold `act-rq-5803d722`).
 
 ## 3. Avoiding `rclone` shared-quota stalls
 

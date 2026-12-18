@@ -1306,6 +1306,13 @@ pub fn place_hosts_noted(
     p: &Placement<'_>,
     note: &mut dyn FnMut(&str),
 ) -> Place {
+    // Active holds on host `pc` block placement before ping/probe and never wake `hosts.cloud`
+    // (Apollo suppression window constraint; `sql_check_host` in `ontology/work.schema.json`).
+    // Unreadable/missing store function continues cleanly (same convention as `budget_floor_hold`).
+    if crate::store::host_active_holds(s, p.store_req["store"].as_str(), "pc").is_ok_and(|n| n > 0)
+    {
+        return Place::Here("pc_held", None);
+    }
     let env = s.environment();
     let pc_place = if !ping_sys(s, &env, hosts.pc.host(), 12_000, p.scratch) {
         Place::Here("pc_unreachable", None)
@@ -2989,6 +2996,32 @@ impl Collector {
         let r = self.reading();
         (r.ended == [true, true] && !r.broken).then(|| r.names.clone())
     }
+    /// Non-mutating snapshot of failed test names already seen, including any unterminated
+    /// buffered line on a stream that has not yet ended (for `pc_ssh_dropped` / timeout cut).
+    fn partial(&self) -> Vec<String> {
+        let r = self.reading();
+        let mut names = r.names.clone();
+        for stream in [OUT, ERR] {
+            if names.len() >= FAILED_NAMES || r.ended[stream] {
+                continue;
+            }
+            let mut line = r.lines[stream].head.clone();
+            line.extend_from_slice(&r.lines[stream].tail);
+            if let Some(name) = failed_test_name(&line)
+                && !names.contains(&name)
+            {
+                names.push(name);
+            }
+        }
+        names
+    }
+    /// Complete names when both streams ended cleanly, else non-empty partial names if any.
+    fn of_or_partial(&self, exit: i32) -> Option<Vec<String>> {
+        self.of(exit).or_else(|| {
+            let p = self.partial();
+            (!p.is_empty()).then_some(p)
+        })
+    }
 }
 impl NamesRead {
     fn line_ends(&mut self, stream: usize) {
@@ -3069,6 +3102,7 @@ enum Trailer {
 enum PcErr {
     Lost,
     QueueTimeout,
+    Dropped { exit: i32, failed: Vec<String> },
 }
 fn relay(io: &dyn Io, mut pipe: impl Read, nonce: &str, names: &Collector) -> Option<Trailer> {
     let mut filter = Filter::new(nonce);
@@ -3219,11 +3253,29 @@ fn on_pc(
         .unwrap_or(Named::Unread);
     drop(stage);
     match (status, ended) {
-        (Some(Trailer::Exit(s, low)), _) => Ok((s, low, named, names.of(s))),
+        (Some(Trailer::Exit(s, low)), _) => {
+            let failed = if s == 124 {
+                names.of_or_partial(s)
+            } else {
+                names.of(s)
+            };
+            Ok((s, low, named, failed))
+        }
         (Some(Trailer::QueueTimeout), _) => Err(PcErr::QueueTimeout),
-        // Cut at the deadline's grace: the PC's own bound ends what is left there.
-        (None, None) => Ok((124, None, named, names.of(124))),
-        (None, Some(_)) => Err(PcErr::Lost),
+        // Cut at the deadline's grace: the PC's own bound ends what is left there (terminal 124, no rerun).
+        (None, None) => Ok((124, None, named, names.of_or_partial(124))),
+        (None, Some(exit_status)) => {
+            let partial = names.partial();
+            if !partial.is_empty() {
+                let exit = exit_status.code().filter(|c| *c != 0).unwrap_or(255);
+                Err(PcErr::Dropped {
+                    exit,
+                    failed: partial,
+                })
+            } else {
+                Err(PcErr::Lost)
+            }
+        }
     }
 }
 /// What the PC's standard output named skipped (`specs/ap/check.md` R27): no `check: skipped ` line,
@@ -3631,7 +3683,7 @@ pub(crate) fn for_door(
                 Ok((exit, low, named, failed)) => {
                     if served() {
                         let seconds = (arrival.elapsed().as_millis() as f64) / 1000.0;
-                        let (host, reason) = ("pc", None);
+                        let (host, reason) = ("pc", (exit == 124).then_some("pc_cmd_timeout"));
                         let probe = Some(&probe);
                         record(
                             ctx,
@@ -3672,6 +3724,31 @@ pub(crate) fn for_door(
                 }
                 Err(PcErr::Lost) => Ended::Here("pc_lost"),
                 Err(PcErr::QueueTimeout) => Ended::Here("pc_queue_timeout"),
+                Err(PcErr::Dropped { exit, failed }) => {
+                    ctx.say(&format!(
+                        "check: pc: pc_ssh_dropped ({} failed tests seen)",
+                        failed.len()
+                    ));
+                    if served() {
+                        let seconds = (arrival.elapsed().as_millis() as f64) / 1000.0;
+                        record(
+                            ctx,
+                            start,
+                            seconds,
+                            "pc",
+                            Some("pc_ssh_dropped"),
+                            &tree,
+                            call,
+                            exit,
+                            Some(&probe),
+                            None,
+                            None,
+                            Some(failed),
+                            Some(door),
+                        );
+                    }
+                    Ended::Exit("pc", exit)
+                }
             };
             (ended, Some(probe))
         }
@@ -3712,6 +3789,31 @@ pub(crate) fn for_door(
                 }
                 Err(PcErr::Lost) => Ended::Here("cloud_lost"),
                 Err(PcErr::QueueTimeout) => Ended::Here("cloud_queue_timeout"),
+                Err(PcErr::Dropped { exit, failed }) => {
+                    ctx.say(&format!(
+                        "check: cloud: cloud_ssh_dropped ({} failed tests seen)",
+                        failed.len()
+                    ));
+                    if served() {
+                        let seconds = (arrival.elapsed().as_millis() as f64) / 1000.0;
+                        record(
+                            ctx,
+                            start,
+                            seconds,
+                            "cloud",
+                            Some("cloud_ssh_dropped"),
+                            &tree,
+                            call,
+                            exit,
+                            Some(&probe),
+                            None,
+                            None,
+                            Some(failed),
+                            Some(door),
+                        );
+                    }
+                    Ended::Exit("cloud", exit)
+                }
             };
             (ended, Some(probe))
         }
@@ -3981,10 +4083,22 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
                         deadline,
                     ) {
                         Ok((exit, low, _, failed)) => {
-                            (Some(probe), low, ("pc", None, exit, None, failed))
+                            let reason = (exit == 124).then_some("pc_cmd_timeout");
+                            (Some(probe), low, ("pc", reason, exit, None, failed))
                         }
                         Err(PcErr::Lost) => (Some(probe), None, local("pc_lost")),
                         Err(PcErr::QueueTimeout) => (Some(probe), None, local("pc_queue_timeout")),
+                        Err(PcErr::Dropped { exit, failed }) => {
+                            ctx.say(&format!(
+                                "check: pc: pc_ssh_dropped ({} failed tests seen)",
+                                failed.len()
+                            ));
+                            (
+                                Some(probe),
+                                None,
+                                ("pc", Some("pc_ssh_dropped"), exit, None, Some(failed)),
+                            )
+                        }
                     }
                 }
                 Place::Cloud {
@@ -4012,6 +4126,17 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
                             Err(PcErr::Lost) => (Some(probe), None, local("cloud_lost")),
                             Err(PcErr::QueueTimeout) => {
                                 (Some(probe), None, local("cloud_queue_timeout"))
+                            }
+                            Err(PcErr::Dropped { exit, failed }) => {
+                                ctx.say(&format!(
+                                    "check: cloud: cloud_ssh_dropped ({} failed tests seen)",
+                                    failed.len()
+                                ));
+                                (
+                                    Some(probe),
+                                    None,
+                                    ("cloud", Some("cloud_ssh_dropped"), exit, None, Some(failed)),
+                                )
                             }
                         }
                     } else {
@@ -6305,11 +6430,12 @@ mod tests {
             placed,
             Place::Here("cloud_engine_differs", Some(_))
         ));
-        // The `credit_pool` reads of R35 come before any wake; nothing else reaches the store.
+        // The `sql_check_host` hold check (R4) and `credit_pool` reads (R35) come before any wake;
+        // nothing else reaches the store.
         assert!(
-            sys.calls
-                .iter()
-                .all(|(p, a)| p != "ont" || a.first().map(String::as_str) == Some("get")),
+            sys.calls.iter().all(|(p, a)| p != "ont"
+                || a.first().map(String::as_str) == Some("get")
+                || *a == ["fn", "sql_check_host"]),
             "busy deliver lock must skip all store/reconcile/push calls: {:?}",
             sys.calls
         );

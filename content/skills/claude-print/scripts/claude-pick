@@ -2,8 +2,11 @@
 """claude-pick: choose the Claude model, effort and subscription account for one headless claude -p run.
 
 Usage:
-  claude-pick --task <lookup|check|review|design|arch> [--model opus|haiku] [--effort low|medium|high|xhigh] [--account <label|home>]
+  claude-pick --task <review|lookup|check|design|arch> [--model opus|haiku] [--effort low|medium|high|xhigh] [--floor <frac>] [--allow-non-review] [--account <label|home>]
 
+By default Claude is reserved for cross-family review tasks (`--task review`); non-review tasks refuse with
+`review_only_policy` (exit 2) unless `--allow-non-review` is passed at the owner's direction. Use `agy-print`
+(`neon`/`carbon`) for Corpus SSoT deep designs and plans.
 Task classes are distinct from effort levels:
   lookup -> (haiku, low)    check  -> (opus, medium)   review -> (opus, high)
   design -> (opus, high)    arch   -> (opus, xhigh)
@@ -12,8 +15,8 @@ Reads /etc/agent-platform/policy.json (models.allowed, accounts, api_key_account
 "ap status --quota" (override JSON with CLAUDE_PICK_QUOTA for tests), always skipping api_key_accounts (hold
 act-rq-5803d722). Answers ONE JSON line:
   {"status":"ok","account":...,"home":...,"model":...,"effort":...,"task":...,
-   "weekly":0.09,"five_hour":0.95,"min_weekly":0.02,"reason":...,"accounts":[...]}
-At or below CLAUDE_PICK_MIN_WEEKLY (default 0.02 = 98% cap) or 5h <= 0 (auto or forced --account):
+   "weekly":0.09,"five_hour":0.95,"min_weekly":0.0,"reason":...,"accounts":[...]}
+At or below floor (--floor else CLAUDE_PICK_MIN_WEEKLY, default 0.0) or 5h <= 0 (auto or forced --account):
 status "exhausted" (exit 3). Refusals: status "refused" (exit 2). Never prints tokens.
 Test hooks: CLAUDE_PICK_POLICY, CLAUDE_PICK_QUOTA, CLAUDE_PICK_MIN_WEEKLY.
 """
@@ -45,8 +48,8 @@ def label(home):
     return os.path.basename(os.path.normpath(home))
 
 
-def parse_min_weekly():
-    raw = os.environ.get("CLAUDE_PICK_MIN_WEEKLY", "0.02")
+def parse_min_weekly(override=None):
+    raw = os.environ.get("CLAUDE_PICK_MIN_WEEKLY", "0.0") if override is None else override
     try:
         val = Decimal(raw)
     except InvalidOperation:
@@ -57,12 +60,13 @@ def parse_min_weekly():
 
 
 def parse_args(argv):
-    USAGE = "claude-pick --task <lookup|check|review|design|arch> [--model opus|haiku] [--effort low|medium|high|xhigh] [--account <label|home>]"
+    USAGE = "claude-pick --task <review|lookup|check|design|arch> [--model opus|haiku] [--effort low|medium|high|xhigh] [--floor <frac>] [--allow-non-review] [--account <label|home>]"
     if len(argv) < 2 or argv[0] != "--task" or argv[1] not in TASK_ROUTES:
         refuse("usage", USAGE)
     task = argv[1]
     model, effort = TASK_ROUTES[task]
-    forced = None
+    forced = floor = None
+    allow_non_review = False
     i = 2
     while i < len(argv):
         if argv[i] == "--model":
@@ -75,6 +79,14 @@ def parse_args(argv):
                 refuse("usage", USAGE)
             effort = argv[i + 1]
             i += 2
+        elif argv[i] == "--floor":
+            if floor is not None or i + 1 >= len(argv):
+                refuse("usage", USAGE)
+            floor = argv[i + 1]
+            i += 2
+        elif argv[i] == "--allow-non-review":
+            allow_non_review = True
+            i += 1
         elif argv[i] == "--account":
             if forced is not None or i + 1 >= len(argv):
                 refuse("usage", USAGE)
@@ -82,9 +94,11 @@ def parse_args(argv):
             i += 2
         else:
             refuse("usage", USAGE)
+    if task != "review" and not allow_non_review:
+        refuse("review_only_policy", f"{task}: Claude is reserved for review; use agy-print (neon/carbon) for designs/plans, or pass --allow-non-review when owner directs")
     if task in OPUS_REQUIRED_TASKS and model != "opus":
         refuse("model_not_allowed_for_task", f"{task}:{model}")
-    return task, model, effort, forced
+    return task, model, effort, forced, floor
 
 
 def read_quota():
@@ -142,8 +156,8 @@ def claude_windows(quota, home):
 
 
 def main(argv):
-    task, model, effort, forced = parse_args(argv)
-    min_weekly = parse_min_weekly()
+    task, model, effort, forced, floor = parse_args(argv)
+    min_weekly = parse_min_weekly(floor)
     try:
         with open(POLICY) as fh:
             pol = json.load(fh)

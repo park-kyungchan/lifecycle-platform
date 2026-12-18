@@ -735,9 +735,15 @@ struct PcReading {
     host: &'static str,
     reason: &'static str,
 }
-/// The reasons of a call the probe of the PC answered (`specs/ap/check.md` R4, R19) and those of a
-/// call it did not take.
-const ANSWERED: [&str; 3] = ["pc_busy", "pc_memory_low", "pc_engine_differs"];
+/// The reasons of a call the probe of the PC answered (`specs/ap/check.md` R4, R9, R19) and those of a
+/// call it did not take. `cloud_queue_timeout` is intentionally excluded because `cloud_*` reasons
+/// never prove the PC was reached (R30).
+const ANSWERED: [&str; 4] = [
+    "pc_busy",
+    "pc_memory_low",
+    "pc_engine_differs",
+    "pc_queue_timeout",
+];
 const DOWN: [&str; 2] = ["pc_unreachable", "pc_lost"];
 fn fixed(set: &[&'static str], v: &Value) -> Option<&'static str> {
     set.iter().copied().find(|w| v.as_str() == Some(*w))
@@ -800,7 +806,7 @@ fn pc_host(pc: &Value) -> String {
 /// `pc down` (R30): the newest reading of the PC of the last 60 minutes in the checks log and the
 /// door's record, when the policy names `hosts.pc`. Nothing of it is kept in `state.json`.
 fn pc_down(
-    s: &impl System,
+    s: &mut impl System,
     now: u64,
     policy: &Result<Option<Value>, String>,
     r: &mut Read,
@@ -811,6 +817,10 @@ fn pc_down(
     };
     let pc = &policy["hosts"]["pc"];
     if !pc.is_object() {
+        return Ok(());
+    }
+    if crate::store::host_active_holds(s, None, "pc").is_ok_and(|n| n > 0) {
+        r.unknown.push("pc down".into());
         return Ok(());
     }
     let mut newest: Option<PcReading> = None;

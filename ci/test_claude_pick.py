@@ -57,7 +57,13 @@ class ClaudePickTest(unittest.TestCase):
             ]
         }
 
-    def test_task_class_routing_and_opus_lock_for_review_design_arch(self):
+    def test_review_only_default_and_allow_non_review_override(self):
+        code, out = self.run_pick(self.quota(9.0), "--task", "review")
+        self.assertEqual((code, out["model"], out["effort"], out["task"], out["account"]),
+                         (0, "opus", "high", "review", ".claude"))
+        for non_rev in ("lookup", "check", "design", "arch"):
+            code, out = self.run_pick(self.quota(9.0), "--task", non_rev)
+            self.assertEqual((code, out["code"]), (2, "review_only_policy"), non_rev)
         for task, model, effort in (
             ("lookup", "haiku", "low"),
             ("check", "opus", "medium"),
@@ -65,41 +71,53 @@ class ClaudePickTest(unittest.TestCase):
             ("design", "opus", "high"),
             ("arch", "opus", "xhigh"),
         ):
-            code, out = self.run_pick(self.quota(9.0), "--task", task)
+            extra = () if task == "review" else ("--allow-non-review",)
+            code, out = self.run_pick(self.quota(9.0), "--task", task, *extra)
             self.assertEqual((code, out["model"], out["effort"], out["task"], out["account"]),
                              (0, model, effort, task, ".claude"))
         code, out = self.run_pick(self.quota(9.0), "--task", "review", "--effort", "xhigh")
         self.assertEqual((code, out["model"], out["effort"]), (0, "opus", "xhigh"))
         for locked in ("review", "design", "arch"):
-            code, out = self.run_pick(self.quota(9.0), "--task", locked, "--model", "haiku")
+            extra = () if locked == "review" else ("--allow-non-review",)
+            code, out = self.run_pick(self.quota(9.0), "--task", locked, *extra, "--model", "haiku")
             self.assertEqual((code, out["code"]), (2, "model_not_allowed_for_task"), locked)
 
-    def test_exhausted_at_or_below_two_percent_weekly_floor(self):
-        code, out = self.run_pick(self.quota(2.0), "--task", "design")
+    def test_default_floor_is_zero_and_explicit_floor_enforced(self):
+        code, out = self.run_pick(self.quota(0.0), "--task", "review")
+        self.assertEqual((code, out["status"], out["min_weekly"]), (3, "exhausted", 0.0))
+        code, out = self.run_pick(self.quota(0.1), "--task", "review")
+        self.assertEqual((code, out["status"], out["min_weekly"]), (0, "ok", 0.0))
+        # Explicit --floor and env override (auto and forced)
+        code, out = self.run_pick(self.quota(2.0), "--task", "review", "--floor", "0.02")
         self.assertEqual((code, out["status"]), (3, "exhausted"))
-        code, out = self.run_pick(self.quota(2.0), "--task", "design", "--account", ".claude")
+        code, out = self.run_pick(self.quota(2.0), "--task", "review", "--floor", "0.02", "--account", ".claude")
         self.assertEqual((code, out["status"]), (3, "exhausted"))
-        code, out = self.run_pick(self.quota(2.1), "--task", "design")
+        code, out = self.run_pick(self.quota(2.1), "--task", "review", "--floor", "0.02")
         self.assertEqual((code, out["status"]), (0, "ok"))
+        # CLI --floor overrides CLAUDE_PICK_MIN_WEEKLY
+        code, out = self.run_pick(self.quota(2.0), "--task", "review", "--floor", "0.0", min_weekly="0.05")
+        self.assertEqual((code, out["status"], out["min_weekly"]), (0, "ok", 0.0))
         # Regression: decimal precision at custom fractional floor (0.9% == 0.009, not > 0.009)
-        code, out = self.run_pick(self.quota(0.9), "--task", "check", min_weekly="0.009")
+        code, out = self.run_pick(self.quota(0.9), "--task", "check", "--allow-non-review", min_weekly="0.009")
         self.assertEqual((code, out["status"]), (3, "exhausted"))
-        code, out = self.run_pick(self.quota(0.9), "--task", "check", "--account", ".claude", min_weekly="0.009")
+        code, out = self.run_pick(self.quota(0.9), "--task", "check", "--allow-non-review", "--account", ".claude", min_weekly="0.009")
         self.assertEqual((code, out["status"]), (3, "exhausted"))
 
     def test_refusals(self):
         self.assertEqual(self.run_pick(self.quota(20.0))[1]["code"], "usage")
         self.assertEqual(self.run_pick(self.quota(20.0), "--task", "bogus")[1]["code"], "usage")
-        self.assertEqual(self.run_pick(self.quota(20.0), "--task", "design", "--model", "sonnet")[1]["code"], "usage")
-        self.assertEqual(self.run_pick(self.quota(20.0), "--task", "design", "--account", ".claude-missing")[1]["code"], "account_unknown")
+        self.assertEqual(self.run_pick(self.quota(20.0), "--task", "design", "--allow-non-review", "--model", "sonnet")[1]["code"], "usage")
+        self.assertEqual(self.run_pick(self.quota(20.0), "--task", "review", "--account", ".claude-missing")[1]["code"], "account_unknown")
         for acct in (".claude-api", "/root/.claude-api", "/root/.claude-api/"):
-            code, out = self.run_pick(self.quota(20.0), "--task", "design", "--account", acct)
+            code, out = self.run_pick(self.quota(20.0), "--task", "review", "--account", acct)
             self.assertEqual((code, out["code"]), (2, "api_key_account_excluded"), acct)
         for bad in ("abc", "-0.1", "nan", "inf", "1.0"):
-            code, out = self.run_pick(self.quota(20.0), "--task", "design", min_weekly=bad)
+            code, out = self.run_pick(self.quota(20.0), "--task", "review", min_weekly=bad)
+            self.assertEqual((code, out["code"]), (2, "invalid_min_weekly"), bad)
+            code, out = self.run_pick(self.quota(20.0), "--task", "review", "--floor", bad)
             self.assertEqual((code, out["code"]), (2, "invalid_min_weekly"), bad)
         for bad_quota in ([], {"accounts": "oops"}, {"accounts": [1]}, {"accounts": [{"runtime": "claude", "account": "/root/.claude", "windows": "bad"}]}):
-            code, out = self.run_pick(bad_quota, "--task", "design")
+            code, out = self.run_pick(bad_quota, "--task", "review")
             self.assertEqual((code, out["code"]), (2, "quota_unreadable"), bad_quota)
 
 

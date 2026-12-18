@@ -225,6 +225,13 @@ impl World {
             &TAILSCALE.replace("@PC@", &w.s("pc")),
             0o755,
         );
+        // Isolate tests from any live host store hold on `pc` (`sql_check_host`); tests that care
+        // overwrite `bin/ont`.
+        write(
+            &w.p("bin/ont"),
+            "#!/bin/sh\nif [ \"$1\" = fn ] && [ \"$2\" = sql_check_host ]; then\n  printf '{\"function\":\"sql_check_host\",\"answer\":{\"host\":\"pc\",\"declared\":true,\"answers\":false,\"free\":false,\"active_holds\":0,\"admitted\":true}}\\n'\n  exit 0\nfi\necho '{\"status\":\"refused\",\"code\":\"unavailable\"}'\nexit 2\n",
+            0o755,
+        );
         if fake_bwrap {
             write(
                 &w.p("pc/bin/bwrap"),
@@ -2991,7 +2998,10 @@ fn r19_a_clean_engine_this_host_has_and_the_pc_lacks_keeps_the_call_here() {
     w.host_ont("bin/ont", &w.root, &id, 0o755);
     let _ = w.host_ont_calls(&w.root);
     differs("the host's ont", 0.1);
-    assert_eq!(w.host_ont_calls(&w.root), ["--version"]);
+    assert_eq!(
+        w.host_ont_calls(&w.root),
+        ["--version", "fn sql_check_host"]
+    );
 }
 
 // spec: specs/ap/check.md#R4
@@ -3849,6 +3859,285 @@ exit 2
         fs::read_to_string(w.p("cloud/ont-calls"))
             .unwrap()
             .lines()
-            .all(|l| l == "get")
+            .all(|l| l == "get" || l == "fn")
     );
+}
+
+// spec: specs/ap/check.md#R4
+#[test]
+fn r4_sql_check_host_hold_skips_pc_and_cloud_with_pc_held() {
+    let w = World::new();
+    let d = w.dir();
+    let gcloud = format!(
+        "#!/bin/sh\necho \"$*\" >> \"{}\"\nexit 0\n",
+        w.s("cloud/gcloud-calls")
+    );
+    write(&w.p("bin/gcloud"), &gcloud, 0o755);
+    w.policy(&format!(
+        r#"{{
+  "hosts": {{
+    "pc": {{"ssh": "tester@fake-pc", "work": "{}", "busy_load": 1.0}},
+    "cloud": {{
+      "ssh": "apcheck@gce-checks",
+      "work": "{}",
+      "busy_load": 1.0,
+      "start": {{"project": "proj-1", "zone": "asia-northeast3-a", "instance": "gce-checks"}},
+      "wait_seconds": 30
+    }}
+  }}
+}}"#,
+        w.s("pc/work"),
+        w.s("cloud/work"),
+    ));
+    let held_ont = "#!/bin/sh\nif [ \"$1\" = fn ] && [ \"$2\" = sql_check_host ]; then\n  printf '{\"function\":\"sql_check_host\",\"answer\":{\"host\":\"pc\",\"declared\":true,\"answers\":true,\"free\":true,\"active_holds\":1,\"admitted\":false}}\\n'\n  exit 0\nfi\nexit 2\n";
+    write(&w.p("bin/ont"), held_ont, 0o755);
+    let out = w.ap(&[&d, "--", "sh", "-c", "echo \"in $PWD\""]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(lines(&out.stdout), [format!("in {d}")]);
+    assert_eq!(lines(&out.stderr), ["check: on this host (pc_held)"]);
+    assert!(!w.p("pc/calls").exists(), "pc was pinged despite hold");
+    assert!(
+        !w.p("cloud/gcloud-calls").exists(),
+        "cloud VM was woken despite pc_held"
+    );
+    let r = w.records().pop().unwrap();
+    assert_eq!(
+        (&r["host"], &r["reason"]),
+        (&Value::from("local"), &Value::from("pc_held"))
+    );
+    // An unreadable/unknown store function continues cleanly to the PC instead of wedging.
+    let err_ont =
+        "#!/bin/sh\necho '{\"status\":\"refused\",\"code\":\"unknown_function\"}'\nexit 2\n";
+    write(&w.p("bin/ont"), err_ont, 0o755);
+    let out = w.ap(&[&d, "--", "sh", "-c", "echo \"in $PWD\""]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(
+        lines(&out.stdout),
+        [format!("in {}", w.tree().to_str().unwrap())]
+    );
+    let r = w.records().pop().unwrap();
+    assert_eq!(
+        (&r["host"], &r["reason"]),
+        (&Value::from("pc"), &Value::Null)
+    );
+}
+
+// spec: specs/ap/check.md#R10
+// spec: specs/ap/check.md#R11
+// spec: specs/ap/check.md#R15
+#[test]
+fn r10_r11_pc_cmd_timeout_buffer_and_term_trailer_never_reruns_locally() {
+    let pc_sh =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/check/pc.sh")).unwrap();
+    // 1. Check cmd_left margin math via fake `timeout` recording args before invoking bwrap.
+    let w = World::new();
+    let d = w.dir();
+    let timeout_log = w.s("pc/timeout-calls");
+    let fake_timeout = format!(
+        "#!/bin/sh\necho \"$1 $2 $3\" >> \"{timeout_log}\"\nexec /usr/bin/timeout \"$@\"\n"
+    );
+    write(&w.p("pc/bin/timeout"), &fake_timeout, 0o755);
+    let out = w.ap(&[&d, "--timeout", "100", "--", "true"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let args = lines(fs::read_to_string(&timeout_log).unwrap().as_bytes());
+    let cmd_left_100 = args
+        .iter()
+        .find_map(|l| l.strip_prefix("-k 10 "))
+        .and_then(|n| n.parse::<u64>().ok())
+        .expect("-k 10 <cmd_left> missing");
+    assert!(
+        (70..=80).contains(&cmd_left_100),
+        "expected cmd_left near 80 (limit 100 - 20), got {cmd_left_100} ({args:?})"
+    );
+    fs::remove_file(&timeout_log).unwrap();
+    let out = w.ap(&[&d, "--timeout", "25", "--", "true"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let args = lines(fs::read_to_string(&timeout_log).unwrap().as_bytes());
+    assert!(args.iter().any(|l| l == "-k 10 1"), "{args:?}");
+    fs::remove_file(&timeout_log).unwrap();
+    // 2. Timeout on PC (rc=124) is terminal: records pc_cmd_timeout and never reruns locally.
+    let out = w.ap(&[&d, "--timeout", "2", "--", "sh", "-c", "sleep 30"]);
+    assert_eq!(out.status.code(), Some(124), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("check: on this host"), "{err}");
+    let r = w.records().pop().unwrap();
+    assert_eq!(
+        (&r["host"], &r["reason"], &r["exit"]),
+        (
+            &Value::from("pc"),
+            &Value::from("pc_cmd_timeout"),
+            &Value::from(124)
+        )
+    );
+    // 3. Direct pc.sh SIGTERM post-start emits exactly one trailer BEFORE cleanup.
+    let work = w.p("term-work");
+    let nonce = "11111111-2222-4333-8444-555555555555";
+    let key = "0123456789abcdef";
+    let marker = w.p("term-started");
+    let bin = w.p("term-bin");
+    write(
+        &bin.join("bwrap"),
+        &format!(
+            "#!/bin/sh\ntouch \"{}\"\nexec sleep 30\n",
+            marker.to_str().unwrap()
+        ),
+        0o755,
+    );
+    // Build a minimal valid tar payload with a real head commit bundle.
+    let pdir = w.p("term-payload");
+    fs::create_dir_all(&pdir).unwrap();
+    let head = sh(&w.repo, "git rev-parse HEAD");
+    write(&pdir.join("head"), &head, 0o644);
+    sh(
+        &w.repo,
+        &format!(
+            "git bundle create '{}' HEAD",
+            pdir.join("head.bundle").to_str().unwrap()
+        ),
+    );
+    write(&pdir.join("exclude"), "", 0o644);
+    write(&pdir.join("global-excludes"), "", 0o644);
+    write(&pdir.join("index-info"), "", 0o644);
+    sh(
+        &pdir,
+        "mkdir empty && tar -cf tree.tar -C empty . && tar -cf payload.tar head head.bundle exclude global-excludes index-info tree.tar",
+    );
+    let stderr_file = w.p("term-stderr");
+    let payload_in = fs::File::open(pdir.join("payload.tar")).unwrap();
+    let stderr_out = fs::File::create(&stderr_file).unwrap();
+    let mut child = Command::new("bash")
+        .args([
+            "-c",
+            &pc_sh,
+            "ap-check",
+            work.to_str().unwrap(),
+            key,
+            nonce,
+            "60",
+            "true",
+        ])
+        .env_clear()
+        .env("HOME", w.p("pc/home"))
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.to_str().unwrap()))
+        .stdin(payload_in)
+        .stdout(Stdio::null())
+        .stderr(stderr_out)
+        .spawn()
+        .unwrap();
+    let wait_start = Instant::now();
+    while !marker.exists() && wait_start.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(marker.exists(), "pc.sh never reached bwrap");
+    let _ = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status();
+    let wait_end = Instant::now();
+    let status = child.wait().unwrap();
+    assert!(
+        wait_end.elapsed() < Duration::from_secs(5),
+        "SIGTERM waited too long: {:?}",
+        wait_end.elapsed()
+    );
+    assert_eq!(status.code(), Some(124), "{status:?}");
+    let err_bytes = fs::read(&stderr_file).unwrap();
+    let err_text = String::from_utf8_lossy(&err_bytes);
+    let prefix = format!("\0ap-check {nonce} 124 ");
+    assert_eq!(
+        err_text.matches(&prefix).count(),
+        1,
+        "expected exactly one trailer, got: {err_text:?}"
+    );
+    assert!(!work.join(format!("tmp/{nonce}.in")).exists());
+    assert!(!work.join(format!("tmp/{nonce}")).exists());
+    // 4. Pre-start SIGTERM (while blocked on per-key flock) emits NO trailer (keeps pc_lost fallback).
+    let nonce2 = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+    fs::create_dir_all(work.join("locks")).unwrap();
+    let lock = fs::File::create(work.join(format!("locks/{key}"))).unwrap();
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).unwrap();
+    let stderr_file2 = w.p("term-stderr-2");
+    let payload_in2 = fs::File::open(pdir.join("payload.tar")).unwrap();
+    let stderr_out2 = fs::File::create(&stderr_file2).unwrap();
+    let mut child2 = Command::new("bash")
+        .args([
+            "-c",
+            &pc_sh,
+            "ap-check",
+            work.to_str().unwrap(),
+            key,
+            nonce2,
+            "60",
+            "true",
+        ])
+        .env_clear()
+        .env("HOME", w.p("pc/home"))
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.to_str().unwrap()))
+        .stdin(payload_in2)
+        .stdout(Stdio::null())
+        .stderr(stderr_out2)
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    let _ = Command::new("kill")
+        .args(["-TERM", &child2.id().to_string()])
+        .status();
+    let _ = child2.wait().unwrap();
+    let err_text2 = String::from_utf8_lossy(&fs::read(&stderr_file2).unwrap()).into_owned();
+    assert!(
+        !err_text2.contains("\0ap-check"),
+        "pre-start TERM should emit no trailer: {err_text2:?}"
+    );
+    drop(lock);
+}
+
+// spec: specs/ap/check.md#R11
+// spec: specs/ap/check.md#R15
+#[test]
+fn r11_r15_pc_ssh_dropped_collects_partial_failed_tests_without_rerun() {
+    let w = World::new();
+    let d = w.dir();
+    let ts = r#"#!/bin/sh
+case $1 in
+ping) exit 0 ;;
+ssh)
+  shift; shift; cmd=$*
+  case $cmd in
+  *ap-check-probe*) printf '4 0.10 16777216 8388608\n'; exit 0 ;;
+  esac
+  cat >/dev/null
+  printf 'test suite::alpha ... FAILED\n'
+  printf 'FAIL: beta\n' >&2
+  printf 'test suite::tail ... FAILED'
+  exit 255 ;;
+esac
+exit 2
+"#;
+    write(&w.p("bin/tailscale"), ts, 0o755);
+    let out = w.ap(&[&d, "--", "sh", "-c", "echo local-should-not-run"]);
+    assert_eq!(out.status.code(), Some(255), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.contains("local-should-not-run"), "{stdout}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("check: pc: pc_ssh_dropped (3 failed tests seen)"),
+        "{err}"
+    );
+    assert!(!err.contains("check: on this host"), "{err}");
+    let r = w.records().pop().unwrap();
+    assert_eq!(
+        (&r["host"], &r["reason"], &r["exit"]),
+        (
+            &Value::from("pc"),
+            &Value::from("pc_ssh_dropped"),
+            &Value::from(255)
+        )
+    );
+    let mut got: Vec<&str> = r["failed_tests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    got.sort_unstable();
+    assert_eq!(got, ["beta", "suite::alpha", "suite::tail"]);
 }

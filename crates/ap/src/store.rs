@@ -1094,6 +1094,31 @@ pub fn function_with_default_role(
         _ => Err(unreadable()),
     }
 }
+/// Milliseconds `sql_check_host` may take when gating host placement or alerts.
+const HOST_HOLD_MS: u64 = 10_000;
+/// Active holds targeting `host` via `sql_check_host` (`ontology/work.schema.json`).
+/// Uses a 10 s bound (not `FUNCTION_MS`) so admission checks never wedge on a hung store.
+pub fn host_active_holds(
+    s: &mut impl System,
+    store: Option<&str>,
+    host: &str,
+) -> Result<u64, String> {
+    let body = json!({ "parameters": { "host": host } });
+    let ctx = json!({ "store": store });
+    let reply = ont_within(s, &ctx, &["fn", "sql_check_host"], &body, HOST_HOLD_MS)
+        .map_err(|f| code_of(&f))?;
+    let v: Value =
+        serde_json::from_slice(&reply.bytes).map_err(|_| "store_answer_unreadable".to_owned())?;
+    if v["status"] == "refused" && v["code"].is_string() {
+        return Err(v["code"].as_str().unwrap_or("refused").to_owned());
+    }
+    if !reply.success || v["function"] != "sql_check_host" {
+        return Err("store_answer_unreadable".to_owned());
+    }
+    v["answer"]["active_holds"]
+        .as_u64()
+        .ok_or_else(|| "store_answer_unreadable".to_owned())
+}
 /// The first cell of a row of a rendered table: `| a | b |` gives `a`; `\|` and `\\` are unescaped.
 fn first_cell(row: &str) -> Option<String> {
     let mut chars = row.strip_prefix("| ")?.chars().peekable();
