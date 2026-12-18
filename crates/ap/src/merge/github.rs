@@ -499,6 +499,44 @@ fn read_commit_check_run(
     Ok(Some(latest.unwrap_or(Value::Null)))
 }
 
+/// Whether the check `rust` of GitHub Actions stands passed on `head` (break-glass, R22): the check
+/// runs of the head are read by REST, the `SKIPPED` ones are set aside and the newest by
+/// `started_at` decides as R7 orders them (`gate::latest_per_name`); only completed `success`
+/// entries pass, and no run at all is not passed. A failed read is `process_failed`.
+pub(super) fn head_rust_passed(
+    s: &mut impl System,
+    repository: &str,
+    head: &str,
+) -> Result<bool, Failure> {
+    let path = format!("repos/{repository}/commits/{head}/check-runs?per_page=100");
+    let reply = s.call("gh", &args(&["api", &path]), &Value::Null, 30_000)?;
+    if !reply.success {
+        return Err(gh_error(&crate::unit::redact(&reply.bytes)));
+    }
+    let v: Value =
+        serde_json::from_slice(&reply.stdout).map_err(|_| gh_error("invalid_check_runs_json"))?;
+    let runs = v["check_runs"]
+        .as_array()
+        .ok_or_else(|| gh_error("missing_check_runs"))?;
+    let entries: Vec<Value> = runs
+        .iter()
+        .filter(|r| r["name"] == REQUIRED_CHECK_NAME && is_github_actions_app(r))
+        .map(|r| {
+            let state = match (r["status"].as_str(), r["conclusion"].as_str()) {
+                (Some("completed"), Some(c)) => c.to_ascii_uppercase(),
+                _ => "PENDING".to_owned(),
+            };
+            let mut e = json!({"name": REQUIRED_CHECK_NAME, "state": state, "check_run": true});
+            if let Some(t) = r["started_at"].as_str() {
+                e["started"] = json!(t);
+            }
+            e
+        })
+        .collect();
+    let latest = crate::gate::latest_per_name(entries);
+    Ok(!latest.is_empty() && latest.iter().all(|e| e["state"] == "SUCCESS"))
+}
+
 fn gh_json(s: &mut impl System, path: &str) -> Option<Value> {
     let reply = s
         .call("gh", &args(&["api", path]), &Value::Null, 30_000)
