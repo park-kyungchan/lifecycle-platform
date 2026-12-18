@@ -57,33 +57,44 @@ class ClaudePickTest(unittest.TestCase):
             ]
         }
 
-    def test_complexity_routing_excludes_api_key_accounts(self):
-        code, out = self.run_pick(self.quota(9.0), "low")
-        self.assertEqual((code, out["model"], out["effort"], out["account"]), (0, "haiku", "low", ".claude"))
-        code, out = self.run_pick(self.quota(9.0), "medium")
-        self.assertEqual((code, out["model"], out["effort"], out["account"]), (0, "opus", "medium", ".claude"))
-        code, out = self.run_pick(self.quota(9.0), "design")
-        self.assertEqual((code, out["model"], out["effort"], out["account"]), (0, "opus", "high", ".claude"))
+    def test_task_class_routing_and_opus_lock_for_review_design_arch(self):
+        for task, model, effort in (
+            ("lookup", "haiku", "low"),
+            ("check", "opus", "medium"),
+            ("review", "opus", "high"),
+            ("design", "opus", "high"),
+            ("arch", "opus", "xhigh"),
+        ):
+            code, out = self.run_pick(self.quota(9.0), "--task", task)
+            self.assertEqual((code, out["model"], out["effort"], out["task"], out["account"]),
+                             (0, model, effort, task, ".claude"))
+        code, out = self.run_pick(self.quota(9.0), "--task", "review", "--effort", "xhigh")
+        self.assertEqual((code, out["model"], out["effort"]), (0, "opus", "xhigh"))
+        for locked in ("review", "design", "arch"):
+            code, out = self.run_pick(self.quota(9.0), "--task", locked, "--model", "haiku")
+            self.assertEqual((code, out["code"]), (2, "model_not_allowed_for_task"), locked)
 
     def test_exhausted_at_or_below_two_percent_weekly_floor(self):
-        code, out = self.run_pick(self.quota(2.0), "design")
+        code, out = self.run_pick(self.quota(2.0), "--task", "design")
         self.assertEqual((code, out["status"]), (3, "exhausted"))
-        code, out = self.run_pick(self.quota(2.1), "design")
+        code, out = self.run_pick(self.quota(2.0), "--task", "design", "--account", ".claude")
+        self.assertEqual((code, out["status"]), (3, "exhausted"))
+        code, out = self.run_pick(self.quota(2.1), "--task", "design")
         self.assertEqual((code, out["status"]), (0, "ok"))
 
     def test_refusals(self):
         self.assertEqual(self.run_pick(self.quota(20.0))[1]["code"], "usage")
-        self.assertEqual(self.run_pick(self.quota(20.0), "design", "--model", "sonnet")[1]["code"], "usage")
-        self.assertEqual(self.run_pick(self.quota(20.0), "design", "--account", ".claude-missing")[1]["code"], "account_unknown")
-        code, out = self.run_pick(self.quota(20.0), "design", "--account", ".claude-api")
-        self.assertEqual((code, out["code"]), (2, "api_key_account_excluded"))
-        code, out = self.run_pick(self.quota(2.0), "design", "--account", ".claude")
-        self.assertEqual((code, out["status"]), (3, "exhausted"))
+        self.assertEqual(self.run_pick(self.quota(20.0), "--task", "bogus")[1]["code"], "usage")
+        self.assertEqual(self.run_pick(self.quota(20.0), "--task", "design", "--model", "sonnet")[1]["code"], "usage")
+        self.assertEqual(self.run_pick(self.quota(20.0), "--task", "design", "--account", ".claude-missing")[1]["code"], "account_unknown")
+        for acct in (".claude-api", "/root/.claude-api", "/root/.claude-api/"):
+            code, out = self.run_pick(self.quota(20.0), "--task", "design", "--account", acct)
+            self.assertEqual((code, out["code"]), (2, "api_key_account_excluded"), acct)
         for bad in ("abc", "-0.1", "nan", "inf", "1.0"):
-            code, out = self.run_pick(self.quota(20.0), "design", min_weekly=bad)
+            code, out = self.run_pick(self.quota(20.0), "--task", "design", min_weekly=bad)
             self.assertEqual((code, out["code"]), (2, "invalid_min_weekly"), bad)
         for bad_quota in ([], {"accounts": "oops"}, {"accounts": [1]}, {"accounts": [{"runtime": "claude", "account": "/root/.claude", "windows": "bad"}]}):
-            code, out = self.run_pick(bad_quota, "design")
+            code, out = self.run_pick(bad_quota, "--task", "design")
             self.assertEqual((code, out["code"]), (2, "quota_unreadable"), bad_quota)
 
 

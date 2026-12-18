@@ -1,19 +1,18 @@
 ---
 name: agy-print
-description: One headless Antigravity run from Claude Code ("agy로", "helium/neon에게 시켜", "agy -p"): routes helium (default) or neon and effort (low, medium or high) by task complexity via scripts/agy-pick, picks the account with quota left; run, wait, read, report.
+description: One headless Antigravity run from Claude Code ("agy로", "helium/neon에게 시켜", "agy -p"): routes task class (extract, bounded, debug, review, design) to helium or neon and effort level separately via scripts/agy-pick, enforces weekly floor, picks account; run, wait, read, report.
 ---
 
 # agy-print
 
 One prompt, one non-interactive run. Unit stages use `ap run`.
 
-1. **Route.** Run `scripts/agy-pick --tier <low|medium|high|hard> [--family helium|neon] [--account a|b]` (or `<slug> [--account a|b]` if the user names one).
-   - `helium` (default): `low` extraction/lookup; `medium` research/bounded fixes; `high` or `hard` reasoning/review/debug.
-   - `neon` (`--family neon`): independent cross-check or fallback at the same tiers.
-   - No `xhigh` or retired hydrogen defaults. Never switch model silently after failure.
-2. **Account.** `agy-pick` prints one JSON line (`model`, `effort`, `tier`, `family`, `account`, `home`, `weekly`, `five_hour`). `exhausted` (exit 3): stop and report resets. On a named `--account` `warning`, ask first.
+1. **Route.** Run `scripts/agy-pick --task <extract|bounded|debug|review|design> [--family helium|neon] [--effort <level>] [--account a|b]` (or `<slug> [--account a|b]`).
+   - Task class selects family and effort separately: `extract` (`helium`, low), `bounded` (`helium`, medium), `debug` (`helium`, high), `review` and `design` (`neon`, high).
+   - Override `--family` or `--effort` explicitly; `models.allowed` gates the final slug (never silently downgrade). Retired model families are refused (`model_retired`, exit 2).
+2. **Account.** `agy-pick` prints one JSON line (`model`, `effort`, `task`, `family`, `account`, `home`, `weekly`, `five_hour`, `min_weekly`). Stops (`exhausted`, exit 3) at or below `AGY_PICK_MIN_WEEKLY` in `scripts/agy-pick` (auto or named `--account`).
 3. **Run** from a scratch dir holding the prompt file, in background, awaited:
    `HOME=<home> AGY_CLI_DISABLE_AUTO_UPDATE=true timeout <s> agy -p "<prompt>" --model <model> --output-format stream-json --print-timeout <n>m > run.jsonl 2>&1`
    Add `--dangerously-skip-permissions` only when asked and bounded. Wrap in `bwrap` (`runtime-references/CLI-RUNTIMES.md` section 11) unless a tool needs its own lock (`edu-ops`). No commits, PRs, LMS writes, messages or store actions.
 4. **Prompt** (English): goal, known facts, allowed/forbidden commands, output path, command bound; never print credentials, tokens, cookies or student names.
-5. **Report.** Read the output file (else last `result` event of run.jsonl), verify the deciding claim with one read, and report model, effort, account, duration and answer.
+5. **Report.** Read the output file (else last `result` event of run.jsonl), verify the deciding claim with one read, and report task, model, effort, account, duration and answer.

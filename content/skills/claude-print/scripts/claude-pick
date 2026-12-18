@@ -1,29 +1,34 @@
 #!/usr/bin/env python3
 """claude-pick: choose the Claude model, effort and subscription account for one headless claude -p run.
 
-Usage: claude-pick <low|medium|high|hard|design> [--model opus|haiku] [--account <label|home>]
+Usage:
+  claude-pick --task <lookup|check|review|design|arch> [--model opus|haiku] [--effort low|medium|high|xhigh] [--account <label|home>]
 
+Task classes are distinct from effort levels:
+  lookup -> (haiku, low)    check  -> (opus, medium)   review -> (opus, high)
+  design -> (opus, high)    arch   -> (opus, xhigh)
+Design, review and arch always use opus (haiku is refused with model_not_allowed_for_task). Sonnet is never allowed.
 Reads /etc/agent-platform/policy.json (models.allowed, accounts, api_key_accounts) and live quota from
 "ap status --quota" (override JSON with CLAUDE_PICK_QUOTA for tests), always skipping api_key_accounts (hold
-act-rq-5803d722). Routing (no Sonnet):
-  low -> (haiku, low), medium -> (opus, medium), high/hard/design -> (opus, high).
-Answers ONE JSON line:
-  {"status":"ok","account":...,"home":...,"model":...,"effort":...,"tier":...,
+act-rq-5803d722). Answers ONE JSON line:
+  {"status":"ok","account":...,"home":...,"model":...,"effort":...,"task":...,
    "weekly":0.09,"five_hour":0.95,"min_weekly":0.02,"reason":...,"accounts":[...]}
-No usable account (weekly <= CLAUDE_PICK_MIN_WEEKLY, default 0.02 = 98% used cap, or 5h <= 0):
+At or below CLAUDE_PICK_MIN_WEEKLY (default 0.02 = 98% cap) or 5h <= 0 (auto or forced --account):
 status "exhausted" (exit 3). Refusals: status "refused" (exit 2). Never prints tokens.
 Test hooks: CLAUDE_PICK_POLICY, CLAUDE_PICK_QUOTA, CLAUDE_PICK_MIN_WEEKLY.
 """
 import json, math, os, subprocess, sys
 
 POLICY = os.environ.get("CLAUDE_PICK_POLICY", "/etc/agent-platform/policy.json")
-TIER_ROUTE = {
-    "low": ("haiku", "low"),
-    "medium": ("opus", "medium"),
-    "high": ("opus", "high"),
-    "hard": ("opus", "high"),
+TASK_ROUTES = {
+    "lookup": ("haiku", "low"),
+    "check": ("opus", "medium"),
+    "review": ("opus", "high"),
     "design": ("opus", "high"),
+    "arch": ("opus", "xhigh"),
 }
+OPUS_REQUIRED_TASKS = {"review", "design", "arch"}
+EFFORTS = ("low", "medium", "high", "xhigh")
 
 
 def out(obj, code=0):
@@ -39,19 +44,35 @@ def label(home):
     return os.path.basename(os.path.normpath(home))
 
 
+def parse_min_weekly():
+    raw = os.environ.get("CLAUDE_PICK_MIN_WEEKLY", "0.02")
+    try:
+        val = float(raw)
+    except ValueError:
+        refuse("invalid_min_weekly", raw)
+    if not math.isfinite(val) or val < 0.0 or val >= 1.0:
+        refuse("invalid_min_weekly", raw)
+    return val
+
+
 def parse_args(argv):
-    USAGE = "claude-pick <low|medium|high|hard|design> [--model opus|haiku] [--account <label|home>]"
-    if not argv or argv[0] not in TIER_ROUTE:
+    USAGE = "claude-pick --task <lookup|check|review|design|arch> [--model opus|haiku] [--effort low|medium|high|xhigh] [--account <label|home>]"
+    if len(argv) < 2 or argv[0] != "--task" or argv[1] not in TASK_ROUTES:
         refuse("usage", USAGE)
-    tier = argv[0]
-    model, effort = TIER_ROUTE[tier]
+    task = argv[1]
+    model, effort = TASK_ROUTES[task]
     forced = None
-    i = 1
+    i = 2
     while i < len(argv):
         if argv[i] == "--model":
             if i + 1 >= len(argv) or argv[i + 1] not in ("opus", "haiku"):
                 refuse("usage", USAGE)
             model = argv[i + 1]
+            i += 2
+        elif argv[i] == "--effort":
+            if i + 1 >= len(argv) or argv[i + 1] not in EFFORTS:
+                refuse("usage", USAGE)
+            effort = argv[i + 1]
             i += 2
         elif argv[i] == "--account":
             if forced is not None or i + 1 >= len(argv):
@@ -60,7 +81,9 @@ def parse_args(argv):
             i += 2
         else:
             refuse("usage", USAGE)
-    return tier, model, effort, forced
+    if task in OPUS_REQUIRED_TASKS and model != "opus":
+        refuse("model_not_allowed_for_task", f"{task}:{model}")
+    return task, model, effort, forced
 
 
 def read_quota():
@@ -71,17 +94,6 @@ def read_quota():
     if r.returncode != 0:
         raise RuntimeError("quota_unavailable")
     return json.loads(r.stdout)
-
-
-def parse_min_weekly():
-    raw = os.environ.get("CLAUDE_PICK_MIN_WEEKLY", "0.02")
-    try:
-        val = float(raw)
-    except ValueError:
-        refuse("invalid_min_weekly", raw)
-    if not math.isfinite(val) or val < 0.0 or val >= 1.0:
-        refuse("invalid_min_weekly", raw)
-    return val
 
 
 def claude_windows(quota, home):
@@ -129,7 +141,7 @@ def claude_windows(quota, home):
 
 
 def main(argv):
-    tier, model, effort, forced = parse_args(argv)
+    task, model, effort, forced = parse_args(argv)
     min_weekly = parse_min_weekly()
     try:
         with open(POLICY) as fh:
@@ -144,12 +156,14 @@ def main(argv):
         refuse("policy_unreadable")
     if model not in allowed:
         refuse("model_not_allowed", model)
-    if forced is not None and any(os.path.normpath(h) in api_keys and forced in (h, label(h)) for h in homes):
-        refuse("api_key_account_excluded", forced)
+    if forced is not None:
+        forced_norm = os.path.normpath(forced)
+        if any(os.path.normpath(h) in api_keys and forced_norm in (os.path.normpath(h), label(h)) for h in homes):
+            refuse("api_key_account_excluded", forced)
     homes = [h for h in homes if os.path.normpath(h) not in api_keys]
     if not homes:
         refuse("no_claude_accounts", f"claude/{model}")
-    if forced is not None and not any(forced in (h, label(h)) for h in homes):
+    if forced is not None and not any(forced_norm in (os.path.normpath(h), label(h)) for h in homes):
         refuse("account_unknown", forced)
     try:
         quota = read_quota()
@@ -160,9 +174,9 @@ def main(argv):
             rows.append({"account": label(h), "home": h, "weekly": wk, "five_hour": fh, "usable": usable})
     except Exception:  # noqa: BLE001
         refuse("quota_unreadable")
-    base = {"model": model, "effort": effort, "tier": tier, "min_weekly": min_weekly, "accounts": rows}
+    base = {"model": model, "effort": effort, "task": task, "min_weekly": min_weekly, "accounts": rows}
     if forced is not None:
-        r = next(r for r in rows if forced in (r["home"], r["account"]))
+        r = next(r for r in rows if forced_norm in (os.path.normpath(r["home"]), r["account"]))
         if not r["usable"]:
             out(dict(base, status="exhausted", account=r["account"], home=r["home"],
                      weekly=r["weekly"], five_hour=r["five_hour"]), 3)
