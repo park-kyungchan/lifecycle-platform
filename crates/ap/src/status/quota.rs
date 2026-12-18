@@ -712,12 +712,14 @@ fn family_tier(model: &str) -> Option<&'static str> {
     if model == "opus"
         || model == "gpt-6.2-sol"
         || model.starts_with("gemini-4-neon-")
-        || model.starts_with("gemini-helium-")
+        || model == "gemini-helium-high"
     {
         Some("large")
     } else if model == "sonnet"
         || model == "gpt-6.1-terra"
         || model.starts_with("gemini-4-hydrogen-")
+        || model == "gemini-helium-medium"
+        || model == "gemini-helium-low"
     {
         Some("medium")
     } else {

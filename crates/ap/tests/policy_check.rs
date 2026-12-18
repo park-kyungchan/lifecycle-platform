@@ -1083,16 +1083,16 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
         "{answer}"
     );
     let p: Value = serde_json::from_slice(bytes).unwrap();
-    // The Lead's preference: claude opus first, then claude sonnet.
+    // The Lead's preference: claude opus first, then agy gemini-helium-high.
     let lead = ap::policy::scheduling(&p).unwrap().unwrap();
     let pair = |c: &str, m: &str| (c.to_owned(), m.to_owned());
-    assert_eq!(lead, [pair("claude", "opus"), pair("claude", "sonnet")]);
+    assert_eq!(lead, [pair("claude", "opus"), pair("agy", "gemini-helium-high")]);
     // Multi-provider allowed models (codex, agy, claude sonnet/opus/haiku), no *-xhigh, no fable.
     // opus is allowed as the cross-family top-tier verifier/reviewer of agy work (user's word, 2026-12-08).
     let allowed = p["models"]["allowed"]
         .as_array()
         .expect("models.allowed is an array");
-    for required in ["gpt-6.2-sol", "gpt-6.1-terra", "sonnet", "opus", "haiku"] {
+    for required in ["gpt-6.2-sol", "gpt-6.1-terra", "gemini-helium-low", "gemini-helium-medium", "gemini-helium-high", "opus", "haiku"] {
         assert!(
             allowed.contains(&json!(required)),
             "models.allowed lacks {required}: {allowed:?}"
@@ -1102,9 +1102,8 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
         let m = model.as_str().expect("model name is a string");
         assert!(
             m != "fable"
-                && (!m.starts_with("claude")
-                    || m == "claude-sonnet-5-5-low"
-                    || m == "claude-opus-5-5-high")
+                && m != "sonnet"
+                && (!m.starts_with("claude") || m == "claude-opus-5-5-high")
                 && !m.ends_with("-xhigh"),
             "models.allowed holds disallowed model {m}"
         );
@@ -1118,6 +1117,8 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
         "agy/fixer",
         "agy/reviewer",
         "agy/gemini-4-neon-high",
+        "agy/gemini-helium-low",
+        "agy/gemini-helium-medium",
         "agy/gemini-helium-high",
     ] {
         assert_eq!(accounts.get(key), Some(&agy_tpl), "accounts.{key}");
@@ -1129,8 +1130,8 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
     );
     // claude/opus is admitted for the implementer, fixer and writer roles too: this lifts the earlier
     // guard "opus for review only" by the user's word that stages run mainly on Claude.
+    assert!(accounts.get("claude/sonnet").is_none(), "accounts.claude/sonnet is removed");
     for key in [
-        "claude/sonnet",
         "claude/opus",
         "claude/haiku",
         "claude/reviewer",
@@ -1156,7 +1157,12 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
     );
     assert_eq!(
         p["routing"]["order"],
-        json!([["claude", "sonnet"], ["claude", "opus"]])
+        json!([
+            ["agy", "gemini-helium-low"],
+            ["agy", "gemini-helium-medium"],
+            ["agy", "gemini-helium-high"],
+            ["claude", "opus"]
+        ])
     );
     let map = p["routing"]["map"]
         .as_object()
@@ -1174,8 +1180,13 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
                 // Claude only (owner request act-rq-889623a0c573ff82b6c55982a27951dc): schema units run implementer and verifier on claude/opus; every other kind runs
                 // its implementers on claude/sonnet, verified on claude/opus; no row names agy or codex.
                 let lowest = match (kind.as_str(), size, role) {
-                    ("schema", _, _) => json!(["claude", "opus"]),
-                    (_, _, "implementer") => json!(["claude", "sonnet"]),
+                    (_, _, "verifier") => json!(["claude", "opus"]),
+                    ("schema", "small", "implementer") => json!(["agy", "gemini-helium-high"]),
+                    ("schema", "large", "implementer") => json!(["claude", "opus"]),
+                    ("removal" | "config" | "import" | "script", "small", "implementer") => json!(["agy", "gemini-helium-low"]),
+                    ("removal" | "config" | "import" | "script", "large", "implementer") => json!(["agy", "gemini-helium-medium"]),
+                    (_, "small", "implementer") => json!(["agy", "gemini-helium-medium"]),
+                    (_, "large", "implementer") => json!(["agy", "gemini-helium-high"]),
                     _ => json!(["claude", "opus"]),
                 };
                 assert_eq!(tier, &lowest, "routing.map.{kind}.{size}.{role} is {tier}");
@@ -1242,11 +1253,10 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
         (&r.order[cv.small.verifier], cv.small.effort.as_str()),
         (&("claude".to_owned(), "opus".to_owned()), "high")
     );
-    // A large unit with a claude/sonnet implementer and a claude/opus verifier, both at effort high, is accepted
-    // with no refusal under cross_family=false (`specs/ap/unit-run.md` R19).
-    let tier = |m: &str| json!({"runtime": "claude", "model": m, "effort": "high"});
+    // A large unit with an agy/gemini-helium-high implementer and a claude/opus verifier, both at effort high, is accepted.
     let large = json!({"kind": "rust", "estimate_lines": 900, "write_set": ["src/list/**"],
-        "implementer": tier("sonnet"), "verifier": tier("opus")});
+        "implementer": {"runtime": "agy", "model": "gemini-helium-high", "effort": "high"},
+        "verifier": {"runtime": "claude", "model": "opus", "effort": "high"}});
     let live = std::collections::BTreeSet::new();
     assert!(ap::unit::routing::judge(&r, &live, &large).is_ok());
     assert!(r.guarded.contains(&"engine/**".to_owned()));
@@ -1256,8 +1266,14 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
     assert_eq!(
         p["quota_routing"]["tiers"],
         json!({
-            "large": [{"runtime": "claude", "model": "opus", "effort": "high"}],
-            "medium": [{"runtime": "claude", "model": "sonnet", "effort": "high"}]
+            "large": [
+                {"runtime": "claude", "model": "opus", "effort": "high"},
+                {"runtime": "agy", "model": "gemini-helium-high", "effort": "high"}
+            ],
+            "medium": [
+                {"runtime": "agy", "model": "gemini-helium-medium", "effort": "medium"},
+                {"runtime": "agy", "model": "gemini-helium-low", "effort": "low"}
+            ]
         })
     );
     for tier_name in ["large", "medium"] {
@@ -1289,15 +1305,15 @@ fn r12_the_repository_policy_sets_every_stage_compaction() {
     assert_eq!(
         p["writer"],
         json!({
-            "runtime": "claude",
-            "model": "sonnet",
-            "effort": "high",
+            "runtime": "agy",
+            "model": "gemini-helium-medium",
+            "effort": "medium",
             "permission_mode": "bypassPermissions",
             "timeout_seconds": 2400,
             "small": {
-                "runtime": "claude",
-                "model": "sonnet",
-                "effort": "high"
+                "runtime": "agy",
+                "model": "gemini-helium-medium",
+                "effort": "medium"
             },
             "large": {
                 "runtime": "claude",

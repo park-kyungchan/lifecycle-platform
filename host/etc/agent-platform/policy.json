@@ -17,12 +17,10 @@
       "gemini-4-carbon-low",
       "gemini-4-carbon-medium",
       "gemini-4-carbon-high",
-      "sonnet",
       "opus",
       "haiku",
       "gpt-6.1-terra",
       "gpt-6-luna",
-      "claude-sonnet-5-5-low",
       "claude-opus-5-5-high"
     ],
     "never": [
@@ -60,14 +58,19 @@
     "claude/opus": [
       "/root/.claude"
     ],
-    "claude/sonnet": [
-      "/root/.claude"
-    ],
     "claude/reviewer": [
       "/root/.claude"
     ],
     "claude/haiku": [
       "/root/.claude"
+    ],
+    "agy/gemini-helium-low": [
+      "/root/.agy-accounts/a",
+      "/root/.agy-accounts/b"
+    ],
+    "agy/gemini-helium-medium": [
+      "/root/.agy-accounts/a",
+      "/root/.agy-accounts/b"
     ]
   },
   "repositories": {
@@ -335,8 +338,16 @@
     },
     "order": [
       [
-        "claude",
-        "sonnet"
+        "agy",
+        "gemini-helium-low"
+      ],
+      [
+        "agy",
+        "gemini-helium-medium"
+      ],
+      [
+        "agy",
+        "gemini-helium-high"
       ],
       [
         "claude",
@@ -353,8 +364,8 @@
       "default": {
         "small": {
           "implementer": [
-            "claude",
-            "sonnet"
+            "agy",
+            "gemini-helium-medium"
           ],
           "verifier": [
             "claude",
@@ -363,8 +374,8 @@
         },
         "large": {
           "implementer": [
-            "claude",
-            "sonnet"
+            "agy",
+            "gemini-helium-high"
           ],
           "verifier": [
             "claude",
@@ -375,8 +386,8 @@
       "schema": {
         "small": {
           "implementer": [
-            "claude",
-            "opus"
+            "agy",
+            "gemini-helium-high"
           ],
           "verifier": [
             "claude",
@@ -397,8 +408,8 @@
       "instructions": {
         "small": {
           "implementer": [
-            "claude",
-            "sonnet"
+            "agy",
+            "gemini-helium-medium"
           ],
           "verifier": [
             "claude",
@@ -407,8 +418,8 @@
         },
         "large": {
           "implementer": [
-            "claude",
-            "sonnet"
+            "agy",
+            "gemini-helium-high"
           ],
           "verifier": [
             "claude",
@@ -419,8 +430,8 @@
       "removal": {
         "small": {
           "implementer": [
-            "claude",
-            "sonnet"
+            "agy",
+            "gemini-helium-low"
           ],
           "verifier": [
             "claude",
@@ -429,8 +440,8 @@
         },
         "large": {
           "implementer": [
-            "claude",
-            "sonnet"
+            "agy",
+            "gemini-helium-medium"
           ],
           "verifier": [
             "claude",
@@ -441,8 +452,8 @@
       "config": {
         "small": {
           "implementer": [
-            "claude",
-            "sonnet"
+            "agy",
+            "gemini-helium-low"
           ],
           "verifier": [
             "claude",
@@ -451,8 +462,8 @@
         },
         "large": {
           "implementer": [
-            "claude",
-            "sonnet"
+            "agy",
+            "gemini-helium-medium"
           ],
           "verifier": [
             "claude",
@@ -463,8 +474,8 @@
       "import": {
         "small": {
           "implementer": [
-            "claude",
-            "sonnet"
+            "agy",
+            "gemini-helium-low"
           ],
           "verifier": [
             "claude",
@@ -473,8 +484,8 @@
         },
         "large": {
           "implementer": [
-            "claude",
-            "sonnet"
+            "agy",
+            "gemini-helium-medium"
           ],
           "verifier": [
             "claude",
@@ -485,8 +496,8 @@
       "typescript": {
         "small": {
           "implementer": [
-            "claude",
-            "sonnet"
+            "agy",
+            "gemini-helium-medium"
           ],
           "verifier": [
             "claude",
@@ -495,8 +506,8 @@
         },
         "large": {
           "implementer": [
-            "claude",
-            "sonnet"
+            "agy",
+            "gemini-helium-high"
           ],
           "verifier": [
             "claude",
@@ -507,8 +518,8 @@
       "script": {
         "small": {
           "implementer": [
-            "claude",
-            "sonnet"
+            "agy",
+            "gemini-helium-low"
           ],
           "verifier": [
             "claude",
@@ -517,8 +528,8 @@
         },
         "large": {
           "implementer": [
-            "claude",
-            "sonnet"
+            "agy",
+            "gemini-helium-medium"
           ],
           "verifier": [
             "claude",
@@ -529,8 +540,8 @@
       "python": {
         "small": {
           "implementer": [
-            "claude",
-            "sonnet"
+            "agy",
+            "gemini-helium-medium"
           ],
           "verifier": [
             "claude",
@@ -539,8 +550,8 @@
         },
         "large": {
           "implementer": [
-            "claude",
-            "sonnet"
+            "agy",
+            "gemini-helium-high"
           ],
           "verifier": [
             "claude",
@@ -556,15 +567,15 @@
     }
   },
   "writer": {
-    "runtime": "claude",
-    "model": "sonnet",
-    "effort": "high",
+    "runtime": "agy",
+    "model": "gemini-helium-medium",
+    "effort": "medium",
     "permission_mode": "bypassPermissions",
     "timeout_seconds": 2400,
     "small": {
-      "runtime": "claude",
-      "model": "sonnet",
-      "effort": "high"
+      "runtime": "agy",
+      "model": "gemini-helium-medium",
+      "effort": "medium"
     },
     "large": {
       "runtime": "claude",
@@ -586,13 +597,23 @@
           "runtime": "claude",
           "model": "opus",
           "effort": "high"
+        },
+        {
+          "runtime": "agy",
+          "model": "gemini-helium-high",
+          "effort": "high"
         }
       ],
       "medium": [
         {
-          "runtime": "claude",
-          "model": "sonnet",
-          "effort": "high"
+          "runtime": "agy",
+          "model": "gemini-helium-medium",
+          "effort": "medium"
+        },
+        {
+          "runtime": "agy",
+          "model": "gemini-helium-low",
+          "effort": "low"
         }
       ]
     }
@@ -633,8 +654,14 @@
   },
   "scheduling": {
     "lead_preference": [
-      ["claude", "opus"],
-      ["claude", "sonnet"]
+      [
+        "claude",
+        "opus"
+      ],
+      [
+        "agy",
+        "gemini-helium-high"
+      ]
     ]
   }
 }
