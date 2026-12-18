@@ -652,20 +652,71 @@ class LeadSuite(unittest.TestCase):
             self.assertEqual(cfg["maxOutputTokens"], 8192)
             self.assertEqual(cfg["thinkingConfig"], {"thinkingLevel": "low"})
             self.assertNotIn("thinkingBudget", cfg)
-        # Seed a complete cached baseline entry and confirm cache HIT avoids calling ap-batch-vertex.
+        # Fake ap-batch-vertex supports `submit` and `collect` (with thought parts stripped).
         fake_bv = w.t / "fake-bv"
         bv_log = w.t / "bv-called.log"
-        fake_bv.write_text("#!/usr/bin/env python3\nimport pathlib, sys\npathlib.Path(%r).write_text('called')\nprint('{\"job\":\"j1\"}')\n" % str(bv_log))
+        fake_bv.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, pathlib, sys\n"
+            "pathlib.Path(%r).open('a').write(' '.join(sys.argv[1:]) + '\\n')\n"
+            "if sys.argv[1] == 'submit':\n"
+            "    print(json.dumps({'job': 'projects/p/locations/global/batchPredictionJobs/j1'}))\n"
+            "elif sys.argv[1] == 'collect':\n"
+            "    out = sys.argv[sys.argv.index('--out') + 1]\n"
+            "    meta = json.loads((pathlib.Path(out).parent / 'META.json').read_text())\n"
+            "    lines = []\n"
+            "    for rk in meta['request_keys']:\n"
+            "        lines.append(json.dumps({\n"
+            "            'key': rk['key'],\n"
+            "            'response': {'candidates': [{\n"
+            "                'finishReason': 'STOP',\n"
+            "                'content': {'parts': [\n"
+            "                    {'text': 'INTERNAL THOUGHT', 'thought': True},\n"
+            "                    {'text': 'SET=X ID=' + rk['case'] + '\\nAnswer for ' + rk['case'] + '\\n'},\n"
+            "                ]},\n"
+            "            }]},\n"
+            "        }))\n"
+            "    pathlib.Path(out).write_text('\\n'.join(lines) + '\\n')\n"
+            "    print(json.dumps({'status': 'ok', 'out': out}))\n"
+            "else:\n"
+            "    sys.exit(2)\n" % str(bv_log)
+        )
         fake_bv.chmod(0o755)
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        meta = json.loads((out1 / "META.json").read_text())
-        cached_payload = {k: meta[k] for k in (
-            "content_sha256sums", "content_digest_source", "instructions",
-            "cases_sha256", "prompt_sha256", "scoring_sha256", "model",
-            "thinking_level", "cases", "cache_key",
-        )}
-        cached_payload["complete"] = True
-        (cache_dir / (res["cache_key"] + ".json")).write_text(json.dumps(cached_payload))
+        # 1. Submit job cleanly on cache miss.
+        sub_out = w.t / "bv_sub"
+        sub = subprocess.run([str(w.run_path), "--batch-vertex", "--cache-base",
+                              "--cases", str(w.cases), "--instructions", str(w.instr),
+                              "--cache-dir", str(cache_dir), "--ap-batch-vertex", str(fake_bv),
+                              "--out", str(sub_out)],
+                             stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        self.assertEqual(sub.returncode, 0, sub.stderr)
+        sres = json.loads(sub.stdout)
+        self.assertEqual((sres["cache"], sres["billed"], sres["cache_key"]), ("miss", True, res["cache_key"]))
+        self.assertTrue((sub_out / "batch_job.json").exists())
+        # Incomplete predictions must NOT write a complete cache entry.
+        bad_preds = w.t / "bad_preds.jsonl"
+        meta = json.loads((sub_out / "META.json").read_text())
+        bad_preds.write_text(json.dumps({"key": meta["request_keys"][0]["key"], "status": "INTERNAL_ERROR"}) + "\n")
+        col_bad = subprocess.run([str(w.run_path), "collect-batch", "--out", str(sub_out),
+                                  "--cache-dir", str(cache_dir), "--results", str(bad_preds)],
+                                 stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        self.assertEqual(col_bad.returncode, 1, col_bad.stderr)
+        self.assertIs(json.loads(col_bad.stdout)["cache_written"], False)
+        self.assertFalse((cache_dir / (res["cache_key"] + ".json")).exists())
+        # 2. Full collect-batch downloads predictions, strips thoughts, writes score-compatible files & caches baseline.
+        col = subprocess.run([str(w.run_path), "collect-batch", "--out", str(sub_out),
+                              "--cache-dir", str(cache_dir), "--ap-batch-vertex", str(fake_bv)],
+                             stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        self.assertEqual(col.returncode, 0, col.stderr)
+        cres = json.loads(col.stdout)
+        self.assertEqual((cres["status"], cres["cache_written"], cres["valid"]), ("ok", True, 2))
+        self.assertTrue((cache_dir / (res["cache_key"] + ".json")).exists())
+        c1_text = (sub_out / "c-one.1.md").read_text()
+        self.assertIn("Answer for c-one", c1_text)
+        self.assertNotIn("INTERNAL THOUGHT", c1_text)
+        self.assertEqual(json.loads((sub_out / "answers.json").read_text())["c-one"]["valid_try"], 1)
+        # 3. Subsequent --batch-vertex --cache-base hits cache, makes zero ap-batch-vertex calls, and materializes answers.
+        calls_before = bv_log.read_text().splitlines()
         out2 = w.t / "bv2"
         hit = subprocess.run([str(w.run_path), "--batch-vertex", "--cache-base",
                               "--cases", str(w.cases), "--instructions", str(w.instr),
@@ -674,10 +725,17 @@ class LeadSuite(unittest.TestCase):
                              stdin=subprocess.DEVNULL, capture_output=True, text=True)
         self.assertEqual(hit.returncode, 0, hit.stderr)
         hres = json.loads(hit.stdout)
-        self.assertEqual((hres["cache"], hres["billed"], hres["cache_key"]), ("hit", False, res["cache_key"]))
-        self.assertFalse(bv_log.exists())
-        self.assertTrue((out2 / "cache_hit.json").exists())
-        # Changing content/SHA256SUMS invalidates the cache key.
+        self.assertEqual((hres["cache"], hres["billed"], hres["materialized"], hres["cache_key"]),
+                         ("hit", False, True, res["cache_key"]))
+        self.assertEqual(bv_log.read_text().splitlines(), calls_before)
+        for name in ("cache_hit.json", "META.json", "answers.json", "c-one.1.md", "c-two.1.md"):
+            self.assertTrue((out2 / name).exists(), name)
+        # Materialized cache output is accepted directly by `evals/lead/run score`.
+        sc_plan = {"score": {"results": {"X:c-one": "caught", "X:c-two": "partly"}}}
+        sc_done = w.score(w.t / "bv_sc", out2, plan=sc_plan, model="sm")
+        self.assertEqual(sc_done.returncode, 0, sc_done.stderr)
+        self.assertTrue((w.t / "bv_sc" / "sheet.md").exists())
+        # 4. Changing content/SHA256SUMS invalidates the cache key.
         (w.instr / "AGENTS.md").write_text("agents v2\n")
         sums2 = ["%s  %s\n" % (hashlib.sha256((w.instr / rel).read_bytes()).hexdigest(), rel)
                  for rel in ("AGENTS.md", "skills/lead/SKILL.md")]
@@ -690,18 +748,32 @@ class LeadSuite(unittest.TestCase):
         mres = json.loads(miss.stdout)
         self.assertEqual((mres["cache"], mres["billed"]), ("miss", False))
         self.assertNotEqual(mres["cache_key"], res["cache_key"])
-        # Simple/standard routing supports --batch-model gemini-helium.
+        # 5. Simple/standard routing supports --batch-model gemini-helium.
         helium = subprocess.run([str(w.run_path), "--batch-vertex", "--batch-model", "gemini-helium", "--dry-run",
                                  "--cases", str(w.cases), "--instructions", str(w.instr)],
                                 stdin=subprocess.DEVNULL, capture_output=True, text=True)
         self.assertEqual(helium.returncode, 0, helium.stderr)
         self.assertEqual(json.loads(helium.stdout)["model"], "gemini-helium")
-        # Non-allowlisted models (non-Gemini or disallowed Vertex generative models) are refused cleanly.
+        # 6. Non-allowlisted models are refused cleanly.
         for bad_model in ("claude-opus-5-5", "gemini-3-flash-preview", "gemini-4-carbon"):
             bad = subprocess.run([str(w.run_path), "--batch-vertex", "--batch-model", bad_model, "--dry-run",
                                   "--cases", str(w.cases), "--instructions", str(w.instr)],
                                  stdin=subprocess.DEVNULL, capture_output=True, text=True)
             self.assertEqual((bad.returncode, err_code(bad)), (2, "usage"), bad_model)
+        # 7. Batch-only flags without --batch-vertex are refused (never fall through to `ap run`).
+        for extra in (["--dry-run"], ["--cache-base"], ["--batch-model", "gemini-4-neon"],
+                      ["--thinking-level", "low"], ["--cache-dir", str(cache_dir)],
+                      ["--ap-batch-vertex", str(fake_bv)]):
+            bad = w.answers(w.t / "refused_flag", *extra)
+            self.assertEqual((bad.returncode, err_code(bad)), (2, "usage"), extra)
+        self.assertEqual(w.rows("answer"), [])
+        # 8. Conflicting --model/--batch-model or --effort/--thinking-level are refused cleanly.
+        for extra in (["--model", "gemini-4-neon", "--batch-model", "gemini-helium"],
+                      ["--effort", "high", "--thinking-level", "low"]):
+            bad = subprocess.run([str(w.run_path), "--batch-vertex", "--dry-run",
+                                  "--cases", str(w.cases), "--instructions", str(w.instr), *extra],
+                                 stdin=subprocess.DEVNULL, capture_output=True, text=True)
+            self.assertEqual((bad.returncode, err_code(bad)), (2, "usage"), extra)
 
     def test_l1b_a_prefix_of_an_allowed_root_is_outside(self):
         w = World(("c-one",))

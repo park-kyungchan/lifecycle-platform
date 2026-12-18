@@ -266,6 +266,168 @@ def build_vertex_requests(cases_dir, instructions_dir, sel, model, thinking_leve
         rows.append((cid, req_key, canon_json({"key": req_key, "request": req_body})))
     return rows
 
+def write_batch_answer_files(out_dir, meta_out, sel, model, effort, answer_texts, states=None):
+    """Write score-compatible answer artifacts (`META.json`, per-case files, `answers.json`) into `out_dir`."""
+    os.makedirs(out_dir, exist_ok=True)
+    for cid in sel:
+        base = os.path.join(out_dir, "%s.1" % cid)
+        state = (states or {}).get(cid, "ok")
+        text = answer_texts.get(cid) or ""
+        write_atomic(base + ".prompt.md", "batch-vertex:%s\n" % cid)
+        write_atomic(base + ".md", text)
+        write_atomic(base + ".md.stream.jsonl", "")
+        rec = {
+            "state": state,
+            "mode": "batch_vertex",
+            "model": model,
+            "effort": effort,
+            "cwd": "/batch-vertex/task",
+            "turns": 1 if state == "ok" else 0,
+            "tokens": None,
+        }
+        write_atomic(base + ".md.run.json", json.dumps(rec, indent=1) + "\n")
+    done = summary(out_dir, sel)
+    write_atomic(os.path.join(out_dir, "answers.json"), json.dumps(done, indent=1) + "\n")
+    write_atomic(os.path.join(out_dir, "META.json"), json.dumps(meta_out, indent=1) + "\n")
+    return done
+
+def parse_vertex_prediction(raw_line):
+    """Parse one Vertex prediction JSONL line into `(key, how, text)` or `None` if unparseable."""
+    try:
+        v = json.loads(raw_line)
+    except ValueError:
+        return None
+    if not isinstance(v, dict):
+        return None
+    k = v.get("key")
+    if not isinstance(k, str):
+        return None
+    response = v.get("response")
+    if not isinstance(response, dict):
+        status = v.get("status")
+        return (k, "errored", None) if isinstance(status, str) and status else None
+    candidates = response.get("candidates")
+    first = candidates[0] if isinstance(candidates, list) and candidates and isinstance(candidates[0], dict) else None
+    if first is None:
+        blocked = isinstance(response.get("promptFeedback"), dict) and response["promptFeedback"].get("blockReason")
+        return k, ("refused" if blocked else "unreadable"), None
+    if first.get("finishReason") in ("SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "RECITATION"):
+        return k, "refused", None
+    content = first.get("content")
+    parts = content.get("parts") if isinstance(content, dict) else None
+    texts = [p["text"] for p in parts if isinstance(p, dict) and isinstance(p.get("text"), str)
+             and not p.get("thought")] if isinstance(parts, list) else []
+    joined = "".join(texts)
+    if first.get("finishReason") not in (None, "STOP") or not joined.strip():
+        return k, "unreadable", None
+    return k, "read", joined
+
+def extract_job_name(job_obj):
+    if isinstance(job_obj, str) and job_obj.strip():
+        return job_obj.strip()
+    if isinstance(job_obj, dict):
+        for field in ("job", "name", "resource"):
+            val = job_obj.get(field)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return None
+
+def cmd_collect_batch(a):
+    """Collect Vertex Batch predictions into score-compatible answer files and cache complete baselines."""
+    meta = load_json(os.path.join(a.out, "META.json"))
+    if not isinstance(meta, dict) or meta.get("mode") != "batch_vertex":
+        refuse("meta_missing", "META.json for a --batch-vertex run is absent or invalid")
+    req_keys = meta.get("request_keys")
+    cache_key = meta.get("cache_key")
+    if not isinstance(req_keys, list) or not req_keys or not isinstance(cache_key, str):
+        refuse("meta_invalid", "META.json lacks request_keys or cache_key")
+    key_to_case = {}
+    sel = []
+    for entry in req_keys:
+        if not isinstance(entry, dict) or not isinstance(entry.get("case"), str) or not isinstance(entry.get("key"), str):
+            refuse("meta_invalid", "malformed entry in request_keys")
+        key_to_case[entry["key"]] = entry["case"]
+        sel.append(entry["case"])
+    sel = sorted(set(sel))
+    results_path = a.results
+    if not results_path:
+        job_name = a.job
+        if not job_name:
+            job_rec = load_json(os.path.join(a.out, "batch_job.json"))
+            job_name = extract_job_name(job_rec.get("job")) if isinstance(job_rec, dict) else None
+        if not job_name:
+            refuse("usage", "--job or --results is required when batch_job.json lacks a job name")
+        if os.sep in a.ap_batch_vertex and not os.access(a.ap_batch_vertex, os.X_OK) \
+                or os.sep not in a.ap_batch_vertex and not shutil.which(a.ap_batch_vertex):
+            refuse("ap_batch_missing", "the program of --ap-batch-vertex is not executable")
+        results_path = os.path.join(a.out, "predictions.jsonl")
+        proc = subprocess.run([a.ap_batch_vertex, "collect", "--job", job_name, "--out", results_path, "--wait"],
+                              capture_output=True, text=True)
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+            refuse("batch_collect_failed", detail[-1][:300] if detail else "exit %d" % proc.returncode)
+    try:
+        raw_lines = read(results_path).decode("utf-8", "replace").splitlines()
+    except OSError:
+        refuse("results_unreadable", "cannot read predictions file")
+    by_case = {}
+    counts = {"read": 0, "errored": 0, "refused": 0, "unreadable": 0, "skipped": 0, "stale": 0}
+    for line in raw_lines:
+        if not line.strip():
+            continue
+        parsed = parse_vertex_prediction(line)
+        if parsed is None:
+            counts["skipped"] += 1
+            continue
+        k, how, text = parsed
+        cid = key_to_case.get(k)
+        if cid is None:
+            counts["stale"] += 1
+            continue
+        if cid not in by_case or (how == "read" and by_case[cid][0] != "read"):
+            by_case[cid] = (how, text)
+    answer_texts, states = {}, {}
+    for cid in sel:
+        how, text = by_case.get(cid, ("missing", None))
+        if how in counts:
+            counts[how] += 1
+        if how == "read" and text and text.strip():
+            answer_texts[cid] = text
+            states[cid] = "ok"
+        else:
+            answer_texts[cid] = ""
+            states[cid] = "failed"
+    model = str(meta.get("model") or DEFAULT_VERTEX_MODEL)
+    effort = str(meta.get("effort") or meta.get("thinking_level") or DEFAULT_THINKING_LEVEL)
+    meta_out = {**meta, "effort": effort}
+    done = write_batch_answer_files(a.out, meta_out, sel, model, effort, answer_texts, states=states)
+    all_valid = all(done.get(cid, {}).get("valid_try") for cid in sel)
+    cached_path = None
+    if all_valid:
+        os.makedirs(a.cache_dir, exist_ok=True)
+        cache_keys = (
+            "content_sha256sums", "content_digest_source", "instructions",
+            "cases_sha256", "prompt_sha256", "scoring_sha256",
+            "model", "thinking_level", "cases", "cache_key",
+        )
+        entry = {k: meta.get(k) for k in cache_keys}
+        entry["complete"] = True
+        entry["answers"] = done
+        entry["answer_texts"] = {cid: answer_texts[cid] for cid in sel}
+        cached_path = os.path.join(a.cache_dir, cache_key + ".json")
+        write_atomic(cached_path, json.dumps(entry, indent=1) + "\n")
+    print(json.dumps({
+        "status": "ok" if all_valid else "incomplete",
+        "mode": "collect_batch",
+        "cache_key": cache_key,
+        "cache_written": cached_path is not None,
+        "cache_path": cached_path,
+        "cases": sel,
+        "valid": sum(1 for cid in sel if done.get(cid, {}).get("valid_try")),
+        "counts": counts,
+    }))
+    return 0 if all_valid else 1
+
 def cmd_answers_batch_vertex(a):
     """Build or submit Vertex AI Batch Prediction requests (50% off) with SHA-keyed baseline caching."""
     if a.model not in ALLOWED_VERTEX_MODELS:
@@ -294,12 +456,19 @@ def cmd_answers_batch_vertex(a):
     cache_path = os.path.join(a.cache_dir, cache_key + ".json")
     if a.cache_base:
         cached = load_json(cache_path)
+        answer_texts = cached.get("answer_texts") if isinstance(cached, dict) else None
+        has_texts = isinstance(answer_texts, dict) and all(
+            isinstance(answer_texts.get(c), str) and answer_texts[c].strip() for c in sel
+        )
         if isinstance(cached, dict) and cached.get("complete") is True and cached.get("cache_key") == cache_key and all(
             cached.get(k) == v for k, v in cache_meta.items()
         ):
             if a.out:
                 os.makedirs(a.out, exist_ok=True)
                 write_atomic(os.path.join(a.out, "cache_hit.json"), json.dumps(cached, indent=1) + "\n")
+                if has_texts:
+                    meta_out = {**cache_meta, "effort": a.thinking_level, "cache_key": cache_key, "mode": "batch_vertex"}
+                    write_batch_answer_files(a.out, meta_out, sel, a.model, a.thinking_level, answer_texts)
             print(json.dumps({
                 "status": "ok",
                 "mode": "batch_vertex",
@@ -307,6 +476,7 @@ def cmd_answers_batch_vertex(a):
                 "cache": "hit",
                 "cache_key": cache_key,
                 "cache_path": cache_path,
+                "materialized": bool(a.out and has_texts),
                 "model": a.model,
                 "thinking_level": a.thinking_level,
                 "cases": sel,
@@ -323,8 +493,8 @@ def cmd_answers_batch_vertex(a):
     if a.out:
         os.makedirs(a.out, exist_ok=True)
         write_atomic(os.path.join(a.out, "requests.jsonl"), jsonl)
-        meta_out = {**cache_meta, "cache_key": cache_key, "mode": "batch_vertex", "requests": len(rows),
-                    "request_keys": [{"case": c, "key": k} for c, k, _ in rows]}
+        meta_out = {**cache_meta, "effort": a.thinking_level, "cache_key": cache_key, "mode": "batch_vertex",
+                    "requests": len(rows), "request_keys": [{"case": c, "key": k} for c, k, _ in rows]}
         write_atomic(os.path.join(a.out, "META.json"), json.dumps(meta_out, indent=1) + "\n")
     if a.dry_run:
         print(json.dumps({
@@ -525,7 +695,7 @@ def cmd_score(a):
 def main():
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     argv = sys.argv[1:]
-    if "--batch-vertex" in argv and (not argv or argv[0] not in ("answers", "score", "-h", "--help")):
+    if "--batch-vertex" in argv and (not argv or argv[0] not in ("answers", "score", "collect-batch", "-h", "--help")):
         argv = ["answers"] + argv
     p = Parser(prog="run", allow_abbrev=False)
     sub = p.add_subparsers(dest="verb", required=True, parser_class=Parser)
@@ -540,26 +710,55 @@ def main():
             s.add_argument("--batch-vertex", action="store_true")
             s.add_argument("--batch-model", default=None)
             s.add_argument("--cache-base", action="store_true")
-            s.add_argument("--cache-dir", default=default_cache_dir())
+            s.add_argument("--cache-dir", default=None)
             s.add_argument("--dry-run", action="store_true")
-            s.add_argument("--thinking-level", default=DEFAULT_THINKING_LEVEL)
-            s.add_argument("--ap-batch-vertex", default="ap-batch-vertex")
+            s.add_argument("--thinking-level", default=None)
+            s.add_argument("--ap-batch-vertex", default=None)
         if verb == "score":
             s.add_argument("--b")
             s.add_argument("--seed", type=int)
+    cb = sub.add_parser("collect-batch", allow_abbrev=False)
+    cb.add_argument("--out", required=True)
+    cb.add_argument("--cache-dir", default=None)
+    cb.add_argument("--ap-batch-vertex", default=None)
+    cb.add_argument("--job", default=None)
+    cb.add_argument("--results", default=None)
     try:
         a = p.parse_args(argv)
+        if a.verb == "collect-batch":
+            a.out = os.path.abspath(a.out)
+            a.cache_dir = os.path.abspath(a.cache_dir or default_cache_dir())
+            a.ap_batch_vertex = a.ap_batch_vertex or "ap-batch-vertex"
+            if a.results:
+                a.results = os.path.abspath(a.results)
+            return cmd_collect_batch(a)
+        if a.verb == "answers" and not a.batch_vertex:
+            batch_only = [
+                flag for flag, active in (
+                    ("--dry-run", a.dry_run),
+                    ("--cache-base", a.cache_base),
+                    ("--batch-model", a.batch_model is not None),
+                    ("--thinking-level", a.thinking_level is not None),
+                    ("--cache-dir", a.cache_dir is not None),
+                    ("--ap-batch-vertex", a.ap_batch_vertex is not None),
+                ) if active
+            ]
+            if batch_only:
+                refuse("usage", "options require --batch-vertex: " + ", ".join(batch_only))
         if a.verb == "answers" and a.batch_vertex:
+            if a.batch_model and a.model and a.batch_model != a.model:
+                refuse("usage", "--model and --batch-model conflict (%s vs %s)" % (a.model, a.batch_model))
+            if a.thinking_level and a.effort and a.thinking_level != a.effort:
+                refuse("usage", "--effort and --thinking-level conflict (%s vs %s)" % (a.effort, a.thinking_level))
             if not a.cases:
                 a.cases = DEFAULT_CASES
             if not a.instructions:
                 a.instructions = DEFAULT_INSTRUCTIONS
-            if a.batch_model:
-                a.model = a.batch_model
-            elif not a.model:
-                a.model = DEFAULT_VERTEX_MODEL
-            if not a.effort:
-                a.effort = a.thinking_level
+            a.model = a.batch_model or a.model or DEFAULT_VERTEX_MODEL
+            a.thinking_level = a.thinking_level or a.effort or DEFAULT_THINKING_LEVEL
+            a.effort = a.thinking_level
+            a.cache_dir = a.cache_dir or default_cache_dir()
+            a.ap_batch_vertex = a.ap_batch_vertex or "ap-batch-vertex"
         for name in ("cases", "out", "account", "instructions", "a", "b", "cache_dir"):
             if getattr(a, name, None):
                 setattr(a, name, os.path.abspath(getattr(a, name)))
