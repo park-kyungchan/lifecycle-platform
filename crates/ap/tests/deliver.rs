@@ -10758,7 +10758,11 @@ fn parse_one_pass_line(stderr: &str) -> Value {
         .lines()
         .filter(|l| l.starts_with("AP_PASS "))
         .collect();
-    assert_eq!(lines.len(), 1, "expected exactly 1 AP_PASS line in: {stderr}");
+    assert_eq!(
+        lines.len(),
+        1,
+        "expected exactly 1 AP_PASS line in: {stderr}"
+    );
     let line = lines[0];
     assert!(
         line.len() + 1 <= 32 * 1024,
@@ -10905,7 +10909,11 @@ fn r80_pass_line_twenty_long_checkouts_stay_bounded() {
         assert_eq!(v["checkouts"].as_array().unwrap().len(), 20);
         return;
     }
-    let err = run_pass_case("r80_pass_line_twenty_long_checkouts_stay_bounded", CASE, "1");
+    let err = run_pass_case(
+        "r80_pass_line_twenty_long_checkouts_stay_bounded",
+        CASE,
+        "1",
+    );
     let p = parse_one_pass_line(&err);
     assert_eq!(p["invocation"], "inv-20-checkouts", "{p}");
     let members = p["members"].as_array().unwrap();
@@ -10943,7 +10951,11 @@ fn r80_pass_line_invalid_input_emits_once() {
         let mut w = W::at_pin();
         w.invocation = Some("inv-invalid-789".into());
         let (v, exit) = w.run_with(&json!({"secret_key_name": 1}));
-        assert_eq!((exit, v["code"].as_str()), (2, Some("invalid_input")), "{v}");
+        assert_eq!(
+            (exit, v["code"].as_str()),
+            (2, Some("invalid_input")),
+            "{v}"
+        );
         return;
     }
     let err = run_pass_case("r80_pass_line_invalid_input_emits_once", CASE, "1");
@@ -10982,7 +10994,11 @@ fn r80_pass_line_records_installer_failure_when_end_installed() {
     let p = parse_one_pass_line(&err);
     assert_eq!(p["invocation"], "inv-inst-fail", "{p}");
     assert_eq!(pass_member(&p, "deliver")["member_result"], "ok", "{p}");
-    assert_eq!(pass_member(&p, "installer:ap")["member_result"], "ok", "{p}");
+    assert_eq!(
+        pass_member(&p, "installer:ap")["member_result"],
+        "ok",
+        "{p}"
+    );
     let content = pass_member(&p, "installer:content");
     assert_eq!(content["member_result"], "failed", "{p}");
     assert_eq!(content["reason_code"], "content_refused", "{p}");
@@ -11036,7 +11052,11 @@ fn r80_pass_line_redacts_unknown_installer_stderr_code() {
         ("lower", "installer_exit_2", "installer_exit_2"),
         ("upper", "etc_exit_2", "etc_exit_2"),
     ] {
-        let err = run_pass_case("r80_pass_line_redacts_unknown_installer_stderr_code", CASE, case);
+        let err = run_pass_case(
+            "r80_pass_line_redacts_unknown_installer_stderr_code",
+            CASE,
+            case,
+        );
         let p = parse_one_pass_line(&err);
         assert_eq!(p["invocation"], "inv-secret-code", "{p}");
         assert!(!err.contains("secretword"), "lowercase word leaked: {err}");
