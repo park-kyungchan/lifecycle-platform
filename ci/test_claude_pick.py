@@ -75,6 +75,16 @@ class ClaudePickTest(unittest.TestCase):
         self.assertEqual(self.run_pick(self.quota(20.0))[1]["code"], "usage")
         self.assertEqual(self.run_pick(self.quota(20.0), "design", "--model", "sonnet")[1]["code"], "usage")
         self.assertEqual(self.run_pick(self.quota(20.0), "design", "--account", ".claude-missing")[1]["code"], "account_unknown")
+        code, out = self.run_pick(self.quota(20.0), "design", "--account", ".claude-api")
+        self.assertEqual((code, out["code"]), (2, "api_key_account_excluded"))
+        code, out = self.run_pick(self.quota(2.0), "design", "--account", ".claude")
+        self.assertEqual((code, out["status"]), (3, "exhausted"))
+        for bad in ("abc", "-0.1", "nan", "inf", "1.0"):
+            code, out = self.run_pick(self.quota(20.0), "design", min_weekly=bad)
+            self.assertEqual((code, out["code"]), (2, "invalid_min_weekly"), bad)
+        for bad_quota in ([], {"accounts": "oops"}, {"accounts": [1]}, {"accounts": [{"runtime": "claude", "account": "/root/.claude", "windows": "bad"}]}):
+            code, out = self.run_pick(bad_quota, "design")
+            self.assertEqual((code, out["code"]), (2, "quota_unreadable"), bad_quota)
 
 
 if __name__ == "__main__":
