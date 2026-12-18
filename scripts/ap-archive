@@ -42,9 +42,14 @@ import threading
 DEFAULT_CONFIG = "/etc/agent-platform/backup.json"
 DEFAULT_STATE = "/var/lib/agent-platform/archive"
 DEFAULT_HOME = "/root/.claude"
+DEFAULT_WORK = "/root/workspace/work"
 SHM = "/dev/shm"
-# The class table (R5): one row until R40 is built.
-CLASSES = {"session-records": {"days": 14, "dir": "vps-session-records-enc"}}
+# The class table (R5, R40).
+CLASSES = {
+    "session-records": {"days": 14, "dir": "vps-session-records-enc"},
+    "task-dirs": {"days": 7, "dir": "vps-task-dirs-enc"},
+}
+PROTECTED_TASK_DIRS = frozenset({"edu-lessons"})
 MANIFEST_MEMBER = "manifest.jsonl"
 CHUNK = 1 << 20
 REMOTE_NAME_RE = re.compile(r"^[A-Za-z0-9_.+@][A-Za-z0-9_.+@ -]*$")
@@ -580,21 +585,25 @@ def do_upload(cls, now):
     cutoff_ns = int(cutoff.timestamp()) * 10**9
 
     # R11: the listing, then the abandonment of each record an earlier run left `uploading`.
+    if cls == "task-dirs":
+        selected, _ = select_task_dirs(cutoff_ns, fail_on_unresolved=True)
     listing = list_remote(remote, row["dir"])
     if listing is None:
         raise fail("remote_failed")
     names = {o.get("Name") for o in listing}
     records = state.records()
     for rec in records.values():
-        if rec.get("state") == "uploading":
+        if rec.get("state") == "uploading" and rec.get("class") == cls:
             new = dict(rec, state="abandoned")
             if object_name(rec["id"]) in names:
                 new["remote_object"] = object_name(rec["id"])
             state.append(new)
 
     # R12, R13: the selection, and the manifest by one read of every selected file.
+    if cls != "task-dirs":
+        selected = select(cutoff_ns)
     rows, sessions, links = [], 0, 0
-    for files, nlinks in select(cutoff_ns):
+    for files, nlinks in selected:
         got = read_session(files, cutoff_ns)
         if got is None:
             continue  # selected whole or not at all
@@ -616,6 +625,8 @@ def do_upload(cls, now):
         "remote": f"{remote}:{row['dir']}/{object_name(rid)}", "remote_id": "", "md5": "", "remote_bytes": None,
         "sha256": sha, "recipient_sha256": rsha, "state": "uploading",
     }
+    if cls == "task-dirs":
+        rec["work_root"] = work_root()
     # R33, R14: the manifest file, then the line `uploading`, then the stream.
     state.write_manifest(rid, manifest)
     state.append(rec)
@@ -1078,7 +1089,8 @@ def sessions_of(rows):
 
 def remove_dirs(key, rows):
     """After every file of a session was deleted: its emptied directories below and with `P/`, deepest first; a
-    directory that is not empty, or no longer a directory, is left."""
+    directory that is not empty, or no longer a directory, is left. Returns the number of directories removed."""
+    removed = 0
     dirs = set()
     for r in rows:
         parts = r["path"].split("/")
@@ -1094,22 +1106,25 @@ def remove_dirs(key, rows):
         fd, name = got
         try:
             os.rmdir(name, dir_fd=fd)
+            removed += 1
         except OSError:
             pass
         finally:
             os.close(fd)
+    return removed
 
 
 def prune_session(key, rows, counts):
     """R26: a session pruned whole or not at all. Read whole first; when any file differs or is held open, none is
-    deleted. Then each file is tested again directly before its delete; a failed test stops the session."""
+    deleted. Then each file is tested again directly before its delete; a failed test stops the session.
+    Returns the number of emptied directories removed."""
     held = open_inodes()
     seen = [(r, probe(r, held)) for r in rows]
     if any(s in ("changed", "open") for _, s in seen):
         for _, s in seen:
             counts[{"absent": "already_absent", "changed": "kept_changed", "open": "kept_open",
                     "same": "kept_with_session"}[s]] += 1
-        return
+        return 0
     todo = []
     for r, s in seen:
         if s == "absent":
@@ -1126,8 +1141,45 @@ def prune_session(key, rows, counts):
         else:
             counts["kept_changed" if s == "changed" else "kept_open"] += 1
             counts["kept_with_session"] += len(todo) - n - 1
-            return
-    remove_dirs(key, rows)
+            return 0
+    return remove_dirs(key, rows)
+
+
+def file_absent(row):
+    """True when `row`'s path does not exist on disk, walked from / without following symlinks."""
+    got = walk_parent(row["path"])
+    if got == "absent":
+        return True
+    if isinstance(got, str):
+        return False
+    fd, name = got
+    try:
+        try:
+            os.stat(name, dir_fd=fd, follow_symlinks=False)
+            return False
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+    finally:
+        os.close(fd)
+
+
+def check_task_dir_guards(rec, effect_occurred):
+    """Re-read store intents/holds and /proc cwds before processing a task-dir group (R40).
+    Refuses (exit 2) before any effect; fails (exit 3, leaving `rec` restorable) after deletions or rmdirs began."""
+    try:
+        exclusions = task_dir_exclusions()
+        if exclusions["unresolved_holds"]:
+            raise refuse("holds_unresolved")
+        cwds = proc_cwds()
+        if cwds is None:
+            raise refuse("proc_unreadable")
+        return exclusions, cwds
+    except Stop as s:
+        if effect_occurred:
+            raise fail(s.code, rec)
+        raise
 
 
 def do_prune(rid, opts):
@@ -1141,6 +1193,10 @@ def do_prune(rid, opts):
     rows = manifest_rows(state, rec)
     if rows is None:
         raise refuse("record_not_restorable")
+    if rec["class"] == "task-dirs":
+        rec_work = rec.get("work_root")
+        if not isinstance(rec_work, str) or not rec_work or os.path.abspath(rec_work) != work_root():
+            raise refuse("work_root_differs")
     word_id, fields = find_word(opts["--owner-word"])
     if fields.get("status") != "granted":
         raise refuse("word_not_granted")
@@ -1154,8 +1210,23 @@ def do_prune(rid, opts):
         raise refuse(first_failed(result))
     counts = {"deleted": 0, "kept_changed": 0, "kept_open": 0, "kept_with_session": 0, "already_absent": 0,
               "bytes_freed": 0}
-    for key, rs in sessions_of(rows):
-        prune_session(key, rs, counts)
+    if rec["class"] == "task-dirs":
+        effect_occurred = False
+        for key, rs in task_dirs_of(rows, rel(os.path.abspath(rec["work_root"]))):
+            exclusions, cwds = check_task_dir_guards(rec, effect_occurred)
+            abs_dir = "/" + key
+            if os.path.lexists(abs_dir) and task_dir_protected_now(abs_dir, exclusions, cwds):
+                for r in rs:
+                    if file_absent(r):
+                        counts["already_absent"] += 1
+                    else:
+                        counts["kept_with_session"] += 1
+                continue
+            dirs_removed = prune_session(key, rs, counts)
+            effect_occurred = effect_occurred or counts["deleted"] > 0 or dirs_removed > 0
+    else:
+        for key, rs in sessions_of(rows):
+            prune_session(key, rs, counts)
     new = dict(rec, state="pruned", **counts, client=opts["--client"], agent=opts["--agent"], owner_word=word_id)
     state.append(new)
     return use_word(state, new, opts["--session"])
@@ -1176,13 +1247,299 @@ def do_close(rid, opts):
     return use_word(state, rec, opts["--session"])
 
 
+# ---- task-dirs (R40) ----
+
+def work_root():
+    raw = os.environ.get("AP_ARCHIVE_WORK", "")
+    return os.path.abspath(raw) if raw else DEFAULT_WORK
+
+
+def head_field(obj, name):
+    head = obj.get("head")
+    if isinstance(head, dict):
+        fields = head.get("fields")
+    else:
+        obs = [ob for ob in obj.get("observations") or [] if isinstance(ob, dict) and ob.get("revision") == head]
+        fields = obs[0].get("fields") if obs else None
+    if not isinstance(fields, dict):
+        return None
+    v = fields.get(name)
+    return v.get("value") if isinstance(v, dict) and v.get("kind") == "value" else None
+
+
+def ont_search_all(object_type):
+    """Every page of `ont search` of `object_type` (limit 1000); refuses `store_unqualified` when not qualified."""
+    q, out = {"object_type": object_type, "limit": 1000}, []
+    while True:
+        r = ont_read(["search"], q)
+        basis = r.get("basis")
+        if not isinstance(basis, dict) or basis.get("qualified") is not True:
+            raise refuse("store_unqualified")
+        objs = r.get("objects")
+        if not isinstance(objs, list):
+            raise refuse("store_unreadable")
+        out.extend(o for o in objs if isinstance(o, dict))
+        c = r.get("continuation")
+        if c is None:
+            break
+        if not isinstance(c, str) or c == q.get("continuation"):
+            raise refuse("store_unreadable")
+        q = dict(q, continuation=c)
+    return out
+
+
+def unit_intent_dir(unit_id, intent_dirs):
+    """The directory of the intent of `unit_id`, or None when it cannot be resolved."""
+    kind, got = ont(["get"], {"id": unit_id})
+    if kind != "ok":
+        return None
+    objs = got.get("objects")
+    if not isinstance(objs, list) or len(objs) != 1 or not isinstance(objs[0], dict):
+        return None
+    iref = head_field(objs[0], "intent")
+    if isinstance(iref, dict) and isinstance(iref.get("native_key"), str):
+        return intent_dirs.get(iref["native_key"])
+    return None
+
+
+def task_dir_exclusions():
+    """Excluded directories, active-hold effect texts and unresolved active-hold keys from the store (R40)."""
+    excluded_dirs, intent_dirs, effects, unresolved = set(), {}, [], []
+    for o in ont_search_all("intent"):
+        oid = o.get("id")
+        key = oid.get("native_key") if isinstance(oid, dict) else None
+        status = head_field(o, "status")
+        d = head_field(o, "directory")
+        norm = os.path.normpath(d) if isinstance(d, str) and d.strip() else None
+        if isinstance(key, str) and norm:
+            intent_dirs[key] = norm
+        if status not in ("met", "retired") and norm:
+            excluded_dirs.add(norm)
+    for o in ont_search_all("hold"):
+        if head_field(o, "status") != "active":
+            continue
+        oid = o.get("id")
+        hkey = oid.get("native_key") if isinstance(oid, dict) and isinstance(oid.get("native_key"), str) else "unknown"
+        eff = head_field(o, "effect")
+        if isinstance(eff, str) and eff.strip():
+            effects.append(eff)
+        subj = head_field(o, "subject")
+        if isinstance(subj, dict) and subj.get("object_type") == "intent":
+            d = intent_dirs.get(subj.get("native_key"))
+            if d:
+                excluded_dirs.add(d)
+            else:
+                unresolved.append(hkey)
+        elif isinstance(subj, dict) and subj.get("object_type") == "unit":
+            d = unit_intent_dir(subj, intent_dirs)
+            if d:
+                excluded_dirs.add(d)
+            else:
+                unresolved.append(hkey)
+        else:
+            unresolved.append(hkey)
+    return {"excluded_dirs": excluded_dirs, "effects": effects, "unresolved_holds": sorted(unresolved)}
+
+
+def dir_conflicts(path, excluded_dirs):
+    """True when `path` equals, is above, or is below any directory in `excluded_dirs`."""
+    p = os.path.normpath(path)
+    for e in excluded_dirs:
+        if p == e or p.startswith(e + "/") or e.startswith(p + "/"):
+            return True
+    return False
+
+
+def effect_matches(name, path, effects):
+    """True when an active hold's effect text names this task directory."""
+    pat = re.compile(r"(?<![A-Za-z0-9_.-])" + re.escape(name) + r"(?![A-Za-z0-9_.-])")
+    norm = os.path.normpath(path)
+    return any(norm in eff or pat.search(eff) for eff in effects)
+
+
+def proc_cwds():
+    """The working directories of running processes from /proc (AP_ARCHIVE_PROC in tests); None when unreadable."""
+    base = os.environ.get("AP_ARCHIVE_PROC") or "/proc"
+    try:
+        pids = [n for n in os.listdir(base) if n.isdigit()]
+    except OSError:
+        return None
+    cwds = set()
+    for pid in pids:
+        try:
+            target = os.readlink(os.path.join(base, pid, "cwd"))
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return None
+        cwds.add(os.path.normpath(target))
+    return cwds
+
+
+def git_worktree_safe(task_dir):
+    """True when no git worktree inside `task_dir` is dirty, has untracked non-ignored files, is detached, or has
+    unpushed commits (not reachable from any remote ref). Fails closed (False) on any git error."""
+    stack, worktrees = [task_dir], []
+    while stack:
+        cur = stack.pop()
+        entries = lsdir(cur)
+        if entries is None:
+            return False
+        for e in entries:
+            if e.name == ".git":
+                worktrees.append(cur)
+                continue
+            try:
+                est = e.stat(follow_symlinks=False)
+            except OSError:
+                return False
+            if stat.S_ISDIR(est.st_mode):
+                stack.append(e.path)
+    git_env = dict(os.environ, GIT_OPTIONAL_LOCKS="0")
+    for wt in worktrees:
+        try:
+            st = subprocess.run(["git", "-C", wt, "-c", "core.fsmonitor=false", "status", "--porcelain", "--untracked-files=normal"],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                env=git_env, timeout=30)
+            if st.returncode != 0 or st.stdout.strip():
+                return False
+            br = subprocess.run(["git", "-C", wt, "symbolic-ref", "-q", "HEAD"],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                env=git_env, timeout=30)
+            if br.returncode != 0 or not br.stdout.strip():
+                return False
+            un = subprocess.run(["git", "-C", wt, "rev-list", "--count", "HEAD", "--not", "--remotes"],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                env=git_env, timeout=30)
+            if un.returncode != 0 or un.stdout.strip() != b"0":
+                return False
+        except (OSError, subprocess.SubprocessError):
+            return False
+    return True
+
+
+def task_dir_files(dir_path, root_real, cutoff_ns):
+    """The regular files (path, size) and skipped symlink count of one task dir, or None when not selected whole."""
+    try:
+        dst = os.lstat(dir_path)
+    except OSError:
+        return None
+    if not stat.S_ISDIR(dst.st_mode):
+        return None
+    real = os.path.realpath(dir_path)
+    if os.path.dirname(real) != root_real:
+        return None
+    files, links, stack = [], 0, [dir_path]
+    while stack:
+        entries = lsdir(stack.pop())
+        if entries is None:
+            return None
+        for e in entries:
+            try:
+                est = e.stat(follow_symlinks=False)
+            except OSError:
+                return None
+            if stat.S_ISLNK(est.st_mode):
+                links += 1
+            elif stat.S_ISDIR(est.st_mode):
+                stack.append(e.path)
+            elif stat.S_ISREG(est.st_mode):
+                if est.st_mtime_ns >= cutoff_ns:
+                    return None
+                files.append((e.path, est.st_size))
+    return (files, links) if files else None
+
+
+def select_task_dirs(cutoff_ns, fail_on_unresolved=False):
+    """The selected whole task dirs under `work_root()` and any unresolved active holds (R40)."""
+    exclusions = task_dir_exclusions()
+    if fail_on_unresolved and exclusions["unresolved_holds"]:
+        raise refuse("holds_unresolved")
+    cwds = proc_cwds()
+    if cwds is None:
+        raise refuse("proc_unreadable")
+    root = work_root()
+    entries = lsdir(root)
+    if entries is None:
+        return [], exclusions["unresolved_holds"]
+    root_real = os.path.realpath(root)
+    selected = []
+    for e in entries:
+        if not e.is_dir(follow_symlinks=False):
+            continue
+        if e.name in PROTECTED_TASK_DIRS:
+            continue
+        norm = os.path.normpath(e.path)
+        if dir_conflicts(norm, exclusions["excluded_dirs"]):
+            continue
+        if effect_matches(e.name, norm, exclusions["effects"]):
+            continue
+        if any(c == norm or c.startswith(norm + "/") for c in cwds):
+            continue
+        got = task_dir_files(e.path, root_real, cutoff_ns)
+        if got is None:
+            continue
+        if not git_worktree_safe(e.path):
+            continue
+        selected.append(got)
+    return selected, exclusions["unresolved_holds"]
+
+
+def task_dir_protected_now(abs_dir, exclusions, cwds):
+    """True when `abs_dir` must not be pruned right now under R40 protections."""
+    norm = os.path.normpath(abs_dir)
+    name = os.path.basename(norm)
+    if name in PROTECTED_TASK_DIRS:
+        return True
+    try:
+        st = os.lstat(norm)
+    except OSError:
+        return True
+    if not stat.S_ISDIR(st.st_mode):
+        return True
+    if dir_conflicts(norm, exclusions["excluded_dirs"]):
+        return True
+    if effect_matches(name, norm, exclusions["effects"]):
+        return True
+    if any(c == norm or c.startswith(norm + "/") for c in cwds):
+        return True
+    if not git_worktree_safe(norm):
+        return True
+    return False
+
+
+def task_dirs_of(rows, root_rel):
+    """Group manifest rows by their top-level task directory below `root_rel`; refuses `work_root_differs` if any row
+    does not lie inside `root_rel`."""
+    rparts = [p for p in root_rel.split("/") if p]
+    groups, order = {}, []
+    for r in rows:
+        parts = r["path"].split("/")
+        if parts[: len(rparts)] != rparts or len(parts) <= len(rparts) + 1:
+            raise refuse("work_root_differs")
+        key = "/".join(parts[: len(rparts) + 1])
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append(r)
+    return [(k, sorted(groups[k], key=lambda r: r["path"])) for k in order]
+
+
 # ---- plan (R10) ----
 
 def do_plan(cls, now):
     if cls not in CLASSES:
         raise refuse("unknown_class")
     cutoff = now - datetime.timedelta(days=CLASSES[cls]["days"])
-    sessions = select(int(cutoff.timestamp()) * 10**9)
+    cutoff_ns = int(cutoff.timestamp()) * 10**9
+    if cls == "task-dirs":
+        selected, unresolved = select_task_dirs(cutoff_ns, fail_on_unresolved=False)
+        return {
+            "class": cls, "cutoff": cutoff.strftime("%Y-%m-%dT%H:%M:%SZ"), "sessions": len(selected),
+            "files": sum(len(f) for f, _ in selected), "bytes": sum(s for f, _ in selected for _, s in f),
+            "links_skipped": sum(n for _, n in selected), "unresolved_holds": unresolved,
+        }
+    sessions = select(cutoff_ns)
     return {
         "class": cls, "cutoff": cutoff.strftime("%Y-%m-%dT%H:%M:%SZ"), "sessions": len(sessions),
         "files": sum(len(f) for f, _ in sessions), "bytes": sum(s for f, _ in sessions for _, s in f),
