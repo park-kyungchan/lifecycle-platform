@@ -221,8 +221,11 @@ if [ "$mode" = all ] || [ "$mode" = content ]; then
   python_steps
   shell_steps
 elif [ "$mode" = lint ]; then
-  # Fast-fail on formatting before running ~90s of shell tests (skip on flock re-exec).
-  [ -n "${CHECK_LOCKED:-}" ] || cargo fmt --all -- --check
+  # Fast-fail on formatting before running ~90s of shell tests (skip only on own flock re-exec).
+  if [ -z "${AP_CHECK_FMT_DONE:-}" ]; then
+    cargo fmt --all -- --check
+    export AP_CHECK_FMT_DONE=1
+  fi
   shell_steps
 fi
 if [ "$mode" = content ]; then say_skips; echo "check: ok (content)"; exit 0; fi
