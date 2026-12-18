@@ -221,6 +221,8 @@ if [ "$mode" = all ] || [ "$mode" = content ]; then
   python_steps
   shell_steps
 elif [ "$mode" = lint ]; then
+  # Fast-fail on formatting before running ~90s of shell tests.
+  cargo fmt --all -- --check
   shell_steps
 fi
 if [ "$mode" = content ]; then say_skips; echo "check: ok (content)"; exit 0; fi
@@ -342,7 +344,7 @@ quarantine_finish() {
   if [ "$quarantine_not_found" -ne 0 ]; then exit 1; fi
 }
 if [ "$mode" != test ]; then
-  cargo fmt --all -- --check
+  [ "$mode" = lint ] || cargo fmt --all -- --check
   CARGO_BUILD_WARNINGS=deny cargo clippy --workspace --all-targets --locked
 fi
 if [ "$mode" = lint ]; then say_skips; echo "check: ok (lint)"; exit 0; fi
