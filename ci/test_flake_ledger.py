@@ -68,6 +68,9 @@ class Ledger(unittest.TestCase):
         self.log.write_text(text, encoding="utf-8")
 
     def set_runs(self, failed, success):
+        # A successful run's newest attempt ends when it was last updated; a fixture without updatedAt ended when created.
+        success = [{**r, "updatedAt": r["createdAt"]} if isinstance(r, dict) and "createdAt" in r and "updatedAt" not in r
+                   else r for r in success]
         (self.gh / "list-failure.json").write_text(json.dumps(failed), encoding="utf-8")
         (self.gh / "list-success.json").write_text(json.dumps(success), encoding="utf-8")
 
@@ -298,6 +301,43 @@ class Ledger(unittest.TestCase):
         self.assertEqual({k[0]: v["chance_failures"] for k, v in later.items()}, {"t_host": 1, "t_ci": 1})
 
     # spec: specs/ap/ci.md#R12
+    def test_a_rerun_that_ended_after_the_window_is_no_pass(self):
+        self.write_log([])
+        self.set_runs([{"databaseId": 11, "headSha": "c1", "createdAt": "2026-12-15T10:00:00Z", "event": "push"}],
+                      [{"databaseId": 21, "headSha": "c2", "createdAt": "2026-12-17T11:00:00Z", "updatedAt": "2026-12-17T13:00:00Z",
+                        "event": "push", "attempt": 2},
+                       {"databaseId": 22, "headSha": "c1", "createdAt": "2026-12-17T11:00:00Z", "updatedAt": "2026-12-17T13:00:00Z",
+                        "event": "push", "attempt": 1},
+                       {"databaseId": 23, "headSha": "c3", "createdAt": "2026-12-16T11:00:00Z", "event": "push", "attempt": 2,
+                        "updatedAt": None}])
+        (self.gh / "log-11.txt").write_text("test t_a ... FAILED\n", encoding="utf-8")
+        (self.gh / "log-21-1.txt").write_text("test t_b ... FAILED\n", encoding="utf-8")
+        out = self.run_ledger(str(self.log), "--ci", "--now", NOW)
+        by = self.rows_of(out)
+        self.assertEqual({k[0]: (v["ci_failures"], v["chance_failures"]) for k, v in by.items()}, {"t_a": (1, 0)})
+        self.assertEqual((out["window"]["ci"]["runs_retried"], out["window"]["ci"]["unreadable"]), (1, 1))
+        later = self.rows_of(self.run_ledger(str(self.log), "--ci", "--now", "2026-12-17T14:00:00Z"))
+        self.assertEqual({k[0]: v["chance_failures"] for k, v in later.items()}, {"t_a": 1, "t_b": 1})
+
+    # spec: specs/ap/ci.md#R12
+    def test_a_pass_in_the_same_second_further_down_counts_and_names_count_once_a_line(self):
+        self.write_log([
+            line("h1", 1, "2026-12-15T10:00:00Z", ["t_a", "t_a", "t_b"]),
+            line("h1", 0, "2026-12-15T10:00:00Z"),
+            line("h2", 0, "2026-12-15T10:00:00Z"),
+            line("h2", 1, "2026-12-15T10:00:00Z", ["t_c"]),
+        ])
+        by = self.rows_of(self.run_ledger(str(self.log), "--now", NOW))
+        self.assertEqual({k[0]: (v["host_failures"], v["chance_failures"], v["quarantine_candidate"]) for k, v in by.items()},
+                         {"t_a": (1, 1, False), "t_b": (1, 1, False), "t_c": (1, 0, False)})
+
+    # spec: specs/ap/ci.md#R12
+    def test_a_blank_line_is_counted_unreadable(self):
+        self.write_log([line("h1", 1, "2026-12-15T10:00:00Z", ["t_a"])], raw=["", "   ", "\t"])
+        out = self.run_ledger(str(self.log), "--now", NOW)
+        self.assertEqual((out["window"]["host_lines"], out["window"]["host_unreadable"]), (1, 3))
+
+    # spec: specs/ap/ci.md#R12
     def test_a_host_line_without_a_command_list_is_counted_unreadable(self):
         no_command = line("h1", 1, "2026-12-15T10:00:00Z", ["t_a"])
         del no_command["command"]
@@ -337,7 +377,9 @@ class Ledger(unittest.TestCase):
                ["--days", "\u0663"], ["--days", "0007"], ["--days"], ["--now", "soon"], ["--now", "0001-01-01T00:00:00+05:00"],
                ["--now", "0001-01-02T00:00:00Z"], ["--now", "2026-12-17"], ["--now", "2026-12-17T12:00:00"],
                ["--now", "2026-12-17 12:00:00Z"], ["--now", "20261217T120000Z"], ["--now", "2026-12-17T12:00Z"],
-               ["--now", "2026-12-17T12:00:00+0900"], ["--repo", "no-slash"], ["--repo", "a b/c"], ["--repo", "a/b\nc"],
+               ["--now", "2026-12-17T12:00:00+0900"], ["--now", "2026-12-17T12:00:00+00:60"],
+               ["--now", "2026-12-17T12:00:00+24:00"], ["--now", "2026-12-17T12:00:00-99:00"], ["-x"], ["-"],
+               ["second.jsonl"], ["--repo", "no-slash"], ["--repo", "a b/c"], ["--repo", "a/b\nc"],
                ["--repo"], ["--nope"], ["--"], [""]]
         for words in bad:
             with self.subTest(words=words):

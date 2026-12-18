@@ -33,12 +33,13 @@ MAX_DAYS = 365
 USAGE = "usage@flake-ledger: flake-ledger.py [<checks log>] [--days 1..365] [--ci] [--repo <owner>/<name>] [--now <RFC 3339 time>]"
 REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 DAYS_RE = re.compile(r"[0-9]{1,3}")
-RFC3339_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:[Zz]|[+-][0-9]{2}:[0-9]{2})")
+RFC3339_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:[Zz]|[+-]([0-9]{2}):([0-9]{2}))")
 
 
 def parse_rfc3339(value):
-    """An RFC 3339 date-time with a time zone (the form of --now), or None."""
-    if not isinstance(value, str) or not RFC3339_RE.fullmatch(value):
+    """An RFC 3339 date-time with a time zone (the form of --now; an offset's hour 00-23, minute 00-59), or None."""
+    match = RFC3339_RE.fullmatch(value) if isinstance(value, str) else None
+    if match is None or (match.group(1) is not None and (int(match.group(1)) > 23 or int(match.group(2)) > 59)):
         return None
     return parse_time(value.replace("z", "Z").replace("t", "T"))
 
@@ -102,8 +103,6 @@ def read_host(path, start, end, ledger):
     lines, unread = [], 0
     with open(path, "rb") as handle:
         for raw in handle:
-            if not raw.strip():
-                continue
             try:
                 obj = json.loads(raw.decode("utf-8"))
             except (ValueError, RecursionError):
@@ -125,15 +124,16 @@ def read_host(path, start, end, ledger):
             elif not isinstance(tests, list) or not all(isinstance(t, str) and t for t in tests):
                 unread += 1
                 continue
-            lines.append((when, obj["repository"], obj["head"], key, obj["exit"], tests))
+            lines.append((when, obj["repository"], obj["head"], key, obj["exit"], list(dict.fromkeys(tests))))
+    # The log is appended to in order: a later line is one further down the file (two lines can share a second).
     passes = {}
-    for when, repository, head, key, code, _ in lines:
+    for index, (when, repository, head, key, code, _) in enumerate(lines):
         if code == 0 and start <= when <= end:
-            passes.setdefault((repository, head, key), []).append(when)
-    for when, repository, head, key, code, tests in lines:
+            passes.setdefault((repository, head, key), []).append(index)
+    for index, (when, repository, head, key, code, tests) in enumerate(lines):
         if code == 0 or not tests or not (start <= when <= end):
             continue
-        later = any(p > when for p in passes.get((repository, head, key), ()))
+        later = any(p > index for p in passes.get((repository, head, key), ()))
         for test in tests:
             ledger.add(test, repository, "host", head, later)
     return len(lines), unread
@@ -175,13 +175,20 @@ def log_names(repo, run_id, attempt=None):
         return None
 
 
-def classify(run, start, end):
-    """'out' for a run outside the window, 'bad' for one that cannot be read (no time, head or integer id), else 'ok'."""
+def classify(run, start, end, passed=False):
+    """'out' for a run outside the window, 'bad' for one that cannot be read (no time, head or integer id), else 'ok'.
+    A successful run (passed) lies in the window only when it was created and last updated (its newest attempt ended) in it."""
     when = parse_time(run.get("createdAt")) if isinstance(run, dict) else None
     if when is None:
         return "bad"
     if not start <= when <= end:
         return "out"
+    if passed:
+        done = parse_time(run.get("updatedAt"))
+        if done is None:
+            return "bad"
+        if done > end:
+            return "out"
     rid = run.get("databaseId")
     if not isinstance(run.get("headSha"), str) or type(rid) is not int:
         return "bad"
@@ -194,8 +201,8 @@ def read_ci(repo, start, end, ledger):
     failed = gh_json(["run", "list", "--repo", repo, "--status", "failure", "--created", since,
                       "--json", "databaseId,headSha,createdAt,event", "--limit", str(LIMIT)])
     success = gh_json(["run", "list", "--repo", repo, "--status", "success", "--created", since,
-                       "--json", "databaseId,headSha,createdAt,event,attempt", "--limit", str(LIMIT)])
-    success_heads = {r["headSha"] for r in success if classify(r, start, end) == "ok"}
+                       "--json", "databaseId,headSha,createdAt,updatedAt,event,attempt", "--limit", str(LIMIT)])
+    success_heads = {r["headSha"] for r in success if classify(r, start, end, passed=True) == "ok"}
     counts = {"runs_failed": 0, "runs_retried": 0, "unreadable": 0, "truncated": len(failed) >= LIMIT or len(success) >= LIMIT}
     for run in failed:
         kind = classify(run, start, end)
@@ -212,7 +219,7 @@ def read_ci(repo, start, end, ledger):
         for test in names:
             ledger.add(test, repo, "ci", run["headSha"], run["headSha"] in success_heads)
     for run in success:
-        kind = classify(run, start, end)
+        kind = classify(run, start, end, passed=True)
         if kind == "out":
             continue
         attempts = run.get("attempt") if isinstance(run, dict) else None
@@ -259,7 +266,7 @@ def main(argv):
                 now = parse_rfc3339(value)
                 if now is None:
                     return usage()
-        elif not word.startswith("--") and word != "":
+        elif not word.startswith("-") and word != "" and log is DEFAULT_LOG:
             log = word
         else:
             return usage()
