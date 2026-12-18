@@ -211,6 +211,59 @@ fi
 
 expect_build_refusal build_dir_relative "relative/build" build_dir_unsafe "relative/build"
 
+if ! command -v systemd-sysusers >/dev/null 2>&1; then
+  printf 'skip sysusers_config_validation: systemd-sysusers not installed\n'
+else
+  SYSUSERS_CONF="$SCRIPT_DIR/../deploy/sysusers.d/agent-platform.conf"
+  SYSROOT_CFG="$TMP_ROOT/sysroot-cfg"
+  mkdir -p "$SYSROOT_CFG/etc"
+  if systemd-sysusers --root="$SYSROOT_CFG" --dry-run "$SYSUSERS_CONF" >"$TMP_ROOT/sysusers_dry.out" 2>"$TMP_ROOT/sysusers_dry.err"; then
+    report ok sysusers_config_dry_run
+  else
+    report FAIL sysusers_config_dry_run
+  fi
+  if [[ ! -e "$SYSROOT_CFG/etc/passwd" ]]; then
+    report ok sysusers_config_dry_run_writes_nothing
+  else
+    report FAIL sysusers_config_dry_run_writes_nothing
+  fi
+  if systemd-sysusers --root="$SYSROOT_CFG" "$SYSUSERS_CONF" >"$TMP_ROOT/sysusers_apply1.out" 2>"$TMP_ROOT/sysusers_apply1.err"; then
+    EXPECTED_PASSWD=$'ap-rule:x:970:970:agent-platform rule engine:/nonexistent:/usr/sbin/nologin\nap-stage:x:971:971:agent-platform stage runner:/nonexistent:/usr/sbin/nologin'
+    EXPECTED_GROUP=$'ap-rule:x:970:\nap-stage:x:971:'
+    ACTUAL_PASSWD="$(cat "$SYSROOT_CFG/etc/passwd" 2>/dev/null || true)"
+    ACTUAL_GROUP="$(cat "$SYSROOT_CFG/etc/group" 2>/dev/null || true)"
+    if [[ "$ACTUAL_PASSWD" == "$EXPECTED_PASSWD" && "$ACTUAL_GROUP" == "$EXPECTED_GROUP" ]]; then
+      report ok sysusers_config_entries
+    else
+      report FAIL sysusers_config_entries
+    fi
+    if [[ -f "$SYSROOT_CFG/etc/shadow" ]] && awk -F: '
+      $1 == "ap-rule" || $1 == "ap-stage" {
+        seen[$1] = 1
+        if ($2 !~ /^[!*]+$/) bad = 1
+      }
+      END { exit (bad || !seen["ap-rule"] || !seen["ap-stage"]) ? 1 : 0 }
+    ' "$SYSROOT_CFG/etc/shadow"; then
+      report ok sysusers_config_passwords_locked
+    else
+      report FAIL sysusers_config_passwords_locked
+    fi
+    SNAP_SYS1="$(sha256sum "$SYSROOT_CFG/etc/passwd" "$SYSROOT_CFG/etc/group")"
+    if systemd-sysusers --root="$SYSROOT_CFG" "$SYSUSERS_CONF" >"$TMP_ROOT/sysusers_apply2.out" 2>"$TMP_ROOT/sysusers_apply2.err"; then
+      SNAP_SYS2="$(sha256sum "$SYSROOT_CFG/etc/passwd" "$SYSROOT_CFG/etc/group")"
+      if [[ "$SNAP_SYS1" == "$SNAP_SYS2" ]]; then
+        report ok sysusers_config_idempotent
+      else
+        report FAIL sysusers_config_idempotent
+      fi
+    else
+      report FAIL sysusers_config_idempotent
+    fi
+  else
+    report FAIL sysusers_config_entries
+  fi
+fi
+
 # True when every existing component of $1 passes the installer's check.
 path_passes_check() {
   local path="$1"
@@ -287,6 +340,177 @@ else
   else
     report FAIL build_dir_leftover_removed_contents
   fi
+
+  # End-to-end sysusers wiring in do_install with a scratch repo and fake cargo.
+  FAKE_BIN="$TMP_ROOT/fake-bin"
+  mkdir -p "$FAKE_BIN"
+  cat >"$FAKE_BIN/cargo" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+mkdir -p "$CARGO_TARGET_DIR/release"
+cat >"$CARGO_TARGET_DIR/release/ap" <<INNER
+#!/usr/bin/env bash
+printf 'ap 0.1.0 %s\n' '$FAKE_AP_COMMIT'
+INNER
+chmod +x "$CARGO_TARGET_DIR/release/ap"
+EOF
+  chmod +x "$FAKE_BIN/cargo"
+  cat >"$FAKE_BIN/fail-sysusers" <<'EOF'
+#!/usr/bin/env bash
+exit 1
+EOF
+  chmod +x "$FAKE_BIN/fail-sysusers"
+  cat >"$FAKE_BIN/noop-sysusers" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+  chmod +x "$FAKE_BIN/noop-sysusers"
+
+  SYS_SCRATCH_REPO="$HOME_ROOT/sysusers-repo"
+  mkdir -p "$SYS_SCRATCH_REPO/scripts" "$SYS_SCRATCH_REPO/deploy/sysusers.d"
+  sed "s|^LOCK_FILE=\".*\"$|LOCK_FILE=\"$TMP_ROOT/sysusers-build.lock\"|" "$INSTALL_SCRIPT" >"$SYS_SCRATCH_REPO/scripts/install-ap.sh"
+  cp "$SCRIPT_DIR/../deploy/sysusers.d/agent-platform.conf" "$SYS_SCRATCH_REPO/deploy/sysusers.d/agent-platform.conf"
+  git -C "$SYS_SCRATCH_REPO" init -q
+  git -C "$SYS_SCRATCH_REPO" add scripts/install-ap.sh deploy/sysusers.d/agent-platform.conf
+  git -C "$SYS_SCRATCH_REPO" -c user.name=test -c user.email=test@example.invalid -c commit.gpgsign=false commit -q --no-verify -m sysusers
+  git -C "$SYS_SCRATCH_REPO" update-ref refs/remotes/origin/main HEAD
+  SYS_COMMIT="$(git -C "$SYS_SCRATCH_REPO" rev-parse HEAD)"
+  SYS_INSTALL="$SYS_SCRATCH_REPO/scripts/install-ap.sh"
+  SYS_INSTALL_DIR="$TMP_ROOT/sys-install-dir"
+  SYS_BACKUP_DIR="$TMP_ROOT/sys-backups"
+  SYS_TARGET_DIR="$TMP_ROOT/sys-target"
+  SYS_BUILD_DIR="$HOME_ROOT/sys-build"
+  mkdir -p "$SYS_INSTALL_DIR" "$SYS_BACKUP_DIR" "$SYS_TARGET_DIR"
+  PREV_COMMIT="1111111111111111111111111111111111111111"
+  make_fake_ap "$SYS_INSTALL_DIR/ap" "$PREV_COMMIT"
+  PREV_SHA="$(sha256sum "$SYS_INSTALL_DIR/ap" | awk '{print $1}')"
+
+  if command -v systemd-sysusers >/dev/null 2>&1; then
+    SYSROOT_E2E="$TMP_ROOT/sysroot-e2e"
+    mkdir -p "$SYSROOT_E2E/etc"
+    if env PATH="$FAKE_BIN:$PATH" FAKE_AP_COMMIT="$SYS_COMMIT" \
+      AP_INSTALL_DIR="$SYS_INSTALL_DIR" AP_BACKUP_DIR="$SYS_BACKUP_DIR" \
+      AP_INSTALL_BUILD_DIR="$SYS_BUILD_DIR" AP_INSTALL_LOCK="$LOCK_FILE" \
+      AP_SYSUSERS_ROOT="$SYSROOT_E2E" CARGO_TARGET_DIR="$SYS_TARGET_DIR" \
+      bash "$SYS_INSTALL" install "$SYS_COMMIT" >"$TMP_ROOT/sys_e2e1.out" 2>"$TMP_ROOT/sys_e2e1.err"; then
+      if [[ "$("$SYS_INSTALL_DIR/ap" --version)" == "ap 0.1.0 $SYS_COMMIT" ]] \
+        && grep -qx 'ap-rule:x:970:970:agent-platform rule engine:/nonexistent:/usr/sbin/nologin' "$SYSROOT_E2E/etc/passwd" \
+        && grep -qx 'ap-stage:x:971:971:agent-platform stage runner:/nonexistent:/usr/sbin/nologin' "$SYSROOT_E2E/etc/passwd" \
+        && grep -qx 'ap-rule:x:970:' "$SYSROOT_E2E/etc/group" \
+        && grep -qx 'ap-stage:x:971:' "$SYSROOT_E2E/etc/group"; then
+        report ok sysusers_install_ok
+      else
+        report FAIL sysusers_install_ok
+      fi
+      E2E_SNAP1="$(sha256sum "$SYSROOT_E2E/etc/passwd" "$SYSROOT_E2E/etc/group")"
+      if env PATH="$FAKE_BIN:$PATH" FAKE_AP_COMMIT="$SYS_COMMIT" \
+        AP_INSTALL_DIR="$SYS_INSTALL_DIR" AP_BACKUP_DIR="$SYS_BACKUP_DIR" \
+        AP_INSTALL_BUILD_DIR="$SYS_BUILD_DIR" AP_INSTALL_LOCK="$LOCK_FILE" \
+        AP_SYSUSERS_ROOT="$SYSROOT_E2E" CARGO_TARGET_DIR="$SYS_TARGET_DIR" \
+        bash "$SYS_INSTALL" install "$SYS_COMMIT" >"$TMP_ROOT/sys_e2e2.out" 2>"$TMP_ROOT/sys_e2e2.err" \
+        && [[ "$(sha256sum "$SYSROOT_E2E/etc/passwd" "$SYSROOT_E2E/etc/group")" == "$E2E_SNAP1" ]]; then
+        report ok sysusers_install_idempotent
+      else
+        report FAIL sysusers_install_idempotent
+      fi
+    else
+      report FAIL sysusers_install_ok
+    fi
+  fi
+
+  # Reset installed ap to verify refusal cases leave it untouched with no staged temp file.
+  check_prev_intact() {
+    local name="$1"
+    local after_sha=""
+    local leftovers=""
+    after_sha="$(sha256sum "$SYS_INSTALL_DIR/ap" | awk '{print $1}')"
+    leftovers="$(find "$SYS_INSTALL_DIR" -maxdepth 1 -name '.ap.install.*' -print -quit)"
+    if [[ "$after_sha" == "$PREV_SHA" && -z "$leftovers" ]]; then
+      report ok "${name}_preserves_installed"
+    else
+      report FAIL "${name}_preserves_installed"
+    fi
+  }
+
+  make_fake_ap "$SYS_INSTALL_DIR/ap" "$PREV_COMMIT"
+  PREV_SHA="$(sha256sum "$SYS_INSTALL_DIR/ap" | awk '{print $1}')"
+  SYSROOT_REFUSE="$TMP_ROOT/sysroot-refuse"
+  mkdir -p "$SYSROOT_REFUSE/etc"
+
+  expect_refusal sysusers_unavailable sysusers_unavailable \
+    env PATH="$FAKE_BIN:$PATH" FAKE_AP_COMMIT="$SYS_COMMIT" \
+    AP_INSTALL_DIR="$SYS_INSTALL_DIR" AP_BACKUP_DIR="$SYS_BACKUP_DIR" \
+    AP_INSTALL_BUILD_DIR="$SYS_BUILD_DIR" AP_INSTALL_LOCK="$LOCK_FILE" \
+    AP_SYSUSERS_BIN="$TMP_ROOT/no-such-sysusers" AP_SYSUSERS_ROOT="$SYSROOT_REFUSE" \
+    CARGO_TARGET_DIR="$SYS_TARGET_DIR" bash "$SYS_INSTALL" install "$SYS_COMMIT"
+  check_prev_intact sysusers_unavailable
+
+  expect_refusal sysusers_failed sysusers_failed \
+    env PATH="$FAKE_BIN:$PATH" FAKE_AP_COMMIT="$SYS_COMMIT" \
+    AP_INSTALL_DIR="$SYS_INSTALL_DIR" AP_BACKUP_DIR="$SYS_BACKUP_DIR" \
+    AP_INSTALL_BUILD_DIR="$SYS_BUILD_DIR" AP_INSTALL_LOCK="$LOCK_FILE" \
+    AP_SYSUSERS_BIN="$FAKE_BIN/fail-sysusers" AP_SYSUSERS_ROOT="$SYSROOT_REFUSE" \
+    CARGO_TARGET_DIR="$SYS_TARGET_DIR" bash "$SYS_INSTALL" install "$SYS_COMMIT"
+  check_prev_intact sysusers_failed
+
+  expect_refusal sysusers_post_verify_failed sysusers_verify_failed \
+    env PATH="$FAKE_BIN:$PATH" FAKE_AP_COMMIT="$SYS_COMMIT" \
+    AP_INSTALL_DIR="$SYS_INSTALL_DIR" AP_BACKUP_DIR="$SYS_BACKUP_DIR" \
+    AP_INSTALL_BUILD_DIR="$SYS_BUILD_DIR" AP_INSTALL_LOCK="$LOCK_FILE" \
+    AP_SYSUSERS_BIN="$FAKE_BIN/noop-sysusers" AP_SYSUSERS_ROOT="$SYSROOT_REFUSE" \
+    CARGO_TARGET_DIR="$SYS_TARGET_DIR" bash "$SYS_INSTALL" install "$SYS_COMMIT"
+  check_prev_intact sysusers_post_verify_failed
+
+  expect_refusal sysusers_invalid_root sysusers_invalid_root \
+    env PATH="$FAKE_BIN:$PATH" FAKE_AP_COMMIT="$SYS_COMMIT" \
+    AP_INSTALL_DIR="$SYS_INSTALL_DIR" AP_BACKUP_DIR="$SYS_BACKUP_DIR" \
+    AP_INSTALL_BUILD_DIR="$SYS_BUILD_DIR" AP_INSTALL_LOCK="$LOCK_FILE" \
+    AP_SYSUSERS_BIN="$FAKE_BIN/noop-sysusers" AP_SYSUSERS_ROOT="relative/root" \
+    CARGO_TARGET_DIR="$SYS_TARGET_DIR" bash "$SYS_INSTALL" install "$SYS_COMMIT"
+  check_prev_intact sysusers_invalid_root
+
+  SYSROOT_CONFLICT="$TMP_ROOT/sysroot-conflict"
+  mkdir -p "$SYSROOT_CONFLICT/etc"
+  printf 'other:x:970:970::/nonexistent:/usr/sbin/nologin\n' >"$SYSROOT_CONFLICT/etc/passwd"
+  printf 'other:x:970:\n' >"$SYSROOT_CONFLICT/etc/group"
+  CONFLICT_BEFORE="$(sha256sum "$SYSROOT_CONFLICT/etc/passwd" "$SYSROOT_CONFLICT/etc/group")"
+  expect_refusal sysusers_conflict_uid sysusers_conflict \
+    env PATH="$FAKE_BIN:$PATH" FAKE_AP_COMMIT="$SYS_COMMIT" \
+    AP_INSTALL_DIR="$SYS_INSTALL_DIR" AP_BACKUP_DIR="$SYS_BACKUP_DIR" \
+    AP_INSTALL_BUILD_DIR="$SYS_BUILD_DIR" AP_INSTALL_LOCK="$LOCK_FILE" \
+    AP_SYSUSERS_BIN="systemd-sysusers" AP_SYSUSERS_ROOT="$SYSROOT_CONFLICT" \
+    CARGO_TARGET_DIR="$SYS_TARGET_DIR" bash "$SYS_INSTALL" install "$SYS_COMMIT"
+  if [[ "$(sha256sum "$SYSROOT_CONFLICT/etc/passwd" "$SYSROOT_CONFLICT/etc/group")" == "$CONFLICT_BEFORE" ]]; then
+    report ok sysusers_conflict_uid_leaves_passwd
+  else
+    report FAIL sysusers_conflict_uid_leaves_passwd
+  fi
+  check_prev_intact sysusers_conflict_uid
+
+  SYSROOT_CONFLICT2="$TMP_ROOT/sysroot-conflict2"
+  mkdir -p "$SYSROOT_CONFLICT2/etc"
+  printf 'ap-rule:x:999:999::/nonexistent:/usr/sbin/nologin\n' >"$SYSROOT_CONFLICT2/etc/passwd"
+  printf 'ap-rule:x:999:\n' >"$SYSROOT_CONFLICT2/etc/group"
+  expect_refusal sysusers_conflict_user sysusers_conflict \
+    env PATH="$FAKE_BIN:$PATH" FAKE_AP_COMMIT="$SYS_COMMIT" \
+    AP_INSTALL_DIR="$SYS_INSTALL_DIR" AP_BACKUP_DIR="$SYS_BACKUP_DIR" \
+    AP_INSTALL_BUILD_DIR="$SYS_BUILD_DIR" AP_INSTALL_LOCK="$LOCK_FILE" \
+    AP_SYSUSERS_BIN="$FAKE_BIN/noop-sysusers" AP_SYSUSERS_ROOT="$SYSROOT_CONFLICT2" \
+    CARGO_TARGET_DIR="$SYS_TARGET_DIR" bash "$SYS_INSTALL" install "$SYS_COMMIT"
+  check_prev_intact sysusers_conflict_user
+
+  ln -sf /dev/null "$SYS_SCRATCH_REPO/deploy/sysusers.d/agent-platform.conf"
+  git -C "$SYS_SCRATCH_REPO" add deploy/sysusers.d/agent-platform.conf
+  git -C "$SYS_SCRATCH_REPO" -c user.name=test -c user.email=test@example.invalid -c commit.gpgsign=false commit -q --no-verify -m symlink-conf
+  git -C "$SYS_SCRATCH_REPO" update-ref refs/remotes/origin/main HEAD
+  SYS_SYM_COMMIT="$(git -C "$SYS_SCRATCH_REPO" rev-parse HEAD)"
+  expect_refusal sysusers_symlink_config sysusers_invalid_config \
+    env PATH="$FAKE_BIN:$PATH" FAKE_AP_COMMIT="$SYS_SYM_COMMIT" \
+    AP_INSTALL_DIR="$SYS_INSTALL_DIR" AP_BACKUP_DIR="$SYS_BACKUP_DIR" \
+    AP_INSTALL_BUILD_DIR="$SYS_BUILD_DIR" AP_INSTALL_LOCK="$LOCK_FILE" \
+    AP_SYSUSERS_BIN="$FAKE_BIN/noop-sysusers" AP_SYSUSERS_ROOT="$SYSROOT_REFUSE" \
+    CARGO_TARGET_DIR="$SYS_TARGET_DIR" bash "$SYS_INSTALL" install "$SYS_SYM_COMMIT"
+  check_prev_intact sysusers_symlink_config
 fi
 
 if [[ "$FAILURES" -ne 0 ]]; then

@@ -15,10 +15,17 @@ done
 INSTALLED="$INSTALL_DIR/ap"
 LOCK_FILE="/var/lib/agent-platform/build.lock"
 INSTALL_LOCK_FILE="${AP_INSTALL_LOCK:-/run/lock/ap-install.lock}"
+SYSUSERS_BIN="${AP_SYSUSERS_BIN:-systemd-sysusers}"
+SYSUSERS_ROOT="${AP_SYSUSERS_ROOT:-}"
+while [[ -n "$SYSUSERS_ROOT" && "$SYSUSERS_ROOT" != / && "$SYSUSERS_ROOT" == */ ]]; do
+  SYSUSERS_ROOT="${SYSUSERS_ROOT%/}"
+done
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
 WORKTREE_DIR=""
 BACKUP_TMP=""
+STAGED_TMP=""
+LOOKUP_RESULT=""
 
 refuse() {
   local code="$1"
@@ -28,6 +35,9 @@ refuse() {
 }
 
 cleanup_worktree() {
+  if [[ -n "$STAGED_TMP" ]]; then
+    rm -f -- "$STAGED_TMP"
+  fi
   if [[ -n "$BACKUP_TMP" ]]; then
     rm -f -- "$BACKUP_TMP"
   fi
@@ -165,6 +175,167 @@ clear_build_base() {
   fi
 }
 
+parse_sysusers_entries() {
+  local conf="$1"
+  awk '
+    {
+      line = $0
+      sub(/\r$/, "", line)
+      sub(/^[[:space:]]+/, "", line)
+      sub(/[[:space:]]+$/, "", line)
+      if (line == "" || line ~ /^#/) next
+      if (line ~ /^g[[:space:]]+/) {
+        n = split(line, f, /[[:space:]]+/)
+        if (n < 3 || n > 4) exit 1
+        if (n == 4 && f[4] != "-") exit 1
+        if (f[2] !~ /^[a-z_][a-z0-9_-]*$/ || f[3] !~ /^[0-9]+$/) exit 1
+        printf "g\t%s\t%s\n", f[2], f[3]
+        next
+      }
+      if (line ~ /^u[[:space:]]+/) {
+        rest = line
+        sub(/^u[[:space:]]+/, "", rest)
+        if (!match(rest, /^[a-z_][a-z0-9_-]*[[:space:]]+/)) exit 1
+        name = substr(rest, 1, RLENGTH)
+        sub(/[[:space:]]+$/, "", name)
+        rest = substr(rest, RLENGTH + 1)
+        if (!match(rest, /^[0-9]+:[0-9]+[[:space:]]+/)) exit 1
+        ids = substr(rest, 1, RLENGTH)
+        sub(/[[:space:]]+$/, "", ids)
+        split(ids, idp, ":")
+        uid = idp[1]
+        gid = idp[2]
+        rest = substr(rest, RLENGTH + 1)
+        if (match(rest, /^"[^"]*"[[:space:]]+/)) {
+          rest = substr(rest, RLENGTH + 1)
+        } else if (match(rest, /^[^[:space:]"]+[[:space:]]+/)) {
+          rest = substr(rest, RLENGTH + 1)
+        } else {
+          exit 1
+        }
+        n = split(rest, tail, /[[:space:]]+/)
+        if (n != 2) exit 1
+        if (tail[1] !~ /^\// || tail[2] !~ /^\//) exit 1
+        printf "u\t%s\t%s\t%s\t%s\t%s\n", name, uid, gid, tail[1], tail[2]
+        next
+      }
+      exit 1
+    }
+  ' "$conf"
+}
+
+lookup_sysusers_db() {
+  local db="$1"
+  local key="$2"
+  LOOKUP_RESULT=""
+  if [[ -n "$SYSUSERS_ROOT" ]]; then
+    local file="$SYSUSERS_ROOT/etc/$db"
+    if [[ -L "$file" ]]; then
+      refuse "sysusers_invalid_root" "$LINENO" "$file"
+    fi
+    if [[ ! -f "$file" ]]; then
+      return 0
+    fi
+    if [[ "$key" =~ ^[0-9]+$ ]]; then
+      if ! LOOKUP_RESULT="$(awk -F: -v k="$key" '$3 == k { print; exit }' "$file")"; then
+        refuse "sysusers_verify_failed" "$LINENO" "$db"
+      fi
+    else
+      if ! LOOKUP_RESULT="$(awk -F: -v k="$key" '$1 == k { print; exit }' "$file")"; then
+        refuse "sysusers_verify_failed" "$LINENO" "$db"
+      fi
+    fi
+  else
+    local rc=0
+    LOOKUP_RESULT="$(getent "$db" "$key" 2>/dev/null)" || rc=$?
+    if [[ "$rc" -ne 0 && "$rc" -ne 2 ]]; then
+      refuse "sysusers_verify_failed" "$LINENO" "$db"
+    fi
+  fi
+}
+
+check_sysusers_entries() {
+  local phase="$1"
+  local entries="$2"
+  local kind="" a="" b="" c="" d="" e=""
+  local by_name="" by_id=""
+  local f1="" f2="" f3="" f4="" f5="" f6="" f7=""
+  while IFS=$'\t' read -r kind a b c d e; do
+    [[ -n "$kind" ]] || continue
+    if [[ "$kind" == "g" ]]; then
+      lookup_sysusers_db group "$a"
+      by_name="$LOOKUP_RESULT"
+      lookup_sysusers_db group "$b"
+      by_id="$LOOKUP_RESULT"
+      if [[ -n "$by_name" ]]; then
+        IFS=: read -r f1 f2 f3 _ <<<"$by_name"
+        if [[ "$f3" != "$b" ]]; then
+          refuse "sysusers_conflict" "$LINENO" "group $a gid $f3 != $b"
+        fi
+      elif [[ "$phase" == "post" ]]; then
+        refuse "sysusers_verify_failed" "$LINENO" "group $a missing"
+      fi
+      if [[ -n "$by_id" ]]; then
+        IFS=: read -r f1 _ <<<"$by_id"
+        if [[ "$f1" != "$a" ]]; then
+          refuse "sysusers_conflict" "$LINENO" "gid $b owned by $f1 != $a"
+        fi
+      fi
+    elif [[ "$kind" == "u" ]]; then
+      lookup_sysusers_db passwd "$a"
+      by_name="$LOOKUP_RESULT"
+      lookup_sysusers_db passwd "$b"
+      by_id="$LOOKUP_RESULT"
+      if [[ -n "$by_name" ]]; then
+        IFS=: read -r f1 f2 f3 f4 f5 f6 f7 <<<"$by_name"
+        if [[ "$f3" != "$b" || "$f4" != "$c" || "$f6" != "$d" || "$f7" != "$e" ]]; then
+          refuse "sysusers_conflict" "$LINENO" "user $a mismatch"
+        fi
+      elif [[ "$phase" == "post" ]]; then
+        refuse "sysusers_verify_failed" "$LINENO" "user $a missing"
+      fi
+      if [[ -n "$by_id" ]]; then
+        IFS=: read -r f1 _ <<<"$by_id"
+        if [[ "$f1" != "$a" ]]; then
+          refuse "sysusers_conflict" "$LINENO" "uid $b owned by $f1 != $a"
+        fi
+      fi
+    fi
+  done <<<"$entries"
+}
+
+apply_sysusers() {
+  local conf="$1"
+  if [[ ! -e "$conf" && ! -L "$conf" ]]; then
+    return 0
+  fi
+  if [[ -L "$conf" || ! -f "$conf" ]]; then
+    refuse "sysusers_invalid_config" "$LINENO"
+  fi
+  if [[ -n "$SYSUSERS_ROOT" ]]; then
+    if [[ "$SYSUSERS_ROOT" != /* || "$SYSUSERS_ROOT" == / || -L "$SYSUSERS_ROOT" || ! -d "$SYSUSERS_ROOT" ]]; then
+      refuse "sysusers_invalid_root" "$LINENO" "$SYSUSERS_ROOT"
+    fi
+  fi
+  if ! command -v "$SYSUSERS_BIN" >/dev/null 2>&1; then
+    refuse "sysusers_unavailable" "$LINENO"
+  fi
+  local entries=""
+  if ! entries="$(parse_sysusers_entries "$conf")"; then
+    refuse "sysusers_invalid_config" "$LINENO"
+  fi
+  check_sysusers_entries pre "$entries"
+  local -a cmd=("$SYSUSERS_BIN")
+  if [[ -n "$SYSUSERS_ROOT" ]]; then
+    cmd+=("--root=$SYSUSERS_ROOT")
+  fi
+  cmd+=("$conf")
+  if ! "${cmd[@]}"; then
+    refuse "sysusers_failed" "$LINENO"
+  fi
+  check_sysusers_entries post "$entries"
+}
+
 version_commit() {
   local line="$1"
   printf '%s\n' "$line" | awk '{print $3}'
@@ -293,8 +464,10 @@ do_install() {
   fi
   local tmp=""
   tmp="$(mktemp "$INSTALL_DIR/.ap.install.XXXXXX")"
+  STAGED_TMP="$tmp"
   if ! install -m 0755 "$built" "$tmp"; then
     rm -f "$tmp"
+    STAGED_TMP=""
     refuse "install_failed" "$LINENO"
   fi
   local staged_version=""
@@ -304,12 +477,16 @@ do_install() {
   staged_commit="$(version_commit "$staged_version")"
   if [[ "$staged_commit" != "$expected" ]]; then
     rm -f "$tmp"
+    STAGED_TMP=""
     refuse "staged_version_mismatch" "$LINENO"
   fi
+  apply_sysusers "$WORKTREE_DIR/deploy/sysusers.d/agent-platform.conf"
   if ! mv "$tmp" "$INSTALLED"; then
     rm -f "$tmp"
+    STAGED_TMP=""
     refuse "install_move_failed" "$LINENO"
   fi
+  STAGED_TMP=""
   local new_version=""
   new_version="$("$INSTALLED" --version 2>/dev/null || true)"
   new_version="${new_version%%$'\n'*}"
