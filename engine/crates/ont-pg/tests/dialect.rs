@@ -101,7 +101,7 @@ fn refuses_what_is_not_one_select_over_views() {
     );
     assert_eq!(
         ok("SELECT title NOT GLOB '*[^A-Za-z0-9._:-]*' FROM object_desk_task"),
-        "SELECT title !~ '(?s)^(?:.*[^A-Za-z0-9._:-].*)$' FROM \"ont_desk\".\"object_desk_task\""
+        "SELECT title !~ '(?s)^(?:.*[^A-Za-z0-9._:\\-].*)$' FROM \"ont_desk\".\"object_desk_task\""
     );
     assert_eq!(
         ok("SELECT title GLOB 'a.b+c?()|\\\\d' FROM object_desk_task"),
@@ -620,7 +620,7 @@ fn rewrites_every_corpus_and_work_function() {
     for (name, schema, pg, sql, order) in &all {
         let t =
             translate_select(schema, pg, sql, order).unwrap_or_else(|e| panic!("{name}: {e:?}"));
-        for gone in ["json_extract(", "iif(", "printf(", "json_each(", ":"] {
+        for gone in ["json_extract(", "iif(", "printf(", "json_each(", ":", "chr(0)"] {
             let outside: String = t.sql.split('\'').step_by(2).collect();
             let outside = if gone == "json_each(" {
                 outside.replace(" AS json_each(value)", "")
@@ -1007,5 +1007,100 @@ fn the_three_rules_fire_on_their_functions_only() {
         ];
         assert_eq!(fired, want, "{name}: {}", t.sql);
         assert_eq!(t.params, kept.params, "{name}");
+    }
+}
+
+// spec: specs/ont/store-pg.md#R19
+#[test]
+fn translates_sqlite_glob_character_classes_and_rejects_compound_patterns() {
+    let cases = [
+        ("[a-b-c]", "(?s)^(?:[a-b\\-c])$"),
+        ("[a-b-c-d]", "(?s)^(?:[a-b\\-c-d])$"),
+        ("[a-b--0]", "(?s)^(?:[a-b\\--0])$"),
+        ("[[:alpha:]]", "(?s)^(?:[\\[:alpha:]\\])$"),
+        ("[^a-z]", "(?s)^(?:[^a-z])$"),
+        ("[]a]", "(?s)^(?:[\\]a])$"),
+        ("[^]a]", "(?s)^(?:[^\\]a])$"),
+        ("[]-a]", "(?s)^(?:[\\]\\-a])$"),
+        ("[!a]", "(?s)^(?:[!a])$"),
+        ("[-]", "(?s)^(?:[\\-])$"),
+        ("[a-]", "(?s)^(?:[a\\-])$"),
+        ("[-a]", "(?s)^(?:[\\-a])$"),
+        ("[z-a]", "(?s)^(?:[z])$"),
+        ("[a-a]", "(?s)^(?:[a])$"),
+        ("[^^]", "(?s)^(?:[^\\^])$"),
+        ("[\\-a]", "(?s)^(?:[\\\\-a])$"),
+        ("[a-\\]", "(?s)^(?:[a])$"),
+        ("*[^A-Za-z0-9._:/-]*", "(?s)^(?:.*[^A-Za-z0-9._:/\\-].*)$"),
+    ];
+    for (pat, want) in cases {
+        assert_eq!(
+            ok(&format!("SELECT title GLOB '{pat}' FROM object_desk_task")),
+            format!("SELECT title ~ '{want}' FROM {T}"),
+            "{pat}"
+        );
+    }
+    for bad in ["[]", "[^]", "[a-"] {
+        assert!(
+            prepare_err(&format!("SELECT title GLOB '{bad}' FROM object_desk_task"))
+                .contains("unterminated"),
+            "{bad}"
+        );
+    }
+    for sql in [
+        "SELECT 'ab' GLOB 'a' || 'b'",
+        "SELECT 'ab' NOT GLOB 'a' || 'b'",
+        "SELECT 'ab' GLOB 'a' + 'b'",
+        "SELECT 'ab' GLOB 'a' 'b'",
+        "SELECT 'ab' GLOB 'a' COLLATE BINARY",
+        "SELECT 'ab' GLOB 'a' ESCAPE '!'",
+        "SELECT 'ab' GLOB col FROM object_desk_task",
+        "SELECT 'ab' GLOB lower('x')",
+        "SELECT 'ab' GLOB CASE WHEN 1 THEN 'a' ELSE 'b' END",
+        "SELECT 'ab' GLOB ('a')",
+    ] {
+        assert!(prepare_err(sql).contains("glob"), "{sql}");
+    }
+    for (sql, want) in [
+        (
+            "SELECT 'a' GLOB 'a' AS g FROM object_desk_task",
+            format!("SELECT 'a' ~ '(?s)^(?:a)$' AS g FROM {T}"),
+        ),
+        (
+            "SELECT CASE WHEN title GLOB 'a*' THEN 1 ELSE 0 END FROM object_desk_task",
+            format!("SELECT CASE WHEN title ~ '(?s)^(?:a.*)$' THEN 1 ELSE 0 END FROM {T}"),
+        ),
+        (
+            "SELECT 1 FROM object_desk_task WHERE title GLOB 'a' AND title NOT GLOB 'b'",
+            format!("SELECT 1 FROM {T} WHERE title ~ '(?s)^(?:a)$' AND title !~ '(?s)^(?:b)$'"),
+        ),
+    ] {
+        assert_eq!(ok(sql), want, "{sql}");
+    }
+}
+
+// spec: specs/ont/store-pg.md#R18
+#[test]
+fn handles_char_zero_without_emitting_chr_zero() {
+    assert_eq!(
+        ok("SELECT instr(title, char(0)) FROM object_desk_task"),
+        format!("SELECT CASE WHEN (title) IS NULL THEN NULL ELSE 0 END FROM {T}")
+    );
+    assert_eq!(
+        ok("SELECT instr(title, char(0x0)) = 0 FROM object_desk_task"),
+        format!("SELECT CASE WHEN (title) IS NULL THEN NULL ELSE 0 END = 0 FROM {T}")
+    );
+    assert_eq!(
+        ok("SELECT instr(title, char(65)) FROM object_desk_task"),
+        format!("SELECT strpos(CAST(title AS text), CAST(concat(chr(65)) AS text)) FROM {T}")
+    );
+    for bad in [
+        "SELECT char(0)",
+        "SELECT char(00)",
+        "SELECT char(0x0)",
+        "SELECT char(72, 0, 105)",
+        "SELECT replace(title, char(0), '') FROM object_desk_task",
+    ] {
+        assert!(prepare_err(bad).contains("char(0)"), "{bad}");
     }
 }

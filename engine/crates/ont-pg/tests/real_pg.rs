@@ -675,7 +675,7 @@ fn glob_regex_matches_identically_including_newlines() {
             &[],
         )
         .unwrap();
-    assert_eq!(rows.rows[0].get(0), Some("t"));
-    assert_eq!(rows.rows[0].get(1), Some("t"));
-    assert_eq!(rows.rows[0].get(2), Some("t"));
+    assert_eq!(rows.rows[0].get(0), Some("true"));
+    assert_eq!(rows.rows[0].get(1), Some("true"));
+    assert_eq!(rows.rows[0].get(2), Some("true"));
 }

@@ -165,9 +165,21 @@ fn denied(action: &'static str, name: &str) -> SelectRefusal {
         name: Some(name.to_string()),
     }
 }
+fn push_glob_class_char(out: &mut String, ch: char) {
+    match ch {
+        '\\' | ']' | '-' | '[' | '^' => {
+            out.push('\\');
+            out.push(ch);
+        }
+        _ => out.push(ch),
+    }
+}
+
 /// Rewrite a SQLite `GLOB` literal pattern into a PostgreSQL ARE regex (R19).
 /// SQLite `GLOB` is case-sensitive, matches the whole string (including
-/// newlines), and treats `\` as a literal character.
+/// newlines), treats `\` as a literal character, and parses `[...]` with
+/// `^` negation, literal initial `]`, non-chaining ranges (`[a-b-c]`), and
+/// empty reversed ranges (`[z-a]`).
 fn glob_to_pg_regex(pat: &str) -> Result<String, SelectRefusal> {
     let mut out = String::from("(?s)^(?:");
     let mut chars = pat.chars().peekable();
@@ -181,22 +193,33 @@ fn glob_to_pg_regex(pat: &str) -> Result<String, SelectRefusal> {
                     chars.next();
                     out.push('^');
                 }
+                let mut prior: Option<char> = None;
                 if chars.peek() == Some(&']') {
                     chars.next();
                     out.push_str("\\]");
                 }
                 let mut closed = false;
-                for ch in chars.by_ref() {
+                while let Some(ch) = chars.next() {
                     if ch == ']' {
                         out.push(']');
                         closed = true;
                         break;
                     }
-                    if ch == '\\' {
-                        out.push_str("\\\\");
-                    } else {
-                        out.push(ch);
+                    if ch == '-'
+                        && let Some(start) = prior
+                        && let Some(&end) = chars.peek()
+                        && end != ']'
+                    {
+                        chars.next();
+                        prior = None;
+                        if start < end {
+                            out.push('-');
+                            push_glob_class_char(&mut out, end);
+                        }
+                        continue;
                     }
+                    push_glob_class_char(&mut out, ch);
+                    prior = Some(ch);
                 }
                 if !closed {
                     return Err(prepare("glob has an unterminated character class"));
@@ -211,6 +234,72 @@ fn glob_to_pg_regex(pat: &str) -> Result<String, SelectRefusal> {
     }
     out.push_str(")$");
     Ok(out)
+}
+
+/// Whether `after` ends a `GLOB` literal pattern without continuing it into a
+/// tighter or compound expression (such as `'a' || 'b'`).
+fn glob_pattern_end(t: &[Tok], after: Option<usize>) -> bool {
+    match after.and_then(|k| t.get(k)) {
+        None => true,
+        Some(Tok::Punct(p)) => matches!(p.as_str(), "," | ")" | ";"),
+        Some(Tok::Word(w)) => {
+            let lw = w.to_ascii_lowercase();
+            END_CONDITION.contains(&lw.as_str())
+                || matches!(
+                    lw.as_str(),
+                    "as" | "else" | "from" | "is" | "on" | "using" | "when"
+                )
+        }
+        _ => false,
+    }
+}
+
+fn rewrite_glob(
+    t: &[Tok],
+    pat_idx: Option<usize>,
+    negated: bool,
+) -> Result<(String, usize), SelectRefusal> {
+    let bad = || prepare("glob requires a literal pattern in PostgreSQL");
+    let idx = pat_idx.ok_or_else(bad)?;
+    let Some(Tok::Str(pat)) = t.get(idx) else {
+        return Err(bad());
+    };
+    if !glob_pattern_end(t, sig(t, idx + 1)) {
+        return Err(bad());
+    }
+    let op = if negated { "!~" } else { "~" };
+    Ok((format!("{op} {}", literal(&glob_to_pg_regex(pat)?)), idx + 1))
+}
+
+fn is_zero_int_literal(num: &str) -> bool {
+    let digits = num
+        .strip_prefix("0x")
+        .or_else(|| num.strip_prefix("0X"))
+        .unwrap_or(num);
+    !digits.is_empty() && digits.bytes().all(|b| b == b'0')
+}
+
+fn is_single_zero_num(t: &[Tok]) -> bool {
+    let mut s = t.iter().filter(|x| **x != Tok::Space);
+    matches!((s.next(), s.next()), (Some(Tok::Num(n)), None) if is_zero_int_literal(n))
+}
+
+/// Whether `t` is the single-argument call `char(0)` (optional spaces / hex zero).
+fn is_char_zero(t: &[Tok]) -> bool {
+    let mut s = t.iter().filter(|x| **x != Tok::Space);
+    matches!(
+        (s.next(), s.next(), s.next(), s.next(), s.next()),
+        (
+            Some(Tok::Word(name)),
+            Some(Tok::Punct(open)),
+            Some(Tok::Num(num)),
+            Some(Tok::Punct(close)),
+            None
+        ) if name.eq_ignore_ascii_case("char")
+            && open == "("
+            && close == ")"
+            && is_zero_int_literal(num)
+    )
 }
 
 fn literal(text: &str) -> String {
@@ -747,27 +836,16 @@ impl Rewrite {
                         }
                         "not" if operand && word(t, next).as_deref() == Some("glob") => {
                             let glob_idx = next.unwrap_or(i);
-                            let pat_idx = sig(t, glob_idx + 1);
-                            let Some(Tok::Str(pat)) = pat_idx.and_then(|k| t.get(k)) else {
-                                return Err(prepare(
-                                    "glob requires a literal pattern in PostgreSQL",
-                                ));
-                            };
-                            let regex = glob_to_pg_regex(pat)?;
-                            out.push_str(&format!("!~ {}", literal(&regex)));
-                            (operand, i) = (true, pat_idx.unwrap_or(glob_idx) + 1);
+                            let (rewritten, next_i) = rewrite_glob(t, sig(t, glob_idx + 1), true)?;
+                            out.push_str(&rewritten);
+                            (operand, i) = (true, next_i);
                             prev.clear();
                             continue;
                         }
                         "glob" if operand => {
-                            let Some(Tok::Str(pat)) = next.and_then(|k| t.get(k)) else {
-                                return Err(prepare(
-                                    "glob requires a literal pattern in PostgreSQL",
-                                ));
-                            };
-                            let regex = glob_to_pg_regex(pat)?;
-                            out.push_str(&format!("~ {}", literal(&regex)));
-                            (operand, i) = (true, next.unwrap_or(i) + 1);
+                            let (rewritten, next_i) = rewrite_glob(t, next, false)?;
+                            out.push_str(&rewritten);
+                            (operand, i) = (true, next_i);
                             prev.clear();
                             continue;
                         }
@@ -1041,6 +1119,15 @@ impl Rewrite {
             return Err(denied("function", name));
         }
         let raw = split_args(inner);
+        if name == "instr"
+            && let [haystack, needle] = raw.as_slice()
+            && is_char_zero(needle)
+        {
+            // PostgreSQL text and jsonb cannot contain NUL bytes, so instr(x, char(0))
+            // is NULL when x is NULL and 0 for every other representable value.
+            let x = self.seq(haystack)?.trim().to_string();
+            return Ok(format!("CASE WHEN ({x}) IS NULL THEN NULL ELSE 0 END"));
+        }
         if let ("sum" | "avg" | "total", [arg]) = (name, raw.as_slice())
             && let Some(x) = self.numeric(arg)?
         {
@@ -1076,6 +1163,9 @@ impl Rewrite {
             ("length", 1) => format!("length(CAST({} AS text))", a(0)),
             ("instr", 2) => format!("strpos(CAST({} AS text), CAST({} AS text))", a(0), a(1)),
             ("char", n) if n >= 1 => {
+                if raw.iter().any(|arg| is_single_zero_num(arg)) {
+                    return Err(prepare("char(0) has no PostgreSQL form"));
+                }
                 let chars: Vec<String> = args.iter().map(|x| format!("chr({x})")).collect();
                 format!("concat({})", chars.join(", "))
             }
