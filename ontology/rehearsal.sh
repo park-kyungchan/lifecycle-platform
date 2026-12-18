@@ -735,7 +735,7 @@ open_p = {"wave": wave, "intent": intent_w, "number": 3, "priority": 1, "design_
 
 # The handover of a wave that open_wave takes from version 50 (section 26); open_p alone opens a wave on version 47.
 def handover(key, paths, mode="standing", line="platform"):
-    return {"wave_key": key, "mode": mode, "line": line, "close_bar": "Every unit merged and used.", "stop_condition": "Two failed rounds.",
+    return {"selector": key, "mode": mode, "line": line, "close_bar": "Every unit merged and used.", "stop_condition": "Two failed rounds.",
             "baseline": "none: a rehearsal.", "write_paths": list(paths), "first_units": [key + "-u1"]}
 
 
@@ -913,10 +913,10 @@ assert (after["n-f"]["decision"], after["n-k"]["constraint"], after["n-k"]["bloc
 # The schema of version 49: this file less the members of version 50 (section 26), held to the bytes
 # ontology/README.md pins for version 49. Section 25 installs it.
 ADDED_50 = ("sql_handover_bytes", "sql_list_size", "sql_list_widest", "sql_wave_cap_room", "sql_wave_key", "sql_wave_paths_overlap")
-HANDOVER_50 = ("wave_key", "mode", "line", "close_bar", "stop_condition", "baseline", "write_paths", "first_units")
+HANDOVER_50 = ("selector", "mode", "line", "close_bar", "stop_condition", "baseline", "write_paths", "first_units")
 CAPS_50 = ("wave_over_cap", "wave_paths_overlap")
 CODES_50 = {"record_decision": ("wave_or_intent", "intent_unknown", "kind_not_for_design_lead"),
-            "open_wave": ("wave_key_differs", "mode_disagrees_plan", "write_paths_too_many", "write_path_too_long",
+            "open_wave": ("selector_differs", "mode_disagrees_plan", "write_paths_too_many", "write_path_too_long",
                           "first_units_too_many", "first_unit_too_long", "handover_too_large") + CAPS_50,
             "ready_unit": CAPS_50, "resume_unit": CAPS_50, "reopen_unit": CAPS_50}
 
@@ -924,7 +924,7 @@ CODES_50 = {"record_decision": ("wave_or_intent", "intent_unknown", "kind_not_fo
 def before_50(s):
     b = json.loads(json.dumps(s))
     b["version"] = 49
-    for name in ("wave_mode", "wave_line", "wave_key"):
+    for name in ("wave_mode", "wave_line", "wave_selector"):
         del b["value_types"][name]
     for name in HANDOVER_50:
         del b["object_types"]["wave"]["properties"][name]
@@ -1474,7 +1474,7 @@ for i, (family, author_family) in enumerate([("openai", "bot"), ("bot", "dependa
                                  "family": family, "author_family": author_family}})
 
 # 26. work@50: the role design_lead; record_decision names a wave or an intent, and as design_lead records only a
-# departure or a choice where the design is silent; open_wave takes the handover of a wave (wave_key, mode, line,
+# departure or a choice where the design is silent; open_wave takes the handover of a wave (selector, mode, line,
 # close_bar, stop_condition, baseline, write_paths, first_units) in bounds, refuses a mode that disagrees with
 # plan_digest, and refuses wave_over_cap past the cap of its class (sql_wave_cap_room: platform standing 2, platform
 # compiled 1, domain 1, counting the waves not done with a unit ready or running, blocked ones too) and
@@ -1485,7 +1485,7 @@ plan_50 = ok(["schema", "plan", str(SCHEMA)])
 assert plan_50["breaking"] is False and plan_50["uncovered"] == [], plan_50
 assert all(c["breaking"] is False for c in plan_50["changes"]), plan_50
 pointers_50 = {c["pointer"] for c in plan_50["changes"]}
-for added in (["/value_types/" + n for n in ("wave_mode", "wave_line", "wave_key")]
+for added in (["/value_types/" + n for n in ("wave_mode", "wave_line", "wave_selector")]
               + ["/object_types/wave/properties/" + n for n in HANDOVER_50] + ["/object_types/decision/properties/intent"]
               + ["/functions/" + n for n in ADDED_50] + ["/action_types/" + n for n in CODES_50] + ["/grants"]):
     assert added in pointers_50, (added, plan_50)
@@ -1542,16 +1542,16 @@ def wave_p(key, number, paths, mode="standing", line="platform", **extra):
 odd = dict(handover("rehearsal-odd", ["a/**", "b"]), close_bar="x|y\\z é", stop_condition="<!--a-->", baseline="l1\r\nl2\nl3")
 assert fn("sql_handover_bytes", odd, None) == handover_bytes(odd) > sum(len(", ".join(v) if isinstance(v, list) else v) for v in odd.values())
 
-# Each member is required, each text is at most 500 bytes, wave_key, mode and line hold their forms.
+# Each member is required, each text is at most 500 bytes, selector, mode and line hold their forms.
 good = wave_p("rehearsal-p1", 21, ["src/p1/**"])
 for member in HANDOVER_50:
     as_role("lead", "open_wave", "p-miss-" + member, {k: v for k, v in good.items() if k != member}, "invalid_parameter")
 for member in ("close_bar", "stop_condition", "baseline"):
     as_role("lead", "open_wave", "p-long-" + member, dict(good, **{member: "x" * 501}), "invalid_parameter")
-for member, value in (("wave_key", "rehearsal p1"), ("wave_key", "r|1"), ("wave_key", "r" * 81), ("wave_key", ""),
+for member, value in (("selector", "rehearsal p1"), ("selector", "r|1"), ("selector", "r" * 81), ("selector", ""),
                       ("mode", "rolling"), ("line", "both"), ("write_paths", ["/abs/**"]), ("first_units", [""])):
     as_role("lead", "open_wave", "p-form-%s-%d" % (member, len(str(value))), dict(good, **{member: value}), "invalid_parameter")
-lead_refused("open_wave", "p-key-differs", dict(good, wave_key="rehearsal-p9"), "wave_key_differs")
+lead_refused("open_wave", "p-key-differs", dict(good, selector="rehearsal-p9"), "selector_differs")
 lead_refused("open_wave", "p-mode-compiled", dict(good, mode="compiled"), "mode_disagrees_plan")
 lead_refused("open_wave", "p-mode-standing", dict(good, plan_digest="b" * 64), "mode_disagrees_plan")
 
@@ -1570,7 +1570,7 @@ lead_refused("open_wave", "p-handover", escaped, "handover_too_large")
 assert handover_bytes(bound) == 3400 and fn("sql_handover_bytes", {k: bound[k] for k in HANDOVER_50}, None) == 3400
 apply("open_wave", "p4-open", bound)
 p4 = fields_of(oid("wave", "rehearsal-p4"))
-assert (p4["wave_key"], p4["mode"], p4["line"], p4["write_paths"], p4["first_units"]) == ("rehearsal-p4", "standing", "platform", paths, firsts), p4
+assert (p4["selector"], p4["mode"], p4["line"], p4["write_paths"], p4["first_units"]) == ("rehearsal-p4", "standing", "platform", paths, firsts), p4
 
 # Three idle standing waves open beside the active rehearsal-7: opening makes no wave active.
 apply("open_wave", "p1-open", good)

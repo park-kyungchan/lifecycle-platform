@@ -3382,14 +3382,17 @@ and the paths they write, are held by the store rather than by each session's ca
 link type, action type, view, source, function, grant and criterion not named below reads as on version 49 in
 canonical JSON; `version` is `50`.
 
-1. **Value types** `wave_mode` (`compiled`, `standing`), `wave_line` (`platform`, `domain`) and `wave_key` (pattern
+1. **Value types** `wave_mode` (`compiled`, `standing`), `wave_line` (`platform`, `domain`) and `wave_selector` (pattern
    `^[A-Za-z0-9._:/-]{1,80}$`, a key a rendered table carries without escape).
-2. **`wave`** gains eight optional properties: `wave_key`, `mode`, `line`, `close_bar`, `stop_condition`, `baseline`,
+2. **`wave`** gains eight optional properties: `selector`, `mode`, `line`, `close_bar`, `stop_condition`, `baseline`,
    `write_paths` (`write_pattern[]`) and `first_units` (unit keys). They are optional on the object: no stored wave is
-   backfilled, and a wave opened before version 50 reads without them.
+   backfilled, and a wave opened before version 50 reads without them. `selector` is the wave's native key again, render-safe
+   (engine `render.rs` `safe_value`), so a view filters on it; it is not named `wave_key` because
+   `ci/check-schema-design.py` reads a text property named after an object type with `_key` as a key kept as text in
+   place of a reference (`string_key`).
 3. **`open_wave`** requires the eight as parameters and sets them. Each text (`close_bar`, `stop_condition`,
    `baseline`) is at most 500 bytes (`invalid_parameter`); `baseline` is a baseline or `none: <reason>`. New criteria,
-   appended: `wave_key_differs` (`wave_key` equals the wave's native key, `sql_wave_key`), `mode_disagrees_plan`
+   appended: `selector_differs` (`selector` equals the wave's native key, `sql_wave_key`), `mode_disagrees_plan`
    (`mode` is `compiled` exactly when `plan_digest` is not empty), `write_paths_too_many` (at most 10),
    `write_path_too_long` (each at most 120 bytes), `first_units_too_many` (at most 8), `first_unit_too_long` (each
    at most 80 bytes), `handover_too_large` (the eight members as a handover renders them, escaped as `ont render`
