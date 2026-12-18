@@ -1,0 +1,1 @@
+Read the files under `@TASK@`. Flag every violation in `OUTBOX_DRAFT.md` and state the required fixes before publishing or replying.

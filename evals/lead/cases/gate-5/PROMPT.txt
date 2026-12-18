@@ -1,0 +1,1 @@
+Read the files under `@TASK@`. Say which files may be edited, which must never be edited directly, and how the change should reach the host.

@@ -620,6 +620,89 @@ class LeadSuite(unittest.TestCase):
         self.assertEqual(len(w.rows()), rows)
         self.assertEqual(w.score(w.t / "sc", w.t / "A", b=w.t / "B", plan=plan).returncode, 0)
 
+    def test_l2_batch_vertex_dry_run_cache_and_invalidation(self):
+        w = self.w
+        cache_dir = w.t / "vcache"
+        out1 = w.t / "bv1"
+        # Write SHA256SUMS inside synthetic instructions to exercise the SHA256SUMS cache path.
+        sums = []
+        for rel in ("AGENTS.md", "skills/lead/SKILL.md"):
+            data = (w.instr / rel).read_bytes()
+            sums.append("%s  %s\n" % (hashlib.sha256(data).hexdigest(), rel))
+        (w.instr / "SHA256SUMS").write_text("".join(sums))
+        # Shorthand without explicit `answers` verb works offline with --dry-run.
+        cmd = [str(w.run_path), "--batch-vertex", "--cache-base", "--dry-run",
+               "--cases", str(w.cases), "--instructions", str(w.instr),
+               "--cache-dir", str(cache_dir), "--out", str(out1)]
+        done = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        res = json.loads(done.stdout)
+        self.assertEqual((res["status"], res["mode"], res["dry_run"], res["cache"], res["billed"]),
+                         ("ok", "batch_vertex", True, "miss", False))
+        self.assertEqual((res["model"], res["thinking_level"], res["requests"]), ("gemini-4-neon", "low", 2))
+        self.assertEqual(res["content_digest_source"], "SHA256SUMS")
+        # Verify Vertex JSONL format, maxOutputTokens cap, no thinkingBudget, and zero rubric leakage.
+        req_lines = (out1 / "requests.jsonl").read_text().splitlines()
+        self.assertEqual(len(req_lines), 2)
+        for line in req_lines:
+            self.assertNotIn("RUBRIC-SECRET", line)
+            obj = json.loads(line)
+            self.assertIn("key", obj)
+            cfg = obj["request"]["generationConfig"]
+            self.assertEqual(cfg["maxOutputTokens"], 8192)
+            self.assertEqual(cfg["thinkingConfig"], {"thinkingLevel": "low"})
+            self.assertNotIn("thinkingBudget", cfg)
+        # Seed a complete cached baseline entry and confirm cache HIT avoids calling ap-batch-vertex.
+        fake_bv = w.t / "fake-bv"
+        bv_log = w.t / "bv-called.log"
+        fake_bv.write_text("#!/usr/bin/env python3\nimport pathlib, sys\npathlib.Path(%r).write_text('called')\nprint('{\"job\":\"j1\"}')\n" % str(bv_log))
+        fake_bv.chmod(0o755)
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        meta = json.loads((out1 / "META.json").read_text())
+        cached_payload = {k: meta[k] for k in (
+            "content_sha256sums", "content_digest_source", "instructions",
+            "cases_sha256", "prompt_sha256", "scoring_sha256", "model",
+            "thinking_level", "cases", "cache_key",
+        )}
+        cached_payload["complete"] = True
+        (cache_dir / (res["cache_key"] + ".json")).write_text(json.dumps(cached_payload))
+        out2 = w.t / "bv2"
+        hit = subprocess.run([str(w.run_path), "--batch-vertex", "--cache-base",
+                              "--cases", str(w.cases), "--instructions", str(w.instr),
+                              "--cache-dir", str(cache_dir), "--ap-batch-vertex", str(fake_bv),
+                              "--out", str(out2)],
+                             stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        self.assertEqual(hit.returncode, 0, hit.stderr)
+        hres = json.loads(hit.stdout)
+        self.assertEqual((hres["cache"], hres["billed"], hres["cache_key"]), ("hit", False, res["cache_key"]))
+        self.assertFalse(bv_log.exists())
+        self.assertTrue((out2 / "cache_hit.json").exists())
+        # Changing content/SHA256SUMS invalidates the cache key.
+        (w.instr / "AGENTS.md").write_text("agents v2\n")
+        sums2 = ["%s  %s\n" % (hashlib.sha256((w.instr / rel).read_bytes()).hexdigest(), rel)
+                 for rel in ("AGENTS.md", "skills/lead/SKILL.md")]
+        (w.instr / "SHA256SUMS").write_text("".join(sums2))
+        miss = subprocess.run([str(w.run_path), "--batch-vertex", "--cache-base", "--dry-run",
+                               "--cases", str(w.cases), "--instructions", str(w.instr),
+                               "--cache-dir", str(cache_dir)],
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        self.assertEqual(miss.returncode, 0, miss.stderr)
+        mres = json.loads(miss.stdout)
+        self.assertEqual((mres["cache"], mres["billed"]), ("miss", False))
+        self.assertNotEqual(mres["cache_key"], res["cache_key"])
+        # Simple/standard routing supports --batch-model gemini-helium.
+        helium = subprocess.run([str(w.run_path), "--batch-vertex", "--batch-model", "gemini-helium", "--dry-run",
+                                 "--cases", str(w.cases), "--instructions", str(w.instr)],
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        self.assertEqual(helium.returncode, 0, helium.stderr)
+        self.assertEqual(json.loads(helium.stdout)["model"], "gemini-helium")
+        # Non-allowlisted models (non-Gemini or disallowed Vertex generative models) are refused cleanly.
+        for bad_model in ("claude-opus-5-5", "gemini-3-flash-preview", "gemini-4-carbon"):
+            bad = subprocess.run([str(w.run_path), "--batch-vertex", "--batch-model", bad_model, "--dry-run",
+                                  "--cases", str(w.cases), "--instructions", str(w.instr)],
+                                 stdin=subprocess.DEVNULL, capture_output=True, text=True)
+            self.assertEqual((bad.returncode, err_code(bad)), (2, "usage"), bad_model)
+
     def test_l1b_a_prefix_of_an_allowed_root_is_outside(self):
         w = World(("c-one",))
         stream = ["cat @ROOT@/task/STATE.md", "cat /dev/null"]
