@@ -4087,11 +4087,7 @@ fn collect_pass_members(rec: &Value, is_rollback: bool) -> Vec<PassMember> {
             let name = allow_installer_name(row["name"].as_str().unwrap_or(""));
             let exit = row["exit"].as_i64();
             let icode = row["code"].as_str().unwrap_or("");
-            let row_failed = match (name, exit) {
-                (_, Some(0)) => false,
-                ("etc-check", Some(1)) => false,
-                _ => true,
-            };
+            let row_failed = !matches!((name, exit), (_, Some(0)) | ("etc-check", Some(1)));
             let row_reason = if !row_failed {
                 "ok".to_owned()
             } else if !icode.is_empty() {
