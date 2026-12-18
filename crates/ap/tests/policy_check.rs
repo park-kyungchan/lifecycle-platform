@@ -1083,12 +1083,12 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
         "{answer}"
     );
     let p: Value = serde_json::from_slice(bytes).unwrap();
-    // The Lead's preference: claude opus first, then agy gemini-helium-high.
+    // The Lead's preference: agy gemini-helium-high first (AI Ultra x20), then claude opus.
     let lead = ap::policy::scheduling(&p).unwrap().unwrap();
     let pair = |c: &str, m: &str| (c.to_owned(), m.to_owned());
     assert_eq!(
         lead,
-        [pair("claude", "opus"), pair("agy", "gemini-helium-high")]
+        [pair("agy", "gemini-helium-high"), pair("claude", "opus")]
     );
     // Multi-provider allowed models (codex, agy, claude sonnet/opus/haiku), no *-xhigh, no fable.
     // opus is allowed as the cross-family top-tier verifier/reviewer of agy work (user's word, 2026-12-08).
@@ -1275,14 +1275,14 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
     assert!(r.guarded.contains(&"engine/**".to_owned()));
     // Multi-provider quota_routing tiers (large + medium), all efforts <= high.
     assert_eq!(p["quota_routing"]["min_remaining_percent"], json!(15));
-    // Claude only: each tier keeps its claude entry alone.
+    // AGY-first quota_routing tiers (codex/claude stay behind agy for shared cross-family/others_short pool checks).
     assert_eq!(
         p["quota_routing"]["tiers"],
         json!({
             "large": [
-                {"runtime": "claude", "model": "opus", "effort": "high"},
                 {"runtime": "agy", "model": "gemini-helium-high", "effort": "high"},
-                {"runtime": "codex", "model": "gpt-6.2-sol", "effort": "high"}
+                {"runtime": "codex", "model": "gpt-6.2-sol", "effort": "high"},
+                {"runtime": "claude", "model": "opus", "effort": "high"}
             ],
             "medium": [
                 {"runtime": "agy", "model": "gemini-helium-medium", "effort": "medium"},
