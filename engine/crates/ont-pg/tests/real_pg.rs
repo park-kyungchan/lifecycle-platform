@@ -721,3 +721,254 @@ fn length_cast_blob_and_first_units_valid_on_real_pg() {
         );
     }
 }
+
+fn search_release(key: &str, status: &str, replaces: Option<&str>) -> Edit {
+    let mut fields = BTreeMap::from([
+        ("status".to_string(), Knowledge::Value(json!(status))),
+        ("created_at".to_string(), Knowledge::Value(json!(10))),
+    ]);
+    if let Some(prev) = replaces {
+        fields.insert(
+            "replaces".to_string(),
+            Knowledge::Value(json!({
+                "object_type": "search_release",
+                "namespace": namespace(),
+                "native_key": prev,
+            })),
+        );
+    }
+    Edit {
+        object_type: "search_release".into(),
+        key: key.into(),
+        scope: scope(),
+        observation: Observation {
+            revision: "r1".into(),
+            source_revision: "src-r1".into(),
+            observed_at: 10,
+            fresh_until: 20,
+            change: Change::Initial,
+            supersedes: None,
+            coverage: Coverage::Complete,
+            fields,
+            lineage: Lineage {
+                artifact_sha256: "a".repeat(64),
+                pointer: "/0".into(),
+            },
+        },
+        ingested_at: 30,
+    }
+}
+
+// spec: specs/ont/store-pg.md#R15
+// spec: specs/ont/store-pg.md#R17
+#[test]
+fn materialized_cte_matches_sqlite_and_cuts_subplan_loops() {
+    let Some(db) = database() else { return };
+    let bytes = corpus_bytes();
+    let schema = Schema::parse(&bytes).unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "ont_pg_cte_match_{}_{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut lite_store = ont_sql::Store::open(&dir).unwrap();
+    lite_store.install_schema(&bytes, &install()).unwrap();
+    let mut pg_store = PgStore::open(db.config()).unwrap();
+    pg_store.install_schema(&bytes, &install()).unwrap();
+
+    let edits = [
+        search_release("rel-1", "published", None),
+        search_release("rel-2", "published", Some("rel-1")),
+        search_release("rel-3", "draft", Some("rel-2")),
+    ];
+    lite_store
+        .write(DOMAIN, |w| {
+            for e in &edits {
+                w.append(e)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    pg_store
+        .write(DOMAIN, |w| {
+            for e in &edits {
+                w.append(e)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let lite_snap = lite_store.snapshot(DOMAIN).unwrap();
+    let pg_snap = pg_store.snapshot(DOMAIN).unwrap();
+    let def = &schema.functions["served_releases"];
+    for args in [
+        BTreeMap::new(),
+        BTreeMap::from([(
+            "except".to_string(),
+            json!({
+                "object_type": "search_release",
+                "namespace": namespace(),
+                "native_key": "rel-2"
+            }),
+        )]),
+    ] {
+        let a = lite_snap.run_select(&schema, def, &args, 100).unwrap();
+        let b = pg_snap.run_select(&schema, def, &args, 100).unwrap();
+        assert_eq!(a, b, "served_releases mismatch for {args:?}");
+    }
+
+    // Verify NULL, empty, ORDER BY, and LIMIT 1 subquery semantics match SQLite.
+    let lim_sql = "SELECT r._key, coalesce((SELECT newer._key FROM object_search_release AS newer WHERE json_extract(newer.replaces, '$.native_key') = r._key ORDER BY newer._key ASC LIMIT 1), '') AS next_rel FROM object_search_release AS r ORDER BY r._key ASC";
+    let mut lim_def = def.clone();
+    lim_def.sql = lim_sql.into();
+    lim_def.parameters.clear();
+    assert_eq!(
+        lite_snap
+            .run_select(&schema, &lim_def, &BTreeMap::new(), 100)
+            .unwrap(),
+        pg_snap
+            .run_select(&schema, &lim_def, &BTreeMap::new(), 100)
+            .unwrap()
+    );
+
+    let mut conn = db.conn();
+    let order: Vec<String> = def.parameters.keys().cloned().collect();
+    let translated = translate_select(&schema, "corpus", &def.sql, &order).unwrap();
+    assert!(
+        translated
+            .sql
+            .starts_with("WITH \"_ont_cte_0\" AS MATERIALIZED "),
+        "{}",
+        translated.sql
+    );
+    let plan_rows = conn
+        .query(&format!("EXPLAIN {}", translated.sql), &[PgParam::null(25)])
+        .unwrap();
+    let plan: String = plan_rows
+        .rows
+        .iter()
+        .filter_map(|r| r.get(0))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(plan.contains("CTE _ont_cte_0"), "{plan}");
+    assert!(plan.contains("CTE Scan on _ont_cte_0"), "{plan}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// spec: specs/ont/store-pg.md#R17
+#[test]
+fn pk_pinned_subquery_uses_partition_pkey() {
+    let Some(db) = database() else { return };
+    let bytes = corpus_bytes();
+    let schema = Schema::parse(&bytes).unwrap();
+    let mut store = PgStore::open(db.config()).unwrap();
+    store.install_schema(&bytes, &install()).unwrap();
+    store
+        .write(DOMAIN, |w| {
+            w.append(&search_release("rel-pk", "published", None))
+        })
+        .unwrap();
+    let mut conn = db.conn();
+    conn.batch_execute("SET enable_seqscan = off").unwrap();
+    let sql = "SELECT (SELECT r.status FROM object_search_release AS r WHERE r._key = :k LIMIT 1), (SELECT r2.status FROM object_search_release AS r2 WHERE r2._key = :k LIMIT 1)";
+    let translated = translate_select(&schema, "corpus", sql, &["k".to_string()]).unwrap();
+    assert!(!translated.sql.starts_with("WITH "), "{}", translated.sql);
+    let plan_rows = conn
+        .query(
+            &format!("EXPLAIN {}", translated.sql),
+            &[PgParam::text("rel-pk")],
+        )
+        .unwrap();
+    let plan: String = plan_rows
+        .rows
+        .iter()
+        .filter_map(|r| r.get(0))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!plan.contains("_ont_cte_"), "{plan}");
+    assert!(
+        plan.contains("heads_t_search_release_pkey") || plan.contains("Index Scan"),
+        "{plan}"
+    );
+}
+
+// spec: specs/ont/store-pg.md#R14
+// spec: specs/ont/store-pg.md#R17
+#[test]
+fn reader_role_reads_materialized_cte_view_only() {
+    let Some(env) = Env::read() else { return };
+    let reader = format!(
+        "ont_pg_rdr_{}_{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    struct DropRole {
+        env: Env,
+        role: String,
+    }
+    impl Drop for DropRole {
+        fn drop(&mut self) {
+            if let Ok(mut c) = PgConn::connect(&self.env.wire(&self.env.database)) {
+                let _ = c.batch_execute(&format!("DROP ROLE IF EXISTS \"{}\"", self.role));
+            }
+        }
+    }
+    let _guard = DropRole {
+        env: Env {
+            host: env.host.clone(),
+            port: env.port,
+            user: env.user.clone(),
+            password: env.password.clone(),
+            database: env.database.clone(),
+        },
+        role: reader.clone(),
+    };
+    let db = TestDb::create(env);
+    let mut admin = db.conn();
+    admin
+        .batch_execute(&format!("CREATE ROLE \"{reader}\" NOLOGIN"))
+        .unwrap();
+
+    let bytes = corpus_bytes();
+    let schema = Schema::parse(&bytes).unwrap();
+    let domain = PgDomain {
+        name: DOMAIN.to_string(),
+        pg_schema: "corpus".to_string(),
+        reader_role: Some(reader.clone()),
+    };
+    let mut store =
+        PgStore::open(PgStoreConfig::with_domains(db.wire(), vec![domain]).unwrap()).unwrap();
+    store.install_schema(&bytes, &install()).unwrap();
+    store
+        .write(DOMAIN, |w| {
+            w.append(&search_release("rel-1", "published", None))?;
+            w.append(&search_release("rel-2", "published", Some("rel-1")))
+        })
+        .unwrap();
+
+    let def = &schema.functions["served_releases"];
+    let order: Vec<String> = def.parameters.keys().cloned().collect();
+    let translated = translate_select(&schema, "corpus", &def.sql, &order).unwrap();
+    assert!(
+        translated
+            .sql
+            .starts_with("WITH \"_ont_cte_0\" AS MATERIALIZED "),
+        "{}",
+        translated.sql
+    );
+
+    let mut conn = db.conn();
+    conn.batch_execute(&format!("SET ROLE \"{reader}\""))
+        .unwrap();
+    let rows = conn.query(&translated.sql, &[PgParam::null(25)]).unwrap();
+    assert_eq!(rows.rows[0].get(0), Some("1"));
+    let denied = conn.query("SELECT 1 FROM corpus.heads LIMIT 1", &[]);
+    assert_eq!(denied.unwrap_err().sqlstate.as_deref(), Some("42501"));
+    conn.batch_execute("RESET ROLE").unwrap();
+    drop(conn);
+    drop(store);
+    drop(admin);
+    drop(db);
+}

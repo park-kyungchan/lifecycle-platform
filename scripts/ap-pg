@@ -687,7 +687,7 @@ def main(argv):
         if len(args) != 1:
             emit({"ok": False, "verb": verb, "error": "usage", "usage": USAGE})
             return 2
-        if not SCRATCH_NAME.match(args[0]):
+        if not SCRATCH_NAME.fullmatch(args[0]):
             emit({"ok": False, "verb": verb, "error": "name_refused",
                   "detail": "a scratch database is rehearse_ then 1 to 54 of [a-z0-9_]"})
             return 2

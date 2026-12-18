@@ -15,8 +15,9 @@ Steps, each one JSON line {"step", "ok", "ms", ...} on stdout:
   source     the copy of the backup (0400) and a writable copy of it for the SQLite timings
   create     ap-pg scratch-create rehearse_<stamp>
   install    ont-pg-corpus install-ddl: the work schema's DDL into the empty schema work_install
-  copy       ont-pg-corpus sync-and-bench --runs 1: the six tables into the schema work (copy.ms)
+  copy       ont-pg-corpus sync-and-bench --runs <n>: the six tables into the schema work (copy.ms), JSON saved
   verify     its reconcile: rows, count and SHA-256 of each type's heads, highest keys, history SHA-256 equal
+  bench_gate ont-pg-corpus bench-gate on sync-and-bench.json (max(1.5 x SQLite median, +15 ms), continues on fail)
   export     ont-pg-corpus export: PostgreSQL to a new SQLite file at one REPEATABLE READ snapshot, verified equal
   dump       pg_dump -Fc of the scratch database
   restore    pg_restore into rehearse_<stamp>_restore, then an export of it verified equal to the source
@@ -25,11 +26,12 @@ Steps, each one JSON line {"step", "ok", "ms", ...} on stdout:
              ap work pass that starts nothing (a scratch policy: units directory under the scratch directory, work.pages
              0, no repositories and a quota floor no host meets; systemd-run on PATH is a stub that records and
              exits 1, systemctl one that passes only reading verbs), one ont action apply of record_check_run (an
-             action whose effect is a check_run of the work domain) and one ont search of units
+             action whose effect is a check_run of the work domain) and one ont search of units; a PostgreSQL command
+             refusal or non-zero exit records pass false and continues timing the remaining commands
   cleanup    scratch-drop of both databases and removal of the scratch directory (kept with --keep), also on failure
-The last line is {"ok", "steps", "gate": [{"command", "sqlite_ms", "pg_ms", "limit_ms", "pass"}], "load_1m"}, each
-time a median and the limit max(1.5 x SQLite median, SQLite median + 15 ms). Exit 0 when every step and gate holds, 1
-when a gate fails, 2 on usage or a failed step (the rest is then skipped; cleanup still runs).
+The last line is {"ok", "steps", "gate": [{"command", "sqlite_ms", "pg_ms", "limit_ms", "pass"}], "functions_gate",
+"load_1m"}, each time a median and the limit max(1.5 x SQLite median, SQLite median + 15 ms). Exit 0 when every step
+and gate holds, 1 when a gate fails, 2 on usage or a failed step (the rest is then skipped; cleanup still runs).
 
 Environment: AP_REHEARSE_BACKUP_DIR (where the default backup is looked for), AP_REHEARSE_SOCKET (default
 /run/ap-pg/socket), AP_REHEARSE_AP_PG (default ap-pg beside this script), AP_PG_CONTAINER (default ap-pg), TMPDIR (the
@@ -178,10 +180,12 @@ class Rehearsal:
         self.created = []
         self.steps = []
         self.gate = []
+        self.fn_gate = None
         self.source_dir = os.path.join(root, "source")
         self.lite_dir = os.path.join(root, "sqlite")
         self.pg_dir = os.path.join(root, "pg")
         self.bin_dir = os.path.join(root, "bin")
+        self.sync_json = os.path.join(root, "sync-and-bench.json")
         self.started_log = os.path.join(root, "systemd-run.log")
         self.refused_log = os.path.join(root, "systemctl-refused.log")
         env = {k: v for k, v in os.environ.items() if k not in DROPPED_ENV}
@@ -275,8 +279,10 @@ class Rehearsal:
 
     def copy(self):
         cp, wall = self.call("copy", self.corpus("sync-and-bench", self.db,
-                                                  ["--sqlite-dir", self.source_dir, "--runs", "1"]), LONG)
+                                                  ["--sqlite-dir", self.source_dir, "--runs", str(self.opts["runs"])]),
+                             LONG)
         a = self.answer("copy", cp)
+        write(self.sync_json, json.dumps(a, separators=(",", ":")) + "\n")
         copied = a.get("copy") or {}
         self.step("copy", "ms" in copied, copied.get("ms", wall), rows=copied.get("rows"), wall_ms=wall,
                   **({} if "ms" in copied else {"error": first_line(cp.stderr) or "no copy"}))
@@ -288,6 +294,23 @@ class Rehearsal:
                   sequences=sums.get("sequences"), history_sha256=sums.get("history_sha256"),
                   heads=len(sums.get("heads") or {}), tables=sums.get("tables"),
                   **({} if ok else {"error": first_line(cp.stderr) or "the copy and its source differ"}))
+
+    def bench_gate(self):
+        cp, wall = self.call("bench_gate", ["ont-pg-corpus", "bench-gate", "--input", self.sync_json], SHORT)
+        if cp.returncode not in (0, 1):
+            raise Failure("bench_gate",
+                          f"bench-gate exit {cp.returncode}: {first_line(cp.stderr) or first_line(cp.stdout)}")
+        g = self.answer("bench_gate", cp)
+        if not isinstance(g.get("ok"), bool) or any(k not in g for k in ("checked", "passed", "failed", "failures")):
+            raise Failure("bench_gate", "bench-gate answer lacks required gate fields")
+        self.fn_gate = g
+        self.step("bench_gate", True, wall, **{
+            "pass": g["ok"],
+            "checked": g["checked"],
+            "passed": g["passed"],
+            "failed": g["failed"],
+            "failures": g["failures"],
+        })
 
     def export(self, step, database, to):
         os.mkdir(os.path.dirname(to), 0o700)
@@ -370,36 +393,60 @@ class Rehearsal:
             raise Failure(step, f"{argv[0]} ran out of {SHORT} seconds") from None
         ms = ms_since(start)
         where = f"{command} on {backend}, run {i}"
+        if command == "ap work":
+            for log, what in ((self.started_log, "systemd-run"), (self.refused_log, "systemctl")):
+                if os.path.exists(log) and os.path.getsize(log):
+                    raise Failure(step, f"{where}: {what} was called: {first_line(open(log, 'rb').read())}")
         if cp.returncode != 0:
+            if backend == "pg":
+                detail = f"exit {cp.returncode}: {first_line(cp.stdout) or first_line(cp.stderr)}"
+                try:
+                    last = json.loads(cp.stdout.decode("utf-8").strip().splitlines()[-1])
+                    if isinstance(last, dict) and last.get("status") == "refused":
+                        detail = f"refused {last.get('code')}"
+                except (ValueError, IndexError, UnicodeDecodeError):
+                    pass
+                return None, detail
             raise Failure(step, f"{where}: exit {cp.returncode} {first_line(cp.stdout) or first_line(cp.stderr)}")
         a = self.answer(step, cp)
         if a.get("status") == "refused":
+            if backend == "pg":
+                return None, f"refused {a.get('code')}"
             raise Failure(step, f"{where}: refused {a.get('code')}")
         if command == "ap work":
             if not isinstance(a.get("started"), list):
                 raise Failure(step, f"{where}: not a pass: {json.dumps(a)[:200]}")
             if a["started"]:
                 raise Failure(step, f"{where}: the pass started {json.dumps(a['started'])[:200]}")
-            for log, what in ((self.started_log, "systemd-run"), (self.refused_log, "systemctl")):
-                if os.path.exists(log) and os.path.getsize(log):
-                    raise Failure(step, f"{where}: {what} was called: {first_line(open(log, 'rb').read())}")
-        return ms
+        return ms, None
 
     def times(self):
         runs = self.opts["runs"]
         for command in COMMANDS:
             start = time.monotonic()
-            spent = {b: [self.timed(command, b, i) for i in range(1, runs + 1)] for b in ("sqlite", "pg")}
-            lite = round(statistics.median(spent["sqlite"]), 1)
-            pg = round(statistics.median(spent["pg"]), 1)
+            lite_ms, pg_ms, refusals = [], [], []
+            for i in range(1, runs + 1):
+                ms, _ = self.timed(command, "sqlite", i)
+                lite_ms.append(ms)
+            for i in range(1, runs + 1):
+                ms, ref = self.timed(command, "pg", i)
+                pg_ms.append(ms)
+                if ref is not None:
+                    refusals.append(ref)
+            lite = round(statistics.median(lite_ms), 1)
             limit = round(max(1.5 * lite, lite + 15), 1)
-            row = {"command": command, "sqlite_ms": lite, "pg_ms": pg, "limit_ms": limit, "pass": pg <= limit}
+            if refusals:
+                row = {"command": command, "sqlite_ms": lite, "pg_ms": None, "limit_ms": limit,
+                       "pass": False, "refused": refusals[0]}
+            else:
+                pg = round(statistics.median(pg_ms), 1)
+                row = {"command": command, "sqlite_ms": lite, "pg_ms": pg, "limit_ms": limit, "pass": pg <= limit}
             self.gate.append(row)
             extra = {"action": ACTION} if command == "ont action apply" else {}
             if command == "ont search":
                 extra = {"query": SEARCH}
-            self.step(f"time {command}", True, ms_since(start), runs=runs, sqlite_runs_ms=spent["sqlite"],
-                      pg_runs_ms=spent["pg"], **row, **extra)
+            self.step(f"time {command}", True, ms_since(start), runs=runs, sqlite_runs_ms=lite_ms,
+                      pg_runs_ms=pg_ms, **row, **extra)
 
     def cleanup(self):
         start = time.monotonic()
@@ -472,6 +519,7 @@ def main(argv):
         r.create()
         r.install()
         r.copy()
+        r.bench_gate()
         r.export_back()
         r.dump_restore()
         r.times()
@@ -488,9 +536,9 @@ def main(argv):
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         signal.signal(signal.SIGHUP, signal.SIG_IGN)
         clean = r.cleanup()
-    gate_ok = all(g["pass"] for g in r.gate)
+    gate_ok = all(g["pass"] for g in r.gate) and bool(r.fn_gate and r.fn_gate.get("ok") is True)
     ok = failure is None and clean and gate_ok
-    final = {"ok": ok, "steps": r.steps, "gate": r.gate, "load_1m": load_1m()}
+    final = {"ok": ok, "steps": r.steps, "gate": r.gate, "functions_gate": r.fn_gate, "load_1m": load_1m()}
     if failure is not None:
         final["error"] = {"step": failure.step, "detail": failure.detail}
     elif not clean:
