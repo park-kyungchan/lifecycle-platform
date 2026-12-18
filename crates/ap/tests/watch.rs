@@ -212,6 +212,8 @@ struct F {
     /// `tailscale ssh` response for R33 (`Ok((exit, stdout))` or `Err(())` to hang/timeout).
     pc_ssh: Result<(i32, String), ()>,
     cloud_ssh: Option<Result<(i32, String), ()>>,
+    /// Simulated `sql_check_host(host="pc")` response (`None` => `active_holds: 0`).
+    pc_active_holds: Option<Result<u64, String>>,
     /// Extra environment variables visible via `System::environment()`.
     extra_env: Vec<(String, String)>,
     /// Virtual clock offset for fast timeout tests.
@@ -306,6 +308,7 @@ impl F {
             ont_version: ok(&format!("ont 0.1.0 {}\n", installed())),
             pc_ssh: Ok((0, format!("{}\n", sha("ont-binary\n")))),
             cloud_ssh: None,
+            pc_active_holds: None,
             extra_env: vec![],
             clock_offset: Cell::new(Duration::ZERO),
             advance_on_pause: Duration::ZERO,
@@ -783,6 +786,43 @@ impl F {
                     &json!({"status": "ok", "result": {"rows": rows, "withheld": 0, "skipped": 0,
                     "scan_limited": false, "continuation": null}}),
                 )
+            }
+            "fn" => {
+                assert_eq!(args, ["fn", "sql_check_host"]);
+                assert_eq!(input["parameters"]["host"], "pc");
+                match &self.pc_active_holds {
+                    Some(Err(code)) => {
+                        json_reply(false, &json!({"status": "refused", "code": code}))
+                    }
+                    Some(Ok(n)) => json_reply(
+                        true,
+                        &json!({
+                            "function": "sql_check_host",
+                            "answer": {
+                                "host": "pc",
+                                "declared": true,
+                                "answers": false,
+                                "free": false,
+                                "active_holds": n,
+                                "admitted": *n == 0
+                            }
+                        }),
+                    ),
+                    None => json_reply(
+                        true,
+                        &json!({
+                            "function": "sql_check_host",
+                            "answer": {
+                                "host": "pc",
+                                "declared": true,
+                                "answers": false,
+                                "free": false,
+                                "active_holds": 0,
+                                "admitted": true
+                            }
+                        }),
+                    ),
+                }
             }
             "action" if args == ["action", "batch", "--client", "ap"] => self.apply_batch(input),
             "action" => self.apply(input),
@@ -3122,6 +3162,7 @@ fn r19_a_pass_only_reads_and_writes_only_its_directory() {
             "systemctl" => assert!(a[0] == "show" || a[0] == "--failed", "{a:?}"),
             "ont" => assert!(
                 ["search", "log"].contains(&a[0].as_str())
+                    || a == ["fn", "sql_check_host"]
                     || a.starts_with(&["action".to_owned(), "apply".to_owned()]),
                 "{a:?}"
             ),
@@ -8718,4 +8759,86 @@ fn record_triage_match_opens_one_urgent_finding_per_credential() {
     ] {
         assert!(!all.contains(&leak), "leaked: {leak}");
     }
+}
+
+// spec: specs/ap/watch.md#R7
+// spec: specs/ap/watch.md#R30
+#[test]
+fn r30_pc_down_suppressed_by_active_host_hold_and_counts_pc_queue_timeout_reached() {
+    let mut f = F::quiet();
+    pc_policy(&mut f);
+    f.at(15);
+    let now = f.now();
+    put(
+        &mut f,
+        CHECKS_LOG,
+        &[checks_line(now - 600, "local", json!("pc_unreachable"))],
+    );
+    // 1. Active hold on host `pc` suppresses opening `pc down`.
+    f.pc_active_holds = Some(Ok(1));
+    let v = f.pass();
+    assert_eq!(v["opened"], json!([]), "{v}");
+    assert_eq!(v["detectors"]["host"]["signals"], json!(0));
+    // 2. Store read error (`unknown_function`) continues cleanly and opens `pc down`.
+    f.pc_active_holds = Some(Err("unknown_function".into()));
+    let v = f.pass();
+    assert_eq!(v["opened"], json!([pc_key()]), "{v}");
+    assert_eq!(f.finding(&pc_key())["state"], "open");
+    // 3. Active hold does not falsely close an already-open `pc down` finding.
+    f.at(20);
+    f.pc_active_holds = Some(Ok(1));
+    let v = f.pass();
+    assert_eq!(v["closed"], json!([]), "{v}");
+    assert_eq!(f.finding(&pc_key())["state"], "open");
+    // 4. `cloud_queue_timeout` never counts as a `pc down` reading (does not close `pc down`).
+    f.at(25);
+    let now = f.now();
+    f.pc_active_holds = Some(Ok(0));
+    put(
+        &mut f,
+        CHECKS_LOG,
+        &[
+            checks_line(now - 600, "local", json!("pc_unreachable")),
+            checks_line(now - 60, "local", json!("cloud_queue_timeout")),
+        ],
+    );
+    let v = f.pass();
+    assert_eq!(v["closed"], json!([]), "{v}");
+    assert_eq!(f.finding(&pc_key())["state"], "open");
+    // 5. `pc_queue_timeout` proves the probe answered (`reached`) and closes `pc down`.
+    f.at(30);
+    let now = f.now();
+    put(
+        &mut f,
+        CHECKS_LOG,
+        &[
+            checks_line(now - 600, "local", json!("pc_unreachable")),
+            checks_line(now - 30, "local", json!("pc_queue_timeout")),
+        ],
+    );
+    let v = f.pass();
+    assert_eq!(v["closed"], json!([pc_key()]), "{v}");
+    assert_eq!(f.finding(&pc_key())["state"], "closed");
+    // 6. Door line with `pc_queue_timeout` also counts as `reached` (re-check against unreachable).
+    f.at(35);
+    let now = f.now();
+    put(
+        &mut f,
+        CHECKS_LOG,
+        &[checks_line(now - 300, "local", json!("pc_unreachable"))],
+    );
+    put(
+        &mut f,
+        DOOR_LOG,
+        &[door_line(
+            now - 10,
+            0,
+            json!("check"),
+            Value::Null,
+            json!("pc_queue_timeout"),
+        )],
+    );
+    let v = f.pass();
+    assert_eq!(v["reopened"], json!([]), "{v}");
+    assert_eq!(f.finding(&pc_key())["state"], "closed");
 }
