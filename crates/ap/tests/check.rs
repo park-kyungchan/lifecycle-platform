@@ -1692,7 +1692,13 @@ fn r9_slot_queue_bounds_concurrency_sets_cargo_jobs_and_falls_back_on_queue_time
         w.s("pc/work")
     ));
     // Default CARGO_BUILD_JOBS comes from hosts.pc.cargo_jobs inside bwrap.
-    let out = w.ap(&[&d, "--", "sh", "-c", "echo \"jobs=${CARGO_BUILD_JOBS:-unset}\""]);
+    let out = w.ap(&[
+        &d,
+        "--",
+        "sh",
+        "-c",
+        "echo \"jobs=${CARGO_BUILD_JOBS:-unset}\"",
+    ]);
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert_eq!(lines(&out.stdout), ["jobs=4"]);
     // All 2 slots held: slot_wait_seconds=1 expires before the 30s timeout and falls back with pc_queue_timeout.
@@ -1714,7 +1720,10 @@ fn r9_slot_queue_bounds_concurrency_sets_cargo_jobs_and_falls_back_on_queue_time
     let r = w.records().pop().unwrap();
     assert_eq!(
         (&r["host"], &r["reason"]),
-        (&serde_json::json!("local"), &serde_json::json!("pc_queue_timeout"))
+        (
+            &serde_json::json!("local"),
+            &serde_json::json!("pc_queue_timeout")
+        )
     );
     assert_eq!(r["pc_cpus"], serde_json::json!(4));
     // Releasing one slot admits the next call immediately on PC.
@@ -1722,7 +1731,10 @@ fn r9_slot_queue_bounds_concurrency_sets_cargo_jobs_and_falls_back_on_queue_time
     let tree = w.tree();
     let out = w.ap(&[&d, "--timeout", "30", "--", "sh", "-c", "echo \"in $PWD\""]);
     assert_eq!(out.status.code(), Some(0), "{out:?}");
-    assert_eq!(lines(&out.stdout), [format!("in {}", tree.to_str().unwrap())]);
+    assert_eq!(
+        lines(&out.stdout),
+        [format!("in {}", tree.to_str().unwrap())]
+    );
     let r = w.records().pop().unwrap();
     assert_eq!(
         (&r["host"], &r["reason"]),
@@ -1774,7 +1786,10 @@ fn r12_sweep_uses_3d_ttl_64_key_lru_cap_and_15m_throttle() {
         let k = make_key(i, &format!("{} minutes ago", 80 - i));
         oldest.push(k);
     }
-    sh(&w.root, "touch -d '16 minutes ago' pc/work/used/.last-sweep");
+    sh(
+        &w.root,
+        "touch -d '16 minutes ago' pc/work/used/.last-sweep",
+    );
     let out = w.ap(&[&w.dir(), "--", "true"]);
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     // Throttled key (>3d) is removed now.
@@ -1790,7 +1805,10 @@ fn r12_sweep_uses_3d_ttl_64_key_lru_cap_and_15m_throttle() {
     // Oldest unlocked keys (stale 2d and earliest minutes) should have been evicted first.
     assert!(!work.join(format!("trees/{fresh_2d}")).exists());
     assert!(!work.join(format!("trees/{}", oldest[0])).exists());
-    assert!(work.join(format!("trees/{}", oldest[oldest.len() - 1])).exists());
+    assert!(
+        work.join(format!("trees/{}", oldest[oldest.len() - 1]))
+            .exists()
+    );
 }
 
 /// A command that reports failed tests on both streams, a line of each form, one name twice, with a
