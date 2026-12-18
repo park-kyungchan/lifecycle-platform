@@ -284,11 +284,9 @@ fn admitted(s: &impl System, path: &str) -> bool {
     {
         return false;
     }
-    AGY_BRAIN_PREFIXES.iter().any(|rel| {
-        under_account
-            .strip_prefix(rel)
-            .is_some_and(valid_rest)
-    })
+    AGY_BRAIN_PREFIXES
+        .iter()
+        .any(|rel| under_account.strip_prefix(rel).is_some_and(valid_rest))
 }
 fn require_none(r: &Value, k: &str) -> Result<(), Failure> {
     r.get(k).map_or(Ok(()), |_| Err(bad(k)))

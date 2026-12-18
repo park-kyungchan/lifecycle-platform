@@ -3514,7 +3514,6 @@ esac
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-
 // spec: specs/ap/request.md#R25
 #[test]
 fn r25_admits_agy_account_brain_transcripts_and_refuses_traversal() {
