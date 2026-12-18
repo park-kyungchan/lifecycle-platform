@@ -3854,6 +3854,123 @@ fn allow_installer_name(name: &str) -> &'static str {
     }
 }
 
+fn allow_installer_code(code: &str, exit: Option<i64>) -> String {
+    const ALLOWED: &[&str] = &[
+        // deliver.rs & end states
+        "installed",
+        "current",
+        "not_started",
+        "failed_restored",
+        "failed",
+        "unrecorded",
+        "refused",
+        "same",
+        "differs",
+        "dead_call",
+        "invalid_input",
+        "busy",
+        "attempt_running",
+        "fetch_failed",
+        "pair_differs",
+        "engine_differs",
+        "schema_differs",
+        "engine_missing",
+        "not_accepted",
+        "past_not_on_chain",
+        "suppressed",
+        "held_by_rollback",
+        "attempt_exists",
+        "attempts_exhausted",
+        "disk_low",
+        "build_busy",
+        "store_refused",
+        "store_unreadable",
+        "nothing_to_roll_back",
+        "schema_install_failed",
+        "migrate_failed",
+        "roles_install_failed",
+        "units_failed",
+        "units_host_differs",
+        "content_refused",
+        "content_failed_restored",
+        "engine_refused",
+        // scripts/install-ap.sh
+        "install_lock_unavailable",
+        "install_busy",
+        "install_dir_unusable",
+        "backup_dir_unusable",
+        "build_dir_unsafe",
+        "build_dir_unusable",
+        "install_requires_expected_commit",
+        "invalid_expected_commit",
+        "missing_cargo_target_dir",
+        "cargo_target_dir_not_absolute",
+        "cargo_target_dir_inside_repo",
+        "origin_main_unavailable",
+        "expected_not_origin_main",
+        "worktree_add_failed",
+        "build_failed",
+        "built_binary_missing",
+        "installed_sha_unavailable",
+        "backup_failed",
+        "install_failed",
+        "staged_version_mismatch",
+        "install_move_failed",
+        "installed_version_mismatch_restored",
+        "restore_failed",
+        "rollback_requires_before_file",
+        "rollback_source_missing",
+        "rollback_invalid_before_file",
+        "rollback_backup_hash_mismatch",
+        "rollback_install_failed",
+        "rollback_move_failed",
+        "unknown_mode",
+        "check_takes_no_arguments",
+        // host/scripts/install-etc.sh
+        "etc_root_invalid",
+        "target_not_regular",
+        "record_invalid",
+        "repository_invalid",
+        "tree_differs",
+        "commit_unknown",
+        "not_forward",
+        "history_unreadable",
+        "kept_exists",
+        "kept_failed",
+        "kept_unreadable",
+        "kept_invalid",
+        "kept_changed",
+        "staged_changed",
+        "readback_failed",
+        "verify_failed",
+        "guard_failed",
+        "model_list_requires_owner_request",
+        "qualification_requires_eval_run",
+        "missing_owner_request",
+        "source_missing",
+        "target_changed",
+        "usage",
+    ];
+    let is_numeric_exit = |p: &str| {
+        code.strip_prefix(p)
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    if ALLOWED.contains(&code)
+        || is_numeric_exit("etc_exit_")
+        || is_numeric_exit("engine_exit_")
+        || is_numeric_exit("migrate_exit_")
+        || is_numeric_exit("content_exit_")
+        || is_numeric_exit("installer_exit_")
+        || is_numeric_exit("exit_")
+    {
+        return code.to_owned();
+    }
+    match exit {
+        Some(n) => format!("installer_exit_{n}"),
+        None => "installer_failed".to_owned(),
+    }
+}
+
 fn checkout_member_name(path: &str) -> String {
     format!("checkout:{}", &digest(path.as_bytes())[..12])
 }
@@ -3938,25 +4055,29 @@ fn collect_pass_members(rec: &Value, is_rollback: bool) -> Vec<PassMember> {
     let (deliver_result, deliver_reason, deliver_detail) = if outcome_failed || end == "failed" {
         (
             "failed",
-            if code.is_empty() { end } else { code },
+            allow_installer_code(if code.is_empty() { end } else { code }, None),
             String::new(),
         )
     } else if matches!(end, "installed" | "current") {
-        ("ok", end, String::new())
+        ("ok", end.to_owned(), String::new())
     } else if end == "refused" && matches!(code, "busy" | "attempt_exists") {
-        ("skipped", code, String::new())
+        ("skipped", code.to_owned(), String::new())
     } else if end == "refused" && code == "invalid_input" {
         let field = rec["detail"]["field"].as_str().unwrap_or("");
-        ("failed", "invalid_input", allow_invalid_field(field).to_owned())
+        (
+            "failed",
+            "invalid_input".to_owned(),
+            allow_invalid_field(field).to_owned(),
+        )
     } else {
-        let reason = if code.is_empty() { end } else { code };
+        let reason = allow_installer_code(if code.is_empty() { end } else { code }, None);
         let detail = allow_why(rec["detail"]["why"].as_str().unwrap_or("")).to_owned();
         ("failed", reason, detail)
     };
     members.push(PassMember {
         member: "deliver".to_owned(),
         member_result: deliver_result,
-        reason_code: deliver_reason.to_owned(),
+        reason_code: deliver_reason,
         detail: deliver_detail,
     });
 
@@ -3974,7 +4095,7 @@ fn collect_pass_members(rec: &Value, is_rollback: bool) -> Vec<PassMember> {
             let row_reason = if !row_failed {
                 "ok".to_owned()
             } else if !icode.is_empty() {
-                icode.to_owned()
+                allow_installer_code(icode, exit)
             } else if let Some(n) = exit {
                 format!("exit_{n}")
             } else {
@@ -4088,14 +4209,24 @@ fn collect_pass_members(rec: &Value, is_rollback: bool) -> Vec<PassMember> {
                     .unwrap_or(""),
             );
             let (mr, rc) = if matches!(res, "same" | "installed") {
-                ("ok", res)
+                ("ok", res.to_owned())
             } else {
-                ("failed", if ecode.is_empty() { res } else { ecode })
+                let etc_exit = rec["installers"].as_array().and_then(|rows| {
+                    rows.iter()
+                        .find(|r| {
+                            matches!(r["name"].as_str(), Some("etc" | "etc-check"))
+                                && r["code"].as_str() == Some(ecode)
+                                && !ecode.is_empty()
+                        })
+                        .and_then(|r| r["exit"].as_i64())
+                });
+                let raw = if ecode.is_empty() { res } else { ecode };
+                ("failed", allow_installer_code(raw, etc_exit))
             };
             members.push(PassMember {
                 member: "etc".to_owned(),
                 member_result: mr,
-                reason_code: rc.to_owned(),
+                reason_code: rc,
                 detail: why.to_owned(),
             });
         } else {
