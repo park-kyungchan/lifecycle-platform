@@ -1040,7 +1040,7 @@ fn r3_check_is_admitted_for_its_three_roles_and_its_own_cwd_alone() {
         let (door, repo) = (f.door(), f.s("repo"));
         let r = f.request(role);
         let running = f.start(r, true);
-        let mut request = check_request(&repo, &["./check"]);
+        let mut request = check_request(&repo, &["./check", "content"]);
         request["reason"] = json!("a doubt");
         let (_, _, closing) = ask(&door, &request);
         // Each closing the stage runs here after carries a call (R4).
@@ -1052,9 +1052,8 @@ fn r3_check_is_admitted_for_its_three_roles_and_its_own_cwd_alone() {
         } else {
             assert_eq!(closing, Some(json!({"here": "pc_unreachable"})), "{role}");
             assert_eq!(calls(&running.t), "ping\n", "{role}");
-            // With its reason: a verifier's bare whole check is refused before its dir is read.
             for dir in [&other, &link] {
-                let mut request = check_request(dir, &["./check"]);
+                let mut request = check_request(dir, &["./check", "content"]);
                 request["reason"] = json!("a doubt");
                 let (_, _, closing) = ask(&door, &request);
                 let (closing, call) = split(closing);
@@ -1096,196 +1095,182 @@ fn check_client(t: &Path, door: &str, args: &[&str]) -> Output {
         .stdin(Stdio::null());
     forks::forking(|| c.output()).unwrap()
 }
-/// The refusal a verifier's bare whole check prints: one line of JSON on standard error.
-fn reason_required(stderr: &[u8]) {
-    let text = text(stderr);
-    assert_eq!(text.lines().count(), 1, "{text}");
-    let v: Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(
-        v,
-        json!({"error": {"code": "reason_required", "field": "reason", "detail": null}})
-    );
-}
-
 // spec: specs/ap/door.md#R3
 // spec: specs/ap/door.md#R6
-// spec: specs/ap/check.md#R20
+// spec: specs/ap/door.md#R15
+// spec: specs/ap/door.md#R16
+// spec: specs/ap/door.md#R17
 #[test]
-fn r3_a_verifiers_whole_check_without_a_reason_is_refused_and_runs_nothing() {
+fn door_refuses_a_whole_suite_of_every_stage_role() {
     if on_pc() {
         return;
     }
-    for role in ["verifier", "implementer", "fixer"] {
+    let whole: [&[&str]; 33] = [
+        &["./check"],
+        &["./check", "all"],
+        &["./check", "all", "more"],
+        &["./check", "test"],
+        &["./check", "test", "--locked"],
+        &["cargo", "test"],
+        &["cargo", "test", "--locked"],
+        &["cargo", "test", "--workspace"],
+        &["cargo", "test", "--all"],
+        &["cargo", "test", "--locked", "-p", "ap"],
+        &["cargo", "test", "--package", "ap"],
+        &["cargo", "test", "-p", "ap", "--tests"],
+        &["cargo", "test", "--locked", "-p", "ap", "--doc"],
+        &["cargo", "test", "-p", "ap", "--bins"],
+        &["cargo", "test", "-p", "ap", "--example", "x"],
+        &["cargo", "+stable", "test", "--workspace", "--lib"],
+        &["bash", "-c", "./check"],
+        &["sh", "-c", "cargo test --workspace"],
+        &["bash", "-c", "cd engine && ./check all"],
+        &["bash", "-lc", "cargo test --locked -p ap && true"],
+        &["sh", "-c", "FOO=1 ./check test"],
+        &["bash", "-c", "sh -c 'cargo test'"],
+        &["ap", "check", "/x"],
+        &["cargo", "test", "-p", "ap", "--", "--nocapture"],
+        &["bash", "-c", "./check 2>&1 | tail -50"],
+        &["bash", "-c", "./check > /tmp/log"],
+        &["bash", "-c", "./check >>/tmp/log 2>&1"],
+        &["bash", "-c", "./check &>/tmp/log"],
+        &["bash", "-c", "./check </dev/null"],
+        &["bash", "-c", "cargo test -p ap 2>&1 | tail"],
+        &["bash", "-c", "cargo test --locked -p ap >out.txt"],
+        &["bash", "-c", "./check # all"],
+        &["sh", "-c", "true\n# note\n./check test 2>/dev/null"],
+    ];
+    for role in ["verifier", "implementer", "fixer", "reviewer"] {
         let f = Fake::new().with_policy();
         fs::write(f.t.join("pc/down"), "").unwrap();
         let (door, repo, other) = (f.door(), f.s("repo"), f.s("elsewhere"));
-        let t = f.t.clone();
         let r = f.request(role);
         let running = f.start(r, true);
-        let whole: [&[&str]; 4] = [
-            &["./check"],
-            &["./check", "all"],
-            &["./check", "test"],
-            &["./check", "all", "more"],
-        ];
-        for words in whole {
-            let (out, err, closing) = ask(&door, &check_request(&repo, words));
-            if role == "verifier" {
-                // No call: nothing runs here after it.
-                assert_eq!(closing, refused("reason_required", "reason"), "{words:?}");
-                assert!(out.is_empty() && err.is_empty(), "{words:?}");
-            } else {
-                let here = Some(json!({"here": "pc_unreachable"}));
-                assert_eq!(split(closing).0, here, "{role} {words:?}");
-            }
-        }
-        // A check that is not whole, and a whole one with its reason, are admitted.
-        let admitted: [(&[&str], Option<&str>); 3] = [
-            (&["./check", "content"], None),
-            (&["sh", "-c", "true"], None),
-            (&["./check"], Some("the gate ran before a merge")),
-        ];
-        for (words, reason) in admitted {
-            let mut request = check_request(&repo, words);
-            if let Some(reason) = reason {
-                request["reason"] = json!(reason);
-            }
-            let (_, _, closing) = ask(&door, &request);
-            let (closing, call) = split(closing);
-            assert_eq!(closing, Some(json!({"here": "pc_unreachable"})), "{role}");
-            assert!(call.is_some());
-        }
-        // The role is judged first, then a verifier's reason, then the dir.
-        let (_, _, closing) = ask(&door, &check_request(&other, &["./check"]));
-        if role == "verifier" {
-            assert_eq!(closing, refused("reason_required", "reason"), "{role}");
+        // The role is judged first, then a whole-suite command, then the dir: with or without a
+        // reason, on the stage's dir or another, nothing is run and no call is given.
+        let want = if role == "reviewer" {
+            refused("not_admitted", "role")
         } else {
-            assert_eq!(split(closing).0, refused("not_admitted", "dir"), "{role}");
+            refused("whole_suite_refused", "command")
+        };
+        let mut seen = 0;
+        for words in whole {
+            for dir in [&repo, &other] {
+                for reason in [None, Some("the gate ran before a merge")] {
+                    let mut request = check_request(dir, words);
+                    if let Some(reason) = reason {
+                        request["reason"] = json!(reason);
+                    }
+                    let (out, err, closing) = ask(&door, &request);
+                    // The role's refusal carries a call as before (R4); the whole-suite one none.
+                    let (closing, call) = split(closing);
+                    assert_eq!(call.is_some(), role == "reviewer", "{role} {words:?}");
+                    assert_eq!(closing, want, "{role} {words:?} {dir} {reason:?}");
+                    assert!(out.is_empty() && err.is_empty(), "{words:?}");
+                    seen += 1;
+                }
+            }
         }
-        // The client: a verifier's bare whole check prints the refusal, runs nothing and exits 2.
-        let bare = check_client(&t, &door, &[&repo]);
-        let reasoned = check_client(&t, &door, &[&repo, "--reason", "a doubt of the gate"]);
+        // A reason of an invalid form is still `invalid_request` first.
+        let mut request = check_request(&repo, &["./check"]);
+        request["reason"] = json!("");
+        let (_, _, closing) = ask(&door, &request);
+        let (closing, _) = split(closing);
+        assert_eq!(closing, refused("invalid_request", "reason"), "{role}");
         let (f, result) = running.finish();
         assert_eq!(result.unwrap().1, 0);
-        if role == "verifier" {
-            assert_eq!(bare.status.code(), Some(2), "{bare:?}");
-            reason_required(&bare.stderr);
-            assert!(bare.stdout.is_empty(), "{bare:?}");
-        } else {
-            assert_eq!(bare.status.code(), Some(3), "{bare:?}");
-            assert_eq!(
-                text(&bare.stderr),
-                "check: on this host (pc_unreachable)\ncheck err\n"
-            );
-        }
-        assert_eq!(reasoned.status.code(), Some(3), "{reasoned:?}");
-        assert_eq!(text(&reasoned.stdout), format!("check ran in {repo}\n"));
         let lines = f.lines("door.jsonl");
         for l in &lines {
             eight(l);
         }
-        let refusals: Vec<&Value> = lines
-            .iter()
-            .filter(|l| l["reason"] == "reason_required")
-            .collect();
-        let pings = f.text("pc/calls").lines().filter(|l| *l == "ping").count();
-        let rows = f.lines("checks.jsonl");
-        if role == "verifier" {
-            // Five refused requests and the bare client's: none reached the PC, none left a row.
-            assert_eq!(refusals.len(), 6);
-            assert!(
-                refusals
-                    .iter()
-                    .all(|l| l["why"].is_null() && l["verb"] == "check")
-            );
-            assert_eq!(pings, 4);
-            assert_eq!(rows.len(), 1, "{rows:?}");
+        let code = if role == "reviewer" {
+            "not_admitted"
         } else {
-            assert!(refusals.is_empty());
-            assert_eq!(rows.len(), 2, "{rows:?}");
-        }
-        let whys: Vec<&Value> = lines
-            .iter()
-            .filter(|l| l["verb"] == "check" && !l["why"].is_null())
-            .map(|l| &l["why"])
-            .collect();
-        assert_eq!(
-            whys,
-            [
-                &json!("the gate ran before a merge"),
-                &json!("a doubt of the gate")
-            ],
-            "{role}"
-        );
-        // The reasoned whole check's report: a line of `checked` with its call's name and reason.
-        let checked: Vec<&Value> = lines.iter().filter(|l| l["verb"] == "checked").collect();
-        let last = checked.last().unwrap();
-        assert_eq!(
-            (&last["name"], &last["why"], &last["exit"], &last["reason"]),
-            (
-                &json!("./check"),
-                &json!("a doubt of the gate"),
-                &json!(0),
-                &Value::Null
-            )
-        );
-        assert_eq!(rows.last().unwrap()["exit"], json!(3));
-        assert!(!f.t.join("client-checks.jsonl").exists());
+            "whole_suite_refused"
+        };
+        let refusals = lines.iter().filter(|l| l["reason"] == code).count();
+        assert_eq!(refusals, seen, "{role}");
+        assert!(lines.iter().all(|l| l["verb"] == "check"), "{role}");
+        // No call reached the PC and no row was written.
+        assert!(!f.t.join("pc/calls").exists(), "{role}");
+        assert!(f.lines("checks.jsonl").is_empty(), "{role}");
     }
 }
 
 // spec: specs/ap/door.md#R3
-// spec: specs/ap/door.md#R6
+// spec: specs/ap/door.md#R15
+// spec: specs/ap/door.md#R17
 #[test]
-fn r3_a_verifiers_bare_whole_check_is_refused_on_another_dir() {
+fn door_admits_a_scoped_command_and_the_partial_modes() {
     if on_pc() {
         return;
     }
-    for role in ["verifier", "implementer"] {
+    let partial: [&[&str]; 24] = [
+        &["python3", "-I", "-B", "crates/ap/src/check/scoped.py"],
+        &["./check", "content"],
+        &["./check", "python"],
+        &["./check", "lint"],
+        &["./check", "engine"],
+        &["./check", "test", "--shard", "one"],
+        &["./check", "test", "--shard=one"],
+        &["cargo", "test", "-p", "ap", "--test", "door"],
+        &["cargo", "test", "--locked", "-p", "ap", "--lib"],
+        &["cargo", "test", "-p", "ap", "--bin", "ap"],
+        &["cargo", "test", "-p", "ap", "door_admits"],
+        &["cargo", "test", "--locked", "--test", "door"],
+        &["cargo", "test", "--lib"],
+        &["cargo", "test", "door_admits"],
+        &["cargo", "test", "--doc"],
+        &["cargo", "build"],
+        &["cargo", "clippy", "--workspace"],
+        &["bash", "-c", "./check content"],
+        &["sh", "-c", "cargo test -p ap --test door && ./check lint"],
+        &["sh", "-c", "true"],
+        &["bash", "-c", "./check lint 2>&1 | tail -50"],
+        &["bash", "-c", "./check test --shard one >/tmp/log 2>&1"],
+        &["bash", "-c", "cargo test -p ap --test door 2>&1 # whole"],
+        &[
+            "cargo",
+            "test",
+            "--locked",
+            "-p",
+            "ap",
+            "--test",
+            "door",
+            "--",
+            "--test-threads",
+            "1",
+        ],
+    ];
+    for role in ["verifier", "implementer", "fixer"] {
         let f = Fake::new().with_policy();
-        let (door, other) = (f.door(), f.s("elsewhere"));
+        fs::write(f.t.join("pc/down"), "").unwrap();
+        let (door, repo) = (f.door(), f.s("repo"));
         let r = f.request(role);
         let running = f.start(r, true);
-        // A bare whole check on a dir that is not the stage's.
-        let (out, err, closing) = ask(&door, &check_request(&other, &["./check"]));
-        assert!(out.is_empty() && err.is_empty(), "{role}");
-        if role == "verifier" {
-            // The reason is judged before the dir: no call.
-            assert_eq!(closing, refused("reason_required", "reason"));
-        } else {
-            let (closing, call) = split(closing);
-            assert_eq!(closing, refused("not_admitted", "dir"));
-            assert!(call.is_some());
+        for words in partial {
+            for reason in [None, Some("a doubt")] {
+                let mut request = check_request(&repo, words);
+                if let Some(reason) = reason {
+                    request["reason"] = json!(reason);
+                }
+                let (_, _, closing) = ask(&door, &request);
+                let (closing, call) = split(closing);
+                assert_eq!(
+                    closing,
+                    Some(json!({"here": "pc_unreachable"})),
+                    "{role} {words:?}"
+                );
+                assert!(call.is_some(), "{role} {words:?}");
+            }
         }
-        // With its reason the dir is judged, for every role.
-        let mut reasoned = check_request(&other, &["./check"]);
-        reasoned["reason"] = json!("a doubt of the gate");
-        let (_, _, closing) = ask(&door, &reasoned);
-        let (closing, call) = split(closing);
-        assert_eq!(closing, refused("not_admitted", "dir"), "{role}");
-        assert!(call.is_some());
         let (f, result) = running.finish();
         assert_eq!(result.unwrap().1, 0);
-        // Nothing reached the PC and no row was written.
-        assert!(f.lines("checks.jsonl").is_empty());
-        assert!(!f.text("pc/calls").lines().any(|l| l == "ping"));
         let lines = f.lines("door.jsonl");
         for l in &lines {
             eight(l);
         }
-        let seen: Vec<(&Value, &Value)> = lines.iter().map(|l| (&l["reason"], &l["why"])).collect();
-        let first = match role {
-            "verifier" => json!("reason_required"),
-            _ => json!("not_admitted"),
-        };
-        assert_eq!(
-            seen,
-            [
-                (&first, &Value::Null),
-                (&json!("not_admitted"), &json!("a doubt of the gate"))
-            ],
-            "{role}"
-        );
+        assert!(lines.iter().all(|l| l["reason"] != "whole_suite_refused"));
     }
 }
 
@@ -1301,7 +1286,7 @@ fn r4_the_pc_runs_the_check_and_its_streams_status_and_row_come_back() {
     let pc = f.s("pc/work/trees");
     let r = f.request("implementer");
     let running = f.start(r, true);
-    let (out, err, closing) = ask(&door, &check_request(&repo, &["./check"]));
+    let (out, err, closing) = ask(&door, &check_request(&repo, PLACED));
     assert_eq!(closing, Some(json!({"exit": 3})));
     assert!(
         text(&out).starts_with(&format!("check ran in {pc}/")),
@@ -1334,7 +1319,7 @@ fn r4_the_pc_runs_the_check_and_its_streams_status_and_row_come_back() {
         assert_eq!((&row["dir"], &row["exit"]), (&json!(repo), &json!(exit)));
         assert_eq!(row["repository"], json!("example/repo"));
     }
-    assert_eq!(rows[0]["command"], json!(["./check"]));
+    assert_eq!(rows[0]["command"], json!(PLACED));
     // Every `git` of the door has the two settings before its command word.
     // (`ap run`'s own Git calls, which name `-C` first, carry them too.)
     let git = f.text("git.args");
@@ -1513,9 +1498,7 @@ fn r4_a_policy_or_worktree_the_door_refuses_closes_here_with_its_code() {
     let t = f.t.clone();
     let r = f.request("verifier");
     let running = f.start(r, true);
-    // A verifier's whole check names its doubt (R3).
-    let mut reasoned = check_request(&repo, &["./check"]);
-    reasoned["reason"] = json!("a doubt");
+    let reasoned = check_request(&repo, &["./check", "content"]);
     fs::write(t.join("policy.json"), "{\"hosts\": []}").unwrap();
     let (_, _, closing) = ask(&door, &reasoned);
     assert_eq!(split(closing).0, Some(json!({"here": "policy_invalid"})));
@@ -2124,7 +2107,7 @@ fn r20_ap_check_under_the_door_for_each_of_its_outcomes() {
         forks::forking(|| c.output()).unwrap()
     };
     // The door ran it on the PC: its streams and its status are `ap check`'s.
-    let out = check(Some(&door), &["./check"]);
+    let out = check(Some(&door), PLACED);
     assert_eq!(out.status.code(), Some(3), "{out:?}");
     assert!(text(&out.stdout).starts_with(&format!(
         "check ran in {}/",
@@ -2221,7 +2204,11 @@ fn r20_without_hosts_pc_the_door_is_asked_and_answers_here() {
         let running = f.start(r, true);
         let show = "echo door=${AP_DOOR:-unset} in $PWD";
         let out = check_client(&t, &door, &[&repo, "--", "sh", "-c", show]);
-        let bare = check_client(&t, &door, &[&repo]);
+        let placed = check_client(
+            &t,
+            &door,
+            &[&repo, "--", "./check", "test", "--shard", "one"],
+        );
         let (f, result) = running.finish();
         assert_eq!(result.unwrap().1, 0);
         assert_eq!(out.status.code(), Some(0), "{out:?}");
@@ -2233,23 +2220,8 @@ fn r20_without_hosts_pc_the_door_is_asked_and_answers_here() {
         }
         let seen: Vec<(&Value, &Value)> =
             lines.iter().map(|l| (&l["verb"], &l["reason"])).collect();
-        if role == "verifier" {
-            // The door judges a verifier's whole check also without `hosts.pc`.
-            assert_eq!(bare.status.code(), Some(2), "{bare:?}");
-            reason_required(&bare.stderr);
-            assert!(bare.stdout.is_empty());
-            assert_eq!(
-                seen,
-                [
-                    (&json!("check"), &json!("no_pc_in_policy")),
-                    (&json!("checked"), &Value::Null),
-                    (&json!("check"), &json!("reason_required")),
-                ]
-            );
-        } else {
-            assert_eq!(bare.status.code(), Some(3), "{bare:?}");
-            assert_eq!(seen.len(), 4);
-        }
+        assert_eq!(placed.status.code(), Some(3), "{placed:?}");
+        assert_eq!(seen.len(), 4, "{role}");
         // The rows are the door's; no `tailscale` ran on either side.
         let rows = f.lines("checks.jsonl");
         assert!(!rows.is_empty());
@@ -3426,6 +3398,10 @@ fn pings(t: &Path) -> usize {
         .count()
 }
 
+/// A command the door admits to a stage that the placement still reads as a whole check
+/// (`check::whole`: `./check test`) and that `specs/ap/door.md` R15 does not (`--shard`): the
+/// stand-in of a whole check in the tests of the placement, which no whole-suite command reaches.
+const PLACED: &[&str] = &["./check", "test", "--shard", "one"];
 /// The worktree's check that the PC runs green: where it ran, exit 0.
 const GREEN: &str = "#!/bin/sh\necho \"check ran in $PWD\"\nexit 0\n";
 const DOOR_RS: &str = "crates/ap/src/door.rs";
@@ -3518,12 +3494,12 @@ fn r27_a_green_pc_check_that_meets_a_vps_row_closes_with_its_owed_hows() {
     ];
     // The change only untracked, then committed.
     write(&t.join("repo").join(DOOR_RS), "new\n", 0o644);
-    assert_eq!(owed(&["./check"]), want);
+    assert_eq!(owed(PLACED), want);
     in_repo(
         &t,
         "git add -A && git -c user.name=t -c user.email=t@e commit -q -m door",
     );
-    assert_eq!(owed(&["./check", "all"]), want);
+    assert_eq!(owed(&["./check", "test", "--shard", "two"]), want);
     // The base gains `d`; the worktree's table alone gives `c` a third how and drops `d`.
     rows.push(("d", DOOR_RS, "vps", "echo d"));
     base_with(&t, &rows);
@@ -3532,7 +3508,7 @@ fn r27_a_green_pc_check_that_meets_a_vps_row_closes_with_its_owed_hows() {
     rows[2].3 = "echo c again";
     write(&t.join("repo/ci/skips.json"), &skips_text(&rows), 0o644);
     assert_eq!(
-        owed(&["./check"]),
+        owed(PLACED),
         vec![
             json!({"ids": ["a", "b"], "how": "echo ab"}),
             json!({"ids": ["c"], "how": "echo c again"}),
@@ -3574,7 +3550,11 @@ fn r27_owed_hows_run_here_once_each_and_leave_their_rows() {
     let t = f.t.clone();
     let r = f.request("implementer");
     let running = f.start(r, true);
-    let ran = check_client(&t, &door, &[&repo]);
+    let ran = check_client(
+        &t,
+        &door,
+        &[&repo, "--", "./check", "test", "--shard", "one"],
+    );
     assert_eq!(ran.status.code(), Some(5), "{ran:?}");
     let err = text(&ran.stderr);
     assert!(err.starts_with("check: on pc ("), "{err}");
@@ -3591,7 +3571,7 @@ fn r27_owed_hows_run_here_once_each_and_leave_their_rows() {
     assert_eq!(rows.len(), 4, "{rows:?}");
     assert_eq!(
         (&rows[0]["host"], &rows[0]["reason"], &rows[0]["command"]),
-        (&json!("pc"), &Value::Null, &json!(["./check"]))
+        (&json!("pc"), &Value::Null, &json!(PLACED))
     );
     for (row, (how, exit)) in rows[1..].iter().zip(hows.iter().zip([0, 5, 0])) {
         assert_eq!(
@@ -3608,7 +3588,7 @@ fn r27_owed_hows_run_here_once_each_and_leave_their_rows() {
     assert!(rows.iter().all(|r| r["reason"] != json!("skip_rows_here")));
     assert!(!t.join("client-checks.jsonl").exists());
     // A call of an owed row is reported once.
-    let (_, _, closing) = ask(&door, &check_request(&repo, &["./check"]));
+    let (_, _, closing) = ask(&door, &check_request(&repo, PLACED));
     let call = closing.unwrap()["owed"][0]["call"].clone();
     let checked = json!({"door": 1, "verb": "checked", "call": call, "exit": 0,
         "seconds": 0.5, "lock_wait_seconds": null});
@@ -3717,7 +3697,7 @@ exit 2
     // 1. Whole check via door with timeout >= wait_seconds + 750 while PC is down and cloud VM is
     //    stopped -> starts VM and runs on cloud, recording `host: "cloud"` in door.jsonl and
     //    keeping `reason: "pc_unreachable"` in checks.jsonl.
-    let mut cloud_req = check_request(&repo, &["./check"]);
+    let mut cloud_req = check_request(&repo, PLACED);
     cloud_req["timeout"] = json!(900);
     let (_, err, closing) = ask(&door, &cloud_req);
     let err = text(&err);
@@ -3749,7 +3729,7 @@ exit 2
     assert!(c["call"].as_str().is_some_and(|s| s.len() == 32), "{c}");
 
     // 3. Short timeout (< wait_seconds + 750) -> does not wake cloud, returns `here` `pc_unreachable`.
-    let (_, _, closing) = ask(&door, &check_request(&repo, &["./check"]));
+    let (_, _, closing) = ask(&door, &check_request(&repo, PLACED));
     let c = closing.unwrap();
     assert_eq!(c["here"], "pc_unreachable", "{c}");
 
@@ -3774,15 +3754,19 @@ fn r27_a_red_lost_or_busy_pc_check_owes_nothing() {
     let r = f.request("implementer");
     let running = f.start(r, true);
     // Red on the PC: its exit alone.
-    let (_, err, closing) = ask(&door, &check_request(&repo, &["./check"]));
+    let (_, err, closing) = ask(&door, &check_request(&repo, PLACED));
     assert_eq!(closing, Some(json!({"exit": 3})), "{}", text(&err));
     // Lost: here, and the client runs the whole check here once.
     write(&t.join("pc/lose"), "", 0o644);
-    let (_, _, closing) = ask(&door, &check_request(&repo, &["./check"]));
+    let (_, _, closing) = ask(&door, &check_request(&repo, PLACED));
     let (closing, call) = split(closing);
     assert_eq!(closing, Some(json!({"here": "pc_lost"})));
     assert!(call.is_some());
-    let ran = check_client(&t, &door, &[&repo]);
+    let ran = check_client(
+        &t,
+        &door,
+        &[&repo, "--", "./check", "test", "--shard", "one"],
+    );
     assert_eq!(ran.status.code(), Some(3), "{ran:?}");
     assert_eq!(text(&ran.stdout), format!("check ran in {repo}\n"));
     let err = text(&ran.stderr);
@@ -3791,19 +3775,19 @@ fn r27_a_red_lost_or_busy_pc_check_owes_nothing() {
     let last = rows_of(&t).pop().unwrap();
     assert_eq!(
         (&last["host"], &last["reason"], &last["command"]),
-        (&json!("local"), &json!("pc_lost"), &json!(["./check"]))
+        (&json!("local"), &json!("pc_lost"), &json!(PLACED))
     );
     assert_eq!(readings(&last), fake_readings().each_ref(), "{last}");
     fs::remove_file(t.join("pc/lose")).unwrap();
     // Busy: here.
     fs::write(t.join("pc/loadavg"), "9.00 9.00 9.00 1/100 1\n").unwrap();
-    let (_, _, closing) = ask(&door, &check_request(&repo, &["./check"]));
+    let (_, _, closing) = ask(&door, &check_request(&repo, PLACED));
     assert_eq!(split(closing).0, Some(json!({"here": "pc_busy"})));
     fs::write(t.join("pc/loadavg"), "0.10 0.10 0.10 1/100 1\n").unwrap();
     // A worktree table not of its form: here before the ping.
     write(&t.join("repo/ci/skips.json"), "{}", 0o644);
     let before = pings(&t);
-    let (_, _, closing) = ask(&door, &check_request(&repo, &["./check"]));
+    let (_, _, closing) = ask(&door, &check_request(&repo, PLACED));
     assert_eq!(split(closing).0, Some(json!({"here": "skip_rows_here"})));
     assert_eq!(pings(&t), before);
     let (f, result) = running.finish();
@@ -3832,7 +3816,7 @@ fn r27_a_check_outside_every_vps_skip_row_or_not_whole_goes_to_the_pc() {
         assert!(text(&err).starts_with("check: on pc ("), "{}", text(&err));
         assert!(pings(&t) > before, "{words:?}");
     };
-    on_pc_(&["./check"], 3);
+    on_pc_(PLACED, 3);
     // A command that is not a whole check, with a change a `vps` row covers.
     write(&t.join("repo/crates/ap/src/door.rs"), "changed\n", 0o644);
     in_repo(
@@ -3842,7 +3826,7 @@ fn r27_a_check_outside_every_vps_skip_row_or_not_whole_goes_to_the_pc() {
     on_pc_(&["sh", "-c", "true"], 0);
     // No base to read: placed as before.
     in_repo(&t, "git update-ref -d refs/remotes/origin/main");
-    on_pc_(&["./check"], 3);
+    on_pc_(PLACED, 3);
     let (f, result) = running.finish();
     assert_eq!(result.unwrap().1, 0);
     let rows = f.lines("checks.jsonl");
@@ -3854,7 +3838,7 @@ fn r27_a_check_outside_every_vps_skip_row_or_not_whole_goes_to_the_pc() {
 
 // spec: specs/ap/check.md#R27
 #[test]
-fn r27_a_verifiers_whole_check_is_placed_as_before() {
+fn r27_a_verifiers_check_is_placed_as_before() {
     if on_pc() {
         return;
     }
@@ -3864,9 +3848,7 @@ fn r27_a_verifiers_whole_check_is_placed_as_before() {
     let (door, repo) = (f.door(), f.s("repo"));
     let r = f.request("verifier");
     let running = f.start(r, true);
-    let mut request = check_request(&repo, &["./check"]);
-    request["reason"] = json!("a doubt of the gate");
-    let (_, err, closing) = ask(&door, &request);
+    let (_, err, closing) = ask(&door, &check_request(&repo, PLACED));
     assert_eq!(closing, Some(json!({"exit": 3})));
     assert!(text(&err).starts_with("check: on pc ("), "{}", text(&err));
     let (f, result) = running.finish();
@@ -3894,7 +3876,7 @@ fn r27_a_fifo_at_ci_skips_json_closes_here_in_bounded_time() {
     let start = Instant::now();
     let mut s = UnixStream::connect(&door).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-    let line = format!("{}\n", check_request(&repo, &["./check"]));
+    let line = format!("{}\n", check_request(&repo, PLACED));
     s.write_all(line.as_bytes()).unwrap();
     let (_, err, closing) = frames(&mut s);
     let (closing, call) = split(closing);
@@ -3941,7 +3923,7 @@ fn r27_a_file_named_as_the_base_still_leaves_the_covered_how_owed() {
     // An untracked file whose name is the base's commit id: without `--`, `git diff <base>` is
     // ambiguous and fails.
     in_repo(&t, "touch \"$(git rev-parse refs/remotes/origin/main)\"");
-    let (_, err, closing) = ask(&door, &check_request(&repo, &["./check"]));
+    let (_, err, closing) = ask(&door, &check_request(&repo, PLACED));
     assert!(text(&err).starts_with("check: on pc ("), "{}", text(&err));
     assert_eq!(
         owed_entries(&closing.unwrap()),
@@ -4011,143 +3993,14 @@ fn every_met_row() -> Vec<Value> {
 
 // spec: specs/ap/check.md#R27
 #[test]
-fn r27_owes_only_the_ids_the_pc_check_named_skipped() {
-    if on_pc() {
-        return;
-    }
-    // An earlier skipped line is replaced by the later one; a long line of other output between
-    // them is dropped and changes nothing.
-    let lines = "echo 'check: skipped a'; head -c 70000 /dev/zero | tr '\\0' x; echo; \
-                 echo 'check: skipped c d'";
-    for words in [&["./check"][..], &["./check", "all"][..]] {
-        let f = staged(&printing(lines), &skipped_rows(), &[], "");
-        let (out, _, closing, rows) = asked(f, words);
-        assert!(out.contains("check: skipped a\n"), "line relayed");
-        assert!(
-            out.contains("check: skipped c d\ncheck: ok\n"),
-            "line relayed"
-        );
-        assert_eq!(
-            entries(closing),
-            vec![
-                json!({"ids": ["c"], "how": "echo bc"}),
-                json!({"ids": ["d"], "how": "echo d"}),
-            ],
-            "{words:?}"
-        );
-        assert_eq!(rows.len(), 1, "{rows:?}");
-        assert_eq!(rows[0]["host"], json!("pc"));
-    }
-    // A skipped id no met row names owes nothing, and an entry with no id left is dropped.
-    let f = staged(
-        &printing("echo 'check: skipped zz a'"),
-        &skipped_rows(),
-        &[],
-        "",
-    );
-    let (_, _, closing, _) = asked(f, &["./check"]);
-    assert_eq!(
-        entries(closing),
-        vec![json!({"ids": ["a"], "how": "echo a"})]
-    );
-}
-
-// spec: specs/ap/check.md#R27
-#[test]
-fn r27_a_pc_check_that_named_no_skip_owes_nothing() {
-    if on_pc() {
-        return;
-    }
-    let f = staged(&printing(""), &skipped_rows(), &[], "");
-    let (_, _, closing, rows) = asked(f, &["./check"]);
-    assert_eq!(closing, Some(json!({"exit": 0})));
-    assert_eq!(rows.len(), 1, "{rows:?}");
-    assert_eq!(
-        (&rows[0]["host"], &rows[0]["reason"]),
-        (&json!("pc"), &Value::Null)
-    );
-    assert!(rows.iter().all(|r| r["reason"] != json!("skip_rows_owed")));
-}
-
-// spec: specs/ap/check.md#R27
-#[test]
-fn r27_a_change_to_check_skips_or_a_rows_file_still_owes_it() {
-    if on_pc() {
-        return;
-    }
-    // The PC's check names no skip; each change below guards the ids it reaches all the same.
-    let commit = "git add -A && git -c user.name=t -c user.email=t@e commit -q -m more";
-    let all = skips_text(&skipped_rows());
-    for (what, after) in [
-        ("check", "printf '# more\\n' >> check"),
-        ("ci/skips.json", "printf '\\n' >> ci/skips.json"),
-        ("ci/skips.py", "printf 'pass\\n' > ci/skips.py"),
-        (
-            "a line naming CHECK_SKIPS",
-            "mkdir -p scripts && printf 'echo q >> \"$CHECK_SKIPS\"\\n' > scripts/q.sh",
-        ),
-    ] {
-        let f = Fake::new().with_policy();
-        write(&f.t.join("repo/check"), &printing(""), 0o755);
-        write(&f.t.join("repo/ci/skips.json"), &all, 0o644);
-        in_repo(
-            &f.t,
-            "git add -A && git -c user.name=t -c user.email=t@e commit -q -m skips \
-             && git update-ref refs/remotes/origin/main HEAD",
-        );
-        commit_changes(&f, &[COVER]);
-        in_repo(&f.t, &format!("{after} && {commit}"));
-        let (_, _, closing, _) = asked(f, &["./check"]);
-        assert_eq!(entries(closing), every_met_row(), "{what}");
-    }
-    // A row's file, in the base's table: only that row's id is guarded.
-    let row = |id: &str| json!({"id": id, "file": format!("crates/ap/src/file_{id}.rs"), "covers": [COVER], "runs_on": "vps", "how": format!("echo {id}")});
-    let own = json!({"rows": [row("a"), row("b"), row("c")]}).to_string();
-    let f = Fake::new().with_policy();
-    write(&f.t.join("repo/check"), &printing(""), 0o755);
-    write(&f.t.join("repo/ci/skips.json"), &own, 0o644);
-    in_repo(
-        &f.t,
-        "git add -A && git -c user.name=t -c user.email=t@e commit -q -m skips \
-         && git update-ref refs/remotes/origin/main HEAD",
-    );
-    commit_changes(&f, &[COVER, "crates/ap/src/file_b.rs"]);
-    let (_, _, closing, _) = asked(f, &["./check"]);
-    assert_eq!(
-        entries(closing),
-        vec![json!({"ids": ["b"], "how": "echo b"})]
-    );
-}
-
-// spec: specs/ap/check.md#R27
-#[test]
-fn r27_an_unreadable_skipped_line_owes_every_met_row() {
-    if on_pc() {
-        return;
-    }
-    for (what, lines) in [
-        ("a word of another form", "echo 'check: skipped c Bad_Word'"),
-        (
-            "a line over 64 KiB",
-            "echo 'check: skipped c'; { printf 'check: skipped c '; head -c 70000 /dev/zero | tr '\\0' a; echo; }",
-        ),
-    ] {
-        let f = staged(&printing(lines), &skipped_rows(), &[], "");
-        let (_, _, closing, _) = asked(f, &["./check"]);
-        assert_eq!(entries(closing), every_met_row(), "{what}");
-    }
-}
-
-// spec: specs/ap/check.md#R27
-#[test]
 fn r27_a_check_test_or_a_shard_owes_every_met_row() {
     if on_pc() {
         return;
     }
     // The PC's check names one skip; modes that skip steps holding sites leave every met id owed.
     for words in [
-        &["./check", "test"][..],
         &["./check", "test", "--shard", "one"][..],
+        &["./check", "test", "--shard", "two"][..],
     ] {
         let f = staged(
             &printing("echo 'check: skipped c'"),
@@ -4157,40 +4010,6 @@ fn r27_a_check_test_or_a_shard_owes_every_met_row() {
         );
         let (_, _, closing, _) = asked(f, words);
         assert_eq!(entries(closing), every_met_row(), "{words:?}");
-    }
-}
-
-// spec: specs/ap/check.md#R27
-#[test]
-fn r27_an_untracked_file_naming_check_skips_still_owes_it() {
-    if on_pc() {
-        return;
-    }
-    // The PC's check names no skip. A new file the worktree has not added, which `git diff` does
-    // not list, guards every id when it names the variable; one that does not, and a FIFO, do not.
-    for (what, setup, want) in [
-        (
-            "a line naming CHECK_SKIPS",
-            "printf '# CHECK_SKIPS\\n' > example.sh",
-            every_met_row(),
-        ),
-        ("another line", "printf '# other\\n' > example.sh", vec![]),
-        ("a FIFO", "mkfifo example.fifo", vec![]),
-    ] {
-        let f = staged(&printing(""), &skipped_rows(), &[], "");
-        let (door, repo, t) = (f.door(), f.s("repo"), f.t.clone());
-        let r = f.request("implementer");
-        let running = f.start(r, true);
-        // After the stage opened, which needs a clean worktree.
-        in_repo(&t, setup);
-        let (_, _, closing) = ask(&door, &check_request(&repo, &["./check"]));
-        let (_, result) = running.finish();
-        assert_eq!(result.unwrap().1, 0);
-        if want.is_empty() {
-            assert_eq!(closing, Some(json!({"exit": 0})), "{what}");
-        } else {
-            assert_eq!(entries(closing), want, "{what}");
-        }
     }
 }
 
