@@ -45,7 +45,7 @@ pub(crate) const MODES: [&str; 6] = [
 pub(crate) const KEEP: [&str; 10] = [
     "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "TERM", "TMPDIR", "TZ",
 ];
-const MEMBERS: [&str; 30] = [
+const MEMBERS: [&str; 31] = [
     "role",
     "runtime",
     "account",
@@ -76,6 +76,7 @@ const MEMBERS: [&str; 30] = [
     "ont_role",
     "limits",
     "host",
+    "not_on_pc",
 ];
 /// The largest file of `answer_schema`, in bytes.
 const SCHEMA_MAX: u64 = 65_536;
@@ -93,6 +94,9 @@ pub(crate) const MAX_TIMEOUT: u64 = 86_400;
 /// The Bash tool's default and maximum time limit, in milliseconds: a check of 40 minutes runs in
 /// the foreground of one call.
 const BASH_MS: &str = "2700000";
+/// The same bound for a verifier stage (R87): a look's own question is a test, a
+/// read or a queue wait that `ap check` ends typed (`AP_CHECK_MAX_SECONDS`), never a 45-minute hang.
+const BASH_VERIFIER_MS: &str = "600000";
 /// Only the account's settings load: a worktree's `.claude/settings*.json`, which an earlier
 /// stage may have written, cannot steer this one (shown live: its `env` reached the shell).
 const SOURCES: &str = "user";
@@ -304,6 +308,9 @@ struct Request {
     /// `host` `pc` (R57, R78): the stage may run on the PC; the policy's `hosts.pc` as read for it (None
     /// without a file or without `hosts`).
     host: bool,
+    /// `not_on_pc`: the command of the stage's questions that the PC does not serve; the look runs
+    /// here and its record says so (R87).
+    not_on_pc: Option<String>,
     pc: Option<crate::check::Pc>,
     /// What the look's environment on the PC holds of this request: its `env`, `ONT_ROLE` and
     /// `ONT_AGENT` (R59).
@@ -1564,6 +1571,17 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
         Some(v) if v == "pc" => true,
         Some(_) => return Err(error("invalid_input", "host")),
     };
+    // `not_on_pc` names a command the PC does not serve: the look of a `reviewer` that asks for no host.
+    let not_on_pc = match r.get("not_on_pc") {
+        None => None,
+        Some(v) => {
+            let command = v
+                .as_str()
+                .filter(|c| (1..=200).contains(&c.len()) && c.chars().all(|ch| !ch.is_control()));
+            require!(command.is_some() && !host && role == "reviewer" => "invalid_input", "not_on_pc");
+            command.map(str::to_owned)
+        }
+    };
     let (model, effort) = (word(r, "model", 40)?, word(r, "effort", 16)?);
     for (key, value) in [("model", &model), ("effort", &effort)] {
         require!(runtime.argument_ok(value) => "invalid_input", key);
@@ -1969,6 +1987,7 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
         limits,
         pc,
         host,
+        not_on_pc,
         pc_env,
     })
 }
@@ -3357,8 +3376,13 @@ fn limit_text(text: &str) -> bool {
 /// asked; the Bash tool runs a 40-minute check in the foreground and never moves a command to the
 /// background.
 fn claude_args(q: &Request, argv: &mut Vec<String>, resume: Option<&str>, session: &str) {
+    let bash = if q.actor_role == "verifier" {
+        BASH_VERIFIER_MS
+    } else {
+        BASH_MS
+    };
     let mut settings = json!({"disableAllHooks": true, "env": {
-        "BASH_DEFAULT_TIMEOUT_MS": BASH_MS, "BASH_MAX_TIMEOUT_MS": BASH_MS,
+        "BASH_DEFAULT_TIMEOUT_MS": bash, "BASH_MAX_TIMEOUT_MS": bash,
         "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1"}});
     if !q.memory {
         settings["autoMemoryEnabled"] = json!(false);
@@ -3641,6 +3665,13 @@ fn attempt(
     }
     let mut attempts = earlier.to_vec();
     let mut entry = json!({"continued": continued, "asked": ask, "cpu_seconds": null});
+    // A look that stayed here for the command of its questions says so (R63).
+    if let Some(command) = &q.not_on_pc {
+        record["host"] = json!("local");
+        record["host_reason"] = json!("command_not_on_pc");
+        record["host_command"] = json!(command);
+        entry["host"] = json!("local");
+    }
     // A request with `host` says where each launch ran (R63).
     if q.host {
         let host = if pc.is_some() { "pc" } else { "local" };
