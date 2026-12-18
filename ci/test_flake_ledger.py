@@ -309,13 +309,17 @@ class Ledger(unittest.TestCase):
                        {"databaseId": 22, "headSha": "c1", "createdAt": "2026-12-17T11:00:00Z", "updatedAt": "2026-12-17T13:00:00Z",
                         "event": "push", "attempt": 1},
                        {"databaseId": 23, "headSha": "c3", "createdAt": "2026-12-16T11:00:00Z", "event": "push", "attempt": 2,
-                        "updatedAt": None}])
+                        "updatedAt": None},
+                       {"databaseId": 24, "headSha": "c1", "createdAt": "2026-12-16T11:00:00Z", "event": "push", "attempt": 2,
+                        "updatedAt": "2026-12-10T11:59:59Z"}])
+        (self.gh / "log-24-1.txt").write_text("test t_d ... FAILED\n", encoding="utf-8")
         (self.gh / "log-11.txt").write_text("test t_a ... FAILED\n", encoding="utf-8")
         (self.gh / "log-21-1.txt").write_text("test t_b ... FAILED\n", encoding="utf-8")
         out = self.run_ledger(str(self.log), "--ci", "--now", NOW)
         by = self.rows_of(out)
         self.assertEqual({k[0]: (v["ci_failures"], v["chance_failures"]) for k, v in by.items()}, {"t_a": (1, 0)})
-        self.assertEqual((out["window"]["ci"]["runs_retried"], out["window"]["ci"]["unreadable"]), (1, 1))
+        # run 23 has no updatedAt and run 24 one before its creation (and before the window): both unreadable, no pass
+        self.assertEqual((out["window"]["ci"]["runs_retried"], out["window"]["ci"]["unreadable"]), (2, 2))
         later = self.rows_of(self.run_ledger(str(self.log), "--ci", "--now", "2026-12-17T14:00:00Z"))
         self.assertEqual({k[0]: v["chance_failures"] for k, v in later.items()}, {"t_a": 1, "t_b": 1})
 

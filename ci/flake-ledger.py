@@ -185,7 +185,7 @@ def classify(run, start, end, passed=False):
         return "out"
     if passed:
         done = parse_time(run.get("updatedAt"))
-        if done is None:
+        if done is None or done < when:
             return "bad"
         if done > end:
             return "out"
