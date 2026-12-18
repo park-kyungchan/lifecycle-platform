@@ -58,6 +58,22 @@ jobs:
           ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/pull/{0}/merge', inputs.pull_request) || '' }}
           fetch-depth: ${{ github.event_name != 'pull_request' && github.event_name != 'workflow_dispatch' && 2 || 0 }}
           persist-credentials: false
+      - name: Check whether the pull request has conflicts
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          pr_mergeable=""
+          if ! pr_mergeable=$(timeout 30 gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq .mergeable 2>/dev/null); then
+            pr_mergeable=""
+          fi
+          if [ "$pr_mergeable" = "false" ]; then
+            echo "merge_conflict@.github/workflows/rust.yml: pull request ${PR_NUMBER} has conflicts" >&2
+            exit 1
+          fi
       - name: Check the head identity of the dispatched run
         if: github.event_name == 'workflow_dispatch'
         shell: bash
@@ -69,7 +85,14 @@ jobs:
           set -euo pipefail
           # The head the driver checked, GITHUB_SHA, the pull request's head read now and the second parent of the
           # checked-out merge ref must be one commit (the merge ref lags a push and stays stale on a conflict).
-          pr_head=$(timeout 30 gh api "repos/${GITHUB_REPOSITORY}/pulls/${INPUT_PULL_REQUEST}" --jq .head.sha 2>/dev/null || true)
+          # Read both head.sha and mergeable in one call so a conflicting PR fails before later jobs start.
+          pr_info=""
+          if ! pr_info=$(timeout 30 gh api "repos/${GITHUB_REPOSITORY}/pulls/${INPUT_PULL_REQUEST}" --jq '[.head.sha // "", (.mergeable | tostring)] | @tsv' 2>/dev/null); then
+            pr_info=""
+          fi
+          pr_head=""
+          pr_mergeable=""
+          IFS=$'\t' read -r pr_head pr_mergeable <<< "$pr_info" || true
           if ! [[ "$pr_head" =~ ^[0-9a-f]{40}$ ]]; then
             echo "head_unread@.github/workflows/rust.yml: no head read for pull request ${INPUT_PULL_REQUEST}" >&2
             exit 1
@@ -86,6 +109,10 @@ jobs:
           fi
           if [ "$parent2" != "$INPUT_HEAD" ]; then
             echo "head_differs: the second parent of the merge ref, ${parent2:-none}, is not the input head $INPUT_HEAD" >&2
+            status=1
+          fi
+          if [ "$pr_mergeable" = "false" ]; then
+            echo "merge_conflict@.github/workflows/rust.yml: pull request ${INPUT_PULL_REQUEST} has conflicts" >&2
             status=1
           fi
           exit "$status"

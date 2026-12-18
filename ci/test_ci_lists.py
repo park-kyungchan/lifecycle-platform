@@ -1312,7 +1312,8 @@ class WorkflowMarkedRunTest(unittest.TestCase):
         steps = job_steps(self.jobs["scope"])
         names = [s[0] for s in steps]
         i_id = names.index("      - name: Check the head identity of the dispatched run")
-        self.assertIn("actions/checkout@", names[i_id - 1])  # after the checkout of the merge ref
+        self.assertIn("actions/checkout@", names[i_id - 2])  # after the checkout of the merge ref
+        self.assertEqual(names[i_id - 1], "      - name: Check whether the pull request has conflicts")
         self.assertEqual(steps[i_id + 1][0], "      - name: Pin the checked-out commit")
         self.assertEqual(steps[i_id + 2][0], "      - name: Skip when the tree already passed rust")  # before any skip
         self.assertIn("        if: github.event_name == 'workflow_dispatch'", steps[i_id])
@@ -1362,7 +1363,10 @@ class WorkflowMarkedRunTest(unittest.TestCase):
                 )
                 r = subprocess.run(["bash", "-c", script], cwd=repo, env=env, capture_output=True, text=True)
                 if calls.exists():
-                    self.assertEqual(calls.read_text().splitlines(), ["api repos/owner/repo/pulls/7 --jq .head.sha"])
+                    self.assertEqual(
+                        calls.read_text().splitlines(),
+                        ["api repos/owner/repo/pulls/7 --jq [.head.sha // \"\", (.mergeable | tostring)] | @tsv"],
+                    )
                 return r
 
             r = run()
@@ -1416,7 +1420,7 @@ class WorkflowMarkedRunTest(unittest.TestCase):
     def test_the_base_of_a_dispatched_run_is_the_first_parent_of_the_merge_commit_not_an_api_read(self):
         self.assertNotIn("--jq .base.sha", self.text)
         self.assertNotIn("steps.base", self.text)
-        self.assertEqual(self.text.count("gh api"), 1)  # the one head read
+        self.assertEqual(self.text.count("gh api"), 2)  # one for pull_request conflict precheck, one for workflow_dispatch head+mergeable read
         base_env = next(ln for ln in self.jobs["scope"] if ln.strip().startswith("BASE_SHA: ")).strip()[len("BASE_SHA: "):]
         pr_ctx = dict(ctx_for("pull_request", draft=False), **{"github.event.pull_request.base.sha": "1" * 40})
         self.assertEqual(gha_eval(base_env, pr_ctx), "1" * 40)
