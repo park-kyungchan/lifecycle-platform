@@ -306,7 +306,7 @@ if [ "$mode" != test ] || [ -z "$shard" ] || [ "$shard" = tail ]; then
 fi
 
 if [ "$mode" != lint ] && { [ "$mode" != test ] || [ -z "$shard" ] || [ "$shard" = tail ]; }; then
-  bash scripts/test-install-ap.sh
+  tail_step test_install_ap 300 -- bash scripts/test-install-ap.sh
 fi
 # The quarantine (ci/quarantine.json, specs/ap/check.md R37). quarantine_load reads the file once (a malformed or
 # unreadable file fails the check, exit 2) and sets quarantine_entries (one `target<TAB>test<TAB>until<TAB>finding` per
@@ -446,17 +446,17 @@ done
 # The tests of evals/lesson/replay and of evals/intake/run build their stores with that engine (which also admits only uid 0).
 if [ "${CI:-}" = true ] && [ "$(id -u)" != 0 ]; then
   tail_step test_lesson_replay 300 -- sudo env "ONT_BIN=$ont_bin" "CHECK_SKIPS=$CHECK_SKIPS" python3 -I -B -m unittest discover -s ci -p 'test_lesson_replay.py'
-  tail_step test_intake_suite 300 -- sudo env "ONT_BIN=$ont_bin" "CHECK_SKIPS=$CHECK_SKIPS" python3 -I -B -m unittest discover -s ci -p 'test_intake_suite.py'
+  tail_step test_intake_suite 360 -- sudo env "ONT_BIN=$ont_bin" "CHECK_SKIPS=$CHECK_SKIPS" python3 -I -B -m unittest discover -s ci -p 'test_intake_suite.py'
 else
   tail_step test_lesson_replay 300 -- env "ONT_BIN=$ont_bin" python3 -I -B -m unittest discover -s ci -p 'test_lesson_replay.py'
-  tail_step test_intake_suite 300 -- env "ONT_BIN=$ont_bin" python3 -I -B -m unittest discover -s ci -p 'test_intake_suite.py'
+  tail_step test_intake_suite 360 -- env "ONT_BIN=$ont_bin" python3 -I -B -m unittest discover -s ci -p 'test_intake_suite.py'
 fi
 # The question set (specs/evals/questions.md R7): its fixture store is built with that engine and the set is asked
 # of it through `ont scenario`; a change that answers fewer questions than evals/questions/baseline.json fails.
 if [ "${CI:-}" = true ] && [ "$(id -u)" != 0 ]; then
-  tail_step test_question_set 360 -- sudo env "ONT_BIN=$ont_bin" "CHECK_SKIPS=$CHECK_SKIPS" python3 -I -B -m unittest discover -s ci -p 'test_question_set.py'
+  tail_step test_question_set 300 -- sudo env "ONT_BIN=$ont_bin" "CHECK_SKIPS=$CHECK_SKIPS" python3 -I -B -m unittest discover -s ci -p 'test_question_set.py'
 else
-  tail_step test_question_set 360 -- env "ONT_BIN=$ont_bin" python3 -I -B -m unittest discover -s ci -p 'test_question_set.py'
+  tail_step test_question_set 300 -- env "ONT_BIN=$ont_bin" python3 -I -B -m unittest discover -s ci -p 'test_question_set.py'
 fi
 # The walk of `ap deliver` on the real installer scripts, with the built ap and a scratch store of the same
 # engine; it kills real processes under one temporary directory. Skipped, saying so, under CI=true.

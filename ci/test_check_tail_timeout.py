@@ -20,11 +20,11 @@ def extract_tail_step_fn(check_text):
 
 
 def extract_tail_branch(check_text):
-    """Return the logical lines of `check` from the `shard = tail` branch through the work-directory guard."""
+    """Return the logical lines of `check` covering the tail shard steps (including test-install-ap.sh)."""
     lines = check_text.splitlines()
     start = next(
         i for i, ln in enumerate(lines)
-        if ln.strip() == 'if [ "$mode" = test ] && [ "$shard" = tail ]; then'
+        if "test-install-ap.sh" in ln
     )
     end = next(
         i for i in range(start, len(lines))
@@ -54,6 +54,7 @@ class CheckTailTimeoutStaticTest(unittest.TestCase):
         active = [ln.strip() for ln in tail_lines if ln.strip() and not ln.strip().startswith("#")]
 
         expected = [
+            ("test_install_ap", "bash scripts/test-install-ap.sh", 1),
             ("ap_lib_bins", "cargo test --locked -p ap --lib --bins", 1),
             ("ap_doc", "cargo test --locked -p ap --doc", 1),
             ("host_run_scope", "bash ci/host-run-scope.sh", 1),
