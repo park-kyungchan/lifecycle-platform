@@ -845,15 +845,6 @@ impl F {
                 self.put("question", &key, p.clone());
                 json!([{"change": "initial", "id": oid("question", &key)}])
             }
-            "withdraw_question" => {
-                let key = p["question"]["native_key"].as_str().unwrap().to_owned();
-                self.modify(
-                    "question",
-                    &key,
-                    json!({"state": "withdrawn", "answer": p["reason"]}),
-                );
-                json!([{"change": "update", "id": oid("question", &key)}])
-            }
             "record_host_readings" => {
                 // The PC's reading of `ap run`'s probe claims `dispatch` (run.md R76, roles.md R3).
                 assert_eq!(

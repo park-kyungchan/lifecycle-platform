@@ -2750,22 +2750,14 @@ fn validate_start_step(parameters: Value, valid: bool, failed: &[&str]) -> Step 
         json!({"status":"ok","result":{"valid":valid,"criteria":criteria}}),
     )
 }
-fn withdraw_cap_question_apply(decision_key: &str) -> Step {
-    let h = &hash(decision_key.as_bytes())[..32];
-    let q_key = format!("q-cap-{h}");
-    let req_id = format!("rv-q-cap-wd-{h}");
-    let params = json!({
-        "question": id_of("question", &q_key),
-        "reason": "start_unit_review refused",
-        "session": "ap-review",
-    });
-    let mut st = apply("withdraw_question", req_id, params);
-    st.bytes = serde_json::to_vec(&json!({
-        "status": "ok",
-        "result": {"outcome": "applied", "edits": [{"change": "update", "id": id_of("question", &q_key)}]},
-    }))
-    .unwrap();
-    st
+fn derived_start_key() -> String {
+    let prompt_hash = hash(b"Review this head\n");
+    let request = format!(
+        "rv-start-{}",
+        &hash(format!("example\npacket\n{HEAD}\n{prompt_hash}").as_bytes())[..40]
+    );
+    let input = format!("4:lead0:{}:{request}", request.len());
+    format!("act-rq-{}", &hash(input.as_bytes())[..32])
 }
 
 // spec: specs/ap/review.md#R7
@@ -2907,7 +2899,8 @@ fn r7_delegated_decision_passes_repair_cap_and_queues_question() {
     ]);
     refusal(&mut s, "start", &r, "review_head_differs", "head");
 
-    // 6. start_unit_review invalid at validate (e.g. duplicate_running_review) applies NO ask_question.
+    // 6. start_unit_review invalid at validate (duplicate_running_review from another review) applies NO ask_question.
+    let dkey = derived_start_key();
     let mut s = Script::new(vec![
         search_reviews(three_repairs()),
         unavailable_get("request", dec_key),
@@ -2915,17 +2908,39 @@ fn r7_delegated_decision_passes_repair_cap_and_queues_question() {
         get_of("request", del_key, valid_delegation.clone()),
         pr(HEAD, "OPEN", "main"),
         validate_start_step(start_params.clone(), false, &["duplicate_running_review"]),
+        unavailable_get("review", &dkey),
     ]);
     let detail = refusal(&mut s, "start", &r, "store_refused", "apply");
     assert_eq!(detail, json!({"codes": ["duplicate_running_review"]}));
 
-    // 7. Race: validate passed, ask_question created, start_unit_review refused -> withdraws newly created question.
-    let mut dup_apply = start_with_intent();
-    dup_apply.success = false;
-    dup_apply.bytes = serde_json::to_vec(&json!({
-        "status": "refused",
-        "code": "submission_criteria",
-        "failed": ["duplicate_running_review"],
+    // 7. Idempotent retry of the same request_id (already started & running): skips ask_question, returns already_applied.
+    let mut replay = start_with_intent();
+    replay.bytes = serde_json::to_vec(&json!({
+        "status": "ok",
+        "result": {"outcome": "already_applied", "edits": [{"change": "initial", "id": id("review")}]},
+    }))
+    .unwrap();
+    let mut s = Script::new(vec![
+        search_reviews(three_repairs()),
+        unavailable_get("request", dec_key),
+        get_of("decision", dec_key, valid_decision.clone()),
+        get_of("request", del_key, valid_delegation.clone()),
+        pr(HEAD, "OPEN", "main"),
+        validate_start_step(start_params.clone(), false, &["duplicate_running_review"]),
+        get_of("review", &dkey, json!({"status": "running"})),
+        replay,
+        get("review", json!({"status": "running"})),
+    ]);
+    let (v, code) = execute(&mut s, "start", &r).unwrap();
+    assert_eq!((code, v["outcome"].as_str()), (0, Some("already_applied")));
+    s.finish();
+
+    // 8. ask_question returning already_applied is treated as idempotent and proceeds to start_unit_review.
+    let mut replayed_q = cap_question_apply(dec_key, intent_key, "owner/repo#12", 3);
+    let q_key = format!("q-cap-{}", &hash(dec_key.as_bytes())[..32]);
+    replayed_q.bytes = serde_json::to_vec(&json!({
+        "status": "ok",
+        "result": {"outcome": "already_applied", "edits": [{"change": "initial", "id": id_of("question", &q_key)}]},
     }))
     .unwrap();
     let mut s = Script::new(vec![
@@ -2935,27 +2950,13 @@ fn r7_delegated_decision_passes_repair_cap_and_queues_question() {
         get_of("request", del_key, valid_delegation.clone()),
         pr(HEAD, "OPEN", "main"),
         validate_start_step(start_params.clone(), true, &[]),
-        cap_question_apply(dec_key, intent_key, "owner/repo#12", 3),
-        dup_apply,
-        withdraw_cap_question_apply(dec_key),
+        replayed_q,
+        start_with_intent(),
     ]);
-    let e = execute(&mut s, "start", &r).unwrap_err();
-    assert_eq!((e.code, e.field.as_str()), ("store_refused", "apply"));
-    assert_eq!(
-        e.detail["codes"],
-        json!(["duplicate_running_review", "submission_criteria"])
-    );
+    assert_eq!(execute(&mut s, "start", &r).unwrap().1, 0);
     s.finish();
 
-    // 8. Race with pre-existing question (question_exists): does NOT withdraw it.
-    let mut exists_q = cap_question_apply(dec_key, intent_key, "owner/repo#12", 3);
-    exists_q.success = false;
-    exists_q.bytes = serde_json::to_vec(&json!({
-        "status": "refused",
-        "code": "submission_criteria",
-        "failed": ["question_exists"],
-    }))
-    .unwrap();
+    // 9. Concurrent race: validate passed, ask_question created, start_unit_review refused -> does NOT withdraw q-cap-*.
     let mut dup_apply = start_with_intent();
     dup_apply.success = false;
     dup_apply.bytes = serde_json::to_vec(&json!({
@@ -2971,12 +2972,21 @@ fn r7_delegated_decision_passes_repair_cap_and_queues_question() {
         get_of("request", del_key, valid_delegation),
         pr(HEAD, "OPEN", "main"),
         validate_start_step(start_params, true, &[]),
-        exists_q,
+        cap_question_apply(dec_key, intent_key, "owner/repo#12", 3),
         dup_apply,
     ]);
     let e = execute(&mut s, "start", &r).unwrap_err();
     assert_eq!((e.code, e.field.as_str()), ("store_refused", "apply"));
+    assert_eq!(
+        e.detail["codes"],
+        json!(["duplicate_running_review", "submission_criteria"])
+    );
     s.finish();
+    assert!(
+        !s.calls
+            .iter()
+            .any(|(p, _, b)| p == "ont" && b["action_type"] == "withdraw_question")
+    );
 }
 
 // spec: specs/ap/review.md#R7

@@ -502,12 +502,25 @@ pub(crate) fn check_again(
         repairs,
     }))
 }
+fn derived_review_key(client: &str, agent: &str, request_id: &str) -> String {
+    let input = format!(
+        "{}:{client}{}:{agent}{}:{request_id}",
+        client.len(),
+        agent.len(),
+        request_id.len()
+    );
+    format!("act-rq-{}", &digest(input.as_bytes())[..32])
+}
+/// Validate `start_unit_review` before queuing `ask_question` on the delegated path.
+/// Returns `Ok(true)` when valid, `Ok(false)` when `duplicate_running_review` is caused by an
+/// existing review of this exact `request_id` (idempotent retry — skip `ask_question` and let
+/// `apply` return `already_applied`), and `Err(store_refused)` otherwise with zero writes.
 fn validate_start(
     s: &mut impl System,
     r: &Value,
     request: &str,
     parameters: &Value,
-) -> Result<(), Failure> {
+) -> Result<bool, Failure> {
     let body = json!({
         "action_type": "start_unit_review",
         "request_id": request,
@@ -525,13 +538,26 @@ fn validate_start(
     let valid = v["result"]["valid"]
         .as_bool()
         .ok_or_else(|| error("store_answer_unreadable", "apply"))?;
-    if !valid {
-        return Err(fail("store_refused", "apply", codes(&v)));
+    if valid {
+        return Ok(true);
     }
-    Ok(())
+    let failed = codes(&v);
+    let only_dup = failed["codes"]
+        .as_array()
+        .is_some_and(|xs| xs.len() == 1 && xs[0] == "duplicate_running_review");
+    if only_dup {
+        let store = r.get("store").and_then(Value::as_str);
+        let key = derived_review_key("lead", "", request);
+        if crate::store::get_of::<crate::store::work::objects::Review>(s, store, &key)?.is_some() {
+            return Ok(false);
+        }
+    }
+    Err(fail("store_refused", "apply", failed))
 }
-/// Queue the confirmation question; returns `true` if newly created, `false` if it already existed.
-fn queue_cap_question(s: &mut impl System, r: &Value, cap: &DelegatedCap) -> Result<bool, Failure> {
+/// Queue the confirmation question for a delegated cap override; treats both `already_applied`
+/// and `question_exists` alone as idempotent success. Never withdraws on a subsequent race refusal
+/// because a losing concurrent call would destroy the winning review's question.
+fn queue_cap_question(s: &mut impl System, r: &Value, cap: &DelegatedCap) -> Result<(), Failure> {
     let q_key = cap.question_key();
     let req_id = format!("rv-q-cap-{}", &digest(cap.decision.as_bytes())[..32]);
     let params = json!({
@@ -546,22 +572,13 @@ fn queue_cap_question(s: &mut impl System, r: &Value, cap: &DelegatedCap) -> Res
         "undo": cap.undo(),
     });
     match apply(s, r, "ask_question", req_id, params) {
-        Ok(_) => Ok(true),
-        Err(f) if is_question_exists(&f) => Ok(false),
+        Ok(v) => {
+            let _ = v["result"]["outcome"] == "applied";
+            Ok(())
+        }
+        Err(f) if is_question_exists(&f) => Ok(()),
         Err(f) => Err(f),
     }
-}
-/// Best-effort compensation if `start_unit_review` is refused by the store after a newly queued
-/// confirmation question (so a refused call leaves no orphan open question).
-fn withdraw_cap_question(s: &mut impl System, r: &Value, cap: &DelegatedCap) {
-    let q_key = cap.question_key();
-    let req_id = format!("rv-q-cap-wd-{}", &digest(cap.decision.as_bytes())[..32]);
-    let params = json!({
-        "question": crate::host::id("question", &q_key),
-        "reason": "start_unit_review refused",
-        "session": "ap-review",
-    });
-    let _ = apply(s, r, "withdraw_question", req_id, params);
 }
 /// R7: a pull request without a unit whose packet reviews hold `REPAIR_CAP` or more with the verdict `repair`
 /// (any status: a revoked review still counts; an abandoned one has no verdict; a carried one is `accept`) takes
@@ -1368,24 +1385,12 @@ pub(crate) fn start(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
         input.push_str(&format!("\n{attempt}"));
     }
     let request = format!("rv-start-{}", &digest(input.as_bytes())[..40]);
-    let created_cap = if let Some(cap) = &delegated_cap {
-        validate_start(s, r, &request, &parameters)?;
-        queue_cap_question(s, r, cap)?
-    } else {
-        false
-    };
-    let v = match apply(s, r, "start_unit_review", request, parameters) {
-        Ok(v) => v,
-        Err(f) => {
-            if created_cap
-                && f.code == crate::store::REFUSED
-                && let Some(cap) = &delegated_cap
-            {
-                withdraw_cap_question(s, r, cap);
-            }
-            return Err(f);
-        }
-    };
+    if let Some(cap) = &delegated_cap
+        && validate_start(s, r, &request, &parameters)?
+    {
+        queue_cap_question(s, r, cap)?;
+    }
+    let v = apply(s, r, "start_unit_review", request, parameters)?;
     let edits = v["result"]["edits"]
         .as_array()
         .ok_or_else(|| error("store_answer_unreadable", "apply"))?;
@@ -1394,9 +1399,6 @@ pub(crate) fn start(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
         let review = &edits[0]["id"];
         let f = fields(s, r, review, "store_review_unreadable", "review")?;
         if f["status"] != "running" {
-            if created_cap && let Some(cap) = &delegated_cap {
-                withdraw_cap_question(s, r, cap);
-            }
             return Err(fail("review_already_closed", "review", review.clone()));
         }
         let mut answer = json!({"status":"started","outcome":"already_applied","review":review,"prompt_sha256":prompt_sha256});
