@@ -120,6 +120,9 @@ pub struct Context {
     /// Local calls and external library callers leave this `None` and read
     /// `principal::engine_identity()` from the kernel.
     pub(crate) peer_identity: Option<crate::principal::EngineIdentity>,
+    /// Verified door-asserted identity set exclusively by `crate::cli::run_from`
+    /// after checking root uid and `--door-assertion-fd`.
+    pub(crate) door_identity: Option<crate::principal::EngineIdentity>,
     /// The MCP server's role (`ONT_ROLE`, or `X-Ont-Role` over `ont serve`)
     /// when a tool call on the second store core gave its own `role`
     /// (`specs/ont/mcp.md` R22): the claimed role must equal it. `None`
@@ -155,16 +158,33 @@ impl Context {
             snapshot_max_heads: max,
             read_only: false,
             peer_identity: None,
+            door_identity: None,
             server_role: None,
         }
     }
     /// The identity of this call: the peer identity authenticated by
-    /// `crate::serve` when set, else the kernel identity of this process.
+    /// `crate::serve` when set, else the verified door-asserted identity
+    /// when set, else the kernel identity of this process.
     pub(crate) fn identity(&self) -> Result<crate::principal::EngineIdentity, Failure> {
         if let Some(identity) = &self.peer_identity {
             return Ok(identity.clone());
         }
+        if let Some(identity) = &self.door_identity {
+            return Ok(identity.clone());
+        }
         crate::principal::engine_identity()
+    }
+    /// Trust label for this call's identity (`specs/ont/action.md` R13, R101):
+    /// `"self_reported"` for remote `ont serve` (`ts:` peer), `"door"` for a
+    /// verified `--door-assertion-fd`, `"uid"` for a local kernel identity.
+    pub(crate) fn actor_trust(&self) -> &'static str {
+        if self.peer_identity.is_some() {
+            "self_reported"
+        } else if self.door_identity.is_some() {
+            "door"
+        } else {
+            "uid"
+        }
     }
     /// Test-only constructor: a small snapshot page size (and hard head
     /// bound) without a global.

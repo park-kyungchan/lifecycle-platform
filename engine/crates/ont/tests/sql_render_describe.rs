@@ -695,7 +695,10 @@ fn sql_store_is_taken_by_describe_render_and_backup() {
             .unwrap()
             .clone()
     };
-    assert_eq!(command("describe")["options"], json!(["--sql-store"]));
+    assert_eq!(
+        command("describe")["options"],
+        json!(["--sql-store", "--door-assertion-fd"])
+    );
     assert_eq!(
         command("describe")["notes"],
         "{} is an index; domain or one scope (object_type, about?, action_type?, function?, view?: string|null) gives whole entries in pages (continuation?: string|null); names?: bool|null"
@@ -710,7 +713,8 @@ fn sql_store_is_taken_by_describe_render_and_backup() {
             "--section",
             "--preimage-dir",
             "--arg",
-            "--sql-store"
+            "--sql-store",
+            "--door-assertion-fd"
         ])
     );
     let dir = p.dir().display().to_string();

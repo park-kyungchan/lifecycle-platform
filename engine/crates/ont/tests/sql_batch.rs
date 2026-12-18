@@ -64,7 +64,7 @@ fn kernel_node() -> String {
 }
 /// The actor of a call of client `cli` without other claims.
 fn cli_actor() -> Value {
-    json!({"actor_trust":"self_reported","claimed":["client"],"client":"cli",
+    json!({"actor_trust":"uid","claimed":["client"],"client":"cli",
         "host":kernel_node(),"principal":format!("uid:{}", kernel_uid())})
 }
 /// The action id `action.md` R9 derives for client `cli`, no agent.
@@ -323,7 +323,10 @@ fn action_batch_takes_sql_store_only() {
         .find(|c| c["command"] == "action batch")
         .unwrap()
         .clone();
-    assert_eq!(batch["options"], json!(["--client", "--sql-store"]));
+    assert_eq!(
+        batch["options"],
+        json!(["--client", "--sql-store", "--door-assertion-fd"])
+    );
     assert_eq!(batch["stdin_json"], true);
     let t = setup();
     let body = json!({"request_id":"b-1","actions":[tag("a", "i-1")]});
@@ -499,7 +502,7 @@ fn batch_applies_every_item_in_one_transaction() {
     let result = &ans["result"];
     assert_eq!(result["outcome"], "applied");
     assert_eq!(result["request_id"], "b-1");
-    assert_eq!(result["actor_trust"], "self_reported");
+    assert_eq!(result["actor_trust"], "uid");
     let items = result["items"].as_array().unwrap();
     assert_eq!(items.len(), 3);
     for (i, (action_type, rid)) in [

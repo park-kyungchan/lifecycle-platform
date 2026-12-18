@@ -342,7 +342,7 @@ fn outside_the_roles_grant_is_refused_not_granted_and_logged() {
         assert_eq!(line["function"], "write_fn");
         assert_eq!(line["called_at"], NOW);
         assert_eq!(line["actor"]["principal"], principal());
-        assert_eq!(line["actor"]["actor_trust"], "self_reported");
+        assert_eq!(line["actor"]["actor_trust"], "uid");
     }
     assert_eq!(fn_lines[0]["actor"]["role"], "auditor");
     assert!(fn_lines[1]["actor"].get("role").is_none());
@@ -666,7 +666,7 @@ fn one_account_may_claim_each_role_the_file_admits() {
     for (row, role) in rows.iter().zip(["auditor", "scribe"]) {
         assert_eq!(row["actor"]["role"], role);
         assert_eq!(row["actor"]["principal"], principal());
-        assert_eq!(row["actor"]["actor_trust"], "self_reported");
+        assert_eq!(row["actor"]["actor_trust"], "uid");
         assert!(
             row["actor"]["claimed"]
                 .as_array()

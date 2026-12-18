@@ -1023,6 +1023,8 @@ struct SqlLogRequest {
     #[serde(default)]
     actor: Option<BTreeMap<String, String>>,
     #[serde(default)]
+    actor_trust: Option<String>,
+    #[serde(default)]
     parameters: Option<bool>,
     #[serde(default)]
     limit: Option<u64>,
@@ -1059,6 +1061,7 @@ pub(crate) fn log(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer, F
         since,
         until,
         actor,
+        actor_trust,
         parameters,
         limit,
         continuation,
@@ -1074,6 +1077,7 @@ pub(crate) fn log(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer, F
         since,
         until,
         actor,
+        actor_trust,
         parameters,
         limit,
         continuation,

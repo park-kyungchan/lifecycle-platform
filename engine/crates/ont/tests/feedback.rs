@@ -85,8 +85,8 @@ fn every_help_form_is_json_without_stdin_or_a_store() {
         );
         assert_eq!(out.code, 0, "{}", out.stdout);
         assert!(out.stderr.is_empty());
-        // Help text budget in bytes, raised from 5500 by 406 bytes when serve was added (2026-11-24) and by 74 bytes when --sql-store was added, and by 163 bytes when store convert was added, and by 150 bytes when aggregate and log took --sql-store, and by 93 bytes when describe, render and backup took --sql-store, and by 28 bytes when action validate and apply took --sql-store, and by 494 bytes when action batch was added, and by 13 bytes when fn took --sql-store, and by 310 bytes when schema plan was added (the entry 196, --markdown 16, --accepted-by 68, schema install's --sql-store and --accepted-by 30), and by 494 bytes when scenario was added, and by 80 bytes when describe's notes named the index, the scopes and the continuation.
-        assert!(out.stdout.len() <= 7805);
+        // Help text budget in bytes, raised from 5500 by 406 bytes when serve was added (2026-11-24) and by 74 bytes when --sql-store was added, and by 163 bytes when store convert was added, and by 150 bytes when aggregate and log took --sql-store, and by 93 bytes when describe, render and backup took --sql-store, and by 28 bytes when action validate and apply took --sql-store, and by 494 bytes when action batch was added, and by 13 bytes when fn took --sql-store, and by 310 bytes when schema plan was added (the entry 196, --markdown 16, --accepted-by 68, schema install's --sql-store and --accepted-by 30), and by 494 bytes when scenario was added, and by 80 bytes when describe's notes named the index, the scopes and the continuation, and by 383 bytes when --door-assertion-fd (345) and log actor_trust (38) were added.
+        assert!(out.stdout.len() <= 8188, "stdout length {}", out.stdout.len());
         let body: Value = serde_json::from_str(&out.stdout).unwrap();
         assert_eq!(body["status"], "ok");
         for command in body["commands"].as_array().unwrap() {
@@ -291,7 +291,7 @@ fn filter_refusal_codes_have_fields_and_rules_cli_and_mcp() {
     }
     let answer = t.mcp("ont_index", json!({"sources":[]}));
     diagnostic(&answer, "invalid_request", "/sources");
-    assert!(ont::mcp::tools_list().to_string().len() <= 6500);
+    assert!(ont::mcp::tools_list().to_string().len() <= 6600, "len {}", ont::mcp::tools_list().to_string().len());
 }
 
 #[test]
@@ -342,7 +342,7 @@ fn tools_list_wire_answer_is_at_most_6000_bytes() {
         .handle_line(br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
         .unwrap();
     // Leave one byte for the trailing newline.
-    assert!(answer.to_string().len() < 6500);
+    assert!(answer.to_string().len() < 6600, "len {}", answer.to_string().len());
     assert_eq!(answer["result"]["tools"].as_array().unwrap().len(), 9);
     let index = answer["result"]["tools"]
         .as_array()

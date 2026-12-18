@@ -93,6 +93,8 @@ pub struct LogRequest {
     #[serde(default)]
     pub actor: Option<BTreeMap<String, String>>,
     #[serde(default)]
+    pub actor_trust: Option<String>,
+    #[serde(default)]
     pub parameters: Option<bool>,
     #[serde(default)]
     pub limit: Option<u64>,
@@ -142,6 +144,7 @@ struct Filter {
     since: Option<u64>,
     until: Option<u64>,
     actor: BTreeMap<String, String>,
+    actor_trust: Option<String>,
     parameters: bool,
     /// The one domain of the second core's `domain` (`read-sql.md` R20).
     domain: Option<String>,
@@ -170,12 +173,25 @@ impl Filter {
                 }),
             }
         };
+        let actor_trust = match req.actor_trust.as_deref() {
+            None => None,
+            Some(v @ ("uid" | "door" | "self_reported")) => Some(v.to_string()),
+            Some(_) => {
+                return Err(Refusal::input(
+                    "invalid_request",
+                    "/actor_trust",
+                    "uid, door, or self_reported",
+                )
+                .into());
+            }
+        };
         Ok(Self {
             refused,
             action_type: req.action_type.clone(),
             since: time("/since", &req.since)?,
             until: time("/until", &req.until)?,
             actor: req.actor.clone().unwrap_or_default(),
+            actor_trust,
             parameters: req.parameters.unwrap_or(false),
             domain: None,
         })
@@ -188,6 +204,10 @@ impl Filter {
                 .actor
                 .iter()
                 .all(|(k, v)| actor.get(k).and_then(Value::as_str) == Some(v.as_str()))
+            && self
+                .actor_trust
+                .as_deref()
+                .is_none_or(|t| actor.get("actor_trust").and_then(Value::as_str) == Some(t))
     }
 }
 

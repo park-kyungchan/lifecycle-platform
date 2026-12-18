@@ -91,7 +91,7 @@ const SPECS: &[Spec] = &[
         words: &["describe"],
         files: &[0],
         form: "describe",
-        options: &["--sql-store"],
+        options: &["--sql-store", "--door-assertion-fd"],
         stdin: true,
         fields: "op?: describe|null; domain?: string|null; object_type?: string|null",
         example: "echo '{}' | ont describe",
@@ -101,7 +101,7 @@ const SPECS: &[Spec] = &[
         words: &["get"],
         files: &[0],
         form: "get",
-        options: &["--sql-store"],
+        options: &["--sql-store", "--door-assertion-fd"],
         stdin: true,
         fields: "op?: get|null; id: {object_type:string,namespace:{instance:string,account:string},native_key:string}",
         example: "echo '{\"id\":{\"object_type\":\"task\",\"namespace\":{\"instance\":\"local\",\"account\":\"root\"},\"native_key\":\"demo\"}}' | ont get",
@@ -131,7 +131,7 @@ const SPECS: &[Spec] = &[
         words: &["search"],
         files: &[0],
         form: "search",
-        options: &["--sql-store"],
+        options: &["--sql-store", "--door-assertion-fd"],
         stdin: true,
         fields: "op?: search|null; object_type: string; where?: filter|null; limit?: null or integer 1-1000; continuation?: null or string from previous result. Filter: eq|ne|lt|le|gt|ge|prefix [property,value], in [property,[values]], unresolved property, all|any|none [filters]",
         example: "echo '{\"object_type\":\"task\",\"limit\":10}' | ont search",
@@ -141,7 +141,7 @@ const SPECS: &[Spec] = &[
         words: &["around"],
         files: &[0],
         form: "around",
-        options: &["--sql-store"],
+        options: &["--sql-store", "--door-assertion-fd"],
         stdin: true,
         fields: "op?: search_around|null; from: {object_type,where?:filter}; path: 1-3 link names; limit?: 1-1000 (default 100)",
         example: "echo '{\"from\":{\"object_type\":\"hold\"},\"path\":[\"task\"]}' | ont around",
@@ -151,7 +151,7 @@ const SPECS: &[Spec] = &[
         words: &["aggregate"],
         files: &[0],
         form: "aggregate",
-        options: &["--sql-store"],
+        options: &["--sql-store", "--door-assertion-fd"],
         stdin: true,
         fields: "op?: aggregate|null; object_type; where?:filter; group_by: 0-2 properties; metrics: [count] only; requires derive; --sql-store: 1-4 metrics, sum|min|max|avg, ref and day|month keys",
         example: "echo '{\"object_type\":\"hold\",\"group_by\":[\"status\"],\"metrics\":[\"count\"]}' | ont aggregate",
@@ -161,9 +161,9 @@ const SPECS: &[Spec] = &[
         words: &["log"],
         files: &[0],
         form: "log",
-        options: &["--sql-store"],
+        options: &["--sql-store", "--door-assertion-fd"],
         stdin: true,
-        fields: "outcome?: applied|refused; action_type?; since?,until?: UTC; actor?: object; parameters?: bool; limit?: 1-1000; continuation?; --sql-store: object?, action_id?, domain?, basis?: bool",
+        fields: "outcome?: applied|refused; action_type?; since?,until?: UTC; actor?: object; actor_trust?: uid|door|self_reported; parameters?: bool; limit?: 1-1000; continuation?; --sql-store: object?, action_id?, domain?, basis?: bool",
         example: "echo {} | ont log",
     },
     Spec {
@@ -179,6 +179,7 @@ const SPECS: &[Spec] = &[
             "--preimage-dir",
             "--arg",
             "--sql-store",
+            "--door-assertion-fd",
         ],
         stdin: true,
         fields: "stdin only without options: op?: render|null; view: string from installed schema; args?: {name:string}",
@@ -189,7 +190,7 @@ const SPECS: &[Spec] = &[
         words: &["action", "list"],
         files: &[0],
         form: "action list",
-        options: &["--client"],
+        options: &["--client", "--door-assertion-fd"],
         stdin: true,
         fields: "op?: list_actions|null; domain?: string|null",
         example: "echo '{}' | ont action list",
@@ -199,7 +200,7 @@ const SPECS: &[Spec] = &[
         words: &["action", "validate"],
         files: &[0],
         form: "action validate",
-        options: &["--client", "--sql-store"],
+        options: &["--client", "--sql-store", "--door-assertion-fd"],
         stdin: true,
         fields: "op?: validate_action|null; action_type: string; parameters: object (names/types from action list); agent?,session?: null or 1-64 of [A-Za-z0-9._:-]; request_id?: null or 1-64 of [A-Za-z0-9._-]; expected?: null or [{id,revision:string}]",
         example: "echo '{\"action_type\":\"create_tag\",\"parameters\":{\"label\":\"demo\"},\"request_id\":\"demo-1\"}' | ont action validate",
@@ -209,7 +210,7 @@ const SPECS: &[Spec] = &[
         words: &["action", "apply"],
         files: &[0],
         form: "action apply",
-        options: &["--client", "--sql-store"],
+        options: &["--client", "--sql-store", "--door-assertion-fd"],
         stdin: true,
         fields: "op?: apply_action|null; action_type: string; parameters: object (action list); agent?,session?: null or 1-64 of [A-Za-z0-9._:-]; request_id?: null or 1-64 of [A-Za-z0-9._-] (reuse unchanged on retry); expected?: null or [{id,revision:string}] from validate basis; id form as get",
         example: "echo '{\"action_type\":\"create_tag\",\"parameters\":{\"label\":\"demo\"},\"request_id\":\"demo-1\"}' | ont action apply",
@@ -219,7 +220,7 @@ const SPECS: &[Spec] = &[
         words: &["action", "batch"],
         files: &[0],
         form: "action batch",
-        options: &["--client", "--sql-store"],
+        options: &["--client", "--sql-store", "--door-assertion-fd"],
         stdin: true,
         fields: "op?: apply_batch|null; request_id: 1-64 of [A-Za-z0-9._-]; domain?,agent?,session?: as apply; actions: 1-64 of {action_type, parameters, request_id, expected?} as apply's; needs --sql-store DIR",
         example: "echo '{\"request_id\":\"b-1\",\"actions\":[{\"action_type\":\"create_tag\",\"parameters\":{\"label\":\"demo\"},\"request_id\":\"i-1\"}]}' | ont --sql-store DIR action batch",
@@ -229,7 +230,7 @@ const SPECS: &[Spec] = &[
         words: &["scenario"],
         files: &[0],
         form: "scenario",
-        options: &["--client", "--sql-store"],
+        options: &["--client", "--sql-store", "--door-assertion-fd"],
         stdin: true,
         fields: "domain: string; schema?: null or candidate schema FILE; agent?,session?: as apply; steps: 1-64 of {action_type, parameters, expected?, request_id?} as apply's or {fn, args?}; all rolled back; needs --sql-store DIR",
         example: "echo '{\"domain\":\"demo\",\"steps\":[{\"action_type\":\"create_tag\",\"parameters\":{\"label\":\"demo\"}},{\"fn\":\"lookup\"}]}' | ont --sql-store DIR scenario",
@@ -239,7 +240,7 @@ const SPECS: &[Spec] = &[
         words: &["fn"],
         files: &[1],
         form: "fn NAME",
-        options: &["--sql-store"],
+        options: &["--sql-store", "--door-assertion-fd"],
         stdin: true,
         fields: "parameters?: object (functions in describe); domain?: string",
         example: "echo '{\"parameters\":{\"word\":\"demo\"}}' | ont fn lookup",
@@ -273,6 +274,7 @@ pub(crate) const OPTIONS: &[(&str, &str)] = &[
         "--client",
         "NAME: ASCII lowercase letter/digit then lowercase letters/digits/'-', 1-32 bytes",
     ),
+    ("--door-assertion-fd", "FD (root-only inherited pipe/memfd)"),
     ("--bind", "ADDR:PORT (Tailscale IP only)"),
     (
         "--tailscale-socket",
@@ -414,8 +416,12 @@ mod tests {
     fn usage_and_dispatch_have_the_same_commands_and_options() {
         let help = help(&[]).unwrap_or(Value::Null);
         assert_eq!(help["commands"].as_array().map(Vec::len), Some(SPECS.len()));
-        // Help text budget in bytes, raised from 5500 by 406 bytes when serve was added (2026-11-24) and by 74 bytes when --sql-store was added, and by 163 bytes when store convert was added, and by 150 bytes when aggregate and log took --sql-store, and by 93 bytes when describe, render and backup took --sql-store, and by 28 bytes when action validate and apply took --sql-store, and by 494 bytes when action batch was added, and by 13 bytes when fn took --sql-store; mcp and serve taking --sql-store (28 bytes) fit under it; and by 310 bytes when schema plan was added (the entry 196, --markdown 16, --accepted-by 68, schema install's --sql-store and --accepted-by 30), and by 494 bytes when scenario was added.
-        assert!(help.to_string().len() < 7725);
+        // Help text budget in bytes, raised from 5500 by 406 bytes when serve was added (2026-11-24) and by 74 bytes when --sql-store was added, and by 163 bytes when store convert was added, and by 150 bytes when aggregate and log took --sql-store, and by 93 bytes when describe, render and backup took --sql-store, and by 28 bytes when action validate and apply took --sql-store, and by 494 bytes when action batch was added, and by 13 bytes when fn took --sql-store; mcp and serve taking --sql-store (28 bytes) fit under it; and by 310 bytes when schema plan was added (the entry 196, --markdown 16, --accepted-by 68, schema install's --sql-store and --accepted-by 30), and by 494 bytes when scenario was added, and by 383 bytes when --door-assertion-fd (345) and log actor_trust (38) were added.
+        assert!(
+            help.to_string().len() < 8108,
+            "help length {}",
+            help.to_string().len()
+        );
         for spec in SPECS {
             for files in spec.files {
                 let mut words: Vec<String> = spec.words.iter().map(|s| s.to_string()).collect();

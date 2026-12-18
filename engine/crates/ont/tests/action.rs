@@ -1308,7 +1308,7 @@ fn expected_actor(
     role: Option<&str>,
 ) -> Value {
     let mut a = json!({
-        "actor_trust":"self_reported","client":client,
+        "actor_trust":"uid","client":client,
         "host":kernel_node(),"principal":format!("uid:{}", kernel_uid())
     });
     let mut claimed = vec!["client"];
@@ -1357,7 +1357,7 @@ fn engine_writes_principal_and_host_into_the_actor() {
         }
         let (code, ans) = apply(&t, body);
         assert_eq!(code, 0, "{ans}");
-        assert_eq!(ans["result"]["actor_trust"], "self_reported");
+        assert_eq!(ans["result"]["actor_trust"], "uid");
         assert!(ans["result"].get("host").is_none() && ans["result"].get("claimed").is_none());
     }
     // Through the library with a Context the test builds.
@@ -1790,10 +1790,10 @@ fn actor_role_rule_value_writes_the_logged_role() {
     let ans = json!({"result": lib_apply(&ctx, req.clone()).unwrap()});
     assert_eq!(label_of(&t, &ans), "deliver");
     assert!(ans["result"]["edits"][0].get("values").is_none(), "{ans}");
-    assert_eq!(ans["result"]["actor_trust"], "self_reported");
+    assert_eq!(ans["result"]["actor_trust"], "uid");
     let actors = t.applied_actors();
     assert_eq!(actors[0]["role"], "deliver");
-    assert_eq!(actors[0]["actor_trust"], "self_reported");
+    assert_eq!(actors[0]["actor_trust"], "uid");
     let first = ans["result"]["edits"][0]["id"].clone();
     // A replay of the applied request id answers already_applied without
     // judging the role again, even with none.

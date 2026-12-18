@@ -29,6 +29,172 @@ pub struct EngineIdentity {
     pub host: String,
 }
 
+/// Maximum byte size of a `--door-assertion-fd` payload.
+pub(crate) const DOOR_ASSERTION_MAX_BYTES: usize = 256;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DoorAssertion {
+    principal: String,
+}
+
+/// Refusal returned when `--door-assertion-fd` fails caller, fd, stat, or
+/// payload checks. Never includes raw payload bytes.
+pub(crate) fn door_not_admitted(detail: &'static str) -> Refusal {
+    Refusal::new("door_not_admitted")
+        .with("field", json!("--door-assertion-fd"))
+        .with("detail", json!(detail))
+        .with(
+            "hint",
+            json!(
+                "Pass a root-owned pipe or sealed memfd containing one JSON line {\"principal\":\"uid:<nonzero>\"} as root."
+            ),
+        )
+}
+
+fn is_anon_pipe_target(target: &[u8]) -> bool {
+    target
+        .strip_prefix(b"pipe:[")
+        .and_then(|s| s.strip_suffix(b"]"))
+        .is_some_and(|digits| !digits.is_empty() && digits.iter().all(u8::is_ascii_digit))
+}
+
+fn is_memfd_target(target: &[u8]) -> bool {
+    target.starts_with(b"/memfd:")
+}
+
+/// Read and verify one door assertion from inherited fd `fd_str`
+/// (`specs/ont/action.md` R101). Requires a root-owned anonymous pipe
+/// (`S_ISFIFO`) or sealed memfd (`S_ISREG` with `F_SEAL_WRITE`) holding a
+/// single JSON line `{"principal":"uid:<nonzero>"}` of at most 256 bytes.
+pub(crate) fn read_door_assertion(fd_str: &str) -> Result<EngineIdentity, Failure> {
+    use rustix::fs::{FileType, Mode, OFlags, SealFlags};
+    use std::io::ErrorKind;
+    use std::os::fd::AsRawFd;
+
+    let fail = |detail: &'static str| Failure::Refused(door_not_admitted(detail));
+    if fd_str.is_empty()
+        || fd_str.len() > 10
+        || fd_str.starts_with('0')
+        || !fd_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(fail("invalid_fd"));
+    }
+    let Ok(fd_num) = fd_str.parse::<u32>() else {
+        return Err(fail("invalid_fd"));
+    };
+    if fd_num < 3 {
+        return Err(fail("invalid_fd"));
+    }
+    let proc_path = format!("/proc/self/fd/{fd_num}");
+    let Ok(pre_target) = rustix::fs::readlink(&proc_path, Vec::new()) else {
+        return Err(fail("invalid_fd"));
+    };
+    let pre_bytes = pre_target.as_bytes();
+    let is_pipe = is_anon_pipe_target(pre_bytes);
+    let is_memfd = is_memfd_target(pre_bytes);
+    if !is_pipe && !is_memfd {
+        return Err(fail("invalid_fd"));
+    }
+    let Ok(fd) = rustix::fs::open(
+        &proc_path,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOCTTY,
+        Mode::empty(),
+    ) else {
+        return Err(fail("invalid_fd"));
+    };
+    let opened_proc = format!("/proc/self/fd/{}", fd.as_raw_fd());
+    let Ok(post_target) = rustix::fs::readlink(&opened_proc, Vec::new()) else {
+        return Err(fail("invalid_fd"));
+    };
+    if post_target.as_bytes() != pre_bytes {
+        return Err(fail("invalid_fd"));
+    }
+    let Ok(stat) = rustix::fs::fstat(&fd) else {
+        return Err(fail("invalid_stat"));
+    };
+    if stat.st_uid != 0 {
+        return Err(fail("invalid_stat"));
+    }
+    if is_pipe {
+        if FileType::from_raw_mode(stat.st_mode) != FileType::Fifo {
+            return Err(fail("invalid_stat"));
+        }
+    } else {
+        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
+            || stat.st_size < 0
+            || stat.st_size > DOOR_ASSERTION_MAX_BYTES as i64
+        {
+            return Err(fail("invalid_stat"));
+        }
+        let Ok(seals) = rustix::fs::fcntl_get_seals(&fd) else {
+            return Err(fail("invalid_stat"));
+        };
+        if !seals.contains(SealFlags::WRITE) {
+            return Err(fail("invalid_stat"));
+        }
+    }
+    let mut file = std::fs::File::from(fd);
+    let mut bytes = Vec::with_capacity(DOOR_ASSERTION_MAX_BYTES + 1);
+    let mut buf = [0u8; DOOR_ASSERTION_MAX_BYTES + 1];
+    loop {
+        let remaining = (DOOR_ASSERTION_MAX_BYTES + 1).saturating_sub(bytes.len());
+        if remaining == 0 {
+            return Err(fail("oversized"));
+        }
+        match file.read(&mut buf[..remaining]) {
+            Ok(0) => break,
+            Ok(n) => {
+                bytes.extend_from_slice(&buf[..n]);
+                if bytes.len() > DOOR_ASSERTION_MAX_BYTES {
+                    return Err(fail("oversized"));
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                if bytes.is_empty() {
+                    return Err(fail("malformed_assertion"));
+                }
+                break;
+            }
+            Err(_) => return Err(fail("invalid_fd")),
+        }
+    }
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return Err(fail("malformed_assertion"));
+    };
+    let line = text.strip_suffix('\n').unwrap_or(text);
+    if line.is_empty()
+        || line.contains('\n')
+        || line.contains('\r')
+        || !line.starts_with('{')
+        || !line.ends_with('}')
+    {
+        return Err(fail("malformed_assertion"));
+    }
+    let Ok(assertion) = serde_json::from_str::<DoorAssertion>(line) else {
+        return Err(fail("malformed_assertion"));
+    };
+    let Some(digits) = assertion.principal.strip_prefix("uid:") else {
+        return Err(fail("malformed_assertion"));
+    };
+    if digits.is_empty() || digits.len() > 10 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(fail("malformed_assertion"));
+    }
+    let Ok(uid) = digits.parse::<u32>() else {
+        return Err(fail("malformed_assertion"));
+    };
+    if digits != uid.to_string() {
+        return Err(fail("malformed_assertion"));
+    }
+    if uid == 0 {
+        return Err(fail("uid_zero_forbidden"));
+    }
+    let mut identity = engine_identity()?;
+    identity.principal = assertion.principal;
+    Ok(identity)
+}
+
 /// Read the engine's identity from the kernel, now. Fails (internal,
 /// `actor_identity_unreadable`) when the node name cannot be read, is empty
 /// or is not UTF-8. This is the one place that reads it; it takes no

@@ -219,10 +219,10 @@ fn tools() -> Vec<Tool> {
             op: ToolOp::Read(Op::Log),
             spec: json!({
                 "name":"ont_log",
-                "description":"Applied actions (outcome applied, default) or recorded refusals (outcome refused, with code and failed criteria), newest first. Filters: action_type, since/until (UTC 2026-11-17T00:00:00Z), actor members e.g. {\"role\":\"verifier\"}; parameters:true adds parameters; limit 1-1000 (default 100); continuation pages. Rows outside your grants count in withheld.",
+                "description":"Applied actions (outcome applied, default) or recorded refusals (outcome refused, with code and failed criteria), newest first. Filters: action_type, since/until (UTC 2026-11-17T00:00:00Z), actor members e.g. {\"role\":\"verifier\"}, actor_trust (uid|door|self_reported); parameters:true adds parameters; limit 1-1000 (default 100); continuation pages. Rows outside your grants count in withheld.",
                 "inputSchema":{"type":"object","additionalProperties":false,
                     "properties":{"outcome":{"enum":["applied","refused"]},"action_type":s,"since":s,"until":s,
-                        "actor":{"type":"object","additionalProperties":s},"parameters":{"type":"boolean"},
+                        "actor":{"type":"object","additionalProperties":s},"actor_trust":{"enum":["uid","door","self_reported"]},"parameters":{"type":"boolean"},
                         "limit":{"type":"integer","minimum":1,"maximum":1000},"continuation":s}}
             }),
         },

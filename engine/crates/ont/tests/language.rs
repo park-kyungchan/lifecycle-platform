@@ -480,7 +480,7 @@ fn descriptions_keep_mcp_response_and_tool_list_bounds() {
     );
     assert_eq!(one["result"]["continuation"], Value::Null);
     assert!(one.to_string().len() < ont::describe::MAX_ANSWER_BYTES);
-    assert!(ont::mcp::tools_list().to_string().len() <= 6500);
+    assert!(ont::mcp::tools_list().to_string().len() <= 6600);
     assert!(t.logs().is_empty());
 }
 

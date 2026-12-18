@@ -55,6 +55,7 @@ struct Cli {
     from_path: Option<String>,
     sources: Vec<String>,
     client: Option<String>,
+    door_assertion_fd: Option<String>,
     bind: Option<String>,
     tailscale_socket: Option<String>,
     command: Vec<String>,
@@ -123,6 +124,7 @@ fn parse_args(args: &[String]) -> Result<Cli, Refusal> {
         from_path: None,
         sources: Vec::new(),
         client: None,
+        door_assertion_fd: None,
         bind: None,
         tailscale_socket: None,
         command: Vec::new(),
@@ -202,6 +204,17 @@ fn parse_args(args: &[String]) -> Result<Cli, Refusal> {
                         .ok_or_else(|| invalid_argument("--client"))?
                         .clone(),
                 );
+            }
+            "--door-assertion-fd" => {
+                let value = it
+                    .next()
+                    .ok_or_else(|| invalid_argument("--door-assertion-fd"))?;
+                if cli.door_assertion_fd.replace(value.clone()).is_some() {
+                    return Err(crate::usage::invalid(
+                        "--door-assertion-fd",
+                        "option must occur only once",
+                    ));
+                }
             }
             "--bind" => {
                 cli.bind = Some(it.next().ok_or_else(|| invalid_argument("--bind"))?.clone());
@@ -796,6 +809,12 @@ pub fn run_from(
         return run_gen(&cli);
     }
     if let Err(code) = check_uid(real_uid, effective_uid) {
+        if cli.door_assertion_fd.is_some() {
+            return render(
+                Err(crate::principal::door_not_admitted("not_root").into()),
+                0,
+            );
+        }
         return render(Err(Refusal::new(code).into()), 0);
     }
     if crate::usage::resolve(&cli.command).is_ok_and(|c| c == crate::usage::Command::Mcp) {
@@ -840,6 +859,20 @@ pub fn run_from(
     ctx.client = client;
     ctx.agent = std::env::var("ONT_AGENT").ok().filter(|s| !s.is_empty());
     ctx.role = std::env::var("ONT_ROLE").ok().filter(|s| !s.is_empty());
+    if let Some(fd) = cli.door_assertion_fd.as_deref() {
+        if let Some(cmd) = resolved_cmd
+            && let Err(r) = check_options(&cli, cmd)
+        {
+            return render(
+                Err(crate::usage::attach_command_hint_refusal(cmd, r).into()),
+                now,
+            );
+        }
+        match crate::principal::read_door_assertion(fd) {
+            Ok(identity) => ctx.door_identity = Some(identity),
+            Err(f) => return render(Err(f), now),
+        }
+    }
     // `schema plan --markdown`: the table of the plan's answer; a refusal
     // stays the JSON line (`specs/ont/schema-plan.md` R12).
     if cli.markdown
@@ -1091,6 +1124,7 @@ mod tests {
                 args.push(
                     match *name {
                         "--now" | "--expect-blocks" => "0",
+                        "--door-assertion-fd" => "3",
                         "--arg" => "name=value",
                         _ => "value",
                     }
