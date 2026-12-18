@@ -4232,6 +4232,150 @@ fn gate_check_not_started_stops_then_reruns_once_on_resume() {
     );
 }
 
+/// The check-repair reports a unit's directory holds.
+fn check_repair_reports(f: &F) -> Vec<String> {
+    let dir = f.t.join("units").join(KEY);
+    let mut found: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .ends_with(".check-repair.md")
+        })
+        .map(|e| std::fs::read_to_string(e.path()).unwrap())
+        .collect();
+    found.sort();
+    found
+}
+
+// spec: specs/ap/unit-run.md#R65
+// spec: specs/ap/unit-run.md#R17
+#[test]
+fn gate_failed_required_check_is_rerun_once_and_a_pass_goes_on() {
+    let repo = "invented/widgets";
+    // 1. The check fails, its failed jobs are rerun once, the gate passes: an incident finding,
+    //    no fixer, no repair counted, no report, and the unit merges.
+    let mut f = F::new();
+    f.check = "FAILURE";
+    f.check_run_url = Some(format!("https://github.com/{repo}/actions/runs/777001"));
+    f.check_after_rerun = Some("SUCCESS");
+    f.steps(&["implement", "accept"]);
+    let (a, status) = f.ok();
+    assert_eq!(
+        (a["state"].as_str(), status, a["repairs"].as_u64()),
+        (Some("merged"), 0, Some(0)),
+        "{a}"
+    );
+    assert_eq!(f.launches, 2, "implementer and verifier only");
+    assert_eq!(
+        f.reruns,
+        vec![vec!["run", "rerun", "777001", "--failed", "--repo", repo]]
+    );
+    assert!(check_repair_reports(&f).is_empty());
+    let key = format!("flaky-ci-{}-{KEY}", hex12(&format!("{repo}\nrust")));
+    let opened = f.bodies("open_finding");
+    assert_eq!(opened.len(), 1, "{opened:?}");
+    let p = &opened[0]["parameters"];
+    assert_eq!(p["finding"]["native_key"], key);
+    assert_eq!(
+        (&p["kind"], &p["detector"], &p["severity"]),
+        (&json!("incident"), &json!("ap-unit"), &json!("act"))
+    );
+    assert_eq!(
+        (&p["subject"]["object_type"], &p["subject"]["native_key"]),
+        (&json!("unit"), &json!(KEY))
+    );
+    assert_eq!(
+        p["summary"],
+        format!(
+            "flaky CI: rust failed once and passed on the rerun of its failed jobs, unit {KEY}"
+        )
+    );
+    let actions = f.actions();
+    assert!(
+        !actions
+            .iter()
+            .any(|a| a.ends_with("_finding") && a != "open_finding"),
+        "{actions:?}"
+    );
+
+    // 2. A key the store already holds is no stop.
+    let mut f = F::new();
+    f.check = "FAILURE";
+    f.check_run_url = Some(format!("https://github.com/{repo}/actions/runs/777002"));
+    f.check_after_rerun = Some("SUCCESS");
+    f.refuse = Some(("open_finding", "revision_conflict"));
+    f.steps(&["implement", "accept"]);
+    let (a, status) = f.ok();
+    assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
+    assert_eq!(f.reruns.len(), 1);
+}
+
+// spec: specs/ap/unit-run.md#R65
+// spec: specs/ap/unit-run.md#R21
+#[test]
+fn gate_failed_again_after_the_rerun_goes_to_the_fixer_attributed_diff() {
+    let repo = "invented/widgets";
+    let mut f = F::new();
+    f.check_queue = vec!["FAILURE", "SUCCESS"];
+    f.check_run_url = Some(format!("https://github.com/{repo}/actions/runs/777003"));
+    f.steps(&["implement", "accept", "fix", "accept"]);
+    let (a, status) = f.ok();
+    assert_eq!(
+        (a["state"].as_str(), status, a["repairs"].as_u64()),
+        (Some("merged"), 0, Some(1)),
+        "{a}"
+    );
+    // One rerun for the first head; the repaired head passed with none.
+    assert_eq!(
+        f.reruns,
+        vec![vec!["run", "rerun", "777003", "--failed", "--repo", repo]]
+    );
+    let reports = check_repair_reports(&f);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert!(
+        reports[0].contains("\nAttribution: diff\n"),
+        "{}",
+        reports[0]
+    );
+    assert!(f.bodies("open_finding").is_empty());
+    assert_eq!(f.launches, 4, "implementer, verifier, fixer, verifier");
+
+    // The same head never reruns twice: a head whose check keeps failing goes to the fixer once.
+    let mut f = F::new();
+    f.check = "FAILURE";
+    f.check_run_url = Some(format!("https://github.com/{repo}/actions/runs/777004"));
+    f.steps(&["implement", "accept", "fix", "accept", "fix", "accept"]);
+    f.stopped("repair_limit");
+    assert_eq!(f.reruns.len(), 3, "one rerun for each of three heads");
+}
+
+// spec: specs/ap/unit-run.md#R65
+// spec: specs/ap/unit-run.md#R21
+#[test]
+fn gate_failed_check_without_a_run_goes_to_the_fixer_attributed_unknown() {
+    // No run of the failed check: no rerun, the report says `unknown`.
+    let mut f = F::new();
+    f.check_queue = vec!["FAILURE", "SUCCESS"];
+    f.steps(&["implement", "accept", "fix", "accept"]);
+    let (a, status) = f.ok();
+    assert_eq!(
+        (a["state"].as_str(), status, a["repairs"].as_u64()),
+        (Some("merged"), 0, Some(1)),
+        "{a}"
+    );
+    assert!(f.reruns.is_empty(), "{:?}", f.reruns);
+    let reports = check_repair_reports(&f);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert!(
+        reports[0].contains("\nAttribution: unknown\n"),
+        "{}",
+        reports[0]
+    );
+    assert!(f.bodies("open_finding").is_empty());
+}
+
 // spec: specs/ap/unit-run.md#R18
 // spec: specs/ap/unit-run.md#R21
 #[test]

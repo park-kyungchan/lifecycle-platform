@@ -2962,8 +2962,20 @@ fn process_queued_merge(
 
 // ---- Subcommand: run (R3) ----------------------------------------------------------------------
 
+/// A trunk's lock file, held for one pass. Dropping it releases the lock explicitly (`LOCK_UN`):
+/// `flock` belongs to the open file description, which a child forked by another thread shares
+/// until its exec closes the copy, so closing this descriptor alone could leave the lock held for
+/// that moment and make the next pass of the same process read the trunk as busy.
+struct TrunkLock(File);
+
+impl Drop for TrunkLock {
+    fn drop(&mut self) {
+        let _ = rustix::fs::flock(&self.0, rustix::fs::FlockOperation::Unlock);
+    }
+}
+
 enum LockResult {
-    Acquired(File),
+    Acquired(TrunkLock),
     Busy,
     Error(Failure),
 }
@@ -2983,7 +2995,7 @@ fn try_lock(path: &str) -> LockResult {
         Err(_) => return LockResult::Error(fail("process_failed", "lock", json!("open_failed"))),
     };
     match rustix::fs::flock(&f, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => LockResult::Acquired(f),
+        Ok(()) => LockResult::Acquired(TrunkLock(f)),
         Err(rustix::io::Errno::WOULDBLOCK) => LockResult::Busy,
         Err(_) => LockResult::Error(fail("process_failed", "lock", json!("flock_failed"))),
     }

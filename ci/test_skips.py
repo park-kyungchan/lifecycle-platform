@@ -258,9 +258,9 @@ class CheckSkips(unittest.TestCase):
         for d in ("github", "ci"):
             (repo / d / "test_none.py").write_text("import unittest\nclass T(unittest.TestCase):\n    def test_x(self): pass\n")
 
-    def run_check(self, extra=None, mode="content"):
+    def run_check(self, extra=None, mode="content", jobs=None):
         env = dict(ENV, TMPDIR=str(self.tmp), **(extra or {}))
-        done = subprocess.run(["bash", str(self.repo / "check"), mode], cwd=self.repo, capture_output=True, text=True,
+        done = subprocess.run(["bash", str(self.repo / "check"), mode, *(["--jobs", jobs] if jobs else [])], cwd=self.repo, capture_output=True, text=True,
                               timeout=120, env=env)
         return done.returncode, done.stdout.splitlines()
 
@@ -315,6 +315,16 @@ class CheckSkips(unittest.TestCase):
         code, lines = self.run_check({"HOST_CARGO_LOCK": str(lock)}, mode="python")
         self.assertEqual(code, 0, lines)
         self.assertEqual(lines[-2:], ["check: skipped second first", "check: ok (python)"])
+        self.assertEqual(list(self.tmp.iterdir()), [])
+
+    # spec: specs/ap/check.md#R22
+    def test_check_python_with_jobs_names_the_skips_of_parallel_steps_as_without(self):
+        (self.repo / "ci" / "check-host.py").write_text(
+            "import os\nwith open(os.environ['CHECK_SKIPS'], 'a') as f: f.write('third\\n')\n")
+        code, lines = self.run_check(mode="python")
+        self.assertEqual((code, lines[-2:]), (0, ["check: skipped second first third", "check: ok (python)"]))
+        code, lines = self.run_check(mode="python", jobs="3")
+        self.assertEqual((code, lines[-2:]), (0, ["check: skipped second first third", "check: ok (python)"]))
         self.assertEqual(list(self.tmp.iterdir()), [])
 
 
