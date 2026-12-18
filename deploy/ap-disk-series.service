@@ -5,6 +5,7 @@ Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/dep
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-disk-series --output /var/lib/agent-platform/measure/disk.jsonl
+ExecStartPost=-/usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-disk-archive-hook
 Slice=agents.slice
 Nice=19
 IOSchedulingClass=idle

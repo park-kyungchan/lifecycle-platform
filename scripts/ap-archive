@@ -3,16 +3,19 @@
 
 Usage:
   ap-archive plan <class>
+  ap-archive plan-rebuildable
   ap-archive upload <class>
   ap-archive upload --verify <id>
   ap-archive check-restore <id> --key-file <path>
   ap-archive restore <id> --into <dir> --key-file <path>
   ap-archive prune <id> --owner-word <key> --client <name> --agent <name> --session <id>
+  ap-archive prune-rebuildable <id> --owner-word <key> --client <name> --agent <name> --session <id>
   ap-archive close <id> --client <name> --agent <name> --session <id>
 
 Settings: AP_BACKUP_CONFIG (default /etc/agent-platform/backup.json; `recipient`, `remote`), AP_ARCHIVE_STATE (default
 /var/lib/agent-platform/archive: lock, log.jsonl, <id>.manifest.gz), AP_ARCHIVE_ROOTS (directories joined by `:`,
-replacing the default roots of R8), and for tests only AP_ARCHIVE_NOW (an RFC 3339 UTC time taken as now, never later
+replacing the default roots of R8), AP_ARCHIVE_WORK (default /root/workspace/work), AP_BUILD_LOCK (default
+/var/lib/agent-platform/build.lock), and for tests only AP_ARCHIVE_NOW (an RFC 3339 UTC time taken as now, never later
 than the clock) and AP_ARCHIVE_PROC (the directory read in place of /proc for the open-file test of prune).
 
 Exits: 0 done; 2 refused before any effect (one line {"error":{"code":...}} on standard error, nothing on standard
@@ -32,6 +35,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -43,6 +47,7 @@ DEFAULT_CONFIG = "/etc/agent-platform/backup.json"
 DEFAULT_STATE = "/var/lib/agent-platform/archive"
 DEFAULT_HOME = "/root/.claude"
 DEFAULT_WORK = "/root/workspace/work"
+DEFAULT_BUILD_LOCK = "/var/lib/agent-platform/build.lock"
 SHM = "/dev/shm"
 # The class table (R5, R40).
 CLASSES = {
@@ -50,6 +55,9 @@ CLASSES = {
     "task-dirs": {"days": 7, "dir": "vps-task-dirs-enc"},
 }
 PROTECTED_TASK_DIRS = frozenset({"edu-lessons"})
+REBUILDABLE_CLASS = "rebuildable"
+REBUILDABLE_DAYS = 3
+REBUILDABLE_DIR_NAMES = frozenset({"target", "node_modules", ".venv"})
 MANIFEST_MEMBER = "manifest.jsonl"
 CHUNK = 1 << 20
 REMOTE_NAME_RE = re.compile(r"^[A-Za-z0-9_.+@][A-Za-z0-9_.+@ -]*$")
@@ -79,9 +87,10 @@ def dumps(obj):
 
 def parse_args(argv):
     """The verb, its one positional word (or None) and its options; None for any other argument list."""
-    known = {"plan": (), "upload": ("--verify",), "check-restore": ("--key-file",),
+    known = {"plan": (), "plan-rebuildable": (), "upload": ("--verify",), "check-restore": ("--key-file",),
              "restore": ("--into", "--key-file"),
              "prune": ("--owner-word", "--client", "--agent", "--session"),
+             "prune-rebuildable": ("--owner-word", "--client", "--agent", "--session"),
              "close": ("--client", "--agent", "--session")}
     if not argv or argv[0] not in known:
         return None
@@ -98,11 +107,13 @@ def parse_args(argv):
             i += 1
     if verb == "plan" and len(words) == 1 and not opts:
         return verb, words[0], opts
+    if verb == "plan-rebuildable" and not words and not opts:
+        return verb, None, opts
     if verb == "upload" and ((len(words) == 1 and not opts) or (not words and "--verify" in opts)):
         return verb, (words[0] if words else None), opts
     if verb == "check-restore" and len(words) == 1 and "--key-file" in opts:
         return verb, words[0], opts
-    if verb in ("restore", "prune", "close") and len(words) == 1 and set(opts) == set(known[verb]) \
+    if verb in ("restore", "prune", "prune-rebuildable", "close") and len(words) == 1 and set(opts) == set(known[verb]) \
             and all(opts.values()):
         return verb, words[0], opts
     return None
@@ -546,6 +557,12 @@ def stream(manifest, rows, mtime, recipient, dest):
             if p is not None:
                 p.wait()
         return False, "", 0
+    except BaseException:
+        kill(procs + [rcl])
+        for p in procs + [rcl]:
+            if p is not None:
+                p.wait()
+        raise
     finally:
         remove_home(home)
 
@@ -735,6 +752,12 @@ def read_back(rec, remote, key_file, consume):
             kill(procs)
         zs.stdout.close()
         rcs = [p.wait() for p in procs]
+    except BaseException:
+        kill(procs)
+        for p in procs:
+            if p is not None:
+                p.wait()
+        raise
     finally:
         remove_home(home)
     if rcs[0] != 0:
@@ -1525,6 +1548,391 @@ def task_dirs_of(rows, root_rel):
     return [(k, sorted(groups[k], key=lambda r: r["path"])) for k in order]
 
 
+# ---- rebuildable (R41) ----
+
+def build_lock_path():
+    raw = os.environ.get("AP_BUILD_LOCK", "")
+    return os.path.abspath(raw) if raw else DEFAULT_BUILD_LOCK
+
+
+def acquire_build_lock():
+    """Acquire non-blocking exclusive flock on an existing AP_BUILD_LOCK (never created, preserving R38);
+    refuses `build_busy` if held, `build_lock_unavailable` if missing or not openable."""
+    path = build_lock_path()
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW)
+    except OSError:
+        raise refuse("build_lock_unavailable")
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as e:
+        os.close(fd)
+        if e.errno in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES):
+            raise refuse("build_busy")
+        raise refuse("build_lock_unavailable")
+    return fd
+
+
+def has_ancestor_git(dir_path):
+    """True when any parent directory from dirname(dir_path) up to / contains a `.git` entry."""
+    cur = os.path.dirname(os.path.normpath(dir_path))
+    while True:
+        if os.path.lexists(os.path.join(cur, ".git")):
+            return True
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return False
+        cur = parent
+
+
+def git_dir_ignored_or_outside(dir_path):
+    """True when `dir_path` is outside any Git tree, or ignored by Git with zero tracked files inside.
+    Fails closed (False) on any Git error, orphaned worktree `.git`, or if `dir_path` itself holds `.git`."""
+    if os.path.lexists(os.path.join(dir_path, ".git")):
+        return False
+    parent = os.path.dirname(dir_path)
+    git_env = dict(os.environ, GIT_OPTIONAL_LOCKS="0")
+    try:
+        top = subprocess.run(
+            ["git", "-C", parent, "-c", "core.fsmonitor=false", "rev-parse", "--show-toplevel"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=git_env, timeout=30,
+        )
+        if top.returncode != 0:
+            err = (top.stderr or b"").lower()
+            # Orphaned worktrees also emit `not a git repository: <gitdir>`; treat as outside Git only
+            # when no ancestor directory contains a `.git` entry.
+            return b"not a git repository" in err and not has_ancestor_git(dir_path)
+        toplevel = top.stdout.decode("utf-8", "replace").strip()
+        if not toplevel:
+            return False
+        real_dir = os.path.realpath(dir_path)
+        real_top = os.path.realpath(toplevel)
+        rel_path = os.path.relpath(real_dir, real_top)
+        if rel_path in (".", "..") or rel_path.startswith("../"):
+            return False
+        ign = subprocess.run(
+            ["git", "-C", real_top, "-c", "core.fsmonitor=false", "check-ignore", "-q", "--", rel_path + "/"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            env=git_env, timeout=30,
+        )
+        if ign.returncode != 0:
+            return False
+        trk = subprocess.run(
+            ["git", "-C", real_top, "-c", "core.fsmonitor=false", "ls-files", "--", rel_path],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            env=git_env, timeout=30,
+        )
+        if trk.returncode != 0 or trk.stdout.strip():
+            return False
+        return True
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False
+
+
+def rebuildable_dir_scan(dir_path, root_real, cutoff_ns, held):
+    """(rows, links_skipped) for one rebuildable directory if eligible whole, else None."""
+    try:
+        dst = os.lstat(dir_path)
+    except OSError:
+        return None
+    if not stat.S_ISDIR(dst.st_mode):
+        return None
+    real = os.path.realpath(dir_path)
+    if not real.startswith(root_real + "/"):
+        return None
+    rows, links, stack = [], 0, [dir_path]
+    while stack:
+        entries = lsdir(stack.pop())
+        if entries is None:
+            return None
+        for e in entries:
+            if e.name == ".git":
+                return None  # nested .git anywhere inside refuses the whole directory (R41)
+            try:
+                est = e.stat(follow_symlinks=False)
+            except OSError:
+                return None
+            if stat.S_ISLNK(est.st_mode):
+                links += 1
+            elif stat.S_ISDIR(est.st_mode):
+                stack.append(e.path)
+            elif stat.S_ISREG(est.st_mode):
+                if est.st_mtime_ns >= cutoff_ns:
+                    return None
+                if (est.st_dev, est.st_ino) in held:
+                    return None
+                rows.append({"path": rel(e.path), "size": est.st_size, "mtime_ns": est.st_mtime_ns, "sha256": ""})
+    return (sorted(rows, key=lambda r: r["path"]), links) if rows else None
+
+
+def select_rebuildable(cutoff_ns):
+    """Selected rebuildable directories under `work_root()` and any unresolved active holds (R41)."""
+    exclusions = task_dir_exclusions()
+    cwds = proc_cwds()
+    if cwds is None:
+        raise refuse("proc_unreadable")
+    held = open_inodes()
+    if held is None:
+        raise refuse("proc_unreadable")
+    root = work_root()
+    entries = lsdir(root)
+    if entries is None:
+        return [], exclusions["unresolved_holds"]
+    root_real = os.path.realpath(root)
+    selected = []
+    for top in entries:
+        if not top.is_dir(follow_symlinks=False):
+            continue
+        if top.name in PROTECTED_TASK_DIRS:
+            continue
+        top_norm = os.path.normpath(top.path)
+        if dir_conflicts(top_norm, exclusions["excluded_dirs"]):
+            continue
+        if effect_matches(top.name, top_norm, exclusions["effects"]):
+            continue
+        if os.path.realpath(top.path) != os.path.join(root_real, top.name):
+            continue
+        stack = [top.path]
+        while stack:
+            cur = stack.pop()
+            children = lsdir(cur)
+            if children is None:
+                continue
+            for e in children:
+                try:
+                    est = e.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if not stat.S_ISDIR(est.st_mode):
+                    continue
+                if e.name in REBUILDABLE_DIR_NAMES:
+                    norm = os.path.normpath(e.path)
+                    if dir_conflicts(norm, exclusions["excluded_dirs"]):
+                        continue
+                    if any(norm in eff for eff in exclusions["effects"]):
+                        continue
+                    if any(c == norm or c.startswith(norm + "/") for c in cwds):
+                        continue
+                    if not git_dir_ignored_or_outside(norm):
+                        continue
+                    got = rebuildable_dir_scan(norm, root_real, cutoff_ns, held)
+                    if got is not None:
+                        rows, links = got
+                        selected.append({"dir": rel(norm), "rows": rows, "links_skipped": links})
+                else:
+                    stack.append(e.path)
+    selected.sort(key=lambda item: item["dir"])
+    return selected, exclusions["unresolved_holds"]
+
+
+def parse_cutoff_ns(iso_str):
+    """Parse RFC 3339 UTC string `YYYY-MM-DDTHH:MM:SSZ` to epoch nanoseconds, or None."""
+    if not isinstance(iso_str, str):
+        return None
+    m = re.fullmatch(r"(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})Z", iso_str)
+    if not m:
+        return None
+    try:
+        dt = datetime.datetime.fromisoformat(f"{m.group(1)}T{m.group(2)}+00:00")
+    except ValueError:
+        return None
+    return int(dt.timestamp()) * 10**9
+
+
+def rebuildable_dirs_of(rec, rows, root_rel):
+    """Group manifest rows by their rebuildable directory in `rec['dirs']`; refuses `work_root_differs` on mismatch."""
+    dir_list = rec.get("dirs")
+    if not isinstance(dir_list, list) or not dir_list or not all(isinstance(d, str) and d for d in dir_list):
+        raise refuse("work_root_differs")
+    rparts = [p for p in root_rel.split("/") if p]
+    groups, seen = {}, set()
+    for d in dir_list:
+        if unsafe_name(d) or d in seen:
+            raise refuse("work_root_differs")
+        seen.add(d)
+        dparts = d.split("/")
+        if dparts[: len(rparts)] != rparts or len(dparts) <= len(rparts) + 1:
+            raise refuse("work_root_differs")
+        if dparts[-1] not in REBUILDABLE_DIR_NAMES:
+            raise refuse("work_root_differs")
+        if dparts[len(rparts)] in PROTECTED_TASK_DIRS:
+            raise refuse("work_root_differs")
+        groups[d] = []
+    # Match each row to its declared rebuildable directory.
+    for r in rows:
+        path = r["path"]
+        matched = [d for d in dir_list if path.startswith(d + "/")]
+        if len(matched) != 1:
+            raise refuse("work_root_differs")
+        groups[matched[0]].append(r)
+    return [(d, sorted(groups[d], key=lambda r: r["path"])) for d in dir_list]
+
+
+def check_rebuildable_guards(rec, effect_occurred):
+    """Re-read store intents/holds, /proc cwds and open inodes before processing a rebuildable dir (R41).
+    Refuses (exit 2) before any effect; fails (exit 3, leaving `rec` planned) after deletions or rmdirs began."""
+    try:
+        exclusions = task_dir_exclusions()
+        if exclusions["unresolved_holds"]:
+            raise refuse("holds_unresolved")
+        cwds = proc_cwds()
+        if cwds is None:
+            raise refuse("proc_unreadable")
+        held = open_inodes()
+        if held is None:
+            raise refuse("proc_unreadable")
+        return exclusions, cwds, held
+    except Stop as s:
+        if effect_occurred:
+            raise fail(s.code, rec)
+        raise
+
+
+def rebuildable_dir_protected_now(abs_dir, root_rel, exclusions, cwds, held, cutoff_ns):
+    """True when `abs_dir` must not be pruned right now under R41 protections."""
+    norm = os.path.normpath(abs_dir)
+    root_abs = "/" + root_rel if root_rel else "/"
+    root_real = os.path.realpath(root_abs)
+    rel_from_root = os.path.relpath(norm, root_abs)
+    if rel_from_root in (".", "..") or rel_from_root.startswith("../"):
+        return True
+    top_name = rel_from_root.split("/", 1)[0]
+    if top_name in PROTECTED_TASK_DIRS:
+        return True
+    top_abs = os.path.join(root_abs, top_name)
+    try:
+        st = os.lstat(norm)
+    except OSError:
+        return True
+    if not stat.S_ISDIR(st.st_mode):
+        return True
+    real = os.path.realpath(norm)
+    if not real.startswith(root_real + "/"):
+        return True
+    if dir_conflicts(norm, exclusions["excluded_dirs"]):
+        return True
+    if effect_matches(top_name, top_abs, exclusions["effects"]):
+        return True
+    if any(norm in eff for eff in exclusions["effects"]):
+        return True
+    if any(c == norm or c.startswith(norm + "/") for c in cwds):
+        return True
+    if not git_dir_ignored_or_outside(norm):
+        return True
+    # Check no file inside is newer than cutoff or held open right now, and no nested .git exists.
+    stack = [norm]
+    while stack:
+        entries = lsdir(stack.pop())
+        if entries is None:
+            return True
+        for e in entries:
+            if e.name == ".git":
+                return True  # nested .git anywhere inside protects the whole directory (R41)
+            try:
+                est = e.stat(follow_symlinks=False)
+            except OSError:
+                return True
+            if stat.S_ISLNK(est.st_mode):
+                continue
+            elif stat.S_ISDIR(est.st_mode):
+                stack.append(e.path)
+            elif stat.S_ISREG(est.st_mode):
+                if est.st_mtime_ns >= cutoff_ns or (est.st_dev, est.st_ino) in held:
+                    return True
+    return False
+
+
+def do_plan_rebuildable(now):
+    """R41: scan stale (>3d) rebuildable dirs under work_root(), recording a `planned` record when non-empty."""
+    state = State()
+    state.lock()
+    cutoff = now - datetime.timedelta(days=REBUILDABLE_DAYS)
+    cutoff_ns = int(cutoff.timestamp()) * 10**9
+    selected, unresolved = select_rebuildable(cutoff_ns)
+    if not selected:
+        return {
+            "class": REBUILDABLE_CLASS, "cutoff": cutoff.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "work_root": work_root(), "dirs": [], "count": 0, "files": 0, "bytes": 0,
+            "links_skipped": 0, "unresolved_holds": unresolved,
+        }
+    rows = []
+    for item in selected:
+        rows.extend(item["rows"])
+    rows.sort(key=lambda r: r["path"])
+    manifest = "".join(dumps(r) + "\n" for r in rows).encode()
+    sha = hashlib.sha256(manifest).hexdigest()
+    rid = f"{REBUILDABLE_CLASS}-older-{REBUILDABLE_DAYS}d-{now.strftime('%Y%m%dT%H%M%SZ')}-{sha[:8]}"
+    records = state.records()
+    if rid in records or os.path.lexists(state.manifest_path(rid)):
+        raise fail("stream_failed")
+    rec = {
+        "id": rid, "class": REBUILDABLE_CLASS, "cutoff": cutoff.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "work_root": work_root(), "dirs": [item["dir"] for item in selected],
+        "count": len(selected), "files": len(rows), "bytes": sum(r["size"] for r in rows),
+        "links_skipped": sum(item["links_skipped"] for item in selected),
+        "unresolved_holds": unresolved, "sha256": sha, "state": "planned",
+    }
+    state.write_manifest(rid, manifest)
+    state.append(rec)
+    return rec
+
+
+def do_prune_rebuildable(rid, opts):
+    """R41: prune a `planned` rebuildable record under an owner word (act_class=deletion) and AP_BUILD_LOCK."""
+    state = State()
+    state.lock()
+    rec = state.records().get(rid)
+    if rec is None:
+        raise refuse("unknown_record")
+    if rec.get("state") != "planned" or rec.get("class") != REBUILDABLE_CLASS:
+        raise refuse("record_not_planned")
+    rows = manifest_rows(state, rec)
+    if rows is None:
+        raise refuse("record_not_planned")
+    rec_work = rec.get("work_root")
+    if not isinstance(rec_work, str) or not rec_work or os.path.abspath(rec_work) != work_root():
+        raise refuse("work_root_differs")
+    cutoff_ns = parse_cutoff_ns(rec.get("cutoff"))
+    if cutoff_ns is None:
+        raise refuse("record_not_planned")
+    root_rel = rel(os.path.abspath(rec_work))
+    groups = rebuildable_dirs_of(rec, rows, root_rel)
+    word_id, fields = find_word(opts["--owner-word"])
+    if fields.get("status") != "granted":
+        raise refuse("word_not_granted")
+    if fields.get("act_class") != "deletion":
+        raise refuse("word_other_act")
+    if fields.get("target") != target_of(rec):
+        raise refuse("word_other_target")
+    result = ont_read(["action", "validate", "--client", opts["--client"]],
+                      use_body(rec, word_id, opts["--agent"], opts["--session"]))
+    if result.get("valid") is not True:
+        raise refuse(first_failed(result))
+    build_fd = acquire_build_lock()
+    try:
+        counts = {"deleted": 0, "kept_changed": 0, "kept_open": 0, "kept_with_session": 0, "already_absent": 0,
+                  "bytes_freed": 0}
+        effect_occurred = False
+        for dkey, rs in groups:
+            exclusions, cwds, held = check_rebuildable_guards(rec, effect_occurred)
+            abs_dir = "/" + dkey
+            if os.path.lexists(abs_dir) and rebuildable_dir_protected_now(abs_dir, root_rel, exclusions, cwds, held, cutoff_ns):
+                for r in rs:
+                    if file_absent(r):
+                        counts["already_absent"] += 1
+                    else:
+                        counts["kept_with_session"] += 1
+                continue
+            dirs_removed = prune_session(dkey, rs, counts)
+            effect_occurred = effect_occurred or counts["deleted"] > 0 or dirs_removed > 0
+    finally:
+        os.close(build_fd)
+    new = dict(rec, state="pruned", **counts, client=opts["--client"], agent=opts["--agent"], owner_word=word_id)
+    state.append(new)
+    return use_word(state, new, opts["--session"])
+
+
 # ---- plan (R10) ----
 
 def do_plan(cls, now):
@@ -1547,8 +1955,13 @@ def do_plan(cls, now):
     }
 
 
+def _on_sigterm(_signum, _frame):
+    raise SystemExit(143)
+
+
 def main(argv):
     os.umask(0o077)
+    signal.signal(signal.SIGTERM, _on_sigterm)
     parsed = parse_args(argv)
     now = now_utc()
     try:
@@ -1557,6 +1970,8 @@ def main(argv):
         verb, word, opts = parsed
         if verb == "plan":
             line = do_plan(word, now)
+        elif verb == "plan-rebuildable":
+            line = do_plan_rebuildable(now)
         elif verb == "upload" and "--verify" in opts:
             line = do_verify(opts["--verify"])
         elif verb == "upload":
@@ -1567,6 +1982,8 @@ def main(argv):
             line = do_restore(word, opts["--into"], opts["--key-file"])
         elif verb == "prune":
             line = do_prune(word, opts)
+        elif verb == "prune-rebuildable":
+            line = do_prune_rebuildable(word, opts)
         else:
             line = do_close(word, opts)
         raise Stop(0, None, line)
