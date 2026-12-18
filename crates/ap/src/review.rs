@@ -1470,6 +1470,10 @@ pub(crate) fn close(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
             parameters[key] = v.clone();
         }
     }
+    if let Some(u) = r.get("unit").filter(|u| !u.is_null()) {
+        require!(complete_id(u) && u["object_type"] == "unit" => "invalid_input", "unit");
+        parameters["unit"] = u.clone();
+    }
     let key = text(&r["review"], "native_key")?;
     let request = format!(
         "rv-close-{}",
