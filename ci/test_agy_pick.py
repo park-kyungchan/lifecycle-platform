@@ -33,7 +33,7 @@ class AgyPick(unittest.TestCase):
             (h / TOKEN).write_text("tok-" + name)
             self.homes.append(str(h))
         (self.t / "policy.json").write_text(json.dumps({
-            "models": {"allowed": ["gemini-4-neon-medium", "claude-opus-5-5-high"]},
+            "models": {"allowed": ["gemini-4-neon-low", "gemini-4-neon-medium", "gemini-4-neon-high", "gemini-helium-low", "gemini-helium-medium", "gemini-helium-high", "claude-opus-5-5-high"]},
             "accounts": {"agy": self.homes}}))
         agy = self.t / "agy"
         agy.write_text(FAKE)
@@ -101,6 +101,24 @@ class AgyPick(unittest.TestCase):
                                    "tok-b": {"gemini": [1, 1], "other": [1, 1]}}, "gemini-4-neon-medium")
         self.assertNotIn("tok-", json.dumps(out))
 
+
+
+    def test_tier_routing_helium_default_and_neon_family(self):
+        q = {"tok-a": {"gemini": [0.8, 0.5], "other": [1, 1]}, "tok-b": {"gemini": [0.2, 0.5], "other": [1, 1]}}
+        code, out = self.run_pick(q, "--tier", "low")
+        self.assertEqual((code, out["model"], out["effort"], out["family"], out["tier"], out["account"]),
+                         (0, "gemini-helium-low", "low", "helium", "low", "a"))
+        code, out = self.run_pick(q, "--tier", "medium")
+        self.assertEqual((code, out["model"], out["effort"], out["family"]),
+                         (0, "gemini-helium-medium", "medium", "helium"))
+        code, out = self.run_pick(q, "--tier", "high")
+        self.assertEqual((code, out["model"], out["effort"], out["family"]),
+                         (0, "gemini-helium-high", "high", "helium"))
+        code, out = self.run_pick(q, "--tier", "hard", "--family", "neon")
+        self.assertEqual((code, out["model"], out["effort"], out["family"]),
+                         (0, "gemini-4-neon-high", "high", "neon"))
+        self.assertEqual(self.run_pick(q, "--tier", "bogus")[1]["code"], "usage")
+        self.assertEqual(self.run_pick(q, "--tier", "low", "--family", "hydrogen")[1]["code"], "usage")
 
 if __name__ == "__main__":
     unittest.main()

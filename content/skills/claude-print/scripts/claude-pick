@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""claude-pick: choose the Claude model, effort and subscription account for one headless claude -p run.
+
+Usage: claude-pick <low|medium|high|hard|design> [--model opus|haiku] [--account <label|home>]
+
+Reads /etc/agent-platform/policy.json (models.allowed, accounts, api_key_accounts) and live quota from
+"ap status --quota" (override JSON with CLAUDE_PICK_QUOTA for tests), skipping api_key_accounts (hold
+act-rq-5803d722) unless explicitly named. Routing (no Sonnet):
+  low -> (haiku, low), medium -> (opus, medium), high/hard/design -> (opus, high).
+Answers ONE JSON line:
+  {"status":"ok","account":...,"home":...,"model":...,"effort":...,"tier":...,
+   "weekly":0.09,"five_hour":0.95,"min_weekly":0.02,"reason":...,"accounts":[...]}
+No usable account (weekly <= CLAUDE_PICK_MIN_WEEKLY, default 0.02 = 98% used cap, or 5h <= 0):
+status "exhausted" (exit 3). Refusals: status "refused" (exit 2). Never prints tokens.
+Test hooks: CLAUDE_PICK_POLICY, CLAUDE_PICK_QUOTA, CLAUDE_PICK_MIN_WEEKLY.
+"""
+import json, os, subprocess, sys
+
+POLICY = os.environ.get("CLAUDE_PICK_POLICY", "/etc/agent-platform/policy.json")
+MIN_WEEKLY = float(os.environ.get("CLAUDE_PICK_MIN_WEEKLY", "0.02"))
+TIER_ROUTE = {
+    "low": ("haiku", "low"),
+    "medium": ("opus", "medium"),
+    "high": ("opus", "high"),
+    "hard": ("opus", "high"),
+    "design": ("opus", "high"),
+}
+
+
+def out(obj, code=0):
+    print(json.dumps(obj, ensure_ascii=False))
+    sys.exit(code)
+
+
+def refuse(code, detail=""):
+    out({"status": "refused", "code": code, "detail": detail}, 2)
+
+
+def label(home):
+    return os.path.basename(os.path.normpath(home))
+
+
+def parse_args(argv):
+    USAGE = "claude-pick <low|medium|high|hard|design> [--model opus|haiku] [--account <label|home>]"
+    if not argv or argv[0] not in TIER_ROUTE:
+        refuse("usage", USAGE)
+    tier = argv[0]
+    model, effort = TIER_ROUTE[tier]
+    forced = None
+    i = 1
+    while i < len(argv):
+        if argv[i] == "--model":
+            if i + 1 >= len(argv) or argv[i + 1] not in ("opus", "haiku"):
+                refuse("usage", USAGE)
+            model = argv[i + 1]
+            i += 2
+        elif argv[i] == "--account":
+            if forced is not None or i + 1 >= len(argv):
+                refuse("usage", USAGE)
+            forced = argv[i + 1]
+            i += 2
+        else:
+            refuse("usage", USAGE)
+    return tier, model, effort, forced
+
+
+def read_quota():
+    raw = os.environ.get("CLAUDE_PICK_QUOTA")
+    if raw is not None:
+        return json.loads(raw)
+    r = subprocess.run(["ap", "status", "--quota"], capture_output=True, text=True, timeout=60)
+    if r.returncode != 0:
+        raise RuntimeError("quota_unavailable")
+    return json.loads(r.stdout)
+
+
+def claude_windows(quota, home):
+    """Extract (weekly_frac|None, five_hour_frac|None) for a Claude account dir."""
+    norm = os.path.normpath(home)
+    for row in quota.get("accounts", []) or []:
+        if row.get("runtime") != "claude":
+            continue
+        if os.path.normpath(row.get("account", "")) != norm:
+            continue
+        wk = fh = None
+        for w in row.get("windows", []) or []:
+            pct = w.get("remaining_percent")
+            if w.get("disabled") is True or not isinstance(pct, (int, float)) or isinstance(pct, bool):
+                val = 0.0 if w.get("disabled") is True else None
+            else:
+                val = float(pct) / 100.0
+            if w.get("window") == "seven_day":
+                wk = val
+            elif w.get("window") == "five_hour":
+                fh = val
+        return wk, fh
+    return None, None
+
+
+def main(argv):
+    tier, model, effort, forced = parse_args(argv)
+    try:
+        with open(POLICY) as fh:
+            pol = json.load(fh)
+        allowed = pol["models"]["allowed"]
+        accts = pol.get("accounts", {})
+        api_keys = {os.path.normpath(p) for p in (pol.get("api_key_accounts") or [])}
+        homes = accts.get(f"claude/{model}") or accts.get("claude") or []
+        if not isinstance(allowed, list) or not isinstance(homes, list):
+            raise ValueError
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        refuse("policy_unreadable")
+    if model not in allowed:
+        refuse("model_not_allowed", model)
+    homes = [h for h in homes if os.path.normpath(h) not in api_keys or forced in (h, label(h))]
+    if not homes:
+        refuse("no_claude_accounts", f"claude/{model}")
+    if forced is not None and not any(forced in (h, label(h)) for h in homes):
+        refuse("account_unknown", forced)
+    try:
+        quota = read_quota()
+    except Exception:  # noqa: BLE001
+        refuse("quota_unreadable")
+    rows = []
+    for h in homes:
+        wk, fh = claude_windows(quota, h)
+        usable = wk is not None and wk > MIN_WEEKLY and (fh is None or fh > 0)
+        rows.append({"account": label(h), "home": h, "weekly": wk, "five_hour": fh, "usable": usable})
+    base = {"model": model, "effort": effort, "tier": tier, "min_weekly": MIN_WEEKLY, "accounts": rows}
+    if forced is not None:
+        r = next(r for r in rows if forced in (r["home"], r["account"]))
+        ans = dict(base, status="ok", account=r["account"], home=r["home"], weekly=r["weekly"],
+                   five_hour=r["five_hour"], reason="named by the user")
+        if not r["usable"]:
+            ans["warning"] = "the named account is at or below the weekly/5h floor (or unmeasured)"
+        out(ans)
+    usable = [r for r in rows if r["usable"]]
+    if not usable:
+        out(dict(base, status="exhausted"), 3)
+    best = max(usable, key=lambda r: (r["weekly"], -rows.index(r)))
+    out(dict(base, status="ok", account=best["account"], home=best["home"], weekly=best["weekly"],
+             five_hour=best["five_hour"], reason="largest weekly share above floor with 5h room"))
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

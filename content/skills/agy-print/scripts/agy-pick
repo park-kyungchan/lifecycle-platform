@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
-"""agy-pick: choose the Antigravity (agy) account for one headless run.
+"""agy-pick: choose the Antigravity (agy) model, effort and account for one headless run.
 
-Usage: agy-pick <model> [--account <label|home>]
+Usage:
+  agy-pick --tier <low|medium|high|hard> [--family helium|neon] [--account <label|home>]
+  agy-pick <model> [--account <label|home>]
 
-Reads the agy accounts of /etc/agent-platform/policy.json (key "agy", in policy order), reads each
+Reads agy accounts of /etc/agent-platform/policy.json (key "agy", in policy order), reads each
 account's quota with "agy usage --json" in a throwaway HOME holding only a copy of the account's
 OAuth token (no log or config lands in the account), and answers ONE JSON line:
-  {"status":"ok","account":"a","home":"/root/.agy-accounts/a","model":...,"group":...,
-   "weekly":0.80,"five_hour":0.19,"reason":...,"accounts":[...]}
-The model must be in the policy's models.allowed. Its quota group is "Gemini Models" for a slug
-starting with "gemini", else "Claude and GPT models". An account is usable when both windows of
-that group are above 0 (a 5h window without a number does not limit); among usable accounts the
-one with the larger weekly share wins, ties go to policy order. --account forces one account
-(label = last path component, e.g. a or b) and is answered even when its quota is spent, with
-"warning". No usable account: status "exhausted" (exit 3) with each account's reset times.
-Refusals: status "refused" with "code" (exit 2). Never prints a token.
+  {"status":"ok","account":"a","home":"/root/.agy-accounts/a","model":...,"effort":...,
+   "tier":...,"family":...,"group":...,"weekly":0.80,"five_hour":0.19,"reason":...,"accounts":[...]}
+The model must be in models.allowed. Its quota group is "Gemini Models" for a slug starting with
+"gemini", else "Claude and GPT models". An account is usable when both windows of that group are
+above 0 (a 5h window without a number does not limit); among usable accounts the larger weekly
+share wins, ties go to policy order. --account forces one account (with "warning" when spent).
+No usable account: status "exhausted" (exit 3). Refusals: status "refused" (exit 2).
 Test hooks: AGY_PICK_POLICY (policy path), AGY_PICK_AGY (agy binary).
 """
 import json, os, shutil, subprocess, sys, tempfile
@@ -22,6 +22,22 @@ import json, os, shutil, subprocess, sys, tempfile
 POLICY = os.environ.get("AGY_PICK_POLICY", "/etc/agent-platform/policy.json")
 AGY = os.environ.get("AGY_PICK_AGY", "/root/.local/bin/agy")
 TOKEN = os.path.join(".gemini", "antigravity-cli", "antigravity-oauth-token")
+
+TIER_MODELS = {
+    "helium": {
+        "low": "gemini-helium-low",
+        "medium": "gemini-helium-medium",
+        "high": "gemini-helium-high",
+        "hard": "gemini-helium-high",
+    },
+    "neon": {
+        "low": "gemini-4-neon-low",
+        "medium": "gemini-4-neon-medium",
+        "high": "gemini-4-neon-high",
+        "hard": "gemini-4-neon-high",
+    },
+}
+EFFORTS = {"low", "medium", "high", "xhigh"}
 
 
 def out(obj, code=0):
@@ -39,6 +55,56 @@ def label(home):
 
 def group_of(model):
     return "Gemini Models" if model.startswith("gemini") else "Claude and GPT models"
+
+
+def effort_of(model):
+    tail = model.rsplit("-", 1)[-1]
+    return tail if tail in EFFORTS else None
+
+
+def family_of(model):
+    if model.startswith("gemini-helium-"):
+        return "helium"
+    if model.startswith("gemini-4-neon-"):
+        return "neon"
+    return None
+
+
+def parse_args(argv):
+    USAGE = "agy-pick (--tier <low|medium|high|hard> [--family helium|neon] | <model>) [--account <label|home>]"
+    if not argv:
+        refuse("usage", USAGE)
+    model = tier = family = forced = None
+    i = 0
+    if argv[0] == "--tier":
+        if len(argv) < 2 or argv[1] not in TIER_MODELS["helium"]:
+            refuse("usage", USAGE)
+        tier = argv[1]
+        family = "helium"
+        i = 2
+    elif argv[0].startswith("-"):
+        refuse("usage", USAGE)
+    else:
+        model = argv[0]
+        i = 1
+    while i < len(argv):
+        if argv[i] == "--family":
+            if tier is None or i + 1 >= len(argv) or argv[i + 1] not in TIER_MODELS:
+                refuse("usage", USAGE)
+            family = argv[i + 1]
+            i += 2
+        elif argv[i] == "--account":
+            if forced is not None or i + 1 >= len(argv):
+                refuse("usage", USAGE)
+            forced = argv[i + 1]
+            i += 2
+        else:
+            refuse("usage", USAGE)
+    if tier is not None:
+        model = TIER_MODELS[family][tier]
+    else:
+        family = family_of(model)
+    return model, tier, family, forced
 
 
 def usage(home):
@@ -74,14 +140,7 @@ def usage(home):
 
 
 def main(argv):
-    if not argv or argv[0].startswith("-"):
-        refuse("usage", "agy-pick <model> [--account <label|home>]")
-    model, forced = argv[0], None
-    rest = argv[1:]
-    if rest:
-        if len(rest) != 2 or rest[0] != "--account":
-            refuse("usage", "agy-pick <model> [--account <label|home>]")
-        forced = rest[1]
+    model, tier, family, forced = parse_args(argv)
     try:
         with open(POLICY) as fh:
             pol = json.load(fh)
@@ -96,8 +155,7 @@ def main(argv):
     if not homes:
         refuse("no_agy_accounts")
     if forced is not None:
-        match = [h for h in homes if forced in (h, label(h))]
-        if not match:
+        if not any(forced in (h, label(h)) for h in homes):
             refuse("account_unknown", forced)
     grp = group_of(model)
     rows = []
@@ -114,7 +172,7 @@ def main(argv):
             row["error"] = str(e) if str(e).startswith("agy_") else "agy_usage_unreadable"
             row["usable"] = False
         rows.append(row)
-    base = {"model": model, "group": grp, "accounts": rows}
+    base = {"model": model, "effort": effort_of(model), "tier": tier, "family": family, "group": grp, "accounts": rows}
     if forced is not None:
         r = next(r for r in rows if forced in (r["home"], r["account"]))
         ans = dict(base, status="ok", account=r["account"], home=r["home"], weekly=r.get("weekly"),
