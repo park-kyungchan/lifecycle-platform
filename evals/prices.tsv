@@ -97,6 +97,23 @@ gemini-4-neon-low	output	15
 gemini-4-neon-low	cache_read	0.25
 gemini-4-neon-low	cache_write_5m	2.5
 gemini-4-neon-low	cache_write_1h	2.5
+# Owner-stated reference rates (2026-12-18, act-rq-5138475817ffe5364950aeb0c2bfb7ca): input 1.5, output 7.5.
+# Cache rates provisional following the Gemini 4 Antigravity ratio (0.1x input read, 1x input write).
+gemini-helium-high	input	1.5
+gemini-helium-high	output	7.5
+gemini-helium-high	cache_read	0.15
+gemini-helium-high	cache_write_5m	1.5
+gemini-helium-high	cache_write_1h	1.5
+gemini-helium-medium	input	1.5
+gemini-helium-medium	output	7.5
+gemini-helium-medium	cache_read	0.15
+gemini-helium-medium	cache_write_5m	1.5
+gemini-helium-medium	cache_write_1h	1.5
+gemini-helium-low	input	1.5
+gemini-helium-low	output	7.5
+gemini-helium-low	cache_read	0.15
+gemini-helium-low	cache_write_5m	1.5
+gemini-helium-low	cache_write_1h	1.5
 gemini-4-hydrogen-high	input	1.25
 gemini-4-hydrogen-high	output	10
 gemini-4-hydrogen-high	cache_read	0.125

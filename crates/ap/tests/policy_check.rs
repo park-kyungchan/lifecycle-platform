@@ -1050,9 +1050,10 @@ fn r12_the_repository_policy_names_the_regrouped_repositories() {
 fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
     // gemini-4-carbon-high joins the review models for independent reads of host-wide designs and eval judging, by
     // the owner's request act-rq-90a65ca2074f17736a84282f23c4d895 (the model-use and pool-share decisions).
-    const REVIEW_MODELS: [&str; 4] = [
+    const REVIEW_MODELS: [&str; 5] = [
         "gpt-6.2-sol",
         "gemini-4-neon-high",
+        "gemini-helium-high",
         "opus",
         "gemini-4-carbon-high",
     ];
@@ -1117,6 +1118,7 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
         "agy/fixer",
         "agy/reviewer",
         "agy/gemini-4-neon-high",
+        "agy/gemini-helium-high",
     ] {
         assert_eq!(accounts.get(key), Some(&agy_tpl), "accounts.{key}");
     }
