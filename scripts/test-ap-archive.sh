@@ -910,11 +910,63 @@ json.dump(s, open(p, "w"))' "$t/store.json" "$work"
     && ! echo "$td_paths" | grep -qE 'edu-lessons|recent-dir|open-intent-dir|held-unit-dir|effect-protected|symlink-dir|escape-target|cwd-busy|dirty-git|untracked-git|detached-git|unpushed-git'; } \
     && ok "task-dirs manifest: excludes edu-lessons, recent, open-intent, held-unit, effect, symlink, cwd-busy, dirty/untracked/detached/unpushed git" || bad "task-dirs manifest paths: $td_paths"
 
-  # check-restore -> restorable, then prune under owner word -> closed
+  # check-restore -> restorable, then test work_root_differs refusal, then prune under owner word -> closed
   reset
   AP_ARCHIVE_WORK=$work AP_ARCHIVE_PROC=$t/proc-td AP_ARCHIVE_STATE=$td_state run check-restore "$td_id" --key-file "$key"
   [ "$rc" -eq 0 ] && [ "$(js "$(out)" 'r["state"]')" = restorable ] || bad "task-dirs check-restore rc=$rc $(cat "$t/err")"
   word w-td granted deletion "ap-archive:task-dirs:$td_id"
+  # P1 regression: AP_ARCHIVE_WORK changed between upload and prune -> refused work_root_differs
+  reset
+  AP_ARCHIVE_WORK=$t/other-work AP_ARCHIVE_PROC=$t/proc-td AP_ARCHIVE_STATE=$td_state run prune "$td_id" --owner-word w-td --client lead-cli --agent lead-agent --session sess-td
+  { [ "$rc" -eq 2 ] && err_is work_root_differs && [ ! -s "$t/out" ] && [ "$(calls 'ont ')" -eq 0 ] && [ -f "$work/eligible-old/notes.txt" ]; } \
+    && ok "task-dirs prune: AP_ARCHIVE_WORK mismatch refuses work_root_differs (exit 2), no store call, nothing deleted" || bad "task-dirs work_root_differs rc=$rc $(cat "$t/err")"
+  # P1 regression: task dir becomes protected (open intent) + dirty git worktree + /proc cwd between upload and prune -> whole dir preserved
+  local work_re=$t/work-recheck td_state_re=$t/state-td-re
+  mkdir -p "$work_re" "$t/proc-td-re" "$t/git-remotes-re"
+  mk "$work_re/recheck-intent/a.txt" 'intent' "$old8"
+  mk "$work_re/recheck-cwd/a.txt" 'cwd' "$old8"
+  mkdir -p "$work_re/recheck-git/wt"
+  git init -q --bare "$t/git-remotes-re/clean.git"
+  git init -q -b main "$work_re/recheck-git/wt"
+  git -C "$work_re/recheck-git/wt" config user.email t@example.com
+  git -C "$work_re/recheck-git/wt" config user.name t
+  git -C "$work_re/recheck-git/wt" remote add origin "$t/git-remotes-re/clean.git"
+  mk "$work_re/recheck-git/wt/a.txt" 'clean' "$old8"
+  git -C "$work_re/recheck-git/wt" add a.txt
+  git -C "$work_re/recheck-git/wt" commit -q -m init
+  git -C "$work_re/recheck-git/wt" push -q -u origin main
+  find "$work_re/recheck-git" -exec touch -h -d "@$old8" {} +
+  # Use a store with no unresolved holds for work_re
+  python3 -I -c 'import json, sys; json.dump({"intent": [], "hold": [], "unit": []}, open(sys.argv[1], "w"))' "$t/store-re.json"
+  cp "$t/store.json" "$t/store.saved"
+  cp "$t/store-re.json" "$t/store.json"
+  reset
+  AP_ARCHIVE_WORK=$work_re AP_ARCHIVE_PROC=$t/proc-td-re AP_ARCHIVE_STATE=$td_state_re AP_ARCHIVE_NOW=2026-12-11T14:20:00Z run upload task-dirs
+  local re_id; re_id=$(js "$(out)" 'r["id"]')
+  AP_ARCHIVE_WORK=$work_re AP_ARCHIVE_PROC=$t/proc-td-re AP_ARCHIVE_STATE=$td_state_re run check-restore "$re_id" --key-file "$key"
+  [ "$rc" -eq 0 ] && [ "$(js "$(out)" 'r["state"]')" = restorable ] || bad "task-dirs recheck check-restore rc=$rc"
+  # Now after upload: recheck-intent gets an open intent, recheck-cwd gets a /proc cwd, recheck-git gets a dirty untracked file
+  python3 -I -c '
+import json, sys
+NS = {"instance": "vps://palantirkc", "account": "root"}
+v = lambda x: {"kind": "value", "value": x}
+json.dump({"intent": [{"id": {"object_type": "intent", "namespace": NS, "native_key": "i-new"}, "head": {"revision": "r1", "fields": {"status": v("confirmed"), "directory": v(sys.argv[2] + "/recheck-intent")}}}], "hold": [], "unit": []}, open(sys.argv[1], "w"))' "$t/store.json" "$work_re"
+  mkdir -p "$t/proc-td-re/888"
+  ln -s "$work_re/recheck-cwd" "$t/proc-td-re/888/cwd"
+  mk "$work_re/recheck-git/wt/new-untracked.txt" 'dirty now' "$old8"
+  word w-td-re granted deletion "ap-archive:task-dirs:$re_id"
+  reset
+  AP_ARCHIVE_WORK=$work_re AP_ARCHIVE_PROC=$t/proc-td-re AP_ARCHIVE_STATE=$td_state_re run prune "$re_id" --owner-word w-td-re --client lead-cli --agent lead-agent --session sess-re
+  { [ "$rc" -eq 0 ] && [ "$(js "$(out)" 'r["deleted"]')" = 0 ] && [ "$(js "$(out)" 'r["kept_with_session"]')" -gt 0 ] \
+    && [ -f "$work_re/recheck-intent/a.txt" ] && [ -f "$work_re/recheck-cwd/a.txt" ] && [ -f "$work_re/recheck-git/wt/a.txt" ]; } \
+    && ok "task-dirs prune: re-checks open intent, /proc cwd and dirty git worktree; preserves all 3 whole dirs (0 deleted)" || bad "task-dirs recheck prune rc=$rc $(out) $(cat "$t/err")"
+  cp "$t/store.saved" "$t/store.json"
+  # P2 regression: another class's uploading record is NOT abandoned when upload task-dirs runs
+  python3 -I -c '
+import json, sys
+p = sys.argv[1]
+rec = {"id": "session-records-older-14d-20261211T120000Z-deadbeef", "class": "session-records", "cutoff": "2026-11-27T12:00:00Z", "sessions": 1, "files": 1, "bytes": 1, "links_skipped": 0, "remote": "r:vps-session-records-enc/x.tar.zst.gpg", "remote_id": "", "md5": "", "remote_bytes": None, "sha256": "00", "recipient_sha256": "00", "state": "uploading"}
+open(p, "a").write(json.dumps(rec, separators=(",", ":")) + "\n")' "$td_state/log.jsonl"
   reset
   AP_ARCHIVE_WORK=$work AP_ARCHIVE_PROC=$t/proc-td AP_ARCHIVE_STATE=$td_state run prune "$td_id" --owner-word w-td --client lead-cli --agent lead-agent --session sess-td
   { [ "$rc" -eq 0 ] && [ "$(js "$(out)" 'r["state"]')" = closed ] \
@@ -926,6 +978,12 @@ json.dump(s, open(p, "w"))' "$t/store.json" "$work"
     && [ -d "$work/cwd-busy" ] && [ -d "$work/dirty-git" ] && [ -d "$work/untracked-git" ] \
     && [ -d "$work/detached-git" ] && [ -d "$work/unpushed-git" ] && [ -L "$work/eligible-old/ext-link" ]; } \
     && ok "task-dirs prune: all 30 manifest files removed, eligible-old symlink kept, all excluded dirs untouched; closed" || bad "task-dirs prune rc=$rc $(out) $(cat "$t/err")"
+  reset
+  AP_ARCHIVE_WORK=$work AP_ARCHIVE_PROC=$t/proc-td AP_ARCHIVE_STATE=$td_state AP_ARCHIVE_NOW=2026-12-11T14:25:00Z run upload task-dirs
+  local other_state
+  other_state=$(python3 -I -c 'import json, sys; recs = {}; [recs.__setitem__(r["id"], r) for r in (json.loads(l) for l in open(sys.argv[1]))]; print(recs["session-records-older-14d-20261211T120000Z-deadbeef"]["state"])' "$td_state/log.jsonl")
+  { [ "$rc" -eq 0 ] && [ "$other_state" = uploading ]; } \
+    && ok "task-dirs upload: leaves another class's uploading record untouched (not abandoned)" || bad "task-dirs cross-class abandon rc=$rc other_state=$other_state"
 }
 
 test_prune_refuses_a_record_that_is_not_restorable

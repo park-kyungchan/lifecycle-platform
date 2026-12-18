@@ -593,7 +593,7 @@ def do_upload(cls, now):
     names = {o.get("Name") for o in listing}
     records = state.records()
     for rec in records.values():
-        if rec.get("state") == "uploading":
+        if rec.get("state") == "uploading" and rec.get("class") == cls:
             new = dict(rec, state="abandoned")
             if object_name(rec["id"]) in names:
                 new["remote_object"] = object_name(rec["id"])
@@ -625,6 +625,8 @@ def do_upload(cls, now):
         "remote": f"{remote}:{row['dir']}/{object_name(rid)}", "remote_id": "", "md5": "", "remote_bytes": None,
         "sha256": sha, "recipient_sha256": rsha, "state": "uploading",
     }
+    if cls == "task-dirs":
+        rec["work_root"] = work_root()
     # R33, R14: the manifest file, then the line `uploading`, then the stream.
     state.write_manifest(rid, manifest)
     state.append(rec)
@@ -1150,6 +1152,10 @@ def do_prune(rid, opts):
     rows = manifest_rows(state, rec)
     if rows is None:
         raise refuse("record_not_restorable")
+    if rec["class"] == "task-dirs":
+        rec_work = rec.get("work_root")
+        if not isinstance(rec_work, str) or not rec_work or os.path.abspath(rec_work) != work_root():
+            raise refuse("work_root_differs")
     word_id, fields = find_word(opts["--owner-word"])
     if fields.get("status") != "granted":
         raise refuse("word_not_granted")
@@ -1163,9 +1169,22 @@ def do_prune(rid, opts):
         raise refuse(first_failed(result))
     counts = {"deleted": 0, "kept_changed": 0, "kept_open": 0, "kept_with_session": 0, "already_absent": 0,
               "bytes_freed": 0}
-    groups = task_dirs_of(rows, rel(work_root())) if rec["class"] == "task-dirs" else sessions_of(rows)
-    for key, rs in groups:
-        prune_session(key, rs, counts)
+    if rec["class"] == "task-dirs":
+        exclusions = task_dir_exclusions()
+        if exclusions["unresolved_holds"]:
+            raise refuse("holds_unresolved")
+        cwds = proc_cwds()
+        if cwds is None:
+            raise refuse("proc_unreadable")
+        for key, rs in task_dirs_of(rows, rel(os.path.abspath(rec["work_root"]))):
+            abs_dir = "/" + key
+            if os.path.lexists(abs_dir) and task_dir_protected_now(abs_dir, exclusions, cwds):
+                counts["kept_with_session"] += len(rs)
+                continue
+            prune_session(key, rs, counts)
+    else:
+        for key, rs in sessions_of(rows):
+            prune_session(key, rs, counts)
     new = dict(rec, state="pruned", **counts, client=opts["--client"], agent=opts["--agent"], owner_word=word_id)
     state.append(new)
     return use_word(state, new, opts["--session"])
@@ -1424,16 +1443,39 @@ def select_task_dirs(cutoff_ns, fail_on_unresolved=False):
     return selected, exclusions["unresolved_holds"]
 
 
+def task_dir_protected_now(abs_dir, exclusions, cwds):
+    """True when `abs_dir` must not be pruned right now under R40 protections."""
+    norm = os.path.normpath(abs_dir)
+    name = os.path.basename(norm)
+    if name in PROTECTED_TASK_DIRS:
+        return True
+    try:
+        st = os.lstat(norm)
+    except OSError:
+        return True
+    if not stat.S_ISDIR(st.st_mode):
+        return True
+    if dir_conflicts(norm, exclusions["excluded_dirs"]):
+        return True
+    if effect_matches(name, norm, exclusions["effects"]):
+        return True
+    if any(c == norm or c.startswith(norm + "/") for c in cwds):
+        return True
+    if not git_worktree_safe(norm):
+        return True
+    return False
+
+
 def task_dirs_of(rows, root_rel):
-    """Group manifest rows by their top-level task directory below `root_rel`."""
+    """Group manifest rows by their top-level task directory below `root_rel`; refuses `work_root_differs` if any row
+    does not lie inside `root_rel`."""
     rparts = [p for p in root_rel.split("/") if p]
     groups, order = {}, []
     for r in rows:
         parts = r["path"].split("/")
-        if parts[: len(rparts)] == rparts and len(parts) > len(rparts) + 1:
-            key = "/".join(parts[: len(rparts) + 1])
-        else:
-            key = r["path"]
+        if parts[: len(rparts)] != rparts or len(parts) <= len(rparts) + 1:
+            raise refuse("work_root_differs")
+        key = "/".join(parts[: len(rparts) + 1])
         if key not in groups:
             groups[key] = []
             order.append(key)
