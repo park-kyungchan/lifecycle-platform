@@ -94,6 +94,27 @@ say_skips() {
   if [ -n "$ids" ]; then echo "check: skipped $ids"; fi
 }
 
+# Run one step of the tail branch with a wall-clock timeout (specs/ap/ci.md R14).
+# For `sudo env ...`, `timeout` runs inside `sudo` so the root process receives TERM/KILL directly.
+tail_step() {
+  local name=$1 secs=$2
+  shift 2
+  [ "${1:-}" = "--" ] || { echo "usage: tail_step <name> <secs> -- <cmd...>" >&2; return 2; }
+  shift
+  local rc=0
+  if [ "${1:-}" = sudo ] && [ "${2:-}" = env ]; then
+    shift 2
+    sudo timeout --kill-after=20s "$secs" env "$@" || rc=$?
+  else
+    timeout --kill-after=20s "$secs" "$@" || rc=$?
+  fi
+  if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+    echo "step_timeout@check: $name ${secs}s" >&2
+    return 1
+  fi
+  return "$rc"
+}
+
 after_build="test_lesson_replay.py test_intake_suite.py test_question_set.py"
 # The Python steps, the one list of them: python_step_list prints one step per line, as the shell runs it (a line that
 # is empty or starts with `#` is no step). python_steps runs them one by one, in this order, and stops at the first
@@ -285,7 +306,7 @@ if [ "$mode" != test ] || [ -z "$shard" ] || [ "$shard" = tail ]; then
 fi
 
 if [ "$mode" != lint ] && { [ "$mode" != test ] || [ -z "$shard" ] || [ "$shard" = tail ]; }; then
-  bash scripts/test-install-ap.sh
+  tail_step test_install_ap 300 -- bash scripts/test-install-ap.sh
 fi
 # The quarantine (ci/quarantine.json, specs/ap/check.md R37). quarantine_load reads the file once (a malformed or
 # unreadable file fails the check, exit 2) and sets quarantine_entries (one `target<TAB>test<TAB>until<TAB>finding` per
@@ -385,8 +406,8 @@ for name in items:
 fi
 if [ "$mode" = test ] && [ "$shard" = tail ]; then
   quarantine_load ""
-  cargo test --locked -p ap --lib --bins
-  cargo test --locked -p ap --doc
+  tail_step ap_lib_bins 600 -- cargo test --locked -p ap --lib --bins
+  tail_step ap_doc 300 -- cargo test --locked -p ap --doc
 else
   quarantine_load all
   main_rc=0
@@ -396,7 +417,7 @@ else
 fi
 # `ap run` against the real systemd: skipped, saying so, where systemctl is absent or this caller
 # cannot start a transient unit in the system manager (the hosted runner is not root).
-bash ci/host-run-scope.sh "${CARGO_TARGET_DIR:-$PWD/target}/debug/ap"
+tail_step host_run_scope 300 -- bash ci/host-run-scope.sh "${CARGO_TARGET_DIR:-$PWD/target}/debug/ap"
 
 # The schema against a real engine: ontology/work.schema.json is installed into a
 # disposable store of the engine chosen above (the one of engine/), and every action
@@ -405,41 +426,41 @@ bash ci/host-run-scope.sh "${CARGO_TARGET_DIR:-$PWD/target}/debug/ap"
 # the host's work directory; the rehearsal reads fixture files of the repository (ontology/fixtures/work) that it
 # copies under its own temporary root, and makes nothing under /root/workspace/work.
 if [ "${CI:-}" = true ] && [ "$(id -u)" != 0 ]; then
-  sudo env "PATH=$PATH" "CHECK_SKIPS=$CHECK_SKIPS" GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory "GIT_CONFIG_VALUE_0=$PWD" \
+  tail_step rehearsal 300 -- sudo env "PATH=$PATH" "CHECK_SKIPS=$CHECK_SKIPS" GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory "GIT_CONFIG_VALUE_0=$PWD" \
     bash ontology/rehearsal.sh "$ont_bin" > /dev/null
 else
-  bash ontology/rehearsal.sh "$ont_bin" > /dev/null
+  tail_step rehearsal 300 -- bash ontology/rehearsal.sh "$ont_bin" > /dev/null
 fi
 # The tests of `ap run` and `ap measure` that run the real engine (ignored tests of crates/ap/tests/run.rs
 # and crates/ap/tests/measure.rs, ignored by the cargo test above):
-engine_tests=$(cargo test --locked -p ap --test run --test measure --no-run --message-format=json \
+engine_tests=$(tail_step engine_route_tests_build 300 -- cargo test --locked -p ap --test run --test measure --no-run --message-format=json \
   | python3 -I -B -c 'import json, sys; print("\n".join(m["executable"] for m in map(json.loads, sys.stdin) if m.get("reason") == "compiler-artifact" and m.get("executable") and m["target"]["name"] in ("run", "measure")))')
 [ "$(printf '%s\n' "$engine_tests" | grep -c .)" = 2 ] || { echo "engine_tests_missing@check" >&2; exit 1; }
 for route_tests in $engine_tests; do
   if [ "${CI:-}" = true ] && [ "$(id -u)" != 0 ]; then
-    sudo env "PATH=$PATH" "ONT_BIN=$ont_bin" "CHECK_SKIPS=$CHECK_SKIPS" "$route_tests" --ignored --test-threads=1 --quiet
+    tail_step engine_route_tests 300 -- sudo env "PATH=$PATH" "ONT_BIN=$ont_bin" "CHECK_SKIPS=$CHECK_SKIPS" "$route_tests" --ignored --test-threads=1 --quiet
   else
-    ONT_BIN="$ont_bin" "$route_tests" --ignored --test-threads=1 --quiet
+    tail_step engine_route_tests 300 -- env "ONT_BIN=$ont_bin" "$route_tests" --ignored --test-threads=1 --quiet
   fi
 done
 # The tests of evals/lesson/replay and of evals/intake/run build their stores with that engine (which also admits only uid 0).
 if [ "${CI:-}" = true ] && [ "$(id -u)" != 0 ]; then
-  sudo env "ONT_BIN=$ont_bin" "CHECK_SKIPS=$CHECK_SKIPS" python3 -I -B -m unittest discover -s ci -p 'test_lesson_replay.py'
-  sudo env "ONT_BIN=$ont_bin" "CHECK_SKIPS=$CHECK_SKIPS" python3 -I -B -m unittest discover -s ci -p 'test_intake_suite.py'
+  tail_step test_lesson_replay 300 -- sudo env "ONT_BIN=$ont_bin" "CHECK_SKIPS=$CHECK_SKIPS" python3 -I -B -m unittest discover -s ci -p 'test_lesson_replay.py'
+  tail_step test_intake_suite 360 -- sudo env "ONT_BIN=$ont_bin" "CHECK_SKIPS=$CHECK_SKIPS" python3 -I -B -m unittest discover -s ci -p 'test_intake_suite.py'
 else
-  ONT_BIN="$ont_bin" python3 -I -B -m unittest discover -s ci -p 'test_lesson_replay.py'
-  ONT_BIN="$ont_bin" python3 -I -B -m unittest discover -s ci -p 'test_intake_suite.py'
+  tail_step test_lesson_replay 300 -- env "ONT_BIN=$ont_bin" python3 -I -B -m unittest discover -s ci -p 'test_lesson_replay.py'
+  tail_step test_intake_suite 360 -- env "ONT_BIN=$ont_bin" python3 -I -B -m unittest discover -s ci -p 'test_intake_suite.py'
 fi
 # The question set (specs/evals/questions.md R7): its fixture store is built with that engine and the set is asked
 # of it through `ont scenario`; a change that answers fewer questions than evals/questions/baseline.json fails.
 if [ "${CI:-}" = true ] && [ "$(id -u)" != 0 ]; then
-  sudo env "ONT_BIN=$ont_bin" "CHECK_SKIPS=$CHECK_SKIPS" python3 -I -B -m unittest discover -s ci -p 'test_question_set.py'
+  tail_step test_question_set 300 -- sudo env "ONT_BIN=$ont_bin" "CHECK_SKIPS=$CHECK_SKIPS" python3 -I -B -m unittest discover -s ci -p 'test_question_set.py'
 else
-  ONT_BIN="$ont_bin" python3 -I -B -m unittest discover -s ci -p 'test_question_set.py'
+  tail_step test_question_set 300 -- env "ONT_BIN=$ont_bin" python3 -I -B -m unittest discover -s ci -p 'test_question_set.py'
 fi
 # The walk of `ap deliver` on the real installer scripts, with the built ap and a scratch store of the same
 # engine; it kills real processes under one temporary directory. Skipped, saying so, under CI=true.
-bash scripts/test-deliver.sh "$ont_bin" "${CARGO_TARGET_DIR:-$PWD/target}/debug/ap" | grep -v '^walk pass='
+tail_step test_deliver 300 -- bash scripts/test-deliver.sh "$ont_bin" "${CARGO_TARGET_DIR:-$PWD/target}/debug/ap" | grep -v '^walk pass='
 # In CI no step has made the host's work directory: the rehearsal and every step after it ran without it.
 if [ "${CI:-}" = true ] && { [ -e /root/workspace/work ] || [ -L /root/workspace/work ] || [ -e /home/palantirkc/work ] || [ -L /home/palantirkc/work ]; }; then
   echo "work_directory_exists@check: /root/workspace/work was made during the check" >&2
