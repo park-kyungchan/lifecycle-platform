@@ -4059,7 +4059,17 @@ fn position(bed: &Bed<'_>, pull_request: u64) -> usize {
         .unwrap_or(usize::MAX)
 }
 
-fn hold(repo: &BareRepo, key: &str) -> std::fs::File {
+/// A trunk lock a test holds; dropping it releases the lock explicitly (`LOCK_UN`), as the train
+/// does, because another test's fork may share the descriptor until its exec.
+struct Held(std::fs::File);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = rustix::fs::flock(&self.0, rustix::fs::FlockOperation::Unlock);
+    }
+}
+
+fn hold(repo: &BareRepo, key: &str) -> Held {
     let held = OpenOptions::new()
         .read(true)
         .write(true)
@@ -4071,7 +4081,7 @@ fn hold(repo: &BareRepo, key: &str) -> std::fs::File {
     let mut tries = 0;
     loop {
         match rustix::fs::flock(&held, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => return held,
+            Ok(()) => return Held(held),
             Err(rustix::io::Errno::WOULDBLOCK) if tries < 100 => {
                 tries += 1;
                 std::thread::sleep(std::time::Duration::from_millis(20));
