@@ -35,6 +35,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -556,6 +557,12 @@ def stream(manifest, rows, mtime, recipient, dest):
             if p is not None:
                 p.wait()
         return False, "", 0
+    except BaseException:
+        kill(procs + [rcl])
+        for p in procs + [rcl]:
+            if p is not None:
+                p.wait()
+        raise
     finally:
         remove_home(home)
 
@@ -745,6 +752,12 @@ def read_back(rec, remote, key_file, consume):
             kill(procs)
         zs.stdout.close()
         rcs = [p.wait() for p in procs]
+    except BaseException:
+        kill(procs)
+        for p in procs:
+            if p is not None:
+                p.wait()
+        raise
     finally:
         remove_home(home)
     if rcs[0] != 0:
@@ -1543,11 +1556,11 @@ def build_lock_path():
 
 
 def acquire_build_lock():
-    """Acquire non-blocking exclusive flock on AP_BUILD_LOCK; refuses `build_busy` if held,
-    `build_lock_unavailable` if the lock file cannot be opened."""
+    """Acquire non-blocking exclusive flock on an existing AP_BUILD_LOCK (never created, preserving R38);
+    refuses `build_busy` if held, `build_lock_unavailable` if missing or not openable."""
     path = build_lock_path()
     try:
-        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW)
     except OSError:
         raise refuse("build_lock_unavailable")
     try:
@@ -1560,9 +1573,21 @@ def acquire_build_lock():
     return fd
 
 
+def has_ancestor_git(dir_path):
+    """True when any parent directory from dirname(dir_path) up to / contains a `.git` entry."""
+    cur = os.path.dirname(os.path.normpath(dir_path))
+    while True:
+        if os.path.lexists(os.path.join(cur, ".git")):
+            return True
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return False
+        cur = parent
+
+
 def git_dir_ignored_or_outside(dir_path):
     """True when `dir_path` is outside any Git tree, or ignored by Git with zero tracked files inside.
-    Fails closed (False) on any Git error or if `dir_path` itself holds `.git`."""
+    Fails closed (False) on any Git error, orphaned worktree `.git`, or if `dir_path` itself holds `.git`."""
     if os.path.lexists(os.path.join(dir_path, ".git")):
         return False
     parent = os.path.dirname(dir_path)
@@ -1575,7 +1600,9 @@ def git_dir_ignored_or_outside(dir_path):
         )
         if top.returncode != 0:
             err = (top.stderr or b"").lower()
-            return b"not a git repository" in err
+            # Orphaned worktrees also emit `not a git repository: <gitdir>`; treat as outside Git only
+            # when no ancestor directory contains a `.git` entry.
+            return b"not a git repository" in err and not has_ancestor_git(dir_path)
         toplevel = top.stdout.decode("utf-8", "replace").strip()
         if not toplevel:
             return False
@@ -1620,6 +1647,8 @@ def rebuildable_dir_scan(dir_path, root_real, cutoff_ns, held):
         if entries is None:
             return None
         for e in entries:
+            if e.name == ".git":
+                return None  # nested .git anywhere inside refuses the whole directory (R41)
             try:
                 est = e.stat(follow_symlinks=False)
             except OSError:
@@ -1791,13 +1820,15 @@ def rebuildable_dir_protected_now(abs_dir, root_rel, exclusions, cwds, held, cut
         return True
     if not git_dir_ignored_or_outside(norm):
         return True
-    # Check no file inside is newer than cutoff or held open right now.
+    # Check no file inside is newer than cutoff or held open right now, and no nested .git exists.
     stack = [norm]
     while stack:
         entries = lsdir(stack.pop())
         if entries is None:
             return True
         for e in entries:
+            if e.name == ".git":
+                return True  # nested .git anywhere inside protects the whole directory (R41)
             try:
                 est = e.stat(follow_symlinks=False)
             except OSError:
@@ -1924,8 +1955,13 @@ def do_plan(cls, now):
     }
 
 
+def _on_sigterm(_signum, _frame):
+    raise SystemExit(143)
+
+
 def main(argv):
     os.umask(0o077)
+    signal.signal(signal.SIGTERM, _on_sigterm)
     parsed = parse_args(argv)
     now = now_utc()
     try:

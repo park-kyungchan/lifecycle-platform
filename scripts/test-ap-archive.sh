@@ -1231,10 +1231,15 @@ test_rebuildable_plan_and_prune() {
   git -C "$work_rb/ws-git-tracked/wt/repo" commit -q -m init
   find "$work_rb/ws-git-tracked" -exec touch -h -d "@$old4" {} +
 
-  # Excluded: target/ containing .git itself
+  # Excluded: target/ containing .git itself, nested .git (e.g. .venv/src/pkg/.git), and orphaned worktree (.git file -> missing gitdir)
   mkdir -p "$work_rb/ws-git-inside/target/.git"
   mk "$work_rb/ws-git-inside/target/a.txt" 'x' "$old4"
-  find "$work_rb/ws-git-inside" -exec touch -h -d "@$old4" {} +
+  mkdir -p "$work_rb/ws-nested-git/py/.venv/src/pkg/.git"
+  mk "$work_rb/ws-nested-git/py/.venv/src/pkg/mod.py" 'nested' "$old4"
+  mkdir -p "$work_rb/ws-orphan-wt/wt/repo/target/debug"
+  mk "$work_rb/ws-orphan-wt/wt/repo/.git" 'gitdir: /nonexistent/path/to/gitdir' "$old4"
+  mk "$work_rb/ws-orphan-wt/wt/repo/target/debug/app" 'orphan' "$old4"
+  find "$work_rb/ws-git-inside" "$work_rb/ws-nested-git" "$work_rb/ws-orphan-wt" -exec touch -h -d "@$old4" {} +
 
   # Excluded: edu-lessons, recent (<=3d), symlink target dir, open intent, active hold (unit subject + effect text), cwd busy, open fd
   mk "$work_rb/edu-lessons/wt/target/a.o" 'edu' "$old4"
@@ -1338,6 +1343,16 @@ json.dump({
   { [ "$rc" -eq 2 ] && err_is work_root_differs; } \
     && ok "rebuildable prune: work_root_differs refused exit 2" || bad "rb work_root_differs rc=$rc $(cat "$t/err")"
 
+  # build_lock_unavailable (missing lock file must NOT be created per R38)
+  local missing_lock=$t/does-not-exist.lock
+  reset
+  AP_ARCHIVE_WORK=$work_rb AP_ARCHIVE_PROC=$proc_rb AP_ARCHIVE_STATE=$rb_state AP_BUILD_LOCK=$missing_lock \
+    run prune-rebuildable "$rb_id" --owner-word w-rb --client c --agent a --session s
+  { [ "$rc" -eq 2 ] && err_is build_lock_unavailable && [ ! -e "$missing_lock" ] \
+    && [ -f "$work_rb/ws-outside/wt/app/target/debug/bin.o" ]; } \
+    && ok "rebuildable prune: missing lock file refused exit 2 build_lock_unavailable and not created (R38)" \
+    || bad "rb missing lock rc=$rc exists=$(test -e "$missing_lock" && echo yes || echo no) $(cat "$t/err")"
+
   # build_lock_unavailable (missing parent dir)
   reset
   AP_ARCHIVE_WORK=$work_rb AP_ARCHIVE_PROC=$proc_rb AP_ARCHIVE_STATE=$rb_state AP_BUILD_LOCK=$t/missing-dir/build.lock \
@@ -1382,6 +1397,8 @@ time.sleep(10)' "$block" "$t/lock-ready" &
     && [ -f "$work_rb/ws-git-noign/wt/repo/target/debug/app" ] \
     && [ -f "$work_rb/ws-git-tracked/wt/repo/target/kept.txt" ] \
     && [ -f "$work_rb/ws-git-inside/target/a.txt" ] \
+    && [ -f "$work_rb/ws-nested-git/py/.venv/src/pkg/mod.py" ] \
+    && [ -f "$work_rb/ws-orphan-wt/wt/repo/target/debug/app" ] \
     && [ -f "$work_rb/edu-lessons/wt/target/a.o" ] \
     && [ -f "$work_rb/ws-recent/wt/target/new.o" ] \
     && [ -L "$work_rb/ws-symlink/wt/target" ] \
@@ -1434,24 +1451,125 @@ WRAP
     && ok "rebuildable prune: retry after mid-prune failure counts ws-a already_absent and deletes ws-b" \
     || bad "rb mid-retry rc=$rc $rbm_out $(cat "$t/err")"
 
-  # Check deploy/ap-disk-series.service ExecStartPost=- compiles and never calls prune/close
-  local svc_file
-  svc_file=$(cd "$(dirname "$tool")/.." && pwd -P)/deploy/ap-disk-series.service
-  python3 -I -c '
-import re, sys
-txt = open(sys.argv[1], encoding="utf-8").read()
-m = re.search(r"(?m)^ExecStartPost=(.*)$", txt)
-assert m, "missing ExecStartPost="
-cmd = m.group(1)
-assert cmd.startswith("-/usr/bin/python3 -I -B -c "), f"unexpected prefix: {cmd[:40]}"
-assert "gdrive-lifecycle" in cmd, "missing gdrive-lifecycle guard"
-assert "30*gib" in cmd and "tot>=gib" in cmd, "missing thresholds"
-assert "prune" not in cmd and "\"close\"" not in cmd, "ExecStartPost must never prune or close"
-code = cmd.split("-c ", 1)[1]
-assert code.startswith("\x27") and code.endswith("\x27")
-compile(code[1:-1], "ExecStartPost", "exec")' "$svc_file" \
-    && ok "ap-disk-series.service: ExecStartPost=- compiles, checks gdrive-lifecycle + 30GiB/1GiB, never prunes" \
-    || bad "ap-disk-series.service ExecStartPost check failed"
+  # Nested .git added between plan-rebuildable and prune-rebuildable protects the whole dir
+  local work_rbn=$t/work-rb-nested rb_state_n=$t/state-rb-nested proc_rbn=$t/proc-rb-nested
+  mkdir -p "$work_rbn" "$proc_rbn"
+  mk "$work_rbn/ws-n/py/.venv/src/pkg/mod.py" 'mod' "$old4"
+  find "$work_rbn" -exec touch -h -d "@$old4" {} +
+  python3 -I -c 'import json, sys; json.dump({"intent": [], "hold": [], "unit": []}, open(sys.argv[1], "w"))' "$t/store.json"
+  reset
+  AP_ARCHIVE_WORK=$work_rbn AP_ARCHIVE_PROC=$proc_rbn AP_ARCHIVE_STATE=$rb_state_n AP_BUILD_LOCK=$block \
+    AP_ARCHIVE_NOW=2026-12-11T14:15:00Z run plan-rebuildable
+  local rbn_id; rbn_id=$(js "$(out)" 'r["id"]')
+  mkdir -p "$work_rbn/ws-n/py/.venv/src/pkg/.git"
+  word w-rbn granted deletion "ap-archive:rebuildable:$rbn_id"
+  reset
+  AP_ARCHIVE_WORK=$work_rbn AP_ARCHIVE_PROC=$proc_rbn AP_ARCHIVE_STATE=$rb_state_n AP_BUILD_LOCK=$block \
+    run prune-rebuildable "$rbn_id" --owner-word w-rbn --client lead-cli --agent lead-agent --session sess-rbn
+  { [ "$rc" -eq 0 ] && [ "$(js "$(out)" 'r["deleted"]')" = 0 ] && [ "$(js "$(out)" 'r["kept_with_session"]')" = 1 ] \
+    && [ -f "$work_rbn/ws-n/py/.venv/src/pkg/mod.py" ]; } \
+    && ok "rebuildable prune: nested .git added after plan protects the whole directory (0 deleted)" \
+    || bad "rb nested-git recheck rc=$rc $(out) $(cat "$t/err")"
+
+  # Executable behavioral tests for scripts/ap-disk-archive-hook and deploy/ap-disk-series.service
+  local repo_root hook_script svc_file hdir
+  repo_root=$(cd "$(dirname "$tool")/.." && pwd -P)
+  hook_script=$repo_root/scripts/ap-disk-archive-hook
+  svc_file=$repo_root/deploy/ap-disk-series.service
+  hdir=$t/hook-test
+  mkdir -p "$hdir/state"
+  grep -q '^ExecStartPost=-/usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-disk-archive-hook$' "$svc_file" \
+    && ok "ap-disk-series.service: ExecStartPost=- invokes scripts/ap-disk-archive-hook" \
+    || bad "ap-disk-series.service missing expected ExecStartPost=-"
+
+  cat > "$hdir/stub-ap-archive" <<'STUB'
+#!/usr/bin/env python3
+import json, os, signal, sys, time
+log = os.environ["HOOK_LOG"]
+args = sys.argv[1:]
+with open(log, "a") as f:
+    f.write(" ".join(args) + "\n")
+if args[0] == "plan":
+    cls = args[1]
+    if os.environ.get("HOOK_HANG_CLASS") == cls:
+        def _term(_s, _f):
+            open(os.environ["HOOK_TERM_MARKER"], "w").write(cls)
+            sys.exit(143)
+        signal.signal(signal.SIGTERM, _term)
+        time.sleep(30)
+    b = int(os.environ.get("HOOK_PLAN_BYTES_" + cls.replace("-", "_").upper(), "0"))
+    print(json.dumps({"class": cls, "bytes": b}))
+    sys.exit(0)
+if args[0] == "upload" and len(args) == 2:
+    cls = args[1]
+    state_log = os.path.join(os.environ["HOOK_STATE"], "log.jsonl")
+    rec = {"id": f"{cls}-rec-1", "class": cls, "state": os.environ.get("HOOK_UPLOAD_STATE", "verified")}
+    with open(state_log, "a") as f:
+        f.write(json.dumps(rec) + "\n")
+    print(json.dumps(rec))
+    sys.exit(0)
+if args[0] == "upload" and args[1] == "--verify":
+    print(json.dumps({"id": args[2], "state": "verified"}))
+    sys.exit(0)
+sys.exit(2)
+STUB
+  chmod +x "$hdir/stub-ap-archive"
+
+  # Hook case A: non-gdrive-lifecycle remote is a strict no-op
+  printf '{"remote":"gdrive-ultra:00-system"}\n' > "$hdir/cfg-ultra.json"
+  : > "$hdir/calls.log"
+  HOOK_LOG="$hdir/calls.log" HOOK_STATE="$hdir/state" HOOK_PLAN_BYTES_SESSION_RECORDS=2000000000 \
+    python3 -I -B "$hook_script" --config "$hdir/cfg-ultra.json" --state "$hdir/state" --ap-archive "$hdir/stub-ap-archive" --free-bytes 1000000 > "$hdir/out"
+  [ ! -s "$hdir/calls.log" ] \
+    && ok "hook: non-gdrive-lifecycle remote is a strict no-op (0 calls)" \
+    || bad "hook ultra remote called: $(cat "$hdir/calls.log")"
+
+  # Hook case B: free >= 30 GiB and reclaimable < 1 GiB skips upload
+  printf '{"remote":"gdrive-lifecycle:00-system"}\n' > "$hdir/cfg-lc.json"
+  : > "$hdir/calls.log"
+  HOOK_LOG="$hdir/calls.log" HOOK_STATE="$hdir/state" HOOK_PLAN_BYTES_SESSION_RECORDS=1000 HOOK_PLAN_BYTES_TASK_DIRS=1000 \
+    python3 -I -B "$hook_script" --config "$hdir/cfg-lc.json" --state "$hdir/state" --ap-archive "$hdir/stub-ap-archive" --free-bytes $(( 35 * 1024 * 1024 * 1024 )) > "$hdir/out"
+  { grep -q '^plan session-records$' "$hdir/calls.log" && grep -q '^plan task-dirs$' "$hdir/calls.log" \
+    && ! grep -q '^upload ' "$hdir/calls.log"; } \
+    && ok "hook: free >= 30 GiB and reclaimable < 1 GiB plans only (0 uploads)" \
+    || bad "hook threshold skip failed: $(cat "$hdir/calls.log")"
+
+  # Hook case C: run hook TWICE with free < 30 GiB; assert EXACTLY 1 upload per class (no duplicate daily upload!)
+  : > "$hdir/calls.log"; : > "$hdir/state/log.jsonl"
+  HOOK_LOG="$hdir/calls.log" HOOK_STATE="$hdir/state" HOOK_PLAN_BYTES_SESSION_RECORDS=500 HOOK_PLAN_BYTES_TASK_DIRS=500 \
+    HOOK_UPLOAD_STATE=verified \
+    python3 -I -B "$hook_script" --config "$hdir/cfg-lc.json" --state "$hdir/state" --ap-archive "$hdir/stub-ap-archive" --free-bytes $(( 20 * 1024 * 1024 * 1024 )) > "$hdir/out"
+  HOOK_LOG="$hdir/calls.log" HOOK_STATE="$hdir/state" HOOK_PLAN_BYTES_SESSION_RECORDS=500 HOOK_PLAN_BYTES_TASK_DIRS=500 \
+    HOOK_UPLOAD_STATE=verified \
+    python3 -I -B "$hook_script" --config "$hdir/cfg-lc.json" --state "$hdir/state" --ap-archive "$hdir/stub-ap-archive" --free-bytes $(( 20 * 1024 * 1024 * 1024 )) > "$hdir/out2"
+  local up_sr up_td
+  up_sr=$(grep -c '^upload session-records$' "$hdir/calls.log" || true)
+  up_td=$(grep -c '^upload task-dirs$' "$hdir/calls.log" || true)
+  { [ "$up_sr" = 1 ] && [ "$up_td" = 1 ]; } \
+    && ok "hook: running twice with free < 30 GiB uploads each class exactly once (skips verified)" \
+    || bad "hook duplicate upload check failed: up_sr=$up_sr up_td=$up_td calls=$(cat "$hdir/calls.log")"
+
+  # Hook case D: uploaded record triggers --verify and skips new upload; restorable record skips new upload
+  : > "$hdir/calls.log"
+  printf '{"id":"sr-up","class":"session-records","state":"uploaded"}\n{"id":"td-res","class":"task-dirs","state":"restorable"}\n' > "$hdir/state/log.jsonl"
+  HOOK_LOG="$hdir/calls.log" HOOK_STATE="$hdir/state" HOOK_PLAN_BYTES_SESSION_RECORDS=2000000000 HOOK_PLAN_BYTES_TASK_DIRS=2000000000 \
+    python3 -I -B "$hook_script" --config "$hdir/cfg-lc.json" --state "$hdir/state" --ap-archive "$hdir/stub-ap-archive" --free-bytes $(( 10 * 1024 * 1024 * 1024 )) > "$hdir/out"
+  { grep -q '^upload --verify sr-up$' "$hdir/calls.log" \
+    && ! grep -q '^upload session-records$' "$hdir/calls.log" \
+    && ! grep -q '^upload task-dirs$' "$hdir/calls.log"; } \
+    && ok "hook: uploaded record runs --verify and skips upload; restorable record skips upload" \
+    || bad "hook pending state check failed: $(cat "$hdir/calls.log")"
+
+  # Hook case E: timeout sends SIGTERM (not SIGKILL) and continues to the next class
+  : > "$hdir/calls.log"; : > "$hdir/state/log.jsonl"; rm -f "$hdir/term-marker"
+  HOOK_LOG="$hdir/calls.log" HOOK_STATE="$hdir/state" HOOK_HANG_CLASS=session-records HOOK_TERM_MARKER="$hdir/term-marker" \
+    HOOK_PLAN_BYTES_TASK_DIRS=2000000000 \
+    python3 -I -B "$hook_script" --config "$hdir/cfg-lc.json" --state "$hdir/state" --ap-archive "$hdir/stub-ap-archive" \
+      --free-bytes $(( 40 * 1024 * 1024 * 1024 )) --plan-timeout 0.4 --term-grace 2.0 > "$hdir/out"
+  { [ "$(cat "$hdir/term-marker" 2>/dev/null)" = session-records ] \
+    && grep -q '^plan task-dirs$' "$hdir/calls.log" && grep -q '^upload task-dirs$' "$hdir/calls.log"; } \
+    && ok "hook: timeout sends SIGTERM to session-records and still plans/uploads task-dirs (>= 1 GiB)" \
+    || bad "hook SIGTERM/continue check failed: marker=$(cat "$hdir/term-marker" 2>/dev/null) calls=$(cat "$hdir/calls.log")"
 
   cp "$t/store.rb-saved" "$t/store.json"
 }
