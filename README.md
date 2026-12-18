@@ -3,10 +3,13 @@
 A small Rust workspace of the command `ap`. Native Claude Code, Antigravity CLI
 (`agy`) and Hermes own their sessions, tools and lifecycle.
 
-`crates/ap` implements the verbs `version`, `run`, `gate`, `review`, `unit` and
-`deliver`; [crates/ap/README.md](crates/ap/README.md) documents each. The
-earlier installer's verbs were removed; the command refuses them like any
-unknown verb.
+`crates/ap` implements the 22 verbs `version`, `run`, `gate`, `review`, `unit`,
+`deliver`, `request`, `intent`, `status`, `work`, `policy`, `watch`, `check`,
+`fn`, `hook`, `measure`, `orchestrate`, `evolve`, `merge`, `wave`, `program`
+and `lead` (`crates/ap/src/main.rs` `VERBS`);
+[crates/ap/README.md](crates/ap/README.md) documents each. `ap gate merge` was
+retired at R16 and replaced by `ap merge request`. The earlier installer's verbs
+were removed; the command refuses them like any unknown verb.
 
 `./check` is the one check of this repository and what the CI job `rust` runs:
 the content check, the test of the install script,
