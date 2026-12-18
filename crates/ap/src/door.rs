@@ -867,6 +867,9 @@ fn cargo_test_whole(args: &[String]) -> bool {
         "--shuffle-seed",
     ];
     let (mut workspace, mut target, mut name) = (false, false, false);
+    // With `-p`/`--package`, only `--test`, `--lib`, `--bin` or a test name scope the command (R15):
+    // `--tests`, `--doc`, `--bins`, `--example` and `--bench` still run the crate's whole suite.
+    let (mut package, mut scoped_pkg) = (false, false);
     let mut harness = false;
     let mut it = args[i + 1..].iter();
     while let Some(w) = it.next() {
@@ -875,6 +878,7 @@ fn cargo_test_whole(args: &[String]) -> bool {
                 it.next();
             } else if !w.starts_with('-') {
                 name = true;
+                scoped_pkg = true;
             }
             continue;
         }
@@ -883,25 +887,36 @@ fn cargo_test_whole(args: &[String]) -> bool {
             "--" => harness = true,
             "--workspace" | "--all" => workspace = true,
             "-p" | "--package" => {
+                package = true;
                 if !w.contains('=') {
                     it.next();
                 }
             }
             "--test" | "--bin" | "--example" | "--bench" => {
                 target = true;
+                scoped_pkg |= bare == "--test" || bare == "--bin";
                 if !w.contains('=') {
                     it.next();
                 }
             }
-            "--lib" | "--bins" | "--doc" | "--tests" => target = true,
+            "--lib" | "--bins" | "--doc" | "--tests" => {
+                target = true;
+                scoped_pkg |= bare == "--lib";
+            }
             b if VALUE.contains(&b) => {
                 if !w.contains('=') {
                     it.next();
                 }
             }
             b if b.starts_with('-') => {}
-            _ => name = true,
+            _ => {
+                name = true;
+                scoped_pkg = true;
+            }
         }
+    }
+    if package {
+        return workspace || !scoped_pkg;
     }
     workspace || !(target || name)
 }

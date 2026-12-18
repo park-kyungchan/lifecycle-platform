@@ -1105,7 +1105,7 @@ fn door_refuses_a_whole_suite_of_every_stage_role() {
     if on_pc() {
         return;
     }
-    let whole: [&[&str]; 20] = [
+    let whole: [&[&str]; 24] = [
         &["./check"],
         &["./check", "all"],
         &["./check", "all", "more"],
@@ -1117,6 +1117,10 @@ fn door_refuses_a_whole_suite_of_every_stage_role() {
         &["cargo", "test", "--all"],
         &["cargo", "test", "--locked", "-p", "ap"],
         &["cargo", "test", "--package", "ap"],
+        &["cargo", "test", "-p", "ap", "--tests"],
+        &["cargo", "test", "--locked", "-p", "ap", "--doc"],
+        &["cargo", "test", "-p", "ap", "--bins"],
+        &["cargo", "test", "-p", "ap", "--example", "x"],
         &["cargo", "+stable", "test", "--workspace", "--lib"],
         &["bash", "-c", "./check"],
         &["sh", "-c", "cargo test --workspace"],
