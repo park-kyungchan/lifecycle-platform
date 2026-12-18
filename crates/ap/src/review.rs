@@ -443,15 +443,6 @@ pub(crate) fn check_again(
     if d["kind"] != "approval_with_reason" {
         return Ok(AgainCheck::Refused("not_a_delegated_decision"));
     }
-    // (5) first line of decision.basis equals `review-cap <subject>`
-    let expected_basis = format!("review-cap {subject}");
-    let first_line = d["basis"]
-        .as_str()
-        .and_then(|b| b.split('\n').next())
-        .map(|l| l.strip_suffix('\r').unwrap_or(l));
-    if first_line != Some(expected_basis.as_str()) {
-        return Ok(AgainCheck::Refused("not_a_delegated_decision"));
-    }
     // (2) decision's intent (or wave -> wave.intent) equals review's intent; no review intent cannot pass.
     let Some(review_intent) = intent.filter(|i| !i.is_empty()) else {
         return Ok(AgainCheck::Refused("not_routed_here"));
@@ -495,6 +486,15 @@ pub(crate) fn check_again(
     if rq["route"] == "aside" || !routed_to_intent(&rq, review_intent) {
         return Ok(AgainCheck::Refused("not_routed_here"));
     }
+    // (5) first line of decision.basis equals `review-cap <subject>`
+    let expected_basis = format!("review-cap {subject}");
+    let first_line = d["basis"]
+        .as_str()
+        .and_then(|b| b.split('\n').next())
+        .map(|l| l.strip_suffix('\r').unwrap_or(l));
+    if first_line != Some(expected_basis.as_str()) {
+        return Ok(AgainCheck::Refused("not_a_delegated_decision"));
+    }
     Ok(AgainCheck::Delegated(DelegatedCap {
         decision: key.to_owned(),
         intent: review_intent.to_owned(),
@@ -502,7 +502,36 @@ pub(crate) fn check_again(
         repairs,
     }))
 }
-fn queue_cap_question(s: &mut impl System, r: &Value, cap: &DelegatedCap) -> Result<(), Failure> {
+fn validate_start(
+    s: &mut impl System,
+    r: &Value,
+    request: &str,
+    parameters: &Value,
+) -> Result<(), Failure> {
+    let body = json!({
+        "action_type": "start_unit_review",
+        "request_id": request,
+        "role": "lead",
+        "parameters": parameters,
+    });
+    let v = apply_answer(
+        ont(s, r, &["action", "validate", "--client", "lead"], &body)?,
+        "store_answer_unreadable",
+    )?;
+    if refused(&v) {
+        return Err(fail("store_refused", "apply", codes(&v)));
+    }
+    require!(v["status"] == "ok" && v.get("error").is_none() => "store_answer_unreadable", "apply");
+    let valid = v["result"]["valid"]
+        .as_bool()
+        .ok_or_else(|| error("store_answer_unreadable", "apply"))?;
+    if !valid {
+        return Err(fail("store_refused", "apply", codes(&v)));
+    }
+    Ok(())
+}
+/// Queue the confirmation question; returns `true` if newly created, `false` if it already existed.
+fn queue_cap_question(s: &mut impl System, r: &Value, cap: &DelegatedCap) -> Result<bool, Failure> {
     let q_key = cap.question_key();
     let req_id = format!("rv-q-cap-{}", &digest(cap.decision.as_bytes())[..32]);
     let params = json!({
@@ -517,10 +546,22 @@ fn queue_cap_question(s: &mut impl System, r: &Value, cap: &DelegatedCap) -> Res
         "undo": cap.undo(),
     });
     match apply(s, r, "ask_question", req_id, params) {
-        Ok(_) => Ok(()),
-        Err(f) if is_question_exists(&f) => Ok(()),
+        Ok(_) => Ok(true),
+        Err(f) if is_question_exists(&f) => Ok(false),
         Err(f) => Err(f),
     }
+}
+/// Best-effort compensation if `start_unit_review` is refused by the store after a newly queued
+/// confirmation question (so a refused call leaves no orphan open question).
+fn withdraw_cap_question(s: &mut impl System, r: &Value, cap: &DelegatedCap) {
+    let q_key = cap.question_key();
+    let req_id = format!("rv-q-cap-wd-{}", &digest(cap.decision.as_bytes())[..32]);
+    let params = json!({
+        "question": crate::host::id("question", &q_key),
+        "reason": "start_unit_review refused",
+        "session": "ap-review",
+    });
+    let _ = apply(s, r, "withdraw_question", req_id, params);
 }
 /// R7: a pull request without a unit whose packet reviews hold `REPAIR_CAP` or more with the verdict `repair`
 /// (any status: a revoked review still counts; an abandoned one has no verdict; a carried one is `accept`) takes
@@ -1322,15 +1363,29 @@ pub(crate) fn start(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
             return Err(fail("review_head_differs", "head", p["headRefOid"].clone()));
         }
     }
-    if let Some(cap) = &delegated_cap {
-        queue_cap_question(s, r, cap)?;
-    }
     let mut input = format!("{label}\n{kind}\n{head}\n{prompt_sha256}");
     if let Some(attempt) = attempt {
         input.push_str(&format!("\n{attempt}"));
     }
     let request = format!("rv-start-{}", &digest(input.as_bytes())[..40]);
-    let v = apply(s, r, "start_unit_review", request, parameters)?;
+    let created_cap = if let Some(cap) = &delegated_cap {
+        validate_start(s, r, &request, &parameters)?;
+        queue_cap_question(s, r, cap)?
+    } else {
+        false
+    };
+    let v = match apply(s, r, "start_unit_review", request, parameters) {
+        Ok(v) => v,
+        Err(f) => {
+            if created_cap
+                && f.code == crate::store::REFUSED
+                && let Some(cap) = &delegated_cap
+            {
+                withdraw_cap_question(s, r, cap);
+            }
+            return Err(f);
+        }
+    };
     let edits = v["result"]["edits"]
         .as_array()
         .ok_or_else(|| error("store_answer_unreadable", "apply"))?;
@@ -1339,6 +1394,9 @@ pub(crate) fn start(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
         let review = &edits[0]["id"];
         let f = fields(s, r, review, "store_review_unreadable", "review")?;
         if f["status"] != "running" {
+            if created_cap && let Some(cap) = &delegated_cap {
+                withdraw_cap_question(s, r, cap);
+            }
             return Err(fail("review_already_closed", "review", review.clone()));
         }
         let mut answer = json!({"status":"started","outcome":"already_applied","review":review,"prompt_sha256":prompt_sha256});

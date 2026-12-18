@@ -1323,7 +1323,7 @@ fn look_at(
         true => fail(f.code, &format!("reviewer.{}", f.field), f.detail),
         false => f,
     })?;
-    if let Some(cap) = &delegated_cap {
+    let created_cap = if let Some(cap) = &delegated_cap {
         let q_action = actions::AskQuestion {
             question: Id::new(cap.question_key()),
             intent: Some(Id::new(cap.intent.clone())),
@@ -1341,21 +1341,38 @@ fn look_at(
         };
         let q_call = look.actor.call(format!("{}-q-cap", look.rid));
         match store::apply_action(s, look.store, &q_call, &q_action) {
-            Ok(_) => {}
-            Err(f) if crate::review::is_question_exists(&f) => {}
+            Ok(_) => true,
+            Err(f) if crate::review::is_question_exists(&f) => false,
             Err(f) => return Err(refused(s, f)),
         }
-    }
+    } else {
+        false
+    };
+    let withdraw_cap = |s: &mut _| {
+        if created_cap && let Some(cap) = &delegated_cap {
+            let wd = actions::WithdrawQuestion {
+                question: Id::new(cap.question_key()),
+                reason: values::NonemptyText("start_unit_review refused".to_owned()),
+                session: values::NonemptyText(look.actor.session.to_owned()),
+            };
+            let wd_call = look.actor.call(format!("{}-q-cap-wd", look.rid));
+            let _ = store::apply_action(s, look.store, &wd_call, &wd);
+        }
+    };
     trace.sent = true;
     let applied = match store::apply_action(s, look.store, &call, &action) {
         Ok(a) => a,
         Err(f) => {
             trace.sent = f.code != store::REFUSED;
+            if f.code == store::REFUSED {
+                withdraw_cap(s);
+            }
             return Err(refused(s, f));
         }
     };
     trace.sent = false;
     if applied.outcome != "applied" {
+        withdraw_cap(s);
         return Err(fail("request_id_reused", "start", json!(applied.outcome)));
     }
     trace.after = Some("start");

@@ -845,6 +845,15 @@ impl F {
                 self.put("question", &key, p.clone());
                 json!([{"change": "initial", "id": oid("question", &key)}])
             }
+            "withdraw_question" => {
+                let key = p["question"]["native_key"].as_str().unwrap().to_owned();
+                self.modify(
+                    "question",
+                    &key,
+                    json!({"state": "withdrawn", "answer": p["reason"]}),
+                );
+                json!([{"change": "update", "id": oid("question", &key)}])
+            }
             "record_host_readings" => {
                 // The PC's reading of `ap run`'s probe claims `dispatch` (run.md R76, roles.md R3).
                 assert_eq!(
@@ -5384,6 +5393,21 @@ fn r34_plan_look_delegated_decision_passes_cap_and_queues_question_idempotently(
     let p2 = keyed_ok(&mut pf, &again);
     assert_eq!(p2["kind"], "plan");
     assert_eq!(pf.bodies("apply", "ask_question").len(), 2);
+
+    // When `start_unit_review` is refused at validate (duplicate_running_review), no ask_question is applied.
+    pf.put(
+        "review",
+        "plan-running",
+        json!({"kind": "plan", "intent": oid("intent", "widgets"), "status": "running",
+            "head": p2["digest"], "started_at": "2030-01-01T05:00:00Z"}),
+    );
+    let asks_before = pf.bodies("apply", "ask_question").len();
+    let e = keyed(&mut pf, &again).unwrap_err();
+    assert_eq!(
+        code(&e),
+        ("duplicate_running_review".into(), "start".into())
+    );
+    assert_eq!(pf.bodies("apply", "ask_question").len(), asks_before);
 }
 
 // spec: specs/ap/unit-review.md#R35
