@@ -629,3 +629,34 @@ fn default_partition_and_cross_type_sequence_unique_smoke() {
     );
     assert_eq!(dup.unwrap_err().sqlstate.as_deref(), Some("23505"));
 }
+
+// spec: specs/ont/store-pg.md#R11
+#[test]
+fn zero_indexed_property_type_installs_without_stat_error() {
+    let Some(db) = database() else { return };
+    let bytes = json!({
+        "format": "ontology-schema/v1",
+        "domain": DOMAIN,
+        "version": 1,
+        "namespace": {"instance": "test", "account": "root"},
+        "object_types": {
+            "artifact": {
+                "owner": "ontology",
+                "primary_key": {"from": "$action_id"},
+                "properties": {"label": {"type": "string", "required": true}}
+            }
+        }
+    })
+    .to_string()
+    .into_bytes();
+    let mut store = PgStore::open(db.config()).unwrap();
+    store.install_schema(&bytes, &install()).unwrap();
+    let mut conn = db.conn();
+    let stats = conn
+        .query(
+            "SELECT x.stxname FROM pg_catalog.pg_statistic_ext x JOIN pg_catalog.pg_namespace n ON n.oid = x.stxnamespace WHERE n.nspname = 'corpus' AND x.stxname = 'stat_ont_artifact'",
+            &[],
+        )
+        .unwrap();
+    assert!(stats.rows.is_empty());
+}

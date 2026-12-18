@@ -103,13 +103,19 @@ pub fn derived_names(schema: &Schema) -> Result<(Vec<String>, Vec<String>), Refu
     let (mut indexes, mut stats) = (Vec::new(), Vec::new());
     for (name, ty) in &schema.object_types {
         let name = checked(name)?;
+        let mut has_indexed = false;
         for (property, def) in &ty.properties {
             let property = checked(property)?;
             if indexed(schema, property, &def.ty) {
                 indexes.push(pg_ident(&format!("idx_ont_{name}_{property}")));
+                has_indexed = true;
             }
         }
-        stats.push(pg_ident(&format!("stat_ont_{name}")));
+        // PG17 requires >= 2 expressions for multivariate statistics (retracted
+        // plus at least one indexed property).
+        if has_indexed {
+            stats.push(pg_ident(&format!("stat_ont_{name}")));
+        }
     }
     Ok((indexes, stats))
 }
@@ -179,16 +185,20 @@ END IF; END $ont$"
         }
         // One kind, mcv (R11): with ndistinct and dependencies the ANALYZE
         // of a schema with many types runs for minutes. `type` is constant
-        // inside a LIST partition, so omit it from the statistics list.
-        let stat = pg_ident(&format!("stat_ont_{name}"));
-        exprs.truncate(MAX_STAT_EXPRESSIONS);
-        let on: Vec<String> = ["retracted".to_string()].into_iter().chain(exprs).collect();
-        tail.push(format!(
-            "CREATE STATISTICS IF NOT EXISTS {s}.{} (mcv) ON {} FROM {s}.{part_q}",
-            quoted(&stat),
-            on.join(", ")
-        ));
-        stats.push(stat);
+        // inside a LIST partition, so omit it from the statistics list; emit
+        // only when at least one indexed property exists so PG17 receives >= 2
+        // expressions (`retracted` + >= 1 property).
+        if !exprs.is_empty() {
+            let stat = pg_ident(&format!("stat_ont_{name}"));
+            exprs.truncate(MAX_STAT_EXPRESSIONS);
+            let on: Vec<String> = ["retracted".to_string()].into_iter().chain(exprs).collect();
+            tail.push(format!(
+                "CREATE STATISTICS IF NOT EXISTS {s}.{} (mcv) ON {} FROM {s}.{part_q}",
+                quoted(&stat),
+                on.join(", ")
+            ));
+            stats.push(stat);
+        }
         let view = pg_ident(&format!("object_{name}"));
         tail.push(format!(
             "CREATE VIEW {s}.{} WITH (security_invoker = false) AS SELECT {} FROM {s}.{part_q} WHERE NOT retracted",

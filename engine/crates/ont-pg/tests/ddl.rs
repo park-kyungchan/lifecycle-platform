@@ -171,7 +171,10 @@ fn indexes_and_statistics_per_type() {
                 .any(|s| s.contains(&format!("idx_ont_desk_task_{not_indexed}")))
         );
     }
-    assert!(ddl.contains(&"CREATE STATISTICS IF NOT EXISTS \"ont_desk\".\"stat_ont_desk_person\" (mcv) ON retracted FROM \"ont_desk\".\"heads_t_desk_person\"".to_string()));
+    assert!(
+        !ddl.iter().any(|s| s.contains("\"stat_ont_desk_person\"")),
+        "zero-index type must not emit 1-column CREATE STATISTICS"
+    );
     let stat = find(
         &ddl,
         "CREATE STATISTICS IF NOT EXISTS \"ont_desk\".\"stat_ont_desk_task\" (mcv) ON retracted, (CAST((fields #>> '{due,value}') AS bigint))",
@@ -187,7 +190,7 @@ fn indexes_and_statistics_per_type() {
             "idx_ont_desk_task_urgent"
         ]
     );
-    assert_eq!(stats, ["stat_ont_desk_person", "stat_ont_desk_task"]);
+    assert_eq!(stats, ["stat_ont_desk_task"]);
     for name in indexes {
         assert!(
             ddl.iter()
@@ -246,11 +249,7 @@ fn drops_stale_views_indexes_and_statistics_first() {
     assert!(block.contains("c.relkind IN ('i', 'I') AND c.relname LIKE 'idx\\_ont\\_%'"));
     assert!(block.contains("c.relname <> ALL (ARRAY['idx_ont_desk_task_due',"));
     assert!(block.contains("t.relname = 'heads'"));
-    assert!(
-        block.contains(
-            "x.stxname <> ALL (ARRAY['stat_ont_desk_person','stat_ont_desk_task']::text[])"
-        )
-    );
+    assert!(block.contains("x.stxname <> ALL (ARRAY['stat_ont_desk_task']::text[])"));
     assert!(!block.contains("DROP TABLE"));
     assert!(block.ends_with("END $ont$"));
     assert_eq!(block.matches('(').count(), block.matches(')').count());
@@ -408,8 +407,8 @@ fn statements_other_than_statistics_and_cleanup_are_unchanged() {
     assert_eq!(
         (with_reader.as_str(), without.as_str()),
         (
-            "4098b47b9b3509a48cf611b582b533a1bf27f018f1f0d6fa60d6418e7470861d",
-            "46567b980d5d33376108991e659ad0053efa1eb753456a8526aff365a323e2b5"
+            "856ad1d390559dfbf217e5014c6d4d4aaff96cfb03a6b901605779c438a4c9ed",
+            "86182d40a6aed756a9ad394f71036d5dcd2e839e73eb5914572645f4ea95dc9f"
         )
     );
 }
@@ -429,21 +428,26 @@ fn statistics_objects_are_mcv_only() {
             .collect();
         let (_, names) = derived_names(&schema).unwrap();
         assert_eq!(stats.len(), names.len());
-        let parts: Vec<String> = schema
-            .object_types
-            .keys()
-            .map(|t| pg_ident(&format!("heads_t_{t}")))
-            .collect();
-        for ((s, name), part) in stats.iter().zip(&names).zip(&parts) {
-            let head =
-                format!("CREATE STATISTICS IF NOT EXISTS \"{pg}\".\"{name}\" (mcv) ON retracted");
+        for (s, name) in stats.iter().zip(&names) {
+            let head = format!(
+                "CREATE STATISTICS IF NOT EXISTS \"{pg}\".\"{name}\" (mcv) ON retracted, ("
+            );
             assert!(s.starts_with(&head), "{s}");
-            assert!(s.ends_with(&format!(" FROM \"{pg}\".\"{part}\"")), "{s}");
+            assert!(s.contains(&format!(" FROM \"{pg}\".\"heads_t_")), "{s}");
             for other in ["ndistinct", "dependencies"] {
                 assert!(!s.contains(other), "{s}");
             }
         }
     }
+    // work.schema.json has installed_artifact with 0 indexed properties.
+    let work_schema = repo_schema("work.schema.json");
+    let (_, work_stats) = derived_names(&work_schema).unwrap();
+    assert!(
+        !work_stats
+            .iter()
+            .any(|n| n == "stat_ont_installed_artifact"),
+        "zero-index type must not appear in derived_names"
+    );
 }
 
 // spec: specs/ont/store-pg.md#R13
@@ -455,7 +459,7 @@ fn cleanup_drops_statistics_of_other_kinds() {
     let block = &ddl[cleanup_at];
     assert!(cleanup_at < at("CREATE STATISTICS"));
     assert!(block.contains(
-        "AND (x.stxname <> ALL (ARRAY['stat_ont_desk_person','stat_ont_desk_task']::text[]) \
+        "AND (x.stxname <> ALL (ARRAY['stat_ont_desk_task']::text[]) \
 OR 'd' = ANY (x.stxkind) OR 'f' = ANY (x.stxkind) \
 OR EXISTS (SELECT 1 FROM pg_catalog.pg_class t WHERE t.oid = x.stxrelid AND t.relname = 'heads')) LOOP \
 EXECUTE format('DROP STATISTICS %I.%I', 'ont_desk', r.stxname)"

@@ -826,3 +826,172 @@ fn prepared_cache_evicts_lru_and_retries_stale_once() {
     assert_eq!(closed[0], (66, "ont_s2".to_string()));
     assert!(closed.iter().any(|(c, _)| *c == 70));
 }
+
+// spec: specs/ont/store-pg.md#R4
+#[test]
+fn unacknowledged_close_is_resent_after_error() {
+    let (port, server) = mock(|mut s| {
+        read_startup(&mut s);
+        after_auth(&mut s);
+        let mut closed_batches: Vec<Vec<String>> = Vec::new();
+        let mut cur_closes: Vec<String> = Vec::new();
+        let mut call = 0usize;
+        while let Some((tag, body)) = read_msg(&mut s) {
+            match tag {
+                b'C' => {
+                    let mut at = 1;
+                    cur_closes.push(cstr_at(&body, &mut at));
+                }
+                b'S' => {
+                    call += 1;
+                    match call {
+                        // 1: prepare ont_s1
+                        1 => {
+                            send(&mut s, b'1', &[]);
+                            send(&mut s, b'2', &[]);
+                            send_one_row(&mut s, "ok");
+                            ready(&mut s, b'I');
+                        }
+                        // 2: client sends Close(ont_s1) + Parse; server errors
+                        //    BEFORE emitting CloseComplete!
+                        2 => {
+                            send(&mut s, b'E', &error_body("XX000", "boom before close"));
+                            ready(&mut s, b'I');
+                        }
+                        // 3: client MUST resend Close(ont_s1); server acks with b'3'.
+                        3 => {
+                            send(&mut s, b'3', &[]);
+                            send(&mut s, b'1', &[]);
+                            send(&mut s, b'2', &[]);
+                            send_one_row(&mut s, "ok-after-resend");
+                            ready(&mut s, b'I');
+                        }
+                        // 4: acked Close must NOT be sent again.
+                        4 => {
+                            send(&mut s, b'2', &[]);
+                            send_one_row(&mut s, "no-extra-close");
+                            ready(&mut s, b'I');
+                        }
+                        _ => unreachable!("unexpected call {call}"),
+                    }
+                    closed_batches.push(std::mem::take(&mut cur_closes));
+                }
+                b'X' => break,
+                _ => {}
+            }
+        }
+        closed_batches
+    });
+    let mut conn = PgConn::connect(&config(port)).unwrap();
+    conn.query_prepared("SELECT 1", &[]).unwrap();
+    conn.clear_prepared();
+    let err = conn.query_prepared("SELECT 2", &[]).unwrap_err();
+    assert_eq!(err.sqlstate.as_deref(), Some("XX000"));
+    assert_eq!(
+        conn.query_prepared("SELECT 2", &[]).unwrap().rows[0].get(0),
+        Some("ok-after-resend")
+    );
+    assert_eq!(
+        conn.query_prepared("SELECT 2", &[]).unwrap().rows[0].get(0),
+        Some("no-extra-close")
+    );
+    drop(conn);
+    let closed_batches = server.join().unwrap();
+    assert_eq!(closed_batches[0], Vec::<String>::new());
+    assert_eq!(closed_batches[1], vec!["ont_s1".to_string()]);
+    assert_eq!(closed_batches[2], vec!["ont_s1".to_string()]);
+    assert_eq!(closed_batches[3], Vec::<String>::new());
+}
+
+// spec: specs/ont/store-pg.md#R4
+#[test]
+fn stale_statement_inside_failed_tx_does_not_retry() {
+    let (port, server) = mock(|mut s| {
+        read_startup(&mut s);
+        after_auth(&mut s);
+        let mut batches: Vec<(bool, Vec<String>)> = Vec::new();
+        let mut has_parse = false;
+        let mut closes: Vec<String> = Vec::new();
+        let mut call = 0usize;
+        while let Some((tag, body)) = read_msg(&mut s) {
+            match tag {
+                b'P' => has_parse = true,
+                b'C' => {
+                    let mut at = 1;
+                    closes.push(cstr_at(&body, &mut at));
+                }
+                b'Q' => {
+                    send(&mut s, b'C', b"ROLLBACK\0");
+                    ready(&mut s, b'I');
+                }
+                b'S' => {
+                    call += 1;
+                    if !closes.is_empty() {
+                        for _ in &closes {
+                            send(&mut s, b'3', &[]);
+                        }
+                    }
+                    match call {
+                        1 => {
+                            send(&mut s, b'1', &[]);
+                            send(&mut s, b'2', &[]);
+                            send_one_row(&mut s, "cached-26000");
+                            ready(&mut s, b'T');
+                        }
+                        // 2: 26000 inside tx -> ReadyForQuery 'E' (must NOT retry!)
+                        2 => {
+                            send(&mut s, b'E', &error_body("26000", "missing in tx"));
+                            ready(&mut s, b'E');
+                        }
+                        // 3: after rollback, cache was evicted so client re-Parses
+                        3 => {
+                            send(&mut s, b'1', &[]);
+                            send(&mut s, b'2', &[]);
+                            send_one_row(&mut s, "cached-0A000");
+                            ready(&mut s, b'T');
+                        }
+                        // 4: 0A000 inside tx -> ReadyForQuery 'E' (must NOT retry!)
+                        4 => {
+                            send(&mut s, b'E', &error_body("0A000", "plan changed in tx"));
+                            ready(&mut s, b'E');
+                        }
+                        // 5: after rollback, Close queued and client re-Parses
+                        5 => {
+                            send(&mut s, b'1', &[]);
+                            send(&mut s, b'2', &[]);
+                            send_one_row(&mut s, "ok-after-rollback");
+                            ready(&mut s, b'I');
+                        }
+                        _ => unreachable!("unexpected call {call}"),
+                    }
+                    batches.push((has_parse, std::mem::take(&mut closes)));
+                    has_parse = false;
+                }
+                b'X' => break,
+                _ => {}
+            }
+        }
+        batches
+    });
+    let mut conn = PgConn::connect(&config(port)).unwrap();
+    conn.query_prepared("SELECT 1", &[]).unwrap();
+    let e2 = conn.query_prepared("SELECT 1", &[]).unwrap_err();
+    assert_eq!(e2.sqlstate.as_deref(), Some("26000"));
+    assert_eq!(conn.transaction_status(), b'E');
+    conn.rollback().unwrap();
+    conn.query_prepared("SELECT 1", &[]).unwrap();
+    let e4 = conn.query_prepared("SELECT 1", &[]).unwrap_err();
+    assert_eq!(e4.sqlstate.as_deref(), Some("0A000"));
+    assert_eq!(conn.transaction_status(), b'E');
+    conn.rollback().unwrap();
+    assert_eq!(
+        conn.query_prepared("SELECT 1", &[]).unwrap().rows[0].get(0),
+        Some("ok-after-rollback")
+    );
+    drop(conn);
+    let batches = server.join().unwrap();
+    assert_eq!(batches.len(), 5);
+    assert!(batches[0].0 && !batches[1].0);
+    assert!(batches[2].0 && !batches[3].0);
+    assert!(batches[4].0 && batches[4].1 == vec!["ont_s2".to_string()]);
+}

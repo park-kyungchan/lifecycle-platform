@@ -561,7 +561,7 @@ fn derived_check(
     let heads_partitioned = heads_rows.rows.first().and_then(|r| r.get(0)) == Some("p");
     let have_parts = names(
         conn,
-        "SELECT c.relname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relispartition",
+        "SELECT c.relname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relkind = 'r' AND c.relispartition",
     )?;
     let mut expected_parts = Vec::with_capacity(schema.object_types.len() + 1);
     expected_parts.push("heads_default".to_string());
@@ -1203,6 +1203,11 @@ fn eval_bench_gate(raw: &str, args: &GateArgs) -> Result<(Value, bool), String> 
             .get("reads")
             .and_then(Value::as_object)
             .ok_or("input JSON missing object field reads".to_string())?;
+        for required in ["head", "object_view_page"] {
+            if !reads.contains_key(required) {
+                return Err(format!("input JSON reads missing required key {required}"));
+            }
+        }
         let (rp, rf) = eval_gate_group(
             reads,
             "read",
@@ -1602,7 +1607,8 @@ mod tests {
                 "slow_fn": {"calls": 1, "equal": true, "sqlite_median_ms": 40.0, "pg_median_ms": 60.0}
             },
             "reads": {
-                "head": {"equal": false, "sqlite_median_ms": 1.0, "pg_median_ms": 99.0}
+                "head": {"equal": false, "sqlite_median_ms": 1.0, "pg_median_ms": 99.0},
+                "object_view_page": {"equal": true, "sqlite_median_ms": 2.0, "pg_median_ms": 3.0}
             }
         })
         .to_string();
@@ -1624,7 +1630,7 @@ mod tests {
         };
         let (out, ok) = eval_bench_gate(&passing, &with_reads).unwrap();
         assert!(!ok);
-        assert_eq!(out["checked"], 3);
+        assert_eq!(out["checked"], 4);
         assert_eq!(out["failed"], 1);
         assert_eq!(out["failures"][0]["name"], "head");
         assert_eq!(out["failures"][0]["kind"], "read");
@@ -1658,12 +1664,13 @@ mod tests {
         ] {
             assert!(eval_bench_gate(bad, &default).is_err(), "{bad}");
         }
-        assert!(
-            eval_bench_gate(
-                r#"{"functions":{"a":{"equal":true,"sqlite_median_ms":1.0,"pg_median_ms":1.0}}}"#,
-                &with_reads
-            )
-            .is_err()
-        );
+        for bad in [
+            r#"{"functions":{"a":{"equal":true,"sqlite_median_ms":1.0,"pg_median_ms":1.0}}}"#,
+            r#"{"functions":{"a":{"equal":true,"sqlite_median_ms":1.0,"pg_median_ms":1.0}},"reads":{}}"#,
+            r#"{"functions":{"a":{"equal":true,"sqlite_median_ms":1.0,"pg_median_ms":1.0}},"reads":{"head":{"equal":true,"sqlite_median_ms":1.0,"pg_median_ms":1.0}}}"#,
+            r#"{"functions":{"a":{"equal":true,"sqlite_median_ms":1.0,"pg_median_ms":1.0}},"reads":{"object_view_page":{"equal":true,"sqlite_median_ms":1.0,"pg_median_ms":1.0}}}"#,
+        ] {
+            assert!(eval_bench_gate(bad, &with_reads).is_err(), "{bad}");
+        }
     }
 }

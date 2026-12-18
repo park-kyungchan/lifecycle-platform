@@ -6,7 +6,7 @@
 use crate::scram::{ScramClient, base64_encode};
 use ont_core::schema::valid_name;
 use ont_sql::Refusal;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io::{BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -479,6 +479,7 @@ pub struct PgConn {
     parameters: Vec<(String, String)>,
     prepared: HashMap<StmtKey, PreparedStmt>,
     pending_close: Vec<String>,
+    in_flight_close: VecDeque<String>,
     pending_parse: Option<(StmtKey, String)>,
     next_stmt_id: u64,
     stmt_clock: u64,
@@ -520,6 +521,7 @@ impl PgConn {
             parameters: Vec::new(),
             prepared: HashMap::new(),
             pending_close: Vec::new(),
+            in_flight_close: VecDeque::new(),
             pending_parse: None,
             next_stmt_id: 0,
             stmt_clock: 0,
@@ -719,13 +721,16 @@ impl PgConn {
             let name = entry.name.clone();
             match self.send_prepared(&name, None, params, max_rows) {
                 Ok(ans) => return Ok(ans),
-                Err(e)
-                    if !self.broken && matches!(e.sqlstate.as_deref(), Some("26000" | "0A000")) =>
-                {
+                Err(e) if matches!(e.sqlstate.as_deref(), Some("26000" | "0A000")) => {
                     let is_plan_change = e.sqlstate.as_deref() == Some("0A000");
                     self.prepared.remove(&key);
                     if is_plan_change {
                         self.pending_close.push(name);
+                    }
+                    // Inside a failed transaction (status 'E'), retrying would
+                    // fail with 25P02 and mask the original error.
+                    if self.broken || self.status == b'E' {
+                        return Err(e);
                     }
                     // Retry once via the cache-miss path below.
                 }
@@ -756,7 +761,7 @@ impl PgConn {
     ) -> Result<(PgRows, bool), PgError> {
         let parse_sql = parse.as_ref().map(|(_, sql)| *sql);
         let out = build_extended(stmt_name, parse_sql, params, max_rows, &self.pending_close)?;
-        self.pending_close.clear();
+        self.in_flight_close.extend(self.pending_close.drain(..));
         self.send(&out)?;
         // PostgreSQL prepared statements survive ROLLBACK; track the pending
         // Parse so handle_message inserts it immediately upon ParseComplete.
@@ -809,6 +814,13 @@ impl PgConn {
                     return Err(short());
                 };
                 self.status = status;
+                // Re-queue any Close frames the server skipped (e.g. an error
+                // earlier in the pipeline made PG discard until Sync).
+                if !self.in_flight_close.is_empty() {
+                    let mut retry: Vec<String> = self.in_flight_close.drain(..).collect();
+                    retry.append(&mut self.pending_close);
+                    self.pending_close = retry;
+                }
                 return error.map_or(Ok(sets), Err);
             }
             if let Err(e) = self.handle_message(tag, &body, &mut sets, &mut current, &mut error) {
@@ -840,7 +852,10 @@ impl PgConn {
                     );
                 }
             }
-            b'2' | b'3' | b'n' | b't' | b'N' | b'A' | b'K' => {}
+            b'3' => {
+                self.in_flight_close.pop_front();
+            }
+            b'2' | b'n' | b't' | b'N' | b'A' | b'K' => {}
             b's' => {
                 self.suspended = true;
                 sets.push(std::mem::take(current));
@@ -921,6 +936,7 @@ impl PgConn {
         self.broken = true;
         self.prepared.clear();
         self.pending_close.clear();
+        self.in_flight_close.clear();
         self.pending_parse = None;
     }
 
