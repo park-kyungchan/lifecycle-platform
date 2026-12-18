@@ -110,3 +110,18 @@ Below all six thresholds, Stages 1 + 2 provide fast indexed reads, serialized co
 
 - **Positive:** Immediate O(log N) filtered reads on `object_<type>` views; zero `store_busy` under concurrent `ont serve` HTTP writers; bounded SQLite growth with verifiable cold archives; objective quantitative trigger for Stage 3 Cloud SQL migration.
 - **Trade-offs:** Slight increase in SQLite index space on `heads` (mitigated by per-type partial indexes `WHERE type='<type>' AND retracted=0`); HTTP write throughput in `ont serve` is serialized per server process (acceptable up to Stage 3 triggers and aligned with SQLite's single-writer model and Palantir's Object Data Funnel).
+
+## 8. Amendment (2026-12-18): Stage 3a Local `ap-pg`, `describe_bytes` Reclassification, and PG-Aware Consumers
+
+Basis: `designs/opus-pg-cutover-audit-20261218.md` (audit of `origin/main` `b9c3f704`) and owner decision `pgm-d-q2-list-partition-20261218` (`act-rq-33d17855119df4efc431c5fd9c8167aa`, allowing `LIST` partitioning of `heads` by `object_type`, superseding H4's "no partitions" rule for `heads` only).
+
+1. **`describe_bytes` is reclassified as a discovery-paging trigger, not a Cloud SQL trigger.**
+   - `describe_bytes` (255,049 bytes on 2026-12-18T03:20Z) measures schema/discovery payload size and does not change with the storage backend.
+   - `pgm-describe-bounded` already pages `describe` answers at 131,072 bytes (`engine/specs/ont/read-sql.md` R40–R41). `scripts/ap-storage-check` continues to report `describe_bytes` and `describe_answer_bytes` for discovery-paging visibility, but a met `describe_bytes` threshold must not be treated as a Cloud SQL migration trigger.
+2. **Stage 3 is split into Stage 3a (local `ap-pg`) and Stage 3b (managed Cloud SQL):**
+   - **Stage 3a (active target): local `ap-pg` (PostgreSQL 17 + `pgvector`)** on the VPS (`deploy/ap-pg.service`, 1.5 GiB RAM / 1 CPU, Unix-socket peer auth via `backend.json` marker `engine/crates/ont/src/backend.rs:23-37`), with `heads` `LIST`-partitioned by `object_type` per `pgm-d-q2-list-partition-20261218`.
+   - **Stage 3b (deferred): Google Cloud SQL for PostgreSQL + `pgvector`** (or AlloyDB if >10M vectors). Deferred until **either** active multi-host writers (`multi_host_active_write = true`, `>=2` hosts) **or** a measured `ap-pg` resource ceiling after cutover. Moving now would not fix `describe_bytes`, while `work.sqlite` is 418.7 MiB (< 500 MiB threshold), Cloud SQL Seoul (~USD 64/month at 1 vCPU / 3.75 GiB, or ~USD 33 shared-core without SLA) exceeds the ~USD 36–40/month credit budget (no card spend rule), and network round-trip latency would worsen per-call planning overhead.
+3. **PG-aware telemetry and retention consumers (`pgm-store-consumers-pg`):**
+   - `scripts/ap-storage-check` reads `<store_dir>/backend.json` and measures PG-backed domains over the marker's Unix socket (SQLite remains the default without a marker), and defaults vector telemetry to the served corpus release index (`<CORPUS_RELEASES>/current.json` -> `<release_id>/index.sqlite`) instead of the stale 2026-12-08 pre-context `corpus-vectors.sqlite` file.
+   - `scripts/ap-store-archive` checks `<store_parent>/backend.json` and fails closed (exit 2, `pg_backend_uses_pg_dump`) for any domain served by PostgreSQL so it never runs SQLite archive/prune/VACUUM against a frozen SQLite file.
+   - `deploy/ap-pg-dump.timer` runs on a 15-minute cadence (H12 e, `<=15 min` RPO after the 48-hour post-cutover window). Tiered dump retention in `scripts/ap-pg` follows PR #837.

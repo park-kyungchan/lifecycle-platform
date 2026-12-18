@@ -1,0 +1,446 @@
+#!/usr/bin/env python3
+"""Offline unit tests for PG-aware scripts/ap-storage-check and served corpus release vectors."""
+import json
+import os
+import socket
+import sqlite3
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+CHECK_BIN = REPO_ROOT / "scripts" / "ap-storage-check"
+DUMP_TIMER = REPO_ROOT / "deploy" / "ap-pg-dump.timer"
+ONT_SCHEMA_SQL = REPO_ROOT / "engine" / "crates" / "ont-sql" / "schema.sql"
+RELEASE_ID = "113a5a0fa12d5a4f"
+
+
+def make_fake_ont(path: Path, describe_bytes: int = 100) -> Path:
+    index = {
+        "status": "ok",
+        "schema": {"work": {"version": 1}},
+        "result": {
+            "form": "index",
+            "domains": [{"domain": "work", "whole_bytes": describe_bytes}],
+            "whole_bytes": describe_bytes,
+            "continuation": None,
+            "object_types": [],
+        },
+    }
+    line = json.dumps(index) + "\n"
+    path.write_text(
+        f"#!/usr/bin/env python3\nimport sys\nsys.stdin.read()\nsys.stdout.write({line!r})\n",
+        encoding="utf-8",
+    )
+    path.chmod(0o755)
+    return path
+
+
+def create_sqlite_domain(db_path: Path, heads_count: int = 1) -> None:
+    con = sqlite3.connect(str(db_path))
+    try:
+        con.executescript(ONT_SCHEMA_SQL.read_text(encoding="utf-8"))
+        con.execute("PRAGMA foreign_keys = ON")
+        con.execute(
+            "INSERT INTO schema_installs(version, sha256, bytes, installed_at) VALUES (1, ?, ?, 1760000000)",
+            ("0" * 64, b"{}"),
+        )
+        for i in range(1, heads_count + 1):
+            con.execute(
+                """
+                INSERT INTO history(
+                    sequence, type, key, revision, source_revision, observed_at, fresh_until,
+                    change, supersedes, coverage, fields, lineage, ingested_at, schema_version
+                ) VALUES (?, 'item', ?, 'r1', 's1', 1760000000, 1760086400, 'initial', NULL, 'complete',
+                          '{"status":{"value":"open"}}', '{}', 1760000000, 1)
+                """,
+                (i, f"k-{i}"),
+            )
+            con.execute(
+                "INSERT INTO heads(type, key, fields, revision, sequence, scope, retracted) "
+                "VALUES ('item', ?, '{\"status\":{\"value\":\"open\"}}', 'r1', ?, '{}', 0)",
+                (f"k-{i}", i),
+            )
+        con.commit()
+    finally:
+        con.close()
+
+
+def create_vectors_index(db_path: Path, chunks: int = 3) -> None:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(str(db_path))
+    try:
+        con.execute("CREATE TABLE chunks(id INTEGER PRIMARY KEY, text TEXT)")
+        con.executemany("INSERT INTO chunks(text) VALUES (?)", [(f"c{i}",) for i in range(chunks)])
+        con.commit()
+    finally:
+        con.close()
+
+
+def _pg_msg(tag: bytes, body: bytes) -> bytes:
+    return tag + struct.pack("!i", len(body) + 4) + body
+
+
+def _recv_exact(conn: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = conn.recv(n - len(buf))
+        if not chunk:
+            raise EOFError("closed")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+class FakePgUnixServer:
+    """Minimal PostgreSQL v3 Unix-socket server for peer-auth unit tests."""
+
+    def __init__(self, sock_dir: Path, port: int, *, auth_method: int = 0, rows=None, error_code: str | None = None):
+        self.sock_dir = sock_dir
+        self.port = port
+        self.sock_path = sock_dir / f".s.PGSQL.{port}"
+        self.auth_method = auth_method
+        self.rows = rows
+        self.error_code = error_code
+        self.queries: list[str] = []
+        self._stop = threading.Event()
+        self._srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self._srv.bind(str(self.sock_path))
+        self._srv.listen(4)
+        self._srv.settimeout(0.1)
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+
+    def __enter__(self):
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_):
+        self._stop.set()
+        self._thread.join(timeout=2.0)
+        self._srv.close()
+        self.sock_path.unlink(missing_ok=True)
+
+    def _serve(self):
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            with conn:
+                conn.settimeout(2.0)
+                try:
+                    self._handle(conn)
+                except (OSError, EOFError, struct.error):
+                    pass
+
+    def _handle(self, conn: socket.socket):
+        # StartupMessage: length(4) + protocol(4) + params
+        (length,) = struct.unpack("!i", _recv_exact(conn, 4))
+        _recv_exact(conn, length - 4)
+        conn.sendall(_pg_msg(b"R", struct.pack("!i", self.auth_method)))
+        if self.auth_method != 0:
+            return
+        conn.sendall(_pg_msg(b"Z", b"I"))
+        while True:
+            tag = _recv_exact(conn, 1)
+            (qlen,) = struct.unpack("!i", _recv_exact(conn, 4))
+            body = _recv_exact(conn, qlen - 4)
+            if tag == b"X":
+                return
+            if tag == b"Q":
+                sql = body.rstrip(b"\0").decode("utf-8", "replace")
+                self.queries.append(sql)
+                if self.error_code is not None:
+                    err = b"SERROR\0C" + self.error_code.encode("ascii") + b"\0Msecret-must-not-leak\0\0"
+                    conn.sendall(_pg_msg(b"E", err))
+                    conn.sendall(_pg_msg(b"Z", b"I"))
+                    continue
+                for row in (self.rows or []):
+                    payload = bytearray(struct.pack("!h", len(row)))
+                    for val in row:
+                        enc = str(val).encode("utf-8")
+                        payload.extend(struct.pack("!i", len(enc)))
+                        payload.extend(enc)
+                    conn.sendall(_pg_msg(b"D", bytes(payload)))
+                conn.sendall(_pg_msg(b"C", b"SELECT 1\0"))
+                conn.sendall(_pg_msg(b"Z", b"I"))
+
+
+def run_check(extra_args: list[str], env: dict[str, str]) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [sys.executable, "-I", "-B", str(CHECK_BIN), *extra_args],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+
+
+class StorageCheckPgAndVectorsTest(unittest.TestCase):
+    def setUp(self):
+        self.base_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": "/nonexistent"}
+
+    def test_pg_marker_measures_pg_skips_frozen_sqlite_and_keeps_mixed_domains(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store_dir = root / "ont"
+            store_dir.mkdir()
+            sock_dir = root / "pgsock"
+            sock_dir.mkdir()
+            releases_dir = root / "releases"
+            releases_dir.mkdir()
+            fake_ont = make_fake_ont(root / "ont-bin")
+
+            # Frozen work.sqlite exists on disk, but backend.json moves work to PG; academy_read stays SQLite.
+            create_sqlite_domain(store_dir / "work.sqlite", heads_count=99)
+            create_sqlite_domain(store_dir / "academy_read.sqlite", heads_count=2)
+
+            marker = {
+                "backend": "postgresql",
+                "socket_dir": str(sock_dir),
+                "port": 5432,
+                "database": "work",
+                "user": "ont_engine",
+                "domains": [{"name": "work", "pg_schema": "work"}],
+            }
+            (store_dir / "backend.json").write_text(json.dumps(marker), encoding="utf-8")
+
+            # Served release index has 42 chunks.
+            create_vectors_index(releases_dir / RELEASE_ID / "index.sqlite", chunks=42)
+            (releases_dir / "current.json").write_text(
+                json.dumps({"release_id": RELEASE_ID, "previous": None, "switched_at": "2026-12-16T00:00:00Z"}),
+                encoding="utf-8",
+            )
+
+            # Fake PG returns: db_bytes, schema_bytes, heads, active_heads, history, action_log, idx_ont
+            pg_row = [12_000_000, 10_485_760, 15, 12, 30, 8, 7]
+            with FakePgUnixServer(sock_dir, 5432, rows=[pg_row]) as srv:
+                proc = run_check(
+                    [
+                        "--store-dir", str(store_dir),
+                        "--corpus-releases-dir", str(releases_dir),
+                        "--ont", str(fake_ont),
+                        "--max-heads", "100",
+                    ],
+                    self.base_env,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertEqual(len(srv.queries), 1)
+                self.assertIn("relkind IN ('r', 'm')", srv.queries[0])
+                self.assertIn('"work"."heads"', srv.queries[0])
+
+            data = json.loads(proc.stdout)
+            self.assertEqual(data["status"], "ok")
+            self.assertEqual(data["backend"], "mixed")
+            self.assertEqual(data["measurement_failed"], [])
+            by_domain = {d["domain"]: d for d in data["domains"]}
+            self.assertEqual(set(by_domain), {"academy_read", "work"})
+            self.assertEqual(by_domain["work"]["backend"], "pg")
+            self.assertEqual(by_domain["work"]["heads_count"], 15)
+            self.assertEqual(by_domain["work"]["active_heads_count"], 12)
+            self.assertEqual(by_domain["work"]["size_bytes"], 10_485_760)
+            self.assertEqual(by_domain["work"]["pg_database_bytes"], 12_000_000)
+            self.assertEqual(by_domain["academy_read"]["backend"], "sqlite")
+            self.assertEqual(by_domain["academy_read"]["heads_count"], 2)
+            # Total heads = 15 (PG) + 2 (SQLite), NOT 99 from frozen work.sqlite!
+            self.assertEqual(data["totals"]["heads"], 17)
+            self.assertEqual(data["vectors"]["source"], "corpus_release")
+            self.assertEqual(data["vectors"]["release_id"], RELEASE_ID)
+            self.assertTrue(data["vectors"]["present"])
+            self.assertIsNone(data["vectors"]["reason"])
+            self.assertEqual(data["vectors"]["vector_chunks"], 42)
+            self.assertEqual(data["totals"]["vector_chunks"], 42)
+
+    def test_pg_only_missing_sqlite_file_does_not_crash_and_fires_triggers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store_dir = root / "ont"
+            store_dir.mkdir()
+            sock_dir = root / "pgsock"
+            sock_dir.mkdir()
+            releases_dir = root / "releases"
+            releases_dir.mkdir()
+            fake_ont = make_fake_ont(root / "ont-bin")
+            (store_dir / "backend.json").write_text(
+                json.dumps(
+                    {
+                        "backend": "postgresql",
+                        "socket_dir": str(sock_dir),
+                        "port": 5432,
+                        "database": "work",
+                        "user": "ont_engine",
+                        "domains": [{"name": "work", "pg_schema": "work"}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            pg_row = [600 * 1024 * 1024, 520 * 1024 * 1024, 55_000, 50_000, 100_000, 20_000, 180]
+            with FakePgUnixServer(sock_dir, 5432, rows=[pg_row]):
+                proc = run_check(
+                    [
+                        "--store-dir", str(store_dir),
+                        "--corpus-releases-dir", str(releases_dir),
+                        "--ont", str(fake_ont),
+                        "--fail-on-measurement-failure",
+                    ],
+                    self.base_env,
+                )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            data = json.loads(proc.stdout)
+            self.assertEqual(data["backend"], "pg")
+            self.assertEqual(data["status"], "warn")
+            self.assertEqual(data["measurement_failed"], [])
+            self.assertEqual({t["metric"] for t in data["stage3_triggers"]}, {"heads", "db_mib"})
+            self.assertFalse(data["vectors"]["present"])
+            self.assertEqual(data["vectors"]["reason"], "current_json_missing")
+            self.assertIsNone(data["vectors"]["path"])
+
+    def test_pg_errors_and_invalid_markers_report_measurement_failed_without_secrets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store_dir = root / "ont"
+            store_dir.mkdir()
+            sock_dir = root / "pgsock"
+            sock_dir.mkdir()
+            releases_dir = root / "releases"
+            releases_dir.mkdir()
+            fake_ont = make_fake_ont(root / "ont-bin")
+            marker_path = store_dir / "backend.json"
+            marker = {
+                "backend": "postgresql",
+                "socket_dir": str(sock_dir),
+                "port": 5432,
+                "database": "work",
+                "user": "ont_engine",
+                "domains": [{"name": "work", "pg_schema": "work"}],
+            }
+            marker_path.write_text(json.dumps(marker), encoding="utf-8")
+
+            # 1. PG query error leaks only SQLSTATE, never error message text.
+            with FakePgUnixServer(sock_dir, 5432, error_code="42P01"):
+                proc = run_check(
+                    [
+                        "--store-dir", str(store_dir),
+                        "--corpus-releases-dir", str(releases_dir),
+                        "--ont", str(fake_ont),
+                        "--fail-on-measurement-failure",
+                    ],
+                    self.base_env,
+                )
+            self.assertEqual(proc.returncode, 1)
+            self.assertNotIn("secret-must-not-leak", proc.stdout)
+            data = json.loads(proc.stdout)
+            self.assertEqual(data["measurement_failed"], [{"metric": "pg_domain", "target": "work", "cause": "sqlstate_42P01"}])
+
+            # 2. Non-peer auth refused cleanly.
+            with FakePgUnixServer(sock_dir, 5432, auth_method=10):
+                proc = run_check(
+                    [
+                        "--store-dir", str(store_dir),
+                        "--corpus-releases-dir", str(releases_dir),
+                        "--ont", str(fake_ont),
+                        "--fail-on-measurement-failure",
+                    ],
+                    self.base_env,
+                )
+            self.assertEqual(proc.returncode, 1)
+            data = json.loads(proc.stdout)
+            self.assertEqual(data["measurement_failed"][0]["cause"], "auth_not_peer")
+
+            # 3. Invalid marker (duplicate key / extra key / symlink).
+            for label, bad_text in [
+                ("dup", '{"backend":"sqlite","backend":"sqlite"}'),
+                ("extra", '{"backend":"sqlite","extra":"secret-val"}'),
+            ]:
+                marker_path.write_text(bad_text, encoding="utf-8")
+                proc = run_check(
+                    [
+                        "--store-dir", str(store_dir),
+                        "--corpus-releases-dir", str(releases_dir),
+                        "--ont", str(fake_ont),
+                        "--fail-on-measurement-failure",
+                    ],
+                    self.base_env,
+                )
+                self.assertEqual(proc.returncode, 1, label)
+                self.assertNotIn("secret-val", proc.stdout)
+                data = json.loads(proc.stdout)
+                self.assertEqual(data["backend"], "invalid")
+                self.assertEqual(data["measurement_failed"][0]["metric"], "backend_marker")
+                self.assertEqual(data["measurement_failed"][0]["cause"], "backend_marker_invalid")
+
+            target = root / "real.json"
+            target.write_text('{"backend":"sqlite"}', encoding="utf-8")
+            marker_path.unlink()
+            marker_path.symlink_to(target)
+            proc = run_check(
+                [
+                    "--store-dir", str(store_dir),
+                    "--corpus-releases-dir", str(releases_dir),
+                    "--ont", str(fake_ont),
+                    "--fail-on-measurement-failure",
+                ],
+                self.base_env,
+            )
+            self.assertEqual(proc.returncode, 1)
+            self.assertEqual(json.loads(proc.stdout)["measurement_failed"][0]["cause"], "store_path_is_symlink")
+
+    def test_corpus_release_vector_fallbacks_never_read_stale_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store_dir = root / "ont"
+            store_dir.mkdir()
+            releases_dir = root / "releases"
+            releases_dir.mkdir()
+            fake_ont = make_fake_ont(root / "ont-bin")
+
+            # Invalid release_id -> present False, explicit reason.
+            (releases_dir / "current.json").write_text('{"release_id":"../escape"}', encoding="utf-8")
+            proc = run_check(
+                ["--store-dir", str(store_dir), "--corpus-releases-dir", str(releases_dir), "--ont", str(fake_ont)],
+                self.base_env,
+            )
+            data = json.loads(proc.stdout)
+            self.assertFalse(data["vectors"]["present"])
+            self.assertEqual(data["vectors"]["source"], "corpus_release")
+            self.assertEqual(data["vectors"]["reason"], "current_json_invalid")
+            self.assertIsNone(data["vectors"]["release_id"])
+
+            # Valid release_id but missing index.sqlite -> explicit reason and release_id kept.
+            (releases_dir / "current.json").write_text(json.dumps({"release_id": RELEASE_ID}), encoding="utf-8")
+            proc = run_check(
+                ["--store-dir", str(store_dir), "--corpus-releases-dir", str(releases_dir), "--ont", str(fake_ont)],
+                self.base_env,
+            )
+            data = json.loads(proc.stdout)
+            self.assertFalse(data["vectors"]["present"])
+            self.assertEqual(data["vectors"]["release_id"], RELEASE_ID)
+            self.assertEqual(data["vectors"]["reason"], "release_index_missing")
+
+            # Symlinked index.sqlite -> rejected cleanly.
+            real_idx = root / "real.sqlite"
+            create_vectors_index(real_idx, chunks=5)
+            rel_dir = releases_dir / RELEASE_ID
+            rel_dir.mkdir()
+            (rel_dir / "index.sqlite").symlink_to(real_idx)
+            proc = run_check(
+                ["--store-dir", str(store_dir), "--corpus-releases-dir", str(releases_dir), "--ont", str(fake_ont)],
+                self.base_env,
+            )
+            data = json.loads(proc.stdout)
+            self.assertFalse(data["vectors"]["present"])
+            self.assertEqual(data["vectors"]["reason"], "release_index_invalid")
+
+    def test_pg_dump_timer_has_15_minute_cadence(self):
+        lines = DUMP_TIMER.read_text(encoding="utf-8").splitlines()
+        self.assertIn("OnCalendar=*-*-* *:00,15,30,45:00 UTC", lines)
+        self.assertIn("Persistent=true", lines)
+
+
+if __name__ == "__main__":
+    unittest.main()

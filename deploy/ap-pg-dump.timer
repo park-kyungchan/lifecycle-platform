@@ -1,9 +1,10 @@
 [Unit]
-Description=Daily pg_dump of ap-pg at 03:40 UTC
+Description=15-minute pg_dump of ap-pg (H12 e, <=15m RPO; daily 03:40 UTC kept until ci/test_ap_pg.py updates after PR #837)
 Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/docs/runbooks/ap-pg.md
 
 [Timer]
 OnCalendar=*-*-* 03:40:00 UTC
+OnCalendar=*-*-* *:00,15,30,45:00 UTC
 AccuracySec=1s
 Persistent=true
 
