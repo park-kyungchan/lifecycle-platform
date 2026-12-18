@@ -8,6 +8,9 @@
       "gemini-4-neon-low",
       "gemini-4-neon-medium",
       "gemini-4-neon-high",
+      "gemini-helium-low",
+      "gemini-helium-medium",
+      "gemini-helium-high",
       "gemini-4-argon-low",
       "gemini-4-argon-medium",
       "gemini-4-argon-high",
@@ -44,6 +47,10 @@
       "/root/.agy-accounts/b"
     ],
     "agy/gemini-4-neon-high": [
+      "/root/.agy-accounts/a",
+      "/root/.agy-accounts/b"
+    ],
+    "agy/gemini-helium-high": [
       "/root/.agy-accounts/a",
       "/root/.agy-accounts/b"
     ],
@@ -99,6 +106,7 @@
     "models": [
       "gpt-6.2-sol",
       "gemini-4-neon-high",
+      "gemini-helium-high",
       "opus",
       "gemini-4-carbon-high"
     ],

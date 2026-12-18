@@ -709,7 +709,7 @@ pub(crate) fn config(policy: &Value) -> Result<Option<QuotaRouting>, Failure> {
 }
 
 fn family_tier(model: &str) -> Option<&'static str> {
-    if model == "opus" || model == "gpt-6.2-sol" || model.starts_with("gemini-4-neon-") {
+    if model == "opus" || model == "gpt-6.2-sol" || model.starts_with("gemini-4-neon-") || model.starts_with("gemini-helium-") {
         Some("large")
     } else if model == "sonnet"
         || model == "gpt-6.1-terra"
