@@ -10947,26 +10947,28 @@ fn r17_rerun_that_passes_goes_on_and_opens_the_flaky_finding() {
     assert!(prompt.ends_with(&tail), "{prompt}");
 }
 
+// spec: specs/ap/unit-run.md#R66
 // spec: specs/ap/unit-run.md#R56
 #[test]
-fn r17_second_flake_of_the_same_tests_stops_the_unit() {
+fn r17_second_flake_of_the_same_tests_goes_on() {
+    // The key is held already: the unit goes on as after a new key, to its verifier round.
     let mut f = F::failing(FLAKY_FIRST, &PASSED);
     f.refuse = Some(("open_finding", "revision_conflict"));
-    f.steps(&["implement"]);
-    let a = f.stopped("check_failed");
-    let d = detail(&a);
-    let key = format!(
-        "flaky-check-{}-{KEY}",
-        hex12(&format!("invented/widgets\n{FLAKY_LINES}"))
-    );
-    assert_eq!(
-        d,
-        json!({"head": f.unit()["head"], "local": true, "exit": 1, "output": FLAKY_FIRST,
-            "scope": "flaky", "key": key})
-    );
-    assert_eq!(f.launches, 1, "no verifier");
+    f.steps(&["implement", "accept"]);
+    let (a, status) = f.ok();
+    assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
     assert_eq!(f.split_dirs, [f.wt_text(), f.wt_text()], "no base check");
-    assert!(f.bodies("start_unit_review").is_empty());
+    let actions = f.actions();
+    let at = |name: &str| actions.iter().position(|a| a == name);
+    assert!(at("open_finding") < at("start_unit_review"), "{actions:?}");
+    assert_eq!(f.bodies("start_unit_review").len(), 1);
+    // No other finding action is applied.
+    assert!(
+        !actions
+            .iter()
+            .any(|a| a.ends_with("_finding") && a != "open_finding"),
+        "{actions:?}"
+    );
 
     // Any other refusal of that apply ends the call as R22 says.
     let mut f = F::failing(FLAKY_FIRST, &PASSED);
@@ -10975,6 +10977,7 @@ fn r17_second_flake_of_the_same_tests_stops_the_unit() {
     let e = f.refusal();
     assert_eq!((e.code.as_str(), e.status), ("store_refused", 3), "{e:?}");
     assert_eq!(f.launches, 1);
+    assert!(f.bodies("start_unit_review").is_empty());
 }
 
 // spec: specs/ap/unit-run.md#R57

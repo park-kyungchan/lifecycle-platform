@@ -3850,8 +3850,8 @@ impl Run {
     /// The judgement of a failed local check by its failed tests (R56): a platform end stops with
     /// scope `platform`; a first output with no failed-test line or with a failed step that names
     /// no test stops with scope `diff` and nothing runs again; else each failed test runs again
-    /// alone on the head: all passing is a chance failure (the flaky finding, then on, or scope
-    /// `flaky` when the store holds its key already), and the tests that fail twice go to the base
+    /// alone on the head: all passing is a chance failure (the flaky finding, then on, also when the
+    /// store holds its key already, R66), and the tests that fail twice go to the base
     /// (R57). The whole check is never run again.
     fn judge(&mut self, s: &mut impl System, head: &str, first: CheckEnd) -> Step {
         let at = json!({"head": head, "local": true});
@@ -3905,11 +3905,9 @@ impl Run {
         if heads.is_empty() {
             let lines = failed_tests(&first.output);
             let (key, summary) = flaky_finding(&self.repo, &self.key, &lines);
-            if self.open_incident(s, &key, summary)? {
-                return self.clean_at(s, head);
-            }
-            let more = json!({"scope": "flaky", "key": key});
-            return stop("check_failed", first.detail(at, more));
+            // A key the store already holds is no stop (R66): the unit goes on as after a new key.
+            self.open_incident(s, &key, summary)?;
+            return self.clean_at(s, head);
         }
         self.base_check(s, head, &first, &heads, &twice)
     }
@@ -3990,7 +3988,7 @@ impl Run {
         )
     }
     /// `open_finding` of kind `incident`, detector `ap-unit`, severity `act`, the unit as subject
-    /// (R56, R57): true when it opened, false when the store already holds the key
+    /// (R56, R57, R66): true when it opened, false when the store already holds the key
     /// (`revision_conflict`); any other refusal or failure ends the call (R22).
     fn open_incident(&mut self, s: &mut impl System, key: &str, summary: String) -> Step<bool> {
         let action = actions::OpenFinding {
