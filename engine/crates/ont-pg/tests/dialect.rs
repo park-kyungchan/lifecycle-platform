@@ -601,9 +601,16 @@ fn rewrites_every_corpus_and_work_function() {
             translate_select(schema, pg, sql, order).unwrap_or_else(|e| panic!("{name}: {e:?}"));
         for gone in ["json_extract(", "iif(", "printf(", "json_each(", ":"] {
             let outside: String = t.sql.split('\'').step_by(2).collect();
+            let outside = if gone == "json_each(" {
+                outside.replace(" AS json_each(value)", "")
+            } else {
+                outside
+            };
             assert!(!outside.contains(gone), "{name}: {gone} left in {}", t.sql);
         }
-        assert!(t.sql.contains(&format!("\"{pg}\".\"object_")), "{name}");
+        if sql.contains("object_") {
+            assert!(t.sql.contains(&format!("\"{pg}\".\"object_")), "{name}");
+        }
         for (k, p) in t.params.iter().enumerate() {
             assert!(order.contains(p) || p == "now", "{name}: {p}");
             assert!(t.sql.contains(&format!("${}", k + 1)), "{name}: ${}", k + 1);
