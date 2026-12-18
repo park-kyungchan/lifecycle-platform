@@ -250,6 +250,52 @@ fn close_exact_calls_and_store() {
     }
 }
 #[test]
+fn close_forwards_unit_and_rejects_malformed_unit() {
+    let h = hash(VERDICT);
+    let unit = id("unit");
+    let a = apply(
+        "close_unit_review",
+        format!(
+            "rv-close-{}",
+            &hash(format!("review\n{h}").as_bytes())[..40]
+        ),
+        json!({"review":id("review"),"unit":unit,"verdict":"accept","report":REPORT,"report_sha256":h}),
+    );
+    let mut s = Script::new(vec![a]);
+    s.files.insert(REPORT.into(), VERDICT.to_vec());
+    assert_eq!(
+        execute(
+            &mut s,
+            "close",
+            &json!({"review":id("review"),"unit":unit,"report":REPORT})
+        )
+        .unwrap(),
+        (
+            json!({"status":"closed","verdict":"accept","report_sha256":h}),
+            0
+        )
+    );
+    s.finish();
+
+    for bad in [
+        json!("unit-1"),
+        json!({"namespace":"n","native_key":"u"}),
+        json!({"namespace":"n","native_key":"u","object_type":"review"}),
+    ] {
+        let mut s = Script::new(vec![]);
+        s.files.insert(REPORT.into(), VERDICT.to_vec());
+        let err = execute(
+            &mut s,
+            "close",
+            &json!({"review":id("review"),"unit":bad,"report":REPORT}),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "invalid_input");
+        assert_eq!(err.field, "unit");
+        s.finish();
+    }
+}
+#[test]
 fn abandoned_exact_calls_and_store() {
     let a = apply(
         "close_unit_review",
