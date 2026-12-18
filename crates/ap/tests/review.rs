@@ -2681,3 +2681,445 @@ fn r7_a_fourth_review_after_three_repairs_needs_the_users_word() {
     let mut s = Script::new(vec![search_reviews(three_repairs())]);
     refusal(&mut s, "start", &rn, "review_round_cap", "pull_request");
 }
+
+// ---- Dependabot admission (specs/ap/review.md R9) ----------------------------------------------
+
+/// The work root of one test: `<root>/work/example/prompt.md` holds the prompt of the request.
+struct Work {
+    root: PathBuf,
+}
+impl Work {
+    fn new(tag: &str) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let base = std::env::var_os("AP_S03_TEST_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let root = base.join(format!(
+            "review-dependabot-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("work/example")).unwrap();
+        std::fs::write(root.join("work/example/prompt.md"), "Review this head\n").unwrap();
+        Self { root }
+    }
+    fn task(&self) -> String {
+        self.root
+            .join("work/example")
+            .to_string_lossy()
+            .into_owned()
+    }
+    fn prompt(&self) -> String {
+        format!("{}/prompt.md", self.task())
+    }
+    fn changes(&self) -> String {
+        format!("{}/dependency-changes.md", self.task())
+    }
+}
+impl Drop for Work {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+/// `Hybrid` with a work root of its own and no policy file.
+struct DepSys {
+    inner: Hybrid,
+    root: PathBuf,
+}
+impl System for DepSys {
+    fn call(&mut self, program: &str, argv: &[String], body: &Value, ms: u64) -> Answer {
+        self.inner.call(program, argv, body, ms)
+    }
+    fn work_root(&self) -> PathBuf {
+        self.root.join("work")
+    }
+    fn policy_file(&self) -> Option<PathBuf> {
+        None
+    }
+}
+fn dep_commit(sha: &str) -> Value {
+    json!({
+        "sha": sha,
+        "author": {"login": "dependabot[bot]", "id": 49_699_333, "type": "Bot"},
+        "committer": {"login": "web-flow"},
+        "commit": {"verification": {"verified": true}},
+    })
+}
+fn dep_pr(head: &str, state: &str, cross: bool) -> Step {
+    step(
+        "gh",
+        "pr view 12 --repo owner/repo --json state,baseRefName,headRefOid,isCrossRepository",
+        Value::Null,
+        json!({"state": state, "baseRefName": "main", "headRefOid": head, "isCrossRepository": cross}),
+    )
+}
+fn dep_page(n: usize, commits: &[Value]) -> Step {
+    step(
+        "gh",
+        &format!("api repos/owner/repo/pulls/12/commits?per_page=100&page={n}"),
+        Value::Null,
+        json!(commits),
+    )
+}
+/// Pages of 100 commits of `commits`, the way `gh api` serves them.
+fn dep_pages(commits: &[Value]) -> Vec<Step> {
+    let mut pages: Vec<Step> = commits
+        .chunks(100)
+        .enumerate()
+        .map(|(i, c)| dep_page(i + 1, c))
+        .collect();
+    if commits.len().is_multiple_of(100) {
+        pages.push(dep_page(pages.len() + 1, &[]));
+    }
+    pages
+}
+const BASE_LOCK: &str = "version = 3\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.1\"\n\n[[package]]\nname = \"tokio\"\nversion = \"1.0.0\"\n";
+const HEAD_LOCK: &str = "version = 3\n\n[[package]]\nname = \"newcrate\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.2\"\n\n[[package]]\nname = \"tokio\"\nversion = \"1.0.0\"\n";
+/// A repository whose base holds a lock file, a manifest and a workflow, and whose pull request
+/// branch bumps `serde` and the checkout action and adds `newcrate` and the cache action.
+fn dependabot_repo(tag: &str) -> (TempRepo, String, String) {
+    let repo = TempRepo::new(tag);
+    repo.write("Cargo.lock", BASE_LOCK);
+    repo.write(
+        "Cargo.toml",
+        "[package]\nname = \"x\"\nversion = \"0.1.0\"\n\n[dependencies]\nserde = \"1.0.1\"\ntokio = { version = \"1.0.0\", features = [\"rt\"] }\n",
+    );
+    repo.write(
+        ".github/workflows/ci.yml",
+        "jobs:\n  a:\n    steps:\n      - uses: actions/checkout@1111 # v3\n",
+    );
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "--quiet", "-m", "dependencies"]);
+    let base = repo.rev("HEAD");
+    repo.set_origin("main", &base);
+    repo.git(&["checkout", "--quiet", "-b", "dependabot/cargo/serde"]);
+    repo.write("Cargo.lock", HEAD_LOCK);
+    repo.write(
+        "Cargo.toml",
+        "[package]\nname = \"x\"\nversion = \"0.1.0\"\n\n[dependencies]\nnewcrate = \"0.1.0\"\nserde = \"1.0.2\"\ntokio = { version = \"1.0.0\", features = [\"rt\"] }\n",
+    );
+    repo.write(
+        ".github/workflows/ci.yml",
+        "jobs:\n  a:\n    steps:\n      - uses: actions/checkout@2222 # v4\n      - uses: actions/cache@3333 # v4\n",
+    );
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "--quiet", "-m", "Bump serde"]);
+    let head = repo.rev("HEAD");
+    (repo, base, head)
+}
+fn dep_request(work: &Work, repo: &TempRepo, head: &str) -> Value {
+    json!({
+        "task_dir": work.task(),
+        "kind": "packet",
+        "head": head,
+        "repository": "owner/repo",
+        "pull_request": 12,
+        "model": "opus",
+        "effort": "high",
+        "prompt": work.prompt(),
+        "worktree": repo.path_str(),
+        "author_family": "dependabot",
+    })
+}
+fn dep_sys(work: &Work, steps: Vec<Step>) -> DepSys {
+    DepSys {
+        inner: Hybrid::new(steps),
+        root: work.root.clone(),
+    }
+}
+/// The expected `dependency-changes.md` of `dependabot_repo`.
+fn dep_expected(base: &str, head: &str) -> String {
+    format!(
+        "# Dependency changes\n\nbase: {base}\nhead: {head}\n\n## .github/workflows/ci.yml\n\n- actions/cache: (none) -> 3333 # v4 NEW\n- actions/checkout: 1111 # v3 -> 2222 # v4\n\n## Cargo.lock\n\n- newcrate: (none) -> 0.1.0 NEW\n- serde: 1.0.1 -> 1.0.2\n\n## Cargo.toml\n\n- newcrate: (none) -> 0.1.0 NEW\n- serde: 1.0.1 -> 1.0.2\n"
+    )
+}
+fn dep_apply(work: &Work, head: &str, prompt: &str) -> Step {
+    let sha = hash(prompt.as_bytes());
+    apply(
+        "start_unit_review",
+        format!(
+            "rv-start-{}",
+            &hash(format!("example\npacket\n{head}\n{sha}").as_bytes())[..40]
+        ),
+        json!({"kind":"packet","head":head,"model":"opus","family":"anthropic","effort":"high","prompt":work.prompt(),"prompt_sha256":sha,"author_family":"dependabot","repository":"owner/repo","pull_request":12}),
+    )
+}
+
+// spec: specs/ap/review.md#R9
+#[test]
+fn r9_a_dependabot_head_starts_with_dependency_changes_in_its_packet() {
+    let (repo, base, head) = dependabot_repo("ok");
+    let work = Work::new("ok");
+    let expected = dep_expected(&base, &head);
+    let packet = format!(
+        "Review this head\n\n## Dependency changes\n\nPath: {}\nSHA-256: {}\n",
+        work.changes(),
+        hash(expected.as_bytes())
+    );
+    let mut steps = vec![dep_pr(&head, "OPEN", false)];
+    steps.extend(dep_pages(&[dep_commit(&"1".repeat(40)), dep_commit(&head)]));
+    steps.extend([
+        search_reviews(vec![]),
+        pr(&head, "OPEN", "main"),
+        dep_apply(&work, &head, &packet),
+    ]);
+    let mut s = dep_sys(&work, steps);
+    let (v, code) = execute(&mut s, "start", &dep_request(&work, &repo, &head)).unwrap();
+    assert_eq!(code, 0, "{v}");
+    s.inner.finish();
+    assert_eq!(std::fs::read_to_string(work.changes()).unwrap(), expected);
+    assert_eq!(std::fs::read_to_string(work.prompt()).unwrap(), packet);
+    assert_eq!(v["prompt_sha256"], hash(packet.as_bytes()));
+    assert_eq!(
+        v["dependency_changes"],
+        json!({"path": work.changes(), "sha256": hash(expected.as_bytes())})
+    );
+
+    // A second start of the same head and prompt writes the same bytes and the same request.
+    let mut steps = vec![dep_pr(&head, "OPEN", false)];
+    steps.extend(dep_pages(&[dep_commit(&head)]));
+    steps.extend([
+        search_reviews(vec![]),
+        pr(&head, "OPEN", "main"),
+        dep_apply(&work, &head, &packet),
+    ]);
+    let mut s = dep_sys(&work, steps);
+    execute(&mut s, "start", &dep_request(&work, &repo, &head)).unwrap();
+    s.inner.finish();
+    assert_eq!(std::fs::read_to_string(work.changes()).unwrap(), expected);
+    assert_eq!(std::fs::read_to_string(work.prompt()).unwrap(), packet);
+}
+
+// spec: specs/ap/review.md#R9
+#[test]
+fn r9_two_hundred_fifty_commits_are_read_and_a_head_without_changes_says_so() {
+    let (repo, base, head) = dependabot_repo("many");
+    let work = Work::new("many");
+    let mut commits: Vec<Value> = (0..249).map(|i| dep_commit(&format!("{i:040}"))).collect();
+    commits.push(dep_commit(&head));
+    let expected = dep_expected(&base, &head);
+    let packet = format!(
+        "Review this head\n\n## Dependency changes\n\nPath: {}\nSHA-256: {}\n",
+        work.changes(),
+        hash(expected.as_bytes())
+    );
+    let mut steps = vec![dep_pr(&head, "OPEN", false)];
+    steps.extend(dep_pages(&commits));
+    assert_eq!(steps.len(), 1 + 3);
+    steps.extend([
+        search_reviews(vec![]),
+        pr(&head, "OPEN", "main"),
+        dep_apply(&work, &head, &packet),
+    ]);
+    let mut s = dep_sys(&work, steps);
+    execute(&mut s, "start", &dep_request(&work, &repo, &head)).unwrap();
+    s.inner.finish();
+
+    // A head that changes no lock file, manifest or workflow: the file says no package changed.
+    repo.write("note.txt", "x\n");
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "--quiet", "-m", "note"]);
+    let tip = repo.rev("HEAD");
+    repo.git(&["checkout", "--quiet", "-b", "plain", &base]);
+    repo.write("note.txt", "x\n");
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "--quiet", "-m", "note"]);
+    let plain = repo.rev("HEAD");
+    assert_ne!(tip, plain);
+    let work = Work::new("none");
+    let mut steps = vec![dep_pr(&plain, "OPEN", false)];
+    steps.extend(dep_pages(&[dep_commit(&plain)]));
+    steps.extend([search_reviews(vec![]), pr(&plain, "OPEN", "main")]);
+    let expected = format!(
+        "# Dependency changes\n\nbase: {base}\nhead: {plain}\n\nNo package or action changed.\n"
+    );
+    let packet = format!(
+        "Review this head\n\n## Dependency changes\n\nPath: {}\nSHA-256: {}\n",
+        work.changes(),
+        hash(expected.as_bytes())
+    );
+    steps.push(dep_apply(&work, &plain, &packet));
+    let mut s = dep_sys(&work, steps);
+    execute(&mut s, "start", &dep_request(&work, &repo, &plain)).unwrap();
+    s.inner.finish();
+    assert_eq!(std::fs::read_to_string(work.changes()).unwrap(), expected);
+}
+
+// spec: specs/ap/review.md#R9
+#[test]
+fn r9_every_other_head_is_refused_author_not_dependabot_and_nothing_is_written() {
+    let (repo, _base, head) = dependabot_repo("refuse");
+    let other = "2".repeat(40);
+    let mutated = |edit: &dyn Fn(&mut Value)| {
+        let mut c = dep_commit(&head);
+        edit(&mut c);
+        c
+    };
+    let two = |c: Value| vec![dep_commit(&other), c];
+    let mut many: Vec<Value> = (0..250).map(|i| dep_commit(&format!("{i:040}"))).collect();
+    many.push(dep_commit(&head));
+    let failed = |n: usize| {
+        let mut p = dep_page(n, &[dep_commit(&head)]);
+        p.success = false;
+        p
+    };
+    let cases: Vec<(&str, Vec<Step>)> = vec![
+        ("fork", vec![dep_pr(&head, "OPEN", true)]),
+        ("closed", vec![dep_pr(&head, "CLOSED", false)]),
+        ("merged", vec![dep_pr(&head, "MERGED", false)]),
+        ("failed commit read", {
+            let mut v = vec![dep_pr(&head, "OPEN", false)];
+            v.push(failed(1));
+            v
+        }),
+        ("failed second page", {
+            let mut v = vec![dep_pr(&head, "OPEN", false)];
+            v.push(dep_page(1, &vec![dep_commit(&other); 100]));
+            v.push(failed(2));
+            v
+        }),
+        ("not a list", {
+            let mut v = vec![dep_pr(&head, "OPEN", false)];
+            v.push(step(
+                "gh",
+                "api repos/owner/repo/pulls/12/commits?per_page=100&page=1",
+                Value::Null,
+                json!({"message": "Not Found"}),
+            ));
+            v
+        }),
+        ("no commit", {
+            let mut v = vec![dep_pr(&head, "OPEN", false)];
+            v.extend(dep_pages(&[]));
+            v
+        }),
+        ("one commit by someone else", {
+            let mut v = vec![dep_pr(&head, "OPEN", false)];
+            v.extend(dep_pages(&two(mutated(&|c| {
+                c["author"] = json!({"login": "someone", "id": 1, "type": "User"});
+            }))));
+            v
+        }),
+        ("login is not the id", {
+            let mut v = vec![dep_pr(&head, "OPEN", false)];
+            v.extend(dep_pages(&[mutated(&|c| c["author"]["id"] = json!(1))]));
+            v
+        }),
+        ("id of a user", {
+            let mut v = vec![dep_pr(&head, "OPEN", false)];
+            v.extend(dep_pages(&[mutated(&|c| {
+                c["author"]["type"] = json!("User")
+            })]));
+            v
+        }),
+        ("committed by someone else", {
+            let mut v = vec![dep_pr(&head, "OPEN", false)];
+            v.extend(dep_pages(&[mutated(&|c| {
+                c["committer"]["login"] = json!("octocat")
+            })]));
+            v
+        }),
+        ("not verified", {
+            let mut v = vec![dep_pr(&head, "OPEN", false)];
+            v.extend(dep_pages(&[mutated(&|c| {
+                c["commit"]["verification"]["verified"] = json!(false);
+            })]));
+            v
+        }),
+        ("no account", {
+            let mut v = vec![dep_pr(&head, "OPEN", false)];
+            v.extend(dep_pages(&[mutated(&|c| c["author"] = Value::Null)]));
+            v
+        }),
+        ("head is not the last commit", {
+            let mut v = vec![dep_pr(&head, "OPEN", false)];
+            v.extend(dep_pages(&[dep_commit(&other)]));
+            v
+        }),
+        ("more than 250 commits", {
+            let mut v = vec![dep_pr(&head, "OPEN", false)];
+            v.extend(dep_pages(&many).into_iter().take(3));
+            v
+        }),
+    ];
+    for (label, steps) in cases {
+        let work = Work::new("refuse");
+        let mut s = dep_sys(&work, steps);
+        let e = execute(&mut s, "start", &dep_request(&work, &repo, &head)).unwrap_err();
+        assert_eq!(
+            (e.code, e.field.as_str()),
+            ("author_not_dependabot", "author_family"),
+            "{label}"
+        );
+        s.inner.finish();
+        assert!(
+            !s.inner
+                .calls
+                .iter()
+                .any(|(p, a, _)| p == "ont" || a.starts_with(&["api".into(), "--method".into()])),
+            "{label}"
+        );
+        assert!(!std::path::Path::new(&work.changes()).exists(), "{label}");
+        assert_eq!(
+            std::fs::read_to_string(work.prompt()).unwrap(),
+            "Review this head\n",
+            "{label}"
+        );
+    }
+
+    // A request that names a unit, or no pull request, is refused before any call.
+    let work = Work::new("unit");
+    for edit in [json!({"unit": id("unit")}), json!({"pull_request": null})] {
+        let mut r = dep_request(&work, &repo, &head);
+        if edit.get("pull_request").is_some() {
+            r.as_object_mut().unwrap().remove("pull_request");
+        } else {
+            r["unit"] = edit["unit"].clone();
+        }
+        let mut s = dep_sys(&work, vec![]);
+        let e = execute(&mut s, "start", &r).unwrap_err();
+        assert_eq!(
+            (e.code, e.field.as_str()),
+            ("author_not_dependabot", "author_family")
+        );
+        s.inner.finish();
+        assert!(s.inner.calls.is_empty());
+    }
+
+    // The words of a request are read as before: the other families are unchanged.
+    let mut s = Script::new(vec![]);
+    let mut r = start_request();
+    r["author_family"] = json!("dependabots");
+    refusal(&mut s, "start", &r, "invalid_input", "author_family");
+}
+
+// spec: specs/ap/review.md#R9
+#[test]
+fn r9_the_refusal_exits_10_and_prints_its_error_on_standard_error() {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ap"))
+        .args(["review", "start"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let request = json!({"task_dir": "/root/workspace/work/example", "kind": "packet", "head": HEAD, "model": "opus", "effort": "high", "prompt": PROMPT, "author_family": "dependabot"});
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(request.to_string().as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(10));
+    assert!(out.stdout.is_empty());
+    let said: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(said["error"]["code"], "author_not_dependabot");
+    assert_eq!(said["error"]["field"], "author_family");
+}
