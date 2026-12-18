@@ -1105,7 +1105,7 @@ fn door_refuses_a_whole_suite_of_every_stage_role() {
     if on_pc() {
         return;
     }
-    let whole: [&[&str]; 24] = [
+    let whole: [&[&str]; 33] = [
         &["./check"],
         &["./check", "all"],
         &["./check", "all", "more"],
@@ -1130,6 +1130,15 @@ fn door_refuses_a_whole_suite_of_every_stage_role() {
         &["bash", "-c", "sh -c 'cargo test'"],
         &["ap", "check", "/x"],
         &["cargo", "test", "-p", "ap", "--", "--nocapture"],
+        &["bash", "-c", "./check 2>&1 | tail -50"],
+        &["bash", "-c", "./check > /tmp/log"],
+        &["bash", "-c", "./check >>/tmp/log 2>&1"],
+        &["bash", "-c", "./check &>/tmp/log"],
+        &["bash", "-c", "./check </dev/null"],
+        &["bash", "-c", "cargo test -p ap 2>&1 | tail"],
+        &["bash", "-c", "cargo test --locked -p ap >out.txt"],
+        &["bash", "-c", "./check # all"],
+        &["sh", "-c", "true\n# note\n./check test 2>/dev/null"],
     ];
     for role in ["verifier", "implementer", "fixer", "reviewer"] {
         let f = Fake::new().with_policy();
@@ -1196,7 +1205,7 @@ fn door_admits_a_scoped_command_and_the_partial_modes() {
     if on_pc() {
         return;
     }
-    let partial: [&[&str]; 21] = [
+    let partial: [&[&str]; 24] = [
         &["python3", "-I", "-B", "crates/ap/src/check/scoped.py"],
         &["./check", "content"],
         &["./check", "python"],
@@ -1217,6 +1226,9 @@ fn door_admits_a_scoped_command_and_the_partial_modes() {
         &["bash", "-c", "./check content"],
         &["sh", "-c", "cargo test -p ap --test door && ./check lint"],
         &["sh", "-c", "true"],
+        &["bash", "-c", "./check lint 2>&1 | tail -50"],
+        &["bash", "-c", "./check test --shard one >/tmp/log 2>&1"],
+        &["bash", "-c", "cargo test -p ap --test door 2>&1 # whole"],
         &[
             "cargo",
             "test",

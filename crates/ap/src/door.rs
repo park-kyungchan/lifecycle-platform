@@ -692,17 +692,27 @@ fn head_of(o: &serde_json::Map<String, Value>) -> Result<Option<String>, Refusal
     }
 }
 /// The words of a shell script, split at blanks outside quotes, with `&&`, `||`, `;`, `|`, `&` and
-/// line feeds as the ends of a command: one list of words per simple command (R15).
+/// line feeds as the ends of a command: one list of words per simple command (R15). A redirection
+/// (`>f`, `>>f`, `<f`, `2>f`, `2>&1`, `>&2`, `&>f`) is no word of the command: its operator, its
+/// fd number and its target are dropped, and the `&` of it ends nothing. An unquoted `#` that
+/// starts a word is a comment to the end of the line.
 fn script_commands(script: &str) -> Vec<Vec<String>> {
     let (mut all, mut words, mut word) = (Vec::new(), Vec::<String>::new(), String::new());
     let (mut quote, mut open) = (None::<char>, false);
+    // The next word is the target of a redirection: it is dropped.
+    let mut target = false;
     let mut chars = script.chars().peekable();
-    let end_word = |words: &mut Vec<String>, word: &mut String, open: &mut bool| {
+    fn end_word(words: &mut Vec<String>, word: &mut String, open: &mut bool, target: &mut bool) {
         if *open || !word.is_empty() {
-            words.push(std::mem::take(word));
+            let w = std::mem::take(word);
+            if *target {
+                *target = false;
+            } else {
+                words.push(w);
+            }
         }
         *open = false;
-    };
+    }
     while let Some(c) = chars.next() {
         match (quote, c) {
             (Some(q), c) if c == q => quote = None,
@@ -721,9 +731,39 @@ fn script_commands(script: &str) -> Vec<Vec<String>> {
                     word.push(n);
                 }
             }
-            (None, ' ' | '\t') => end_word(&mut words, &mut word, &mut open),
+            (None, '#') if word.is_empty() && !open => {
+                for n in chars.by_ref() {
+                    if n == '\n' {
+                        break;
+                    }
+                }
+                end_word(&mut words, &mut word, &mut open, &mut target);
+                target = false;
+                if !words.is_empty() {
+                    all.push(std::mem::take(&mut words));
+                }
+            }
+            (None, ' ' | '\t') => end_word(&mut words, &mut word, &mut open, &mut target),
+            (None, '>' | '<') | (None, '&') if c != '&' || chars.peek() == Some(&'>') => {
+                // A redirection: a bare fd number before it belongs to it, not to the command.
+                if !open && !word.is_empty() && word.bytes().all(|b| b.is_ascii_digit()) {
+                    word.clear();
+                } else {
+                    end_word(&mut words, &mut word, &mut open, &mut target);
+                }
+                // `&>`, `>>`, `<<`, `>&`, `<&`, `>|`: the rest of the operator.
+                while let Some(n) = chars.peek() {
+                    if matches!(n, '>' | '<' | '&' | '|') {
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                target = true;
+            }
             (None, '\n' | ';' | '&' | '|' | '(' | ')') => {
-                end_word(&mut words, &mut word, &mut open);
+                end_word(&mut words, &mut word, &mut open, &mut target);
+                target = false;
                 if !words.is_empty() {
                     all.push(std::mem::take(&mut words));
                 }
@@ -731,7 +771,7 @@ fn script_commands(script: &str) -> Vec<Vec<String>> {
             (None, c) => word.push(c),
         }
     }
-    end_word(&mut words, &mut word, &mut open);
+    end_word(&mut words, &mut word, &mut open, &mut target);
     if !words.is_empty() {
         all.push(words);
     }
