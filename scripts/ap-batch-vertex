@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """CLI-agnostic Google Cloud Vertex AI Batch Prediction runner (50% off).
 
-Supports the Gemini generative models (gemini-3-flash-preview, gemini-4-neon,
-gemini-4-carbon) and gemini-embedding-001 (bulk corpus semantic embeddings) via
-gcloud ADC and a private GCS staging bucket with 7-day auto-cleanup TTL. Zero API
-keys stored. Enforces policy allow-list, half-rate pricing, locked 0600 ledger,
-daily USD cap, and live Billing-export credit-pool balance checks before upload.
-Rules: specs/ap/batch-runners.md.
+Supports the Gemini generative models (gemini-4-neon for complex work,
+gemini-helium for simpler/standard work) and gemini-embedding-001 (bulk corpus
+semantic embeddings) via gcloud ADC and a private GCS staging bucket with 7-day
+auto-cleanup TTL. Zero API keys stored. Enforces policy allow-list, half-rate
+pricing, locked 0600 ledger, daily USD cap, and live Billing-export credit-pool
+balance checks before upload. Rules: specs/ap/batch-runners.md.
 """
 
 from __future__ import annotations
@@ -64,11 +64,12 @@ EXPORT_THROUGH_RE = re.compile(
 )
 UNSUPPORTED_INPUT_KEYS = frozenset({"fileData", "inlineData", "file_data", "inline_data"})
 
+# Active models allowed for new submit; retired generative models
+# (gemini-3-flash-preview, gemini-4-carbon) keep evals/prices.tsv rows for collect.
 SUPPORTED_MODELS = {
-    "gemini-3-flash-preview": "publishers/google/models/gemini-3-flash-preview",
-    "gemini-embedding-001": "publishers/google/models/gemini-embedding-001",
+    "gemini-helium": "publishers/google/models/gemini-helium",
     "gemini-4-neon": "publishers/google/models/gemini-4-neon",
-    "gemini-4-carbon": "publishers/google/models/gemini-4-carbon",
+    "gemini-embedding-001": "publishers/google/models/gemini-embedding-001",
 }
 
 ACADEMY_PREFIXES = ("edu-", "education-", "academy-")
@@ -419,8 +420,8 @@ def model_resource_of(name: str) -> str:
 
 
 def resolve_model_resource(model: str, allowed_models: list[str] | None = None) -> str:
-    allowed = allowed_models if allowed_models is not None else list(SUPPORTED_MODELS.keys())
-    allowed_shorts = {short_model_name(m) for m in allowed}
+    policy_allowed = allowed_models if allowed_models is not None else list(SUPPORTED_MODELS.keys())
+    allowed_shorts = {short_model_name(m) for m in policy_allowed} & set(SUPPORTED_MODELS.keys())
     if model.startswith("publishers/"):
         short = short_model_name(model)
         if short and short in allowed_shorts:
@@ -1623,8 +1624,8 @@ def cmd_collect(args: argparse.Namespace) -> None:
 
 
 def describe_runner() -> dict[str, Any]:
-    """What the runner accepts, from policy batch.vertex.models, ledger, and credit pools.
-    Offline: no network, no token, and no project, bucket or account (rules: R5, R9)."""
+    """What the runner accepts, from batch.vertex.models intersected with SUPPORTED_MODELS,
+    ledger, and credit pools. Offline: no network, no token, and no project, bucket or account (rules: R5, R9)."""
     _, vertex_cfg = load_vertex_policy()
     now = utc_now()
     lp = ledger_path()
@@ -1646,10 +1647,13 @@ def describe_runner() -> dict[str, Any]:
 
     models_out = []
     for entry in vertex_cfg["models"]:
+        short = short_model_name(entry)
+        if short not in SUPPORTED_MODELS:
+            continue
         resource = model_resource_of(entry)
         models_out.append(
             {
-                "name": short_model_name(entry),
+                "name": short,
                 "resource": resource,
                 "default_location": default_location(resource),
             }

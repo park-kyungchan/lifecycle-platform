@@ -15,7 +15,7 @@ Every program: `python3 -I -B`, one JSON line on standard output, a refusal `{"s
 
 ## A baseline
 
-From a clone at the merged commit, for each model (`claude-opus-5-5`, `claude-fable-5-2`, `gemini-4-neon`, `gemini-4-carbon`); a Claude answer is judged by `gemini-4-carbon` and a Gemini answer by `claude-opus-5-5`:
+From a clone at the merged commit, for each model (`claude-opus-5-5`, `claude-fable-5-2`, `gemini-4-neon`, `gemini-helium`); a Claude answer is judged by `gemini-4-neon` and a Gemini answer by `claude-opus-5-5`:
 
 ```
 evals/batch/design/build --clone <clone> --model <model> --samples 3 --out <dir>/<model>/build

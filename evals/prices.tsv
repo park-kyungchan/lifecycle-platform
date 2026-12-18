@@ -169,6 +169,11 @@ gemini-4-neon@global	output	15
 gemini-4-neon@global	cache_read	0.15
 gemini-4-neon@global	cache_write_5m	0
 gemini-4-neon@global	cache_write_1h	0
+gemini-helium@global	input	1.5
+gemini-helium@global	output	7.5
+gemini-helium@global	cache_read	0.15
+gemini-helium@global	cache_write_5m	0
+gemini-helium@global	cache_write_1h	0
 gemini-4-carbon@global	input	4
 gemini-4-carbon@global	output	20
 gemini-4-carbon@global	cache_read	0.2
