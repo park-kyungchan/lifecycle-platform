@@ -1,39 +1,58 @@
 #!/usr/bin/env python3
-"""Read-only storage telemetry and Stage 3 Cloud SQL trigger check (scripts/ap-storage-check).
+"""Read-only storage telemetry and Stage 3 trigger check (scripts/ap-storage-check).
 
-Inspects ontology SQLite stores (`/var/lib/ontology-platform/ont/v2/*.sqlite`),
-the size of `ont --sql-store <store> describe` answers, and the semantic search vector store
-(`/var/lib/agent-platform/corpus-vectors.sqlite`), comparing live sizes and row counts
-against ADR-001 Stage 3 thresholds:
+Inspects ontology stores in `/var/lib/ontology-platform/ont/v2`: reads `backend.json`
+(same contract as `engine/crates/ont/src/backend.rs`) and queries PostgreSQL-backed domains
+over the marker's Unix socket (peer auth, no password) for size, row counts and `idx_ont_%`
+indexes; domains not in a PostgreSQL marker are inspected as `*.sqlite` files. Also measures
+the size of `ont --sql-store <store> describe` answers, and the served corpus release index
+(`/var/lib/agent-platform/corpus-releases/<release_id>/index.sqlite` via `current.json`, or
+an explicit `--vectors-db` / `AP_CORPUS_VECTORS_DB` override), comparing live sizes and row
+counts against ADR-001 thresholds:
   - heads >= 50,000
   - db_size >= 500 MiB
   - vector_chunks >= 150,000
-  - describe_bytes >= 235,930 (90% of 262,144 MCP answer limit): the largest domain's whole
+  - describe_bytes >= 235,930 (90% of 262,144 MCP answer limit; reclassified as a
+    discovery-paging trigger by ADR-001 amendment 2026-12-18): the largest domain's whole
     describe answer, `whole_bytes` of that domain in the index `describe {}` answers
     (engine/specs/ont/read-sql.md R40); an answer that is no index counts its own bytes.
     `describe_answer_bytes` is the bytes of the `{}` answer itself (bounded at 131,072).
 
-Outputs structured JSON with `status: "ok" | "warn"`, `stage3_triggers: [...]`,
-and `measurement_failed: [...]` (populated when a measurement such as
-`describe_bytes` fails, setting `status: "warn"` without firing a Stage 3
-trigger). With `--record <path>`, appends the JSON answer as one line to
-`<path>` (mode 0644); without `--record`, nothing is written. With
-`--fail-on-measurement-failure`, exits 1 only when `measurement_failed` is
-non-empty (Stage 3 triggers keep `status: "warn"` and exit 0); with
-`--fail-on-warn`, exits 1 whenever `status == "warn"`.
+Outputs structured JSON with `status: "ok" | "warn"`, `backend`, `stage3_triggers: [...]`,
+and `measurement_failed: [...]` (populated when a measurement such as `describe_bytes`,
+`backend_marker`, or a `pg_domain` query fails, setting `status: "warn"` without firing a
+Stage 3 trigger). With `--record <path>`, appends the JSON answer as one line to `<path>`
+(mode 0644); without `--record`, nothing is written. With `--fail-on-measurement-failure`,
+exits 1 only when `measurement_failed` is non-empty (Stage 3 triggers keep `status: "warn"`
+and exit 0); with `--fail-on-warn`, exits 1 whenever `status == "warn"`.
 """
 import argparse
 import datetime as dt
+import errno
 import json
 import os
+import re
+import socket
 import sqlite3
+import stat
+import struct
 import subprocess
 import sys
 from pathlib import Path
 
 DEFAULT_STORE_DIR = "/var/lib/ontology-platform/ont/v2"
+DEFAULT_CORPUS_RELEASES_DIR = "/var/lib/agent-platform/corpus-releases"
 DEFAULT_VECTORS_DB = "/var/lib/agent-platform/corpus-vectors.sqlite"
 DEFAULT_ONT = "ont"
+
+MARKER_NAME = "backend.json"
+MARKER_MAX_BYTES = 4096
+CURRENT_JSON_MAX_BYTES = 65536
+PG_TIMEOUT_SECONDS = 10.0
+SCHEMA_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}\Z")
+RELEASE_ID_RE = re.compile(r"^[0-9a-f]{16}\Z")
+PG_MARKER_KEYS = frozenset({"backend", "socket_dir", "port", "database", "user", "domains"})
+DOMAIN_MARKER_KEYS = frozenset({"name", "pg_schema"})
 
 DEFAULT_MAX_HEADS = 50_000
 DEFAULT_MAX_DB_MIB = 500.0
@@ -50,6 +69,287 @@ def file_size(path: Path) -> int:
         return path.stat().st_size if path.is_file() else 0
     except OSError:
         return 0
+
+
+class BackendMarkerError(Exception):
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
+
+
+class PgQueryError(Exception):
+    def __init__(self, cause: str):
+        super().__init__(cause)
+        self.cause = cause
+
+
+def _load_json_no_dupes(raw: bytes):
+    def no_dupes(pairs):
+        obj = {}
+        for k, v in pairs:
+            if k in obj:
+                raise ValueError("duplicate key")
+            obj[k] = v
+        return obj
+
+    return json.loads(raw.decode("utf-8"), object_pairs_hook=no_dupes)
+
+
+def _read_regular_file_limited(path: Path, max_bytes: int, symlink_code: str, invalid_code: str) -> bytes | None:
+    """Read a regular non-symlink file of at most max_bytes; None if absent."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise BackendMarkerError(invalid_code) from exc
+    if stat.S_ISLNK(st.st_mode):
+        raise BackendMarkerError(symlink_code)
+    if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+        raise BackendMarkerError(invalid_code)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise BackendMarkerError(symlink_code) from None
+        raise BackendMarkerError(invalid_code) from None
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise BackendMarkerError(invalid_code)
+        chunks = []
+        total = 0
+        while total <= max_bytes:
+            chunk = os.read(fd, max_bytes + 1 - total)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > max_bytes:
+            raise BackendMarkerError(invalid_code)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def read_backend_marker(store_dir: Path) -> dict:
+    """Parse `<store_dir>/backend.json` using the `engine/crates/ont/src/backend.rs` R36-R37 contract."""
+    raw = _read_regular_file_limited(
+        store_dir / MARKER_NAME,
+        MARKER_MAX_BYTES,
+        symlink_code="store_path_is_symlink",
+        invalid_code="backend_marker_invalid",
+    )
+    if raw is None:
+        return {"backend": "sqlite", "domains": {}, "source": "absent"}
+    try:
+        data = _load_json_no_dupes(raw)
+    except (UnicodeDecodeError, ValueError):
+        raise BackendMarkerError("backend_marker_invalid") from None
+    if not isinstance(data, dict):
+        raise BackendMarkerError("backend_marker_invalid")
+    backend = data.get("backend")
+    if backend == "sqlite":
+        if set(data.keys()) != {"backend"}:
+            raise BackendMarkerError("backend_marker_invalid")
+        return {"backend": "sqlite", "domains": {}, "source": "marker"}
+    if backend != "postgresql" or set(data.keys()) != PG_MARKER_KEYS:
+        raise BackendMarkerError("backend_marker_invalid")
+    socket_dir = data["socket_dir"]
+    if not isinstance(socket_dir, str) or not socket_dir.startswith("/") or len(socket_dir) > 255 or "\0" in socket_dir:
+        raise BackendMarkerError("backend_marker_invalid")
+    port = data["port"]
+    if type(port) is not int or not (1 <= port <= 65535):
+        raise BackendMarkerError("backend_marker_invalid")
+    database = data["database"]
+    user = data["user"]
+    if not (isinstance(database, str) and SCHEMA_NAME_RE.fullmatch(database)):
+        raise BackendMarkerError("backend_marker_invalid")
+    if not (isinstance(user, str) and SCHEMA_NAME_RE.fullmatch(user)):
+        raise BackendMarkerError("backend_marker_invalid")
+    items = data["domains"]
+    if not isinstance(items, list) or not items:
+        raise BackendMarkerError("backend_marker_invalid")
+    domains: dict[str, str] = {}
+    schemas_seen: set[str] = set()
+    for item in items:
+        if not isinstance(item, dict) or set(item.keys()) != DOMAIN_MARKER_KEYS:
+            raise BackendMarkerError("backend_marker_invalid")
+        name, pg_schema = item["name"], item["pg_schema"]
+        if not (isinstance(name, str) and SCHEMA_NAME_RE.fullmatch(name)):
+            raise BackendMarkerError("backend_marker_invalid")
+        if not (isinstance(pg_schema, str) and SCHEMA_NAME_RE.fullmatch(pg_schema)):
+            raise BackendMarkerError("backend_marker_invalid")
+        if name in domains or pg_schema in schemas_seen:
+            raise BackendMarkerError("backend_marker_invalid")
+        domains[name] = pg_schema
+        schemas_seen.add(pg_schema)
+    return {
+        "backend": "postgresql",
+        "socket_dir": socket_dir,
+        "port": port,
+        "database": database,
+        "user": user,
+        "domains": domains,
+        "source": "marker",
+    }
+
+
+def _pg_recv_exact(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise PgQueryError("connection_closed")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _pg_read_until_ready(sock: socket.socket):
+    """Yield (tag, body) messages until ReadyForQuery (`Z`)."""
+    while True:
+        head = _pg_recv_exact(sock, 5)
+        (length,) = struct.unpack("!i", head[1:])
+        if length < 4 or length > (1 << 20):
+            raise PgQueryError("protocol_error")
+        body = _pg_recv_exact(sock, length - 4)
+        yield head[:1], body
+        if head[:1] == b"Z":
+            return
+
+
+def _pg_error_code(body: bytes) -> str:
+    """Extract only the SQLSTATE (`C`) field from a PostgreSQL ErrorResponse."""
+    for part in body.split(b"\0"):
+        if part.startswith(b"C"):
+            code = part[1:].decode("ascii", "replace")
+            if re.fullmatch(r"[0-9A-Z]{5}", code):
+                return f"sqlstate_{code}"
+    return "pg_error"
+
+
+def _pg_decode_row(body: bytes) -> list[str | None]:
+    if len(body) < 2:
+        raise PgQueryError("protocol_error")
+    (ncols,) = struct.unpack("!h", body[:2])
+    pos = 2
+    values: list[str | None] = []
+    for _ in range(ncols):
+        if pos + 4 > len(body):
+            raise PgQueryError("protocol_error")
+        (col_len,) = struct.unpack("!i", body[pos : pos + 4])
+        pos += 4
+        if col_len == -1:
+            values.append(None)
+        elif col_len < 0 or pos + col_len > len(body):
+            raise PgQueryError("protocol_error")
+        else:
+            values.append(body[pos : pos + col_len].decode("utf-8", "replace"))
+            pos += col_len
+    return values
+
+
+def pg_query_unix(socket_dir: str, port: int, user: str, database: str, sql: str, timeout: float = PG_TIMEOUT_SECONDS) -> list[list[str | None]]:
+    """Run one simple query over the PostgreSQL v3 Unix socket with peer auth (no password)."""
+    sock_path = os.path.join(socket_dir, f".s.PGSQL.{port}")
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(timeout)
+            sock.connect(sock_path)
+            params = b"".join(
+                k + b"\0" + v + b"\0"
+                for k, v in (
+                    (b"user", user.encode("utf-8")),
+                    (b"database", database.encode("utf-8")),
+                    (b"application_name", b"ap-storage-check"),
+                )
+            )
+            body = struct.pack("!i", 196608) + params + b"\0"
+            sock.sendall(struct.pack("!i", len(body) + 4) + body)
+            authenticated = False
+            for tag, msg in _pg_read_until_ready(sock):
+                if tag == b"R":
+                    if msg[:4] != struct.pack("!i", 0):
+                        raise PgQueryError("auth_not_peer")
+                    authenticated = True
+                elif tag == b"E":
+                    raise PgQueryError(_pg_error_code(msg))
+            if not authenticated:
+                raise PgQueryError("auth_missing")
+            sql_bytes = sql.encode("utf-8") + b"\0"
+            sock.sendall(b"Q" + struct.pack("!i", len(sql_bytes) + 4) + sql_bytes)
+            rows: list[list[str | None]] = []
+            for tag, msg in _pg_read_until_ready(sock):
+                if tag == b"E":
+                    raise PgQueryError(_pg_error_code(msg))
+                if tag == b"D":
+                    rows.append(_pg_decode_row(msg))
+            try:
+                sock.sendall(b"X" + struct.pack("!i", 4))
+            except OSError:
+                pass
+            return rows
+    except PgQueryError:
+        raise
+    except socket.timeout:
+        raise PgQueryError(f"timeout ({timeout:g}s)") from None
+    except OSError as exc:
+        raise PgQueryError(f"socket: {exc.strerror or type(exc).__name__}") from None
+    except struct.error:
+        raise PgQueryError("protocol_error") from None
+
+
+def inspect_pg_domain(marker: dict, domain: str, pg_schema: str, timeout: float = PG_TIMEOUT_SECONDS) -> dict:
+    """Measure one PostgreSQL-backed ontology domain via the marker's Unix socket."""
+    if not SCHEMA_NAME_RE.fullmatch(pg_schema):
+        raise PgQueryError("invalid_schema")
+    # relkind IN ('r', 'm'): pg_total_relation_size already includes indexes and TOAST for tables,
+    # and leaf partitions of partitioned tables are relkind='r'.
+    # In ont-pg schema.sql, `retracted` is BOOLEAN NOT NULL (not INTEGER).
+    sql = (
+        "SELECT "
+        "pg_database_size(current_database()), "
+        "COALESCE((SELECT SUM(pg_total_relation_size(c.oid)) "
+        "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+        f"WHERE n.nspname = '{pg_schema}' AND c.relkind IN ('r', 'm')), 0), "
+        f'(SELECT COUNT(*) FROM "{pg_schema}"."heads"), '
+        f'(SELECT COUNT(*) FROM "{pg_schema}"."heads" WHERE NOT retracted), '
+        f'(SELECT COUNT(*) FROM "{pg_schema}"."history"), '
+        f'(SELECT COUNT(*) FROM "{pg_schema}"."action_log"), '
+        f"(SELECT COUNT(*) FROM pg_indexes WHERE schemaname = '{pg_schema}' AND indexname LIKE 'idx_ont_%')"
+    )
+    rows = pg_query_unix(marker["socket_dir"], marker["port"], marker["user"], marker["database"], sql, timeout=timeout)
+    if not rows or len(rows[0]) != 7 or any(v is None for v in rows[0]):
+        raise PgQueryError("unexpected_row")
+    try:
+        db_bytes, schema_bytes, heads, active_heads, history, action_log, idx_ont = (int(v) for v in rows[0])
+    except ValueError:
+        raise PgQueryError("unexpected_value") from None
+    return {
+        "domain": domain,
+        "backend": "pg",
+        "pg_schema": pg_schema,
+        "database": marker["database"],
+        "path": f"pg://{marker['database']}/{pg_schema}",
+        "size_bytes": schema_bytes,
+        "size_mib": round(schema_bytes / MIB, 2),
+        "wal_bytes": 0,
+        "total_bytes": schema_bytes,
+        "total_mib": round(schema_bytes / MIB, 2),
+        "pg_database_bytes": db_bytes,
+        "pg_database_mib": round(db_bytes / MIB, 2),
+        "heads_count": heads,
+        "active_heads_count": active_heads,
+        "history_count": history,
+        "action_log_count": action_log,
+        "idx_ont_count": idx_ont,
+    }
 
 
 def inspect_domain_db(path: Path) -> dict:
@@ -70,6 +370,7 @@ def inspect_domain_db(path: Path) -> dict:
 
     return {
         "domain": path.stem,
+        "backend": "sqlite",
         "path": str(path),
         "size_bytes": size_bytes,
         "size_mib": round(size_bytes / MIB, 2),
@@ -84,11 +385,14 @@ def inspect_domain_db(path: Path) -> dict:
     }
 
 
-def inspect_vectors_db(path: Path) -> dict:
+def inspect_vectors_db(path: Path, *, source: str = "explicit_path", release_id: str | None = None) -> dict:
     if not path.is_file():
         return {
             "path": str(path),
             "present": False,
+            "source": source,
+            "release_id": release_id,
+            "reason": "file_missing",
             "size_bytes": 0,
             "size_mib": 0.0,
             "wal_bytes": 0,
@@ -114,6 +418,9 @@ def inspect_vectors_db(path: Path) -> dict:
     return {
         "path": str(path),
         "present": True,
+        "source": source,
+        "release_id": release_id,
+        "reason": None,
         "size_bytes": size_bytes,
         "size_mib": round(size_bytes / MIB, 2),
         "wal_bytes": wal_bytes,
@@ -121,6 +428,55 @@ def inspect_vectors_db(path: Path) -> dict:
         "total_mib": round(total_bytes / MIB, 2),
         "vector_chunks": chunks,
     }
+
+
+def inspect_corpus_release_vectors(releases_dir: Path) -> dict:
+    """Inspect the served corpus release index via `<releases_dir>/current.json` -> `<release_id>/index.sqlite`."""
+    def absent(reason: str, release_id: str | None = None, path: str | None = None) -> dict:
+        return {
+            "path": path,
+            "present": False,
+            "source": "corpus_release",
+            "release_id": release_id,
+            "reason": reason,
+            "size_bytes": 0,
+            "size_mib": 0.0,
+            "wal_bytes": 0,
+            "total_bytes": 0,
+            "total_mib": 0.0,
+            "vector_chunks": 0,
+        }
+
+    try:
+        raw = _read_regular_file_limited(
+            releases_dir / "current.json",
+            CURRENT_JSON_MAX_BYTES,
+            symlink_code="current_json_symlink",
+            invalid_code="current_json_invalid",
+        )
+    except BackendMarkerError as exc:
+        return absent(exc.code)
+    if raw is None:
+        return absent("current_json_missing")
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return absent("current_json_invalid")
+    if not isinstance(data, dict):
+        return absent("current_json_invalid")
+    release_id = data.get("release_id")
+    if not isinstance(release_id, str) or not RELEASE_ID_RE.fullmatch(release_id):
+        return absent("current_json_invalid")
+    index_path = releases_dir / release_id / "index.sqlite"
+    try:
+        st = os.lstat(index_path)
+    except FileNotFoundError:
+        return absent("release_index_missing", release_id=release_id, path=str(index_path))
+    except OSError:
+        return absent("release_index_invalid", release_id=release_id, path=str(index_path))
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return absent("release_index_invalid", release_id=release_id, path=str(index_path))
+    return inspect_vectors_db(index_path, source="corpus_release", release_id=release_id)
 
 
 def whole_describe_bytes(stdout: bytes) -> int:
@@ -200,12 +556,23 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument(
         "--store-dir",
         default=os.environ.get("AP_ONT_STORE_DIR", DEFAULT_STORE_DIR),
-        help=f"Directory holding domain *.sqlite files (default: {DEFAULT_STORE_DIR})",
+        help=f"Directory holding backend.json and/or domain *.sqlite files (default: {DEFAULT_STORE_DIR})",
+    )
+    p.add_argument(
+        "--corpus-releases-dir",
+        default=os.environ.get("CORPUS_RELEASES", DEFAULT_CORPUS_RELEASES_DIR),
+        help=f"Directory holding current.json and served corpus releases (default: {DEFAULT_CORPUS_RELEASES_DIR})",
     )
     p.add_argument(
         "--vectors-db",
-        default=os.environ.get("AP_CORPUS_VECTORS_DB", DEFAULT_VECTORS_DB),
-        help=f"Path to corpus-vectors.sqlite (default: {DEFAULT_VECTORS_DB})",
+        default=os.environ.get("AP_CORPUS_VECTORS_DB"),
+        help="Explicit vector SQLite path override (defaults to the served corpus release index via current.json)",
+    )
+    p.add_argument(
+        "--pg-timeout",
+        type=float,
+        default=PG_TIMEOUT_SECONDS,
+        help=f"Timeout in seconds for PostgreSQL Unix-socket queries (default: {PG_TIMEOUT_SECONDS:g})",
     )
     p.add_argument(
         "--ont",
@@ -263,15 +630,53 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 def main(argv: list[str]) -> int:
     args = parse_args(argv)
     store_dir = Path(args.store_dir)
-    vectors_path = Path(args.vectors_db)
+    measurement_failed: list[dict] = []
 
+    marker: dict | None = None
+    backend_label = "sqlite"
+    try:
+        marker = read_backend_marker(store_dir) if store_dir.is_dir() else {"backend": "sqlite", "domains": {}, "source": "absent"}
+    except BackendMarkerError as exc:
+        backend_label = "invalid"
+        measurement_failed.append(
+            {
+                "metric": "backend_marker",
+                "target": "store_dir",
+                "cause": exc.code,
+            }
+        )
+
+    pg_domains: dict[str, str] = marker["domains"] if (marker and marker["backend"] == "postgresql") else {}
     domains: list[dict] = []
+    if marker and marker["backend"] == "postgresql":
+        for domain_name, pg_schema in sorted(pg_domains.items()):
+            try:
+                domains.append(inspect_pg_domain(marker, domain_name, pg_schema, timeout=args.pg_timeout))
+            except PgQueryError as exc:
+                measurement_failed.append(
+                    {
+                        "metric": "pg_domain",
+                        "target": domain_name,
+                        "cause": exc.cause,
+                    }
+                )
     if store_dir.is_dir():
         for sqlite_file in sorted(store_dir.glob("*.sqlite")):
             if sqlite_file.is_file() and not sqlite_file.is_symlink():
+                # Skip frozen SQLite files whose domain is served by PostgreSQL per backend.json.
+                if sqlite_file.stem in pg_domains:
+                    continue
                 domains.append(inspect_domain_db(sqlite_file))
+    domains.sort(key=lambda d: d["domain"])
+    if marker and marker["backend"] == "postgresql":
+        has_sqlite = any(d.get("backend") == "sqlite" for d in domains)
+        backend_label = "mixed" if has_sqlite else "pg"
 
-    vectors = inspect_vectors_db(vectors_path)
+    if args.vectors_db is not None:
+        vectors = inspect_vectors_db(Path(args.vectors_db), source="explicit_path")
+    else:
+        vectors = inspect_corpus_release_vectors(Path(args.corpus_releases_dir))
+
     describe_bytes, describe_cause, describe_answer_bytes = measure_describe_bytes(
         args.ont, store_dir, timeout_seconds=args.describe_timeout
     )
@@ -335,7 +740,6 @@ def main(argv: list[str]) -> int:
             }
         )
 
-    measurement_failed: list[dict] = []
     if describe_bytes is None:
         measurement_failed.append(
             {
@@ -349,6 +753,7 @@ def main(argv: list[str]) -> int:
     report = {
         "at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "status": status,
+        "backend": backend_label,
         "stage3_triggers": triggers,
         "measurement_failed": measurement_failed,
         "thresholds": {
