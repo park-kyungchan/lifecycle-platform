@@ -259,7 +259,7 @@ step() {
     --ro-bind "$tree" "$tree" --ro-bind "$repo" "$tree/.git" --bind "$rw" "$rw" --remount-ro / \
     --setenv CARGO_HOME "$home" --setenv BUN_INSTALL_CACHE_DIR "$bun_cache" --setenv TMPDIR /tmp \
     --unsetenv CARGO_NET_OFFLINE --unsetenv CARGO_TARGET_DIR \
-    --chdir /tmp -- "$@" </dev/null >&2
+    --chdir /tmp -- "$@" </dev/null >&2 9>&- 11>&-
   stepped=$?
   case $stepped in 124 | 137) [ $(($(now) - start)) -lt "$limit" ] || out_of_time ;; esac
   return "$stepped"

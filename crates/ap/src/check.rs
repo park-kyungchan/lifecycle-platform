@@ -3070,12 +3070,7 @@ enum PcErr {
     Lost,
     QueueTimeout,
 }
-fn relay(
-    io: &dyn Io,
-    mut pipe: impl Read,
-    nonce: &str,
-    names: &Collector,
-) -> Option<Trailer> {
+fn relay(io: &dyn Io, mut pipe: impl Read, nonce: &str, names: &Collector) -> Option<Trailer> {
     let mut filter = Filter::new(nonce);
     let mut buf = [0u8; 8192];
     let mut whole = true;
@@ -3989,9 +3984,7 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
                             (Some(probe), low, ("pc", None, exit, None, failed))
                         }
                         Err(PcErr::Lost) => (Some(probe), None, local("pc_lost")),
-                        Err(PcErr::QueueTimeout) => {
-                            (Some(probe), None, local("pc_queue_timeout"))
-                        }
+                        Err(PcErr::QueueTimeout) => (Some(probe), None, local("pc_queue_timeout")),
                     }
                 }
                 Place::Cloud {
@@ -4417,7 +4410,13 @@ mod tests {
                 good
             );
         }
-        for bad in [json!(-1), json!(3601), json!(1.5), json!("180"), json!(null)] {
+        for bad in [
+            json!(-1),
+            json!(3601),
+            json!(1.5),
+            json!("180"),
+            json!(null),
+        ] {
             starts(with("slot_wait_seconds", bad), "hosts.pc.slot_wait_seconds");
         }
         for good in [0, 180, 3600] {
