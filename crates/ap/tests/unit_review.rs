@@ -363,6 +363,7 @@ impl F {
         let now = stamp(self.clock);
         let mut u = json!({"lane": "objective", "class": class, "intent": oid("intent", "widgets"),
             "objective": "The invented widget list shows each widget once.",
+            "use": "fixture use",
             "interface": "1. `widgets list` prints one line per widget.",
             "write_set": ["src/widgets.rs"], "acceptance": [{"check": "true", "kind": "invariant"}],
             "implementer": {"runtime": "claude", "model": "opus", "effort": "high"},
