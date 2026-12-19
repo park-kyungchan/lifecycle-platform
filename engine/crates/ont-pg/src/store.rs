@@ -289,30 +289,56 @@ struct Latest {
 }
 
 fn latest_install(conn: &mut PgConn, s: &str, with_bytes: bool) -> Result<Option<Latest>, PgError> {
-    let columns = if with_bytes {
-        "version, sha256, bytes"
-    } else {
-        "version, sha256, NULL"
-    };
+    let bad = || PgError::client("schema_installs row does not decode");
+    if with_bytes {
+        let rows = conn.query_raw_formats(
+            &format!("SELECT version, sha256, bytes FROM {s}.schema_installs ORDER BY version DESC LIMIT 1"),
+            &[],
+            &[0, 0, 1],
+        )?;
+        let Some(row) = rows.rows.first() else {
+            return Ok(None);
+        };
+        let version = row
+            .first()
+            .and_then(|v| v.as_deref())
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .and_then(|t| t.parse::<i64>().ok())
+            .ok_or_else(bad)?;
+        let sha256 = row
+            .get(1)
+            .and_then(|v| v.as_deref())
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .map(str::to_string)
+            .ok_or_else(bad)?;
+        let raw_bytes = row.get(2).and_then(|v| v.as_deref()).ok_or_else(bad)?;
+        let bytes = if rows.format_codes.get(2).copied() == Some(1) {
+            raw_bytes.to_vec()
+        } else {
+            let text = std::str::from_utf8(raw_bytes).map_err(|_| bad())?;
+            bytea_bytes(text).ok_or_else(bad)?
+        };
+        return Ok(Some(Latest {
+            version,
+            sha256,
+            bytes,
+        }));
+    }
     let rows = conn.query(
-        &format!("SELECT {columns} FROM {s}.schema_installs ORDER BY version DESC LIMIT 1"),
+        &format!(
+            "SELECT version, sha256, NULL FROM {s}.schema_installs ORDER BY version DESC LIMIT 1"
+        ),
         &[],
     )?;
     let Some(row) = rows.rows.first() else {
         return Ok(None);
     };
-    let bad = || PgError::client("schema_installs row does not decode");
     let version = int(row, 0).map_err(|_| bad())?;
     let sha256 = txt(row, 1).map_err(|_| bad())?;
-    let bytes = match row.get(2) {
-        Some(b) => bytea_bytes(b).ok_or_else(bad)?,
-        None if with_bytes => return Err(bad()),
-        None => Vec::new(),
-    };
     Ok(Some(Latest {
         version,
         sha256,
-        bytes,
+        bytes: Vec::new(),
     }))
 }
 
@@ -348,6 +374,10 @@ fn other_types(set: &SchemaSet, domain: &str) -> BTreeSet<String> {
 /// The schema set of the latest install of each domain, each checked
 /// beside the other domains' object type names and against its own row.
 fn load_set(installs: &[(&str, Latest)]) -> Result<SchemaSet, Refusal> {
+    if let [(domain, latest)] = installs {
+        let checked = checked_install(latest, domain, &BTreeSet::new())?;
+        return SchemaSet::new(vec![checked]).map_err(schema_refusal);
+    }
     let types: Vec<BTreeSet<String>> = installs
         .iter()
         .map(|(_, latest)| {
@@ -1159,6 +1189,75 @@ impl Reader<'_> {
             .collect()
     }
 
+    fn object_view_projected_page(
+        &self,
+        object_type: &str,
+        after_key: Option<&str>,
+        limit: usize,
+        props: &[&str],
+    ) -> Result<Option<Vec<ObjectViewRow>>, Refusal> {
+        if !valid_name(object_type) || !self.known_types.contains(object_type) {
+            return Err(failure());
+        }
+        if props.is_empty() || props.len() > 16 {
+            return Ok(None);
+        }
+        let s = self.s;
+        let part = quoted(&pg_ident(&format!("heads_t_{object_type}")));
+        let mut params = Vec::with_capacity(props.len() + 3);
+        params.push(PgParam::text(object_type));
+        let mut projections = String::new();
+        for p in props {
+            params.push(PgParam::text(*p));
+            projections.push_str(&format!(", (hd.fields -> ${})::text", params.len()));
+        }
+        let head = format!(
+            "SELECT hd.key, hd.scope, hi.coverage, hi.fresh_until, hi.schema_version, si.sha256{projections} \
+             FROM {s}.{part} hd \
+             JOIN {s}.history hi ON hi.sequence=hd.sequence \
+             JOIN {s}.schema_installs si ON si.version=hi.schema_version \
+             WHERE hd.type=$1 AND NOT hd.retracted"
+        );
+        let sql = match after_key {
+            Some(after) => {
+                params.push(PgParam::text(after));
+                let after_idx = params.len();
+                params.push(PgParam::int8(limit_i64(limit)));
+                let lim_idx = params.len();
+                format!("{head} AND hd.key > ${after_idx} ORDER BY hd.key LIMIT ${lim_idx}")
+            }
+            None => {
+                params.push(PgParam::int8(limit_i64(limit)));
+                let lim_idx = params.len();
+                format!("{head} ORDER BY hd.key LIMIT ${lim_idx}")
+            }
+        };
+        let rows = self.qp(&sql, &params)?;
+        let mut out = Vec::with_capacity(rows.rows.len());
+        for r in &rows.rows {
+            let mut fields = BTreeMap::new();
+            for (idx, p) in props.iter().enumerate() {
+                if let Some(raw) = r.get(6 + idx) {
+                    let k: Knowledge = decode!(raw)?;
+                    fields.insert((*p).to_string(), k);
+                }
+            }
+            out.push(ObjectViewRow {
+                key: txt(r, 0)?,
+                scope: decode_scope(&txt(r, 1)?, self.domain)?,
+                fields,
+                coverage: decode_word!(txt(r, 2)?)?,
+                fresh_until: to_u64(int(r, 3)?)?,
+                schema: SchemaPin {
+                    domain: self.domain.to_string(),
+                    version: to_u64(int(r, 4)?)?,
+                    sha256: txt(r, 5)?,
+                },
+            });
+        }
+        Ok(Some(out))
+    }
+
     fn latest_install_provenance(&self) -> Result<InstallProvenance, Refusal> {
         let rows = self.q(
             &format!(
@@ -1600,6 +1699,16 @@ macro_rules! domain_read_methods {
             limit: usize,
         ) -> Result<Vec<ObjectViewRow>, Refusal> {
             self.rd().object_view_page(object_type, after_key, limit)
+        }
+        fn object_view_projected_page(
+            &self,
+            object_type: &str,
+            after_key: Option<&str>,
+            limit: usize,
+            props: &[&str],
+        ) -> Result<Option<Vec<ObjectViewRow>>, Refusal> {
+            self.rd()
+                .object_view_projected_page(object_type, after_key, limit, props)
         }
         fn latest_install_provenance(&self) -> Result<InstallProvenance, Refusal> {
             self.rd().latest_install_provenance()

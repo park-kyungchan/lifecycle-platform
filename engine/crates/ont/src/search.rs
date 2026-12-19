@@ -766,6 +766,198 @@ impl Page<'_, '_> {
             } else {
                 256
             };
+            if let Some(filter) = self.filter
+                && !self.used.is_empty()
+                && let Some(projected) = st!(tx.candidate_projected(
+                    object_type,
+                    self.condition,
+                    self.used,
+                    ctx.now,
+                    page_limit,
+                    cursor.as_ref(),
+                    scopes
+                ))
+            {
+                if projected.is_empty() {
+                    break;
+                }
+                let accesses: Vec<_> = projected.iter().map(|p| p.access.clone()).collect();
+                let (admitted, mut failed) = crate::around::admit_page(&accesses, |access| {
+                    let metadata = Object {
+                        id: access.id.clone(),
+                        scope: access.scope.clone(),
+                        head: String::new(),
+                        observations: vec![],
+                    };
+                    match admission.query(
+                        &OneObject(Some(metadata)),
+                        Query::Get {
+                            id: access.id.clone(),
+                        },
+                        ctx.now,
+                    ) {
+                        Ok(Response::Ok { .. }) => Ok(true),
+                        Ok(Response::Refused { .. }) | Err(ont_core::Error::Unavailable) => {
+                            Ok(false)
+                        }
+                        _ => Err(Failure::Internal(internal!("authority_failure"))),
+                    }
+                });
+                let room = usize::try_from((self.scan_limit as u64).saturating_sub(basis.scanned))
+                    .unwrap_or(usize::MAX);
+                let mut skip_false = vec![false; projected.len()];
+                let mut wanted = Vec::new();
+                let mut accounted = 0usize;
+                for (i, item) in projected.iter().enumerate() {
+                    if !admitted.get(i).copied().unwrap_or(false) {
+                        continue;
+                    }
+                    if accounted >= room {
+                        break;
+                    }
+                    let nulls = if null_rule {
+                        null_properties(ty, &item.fields)
+                    } else {
+                        BTreeSet::new()
+                    };
+                    if eval_null(filter, &item.fields, &nulls) == Tri::False {
+                        skip_false[i] = true;
+                    } else {
+                        wanted.push(i);
+                    }
+                    accounted += 1;
+                }
+                let mut fetched = if wanted.is_empty() {
+                    vec![None; accesses.len()]
+                } else {
+                    crate::around::prefetch(&accesses, &wanted, |w| tx.heads_after_access(w))
+                };
+                for (i, item) in projected.into_iter().enumerate() {
+                    cursor = Some(item.access.id.clone());
+                    let Some(&admit) = admitted.get(i) else {
+                        if let Some(e) = failed.take() {
+                            return Err(e);
+                        }
+                        break;
+                    };
+                    if !admit {
+                        continue;
+                    }
+                    if objects.len() == self.limit {
+                        return Ok(true);
+                    }
+                    if basis.scanned == self.scan_limit as u64 {
+                        return Err(Refusal::new("result_too_large").into());
+                    }
+                    if skip_false[i] {
+                        basis.scanned += 1;
+                        if ctx.now > item.fresh_until {
+                            basis.stale += 1;
+                            if let Some(s) = &source {
+                                basis
+                                    .stale_sources
+                                    .insert(format!("{s}: ont index --source {s}"));
+                            }
+                        }
+                        if item.coverage == ont_core::Coverage::Partial {
+                            basis.partial += 1;
+                        }
+                        let nulls = if null_rule {
+                            null_properties(ty, &item.fields)
+                        } else {
+                            BTreeSet::new()
+                        };
+                        let used_resolved = self.used.iter().all(|p| {
+                            matches!(item.fields.get(p), Some(Knowledge::Value(_)))
+                                || nulls.contains(p)
+                        });
+                        if !used_resolved {
+                            basis.used_unresolved = true;
+                        }
+                        continue;
+                    }
+                    let fetched = fetched.get_mut(i).and_then(Option::take);
+                    let head = match fetched.unwrap_or_else(|| tx.head_after_access(&item.access)) {
+                        Ok(Some(head)) => head,
+                        Ok(None) => continue,
+                        Err(e) if e.code == ont_core::Error::ObservationTooLarge.code() => {
+                            basis.scanned += 1;
+                            basis.oversized_excluded += 1;
+                            continue;
+                        }
+                        Err(e) => return Err(crate::refusal::store_err(e)),
+                    };
+                    let obs = &head.head.observation;
+                    let object = Object {
+                        id: head.id.clone(),
+                        scope: head.scope.clone(),
+                        head: obs.revision.clone(),
+                        observations: vec![obs.clone()],
+                    };
+                    let response = admission.query(
+                        &OneObject(Some(object)),
+                        Query::Get {
+                            id: head.id.clone(),
+                        },
+                        ctx.now,
+                    );
+                    let view = match response {
+                        Ok(Response::Ok {
+                            authorization_revision,
+                            result: Output::Objects { mut objects },
+                        }) if objects.len() == 1 => {
+                            if authorization_revision != self.revision {
+                                return Err(Failure::Internal(internal!(
+                                    "authority_generation_changed"
+                                )));
+                            }
+                            objects.remove(0)
+                        }
+                        Ok(Response::Refused { .. }) | Err(ont_core::Error::Unavailable) => {
+                            continue;
+                        }
+                        _ => return Err(Failure::Internal(internal!("authority_failure"))),
+                    };
+                    let Some(observed) = view.observations.into_iter().next() else {
+                        return Err(Failure::Internal(internal!("authority_failure")));
+                    };
+                    basis.scanned += 1;
+                    let stale = observed.stale;
+                    let partial = obs.coverage == ont_core::Coverage::Partial;
+                    if stale {
+                        basis.stale += 1;
+                        if let Some(s) = &source {
+                            basis
+                                .stale_sources
+                                .insert(format!("{s}: ont index --source {s}"));
+                        }
+                    }
+                    if partial {
+                        basis.partial += 1;
+                    }
+                    let nulls = if null_rule {
+                        null_properties(ty, &obs.fields)
+                    } else {
+                        BTreeSet::new()
+                    };
+                    let used_resolved = self.used.iter().all(|p| {
+                        matches!(obs.fields.get(p), Some(Knowledge::Value(_))) || nulls.contains(p)
+                    });
+                    if !used_resolved {
+                        basis.used_unresolved = true;
+                    }
+                    let verdict = eval_null(filter, &obs.fields, &nulls);
+                    match verdict {
+                        Tri::False => {}
+                        Tri::Unknown => basis.unresolved_excluded += 1,
+                        Tri::True => {
+                            basis.matched += 1;
+                            objects.push(object_json(&head, ty, &observed));
+                        }
+                    }
+                }
+                continue;
+            }
             let page = st!(tx.candidate_access(
                 object_type,
                 self.condition,

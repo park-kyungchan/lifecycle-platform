@@ -3034,7 +3034,6 @@ fn validate_with(
     let valid = failed.is_empty() && !stale;
     let mut edits = Vec::new();
     if valid {
-        let log_len = source.action_count()?;
         let basis_json = Value::Array(basis.clone());
         let request_action_id = req.request_id.as_ref().map(|r| {
             derive_request_action_id(
@@ -3043,14 +3042,20 @@ fn validate_with(
                 r,
             )
         });
-        let action_id = allocate_action_id(
-            ctx.now,
-            &req.action_type,
-            &params_canon,
-            &basis_json,
-            log_len,
-            &request_action_id,
-        );
+        let action_id = match request_action_id {
+            Some(id) => id,
+            None => {
+                let log_len = source.action_count()?;
+                allocate_action_id(
+                    ctx.now,
+                    &req.action_type,
+                    &params_canon,
+                    &basis_json,
+                    log_len,
+                    &None,
+                )
+            }
+        };
         let mut planner = Planner {
             action_name: req.action_type.clone(),
             principal: &principal,
@@ -3269,7 +3274,6 @@ pub(crate) fn apply_in_tx(
         }
     }
     let basis_json = Value::Array(basis.clone());
-    let log_len = tx.action_count()?;
     let request_action_id = req.request_id.as_ref().map(|r| {
         derive_request_action_id(
             &effective_client(ctx),
@@ -3277,14 +3281,20 @@ pub(crate) fn apply_in_tx(
             r,
         )
     });
-    let action_id = allocate_action_id(
-        ctx.now,
-        &req.action_type,
-        params_canon,
-        &basis_json,
-        log_len,
-        &request_action_id,
-    );
+    let action_id = match request_action_id {
+        Some(id) => id,
+        None => {
+            let log_len = tx.action_count()?;
+            allocate_action_id(
+                ctx.now,
+                &req.action_type,
+                params_canon,
+                &basis_json,
+                log_len,
+                &None,
+            )
+        }
+    };
     let mut planner = Planner {
         action_name: req.action_type.clone(),
         principal: &tprincipal,

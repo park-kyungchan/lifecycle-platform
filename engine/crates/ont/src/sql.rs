@@ -1472,6 +1472,76 @@ impl AroundSource for SqlRead<'_> {
     ) -> Result<Vec<HeadAccess>, StoreRefusal> {
         self.candidates(ty, condition, now, limit, after, scopes, None)
     }
+    fn candidate_projected(
+        &self,
+        ty: &str,
+        condition: Option<&CandidateCondition>,
+        used: &BTreeSet<String>,
+        now: u64,
+        limit: usize,
+        after: Option<&Id>,
+        scopes: &[Scope],
+    ) -> Result<Option<Vec<crate::around::ProjectedCandidate>>, StoreRefusal> {
+        if !self.null_rule
+            || condition.is_none()
+            || used.is_empty()
+            || used.len() > 16
+            || limit == 0
+        {
+            return Ok(None);
+        }
+        if now > NEVER_STALE {
+            return Err(StoreRefusal::new("clock_out_of_range"));
+        }
+        let Some((snapshot, schema)) = self.source else {
+            return Ok(Some(Vec::new()));
+        };
+        let Some(ty_def) = schema.object_types.get(ty) else {
+            return Err(store_failure());
+        };
+        let props: Vec<&str> = used.iter().map(String::as_str).collect();
+        let mut out = Vec::new();
+        let mut cursor = after.map(|id| id.native_key.clone());
+        loop {
+            let Some(rows) = snapshot
+                .object_view_projected_page(ty, cursor.as_deref(), PAGE, &props)
+                .map_err(store_refusal)?
+            else {
+                return Ok(None);
+            };
+            let Some(last) = rows.last() else {
+                return Ok(Some(out));
+            };
+            cursor = Some(last.key.clone());
+            for row in rows {
+                if !scopes.iter().any(|s| s.matches(&row.scope)) {
+                    continue;
+                }
+                if let Some(c) = condition
+                    && !self.candidate(ty_def, c, &row, now)
+                {
+                    continue;
+                }
+                out.push(crate::around::ProjectedCandidate {
+                    access: HeadAccess {
+                        id: Id {
+                            object_type: ty.to_string(),
+                            namespace: schema.namespace.clone(),
+                            native_key: row.key,
+                        },
+                        scope: row.scope,
+                        retracted: false,
+                    },
+                    fields: row.fields,
+                    coverage: row.coverage,
+                    fresh_until: row.fresh_until,
+                });
+                if out.len() == limit {
+                    return Ok(Some(out));
+                }
+            }
+        }
+    }
     fn head_after_access(&self, access: &HeadAccess) -> Result<Option<SchemaHead>, StoreRefusal> {
         if access.retracted {
             return Ok(None);

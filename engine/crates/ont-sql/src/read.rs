@@ -884,6 +884,18 @@ pub trait DomainRead {
         after_key: Option<&str>,
         limit: usize,
     ) -> Result<Vec<ObjectViewRow>, Refusal>;
+    /// One page of live heads of `object_type` after `after_key`, projecting
+    /// only `props` into `ObjectViewRow::fields` when the backend supports it.
+    /// Returns `Ok(None)` when no projected fast path is implemented.
+    fn object_view_projected_page(
+        &self,
+        _object_type: &str,
+        _after_key: Option<&str>,
+        _limit: usize,
+        _props: &[&str],
+    ) -> Result<Option<Vec<ObjectViewRow>>, Refusal> {
+        Ok(None)
+    }
     /// Source provenance of the latest `schema_installs` row.
     fn latest_install_provenance(&self) -> Result<InstallProvenance, Refusal>;
     /// One page of `history` rows in descending `sequence` order, optionally below `before_seq`.
