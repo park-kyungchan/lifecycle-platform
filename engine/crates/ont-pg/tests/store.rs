@@ -909,7 +909,7 @@ fn reads_decode_the_rows_of_the_schema() {
         if sql.starts_with("SELECT key FROM") {
             return rows(&[("key", OID_TEXT)], &[&[Some("a")]]);
         }
-        if sql.starts_with("SELECT o._key") {
+        if sql.starts_with("SELECT hd.key, hd.scope, hd.fields::text") {
             return rows(
                 &[
                     ("_key", OID_TEXT),
@@ -983,14 +983,22 @@ fn reads_decode_the_rows_of_the_schema() {
     assert_eq!(page[0].fresh_until, 20);
     assert_eq!(page[0].schema.version, 2);
     assert!(
-        mock.find("SELECT o._key")
+        mock.find("SELECT hd.key, hd.scope, hd.fields::text")
             .sql
-            .contains("FROM \"corpus\".\"object_publication\" o JOIN \"corpus\".\"heads_t_publication\" hd ON hd.key=o._key")
+            .contains("FROM \"corpus\".\"heads_t_publication\" hd JOIN \"corpus\".history hi ON hi.sequence=hd.sequence JOIN \"corpus\".schema_installs si ON si.version=hi.schema_version WHERE hd.type=$1 AND NOT hd.retracted")
     );
     assert_eq!(
         snap.object_view_page("Bad name", None, 5).unwrap_err().code,
         "store_failure"
     );
+    mock.clear();
+    assert_eq!(
+        snap.object_view_page("unknown_type", None, 5)
+            .unwrap_err()
+            .code,
+        "store_failure"
+    );
+    assert!(mock.seen().is_empty(), "{:#?}", mock.sqls());
     assert_eq!(snap.action_count().unwrap(), 4);
     assert_eq!(snap.last_applied_seq().unwrap(), None);
     assert_eq!(snap.find_action("nope").unwrap(), None);
@@ -1102,16 +1110,37 @@ fn heads_by_keys_one_round_trip() {
     ];
     mock.clear();
     let got = snap.heads_by_keys(&keys).unwrap();
-    // One extended query for every pair, the pairs as two text[] parameters.
+    // Homogeneous single-type batch hits the type's partition directly.
     let seen = mock.seen();
     assert_eq!(seen.len(), 1, "{:#?}", mock.sqls());
     assert!(seen[0].sql.contains(
-        "FROM unnest($1::text[],$2::text[]) WITH ORDINALITY AS k(t,ky,i) JOIN \"corpus\".heads hd"
+        "FROM unnest($2::text[]) WITH ORDINALITY AS k(ky,i) JOIN \"corpus\".\"heads_t_publication\" hd ON hd.type=$1 AND hd.key=k.ky"
     ));
     assert_eq!(
         seen[0].params,
         [
-            Some("{\"publication\",\"publication\",\"publication\",\"publication\"}".into()),
+            Some("publication".into()),
+            Some("{\"a\",\"absent\",\"a\",\"q\\\"o\\\\te\"}".into()),
+        ]
+    );
+    // Mixed-type batch falls back to the parent `heads` table with two text[] arrays.
+    mock.clear();
+    let mixed = [
+        ("publication", "a"),
+        ("other", "absent"),
+        ("publication", "a"),
+        ("publication", "q\"o\\te"),
+    ];
+    let _ = snap.heads_by_keys(&mixed).unwrap();
+    let mixed_seen = mock.seen();
+    assert_eq!(mixed_seen.len(), 1, "{:#?}", mock.sqls());
+    assert!(mixed_seen[0].sql.contains(
+        "FROM unnest($1::text[],$2::text[]) WITH ORDINALITY AS k(t,ky,i) JOIN \"corpus\".heads hd"
+    ));
+    assert_eq!(
+        mixed_seen[0].params,
+        [
+            Some("{\"publication\",\"other\",\"publication\",\"publication\"}".into()),
             Some("{\"a\",\"absent\",\"a\",\"q\\\"o\\\\te\"}".into()),
         ]
     );
@@ -2397,7 +2426,7 @@ fn hot_reads_reuse_prepared_statements_and_install_clears_cache() {
         .iter()
         .filter(|s| {
             s.sql
-                .contains("JOIN \"corpus\".\"heads_t_publication\" hd ON hd.key=o._key")
+                .contains("FROM \"corpus\".\"heads_t_publication\" hd JOIN \"corpus\".history")
         })
         .collect();
     assert_eq!(pages.len(), 2);

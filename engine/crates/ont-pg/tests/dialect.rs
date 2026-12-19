@@ -1468,24 +1468,35 @@ fn work_and_corpus_cte_hoisting_preserves_inline_and_pk_paths() {
         relevels.sql
     );
 
-    // P3: PK-pinned lookups (object_host in sql_check_host; object_unit in sql_stop_disposition & sql_merge_clearance) stay inline,
-    // while repeated non-PK subqueries (object_hold in sql_check_host) are hoisted.
-    for (name, pinned_view) in [
-        ("sql_check_host", "object_host"),
-        ("sql_stop_disposition", "object_unit"),
-        ("sql_merge_clearance", "object_unit"),
+    // P3: PK-pinned lookups (object_host in sql_check_host; object_unit in sql_stop_disposition & sql_merge_clearance)
+    // and uncorrelated ref-nk-pinned lookups (object_hold in sql_check_host; object_review & object_run in
+    // sql_stop_disposition) stay inline to use PK / idx_ont_<type>_<ref>_nk indexes directly.
+    for (name, inline_views) in [
+        ("sql_check_host", &["object_host", "object_hold"][..]),
+        (
+            "sql_stop_disposition",
+            &["object_unit", "object_review", "object_run"][..],
+        ),
+        ("sql_merge_clearance", &["object_unit"][..]),
     ] {
         let f = repo_function(name);
-        assert!(f.sql.starts_with("WITH "), "{name}: {}", f.sql);
-        let (cte_head, body) = f.sql.split_once(" SELECT ").unwrap();
-        assert!(
-            !cte_head.contains(&format!("\"work\".\"{pinned_view}\"")),
-            "{name} hoisted PK-pinned {pinned_view}: {cte_head}"
-        );
-        assert!(
-            body.contains(&format!("FROM \"work\".\"{pinned_view}\"")),
-            "{name}: {body}"
-        );
+        let body = if let Some((cte_head, body)) = f.sql.split_once(" SELECT ") {
+            for v in inline_views {
+                assert!(
+                    !cte_head.contains(&format!("\"work\".\"{v}\"")),
+                    "{name} hoisted index-pinned {v}: {cte_head}"
+                );
+            }
+            body
+        } else {
+            f.sql.as_str()
+        };
+        for v in inline_views {
+            assert!(
+                body.contains(&format!("FROM \"work\".\"{v}\"")),
+                "{name}: {body}"
+            );
+        }
     }
 
     // types_read retains hoisted views on served_releases and sql_work_brief.
@@ -1699,5 +1710,51 @@ fn parity_v51_r2_counterexamples() {
     assert_eq!(
         ok("SELECT 1 FROM object_desk_task AS t WHERE t.due BETWEEN 0 AND 1"),
         format!("SELECT 1 FROM {T} AS t WHERE t.due BETWEEN 0 AND 1")
+    );
+
+    // 7. Uncorrelated expression subqueries pinned by json_extract(<alias>.<ref>, '$.native_key') = :param
+    // stay inline to use idx_ont_<type>_<ref>_nk instead of hoisting full-table materialized CTEs.
+    let stop_disp = repo_function("sql_stop_disposition");
+    assert!(
+        !stop_disp.sql.starts_with("WITH "),
+        "sql_stop_disposition should not hoist ref-nk pinned subqueries: {}",
+        stop_disp.sql
+    );
+    assert!(
+        stop_disp.sql.contains("\"work\".\"object_run\""),
+        "{}",
+        stop_disp.sql
+    );
+    assert!(
+        stop_disp.sql.contains("\"work\".\"object_review\""),
+        "{}",
+        stop_disp.sql
+    );
+
+    // 8. Negative cases for ref-nk pin detection: top-level OR and correlated subqueries
+    // still hoist into a materialized CTE rather than staying inline.
+    let ref_nk_or = translate_select(
+        &ls,
+        "ont_desk",
+        "SELECT (SELECT count(*) FROM object_item AS i WHERE json_extract(i.parent, '$.native_key') = :u OR i.state = 'open'), (SELECT count(*) FROM object_item AS j WHERE json_extract(j.parent, '$.native_key') = :u OR j.state = 'closed')",
+        &["u".to_string()],
+    )
+    .unwrap()
+    .sql;
+    assert!(
+        ref_nk_or.starts_with("WITH \"_ont_cte_0\" AS MATERIALIZED (SELECT "),
+        "top-level OR should still hoist: {ref_nk_or}"
+    );
+    let ref_nk_corr = translate_select(
+        &ls,
+        "ont_desk",
+        "SELECT o._key, (SELECT count(*) FROM object_item AS i WHERE json_extract(i.parent, '$.native_key') = :u AND i.state = o.state) FROM object_item AS o",
+        &["u".to_string()],
+    )
+    .unwrap()
+    .sql;
+    assert!(
+        ref_nk_corr.starts_with("WITH \"_ont_cte_0\" AS MATERIALIZED (SELECT "),
+        "correlated ref-nk subquery should still hoist: {ref_nk_corr}"
     );
 }

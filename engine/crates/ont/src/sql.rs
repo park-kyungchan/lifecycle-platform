@@ -1290,6 +1290,36 @@ impl SqlRead<'_> {
         if limit == 0 {
             return Ok(out);
         }
+        if condition.is_none() && narrow.is_none() {
+            let mut cursor = after.map(|id| id.native_key.clone());
+            let page_size = limit.min(PAGE);
+            loop {
+                let rows = snapshot
+                    .scan_heads(ty, cursor.as_deref(), page_size)
+                    .map_err(store_refusal)?;
+                let Some(last) = rows.last() else {
+                    return Ok(out);
+                };
+                cursor = Some(last.key.clone());
+                for row in rows {
+                    if row.retracted || !scopes.iter().any(|s| s.matches(&row.scope)) {
+                        continue;
+                    }
+                    out.push(HeadAccess {
+                        id: Id {
+                            object_type: ty.to_string(),
+                            namespace: schema.namespace.clone(),
+                            native_key: row.key,
+                        },
+                        scope: row.scope,
+                        retracted: false,
+                    });
+                    if out.len() == limit {
+                        return Ok(out);
+                    }
+                }
+            }
+        }
         let mut cursor = after.map(|id| id.native_key.clone());
         loop {
             let rows = snapshot

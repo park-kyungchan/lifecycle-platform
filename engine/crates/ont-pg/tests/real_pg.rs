@@ -494,6 +494,18 @@ fn removed_type_keeps_heads_and_drops_view_index() {
     // beta's head row and partition remain; its view, index, and stats are gone.
     let snap = store.snapshot(DOMAIN).unwrap();
     assert!(snap.head("beta", "b1").unwrap().is_some());
+    // Removed and unknown types are refused before any statement, leaving the snapshot unpoisoned.
+    assert_eq!(
+        snap.object_view_page("beta", None, 10).unwrap_err().code,
+        "store_failure"
+    );
+    assert_eq!(
+        snap.object_view_page("no_such_type", None, 10)
+            .unwrap_err()
+            .code,
+        "store_failure"
+    );
+    assert_eq!(snap.object_view_page("alpha", None, 10).unwrap().len(), 1);
     drop(snap);
     let mut conn = db.conn();
     let objs = conn

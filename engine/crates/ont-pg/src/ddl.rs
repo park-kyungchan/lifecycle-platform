@@ -273,7 +273,7 @@ END IF; END $ont$"
         }
         let view = pg_ident(&format!("object_{name}"));
         tail.push(format!(
-            "CREATE VIEW {s}.{} WITH (security_invoker = false) AS SELECT {} FROM {s}.{part_q} WHERE NOT retracted",
+            "CREATE VIEW {s}.{} WITH (security_invoker = false) AS SELECT {} FROM {s}.{part_q} WHERE type = '{name}' AND NOT retracted",
             quoted(&view),
             columns.join(", ")
         ));
@@ -285,10 +285,10 @@ END IF; END $ont$"
         let from_part = quoted(&pg_ident(&format!("heads_t_{from}")));
         let body = match link.cardinality {
             Cardinality::ManyToOne => format!(
-                "SELECT key AS _from_key, fields #>> '{{{via},value,object_type}}' AS _to_type, fields #>> '{{{via},value,native_key}}' AS _to_key FROM {s}.{from_part} WHERE NOT retracted AND jsonb_typeof(fields #> '{{{via},value}}') = 'object'"
+                "SELECT key AS _from_key, fields #>> '{{{via},value,object_type}}' AS _to_type, fields #>> '{{{via},value,native_key}}' AS _to_key FROM {s}.{from_part} WHERE type = '{from}' AND NOT retracted AND jsonb_typeof(fields #> '{{{via},value}}') = 'object'"
             ),
             Cardinality::ManyToMany => format!(
-                "SELECT h.key AS _from_key, j.value #>> '{{object_type}}' AS _to_type, j.value #>> '{{native_key}}' AS _to_key FROM {s}.{from_part} AS h CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(h.fields #> '{{{via},value}}') = 'array' THEN h.fields #> '{{{via},value}}' ELSE '[]'::jsonb END) AS j(value) WHERE NOT h.retracted"
+                "SELECT h.key AS _from_key, j.value #>> '{{object_type}}' AS _to_type, j.value #>> '{{native_key}}' AS _to_key FROM {s}.{from_part} AS h CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(h.fields #> '{{{via},value}}') = 'array' THEN h.fields #> '{{{via},value}}' ELSE '[]'::jsonb END) AS j(value) WHERE h.type = '{from}' AND NOT h.retracted"
             ),
         };
         tail.push(format!(

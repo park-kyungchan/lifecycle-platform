@@ -758,11 +758,19 @@ impl Page<'_, '_> {
         let objects = &mut self.objects;
         let mut cursor = after;
         loop {
+            let page_limit = if self.filter.is_none() {
+                self.limit
+                    .saturating_sub(objects.len())
+                    .saturating_add(1)
+                    .clamp(1, 256)
+            } else {
+                256
+            };
             let page = st!(tx.candidate_access(
                 object_type,
                 self.condition,
                 ctx.now,
-                256,
+                page_limit,
                 cursor.as_ref(),
                 scopes
             ));
@@ -796,9 +804,14 @@ impl Page<'_, '_> {
             });
             let room = usize::try_from((self.scan_limit as u64).saturating_sub(basis.scanned))
                 .unwrap_or(usize::MAX);
+            let prefetch_limit = if self.filter.is_none() {
+                room.min(self.limit.saturating_sub(objects.len()))
+            } else {
+                room
+            };
             let wanted: Vec<usize> = (0..admitted.len())
                 .filter(|&i| admitted[i])
-                .take(room)
+                .take(prefetch_limit)
                 .collect();
             let mut fetched = crate::around::prefetch(&page, &wanted, |w| tx.heads_after_access(w));
             for (i, access) in page.into_iter().enumerate() {
