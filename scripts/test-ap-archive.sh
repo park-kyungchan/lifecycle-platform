@@ -1622,9 +1622,69 @@ STUB
   cp "$t/store.rb-saved" "$t/store.json"
 }
 
+test_rebuildable_proc_scan_is_batched_and_lock_released() {
+  local old4=$(( $(date -u -d 2026-12-11T14:20:00Z +%s) - 4 * 86400 ))
+  local block=$t/batch-build.lock
+  : > "$block"
+  local wt_dir=$t/work-rb-batch st_dir=$t/state-rb-batch pr_dir=$t/proc-rb-batch
+  mkdir -p "$wt_dir/ws-big/wt/node_modules" "$pr_dir"
+  local i
+  for i in $(seq 1 40); do
+    printf 'x' > "$wt_dir/ws-big/wt/node_modules/f${i}.js"
+    touch -h -d "@$old4" "$wt_dir/ws-big/wt/node_modules/f${i}.js"
+  done
+  find "$wt_dir" -exec touch -h -d "@$old4" {} +
+  python3 -I -c 'import json, sys; json.dump({"intent": [], "hold": [], "unit": []}, open(sys.argv[1], "w"))' "$t/store.json"
+  reset
+  AP_ARCHIVE_WORK=$wt_dir AP_ARCHIVE_PROC=$pr_dir AP_ARCHIVE_STATE=$st_dir AP_BUILD_LOCK=$block \
+    AP_ARCHIVE_NOW=2026-12-11T14:20:00Z run plan-rebuildable
+  local rid; rid=$(js "$(out)" 'r["id"]')
+  word w-rbb granted deletion "ap-archive:rebuildable:$rid"
+  local count_log=$t/proc-scan-count.txt
+  python3 -I -c '
+import importlib.machinery, importlib.util, json, os, sys
+tool, wt, st, pr, blk, rid, clog = sys.argv[1:8]
+os.environ.update({"AP_ARCHIVE_WORK": wt, "AP_ARCHIVE_STATE": st, "AP_ARCHIVE_PROC": pr, "AP_BUILD_LOCK": blk})
+loader = importlib.machinery.SourceFileLoader("ap_archive", tool)
+spec = importlib.util.spec_from_loader("ap_archive", loader)
+mod = importlib.util.module_from_spec(spec)
+loader.exec_module(mod)
+calls = [0]
+lock_held_at_unlink = [False]
+orig_open = mod.open_inodes
+orig_probe = mod.probe
+def counted_open():
+    calls[0] += 1
+    return orig_open()
+def checked_probe(row, held, delete=False):
+    if delete:
+        import fcntl
+        fd = os.open(blk, os.O_RDWR)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except BlockingIOError:
+            lock_held_at_unlink[0] = True
+        finally:
+            os.close(fd)
+    return orig_probe(row, held, delete=delete)
+mod.open_inodes = counted_open
+mod.probe = checked_probe
+res = mod.do_prune_rebuildable(rid, {"--owner-word": "w-rbb", "--client": "c", "--agent": "a", "--session": "s"})
+with open(clog, "w") as f:
+    json.dump({"calls": calls[0], "lock_held_at_unlink": lock_held_at_unlink[0], "deleted": res["deleted"], "state": res["state"]}, f)
+' "$tool" "$wt_dir" "$st_dir" "$pr_dir" "$block" "$rid" "$count_log"
+  local ok_res
+  ok_res=$(python3 -I -c 'import json, sys; d = json.load(open(sys.argv[1])); print(int(d["calls"] <= 3 and not d["lock_held_at_unlink"] and d["deleted"] == 40 and d["state"] == "closed"))' "$count_log")
+  [ "$ok_res" = 1 ] \
+    && ok "rebuildable prune: 40 files scanned with <=3 open_inodes() calls and build.lock released before unlink" \
+    || bad "rebuildable batch check failed: $(cat "$count_log")"
+}
+
 test_task_dirs_plan_upload_verify_and_prune
 test_task_dirs_mid_prune_recheck_and_partial_git_retry
 test_rebuildable_plan_and_prune
+test_rebuildable_proc_scan_is_batched_and_lock_released
 state=$t/state; export AP_ARCHIVE_STATE=$state; unset ONT_ROLE ONT_AGENT AP_ARCHIVE_PROC
 
 # The invariants across every run.

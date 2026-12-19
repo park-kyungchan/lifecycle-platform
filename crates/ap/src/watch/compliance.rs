@@ -95,6 +95,18 @@ fn env_cutoff(s: &impl System, key: &str, default: &str) -> Result<(String, u64)
 }
 
 fn missing_unit(fields: &Value) -> bool {
+    let kind = fields.get("kind").and_then(Value::as_str);
+    let has_intent = match fields.get("intent") {
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(Value::Object(o)) => o
+            .get("native_key")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty()),
+        _ => false,
+    };
+    if matches!(kind, Some("plan" | "design")) && has_intent {
+        return false;
+    }
     match fields.get("unit") {
         None | Some(Value::Null) => true,
         Some(Value::String(s)) => s.trim().is_empty(),
@@ -231,5 +243,69 @@ mod tests {
         assert!(!matches_pattern("*-xhigh", "gemini-helium-high"));
         assert!(!matches_pattern("*-contributor", "gpt-6.2-sol"));
         assert!(matches_pattern("foo*bar*baz", "foo-123-bar-456-baz"));
+    }
+
+    #[test]
+    fn plan_and_design_reviews_with_intent_are_exempt_from_missing_unit() {
+        assert!(!missing_unit(&json!({
+            "kind": "plan",
+            "intent": {"native_key": "forest-keeper-interaction"},
+            "unit": null
+        })));
+        assert!(!missing_unit(&json!({
+            "kind": "design",
+            "intent": "forest-keeper-interaction",
+            "unit": null
+        })));
+        // plan/design WITHOUT valid intent must still flag.
+        assert!(missing_unit(&json!({
+            "kind": "plan",
+            "intent": null,
+            "unit": null
+        })));
+        assert!(missing_unit(&json!({
+            "kind": "plan",
+            "intent": "",
+            "unit": null
+        })));
+        assert!(missing_unit(&json!({
+            "kind": "plan",
+            "intent": {},
+            "unit": null
+        })));
+        assert!(missing_unit(&json!({
+            "kind": "plan",
+            "intent": {"native_key": "  "},
+            "unit": null
+        })));
+        assert!(missing_unit(&json!({
+            "kind": "plan",
+            "intent": [],
+            "unit": null
+        })));
+        assert!(missing_unit(&json!({
+            "kind": "plan",
+            "intent": false,
+            "unit": null
+        })));
+        assert!(missing_unit(&json!({
+            "kind": "plan",
+            "unit": null
+        })));
+        // missing kind with valid intent must still flag.
+        assert!(missing_unit(&json!({
+            "intent": {"native_key": "forest-keeper-interaction"},
+            "unit": null
+        })));
+        // unit reviews without unit must still flag.
+        assert!(missing_unit(&json!({
+            "kind": "unit",
+            "intent": {"native_key": "some-intent"},
+            "unit": null
+        })));
+        assert!(!missing_unit(&json!({
+            "kind": "unit",
+            "unit": {"native_key": "u1"}
+        })));
     }
 }

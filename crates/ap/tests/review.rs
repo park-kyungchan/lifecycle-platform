@@ -2418,7 +2418,7 @@ fn quota_search(used: Option<f64>) -> Step {
         "ont",
         "search",
         json!({"object_type": "run", "where": {"all": [
-            {"eq": ["runtime", "claude"]}, {"ge": ["started_at", "2026-11-14T03:30:00Z"]}]},
+            {"eq": ["runtime", "claude"]}, {"ge": ["started_at", "2026-11-06T09:30:00Z"]}]},
             "limit": 15}),
         json!({"status": "ok", "result": {"basis": {"qualified": true}, "objects": objects,
             "continuation": null}}),
@@ -2480,7 +2480,7 @@ fn start_admits_same_family_when_others_short() {
             "ont",
             "search",
             json!({"object_type": "run", "where": {"all": [
-                {"eq": ["runtime", "claude"]}, {"ge": ["started_at", "2026-11-14T03:30:00Z"]}]},
+                {"eq": ["runtime", "claude"]}, {"ge": ["started_at", "2026-11-06T09:30:00Z"]}]},
                 "limit": 15}),
             json!({"status": "ok", "result": {"basis": {"qualified": true}, "objects": [
                 {"id": id("run"), "head": {"fields": {

@@ -42,6 +42,7 @@ import sys
 import tarfile
 import tempfile
 import threading
+import time
 
 DEFAULT_CONFIG = "/etc/agent-platform/backup.json"
 DEFAULT_STATE = "/var/lib/agent-platform/archive"
@@ -1137,10 +1138,17 @@ def remove_dirs(key, rows):
     return removed
 
 
+PRUNE_SESSION_PROC_BATCH = 500
+PRUNE_SESSION_PROC_INTERVAL_S = 1.0
+PRUNE_REBUILDABLE_PROC_BATCH = 2000
+PRUNE_REBUILDABLE_PROC_INTERVAL_S = 2.0
+
+
 def prune_session(key, rows, counts):
     """R26: a session pruned whole or not at all. Read whole first; when any file differs or is held open, none is
-    deleted. Then each file is tested again directly before its delete; a failed test stops the session.
-    Returns the number of emptied directories removed."""
+    deleted. Then each file is tested again directly before its delete, refreshing open_inodes() right before
+    the delete loop and at most every PRUNE_SESSION_PROC_BATCH files or PRUNE_SESSION_PROC_INTERVAL_S seconds;
+    a failed test stops the session. Returns the number of emptied directories removed."""
     held = open_inodes()
     seen = [(r, probe(r, held)) for r in rows]
     if any(s in ("changed", "open") for _, s in seen):
@@ -1154,8 +1162,21 @@ def prune_session(key, rows, counts):
             counts["already_absent"] += 1
         else:
             todo.append(r)
+    if not todo:
+        return remove_dirs(key, rows)
+    held = open_inodes()
+    last_scan = time.monotonic()
+    per_file = len(todo) <= PRUNE_SESSION_PROC_BATCH
     for n, r in enumerate(todo):
-        s = probe(r, open_inodes(), delete=True)
+        now_m = time.monotonic()
+        if n > 0 and (
+            per_file
+            or n % PRUNE_SESSION_PROC_BATCH == 0
+            or (now_m - last_scan) >= PRUNE_SESSION_PROC_INTERVAL_S
+        ):
+            held = open_inodes()
+            last_scan = now_m
+        s = probe(r, held, delete=True)
         if s == "absent":
             counts["already_absent"] += 1
         elif s == "deleted":
@@ -1166,6 +1187,87 @@ def prune_session(key, rows, counts):
             counts["kept_with_session"] += len(todo) - n - 1
             return 0
     return remove_dirs(key, rows)
+
+
+def _rename_noreplace_at(dir_fd, src_name, dst_name):
+    """Atomic no-replace rename inside dir_fd via Linux renameat2(RENAME_NOREPLACE); falls back safely to EEXIST check."""
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    RENAME_NOREPLACE = 1
+    res = libc.renameat2(dir_fd, os.fsencode(src_name), dir_fd, os.fsencode(dst_name), RENAME_NOREPLACE)
+    if res != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), dst_name)
+
+
+def _quarantine_name(parent_fd, seq):
+    base = f".ap-archive-reclaim-{os.getpid()}-{seq}"
+    cand = base
+    n = 0
+    while True:
+        try:
+            os.lstat(cand, dir_fd=parent_fd)
+            n += 1
+            cand = f"{base}-{n}"
+        except FileNotFoundError:
+            return cand
+
+
+def _unlink_quarantined_rebuildable(dkey, all_rows, qname, todo_rows, counts):
+    """Unlink manifest rows inside an already-quarantined rebuildable tree OUTSIDE build.lock.
+    Refreshes open_inodes() at most once per PRUNE_REBUILDABLE_PROC_BATCH files or interval.
+    Uses dir_fd + renameat2(RENAME_NOREPLACE) to restore qname -> name safely if non-manifest entries
+    (e.g. internal symlinks) or stopped rows remain, never overwriting a concurrently recreated directory."""
+    parent_rel = os.path.dirname(dkey.rstrip("/"))
+    orig_name = os.path.basename(dkey.rstrip("/"))
+    qkey = f"{parent_rel}/{qname}" if parent_rel else qname
+    prefix = dkey.rstrip("/") + "/"
+    held = open_inodes()
+    last_scan = time.monotonic()
+    stopped = False
+    for n, r in enumerate(todo_rows):
+        now_m = time.monotonic()
+        if n > 0 and (n % PRUNE_REBUILDABLE_PROC_BATCH == 0 or (now_m - last_scan) >= PRUNE_REBUILDABLE_PROC_INTERVAL_S):
+            held = open_inodes()
+            last_scan = now_m
+        if not r["path"].startswith(prefix):
+            counts["kept_changed"] += 1
+            counts["kept_with_session"] += len(todo_rows) - n - 1
+            stopped = True
+            break
+        qrow = dict(r, path=qkey + "/" + r["path"][len(prefix):])
+        s = probe(qrow, held, delete=True)
+        if s == "absent":
+            counts["already_absent"] += 1
+        elif s == "deleted":
+            counts["deleted"] += 1
+            counts["bytes_freed"] += r["size"]
+        else:
+            counts["kept_changed" if s == "changed" else "kept_open"] += 1
+            counts["kept_with_session"] += len(todo_rows) - n - 1
+            stopped = True
+            break
+    dirs_removed = 0
+    if not stopped:
+        qrows = [dict(r, path=qkey + "/" + r["path"][len(prefix):]) for r in all_rows if r["path"].startswith(prefix)]
+        dirs_removed = remove_dirs(qkey, qrows)
+    got = walk_parent(qkey)
+    if not isinstance(got, str):
+        pfd, cur_qname = got
+        try:
+            os.rmdir(cur_qname, dir_fd=pfd)
+            dirs_removed += 1
+        except FileNotFoundError:
+            pass
+        except OSError:
+            # Non-manifest entries (e.g. internal symlinks) or stopped row remain: restore atomically without overwrite.
+            try:
+                _rename_noreplace_at(pfd, cur_qname, orig_name)
+            except OSError:
+                pass
+        finally:
+            os.close(pfd)
+    return dirs_removed
 
 
 def file_absent(row):
@@ -1915,25 +2017,77 @@ def do_prune_rebuildable(rid, opts):
                       use_body(rec, word_id, opts["--agent"], opts["--session"]))
     if result.get("valid") is not True:
         raise refuse(first_failed(result))
-    build_fd = acquire_build_lock()
-    try:
-        counts = {"deleted": 0, "kept_changed": 0, "kept_open": 0, "kept_with_session": 0, "already_absent": 0,
-                  "bytes_freed": 0}
-        effect_occurred = False
-        for dkey, rs in groups:
+    counts = {"deleted": 0, "kept_changed": 0, "kept_open": 0, "kept_with_session": 0, "already_absent": 0,
+              "bytes_freed": 0}
+    effect_occurred = False
+    for seq, (dkey, rs) in enumerate(groups):
+        qname = None
+        todo_rows = []
+        build_fd = acquire_build_lock()
+        try:
             exclusions, cwds, held = check_rebuildable_guards(rec, effect_occurred)
-            abs_dir = "/" + dkey
-            if os.path.lexists(abs_dir) and rebuildable_dir_protected_now(abs_dir, root_rel, exclusions, cwds, held, cutoff_ns):
+            got = walk_parent(dkey)
+            if got == "absent":
                 for r in rs:
                     if file_absent(r):
                         counts["already_absent"] += 1
                     else:
-                        counts["kept_with_session"] += 1
+                        counts["kept_changed"] += 1
                 continue
-            dirs_removed = prune_session(dkey, rs, counts)
-            effect_occurred = effect_occurred or counts["deleted"] > 0 or dirs_removed > 0
-    finally:
-        os.close(build_fd)
+            if isinstance(got, str):
+                for r in rs:
+                    counts["kept_changed"] += 1
+                continue
+            pfd, orig_name = got
+            try:
+                try:
+                    dst = os.stat(orig_name, dir_fd=pfd, follow_symlinks=False)
+                except FileNotFoundError:
+                    for r in rs:
+                        if file_absent(r):
+                            counts["already_absent"] += 1
+                        else:
+                            counts["kept_changed"] += 1
+                    continue
+                if not stat.S_ISDIR(dst.st_mode):
+                    for r in rs:
+                        counts["kept_changed"] += 1
+                    continue
+                abs_dir = "/" + dkey
+                if rebuildable_dir_protected_now(abs_dir, root_rel, exclusions, cwds, held, cutoff_ns):
+                    for r in rs:
+                        if file_absent(r):
+                            counts["already_absent"] += 1
+                        else:
+                            counts["kept_with_session"] += 1
+                    continue
+                seen = [(r, probe(r, held)) for r in rs]
+                if any(s in ("changed", "open") for _, s in seen):
+                    for _, s in seen:
+                        counts[{"absent": "already_absent", "changed": "kept_changed", "open": "kept_open",
+                                "same": "kept_with_session"}[s]] += 1
+                    continue
+                for r, s in seen:
+                    if s == "absent":
+                        counts["already_absent"] += 1
+                    else:
+                        todo_rows.append(r)
+                # O(1) same-filesystem atomic rename inside build.lock using no-follow dir_fd; unlink happens outside.
+                qname = _quarantine_name(pfd, seq)
+                try:
+                    _rename_noreplace_at(pfd, orig_name, qname)
+                except OSError:
+                    qname = None
+                    if effect_occurred:
+                        counts["kept_changed"] += len(todo_rows)
+                        continue
+                    raise fail("delete_failed", rec)
+            finally:
+                os.close(pfd)
+        finally:
+            os.close(build_fd)
+        dirs_removed = _unlink_quarantined_rebuildable(dkey, rs, qname, todo_rows, counts)
+        effect_occurred = effect_occurred or counts["deleted"] > 0 or dirs_removed > 0
     new = dict(rec, state="pruned", **counts, client=opts["--client"], agent=opts["--agent"], owner_word=word_id)
     state.append(new)
     return use_word(state, new, opts["--session"])
