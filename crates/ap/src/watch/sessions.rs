@@ -113,43 +113,45 @@ pub(crate) fn detect(s: &mut impl System, now: u64) -> Reading {
         ));
     }
 
-    // 2. Idle agent_session rows while non-sessions open severity=act findings remain
-    // (excludes watch:sessions itself so the finding auto-resolves once real act work clears!).
-    if let Ok(findings) = store::search_bulk(
-        s,
-        None,
-        "finding",
-        vec![
-            json!({"eq": ["state", "open"]}),
-            json!({"eq": ["severity", "act"]}),
-        ],
-    ) {
-        let real_act: Vec<_> = findings
+    // 2. Idle Lead agent_session rows while non-sessions open severity=act findings remain.
+    // Query agent_session FIRST so we skip scanning `finding` completely when no Lead is idle
+    // (and exclude watch:sessions findings so the alert auto-resolves once real act work clears).
+    if let Ok(sessions) = store::search_bulk(s, None, "agent_session", vec![]) {
+        let mut idle: Vec<String> = sessions
             .into_iter()
-            .filter(|(_, f)| f.get("detector").and_then(Value::as_str) != Some("watch:sessions"))
+            .filter(|(_, f)| {
+                matches!(
+                    f.get("state").and_then(Value::as_str),
+                    Some("idle" | "waiting")
+                ) && f.get("unit").is_none_or(Value::is_null)
+            })
+            .map(|(k, _)| k)
             .collect();
-        if !real_act.is_empty()
-            && let Ok(sessions) = store::search_bulk(s, None, "agent_session", vec![])
+        idle.sort();
+        if !idle.is_empty()
+            && let Ok(findings) = store::search_bulk(
+                s,
+                None,
+                "finding",
+                vec![
+                    json!({"eq": ["state", "open"]}),
+                    json!({"eq": ["severity", "act"]}),
+                ],
+            )
         {
-            let mut idle: Vec<String> = sessions
+            let real_act_count = findings
                 .into_iter()
                 .filter(|(_, f)| {
-                    matches!(
-                        f.get("state").and_then(Value::as_str),
-                        Some("idle" | "waiting")
-                    ) && f.get("unit").is_none_or(Value::is_null)
+                    f.get("detector").and_then(Value::as_str) != Some("watch:sessions")
                 })
-                .map(|(k, _)| k)
-                .collect();
-            idle.sort();
-            if !idle.is_empty() {
+                .count();
+            if real_act_count > 0 {
                 r.signals.push(Signal::new(
                     "idle_lead_with_pending_work".into(),
                     "act",
                     &format!(
-                        "{} idle/waiting lead session(s) while {} open act finding(s) remain",
-                        idle.len(),
-                        real_act.len()
+                        "{} idle/waiting lead session(s) while {real_act_count} open act finding(s) remain",
+                        idle.len()
                     ),
                     format!("sessions={}", idle.join(", ")),
                 ));

@@ -817,6 +817,11 @@ impl F {
                         "objects": objects, "continuation": null}}),
                     )
                 }
+                Some("agent_session") | Some("host") => json_reply(
+                    true,
+                    &json!({"status": "ok", "result": {"basis": {"qualified": true},
+                    "objects": [], "continuation": null}}),
+                ),
                 other => panic!("search {other:?}"),
             },
             "log" => {
@@ -3084,7 +3089,11 @@ fn r17_the_answer_and_the_exits() {
         .keys()
         .map(String::as_str)
         .collect();
-    assert_eq!(names.len(), 11);
+    assert_eq!(names.len(), 12);
+    assert_eq!(
+        v["detectors"]["sessions"],
+        json!({"state": "ok", "signals": 0})
+    );
     assert_eq!(
         v["detectors"]["storage"],
         json!({"state": "ok", "signals": 0})
@@ -3117,7 +3126,7 @@ fn r17_the_answer_and_the_exits() {
     let (v, exit) = f.run(&[]);
     assert_eq!(exit, 1);
     assert_eq!(v["failed"][0]["key"], "watch:delivery");
-    assert_eq!(v["failed"].as_array().unwrap().len(), 11);
+    assert_eq!(v["failed"].as_array().unwrap().len(), 12);
     assert!(f.dir.join("state.json").exists());
 }
 
