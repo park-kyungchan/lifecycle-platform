@@ -37,7 +37,7 @@ Every stage and session runs checks and Cargo commands via `ap check <worktree>`
 
 ## 4. Pull request, review and merge
 
-- Never force-push. Verify `gh pr view <pr> --json headRefOid` and `gh pr checks <pr> --required`, then `ap merge request` (`specs/ap/merge.md`) or `gh pr merge <pr> --repo <owner/repo> --merge --match-head-commit <sha>`.
+- Never force-push. Check `gh pr view <pr> --json headRefOid` & `gh pr checks <pr> --required`: `ap merge request < request.json` (`specs/ap/merge.md`) or `gh pr merge <pr> --repo <owner/repo> --merge --match-head-commit <reviewed head>`.
 - Read all review threads; only the designated owner resolves them. Post-merge: `git -C <main checkout> fetch origin`, remove only your own merged worktree (no `--force`) and branch.
 - Rulesets require `lead-review` beside `rust` (`ap unit run` posts it at merge). `plain` units merge on verifier accept; `contract` units auto-approve unless touching guarded paths (`specs/ap/unit-run.md` R46–R48); guarded heads and `effect` units wait for Lead `ap unit approve` / `reject`.
 
