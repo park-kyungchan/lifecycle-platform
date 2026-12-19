@@ -1293,6 +1293,11 @@ pub(crate) fn select_judged_route(
             .family
             .filter(|f| crate::review::family_of(&route.model) == Some(*f))
     };
+    let qualified = if qualify_schema {
+        crate::policy::ontology(policy)?.filter(|q| !q.is_empty())
+    } else {
+        None
+    };
     let Some(cfg) = config(policy)? else {
         return Ok(LiveRoute {
             route: requested.clone(),
@@ -1315,11 +1320,6 @@ pub(crate) fn select_judged_route(
         && policy.get("routing").is_some()
     {
         Some((kind, routing::live_bars(s, store)?))
-    } else {
-        None
-    };
-    let qualified = if qualify_schema {
-        crate::policy::ontology(policy)?.filter(|q| !q.is_empty())
     } else {
         None
     };
@@ -3059,6 +3059,23 @@ mod tests {
         .unwrap()
         .route;
         assert_eq!(other.model, "sonnet");
+        // Without quota_routing, an invalid ontology still fails closed when qualify_schema=true.
+        let mut bad = policy.clone();
+        bad.as_object_mut().unwrap().remove("quota_routing");
+        bad["ontology"]["bar_bps"] = json!(7999);
+        let err = select_judged_route(
+            &mut NoProbe,
+            &bad,
+            None,
+            "reviewer",
+            &requested,
+            None,
+            true,
+            None,
+            &avoid,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "policy_invalid");
     }
 
     // spec: specs/ap/policy.md#R22
