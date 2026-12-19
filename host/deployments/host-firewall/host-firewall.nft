@@ -15,8 +15,8 @@
 # Host-local tailnet address definitions live outside this public repository in
 # /etc/host-firewall.d/tailnet.nft (0600 root:root), keeping this file byte-identical
 # to /etc/host-firewall.nft so ci/check-host.py and ap-watch drift (R27) both pass.
-# Updated: 2026-12-19 CyberSecurity Audit (act-rq-85b39c6b8942e9438e160edd215a067e)
-# Undo on host: cp /etc/host-firewall.nft.bak-20261219 /etc/host-firewall.nft && nft -f /etc/host-firewall.nft
+# Updated: 2026-12-19 CyberSecurity Audit (act-rq-85b39c6b8942e9438e160edd215a067e) + Wave 4 log rules (PR #884)
+# Undo on host: cp /etc/host-firewall.nft.bak-20261219-pre884 /etc/host-firewall.nft && nft -f /etc/host-firewall.nft
 include "/etc/host-firewall.d/tailnet.nft"
 table inet hostfw
 delete table inet hostfw
@@ -24,19 +24,24 @@ table inet hostfw {
 	chain input {
 		type filter hook input priority filter - 10; policy accept;
 		# Untrusted nodes & GCP VM cannot initiate SSH (:22) on tailscale0 (IPv6 defense-in-depth)
+		iifname "tailscale0" ct state new ip6 saddr $untrusted_nodes_v6 tcp dport 22 limit rate 6/minute burst 10 packets log prefix "hostfw-drop-ts-ssh6: "
 		iifname "tailscale0" ct state new ip6 saddr $untrusted_nodes_v6 tcp dport 22 counter drop comment "untrusted-nodes-no-ssh6"
+		iifname "tailscale0" ct state new ip saddr $untrusted_nodes_v4 tcp dport 22 limit rate 6/minute burst 10 packets log prefix "hostfw-drop-ts-ssh: "
 		iifname "tailscale0" ct state new ip saddr $untrusted_nodes_v4 tcp dport 22 counter drop comment "untrusted-nodes-no-ssh"
 		# Rate-limit SSH new connections from shared-netns WSL2 IP (mitigates TOTP brute-force)
 		iifname "tailscale0" ct state new ip saddr $wsl_ssh_v4 tcp dport 22 limit rate over 4/minute burst 4 packets counter drop comment "wsl-ssh-ratelimit"
 		iifname "tailscale0" ct state new ip6 saddr $wsl_ssh_v6 tcp dport 22 limit rate over 4/minute burst 4 packets counter drop comment "wsl-ssh-ratelimit6"
 		# Fail-closed allowlist for ont serve (:7432) on tailscale0: ONLY owner Windows PC & Android phone
+		iifname "tailscale0" ct state new ip saddr != $ont_serve_allow_v4 tcp dport 7432 limit rate 6/minute burst 10 packets log prefix "hostfw-drop-ts-ont: "
 		iifname "tailscale0" ct state new ip saddr != $ont_serve_allow_v4 tcp dport 7432 counter drop comment "ont-serve-allowlist-only"
+		iifname "tailscale0" ct state new ip6 saddr != $ont_serve_allow_v6 tcp dport 7432 limit rate 6/minute burst 10 packets log prefix "hostfw-drop-ts-ont6: "
 		iifname "tailscale0" ct state new ip6 saddr != $ont_serve_allow_v6 tcp dport 7432 counter drop comment "ont-serve-allowlist-only6"
 		iifname != "eth0" accept
 		ct state established,related accept
 		ct state invalid drop
 		meta l4proto { icmp, ipv6-icmp } accept
 		udp dport 41641 accept
+		limit rate 6/minute burst 10 packets log prefix "hostfw-drop: "
 		counter drop
 	}
 }

@@ -403,8 +403,10 @@ EOF
       if [[ "$("$SYS_INSTALL_DIR/ap" --version)" == "ap 0.1.0 $SYS_COMMIT" ]] \
         && grep -qx 'ap-rule:x:970:970:agent-platform rule engine:/nonexistent:/usr/sbin/nologin' "$SYSROOT_E2E/etc/passwd" \
         && grep -qx 'ap-stage:x:971:971:agent-platform stage runner:/nonexistent:/usr/sbin/nologin' "$SYSROOT_E2E/etc/passwd" \
+        && grep -qx 'kcpalantir-feed:x:972:972:kcpalantir.tech read-only PG17 feed publisher:/nonexistent:/usr/sbin/nologin' "$SYSROOT_E2E/etc/passwd" \
         && grep -qx 'ap-rule:x:970:' "$SYSROOT_E2E/etc/group" \
-        && grep -qx 'ap-stage:x:971:' "$SYSROOT_E2E/etc/group"; then
+        && grep -qx 'ap-stage:x:971:' "$SYSROOT_E2E/etc/group" \
+        && grep -qx 'kcpalantir-feed:x:972:' "$SYSROOT_E2E/etc/group"; then
         report ok sysusers_install_ok
       else
         report FAIL sysusers_install_ok

@@ -5,15 +5,17 @@ Verbs (each prints one JSON line on stdout; exit 0 done, 1 failed, 2 usage):
   prepare                       make AP_PG_DIR (0700) with data/, dumps/ and secrets.json (0600), the generated
                                 passwords of postgres, corpus_writer and corpus_reader, written once and never
                                 rewritten; write the one-start bootstrap password the image's first initdb reads;
-                                make the socket directory <RUNTIME_DIRECTORY>/socket (0700, owner postgres)
-  roles                         wait for the server, then create or update the login roles corpus_writer and
-                                corpus_reader and the postgres password from secrets.json, the login role
-                                ont_engine without a password, the database corpus, extension vector and the
-                                grants (corpus_reader reads public's tables now and later; ont_engine has CREATE on
-                                corpus and reads the schema corpus when it exists); then write data/pg_hba.conf
-                                (local peer for postgres and, through the map ont, root as ont_engine; TCP
-                                scram-sha-256 only) and data/pg_ident.conf, keep the first pg_hba.conf it replaces
-                                as pg_hba.conf.before-<UTC stamp>, reload and read pg_hba_file_rules back
+                                make RUNTIME_DIRECTORY (0711) and socket/ (0755; entrypoint sets 3775, owner postgres)
+  roles                         wait for the server, ensure kcpalantir-feed (uid/gid 972) in the container, then create
+                                or update the login roles corpus_writer and corpus_reader and the postgres password from
+                                secrets.json, the login role ont_engine without a password, the database corpus,
+                                extension vector and the grants (corpus_reader reads public's tables now and later;
+                                ont_engine has CREATE on corpus and reads the schema corpus when it exists); then write
+                                data/pg_hba.conf (local peer for postgres, root as ont_engine via map ont, and
+                                kcpalantir-feed as kcpalantir_ro on corpus via map kcpalantir; TCP scram-sha-256 only)
+                                and data/pg_ident.conf, keep the first pg_hba.conf it replaces as
+                                pg_hba.conf.before-<UTC stamp>, reload and read pg_hba_file_rules and
+                                pg_ident_file_mappings back
   probe                         {"ok","version","vector","listen","memory","socket"}: ok only when SELECT 1
                                 answers, extension vector is available and the published address is
                                 127.0.0.1:5432 alone; memory holds cgroup v2 current/anon/file/shmem/limit bytes or
@@ -44,7 +46,9 @@ passwords is secrets.json. The bootstrap password is a throwaway: it is fresh at
 the postgres password of secrets.json and removes its file.
 """
 import base64
+import contextlib
 import datetime as dt
+import fcntl
 import hashlib
 import hmac
 import json
@@ -430,9 +434,14 @@ def ensure_feed_user_in_container():
     """Ensure kcpalantir-feed (uid/gid 972) exists inside the container's /etc/passwd so PostgreSQL peer auth
     can resolve SO_PEERCRED uid 972 to kcpalantir-feed for map=kcpalantir on every container start."""
     script = (
-        f"getent group {FEED_UID} >/dev/null || groupadd -g {FEED_UID} -r {FEED_OS_USER}; "
-        f"getent passwd {FEED_UID} >/dev/null || useradd -u {FEED_UID} -g {FEED_UID} -r -s /usr/sbin/nologin"
-        f" -d /nonexistent -M {FEED_OS_USER}"
+        "set -eu; "
+        f"g=$(getent group {FEED_UID} | cut -d: -f1); "
+        f'if [ -z "$g" ]; then groupadd -g {FEED_UID} -r {FEED_OS_USER}; '
+        f'elif [ "$g" != "{FEED_OS_USER}" ]; then echo "gid {FEED_UID} owned by $g" >&2; exit 1; fi; '
+        f"u=$(getent passwd {FEED_UID} | cut -d: -f1); "
+        f'if [ -z "$u" ]; then useradd -u {FEED_UID} -g {FEED_UID} -r -s /usr/sbin/nologin '
+        f'-d /nonexistent -M {FEED_OS_USER}; '
+        f'elif [ "$u" != "{FEED_OS_USER}" ]; then echo "uid {FEED_UID} owned by $u" >&2; exit 1; fi'
     )
     cp = run(["docker", "exec", "--user", "root", container(), "sh", "-c", script], timeout=30)
     if cp.returncode != 0:
@@ -636,18 +645,60 @@ def prune_plan(names, keep_recent=KEEP_RECENT, keep_hourly=KEEP_HOURLY, keep_dai
     return [n for n in ordered if n in keep], [n for n in ordered if n not in keep]
 
 
+DUMP_HOT_LOCK = ".dump-hot.lock"
+
+
+@contextlib.contextmanager
+def dump_hot_lock(dumps):
+    """Serialize concurrent dump-hot invocations (e.g. ap-pg-dump-hot.service and ont-backup.service)."""
+    lock_path = os.path.join(dumps, DUMP_HOT_LOCK)
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield lock_path
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _cleanup_stale_hot_temps(dumps):
+    """Remove orphaned hot dump temp files left by a SIGTERM/OOM-killed prior run.
+
+    Safe only while holding dump_hot_lock(dumps), when no other dump-hot runs.
+    """
+    for name in os.listdir(dumps):
+        if (name.startswith("ap-pg-hot-") and ".dump.partial" in name) or (
+            name.startswith(".ap-pg-hot-") and name.endswith(".part")
+        ):
+            try:
+                os.unlink(os.path.join(dumps, name))
+            except FileNotFoundError:
+                pass
+
+
 def _write_dump_archive(dumps, names, prefix, pg_dump_extra=()):
     stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     final = os.path.join(dumps, f"{prefix}-{stamp}.dump")
+    for _ in range(3):
+        if not os.path.lexists(final):
+            break
+        time.sleep(1.0)
+        stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        final = os.path.join(dumps, f"{prefix}-{stamp}.dump")
     if os.path.lexists(final):
         raise Fail("dump_exists", f"{final} exists")
-    tmp = final + ".partial"
+    pid = os.getpid()
+    tmp = f"{final}.partial.{pid}"
     parts = []
     try:
         # pg_dump -Fc holds one database: the file of a stamp is a tar of one -Fc archive per database.
+        # Include PID in temp filenames so concurrent runs never clobber each other's temp files;
+        # final link uses os.link() (never overwriting an existing archive).
         with tarfile.open(tmp, "w") as tar:
             for name in names:
-                part = os.path.join(dumps, f".{prefix}-{stamp}.{name}.part")
+                part = os.path.join(dumps, f".{prefix}-{stamp}.{pid}.{name}.part")
                 parts.append(part)
                 with open(part, "wb") as fh:
                     cp = run(["docker", "exec", "--user", "postgres", container(),
@@ -657,7 +708,11 @@ def _write_dump_archive(dumps, names, prefix, pg_dump_extra=()):
                 tar.add(part, arcname=f"{name}.dump", recursive=False)
                 os.unlink(part)
         os.chmod(tmp, 0o600)
-        os.replace(tmp, final)
+        try:
+            os.link(tmp, final)
+        except FileExistsError:
+            raise Fail("dump_exists", f"{final} exists") from None
+        os.unlink(tmp)
     finally:
         for p in [tmp, *parts]:
             try:
@@ -691,20 +746,22 @@ def dump_hot(_args):
     dumps = os.path.join(pg_dir(), "dumps")
     if not os.path.isdir(dumps):
         raise Fail("dir_missing", f"{dumps} is absent: run prepare")
-    check_disk_free(dumps)
-    all_names = [l for l in psql("SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate"
-                                 " ORDER BY datname;\n").splitlines() if l]
-    bad = [n for n in all_names if not DB_NAME.match(n)]
-    if bad or not all_names:
-        raise Fail("database_names", "a database name is not plain" if bad else "no database answered")
-    names = [n for n in all_names if not SCRATCH_NAME.match(n)]
-    if not names:
-        raise Fail("database_names", "no non-scratch database answered")
-    final = _write_dump_archive(dumps, names, "ap-pg-hot", pg_dump_extra=("-N", "public"))
-    found = sorted(n for n in os.listdir(dumps) if HOT_DUMP_NAME.match(n))
-    kept, removed = prune_plan(found)
-    for n in removed:
-        os.unlink(os.path.join(dumps, n))
+    with dump_hot_lock(dumps):
+        _cleanup_stale_hot_temps(dumps)
+        check_disk_free(dumps)
+        all_names = [l for l in psql("SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate"
+                                     " ORDER BY datname;\n").splitlines() if l]
+        bad = [n for n in all_names if not DB_NAME.match(n)]
+        if bad or not all_names:
+            raise Fail("database_names", "a database name is not plain" if bad else "no database answered")
+        names = [n for n in all_names if not SCRATCH_NAME.match(n)]
+        if not names:
+            raise Fail("database_names", "no non-scratch database answered")
+        final = _write_dump_archive(dumps, names, "ap-pg-hot", pg_dump_extra=("-N", "public"))
+        found = sorted(n for n in os.listdir(dumps) if HOT_DUMP_NAME.match(n))
+        kept, removed = prune_plan(found)
+        for n in removed:
+            os.unlink(os.path.join(dumps, n))
     emit({"ok": True, "verb": "dump-hot", "file": final, "databases": names, "bytes": os.path.getsize(final),
           "kept": len(kept), "removed": removed})
     return 0
