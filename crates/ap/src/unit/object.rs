@@ -1541,6 +1541,7 @@ fn ready(
             return Err(fail("page_digest_differs", "unit", detail));
         }
         design_reviewed(s, store, &u, true)?;
+        objective_use_present(&u)?;
         // Only a unit without a repository, whose page is the whole change, needs a page review (R21).
         if (u["class"] == "contract" || u["class"] == "effect")
             && u["repository"].as_str().is_none_or(str::is_empty)
@@ -1592,6 +1593,7 @@ pub(super) fn program_first(
     (key, u, revision): (&str, &Value, String),
 ) -> Result<(), Failure> {
     design_reviewed(s, store, u, false)?;
+    objective_use_present(u)?;
     super::routing::check_ready(s, store, u)?;
     let action = ready_action(key, u, render::page_digest(key, u))?;
     let call = work::Call {
@@ -1632,7 +1634,7 @@ pub(super) fn program_first(
     }
 }
 /// The submission criteria of the store's `ready_unit` (`ontology/work.schema.json`), in its order.
-const READY_CRITERIA: [&str; 11] = [
+const READY_CRITERIA: [&str; 12] = [
     "unit_not_draft",
     "write_set_missing",
     "acceptance_missing",
@@ -1644,7 +1646,27 @@ const READY_CRITERIA: [&str; 11] = [
     "page_digest_differs",
     "page_not_reviewed",
     "deferred",
+    "objective_use_required",
 ];
+/// FX-6: an objective-lane unit must store a non-blank `use` (or `none:<non-blank reason>`) before
+/// becoming ready, even if written directly through `ont` bypassing `ap` write-time validation.
+fn objective_use_present(u: &Value) -> Result<(), Failure> {
+    if u["lane"] != "objective" {
+        return Ok(());
+    }
+    let ok = u["use"]
+        .as_str()
+        .is_some_and(|t| !t.trim().is_empty() && use_ok(t.trim()));
+    if ok {
+        Ok(())
+    } else {
+        Err(fail(
+            "objective_use_required",
+            "unit",
+            json!({"failed": ["objective_use_required"]}),
+        ))
+    }
+}
 /// A draft unit of the lane `objective`: its `specs` hold a string (`specs_missing`); a unit whose `wave_ref` names a
 /// wave that names a design record has that record, or its section under the wave's heading, read now with the
 /// wave's digest as the digest of all of it or of a non-empty prefix of it; any other unit's intent, when it exists in

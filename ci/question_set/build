@@ -120,7 +120,7 @@ def walk(f):
     def unit(key):
         u = f.oid("unit", key)
         f.apply("add_unit", {"unit": u, "lane": "objective", "class": "contract", "intent": intent,
-                             "objective": "The widget board shows " + key + ".", "repository": REPOSITORY,
+                             "objective": "The widget board shows " + key + ".", "use": "fixture use for " + key, "repository": REPOSITORY,
                              "acceptance": [{"check": "fixture-check " + key, "kind": "fails_on_base"}], "write_set": ["src/**"],
                              "implementer": IMPLEMENTER, "verifier": VERIFIER, "page_digest": sha("page " + key),
                              "plan_digest": sha("plan")})

@@ -56,7 +56,7 @@ const BWRAP: &str = "/usr/bin/bwrap";
 /// The epoch second of `2026-11-18T00:00:00Z`, the fake store's clock at 0.
 const EPOCH: u64 = 1_794_960_000;
 /// The submission criteria of `ready_unit` in the store's order (`ontology/work.schema.json`).
-const READY_CRITERIA: [&str; 11] = [
+const READY_CRITERIA: [&str; 12] = [
     "unit_not_draft",
     "write_set_missing",
     "acceptance_missing",
@@ -68,6 +68,7 @@ const READY_CRITERIA: [&str; 11] = [
     "page_digest_differs",
     "page_not_reviewed",
     "deferred",
+    "objective_use_required",
 ];
 
 fn oid(kind: &str, key: &str) -> Value {
@@ -362,6 +363,7 @@ impl F {
         let now = stamp(self.clock);
         let mut u = json!({"lane": "objective", "class": class, "intent": oid("intent", "widgets"),
             "objective": "The invented widget list shows each widget once.",
+            "use": "fixture use",
             "interface": "1. `widgets list` prints one line per widget.",
             "write_set": ["src/widgets.rs"], "acceptance": [{"check": "true", "kind": "invariant"}],
             "implementer": {"runtime": "claude", "model": "opus", "effort": "high"},

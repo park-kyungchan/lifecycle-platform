@@ -75,7 +75,7 @@ def created(res, kind):
     return next(e["id"] for e in res["edits"] if e["id"]["object_type"] == kind and e["change"] == "initial")
 
 
-# 1. Seed roles.json from deploy/roles.json and install work@56 into the fresh ont-sql store.
+# 1. Seed roles.json from deploy/roles.json and install work@57 into the fresh ont-sql store.
 roles_doc = json.loads(ROLES_SRC.read_text(encoding="utf-8"))["principals"]
 assert roles_doc["uid:970"] == ["rule"] and "rule" not in roles_doc["uid:0"], roles_doc
 all_roles = sorted(set(roles_doc["uid:0"]) | {"rule"})
@@ -86,12 +86,12 @@ if os.geteuid() != 0:
 (STORE / "roles.json").chmod(0o644)
 
 schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
-assert schema["version"] == 56, schema["version"]
+assert schema["version"] == 57, schema["version"]
 inst = ok(["schema", "install", str(SCHEMA)])
-assert inst["result"]["domain"] == "work" and inst["result"]["version"] == 56 and (STORE / "work.sqlite").is_file(), inst
+assert inst["result"]["domain"] == "work" and inst["result"]["version"] == 57 and (STORE / "work.sqlite").is_file(), inst
 
 desc = ok(["describe"])
-assert desc["schema"]["work"]["version"] == 56
+assert desc["schema"]["work"]["version"] == 57
 assert len(desc["result"]["object_types"]) == len(schema["object_types"])
 assert len(desc["result"]["action_types"]) == len(schema["action_types"])
 
@@ -589,7 +589,7 @@ ov_yes = created(apply("record_request", "req-ov-yes", dict(req_p, kind="answer"
 apply("route_request", "route-ov-yes", {"request": ov_yes, "subject": intent_b})
 apply("confirm_intent", "ov-confirm-b", {"intent": intent_b, "by": ov_yes})
 ov_unit = lambda key, intent, objective, pattern: apply("add_unit", "ov-add-" + key, {
-    "unit": oid("unit", "ov-" + key), "lane": "objective", "class": "plain", "intent": intent, "objective": objective,
+    "unit": oid("unit", "ov-" + key), "lane": "objective", "class": "plain", "intent": intent, "objective": objective, "use": "rehearsal",
     "repository": "owner/repo", "write_set": [pattern],
     "acceptance": [{"check": "./check", "kind": "invariant"}], "implementer": tier, "verifier": tier})
 ov_unit("a", intent_id, "Draft of the first intent.", "rehearsal-overlap/**")
@@ -614,7 +614,7 @@ assert len(fn("sql_write_set_overlap", {}, "watch")) == len(ov_before) + 2, ov_r
 # Rows of one pair come in the order of the pattern, whatever order the write sets list them in.
 for key, intent in (("d", intent_id), ("e", intent_b)):
     apply("add_unit", "ov-add-" + key, {
-        "unit": oid("unit", "ov-" + key), "lane": "objective", "class": "plain", "intent": intent,
+        "unit": oid("unit", "ov-" + key), "lane": "objective", "class": "plain", "intent": intent, "use": "rehearsal",
         "objective": "Two patterns, listed out of order.", "repository": "owner/repo",
         "write_set": ["rehearsal-order/b.md", "rehearsal-order/a.md"],
         "acceptance": [{"check": "./check", "kind": "invariant"}], "implementer": tier, "verifier": tier})
@@ -651,7 +651,7 @@ nl_yes = created(apply("record_request", "req-nl-yes", dict(req_p, kind="answer"
 apply("route_request", "route-nl-yes", {"request": nl_yes, "subject": intent_c})
 apply("confirm_intent", "nl-confirm", {"intent": intent_c, "by": nl_yes})
 nl_unit = lambda key, extra: apply("add_unit", "nl-add-" + key, dict({
-    "unit": oid("unit", "nl-" + key), "lane": "objective", "class": "contract", "intent": intent_c,
+    "unit": oid("unit", "nl-" + key), "lane": "objective", "class": "contract", "intent": intent_c, "use": "rehearsal",
     "objective": "A contract unit with no look.", "write_set": ["rehearsal-nolook/" + key + ".md"],
     "acceptance": [{"check": "./check", "kind": "invariant"}], "implementer": tier, "verifier": tier}, **extra))
 nl_unit("repo", {"repository": "owner/repo"})
@@ -755,9 +755,9 @@ lead_refused("take_wave", "w-take-past", {"wave": wave, "intent": intent_w, "ses
 assert fields(intent_w)["lead_session"] == "rehearsal-lead" and fields(wave)["state"] == "running"
 
 # Units of the wave are read by wave_ref, or without one by the integer wave and the intent.
-apply("add_unit", "w-unit", {"unit": oid("unit", "w-u1"), "lane": "objective", "class": "plain", "intent": intent_w,
+apply("add_unit", "w-unit", {"unit": oid("unit", "w-u1"), "lane": "objective", "class": "plain", "intent": intent_w, "use": "rehearsal",
                              "objective": "A unit of wave 3a.", "wave": 3})
-apply("add_unit", "w-unit-other", {"unit": oid("unit", "w-u2"), "lane": "objective", "class": "plain", "intent": intent_w,
+apply("add_unit", "w-unit-other", {"unit": oid("unit", "w-u2"), "lane": "objective", "class": "plain", "intent": intent_w, "use": "rehearsal",
                                    "objective": "A unit of another wave.", "wave": 4})
 
 q_user, q_lead, q_gone, q_parked = oid("question", "w-q-user"), oid("question", "w-q-lead"), oid("question", "w-q-gone"), oid("question", "w-q-parked-ok")
@@ -848,7 +848,7 @@ for number, priority in ((5, 1), (6, 3)):
 
 def next_unit(key, write_set, intent=intent_n, runtime="rt-next", ready=True, **extra):
     u = oid("unit", key)
-    apply("add_unit", key + "-add", dict({"unit": u, "lane": "objective", "class": "plain", "intent": intent,
+    apply("add_unit", key + "-add", dict({"unit": u, "lane": "objective", "class": "plain", "intent": intent, "use": "rehearsal",
                                           "objective": "A unit of the v43 queue.", "repository": REPO_N, "write_set": write_set,
                                           "acceptance": [{"check": "./check", "kind": "invariant"}],
                                           "implementer": dict(tier, runtime=runtime), "verifier": dict(tier, runtime=runtime)}, **extra))
@@ -1115,7 +1115,28 @@ def before_56(s):
     return b
 
 
-schema_55 = before_56(schema)
+def before_57(s):
+    b = json.loads(json.dumps(s))
+    b["version"] = 56
+    b["functions"]["sql_work_brief"]["sql"] = "SELECT i._key AS intent_key, i.status AS status, substr(coalesce(i.outcome, ''), 1, 160) AS outcome, (SELECT count(*) FROM object_unit AS u WHERE json_extract(u.intent, '$.native_key') = i._key AND u.state = 'merged') AS units_merged, (SELECT count(*) FROM object_unit AS u WHERE json_extract(u.intent, '$.native_key') = i._key AND u.state = 'draft') AS units_draft, (SELECT count(*) FROM object_unit AS u WHERE json_extract(u.intent, '$.native_key') = i._key AND u.state = 'merged' AND u.use IS NOT NULL AND u.use != '' AND u.use NOT LIKE 'none:%' AND u.used_at IS NULL) AS units_owing_use, (SELECT count(*) FROM object_hold AS h WHERE h.status = 'active') AS active_holds, (SELECT count(*) FROM object_finding AS f WHERE f.state = 'open') AS open_findings, coalesce((SELECT p._key FROM object_credit_pool AS p ORDER BY CASE WHEN p.pool_kind = 'rolling_5h' AND coalesce(p.remaining_pct, 100) >= 15 THEN 1 WHEN p.pool_kind = 'monthly_credit' AND coalesce(p.remaining_pct, 100) > 0 THEN 2 WHEN coalesce(p.remaining_pct, 100) >= 15 THEN 3 ELSE 4 END ASC, CASE WHEN p.pool_kind = 'monthly_credit' THEN coalesce(p.expires_at, '9999-12-31T23:59:59Z') ELSE '9999-12-31T23:59:59Z' END ASC, p.priority ASC, coalesce(p.remaining_pct, 100) DESC, p._key ASC LIMIT 1), '') AS top_credit_pool FROM object_intent AS i WHERE i.status IN ('draft', 'confirmed') ORDER BY i.amended_at ASC, i._key ASC"
+    b["functions"]["sql_write_set_overlap"]["sql"] = "SELECT a._key AS unit, b._key AS other_unit, coalesce(json_extract(a.intent, '$.native_key'), '') AS intent, coalesce(json_extract(b.intent, '$.native_key'), '') AS other_intent, a.state AS state, b.state AS other_state, x.value AS pattern FROM object_unit AS a JOIN json_each(a.write_set) AS x JOIN object_unit AS b ON a._key < b._key JOIN json_each(b.write_set) AS y WHERE a.state IN ('draft', 'ready', 'running', 'accepted', 'stopped') AND b.state IN ('draft', 'ready', 'running', 'accepted', 'stopped') AND coalesce(a.repository, '') = coalesce(b.repository, '') AND coalesce(json_extract(a.intent, '$.native_key'), '') <> coalesce(json_extract(b.intent, '$.native_key'), '') AND (x.value = y.value OR (x.value LIKE '%/**' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) OR (y.value LIKE '%/**' AND substr(x.value, 1, length(y.value) - 2) = substr(y.value, 1, length(y.value) - 2))) ORDER BY 1, 2, 7 LIMIT 50"
+    b["functions"]["sql_wave_exceptions"]["sql"] = "SELECT 'stopped' AS kind, u._key AS subject, coalesce(u.stop_cause, '') AS detail FROM object_unit AS u JOIN object_wave AS w ON w._key = :wave AND w.state != 'blocked' WHERE (json_extract(u.wave_ref, '$.native_key') = w._key OR (u.wave_ref IS NULL AND u.wave = w.number AND json_extract(u.intent, '$.native_key') = json_extract(w.intent, '$.native_key'))) AND u.state = 'stopped' UNION ALL SELECT 'ready_waiting', u._key, u.waits_on FROM object_unit AS u JOIN object_wave AS w ON w._key = :wave AND w.state != 'blocked' WHERE (json_extract(u.wave_ref, '$.native_key') = w._key OR (u.wave_ref IS NULL AND u.wave = w.number AND json_extract(u.intent, '$.native_key') = json_extract(w.intent, '$.native_key'))) AND u.state = 'ready' AND u.ready_at < ont_day(CAST((:now - 1800) AS INTEGER)) || 'T' || substr(printf('%d', 100 + (CAST((:now - 1800) AS INTEGER) % 86400) / 3600), 2) || ':' || substr(printf('%d', 100 + (CAST((:now - 1800) AS INTEGER) % 3600) / 60), 2) || ':' || substr(printf('%d', 100 + CAST((:now - 1800) AS INTEGER) % 60), 2) || 'Z' AND (u.waits_on IN ('start failed', 'no repository') OR substr(u.waits_on, 1, 13) IN ('run refused: ', 'tier over bar') OR substr(u.waits_on, 1, 20) = 'dependency dropped: ') UNION ALL SELECT 'merge_refused', u._key, m.outcome || ' ' || m._key FROM object_unit AS u JOIN object_wave AS w ON w._key = :wave AND w.state != 'blocked' JOIN object_merge AS m ON json_extract(m.unit, '$.native_key') = u._key WHERE (json_extract(u.wave_ref, '$.native_key') = w._key OR (u.wave_ref IS NULL AND u.wave = w.number AND json_extract(u.intent, '$.native_key') = json_extract(w.intent, '$.native_key'))) AND u.state = 'accepted' AND m.head = u.head AND m.status = 'closed' AND m.outcome IN ('conflict', 'check_failed', 'head_moved', 'review_missing', 'base_moved', 'needs_approval', 'held', 'failed') AND NOT EXISTS (SELECT 1 FROM object_merge AS m2 WHERE json_extract(m2.unit, '$.native_key') = u._key AND m2.head = u.head AND m2._key != m._key AND (m2.status != 'closed' OR m2.queued_at > m.queued_at OR (m2.queued_at = m.queued_at AND m2._key > m._key))) UNION ALL SELECT 'approve', u._key, u.approval_packet_digest FROM object_unit AS u JOIN object_wave AS w ON w._key = :wave AND w.state != 'blocked' WHERE (json_extract(u.wave_ref, '$.native_key') = w._key OR (u.wave_ref IS NULL AND u.wave = w.number AND json_extract(u.intent, '$.native_key') = json_extract(w.intent, '$.native_key'))) AND u.state = 'accepted' AND coalesce(u.guarded, 0) = 1 AND coalesce(u.approved_head, '') != coalesce(u.head, '') AND u.approval_packet_digest IS NOT NULL UNION ALL SELECT 'packet_missing', u._key, coalesce(u.head, '') FROM object_unit AS u JOIN object_wave AS w ON w._key = :wave AND w.state != 'blocked' WHERE (json_extract(u.wave_ref, '$.native_key') = w._key OR (u.wave_ref IS NULL AND u.wave = w.number AND json_extract(u.intent, '$.native_key') = json_extract(w.intent, '$.native_key'))) AND u.state = 'accepted' AND coalesce(u.guarded, 0) = 1 AND coalesce(u.approved_head, '') != coalesce(u.head, '') AND u.approval_packet_digest IS NULL UNION ALL SELECT 'amended_after_stop', u._key, u.stop_cause FROM object_unit AS u JOIN object_wave AS w ON w._key = :wave AND w.state != 'blocked' WHERE (json_extract(u.wave_ref, '$.native_key') = w._key OR (u.wave_ref IS NULL AND u.wave = w.number AND json_extract(u.intent, '$.native_key') = json_extract(w.intent, '$.native_key'))) AND u.state = 'draft' AND u.stop_cause IS NOT NULL UNION ALL SELECT 'effect_unguarded', u._key, coalesce(u.head, '') FROM object_unit AS u JOIN object_wave AS w ON w._key = :wave AND w.state != 'blocked' WHERE (json_extract(u.wave_ref, '$.native_key') = w._key OR (u.wave_ref IS NULL AND u.wave = w.number AND json_extract(u.intent, '$.native_key') = json_extract(w.intent, '$.native_key'))) AND u.state = 'accepted' AND u.class = 'effect' AND coalesce(u.guarded, 0) != 1 UNION ALL SELECT 'install_failed', u._key, i.outcome || ' ' || i._key FROM object_unit AS u JOIN object_wave AS w ON w._key = :wave AND w.state != 'blocked' JOIN object_merge AS m ON json_extract(m.unit, '$.native_key') = u._key JOIN object_install AS i ON i._key = json_extract(m.install, '$.native_key') WHERE (json_extract(u.wave_ref, '$.native_key') = w._key OR (u.wave_ref IS NULL AND u.wave = w.number AND json_extract(u.intent, '$.native_key') = json_extract(w.intent, '$.native_key'))) AND m.installed_at IS NOT NULL AND i.outcome IN ('failed', 'failed_restored') UNION ALL SELECT 'finding_open', f._key, u._key FROM object_unit AS u JOIN object_wave AS w ON w._key = :wave AND w.state != 'blocked' JOIN object_finding AS f ON (json_extract(f.unit, '$.native_key') = u._key OR (json_extract(f.subject, '$.object_type') = 'unit' AND json_extract(f.subject, '$.native_key') = u._key)) WHERE (json_extract(u.wave_ref, '$.native_key') = w._key OR (u.wave_ref IS NULL AND u.wave = w.number AND json_extract(u.intent, '$.native_key') = json_extract(w.intent, '$.native_key'))) AND f.state = 'open' AND (u.state = 'done' OR EXISTS (SELECT 1 FROM object_merge AS m WHERE json_extract(m.unit, '$.native_key') = u._key AND m.installed_at IS NOT NULL)) UNION ALL SELECT 'question_due', q._key, q.due_at FROM object_question AS q JOIN object_wave AS w ON w._key = :wave AND w.state != 'blocked' WHERE json_extract(q.wave, '$.native_key') = w._key AND q.state = 'open' AND q.due_at < ont_day(CAST(:now AS INTEGER)) || 'T' || substr(printf('%d', 100 + (CAST(:now AS INTEGER) % 86400) / 3600), 2) || ':' || substr(printf('%d', 100 + (CAST(:now AS INTEGER) % 3600) / 60), 2) || ':' || substr(printf('%d', 100 + CAST(:now AS INTEGER) % 60), 2) || 'Z' ORDER BY 1 ASC, 2 ASC, 3 ASC LIMIT 1000"
+    for fn_name in ("sql_ontology_governance_metrics", "sql_decisions_due"):
+        b["functions"].pop(fn_name, None)
+    b["action_types"]["ready_unit"]["submission_criteria"] = [
+        c for c in b["action_types"]["ready_unit"]["submission_criteria"]
+        if c["code"] != "objective_use_required"
+    ]
+    for g in b["grants"]:
+        if "role" not in g or g["role"] in ("lead", "rule"):
+            g["functions"] = [n for n in g["functions"] if n not in ("sql_ontology_governance_metrics", "sql_decisions_due")]
+    return b
+
+
+schema_56 = before_57(schema)
+schema_56_text = json.dumps(schema_56, indent=1, ensure_ascii=False) + "\n"
+assert hashlib.sha256(schema_56_text.encode()).hexdigest() == "49ff87703e10af03629a971b2c5d956a978ef48ab3a8801c6bb03c8736144a62", hashlib.sha256(schema_56_text.encode()).hexdigest()
+schema_55 = before_56(schema_56)
 schema_55_text = json.dumps(schema_55, indent=1, ensure_ascii=False) + "\n"
 assert hashlib.sha256(schema_55_text.encode()).hexdigest() == "f76a1cf9e526c05c575ef2b8edfb324a374c6f34cdc47606028c1d50acff9d8c", hashlib.sha256(schema_55_text.encode()).hexdigest()
 schema_54 = before_55(schema_55)
@@ -1520,7 +1541,7 @@ apply("take_wave", "x-take", {"wave": wave_x, "intent": intent_x, "session": "re
 
 def wave_unit(key, cls="plain", running=True, wave_n=7):
     u = oid("unit", key)
-    apply("add_unit", key + "-add", {"unit": u, "lane": "objective", "class": cls, "intent": intent_x, "objective": "A unit of wave 7.",
+    apply("add_unit", key + "-add", {"unit": u, "lane": "objective", "class": cls, "intent": intent_x, "objective": "A unit of wave 7.", "use": "rehearsal",
                                      "wave": wave_n, "repository": "owner/repo", "write_set": ["src/" + key + "/**"],
                                      "acceptance": [{"check": "./check", "kind": "invariant"}], "implementer": tier, "verifier": tier})
     apply("ready_unit", key + "-ready", {"unit": u, "intent": intent_x})
@@ -1598,7 +1619,7 @@ dispatch_grant = next(g for g in schema["grants"] if g.get("role") == "dispatch"
 assert "ready_unit" in dispatch_grant["actions"] and not {"add_unit", "approve_unit"} & set(dispatch_grant["actions"]), dispatch_grant
 
 y_draft = oid("unit", "y-draft")
-apply("add_unit", "y-draft-add", {"unit": y_draft, "lane": "objective", "class": "plain", "intent": intent_x, "objective": "A unit of wave 8.",
+apply("add_unit", "y-draft-add", {"unit": y_draft, "lane": "objective", "class": "plain", "intent": intent_x, "objective": "A unit of wave 8.", "use": "rehearsal",
                                   "wave": 8, "repository": "owner/repo", "write_set": ["src/y-draft/**"],
                                   "acceptance": [{"check": "./check", "kind": "invariant"}], "implementer": tier, "verifier": tier})
 apply("ready_unit", "y-draft-ready", {"unit": y_draft, "intent": intent_x}, role="dispatch")
@@ -1716,14 +1737,23 @@ inst_55 = ok(["schema", "install", str(SCHEMA_55)])["result"]
 assert inst_55["version"] == 55 and inst_55["breaking"] is False, inst_55
 assert migrate(54, 55)[:2] == (0, {"carried": 0, "already": 0, "without_role": 0})
 assert ok(["describe"])["schema"]["work"]["version"] == 55
-plan_56 = ok(["schema", "plan", str(SCHEMA)])
+SCHEMA_56 = STORE.parent / "work56.schema.json"
+SCHEMA_56.write_text(schema_56_text, encoding="utf-8")
+plan_56 = ok(["schema", "plan", str(SCHEMA_56)])
 assert plan_56["from"]["version"] == 55 and plan_56["to"]["version"] == 56 and plan_56["breaking"] is False and plan_56["uncovered"] == [], plan_56
 assert all(c["breaking"] is False and c["heads"] == 0 for c in plan_56["changes"]), plan_56
-inst_56 = ok(["schema", "install", str(SCHEMA)])["result"]
+inst_56 = ok(["schema", "install", str(SCHEMA_56)])["result"]
 assert inst_56["version"] == 56 and inst_56["breaking"] is False, inst_56
 assert migrate(55, 56)[:2] == (0, {"carried": 0, "already": 0, "without_role": 0})
-assert migrate(56, 57)[:2] == (2, {"status": "unknown_pair"})
 assert ok(["describe"])["schema"]["work"]["version"] == 56
+plan_57 = ok(["schema", "plan", str(SCHEMA)])
+assert plan_57["from"]["version"] == 56 and plan_57["to"]["version"] == 57 and plan_57["breaking"] is False and plan_57["uncovered"] == [], plan_57
+assert all(c["breaking"] is False and c["heads"] == 0 for c in plan_57["changes"]), plan_57
+inst_57 = ok(["schema", "install", str(SCHEMA)])["result"]
+assert inst_57["version"] == 57 and inst_57["breaking"] is False, inst_57
+assert migrate(56, 57)[:2] == (0, {"carried": 0, "already": 0, "without_role": 0})
+assert migrate(57, 58)[:2] == (2, {"status": "unknown_pair"})
+assert ok(["describe"])["schema"]["work"]["version"] == 57
 assert {k: fields_of(oid("unit", k)) for k in rows_49} == rows_49, rows_49
 assert not set(HANDOVER_50) & set(fields_of(wave_x)), fields_of(wave_x)
 
@@ -1813,7 +1843,7 @@ p2_stop = wave_unit("p2-stop", wave_n=22)
 apply("stop_unit", "p2-stop-stop", {"unit": p2_stop, "cause": "failed_check", "detail": "The check failed."})
 p2_acc = accepted_unit("p2-acc", "plain", False, wave_n=22)
 p2_draft = oid("unit", "p2-draft")
-apply("add_unit", "p2-draft-add", {"unit": p2_draft, "lane": "objective", "class": "plain", "intent": intent_x, "objective": "A draft of p2.",
+apply("add_unit", "p2-draft-add", {"unit": p2_draft, "lane": "objective", "class": "plain", "intent": intent_x, "objective": "A draft of p2.", "use": "rehearsal",
                                    "wave": 22, "repository": "owner/repo", "write_set": ["src/p2-draft/**"],
                                    "acceptance": [{"check": "./check", "kind": "invariant"}], "implementer": tier, "verifier": tier})
 assert fn("sql_wave_cap_room", {"mode": "standing", "line": "platform"}, None) == 1
@@ -1847,7 +1877,7 @@ lead_refused("open_wave", "d2-open", wave_p("rehearsal-d2", 42, ["dom/d2/**"], m
 apply("close_wave", "x-close", {"wave": wave_x, "reason": "Wave 7 ended."})
 assert fn("sql_wave_cap_room", {"mode": "standing", "line": "platform"}, None) == 1
 p5_a = oid("unit", "p5-a")
-apply("add_unit", "p5-a-add", {"unit": p5_a, "lane": "objective", "class": "plain", "intent": intent_x, "objective": "A unit of p5.",
+apply("add_unit", "p5-a-add", {"unit": p5_a, "lane": "objective", "class": "plain", "intent": intent_x, "objective": "A unit of p5.", "use": "rehearsal",
                                "wave": 25, "repository": "owner/repo", "write_set": ["src/p1/deep/a.rs"],
                                "acceptance": [{"check": "./check", "kind": "invariant"}], "implementer": tier, "verifier": tier})
 assert fn("sql_wave_paths_overlap", {"unit": p5_a}, None) == 1
@@ -2527,4 +2557,254 @@ apply("close_offload_archive", "w56-close-ok", {
 assert fields_of(a_live)["state"] == "closed"
 
 print("v56 ont-sql rehearsal: ok")
+
+# 32. work@57 (Wave 8): Top-3 hotspot rewrites + D1/D3/D5 + FX-1..FX-7 gates
+print("rehearsing work@57 (FX-1..FX-7 + 56->57 upgrade + SQLite parity)...")
+
+v57_mig_store = STORE.parent / "store-56-to-57"
+v57_mig_store.mkdir(parents=True, exist_ok=True)
+(v57_mig_store / "roles.json").write_bytes((STORE / "roles.json").read_bytes())
+SCHEMA_56 = STORE.parent / "work56.schema.json"
+SCHEMA_56.write_text(schema_56_text, encoding="utf-8")
+
+def ont_at(st, args, body=None, now=None, role_env="lead"):
+    cmd = [ONT, "--sql-store", str(st)]
+    if now is not None:
+        cmd += ["--now", str(now)]
+    cmd += args
+    env = dict(os.environ, ONT_ROLE=role_env) if role_env else dict(os.environ)
+    p = subprocess.run(cmd, input=(json.dumps(body) if body is not None else None), text=True, capture_output=True, env=env)
+    return p.returncode, json.loads(p.stdout)
+
+rc, out = ont_at(v57_mig_store, ["schema", "install", str(SCHEMA_56)])
+assert rc == 0 and out["result"]["version"] == 56, out
+rc, plan57 = ont_at(v57_mig_store, ["schema", "plan", str(SCHEMA)])
+assert rc == 0 and plan57["breaking"] is False and plan57["uncovered"] == [], plan57
+rc, inst57 = ont_at(v57_mig_store, ["schema", "install", str(SCHEMA)])
+assert rc == 0 and inst57["result"]["version"] == 57, inst57
+
+mig_ok = subprocess.run([str(SCHEMA.parent / "migrate"), str(v57_mig_store), "56", "57"], text=True, capture_output=True, env=dict(os.environ, ONT_BIN=ONT))
+assert mig_ok.returncode == 0 and json.loads(mig_ok.stdout) == {"carried": 0, "already": 0, "without_role": 0}, (mig_ok.returncode, mig_ok.stdout, mig_ok.stderr)
+mig_bad = subprocess.run([str(SCHEMA.parent / "migrate"), str(v57_mig_store), "57", "58"], text=True, capture_output=True, env=dict(os.environ, ONT_BIN=ONT))
+assert mig_bad.returncode == 2 and json.loads(mig_bad.stdout) == {"status": "unknown_pair"}, (mig_bad.returncode, mig_bad.stdout)
+
+# 32b. #1/#2/#3 SQLite parity: exact work@56 vs work@57 on a dedicated non-empty fixture covering ALL 10 wave exception kinds
+def ins_head(db, ot, key, fields):
+    wrapped = json.dumps({k: {"kind": "value", "value": v} for k, v in fields.items()})
+    cur = db.execute(
+        "INSERT INTO history(type, key, revision, source_revision, observed_at, fresh_until, change, coverage, fields, lineage, ingested_at, schema_version) "
+        "VALUES (?, ?, 'r1', 'r1', ?, ?, 'initial', 'complete', ?, '{}', ?, 57)",
+        (ot, key, NOW, NOW + 86400, wrapped, NOW),
+    )
+    db.execute(
+        "INSERT OR REPLACE INTO heads(type, key, fields, revision, sequence, scope, retracted) VALUES (?, ?, ?, 'r1', ?, '{}', 0)",
+        (ot, key, wrapped, cur.lastrowid),
+    )
+
+import sqlite3
+par_store = STORE.parent / "store-w57-parity"
+par_store.mkdir(parents=True, exist_ok=True)
+(par_store / "roles.json").write_bytes((STORE / "roles.json").read_bytes())
+rc, out = ont_at(par_store, ["schema", "install", str(SCHEMA)])
+assert rc == 0 and out["result"]["version"] == 57, out
+par_db = sqlite3.connect(str(par_store / "work.sqlite"))
+par_db.create_function("ont_day", 1, lambda ts: datetime.datetime.fromtimestamp(int(ts), datetime.timezone.utc).strftime("%Y-%m-%d"))
+par_ref = lambda t, k: {"object_type": t, "namespace": NS, "native_key": k}
+ins_head(par_db, "intent", "pi1", {"status": "confirmed", "outcome": "o1", "amended_at": utc(NOW - 500)})
+ins_head(par_db, "intent", "pi2", {"status": "draft", "outcome": "o2", "amended_at": utc(NOW - 400)})
+ins_head(par_db, "hold", "ph1", {"status": "active"})
+ins_head(par_db, "credit_pool", "pcp1", {"pool_kind": "monthly_credit", "remaining_pct": 50, "priority": 1, "expires_at": "2027-01-01T00:00:00Z"})
+ins_head(par_db, "wave", "pw1", {"number": 1, "state": "running", "intent": par_ref("intent", "pi1")})
+ins_head(par_db, "unit", "pu-ov1", {"lane": "objective", "state": "running", "intent": par_ref("intent", "pi1"), "wave_ref": par_ref("wave", "pw1"), "repository": "o/r", "write_set": ["src/a/**", "src/exact.rs"]})
+ins_head(par_db, "unit", "pu-ov2", {"lane": "objective", "state": "ready", "intent": par_ref("intent", "pi2"), "repository": "o/r", "write_set": ["src/a/b.rs", "src/exact.rs"]})
+ins_head(par_db, "unit", "pu-owing", {"lane": "objective", "state": "merged", "intent": par_ref("intent", "pi1"), "use": "real use"})
+ins_head(par_db, "unit", "pu-stop", {"state": "stopped", "stop_cause": "boom", "wave_ref": par_ref("wave", "pw1")})
+ins_head(par_db, "unit", "pu-rdy", {"state": "ready", "ready_at": utc(NOW - 3600), "waits_on": "start failed", "wave_ref": par_ref("wave", "pw1")})
+ins_head(par_db, "unit", "pu-app", {"state": "accepted", "guarded": 1, "head": "h1", "approved_head": "", "approval_packet_digest": "dig1", "wave_ref": par_ref("wave", "pw1")})
+ins_head(par_db, "unit", "pu-pkt", {"state": "accepted", "guarded": 1, "head": "h2", "approved_head": "", "wave_ref": par_ref("wave", "pw1")})
+ins_head(par_db, "unit", "pu-amd", {"state": "draft", "stop_cause": "prev stop", "wave_ref": par_ref("wave", "pw1")})
+ins_head(par_db, "unit", "pu-eff", {"state": "accepted", "class": "effect", "guarded": 0, "head": "h3", "wave_ref": par_ref("wave", "pw1")})
+ins_head(par_db, "unit", "pu-mref", {"state": "accepted", "guarded": 0, "class": "plain", "head": "h4", "wave_ref": par_ref("wave", "pw1")})
+ins_head(par_db, "merge", "pm-ref", {"unit": par_ref("unit", "pu-mref"), "head": "h4", "status": "closed", "outcome": "check_failed", "queued_at": utc(NOW - 100)})
+ins_head(par_db, "unit", "pu-done", {"state": "done", "wave_ref": par_ref("wave", "pw1")})
+ins_head(par_db, "install", "pins-f", {"outcome": "failed"})
+ins_head(par_db, "merge", "pm-ins", {"unit": par_ref("unit", "pu-done"), "install": par_ref("install", "pins-f"), "installed_at": utc(NOW - 50), "status": "closed", "outcome": "landed", "queued_at": utc(NOW - 60)})
+ins_head(par_db, "finding", "pf-unit", {"state": "open", "unit": par_ref("unit", "pu-done"), "severity": "urgent", "summary": "s1"})
+ins_head(par_db, "finding", "pf-subj", {"state": "open", "subject": par_ref("unit", "pu-done"), "severity": "act", "summary": "s2"})
+ins_head(par_db, "question", "pq-due", {"state": "open", "wave": par_ref("wave", "pw1"), "due_at": utc(NOW - 10), "text": "q"})
+ins_head(par_db, "question", "pq-eq", {"state": "open", "wave": par_ref("wave", "pw1"), "due_at": utc(NOW), "text": "q-boundary"})
+par_db.commit()
+
+for fn_name, params in [
+    ("sql_work_brief", {}),
+    ("sql_write_set_overlap", {}),
+    ("sql_wave_exceptions", {"wave": "pw1", "now": NOW}),
+]:
+    cur56 = par_db.execute(schema_56["functions"][fn_name]["sql"], params)
+    c56, r56 = [d[0] for d in cur56.description], [list(r) for r in cur56.fetchall()]
+    cur57 = par_db.execute(schema["functions"][fn_name]["sql"], params)
+    c57, r57 = [d[0] for d in cur57.description], [list(r) for r in cur57.fetchall()]
+    assert len(r56) > 0, (fn_name, "parity fixture must be non-empty")
+    assert c56 == c57 and r56 == r57, (fn_name, c56, c57, len(r56), len(r57), r56[:3], r57[:3])
+    if fn_name == "sql_wave_exceptions":
+        want_kinds = {"stopped", "ready_waiting", "approve", "packet_missing", "amended_after_stop", "effect_unguarded", "merge_refused", "install_failed", "finding_open", "question_due"}
+        assert {r[0] for r in r57} == want_kinds, {r[0] for r in r57}
+        assert not any(r[1] == "pq-eq" for r in r57), "question_due strict < boundary failed"
+    print(f"SQLite parity {fn_name}: {len(r56)}={len(r57)} rows, 0 diffs")
+par_db.close()
+
+# 32c. FX-5: D1 sql_ontology_governance_metrics empty window + literal §4.1 5-merge fixture (4/2/2/1/5000)
+d1_store = STORE.parent / "store-w57-d1"
+d1_store.mkdir(parents=True, exist_ok=True)
+(d1_store / "roles.json").write_bytes((STORE / "roles.json").read_bytes())
+rc, out = ont_at(d1_store, ["schema", "install", str(SCHEMA)])
+assert rc == 0 and out["result"]["version"] == 57, out
+
+def d1_fn(name, params, now=NOW, role="lead"):
+    rc, out = ont_at(d1_store, ["fn", name], {"parameters": params}, now=now, role_env=role)
+    assert rc == 0 and out.get("function") == name, (name, out)
+    return out
+
+empty_d1 = d1_fn("sql_ontology_governance_metrics", {"since": "2026-12-01T00:00:00Z", "until": "2026-12-10T00:00:00Z"})["answer"]
+assert len(empty_d1) == 6
+for row in empty_d1:
+    assert all(v is not None for v in row.values()), row
+    assert (row["denominator"], row["governed_ok"], row["unresolved_count"], row["exempt_count"], row["rate_bps"]) == (0, 0, 0, 0, -1), row
+
+d1_since_ts = int(datetime.datetime(2026, 12, 1, 0, 0, tzinfo=datetime.timezone.utc).timestamp())
+d1_mid_ts = d1_since_ts + 3600
+d1_until_ts = int(datetime.datetime(2026, 12, 10, 0, 0, tzinfo=datetime.timezone.utc).timestamp())
+d1_after_ts = d1_until_ts + 3600
+d1_db = sqlite3.connect(str(d1_store / "work.sqlite"))
+def ins_head(db, ot, key, fields):
+    wrapped = json.dumps({k: {"kind": "value", "value": v} for k, v in fields.items()})
+    cur = db.execute(
+        "INSERT INTO history(type, key, revision, source_revision, observed_at, fresh_until, change, coverage, fields, lineage, ingested_at, schema_version) "
+        "VALUES (?, ?, 'r1', 'r1', ?, ?, 'initial', 'complete', ?, '{}', ?, 57)",
+        (ot, key, NOW, NOW + 86400, wrapped, NOW),
+    )
+    db.execute(
+        "INSERT OR REPLACE INTO heads(type, key, fields, revision, sequence, scope, retracted) VALUES (?, ?, ?, 'r1', ?, '{}', 0)",
+        (ot, key, wrapped, cur.lastrowid),
+    )
+ins_head(d1_db, "decision", "dec-1", {"at": utc(d1_mid_ts), "subject": "s", "decided_by": "user", "status": "current"})
+ins_head(d1_db, "unit", "u-ok", {"lane": "objective", "state": "merged", "use": "real use", "merged_at": utc(d1_mid_ts), "used_at": utc(d1_mid_ts + 60)})
+ins_head(d1_db, "unit", "u-ex", {"lane": "objective", "state": "merged", "use": "none:internal", "merged_at": utc(d1_mid_ts)})
+ins_head(d1_db, "install", "ins-ok", {"started_at": utc(d1_mid_ts), "closed_at": utc(d1_mid_ts + 60), "outcome": "installed"})
+ins_head(d1_db, "install", "ins-ns", {"started_at": utc(d1_mid_ts), "outcome": "not_started"})
+# Exact FX-5 5-merge fixture: 2 landed before until, 1 landed after until, 1 conflict, 1 withdrawn -> 4/2/2/1/5000
+ins_head(d1_db, "merge", "m-l1", {"queued_at": utc(d1_mid_ts), "closed_at": utc(d1_mid_ts + 60), "outcome": "landed", "status": "closed"})
+ins_head(d1_db, "merge", "m-l2", {"queued_at": utc(d1_mid_ts + 10), "closed_at": utc(d1_mid_ts + 70), "outcome": "landed", "status": "closed"})
+ins_head(d1_db, "merge", "m-l3-late", {"queued_at": utc(d1_mid_ts + 20), "closed_at": utc(d1_after_ts), "outcome": "landed", "status": "closed"})
+ins_head(d1_db, "merge", "m-conflict", {"queued_at": utc(d1_mid_ts + 30), "closed_at": utc(d1_mid_ts + 90), "outcome": "conflict", "status": "closed"})
+ins_head(d1_db, "merge", "m-withdrawn", {"queued_at": utc(d1_mid_ts + 40), "closed_at": utc(d1_mid_ts + 100), "outcome": "withdrawn", "status": "closed"})
+ins_head(d1_db, "finding", "f-cl", {"state": "closed", "severity": "act", "first_seen_at": utc(d1_mid_ts), "ended_at": utc(d1_mid_ts + 60), "summary": "ok"})
+ins_head(d1_db, "finding", "f-pl", {"state": "planned", "severity": "info", "first_seen_at": utc(d1_mid_ts), "summary": "still planned"})
+ins_head(d1_db, "question", "q-ans", {"state": "answered", "asked_at": utc(d1_mid_ts), "answered_at": utc(d1_mid_ts + 60), "text": "q"})
+d1_db.commit()
+d1_db.close()
+
+pop_d1 = {r["metric"]: r for r in d1_fn("sql_ontology_governance_metrics", {"since": utc(d1_since_ts), "until": utc(d1_until_ts)}, now=d1_until_ts)["answer"]}
+assert (pop_d1["merge_landed"]["denominator"], pop_d1["merge_landed"]["governed_ok"], pop_d1["merge_landed"]["unresolved_count"], pop_d1["merge_landed"]["exempt_count"], pop_d1["merge_landed"]["rate_bps"]) == (4, 2, 2, 1, 5000), pop_d1["merge_landed"]
+assert (pop_d1["decisions_recorded"]["denominator"], pop_d1["decisions_recorded"]["rate_bps"]) == (1, 10000), pop_d1["decisions_recorded"]
+assert (pop_d1["unit_use_verified"]["denominator"], pop_d1["unit_use_verified"]["governed_ok"], pop_d1["unit_use_verified"]["exempt_count"]) == (1, 1, 1), pop_d1["unit_use_verified"]
+assert (pop_d1["install_succeeded"]["denominator"], pop_d1["install_succeeded"]["governed_ok"], pop_d1["install_succeeded"]["exempt_count"]) == (1, 1, 1), pop_d1["install_succeeded"]
+assert (pop_d1["finding_resolved"]["denominator"], pop_d1["finding_resolved"]["governed_ok"], pop_d1["finding_resolved"]["unresolved_count"]) == (2, 1, 1), pop_d1["finding_resolved"]
+assert (pop_d1["question_answered"]["denominator"], pop_d1["question_answered"]["governed_ok"]) == (1, 1), pop_d1["question_answered"]
+
+# 32d. FX-6: D3 ready_unit objective_use_required direct ont refusals & acceptances
+d3_intent = intent_x
+for idx, bad in enumerate([None, "", "none:", "none: "]):
+    u_bad = oid("unit", f"d3-bad-{idx}")
+    p = {"unit": u_bad, "lane": "objective", "class": "plain", "intent": d3_intent, "objective": "bad",
+         "repository": "owner/repo", "write_set": [f"src/d3b{idx}/**"], "acceptance": [{"check": "./c", "kind": "invariant"}],
+         "implementer": tier, "verifier": tier}
+    if bad is not None:
+        p["use"] = bad
+    apply("add_unit", f"d3-bad-add-{idx}", p)
+    expect_refused("ready_unit", f"d3-bad-rdy-{idx}", {"unit": u_bad, "intent": d3_intent}, "objective_use_required")
+for idx, good in enumerate(["real run proof", "none:internal schema refactor"]):
+    u_ok = oid("unit", f"d3-ok-{idx}")
+    apply("add_unit", f"d3-ok-add-{idx}", {
+        "unit": u_ok, "lane": "objective", "class": "plain", "intent": d3_intent, "objective": "ok",
+        "use": good, "repository": "owner/repo", "write_set": [f"src/d3o{idx}/**"],
+        "acceptance": [{"check": "./c", "kind": "invariant"}], "implementer": tier, "verifier": tier,
+    })
+    apply("ready_unit", f"d3-ok-rdy-{idx}", {"unit": u_ok, "intent": d3_intent})
+u_small = oid("unit", "d3-small")
+apply("add_unit", "d3-small-add", {
+    "unit": u_small, "lane": "small", "class": "plain", "origin": req_id, "objective": "small without use",
+    "repository": "owner/repo", "write_set": ["src/d3small/**"],
+    "acceptance": [{"check": "./c", "kind": "invariant"}], "implementer": tier, "verifier": tier,
+})
+apply("ready_unit", "d3-small-rdy", {"unit": u_small})
+
+# 32e. FX-3 + FX-4 + FX-7: D5 sql_decisions_due (205 Korean drain, fail-closed no-kind, escaping byte cap, future suppression)
+d5_store = STORE.parent / "store-w57-d5"
+d5_store.mkdir(parents=True, exist_ok=True)
+(d5_store / "roles.json").write_bytes((STORE / "roles.json").read_bytes())
+rc, out = ont_at(d5_store, ["schema", "install", str(SCHEMA)])
+assert rc == 0 and out["result"]["version"] == 57, out
+d5_db = sqlite3.connect(str(d5_store / "work.sqlite"))
+ko_text = "가나다라마바사아자차카타파하" * 10
+for i in range(205):
+    k = f"q-{i:03d}"
+    # Deliberately reverse due_at order relative to subject order so F1 catches any page-1 vs continuation mismatch.
+    ins_head(d5_db, "question", k, {"state": "open", "due_at": utc(NOW - 3600 - i), "asked_at": utc(NOW - 7200), "text": ko_text})
+# FX-7: future-starting suppression whose entire window ends within 24h -> expiring_24h, priority 3 (NOT expired_active)
+ins_head(d5_db, "suppression", "sp-future-24h", {"status": "active", "scope": "host", "target": "h1", "starts_at": utc(NOW + 3600), "until_at": utc(NOW + 7200), "reason": "short future"})
+d5_db.commit()
+d5_db.close()
+
+# FX-3: fail-closed when after_subject is passed without kind
+rc, fc = ont_at(d5_store, ["fn", "sql_decisions_due"], {"parameters": {"after_subject": "q-050"}}, now=NOW, role_env="lead")
+assert rc == 0 and fc["answer"] == [], fc
+
+# FX-3 + F1: full drain starting WITHOUT after_subject (page 1 omits cursor, pages 2+ pass last subject)
+seen = []
+cursor = None
+sizes = []
+while True:
+    params = {"kind": "question_due"} if cursor is None else {"kind": "question_due", "after_subject": cursor}
+    rc, pg = ont_at(d5_store, ["fn", "sql_decisions_due"], {"parameters": params}, now=NOW, role_env="lead")
+    assert rc == 0 and len(json.dumps(pg["answer"], ensure_ascii=False).encode("utf-8")) <= 65536, (rc, len(pg.get("answer", [])))
+    rows = pg["answer"]
+    sizes.append(len(rows))
+    seen.extend(r["subject"] for r in rows)
+    if len(rows) < 80:
+        break
+    cursor = rows[-1]["subject"]
+assert sizes == [80, 80, 45], sizes
+assert len(seen) == 205 and set(seen) == {f"q-{i:03d}" for i in range(205)}, (len(seen), len(set(seen)))
+
+# FX-7 assertion
+rc, sp_res = ont_at(d5_store, ["fn", "sql_decisions_due"], {"parameters": {"kind": "suppression_review"}}, now=NOW, role_env="lead")
+assert rc == 0 and len(sp_res["answer"]) == 1, sp_res
+sp_row = sp_res["answer"][0]
+assert sp_row["priority"] == 3 and sp_row["severity"] == "info" and sp_row["detail"].startswith("expiring_24h "), sp_row
+
+# FX-4: adversarial escaping fixture (80 rows with quotes, newlines, C0 control chars, 4-byte emoji, 100-byte subjects -> bytes <= 65,536)
+adv_store = STORE.parent / "store-w57-adv"
+adv_store.mkdir(parents=True, exist_ok=True)
+(adv_store / "roles.json").write_bytes((STORE / "roles.json").read_bytes())
+rc, out = ont_at(adv_store, ["schema", "install", str(SCHEMA)])
+assert rc == 0, out
+adv_db = sqlite3.connect(str(adv_store / "work.sqlite"))
+adv_text = '"\n\x01\x02\x03\x1f🚀' * 20
+for i in range(80):
+    subj = f"adv-{i:03d}-" + ("x" * 92)
+    assert len(subj.encode("utf-8")) == 100
+    ins_head(adv_db, "question", subj, {"state": "open", "due_at": utc(NOW - 3600), "asked_at": utc(NOW - 7200), "text": adv_text})
+adv_db.commit()
+adv_db.close()
+rc, adv_out = ont_at(adv_store, ["fn", "sql_decisions_due"], {"parameters": {"kind": "question_due"}}, now=NOW, role_env="lead")
+assert rc == 0 and len(adv_out["answer"]) == 80, adv_out
+adv_bytes = len(json.dumps(adv_out["answer"], ensure_ascii=False).encode("utf-8"))
+assert adv_bytes <= 65536, f"FX-4 byte cap exceeded: {adv_bytes}"
+adv_ascii_bytes = len(json.dumps(adv_out["answer"], ensure_ascii=True).encode("utf-8"))
+assert adv_ascii_bytes <= 65536, f"FX-4 ASCII-escaped byte cap exceeded: {adv_ascii_bytes}"
+print(f"FX-4 adversarial 80-row byte size: utf8={adv_bytes} B, ascii_escaped={adv_ascii_bytes} B (<= 65536 B)")
+
+print("v57 ont-sql rehearsal: ok")
+
 PY
