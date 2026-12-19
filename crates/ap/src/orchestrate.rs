@@ -7491,22 +7491,28 @@ impl Orchestrator {
     }
 
     /// Refresh `object_host` (`pc`) readings in PG17 every 5 minutes (`HOST_REFRESH_INTERVAL_SECONDS`)
-    /// following Palantir Apollo's intermittent-agent best-effort model. Uses a bounded `<=5s`
-    /// `tailscale ssh` probe, skips when `sql_check_host(host="pc")` reports an active hold, and
-    /// never fails or blocks `tick` when the PC is offline or sleeping.
+    /// following Palantir Apollo's intermittent-agent best-effort model. Advances the throttle
+    /// timestamp under the orchestrator lock and releases the lock before any store/network call
+    /// so `emit`/`rule` callers never wait on a probe. Total worst-case bound is ~20 s:
+    /// `store::host_active_holds` (10 s) + `tailscale ssh` probe (5 s) +
+    /// `check::record_host_readings` (5 s). Best-effort: failed applies, active holds, and offline
+    /// probes all consume the 5-minute window without failing or blocking `tick`.
+    /// Note: stored `available_mb` reports WSL `MemAvailable` only (matching `run/pc.rs` R76);
+    /// `ap check` placement additionally checks Windows free memory (`check.rs:841`).
     pub fn refresh_pc_host_if_due(&self, sys: &mut impl System, now: SystemTime) -> bool {
         if rustix::process::geteuid().as_raw() != 0 {
             return false;
         }
         self.refresh_pc_host_if_due_with(sys, now, |s, pc, scratch| {
             let env = s.environment();
+            let cwd = scratch.to_string_lossy();
             let cmd = format!(
                 "sh -c {} ap-orch-pc-probe",
                 crate::check::quote(PC_HOST_PROBE_SCRIPT)
             );
             let call = crate::deliver::SshCall {
                 env: &env,
-                cwd: "/",
+                cwd: &cwd,
                 ssh: &pc.ssh,
                 cmd: &cmd,
                 stdin: None,
@@ -7518,7 +7524,8 @@ impl Orchestrator {
     }
 
     /// Inner implementation of `refresh_pc_host_if_due` with an injectable probe for deterministic
-    /// unit tests (reachable, unreachable/offline, active hold, and cadence throttling).
+    /// unit tests (reachable, unreachable/offline, active hold, malformed output, transient get
+    /// failure, fail-open hold check, and cadence throttling).
     fn refresh_pc_host_if_due_with<S: System>(
         &self,
         sys: &mut S,
@@ -7526,18 +7533,27 @@ impl Orchestrator {
         probe: impl FnOnce(&mut S, &crate::check::Pc, &Path) -> Option<(bool, String, String)>,
     ) -> bool {
         let now_s = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        let Ok(_lock) = self.acquire_lock() else {
-            return false;
-        };
-        let Ok(mut state) = self.load_state() else {
-            return false;
-        };
-        if state
-            .last_pc_host_refresh_epoch
-            .is_some_and(|prev| now_s.saturating_sub(prev) < HOST_REFRESH_INTERVAL_SECONDS)
+        // Phase 1 (locked): check cadence and reserve the 5-minute slot, then release the lock
+        // before any store or network call so concurrent CLI commands never stall on a probe.
         {
-            return false;
+            let Ok(_lock) = self.acquire_lock() else {
+                return false;
+            };
+            let Ok(mut state) = self.load_state() else {
+                return false;
+            };
+            if state
+                .last_pc_host_refresh_epoch
+                .is_some_and(|prev| now_s.saturating_sub(prev) < HOST_REFRESH_INTERVAL_SECONDS)
+            {
+                return false;
+            }
+            state.last_pc_host_refresh_epoch = Some(now_s);
+            if self.save_state_atomic(&state).is_err() {
+                return false;
+            }
         }
+        // Phase 2 (unlocked): policy read -> hold check (10 s) -> probe (5 s) -> record (5 s).
         let Some(policy_path) = sys.policy_file() else {
             return false;
         };
@@ -7550,28 +7566,14 @@ impl Orchestrator {
         let Ok(Some(pc)) = crate::check::hosts(&policy) else {
             return false;
         };
+        let store_str = self.store_dir.to_string_lossy();
         // Honor active holds on `pc` via `sql_check_host` (Apollo suppression window).
         // An unreadable or absent function continues best-effort rather than wedging refresh.
-        if let Ok(reply) = orchestrate_ont_call(
-            sys,
-            &self.store_dir,
-            &["fn", "sql_check_host"],
-            &json!({ "parameters": { "host": "pc" } }),
-            PC_HOST_PROBE_TIMEOUT_MS,
-            None,
-        ) && let Ok(v) = serde_json::from_slice::<Value>(&reply.bytes)
-            && reply.success
-            && v["function"] == "sql_check_host"
-            && v["answer"]["active_holds"].as_u64().is_some_and(|n| n > 0)
+        if crate::store::host_active_holds(sys, Some(store_str.as_ref()), "pc").is_ok_and(|n| n > 0)
         {
             return false;
         }
-        let probed = probe(sys, &pc, &self.state_dir);
-        // Throttle subsequent attempts even when PC is offline/sleeping so `tick` never hammers
-        // a sleeping host on every interval.
-        state.last_pc_host_refresh_epoch = Some(now_s);
-        let _ = self.save_state_atomic(&state);
-        let Some((true, out, _)) = probed else {
+        let Some((true, out, _)) = probe(sys, &pc, &self.state_dir) else {
             return false;
         };
         let Some(first_line) = out.lines().next() else {
@@ -7582,42 +7584,13 @@ impl Orchestrator {
         };
         let observed_at = crate::run::stamp(now);
         let reading = crate::check::reading_of(&parsed, parsed.wsl_mb, &observed_at);
-        let host = crate::host::id("host", "pc");
-        let existing_decl = store_get_head_and_fields(sys, &self.store_dir, "host", "pc")
-            .ok()
-            .flatten()
-            .and_then(|(_, f)| {
-                let n = f["node"].as_str()?.to_owned();
-                let m = f["machine"].as_str()?.to_owned();
-                let d = f["declared_at"].as_str()?.to_owned();
-                Some((n, m, d))
-            });
-        let (node, machine, declared_at) =
-            existing_decl.unwrap_or((pc.ssh.clone(), "pc".to_owned(), observed_at.clone()));
-        let parameters = json!({
-            "host": host,
-            "node": node,
-            "machine": machine,
-            "declared_at": declared_at,
-            "cpus": reading.cpus,
-            "load_x100": reading.load_x100,
-            "available_mb": reading.available_mb,
-            "observed_at": reading.observed_at,
-        });
-        let actor = crate::store::Actor {
-            agent: "ap-orchestrate",
-            session: "host-refresh",
-            role: "dispatch",
-        };
-        let rid = format!("hr-pc-{now_s}");
-        let body = crate::store::body(&actor, "record_host_readings", rid, parameters);
-        store_effect_call(
+        crate::check::record_host_readings(
             sys,
-            &self.store_dir,
-            &["action", "apply", "--client", "ap"],
-            &body,
+            Some(store_str.as_ref()),
+            "ap-orchestrate",
+            &pc,
+            &reading,
         )
-        .is_ok()
     }
 
     /// Record a rule execution outcome and trip Automatic Pausing (`>=3` consecutive identical
@@ -8006,6 +7979,8 @@ mod tests {
     struct FakePcSystem {
         policy: Vec<u8>,
         active_holds: u64,
+        hold_fails: bool,
+        get_fails: bool,
         calls: Vec<(Vec<String>, Value)>,
     }
 
@@ -8027,6 +8002,8 @@ mod tests {
             Self {
                 policy,
                 active_holds,
+                hold_fails: false,
+                get_fails: false,
                 calls: Vec::new(),
             }
         }
@@ -8058,28 +8035,36 @@ mod tests {
         ) -> crate::host::Answer {
             self.calls.push((args.to_vec(), input.clone()));
             let resp = if args.starts_with(&["fn".to_owned(), "sql_check_host".to_owned()]) {
-                json!({
-                    "function": "sql_check_host",
-                    "answer": { "active_holds": self.active_holds }
-                })
+                if self.hold_fails {
+                    json!({ "status": "refused", "code": "store_busy" })
+                } else {
+                    json!({
+                        "function": "sql_check_host",
+                        "answer": { "active_holds": self.active_holds }
+                    })
+                }
             } else if args.starts_with(&["get".to_owned()]) {
-                json!({
-                    "status": "ok",
-                    "result": {
-                        "objects": [{
-                            "id": { "native_key": "pc" },
-                            "head": "rev-1",
-                            "observations": [{
-                                "revision": "rev-1",
-                                "fields": {
-                                    "node": { "kind": "value", "value": "ap-checks" },
-                                    "machine": { "kind": "value", "value": "pc" },
-                                    "declared_at": { "kind": "value", "value": "2026-11-22T10:22:02Z" }
-                                }
+                if self.get_fails {
+                    json!({ "status": "refused", "code": "store_busy" })
+                } else {
+                    json!({
+                        "status": "ok",
+                        "result": {
+                            "objects": [{
+                                "id": crate::host::id("host", "pc"),
+                                "head": "rev-1",
+                                "observations": [{
+                                    "revision": "rev-1",
+                                    "fields": {
+                                        "node": { "kind": "value", "value": "ap-checks" },
+                                        "machine": { "kind": "value", "value": "pc" },
+                                        "declared_at": { "kind": "value", "value": "2026-11-22T10:22:02Z" }
+                                    }
+                                }]
                             }]
-                        }]
-                    }
-                })
+                        }
+                    })
+                }
             } else if args.starts_with(&["action".to_owned(), "apply".to_owned()]) {
                 json!({
                     "status": "ok",
@@ -8124,10 +8109,7 @@ mod tests {
         assert_eq!(apply.1["role"], "dispatch");
         assert_eq!(apply.1["parameters"]["node"], "ap-checks");
         assert_eq!(apply.1["parameters"]["machine"], "pc");
-        assert_eq!(
-            apply.1["parameters"]["declared_at"],
-            "2026-11-22T10:22:02Z"
-        );
+        assert_eq!(apply.1["parameters"]["declared_at"], "2026-11-22T10:22:02Z");
         assert_eq!(apply.1["parameters"]["cpus"], 22);
         assert_eq!(apply.1["parameters"]["load_x100"], 4);
         assert_eq!(apply.1["parameters"]["available_mb"], 14_606);
@@ -8153,8 +8135,10 @@ mod tests {
         let mut sys_off = FakePcSystem::new(0);
         let offline = orch_off.refresh_pc_host_if_due_with(&mut sys_off, t0, |_, _, _| None);
         assert!(!offline);
-        let state_off = orch_off.load_state().unwrap();
-        assert_eq!(state_off.last_pc_host_refresh_epoch, Some(1_797_692_400));
+        assert_eq!(
+            orch_off.load_state().unwrap().last_pc_host_refresh_epoch,
+            Some(1_797_692_400)
+        );
         assert!(
             !sys_off
                 .calls
@@ -8162,7 +8146,7 @@ mod tests {
                 .any(|(a, _)| a.starts_with(&["action".to_owned(), "apply".to_owned()]))
         );
 
-        // 4. Active hold on `pc` skips probing without recording.
+        // 4. Active hold on `pc` skips probing and consumes the 5-minute window.
         let dir_held = UnitTempDir::new("pc-refresh-held");
         let orch_held = Orchestrator::with_store(&dir_held.0, "/fake/sql-store");
         let mut sys_held = FakePcSystem::new(1);
@@ -8173,12 +8157,56 @@ mod tests {
         });
         assert!(!held);
         assert!(!probed_held);
+        assert_eq!(
+            orch_held.load_state().unwrap().last_pc_host_refresh_epoch,
+            Some(1_797_692_400)
+        );
+
+        // 5. Probe returning non-zero exit or malformed 2-field line skips apply.
+        for (tag, result) in [
+            ("exit-false", (false, "22 0.04 14957308\n", "")),
+            ("malformed-2f", (true, "22 0.04\n", "")),
+        ] {
+            let dir_bad = UnitTempDir::new(tag);
+            let orch_bad = Orchestrator::with_store(&dir_bad.0, "/fake/sql-store");
+            let mut sys_bad = FakePcSystem::new(0);
+            let ok_bad = orch_bad.refresh_pc_host_if_due_with(&mut sys_bad, t0, |_, _, _| {
+                Some((result.0, result.1.to_owned(), result.2.to_owned()))
+            });
+            assert!(!ok_bad, "tag={tag}");
+            assert!(
+                !sys_bad
+                    .calls
+                    .iter()
+                    .any(|(a, _)| a.starts_with(&["action".to_owned(), "apply".to_owned()])),
+                "tag={tag}"
+            );
+        }
+
+        // 6. Refused `sql_check_host` fails open and still probes/records.
+        let dir_ho = UnitTempDir::new("pc-refresh-hold-open");
+        let orch_ho = Orchestrator::with_store(&dir_ho.0, "/fake/sql-store");
+        let mut sys_ho = FakePcSystem::new(0);
+        sys_ho.hold_fails = true;
+        let ok_ho = orch_ho.refresh_pc_host_if_due_with(&mut sys_ho, t0, |_, _, _| {
+            Some((true, "22 0.04 14957308\n".to_owned(), String::new()))
+        });
+        assert!(ok_ho);
+
+        // 7. Transient `get` failure aborts without calling `apply`.
+        let dir_gf = UnitTempDir::new("pc-refresh-get-fail");
+        let orch_gf = Orchestrator::with_store(&dir_gf.0, "/fake/sql-store");
+        let mut sys_gf = FakePcSystem::new(0);
+        sys_gf.get_fails = true;
+        let ok_gf = orch_gf.refresh_pc_host_if_due_with(&mut sys_gf, t0, |_, _, _| {
+            Some((true, "22 0.04 14957308\n".to_owned(), String::new()))
+        });
+        assert!(!ok_gf);
         assert!(
-            orch_held
-                .load_state()
-                .unwrap()
-                .last_pc_host_refresh_epoch
-                .is_none()
+            !sys_gf
+                .calls
+                .iter()
+                .any(|(a, _)| a.starts_with(&["action".to_owned(), "apply".to_owned()]))
         );
     }
 }
