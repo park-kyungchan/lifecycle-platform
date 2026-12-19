@@ -165,16 +165,30 @@ CLAUDE_EXHAUSTION_RE = re.compile(
 )
 
 CODEX_EXHAUSTION_RE = re.compile(
-    r"^\s*(?:error:\s*|openai error:\s*)?"
-    r"(?:"
-    r"you['’]ve hit your usage limit\b"
-    r"|usage_limit_reached\b"
-    r"|insufficient_quota\b"
-    r"|rate_limit_exceeded\b"
-    r"|.*\"(?:code|type)\"\s*:\s*\"(?:insufficient_quota|usage_limit_reached|rate_limit_exceeded)\""
-    r")",
-    re.I | re.M,
+    r"^(?:error:\s*|openai error:\s*)?"
+    r"(?:you['’]ve hit your usage limit\b|usage_limit_reached\b|insufficient_quota\b|rate_limit_exceeded\b)",
+    re.I,
 )
+
+
+def _codex_diag_is_exhausted(diag: str) -> bool:
+    for line in diag.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if CODEX_EXHAUSTION_RE.match(stripped):
+            return True
+        if stripped.startswith("{"):
+            try:
+                obj = json.loads(stripped)
+            except ValueError:
+                continue
+            if isinstance(obj, dict):
+                err = obj.get("error") if isinstance(obj.get("error"), dict) else obj
+                code = str(err.get("code") or err.get("type") or "").lower()
+                if code in ("insufficient_quota", "usage_limit_reached", "rate_limit_exceeded"):
+                    return True
+    return False
 
 
 def _read_head_text(path: Path, limit: int = 4096) -> str:
@@ -588,7 +602,7 @@ def main(argv: list[str] | None = None) -> int:
             ):
                 reasons.append("claude_weekly_limit" if exit_code != 3 else "claude_exhausted")
                 continue
-            if runtime == "codex" and (exit_code == 3 or CODEX_EXHAUSTION_RE.search(diag)):
+            if runtime == "codex" and (exit_code == 3 or _codex_diag_is_exhausted(diag)):
                 reasons.append("codex_5h_window" if exit_code != 3 else "codex_exhausted")
                 continue
             if runtime == "agy" and _is_opus_model(model) and (

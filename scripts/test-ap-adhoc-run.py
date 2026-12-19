@@ -108,9 +108,12 @@ out_path = sys.argv[sys.argv.index("-o") + 1]
 if "CODEX_LIMIT" in prompt:
     sys.stderr.write("You've hit your usage limit. Try again at 19:57Z.\\n")
     sys.exit(1)
+if "CODEX_JSON_LIMIT" in prompt:
+    sys.stderr.write('{"type":"error","error":{"code":"insufficient_quota"}}\\n')
+    sys.exit(1)
 if "CODEX_STDOUT_QUOTA_NONLIMIT" in prompt:
     sys.stdout.write("reviewing prompt mentioning quota exhaustion handling\\n")
-    sys.stderr.write("review quota exceeded handling\\ntry again at next stage\\n")
+    sys.stderr.write('review quota exceeded handling\\ntry again at next stage\\nReview fixture contains "code": "insufficient_quota".\\n')
     sys.exit(7)
 with open(out_path, "w", encoding="utf-8") as fh:
     fh.write("codex review ok\\n")
@@ -529,7 +532,28 @@ class ApAdhocRunTest(unittest.TestCase):
         s_cl_b = json.loads((self.runs / "cl-benign-out.run.json").read_text())
         self.assertEqual((s_cl_b["runtime"], s_cl_b["fallback_reason"]), ("claude", None))
 
-        # Codex stdout AND benign stderr mentioning "quota exceeded" / "try again at" must NOT trigger false-positive exhaustion fallback.
+        # Codex structured JSON error line MUST trigger fallback.
+        p_cx_json = self.t / "cx-json-limit.md"
+        p_cx_json.write_text("CODEX_JSON_LIMIT\n", encoding="utf-8")
+        r_cx_j = subprocess.run(
+            [
+                "python3", "-I", str(WRAPPER),
+                "--trace-id", "cx-json-lim",
+                "--runtime", "auto",
+                "--task", "review",
+                "--prompt-file", str(p_cx_json),
+                "--out", str(self.out),
+                "--runs-dir", str(self.runs),
+            ],
+            env=self.env(),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r_cx_j.returncode, 0, r_cx_j.stderr)
+        s_cx_j = json.loads((self.runs / "cx-json-lim.run.json").read_text())
+        self.assertEqual((s_cx_j["runtime"], s_cx_j["fallback_reason"]), ("agy", "claude_pick_exhausted->codex_5h_window"))
+
+        # Codex stdout AND benign stderr mentioning "quota exceeded" / "try again at" / prose JSON key must NOT trigger fallback.
         p_cx_stdout = self.t / "cx-stdout-quota.md"
         p_cx_stdout.write_text("CODEX_STDOUT_QUOTA_NONLIMIT\n", encoding="utf-8")
         r_cx_q = subprocess.run(
