@@ -33,7 +33,10 @@ fn work57_counts_and_grants_contract() {
 
     let fns = s["functions"].as_object().unwrap();
     assert_eq!(fns.len(), 47);
-    let sql_count = fns.values().filter(|f| f.get("kind").and_then(Value::as_str) == Some("sql")).count();
+    let sql_count = fns
+        .values()
+        .filter(|f| f.get("kind").and_then(Value::as_str) == Some("sql"))
+        .count();
     let prog_count = fns.len() - sql_count;
     assert_eq!((sql_count, prog_count), (43, 4));
 
@@ -73,8 +76,14 @@ fn work57_fx2_fx3_fx4_fx7_decisions_due_contract() {
         literals.push(&after[..end]);
         rest = &after[end + 1..];
     }
-    assert!(!sql.contains("workflow:"), "workflow: placeholder must be removed (FX-2)");
-    assert!(literals.len() >= 7, "expected >= 7 recommended_action literals, got {literals:?}");
+    assert!(
+        !sql.contains("workflow:"),
+        "workflow: placeholder must be removed (FX-2)"
+    );
+    assert!(
+        literals.len() >= 7,
+        "expected >= 7 recommended_action literals, got {literals:?}"
+    );
     for lit in literals {
         for part in lit.split("->") {
             let body = part.strip_prefix("action:").unwrap_or_else(|| {
@@ -91,14 +100,19 @@ fn work57_fx2_fx3_fx4_fx7_decisions_due_contract() {
 
     // FX-3: fail-closed continuation when after_subject is set without kind.
     assert!(
-        sql.contains("(:after_subject IS NULL OR (:kind IS NOT NULL AND d.subject > :after_subject))"),
+        sql.contains(
+            "(:after_subject IS NULL OR (:kind IS NOT NULL AND d.subject > :after_subject))"
+        ),
         "sql_decisions_due must fail closed when after_subject lacks kind (FX-3)"
     );
     assert!(sql.contains("LIMIT 80"));
 
     // FX-4: all 5 arms truncate detail to 64 chars (whitespace-normalized check).
     let norm: String = sql.split_whitespace().collect::<Vec<_>>().join(" ");
-    assert_eq!(norm.matches(", 1, 64 )").count() + norm.matches(", 1, 64)").count(), 5);
+    assert_eq!(
+        norm.matches(", 1, 64 )").count() + norm.matches(", 1, 64)").count(),
+        5
+    );
     assert!(!norm.contains(", 1, 80"));
 
     // FX-7: suppression future-window policy frozen in description and SQL.
@@ -126,7 +140,10 @@ fn work57_fx5_d1_governance_metrics_contract() {
     let s = schema();
     let d1 = &s["functions"]["sql_ontology_governance_metrics"];
     let sql = d1["sql"].as_str().unwrap();
-    assert!(sql.contains("outcome, '') = 'landed'"), "D1 must match merge.outcome = 'landed' (FX-5)");
+    assert!(
+        sql.contains("outcome, '') = 'landed'"),
+        "D1 must match merge.outcome = 'landed' (FX-5)"
+    );
     assert!(!sql.contains("outcome, '') = 'merged'"));
     assert!(sql.contains("outcome, '') = 'withdrawn'"));
     assert!(sql.contains("substr(u.use, 1, 5) != 'none:'"));

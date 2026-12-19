@@ -7027,7 +7027,13 @@ fn r61_the_page_and_its_digest_never_hold_the_packet() {
 #[test]
 fn fx6_ready_refuses_blank_and_whitespace_none_use_on_objective_draft() {
     let (mut f, _r) = fixture();
-    for bad_use in [json!("none:   "), json!("none:\t"), json!("   "), json!(""), Value::Null] {
+    for bad_use in [
+        json!("none:   "),
+        json!("none:\t"),
+        json!("   "),
+        json!(""),
+        Value::Null,
+    ] {
         let mut obj = f.unit("u-obj");
         obj["state"] = json!("draft");
         obj["lane"] = json!("objective");
@@ -7046,7 +7052,11 @@ fn fx6_ready_refuses_blank_and_whitespace_none_use_on_objective_draft() {
         obj.as_object_mut().unwrap().remove("page_digest");
         f.put("unit", "u-obj-blank", obj);
         let e = ready(&mut f, "u-obj-blank").unwrap_err();
-        assert_eq!(e.code.as_str(), "objective_use_required", "bad_use={bad_use}");
+        assert_eq!(
+            e.code.as_str(),
+            "objective_use_required",
+            "bad_use={bad_use}"
+        );
     }
     // Positive: small-lane unit without use is exempt; valid objective use passes objective_use_present.
     let mut sm = f.unit("u-obj");
