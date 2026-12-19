@@ -89,6 +89,10 @@ pub(crate) fn scan_silent_adhoc(dir: &Path, now: u64) -> Vec<(String, u64)> {
     silent
 }
 
+pub(crate) fn host_stale_severity(local_stale: bool) -> &'static str {
+    if local_stale { "act" } else { "info" }
+}
+
 pub(crate) fn detect(s: &mut impl System, now: u64) -> Reading {
     let mut r = Read::default();
 
@@ -160,8 +164,10 @@ pub(crate) fn detect(s: &mut impl System, now: u64) -> Reading {
     }
 
     // 3. Host observed_at freshness (local/pc >15m stale).
+    // PG17 `finding_severity` allows only `info | act | urgent` (never `warn`).
     if let Ok(hosts) = store::search_bulk(s, None, "host", vec![]) {
         let mut stale = Vec::new();
+        let mut local_stale = false;
         for (key, fields) in hosts {
             if !matches!(key.as_str(), "local" | "pc") {
                 continue;
@@ -172,14 +178,18 @@ pub(crate) fn detect(s: &mut impl System, now: u64) -> Reading {
                 .and_then(epoch);
             let age_s = obs_ts.map_or(u64::MAX, |t| now.saturating_sub(t));
             if age_s > HOST_STALE_SECONDS {
+                if key == "local" {
+                    local_stale = true;
+                }
                 stale.push(format!("{key}({}s)", age_s.min(99_999_999)));
             }
         }
         stale.sort();
         if !stale.is_empty() {
+            let sev = host_stale_severity(local_stale);
             r.signals.push(Signal::new(
                 "host_state_stale".into(),
-                "warn",
+                sev,
                 &format!(
                     "{} host(s) observed_at older than {HOST_STALE_SECONDS}s",
                     stale.len()
@@ -235,5 +245,14 @@ mod tests {
         assert_eq!(hits.len(), 1, "{hits:?}");
         assert_eq!(hits[0].0, "stalled.jsonl");
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn host_stale_severity_uses_only_valid_finding_enum_values() {
+        let allowed = ["info", "act", "urgent"];
+        assert_eq!(host_stale_severity(true), "act");
+        assert_eq!(host_stale_severity(false), "info");
+        assert!(allowed.contains(&host_stale_severity(true)));
+        assert!(allowed.contains(&host_stale_severity(false)));
     }
 }
