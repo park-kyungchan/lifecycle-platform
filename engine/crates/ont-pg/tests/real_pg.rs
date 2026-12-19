@@ -1099,3 +1099,72 @@ fn reader_role_reads_materialized_cte_view_only() {
     drop(admin);
     drop(db);
 }
+
+// spec: specs/ont/store-pg.md#R29
+// spec: specs/ont/store-pg.md#R40
+#[test]
+fn work55_plan_install_and_sql_functions() {
+    let Some(db) = database() else { return };
+    let v55_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../ontology/work.schema.json");
+    let v55_bytes = std::fs::read(&v55_path).unwrap();
+    let v55_schema = Schema::parse(&v55_bytes).unwrap();
+    let mut v56: serde_json::Value = serde_json::from_slice(&v55_bytes).unwrap();
+    v56["version"] = serde_json::json!(56);
+    v56["object_types"]["request"]["properties"]["pg_plan_probe"] = serde_json::json!({
+        "type": "string",
+        "required": false,
+        "description": "Additive test property for PG17 plan_schema and install_planned."
+    });
+    let v56_bytes = serde_json::to_vec(&v56).unwrap();
+    let mut v57 = v56.clone();
+    v57["version"] = serde_json::json!(57);
+    v57["object_types"]["request"]["properties"]
+        .as_object_mut()
+        .unwrap()
+        .remove("pg_plan_probe");
+    let v57_bytes = serde_json::to_vec(&v57).unwrap();
+
+    let domain = PgDomain {
+        name: "work".to_string(),
+        pg_schema: "work".to_string(),
+        reader_role: None,
+    };
+    let mut store =
+        PgStore::open(PgStoreConfig::with_domains(db.wire(), vec![domain]).unwrap()).unwrap();
+    store.install_schema(&v55_bytes, &install()).unwrap();
+    // Execute both new work@55 SQL functions directly on real PG17.
+    let mut conn = db.conn();
+    for fn_name in ["sql_forest_brief", "sql_orchestrator_queue"] {
+        let def = &v55_schema.functions[fn_name];
+        let translated = translate_select(&v55_schema, "work", &def.sql, &[]).unwrap();
+        let rows = conn.query(&translated.sql, &[]).unwrap();
+        if fn_name == "sql_forest_brief" {
+            assert_eq!(rows.rows.len(), 1, "{fn_name}: {}", translated.sql);
+        }
+    }
+    drop(conn);
+    // Additive v55 -> v56 plans and installs atomically without SQLite backup.
+    let plan = store.plan_schema(&v56_bytes).unwrap();
+    assert!(!plan.breaking && plan.uncovered.is_empty());
+    assert_eq!(plan.from.as_ref().map(|f| f.version), Some(55));
+    assert_eq!(plan.to.version, 56);
+    let planned = store.install_planned(&v56_bytes, &install()).unwrap();
+    assert!(planned.changed && !planned.backed_up && planned.pin.version == 56);
+    // Re-installing the exact same bytes is a no-op.
+    let noop = store.install_planned(&v56_bytes, &install()).unwrap();
+    assert!(!noop.changed && noop.pin.version == 56);
+    // Breaking v56 -> v57 fails closed with store_failure.
+    assert_eq!(
+        store.plan_schema(&v57_bytes).unwrap_err().code,
+        "store_failure"
+    );
+    assert_eq!(
+        store
+            .install_planned(&v57_bytes, &install())
+            .unwrap_err()
+            .code,
+        "store_failure"
+    );
+    drop(store);
+    drop(db);
+}

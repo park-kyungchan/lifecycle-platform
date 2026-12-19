@@ -20,6 +20,7 @@ use ont_sql::{
     HEADS_BY_KEYS_MAX, Head, HeadAccess, HeadWithRow, HistoryRow, Install, InstallProvenance,
     LoggedAction, MAX_LOGGED_ANSWER_BYTES, MAX_SELECT_ROWS, ObjectViewRow, Plan, Planned, Refusal,
     RefusedAction, RefusedActionsQuery, SelectRefusal, SelectRows, SqlCell, StoreBackend, fold,
+    plan_non_breaking,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -286,6 +287,56 @@ struct Latest {
     version: i64,
     sha256: String,
     bytes: Vec<u8>,
+}
+
+/// Read the latest `schema_installs` row including `source_path` for `plan_schema` / `install_planned`.
+fn latest_for_plan(
+    conn: &mut PgConn,
+    s: &str,
+) -> Result<Option<(Latest, Option<String>)>, PgError> {
+    let bad = || PgError::client("schema_installs row does not decode");
+    let rows = conn.query_raw_formats(
+        &format!(
+            "SELECT version, sha256, bytes, source_path FROM {s}.schema_installs ORDER BY version DESC LIMIT 1"
+        ),
+        &[],
+        &[0, 0, 1, 0],
+    )?;
+    let Some(row) = rows.rows.first() else {
+        return Ok(None);
+    };
+    let version = row
+        .first()
+        .and_then(|v| v.as_deref())
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .and_then(|t| t.parse::<i64>().ok())
+        .ok_or_else(bad)?;
+    let sha256 = row
+        .get(1)
+        .and_then(|v| v.as_deref())
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .map(str::to_string)
+        .ok_or_else(bad)?;
+    let raw_bytes = row.get(2).and_then(|v| v.as_deref()).ok_or_else(bad)?;
+    let bytes = if rows.format_codes.get(2).copied() == Some(1) {
+        raw_bytes.to_vec()
+    } else {
+        let text = std::str::from_utf8(raw_bytes).map_err(|_| bad())?;
+        bytea_bytes(text).ok_or_else(bad)?
+    };
+    let source_path = row
+        .get(3)
+        .and_then(|v| v.as_deref())
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .map(str::to_string);
+    Ok(Some((
+        Latest {
+            version,
+            sha256,
+            bytes,
+        },
+        source_path,
+    )))
 }
 
 fn latest_install(conn: &mut PgConn, s: &str, with_bytes: bool) -> Result<Option<Latest>, PgError> {
@@ -631,6 +682,198 @@ impl PgStore {
             }
         }
     }
+
+    /// Compute the plan for a non-breaking candidate schema on PostgreSQL (R29).
+    /// Breaking changes fail closed with `store_failure`.
+    pub fn plan_schema(&self, bytes: &[u8]) -> Result<Plan, Refusal> {
+        let candidate = Schema::parse(bytes).map(|s| s.domain).unwrap_or_default();
+        let Some(domain) = self.config.domain(&candidate).cloned() else {
+            return Err(refusal("unknown_domain"));
+        };
+        let checked = Schema::check_bytes(bytes, &other_types(&self.set, &candidate))
+            .map_err(schema_refusal)?;
+        self.set
+            .with_domain(checked.clone())
+            .map_err(schema_refusal)?;
+        let pin = checked.pin().clone();
+        if self.set.pin(&candidate).is_none() {
+            return Ok(Plan {
+                domain: candidate,
+                from: None,
+                to: ont_sql::PlanPin {
+                    version: pin.version,
+                    sha256: pin.sha256,
+                },
+                breaking: false,
+                changes: Vec::new(),
+                uncovered: Vec::new(),
+            });
+        }
+        self.ready()?;
+        let s = quoted(&domain.pg_schema);
+        let mut c = self.conn.try_borrow_mut().map_err(|_| failure())?;
+        let latest = latest_for_plan(&mut c, &s).map_err(pg)?;
+        match latest {
+            None => Ok(Plan {
+                domain: candidate,
+                from: None,
+                to: ont_sql::PlanPin {
+                    version: pin.version,
+                    sha256: pin.sha256,
+                },
+                breaking: false,
+                changes: Vec::new(),
+                uncovered: Vec::new(),
+            }),
+            Some((row, _)) => {
+                let from_v = u64::try_from(row.version).map_err(|_| failure())?;
+                plan_non_breaking(&candidate, from_v, &row.sha256, &row.bytes, &checked)
+            }
+        }
+    }
+
+    /// Install a non-breaking candidate schema on PostgreSQL in one transaction (R29).
+    /// Breaking changes fail closed with `store_failure` before executing DDL.
+    pub fn install_planned(&mut self, bytes: &[u8], install: &Install) -> Result<Planned, Refusal> {
+        let candidate = Schema::parse(bytes).map(|s| s.domain).unwrap_or_default();
+        let Some(domain) = self.config.domain(&candidate).cloned() else {
+            return Err(refusal("unknown_domain"));
+        };
+        let checked = Schema::check_bytes(bytes, &other_types(&self.set, &candidate))
+            .map_err(schema_refusal)?;
+        let next = self
+            .set
+            .with_domain(checked.clone())
+            .map_err(schema_refusal)?;
+        let ddl = install_ddl(
+            checked.schema(),
+            &domain.pg_schema,
+            domain.reader_role.as_deref(),
+        )?;
+        self.ready()?;
+        let pin = checked.pin().clone();
+        let has_table = self.set.pin(&candidate).is_some();
+        let s = quoted(&domain.pg_schema);
+        let mut c = self.conn.try_borrow_mut().map_err(|_| failure())?;
+        let run = (|| -> Result<(Plan, bool), Refusal> {
+            c.batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED")
+                .map_err(pg)?;
+            c.batch_execute(&format!("SET LOCAL lock_timeout = {LOCK_TIMEOUT_MS}"))
+                .map_err(pg)?;
+            if has_table {
+                c.batch_execute(&format!("LOCK TABLE {s}.schema_installs IN EXCLUSIVE MODE"))
+                    .map_err(pg)?;
+            }
+            let latest = if has_table {
+                latest_for_plan(&mut c, &s).map_err(pg)?
+            } else {
+                None
+            };
+            let plan = match latest {
+                Some((row, source_path)) => {
+                    if row.sha256 == pin.sha256 {
+                        let p = Plan {
+                            domain: candidate.clone(),
+                            from: Some(ont_sql::PlanPin {
+                                version: u64::try_from(row.version).map_err(|_| failure())?,
+                                sha256: row.sha256,
+                            }),
+                            to: ont_sql::PlanPin {
+                                version: pin.version,
+                                sha256: pin.sha256.clone(),
+                            },
+                            breaking: false,
+                            changes: Vec::new(),
+                            uncovered: Vec::new(),
+                        };
+                        return Ok((p, false));
+                    }
+                    if to_i64(pin.version)? <= row.version {
+                        return Err(refusal("schema_version_conflict"));
+                    }
+                    if source_path.is_some() && install.source_path.is_none() {
+                        return Err(refusal("install_requires_commit"));
+                    }
+                    let from_v = u64::try_from(row.version).map_err(|_| failure())?;
+                    plan_non_breaking(&candidate, from_v, &row.sha256, &row.bytes, &checked)?
+                }
+                None => Plan {
+                    domain: candidate.clone(),
+                    from: None,
+                    to: ont_sql::PlanPin {
+                        version: pin.version,
+                        sha256: pin.sha256.clone(),
+                    },
+                    breaking: false,
+                    changes: Vec::new(),
+                    uncovered: Vec::new(),
+                },
+            };
+            for statement in &ddl {
+                c.batch_execute(statement).map_err(pg)?;
+            }
+            if !has_table {
+                c.batch_execute(&format!("LOCK TABLE {s}.schema_installs IN EXCLUSIVE MODE"))
+                    .map_err(pg)?;
+            }
+            let plan_sha = plan.sha256();
+            let text = |v: &Option<String>| match v {
+                Some(t) => PgParam::text(t.clone()),
+                None => PgParam::null(OID_TEXT),
+            };
+            c.execute(
+                &format!("INSERT INTO {s}.schema_installs(version,sha256,bytes,installed_at,source_repository,source_commit,source_path,principal,host,role,client,plan_sha256,request) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)"),
+                &[
+                    PgParam::int8(to_i64(pin.version)?),
+                    PgParam::text(pin.sha256.to_ascii_lowercase()),
+                    PgParam::bytea(bytes),
+                    PgParam::int8(to_i64(install.installed_at)?),
+                    text(&install.source_repository),
+                    text(&install.source_commit),
+                    text(&install.source_path),
+                    text(&install.principal),
+                    text(&install.host),
+                    text(&install.role),
+                    text(&install.client),
+                    PgParam::text(plan_sha),
+                    text(&install.request),
+                ],
+            )
+            .map_err(pg)?;
+            Ok((plan, true))
+        })();
+        c.clear_prepared();
+        match run {
+            Ok((plan, true)) => {
+                c.commit().map_err(pg)?;
+                drop(c);
+                self.set = next;
+                Ok(Planned {
+                    pin,
+                    changed: true,
+                    plan,
+                    migrated: 0,
+                    backed_up: false,
+                })
+            }
+            Ok((plan, false)) => {
+                c.rollback().map_err(pg)?;
+                drop(c);
+                self.set = next;
+                Ok(Planned {
+                    pin,
+                    changed: false,
+                    plan,
+                    migrated: 0,
+                    backed_up: false,
+                })
+            }
+            Err(e) => {
+                let _ = c.rollback();
+                Err(e)
+            }
+        }
+    }
 }
 
 /// Inside a transaction: the set to use when the latest install of
@@ -715,18 +958,18 @@ impl StoreBackend for PgStore {
     fn install_schema(&mut self, bytes: &[u8], install: &Install) -> Result<SchemaPin, Refusal> {
         PgStore::install_schema(self, bytes, install)
     }
-    /// No plan on this backend yet (R29): `store_failure`.
-    fn plan_schema(&self, _bytes: &[u8]) -> Result<Plan, Refusal> {
-        Err(failure())
+    /// Compute a non-breaking schema plan on PostgreSQL (R29); breaking changes fail closed.
+    fn plan_schema(&self, bytes: &[u8]) -> Result<Plan, Refusal> {
+        PgStore::plan_schema(self, bytes)
     }
-    /// No plan on this backend yet (R29): `store_failure`.
+    /// Install a non-breaking schema on PostgreSQL in one transaction (R29); breaking changes fail closed.
     fn install_planned(
         &mut self,
-        _bytes: &[u8],
-        _install: &Install,
+        bytes: &[u8],
+        install: &Install,
         _backup: Option<&Path>,
     ) -> Result<Planned, Refusal> {
-        Err(failure())
+        PgStore::install_planned(self, bytes, install)
     }
 }
 

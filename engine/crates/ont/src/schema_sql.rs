@@ -244,9 +244,8 @@ pub(crate) fn install(
     // Cutover / soak freeze guards run before files_only so callers see the freeze refusal on both backends.
     store.check_not_frozen()?;
     let candidate_domain = Schema::parse(&bytes).ok().map(|s| s.domain);
+    // Check cutover / soak freeze guards on both backends before any DDL or backup file.
     store.check_schema_not_frozen(candidate_domain.as_deref())?;
-    // store-pg.md R40: no install on PostgreSQL yet, before any file.
-    store.files_only()?;
     let identity = crate::principal::engine_identity()?;
     // Taken before the commit: nothing after the install can fail the
     // answer of a committed install.
@@ -263,11 +262,11 @@ pub(crate) fn install(
         plan_sha256: None,
         request: accepted_by.map(str::to_string),
     };
-    // Only a domain that has a file is copied before its install.
+    // Only a SQLite domain file is copied before its install; PG17 backups are pg_dump's outside the engine.
     let domain = candidate_domain.filter(|d| store.domains().contains(&d.as_str()));
     let target = match &domain {
-        Some(d) => Some(backup_target(&store, d)?),
-        None => None,
+        Some(d) if !store.is_pg() => Some(backup_target(&store, d)?),
+        _ => None,
     };
     // A target or sidecar there before the install is left as found (R15).
     let found = target.as_deref().is_some_and(found_with_sidecars);

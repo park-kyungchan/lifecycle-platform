@@ -1340,15 +1340,15 @@ fn refuses_backup_and_plans() {
         "unknown_domain"
     );
     assert_eq!(
-        store.plan_schema(&corpus_bytes()).unwrap_err().code,
-        "store_failure"
+        store.plan_schema(&work_bytes()).unwrap_err().code,
+        "unknown_domain"
     );
     assert_eq!(
         store
-            .install_planned(&corpus_bytes(), &Install::default(), None)
+            .install_planned(&work_bytes(), &Install::default())
             .unwrap_err()
             .code,
-        "store_failure"
+        "unknown_domain"
     );
 }
 

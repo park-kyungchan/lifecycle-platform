@@ -578,9 +578,7 @@ fn schema_install_on_pg_is_store_failure() {
     let before = listing(&t.dir());
     let step = json!({"action_type":"create_tag","parameters":{"label":"a"}});
     let scenario = json!({"domain":"work","steps":[step],"schema":file});
-    let calls: [(&[&str], Value); 5] = [
-        (&["schema", "install", &file], json!({})),
-        (&["schema", "plan", &file], json!({})),
+    let calls: [(&[&str], Value); 3] = [
         (&["backup"], json!({})),
         (&["scenario"], scenario),
         (&["scenario"], json!({"domain":"work","steps":[step]})),

@@ -124,10 +124,14 @@ impl Store {
         check_schema_freeze(&self.dir, domain).map_err(flag_failure)
     }
 
+    /// True when this store directory is backed by PostgreSQL (`backend.json`).
+    pub(crate) fn is_pg(&self) -> bool {
+        matches!(&self.backend, Backend::Pg(_))
+    }
+
     /// A command that writes files of the directory beside the domain files
-    /// (`ont schema install`, `ont backup`, `ont scenario`) runs on SQLite
-    /// only: on PostgreSQL it answers `store_failure` before any effect
-    /// (`specs/ont/store-pg.md` R29, R40).
+    /// (`ont backup`, `ont scenario`) runs on SQLite only: on PostgreSQL it
+    /// answers `store_failure` before any effect (`specs/ont/store-pg.md` R29, R40).
     #[track_caller]
     pub(crate) fn files_only(&self) -> Result<(), Failure> {
         match &self.backend {
@@ -252,7 +256,7 @@ impl StoreBackend for Store {
         check_schema_freeze(&self.dir, domain.as_deref())?;
         match &mut self.backend {
             Backend::Sql(s) => StoreBackend::install_planned(s, bytes, install, backup),
-            Backend::Pg(p) => p.install_planned(bytes, install, backup),
+            Backend::Pg(p) => StoreBackend::install_planned(p, bytes, install, backup),
         }
     }
 }
