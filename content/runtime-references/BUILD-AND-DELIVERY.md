@@ -19,7 +19,7 @@ Read when building/testing on this host, pushing a branch, managing a PR, mergin
 
 Every stage and session runs checks and Cargo commands via `ap check <worktree>` (`specs/ap/check.md`), never bare `./check` or direct `cargo` on the 2-vCPU host:
 
-- Whole check: `ap check <worktree> --timeout 2700` (defaults to `./check`). Routes to the PC check host when configured, synced, and free; else queues on `/var/lib/agent-platform/build.lock` with standard Cargo profile env.
+- Whole check: `ap check <worktree> --timeout 2700` (defaults to `./check`). Gates PC via `sql_check_host`, else queues on `/var/lib/agent-platform/build.lock` with standard Cargo env.
 - Scoped modes / Cargo: `ap check <worktree> -- ./check <mode>` or `ap check <worktree> -- cargo test --locked -p ap --test <suite>`:
   - `lifecycle-platform`: `./check`, `content` (no Rust), `python`, `lint`, `test`, `engine`.
   - `academy-platform`: `./check`, `python`, `typescript`, `rust`.
@@ -37,7 +37,7 @@ Every stage and session runs checks and Cargo commands via `ap check <worktree>`
 
 ## 4. Pull request, review and merge
 
-- Never force-push; repairs are new commits. Bind reviews to one head SHA: verify `gh pr view <pr> --json headRefOid` and `gh pr checks <pr> --required`, then `gh pr merge <pr> --repo <owner/repo> --merge --match-head-commit <reviewed head>`.
+- Never force-push. Verify `gh pr view <pr> --json headRefOid` and `gh pr checks <pr> --required`, then `ap merge request` (`specs/ap/merge.md`) or `gh pr merge <pr> --repo <owner/repo> --merge --match-head-commit <sha>`.
 - Read all review threads; only the designated owner resolves them. Post-merge: `git -C <main checkout> fetch origin`, remove only your own merged worktree (no `--force`) and branch.
 - Rulesets require `lead-review` beside `rust` (`ap unit run` posts it at merge). `plain` units merge on verifier accept; `contract` units auto-approve unless touching guarded paths (`specs/ap/unit-run.md` R46–R48); guarded heads and `effect` units wait for Lead `ap unit approve` / `reject`.
 
