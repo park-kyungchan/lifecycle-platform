@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
+import datetime
 import fcntl
 import hashlib
 import hmac
@@ -185,13 +186,39 @@ def next_push_state(delta_hash: str, last_state: dict[str, Any] | None, now_epoc
     }
 
 
+def _valid_utc_date(val: Any) -> bool:
+    if not isinstance(val, str) or not _UTC_DATE_RE.fullmatch(val):
+        return False
+    try:
+        datetime.date.fromisoformat(val)
+    except ValueError:
+        return False
+    return True
+
+
+def _valid_legacy_or_base_fields(data: dict[str, Any], *, require_present: bool) -> bool:
+    has_hash = "delta_hash" in data
+    has_pushed = "pushed_at" in data
+    if require_present and not (has_hash and has_pushed):
+        return False
+    if has_hash:
+        h = data["delta_hash"]
+        if not isinstance(h, str) or not h:
+            return False
+    if has_pushed:
+        p = data["pushed_at"]
+        if isinstance(p, bool) or not isinstance(p, int) or p < 0:
+            return False
+    return True
+
+
 def load_push_state(state_file: pathlib.Path) -> tuple[dict[str, Any] | None, str | None]:
     """Load state file distinguishing absent/legacy migration from corrupt budget state."""
     try:
         raw = state_file.read_text(encoding="utf-8")
     except FileNotFoundError:
         return None, None
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return None, "corrupt_state_file"
     try:
         data = json.loads(raw)
@@ -202,14 +229,17 @@ def load_push_state(state_file: pathlib.Path) -> tuple[dict[str, Any] | None, st
     has_date = "daily_date" in data
     has_count = "daily_count" in data
     if not has_date and not has_count:
+        if not _valid_legacy_or_base_fields(data, require_present=True):
+            return None, "corrupt_state_file"
         return data, None
     if has_date != has_count:
         return None, "corrupt_state_file"
-    d = data.get("daily_date")
-    c = data.get("daily_count")
-    if not isinstance(d, str) or not _UTC_DATE_RE.fullmatch(d):
+    if not _valid_utc_date(data.get("daily_date")):
         return None, "corrupt_state_file"
+    c = data.get("daily_count")
     if isinstance(c, bool) or not isinstance(c, int) or c < 0:
+        return None, "corrupt_state_file"
+    if not _valid_legacy_or_base_fields(data, require_present=False):
         return None, "corrupt_state_file"
     return data, None
 
@@ -222,6 +252,11 @@ def write_state_atomic(state_file: pathlib.Path, state: dict[str, Any]) -> None:
         fh.flush()
         os.fsync(fh.fileno())
     os.replace(tmp, state_file)
+    dir_fd = os.open(str(state_file.parent), os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
 
 
 @contextmanager

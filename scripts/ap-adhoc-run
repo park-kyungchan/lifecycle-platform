@@ -159,16 +159,21 @@ def _read_tail_text(path: Path, limit: int = 8192) -> str:
         return ""
 
 
+CLAUDE_EXHAUSTION_RE = re.compile(
+    r"^\s*(?:error:\s*)?you['’]ve hit your (?:weekly |usage )?limit\b",
+    re.I | re.M,
+)
+
 CODEX_EXHAUSTION_RE = re.compile(
+    r"^\s*(?:error:\s*|openai error:\s*)?"
     r"(?:"
-    r"you['’]ve hit your usage limit"
-    r"|usage_limit_reached"
-    r"|insufficient_quota"
-    r"|quota\s+(?:exceeded|exhausted)"
-    r"|rate[\s_-]limit(?:ed|\s+(?:exceeded|reached))"
-    r"|try again at\b"
+    r"you['’]ve hit your usage limit\b"
+    r"|usage_limit_reached\b"
+    r"|insufficient_quota\b"
+    r"|rate_limit_exceeded\b"
+    r"|.*\"(?:code|type)\"\s*:\s*\"(?:insufficient_quota|usage_limit_reached|rate_limit_exceeded)\""
     r")",
-    re.I,
+    re.I | re.M,
 )
 
 
@@ -578,10 +583,8 @@ def main(argv: list[str] | None = None) -> int:
                 break
             if runtime == "claude" and (
                 exit_code == 3
-                or _is_exhausted_text(
-                    f"{diag}\n{_read_head_text(out_path, 4096)}",
-                    ("hit your weekly limit", "usage limit"),
-                )
+                or bool(CLAUDE_EXHAUSTION_RE.search(diag))
+                or bool(CLAUDE_EXHAUSTION_RE.search(_read_head_text(out_path, 4096)))
             ):
                 reasons.append("claude_weekly_limit" if exit_code != 3 else "claude_exhausted")
                 continue

@@ -310,8 +310,18 @@ class TestDashboardSanitizer(unittest.TestCase):
             self.assertEqual(out["daily_count"], 900)
             self.assertEqual(out["max_daily_writes"], 900)
 
-            # Corrupt state files fail closed with exit 2.
-            for bad_body in ("{broken", '["list"]', '{"daily_date":"2026-12-19"}', '{"daily_date":"bad","daily_count":1}', '{"daily_date":"2026-12-19","daily_count":-1}'):
+            # Corrupt state files fail closed with exit 2 (including impossible dates, empty object, null pushed_at, bad UTF-8).
+            for bad_body in (
+                "{broken",
+                '["list"]',
+                "{}",
+                '{"delta_hash":"abc","pushed_at":null}',
+                '{"daily_date":"2026-12-19"}',
+                '{"daily_date":"bad","daily_count":1}',
+                '{"daily_date":"2026-02-30","daily_count":1}',
+                '{"daily_date":"2026-12-19","daily_count":-1}',
+                '{"daily_date":"2026-12-19","daily_count":1,"pushed_at":null}',
+            ):
                 state_file.write_text(bad_body, encoding="utf-8")
                 err_buf = io.StringIO()
                 with (
@@ -328,6 +338,28 @@ class TestDashboardSanitizer(unittest.TestCase):
                     rc_bad = feed.main()
                 self.assertEqual(rc_bad, 2, bad_body)
                 self.assertEqual(json.loads(err_buf.getvalue().strip())["reason"], "corrupt_state_file")
+
+            state_file.write_bytes(b"\xff\xfe\x00bad")
+            err_buf = io.StringIO()
+            with (
+                mock.patch.object(feed.time, "time", return_value=float(day1)),
+                mock.patch.object(feed.urllib.request, "urlopen", side_effect=AssertionError("must not call network")),
+                mock.patch.object(sys, "argv", [
+                    str(FEED_PATH),
+                    "--input-json", str(snap_file),
+                    "--state-file", str(state_file),
+                    "--max-daily-writes", "900",
+                ]),
+                mock.patch.object(sys, "stderr", err_buf),
+            ):
+                rc_utf8 = feed.main()
+            self.assertEqual(rc_utf8, 2)
+            self.assertEqual(json.loads(err_buf.getvalue().strip())["reason"], "corrupt_state_file")
+
+            # Verify write_state_atomic fsyncs parent directory after replace.
+            with mock.patch.object(feed.os, "fsync", wraps=feed.os.fsync) as fsync_spy:
+                feed.write_state_atomic(state_file, {"daily_date": d1, "daily_count": 1})
+            self.assertGreaterEqual(fsync_spy.call_count, 2)
 
             # Reserve happens BEFORE POST: on HTTP error, daily_count increments while old delta_hash stays.
             state_file.write_text(
