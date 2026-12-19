@@ -5906,6 +5906,7 @@ fn lead_step(
                 .payload
                 .get("wave")
                 .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
                 .map(str::to_owned);
             (e.id.clone(), scope_wave)
         })
@@ -5970,6 +5971,7 @@ fn lead_step(
         if lease.is_some_and(|until| until > epoch) && !holder_yielded {
             lease_ahead.insert(wave.clone());
             let repo = field_str(fields, "repository")
+                .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "park-kyungchan/lifecycle-platform".to_owned());
             let pkey = crate::apollo_solver::PartitionKey::from_write_set(&repo, &[]).as_str();
             shadow_reported
@@ -6016,6 +6018,7 @@ fn lead_step(
         .map(|p| format!("{}:{}", p.rule, p.reason));
     for (wave, fields) in &waves {
         let repo = field_str(fields, "repository")
+            .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "park-kyungchan/lifecycle-platform".to_owned());
         let cand = crate::apollo_solver::WavePlanCandidate {
             wave: wave.clone(),
@@ -7147,7 +7150,7 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
                                 std::io::stderr(),
                                 "orchestrate: sync_to_store skipped after pause: {reason}"
                             );
-                        } else if sync.rules_failed > 0 {
+                        } else if sync.rules_failed > 0 || sync.last_error.is_some() {
                             let _ = writeln!(
                                 std::io::stderr(),
                                 "orchestrate: sync_to_store failed after pause: err={}",
@@ -7191,7 +7194,7 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
                                 std::io::stderr(),
                                 "orchestrate: sync_to_store skipped after resume: {reason}"
                             );
-                        } else if sync.rules_failed > 0 {
+                        } else if sync.rules_failed > 0 || sync.last_error.is_some() {
                             let _ = writeln!(
                                 std::io::stderr(),
                                 "orchestrate: sync_to_store failed after resume: err={}",

@@ -365,6 +365,7 @@ fn touches_schema(write_set: &[String]) -> bool {
 }
 
 fn atomic_partition_parts(key: &str) -> BTreeSet<String> {
+    let key = key.split('#').next().unwrap_or(key);
     if let Some(inner) = key
         .strip_prefix("compound:[")
         .and_then(|s| s.strip_suffix(']'))

@@ -183,6 +183,17 @@ fn scn_01_write_set_partition_collision_and_dashboard_parallel() {
         OrchestrateConstraintSolver::evaluate_wave(&content_colliding, &comp_leased).status,
         PlanStatus::Blocked
     );
+
+    // Wave-scoped active_leases key (`<partition>#<wave>`) still detects C1 collision.
+    let mut scoped_leased = ReportedState::default();
+    scoped_leased.active_leases.insert(
+        format!("{}#wave-content-active", PartitionKey::Content.as_str()),
+        "wave-content-active".to_owned(),
+    );
+    assert_eq!(
+        OrchestrateConstraintSolver::evaluate_wave(&content_colliding, &scoped_leased).status,
+        PlanStatus::Blocked
+    );
 }
 
 #[test]
