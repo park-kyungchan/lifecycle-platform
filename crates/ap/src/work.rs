@@ -160,7 +160,10 @@ fn unit_priority(s: &mut impl System, store: Option<&str>, f: &Value) -> i64 {
 }
 
 /// Query `sql_pace` on `work@56+` (`None` when the store predates `work@56`).
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors sql_pace parameter list directly"
+)]
 pub fn pace_check(
     s: &mut impl System,
     store: Option<&str>,

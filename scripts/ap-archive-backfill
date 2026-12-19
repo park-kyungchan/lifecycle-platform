@@ -99,7 +99,7 @@ def existing_state(rid, env):
             return ("present", None)
         st = ((obs[0].get("fields") or {}).get("state") or {}).get("value")
         return ("present", st if isinstance(st, str) else None)
-    except (OSError, subprocess.SubprocessError, ValueError, AttributeError, TypeError):
+    except (OSError, subprocess.SubprocessError, ValueError, AttributeError, TypeError, LookupError):
         return ("error", None)
 
 

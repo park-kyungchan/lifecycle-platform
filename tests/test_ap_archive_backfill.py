@@ -78,6 +78,11 @@ class Work56ArchiveRegressionTest(unittest.TestCase):
                 with self.assertRaises(ap_archive.Stop) as ctx:
                     ap_archive.use_word(state, rec, "s-1")
                 self.assertEqual(ctx.exception.code, "word_use_refused")
+            with mock.patch.object(ap_archive, "live_archive_state", return_value=("closed", 56, False)) as m_probe_closed:
+                with self.assertRaises(ap_archive.Stop) as ctx:
+                    ap_archive.use_word(state, rec, "s-1")
+                self.assertEqual(ctx.exception.code, "word_use_refused")
+                self.assertEqual(m_probe_closed.call_count, 1)
             with mock.patch.object(ap_archive, "live_archive_state", return_value=(None, 56, False)) as m_probe:
                 with self.assertRaises(ap_archive.Stop) as ctx:
                     ap_archive.use_word(state, rec, "s-1")
