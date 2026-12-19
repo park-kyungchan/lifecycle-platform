@@ -1,0 +1,497 @@
+//! Shared Apollo 5-Constraint Solver (`apollo_solver`), unifying
+//! `deliver_apollo::ConstraintCheck` with orchestrator wave/partition planning,
+//! `ReportedState` collection, and `ap orchestrate plan --explain`.
+//!
+//! Zero external crate dependencies; strictly read-only evaluation.
+use crate::deliver_apollo::{
+    BlockingConstraint, ConstraintKind, DISK_FLOOR_MIB, PlanAction, PlanStatus, SpokeMode,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
+
+/// Default wave-coalescing debounce window for `deliver-run-on-merge` (P0/rollback bypasses).
+pub const DEFAULT_DELIVER_COALESCE_SECONDS: u64 = 120;
+/// VPS 2-vCPU load threshold (1.60 = 80% of 2 vCPUs).
+pub const VPS_LOAD_THRESHOLD: f64 = 1.60;
+/// Canonical schema-freeze lock path written during PG17 soak.
+pub const DEFAULT_SCHEMA_FREEZE_PATH: &str = "/var/lib/ontology-platform/ont/v2/schema-freeze.json";
+
+/// Disjoint sequential queue partition key derived deterministically from a wave/unit's write set.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PartitionKey {
+    Core,
+    Content,
+    Dashboard,
+    Academy,
+    Compound(Vec<String>),
+}
+
+impl PartitionKey {
+    pub fn as_str(&self) -> String {
+        match self {
+            Self::Core => "repo:lifecycle-platform/core".to_owned(),
+            Self::Content => "repo:lifecycle-platform/content".to_owned(),
+            Self::Dashboard => "repo:lifecycle-platform/dashboard".to_owned(),
+            Self::Academy => "repo:academy-platform".to_owned(),
+            Self::Compound(parts) => format!("compound:[{}]", parts.join("+")),
+        }
+    }
+
+    /// True only when a partition requires `build.lock` (Rust compile / `ap-deliver` rebuild).
+    pub fn requires_build_lock(&self) -> bool {
+        match self {
+            Self::Core => true,
+            Self::Content | Self::Dashboard | Self::Academy => false,
+            Self::Compound(parts) => parts.iter().any(|p| p == "repo:lifecycle-platform/core"),
+        }
+    }
+
+    /// Classify a list of `write_set` path globs into the narrowest disjoint partition.
+    /// Units spanning >=2 partitions receive a fail-closed `Compound` lock.
+    pub fn from_write_set(repository: &str, write_set: &[String]) -> Self {
+        if repository.contains("academy-platform") {
+            return Self::Academy;
+        }
+        let mut hit = BTreeSet::new();
+        for raw in write_set {
+            let p = raw.trim().trim_start_matches("./").trim_start_matches('/');
+            if p.is_empty() {
+                continue;
+            }
+            if p.starts_with("dashboard/") || p == "schemas/lifecycle-arch-snapshot-v1.schema.json"
+            {
+                hit.insert("repo:lifecycle-platform/dashboard".to_owned());
+            } else if p.starts_with("content/")
+                || p.starts_with("specs/")
+                || p.starts_with("docs/")
+                || p.starts_with("evals/")
+            {
+                hit.insert("repo:lifecycle-platform/content".to_owned());
+            } else {
+                hit.insert("repo:lifecycle-platform/core".to_owned());
+            }
+        }
+        match hit.len() {
+            0 => Self::Core,
+            1 => match hit.into_iter().next().unwrap_or_default().as_str() {
+                "repo:lifecycle-platform/dashboard" => Self::Dashboard,
+                "repo:lifecycle-platform/content" => Self::Content,
+                _ => Self::Core,
+            },
+            _ => Self::Compound(hit.into_iter().collect()),
+        }
+    }
+}
+
+/// Active schema-freeze snapshot read from `schema-freeze.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SchemaFreezeState {
+    pub active: bool,
+    #[serde(default)]
+    pub domains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soak_until: Option<String>,
+    #[serde(default)]
+    pub remaining_seconds: u64,
+}
+
+/// Fresh host/lock/governance `ReportedState` consumed by the 5-Constraint Apollo Solver.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReportedState {
+    pub observed_at: String,
+    pub vps_root_free_mib: u64,
+    pub vps_load_1m: f64,
+    pub build_lock_held: bool,
+    pub pc_reachable: bool,
+    pub pc_mode: SpokeMode,
+    pub services_unhealthy: usize,
+    pub schema_freeze: SchemaFreezeState,
+    #[serde(default)]
+    pub active_holds: Vec<String>,
+    #[serde(default)]
+    pub active_leases: BTreeMap<String, String>,
+    #[serde(default)]
+    pub paused_rules: Vec<String>,
+    #[serde(default)]
+    pub write_set_overlaps: Vec<String>,
+    #[serde(default)]
+    pub installed_commits: BTreeMap<String, String>,
+}
+
+impl Default for ReportedState {
+    fn default() -> Self {
+        Self {
+            observed_at: "1970-01-01T00:00:00Z".to_owned(),
+            vps_root_free_mib: DISK_FLOOR_MIB,
+            vps_load_1m: 0.0,
+            build_lock_held: false,
+            pc_reachable: true,
+            pc_mode: SpokeMode::Intermittent,
+            services_unhealthy: 0,
+            schema_freeze: SchemaFreezeState::default(),
+            active_holds: Vec::new(),
+            active_leases: BTreeMap::new(),
+            paused_rules: Vec::new(),
+            write_set_overlaps: Vec::new(),
+            installed_commits: BTreeMap::new(),
+        }
+    }
+}
+
+impl ReportedState {
+    /// Collect live VPS-local `ReportedState` strictly read-only from `/proc`, `statvfs`,
+    /// `build.lock`, and `schema-freeze.json`.
+    pub fn collect_local(now_epoch: u64, observed_at: String, freeze_path: &Path) -> Self {
+        let mut st = Self {
+            observed_at,
+            ..Self::default()
+        };
+        if let Ok(stat) = rustix::fs::statvfs("/") {
+            let free = (stat.f_bavail as u128).saturating_mul(stat.f_frsize as u128);
+            st.vps_root_free_mib = (free / (1024 * 1024)) as u64;
+        }
+        if let Ok(load) = fs::read_to_string("/proc/loadavg")
+            && let Some(first) = load.split_whitespace().next()
+            && let Ok(v) = first.parse::<f64>()
+        {
+            st.vps_load_1m = v;
+        }
+        if let Ok(file) = fs::OpenOptions::new()
+            .read(true)
+            .open("/var/lib/agent-platform/build.lock")
+        {
+            st.build_lock_held = matches!(
+                rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive),
+                Err(rustix::io::Errno::WOULDBLOCK)
+            );
+            if !st.build_lock_held {
+                let _ = rustix::fs::flock(&file, rustix::fs::FlockOperation::Unlock);
+            }
+        }
+        if let Ok(raw) = fs::read_to_string(freeze_path)
+            && let Ok(v) = serde_json::from_str::<Value>(&raw)
+        {
+            let soak_until = v["soak_until"].as_str().map(str::to_owned);
+            let domains = v["domains"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let remaining_seconds = soak_until
+                .as_deref()
+                .and_then(crate::watch::epoch)
+                .map_or(0, |end| end.saturating_sub(now_epoch));
+            st.schema_freeze = SchemaFreezeState {
+                active: remaining_seconds > 0,
+                domains,
+                soak_until,
+                remaining_seconds,
+            };
+        }
+        st
+    }
+}
+
+/// Candidate wave/unit submitted to the 5-Constraint Apollo Solver.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WavePlanCandidate {
+    pub wave: String,
+    #[serde(default = "default_repo")]
+    pub repository: String,
+    #[serde(default)]
+    pub write_set: Vec<String>,
+    #[serde(default)]
+    pub action: PlanActionOverride,
+    #[serde(default)]
+    pub prefers_pc: bool,
+    #[serde(default)]
+    pub requires_owner_word: bool,
+    #[serde(default)]
+    pub owner_word_granted: bool,
+    #[serde(default)]
+    pub manual_suppression: Option<String>,
+    #[serde(default)]
+    pub auto_suppression: Option<String>,
+    #[serde(default)]
+    pub dependencies_installed: Vec<String>,
+    #[serde(default)]
+    pub required_dependencies: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanActionOverride {
+    #[default]
+    Upgrade,
+    Rollback,
+}
+
+fn default_repo() -> String {
+    "park-kyungchan/lifecycle-platform".to_owned()
+}
+
+/// Explainable constraint failure paired with its single concrete `unblock_action`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExplainedConstraint {
+    pub constraint: String, // C1..C5
+    pub blocking: BlockingConstraint,
+    pub unblock_action: String,
+}
+
+/// Output Plan produced by `OrchestrateConstraintSolver::evaluate_wave`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WavePlan {
+    pub wave: String,
+    pub partition_key: String,
+    pub requires_build_lock: bool,
+    pub action: PlanAction,
+    pub status: PlanStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defer_reason: Option<String>,
+    pub blocking_constraints: Vec<ExplainedConstraint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bypassed_constraints: Vec<String>,
+}
+
+fn touches_schema(write_set: &[String]) -> bool {
+    write_set.iter().any(|raw| {
+        let p = raw.trim().trim_start_matches("./").trim_start_matches('/');
+        (p.starts_with("ontology/") && p.ends_with(".schema.json"))
+            || p.starts_with("engine/migrations/")
+    })
+}
+
+/// Pure deterministic 5-Constraint Apollo Solver (`C1`..`C5`).
+pub struct OrchestrateConstraintSolver;
+
+impl OrchestrateConstraintSolver {
+    pub fn evaluate_wave(cand: &WavePlanCandidate, state: &ReportedState) -> WavePlan {
+        let partition = PartitionKey::from_write_set(&cand.repository, &cand.write_set);
+        let pkey = partition.as_str();
+        let req_lock = partition.requires_build_lock();
+        let action = match cand.action {
+            PlanActionOverride::Upgrade => PlanAction::Upgrade,
+            PlanActionOverride::Rollback => PlanAction::Rollback,
+        };
+        let mut blocking = Vec::new();
+        let mut bypassed = Vec::new();
+
+        // C1: Write-Set Disjointness (partition lock + cross-partition overlaps).
+        if let Some(holder) = state.active_leases.get(&pkey)
+            && holder != &cand.wave
+        {
+            blocking.push(ExplainedConstraint {
+                constraint: "C1".to_owned(),
+                blocking: BlockingConstraint {
+                    kind: ConstraintKind::ManualSuppression,
+                    code: "write_set_overlap".to_owned(),
+                    detail: format!("partition {pkey} already leased by wave {holder}"),
+                    bypassable_by_rollback: false,
+                },
+                unblock_action: format!(
+                    "Wait for active lease {holder} on partition {pkey} (or remove shared path from write_set)."
+                ),
+            });
+        }
+        if !state.write_set_overlaps.is_empty()
+            && cand.write_set.iter().any(|p| {
+                state
+                    .write_set_overlaps
+                    .iter()
+                    .any(|ov| ov == p || ov.contains(p.as_str()))
+            })
+        {
+            blocking.push(ExplainedConstraint {
+                constraint: "C1".to_owned(),
+                blocking: BlockingConstraint {
+                    kind: ConstraintKind::ManualSuppression,
+                    code: "write_set_overlap".to_owned(),
+                    detail: format!(
+                        "write_set collides with active overlap(s): {}",
+                        state.write_set_overlaps.join(", ")
+                    ),
+                    bypassable_by_rollback: false,
+                },
+                unblock_action:
+                    "Serialize colliding unit inside its partition queue or remove the shared path."
+                        .to_owned(),
+            });
+        }
+
+        // C2: Suppression & Schema Freeze Window.
+        if state.schema_freeze.active && touches_schema(&cand.write_set) {
+            let until = state
+                .schema_freeze
+                .soak_until
+                .as_deref()
+                .unwrap_or("unknown");
+            blocking.push(ExplainedConstraint {
+                constraint: "C2".to_owned(),
+                blocking: BlockingConstraint {
+                    kind: ConstraintKind::SchemaCompat,
+                    code: "schema_freeze_active".to_owned(),
+                    detail: format!(
+                        "schema-freeze.json active until {until} ({}s left)",
+                        state.schema_freeze.remaining_seconds
+                    ),
+                    bypassable_by_rollback: false,
+                },
+                unblock_action: format!(
+                    "Route as zero-DDL now or wait until schema freeze clears at {until}."
+                ),
+            });
+        }
+        // Manual suppression: NEVER bypassed, not even by rollback!
+        if let Some(reason) = cand
+            .manual_suppression
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            blocking.push(ExplainedConstraint {
+                constraint: "C2".to_owned(),
+                blocking: BlockingConstraint {
+                    kind: ConstraintKind::ManualSuppression,
+                    code: "manual_suppression_active".to_owned(),
+                    detail: format!("manual suppression active: {reason}"),
+                    bypassable_by_rollback: false,
+                },
+                unblock_action: "Lift the manual hold via Forest Keeper before dispatching."
+                    .to_owned(),
+            });
+        }
+        // Auto-suppression: bypassed ONLY by Rollback.
+        if let Some(reason) = cand
+            .auto_suppression
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            if action == PlanAction::Rollback {
+                bypassed.push(format!("auto_suppression_bypassed_by_rollback:{reason}"));
+            } else {
+                blocking.push(ExplainedConstraint {
+                    constraint: "C2".to_owned(),
+                    blocking: BlockingConstraint {
+                        kind: ConstraintKind::AutoSuppression,
+                        code: "auto_suppression_active".to_owned(),
+                        detail: format!("automatic suppression active: {reason}"),
+                        bypassable_by_rollback: true,
+                    },
+                    unblock_action:
+                        "Fix the underlying finding and run: ap orchestrate resume <rule>."
+                            .to_owned(),
+                });
+            }
+        }
+
+        // C3: Reported Capacity (disk floor, build.lock, VPS load).
+        if req_lock && state.vps_root_free_mib < DISK_FLOOR_MIB {
+            blocking.push(ExplainedConstraint {
+                constraint: "C3".to_owned(),
+                blocking: BlockingConstraint {
+                    kind: ConstraintKind::DiskFloor,
+                    code: "disk_floor_unmet".to_owned(),
+                    detail: format!(
+                        "available disk {} MiB < floor {DISK_FLOOR_MIB} MiB",
+                        state.vps_root_free_mib
+                    ),
+                    bypassable_by_rollback: false,
+                },
+                unblock_action:
+                    "Reclaim disk via ap-archive prune-rebuildable or clean merged wt/ dirs."
+                        .to_owned(),
+            });
+        }
+        if req_lock && state.build_lock_held && action != PlanAction::Rollback {
+            blocking.push(ExplainedConstraint {
+                constraint: "C3".to_owned(),
+                blocking: BlockingConstraint {
+                    kind: ConstraintKind::DiskFloor,
+                    code: "build_lock_held".to_owned(),
+                    detail: "/var/lib/agent-platform/build.lock is currently held".to_owned(),
+                    bypassable_by_rollback: false,
+                },
+                unblock_action: "Wait for build.lock holder to exit or run non-Rust partitions (content/dashboard).".to_owned(),
+            });
+        }
+        if req_lock && state.vps_load_1m >= VPS_LOAD_THRESHOLD && action != PlanAction::Rollback {
+            blocking.push(ExplainedConstraint {
+                constraint: "C3".to_owned(),
+                blocking: BlockingConstraint {
+                    kind: ConstraintKind::DiskFloor,
+                    code: "vps_load_high".to_owned(),
+                    detail: format!(
+                        "VPS load_1m {:.2} >= threshold {VPS_LOAD_THRESHOLD:.2}",
+                        state.vps_load_1m
+                    ),
+                    bypassable_by_rollback: false,
+                },
+                unblock_action: "Offload checks/builds to Local PC (apcheck@ap-checks) or wait for load to drop.".to_owned(),
+            });
+        }
+
+        // C4: Product Dependency & Quality-First.
+        for dep in &cand.required_dependencies {
+            if !cand.dependencies_installed.iter().any(|d| d == dep)
+                && !state.installed_commits.contains_key(dep)
+            {
+                blocking.push(ExplainedConstraint {
+                    constraint: "C4".to_owned(),
+                    blocking: BlockingConstraint {
+                        kind: ConstraintKind::ProductDependency,
+                        code: "product_dependency_unmet".to_owned(),
+                        detail: format!("dependency {dep} is not installed yet"),
+                        bypassable_by_rollback: false,
+                    },
+                    unblock_action: format!(
+                        "Wait until upstream dependency {dep} is merged and installed."
+                    ),
+                });
+            }
+        }
+
+        // C5: Authorization & Owner-Word.
+        if cand.requires_owner_word && !cand.owner_word_granted {
+            blocking.push(ExplainedConstraint {
+                constraint: "C5".to_owned(),
+                blocking: BlockingConstraint {
+                    kind: ConstraintKind::ManualSuppression,
+                    code: "owner_word_required".to_owned(),
+                    detail: "wave requires a granted owner_word before execution".to_owned(),
+                    bypassable_by_rollback: false,
+                },
+                unblock_action: "Grant owner_word via Forest Keeper before dispatching.".to_owned(),
+            });
+        }
+
+        let (status, defer_reason) = if !blocking.is_empty() {
+            (PlanStatus::Blocked, None)
+        } else if cand.prefers_pc && !state.pc_reachable && state.pc_mode == SpokeMode::Intermittent
+        {
+            (
+                PlanStatus::Deferred,
+                Some("spoke_intermittent_offline".to_owned()),
+            )
+        } else {
+            (PlanStatus::Planned, None)
+        };
+
+        WavePlan {
+            wave: cand.wave.clone(),
+            partition_key: pkey,
+            requires_build_lock: req_lock,
+            action,
+            status,
+            defer_reason,
+            blocking_constraints: blocking,
+            bypassed_constraints: bypassed,
+        }
+    }
+}

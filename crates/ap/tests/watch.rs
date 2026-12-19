@@ -9025,8 +9025,8 @@ fn j_failed(unit: &str, inv: &str, ts_secs: u64, cursor: &str, result: &str) -> 
 // spec: specs/ap/watch.md#R10
 // spec: specs/ap/watch.md#R13
 #[test]
-fn pass_order_stays_twelve_and_pass_family_registered_on_delivery_and_records() {
-    assert_eq!(ap::watch::PASS_ORDER.len(), 12);
+fn pass_order_stays_thirteen_and_pass_family_registered_on_delivery_and_records() {
+    assert_eq!(ap::watch::PASS_ORDER.len(), 13);
     assert!(!ap::watch::PASS_ORDER.contains(&"service-pass"));
     assert_eq!(
         family("delivery", "pass roles roles_install_failed").as_deref(),

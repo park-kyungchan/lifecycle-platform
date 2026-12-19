@@ -14,7 +14,7 @@ Ask before planning, at acceptance:
 2. Which existing mechanism does it reuse? Read code first.
 3. What is the smallest thing serving that use?
 
-Count real domain use, not paperwork/merges; else unmeasured. Apply **Harness MetaOptimization** & DevCon 7: rule out deterministic SQL/code before agents, read via `ap status --sql-brief` / SQL functions first, hillclimb snapshots via `ap evolve`, prune dead scaffolding, enforce invariants in code/CI, and never fix a bottlenecked workflow with itself.
+Count real domain use, not paperwork/merges; else unmeasured. Prefer deterministic SQL/code before agents (`ap status --sql-brief`), prune dead scaffolding, enforce invariants in code/CI, and never fix a bottleneck with itself.
 
 ## 2. The two modes
 
@@ -22,8 +22,8 @@ Count real domain use, not paperwork/merges; else unmeasured. Apply **Harness Me
 
 - Request and intent: intake, repeatable `clarify` (`ap intent` `clarify`, <=25 Qs), `entry_mode`, `draft`, card, `confirm`, `answer`, `amend` (`references/interview.md`).
 - Analysis & Design (HOW): measure first (`ont fn cost`, `flow`, `share`), read corpus routes (ROUTES.md), write Git-versioned `docs/designs/<topic>.md` via `ap intent` `design` (`references/judging.md` section 1).
-- Spec (WHAT): Adaptive SDD for `High`-risk work (engine, schema, security, deploy, guarded) — EARS contract in `specs/` (`contract`, `kind` `instructions`), citing ROUTES.md (`OFFICIAL-DOCS.md` section 4) as `path:line` (`- R<n> [draft]:` for spec-first `specs/ap/*.md` PRs), or cite `<path>#R<n>`. Dual entry: `Requirements-First` or `Design-First`.
-- Plan and pages: route by risk tier (`Low`: 1-pass + `ap check` + CI; `Medium`: concise intent + tests + one diff review <=3 rounds, no page writer/look; `High`: contract/spec + `ont schema plan` + one cross-family diff review). Write pages yourself via `ap unit add` (`references/unit-page.md`); `references/page-looks.md` only for `High` review/triage.
+- Spec (WHAT): Adaptive SDD for `High`-risk work (engine, schema, security, deploy, guarded) — EARS contract in `specs/`, citing ROUTES.md (`OFFICIAL-DOCS.md` section 4) as `path:line` (`- R<n> [draft]:` for `specs/ap/*.md` PRs) or `<path>#R<n>`. Whole-host/schema/security/skill designs pass the external gate (`../forest-keeper/references/external-gate.md`).
+- Plan and pages: `Low`: 1-pass + `ap check` + CI; `Medium`: intent + tests + one diff review; `High`: spec + `ont schema plan` + cross-family review. Write pages via `ap unit add` (`references/unit-page.md`); `references/page-looks.md` for `High` only.
 - Hand over: each wave as `references/design-session.md` says; next action in intent notes (`ap intent` `note`), nothing running.
 
 ### Execution mode

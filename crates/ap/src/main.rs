@@ -66,7 +66,7 @@ const VERBS: [(&str, &str, &str); 23] = [
     ),
     (
         "orchestrate",
-        "orchestrate <start|step|signal|emit|rule|tick|status> [--state-dir <dir>] [--store <dir>]",
+        "orchestrate <start|step|signal|emit|rule|tick|status|plan|pause|resume> [--state-dir <dir>] [--store <dir>]",
         "Orchestrator",
     ),
     (
