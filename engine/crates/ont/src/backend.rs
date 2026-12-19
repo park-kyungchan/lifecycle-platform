@@ -347,6 +347,16 @@ macro_rules! delegate_reads {
         ) -> Result<Vec<ObjectViewRow>, ont_sql::Refusal> {
             self.read().object_view_page(object_type, after_key, limit)
         }
+        fn object_view_projected_page(
+            &self,
+            object_type: &str,
+            after_key: Option<&str>,
+            limit: usize,
+            props: &[&str],
+        ) -> Result<Option<Vec<ObjectViewRow>>, ont_sql::Refusal> {
+            self.read()
+                .object_view_projected_page(object_type, after_key, limit, props)
+        }
         fn latest_install_provenance(&self) -> Result<InstallProvenance, ont_sql::Refusal> {
             self.read().latest_install_provenance()
         }

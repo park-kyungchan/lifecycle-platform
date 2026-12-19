@@ -145,6 +145,16 @@ struct Basis {
     used_unresolved: bool,
     stale_sources: BTreeSet<String>,
 }
+/// Projected candidate metadata returned by [`AroundSource::candidate_projected`],
+/// carrying only the filter's referenced properties so `search` can skip loading
+/// full observation payloads for `Tri::False` rows while keeping exact basis counts.
+pub(crate) struct ProjectedCandidate {
+    pub(crate) access: HeadAccess,
+    pub(crate) fields: BTreeMap<String, Knowledge>,
+    pub(crate) coverage: ont_core::Coverage,
+    pub(crate) fresh_until: u64,
+}
+
 pub(crate) trait AroundSource {
     fn schema_set(&self) -> &SchemaSet;
     fn head_access(&self, id: &Id) -> Result<Option<HeadAccess>, StoreRefusal>;
@@ -157,6 +167,21 @@ pub(crate) trait AroundSource {
         after: Option<&Id>,
         scopes: &[Scope],
     ) -> Result<Vec<HeadAccess>, StoreRefusal>;
+    /// Optional projected candidate scan carrying only `used` properties.
+    /// Returns `Ok(None)` when the source has no projected fast path.
+    #[allow(clippy::too_many_arguments)]
+    fn candidate_projected(
+        &self,
+        _ty: &str,
+        _condition: Option<&CandidateCondition>,
+        _used: &BTreeSet<String>,
+        _now: u64,
+        _limit: usize,
+        _after: Option<&Id>,
+        _scopes: &[Scope],
+    ) -> Result<Option<Vec<ProjectedCandidate>>, StoreRefusal> {
+        Ok(None)
+    }
     fn head_after_access(&self, access: &HeadAccess) -> Result<Option<SchemaHead>, StoreRefusal>;
     /// One answer per access, in order, each equal to [`head_after_access`]
     /// of that access: a page of admitted accesses loaded at once

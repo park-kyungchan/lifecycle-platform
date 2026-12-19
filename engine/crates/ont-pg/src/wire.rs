@@ -270,13 +270,36 @@ impl PgParam {
 /// The bytes of a `bytea` in its hex text form (`\x...`); else `None`.
 pub fn bytea_bytes(text: &str) -> Option<Vec<u8>> {
     let hex = text.strip_prefix("\\x")?.as_bytes();
-    if hex.len() % 2 != 0 {
+    if !hex.len().is_multiple_of(2) {
         return None;
     }
-    let digit = |c: u8| char::from(c).to_digit(16);
-    hex.chunks(2)
-        .map(|p| u8::try_from(digit(p[0])? * 16 + digit(p[1])?).ok())
-        .collect()
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    for &[hi_b, lo_b] in hex.as_chunks::<2>().0 {
+        let hi = hex_nibble(hi_b)?;
+        let lo = hex_nibble(lo_b)?;
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
+}
+
+#[inline]
+const fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Raw rows of an extended query with explicit per-column result formats
+/// (`0` = text, `1` = binary).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PgRawRows {
+    pub columns: Vec<PgColumn>,
+    pub format_codes: Vec<i16>,
+    pub rows: Vec<Vec<Option<Vec<u8>>>>,
+    pub command: String,
 }
 
 /// A column of a result: its name and type OID.
@@ -513,7 +536,7 @@ impl PgConn {
         };
         let writer = setup(&stream).map_err(|_| PgError::client("cannot set up the socket"))?;
         let mut conn = Self {
-            reader: BufReader::new(stream),
+            reader: BufReader::with_capacity(64 * 1024, stream),
             writer,
             status: b'I',
             broken: false,
@@ -691,6 +714,21 @@ impl PgConn {
         }
     }
 
+    /// One statement with `$1..$n` bound to `params` in text form and
+    /// explicit per-column result format codes (`0` = text, `1` = binary).
+    pub fn query_raw_formats(
+        &mut self,
+        sql: &str,
+        params: &[PgParam],
+        result_formats: &[i16],
+    ) -> Result<PgRawRows, PgError> {
+        let out = build_extended_with_formats("", Some(sql), params, 0, &[], result_formats)?;
+        self.send(&out)?;
+        self.suspended = false;
+        let rows = self.collect_raw()?.pop().unwrap_or_default();
+        Ok(rows)
+    }
+
     fn extended(
         &mut self,
         sql: &str,
@@ -824,6 +862,82 @@ impl PgConn {
                 return error.map_or(Ok(sets), Err);
             }
             if let Err(e) = self.handle_message(tag, &body, &mut sets, &mut current, &mut error) {
+                self.mark_broken();
+                return Err(e);
+            }
+        }
+    }
+
+    fn collect_raw(&mut self) -> Result<Vec<PgRawRows>, PgError> {
+        let mut sets = Vec::new();
+        let mut current = PgRawRows::default();
+        let mut error = None;
+        loop {
+            let (tag, body) = match self.read() {
+                Ok(frame) => frame,
+                Err(e) => return Err(error.unwrap_or(e)),
+            };
+            if tag == b'Z' {
+                let Some(&status) = body.first() else {
+                    self.mark_broken();
+                    return Err(short());
+                };
+                self.status = status;
+                return error.map_or(Ok(sets), Err);
+            }
+            let mut b = Body(&body);
+            let res = (|| -> Result<(), PgError> {
+                match tag {
+                    b'1' | b'2' | b'3' | b'n' | b't' | b'N' | b'A' | b'K' => {}
+                    b's' => {
+                        self.suspended = true;
+                        sets.push(std::mem::take(&mut current));
+                    }
+                    b'S' => {
+                        let (k, v) = (b.cstr()?, b.cstr()?);
+                        self.parameters.push((k, v));
+                    }
+                    b'T' => {
+                        current.columns.clear();
+                        current.format_codes.clear();
+                        let count = usize::try_from(b.i16()?).map_err(|_| short())?;
+                        for _ in 0..count {
+                            let name = b.cstr()?;
+                            b.take(6)?;
+                            let type_oid = b.i32()? as u32;
+                            b.take(6)?;
+                            let format_code = b.i16()?;
+                            current.columns.push(PgColumn { name, type_oid });
+                            current.format_codes.push(format_code);
+                        }
+                    }
+                    b'D' => {
+                        let count = usize::try_from(b.i16()?).map_err(|_| short())?;
+                        let mut row = Vec::with_capacity(count);
+                        for _ in 0..count {
+                            let len = b.i32()?;
+                            row.push(if len == -1 {
+                                None
+                            } else {
+                                let len = usize::try_from(len).map_err(|_| short())?;
+                                Some(b.take(len)?.to_vec())
+                            });
+                        }
+                        current.rows.push(row);
+                    }
+                    b'C' => {
+                        current.command = b.cstr()?;
+                        sets.push(std::mem::take(&mut current));
+                    }
+                    b'I' => sets.push(std::mem::take(&mut current)),
+                    b'E' => {
+                        error.get_or_insert_with(|| parse_error(&body));
+                    }
+                    _ => return Err(PgError::client("protocol violation: unexpected message")),
+                }
+                Ok(())
+            })();
+            if let Err(e) = res {
                 self.mark_broken();
                 return Err(e);
             }
@@ -969,6 +1083,17 @@ fn build_extended(
     max_rows: u32,
     pending_close: &[String],
 ) -> Result<Vec<u8>, PgError> {
+    build_extended_with_formats(stmt_name, parse_sql, params, max_rows, pending_close, &[])
+}
+
+fn build_extended_with_formats(
+    stmt_name: &str,
+    parse_sql: Option<&str>,
+    params: &[PgParam],
+    max_rows: u32,
+    pending_close: &[String],
+    result_formats: &[i16],
+) -> Result<Vec<u8>, PgError> {
     let n = i16::try_from(params.len()).map_err(|_| PgError::client("too many parameters"))?;
     let mut out = Vec::new();
     for name in pending_close {
@@ -1004,7 +1129,16 @@ fn build_extended(
             }
         }
     }
-    bind.extend_from_slice(&[0, 0]); // text result format codes
+    if result_formats.is_empty() {
+        bind.extend_from_slice(&[0, 0]); // all text result format codes
+    } else {
+        let rf_len = i16::try_from(result_formats.len())
+            .map_err(|_| PgError::client("too many result formats"))?;
+        bind.extend_from_slice(&rf_len.to_be_bytes());
+        for &code in result_formats {
+            bind.extend_from_slice(&code.to_be_bytes());
+        }
+    }
     frame(&mut out, Some(b'B'), &bind)?;
     frame(&mut out, Some(b'D'), b"P\0")?;
     let mut execute = vec![0];

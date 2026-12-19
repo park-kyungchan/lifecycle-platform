@@ -2459,3 +2459,105 @@ fn hot_reads_reuse_prepared_statements_and_install_clears_cache() {
     assert!(dup_check.parsed);
     let _ = schema;
 }
+
+// spec: specs/ont/store-pg.md#R28
+#[test]
+fn object_view_projected_page_projects_only_requested_props_and_guards_type() {
+    let scope_text = serde_json::to_string(&scope()).unwrap();
+    let mock = corpus_mock(move |sql, params| {
+        if sql.contains("(hd.fields -> $2)::text") {
+            return Reply::Rows(
+                vec![
+                    ("key", OID_TEXT),
+                    ("scope", OID_TEXT),
+                    ("coverage", OID_TEXT),
+                    ("fresh_until", OID_INT8),
+                    ("schema_version", OID_INT8),
+                    ("sha256", OID_TEXT),
+                    ("p1", OID_TEXT),
+                    ("p2", OID_TEXT),
+                ],
+                vec![vec![
+                    Some("k1".into()),
+                    Some(scope_text.clone()),
+                    Some("complete".into()),
+                    Some("100".into()),
+                    Some("1".into()),
+                    Some("a".repeat(64)),
+                    Some(r#"{"kind":"value","value":"active"}"#.into()),
+                    None,
+                ]],
+            );
+        }
+        let _ = params;
+        Reply::Done("OK")
+    });
+    let store = PgStore::open(mock.config()).unwrap();
+    let snap = store.snapshot(DOMAIN).unwrap();
+    mock.clear();
+    let rows = snap
+        .object_view_projected_page("publication", None, 10, &["path", "missing_prop"])
+        .unwrap()
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].key, "k1");
+    assert_eq!(rows[0].fields.len(), 1);
+    assert!(rows[0].fields.contains_key("path"));
+    assert!(!rows[0].fields.contains_key("missing_prop"));
+    let sqls = mock.sqls();
+    assert_eq!(sqls.len(), 1);
+    assert!(sqls[0].contains("(hd.fields -> $2)::text, (hd.fields -> $3)::text"));
+    assert!(!sqls[0].contains("hd.fields::text"));
+    assert!(
+        snap.object_view_projected_page("publication", None, 10, &[])
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        snap.object_view_projected_page("unknown_type", None, 10, &["path"])
+            .unwrap_err()
+            .code,
+        "store_failure"
+    );
+    assert_eq!(
+        snap.object_view_projected_page("Bad name", None, 10, &["path"])
+            .unwrap_err()
+            .code,
+        "store_failure"
+    );
+
+    // Truncated row must fail closed instead of treating missing columns as absent.
+    let trunc = corpus_mock(|sql, _| {
+        if sql.contains("(hd.fields -> $2)::text") {
+            return Reply::Rows(
+                vec![
+                    ("key", OID_TEXT),
+                    ("scope", OID_TEXT),
+                    ("coverage", OID_TEXT),
+                    ("fresh_until", OID_INT8),
+                    ("schema_version", OID_INT8),
+                    ("sha256", OID_TEXT),
+                    ("p1", OID_TEXT),
+                ],
+                vec![vec![
+                    Some("k1".into()),
+                    Some("{}".into()),
+                    Some("complete".into()),
+                    Some("100".into()),
+                    Some("1".into()),
+                    Some("a".repeat(64)),
+                ]],
+            );
+        }
+        Reply::Done("OK")
+    });
+    let trunc_store = PgStore::open(trunc.config()).unwrap();
+    let trunc_snap = trunc_store.snapshot(DOMAIN).unwrap();
+    assert_eq!(
+        trunc_snap
+            .object_view_projected_page("publication", None, 10, &["path"])
+            .unwrap_err()
+            .code,
+        "store_failure"
+    );
+}

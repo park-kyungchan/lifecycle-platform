@@ -995,3 +995,93 @@ fn stale_statement_inside_failed_tx_does_not_retry() {
     assert!(batches[2].0 && !batches[3].0);
     assert!(batches[4].0 && batches[4].1 == vec!["ont_s2".to_string()]);
 }
+
+// spec: specs/ont/store-pg.md#R4
+#[test]
+fn query_raw_formats_reads_binary_bytea_and_text_columns() {
+    let raw_payload = vec![0x00u8, 0x01, 0x7f, 0x80, 0xff, b'{', b'}'];
+    let payload_copy = raw_payload.clone();
+    let (port, server) = mock(move |mut s| {
+        read_startup(&mut s);
+        after_auth(&mut s);
+        let mut requested_formats = Vec::new();
+        while let Some((tag, body)) = read_msg(&mut s) {
+            match tag {
+                b'B' => {
+                    let mut at = 0;
+                    let _ = cstr_at(&body, &mut at); // portal
+                    let _ = cstr_at(&body, &mut at); // stmt
+                    let pfmt = i16::from_be_bytes([body[at], body[at + 1]]);
+                    at += 2 + 2 * pfmt as usize;
+                    let npar = i16::from_be_bytes([body[at], body[at + 1]]);
+                    at += 2;
+                    for _ in 0..npar {
+                        let l = i32::from_be_bytes(body[at..at + 4].try_into().unwrap());
+                        at += 4;
+                        if l > 0 {
+                            at += l as usize;
+                        }
+                    }
+                    let rfmt = i16::from_be_bytes([body[at], body[at + 1]]);
+                    at += 2;
+                    for _ in 0..rfmt {
+                        requested_formats.push(i16::from_be_bytes([body[at], body[at + 1]]));
+                        at += 2;
+                    }
+                }
+                b'S' => {
+                    send(&mut s, b'1', &[]);
+                    send(&mut s, b'2', &[]);
+                    let mut desc = 3i16.to_be_bytes().to_vec();
+                    for (name, oid, fmt) in [
+                        ("version", 20i32, 0i16),
+                        ("sha256", 25i32, 0i16),
+                        ("bytes", 17i32, 1i16),
+                    ] {
+                        desc.extend_from_slice(name.as_bytes());
+                        desc.push(0);
+                        desc.extend_from_slice(&0i32.to_be_bytes());
+                        desc.extend_from_slice(&0i16.to_be_bytes());
+                        desc.extend_from_slice(&oid.to_be_bytes());
+                        desc.extend_from_slice(&(-1i16).to_be_bytes());
+                        desc.extend_from_slice(&(-1i32).to_be_bytes());
+                        desc.extend_from_slice(&fmt.to_be_bytes());
+                    }
+                    send(&mut s, b'T', &desc);
+                    let mut row = 3i16.to_be_bytes().to_vec();
+                    for bytes in [b"52".as_slice(), b"abc".as_slice(), payload_copy.as_slice()] {
+                        row.extend_from_slice(&(bytes.len() as i32).to_be_bytes());
+                        row.extend_from_slice(bytes);
+                    }
+                    send(&mut s, b'D', &row);
+                    send(&mut s, b'C', b"SELECT 1\0");
+                    ready(&mut s, b'I');
+                }
+                b'X' => break,
+                _ => {}
+            }
+        }
+        requested_formats
+    });
+    let mut conn = PgConn::connect(&config(port)).unwrap();
+    let res = conn
+        .query_raw_formats("SELECT version, sha256, bytes FROM t", &[], &[0, 0, 1])
+        .unwrap();
+    assert_eq!(res.format_codes, vec![0, 0, 1]);
+    assert_eq!(res.rows.len(), 1);
+    assert_eq!(res.rows[0][0].as_deref(), Some(b"52".as_slice()));
+    assert_eq!(res.rows[0][1].as_deref(), Some(b"abc".as_slice()));
+    assert_eq!(res.rows[0][2].as_deref(), Some(raw_payload.as_slice()));
+    drop(conn);
+    assert_eq!(server.join().unwrap(), vec![0, 0, 1]);
+
+    // Verify fast bytea_bytes decoder handles lowercase, uppercase, empty, and rejects invalid hex.
+    assert_eq!(
+        ont_pg::wire::bytea_bytes("\\x00aFff"),
+        Some(vec![0x00, 0xaf, 0xff])
+    );
+    assert_eq!(ont_pg::wire::bytea_bytes("\\x"), Some(vec![]));
+    assert_eq!(ont_pg::wire::bytea_bytes("\\x0"), None);
+    assert_eq!(ont_pg::wire::bytea_bytes("\\xzz"), None);
+    assert_eq!(ont_pg::wire::bytea_bytes("00"), None);
+}
