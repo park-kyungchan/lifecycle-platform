@@ -26,8 +26,10 @@ use std::{
 };
 
 type ClaudeWindows = BTreeMap<String, BTreeMap<String, Value>>;
+type LiveProbe = (Option<Vec<Value>>, SystemTime);
 
 const PROBE: Duration = Duration::from_secs(15);
+const MAX_PARALLEL_PROBES: usize = 8;
 const CLAUDE_OBSERVATION_LOOKBACK: Duration = Duration::from_secs(8 * 24 * 3600);
 const CLAUDE_STALE_FALLBACK_AGE: Duration = Duration::from_secs(6 * 3600);
 /// The start of the `account` a PC stage records for a run: `pc-<the user of stages.ssh>`
@@ -448,6 +450,47 @@ fn report(s: &mut impl System) -> Result<Value, Failure> {
     Ok(report_with_store(s, &policy, None))
 }
 
+fn probe_live_concurrently<T, F>(
+    items: &[(&str, &str)],
+    max_parallel: usize,
+    f: F,
+) -> Vec<Option<T>>
+where
+    T: Send,
+    F: Fn(&str, &str) -> T + Sync,
+{
+    let cap = max_parallel.max(1);
+    let f = &f;
+    let mut out = Vec::with_capacity(items.len());
+    for chunk in items.chunks(cap) {
+        let mut chunk_res = std::thread::scope(|scope| {
+            let handles: Vec<_> = chunk
+                .iter()
+                .map(|&(runtime, account)| {
+                    std::thread::Builder::new()
+                        .spawn_scoped(scope, move || f(runtime, account))
+                        .ok()
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.and_then(|handle| handle.join().ok()))
+                .collect::<Vec<_>>()
+        });
+        out.append(&mut chunk_res);
+    }
+    out
+}
+
+fn probe_live_account(s: &mut impl System, runtime: &str, account: &str, path: &str) -> LiveProbe {
+    let windows = match runtime {
+        "agy" => agy(s, account, path).as_ref().map(agy_windows),
+        "codex" => codex(s, account, path).ok().as_ref().map(codex_windows),
+        _ => None,
+    };
+    (windows, s.wall())
+}
+
 pub(crate) fn report_with_store(s: &mut impl System, policy: &Value, store: Option<&str>) -> Value {
     let configured = accounts(policy);
     let path = s
@@ -469,19 +512,41 @@ pub(crate) fn report_with_store(s: &mut impl System, policy: &Value, store: Opti
         .iter()
         .filter_map(|path| Path::new(path).file_name()?.to_str())
         .collect();
+    let live_targets: Vec<(&str, &str)> = configured
+        .keys()
+        .copied()
+        .filter(|(runtime, _)| matches!(*runtime, "agy" | "codex"))
+        .collect();
+    let mut live_results: BTreeMap<(&str, &str), LiveProbe> = if s.parallel_quota_probes()
+        && live_targets.len() > 1
+    {
+        let results = probe_live_concurrently(&live_targets, MAX_PARALLEL_PROBES, |rt, acct| {
+            let mut host = Host;
+            probe_live_account(&mut host, rt, acct, &path)
+        });
+        let fallback_time = s.wall();
+        live_targets
+            .into_iter()
+            .zip(results)
+            .map(|(k, v)| (k, v.unwrap_or((None, fallback_time))))
+            .collect()
+    } else {
+        BTreeMap::new()
+    };
     let mut rows = Vec::new();
     for (&(runtime, account), routes) in &configured {
-        let (source, windows, problem) = match runtime {
-            "agy" => (
-                "agy_usage",
-                agy(s, account, &path).as_ref().map(agy_windows),
-                "live_quota_unavailable",
-            ),
-            "codex" => (
-                "codex_app_server",
-                codex(s, account, &path).ok().as_ref().map(codex_windows),
-                "live_quota_unavailable",
-            ),
+        let (source, windows, problem, read) = match runtime {
+            "agy" | "codex" => {
+                let source = if runtime == "agy" {
+                    "agy_usage"
+                } else {
+                    "codex_app_server"
+                };
+                let (windows, read) = live_results
+                    .remove(&(runtime, account))
+                    .unwrap_or_else(|| probe_live_account(s, runtime, account, &path));
+                (source, windows, "live_quota_unavailable", read)
+            }
             "claude" => {
                 let name = Path::new(account).file_name();
                 let unique = name.is_some()
@@ -508,11 +573,10 @@ pub(crate) fn report_with_store(s: &mut impl System, policy: &Value, store: Opti
                 } else {
                     "no_recent_observation"
                 };
-                ("claude_stage_record", windows, problem)
+                ("claude_stage_record", windows, problem, s.wall())
             }
             _ => unreachable!(),
         };
-        let read = s.wall();
         let mut row = json!({"runtime": runtime, "account": account, "routes": routes,
             "source": source, "status": "unavailable", "read_at": stamp(read),
             "windows": windows.unwrap_or_default(), "reason": problem});
@@ -3798,5 +3862,47 @@ mod tests {
             |_| true,
         );
         assert_eq!(claude_fb, claude_req);
+    }
+
+    #[test]
+    fn parallel_live_probes_preserve_order_and_run_concurrently() {
+        let targets = [("agy", "/a"), ("agy", "/b"), ("codex", "/c")];
+        let barrier = std::sync::Barrier::new(3);
+        let out = probe_live_concurrently(&targets, MAX_PARALLEL_PROBES, |rt, acct| {
+            // Only completes if all 3 scoped threads run concurrently.
+            barrier.wait();
+            (rt.to_owned(), acct.to_owned())
+        });
+        assert_eq!(
+            out,
+            vec![
+                Some(("agy".to_owned(), "/a".to_owned())),
+                Some(("agy".to_owned(), "/b".to_owned())),
+                Some(("codex".to_owned(), "/c".to_owned())),
+            ]
+        );
+
+        // Chunk boundary (max_parallel=2 across 5 items) and panic degradation to None.
+        let five = [
+            ("agy", "/1"),
+            ("agy", "/2"),
+            ("agy", "/3"),
+            ("codex", "/4"),
+            ("codex", "/5"),
+        ];
+        let chunked = probe_live_concurrently(&five, 2, |_, acct| {
+            assert_ne!(acct, "/3", "boom");
+            acct.to_owned()
+        });
+        assert_eq!(
+            chunked,
+            vec![
+                Some("/1".to_owned()),
+                Some("/2".to_owned()),
+                None,
+                Some("/4".to_owned()),
+                Some("/5".to_owned()),
+            ]
+        );
     }
 }

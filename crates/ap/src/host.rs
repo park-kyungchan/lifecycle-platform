@@ -300,6 +300,12 @@ pub trait System {
     fn store_url_env(&self) -> Option<OsString> {
         None
     }
+    /// Whether stateless live CLI quota probes may run concurrently with `std::thread::scope`.
+    /// Returning `true` asserts that probing on a fresh `Host` is behaviorally equivalent to
+    /// calling `self`; defaults to `false` so `&mut` test fakes and wrappers stay serial.
+    fn parallel_quota_probes(&self) -> bool {
+        false
+    }
     /// The policy file path for remote client `store_url` resolution (`specs/ap/client.md` R1,
     /// R3): none on test fakes unless overridden so fakes that set `policy_file()` for other rules
     /// never trigger client policy reads; `Host` delegates to `self.policy_file()`.
@@ -443,6 +449,9 @@ impl System for Host {
     }
     fn policy_file(&self) -> Option<PathBuf> {
         Some(policy_path(std::env::var_os("AP_POLICY_FILE")))
+    }
+    fn parallel_quota_probes(&self) -> bool {
+        true
     }
     fn store_url_env(&self) -> Option<OsString> {
         std::env::var_os("AP_STORE_URL")
