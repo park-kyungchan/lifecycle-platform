@@ -212,6 +212,7 @@ version = "0.1.0"
 dependencies = [
  "ont-core",
  "ont-sql",
+ "rustix",
  "serde_json",
  "sha2",
 ]

@@ -582,6 +582,44 @@ fn probe_pg_ddl_for_plan() -> Option<Value> {
             );
         }
     }
+    let corpus_bin = format!("{ont_dir}/ont-pg-corpus");
+    let corpus_cap = match std::process::Command::new("timeout")
+        .args(["10", &corpus_bin, "help"])
+        .output()
+    {
+        Ok(out) => crate::deliver::classify_corpus_help(
+            out.status.code(),
+            &String::from_utf8_lossy(&out.stdout),
+            &String::from_utf8_lossy(&out.stderr),
+        ),
+        Err(_) => crate::deliver::CorpusDdlCap::Failed,
+    };
+    match corpus_cap {
+        crate::deliver::CorpusDdlCap::Ready => {}
+        crate::deliver::CorpusDdlCap::Legacy => {
+            domains.insert(
+                "corpus".to_owned(),
+                json!({
+                    "ok": false,
+                    "pg_ddl_pending": false,
+                    "pg_ddl_held_legacy": true,
+                    "mode": "corpus_lacks_pg_ddl",
+                }),
+            );
+            return Some(Value::Object(domains));
+        }
+        crate::deliver::CorpusDdlCap::Failed => {
+            domains.insert(
+                "corpus".to_owned(),
+                json!({
+                    "ok": false,
+                    "pg_ddl_pending": true,
+                    "error": "corpus_probe_failed",
+                }),
+            );
+            return Some(Value::Object(domains));
+        }
+    }
     match std::process::Command::new("docker")
         .args(["inspect", "ap-pg", "--format", "{{.Config.Image}}"])
         .output()
@@ -605,10 +643,9 @@ fn probe_pg_ddl_for_plan() -> Option<Value> {
                         "-v",
                         "/run/ap-pg/socket:/var/run/postgresql",
                         "-v",
-                        &format!("{ont}:/usr/local/bin/ont:ro"),
+                        &format!("{ont_dir}/ont-pg-corpus:/usr/local/bin/ont-pg-corpus:ro"),
                         &img,
-                        "/usr/local/bin/ont",
-                        "pg",
+                        "/usr/local/bin/ont-pg-corpus",
                         "check-ddl",
                         "--pg-socket-dir",
                         "/var/run/postgresql",

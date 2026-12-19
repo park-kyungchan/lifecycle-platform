@@ -1335,7 +1335,7 @@ pub fn check_ddl(target: &DdlTarget, opts: &CheckOptions) -> Result<Value, DdlEr
         let st_rows = conn
             .query(
                 "SELECT x.stxname, t.relname, pg_catalog.obj_description(x.oid, 'pg_statistic_ext'), \
-                 pg_catalog.pg_get_statisticsextdef(x.oid) \
+                 pg_catalog.pg_get_statisticsobjdef(x.oid) \
                  FROM pg_catalog.pg_statistic_ext x \
                  JOIN pg_catalog.pg_class t ON t.oid = x.stxrelid \
                  JOIN pg_catalog.pg_namespace n ON n.oid = x.stxnamespace \

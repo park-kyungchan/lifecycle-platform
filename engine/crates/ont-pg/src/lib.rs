@@ -6,6 +6,7 @@
 //! `PgDomain`, `PgSnapshot`, `PgWrite`) and the
 //! copy of a domain's SQLite file into its PostgreSQL schema with the
 //! reconciliation of both (`sync`, used by `ont-pg-corpus`).
+pub mod backup_trust;
 pub mod ddl;
 pub mod ddl_ops;
 pub mod dialect;
@@ -13,6 +14,8 @@ pub mod scram;
 pub mod store;
 pub mod sync;
 pub mod wire;
+
+pub use backup_trust::{DEFAULT_BACKUP_ROOT, load_verified_backup, load_verified_backup_with_root};
 
 pub use ddl::{
     DDL_STATE_FORMAT, DdlMode, DdlState, HOT_ENVELOPE_MAX_BYTES, HOT_PACK_VERSION,

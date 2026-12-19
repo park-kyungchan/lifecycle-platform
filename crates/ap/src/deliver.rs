@@ -2125,7 +2125,10 @@ fn run_ont_pg(
         if img.is_empty() {
             return None;
         }
-        let ont_mount = format!("{}/ont:/usr/local/bin/ont:ro", c.ont_dir);
+        let corpus_mount = format!(
+            "{}/ont-pg-corpus:/usr/local/bin/ont-pg-corpus:ro",
+            c.ont_dir
+        );
         let mut cmd = vec![
             "run".to_owned(),
             "--rm".to_owned(),
@@ -2136,13 +2139,12 @@ fn run_ont_pg(
             "-v".to_owned(),
             "/run/ap-pg/socket:/var/run/postgresql".to_owned(),
             "-v".to_owned(),
-            ont_mount,
+            corpus_mount,
             "-v".to_owned(),
             "/var/lib/agent-platform/pg/ddl-backups:/var/lib/agent-platform/pg/ddl-backups:ro"
                 .to_owned(),
             img,
-            "/usr/local/bin/ont".to_owned(),
-            "pg".to_owned(),
+            "/usr/local/bin/ont-pg-corpus".to_owned(),
         ];
         for part in subcmd {
             cmd.push((*part).to_owned());
@@ -2280,6 +2282,40 @@ fn ap_pg_backup_and_verify(
     Ok((manifest, dump_sha))
 }
 
+pub(crate) enum CorpusDdlCap {
+    Ready,
+    Legacy,
+    Failed,
+}
+
+pub(crate) fn classify_corpus_help(exit: Option<i32>, stdout: &str, stderr: &str) -> CorpusDdlCap {
+    if exit == Some(0) && stdout.contains("check-ddl") && stderr.trim().is_empty() {
+        CorpusDdlCap::Ready
+    } else if exit == Some(2)
+        && stdout.is_empty()
+        && stderr.contains("usage: ont-pg-corpus")
+        && !stderr.contains("check-ddl")
+    {
+        CorpusDdlCap::Legacy
+    } else {
+        CorpusDdlCap::Failed
+    }
+}
+
+fn corpus_ddl_capability(s: &mut impl System, c: &Call) -> CorpusDdlCap {
+    let bin = format!("{}/ont-pg-corpus", c.ont_dir);
+    let Ok(reply) = s.call(&bin, &args(&["help"]), &Value::Null, 10_000) else {
+        return CorpusDdlCap::Failed;
+    };
+    let stdout = String::from_utf8_lossy(&reply.stdout);
+    let stderr = if reply.stdout.is_empty() {
+        String::from_utf8_lossy(&reply.bytes)
+    } else {
+        std::borrow::Cow::Borrowed("")
+    };
+    classify_corpus_help(reply.exit, &stdout, &stderr)
+}
+
 fn pg_ddl_step(s: &mut impl System, c: &mut Call, stage: PgDdlStage) -> Step<PgDdlOutcome> {
     let store_dir = pg_store_dir(c);
     if !has_pg_backend(s, &store_dir) {
@@ -2299,6 +2335,35 @@ fn pg_ddl_step(s: &mut impl System, c: &mut Call, stage: PgDdlStage) -> Step<PgD
     let mut any_activated = false;
     let mut any_held = false;
     for spec in &domains {
+        if spec.domain == "corpus" {
+            let mut cap = corpus_ddl_capability(s, c);
+            if !matches!(cap, CorpusDdlCap::Ready)
+                && c.r.get("rollback").is_none()
+                && let Some(tip) = c.rec["tip"].as_str().map(str::to_owned)
+                && hex40(&tip)
+            {
+                ont_pg_corpus(s, c, &tip);
+                cap = corpus_ddl_capability(s, c);
+            }
+            match cap {
+                CorpusDdlCap::Ready => {}
+                CorpusDdlCap::Legacy => {
+                    any_held = true;
+                    results.push(json!({
+                        "domain": spec.domain,
+                        "result": "held_legacy",
+                        "mode": "corpus_lacks_pg_ddl",
+                    }));
+                    continue;
+                }
+                CorpusDdlCap::Failed => {
+                    return Err(No(
+                        "pg_ddl_failed",
+                        json!({"step": "corpus-probe", "domain": spec.domain}),
+                    ));
+                }
+            }
+        }
         let chk_out =
             run_ont_pg(s, c, &store_dir, spec, &["check-ddl"], 30_000).ok_or_else(|| {
                 No(
@@ -4613,6 +4678,7 @@ fn allow_installer_code(code: &str, exit: Option<i64>) -> String {
         // deliver.rs & end states
         "installed",
         "current",
+        "ddl_activated",
         "not_started",
         "failed_restored",
         "failed",
@@ -4812,7 +4878,7 @@ fn collect_pass_members(rec: &Value, is_rollback: bool) -> Vec<PassMember> {
             allow_installer_code(if code.is_empty() { end } else { code }, None),
             String::new(),
         )
-    } else if matches!(end, "installed" | "current") {
+    } else if matches!(end, "installed" | "current" | "ddl_activated") {
         ("ok", end.to_owned(), String::new())
     } else if end == "refused" && matches!(code, "busy" | "attempt_exists") {
         ("skipped", code.to_owned(), String::new())
@@ -5272,7 +5338,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
     let code = c.rec["code"].as_str().unwrap_or_default();
     let exit = match (c.rec["end"].as_str(), c.rec["outcome"] == "failed") {
         (_, true) | (Some("failed"), _) => 4,
-        (Some("installed" | "current"), _) => 0,
+        (Some("installed" | "current" | "ddl_activated"), _) => 0,
         (Some("refused"), _) if ["suppressed", "attempts_exhausted"].contains(&code) => 3,
         (Some("refused"), _)
             if ["pair_differs", "attempt_running"].contains(&code) && r.get("by").is_none() =>
@@ -5286,7 +5352,10 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
     // The configuration files, then the fast-forward of the listed checkouts: only after an end
     // `current` or `installed` of a call that is no rollback, and neither changes `end`, `code` nor the
     // exit (R54, R2).
-    let ended = matches!(c.rec["end"].as_str(), Some("installed" | "current"));
+    let ended = matches!(
+        c.rec["end"].as_str(),
+        Some("installed" | "current" | "ddl_activated")
+    );
     if ended && r.get("rollback").is_none() && c.etc.is_some() {
         c.rec["etc"] = configuration(s, &mut c);
     }
@@ -5645,5 +5714,37 @@ mod pg_ddl_tests {
         assert_eq!(out, PgDdlOutcome::Activated);
         assert_eq!(c.rec["pg_ddl"]["status"], "activated");
         assert_eq!(c.rec["pg_ddl"]["domains"][0]["result"], "activated");
+    }
+
+    #[test]
+    fn corpus_help_distinguishes_ready_legacy_and_failure() {
+        assert!(matches!(
+            classify_corpus_help(Some(0), "usage: ont-pg-corpus check-ddl", ""),
+            CorpusDdlCap::Ready
+        ));
+        assert!(matches!(
+            classify_corpus_help(
+                Some(2),
+                "",
+                "ont-pg-corpus: usage: ont-pg-corpus sync-and-bench"
+            ),
+            CorpusDdlCap::Legacy
+        ));
+        assert!(matches!(
+            classify_corpus_help(Some(127), "", "not found"),
+            CorpusDdlCap::Failed
+        ));
+        assert!(matches!(
+            classify_corpus_help(None, "", ""),
+            CorpusDdlCap::Failed
+        ));
+        assert!(matches!(
+            classify_corpus_help(Some(0), "usage: ont-pg-corpus check-ddl", "unexpected warn"),
+            CorpusDdlCap::Failed
+        ));
+        assert!(matches!(
+            classify_corpus_help(Some(2), "", "permission denied"),
+            CorpusDdlCap::Failed
+        ));
     }
 }

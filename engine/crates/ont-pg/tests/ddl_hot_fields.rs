@@ -210,3 +210,10 @@ fn ddl_digest_is_deterministic_and_mode_sensitive() {
     let legacy = install_ddl(&s, "ont_desk", None).unwrap();
     assert!(!legacy.iter().any(|x| x.contains("ont_pack_hot_fields")));
 }
+
+#[test]
+fn ddl_ops_uses_pg17_statisticsobjdef_not_nonexistent_extdef() {
+    let src = include_str!("../src/ddl_ops.rs");
+    assert!(src.contains("pg_catalog.pg_get_statisticsobjdef(x.oid)"));
+    assert!(!src.contains("pg_get_statisticsextdef"));
+}

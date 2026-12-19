@@ -41,6 +41,7 @@ const USAGE: &str = "usage: ont-pg-corpus sync-and-bench --sqlite-dir <dir> [--s
        ont-pg-corpus install-ddl --sqlite-dir <dir> [--io-timeout-ms <n>] and the connection options above
        ont-pg-corpus export --to <new.sqlite> [--sqlite-dir <dir>] [--io-timeout-ms <n>] and the connection options above
        ont-pg-corpus bench-gate --input <path|-> [--factor 1.5] [--floor-ms 15.0] [--include-reads]
+       ont-pg-corpus check-ddl|refresh-ddl|rollback-ddl --pg-socket-dir <dir> --pg-port <port> --pg-database <db> --pg-user <user> --pg-schema <schema> [--domain <name>] [--reader-role <role>] [--expect-legacy] [--verified-backup <path>] [--mode phased|atomic] [--batch-size <n>] [--batch-sleep-ms <n>] [--lock-timeout-ms <n>] [--allow-unverified-restore] [--clear-rollback-hold] [--target legacy-fields-v0] [--drop-column] [--dry-run]
 sync-and-bench also takes [--io-timeout-ms <n>] (its copy connection; none by default)
 --secrets-json is required unless --host is a socket directory (beginning with /) and --user is not postgres";
 /// The one reader role, of the domain `corpus` only; no other domain has one.
@@ -1277,7 +1278,173 @@ fn run_bench_gate(args: &GateArgs) -> Result<bool, String> {
     Ok(ok)
 }
 
+fn run_ddl_verb(argv: &[String]) -> Option<Result<bool, String>> {
+    let verb = argv.first()?.as_str();
+    if matches!(verb, "help" | "--help" | "-h") {
+        println!("{USAGE}");
+        return Some(Ok(true));
+    }
+    if !matches!(verb, "check-ddl" | "refresh-ddl" | "rollback-ddl") {
+        return None;
+    }
+    Some(run_ddl_verb_inner(verb, &argv[1..]))
+}
+
+fn run_ddl_verb_inner(verb: &str, rest: &[String]) -> Result<bool, String> {
+    use ont_pg::{
+        CheckOptions, DdlTarget, RefreshOptions, RollbackOptions, check_ddl, load_verified_backup,
+        refresh_ddl, rollback_ddl,
+    };
+    let mut sock: Option<String> = None;
+    let mut port: u16 = 5432;
+    let mut db: Option<String> = None;
+    let mut user: Option<String> = None;
+    let mut pg_schema: Option<String> = None;
+    let mut domain: Option<String> = None;
+    let mut reader_role: Option<String> = None;
+    let mut expect_legacy = false;
+    let mut verified_backup: Option<PathBuf> = None;
+    let mut mode = "phased".to_string();
+    let mut batch_size: usize = 200;
+    let mut batch_sleep_ms: u64 = 0;
+    let mut lock_timeout_ms: u64 = 5_000;
+    let mut allow_unverified_restore = false;
+    let mut clear_rollback_hold = false;
+    let mut target_name = "legacy-fields-v0".to_string();
+    let mut drop_column = false;
+    let mut dry_run = false;
+
+    let mut i = 0;
+    let next_val = |i: &mut usize, flag: &str| -> Result<String, String> {
+        *i += 1;
+        rest.get(*i)
+            .cloned()
+            .ok_or_else(|| format!("missing value for {flag}"))
+    };
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--pg-socket-dir" => sock = Some(next_val(&mut i, "--pg-socket-dir")?),
+            "--pg-port" => {
+                let v = next_val(&mut i, "--pg-port")?;
+                port = v
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|p| *p >= 1)
+                    .ok_or_else(|| format!("invalid --pg-port: {v}"))?;
+            }
+            "--pg-database" => db = Some(next_val(&mut i, "--pg-database")?),
+            "--pg-user" => user = Some(next_val(&mut i, "--pg-user")?),
+            "--pg-schema" => pg_schema = Some(next_val(&mut i, "--pg-schema")?),
+            "--domain" => domain = Some(next_val(&mut i, "--domain")?),
+            "--reader-role" => reader_role = Some(next_val(&mut i, "--reader-role")?),
+            "--expect-legacy" => expect_legacy = true,
+            "--verified-backup" => {
+                verified_backup = Some(PathBuf::from(next_val(&mut i, "--verified-backup")?))
+            }
+            "--mode" => mode = next_val(&mut i, "--mode")?,
+            "--batch-size" => {
+                let v = next_val(&mut i, "--batch-size")?;
+                batch_size = v
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| (1..=5_000).contains(n))
+                    .ok_or_else(|| format!("invalid --batch-size: {v}"))?;
+            }
+            "--batch-sleep-ms" => {
+                let v = next_val(&mut i, "--batch-sleep-ms")?;
+                batch_sleep_ms = v
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|n| *n <= 5_000)
+                    .ok_or_else(|| format!("invalid --batch-sleep-ms: {v}"))?;
+            }
+            "--lock-timeout-ms" => {
+                let v = next_val(&mut i, "--lock-timeout-ms")?;
+                lock_timeout_ms = v
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|n| (100..=60_000).contains(n))
+                    .ok_or_else(|| format!("invalid --lock-timeout-ms: {v}"))?;
+            }
+            "--allow-unverified-restore" => allow_unverified_restore = true,
+            "--clear-rollback-hold" => clear_rollback_hold = true,
+            "--target" => target_name = next_val(&mut i, "--target")?,
+            "--drop-column" => drop_column = true,
+            "--dry-run" => dry_run = true,
+            other => return Err(format!("unknown option for {verb}: {other}")),
+        }
+        i += 1;
+    }
+    let sock = sock.ok_or_else(|| "missing --pg-socket-dir".to_string())?;
+    let db = db.ok_or_else(|| "missing --pg-database".to_string())?;
+    let user = user.ok_or_else(|| "missing --pg-user".to_string())?;
+    let pg_schema = pg_schema.ok_or_else(|| "missing --pg-schema".to_string())?;
+    let domain = domain.unwrap_or_else(|| pg_schema.clone());
+    let target = DdlTarget {
+        config: PgConfig::new(&sock, port, &user, &db),
+        domain,
+        pg_schema,
+        reader_role,
+    };
+    let res = match verb {
+        "check-ddl" => check_ddl(&target, &CheckOptions { expect_legacy }),
+        "refresh-ddl" => {
+            let backup = match verified_backup.as_deref() {
+                Some(p) => Some(load_verified_backup(p).map_err(|e| {
+                    println!(
+                        "{}",
+                        json!({"status":"refused","code":e.code,"message":e.message})
+                    );
+                    format!("{}: {}", e.code, e.message)
+                })?),
+                None => None,
+            };
+            refresh_ddl(
+                &target,
+                &RefreshOptions {
+                    mode,
+                    batch_size,
+                    batch_sleep_ms,
+                    lock_timeout_ms,
+                    allow_unverified_restore,
+                    clear_rollback_hold,
+                    dry_run,
+                    now_epoch_secs: None,
+                },
+                backup.as_ref(),
+            )
+        }
+        "rollback-ddl" => rollback_ddl(
+            &target,
+            &RollbackOptions {
+                target: target_name,
+                drop_column,
+                lock_timeout_ms,
+                dry_run,
+                now_epoch_secs: None,
+            },
+        ),
+        _ => return Err(format!("unknown verb: {verb}")),
+    };
+    match res {
+        Ok(payload) => {
+            println!("{payload}");
+            Ok(true)
+        }
+        Err(e) => {
+            println!(
+                "{}",
+                json!({"status":"refused","code":e.code,"message":e.message})
+            );
+            Err(format!("{}: {}", e.code, e.message))
+        }
+    }
+}
+
 fn run(argv: &[String]) -> Result<bool, String> {
+    if let Some(res) = run_ddl_verb(argv) {
+        return res;
+    }
     let args = match parse_cli(argv)? {
         Parsed::Gate(gate) => return run_bench_gate(&gate),
         Parsed::Db(args) => args,
