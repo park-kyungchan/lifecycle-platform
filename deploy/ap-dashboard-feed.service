@@ -3,6 +3,9 @@ Description=ap-dashboard-feed: Fail-closed zero-PII PG17 snapshot publisher for 
 Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/deploy/kcpalantir-feed.sql
 After=network-online.target ap-pg.service
 Wants=network-online.target
+ConditionPathExists=/etc/agent-platform/kcpalantir-hmac.secret
+ConditionPathExists=/etc/agent-platform/kcpalantir-cf-id.secret
+ConditionPathExists=/etc/agent-platform/kcpalantir-cf-secret.secret
 
 [Service]
 Type=oneshot
@@ -19,7 +22,7 @@ CPUQuota=15%
 Nice=10
 TimeoutStartSec=30
 NoNewPrivileges=yes
-ProtectSystem=strict
+ProtectSystem=full
 ProtectHome=yes
 PrivateTmp=yes
 ProtectKernelModules=yes

@@ -483,6 +483,7 @@ fn every_service_names_its_role() {
                 | "ap-pg-dump-hot"
                 | "ap-store-archive"
                 | "ap-door"
+                | "ap-dashboard-feed"
         ) {
             assert!(lines.is_empty(), "{service}");
             continue;
