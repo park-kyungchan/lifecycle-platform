@@ -663,6 +663,109 @@ fn zero_indexed_property_type_installs_without_stat_error() {
     assert!(stats.rows.is_empty());
 }
 
+// spec: specs/ont/store-pg.md#R11
+// spec: specs/ont/store-pg.md#R13
+#[test]
+fn stat_ont_priority_converges_on_reinstall() {
+    let Some(db) = database() else { return };
+    // Eight indexed properties: alphabetical order (`a1`..`a6`) starves `status`.
+    let bytes = json!({
+        "format": "ontology-schema/v1",
+        "domain": DOMAIN,
+        "version": 1,
+        "namespace": {"instance": "test", "account": "root"},
+        "object_types": {
+            "item": {
+                "owner": "ontology",
+                "primary_key": {"from": "$action_id"},
+                "properties": {
+                    "a1": {"type": "timestamp", "required": false},
+                    "a2": {"type": "timestamp", "required": false},
+                    "a3": {"type": "timestamp", "required": false},
+                    "a4": {"type": "timestamp", "required": false},
+                    "a5": {"type": "timestamp", "required": false},
+                    "a6": {"type": "timestamp", "required": false},
+                    "a7": {"type": "timestamp", "required": false},
+                    "status": {"type": "string", "required": false}
+                }
+            }
+        }
+    })
+    .to_string()
+    .into_bytes();
+    let schema = Schema::parse(&bytes).unwrap();
+    let mut store = PgStore::open(db.config()).unwrap();
+    store.install_schema(&bytes, &install()).unwrap();
+    let mut conn = db.conn();
+
+    // Simulate a legacy stat created before priority ordering (no ont-stat: tag).
+    conn.batch_execute("DROP STATISTICS corpus.stat_ont_item")
+        .unwrap();
+    conn.batch_execute(
+        "CREATE STATISTICS corpus.stat_ont_item (mcv) ON retracted, \
+(CAST((fields #>> '{a1,value}') AS bigint)), \
+(CAST((fields #>> '{a2,value}') AS bigint)), \
+(CAST((fields #>> '{a3,value}') AS bigint)), \
+(CAST((fields #>> '{a4,value}') AS bigint)), \
+(CAST((fields #>> '{a5,value}') AS bigint)), \
+(CAST((fields #>> '{a6,value}') AS bigint)) \
+FROM corpus.heads_t_item",
+    )
+    .unwrap();
+    let read_stat = |conn: &mut PgConn| {
+        let rows = conn
+            .query(
+                "SELECT x.oid::text, pg_catalog.pg_get_expr(x.stxexprs, x.stxrelid), \
+coalesce(pg_catalog.obj_description(x.oid, 'pg_statistic_ext'), '') \
+FROM pg_catalog.pg_statistic_ext x \
+JOIN pg_catalog.pg_namespace n ON n.oid = x.stxnamespace \
+WHERE n.nspname = 'corpus' AND x.stxname = 'stat_ont_item'",
+                &[],
+            )
+            .unwrap();
+        let r = &rows.rows[0];
+        (
+            r.get(0).unwrap().to_string(),
+            r.get(1).unwrap().to_string(),
+            r.get(2).unwrap().to_string(),
+        )
+    };
+    let (_, old_exprs, old_tag) = read_stat(&mut conn);
+    assert!(!old_exprs.contains("{status,value}"), "{old_exprs}");
+    assert!(old_tag.is_empty(), "{old_tag}");
+
+    // Re-running install_ddl replaces the stale stat with the prioritized one.
+    let ddl = install_ddl(&schema, DOMAIN, None).unwrap();
+    for stmt in &ddl {
+        conn.batch_execute(stmt).unwrap();
+    }
+    let (oid_after_upgrade, new_exprs, new_tag) = read_stat(&mut conn);
+    assert!(new_exprs.contains("{status,value}"), "{new_exprs}");
+    assert!(new_tag.starts_with("ont-stat:"), "{new_tag}");
+
+    // A second re-install keeps the exact same statistics object (no churn).
+    for stmt in &ddl {
+        conn.batch_execute(stmt).unwrap();
+    }
+    let (oid_after_reinstall, _, tag_after_reinstall) = read_stat(&mut conn);
+    assert_eq!(oid_after_reinstall, oid_after_upgrade);
+    assert_eq!(tag_after_reinstall, new_tag);
+
+    // lz4 compression is applied on heads and heads_t_item when supported.
+    let comp = conn
+        .query(
+            "SELECT c.relname, a.attcompression::text \
+FROM pg_catalog.pg_attribute a \
+JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
+JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+WHERE n.nspname = 'corpus' AND c.relname IN ('heads', 'heads_t_item') AND a.attname = 'fields' \
+ORDER BY c.relname",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(comp.rows.len(), 2);
+}
+
 // spec: specs/ont/store-pg.md#R19
 #[test]
 fn glob_regex_matches_identically_including_newlines() {

@@ -695,16 +695,23 @@ impl StoreBackend for PgStore {
     }
 }
 
+/// Boxed snapshot metadata for `run_select` / `types_read` translation
+/// caching so `PgSnapshot` stays compact inside `ont::backend::BackendSnapshot`
+/// (avoiding `clippy::large_enum_variant`).
+struct SelectMemo {
+    pin: Option<SchemaPin>,
+    cache: RefCell<SelectCache>,
+}
+
 /// A read snapshot of one domain: its own connection inside one
 /// `REPEATABLE READ READ ONLY` transaction whose first read is the latest
 /// install of the domain, rolled back when dropped (R23).
 pub struct PgSnapshot {
-    conn: RefCell<PgConn>,
+    conn: Box<RefCell<PgConn>>,
     domain: String,
     pg_schema: String,
     schema_q: String,
-    pin: Option<SchemaPin>,
-    select_cache: RefCell<SelectCache>,
+    memo: Box<SelectMemo>,
     select_timeout_ms: u64,
 }
 
@@ -737,12 +744,14 @@ impl PgSnapshot {
         conn.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .map_err(pg)?;
         let snapshot = Self {
-            conn: RefCell::new(conn),
+            conn: Box::new(RefCell::new(conn)),
             domain: domain.name.clone(),
             pg_schema: domain.pg_schema.clone(),
             schema_q,
-            pin: pin.cloned(),
-            select_cache: RefCell::new(SelectCache::default()),
+            memo: Box::new(SelectMemo {
+                pin: pin.cloned(),
+                cache: RefCell::new(SelectCache::default()),
+            }),
             select_timeout_ms: config.select_timeout_ms,
         };
         let latest = {
@@ -761,8 +770,8 @@ impl PgSnapshot {
             domain: &self.domain,
             pg_schema: &self.pg_schema,
             s: &self.schema_q,
-            pin: self.pin.as_ref(),
-            select_cache: &self.select_cache,
+            pin: self.memo.pin.as_ref(),
+            select_cache: &self.memo.cache,
             select_timeout_ms: self.select_timeout_ms,
         }
     }
@@ -2193,5 +2202,12 @@ mod tests {
         assert!(cache.get(&k1).is_some());
         assert!(cache.get(&overflow).is_some());
         assert_eq!(cache.get(&k2), None);
+    }
+
+    // spec: specs/ont/store-pg.md#R25
+    #[test]
+    fn pg_snapshot_stays_compact_for_backend_enum() {
+        let size = std::mem::size_of::<PgSnapshot>();
+        assert!(size <= 240, "PgSnapshot grew to {size} bytes");
     }
 }
