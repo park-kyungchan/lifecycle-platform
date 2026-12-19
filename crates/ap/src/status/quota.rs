@@ -28,7 +28,8 @@ use std::{
 type ClaudeWindows = BTreeMap<String, BTreeMap<String, Value>>;
 
 const PROBE: Duration = Duration::from_secs(15);
-const CLAUDE_AGE: Duration = Duration::from_secs(6 * 3600);
+const CLAUDE_OBSERVATION_LOOKBACK: Duration = Duration::from_secs(8 * 24 * 3600);
+const CLAUDE_STALE_FALLBACK_AGE: Duration = Duration::from_secs(6 * 3600);
 /// The start of the `account` a PC stage records for a run: `pc-<the user of stages.ssh>`
 /// (`crates/ap/src/run/pc.rs`, `Placed::account`).
 const PC_ACCOUNT_PREFIX: &str = "pc-";
@@ -245,7 +246,10 @@ fn claude_observed(
     store: Option<&str>,
     now: SystemTime,
 ) -> Result<ClaudeWindows, Failure> {
-    let since = stamp(now.checked_sub(CLAUDE_AGE).unwrap_or(UNIX_EPOCH));
+    let since = stamp(
+        now.checked_sub(CLAUDE_OBSERVATION_LOOKBACK)
+            .unwrap_or(UNIX_EPOCH),
+    );
     let runs = store::search(
         s,
         store,
@@ -352,8 +356,11 @@ fn reset_passed(window: &Value, now: SystemTime) -> bool {
 }
 
 /// Drops from a row of R55 each window whose reset has passed at `now`; a readable row left without a
-/// window becomes `unavailable` with reason `reset_passed`.
+/// window becomes `unavailable` with reason `reset_passed` (and for observed Claude rows whose lookback
+/// returned prior windows that have all reset since, `reset_assumed_ready: true` so pickers can probe once).
 fn drop_passed_row(row: &mut Value, now: SystemTime) {
+    let is_claude_observed = row["runtime"] == "claude" && row["status"] == "observed";
+    let now_secs = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let Some(windows) = row["windows"].as_array_mut() else {
         return;
     };
@@ -361,9 +368,23 @@ fn drop_passed_row(row: &mut Value, now: SystemTime) {
         return;
     }
     windows.retain(|w| !reset_passed(w, now));
+    if is_claude_observed {
+        for w in windows.iter_mut() {
+            if let Some(obs_secs) = w["observed_at"].as_str().and_then(epoch) {
+                let age = now_secs.saturating_sub(obs_secs);
+                w["observation_age_seconds"] = json!(age);
+                if age > CLAUDE_STALE_FALLBACK_AGE.as_secs() {
+                    w["stale_window_fallback"] = json!(true);
+                }
+            }
+        }
+    }
     if windows.is_empty() {
         row["status"] = json!("unavailable");
         row["reason"] = json!("reset_passed");
+        if is_claude_observed {
+            row["reset_assumed_ready"] = json!(true);
+        }
     }
 }
 
@@ -1767,6 +1788,43 @@ mod tests {
         assert_eq!(dropped["accounts"][1]["status"], "unavailable");
         assert_eq!(dropped["accounts"][1]["reason"], "reset_passed");
         assert_eq!(account_remaining(&dropped, "codex", "/c"), None);
+    }
+
+    // spec: specs/ap/status.md#R57
+    #[test]
+    fn claude_lookback_preserves_unexpired_seven_day_past_six_hours() {
+        let policy = json!({"accounts": {"claude": ["/invented/.claude"]}});
+        // SCN-03: 10h-old observation with seven_day still valid (9% remaining, resets +72h) and expired five_hour (-4h).
+        let ten_h_ago = NOW - 10 * 3600;
+        let mut host = Runs {
+            runs: vec![claude_run(
+                ".claude",
+                ten_h_ago,
+                json!({
+                    "seven_day": {"utilization": 0.91, "resets_at": NOW + 72 * 3600},
+                    "five_hour": {"utilization": 0.40, "resets_at": NOW - 4 * 3600}
+                }),
+            )],
+            now: UNIX_EPOCH + Duration::from_secs(NOW),
+        };
+        let report = report_with_store(&mut host, &policy, Some("/test/store"));
+        let row = &report["accounts"][0];
+        assert_eq!(row["status"], "observed", "{row}");
+        assert!(row["reason"].is_null());
+        let windows = row["windows"].as_array().unwrap();
+        assert_eq!(windows.len(), 1, "{row}");
+        assert_eq!(windows[0]["window"], "seven_day");
+        assert_eq!(windows[0]["remaining_percent"].as_f64().unwrap().round(), 9.0);
+        assert_eq!(windows[0]["observation_age_seconds"], 10 * 3600);
+        assert_eq!(windows[0]["stale_window_fallback"], true);
+
+        // Once even seven_day passes reset, emit reset_assumed_ready: true so pickers can probe once.
+        host.now = UNIX_EPOCH + Duration::from_secs(NOW + 73 * 3600);
+        let report = report_with_store(&mut host, &policy, Some("/test/store"));
+        let row = &report["accounts"][0];
+        assert_eq!(row["status"], "unavailable", "{row}");
+        assert_eq!(row["reason"], "reset_passed");
+        assert_eq!(row["reset_assumed_ready"], true);
     }
 
     // spec: specs/ap/status.md#R22

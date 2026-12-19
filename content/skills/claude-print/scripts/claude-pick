@@ -21,7 +21,7 @@ status "exhausted" (exit 3). Refusals: status "refused" (exit 2). Never prints t
 Test hooks: CLAUDE_PICK_POLICY, CLAUDE_PICK_QUOTA, CLAUDE_PICK_MIN_WEEKLY.
 """
 from decimal import Decimal, InvalidOperation
-import json, math, os, subprocess, sys
+import fnmatch, json, math, os, subprocess, sys
 
 POLICY = os.environ.get("CLAUDE_PICK_POLICY", "/etc/agent-platform/policy.json")
 TASK_ROUTES = {
@@ -162,15 +162,26 @@ def main(argv):
         with open(POLICY) as fh:
             pol = json.load(fh)
         allowed = pol["models"]["allowed"]
+        raw_never = pol["models"].get("never")
+        never = [] if raw_never is None else raw_never
         accts = pol.get("accounts", {})
         api_keys = {os.path.normpath(p) for p in (pol.get("api_key_accounts") or [])}
         homes = accts.get(f"claude/{model}") or accts.get("claude") or []
-        if not isinstance(allowed, list) or not isinstance(homes, list):
+        if not isinstance(allowed, list) or not isinstance(never, list) or not isinstance(homes, list):
+            raise ValueError
+        if any(not isinstance(pat, str) or not pat.strip() for pat in never):
             raise ValueError
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         refuse("policy_unreadable")
     if model not in allowed:
         refuse("model_not_allowed", model)
+    model_l = model.lower()
+    model_effort = f"{model}-{effort}".lower() if effort else model_l
+    candidates = (model_l, model_effort, f"claude/{model_l}", f"claude/{model_effort}")
+    for pat in never:
+        p = pat.strip().lower()
+        if any(fnmatch.fnmatchcase(cand, p) for cand in candidates):
+            refuse("model_never_allowed", f"{model_effort} matches {pat}")
     if forced is not None:
         forced_norm = os.path.normpath(forced)
         if any(os.path.normpath(h) in api_keys and forced_norm in (os.path.normpath(h), label(h)) for h in homes):

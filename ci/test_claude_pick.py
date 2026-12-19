@@ -120,6 +120,30 @@ class ClaudePickTest(unittest.TestCase):
             code, out = self.run_pick(bad_quota, "--task", "review")
             self.assertEqual((code, out["code"]), (2, "quota_unreadable"), bad_quota)
 
+    def test_models_never_globs_enforced(self):
+        pol = {
+            "models": {"allowed": ["opus", "haiku"], "never": ["*-contributor", "*-xhigh"]},
+            "accounts": {"claude/opus": ["/root/.claude"], "claude/haiku": ["/root/.claude"]},
+            "api_key_accounts": [],
+        }
+        (self.t / "policy.json").write_text(json.dumps(pol))
+        code, out = self.run_pick(self.quota(20.0), "--task", "review")
+        self.assertEqual((code, out["status"], out["effort"]), (0, "ok", "high"))
+        code, out = self.run_pick(self.quota(20.0), "--task", "arch", "--allow-non-review")
+        self.assertEqual((code, out["code"]), (2, "model_never_allowed"))
+        code, out = self.run_pick(self.quota(20.0), "--task", "review", "--effort", "xhigh")
+        self.assertEqual((code, out["code"]), (2, "model_never_allowed"))
+        # Runtime-prefixed pattern and fail-closed on malformed models.never.
+        for bad_never in (False, "", {}, [123], [""]):
+            pol["models"]["never"] = bad_never
+            (self.t / "policy.json").write_text(json.dumps(pol))
+            code, out = self.run_pick(self.quota(20.0), "--task", "review")
+            self.assertEqual((code, out["code"]), (2, "policy_unreadable"), bad_never)
+        pol["models"]["never"] = ["claude/opus-xhigh"]
+        (self.t / "policy.json").write_text(json.dumps(pol))
+        code, out = self.run_pick(self.quota(20.0), "--task", "review", "--effort", "xhigh")
+        self.assertEqual((code, out["code"]), (2, "model_never_allowed"))
+
 
 if __name__ == "__main__":
     unittest.main()

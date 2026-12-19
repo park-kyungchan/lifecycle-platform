@@ -527,6 +527,19 @@ do_install() {
     refuse "staged_version_mismatch" "$LINENO"
   fi
   apply_sysusers "$WORKTREE_DIR/deploy/sysusers.d/agent-platform.conf"
+  local tmpfiles_src="$WORKTREE_DIR/deploy/tmpfiles.d/agent-platform-runs.conf"
+  if [[ -f "$tmpfiles_src" && ! -L "$tmpfiles_src" ]]; then
+    local tmpfiles_dest="${SYSUSERS_ROOT}/etc/tmpfiles.d/agent-platform-runs.conf"
+    install -d -m 0755 -- "$(dirname -- "$tmpfiles_dest")" || refuse "tmpfiles_install_failed" "$LINENO"
+    install -m 0644 -- "$tmpfiles_src" "$tmpfiles_dest" || refuse "tmpfiles_install_failed" "$LINENO"
+    if command -v systemd-tmpfiles >/dev/null 2>&1; then
+      if [[ -n "$SYSUSERS_ROOT" ]]; then
+        systemd-tmpfiles --root="$SYSUSERS_ROOT" --create /etc/tmpfiles.d/agent-platform-runs.conf || refuse "tmpfiles_failed" "$LINENO"
+      else
+        systemd-tmpfiles --create /etc/tmpfiles.d/agent-platform-runs.conf || refuse "tmpfiles_failed" "$LINENO"
+      fi
+    fi
+  fi
   if ! mv "$tmp" "$INSTALLED"; then
     rm -f "$tmp"
     STAGED_TMP=""
