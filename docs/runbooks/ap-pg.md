@@ -139,6 +139,37 @@ docker exec --user postgres ap-pg psql -U postgres -At -c "SELECT datname FROM p
 
 A rehearsal that was killed (SIGKILL) leaves its databases: drop each name the last query lists with `scratch-drop`.
 
+## Store consumers and cutover status (`pgm-store-consumers-pg`)
+
+| Consumer | Status | Behavior with `backend.json` on `postgresql` |
+| --- | --- | --- |
+| `scripts/ap-storage-check` | PG-aware | Reads `<store_dir>/backend.json` (same R36–R37 contract as `engine/crates/ont/src/backend.rs`). PG domains are queried over the marker's Unix socket (peer auth, no password) for `pg_database_size`, schema bytes (`pg_total_relation_size` over `relkind IN ('r','m')`), `heads`/`active_heads`/`history`/`action_log` counts, and `idx_ont_%` index count; frozen `*.sqlite` files whose domain is in the marker are skipped. Without a marker, SQLite behavior is unchanged. Vector telemetry defaults to the served corpus release (`<CORPUS_RELEASES>/current.json` -> `<release_id>/index.sqlite`), returning explicit `present: false` and `reason` if absent (never falling back to stale `corpus-vectors.sqlite`). |
+| `scripts/ap-store-archive` | Fail-closed | Reads `<store_parent>/backend.json`. Refuses with exit 2 (`pg_backend_uses_pg_dump`) when the target domain is on PG (or `backend_marker_invalid` / `store_path_is_symlink` on invalid markers) before opening the store or running SQLite archive/prune/VACUUM. `--read` still serves historical SQLite archives. Disable `ap-store-archive.timer` once `work` cuts over to PG. |
+| `deploy/ap-pg-dump.timer` | Daily (pending PR #837) | Kept daily at `03:40:00 UTC` while `scripts/ap-pg` has `KEEP = 3` so retention stays 3 days (switching the timer to 15m before tiered retention ships would collapse retention to 45 minutes). Enable the 15-minute snippet below together with tiered retention after PR #837 merges. |
+| `scripts/ap-pg` | Follow-up (PR #837) | Currently keeps the newest 3 dumps (`KEEP = 3`). After PR #837 merges, land tiered 15m/hourly/daily retention together with the 15-minute timer cadence below and update `ci/test_ap_pg.py:685`. |
+| `scripts/backup-store.sh` | Follow-up (PR #828) | Not edited in `pgm-store-consumers-pg`; make PG-aware after PR #828 merges. |
+| `scripts/restore-drill.sh` | Follow-up | Currently drills encrypted `work-*.sqlite.gpg` backups; add PG dump drill support alongside cutover. |
+
+15-minute dump timer snippet (H12 e, `<=15 min` RPO — apply **only together with** tiered retention in `scripts/ap-pg` after PR #837 merges, updating `ci/test_ap_pg.py:685` in the same PR):
+
+```ini
+[Timer]
+OnCalendar=*-*-* *:00,15,30,45:00 UTC
+AccuracySec=1s
+Persistent=true
+```
+
+Verify the served release vector check read-only:
+
+```sh
+python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-storage-check | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["backend"], d["vectors"])'
+```
+
+## Rollback window
+
+- **0–48 h after cutover** (schema kept frozen): export PostgreSQL back to SQLite at one snapshot, verify digests, and remove `/var/lib/ontology-platform/ont/v2/backend.json`.
+- **>48 h after cutover**: restore from the latest verified `ap-pg` dump (target `<=15 min` RPO once the 15-minute dump timer and tiered retention are installed).
+
 ## Undo
 
 ```sh

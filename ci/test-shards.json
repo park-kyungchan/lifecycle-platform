@@ -28,6 +28,7 @@
     "check",
     "watch",
     "door",
+    "door_service",
     "orchestrate",
     "work",
     "merge",

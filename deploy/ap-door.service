@@ -1,0 +1,32 @@
+[Unit]
+Description=ap door: root-owned door service authenticating non-root store callers via SO_PEERCRED
+Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/specs/ap/door.md
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/ap door serve
+Restart=on-failure
+RestartSec=5
+Environment=HOME=/root
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
+Environment=TZ=UTC
+RuntimeDirectory=ap-door
+RuntimeDirectoryMode=0755
+StateDirectory=agent-platform/door
+StateDirectoryMode=0700
+ReadWritePaths=-/var/lib/agent-platform/door-service.jsonl
+NoNewPrivileges=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target

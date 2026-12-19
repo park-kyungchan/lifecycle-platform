@@ -470,6 +470,80 @@ work_cnt=$(ls "$t/remote/r/dir" | grep -cE '^work-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12
 { [ "$rc" -eq 4 ] && [ "$(rec 'r["code"]')" = backup_failed ] && nothing_left; } \
   && ok "sql empty files[]: backup_failed, exit 4, nothing encrypted or copied" || bad "sql empty files rc=$rc"
 
+# AP_PASS stderr contract: emitted exactly once when INVOCATION_ID is non-empty, absent when unset, bounded <= 32 KiB, no secrets.
+check_pass() {
+  local want_inv=$1 want_spec=$2
+  local cnt
+  cnt=$(grep -c '^AP_PASS ' "$t/err" || true)
+  [ "$cnt" -eq 1 ] || { echo "expected 1 AP_PASS line, got $cnt: $(cat "$t/err")"; return 1; }
+  python3 -I -c '
+import json, sys
+err_path, want_inv, spec = sys.argv[1], sys.argv[2], sys.argv[3]
+lines = [l for l in open(err_path, "r", encoding="utf-8") if l.startswith("AP_PASS ")]
+assert len(lines) == 1, lines
+line = lines[0]
+assert len(line.encode("utf-8")) <= 32768, len(line.encode("utf-8"))
+obj = json.loads(line[len("AP_PASS "):])
+assert obj["schema"] == 1 and obj["service"] == "ont-backup.service", obj
+assert obj["invocation"] == want_inv, obj
+names = [m["member"] for m in obj["members"]]
+assert len(names) == len(set(names)), ("duplicate member names", obj)
+by_m = {m["member"]: m for m in obj["members"]}
+for item in spec.split(","):
+    if not item:
+        continue
+    name, res, code = item.split("=")
+    m = by_m.get(name)
+    assert m is not None, (name, obj)
+    assert m["member_result"] == res, (name, m, obj)
+    if code != "*":
+        assert m["reason_code"] == code, (name, m, obj)
+' "$t/err" "$want_inv" "$want_spec"
+}
+# unset INVOCATION_ID emits no AP_PASS line
+conf "$R"; echo pass-unset > "$store"; env -u INVOCATION_ID AP_BACKUP_CONFIG="$t/c.json" bash "$script" > "$t/out" 2> "$t/err"; rc=$?
+{ [ "$rc" -eq 0 ] && ! grep -q '^AP_PASS ' "$t/err"; } && ok "AP_PASS omitted when INVOCATION_ID unset" || bad "AP_PASS unset rc=$rc $(cat "$t/err")"
+# ok remote copy + prune (includes config, lock, backup, retention, remote_encrypt, remote_copy, remote_list, remote_verify, remote_prune, finish — all unique)
+vclean; conf "$R,\"keep\":1"; echo pass-ok > "$store"; INVOCATION_ID=bk-ok run
+{ [ "$rc" -eq 0 ] && check_pass bk-ok "config=ok=ok,lock=ok=ok,backup=ok=ok,retention=ok=ok,remote_encrypt=ok=ok,remote_copy=ok=ok,remote_list=ok=ok,remote_verify=ok=ok,remote_prune=ok=ok,finish=ok=ok" && ! grep -q SECRET_TOKEN "$t/err"; } \
+  && ok "AP_PASS ok copy+prune: single bounded line, all 10 unique members ok, no secrets" || bad "AP_PASS ok rc=$rc $(cat "$t/err")"
+# unchanged remote
+INVOCATION_ID=bk-unchanged run
+{ [ "$rc" -eq 0 ] && check_pass bk-unchanged "config=ok=ok,lock=ok=ok,backup=ok=ok,retention=ok=ok,remote_copy=skipped=unchanged,finish=ok=ok"; } \
+  && ok "AP_PASS unchanged: backup/retention/finish ok, remote_copy skipped" || bad "AP_PASS unchanged rc=$rc $(cat "$t/err")"
+# busy lock
+flock "$state/lock" sleep 20 & holder=$!; sleep 0.5; INVOCATION_ID=bk-busy run; pkill -P "$holder"; kill "$holder" 2> /dev/null; wait "$holder" 2> /dev/null
+{ [ "$rc" -eq 0 ] && check_pass bk-busy "config=ok=ok,lock=skipped=busy,backup=skipped=busy,remote_copy=skipped=busy"; } \
+  && ok "AP_PASS busy lock: exit 0, config ok, lock/backup/remote_copy skipped" || bad "AP_PASS busy rc=$rc $(cat "$t/err")"
+# remote copy failure
+vclean; echo pass-copy-fail > "$store"; INVOCATION_ID=bk-copy-fail RCLONE_FAIL=copyto RCLONE_ERR='timeout' run
+{ [ "$rc" -eq 3 ] && check_pass bk-copy-fail "config=ok=ok,lock=ok=ok,backup=ok=ok,retention=ok=ok,remote_encrypt=ok=ok,remote_copy=failed=remote_copy_failed,finish=ok=ok" && ! grep -q SECRET_TOKEN "$t/err"; } \
+  && ok "AP_PASS copy fail: backup/encrypt/finish ok, remote_copy failed" || bad "AP_PASS copy fail rc=$rc $(cat "$t/err")"
+# remote lsf failure
+vclean; echo pass-lsf-fail > "$store"; INVOCATION_ID=bk-lsf-fail RCLONE_FAIL=lsf RCLONE_ERR='not found' run
+{ [ "$rc" -eq 3 ] && check_pass bk-lsf-fail "config=ok=ok,lock=ok=ok,backup=ok=ok,retention=ok=ok,remote_encrypt=ok=ok,remote_copy=ok=ok,remote_list=failed=remote_list_failed,finish=ok=ok" && ! grep -q SECRET_TOKEN "$t/err"; } \
+  && ok "AP_PASS lsf fail: copy/finish ok, remote_list failed" || bad "AP_PASS lsf fail rc=$rc $(cat "$t/err")"
+# remote prune failure
+vclean; echo pass-prune-fail > "$store"; INVOCATION_ID=bk-prune-fail RCLONE_FAIL=deletefile RCLONE_ERR='404' run
+{ [ "$rc" -eq 3 ] && check_pass bk-prune-fail "config=ok=ok,lock=ok=ok,backup=ok=ok,retention=ok=ok,remote_encrypt=ok=ok,remote_copy=ok=ok,remote_list=ok=ok,remote_verify=ok=ok,remote_prune=failed=remote_prune_failed,finish=ok=ok" && ! grep -q SECRET_TOKEN "$t/err"; } \
+  && ok "AP_PASS prune fail: copy/list/verify/finish ok, remote_prune failed" || bad "AP_PASS prune fail rc=$rc $(cat "$t/err")"
+# backup failure
+INVOCATION_ID=bk-bkp-fail ONT_FAIL=1 run
+{ [ "$rc" -eq 4 ] && check_pass bk-bkp-fail "config=ok=ok,lock=ok=ok,backup=failed=backup_failed,remote_copy=skipped=backup_failed,finish=ok=ok"; } \
+  && ok "AP_PASS backup fail: backup failed, remote_copy skipped, finish ok" || bad "AP_PASS bkp fail rc=$rc $(cat "$t/err")"
+# early config refusals
+INVOCATION_ID=bk-cfg-empty AP_BACKUP_CONFIG="" bash "$script" > "$t/out" 2> "$t/err"; rc=$?
+{ [ "$rc" -eq 2 ] && check_pass bk-cfg-empty "config=failed=config_empty"; } \
+  && ok "AP_PASS empty AP_BACKUP_CONFIG: config failed" || bad "AP_PASS cfg empty rc=$rc $(cat "$t/err")"
+echo 'not json' > "$t/c.json"; INVOCATION_ID=bk-cfg-bad run
+{ [ "$rc" -eq 2 ] && check_pass bk-cfg-bad "config=failed=config_invalid"; } \
+  && ok "AP_PASS invalid config JSON: config failed" || bad "AP_PASS cfg bad rc=$rc $(cat "$t/err")"
+# python3 unavailable (PATH=/nonexistent): pure-bash fallback still emits 1 valid AP_PASS line
+conf "$R"
+env -i PATH=/nonexistent INVOCATION_ID='bk-nopy/1"2' AP_BACKUP_CONFIG="$t/c.json" /bin/bash "$script" > "$t/out" 2> "$t/err"; rc=$?
+{ [ "$rc" -eq 2 ] && check_pass 'bk-nopy_1_2' "config=failed=config_invalid"; } \
+  && ok "AP_PASS PATH=/nonexistent: pure-bash fallback emits 1 valid JSON line" || bad "AP_PASS nopy rc=$rc $(cat "$t/err")"
+
 # the home of the user was neither read nor written: HOME is still empty and GNUPGHOME was never made.
 [ -z "$(ls -A "$HOME")" ] && [ ! -e "$GNUPGHOME" ] && ok "the GnuPG home of the user is untouched (HOME empty, GNUPGHOME not made)" || bad "HOME or GNUPGHOME touched: $(ls -A "$HOME")"
 [ "$fails" -eq 0 ] && echo "test-backup-store: PASS" || { echo "test-backup-store: $fails FAILED"; exit 1; }

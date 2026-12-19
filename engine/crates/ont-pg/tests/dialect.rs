@@ -416,8 +416,12 @@ fn numbers_parameters_in_declared_order() {
 #[test]
 fn rewrites_json_each_and_joins() {
     let each = |x: &str| {
+        format!("jsonb_array_elements_text(CASE WHEN jsonb_typeof({x}) = 'array' THEN {x} END)")
+    };
+    let lat = |a: &str, x: &str| {
         format!(
-            "jsonb_array_elements_text(CASE WHEN jsonb_typeof({x}) = 'array' THEN {x} ELSE CAST('[]' AS jsonb) END)"
+            "LATERAL (SELECT {a}.value COLLATE \"C\" AS value FROM {} AS {a}(value)) AS {a}",
+            each(x)
         )
     };
     assert_eq!(
@@ -425,15 +429,15 @@ fn rewrites_json_each_and_joins() {
             "SELECT t._key, j.value FROM object_desk_task AS t LEFT JOIN json_each(coalesce(t.tags, '[]')) AS j WHERE j.value LIKE 'a%'"
         ),
         format!(
-            "SELECT t._key, j.value FROM {T} AS t LEFT JOIN {} AS j(value) ON TRUE WHERE j.value ILIKE 'a%'",
-            each("CAST(coalesce(t.tags, '[]') AS jsonb)")
+            "SELECT t._key, j.value FROM {T} AS t LEFT JOIN {} ON TRUE WHERE j.value ILIKE 'a%'",
+            lat("j", "t.tags")
         )
     );
     assert_eq!(
         ok("SELECT value FROM object_desk_task, json_each(tags)"),
         format!(
-            "SELECT value FROM {T}, {} AS json_each(value)",
-            each("CAST(tags AS jsonb)")
+            "SELECT value FROM {T}, {}",
+            lat("json_each", "CAST(tags AS jsonb)")
         )
     );
     assert_eq!(
@@ -441,8 +445,8 @@ fn rewrites_json_each_and_joins() {
             "SELECT x.value FROM object_desk_task t JOIN json_each(t.tags, '$.a[0]') x JOIN object_desk_task u ON u._key = x.value"
         ),
         format!(
-            "SELECT x.value FROM {T} AS t JOIN {} AS x(value) ON TRUE JOIN {T} AS u ON u._key = x.value",
-            each("(CAST(t.tags AS jsonb) #> '{a,0}')")
+            "SELECT x.value FROM {T} AS t JOIN {} ON TRUE JOIN {T} AS u ON u._key = x.value",
+            lat("x", "(t.tags #> '{a,0}')")
         )
     );
     assert_eq!(
@@ -574,7 +578,7 @@ fn keeps_literals_and_identifiers() {
             "SELECT 'it''s json_extract(x) :a LIKE iif(' AS \"iif(\", `a b`, [c\"d] -- note\nFROM object_desk_task /* c */ WHERE 1"
         ),
         format!(
-            "SELECT 'it''s json_extract(x) :a LIKE iif(' AS \"iif(\", \"a b\", \"c\"\"d\" FROM {T} WHERE 1"
+            "SELECT 'it''s json_extract(x) :a LIKE iif(' AS \"iif(\", \"a b\", \"c\"\"d\" FROM {T} WHERE TRUE"
         )
     );
     assert_eq!(
@@ -649,7 +653,7 @@ fn rewrites_every_corpus_and_work_function() {
     assert_eq!(
         translate_select(schema, pg, sql, order).unwrap(),
         TranslatedSql {
-            sql: "WITH \"_ont_cte_0\" AS MATERIALIZED (SELECT \"replaces\", \"status\" FROM \"corpus\".\"object_search_release\") SELECT count(*) AS count FROM \"corpus\".\"object_search_release\" AS r WHERE r.status = 'published' AND ($1 IS NULL OR r._key != (CAST($1 AS jsonb) #>> '{native_key}')) AND NOT EXISTS (SELECT 1 FROM \"_ont_cte_0\" AS newer WHERE newer.status = 'published' AND (CAST(newer.replaces AS jsonb) #>> '{native_key}') = r._key)".into(),
+            sql: "WITH \"_ont_cte_0\" AS MATERIALIZED (SELECT \"replaces\", \"status\" FROM \"corpus\".\"object_search_release\" WHERE \"status\" = 'published') SELECT count(*) AS count FROM \"corpus\".\"object_search_release\" AS r WHERE r.status = 'published' AND ($1 IS NULL OR r._key != (CAST($1 AS jsonb) #>> '{native_key}')) AND NOT EXISTS (SELECT 1 FROM \"_ont_cte_0\" AS newer WHERE newer.status = 'published' AND (CAST(newer.replaces AS jsonb) #>> '{native_key}') = r._key)".into(),
             params: vec!["except".into()],
         }
     );
@@ -659,7 +663,7 @@ fn rewrites_every_corpus_and_work_function() {
     assert!(gate.ends_with(" THEN 1 ELSE 0 END AS passed"), "{gate}");
     let (_, schema, pg, sql, order) = get("sql_write_set_overlap");
     let overlap = translate_select(schema, pg, sql, order).unwrap().sql;
-    assert!(overlap.contains("AS x(value) ON TRUE JOIN \"work\".\"object_unit\" AS b ON a._key < b._key JOIN jsonb_array_elements_text("), "{overlap}");
+    assert!(overlap.contains("AS x(value)) AS x ON TRUE JOIN \"work\".\"object_unit\" AS b ON a._key < b._key JOIN LATERAL (SELECT y.value COLLATE \"C\" AS value FROM jsonb_array_elements_text("), "{overlap}");
     assert!(overlap.contains("x.value ILIKE '%/**' AND substr(CAST(y.value AS text), 1, length(CAST(x.value AS text)) - 2)"), "{overlap}");
     let (_, schema, pg, sql, order) = get("sql_cost_by_role");
     let cost = translate_select(schema, pg, sql, order).unwrap();
@@ -844,7 +848,7 @@ fn json_extract_in_a_sum_is_numeric() {
     assert_eq!(
         cost,
         TranslatedSql {
-            sql: "SELECT r.role AS role, count(DISTINCT r._key) AS runs, concat(round(CAST(coalesce(coalesce(sum(coalesce(CAST(CAST(d.value AS jsonb) #>> '{usd_micros}' AS numeric), r.settled_usd_micros, 0)), 0) / 1000000.0, 0) AS numeric), 6)) AS usd, coalesce(sum(coalesce(CAST(CAST(d.value AS jsonb) #>> '{messages}' AS numeric), 0)), 0) AS messages FROM \"work\".\"object_run\" AS r LEFT JOIN jsonb_array_elements_text(CASE WHEN jsonb_typeof(CAST(coalesce(r.days, '[]') AS jsonb)) = 'array' THEN CAST(coalesce(r.days, '[]') AS jsonb) ELSE CAST('[]' AS jsonb) END) AS d(value) ON TRUE WHERE ($1 IS NULL OR coalesce((CAST(d.value AS jsonb) #>> '{day}'), substr(CAST(r.started_at AS text), 1, 10)) >= $1) AND ($2 IS NULL OR coalesce((CAST(d.value AS jsonb) #>> '{day}'), substr(CAST(r.started_at AS text), 1, 10)) <= $2) GROUP BY r.role ORDER BY coalesce(sum(coalesce(CAST(CAST(d.value AS jsonb) #>> '{usd_micros}' AS numeric), r.settled_usd_micros, 0)), 0) DESC, role ASC".into(),
+            sql: "SELECT r.role AS role, count(DISTINCT r._key) AS runs, concat(round(CAST(coalesce(coalesce(sum(coalesce(CAST(d.value #>> '{usd_micros}' AS numeric), r.settled_usd_micros, 0)), 0) / 1000000.0, 0) AS numeric), 6)) AS usd, coalesce(sum(coalesce(CAST(d.value #>> '{messages}' AS numeric), 0)), 0) AS messages FROM \"work\".\"object_run\" AS r LEFT JOIN jsonb_array_elements(CASE WHEN jsonb_typeof(r.days) = 'array' THEN r.days END) AS d(value) ON TRUE WHERE ($1 IS NULL OR coalesce((d.value #>> '{day}'), substr(CAST(r.started_at AS text), 1, 10)) >= $1) AND ($2 IS NULL OR coalesce((d.value #>> '{day}'), substr(CAST(r.started_at AS text), 1, 10)) <= $2) GROUP BY r.role ORDER BY coalesce(sum(coalesce(CAST(d.value #>> '{usd_micros}' AS numeric), r.settled_usd_micros, 0)), 0) DESC, role ASC".into(),
             params: vec!["since".into(), "until".into()],
         }
     );
@@ -938,10 +942,16 @@ fn boolean_column_as_condition_compares_with_zero() {
 // spec: specs/ont/store-pg.md#R17
 #[test]
 fn json_each_key_is_the_zero_based_index() {
-    let tags = "jsonb_array_elements_text(CASE WHEN jsonb_typeof(CAST(t.tags AS jsonb)) = 'array' THEN CAST(t.tags AS jsonb) ELSE CAST('[]' AS jsonb) END)";
+    let tags =
+        "jsonb_array_elements_text(CASE WHEN jsonb_typeof(t.tags) = 'array' THEN t.tags END)";
     let keyed = |a: &str| {
         format!(
-            "LATERAL (SELECT {a}.value, {a}.ordinality - 1 AS key FROM {tags} WITH ORDINALITY AS {a}(value, ordinality)) AS {a}"
+            "LATERAL (SELECT {a}.value COLLATE \"C\" AS value, {a}.ordinality - 1 AS key FROM {tags} WITH ORDINALITY AS {a}(value, ordinality)) AS {a}"
+        )
+    };
+    let unkeyed = |a: &str| {
+        format!(
+            "LATERAL (SELECT {a}.value COLLATE \"C\" AS value FROM {tags} AS {a}(value)) AS {a}"
         )
     };
     assert_eq!(
@@ -962,25 +972,28 @@ fn json_each_key_is_the_zero_based_index() {
             keyed("e")
         )
     );
-    // A json_each whose `.key` is not named keeps its form.
+    // A json_each whose `.key` is not named keeps its form (with COLLATE "C").
     assert_eq!(
         ok("SELECT d.value FROM object_desk_task AS t JOIN json_each(t.tags) AS d ORDER BY t.key"),
-        format!("SELECT d.value FROM {T} AS t JOIN {tags} AS d(value) ON TRUE ORDER BY t.key")
+        format!(
+            "SELECT d.value FROM {T} AS t JOIN {} ON TRUE ORDER BY t.key",
+            unkeyed("d")
+        )
     );
     assert_eq!(
         ok("SELECT 'd.key', d.value FROM object_desk_task AS t, json_each(t.tags) AS d"),
-        format!("SELECT 'd.key', d.value FROM {T} AS t, {tags} AS d(value)")
+        format!("SELECT 'd.key', d.value FROM {T} AS t, {}", unkeyed("d"))
     );
     let next = repo_function("sql_next_units");
     assert!(
-        next.sql.contains("(SELECT (CAST(d.value AS jsonb) #>> '{native_key}') FROM LATERAL (SELECT d.value, d.ordinality - 1 AS key FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(CAST(u.depends_on AS jsonb)) = 'array' THEN CAST(u.depends_on AS jsonb) ELSE CAST('[]' AS jsonb) END) WITH ORDINALITY AS d(value, ordinality)) AS d WHERE NOT EXISTS (SELECT 1 FROM \"_ont_cte_4\" AS du WHERE du._key = (CAST(d.value AS jsonb) #>> '{native_key}') AND du.state IN ('merged', 'done')) ORDER BY d.key ASC LIMIT 1) AS dep_key"),
+        next.sql.contains("(SELECT (d.value #>> '{native_key}') FROM LATERAL (SELECT d.value, d.ordinality - 1 AS key FROM jsonb_array_elements(CASE WHEN jsonb_typeof(u.depends_on) = 'array' THEN u.depends_on END) WITH ORDINALITY AS d(value, ordinality)) AS d WHERE NOT coalesce(((d.value #>> '{native_key}')) = ANY(ARRAY(SELECT du._key FROM \"work\".\"object_unit\" AS du WHERE du.state IN ('merged', 'done'))), FALSE) ORDER BY d.key ASC LIMIT 1) AS dep_key"),
         "{}",
         next.sql
     );
     assert_eq!(next.sql.matches("ORDINALITY").count(), 1, "{}", next.sql);
     assert!(
         next.sql.contains(
-            "ELSE CAST('[]' AS jsonb) END) AS y(value) ON TRUE JOIN jsonb_array_elements_text("
+            "AS y(value)) AS y ON TRUE JOIN LATERAL (SELECT x.value COLLATE \"C\" AS value FROM jsonb_array_elements_text("
         ),
         "{}",
         next.sql
@@ -1360,7 +1373,7 @@ fn hoists_correlated_and_repeated_non_pk_subqueries_into_materialized_ctes() {
     .unwrap();
     assert_eq!(
         nested.sql,
-        "WITH \"_ont_cte_0\" AS MATERIALIZED (SELECT \"_from_key\", \"_to_key\" FROM \"ont_desk\".\"link_child_of\"), \"_ont_cte_1\" AS MATERIALIZED (SELECT \"_key\", \"state\" FROM \"ont_desk\".\"object_item\") SELECT a._key FROM \"ont_desk\".\"object_item\" AS a WHERE EXISTS (SELECT 1 FROM \"_ont_cte_1\" AS b WHERE b.state = 'open' AND EXISTS (SELECT 1 FROM \"_ont_cte_0\" AS l WHERE l._from_key = b._key AND l._to_key = a._key))"
+        "WITH \"_ont_cte_0\" AS MATERIALIZED (SELECT \"_from_key\", \"_to_key\" FROM \"ont_desk\".\"link_child_of\"), \"_ont_cte_1\" AS MATERIALIZED (SELECT \"_key\", \"state\" FROM \"ont_desk\".\"object_item\" WHERE \"state\" = 'open') SELECT a._key FROM \"ont_desk\".\"object_item\" AS a WHERE EXISTS (SELECT 1 FROM \"_ont_cte_1\" AS b WHERE b.state = 'open' AND EXISTS (SELECT 1 FROM \"_ont_cte_0\" AS l WHERE l._from_key = b._key AND l._to_key = a._key))"
     );
 
     // UNION ALL branches keep independent alias scopes.
@@ -1406,7 +1419,7 @@ fn work_and_corpus_cte_hoisting_preserves_inline_and_pk_paths() {
     let brief = repo_function("sql_work_brief");
     assert!(
         brief.sql.starts_with(
-            "WITH \"_ont_cte_0\" AS MATERIALIZED (SELECT \"intent\", \"state\", \"use\", \"used_at\" FROM \"work\".\"object_unit\") "
+            "WITH \"_ont_cte_0\" AS MATERIALIZED (SELECT \"intent\", \"state\", \"use\", \"used_at\" FROM \"work\".\"object_unit\" WHERE \"state\" IN ('draft', 'merged')) "
         ),
         "{}",
         brief.sql
@@ -1428,13 +1441,18 @@ fn work_and_corpus_cte_hoisting_preserves_inline_and_pk_paths() {
     );
     assert!(brief.params.is_empty(), "{:?}", brief.params);
 
-    // P1: sql_units_owing_use hoists object_intent(_key, status).
+    // P1: sql_units_owing_use rewrites single-table PK NOT EXISTS into an InitPlan = ANY(ARRAY(...)).
     let owing = repo_function("sql_units_owing_use");
     assert!(
-        owing.sql.starts_with(
-            "WITH \"_ont_cte_0\" AS MATERIALIZED (SELECT \"_key\", \"status\" FROM \"work\".\"object_intent\") "
+        owing.sql.contains(
+            "NOT coalesce(((CAST(u.intent AS jsonb) #>> '{native_key}')) = ANY(ARRAY(SELECT i._key FROM \"work\".\"object_intent\" AS i WHERE i.status IN ('met', 'retired'))), FALSE)"
         ),
         "{}",
+        owing.sql
+    );
+    assert!(
+        !owing.sql.starts_with("WITH "),
+        "sql_units_owing_use should not materialize object_intent: {}",
         owing.sql
     );
 
@@ -1477,4 +1495,209 @@ fn work_and_corpus_cte_hoisting_preserves_inline_and_pk_paths() {
     assert!(views.contains("object_unit"), "{views:?}");
     assert!(views.contains("object_intent"), "{views:?}");
     assert!(views.contains("object_hold"), "{views:?}");
+}
+
+// spec: specs/ont/store-pg.md#R17
+// spec: specs/ont/store-pg.md#R18
+// spec: specs/ont/store-pg.md#R19
+#[test]
+fn parity_v51_dialect_rules() {
+    // 1. json_each.type maps JSONB types to SQLite type names (standalone and with .key).
+    let typed = ok("SELECT je.value, je.type FROM json_each(:a) AS je WHERE je.type = 'text'");
+    assert!(typed.contains("jsonb_array_elements("), "{typed}");
+    assert!(typed.contains("WHEN 'string' THEN 'text'"), "{typed}");
+    assert!(typed.contains("WHEN 'boolean' THEN CASE WHEN je.elem = CAST('true' AS jsonb) THEN 'true' ELSE 'false' END"), "{typed}");
+    assert!(typed.contains("THEN 'integer' ELSE 'real'"), "{typed}");
+    assert!(typed.contains("COLLATE \"C\" AS value"), "{typed}");
+    assert!(typed.contains("AS type FROM"), "{typed}");
+    assert!(!typed.contains("ORDINALITY"), "{typed}");
+
+    let keyed_typed =
+        ok("SELECT je.key, je.value, je.type FROM json_each(:a) AS je WHERE je.type = 'text'");
+    assert!(
+        keyed_typed.contains("WITH ORDINALITY AS je(elem, ordinality)"),
+        "{keyed_typed}"
+    );
+    assert!(
+        keyed_typed.contains("je.ordinality - 1 AS key"),
+        "{keyed_typed}"
+    );
+
+    // 2. Integer literals in whole-boolean position become TRUE/FALSE.
+    assert_eq!(
+        ok("SELECT 1 FROM object_desk_task AS t LEFT JOIN object_desk_task AS u ON 1 WHERE 0"),
+        format!("SELECT 1 FROM {T} AS t LEFT JOIN {T} AS u ON TRUE WHERE FALSE")
+    );
+    assert_eq!(
+        ok(
+            "SELECT 1 FROM object_desk_task AS t JOIN object_desk_task AS u ON 1 = 1 WHERE CASE t.due WHEN 1 THEN 1 ELSE 0 END = 1"
+        ),
+        format!(
+            "SELECT 1 FROM {T} AS t JOIN {T} AS u ON 1 = 1 WHERE CASE t.due WHEN 1 THEN 1 ELSE 0 END = 1"
+        )
+    );
+    assert_eq!(
+        ok("SELECT CASE WHEN 1 THEN 'a' ELSE 'b' END FROM object_desk_task"),
+        format!("SELECT CASE WHEN TRUE THEN 'a' ELSE 'b' END FROM {T}")
+    );
+
+    // 3. iif mixing jsonb column with text param casts jsonb branch(es) to text.
+    let mixed = tr(
+        "SELECT iif(:a IS NULL, :b, t.tags) FROM object_desk_task AS t",
+        &["a", "b"],
+    )
+    .unwrap()
+    .sql;
+    assert_eq!(
+        mixed,
+        format!("SELECT CASE WHEN $1 IS NULL THEN $2 ELSE CAST(t.tags AS text) END FROM {T} AS t")
+    );
+    // Pure jsonb + NULL stays jsonb.
+    let pure_jsonb = tr(
+        "SELECT iif(:a IS NULL, NULL, t.tags) FROM object_desk_task AS t",
+        &["a"],
+    )
+    .unwrap()
+    .sql;
+    assert_eq!(
+        pure_jsonb,
+        format!("SELECT CASE WHEN $1 IS NULL THEN NULL ELSE t.tags END FROM {T} AS t")
+    );
+
+    // 4. Work functions: sql_design_depth, sql_wave_cap_room, sql_wave_paths_overlap, sql_design_amendments, sql_units_owing_use.
+    let depth = repo_function("sql_design_depth");
+    assert!(
+        depth.sql.contains("AS type FROM jsonb_array_elements("),
+        "{}",
+        depth.sql
+    );
+    let cap = repo_function("sql_wave_cap_room");
+    assert!(cap.sql.contains(") AS t ON TRUE) AS q"), "{}", cap.sql);
+    assert!(
+        cap.sql.contains("WHERE \"state\" IN ('ready', 'running')"),
+        "{}",
+        cap.sql
+    );
+    let paths = repo_function("sql_wave_paths_overlap");
+    assert!(
+        paths
+            .sql
+            .contains("CAST((SELECT CASE WHEN t.active THEN NULL ELSE t.write_paths END"),
+        "{}",
+        paths.sql
+    );
+    let amend = repo_function("sql_design_amendments");
+    assert!(!amend.sql.starts_with("WITH "), "{}", amend.sql);
+    assert!(amend.sql.contains("LIMIT 1) IS NOT NULL)"), "{}", amend.sql);
+    let all = repo_functions();
+    let (_, schema, pg, sql, order) = all.iter().find(|f| f.0 == "sql_units_owing_use").unwrap();
+    let (_, views) = translate_select_views(schema, pg, sql, order).unwrap();
+    assert!(views.contains("object_intent"), "{views:?}");
+}
+
+// spec: specs/ont/store-pg.md#R17
+// spec: specs/ont/store-pg.md#R19
+#[test]
+fn parity_v51_r2_counterexamples() {
+    let ls = link_desk();
+
+    // 1. Unqualified column in NOT EXISTS `<lhs>` must NOT be lifted out of the subquery.
+    let rel_schema = Schema::parse(
+        json!({
+            "format": "ontology-schema/v1",
+            "domain": "desk",
+            "version": 1,
+            "namespace": {"instance": "test", "account": "root"},
+            "object_types": {
+                "release": {
+                    "owner": "ontology",
+                    "primary_key": {"from": "$action_id"},
+                    "properties": {
+                        "replaces": {"type": "string", "required": false},
+                        "status": {"type": "string", "required": false}
+                    }
+                }
+            },
+            "link_types": {}
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .unwrap();
+    let unqual_lhs = translate_select(
+        &rel_schema,
+        "ont_desk",
+        "SELECT r._key FROM object_release AS r WHERE NOT EXISTS (SELECT 1 FROM object_release AS n WHERE n._key = replaces AND n.status = 'published')",
+        &[],
+    )
+    .unwrap()
+    .sql;
+    assert!(unqual_lhs.contains("NOT EXISTS ("), "{unqual_lhs}");
+    assert!(!unqual_lhs.contains("ANY(ARRAY("), "{unqual_lhs}");
+
+    // 2. Top-level OR skips CTE indexed-filter pushdown.
+    let cte_or = translate_select(
+        &ls,
+        "ont_desk",
+        "SELECT (SELECT count(*) FROM object_item AS i WHERE i.state = 'open' OR i.title = 'x'), (SELECT count(*) FROM object_item AS j WHERE j.state = 'closed')",
+        &[],
+    )
+    .unwrap()
+    .sql;
+    assert!(
+        cte_or.starts_with("WITH \"_ont_cte_0\" AS MATERIALIZED (SELECT "),
+        "{cte_or}"
+    );
+    let (cte_head, _) = cte_or.split_once(" SELECT ").unwrap();
+    assert!(!cte_head.contains(" WHERE "), "{cte_head}");
+
+    // 3. Two occurrences with different indexed filters merge as union.
+    let cte_union = translate_select(
+        &ls,
+        "ont_desk",
+        "SELECT (SELECT count(*) FROM object_item AS i WHERE i.state = 'open'), (SELECT count(*) FROM object_item AS j WHERE j.state = 'closed')",
+        &[],
+    )
+    .unwrap()
+    .sql;
+    assert!(
+        cte_union.starts_with(
+            "WITH \"_ont_cte_0\" AS MATERIALIZED (SELECT \"state\" FROM \"ont_desk\".\"object_item\" WHERE \"state\" IN ('closed', 'open')) "
+        ),
+        "{cte_union}"
+    );
+
+    // 4. One occurrence without a filter skips CTE indexed-filter pushdown.
+    let cte_unfiltered = translate_select(
+        &ls,
+        "ont_desk",
+        "SELECT (SELECT count(*) FROM object_item AS i WHERE i.state = 'open'), (SELECT count(*) FROM object_item AS j)",
+        &[],
+    )
+    .unwrap()
+    .sql;
+    assert!(
+        cte_unfiltered.starts_with("WITH \"_ont_cte_0\" AS MATERIALIZED (SELECT "),
+        "{cte_unfiltered}"
+    );
+    let (cte_head, _) = cte_unfiltered.split_once(" SELECT ").unwrap();
+    assert!(!cte_head.contains(" WHERE "), "{cte_head}");
+
+    // 5. `rest` referencing an outer alias leaves NOT EXISTS inline.
+    let rest_outer = translate_select(
+        &ls,
+        "ont_desk",
+        "SELECT r._key FROM object_item AS r WHERE NOT EXISTS (SELECT 1 FROM object_item AS n WHERE n._key = json_extract(r.parent, '$.native_key') AND n.state = r.state)",
+        &[],
+    )
+    .unwrap()
+    .sql;
+    assert!(rest_outer.contains("NOT EXISTS ("), "{rest_outer}");
+    assert!(!rest_outer.contains("ANY(ARRAY("), "{rest_outer}");
+
+    // 6. BETWEEN 0 AND 1 stays numeric (neither 0 nor 1 rewritten to FALSE/TRUE).
+    assert_eq!(
+        ok("SELECT 1 FROM object_desk_task AS t WHERE t.due BETWEEN 0 AND 1"),
+        format!("SELECT 1 FROM {T} AS t WHERE t.due BETWEEN 0 AND 1")
+    );
 }

@@ -43,6 +43,9 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+mod service;
+pub use service::{DEFAULT_SERVICE_SOCKET, DOOR_HELP, SERVICE_SOCKET_ENV, call_service, door_cli};
+
 /// The roles whose `check` the door serves (R3).
 const CHECKERS: [&str; 3] = ["implementer", "fixer", "verifier"];
 /// The roles whose `hook` the door serves (R9).

@@ -1,5 +1,5 @@
 [Unit]
-Description=Daily storage telemetry and Stage 3 Cloud SQL trigger check (ADR-001)
+Description=Daily storage telemetry (SQLite/PG + served corpus release) and ADR-001 Stage 3 trigger check
 Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/deploy/README.md
 
 [Service]

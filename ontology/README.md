@@ -3468,3 +3468,15 @@ Version 51 adds additive schema support for `design-method-ontology` (`dmo-2-fun
 - `open_wave` adds `first_unit_form` via `sql_first_units_valid` (`^[A-Za-z0-9._-]{1,80}$`).
 - View `wave_handover` (args `[selector]`) renders the eight handover members in `sql_handover_bytes` order.
 - SQL functions granted to `lead` and `design_lead` (`sql_first_units_valid` to `lead`): `sql_design_forest` (`answer_bytes` 4000, space-delimited rows embedding `sql_next_units` verbatim), `sql_design_amendments` (`answer_bytes` 32768, newest 1..10), `sql_design_depth` and `sql_design_depth_level` (guarded list ⊇ `policy.json` `units.approval.guarded`), and `sql_design_ledger` (`answer_bytes` 4096).
+
+## Version 52: service pass evidence (`ohb-pass-schema`)
+
+Version 51 remains pinned at `ea5d97a9:ontology/work.schema.json`, sha256 `3d9914b4070493185ddfab87f2352c1a0e49fc4d3bb53da6d3e0cf423ba9a09f`.
+Version 52 adds additive, non-breaking schema support for durable per-invocation service pass evidence consumed by the existing `watch:delivery` and `watch:records` detectors (no new detector namespace; `designs/helium-oht-waveb-redesign-20261218.md`):
+
+- Value types: `pass_outcome` (`ok|degraded|failed`), `member_result` (`ok|failed|skipped|expected_offline`), `service_unit` (`^[a-z0-9-]+\.service$`).
+- Object type `service_pass` (`primary_key` `$action_id`, link `service_pass_host` to `host`): `service`, `host`, `trigger` (`<= 200` B), `started_at`, `ended_at`, `next_due_by`, `outcome`, and `members` (`array<struct{member, member_result, reason_code, detail}>`, without `max_bytes` on struct fields per `ont-core` `StructType`).
+- Action `record_service_pass`: enforces `host_unknown`, `members_empty` (`$members != []`), `ended_before_started` (`ended_at >= started_at`), and `outcome_mismatch` (`outcome == sql_pass_outcome_of(members)`). Granted to `lead` and `watch` only.
+- SQL functions: `sql_pass_outcome_of(members) -> string` (`failed` if `>=1` `failed` and `0` `ok`; `degraded` if `>=1` `failed` and `>=1` `ok`; else `ok` — legitimate `skipped`/`expected_offline` yield `ok`; held via `grants[0]` and `lead`) and `sql_service_health(service?) -> array<struct{service, last_outcome, last_ended_at, last_ok_at, next_due_by, silent, failed_reasons, repeated_failed_reasons}>` (sub-day UTC `silent` via `ont_day(:now)` arithmetic without `printf %02d`, `failed_reasons` from latest pass, `repeated_failed_reasons` in both last 2 passes; granted to `lead`, `watch`, and `grants[0]`). `sql_work_brief` is unchanged.
+- Criterion 3 (7-day pass-integrity read): count `service_pass` rows where `outcome = 'ok'` and any member has `member_result = 'failed'` (must be `0`).
+- `ontology/migrate` knows version 52 (`HIGHEST = 52`, `52: empty_step`); `51 52` carries nothing and `52 53` exits 2 (`unknown_pair`). `ontology/rehearsal.sh` installs `work@52` and ends with `v52 ont-sql rehearsal: ok`.

@@ -633,16 +633,53 @@ struct Rewrite {
     read: RefCell<BTreeSet<String>>,
     /// Per table alias (or view name), its properties of base `boolean` (R19).
     boolean: BTreeMap<String, BTreeSet<String>>,
+    /// Per table alias (or view name), its properties stored as `jsonb` (`array`, `struct`, `ref`).
+    jsonb: BTreeMap<String, BTreeSet<String>>,
+    /// Unambiguous property names that are always `jsonb` across the schema (for derived subqueries).
+    jsonb_props: BTreeSet<String>,
     /// The names whose `.key` the text names (R17).
     keyed: BTreeSet<String>,
+    /// The names whose `.type` the text names (`json_each.type`, R17).
+    typed: BTreeSet<String>,
+    /// `json_each` aliases whose `.value` is only ever used as arg 0 of `json_extract` (R17).
+    jsonb_elem: BTreeSet<String>,
     /// Global token index of a hoisted view ref -> its materialized CTE name.
     hoisted: BTreeMap<usize, String>,
+    /// Global token index of `NOT EXISTS (...)` -> safe InitPlan anti-join rewrite plan.
+    anti_joins: BTreeMap<usize, AntiJoin>,
+    /// Global token index of `EXISTS (...)` inside `OR` -> inline PK lookup rewrite (`SELECT 1 ... LIMIT 1`).
+    pk_exists: BTreeSet<usize>,
 }
 
-/// Planned `WITH "<cte>" AS MATERIALIZED (SELECT <cols> FROM "<pg>"."<view>")`
+/// Safe rewrite of `NOT EXISTS (SELECT 1 FROM <view> AS <a> WHERE <a>._key = <lhs> AND <rest>)`
+/// where `<rest>` references only `<a>` (no outer aliases), avoiding TOAST-heavy nested-loop anti-joins.
+#[derive(Clone)]
+struct AntiJoin {
+    /// Index of the closing `)` of `EXISTS (...)`.
+    end_paren: usize,
+    /// Token offset and slice of `<lhs>` (the outer expression compared to `<a>._key`).
+    lhs_off: usize,
+    lhs_end: usize,
+    /// View name (`object_<type>`).
+    view: String,
+    /// Optional alias as written.
+    alias: Option<String>,
+    /// Inner-only WHERE predicate slices (excluding `<a>._key = <lhs>`).
+    rest: Vec<(usize, usize)>,
+}
+
+/// One planned `WITH "<name>" AS MATERIALIZED (SELECT <cols> FROM "<pg>"."<view>" [WHERE ...])`.
+struct CteDef {
+    name: String,
+    view: String,
+    cols: BTreeSet<String>,
+    filter: Option<(String, Vec<String>)>,
+}
+
+/// Planned `WITH "<cte>" AS MATERIALIZED (SELECT <cols> FROM "<pg>"."<view>" [WHERE ...])`
 /// clauses for correlated and repeated non-PK expression-subquery view refs.
 struct CtePlan {
-    ctes: Vec<(String, String, BTreeSet<String>)>,
+    ctes: Vec<CteDef>,
     sites: BTreeMap<usize, String>,
 }
 
@@ -1175,7 +1212,108 @@ fn resolve_alias(
 /// Analyze the token stream of a `SELECT` and plan `MATERIALIZED` CTEs for
 /// schema views referenced inside correlated or repeated non-PK expression
 /// subqueries. Never fails; invalid SQL is still refused by `Rewrite`.
-fn plan_view_ctes(schema: &Schema, t: &[Tok]) -> CtePlan {
+/// Extract top-level conjunctive `<eff>.<col> = '<lit>'` or `<eff>.<col> IN ('<lit>', ...)`
+/// predicates (only when no top-level `OR` is present in `t[ws..we]`).
+fn where_indexed_eq_in(
+    t: &[Tok],
+    ws: usize,
+    we: usize,
+    eff: &str,
+    indexed_cols: &BTreeSet<String>,
+) -> BTreeMap<String, BTreeSet<String>> {
+    let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let Some(parts) = split_top_and(t, ws, we) else {
+        return out;
+    };
+    for (ps, pe) in parts {
+        let Some(a_idx) = sig_before(t, ps, pe) else {
+            continue;
+        };
+        if name_at(t, Some(a_idx)).as_deref() != Some(eff) {
+            continue;
+        }
+        let Some(dot) = sig_before(t, a_idx + 1, pe).filter(|d| is_punct(t, Some(*d), ".")) else {
+            continue;
+        };
+        let Some(col_idx) = sig_before(t, dot + 1, pe) else {
+            continue;
+        };
+        let Some(col) = name_at(t, Some(col_idx)) else {
+            continue;
+        };
+        if !indexed_cols.contains(&col) {
+            continue;
+        }
+        let Some(op_idx) = sig_before(t, col_idx + 1, pe) else {
+            continue;
+        };
+        let mut vals = BTreeSet::new();
+        if is_punct(t, Some(op_idx), "=") || is_punct(t, Some(op_idx), "==") {
+            if let Some(v_idx) = sig_before(t, op_idx + 1, pe)
+                && let Some(Tok::Str(s)) = t.get(v_idx)
+                && sig_before(t, v_idx + 1, pe).is_none()
+            {
+                vals.insert(s.clone());
+            }
+        } else if word(t, Some(op_idx)).as_deref() == Some("in")
+            && let Some(open) = sig_before(t, op_idx + 1, pe).filter(|o| is_punct(t, Some(*o), "("))
+            && let Ok(end_p) = close(t, open)
+            && sig_before(t, end_p + 1, pe).is_none()
+        {
+            let inner = &t[open + 1..end_p];
+            let items = split_args(inner);
+            if !items.is_empty() && items.iter().all(|it| only_literal(it).is_some()) {
+                for it in items {
+                    if let Some(s) = only_literal(it) {
+                        vals.insert(s.to_string());
+                    }
+                }
+            }
+        }
+        if !vals.is_empty() {
+            out.entry(col)
+                .and_modify(|cur| cur.retain(|v| vals.contains(v)))
+                .or_insert(vals);
+        }
+    }
+    out
+}
+
+/// Text-indexed property names of `view` that `ddl.rs` creates a partial expression index on.
+fn indexed_text_cols(schema: &Schema, view: &str) -> BTreeSet<String> {
+    const INDEXED_NAMES: &[&str] = &[
+        "status", "state", "detector", "role", "kind", "provider", "suite",
+    ];
+    let Some(ty) = view.strip_prefix("object_") else {
+        return BTreeSet::new();
+    };
+    let Some(obj) = schema.object_types.get(ty) else {
+        return BTreeSet::new();
+    };
+    obj.properties
+        .iter()
+        .filter(|(name, prop)| {
+            let is_str = base(schema, &prop.ty) == Some(ScalarType::String);
+            if !is_str {
+                return false;
+            }
+            if INDEXED_NAMES.contains(&name.as_str()) {
+                return true;
+            }
+            matches!(
+                &prop.ty,
+                PropertyType::ValueType(v)
+                    if schema
+                        .value_types
+                        .get(&v.value_type)
+                        .is_some_and(|d| d.enum_values.is_some())
+            )
+        })
+        .map(|(name, _)| name.to_ascii_lowercase())
+        .collect()
+}
+
+fn plan_view_ctes(schema: &Schema, t: &[Tok], skip_hoist: &BTreeSet<usize>) -> CtePlan {
     let view_cols = view_columns(schema);
     let mut scopes = vec![ScopeInfo::new(None, false)];
     let mut occs = Vec::new();
@@ -1295,7 +1433,7 @@ fn plan_view_ctes(schema: &Schema, t: &[Tok]) -> CtePlan {
 
     let mut non_pk_scopes: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
     for occ in &occs {
-        if is_expr_subquery(occ.scope) && !occ.is_pk_pinned {
+        if is_expr_subquery(occ.scope) && !occ.is_pk_pinned && !skip_hoist.contains(&occ.tok_idx) {
             non_pk_scopes
                 .entry(occ.view.clone())
                 .or_default()
@@ -1306,6 +1444,7 @@ fn plan_view_ctes(schema: &Schema, t: &[Tok]) -> CtePlan {
     for (idx, occ) in occs.iter().enumerate() {
         if is_expr_subquery(occ.scope)
             && !occ.is_pk_pinned
+            && !skip_hoist.contains(&occ.tok_idx)
             && (scopes[occ.scope].correlated
                 || non_pk_scopes
                     .get(&occ.view)
@@ -1352,6 +1491,53 @@ fn plan_view_ctes(schema: &Schema, t: &[Tok]) -> CtePlan {
                 .to_string(),
             );
         }
+        let idx_cols = indexed_text_cols(schema, &view);
+        let mut common_filter: Option<BTreeMap<String, BTreeSet<String>>> = None;
+        for &idx in &idxs {
+            let occ = &occs[idx];
+            // Only push down when the subquery scope/branch references a single view (no JOIN).
+            let single_table = by_scope_branch
+                .get(&(occ.scope, occ.branch))
+                .is_some_and(|v| v.len() == 1);
+            let Some(spans) = scopes[occ.scope].wheres.get(&occ.branch) else {
+                common_filter = Some(BTreeMap::new());
+                break;
+            };
+            if !single_table || spans.is_empty() || idx_cols.is_empty() {
+                common_filter = Some(BTreeMap::new());
+                break;
+            }
+            let mut occ_map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            for &(ws, we) in spans {
+                for (c, vs) in where_indexed_eq_in(t, ws, we, &occ.eff, &idx_cols) {
+                    occ_map
+                        .entry(c)
+                        .and_modify(|cur| cur.retain(|v| vs.contains(v)))
+                        .or_insert(vs);
+                }
+            }
+            common_filter = Some(match common_filter {
+                None => occ_map,
+                Some(mut acc) => {
+                    acc.retain(|c, vs| {
+                        if let Some(other) = occ_map.get(c) {
+                            vs.extend(other.iter().cloned());
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    acc
+                }
+            });
+        }
+        let cte_filter = common_filter
+            .and_then(|m| {
+                m.into_iter()
+                    .filter(|(_, vs)| !vs.is_empty())
+                    .min_by_key(|(c, vs)| (vs.len(), c.clone()))
+            })
+            .map(|(c, vs)| (c, vs.into_iter().collect::<Vec<_>>()));
         let cte_name = loop {
             let cand = format!("_ont_cte_{next_id}");
             next_id += 1;
@@ -1363,7 +1549,15 @@ fn plan_view_ctes(schema: &Schema, t: &[Tok]) -> CtePlan {
         for idx in idxs {
             sites.insert(occs[idx].tok_idx, cte_name.clone());
         }
-        ctes.push((cte_name, view, cols));
+        if let Some((ref col, _)) = cte_filter {
+            cols.insert(col.clone());
+        }
+        ctes.push(CteDef {
+            name: cte_name,
+            view,
+            cols,
+            filter: cte_filter,
+        });
     }
     CtePlan { ctes, sites }
 }
@@ -1445,17 +1639,523 @@ fn boolean_columns(schema: &Schema, t: &[Tok]) -> BTreeMap<String, BTreeSet<Stri
         .collect()
 }
 
+/// Per alias or view name of an object view, the properties stored as `jsonb`
+/// (reference, array, or struct) in every object type the name stands for.
+fn jsonb_columns(schema: &Schema, t: &[Tok]) -> BTreeMap<String, BTreeSet<String>> {
+    let mut types: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut other: BTreeSet<String> = BTreeSet::new();
+    for k in (0..t.len()).filter(|k| t.get(*k) != Some(&Tok::Space)) {
+        let (next, before) = (sig(t, k + 1), prev_sig(t, k));
+        let table = !is_punct(t, next, ".") && !is_punct(t, next, "(") && !is_punct(t, before, ".");
+        let view = name_at(t, Some(k))
+            .filter(|_| table)
+            .and_then(|n| Some((n.strip_prefix("object_")?.to_string(), n)))
+            .filter(|(ty, _)| schema.object_types.contains_key(ty));
+        let after_as = word(t, next).as_deref() == Some("as");
+        let alias_at = if after_as {
+            next.and_then(|j| sig(t, j + 1))
+        } else {
+            next
+        };
+        let alias = match alias_at.and_then(|j| t.get(j)) {
+            Some(Tok::Word(w))
+                if after_as || !AFTER_TABLE.contains(&w.to_ascii_lowercase().as_str()) =>
+            {
+                Some(w.to_ascii_lowercase())
+            }
+            Some(Tok::Ident(s)) => Some(s.to_ascii_lowercase()),
+            _ => None,
+        };
+        if let Some((ty, n)) = view {
+            types.entry(n).or_default().insert(ty.clone());
+            if let Some(a) = alias {
+                types.entry(a).or_default().insert(ty);
+            }
+        } else if let Some(a) = alias.filter(|_| after_as || is_punct(t, Some(k), ")")) {
+            other.insert(a);
+        }
+    }
+    let jsonb_of = |ty: &String| -> BTreeSet<String> {
+        schema.object_types.get(ty).map_or_else(BTreeSet::new, |o| {
+            o.properties
+                .iter()
+                .filter(|(_, p)| base(schema, &p.ty).is_none())
+                .map(|(name, _)| name.to_ascii_lowercase())
+                .collect()
+        })
+    };
+    types
+        .into_iter()
+        .filter(|(n, _)| !other.contains(n))
+        .filter_map(|(n, tys)| {
+            let mut each = tys.iter().map(jsonb_of);
+            let first = each.next()?;
+            let cols: BTreeSet<String> =
+                each.fold(first, |c, own| c.intersection(&own).cloned().collect());
+            (!cols.is_empty()).then_some((n, cols))
+        })
+        .collect()
+}
+
+/// Property names that are unambiguously `jsonb` (`array`/`struct`/`ref`) in every
+/// object type where they appear (never a scalar/value-type property in another type).
+fn unambiguous_jsonb_props(schema: &Schema) -> BTreeSet<String> {
+    let mut is_jsonb: BTreeSet<String> = BTreeSet::new();
+    let mut is_scalar: BTreeSet<String> = BTreeSet::new();
+    for obj in schema.object_types.values() {
+        for (name, p) in &obj.properties {
+            let ln = name.to_ascii_lowercase();
+            if base(schema, &p.ty).is_none() {
+                is_jsonb.insert(ln);
+            } else {
+                is_scalar.insert(ln);
+            }
+        }
+    }
+    is_jsonb.difference(&is_scalar).cloned().collect()
+}
+
 /// The names whose `.key` the text names (`<name>.key`), lowercased (R17).
 fn keyed_names(t: &[Tok]) -> BTreeSet<String> {
+    dot_prop_names(t, "key")
+}
+
+/// The names whose `.type` the text names (`<name>.type`), lowercased (R17).
+fn typed_names(t: &[Tok]) -> BTreeSet<String> {
+    dot_prop_names(t, "type")
+}
+
+fn dot_prop_names(t: &[Tok], prop: &str) -> BTreeSet<String> {
     (0..t.len())
         .filter(|k| !is_punct(t, prev_sig(t, *k), "."))
         .filter(|k| is_punct(t, sig(t, k + 1), "."))
         .filter(|k| {
             let dot = sig(t, k + 1).unwrap_or(*k);
-            name_at(t, sig(t, dot + 1)).as_deref() == Some("key")
+            name_at(t, sig(t, dot + 1)).as_deref() == Some(prop)
         })
         .filter_map(|k| name_at(t, Some(k)))
         .collect()
+}
+
+/// Aliases of `json_each(...)` whose `.value` is referenced exclusively as the
+/// first argument of `json_extract(<alias>.value, <path>)`, with no `.type`,
+/// no `<alias>.*`, and no unqualified `value` reference in the query.
+fn jsonb_only_aliases(t: &[Tok], typed: &BTreeSet<String>) -> BTreeSet<String> {
+    let mut je_aliases = BTreeSet::new();
+    let mut other_aliases = BTreeSet::new();
+    let mut has_unqual_value = false;
+    for i in 0..t.len() {
+        if let Some(w) = word(t, Some(i)) {
+            if w == "value" && !is_punct(t, prev_sig(t, i), ".") && !is_punct(t, sig(t, i + 1), "(")
+            {
+                has_unqual_value = true;
+            }
+            if w == "json_each" && is_punct(t, sig(t, i + 1), "(") {
+                let open = sig(t, i + 1).unwrap_or(i);
+                if let Ok(end) = close(t, open) {
+                    let mut j = sig(t, end + 1);
+                    if word(t, j).as_deref() == Some("as") {
+                        j = j.and_then(|k| sig(t, k + 1));
+                    }
+                    if let Some(a) = name_at(t, j)
+                        && !AFTER_TABLE.contains(&a.as_str())
+                    {
+                        je_aliases.insert(a);
+                    }
+                }
+            }
+        }
+    }
+    if has_unqual_value || je_aliases.is_empty() {
+        return BTreeSet::new();
+    }
+    // Exclude any alias also used on a non-json_each table or subquery.
+    for i in 0..t.len() {
+        let next = sig(t, i + 1);
+        let after_as = word(t, next).as_deref() == Some("as");
+        let is_je_close =
+            matches!(t.get(i), Some(Tok::Punct(p)) if p == ")") && prev_open_is_json_each(t, i);
+        if is_je_close {
+            continue;
+        }
+        let alias_at = if after_as {
+            next.and_then(|k| sig(t, k + 1))
+        } else {
+            next
+        };
+        let is_table_tok = match t.get(i) {
+            Some(Tok::Punct(p)) if p == ")" => true,
+            Some(Tok::Word(_) | Tok::Ident(_)) => {
+                !is_punct(t, next, ".") && !is_punct(t, next, "(")
+            }
+            _ => false,
+        };
+        if is_table_tok
+            && (after_as || matches!(t.get(i), Some(Tok::Punct(p)) if p == ")"))
+            && let Some(a) = name_at(t, alias_at)
+            && (after_as || !AFTER_TABLE.contains(&a.as_str()))
+        {
+            // Only exclude if it looks like a table/subquery alias (not a column AS alias)?
+            // Actually excluding column AS aliases too is strictly conservative & safe.
+            other_aliases.insert(a);
+        }
+    }
+    // Actually check non-json_each FROM/JOIN aliases cleanly using AFTER_TABLE.
+    let mut seen_je: BTreeSet<String> = BTreeSet::new();
+    let mut bad: BTreeSet<String> = BTreeSet::new();
+    for a in &je_aliases {
+        if typed.contains(a) || other_aliases.contains(a) {
+            bad.insert(a.clone());
+        }
+    }
+    for i in 0..t.len() {
+        if is_punct(t, prev_sig(t, i), ".") {
+            continue;
+        }
+        let Some(alias) = name_at(t, Some(i)) else {
+            continue;
+        };
+        if !je_aliases.contains(&alias) || bad.contains(&alias) {
+            continue;
+        }
+        let Some(dot) = sig(t, i + 1).filter(|d| is_punct(t, Some(*d), ".")) else {
+            continue;
+        };
+        let after = sig(t, dot + 1);
+        if is_punct(t, after, "*") {
+            bad.insert(alias);
+            continue;
+        }
+        if name_at(t, after).as_deref() != Some("value") {
+            continue;
+        }
+        let val_idx = after.unwrap_or(dot);
+        // Must be directly inside `json_extract(<alias>.value, <path>)`.
+        let before = prev_sig(t, i);
+        let after_val = sig(t, val_idx + 1);
+        let is_je_arg0 = is_punct(t, before, "(")
+            && is_punct(t, after_val, ",")
+            && before
+                .and_then(|o| prev_sig(t, o))
+                .and_then(|f| word(t, Some(f)))
+                .as_deref()
+                == Some("json_extract");
+        if is_je_arg0 {
+            seen_je.insert(alias);
+        } else {
+            bad.insert(alias);
+        }
+    }
+    seen_je.difference(&bad).cloned().collect()
+}
+
+fn prev_open_is_json_each(t: &[Tok], close_idx: usize) -> bool {
+    let mut depth = 0usize;
+    for i in (0..=close_idx).rev() {
+        match t.get(i) {
+            Some(Tok::Punct(p)) if p == ")" => depth += 1,
+            Some(Tok::Punct(p)) if p == "(" => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return prev_sig(t, i).and_then(|f| word(t, Some(f))).as_deref()
+                        == Some("json_each");
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether `t` is exactly `<alias>.value` for an alias in `jsonb_elem`.
+fn is_jsonb_elem_value(t: &[Tok], jsonb_elem: &BTreeSet<String>) -> Option<String> {
+    let mut s = t.iter().enumerate().filter(|(_, x)| **x != Tok::Space);
+    let ((_, a), (_, d), (_, v), None) = (s.next()?, s.next()?, s.next()?, s.next()) else {
+        return None;
+    };
+    let alias = match a {
+        Tok::Word(w) | Tok::Ident(w) => w,
+        _ => return None,
+    };
+    let la = alias.to_ascii_lowercase();
+    if !jsonb_elem.contains(&la) {
+        return None;
+    }
+    if !matches!(d, Tok::Punct(p) if p == ".") {
+        return None;
+    }
+    let prop = match v {
+        Tok::Word(w) | Tok::Ident(w) => w,
+        _ => return None,
+    };
+    if !prop.eq_ignore_ascii_case("value") {
+        return None;
+    }
+    Some(format!("{alias}.{prop}"))
+}
+
+/// Split a WHERE slice `t[start..end]` on top-level `AND` (outside parens and `CASE..END`).
+/// Returns `None` if a top-level `OR` appears.
+fn split_top_and(t: &[Tok], start: usize, end: usize) -> Option<Vec<(usize, usize)>> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut case_depth = 0usize;
+    let mut between = 0usize;
+    let mut from = start;
+    for i in start..end {
+        match t.get(i) {
+            Some(Tok::Punct(p)) if p == "(" => depth += 1,
+            Some(Tok::Punct(p)) if p == ")" => depth = depth.saturating_sub(1),
+            Some(Tok::Word(w)) if depth == 0 => {
+                let lw = w.to_ascii_lowercase();
+                match lw.as_str() {
+                    "case" => case_depth += 1,
+                    "end" => case_depth = case_depth.saturating_sub(1),
+                    "or" if case_depth == 0 => return None,
+                    "between" if case_depth == 0 => between += 1,
+                    "and" if case_depth == 0 => {
+                        if between > 0 {
+                            between -= 1;
+                        } else {
+                            parts.push((from, i));
+                            from = i + 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    parts.push((from, end));
+    Some(parts)
+}
+
+/// Collect all table alias identifiers referenced as `<ident>.<col>` inside `t[start..end]`.
+fn qual_aliases_in(t: &[Tok], start: usize, end: usize) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for i in start..end {
+        if is_punct(t, prev_sig_from(t, i, start), ".") {
+            continue;
+        }
+        if let Some(a) = name_at(t, Some(i))
+            && let Some(dot) = sig_before(t, i + 1, end).filter(|d| is_punct(t, Some(*d), "."))
+            && sig_before(t, dot + 1, end).is_some()
+        {
+            out.insert(a);
+        }
+    }
+    out
+}
+
+/// Whether `t[start..end]` contains any unqualified column identifier
+/// (allowing keywords, type names after `AS`, function calls followed by `(`,
+/// literals, params, and explicitly qualified `<alias>.<col>` references).
+fn has_unqual_col(t: &[Tok], start: usize, end: usize) -> bool {
+    let mut prev_was_as = false;
+    for i in start..end {
+        match t.get(i) {
+            Some(Tok::Space) => continue,
+            Some(Tok::Word(w)) => {
+                let lw = w.to_ascii_lowercase();
+                let prev_is_dot = is_punct(t, prev_sig_from(t, i, start), ".");
+                let next = sig_before(t, i + 1, end);
+                let next_is_dot = is_punct(t, next, ".");
+                let next_is_open = is_punct(t, next, "(");
+                if !prev_was_as
+                    && !prev_is_dot
+                    && !next_is_dot
+                    && !next_is_open
+                    && !is_non_col_word(&lw)
+                {
+                    return true;
+                }
+                prev_was_as = lw == "as";
+            }
+            Some(Tok::Ident(_)) => {
+                let prev_is_dot = is_punct(t, prev_sig_from(t, i, start), ".");
+                let next = sig_before(t, i + 1, end);
+                let next_is_dot = is_punct(t, next, ".");
+                if !prev_was_as && !prev_is_dot && !next_is_dot {
+                    return true;
+                }
+                prev_was_as = false;
+            }
+            _ => {
+                prev_was_as = false;
+            }
+        }
+    }
+    false
+}
+
+/// Detect simple `EXISTS (SELECT 1 FROM <object_view> [AS] <a> WHERE <cond>)` subqueries
+/// that probe by PK (`<a>._key = <lhs>`):
+/// - `NOT EXISTS` where `<rest>` only references `<a>` -> InitPlan `= ANY(ARRAY(...))`
+/// - `EXISTS` inside `OR` -> inline `(SELECT 1 ... LIMIT 1) IS NOT NULL`
+fn plan_pk_subqueries(
+    schema: &Schema,
+    t: &[Tok],
+) -> (BTreeMap<usize, AntiJoin>, BTreeSet<usize>, BTreeSet<usize>) {
+    let mut anti_joins = BTreeMap::new();
+    let mut pk_exists = BTreeSet::new();
+    let mut skip_hoist = BTreeSet::new();
+    let views: BTreeSet<String> = schema
+        .object_types
+        .keys()
+        .map(|ty| format!("object_{ty}"))
+        .collect();
+    for i in 0..t.len() {
+        if word(t, Some(i)).as_deref() != Some("exists") {
+            continue;
+        }
+        let Some(open) = sig(t, i + 1).filter(|o| is_punct(t, Some(*o), "(")) else {
+            continue;
+        };
+        let Ok(end_p) = close(t, open) else { continue };
+        let Some(sel) = sig_before(t, open + 1, end_p) else {
+            continue;
+        };
+        if word(t, Some(sel)).as_deref() != Some("select") {
+            continue;
+        }
+        // Only handle `SELECT 1 FROM <object_view> [AS] <a> WHERE <cond>`.
+        let Some(one) = sig_before(t, sel + 1, end_p) else {
+            continue;
+        };
+        if !matches!(t.get(one), Some(Tok::Num(n)) if n == "1") {
+            continue;
+        }
+        let Some(from_kw) = sig_before(t, one + 1, end_p) else {
+            continue;
+        };
+        if word(t, Some(from_kw)).as_deref() != Some("from") {
+            continue;
+        }
+        let Some(tbl_idx) = sig_before(t, from_kw + 1, end_p) else {
+            continue;
+        };
+        let Some(view) = name_at(t, Some(tbl_idx)) else {
+            continue;
+        };
+        if !views.contains(&view) {
+            continue;
+        }
+        // Ensure no dot (schema-qual) or `(` (tvf).
+        let after_tbl = sig_before(t, tbl_idx + 1, end_p);
+        if is_punct(t, after_tbl, ".") || is_punct(t, after_tbl, "(") {
+            continue;
+        }
+        let (alias, after_alias) = parse_optional_alias(t, tbl_idx + 1, end_p);
+        let eff = alias.clone().unwrap_or_else(|| view.clone());
+        let Some(where_kw) = sig_before(t, after_alias, end_p) else {
+            continue;
+        };
+        if word(t, Some(where_kw)).as_deref() != Some("where") {
+            continue;
+        }
+        // Reject GROUP BY, HAVING, UNION, INTERSECT, EXCEPT, ORDER, LIMIT, OFFSET at depth 0 inside subquery.
+        let mut bad_clause = false;
+        let mut depth = 0usize;
+        for k in where_kw + 1..end_p {
+            match t.get(k) {
+                Some(Tok::Punct(p)) if p == "(" => depth += 1,
+                Some(Tok::Punct(p)) if p == ")" => depth = depth.saturating_sub(1),
+                Some(Tok::Word(w)) if depth == 0 => {
+                    let lw = w.to_ascii_lowercase();
+                    if matches!(
+                        lw.as_str(),
+                        "group"
+                            | "having"
+                            | "union"
+                            | "intersect"
+                            | "except"
+                            | "order"
+                            | "limit"
+                            | "offset"
+                    ) {
+                        bad_clause = true;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if bad_clause {
+            continue;
+        }
+        let Some(parts) = split_top_and(t, where_kw + 1, end_p) else {
+            continue;
+        };
+        // Find a conjunctive `<a>._key = <lhs>` where `<lhs>` does not reference `<a>`.
+        let mut pk_match: Option<(usize, usize, usize)> = None;
+        for (pi, &(ps, pe)) in parts.iter().enumerate() {
+            if let Some(a_idx) = sig_before(t, ps, pe)
+                && name_at(t, Some(a_idx)).as_deref() == Some(eff.as_str())
+                && let Some(dot) =
+                    sig_before(t, a_idx + 1, pe).filter(|d| is_punct(t, Some(*d), "."))
+                && let Some(col) = sig_before(t, dot + 1, pe)
+                && name_at(t, Some(col)).as_deref() == Some("_key")
+                && let Some(eq) = sig_before(t, col + 1, pe)
+                && (is_punct(t, Some(eq), "=") || is_punct(t, Some(eq), "=="))
+                && let Some(lhs_start) = sig_before(t, eq + 1, pe)
+                && !qual_aliases_in(t, lhs_start, pe).contains(&eff)
+            {
+                // Avoid matching PK-pinned literals/params (already kept inline by plan_view_ctes).
+                let is_simple_lit = matches!(
+                    t.get(lhs_start),
+                    Some(Tok::Param(_) | Tok::Str(_) | Tok::Num(_))
+                ) && sig_before(t, lhs_start + 1, pe).is_none();
+                if !is_simple_lit {
+                    pk_match = Some((pi, lhs_start, pe));
+                    break;
+                }
+            }
+        }
+        let Some((pk_pi, lhs_off, lhs_end)) = pk_match else {
+            continue;
+        };
+        let prev = prev_sig(t, i);
+        let is_not = word(t, prev).as_deref() == Some("not");
+        let after_exists = sig(t, end_p + 1);
+        if is_not {
+            // Check every other predicate references NO outer alias (only `eff` if qualified).
+            let rest: Vec<(usize, usize)> = parts
+                .iter()
+                .enumerate()
+                .filter(|(pi, _)| *pi != pk_pi)
+                .map(|(_, &span)| span)
+                .collect();
+            let rest_ok = rest.iter().all(|&(rs, re)| {
+                let quals = qual_aliases_in(t, rs, re);
+                quals.iter().all(|q| q == &eff)
+            });
+            // Also check no nested subquery inside rest.
+            let no_nested = rest
+                .iter()
+                .all(|&(rs, re)| !(rs..re).any(|k| word(t, Some(k)).as_deref() == Some("select")));
+            if rest_ok && no_nested && !has_unqual_col(t, lhs_off, lhs_end) {
+                anti_joins.insert(
+                    prev.unwrap_or(i),
+                    AntiJoin {
+                        end_paren: end_p,
+                        lhs_off,
+                        lhs_end,
+                        view: view.clone(),
+                        alias: alias.clone(),
+                        rest,
+                    },
+                );
+                skip_hoist.insert(tbl_idx);
+            }
+        } else if word(t, prev).as_deref() == Some("or")
+            || word(t, after_exists).as_deref() == Some("or")
+        {
+            pk_exists.insert(i);
+            skip_hoist.insert(tbl_idx);
+        }
+    }
+    (anti_joins, pk_exists, skip_hoist)
 }
 
 /// The name, inner token offset, and argument tokens of a call that is the whole of `t`.
@@ -1474,6 +2174,22 @@ struct Clause {
     expect_table: bool,
     cross: bool,
     join_on: bool,
+}
+
+/// Whether a token span `i..=end_idx` stands as a whole boolean condition.
+fn is_boolean_pos(t: &[Tok], i: usize, end_idx: usize, cases: &[bool], and_between: bool) -> bool {
+    let before = prev_sig(t, i);
+    let after_ok = match word(t, before).as_deref() {
+        Some("where" | "having" | "on" | "or") => true,
+        Some("when") => cases.last() == Some(&true),
+        Some("and") => !and_between,
+        Some("not") => word(t, before.and_then(|b| prev_sig(t, b))).as_deref() != Some("is"),
+        _ => false,
+    };
+    let next = sig(t, end_idx + 1);
+    let end_ok =
+        next.is_none() || word(t, next).is_some_and(|w| END_CONDITION.contains(&w.as_str()));
+    after_ok && end_ok
 }
 
 impl Rewrite {
@@ -1512,7 +2228,22 @@ impl Rewrite {
                     }
                     (operand, out) = (true, out + &quoted(s));
                 }
-                Tok::Num(n) => (operand, out) = (true, out + n),
+                Tok::Num(n) => {
+                    let is_int = (!n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                        || (n.starts_with("0x") || n.starts_with("0X"))
+                            && n.len() > 2
+                            && n[2..].bytes().all(|b| b.is_ascii_hexdigit());
+                    if is_int && is_boolean_pos(t, i, i, &cases, and_between) {
+                        let b = if is_zero_int_literal(n) {
+                            "FALSE"
+                        } else {
+                            "TRUE"
+                        };
+                        (operand, out) = (true, out + b);
+                    } else {
+                        (operand, out) = (true, out + n);
+                    }
+                }
                 Tok::Param(p) => {
                     let n = self
                         .slots
@@ -1577,6 +2308,51 @@ impl Rewrite {
                         let end = close(t, open)?;
                         out.push_str(&self.cast(&t[open + 1..end], offset + open + 1)?);
                         (operand, i) = (true, end + 1);
+                        continue;
+                    }
+                    if lw == "not"
+                        && let Some(aj) = self.anti_joins.get(&(offset + i))
+                    {
+                        let lhs = self
+                            .seq(&t[aj.lhs_off - offset..aj.lhs_end - offset], aj.lhs_off)?
+                            .trim()
+                            .to_string();
+                        self.read.borrow_mut().insert(aj.view.clone());
+                        let eff_alias = aj.alias.as_deref().unwrap_or(aj.view.as_str());
+                        let from_clause = format!(
+                            "{}.{} AS {eff_alias}",
+                            self.schema,
+                            quoted(&pg_ident(&aj.view))
+                        );
+                        let where_sql = if aj.rest.is_empty() {
+                            String::new()
+                        } else {
+                            let preds = aj
+                                .rest
+                                .iter()
+                                .map(|&(rs, re)| {
+                                    self.seq(&t[rs - offset..re - offset], rs)
+                                        .map(|s| s.trim().to_string())
+                                })
+                                .collect::<Result<Vec<_>, _>>()?;
+                            format!(" WHERE {}", preds.join(" AND "))
+                        };
+                        out.push_str(&format!(
+                            "NOT coalesce(({lhs}) = ANY(ARRAY(SELECT {eff_alias}._key FROM {from_clause}{where_sql})), FALSE)"
+                        ));
+                        (operand, i) = (true, aj.end_paren - offset + 1);
+                        prev.clear();
+                        continue;
+                    }
+                    if lw == "exists"
+                        && self.pk_exists.contains(&(offset + i))
+                        && let Some(open) = next.filter(|o| is_punct(t, Some(*o), "("))
+                    {
+                        let end = close(t, open)?;
+                        let sub = self.seq(&t[open + 1..end], offset + open + 1)?;
+                        out.push_str(&format!("(({} LIMIT 1) IS NOT NULL)", sub.trim()));
+                        (operand, i) = (true, end + 1);
+                        prev.clear();
                         continue;
                     }
                     if let Some((col, end)) = self.boolean_condition(t, i, &cases, and_between) {
@@ -1723,7 +2499,7 @@ impl Rewrite {
                     }
                     let open = next.unwrap_or(i);
                     let end = close(t, open)?;
-                    func = Some(self.json_each(&t[open + 1..end], offset + open + 1)?);
+                    func = Some((open + 1, end));
                     end + 1
                 } else {
                     if !self.views.contains(&name) {
@@ -1756,30 +2532,63 @@ impl Rewrite {
             _ if has_as => return Err(prepare("an alias is expected after AS")),
             _ => None,
         };
-        let keyed = j
+        let eff_name = j
             .and_then(|j| name_at(t, Some(j)))
-            .filter(|_| alias.is_some())
-            .is_some_and(|a| self.keyed.contains(&a));
-        match (&func, &alias) {
-            // SQLite's key of an array element is its 0-based index (R17).
-            (Some(call), Some(a)) if keyed => out.push_str(&format!(
-                "LATERAL (SELECT {a}.value, {a}.ordinality - 1 AS key FROM {call} WITH ORDINALITY AS {a}(value, ordinality))"
-            )),
-            (Some(call), _) => out.push_str(call),
-            (None, _) => {}
-        }
-        if let (Some(a), Some(j)) = (&alias, j) {
-            out.push_str(&format!(" AS {a}"));
-            i = j + 1;
-        } else if let Some(view_name) = hoisted_view {
-            out.push_str(&format!(" AS {}", quoted(&pg_ident(&view_name))));
-        }
-        if func.is_some() && !keyed {
-            out.push_str(if alias.is_some() {
-                "(value)"
+            .filter(|_| alias.is_some());
+        let keyed = eff_name.as_deref().is_some_and(|a| self.keyed.contains(a));
+        let typed = eff_name.as_deref().is_some_and(|a| self.typed.contains(a));
+        let jsonb_only = !typed
+            && eff_name
+                .as_deref()
+                .is_some_and(|a| self.jsonb_elem.contains(a));
+        if let Some((open_inner, end)) = func {
+            let inner = &t[open_inner..end];
+            let call_offset = offset + open_inner;
+            let as_jsonb = typed || jsonb_only;
+            let call = self.json_each_call(inner, call_offset, as_jsonb)?;
+            let a = alias.as_deref().unwrap_or("json_each");
+            if typed {
+                let type_expr = format!(
+                    "CASE jsonb_typeof({a}.elem) WHEN 'string' THEN 'text' WHEN 'boolean' THEN CASE WHEN {a}.elem = CAST('true' AS jsonb) THEN 'true' ELSE 'false' END WHEN 'number' THEN CASE WHEN ({a}.elem #>> '{{}}') ~ '^-?[0-9]+$' THEN 'integer' ELSE 'real' END ELSE jsonb_typeof({a}.elem) END"
+                );
+                if keyed {
+                    out.push_str(&format!(
+                        "LATERAL (SELECT ({a}.elem #>> '{{}}') COLLATE \"C\" AS value, {a}.ordinality - 1 AS key, {type_expr} AS type FROM {call} WITH ORDINALITY AS {a}(elem, ordinality)) AS {a}"
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "LATERAL (SELECT ({a}.elem #>> '{{}}') COLLATE \"C\" AS value, {type_expr} AS type FROM {call} AS {a}(elem)) AS {a}"
+                    ));
+                }
+            } else if jsonb_only {
+                if keyed {
+                    out.push_str(&format!(
+                        "LATERAL (SELECT {a}.value, {a}.ordinality - 1 AS key FROM {call} WITH ORDINALITY AS {a}(value, ordinality)) AS {a}"
+                    ));
+                } else {
+                    out.push_str(&format!("{call} AS {a}(value)"));
+                }
+            } else if keyed {
+                out.push_str(&format!(
+                    "LATERAL (SELECT {a}.value COLLATE \"C\" AS value, {a}.ordinality - 1 AS key FROM {call} WITH ORDINALITY AS {a}(value, ordinality)) AS {a}"
+                ));
             } else {
-                " AS json_each(value)"
-            });
+                out.push_str(&format!(
+                    "LATERAL (SELECT {a}.value COLLATE \"C\" AS value FROM {call} AS {a}(value)) AS {a}"
+                ));
+            }
+            if alias.is_some()
+                && let Some(j) = j
+            {
+                i = j + 1;
+            }
+        } else {
+            if let (Some(a), Some(j)) = (&alias, j) {
+                out.push_str(&format!(" AS {a}"));
+                i = j + 1;
+            } else if let Some(view_name) = hoisted_view {
+                out.push_str(&format!(" AS {}", quoted(&pg_ident(&view_name))));
+            }
         }
         Ok(i)
     }
@@ -1811,20 +2620,141 @@ impl Rewrite {
         ))
     }
 
-    /// `json_each(x[, path])`: the elements of a JSON array as text.
-    fn json_each(&self, inner: &[Tok], offset: usize) -> Result<String, SelectRefusal> {
+    /// Whether `t` is `<alias>.<prop>` where `<alias>.<prop>` is a `jsonb` view column.
+    fn is_jsonb_col_expr(&self, t: &[Tok]) -> bool {
+        let mut s = t.iter().filter(|x| **x != Tok::Space);
+        match (s.next(), s.next(), s.next(), s.next()) {
+            (
+                Some(Tok::Word(a) | Tok::Ident(a)),
+                Some(Tok::Punct(d)),
+                Some(Tok::Word(c) | Tok::Ident(c)),
+                None,
+            ) if d == "." => self
+                .jsonb
+                .get(&a.to_ascii_lowercase())
+                .is_some_and(|cols| cols.contains(&c.to_ascii_lowercase())),
+            _ => false,
+        }
+    }
+
+    /// Whether `t` (possibly wrapped in parens, `coalesce`, `ifnull`, `iif`, or a `SELECT`)
+    /// is likely to produce PostgreSQL `jsonb` (from an `array`, `struct`, or `ref` column).
+    fn expr_is_jsonb(&self, t: &[Tok]) -> bool {
+        let first = match sig(t, 0) {
+            Some(f) => f,
+            None => return false,
+        };
+        let last = match prev_sig(t, t.len()) {
+            Some(l) => l,
+            None => return false,
+        };
+        let trimmed = &t[first..=last];
+        if is_punct(trimmed, Some(0), "(") && close(trimmed, 0).ok() == Some(trimmed.len() - 1) {
+            return self.expr_is_jsonb(&trimmed[1..trimmed.len() - 1]);
+        }
+        if self.is_jsonb_col_expr(trimmed) {
+            return true;
+        }
+        // Check unambiguous `<alias>.<jsonb_prop>` (handles derived subqueries like `t.write_paths`).
+        let mut s = trimmed.iter().filter(|x| **x != Tok::Space);
+        if let (
+            Some(Tok::Word(_) | Tok::Ident(_)),
+            Some(Tok::Punct(d)),
+            Some(Tok::Word(c) | Tok::Ident(c)),
+            None,
+        ) = (s.next(), s.next(), s.next(), s.next())
+            && d == "."
+            && self.jsonb_props.contains(&c.to_ascii_lowercase())
+        {
+            return true;
+        }
+        if let Some((name, _, inner)) = whole_call_off(trimmed) {
+            let parts = split_args(inner);
+            if name == "iif" && parts.len() >= 3 {
+                return parts.chunks(2).any(|pair| match pair {
+                    [_, v] => self.expr_is_jsonb(v),
+                    [e] => self.expr_is_jsonb(e),
+                    _ => false,
+                });
+            }
+            if matches!(name.as_str(), "coalesce" | "ifnull") {
+                return parts.iter().any(|p| self.expr_is_jsonb(p));
+            }
+        }
+        if word(trimmed, Some(0)).as_deref() == Some("select") {
+            // Find the single projected expression before FROM.
+            let mut depth = 0usize;
+            let mut from_idx = trimmed.len();
+            for (k, tok) in trimmed.iter().enumerate().skip(1) {
+                match tok {
+                    Tok::Punct(p) if p == "(" => depth += 1,
+                    Tok::Punct(p) if p == ")" => depth = depth.saturating_sub(1),
+                    Tok::Word(w) if depth == 0 && w.eq_ignore_ascii_case("from") => {
+                        from_idx = k;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            let proj = &trimmed[1..from_idx];
+            if split_args(proj).len() == 1 {
+                return self.expr_is_jsonb(proj);
+            }
+        }
+        false
+    }
+
+    fn is_null_literal(t: &[Tok]) -> bool {
+        let mut s = t.iter().filter(|x| **x != Tok::Space);
+        matches!((s.next(), s.next()), (Some(Tok::Word(w)), None) if w.eq_ignore_ascii_case("null"))
+    }
+
+    /// `json_each(x[, path])`: the elements of a JSON array as `jsonb` or `text`.
+    fn json_each_call(
+        &self,
+        inner: &[Tok],
+        offset: usize,
+        as_jsonb: bool,
+    ) -> Result<String, SelectRefusal> {
         let raw = split_args_off(inner);
         let x = match raw.as_slice() {
-            [(xo, x)] => format!("CAST({} AS jsonb)", self.seq(x, offset + xo)?.trim()),
-            [(xo, x), (_, p)] => format!(
-                "(CAST({} AS jsonb) #> {})",
-                self.seq(x, offset + xo)?.trim(),
-                json_path(p)?
-            ),
+            [(xo, arg)] => {
+                // Fast path: unwrap `coalesce(<jsonb_col>, '[]')` / `ifnull(<jsonb_col>, '[]')`
+                // and skip redundant `CAST(... AS jsonb)` when `<jsonb_col>` is already `jsonb`.
+                if let Some((n, inner_off, call_inner)) = whole_call_off(arg)
+                    && matches!(n.as_str(), "coalesce" | "ifnull")
+                    && let [(c0o, c0), (_, c1)] = split_args_off(call_inner).as_slice()
+                    && only_literal(c1) == Some("[]")
+                    && self.is_jsonb_col_expr(c0)
+                {
+                    self.seq(c0, offset + xo + inner_off + c0o)?
+                        .trim()
+                        .to_string()
+                } else if self.is_jsonb_col_expr(arg) {
+                    self.seq(arg, offset + xo)?.trim().to_string()
+                } else {
+                    format!("CAST({} AS jsonb)", self.seq(arg, offset + xo)?.trim())
+                }
+            }
+            [(xo, arg), (_, p)] => {
+                let src = if self.is_jsonb_col_expr(arg) {
+                    self.seq(arg, offset + xo)?.trim().to_string()
+                } else {
+                    format!("CAST({} AS jsonb)", self.seq(arg, offset + xo)?.trim())
+                };
+                format!("({src} #> {})", json_path(p)?)
+            }
             _ => return Err(prepare("json_each takes one or two arguments")),
         };
+        let fn_name = if as_jsonb {
+            "jsonb_array_elements"
+        } else {
+            "jsonb_array_elements_text"
+        };
+        // Omitting ELSE '[]'::jsonb returns NULL when not an array; jsonb_array_elements*(NULL)
+        // yields 0 rows identically in FROM, INNER JOIN, LEFT JOIN, and scalar aggregates.
         Ok(format!(
-            "jsonb_array_elements_text(CASE WHEN jsonb_typeof({x}) = 'array' THEN {x} ELSE CAST('[]' AS jsonb) END)"
+            "{fn_name}(CASE WHEN jsonb_typeof({x}) = 'array' THEN {x} END)"
         ))
     }
 
@@ -1853,18 +2783,7 @@ impl Rewrite {
         if !self.boolean.get(&alias).is_some_and(|c| c.contains(&name)) {
             return None;
         }
-        let before = prev_sig(t, i);
-        let after_ok = match word(t, before).as_deref() {
-            Some("where" | "having" | "on" | "or") => true,
-            Some("when") => cases.last() == Some(&true),
-            Some("and") => !and_between,
-            Some("not") => word(t, before.and_then(|b| prev_sig(t, b))).as_deref() != Some("is"),
-            _ => false,
-        };
-        let next = sig(t, col + 1);
-        let end_ok =
-            next.is_none() || word(t, next).is_some_and(|w| END_CONDITION.contains(&w.as_str()));
-        (after_ok && end_ok).then(|| (written.clone(), col))
+        is_boolean_pos(t, i, col, cases, and_between).then(|| (written.clone(), col))
     }
 
     /// The argument of `sum`, `avg` or `total` when it is a `json_extract`,
@@ -1875,11 +2794,21 @@ impl Rewrite {
             match whole_call_off(a) {
                 Some((n, inner_off, inner)) if n == "json_extract" => {
                     match split_args_off(inner).as_slice() {
-                        [(xo, x), (_, p)] => Ok(Some(format!(
-                            "CAST(CAST({} AS jsonb) #>> {} AS numeric)",
-                            self.seq(x, a_off + inner_off + xo)?.trim(),
-                            json_path(p)?
-                        ))),
+                        [(xo, x), (_, p)] => {
+                            let target = if let Some(av) = is_jsonb_elem_value(x, &self.jsonb_elem)
+                            {
+                                av
+                            } else {
+                                format!(
+                                    "CAST({} AS jsonb)",
+                                    self.seq(x, a_off + inner_off + xo)?.trim()
+                                )
+                            };
+                            Ok(Some(format!(
+                                "CAST({target} #>> {} AS numeric)",
+                                json_path(p)?
+                            )))
+                        }
                         _ => Ok(None),
                     }
                 }
@@ -1953,13 +2882,49 @@ impl Rewrite {
         let a = |k: usize| args.get(k).map(String::as_str).unwrap_or_default();
         let all = args.join(", ");
         Ok(match (name, args.len()) {
-            ("json_extract", 2) => format!("(CAST({} AS jsonb) #>> {})", a(0), json_path(raw[1])?),
+            ("json_extract", 2) => {
+                if let Some(av) = is_jsonb_elem_value(raw[0], &self.jsonb_elem) {
+                    format!("({av} #>> {})", json_path(raw[1])?)
+                } else {
+                    format!("(CAST({} AS jsonb) #>> {})", a(0), json_path(raw[1])?)
+                }
+            }
             ("iif", n) if n >= 2 => {
+                let mut has_jsonb = false;
+                let mut has_non_jsonb = false;
+                for pair in raw.chunks(2) {
+                    let val = match pair {
+                        [_, v] => v,
+                        [e] => e,
+                        _ => continue,
+                    };
+                    if Self::is_null_literal(val) {
+                        continue;
+                    }
+                    if self.expr_is_jsonb(val) {
+                        has_jsonb = true;
+                    } else {
+                        has_non_jsonb = true;
+                    }
+                }
+                let coerce_to_text = has_jsonb && has_non_jsonb;
                 let mut case = String::from("CASE");
-                for pair in args.chunks(2) {
-                    match pair {
-                        [c, v] => case.push_str(&format!(" WHEN {c} THEN {v}")),
-                        [e] => case.push_str(&format!(" ELSE {e}")),
+                for (raw_pair, pair) in raw.chunks(2).zip(args.chunks(2)) {
+                    match (raw_pair, pair) {
+                        ([_, rv], [c, v]) => {
+                            if coerce_to_text && self.expr_is_jsonb(rv) {
+                                case.push_str(&format!(" WHEN {c} THEN CAST({v} AS text)"));
+                            } else {
+                                case.push_str(&format!(" WHEN {c} THEN {v}"));
+                            }
+                        }
+                        ([re], [e]) => {
+                            if coerce_to_text && self.expr_is_jsonb(re) {
+                                case.push_str(&format!(" ELSE CAST({e} AS text)"));
+                            } else {
+                                case.push_str(&format!(" ELSE {e}"));
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -2074,7 +3039,10 @@ pub fn translate_select_views(
         .map(|t| format!("object_{t}"))
         .chain(schema.link_types.keys().map(|l| format!("link_{l}")))
         .collect();
-    let cte_plan = plan_view_ctes(schema, &t);
+    let (anti_joins, pk_exists, skip_hoist) = plan_pk_subqueries(schema, &t);
+    let cte_plan = plan_view_ctes(schema, &t, &skip_hoist);
+    let typed = typed_names(&t);
+    let jsonb_elem = jsonb_only_aliases(&t, &typed);
     let schema_q = quoted(pg_schema);
     let rewrite = Rewrite {
         schema: schema_q.clone(),
@@ -2086,8 +3054,14 @@ pub fn translate_select_views(
             .collect(),
         read: RefCell::new(BTreeSet::new()),
         boolean: boolean_columns(schema, &t),
+        jsonb: jsonb_columns(schema, &t),
+        jsonb_props: unambiguous_jsonb_props(schema),
         keyed: keyed_names(&t),
+        typed,
+        jsonb_elem,
         hoisted: cte_plan.sites,
+        anti_joins,
+        pk_exists,
     };
     let body = rewrite.seq(&t, 0)?.trim().to_string();
     let sql = if cte_plan.ctes.is_empty() {
@@ -2096,16 +3070,31 @@ pub fn translate_select_views(
         let defs: Vec<String> = cte_plan
             .ctes
             .iter()
-            .map(|(cte_name, view, cols)| {
-                let col_list = cols
+            .map(|cte| {
+                let col_list = cte
+                    .cols
                     .iter()
                     .map(|c| quoted(c))
                     .collect::<Vec<_>>()
                     .join(", ");
+                let where_sql = match &cte.filter {
+                    None => String::new(),
+                    Some((col, vals)) if vals.len() == 1 => {
+                        format!(" WHERE {} = {}", quoted(col), literal(&vals[0]))
+                    }
+                    Some((col, vals)) => {
+                        let list = vals
+                            .iter()
+                            .map(|v| literal(v))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        format!(" WHERE {} IN ({list})", quoted(col))
+                    }
+                };
                 format!(
-                    "{} AS MATERIALIZED (SELECT {col_list} FROM {schema_q}.{})",
-                    quoted(cte_name),
-                    quoted(&pg_ident(view))
+                    "{} AS MATERIALIZED (SELECT {col_list} FROM {schema_q}.{}{where_sql})",
+                    quoted(&cte.name),
+                    quoted(&pg_ident(&cte.view))
                 )
             })
             .collect();
