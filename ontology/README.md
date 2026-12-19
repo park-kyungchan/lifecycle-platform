@@ -3529,3 +3529,18 @@ Version 56 adds strictly additive, non-breaking schema support for `rs-pacing-po
 - `sql_next_units` patched on the real 3-level `q`/`a`/`u` query (`MF-A`): adds `sup_key` (`constraint='suppressed'`, right after `held`), `reserve_key` (`constraint='pool_reserve'`, right after `pool_hard`), and `soft_busy` (in-flight `u2.state = 'running'` matching `json_extract(u2.implementer, '$.runtime')`) to both `decision` and `constraint`/`blocker`, keeping `pool_hard` and `pool_soft` intact.
 - Grants (`SF-B`): `offload_archive` and `suppression` added to base `read` and action-bearing roles; all 4 new functions added to `grants[0]`, `lead`, and `rule`; `sql_active_suppressions` and `sql_pace` added to `dispatch`; `sql_archives_pending_prune` and `record_offload_archive` added to `watch`; `import_offload_archive`, `prune_offload_archive`, and `close_offload_archive` stay `lead`-only.
 - `ontology/migrate` knows version 56 (`HIGHEST = 56`, `56: empty_step`); `55 56` carries nothing and `56 57` exits 2 (`unknown_pair`). `ontology/rehearsal.sh` installs `work@56` and ends with `v56 ont-sql rehearsal: ok`.
+
+## Version 57: Top-3 PG17 hotspot rewrites and Ontology Decision Ladder (`D1`/`D3`/`D5`)
+
+Version 56 remains pinned at `806f8151:ontology/work.schema.json`, sha256 `49ff87703e10af03629a971b2c5d956a978ef48ab3a8801c6bb03c8736144a62`.
+Version 57 is strictly additive and non-breaking (`breaking: false, uncovered: []`; 28 object types, 104 actions, 47 functions = 43 SQL + 4 program, 14 grant entries):
+
+- **Top-3 PG17 hotspot rewrites (exact `work@56` output parity):**
+  - `sql_work_brief`: eliminates correlated/scalar subqueries in favor of 5 constant-structure joins (`intent`, grouped `unit`, `hold`, `finding`, `credit_pool`).
+  - `sql_write_set_overlap`: pre-filters active units with non-null `write_set` and joins `repo` + cross-intent before `json_each`.
+  - `sql_wave_exceptions`: folds 6 disjoint unit-state exceptions into 1 `CASE` arm (`10 -> 5` `UNION ALL` arms) with exact `work@56` parity across `merge_refused`, `install_failed` (`m.installed_at IS NOT NULL`), `finding_open` (`f.unit` or `f.subject`, detail `u._key`), and `question_due` (strict `<`).
+- **D1 `sql_ontology_governance_metrics(since, until)`:** 6 windowed `[since, until)` cohorts over `object_*` views (`decisions_recorded` is a count returning `rate_bps` `10000` or `-1`; `merge_landed` uses `outcome = 'landed'`, `outcome = 'withdrawn'` exempt; zero `NULL`s).
+- **D3 `ready_unit` `objective_use_required`:** rejects missing, `""`, `"none:"`, and `"none: "` on `objective` drafts; synced with `READY_CRITERIA` and readiness-time trim check (`objective_use_present`) in `crates/ap/src/unit/object.rs` so stored `"none:   "` / whitespace-only values are refused on normal `ap` ready and review paths.
+- **D5 `sql_decisions_due([kind], [after_subject])`:** bounded priority queue (`LIMIT 80`, `detail` truncated to `substr(..., 1, 64)`, `answer_bytes: 262144` accommodating `Id::validate` 512-byte keys while keeping `<=100`-byte-subject pages `<= 58 KB <= 65,536 B`; `question_due` covers all open questions; future-window suppressions ending within 24h stay `expiring_24h` priority 3; `after_subject` fails closed without `kind`; `recommended_action` names verified `work@57` actions only).
+- **Grants:** both new read-only functions added to `grants[0]` (`base`) and `rule` (`47` functions = `43` SQL + `4` program).
+- `ontology/migrate` knows version 57 (`HIGHEST = 57`, `57: empty_step`); `56 57` carries nothing and `57 58` exits 2 (`unknown_pair`). `ontology/rehearsal.sh` reconstructs pinned `work@56`, installs `work@57`, verifies FX-1..FX-7, and ends with `v57 ont-sql rehearsal: ok`.

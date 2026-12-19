@@ -7022,3 +7022,30 @@ fn r61_the_page_and_its_digest_never_hold_the_packet() {
     assert!(!page.contains("Stage packet"));
     assert_eq!(text(&mut f, &["page", "page-fixture", "--digest"]), digest);
 }
+
+// spec: specs/ap/unit.md#R48
+#[test]
+fn fx6_ready_refuses_blank_and_whitespace_none_use_on_objective_draft() {
+    let (mut f, _r) = fixture();
+    for bad_use in [json!("none:   "), json!("none:\t"), json!("   "), json!(""), Value::Null] {
+        let mut obj = f.unit("u-obj");
+        obj["state"] = json!("draft");
+        obj["lane"] = json!("objective");
+        obj["repository"] = json!("owner/repo");
+        obj["write_set"] = json!(["src/x/**"]);
+        obj["acceptance"] = json!([{"check": "true", "kind": "invariant"}]);
+        obj["implementer"] = json!({"runtime": "agy", "model": "m", "effort": "high"});
+        obj["verifier"] = json!({"runtime": "codex", "model": "m", "effort": "high"});
+        obj["specs"] = json!(["specs/ap/unit.md#R48"]);
+        if bad_use.is_null() {
+            obj.as_object_mut().unwrap().remove("use");
+        } else {
+            obj["use"] = bad_use.clone();
+        }
+        // Bypass `ap` write-time validation (simulating direct `ont` write).
+        obj.as_object_mut().unwrap().remove("page_digest");
+        f.put("unit", "u-obj-blank", obj);
+        let e = ready(&mut f, "u-obj-blank").unwrap_err();
+        assert_eq!(e.code.as_str(), "objective_use_required", "bad_use={bad_use}");
+    }
+}
