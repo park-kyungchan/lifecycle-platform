@@ -45,16 +45,33 @@ import threading
 import time
 
 DEFAULT_CONFIG = "/etc/agent-platform/backup.json"
+DEFAULT_RCLONE_CONFIG = "/root/.config/rclone/rclone.conf"
 DEFAULT_STATE = "/var/lib/agent-platform/archive"
 DEFAULT_HOME = "/root/.claude"
 DEFAULT_WORK = "/root/workspace/work"
+DEFAULT_EVALS = "/var/lib/agent-platform/evals"
+DEFAULT_UNITS = "/var/lib/agent-platform/units"
+DEFAULT_CORPUS_RELEASES = "/var/lib/agent-platform/corpus-releases"
+DEFAULT_ARCHIVE_ROOT = "/root/workspace/archive"
+DEFAULT_PG_DUMPS = "/var/lib/agent-platform/pg/dumps"
+DEFAULT_AGY_ACCOUNTS = "/root/.agy-accounts"
 DEFAULT_BUILD_LOCK = "/var/lib/agent-platform/build.lock"
 SHM = "/dev/shm"
-# The class table (R5, R40).
+# The class table (R5, R40). Cold-offload classes are strictly upload-only until dedicated prune flows exist.
 CLASSES = {
     "session-records": {"days": 14, "dir": "vps-session-records-enc"},
     "task-dirs": {"days": 7, "dir": "vps-task-dirs-enc"},
+    "evals-gt7d": {"days": 7, "dir": "vps-evals-enc", "upload_only": True},
+    "units-closed-gt7d": {"days": 7, "dir": "vps-units-enc", "upload_only": True},
+    "corpus-releases-old": {"days": 0, "dir": "vps-corpus-enc", "upload_only": True},
+    "archive-cold": {"days": 14, "dir": "vps-archive-cold-enc", "upload_only": True},
+    "pg-dumps-old": {"days": 2, "dir": "vps-pg-dumps-enc", "upload_only": True},
+    "agy-sessions": {"days": 14, "dir": "vps-agy-sessions-enc", "upload_only": True},
 }
+UPLOAD_ONLY_CLASSES = frozenset(k for k, v in CLASSES.items() if v.get("upload_only"))
+CLOSED_UNIT_STATES = frozenset({"done", "merged", "dropped"})
+PG_DUMP_RE = re.compile(r"^ap-pg-\d{8}T\d{6}Z\.dump$")
+PG_DUMPS_KEEP_NEWEST = 2
 PROTECTED_TASK_DIRS = frozenset({"edu-lessons"})
 REBUILDABLE_CLASS = "rebuildable"
 REBUILDABLE_DAYS = 3
@@ -368,12 +385,36 @@ def object_name(rid):
     return f"{rid}.tar.zst.gpg"
 
 
+def resolve_rclone_config():
+    """Resolve rclone config explicitly so AGY account sessions (overridden HOME) never fail with remote_failed."""
+    for key in ("AP_RCLONE_CONFIG", "RCLONE_CONFIG"):
+        val = os.environ.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    if (
+        not os.path.islink(DEFAULT_RCLONE_CONFIG)
+        and os.path.isfile(DEFAULT_RCLONE_CONFIG)
+        and os.access(DEFAULT_RCLONE_CONFIG, os.R_OK)
+    ):
+        return DEFAULT_RCLONE_CONFIG
+    return None
+
+
+def rclone_env():
+    env = dict(os.environ)
+    cfg = resolve_rclone_config()
+    if cfg:
+        env["RCLONE_CONFIG"] = cfg
+    return env
+
+
 def list_remote(remote, directory):
     """The objects of the remote directory, as rclone lsjson gives them; [] when the directory does not exist (rclone's
     exit 3), None when the listing fails."""
     try:
         done = subprocess.run(["rclone", "lsjson", "--files-only", "--hash-type", "md5", f"{remote}:{directory}"],
-                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              env=rclone_env())
     except OSError:
         return None
     if done.returncode == 3:
@@ -521,7 +562,7 @@ def stream(manifest, rows, mtime, recipient, dest):
             ok = False
         else:
             rcl = subprocess.Popen(["rclone", "rcat", dest], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-                                   stderr=subprocess.DEVNULL)
+                                   stderr=subprocess.DEVNULL, env=rclone_env())
             chunk = first
             try:
                 while chunk:
@@ -618,8 +659,10 @@ def do_upload(cls, now):
             state.append(new)
 
     # R12, R13: the selection, and the manifest by one read of every selected file.
-    if cls != "task-dirs":
+    if cls == "session-records":
         selected = select(cutoff_ns)
+    elif cls != "task-dirs":
+        selected = select_cold_class(cls, cutoff_ns)
     rows, sessions, links = [], 0, 0
     for files, nlinks in selected:
         got = read_session(files, cutoff_ns)
@@ -725,7 +768,7 @@ def read_back(rec, remote, key_file, consume):
             if imp.returncode != 0:
                 raise fail("stream_failed", rec)
             rc = subprocess.Popen(["rclone", "cat", obj], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                  stderr=subprocess.DEVNULL)
+                                  stderr=subprocess.DEVNULL, env=rclone_env())
             procs.append(rc)
             gp = subprocess.Popen(gpg_base(home) + ["--decrypt"], stdin=rc.stdout, stdout=subprocess.PIPE,
                                   stderr=subprocess.DEVNULL)
@@ -1315,6 +1358,8 @@ def do_prune(rid, opts):
         raise refuse("unknown_record")
     if rec.get("state") != "restorable" or rec.get("class") not in CLASSES:
         raise refuse("record_not_restorable")
+    if rec.get("class") in UPLOAD_ONLY_CLASSES:
+        raise refuse("upload_only_class")
     rows = manifest_rows(state, rec)
     if rows is None:
         raise refuse("record_not_restorable")
@@ -2093,6 +2138,311 @@ def do_prune_rebuildable(rid, opts):
     return use_word(state, new, opts["--session"])
 
 
+# ---- recurring cold-offload classes (upload-only, R5) ----
+
+def _walk_old_dir(dir_path, cutoff_ns, check_dir_mtime=True):
+    """Collect regular files inside `dir_path` strictly older than `cutoff_ns` without following symlinks."""
+    try:
+        dst = os.lstat(dir_path)
+    except OSError:
+        return None
+    if not stat.S_ISDIR(dst.st_mode):
+        return None
+    if check_dir_mtime and dst.st_mtime_ns >= cutoff_ns:
+        return None
+    files, links, stack = [], 0, [dir_path]
+    while stack:
+        entries = lsdir(stack.pop())
+        if entries is None:
+            return None
+        for e in entries:
+            try:
+                est = e.stat(follow_symlinks=False)
+            except OSError:
+                return None
+            if stat.S_ISLNK(est.st_mode):
+                links += 1
+            elif stat.S_ISDIR(est.st_mode):
+                if check_dir_mtime and est.st_mtime_ns >= cutoff_ns:
+                    return None
+                stack.append(e.path)
+            elif stat.S_ISREG(est.st_mode):
+                if est.st_mtime_ns >= cutoff_ns:
+                    return None
+                files.append((e.path, est.st_size))
+    return (files, links) if files else None
+
+
+def _cwd_under(path, cwds):
+    norm = os.path.normpath(path)
+    return any(c == norm or c.startswith(norm + "/") for c in cwds)
+
+
+def select_evals_gt7d(cutoff_ns):
+    """`<evals>/<suite>/<run>` strictly >7d old, excluding `gate-mol*` and active `/proc/*/cwd`."""
+    root = os.environ.get("AP_ARCHIVE_EVALS") or DEFAULT_EVALS
+    cwds = proc_cwds()
+    if cwds is None:
+        raise refuse("proc_unreadable")
+    suites = lsdir(root)
+    if suites is None:
+        return []
+    selected = []
+    for suite in suites:
+        if not suite.is_dir(follow_symlinks=False) or "gate-mol" in suite.name:
+            continue
+        runs = lsdir(suite.path)
+        if runs is None:
+            continue
+        for run in runs:
+            if "gate-mol" in run.name:
+                continue
+            try:
+                rst = run.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if stat.S_ISLNK(rst.st_mode):
+                continue
+            if stat.S_ISDIR(rst.st_mode):
+                if _cwd_under(run.path, cwds):
+                    continue
+                got = _walk_old_dir(run.path, cutoff_ns, check_dir_mtime=True)
+                if got is not None:
+                    selected.append(got)
+            elif stat.S_ISREG(rst.st_mode) and rst.st_mtime_ns < cutoff_ns:
+                selected.append(([(run.path, rst.st_size)], 0))
+    return selected
+
+
+def select_units_closed_gt7d(cutoff_ns):
+    """Closed unit dirs (`done`/`merged`/`dropped`) strictly >7d old, excluding `_base`, open/unlisted units, and cwd."""
+    root = os.environ.get("AP_ARCHIVE_UNITS") or DEFAULT_UNITS
+    units = ont_search_all("unit")
+    closed = set()
+    for o in units:
+        oid = o.get("id")
+        ukey = oid.get("native_key") if isinstance(oid, dict) else None
+        if isinstance(ukey, str) and head_field(o, "state") in CLOSED_UNIT_STATES:
+            closed.add(ukey)
+    cwds = proc_cwds()
+    if cwds is None:
+        raise refuse("proc_unreadable")
+    entries = lsdir(root)
+    if entries is None:
+        return []
+    selected = []
+    for e in entries:
+        if e.name == "_base" or e.name not in closed:
+            continue
+        if not e.is_dir(follow_symlinks=False) or _cwd_under(e.path, cwds):
+            continue
+        got = _walk_old_dir(e.path, cutoff_ns, check_dir_mtime=True)
+        if got is not None:
+            selected.append(got)
+    return selected
+
+
+def select_corpus_releases_old(cutoff_ns):
+    """Superseded corpus releases, strictly keeping `current.json`'s `release_id` and `previous`."""
+    root = os.environ.get("AP_ARCHIVE_CORPUS_RELEASES") or DEFAULT_CORPUS_RELEASES
+    if not os.path.isdir(root):
+        return []
+    current_path = os.path.join(root, "current.json")
+    try:
+        with open(current_path, "rb") as f:
+            cur = json.loads(f.read().decode("utf-8"))
+    except (OSError, ValueError):
+        raise refuse("corpus_current_unreadable")
+    if not isinstance(cur, dict):
+        raise refuse("corpus_current_unreadable")
+    rel_id = cur.get("release_id")
+    if not isinstance(rel_id, str) or not rel_id.strip():
+        raise refuse("corpus_current_unreadable")
+    keep = {rel_id.strip()}
+    prev = cur.get("previous")
+    if isinstance(prev, str) and prev.strip():
+        keep.add(prev.strip())
+    cwds = proc_cwds()
+    if cwds is None:
+        raise refuse("proc_unreadable")
+    entries = lsdir(root)
+    if entries is None:
+        return []
+    selected = []
+    for e in entries:
+        if e.name.startswith(".") or e.name in keep:
+            continue
+        if not e.is_dir(follow_symlinks=False) or _cwd_under(e.path, cwds):
+            continue
+        got = _walk_old_dir(e.path, cutoff_ns, check_dir_mtime=False)
+        if got is not None:
+            selected.append(got)
+    return selected
+
+
+def select_archive_cold(cutoff_ns):
+    """`/root/workspace/archive/work-*` dirs strictly >14d old (keeps INDEX.md, README.md, manifests-*)."""
+    root = os.environ.get("AP_ARCHIVE_ARCHIVE_ROOT") or DEFAULT_ARCHIVE_ROOT
+    cwds = proc_cwds()
+    if cwds is None:
+        raise refuse("proc_unreadable")
+    entries = lsdir(root)
+    if entries is None:
+        return []
+    selected = []
+    for e in entries:
+        if not e.name.startswith("work-"):
+            continue
+        if not e.is_dir(follow_symlinks=False) or _cwd_under(e.path, cwds):
+            continue
+        got = _walk_old_dir(e.path, cutoff_ns, check_dir_mtime=True)
+        if got is not None:
+            selected.append(got)
+    return selected
+
+
+def _pg_dump_lock_held(dumps_root):
+    lock_path = os.path.join(dumps_root, ".dump-hot.lock")
+    if not os.path.exists(lock_path) or os.path.islink(lock_path):
+        return False
+    try:
+        fd = os.open(lock_path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(fd)
+
+
+def select_pg_dumps_old(cutoff_ns):
+    """Daily `ap-pg-*.dump` files strictly >48h old, keeping newest 2 and skipping hot/partial/locked dumps."""
+    root = os.environ.get("AP_ARCHIVE_PG_DUMPS") or DEFAULT_PG_DUMPS
+    entries = lsdir(root)
+    if entries is None:
+        return []
+    if _pg_dump_lock_held(root):
+        raise refuse("dump_busy")
+    candidates = []
+    for e in entries:
+        if not PG_DUMP_RE.match(e.name):
+            continue
+        try:
+            est = e.stat(follow_symlinks=False)
+        except OSError:
+            continue
+        if stat.S_ISREG(est.st_mode):
+            candidates.append((est.st_mtime_ns, e.name, e.path, est.st_size))
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    selected = []
+    for mtime_ns, _, path, size in candidates[PG_DUMPS_KEEP_NEWEST:]:
+        if mtime_ns < cutoff_ns:
+            selected.append(([(path, size)], 0))
+    return selected
+
+
+def _active_agy_session_ids():
+    """Session IDs referenced by non-terminal `agent_session` objects or live `/proc/*/cmdline`."""
+    active = set()
+    proc_base = os.environ.get("AP_ARCHIVE_PROC") or "/proc"
+    try:
+        pids = [n for n in os.listdir(proc_base) if n.isdigit()]
+    except OSError:
+        raise refuse("proc_unreadable")
+    uuid_re = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+    for pid in pids:
+        try:
+            with open(os.path.join(proc_base, pid, "cmdline"), "rb") as f:
+                cmd = f.read().decode("utf-8", "replace")
+            for m in uuid_re.findall(cmd):
+                active.add(m)
+        except OSError:
+            continue
+        fd_dir = os.path.join(proc_base, pid, "fd")
+        try:
+            for fd_name in os.listdir(fd_dir):
+                try:
+                    target = os.readlink(os.path.join(fd_dir, fd_name))
+                except OSError:
+                    continue
+                if "/.gemini/antigravity-cli/" in target:
+                    for m in uuid_re.findall(target):
+                        active.add(m)
+        except OSError:
+            continue
+    return active
+
+
+def select_agy_sessions(cutoff_ns):
+    """AGY session `brain/<sid>` and `conversations/<sid>*` strictly >14d old, excluding active sessions."""
+    root = os.environ.get("AP_ARCHIVE_AGY_ACCOUNTS") or DEFAULT_AGY_ACCOUNTS
+    active_ids = _active_agy_session_ids()
+    accounts = lsdir(root)
+    if accounts is None:
+        return []
+    groups = {}
+    for acct in accounts:
+        if not acct.is_dir(follow_symlinks=False):
+            continue
+        cli_root = os.path.join(acct.path, ".gemini", "antigravity-cli")
+        for sub in ("brain", "conversations"):
+            sub_dir = os.path.join(cli_root, sub)
+            entries = lsdir(sub_dir)
+            if entries is None:
+                continue
+            for e in entries:
+                sid = e.name.split(".", 1)[0]
+                if not sid or sid in active_ids:
+                    continue
+                try:
+                    est = e.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(est.st_mode):
+                    continue
+                groups.setdefault((acct.name, sid), []).append((e.path, est))
+    selected = []
+    for _, items in sorted(groups.items()):
+        files, links, fresh = [], 0, False
+        for path, est in items:
+            if stat.S_ISDIR(est.st_mode):
+                got = _walk_old_dir(path, cutoff_ns, check_dir_mtime=True)
+                if got is None:
+                    fresh = True
+                    break
+                f_list, n_links = got
+                files.extend(f_list)
+                links += n_links
+            elif stat.S_ISREG(est.st_mode):
+                if est.st_mtime_ns >= cutoff_ns:
+                    fresh = True
+                    break
+                files.append((path, est.st_size))
+        if not fresh and files:
+            selected.append((files, links))
+    return selected
+
+
+def select_cold_class(cls, cutoff_ns):
+    if cls == "evals-gt7d":
+        return select_evals_gt7d(cutoff_ns)
+    if cls == "units-closed-gt7d":
+        return select_units_closed_gt7d(cutoff_ns)
+    if cls == "corpus-releases-old":
+        return select_corpus_releases_old(cutoff_ns)
+    if cls == "archive-cold":
+        return select_archive_cold(cutoff_ns)
+    if cls == "pg-dumps-old":
+        return select_pg_dumps_old(cutoff_ns)
+    if cls == "agy-sessions":
+        return select_agy_sessions(cutoff_ns)
+    raise refuse("unknown_class")
+
+
 # ---- plan (R10) ----
 
 def do_plan(cls, now):
@@ -2107,7 +2457,7 @@ def do_plan(cls, now):
             "files": sum(len(f) for f, _ in selected), "bytes": sum(s for f, _ in selected for _, s in f),
             "links_skipped": sum(n for _, n in selected), "unresolved_holds": unresolved,
         }
-    sessions = select(cutoff_ns)
+    sessions = select(cutoff_ns) if cls == "session-records" else select_cold_class(cls, cutoff_ns)
     return {
         "class": cls, "cutoff": cutoff.strftime("%Y-%m-%dT%H:%M:%SZ"), "sessions": len(sessions),
         "files": sum(len(f) for f, _ in sessions), "bytes": sum(s for f, _ in sessions for _, s in f),

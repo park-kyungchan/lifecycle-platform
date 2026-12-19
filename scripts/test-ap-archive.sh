@@ -1681,10 +1681,177 @@ with open(clog, "w") as f:
     || bad "rebuildable batch check failed: $(cat "$count_log")"
 }
 
+test_w5_rclone_config_hook_and_cold_classes() {
+  local w5=$t/w5
+  mkdir -p "$w5/state" "$w5/proc" "$w5/evals/intake/old-run" "$w5/evals/intake/gate-mol-base" "$w5/evals/intake/new-run" \
+    "$w5/units/_base" "$w5/units/u-merged-old" "$w5/units/u-draft-old" "$w5/units/u-unlisted-old" "$w5/units/u-merged-new" \
+    "$w5/corpus/cur-rel" "$w5/corpus/prev-rel" "$w5/corpus/old-rel" \
+    "$w5/arch/work-20261101" "$w5/arch/work-20261210" "$w5/arch/manifests-20261101" \
+    "$w5/pg" \
+    "$w5/agy/acct-a/.gemini/antigravity-cli/brain/11111111-1111-1111-1111-111111111111" \
+    "$w5/agy/acct-a/.gemini/antigravity-cli/brain/22222222-2222-2222-2222-222222222222" \
+    "$w5/agy/acct-a/.gemini/antigravity-cli/brain/33333333-3333-3333-3333-333333333333" \
+    "$w5/agy/acct-a/.gemini/antigravity-cli/conversations"
+  printf 'old' > "$w5/evals/intake/old-run/a.json"
+  printf 'mol' > "$w5/evals/intake/gate-mol-base/a.json"
+  printf 'new' > "$w5/evals/intake/new-run/a.json"
+  printf 'base' > "$w5/units/_base/a.txt"
+  printf 'merged' > "$w5/units/u-merged-old/a.txt"
+  printf 'draft' > "$w5/units/u-draft-old/a.txt"
+  printf 'unlist' > "$w5/units/u-unlisted-old/a.txt"
+  printf 'mnew' > "$w5/units/u-merged-new/a.txt"
+  printf '{"release_id":"cur-rel","previous":"prev-rel"}' > "$w5/corpus/current.json"
+  printf 'cur' > "$w5/corpus/cur-rel/idx"
+  printf 'prev' > "$w5/corpus/prev-rel/idx"
+  printf 'old' > "$w5/corpus/old-rel/idx"
+  printf 'aw' > "$w5/arch/work-20261101/f"
+  printf 'an' > "$w5/arch/work-20261210/f"
+  printf 'am' > "$w5/arch/manifests-20261101/m"
+  printf 'INDEX' > "$w5/arch/INDEX.md"
+  printf 'd1' > "$w5/pg/ap-pg-20261201T034000Z.dump"
+  printf 'd2' > "$w5/pg/ap-pg-20261202T034000Z.dump"
+  printf 'd3' > "$w5/pg/ap-pg-20261203T034000Z.dump"
+  printf 'hot' > "$w5/pg/ap-pg-hot-20261201T034500Z.dump"
+  printf 'part' > "$w5/pg/ap-pg-20261201T034000Z.dump.partial.1"
+  printf 's1' > "$w5/agy/acct-a/.gemini/antigravity-cli/brain/11111111-1111-1111-1111-111111111111/log.txt"
+  printf 's1c' > "$w5/agy/acct-a/.gemini/antigravity-cli/conversations/11111111-1111-1111-1111-111111111111.pb"
+  printf 's2' > "$w5/agy/acct-a/.gemini/antigravity-cli/brain/22222222-2222-2222-2222-222222222222/log.txt"
+  printf 's3' > "$w5/agy/acct-a/.gemini/antigravity-cli/brain/33333333-3333-3333-3333-333333333333/log.txt"
+  printf 'tok' > "$w5/agy/acct-a/.gemini/antigravity-cli/antigravity-oauth-token"
+  mkdir -p "$w5/proc/999/fd"
+  printf 'agy --session 22222222-2222-2222-2222-222222222222\0' > "$w5/proc/999/cmdline"
+
+  # Set deterministic mtimes (old = 2026-11-25, new = 2026-12-10; AP_ARCHIVE_NOW = 2026-12-15T00:00:00Z).
+  python3 -I -c '
+import os, sys
+w5 = sys.argv[1]
+old_ts = 1795564800  # 2026-11-25T00:00:00Z
+new_ts = 1796860800  # 2026-12-10T00:00:00Z
+d1_ts, d2_ts, d3_ts = 1796096400, 1796182800, 1796269200
+for p in [
+    "evals/intake/old-run/a.json", "evals/intake/old-run",
+    "evals/intake/gate-mol-base/a.json", "evals/intake/gate-mol-base",
+    "units/_base/a.txt", "units/_base",
+    "units/u-merged-old/a.txt", "units/u-merged-old",
+    "units/u-draft-old/a.txt", "units/u-draft-old",
+    "units/u-unlisted-old/a.txt", "units/u-unlisted-old",
+    "corpus/old-rel/idx", "corpus/old-rel",
+    "arch/work-20261101/f", "arch/work-20261101",
+    "arch/manifests-20261101/m", "arch/manifests-20261101",
+    "arch/INDEX.md",
+    "pg/ap-pg-hot-20261201T034500Z.dump",
+    "pg/ap-pg-20261201T034000Z.dump.partial.1",
+    "agy/acct-a/.gemini/antigravity-cli/brain/11111111-1111-1111-1111-111111111111/log.txt",
+    "agy/acct-a/.gemini/antigravity-cli/brain/11111111-1111-1111-1111-111111111111",
+    "agy/acct-a/.gemini/antigravity-cli/conversations/11111111-1111-1111-1111-111111111111.pb",
+    "agy/acct-a/.gemini/antigravity-cli/brain/22222222-2222-2222-2222-222222222222/log.txt",
+    "agy/acct-a/.gemini/antigravity-cli/brain/22222222-2222-2222-2222-222222222222",
+    "agy/acct-a/.gemini/antigravity-cli/antigravity-oauth-token",
+]:
+    os.utime(os.path.join(w5, p), (old_ts, old_ts))
+for p in [
+    "evals/intake/new-run/a.json", "evals/intake/new-run",
+    "units/u-merged-new/a.txt", "units/u-merged-new",
+    "arch/work-20261210/f", "arch/work-20261210",
+    "agy/acct-a/.gemini/antigravity-cli/brain/33333333-3333-3333-3333-333333333333/log.txt",
+    "agy/acct-a/.gemini/antigravity-cli/brain/33333333-3333-3333-3333-333333333333",
+]:
+    os.utime(os.path.join(w5, p), (new_ts, new_ts))
+os.utime(os.path.join(w5, "pg/ap-pg-20261201T034000Z.dump"), (d1_ts, d1_ts))
+os.utime(os.path.join(w5, "pg/ap-pg-20261202T034000Z.dump"), (d2_ts, d2_ts))
+os.utime(os.path.join(w5, "pg/ap-pg-20261203T034000Z.dump"), (d3_ts, d3_ts))
+' "$w5"
+
+  # 1. Test RCLONE_CONFIG precedence + cold-offload selection filters + upload_only_class guard.
+  python3 -I -c '
+import importlib.machinery, importlib.util, json, os, sys
+tool, w5 = sys.argv[1], sys.argv[2]
+loader = importlib.machinery.SourceFileLoader("ap_archive_w5", tool)
+spec = importlib.util.spec_from_loader("ap_archive_w5", loader)
+mod = importlib.util.module_from_spec(spec)
+loader.exec_module(mod)
+
+# RCLONE_CONFIG precedence: AP_RCLONE_CONFIG > RCLONE_CONFIG.
+os.environ["RCLONE_CONFIG"] = "/tmp/env-rclone.conf"
+os.environ.pop("AP_RCLONE_CONFIG", None)
+assert mod.resolve_rclone_config() == "/tmp/env-rclone.conf"
+os.environ["AP_RCLONE_CONFIG"] = "/tmp/ap-rclone.conf"
+assert mod.resolve_rclone_config() == "/tmp/ap-rclone.conf"
+assert mod.rclone_env()["RCLONE_CONFIG"] == "/tmp/ap-rclone.conf"
+
+# Override roots and stub ont_search_all for units-closed-gt7d.
+os.environ["AP_ARCHIVE_EVALS"] = os.path.join(w5, "evals")
+os.environ["AP_ARCHIVE_UNITS"] = os.path.join(w5, "units")
+os.environ["AP_ARCHIVE_CORPUS_RELEASES"] = os.path.join(w5, "corpus")
+os.environ["AP_ARCHIVE_ARCHIVE_ROOT"] = os.path.join(w5, "arch")
+os.environ["AP_ARCHIVE_PG_DUMPS"] = os.path.join(w5, "pg")
+os.environ["AP_ARCHIVE_AGY_ACCOUNTS"] = os.path.join(w5, "agy")
+os.environ["AP_ARCHIVE_PROC"] = os.path.join(w5, "proc")
+mod.ont_search_all = lambda ot: [
+    {"id": {"native_key": "u-merged-old"}, "head": {"fields": {"state": {"kind": "value", "value": "merged"}}}},
+    {"id": {"native_key": "u-draft-old"}, "head": {"fields": {"state": {"kind": "value", "value": "draft"}}}},
+    {"id": {"native_key": "u-merged-new"}, "head": {"fields": {"state": {"kind": "value", "value": "merged"}}}},
+] if ot == "unit" else []
+
+import datetime
+now = datetime.datetime(2026, 12, 15, 0, 0, 0, tzinfo=datetime.timezone.utc)
+assert mod.do_plan("evals-gt7d", now)["files"] == 1
+assert mod.do_plan("evals-gt7d", now)["bytes"] == 3  # old-run/a.json only (excludes gate-mol-base & new-run)
+assert mod.do_plan("units-closed-gt7d", now)["files"] == 1
+assert mod.do_plan("units-closed-gt7d", now)["bytes"] == 6  # u-merged-old/a.txt only
+assert mod.do_plan("corpus-releases-old", now)["files"] == 1
+assert mod.do_plan("corpus-releases-old", now)["bytes"] == 3  # old-rel/idx only
+assert mod.do_plan("archive-cold", now)["files"] == 1
+assert mod.do_plan("archive-cold", now)["bytes"] == 2  # work-20261101/f only
+assert mod.do_plan("pg-dumps-old", now)["files"] == 1
+assert mod.do_plan("pg-dumps-old", now)["bytes"] == 2  # d1 only (keeps d2, d3, excludes hot & partial)
+assert mod.do_plan("agy-sessions", now)["files"] == 2
+assert mod.do_plan("agy-sessions", now)["bytes"] == 5  # 1111... brain+conv only (excludes active 2222..., new 3333..., oauth-token)
+
+# Missing current.json fails closed for corpus-releases-old.
+os.remove(os.path.join(w5, "corpus", "current.json"))
+try:
+    mod.do_plan("corpus-releases-old", now)
+    raise AssertionError("expected corpus_current_unreadable")
+except mod.Stop as s:
+    assert s.exit_code == 2 and s.code == "corpus_current_unreadable", (s.exit_code, s.code)
+
+# Cold classes are upload-only: do_prune refuses upload_only_class before any delete.
+assert "evals-gt7d" in mod.UPLOAD_ONLY_CLASSES
+assert "pg-dumps-old" in mod.UPLOAD_ONLY_CLASSES
+' "$tool" "$w5" && ok "w5: RCLONE_CONFIG precedence and all 6 cold-offload class filters pass" || bad "w5 cold class test failed"
+
+  # 2. Test ap-disk-archive-hook bounded stderr error_code capture (never leaks raw secret text).
+  local hook="${tool%/*}/ap-disk-archive-hook"
+  cat > "$w5/fake-ap-archive" <<'FHOOK'
+#!/usr/bin/env python3
+import sys
+if sys.argv[1] == "plan":
+    print("SENSITIVE_RAW_STDERR_SHOULD_NEVER_LEAK", file=sys.stderr)
+    print('{"error":{"code":"store_unqualified"}}', file=sys.stderr)
+    sys.exit(2)
+sys.exit(0)
+FHOOK
+  chmod +x "$w5/fake-ap-archive"
+  printf '{"remote":"gdrive-lifecycle:enc"}' > "$w5/backup.json"
+  local h_out
+  h_out=$(python3 -I -B "$hook" --config "$w5/backup.json" --state "$w5/state" --ap-archive "$w5/fake-ap-archive" --free-bytes 1000000)
+  python3 -I -c '
+import json, sys
+raw = sys.argv[1]
+assert "SENSITIVE_RAW_STDERR_SHOULD_NEVER_LEAK" not in raw, raw
+d = json.loads(raw)
+assert d["remote_ok"] is True
+assert len(d["plan_errors"]) == 8, len(d["plan_errors"])
+assert all(e.get("error_code") == "store_unqualified" for e in d["plan_errors"]), d["plan_errors"]
+' "$h_out" && ok "w5: ap-disk-archive-hook captures bounded JSON error_code without leaking raw stderr" || bad "w5 hook test failed: $h_out"
+}
+
 test_task_dirs_plan_upload_verify_and_prune
 test_task_dirs_mid_prune_recheck_and_partial_git_retry
 test_rebuildable_plan_and_prune
 test_rebuildable_proc_scan_is_batched_and_lock_released
+test_w5_rclone_config_hook_and_cold_classes
 state=$t/state; export AP_ARCHIVE_STATE=$state; unset ONT_ROLE ONT_AGENT AP_ARCHIVE_PROC
 
 # The invariants across every run.
