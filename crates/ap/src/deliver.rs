@@ -2125,7 +2125,10 @@ fn run_ont_pg(
         if img.is_empty() {
             return None;
         }
-        let ont_mount = format!("{}/ont:/usr/local/bin/ont:ro", c.ont_dir);
+        let corpus_mount = format!(
+            "{}/ont-pg-corpus:/usr/local/bin/ont-pg-corpus:ro",
+            c.ont_dir
+        );
         let mut cmd = vec![
             "run".to_owned(),
             "--rm".to_owned(),
@@ -2136,13 +2139,12 @@ fn run_ont_pg(
             "-v".to_owned(),
             "/run/ap-pg/socket:/var/run/postgresql".to_owned(),
             "-v".to_owned(),
-            ont_mount,
+            corpus_mount,
             "-v".to_owned(),
             "/var/lib/agent-platform/pg/ddl-backups:/var/lib/agent-platform/pg/ddl-backups:ro"
                 .to_owned(),
             img,
-            "/usr/local/bin/ont".to_owned(),
-            "pg".to_owned(),
+            "/usr/local/bin/ont-pg-corpus".to_owned(),
         ];
         for part in subcmd {
             cmd.push((*part).to_owned());
