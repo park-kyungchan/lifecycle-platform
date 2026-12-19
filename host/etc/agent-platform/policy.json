@@ -20,7 +20,6 @@
       "opus",
       "haiku",
       "gpt-6.1-terra",
-      "gpt-6-luna",
       "claude-opus-5-5-high"
     ],
     "never": [

@@ -21,9 +21,7 @@ DEFAULT_POLICY = ROOT / "host" / "etc" / "agent-platform" / "policy.json"
 DEFAULT_PRICES = ROOT / "evals" / "prices.tsv"
 
 # Models intentionally left unpriced because tests assert they surface in unpriced_models.
-KNOWN_UNPRICED: dict[str, str] = {
-    "gpt-6-luna": "no published price; pinned unpriced fixture in crates/ap/tests/measure.rs:1382",
-}
+KNOWN_UNPRICED: dict[str, str] = {}
 
 COMPARED_KINDS = ("input", "output", "cache_read")
 MAX_RATIO = 2.0
