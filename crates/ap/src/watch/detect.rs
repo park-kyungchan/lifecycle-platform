@@ -151,7 +151,7 @@ pub(crate) fn delivery(
         word(&last["from"]),
         word(&last["to"])
     );
-    let ended = end == "installed" || end == "current";
+    let ended = end == "installed" || end == "current" || end == "ddl_activated";
     // An `end failed` is kept until an end `installed` or `current`. Whether one is kept is unknown
     // (None) after a baseline that read another end, until one of those three ends is read: the
     // member `failed` is then left out of `state.json`.

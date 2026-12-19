@@ -790,7 +790,10 @@ fn delivered(s: &mut impl System, files: &DeliveryFiles, d: &Value) -> bool {
     let Some(record) = files.record.as_ref().filter(|_| merged) else {
         return false;
     };
-    let ended = matches!(record["end"].as_str(), Some("current" | "installed"));
+    let ended = matches!(
+        record["end"].as_str(),
+        Some("current" | "installed" | "ddl_activated")
+    );
     if !ended || record["target"] != status::AP_TARGET {
         return false;
     }

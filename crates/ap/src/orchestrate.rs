@@ -3828,7 +3828,7 @@ pub fn classify_deliver(exit: Option<i32>, record: &[u8]) -> DeliverClass {
         return DeliverClass::Terminal(with_code(end));
     }
     match end {
-        "current" | "installed" => {
+        "current" | "installed" | "ddl_activated" => {
             let failed_row = v["units"]
                 .as_array()
                 .is_some_and(|rows| rows.iter().any(|r| r["result"] == "failed"));
