@@ -206,6 +206,7 @@ struct PriorReview {
     /// The review holds `same_family_admitted` true (work@37): its carry passes it on.
     same_family_admitted: bool,
     unit: Option<Value>,
+    intent: Option<Value>,
 }
 fn flat_fields(o: &Value) -> Value {
     let Some(map) = o["head"]["fields"].as_object() else {
@@ -282,6 +283,8 @@ fn extract_prior(
         |k: &str| -> Option<String> { f[k].as_str().filter(|s| !s.is_empty()).map(str::to_owned) };
     let base = f["base"].as_str().filter(|b| hex40(b)).map(str::to_owned);
     let unit = Some(f["unit"].clone()).filter(|u| complete_id(u) && u["object_type"] == "unit");
+    let intent =
+        Some(f["intent"].clone()).filter(|i| complete_id(i) && i["object_type"] == "intent");
     Ok(PriorReview {
         id,
         head: prior_head.to_owned(),
@@ -299,6 +302,7 @@ fn extract_prior(
         author_family: opt_str("author_family"),
         same_family_admitted: f["same_family_admitted"] == true,
         unit,
+        intent,
     })
 }
 fn pr_packet_reviews(
@@ -1022,6 +1026,14 @@ fn carry_forward(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
         if let Some(author_family) = &prior.author_family {
             start_params["author_family"] = json!(author_family);
         }
+        let carry_intent = prior.intent.clone().or_else(|| {
+            r.get("intent")
+                .filter(|i| complete_id(i) && i["object_type"] == "intent")
+                .cloned()
+        });
+        if let Some(intent_id) = carry_intent {
+            start_params["intent"] = intent_id;
+        }
         let v = apply(s, r, "start_unit_review", start_req, start_params)?;
         let edits = v["result"]["edits"]
             .as_array()
@@ -1447,6 +1459,7 @@ pub(crate) fn start(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
             return Err(fail("review_head_differs", "head", p["headRefOid"].clone()));
         }
         if !names_unit(r)
+            && r.get("author_family").is_none_or(|v| v != "dependabot")
             && p["isCrossRepository"].as_bool() == Some(false)
             && let Some(head_branch) = p["headRefName"].as_str().filter(|b| !b.is_empty())
             && let Some((unit_id, intent_id)) =

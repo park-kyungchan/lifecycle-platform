@@ -6054,6 +6054,26 @@ fi
         "lead",
         json!({"trunk": oid("trunk", "o/r:main"), "repository": "o/r", "branch": "main", "tip": base_sha}),
     );
+    let rq_rev = apply(
+        "record_request",
+        "rq-rev-1",
+        "lead",
+        json!({
+            "words": "Measure CI flow.", "words_verified": true, "reading": "Measure CI flow.",
+            "kind": "order", "topic": "measure", "said_at": "2026-12-01T00:00:00Z"
+        }),
+    );
+    let rq_rev_id = rq_rev["result"]["edits"][0]["id"].clone();
+    let rev_intent_id = oid("intent", "ci-flow-test");
+    apply(
+        "draft_intent",
+        "int-rev-1",
+        "lead",
+        json!({
+            "intent": rev_intent_id, "origin": rq_rev_id,
+            "outcome": "CI flow matches ingested actions.", "first_user": "Measure CI flow."
+        }),
+    );
     let rv_started = apply(
         "start_unit_review",
         "rv-s-1",
@@ -6062,7 +6082,7 @@ fi
             "kind": "packet", "head": head_landed, "repository": "o/r",
             "pull_request": 77, "model": "claude-opus-4-6", "effort": "high",
             "prompt": "/root/workspace/work/t/p.md", "prompt_sha256": "a".repeat(64),
-            "round": 1, "family": "anthropic", "author_family": "google"
+            "intent": rev_intent_id, "round": 1, "family": "anthropic", "author_family": "google"
         }),
     );
     let rv_id = rv_started["result"]["edits"][0]["id"].clone();

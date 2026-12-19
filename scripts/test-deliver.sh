@@ -126,6 +126,19 @@ for path in sys.argv[4:]:
 PY
 ont schema install "$O/ontology/work.schema.json" > /dev/null
 ont index --source installed_binaries > /dev/null
+# Seed a minimal intent for work@54 G1 review lineage (subject_required on packet reviews).
+python3 -I - <<'PY' > "$W/walk-intent.json"
+import json, subprocess
+def apply(action, rid, p):
+    body = dict(action_type=action, request_id=rid, agent='walk', role='lead', parameters=p)
+    out = subprocess.run(['ont', 'action', 'apply', '--client', 'walk'], input=json.dumps(body), capture_output=True, text=True, check=True).stdout
+    v = json.loads(out); assert v['result']['outcome'] == 'applied', v
+    return v['result']['edits'][0]['id']
+req = apply('record_request', 'walk-req-1', dict(words='Run delivery walk.', words_verified=True, reading='Run delivery walk.', kind='order', topic='deliver', said_at='2026-12-01T00:00:00Z'))
+intent = dict(object_type='intent', namespace=req['namespace'], native_key='walk-deliver')
+apply('draft_intent', 'walk-intent-1', dict(intent=intent, origin=req, outcome='Delivery walk passes.', first_user='Run delivery walk.'))
+print(json.dumps(intent))
+PY
 # The origin's engine/: the walk's engine installer, with the real script's verbs. `install <T>` makes the engine
 # file answer the Git tree id of engine/ at T, keeping the file before; `rollback` puts that file back.
 mkdir -p "$O/engine/scripts"
@@ -191,17 +204,18 @@ merge() {
 # An accepting review of the head $1 in the repository $2.
 accept() {
   printf 'Verdict: accept\n%s\n' "$1" > "$W/reports/$1.md"
-  python3 -I - "$1" "$W" "$2" <<'PY'
+  python3 -I - "$1" "$W" "$2" "$W/walk-intent.json" <<'PY'
 import hashlib, json, subprocess, sys
-head, w, repository = sys.argv[1:]
+head, w, repository, intent_path = sys.argv[1:]
+intent = json.load(open(intent_path))
 def apply(action, rid, p):
     body = dict(action_type=action, request_id=rid, agent='walk', role='lead', parameters=p)
     out = subprocess.run(['ont', 'action', 'apply', '--client', 'walk'], input=json.dumps(body), capture_output=True, text=True, check=True).stdout
     v = json.loads(out); assert v['result']['outcome'] == 'applied', v
     return v['result']['edits'][0]['id']
-review = apply('start_unit_review', 'rv-' + head, dict(kind='packet', repository=repository, head=head, model='walk', effort='walk', prompt=w + '/reports/prompt.md', prompt_sha256='b' * 64))
+review = apply('start_unit_review', 'rv-' + head, dict(kind='packet', repository=repository, head=head, model='walk', effort='walk', prompt=w + '/reports/prompt.md', prompt_sha256='b' * 64, intent=intent))
 report = w + '/reports/' + head + '.md'
-apply('close_unit_review', 'rv-' + head + '-close', dict(review=review, verdict='accept', report=report, report_sha256=hashlib.sha256(open(report, 'rb').read()).hexdigest()))
+apply('close_unit_review', 'rv-' + head + '-close', dict(review=review, verdict='accept', report=report, report_sha256=hashlib.sha256(open(report, 'rb').read()).hexdigest(), session='walk-reviewer'))
 PY
 }
 

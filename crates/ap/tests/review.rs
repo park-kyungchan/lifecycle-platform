@@ -4256,3 +4256,175 @@ fn r10_close_auto_carries_unit_from_running_review() {
     assert_eq!(err.detail, json!({"codes": ["session_required"]}));
     s.finish();
 }
+
+// spec: specs/ap/review.md#R1
+#[test]
+fn unitless_carry_forward_carries_intent_and_falls_back_to_request_intent() {
+    let prompt_hash = hash(b"Review this head\n");
+    let report_hash = hash(VERDICT);
+    let ns = json!({"instance": "vps://palantirkc", "account": "root"});
+    let prior_intent = json!({"object_type": "intent", "namespace": ns, "native_key": "int-prior"});
+    let req_intent = json!({"object_type": "intent", "namespace": ns, "native_key": "int-req"});
+
+    for (tag, has_prior_intent, pass_req_intent, expected_intent) in [
+        ("prior-wins", true, true, prior_intent.clone()),
+        ("prior-only", true, false, prior_intent.clone()),
+        ("req-fallback", false, true, req_intent.clone()),
+    ] {
+        let repo = TempRepo::new(tag);
+        repo.git(&["checkout", "--quiet", "-b", "feat/cf-intent"]);
+        repo.write("a.txt", "base a\npr change\n");
+        repo.git(&["add", "a.txt"]);
+        repo.git(&["commit", "--quiet", "-m", "pr change"]);
+        let h1 = repo.rev("HEAD");
+
+        repo.git(&["checkout", "--quiet", "main"]);
+        repo.write("b.txt", "base b\nmain move\n");
+        repo.git(&["add", "b.txt"]);
+        repo.git(&["commit", "--quiet", "-m", "main move"]);
+        let b1 = repo.rev("HEAD");
+        repo.set_origin("main", &b1);
+
+        repo.git(&["checkout", "--quiet", "feat/cf-intent"]);
+        repo.git(&["merge", "--quiet", "--no-edit", "main"]);
+        let h2 = repo.rev("HEAD");
+
+        let mut pf = json!({
+            "status": "closed",
+            "kind": "packet",
+            "verdict": "accept",
+            "repository": "owner/repo",
+            "pull_request": 12,
+            "head": h1,
+            "model": "opus",
+            "effort": "high",
+            "runtime": "claude",
+            "family": "anthropic",
+            "author_family": "google",
+            "session": "sess-prior",
+            "prompt": PROMPT,
+            "prompt_sha256": prompt_hash,
+            "report": REPORT,
+            "report_sha256": report_hash,
+            "closed_at": "2026-12-09T08:00:00Z",
+        });
+        if has_prior_intent {
+            pf["intent"] = prior_intent.clone();
+        }
+        let prior = review_obj("rev-cfi1", pf);
+        let new_id = json!({
+            "object_type": "review",
+            "namespace": ns,
+            "native_key": "rev-cfi2",
+        });
+        let start_req = format!(
+            "rv-carry-start-{}",
+            &hash(format!("rev-cfi1\n{h2}").as_bytes())[..40]
+        );
+        let close_req = format!(
+            "rv-carry-close-{}",
+            &hash(format!("rev-cfi2\n{report_hash}").as_bytes())[..40]
+        );
+        let mut start_step = apply(
+            "start_unit_review",
+            start_req,
+            json!({
+                "kind": "packet",
+                "head": h2,
+                "base": b1,
+                "repository": "owner/repo",
+                "pull_request": 12,
+                "model": "opus",
+                "effort": "high",
+                "runtime": "claude",
+                "family": "anthropic",
+                "author_family": "google",
+                "intent": expected_intent,
+                "prompt": PROMPT,
+                "prompt_sha256": prompt_hash,
+            }),
+        );
+        start_step.bytes = serde_json::to_vec(&json!({
+            "status": "ok",
+            "result": {"outcome": "applied", "edits": [{"change": "initial", "id": new_id}]},
+        }))
+        .unwrap();
+        let close_step = apply(
+            "close_unit_review",
+            close_req,
+            json!({
+                "review": new_id,
+                "verdict": "accept",
+                "report": REPORT,
+                "report_sha256": report_hash,
+                "session": "sess-prior",
+            }),
+        );
+        let mut s = Hybrid::new(vec![
+            pr(&h2, "OPEN", "main"),
+            search_reviews(vec![prior]),
+            start_step,
+            close_step,
+            status_on(&h2, "success", "review rev-cfi2 accept"),
+        ]);
+        let mut req = json!({
+            "repository": "owner/repo",
+            "pull_request": 12,
+            "head": h2,
+            "base": b1,
+            "worktree": repo.path_str(),
+            "carry_forward": true,
+        });
+        if pass_req_intent {
+            req["intent"] = req_intent.clone();
+        }
+        let (v, code) = execute(&mut s, "start", &req).unwrap();
+        assert_eq!(code, 0, "{tag}: {v}");
+        assert_eq!(v["outcome"], "carried", "{tag}: {v}");
+        s.finish();
+    }
+}
+
+// spec: specs/ap/review.md#R9
+// spec: specs/ap/review.md#R10
+#[test]
+fn r10_dependabot_pr_skips_branch_auto_link() {
+    let (repo, base, head) = dependabot_repo("no-autolink");
+    let work = Work::new("no-autolink");
+    let expected = dep_expected(&base, &head);
+    let packet = format!(
+        "Review this head\n\n## Dependency changes\n\nPath: {}\nSHA-256: {}\n",
+        work.changes(),
+        hash(expected.as_bytes())
+    );
+    let mut pr_view = pr(&head, "OPEN", "main");
+    pr_view.argv = vec![
+        "pr".into(),
+        "view".into(),
+        "12".into(),
+        "--repo".into(),
+        "owner/repo".into(),
+        "--json".into(),
+        "state,baseRefName,headRefOid,headRefName,isCrossRepository".into(),
+    ];
+    pr_view.bytes = serde_json::to_vec(&json!({
+        "state": "OPEN",
+        "baseRefName": "main",
+        "headRefOid": head,
+        "headRefName": "dependabot/cargo/open-unit",
+        "isCrossRepository": false,
+    }))
+    .unwrap();
+    // Script omits `search unit` and expects `start_unit_review` without `unit` or `intent`.
+    let mut steps = vec![dep_pr(&head, "OPEN", false)];
+    steps.extend(dep_pages(&[dep_commit(&head)]));
+    steps.extend([
+        search_reviews(vec![]),
+        pr_view,
+        dep_apply(&work, &head, &packet),
+    ]);
+    let mut s = dep_sys(&work, steps);
+    let (v, code) = execute(&mut s, "start", &dep_request(&work, &repo, &head)).unwrap();
+    assert_eq!(code, 0, "{v}");
+    s.inner.finish();
+}
