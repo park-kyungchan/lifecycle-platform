@@ -33,9 +33,16 @@ while [ "${shm_base%/}" != "$shm_base" ]; do shm_base=${shm_base%/}; done
 ont_bin=${ONT_BIN:-ont}
 ont_role=${ONT_ROLE:-measure}
 archive_bin=${AP_STORE_ARCHIVE_BIN:-$(dirname -- "${BASH_SOURCE[0]}")/ap-store-archive}
-ap_pg_bin=${AP_PG_BIN:-ap-pg}
 pg_container=${AP_PG_CONTAINER:-ap-pg}
 pg_dir=${AP_PG_DIR:-/var/lib/agent-platform/pg}
+ap_pg_cmd=()
+if [ -n "${AP_PG_BIN:-}" ]; then
+  ap_pg_cmd=("$AP_PG_BIN")
+elif [ -f "$(dirname -- "${BASH_SOURCE[0]}")/ap-pg" ]; then
+  ap_pg_cmd=(python3 -I -B "$(dirname -- "${BASH_SOURCE[0]}")/ap-pg")
+elif [ -f /root/workspace/platforms/lifecycle-platform/scripts/ap-pg ]; then
+  ap_pg_cmd=(python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-pg)
+fi
 
 [ -n "$cfg" ] || { echo "refuse: AP_BACKUP_CONFIG is empty" >&2; exit 2; }
 [ -n "$secret" ] && [ -n "$project" ] || { echo "refuse: secret or project is empty" >&2; exit 2; }
@@ -161,6 +168,10 @@ print("postgresql", database, ",".join(schemas), sep="\n")
 store_backend=${bkv[0]}
 pg_database=${bkv[1]}
 pg_schemas_csv=${bkv[2]}
+if [ "$store_backend" = postgresql ] && [ "${#ap_pg_cmd[@]}" -eq 0 ]; then
+  echo "refuse: ap-pg script not found" >&2
+  exit 2
+fi
 
 at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
@@ -168,8 +179,8 @@ stamp=$(date -u +%Y%m%dT%H%M%SZ)
 work_dir=""
 scratch_db=""
 cleanup() {
-  if [ -n "${scratch_db:-}" ]; then
-    "$ap_pg_bin" scratch-drop "$scratch_db" > /dev/null 2>&1 || true
+  if [ -n "${scratch_db:-}" ] && [ "${#ap_pg_cmd[@]}" -gt 0 ]; then
+    "${ap_pg_cmd[@]}" scratch-drop "$scratch_db" > /dev/null 2>&1 || true
     scratch_db=""
   fi
   if [ -n "${work_dir:-}" ] && [ -d "$work_dir" ]; then
@@ -198,6 +209,18 @@ for stale_dir in "$shm_base"/ap-restore-drill.*; do
   fi
   rm -rf -- "$stale_dir"
 done
+
+# Sweep any stale rehearse_drill_* databases left by a prior SIGKILL, OOM, or timeout on PostgreSQL stores.
+if [ "$store_backend" = postgresql ]; then
+  if stale_dbs=$(docker exec --user postgres -i "$pg_container" \
+    psql -X -q -v ON_ERROR_STOP=1 -A -t -U postgres -d postgres \
+    <<< "SELECT datname FROM pg_database WHERE datname LIKE 'rehearse_drill_%' ORDER BY datname;" 2> /dev/null); then
+    while IFS= read -r stale_db; do
+      [[ "$stale_db" =~ ^rehearse_drill_[a-z0-9_]+$ ]] || continue
+      "${ap_pg_cmd[@]}" scratch-drop "$stale_db" > /dev/null 2>&1 || true
+    done <<< "$stale_dbs"
+  fi
+fi
 
 # Ephemeral 0700 directory strictly under shm_base (default /dev/shm); never touches root's ~/.gnupg or persistent disk.
 if ! work_dir=$(mktemp -d "$shm_base/ap-restore-drill.XXXXXX" 2> /dev/null); then
@@ -349,13 +372,15 @@ PY
   then
     fail_code=pg_dump_inspect_failed
   fi
+  # Free the tar archive in /dev/shm now that its SHA-256 is verified and restore.dump is extracted.
+  rm -f -- "$plain_local"
   if [ -z "$fail_code" ]; then
     pg_stamp=${stamp,,}
     candidate_db="rehearse_drill_${pg_stamp}"
-    create_out=$("$ap_pg_bin" scratch-create "$candidate_db" 2> /dev/null) || create_out=""
-    if python3 -I -c 'import json, sys; d = json.loads(sys.argv[1]); assert d.get("ok") is True and d.get("database") == sys.argv[2]' "$create_out" "$candidate_db" 2> /dev/null; then
-      scratch_db=$candidate_db
-    else
+    # Set scratch_db before scratch-create so cleanup() drops it even if output parsing fails.
+    scratch_db=$candidate_db
+    create_out=$("${ap_pg_cmd[@]}" scratch-create "$candidate_db" 2> /dev/null) || create_out=""
+    if ! python3 -I -c 'import json, sys; d = json.loads(sys.argv[1]); assert d.get("ok") is True and d.get("database") == sys.argv[2]' "$create_out" "$candidate_db" 2> /dev/null; then
       fail_code=scratch_create_failed
     fi
   fi
@@ -365,10 +390,10 @@ PY
     fi
   fi
   if [ -z "$fail_code" ]; then
-    if inspect_json=$(python3 -I - "$pg_container" "$scratch_db" "$pg_schemas_csv" "$actual_sha" "$pg_dir/dumps" <<'PY'
+    if inspect_json=$(python3 -I - "$pg_container" "$scratch_db" "$pg_schemas_csv" "$actual_sha" "$pg_dir/dumps" "$remote_file" <<'PY'
 import hashlib, json, os, re, subprocess, sys
 
-container, scratch_db, schemas_csv, restored_sha, dumps_dir = sys.argv[1:6]
+container, scratch_db, schemas_csv, restored_sha, dumps_dir, remote_file = sys.argv[1:7]
 TABLES = ("heads", "history", "action_log")
 schemas = [s for s in schemas_csv.split(",") if s]
 
@@ -417,14 +442,28 @@ if any(set(counts[s].keys()) != set(TABLES) for s in schemas):
 
 local_name = None
 local_sha_match = None
+stamp_pat = re.compile(r"ap-pg-hot-(\d{8}T\d{6}Z)\.dump")
+remote_m = re.fullmatch(r"pg-hot-(\d{8}T\d{6}Z)-[0-9a-f]{12}\.dump\.gpg", remote_file)
+remote_stamp = remote_m.group(1) if remote_m else None
 if os.path.isdir(dumps_dir):
-    stamped = sorted(n for n in os.listdir(dumps_dir) if re.fullmatch(r"ap-pg-hot-\d{8}T\d{6}Z\.dump", n))
+    stamped = sorted(n for n in os.listdir(dumps_dir) if stamp_pat.fullmatch(n))
     if stamped:
-        local_name = stamped[-1]
-        try:
-            local_sha_match = (file_sha256(os.path.join(dumps_dir, local_name)) == restored_sha)
-        except Exception:
-            local_sha_match = None
+        for cand in reversed(stamped):
+            try:
+                if file_sha256(os.path.join(dumps_dir, cand)) == restored_sha:
+                    local_name = cand
+                    local_sha_match = True
+                    break
+            except Exception:
+                continue
+        if local_sha_match is None:
+            local_name = stamped[-1]
+            oldest_stamp = stamp_pat.fullmatch(stamped[0]).group(1)
+            newest_stamp = stamp_pat.fullmatch(stamped[-1]).group(1)
+            if remote_stamp is not None and oldest_stamp <= remote_stamp <= newest_stamp:
+                local_sha_match = False
+            else:
+                local_sha_match = None
 
 print(json.dumps({
     "ok": True,
@@ -451,7 +490,7 @@ print("1" if d.get("ok") else "0", d.get("code") or "-", d.get("integrity") or "
     fi
   fi
   if [ -n "${scratch_db:-}" ]; then
-    "$ap_pg_bin" scratch-drop "$scratch_db" > /dev/null 2>&1 || true
+    "${ap_pg_cmd[@]}" scratch-drop "$scratch_db" > /dev/null 2>&1 || true
     scratch_db=""
   fi
 elif [ -z "$fail_code" ]; then

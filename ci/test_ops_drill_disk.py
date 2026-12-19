@@ -1319,6 +1319,10 @@ echo "ap-pg $*" >> "$TEST_CALLS_LOG"
 case "$1" in
   scratch-create)
     [[ "$2" =~ ^rehearse_[a-z0-9_]{1,54}$ ]] || exit 2
+    if [ -n "${FAKE_SCRATCH_BAD_JSON:-}" ]; then
+      echo "not json"
+      exit 0
+    fi
     printf '{"ok":true,"verb":"scratch-create","database":"%s","owner":"ont_engine"}\\n' "$2"
     ;;
   scratch-drop)
@@ -1341,7 +1345,11 @@ for arg in "$@"; do
     exit 0
   fi
   if [ "$arg" = "psql" ]; then
-    cat > /dev/null
+    sql=$(cat)
+    if [[ "$sql" == *"FROM pg_database"* ]]; then
+      [ -z "${FAKE_STALE_DBS:-}" ] || printf '%s\\n' $FAKE_STALE_DBS
+      exit 0
+    fi
     printf 'work\\theads\\t3\\nwork\\thistory\\t5\\nwork\\taction_log\\t4\\n'
     printf 'academy_memory\\theads\\t2\\nacademy_memory\\thistory\\t1\\nacademy_memory\\taction_log\\t0\\n'
     exit 0
@@ -1412,6 +1420,7 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
         env["AP_BACKUP_CONFIG"] = str(self.cfg_path)
         env["AP_DRILL_SHM_BASE"] = str(self.shm_base)
         env["AP_PG_DIR"] = str(self.pg_dir)
+        env["AP_PG_BIN"] = str(self.fake_bin / "ap-pg")
         env["ONT_ROLE"] = "measure"
         env["TEST_TMP"] = str(self.tmp)
         env["TEST_CALLS_LOG"] = str(self.calls_log)
@@ -1503,11 +1512,71 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
         calls = self.calls_log.read_text(encoding="utf-8") if self.calls_log.exists() else ""
         self.assertNotIn("ap-pg scratch-create", calls)
 
+    def test_pg_happy_path_matches_older_kept_local_dump_and_handles_none(self) -> None:
+        tar_path = self.make_pg_tar(name="ap-pg-hot-20261219T004500Z.dump", data=b"PGDMP-MATCH")
+        newer_tar = self.make_pg_tar(name="ap-pg-hot-20261219T010000Z.dump", data=b"PGDMP-NEWER")
+        sha = sha256_file(tar_path)
+        remote_name = f"pg-hot-20261219T010000Z-{sha[:12]}.dump.gpg"
+        self.encrypt_to_remote(tar_path, remote_name)
+        shutil.copy2(tar_path, self.pg_dir / "dumps" / "ap-pg-hot-20261219T004500Z.dump")
+        shutil.copy2(newer_tar, self.pg_dir / "dumps" / "ap-pg-hot-20261219T010000Z.dump")
+
+        proc = self.run_drill()
+        self.assertEqual(proc.returncode, 0, msg=f"out={proc.stdout} err={proc.stderr}")
+        summary = json.loads(proc.stdout.strip())
+        self.assertEqual(summary["local_backup"], "ap-pg-hot-20261219T004500Z.dump")
+        self.assertTrue(summary["local_sha_match"])
+
+        # With no local dumps kept, local_sha_match is None (not False).
+        for p in (self.pg_dir / "dumps").iterdir():
+            p.unlink()
+        proc_none = self.run_drill()
+        self.assertEqual(proc_none.returncode, 0, msg=f"out={proc_none.stdout} err={proc_none.stderr}")
+        summary_none = json.loads(proc_none.stdout.strip())
+        self.assertIsNone(summary_none["local_backup"])
+        self.assertIsNone(summary_none["local_sha_match"])
+
+    def test_pg_sweeps_stale_scratch_dbs_and_drops_on_bad_create_json(self) -> None:
+        tar_path = self.make_pg_tar()
+        sha = sha256_file(tar_path)
+        self.encrypt_to_remote(tar_path, f"pg-hot-20261219T010000Z-{sha[:12]}.dump.gpg")
+
+        proc = self.run_drill(
+            {
+                "FAKE_STALE_DBS": "rehearse_drill_20261201t000000z",
+                "FAKE_SCRATCH_BAD_JSON": "1",
+            }
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        summary = json.loads(proc.stdout.strip())
+        self.assertEqual(summary["code"], "scratch_create_failed")
+        calls = self.calls_log.read_text(encoding="utf-8").splitlines()
+        self.assertIn("ap-pg scratch-drop rehearse_drill_20261201t000000z", calls)
+        create_calls = [c for c in calls if c.startswith("ap-pg scratch-create ")]
+        self.assertEqual(len(create_calls), 1)
+        new_db = create_calls[0].split()[-1]
+        self.assertIn(f"ap-pg scratch-drop {new_db}", calls)
+
     def test_pg_invalid_backend_marker_refuses_exit_2(self) -> None:
         marker_path = self.store_dir / "backend.json"
         for bad in (
             "not json",
             json.dumps({"backend": "postgres"}),
+            '{"backend":"sqlite","backend":"sqlite"}',
+            json.dumps({"backend": "sqlite", "pad": "a" * 4200}),
+            json.dumps({**self.valid_marker, "port": True}),
+            json.dumps({**self.valid_marker, "port": "5432"}),
+            json.dumps({**self.valid_marker, "domains": []}),
+            json.dumps({**self.valid_marker, "domains": [{"name": "work", "pg_schema": "Work"}]}),
+            json.dumps(
+                {
+                    **self.valid_marker,
+                    "domains": [
+                        {"name": "work", "pg_schema": "work"},
+                        {"name": "other", "pg_schema": "work"},
+                    ],
+                }
+            ),
             json.dumps({**self.valid_marker, "password": "secret"}),
         ):
             marker_path.write_text(bad, encoding="utf-8")
@@ -1515,10 +1584,29 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
             self.assertEqual(proc.returncode, 2, msg=f"marker={bad!r} out={proc.stdout} err={proc.stderr}")
             self.assertFalse(self.calls_log.exists(), "must not invoke external tools on invalid marker")
         marker_path.unlink()
+        marker_path.mkdir()
+        proc = self.run_drill()
+        self.assertEqual(proc.returncode, 2)
+        self.assertFalse(self.calls_log.exists())
+        marker_path.rmdir()
         marker_path.symlink_to(self.tmp / "missing")
         proc = self.run_drill()
         self.assertEqual(proc.returncode, 2)
         self.assertFalse(self.calls_log.exists())
+
+    def test_explicit_sqlite_marker_runs_sqlite_drill_path(self) -> None:
+        (self.store_dir / "backend.json").write_text(json.dumps({"backend": "sqlite"}), encoding="utf-8")
+        db = self.tmp / "work.sqlite"
+        make_work_db(db, heads=1, history=1, action_log=1)
+        sha = sha256_file(db)
+        self.encrypt_to_remote(db, f"work-20261219T010000Z-{sha[:12]}.sqlite.gpg")
+        proc = self.run_drill()
+        self.assertEqual(proc.returncode, 0, msg=f"out={proc.stdout} err={proc.stderr}")
+        summary = json.loads(proc.stdout.strip())
+        self.assertEqual(summary["status"], "ok")
+        calls = self.calls_log.read_text(encoding="utf-8")
+        self.assertNotIn("ap-pg", calls)
+        self.assertNotIn("docker", calls)
 
 
 if __name__ == "__main__":

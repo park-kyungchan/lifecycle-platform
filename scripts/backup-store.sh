@@ -387,10 +387,23 @@ except Exception:
 fi
 
 if [ "$store_backend" = postgresql ]; then
-  ap_pg_bin=${AP_PG_BIN:-ap-pg}
-  answer=$("$ap_pg_bin" dump-hot 2> /dev/null) || answer=""
+  ap_pg_dir=${AP_PG_DIR:-/var/lib/agent-platform/pg}
+  ap_pg_cmd=()
+  if [ -n "${AP_PG_BIN:-}" ]; then
+    ap_pg_cmd=("$AP_PG_BIN")
+  elif [ -f "$(dirname -- "${BASH_SOURCE[0]}")/ap-pg" ]; then
+    ap_pg_cmd=(python3 -I -B "$(dirname -- "${BASH_SOURCE[0]}")/ap-pg")
+  elif [ -f /root/workspace/platforms/lifecycle-platform/scripts/ap-pg ]; then
+    ap_pg_cmd=(python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-pg)
+  fi
+  if [ "${#ap_pg_cmd[@]}" -eq 0 ]; then
+    pass_backup=failed; pass_backup_code=backup_failed
+    [ -z "$remote" ] || { pass_copy=skipped; pass_copy_code=backup_failed; }
+    code=backup_failed; remote_state=none; finish 4
+  fi
+  answer=$("${ap_pg_cmd[@]}" dump-hot 2> /dev/null) || answer=""
   mapfile -t got < <(python3 -I -c '
-import hashlib, json, os, sys
+import hashlib, json, os, re, stat, sys
 def file_sha256(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -399,17 +412,23 @@ def file_sha256(path):
     return h.hexdigest()
 try:
     a = json.loads(sys.argv[1])
+    dumps_dir = os.path.realpath(os.path.join(sys.argv[2], "dumps"))
     assert isinstance(a, dict) and a.get("ok") is True and a.get("verb") == "dump-hot"
     path = a["file"]
-    assert isinstance(path, str) and path and "\n" not in path and "\t" not in path and os.path.isfile(path)
-    size = os.path.getsize(path)
+    assert isinstance(path, str) and path and "\n" not in path and "\t" not in path
+    st = os.lstat(path)
+    assert stat.S_ISREG(st.st_mode) and not stat.S_ISLNK(st.st_mode)
+    real_path = os.path.realpath(path)
+    assert os.path.dirname(real_path) == dumps_dir
+    assert re.fullmatch(r"ap-pg-hot-\d{8}T\d{6}Z\.dump", os.path.basename(real_path))
+    size = os.path.getsize(real_path)
     reported = a.get("bytes")
     assert type(reported) is int and reported == size
-    sha = file_sha256(path)
-    print("pg", path, sha, size, "null", sep="\n")
+    sha = file_sha256(real_path)
+    print("pg", real_path, sha, size, "null", sep="\n")
 except Exception:
     pass
-' "$answer")
+' "$answer" "$ap_pg_dir")
   if [ "${#got[@]}" -ne 5 ] || [ "${got[0]}" != pg ]; then
     pass_backup=failed; pass_backup_code=backup_failed
     [ -z "$remote" ] || { pass_copy=skipped; pass_copy_code=backup_failed; }
