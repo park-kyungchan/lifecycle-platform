@@ -84,7 +84,7 @@ Private memory is unreviewed and invisible to other agents (`AGENTS.md` section 
 
 ## 9. A stage or a unit of work on this host
 
-- Start a stage (`implementer`, `fixer`, `verifier`, `reviewer`) on `claude`, `agy`, or `codex` via `ap run < request.json` (`crates/ap/README.md`, "One stage"): transient systemd scope, `timeout_seconds`, `<out>.run.json`, allow-list `bwrap` (secrets/`private/` hidden). Cross-family reviews run via `ap run` (or `ap review`), never a direct CLI on a stage account.
+- Start a stage (`implementer`, `fixer`, `verifier`, `reviewer`) via `ap run < request.json` (`crates/ap/README.md`, "One stage"): `claude`/`codex` are review-only (`AGENTS.md` section 6); `implementer`/`fixer` use `agy`. Transient scope, `timeout_seconds`, `<out>.run.json`, allow-list `bwrap`. Cross-family reviews use `ap run`/`ap review`, never direct CLI on stage accounts.
 - `codex` stages mount stripped `auth.json` under `CODEX_HOME=<home>`, cap `effort` (`low`/`medium`/`high`), ignore `compact_window`/`compact_percent`, cannot resume (`specs/ap/run.md`).
 - Telemetry of the three runtimes: `ap measure sessions` (`specs/ap/measure.md`).
 - Live process != progress: check CPU, last stream event, lock holders first. Guards read refusal `code`, never text. Before stopping timers keep `systemctl is-active`; restart only those. `tailscale status` `-` means offline: read `--json` `Online`.

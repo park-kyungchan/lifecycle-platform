@@ -15,10 +15,10 @@ A schema or engine change goes to the user in this form, then ends in one answer
 Parts in this order. The Korean words are fixed.
 
 - A. Opening, 1 or 2 sentences, ending "아래 고정 형태(v<n>)로 보시고 <k>가지를 정해 주십시오."
-- B. 상황판: a fenced `text` block, first line `┌─ 상황판 ─ <UTC time> ─┐`; a row a step: `✔` done, `◐` under way, `?` to decide; a number is read from its source now.
+- B. 상황판: fenced `text`, open-right (`┌─ 상황판 · <HH:MMZ>`, or closed via `width.py --box`); row marks `✔`/`◐`/`?`; live numbers.
 - C. `## 형태 v<n>: <subject>`, the frame, the steps, ASD-STE100.
 - D. **한 줄 요약.** E. **문제.** F. **전체 구조**: a `text` block, `[+] 새로 생김 [~] 다시 만듦 [ ] 그대로`, arrows in call order.
-- G. **part별 판정** (table). H. **고른 안과 버린 안** (table), a `path:a-b` for each claim.
+- G. **part별 판정** (`text` rows, no Markdown table). H. **고른 안과 버린 안** (`text` rows, no Markdown table), `path:a-b` per claim.
 - I. **트레이드오프.** J. **순서.** K. `───`, then footnotes.
 
 ## Versions
