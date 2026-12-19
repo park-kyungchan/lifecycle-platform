@@ -567,7 +567,10 @@ fn every_apply_of_ap_claims_its_role() {
         ("measure/checks.rs", &["measure"]),
         ("measure/sessions.rs", &["measure"]),
         ("unit/object.rs", &["lead"]),
-        ("unit/drive.rs", &["dispatch", "dispatch", "lead"]),
+        (
+            "unit/drive.rs",
+            &["dispatch", "dispatch", "dispatch", "lead"],
+        ),
         ("merge.rs", &["lead", "train"]),
     ];
     for (file, want) in table {
