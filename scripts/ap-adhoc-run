@@ -219,6 +219,25 @@ JETSKI_NO_OUTPUT_RE = re.compile(
 )
 
 
+def _reject_json_constant(token: str) -> None:
+    raise ValueError(f"non-standard JSON constant: {token}")
+
+
+def _strip_codex_prompt_echo(diag: str) -> str:
+    """Drop Codex's echoed `--------\\nuser\\n...\\ncodex\\n` transcript block before scanning stderr."""
+    marker = "\n--------\nuser\n"
+    start = diag.find(marker)
+    if start == -1:
+        if diag.startswith("--------\nuser\n"):
+            start = 0
+        else:
+            return diag
+    head = diag[:start]
+    tail_idx = diag.rfind("\ntokens used\n")
+    tail = diag[tail_idx:] if tail_idx != -1 and tail_idx > start else ""
+    return head + "\n" + tail
+
+
 def validate_attempt_output(
     runtime: str,
     output_format: str,
@@ -230,10 +249,11 @@ def validate_attempt_output(
 
     Returns None on valid output, or an explicit failure reason string to fail closed.
     """
-    # Codex echoes the full prompt to stderr; only trust jetski/permission line markers on
-    # non-codex runtimes (or for codex, anchored line matches without false substring hits).
-    jetski_no_output = runtime == "agy" and bool(JETSKI_NO_OUTPUT_RE.search(diag))
-    perm_denied = bool(AGY_PERMISSION_DENIED_RE.search(diag))
+    # Codex echoes the full prompt and transcript to stderr; only scan lines outside the echo block
+    # and restrict `jetski: no output produced` to AGY so quoted diff/prompt markers never false-positive.
+    scan_diag = _strip_codex_prompt_echo(diag) if runtime == "codex" else diag
+    jetski_no_output = runtime == "agy" and bool(JETSKI_NO_OUTPUT_RE.search(scan_diag))
+    perm_denied = bool(AGY_PERMISSION_DENIED_RE.search(scan_diag))
 
     if runtime == "agy" and output_format == "stream-json":
         if jetski_no_output:
@@ -243,16 +263,17 @@ def validate_attempt_output(
         if not out_path.is_file() or output_bytes == 0:
             return "empty_output"
         try:
-            raw_text = out_path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            return "empty_output"
+            raw_text = out_path.read_bytes().decode("utf-8")
+        except (OSError, UnicodeDecodeError):
+            return "incomplete_stream_json"
         non_empty_events: list[dict] = []
-        for line in raw_text.splitlines():
-            stripped = line.strip()
+        # Split strictly on LF (`\n`), never `splitlines()`, so U+2028/U+2029 inside JSON strings stay intact.
+        for line in raw_text.split("\n"):
+            stripped = line.strip(" \t\r")
             if not stripped:
                 continue
             try:
-                obj = json.loads(stripped)
+                obj = json.loads(stripped, parse_constant=_reject_json_constant)
             except ValueError:
                 return "incomplete_stream_json"
             if not isinstance(obj, dict):

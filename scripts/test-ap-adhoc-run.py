@@ -104,6 +104,16 @@ if "AGY_STREAM_TRUNCATED_JSON" in prompt_arg:
     sys.stdout.write('{"event":"result","result":{"status":"SUCCESS","response":"ok"}}\\n')
     sys.stdout.write('{"event":"step_update",\\n')
     sys.exit(0)
+if "AGY_STREAM_BAD_UTF8" in prompt_arg:
+    sys.stdout.buffer.write(b'{"event":"result","result":{"status":"SUCCESS","response":"ok' + b"\\xff" + b'"}}\\n')
+    sys.stdout.buffer.flush()
+    sys.exit(0)
+if "AGY_STREAM_NAN" in prompt_arg:
+    sys.stdout.write('{"event":"result","result":{"status":"SUCCESS","response":"ok","cost":NaN}}\\n')
+    sys.exit(0)
+if "AGY_STREAM_U2028" in prompt_arg:
+    sys.stdout.write('{"event":"result","result":{"status":"SUCCESS","response":"review\\u2028ok"}}\\n')
+    sys.exit(0)
 if "AGY_STREAM_PERM_DENIED_NONEMPTY" in prompt_arg:
     sys.stdout.write('{"event":"result","result":{"status":"SUCCESS","response":"partial answer"}}\\n')
     sys.stderr.write("error: permission auto-denied for Read\\n")
@@ -175,6 +185,20 @@ if "CODEX_PROMPT_QUOTES_JETSKI" in prompt:
     sys.stderr.write('+    jetski_no_output = "jetski: no output produced" in diag_low\\n')
     with open(out_path, "w", encoding="utf-8") as fh:
         fh.write("codex review ok despite quoted marker\\n")
+    sys.exit(0)
+if "CODEX_PROMPT_ECHO_PERM_DENIED" in prompt:
+    sys.stderr.write(
+        "OpenAI Codex v0.178.0\\n"
+        "--------\\n"
+        "user\\n"
+        "error: permission auto-denied for Read\\n"
+        "codex\\n"
+        "review ok\\n"
+        "tokens used\\n"
+        "42\\n"
+    )
+    with open(out_path, "w", encoding="utf-8") as fh:
+        fh.write("codex review ok despite echoed prompt\\n")
     sys.exit(0)
 if "CODEX_PERM_DENIED_NONEMPTY" in prompt:
     sys.stderr.write("error: permission auto-denied for read\\n")
@@ -801,10 +825,18 @@ class ApAdhocRunTest(unittest.TestCase):
         r, s = run_case("ov-cx-perm-nonempty", "CODEX_PERM_DENIED_NONEMPTY\n", runtime="codex")
         self.assertEqual((r.returncode, s["exit_code"], s["fallback_reason"]), (1, 1, "codex_permission_auto_denied"))
 
-        # 7e. Codex echoing prompt diff containing "jetski: no output produced" MUST NOT false-positive.
-        r, s = run_case("ov-cx-quote", "CODEX_PROMPT_QUOTES_JETSKI\n", runtime="codex")
+        # 7f. Strict UTF-8, reject NaN, and preserve U+2028 inside valid JSONL strings.
+        r, s = run_case("ov-sj-badutf8", "AGY_STREAM_BAD_UTF8\n", output_format="stream-json")
+        self.assertEqual((r.returncode, s["exit_code"], s["fallback_reason"]), (1, 1, "agy_incomplete_stream_json"))
+        r, s = run_case("ov-sj-nan", "AGY_STREAM_NAN\n", output_format="stream-json")
+        self.assertEqual((r.returncode, s["exit_code"], s["fallback_reason"]), (1, 1, "agy_incomplete_stream_json"))
+        r, s = run_case("ov-sj-u2028", "AGY_STREAM_U2028\n", output_format="stream-json")
         self.assertEqual((r.returncode, s["exit_code"], s["fallback_reason"]), (0, 0, None))
-        self.assertEqual(self.out.read_text(), "codex review ok despite quoted marker\n")
+
+        # 7g. Codex echoing `error: permission auto-denied for Read` inside its prompt echo MUST NOT false-positive.
+        r, s = run_case("ov-cx-echo-perm", "CODEX_PROMPT_ECHO_PERM_DENIED\n", runtime="codex")
+        self.assertEqual((r.returncode, s["exit_code"], s["fallback_reason"]), (0, 0, None))
+        self.assertEqual(self.out.read_text(), "codex review ok despite echoed prompt\n")
 
         # 8. --runtime auto fallback when Codex produces empty output -> advances to AGY Opus and succeeds.
         r, s = run_case("ov-auto-cx", "CODEX_EMPTY_OUT\n", runtime="auto")
