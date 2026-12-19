@@ -352,6 +352,8 @@ struct W {
     /// `tailscale ssh` behaves, local `ont` fault injection, and virtual clock for timeouts.
     pc: Option<Value>,
     pc_ssh: PcSsh,
+    /// Simulated `sql_check_host` response for `pc_push` (`None` => `active_holds: 0`).
+    host_holds: Option<Result<u64, String>>,
     ont_unreadable: bool,
     ont_version_bad: bool,
     extra_env: Vec<(String, String)>,
@@ -514,6 +516,7 @@ impl W {
             rcheckout_fails: false,
             pc: None,
             pc_ssh: PcSsh::Local,
+            host_holds: None,
             ont_unreadable: false,
             ont_version_bad: false,
             extra_env: vec![],
@@ -1450,6 +1453,33 @@ impl W {
                 Self::ok(
                     json!({"status": "ok", "result": {"outcome": "applied", "edits": edits}, "schema": schema}),
                 )
+            }
+            "fn" => {
+                assert_eq!(a, args(&["fn", "sql_check_host"]));
+                match &self.host_holds {
+                    None | Some(Ok(0)) => Self::ok(json!({
+                        "status": "ok",
+                        "function": "sql_check_host",
+                        "answer": {
+                            "host": body["parameters"]["host"],
+                            "active_holds": 0,
+                            "admitted": true
+                        }
+                    })),
+                    Some(Ok(n)) => Self::ok(json!({
+                        "status": "ok",
+                        "function": "sql_check_host",
+                        "answer": {
+                            "host": body["parameters"]["host"],
+                            "active_holds": n,
+                            "admitted": false
+                        }
+                    })),
+                    Some(Err(code)) => Self::ok(json!({
+                        "status": "refused",
+                        "code": code
+                    })),
+                }
             }
             _ => panic!("unexpected ont call {a:?}"),
         }
@@ -8082,6 +8112,58 @@ fn r61_pc_attempts_are_isolated_from_local_and_pc_dead_clears_running_attempts()
 }
 
 // spec: specs/ap/deliver.md#R62
+#[test]
+fn r62_pc_push_sql_check_host_hold_gate() {
+    // (a) active_holds > 0 skips remote SSH push and records `held` / `pc_held` while keeping VPS exit 0.
+    let mut w = W::at_pin();
+    (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+    w.pc = Some(pc_target(&w));
+    w.host_holds = Some(Ok(1));
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
+    assert_eq!(
+        v["pc"],
+        json!({
+            "host": "pc",
+            "target": w.p("pc-bin/ont"),
+            "from": null,
+            "to": null,
+            "sha256": null,
+            "install": null,
+            "result": "held",
+            "code": "pc_held"
+        })
+    );
+    assert!(
+        !w.calls.iter().any(|(p, _, _)| p == "tailscale"),
+        "held host must not invoke tailscale ssh"
+    );
+
+    // (b) active_holds == 0 proceeds normally to probe/push.
+    let mut w = W::at_pin();
+    (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+    w.pc = Some(pc_target(&w));
+    w.host_holds = Some(Ok(0));
+    w.pc_ssh = PcSsh::Script(std::collections::VecDeque::from([(255, String::new())]));
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
+    assert_eq!(v["pc"]["result"], "unreachable");
+    assert_eq!(v["pc"]["code"], "pc_unreachable");
+    assert!(w.calls.iter().any(|(p, _, _)| p == "tailscale"));
+
+    // (c) sql_check_host refusal/error fails open and proceeds to probe/push.
+    let mut w = W::at_pin();
+    (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+    w.pc = Some(pc_target(&w));
+    w.host_holds = Some(Err("unavailable".into()));
+    w.pc_ssh = PcSsh::Script(std::collections::VecDeque::from([(255, String::new())]));
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
+    assert_eq!(v["pc"]["result"], "unreachable");
+    assert_eq!(v["pc"]["code"], "pc_unreachable");
+    assert!(w.calls.iter().any(|(p, _, _)| p == "tailscale"));
+}
+
 #[test]
 fn r62_pc_push_guards_unreachable_timeout_same_suppression_and_tailscale_env() {
     // 1. Without `pc`, `pc` is omitted completely from record.

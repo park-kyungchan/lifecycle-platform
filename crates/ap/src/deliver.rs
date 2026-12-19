@@ -3050,6 +3050,21 @@ pub(crate) fn push_remote_engine(s: &mut impl System, req: &RemotePush<'_>) -> V
 /// Pushes the local VPS `ont` binary to a remote checks account (`specs/ap/deliver.md` R62, R63).
 /// Returns the record's `pc` or `cloud` object; never changes VPS `end`, `code` or exit.
 fn pc_push(s: &mut impl System, c: &mut Call, target: &RemoteTarget, label: &str) -> Value {
+    // Active holds targeting `label` (`pc` for `pc` and `pc_stage`, `cloud` for `cloud`) skip
+    // the remote SSH push before probing or starting an install; unreadable/missing store fails open
+    // (same convention as `check.rs` and `watch/detect.rs`).
+    if crate::store::host_active_holds(s, c.r["store"].as_str(), label).is_ok_and(|n| n > 0) {
+        return json!({
+            "host": target.host,
+            "target": target.bin,
+            "from": Value::Null,
+            "to": Value::Null,
+            "sha256": Value::Null,
+            "install": Value::Null,
+            "result": "held",
+            "code": "pc_held",
+        });
+    }
     let default_repo = c.r["repository"].as_str().unwrap_or_default();
     push_remote_engine(
         s,
