@@ -919,9 +919,13 @@ fn request_reason(
     Ok(None)
 }
 
-/// The `plan_digest` parameter (absent is `None`) of the newest applied `amend_unit` or `add_unit`
-/// row for `unit_key` submitted at or before `started_at`. `Ok(None)` means unknown (no such row,
-/// or the store withheld log rows).
+/// The `plan_digest` the unit held at `started_at`, reconstructed from applied `amend_unit` and
+/// `add_unit` rows submitted at or before `started_at`.
+///
+/// `ont log` returns rows newest-first (no `sequence` field), so equal `submitted_at` values are
+/// broken by original row order (smaller index is newer). Per `engine/specs/ont/action.md` R64–R65
+/// and R73, an omitted or `null` `plan_digest` on `amend_unit` skips the field and preserves the
+/// prior value; `Ok(None)` means unknown (no such row, or the store withheld log rows).
 fn digest_at(
     s: &mut impl System,
     store: Option<&str>,
@@ -933,18 +937,34 @@ fn digest_at(
         if logged.withheld != 0 {
             return Ok(None);
         }
-        let newest = logged
+        let mut candidates: Vec<(&str, usize, &Value)> = logged
             .rows
             .iter()
-            .filter(|row| row["parameters"]["unit"]["native_key"] == unit_key)
-            .filter_map(|row| {
+            .enumerate()
+            .filter(|(_, row)| row["parameters"]["unit"]["native_key"] == unit_key)
+            .filter_map(|(idx, row)| {
                 let at = row["submitted_at"].as_str()?;
-                (at <= started_at).then_some((at, row))
+                (at <= started_at).then_some((at, idx, row))
             })
-            .max_by_key(|(at, _)| *at);
-        if let Some((_, row)) = newest {
-            let digest = row["parameters"]["plan_digest"]
-                .as_str()
+            .collect();
+        // Newest first: descending `submitted_at`, then ascending original index (newest-first).
+        candidates.sort_by(|a, b| b.0.cmp(a.0).then_with(|| a.1.cmp(&b.1)));
+        if action == "amend_unit" {
+            // An omitted or `null` `plan_digest` on `amend_unit` preserves the previous value, so
+            // return the newest row that actually supplied a non-empty string value.
+            for (_, _, row) in candidates {
+                if let Some(d) = row["parameters"]
+                    .get("plan_digest")
+                    .and_then(Value::as_str)
+                    .filter(|d| !d.is_empty())
+                {
+                    return Ok(Some(Some(d.to_owned())));
+                }
+            }
+        } else if let Some((_, _, row)) = candidates.first() {
+            let digest = row["parameters"]
+                .get("plan_digest")
+                .and_then(Value::as_str)
                 .filter(|d| !d.is_empty())
                 .map(str::to_owned);
             return Ok(Some(digest));

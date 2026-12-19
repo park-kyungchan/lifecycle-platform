@@ -397,7 +397,7 @@ impl F {
         }));
         d
     }
-    /// Another session's `amend_unit`: a new objective, `amended_at` now.
+    /// Another session's `amend_unit`: a new objective, `amended_at` now (omits `plan_digest`).
     fn amend(&mut self, key: &str) {
         let now = stamp(self.clock);
         let objective = format!("The invented widget list shows each widget once ({now}).");
@@ -406,6 +406,12 @@ impl F {
             key,
             json!({"objective": objective, "amended_at": now}),
         );
+        self.log_rows.push(json!({
+            "action_type": "amend_unit",
+            "outcome": "applied",
+            "submitted_at": now,
+            "parameters": {"unit": oid("unit", key)},
+        }));
     }
     fn tick(&mut self, seconds: u64) {
         self.clock += seconds;
@@ -604,9 +610,11 @@ impl F {
             "log" => {
                 let action = input["action_type"].as_str().unwrap_or_default();
                 let outcome = input["outcome"].as_str();
+                // Real `ont log` returns rows newest-first (descending `seq`).
                 let rows: Vec<Value> = self
                     .log_rows
                     .iter()
+                    .rev()
                     .filter(|row| {
                         row["action_type"] == action && outcome.is_none_or(|o| row["outcome"] == o)
                     })
@@ -6533,4 +6541,62 @@ fn r34_again_alone_is_refused_past_the_third_look() {
         )
     );
     assert_eq!(spent(&f), before);
+
+    // Omitted `plan_digest` on `amend_unit` preserves the previous value: after a `plan_digest` is
+    // set, an ordinary `amend` (no `plan_digest`) before OR after the 3rd look must NOT cause a
+    // false digest change.
+    let mut af = F::new();
+    let d_init = af.restructure("u1");
+    three_page_looks(&mut af);
+    af.tick(5);
+    af.amend("u1");
+    let mut ra = af.req("unit", "u1");
+    ra["again"] = json!("ordinary amend after restructure");
+    let e = af.refusal(&ra);
+    assert_eq!(
+        (code(&e), &e.detail["missing"]),
+        (
+            ("review_round_cap".into(), "unit".into()),
+            &json!(["plan_digest", "user_request"])
+        ),
+        "omitted plan_digest on amend_unit must preserve {d_init}"
+    );
+
+    // Explicit `plan_digest: null` on `amend_unit` also preserves the previous value (R64/R65/R73).
+    af.tick(5);
+    af.log_rows.push(json!({
+        "action_type": "amend_unit",
+        "outcome": "applied",
+        "submitted_at": stamp(af.clock),
+        "parameters": {"unit": oid("unit", "u1"), "plan_digest": null},
+    }));
+    let mut rn = af.req("unit", "u1");
+    rn["again"] = json!("explicit null plan_digest");
+    let e = af.refusal(&rn);
+    assert_eq!(
+        (code(&e), &e.detail["missing"]),
+        (
+            ("review_round_cap".into(), "unit".into()),
+            &json!(["plan_digest", "user_request"])
+        )
+    );
+
+    // Equal `submitted_at` tie-break: two `amend_unit` rows at the exact same second resolve to
+    // the newer row (newest-first order in `ont log`), so no false change is reported.
+    let mut tf = F::new();
+    tf.restructure("u1");
+    tf.restructure("u1"); // same clock second as previous restructure!
+    three_page_looks(&mut tf);
+    tf.tick(5);
+    tf.amend("u1");
+    let mut rt = tf.req("unit", "u1");
+    rt["again"] = json!("equal timestamp tie break");
+    let e = tf.refusal(&rt);
+    assert_eq!(
+        (code(&e), &e.detail["missing"]),
+        (
+            ("review_round_cap".into(), "unit".into()),
+            &json!(["plan_digest", "user_request"])
+        )
+    );
 }
