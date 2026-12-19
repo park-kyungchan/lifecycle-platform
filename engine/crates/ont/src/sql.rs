@@ -1482,12 +1482,16 @@ impl AroundSource for SqlRead<'_> {
         after: Option<&Id>,
         scopes: &[Scope],
     ) -> Result<Option<Vec<crate::around::ProjectedCandidate>>, StoreRefusal> {
-        if !self.null_rule
-            || condition.is_none()
-            || used.is_empty()
-            || used.len() > 16
-            || limit == 0
-        {
+        let Some(cond) = condition else {
+            return Ok(None);
+        };
+        if !self.null_rule || limit == 0 {
+            return Ok(None);
+        }
+        let mut all_props = used.clone();
+        all_props.insert(cond.property.clone());
+        all_props.extend(cond.used.iter().cloned());
+        if all_props.is_empty() || all_props.len() > 16 {
             return Ok(None);
         }
         if now > NEVER_STALE {
@@ -1499,7 +1503,7 @@ impl AroundSource for SqlRead<'_> {
         let Some(ty_def) = schema.object_types.get(ty) else {
             return Err(store_failure());
         };
-        let props: Vec<&str> = used.iter().map(String::as_str).collect();
+        let props: Vec<&str> = all_props.iter().map(String::as_str).collect();
         let mut out = Vec::new();
         let mut cursor = after.map(|id| id.native_key.clone());
         loop {

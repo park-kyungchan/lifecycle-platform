@@ -1235,6 +1235,9 @@ impl Reader<'_> {
         let rows = self.qp(&sql, &params)?;
         let mut out = Vec::with_capacity(rows.rows.len());
         for r in &rows.rows {
+            if r.0.len() != 6 + props.len() {
+                return Err(failure());
+            }
             let mut fields = BTreeMap::new();
             for (idx, p) in props.iter().enumerate() {
                 if let Some(raw) = r.get(6 + idx) {

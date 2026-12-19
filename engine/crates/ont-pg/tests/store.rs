@@ -2525,4 +2525,39 @@ fn object_view_projected_page_projects_only_requested_props_and_guards_type() {
             .code,
         "store_failure"
     );
+
+    // Truncated row must fail closed instead of treating missing columns as absent.
+    let trunc = corpus_mock(|sql, _| {
+        if sql.contains("(hd.fields -> $2)::text") {
+            return Reply::Rows(
+                vec![
+                    ("key", OID_TEXT),
+                    ("scope", OID_TEXT),
+                    ("coverage", OID_TEXT),
+                    ("fresh_until", OID_INT8),
+                    ("schema_version", OID_INT8),
+                    ("sha256", OID_TEXT),
+                    ("p1", OID_TEXT),
+                ],
+                vec![vec![
+                    Some("k1".into()),
+                    Some("{}".into()),
+                    Some("complete".into()),
+                    Some("100".into()),
+                    Some("1".into()),
+                    Some("a".repeat(64)),
+                ]],
+            );
+        }
+        Reply::Done("OK")
+    });
+    let trunc_store = PgStore::open(trunc.config()).unwrap();
+    let trunc_snap = trunc_store.snapshot(DOMAIN).unwrap();
+    assert_eq!(
+        trunc_snap
+            .object_view_projected_page("publication", None, 10, &["path"])
+            .unwrap_err()
+            .code,
+        "store_failure"
+    );
 }

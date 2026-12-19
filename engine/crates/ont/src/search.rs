@@ -391,6 +391,29 @@ pub(crate) fn eval_null(
     }
 }
 
+/// Collect every property referenced by any leaf of `f` (including
+/// `Filter::Unresolved`), keeping comparison-only `Checker::used` unchanged.
+fn collect_filter_props(f: &Filter, out: &mut BTreeSet<String>) {
+    match f {
+        Filter::All(v) | Filter::Any(v) | Filter::NoneOf(v) => {
+            for child in v {
+                collect_filter_props(child, out);
+            }
+        }
+        Filter::Eq(p, _)
+        | Filter::Ne(p, _)
+        | Filter::In(p, _)
+        | Filter::Lt(p, _)
+        | Filter::Le(p, _)
+        | Filter::Gt(p, _)
+        | Filter::Ge(p, _)
+        | Filter::Prefix(p, _)
+        | Filter::Unresolved(p) => {
+            out.insert(p.clone());
+        }
+    }
+}
+
 /// The property a leaf filter reads; `None` for `all`, `any` and `none`.
 fn leaf_property(f: &Filter) -> Option<&String> {
     match f {
@@ -767,11 +790,19 @@ impl Page<'_, '_> {
                 256
             };
             if let Some(filter) = self.filter
-                && !self.used.is_empty()
+                && let Some(projected_props) = {
+                    let mut props = self.used.clone();
+                    collect_filter_props(filter, &mut props);
+                    if let Some(c) = self.condition {
+                        props.insert(c.property.clone());
+                        props.extend(c.used.iter().cloned());
+                    }
+                    (!props.is_empty()).then_some(props)
+                }
                 && let Some(projected) = st!(tx.candidate_projected(
                     object_type,
                     self.condition,
-                    self.used,
+                    &projected_props,
                     ctx.now,
                     page_limit,
                     cursor.as_ref(),
@@ -796,7 +827,16 @@ impl Page<'_, '_> {
                         },
                         ctx.now,
                     ) {
-                        Ok(Response::Ok { .. }) => Ok(true),
+                        Ok(Response::Ok {
+                            authorization_revision,
+                            ..
+                        }) => {
+                            if authorization_revision != self.revision {
+                                Err(Failure::Internal(internal!("authority_generation_changed")))
+                            } else {
+                                Ok(true)
+                            }
+                        }
                         Ok(Response::Refused { .. }) | Err(ont_core::Error::Unavailable) => {
                             Ok(false)
                         }
@@ -1284,6 +1324,7 @@ pub(crate) fn object_json(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ont_core::Scope;
 
     #[test]
     fn continuation_round_trips_and_refuses_garbage() {
@@ -1309,5 +1350,327 @@ mod tests {
         assert!(eval(&Filter::NoneOf(vec![eq_a]), &fields) == Tri::False);
         assert!(eval(&Filter::Unresolved("b".into()), &fields) == Tri::True);
         assert!(eval(&Filter::Unresolved("a".into()), &fields) == Tri::False);
+    }
+
+    struct ProjectedProbe {
+        set: ont_core::schema::SchemaSet,
+        heads: Vec<(Id, Scope, BTreeMap<String, Knowledge>)>,
+        project: bool,
+        requested_props: std::cell::RefCell<Vec<BTreeSet<String>>>,
+    }
+
+    impl ProjectedProbe {
+        fn new(heads: Vec<(Id, Scope, BTreeMap<String, Knowledge>)>, project: bool) -> Self {
+            let schema = json!({
+                "format": "ontology-schema/v1",
+                "domain": "test",
+                "version": 1,
+                "namespace": {"instance": "test", "account": "root"},
+                "scope_keys": ["tenant"],
+                "object_types": {
+                    "item": {
+                        "owner": "ontology",
+                        "primary_key": {"from": "$action_id"},
+                        "properties": {
+                            "status": {"type": "string", "required": true},
+                            "owner": {"type": "string", "required": false},
+                            "priority": {"type": "integer", "required": false}
+                        }
+                    }
+                },
+                "grants": [{
+                    "principal": "agent",
+                    "scope": {"tenant": "public"},
+                    "read": ["item"],
+                    "derive": [],
+                    "actions": []
+                }]
+            });
+            let checked = ont_core::schema::Schema::check_bytes(
+                &serde_json::to_vec(&schema).unwrap(),
+                &BTreeSet::new(),
+            )
+            .unwrap();
+            let set = ont_core::schema::SchemaSet::new(vec![checked]).unwrap();
+            Self {
+                set,
+                heads,
+                project,
+                requested_props: std::cell::RefCell::new(Vec::new()),
+            }
+        }
+
+        fn schema_head(&self, id: &Id) -> Option<crate::store_types::SchemaHead> {
+            let (_, scope, fields) = self.heads.iter().find(|(h, _, _)| h == id)?;
+            let obs = ont_core::Observation {
+                revision: "r0".into(),
+                source_revision: "s0".into(),
+                observed_at: 1,
+                fresh_until: 1000,
+                change: ont_core::Change::Initial,
+                supersedes: None,
+                coverage: ont_core::Coverage::Complete,
+                fields: fields.clone(),
+                lineage: ont_core::Lineage {
+                    artifact_sha256: "a".repeat(64),
+                    pointer: "/probe".into(),
+                },
+            };
+            let pin = self.set.pin("test").unwrap().clone();
+            Some(crate::store_types::SchemaHead {
+                id: id.clone(),
+                scope: scope.clone(),
+                head: crate::store_types::SchemaObservation {
+                    observation: obs,
+                    ingested_at: 1,
+                    schema_pin: pin.clone(),
+                },
+                retracted: false,
+                schema_pin: pin,
+            })
+        }
+    }
+
+    impl AroundSource for ProjectedProbe {
+        fn schema_set(&self) -> &ont_core::schema::SchemaSet {
+            &self.set
+        }
+        fn head_access(
+            &self,
+            id: &Id,
+        ) -> Result<Option<crate::store_types::HeadAccess>, crate::store_types::StoreRefusal>
+        {
+            Ok(self
+                .heads
+                .iter()
+                .find(|(h, _, _)| h == id)
+                .map(|(h, s, _)| crate::store_types::HeadAccess {
+                    id: h.clone(),
+                    scope: s.clone(),
+                    retracted: false,
+                }))
+        }
+        fn candidate_access(
+            &self,
+            _ty: &str,
+            _condition: Option<&CandidateCondition>,
+            _now: u64,
+            limit: usize,
+            after: Option<&Id>,
+            _scopes: &[ont_core::Scope],
+        ) -> Result<Vec<crate::store_types::HeadAccess>, crate::store_types::StoreRefusal> {
+            Ok(self
+                .heads
+                .iter()
+                .filter(|(h, _, _)| after.is_none_or(|a| h.native_key > a.native_key))
+                .take(limit)
+                .map(|(h, s, _)| crate::store_types::HeadAccess {
+                    id: h.clone(),
+                    scope: s.clone(),
+                    retracted: false,
+                })
+                .collect())
+        }
+        fn candidate_projected(
+            &self,
+            _ty: &str,
+            _condition: Option<&CandidateCondition>,
+            used: &BTreeSet<String>,
+            _now: u64,
+            limit: usize,
+            after: Option<&Id>,
+            _scopes: &[ont_core::Scope],
+        ) -> Result<Option<Vec<crate::around::ProjectedCandidate>>, crate::store_types::StoreRefusal>
+        {
+            if !self.project {
+                return Ok(None);
+            }
+            self.requested_props.borrow_mut().push(used.clone());
+            Ok(Some(
+                self.heads
+                    .iter()
+                    .filter(|(h, _, _)| after.is_none_or(|a| h.native_key > a.native_key))
+                    .take(limit)
+                    .map(|(h, s, fields)| {
+                        let projected = fields
+                            .iter()
+                            .filter(|(k, _)| used.contains(*k))
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect();
+                        crate::around::ProjectedCandidate {
+                            access: crate::store_types::HeadAccess {
+                                id: h.clone(),
+                                scope: s.clone(),
+                                retracted: false,
+                            },
+                            fields: projected,
+                            coverage: ont_core::Coverage::Complete,
+                            fresh_until: 1000,
+                        }
+                    })
+                    .collect(),
+            ))
+        }
+        fn head_after_access(
+            &self,
+            access: &crate::store_types::HeadAccess,
+        ) -> Result<Option<crate::store_types::SchemaHead>, crate::store_types::StoreRefusal>
+        {
+            Ok(self.schema_head(&access.id))
+        }
+        fn null_rule(&self) -> bool {
+            true
+        }
+    }
+
+    fn probe_item(
+        key: &str,
+        fields: BTreeMap<String, Knowledge>,
+    ) -> (Id, Scope, BTreeMap<String, Knowledge>) {
+        let ns = ont_core::Namespace {
+            instance: "test".into(),
+            account: "root".into(),
+        };
+        let id = Id {
+            object_type: "item".into(),
+            namespace: ns.clone(),
+            native_key: key.into(),
+        };
+        let scope = Scope::domain(
+            ns,
+            "test",
+            BTreeMap::from([("tenant".into(), "public".into())]),
+        )
+        .unwrap();
+        (id, scope, fields)
+    }
+
+    fn probe_ctx() -> Context {
+        Context::new(std::path::PathBuf::new(), 10)
+    }
+
+    #[test]
+    fn projected_search_matches_full_scan_with_unresolved_filters() {
+        // Counterexample A: {"all": [{"eq": ["status", "open"]}, {"none": [{"unresolved": "owner"}]}]}
+        // with one matching row (owner="alice") and one non-matching row (owner absent).
+        let rows_a = vec![
+            probe_item(
+                "i1",
+                BTreeMap::from([
+                    ("status".into(), Knowledge::Value(json!("open"))),
+                    ("owner".into(), Knowledge::Value(json!("alice"))),
+                ]),
+            ),
+            probe_item(
+                "i2",
+                BTreeMap::from([("status".into(), Knowledge::Value(json!("open")))]),
+            ),
+        ];
+        let filter_a = Filter::All(vec![
+            Filter::Eq("status".into(), json!("open")),
+            Filter::NoneOf(vec![Filter::Unresolved("owner".into())]),
+        ]);
+        let req_a = SearchRequest {
+            op: None,
+            object_type: "item".into(),
+            filter: Some(filter_a),
+            limit: Some(10),
+            continuation: None,
+        };
+        let full_a = ProjectedProbe::new(rows_a.clone(), false);
+        let proj_a = ProjectedProbe::new(rows_a, true);
+        let p_full = Principal::bind(full_a.schema_set()).unwrap();
+        let p_proj = Principal::bind(proj_a.schema_set()).unwrap();
+        let ans_full = read_search(&probe_ctx(), &req_a, 10, 100, &full_a, &p_full).unwrap();
+        let ans_proj = read_search(&probe_ctx(), &req_a, 10, 100, &proj_a, &p_proj).unwrap();
+        assert!(proj_a.requested_props.borrow()[0].contains("owner"));
+        let (Answer::Enveloped { result: rf, .. }, Answer::Enveloped { result: rp, .. }) =
+            (ans_full, ans_proj)
+        else {
+            panic!("expected enveloped answers");
+        };
+        assert_eq!(rp, rf);
+        assert_eq!(rp["basis"]["matched"], json!(1));
+        assert_eq!(rp["objects"][0]["id"]["native_key"], json!("i1"));
+
+        // Counterexample B: unresolved_excluded count must stay 1, not 0.
+        let rows_b = vec![probe_item(
+            "i3",
+            BTreeMap::from([
+                ("status".into(), Knowledge::Value(json!("open"))),
+                ("owner".into(), Knowledge::Value(json!("alice"))),
+                ("priority".into(), Knowledge::Missing),
+            ]),
+        )];
+        let filter_b = Filter::All(vec![
+            Filter::Eq("status".into(), json!("open")),
+            Filter::NoneOf(vec![Filter::Any(vec![
+                Filter::Unresolved("owner".into()),
+                Filter::Eq("priority".into(), json!(1)),
+            ])]),
+        ]);
+        let req_b = SearchRequest {
+            op: None,
+            object_type: "item".into(),
+            filter: Some(filter_b),
+            limit: Some(10),
+            continuation: None,
+        };
+        let full_b = ProjectedProbe::new(rows_b.clone(), false);
+        let proj_b = ProjectedProbe::new(rows_b, true);
+        let p_full_b = Principal::bind(full_b.schema_set()).unwrap();
+        let p_proj_b = Principal::bind(proj_b.schema_set()).unwrap();
+        let ans_full_b = read_search(&probe_ctx(), &req_b, 10, 100, &full_b, &p_full_b).unwrap();
+        let ans_proj_b = read_search(&probe_ctx(), &req_b, 10, 100, &proj_b, &p_proj_b).unwrap();
+        let (Answer::Enveloped { result: rfb, .. }, Answer::Enveloped { result: rpb, .. }) =
+            (ans_full_b, ans_proj_b)
+        else {
+            panic!("expected enveloped answers");
+        };
+        assert_eq!(rpb, rfb);
+        assert_eq!(rpb["basis"]["unresolved_excluded"], json!(1));
+        assert_eq!(rpb["basis"]["matched"], json!(0));
+        assert_eq!(rpb["basis"]["qualified"], json!(false));
+    }
+
+    #[test]
+    fn projected_search_enforces_authority_generation_changed_on_skip_false() {
+        let rows = vec![probe_item(
+            "i1",
+            BTreeMap::from([("status".into(), Knowledge::Value(json!("closed")))]),
+        )];
+        let probe = ProjectedProbe::new(rows, true);
+        let principal = Principal::bind(probe.schema_set()).unwrap();
+        let admission = principal.authority().admit(principal.session()).unwrap();
+        let filter = Filter::Eq("status".into(), json!("open"));
+        let used = BTreeSet::from(["status".to_string()]);
+        let condition = candidate_condition(Some(&filter), &used);
+        let ctx = probe_ctx();
+        let mut page = Page {
+            ctx: &ctx,
+            tx: &probe,
+            admission: &admission,
+            revision: principal.revision().unwrap() + 1,
+            filter: Some(&filter),
+            condition: condition.as_ref(),
+            used: &used,
+            limit: 10,
+            scan_limit: 100,
+            basis: Basis::default(),
+            objects: Vec::new(),
+        };
+        let err = page
+            .scan("item", None, &read_scopes(&principal, "item"))
+            .unwrap_err();
+        match err {
+            Failure::Internal(msg) => {
+                assert!(
+                    msg.code == "authority_generation_changed",
+                    "unexpected code: {}",
+                    msg.code
+                );
+            }
+            other => panic!("expected Internal(authority_generation_changed), got {other:?}"),
+        }
     }
 }
