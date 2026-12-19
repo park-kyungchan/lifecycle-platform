@@ -1,0 +1,229 @@
+#!/usr/bin/env python3
+"""CLI-agnostic stdio-to-Streamable-HTTP MCP bridge using host Google Cloud ADC.
+
+Solves RFC 7591 DCR incompatibility on Google's remote MCP endpoints
+(e.g. https://notebook.googleapis.com/mcp, https://drivemcp.googleapis.com/mcp/v1)
+for clients such as Claude Code and Codex without storing static bearer tokens.
+
+Security invariants:
+- Never prints access tokens, Authorization headers, or credential file contents.
+- Requires https:// target URL (loopback http:// allowed only with --allow-loopback-http for tests).
+- Forces HOME=/root when invoking gcloud inside an AGY per-account HOME profile.
+- Passes x-goog-user-project so quota/billing attaches to the configured GCP project.
+"""
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+DEFAULT_PROJECT = "project-7a7ef156-6ea9-43dd-a46"
+ALLOWED_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+def gcloud_env():
+    env = dict(os.environ)
+    if (
+        not env.get("GOOGLE_APPLICATION_CREDENTIALS")
+        and "/.agy-accounts/" in env.get("HOME", "")
+        and Path("/root/.config/gcloud/application_default_credentials.json").is_file()
+    ):
+        env["HOME"] = "/root"
+    return env
+
+
+class TokenProvider:
+    def __init__(self, ttl_seconds=300):
+        self._ttl = max(30, int(ttl_seconds))
+        self._token = None
+        self._fetched_at = 0.0
+
+    def get(self, force_refresh=False):
+        now = time.monotonic()
+        if not force_refresh and self._token and (now - self._fetched_at) < self._ttl:
+            return self._token
+        cmd_override = os.environ.get("AP_GOOGLE_MCP_TOKEN_CMD", "").strip()
+        if cmd_override:
+            argv = cmd_override.split()
+        else:
+            argv = ["gcloud", "auth", "application-default", "print-access-token", "--quiet"]
+        try:
+            proc = subprocess.run(
+                argv,
+                env=gcloud_env(),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise RuntimeError(f"token_command_error:{type(exc).__name__}") from None
+        if proc.returncode != 0:
+            raise RuntimeError(f"token_command_failed:exit_{proc.returncode}")
+        tok = proc.stdout.strip()
+        if not tok:
+            raise RuntimeError("token_empty")
+        self._token = tok
+        self._fetched_at = now
+        return tok
+
+
+def validate_url(url, allow_loopback_http):
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme == "https" and parsed.netloc:
+        return url
+    if allow_loopback_http and parsed.scheme == "http" and parsed.hostname in ALLOWED_LOOPBACK_HOSTS:
+        return url
+    raise ValueError(f"unsafe_url_scheme:{parsed.scheme or 'none'}")
+
+
+def extract_sse_messages(raw_text):
+    messages = []
+    data_lines = []
+    for line in raw_text.splitlines():
+        if line.startswith("data:"):
+            data_lines.append(line[5:].lstrip())
+        elif not line.strip() and data_lines:
+            payload = "\n".join(data_lines).strip()
+            data_lines = []
+            if payload and payload != "[DONE]":
+                messages.append(payload)
+    if data_lines:
+        payload = "\n".join(data_lines).strip()
+        if payload and payload != "[DONE]":
+            messages.append(payload)
+    return messages
+
+
+def jsonrpc_error(msg_id, code, message):
+    return json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "error": {"code": code, "message": message},
+        },
+        ensure_ascii=False,
+    )
+
+
+class McpHttpBridge:
+    def __init__(self, url, project, token_provider, timeout=30):
+        self._url = url
+        self._project = project
+        self._tokens = token_provider
+        self._timeout = timeout
+        self._session_id = None
+
+    def _post_once(self, body_bytes, token):
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+        }
+        if self._project:
+            headers["x-goog-user-project"] = self._project
+        if self._session_id:
+            headers["Mcp-Session-Id"] = self._session_id
+        req = urllib.request.Request(self._url, data=body_bytes, method="POST", headers=headers)
+        with urllib.request.urlopen(req, timeout=self._timeout) as resp:
+            sid = resp.headers.get("Mcp-Session-Id")
+            if sid:
+                self._session_id = sid
+            ctype = resp.headers.get("Content-Type", "").lower()
+            raw = resp.read().decode("utf-8", errors="replace")
+            return resp.status, ctype, raw
+
+    def forward(self, raw_line):
+        try:
+            msg = json.loads(raw_line)
+        except json.JSONDecodeError:
+            return [jsonrpc_error(None, -32700, "invalid_json")]
+
+        has_id = isinstance(msg, dict) and "id" in msg and msg["id"] is not None
+        msg_id = msg.get("id") if has_id else None
+        body_bytes = raw_line.encode("utf-8")
+
+        for attempt in range(2):
+            try:
+                token = self._tokens.get(force_refresh=(attempt == 1))
+                status, ctype, raw = self._post_once(body_bytes, token)
+            except urllib.error.HTTPError as exc:
+                if exc.code == 401 and attempt == 0:
+                    continue
+                if not has_id:
+                    return []
+                return [jsonrpc_error(msg_id, -32001, f"upstream_http_{exc.code}")]
+            except RuntimeError as exc:
+                if not has_id:
+                    return []
+                return [jsonrpc_error(msg_id, -32002, str(exc))]
+            except Exception as exc:
+                if not has_id:
+                    return []
+                return [jsonrpc_error(msg_id, -32003, f"upstream_error:{type(exc).__name__}")]
+
+            if status in (202, 204) or not raw.strip():
+                return []
+            if "text/event-stream" in ctype:
+                return extract_sse_messages(raw)
+            compact = raw.strip()
+            # Ensure single-line JSON-RPC output for stdio framing.
+            try:
+                return [json.dumps(json.loads(compact), ensure_ascii=False)]
+            except json.JSONDecodeError:
+                if not has_id:
+                    return []
+                return [jsonrpc_error(msg_id, -32004, "upstream_invalid_json")]
+        return [jsonrpc_error(msg_id, -32001, "upstream_http_401")] if has_id else []
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(
+        prog="ap-google-mcp-proxy",
+        description="CLI-agnostic stdio MCP bridge for Google remote MCP endpoints using ADC.",
+    )
+    parser.add_argument("--url", required=True, help="Target remote MCP Streamable HTTP URL.")
+    parser.add_argument(
+        "--project",
+        default=os.environ.get("AP_GOOGLE_MCP_PROJECT", DEFAULT_PROJECT),
+        help="GCP project for x-goog-user-project header.",
+    )
+    parser.add_argument("--token-ttl", type=int, default=300, help="In-memory token cache TTL in seconds.")
+    parser.add_argument("--timeout", type=int, default=30, help="HTTP request timeout in seconds.")
+    parser.add_argument(
+        "--allow-loopback-http",
+        action="store_true",
+        help="Allow http:// on loopback hosts (for offline tests only).",
+    )
+    args = parser.parse_args(argv)
+
+    try:
+        target_url = validate_url(args.url, args.allow_loopback_http)
+    except ValueError as exc:
+        print(json.dumps({"error": {"code": "invalid_url", "detail": str(exc)}}), file=sys.stderr)
+        return 2
+
+    bridge = McpHttpBridge(
+        target_url,
+        args.project.strip(),
+        TokenProvider(ttl_seconds=args.token_ttl),
+        timeout=args.timeout,
+    )
+
+    for raw_line in sys.stdin:
+        line = raw_line.strip()
+        if not line:
+            continue
+        for out_line in bridge.forward(line):
+            sys.stdout.write(out_line + "\n")
+            sys.stdout.flush()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
