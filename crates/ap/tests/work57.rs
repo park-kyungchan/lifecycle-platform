@@ -96,9 +96,10 @@ fn work57_fx2_fx3_fx4_fx7_decisions_due_contract() {
     );
     assert!(sql.contains("LIMIT 80"));
 
-    // FX-4: all 5 arms truncate detail to 64 chars (<= 58 KB even under 6-byte C0 escaping for <=100 B keys).
-    assert_eq!(sql.matches(",\n      1,\n      64\n    )").count() + sql.matches(", 1, 64)").count(), 5);
-    assert!(!sql.contains(", 1, 80)"));
+    // FX-4: all 5 arms truncate detail to 64 chars (whitespace-normalized check).
+    let norm: String = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_eq!(norm.matches(", 1, 64 )").count() + norm.matches(", 1, 64)").count(), 5);
+    assert!(!norm.contains(", 1, 80"));
 
     // FX-7: suppression future-window policy frozen in description and SQL.
     let desc = dd["description"].as_str().unwrap();
@@ -106,6 +107,18 @@ fn work57_fx2_fx3_fx4_fx7_decisions_due_contract() {
     assert!(sql.contains("'expired_active '"));
     assert!(sql.contains("'expiring_24h '"));
     assert!(!sql.contains("starts_at"));
+
+    // F1: ORDER BY branches on :kind IS NOT NULL so page 1 and continuation share identical order.
+    assert!(sql.contains("CASE WHEN :kind IS NOT NULL THEN 0 ELSE d.priority END ASC"));
+    assert!(sql.contains("CASE WHEN :kind IS NOT NULL THEN '' ELSE d.since_at END ASC"));
+    assert!(!sql.contains("CASE WHEN :after_subject IS NOT NULL"));
+
+    // F4: case-sensitive 'none:' prefix check (SQLite/PG parity).
+    assert!(sql.contains("substr(u.use, 1, 5) != 'none:'"));
+    assert!(!sql.contains("NOT LIKE 'none:%'"));
+
+    // F14: NULL intent status does not drop use_owed rows.
+    assert!(sql.contains("coalesce(i.status, '') NOT IN ('met', 'retired')"));
 }
 
 #[test]
@@ -116,6 +129,9 @@ fn work57_fx5_d1_governance_metrics_contract() {
     assert!(sql.contains("outcome, '') = 'landed'"), "D1 must match merge.outcome = 'landed' (FX-5)");
     assert!(!sql.contains("outcome, '') = 'merged'"));
     assert!(sql.contains("outcome, '') = 'withdrawn'"));
+    assert!(sql.contains("substr(u.use, 1, 5) != 'none:'"));
+    assert!(sql.contains("substr(u.use, 1, 5) = 'none:'"));
+    assert!(!sql.contains("LIKE 'none:%'"));
     assert!(sql.contains("THEN -1"));
     assert_eq!(d1["answer_bytes"], 16384);
 }
@@ -124,7 +140,23 @@ fn work57_fx5_d1_governance_metrics_contract() {
 fn work57_fx6_ready_unit_objective_use_required_criterion() {
     let s = schema();
     let codes = criteria_codes(&s, "ready_unit");
-    assert!(codes.contains(&"objective_use_required".to_owned()));
+    assert_eq!(
+        &codes[..12],
+        &[
+            "unit_not_draft",
+            "write_set_missing",
+            "acceptance_missing",
+            "tiers_missing",
+            "dependency_dropped",
+            "intent_not_open_for_units",
+            "intent_differs",
+            "intent_parameter_required",
+            "page_digest_differs",
+            "page_not_reviewed",
+            "deferred",
+            "objective_use_required",
+        ]
+    );
     let c = s["action_types"]["ready_unit"]["submission_criteria"]
         .as_array()
         .unwrap()

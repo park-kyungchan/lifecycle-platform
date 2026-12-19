@@ -2611,7 +2611,9 @@ for fn_name, params in [
 ]:
     c56, r56 = run_sql_in_copy(STORE / "work.sqlite", schema_56["functions"][fn_name]["sql"], params)
     c57, r57 = run_sql_in_copy(STORE / "work.sqlite", schema["functions"][fn_name]["sql"], params)
+    assert len(r56) > 0, (fn_name, "parity fixture must be non-empty")
     assert c56 == c57 and r56 == r57, (fn_name, c56, c57, len(r56), len(r57), r56[:3], r57[:3])
+    print(f"SQLite parity {fn_name}: {len(r56)}={len(r57)} rows, 0 diffs")
 
 # 32c. FX-5: D1 sql_ontology_governance_metrics empty window + literal §4.1 5-merge fixture (4/2/2/1/5000)
 d1_store = STORE.parent / "store-w57-d1"
@@ -2709,7 +2711,8 @@ d5_db = sqlite3.connect(str(d5_store / "work.sqlite"))
 ko_text = "가나다라마바사아자차카타파하" * 10
 for i in range(205):
     k = f"q-{i:03d}"
-    ins_head(d5_db, "question", k, {"state": "open", "due_at": utc(NOW - 3600 + i), "asked_at": utc(NOW - 7200), "text": ko_text})
+    # Deliberately reverse due_at order relative to subject order so F1 catches any page-1 vs continuation mismatch.
+    ins_head(d5_db, "question", k, {"state": "open", "due_at": utc(NOW - 3600 - i), "asked_at": utc(NOW - 7200), "text": ko_text})
 # FX-7: future-starting suppression whose entire window ends within 24h -> expiring_24h, priority 3 (NOT expired_active)
 ins_head(d5_db, "suppression", "sp-future-24h", {"status": "active", "scope": "host", "target": "h1", "starts_at": utc(NOW + 3600), "until_at": utc(NOW + 7200), "reason": "short future"})
 d5_db.commit()
@@ -2719,12 +2722,13 @@ d5_db.close()
 rc, fc = ont_at(d5_store, ["fn", "sql_decisions_due"], {"parameters": {"after_subject": "q-050"}}, now=NOW, role_env="lead")
 assert rc == 0 and fc["answer"] == [], fc
 
-# FX-3: full drain 80 + 80 + 45 = 205, zero duplicates, zero skips
+# FX-3 + F1: full drain starting WITHOUT after_subject (page 1 omits cursor, pages 2+ pass last subject)
 seen = []
-cursor = ""
+cursor = None
 sizes = []
 while True:
-    rc, pg = ont_at(d5_store, ["fn", "sql_decisions_due"], {"parameters": {"kind": "question_due", "after_subject": cursor}}, now=NOW, role_env="lead")
+    params = {"kind": "question_due"} if cursor is None else {"kind": "question_due", "after_subject": cursor}
+    rc, pg = ont_at(d5_store, ["fn", "sql_decisions_due"], {"parameters": params}, now=NOW, role_env="lead")
     assert rc == 0 and len(json.dumps(pg["answer"], ensure_ascii=False).encode("utf-8")) <= 65536, (rc, len(pg.get("answer", [])))
     rows = pg["answer"]
     sizes.append(len(rows))

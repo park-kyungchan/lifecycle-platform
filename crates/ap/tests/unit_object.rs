@@ -7048,4 +7048,33 @@ fn fx6_ready_refuses_blank_and_whitespace_none_use_on_objective_draft() {
         let e = ready(&mut f, "u-obj-blank").unwrap_err();
         assert_eq!(e.code.as_str(), "objective_use_required", "bad_use={bad_use}");
     }
+    // Positive: small-lane unit without use is exempt; valid objective use passes objective_use_present.
+    let mut sm = f.unit("u-obj");
+    sm["state"] = json!("draft");
+    sm["lane"] = json!("small");
+    sm["write_set"] = json!(["src/sm/**"]);
+    sm["acceptance"] = json!([{"check": "true", "kind": "invariant"}]);
+    sm["implementer"] = json!({"runtime": "agy", "model": "m", "effort": "high"});
+    sm["verifier"] = json!({"runtime": "codex", "model": "m", "effort": "high"});
+    sm.as_object_mut().unwrap().remove("use");
+    sm.as_object_mut().unwrap().remove("page_digest");
+    f.put("unit", "u-sm-nouse", sm);
+    if let Err(e) = ready(&mut f, "u-sm-nouse") {
+        assert_ne!(e.code.as_str(), "objective_use_required");
+    }
+    let mut ok = f.unit("u-obj");
+    ok["state"] = json!("draft");
+    ok["lane"] = json!("objective");
+    ok["repository"] = json!("owner/repo");
+    ok["write_set"] = json!(["src/ok/**"]);
+    ok["acceptance"] = json!([{"check": "true", "kind": "invariant"}]);
+    ok["implementer"] = json!({"runtime": "agy", "model": "m", "effort": "high"});
+    ok["verifier"] = json!({"runtime": "codex", "model": "m", "effort": "high"});
+    ok["specs"] = json!(["specs/ap/unit.md#R48"]);
+    ok["use"] = json!("none:internal refactor");
+    ok.as_object_mut().unwrap().remove("page_digest");
+    f.put("unit", "u-obj-okuse", ok);
+    if let Err(e) = ready(&mut f, "u-obj-okuse") {
+        assert_ne!(e.code.as_str(), "objective_use_required");
+    }
 }
