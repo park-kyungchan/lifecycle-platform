@@ -33,6 +33,9 @@ while [ "${shm_base%/}" != "$shm_base" ]; do shm_base=${shm_base%/}; done
 ont_bin=${ONT_BIN:-ont}
 ont_role=${ONT_ROLE:-measure}
 archive_bin=${AP_STORE_ARCHIVE_BIN:-$(dirname -- "${BASH_SOURCE[0]}")/ap-store-archive}
+ap_pg_bin=${AP_PG_BIN:-ap-pg}
+pg_container=${AP_PG_CONTAINER:-ap-pg}
+pg_dir=${AP_PG_DIR:-/var/lib/agent-platform/pg}
 
 [ -n "$cfg" ] || { echo "refuse: AP_BACKUP_CONFIG is empty" >&2; exit 2; }
 [ -n "$secret" ] && [ -n "$project" ] || { echo "refuse: secret or project is empty" >&2; exit 2; }
@@ -59,11 +62,116 @@ store=${cfgv[0]}
 remote=${cfgv[1]}
 archive_dir=${cfgv[2]}
 
+# Parse `<store>/backend.json` using the `engine/crates/ont/src/backend.rs` R36-R37 contract.
+mapfile -t bkv < <(python3 -I -c '
+import json, os, re, stat, sys
+from pathlib import Path
+
+store = Path(sys.argv[1])
+if not store.is_dir():
+    print("sqlite", "", "", sep="\n")
+    sys.exit(0)
+marker = store / "backend.json"
+MARKER_MAX_BYTES = 4096
+SCHEMA_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}\Z")
+PG_MARKER_KEYS = frozenset({"backend", "socket_dir", "port", "database", "user", "domains"})
+DOMAIN_MARKER_KEYS = frozenset({"name", "pg_schema"})
+
+def no_dupes(pairs):
+    obj = {}
+    for k, v in pairs:
+        if k in obj:
+            raise ValueError("duplicate key")
+        obj[k] = v
+    return obj
+
+try:
+    st = os.lstat(marker)
+except FileNotFoundError:
+    print("sqlite", "", "", sep="\n")
+    sys.exit(0)
+except OSError:
+    sys.exit(2)
+if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size > MARKER_MAX_BYTES:
+    sys.exit(2)
+flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
+try:
+    fd = os.open(marker, flags)
+except OSError:
+    sys.exit(2)
+try:
+    fst = os.fstat(fd)
+    if not stat.S_ISREG(fst.st_mode):
+        sys.exit(2)
+    chunks = []
+    total = 0
+    while total <= MARKER_MAX_BYTES:
+        chunk = os.read(fd, MARKER_MAX_BYTES + 1 - total)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    if total > MARKER_MAX_BYTES:
+        sys.exit(2)
+    raw = b"".join(chunks)
+finally:
+    os.close(fd)
+data = json.loads(raw.decode("utf-8"), object_pairs_hook=no_dupes)
+if not isinstance(data, dict):
+    sys.exit(2)
+backend = data.get("backend")
+if backend == "sqlite":
+    if set(data.keys()) != {"backend"}:
+        sys.exit(2)
+    print("sqlite", "", "", sep="\n")
+    sys.exit(0)
+if backend != "postgresql" or set(data.keys()) != PG_MARKER_KEYS:
+    sys.exit(2)
+socket_dir = data["socket_dir"]
+if not isinstance(socket_dir, str) or not socket_dir.startswith("/") or len(socket_dir) > 255 or "\0" in socket_dir:
+    sys.exit(2)
+port = data["port"]
+if type(port) is not int or not (1 <= port <= 65535):
+    sys.exit(2)
+database, user = data["database"], data["user"]
+if not (isinstance(database, str) and SCHEMA_NAME_RE.fullmatch(database)):
+    sys.exit(2)
+if not (isinstance(user, str) and SCHEMA_NAME_RE.fullmatch(user)):
+    sys.exit(2)
+items = data["domains"]
+if not isinstance(items, list) or not items:
+    sys.exit(2)
+domains_seen, schemas_seen, schemas = set(), set(), []
+for item in items:
+    if not isinstance(item, dict) or set(item.keys()) != DOMAIN_MARKER_KEYS:
+        sys.exit(2)
+    name, pg_schema = item["name"], item["pg_schema"]
+    if not (isinstance(name, str) and SCHEMA_NAME_RE.fullmatch(name)):
+        sys.exit(2)
+    if not (isinstance(pg_schema, str) and SCHEMA_NAME_RE.fullmatch(pg_schema)):
+        sys.exit(2)
+    if name in domains_seen or pg_schema in schemas_seen:
+        sys.exit(2)
+    domains_seen.add(name)
+    schemas_seen.add(pg_schema)
+    schemas.append(pg_schema)
+print("postgresql", database, ",".join(schemas), sep="\n")
+' "$store" 2> /dev/null) || { echo "refuse: backend marker invalid" >&2; exit 2; }
+[ "${#bkv[@]}" -eq 3 ] || { echo "refuse: backend marker invalid" >&2; exit 2; }
+store_backend=${bkv[0]}
+pg_database=${bkv[1]}
+pg_schemas_csv=${bkv[2]}
+
 at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
 
 work_dir=""
+scratch_db=""
 cleanup() {
+  if [ -n "${scratch_db:-}" ]; then
+    "$ap_pg_bin" scratch-drop "$scratch_db" > /dev/null 2>&1 || true
+    scratch_db=""
+  fi
   if [ -n "${work_dir:-}" ] && [ -d "$work_dir" ]; then
     if [ -d "$work_dir/gnupg" ]; then
       GNUPGHOME="$work_dir/gnupg" gpgconf --kill gpg-agent > /dev/null 2>&1 || true
@@ -111,11 +219,23 @@ warm_gpg_agent() {
 base=$remote
 case "$base" in *:|*/) ;; *) base=$base/ ;; esac
 
-# 1. Locate newest work-*.sqlite.gpg on remote.
+# 1. Locate newest backup on remote.
+if [ "$store_backend" = postgresql ]; then
+  remote_include='pg-hot-*.dump.gpg'
+  remote_re='^pg-hot-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\.dump\.gpg$'
+  enc_local="$work_dir/backup.dump.gpg"
+  plain_local="$work_dir/ap-pg-hot.dump"
+else
+  remote_include='work-*.sqlite.gpg'
+  remote_re='^work-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\.sqlite\.gpg$'
+  enc_local="$work_dir/backup.sqlite.gpg"
+  plain_local="$work_dir/work.sqlite"
+fi
+
 if [ -z "$fail_code" ]; then
-  if listing=$(rclone lsf "$remote" --include 'work-*.sqlite.gpg' 2> /dev/null); then
+  if listing=$(rclone lsf "$remote" --include "$remote_include" 2> /dev/null); then
     remote_file=$(printf '%s\n' "$listing" \
-      | grep -E '^work-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\.sqlite\.gpg$' \
+      | grep -E "$remote_re" \
       | LC_ALL=C sort \
       | tail -n 1 || true)
     if [ -z "$remote_file" ]; then
@@ -128,8 +248,8 @@ fi
 
 # 2. Download encrypted backup into /dev/shm work directory.
 if [ -z "$fail_code" ]; then
-  if ! rclone copyto "${base}${remote_file}" "$work_dir/backup.sqlite.gpg" > /dev/null 2>&1 \
-    || [ ! -s "$work_dir/backup.sqlite.gpg" ]; then
+  if ! rclone copyto "${base}${remote_file}" "$enc_local" > /dev/null 2>&1 \
+    || [ ! -s "$enc_local" ]; then
     fail_code=remote_copy_failed
   fi
 fi
@@ -169,9 +289,9 @@ if [ -z "$fail_code" ]; then
   if ! env -u GPG_AGENT_INFO -u GPG_TTY -u DISPLAY -u DBUS_SESSION_BUS_ADDRESS \
     GNUPGHOME="$work_dir/gnupg" gpg --batch --no-tty --quiet \
     --ignore-time-conflict --ignore-valid-from \
-    --output "$work_dir/work.sqlite" \
-    --decrypt "$work_dir/backup.sqlite.gpg" < /dev/null > /dev/null 2> "$work_dir/gpg-decrypt.err" \
-    || [ ! -s "$work_dir/work.sqlite" ]; then
+    --output "$plain_local" \
+    --decrypt "$enc_local" < /dev/null > /dev/null 2> "$work_dir/gpg-decrypt.err" \
+    || [ ! -s "$plain_local" ]; then
     fail_code=decrypt_failed
     tail -n 3 -- "$work_dir/gpg-decrypt.err" | sed 's/^/restore-drill: gpg: /' >&2 || true
     # Key state only (counts, socket path, agent pid): no key material.
@@ -188,15 +308,153 @@ fi
 # 5. Verify SHA-256 12-hex prefix against remote filename.
 actual_sha=""
 if [ -z "$fail_code" ]; then
-  actual_sha=$(sha256sum -- "$work_dir/work.sqlite" 2> /dev/null | cut -c1-64 || true)
-  sha_prefix=$(printf '%s' "$remote_file" | sed -E 's/^work-[0-9]{8}T[0-9]{6}Z-([0-9a-f]{12})\.sqlite\.gpg$/\1/')
+  actual_sha=$(sha256sum -- "$plain_local" 2> /dev/null | cut -c1-64 || true)
+  if [ "$store_backend" = postgresql ]; then
+    sha_prefix=$(printf '%s' "$remote_file" | sed -E 's/^pg-hot-[0-9]{8}T[0-9]{6}Z-([0-9a-f]{12})\.dump\.gpg$/\1/')
+  else
+    sha_prefix=$(printf '%s' "$remote_file" | sed -E 's/^work-[0-9]{8}T[0-9]{6}Z-([0-9a-f]{12})\.sqlite\.gpg$/\1/')
+  fi
   if [ "${#actual_sha}" -ne 64 ] || [ "${actual_sha:0:12}" != "$sha_prefix" ]; then
     fail_code=sha_prefix_mismatch
   fi
 fi
 
-# 6. Run PRAGMA integrity_check, count heads/history/action_log, and compare with newest local plain backup.
-if [ -z "$fail_code" ]; then
+# 6. Inspect restored backup (PostgreSQL scratch restore + counts, or SQLite PRAGMA integrity_check + counts).
+if [ -z "$fail_code" ] && [ "$store_backend" = postgresql ]; then
+  if ! python3 -I - "$plain_local" "$pg_database" "$work_dir/restore.dump" <<'PY'
+import os, sys, tarfile
+
+archive_path, dbname, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
+target_name = f"{dbname}.dump"
+with tarfile.open(archive_path, "r:*") as tf:
+    member = None
+    for m in tf.getmembers():
+        if m.name == target_name:
+            member = m
+            break
+    if member is None or not member.isfile():
+        sys.exit(1)
+    src = tf.extractfile(member)
+    if src is None:
+        sys.exit(1)
+    with src, open(out_path, "wb") as dst:
+        while True:
+            chunk = src.read(65536)
+            if not chunk:
+                break
+            dst.write(chunk)
+if not os.path.isfile(out_path) or os.path.getsize(out_path) == 0:
+    sys.exit(1)
+PY
+  then
+    fail_code=pg_dump_inspect_failed
+  fi
+  if [ -z "$fail_code" ]; then
+    pg_stamp=${stamp,,}
+    candidate_db="rehearse_drill_${pg_stamp}"
+    create_out=$("$ap_pg_bin" scratch-create "$candidate_db" 2> /dev/null) || create_out=""
+    if python3 -I -c 'import json, sys; d = json.loads(sys.argv[1]); assert d.get("ok") is True and d.get("database") == sys.argv[2]' "$create_out" "$candidate_db" 2> /dev/null; then
+      scratch_db=$candidate_db
+    else
+      fail_code=scratch_create_failed
+    fi
+  fi
+  if [ -z "$fail_code" ]; then
+    if ! docker exec --user postgres -i "$pg_container" pg_restore -U postgres -d "$scratch_db" --no-owner < "$work_dir/restore.dump" > /dev/null 2> "$work_dir/pg-restore.err"; then
+      fail_code=pg_restore_failed
+    fi
+  fi
+  if [ -z "$fail_code" ]; then
+    if inspect_json=$(python3 -I - "$pg_container" "$scratch_db" "$pg_schemas_csv" "$actual_sha" "$pg_dir/dumps" <<'PY'
+import hashlib, json, os, re, subprocess, sys
+
+container, scratch_db, schemas_csv, restored_sha, dumps_dir = sys.argv[1:6]
+TABLES = ("heads", "history", "action_log")
+schemas = [s for s in schemas_csv.split(",") if s]
+
+def file_sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+if not schemas:
+    print(json.dumps({"ok": False, "code": "pg_inspect_failed", "integrity": "no_schemas"}))
+    sys.exit(0)
+
+parts = []
+for s in schemas:
+    for t in TABLES:
+        parts.append(f"SELECT '{s}', '{t}', count(*) FROM \"{s}\".\"{t}\"")
+sql = " UNION ALL ".join(parts) + ";\n"
+
+proc = subprocess.run(
+    ["docker", "exec", "--user", "postgres", "-i", container,
+     "psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-A", "-t", "-F", "\t", "-U", "postgres", "-d", scratch_db],
+    input=sql,
+    text=True,
+    capture_output=True,
+    timeout=60,
+    check=False,
+)
+if proc.returncode != 0:
+    print(json.dumps({"ok": False, "code": "pg_inspect_failed", "integrity": "psql_failed"}))
+    sys.exit(0)
+
+counts = {s: {} for s in schemas}
+for line in proc.stdout.splitlines():
+    cols = line.split("\t")
+    if len(cols) != 3:
+        continue
+    s, t, n = cols
+    if s in counts and t in TABLES:
+        counts[s][t] = int(n)
+
+if any(set(counts[s].keys()) != set(TABLES) for s in schemas):
+    print(json.dumps({"ok": False, "code": "pg_inspect_failed", "integrity": "missing_counts", "counts": counts}))
+    sys.exit(0)
+
+local_name = None
+local_sha_match = None
+if os.path.isdir(dumps_dir):
+    stamped = sorted(n for n in os.listdir(dumps_dir) if re.fullmatch(r"ap-pg-hot-\d{8}T\d{6}Z\.dump", n))
+    if stamped:
+        local_name = stamped[-1]
+        try:
+            local_sha_match = (file_sha256(os.path.join(dumps_dir, local_name)) == restored_sha)
+        except Exception:
+            local_sha_match = None
+
+print(json.dumps({
+    "ok": True,
+    "code": None,
+    "integrity": "ok",
+    "counts": counts,
+    "local_backup": local_name,
+    "local_sha_match": local_sha_match,
+    "local_counts": None,
+}))
+PY
+    ); then
+      read -r inspect_ok inspect_code integrity < <(python3 -I -c '
+import json, sys
+d = json.loads(sys.argv[1])
+print("1" if d.get("ok") else "0", d.get("code") or "-", d.get("integrity") or "-")
+' "$inspect_json")
+      if [ "$inspect_ok" != "1" ]; then
+        fail_code=${inspect_code}
+        [ "$fail_code" != "-" ] || fail_code=pg_inspect_failed
+      fi
+    else
+      fail_code=pg_inspect_failed
+    fi
+  fi
+  if [ -n "${scratch_db:-}" ]; then
+    "$ap_pg_bin" scratch-drop "$scratch_db" > /dev/null 2>&1 || true
+    scratch_db=""
+  fi
+elif [ -z "$fail_code" ]; then
   if inspect_json=$(python3 -I - "$work_dir/work.sqlite" "$actual_sha" "$store/backup" <<'PY'
 import hashlib, json, os, re, sqlite3, sys
 
@@ -356,11 +614,14 @@ else
 fi
 
 eval_recorded=false
-if python3 -I - "$ont_bin" "$store" "$ont_role" "drill-${stamp}-$$" "$drill_passed" "$drill_failed" "$score_bps" <<'PY'
+target_model="work-sqlite"
+[ "$store_backend" != postgresql ] || target_model="work-postgresql"
+if python3 -I - "$ont_bin" "$store" "$ont_role" "drill-${stamp}-$$" "$drill_passed" "$drill_failed" "$score_bps" "$target_model" <<'PY'
 import json, os, subprocess, sys
 
 ont_bin, store, role, req_id = sys.argv[1:5]
 passed, failed, score_bps = int(sys.argv[5]), int(sys.argv[6]), int(sys.argv[7])
+target_model = sys.argv[8]
 
 body = {
     "action_type": "record_eval_run",
@@ -370,7 +631,7 @@ body = {
     "role": role,
     "parameters": {
         "suite": "backup-restore-drill",
-        "target_model": "work-sqlite",
+        "target_model": target_model,
         "effort": "deterministic",
         "passed": passed,
         "failed": failed,

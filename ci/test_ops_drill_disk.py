@@ -1196,5 +1196,330 @@ class TestDeployUnitsAndDocs(unittest.TestCase):
             self.assertEqual(len(clean_kept), 1)
 
 
+class TestRestoreDrillPg(unittest.TestCase):
+    """Offline tests for scripts/restore-drill.sh on PostgreSQL-backed stores."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.gpg_bin = shutil.which("gpg")
+        if not cls.gpg_bin:
+            raise unittest.SkipTest("gpg not available on PATH")
+        cls.gpg_home = Path(tempfile.mkdtemp(prefix="drlpg.", dir="/tmp"))
+        os.chmod(cls.gpg_home, 0o700)
+        gpg_env = clean_gpg_env()
+        gpg_env["GNUPGHOME"] = str(cls.gpg_home)
+        base_cmd = [
+            cls.gpg_bin,
+            "--homedir",
+            str(cls.gpg_home),
+            "--batch",
+            "--no-tty",
+            "--pinentry-mode",
+            "loopback",
+            "--passphrase",
+            "",
+        ]
+        gen = subprocess.run(
+            base_cmd + ["--quick-generate-key", "drill-pg@example.invalid", "default", "default", "never"],
+            env=gpg_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if gen.returncode != 0:
+            raise RuntimeError(f"failed to generate throwaway gpg key: {gen.stderr}")
+        pub = subprocess.run(base_cmd + ["--armor", "--export"], env=gpg_env, capture_output=True, check=True)
+        sec = subprocess.run(
+            base_cmd + ["--armor", "--export-secret-keys"], env=gpg_env, capture_output=True, check=True
+        )
+        cls.pub_asc = cls.gpg_home / "recipient.asc"
+        cls.sec_asc = cls.gpg_home / "secret.asc"
+        cls.pub_asc.write_bytes(pub.stdout)
+        cls.sec_asc.write_bytes(sec.stdout)
+        os.chmod(cls.sec_asc, 0o600)
+        subprocess.run(
+            ["gpgconf", "--homedir", str(cls.gpg_home), "--kill", "all"],
+            env=gpg_env,
+            capture_output=True,
+            check=False,
+        )
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if getattr(cls, "gpg_home", None) and cls.gpg_home.exists():
+            subprocess.run(
+                ["gpgconf", "--homedir", str(cls.gpg_home), "--kill", "all"],
+                capture_output=True,
+                check=False,
+            )
+            shutil.rmtree(cls.gpg_home, ignore_errors=True)
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="test-restore-drill-pg-"))
+        self.shm_base = Path(tempfile.mkdtemp(prefix="drlps.", dir="/dev/shm"))
+        os.chmod(self.shm_base, 0o700)
+        self.fake_bin = self.tmp / "bin"
+        self.fake_bin.mkdir()
+        self.remote_dir = self.tmp / "remote" / "r" / "enc"
+        self.remote_dir.mkdir(parents=True)
+        self.store_dir = self.tmp / "store"
+        self.store_dir.mkdir()
+        self.pg_dir = self.tmp / "pg"
+        (self.pg_dir / "dumps").mkdir(parents=True)
+        self.calls_log = self.tmp / "calls.log"
+        self.ont_body_log = self.tmp / "ont_body.json"
+        self.cfg_path = self.tmp / "backup.json"
+        self.cfg_path.write_text(
+            json.dumps({"store": str(self.store_dir), "remote": "r:enc"}),
+            encoding="utf-8",
+        )
+        self.valid_marker = {
+            "backend": "postgresql",
+            "socket_dir": "/run/ap-pg/socket",
+            "port": 5432,
+            "database": "corpus",
+            "user": "ont_engine",
+            "domains": [
+                {"name": "work", "pg_schema": "work"},
+                {"name": "academy_memory", "pg_schema": "academy_memory"},
+            ],
+        }
+        (self.store_dir / "backend.json").write_text(json.dumps(self.valid_marker), encoding="utf-8")
+
+        write_exec(
+            self.fake_bin / "rclone",
+            """#!/usr/bin/env bash
+set -euo pipefail
+verb=$1
+echo "rclone $*" >> "$TEST_CALLS_LOG"
+dir() { printf '%s/remote/%s' "$TEST_TMP" "${1/:/\\/}"; }
+case "$verb" in
+  lsf) ls -1 "$(dir "$2")" ;;
+  copyto)
+    echo "DECOY_RCLONE_SECRET" >&2
+    cp "$(dir "${2%/*}")/${2##*/}" "$3"
+    ;;
+  *) exit 9 ;;
+esac
+""",
+        )
+        write_exec(
+            self.fake_bin / "gcloud",
+            """#!/usr/bin/env bash
+set -euo pipefail
+echo "gcloud $*" >> "$TEST_CALLS_LOG"
+cat "$TEST_SECRET_KEY_FILE"
+""",
+        )
+        write_exec(
+            self.fake_bin / "ap-pg",
+            """#!/usr/bin/env bash
+set -euo pipefail
+echo "ap-pg $*" >> "$TEST_CALLS_LOG"
+case "$1" in
+  scratch-create)
+    [[ "$2" =~ ^rehearse_[a-z0-9_]{1,54}$ ]] || exit 2
+    printf '{"ok":true,"verb":"scratch-create","database":"%s","owner":"ont_engine"}\\n' "$2"
+    ;;
+  scratch-drop)
+    [[ "$2" =~ ^rehearse_[a-z0-9_]{1,54}$ ]] || exit 2
+    printf '{"ok":true,"verb":"scratch-drop","database":"%s"}\\n' "$2"
+    ;;
+  *) exit 9 ;;
+esac
+""",
+        )
+        write_exec(
+            self.fake_bin / "docker",
+            """#!/usr/bin/env bash
+set -euo pipefail
+echo "docker $*" >> "$TEST_CALLS_LOG"
+for arg in "$@"; do
+  if [ "$arg" = "pg_restore" ]; then
+    cat > /dev/null
+    [ -z "${FAKE_PG_RESTORE_FAIL:-}" ] || { echo "pg_restore: failed" >&2; exit 1; }
+    exit 0
+  fi
+  if [ "$arg" = "psql" ]; then
+    cat > /dev/null
+    printf 'work\\theads\\t3\\nwork\\thistory\\t5\\nwork\\taction_log\\t4\\n'
+    printf 'academy_memory\\theads\\t2\\nacademy_memory\\thistory\\t1\\nacademy_memory\\taction_log\\t0\\n'
+    exit 0
+  fi
+done
+exit 9
+""",
+        )
+        write_exec(
+            self.fake_bin / "ont",
+            """#!/usr/bin/env bash
+set -euo pipefail
+echo "ont $*" >> "$TEST_CALLS_LOG"
+cat > "$TEST_ONT_BODY_LOG"
+echo '{"status":"ok","result":{"outcome":"applied"}}'
+""",
+        )
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.shm_base, ignore_errors=True)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def make_pg_tar(self, name: str = "ap-pg-hot-20261219T010000Z.dump", member: str = "corpus.dump", data: bytes = b"PGDMP-DATA") -> Path:
+        import tarfile
+
+        src = self.tmp / member
+        src.write_bytes(data)
+        tar_path = self.tmp / name
+        with tarfile.open(tar_path, "w") as tf:
+            tf.add(src, arcname=member)
+        return tar_path
+
+    def encrypt_to_remote(self, plain: Path, remote_name: str) -> Path:
+        dst = self.remote_dir / remote_name
+        enc_home = self.tmp / "enc-gnupg"
+        enc_home.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(enc_home, 0o700)
+        env = clean_gpg_env()
+        env["GNUPGHOME"] = str(enc_home)
+        proc = subprocess.run(
+            [
+                self.gpg_bin,
+                "--batch",
+                "--no-tty",
+                "--no-autostart",
+                "--quiet",
+                "--ignore-time-conflict",
+                "--ignore-valid-from",
+                "--encrypt",
+                "--recipient-file",
+                str(self.pub_asc),
+                "--output",
+                str(dst),
+                "--",
+                str(plain),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        return dst
+
+    def run_drill(self, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+        env = clean_gpg_env()
+        env["PATH"] = f"{self.fake_bin}:{env.get('PATH', '')}"
+        env["AP_BACKUP_CONFIG"] = str(self.cfg_path)
+        env["AP_DRILL_SHM_BASE"] = str(self.shm_base)
+        env["AP_PG_DIR"] = str(self.pg_dir)
+        env["ONT_ROLE"] = "measure"
+        env["TEST_TMP"] = str(self.tmp)
+        env["TEST_CALLS_LOG"] = str(self.calls_log)
+        env["TEST_SECRET_KEY_FILE"] = str(self.sec_asc)
+        env["TEST_ONT_BODY_LOG"] = str(self.ont_body_log)
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run(
+            ["bash", str(DRILL_SCRIPT)],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+
+    def test_pg_happy_path_with_matching_local_dump_and_scratch_cleanup(self) -> None:
+        tar_path = self.make_pg_tar()
+        sha = sha256_file(tar_path)
+        remote_name = f"pg-hot-20261219T010000Z-{sha[:12]}.dump.gpg"
+        self.encrypt_to_remote(tar_path, remote_name)
+        shutil.copy2(tar_path, self.pg_dir / "dumps" / "ap-pg-hot-20261219T010000Z.dump")
+
+        proc = self.run_drill()
+        self.assertEqual(proc.returncode, 0, msg=f"out={proc.stdout} err={proc.stderr}")
+        self.assertEqual(list(self.shm_base.glob("ap-restore-drill.*")), [])
+        self.assertNotIn("DECOY_RCLONE_SECRET", proc.stdout + proc.stderr)
+        summary = json.loads(proc.stdout.strip())
+        self.assertEqual(summary["status"], "ok")
+        self.assertIsNone(summary["code"])
+        self.assertEqual(summary["remote_file"], remote_name)
+        self.assertEqual(summary["sha256_prefix"], sha[:12])
+        self.assertEqual(summary["integrity"], "ok")
+        self.assertEqual(
+            summary["counts"],
+            {
+                "work": {"heads": 3, "history": 5, "action_log": 4},
+                "academy_memory": {"heads": 2, "history": 1, "action_log": 0},
+            },
+        )
+        self.assertEqual(summary["local_backup"], "ap-pg-hot-20261219T010000Z.dump")
+        self.assertTrue(summary["local_sha_match"])
+        self.assertTrue(summary["eval_run_recorded"])
+
+        ont_body = json.loads(self.ont_body_log.read_text(encoding="utf-8"))
+        self.assertEqual(ont_body["parameters"]["suite"], "backup-restore-drill")
+        self.assertEqual(ont_body["parameters"]["target_model"], "work-postgresql")
+        self.assertEqual(ont_body["parameters"]["effort"], "deterministic")
+        self.assertEqual(ont_body["parameters"]["score_bps"], 10000)
+
+        calls = self.calls_log.read_text(encoding="utf-8").splitlines()
+        create_calls = [c for c in calls if c.startswith("ap-pg scratch-create ")]
+        drop_calls = [c for c in calls if c.startswith("ap-pg scratch-drop ")]
+        self.assertEqual(len(create_calls), 1)
+        self.assertEqual(len(drop_calls), 1)
+        scratch_db = create_calls[0].split()[-1]
+        self.assertRegex(scratch_db, r"^rehearse_drill_[0-9]{8}t[0-9]{6}z$")
+        self.assertEqual(drop_calls[0].split()[-1], scratch_db)
+        self.assertTrue(any("pg_restore -U postgres -d " + scratch_db in c for c in calls))
+
+    def test_pg_restore_failure_still_drops_scratch_db_and_cleans_shm(self) -> None:
+        tar_path = self.make_pg_tar()
+        sha = sha256_file(tar_path)
+        self.encrypt_to_remote(tar_path, f"pg-hot-20261219T010000Z-{sha[:12]}.dump.gpg")
+
+        proc = self.run_drill({"FAKE_PG_RESTORE_FAIL": "1"})
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(list(self.shm_base.glob("ap-restore-drill.*")), [])
+        summary = json.loads(proc.stdout.strip())
+        self.assertEqual(summary["status"], "failed")
+        self.assertEqual(summary["code"], "pg_restore_failed")
+        self.assertTrue(summary["eval_run_recorded"])
+        calls = self.calls_log.read_text(encoding="utf-8").splitlines()
+        self.assertTrue(any(c.startswith("ap-pg scratch-create ") for c in calls))
+        self.assertTrue(any(c.startswith("ap-pg scratch-drop ") for c in calls))
+
+    def test_pg_corrupt_tar_fails_without_creating_scratch_db(self) -> None:
+        bad = self.tmp / "bad.dump"
+        bad.write_bytes(b"not a tar archive")
+        sha = sha256_file(bad)
+        self.encrypt_to_remote(bad, f"pg-hot-20261219T010000Z-{sha[:12]}.dump.gpg")
+
+        proc = self.run_drill()
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(list(self.shm_base.glob("ap-restore-drill.*")), [])
+        summary = json.loads(proc.stdout.strip())
+        self.assertEqual(summary["status"], "failed")
+        self.assertEqual(summary["code"], "pg_dump_inspect_failed")
+        calls = self.calls_log.read_text(encoding="utf-8") if self.calls_log.exists() else ""
+        self.assertNotIn("ap-pg scratch-create", calls)
+
+    def test_pg_invalid_backend_marker_refuses_exit_2(self) -> None:
+        marker_path = self.store_dir / "backend.json"
+        for bad in (
+            "not json",
+            json.dumps({"backend": "postgres"}),
+            json.dumps({**self.valid_marker, "password": "secret"}),
+        ):
+            marker_path.write_text(bad, encoding="utf-8")
+            proc = self.run_drill()
+            self.assertEqual(proc.returncode, 2, msg=f"marker={bad!r} out={proc.stdout} err={proc.stderr}")
+            self.assertFalse(self.calls_log.exists(), "must not invoke external tools on invalid marker")
+        marker_path.unlink()
+        marker_path.symlink_to(self.tmp / "missing")
+        proc = self.run_drill()
+        self.assertEqual(proc.returncode, 2)
+        self.assertFalse(self.calls_log.exists())
+
+
 if __name__ == "__main__":
     unittest.main()
