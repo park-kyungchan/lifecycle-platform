@@ -1209,6 +1209,7 @@ def use_word(state, rec, session, schema_ver=None):
     if not isinstance(word_id, dict):
         raise fail("word_use_refused", rec)
     live_st = None
+    ok = False
     probed = False
     if os.environ.get("AP_ARCHIVE_WORK56") == "0":
         use_56 = False
@@ -1217,7 +1218,7 @@ def use_word(state, rec, session, schema_ver=None):
     elif schema_ver is not None and schema_ver > 0:
         use_56 = schema_ver >= 56
     elif should_record_live():
-        live_st, sv, _ = live_archive_state(rec)
+        live_st, sv, ok = live_archive_state(rec)
         probed = True
         if sv is None:
             raise fail("word_use_refused", rec)
@@ -1225,8 +1226,9 @@ def use_word(state, rec, session, schema_ver=None):
     else:
         use_56 = False
     if use_56:
-        if not probed and should_record_live():
-            live_st, _, ok = live_archive_state(rec)
+        if should_record_live():
+            if not probed:
+                live_st, _, ok = live_archive_state(rec)
             if not ok:
                 raise fail("word_use_refused", rec)
         if live_st != "closed":
