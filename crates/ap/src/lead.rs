@@ -401,6 +401,19 @@ fn in_herdr(s: &impl System) -> bool {
         .is_some_and(|(_, v)| v == "1")
 }
 
+/// Query `sql_pool_daily_share` best-effort (`None` on pre-56 stores or unreadable answer).
+pub fn pool_daily_share(
+    s: &mut impl System,
+    store: Option<&str>,
+    provider: Option<&str>,
+) -> Option<Value> {
+    let mut params = json!({});
+    if let Some(p) = provider.filter(|t| !t.is_empty()) {
+        params["provider"] = json!(p);
+    }
+    store::function(s, store, "sql_pool_daily_share", &params).ok()
+}
+
 /// `ap lead start` (R4 to R9): the plan, and without `--dry-run` the launch in a new Herdr tab.
 pub fn start(s: &mut impl System, a: &StartArgs) -> Result<Value, Failure> {
     if !CLIS.contains(&a.cli.as_str()) {
@@ -414,6 +427,9 @@ pub fn start(s: &mut impl System, a: &StartArgs) -> Result<Value, Failure> {
     profile(&policy, &a.role)?;
     let w = wave(s, a.store.as_deref(), &a.wave)?;
     let mut plan = plan(s, a, &policy, &w)?;
+    if let Some(share) = pool_daily_share(s, a.store.as_deref(), None) {
+        plan["pool_daily_share"] = share;
+    }
     if a.dry_run {
         plan["status"] = json!("planned");
         return Ok(plan);

@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""Backfill historical /var/lib/agent-platform/archive/log.jsonl records into work@56 offload_archive (R39).
+
+Usage:
+  scripts/ap-archive-backfill [--log PATH] [--dry-run] [--agent NAME] [--session ID]
+
+Each distinct archive `id` uses its latest JSON line and is applied once as `role: lead`
+via `import_offload_archive` with fixed request_id `r39-import-<id>` (idempotent).
+Maps `log.jsonl` `remote_object` -> `remote_name`, `dirs` -> `dir_count` (int length),
+`unresolved_holds` -> `unresolved_hold_count` (int length), and sets immutable
+`word_target = ap-archive:<class>:<id>`. Never passes `updated_at` (engine writes `$now`).
+"""
+import argparse
+import json
+import os
+import subprocess
+import sys
+
+DEFAULT_LOG = "/var/lib/agent-platform/archive/log.jsonl"
+NAMESPACE = {"instance": "vps://palantirkc", "account": "root"}
+
+
+def build_body(rec, agent, session):
+    rid = rec["id"]
+    cls = rec["class"]
+    params = {
+        "archive": {"object_type": "offload_archive", "namespace": NAMESPACE, "native_key": rid},
+        "archive_class": cls,
+        "state": rec["state"],
+        "word_target": f"ap-archive:{cls}:{rid}",
+    }
+    for k in (
+        "cutoff", "sessions", "files", "bytes", "links_skipped", "remote", "remote_id",
+        "md5", "remote_bytes", "sha256", "recipient_sha256", "owner_word",
+        "deleted", "bytes_freed", "kept_changed", "kept_open", "kept_with_session",
+        "already_absent", "work_root", "count", "client", "agent",
+    ):
+        v = rec.get(k)
+        if v is not None and v != "":
+            params[k] = v
+    if rec.get("remote_object"):
+        params["remote_name"] = rec["remote_object"]
+    if isinstance(rec.get("dirs"), list):
+        params["dir_count"] = len(rec["dirs"])
+    elif isinstance(rec.get("dir_count"), int):
+        params["dir_count"] = rec["dir_count"]
+    if isinstance(rec.get("unresolved_holds"), list):
+        params["unresolved_hold_count"] = len(rec["unresolved_holds"])
+    elif isinstance(rec.get("unresolved_hold_count"), int):
+        params["unresolved_hold_count"] = rec["unresolved_hold_count"]
+    return {
+        "action_type": "import_offload_archive",
+        "request_id": f"r39-import-{rid}",
+        "agent": agent,
+        "session": session,
+        "parameters": params,
+    }
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--log", default=DEFAULT_LOG)
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--agent", default="ap-archive-backfill")
+    ap.add_argument("--session", default="ap-archive-backfill")
+    args = ap.parse_args(argv)
+
+    latest = {}
+    with open(args.log, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            row = json.loads(line)
+            latest[row["id"]] = row
+
+    env = dict(os.environ, ONT_ROLE="lead")
+    applied = already = failed = 0
+    for rid in sorted(latest):
+        body = build_body(latest[rid], args.agent, args.session)
+        if args.dry_run:
+            print(json.dumps({"id": rid, "state": latest[rid]["state"], "params_keys": sorted(body["parameters"])}))
+            continue
+        proc = subprocess.run(
+            ["ont", "action", "apply", "--client", "ap-archive-backfill"],
+            input=(json.dumps(body) + "\n").encode("utf-8"),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            timeout=60,
+        )
+        try:
+            out = json.loads(proc.stdout)
+        except ValueError:
+            failed += 1
+            print(json.dumps({"id": rid, "status": "unreadable", "rc": proc.returncode}), file=sys.stderr)
+            continue
+        if out.get("status") == "ok":
+            outcome = (out.get("result") or {}).get("outcome")
+            if outcome == "already_applied":
+                already += 1
+            else:
+                applied += 1
+            print(json.dumps({"id": rid, "state": latest[rid]["state"], "outcome": outcome}))
+        else:
+            failed += 1
+            print(json.dumps({"id": rid, "status": "refused", "code": out.get("code"), "failed": out.get("failed"), "message": out.get("message")}), file=sys.stderr)
+
+    print(json.dumps({"total": len(latest), "applied": applied, "already_applied": already, "failed": failed}))
+    return 0 if failed == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

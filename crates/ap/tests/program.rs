@@ -150,6 +150,10 @@ impl System for F {
                 match args[0].as_str() {
                     "get" => self.get(input),
                     "search" => self.search(input),
+                    "fn" => reply(
+                        false,
+                        &json!({"status": "refused", "code": "unknown_function"}),
+                    ),
                     other => panic!("ont {other}: the verbs only read"),
                 }
             }
@@ -782,7 +786,11 @@ fn r8_the_dry_run_prints_the_plan_and_starts_nothing() {
             "intent": "invented-intent", "state": "running"})
     );
     assert!(f.herdr_calls().is_empty(), "nothing started");
-    assert_eq!(f.ont_calls(), ["get"], "one read of the wave");
+    assert_eq!(
+        f.ont_calls(),
+        ["get", "fn"],
+        "one read of the wave plus best-effort sql_pool_daily_share"
+    );
 }
 
 // spec: specs/ap/program.md#R9

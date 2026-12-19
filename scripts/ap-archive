@@ -630,6 +630,7 @@ def verify_step(state, rec, remote):
     rid = o.get("ID")
     new = dict(rec, state="verified", remote_id=rid if isinstance(rid, str) else "")
     state.append(new)
+    record_offload_archive(new)
     return new
 
 
@@ -664,6 +665,7 @@ def do_upload(cls, now):
             if object_name(rec["id"]) in names:
                 new["remote_object"] = object_name(rec["id"])
             state.append(new)
+            record_offload_archive(new)
 
     # R12, R13: session selection (already computed for task-dirs/cold classes) and manifest read.
     if cls == "session-records":
@@ -696,11 +698,13 @@ def do_upload(cls, now):
     # R33, R14: the manifest file, then the line `uploading`, then the stream.
     state.write_manifest(rid, manifest)
     state.append(rec)
+    record_offload_archive(rec)
     ok, md5, count = stream(manifest, rows, int(now.timestamp()), recipient, rec["remote"])
     if not ok:
         raise fail("stream_failed", rec)
     rec = dict(rec, state="uploaded", md5=md5, remote_bytes=count)
     state.append(rec)
+    record_offload_archive(rec)
     return verify_step(state, rec, remote)
 
 
@@ -842,6 +846,7 @@ def do_check_restore(rid, key_file):
         raise fail("restore_mismatch", rec)
     new = dict(rec, state="restorable")
     state.append(new)
+    record_offload_archive(new)
     return new
 
 
@@ -953,10 +958,12 @@ def do_restore(rid, into, key_file):
 
 # ---- the store (R25, R28, R36, R37) ----
 
-def ont(args, body):
-    """One call of `ont` with the request on standard input, `ONT_ROLE` removed from its environment: ("ok", answer),
-    ("refused", the store's code) or ("unreadable", None). Its output is read and never passed on."""
+def ont(args, body, role_env=None):
+    """One call of `ont` with the request on standard input, `ONT_ROLE` removed (unless `role_env` is given):
+    ("ok", answer), ("refused", the store's code) or ("unreadable", None). Its output is read and never passed on."""
     env = {k: v for k, v in os.environ.items() if k != "ONT_ROLE"}
+    if role_env:
+        env["ONT_ROLE"] = role_env
     try:
         done = subprocess.run(["ont"] + args, input=dumps(body).encode(), stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL, env=env, timeout=120)
@@ -970,6 +977,70 @@ def ont(args, body):
     if v.get("status") != "ok" or not isinstance(v.get("result"), dict):
         return "unreadable", None
     return "ok", v["result"]
+
+
+def archive_oid(rec):
+    return {"object_type": "offload_archive", "namespace": {"instance": "vps://palantirkc", "account": "root"},
+            "native_key": rec["id"]}
+
+
+def archive_params_from_rec(rec, include_post_prune=False):
+    """Map an archive log record dict to work@56 offload_archive action parameters (MF-C, SF-A, remote_name)."""
+    p = {
+        "archive": archive_oid(rec),
+        "archive_class": rec["class"],
+        "state": rec["state"],
+        "word_target": target_of(rec),
+    }
+    for k in ("cutoff", "sessions", "files", "bytes", "links_skipped", "remote", "remote_id",
+              "md5", "remote_bytes", "sha256", "recipient_sha256", "work_root", "count", "client", "agent"):
+        v = rec.get(k)
+        if v is not None and v != "":
+            p[k] = v
+    if rec.get("remote_object"):
+        p["remote_name"] = rec["remote_object"]
+    if isinstance(rec.get("dirs"), list):
+        p["dir_count"] = len(rec["dirs"])
+    elif isinstance(rec.get("dir_count"), int):
+        p["dir_count"] = rec["dir_count"]
+    if isinstance(rec.get("unresolved_holds"), list):
+        p["unresolved_hold_count"] = len(rec["unresolved_holds"])
+    elif isinstance(rec.get("unresolved_hold_count"), int):
+        p["unresolved_hold_count"] = rec["unresolved_hold_count"]
+    if include_post_prune:
+        for k in ("owner_word", "deleted", "bytes_freed", "kept_changed", "kept_open", "kept_with_session",
+                  "already_absent"):
+            v = rec.get(k)
+            if v is not None and v != "":
+                p[k] = v
+    return p
+
+
+def should_record_live():
+    flag = os.environ.get("AP_ARCHIVE_RECORD", "")
+    if flag == "1":
+        return True
+    if flag == "0":
+        return False
+    return os.environ.get("AP_ARCHIVE_STATE", "") in ("", DEFAULT_STATE)
+
+
+def record_offload_archive(rec):
+    """Best-effort R36 live state recording of non-destructive pre-prune states as `watch` (client/agent ap-archive)."""
+    if not should_record_live():
+        return
+    if rec.get("state") not in ("uploading", "abandoned", "uploaded", "verified", "restorable", "planned"):
+        return
+    params = archive_params_from_rec(rec, include_post_prune=False)
+    body = {
+        "action_type": "record_offload_archive",
+        "request_id": f"{rec['id']}-rec-{rec['state']}",
+        "agent": "ap-archive",
+        "session": "ap-archive",
+        "role": "watch",
+        "parameters": params,
+    }
+    ont(["action", "apply", "--client", "ap-archive"], body, role_env="watch")
 
 
 def ont_read(args, body):
@@ -1042,14 +1113,61 @@ def first_failed(result):
     return "store_unreadable"
 
 
+def prune_body_56(rec, word_id, agent, session):
+    """R28 work@56 step 1: fixed request id `<id>-prune`, consumes bound owner_word atomically."""
+    params = {
+        "archive": archive_oid(rec),
+        "owner_word": word_id,
+        "deleted": rec.get("deleted", 0),
+        "bytes_freed": rec.get("bytes_freed", 0),
+        "client": rec.get("client", "ap-archive"),
+        "agent": agent,
+    }
+    for k in ("kept_changed", "kept_open", "kept_with_session", "already_absent"):
+        if isinstance(rec.get(k), int):
+            params[k] = rec[k]
+    if isinstance(rec.get("unresolved_holds"), list):
+        params["unresolved_hold_count"] = len(rec["unresolved_holds"])
+    elif isinstance(rec.get("unresolved_hold_count"), int):
+        params["unresolved_hold_count"] = rec["unresolved_hold_count"]
+    return {"action_type": "prune_offload_archive", "request_id": f"{rec['id']}-prune", "agent": agent,
+            "session": session, "role": "lead", "parameters": params}
+
+
+def close_body_56(rec, word_id, agent, session):
+    """R28 work@56 step 2: fixed request id `<id>-close`, transitions pruned -> closed with same used word."""
+    params = {"archive": archive_oid(rec), "owner_word": word_id, "agent": agent}
+    for k in ("kept_changed", "kept_open", "kept_with_session", "already_absent"):
+        if isinstance(rec.get(k), int):
+            params[k] = rec[k]
+    if isinstance(rec.get("unresolved_holds"), list):
+        params["unresolved_hold_count"] = len(rec["unresolved_holds"])
+    elif isinstance(rec.get("unresolved_hold_count"), int):
+        params["unresolved_hold_count"] = rec["unresolved_hold_count"]
+    return {"action_type": "close_offload_archive", "request_id": f"{rec['id']}-close", "agent": agent,
+            "session": session, "role": "lead", "parameters": params}
+
+
 def use_word(state, rec, session):
-    """R28: the one apply of `use_owner_word`; `closed` when it is applied or already applied."""
+    """R28: apply `<id>-prune` + `<id>-close` on work@56 (when AP_ARCHIVE_WORK56=1 or live default state),
+    falling back to `use_owner_word` on pre-56 stores."""
     word_id = rec.get("owner_word")
     if not isinstance(word_id, dict):
         raise fail("word_use_refused", rec)
-    kind, got = ont(["action", "apply", "--client", rec["client"]], use_body(rec, word_id, rec["agent"], session))
-    if kind != "ok" or got.get("outcome") not in ("applied", "already_applied"):
-        raise fail("word_use_refused", rec)
+    use_56 = os.environ.get("AP_ARCHIVE_WORK56") == "1" or (
+        os.environ.get("AP_ARCHIVE_WORK56") != "0" and should_record_live()
+    )
+    if use_56:
+        k1, g1 = ont(["action", "apply", "--client", rec["client"]], prune_body_56(rec, word_id, rec["agent"], session))
+        if k1 != "ok" or g1.get("outcome") not in ("applied", "already_applied"):
+            raise fail("word_use_refused", rec)
+        k2, g2 = ont(["action", "apply", "--client", rec["client"]], close_body_56(rec, word_id, rec["agent"], session))
+        if k2 != "ok" or g2.get("outcome") not in ("applied", "already_applied"):
+            raise fail("word_use_refused", rec)
+    else:
+        kind, got = ont(["action", "apply", "--client", rec["client"]], use_body(rec, word_id, rec["agent"], session))
+        if kind != "ok" or got.get("outcome") not in ("applied", "already_applied"):
+            raise fail("word_use_refused", rec)
     new = dict(rec, state="closed")
     state.append(new)
     return new
@@ -2033,6 +2151,7 @@ def do_plan_rebuildable(now):
     }
     state.write_manifest(rid, manifest)
     state.append(rec)
+    record_offload_archive(rec)
     return rec
 
 
