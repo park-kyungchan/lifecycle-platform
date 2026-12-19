@@ -3376,7 +3376,7 @@ pub fn validate_action_sql(
     // Read once, before any refusal: the one identity this call uses.
     let identity = ctx.identity()?;
     let store = crate::sql::open_read_only(dir)?;
-    if !ctx.read_only {
+    if !ctx.read_only && store.check_not_frozen().is_ok() {
         crate::sql::import_busy_read_only(&store);
     }
     let set = store.schema_set().clone();
@@ -3591,6 +3591,7 @@ fn apply_action_sql_inner(
     check_actor_bounds(ctx, &req.agent, &req.session)?;
     check_parameters_size(&req.parameters)?;
     let mut store = crate::sql::open(dir)?;
+    store.check_not_frozen()?;
     if !ctx.read_only {
         crate::sql::import_busy(&mut store);
     }
@@ -3773,6 +3774,7 @@ fn apply_batch_sql_inner(
         check_parameters_size(&item.parameters).map_err(|f| with_item(f, i))?;
     }
     let mut store = crate::sql::open(dir)?;
+    store.check_not_frozen()?;
     if !ctx.read_only {
         crate::sql::import_busy(&mut store);
     }
