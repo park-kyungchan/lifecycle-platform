@@ -80,6 +80,9 @@ FAKE_CLAUDE_BIN = """#!/usr/bin/env python3
 import os, sys
 assert "ANTHROPIC_API_KEY" not in os.environ, "ANTHROPIC_API_KEY leaked"
 prompt = sys.stdin.read()
+if "CLAUDE_WEEKLY_LIMIT_STDOUT" in prompt:
+    sys.stdout.write("You've hit your weekly limit · resets later\\n")
+    sys.exit(1)
 if "CLAUDE_WEEKLY_LIMIT" in prompt:
     sys.stderr.write("You've hit your weekly limit · resets later\\n")
     sys.exit(1)
@@ -104,7 +107,7 @@ if "CODEX_LIMIT" in prompt:
     sys.exit(1)
 if "CODEX_STDOUT_QUOTA_NONLIMIT" in prompt:
     sys.stdout.write("reviewing prompt mentioning quota exhaustion handling\\n")
-    sys.stderr.write("transient parse error\\n")
+    sys.stderr.write("note: checking quota logic in ap-dashboard-feed\\n")
     sys.exit(7)
 with open(out_path, "w", encoding="utf-8") as fh:
     fh.write("codex review ok\\n")
@@ -481,7 +484,28 @@ class ApAdhocRunTest(unittest.TestCase):
         s_op_pref = json.loads((self.runs / "op-pref-ok.run.json").read_text())
         self.assertEqual((s_op_pref["model"], s_op_pref["account"]), ("claude-opus-5-6-high", ".agy-accounts/a"))
 
-        # Codex stdout mentioning "quota" must NOT trigger false-positive exhaustion fallback; stderr still preserved in log.
+        # Claude weekly limit written to stdout (real claude -p behavior) must also trigger fallback.
+        p_cl_out = self.t / "cl-stdout-limit.md"
+        p_cl_out.write_text("CLAUDE_WEEKLY_LIMIT_STDOUT review\n", encoding="utf-8")
+        r_cl_out = subprocess.run(
+            [
+                "python3", "-I", str(WRAPPER),
+                "--trace-id", "cl-stdout-lim",
+                "--runtime", "auto",
+                "--task", "review",
+                "--prompt-file", str(p_cl_out),
+                "--out", str(self.out),
+                "--runs-dir", str(self.runs),
+            ],
+            env=self.env(claude_pick=self.claude_pick_ok),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r_cl_out.returncode, 0, r_cl_out.stderr)
+        s_cl_out = json.loads((self.runs / "cl-stdout-lim.run.json").read_text())
+        self.assertEqual((s_cl_out["runtime"], s_cl_out["fallback_reason"]), ("codex", "claude_weekly_limit"))
+
+        # Codex stdout AND benign stderr mentioning "quota" must NOT trigger false-positive exhaustion fallback.
         p_cx_stdout = self.t / "cx-stdout-quota.md"
         p_cx_stdout.write_text("CODEX_STDOUT_QUOTA_NONLIMIT\n", encoding="utf-8")
         r_cx_q = subprocess.run(
@@ -503,7 +527,7 @@ class ApAdhocRunTest(unittest.TestCase):
         self.assertEqual((s_cx_q["runtime"], s_cx_q["model"]), ("codex", "gpt-6.2-sol"))
         cx_log = (self.runs / "cx-stdout-q.err").read_text()
         self.assertIn("quota exhaustion handling", cx_log)
-        self.assertIn("transient parse error", cx_log)
+        self.assertIn("checking quota logic", cx_log)
 
     def test_timeout_non_timeout_failure_and_refusals(self):
         hang_prompt = self.t / "hang.md"

@@ -29,6 +29,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 FEED_PATH = REPO_ROOT / "scripts" / "ap-dashboard-feed"
@@ -280,35 +281,147 @@ class TestDashboardSanitizer(unittest.TestCase):
         self.assertEqual(st2["daily_date"], d2)
         self.assertEqual(st2["daily_count"], 1)
 
-        # CLI exits 0 with daily_budget_paused when daily_count >= --max-daily-writes.
+        # Pinned-clock in-process test with mocked transport (never hits network).
         with tempfile.TemporaryDirectory() as td:
             snap_file = pathlib.Path(td) / "snap.json"
             state_file = pathlib.Path(td) / "last_push.json"
             snap_file.write_text(json.dumps(valid_snapshot()), encoding="utf-8")
-            today = feed.utc_date_str(int(time.time()))
             state_file.write_text(
-                json.dumps({"delta_hash": "different", "pushed_at": 0, "daily_date": today, "daily_count": 900}),
+                json.dumps({"delta_hash": "different", "pushed_at": 0, "daily_date": d1, "daily_count": 900}),
                 encoding="utf-8",
             )
-            proc = subprocess.run(
-                [
-                    sys.executable,
+            import io
+            buf = io.StringIO()
+            with (
+                mock.patch.object(feed.time, "time", return_value=float(day1)),
+                mock.patch.object(feed.urllib.request, "urlopen", side_effect=AssertionError("must not call network")),
+                mock.patch.object(sys, "argv", [
                     str(FEED_PATH),
-                    "--input-json",
-                    str(snap_file),
-                    "--state-file",
-                    str(state_file),
-                    "--max-daily-writes",
-                    "900",
-                ],
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            out = json.loads(proc.stdout.strip())
+                    "--input-json", str(snap_file),
+                    "--state-file", str(state_file),
+                    "--max-daily-writes", "900",
+                ]),
+                mock.patch.object(sys, "stdout", buf),
+            ):
+                rc = feed.main()
+            self.assertEqual(rc, 0)
+            out = json.loads(buf.getvalue().strip())
             self.assertEqual(out["status"], "daily_budget_paused")
             self.assertEqual(out["daily_count"], 900)
             self.assertEqual(out["max_daily_writes"], 900)
+
+            # Corrupt state files fail closed with exit 2.
+            for bad_body in ("{broken", '["list"]', '{"daily_date":"2026-12-19"}', '{"daily_date":"bad","daily_count":1}', '{"daily_date":"2026-12-19","daily_count":-1}'):
+                state_file.write_text(bad_body, encoding="utf-8")
+                err_buf = io.StringIO()
+                with (
+                    mock.patch.object(feed.time, "time", return_value=float(day1)),
+                    mock.patch.object(feed.urllib.request, "urlopen", side_effect=AssertionError("must not call network")),
+                    mock.patch.object(sys, "argv", [
+                        str(FEED_PATH),
+                        "--input-json", str(snap_file),
+                        "--state-file", str(state_file),
+                        "--max-daily-writes", "900",
+                    ]),
+                    mock.patch.object(sys, "stderr", err_buf),
+                ):
+                    rc_bad = feed.main()
+                self.assertEqual(rc_bad, 2, bad_body)
+                self.assertEqual(json.loads(err_buf.getvalue().strip())["reason"], "corrupt_state_file")
+
+            # Reserve happens BEFORE POST: on HTTP error, daily_count increments while old delta_hash stays.
+            state_file.write_text(
+                json.dumps({"delta_hash": "old-hash", "pushed_at": 100, "daily_date": d1, "daily_count": 899}),
+                encoding="utf-8",
+            )
+            seen_before_post: list[int] = []
+
+            def failing_urlopen(req, timeout=10):
+                st = json.loads(state_file.read_text(encoding="utf-8"))
+                seen_before_post.append(st["daily_count"])
+                raise feed.urllib.error.HTTPError(req.full_url, 500, "kv limit", {}, None)
+
+            err_buf = io.StringIO()
+            with (
+                mock.patch.object(feed.time, "time", return_value=float(day1)),
+                mock.patch.dict(feed.os.environ, {
+                    "INGEST_HMAC_SECRET": "test-hmac",
+                    "CF_ACCESS_CLIENT_ID": "test-id",
+                    "CF_ACCESS_CLIENT_SECRET": "test-sec",
+                    "KCPALANTIR_INGEST_URL": "http://127.0.0.1:1/unreachable",
+                }),
+                mock.patch.object(feed.urllib.request, "urlopen", side_effect=failing_urlopen),
+                mock.patch.object(sys, "argv", [
+                    str(FEED_PATH),
+                    "--input-json", str(snap_file),
+                    "--state-file", str(state_file),
+                    "--max-daily-writes", "900",
+                ]),
+                mock.patch.object(sys, "stderr", err_buf),
+            ):
+                rc_fail = feed.main()
+            self.assertEqual(rc_fail, 4)
+            self.assertEqual(seen_before_post, [900])
+            after_fail = json.loads(state_file.read_text(encoding="utf-8"))
+            self.assertEqual(after_fail["daily_count"], 900)
+            self.assertEqual(after_fail["delta_hash"], "old-hash")
+            self.assertEqual(json.loads(err_buf.getvalue().strip()), {"status": "push_failed", "http_status": 500})
+
+            # Concurrent callers at daily_count=899 serialize via flock: EXACTLY 1 POST occurs.
+            state_file.write_text(
+                json.dumps({"delta_hash": "old-hash", "pushed_at": 100, "daily_date": d1, "daily_count": 899}),
+                encoding="utf-8",
+            )
+            post_calls = 0
+            post_lock = threading.Lock()
+
+            class _OkResp:
+                status = 200
+                def __enter__(self):
+                    return self
+                def __exit__(self, *a):
+                    return False
+
+            def ok_urlopen(req, timeout=10):
+                nonlocal post_calls
+                time.sleep(0.05)
+                with post_lock:
+                    post_calls += 1
+                return _OkResp()
+
+            results: list[int] = []
+            def invoke():
+                out_b = io.StringIO()
+                with mock.patch.object(sys, "stdout", out_b):
+                    results.append(feed.main())
+
+            with (
+                mock.patch.object(feed.time, "time", return_value=float(day1)),
+                mock.patch.dict(feed.os.environ, {
+                    "INGEST_HMAC_SECRET": "test-hmac",
+                    "CF_ACCESS_CLIENT_ID": "test-id",
+                    "CF_ACCESS_CLIENT_SECRET": "test-sec",
+                    "KCPALANTIR_INGEST_URL": "http://127.0.0.1:1/unreachable",
+                }),
+                mock.patch.object(feed.urllib.request, "urlopen", side_effect=ok_urlopen),
+                mock.patch.object(sys, "argv", [
+                    str(FEED_PATH),
+                    "--input-json", str(snap_file),
+                    "--state-file", str(state_file),
+                    "--max-daily-writes", "900",
+                ]),
+            ):
+                t1 = threading.Thread(target=invoke)
+                t2 = threading.Thread(target=invoke)
+                t1.start()
+                t2.start()
+                t1.join(timeout=5)
+                t2.join(timeout=5)
+            self.assertEqual(sorted(results), [0, 0])
+            self.assertEqual(post_calls, 1)
+            final_st = json.loads(state_file.read_text(encoding="utf-8"))
+            self.assertEqual(final_st["daily_count"], 900)
+            self.assertEqual(final_st["daily_date"], d1)
 
     def test_hmac_signing_headers(self) -> None:
         body = '{"ok":true}'

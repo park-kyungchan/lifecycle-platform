@@ -159,6 +159,27 @@ def _read_tail_text(path: Path, limit: int = 8192) -> str:
         return ""
 
 
+CODEX_EXHAUSTION_RE = re.compile(
+    r"(?:"
+    r"you['’]ve hit your usage limit"
+    r"|usage_limit_reached"
+    r"|insufficient_quota"
+    r"|quota\s+(?:exceeded|exhausted)"
+    r"|rate[\s_-]limit(?:ed|\s+(?:exceeded|reached))"
+    r"|try again at\b"
+    r")",
+    re.I,
+)
+
+
+def _read_head_text(path: Path, limit: int = 4096) -> str:
+    try:
+        with open(path, "rb") as fh:
+            return fh.read(limit).decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
 def _is_exhausted_text(text: str, markers: tuple[str, ...]) -> bool:
     low = text.lower()
     return any(m in low for m in markers)
@@ -555,10 +576,16 @@ def main(argv: list[str] | None = None) -> int:
             )
             if exit_code == 0 or timed_out or args.runtime != "auto" or idx + 1 >= len(candidates):
                 break
-            if runtime == "claude" and (exit_code == 3 or _is_exhausted_text(diag, ("hit your weekly limit", "usage limit"))):
+            if runtime == "claude" and (
+                exit_code == 3
+                or _is_exhausted_text(
+                    f"{diag}\n{_read_head_text(out_path, 4096)}",
+                    ("hit your weekly limit", "usage limit"),
+                )
+            ):
                 reasons.append("claude_weekly_limit" if exit_code != 3 else "claude_exhausted")
                 continue
-            if runtime == "codex" and (exit_code == 3 or _is_exhausted_text(diag, ("usage limit", "rate limit", "try again at", "quota"))):
+            if runtime == "codex" and (exit_code == 3 or CODEX_EXHAUSTION_RE.search(diag)):
                 reasons.append("codex_5h_window" if exit_code != 3 else "codex_exhausted")
                 continue
             if runtime == "agy" and _is_opus_model(model) and (
