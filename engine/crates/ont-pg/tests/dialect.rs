@@ -1730,4 +1730,31 @@ fn parity_v51_r2_counterexamples() {
         "{}",
         stop_disp.sql
     );
+
+    // 8. Negative cases for ref-nk pin detection: top-level OR and correlated subqueries
+    // still hoist into a materialized CTE rather than staying inline.
+    let ref_nk_or = translate_select(
+        &ls,
+        "ont_desk",
+        "SELECT (SELECT count(*) FROM object_item AS i WHERE json_extract(i.parent, '$.native_key') = :u OR i.state = 'open'), (SELECT count(*) FROM object_item AS j WHERE json_extract(j.parent, '$.native_key') = :u OR j.state = 'closed')",
+        &["u".to_string()],
+    )
+    .unwrap()
+    .sql;
+    assert!(
+        ref_nk_or.starts_with("WITH \"_ont_cte_0\" AS MATERIALIZED (SELECT "),
+        "top-level OR should still hoist: {ref_nk_or}"
+    );
+    let ref_nk_corr = translate_select(
+        &ls,
+        "ont_desk",
+        "SELECT o._key, (SELECT count(*) FROM object_item AS i WHERE json_extract(i.parent, '$.native_key') = :u AND i.state = o.state) FROM object_item AS o",
+        &["u".to_string()],
+    )
+    .unwrap()
+    .sql;
+    assert!(
+        ref_nk_corr.starts_with("WITH \"_ont_cte_0\" AS MATERIALIZED (SELECT "),
+        "correlated ref-nk subquery should still hoist: {ref_nk_corr}"
+    );
 }

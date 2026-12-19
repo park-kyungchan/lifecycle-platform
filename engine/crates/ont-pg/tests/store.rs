@@ -991,6 +991,14 @@ fn reads_decode_the_rows_of_the_schema() {
         snap.object_view_page("Bad name", None, 5).unwrap_err().code,
         "store_failure"
     );
+    mock.clear();
+    assert_eq!(
+        snap.object_view_page("unknown_type", None, 5)
+            .unwrap_err()
+            .code,
+        "store_failure"
+    );
+    assert!(mock.seen().is_empty(), "{:#?}", mock.sqls());
     assert_eq!(snap.action_count().unwrap(), 4);
     assert_eq!(snap.last_applied_seq().unwrap(), None);
     assert_eq!(snap.find_action("nope").unwrap(), None);

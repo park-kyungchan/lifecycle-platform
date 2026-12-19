@@ -1114,7 +1114,7 @@ impl Reader<'_> {
         after_key: Option<&str>,
         limit: usize,
     ) -> Result<Vec<ObjectViewRow>, Refusal> {
-        if !valid_name(object_type) {
+        if !valid_name(object_type) || !self.known_types.contains(object_type) {
             return Err(failure());
         }
         let s = self.s;
