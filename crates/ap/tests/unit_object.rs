@@ -7029,6 +7029,8 @@ fn fx6_ready_refuses_blank_and_whitespace_none_use_on_objective_draft() {
     let (mut f, _r) = fixture();
     for bad_use in [
         json!("none:   "),
+        json!("none:"),
+        json!("none:\t\n"),
         json!("none:\t"),
         json!("   "),
         json!(""),
@@ -7058,36 +7060,63 @@ fn fx6_ready_refuses_blank_and_whitespace_none_use_on_objective_draft() {
             "bad_use={bad_use}"
         );
     }
-    // Positive: small-lane unit without use is exempt; valid objective use passes objective_use_present.
-    let sm = json!({
-        "state": "draft",
-        "lane": "small",
-        "class": "plain",
-        "objective": "fx6 small exempt",
-        "write_set": ["src/sm/**"],
-        "acceptance": [{"check": "true", "kind": "invariant"}],
-        "implementer": {"runtime": "agy", "model": "m", "effort": "high"},
-        "verifier": {"runtime": "codex", "model": "m", "effort": "high"},
-    });
-    f.put("unit", "u-sm-nouse", sm);
-    if let Err(e) = ready(&mut f, "u-sm-nouse") {
-        assert_ne!(e.code.as_str(), "objective_use_required");
-    }
-    let ok = json!({
-        "state": "draft",
-        "lane": "objective",
-        "class": "plain",
-        "objective": "fx6 valid use",
-        "repository": "owner/repo",
-        "write_set": ["src/ok/**"],
-        "acceptance": [{"check": "true", "kind": "invariant"}],
-        "implementer": {"runtime": "agy", "model": "m", "effort": "high"},
-        "verifier": {"runtime": "codex", "model": "m", "effort": "high"},
-        "specs": ["specs/ap/unit.md#R48"],
-        "use": "none:internal refactor",
-    });
-    f.put("unit", "u-obj-okuse", ok);
-    if let Err(e) = ready(&mut f, "u-obj-okuse") {
-        assert_ne!(e.code.as_str(), "objective_use_required");
-    }
+    // Positive 1: small-lane unit without use is exempt and genuinely reaches `ready`.
+    let sm = with(
+        writer("a-u-sm-nouse"),
+        json!({
+            "unit": "u-sm-nouse",
+            "lane": "small",
+            "class": "plain",
+            "origin": "q-small",
+            "objective": "fx6 small exempt",
+            "write_set": ["src/sm/**"],
+            "acceptance": [{"check": "true", "kind": "invariant"}],
+            "implementer": {"runtime": "agy", "model": "m", "effort": "high"},
+            "verifier": {"runtime": "codex", "model": "m", "effort": "high"},
+        }),
+    );
+    yes(&mut f, &["add"], sm);
+    let v_sm: Value = serde_json::from_str(
+        &ready(&mut f, "u-sm-nouse").expect("small-lane unit without use must succeed"),
+    )
+    .unwrap();
+    assert_eq!(v_sm["outcome"], "applied", "{v_sm}");
+    assert_eq!(f.unit("u-sm-nouse")["state"], "ready");
+    // Positive 2: objective-lane unit with valid regular use genuinely reaches `ready`.
+    yes(
+        &mut f,
+        &["add"],
+        with(
+            added("u-obj-reguse"),
+            json!({
+                "acceptance": [{"check": "true", "kind": "invariant"}],
+                "use": "Run ap status --sql-brief in task dir",
+            }),
+        ),
+    );
+    let v_reg: Value = serde_json::from_str(
+        &ready(&mut f, "u-obj-reguse").expect("objective-lane unit with valid use must succeed"),
+    )
+    .unwrap();
+    assert_eq!(v_reg["outcome"], "applied", "{v_reg}");
+    assert_eq!(f.unit("u-obj-reguse")["state"], "ready");
+    // Positive 3: objective-lane unit with valid "none: <reason>" genuinely reaches `ready`.
+    yes(
+        &mut f,
+        &["add"],
+        with(
+            added("u-obj-noneuse"),
+            json!({
+                "acceptance": [{"check": "true", "kind": "invariant"}],
+                "use": "none: internal refactor",
+            }),
+        ),
+    );
+    let v_none: Value = serde_json::from_str(
+        &ready(&mut f, "u-obj-noneuse")
+            .expect("objective-lane unit with valid none: reason must succeed"),
+    )
+    .unwrap();
+    assert_eq!(v_none["outcome"], "applied", "{v_none}");
+    assert_eq!(f.unit("u-obj-noneuse")["state"], "ready");
 }

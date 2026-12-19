@@ -3161,6 +3161,7 @@ fn d12_rollback_exact_calls() {
             "ls-tree",
             &back,
             "--",
+            "scripts/ap-adhoc-run",
             "scripts/ap-batch-claude",
             "scripts/ap-batch-vertex",
         ]),
@@ -4175,6 +4176,7 @@ fn d10_exact_calls_of_an_install() {
             "ls-tree",
             &tip,
             "--",
+            "scripts/ap-adhoc-run",
             "scripts/ap-batch-claude",
             "scripts/ap-batch-vertex",
         ]),
@@ -10713,10 +10715,12 @@ fn script_rows(v: &Value) -> Vec<(String, String)> {
 fn srow(name: &str, result: &str) -> (String, String) {
     (name.into(), result.into())
 }
-/// Both runners at c(0) to c(1) with their old bytes and at c(2) with new ones.
+/// All three runners at c(0) to c(1) with their old bytes and at c(2) with new ones.
 fn runners(w: &mut W) {
+    w.script(0..=1, "ap-adhoc-run", "100755", "adhoc old\n");
     w.script(0..=1, "ap-batch-claude", "100755", "claude old\n");
     w.script(0..=1, "ap-batch-vertex", "100755", "vertex old\n");
+    w.script([2], "ap-adhoc-run", "100755", "adhoc new\n");
     w.script([2], "ap-batch-claude", "100755", "claude new\n");
     w.script([2], "ap-batch-vertex", "100755", "vertex new\n");
 }
@@ -10737,6 +10741,7 @@ fn scripts_are_installed_from_the_delivered_commit() {
     assert_eq!(
         script_rows(&v),
         [
+            srow("ap-adhoc-run", "written"),
             srow("ap-batch-claude", "written"),
             srow("ap-batch-vertex", "written")
         ]
@@ -10745,13 +10750,18 @@ fn scripts_are_installed_from_the_delivered_commit() {
     let rows = v["scripts"].as_array().unwrap();
     assert_eq!(
         (&rows[0]["before"], &rows[0]["after"]),
-        (&digest("claude old\n"), &digest("claude new\n"))
+        (&Value::Null, &digest("adhoc new\n"))
     );
     assert_eq!(
         (&rows[1]["before"], &rows[1]["after"]),
+        (&digest("claude old\n"), &digest("claude new\n"))
+    );
+    assert_eq!(
+        (&rows[2]["before"], &rows[2]["after"]),
         (&Value::Null, &digest("vertex new\n"))
     );
     for (name, bytes) in [
+        ("ap-adhoc-run", "adhoc new\n"),
         ("ap-batch-claude", "claude new\n"),
         ("ap-batch-vertex", "vertex new\n"),
     ] {
@@ -10766,14 +10776,15 @@ fn scripts_are_installed_from_the_delivered_commit() {
     let names: Vec<String> = std::fs::read_dir(w.p("bin"))
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())
-        .filter(|n| n.starts_with("ap-batch") || n.contains("tmp"))
+        .filter(|n| n.starts_with("ap-batch") || n.starts_with("ap-adhoc") || n.contains("tmp"))
         .collect();
-    assert_eq!(names.len(), 2, "{names:?}");
+    assert_eq!(names.len(), 3, "{names:?}");
     assert_eq!(w.last().as_ref(), Some(&v));
     // A second call that ends `current` reads them as `same`, and `scripts` is not null.
     let mut w = W::new();
     runners(&mut w);
     (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+    host_runner(&w, "ap-adhoc-run", "adhoc new\n", 0o755);
     host_runner(&w, "ap-batch-claude", "claude new\n", 0o755);
     host_runner(&w, "ap-batch-vertex", "vertex new\n", 0o755);
     let (v, exit) = w.run();
@@ -10781,6 +10792,7 @@ fn scripts_are_installed_from_the_delivered_commit() {
     assert_eq!(
         script_rows(&v),
         [
+            srow("ap-adhoc-run", "same"),
             srow("ap-batch-claude", "same"),
             srow("ap-batch-vertex", "same")
         ]
@@ -10790,12 +10802,14 @@ fn scripts_are_installed_from_the_delivered_commit() {
     let mut w = W::new();
     runners(&mut w);
     (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+    host_runner(&w, "ap-adhoc-run", "adhoc old\n", 0o755);
     host_runner(&w, "ap-batch-claude", "claude old\n", 0o755);
     host_runner(&w, "ap-batch-vertex", "vertex new\n", 0o644);
     let (v, _) = w.run();
     assert_eq!(
         script_rows(&v),
         [
+            srow("ap-adhoc-run", "written"),
             srow("ap-batch-claude", "written"),
             srow("ap-batch-vertex", "written")
         ]
@@ -10805,10 +10819,15 @@ fn scripts_are_installed_from_the_delivered_commit() {
         std::fs::read_to_string(runner(&w, "ap-batch-claude")).unwrap(),
         "claude new\n"
     );
+    assert_eq!(
+        std::fs::read_to_string(runner(&w, "ap-adhoc-run")).unwrap(),
+        "adhoc new\n"
+    );
     // A rollback installs the runners of A's `from` by the same rule: the host has those of C.
     let mut w = W::new();
     runners(&mut w);
     installed_by_a(&mut w);
+    host_runner(&w, "ap-adhoc-run", "adhoc new\n", 0o755);
     host_runner(&w, "ap-batch-claude", "claude new\n", 0o755);
     host_runner(&w, "ap-batch-vertex", "vertex new\n", 0o755);
     let (v, exit) = rolls(&mut w);
@@ -10816,6 +10835,7 @@ fn scripts_are_installed_from_the_delivered_commit() {
     assert_eq!(
         script_rows(&v),
         [
+            srow("ap-adhoc-run", "written"),
             srow("ap-batch-claude", "written"),
             srow("ap-batch-vertex", "written")
         ]
@@ -10823,6 +10843,10 @@ fn scripts_are_installed_from_the_delivered_commit() {
     assert_eq!(
         std::fs::read_to_string(runner(&w, "ap-batch-vertex")).unwrap(),
         "vertex old\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(runner(&w, "ap-adhoc-run")).unwrap(),
+        "adhoc old\n"
     );
     // No other end runs it: a refusal, a failed install, an engine attempt.
     let mut w = W::new();
@@ -10846,6 +10870,7 @@ fn scripts_are_installed_from_the_delivered_commit() {
 fn scripts_host_differs_is_not_touched() {
     let mut w = W::new();
     runners(&mut w);
+    host_runner(&w, "ap-adhoc-run", "adhoc new\n", 0o755);
     host_runner(&w, "ap-batch-claude", "by hand\n", 0o755);
     std::os::unix::fs::symlink(w.p("elsewhere"), runner(&w, "ap-batch-vertex")).unwrap();
     let (v, exit) = w.run();
@@ -10854,6 +10879,7 @@ fn scripts_host_differs_is_not_touched() {
     assert_eq!(
         script_rows(&v),
         [
+            srow("ap-adhoc-run", "same"),
             srow("ap-batch-claude", "host_differs"),
             srow("ap-batch-vertex", "host_differs")
         ]
@@ -10869,8 +10895,8 @@ fn scripts_host_differs_is_not_touched() {
             .is_symlink()
     );
     let rows = v["scripts"].as_array().unwrap();
-    assert_eq!(rows[0]["before"], rows[0]["after"]);
-    assert_eq!(rows[1]["before"], Value::Null);
+    assert_eq!(rows[1]["before"], rows[1]["after"]);
+    assert_eq!(rows[2]["before"], Value::Null);
     // A script that is no 100755 blob of the delivered commit is `absent`, nothing is written.
     let mut w = W::new();
     w.script(0..=1, "ap-batch-claude", "100755", "claude old\n");
@@ -10880,6 +10906,7 @@ fn scripts_host_differs_is_not_touched() {
     assert_eq!(
         script_rows(&v),
         [
+            srow("ap-adhoc-run", "absent"),
             srow("ap-batch-claude", "absent"),
             srow("ap-batch-vertex", "absent")
         ]
@@ -10894,6 +10921,7 @@ fn scripts_host_differs_is_not_touched() {
     assert_eq!(
         script_rows(&v),
         [
+            srow("ap-adhoc-run", "failed"),
             srow("ap-batch-claude", "failed"),
             srow("ap-batch-vertex", "failed")
         ]
@@ -10912,6 +10940,7 @@ fn scripts_host_differs_is_not_touched() {
     assert_eq!(
         script_rows(&v),
         [
+            srow("ap-adhoc-run", "written"),
             srow("ap-batch-claude", "absent"),
             srow("ap-batch-vertex", "written")
         ]
@@ -10941,6 +10970,7 @@ fn scripts_busy_lock_writes_nothing_and_sets_no_code() {
     assert_eq!(
         script_rows(&v),
         [
+            srow("ap-adhoc-run", "busy"),
             srow("ap-batch-claude", "busy"),
             srow("ap-batch-vertex", "busy")
         ]
@@ -10959,6 +10989,7 @@ fn scripts_busy_lock_writes_nothing_and_sets_no_code() {
     assert_eq!(
         script_rows(&v),
         [
+            srow("ap-adhoc-run", "written"),
             srow("ap-batch-claude", "written"),
             srow("ap-batch-vertex", "written")
         ]

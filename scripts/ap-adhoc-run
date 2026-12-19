@@ -199,6 +199,100 @@ def _read_head_text(path: Path, limit: int = 4096) -> str:
         return ""
 
 
+EMPTY_OUTPUT_REASONS = (
+    "empty_output_jetski_no_output",
+    "empty_output",
+    "whitespace_only_output",
+    "incomplete_stream_json",
+    "stream_json_result_failed",
+    "permission_auto_denied",
+)
+
+AGY_PERMISSION_DENIED_RE = re.compile(
+    r"(?:permission\s+(?:was\s+)?auto[- ]?denied|auto[- ]?denied\s+permission|error:\s*permission[_ ]denied)",
+    re.I,
+)
+
+
+def validate_attempt_output(
+    runtime: str,
+    output_format: str,
+    out_path: Path,
+    output_bytes: int,
+    diag: str,
+) -> str | None:
+    """Validate child stdout/output file when exit_code == 0 and not timed_out.
+
+    Returns None on valid output, or an explicit failure reason string to fail closed.
+    """
+    diag_low = diag.lower()
+    jetski_no_output = "jetski: no output produced" in diag_low
+    perm_denied = bool(AGY_PERMISSION_DENIED_RE.search(diag))
+
+    if runtime == "agy" and output_format == "stream-json":
+        if not out_path.is_file() or output_bytes == 0:
+            if jetski_no_output:
+                return "empty_output_jetski_no_output"
+            if perm_denied:
+                return "permission_auto_denied"
+            return "empty_output"
+        try:
+            raw_text = out_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return "empty_output_jetski_no_output" if jetski_no_output else "empty_output"
+        last_result: dict | None = None
+        bad_json = False
+        for line in raw_text.splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                obj = json.loads(stripped)
+            except ValueError:
+                bad_json = True
+                continue
+            if isinstance(obj, dict) and obj.get("event") == "result":
+                last_result = obj
+        if last_result is None:
+            if jetski_no_output:
+                return "empty_output_jetski_no_output"
+            if perm_denied:
+                return "permission_auto_denied"
+            return "incomplete_stream_json"
+        res_body = last_result.get("result")
+        if not isinstance(res_body, dict) or res_body.get("status") != "SUCCESS":
+            if jetski_no_output:
+                return "empty_output_jetski_no_output"
+            return "stream_json_result_failed"
+        resp = res_body.get("response")
+        if not isinstance(resp, str) or not resp.strip():
+            if jetski_no_output:
+                return "empty_output_jetski_no_output"
+            if perm_denied:
+                return "permission_auto_denied"
+            return "empty_output"
+        if jetski_no_output:
+            return "empty_output_jetski_no_output"
+        if bad_json and not resp.strip():
+            return "incomplete_stream_json"
+        return None
+
+    # Text contract: AGY text, Claude, Codex
+    if jetski_no_output:
+        return "empty_output_jetski_no_output"
+    if not out_path.is_file() or output_bytes == 0:
+        return "permission_auto_denied" if perm_denied else "empty_output"
+    try:
+        text = out_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return "empty_output"
+    if not text.strip():
+        return "permission_auto_denied" if perm_denied else "whitespace_only_output"
+    if runtime == "agy" and perm_denied:
+        return "permission_auto_denied"
+    return None
+
+
 def _is_exhausted_text(text: str, markers: tuple[str, ...]) -> bool:
     low = text.lower()
     return any(m in low for m in markers)
@@ -376,7 +470,7 @@ def run_attempt(
     prompt_text: str,
     out_path: Path,
     log_path: Path,
-) -> tuple[int, bool, int, str]:
+) -> tuple[int, bool, int, str, str | None]:
     model = str(route["model"]).strip()
     effort = str(route.get("effort") or "").strip()
     home = str(route["home"]).strip()
@@ -494,7 +588,19 @@ def run_attempt(
                 diag = lf.read().decode("utf-8", errors="replace")
         except OSError:
             diag = ""
-    return exit_code, timed_out, output_bytes, diag
+    failure_reason: str | None = None
+    if timed_out:
+        failure_reason = "timeout"
+    elif exit_code == 0:
+        invalid_reason = validate_attempt_output(runtime, args.output_format, out_path, output_bytes, diag)
+        if invalid_reason is not None:
+            exit_code = 1
+            failure_reason = invalid_reason
+            with open(log_path, "ab") as log_fh:
+                log_fh.write(
+                    f"=== output_invalid runtime={runtime} format={args.output_format} reason={invalid_reason} bytes={output_bytes} ===\n".encode("utf-8")
+                )
+    return exit_code, timed_out, output_bytes, diag, failure_reason
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -590,11 +696,20 @@ def main(argv: list[str] | None = None) -> int:
             account = str(cand_route.get("account") or "").strip()
             home = cand_home
             attempts_run += 1
-            exit_code, timed_out, output_bytes, diag = run_attempt(
+            exit_code, timed_out, output_bytes, diag, failure_reason = run_attempt(
                 runtime, route, args, prompt_path, prompt_text, out_path, log_path
             )
-            if exit_code == 0 or timed_out or args.runtime != "auto" or idx + 1 >= len(candidates):
+            if exit_code == 0 and failure_reason is None:
                 break
+            if timed_out:
+                break
+            if args.runtime != "auto" or idx + 1 >= len(candidates):
+                if failure_reason in EMPTY_OUTPUT_REASONS:
+                    reasons.append(f"{runtime}_{failure_reason}")
+                break
+            if failure_reason in EMPTY_OUTPUT_REASONS:
+                reasons.append(f"{runtime}_{failure_reason}")
+                continue
             if runtime == "claude" and (
                 exit_code == 3
                 or bool(CLAUDE_EXHAUSTION_RE.search(diag))

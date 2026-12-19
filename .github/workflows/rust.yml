@@ -338,6 +338,71 @@ jobs:
               python3 -I -B ci/check-ontology-pr.py --pr-body-env PR_BODY
             fi
           fi
+  python-pg:
+    name: python-pg
+    needs: scope
+    if: needs.scope.outputs.skip == 'false' && needs.scope.outputs.run_rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          # A fixed throwaway value for this disposable container; it holds no data and is gone with the job.
+          POSTGRES_PASSWORD: ont-pg-ci-throwaway
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ needs.scope.outputs.commit }}
+          fetch-depth: ${{ github.event_name != 'pull_request' && github.event_name != 'workflow_dispatch' && 2 || 0 }}
+          persist-credentials: false
+      - name: Verify the pinned commit
+        shell: bash
+        env:
+          PINNED_COMMIT: ${{ needs.scope.outputs.commit }}
+        run: |
+          set -euo pipefail
+          head=$(git rev-parse --verify HEAD)
+          if ! [[ "$PINNED_COMMIT" =~ ^[0-9a-f]{40}$ ]] || [ "$head" != "$PINNED_COMMIT" ]; then
+            echo "commit_differs@.github/workflows/rust.yml: checked out ${head:-none}, scope pinned ${PINNED_COMMIT:-none}" >&2
+            exit 1
+          fi
+      - name: PostgreSQL 17 feed SQL regression tests
+        shell: bash
+        env:
+          AP_REQUIRE_PG_TESTS: '1'
+          ONT_PG_TEST_HOST: '127.0.0.1'
+          ONT_PG_TEST_PORT: '5432'
+          ONT_PG_TEST_USER: postgres
+          ONT_PG_TEST_PASSWORD: ont-pg-ci-throwaway
+          ONT_PG_TEST_DB: postgres
+        run: |
+          set -euo pipefail
+          test -f tests/test_kcpalantir_feed.py
+          if ! command -v psql >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends postgresql-client
+          fi
+          python3 -I -B -m unittest discover -s tests -p test_kcpalantir_feed.py -v 2>&1 | tee "$RUNNER_TEMP/python_pg.log"
+      - name: Fail when PG17 Python tests skipped or ran zero tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          if grep -qE '(^OK \(skipped=|skipped:| \.\.\. skipped)' "$RUNNER_TEMP/python_pg.log"; then
+            echo "python_pg_skipped@.github/workflows/rust.yml: test_kcpalantir_feed.py skipped without reaching PG17" >&2
+            exit 1
+          fi
+          if ! grep -qE '^Ran [1-9][0-9]* tests?' "$RUNNER_TEMP/python_pg.log"; then
+            echo "python_pg_zero_tests@.github/workflows/rust.yml: test_kcpalantir_feed.py executed zero tests" >&2
+            exit 1
+          fi
       - name: Ontology Gates 4-5 (observe-only)
         continue-on-error: true
         shell: bash
@@ -598,7 +663,7 @@ jobs:
     name: rust
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    needs: [scope, engine-tree, python, lint, test, engine, engine-pg]
+    needs: [scope, engine-tree, python, python-pg, lint, test, engine, engine-pg]
     if: always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     steps:
       - name: Require the results decided by scope
@@ -611,6 +676,7 @@ jobs:
           ENGINE_CHANGED: ${{ needs.scope.outputs.engine_changed }}
           ENGINE_TREE_RESULT: ${{ needs.engine-tree.result }}
           PYTHON_RESULT: ${{ needs.python.result }}
+          PYTHON_PG_RESULT: ${{ needs.python-pg.result }}
           LINT_RESULT: ${{ needs.lint.result }}
           TEST_RESULT: ${{ needs.test.result }}
           ENGINE_RESULT: ${{ needs.engine.result }}
@@ -627,6 +693,7 @@ jobs:
             true)
               expect engine-tree "$ENGINE_TREE_RESULT" skipped
               expect python "$PYTHON_RESULT" skipped
+              expect python-pg "$PYTHON_PG_RESULT" skipped
               expect lint "$LINT_RESULT" skipped
               expect test "$TEST_RESULT" skipped
               expect engine "$ENGINE_RESULT" skipped
@@ -647,6 +714,7 @@ jobs:
               esac
               expect engine-tree "$ENGINE_TREE_RESULT" "$rust_result"
               expect python "$PYTHON_RESULT" "$rust_result"
+              expect python-pg "$PYTHON_PG_RESULT" "$rust_result"
               expect lint "$LINT_RESULT" success
               expect test "$TEST_RESULT" "$rust_result"
               expect engine "$ENGINE_RESULT" "$engine_result"

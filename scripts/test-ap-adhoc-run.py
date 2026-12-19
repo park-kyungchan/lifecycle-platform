@@ -70,6 +70,39 @@ if "FAIL_TEST" in prompt_arg:
 if model == "claude-opus-5-5-high" and "OPUS_EXHAUSTED" in prompt_arg:
     sys.stderr.write("quota exhausted\\n")
     sys.exit(1)
+if "AGY_JETSKI_EMPTY" in prompt_arg:
+    sys.stderr.write("jetski: no output produced\\n")
+    sys.exit(0)
+if "AGY_WHITESPACE_ONLY" in prompt_arg:
+    sys.stdout.write("   \\n\\t\\n")
+    sys.exit(0)
+if "AGY_PERM_DENIED" in prompt_arg:
+    sys.stderr.write("error: permission auto-denied for Read\\n")
+    sys.exit(0)
+if "AGY_STREAM_PARTIAL" in prompt_arg:
+    sys.stdout.write('{"event":"init","conversation_id":"c1"}\\n')
+    sys.stdout.write('{"event":"step_update","step_update":{"step_type":"agent_response","step_index":1,"text_delta":"half"}}\\n')
+    sys.exit(0)
+if "AGY_STREAM_FAILED" in prompt_arg:
+    sys.stdout.write('{"event":"init","conversation_id":"c2"}\\n')
+    sys.stdout.write('{"event":"result","result":{"status":"FAILED","error":"boom"}}\\n')
+    sys.exit(0)
+if "AGY_STREAM_EMPTY_RESP" in prompt_arg:
+    sys.stdout.write('{"event":"init","conversation_id":"c3"}\\n')
+    sys.stdout.write('{"event":"result","result":{"status":"SUCCESS","response":"   "}}\\n')
+    sys.exit(0)
+if "AGY_STREAM_OK" in prompt_arg:
+    sys.stdout.write('{"event":"init","conversation_id":"c4"}\\n')
+    sys.stdout.write('{"event":"step_update","step_update":{"step_type":"agent_response","step_index":1,"text_delta":"ok"}}\\n')
+    sys.stdout.write('{"event":"result","result":{"status":"SUCCESS","response":"stream review ok"}}\\n')
+    sys.exit(0)
+if "AGY_MULTIFAIL_STALE" in prompt_arg and model == "claude-opus-5-5-high":
+    sys.stdout.write("stale partial\\n")
+    sys.stderr.write("jetski: no output produced\\n")
+    sys.exit(0)
+if "AGY_MULTIFAIL_STALE" in prompt_arg:
+    sys.stdout.write("clean final agy output\\n")
+    sys.exit(0)
 data = sys.stdin.read()
 assert data == "", f"expected empty DEVNULL stdin, got {data!r}"
 sys.stdout.write(f"agy ok ({model})\\n")
@@ -115,6 +148,12 @@ if "CODEX_STDOUT_QUOTA_NONLIMIT" in prompt:
     sys.stdout.write("reviewing prompt mentioning quota exhaustion handling\\n")
     sys.stderr.write('review quota exceeded handling\\ntry again at next stage\\nReview fixture contains "code": "insufficient_quota".\\n')
     sys.exit(7)
+if "CODEX_EMPTY_OUT" in prompt:
+    sys.stderr.write("codex exited 0 with empty file\\n")
+    sys.exit(0)
+if "CODEX_STALE_THEN_EMPTY" in prompt:
+    # Do not write out_path at all.
+    sys.exit(0)
 with open(out_path, "w", encoding="utf-8") as fh:
     fh.write("codex review ok\\n")
 """
@@ -656,6 +695,94 @@ class ApAdhocRunTest(unittest.TestCase):
         )
         self.assertEqual(r_big.returncode, 2)
         self.assertEqual(json.loads(r_big.stderr)["code"], "prompt_too_large")
+
+    def test_output_validity_guards_stream_json_and_auto_fallback(self):
+        expected_keys = {
+            "trace_id", "task_class", "lane", "runtime", "role", "model", "effort",
+            "account", "session", "started_at", "ended_at", "duration_seconds",
+            "exit_code", "timed_out", "output_bytes", "output_path", "log_path",
+            "fallback_reason",
+        }
+
+        def run_case(trace_id, prompt_text, *, runtime="agy", output_format="text", claude_pick=None, extra=()):
+            p = self.t / f"{trace_id}.md"
+            p.write_text(prompt_text, encoding="utf-8")
+            cmd = [
+                "python3", "-I", str(WRAPPER),
+                "--trace-id", trace_id,
+                "--runtime", runtime,
+                "--task", "review",
+                "--output-format", output_format,
+                "--prompt-file", str(p),
+                "--out", str(self.out),
+                "--runs-dir", str(self.runs),
+                *extra,
+            ]
+            r = subprocess.run(cmd, env=self.env(claude_pick=claude_pick), capture_output=True, text=True)
+            side = json.loads((self.runs / f"{trace_id}.run.json").read_text())
+            want = expected_keys | {"dry_run"} if "--dry-run" in extra else expected_keys
+            self.assertEqual(set(side.keys()), want, f"{trace_id}: {side.keys()}")
+            return r, side
+
+        # 1. Fixed AGY 0-byte + jetski: no output produced -> fails closed (no fallback).
+        r, s = run_case("ov-jetski", "AGY_JETSKI_EMPTY\n")
+        self.assertEqual((r.returncode, s["exit_code"], s["output_bytes"]), (1, 1, 0))
+        self.assertEqual(s["fallback_reason"], "agy_empty_output_jetski_no_output")
+
+        # 2. Fixed AGY whitespace-only text -> fails closed.
+        r, s = run_case("ov-ws", "AGY_WHITESPACE_ONLY\n")
+        self.assertEqual((r.returncode, s["exit_code"]), (1, 1))
+        self.assertEqual(s["fallback_reason"], "agy_whitespace_only_output")
+
+        # 3. Fixed AGY permission auto-denied -> fails closed.
+        r, s = run_case("ov-perm", "AGY_PERM_DENIED\n")
+        self.assertEqual((r.returncode, s["exit_code"]), (1, 1))
+        self.assertEqual(s["fallback_reason"], "agy_permission_auto_denied")
+
+        # 4. AGY stream-json partial step_update only (no terminal result) -> fails closed.
+        r, s = run_case("ov-sj-partial", "AGY_STREAM_PARTIAL\n", output_format="stream-json")
+        self.assertEqual((r.returncode, s["exit_code"]), (1, 1))
+        self.assertEqual(s["fallback_reason"], "agy_incomplete_stream_json")
+
+        # 5. AGY stream-json terminal FAILED -> fails closed.
+        r, s = run_case("ov-sj-failed", "AGY_STREAM_FAILED\n", output_format="stream-json")
+        self.assertEqual((r.returncode, s["exit_code"]), (1, 1))
+        self.assertEqual(s["fallback_reason"], "agy_stream_json_result_failed")
+
+        # 6. AGY stream-json terminal SUCCESS with whitespace-only response -> fails closed.
+        r, s = run_case("ov-sj-empty", "AGY_STREAM_EMPTY_RESP\n", output_format="stream-json")
+        self.assertEqual((r.returncode, s["exit_code"]), (1, 1))
+        self.assertEqual(s["fallback_reason"], "agy_empty_output")
+
+        # 7. AGY stream-json valid SUCCESS -> passes.
+        r, s = run_case("ov-sj-ok", "AGY_STREAM_OK\n", output_format="stream-json")
+        self.assertEqual((r.returncode, s["exit_code"], s["fallback_reason"]), (0, 0, None))
+
+        # 8. --runtime auto fallback when Codex produces empty output -> advances to AGY Opus and succeeds.
+        r, s = run_case("ov-auto-cx", "CODEX_EMPTY_OUT\n", runtime="auto")
+        self.assertEqual((r.returncode, s["runtime"], s["model"]), (0, "agy", "claude-opus-5-5-high"))
+        self.assertEqual(s["fallback_reason"], "claude_pick_exhausted->codex_empty_output")
+        self.assertEqual(self.out.read_text(), "agy ok (claude-opus-5-5-high)\n")
+
+        # 9. Multi-attempt isolation: Codex missing output + AGY Opus jetski empty (with partial stdout) -> final AGY succeeds cleanly.
+        r, s = run_case("ov-auto-multi", "CODEX_STALE_THEN_EMPTY AGY_MULTIFAIL_STALE\n", runtime="auto")
+        self.assertEqual((r.returncode, s["runtime"], s["model"]), (0, "agy", "gemini-4-neon-high"))
+        self.assertEqual(s["fallback_reason"], "claude_pick_exhausted->codex_empty_output->agy_empty_output_jetski_no_output")
+        self.assertEqual(self.out.read_text(), "clean final agy output\n")
+
+        # 10. Final candidate empty output -> fails closed with full chain recorded.
+        r, s = run_case("ov-auto-all-empty", "CODEX_EMPTY_OUT AGY_JETSKI_EMPTY\n", runtime="auto")
+        self.assertEqual((r.returncode, s["exit_code"], s["output_bytes"]), (1, 1, 0))
+        self.assertEqual(
+            s["fallback_reason"],
+            "claude_pick_exhausted->codex_empty_output->agy_empty_output_jetski_no_output->agy_empty_output_jetski_no_output",
+        )
+
+        # 11. Dry-run keeps exact 19 keys (18 base + dry_run) — verify key count delta is strictly dry_run.
+        r, s = run_case("ov-dry-keys", "review\n", extra=("--dry-run",))
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(set(s.keys()), expected_keys | {"dry_run"})
+        self.assertTrue(s["dry_run"])
 
 
 if __name__ == "__main__":

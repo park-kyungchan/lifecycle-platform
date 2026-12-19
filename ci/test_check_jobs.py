@@ -38,8 +38,9 @@ UNIT = RUN + (
 )
 # The steps of ./check's list in their order, as the stand-ins name them.
 ORDER = ["check-content", "github/test_gh.py", "check-host", "check-policy-model-lists", "check-map", "check-spec-trace",
-         "check-citations", "check-schema-use", "check-schema-design", "check-schema-design", "skips", "ci/test_a.py",
-         "ci/test_b.py"]
+         "check-citations", "check-schema-use", "check-schema-design", "check-schema-design", "skips",
+         "tests/test_dashboard_sanitizer.py", "scripts/test-ap-adhoc-run.py", "tests/test_kcpalantir_feed.py",
+         "ci/test_a.py", "ci/test_b.py"]
 SCRIPTS = ["check-content", "check-host", "check-policy-model-lists", "check-map", "check-spec-trace", "check-citations",
            "check-schema-use", "check-schema-design", "skips"]
 
@@ -52,14 +53,16 @@ class CheckJobs(unittest.TestCase):
         self.tmp.mkdir()
         self.log = self.root / "steps.log"
         repo = self.repo = self.root / "repo"
-        for d in ("ci", "scripts", "github", "host/scripts"):
+        for d in ("ci", "scripts", "tests", "github", "host/scripts"):
             (repo / d).mkdir(parents=True)
         shutil.copy2(CHECK, repo / "check")
         (repo / "ci" / "quarantine.py").write_text("")
         for name in SCRIPTS:
             (repo / "ci" / f"{name}.py").write_text(SCRIPT % name)
-        for rel in ("github/test_gh.py", "ci/test_a.py", "ci/test_b.py"):
+        for rel in ("github/test_gh.py", "tests/test_dashboard_sanitizer.py", "tests/test_kcpalantir_feed.py",
+                    "ci/test_a.py", "ci/test_b.py"):
             (repo / rel).write_text(UNIT % rel)
+        (repo / "scripts" / "test-ap-adhoc-run.py").write_text(SCRIPT % "scripts/test-ap-adhoc-run.py")
         # The tests that have a step of their own after the build are no step of the Python list.
         (repo / "ci" / "test_question_set.py").write_text("raise SystemExit('not a Python step')\n")
         for name in ("test-install-content.sh", "test-pc-pull.sh", "test-backup-store.sh", "test-ap-archive.sh"):
@@ -151,8 +154,11 @@ class CheckJobs(unittest.TestCase):
                 self.assertEqual(code, 0, (out, err))
                 self.assertEqual(out[-1], "check: ok (python)")
                 # Step output (standard output and standard error together) is printed to standard output, each whole.
-                stdout_steps = [line for line in out if line.startswith("check-") or line.startswith("ci/") or line.startswith("github/")]
-                self.assertEqual(stdout_steps, [line for line in serial_out if line.startswith(("check-", "ci/", "github/"))])
+                # Strip the unittest `-v` test-id prefix that merges onto stdout in parallel mode (`2>&1`).
+                prefixes = ("check-", "ci/", "github/", "tests/", "scripts/")
+                clean = [re.sub(r"^test_it \([^)]+\) \.\.\. ", "", line) for line in out]
+                stdout_steps = [line for line in clean if line.startswith(prefixes)]
+                self.assertEqual(stdout_steps, [line for line in serial_out if line.startswith(prefixes)])
                 started = self.names(events, "start")
                 self.assertEqual(sorted(started), sorted(ORDER))
                 # Started in the steps' order, as far as the stand-ins' own logs show it: each logs its start after
@@ -174,11 +180,11 @@ class CheckJobs(unittest.TestCase):
         code, out, err, events = self.run_check("python", "--jobs", "4", extra={"JOBS_DELAY": "check-content=0.5"})
         self.assertEqual(code, 0, (out, err))
         # begin, end of a step, then the note it wrote on standard error, are adjacent; the steps follow each other in order.
-        order = [re.match(r"^(\S+): begin$", line).group(1) for line in out if line.endswith(": begin")]
+        order = [re.search(r"(\S+): begin$", line).group(1) for line in out if line.endswith(": begin")]
         self.assertEqual(order[0], "check-content")
         for i, line in enumerate(out):
             if line.endswith(": begin"):
-                name = line.removesuffix(": begin")
+                name = re.search(r"(\S+): begin$", line).group(1)
                 self.assertEqual(out[i + 1], f"{name}: end")
                 self.assertEqual(out[i + 2], f"note on stderr of {name}")
 
@@ -189,8 +195,8 @@ class CheckJobs(unittest.TestCase):
                 args = (mode, "--jobs", "3") if mode != "all" else ("--jobs", "3")
                 code, out, err, events = self.run_check(*args, extra={"JOBS_FAIL": "check-host,ci/test_a.py,check-content"})
                 self.assertEqual(code, 1, (out, err))
-                self.assertEqual(len(self.names(events, "start")), 13)
-                self.assertEqual(len(self.names(events, "end")), 13)
+                self.assertEqual(len(self.names(events, "start")), 16)
+                self.assertEqual(len(self.names(events, "end")), 16)
                 self.assertEqual(err[-3:], [
                     "python_step_failed@check: python3 -I -B ci/check-content.py",
                     "python_step_failed@check: python3 -I -B ci/check-host.py",
@@ -231,13 +237,15 @@ class CheckJobs(unittest.TestCase):
             code, out, err, events = self.run_check(*args)
             self.assertEqual(code, 0, (out, err))
             self.assertNotIn("check-policy-model-lists", self.names(events, "start"))
-            self.assertEqual(len(events), 24)
+            self.assertEqual(len(events), 30)
 
     # spec: specs/ap/check.md#R42
     def test_the_python_steps_are_one_list_in_check(self):
         text = CHECK.read_text(encoding="utf-8")
         for step in ("ci/check-content.py", "ci/check-host.py", "ci/check-map.py", "ci/check-spec-trace.py",
-                     "ci/check-citations.py", "ci/check-schema-use.py", "ci/skips.py declared", "-s github -p"):
+                     "ci/check-citations.py", "ci/check-schema-use.py", "ci/skips.py declared", "-s github -p",
+                     "-s tests -p test_dashboard_sanitizer.py", "scripts/test-ap-adhoc-run.py",
+                     "-s tests -p test_kcpalantir_feed.py"):
             self.assertEqual(len(re.findall(r"^python3 -I -B .*" + re.escape(step), text, re.M)), 1, step)
         self.assertEqual(len(re.findall(r"^python_step_list\(\)", text, re.M)), 1)
         self.assertRegex(text, r'(?m)^after_build="')

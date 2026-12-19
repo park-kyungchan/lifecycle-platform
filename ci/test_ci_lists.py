@@ -252,9 +252,11 @@ class CiShardListsTest(unittest.TestCase):
         self.assertIn("shared-key: test-${{ matrix.shard }}", test_job)
         self.assertIn("run: ./check test --shard ${{ matrix.shard }}", test_job)
         rust_job = "\n".join(jobs["rust"])
-        self.assertIn("    needs: [scope, engine-tree, python, lint, test, engine, engine-pg]", rust_job)
+        self.assertIn("    needs: [scope, engine-tree, python, python-pg, lint, test, engine, engine-pg]", rust_job)
         self.assertIn("TEST_RESULT: ${{ needs.test.result }}", rust_job)
         self.assertIn('expect test "$TEST_RESULT" "$rust_result"', rust_job)
+        self.assertIn("PYTHON_PG_RESULT: ${{ needs.python-pg.result }}", rust_job)
+        self.assertIn('expect python-pg "$PYTHON_PG_RESULT" "$rust_result"', rust_job)
 
     # spec: specs/ap/ci.md#R2
     def test_validate_shards_rejects_missing_duplicate_and_mismatched_entries(self):
@@ -1003,6 +1005,19 @@ class WorkflowDraftAndScopeTest(unittest.TestCase):
         self.assertNotIn("shard", python_job)
         self.assertFalse((REPO / "ci" / "python-shards.json").exists())
 
+    # spec: specs/ap/ci.md#R13
+    def test_python_pg_job_runs_feed_tests_against_pg17_and_fails_on_skip(self):
+        pg_job = "\n".join(self.jobs["python-pg"])
+        self.assertIn("needs.scope.outputs.run_rust == 'true'", pg_job)
+        self.assertIn("image: pgvector/pgvector:pg17", pg_job)
+        self.assertIn("AP_REQUIRE_PG_TESTS: '1'", pg_job)
+        self.assertIn("python3 -I -B -m unittest discover -s tests -p test_kcpalantir_feed.py -v", pg_job)
+        self.assertIn("python_pg_skipped@.github/workflows/rust.yml", pg_job)
+        self.assertIn("python_pg_zero_tests@.github/workflows/rust.yml", pg_job)
+        rust_job = "\n".join(self.jobs["rust"])
+        self.assertIn('expect python-pg "$PYTHON_PG_RESULT" skipped', rust_job)
+        self.assertIn('expect python-pg "$PYTHON_PG_RESULT" "$rust_result"', rust_job)
+
     # spec: specs/ap/ci.md#R3
     def test_test_scope_step_skips_only_no_test_paths_with_valid_base(self):
         script = extract_test_scope_script(self.text)
@@ -1224,7 +1239,7 @@ class WorkflowMarkedRunTest(unittest.TestCase):
                         ctx = dict(ctx_for(event, draft=False), **{"needs.scope.outputs.commit": pin})
                         self.assertEqual(gha_eval(ref, ctx), pin, event)
                     self.assertEqual(steps[i + 1][0], "      - name: Verify the pinned commit")
-        self.assertEqual(checkouts, 7)
+        self.assertEqual(checkouts, 8)
 
     # spec: specs/ap/ci.md#R10
     def test_scope_outputs_the_commit_it_checked_out_for_every_event_and_later_jobs_fail_on_another(self):
@@ -1271,7 +1286,7 @@ class WorkflowMarkedRunTest(unittest.TestCase):
                     r = run_verify(bad)
                     self.assertNotEqual(r.returncode, 0)
                     self.assertIn("commit_differs", r.stderr)
-        for name in ("engine-tree", "python", "lint", "test", "engine", "engine-pg"):
+        for name in ("engine-tree", "python", "python-pg", "lint", "test", "engine", "engine-pg"):
             self.assertEqual(step_script(self.jobs[name], "Verify the pinned commit"), verify, name)
 
     # spec: specs/ap/ci.md#R10
