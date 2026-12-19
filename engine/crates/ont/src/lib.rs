@@ -30,6 +30,7 @@ pub mod index;
 mod input;
 pub mod log;
 pub mod mcp;
+pub mod pg_ddl;
 pub mod principal;
 pub mod refusal;
 pub mod render;

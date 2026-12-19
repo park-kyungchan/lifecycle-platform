@@ -69,6 +69,7 @@ struct Cli {
     /// Standard input is a terminal: a command that reads a JSON request
     /// from it is refused before the read (`specs/ont/cli.md` R16).
     stdin_terminal: bool,
+    pg_ddl: crate::pg_ddl::PgDdlArgs,
 }
 
 impl Cli {
@@ -133,6 +134,7 @@ fn parse_args(args: &[String]) -> Result<Cli, Refusal> {
         markdown: false,
         accepted_by: None,
         stdin_terminal: false,
+        pg_ddl: Default::default(),
     };
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -152,9 +154,9 @@ fn parse_args(args: &[String]) -> Result<Cli, Refusal> {
                 cli.store_given = true;
             }
             "--sql-store" => {
-                cli.sql_store = Some(PathBuf::from(
-                    it.next().ok_or_else(|| invalid_argument("--sql-store"))?,
-                ));
+                let p = PathBuf::from(it.next().ok_or_else(|| invalid_argument("--sql-store"))?);
+                cli.pg_ddl.sql_store = Some(p.clone());
+                cli.sql_store = Some(p);
             }
             "--now" => {
                 let v = it.next().ok_or_else(|| invalid_argument("--now"))?;
@@ -254,6 +256,117 @@ fn parse_args(args: &[String]) -> Result<Cli, Refusal> {
                         .clone(),
                 );
             }
+            "--domain" => {
+                cli.pg_ddl.domain = Some(
+                    it.next()
+                        .ok_or_else(|| invalid_argument("--domain"))?
+                        .clone(),
+                );
+            }
+            "--all-domains" => cli.pg_ddl.all_domains = true,
+            "--pg-socket-dir" => {
+                cli.pg_ddl.pg_socket_dir = Some(
+                    it.next()
+                        .ok_or_else(|| invalid_argument("--pg-socket-dir"))?
+                        .clone(),
+                );
+            }
+            "--pg-port" => {
+                let v = it.next().ok_or_else(|| invalid_argument("--pg-port"))?;
+                let p =
+                    v.parse::<u16>().ok().filter(|p| *p >= 1).ok_or_else(|| {
+                        crate::usage::invalid("--pg-port", "integer in 1..=65535")
+                    })?;
+                cli.pg_ddl.pg_port = Some(p);
+            }
+            "--pg-database" => {
+                cli.pg_ddl.pg_database = Some(
+                    it.next()
+                        .ok_or_else(|| invalid_argument("--pg-database"))?
+                        .clone(),
+                );
+            }
+            "--pg-user" => {
+                cli.pg_ddl.pg_user = Some(
+                    it.next()
+                        .ok_or_else(|| invalid_argument("--pg-user"))?
+                        .clone(),
+                );
+            }
+            "--pg-schema" => {
+                cli.pg_ddl.pg_schema = Some(
+                    it.next()
+                        .ok_or_else(|| invalid_argument("--pg-schema"))?
+                        .clone(),
+                );
+            }
+            "--reader-role" => {
+                cli.pg_ddl.reader_role = Some(
+                    it.next()
+                        .ok_or_else(|| invalid_argument("--reader-role"))?
+                        .clone(),
+                );
+            }
+            "--expect-legacy" => cli.pg_ddl.expect_legacy = true,
+            "--mode" => {
+                let v = it.next().ok_or_else(|| invalid_argument("--mode"))?;
+                if !matches!(v.as_str(), "phased" | "atomic") {
+                    return Err(crate::usage::invalid("--mode", "phased or atomic"));
+                }
+                cli.pg_ddl.mode = Some(v.clone());
+            }
+            "--batch-size" => {
+                let v = it.next().ok_or_else(|| invalid_argument("--batch-size"))?;
+                let n = v
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| (1..=5_000).contains(n))
+                    .ok_or_else(|| crate::usage::invalid("--batch-size", "integer in 1..=5000"))?;
+                cli.pg_ddl.batch_size = Some(n);
+            }
+            "--batch-sleep-ms" => {
+                let v = it
+                    .next()
+                    .ok_or_else(|| invalid_argument("--batch-sleep-ms"))?;
+                let n = v
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|n| *n <= 5_000)
+                    .ok_or_else(|| {
+                        crate::usage::invalid("--batch-sleep-ms", "integer in 0..=5000")
+                    })?;
+                cli.pg_ddl.batch_sleep_ms = Some(n);
+            }
+            "--verified-backup" => {
+                cli.pg_ddl.verified_backup = Some(PathBuf::from(
+                    it.next()
+                        .ok_or_else(|| invalid_argument("--verified-backup"))?,
+                ));
+            }
+            "--allow-unverified-restore" => cli.pg_ddl.allow_unverified_restore = true,
+            "--clear-rollback-hold" => cli.pg_ddl.clear_rollback_hold = true,
+            "--lock-timeout-ms" => {
+                let v = it
+                    .next()
+                    .ok_or_else(|| invalid_argument("--lock-timeout-ms"))?;
+                let n = v
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|n| (100..=60_000).contains(n))
+                    .ok_or_else(|| {
+                        crate::usage::invalid("--lock-timeout-ms", "integer in 100..=60000")
+                    })?;
+                cli.pg_ddl.lock_timeout_ms = Some(n);
+            }
+            "--dry-run" => cli.pg_ddl.dry_run = true,
+            "--target" => {
+                let v = it.next().ok_or_else(|| invalid_argument("--target"))?;
+                if v != "legacy-fields-v0" {
+                    return Err(crate::usage::invalid("--target", "legacy-fields-v0"));
+                }
+                cli.pg_ddl.target = Some(v.clone());
+            }
+            "--drop-column" => cli.pg_ddl.drop_column = true,
             "--version" => cli.version = true,
             "--help" | "-h" => cli.help = true,
             _ if arg.starts_with("--") => return Err(invalid_argument(arg)),
@@ -280,9 +393,8 @@ fn reads_request(cli: &Cli, command: crate::usage::Command) -> bool {
         Describe | Get | Search | Around | Aggregate | Log | ActionList | ActionValidate
         | ActionApply | ActionBatch | Scenario | Fn => true,
         Render => cli.render_options.is_empty() && cli.render_args.is_empty(),
-        SchemaCheck | SchemaInstall | SchemaPlan | SchemaGen | Backup | Index | Mcp | Serve => {
-            false
-        }
+        SchemaCheck | SchemaInstall | SchemaPlan | SchemaGen | Backup | Index | Mcp | Serve
+        | PgCheckDdl | PgRefreshDdl | PgRollbackDdl => false,
     }
 }
 
@@ -604,6 +716,9 @@ fn dispatch_command(
                 dir,
             );
         }
+        PgCheckDdl => return crate::pg_ddl::run_check(&cli.pg_ddl),
+        PgRefreshDdl => return crate::pg_ddl::run_refresh(&cli.pg_ddl),
+        PgRollbackDdl => return crate::pg_ddl::run_rollback(&cli.pg_ddl),
         // `run` answers these three before `dispatch`.
         SchemaGen | Mcp | Serve => return Err(invalid_argument("command").into()),
     };
@@ -773,6 +888,22 @@ pub fn run_from(
             r = crate::usage::attach_command_hint_refusal(cmd, r);
         }
         return render(Err(r.into()), 0);
+    }
+    if cli.now.is_some()
+        && let Ok(cmd) = crate::usage::resolve(&cli.command)
+        && !crate::usage::allows(cmd, "--now")
+    {
+        return render(
+            Err(crate::usage::attach_command_hint_refusal(
+                cmd,
+                crate::usage::invalid(
+                    "--now",
+                    "option must be used with its command listed by ont help",
+                ),
+            )
+            .into()),
+            0,
+        );
     }
     if cli.now.is_some() && !cli.store_given && cli.sql_store.is_none() {
         return render(
@@ -1126,6 +1257,12 @@ mod tests {
                         "--now" | "--expect-blocks" => "0",
                         "--door-assertion-fd" => "3",
                         "--arg" => "name=value",
+                        "--pg-port" => "5432",
+                        "--mode" => "phased",
+                        "--batch-size" => "200",
+                        "--batch-sleep-ms" => "0",
+                        "--lock-timeout-ms" => "5000",
+                        "--target" => "legacy-fields-v0",
                         _ => "value",
                     }
                     .into(),

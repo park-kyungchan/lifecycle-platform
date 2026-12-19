@@ -148,6 +148,7 @@ pub(crate) struct SshCall<'a> {
 }
 
 /// A refusal: its code and its `detail`.
+#[derive(Debug)]
 struct No(&'static str, Value);
 type Step<T> = Result<T, No>;
 fn store_unreadable(store: Value) -> No {
@@ -1213,7 +1214,15 @@ fn deliver(s: &mut impl System, c: &mut Call) -> Step<()> {
             }
             c.scripts_at = Some((tip.clone(), tip.clone()));
             c.pair_installed = Some((tip, None));
-            c.rec["end"] = json!("current");
+            // F4-2 + Bootstrap Tick 3: never early-return "current" before checking PG DDL state.
+            // Note: from == tip does NOT reinstall the engine when engine_at() != pin, respecting ont-rollback.
+            match pg_ddl_step(s, c, PgDdlStage::Activate)? {
+                PgDdlOutcome::Activated => c.rec["end"] = json!("ddl_activated"),
+                PgDdlOutcome::NotConfigured
+                | PgDdlOutcome::Current
+                | PgDdlOutcome::HeldLegacy
+                | PgDdlOutcome::NoOp => c.rec["end"] = json!("current"),
+            }
             return Ok(());
         }
         Some(v) => v,
@@ -1292,6 +1301,9 @@ fn deliver(s: &mut impl System, c: &mut Call) -> Step<()> {
     }
     roles_step(s, c, &tip)?;
     if let (true, Some(to_v), Some(from_v)) = (higher, to_v, from_v) {
+        // F4-3: clear any intermediate PG DDL phase BEFORE schema_step() so
+        // store_busy cannot wedge delivery after a crash during backfill.
+        let _ = pg_ddl_step(s, c, PgDdlStage::PreSchema)?;
         schema_step(s, c, &from, &tip, from_v, to_v)?;
     }
     // 8. The attempt, applied before any installer.
@@ -1438,6 +1450,14 @@ fn deliver_pair(
     // read; 12. the index again.
     let mut code = first_code(&ran[..ran.len().min(2)]);
     if outcome == "installed" {
+        // Activate/verify PG DDL before closing the pair attempt as installed.
+        if let Err(e) = pg_ddl_step(s, c, PgDdlStage::Activate) {
+            let p =
+                json!({"install": c.rec["install"], "outcome": "failed", "to": to, "code": e.0});
+            close(s, c, &format!("ap.{tip}.{attempt}"), p, h);
+            c.rec["index"]["after"] = json!(index(s, c));
+            return Err(e);
+        }
         c.pair_installed = Some((tip.clone(), Some(from.clone())));
         c.scripts_at = Some((from.clone(), tip.clone()));
         let units = units(s, c, &from, &tip, false);
@@ -1711,6 +1731,12 @@ fn engine_dead(s: &mut impl System, c: &mut Call) -> Step<bool> {
         };
         let p = json!({"install": a["id"], "outcome": outcome, "to": to, "code": first_code(&ran)});
         close(s, c, &request, p, (kept, None));
+        if outcome == "failed_restored"
+            && has_pg_backend(s, &pg_store_dir(c))
+            && !ont_supports_pg_ddl(s, c)
+        {
+            c.rec["pg_ddl_readback"] = json!({"mode": "legacy_smoke"});
+        }
         (c.rec["closed"], c.rec["attempt"], c.rec["from"]) = (
             json!({"install": a["id"], "outcome": outcome}),
             field(a, "attempt").clone(),
@@ -1978,6 +2004,466 @@ fn resolve_schema_accepted_by(
 /// The schema from `from` up to T's `to`: plan first, verify breaking acceptance before any effect,
 /// then the backup, the marker when T holds `ontology/migrate`, the install, the read back, the
 /// migration (R44).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PgDdlStage {
+    /// F4-3: clear intermediate DDL phases (`backfilling`, `validating_not_null`,
+    /// `swapping`, `rolling_back`) before `schema_step()`.
+    PreSchema,
+    /// Full activation / drift-check / `held_legacy` handling.
+    Activate,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PgDdlOutcome {
+    NotConfigured,
+    Current,
+    HeldLegacy,
+    Activated,
+    NoOp,
+}
+
+/// F4-2: Exact capability probe matching `pg check-ddl` in `ont help`.
+fn ont_supports_pg_ddl(s: &mut impl System, c: &Call) -> bool {
+    let ont = format!("{}/ont", c.ont_dir);
+    let Some(out) = run(s, &ont, args(&["help"]), 10_000) else {
+        return false;
+    };
+    help_lists_pg_check_ddl(&out)
+}
+
+pub(crate) fn help_lists_pg_check_ddl(help_stdout: &str) -> bool {
+    if let Ok(v) = serde_json::from_str::<Value>(help_stdout)
+        && let Some(cmds) = v.get("commands").and_then(Value::as_array)
+    {
+        return cmds
+            .iter()
+            .any(|c| c.get("command").and_then(Value::as_str) == Some("pg check-ddl"));
+    }
+    help_stdout
+        .split(['"', '\'', '\n', '\r', ','])
+        .any(|tok| tok.trim() == "pg check-ddl")
+}
+
+fn pg_store_dir(c: &Call) -> String {
+    var(&c.env, "ONT_STORE_DIR", "/var/lib/ontology-platform/ont/v2")
+}
+
+fn has_pg_backend(s: &impl System, store_dir: &str) -> bool {
+    let path = format!("{store_dir}/backend.json");
+    let Ok(bytes) = s.read(&path) else {
+        return false;
+    };
+    serde_json::from_slice::<Value>(&bytes)
+        .ok()
+        .and_then(|v| v.get("backend").and_then(Value::as_str).map(str::to_string))
+        .as_deref()
+        == Some("postgresql")
+}
+
+struct PgDomainSpec {
+    domain: &'static str,
+    database: &'static str,
+    pg_schema: &'static str,
+    reader_role: Option<&'static str>,
+}
+
+fn pg_ddl_domains(s: &mut impl System, _c: &Call, _store_dir: &str) -> Vec<PgDomainSpec> {
+    // Always manage `work`; include `corpus` when present in `corpus` DB.
+    let mut domains = vec![PgDomainSpec {
+        domain: "work",
+        database: "corpus",
+        pg_schema: "work",
+        reader_role: None,
+    }];
+    let check_corpus = run(
+        s,
+        "docker",
+        args(&[
+            "exec",
+            "--user",
+            "postgres",
+            "ap-pg",
+            "psql",
+            "-U",
+            "postgres",
+            "-d",
+            "corpus",
+            "-At",
+            "-c",
+            "SELECT 1 FROM pg_namespace WHERE nspname = 'corpus'",
+        ]),
+        15_000,
+    );
+    if check_corpus.is_some_and(|out| out.trim() == "1") {
+        domains.push(PgDomainSpec {
+            domain: "corpus",
+            database: "corpus",
+            pg_schema: "corpus",
+            reader_role: Some("corpus_reader"),
+        });
+    }
+    domains
+}
+
+fn run_ont_pg(
+    s: &mut impl System,
+    c: &Call,
+    store_dir: &str,
+    spec: &PgDomainSpec,
+    subcmd: &[&str],
+    timeout_ms: u64,
+) -> Option<String> {
+    if spec.domain == "corpus" {
+        let img = run(
+            s,
+            "docker",
+            args(&["inspect", "ap-pg", "--format", "{{.Config.Image}}"]),
+            15_000,
+        )?
+        .trim()
+        .to_owned();
+        if img.is_empty() {
+            return None;
+        }
+        let ont_mount = format!("{}/ont:/usr/local/bin/ont:ro", c.ont_dir);
+        let mut cmd = vec![
+            "run".to_owned(),
+            "--rm".to_owned(),
+            "--network".to_owned(),
+            "none".to_owned(),
+            "--user".to_owned(),
+            "999:999".to_owned(),
+            "-v".to_owned(),
+            "/run/ap-pg/socket:/var/run/postgresql".to_owned(),
+            "-v".to_owned(),
+            ont_mount,
+            "-v".to_owned(),
+            "/var/lib/agent-platform/pg/ddl-backups:/var/lib/agent-platform/pg/ddl-backups:ro"
+                .to_owned(),
+            img,
+            "/usr/local/bin/ont".to_owned(),
+            "pg".to_owned(),
+        ];
+        for part in subcmd {
+            cmd.push((*part).to_owned());
+        }
+        cmd.extend([
+            "--pg-socket-dir".to_owned(),
+            "/var/run/postgresql".to_owned(),
+            "--pg-port".to_owned(),
+            "5432".to_owned(),
+            "--pg-database".to_owned(),
+            spec.database.to_owned(),
+            "--pg-user".to_owned(),
+            "postgres".to_owned(),
+            "--pg-schema".to_owned(),
+            spec.pg_schema.to_owned(),
+            "--domain".to_owned(),
+            spec.domain.to_owned(),
+        ]);
+        if let Some(rr) = spec.reader_role {
+            cmd.extend(["--reader-role".to_owned(), rr.to_owned()]);
+        }
+        run(s, "docker", cmd, timeout_ms)
+    } else {
+        let ont = format!("{}/ont", c.ont_dir);
+        let mut cmd = vec!["pg".to_owned()];
+        for part in subcmd {
+            cmd.push((*part).to_owned());
+        }
+        cmd.extend([
+            "--sql-store".to_owned(),
+            store_dir.to_owned(),
+            "--domain".to_owned(),
+            spec.domain.to_owned(),
+        ]);
+        run(s, &ont, cmd, timeout_ms)
+    }
+}
+
+fn ap_pg_backup_and_verify(
+    s: &mut impl System,
+    c: &Call,
+    database: &str,
+    pg_schema: &str,
+) -> Step<(String, String)> {
+    let script = format!("{}/scripts/ap-pg", c.clone);
+    let dump_out = run(
+        s,
+        "/usr/bin/python3",
+        args(&[
+            "-I",
+            "-B",
+            &script,
+            "dump-domain",
+            "--database",
+            database,
+            "--schema",
+            pg_schema,
+        ]),
+        600_000,
+    )
+    .ok_or_else(|| {
+        No(
+            "pg_ddl_failed",
+            json!({"step": "dump-domain", "schema": pg_schema}),
+        )
+    })?;
+    let dump_json: Value = serde_json::from_str(dump_out.lines().last().unwrap_or_default())
+        .map_err(|_| {
+            No(
+                "pg_ddl_failed",
+                json!({"step": "dump-domain-json", "schema": pg_schema}),
+            )
+        })?;
+    let dump_file = dump_json
+        .get("file")
+        .and_then(Value::as_str)
+        .filter(|_| dump_json.get("ok") == Some(&json!(true)))
+        .ok_or_else(|| {
+            No(
+                "pg_ddl_failed",
+                json!({"step": "dump-domain", "out": dump_json}),
+            )
+        })?
+        .to_owned();
+    let verify_out = run(
+        s,
+        "/usr/bin/python3",
+        args(&[
+            "-I",
+            "-B",
+            &script,
+            "verify-dump",
+            "--file",
+            &dump_file,
+            "--database",
+            database,
+            "--schema",
+            pg_schema,
+            "--verify-restore",
+        ]),
+        900_000,
+    )
+    .ok_or_else(|| {
+        No(
+            "pg_ddl_failed",
+            json!({"step": "verify-dump", "schema": pg_schema}),
+        )
+    })?;
+    let verify_json: Value = serde_json::from_str(verify_out.lines().last().unwrap_or_default())
+        .map_err(|_| {
+            No(
+                "pg_ddl_failed",
+                json!({"step": "verify-dump-json", "schema": pg_schema}),
+            )
+        })?;
+    let manifest = verify_json
+        .get("manifest")
+        .and_then(Value::as_str)
+        .filter(|_| {
+            verify_json.get("ok") == Some(&json!(true))
+                && verify_json.get("staging_restore_verified") == Some(&json!(true))
+        })
+        .ok_or_else(|| {
+            No(
+                "pg_ddl_failed",
+                json!({"step": "verify-dump", "out": verify_json}),
+            )
+        })?
+        .to_owned();
+    let dump_sha = verify_json
+        .get("dump_sha256")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    Ok((manifest, dump_sha))
+}
+
+fn pg_ddl_step(s: &mut impl System, c: &mut Call, stage: PgDdlStage) -> Step<PgDdlOutcome> {
+    let store_dir = pg_store_dir(c);
+    if !has_pg_backend(s, &store_dir) {
+        return Ok(PgDdlOutcome::NotConfigured);
+    }
+    // F4-2: Check ont capability BEFORE making ANY `ont pg` call.
+    if !ont_supports_pg_ddl(s, c) {
+        c.rec["pg_ddl"] = json!({
+            "result": "held_legacy",
+            "mode": "engine_lacks_pg",
+            "readback": "legacy_smoke",
+        });
+        return Ok(PgDdlOutcome::HeldLegacy);
+    }
+    let domains = pg_ddl_domains(s, c, &store_dir);
+    let mut results = Vec::new();
+    let mut any_activated = false;
+    let mut any_held = false;
+    for spec in &domains {
+        let chk_out =
+            run_ont_pg(s, c, &store_dir, spec, &["check-ddl"], 30_000).ok_or_else(|| {
+                No(
+                    "pg_ddl_failed",
+                    json!({"step": "check-ddl", "domain": spec.domain}),
+                )
+            })?;
+        let chk: Value =
+            serde_json::from_str(chk_out.lines().last().unwrap_or_default()).map_err(|_| {
+                No(
+                    "pg_ddl_failed",
+                    json!({"step": "check-ddl-json", "domain": spec.domain}),
+                )
+            })?;
+        let phase = chk
+            .get("phase")
+            .and_then(Value::as_str)
+            .unwrap_or("legacy_v0");
+        let ok = chk.get("ok").and_then(Value::as_bool).unwrap_or(false);
+        let held = chk
+            .get("hold_auto_reactivate")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        // Trigger `pg_ddl_step` rollback resume in BOTH `PreSchema` AND `Activate` stages (`F4-3`).
+        if phase == "rolling_back" {
+            let rb_out = run_ont_pg(
+                s,
+                c,
+                &store_dir,
+                spec,
+                &["rollback-ddl", "--target", "legacy-fields-v0"],
+                600_000,
+            )
+            .ok_or_else(|| {
+                No(
+                    "pg_ddl_failed",
+                    json!({"step": "rollback-resume", "domain": spec.domain}),
+                )
+            })?;
+            let leg_out = run_ont_pg(
+                s,
+                c,
+                &store_dir,
+                spec,
+                &["check-ddl", "--expect-legacy"],
+                30_000,
+            )
+            .ok_or_else(|| {
+                No(
+                    "pg_ddl_failed",
+                    json!({"step": "rollback-readback", "domain": spec.domain}),
+                )
+            })?;
+            let leg: Value = serde_json::from_str(leg_out.lines().last().unwrap_or_default())
+                .map_err(|_| {
+                    No(
+                        "pg_ddl_failed",
+                        json!({"step": "rollback-readback-json", "domain": spec.domain}),
+                    )
+                })?;
+            if leg.get("ok").and_then(Value::as_bool) != Some(true) {
+                return Err(No(
+                    "pg_ddl_failed",
+                    json!({"step": "rollback-readback", "domain": spec.domain, "out": leg}),
+                ));
+            }
+            results.push(json!({"domain": spec.domain, "result": "rollback_resumed", "out": rb_out.lines().last()}));
+            any_activated = true;
+            continue;
+        }
+        if stage == PgDdlStage::PreSchema
+            && !matches!(phase, "backfilling" | "validating_not_null" | "swapping")
+        {
+            continue;
+        }
+        // Fall through to finish intermediate forward migration to active via verified backup.
+        if phase == "rolled_back" && held {
+            any_held = true;
+            results.push(json!({"domain": spec.domain, "result": "held_legacy", "phase": phase}));
+            continue;
+        }
+        if ok && phase == "active" {
+            results.push(json!({"domain": spec.domain, "result": "current", "phase": phase, "ddl_digest": chk["installed_ddl_digest"]}));
+            continue;
+        }
+        let (manifest, dump_sha) = ap_pg_backup_and_verify(s, c, spec.database, spec.pg_schema)?;
+        let ref_out = run_ont_pg(
+            s,
+            c,
+            &store_dir,
+            spec,
+            &["refresh-ddl", "--verified-backup", &manifest],
+            1_800_000,
+        )
+        .ok_or_else(|| {
+            No(
+                "pg_ddl_failed",
+                json!({"step": "refresh-ddl", "domain": spec.domain}),
+            )
+        })?;
+        let ref_json: Value = serde_json::from_str(ref_out.lines().last().unwrap_or_default())
+            .map_err(|_| {
+                No(
+                    "pg_ddl_failed",
+                    json!({"step": "refresh-ddl-json", "domain": spec.domain}),
+                )
+            })?;
+        if ref_json.get("status").and_then(Value::as_str) != Some("ok") {
+            return Err(No(
+                "pg_ddl_failed",
+                json!({"step": "refresh-ddl", "domain": spec.domain, "out": ref_json}),
+            ));
+        }
+        // Independent readback check.
+        let post_out =
+            run_ont_pg(s, c, &store_dir, spec, &["check-ddl"], 30_000).ok_or_else(|| {
+                No(
+                    "pg_ddl_failed",
+                    json!({"step": "post-check-ddl", "domain": spec.domain}),
+                )
+            })?;
+        let post: Value = serde_json::from_str(post_out.lines().last().unwrap_or_default())
+            .map_err(|_| {
+                No(
+                    "pg_ddl_failed",
+                    json!({"step": "post-check-ddl-json", "domain": spec.domain}),
+                )
+            })?;
+        if post.get("ok").and_then(Value::as_bool) != Some(true) {
+            return Err(No(
+                "pg_ddl_failed",
+                json!({"step": "post-check-ddl", "domain": spec.domain, "out": post}),
+            ));
+        }
+        any_activated = true;
+        results.push(json!({
+            "domain": spec.domain,
+            "result": "activated",
+            "from_phase": phase,
+            "to_phase": "active",
+            "ddl_digest": ref_json["ddl_digest"],
+            "backup_manifest": manifest,
+            "backup_sha256": dump_sha,
+            "elapsed_ms": ref_json["elapsed_ms"],
+        }));
+    }
+    if stage == PgDdlStage::PreSchema {
+        if !results.is_empty() {
+            c.rec["pg_ddl_pre_schema"] = json!(results);
+        }
+        return Ok(PgDdlOutcome::NoOp);
+    }
+    c.rec["pg_ddl"] = json!({
+        "status": if any_activated { "activated" } else if any_held { "held_legacy" } else { "current" },
+        "domains": results,
+    });
+    Ok(if any_activated {
+        PgDdlOutcome::Activated
+    } else if any_held {
+        PgDdlOutcome::HeldLegacy
+    } else {
+        PgDdlOutcome::Current
+    })
+}
+
 fn schema_step(
     s: &mut impl System,
     c: &mut Call,
@@ -4924,4 +5410,240 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
     };
     let _ = writeln!(std::io::stdout(), "{rec}");
     ExitCode::from(exit)
+}
+
+#[cfg(test)]
+mod pg_ddl_tests {
+    use super::*;
+    use crate::host::{Answer, Reply};
+    use std::collections::VecDeque;
+
+    struct FakePg {
+        has_pg_backend: bool,
+        ont_help: String,
+        responses: VecDeque<Answer>,
+        calls: Vec<(String, Vec<String>)>,
+    }
+
+    impl System for FakePg {
+        fn call(&mut self, program: &str, args: &[String], _input: &Value, _ms: u64) -> Answer {
+            self.calls.push((program.to_owned(), args.to_vec()));
+            if program.ends_with("/ont") && args == ["help"] {
+                return Ok(Reply {
+                    success: true,
+                    exit: Some(0),
+                    bytes: self.ont_help.as_bytes().to_vec(),
+                    stdout: self.ont_help.as_bytes().to_vec(),
+                });
+            }
+            if program == "docker" && args.iter().any(|a| a.contains("pg_namespace")) {
+                return Ok(Reply {
+                    success: true,
+                    exit: Some(0),
+                    bytes: b"0\n".to_vec(),
+                    stdout: b"0\n".to_vec(),
+                });
+            }
+            self.responses.pop_front().unwrap_or_else(|| {
+                Ok(Reply {
+                    success: false,
+                    exit: Some(1),
+                    bytes: format!("unexpected call: {program} {args:?}").into_bytes(),
+                    stdout: Vec::new(),
+                })
+            })
+        }
+
+        fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
+            if path.ends_with("/backend.json") && self.has_pg_backend {
+                return Ok(br#"{"backend":"postgresql"}"#.to_vec());
+            }
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+        }
+    }
+
+    fn ok_out(s: &str) -> Answer {
+        Ok(Reply {
+            success: true,
+            exit: Some(0),
+            bytes: s.as_bytes().to_vec(),
+            stdout: s.as_bytes().to_vec(),
+        })
+    }
+
+    fn fake_call(r: &Value) -> Call<'_> {
+        Call {
+            r,
+            state: "/tmp/st".into(),
+            clone: "/tmp/repo".into(),
+            dir: "/tmp/bin".into(),
+            backup: "/tmp/bk".into(),
+            dst: "/tmp/dst".into(),
+            bk: "/tmp/dbk".into(),
+            env: vec![("ONT_STORE_DIR".into(), "/tmp/store".into())],
+            rec: record(),
+            by: Value::Null,
+            lock: None,
+            units: "/tmp/units".into(),
+            sums: RefCell::new(HashMap::new()),
+            ont_dir: "/tmp/ont".into(),
+            ont_state: "/tmp/ont-st".into(),
+            etc: None,
+            etc_same: false,
+            pc: None,
+            pc_stage: None,
+            cloud: None,
+            failed: None,
+            pair_installed: None,
+            step6_commits: vec![],
+            step6_reviews: HashMap::new(),
+            scripts_at: None,
+            install_lock: "/tmp/ilock".into(),
+            lib_dir: "/tmp/lib".into(),
+        }
+    }
+
+    #[test]
+    fn f4_2_help_token_matching_is_exact() {
+        assert!(help_lists_pg_check_ddl(
+            r#"{"commands":[{"command":"pg check-ddl"}]}"#
+        ));
+        assert!(!help_lists_pg_check_ddl(
+            r#"{"commands":[{"command":"pg check-ddl-extra"}]}"#
+        ));
+        assert!(!help_lists_pg_check_ddl(
+            r#"{"commands":[{"command":"schema check"}]}"#
+        ));
+    }
+
+    #[test]
+    fn f4_2_legacy_binary_records_held_legacy_with_zero_ont_pg_calls() {
+        let r = json!({});
+        let mut c = fake_call(&r);
+        let mut s = FakePg {
+            has_pg_backend: true,
+            ont_help: r#"{"commands":[{"command":"schema check"}]}"#.into(),
+            responses: VecDeque::new(),
+            calls: vec![],
+        };
+        let out = pg_ddl_step(&mut s, &mut c, PgDdlStage::Activate).expect("must not fail");
+        assert_eq!(out, PgDdlOutcome::HeldLegacy);
+        assert_eq!(c.rec["pg_ddl"]["result"], "held_legacy");
+        assert_eq!(c.rec["pg_ddl"]["mode"], "engine_lacks_pg");
+        assert_eq!(c.rec["pg_ddl"]["readback"], "legacy_smoke");
+        assert!(
+            !s.calls
+                .iter()
+                .any(|(_, a)| a.first().map(String::as_str) == Some("pg")),
+            "must make ZERO ont pg calls on legacy binary: {:?}",
+            s.calls
+        );
+    }
+
+    #[test]
+    fn f4_3_pre_schema_finishes_backfilling_before_schema_step() {
+        let r = json!({});
+        let mut c = fake_call(&r);
+        let mut s = FakePg {
+            has_pg_backend: true,
+            ont_help: r#"{"commands":[{"command":"pg check-ddl"}]}"#.into(),
+            responses: VecDeque::from([
+                ok_out(
+                    r#"{"status":"drift","ok":false,"phase":"backfilling","hold_auto_reactivate":false}"#,
+                ),
+                ok_out(r#"{"ok":true,"file":"/var/lib/agent-platform/pg/ddl-backups/w.dump"}"#),
+                ok_out(
+                    r#"{"ok":true,"manifest":"/var/lib/agent-platform/pg/ddl-backups/w.dump.verify.json","dump_sha256":"aa","staging_restore_verified":true}"#,
+                ),
+                ok_out(
+                    r#"{"status":"ok","changed":true,"phase":"active","ddl_digest":"dd","elapsed_ms":42}"#,
+                ),
+                ok_out(
+                    r#"{"status":"ok","ok":true,"phase":"active","hold_auto_reactivate":false}"#,
+                ),
+            ]),
+            calls: vec![],
+        };
+        let _ = pg_ddl_step(&mut s, &mut c, PgDdlStage::PreSchema).expect("converges");
+        assert_eq!(c.rec["pg_ddl_pre_schema"][0]["result"], "activated");
+        assert!(
+            !s.calls
+                .iter()
+                .any(|(_, a)| a.iter().any(|t| t == "--allow-unverified-restore")),
+            "deliver must never pass --allow-unverified-restore"
+        );
+    }
+
+    #[test]
+    fn f4_3_pre_schema_finishes_rolling_back() {
+        let r = json!({});
+        let mut c = fake_call(&r);
+        let mut s = FakePg {
+            has_pg_backend: true,
+            ont_help: r#"{"commands":[{"command":"pg check-ddl"}]}"#.into(),
+            responses: VecDeque::from([
+                ok_out(
+                    r#"{"status":"drift","ok":false,"phase":"rolling_back","hold_auto_reactivate":true}"#,
+                ),
+                ok_out(r#"{"status":"ok","changed":true,"phase":"rolled_back"}"#),
+                ok_out(r#"{"status":"ok","ok":true,"phase":"rolled_back"}"#),
+            ]),
+            calls: vec![],
+        };
+        let _ = pg_ddl_step(&mut s, &mut c, PgDdlStage::PreSchema).expect("finishes rollback");
+        assert_eq!(c.rec["pg_ddl_pre_schema"][0]["result"], "rollback_resumed");
+    }
+
+    #[test]
+    fn post_rollback_hold_emits_held_legacy_without_reactivating() {
+        let r = json!({});
+        let mut c = fake_call(&r);
+        let mut s = FakePg {
+            has_pg_backend: true,
+            ont_help: r#"{"commands":[{"command":"pg check-ddl"}]}"#.into(),
+            responses: VecDeque::from([ok_out(
+                r#"{"status":"drift","ok":false,"phase":"rolled_back","hold_auto_reactivate":true}"#,
+            )]),
+            calls: vec![],
+        };
+        let out = pg_ddl_step(&mut s, &mut c, PgDdlStage::Activate).expect("held_legacy ok");
+        assert_eq!(out, PgDdlOutcome::HeldLegacy);
+        assert_eq!(c.rec["pg_ddl"]["status"], "held_legacy");
+        assert_eq!(c.rec["pg_ddl"]["domains"][0]["result"], "held_legacy");
+        assert!(
+            !s.calls
+                .iter()
+                .any(|(_, a)| a.iter().any(|t| t == "refresh-ddl"))
+        );
+    }
+
+    #[test]
+    fn bootstrap_tick_3_activates_legacy_schema_with_verified_backup() {
+        let r = json!({});
+        let mut c = fake_call(&r);
+        let mut s = FakePg {
+            has_pg_backend: true,
+            ont_help: r#"{"commands":[{"command":"pg check-ddl"}]}"#.into(),
+            responses: VecDeque::from([
+                ok_out(
+                    r#"{"status":"drift","ok":false,"phase":"legacy_v0","hold_auto_reactivate":false}"#,
+                ),
+                ok_out(r#"{"ok":true,"file":"/var/lib/agent-platform/pg/ddl-backups/w.dump"}"#),
+                ok_out(
+                    r#"{"ok":true,"manifest":"/var/lib/agent-platform/pg/ddl-backups/w.dump.verify.json","dump_sha256":"bb","staging_restore_verified":true}"#,
+                ),
+                ok_out(
+                    r#"{"status":"ok","changed":true,"phase":"active","ddl_digest":"ee","elapsed_ms":100}"#,
+                ),
+                ok_out(
+                    r#"{"status":"ok","ok":true,"phase":"active","hold_auto_reactivate":false}"#,
+                ),
+            ]),
+            calls: vec![],
+        };
+        let out = pg_ddl_step(&mut s, &mut c, PgDdlStage::Activate).expect("activated");
+        assert_eq!(out, PgDdlOutcome::Activated);
+        assert_eq!(c.rec["pg_ddl"]["status"], "activated");
+        assert_eq!(c.rec["pg_ddl"]["domains"][0]["result"], "activated");
+    }
 }

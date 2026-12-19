@@ -25,6 +25,9 @@ pub(crate) enum Command {
     Fn,
     Mcp,
     Serve,
+    PgCheckDdl,
+    PgRefreshDdl,
+    PgRollbackDdl,
 }
 struct Spec {
     command: Command,
@@ -265,6 +268,79 @@ const SPECS: &[Spec] = &[
         fields: "HTTP/1.1 tailnet server: GET /healthz, POST /mcp, POST /v1/<op>",
         example: "ont serve --bind 100.64.0.1:8080",
     },
+    Spec {
+        command: PgCheckDdl,
+        words: &["pg", "check-ddl"],
+        files: &[0],
+        form: "pg check-ddl [--sql-store DIR | --pg-socket-dir DIR --pg-port PORT --pg-database DB --pg-user USER --pg-schema SCHEMA] [--domain NAME | --all-domains] [--reader-role ROLE] [--expect-legacy]",
+        options: &[
+            "--sql-store",
+            "--domain",
+            "--all-domains",
+            "--pg-socket-dir",
+            "--pg-port",
+            "--pg-database",
+            "--pg-user",
+            "--pg-schema",
+            "--reader-role",
+            "--expect-legacy",
+        ],
+        stdin: false,
+        fields: "Read-only PG17 DDL state, STORAGE PLAIN, index, stats, and ACL verification",
+        example: "ont pg check-ddl --sql-store /var/lib/ontology-platform/ont/v2 --domain work",
+    },
+    Spec {
+        command: PgRefreshDdl,
+        words: &["pg", "refresh-ddl"],
+        files: &[0],
+        form: "pg refresh-ddl [--sql-store DIR | --pg-socket-dir DIR ...] [--mode phased|atomic] [--batch-size N] [--batch-sleep-ms N] [--verified-backup FILE] [--clear-rollback-hold] [--lock-timeout-ms N] [--dry-run]",
+        options: &[
+            "--sql-store",
+            "--domain",
+            "--all-domains",
+            "--pg-socket-dir",
+            "--pg-port",
+            "--pg-database",
+            "--pg-user",
+            "--pg-schema",
+            "--reader-role",
+            "--mode",
+            "--batch-size",
+            "--batch-sleep-ms",
+            "--verified-backup",
+            "--allow-unverified-restore",
+            "--clear-rollback-hold",
+            "--lock-timeout-ms",
+            "--dry-run",
+        ],
+        stdin: false,
+        fields: "Phased online PG17 hot_fields DDL activation and resume",
+        example: "ont pg refresh-ddl --sql-store /var/lib/ontology-platform/ont/v2 --domain work --verified-backup /var/lib/agent-platform/pg/ddl-backups/work.verify.json",
+    },
+    Spec {
+        command: PgRollbackDdl,
+        words: &["pg", "rollback-ddl"],
+        files: &[0],
+        form: "pg rollback-ddl [--sql-store DIR | --pg-socket-dir DIR ...] [--target legacy-fields-v0] [--drop-column] [--lock-timeout-ms N] [--dry-run]",
+        options: &[
+            "--sql-store",
+            "--domain",
+            "--all-domains",
+            "--pg-socket-dir",
+            "--pg-port",
+            "--pg-database",
+            "--pg-user",
+            "--pg-schema",
+            "--reader-role",
+            "--target",
+            "--drop-column",
+            "--lock-timeout-ms",
+            "--dry-run",
+        ],
+        stdin: false,
+        fields: "Same-version PG17 DDL rollback to legacy fields views/indexes/stats",
+        example: "ont pg rollback-ddl --sql-store /var/lib/ontology-platform/ont/v2 --domain work --target legacy-fields-v0",
+    },
 ];
 pub(crate) const OPTIONS: &[(&str, &str)] = &[
     ("--store", "PATH"),
@@ -303,6 +379,25 @@ pub(crate) const OPTIONS: &[(&str, &str)] = &[
     ("--preimage-dir", "DIR"),
     ("--expect-blocks", "N: unsigned integer"),
     ("--arg", "NAME=VALUE (repeatable, unique names)"),
+    ("--domain", "NAME"),
+    ("--all-domains", ""),
+    ("--pg-socket-dir", "DIR"),
+    ("--pg-port", "PORT (1..=65535)"),
+    ("--pg-database", "DB"),
+    ("--pg-user", "USER"),
+    ("--pg-schema", "SCHEMA"),
+    ("--reader-role", "ROLE"),
+    ("--expect-legacy", ""),
+    ("--mode", "phased|atomic"),
+    ("--batch-size", "N (1..=5000)"),
+    ("--batch-sleep-ms", "N (0..=5000)"),
+    ("--verified-backup", "MANIFEST_PATH"),
+    ("--allow-unverified-restore", ""),
+    ("--clear-rollback-hold", ""),
+    ("--lock-timeout-ms", "N (100..=60000)"),
+    ("--dry-run", ""),
+    ("--target", "legacy-fields-v0"),
+    ("--drop-column", ""),
     ("--version", ""),
     ("--help", ""),
     ("-h", ""),
@@ -321,7 +416,13 @@ pub(crate) fn resolve(words: &[String]) -> Result<Command, Refusal> {
         .ok_or_else(|| invalid("command", "a command and argument form listed by ont help"))
 }
 pub(crate) fn allows(command: Command, option: &str) -> bool {
-    matches!(option, "--store" | "--now" | "--version" | "--help" | "-h")
+    let global = if matches!(command, PgCheckDdl | PgRefreshDdl | PgRollbackDdl) {
+        // SF3-2: no public --now (and no --store) on ont pg commands.
+        matches!(option, "--version" | "--help" | "-h")
+    } else {
+        matches!(option, "--store" | "--now" | "--version" | "--help" | "-h")
+    };
+    global
         || SPECS
             .iter()
             .any(|s| s.command == command && s.options.contains(&option))
@@ -416,9 +517,9 @@ mod tests {
     fn usage_and_dispatch_have_the_same_commands_and_options() {
         let help = help(&[]).unwrap_or(Value::Null);
         assert_eq!(help["commands"].as_array().map(Vec::len), Some(SPECS.len()));
-        // Help text budget in bytes, raised from 5500 by 406 bytes when serve was added (2026-11-24) and by 74 bytes when --sql-store was added, and by 163 bytes when store convert was added, and by 150 bytes when aggregate and log took --sql-store, and by 93 bytes when describe, render and backup took --sql-store, and by 28 bytes when action validate and apply took --sql-store, and by 494 bytes when action batch was added, and by 13 bytes when fn took --sql-store; mcp and serve taking --sql-store (28 bytes) fit under it; and by 310 bytes when schema plan was added (the entry 196, --markdown 16, --accepted-by 68, schema install's --sql-store and --accepted-by 30), and by 494 bytes when scenario was added, and by 383 bytes when --door-assertion-fd (345) and log actor_trust (38) were added.
+        // Help text budget in bytes, raised from 5500 by 406 bytes when serve was added (2026-11-24) and by 74 bytes when --sql-store was added, and by 163 bytes when store convert was added, and by 150 bytes when aggregate and log took --sql-store, and by 93 bytes when describe, render and backup took --sql-store, and by 28 bytes when action validate and apply took --sql-store, and by 494 bytes when action batch was added, and by 13 bytes when fn took --sql-store; mcp and serve taking --sql-store (28 bytes) fit under it; and by 310 bytes when schema plan was added (the entry 196, --markdown 16, --accepted-by 68, schema install's --sql-store and --accepted-by 30), and by 494 bytes when scenario was added, and by 383 bytes when --door-assertion-fd (345) and log actor_trust (38) were added, and by 2392 bytes when pg check-ddl/refresh-ddl/rollback-ddl were added (Wave 10 Track A).
         assert!(
-            help.to_string().len() < 8108,
+            help.to_string().len() < 10500,
             "help length {}",
             help.to_string().len()
         );
@@ -429,10 +530,15 @@ mod tests {
                 assert_eq!(resolve(&words).ok(), Some(spec.command));
             }
             for (option, _) in OPTIONS {
+                let global = if matches!(spec.command, PgCheckDdl | PgRefreshDdl | PgRollbackDdl) {
+                    // SF3-2: ont pg commands intentionally disallow --store and --now.
+                    matches!(*option, "--version" | "--help" | "-h")
+                } else {
+                    matches!(*option, "--store" | "--now" | "--version" | "--help" | "-h")
+                };
                 assert_eq!(
                     allows(spec.command, option),
-                    matches!(*option, "--store" | "--now" | "--version" | "--help" | "-h")
-                        || spec.options.contains(option)
+                    global || spec.options.contains(option)
                 );
                 assert!(help["options"].get(option).is_some());
             }

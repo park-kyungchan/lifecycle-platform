@@ -302,6 +302,18 @@ fn version_of(bytes: &[u8]) -> String {
 /// The answer of the latest install row: the bytes query (open) and the
 /// pin query (snapshot, write, install) from the same row.
 fn install_row(sql: &str, bytes: &[u8], sha: &str) -> Option<Reply> {
+    if sql.contains("pg_try_advisory_xact_lock") {
+        return Some(rows(&[("ok", 16)], &[&[Some("t")]]));
+    }
+    if sql.contains("to_regclass") {
+        return Some(rows(&[("exists", 16)], &[&[Some("f")]]));
+    }
+    if sql.contains("obj_description")
+        || sql.contains("aclexplode")
+        || sql.contains("pg_get_userbyid")
+    {
+        return Some(rows(&[("v", OID_TEXT)], &[]));
+    }
     let cols = [("version", OID_INT8), ("sha256", OID_TEXT), ("bytes", 17)];
     if sql.contains("SELECT version, sha256, bytes FROM") {
         let h = hex(bytes);
@@ -496,6 +508,18 @@ fn installs_the_ddl_then_the_row_under_the_lock() {
     let state: Arc<Mutex<Option<(String, String)>>> = Arc::new(Mutex::new(None));
     let latest = Arc::clone(&state);
     let mock = Mock::new(move |sql, _| {
+        if sql.contains("pg_try_advisory_xact_lock") {
+            return rows(&[("ok", 16)], &[&[Some("t")]]);
+        }
+        if sql.contains("to_regclass") {
+            return rows(&[("exists", 16)], &[&[Some("f")]]);
+        }
+        if sql.contains("obj_description")
+            || sql.contains("aclexplode")
+            || sql.contains("pg_get_userbyid")
+        {
+            return rows(&[("v", OID_TEXT)], &[]);
+        }
         if sql.contains("SELECT version, sha256, bytes FROM") {
             return Reply::Error("3F000");
         }
@@ -529,8 +553,18 @@ fn installs_the_ddl_then_the_row_under_the_lock() {
     let sqls = mock.sqls();
     assert_eq!(sqls[0], "BEGIN ISOLATION LEVEL READ COMMITTED");
     assert_eq!(sqls[1], "SET LOCAL lock_timeout = 10000");
-    assert_eq!(&sqls[2..2 + ddl.len()], &ddl[..]);
-    let rest = &sqls[2 + ddl.len()..];
+    let ddl_start = sqls
+        .iter()
+        .position(|s| s == &ddl[0])
+        .expect("ddl[0] must be executed");
+    assert!(
+        sqls[2..ddl_start]
+            .iter()
+            .any(|s| s.contains("pg_try_advisory_xact_lock")),
+        "MF3-2 advisory lock must run before DDL: {sqls:?}"
+    );
+    assert_eq!(&sqls[ddl_start..ddl_start + ddl.len()], &ddl[..]);
+    let rest = &sqls[ddl_start + ddl.len()..];
     assert_eq!(
         rest[0],
         "LOCK TABLE \"corpus\".schema_installs IN EXCLUSIVE MODE"
@@ -2016,7 +2050,17 @@ fn unconfigured_domain_is_unknown_domain() {
     assert_eq!(store.domains(), [DOMAIN, "work"]);
     let ddl = install_ddl(&Schema::parse(&work).unwrap(), "work", None).unwrap();
     let sqls = half.sqls();
-    assert_eq!(&sqls[2..2 + ddl.len()], &ddl[..]);
+    let ddl_start = sqls
+        .iter()
+        .position(|s| s == &ddl[0])
+        .expect("ddl[0] must be executed");
+    assert!(
+        sqls[2..ddl_start]
+            .iter()
+            .any(|s| s.contains("pg_try_advisory_xact_lock")),
+        "MF3-2 advisory lock must run before DDL: {sqls:?}"
+    );
+    assert_eq!(&sqls[ddl_start..ddl_start + ddl.len()], &ddl[..]);
     assert!(sqls.iter().all(|s| !s.starts_with("GRANT")), "{sqls:#?}");
     assert!(sqls.iter().all(|s| !s.contains("corpus_reader")));
     assert!(
@@ -2024,7 +2068,7 @@ fn unconfigured_domain_is_unknown_domain() {
             .all(|s| !s.contains("public.") && !s.contains("\"public\""))
     );
     assert_eq!(
-        sqls[2 + ddl.len()],
+        sqls[ddl_start + ddl.len()],
         "LOCK TABLE \"work\".schema_installs IN EXCLUSIVE MODE"
     );
     half.find("INSERT INTO \"work\".schema_installs");

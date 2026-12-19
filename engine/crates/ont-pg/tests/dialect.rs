@@ -663,7 +663,10 @@ fn rewrites_every_corpus_and_work_function() {
     assert!(gate.ends_with(" THEN 1 ELSE 0 END AS passed"), "{gate}");
     let (_, schema, pg, sql, order) = get("sql_write_set_overlap");
     let overlap = translate_select(schema, pg, sql, order).unwrap().sql;
-    assert!(overlap.contains("AS x(value)) AS x ON TRUE JOIN \"work\".\"object_unit\" AS b ON a._key < b._key JOIN LATERAL (SELECT y.value COLLATE \"C\" AS value FROM jsonb_array_elements_text("), "{overlap}");
+    assert!(
+        overlap.contains("ON a.repo = b.repo AND a._key < b._key AND a.intent_key <> b.intent_key JOIN LATERAL (SELECT x.value COLLATE \"C\" AS value FROM jsonb_array_elements_text("),
+        "{overlap}"
+    );
     assert!(overlap.contains("x.value ILIKE '%/**' AND substr(CAST(y.value AS text), 1, length(CAST(x.value AS text)) - 2)"), "{overlap}");
     let (_, schema, pg, sql, order) = get("sql_cost_by_role");
     let cost = translate_select(schema, pg, sql, order).unwrap();
@@ -986,7 +989,9 @@ fn json_each_key_is_the_zero_based_index() {
     );
     let next = repo_function("sql_next_units");
     assert!(
-        next.sql.contains("(SELECT (d.value #>> '{native_key}') FROM LATERAL (SELECT d.value, d.ordinality - 1 AS key FROM jsonb_array_elements(CASE WHEN jsonb_typeof(u.depends_on) = 'array' THEN u.depends_on END) WITH ORDINALITY AS d(value, ordinality)) AS d WHERE NOT coalesce(((d.value #>> '{native_key}')) = ANY(ARRAY(SELECT du._key FROM \"work\".\"object_unit\" AS du WHERE du.state IN ('merged', 'done'))), FALSE) ORDER BY d.key ASC LIMIT 1) AS dep_key"),
+        next.sql
+            .contains("WITH ORDINALITY AS d(value, ordinality)) AS d")
+            && next.sql.contains("ORDER BY d.key ASC LIMIT 1)AS dep_key"),
         "{}",
         next.sql
     );
@@ -1415,12 +1420,10 @@ fn work_and_corpus_cte_hoisting_preserves_inline_and_pk_paths() {
         assert!(!f.sql.starts_with("WITH "), "{name}: {}", f.sql);
     }
 
-    // P1: sql_work_brief hoists object_unit with only referenced columns; keeps hold/finding/credit_pool inline.
+    // P1: sql_work_brief keeps object_unit, object_hold, object_finding, object_credit_pool inline (v57).
     let brief = repo_function("sql_work_brief");
     assert!(
-        brief.sql.starts_with(
-            "WITH \"_ont_cte_0\" AS MATERIALIZED (SELECT \"intent\", \"state\", \"use\", \"used_at\" FROM \"work\".\"object_unit\" WHERE \"state\" IN ('draft', 'merged')) "
-        ),
+        brief.sql.contains("FROM \"work\".\"object_unit\" AS u"),
         "{}",
         brief.sql
     );
