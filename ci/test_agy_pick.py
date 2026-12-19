@@ -154,6 +154,33 @@ class AgyPick(unittest.TestCase):
                                    "tok-b": {"gemini": [1, 1], "other": [1, 1]}}, "gemini-4-neon-medium")
         self.assertNotIn("tok-", json.dumps(out))
 
+    def test_models_never_globs_enforced(self):
+        pol = {
+            "models": {
+                "allowed": ["gemini-4-neon-high", "gemini-4-neon-xhigh", "gemini-4-carbon-contributor"],
+                "never": ["*-contributor", "*-xhigh"],
+            },
+            "accounts": {"agy": self.homes},
+        }
+        (self.t / "policy.json").write_text(json.dumps(pol))
+        q = {"tok-a": {"gemini": [0.8, 0.8], "other": [1, 1]}, "tok-b": {"gemini": [0.2, 0.2], "other": [1, 1]}}
+        code, out = self.run_pick(q, "--task", "review")
+        self.assertEqual((code, out["status"], out["model"]), (0, "ok", "gemini-4-neon-high"))
+        for bad in ("gemini-4-neon-xhigh", "gemini-4-carbon-contributor"):
+            code, out = self.run_pick(q, bad)
+            self.assertEqual((code, out["code"]), (2, "model_never_allowed"), bad)
+        code, out = self.run_pick(q, "--task", "review", "--effort", "xhigh")
+        self.assertEqual((code, out["code"]), (2, "model_never_allowed"))
+        pol["models"]["never"] = ["agy/gemini-4-neon-xhigh"]
+        (self.t / "policy.json").write_text(json.dumps(pol))
+        code, out = self.run_pick(q, "--task", "review", "--effort", "xhigh")
+        self.assertEqual((code, out["code"]), (2, "model_never_allowed"))
+        for bad_never in (False, "", {}, [123], [""]):
+            pol["models"]["never"] = bad_never
+            (self.t / "policy.json").write_text(json.dumps(pol))
+            code, out = self.run_pick(q, "--task", "review")
+            self.assertEqual((code, out["code"]), (2, "policy_unreadable"), bad_never)
+
 
 if __name__ == "__main__":
     unittest.main()
