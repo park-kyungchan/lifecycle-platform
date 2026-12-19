@@ -237,22 +237,21 @@ def _strip_codex_prompt_echo(diag: str, prompt_text: str = "") -> str:
         body_start = start + len(marker)
     head = diag[:start]
     body = diag[body_start:]
-    # Remove the exact echoed prompt prefix (stripped of trailing newline) so prompt quotes never false-positive,
-    # while preserving any genuine Codex execution/tool errors emitted right after the prompt.
+    # Remove the exact echoed prompt prefix only at the start of the `user` section so prompt quotes
+    # never false-positive while identical genuine execution diagnostics later in stderr stay intact.
     prompt_norm = prompt_text.rstrip("\r\n")
     if prompt_norm and body.startswith(prompt_norm):
         body = body[len(prompt_norm):]
-    elif prompt_norm:
-        echo_idx = body.find(prompt_norm)
-        if echo_idx != -1:
-            body = body[:echo_idx] + body[echo_idx + len(prompt_norm):]
-    # Also drop the echoed final assistant message between the last `\ncodex\n` and `\ntokens used\n`,
-    # keeping any errors printed after `tokens used`.
+    # Also drop the echoed final assistant message ONLY when bounded by both `\ncodex\n` and `\ntokens used\n`.
     tail_idx = body.rfind("\ntokens used\n")
-    codex_idx = body.rfind("\ncodex\n", 0, tail_idx if tail_idx != -1 else len(body))
-    if codex_idx != -1:
-        exec_diag = body[:codex_idx]
-        tail = body[tail_idx:] if tail_idx != -1 else ""
+    if tail_idx != -1:
+        codex_idx = body.rfind("\ncodex\n", 0, tail_idx)
+        if codex_idx != -1:
+            exec_diag = body[:codex_idx]
+            tail = body[tail_idx:]
+        else:
+            exec_diag = body
+            tail = ""
     else:
         exec_diag = body
         tail = ""

@@ -202,6 +202,18 @@ if "CODEX_PROMPT_ECHO_PERM_DENIED" in prompt:
     with open(out_path, "w", encoding="utf-8") as fh:
         fh.write("codex review ok despite echoed prompt\\n")
     sys.exit(0)
+if "CODEX_NO_TOKENS_USED_PERM" in prompt:
+    sys.stderr.write(
+        "OpenAI Codex v0.178.0\\n"
+        "--------\\n"
+        "user\\n"
+        + prompt.rstrip("\\n") + "\\n"
+        "codex\\n"
+        "error: permission auto-denied for read\\n"
+    )
+    with open(out_path, "w", encoding="utf-8") as fh:
+        fh.write("partial codex output\\n")
+    sys.exit(0)
 if "CODEX_EXEC_PERM_DENIED_WITH_ECHO" in prompt:
     sys.stderr.write(
         "OpenAI Codex v0.178.0\\n"
@@ -863,6 +875,12 @@ class ApAdhocRunTest(unittest.TestCase):
         r, s = run_case(
             "ov-cx-exec-perm",
             "CODEX_EXEC_PERM_DENIED_WITH_ECHO\n",
+            runtime="codex",
+        )
+        self.assertEqual((r.returncode, s["exit_code"], s["fallback_reason"]), (1, 1, "codex_permission_auto_denied"))
+        r, s = run_case(
+            "ov-cx-no-tokens-perm",
+            "CODEX_NO_TOKENS_USED_PERM\n",
             runtime="codex",
         )
         self.assertEqual((r.returncode, s["exit_code"], s["fallback_reason"]), (1, 1, "codex_permission_auto_denied"))
