@@ -6,7 +6,8 @@
 DO $$
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'kcpalantir_ro') THEN
-    CREATE ROLE kcpalantir_ro NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION;
+    -- Phase 1b binds this LOGIN role to the service identity via pg_hba.conf/pg_ident.conf peer auth.
+    CREATE ROLE kcpalantir_ro LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION;
   END IF;
 END
 $$;
@@ -130,7 +131,7 @@ BEGIN
     INTO v_reviews_by_day
     FROM (
       SELECT
-        pg_catalog.substring(fields #>> '{started_at,value}' FROM 1 FOR 10) AS day,
+        pg_catalog.substr(fields #>> '{started_at,value}', 1, 10) AS day,
         COUNT(*)::int AS total,
         COUNT(*) FILTER (WHERE (fields #>> '{unit,value}') IS NULL)::int AS unit_null,
         COUNT(*) FILTER (WHERE (fields #>> '{verdict,value}') = 'repair')::int AS repair,
@@ -158,17 +159,26 @@ BEGIN
     SELECT
       fields #>> '{provider,value}' AS provider,
       fields #>> '{pool_kind,value}' AS pool_kind,
-      LEAST(100, GREATEST(0, COALESCE(CAST(fields #>> '{remaining_pct,value}' AS integer), 0))) AS remaining_pct,
-      LEAST(10, GREATEST(1, COALESCE(CAST(fields #>> '{priority,value}' AS integer), 1))) AS tier_rank,
+      CASE
+        WHEN (fields #>> '{remaining_pct,value}') ~ '^[0-9]+(\.[0-9]+)?$'
+          THEN LEAST(100, GREATEST(0, pg_catalog.round(CAST(fields #>> '{remaining_pct,value}' AS numeric))::integer))
+        ELSE 0
+      END AS remaining_pct,
+      CASE
+        WHEN (fields #>> '{priority,value}') ~ '^[0-9]+(\.[0-9]+)?$'
+          THEN LEAST(10, GREATEST(1, pg_catalog.round(CAST(fields #>> '{priority,value}' AS numeric))::integer))
+        ELSE 1
+      END AS tier_rank,
       CASE
         WHEN (fields #>> '{expires_at,value}') ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}'
-          THEN pg_catalog.substring(fields #>> '{expires_at,value}' FROM 1 FOR 10)
+          THEN pg_catalog.substr(fields #>> '{expires_at,value}', 1, 10)
         ELSE NULL
       END AS expires_date
     FROM work.heads
     WHERE NOT retracted AND type = 'credit_pool'
       AND (fields #>> '{provider,value}') IN ('agy', 'codex', 'claude', 'gcp-vertex-ai')
       AND (fields #>> '{pool_kind,value}') IN ('rolling_5h', 'rolling_7d', 'monthly_credit', 'subscription')
+    ORDER BY tier_rank ASC, remaining_pct DESC
     LIMIT 20
   ) r;
 
@@ -229,7 +239,7 @@ BEGIN
   WHERE submitted_at >= v_14d;
 
   v_resurrect_rate := CASE
-    WHEN v_closed_14d > 0 THEN pg_catalog.round((v_resurrected_14d::numeric / v_closed_14d::numeric) * 100.0, 2)
+    WHEN v_closed_14d > 0 THEN LEAST(100.0, pg_catalog.round((v_resurrected_14d::numeric / v_closed_14d::numeric) * 100.0, 2))
     ELSE NULL
   END;
 

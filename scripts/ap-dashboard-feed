@@ -41,7 +41,7 @@ TRIPWIRE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("kr_phone", re.compile(r"(?<!\d)01[0-9]-\d{3,4}-\d{4}(?!\d)")),
     ("intl_phone", re.compile(r"\+\d{1,3}-\d{2,4}-\d{3,4}-\d{4}")),
     ("krw_balance", re.compile(r"KRW-\d+|₩\d+")),
-    ("private_domain", re.compile(r"\b(education-|academy|student|counseling|dailyrecord|alimtalk)\b", re.I)),
+    ("private_domain", re.compile(r"\b(?:education-|academy\b|student\b|counseling\b|dailyrecord\b|alimtalk\b)", re.I)),
     ("private_path", re.compile(r"(/root/\.|/home/|transcript\.jsonl)", re.I)),
 ]
 
@@ -51,7 +51,7 @@ def validate_schema(value: Any, schema: dict[str, Any], path: str = "$") -> list
     if "const" in schema and value != schema["const"]:
         return [f"{path}: expected const {schema['const']!r}"]
     if "enum" in schema and value not in schema["enum"]:
-        return [f"{path}: value {value!r} not in enum"]
+        return [f"{path}: value not in enum"]
 
     stype = schema.get("type")
     if stype is not None:
@@ -81,7 +81,7 @@ def validate_schema(value: Any, schema: dict[str, Any], path: str = "$") -> list
     if isinstance(value, str):
         if "maxLength" in schema and len(value) > schema["maxLength"]:
             errs.append(f"{path}: length exceeds {schema['maxLength']}")
-        if "pattern" in schema and not re.search(schema["pattern"], value):
+        if "pattern" in schema and not re.fullmatch(schema["pattern"], value):
             errs.append(f"{path}: pattern mismatch")
 
     if isinstance(value, list):

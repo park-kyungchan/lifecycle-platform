@@ -166,6 +166,37 @@ class TestDashboardSanitizer(unittest.TestCase):
                 self.assertEqual(payload, "")
                 self.assertTrue(err)
 
+    def test_stage3_tripwire_fires_after_stage2_schema_passes(self) -> None:
+        for term in ("academy", "student", "dailyrecord", "education-dc-gang-a"):
+            with self.subTest(term=term):
+                snap = valid_snapshot()
+                snap["data_architecture"]["cli_gates"] = [
+                    {"command": f"ap {term}", "sqlite_ms": 1.0, "pg_ms": 1.0, "limit_ms": 2.0, "pass": True}
+                ]
+                # Must pass Stage 2 JSON Schema first, proving Stage 3 blocks it directly
+                self.assertEqual(feed.validate_schema(snap, self.schema), [])
+                ok, payload, err = feed.sanitize_and_serialize(snap, self.schema)
+                self.assertFalse(ok)
+                self.assertEqual(payload, "")
+                self.assertEqual(err, "tripwire_blocked:private_domain")
+
+        # Standalone "education-" must also trigger private_domain
+        self.assertEqual(feed.scan_tripwire('{"k":"education-"}'), "private_domain")
+
+        # Trailing newline must fail strict pattern check (fullmatch)
+        snap_nl = valid_snapshot()
+        snap_nl["generated_at"] = "2026-12-19T10:40:00Z\n"
+        ok_nl, payload_nl, _err_nl = feed.sanitize_and_serialize(snap_nl, self.schema)
+        self.assertFalse(ok_nl)
+        self.assertEqual(payload_nl, "")
+
+        # Enum error must NOT leak raw sensitive value
+        snap_enum = valid_snapshot()
+        snap_enum["host_health"]["top_pool_provider"] = "SECRET_LEAK_TOKEN"
+        errs = feed.validate_schema(snap_enum, self.schema)
+        self.assertTrue(errs)
+        self.assertNotIn("SECRET_LEAK_TOKEN", errs[0])
+
     def test_raw_request_text_and_extra_unknown_key_fail_closed(self) -> None:
         snap = valid_snapshot()
         snap["object_request"] = {"text": "private owner prompt"}
