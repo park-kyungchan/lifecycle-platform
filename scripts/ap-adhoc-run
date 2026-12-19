@@ -1,23 +1,30 @@
 #!/usr/bin/env python3
-"""Lean deterministic wrapper for ad-hoc headless agy-print / claude-print runs.
+"""Lean deterministic wrapper for ad-hoc headless agy-print / claude-print / codex runs.
 
-Enforces (Opus S6 Phase-0 spec, Carbon FK-Skill MF-01/MF-02):
-1. stdin=DEVNULL for agy runs (prevents ont fn stdin hangs); prompt passed via file for claude.
+Enforces (Opus S6 Phase-0 spec, Carbon FK-Skill MF-01/MF-02, Wave 7 cross-family fallback):
+1. stdin=DEVNULL for agy runs (prevents ont fn stdin hangs); prompt passed via file/stdin for claude & codex.
 2. timeout -k 15 <cap> with a protected hard ceiling (default 300s, max 900s; timeout/kill counts as failure).
 3. Atomic PR #870 JSON sidecar written strictly to /var/lib/agent-platform/runs/adhoc/<trace_id>.run.json
    (refuses any --runs-dir inside /root/workspace/work/).
-4. Explicit policy fallback when --runtime auto receives exit 3 (exhausted) from claude-pick:
-   falls back to agy-pick (without forwarding Claude --account) with fallback_reason="claude_pick_exhausted".
-   Explicit --runtime claude refuses/exits 3 on exhaustion without silently switching runtimes.
+4. Strips ANTHROPIC_API_KEY unconditionally from child env (standing hold act-rq-5803d722).
+5. Validates selected model against /etc/agent-platform/policy.json (models.allowed / models.never).
+6. Explicit 3-tier cross-family fallback for `--runtime auto --task review`:
+     Tier 1: claude (claude-pick, read-only plan mode)
+     Tier 2: codex (gpt-6.2-sol, --ignore-user-config -s read-only)
+     Tier 3: agy (claude-opus-5-5-high, account a, policy-allowed, no Anthropic API key)
+     Tier 4: agy (agy-pick, same-family last resort, dropping Claude --account)
+   Explicit `--runtime claude|codex|agy` never silently switches runtimes.
 """
 from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import fnmatch
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -29,6 +36,13 @@ DEFAULT_AGY_PICK = "/root/.agents/skills/agy-print/scripts/agy-pick"
 DEFAULT_CLAUDE_PICK = "/root/.agents/skills/claude-print/scripts/claude-pick"
 DEFAULT_AGY_BIN = "/root/.local/bin/agy"
 DEFAULT_CLAUDE_BIN = "claude"
+DEFAULT_CODEX_BIN = "codex"
+DEFAULT_CODEX_HOME = "/root/.codex"
+DEFAULT_CODEX_MODEL = "gpt-6.2-sol"
+DEFAULT_AGY_OPUS_MODEL = "claude-opus-5-5-high"
+DEFAULT_AGY_OPUS_HOME = "/root/.agy-accounts/a"
+DEFAULT_AGY_OPUS_ACCOUNT = ".agy-accounts/a"
+DEFAULT_POLICY_PATH = "/etc/agent-platform/policy.json"
 DEFAULT_TIMEOUT_SECONDS = 300
 MAX_TIMEOUT_SECONDS = 900
 KILL_GRACE_SECONDS = 15
@@ -36,6 +50,7 @@ KILL_GRACE_SECONDS = 15
 MAX_AGY_PROMPT_BYTES = 120 * 1024
 TRACE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 VALID_LANES = ("execution_order", "design_intake", "side_artifact", "preference", "stop")
+READ_ONLY_TASKS = ("review", "design", "check", "lookup", "arch")
 
 
 def utc_now() -> str:
@@ -85,6 +100,29 @@ def write_atomic_json(path: Path, payload: dict) -> None:
         raise
 
 
+def check_model_policy(model: str, policy_path: Path) -> tuple[bool, str]:
+    """Fail-closed policy check against /etc/agent-platform/policy.json models.{allowed,never}."""
+    try:
+        data = json.loads(policy_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return False, f"policy_unreadable:{type(exc).__name__}"
+    models = data.get("models") if isinstance(data, dict) else None
+    if not isinstance(models, dict):
+        return False, "policy_missing_models"
+    allowed = models.get("allowed")
+    never = models.get("never") or []
+    if not isinstance(allowed, list) or not allowed:
+        return False, "policy_missing_allowed"
+    if not isinstance(never, list):
+        return False, "policy_bad_never"
+    for pat in never:
+        if isinstance(pat, str) and fnmatch.fnmatch(model, pat):
+            return False, f"model_denied_by_never:{model}"
+    if model not in allowed:
+        return False, f"model_not_allowed:{model}"
+    return True, "ok"
+
+
 def run_picker(cmd: list[str]) -> tuple[int, dict]:
     try:
         cp = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=90)
@@ -108,42 +146,159 @@ def run_picker(cmd: list[str]) -> tuple[int, dict]:
     return cp.returncode, data
 
 
-def resolve_route(args: argparse.Namespace) -> tuple[str, dict, str | None]:
+def _read_tail_text(path: Path, limit: int = 8192) -> str:
+    try:
+        raw = path.read_bytes()
+        return raw[-limit:].decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def _is_exhausted_text(text: str, markers: tuple[str, ...]) -> bool:
+    low = text.lower()
+    return any(m in low for m in markers)
+
+
+def _codex_route(args: argparse.Namespace) -> dict:
+    return {
+        "model": args.model or os.environ.get("AP_ADHOC_CODEX_MODEL", DEFAULT_CODEX_MODEL),
+        "effort": args.effort or "high",
+        "account": ".codex",
+        "home": os.environ.get("AP_ADHOC_CODEX_HOME", DEFAULT_CODEX_HOME),
+    }
+
+
+def _agy_opus_route(args: argparse.Namespace) -> dict:
+    return {
+        "model": args.model or DEFAULT_AGY_OPUS_MODEL,
+        "effort": args.effort or "high",
+        "account": DEFAULT_AGY_OPUS_ACCOUNT,
+        "home": os.environ.get("AP_ADHOC_AGY_OPUS_HOME", DEFAULT_AGY_OPUS_HOME),
+    }
+
+
+def _codex_available() -> bool:
+    codex_bin = os.environ.get("AP_ADHOC_CODEX_BIN", DEFAULT_CODEX_BIN)
+    codex_home = Path(os.environ.get("AP_ADHOC_CODEX_HOME", DEFAULT_CODEX_HOME))
+    bin_ok = (Path(codex_bin).is_file() and os.access(codex_bin, os.X_OK)) if os.sep in codex_bin else bool(shutil.which(codex_bin))
+    return bin_ok and codex_home.is_dir()
+
+
+def _pick_agy(args: argparse.Namespace, task: str, *, include_account: bool) -> tuple[int, dict]:
     agy_pick = os.environ.get("AP_ADHOC_AGY_PICK", DEFAULT_AGY_PICK)
+    cmd = ["python3", "-I", agy_pick, "--task", task]
+    if args.family and args.family != "opus":
+        cmd += ["--family", args.family]
+    if args.effort:
+        cmd += ["--effort", args.effort]
+    if args.floor is not None:
+        cmd += ["--floor", str(args.floor)]
+    if include_account and args.account:
+        cmd += ["--account", args.account]
+    return run_picker(cmd)
+
+
+def _pick_claude(args: argparse.Namespace, task: str) -> tuple[int, dict]:
     claude_pick = os.environ.get("AP_ADHOC_CLAUDE_PICK", DEFAULT_CLAUDE_PICK)
+    cmd = ["python3", "-I", claude_pick, "--task", task]
+    if args.effort:
+        cmd += ["--effort", args.effort]
+    if args.floor is not None:
+        cmd += ["--floor", str(args.floor)]
+    if args.account:
+        cmd += ["--account", args.account]
+    return run_picker(cmd)
 
-    def pick_agy(task: str, *, include_account: bool) -> tuple[int, dict]:
-        cmd = ["python3", "-I", agy_pick, "--task", task]
-        if args.family:
-            cmd += ["--family", args.family]
-        if args.effort:
-            cmd += ["--effort", args.effort]
-        if args.floor is not None:
-            cmd += ["--floor", str(args.floor)]
-        if include_account and args.account:
-            cmd += ["--account", args.account]
-        return run_picker(cmd)
 
-    def pick_claude(task: str) -> tuple[int, dict]:
-        cmd = ["python3", "-I", claude_pick, "--task", task]
-        if args.effort:
-            cmd += ["--effort", args.effort]
-        if args.floor is not None:
-            cmd += ["--floor", str(args.floor)]
-        if args.account:
-            cmd += ["--account", args.account]
-        return run_picker(cmd)
+def resolve_candidates(
+    args: argparse.Namespace,
+    prompt_len: int,
+    policy_path: Path,
+) -> tuple[list[tuple[str, dict]], list[str]]:
+    """Build ordered (runtime, route) attempt list and initial fallback reasons."""
+    reasons: list[str] = []
 
     if args.runtime == "agy":
-        rc, info = pick_agy(args.task, include_account=True)
-        if rc != 0 or info.get("status") != "ok":
-            refuse(info.get("code", "agy_pick_failed"), f"exit={rc}", exit_code=3 if rc == 3 else 2)
-        return "agy", info, None
+        if args.family == "opus" or args.model == DEFAULT_AGY_OPUS_MODEL:
+            if args.task != "review":
+                refuse("opus_review_only", f"task={args.task} requires task=review")
+            route = _agy_opus_route(args)
+        else:
+            rc, info = _pick_agy(args, args.task, include_account=True)
+            if rc != 0 or info.get("status") != "ok":
+                refuse(info.get("code", "agy_pick_failed"), f"exit={rc}", exit_code=3 if rc == 3 else 2)
+            if args.model:
+                info["model"] = args.model
+            route = info
+        ok, why = check_model_policy(str(route.get("model") or ""), policy_path)
+        if not ok:
+            refuse("model_not_allowed", why)
+        return [("agy", route)], reasons
 
-    rc, info = pick_claude(args.task)
+    if args.runtime == "codex":
+        if args.task != "review":
+            refuse("codex_review_only", f"task={args.task} requires task=review")
+        route = _codex_route(args)
+        ok, why = check_model_policy(str(route["model"]), policy_path)
+        if not ok:
+            refuse("model_not_allowed", why)
+        if not _codex_available():
+            refuse("codex_unavailable", "binary or CODEX_HOME missing", exit_code=3)
+        return [("codex", route)], reasons
+
+    if args.runtime == "claude":
+        rc, info = _pick_claude(args, args.task)
+        if rc == 0 and info.get("status") == "ok":
+            if args.model:
+                info["model"] = args.model
+            ok, why = check_model_policy(str(info.get("model") or ""), policy_path)
+            if not ok:
+                refuse("model_not_allowed", why)
+            return [("claude", info)], reasons
+        if rc == 3:
+            refuse(info.get("code", "claude_exhausted"), "exit=3", exit_code=3)
+        refuse(info.get("code", "claude_pick_failed"), f"exit={rc}")
+
+    if args.model:
+        refuse("model_override_requires_explicit_runtime", f"--model={args.model} cannot be combined with --runtime auto")
+
+    # --runtime auto: 3-tier cross-family review chain + same-family last resort
+    candidates: list[tuple[str, dict]] = []
+    rc, info = _pick_claude(args, args.task)
     if rc == 0 and info.get("status") == "ok":
-        return "claude", info, None
-    if rc == 3 and args.runtime == "auto":
+        ok, why = check_model_policy(str(info.get("model") or ""), policy_path)
+        if ok:
+            candidates.append(("claude", info))
+        else:
+            refuse("model_not_allowed", why)
+    elif rc == 3:
+        reasons.append("claude_pick_exhausted")
+    else:
+        refuse(info.get("code", "claude_pick_failed"), f"exit={rc}")
+
+    if args.task == "review":
+        c_route = _codex_route(args)
+        c_ok, c_why = check_model_policy(str(c_route["model"]), policy_path)
+        if c_ok and _codex_available():
+            candidates.append(("codex", c_route))
+        else:
+            reasons.append("codex_unavailable" if c_ok else f"codex_{c_why}")
+
+        o_route = _agy_opus_route(args)
+        o_ok, o_why = check_model_policy(str(o_route["model"]), policy_path)
+        if o_ok and prompt_len <= MAX_AGY_PROMPT_BYTES and Path(o_route["home"]).is_dir():
+            candidates.append(("agy", o_route))
+        else:
+            if not o_ok:
+                reasons.append(f"agy_opus_{o_why}")
+            elif prompt_len > MAX_AGY_PROMPT_BYTES:
+                reasons.append("agy_opus_prompt_too_large")
+            else:
+                reasons.append("agy_opus_home_missing")
+
+    # Only query agy-pick if we have no earlier candidate or need a last-resort fallback.
+    need_agy_pick = not candidates or args.task == "review"
+    if need_agy_pick:
         fallback_task = {
             "review": "review",
             "design": "design",
@@ -151,34 +306,159 @@ def resolve_route(args: argparse.Namespace) -> tuple[str, dict, str | None]:
             "lookup": "extract",
             "arch": "design",
         }.get(args.task, "review")
-        arc, ainfo = pick_agy(fallback_task, include_account=False)
-        if arc != 0 or ainfo.get("status") != "ok":
+        arc, ainfo = _pick_agy(args, fallback_task, include_account=False)
+        if arc == 0 and ainfo.get("status") == "ok":
+            ok, why = check_model_policy(str(ainfo.get("model") or ""), policy_path)
+            if ok:
+                candidates.append(("agy", ainfo))
+            elif not candidates:
+                refuse("model_not_allowed", why)
+        elif not candidates:
             refuse(
                 ainfo.get("code", "fallback_pick_failed"),
-                f"claude_exit=3 agy_exit={arc}",
+                f"claude_exit={rc} agy_exit={arc}",
                 exit_code=3 if arc == 3 else 2,
             )
-        return "agy", ainfo, "claude_pick_exhausted"
-    if rc == 3:
-        refuse(info.get("code", "claude_exhausted"), "exit=3", exit_code=3)
-    refuse(info.get("code", "claude_pick_failed"), f"exit={rc}")
-    raise AssertionError("unreachable")
+
+    return candidates, reasons
+
+
+def run_attempt(
+    runtime: str,
+    route: dict,
+    args: argparse.Namespace,
+    prompt_path: Path,
+    prompt_text: str,
+    out_path: Path,
+    log_path: Path,
+) -> tuple[int, bool, int, str]:
+    model = str(route["model"]).strip()
+    effort = str(route.get("effort") or "").strip()
+    home = str(route["home"]).strip()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    ensure_dir_0750(log_path.parent)
+    if out_path.exists():
+        out_path.unlink()
+
+    env = dict(os.environ)
+    env.pop("ANTHROPIC_API_KEY", None)
+    env.pop("ANTHROPIC_AUTH_TOKEN", None)
+    log_offset = log_path.stat().st_size if log_path.exists() else 0
+
+    if runtime == "agy":
+        agy_bin = os.environ.get("AP_ADHOC_AGY_BIN", DEFAULT_AGY_BIN)
+        env["HOME"] = home
+        env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
+        print_mins = (args.timeout // 60) + 1
+        cmd = [
+            "timeout",
+            "-k",
+            str(KILL_GRACE_SECONDS),
+            str(args.timeout),
+            agy_bin,
+            "--model",
+            model,
+            "--output-format",
+            args.output_format,
+            "--print-timeout",
+            f"{print_mins}m",
+            f"--print={prompt_text}",
+        ]
+        with open(out_path, "wb") as out_fh, open(log_path, "ab") as log_fh:
+            log_fh.write(f"=== attempt runtime=agy model={model} ===\n".encode("utf-8"))
+            log_fh.flush()
+            cp = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=out_fh, stderr=log_fh, env=env)
+    elif runtime == "codex":
+        codex_bin = os.environ.get("AP_ADHOC_CODEX_BIN", DEFAULT_CODEX_BIN)
+        env["CODEX_HOME"] = home
+        cmd = [
+            "timeout",
+            "-k",
+            str(KILL_GRACE_SECONDS),
+            str(args.timeout),
+            codex_bin,
+            "exec",
+            "--ignore-user-config",
+            "-m",
+            model,
+            "-c",
+            f'model_reasoning_effort="{effort or "high"}"',
+            "-c",
+            'approval_policy="never"',
+            "-s",
+            "read-only",
+        ]
+        if args.cwd:
+            cmd += ["-C", args.cwd]
+        cmd += [
+            "--ephemeral",
+            "--skip-git-repo-check",
+            "-o",
+            str(out_path),
+            "-",
+        ]
+        with open(prompt_path, "rb") as in_fh, open(log_path, "ab") as log_fh:
+            log_fh.write(f"=== attempt runtime=codex model={model} ===\n".encode("utf-8"))
+            log_fh.flush()
+            cp = subprocess.run(cmd, stdin=in_fh, stdout=log_fh, stderr=subprocess.STDOUT, env=env)
+    else:
+        claude_bin = os.environ.get("AP_ADHOC_CLAUDE_BIN", DEFAULT_CLAUDE_BIN)
+        env["CLAUDE_CONFIG_DIR"] = home
+        cmd = [
+            "timeout",
+            "-k",
+            str(KILL_GRACE_SECONDS),
+            str(args.timeout),
+            claude_bin,
+            "-p",
+            "--model",
+            model,
+        ]
+        if effort:
+            cmd += ["--effort", effort]
+        cmd += [
+            "--permission-mode",
+            "plan",
+            "--allowedTools",
+            "Read,Glob,Grep",
+        ]
+        with open(prompt_path, "rb") as in_fh, open(out_path, "wb") as out_fh, open(log_path, "ab") as log_fh:
+            log_fh.write(f"=== attempt runtime=claude model={model} ===\n".encode("utf-8"))
+            log_fh.flush()
+            cp = subprocess.run(cmd, stdin=in_fh, stdout=out_fh, stderr=log_fh, env=env)
+
+    exit_code = cp.returncode
+    timed_out = exit_code in (124, 137)
+    try:
+        output_bytes = out_path.stat().st_size
+    except OSError:
+        output_bytes = 0
+    try:
+        with open(log_path, "rb") as lf:
+            lf.seek(log_offset)
+            diag = lf.read().decode("utf-8", errors="replace")
+    except OSError:
+        diag = ""
+    return exit_code, timed_out, output_bytes, diag
 
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="ap-adhoc-run",
-        description="Run one bounded headless agy-print or claude-print call with stdin=DEVNULL, timeout -k 15, and atomic sidecar.",
+        description="Run one bounded headless agy-print, claude-print, or codex read-only call with atomic sidecar.",
     )
     p.add_argument("--trace-id", required=True, help="Unique trace identifier [A-Za-z0-9._-]{1,128}.")
-    p.add_argument("--runtime", choices=("agy", "claude", "auto"), default="agy", help="Target runtime (only auto falls back to agy on claude exit 3).")
+    p.add_argument("--runtime", choices=("agy", "claude", "codex", "auto"), default="agy", help="Target runtime (auto runs 3-tier cross-family fallback for review).")
     p.add_argument("--task", required=True, help="Task class passed to picker (e.g. extract, bounded, debug, review, design).")
     p.add_argument("--role", default="adhoc_review", help="Role label recorded in sidecar.")
     p.add_argument("--lane", choices=VALID_LANES, default="execution_order", help="Request lane recorded in sidecar.")
-    p.add_argument("--family", choices=("helium", "neon", "carbon"), default=None, help="Optional agy family override.")
+    p.add_argument("--family", choices=("helium", "neon", "carbon", "opus"), default=None, help="Optional agy family override (opus=claude-opus-5-5-high).")
+    p.add_argument("--model", default=None, help="Optional explicit model override (validated against policy.json).")
     p.add_argument("--effort", choices=("low", "medium", "high", "xhigh"), default=None, help="Optional effort override.")
     p.add_argument("--floor", type=float, default=None, help="Optional picker weekly floor.")
     p.add_argument("--account", default=None, help="Optional account label/home.")
+    p.add_argument("--cwd", default=None, help="Optional working directory passed to codex -C.")
+    p.add_argument("--policy", default=None, help="Optional policy.json path override.")
     p.add_argument("--prompt-file", required=True, help="Path to UTF-8 prompt file.")
     p.add_argument("--out", required=True, help="Path to write stdout output.")
     p.add_argument("--log", default=None, help="Path to write stderr log (default: <runs-dir>/<trace-id>.err).")
@@ -191,6 +471,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Standing hold act-rq-5803d722: strip Anthropic API credentials before any picker or child runs.
+    os.environ.pop("ANTHROPIC_API_KEY", None)
+    os.environ.pop("ANTHROPIC_AUTH_TOKEN", None)
     args = build_parser().parse_args(argv)
     if not TRACE_RE.match(args.trace_id):
         refuse("invalid_trace_id", args.trace_id)
@@ -211,12 +494,14 @@ def main(argv: list[str] | None = None) -> int:
         refuse("prompt_file_unreadable", f"{type(exc).__name__}: {prompt_path}")
         raise AssertionError("unreachable")
 
+    policy_path = Path(args.policy or os.environ.get("AP_ADHOC_POLICY", DEFAULT_POLICY_PATH))
     out_path = Path(args.out)
     log_path = Path(args.log) if args.log else runs_dir / f"{args.trace_id}.err"
     sidecar_path = runs_dir / f"{args.trace_id}.run.json"
     session = args.session or args.trace_id
 
-    runtime, route, fallback_reason = resolve_route(args)
+    candidates, reasons = resolve_candidates(args, len(prompt_bytes), policy_path)
+    runtime, route = candidates[0]
     model = str(route.get("model") or "").strip()
     effort = str(route.get("effort") or "").strip()
     account = str(route.get("account") or "").strip()
@@ -233,63 +518,46 @@ def main(argv: list[str] | None = None) -> int:
     output_bytes = 0
 
     if not args.dry_run:
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        ensure_dir_0750(log_path.parent)
-        env = dict(os.environ)
-        if runtime == "agy":
-            agy_bin = os.environ.get("AP_ADHOC_AGY_BIN", DEFAULT_AGY_BIN)
-            env["HOME"] = home
-            env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
-            # Give external `timeout -k 15` precedence over internal `--print-timeout`.
-            print_mins = (args.timeout // 60) + 1
-            cmd = [
-                "timeout",
-                "-k",
-                str(KILL_GRACE_SECONDS),
-                str(args.timeout),
-                agy_bin,
-                "--model",
-                model,
-                "--output-format",
-                args.output_format,
-                "--print-timeout",
-                f"{print_mins}m",
-                f"--print={prompt_text}",
-            ]
-            with open(out_path, "wb") as out_fh, open(log_path, "wb") as log_fh:
-                cp = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=out_fh, stderr=log_fh, env=env)
-        else:
-            claude_bin = os.environ.get("AP_ADHOC_CLAUDE_BIN", DEFAULT_CLAUDE_BIN)
-            env["CLAUDE_CONFIG_DIR"] = home
-            cmd = [
-                "timeout",
-                "-k",
-                str(KILL_GRACE_SECONDS),
-                str(args.timeout),
-                claude_bin,
-                "-p",
-                "--model",
-                model,
-            ]
-            if effort:
-                cmd += ["--effort", effort]
-            cmd += [
-                "--permission-mode",
-                "plan",
-                "--allowedTools",
-                "Read,Glob,Grep",
-            ]
-            with open(prompt_path, "rb") as in_fh, open(out_path, "wb") as out_fh, open(log_path, "wb") as log_fh:
-                cp = subprocess.run(cmd, stdin=in_fh, stdout=out_fh, stderr=log_fh, env=env)
-        exit_code = cp.returncode
-        timed_out = exit_code in (124, 137)
-        try:
-            output_bytes = out_path.stat().st_size
-        except OSError:
-            output_bytes = 0
+        attempts_run = 0
+        for idx, (cand_rt, cand_route) in enumerate(candidates):
+            cand_model = str(cand_route.get("model") or "").strip()
+            cand_home = str(cand_route.get("home") or "").strip()
+            if not cand_model or not cand_home:
+                continue
+            if cand_rt == "agy" and len(prompt_bytes) > MAX_AGY_PROMPT_BYTES:
+                if idx + 1 < len(candidates):
+                    reasons.append("agy_prompt_too_large")
+                    continue
+                refuse("prompt_too_large", f"{len(prompt_bytes)} bytes > {MAX_AGY_PROMPT_BYTES} (MAX_ARG_STRLEN guard)")
+            runtime, route = cand_rt, cand_route
+            model = cand_model
+            effort = str(cand_route.get("effort") or "").strip()
+            account = str(cand_route.get("account") or "").strip()
+            home = cand_home
+            attempts_run += 1
+            exit_code, timed_out, output_bytes, diag = run_attempt(
+                runtime, route, args, prompt_path, prompt_text, out_path, log_path
+            )
+            if exit_code == 0 or timed_out or args.runtime != "auto" or idx + 1 >= len(candidates):
+                break
+            if runtime == "claude" and (exit_code == 3 or _is_exhausted_text(diag, ("hit your weekly limit", "usage limit"))):
+                reasons.append("claude_weekly_limit" if exit_code != 3 else "claude_exhausted")
+                continue
+            if runtime == "codex" and (exit_code == 3 or _is_exhausted_text(diag, ("usage limit", "rate limit", "try again at", "quota"))):
+                reasons.append("codex_5h_window" if exit_code != 3 else "codex_exhausted")
+                continue
+            if runtime == "agy" and model == DEFAULT_AGY_OPUS_MODEL and (
+                exit_code == 3 or _is_exhausted_text(diag, ("quota", "rate limit", "resource_exhausted", "exhausted", "weekly limit", "usage limit"))
+            ):
+                reasons.append("agy_opus_exhausted")
+                continue
+            break
+        if attempts_run == 0:
+            refuse("no_runnable_candidate", f"reasons={reasons}")
 
     ended_at = utc_now()
     duration_seconds = int(round(time.monotonic() - t0))
+    fallback_reason = "->".join(reasons) if reasons else None
     sidecar = {
         "trace_id": args.trace_id,
         "task_class": args.task,

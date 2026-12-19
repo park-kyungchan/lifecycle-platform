@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for scripts/ap-adhoc-run (stdin=DEVNULL, timeout -k, atomic sidecar, fallback, claude path)."""
+"""Unit tests for scripts/ap-adhoc-run (3-tier cross-family fallback, policy gate, sidecar, timeouts)."""
 import json
 import os
 from pathlib import Path
@@ -11,14 +11,22 @@ import unittest
 ROOT = Path(__file__).resolve().parent.parent
 WRAPPER = ROOT / "scripts" / "ap-adhoc-run"
 
+POLICY_JSON = {
+    "models": {
+        "allowed": ["opus", "gpt-6.2-sol", "claude-opus-5-5-high", "gemini-4-neon-high"],
+        "never": ["*-xhigh", "*-contributor"],
+    }
+}
+
 FAKE_AGY_PICK = """#!/usr/bin/env python3
 import json, os, sys
+assert "ANTHROPIC_API_KEY" not in os.environ, "ANTHROPIC_API_KEY leaked to picker"
+assert "ANTHROPIC_AUTH_TOKEN" not in os.environ, "ANTHROPIC_AUTH_TOKEN leaked to picker"
 if "--account" in sys.argv:
     acct = sys.argv[sys.argv.index("--account") + 1]
     if acct == ".claude":
         print(json.dumps({"status": "refused", "code": "account_unknown"}))
         sys.exit(2)
-# Pretty-printed multi-line JSON to test multi-line picker parsing.
 print(json.dumps({
     "status": "ok",
     "account": "a",
@@ -29,13 +37,17 @@ print(json.dumps({
 """
 
 FAKE_CLAUDE_PICK_EXHAUSTED = """#!/usr/bin/env python3
-import json, sys
+import json, os, sys
+assert "ANTHROPIC_API_KEY" not in os.environ, "ANTHROPIC_API_KEY leaked to picker"
+assert "ANTHROPIC_AUTH_TOKEN" not in os.environ, "ANTHROPIC_AUTH_TOKEN leaked to picker"
 print(json.dumps({"status": "exhausted", "code": "exhausted"}))
 sys.exit(3)
 """
 
 FAKE_CLAUDE_PICK_OK = """#!/usr/bin/env python3
 import json, os
+assert "ANTHROPIC_API_KEY" not in os.environ, "ANTHROPIC_API_KEY leaked to picker"
+assert "ANTHROPIC_AUTH_TOKEN" not in os.environ, "ANTHROPIC_AUTH_TOKEN leaked to picker"
 print(json.dumps({
     "status": "ok",
     "account": ".claude",
@@ -46,28 +58,52 @@ print(json.dumps({
 """
 
 FAKE_AGY_BIN = """#!/usr/bin/env python3
-import sys, time
+import os, sys, time
+assert "ANTHROPIC_API_KEY" not in os.environ, "ANTHROPIC_API_KEY leaked"
 prompt_arg = next((a[8:] for a in sys.argv[1:] if a.startswith("--print=")), "")
+model = sys.argv[sys.argv.index("--model") + 1]
 if "HANG_TEST" in prompt_arg:
     time.sleep(10)
 if "FAIL_TEST" in prompt_arg:
     sys.stderr.write("boom\\n")
     sys.exit(7)
+if model == "claude-opus-5-5-high" and "OPUS_EXHAUSTED" in prompt_arg:
+    sys.stderr.write("quota exhausted\\n")
+    sys.exit(1)
 data = sys.stdin.read()
 assert data == "", f"expected empty DEVNULL stdin, got {data!r}"
-sys.stdout.write("review ok\\n")
+sys.stdout.write(f"agy ok ({model})\\n")
 sys.stdout.flush()
 """
 
 FAKE_CLAUDE_BIN = """#!/usr/bin/env python3
 import os, sys
+assert "ANTHROPIC_API_KEY" not in os.environ, "ANTHROPIC_API_KEY leaked"
 prompt = sys.stdin.read()
+if "CLAUDE_WEEKLY_LIMIT" in prompt:
+    sys.stderr.write("You've hit your weekly limit · resets later\\n")
+    sys.exit(1)
 assert "CLAUDE_PROMPT" in prompt, f"unexpected stdin: {prompt!r}"
 assert os.environ.get("CLAUDE_CONFIG_DIR", "").endswith("home-claude")
 assert "Read,Glob,Grep" in sys.argv, f"expected scoped read-only tools, got {sys.argv!r}"
 assert "Bash" not in " ".join(sys.argv), f"unexpected Bash tool: {sys.argv!r}"
 sys.stdout.write("claude review ok\\n")
 sys.stdout.flush()
+"""
+
+FAKE_CODEX_BIN = """#!/usr/bin/env python3
+import os, sys
+assert "ANTHROPIC_API_KEY" not in os.environ, "ANTHROPIC_API_KEY leaked"
+assert "--ignore-user-config" in sys.argv
+assert "read-only" in sys.argv
+assert 'approval_policy="never"' in sys.argv
+prompt = sys.stdin.read()
+out_path = sys.argv[sys.argv.index("-o") + 1]
+if "CODEX_LIMIT" in prompt:
+    sys.stderr.write("You've hit your usage limit. Try again at 19:57Z.\\n")
+    sys.exit(1)
+with open(out_path, "w", encoding="utf-8") as fh:
+    fh.write("codex review ok\\n")
 """
 
 
@@ -79,6 +115,15 @@ class ApAdhocRunTest(unittest.TestCase):
         self.prompt = self.t / "prompt.md"
         self.prompt.write_text("--- a/file\nReview the diff cleanly.\n", encoding="utf-8")
         self.out = self.t / "out.md"
+        self.policy = self.t / "policy.json"
+        self.policy.write_text(json.dumps(POLICY_JSON), encoding="utf-8")
+        self.home_a = self.t / "home-a"
+        self.home_a.mkdir()
+        self.home_claude = self.t / "home-claude"
+        self.home_claude.mkdir()
+        self.home_codex = self.t / "home-codex"
+        self.home_codex.mkdir()
+
         self.agy_pick = self.t / "agy-pick"
         self.agy_pick.write_text(FAKE_AGY_PICK)
         self.agy_pick.chmod(0o755)
@@ -94,16 +139,25 @@ class ApAdhocRunTest(unittest.TestCase):
         self.claude_bin = self.t / "claude"
         self.claude_bin.write_text(FAKE_CLAUDE_BIN)
         self.claude_bin.chmod(0o755)
+        self.codex_bin = self.t / "codex"
+        self.codex_bin.write_text(FAKE_CODEX_BIN)
+        self.codex_bin.chmod(0o755)
 
-    def env(self, *, claude_pick=None):
+    def env(self, *, claude_pick=None, codex_bin=None, codex_home=None):
         return dict(
             os.environ,
+            ANTHROPIC_API_KEY="sk-ant-should-be-stripped",
+            ANTHROPIC_AUTH_TOKEN="tok-should-be-stripped",
+            AP_ADHOC_POLICY=str(self.policy),
             AP_ADHOC_AGY_PICK=str(self.agy_pick),
             AP_ADHOC_CLAUDE_PICK=str(claude_pick or self.claude_pick),
             AP_ADHOC_AGY_BIN=str(self.agy_bin),
             AP_ADHOC_CLAUDE_BIN=str(self.claude_bin),
-            FAKE_HOME=str(self.t / "home-a"),
-            FAKE_CLAUDE_HOME=str(self.t / "home-claude"),
+            AP_ADHOC_CODEX_BIN=str(codex_bin if codex_bin is not None else self.codex_bin),
+            AP_ADHOC_CODEX_HOME=str(codex_home if codex_home is not None else self.home_codex),
+            AP_ADHOC_AGY_OPUS_HOME=str(self.home_a),
+            FAKE_HOME=str(self.home_a),
+            FAKE_CLAUDE_HOME=str(self.home_claude),
         )
 
     def test_dry_run_sidecar_schema_and_existing_dir_mode_preserved(self):
@@ -126,7 +180,6 @@ class ApAdhocRunTest(unittest.TestCase):
             text=True,
         )
         self.assertEqual(r.returncode, 0, r.stderr)
-        # Existing dir permissions must NOT be clobbered.
         self.assertEqual(existing_dir.stat().st_mode & 0o777, 0o755)
         side = json.loads((existing_dir / "dry-001.run.json").read_text())
         for key in (
@@ -140,15 +193,93 @@ class ApAdhocRunTest(unittest.TestCase):
         self.assertEqual(side["model"], "gemini-4-neon-high")
         self.assertTrue(side["dry_run"])
 
-    def test_stdin_devnull_and_auto_fallback_drops_claude_account(self):
-        r = subprocess.run(
+    def test_three_tier_cross_family_fallback_chain(self):
+        # Tier 1 exhausted at picker -> Tier 2 codex succeeds.
+        r_t2 = subprocess.run(
             [
                 "python3", "-I", str(WRAPPER),
-                "--trace-id", "run-002",
+                "--trace-id", "fb-t2",
                 "--runtime", "auto",
                 "--task", "review",
                 "--account", ".claude",
                 "--prompt-file", str(self.prompt),
+                "--out", str(self.out),
+                "--runs-dir", str(self.runs),
+            ],
+            env=self.env(),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r_t2.returncode, 0, r_t2.stderr)
+        self.assertEqual(self.out.read_text(), "codex review ok\n")
+        s2 = json.loads((self.runs / "fb-t2.run.json").read_text())
+        self.assertEqual((s2["runtime"], s2["model"], s2["fallback_reason"]), ("codex", "gpt-6.2-sol", "claude_pick_exhausted"))
+
+        # Tier 1 runtime weekly limit -> Tier 2 codex hits usage limit -> Tier 3 agy claude-opus-5-5-high succeeds.
+        p_chain = self.t / "chain.md"
+        p_chain.write_text("CLAUDE_WEEKLY_LIMIT CODEX_LIMIT review this\n", encoding="utf-8")
+        r_t3 = subprocess.run(
+            [
+                "python3", "-I", str(WRAPPER),
+                "--trace-id", "fb-t3",
+                "--runtime", "auto",
+                "--task", "review",
+                "--prompt-file", str(p_chain),
+                "--out", str(self.out),
+                "--runs-dir", str(self.runs),
+            ],
+            env=self.env(claude_pick=self.claude_pick_ok),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r_t3.returncode, 0, r_t3.stderr)
+        self.assertEqual(self.out.read_text(), "agy ok (claude-opus-5-5-high)\n")
+        s3 = json.loads((self.runs / "fb-t3.run.json").read_text())
+        self.assertEqual(s3["runtime"], "agy")
+        self.assertEqual(s3["model"], "claude-opus-5-5-high")
+        self.assertEqual(s3["fallback_reason"], "claude_weekly_limit->codex_5h_window")
+
+        # Tier 1-3 all exhausted -> Tier 4 same-family agy-pick succeeds (and drops Claude --account).
+        p_t4 = self.t / "t4.md"
+        p_t4.write_text("CODEX_LIMIT OPUS_EXHAUSTED\n", encoding="utf-8")
+        r_t4 = subprocess.run(
+            [
+                "python3", "-I", str(WRAPPER),
+                "--trace-id", "fb-t4",
+                "--runtime", "auto",
+                "--task", "review",
+                "--account", ".claude",
+                "--prompt-file", str(p_t4),
+                "--out", str(self.out),
+                "--runs-dir", str(self.runs),
+            ],
+            env=self.env(),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r_t4.returncode, 0, r_t4.stderr)
+        self.assertEqual(self.out.read_text(), "agy ok (gemini-4-neon-high)\n")
+        s4 = json.loads((self.runs / "fb-t4.run.json").read_text())
+        self.assertEqual(s4["model"], "gemini-4-neon-high")
+        self.assertEqual(s4["fallback_reason"], "claude_pick_exhausted->codex_5h_window->agy_opus_exhausted")
+        self.assertEqual(self.runs.stat().st_mode & 0o777, 0o750)
+        # Ensure earlier tier logs were preserved (appended).
+        err_log = (self.runs / "fb-t4.err").read_text()
+        self.assertIn("runtime=codex", err_log)
+        self.assertIn("runtime=agy model=claude-opus-5-5-high", err_log)
+        self.assertIn("runtime=agy model=gemini-4-neon-high", err_log)
+
+        # Tier 3 sidecar must record .agy-accounts/a, never caller's --account .claude.
+        p_t3_acct = self.t / "t3-acct.md"
+        p_t3_acct.write_text("CODEX_LIMIT review\n", encoding="utf-8")
+        r_t3a = subprocess.run(
+            [
+                "python3", "-I", str(WRAPPER),
+                "--trace-id", "fb-t3a",
+                "--runtime", "auto",
+                "--task", "review",
+                "--account", ".claude",
+                "--prompt-file", str(p_t3_acct),
                 "--out", str(self.out),
                 "--runs-dir", str(self.runs),
             ],
@@ -157,17 +288,12 @@ class ApAdhocRunTest(unittest.TestCase):
             capture_output=True,
             text=True,
         )
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.out.read_text(), "review ok\n")
-        side = json.loads((self.runs / "run-002.run.json").read_text())
-        self.assertEqual(side["runtime"], "agy")
-        self.assertEqual(side["fallback_reason"], "claude_pick_exhausted")
-        self.assertEqual(side["exit_code"], 0)
-        self.assertFalse(side["timed_out"])
-        self.assertEqual(side["output_bytes"], len("review ok\n"))
-        self.assertEqual(self.runs.stat().st_mode & 0o777, 0o750)
+        self.assertEqual(r_t3a.returncode, 0, r_t3a.stderr)
+        s3a = json.loads((self.runs / "fb-t3a.run.json").read_text())
+        self.assertEqual((s3a["model"], s3a["account"]), ("claude-opus-5-5-high", ".agy-accounts/a"))
 
-    def test_explicit_claude_exhausted_exits_3_and_claude_ok_runs_read_only(self):
+    def test_explicit_runtimes_policy_check_and_review_only(self):
+        # Explicit claude exhausted exits 3 without switching.
         r_ex = subprocess.run(
             [
                 "python3", "-I", str(WRAPPER),
@@ -184,9 +310,10 @@ class ApAdhocRunTest(unittest.TestCase):
         )
         self.assertEqual(r_ex.returncode, 3, r_ex.stderr)
 
-        cl_prompt = self.t / "cl-prompt.md"
+        # Explicit claude ok path (plan mode, Read,Glob,Grep, CLAUDE_CONFIG_DIR).
+        cl_prompt = self.t / "cl-ok.md"
         cl_prompt.write_text("CLAUDE_PROMPT review this\n", encoding="utf-8")
-        r_ok = subprocess.run(
+        r_cl_ok = subprocess.run(
             [
                 "python3", "-I", str(WRAPPER),
                 "--trace-id", "cl-ok",
@@ -200,10 +327,116 @@ class ApAdhocRunTest(unittest.TestCase):
             capture_output=True,
             text=True,
         )
-        self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+        self.assertEqual(r_cl_ok.returncode, 0, r_cl_ok.stderr)
         self.assertEqual(self.out.read_text(), "claude review ok\n")
-        side = json.loads((self.runs / "cl-ok.run.json").read_text())
-        self.assertEqual((side["runtime"], side["model"], side["fallback_reason"]), ("claude", "opus", None))
+
+        # Explicit codex ok (read-only), refuses non-review task and unavailable binary.
+        r_cx = subprocess.run(
+            [
+                "python3", "-I", str(WRAPPER),
+                "--trace-id", "cx-ok",
+                "--runtime", "codex",
+                "--task", "review",
+                "--prompt-file", str(self.prompt),
+                "--out", str(self.out),
+                "--runs-dir", str(self.runs),
+            ],
+            env=self.env(),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r_cx.returncode, 0, r_cx.stderr)
+        self.assertEqual(self.out.read_text(), "codex review ok\n")
+
+        r_cx_bad = subprocess.run(
+            [
+                "python3", "-I", str(WRAPPER),
+                "--trace-id", "cx-bad",
+                "--runtime", "codex",
+                "--task", "implement",
+                "--prompt-file", str(self.prompt),
+                "--out", str(self.out),
+                "--runs-dir", str(self.runs),
+            ],
+            env=self.env(),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r_cx_bad.returncode, 2)
+        self.assertEqual(json.loads(r_cx_bad.stderr)["code"], "codex_review_only")
+
+        r_cx_unavail = subprocess.run(
+            [
+                "python3", "-I", str(WRAPPER),
+                "--trace-id", "cx-miss",
+                "--runtime", "codex",
+                "--task", "review",
+                "--prompt-file", str(self.prompt),
+                "--out", str(self.out),
+                "--runs-dir", str(self.runs),
+            ],
+            env=self.env(codex_bin="/nonexistent/codex"),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r_cx_unavail.returncode, 3)
+
+        # Explicit agy --family opus works cleanly for review, refuses non-review.
+        r_op_bad = subprocess.run(
+            [
+                "python3", "-I", str(WRAPPER),
+                "--trace-id", "op-bad",
+                "--runtime", "agy",
+                "--family", "opus",
+                "--task", "implement",
+                "--prompt-file", str(self.prompt),
+                "--out", str(self.out),
+                "--runs-dir", str(self.runs),
+            ],
+            env=self.env(),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r_op_bad.returncode, 2)
+        self.assertEqual(json.loads(r_op_bad.stderr)["code"], "opus_review_only")
+
+        r_op = subprocess.run(
+            [
+                "python3", "-I", str(WRAPPER),
+                "--trace-id", "op-ok",
+                "--runtime", "agy",
+                "--family", "opus",
+                "--task", "review",
+                "--prompt-file", str(self.prompt),
+                "--out", str(self.out),
+                "--runs-dir", str(self.runs),
+            ],
+            env=self.env(),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r_op.returncode, 0, r_op.stderr)
+        self.assertEqual(self.out.read_text(), "agy ok (claude-opus-5-5-high)\n")
+
+        # Policy refusal for disallowed model.
+        r_pol = subprocess.run(
+            [
+                "python3", "-I", str(WRAPPER),
+                "--trace-id", "pol-bad",
+                "--runtime", "codex",
+                "--model", "gpt-6.2-xhigh",
+                "--task", "review",
+                "--prompt-file", str(self.prompt),
+                "--out", str(self.out),
+                "--runs-dir", str(self.runs),
+                "--dry-run",
+            ],
+            env=self.env(),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r_pol.returncode, 2)
+        self.assertEqual(json.loads(r_pol.stderr)["code"], "model_not_allowed")
 
     def test_timeout_non_timeout_failure_and_refusals(self):
         hang_prompt = self.t / "hang.md"
@@ -265,7 +498,6 @@ class ApAdhocRunTest(unittest.TestCase):
             self.assertEqual(res.returncode, 2, extra)
             self.assertEqual(json.loads(res.stderr)["code"], expected_code, extra)
 
-        # Oversized agy prompt (>120 KiB) refused cleanly instead of E2BIG.
         big_prompt = self.t / "big.md"
         big_prompt.write_bytes(b"x" * (121 * 1024))
         r_big = subprocess.run(

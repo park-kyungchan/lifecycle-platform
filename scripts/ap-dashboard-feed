@@ -320,6 +320,16 @@ def assemble_snapshot(pg_data: dict[str, Any], now_epoch: int) -> dict[str, Any]
     elapsed_pct = round((int(al1.get("elapsed_ms_populated", 0)) / al1_total) * 100.0, 1) if al1_total > 0 else 0.0
     rcr_pct = round((int(al6.get("record_check_run", 0)) / al6_total) * 100.0, 1) if al6_total > 0 else 0.0
 
+    sc = pg_data.get("ontology_schema_counts")
+    pos_sc = ("object_type_count", "link_type_count", "action_type_count", "function_count")
+    nn_sc = ("actions_with_criteria", "view_count", "grant_count")
+    if not isinstance(sc, dict):
+        raise RuntimeError("missing_ontology_schema_counts")
+    for k in pos_sc + nn_sc:
+        v = sc.get(k)
+        if not isinstance(v, int) or isinstance(v, bool) or (v <= 0 if k in pos_sc else v < 0):
+            raise RuntimeError("missing_ontology_schema_counts")
+
     return {
         "schema_version_format": "lifecycle-arch-snapshot/v1",
         "snapshot_rev": now_epoch,
@@ -353,13 +363,13 @@ def assemble_snapshot(pg_data: dict[str, Any], now_epoch: int) -> dict[str, Any]
             "domain": "work",
             "live_version": int(pg_data["live_version"]),
             "schema_freeze_until": "2026-12-21T06:53:31Z",
-            "object_type_count": 26,
-            "link_type_count": 63,
-            "action_type_count": 98,
-            "actions_with_criteria": 91,
-            "function_count": 39,
-            "view_count": 19,
-            "grant_count": 14,
+            "object_type_count": int(sc["object_type_count"]),
+            "link_type_count": int(sc["link_type_count"]),
+            "action_type_count": int(sc["action_type_count"]),
+            "actions_with_criteria": int(sc["actions_with_criteria"]),
+            "function_count": int(sc["function_count"]),
+            "view_count": int(sc["view_count"]),
+            "grant_count": int(sc["grant_count"]),
         },
         "data_architecture": {
             "backend_kind": "postgresql",
