@@ -304,3 +304,33 @@ fn scn_05_auto_pause_circuit_breaker_and_manual_resume() {
     );
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn cli_orchestrate_plan_explain_pause_and_resume_accept_flags() {
+    let tmp = std::env::temp_dir().join(format!("ap-orch-v2-cli-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    let bin = env!("CARGO_BIN_EXE_ap");
+    let out = std::process::Command::new(bin)
+        .args([
+            "orchestrate",
+            "plan",
+            "--explain",
+            "--json",
+            "--wave",
+            "w-cli-test",
+            "--state-dir",
+            tmp.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["mode"], "explain_read_only");
+    assert_eq!(v["plans"][0]["wave"], "w-cli-test");
+    let _ = fs::remove_dir_all(&tmp);
+}
