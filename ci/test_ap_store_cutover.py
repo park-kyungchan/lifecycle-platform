@@ -100,6 +100,30 @@ class CutoverTestBase(unittest.TestCase):
         self.ctl_log = self.state_dir / "systemctl.log"
         self.corpus_log = self.state_dir / "corpus.log"
         self.docker_log = self.state_dir / "docker.log"
+        self.psql_log = self.state_dir / "psql.log"
+        self.psql_calls = self.state_dir / "psql.calls"
+
+        self.fake_psql = self.bin_dir / "psql"
+        write_exec(
+            self.fake_psql,
+            f"""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+log = Path({str(self.psql_log)!r})
+calls_file = Path({str(self.psql_calls)!r})
+sql = sys.stdin.read()
+n = int(calls_file.read_text()) if calls_file.exists() else 0
+n += 1
+calls_file.write_text(str(n))
+with log.open("a") as fh:
+    fh.write(json.dumps({{"args": sys.argv[1:], "sql": sql}}) + "\\n")
+if os.environ.get("FAKE_PG_DRIFT") == "1" and n >= 2:
+    print(json.dumps({{"history.sequence": 21, "action_log.seq": 9}}))
+else:
+    print(json.dumps({{"history.sequence": 20, "action_log.seq": 8}}))
+sys.exit(0)
+""",
+        )
 
         self.fake_systemctl = self.bin_dir / "systemctl"
         write_exec(
@@ -210,7 +234,15 @@ elif verb == "export":
         Path(to).write_bytes(b"sqlite-bad")
         print(json.dumps({{"ok": True, "pin": {{"equal": True}}, "reconcile": {{"tables": {{"equal": False}}}}}}))
         sys.exit(0)
-    Path(to).write_bytes(b"sqlite-exported-from-pg")
+    conn = sqlite3.connect(to)
+    conn.execute("CREATE TABLE history (sequence INTEGER PRIMARY KEY)")
+    conn.execute("CREATE TABLE action_log (seq INTEGER PRIMARY KEY)")
+    conn.execute("CREATE TABLE fn_calls (seq INTEGER PRIMARY KEY)")
+    conn.execute("INSERT INTO history(sequence) VALUES (20)")
+    conn.execute("INSERT INTO action_log(seq) VALUES (8)")
+    conn.execute("INSERT INTO fn_calls(seq) VALUES (3)")
+    conn.commit()
+    conn.close()
     if mode == "export_leaves_wal":
         Path(to + "-wal").write_bytes(b"stale-wal")
     print(json.dumps({{
@@ -419,7 +451,7 @@ class TestPlan(CutoverTestBase):
         with self.assertRaises(mod.StepError):
             mod.find_store_units(str(default_units), mod.DEFAULT_STORE)
         (default_units / "ont-serve.service").write_text(
-            "ExecStart=/usr/local/bin/ont serve --bind 127.0.0.1:7432\n",
+            "ExecStart=ont serve --bind 127.0.0.1:7432\n",
             encoding="utf-8",
         )
         found = mod.find_store_units(str(default_units), mod.DEFAULT_STORE)
@@ -589,7 +621,12 @@ class TestRollback(CutoverTestBase):
         cp, lines = self.invoke(args + ["--confirm"])
         self.assertEqual(cp.returncode, 0, lines)
         self.assertTrue(lines[-1]["ok"])
-        self.assertEqual(self.sqlite_file.read_bytes(), b"sqlite-exported-from-pg")
+        conn = sqlite3.connect(str(self.sqlite_file))
+        try:
+            self.assertEqual(conn.execute("SELECT max(sequence) FROM history").fetchone()[0], 20)
+            self.assertEqual(conn.execute("SELECT max(seq) FROM action_log").fetchone()[0], 8)
+        finally:
+            conn.close()
         kept = Path(lines[-1]["kept_before"])
         self.assertEqual(kept.read_bytes(), self.orig_sqlite_bytes)
         self.assertFalse((self.store / "backend.json").exists())
@@ -597,6 +634,26 @@ class TestRollback(CutoverTestBase):
         self.assertFalse((self.store / "schema-freeze.json").exists())
         starts = [ln.split()[1] for ln in self.ctl_log.read_text().splitlines() if ln.startswith("start ")]
         self.assertEqual(starts, ["ont-serve.service", "ap-work.service", "ap-work.timer"])
+        psql_ops = [json.loads(ln) for ln in self.psql_log.read_text().splitlines()]
+        self.assertEqual(len(psql_ops), 2)
+        self.assertIn('LOCK TABLE "work".history, "work".action_log IN SHARE MODE', psql_ops[0]["sql"])
+
+    def test_rollback_fails_closed_on_late_pg_write_drift(self):
+        self._cut_over()
+        cp, lines = self.invoke(
+            self.base_args("rollback", include_rehearsal=False) + ["--confirm"],
+            extra_env={"FAKE_PG_DRIFT": "1"},
+        )
+        self.assertEqual(cp.returncode, 1, lines)
+        self.assertEqual(lines[-1]["error"]["step"], "export")
+        export_step = next(r for r in lines if r.get("step") == "export")
+        self.assertIn("pg_moved_during_export", export_step["sequence_drift"])
+        self.assertIn("mismatch:history.sequence", export_step["sequence_drift"])
+        self.assertIn("mismatch:action_log.seq", export_step["sequence_drift"])
+        self.assertTrue((self.store / "backend.json").exists())
+        self.assertTrue((self.store / "freeze.json").exists())
+        self.assertTrue((self.store / "schema-freeze.json").exists())
+        self.assertEqual(self.sqlite_file.read_bytes(), self.orig_sqlite_bytes)
 
     def test_rollback_refuses_stale_live_or_target_sidecars(self):
         self._cut_over()
@@ -637,7 +694,12 @@ class TestRollback(CutoverTestBase):
         args[args.index("--now") + 1] = "2026-12-25T00:00:00Z"
         cp, lines = self.invoke(args + ["--force-after-soak", "--confirm"])
         self.assertEqual(cp.returncode, 0, lines)
-        self.assertEqual(self.sqlite_file.read_bytes(), b"sqlite-exported-from-pg")
+        conn = sqlite3.connect(str(self.sqlite_file))
+        try:
+            self.assertEqual(conn.execute("SELECT max(sequence) FROM history").fetchone()[0], 20)
+            self.assertEqual(conn.execute("SELECT max(seq) FROM action_log").fetchone()[0], 8)
+        finally:
+            conn.close()
 
 
 class TestVerifyDump(CutoverTestBase):

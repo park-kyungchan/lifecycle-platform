@@ -36,7 +36,7 @@ DEFAULT_STORE = "/var/lib/ontology-platform/ont/v2"
 VALID_NAME = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
 VALID_CONTAINER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$")
 VALID_UNIT = re.compile(r"^[A-Za-z0-9_.@:-]+\.(service|timer)$")
-ONT_SERVE_RE = re.compile(r"(?:^|[\s/])ont\s+serve\b")
+ONT_SERVE_RE = re.compile(r"(?:^|[\s/=])ont\s+serve\b")
 STORE_OVERRIDE_RE = re.compile(r"(?:--store\b|--sql-store\b|\bONT_STORE=)")
 REHEARSAL_MAX_AGE_S = 7 * 24 * 3600
 REHEARSAL_MAX_FUTURE_S = 300
@@ -579,6 +579,54 @@ def sqlite_snapshot_meta(sqlite_path, step, recovery=None):
     return file_stat, seqs
 
 
+def pg_write_barrier_and_sequences(pg_socket, pg_port, pg_user, pg_db, domain, step, recovery=None):
+    """Take SHARE MODE lock on PG history/action_log to drain in-flight writers and read max sequences."""
+    extra = {"recovery": recovery} if recovery else {}
+    psql_bin = resolve_bin("psql")
+    sql = (
+        "BEGIN;\n"
+        "SET LOCAL lock_timeout = '30s';\n"
+        "SET LOCAL statement_timeout = '30s';\n"
+        f'LOCK TABLE "{domain}".history, "{domain}".action_log IN SHARE MODE;\n'
+        "SELECT json_build_object("
+        f"'history.sequence',(SELECT coalesce(max(sequence),0) FROM \"{domain}\".history),"
+        f"'action_log.seq',(SELECT coalesce(max(seq),0) FROM \"{domain}\".action_log)"
+        ")::text;\n"
+        "COMMIT;\n"
+    )
+    argv = [
+        psql_bin, "-X", "-A", "-t", "-q", "-v", "ON_ERROR_STOP=1",
+        "-h", pg_socket, "-p", str(pg_port), "-U", pg_user, "-d", pg_db,
+    ]
+    try:
+        cp = subprocess.run(
+            argv,
+            input=sql.encode("utf-8"),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=60,
+        )
+    except FileNotFoundError:
+        raise StepError(step, "psql not found", extra=extra) from None
+    except subprocess.TimeoutExpired:
+        raise StepError(step, "pg write barrier timed out after 60s", extra=extra) from None
+    if cp.returncode != 0:
+        raise StepError(step, f"pg write barrier failed (exit {cp.returncode}): {first_line(cp.stderr)}", extra=extra)
+    try:
+        parsed = json.loads(first_line(cp.stdout))
+    except ValueError:
+        raise StepError(step, f"pg write barrier returned invalid JSON: {first_line(cp.stdout)}", extra=extra) from None
+    if not isinstance(parsed, dict):
+        raise StepError(step, "pg write barrier result is not a JSON object", extra=extra)
+    out = {}
+    for key in REQUIRED_SEQUENCES:
+        val = parsed.get(key)
+        if not isinstance(val, int) or isinstance(val, bool):
+            raise StepError(step, f"pg write barrier missing integer {key}", extra=extra)
+        out[key] = val
+    return out
+
+
 def highest_sequence(reconcile):
     seqs = reconcile.get("sequences")
     if isinstance(seqs, dict):
@@ -1009,6 +1057,7 @@ def cmd_rollback(args, steps):
     active, _, _ = classify_units(units, systemctl_bin)
     stopped = stop_active_units(active, systemctl_bin, steps)
 
+    recovery_hint = f"backend.json and freeze.json kept; inspect {rollback_target}"
     t0 = time.monotonic()
     freeze_doc = {"reason": "ap-store-cutover-rollback", "domain": args.domain, "started_at": format_rfc3339(now_dt)}
     write_atomic(freeze_path, json.dumps(freeze_doc, separators=(",", ":")) + "\n", mode=0o600)
@@ -1021,9 +1070,13 @@ def cmd_rollback(args, steps):
             t0,
             active=still_active,
             states=states,
+            recovery=recovery_hint,
             error=f"active store units detected after freeze: {', '.join(still_active)}",
         )
-    step_emit(steps, "freeze", True, t0, freeze_file=freeze_path)
+    pre_pg_seqs = pg_write_barrier_and_sequences(
+        args.pg_socket, args.pg_port, args.pg_user, args.pg_db, args.domain, "freeze", recovery=recovery_hint
+    )
+    step_emit(steps, "freeze", True, t0, freeze_file=freeze_path, pre_pg_sequences=pre_pg_seqs)
 
     # Export PG snapshot back to SQLite.
     t0 = time.monotonic()
@@ -1053,11 +1106,46 @@ def cmd_rollback(args, steps):
             t0,
             pin_equal=pin_ok,
             reconcile_equal=rec_ok,
-            recovery=f"backend.json and freeze.json kept; inspect {rollback_target}",
+            recovery=recovery_hint,
             error=f"export failed (exit {cp.returncode}, ok={ans.get('ok')}): {first_line(cp.stderr)}",
         )
+    # Re-check PG sequences under SHARE MODE barrier and compare against exported SQLite.
+    post_pg_seqs = pg_write_barrier_and_sequences(
+        args.pg_socket, args.pg_port, args.pg_user, args.pg_db, args.domain, "export", recovery=recovery_hint
+    )
+    _, export_all_seqs = sqlite_snapshot_meta(rollback_target, "export", recovery=recovery_hint)
+    export_seqs = {k: export_all_seqs[k] for k in REQUIRED_SEQUENCES}
+    seq_drift = []
+    if post_pg_seqs != pre_pg_seqs:
+        seq_drift.append("pg_moved_during_export")
+    for key in REQUIRED_SEQUENCES:
+        if export_seqs.get(key) != post_pg_seqs.get(key):
+            seq_drift.append(f"mismatch:{key}")
+    if seq_drift:
+        step_emit(
+            steps,
+            "export",
+            False,
+            t0,
+            pre_pg_sequences=pre_pg_seqs,
+            post_pg_sequences=post_pg_seqs,
+            export_sequences=export_seqs,
+            sequence_drift=seq_drift,
+            recovery=recovery_hint,
+            error=f"PG/export sequence mismatch after rollback export: {', '.join(seq_drift)}",
+        )
     os.chmod(rollback_target, 0o600)
-    step_emit(steps, "export", True, t0, to=rollback_target, rows=ans.get("rows"), export_ms=ans.get("export_ms"))
+    step_emit(
+        steps,
+        "export",
+        True,
+        t0,
+        to=rollback_target,
+        rows=ans.get("rows"),
+        export_ms=ans.get("export_ms"),
+        post_pg_sequences=post_pg_seqs,
+        export_sequences=export_seqs,
+    )
 
     # Atomic swap of SQLite file (refusing any live or target sidecars), keep old as before-rollback-<stamp>, remove markers.
     t0 = time.monotonic()
@@ -1303,7 +1391,12 @@ def build_parser():
         p.add_argument("--domain", required=True)
         p.add_argument("--pg-port", type=int, default=DEFAULT_PG_PORT)
         p.add_argument("--unit-dir", default=DEFAULT_UNIT_DIR)
-        p.add_argument("--unit", action="append", default=[])
+        p.add_argument(
+            "--unit",
+            action="append",
+            default=[],
+            help="explicit systemd unit name (covers units outside --unit-dir, e.g. /usr/lib with drop-ins in /etc); repeatable",
+        )
         p.add_argument("--scripts-dir", default=None)
         p.add_argument("--ont-pg-corpus", default=None)
         p.add_argument("--io-timeout-ms", type=int, default=DEFAULT_IO_TIMEOUT_MS)
