@@ -5,15 +5,11 @@ description: One headless Antigravity run from Claude Code ("agy로", "helium/ne
 
 # agy-print
 
-One prompt, one non-interactive run. Unit stages use `ap run`.
+One prompt, one non-interactive run (unit stages use `ap run`).
 
-1. **Route.** Run `scripts/agy-pick --task <extract|bounded|debug|review|design> [--family helium|neon|carbon] [--effort <level>] [--floor <frac>] [--account a|b]` (or `<slug> [--floor <frac>] [--account a|b]`).
-   - Primary route on AI Ultra for Corpus SSoT deep designs and plans (`neon`/`carbon`).
-   - Task class selects family and effort separately: `extract` (`helium`, low), `bounded` (`helium`, medium), `debug` (`helium`, high), `review` and `design` (`neon`, high).
-   - Override `--family` or `--effort` explicitly; `models.allowed` gates the final slug (never silently downgrade). Retired model families are refused (`model_retired`, exit 2).
-2. **Account.** `agy-pick` prints one JSON line (`model`, `effort`, `task`, `family`, `account`, `home`, `weekly`, `five_hour`, `min_weekly`). Stops (`exhausted`, exit 3) at or below `--floor` / `AGY_PICK_MIN_WEEKLY` (default `0.0`, pool exhaustion only) or when quota is unreadable (auto or named `--account`).
-3. **Run** from a scratch dir holding the prompt file, in background, awaited:
+1. **Route**: `scripts/agy-pick --task <extract|bounded|debug|review|design> [--family helium|neon|carbon] [--effort <level>] [--floor <frac>] [--account a|b]`. Primary route for Corpus SSoT deep designs (`neon`/`carbon`). Task routes defined in `scripts/agy-pick` (`extract`/`bounded`/`debug` -> `helium` low/med/high; `review`/`design` -> `neon` high). Override `--family`/`--effort` explicitly; `models.allowed` gates final slug (never silently downgrade); retired models refuse (`model_retired`, exit 2).
+2. **Quota**: prints one JSON line; stops (`exhausted`, exit 3) at/below `--floor` / `AGY_PICK_MIN_WEEKLY` (default `0.0`) or unreadable quota.
+3. **Run** (background, awaited, scratch dir):
    `HOME=<home> AGY_CLI_DISABLE_AUTO_UPDATE=true timeout <s> agy -p "<prompt>" --model <model> --output-format stream-json --print-timeout <n>m > run.jsonl 2>&1`
-   Add `--dangerously-skip-permissions` only when asked and bounded. Wrap in `bwrap` (`runtime-references/CLI-RUNTIMES.md` section 11) unless a tool needs its own lock (`edu-ops`). No commits, PRs, LMS writes, messages or store actions.
-4. **Prompt** (English): goal, known facts, allowed/forbidden commands, output path, command bound; never print credentials, tokens, cookies or student names.
-5. **Report.** Read the output file (else last `result` event of run.jsonl), verify the deciding claim with one read, and report task, model, effort, account, duration and answer.
+   Add `--dangerously-skip-permissions` only when asked and bounded. Wrap in `bwrap` (`runtime-references/CLI-RUNTIMES.md` section 11) unless tool owns a lock (`edu-ops`). No commits, PRs, LMS writes, messages, or store actions.
+4. **Prompt & report**: English prompt (goal, known facts, allowed/forbidden commands, output path, command bound; zero creds/tokens/cookies/student names); read output (else last `result` event of `run.jsonl`), verify deciding claim once, report task/model/effort/account/duration/answer.
