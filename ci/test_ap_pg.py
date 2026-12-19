@@ -88,7 +88,7 @@ if argv[:1] == ["exec"]:
             hba, ident = rules("pg_hba.conf"), rules("pg_ident.conf")
             errors, trust = int(env("FAKE_HBA_ERRORS", "0")), int(env("FAKE_HBA_TRUST", "0"))
             trust += sum(1 for r in hba if "trust" in r)
-            maps = sum(1 for r in ident if len(r) == 3 and r[0] == "ont" and r[2] == "ont_engine")
+            maps = sum(1 for r in ident if len(r) == 3 and ((r[0] == "ont" and r[2] == "ont_engine") or (r[0] == "kcpalantir" and r[2] == "kcpalantir_ro")))
             print("%d\t%d\t%d\t0\t%d" % (errors, trust, len(hba) + errors + int(env("FAKE_HBA_TRUST", "0")), maps))
         elif "pg_reload_conf" in stdin:
             print("t")
@@ -175,7 +175,7 @@ class Bed(unittest.TestCase):
         return json.loads((self.pg / "secrets.json").read_text())
 
 
-HBA = "local all postgres peer\nlocal all ont_engine peer map=ont\nhost all all all scram-sha-256\n"
+HBA = "local all postgres peer\nlocal all ont_engine peer map=ont\nlocal corpus kcpalantir_ro peer map=kcpalantir\nhost all all all scram-sha-256\n"
 # What the image's initdb leaves: synthetic, with the trust lines roles replaces.
 INITDB_HBA = "# synthetic\nlocal all all trust\nhost all all 127.0.0.1/32 trust\nhost all all all scram-sha-256\n"
 
@@ -325,7 +325,7 @@ class Roles(Bed):
         hba = (data / "pg_hba.conf").read_text()
         self.assertEqual(hba, HBA)
         self.assertNotIn("trust", hba)
-        self.assertEqual((data / "pg_ident.conf").read_text(), "ont root ont_engine\n")
+        self.assertEqual((data / "pg_ident.conf").read_text(), "ont root ont_engine\nkcpalantir kcpalantir-feed kcpalantir_ro\n")
         for name in ("pg_hba.conf", "pg_ident.conf"):
             self.assertEqual(stat.S_IMODE((data / name).stat().st_mode), 0o600, name)
         # The replaced file is kept once, with its stamp; no new file is left behind.
@@ -335,7 +335,7 @@ class Roles(Bed):
         self.assertEqual((data / before[0]).read_text(), INITDB_HBA)
         self.assertEqual(stat.S_IMODE((data / before[0]).stat().st_mode), 0o600)
         self.assertEqual(sorted(os.listdir(data)), sorted(["pg_hba.conf", "pg_ident.conf", before[0]]))
-        self.assertEqual(out["hba"], {"rules": 3, "before": before[0]})
+        self.assertEqual(out["hba"], {"rules": 4, "before": before[0]})
         # The role, then the reload, then the readback.
         psql = [c["stdin"] for c in self.calls("docker") if "psql" in c["argv"]]
         cluster, database = psql[0], psql[1]
@@ -361,12 +361,12 @@ class Roles(Bed):
             self.assertEqual((code, bad["ok"], bad["error"]), (1, False, "hba_unreadable"), env)
         # The script writes exactly these texts.
         self.assertEqual(appg.HBA, HBA)
-        self.assertEqual(appg.IDENT, "ont root ont_engine\n")
+        self.assertEqual(appg.IDENT, "ont root ont_engine\nkcpalantir kcpalantir-feed kcpalantir_ro\n")
 
     def test_roles_write_no_backup_when_there_was_no_file(self):
         self.ap_pg("prepare")
         code, out, _ = self.ap_pg("roles")
-        self.assertEqual((code, out["hba"]), (0, {"rules": 3, "before": None}))
+        self.assertEqual((code, out["hba"]), (0, {"rules": 4, "before": None}))
         self.assertEqual((self.pg / "data" / "pg_hba.conf").read_text(), HBA)
 
     def test_roles_wait_for_the_server_and_fail_when_it_never_answers(self):
@@ -721,8 +721,8 @@ class UnitFiles(unittest.TestCase):
         self.assertIn("RuntimeDirectory=ap-pg", lines)
         self.assertIn("WantedBy=multi-user.target", lines)
         self.assertNotIn("Environment=ONT_ROLE=", "\n".join(lines))
-        # The socket directory lies under the runtime directory, which only root can enter.
-        self.assertIn("RuntimeDirectoryMode=0700", lines)
+        # 0711 lets static user kcpalantir-feed traverse to socket/ without listing /run/ap-pg.
+        self.assertIn("RuntimeDirectoryMode=0711", lines)
         self.assertNotIn("trust", "\n".join(lines))
 
     def test_the_dump_timer_and_service(self):

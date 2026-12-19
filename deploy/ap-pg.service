@@ -9,10 +9,12 @@ Wants=network-online.target
 Type=simple
 # The bootstrap password of the image's first initdb lies here (scripts/ap-pg prepare); systemd removes it on stop.
 # So does socket/ (0700, made by prepare), the container's /var/run/postgresql: the server's Unix socket
-# /run/ap-pg/socket/.s.PGSQL.5432, where the engine logs in as ont_engine by peer through the map ont (roles writes
-# pg_hba.conf and pg_ident.conf). Only root enters /run/ap-pg.
+# /run/ap-pg/socket/.s.PGSQL.5432, where the engine logs in as ont_engine by peer through the map ont and
+# kcpalantir-feed logs in as kcpalantir_ro on corpus by peer through the map kcpalantir (roles writes
+# pg_hba.conf and pg_ident.conf). 0711 lets kcpalantir-feed traverse /run/ap-pg without listing it;
+# bootstrap-password stays 0400 and data/ + secrets.json stay 0700/0600.
 RuntimeDirectory=ap-pg
-RuntimeDirectoryMode=0700
+RuntimeDirectoryMode=0711
 ExecStartPre=-/usr/bin/docker rm --force ap-pg
 ExecStartPre=/usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-pg prepare
 ExecStart=/usr/bin/docker run --rm --name ap-pg --publish 127.0.0.1:5432:5432 --memory 1536m --memory-swap 1536m --oom-score-adj -500 --cpus 1 --volume /var/lib/agent-platform/pg/data:/var/lib/postgresql/data --volume /run/ap-pg/bootstrap-password:/run/secrets/ap-pg-bootstrap:ro --volume /run/ap-pg/socket:/var/run/postgresql --env POSTGRES_PASSWORD_FILE=/run/secrets/ap-pg-bootstrap pgvector/pgvector@sha256:5b07d56d9dff59b4dcfa6bb385f1870c9c4a2f30389bab4444e8d361e0739061 postgres -c shared_buffers=384MB -c maintenance_work_mem=256MB

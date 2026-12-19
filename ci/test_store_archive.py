@@ -778,6 +778,7 @@ class ArchiveTests(Base):
         self.assertIn("--confirm", words)
         self.assertNotIn("--vacuum", words)
         self.assertFalse([l for l in service if l.startswith("Environment=ONT_ROLE=")])
+        self.assertIn("ConditionPathExists=!/var/lib/ontology-platform/ont/v2/backend.json", service)
         for line in ("NoNewPrivileges=yes", "ProtectKernelModules=yes", "ProtectKernelLogs=yes",
                      "ProtectKernelTunables=yes", "ProtectControlGroups=yes", "ProtectHostname=yes",
                      "LockPersonality=yes", "RestrictRealtime=yes", "RestrictSUIDSGID=yes",
