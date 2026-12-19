@@ -207,6 +207,9 @@ struct F {
     tailscale_calls: Vec<Vec<String>>,
     launch_envs: Vec<Vec<(String, String)>>,
     cwd_git: Vec<(String, String, String, String)>,
+    /// Applied action log rows served by the fake `ont log` arm (R34).
+    log_rows: Vec<Value>,
+    log_withheld: u64,
 }
 impl F {
     fn new() -> Self {
@@ -283,6 +286,8 @@ impl F {
             tailscale_calls: vec![],
             launch_envs: vec![],
             cwd_git: vec![],
+            log_rows: vec![],
+            log_withheld: 0,
         };
         f.write_policy(json!({}));
         f.put("task", "invented-task", json!({"status": "open"}));
@@ -371,8 +376,28 @@ impl F {
             u["branch"] = json!("ap/widgets-list");
         }
         self.put("unit", key, u);
+        self.log_rows.push(json!({
+            "action_type": "add_unit",
+            "outcome": "applied",
+            "submitted_at": now,
+            "parameters": {"unit": oid("unit", key)},
+        }));
     }
-    /// Another session's `amend_unit`: a new objective, `amended_at` now.
+    /// Another session's `amend_unit` that changes `plan_digest` and appends a log row (R34).
+    fn restructure(&mut self, key: &str) -> String {
+        let now = stamp(self.clock);
+        let rev = self.revisions[&k("unit", key)] + 1;
+        let d = sha(format!("plan-{key}-{now}-{rev}").as_bytes());
+        self.modify("unit", key, json!({"plan_digest": d, "amended_at": now}));
+        self.log_rows.push(json!({
+            "action_type": "amend_unit",
+            "outcome": "applied",
+            "submitted_at": now,
+            "parameters": {"unit": oid("unit", key), "plan_digest": d},
+        }));
+        d
+    }
+    /// Another session's `amend_unit`: a new objective, `amended_at` now (omits `plan_digest`).
     fn amend(&mut self, key: &str) {
         let now = stamp(self.clock);
         let objective = format!("The invented widget list shows each widget once ({now}).");
@@ -381,6 +406,12 @@ impl F {
             key,
             json!({"objective": objective, "amended_at": now}),
         );
+        self.log_rows.push(json!({
+            "action_type": "amend_unit",
+            "outcome": "applied",
+            "submitted_at": now,
+            "parameters": {"unit": oid("unit", key)},
+        }));
     }
     fn tick(&mut self, seconds: u64) {
         self.clock += seconds;
@@ -574,6 +605,34 @@ impl F {
                 reply(
                     true,
                     &json!({"status": "ok", "markdown": table, "rows": rows.len(), "truncated": false}),
+                )
+            }
+            "log" => {
+                let action = input["action_type"].as_str().unwrap_or_default();
+                let outcome = input["outcome"].as_str();
+                // Real `ont log` returns rows newest-first (descending `seq`).
+                let rows: Vec<Value> = self
+                    .log_rows
+                    .iter()
+                    .rev()
+                    .filter(|row| {
+                        row["action_type"] == action && outcome.is_none_or(|o| row["outcome"] == o)
+                    })
+                    .cloned()
+                    .collect();
+                reply(
+                    true,
+                    &json!({
+                        "status": "ok",
+                        "now": now,
+                        "result": {
+                            "rows": rows,
+                            "continuation": null,
+                            "withheld": self.log_withheld,
+                            "skipped": 0,
+                            "scan_limited": false,
+                        },
+                    }),
                 )
             }
             "action" if args[1] == "validate" => self.validate(input),
@@ -1775,9 +1834,10 @@ fn r8_a_repair_look_resumes_the_session_in_the_same_directory_three_times_at_mos
     let (third, _) = f.ok(&resume(&f, &second["review"]));
     assert_eq!(third["session"], first["session"]);
     // A fourth look of the session: without `again`, refused by `review_round_cap` (R34);
-    // with `again`, reaches `resume_limit` (R8).
+    // with `again` and a changed `plan_digest`, reaches `resume_limit` (R8).
     f.tick(5);
     f.amend("u1");
+    f.restructure("u1");
     let e = f.refusal(&resume(&f, &third["review"]));
     assert_eq!(
         (code(&e), e.after),
@@ -2091,11 +2151,13 @@ fn r11_the_start_names_the_page_it_read_and_makes_no_pause() {
     r["abandon"] = json!(running);
     r["discard"] = json!(true);
     f.ok(&r);
+    f.tick(5);
+    f.restructure("u1");
     let mut reused = f.req("unit", "u1");
     reused["again"] = json!("override cap to verify request_id_reused");
     f.ok(&reused);
     f.tick(5);
-    f.amend("u1");
+    f.restructure("u1");
     let e = f.refusal(&reused);
     assert_eq!(
         (code(&e), e.after),
@@ -2569,6 +2631,7 @@ fn r17_r19_a_call_cut_after_the_stage_is_finished_from_its_report() {
     // own head as one run of 64 hexadecimal characters (here joined to a letter).
     f.tick(5);
     f.amend("u1");
+    f.restructure("u1");
     f.die_after = Some("close_run");
     let joined = format!("{}z", page_digest("u1", &f.get("unit", "u1")));
     f.answer("digest", Some(&joined));
@@ -4617,7 +4680,7 @@ fn earlier_section(reviews: &[&Value]) -> String {
         "\n## Earlier reports (claims of earlier reviewers; check them, do not trust them)\n\n{lines}\nDigest: "
     )
 }
-fn earlier_section_again(reviews: &[&Value], reason: &str) -> String {
+fn earlier_section_again(reviews: &[&Value], reason: &str, cap: &str) -> String {
     let lines: String = reviews
         .iter()
         .map(|v| {
@@ -4629,7 +4692,7 @@ fn earlier_section_again(reviews: &[&Value], reason: &str) -> String {
         })
         .collect();
     format!(
-        "\n## Earlier reports (claims of earlier reviewers; check them, do not trust them)\n\n{lines}\n## Again\n\n{reason}\n\nDigest: "
+        "\n## Earlier reports (claims of earlier reviewers; check them, do not trust them)\n\n{lines}\n## Again\n\n{reason}\n{cap}\n\nDigest: "
     )
 }
 
@@ -4677,7 +4740,7 @@ fn r32_key_form_resumes_the_newest_session_three_times_then_gives_earlier_report
         "re-review after amendment",
     ];
     f.tick(5);
-    f.amend("u1");
+    let d4 = f.restructure("u1");
     let fourth = keyed_ok(&mut f, &me_again);
     assert_ne!(fourth["session"], first["session"]);
     let prompt = prompt_of(&f, &fourth);
@@ -4685,28 +4748,31 @@ fn r32_key_form_resumes_the_newest_session_three_times_then_gives_earlier_report
     assert!(
         prompt.contains(&earlier_section_again(
             &[&first, &second, &third],
-            "re-review after amendment"
+            "re-review after amendment",
+            &format!("Past the cap: plan digest none -> {d4}")
         )),
         "{prompt}"
     );
     // That new session is then the newest: it is resumed.
     f.tick(5);
-    f.amend("u1");
+    let d5 = f.restructure("u1");
     let fifth = keyed_ok(&mut f, &me_again);
     assert_eq!(fifth["session"], fourth["session"]);
     // Two more sessions of three looks each: the earlier reports are the newest five.
     f.tick(5);
-    f.amend("u1");
+    let d6 = f.restructure("u1");
     let sixth = keyed_ok(&mut f, &me_again);
     assert_eq!(sixth["session"], fourth["session"]);
     f.tick(5);
-    f.amend("u1");
+    let d7 = f.restructure("u1");
     let seventh = keyed_ok(&mut f, &me_again);
     assert!(![&first["session"], &fourth["session"]].contains(&&seventh["session"]));
     assert!(prompt_of(&f, &seventh).contains(&earlier_section_again(
         &[&second, &third, &fourth, &fifth, &sixth],
-        "re-review after amendment"
+        "re-review after amendment",
+        &format!("Past the cap: plan digest {d6} -> {d7}")
     )));
+    let _ = d5;
     // The answer's list is the list of R20, every look of the subject.
     assert_eq!(seventh["reviews"].as_array().unwrap().len(), 7);
 }
@@ -4755,7 +4821,7 @@ fn r32_key_form_gives_earlier_where_a_resume_would_be_refused() {
         "re-review after amendment",
     ];
     f.tick(5);
-    f.amend("u1");
+    let dx = f.restructure("u1");
     let x = keyed_ok(&mut f, &me_again);
     assert!(![&first["session"], &v["session"], &w["session"]].contains(&&x["session"]));
     assert_eq!(
@@ -4764,7 +4830,8 @@ fn r32_key_form_gives_earlier_where_a_resume_would_be_refused() {
     );
     assert!(prompt_of(&f, &x).contains(&earlier_section_again(
         &[&first, &v, &w],
-        "re-review after amendment"
+        "re-review after amendment",
+        &format!("Past the cap: plan digest none -> {dx}")
     )));
     std::fs::write(f.t.join("policy.json"), policy.to_string()).unwrap();
     // A stage of the record whose unit still lives (`run_still_active` at admission): earlier.
@@ -4772,7 +4839,7 @@ fn r32_key_form_gives_earlier_where_a_resume_would_be_refused() {
     let unit = rec["unit"].as_str().unwrap().to_owned();
     f.alive.insert(unit.clone());
     f.tick(5);
-    f.amend("u1");
+    f.restructure("u1");
     let y = keyed_ok(&mut f, &me_again);
     assert_ne!(y["session"], x["session"]);
     f.alive.remove(&unit);
@@ -4780,6 +4847,7 @@ fn r32_key_form_gives_earlier_where_a_resume_would_be_refused() {
     // does, and is refused as the request form with the same `earlier` is.
     f.tick(5);
     f.amend("u1");
+    f.restructure("u1");
     f.die_after = Some("close_run");
     let e = keyed(&mut f, &me_again).unwrap_err();
     assert_eq!(e.after, Some("start"));
@@ -5097,6 +5165,7 @@ fn r34_hard_three_round_review_cap_for_pages_and_plans_with_again_override() {
     // Amend to a new digest so `already_reviewed` does not fire; 4th review hits `review_round_cap`.
     f.tick(5);
     f.amend("u1");
+    let d4 = f.restructure("u1");
     let before = spent(&f);
     let e = f.refusal(&f.req("unit", "u1"));
     assert_eq!(
@@ -5105,7 +5174,7 @@ fn r34_hard_three_round_review_cap_for_pages_and_plans_with_again_override() {
             ("review_round_cap".into(), "unit".into()),
             None,
             &Some("u1".to_owned()),
-            &json!({"closed": 3, "limit": 3})
+            &json!({"closed": 3, "limit": 3, "missing": ["again"]})
         )
     );
     assert_eq!(
@@ -5117,7 +5186,7 @@ fn r34_hard_three_round_review_cap_for_pages_and_plans_with_again_override() {
     let e = keyed(&mut f, &["u1", "--session", "lead-1"]).unwrap_err();
     assert_eq!(code(&e), ("review_round_cap".into(), "unit".into()));
     assert_eq!(spent(&f), before);
-    // Key form WITH `--again <reason>` overrides the cap and writes `## Again`.
+    // Key form WITH `--again <reason>` and changed `plan_digest` overrides the cap and writes `## Again`.
     let r4 = keyed_ok(
         &mut f,
         &[
@@ -5130,8 +5199,9 @@ fn r34_hard_three_round_review_cap_for_pages_and_plans_with_again_override() {
     );
     assert_eq!(r4["verdict"], "accept");
     assert!(
-        prompt_of(&f, &r4)
-            .contains("## Again\n\nLead approved extra round after architecture pivot\n")
+        prompt_of(&f, &r4).contains(&format!(
+            "## Again\n\nLead approved extra round after architecture pivot\nPast the cap: plan digest none -> {d4}\n"
+        ))
     );
 
     // 2. Plan looks (intent subject): accepts do not count; 3 closed repairs since the newest accept refuse a
@@ -6185,4 +6255,343 @@ fn plan_repair_look_always_blocking_kind_closes_repair() {
         assert_eq!(v.get("verdict_read"), read.as_ref(), "{kind}: {v}");
         assert!(v.get("marks").is_none(), "{kind}");
     }
+}
+
+/// Set up a page unit `u1` with 3 closed looks (`repair`, `repair`, `accept`).
+fn three_page_looks(f: &mut F) -> (Value, Value, Value) {
+    let r1 = first_look(f, "repair");
+    f.tick(5);
+    f.amend("u1");
+    let r2 = first_look(f, "repair");
+    f.tick(5);
+    f.amend("u1");
+    let r3 = first_look(f, "accept");
+    (r1, r2, r3)
+}
+
+// spec: specs/ap/unit-review.md#R34
+#[test]
+fn r34_a_fourth_look_needs_a_changed_plan_digest_or_a_routed_user_request() {
+    let mut f = F::new();
+    three_page_looks(&mut f);
+
+    // 4th look passes with `again` after `restructure` (plan digest changed from none -> d4).
+    f.tick(5);
+    let d4 = f.restructure("u1");
+    let mut r4 = f.req("unit", "u1");
+    r4["again"] = json!("restructured after third look");
+    let (v4, _) = f.ok(&r4);
+    assert_eq!(v4["verdict"], "accept");
+    assert!(prompt_of(&f, &v4).contains(&format!(
+        "## Again\n\nrestructured after third look\nPast the cap: plan digest none -> {d4}\n"
+    )));
+
+    // 5th look with `again` and no new change is refused (reference is the newest closed look).
+    f.tick(5);
+    let before = spent(&f);
+    let mut r5 = f.req("unit", "u1");
+    r5["again"] = json!("no new change");
+    let e = f.refusal(&r5);
+    assert_eq!(
+        (code(&e), e.after, &e.detail),
+        (
+            ("review_round_cap".into(), "unit".into()),
+            None,
+            &json!({"closed": 4, "limit": 3, "missing": ["plan_digest", "user_request"]})
+        )
+    );
+    assert_eq!(spent(&f), before);
+
+    // Every `user_request` rejection reason is reported in `detail["user_request"]`.
+    let last_closed = f.get("review", v4["review"].as_str().unwrap())["closed_at"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let old_stamp = last_closed.clone();
+    f.tick(5);
+    let new_stamp = stamp(f.clock);
+    let put_req = |f: &mut F, key: &str, status: &str, verified: bool, route: Value, at: &str| {
+        let mut obj = json!({
+            "status": status,
+            "words_verified": verified,
+            "recorded_at": at,
+        });
+        for (k, v) in route.as_object().unwrap() {
+            obj[k] = v.clone();
+        }
+        f.put("request", key, obj);
+    };
+    put_req(
+        &mut f,
+        "req-not-current",
+        "superseded",
+        true,
+        json!({"route": "intent", "intent": oid("intent", "widgets")}),
+        &new_stamp,
+    );
+    put_req(
+        &mut f,
+        "req-unverified",
+        "current",
+        false,
+        json!({"route": "intent", "intent": oid("intent", "widgets")}),
+        &new_stamp,
+    );
+    put_req(
+        &mut f,
+        "req-other-intent",
+        "current",
+        true,
+        json!({"route": "intent", "intent": oid("intent", "other")}),
+        &new_stamp,
+    );
+    put_req(
+        &mut f,
+        "req-old",
+        "current",
+        true,
+        json!({"route": "intent", "intent": oid("intent", "widgets")}),
+        &old_stamp,
+    );
+    for (req_key, expected_reason) in [
+        ("req-missing", "unknown"),
+        ("req-not-current", "not_current"),
+        ("req-unverified", "words_not_verified"),
+        ("req-other-intent", "not_routed_to_the_intent"),
+        ("req-old", "not_after_the_last_look"),
+    ] {
+        let mut req = f.req("unit", "u1");
+        req["again"] = json!("checking request reason");
+        req["user_request"] = json!(req_key);
+        let e = f.refusal(&req);
+        assert_eq!(
+            (code(&e), &e.detail["user_request"], &e.detail["missing"]),
+            (
+                ("review_round_cap".into(), "unit".into()),
+                &json!(expected_reason),
+                &json!(["plan_digest", "user_request"])
+            ),
+            "{req_key}: {e:?}"
+        );
+    }
+
+    // Valid request with `route: "intent"` lets the 5th look pass and writes the cap line.
+    put_req(
+        &mut f,
+        "req-intent-ok",
+        "current",
+        true,
+        json!({"route": "intent", "intent": oid("intent", "widgets")}),
+        &new_stamp,
+    );
+    let mut r5_ok = f.req("unit", "u1");
+    r5_ok["again"] = json!("user asked for another look");
+    r5_ok["user_request"] = json!("req-intent-ok");
+    let (v5, _) = f.ok(&r5_ok);
+    assert_eq!(v5["verdict"], "accept");
+    assert!(prompt_of(&f, &v5).contains(
+        "## Again\n\nuser asked for another look\nPast the cap: user request req-intent-ok\n"
+    ));
+
+    // Valid request with `route: "subject"` via key form `--user-request` lets the 6th look pass.
+    f.tick(5);
+    let stamp6 = stamp(f.clock);
+    put_req(
+        &mut f,
+        "req-subject-ok",
+        "current",
+        true,
+        json!({"route": "subject", "subject": oid("intent", "widgets")}),
+        &stamp6,
+    );
+    let v6 = keyed_ok(
+        &mut f,
+        &[
+            "u1",
+            "--session",
+            "lead-1",
+            "--again",
+            "subject routed request",
+            "--user-request",
+            "req-subject-ok",
+        ],
+    );
+    assert_eq!(v6["verdict"], "accept");
+    assert!(prompt_of(&f, &v6).contains(
+        "## Again\n\nsubject routed request\nPast the cap: user request req-subject-ok\n"
+    ));
+
+    // A second `--user-request` is `usage`.
+    let e = keyed(
+        &mut f,
+        &[
+            "u1",
+            "--session",
+            "lead-1",
+            "--again",
+            "dup flag",
+            "--user-request",
+            "req-intent-ok",
+            "--user-request",
+            "req-subject-ok",
+        ],
+    )
+    .unwrap_err();
+    assert_eq!(code(&e), ("usage".into(), "args".into()));
+
+    // A withheld log answer shows no digest change even after `restructure`.
+    f.tick(5);
+    f.restructure("u1");
+    f.log_withheld = 1;
+    let mut r7 = f.req("unit", "u1");
+    r7["again"] = json!("log withheld");
+    let e = f.refusal(&r7);
+    assert_eq!(
+        (code(&e), &e.detail["missing"]),
+        (
+            ("review_round_cap".into(), "unit".into()),
+            &json!(["plan_digest", "user_request"])
+        )
+    );
+    f.log_withheld = 0;
+
+    // A unit without an `intent` has no routed user request.
+    let mut uf = F::new();
+    three_page_looks(&mut uf);
+    uf.modify("unit", "u1", json!({"intent": null}));
+    uf.tick(5);
+    let u_stamp = stamp(uf.clock);
+    uf.put(
+        "request",
+        "req-orphan",
+        json!({
+            "status": "current",
+            "words_verified": true,
+            "route": "intent",
+            "intent": oid("intent", "widgets"),
+            "recorded_at": u_stamp,
+        }),
+    );
+    let mut ru = uf.req("unit", "u1");
+    ru["again"] = json!("no intent on unit");
+    ru["user_request"] = json!("req-orphan");
+    let e = uf.refusal(&ru);
+    assert_eq!(
+        (code(&e), &e.detail["user_request"]),
+        (
+            ("review_round_cap".into(), "unit".into()),
+            &json!("not_routed_to_the_intent")
+        )
+    );
+}
+
+// spec: specs/ap/unit-review.md#R34
+#[test]
+fn r34_again_alone_is_refused_past_the_third_look() {
+    let mut f = F::new();
+    three_page_looks(&mut f);
+    f.tick(5);
+    f.amend("u1");
+    let before = spent(&f);
+
+    // Without `again`: missing `["again"]`.
+    let e = f.refusal(&f.req("unit", "u1"));
+    assert_eq!(
+        (code(&e), e.after, &e.detail),
+        (
+            ("review_round_cap".into(), "unit".into()),
+            None,
+            &json!({"closed": 3, "limit": 3, "missing": ["again"]})
+        )
+    );
+    assert_eq!(spent(&f), before);
+
+    // With `again` alone after `F::amend` (objective changed, `plan_digest` kept): refused.
+    let mut r = f.req("unit", "u1");
+    r["again"] = json!("just trying again");
+    let e = f.refusal(&r);
+    assert_eq!(
+        (code(&e), e.after, &e.detail),
+        (
+            ("review_round_cap".into(), "unit".into()),
+            None,
+            &json!({"closed": 3, "limit": 3, "missing": ["plan_digest", "user_request"]})
+        )
+    );
+    assert_eq!(spent(&f), before);
+
+    // Key form with `--again` alone is also refused before any fetch, prompt or start.
+    let e = keyed(
+        &mut f,
+        &[
+            "u1",
+            "--session",
+            "lead-1",
+            "--again",
+            "key form again alone",
+        ],
+    )
+    .unwrap_err();
+    assert_eq!(
+        (code(&e), e.after, &e.detail),
+        (
+            ("review_round_cap".into(), "unit".into()),
+            None,
+            &json!({"closed": 3, "limit": 3, "missing": ["plan_digest", "user_request"]})
+        )
+    );
+    assert_eq!(spent(&f), before);
+
+    // Omitted `plan_digest` and explicit `plan_digest: null` on `amend_unit` inside the historical
+    // cutoff (`submitted_at <= started_at` of the 3rd look) preserve the previous value (R64/R65/R73):
+    // neither clears `d_init`, so the 4th look is still refused `review_round_cap`.
+    let mut af = F::new();
+    let d_init = af.restructure("u1");
+    let _ = first_look(&mut af, "repair");
+    af.tick(5);
+    af.amend("u1"); // omits `plan_digest`
+    let _ = first_look(&mut af, "repair");
+    af.tick(5);
+    af.amend("u1"); // omits `plan_digest`, before the 3rd look
+    af.tick(5);
+    af.log_rows.push(json!({
+        "action_type": "amend_unit",
+        "outcome": "applied",
+        "submitted_at": stamp(af.clock),
+        "parameters": {"unit": oid("unit", "u1"), "plan_digest": null},
+    }));
+    af.tick(5);
+    let _ = first_look(&mut af, "accept"); // 3rd look starts AFTER omitted & null rows!
+    af.tick(5);
+    af.amend("u1");
+    let mut ra = af.req("unit", "u1");
+    ra["again"] = json!("omitted and null plan_digest before third look");
+    let e = af.refusal(&ra);
+    assert_eq!(
+        (code(&e), &e.detail["missing"]),
+        (
+            ("review_round_cap".into(), "unit".into()),
+            &json!(["plan_digest", "user_request"])
+        ),
+        "omitted and null plan_digest on amend_unit must preserve {d_init}"
+    );
+
+    // Equal `submitted_at` tie-break: two `amend_unit` rows at the exact same second resolve to
+    // the newer row (newest-first order in `ont log`), so no false change is reported.
+    let mut tf = F::new();
+    tf.restructure("u1");
+    tf.restructure("u1"); // same clock second as previous restructure!
+    three_page_looks(&mut tf);
+    tf.tick(5);
+    tf.amend("u1");
+    let mut rt = tf.req("unit", "u1");
+    rt["again"] = json!("equal timestamp tie break");
+    let e = tf.refusal(&rt);
+    assert_eq!(
+        (code(&e), &e.detail["missing"]),
+        (
+            ("review_round_cap".into(), "unit".into()),
+            &json!(["plan_digest", "user_request"])
+        )
+    );
 }
