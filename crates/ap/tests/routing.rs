@@ -1442,3 +1442,125 @@ fn routing_pass_reads_intents_by_a_thousand_halving() {
         assert_eq!(asked, HALVED.map(|l| json!(l)));
     }
 }
+
+// spec: specs/ap/routing.md#R16
+// spec: specs/ap/policy.md#R25
+#[test]
+fn tier_not_qualified_refuses_schema_unit_outside_ontology_qualified() {
+    let mut f = Fake::new();
+    let ont = json!({
+        "qualified": [["claude", OPUS]],
+        "suite": "oec-design-briefs",
+        "bar_bps": 8000,
+        "evidence": [{"pair": ["claude", OPUS], "eval_run": "act-ev-oec-1", "score_bps": 8500}]
+    });
+    let p = json!({
+        "models": {"allowed": [HAIKU, SONNET, OPUS], "never": []},
+        "accounts": {"claude": ["/scratch/a"]},
+        "routing": map(),
+        "ontology": ont.clone()
+    });
+    f.raw_policy(p.to_string().as_bytes());
+
+    // Implementer outside ontology.qualified (with routing.map.default allowing SONNET).
+    let mut p_default = p.clone();
+    p_default["routing"]["map"]
+        .as_object_mut()
+        .unwrap()
+        .remove("schema");
+    f.raw_policy(p_default.to_string().as_bytes());
+    let u_bad_impl = unit("s-bad-impl", "schema", SONNET, OPUS);
+    let e = routing::check_ready(&mut f, None, &u_bad_impl).unwrap_err();
+    assert_eq!(
+        (e.code, e.field.as_str(), &e.detail["qualified"]),
+        (
+            "tier_not_qualified",
+            "implementer",
+            &json!([["claude", OPUS]])
+        )
+    );
+
+    // Verifier outside ontology.qualified.
+    let u_bad_ver = unit("s-bad-ver", "schema", OPUS, SONNET);
+    let e = routing::check_ready(&mut f, None, &u_bad_ver).unwrap_err();
+    assert_eq!(
+        (e.code, e.field.as_str(), &e.detail["qualified"]),
+        ("tier_not_qualified", "verifier", &json!([["claude", OPUS]]))
+    );
+
+    // Order: R51 routing check runs before tier_not_qualified.
+    f.raw_policy(p.to_string().as_bytes());
+    let u_below = unit("s-below", "schema", HAIKU, SONNET);
+    let e = routing::check_ready(&mut f, None, &u_below).unwrap_err();
+    assert_eq!(e.code, "tier_below_map");
+
+    // Both tiers qualified: passes.
+    let u_ok = unit("s-ok", "schema", OPUS, OPUS);
+    assert!(routing::check_ready(&mut f, None, &u_ok).is_ok());
+
+    // Other kinds are not judged by ontology.qualified.
+    let u_rust = unit("r-ok", "rust", SONNET, SONNET);
+    assert!(routing::check_ready(&mut f, None, &u_rust).is_ok());
+
+    // Without routing member, schema qualification is still enforced.
+    let p_no_routing = json!({
+        "models": {"allowed": [HAIKU, SONNET, OPUS], "never": []},
+        "accounts": {"claude": ["/scratch/a"]},
+        "ontology": ont
+    });
+    f.raw_policy(p_no_routing.to_string().as_bytes());
+    let e = routing::check_ready(&mut f, None, &u_bad_impl).unwrap_err();
+    assert_eq!(
+        (e.code, e.field.as_str()),
+        ("tier_not_qualified", "implementer")
+    );
+
+    // Empty ontology.qualified: nothing is tested.
+    let p_empty = json!({
+        "models": {"allowed": [HAIKU, SONNET, OPUS], "never": []},
+        "accounts": {"claude": ["/scratch/a"]},
+        "routing": p_default["routing"].clone(),
+        "ontology": {"qualified": [], "suite": "oec-design-briefs", "bar_bps": 8000, "evidence": []}
+    });
+    f.raw_policy(p_empty.to_string().as_bytes());
+    assert!(routing::check_ready(&mut f, None, &u_bad_impl).is_ok());
+
+    // Absent ontology: nothing is tested.
+    f.policy(p_default["routing"].clone());
+    assert!(routing::check_ready(&mut f, None, &u_bad_impl).is_ok());
+
+    // End-to-end via `ap unit ready` (before acceptance checks on base).
+    let mut g = Fake::new();
+    g.raw_policy(p_no_routing.to_string().as_bytes());
+    let mut ready_unit = json!({
+        "lane": "small",
+        "class": "contract",
+        "state": "draft",
+        "kind": "schema",
+        "objective": "obj",
+        "repository": "park-kyungchan/lifecycle-platform",
+        "write_set": ["ontology/work.schema.json"],
+        "acceptance": [{"kind": "fails_on_base", "check": "false"}],
+        "implementer": {"runtime": "claude", "model": SONNET, "effort": "high"},
+        "verifier": {"runtime": "claude", "model": OPUS, "effort": "high"}
+    });
+    ready_unit["page_digest"] = json!(ap::unit::render::page_digest(
+        "s-ready-refused",
+        &ready_unit
+    ));
+    g.put("unit", "s-ready-refused", ready_unit);
+    let e = op(
+        &mut g,
+        &["ready"],
+        json!({"request_id": "r-q-1", "agent": "lead", "session": "s1", "unit": "s-ready-refused"}),
+    )
+    .unwrap_err();
+    assert_eq!(
+        (e.code.as_str(), e.field.as_str(), &e.detail["qualified"]),
+        (
+            "tier_not_qualified",
+            "implementer",
+            &json!([["claude", OPUS]])
+        )
+    );
+}

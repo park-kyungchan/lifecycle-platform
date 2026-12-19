@@ -1741,7 +1741,19 @@ fn with_leads() -> Value {
             "models": [["claude", "claude-opus-4-1"], ["codex", "sonnet"]]},
         "execution_lead": {"context_window": 50_000, "compact_at": 0.5},
         "exception_lead": {"context_window": 2_000_000, "compact_at": 0.98, "denied_tools": []}});
-    p["ontology"] = json!({"qualified": [["claude", "claude-opus-4-1"], ["agy", "sonnet"]]});
+    p["routing"]["map"]
+        .as_object_mut()
+        .unwrap()
+        .remove("schema");
+    p["ontology"] = json!({
+        "qualified": [["claude", "claude-opus-4-1"], ["agy", "sonnet"]],
+        "suite": "oec-design-briefs",
+        "bar_bps": 8000,
+        "evidence": [
+            {"pair": ["claude", "claude-opus-4-1"], "eval_run": "act-evolve-1-2", "score_bps": 8000},
+            {"pair": ["agy", "sonnet"], "eval_run": "act-evolve-1-3", "score_bps": 8500}
+        ]
+    });
     p["scheduling"] =
         json!({"lead_preference": [["claude", "claude-opus-4-1"], ["agy", "sonnet"]]});
     p
@@ -1921,7 +1933,6 @@ fn r25_a_malformed_member_is_refused_by_its_reader() {
         ),
         ("ontology", json!("x"), "ontology is not an object"),
         ("ontology", json!({}), "ontology.qualified "),
-        ("ontology", json!({"qualified": []}), "ontology.qualified "),
         (
             "ontology",
             json!({"qualified": [["claude", "sonnet"]], "extra": 1}),
@@ -1931,6 +1942,50 @@ fn r25_a_malformed_member_is_refused_by_its_reader() {
             "ontology",
             json!({"qualified": [["claude", "opus-9"]]}),
             "ontology.qualified.0 ",
+        ),
+        (
+            "ontology",
+            json!({"qualified": [["claude", "sonnet"]]}),
+            "ontology.qualified.0 has no eval_run evidence",
+        ),
+        (
+            "ontology",
+            json!({
+                "qualified": [["claude", "sonnet"]],
+                "bar_bps": 8000,
+                "evidence": [{"pair": ["claude", "sonnet"], "eval_run": "act-ev-1", "score_bps": 7999}]
+            }),
+            "ontology.qualified.0 has score_bps 7999 under bar_bps 8000",
+        ),
+        (
+            "ontology",
+            json!({"qualified": [], "suite": ""}),
+            "ontology.suite ",
+        ),
+        (
+            "ontology",
+            json!({"qualified": [], "suite": "a/../b"}),
+            "ontology.suite ",
+        ),
+        (
+            "ontology",
+            json!({"qualified": [], "bar_bps": 10001}),
+            "ontology.bar_bps ",
+        ),
+        (
+            "ontology",
+            json!({"qualified": [], "evidence": "bad"}),
+            "ontology.evidence ",
+        ),
+        (
+            "ontology",
+            json!({"qualified": [], "evidence": [{"pair": ["claude", "sonnet"], "eval_run": "bad", "score_bps": 8000}]}),
+            "ontology.evidence.0.eval_run ",
+        ),
+        (
+            "ontology",
+            json!({"qualified": [], "evidence": [{"pair": ["claude", "sonnet"], "eval_run": "act-ev-1", "score_bps": 10001}]}),
+            "ontology.evidence.0.score_bps ",
         ),
         ("scheduling", json!(1), "scheduling is not an object"),
         ("scheduling", json!({}), "scheduling.lead_preference "),
@@ -1971,10 +2026,53 @@ fn r25_a_malformed_member_is_refused_by_its_reader() {
         "{detail}"
     );
     assert!(detail.ends_with("matches models.never"), "{detail}");
+    // Empty qualified passes, and routing.map.schema is checked only when non-empty.
+    let mut empty_ont = with_leads();
+    empty_ont["ontology"] =
+        json!({"qualified": [], "suite": "oec-design-briefs", "bar_bps": 8000, "evidence": []});
+    empty_ont["routing"] = json!({
+        "order": [["claude", "sonnet"], ["claude", "claude-opus-4-1"]],
+        "large_lines": 500,
+        "map": {
+            "default": {"small": {"implementer": ["claude", "sonnet"], "verifier": ["claude", "claude-opus-4-1"]},
+                "large": {"implementer": ["claude", "sonnet"], "verifier": ["claude", "claude-opus-4-1"]}},
+            "schema": {"small": {"implementer": ["claude", "sonnet"], "verifier": ["claude", "claude-opus-4-1"]},
+                "large": {"implementer": ["claude", "sonnet"], "verifier": ["claude", "claude-opus-4-1"]}}
+        },
+        "bar": {"rate": 0.4, "window_days": 7, "min_merged": 3}
+    });
+    assert!(check(&Fake::json(&empty_ont), None).is_ok());
+    // Non-empty qualified rejects unqualified pairs in routing.map.schema.
+    empty_ont["ontology"] = json!({
+        "qualified": [["claude", "claude-opus-4-1"]],
+        "suite": "oec-design-briefs",
+        "bar_bps": 8000,
+        "evidence": [{"pair": ["claude", "claude-opus-4-1"], "eval_run": "act-ev-1", "score_bps": 8000}]
+    });
+    let Refusal { reader, failure } = check(&Fake::json(&empty_ont), None).unwrap_err();
+    assert_eq!(
+        (reader, failure.code, failure.field.as_str()),
+        (Some("ontology"), "policy_invalid", "policy")
+    );
+    assert!(
+        failure
+            .detail
+            .as_str()
+            .unwrap()
+            .starts_with("routing.map.schema.small.implementer "),
+        "{}",
+        failure.detail
+    );
+    // Qualified pairs in routing.map.schema pass.
+    empty_ont["routing"]["map"]["schema"] = json!({
+        "small": {"implementer": ["claude", "claude-opus-4-1"], "verifier": ["claude", "claude-opus-4-1"]},
+        "large": {"implementer": ["claude", "claude-opus-4-1"], "verifier": ["claude", "claude-opus-4-1"]}
+    });
+    assert!(check(&Fake::json(&empty_ont), None).is_ok());
     // The order: merge before roles, roles before ontology, ontology before scheduling.
     let mut p = with_leads();
     p["scheduling"] = json!({"lead_preference": [["codex", "sonnet"]]});
-    p["ontology"] = json!({"qualified": []});
+    p["ontology"] = json!({"qualified": [["claude", "opus-9"]]});
     let Refusal { reader, .. } = check(&Fake::json(&p), None).unwrap_err();
     assert_eq!(reader, Some("ontology"));
     p["roles"] = json!([]);

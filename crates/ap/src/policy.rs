@@ -223,13 +223,44 @@ fn invalid(detail: String) -> Failure {
     fail("policy_invalid", "policy", json!(detail))
 }
 
+/// The default qualification bar in basis points for `ontology.qualified` (R25).
+pub const DEFAULT_ONTOLOGY_BAR_BPS: u64 = 8_000;
+/// The most entries of `ontology.evidence` (R25).
+const EVIDENCE_MOST: usize = 64;
+/// The members of `ontology` (R25).
+const ONTOLOGY_MEMBERS: [&str; 4] = ["qualified", "suite", "bar_bps", "evidence"];
+/// The members of one entry of `ontology.evidence` (R25).
+const EVIDENCE_MEMBERS: [&str; 3] = ["pair", "eval_run", "score_bps"];
+
+/// One entry of `ontology.evidence` (R25).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OntologyEvidence {
+    pair: Pair,
+    eval_run: String,
+    score_bps: u64,
+}
+
 /// The list of pairs `v` at the member `at`, each `<cli>` one of `clis` (R25).
 fn pairs(policy: &Value, at: &str, v: &Value, clis: &[&str]) -> Result<Vec<Pair>, Failure> {
+    pairs_with_min(policy, at, v, clis, 1)
+}
+
+/// The list of pairs `v` at the member `at`, with `min_len..=PAIRS_MOST` entries (R25).
+fn pairs_with_min(
+    policy: &Value,
+    at: &str,
+    v: &Value,
+    clis: &[&str],
+    min_len: usize,
+) -> Result<Vec<Pair>, Failure> {
     let list = v
         .as_array()
-        .filter(|l| !l.is_empty() && l.len() <= PAIRS_MOST);
-    let list =
-        list.ok_or_else(|| invalid(format!("{at} is not a list of 1 to 20 [cli, model] pairs")))?;
+        .filter(|l| l.len() >= min_len && l.len() <= PAIRS_MOST);
+    let list = list.ok_or_else(|| {
+        invalid(format!(
+            "{at} is not a list of {min_len} to {PAIRS_MOST} [cli, model] pairs"
+        ))
+    })?;
     let allowed = policy["models"]["allowed"].as_array();
     let never = policy["models"]["never"].as_array();
     let mut out: Vec<Pair> = vec![];
@@ -394,12 +425,129 @@ pub fn roles(policy: &Value) -> Result<Vec<(String, RolePolicy)>, Failure> {
 }
 
 /// The optional top-level member `ontology` (R25): its `qualified` pairs, none when absent.
+/// Empty `qualified` is allowed so schema units keep `routing.map.schema` until a model qualifies.
+/// Every pair in `qualified` must have matching `evidence` with `score_bps >= bar_bps` (default 8000).
 pub fn ontology(policy: &Value) -> Result<Option<Vec<Pair>>, Failure> {
-    let Some(o) = member_object(policy, "ontology", &["qualified"])? else {
+    let Some(o) = member_object(policy, "ontology", &ONTOLOGY_MEMBERS)? else {
         return Ok(None);
     };
     let q = o.get("qualified").unwrap_or(&Value::Null);
-    pairs(policy, "ontology.qualified", q, &PAIR_CLIS).map(Some)
+    let qualified = pairs_with_min(policy, "ontology.qualified", q, &PAIR_CLIS, 0)?;
+    if let Some(s) = o.get("suite") {
+        let ok = s
+            .as_str()
+            .is_some_and(|t| !t.is_empty() && t.len() <= 80 && !t.contains(".."));
+        if !ok {
+            return Err(invalid(
+                "ontology.suite is not a non-empty string of at most 80 bytes without .."
+                    .to_owned(),
+            ));
+        }
+    }
+    let bar_bps = match o.get("bar_bps") {
+        None => DEFAULT_ONTOLOGY_BAR_BPS,
+        Some(v) => v.as_u64().filter(|n| *n <= 10_000).ok_or_else(|| {
+            invalid("ontology.bar_bps is not an integer from 0 to 10000".to_owned())
+        })?,
+    };
+    let evidence = match o.get("evidence") {
+        None => vec![],
+        Some(v) => {
+            let list = v
+                .as_array()
+                .filter(|l| l.len() <= EVIDENCE_MOST)
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "ontology.evidence is not a list of at most {EVIDENCE_MOST} entries"
+                    ))
+                })?;
+            let mut out = Vec::with_capacity(list.len());
+            for (i, entry) in list.iter().enumerate() {
+                let at = format!("ontology.evidence.{i}");
+                let obj = entry
+                    .as_object()
+                    .ok_or_else(|| invalid(format!("{at} is not an object")))?;
+                if let Some(k) = obj.keys().find(|k| !EVIDENCE_MEMBERS.contains(&k.as_str())) {
+                    return Err(invalid(format!("{at}.{k} is not a member of evidence")));
+                }
+                let pair = obj
+                    .get("pair")
+                    .and_then(Value::as_array)
+                    .filter(|p| p.len() == 2)
+                    .and_then(|p| Some((p[0].as_str()?, p[1].as_str()?)))
+                    .filter(|(c, m)| PAIR_CLIS.contains(c) && !m.is_empty())
+                    .map(|(c, m)| (c.to_owned(), m.to_owned()))
+                    .ok_or_else(|| invalid(format!("{at}.pair is not a [cli, model] pair")))?;
+                let eval_run = obj
+                    .get("eval_run")
+                    .and_then(Value::as_str)
+                    .filter(|k| key_form(k))
+                    .map(str::to_owned)
+                    .ok_or_else(|| invalid(format!("{at}.eval_run is not an eval_run key")))?;
+                let score_bps = obj
+                    .get("score_bps")
+                    .and_then(Value::as_u64)
+                    .filter(|n| *n <= 10_000)
+                    .ok_or_else(|| {
+                        invalid(format!("{at}.score_bps is not an integer from 0 to 10000"))
+                    })?;
+                out.push(OntologyEvidence {
+                    pair,
+                    eval_run,
+                    score_bps,
+                });
+            }
+            out
+        }
+    };
+    for (i, pair) in qualified.iter().enumerate() {
+        let Some(ev) = evidence.iter().rev().find(|e| &e.pair == pair) else {
+            return Err(invalid(format!(
+                "ontology.qualified.{i} has no eval_run evidence"
+            )));
+        };
+        if ev.score_bps < bar_bps {
+            return Err(invalid(format!(
+                "ontology.qualified.{i} has score_bps {} under bar_bps {bar_bps} ({})",
+                ev.score_bps, ev.eval_run
+            )));
+        }
+    }
+    Ok(Some(qualified))
+}
+
+/// Checks that `routing.map.schema` rows only name pairs in `ontology.qualified` when it is
+/// non-empty (R25). Absent `routing.map.schema` or empty `qualified` passes.
+pub fn check_ontology_routing_schema(policy: &Value, qualified: &[Pair]) -> Result<(), Failure> {
+    if qualified.is_empty() {
+        return Ok(());
+    }
+    let Some(schema_row) = policy
+        .pointer("/routing/map/schema")
+        .and_then(Value::as_object)
+    else {
+        return Ok(());
+    };
+    for size in ["small", "large"] {
+        let Some(roles) = schema_row.get(size).and_then(Value::as_object) else {
+            continue;
+        };
+        for role in ["implementer", "verifier"] {
+            let pair = roles
+                .get(role)
+                .and_then(Value::as_array)
+                .filter(|p| p.len() == 2)
+                .and_then(|p| Some((p[0].as_str()?, p[1].as_str()?)));
+            if let Some((cli, model)) = pair
+                && !qualified.iter().any(|(c, m)| c == cli && m == model)
+            {
+                return Err(invalid(format!(
+                    "routing.map.schema.{size}.{role} is not in ontology.qualified"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The optional top-level member `scheduling` (R25): its `lead_preference` pairs, never `codex`.
@@ -763,7 +911,13 @@ pub fn check(s: &impl System, file: Option<&Path>) -> Result<Value, Refusal> {
     )?;
     at("merge", merge(&value).map(drop))?;
     at("roles", roles(&value).map(drop))?;
-    at("ontology", ontology(&value).map(drop))?;
+    at(
+        "ontology",
+        ontology(&value).and_then(|q| match q {
+            Some(q) => check_ontology_routing_schema(&value, &q),
+            None => Ok(()),
+        }),
+    )?;
     at("scheduling", scheduling(&value).map(drop))?;
     let path = w.file.to_str().unwrap_or_default();
     Ok(json!({"status": "ok", "path": path, "sha256": sha256, "readers": READERS}))

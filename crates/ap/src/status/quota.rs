@@ -1316,6 +1316,11 @@ pub(crate) fn select_judged_route(
     } else {
         None
     };
+    let qualified = if implementer_kind == Some("schema") {
+        crate::policy::ontology(policy)?.filter(|q| !q.is_empty())
+    } else {
+        None
+    };
     let snapshot = report_with_store(s, policy, store);
     let admitted = avoid
         .family
@@ -1335,6 +1340,10 @@ pub(crate) fn select_judged_route(
                         &candidate.model,
                         kind,
                     ))
+                })
+                || qualified.as_ref().is_some_and(|q| {
+                    !q.iter()
+                        .any(|(c, m)| c == &candidate.runtime && m == &candidate.model)
                 })
         },
     );

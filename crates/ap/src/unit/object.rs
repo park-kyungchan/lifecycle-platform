@@ -1548,8 +1548,8 @@ fn ready(
         {
             return Err(fail("page_not_reviewed", "unit", json!({"digest": digest})));
         }
-        // The routing map's tests, before the acceptance checks run on the base (`specs/ap/routing.md` R7).
-        super::routing::check_unit(s, store, &u)?;
+        // The routing map's tests and schema qualification, before the acceptance checks run on the base (`specs/ap/routing.md` R7, R16).
+        super::routing::check_ready(s, store, &u)?;
         (base, checks) = on_base(s, store, &u)?;
     }
     let action = ready_action(key, &u, digest)?;
@@ -1592,7 +1592,7 @@ pub(super) fn program_first(
     (key, u, revision): (&str, &Value, String),
 ) -> Result<(), Failure> {
     design_reviewed(s, store, u, false)?;
-    super::routing::check_unit(s, store, u)?;
+    super::routing::check_ready(s, store, u)?;
     let action = ready_action(key, u, render::page_digest(key, u))?;
     let call = work::Call {
         expected: vec![(id::<objects::Unit>(key), revision)],
