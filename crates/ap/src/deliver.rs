@@ -4629,6 +4629,7 @@ fn allow_installer_code(code: &str, exit: Option<i64>) -> String {
         // deliver.rs & end states
         "installed",
         "current",
+        "ddl_activated",
         "not_started",
         "failed_restored",
         "failed",
@@ -4828,7 +4829,7 @@ fn collect_pass_members(rec: &Value, is_rollback: bool) -> Vec<PassMember> {
             allow_installer_code(if code.is_empty() { end } else { code }, None),
             String::new(),
         )
-    } else if matches!(end, "installed" | "current") {
+    } else if matches!(end, "installed" | "current" | "ddl_activated") {
         ("ok", end.to_owned(), String::new())
     } else if end == "refused" && matches!(code, "busy" | "attempt_exists") {
         ("skipped", code.to_owned(), String::new())
@@ -5288,7 +5289,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
     let code = c.rec["code"].as_str().unwrap_or_default();
     let exit = match (c.rec["end"].as_str(), c.rec["outcome"] == "failed") {
         (_, true) | (Some("failed"), _) => 4,
-        (Some("installed" | "current"), _) => 0,
+        (Some("installed" | "current" | "ddl_activated"), _) => 0,
         (Some("refused"), _) if ["suppressed", "attempts_exhausted"].contains(&code) => 3,
         (Some("refused"), _)
             if ["pair_differs", "attempt_running"].contains(&code) && r.get("by").is_none() =>
@@ -5302,7 +5303,10 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
     // The configuration files, then the fast-forward of the listed checkouts: only after an end
     // `current` or `installed` of a call that is no rollback, and neither changes `end`, `code` nor the
     // exit (R54, R2).
-    let ended = matches!(c.rec["end"].as_str(), Some("installed" | "current"));
+    let ended = matches!(
+        c.rec["end"].as_str(),
+        Some("installed" | "current" | "ddl_activated")
+    );
     if ended && r.get("rollback").is_none() && c.etc.is_some() {
         c.rec["etc"] = configuration(s, &mut c);
     }

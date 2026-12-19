@@ -1391,7 +1391,10 @@ fn run_ddl_verb_inner(verb: &str, rest: &[String]) -> Result<bool, String> {
         "refresh-ddl" => {
             let backup = match verified_backup.as_deref() {
                 Some(p) => Some(load_verified_backup(p).map_err(|e| {
-                    println!("{}", json!({"status":"refused","code":e.code,"message":e.message}));
+                    println!(
+                        "{}",
+                        json!({"status":"refused","code":e.code,"message":e.message})
+                    );
                     format!("{}: {}", e.code, e.message)
                 })?),
                 None => None,
@@ -1429,7 +1432,10 @@ fn run_ddl_verb_inner(verb: &str, rest: &[String]) -> Result<bool, String> {
             Ok(true)
         }
         Err(e) => {
-            println!("{}", json!({"status":"refused","code":e.code,"message":e.message}));
+            println!(
+                "{}",
+                json!({"status":"refused","code":e.code,"message":e.message})
+            );
             Err(format!("{}: {}", e.code, e.message))
         }
     }
