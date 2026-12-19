@@ -249,6 +249,8 @@ class TestDashboardSanitizer(unittest.TestCase):
         body = '{"ok":true}'
         secret = "unit-test-secret"
         headers = feed.build_signed_headers(body, secret, "cf-id", "cf-sec", 1797676800)
+        self.assertEqual(headers["User-Agent"], "ap-dashboard-feed/1.0")
+        self.assertFalse(headers["User-Agent"].startswith("Python-urllib"))
         self.assertEqual(headers["CF-Access-Client-Id"], "cf-id")
         self.assertEqual(headers["CF-Access-Client-Secret"], "cf-sec")
         self.assertEqual(headers["X-Dashboard-Timestamp"], "1797676800")

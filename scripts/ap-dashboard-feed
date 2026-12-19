@@ -161,6 +161,7 @@ def build_signed_headers(
     sig = hmac.new(hmac_secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
     return {
         "Content-Type": "application/json; charset=utf-8",
+        "User-Agent": "ap-dashboard-feed/1.0",
         "CF-Access-Client-Id": cf_client_id,
         "CF-Access-Client-Secret": cf_client_secret,
         "X-Dashboard-Timestamp": ts,
