@@ -11,13 +11,14 @@ Subcommands:
   plan        Dry-run precondition checks only (mutates nothing).
   run         Execute cutover (--confirm required). Keeps freeze.json on any failure before backend.json.
   rollback    Export PG back to SQLite inside the 48h soak window (--confirm required).
-  verify-dump Restore a pg_dump -Fc archive into an ephemeral scratch DB and check counts/sequences.
+  verify-dump Restore a pg_dump -Fc archive into an ephemeral scratch DB (restorability and counts only
+              unless --expect-counts FILE is given).
 
 Usage:
   ap-store-cutover plan --store DIR --rehearsal FILE --pg-socket DIR --pg-db DB --pg-user USER --domain work
   ap-store-cutover run --store DIR --rehearsal FILE --pg-socket DIR --pg-db DB --pg-user USER --domain work --confirm
   ap-store-cutover rollback --store DIR --pg-socket DIR --pg-db DB --pg-user USER --domain work --confirm
-  ap-store-cutover verify-dump --dump FILE --pg-container NAME --pg-db DB --domain work
+  ap-store-cutover verify-dump --dump FILE --pg-container NAME --pg-db DB --domain work [--expect-counts FILE]
 """
 import argparse
 import json
@@ -25,14 +26,18 @@ import os
 import re
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import time
 from datetime import datetime, timedelta, timezone
 
+DEFAULT_STORE = "/var/lib/ontology-platform/ont/v2"
 VALID_NAME = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
 VALID_CONTAINER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$")
 VALID_UNIT = re.compile(r"^[A-Za-z0-9_.@:-]+\.(service|timer)$")
+ONT_SERVE_RE = re.compile(r"(?:^|[\s/])ont\s+serve\b")
+STORE_OVERRIDE_RE = re.compile(r"(?:--store\b|--sql-store\b|\bONT_STORE=)")
 REHEARSAL_MAX_AGE_S = 7 * 24 * 3600
 REHEARSAL_MAX_FUTURE_S = 300
 DEFAULT_MIN_FREE_MIB = 10240  # 10 GiB (DESIGN H2)
@@ -40,6 +45,7 @@ DEFAULT_PG_PORT = 5432
 DEFAULT_IO_TIMEOUT_MS = 600000
 DEFAULT_UNIT_DIR = "/etc/systemd/system"
 SOAK_HOURS = 48
+SQLITE_BARRIER_TIMEOUT_S = 30.0
 CONSUMER_SCRIPTS = (
     "ap-storage-check",
     "ap-store-archive",
@@ -50,6 +56,20 @@ LONG_TIMEOUT_S = 4 * 3600
 SHORT_TIMEOUT_S = 120
 ACTIVE_STATES = frozenset(("active", "activating", "reloading", "deactivating"))
 SIDECARS = ("-wal", "-shm", "-journal")
+SEQUENCE_COLUMNS = (
+    ("history", "sequence"),
+    ("action_log", "seq"),
+    ("fn_calls", "seq"),
+)
+REQUIRED_SEQUENCES = ("history.sequence", "action_log.seq")
+COUNT_KEYS = (
+    "heads_count",
+    "heads_latest_sequence",
+    "history_count",
+    "history_latest_sequence",
+    "action_log_count",
+    "action_log_latest_seq",
+)
 
 
 class StepError(Exception):
@@ -273,12 +293,64 @@ def references_store(text, store_paths):
     return False
 
 
-def find_store_units(unit_dir, store_dir):
-    """Scan `unit_dir` for *.service and *.timer files referencing `store_dir`."""
+def is_default_store(store_dir):
+    targets = {os.path.abspath(store_dir), os.path.realpath(store_dir)}
+    defaults = {os.path.abspath(DEFAULT_STORE), os.path.realpath(DEFAULT_STORE)}
+    return bool(targets & defaults)
+
+
+def read_unit_with_dropins(unit_dir, unit_name):
+    """Read a unit file and any *.conf drop-ins under `<unit_dir>/<unit_name>.d/`."""
+    parts = []
+    unit_path = os.path.join(unit_dir, unit_name)
+    if os.path.isfile(unit_path) and not os.path.islink(unit_path):
+        try:
+            with open(unit_path, "r", encoding="utf-8", errors="replace") as fh:
+                parts.append(fh.read(256 * 1024))
+        except OSError as exc:
+            raise StepError("units", f"cannot read unit {unit_path}: {exc.strerror}") from None
+    dropin_dir = os.path.join(unit_dir, f"{unit_name}.d")
+    if os.path.isdir(dropin_dir) and not os.path.islink(dropin_dir):
+        try:
+            dropins = sorted(os.listdir(dropin_dir))
+        except OSError as exc:
+            raise StepError("units", f"cannot list drop-in dir {dropin_dir}: {exc.strerror}") from None
+        for conf in dropins:
+            if not conf.endswith(".conf"):
+                continue
+            cpath = os.path.join(dropin_dir, conf)
+            if not os.path.isfile(cpath) or os.path.islink(cpath):
+                continue
+            try:
+                with open(cpath, "r", encoding="utf-8", errors="replace") as fh:
+                    parts.append(fh.read(256 * 1024))
+            except OSError as exc:
+                raise StepError("units", f"cannot read drop-in {cpath}: {exc.strerror}") from None
+    return "\n".join(parts)
+
+
+def uses_default_store_without_path(content):
+    """True if ExecStart invokes `ont serve` without an explicit store path override."""
+    for raw in content.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or line.startswith(";"):
+            continue
+        if line.startswith("ExecStart=") and ONT_SERVE_RE.search(line) and not STORE_OVERRIDE_RE.search(line):
+            return True
+    return False
+
+
+def find_store_units(unit_dir, store_dir, explicit_units=None):
+    """Scan `unit_dir` (and `<unit>.d/*.conf` drop-ins) for units touching `store_dir`."""
     if not os.path.isdir(unit_dir):
         raise StepError("units", f"unit directory does not exist: {unit_dir}")
     targets = sorted({os.path.abspath(store_dir), os.path.realpath(store_dir)})
-    matched = []
+    default_store = is_default_store(store_dir)
+    matched = set()
+    for unit in (explicit_units or ()):
+        if not VALID_UNIT.match(unit):
+            raise StepError("args", f"invalid --unit name: {unit}")
+        matched.add(unit)
     try:
         entries = sorted(os.listdir(unit_dir))
     except OSError as exc:
@@ -289,14 +361,17 @@ def find_store_units(unit_dir, store_dir):
         path = os.path.join(unit_dir, name)
         if not os.path.isfile(path) or os.path.islink(path):
             continue
-        try:
-            with open(path, "r", encoding="utf-8", errors="replace") as fh:
-                content = fh.read(256 * 1024)
-        except OSError as exc:
-            raise StepError("units", f"cannot read unit {path}: {exc.strerror}") from None
+        content = read_unit_with_dropins(unit_dir, name)
         if references_store(content, targets):
-            matched.append(name)
-    return matched
+            matched.add(name)
+        elif default_store and uses_default_store_without_path(content):
+            matched.add(name)
+    if default_store and "ont-serve.service" not in matched:
+        raise StepError(
+            "units",
+            f"store resolves to DEFAULT_STORE ({DEFAULT_STORE}) but ont-serve.service was not found in {unit_dir}",
+        )
+    return sorted(matched)
 
 
 def run_cmd(argv, timeout=SHORT_TIMEOUT_S, stdin_file=None, env=None):
@@ -378,6 +453,51 @@ def resolve_bin(name):
     return found
 
 
+def strip_inline_comment(line):
+    """Strip a `#` comment from a line when `#` appears outside quotes."""
+    in_quote = None
+    escaped = False
+    for idx, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and in_quote:
+            escaped = True
+            continue
+        if ch in ("'", '"'):
+            if in_quote == ch:
+                in_quote = None
+            elif in_quote is None:
+                in_quote = ch
+        elif ch == "#" and in_quote is None:
+            return line[:idx]
+    return line
+
+
+def has_backend_marker_code(content):
+    """True when `backend.json` appears in executable code (not only comments or docstrings)."""
+    in_docstring = None
+    for raw in content.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if in_docstring is not None:
+            if in_docstring in line:
+                in_docstring = None
+            continue
+        if line.startswith("#"):
+            continue
+        if line.startswith(('"""', "'''")):
+            delim = line[:3]
+            if line.count(delim) < 2:
+                in_docstring = delim
+            continue
+        code = strip_inline_comment(line)
+        if "backend.json" in code:
+            return True
+    return False
+
+
 def check_consumers(scripts_dir):
     results = {}
     missing = []
@@ -394,29 +514,69 @@ def check_consumers(scripts_dir):
             results[name] = False
             missing.append(name)
             continue
-        aware = "backend.json" in content
+        aware = has_backend_marker_code(content)
         results[name] = aware
         if not aware:
             missing.append(name)
     return results, missing
 
 
-def check_questions_dir(path):
-    if not os.path.isdir(path):
-        raise StepError("verify", f"questions directory not found: {path}")
-    cases_path = os.path.join(path, "cases.json")
-    raw = read_json_bounded(cases_path, max_bytes=2 * 1024 * 1024, step="verify")
+def sqlite_sidecars_present(path):
+    return [path + s for s in SIDECARS if os.path.lexists(path + s)]
+
+
+def sqlite_write_barrier(sqlite_path, step, recovery=None):
+    """Acquire and release BEGIN IMMEDIATE so any in-flight writer that raced freeze.json drains."""
+    extra = {"recovery": recovery} if recovery else {}
     try:
-        cases = json.loads(raw)
-    except ValueError:
-        raise StepError("verify", f"{cases_path} is not valid JSON") from None
-    if isinstance(cases, list):
-        count = len(cases)
-    elif isinstance(cases, dict) and isinstance(cases.get("cases"), list):
-        count = len(cases["cases"])
+        conn = sqlite3.connect(
+            f"file:{sqlite_path}?mode=rw",
+            uri=True,
+            timeout=SQLITE_BARRIER_TIMEOUT_S,
+            isolation_level=None,
+        )
+    except sqlite3.Error as exc:
+        raise StepError(step, f"cannot open sqlite for write barrier: {exc}", extra=extra) from None
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("ROLLBACK")
+    except sqlite3.Error as exc:
+        raise StepError(step, f"sqlite write barrier failed: {exc}", extra=extra) from None
+    finally:
+        conn.close()
+
+
+def sqlite_snapshot_meta(sqlite_path, step, recovery=None):
+    """Return file stat tuple (main + optional wal) and max sequence keys from SQLite."""
+    extra = {"recovery": recovery} if recovery else {}
+    try:
+        st = os.stat(sqlite_path)
+    except OSError as exc:
+        raise StepError(step, f"cannot stat sqlite file: {exc.strerror}", extra=extra) from None
+    wal_path = sqlite_path + "-wal"
+    if os.path.lexists(wal_path):
+        try:
+            wst = os.stat(wal_path)
+            wal_stat = [wst.st_size, wst.st_mtime_ns]
+        except OSError as exc:
+            raise StepError(step, f"cannot stat sqlite wal: {exc.strerror}", extra=extra) from None
     else:
-        raise StepError("verify", f"{cases_path} has unexpected shape")
-    return count
+        wal_stat = None
+    file_stat = [st.st_size, st.st_mtime_ns, wal_stat]
+    seqs = {}
+    try:
+        conn = sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True, timeout=SQLITE_BARRIER_TIMEOUT_S)
+    except sqlite3.Error as exc:
+        raise StepError(step, f"cannot open sqlite read-only for sequence check: {exc}", extra=extra) from None
+    try:
+        for table, col in SEQUENCE_COLUMNS:
+            row = conn.execute(f'SELECT coalesce(max("{col}"), 0) FROM "{table}"').fetchone()
+            seqs[f"{table}.{col}"] = int(row[0]) if row and row[0] is not None else 0
+    except sqlite3.Error as exc:
+        raise StepError(step, f"sqlite sequence query failed: {exc}", extra=extra) from None
+    finally:
+        conn.close()
+    return file_stat, seqs
 
 
 def highest_sequence(reconcile):
@@ -502,10 +662,10 @@ def run_preconditions(args, steps, now_dt, rollback_mode=False):
         )
     step_emit(steps, "consumers", True, t0, scripts_dir=scripts_dir, consumers=consumers)
 
-    # 6. Discover systemd units referencing the store and inspect active state.
+    # 6. Discover systemd units referencing the store (including drop-ins & --unit) and inspect active state.
     t0 = time.monotonic()
     systemctl_bin = resolve_bin("systemctl")
-    units = find_store_units(args.unit_dir, store)
+    units = find_store_units(args.unit_dir, store, explicit_units=args.unit)
     active, inactive, states = classify_units(units, systemctl_bin)
     step_emit(
         steps,
@@ -597,6 +757,11 @@ def cmd_plan(args, steps):
 
 
 def cmd_run(args, steps):
+    if args.questions_dir:
+        raise StepError(
+            "questions_check_unsupported",
+            "--questions-dir is not yet supported on PostgreSQL (ont scenario is SQLite-only); omit --questions-dir and rely on ont-pg-corpus sync-and-bench function parity",
+        )
     if not args.confirm:
         raise StepError("confirm", "run requires --confirm")
     now_dt = resolve_now(args.now)
@@ -608,6 +773,7 @@ def cmd_run(args, steps):
     corpus_bin = info["corpus_bin"]
     systemctl_bin = info["systemctl_bin"]
     all_units = info["units"]
+    sqlite_path = os.path.join(store, f"{args.domain}.sqlite")
 
     # Refuse before touching any file if any active unit fails to stop or verify inactive.
     stopped = stop_active_units(info["active"], systemctl_bin, steps)
@@ -620,7 +786,8 @@ def cmd_run(args, steps):
         + (f" && systemctl start {' '.join(sort_start_order(stopped))}" if stopped else "")
     )
 
-    # Step 1: write freeze.json atomically (0600) and verify no store unit is active.
+    # Step 1: write freeze.json atomically (0600), verify no store unit is active,
+    # drain any in-flight SQLite writer with BEGIN IMMEDIATE, and snapshot stat+sequences.
     t0 = time.monotonic()
     freeze_doc = {"reason": "ap-store-cutover", "domain": args.domain, "started_at": started_at}
     write_atomic(freeze_path, json.dumps(freeze_doc, separators=(",", ":")) + "\n", mode=0o600)
@@ -636,7 +803,9 @@ def cmd_run(args, steps):
             recovery=recovery_hint,
             error=f"active store units detected after freeze: {', '.join(still_active)}",
         )
-    step_emit(steps, "freeze", True, t0, freeze_file=freeze_path)
+    sqlite_write_barrier(sqlite_path, "freeze", recovery=recovery_hint)
+    pre_stat, pre_seqs = sqlite_snapshot_meta(sqlite_path, "freeze", recovery=recovery_hint)
+    step_emit(steps, "freeze", True, t0, freeze_file=freeze_path, pre_sequences=pre_seqs)
 
     marker_written = False
     try:
@@ -668,19 +837,32 @@ def cmd_run(args, steps):
             )
         step_emit(steps, "copy", True, t0, rows=copy_info.get("rows"), copy_ms=copy_info.get("ms"))
 
-        # Step 3: verify counts, canonical-JSON digests, highest action sequence, and optional questions.
+        # Step 3: verify counts, canonical-JSON digests, highest action sequence,
+        # and re-check SQLite stat + sequences after copy to prove zero in-flight drift.
         t0 = time.monotonic()
         reconcile = ans.get("reconcile")
         pin_equal = isinstance(ans.get("pin"), dict) and ans["pin"].get("equal") is True
         rec_equal = isinstance(reconcile, dict) and bool(reconcile) and all_equal(reconcile)
-        questions_count = None
-        q_equal = True
-        if args.questions_dir:
-            questions_count = check_questions_dir(args.questions_dir)
-            if isinstance(ans.get("questions"), (dict, list)):
-                q_equal = all_equal(ans["questions"])
-        verify_ok = pin_equal and rec_equal and q_equal
+        sqlite_write_barrier(sqlite_path, "verify", recovery=recovery_hint)
+        post_stat, post_seqs = sqlite_snapshot_meta(sqlite_path, "verify", recovery=recovery_hint)
+        stat_unchanged = post_stat == pre_stat
+        seq_drift = []
         sequences = highest_sequence(reconcile) if isinstance(reconcile, dict) else None
+        if not isinstance(sequences, dict):
+            seq_drift.append("missing_reconcile_sequences")
+        else:
+            for key in REQUIRED_SEQUENCES:
+                if key not in sequences:
+                    seq_drift.append(f"missing:{key}")
+            for key, post_val in post_seqs.items():
+                if key not in sequences:
+                    continue
+                entry = sequences[key]
+                if not isinstance(entry, dict) or entry.get("sqlite") != post_val or entry.get("pg") != post_val or entry.get("equal") is not True:
+                    seq_drift.append(f"drift:{key}")
+                if pre_seqs.get(key) != post_val:
+                    seq_drift.append(f"moved:{key}")
+        verify_ok = pin_equal and rec_equal and stat_unchanged and not seq_drift
         step_emit(
             steps,
             "verify",
@@ -688,14 +870,14 @@ def cmd_run(args, steps):
             t0,
             pin_equal=pin_equal,
             reconcile_equal=rec_equal,
-            questions_checked=bool(args.questions_dir),
-            questions_count=questions_count,
-            questions_equal=q_equal,
+            sqlite_stat_unchanged=stat_unchanged,
+            sequence_drift=seq_drift,
             sequences=sequences,
+            post_sequences=post_seqs,
             tables=reconcile.get("tables") if isinstance(reconcile, dict) else None,
             **({} if verify_ok else {
                 "recovery": recovery_hint,
-                "error": "reconcile/pin/questions mismatch after copy",
+                "error": "reconcile/pin/drift mismatch after copy",
             }),
         )
 
@@ -809,16 +991,38 @@ def cmd_rollback(args, steps):
     for p in (rollback_target,) + tuple(rollback_target + s for s in SIDECARS):
         if os.path.lexists(p):
             step_emit(steps, "soak_check", False, t0, error=f"rollback target already exists: {p}")
+    live_sqlite = os.path.join(store, f"{args.domain}.sqlite")
+    live_sidecars = sqlite_sidecars_present(live_sqlite)
+    if live_sidecars:
+        step_emit(
+            steps,
+            "soak_check",
+            False,
+            t0,
+            sidecars=live_sidecars,
+            error=f"live sqlite has stale sidecar files: {', '.join(live_sidecars)}",
+        )
     step_emit(steps, "soak_check", True, t0, domain=args.domain, soak_until=until_raw, past_soak=past_soak)
 
     systemctl_bin = resolve_bin("systemctl")
-    units = find_store_units(args.unit_dir, store)
+    units = find_store_units(args.unit_dir, store, explicit_units=args.unit)
     active, _, _ = classify_units(units, systemctl_bin)
     stopped = stop_active_units(active, systemctl_bin, steps)
 
     t0 = time.monotonic()
     freeze_doc = {"reason": "ap-store-cutover-rollback", "domain": args.domain, "started_at": format_rfc3339(now_dt)}
     write_atomic(freeze_path, json.dumps(freeze_doc, separators=(",", ":")) + "\n", mode=0o600)
+    still_active, _, states = classify_units(units, systemctl_bin)
+    if still_active:
+        step_emit(
+            steps,
+            "freeze",
+            False,
+            t0,
+            active=still_active,
+            states=states,
+            error=f"active store units detected after freeze: {', '.join(still_active)}",
+        )
     step_emit(steps, "freeze", True, t0, freeze_file=freeze_path)
 
     # Export PG snapshot back to SQLite.
@@ -855,9 +1059,28 @@ def cmd_rollback(args, steps):
     os.chmod(rollback_target, 0o600)
     step_emit(steps, "export", True, t0, to=rollback_target, rows=ans.get("rows"), export_ms=ans.get("export_ms"))
 
-    # Atomic swap of SQLite file, keep old as before-rollback-<stamp>, remove markers.
+    # Atomic swap of SQLite file (refusing any live or target sidecars), keep old as before-rollback-<stamp>, remove markers.
     t0 = time.monotonic()
-    live_sqlite = os.path.join(store, f"{args.domain}.sqlite")
+    live_sidecars = sqlite_sidecars_present(live_sqlite)
+    if live_sidecars:
+        step_emit(
+            steps,
+            "swap",
+            False,
+            t0,
+            sidecars=live_sidecars,
+            error=f"live sqlite gained sidecar files before swap: {', '.join(live_sidecars)}",
+        )
+    target_sidecars = sqlite_sidecars_present(rollback_target)
+    if target_sidecars:
+        step_emit(
+            steps,
+            "swap",
+            False,
+            t0,
+            sidecars=target_sidecars,
+            error=f"rollback target has sidecar files before swap: {', '.join(target_sidecars)}",
+        )
     kept_before = None
     if os.path.lexists(live_sqlite):
         check_no_symlink(live_sqlite, "swap", live_sqlite)
@@ -920,8 +1143,22 @@ def cmd_verify_dump(args, steps):
     created = False
     drop_error = None
     counts = None
+    expected_counts = None
+    if args.expect_counts:
+        raw_exp = read_json_bounded(args.expect_counts, max_bytes=64 * 1024, step="dump_check")
+        try:
+            expected_counts = json.loads(raw_exp)
+        except ValueError:
+            raise StepError("dump_check", "--expect-counts is not valid JSON") from None
+        if not isinstance(expected_counts, dict) or not expected_counts:
+            raise StepError("dump_check", "--expect-counts must be a non-empty JSON object")
+        bad_keys = sorted(set(expected_counts) - set(COUNT_KEYS))
+        if bad_keys:
+            raise StepError("dump_check", f"--expect-counts has unknown keys: {', '.join(bad_keys)}")
     try:
         t0 = time.monotonic()
+        # Set before CREATE DATABASE so SIGTERM mid-CREATE still triggers DROP ... IF EXISTS in finally.
+        created = True
         cp = docker_psql(
             docker_bin,
             args.pg_container,
@@ -937,7 +1174,6 @@ def cmd_verify_dump(args, steps):
                 database=scratch_db,
                 error=f"CREATE DATABASE failed: {first_line(cp.stderr)}",
             )
-        created = True
         step_emit(steps, "create_scratch", True, t0, database=scratch_db)
 
         t0 = time.monotonic()
@@ -988,10 +1224,17 @@ def cmd_verify_dump(args, steps):
             step_emit(steps, "verify_counts", False, t0, error=f"invalid count JSON: {first_line(cp.stdout)}")
         if not isinstance(counts, dict):
             step_emit(steps, "verify_counts", False, t0, error="count result is not a JSON object")
+        mismatches = {}
+        if expected_counts is not None:
+            for key, exp_val in expected_counts.items():
+                got_val = counts.get(key)
+                if got_val != exp_val:
+                    mismatches[key] = {"expected": exp_val, "actual": got_val}
+        counts_ok = not mismatches
         step_emit(
             steps,
             "verify_counts",
-            True,
+            counts_ok,
             t0,
             domain=args.domain,
             source_db=args.pg_db,
@@ -1001,6 +1244,10 @@ def cmd_verify_dump(args, steps):
             latest_sequence=counts.get("history_latest_sequence"),
             heads_latest_sequence=counts.get("heads_latest_sequence"),
             action_log_latest_seq=counts.get("action_log_latest_seq"),
+            **({} if counts_ok else {
+                "mismatches": mismatches,
+                "error": f"restored counts differ from --expect-counts: {sorted(mismatches)}",
+            }),
         )
     finally:
         if created:
@@ -1037,6 +1284,7 @@ def cmd_verify_dump(args, steps):
         "pg_container": args.pg_container,
         "pg_db": args.pg_db,
         "domain": args.domain,
+        "verification_scope": "expected_counts_matched" if expected_counts is not None else "restorability_and_counts_only",
         "counts": counts,
         "steps": steps,
     })
@@ -1055,6 +1303,7 @@ def build_parser():
         p.add_argument("--domain", required=True)
         p.add_argument("--pg-port", type=int, default=DEFAULT_PG_PORT)
         p.add_argument("--unit-dir", default=DEFAULT_UNIT_DIR)
+        p.add_argument("--unit", action="append", default=[])
         p.add_argument("--scripts-dir", default=None)
         p.add_argument("--ont-pg-corpus", default=None)
         p.add_argument("--io-timeout-ms", type=int, default=DEFAULT_IO_TIMEOUT_MS)
@@ -1083,6 +1332,7 @@ def build_parser():
     p_vd.add_argument("--pg-container", required=True)
     p_vd.add_argument("--pg-db", required=True)
     p_vd.add_argument("--domain", required=True)
+    p_vd.add_argument("--expect-counts", default=None)
     p_vd.add_argument("--now", default=None)
 
     return parser
@@ -1128,7 +1378,7 @@ def main(argv=None):
         if "recovery" in exc.extra:
             final["recovery"] = exc.extra["recovery"]
         emit(final)
-        return 2 if exc.step in ("args", "confirm") else 1
+        return 2 if exc.step in ("args", "confirm", "questions_check_unsupported") else 1
 
 
 if __name__ == "__main__":

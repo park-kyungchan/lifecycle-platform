@@ -138,7 +138,11 @@ fn absent_flags_allow_normal_reads_and_writes() {
     assert_eq!(json_out(&applied)["status"], "ok");
 
     let described = t.run(&["describe"], &json!({}));
-    assert_eq!(described.code, 0, "{} {}", described.stdout, described.stderr);
+    assert_eq!(
+        described.code, 0,
+        "{} {}",
+        described.stdout, described.stderr
+    );
 
     let searched = t.run(&["search"], &json!({"object_type": "probe", "limit": 10}));
     assert_eq!(searched.code, 0, "{} {}", searched.stdout, searched.stderr);
@@ -158,7 +162,11 @@ fn freeze_flag_allows_reads_and_backup_while_refusing_writes_without_logging() {
     let applied = t.probe_apply("req-before-freeze");
     assert_eq!(applied.code, 0, "{} {}", applied.stdout, applied.stderr);
     let created_id = json_out(&applied)["result"]["edits"][0]["id"].clone();
-    assert!(created_id.is_object(), "expected object id in edits: {}", applied.stdout);
+    assert!(
+        created_id.is_object(),
+        "expected object id in edits: {}",
+        applied.stdout
+    );
 
     let work_bytes_before = std::fs::read(t.dir().join("work.sqlite")).unwrap();
 
@@ -173,7 +181,10 @@ fn freeze_flag_allows_reads_and_backup_while_refusing_writes_without_logging() {
     for (args, body) in [
         (&["describe"][..], json!({})),
         (&["get"][..], json!({"id": created_id})),
-        (&["search"][..], json!({"object_type": "probe", "limit": 10})),
+        (
+            &["search"][..],
+            json!({"object_type": "probe", "limit": 10}),
+        ),
         (
             &["around"][..],
             json!({"from": {"object_type": "note"}, "path": ["note_task"]}),
@@ -271,7 +282,69 @@ fn schema_freeze_allows_reads_applies_and_other_domains_while_never_auto_expirin
     // Removing schema-freeze.json unblocks schema install on `work`.
     std::fs::remove_file(t.dir().join("schema-freeze.json")).unwrap();
     let installed = t.run(&["schema", "install", &v2], &json!({}));
-    assert_eq!(installed.code, 0, "{} {}", installed.stdout, installed.stderr);
+    assert_eq!(
+        installed.code, 0,
+        "{} {}",
+        installed.stdout, installed.stderr
+    );
+}
+
+#[test]
+fn freeze_allows_validate_and_fn_without_mutating_sqlite_or_busy_jsonl() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let t = TempStore::new();
+    let mut schema: Value = serde_json::from_slice(FIXTURE).unwrap();
+    schema["functions"] = json!({
+        "probe_count": {
+            "kind": "sql",
+            "parameters": {},
+            "returns": "integer",
+            "sql": "SELECT count(*) FROM object_probe",
+            "answer_bytes": 64
+        }
+    });
+    schema["grants"][0]["functions"] = json!(["probe_count"]);
+    let schema_path = t.root.join("work-fn-v1.json");
+    std::fs::write(&schema_path, serde_json::to_vec_pretty(&schema).unwrap()).unwrap();
+    let inst = t.run(
+        &["schema", "install", &schema_path.display().to_string()],
+        &json!({}),
+    );
+    assert_eq!(inst.code, 0, "{} {}", inst.stdout, inst.stderr);
+
+    let applied = t.probe_apply("req-before-fn-freeze");
+    assert_eq!(applied.code, 0, "{} {}", applied.stdout, applied.stderr);
+
+    // Put an undecodable line in busy.jsonl (0600) to prove validate does not rewrite it while frozen.
+    let busy_path = t.dir().join("busy.jsonl");
+    let busy_before = b"not-json-line\n".to_vec();
+    std::fs::write(&busy_path, &busy_before).unwrap();
+    std::fs::set_permissions(&busy_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let work_bytes_before = std::fs::read(t.dir().join("work.sqlite")).unwrap();
+    std::fs::write(t.dir().join("freeze.json"), b"{\"reason\":\"cutover\"}").unwrap();
+
+    let val = t.run(
+        &["action", "validate"],
+        &json!({
+            "action_type": "create_probe",
+            "parameters": {"kind": "k", "note": "n", "count": 1}
+        }),
+    );
+    assert_eq!(val.code, 0, "{} {}", val.stdout, val.stderr);
+    assert_eq!(json_out(&val)["result"]["valid"], true);
+
+    let fn_out = t.run(&["fn", "probe_count"], &json!({}));
+    assert_eq!(fn_out.code, 0, "{} {}", fn_out.stdout, fn_out.stderr);
+    assert_eq!(json_out(&fn_out)["answer"], 1);
+
+    // Neither work.sqlite (no refused row, no fn_calls row) nor busy.jsonl changed.
+    assert_eq!(
+        std::fs::read(t.dir().join("work.sqlite")).unwrap(),
+        work_bytes_before
+    );
+    assert_eq!(std::fs::read(&busy_path).unwrap(), busy_before);
 }
 
 #[test]
@@ -322,12 +395,33 @@ fn symlink_and_corrupt_freeze_flags_fail_closed() {
     let bad_sfreeze_cases: Vec<(&str, Option<Vec<u8>>)> = vec![
         ("corrupt", Some(b"{bad".to_vec())),
         ("array", Some(b"[\"work\"]".to_vec())),
-        ("missing_domains", Some(b"{\"until\":\"2099-01-01T00:00:00Z\"}".to_vec())),
+        (
+            "missing_domains",
+            Some(b"{\"until\":\"2099-01-01T00:00:00Z\"}".to_vec()),
+        ),
         ("empty_domains", Some(b"{\"domains\":[]}".to_vec())),
-        ("invalid_domain", Some(b"{\"domains\":[\"../evil\"]}".to_vec())),
-        ("dup_key", Some(b"{\"domains\":[\"other\"],\"domains\":[\"work\"]}".to_vec())),
-        ("non_string_until", Some(b"{\"domains\":[\"work\"],\"until\":123}".to_vec())),
-        ("oversized", Some(format!("{{\"domains\":[\"work\"],\"reason\":\"{}\"}}", "x".repeat(4100)).into_bytes())),
+        (
+            "invalid_domain",
+            Some(b"{\"domains\":[\"../evil\"]}".to_vec()),
+        ),
+        (
+            "dup_key",
+            Some(b"{\"domains\":[\"other\"],\"domains\":[\"work\"]}".to_vec()),
+        ),
+        (
+            "non_string_until",
+            Some(b"{\"domains\":[\"work\"],\"until\":123}".to_vec()),
+        ),
+        (
+            "oversized",
+            Some(
+                format!(
+                    "{{\"domains\":[\"work\"],\"reason\":\"{}\"}}",
+                    "x".repeat(4100)
+                )
+                .into_bytes(),
+            ),
+        ),
         ("dir", None),
     ];
     for (name, content) in bad_sfreeze_cases {
@@ -338,7 +432,12 @@ fn symlink_and_corrupt_freeze_flags_fail_closed() {
         // Fail closed even when installing a different domain `other`!
         let out = t.run(&["schema", "install", &other], &json!({}));
         assert_eq!(out.code, 2, "{name}: {} {}", out.stdout, out.stderr);
-        assert_eq!(json_out(&out)["code"], "schema_frozen", "{name}: {}", out.stdout);
+        assert_eq!(
+            json_out(&out)["code"],
+            "schema_frozen",
+            "{name}: {}",
+            out.stdout
+        );
         remove_any(&sfreeze);
     }
 }

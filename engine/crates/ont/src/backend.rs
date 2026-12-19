@@ -173,10 +173,18 @@ impl StoreBackend for Store {
         domain: &str,
         f: impl FnOnce(&mut Write<'_>) -> Result<T, ont_sql::Refusal>,
     ) -> Result<T, ont_sql::Refusal> {
-        check_freeze(&self.dir)?;
+        let dir = self.dir.clone();
+        check_freeze(&dir)?;
         match &mut self.backend {
-            Backend::Sql(s) => StoreBackend::write(s, domain, |w| f(&mut Write::Sql(w))),
-            Backend::Pg(p) => p.write(domain, |w| f(&mut Write::Pg(w))),
+            Backend::Sql(s) => StoreBackend::write(s, domain, |w| {
+                // Re-check after acquiring the backend write lock to close the in-flight race.
+                check_freeze(&dir)?;
+                f(&mut Write::Sql(w))
+            }),
+            Backend::Pg(p) => p.write(domain, |w| {
+                check_freeze(&dir)?;
+                f(&mut Write::Pg(w))
+            }),
         }
     }
     fn write_domain<T>(
@@ -184,10 +192,18 @@ impl StoreBackend for Store {
         domain: &str,
         f: impl FnOnce(&mut Write<'_>) -> Result<T, ont_sql::Refusal>,
     ) -> Result<T, ont_sql::Refusal> {
-        check_freeze(&self.dir)?;
+        let dir = self.dir.clone();
+        check_freeze(&dir)?;
         match &self.backend {
-            Backend::Sql(s) => StoreBackend::write_domain(s, domain, |w| f(&mut Write::Sql(w))),
-            Backend::Pg(p) => p.write_domain(domain, |w| f(&mut Write::Pg(w))),
+            Backend::Sql(s) => StoreBackend::write_domain(s, domain, |w| {
+                // Re-check after acquiring the backend write lock to close the in-flight race.
+                check_freeze(&dir)?;
+                f(&mut Write::Sql(w))
+            }),
+            Backend::Pg(p) => p.write_domain(domain, |w| {
+                check_freeze(&dir)?;
+                f(&mut Write::Pg(w))
+            }),
         }
     }
     fn trial<T>(

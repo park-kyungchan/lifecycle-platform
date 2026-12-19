@@ -3376,7 +3376,7 @@ pub fn validate_action_sql(
     // Read once, before any refusal: the one identity this call uses.
     let identity = ctx.identity()?;
     let store = crate::sql::open_read_only(dir)?;
-    if !ctx.read_only {
+    if !ctx.read_only && store.check_not_frozen().is_ok() {
         crate::sql::import_busy_read_only(&store);
     }
     let set = store.schema_set().clone();
