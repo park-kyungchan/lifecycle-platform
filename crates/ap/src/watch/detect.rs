@@ -115,8 +115,13 @@ fn word(v: &Value) -> String {
     v.as_str().map_or_else(|| "-".to_owned(), str::to_owned)
 }
 
-/// `delivery` (R10): `last.json`'s age, its `end` and its `checkouts`.
-pub(crate) fn delivery(s: &mut impl System, now: u64, prior: Option<&Value>) -> Reading {
+/// `delivery` (R10): `last.json`'s age, its `end`, its `checkouts`, and `ap-deliver.service` passes.
+pub(crate) fn delivery(
+    s: &mut impl System,
+    now: u64,
+    prior: Option<&Value>,
+    pass_failed: &mut Vec<Value>,
+) -> Reading {
     let mtime = output(s, "stat", &["-c", "%Y", DELIVERY])?;
     let mtime: u64 = mtime
         .trim()
@@ -292,6 +297,17 @@ pub(crate) fn delivery(s: &mut impl System, now: u64, prior: Option<&Value>) -> 
     if !pc_blocked.is_null() {
         state["pc_blocked"] = pc_blocked;
     }
+    ingest_pass(
+        s,
+        now,
+        prior,
+        "ap-deliver.service",
+        "deliver",
+        600,
+        &mut r,
+        &mut state,
+        pass_failed,
+    );
     r.state = Some(state);
     Ok(r)
 }
@@ -1039,8 +1055,13 @@ fn leading_at(line: &str) -> Option<u64> {
     epoch(stamp)
 }
 
-/// `records` (R13): the store's newest backup and the copy off the host.
-pub(crate) fn records(s: &mut impl System, now: u64, prior: Option<&Value>) -> Reading {
+/// `records` (R13): the store's newest backup, the copy off the host, and `ont-backup.service` passes.
+pub(crate) fn records(
+    s: &mut impl System,
+    now: u64,
+    prior: Option<&Value>,
+    pass_failed: &mut Vec<Value>,
+) -> Reading {
     let mut r = Read::default();
     let last = record(s, BACKUP)?;
     let at = last["at"]
@@ -1107,8 +1128,516 @@ pub(crate) fn records(s: &mut impl System, now: u64, prior: Option<&Value>) -> R
             evidence,
         ));
     }
-    r.state = Some(json!({"backup_at": utc(backup_at), "copied_at": utc(copied_at)}));
+    let mut state = json!({"backup_at": utc(backup_at), "copied_at": utc(copied_at)});
+    ingest_pass(
+        s,
+        now,
+        prior,
+        "ont-backup.service",
+        "backup",
+        3_600,
+        &mut r,
+        &mut state,
+        pass_failed,
+    );
+    r.state = Some(state);
     Ok(r)
+}
+
+/// Systemd journal MESSAGE_ID constants for unit lifecycle events.
+const MSG_STARTING: &str = "7d4958e842da4a758f6c1cdc7b36dcc5";
+const MSG_STARTED: &str = "39f53479d3a045ac8e11786248231fbf";
+const MSG_STOPPED: &str = "7ad2d189f7e94e70a38c781354912448";
+const MSG_UNIT_FAILED_RESULT: &str = "d9b373ed55a64feb8242e02dbe79a49c";
+const MSG_FAILED_TO_START: &str = "be02cf6855d2428ba40df7e9d022f03d";
+const PASS_PREFIX: &str = "AP_PASS ";
+const PASS_BOOTSTRAP_SECS: u64 = 6 * 3_600;
+const PASS_SEEN_MAX: usize = 32;
+const PASS_OUTPUT_FIELDS: &str = "MESSAGE,MESSAGE_ID,UNIT,INVOCATION_ID,UNIT_RESULT,RESULT,_SYSTEMD_INVOCATION_ID,_SYSTEMD_UNIT,__CURSOR,__REALTIME_TIMESTAMP";
+
+struct JournalInvocation {
+    id: String,
+    first_ts: Option<u64>,
+    start_ts: Option<u64>,
+    pass_members: Option<Vec<Value>>,
+    pass_ts: Option<u64>,
+    fail_result: Option<String>,
+    fail_ts: Option<u64>,
+    finish_ts: Option<u64>,
+    last_cursor: Option<String>,
+}
+
+fn pass_member_covered(service: &str, member: &str) -> bool {
+    service == "ap-deliver.service"
+        && (member == "deliver"
+            || member == "checkouts"
+            || member.starts_with("checkout:")
+            || member == "spoke:pc")
+}
+
+fn normalize_member_result(raw: Option<&str>) -> &'static str {
+    match raw {
+        Some("ok") => "ok",
+        Some("failed") => "failed",
+        Some("skipped") => "skipped",
+        Some("expected_offline") => "expected_offline",
+        _ => "failed",
+    }
+}
+
+fn pass_outcome_of(members: &[Value]) -> &'static str {
+    let mut failed = 0usize;
+    let mut ok = 0usize;
+    for m in members {
+        match m["member_result"].as_str() {
+            Some("failed") => failed += 1,
+            Some("ok") => ok += 1,
+            _ => {}
+        }
+    }
+    if failed > 0 && ok == 0 {
+        "failed"
+    } else if failed > 0 && ok > 0 {
+        "degraded"
+    } else {
+        "ok"
+    }
+}
+
+fn clean_token(s: &str, max: usize, fallback: &str) -> String {
+    let cleaned: String = s
+        .chars()
+        .map(|c| {
+            if c.is_ascii_graphic() && !c.is_whitespace() {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = super::cut(cleaned.trim(), max);
+    if trimmed.is_empty() {
+        fallback.to_owned()
+    } else {
+        trimmed
+    }
+}
+
+fn parse_ap_pass_members(service: &str, msg: &str) -> Option<(Option<String>, Vec<Value>)> {
+    let body = msg.strip_prefix(PASS_PREFIX)?;
+    let obj: Value = serde_json::from_str(body).ok().filter(Value::is_object)?;
+    if let Some(svc) = obj.get("service").and_then(Value::as_str)
+        && svc != service
+    {
+        return None;
+    }
+    let arr = obj.get("members").and_then(Value::as_array)?;
+    if arr.is_empty() {
+        return None;
+    }
+    let mut members = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(m) = item.as_object() else {
+            continue;
+        };
+        let member = m
+            .get("member")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())?;
+        let res = normalize_member_result(m.get("member_result").and_then(Value::as_str));
+        let reason = m.get("reason_code").and_then(Value::as_str).unwrap_or("");
+        let detail = m.get("detail").and_then(Value::as_str).unwrap_or("");
+        members.push(json!({
+            "member": member,
+            "member_result": res,
+            "reason_code": reason,
+            "detail": detail,
+        }));
+    }
+    if members.is_empty() {
+        return None;
+    }
+    let inv = obj
+        .get("invocation")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Some((inv, members))
+}
+
+fn parse_failed_result_message(msg: &str) -> Option<String> {
+    let rest = msg.split_once("Failed with result '")?.1;
+    let code = rest.split_once('\'')?.0;
+    (!code.is_empty()).then(|| clean_token(code, 64, "failed"))
+}
+
+fn parse_journal_invocations(service: &str, text: &str) -> Vec<JournalInvocation> {
+    let mut list: Vec<JournalInvocation> = Vec::new();
+    let mut index: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(obj) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if !obj.is_object() {
+            continue;
+        }
+        let cursor = obj
+            .get("__CURSOR")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let ts = obj
+            .get("__REALTIME_TIMESTAMP")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<u64>().ok())
+            .map(|us| us / 1_000_000);
+        let msg_id = obj.get("MESSAGE_ID").and_then(Value::as_str);
+        let msg = obj.get("MESSAGE").and_then(Value::as_str);
+        let parsed_pass = msg.and_then(|m| parse_ap_pass_members(service, m));
+        let inv_id = obj
+            .get("_SYSTEMD_INVOCATION_ID")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                obj.get("INVOCATION_ID")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| parsed_pass.as_ref().and_then(|(inv, _)| inv.as_deref()));
+        let Some(inv_id) = inv_id else {
+            continue;
+        };
+        let pos = match index.get(inv_id).copied() {
+            Some(i) => i,
+            None => {
+                let i = list.len();
+                index.insert(inv_id.to_owned(), i);
+                list.push(JournalInvocation {
+                    id: inv_id.to_owned(),
+                    first_ts: ts,
+                    start_ts: None,
+                    pass_members: None,
+                    pass_ts: None,
+                    fail_result: None,
+                    fail_ts: None,
+                    finish_ts: None,
+                    last_cursor: None,
+                });
+                i
+            }
+        };
+        let entry = &mut list[pos];
+        if let Some(t) = ts {
+            entry.first_ts = Some(entry.first_ts.map_or(t, |cur| cur.min(t)));
+        }
+        if let Some(c) = cursor {
+            entry.last_cursor = Some(c);
+        }
+        if msg_id == Some(MSG_STARTING) && entry.start_ts.is_none() {
+            entry.start_ts = ts;
+        }
+        if let Some((_, members)) = parsed_pass {
+            entry.pass_members = Some(members);
+            if entry.pass_ts.is_none() {
+                entry.pass_ts = ts;
+            }
+        }
+        let unit_res = obj
+            .get("UNIT_RESULT")
+            .and_then(Value::as_str)
+            .or_else(|| obj.get("RESULT").and_then(Value::as_str))
+            .filter(|s| !s.is_empty() && *s != "success")
+            .map(|s| clean_token(s, 64, "failed"));
+        let msg_res = msg.and_then(parse_failed_result_message);
+        if let Some(res) = unit_res.or(msg_res) {
+            if entry.fail_result.is_none() {
+                entry.fail_result = Some(res);
+                entry.fail_ts = ts;
+            }
+        } else if msg_id == Some(MSG_UNIT_FAILED_RESULT) || msg_id == Some(MSG_FAILED_TO_START) {
+            if entry.fail_result.is_none() {
+                entry.fail_result = Some("failed".to_owned());
+                entry.fail_ts = ts;
+            }
+        } else if (msg_id == Some(MSG_STARTED) || msg_id == Some(MSG_STOPPED))
+            && entry.finish_ts.is_none()
+        {
+            entry.finish_ts = ts;
+        }
+    }
+    list
+}
+
+fn update_pass_active(
+    service: &str,
+    inv_id: &str,
+    ended_at: &str,
+    members: &[Value],
+    is_unit_only: bool,
+    active: &mut serde_json::Map<String, Value>,
+) {
+    for m in members {
+        let Some(name) = m.get("member").and_then(Value::as_str) else {
+            continue;
+        };
+        if pass_member_covered(service, name) {
+            continue;
+        }
+        let res = normalize_member_result(m.get("member_result").and_then(Value::as_str));
+        let raw_reason = m.get("reason_code").and_then(Value::as_str).unwrap_or("");
+        let reason = clean_token(raw_reason, 128, "failed");
+        let detail = m.get("detail").and_then(Value::as_str).unwrap_or("");
+        let prefix = format!("pass {name} ");
+        let intermittent_spoke =
+            service == "ap-deliver.service" && matches!(name, "spoke:pc_stage" | "spoke:cloud");
+        match res {
+            "ok" => {
+                active.retain(|k, _| !k.starts_with(&prefix));
+            }
+            "skipped" | "expected_offline" => {
+                // Legitimate skipped/expected_offline never opens a finding and never closes an open one.
+            }
+            "failed" => {
+                if intermittent_spoke && reason == "unreachable" {
+                    // Intermittent spoke offline: preserve prior open findings without falsely closing them.
+                    continue;
+                }
+                active.retain(|k, _| !k.starts_with(&prefix));
+                let sig = format!("pass {name} {reason}");
+                let extra = if detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(", {detail}")
+                };
+                let evidence = super::cut(
+                    &format!(
+                        "{service} invocation {inv_id} at {ended_at}: {name} failed ({reason}){extra}"
+                    ),
+                    super::EVIDENCE,
+                );
+                active.insert(sig, json!(evidence));
+            }
+            _ => {}
+        }
+    }
+    if !is_unit_only {
+        active.retain(|k, _| !k.starts_with("pass unit "));
+    }
+}
+
+fn push_seen(seen: &mut Vec<String>, inv_id: &str) {
+    if !seen.iter().any(|x| x == inv_id) {
+        seen.push(inv_id.to_owned());
+        if seen.len() > PASS_SEEN_MAX {
+            let excess = seen.len() - PASS_SEEN_MAX;
+            seen.drain(..excess);
+        }
+    }
+}
+
+fn emit_pass_active(service: &str, active: &serde_json::Map<String, Value>, r: &mut Read) {
+    for (sig, ev) in active {
+        let evidence = ev.as_str().unwrap_or_default().to_owned();
+        let what = format!("{service} pass member failure");
+        r.signals
+            .push(Signal::new(sig.clone(), "act", &what, evidence));
+    }
+}
+
+fn write_pass_state(
+    state: &mut Value,
+    cursor: Option<String>,
+    seen: Vec<String>,
+    active: serde_json::Map<String, Value>,
+) {
+    if let Some(c) = cursor {
+        state["pass_cursor"] = json!(c);
+    }
+    if !seen.is_empty() {
+        state["pass_seen"] = json!(seen);
+    }
+    if !active.is_empty() {
+        state["pass_active"] = Value::Object(active);
+    }
+}
+
+/// Ingest journald invocations for `service` by cursor into `record_service_pass` and emit
+/// `pass <member> <reason_code>` / `pass unit <result>` signals under the owning detector.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "shared ingestion helper for delivery and records detectors"
+)]
+fn ingest_pass(
+    s: &mut impl System,
+    now: u64,
+    prior: Option<&Value>,
+    service: &str,
+    short: &str,
+    interval_secs: u64,
+    r: &mut Read,
+    state: &mut Value,
+    pass_failed: &mut Vec<Value>,
+) {
+    let mut cursor = prior
+        .and_then(|p| p.get("pass_cursor"))
+        .and_then(Value::as_str)
+        .filter(|c| !c.is_empty())
+        .map(str::to_owned);
+    let mut seen: Vec<String> = prior
+        .and_then(|p| p.get("pass_seen"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut active: serde_json::Map<String, Value> = prior
+        .and_then(|p| p.get("pass_active"))
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let since_arg;
+    let out = match cursor.as_deref() {
+        Some(c) => output(
+            s,
+            "journalctl",
+            &[
+                "-u",
+                service,
+                "--no-pager",
+                "-o",
+                "json",
+                "--output-fields",
+                PASS_OUTPUT_FIELDS,
+                "--after-cursor",
+                c,
+            ],
+        ),
+        None => {
+            since_arg = format!("@{}", now.saturating_sub(PASS_BOOTSTRAP_SECS));
+            output(
+                s,
+                "journalctl",
+                &[
+                    "-u",
+                    service,
+                    "--no-pager",
+                    "-o",
+                    "json",
+                    "--output-fields",
+                    PASS_OUTPUT_FIELDS,
+                    "--since",
+                    &since_arg,
+                ],
+            )
+        }
+    };
+    let Ok(journal) = out else {
+        r.unknown.push("pass".into());
+        emit_pass_active(service, &active, r);
+        write_pass_state(state, cursor, seen, active);
+        return;
+    };
+    let invocations = parse_journal_invocations(service, &journal);
+    let host_ref = crate::store::subject_of("host", "local").map(|h| h.to_value());
+    let actor = crate::store::Actor {
+        agent: "ap-watch",
+        session: "ap-watch-pass",
+        role: "watch",
+    };
+    let mut record_failed = false;
+    for inv in invocations {
+        if seen.iter().any(|x| x == &inv.id) {
+            if let Some(c) = inv.last_cursor {
+                cursor = Some(c);
+            }
+            continue;
+        }
+        let (members, ended_secs, is_unit_only) = if let Some(members) = inv.pass_members {
+            let end = inv
+                .pass_ts
+                .or(inv.finish_ts)
+                .or(inv.first_ts)
+                .unwrap_or(now);
+            (members, end, false)
+        } else if let Some(ref res) = inv.fail_result {
+            let end = inv.fail_ts.or(inv.first_ts).unwrap_or(now);
+            let members = vec![json!({
+                "member": "unit",
+                "member_result": "failed",
+                "reason_code": res,
+                "detail": "",
+            })];
+            (members, end, true)
+        } else if let Some(end) = inv.finish_ts {
+            let members = vec![json!({
+                "member": "unit",
+                "member_result": "ok",
+                "reason_code": "ok",
+                "detail": "",
+            })];
+            (members, end, true)
+        } else {
+            // Incomplete invocation (still running): do not advance cursor past it.
+            break;
+        };
+        let started_secs = inv
+            .start_ts
+            .or(inv.first_ts)
+            .unwrap_or(ended_secs)
+            .min(ended_secs);
+        let started_at = utc(started_secs);
+        let ended_at = utc(ended_secs);
+        let next_due_by = utc(ended_secs.saturating_add(3 * interval_secs));
+        let outcome = pass_outcome_of(&members);
+        let inv_token = clean_token(&inv.id, 128, "inv");
+        let rid = format!("sp-{short}-{inv_token}");
+        let mut params = json!({
+            "service": service,
+            "trigger": "systemd",
+            "started_at": started_at,
+            "ended_at": ended_at,
+            "next_due_by": next_due_by,
+            "outcome": outcome,
+            "members": members,
+        });
+        if let Some(ref h) = host_ref {
+            params["host"] = h.clone();
+        }
+        match crate::store::unit_action(s, None, &actor, "record_service_pass", rid.clone(), params)
+        {
+            Ok(_) => {
+                push_seen(&mut seen, &inv.id);
+                update_pass_active(
+                    service,
+                    &inv.id,
+                    &ended_at,
+                    &members,
+                    is_unit_only,
+                    &mut active,
+                );
+                if let Some(c) = inv.last_cursor {
+                    cursor = Some(c);
+                }
+            }
+            Err(f) => {
+                pass_failed.push(json!({"key": rid, "code": crate::store::code(&f)}));
+                record_failed = true;
+                break;
+            }
+        }
+    }
+    if record_failed || (seen.is_empty() && active.is_empty()) {
+        r.unknown.push("pass".into());
+    }
+    emit_pass_active(service, &active, r);
+    write_pass_state(state, cursor, seen, active);
 }
 
 /// Offline check for `credit_pool` objects expiring within 5 days with `remaining_pct >= 20`.

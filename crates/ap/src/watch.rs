@@ -140,7 +140,7 @@ pub(crate) type Reading = Result<Read, String>;
 /// `unreadable`.
 pub fn families(detector: &str) -> Vec<String> {
     let fixed: &[&str] = match detector {
-        "delivery" => &["stale", "end", "checkout", "pc"],
+        "delivery" => &["stale", "end", "checkout", "pc", "pass"],
         "login" => &["no baseline"],
         "services" => &["failed", "timer"],
         "host" => &[
@@ -153,7 +153,7 @@ pub fn families(detector: &str) -> Vec<String> {
             "pc flow idle",
             "cpu over",
         ],
-        "records" => &["backup stale", "backup copy stale"],
+        "records" => &["backup stale", "backup copy stale", "pass"],
         "accounts" => &["sign-in", "limit", "unused"],
         "checks" => &[
             "main red",
@@ -701,9 +701,10 @@ fn pass(s: &mut impl System, dir: &Path) -> (Value, u8) {
     // The busy share `host` read beside its reading (R12, R17).
     let mut busy: Option<i64> = None;
     let mut runs_cache: accounts::RunsCache = None;
+    let mut pass_failed: Vec<Value> = vec![];
     for d in PASS_ORDER {
         let reading = match d {
-            "delivery" => detect::delivery(s, now, member(d)),
+            "delivery" => detect::delivery(s, now, member(d), &mut pass_failed),
             "login" => login::detect(s, dir),
             "services" => detect::services(s, now),
             "host" => {
@@ -711,7 +712,7 @@ fn pass(s: &mut impl System, dir: &Path) -> (Value, u8) {
                 busy = share;
                 reading
             }
-            "records" => detect::records(s, now, member(d)),
+            "records" => detect::records(s, now, member(d), &mut pass_failed),
             "accounts" => accounts::detect(s, now, &policy, &mut runs_cache),
             "checks" => checks::detect(s, dir, now, &policy),
             "runtimes" => runtimes::detect(s, member(d)),
@@ -764,7 +765,7 @@ fn pass(s: &mut impl System, dir: &Path) -> (Value, u8) {
         seen: vec![],
         reopened: vec![],
         closed: vec![],
-        failed: vec![],
+        failed: pass_failed,
     };
     for (((d, reading), &count), &idle) in readings.iter().zip(&counts).zip(&idle) {
         if !idle {
