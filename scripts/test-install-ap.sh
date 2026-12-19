@@ -228,8 +228,8 @@ else
     report FAIL sysusers_config_dry_run_writes_nothing
   fi
   if systemd-sysusers --root="$SYSROOT_CFG" "$SYSUSERS_CONF" >"$TMP_ROOT/sysusers_apply1.out" 2>"$TMP_ROOT/sysusers_apply1.err"; then
-    EXPECTED_PASSWD=$'ap-rule:x:970:970:agent-platform rule engine:/nonexistent:/usr/sbin/nologin\nap-stage:x:971:971:agent-platform stage runner:/nonexistent:/usr/sbin/nologin'
-    EXPECTED_GROUP=$'ap-rule:x:970:\nap-stage:x:971:'
+    EXPECTED_PASSWD=$'ap-rule:x:970:970:agent-platform rule engine:/nonexistent:/usr/sbin/nologin\nap-stage:x:971:971:agent-platform stage runner:/nonexistent:/usr/sbin/nologin\nkcpalantir-feed:x:972:972:kcpalantir.tech read-only PG17 feed publisher:/nonexistent:/usr/sbin/nologin'
+    EXPECTED_GROUP=$'ap-rule:x:970:\nap-stage:x:971:\nkcpalantir-feed:x:972:'
     ACTUAL_PASSWD="$(cat "$SYSROOT_CFG/etc/passwd" 2>/dev/null || true)"
     ACTUAL_GROUP="$(cat "$SYSROOT_CFG/etc/group" 2>/dev/null || true)"
     if [[ "$ACTUAL_PASSWD" == "$EXPECTED_PASSWD" && "$ACTUAL_GROUP" == "$EXPECTED_GROUP" ]]; then
@@ -241,11 +241,11 @@ else
       SHADOW_MODE="$(stat -c '%a' "$SYSROOT_CFG/etc/shadow" 2>/dev/null || echo '')"
       chmod u+r "$SYSROOT_CFG/etc/shadow" 2>/dev/null || true
       if awk -F: '
-        $1 == "ap-rule" || $1 == "ap-stage" {
+        $1 == "ap-rule" || $1 == "ap-stage" || $1 == "kcpalantir-feed" {
           seen[$1] = 1
           if ($2 !~ /^[!*]+$/) bad = 1
         }
-        END { exit (bad || !seen["ap-rule"] || !seen["ap-stage"]) ? 1 : 0 }
+        END { exit (bad || !seen["ap-rule"] || !seen["ap-stage"] || !seen["kcpalantir-feed"]) ? 1 : 0 }
       ' "$SYSROOT_CFG/etc/shadow"; then
         report ok sysusers_config_passwords_locked
       else

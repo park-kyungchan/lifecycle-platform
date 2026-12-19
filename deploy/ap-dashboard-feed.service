@@ -9,7 +9,8 @@ ConditionPathExists=/etc/agent-platform/kcpalantir-cf-secret.secret
 
 [Service]
 Type=oneshot
-DynamicUser=yes
+User=kcpalantir-feed
+Group=kcpalantir-feed
 StateDirectory=kcpalantir-feed
 ExecStart=/usr/bin/python3 -I -B /usr/local/bin/ap-dashboard-feed --schema /usr/local/share/agent-platform/lifecycle-arch-snapshot-v1.schema.json
 LoadCredential=ingest_hmac_secret:/etc/agent-platform/kcpalantir-hmac.secret
@@ -22,6 +23,7 @@ CPUQuota=15%
 Nice=10
 TimeoutStartSec=30
 NoNewPrivileges=yes
+RemoveIPC=yes
 ProtectSystem=full
 ProtectHome=yes
 PrivateTmp=yes

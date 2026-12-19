@@ -63,16 +63,23 @@ import time
 USERS = ("postgres", "corpus_writer", "corpus_reader")
 DATABASE = "corpus"
 ENGINE_ROLE = "ont_engine"  # the engine's role: no password, admitted on the socket by peer as the host's root
+FEED_ROLE = "kcpalantir_ro"  # read-only dashboard feed role: EXECUTE on kcpalantir_feed.read_snapshot() only
+FEED_OS_USER = "kcpalantir-feed"
+FEED_UID = 972  # matches deploy/sysusers.d/agent-platform.conf; ensured inside the container by roles
 SOCKET_DIR = "socket"  # under RUNTIME_DIRECTORY, mounted as the container's /var/run/postgresql
 PORT = 5432
 # The whole of pg_hba.conf and pg_ident.conf that roles writes: local peer only, TCP scram-sha-256 only.
 HBA = (
     "local all postgres peer\n"
     f"local all {ENGINE_ROLE} peer map=ont\n"
+    f"local {DATABASE} {FEED_ROLE} peer map=kcpalantir\n"
     "host all all all scram-sha-256\n"
 )
-IDENT = f"ont root {ENGINE_ROLE}\n"
-HBA_RULES = 3
+IDENT = (
+    f"ont root {ENGINE_ROLE}\n"
+    f"kcpalantir {FEED_OS_USER} {FEED_ROLE}\n"
+)
+HBA_RULES = 4
 SECRETS = "secrets.json"
 BOOTSTRAP = "bootstrap-password"
 KEEP = 3
@@ -222,7 +229,8 @@ def prepare(_args):
         state = "created"
     # The bootstrap password: what the image's first initdb gives postgres before roles sets the real one.
     rd = run_dir()
-    os.makedirs(rd, 0o700, exist_ok=True)
+    os.makedirs(rd, 0o711, exist_ok=True)
+    os.chmod(rd, 0o711)
     boot = os.path.join(rd, BOOTSTRAP)
     try:
         os.unlink(boot)
@@ -235,14 +243,15 @@ def prepare(_args):
         except OSError:
             pass  # the entrypoint reads the file as root before it drops to postgres; the owner is a second door
     # The socket directory: the container's /var/run/postgresql, where the server makes .s.PGSQL.5432.
+    # The postgres image entrypoint sets 3775 (group 999) so kcpalantir-feed (uid 972) can traverse to the socket.
     sock = os.path.join(rd, SOCKET_DIR)
-    make_dir(sock)
-    os.chmod(sock, 0o700)
+    make_dir(sock, 0o755)
+    os.chmod(sock, 0o755)
     if os.geteuid() == 0:
         try:
             os.chown(sock, PG_UID, PG_UID)
         except OSError:
-            pass  # the entrypoint chowns /var/run/postgresql to postgres as root at each start; 0700 holds either way
+            pass  # the entrypoint chowns/chmods /var/run/postgresql to postgres (3775) as root at each start
     emit({"ok": True, "verb": "prepare", "dir": d, "secrets": state})
     return 0
 
@@ -331,7 +340,8 @@ HBA_READBACK_SQL = (
     " (SELECT count(*) FROM pg_hba_file_rules WHERE auth_method = 'trust'),"
     " (SELECT count(*) FROM pg_hba_file_rules),"
     " (SELECT count(*) FROM pg_ident_file_mappings WHERE error IS NOT NULL),"
-    f" (SELECT count(*) FROM pg_ident_file_mappings WHERE map_name = 'ont' AND pg_username = '{ENGINE_ROLE}');\n"
+    f" (SELECT count(*) FROM pg_ident_file_mappings WHERE map_name = 'ont' AND pg_username = '{ENGINE_ROLE}'),"
+    f" (SELECT count(*) FROM pg_ident_file_mappings WHERE map_name = 'kcpalantir' AND pg_username = '{FEED_ROLE}');\n"
 )
 
 
@@ -406,18 +416,33 @@ def check_hba():
     """pg_hba_file_rules and pg_ident_file_mappings read back: no error row, no trust row, the written rules."""
     cols = (first_line(psql(HBA_READBACK_SQL, "postgres")) or "").split("\t")
     try:
-        errors, trust, rules, ident_errors, maps = (int(c) for c in cols)
+        errors, trust, rules, ident_errors, ont_maps, feed_maps = (int(c) for c in cols)
     except ValueError:
         raise Fail("hba_unreadable", "pg_hba_file_rules did not answer") from None
-    if errors or trust or rules != HBA_RULES or ident_errors or maps != 1:
+    if errors or trust or rules != HBA_RULES or ident_errors or ont_maps != 1 or feed_maps != 1:
         raise Fail("hba_unreadable", f"pg_hba_file_rules: {rules} rules, {errors} with an error, {trust} trust;"
-                                     f" pg_ident_file_mappings: {maps} of ont, {ident_errors} with an error")
+                                     f" pg_ident_file_mappings: ont={ont_maps}, kcpalantir={feed_maps},"
+                                     f" {ident_errors} with an error")
     return rules
+
+
+def ensure_feed_user_in_container():
+    """Ensure kcpalantir-feed (uid/gid 972) exists inside the container's /etc/passwd so PostgreSQL peer auth
+    can resolve SO_PEERCRED uid 972 to kcpalantir-feed for map=kcpalantir on every container start."""
+    script = (
+        f"getent group {FEED_UID} >/dev/null || groupadd -g {FEED_UID} -r {FEED_OS_USER}; "
+        f"getent passwd {FEED_UID} >/dev/null || useradd -u {FEED_UID} -g {FEED_UID} -r -s /usr/sbin/nologin"
+        f" -d /nonexistent -M {FEED_OS_USER}"
+    )
+    cp = run(["docker", "exec", "--user", "root", container(), "sh", "-c", script], timeout=30)
+    if cp.returncode != 0:
+        raise Fail("feed_user_failed", first_line(cp.stderr))
 
 
 def roles(_args):
     passwords = read_secrets()
     wait_ready()
+    ensure_feed_user_in_container()
     cluster, database = roles_sql(passwords)
     psql(cluster, "postgres", quiet_errors=True)
     out = psql(database, DATABASE, quiet_errors=True)

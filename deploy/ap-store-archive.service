@@ -1,6 +1,7 @@
 [Unit]
 Description=Daily retention of the work store: archive old rows, verify, then delete them (ADR-001 section 5)
 Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/deploy/README.md
+ConditionPathExists=!/var/lib/ontology-platform/ont/v2/backend.json
 
 [Service]
 Type=oneshot
