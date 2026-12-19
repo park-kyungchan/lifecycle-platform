@@ -1460,8 +1460,6 @@ fn tier_not_qualified_refuses_schema_unit_outside_ontology_qualified() {
         "routing": map(),
         "ontology": ont.clone()
     });
-    f.raw_policy(p.to_string().as_bytes());
-
     // Implementer outside ontology.qualified (with routing.map.default allowing SONNET).
     let mut p_default = p.clone();
     p_default["routing"]["map"]

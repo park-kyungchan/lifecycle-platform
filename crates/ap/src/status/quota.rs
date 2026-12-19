@@ -1233,6 +1233,7 @@ pub(crate) fn select_live_route(
         role,
         requested,
         implementer_kind,
+        implementer_kind == Some("schema"),
         allowed_models,
         &avoid,
     )
@@ -1283,6 +1284,7 @@ pub(crate) fn select_judged_route(
     role: &str,
     requested: &SelectedRoute,
     implementer_kind: Option<&str>,
+    qualify_schema: bool,
     allowed_models: Option<&[Value]>,
     avoid: &Avoid<'_>,
 ) -> Result<LiveRoute, Failure> {
@@ -1316,7 +1318,7 @@ pub(crate) fn select_judged_route(
     } else {
         None
     };
-    let qualified = if implementer_kind == Some("schema") {
+    let qualified = if qualify_schema {
         crate::policy::ontology(policy)?.filter(|q| !q.is_empty())
     } else {
         None
@@ -2584,7 +2586,7 @@ mod tests {
         let select = |runs: Vec<(&'static str, f64)>, avoid: &Avoid<'_>| {
             let mut host = Observed { reads: 0, runs };
             let live = select_judged_route(
-                &mut host, &policy, store, "reviewer", &requested, None, None, avoid,
+                &mut host, &policy, store, "reviewer", &requested, None, false, None, avoid,
             )
             .unwrap();
             (live, host.reads)
@@ -2642,6 +2644,7 @@ mod tests {
             "reviewer",
             &requested,
             None,
+            false,
             None,
             &judged(Some("anthropic")),
         )
@@ -2657,6 +2660,7 @@ mod tests {
             "reviewer",
             &requested,
             None,
+            false,
             None,
             &judged(Some("openai")),
         )
@@ -2959,6 +2963,7 @@ mod tests {
             "reviewer",
             &requested,
             None,
+            false,
             None,
             &judged,
         )
@@ -2966,6 +2971,94 @@ mod tests {
         assert_eq!(routed.route, requested);
         assert_eq!(routed.same_family, None);
         assert_eq!(host.reads, 1);
+    }
+
+    // spec: specs/ap/routing.md#R16
+    #[test]
+    fn schema_qualification_filters_short_reviewer_and_implementer_candidates() {
+        let policy = json!({
+            "models": {"allowed": ["opus", "sonnet"], "never": []},
+            "accounts": {
+                "claude/opus": ["/claude-opus"],
+                "claude/sonnet": ["/claude-sonnet"]
+            },
+            "ontology": {
+                "qualified": [["claude", "opus"]],
+                "suite": "oec-design-briefs",
+                "bar_bps": 8000,
+                "evidence": [
+                    {"pair": ["claude", "opus"], "eval_run": "act-ev-1", "score_bps": 8500}
+                ]
+            },
+            "quota_routing": {
+                "min_remaining_percent": 20,
+                "tiers": {
+                    "large": [
+                        {"runtime": "claude", "model": "opus", "effort": "high"},
+                        {"runtime": "claude", "model": "sonnet", "effort": "high"}
+                    ]
+                }
+            }
+        });
+        let requested = SelectedRoute {
+            runtime: "claude".into(),
+            model: "opus".into(),
+            effort: "high".into(),
+            accounts: vec!["/claude-opus".into()],
+        };
+        let avoid = Avoid {
+            runtimes: &[],
+            family: None,
+        };
+        let mut host = Observed {
+            reads: 0,
+            runs: vec![("claude-opus", 0.95), ("claude-sonnet", 0.1)],
+        };
+        // Short qualified verifier stays on opus when qualify_schema=true.
+        let reviewer = select_judged_route(
+            &mut host,
+            &policy,
+            Some("/test/store"),
+            "reviewer",
+            &requested,
+            None,
+            true,
+            None,
+            &avoid,
+        )
+        .unwrap()
+        .route;
+        assert_eq!(reviewer.model, "opus");
+        // Short qualified implementer also stays on opus when qualify_schema=true.
+        let implementer = select_judged_route(
+            &mut host,
+            &policy,
+            Some("/test/store"),
+            "implementer",
+            &requested,
+            Some("schema"),
+            true,
+            None,
+            &avoid,
+        )
+        .unwrap()
+        .route;
+        assert_eq!(implementer.model, "opus");
+        // Other kinds (qualify_schema=false) move to sonnet with more quota.
+        let other = select_judged_route(
+            &mut host,
+            &policy,
+            Some("/test/store"),
+            "reviewer",
+            &requested,
+            None,
+            false,
+            None,
+            &avoid,
+        )
+        .unwrap()
+        .route;
+        assert_eq!(other.model, "sonnet");
     }
 
     // spec: specs/ap/policy.md#R22

@@ -223,7 +223,9 @@ fn invalid(detail: String) -> Failure {
     fail("policy_invalid", "policy", json!(detail))
 }
 
-/// The default qualification bar in basis points for `ontology.qualified` (R25).
+/// The required suite name for `ontology.qualified` (R25).
+pub const ONTOLOGY_SUITE: &str = "oec-design-briefs";
+/// The default (and minimum) qualification bar in basis points for `ontology.qualified` (R25).
 pub const DEFAULT_ONTOLOGY_BAR_BPS: u64 = 8_000;
 /// The most entries of `ontology.evidence` (R25).
 const EVIDENCE_MOST: usize = 64;
@@ -238,6 +240,14 @@ struct OntologyEvidence {
     pair: Pair,
     eval_run: String,
     score_bps: u64,
+}
+
+/// Parsed `ontology` member (R25).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OntologyPolicy {
+    qualified: Vec<Pair>,
+    bar_bps: u64,
+    evidence: Vec<OntologyEvidence>,
 }
 
 /// The list of pairs `v` at the member `at`, each `<cli>` one of `clis` (R25).
@@ -424,31 +434,47 @@ pub fn roles(policy: &Value) -> Result<Vec<(String, RolePolicy)>, Failure> {
     Ok(out)
 }
 
-/// The optional top-level member `ontology` (R25): its `qualified` pairs, none when absent.
-/// Empty `qualified` is allowed so schema units keep `routing.map.schema` until a model qualifies.
-/// Every pair in `qualified` must have matching `evidence` with `score_bps >= bar_bps` (default 8000).
-pub fn ontology(policy: &Value) -> Result<Option<Vec<Pair>>, Failure> {
+/// Parses and validates the optional top-level member `ontology` (R25).
+fn parse_ontology(policy: &Value) -> Result<Option<OntologyPolicy>, Failure> {
     let Some(o) = member_object(policy, "ontology", &ONTOLOGY_MEMBERS)? else {
         return Ok(None);
     };
     let q = o.get("qualified").unwrap_or(&Value::Null);
     let qualified = pairs_with_min(policy, "ontology.qualified", q, &PAIR_CLIS, 0)?;
-    if let Some(s) = o.get("suite") {
-        let ok = s
-            .as_str()
-            .is_some_and(|t| !t.is_empty() && t.len() <= 80 && !t.contains(".."));
-        if !ok {
-            return Err(invalid(
-                "ontology.suite is not a non-empty string of at most 80 bytes without .."
-                    .to_owned(),
-            ));
+    match o.get("suite") {
+        Some(s) => {
+            let ok = s
+                .as_str()
+                .is_some_and(|t| !t.is_empty() && t.len() <= 80 && !t.contains(".."));
+            if !ok {
+                return Err(invalid(
+                    "ontology.suite is not a non-empty string of at most 80 bytes without .."
+                        .to_owned(),
+                ));
+            }
+            if !qualified.is_empty() && s.as_str() != Some(ONTOLOGY_SUITE) {
+                return Err(invalid(format!(
+                    "ontology.suite must equal {ONTOLOGY_SUITE} when ontology.qualified is non-empty"
+                )));
+            }
         }
+        None if !qualified.is_empty() => {
+            return Err(invalid(format!(
+                "ontology.suite is required and must equal {ONTOLOGY_SUITE} when ontology.qualified is non-empty"
+            )));
+        }
+        None => {}
     }
     let bar_bps = match o.get("bar_bps") {
         None => DEFAULT_ONTOLOGY_BAR_BPS,
-        Some(v) => v.as_u64().filter(|n| *n <= 10_000).ok_or_else(|| {
-            invalid("ontology.bar_bps is not an integer from 0 to 10000".to_owned())
-        })?,
+        Some(v) => v
+            .as_u64()
+            .filter(|n| (DEFAULT_ONTOLOGY_BAR_BPS..=10_000).contains(n))
+            .ok_or_else(|| {
+                invalid(format!(
+                    "ontology.bar_bps is not an integer from {DEFAULT_ONTOLOGY_BAR_BPS} to 10000"
+                ))
+            })?,
     };
     let evidence = match o.get("evidence") {
         None => vec![],
@@ -461,7 +487,7 @@ pub fn ontology(policy: &Value) -> Result<Option<Vec<Pair>>, Failure> {
                         "ontology.evidence is not a list of at most {EVIDENCE_MOST} entries"
                     ))
                 })?;
-            let mut out = Vec::with_capacity(list.len());
+            let mut out: Vec<OntologyEvidence> = Vec::with_capacity(list.len());
             for (i, entry) in list.iter().enumerate() {
                 let at = format!("ontology.evidence.{i}");
                 let obj = entry
@@ -478,6 +504,9 @@ pub fn ontology(policy: &Value) -> Result<Option<Vec<Pair>>, Failure> {
                     .filter(|(c, m)| PAIR_CLIS.contains(c) && !m.is_empty())
                     .map(|(c, m)| (c.to_owned(), m.to_owned()))
                     .ok_or_else(|| invalid(format!("{at}.pair is not a [cli, model] pair")))?;
+                if out.iter().any(|e| e.pair == pair) {
+                    return Err(invalid(format!("{at}.pair is named twice")));
+                }
                 let eval_run = obj
                     .get("eval_run")
                     .and_then(Value::as_str)
@@ -501,7 +530,7 @@ pub fn ontology(policy: &Value) -> Result<Option<Vec<Pair>>, Failure> {
         }
     };
     for (i, pair) in qualified.iter().enumerate() {
-        let Some(ev) = evidence.iter().rev().find(|e| &e.pair == pair) else {
+        let Some(ev) = evidence.iter().find(|e| &e.pair == pair) else {
             return Err(invalid(format!(
                 "ontology.qualified.{i} has no eval_run evidence"
             )));
@@ -513,20 +542,32 @@ pub fn ontology(policy: &Value) -> Result<Option<Vec<Pair>>, Failure> {
             )));
         }
     }
-    Ok(Some(qualified))
+    Ok(Some(OntologyPolicy {
+        qualified,
+        bar_bps,
+        evidence,
+    }))
 }
 
-/// Checks that `routing.map.schema` rows only name pairs in `ontology.qualified` when it is
-/// non-empty (R25). Absent `routing.map.schema` or empty `qualified` passes.
+/// The optional top-level member `ontology` (R25): its `qualified` pairs, none when absent.
+/// Empty `qualified` is allowed so schema units keep `routing.map.schema` until a model qualifies.
+/// Every pair in `qualified` must have matching `evidence` with `score_bps >= bar_bps` (>= 8000)
+/// and `suite == "oec-design-briefs"`.
+pub fn ontology(policy: &Value) -> Result<Option<Vec<Pair>>, Failure> {
+    Ok(parse_ontology(policy)?.map(|o| o.qualified))
+}
+
+/// Checks that `routing.map.schema` exists and only names pairs in `ontology.qualified` when it is
+/// non-empty and `routing` is present (R25). Absent `routing` or empty `qualified` passes.
 pub fn check_ontology_routing_schema(policy: &Value, qualified: &[Pair]) -> Result<(), Failure> {
-    if qualified.is_empty() {
+    if qualified.is_empty() || policy.get("routing").is_none() {
         return Ok(());
     }
     let Some(schema_row) = policy
         .pointer("/routing/map/schema")
         .and_then(Value::as_object)
     else {
-        return Ok(());
+        return Err(invalid("routing.map.schema is missing".to_owned()));
     };
     for size in ["small", "large"] {
         let Some(roles) = schema_row.get(size).and_then(Value::as_object) else {
@@ -612,8 +653,16 @@ pub fn changes(base: &Value, head: &Value) -> Changes {
             c.owner.push(p.to_owned());
         }
     }
-    if differs(&["ontology", "qualified"]) {
-        c.qualification.push("ontology.qualified".to_owned());
+    for key in [
+        "ontology.qualified",
+        "ontology.suite",
+        "ontology.bar_bps",
+        "ontology.evidence",
+    ] {
+        let parts: Vec<&str> = key.split('.').collect();
+        if differs(&parts) {
+            c.qualification.push(key.to_owned());
+        }
     }
     let mut names: Vec<&str> = [base, head]
         .iter()
@@ -748,6 +797,55 @@ pub fn guard(
         if eval_runs.is_empty() {
             let detail = json!({"changed": c.qualification, "eval_runs": cited.eval_runs});
             return Err(fail("qualification_requires_eval_run", "eval_run", detail));
+        }
+        // When verifying against the store and any ontology.* member changed, verify every
+        // qualified pair's evidence record matches the store's suite, model, and score (R26).
+        if verify
+            && c.qualification.iter().any(|k| k.starts_with("ontology."))
+            && let Some(ont) = parse_ontology(head)?
+            && !ont.qualified.is_empty()
+        {
+            for pair in &ont.qualified {
+                let Some(ev) = ont.evidence.iter().find(|e| &e.pair == pair) else {
+                    let detail = json!({
+                        "changed": c.qualification,
+                        "eval_runs": cited.eval_runs,
+                        "pair": [pair.0, pair.1],
+                        "why": "no eval_run evidence"
+                    });
+                    return Err(fail("qualification_requires_eval_run", "eval_run", detail));
+                };
+                let Some(stored) = store::get(s, store, "eval_run", &ev.eval_run)? else {
+                    let detail = json!({
+                        "changed": c.qualification,
+                        "eval_runs": cited.eval_runs,
+                        "pair": [pair.0, pair.1],
+                        "eval_run": ev.eval_run,
+                        "why": "eval_run not found in store"
+                    });
+                    return Err(fail("qualification_requires_eval_run", "eval_run", detail));
+                };
+                let suite_ok = stored["suite"].as_str() == Some(ONTOLOGY_SUITE);
+                let model_ok = stored["target_model"].as_str() == Some(ev.pair.1.as_str());
+                let score_ok = stored["score_bps"].as_u64() == Some(ev.score_bps)
+                    && ev.score_bps >= ont.bar_bps;
+                if !(suite_ok && model_ok && score_ok) {
+                    let detail = json!({
+                        "changed": c.qualification,
+                        "eval_runs": cited.eval_runs,
+                        "pair": [pair.0, pair.1],
+                        "eval_run": ev.eval_run,
+                        "why": if !suite_ok {
+                            "eval_run suite does not match oec-design-briefs"
+                        } else if !model_ok {
+                            "eval_run target_model does not match pair"
+                        } else {
+                            "eval_run score_bps mismatch or under bar_bps"
+                        }
+                    });
+                    return Err(fail("qualification_requires_eval_run", "eval_run", detail));
+                }
+            }
         }
     }
     Ok(json!({"status": "ok", "changed": c.all(), "requests": requests, "eval_runs": eval_runs}))

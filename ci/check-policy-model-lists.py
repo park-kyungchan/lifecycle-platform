@@ -60,8 +60,9 @@ def changes(base, head):
 
     owner = [p for p in OWNER_LISTS if differs(p.split("."))]
     qualification = []
-    if differs(["ontology", "qualified"]):
-        qualification.append("ontology.qualified")
+    for key in ("ontology.qualified", "ontology.suite", "ontology.bar_bps", "ontology.evidence"):
+        if differs(key.split(".")):
+            qualification.append(key)
     names = set()
     for v in (base, head):
         roles = v.get("roles")

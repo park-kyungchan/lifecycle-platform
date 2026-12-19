@@ -91,6 +91,9 @@ class Files(unittest.TestCase):
     def test_a_qualification_list_needs_an_eval_run_too(self):
         for member, head in [
             ("ontology.qualified", policy(ontology={"qualified": [["claude", "opus"]]})),
+            ("ontology.suite", policy(ontology={"suite": "oec-design-briefs"})),
+            ("ontology.bar_bps", policy(ontology={"bar_bps": 8000})),
+            ("ontology.evidence", policy(ontology={"evidence": []})),
             ("roles.program_lead.models", policy(roles={"program_lead": {"models": [["agy", "sonnet"]]}})),
         ]:
             with self.subTest(member=member):

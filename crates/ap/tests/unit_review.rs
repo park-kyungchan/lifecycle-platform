@@ -4448,6 +4448,46 @@ fn r28_program_first_tiers_the_routing_map_refuses_are_refused_as_ready_does() {
     assert_eq!(v["verdict"], "accept", "{v}");
 }
 
+// spec: specs/ap/routing.md#R16
+// spec: specs/ap/unit.md#R51
+// spec: specs/ap/unit.md#R56
+// spec: specs/ap/unit.md#R57
+#[test]
+fn r28_program_first_tier_not_qualified_refuses_as_ready_does() {
+    let mut f = F::new();
+    let path = f.t.join("policy.json");
+    let mut policy: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    policy["models"]["allowed"] = json!(["opus", "sonnet"]);
+    policy["ontology"] = json!({
+        "qualified": [["claude", "opus"]],
+        "suite": "oec-design-briefs",
+        "bar_bps": 8000,
+        "evidence": [{"pair": ["claude", "opus"], "eval_run": "act-ev-1", "score_bps": 8500}]
+    });
+    std::fs::write(&path, policy.to_string()).unwrap();
+    f.page_unit("ps1", "contract", true);
+    f.modify(
+        "unit",
+        "ps1",
+        json!({
+            "kind": "schema",
+            "implementer": {"runtime": "claude", "model": "sonnet", "effort": "high"},
+            "verifier": {"runtime": "claude", "model": "opus", "effort": "high"}
+        }),
+    );
+    let e = refused_first(&mut f, "ps1");
+    assert_eq!(
+        (e.0.as_str(), e.1.as_str(), &e.2["qualified"]),
+        (
+            "tier_not_qualified",
+            "implementer",
+            &json!([["claude", "opus"]])
+        )
+    );
+    assert_eq!(ready_of(&mut f, "ps1").unwrap_err(), e);
+    assert!(f.bodies("validate", "ready_unit").is_empty(), "no validate");
+}
+
 // spec: specs/ap/unit-review.md#R28
 // spec: specs/ap/unit.md#R51
 #[test]

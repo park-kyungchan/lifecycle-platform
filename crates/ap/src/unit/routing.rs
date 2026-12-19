@@ -535,6 +535,7 @@ pub fn check_qualified(policy: &Value, u: &Value) -> Result<(), Failure> {
     let list: Vec<Value> = qualified.iter().map(pair_value).collect();
     for field in ["implementer", "verifier"] {
         let t = &u[field];
+        // Missing tiers are skipped here; `ready_unit` enforces `tiers_missing` in the store.
         let (Some(runtime), Some(model)) = (t["runtime"].as_str(), t["model"].as_str()) else {
             continue;
         };

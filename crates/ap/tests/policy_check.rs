@@ -1741,10 +1741,14 @@ fn with_leads() -> Value {
             "models": [["claude", "claude-opus-4-1"], ["codex", "sonnet"]]},
         "execution_lead": {"context_window": 50_000, "compact_at": 0.5},
         "exception_lead": {"context_window": 2_000_000, "compact_at": 0.98, "denied_tools": []}});
-    p["routing"]["map"]
-        .as_object_mut()
-        .unwrap()
-        .remove("schema");
+    p["routing"]["order"].as_array_mut().unwrap().extend([
+        json!(["agy", "sonnet"]),
+        json!(["claude", "claude-opus-4-1"]),
+    ]);
+    p["routing"]["map"]["schema"] = json!({
+        "small": {"implementer": ["agy", "sonnet"], "verifier": ["claude", "claude-opus-4-1"]},
+        "large": {"implementer": ["claude", "claude-opus-4-1"], "verifier": ["claude", "claude-opus-4-1"]}
+    });
     p["ontology"] = json!({
         "qualified": [["claude", "claude-opus-4-1"], ["agy", "sonnet"]],
         "suite": "oec-design-briefs",
@@ -1945,17 +1949,53 @@ fn r25_a_malformed_member_is_refused_by_its_reader() {
         ),
         (
             "ontology",
-            json!({"qualified": [["claude", "sonnet"]]}),
+            json!({"qualified": [["claude", "sonnet"]], "suite": "oec-design-briefs"}),
             "ontology.qualified.0 has no eval_run evidence",
         ),
         (
             "ontology",
             json!({
                 "qualified": [["claude", "sonnet"]],
+                "suite": "oec-design-briefs",
                 "bar_bps": 8000,
                 "evidence": [{"pair": ["claude", "sonnet"], "eval_run": "act-ev-1", "score_bps": 7999}]
             }),
             "ontology.qualified.0 has score_bps 7999 under bar_bps 8000",
+        ),
+        (
+            "ontology",
+            json!({
+                "qualified": [["claude", "sonnet"]],
+                "suite": "wrong-suite",
+                "bar_bps": 8000,
+                "evidence": [{"pair": ["claude", "sonnet"], "eval_run": "act-ev-1", "score_bps": 8500}]
+            }),
+            "ontology.suite must equal oec-design-briefs",
+        ),
+        (
+            "ontology",
+            json!({
+                "qualified": [["claude", "sonnet"]],
+                "bar_bps": 8000,
+                "evidence": [{"pair": ["claude", "sonnet"], "eval_run": "act-ev-1", "score_bps": 8500}]
+            }),
+            "ontology.suite is required",
+        ),
+        (
+            "ontology",
+            json!({"qualified": [], "bar_bps": 7999}),
+            "ontology.bar_bps is not an integer from 8000 to 10000",
+        ),
+        (
+            "ontology",
+            json!({
+                "qualified": [],
+                "evidence": [
+                    {"pair": ["claude", "sonnet"], "eval_run": "act-ev-1", "score_bps": 8000},
+                    {"pair": ["claude", "sonnet"], "eval_run": "act-ev-2", "score_bps": 8500}
+                ]
+            }),
+            "ontology.evidence.1.pair is named twice",
         ),
         (
             "ontology",
@@ -2027,10 +2067,10 @@ fn r25_a_malformed_member_is_refused_by_its_reader() {
     );
     assert!(detail.ends_with("matches models.never"), "{detail}");
     // Empty qualified passes, and routing.map.schema is checked only when non-empty.
-    let mut empty_ont = with_leads();
-    empty_ont["ontology"] =
+    let mut ont_policy = with_leads();
+    ont_policy["ontology"] =
         json!({"qualified": [], "suite": "oec-design-briefs", "bar_bps": 8000, "evidence": []});
-    empty_ont["routing"] = json!({
+    ont_policy["routing"] = json!({
         "order": [["claude", "sonnet"], ["claude", "claude-opus-4-1"]],
         "large_lines": 500,
         "map": {
@@ -2041,15 +2081,15 @@ fn r25_a_malformed_member_is_refused_by_its_reader() {
         },
         "bar": {"rate": 0.4, "window_days": 7, "min_merged": 3}
     });
-    assert!(check(&Fake::json(&empty_ont), None).is_ok());
+    assert!(check(&Fake::json(&ont_policy), None).is_ok());
     // Non-empty qualified rejects unqualified pairs in routing.map.schema.
-    empty_ont["ontology"] = json!({
+    ont_policy["ontology"] = json!({
         "qualified": [["claude", "claude-opus-4-1"]],
         "suite": "oec-design-briefs",
         "bar_bps": 8000,
         "evidence": [{"pair": ["claude", "claude-opus-4-1"], "eval_run": "act-ev-1", "score_bps": 8000}]
     });
-    let Refusal { reader, failure } = check(&Fake::json(&empty_ont), None).unwrap_err();
+    let Refusal { reader, failure } = check(&Fake::json(&ont_policy), None).unwrap_err();
     assert_eq!(
         (reader, failure.code, failure.field.as_str()),
         (Some("ontology"), "policy_invalid", "policy")
@@ -2063,12 +2103,26 @@ fn r25_a_malformed_member_is_refused_by_its_reader() {
         "{}",
         failure.detail
     );
+    // Missing routing.map.schema when routing is present and qualified is non-empty is refused.
+    ont_policy["routing"]["map"]
+        .as_object_mut()
+        .unwrap()
+        .remove("schema");
+    let Refusal { reader, failure } = check(&Fake::json(&ont_policy), None).unwrap_err();
+    assert_eq!(
+        (reader, failure.code, failure.field.as_str()),
+        (Some("ontology"), "policy_invalid", "policy")
+    );
+    assert_eq!(
+        failure.detail.as_str().unwrap(),
+        "routing.map.schema is missing"
+    );
     // Qualified pairs in routing.map.schema pass.
-    empty_ont["routing"]["map"]["schema"] = json!({
+    ont_policy["routing"]["map"]["schema"] = json!({
         "small": {"implementer": ["claude", "claude-opus-4-1"], "verifier": ["claude", "claude-opus-4-1"]},
         "large": {"implementer": ["claude", "claude-opus-4-1"], "verifier": ["claude", "claude-opus-4-1"]}
     });
-    assert!(check(&Fake::json(&empty_ont), None).is_ok());
+    assert!(check(&Fake::json(&ont_policy), None).is_ok());
     // The order: merge before roles, roles before ontology, ontology before scheduling.
     let mut p = with_leads();
     p["scheduling"] = json!({"lead_preference": [["codex", "sonnet"]]});
@@ -2313,11 +2367,116 @@ fn r26_the_store_holds_the_owner_request_and_the_eval_run() {
     )
     .unwrap_err();
     assert_eq!(e.code, "qualification_requires_eval_run");
-    let ok = guard(
+    // M3: verify-store enforces that evidence[].eval_run exists and matches suite, model, and score.
+    let mut head_ev = base.clone();
+    head_ev["ontology"] = json!({
+        "qualified": [["claude", "sonnet"]],
+        "suite": "oec-design-briefs",
+        "bar_bps": 8000,
+        "evidence": [{"pair": ["claude", "sonnet"], "eval_run": "act-evolve-1-2", "score_bps": 8500}]
+    });
+    // Stored act-evolve-1-2 has suite "s", not "oec-design-briefs".
+    let e = guard(
         &mut s,
         None,
         &base,
-        &head,
+        &head_ev,
+        &cited(&[OWNER], &["act-evolve-1-2"]),
+        true,
+    )
+    .unwrap_err();
+    assert_eq!(e.code, "qualification_requires_eval_run");
+    assert_eq!(
+        e.detail["why"],
+        json!("eval_run suite does not match oec-design-briefs")
+    );
+    let mut s_ev = Store {
+        objects: vec![
+            ("request", OWNER, request("current", true, "decision")),
+            (
+                "eval_run",
+                "act-oec-ok",
+                json!({"suite": "oec-design-briefs", "target_model": "sonnet", "score_bps": 8500}),
+            ),
+            (
+                "eval_run",
+                "act-oec-wrong-model",
+                json!({"suite": "oec-design-briefs", "target_model": "opus", "score_bps": 8500}),
+            ),
+            (
+                "eval_run",
+                "act-oec-low-score",
+                json!({"suite": "oec-design-briefs", "target_model": "sonnet", "score_bps": 7333}),
+            ),
+        ],
+        gets: vec![],
+    };
+    head_ev["ontology"]["evidence"][0]["eval_run"] = json!("act-oec-wrong-model");
+    let e = guard(
+        &mut s_ev,
+        None,
+        &base,
+        &head_ev,
+        &cited(&[OWNER], &["act-oec-wrong-model"]),
+        true,
+    )
+    .unwrap_err();
+    assert_eq!(e.code, "qualification_requires_eval_run");
+    assert_eq!(
+        e.detail["why"],
+        json!("eval_run target_model does not match pair")
+    );
+    head_ev["ontology"]["evidence"][0]["eval_run"] = json!("act-oec-low-score");
+    let e = guard(
+        &mut s_ev,
+        None,
+        &base,
+        &head_ev,
+        &cited(&[OWNER], &["act-oec-low-score"]),
+        true,
+    )
+    .unwrap_err();
+    assert_eq!(e.code, "qualification_requires_eval_run");
+    assert_eq!(
+        e.detail["why"],
+        json!("eval_run score_bps mismatch or under bar_bps")
+    );
+    head_ev["ontology"]["evidence"][0]["eval_run"] = json!("act-oec-ok");
+    let ok = guard(
+        &mut s_ev,
+        None,
+        &base,
+        &head_ev,
+        &cited(&[OWNER], &["act-oec-ok"]),
+        true,
+    )
+    .unwrap();
+    assert_eq!(ok["status"], json!("ok"));
+    assert!(s_ev.gets.contains(&"eval_run act-oec-ok".to_owned()));
+    // Original valid check with matching store record for base->head.
+    let mut s_match = Store {
+        objects: vec![
+            ("request", OWNER, request("current", true, "decision")),
+            (
+                "eval_run",
+                "act-evolve-1-2",
+                json!({"suite": "oec-design-briefs", "target_model": "sonnet", "score_bps": 8000}),
+            ),
+        ],
+        gets: vec![],
+    };
+    let mut head_match = base.clone();
+    head_match["ontology"] = json!({
+        "qualified": [["claude", "sonnet"]],
+        "suite": "oec-design-briefs",
+        "bar_bps": 8000,
+        "evidence": [{"pair": ["claude", "sonnet"], "eval_run": "act-evolve-1-2", "score_bps": 8000}]
+    });
+    let ok = guard(
+        &mut s_match,
+        None,
+        &base,
+        &head_match,
         &cited(
             &["act-rq-unverified", OWNER],
             &["act-evolve-9", "act-evolve-1-2"],
@@ -2327,14 +2486,18 @@ fn r26_the_store_holds_the_owner_request_and_the_eval_run() {
     .unwrap();
     assert_eq!(
         ok,
-        json!({"status": "ok", "changed": ["ontology.qualified"], "requests": [OWNER],
+        json!({"status": "ok", "changed": ["ontology.qualified", "ontology.evidence"], "requests": [OWNER],
             "eval_runs": ["act-evolve-1-2"]})
     );
-    assert!(s.gets.contains(&format!("request {OWNER}")), "{:?}", s.gets);
     assert!(
-        s.gets.contains(&"eval_run act-evolve-1-2".to_owned()),
+        s_match.gets.contains(&format!("request {OWNER}")),
         "{:?}",
-        s.gets
+        s_match.gets
+    );
+    assert!(
+        s_match.gets.contains(&"eval_run act-evolve-1-2".to_owned()),
+        "{:?}",
+        s_match.gets
     );
 }
 

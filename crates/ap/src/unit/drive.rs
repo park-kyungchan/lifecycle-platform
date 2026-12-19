@@ -1895,11 +1895,24 @@ impl Tier {
             runtimes: avoid,
             family: None,
         };
-        self.judged(s, policy, store, role, implementer_kind, &avoid)
-            .map(|(req, _)| req)
+        let qualify_schema = implementer_kind == Some("schema");
+        self.judged(
+            s,
+            policy,
+            store,
+            role,
+            implementer_kind,
+            qualify_schema,
+            &avoid,
+        )
+        .map(|(req, _)| req)
     }
     /// [`Tier::live`] for a look that knows the family of the work it judges: the request members, and whether a
     /// look on that family was admitted (`quota::select_judged_route`, `specs/ap/policy.md` R22).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "a judged route's inputs include schema qualification alongside bar checks"
+    )]
     fn judged(
         &self,
         s: &mut impl System,
@@ -1907,6 +1920,7 @@ impl Tier {
         store: Option<&str>,
         role: &str,
         implementer_kind: Option<&str>,
+        qualify_schema: bool,
         avoid: &Avoid<'_>,
     ) -> Result<(Value, Option<bool>), Failure> {
         let live = select_judged_route(
@@ -1916,6 +1930,7 @@ impl Tier {
             role,
             &self.route,
             implementer_kind,
+            qualify_schema,
             None,
             avoid,
         )?;
@@ -4285,9 +4300,15 @@ impl Run {
             runtimes: &avoid,
             family: author_word.filter(|_| cross == Some(true)),
         };
-        let (tier, same_family) =
-            self.verifier
-                .judged(s, &self.policy, self.store(), "reviewer", None, &judged)?;
+        let (tier, same_family) = self.verifier.judged(
+            s,
+            &self.policy,
+            self.store(),
+            "reviewer",
+            None,
+            text(&self.u, "kind") == Some("schema"),
+            &judged,
+        )?;
         // A look on the author's family records its admission at its start (R19): with `cross_family` true only
         // when every other family is short (else the unit stops before the stage, no look is spent on a review
         // the merge would refuse), with `cross_family` false always; without the member nothing is recorded.
@@ -5376,9 +5397,15 @@ impl Run {
             runtimes: &avoid,
             family: author_word.filter(|_| cross == Some(true)),
         };
-        let (tier, same_family) =
-            self.verifier
-                .judged(s, &self.policy, self.store(), "reviewer", None, &judged)?;
+        let (tier, same_family) = self.verifier.judged(
+            s,
+            &self.policy,
+            self.store(),
+            "reviewer",
+            None,
+            text(&self.u, "kind") == Some("schema"),
+            &judged,
+        )?;
         let look_family = tier["model"].as_str().and_then(crate::review::family_of);
         let on_author_family = look_family.is_some() && look_family == author_word;
         let same_family_admitted = match cross {
