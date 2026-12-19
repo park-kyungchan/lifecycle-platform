@@ -98,7 +98,9 @@ HOT_DUMP_NAME = re.compile(r"^ap-pg-hot-\d{8}T\d{6}Z\.dump$")
 DUMP_STAMP = re.compile(r"(\d{8}T\d{6})Z\.dump$")
 DB_NAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,62}$")
 SCRATCH_NAME = re.compile(r"^rehearse_[a-z0-9_]{1,54}$")
-USAGE = ("ap-pg prepare | roles | probe | dump | dump-hot | scratch-create <name> | scratch-drop <name>"
+USAGE = ("ap-pg prepare | roles | probe | dump | dump-hot | dump-domain --database DB --schema S [--out-dir DIR]"
+         " | verify-dump --file FILE --database DB --schema S [--verify-restore] [--from-hot-tar TAR]"
+         " | scratch-create <name> | scratch-drop <name>"
          " | undo [--remove-data --confirm]")
 
 
@@ -767,6 +769,334 @@ def dump_hot(_args):
     return 0
 
 
+# ---- domain DDL backups & verification (Wave 10 Track A) -------------------------------------------------------
+
+CANONICAL_TABLES = ("schema_installs", "history", "heads", "action_log", "action_edits", "fn_calls")
+NON_PARTITIONED_TABLES = ("schema_installs", "history", "action_log", "action_edits", "fn_calls")
+
+
+def _parse_kv_flags(args, allowed_valued, allowed_bool):
+    out = {}
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok in allowed_bool:
+            out[tok] = True
+            i += 1
+        elif tok in allowed_valued:
+            if i + 1 >= len(args):
+                raise Fail("usage", f"{tok} requires a value")
+            out[tok] = args[i + 1]
+            i += 2
+        else:
+            raise Fail("usage", f"unexpected argument: {tok}")
+    return out
+
+
+def _domain_gid(schema):
+    """Group ID for dump/manifest ownership (`0640 root:<gid>`): `0` for `work`,
+    container `postgres` gid (e.g. `999`) for `corpus` so the UID 999 peer-auth
+    container can read `corpus` backups without world bits. Fails closed if the
+    `corpus` container GID cannot be verified."""
+    if schema == "corpus":
+        cp = run(["docker", "exec", "--user", "postgres", container(), "id", "-g"], timeout=15)
+        txt = cp.stdout.decode("utf-8", "replace").strip()
+        if cp.returncode != 0 or not txt.isdigit() or int(txt) == 0:
+            raise Fail("corpus_gid_unknown", f"cannot verify non-root postgres gid in {container()}: {txt!r}")
+        return int(txt)
+    return 0
+
+
+def _ensure_ddl_backups_dir(requested=None):
+    root = os.path.realpath(os.path.join(pg_dir(), "ddl-backups"))
+    out_dir = os.path.realpath(requested) if requested else root
+    if out_dir != root and not out_dir.startswith(root + os.sep):
+        raise Fail("dir_refused", f"{out_dir} is outside canonical backup root {root}")
+    os.makedirs(root, mode=0o750, exist_ok=True)
+    if out_dir != root:
+        os.makedirs(out_dir, mode=0o750, exist_ok=True)
+    # Keep root traversable by root (owner) and container postgres gid (group), zero other bits.
+    pg_gid = _domain_gid("corpus")
+    for d in (root, out_dir):
+        if os.path.islink(d):
+            raise Fail("dir_refused", f"{d} must not be a symlink")
+        st = os.lstat(d)
+        if st.st_uid != 0:
+            raise Fail("dir_refused", f"{d} must be owned by uid 0")
+        os.chown(d, 0, pg_gid)
+        os.chmod(d, 0o750)
+    return root, out_dir
+
+
+def _sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _live_schema_info(database, schema):
+    sql_pin = (
+        f'SELECT version, lower(sha256) FROM "{schema}".schema_installs '
+        "ORDER BY version DESC LIMIT 1;\n"
+    )
+    cp = run(["docker", "exec", "--user", "postgres", "-i", container(),
+              "psql", "-U", "postgres", "-d", database, "-AtF", "\t", "-v", "ON_ERROR_STOP=1"],
+             stdin=sql_pin.encode("utf-8"), timeout=30)
+    if cp.returncode != 0:
+        raise Fail("psql_failed", first_line(cp.stderr) or f"exit {cp.returncode}")
+    lines = [l for l in cp.stdout.decode("utf-8", "replace").splitlines() if l.strip()]
+    if not lines:
+        raise Fail("schema_empty", f"{database}.{schema}.schema_installs is empty")
+    ver_s, sha = lines[0].split("\t", 1)
+    sql_parts = (
+        "SELECT c.relname FROM pg_catalog.pg_inherits i "
+        "JOIN pg_catalog.pg_class p ON p.oid = i.inhparent "
+        "JOIN pg_catalog.pg_class c ON c.oid = i.inhrelid "
+        "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+        f"WHERE n.nspname = '{schema}' AND p.relnamespace = n.oid "
+        "AND p.relname = 'heads' AND c.relispartition ORDER BY c.relname;\n"
+    )
+    cp2 = run(["docker", "exec", "--user", "postgres", "-i", container(),
+               "psql", "-U", "postgres", "-d", database, "-At", "-v", "ON_ERROR_STOP=1"],
+              stdin=sql_parts.encode("utf-8"), timeout=30)
+    if cp2.returncode != 0:
+        raise Fail("psql_failed", first_line(cp2.stderr) or f"exit {cp2.returncode}")
+    parts = [l.strip() for l in cp2.stdout.decode("utf-8", "replace").splitlines() if l.strip()]
+    sql_cnt = f'SELECT count(*) FROM "{schema}".heads;\n'
+    cp3 = run(["docker", "exec", "--user", "postgres", "-i", container(),
+               "psql", "-U", "postgres", "-d", database, "-At", "-v", "ON_ERROR_STOP=1"],
+              stdin=sql_cnt.encode("utf-8"), timeout=30)
+    cnt_txt = cp3.stdout.decode("utf-8", "replace").strip()
+    heads_count = int(cnt_txt) if cp3.returncode == 0 and cnt_txt.isdigit() else 0
+    return int(ver_s), sha.strip().lower(), parts, heads_count
+
+
+def _parse_toc(toc_text, schema):
+    tables = set()
+    table_data = set()
+    for raw in toc_text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith(";"):
+            continue
+        # Format: "<id>; <class> <oid> <kind> <schema> <name> <owner>"
+        semi = line.split(";", 1)
+        if len(semi) != 2:
+            continue
+        tokens = semi[1].strip().split()
+        # Strip leading classOid objectOid.
+        if len(tokens) < 5:
+            continue
+        rest = tokens[2:]
+        if rest[0] == "TABLE" and rest[1] == "DATA" and len(rest) >= 4:
+            if rest[2] == schema:
+                table_data.add(rest[3])
+        elif rest[0] == "TABLE" and len(rest) >= 3:
+            if rest[1] == schema:
+                tables.add(rest[2])
+    return tables, table_data
+
+
+def dump_domain(args):
+    flags = _parse_kv_flags(args, ("--database", "--schema", "--out-dir"), ())
+    database = flags.get("--database") or ""
+    schema = flags.get("--schema") or ""
+    if not DB_NAME.fullmatch(database) or not DB_NAME.fullmatch(schema):
+        raise Fail("usage", "valid --database and --schema are required")
+    _, out_dir = _ensure_ddl_backups_dir(flags.get("--out-dir"))
+    check_disk_free(out_dir)
+    ver, sha, parts, heads_count = _live_schema_info(database, schema)
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    final = os.path.join(out_dir, f"ap-pg-domain-{database}-{schema}-{stamp}.dump")
+    if os.path.lexists(final):
+        raise Fail("dump_exists", f"{final} exists")
+    pid = os.getpid()
+    tmp = f"{final}.partial.{pid}"
+    gid = _domain_gid(schema)
+    try:
+        with open(tmp, "wb") as fh:
+            cp = run(["docker", "exec", "--user", "postgres", container(),
+                      "pg_dump", "-Fc", "-n", schema, "-U", "postgres", "-d", database],
+                     stdout=fh, timeout=3000)
+        if cp.returncode != 0:
+            raise Fail("pg_dump_failed", first_line(cp.stderr) or f"exit status {cp.returncode}")
+        os.chown(tmp, 0, gid)
+        os.chmod(tmp, 0o640)
+        try:
+            os.link(tmp, final)
+        except FileExistsError:
+            raise Fail("dump_exists", f"{final} exists") from None
+        os.unlink(tmp)
+    finally:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+    digest = _sha256_file(final)
+    emit({
+        "ok": True,
+        "verb": "dump-domain",
+        "database": database,
+        "schema": schema,
+        "file": final,
+        "bytes": os.path.getsize(final),
+        "sha256": digest,
+        "schema_version": ver,
+        "schema_sha256": sha,
+        "partitions": parts,
+        "heads_count": heads_count,
+    })
+    return 0
+
+
+def verify_dump(args):
+    flags = _parse_kv_flags(
+        args,
+        ("--file", "--database", "--schema", "--from-hot-tar"),
+        ("--verify-restore",),
+    )
+    database = flags.get("--database") or ""
+    schema = flags.get("--schema") or ""
+    if not DB_NAME.fullmatch(database) or not DB_NAME.fullmatch(schema):
+        raise Fail("usage", "valid --database and --schema are required")
+    verify_restore = bool(flags.get("--verify-restore"))
+    root, _ = _ensure_ddl_backups_dir(None)
+    extracted_tmp = None
+    try:
+        if flags.get("--from-hot-tar"):
+            tar_path = os.path.realpath(flags["--from-hot-tar"])
+            stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+            extracted_tmp = os.path.join(root, f"ap-pg-domain-{database}-{schema}-{stamp}-from-tar.dump")
+            with tarfile.open(tar_path, "r") as tar:
+                member = tar.extractfile(f"{database}.dump")
+                if member is None:
+                    raise Fail("tar_missing", f"{database}.dump not in {tar_path}")
+                with open(extracted_tmp, "wb") as out:
+                    shutil.copyfileobj(member, out)
+            gid = _domain_gid(schema)
+            os.chown(extracted_tmp, 0, gid)
+            os.chmod(extracted_tmp, 0o640)
+            dump_path = extracted_tmp
+        else:
+            raw_file = flags.get("--file") or ""
+            if not raw_file:
+                raise Fail("usage", "--file or --from-hot-tar is required")
+            dump_path = os.path.realpath(raw_file)
+        if not dump_path.startswith(root + os.sep):
+            raise Fail("dir_refused", f"{dump_path} is outside canonical backup root {root}")
+        if not os.path.isfile(dump_path) or os.path.islink(dump_path):
+            raise Fail("file_missing", f"{dump_path} missing or symlink")
+        dump_bytes = os.path.getsize(dump_path)
+        dump_sha256 = _sha256_file(dump_path)
+        with open(dump_path, "rb") as fh:
+            cp = run(["docker", "exec", "--user", "postgres", "-i", container(),
+                      "pg_restore", "--list"], stdin=fh.read(), timeout=300)
+        if cp.returncode != 0:
+            raise Fail("pg_restore_list_failed", first_line(cp.stderr) or f"exit {cp.returncode}")
+        toc_tables, toc_data = _parse_toc(cp.stdout.decode("utf-8", "replace"), schema)
+        ver, sha, live_parts, live_heads = _live_schema_info(database, schema)
+        missing_tables = [t for t in CANONICAL_TABLES if t not in toc_tables]
+        missing_data = [t for t in NON_PARTITIONED_TABLES if t not in toc_data]
+        missing_parts = [p for p in live_parts if p not in toc_tables or p not in toc_data]
+        if missing_tables or missing_data or missing_parts:
+            raise Fail(
+                "toc_incomplete",
+                f"tables={missing_tables} data={missing_data} partitions={missing_parts}",
+            )
+        restore_verified = False
+        restore_ms = 0
+        if verify_restore:
+            scratch_db = f"rehearse_verify_{os.getpid()}_{int(time.time())}"
+            t0 = time.monotonic()
+            try:
+                psql(f'CREATE DATABASE "{scratch_db}" OWNER {ENGINE_ROLE};\n', timeout=300)
+                # Ensure required roles/schemas can be restored cleanly (owner or superuser postgres).
+                with open(dump_path, "rb") as fh:
+                    cp_r = run(
+                        ["docker", "exec", "--user", "postgres", "-i", container(),
+                         "pg_restore", "-U", "postgres", "-d", scratch_db,
+                         "--exit-on-error", "--no-owner", "--no-privileges"],
+                        stdin=fh.read(), timeout=1800,
+                    )
+                if cp_r.returncode != 0:
+                    raise Fail("staging_restore_failed", first_line(cp_r.stderr) or f"exit {cp_r.returncode}")
+                r_pin = run(
+                    ["docker", "exec", "--user", "postgres", "-i", container(),
+                     "psql", "-U", "postgres", "-d", scratch_db, "-AtF", "\t", "-v", "ON_ERROR_STOP=1"],
+                    stdin=f'SELECT version, lower(sha256) FROM "{schema}".schema_installs ORDER BY version DESC LIMIT 1;\n'.encode("utf-8"),
+                    timeout=30,
+                )
+                r_pin_txt = r_pin.stdout.decode("utf-8", "replace").strip()
+                if r_pin.returncode != 0 or not r_pin_txt:
+                    raise Fail("staging_restore_failed", "restored schema_installs unreadable")
+                r_ver_s, r_sha = r_pin_txt.splitlines()[0].split("\t", 1)
+                if int(r_ver_s) != ver or r_sha.strip().lower() != sha:
+                    raise Fail("staging_restore_failed", f"restored pin {r_ver_s}/{r_sha} != {ver}/{sha}")
+                r_cnt = run(
+                    ["docker", "exec", "--user", "postgres", "-i", container(),
+                     "psql", "-U", "postgres", "-d", scratch_db, "-At", "-v", "ON_ERROR_STOP=1"],
+                    stdin=f'SELECT count(*) FROM "{schema}".heads;\n'.encode("utf-8"),
+                    timeout=30,
+                )
+                r_cnt_txt = r_cnt.stdout.decode("utf-8", "replace").strip()
+                if r_cnt.returncode != 0 or not r_cnt_txt.isdigit():
+                    raise Fail("staging_restore_failed", "restored heads count unreadable")
+                restored_heads = int(r_cnt_txt)
+                if live_heads > 0 and restored_heads < 1:
+                    raise Fail("staging_restore_failed", f"restored heads={restored_heads} while live={live_heads}")
+                restore_verified = True
+                restore_ms = int((time.monotonic() - t0) * 1000)
+            finally:
+                try:
+                    psql(f'DROP DATABASE IF EXISTS "{scratch_db}" WITH (FORCE);\n', timeout=300)
+                except Exception:
+                    pass
+        manifest = {
+            "format": "ap_pg_backup_verify_v1",
+            "database": database,
+            "pg_schema": schema,
+            "dump_path": dump_path,
+            "dump_sha256": dump_sha256,
+            "dump_bytes": dump_bytes,
+            "schema_version": ver,
+            "schema_sha256": sha,
+            "toc_verified": True,
+            "toc_tables": sorted(t for t in CANONICAL_TABLES),
+            "toc_partitions": sorted(live_parts),
+            "staging_restore_verified": restore_verified,
+            "staging_restore_ms": restore_ms,
+            "created_at": int(time.time()),
+        }
+        manifest_path = f"{dump_path}.verify.json"
+        gid = _domain_gid(schema)
+        tmp_m = f"{manifest_path}.partial.{os.getpid()}"
+        try:
+            with open(tmp_m, "w", encoding="utf-8") as fh:
+                json.dump(manifest, fh, indent=2)
+                fh.write("\n")
+            os.chown(tmp_m, 0, gid)
+            os.chmod(tmp_m, 0o640)
+            os.replace(tmp_m, manifest_path)
+        finally:
+            try:
+                os.unlink(tmp_m)
+            except FileNotFoundError:
+                pass
+        emit({"ok": True, "verb": "verify-dump", "manifest": manifest_path, **manifest})
+        return 0
+    except Exception:
+        if extracted_tmp and os.path.exists(extracted_tmp):
+            try:
+                os.unlink(extracted_tmp)
+            except OSError:
+                pass
+        raise
+
+
 # ---- scratch databases ------------------------------------------------------------------------------------------
 
 def scratch_create(args):
@@ -824,6 +1154,7 @@ def undo(args):
 
 
 VERBS = {"prepare": prepare, "roles": roles, "probe": probe, "dump": dump, "dump-hot": dump_hot,
+         "dump-domain": dump_domain, "verify-dump": verify_dump,
          "scratch-create": scratch_create, "scratch-drop": scratch_drop, "undo": undo}
 
 
@@ -836,6 +1167,8 @@ def main(argv):
         if sorted(args) not in ([], ["--confirm", "--remove-data"]):
             emit({"ok": False, "verb": verb, "error": "usage", "usage": USAGE})
             return 2
+    elif verb in ("dump-domain", "verify-dump"):
+        pass
     elif verb.startswith("scratch-"):
         if len(args) != 1:
             emit({"ok": False, "verb": verb, "error": "usage", "usage": USAGE})

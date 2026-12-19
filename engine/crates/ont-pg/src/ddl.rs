@@ -1,9 +1,11 @@
 //! The PostgreSQL 17 DDL of one domain (`specs/ont/store-pg.md` R9 to
 //! R14): the tables of `schema.sql` in a schema of the domain, partial
 //! expression indexes, extended statistics, owner-rights views, the two
-//! time functions and the grants that leave a reader role the views only.
+//! time functions and the grants that leave a reader role the views only,
+//! plus the Wave 10 Track A `hot_fields` `STORAGE PLAIN` projection DDL.
 use ont_core::schema::{Cardinality, PropertyType, ScalarType, Schema, valid_name};
 use ont_sql::Refusal;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 /// The tables, the call index and the functions; `@S@` is the schema.
@@ -17,15 +19,180 @@ pub const BASE_TABLES: [&str; 6] = [
     "action_edits",
     "fn_calls",
 ];
+/// The five other varlena columns of `heads` whose `attstorage` must remain
+/// `x` (`EXTENDED`) or `m` (`MAIN`) — never `p` (`PLAIN`) — for the PG17
+/// `MaxHeapTupleSize` TOAST reducibility proof (`N4-2`).
+pub const EXTENDED_HEADS_COLUMNS: [&str; 5] = ["type", "key", "fields", "revision", "scope"];
 /// PostgreSQL's longest identifier, in bytes.
 pub const MAX_IDENT_BYTES: usize = 63;
 /// The most property expressions one `stat_ont_<type>` carries (with
 /// `retracted`, PostgreSQL's limit of 8).
 pub const MAX_STAT_EXPRESSIONS: usize = 6;
+/// Current `hot_fields` packer format version.
+pub const HOT_PACK_VERSION: u32 = 1;
+/// Maximum on-disk JSONB size (`pg_column_size`) of a `hot_fields` envelope.
+pub const HOT_ENVELOPE_MAX_BYTES: usize = 1200;
+/// Fast per-value reject threshold for `hot_fields` packing.
+pub const HOT_SINGLE_VAL_MAX_BYTES: usize = 384;
+/// Format tag of the persisted schema DDL state JSON document.
+pub const DDL_STATE_FORMAT: &str = "ont_ddl_state_v1";
+/// Comment prefix on `ont_pack_hot_fields(jsonb)`.
+pub const PACK_TAG_PREFIX: &str = "ont-pack:v1:";
+/// Comment prefix on `hot_fields`-based leaf expression indexes.
+pub const IDX_TAG_PREFIX: &str = "ont-idx:v2:";
+/// Comment prefix on legacy `fields`-based staged rollback indexes.
+pub const LEGACY_IDX_TAG_PREFIX: &str = "ont-idx:v0:";
+/// Comment prefix on extended statistics objects.
+pub const STAT_TAG_PREFIX: &str = "ont-stat:";
+/// Name of the `NOT NULL` validation constraint used in Phase 3a/3b.
+pub const NOT_NULL_CHECK_NAME: &str = "chk_ont_hot_fields_not_null";
+/// Name of the unconditional projection trigger on `heads`.
+pub const HOT_TRIGGER_NAME: &str = "ont_heads_hot_fields_trg";
+/// Name of the trigger function.
+pub const HOT_TRIGGER_FN_NAME: &str = "ont_heads_hot_fields_fn";
+/// Name of the packer function.
+pub const HOT_PACK_FN_NAME: &str = "ont_pack_hot_fields";
 /// Property names that receive a partial expression index (as `ont-sql`).
 const INDEXED_PROPERTY_NAMES: &[&str] = &[
     "status", "state", "detector", "role", "kind", "provider", "suite",
 ];
+
+/// Which projection expression format DDL generates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DdlMode {
+    /// Legacy canonical `fields` views/indexes/statistics (`legacy_v0` / `rolled_back`).
+    Legacy,
+    /// Derived inline `hot_fields` projection views/indexes/statistics.
+    HotFields {
+        /// When `true` (`install_schema`/`install_planned` while `active`),
+        /// never emit `CREATE OR REPLACE` on `ont_pack_hot_fields` or
+        /// `ont_heads_hot_fields_fn` (`F4-1`).
+        preserve_packer: bool,
+    },
+}
+
+/// Persisted DDL lifecycle state stored in `COMMENT ON SCHEMA @S@`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DdlState {
+    pub format: String,
+    pub ddl_digest: Option<String>,
+    pub hot_pack_version: u32,
+    pub schema_version: u64,
+    pub schema_sha256: String,
+    pub reader_role: Option<String>,
+    pub phase: String,
+    pub backfill_mode: Option<String>,
+    pub backfill_cursor: Option<(String, String)>,
+    pub needs_full_recompute: bool,
+    pub hold_auto_reactivate: bool,
+    pub updated_at: i64,
+}
+
+impl DdlState {
+    /// Intermediate migration states that block `install_schema` /
+    /// `install_planned` with `store_busy` even after controller disconnect (`MF3-2`).
+    pub fn is_intermediate(&self) -> bool {
+        matches!(
+            self.phase.as_str(),
+            "backfilling" | "validating_not_null" | "swapping" | "rolling_back"
+        )
+    }
+
+    pub fn parse_comment(comment: &str) -> Option<Self> {
+        let v: Value = serde_json::from_str(comment).ok()?;
+        let obj = v.as_object()?;
+        let format = obj.get("format")?.as_str()?;
+        if format != DDL_STATE_FORMAT {
+            return None;
+        }
+        let cursor = match obj.get("backfill_cursor") {
+            Some(Value::Array(arr)) if arr.len() == 2 => {
+                Some((arr[0].as_str()?.to_string(), arr[1].as_str()?.to_string()))
+            }
+            Some(Value::Null) | None => None,
+            _ => return None,
+        };
+        Some(Self {
+            format: format.to_string(),
+            ddl_digest: obj
+                .get("ddl_digest")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            hot_pack_version: u32::try_from(obj.get("hot_pack_version")?.as_u64()?).ok()?,
+            schema_version: obj.get("schema_version")?.as_u64()?,
+            schema_sha256: obj.get("schema_sha256")?.as_str()?.to_string(),
+            reader_role: obj
+                .get("reader_role")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            phase: obj.get("phase")?.as_str()?.to_string(),
+            backfill_mode: obj
+                .get("backfill_mode")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            backfill_cursor: cursor,
+            needs_full_recompute: obj
+                .get("needs_full_recompute")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            hold_auto_reactivate: obj
+                .get("hold_auto_reactivate")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            updated_at: obj.get("updated_at")?.as_i64()?,
+        })
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "format": self.format,
+            "ddl_digest": self.ddl_digest,
+            "hot_pack_version": self.hot_pack_version,
+            "schema_version": self.schema_version,
+            "schema_sha256": self.schema_sha256,
+            "reader_role": self.reader_role,
+            "phase": self.phase,
+            "backfill_mode": self.backfill_mode,
+            "backfill_cursor": self.backfill_cursor.as_ref().map(|(t, k)| json!([t, k])),
+            "needs_full_recompute": self.needs_full_recompute,
+            "hold_auto_reactivate": self.hold_auto_reactivate,
+            "updated_at": self.updated_at,
+        })
+    }
+
+    pub fn to_comment_sql(&self, pg_schema: &str) -> Result<String, Refusal> {
+        let s = quoted(checked(pg_schema)?);
+        let json = serde_json::to_string(&self.to_json()).map_err(|_| refusal())?;
+        Ok(format!(
+            "COMMENT ON SCHEMA {s} IS '{}'",
+            json.replace('\'', "''")
+        ))
+    }
+}
+
+/// One planned leaf index specification (shared by `refresh-ddl`,
+/// `rollback-ddl`, and `check-ddl`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeafIndexSpec {
+    pub type_name: String,
+    pub leaf_part: String,
+    pub canonical_name: String,
+    pub staged_hot_name: String,
+    pub staged_legacy_name: String,
+    pub expr: String,
+    pub tag: String,
+    pub is_hot: bool,
+}
+
+/// One planned extended statistics specification.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatSpec {
+    pub type_name: String,
+    pub leaf_part: String,
+    pub name: String,
+    pub exprs: Vec<String>,
+    pub tag: String,
+}
 
 fn refusal() -> Refusal {
     Refusal {
@@ -94,6 +261,450 @@ pub fn column_expr(schema: &Schema, property: &str, ty: &PropertyType) -> String
         Some(_) => format!("({text} COLLATE \"C\")"),
         None => format!("(fields #> '{{{property},value}}')"),
     }
+}
+
+fn hot_text_base(prefix: &str, property: &str) -> String {
+    let hf = format!("{prefix}hot_fields");
+    let f = format!("{prefix}fields");
+    format!(
+        "CASE WHEN ({hf} IS NULL OR pg_catalog.jsonb_exists({hf}, 'a') OR pg_catalog.jsonb_exists({hf} OPERATOR(pg_catalog.->) 'x', '{property}')) THEN ({f} OPERATOR(pg_catalog.#>>) ARRAY['{property}', 'value']) ELSE ({hf} OPERATOR(pg_catalog.#>>) ARRAY['v', '{property}']) END"
+    )
+}
+
+fn hot_jsonb_base(prefix: &str, property: &str) -> String {
+    let hf = format!("{prefix}hot_fields");
+    let f = format!("{prefix}fields");
+    format!(
+        "CASE WHEN ({hf} IS NULL OR pg_catalog.jsonb_exists({hf}, 'a') OR pg_catalog.jsonb_exists({hf} OPERATOR(pg_catalog.->) 'x', '{property}')) THEN ({f} OPERATOR(pg_catalog.#>) ARRAY['{property}', 'value']) ELSE ({hf} OPERATOR(pg_catalog.#>) ARRAY['v', '{property}']) END"
+    )
+}
+
+/// The unified view/index expression over `hot_fields` with canonical
+/// fallback to `fields` (Wave 10 Track A §1.2.C). Uses exact R12 typed
+/// wrappers (including `CAST(CAST(... AS boolean) AS integer)` so invalid
+/// boolean text raises identical SQLSTATE `22P02` as legacy `column_expr`).
+pub fn hot_column_expr(schema: &Schema, property: &str, ty: &PropertyType) -> String {
+    match base(schema, ty) {
+        Some(ScalarType::Integer | ScalarType::Timestamp) => {
+            format!("CAST(({}) AS bigint)", hot_text_base("", property))
+        }
+        Some(ScalarType::Boolean) => {
+            format!(
+                "CAST(CAST(({}) AS boolean) AS integer)",
+                hot_text_base("", property)
+            )
+        }
+        Some(_) => format!("(({}) COLLATE \"C\")", hot_text_base("", property)),
+        None => format!("({})", hot_jsonb_base("", property)),
+    }
+}
+
+/// Short hex SHA-256 tag helper.
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Deterministic comment tag for `ont_pack_hot_fields(jsonb)`.
+pub fn pack_function_tag(pg_schema: &str) -> Result<String, Refusal> {
+    let src = pack_function_body(pg_schema)?;
+    Ok(format!("{PACK_TAG_PREFIX}{}", sha256_hex(src.as_bytes())))
+}
+
+/// Public accessor for `check_ddl` `pg_proc.prosrc` body parity check.
+pub fn pack_function_body_pub(pg_schema: &str) -> Result<String, Refusal> {
+    pack_function_body(pg_schema)
+}
+
+/// Canonical PL/pgSQL body of `ont_pack_hot_fields(jsonb)` (`COLLATE "C"`,
+/// `SET search_path = ''`, hard cap `pg_column_size <= 1200`, `'{"a":1}'` fallback).
+/// Never referenced by any index expression (`N4-7`).
+fn pack_function_body(_pg_schema: &str) -> Result<String, Refusal> {
+    Ok(format!(
+        "DECLARE
+  v_map       jsonb := '{{}}'::jsonb;
+  x_map       jsonb := '{{}}'::jsonb;
+  v_cand      jsonb;
+  v_final     jsonb;
+  v_next_v    jsonb;
+  rec         record;
+  c_max_env   CONSTANT integer := {HOT_ENVELOPE_MAX_BYTES};
+  c_max_val   CONSTANT integer := {HOT_SINGLE_VAL_MAX_BYTES};
+BEGIN
+  IF pg_catalog.jsonb_typeof(p_fields) <> 'object' THEN
+    RETURN '{{\"a\":1}}'::jsonb;
+  END IF;
+
+  SELECT COALESCE(pg_catalog.jsonb_object_agg(e.key, 1), '{{}}'::jsonb)
+  INTO x_map
+  FROM pg_catalog.jsonb_each(p_fields) AS e(key, obj)
+  WHERE pg_catalog.jsonb_typeof(e.obj) = 'object'
+    AND pg_catalog.jsonb_exists(e.obj, 'value')
+    AND pg_catalog.pg_column_size(e.obj OPERATOR(pg_catalog.->) 'value') > c_max_val;
+
+  IF x_map <> '{{}}'::jsonb THEN
+    v_cand := pg_catalog.jsonb_build_object('v', v_map, 'x', x_map);
+    IF pg_catalog.pg_column_size(v_cand) > c_max_env THEN
+      RETURN '{{\"a\":1}}'::jsonb;
+    END IF;
+  END IF;
+
+  FOR rec IN
+    SELECT
+      e.key AS k,
+      (e.obj OPERATOR(pg_catalog.->) 'value') AS val,
+      CASE
+        WHEN e.key IN (
+          'state','status','lane','class','kind','domain','repository','branch',
+          'intent','unit','request','target','outcome','code','severity','priority',
+          'owner','actor','role','sha','commit','version','use','used_at',
+          'created_at','updated_at','submitted_at','closed_at','expires_at',
+          'scope','name','key','id','path','type','host','service'
+        ) THEN 0
+        ELSE 1
+      END AS tier,
+      pg_catalog.pg_column_size(e.obj OPERATOR(pg_catalog.->) 'value') AS val_bytes
+    FROM pg_catalog.jsonb_each(p_fields) AS e(key, obj)
+    WHERE pg_catalog.jsonb_typeof(e.obj) = 'object'
+      AND pg_catalog.jsonb_exists(e.obj, 'value')
+      AND pg_catalog.pg_column_size(e.obj OPERATOR(pg_catalog.->) 'value') <= c_max_val
+    ORDER BY tier ASC, val_bytes ASC, e.key COLLATE \"C\" ASC
+  LOOP
+    v_next_v := v_map OPERATOR(pg_catalog.||) pg_catalog.jsonb_build_object(rec.k, rec.val);
+    IF x_map = '{{}}'::jsonb THEN
+      v_cand := pg_catalog.jsonb_build_object('v', v_next_v);
+    ELSE
+      v_cand := pg_catalog.jsonb_build_object('v', v_next_v, 'x', x_map);
+    END IF;
+
+    IF pg_catalog.pg_column_size(v_cand) <= c_max_env THEN
+      v_map := v_next_v;
+    ELSE
+      x_map := x_map OPERATOR(pg_catalog.||) pg_catalog.jsonb_build_object(rec.k, 1);
+    END IF;
+  END LOOP;
+
+  IF x_map = '{{}}'::jsonb THEN
+    v_final := pg_catalog.jsonb_build_object('v', v_map);
+  ELSE
+    v_final := pg_catalog.jsonb_build_object('v', v_map, 'x', x_map);
+  END IF;
+
+  IF pg_catalog.pg_column_size(v_final) > c_max_env THEN
+    RETURN '{{\"a\":1}}'::jsonb;
+  END IF;
+
+  RETURN v_final;
+END;"
+    ))
+}
+
+/// Standalone `CREATE OR REPLACE FUNCTION` + `COMMENT ON FUNCTION` for
+/// `ont_pack_hot_fields(jsonb)` (never placed in `schema.sql`).
+pub fn pack_function_sql(pg_schema: &str) -> Result<Vec<String>, Refusal> {
+    let s = quoted(checked(pg_schema)?);
+    let body = pack_function_body(pg_schema)?;
+    let tag = pack_function_tag(pg_schema)?;
+    Ok(vec![
+        format!(
+            "CREATE OR REPLACE FUNCTION {s}.{HOT_PACK_FN_NAME}(p_fields jsonb) \
+RETURNS jsonb LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE SET search_path = '' \
+AS $ont_pack$\n{body}\n$ont_pack$"
+        ),
+        format!("COMMENT ON FUNCTION {s}.{HOT_PACK_FN_NAME}(jsonb) IS '{tag}'"),
+    ])
+}
+
+/// Standalone `CREATE OR REPLACE FUNCTION` for `ont_heads_hot_fields_fn()`.
+pub fn trigger_function_sql(pg_schema: &str) -> Result<String, Refusal> {
+    let s = quoted(checked(pg_schema)?);
+    Ok(format!(
+        "CREATE OR REPLACE FUNCTION {s}.{HOT_TRIGGER_FN_NAME}() \
+RETURNS trigger LANGUAGE plpgsql SET search_path = '' \
+AS $ont_trg$\nBEGIN\n  NEW.hot_fields := {s}.{HOT_PACK_FN_NAME}(NEW.fields);\n  RETURN NEW;\nEND;\n$ont_trg$"
+    ))
+}
+
+/// Immediate same-transaction `REVOKE ALL ON FUNCTION` statements for packer
+/// and trigger functions (`MF3-5`).
+pub fn revoke_packer_sql(
+    pg_schema: &str,
+    reader_role: Option<&str>,
+) -> Result<Vec<String>, Refusal> {
+    let s = quoted(checked(pg_schema)?);
+    let mut out = vec![format!(
+        "REVOKE ALL ON FUNCTION {s}.{HOT_PACK_FN_NAME}(jsonb), {s}.{HOT_TRIGGER_FN_NAME}() FROM PUBLIC"
+    )];
+    if let Some(reader) = reader_role {
+        let r = quoted(checked(reader)?);
+        out.push(format!(
+            "REVOKE ALL ON FUNCTION {s}.{HOT_PACK_FN_NAME}(jsonb), {s}.{HOT_TRIGGER_FN_NAME}() FROM {r}"
+        ));
+    }
+    Ok(out)
+}
+
+/// Standalone unconditional trigger creation statements.
+pub fn create_trigger_sql(pg_schema: &str) -> Result<Vec<String>, Refusal> {
+    let s = quoted(checked(pg_schema)?);
+    Ok(vec![
+        format!("DROP TRIGGER IF EXISTS {HOT_TRIGGER_NAME} ON {s}.heads"),
+        format!(
+            "CREATE TRIGGER {HOT_TRIGGER_NAME} BEFORE INSERT OR UPDATE OF fields, hot_fields ON {s}.heads FOR EACH ROW EXECUTE FUNCTION {s}.{HOT_TRIGGER_FN_NAME}()"
+        ),
+    ])
+}
+
+/// Guarded `SET STORAGE PLAIN` statement for `hot_fields` on `heads` or a leaf partition.
+pub fn plain_hot_fields_stmt(pg_schema: &str, relname: &str) -> Result<String, Refusal> {
+    let pg_s = checked(pg_schema)?;
+    let s = quoted(pg_s);
+    let rel_q = quoted(relname);
+    let rel_esc = relname.replace('\'', "''");
+    Ok(format!(
+        "DO $ont$ BEGIN \
+IF EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a \
+JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
+JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+WHERE n.nspname = '{pg_s}' AND c.relname = '{rel_esc}' \
+AND a.attname = 'hot_fields' AND a.attstorage <> 'p' AND NOT a.attisdropped) THEN \
+ALTER TABLE {s}.{rel_q} ALTER COLUMN hot_fields SET STORAGE PLAIN; \
+END IF; END $ont$"
+    ))
+}
+
+/// Deterministic comment tag for a leaf expression index.
+pub fn idx_tag(
+    pg_schema: &str,
+    leaf_part: &str,
+    canonical_name: &str,
+    expr: &str,
+    is_hot: bool,
+) -> String {
+    let (prefix, pack_v) = if is_hot {
+        (IDX_TAG_PREFIX, HOT_PACK_VERSION)
+    } else {
+        (LEGACY_IDX_TAG_PREFIX, 0)
+    };
+    let payload = format!(
+        "{pg_schema}\n{leaf_part}\n{canonical_name}\nbtree\n{expr}\nNOT retracted\n{pack_v}"
+    );
+    format!("{prefix}{}", sha256_hex(payload.as_bytes()))
+}
+
+/// Enumerate all planned leaf expression indexes of `schema` for `mode`.
+pub fn leaf_index_specs(
+    schema: &Schema,
+    pg_schema: &str,
+    is_hot: bool,
+) -> Result<Vec<LeafIndexSpec>, Refusal> {
+    let pg_s = checked(pg_schema)?;
+    let mut specs = Vec::new();
+    for (name, ty) in &schema.object_types {
+        let name = checked(name)?;
+        let leaf_part = pg_ident(&format!("heads_t_{name}"));
+        for (property, def) in &ty.properties {
+            let property = checked(property)?;
+            if !indexed(schema, property, &def.ty) {
+                continue;
+            }
+            let expr = if is_hot {
+                hot_column_expr(schema, property, &def.ty)
+            } else {
+                column_expr(schema, property, &def.ty)
+            };
+            let canonical_name = pg_ident(&format!("idx_ont_{name}_{property}"));
+            let staged_hot_name = pg_ident(&format!("idx_ont_s1_{name}_{property}"));
+            let staged_legacy_name = pg_ident(&format!("idx_ont_r0_{name}_{property}"));
+            let tag = idx_tag(pg_s, &leaf_part, &canonical_name, &expr, is_hot);
+            specs.push(LeafIndexSpec {
+                type_name: name.to_string(),
+                leaf_part: leaf_part.clone(),
+                canonical_name,
+                staged_hot_name,
+                staged_legacy_name,
+                expr: expr.clone(),
+                tag,
+                is_hot,
+            });
+            if matches!(def.ty, PropertyType::Ref(_)) {
+                let nk_expr = if is_hot {
+                    format!("(({expr}) OPERATOR(pg_catalog.#>>) '{{native_key}}') COLLATE \"C\"")
+                } else {
+                    format!("{expr} #>> '{{native_key}}'")
+                };
+                let canonical_name = pg_ident(&format!("idx_ont_{name}_{property}_nk"));
+                let staged_hot_name = pg_ident(&format!("idx_ont_s1_{name}_{property}_nk"));
+                let staged_legacy_name = pg_ident(&format!("idx_ont_r0_{name}_{property}_nk"));
+                let tag = idx_tag(pg_s, &leaf_part, &canonical_name, &nk_expr, is_hot);
+                specs.push(LeafIndexSpec {
+                    type_name: name.to_string(),
+                    leaf_part: leaf_part.clone(),
+                    canonical_name,
+                    staged_hot_name,
+                    staged_legacy_name,
+                    expr: nk_expr,
+                    tag,
+                    is_hot,
+                });
+            }
+        }
+    }
+    Ok(specs)
+}
+
+/// Enumerate all planned extended statistics specs of `schema` for `mode`.
+pub fn stat_specs(schema: &Schema, is_hot: bool) -> Result<Vec<StatSpec>, Refusal> {
+    let mut specs = Vec::new();
+    for (name, ty) in &schema.object_types {
+        let name = checked(name)?;
+        let leaf_part = pg_ident(&format!("heads_t_{name}"));
+        let mut stat_exprs: Vec<(u8, &str, String)> = Vec::new();
+        for (property, def) in &ty.properties {
+            let property = checked(property)?;
+            if indexed(schema, property, &def.ty) {
+                let expr = if is_hot {
+                    hot_column_expr(schema, property, &def.ty)
+                } else {
+                    column_expr(schema, property, &def.ty)
+                };
+                stat_exprs.push((
+                    stat_priority(schema, property, &def.ty),
+                    property,
+                    format!("({expr})"),
+                ));
+            }
+        }
+        if !stat_exprs.is_empty() {
+            stat_exprs.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+            stat_exprs.truncate(MAX_STAT_EXPRESSIONS);
+            let exprs: Vec<String> = ["retracted".to_string()]
+                .into_iter()
+                .chain(stat_exprs.into_iter().map(|(_, _, e)| e))
+                .collect();
+            let tag = stat_tag(&exprs);
+            specs.push(StatSpec {
+                type_name: name.to_string(),
+                leaf_part,
+                name: pg_ident(&format!("stat_ont_{name}")),
+                exprs,
+                tag,
+            });
+        }
+    }
+    Ok(specs)
+}
+
+/// Canonical view SQL (`CREATE VIEW ... WITH (security_invoker = false) AS ...`)
+/// for all object and link views in `schema`.
+pub fn view_sqls(
+    schema: &Schema,
+    pg_schema: &str,
+    is_hot: bool,
+) -> Result<(Vec<String>, Vec<String>), Refusal> {
+    let s = quoted(checked(pg_schema)?);
+    let mut sqls = Vec::new();
+    let mut views = Vec::new();
+    for (name, ty) in &schema.object_types {
+        let name = checked(name)?;
+        let part_q = quoted(&pg_ident(&format!("heads_t_{name}")));
+        let mut columns = vec![
+            "key AS _key".to_string(),
+            "revision AS _revision".to_string(),
+            "sequence AS _sequence".to_string(),
+            "scope AS _scope".to_string(),
+        ];
+        for (property, def) in &ty.properties {
+            let property = checked(property)?;
+            let expr = if is_hot {
+                hot_column_expr(schema, property, &def.ty)
+            } else {
+                column_expr(schema, property, &def.ty)
+            };
+            columns.push(format!("{expr} AS {}", quoted(property)));
+        }
+        let view = pg_ident(&format!("object_{name}"));
+        sqls.push(format!(
+            "CREATE VIEW {s}.{} WITH (security_invoker = false) AS SELECT {} FROM {s}.{part_q} WHERE type = '{name}' AND NOT retracted",
+            quoted(&view),
+            columns.join(", ")
+        ));
+        views.push(view);
+    }
+    for (name, link) in &schema.link_types {
+        let view = pg_ident(&format!("link_{}", checked(name)?));
+        let (from, via) = (checked(&link.from)?, checked(&link.via)?);
+        let from_part = quoted(&pg_ident(&format!("heads_t_{from}")));
+        let body = if is_hot {
+            match link.cardinality {
+                Cardinality::ManyToOne => {
+                    let j = hot_jsonb_base("", via);
+                    format!(
+                        "SELECT key AS _from_key, ({j}) OPERATOR(pg_catalog.#>>) '{{object_type}}' AS _to_type, ({j}) OPERATOR(pg_catalog.#>>) '{{native_key}}' AS _to_key FROM {s}.{from_part} WHERE type = '{from}' AND NOT retracted AND pg_catalog.jsonb_typeof({j}) = 'object'"
+                    )
+                }
+                Cardinality::ManyToMany => {
+                    let j = hot_jsonb_base("h.", via);
+                    format!(
+                        "SELECT h.key AS _from_key, j.value OPERATOR(pg_catalog.#>>) '{{object_type}}' AS _to_type, j.value OPERATOR(pg_catalog.#>>) '{{native_key}}' AS _to_key FROM {s}.{from_part} AS h CROSS JOIN LATERAL pg_catalog.jsonb_array_elements(CASE WHEN pg_catalog.jsonb_typeof({j}) = 'array' THEN ({j}) ELSE '[]'::jsonb END) AS j(value) WHERE h.type = '{from}' AND NOT h.retracted"
+                    )
+                }
+            }
+        } else {
+            match link.cardinality {
+                Cardinality::ManyToOne => format!(
+                    "SELECT key AS _from_key, fields #>> '{{{via},value,object_type}}' AS _to_type, fields #>> '{{{via},value,native_key}}' AS _to_key FROM {s}.{from_part} WHERE type = '{from}' AND NOT retracted AND jsonb_typeof(fields #> '{{{via},value}}') = 'object'"
+                ),
+                Cardinality::ManyToMany => format!(
+                    "SELECT h.key AS _from_key, j.value #>> '{{object_type}}' AS _to_type, j.value #>> '{{native_key}}' AS _to_key FROM {s}.{from_part} AS h CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(h.fields #> '{{{via},value}}') = 'array' THEN h.fields #> '{{{via},value}}' ELSE '[]'::jsonb END) AS j(value) WHERE h.type = '{from}' AND NOT h.retracted"
+                ),
+            }
+        };
+        sqls.push(format!(
+            "CREATE VIEW {s}.{} WITH (security_invoker = false) AS {body}",
+            quoted(&view)
+        ));
+        views.push(view);
+    }
+    Ok((sqls, views))
+}
+
+/// Deterministic `ddl_digest` over schema, packer version, reader role, and
+/// canonical DDL fingerprint.
+pub fn ddl_digest(
+    schema: &Schema,
+    schema_sha256: &str,
+    pg_schema: &str,
+    reader_role: Option<&str>,
+    hot_pack_version: u32,
+) -> Result<String, Refusal> {
+    let is_hot = hot_pack_version > 0;
+    let idxs = leaf_index_specs(schema, pg_schema, is_hot)?;
+    let stats = stat_specs(schema, is_hot)?;
+    let (views, _) = view_sqls(schema, pg_schema, is_hot)?;
+    let mut fp = String::new();
+    for v in &views {
+        fp.push_str(v);
+        fp.push('\n');
+    }
+    for i in &idxs {
+        fp.push_str(&format!("{}:{}\n", i.canonical_name, i.tag));
+    }
+    for st in &stats {
+        fp.push_str(&format!("{}:{}\n", st.name, st.tag));
+    }
+    if is_hot {
+        fp.push_str(&pack_function_tag(pg_schema)?);
+        fp.push('\n');
+    }
+    let payload = format!(
+        "ont_ddl_v4\n{hot_pack_version}\n{}\n{}\n{fp}",
+        schema_sha256.to_ascii_lowercase(),
+        reader_role.unwrap_or("")
+    );
+    Ok(sha256_hex(payload.as_bytes()))
 }
 
 /// The names of the partial expression indexes (`idx_ont_<type>_<prop>`
@@ -179,6 +790,27 @@ pub fn install_ddl(
     pg_schema: &str,
     reader_role: Option<&str>,
 ) -> Result<Vec<String>, Refusal> {
+    install_ddl_with_mode(schema, pg_schema, reader_role, DdlMode::Legacy)
+}
+
+/// The DDL of `schema` in `pg_schema` for the requested [`DdlMode`].
+/// When `mode` is `DdlMode::HotFields { preserve_packer: true }` (used by
+/// `install_schema`/`install_planned` while `phase == "active"`), it NEVER
+/// emits `CREATE OR REPLACE` on `ont_pack_hot_fields` or
+/// `ont_heads_hot_fields_fn` (`F4-1`).
+pub fn install_ddl_with_mode(
+    schema: &Schema,
+    pg_schema: &str,
+    reader_role: Option<&str>,
+    mode: DdlMode,
+) -> Result<Vec<String>, Refusal> {
+    let is_hot = matches!(mode, DdlMode::HotFields { .. });
+    let preserve_packer = matches!(
+        mode,
+        DdlMode::HotFields {
+            preserve_packer: true
+        }
+    );
     let s = quoted(checked(pg_schema)?);
     let reader_raw = reader_role.map(checked).transpose()?;
     let reader = reader_raw.map(quoted);
@@ -201,12 +833,21 @@ RAISE EXCEPTION 'heads is not partitioned; re-sync schema {pg_schema}' USING ERR
 END IF; END $ont$"
     ));
     out.push(lz4_fields_stmt(pg_schema, "heads"));
+    if is_hot {
+        out.push(plain_hot_fields_stmt(pg_schema, "heads")?);
+    }
     out.push(format!(
         "CREATE TABLE IF NOT EXISTS {s}.heads_default PARTITION OF {s}.heads DEFAULT"
     ));
+    if is_hot {
+        out.push(plain_hot_fields_stmt(pg_schema, "heads_default")?);
+    }
     let (mut partitions, mut indexes, mut stat_tags, mut tail) = (vec![], vec![], vec![], vec![]);
-    let mut views = Vec::new();
-    for (name, ty) in &schema.object_types {
+    let idx_specs = leaf_index_specs(schema, pg_schema, is_hot)?;
+    let st_specs = stat_specs(schema, is_hot)?;
+    let (view_stmts, views) = view_sqls(schema, pg_schema, is_hot)?;
+    let mut obj_view_idx = 0usize;
+    for name in schema.object_types.keys() {
         let name = checked(name)?;
         let part = pg_ident(&format!("heads_t_{name}"));
         let part_q = quoted(&part);
@@ -214,91 +855,60 @@ END IF; END $ont$"
             "CREATE TABLE IF NOT EXISTS {s}.{part_q} PARTITION OF {s}.heads FOR VALUES IN ('{name}')"
         ));
         partitions.push(lz4_fields_stmt(pg_schema, &part));
-        let mut columns = vec![
-            "key AS _key".to_string(),
-            "revision AS _revision".to_string(),
-            "sequence AS _sequence".to_string(),
-            "scope AS _scope".to_string(),
-        ];
-        let mut stat_exprs: Vec<(u8, &str, String)> = Vec::new();
-        for (property, def) in &ty.properties {
-            let property = checked(property)?;
-            let expr = column_expr(schema, property, &def.ty);
-            columns.push(format!("{expr} AS {}", quoted(property)));
-            if indexed(schema, property, &def.ty) {
-                let idx = pg_ident(&format!("idx_ont_{name}_{property}"));
+        if is_hot {
+            partitions.push(plain_hot_fields_stmt(pg_schema, &part)?);
+        }
+        for spec in idx_specs.iter().filter(|sp| sp.type_name == name) {
+            tail.push(format!(
+                "CREATE INDEX IF NOT EXISTS {} ON {s}.{part_q} (({})) WHERE NOT retracted",
+                quoted(&spec.canonical_name),
+                spec.expr
+            ));
+            if is_hot {
                 tail.push(format!(
-                    "CREATE INDEX IF NOT EXISTS {} ON {s}.{part_q} (({expr})) WHERE NOT retracted",
-                    quoted(&idx)
-                ));
-                indexes.push(idx);
-                if matches!(def.ty, PropertyType::Ref(_)) {
-                    let nk_idx = pg_ident(&format!("idx_ont_{name}_{property}_nk"));
-                    tail.push(format!(
-                        "CREATE INDEX IF NOT EXISTS {} ON {s}.{part_q} (({expr} #>> '{{native_key}}')) WHERE NOT retracted",
-                        quoted(&nk_idx)
-                    ));
-                    indexes.push(nk_idx);
-                }
-                stat_exprs.push((
-                    stat_priority(schema, property, &def.ty),
-                    property,
-                    format!("({expr})"),
+                    "COMMENT ON INDEX {s}.{} IS '{}'",
+                    quoted(&spec.canonical_name),
+                    spec.tag
                 ));
             }
+            indexes.push(spec.canonical_name.clone());
         }
-        // One kind, mcv (R11): with ndistinct and dependencies the ANALYZE
-        // of a schema with many types runs for minutes. `type` is constant
-        // inside a LIST partition, so omit it from the statistics list; emit
-        // only when at least one indexed property exists so PG17 receives >= 2
-        // expressions (`retracted` + >= 1 property). Prioritize high-frequency
-        // selector columns (`INDEXED_PROPERTY_NAMES`, then enums) because PG17
-        // ignores `pg_statistic` on partial expression indexes during `eqsel`.
-        if !stat_exprs.is_empty() {
-            let stat = pg_ident(&format!("stat_ont_{name}"));
-            let stat_q = quoted(&stat);
-            stat_exprs.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
-            stat_exprs.truncate(MAX_STAT_EXPRESSIONS);
-            let on: Vec<String> = ["retracted".to_string()]
-                .into_iter()
-                .chain(stat_exprs.into_iter().map(|(_, _, e)| e))
-                .collect();
-            let tag = stat_tag(&on);
+        if let Some(spec) = st_specs.iter().find(|sp| sp.type_name == name) {
+            let stat_q = quoted(&spec.name);
             tail.push(format!(
                 "CREATE STATISTICS IF NOT EXISTS {s}.{stat_q} (mcv) ON {} FROM {s}.{part_q}",
-                on.join(", ")
+                spec.exprs.join(", ")
             ));
-            tail.push(format!("COMMENT ON STATISTICS {s}.{stat_q} IS '{tag}'"));
-            stat_tags.push((stat, tag));
+            tail.push(format!(
+                "COMMENT ON STATISTICS {s}.{stat_q} IS '{}'",
+                spec.tag
+            ));
+            stat_tags.push((spec.name.clone(), spec.tag.clone()));
         }
-        let view = pg_ident(&format!("object_{name}"));
-        tail.push(format!(
-            "CREATE VIEW {s}.{} WITH (security_invoker = false) AS SELECT {} FROM {s}.{part_q} WHERE type = '{name}' AND NOT retracted",
-            quoted(&view),
-            columns.join(", ")
-        ));
-        views.push(view);
+        if let Some(vstmt) = view_stmts.get(obj_view_idx) {
+            tail.push(vstmt.clone());
+            obj_view_idx += 1;
+        }
     }
-    for (name, link) in &schema.link_types {
-        let view = pg_ident(&format!("link_{}", checked(name)?));
-        let (from, via) = (checked(&link.from)?, checked(&link.via)?);
-        let from_part = quoted(&pg_ident(&format!("heads_t_{from}")));
-        let body = match link.cardinality {
-            Cardinality::ManyToOne => format!(
-                "SELECT key AS _from_key, fields #>> '{{{via},value,object_type}}' AS _to_type, fields #>> '{{{via},value,native_key}}' AS _to_key FROM {s}.{from_part} WHERE type = '{from}' AND NOT retracted AND jsonb_typeof(fields #> '{{{via},value}}') = 'object'"
-            ),
-            Cardinality::ManyToMany => format!(
-                "SELECT h.key AS _from_key, j.value #>> '{{object_type}}' AS _to_type, j.value #>> '{{native_key}}' AS _to_key FROM {s}.{from_part} AS h CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(h.fields #> '{{{via},value}}') = 'array' THEN h.fields #> '{{{via},value}}' ELSE '[]'::jsonb END) AS j(value) WHERE h.type = '{from}' AND NOT h.retracted"
-            ),
-        };
-        tail.push(format!(
-            "CREATE VIEW {s}.{} WITH (security_invoker = false) AS {body}",
-            quoted(&view)
-        ));
-        views.push(view);
+    tail.extend(view_stmts.into_iter().skip(obj_view_idx));
+    if is_hot && !preserve_packer {
+        out.extend(pack_function_sql(pg_schema)?);
+        out.push(trigger_function_sql(pg_schema)?);
+        out.extend(revoke_packer_sql(pg_schema, reader_raw)?);
+        out.extend(create_trigger_sql(pg_schema)?);
     }
     out.extend(partitions);
-    out.push(cleanup(pg_schema, &indexes, &stat_tags));
+    let idx_tags: Vec<(String, String)> = if is_hot {
+        idx_specs
+            .iter()
+            .map(|sp| (sp.canonical_name.clone(), sp.tag.clone()))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    out.push(cleanup_with_idx_tags(
+        pg_schema, &indexes, &idx_tags, &stat_tags,
+    ));
     out.extend(tail);
     let bases: Vec<String> = BASE_TABLES.iter().map(|t| format!("{s}.{t}")).collect();
     let functions = format!("{s}.ont_day(bigint), {s}.ont_minutes(bigint, bigint)");
@@ -313,6 +923,9 @@ END IF; END $ont$"
         format!("REVOKE CREATE ON SCHEMA {s} FROM {from}"),
         format!("REVOKE ALL ON FUNCTION {functions} FROM PUBLIC"),
     ]);
+    if is_hot && preserve_packer {
+        out.extend(revoke_packer_sql(pg_schema, reader_raw)?);
+    }
     let (Some(reader_raw), Some(reader)) = (reader_raw, reader) else {
         return Ok(out);
     };
@@ -347,10 +960,26 @@ END LOOP; END $ont$"
 /// `CREATE STATISTICS IF NOT EXISTS` after it makes the object anew with
 /// the one kind mcv and current expression order on its partition.
 /// Partitions (`heads_t_*` and `heads_default`) are never dropped (R13).
-fn cleanup(pg_schema: &str, indexes: &[String], stat_tags: &[(String, String)]) -> String {
+fn cleanup_with_idx_tags(
+    pg_schema: &str,
+    indexes: &[String],
+    idx_tags: &[(String, String)],
+    stat_tags: &[(String, String)],
+) -> String {
     let array = |names: &[String]| {
         let items: Vec<String> = names.iter().map(|n| format!("'{n}'")).collect();
         format!("ARRAY[{}]::text[]", items.join(","))
+    };
+    let idx_tag_check = if idx_tags.is_empty() {
+        "false".to_string()
+    } else {
+        let names: Vec<String> = idx_tags.iter().map(|(n, _)| n.clone()).collect();
+        let tags: Vec<String> = idx_tags.iter().map(|(_, t)| t.clone()).collect();
+        format!(
+            "NOT EXISTS (SELECT 1 FROM unnest({}, {}) AS want(name, tag) WHERE want.name = c.relname AND want.tag = pg_catalog.obj_description(c.oid, 'pg_class'))",
+            array(&names),
+            array(&tags)
+        )
     };
     let stat_names: Vec<String> = stat_tags.iter().map(|(n, _)| n.clone()).collect();
     let tag_values: Vec<String> = stat_tags.iter().map(|(_, t)| t.clone()).collect();
@@ -358,7 +987,7 @@ fn cleanup(pg_schema: &str, indexes: &[String], stat_tags: &[(String, String)]) 
         "DO $ont$ DECLARE r record; BEGIN \
 FOR r IN SELECT c.relname, c.relkind FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
 WHERE n.nspname = '{pg_schema}' AND ((c.relkind = 'v' AND (c.relname LIKE 'object\\_%' OR c.relname LIKE 'link\\_%')) \
-OR (c.relkind IN ('i', 'I') AND c.relname LIKE 'idx\\_ont\\_%' AND (c.relname <> ALL ({}) OR EXISTS (SELECT 1 FROM pg_catalog.pg_index ix JOIN pg_catalog.pg_class t ON t.oid = ix.indrelid WHERE ix.indexrelid = c.oid AND t.relname = 'heads')))) LOOP \
+OR (c.relkind IN ('i', 'I') AND c.relname LIKE 'idx\\_ont\\_%' AND (c.relname <> ALL ({}) OR {idx_tag_check} OR EXISTS (SELECT 1 FROM pg_catalog.pg_index ix JOIN pg_catalog.pg_class t ON t.oid = ix.indrelid WHERE ix.indexrelid = c.oid AND t.relname = 'heads')))) LOOP \
 IF r.relkind = 'v' THEN EXECUTE format('DROP VIEW %I.%I', '{pg_schema}', r.relname); \
 ELSE EXECUTE format('DROP INDEX %I.%I', '{pg_schema}', r.relname); END IF; END LOOP; \
 FOR r IN SELECT x.stxname FROM pg_catalog.pg_statistic_ext x JOIN pg_catalog.pg_namespace n ON n.oid = x.stxnamespace \

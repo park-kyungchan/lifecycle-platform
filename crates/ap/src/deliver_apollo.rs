@@ -467,6 +467,8 @@ fn validate_request(req: &PlanRequest) -> Result<(), &'static str> {
 /// - `3`: `Blocked` (or `health_gate.recalled == true`)
 /// - `2`: `invalid_input`
 pub fn plan_request(bytes: &[u8]) -> (Value, u8) {
+    // F4-2: Probe ont PG DDL capability at the entry of plan_request before any `ont pg` call.
+    let pg_status = probe_pg_ddl_for_plan();
     let req: PlanRequest = match serde_json::from_slice(bytes) {
         Ok(r) => r,
         Err(_) => {
@@ -494,13 +496,122 @@ pub fn plan_request(bytes: &[u8]) -> (Value, u8) {
         0
     };
     let mut out = serde_json::to_value(&plan).unwrap_or_else(|_| json!({}));
-    if let Some(obj) = out.as_object_mut()
-        && let Some(r) = recall
-        && let Ok(rv) = serde_json::to_value(r)
-    {
-        obj.insert("health_gate".to_owned(), rv);
+    if let Some(obj) = out.as_object_mut() {
+        if let Some(r) = recall
+            && let Ok(rv) = serde_json::to_value(r)
+        {
+            obj.insert("health_gate".to_owned(), rv);
+        }
+        if let Some(pg_s) = pg_status {
+            obj.insert("pg_ddl".to_owned(), pg_s);
+        }
     }
     (out, exit)
+}
+
+fn summarize_check_ddl(parsed: &Value) -> Value {
+    let held = parsed
+        .get("hold_auto_reactivate")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let ok = parsed.get("ok").and_then(Value::as_bool).unwrap_or(false);
+    let phase = parsed
+        .get("phase")
+        .and_then(Value::as_str)
+        .unwrap_or("legacy_v0");
+    json!({
+        "phase": phase,
+        "ok": ok,
+        "pg_ddl_pending": !ok && !held,
+        "pg_ddl_held_legacy": held,
+        "installed_ddl_digest": parsed.get("installed_ddl_digest"),
+        "expected_ddl_digest": parsed.get("expected_ddl_digest"),
+    })
+}
+
+fn probe_pg_ddl_for_plan() -> Option<Value> {
+    let store_dir = std::env::var("ONT_STORE_DIR")
+        .unwrap_or_else(|_| "/var/lib/ontology-platform/ont/v2".to_owned());
+    let marker = std::path::Path::new(&store_dir).join("backend.json");
+    let bytes = std::fs::read(&marker).ok()?;
+    let v: Value = serde_json::from_slice(&bytes).ok()?;
+    if v.get("backend").and_then(Value::as_str) != Some("postgresql") {
+        return None;
+    }
+    let ont_dir =
+        std::env::var("ONT_INSTALL_BIN_DIR").unwrap_or_else(|_| "/usr/local/bin".to_owned());
+    let ont = format!("{ont_dir}/ont");
+    let help = std::process::Command::new(&ont).arg("help").output().ok()?;
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    if !crate::deliver::help_lists_pg_check_ddl(&help_text) {
+        return Some(json!({
+            "result": "held_legacy",
+            "mode": "engine_lacks_pg",
+            "readback": "legacy_smoke",
+            "pg_ddl_pending": false,
+            "pg_ddl_held_legacy": true,
+        }));
+    }
+    let mut domains = serde_json::Map::new();
+    if let Ok(out) = std::process::Command::new(&ont)
+        .args([
+            "pg",
+            "check-ddl",
+            "--sql-store",
+            &store_dir,
+            "--domain",
+            "work",
+        ])
+        .output()
+        && let Ok(parsed) = serde_json::from_slice::<Value>(&out.stdout)
+    {
+        domains.insert("work".to_owned(), summarize_check_ddl(&parsed));
+    }
+    if let Ok(img_out) = std::process::Command::new("docker")
+        .args(["inspect", "ap-pg", "--format", "{{.Config.Image}}"])
+        .output()
+        && img_out.status.success()
+    {
+        let img = String::from_utf8_lossy(&img_out.stdout).trim().to_owned();
+        if !img.is_empty()
+            && let Ok(out) = std::process::Command::new("docker")
+                .args([
+                    "run",
+                    "--rm",
+                    "--network",
+                    "none",
+                    "--user",
+                    "999:999",
+                    "-v",
+                    "/run/ap-pg/socket:/var/run/postgresql",
+                    "-v",
+                    &format!("{ont}:/usr/local/bin/ont:ro"),
+                    &img,
+                    "/usr/local/bin/ont",
+                    "pg",
+                    "check-ddl",
+                    "--pg-socket-dir",
+                    "/var/run/postgresql",
+                    "--pg-port",
+                    "5432",
+                    "--pg-database",
+                    "corpus",
+                    "--pg-user",
+                    "postgres",
+                    "--pg-schema",
+                    "corpus",
+                    "--domain",
+                    "corpus",
+                    "--reader-role",
+                    "corpus_reader",
+                ])
+                .output()
+            && let Ok(parsed) = serde_json::from_slice::<Value>(&out.stdout)
+        {
+            domains.insert("corpus".to_owned(), summarize_check_ddl(&parsed));
+        }
+    }
+    Some(Value::Object(domains))
 }
 
 #[cfg(test)]

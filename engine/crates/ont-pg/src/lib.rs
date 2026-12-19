@@ -7,13 +7,21 @@
 //! copy of a domain's SQLite file into its PostgreSQL schema with the
 //! reconciliation of both (`sync`, used by `ont-pg-corpus`).
 pub mod ddl;
+pub mod ddl_ops;
 pub mod dialect;
 pub mod scram;
 pub mod store;
 pub mod sync;
 pub mod wire;
 
-pub use ddl::install_ddl;
+pub use ddl::{
+    DDL_STATE_FORMAT, DdlMode, DdlState, HOT_ENVELOPE_MAX_BYTES, HOT_PACK_VERSION,
+    HOT_SINGLE_VAL_MAX_BYTES, ddl_digest, install_ddl, install_ddl_with_mode,
+};
+pub use ddl_ops::{
+    CheckOptions, DdlError, DdlTarget, RefreshOptions, RollbackOptions, VerifiedBackup, check_ddl,
+    guard_schema_install, is_scratch_db_name, refresh_ddl, rollback_ddl,
+};
 pub use dialect::{TranslatedSql, translate_select, translate_select_views};
 pub use store::{PgDomain, PgSnapshot, PgStore, PgStoreConfig, PgWrite};
 pub use wire::{Password, PgColumn, PgConfig, PgConn, PgError, PgParam, PgRow, PgRows, code_of};

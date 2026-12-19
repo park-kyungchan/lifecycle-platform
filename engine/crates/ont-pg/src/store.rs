@@ -4,7 +4,10 @@
 //! `DomainWrite` and `DomainRead`, over the tables, views and functions of
 //! `ddl` in one PostgreSQL schema a domain, with the codes of the SQLite
 //! backend.
-use crate::ddl::{install_ddl, pg_ident, quoted};
+use crate::ddl::{DdlMode, HOT_PACK_VERSION, ddl_digest, install_ddl_with_mode, pg_ident, quoted};
+use crate::ddl_ops::{
+    guard_schema_install, restore_preserved_grants_sql, snapshot_preserved_grants,
+};
 use crate::dialect::{TranslatedSql, translate_select_views};
 use crate::wire::{
     OID_BOOL, OID_BYTEA, OID_FLOAT4, OID_FLOAT8, OID_INT2, OID_INT4, OID_INT8, OID_JSON, OID_JSONB,
@@ -607,13 +610,9 @@ impl PgStore {
             .set
             .with_domain(checked.clone())
             .map_err(schema_refusal)?;
-        let ddl = install_ddl(
-            checked.schema(),
-            &domain.pg_schema,
-            domain.reader_role.as_deref(),
-        )?;
         self.ready()?;
         let pin = checked.pin().clone();
+        let has_table = self.set.pin(&candidate).is_some();
         let s = quoted(&domain.pg_schema);
         let mut c = self.conn.try_borrow_mut().map_err(|_| failure())?;
         let run = (|| -> Result<bool, Refusal> {
@@ -621,17 +620,56 @@ impl PgStore {
                 .map_err(pg)?;
             c.batch_execute(&format!("SET LOCAL lock_timeout = {LOCK_TIMEOUT_MS}"))
                 .map_err(pg)?;
-            for statement in &ddl {
-                c.batch_execute(statement).map_err(pg)?;
+            let table_exists = has_table
+                || c.query(
+                    "SELECT pg_catalog.to_regclass($1) IS NOT NULL",
+                    &[PgParam::text(format!("{s}.schema_installs"))],
+                )
+                .map_err(pg)?
+                .rows
+                .first()
+                .and_then(|r| r.get(0))
+                    == Some("t");
+            if table_exists {
+                c.batch_execute(&format!("LOCK TABLE {s}.schema_installs IN EXCLUSIVE MODE"))
+                    .map_err(pg)?;
             }
-            c.batch_execute(&format!("LOCK TABLE {s}.schema_installs IN EXCLUSIVE MODE"))
-                .map_err(pg)?;
-            if let Some(latest) = latest_install(&mut c, &s, false).map_err(pg)? {
+            // MF3-2 + F4-1: acquire advisory xact lock and check persisted phase
+            // and hot_pack_version BEFORE running any DDL.
+            let (ddl_mode, prev_state) = guard_schema_install(&mut c, &domain.pg_schema)?;
+            let preserved = if table_exists {
+                snapshot_preserved_grants(&mut c, &domain.pg_schema, domain.reader_role.as_deref())
+                    .map_err(pg)?
+            } else {
+                Default::default()
+            };
+            let ddl = install_ddl_with_mode(
+                checked.schema(),
+                &domain.pg_schema,
+                domain.reader_role.as_deref(),
+                ddl_mode,
+            )?;
+            if table_exists && let Some(latest) = latest_install(&mut c, &s, false).map_err(pg)? {
                 if latest.sha256 == pin.sha256 {
                     return Ok(false);
                 }
                 if to_i64(pin.version)? <= latest.version {
                     return Err(refusal("schema_version_conflict"));
+                }
+            }
+            for statement in &ddl {
+                c.batch_execute(statement).map_err(pg)?;
+            }
+            if !table_exists {
+                c.batch_execute(&format!("LOCK TABLE {s}.schema_installs IN EXCLUSIVE MODE"))
+                    .map_err(pg)?;
+                if let Some(latest) = latest_install(&mut c, &s, false).map_err(pg)? {
+                    if latest.sha256 == pin.sha256 {
+                        return Ok(false);
+                    }
+                    if to_i64(pin.version)? <= latest.version {
+                        return Err(refusal("schema_version_conflict"));
+                    }
                 }
             }
             let text = |v: &Option<String>| match v {
@@ -657,6 +695,50 @@ impl PgStore {
                 ],
             )
             .map_err(pg)?;
+            if table_exists {
+                let rel_rows = c
+                    .query(
+                        "SELECT c.relname FROM pg_catalog.pg_class c \
+                         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                         WHERE n.nspname = $1 AND c.relkind IN ('r', 'p', 'v')",
+                        &[PgParam::text(domain.pg_schema.clone())],
+                    )
+                    .map_err(pg)?;
+                let existing_rels: BTreeSet<String> = rel_rows
+                    .rows
+                    .iter()
+                    .filter_map(|r| r.get(0).map(str::to_string))
+                    .collect();
+                for stmt in
+                    restore_preserved_grants_sql(&domain.pg_schema, &preserved, &existing_rels)
+                {
+                    c.batch_execute(&stmt).map_err(pg)?;
+                }
+            }
+            if let Some(mut st) = prev_state {
+                st.schema_version = pin.version;
+                st.schema_sha256 = pin.sha256.to_ascii_lowercase();
+                st.updated_at = to_i64(install.installed_at)?;
+                if matches!(ddl_mode, DdlMode::HotFields { .. }) {
+                    st.ddl_digest = Some(ddl_digest(
+                        checked.schema(),
+                        &pin.sha256,
+                        &domain.pg_schema,
+                        domain.reader_role.as_deref(),
+                        HOT_PACK_VERSION,
+                    )?);
+                } else if st.phase == "rolled_back" {
+                    st.ddl_digest = Some(ddl_digest(
+                        checked.schema(),
+                        &pin.sha256,
+                        &domain.pg_schema,
+                        domain.reader_role.as_deref(),
+                        0,
+                    )?);
+                }
+                c.batch_execute(&st.to_comment_sql(&domain.pg_schema)?)
+                    .map_err(pg)?;
+            }
             Ok(true)
         })();
         // DDL may drop and recreate views; discard cached statements so later
@@ -744,11 +826,6 @@ impl PgStore {
             .set
             .with_domain(checked.clone())
             .map_err(schema_refusal)?;
-        let ddl = install_ddl(
-            checked.schema(),
-            &domain.pg_schema,
-            domain.reader_role.as_deref(),
-        )?;
         self.ready()?;
         let pin = checked.pin().clone();
         let has_table = self.set.pin(&candidate).is_some();
@@ -812,9 +889,36 @@ impl PgStore {
                 .map_err(pg)?;
             c.batch_execute(&format!("SET LOCAL lock_timeout = {LOCK_TIMEOUT_MS}"))
                 .map_err(pg)?;
-            let plan = if has_table {
+            let table_exists = has_table
+                || c.query(
+                    "SELECT pg_catalog.to_regclass($1) IS NOT NULL",
+                    &[PgParam::text(format!("{s}.schema_installs"))],
+                )
+                .map_err(pg)?
+                .rows
+                .first()
+                .and_then(|r| r.get(0))
+                    == Some("t");
+            if table_exists {
                 c.batch_execute(&format!("LOCK TABLE {s}.schema_installs IN EXCLUSIVE MODE"))
                     .map_err(pg)?;
+            }
+            // MF3-2 + F4-1: acquire advisory xact lock and check persisted phase
+            // and hot_pack_version BEFORE running any DDL.
+            let (ddl_mode, prev_state) = guard_schema_install(&mut c, &domain.pg_schema)?;
+            let preserved = if table_exists {
+                snapshot_preserved_grants(&mut c, &domain.pg_schema, domain.reader_role.as_deref())
+                    .map_err(pg)?
+            } else {
+                Default::default()
+            };
+            let ddl = install_ddl_with_mode(
+                checked.schema(),
+                &domain.pg_schema,
+                domain.reader_role.as_deref(),
+                ddl_mode,
+            )?;
+            let plan = if table_exists {
                 let (p, proceed) = plan_gate(latest_for_plan(&mut c, &s).map_err(pg)?)?;
                 if !proceed {
                     return Ok((p, false));
@@ -861,6 +965,50 @@ impl PgStore {
                 ],
             )
             .map_err(pg)?;
+            if table_exists {
+                let rel_rows = c
+                    .query(
+                        "SELECT c.relname FROM pg_catalog.pg_class c \
+                         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                         WHERE n.nspname = $1 AND c.relkind IN ('r', 'p', 'v')",
+                        &[PgParam::text(domain.pg_schema.clone())],
+                    )
+                    .map_err(pg)?;
+                let existing_rels: BTreeSet<String> = rel_rows
+                    .rows
+                    .iter()
+                    .filter_map(|r| r.get(0).map(str::to_string))
+                    .collect();
+                for stmt in
+                    restore_preserved_grants_sql(&domain.pg_schema, &preserved, &existing_rels)
+                {
+                    c.batch_execute(&stmt).map_err(pg)?;
+                }
+            }
+            if let Some(mut st) = prev_state {
+                st.schema_version = pin.version;
+                st.schema_sha256 = pin.sha256.to_ascii_lowercase();
+                st.updated_at = to_i64(install.installed_at)?;
+                if matches!(ddl_mode, DdlMode::HotFields { .. }) {
+                    st.ddl_digest = Some(ddl_digest(
+                        checked.schema(),
+                        &pin.sha256,
+                        &domain.pg_schema,
+                        domain.reader_role.as_deref(),
+                        HOT_PACK_VERSION,
+                    )?);
+                } else if st.phase == "rolled_back" {
+                    st.ddl_digest = Some(ddl_digest(
+                        checked.schema(),
+                        &pin.sha256,
+                        &domain.pg_schema,
+                        domain.reader_role.as_deref(),
+                        0,
+                    )?);
+                }
+                c.batch_execute(&st.to_comment_sql(&domain.pg_schema)?)
+                    .map_err(pg)?;
+            }
             Ok((plan, true))
         })();
         c.clear_prepared();
