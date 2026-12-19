@@ -237,14 +237,21 @@ else
     else
       report FAIL sysusers_config_entries
     fi
-    if [[ -f "$SYSROOT_CFG/etc/shadow" ]] && awk -F: '
-      $1 == "ap-rule" || $1 == "ap-stage" {
-        seen[$1] = 1
-        if ($2 !~ /^[!*]+$/) bad = 1
-      }
-      END { exit (bad || !seen["ap-rule"] || !seen["ap-stage"]) ? 1 : 0 }
-    ' "$SYSROOT_CFG/etc/shadow"; then
-      report ok sysusers_config_passwords_locked
+    if [[ -f "$SYSROOT_CFG/etc/shadow" && ! -L "$SYSROOT_CFG/etc/shadow" ]]; then
+      SHADOW_MODE="$(stat -c '%a' "$SYSROOT_CFG/etc/shadow" 2>/dev/null || echo '')"
+      chmod u+r "$SYSROOT_CFG/etc/shadow" 2>/dev/null || true
+      if awk -F: '
+        $1 == "ap-rule" || $1 == "ap-stage" {
+          seen[$1] = 1
+          if ($2 !~ /^[!*]+$/) bad = 1
+        }
+        END { exit (bad || !seen["ap-rule"] || !seen["ap-stage"]) ? 1 : 0 }
+      ' "$SYSROOT_CFG/etc/shadow"; then
+        report ok sysusers_config_passwords_locked
+      else
+        report FAIL sysusers_config_passwords_locked
+      fi
+      [[ -n "$SHADOW_MODE" ]] && chmod "$SHADOW_MODE" "$SYSROOT_CFG/etc/shadow" 2>/dev/null || true
     else
       report FAIL sysusers_config_passwords_locked
     fi
