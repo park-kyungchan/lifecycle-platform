@@ -241,7 +241,7 @@ pub(crate) fn install(
         }
     };
     let mut store = crate::sql::open(dir)?;
-    // Cutover / soak freeze guards run before files_only so callers see the freeze refusal on both backends.
+    // Cutover / soak freeze guards run on both backends before any DDL or backup file.
     store.check_not_frozen()?;
     let candidate_domain = Schema::parse(&bytes).ok().map(|s| s.domain);
     // Check cutover / soak freeze guards on both backends before any DDL or backup file.

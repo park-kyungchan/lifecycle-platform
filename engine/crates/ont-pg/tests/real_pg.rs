@@ -1131,7 +1131,9 @@ fn work55_plan_install_and_sql_functions() {
     };
     let mut store =
         PgStore::open(PgStoreConfig::with_domains(db.wire(), vec![domain]).unwrap()).unwrap();
-    store.install_schema(&v55_bytes, &install()).unwrap();
+    // First install through install_planned (exercises the !has_table locked re-read path).
+    let first = store.install_planned(&v55_bytes, &install()).unwrap();
+    assert!(first.changed && !first.backed_up && first.pin.version == 55);
     // Execute both new work@55 SQL functions directly on real PG17.
     let mut conn = db.conn();
     for fn_name in ["sql_forest_brief", "sql_orchestrator_queue"] {
@@ -1165,6 +1167,14 @@ fn work55_plan_install_and_sql_functions() {
             .code,
         "store_failure"
     );
+    // Confirm latest install stayed at 56 after breaking v57 refusal.
+    assert_eq!(store.schema_set().pin("work").map(|p| p.version), Some(56));
+    let mut check_conn = db.conn();
+    let ver = check_conn
+        .query("SELECT max(version) FROM work.schema_installs", &[])
+        .unwrap();
+    assert_eq!(ver.rows[0].get(0), Some("56"));
+    drop(check_conn);
     drop(store);
     drop(db);
 }

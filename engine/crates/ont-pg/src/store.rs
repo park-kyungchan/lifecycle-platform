@@ -324,11 +324,10 @@ fn latest_for_plan(
         let text = std::str::from_utf8(raw_bytes).map_err(|_| bad())?;
         bytea_bytes(text).ok_or_else(bad)?
     };
-    let source_path = row
-        .get(3)
-        .and_then(|v| v.as_deref())
-        .and_then(|b| std::str::from_utf8(b).ok())
-        .map(str::to_string);
+    let source_path = match row.get(3).and_then(|v| v.as_deref()) {
+        None => None,
+        Some(b) => Some(std::str::from_utf8(b).map_err(|_| bad())?.to_string()),
+    };
     Ok(Some((
         Latest {
             version,
@@ -755,29 +754,47 @@ impl PgStore {
         let has_table = self.set.pin(&candidate).is_some();
         let s = quoted(&domain.pg_schema);
         let mut c = self.conn.try_borrow_mut().map_err(|_| failure())?;
-        let run = (|| -> Result<(Plan, bool), Refusal> {
-            c.batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED")
-                .map_err(pg)?;
-            c.batch_execute(&format!("SET LOCAL lock_timeout = {LOCK_TIMEOUT_MS}"))
-                .map_err(pg)?;
-            if has_table {
-                c.batch_execute(&format!("LOCK TABLE {s}.schema_installs IN EXCLUSIVE MODE"))
-                    .map_err(pg)?;
-            }
-            let latest = if has_table {
-                latest_for_plan(&mut c, &s).map_err(pg)?
-            } else {
-                None
-            };
-            let plan = match latest {
-                Some((row, source_path)) => {
-                    if row.sha256 == pin.sha256 {
-                        let p = Plan {
+        let plan_gate =
+            |latest: Option<(Latest, Option<String>)>| -> Result<(Plan, bool), Refusal> {
+                match latest {
+                    Some((row, source_path)) => {
+                        if row.sha256 == pin.sha256 {
+                            let p = Plan {
+                                domain: candidate.clone(),
+                                from: Some(ont_sql::PlanPin {
+                                    version: u64::try_from(row.version).map_err(|_| failure())?,
+                                    sha256: row.sha256,
+                                }),
+                                to: ont_sql::PlanPin {
+                                    version: pin.version,
+                                    sha256: pin.sha256.clone(),
+                                },
+                                breaking: false,
+                                changes: Vec::new(),
+                                uncovered: Vec::new(),
+                            };
+                            return Ok((p, false));
+                        }
+                        if to_i64(pin.version)? <= row.version {
+                            return Err(refusal("schema_version_conflict"));
+                        }
+                        if source_path.is_some() && install.source_path.is_none() {
+                            return Err(refusal("install_requires_commit"));
+                        }
+                        let from_v = u64::try_from(row.version).map_err(|_| failure())?;
+                        let p = plan_non_breaking(
+                            &candidate,
+                            from_v,
+                            &row.sha256,
+                            &row.bytes,
+                            &checked,
+                        )?;
+                        Ok((p, true))
+                    }
+                    None => Ok((
+                        Plan {
                             domain: candidate.clone(),
-                            from: Some(ont_sql::PlanPin {
-                                version: u64::try_from(row.version).map_err(|_| failure())?,
-                                sha256: row.sha256,
-                            }),
+                            from: None,
                             to: ont_sql::PlanPin {
                                 version: pin.version,
                                 sha256: pin.sha256.clone(),
@@ -785,37 +802,41 @@ impl PgStore {
                             breaking: false,
                             changes: Vec::new(),
                             uncovered: Vec::new(),
-                        };
-                        return Ok((p, false));
-                    }
-                    if to_i64(pin.version)? <= row.version {
-                        return Err(refusal("schema_version_conflict"));
-                    }
-                    if source_path.is_some() && install.source_path.is_none() {
-                        return Err(refusal("install_requires_commit"));
-                    }
-                    let from_v = u64::try_from(row.version).map_err(|_| failure())?;
-                    plan_non_breaking(&candidate, from_v, &row.sha256, &row.bytes, &checked)?
+                        },
+                        true,
+                    )),
                 }
-                None => Plan {
-                    domain: candidate.clone(),
-                    from: None,
-                    to: ont_sql::PlanPin {
-                        version: pin.version,
-                        sha256: pin.sha256.clone(),
-                    },
-                    breaking: false,
-                    changes: Vec::new(),
-                    uncovered: Vec::new(),
-                },
             };
-            for statement in &ddl {
-                c.batch_execute(statement).map_err(pg)?;
-            }
-            if !has_table {
+        let run = (|| -> Result<(Plan, bool), Refusal> {
+            c.batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED")
+                .map_err(pg)?;
+            c.batch_execute(&format!("SET LOCAL lock_timeout = {LOCK_TIMEOUT_MS}"))
+                .map_err(pg)?;
+            let plan = if has_table {
                 c.batch_execute(&format!("LOCK TABLE {s}.schema_installs IN EXCLUSIVE MODE"))
                     .map_err(pg)?;
-            }
+                let (p, proceed) = plan_gate(latest_for_plan(&mut c, &s).map_err(pg)?)?;
+                if !proceed {
+                    return Ok((p, false));
+                }
+                for statement in &ddl {
+                    c.batch_execute(statement).map_err(pg)?;
+                }
+                p
+            } else {
+                for statement in &ddl {
+                    c.batch_execute(statement).map_err(pg)?;
+                }
+                c.batch_execute(&format!("LOCK TABLE {s}.schema_installs IN EXCLUSIVE MODE"))
+                    .map_err(pg)?;
+                // Re-read and gate under the exclusive lock so a racing first install cannot bypass
+                // version, commit-form, or non-breaking checks (DDL rolls back on Err/no-op).
+                let (p, proceed) = plan_gate(latest_for_plan(&mut c, &s).map_err(pg)?)?;
+                if !proceed {
+                    return Ok((p, false));
+                }
+                p
+            };
             let plan_sha = plan.sha256();
             let text = |v: &Option<String>| match v {
                 Some(t) => PgParam::text(t.clone()),
