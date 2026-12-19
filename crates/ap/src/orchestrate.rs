@@ -2314,6 +2314,7 @@ impl Orchestrator {
                         unit_used_effect(sys, &store_dir, rule, event, request_id)
                     }
                 };
+                let before_first_merge = state.first_uninstalled_merge_at;
                 if decide_action_effect(
                     &mut state,
                     event,
@@ -2325,6 +2326,9 @@ impl Orchestrator {
                     &mut act,
                 ) {
                     counters.events_processed += 1;
+                    state_dirty = true;
+                } else if state.first_uninstalled_merge_at != before_first_merge {
+                    // Persist newly anchored coalesce timestamp even when Pending (`SF-05`).
                     state_dirty = true;
                 }
             }
@@ -3948,9 +3952,9 @@ fn deliver_run_effect(
             return EffectOutcome::Pending;
         }
     }
-    state.first_uninstalled_merge_at = None;
     match deliver_request(sys, &rule.name) {
         Ok((before, running)) => {
+            state.first_uninstalled_merge_at = None;
             state.deliver_run = Some(DeliverPending {
                 rule: rule.name.clone(),
                 event: event.id.clone(),
@@ -5893,20 +5897,27 @@ fn lead_step(
         Err(_) => return dirty | record_level_failure(state, &kind, &rule, ts, counters),
     };
     // Collect post-merge `deliver_terminal` inbox events (`MF-05`).
-    let terminal_wave_events: Vec<String> = state
+    let terminal_wave_events: Vec<(String, Option<String>)> = state
         .inbox
         .iter()
         .filter(|e| !e.processed && e.event_kind == DELIVER_TERMINAL)
-        .map(|e| e.id.clone())
+        .map(|e| {
+            let scope_wave = e
+                .payload
+                .get("wave")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            (e.id.clone(), scope_wave)
+        })
         .collect();
     let mut yielded_sessions: BTreeSet<String> = BTreeSet::new();
-    let mut stale_or_waiting_waves: BTreeSet<String> = BTreeSet::new();
-    // Seed from DurableState.sessions (zero extra store calls).
+    // Seed from DurableState.sessions (only non-terminal waiting/stale sessions, zero extra store calls).
     for (sess_key, sess) in &state.sessions {
         let updated_ts = parse_utc_stamp(&sess.updated_at);
         let is_waiting = sess.state == SessionState::WaitingSignal;
-        let is_stale =
-            updated_ts.is_some_and(|u| epoch.saturating_sub(u) > SESSION_STALE_YIELD_SECONDS);
+        let is_active = matches!(sess.state, SessionState::Queued | SessionState::Running);
+        let is_stale = is_active
+            && updated_ts.is_some_and(|u| epoch.saturating_sub(u) > SESSION_STALE_YIELD_SECONDS);
         if is_waiting || is_stale {
             yielded_sessions.insert(sess_key.clone());
         }
@@ -5919,20 +5930,25 @@ fn lead_step(
     {
         for (sess_key, sfields) in agent_sessions {
             let sstate = field_str(&sfields, "state").unwrap_or_default();
+            // Ignore terminal sessions (completed/failed/closed/cancelled) so history never yields a live lease.
+            if !matches!(
+                sstate.as_str(),
+                "waiting_signal" | "queued" | "running" | "idle" | "waiting"
+            ) {
+                continue;
+            }
             let updated_ts = field_str(&sfields, "updated_at").and_then(|s| parse_utc_stamp(&s));
             let is_waiting = sstate == "waiting_signal";
             let is_stale =
                 updated_ts.is_some_and(|u| epoch.saturating_sub(u) > SESSION_STALE_YIELD_SECONDS);
             if is_waiting || is_stale {
                 yielded_sessions.insert(sess_key.clone());
-                if let Some(wave_ref) = field_ref(&sfields, "wave") {
-                    stale_or_waiting_waves.insert(wave_ref);
-                }
             }
         }
     }
     let mut rows: Vec<WaveRow> = Vec::new();
     let mut lease_ahead: BTreeSet<String> = BTreeSet::new();
+    let mut stale_or_waiting_waves: BTreeSet<String> = BTreeSet::new();
     let mut intents: BTreeMap<String, String> = BTreeMap::new();
     let mut shadow_reported = crate::apollo_solver::ReportedState::collect_local(
         epoch,
@@ -5940,18 +5956,25 @@ fn lead_step(
         Path::new(crate::apollo_solver::DEFAULT_SCHEMA_FREEZE_PATH),
     );
     shadow_reported.paused_rules = state.paused_rules.keys().cloned().collect();
+    let mut live_wave_keys: BTreeSet<String> = BTreeSet::new();
     for (wave, fields) in &waves {
+        live_wave_keys.insert(wave.clone());
         let lease = field_str(fields, "lead_lease_until").and_then(|s| parse_utc_stamp(&s));
         let holder_session = field_str(fields, "lead_session").unwrap_or_default();
-        let holder_yielded = (!holder_session.is_empty()
-            && yielded_sessions.contains(&holder_session))
-            || stale_or_waiting_waves.contains(wave);
+        // Only the wave's CURRENT lead_session may yield its lease (never unrelated historical sessions).
+        let holder_yielded =
+            !holder_session.is_empty() && yielded_sessions.contains(&holder_session);
+        if holder_yielded {
+            stale_or_waiting_waves.insert(wave.clone());
+        }
         if lease.is_some_and(|until| until > epoch) && !holder_yielded {
             lease_ahead.insert(wave.clone());
-            shadow_reported.active_leases.insert(
-                crate::apollo_solver::PartitionKey::Core.as_str(),
-                wave.clone(),
-            );
+            let repo = field_str(fields, "repository")
+                .unwrap_or_else(|| "park-kyungchan/lifecycle-platform".to_owned());
+            let pkey = crate::apollo_solver::PartitionKey::from_write_set(&repo, &[]).as_str();
+            shadow_reported
+                .active_leases
+                .insert(format!("{pkey}#{wave}"), wave.clone());
         }
         if let Some(intent) = field_ref(fields, "intent") {
             intents.insert(wave.clone(), intent);
@@ -5973,6 +5996,12 @@ fn lead_step(
             Err(_) => return dirty | record_level_failure(state, &kind, &rule, ts, counters),
         }
     }
+    // Prune closed waves from last_shadow_digests to prevent unbounded growth.
+    let before_digests = state.last_shadow_digests.len();
+    state
+        .last_shadow_digests
+        .retain(|k, _| live_wave_keys.contains(k));
+    dirty |= state.last_shadow_digests.len() != before_digests;
     // Evaluate Apollo 5-Constraint Solver in shadow mode for active waves, writing deduplicated
     // entries strictly to `<state-dir>/plans-shadow.jsonl` (NEVER PG17 `orchestration_plan`).
     let manual_pause = state
@@ -5985,10 +6014,12 @@ fn lead_step(
         .values()
         .find(|p| !p.manual)
         .map(|p| format!("{}:{}", p.rule, p.reason));
-    for (wave, _fields) in &waves {
+    for (wave, fields) in &waves {
+        let repo = field_str(fields, "repository")
+            .unwrap_or_else(|| "park-kyungchan/lifecycle-platform".to_owned());
         let cand = crate::apollo_solver::WavePlanCandidate {
             wave: wave.clone(),
-            repository: "park-kyungchan/lifecycle-platform".to_owned(),
+            repository: repo,
             write_set: Vec::new(),
             action: Default::default(),
             prefers_pc: true,
@@ -6009,7 +6040,12 @@ fn lead_step(
     }
     if !terminal_wave_events.is_empty() {
         for (wave, _) in &waves {
-            for ev_id in &terminal_wave_events {
+            for (ev_id, scope_wave) in &terminal_wave_events {
+                if let Some(target) = scope_wave.as_deref()
+                    && target != wave
+                {
+                    continue;
+                }
                 if !rows
                     .iter()
                     .any(|r| r.wave == *wave && r.kind == DELIVER_TERMINAL && r.subject == *ev_id)
@@ -6097,9 +6133,9 @@ fn lead_step(
         ) && stale_or_waiting_waves.contains(&row.wave);
         let holdback_ok =
             is_urgent_wakeup || epoch >= c.first_seen.saturating_add(LEAD_HOLDBACK_SECONDS);
-        let retry_ok = c.starts == 0
-            || is_urgent_wakeup
-            || epoch >= c.last_start.saturating_add(LEAD_HOLDBACK_SECONDS);
+        // Only bypass holdback on the initial urgent wakeup (c.starts == 0); keep cooldown on retries
+        // so persistent faults never cause a retry storm.
+        let retry_ok = c.starts == 0 || epoch >= c.last_start.saturating_add(LEAD_HOLDBACK_SECONDS);
         if c.asked
             || lease_ahead.contains(&row.wave)
             || state.lead_turns.contains_key(&row.wave)
@@ -7105,7 +7141,19 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
                     if orch.store_dir.join("roles.json").exists()
                         || crate::store::service_socket(&Host).is_some()
                     {
-                        let _ = orch.sync_to_store(&mut Host);
+                        let sync = orch.sync_to_store(&mut Host);
+                        if let Some(reason) = sync.skipped {
+                            let _ = writeln!(
+                                std::io::stderr(),
+                                "orchestrate: sync_to_store skipped after pause: {reason}"
+                            );
+                        } else if sync.rules_failed > 0 {
+                            let _ = writeln!(
+                                std::io::stderr(),
+                                "orchestrate: sync_to_store failed after pause: err={}",
+                                sync.last_error.as_deref().unwrap_or("unknown")
+                            );
+                        }
                     }
                     emit_json(&json!({"status": "paused", "pause": rec}))
                 }
@@ -7137,7 +7185,19 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
                     if orch.store_dir.join("roles.json").exists()
                         || crate::store::service_socket(&Host).is_some()
                     {
-                        let _ = orch.sync_to_store(&mut Host);
+                        let sync = orch.sync_to_store(&mut Host);
+                        if let Some(reason) = sync.skipped {
+                            let _ = writeln!(
+                                std::io::stderr(),
+                                "orchestrate: sync_to_store skipped after resume: {reason}"
+                            );
+                        } else if sync.rules_failed > 0 {
+                            let _ = writeln!(
+                                std::io::stderr(),
+                                "orchestrate: sync_to_store failed after resume: err={}",
+                                sync.last_error.as_deref().unwrap_or("unknown")
+                            );
+                        }
                     }
                     emit_json(&json!({"status": "resumed", "rule": rule}))
                 }
@@ -7275,12 +7335,14 @@ fn append_shadow_plan(
     });
     if let Ok(encoded) = serde_json::to_string(&line) {
         let path = state_dir.join("plans-shadow.jsonl");
-        if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&path) {
-            let _ = writeln!(f, "{encoded}");
+        if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&path)
+            && writeln!(f, "{encoded}").is_ok()
+        {
+            state.last_shadow_digests.insert(plan.wave.clone(), short);
+            return true;
         }
     }
-    state.last_shadow_digests.insert(plan.wave.clone(), short);
-    true
+    false
 }
 
 /// Open an `act` finding in PG17 when Automatic Pausing / Auto-Mute trips (`MF-04`).
@@ -7354,18 +7416,18 @@ impl Orchestrator {
         let cpus = std::thread::available_parallelism()
             .map(|n| i64::try_from(n.get()).unwrap_or(1))
             .unwrap_or(1);
-        let load_x100 = fs::read_to_string("/proc/loadavg")
+        let Some(load_x100) = fs::read_to_string("/proc/loadavg")
             .ok()
             .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
             .map(|v| (v * 100.0).round() as i64)
-            .unwrap_or(0);
-        let available_mb = rustix::fs::statvfs("/")
-            .ok()
-            .map(|st| {
-                let free = (st.f_bavail as u128).saturating_mul(st.f_frsize as u128);
-                i64::try_from(free / (1024 * 1024)).unwrap_or(i64::MAX)
-            })
-            .unwrap_or(0);
+        else {
+            return false;
+        };
+        let Ok(stat) = rustix::fs::statvfs("/") else {
+            return false;
+        };
+        let free = (stat.f_bavail as u128).saturating_mul(stat.f_frsize as u128);
+        let available_mb = i64::try_from(free / (1024 * 1024)).unwrap_or(i64::MAX);
         let node = fs::read_to_string("/etc/hostname")
             .ok()
             .map(|s| s.trim().to_owned())

@@ -209,7 +209,15 @@ impl ReportedState {
         match fs::read_to_string(freeze_path) {
             Ok(raw) => match serde_json::from_str::<Value>(&raw) {
                 Ok(v) if v.is_object() => {
-                    let soak_until = v["soak_until"].as_str().map(str::to_owned);
+                    let soak_until = match v.get("soak_until") {
+                        None | Some(Value::Null) => None,
+                        Some(Value::String(s)) => Some(s.to_owned()),
+                        Some(_) => {
+                            st.reported_state_errors
+                                .push("schema_freeze_invalid_soak_until".to_owned());
+                            None
+                        }
+                    };
                     let domains = v["domains"]
                         .as_array()
                         .map(|arr| {
@@ -219,10 +227,17 @@ impl ReportedState {
                                 .collect()
                         })
                         .unwrap_or_default();
-                    let remaining_seconds = soak_until
-                        .as_deref()
-                        .and_then(crate::watch::epoch)
-                        .map_or(0, |end| end.saturating_sub(now_epoch));
+                    let remaining_seconds = match soak_until.as_deref() {
+                        Some(raw_ts) => match crate::watch::epoch(raw_ts) {
+                            Some(end) => end.saturating_sub(now_epoch),
+                            None => {
+                                st.reported_state_errors
+                                    .push("schema_freeze_invalid_soak_until".to_owned());
+                                0
+                            }
+                        },
+                        None => 0,
+                    };
                     st.schema_freeze = SchemaFreezeState {
                         active: remaining_seconds > 0,
                         domains,
@@ -261,10 +276,12 @@ pub fn compute_drain_reservations(queue: &[(String, String)]) -> BTreeMap<String
     for (wave, partition_key) in queue {
         let mut parts: Vec<String> = atomic_partition_parts(partition_key).into_iter().collect();
         parts.sort();
-        let Some(first) = parts.first() else {
+        if parts.is_empty() {
             continue;
-        };
-        if parts.len() > 1 && !head_seen.contains(first) {
+        }
+        // Only reserve when NONE of the compound wave's member partitions already has an older
+        // queued wave ahead of it (prevents younger compound wave from blocking an older wave!).
+        if parts.len() > 1 && parts.iter().all(|p| !head_seen.contains(p)) {
             for p in &parts {
                 reservations
                     .entry(p.clone())
@@ -473,20 +490,26 @@ impl OrchestrateConstraintSolver {
             if let Some(reserved_for) = state.draining_reservations.get(part)
                 && reserved_for != &cand.wave
             {
-                blocking.push(ExplainedConstraint {
-                    constraint: "C1".to_owned(),
-                    blocking: BlockingConstraint {
-                        kind: ConstraintKind::WriteSetConflict,
-                        code: "partition_draining_for_compound".to_owned(),
-                        detail: format!(
-                            "partition {part} is draining for queued compound wave {reserved_for}"
+                if action == PlanAction::Rollback {
+                    bypassed.push(format!(
+                        "drain_reservation_bypassed_by_rollback:{part}:{reserved_for}"
+                    ));
+                } else {
+                    blocking.push(ExplainedConstraint {
+                        constraint: "C1".to_owned(),
+                        blocking: BlockingConstraint {
+                            kind: ConstraintKind::WriteSetConflict,
+                            code: "partition_draining_for_compound".to_owned(),
+                            detail: format!(
+                                "partition {part} is draining for queued compound wave {reserved_for}"
+                            ),
+                            bypassable_by_rollback: true,
+                        },
+                        unblock_action: format!(
+                            "Wait for compound wave {reserved_for} to drain reserved partition {part}."
                         ),
-                        bypassable_by_rollback: false,
-                    },
-                    unblock_action: format!(
-                        "Wait for compound wave {reserved_for} to drain reserved partition {part}."
-                    ),
-                });
+                    });
+                }
             }
         }
         if !state.write_set_overlaps.is_empty()

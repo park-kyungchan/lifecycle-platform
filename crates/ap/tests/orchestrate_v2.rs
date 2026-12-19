@@ -132,6 +132,21 @@ fn scn_01_write_set_partition_collision_and_dashboard_parallel() {
             .iter()
             .any(|c| c.blocking.code == "partition_draining_for_compound")
     );
+    // Emergency Rollback bypasses unstarted compound drain reservations.
+    let rb_drained = WavePlanCandidate {
+        action: PlanActionOverride::Rollback,
+        ..content_colliding.clone()
+    };
+    assert_eq!(
+        OrchestrateConstraintSolver::evaluate_wave(&rb_drained, &draining_state).status,
+        PlanStatus::Planned
+    );
+    // Younger compound wave MUST NOT reserve core when an older core wave is already ahead of it.
+    let no_invert = compute_drain_reservations(&[
+        ("wave-core-older".to_owned(), PartitionKey::Core.as_str()),
+        ("wave-compound-younger".to_owned(), compound.as_str()),
+    ]);
+    assert!(no_invert.is_empty(), "{no_invert:?}");
 
     // Compound <-> Core atomic lease intersection must fail closed in both directions.
     let mut core_leased = ReportedState::default();
@@ -296,6 +311,19 @@ fn scn_02_schema_freeze_and_suppression_rollback_precedence() {
         &corrupt_path,
     );
     assert!(!corrupt.reported_state_errors.is_empty());
+    let bad_soak_path = tmp.join("bad-soak.json");
+    fs::write(&bad_soak_path, r#"{"soak_until":"not-a-timestamp"}"#).unwrap();
+    let bad_soak = ReportedState::collect_local(
+        1_766_136_000,
+        "2026-12-19T10:00:00Z".to_owned(),
+        &bad_soak_path,
+    );
+    assert!(
+        bad_soak
+            .reported_state_errors
+            .iter()
+            .any(|e| e == "schema_freeze_invalid_soak_until")
+    );
     let p_corrupt = OrchestrateConstraintSolver::evaluate_wave(&rb_auto, &corrupt);
     assert_eq!(p_corrupt.status, PlanStatus::Blocked);
     assert!(
