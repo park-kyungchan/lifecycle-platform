@@ -2282,9 +2282,38 @@ fn ap_pg_backup_and_verify(
     Ok((manifest, dump_sha))
 }
 
-fn corpus_supports_pg_ddl(s: &mut impl System, c: &Call) -> bool {
+pub(crate) enum CorpusDdlCap {
+    Ready,
+    Legacy,
+    Failed,
+}
+
+pub(crate) fn classify_corpus_help(exit: Option<i32>, stdout: &str, stderr: &str) -> CorpusDdlCap {
+    if exit == Some(0) && stdout.contains("check-ddl") {
+        CorpusDdlCap::Ready
+    } else if exit == Some(2)
+        && stdout.is_empty()
+        && stderr.contains("usage: ont-pg-corpus")
+        && !stderr.contains("check-ddl")
+    {
+        CorpusDdlCap::Legacy
+    } else {
+        CorpusDdlCap::Failed
+    }
+}
+
+fn corpus_ddl_capability(s: &mut impl System, c: &Call) -> CorpusDdlCap {
     let bin = format!("{}/ont-pg-corpus", c.ont_dir);
-    run(s, &bin, args(&["help"]), 10_000).is_some_and(|out| out.contains("check-ddl"))
+    let Ok(reply) = s.call(&bin, &args(&["help"]), &Value::Null, 10_000) else {
+        return CorpusDdlCap::Failed;
+    };
+    let stdout = String::from_utf8_lossy(&reply.stdout);
+    let stderr = if reply.stdout.is_empty() {
+        String::from_utf8_lossy(&reply.bytes)
+    } else {
+        std::borrow::Cow::Borrowed("")
+    };
+    classify_corpus_help(reply.exit, &stdout, &stderr)
 }
 
 fn pg_ddl_step(s: &mut impl System, c: &mut Call, stage: PgDdlStage) -> Step<PgDdlOutcome> {
@@ -2306,14 +2335,25 @@ fn pg_ddl_step(s: &mut impl System, c: &mut Call, stage: PgDdlStage) -> Step<PgD
     let mut any_activated = false;
     let mut any_held = false;
     for spec in &domains {
-        if spec.domain == "corpus" && !corpus_supports_pg_ddl(s, c) {
-            any_held = true;
-            results.push(json!({
-                "domain": spec.domain,
-                "result": "held_legacy",
-                "mode": "corpus_lacks_pg_ddl",
-            }));
-            continue;
+        if spec.domain == "corpus" {
+            match corpus_ddl_capability(s, c) {
+                CorpusDdlCap::Ready => {}
+                CorpusDdlCap::Legacy => {
+                    any_held = true;
+                    results.push(json!({
+                        "domain": spec.domain,
+                        "result": "held_legacy",
+                        "mode": "corpus_lacks_pg_ddl",
+                    }));
+                    continue;
+                }
+                CorpusDdlCap::Failed => {
+                    return Err(No(
+                        "pg_ddl_failed",
+                        json!({"step": "corpus-probe", "domain": spec.domain}),
+                    ));
+                }
+            }
         }
         let chk_out =
             run_ont_pg(s, c, &store_dir, spec, &["check-ddl"], 30_000).ok_or_else(|| {
@@ -5665,5 +5705,33 @@ mod pg_ddl_tests {
         assert_eq!(out, PgDdlOutcome::Activated);
         assert_eq!(c.rec["pg_ddl"]["status"], "activated");
         assert_eq!(c.rec["pg_ddl"]["domains"][0]["result"], "activated");
+    }
+
+    #[test]
+    fn corpus_help_distinguishes_ready_legacy_and_failure() {
+        assert!(matches!(
+            classify_corpus_help(Some(0), "usage: ont-pg-corpus check-ddl", ""),
+            CorpusDdlCap::Ready
+        ));
+        assert!(matches!(
+            classify_corpus_help(
+                Some(2),
+                "",
+                "ont-pg-corpus: usage: ont-pg-corpus sync-and-bench"
+            ),
+            CorpusDdlCap::Legacy
+        ));
+        assert!(matches!(
+            classify_corpus_help(Some(127), "", "not found"),
+            CorpusDdlCap::Failed
+        ));
+        assert!(matches!(
+            classify_corpus_help(None, "", ""),
+            CorpusDdlCap::Failed
+        ));
+        assert!(matches!(
+            classify_corpus_help(Some(2), "", "permission denied"),
+            CorpusDdlCap::Failed
+        ));
     }
 }
