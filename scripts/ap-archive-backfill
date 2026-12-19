@@ -69,6 +69,7 @@ def build_body(rec, agent, session):
 
 
 def existing_state(rid, env):
+    """Return ('absent', None) | ('present', state_or_None) | ('error', None) so read failures never fail-open."""
     try:
         proc = subprocess.run(
             ["ont", "get"],
@@ -79,18 +80,27 @@ def existing_state(rid, env):
             timeout=30,
         )
         out = json.loads(proc.stdout)
+        if not isinstance(out, dict):
+            return ("error", None)
+        if out.get("status") == "refused":
+            if out.get("code") == "unavailable":
+                return ("absent", None)
+            return ("error", None)
         if out.get("status") != "ok":
-            return None
-        objs = (out.get("result") or {}).get("objects") or []
+            return ("error", None)
+        objs = (out.get("result") or {}).get("objects")
+        if not isinstance(objs, list):
+            return ("error", None)
         if not objs:
-            return None
+            return ("absent", None)
         head = objs[0].get("head")
         obs = [ob for ob in objs[0].get("observations") or [] if isinstance(ob, dict) and ob.get("revision") == head]
         if not obs:
-            return None
-        return ((obs[0].get("fields") or {}).get("state") or {}).get("value")
+            return ("present", None)
+        st = ((obs[0].get("fields") or {}).get("state") or {}).get("value")
+        return ("present", st if isinstance(st, str) else None)
     except (OSError, subprocess.SubprocessError, ValueError):
-        return None
+        return ("error", None)
 
 
 def main(argv=None):
@@ -127,8 +137,12 @@ def main(argv=None):
         if args.dry_run:
             print(json.dumps({"id": rid, "state": latest[rid]["state"], "request_id_len": len(body["request_id"]), "params_keys": sorted(body["parameters"])}))
             continue
-        st_now = existing_state(rid, env)
-        if st_now is not None:
+        kind, st_now = existing_state(rid, env)
+        if kind == "error":
+            failed += 1
+            print(json.dumps({"id": rid, "status": "read_failed"}), file=sys.stderr)
+            continue
+        if kind == "present":
             if st_now == latest[rid]["state"]:
                 skipped_present += 1
                 print(json.dumps({"id": rid, "state": st_now, "outcome": "already_present"}))
