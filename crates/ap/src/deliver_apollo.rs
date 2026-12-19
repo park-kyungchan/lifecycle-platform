@@ -553,7 +553,7 @@ fn probe_pg_ddl_for_plan() -> Option<Value> {
         }));
     }
     let mut domains = serde_json::Map::new();
-    if let Ok(out) = std::process::Command::new(&ont)
+    match std::process::Command::new(&ont)
         .args([
             "pg",
             "check-ddl",
@@ -563,52 +563,95 @@ fn probe_pg_ddl_for_plan() -> Option<Value> {
             "work",
         ])
         .output()
-        && let Ok(parsed) = serde_json::from_slice::<Value>(&out.stdout)
     {
-        domains.insert("work".to_owned(), summarize_check_ddl(&parsed));
+        Ok(out) => match serde_json::from_slice::<Value>(&out.stdout) {
+            Ok(parsed) => {
+                domains.insert("work".to_owned(), summarize_check_ddl(&parsed));
+            }
+            Err(_) => {
+                domains.insert(
+                    "work".to_owned(),
+                    json!({"ok": false, "pg_ddl_pending": true, "error": "invalid_check_ddl_json"}),
+                );
+            }
+        },
+        Err(_) => {
+            domains.insert(
+                "work".to_owned(),
+                json!({"ok": false, "pg_ddl_pending": true, "error": "probe_failed"}),
+            );
+        }
     }
-    if let Ok(img_out) = std::process::Command::new("docker")
+    match std::process::Command::new("docker")
         .args(["inspect", "ap-pg", "--format", "{{.Config.Image}}"])
         .output()
-        && img_out.status.success()
     {
-        let img = String::from_utf8_lossy(&img_out.stdout).trim().to_owned();
-        if !img.is_empty()
-            && let Ok(out) = std::process::Command::new("docker")
-                .args([
-                    "run",
-                    "--rm",
-                    "--network",
-                    "none",
-                    "--user",
-                    "999:999",
-                    "-v",
-                    "/run/ap-pg/socket:/var/run/postgresql",
-                    "-v",
-                    &format!("{ont}:/usr/local/bin/ont:ro"),
-                    &img,
-                    "/usr/local/bin/ont",
-                    "pg",
-                    "check-ddl",
-                    "--pg-socket-dir",
-                    "/var/run/postgresql",
-                    "--pg-port",
-                    "5432",
-                    "--pg-database",
-                    "corpus",
-                    "--pg-user",
-                    "postgres",
-                    "--pg-schema",
-                    "corpus",
-                    "--domain",
-                    "corpus",
-                    "--reader-role",
-                    "corpus_reader",
-                ])
-                .output()
-            && let Ok(parsed) = serde_json::from_slice::<Value>(&out.stdout)
-        {
-            domains.insert("corpus".to_owned(), summarize_check_ddl(&parsed));
+        Ok(img_out) if img_out.status.success() => {
+            let img = String::from_utf8_lossy(&img_out.stdout).trim().to_owned();
+            if img.is_empty() {
+                domains.insert(
+                    "corpus".to_owned(),
+                    json!({"ok": false, "pg_ddl_pending": true, "error": "empty_pg_image"}),
+                );
+            } else {
+                match std::process::Command::new("docker")
+                    .args([
+                        "run",
+                        "--rm",
+                        "--network",
+                        "none",
+                        "--user",
+                        "999:999",
+                        "-v",
+                        "/run/ap-pg/socket:/var/run/postgresql",
+                        "-v",
+                        &format!("{ont}:/usr/local/bin/ont:ro"),
+                        &img,
+                        "/usr/local/bin/ont",
+                        "pg",
+                        "check-ddl",
+                        "--pg-socket-dir",
+                        "/var/run/postgresql",
+                        "--pg-port",
+                        "5432",
+                        "--pg-database",
+                        "corpus",
+                        "--pg-user",
+                        "postgres",
+                        "--pg-schema",
+                        "corpus",
+                        "--domain",
+                        "corpus",
+                        "--reader-role",
+                        "corpus_reader",
+                    ])
+                    .output()
+                {
+                    Ok(out) => match serde_json::from_slice::<Value>(&out.stdout) {
+                        Ok(parsed) => {
+                            domains.insert("corpus".to_owned(), summarize_check_ddl(&parsed));
+                        }
+                        Err(_) => {
+                            domains.insert(
+                                "corpus".to_owned(),
+                                json!({"ok": false, "pg_ddl_pending": true, "error": "invalid_check_ddl_json"}),
+                            );
+                        }
+                    },
+                    Err(_) => {
+                        domains.insert(
+                            "corpus".to_owned(),
+                            json!({"ok": false, "pg_ddl_pending": true, "error": "probe_failed"}),
+                        );
+                    }
+                }
+            }
+        }
+        _ => {
+            domains.insert(
+                "corpus".to_owned(),
+                json!({"ok": false, "pg_ddl_pending": true, "error": "docker_inspect_failed"}),
+            );
         }
     }
     Some(Value::Object(domains))

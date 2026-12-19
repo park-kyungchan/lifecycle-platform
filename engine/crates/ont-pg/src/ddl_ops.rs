@@ -1015,6 +1015,84 @@ pub fn check_ddl(target: &DdlTarget, opts: &CheckOptions) -> Result<Value, DdlEr
         if !trg_rows.rows.is_empty() {
             drift.push("hot_fields trigger still present in legacy state".to_string());
         }
+        // Verify legacy views, leaf indexes, and statistics exist and do NOT reference hot_fields.
+        let view_rows = conn
+            .query(
+                "SELECT c.relname, COALESCE(array_to_string(c.reloptions, ','), ''), pg_catalog.pg_get_viewdef(c.oid) \
+                 FROM pg_catalog.pg_class c \
+                 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE n.nspname = $1 AND c.relkind = 'v'",
+                &[PgParam::text(target.pg_schema.clone())],
+            )
+            .map_err(pg_err)?;
+        let mut live_views: BTreeMap<String, (String, String)> = BTreeMap::new();
+        for r in &view_rows.rows {
+            if let (Some(n), Some(o), Some(vd)) = (col_text(r, 0), col_text(r, 1), col_text(r, 2)) {
+                live_views.insert(n.to_string(), (o.to_string(), vd.to_string()));
+            }
+        }
+        for v in &views {
+            match live_views.get(v) {
+                None => drift.push(format!("missing legacy view {v}")),
+                Some((opts_s, vd)) => {
+                    if opts_s.contains("security_invoker=true") {
+                        drift.push(format!("legacy view {v} has security_invoker=true"));
+                    }
+                    if vd.contains("hot_fields") {
+                        drift.push(format!("legacy view {v} references hot_fields"));
+                    }
+                }
+            }
+        }
+        let specs = leaf_index_specs(&schema, &target.pg_schema, false).map_err(ref_err)?;
+        let idx_rows = conn
+            .query(
+                "SELECT ci.relname, ct.relname, ix.indisvalid, ix.indisready, pg_catalog.pg_get_indexdef(ci.oid) \
+                 FROM pg_catalog.pg_index ix \
+                 JOIN pg_catalog.pg_class ci ON ci.oid = ix.indexrelid \
+                 JOIN pg_catalog.pg_class ct ON ct.oid = ix.indrelid \
+                 JOIN pg_catalog.pg_namespace n ON n.oid = ci.relnamespace \
+                 WHERE n.nspname = $1 AND ci.relname LIKE 'idx\\_ont\\_%'",
+                &[PgParam::text(target.pg_schema.clone())],
+            )
+            .map_err(pg_err)?;
+        let mut live_idx: BTreeMap<String, (String, bool, bool, String)> = BTreeMap::new();
+        for r in &idx_rows.rows {
+            let name = col_text(r, 0).unwrap_or_default().to_string();
+            let tbl = col_text(r, 1).unwrap_or_default().to_string();
+            let valid = col_bool(r, 2).unwrap_or(false);
+            let ready = col_bool(r, 3).unwrap_or(false);
+            let def = col_text(r, 4).unwrap_or_default().to_string();
+            if tbl == "heads" {
+                drift.push(format!("parent index {name} on heads"));
+            }
+            if name.starts_with("idx_ont_s1_") || name.starts_with("idx_ont_r0_") {
+                drift.push(format!("leftover staged index {name}"));
+            }
+            live_idx.insert(name, (tbl, valid, ready, def));
+        }
+        for spec in &specs {
+            match live_idx.get(&spec.canonical_name) {
+                None => drift.push(format!("missing legacy index {}", spec.canonical_name)),
+                Some((tbl, valid, ready, def)) => {
+                    if tbl != &spec.leaf_part || !valid || !ready {
+                        drift.push(format!(
+                            "legacy index {} invalid/misattached (tbl={tbl}, valid={valid}, ready={ready})",
+                            spec.canonical_name
+                        ));
+                    }
+                    if !def.contains("USING btree")
+                        || !def.contains("NOT retracted")
+                        || def.contains("hot_fields")
+                    {
+                        drift.push(format!(
+                            "legacy index {} def mismatch: {def}",
+                            spec.canonical_name
+                        ));
+                    }
+                }
+            }
+        }
     } else {
         if phase != "active" {
             drift.push(format!("phase={phase} (expected active)"));
@@ -1791,6 +1869,13 @@ fn refresh_ddl_locked(
             }
             // Catch any rows inserted concurrently below cursor with hot_fields IS NULL.
             loop {
+                conn.batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED")
+                    .map_err(pg_err)?;
+                conn.batch_execute(&format!(
+                    "SET LOCAL lock_timeout = {}",
+                    opts.lock_timeout_ms
+                ))
+                .map_err(pg_err)?;
                 let r = conn
                     .query(
                         &format!(
@@ -1804,6 +1889,7 @@ fn refresh_ddl_locked(
                         &[PgParam::int8(opts.batch_size as i64)],
                     )
                     .map_err(pg_err)?;
+                conn.commit().map_err(pg_err)?;
                 if r.rows.is_empty() {
                     break;
                 }
@@ -1814,6 +1900,13 @@ fn refresh_ddl_locked(
             }
         } else {
             loop {
+                conn.batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED")
+                    .map_err(pg_err)?;
+                conn.batch_execute(&format!(
+                    "SET LOCAL lock_timeout = {}",
+                    opts.lock_timeout_ms
+                ))
+                .map_err(pg_err)?;
                 let r = conn
                     .query(
                         &format!(
@@ -1827,6 +1920,7 @@ fn refresh_ddl_locked(
                         &[PgParam::int8(opts.batch_size as i64)],
                     )
                     .map_err(pg_err)?;
+                conn.commit().map_err(pg_err)?;
                 if r.rows.is_empty() {
                     break;
                 }
