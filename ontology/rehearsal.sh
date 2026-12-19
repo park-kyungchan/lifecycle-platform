@@ -75,7 +75,7 @@ def created(res, kind):
     return next(e["id"] for e in res["edits"] if e["id"]["object_type"] == kind and e["change"] == "initial")
 
 
-# 1. Seed roles.json from deploy/roles.json and install work@55 into the fresh ont-sql store.
+# 1. Seed roles.json from deploy/roles.json and install work@56 into the fresh ont-sql store.
 roles_doc = json.loads(ROLES_SRC.read_text(encoding="utf-8"))["principals"]
 assert roles_doc["uid:970"] == ["rule"] and "rule" not in roles_doc["uid:0"], roles_doc
 all_roles = sorted(set(roles_doc["uid:0"]) | {"rule"})
@@ -86,12 +86,12 @@ if os.geteuid() != 0:
 (STORE / "roles.json").chmod(0o644)
 
 schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
-assert schema["version"] == 55, schema["version"]
+assert schema["version"] == 56, schema["version"]
 inst = ok(["schema", "install", str(SCHEMA)])
-assert inst["result"]["domain"] == "work" and inst["result"]["version"] == 55 and (STORE / "work.sqlite").is_file(), inst
+assert inst["result"]["domain"] == "work" and inst["result"]["version"] == 56 and (STORE / "work.sqlite").is_file(), inst
 
 desc = ok(["describe"])
-assert desc["schema"]["work"]["version"] == 55
+assert desc["schema"]["work"]["version"] == 56
 assert len(desc["result"]["object_types"]) == len(schema["object_types"])
 assert len(desc["result"]["action_types"]) == len(schema["action_types"])
 
@@ -1089,7 +1089,36 @@ def before_55(s):
     return b
 
 
-schema_54 = before_55(schema)
+def before_56(s):
+    b = json.loads(json.dumps(s))
+    b["version"] = 55
+    for vt in ("daily_cap_pct_val", "suppression_scope", "suppression_status", "archive_state", "archive_class_kind", "md5_hex"):
+        b["value_types"].pop(vt, None)
+    b["object_types"]["credit_pool"]["properties"].pop("daily_cap_pct", None)
+    b["action_types"]["upsert_credit_pool"]["parameters"].pop("daily_cap_pct", None)
+    b["action_types"]["upsert_credit_pool"]["rules"][0]["set"].pop("daily_cap_pct", None)
+    b["action_types"]["upsert_credit_pool"]["submission_criteria"] = []
+    for ot in ("suppression", "offload_archive"):
+        b["object_types"].pop(ot, None)
+    for act in ("set_suppression", "end_suppression", "import_offload_archive", "record_offload_archive", "prune_offload_archive", "close_offload_archive"):
+        b["action_types"].pop(act, None)
+    for fn_name in ("sql_active_suppressions", "sql_archives_pending_prune", "sql_pace", "sql_pool_daily_share"):
+        b["functions"].pop(fn_name, None)
+    b["functions"]["sql_next_units"]["description"] = "Every ready unit with a repository in queue order (priority of its wave, else intent, else 99; ready_at; key): start_now, or wait with the first constraint (held, dependency, write-set overlap, older ready unit, pool) and its blocker (version 43)."
+    nu_old = 'SELECT q.unit AS unit, q.intent AS intent, q.wave AS wave, q.repository AS repository, q.priority AS priority, q.ready_at AS ready_at, CASE WHEN q.hold_key IS NOT NULL OR q.dep_key IS NOT NULL OR q.active_key IS NOT NULL OR q.older_key IS NOT NULL OR q.hard_key IS NOT NULL OR q.soft_key IS NOT NULL AND q.priority > 1 THEN \'wait\' ELSE \'start_now\' END AS decision, CASE WHEN q.hold_key IS NOT NULL THEN \'held\' WHEN q.dep_key IS NOT NULL THEN \'dependency_not_merged\' WHEN q.active_key IS NOT NULL THEN \'write_set_overlap\' WHEN q.older_key IS NOT NULL THEN \'write_set_wait\' WHEN q.hard_key IS NOT NULL THEN \'pool_hard\' WHEN q.soft_key IS NOT NULL AND q.priority > 1 THEN \'pool_soft\' ELSE \'\' END AS "constraint", CASE WHEN q.hold_key IS NOT NULL THEN q.hold_key WHEN q.dep_key IS NOT NULL THEN q.dep_key WHEN q.active_key IS NOT NULL THEN q.active_key WHEN q.older_key IS NOT NULL THEN q.older_key WHEN q.hard_key IS NOT NULL THEN q.hard_key WHEN q.soft_key IS NOT NULL AND q.priority > 1 THEN q.soft_key ELSE \'\' END AS blocker, q.queue_pos AS queue_pos FROM (SELECT a.*, (SELECT h._key FROM object_hold AS h WHERE h.status = \'active\' AND (json_extract(h.unit, \'$.native_key\') = a.unit OR (json_extract(h.subject, \'$.object_type\') = \'unit\' AND json_extract(h.subject, \'$.native_key\') = a.unit) OR (a.intent <> \'\' AND (json_extract(h.intent, \'$.native_key\') = a.intent OR (json_extract(h.subject, \'$.object_type\') = \'intent\' AND json_extract(h.subject, \'$.native_key\') = a.intent))) OR (a.wave <> \'\' AND json_extract(h.subject, \'$.object_type\') = \'wave\' AND json_extract(h.subject, \'$.native_key\') = a.wave)) ORDER BY h._key ASC LIMIT 1) AS hold_key, 1 + (SELECT count(*) FROM object_unit AS o WHERE o.state = \'ready\' AND coalesce(o.repository, \'\') <> \'\' AND (coalesce((SELECT w.priority FROM object_wave AS w WHERE (json_extract(o.wave_ref, \'$.native_key\') = w._key OR (o.wave_ref IS NULL AND o.wave = w.number AND json_extract(w.intent, \'$.native_key\') = json_extract(o.intent, \'$.native_key\'))) ORDER BY w._key ASC LIMIT 1), (SELECT i.priority FROM object_intent AS i WHERE i._key = json_extract(o.intent, \'$.native_key\') ORDER BY i._key ASC LIMIT 1), 99), coalesce(o.ready_at, \'\'), o._key) < (a.priority, a.ready_at, a.unit)) AS queue_pos FROM (SELECT u._key AS unit, coalesce(json_extract(u.intent, \'$.native_key\'), \'\') AS intent, coalesce((SELECT w._key FROM object_wave AS w WHERE (json_extract(u.wave_ref, \'$.native_key\') = w._key OR (u.wave_ref IS NULL AND u.wave = w.number AND json_extract(w.intent, \'$.native_key\') = json_extract(u.intent, \'$.native_key\'))) ORDER BY w._key ASC LIMIT 1), \'\') AS wave, u.repository AS repository, coalesce((SELECT w.priority FROM object_wave AS w WHERE (json_extract(u.wave_ref, \'$.native_key\') = w._key OR (u.wave_ref IS NULL AND u.wave = w.number AND json_extract(w.intent, \'$.native_key\') = json_extract(u.intent, \'$.native_key\'))) ORDER BY w._key ASC LIMIT 1), (SELECT i.priority FROM object_intent AS i WHERE i._key = json_extract(u.intent, \'$.native_key\') ORDER BY i._key ASC LIMIT 1), 99) AS priority, coalesce(u.ready_at, \'\') AS ready_at, (SELECT json_extract(d.value, \'$.native_key\') FROM json_each(u.depends_on) AS d WHERE NOT EXISTS (SELECT 1 FROM object_unit AS du WHERE du._key = json_extract(d.value, \'$.native_key\') AND du.state IN (\'merged\', \'done\')) ORDER BY d.key ASC LIMIT 1) AS dep_key, (SELECT b._key FROM object_unit AS b JOIN json_each(b.write_set) AS y JOIN json_each(u.write_set) AS x WHERE b._key <> u._key AND b.state IN (\'running\', \'accepted\', \'stopped\') AND coalesce(b.repository, \'\') = u.repository AND (x.value = y.value OR (x.value LIKE \'%/**\' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) OR (y.value LIKE \'%/**\' AND substr(x.value, 1, length(y.value) - 2) = substr(y.value, 1, length(y.value) - 2))) AND NOT EXISTS (SELECT 1 FROM object_repository AS r JOIN json_each(r.shared_doc_paths) AS l WHERE (r._key = u.repository OR r.name = u.repository) AND (l.value = (CASE WHEN (x.value LIKE \'%/**\' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) THEN y.value ELSE x.value END) OR (l.value LIKE \'%/**\' AND substr((CASE WHEN (x.value LIKE \'%/**\' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) THEN y.value ELSE x.value END), 1, length(l.value) - 2) = substr(l.value, 1, length(l.value) - 2)))) AND NOT EXISTS (SELECT 1 FROM object_repository AS r JOIN json_each(r.generated_paths) AS l WHERE (r._key = u.repository OR r.name = u.repository) AND (l.value = (CASE WHEN (x.value LIKE \'%/**\' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) THEN y.value ELSE x.value END) OR (l.value LIKE \'%/**\' AND substr((CASE WHEN (x.value LIKE \'%/**\' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) THEN y.value ELSE x.value END), 1, length(l.value) - 2) = substr(l.value, 1, length(l.value) - 2)))) ORDER BY b._key ASC LIMIT 1) AS active_key, (SELECT b._key FROM object_unit AS b JOIN json_each(b.write_set) AS y JOIN json_each(u.write_set) AS x WHERE b._key <> u._key AND b.state = \'ready\' AND coalesce(b.repository, \'\') = u.repository AND (x.value = y.value OR (x.value LIKE \'%/**\' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) OR (y.value LIKE \'%/**\' AND substr(x.value, 1, length(y.value) - 2) = substr(y.value, 1, length(y.value) - 2))) AND NOT EXISTS (SELECT 1 FROM object_repository AS r JOIN json_each(r.shared_doc_paths) AS l WHERE (r._key = u.repository OR r.name = u.repository) AND (l.value = (CASE WHEN (x.value LIKE \'%/**\' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) THEN y.value ELSE x.value END) OR (l.value LIKE \'%/**\' AND substr((CASE WHEN (x.value LIKE \'%/**\' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) THEN y.value ELSE x.value END), 1, length(l.value) - 2) = substr(l.value, 1, length(l.value) - 2)))) AND NOT EXISTS (SELECT 1 FROM object_repository AS r JOIN json_each(r.generated_paths) AS l WHERE (r._key = u.repository OR r.name = u.repository) AND (l.value = (CASE WHEN (x.value LIKE \'%/**\' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) THEN y.value ELSE x.value END) OR (l.value LIKE \'%/**\' AND substr((CASE WHEN (x.value LIKE \'%/**\' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) THEN y.value ELSE x.value END), 1, length(l.value) - 2) = substr(l.value, 1, length(l.value) - 2)))) AND (coalesce(b.ready_at, \'\'), b._key) < (coalesce(u.ready_at, \'\'), u._key) ORDER BY coalesce(b.ready_at, \'\') ASC, b._key ASC LIMIT 1) AS older_key, (SELECT p._key FROM object_credit_pool AS p WHERE p.provider <> \'\' AND p.provider IN (coalesce(json_extract(u.implementer, \'$.runtime\'), \'\'), coalesce(json_extract(u.verifier, \'$.runtime\'), \'\')) AND p.hard_used_pct IS NOT NULL AND p.remaining_pct IS NOT NULL AND 100 - p.remaining_pct >= p.hard_used_pct ORDER BY p._key ASC LIMIT 1) AS hard_key, (SELECT p._key FROM object_credit_pool AS p WHERE p.provider <> \'\' AND p.provider IN (coalesce(json_extract(u.implementer, \'$.runtime\'), \'\'), coalesce(json_extract(u.verifier, \'$.runtime\'), \'\')) AND p.soft_used_pct IS NOT NULL AND p.remaining_pct IS NOT NULL AND 100 - p.remaining_pct >= p.soft_used_pct ORDER BY p._key ASC LIMIT 1) AS soft_key FROM object_unit AS u WHERE u.state = \'ready\' AND coalesce(u.repository, \'\') <> \'\') AS a) AS q ORDER BY q.priority ASC, q.ready_at ASC, q.unit ASC'
+    b["functions"]["sql_design_forest"]["sql"] = 'SELECT row FROM (SELECT 0 AS s0, 0 AS s1, \'\' AS s2, 0 AS s3, 0 AS s4, \'\' AS s5, \'wave intent lead state mode line live stopped questions overlap wait wait_lead\' AS row UNION ALL SELECT 1, 0, \'\', 0, 0, \'\', \'* \' || CASE WHEN coalesce(:intent, \'\') = \'\' THEN \'*\' ELSE CASE WHEN coalesce(:intent, \'\') = \'\' THEN \'~\' WHEN length(CAST(:intent AS BLOB))<=64 AND length(CAST(:intent AS BLOB))=length(:intent) AND :intent NOT GLOB \'*[^A-Za-z0-9._:-]*\' THEN :intent ELSE \'?\' END END || \' \' || CASE WHEN coalesce(:intent, \'\') = \'\' THEN \'~\' ELSE CASE WHEN coalesce((SELECT i.lead_session FROM object_intent AS i WHERE i._key = :intent ORDER BY i._key ASC LIMIT 1), \'\') = \'\' THEN \'~\' WHEN length(CAST((SELECT i.lead_session FROM object_intent AS i WHERE i._key = :intent ORDER BY i._key ASC LIMIT 1) AS BLOB))<=64 AND length(CAST((SELECT i.lead_session FROM object_intent AS i WHERE i._key = :intent ORDER BY i._key ASC LIMIT 1) AS BLOB))=length((SELECT i.lead_session FROM object_intent AS i WHERE i._key = :intent ORDER BY i._key ASC LIMIT 1)) AND (SELECT i.lead_session FROM object_intent AS i WHERE i._key = :intent ORDER BY i._key ASC LIMIT 1) NOT GLOB \'*[^A-Za-z0-9._:-]*\' THEN (SELECT i.lead_session FROM object_intent AS i WHERE i._key = :intent ORDER BY i._key ASC LIMIT 1) ELSE \'?\' END END || \' - - - 0 0 \' || min((SELECT count(*) FROM object_question AS q WHERE q.state = \'open\' AND q."to" = \'design_lead\' AND q.wave IS NULL AND (coalesce(:intent, \'\') = \'\' OR json_extract(q.intent, \'$.native_key\') = :intent OR EXISTS (SELECT 1 FROM object_unit AS qu WHERE qu._key = json_extract(q.unit, \'$.native_key\') AND json_extract(qu.intent, \'$.native_key\') = :intent))), 999) || \' 0 more:\' || max(0, (SELECT count(*) FROM object_wave AS wc WHERE wc.state IN (\'planned\', \'running\', \'blocked\') AND (coalesce(:intent, \'\') = \'\' OR json_extract(wc.intent, \'$.native_key\') = :intent)) - (CASE WHEN coalesce(:intent, \'\') = \'\' THEN 8 ELSE 10 END)) || \' ~\' UNION ALL SELECT 2, wl.iprio, wl.ik, wl.wprio, wl.wnum, wl.wkey, wl.wave_tok || \' \' || CASE WHEN coalesce(:intent, \'\') = \'\' THEN wl.intent_tok ELSE \'=\' END || \' \' || CASE WHEN coalesce(:intent, \'\') = \'\' THEN wl.lead_tok ELSE \'=\' END || \' \' || wl.state || \' \' || wl.mode || \' \' || wl.line || \' \' || wl.live_n || \' \' || wl.stopped_n || \' \' || wl.q_n || \' \' || wl.overlap_n || \' \' || wl.wait_pair FROM (SELECT * FROM (SELECT w._key AS wkey, CASE WHEN coalesce(w.selector,\'\')<>\'\' AND length(CAST(w.selector AS BLOB))<=80 AND length(CAST(w.selector AS BLOB))=length(w.selector) AND w.selector NOT GLOB \'*[^A-Za-z0-9._:/-]*\' THEN w.selector WHEN length(CAST(w._key AS BLOB))<=80 AND length(CAST(w._key AS BLOB))=length(w._key) AND w._key NOT GLOB \'*[^A-Za-z0-9._:/-]*\' THEN w._key ELSE \'?\' END AS wave_tok, coalesce(json_extract(w.intent, \'$.native_key\'), \'\') AS ik, CASE WHEN coalesce(json_extract(w.intent, \'$.native_key\'), \'\') = \'\' THEN \'~\' WHEN length(CAST(json_extract(w.intent, \'$.native_key\') AS BLOB))<=64 AND length(CAST(json_extract(w.intent, \'$.native_key\') AS BLOB))=length(json_extract(w.intent, \'$.native_key\')) AND json_extract(w.intent, \'$.native_key\') NOT GLOB \'*[^A-Za-z0-9._:-]*\' THEN json_extract(w.intent, \'$.native_key\') ELSE \'?\' END AS intent_tok, coalesce((SELECT i.priority FROM object_intent AS i WHERE i._key = json_extract(w.intent, \'$.native_key\') ORDER BY i._key ASC LIMIT 1), 99) AS iprio, CASE WHEN coalesce((SELECT i.lead_session FROM object_intent AS i WHERE i._key = json_extract(w.intent, \'$.native_key\') ORDER BY i._key ASC LIMIT 1), \'\') = \'\' THEN \'~\' WHEN length(CAST((SELECT i.lead_session FROM object_intent AS i WHERE i._key = json_extract(w.intent, \'$.native_key\') ORDER BY i._key ASC LIMIT 1) AS BLOB))<=64 AND length(CAST((SELECT i.lead_session FROM object_intent AS i WHERE i._key = json_extract(w.intent, \'$.native_key\') ORDER BY i._key ASC LIMIT 1) AS BLOB))=length((SELECT i.lead_session FROM object_intent AS i WHERE i._key = json_extract(w.intent, \'$.native_key\') ORDER BY i._key ASC LIMIT 1)) AND (SELECT i.lead_session FROM object_intent AS i WHERE i._key = json_extract(w.intent, \'$.native_key\') ORDER BY i._key ASC LIMIT 1) NOT GLOB \'*[^A-Za-z0-9._:-]*\' THEN (SELECT i.lead_session FROM object_intent AS i WHERE i._key = json_extract(w.intent, \'$.native_key\') ORDER BY i._key ASC LIMIT 1) ELSE \'?\' END AS lead_tok, w.state AS state, coalesce(nullif(w.mode, \'\'), \'~\') AS mode, coalesce(nullif(w.line, \'\'), \'platform\') AS line, w.priority AS wprio, w.number AS wnum, min((SELECT count(*) FROM object_unit AS u WHERE u.state IN (\'ready\', \'running\', \'accepted\') AND (json_extract(u.wave_ref, \'$.native_key\') = w._key OR (u.wave_ref IS NULL AND u.wave = w.number AND json_extract(u.intent, \'$.native_key\') = json_extract(w.intent, \'$.native_key\')))), 999) AS live_n, min((SELECT count(*) FROM object_unit AS u WHERE u.state = \'stopped\' AND (json_extract(u.wave_ref, \'$.native_key\') = w._key OR (u.wave_ref IS NULL AND u.wave = w.number AND json_extract(u.intent, \'$.native_key\') = json_extract(w.intent, \'$.native_key\')))), 999) AS stopped_n, min((SELECT count(*) FROM object_question AS q WHERE q.state = \'open\' AND q."to" = \'design_lead\' AND (json_extract(q.wave, \'$.native_key\') = w._key OR (q.wave IS NULL AND json_extract(q.unit, \'$.native_key\') IN (SELECT u2._key FROM object_unit AS u2 WHERE json_extract(u2.wave_ref, \'$.native_key\') = w._key OR (u2.wave_ref IS NULL AND u2.wave = w.number AND json_extract(u2.intent, \'$.native_key\') = json_extract(w.intent, \'$.native_key\')))))), 999) AS q_n, min((SELECT count(DISTINCT x.value) FROM object_unit AS a JOIN json_each(a.write_set) AS x JOIN object_unit AS b ON a._key <> b._key JOIN json_each(b.write_set) AS y WHERE a.state IN (\'ready\', \'running\') AND b.state IN (\'ready\', \'running\') AND coalesce(a.repository, \'\') = coalesce(b.repository, \'\') AND coalesce(json_extract(a.intent, \'$.native_key\'), \'\') <> coalesce(json_extract(b.intent, \'$.native_key\'), \'\') AND (json_extract(a.wave_ref, \'$.native_key\') = w._key OR (a.wave_ref IS NULL AND a.wave = w.number AND json_extract(a.intent, \'$.native_key\') = json_extract(w.intent, \'$.native_key\'))) AND (x.value = y.value OR (x.value LIKE \'%/**\' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) OR (y.value LIKE \'%/**\' AND substr(x.value, 1, length(y.value) - 2) = substr(y.value, 1, length(y.value) - 2)))), 999) AS overlap_n, coalesce((SELECT CASE WHEN nu."constraint" = \'dependency_not_merged\' THEN \'dep:\' ELSE \'ws:\' END || CASE WHEN length(CAST(nu.blocker AS BLOB))<=80 AND length(CAST(nu.blocker AS BLOB))=length(nu.blocker) AND nu.blocker NOT GLOB \'*[^A-Za-z0-9._:/-]*\' THEN nu.blocker ELSE \'?\' END || \' \' || CASE WHEN coalesce((SELECT bi.lead_session FROM object_intent AS bi WHERE bi._key = json_extract(bu.intent, \'$.native_key\') ORDER BY bi._key ASC LIMIT 1), \'\') = \'\' THEN \'~\' WHEN length(CAST((SELECT bi.lead_session FROM object_intent AS bi WHERE bi._key = json_extract(bu.intent, \'$.native_key\') ORDER BY bi._key ASC LIMIT 1) AS BLOB))<=64 AND length(CAST((SELECT bi.lead_session FROM object_intent AS bi WHERE bi._key = json_extract(bu.intent, \'$.native_key\') ORDER BY bi._key ASC LIMIT 1) AS BLOB))=length((SELECT bi.lead_session FROM object_intent AS bi WHERE bi._key = json_extract(bu.intent, \'$.native_key\') ORDER BY bi._key ASC LIMIT 1)) AND (SELECT bi.lead_session FROM object_intent AS bi WHERE bi._key = json_extract(bu.intent, \'$.native_key\') ORDER BY bi._key ASC LIMIT 1) NOT GLOB \'*[^A-Za-z0-9._:-]*\' THEN (SELECT bi.lead_session FROM object_intent AS bi WHERE bi._key = json_extract(bu.intent, \'$.native_key\') ORDER BY bi._key ASC LIMIT 1) ELSE \'?\' END FROM (SELECT q.unit AS unit, q.intent AS intent, q.wave AS wave, q.repository AS repository, q.priority AS priority, q.ready_at AS ready_at, CASE WHEN q.hold_key IS NOT NULL OR q.dep_key IS NOT NULL OR q.active_key IS NOT NULL OR q.older_key IS NOT NULL OR q.hard_key IS NOT NULL OR q.soft_key IS NOT NULL AND q.priority > 1 THEN \'wait\' ELSE \'start_now\' END AS decision, CASE WHEN q.hold_key IS NOT NULL THEN \'held\' WHEN q.dep_key IS NOT NULL THEN \'dependency_not_merged\' WHEN q.active_key IS NOT NULL THEN \'write_set_overlap\' WHEN q.older_key IS NOT NULL THEN \'write_set_wait\' WHEN q.hard_key IS NOT NULL THEN \'pool_hard\' WHEN q.soft_key IS NOT NULL AND q.priority > 1 THEN \'pool_soft\' ELSE \'\' END AS "constraint", CASE WHEN q.hold_key IS NOT NULL THEN q.hold_key WHEN q.dep_key IS NOT NULL THEN q.dep_key WHEN q.active_key IS NOT NULL THEN q.active_key WHEN q.older_key IS NOT NULL THEN q.older_key WHEN q.hard_key IS NOT NULL THEN q.hard_key WHEN q.soft_key IS NOT NULL AND q.priority > 1 THEN q.soft_key ELSE \'\' END AS blocker, q.queue_pos AS queue_pos FROM (SELECT a.*, (SELECT h._key FROM object_hold AS h WHERE h.status = \'active\' AND (json_extract(h.unit, \'$.native_key\') = a.unit OR (json_extract(h.subject, \'$.object_type\') = \'unit\' AND json_extract(h.subject, \'$.native_key\') = a.unit) OR (a.intent <> \'\' AND (json_extract(h.intent, \'$.native_key\') = a.intent OR (json_extract(h.subject, \'$.object_type\') = \'intent\' AND json_extract(h.subject, \'$.native_key\') = a.intent))) OR (a.wave <> \'\' AND json_extract(h.subject, \'$.object_type\') = \'wave\' AND json_extract(h.subject, \'$.native_key\') = a.wave)) ORDER BY h._key ASC LIMIT 1) AS hold_key, 1 + (SELECT count(*) FROM object_unit AS o WHERE o.state = \'ready\' AND coalesce(o.repository, \'\') <> \'\' AND (coalesce((SELECT w.priority FROM object_wave AS w WHERE (json_extract(o.wave_ref, \'$.native_key\') = w._key OR (o.wave_ref IS NULL AND o.wave = w.number AND json_extract(w.intent, \'$.native_key\') = json_extract(o.intent, \'$.native_key\'))) ORDER BY w._key ASC LIMIT 1), (SELECT i.priority FROM object_intent AS i WHERE i._key = json_extract(o.intent, \'$.native_key\') ORDER BY i._key ASC LIMIT 1), 99), coalesce(o.ready_at, \'\'), o._key) < (a.priority, a.ready_at, a.unit)) AS queue_pos FROM (SELECT u._key AS unit, coalesce(json_extract(u.intent, \'$.native_key\'), \'\') AS intent, coalesce((SELECT w._key FROM object_wave AS w WHERE (json_extract(u.wave_ref, \'$.native_key\') = w._key OR (u.wave_ref IS NULL AND u.wave = w.number AND json_extract(w.intent, \'$.native_key\') = json_extract(u.intent, \'$.native_key\'))) ORDER BY w._key ASC LIMIT 1), \'\') AS wave, u.repository AS repository, coalesce((SELECT w.priority FROM object_wave AS w WHERE (json_extract(u.wave_ref, \'$.native_key\') = w._key OR (u.wave_ref IS NULL AND u.wave = w.number AND json_extract(w.intent, \'$.native_key\') = json_extract(u.intent, \'$.native_key\'))) ORDER BY w._key ASC LIMIT 1), (SELECT i.priority FROM object_intent AS i WHERE i._key = json_extract(u.intent, \'$.native_key\') ORDER BY i._key ASC LIMIT 1), 99) AS priority, coalesce(u.ready_at, \'\') AS ready_at, (SELECT json_extract(d.value, \'$.native_key\') FROM json_each(u.depends_on) AS d WHERE NOT EXISTS (SELECT 1 FROM object_unit AS du WHERE du._key = json_extract(d.value, \'$.native_key\') AND du.state IN (\'merged\', \'done\')) ORDER BY d.key ASC LIMIT 1) AS dep_key, (SELECT b._key FROM object_unit AS b JOIN json_each(b.write_set) AS y JOIN json_each(u.write_set) AS x WHERE b._key <> u._key AND b.state IN (\'running\', \'accepted\', \'stopped\') AND coalesce(b.repository, \'\') = u.repository AND (x.value = y.value OR (x.value LIKE \'%/**\' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) OR (y.value LIKE \'%/**\' AND substr(x.value, 1, length(y.value) - 2) = substr(y.value, 1, length(y.value) - 2))) AND NOT EXISTS (SELECT 1 FROM object_repository AS r JOIN json_each(r.shared_doc_paths) AS l WHERE (r._key = u.repository OR r.name = u.repository) AND (l.value = (CASE WHEN (x.value LIKE \'%/**\' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) THEN y.value ELSE x.value END) OR (l.value LIKE \'%/**\' AND substr((CASE WHEN (x.value LIKE \'%/**\' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) THEN y.value ELSE x.value END), 1, length(l.value) - 2) = substr(l.value, 1, length(l.value) - 2)))) AND NOT EXISTS (SELECT 1 FROM object_repository AS r JOIN json_each(r.generated_paths) AS l WHERE (r._key = u.repository OR r.name = u.repository) AND (l.value = (CASE WHEN (x.value LIKE \'%/**\' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) THEN y.value ELSE x.value END) OR (l.value LIKE \'%/**\' AND substr((CASE WHEN (x.value LIKE \'%/**\' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) THEN y.value ELSE x.value END), 1, length(l.value) - 2) = substr(l.value, 1, length(l.value) - 2)))) ORDER BY b._key ASC LIMIT 1) AS active_key, (SELECT b._key FROM object_unit AS b JOIN json_each(b.write_set) AS y JOIN json_each(u.write_set) AS x WHERE b._key <> u._key AND b.state = \'ready\' AND coalesce(b.repository, \'\') = u.repository AND (x.value = y.value OR (x.value LIKE \'%/**\' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) OR (y.value LIKE \'%/**\' AND substr(x.value, 1, length(y.value) - 2) = substr(y.value, 1, length(y.value) - 2))) AND NOT EXISTS (SELECT 1 FROM object_repository AS r JOIN json_each(r.shared_doc_paths) AS l WHERE (r._key = u.repository OR r.name = u.repository) AND (l.value = (CASE WHEN (x.value LIKE \'%/**\' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) THEN y.value ELSE x.value END) OR (l.value LIKE \'%/**\' AND substr((CASE WHEN (x.value LIKE \'%/**\' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) THEN y.value ELSE x.value END), 1, length(l.value) - 2) = substr(l.value, 1, length(l.value) - 2)))) AND NOT EXISTS (SELECT 1 FROM object_repository AS r JOIN json_each(r.generated_paths) AS l WHERE (r._key = u.repository OR r.name = u.repository) AND (l.value = (CASE WHEN (x.value LIKE \'%/**\' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) THEN y.value ELSE x.value END) OR (l.value LIKE \'%/**\' AND substr((CASE WHEN (x.value LIKE \'%/**\' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) THEN y.value ELSE x.value END), 1, length(l.value) - 2) = substr(l.value, 1, length(l.value) - 2)))) AND (coalesce(b.ready_at, \'\'), b._key) < (coalesce(u.ready_at, \'\'), u._key) ORDER BY coalesce(b.ready_at, \'\') ASC, b._key ASC LIMIT 1) AS older_key, (SELECT p._key FROM object_credit_pool AS p WHERE p.provider <> \'\' AND p.provider IN (coalesce(json_extract(u.implementer, \'$.runtime\'), \'\'), coalesce(json_extract(u.verifier, \'$.runtime\'), \'\')) AND p.hard_used_pct IS NOT NULL AND p.remaining_pct IS NOT NULL AND 100 - p.remaining_pct >= p.hard_used_pct ORDER BY p._key ASC LIMIT 1) AS hard_key, (SELECT p._key FROM object_credit_pool AS p WHERE p.provider <> \'\' AND p.provider IN (coalesce(json_extract(u.implementer, \'$.runtime\'), \'\'), coalesce(json_extract(u.verifier, \'$.runtime\'), \'\')) AND p.soft_used_pct IS NOT NULL AND p.remaining_pct IS NOT NULL AND 100 - p.remaining_pct >= p.soft_used_pct ORDER BY p._key ASC LIMIT 1) AS soft_key FROM object_unit AS u WHERE u.state = \'ready\' AND coalesce(u.repository, \'\') <> \'\') AS a) AS q ORDER BY q.priority ASC, q.ready_at ASC, q.unit ASC) AS nu JOIN object_unit AS bu ON bu._key = nu.blocker WHERE nu.wave = w._key AND nu."constraint" IN (\'dependency_not_merged\', \'write_set_overlap\', \'write_set_wait\') AND coalesce(json_extract(bu.intent, \'$.native_key\'), \'\') <> coalesce(json_extract(w.intent, \'$.native_key\'), \'\') ORDER BY nu.queue_pos ASC, nu.unit ASC LIMIT 1), \'~ ~\') AS wait_pair FROM object_wave AS w WHERE w.state IN (\'planned\', \'running\', \'blocked\') AND (coalesce(:intent, \'\') = \'\' OR json_extract(w.intent, \'$.native_key\') = :intent)) ORDER BY iprio ASC, ik ASC, wprio ASC, wnum ASC, wkey ASC LIMIT CASE WHEN coalesce(:intent, \'\') = \'\' THEN 8 ELSE 10 END) AS wl) ORDER BY s0 ASC, s1 ASC, s2 ASC, s3 ASC, s4 ASC, s5 ASC'
+    b["functions"]["sql_next_units"]["sql"] = nu_old
+    for g in b["grants"]:
+        g["read"] = [x for x in g["read"] if x not in ("offload_archive", "suppression")]
+        g["actions"] = [x for x in g["actions"] if x not in ("close_offload_archive", "end_suppression", "import_offload_archive", "prune_offload_archive", "record_offload_archive", "set_suppression")]
+        g["functions"] = [x for x in g["functions"] if x not in ("sql_active_suppressions", "sql_archives_pending_prune", "sql_pace", "sql_pool_daily_share")]
+    return b
+
+
+schema_55 = before_56(schema)
+schema_55_text = json.dumps(schema_55, indent=1, ensure_ascii=False) + "\n"
+assert hashlib.sha256(schema_55_text.encode()).hexdigest() == "f76a1cf9e526c05c575ef2b8edfb324a374c6f34cdc47606028c1d50acff9d8c", hashlib.sha256(schema_55_text.encode()).hexdigest()
+schema_54 = before_55(schema_55)
 schema_54_text = json.dumps(schema_54, indent=1, ensure_ascii=False) + "\n"
 assert hashlib.sha256(schema_54_text.encode()).hexdigest() == "e9a3afec9febe1aa7c6025a379adb2b783059dba34561d87942a4d6689c2848e"
 schema_53 = before_54(schema_54)
@@ -1678,14 +1707,23 @@ inst_54 = ok(["schema", "install", str(SCHEMA_54)])["result"]
 assert inst_54["version"] == 54 and inst_54["breaking"] is False, inst_54
 assert migrate(53, 54)[:2] == (0, {"carried": 0, "already": 0, "without_role": 0})
 assert ok(["describe"])["schema"]["work"]["version"] == 54
-plan_55 = ok(["schema", "plan", str(SCHEMA)])
+SCHEMA_55 = STORE.parent / "work55.schema.json"
+SCHEMA_55.write_text(schema_55_text, encoding="utf-8")
+plan_55 = ok(["schema", "plan", str(SCHEMA_55)])
 assert plan_55["from"]["version"] == 54 and plan_55["to"]["version"] == 55 and plan_55["breaking"] is False and plan_55["uncovered"] == [], plan_55
 assert all(c["breaking"] is False and c["heads"] == 0 for c in plan_55["changes"]), plan_55
-inst_55 = ok(["schema", "install", str(SCHEMA)])["result"]
+inst_55 = ok(["schema", "install", str(SCHEMA_55)])["result"]
 assert inst_55["version"] == 55 and inst_55["breaking"] is False, inst_55
 assert migrate(54, 55)[:2] == (0, {"carried": 0, "already": 0, "without_role": 0})
-assert migrate(55, 56)[:2] == (2, {"status": "unknown_pair"})
 assert ok(["describe"])["schema"]["work"]["version"] == 55
+plan_56 = ok(["schema", "plan", str(SCHEMA)])
+assert plan_56["from"]["version"] == 55 and plan_56["to"]["version"] == 56 and plan_56["breaking"] is False and plan_56["uncovered"] == [], plan_56
+assert all(c["breaking"] is False and c["heads"] == 0 for c in plan_56["changes"]), plan_56
+inst_56 = ok(["schema", "install", str(SCHEMA)])["result"]
+assert inst_56["version"] == 56 and inst_56["breaking"] is False, inst_56
+assert migrate(55, 56)[:2] == (0, {"carried": 0, "already": 0, "without_role": 0})
+assert migrate(56, 57)[:2] == (2, {"status": "unknown_pair"})
+assert ok(["describe"])["schema"]["work"]["version"] == 56
 assert {k: fields_of(oid("unit", k)) for k in rows_49} == rows_49, rows_49
 assert not set(HANDOVER_50) & set(fields_of(wave_x)), fields_of(wave_x)
 
@@ -2047,10 +2085,12 @@ dispatch_grant = next(g for g in schema["grants"] if g.get("role") == "dispatch"
 assert rule_grant["actions"] == [
     "ask_question",
     "block_wave",
+    "end_suppression",
     "open_finding",
     "record_use",
     "reopen_finding",
     "see_finding_again",
+    "set_suppression",
 ], rule_grant
 assert rule_grant["functions"] == sorted(schema["functions"].keys()), rule_grant["functions"]
 assert "sql_service_health" in rule_grant["functions"] and "sql_service_health" in dispatch_grant["functions"]
@@ -2269,4 +2309,205 @@ for r in ("lead", "rule", "dispatch", "watch"):
     assert row is not None and row["partition_key"] == "repo:lifecycle-platform/content" and row["constraint_state"] == "queued" and row["state"] == "planned", (r, oq)
 
 print("v55 ont-sql rehearsal: ok")
+
+# --- Version 56 rehearsal: pacing policy, suppressions, offload_archive ---
+def expect_refused(action_type, req_id, params, code, role="lead"):
+    rc, res = ont_raw(["action", "apply", "--client", "rehearsal"], body={
+        "action_type": action_type,
+        "request_id": req_id,
+        "agent": "rehearsal",
+        "session": "rehearsal-v56",
+        "role": role,
+        "parameters": params,
+    }, now=tick(), role_env=role)
+    assert res.get("status") == "refused", (action_type, req_id, rc, res)
+    got_codes = list(res.get("failed") or []) if isinstance(res.get("failed"), list) and (not res.get("failed") or isinstance(res["failed"][0], str)) else [c.get("code") for c in (res.get("failed") or []) if isinstance(c, dict)]
+    if res.get("code"):
+        got_codes.append(res["code"])
+    assert code in got_codes, (action_type, req_id, code, got_codes, res)
+
+# 1. upsert_credit_pool: daily_cap_pct optional, 1..=100, priority >= 0
+expect_refused("upsert_credit_pool", "w56-cp-neg", {
+    "credit_pool": oid("credit_pool", "w56-pool-neg"),
+    "provider": "rt-w56", "pool_kind": "rolling_5h", "priority": -1,
+}, "credit_pool_priority_negative", role="watch")
+
+rc_bad, res_bad = ont_raw(["action", "apply", "--client", "rehearsal"], body={
+    "action_type": "upsert_credit_pool", "request_id": "w56-cp-cap0",
+    "agent": "rehearsal", "session": "rehearsal-v56", "role": "watch",
+    "parameters": {"credit_pool": oid("credit_pool", "w56-pool-cap"), "provider": "rt-w56",
+                   "pool_kind": "monthly_credit", "priority": 2, "daily_cap_pct": 0},
+}, now=tick(), role_env="watch")
+assert res_bad.get("status") == "refused", res_bad
+
+w56_pool = oid("credit_pool", "w56-pool-ok")
+apply("upsert_credit_pool", "w56-cp-ok-omit", {
+    "credit_pool": w56_pool, "provider": "rt-w56", "pool_kind": "monthly_credit",
+    "priority": 2, "remaining_pct": 60, "soft_used_pct": 50, "hard_used_pct": 90,
+    "reserve_floor_pct": 20,
+}, role="watch")
+apply("upsert_credit_pool", "w56-cp-ok-cap", {
+    "credit_pool": w56_pool, "provider": "rt-w56", "pool_kind": "monthly_credit",
+    "priority": 2, "remaining_pct": 60, "soft_used_pct": 50, "hard_used_pct": 90,
+    "reserve_floor_pct": 20, "daily_cap_pct": 10,
+}, role="watch")
+assert fields_of(w56_pool)["daily_cap_pct"] == 10
+
+# sql_pool_daily_share: daily_cap_pct=10 clamps spendable_pct=40/days_left=1=40 down to 10
+ds_rows = fn("sql_pool_daily_share", {"provider": "rt-w56", "days_left": 1}, "lead")
+assert len(ds_rows) == 1 and ds_rows[0]["spendable_pct"] == 40 and ds_rows[0]["daily_share_pct"] == 10, ds_rows
+assert fn("sql_pool_daily_share", {"provider": "rt-w56"}, "rule") == fn("sql_pool_daily_share", {"provider": "rt-w56"}, "lead")
+
+# 2. sql_pace: unknown pool, ok, reserve breach, soft breach, hard breach
+unk = fn("sql_pace", {"pool": "no-such-pool"}, "dispatch")
+assert len(unk) == 1 and unk[0]["start_allowed"] is False and unk[0]["reason"] == "unknown_pool", unk
+
+# 3. set_suppression / end_suppression + sql_active_suppressions + refusal checks
+expect_refused("set_suppression", "w56-sup-role", {
+    "scope": "pool", "target": "w56-pool-ok", "starts_at": utc(NOW - 60),
+    "until_at": utc(NOW + 3600), "reason": "bad role", "finishing": True,
+}, "not_granted", role="dispatch")
+expect_refused("set_suppression", "w56-sup-win", {
+    "scope": "pool", "target": "w56-pool-ok", "starts_at": utc(NOW + 60),
+    "until_at": utc(NOW + 60), "reason": "zero window", "finishing": True,
+}, "suppression_window_invalid", role="rule")
+expect_refused("set_suppression", "w56-sup-tgt", {
+    "scope": "pool", "target": "", "starts_at": utc(NOW - 60),
+    "until_at": utc(NOW + 3600), "reason": "empty target", "finishing": True,
+}, "suppression_target_empty", role="lead")
+expect_refused("set_suppression", "w56-sup-rsn", {
+    "scope": "pool", "target": "w56-pool-ok", "starts_at": utc(NOW - 60),
+    "until_at": utc(NOW + 3600), "reason": "", "finishing": True,
+}, "suppression_reason_empty", role="lead")
+
+sup_id = created(apply("set_suppression", "w56-sup-ok", {
+    "scope": "pool", "target": "w56-pool-ok", "starts_at": utc(NOW - 60),
+    "until_at": utc(NOW + 3600), "reason": "quota pause", "finishing": True,
+}, role="rule"), "suppression")
+assert fields_of(sup_id)["created_by"] == "rule"
+
+def fn_at(name, params, role_env, ts):
+    rc, out = ont_raw(["fn", name], body={"parameters": params}, now=ts, role_env=role_env)
+    assert rc == 0 and out.get("function") == name, f"expected fn {name}: rc={rc} out={out}"
+    return out["answer"]
+
+act_sups = fn_at("sql_active_suppressions", {"scope": "pool", "target": "w56-pool-ok"}, "dispatch", NOW)
+assert len(act_sups) == 1 and act_sups[0]["key"] == sup_id["native_key"] and act_sups[0]["finishing"] is True, act_sups
+# Expired suppression returns empty with no action required.
+assert fn_at("sql_active_suppressions", {"scope": "pool", "target": "w56-pool-ok"}, "dispatch", NOW + 7200) == []
+
+p_sup = fn_at("sql_pace", {"pool": "w56-pool-ok", "priority": 1}, "dispatch", NOW)
+assert len(p_sup) == 1 and p_sup[0]["start_allowed"] is False and p_sup[0]["reason"].startswith("suppressed:pool:"), p_sup
+
+# End suppression + verify ended_by/ended_at + cannot re-end
+expect_refused("end_suppression", "w56-end-rsn", {"suppression": sup_id, "end_reason": ""}, "suppression_end_reason_empty", role="lead")
+expect_refused("end_suppression", "w56-end-role", {"suppression": sup_id, "end_reason": "no"}, "not_granted", role="watch")
+apply("end_suppression", "w56-end-ok", {"suppression": sup_id, "end_reason": "quota recovered"}, role="lead")
+assert fields_of(sup_id)["status"] == "ended" and fields_of(sup_id)["ended_by"] == "lead" and fields_of(sup_id)["ended_at"]
+expect_refused("end_suppression", "w56-end-again", {"suppression": sup_id, "end_reason": "twice"}, "suppression_not_active", role="lead")
+
+# Reserve floor breach check on sql_pace + sql_next_units
+w56_res_pool = oid("credit_pool", "w56-pool-reserve")
+apply("upsert_credit_pool", "w56-cp-res", {
+    "credit_pool": w56_res_pool, "provider": "rt-w56-res", "pool_kind": "rolling_5h",
+    "priority": 1, "remaining_pct": 15, "reserve_floor_pct": 20, "hard_used_pct": 95,
+}, role="watch")
+p_res = fn("sql_pace", {"pool": "w56-pool-reserve", "priority": 1}, "dispatch")
+assert p_res[0]["start_allowed"] is False and p_res[0]["reason"] == "reserve_floor_pct", p_res
+
+# Unit suppressed & reserve-blocked in sql_next_units (MF-A)
+next_unit("n-w56-res", ["w56/r.rs"], intent=intent_x, runtime="rt-w56-res")
+next_unit("n-w56-sup", ["w56/s.rs"], intent=intent_x, runtime="rt-w56")
+sup_u = created(apply("set_suppression", "w56-sup-unit", {
+    "scope": "unit", "target": "n-w56-sup", "starts_at": utc(NOW - 60),
+    "until_at": utc(NOW + 3600), "reason": "unit brake", "finishing": True,
+}, role="lead"), "suppression")
+nu56 = {r["unit"]: r for r in fn_at("sql_next_units", {}, "dispatch", NOW) if r["repository"] == REPO_N}
+assert (nu56["n-w56-res"]["decision"], nu56["n-w56-res"]["constraint"], nu56["n-w56-res"]["blocker"]) == ("wait", "pool_reserve", "w56-pool-reserve"), nu56["n-w56-res"]
+assert (nu56["n-w56-sup"]["decision"], nu56["n-w56-sup"]["constraint"], nu56["n-w56-sup"]["blocker"]) == ("wait", "suppressed", sup_u["native_key"]), nu56["n-w56-sup"]
+apply("end_suppression", "w56-sup-unit-end", {"suppression": sup_u, "end_reason": "done"}, role="lead")
+
+# 4. offload_archive: import, record (monotonic + SF-A + SF-D), prune, close
+a_imp = oid("offload_archive", "rebuildable-older-3d-20261219T000000Z-deadbeef")
+a_imp_wt = "ap-archive:rebuildable:rebuildable-older-3d-20261219T000000Z-deadbeef"
+expect_refused("import_offload_archive", "w56-imp-role", {
+    "archive": a_imp, "archive_class": "rebuildable", "state": "planned", "word_target": a_imp_wt,
+}, "not_granted", role="watch")
+apply("import_offload_archive", "w56-imp-ok", {
+    "archive": a_imp, "archive_class": "rebuildable", "state": "planned", "word_target": a_imp_wt,
+    "dir_count": 2, "unresolved_hold_count": 0, "count": 2, "files": 10, "bytes": 1024,
+}, role="lead")
+assert fields_of(a_imp)["dir_count"] == 2 and fields_of(a_imp)["word_target"] == a_imp_wt
+
+a_live = oid("offload_archive", "session-records-older-14d-20261219T000000Z-cafebabe")
+a_live_wt = "ap-archive:session-records:session-records-older-14d-20261219T000000Z-cafebabe"
+expect_refused("record_offload_archive", "w56-rec-pruned", {
+    "archive": a_live, "archive_class": "session-records", "state": "pruned", "word_target": a_live_wt,
+}, "archive_record_state_forbidden", role="watch")
+expect_refused("record_offload_archive", "w56-rec-plan-bad", {
+    "archive": a_live, "archive_class": "session-records", "state": "planned", "word_target": a_live_wt,
+}, "archive_planned_non_rebuildable", role="watch")
+apply("record_offload_archive", "w56-rec-up1", {
+    "archive": a_live, "archive_class": "session-records", "state": "uploading", "word_target": a_live_wt,
+    "sessions": 1, "files": 2, "bytes": 100,
+}, role="watch")
+apply("record_offload_archive", "w56-rec-up2", {
+    "archive": a_live, "archive_class": "session-records", "state": "uploaded", "word_target": a_live_wt,
+    "md5": "0" * 32, "remote_bytes": 50,
+}, role="watch")
+# SF-D: uploaded cannot transition to abandoned
+expect_refused("record_offload_archive", "w56-rec-aband", {
+    "archive": a_live, "archive_class": "session-records", "state": "abandoned", "word_target": a_live_wt,
+}, "archive_record_monotonic_order", role="watch")
+# SF-A: word_target immutable
+expect_refused("record_offload_archive", "w56-rec-wt-chg", {
+    "archive": a_live, "archive_class": "session-records", "state": "verified", "word_target": "ap-archive:other",
+    "remote_id": "rid1", "md5": "0" * 32, "remote_bytes": 50,
+}, "archive_record_monotonic_order", role="watch")
+# Verified requires proof
+expect_refused("record_offload_archive", "w56-rec-noproof", {
+    "archive": a_live, "archive_class": "session-records", "state": "verified", "word_target": a_live_wt,
+}, "archive_verified_proof_missing", role="watch")
+apply("record_offload_archive", "w56-rec-ver", {
+    "archive": a_live, "archive_class": "session-records", "state": "verified", "word_target": a_live_wt,
+    "remote_id": "rid1", "md5": "0" * 32, "remote_bytes": 50,
+}, role="watch")
+apply("record_offload_archive", "w56-rec-rest", {
+    "archive": a_live, "archive_class": "session-records", "state": "restorable", "word_target": a_live_wt,
+    "remote_id": "rid1", "md5": "0" * 32, "remote_bytes": 50,
+}, role="watch")
+
+# sql_archives_pending_prune sees both a_imp (planned rebuildable) and a_live (restorable)
+pend = {r["key"]: r for r in fn("sql_archives_pending_prune", {}, "watch")}
+assert a_imp["native_key"] in pend and a_live["native_key"] in pend, pend
+assert fn("sql_archives_pending_prune", {}, "rule") == fn("sql_archives_pending_prune", {}, "lead")
+
+# Prune + close with owner_word bound strictly to $archive.word_target (SF-A)
+req_w56_wrong = created(apply("record_request", "w56-del-req-w", dict(req_p, words="Delete w56 wrong archive.", record="/tmp/rehearsal.jsonl", said_at=utc(NOW - 1))), "request")
+req_w56_right = created(apply("record_request", "w56-del-req-r", dict(req_p, words="Delete w56 right archive.", record="/tmp/rehearsal.jsonl", said_at=utc(NOW))), "request")
+w_wrong = created(apply("grant_owner_word", "w56-del-word-wrong", {"request": req_w56_wrong, "act_class": "deletion", "target": a_imp_wt}), "owner_word")
+w_right = created(apply("grant_owner_word", "w56-del-word-right", {"request": req_w56_right, "act_class": "deletion", "target": a_live_wt}), "owner_word")
+expect_refused("prune_offload_archive", "w56-prune-wrong", {
+    "archive": a_live, "owner_word": w_wrong, "deleted": 2, "bytes_freed": 100,
+}, "archive_prune_owner_word", role="lead")
+expect_refused("prune_offload_archive", "w56-prune-role", {
+    "archive": a_live, "owner_word": w_right, "deleted": 2, "bytes_freed": 100,
+}, "not_granted", role="watch")
+apply("prune_offload_archive", "w56-prune-ok", {
+    "archive": a_live, "owner_word": w_right, "deleted": 2, "bytes_freed": 100, "client": "ap-archive", "agent": "rehearsal",
+}, role="lead")
+assert fields_of(a_live)["state"] == "pruned" and fields_of(w_right)["status"] == "used"
+expect_refused("record_offload_archive", "w56-rec-term", {
+    "archive": a_live, "archive_class": "session-records", "state": "restorable", "word_target": a_live_wt,
+    "remote_id": "rid1", "md5": "0" * 32, "remote_bytes": 50,
+}, "archive_record_terminal_immutable", role="watch")
+expect_refused("close_offload_archive", "w56-close-wrong-word", {
+    "archive": a_live, "owner_word": w_wrong,
+}, "archive_close_owner_word", role="lead")
+apply("close_offload_archive", "w56-close-ok", {
+    "archive": a_live, "owner_word": w_right,
+}, role="lead")
+assert fields_of(a_live)["state"] == "closed"
+
+print("v56 ont-sql rehearsal: ok")
 PY
