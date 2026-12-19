@@ -5,10 +5,11 @@ Runs only when the configured rclone remote in AP_BACKUP_CONFIG (default /etc/ag
 is `gdrive-lifecycle`. Across `session-records`, `task-dirs`, and recurring cold-offload classes:
 - Retries `ap-archive upload --verify <id>` for any record currently in state `uploaded`.
 - Skips `plan` and `upload` for any class that already has a record in state `uploaded`, `verified`, or
-  `restorable`, so the remote never accumulates duplicate archives when local files await owner-word prune.
+  `restorable`, so the remote never accumulates duplicate archives when local files await owner-word prune
+  (upload-only cold classes upload once per pending cycle until a dedicated prune/close flow clears them).
 - Runs `ap-archive upload <class>` only when `/` free space is below 30 GiB or total reclaimable bytes
-  across eligible classes reach 1 GiB.
-- Captures bounded stderr (<=256 B) and extracts ONLY JSON `error.code` (never leaking raw stderr/credentials).
+  across prunable classes (`session-records`, `task-dirs`) reach 1 GiB.
+- Parses strictly JSON `error.code` from the trailing <=256 B of stderr (never leaking raw stderr/credentials).
 - Never calls `prune`, `prune-rebuildable`, or `close`.
 - On per-call timeout, sends SIGTERM first (allowing ap-archive's finally blocks to clean /dev/shm GnuPG
   homes) before escalating to SIGKILL after a grace period, and continues to the next class.
@@ -25,6 +26,7 @@ DEFAULT_CONFIG = "/etc/agent-platform/backup.json"
 DEFAULT_STATE = "/var/lib/agent-platform/archive"
 DEFAULT_AP_ARCHIVE = "/root/workspace/platforms/lifecycle-platform/scripts/ap-archive"
 ALLOWED_REMOTE = "gdrive-lifecycle"
+PRUNABLE_CLASSES = ("session-records", "task-dirs")
 CLASSES = (
     "session-records",
     "task-dirs",
@@ -214,7 +216,7 @@ def main(argv):
                 entry["error_code"] = err_code
             summary["plan_errors"].append(entry)
 
-    total_reclaimable = sum(int(p.get("bytes", 0)) for p in plans.values())
+    total_reclaimable = sum(int(p.get("bytes", 0)) for cls, p in plans.items() if cls in PRUNABLE_CLASSES)
     if free_bytes < FREE_FLOOR_BYTES or total_reclaimable >= RECLAIM_FLOOR_BYTES:
         for cls, plan in plans.items():
             if int(plan.get("bytes", 0)) > 0:

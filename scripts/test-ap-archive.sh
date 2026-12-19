@@ -1721,6 +1721,16 @@ test_w5_rclone_config_hook_and_cold_classes() {
   mkdir -p "$w5/proc/999/fd"
   printf 'agy --session 22222222-2222-2222-2222-222222222222\0' > "$w5/proc/999/cmdline"
 
+  # Cold-offload extra coverage: non-UUID AGY entry, symlink inside evals dir, cwd exclusion, lock files.
+  mkdir -p "$w5/agy/acct-a/.gemini/antigravity-cli/brain/not-a-uuid"
+  printf 'x' > "$w5/agy/acct-a/.gemini/antigravity-cli/brain/not-a-uuid/f"
+  ln -s "$w5/evals/intake/new-run/a.json" "$w5/evals/intake/old-run/link.json"
+  mkdir -p "$w5/evals/intake/cwd-old"
+  printf 'cw' > "$w5/evals/intake/cwd-old/a.json"
+  mkdir -p "$w5/proc/998/fd"
+  ln -s "$w5/evals/intake/cwd-old" "$w5/proc/998/cwd"
+  touch "$w5/pg/.dump-hot.lock" "$w5/corpus/.build.lock"
+
   # Set deterministic mtimes (old = 2026-11-25, new = 2026-12-10; AP_ARCHIVE_NOW = 2026-12-15T00:00:00Z).
   python3 -I -c '
 import os, sys
@@ -1730,6 +1740,7 @@ new_ts = 1796860800  # 2026-12-10T00:00:00Z
 d1_ts, d2_ts, d3_ts = 1796096400, 1796182800, 1796269200
 for p in [
     "evals/intake/old-run/a.json", "evals/intake/old-run",
+    "evals/intake/cwd-old/a.json", "evals/intake/cwd-old",
     "evals/intake/gate-mol-base/a.json", "evals/intake/gate-mol-base",
     "units/_base/a.txt", "units/_base",
     "units/u-merged-old/a.txt", "units/u-merged-old",
@@ -1746,6 +1757,8 @@ for p in [
     "agy/acct-a/.gemini/antigravity-cli/conversations/11111111-1111-1111-1111-111111111111.pb",
     "agy/acct-a/.gemini/antigravity-cli/brain/22222222-2222-2222-2222-222222222222/log.txt",
     "agy/acct-a/.gemini/antigravity-cli/brain/22222222-2222-2222-2222-222222222222",
+    "agy/acct-a/.gemini/antigravity-cli/brain/not-a-uuid/f",
+    "agy/acct-a/.gemini/antigravity-cli/brain/not-a-uuid",
     "agy/acct-a/.gemini/antigravity-cli/antigravity-oauth-token",
 ]:
     os.utime(os.path.join(w5, p), (old_ts, old_ts))
@@ -1762,18 +1775,18 @@ os.utime(os.path.join(w5, "pg/ap-pg-20261202T034000Z.dump"), (d2_ts, d2_ts))
 os.utime(os.path.join(w5, "pg/ap-pg-20261203T034000Z.dump"), (d3_ts, d3_ts))
 ' "$w5"
 
-  # 1. Test RCLONE_CONFIG precedence + cold-offload selection filters + upload_only_class guard.
+  # 1. Test RCLONE_CONFIG precedence (incl. relative path ignored) + cold-offload filters + M1 ordering + prune guard.
   python3 -I -c '
-import importlib.machinery, importlib.util, json, os, sys
+import datetime, fcntl, gzip, hashlib, importlib.machinery, importlib.util, json, os, sys
 tool, w5 = sys.argv[1], sys.argv[2]
 loader = importlib.machinery.SourceFileLoader("ap_archive_w5", tool)
 spec = importlib.util.spec_from_loader("ap_archive_w5", loader)
 mod = importlib.util.module_from_spec(spec)
 loader.exec_module(mod)
 
-# RCLONE_CONFIG precedence: AP_RCLONE_CONFIG > RCLONE_CONFIG.
+# RCLONE_CONFIG precedence: AP_RCLONE_CONFIG > RCLONE_CONFIG; relative paths ignored.
 os.environ["RCLONE_CONFIG"] = "/tmp/env-rclone.conf"
-os.environ.pop("AP_RCLONE_CONFIG", None)
+os.environ["AP_RCLONE_CONFIG"] = "relative/rclone.conf"
 assert mod.resolve_rclone_config() == "/tmp/env-rclone.conf"
 os.environ["AP_RCLONE_CONFIG"] = "/tmp/ap-rclone.conf"
 assert mod.resolve_rclone_config() == "/tmp/ap-rclone.conf"
@@ -1793,10 +1806,9 @@ mod.ont_search_all = lambda ot: [
     {"id": {"native_key": "u-merged-new"}, "head": {"fields": {"state": {"kind": "value", "value": "merged"}}}},
 ] if ot == "unit" else []
 
-import datetime
 now = datetime.datetime(2026, 12, 15, 0, 0, 0, tzinfo=datetime.timezone.utc)
-assert mod.do_plan("evals-gt7d", now)["files"] == 1
-assert mod.do_plan("evals-gt7d", now)["bytes"] == 3  # old-run/a.json only (excludes gate-mol-base & new-run)
+ep = mod.do_plan("evals-gt7d", now)
+assert ep["files"] == 1 and ep["bytes"] == 3 and ep["links_skipped"] == 1, ep  # excludes gate-mol, new, cwd-old; skips symlink
 assert mod.do_plan("units-closed-gt7d", now)["files"] == 1
 assert mod.do_plan("units-closed-gt7d", now)["bytes"] == 6  # u-merged-old/a.txt only
 assert mod.do_plan("corpus-releases-old", now)["files"] == 1
@@ -1806,9 +1818,19 @@ assert mod.do_plan("archive-cold", now)["bytes"] == 2  # work-20261101/f only
 assert mod.do_plan("pg-dumps-old", now)["files"] == 1
 assert mod.do_plan("pg-dumps-old", now)["bytes"] == 2  # d1 only (keeps d2, d3, excludes hot & partial)
 assert mod.do_plan("agy-sessions", now)["files"] == 2
-assert mod.do_plan("agy-sessions", now)["bytes"] == 5  # 1111... brain+conv only (excludes active 2222..., new 3333..., oauth-token)
+assert mod.do_plan("agy-sessions", now)["bytes"] == 5  # UUID 1111... only (excludes active 2222, new 3333, not-a-uuid, token)
 
-# Missing current.json fails closed for corpus-releases-old.
+# Corpus lock held -> corpus_busy; missing current.json -> corpus_current_unreadable.
+cfd = os.open(os.path.join(w5, "corpus", ".build.lock"), os.O_RDWR)
+fcntl.flock(cfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+try:
+    mod.do_plan("corpus-releases-old", now)
+    raise AssertionError("expected corpus_busy")
+except mod.Stop as s:
+    assert s.exit_code == 2 and s.code == "corpus_busy", (s.exit_code, s.code)
+finally:
+    os.close(cfd)
+
 os.remove(os.path.join(w5, "corpus", "current.json"))
 try:
     mod.do_plan("corpus-releases-old", now)
@@ -1816,18 +1838,78 @@ try:
 except mod.Stop as s:
     assert s.exit_code == 2 and s.code == "corpus_current_unreadable", (s.exit_code, s.code)
 
-# Cold classes are upload-only: do_prune refuses upload_only_class before any delete.
-assert "evals-gt7d" in mod.UPLOAD_ONLY_CLASSES
-assert "pg-dumps-old" in mod.UPLOAD_ONLY_CLASSES
-' "$tool" "$w5" && ok "w5: RCLONE_CONFIG precedence and all 6 cold-offload class filters pass" || bad "w5 cold class test failed"
+# Unreadable /proc fails closed with proc_unreadable.
+os.environ["AP_ARCHIVE_PROC"] = os.path.join(w5, "no-such-proc")
+try:
+    mod.do_plan("agy-sessions", now)
+    raise AssertionError("expected proc_unreadable")
+except mod.Stop as s:
+    assert s.exit_code == 2 and s.code == "proc_unreadable", (s.exit_code, s.code)
+os.environ["AP_ARCHIVE_PROC"] = os.path.join(w5, "proc")
 
-  # 2. Test ap-disk-archive-hook bounded stderr error_code capture (never leaks raw secret text).
+# M1: do_upload refuses dump_busy BEFORE listing or appending abandoned line to log.jsonl!
+st_dir = os.path.join(w5, "m1-state")
+os.makedirs(st_dir, exist_ok=True)
+rec_path = os.path.join(w5, "recip.asc")
+with open(rec_path, "wb") as f:
+    f.write(b"FAKE-RECIPIENT")
+cfg_path = os.path.join(w5, "m1-backup.json")
+with open(cfg_path, "w") as f:
+    json.dump({"recipient": rec_path, "remote": "gdrive-lifecycle:enc"}, f)
+log_path = os.path.join(st_dir, "log.jsonl")
+uploading_rec = {"id": "pg-dumps-old-older-2d-20261214T000000Z-deadbeef", "class": "pg-dumps-old", "state": "uploading"}
+with open(log_path, "w") as f:
+    f.write(json.dumps(uploading_rec) + "\n")
+os.environ["AP_BACKUP_CONFIG"] = cfg_path
+os.environ["AP_ARCHIVE_STATE"] = st_dir
+pfd = os.open(os.path.join(w5, "pg", ".dump-hot.lock"), os.O_RDWR)
+fcntl.flock(pfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+list_called = []
+mod.list_remote = lambda *a, **k: list_called.append(1) or []
+try:
+    mod.do_upload("pg-dumps-old", now)
+    raise AssertionError("expected dump_busy")
+except mod.Stop as s:
+    assert s.exit_code == 2 and s.code == "dump_busy", (s.exit_code, s.code)
+finally:
+    os.close(pfd)
+assert not list_called, "list_remote must not be called before refusal"
+assert open(log_path).read().count("abandoned") == 0, "abandoned must not be written before refusal"
+
+# S2: actual do_prune on a restorable cold-offload record refuses upload_only_class with 0 ont calls!
+s2_dir = os.path.join(w5, "s2-state")
+os.makedirs(s2_dir, exist_ok=True)
+os.environ["AP_ARCHIVE_STATE"] = s2_dir
+cold_id = "evals-gt7d-older-7d-20261214T000000Z-12345678"
+man = b""
+sha = hashlib.sha256(man).hexdigest()
+with gzip.open(os.path.join(s2_dir, f"{cold_id}.manifest.gz"), "wb") as gz:
+    gz.write(man)
+with open(os.path.join(s2_dir, "log.jsonl"), "a") as f:
+    f.write(json.dumps({"id": cold_id, "class": "evals-gt7d", "state": "restorable", "sha256": sha}) + "\n")
+ont_called = []
+mod.ont_read = lambda *a, **k: ont_called.append(1)
+try:
+    mod.do_prune(cold_id, {"--owner-word": "w", "--client": "c", "--agent": "a", "--session": "s"})
+    raise AssertionError("expected upload_only_class")
+except mod.Stop as s:
+    assert s.exit_code == 2 and s.code == "upload_only_class", (s.exit_code, s.code)
+assert not ont_called, "ont must not be called for upload_only_class"
+' "$tool" "$w5" && ok "w5: RCLONE_CONFIG, 6 cold filters, M1 pre-listing refusal, locks, proc fail-closed, real prune guard pass" || bad "w5 cold class test failed"
+
+  # 2. Test ap-disk-archive-hook bounded JSON error_code capture (rejects invalid codes, handles timeout, never leaks).
   local hook="${tool%/*}/ap-disk-archive-hook"
   cat > "$w5/fake-ap-archive" <<'FHOOK'
 #!/usr/bin/env python3
-import sys
+import sys, time
 if sys.argv[1] == "plan":
+    cls = sys.argv[2]
     print("SENSITIVE_RAW_STDERR_SHOULD_NEVER_LEAK", file=sys.stderr)
+    if cls == "pg-dumps-old":
+        print('{"error":{"code":"Bearer secret"}}', file=sys.stderr)
+        sys.exit(2)
+    if cls == "agy-sessions":
+        time.sleep(5)
     print('{"error":{"code":"store_unqualified"}}', file=sys.stderr)
     sys.exit(2)
 sys.exit(0)
@@ -1835,16 +1917,20 @@ FHOOK
   chmod +x "$w5/fake-ap-archive"
   printf '{"remote":"gdrive-lifecycle:enc"}' > "$w5/backup.json"
   local h_out
-  h_out=$(python3 -I -B "$hook" --config "$w5/backup.json" --state "$w5/state" --ap-archive "$w5/fake-ap-archive" --free-bytes 1000000)
+  h_out=$(python3 -I -B "$hook" --config "$w5/backup.json" --state "$w5/state" --ap-archive "$w5/fake-ap-archive" --free-bytes 1000000 --plan-timeout 0.2 --term-grace 0.2)
   python3 -I -c '
 import json, sys
 raw = sys.argv[1]
 assert "SENSITIVE_RAW_STDERR_SHOULD_NEVER_LEAK" not in raw, raw
+assert "Bearer secret" not in raw, raw
 d = json.loads(raw)
 assert d["remote_ok"] is True
 assert len(d["plan_errors"]) == 8, len(d["plan_errors"])
-assert all(e.get("error_code") == "store_unqualified" for e in d["plan_errors"]), d["plan_errors"]
-' "$h_out" && ok "w5: ap-disk-archive-hook captures bounded JSON error_code without leaking raw stderr" || bad "w5 hook test failed: $h_out"
+by_cls = {e["class"]: e for e in d["plan_errors"]}
+assert by_cls["evals-gt7d"].get("error_code") == "store_unqualified", by_cls["evals-gt7d"]
+assert "error_code" not in by_cls["pg-dumps-old"], by_cls["pg-dumps-old"]
+assert by_cls["agy-sessions"].get("error_code") == "timeout", by_cls["agy-sessions"]
+' "$h_out" && ok "w5: ap-disk-archive-hook parses valid error_code, rejects invalid codes, reports timeout, leaks nothing" || bad "w5 hook test failed: $h_out"
 }
 
 test_task_dirs_plan_upload_verify_and_prune
