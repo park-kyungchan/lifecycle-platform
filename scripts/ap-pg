@@ -801,8 +801,8 @@ def _domain_gid(schema):
     if schema == "corpus":
         cp = run(["docker", "exec", "--user", "postgres", container(), "id", "-g"], timeout=15)
         txt = cp.stdout.decode("utf-8", "replace").strip()
-        if cp.returncode != 0 or not txt.isdigit() or int(txt) == 0:
-            raise Fail("corpus_gid_unknown", f"cannot verify non-root postgres gid in {container()}: {txt!r}")
+        if cp.returncode != 0 or not txt.isdigit() or int(txt) != 999:
+            raise Fail("corpus_gid_unknown", f"expected postgres gid 999 in {container()}, got: {txt!r}")
         return int(txt)
     return 0
 

@@ -1257,6 +1257,12 @@ mod tests {
                         "--now" | "--expect-blocks" => "0",
                         "--door-assertion-fd" => "3",
                         "--arg" => "name=value",
+                        "--pg-port" => "5432",
+                        "--mode" => "phased",
+                        "--batch-size" => "200",
+                        "--batch-sleep-ms" => "0",
+                        "--lock-timeout-ms" => "5000",
+                        "--target" => "legacy-fields-v0",
                         _ => "value",
                     }
                     .into(),

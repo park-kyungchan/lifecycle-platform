@@ -1113,39 +1113,61 @@ pub fn check_ddl(target: &DdlTarget, opts: &CheckOptions) -> Result<Value, DdlEr
             }
             None => drift.push("missing ont_pack_hot_fields function".to_string()),
         }
-        // Check all expected object_* and link_* views exist with security_invoker = false.
+        // Check trigger function prosrc body matches canonical body.
+        let tf_rows = conn
+            .query(
+                "SELECT p.prosrc FROM pg_catalog.pg_proc p \
+                 JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
+                 WHERE n.nspname = $1 AND p.proname = $2",
+                &[
+                    PgParam::text(target.pg_schema.clone()),
+                    PgParam::text(HOT_TRIGGER_FN_NAME.to_string()),
+                ],
+            )
+            .map_err(pg_err)?;
+        let s = quoted(&target.pg_schema);
+        let expected_tf_assign = format!("NEW.hot_fields := {s}.{HOT_PACK_FN_NAME}(NEW.fields);");
+        match tf_rows.rows.first().and_then(|r| col_text(r, 0)) {
+            Some(src) if src.contains(&expected_tf_assign) && src.contains("RETURN NEW;") => {}
+            other => drift.push(format!("trigger function prosrc mismatch: {other:?}")),
+        }
+        // Check all expected object_* and link_* views exist with security_invoker = false and expected body.
         let view_rows = conn
             .query(
-                "SELECT c.relname, COALESCE(array_to_string(c.reloptions, ','), '') \
+                "SELECT c.relname, COALESCE(array_to_string(c.reloptions, ','), ''), pg_catalog.pg_get_viewdef(c.oid) \
                  FROM pg_catalog.pg_class c \
                  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
                  WHERE n.nspname = $1 AND c.relkind = 'v'",
                 &[PgParam::text(target.pg_schema.clone())],
             )
             .map_err(pg_err)?;
-        let mut live_views: BTreeMap<String, String> = BTreeMap::new();
+        let mut live_views: BTreeMap<String, (String, String)> = BTreeMap::new();
         for r in &view_rows.rows {
-            if let (Some(n), Some(o)) = (col_text(r, 0), col_text(r, 1)) {
-                live_views.insert(n.to_string(), o.to_string());
+            if let (Some(n), Some(o), Some(vd)) = (col_text(r, 0), col_text(r, 1), col_text(r, 2)) {
+                live_views.insert(n.to_string(), (o.to_string(), vd.to_string()));
             }
         }
         for v in &views {
             match live_views.get(v) {
                 None => drift.push(format!("missing view {v}")),
-                Some(opts_s) if opts_s.contains("security_invoker=true") => {
-                    drift.push(format!("view {v} has security_invoker=true"))
+                Some((opts_s, vd)) => {
+                    if opts_s.contains("security_invoker=true") {
+                        drift.push(format!("view {v} has security_invoker=true"));
+                    }
+                    if v.starts_with("object_") && !vd.contains("NOT retracted") {
+                        drift.push(format!("view {v} missing NOT retracted filter"));
+                    }
                 }
-                Some(_) => {}
             }
         }
-        // Check leaf partition triggers are cloned and enabled ('O').
+        // Check leaf partition triggers are cloned, enabled ('O'), and match expected definition.
         for leaf in &check_rels {
             if leaf == "heads" {
                 continue;
             }
             let lt_rows = conn
                 .query(
-                    "SELECT t.tgenabled::text FROM pg_catalog.pg_trigger t \
+                    "SELECT t.tgenabled::text, pg_catalog.pg_get_triggerdef(t.oid) FROM pg_catalog.pg_trigger t \
                      JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid \
                      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
                      WHERE n.nspname = $1 AND c.relname = $2 AND t.tgname = $3 AND NOT t.tgisinternal",
@@ -1156,9 +1178,18 @@ pub fn check_ddl(target: &DdlTarget, opts: &CheckOptions) -> Result<Value, DdlEr
                     ],
                 )
                 .map_err(pg_err)?;
-            match lt_rows.rows.first().and_then(|r| col_text(r, 0)) {
-                Some("O") => {}
-                other => drift.push(format!("leaf {leaf} trigger state={other:?} (expected O)")),
+            match lt_rows.rows.first() {
+                Some(r) => {
+                    let en = col_text(r, 0).unwrap_or_default();
+                    let def = col_text(r, 1).unwrap_or_default();
+                    if en != "O" {
+                        drift.push(format!("leaf {leaf} trigger state={en} (expected O)"));
+                    }
+                    if !def.contains("BEFORE INSERT OR UPDATE OF fields, hot_fields") {
+                        drift.push(format!("leaf {leaf} triggerdef mismatch: {def}"));
+                    }
+                }
+                None => drift.push(format!("leaf {leaf} missing trigger {HOT_TRIGGER_NAME}")),
             }
         }
         // Check all expected leaf indexes have indisvalid/indisready and ont-idx:v2: tag.
@@ -1212,7 +1243,10 @@ pub fn check_ddl(target: &DdlTarget, opts: &CheckOptions) -> Result<Value, DdlEr
                     if tag.as_deref() != Some(spec.tag.as_str()) {
                         drift.push(format!("index {} tag mismatch", spec.canonical_name));
                     }
-                    if !def.contains("NOT retracted") || !def.contains("hot_fields") {
+                    if !def.contains("USING btree")
+                        || !def.contains("NOT retracted")
+                        || !def.contains("hot_fields")
+                    {
                         drift.push(format!("index {} def mismatch: {def}", spec.canonical_name));
                     }
                 }
@@ -1222,7 +1256,8 @@ pub fn check_ddl(target: &DdlTarget, opts: &CheckOptions) -> Result<Value, DdlEr
         let st_specs = stat_specs(&schema, true).map_err(ref_err)?;
         let st_rows = conn
             .query(
-                "SELECT x.stxname, t.relname, pg_catalog.obj_description(x.oid, 'pg_statistic_ext') \
+                "SELECT x.stxname, t.relname, pg_catalog.obj_description(x.oid, 'pg_statistic_ext'), \
+                 pg_catalog.pg_get_statisticsextdef(x.oid) \
                  FROM pg_catalog.pg_statistic_ext x \
                  JOIN pg_catalog.pg_class t ON t.oid = x.stxrelid \
                  JOIN pg_catalog.pg_namespace n ON n.oid = x.stxnamespace \
@@ -1230,20 +1265,21 @@ pub fn check_ddl(target: &DdlTarget, opts: &CheckOptions) -> Result<Value, DdlEr
                 &[PgParam::text(target.pg_schema.clone())],
             )
             .map_err(pg_err)?;
-        let mut live_stats: BTreeMap<String, (String, Option<String>)> = BTreeMap::new();
+        let mut live_stats: BTreeMap<String, (String, Option<String>, String)> = BTreeMap::new();
         for r in &st_rows.rows {
             live_stats.insert(
                 col_text(r, 0).unwrap_or_default().to_string(),
                 (
                     col_text(r, 1).unwrap_or_default().to_string(),
                     col_text(r, 2).map(str::to_string),
+                    col_text(r, 3).unwrap_or_default().to_string(),
                 ),
             );
         }
         for spec in &st_specs {
             match live_stats.get(&spec.name) {
                 None => drift.push(format!("missing statistics {}", spec.name)),
-                Some((tbl, tag)) => {
+                Some((tbl, tag, def)) => {
                     if tbl != &spec.leaf_part {
                         drift.push(format!(
                             "statistics {} attached to {tbl}, expected {}",
@@ -1252,6 +1288,12 @@ pub fn check_ddl(target: &DdlTarget, opts: &CheckOptions) -> Result<Value, DdlEr
                     }
                     if tag.as_deref() != Some(spec.tag.as_str()) {
                         drift.push(format!("statistics {} tag mismatch", spec.name));
+                    }
+                    if !def.contains("(mcv)")
+                        || !def.contains("retracted")
+                        || !def.contains("hot_fields")
+                    {
+                        drift.push(format!("statistics {} def mismatch: {def}", spec.name));
                     }
                 }
             }
@@ -2083,6 +2125,18 @@ fn rollback_ddl_locked(
         .unwrap_or("legacy_v0");
     let has_col = has_hot_fields_column(conn, &target.pg_schema)?;
     if cur_phase == "legacy_v0" && !has_col {
+        let rb = check_ddl(
+            target,
+            &CheckOptions {
+                expect_legacy: true,
+            },
+        )?;
+        if rb.get("ok").and_then(Value::as_bool) != Some(true) {
+            return Err(DdlError::new(
+                "store_failure",
+                format!("legacy_v0 readback failed: {rb}"),
+            ));
+        }
         return Ok(json!({
             "status": "ok",
             "changed": false,
@@ -2093,6 +2147,18 @@ fn rollback_ddl_locked(
         }));
     }
     if cur_phase == "rolled_back" && !(opts.drop_column && has_col) {
+        let rb = check_ddl(
+            target,
+            &CheckOptions {
+                expect_legacy: true,
+            },
+        )?;
+        if rb.get("ok").and_then(Value::as_bool) != Some(true) {
+            return Err(DdlError::new(
+                "store_failure",
+                format!("rolled_back readback failed: {rb}"),
+            ));
+        }
         return Ok(json!({
             "status": "ok",
             "changed": false,

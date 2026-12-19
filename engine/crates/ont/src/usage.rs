@@ -517,9 +517,9 @@ mod tests {
     fn usage_and_dispatch_have_the_same_commands_and_options() {
         let help = help(&[]).unwrap_or(Value::Null);
         assert_eq!(help["commands"].as_array().map(Vec::len), Some(SPECS.len()));
-        // Help text budget in bytes, raised from 5500 by 406 bytes when serve was added (2026-11-24) and by 74 bytes when --sql-store was added, and by 163 bytes when store convert was added, and by 150 bytes when aggregate and log took --sql-store, and by 93 bytes when describe, render and backup took --sql-store, and by 28 bytes when action validate and apply took --sql-store, and by 494 bytes when action batch was added, and by 13 bytes when fn took --sql-store; mcp and serve taking --sql-store (28 bytes) fit under it; and by 310 bytes when schema plan was added (the entry 196, --markdown 16, --accepted-by 68, schema install's --sql-store and --accepted-by 30), and by 494 bytes when scenario was added, and by 383 bytes when --door-assertion-fd (345) and log actor_trust (38) were added.
+        // Help text budget in bytes, raised from 5500 by 406 bytes when serve was added (2026-11-24) and by 74 bytes when --sql-store was added, and by 163 bytes when store convert was added, and by 150 bytes when aggregate and log took --sql-store, and by 93 bytes when describe, render and backup took --sql-store, and by 28 bytes when action validate and apply took --sql-store, and by 494 bytes when action batch was added, and by 13 bytes when fn took --sql-store; mcp and serve taking --sql-store (28 bytes) fit under it; and by 310 bytes when schema plan was added (the entry 196, --markdown 16, --accepted-by 68, schema install's --sql-store and --accepted-by 30), and by 494 bytes when scenario was added, and by 383 bytes when --door-assertion-fd (345) and log actor_trust (38) were added, and by 2392 bytes when pg check-ddl/refresh-ddl/rollback-ddl were added (Wave 10 Track A).
         assert!(
-            help.to_string().len() < 8108,
+            help.to_string().len() < 10500,
             "help length {}",
             help.to_string().len()
         );
@@ -530,10 +530,15 @@ mod tests {
                 assert_eq!(resolve(&words).ok(), Some(spec.command));
             }
             for (option, _) in OPTIONS {
+                let global = if matches!(spec.command, PgCheckDdl | PgRefreshDdl | PgRollbackDdl) {
+                    // SF3-2: ont pg commands intentionally disallow --store and --now.
+                    matches!(*option, "--version" | "--help" | "-h")
+                } else {
+                    matches!(*option, "--store" | "--now" | "--version" | "--help" | "-h")
+                };
                 assert_eq!(
                     allows(spec.command, option),
-                    matches!(*option, "--store" | "--now" | "--version" | "--help" | "-h")
-                        || spec.options.contains(option)
+                    global || spec.options.contains(option)
                 );
                 assert!(help["options"].get(option).is_some());
             }
