@@ -552,6 +552,36 @@ pub(crate) fn request(
         ));
     }
 
+    let (unit, intent) = match unit {
+        Some(u) => (Some(u), intent),
+        None => match review_fields["unit"]["native_key"]
+            .as_str()
+            .filter(|k| !k.is_empty())
+            .map(str::to_owned)
+        {
+            Some(uk) => match store::get_of::<objects::Unit>(s, store, &uk)? {
+                Some(u) if u["state"] == "accepted" && u["head"] == head => {
+                    let intent = match intent {
+                        Some(i) => Some(i),
+                        None => review_fields["intent"]["native_key"]
+                            .as_str()
+                            .filter(|k| !k.is_empty())
+                            .map(str::to_owned)
+                            .or_else(|| {
+                                u["intent"]["native_key"]
+                                    .as_str()
+                                    .filter(|k| !k.is_empty())
+                                    .map(str::to_owned)
+                            }),
+                    };
+                    (Some(uk), intent)
+                }
+                _ => (None, intent),
+            },
+            None => (None, intent),
+        },
+    };
+
     let actor = Actor {
         agent: &agent,
         session: &session,

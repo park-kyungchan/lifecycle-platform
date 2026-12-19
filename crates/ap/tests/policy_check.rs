@@ -1119,6 +1119,11 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
             "models.allowed holds disallowed model {m}"
         );
     }
+    assert_eq!(
+        p["models"]["never"],
+        json!(["*-contributor", "*-xhigh"]),
+        "models.never blocks *-contributor and *-xhigh"
+    );
     // Multi-provider accounts: agy, codex, and claude/sonnet + claude/haiku.
     let accounts = p["accounts"].as_object().expect("accounts is an object");
     let agy_tpl = json!(["/root/.agy-accounts/a", "/root/.agy-accounts/b"]);
@@ -1127,6 +1132,8 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
         "agy/implementer",
         "agy/fixer",
         "agy/reviewer",
+        "agy/gemini-4-neon-low",
+        "agy/gemini-4-neon-medium",
         "agy/gemini-4-neon-high",
         "agy/gemini-helium-low",
         "agy/gemini-helium-medium",
@@ -1171,6 +1178,9 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
             ["agy", "gemini-helium-low"],
             ["agy", "gemini-helium-medium"],
             ["agy", "gemini-helium-high"],
+            ["agy", "gemini-4-neon-low"],
+            ["agy", "gemini-4-neon-medium"],
+            ["agy", "gemini-4-neon-high"],
             ["codex", "gpt-6.2-sol"],
             ["claude", "opus"]
         ])
@@ -1215,9 +1225,9 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
     assert_eq!(p["reviews"]["account"], json!("/root/.claude"));
     // A Claude look runs as root in `auto`: `bypassPermissions` is refused there.
     assert_eq!(p["reviews"]["permission_mode"], json!("auto"));
-    // Cross-family verification (owner requests act-rq-74a3227f5cf2b0bee7e56753532ae12f,
-    // act-rq-a2f181b69f94c6855525e42f4b7c59ac): implementers on AGY, verifiers cross-family on claude/opus.
-    assert_eq!(p["routing"]["cross_family"], json!(true));
+    // Same-family independent review permitted while non-Google quotas are exhausted
+    // (owner request act-rq-0603d86bd9769fbdaab59bd93aa87ac5).
+    assert_eq!(p["routing"]["cross_family"], json!(false));
     assert!(
         p["quota_routing"]["tiers"]["large"].as_array().is_some_and(
             |l| l.contains(&json!({"runtime": "claude", "model": "opus", "effort": "high"}))
@@ -2380,4 +2390,35 @@ fn r25_the_repository_policy_holds_scheduling_alone_of_the_three_members() {
     }
     let scheduling = p["scheduling"].as_object().unwrap();
     assert_eq!(scheduling.keys().collect::<Vec<_>>(), ["lead_preference"]);
+}
+
+// spec: specs/ap/policy.md#R5
+#[test]
+fn r5_models_never_rejects_xhigh_models() {
+    let bytes = include_bytes!("../../../host/etc/agent-platform/policy.json");
+    let base: Value = serde_json::from_slice(bytes).unwrap();
+    assert!(
+        base["models"]["never"]
+            .as_array()
+            .is_some_and(|n| n.contains(&json!("*-xhigh"))),
+        "host policy models.never must include *-xhigh"
+    );
+    for bad in [
+        "gemini-4-neon-xhigh",
+        "gemini-helium-xhigh",
+        "gpt-6.2-sol-xhigh",
+        "claude-opus-5-5-xhigh",
+    ] {
+        // Even if added to models.allowed, models.never ("*-xhigh") blocks it in scheduling & quota_routing.
+        let mut p = base.clone();
+        p["models"]["allowed"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(bad));
+        p["scheduling"] = json!({"lead_preference": [["agy", bad]]});
+        let Refusal { reader, failure } = check(&Fake::json(&p), None).unwrap_err();
+        assert_eq!(reader, Some("scheduling"), "{bad}");
+        let detail = failure.detail.as_str().unwrap();
+        assert!(detail.ends_with("matches models.never"), "{bad}: {detail}");
+    }
 }

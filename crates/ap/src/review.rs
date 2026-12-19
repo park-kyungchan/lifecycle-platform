@@ -146,7 +146,7 @@ pub(crate) fn pr(s: &mut impl System, repository: &str, number: &Value) -> Resul
             "--repo",
             repository,
             "--json",
-            "state,baseRefName,headRefOid",
+            "state,baseRefName,headRefOid,headRefName",
         ]),
         &Value::Null,
         30_000,
@@ -1310,6 +1310,45 @@ fn add_dependency_changes(answer: &mut Value, changes: &Option<(String, String)>
         answer["dependency_changes"] = json!({"path": path, "sha256": sha256});
     }
 }
+/// When `ap review start` has a pull request with no `unit`, look for a unique open unit
+/// (not `dropped`, `merged`, or `done`) whose `branch` matches the PR's `headRefName`
+/// (and whose `repository`, when present, matches `repository` via `same_repository`).
+/// Returns `Ok(Some((unit_id, optional_intent_id)))` only when exactly one unit matches.
+fn resolve_unit_by_branch(
+    s: &mut impl System,
+    r: &Value,
+    repository: &str,
+    head_branch: &str,
+) -> Result<Option<(Value, Option<Value>)>, Failure> {
+    let (units, _) = objects(s, r, "unit", vec![])?;
+    let mut matched = units.into_iter().filter(|o| {
+        let state = field(o, "state").as_str().unwrap_or("");
+        if matches!(state, "dropped" | "merged" | "done") {
+            return false;
+        }
+        if field(o, "branch").as_str() != Some(head_branch) {
+            return false;
+        }
+        match field(o, "repository").as_str() {
+            Some(repo) => crate::unit::object::same_repository(repo, repository),
+            None => true,
+        }
+    });
+    let Some(first) = matched.next() else {
+        return Ok(None);
+    };
+    if matched.next().is_some() {
+        return Ok(None);
+    }
+    let unit_id = first["id"].clone();
+    if !complete_id(&unit_id) || unit_id["object_type"] != "unit" {
+        return Ok(None);
+    }
+    let intent_id = Some(field(&first, "intent").clone())
+        .filter(|i| complete_id(i) && i["object_type"] == "intent");
+    Ok(Some((unit_id, intent_id)))
+}
+
 pub(crate) fn start(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
     let carry_flag = match r.get("carry_forward") {
         None => None,
@@ -1386,6 +1425,19 @@ pub(crate) fn start(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
         let p = pr(s, repository, number)?;
         if p["state"] != "OPEN" || p["headRefOid"] != head {
             return Err(fail("review_head_differs", "head", p["headRefOid"].clone()));
+        }
+        if !names_unit(r)
+            && let Some(head_branch) = p["headRefName"].as_str().filter(|b| !b.is_empty())
+            && let Some((unit_id, intent_id)) =
+                resolve_unit_by_branch(s, r, repository, head_branch)?
+        {
+            parameters["unit"] = unit_id;
+            if parameters.get("intent").is_none_or(Value::is_null)
+                && let Some(intent_id) = intent_id
+            {
+                parameters["intent"] = intent_id;
+            }
+            delegated_cap = None;
         }
     }
     let mut input = format!("{label}\n{kind}\n{head}\n{prompt_sha256}");
@@ -1473,6 +1525,12 @@ pub(crate) fn close(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
     if let Some(u) = r.get("unit").filter(|u| !u.is_null()) {
         require!(complete_id(u) && u["object_type"] == "unit" => "invalid_input", "unit");
         parameters["unit"] = u.clone();
+    } else if complete_id(&r["review"])
+        && let Ok(f) = fields(s, r, &r["review"], "store_review_unreadable", "review")
+        && complete_id(&f["unit"])
+        && f["unit"]["object_type"] == "unit"
+    {
+        parameters["unit"] = f["unit"].clone();
     }
     let key = text(&r["review"], "native_key")?;
     let request = format!(

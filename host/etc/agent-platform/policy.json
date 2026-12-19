@@ -24,7 +24,8 @@
       "claude-opus-5-5-high"
     ],
     "never": [
-      "*-contributor"
+      "*-contributor",
+      "*-xhigh"
     ]
   },
   "accounts": {
@@ -41,6 +42,14 @@
       "/root/.agy-accounts/b"
     ],
     "agy/reviewer": [
+      "/root/.agy-accounts/a",
+      "/root/.agy-accounts/b"
+    ],
+    "agy/gemini-4-neon-low": [
+      "/root/.agy-accounts/a",
+      "/root/.agy-accounts/b"
+    ],
+    "agy/gemini-4-neon-medium": [
       "/root/.agy-accounts/a",
       "/root/.agy-accounts/b"
     ],
@@ -317,7 +326,7 @@
     }
   },
   "routing": {
-    "cross_family": true,
+    "cross_family": false,
     "claude_verifiers": {
       "guarded": [
         "claude",
@@ -347,6 +356,18 @@
       [
         "agy",
         "gemini-helium-high"
+      ],
+      [
+        "agy",
+        "gemini-4-neon-low"
+      ],
+      [
+        "agy",
+        "gemini-4-neon-medium"
+      ],
+      [
+        "agy",
+        "gemini-4-neon-high"
       ],
       [
         "codex",
