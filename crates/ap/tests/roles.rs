@@ -447,7 +447,7 @@ fn roles_file_lists_every_role() {
 fn every_service_names_its_role() {
     let table: BTreeMap<&str, &str> = BTreeMap::from([
         ("ap-work", "dispatch"),
-        ("ap-orchestrate", "rule"),
+        ("ap-orchestrate", "dispatch"),
         ("ap-deliver", "deliver"),
         ("ap-watch", "watch"),
         ("ap-watch-settings", "watch"),

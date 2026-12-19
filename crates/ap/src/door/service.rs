@@ -79,7 +79,7 @@ const AGENT_MAX: usize = 128;
 /// Maximum bytes accepted in `cap`.
 const CAP_MAX: usize = 128;
 /// Allowed read operations for verb `read`.
-const READ_OPS: [&str; 5] = ["get", "search", "aggregate", "log", "describe"];
+const READ_OPS: [&str; 6] = ["get", "search", "aggregate", "log", "describe", "render"];
 /// Allowed action operations for verb `action`.
 const ACTION_OPS: [&str; 2] = ["validate", "apply"];
 /// Audit role allowed to proxy `deliver_run` over the door service socket.
@@ -734,8 +734,10 @@ fn parse_rule_name_opt(o: &Map<String, Value>) -> Result<Option<String>, Refusal
         Some(Value::String(s))
             if !s.is_empty()
                 && s.len() <= 128
+                && !s.contains("..")
                 && s.bytes().all(|b| {
-                    b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_'
+                    b.is_ascii_alphanumeric()
+                        || matches!(b, b'-' | b'_' | b'.' | b':' | b'/' | b'#')
                 }) =>
         {
             Ok(Some(s.clone()))
@@ -1188,6 +1190,7 @@ fn ont_search_has_pending_merge(shared: &Arc<ServiceShared>, uid: u32) -> bool {
             Ok(Some(st)) => break Some(st),
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
             _ => {
+                super::kill_group(child.id());
                 let _ = child.kill();
                 let _ = child.wait();
                 break None;

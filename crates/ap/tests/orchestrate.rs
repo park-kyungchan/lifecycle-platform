@@ -12,7 +12,8 @@ use ap::orchestrate::{
     EventKind, LEAD_START, Orchestrator, OutboxEntry, RiskTier, RuleCondition, SessionAffinity,
     SessionState, StartRequest, StepRequest, UNIT_USED, UseCheck, UseCheckSource, classify_deliver,
     default_quota_weekly_low_rule, effect_request_id, iso_week_year, parse_use_check,
-    use_check_command, use_check_service, use_check_unit_args,
+    rule_effect_role, rule_effect_role_for_euid, use_check_command, use_check_service,
+    use_check_unit_args,
 };
 use serde_json::{Value, json};
 use std::{
@@ -571,10 +572,7 @@ fn cli_end_to_end_and_systemd_units_match_contract() {
     let svc = fs::read_to_string(repo_root.join("deploy/ap-orchestrate.service")).unwrap();
     assert!(svc.contains("ExecStart=/usr/local/bin/ap orchestrate tick"));
     assert!(svc.contains("CPUQuota=15%"));
-    assert!(svc.contains("User=ap-rule"));
-    assert!(svc.contains("Group=ap-rule"));
-    assert!(svc.contains("Environment=ONT_ROLE=rule"));
-    assert!(svc.contains("Environment=HOME=/var/lib/agent-platform/orchestrator"));
+    assert!(svc.contains("Environment=ONT_ROLE=dispatch"));
     assert!(svc.contains("NoNewPrivileges=yes"));
     assert!(svc.contains("UMask=0077"));
     assert!(svc.contains("StateDirectory=agent-platform/orchestrator"));
@@ -4185,7 +4183,7 @@ fn effect_unit_used_runs_use_check_and_skips_free_text() {
         effect_request_id("unit-used-on-install", "level:use:u-check")
     );
     assert!(ont_admits_request_id(sent), "{sent}");
-    assert_eq!(apply.input["role"], "rule");
+    assert_eq!(apply.input["role"], rule_effect_role());
     assert_eq!(apply.input["parameters"]["unit"]["native_key"], "u-check");
     assert_eq!(
         apply.input["parameters"]["evidence"],
@@ -5500,7 +5498,7 @@ fn r22_every_terminal_end_opens_a_finding_and_emits_deliver_terminal() {
         assert_eq!(body["action_type"], "open_finding");
         assert_eq!(
             (body["agent"].as_str(), body["role"].as_str()),
-            (Some("ap-orchestrate"), Some("rule"))
+            (Some("ap-orchestrate"), Some(rule_effect_role()))
         );
         let p = &body["parameters"];
         let key = format!("deliver-run-{}", reason.replace([':', '_'], "-"));
@@ -6470,4 +6468,46 @@ fn r23_a_due_question_is_noted_locally_once_per_due_at() {
     assert_eq!(tick.executions.len(), 1);
     assert_eq!(lines(dir.path()).len(), 2);
     assert!(applied_actions(&fake).is_empty());
+}
+
+// spec: specs/ap/orchestrate.md#R15
+#[test]
+fn r15_rule_effect_role_uses_lead_as_root_and_rule_as_non_root() {
+    assert_eq!(rule_effect_role_for_euid(0), "lead");
+    assert_eq!(rule_effect_role_for_euid(970), "rule");
+    assert_eq!(rule_effect_role_for_euid(65_534), "rule");
+    let expected = if rustix::process::geteuid().as_raw() == 0 {
+        "lead"
+    } else {
+        "rule"
+    };
+    assert_eq!(rule_effect_role(), expected);
+}
+
+// spec: specs/ap/orchestrate.md#R9
+#[test]
+fn r9_save_state_atomic_matches_non_root_dir_owner() {
+    use std::os::unix::fs::MetadataExt;
+    if rustix::process::geteuid().as_raw() != 0 {
+        return;
+    }
+    let dir = TempDir::new("fchown-owner");
+    std::os::unix::fs::chown(dir.path(), Some(65_534), Some(65_534)).unwrap();
+    let orch = Orchestrator::new(dir.path());
+    orch.emit_event(
+        &EmitRequest {
+            id: Some("ev-owner-1".to_owned()),
+            event_kind: "unit_stalled".to_owned(),
+            session: None,
+            signal_kind: None,
+            payload: json!({"unit": "u-1"}),
+        },
+        t(1_795_000_000),
+    )
+    .unwrap();
+    for name in ["state.json", "orchestrate.lock"] {
+        let meta = fs::symlink_metadata(dir.path().join(name)).unwrap();
+        assert_eq!((meta.uid(), meta.gid()), (65_534, 65_534), "{name}");
+        assert_eq!(meta.mode() & 0o777, 0o600, "{name}");
+    }
 }

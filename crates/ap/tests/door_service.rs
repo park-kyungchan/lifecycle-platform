@@ -242,7 +242,10 @@ else:
 import json, sys
 with open({systemctl_log:?}, "a", encoding="utf-8") as f:
     f.write(json.dumps(sys.argv[1:]) + "\n")
-sys.stdout.write("queued\n")
+if len(sys.argv) > 1 and sys.argv[1] == "show":
+    sys.stdout.write("ActiveState=inactive\nExecMainStatus=0\n")
+else:
+    sys.stdout.write("queued\n")
 "#,
             systemctl_log = self.systemctl_log.to_string_lossy(),
         );
@@ -758,7 +761,7 @@ fn r13_assertion_fd_minimal_env_roles_live_reread_and_deliver_run() {
     assert_eq!(answer["answer"]["principal"], "uid:65534");
 
     // 2. read ops and action validate/apply work; store mismatch refused.
-    for op in ["get", "search", "aggregate", "log", "describe"] {
+    for op in ["get", "search", "aggregate", "log", "describe", "render"] {
         let (_, err, end) = env
             .send_as_nobody(&json!({"door": 1, "verb": "read", "op": op, "input": {}}).to_string());
         assert_eq!(
@@ -806,7 +809,7 @@ fn r13_assertion_fd_minimal_env_roles_live_reread_and_deliver_run() {
     );
 
     let calls = TempEnv::read_jsonl(&env.calls_log);
-    assert_eq!(calls.len(), 7);
+    assert_eq!(calls.len(), 8);
     let allowed_env: BTreeSet<&str> = ["HOME", "LANG", "ONT_AGENT", "ONT_ROLE", "PATH"]
         .into_iter()
         .collect();
@@ -826,10 +829,11 @@ fn r13_assertion_fd_minimal_env_roles_live_reread_and_deliver_run() {
             .unwrap()
             .contains(&json!("--door-assertion-fd"))
     );
-    assert_eq!(calls[6]["argv"][0], "action");
-    assert_eq!(calls[6]["argv"][1], "validate");
-    assert_eq!(calls[6]["argv"][2], "--client");
-    assert_eq!(calls[6]["argv"][3], "ap");
+    assert_eq!(calls[6]["argv"][0], "render");
+    assert_eq!(calls[7]["argv"][0], "action");
+    assert_eq!(calls[7]["argv"][1], "validate");
+    assert_eq!(calls[7]["argv"][2], "--client");
+    assert_eq!(calls[7]["argv"][3], "ap");
 
     // 3. deliver_run proxied over socket for admitted `rule` principal, gated by orchestrate-rules.json
     // and live store fact existence (Design §12.1 I3).
@@ -1159,4 +1163,220 @@ fn r11_audit_log_refuses_symlink_and_group_writable_file() {
         json!({"refused": {"code": "invalid_request", "field": "request"}})
     );
     assert!(fs::read_to_string(&env.log_path).unwrap().is_empty());
+}
+
+// spec: specs/ap/door.md#R11
+#[test]
+fn r11_deliver_run_rules_security_and_defaults() {
+    if !is_root() {
+        eprintln!("door_service: skipped (non-root)");
+        skipped(CHECK_SKIPS, "door-service-root");
+        return;
+    }
+    let env = TempEnv::new("rules-sec");
+    env.write_roles(json!({ "uid:65534": ["rule"] }), 0o644);
+    fs::write(&env.merge_flag, "1").unwrap();
+    let _daemon = env.start_daemon();
+
+    let good_rules = json!({
+        "rules": [{
+            "name": "deliver-run-on-merge",
+            "effect_action": "deliver:run",
+            "enabled": true,
+            "expiry": "2099-01-01T00:00:00Z"
+        }]
+    });
+
+    // Symlink rules file -> refused rule_scope.
+    let target = env.root.join("real-rules.json");
+    fs::write(&target, good_rules.to_string()).unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+    std::os::unix::fs::symlink(&target, &env.rules_path).unwrap();
+    let (_, _, end) =
+        env.send_as_nobody(&json!({"door": 1, "verb": "deliver_run", "role": "rule"}).to_string());
+    assert_eq!(
+        end,
+        json!({"refused": {"code": "not_admitted", "field": "rule_scope"}})
+    );
+    fs::remove_file(&env.rules_path).unwrap();
+
+    // World-writable rules file (0666) -> refused rule_scope.
+    env.write_rules(good_rules.clone(), 0o666);
+    let (_, _, end) =
+        env.send_as_nobody(&json!({"door": 1, "verb": "deliver_run", "role": "rule"}).to_string());
+    assert_eq!(
+        end,
+        json!({"refused": {"code": "not_admitted", "field": "rule_scope"}})
+    );
+
+    // Non-root-owned rules file -> refused rule_scope.
+    env.write_rules(good_rules.clone(), 0o644);
+    std::os::unix::fs::chown(&env.rules_path, Some(NOBODY_UID), Some(NOBODY_GID)).unwrap();
+    let (_, _, end) =
+        env.send_as_nobody(&json!({"door": 1, "verb": "deliver_run", "role": "rule"}).to_string());
+    assert_eq!(
+        end,
+        json!({"refused": {"code": "not_admitted", "field": "rule_scope"}})
+    );
+    std::os::unix::fs::chown(&env.rules_path, Some(0), Some(0)).unwrap();
+
+    // Path traversal rule name -> invalid_request rule.
+    let (_, _, end) = env.send_as_nobody(
+        &json!({"door": 1, "verb": "deliver_run", "role": "rule", "rule": "../evil"}).to_string(),
+    );
+    assert_eq!(
+        end,
+        json!({"refused": {"code": "invalid_request", "field": "rule"}})
+    );
+
+    // Valid root-owned 0644 rules file with future expiry, NO `rule` field in request -> admitted.
+    let (out, _, end) =
+        env.send_as_nobody(&json!({"door": 1, "verb": "deliver_run", "role": "rule"}).to_string());
+    assert_eq!(end, json!({"exit": 0}));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out).unwrap(),
+        json!({"status": "ok", "service": "ap-deliver.service"})
+    );
+}
+
+// spec: specs/ap/door.md#R11
+// spec: specs/ap/door.md#R13
+#[test]
+fn r11_orchestrate_routes_non_root_over_door_and_skips_again_rule_scope() {
+    if !is_root() {
+        eprintln!("door_service: skipped (non-root)");
+        skipped(CHECK_SKIPS, "door-service-root");
+        return;
+    }
+    let env = TempEnv::new("orch-door");
+    env.write_roles(json!({ "uid:65534": ["rule"] }), 0o644);
+    env.write_rules(
+        json!({"rules": [{"name": "deliver-run-on-merge", "effect_action": "deliver:run", "enabled": true}]}),
+        0o644,
+    );
+    let _daemon = env.start_daemon();
+
+    let state_dir = env.root.join("orch-state");
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    std::os::unix::fs::chown(&state_dir, Some(NOBODY_UID), Some(NOBODY_GID)).unwrap();
+
+    let have_deliver_req = Path::new(ap::door::DELIVER_REQUEST).is_file();
+    let mut seed = json!({
+        "version": 1,
+        "next_seq": 1,
+        "next_event_id": 1,
+        "sessions": {},
+        "rules": {
+            "urgent-notify": {
+                "name": "urgent-notify",
+                "event_kind": "finding_urgent",
+                "condition": {"always": true},
+                "effect_action": "notify:local",
+                "fallback_action": null,
+                "enabled": true,
+                "cooldown_seconds": 0,
+                "last_fired_at": null,
+                "max_retries": 3
+            },
+            "deliver-run-on-merge": {
+                "name": "deliver-run-on-merge",
+                "event_kind": "unit_merged",
+                "condition": {"always": true},
+                "effect_action": "deliver:run",
+                "fallback_action": "notify:local",
+                "enabled": true,
+                "cooldown_seconds": 0,
+                "last_fired_at": null,
+                "max_retries": 3
+            }
+        },
+        "inbox": [],
+        "rule_runs": [],
+        "idempotency_index": {}
+    });
+    if have_deliver_req {
+        seed["deliver_run"] = json!({
+            "rule": "deliver-run-on-merge",
+            "event": "level:merge:m-done",
+            "coalesced": [],
+            "again": false,
+            "pass": 1,
+            "requested": false,
+            "requested_epoch": 1795000000,
+            "before": null,
+            "retries": 0,
+            "finding_tries": 0,
+            "from_again": true
+        });
+    }
+    let state_path = state_dir.join("state.json");
+    fs::write(&state_path, seed.to_string()).unwrap();
+    fs::set_permissions(&state_path, fs::Permissions::from_mode(0o600)).unwrap();
+    std::os::unix::fs::chown(&state_path, Some(NOBODY_UID), Some(NOBODY_GID)).unwrap();
+
+    // Non-root `ap orchestrate tick`: `finding_urgent` search must route via AP_DOOR_SERVICE
+    // (stub `ont` is NOT on PATH), and when `/etc/agent-platform/deliver.json` exists,
+    // `from_again` deliver_run refused `rule_scope` (no pending merge in store) must conclude as
+    // `skipped` / `nothing_left` with zero `open_finding` apply.
+    let ap_copy = env.bin_dir.join("ap");
+    fs::copy(AP, &ap_copy).unwrap();
+    fs::set_permissions(&ap_copy, fs::Permissions::from_mode(0o755)).unwrap();
+    let tmp_bin = env.root.join("no-ont-bin");
+    fs::create_dir_all(&tmp_bin).unwrap();
+    fs::set_permissions(&tmp_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::copy(env.bin_dir.join("systemctl"), tmp_bin.join("systemctl")).unwrap();
+    fs::set_permissions(tmp_bin.join("systemctl"), fs::Permissions::from_mode(0o755)).unwrap();
+    let output = Command::new("setpriv")
+        .args([
+            &format!("--reuid={NOBODY_UID}"),
+            &format!("--regid={NOBODY_GID}"),
+            "--clear-groups",
+            "env",
+            &format!("AP_DOOR_SERVICE={}", env.sock.to_string_lossy()),
+            &format!("PATH={}:/usr/bin:/bin", tmp_bin.to_string_lossy()),
+            "ONT_ROLE=rule",
+            ap_copy.to_str().unwrap(),
+            "orchestrate",
+            "tick",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--store",
+            env.store_dir.to_str().unwrap(),
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "status={:?} stdout={} stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let calls = TempEnv::read_jsonl(&env.calls_log);
+    assert!(
+        calls.iter().any(
+            |c| c["argv"][0] == "search" && c["assertion"] == json!({"principal": "uid:65534"})
+        ),
+        "expected search via door; calls={calls:?}"
+    );
+    assert!(
+        !calls.iter().any(|c| c["argv"][0] == "action"),
+        "expected zero open_finding apply on again rule_scope; calls={calls:?}"
+    );
+    if have_deliver_req {
+        let after: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+        assert!(
+            after["deliver_run"].is_null(),
+            "deliver_run={}",
+            after["deliver_run"]
+        );
+        let runs = after["rule_runs"].as_array().unwrap();
+        assert!(
+            runs.iter()
+                .any(|r| r["status"] == "skipped" && r["reason"] == "nothing_left"),
+            "rule_runs={runs:?}"
+        );
+    }
 }

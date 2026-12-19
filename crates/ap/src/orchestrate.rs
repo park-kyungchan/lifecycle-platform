@@ -87,8 +87,44 @@ pub const LEAD_START_ROLE: &str = "lead";
 /// The event kind `deliver:run` emits on a terminal end of a delivery (`specs/ap/orchestrate.md` R22).
 pub const DELIVER_TERMINAL: &str = "deliver_terminal";
 
+/// Role for `rule`-scoped write effects (`unit:used`, `deliver:run` findings) for a given euid:
+/// `"lead"` while `ap-orchestrate` still runs as root (`uid:0` does not hold `rule` in
+/// `deploy/roles.json`), `"rule"` once running as non-root `ap-rule` (`uid:970`).
+pub const fn rule_effect_role_for_euid(euid: u32) -> &'static str {
+    if euid == 0 { "lead" } else { "rule" }
+}
+
+/// Effective role for `rule`-scoped write effects (`unit:used`, `deliver:run` findings).
+pub fn rule_effect_role() -> &'static str {
+    rule_effect_role_for_euid(rustix::process::geteuid().as_raw())
+}
+
+/// When running as root inside a directory owned by a non-root user (e.g. `ap-work.service`
+/// emitting into `ap-rule`'s state directory), match the newly created file's owner/group to the
+/// parent directory so the non-root owner never loses access (`EACCES`).
+fn match_dir_owner(dir: &Path, file: &File) -> Result<(), OrchestrateError> {
+    use std::os::unix::fs::MetadataExt;
+    if rustix::process::geteuid().as_raw() != 0 {
+        return Ok(());
+    }
+    let meta = fs::metadata(dir).map_err(|_| {
+        OrchestrateError::new("io_error", "state_dir", "cannot stat state directory")
+    })?;
+    let (uid, gid) = (meta.uid(), meta.gid());
+    if uid == 0 && gid == 0 {
+        return Ok(());
+    }
+    std::os::unix::fs::fchown(file, Some(uid), Some(gid)).map_err(|_| {
+        OrchestrateError::new(
+            "io_error",
+            "state",
+            "cannot chown file to state directory owner",
+        )
+    })
+}
+
 /// The role a `deliver:run` effect claims for its finding (`open_finding`, `see_finding_again`,
-/// `reopen_finding`): `rule` (`work@53`, `specs/ap/roles.md` R7).
+/// `reopen_finding`): `rule` (`work@53`, `specs/ap/roles.md` R7) when running non-root.
 pub const DELIVER_FINDING_ROLE: &str = "rule";
 
 /// The detector of the findings of `deliver:run` (`specs/ap/orchestrate.md` R22).
@@ -579,6 +615,9 @@ pub struct DeliverPending {
     /// Attempts at the finding of `terminal`.
     #[serde(default)]
     pub finding_tries: u8,
+    /// True when this pending entry is a follow-up `again` request after a concluded delivery.
+    #[serde(default)]
+    pub from_again: bool,
 }
 
 /// A terminal end of a delivery (`specs/ap/orchestrate.md` R22): the reason, the record's members
@@ -935,6 +974,7 @@ impl Orchestrator {
             .map_err(|_| OrchestrateError::new("io_error", "lock", "cannot open lock file"))?;
         f.set_permissions(fs::Permissions::from_mode(0o600))
             .map_err(|_| OrchestrateError::new("io_error", "lock", "cannot chmod lock file"))?;
+        match_dir_owner(&self.state_dir, &f)?;
         rustix::fs::flock(&f, rustix::fs::FlockOperation::LockExclusive)
             .map_err(|_| OrchestrateError::new("busy", "lock", "cannot lock state directory"))?;
         Ok(f)
@@ -989,6 +1029,7 @@ impl Orchestrator {
             .map_err(|_| {
                 OrchestrateError::new("io_error", "ledger", "cannot chmod ledger.jsonl")
             })?;
+        match_dir_owner(&self.state_dir, &file)?;
         file.write_all(&line).map_err(|_| {
             OrchestrateError::new("io_error", "ledger", "cannot append to ledger.jsonl")
         })?;
@@ -1020,6 +1061,7 @@ impl Orchestrator {
                 .map_err(|_| {
                     OrchestrateError::new("io_error", "state", "cannot chmod temporary state file")
                 })?;
+            match_dir_owner(&self.state_dir, &file)?;
             file.write_all(&bytes).map_err(|_| {
                 OrchestrateError::new("io_error", "state", "cannot write temporary state file")
             })?;
@@ -1640,6 +1682,7 @@ impl Orchestrator {
             .map_err(|_| {
                 OrchestrateError::new("io_error", "outbox", "cannot chmod outbox.jsonl")
             })?;
+        match_dir_owner(&self.state_dir, &file)?;
         let len = file
             .metadata()
             .map_err(|_| OrchestrateError::new("io_error", "outbox", "cannot stat outbox.jsonl"))?
@@ -3357,7 +3400,7 @@ fn unit_used_effect(
     let actor = crate::store::Actor {
         agent: "ap-orchestrate",
         session: &rule.name,
-        role: UNIT_USED_ROLE,
+        role: rule_effect_role(),
     };
     let body = crate::store::body(
         &actor,
@@ -3492,7 +3535,11 @@ fn deliver_request(
                     "role" => "role",
                     "uid" => "uid",
                     "principal" => "principal",
-                    _ => "rule_scope",
+                    "store" => "store",
+                    "capability" => "capability",
+                    "run" => "run",
+                    "verb" => "verb",
+                    _ => "unknown",
                 };
                 return Err(crate::door::DeliverError::Refused("not_admitted", field));
             }
@@ -3539,6 +3586,7 @@ fn deliver_run_effect(
                 retries: 0,
                 terminal: None,
                 finding_tries: 0,
+                from_again: false,
             });
             EffectOutcome::Applied("requested".to_owned())
         }
@@ -3741,6 +3789,21 @@ fn poll_deliver_run(
                 state.deliver_run = Some(p);
                 return true;
             }
+            Err(crate::door::DeliverError::Refused("not_admitted", "rule_scope"))
+                if p.from_again =>
+            {
+                deliver_record(
+                    state,
+                    counters,
+                    &p.event,
+                    &rule.name,
+                    "skipped",
+                    "nothing_left",
+                    ts,
+                );
+                state.deliver_run = None;
+                return true;
+            }
             Err(e) => {
                 let reason = match e {
                     crate::door::DeliverError::Refused(code, field) => {
@@ -3888,6 +3951,7 @@ fn deliver_conclude(
         retries: 0,
         terminal: None,
         finding_tries: 0,
+        from_again: true,
     };
     match deliver_request(sys, &rule.name) {
         Ok((before, running)) => {
@@ -3904,6 +3968,17 @@ fn deliver_conclude(
                 &rule.name,
                 "deliver_requested",
                 "again",
+                ts,
+            );
+        }
+        Err(crate::door::DeliverError::Refused("not_admitted", "rule_scope")) => {
+            deliver_record(
+                state,
+                counters,
+                &event,
+                &rule.name,
+                "skipped",
+                "nothing_left",
                 ts,
             );
         }
@@ -3957,7 +4032,7 @@ fn deliver_finding(
     let actor = crate::store::Actor {
         agent: "ap-orchestrate",
         session: &rule.name,
-        role: DELIVER_FINDING_ROLE,
+        role: rule_effect_role(),
     };
     let finding = crate::host::id("finding", &key);
     let mut apply = |verb: &str, action: &str, parameters: Value| {
@@ -5881,7 +5956,7 @@ fn orchestrate_ont_call(
         };
     };
     let mut req = match command {
-        [op @ ("get" | "search" | "aggregate" | "log" | "describe")] => {
+        [op @ ("get" | "search" | "aggregate" | "log" | "describe" | "render")] => {
             json!({ "door": 1, "verb": "read", "op": op, "input": body })
         }
         ["action", op @ ("validate" | "apply"), ..] => {
