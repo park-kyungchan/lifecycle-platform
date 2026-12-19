@@ -628,3 +628,62 @@ fn cli_orchestrate_plan_explain_pause_and_resume_accept_flags() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn work55_schema_criteria_and_grants_contract() {
+    let raw = include_str!("../../../ontology/work.schema.json");
+    let schema: serde_json::Value = serde_json::from_str(raw).unwrap();
+    assert_eq!(schema["version"], 55);
+    // Carbon MF-01: zero orchestration_plan event object.
+    assert!(schema["object_types"].get("orchestration_plan").is_none());
+    assert!(
+        schema["action_types"]
+            .get("record_orchestration_plan")
+            .is_none()
+    );
+
+    // Carbon MF-03: upsert_automation_rule enforces self_dependency_forbidden & cooldown_negative.
+    let uar_criteria: Vec<&str> = schema["action_types"]["upsert_automation_rule"]
+        ["submission_criteria"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["code"].as_str().unwrap())
+        .collect();
+    assert!(uar_criteria.contains(&"self_dependency_forbidden"));
+    assert!(uar_criteria.contains(&"cooldown_negative"));
+
+    // close_install enforces duration_negative.
+    let ci_criteria: Vec<&str> = schema["action_types"]["close_install"]["submission_criteria"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["code"].as_str().unwrap())
+        .collect();
+    assert!(ci_criteria.contains(&"duration_negative"));
+
+    // Opus PRE-01: withdraw_question refuses withdrawing to=user questions.
+    let wq_criteria: Vec<&str> = schema["action_types"]["withdraw_question"]
+        ["submission_criteria"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["code"].as_str().unwrap())
+        .collect();
+    assert!(wq_criteria.contains(&"user_question_cannot_be_withdrawn"));
+
+    // Grants lockstep for sql_forest_brief and sql_orchestrator_queue (Carbon MF-02 / Opus S7).
+    for (idx, g) in schema["grants"].as_array().unwrap().iter().enumerate() {
+        let role = g.get("role").and_then(|v| v.as_str());
+        if idx == 0 || matches!(role, Some("lead" | "rule" | "dispatch" | "watch")) {
+            let fns: Vec<&str> = g["functions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect();
+            assert!(fns.contains(&"sql_forest_brief"), "role={role:?}");
+            assert!(fns.contains(&"sql_orchestrator_queue"), "role={role:?}");
+        }
+    }
+}

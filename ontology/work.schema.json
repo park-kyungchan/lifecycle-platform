@@ -1,7 +1,7 @@
 {
  "format": "ontology-schema/v1",
  "domain": "work",
- "version": 54,
+ "version": 55,
  "namespace": {
   "instance": "vps://palantirkc",
   "account": "root"
@@ -443,6 +443,37 @@
   "service_unit": {
    "base": "string",
    "pattern": "^[a-z0-9-]+\\.service$"
+  },
+  "request_lane": {
+   "base": "string",
+   "enum": [
+    "question",
+    "design_intake",
+    "execution_order",
+    "owner_approval",
+    "side_artifact",
+    "incident",
+    "aside"
+   ]
+  },
+  "wave_constraint_state": {
+   "base": "string",
+   "enum": [
+    "ready",
+    "queued",
+    "blocked",
+    "draining",
+    "suppressed"
+   ]
+  },
+  "automation_rule_mode": {
+   "base": "string",
+   "enum": [
+    "active",
+    "muted",
+    "paused",
+    "disabled"
+   ]
   }
  },
  "sources": {
@@ -965,6 +996,21 @@
      },
      "required": false,
      "description": "Where role came from (version 42): rule, written by the action's rule; log, carried by ontology/migrate from the action log, a claim."
+    },
+    "duration_seconds": {
+     "type": "integer",
+     "required": false,
+     "description": "Total wall-clock seconds from start_install to close_install."
+    },
+    "deliver_wait_seconds": {
+     "type": "integer",
+     "required": false,
+     "description": "Seconds spent waiting on locks or coalescing before the install build began."
+    },
+    "build_seconds": {
+     "type": "integer",
+     "required": false,
+     "description": "Seconds spent compiling or installing the target artifacts."
     }
    }
   },
@@ -1106,6 +1152,13 @@
      },
      "required": false,
      "description": "What the request is about while route is subject (route_request); cleared by set_request_aside."
+    },
+    "lane": {
+     "type": {
+      "value_type": "request_lane"
+     },
+     "required": false,
+     "description": "Execution lane assigned to the request (question, design_intake, execution_order, owner_approval, side_artifact, incident, aside)."
     }
    }
   },
@@ -2401,6 +2454,39 @@
      },
      "required": false,
      "description": "UTC timestamp when the rule last fired."
+    },
+    "depends_on_rule": {
+     "type": {
+      "ref": "automation_rule"
+     },
+     "required": false,
+     "description": "Optional single-hop upstream automation rule this rule depends on."
+    },
+    "partition_key": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 128,
+     "description": "Optional partition key scoping this rule's queue and concurrency limit."
+    },
+    "paused_reason": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 400,
+     "description": "Reason the rule was muted, paused, or disabled by an operator or circuit breaker."
+    },
+    "auto_paused_at": {
+     "type": {
+      "value_type": "utc_time"
+     },
+     "required": false,
+     "description": "UTC timestamp when the circuit breaker last auto-paused this rule."
+    },
+    "mode": {
+     "type": {
+      "value_type": "automation_rule_mode"
+     },
+     "required": false,
+     "description": "Explicit execution mode distinguishing active, muted, paused (manual allowed), and disabled (all blocked)."
     }
    }
   },
@@ -3183,6 +3269,19 @@
      },
      "required": false,
      "description": "The keys of the units the wave starts with (at most 8 of 80 bytes)."
+    },
+    "partition_key": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 128,
+     "description": "Deterministic partition lock key owning this wave's write set (e.g. repo:lifecycle-platform/core)."
+    },
+    "constraint_state": {
+     "type": {
+      "value_type": "wave_constraint_state"
+     },
+     "required": false,
+     "description": "Latest Apollo solver constraint state for this wave (ready, queued, blocked, draining, suppressed)."
     }
    }
   },
@@ -4798,6 +4897,18 @@
      "type": "string",
      "required": false,
      "max_bytes": 100
+    },
+    "duration_seconds": {
+     "type": "integer",
+     "required": false
+    },
+    "deliver_wait_seconds": {
+     "type": "integer",
+     "required": false
+    },
+    "build_seconds": {
+     "type": "integer",
+     "required": false
     }
    },
    "submission_criteria": [
@@ -4815,6 +4926,51 @@
        ]
       }
      ]
+    },
+    {
+     "code": "duration_negative",
+     "message": "duration_seconds, deliver_wait_seconds, and build_seconds must be zero or greater when given.",
+     "none": [
+      {
+       "all": [
+        {
+         "present": "$duration_seconds"
+        },
+        {
+         "lt": [
+          "$duration_seconds",
+          0
+         ]
+        }
+       ]
+      },
+      {
+       "all": [
+        {
+         "present": "$deliver_wait_seconds"
+        },
+        {
+         "lt": [
+          "$deliver_wait_seconds",
+          0
+         ]
+        }
+       ]
+      },
+      {
+       "all": [
+        {
+         "present": "$build_seconds"
+        },
+        {
+         "lt": [
+          "$build_seconds",
+          0
+         ]
+        }
+       ]
+      }
+     ]
     }
    ],
    "rules": [
@@ -4827,7 +4983,10 @@
       "rollback_content": "$rollback_content",
       "code": "$code",
       "status": "closed",
-      "closed_at": "$now"
+      "closed_at": "$now",
+      "duration_seconds": "$duration_seconds",
+      "deliver_wait_seconds": "$deliver_wait_seconds",
+      "build_seconds": "$build_seconds"
      }
     },
     {
@@ -4933,6 +5092,12 @@
      "type": "string",
      "required": false,
      "max_bytes": 40
+    },
+    "lane": {
+     "type": {
+      "value_type": "request_lane"
+     },
+     "required": false
     }
    },
    "submission_criteria": [
@@ -4977,7 +5142,8 @@
       "runtime": "$runtime",
       "status": "current",
       "route": "unrouted",
-      "recorded_at": "$now"
+      "recorded_at": "$now",
+      "lane": "$lane"
      }
     }
    ]
@@ -5159,6 +5325,12 @@
       "ref": "subject"
      },
      "required": true
+    },
+    "lane": {
+     "type": {
+      "value_type": "request_lane"
+     },
+     "required": false
     }
    },
    "submission_criteria": [
@@ -5205,7 +5377,8 @@
      "set": {
       "route": "subject",
       "subject": "$subject",
-      "routed_at": "$now"
+      "routed_at": "$now",
+      "lane": "$lane"
      }
     },
     {
@@ -12807,9 +12980,69 @@
       "value_type": "utc_time"
      },
      "required": false
+    },
+    "depends_on_rule": {
+     "type": {
+      "ref": "automation_rule"
+     },
+     "required": false
+    },
+    "partition_key": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 128
+    },
+    "paused_reason": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 400
+    },
+    "auto_paused_at": {
+     "type": {
+      "value_type": "utc_time"
+     },
+     "required": false
+    },
+    "mode": {
+     "type": {
+      "value_type": "automation_rule_mode"
+     },
+     "required": false
     }
    },
-   "submission_criteria": [],
+   "submission_criteria": [
+    {
+     "code": "self_dependency_forbidden",
+     "message": "An automation rule cannot depend on itself.",
+     "none": [
+      {
+       "all": [
+        {
+         "present": "$depends_on_rule"
+        },
+        {
+         "eq": [
+          "$automation_rule",
+          "$depends_on_rule"
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "code": "cooldown_negative",
+     "message": "cooldown_seconds must be zero or greater.",
+     "all": [
+      {
+       "ge": [
+        "$cooldown_seconds",
+        0
+       ]
+      }
+     ]
+    }
+   ],
    "rules": [
     {
      "create_or_modify_object": "automation_rule",
@@ -12820,7 +13053,12 @@
       "fallback_action": "$fallback_action",
       "enabled": "$enabled",
       "cooldown_seconds": "$cooldown_seconds",
-      "last_fired_at": "$last_fired_at"
+      "last_fired_at": "$last_fired_at",
+      "depends_on_rule": "$depends_on_rule",
+      "partition_key": "$partition_key",
+      "paused_reason": "$paused_reason",
+      "auto_paused_at": "$auto_paused_at",
+      "mode": "$mode"
      }
     }
    ]
@@ -15578,6 +15816,17 @@
       "ref": "request"
      },
      "required": true
+    },
+    "partition_key": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 128
+    },
+    "constraint_state": {
+     "type": {
+      "value_type": "wave_constraint_state"
+     },
+     "required": false
     }
    },
    "submission_criteria": [
@@ -15848,7 +16097,9 @@
       "first_units": "$first_units",
       "opened_by": "$by",
       "state": "planned",
-      "opened_at": "$now"
+      "opened_at": "$now",
+      "partition_key": "$partition_key",
+      "constraint_state": "$constraint_state"
      }
     }
    ]
@@ -15886,6 +16137,17 @@
       "ref": "request"
      },
      "required": true
+    },
+    "partition_key": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 128
+    },
+    "constraint_state": {
+     "type": {
+      "value_type": "wave_constraint_state"
+     },
+     "required": false
     }
    },
    "submission_criteria": [
@@ -16016,7 +16278,9 @@
      "set": {
       "state": "running",
       "lead_session": "$session",
-      "lead_lease_until": "$lease_until"
+      "lead_lease_until": "$lease_until",
+      "partition_key": "$partition_key",
+      "constraint_state": "$constraint_state"
      }
     },
     {
@@ -16043,6 +16307,17 @@
      },
      "required": true,
      "max_bytes": 600
+    },
+    "partition_key": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 128
+    },
+    "constraint_state": {
+     "type": {
+      "value_type": "wave_constraint_state"
+     },
+     "required": false
     }
    },
    "submission_criteria": [
@@ -16076,7 +16351,9 @@
      "modify_object": "wave",
      "set": {
       "state": "blocked",
-      "end_reason": "$reason"
+      "end_reason": "$reason",
+      "partition_key": "$partition_key",
+      "constraint_state": "$constraint_state"
      }
     }
    ]
@@ -16474,6 +16751,18 @@
        "eq": [
         "$question.state",
         "open"
+       ]
+      }
+     ]
+    },
+    {
+     "code": "user_question_cannot_be_withdrawn",
+     "message": "A question addressed to the user cannot be withdrawn; answer it with answer_question.",
+     "none": [
+      {
+       "eq": [
+        "$question.to",
+        "user"
        ]
       }
      ]
@@ -18425,6 +18714,58 @@
    },
    "answer_bytes": 16384,
    "sql": "SELECT s.service AS service, coalesce((SELECT p.outcome FROM object_service_pass AS p WHERE p.service = s.service ORDER BY p.ended_at DESC, p._key DESC LIMIT 1), '') AS last_outcome, coalesce((SELECT p.ended_at FROM object_service_pass AS p WHERE p.service = s.service ORDER BY p.ended_at DESC, p._key DESC LIMIT 1), '') AS last_ended_at, coalesce((SELECT p.ended_at FROM object_service_pass AS p WHERE p.service = s.service AND p.outcome = 'ok' ORDER BY p.ended_at DESC, p._key DESC LIMIT 1), '') AS last_ok_at, coalesce((SELECT p.next_due_by FROM object_service_pass AS p WHERE p.service = s.service ORDER BY p.ended_at DESC, p._key DESC LIMIT 1), '') AS next_due_by, CASE WHEN coalesce((SELECT p.next_due_by FROM object_service_pass AS p WHERE p.service = s.service ORDER BY p.ended_at DESC, p._key DESC LIMIT 1), '') <> '' AND (SELECT p.next_due_by FROM object_service_pass AS p WHERE p.service = s.service ORDER BY p.ended_at DESC, p._key DESC LIMIT 1) < (ont_day(:now) || 'T' || CASE WHEN ((:now % 86400) / 3600) < 10 THEN '0' || CAST(((:now % 86400) / 3600) AS TEXT) ELSE CAST(((:now % 86400) / 3600) AS TEXT) END || ':' || CASE WHEN (((:now % 86400) % 3600) / 60) < 10 THEN '0' || CAST((((:now % 86400) % 3600) / 60) AS TEXT) ELSE CAST((((:now % 86400) % 3600) / 60) AS TEXT) END || ':' || CASE WHEN (:now % 60) < 10 THEN '0' || CAST((:now % 60) AS TEXT) ELSE CAST((:now % 60) AS TEXT) END || 'Z') THEN 1 ELSE 0 END AS silent, coalesce((SELECT group_concat(DISTINCT json_extract(m.value, '$.reason_code')) FROM object_service_pass AS p JOIN json_each(p.members) AS m WHERE p._key = (SELECT q._key FROM object_service_pass AS q WHERE q.service = s.service ORDER BY q.ended_at DESC, q._key DESC LIMIT 1) AND json_extract(m.value, '$.member_result') = 'failed' AND coalesce(json_extract(m.value, '$.reason_code'), '') <> ''), '') AS failed_reasons, coalesce((SELECT group_concat(DISTINCT json_extract(m1.value, '$.reason_code')) FROM object_service_pass AS p1 JOIN json_each(p1.members) AS m1 WHERE p1._key = (SELECT q1._key FROM object_service_pass AS q1 WHERE q1.service = s.service ORDER BY q1.ended_at DESC, q1._key DESC LIMIT 1) AND json_extract(m1.value, '$.member_result') = 'failed' AND coalesce(json_extract(m1.value, '$.reason_code'), '') <> '' AND EXISTS (SELECT 1 FROM object_service_pass AS p2 JOIN json_each(p2.members) AS m2 WHERE p2._key = (SELECT q2._key FROM object_service_pass AS q2 WHERE q2.service = s.service ORDER BY q2.ended_at DESC, q2._key DESC LIMIT 1 OFFSET 1) AND json_extract(m2.value, '$.member_result') = 'failed' AND json_extract(m2.value, '$.reason_code') = json_extract(m1.value, '$.reason_code'))), '') AS repeated_failed_reasons FROM (SELECT DISTINCT sp.service AS service FROM object_service_pass AS sp WHERE (:service IS NULL OR :service = '' OR sp.service = :service)) AS s ORDER BY s.service"
+  },
+  "sql_forest_brief": {
+   "kind": "sql",
+   "description": "Single-call Forest Keeper summary of active intents, open findings by severity and oldest age, active holds, active agent sessions, automation rules, and host freshness.",
+   "parameters": {},
+   "returns": {
+    "array": {
+     "struct": {
+      "intents_draft": "integer",
+      "intents_confirmed": "integer",
+      "findings_open_urgent": "integer",
+      "findings_open_act": "integer",
+      "findings_open_info": "integer",
+      "findings_open_total": "integer",
+      "findings_oldest_open_at": "string",
+      "holds_active": "integer",
+      "sessions_running": "integer",
+      "sessions_waiting_signal": "integer",
+      "rules_enabled": "integer",
+      "rules_disabled": "integer",
+      "hosts_total": "integer",
+      "hosts_oldest_observed_at": "string"
+     }
+    }
+   },
+   "answer_bytes": 16384,
+   "sql": "SELECT (SELECT count(*) FROM object_intent AS i WHERE i.status = 'draft') AS intents_draft, (SELECT count(*) FROM object_intent AS i WHERE i.status = 'confirmed') AS intents_confirmed, (SELECT count(*) FROM object_finding AS f WHERE f.state = 'open' AND f.severity = 'urgent') AS findings_open_urgent, (SELECT count(*) FROM object_finding AS f WHERE f.state = 'open' AND f.severity = 'act') AS findings_open_act, (SELECT count(*) FROM object_finding AS f WHERE f.state = 'open' AND f.severity = 'info') AS findings_open_info, (SELECT count(*) FROM object_finding AS f WHERE f.state = 'open') AS findings_open_total, coalesce((SELECT min(f.first_seen_at) FROM object_finding AS f WHERE f.state = 'open'), '') AS findings_oldest_open_at, (SELECT count(*) FROM object_hold AS h WHERE h.status = 'active') AS holds_active, (SELECT count(*) FROM object_agent_session AS s WHERE s.state = 'running') AS sessions_running, (SELECT count(*) FROM object_agent_session AS s WHERE s.state = 'waiting_signal') AS sessions_waiting_signal, (SELECT count(*) FROM object_automation_rule AS r WHERE r.enabled = 1) AS rules_enabled, (SELECT count(*) FROM object_automation_rule AS r WHERE r.enabled = 0) AS rules_disabled, (SELECT count(*) FROM object_host AS hs) AS hosts_total, coalesce((SELECT min(hs.observed_at) FROM object_host AS hs WHERE hs.observed_at IS NOT NULL AND hs.observed_at <> ''), '') AS hosts_oldest_observed_at"
+  },
+  "sql_orchestrator_queue": {
+   "kind": "sql",
+   "description": "Explainable queue of planned, running, and blocked waves with partition keys, constraint states, leases, open questions, active holds, and cross-intent write-set overlap counts.",
+   "parameters": {},
+   "returns": {
+    "array": {
+     "struct": {
+      "wave": "string",
+      "intent_key": "string",
+      "number": "integer",
+      "priority": "integer",
+      "state": "string",
+      "partition_key": "string",
+      "constraint_state": "string",
+      "lead_session": "string",
+      "lead_lease_until": "string",
+      "open_questions": "integer",
+      "active_holds": "integer",
+      "write_set_overlaps": "integer"
+     }
+    }
+   },
+   "answer_bytes": 65536,
+   "sql": "SELECT w._key AS wave, coalesce(json_extract(w.intent, '$.native_key'), '') AS intent_key, w.number AS number, w.priority AS priority, w.state AS state, coalesce(w.partition_key, '') AS partition_key, coalesce(w.constraint_state, '') AS constraint_state, coalesce(w.lead_session, '') AS lead_session, coalesce(w.lead_lease_until, '') AS lead_lease_until, (SELECT count(*) FROM object_question AS q WHERE json_extract(q.wave, '$.native_key') = w._key AND q.state = 'open') AS open_questions, (SELECT count(*) FROM object_hold AS h WHERE h.status = 'active' AND json_extract(h.subject, '$.object_type') = 'wave' AND json_extract(h.subject, '$.native_key') = w._key) AS active_holds, (SELECT count(*) FROM object_unit AS a JOIN json_each(a.write_set) AS x JOIN object_unit AS b ON a._key <> b._key JOIN json_each(b.write_set) AS y WHERE (json_extract(a.wave_ref, '$.native_key') = w._key OR (a.wave_ref IS NULL AND a.wave = w.number AND json_extract(a.intent, '$.native_key') = json_extract(w.intent, '$.native_key'))) AND a.state IN ('draft', 'ready', 'running', 'accepted', 'stopped') AND b.state IN ('draft', 'ready', 'running', 'accepted', 'stopped') AND coalesce(a.repository, '') = coalesce(b.repository, '') AND coalesce(json_extract(a.intent, '$.native_key'), '') <> coalesce(json_extract(b.intent, '$.native_key'), '') AND (x.value = y.value OR (x.value LIKE '%/**' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) OR (y.value LIKE '%/**' AND substr(x.value, 1, length(y.value) - 2) = substr(y.value, 1, length(y.value) - 2)))) AS write_set_overlaps FROM object_wave AS w WHERE w.state IN ('planned', 'running', 'blocked') ORDER BY w.priority ASC, w.opened_at ASC, w._key ASC LIMIT 100"
   }
  },
  "grants": [
@@ -18501,6 +18842,7 @@
     "sql_design_forest",
     "sql_design_ledger",
     "sql_first_units_valid",
+    "sql_forest_brief",
     "sql_handover_bytes",
     "sql_list_size",
     "sql_list_widest",
@@ -18510,6 +18852,7 @@
     "sql_next_units",
     "sql_open_questions",
     "sql_open_sessions",
+    "sql_orchestrator_queue",
     "sql_owner_words",
     "sql_pass_outcome_of",
     "sql_relevels",
@@ -18676,6 +19019,7 @@
     "sql_design_forest",
     "sql_design_ledger",
     "sql_first_units_valid",
+    "sql_forest_brief",
     "sql_handover_bytes",
     "sql_list_size",
     "sql_list_widest",
@@ -18685,6 +19029,7 @@
     "sql_next_units",
     "sql_open_questions",
     "sql_open_sessions",
+    "sql_orchestrator_queue",
     "sql_owner_words",
     "sql_pass_outcome_of",
     "sql_relevels",
@@ -18820,11 +19165,13 @@
     "cost",
     "share",
     "sql_check_host",
+    "sql_forest_brief",
     "sql_merge_clearance",
     "sql_merge_queue",
     "sql_next_units",
     "sql_open_questions",
     "sql_open_sessions",
+    "sql_orchestrator_queue",
     "sql_route_model",
     "sql_service_health",
     "sql_stop_disposition",
@@ -18932,10 +19279,12 @@
     "cost",
     "share",
     "sql_check_host",
+    "sql_forest_brief",
     "sql_merge_clearance",
     "sql_merge_queue",
     "sql_next_units",
     "sql_open_sessions",
+    "sql_orchestrator_queue",
     "sql_route_model",
     "sql_service_health",
     "sql_stop_disposition",
@@ -19109,6 +19458,7 @@
     "sql_design_forest",
     "sql_design_ledger",
     "sql_first_units_valid",
+    "sql_forest_brief",
     "sql_handover_bytes",
     "sql_list_size",
     "sql_list_widest",
@@ -19118,6 +19468,7 @@
     "sql_next_units",
     "sql_open_questions",
     "sql_open_sessions",
+    "sql_orchestrator_queue",
     "sql_owner_words",
     "sql_pass_outcome_of",
     "sql_relevels",
