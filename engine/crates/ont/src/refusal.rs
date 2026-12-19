@@ -261,6 +261,9 @@ fn default_hint(code: &str, extra: &Map<String, Value>) -> &'static str {
         "schema_file_unreadable" => {
             "Check that the schema file exists, is readable, and is a regular file."
         }
+        "schema_frozen" => {
+            "Schema installs for this domain are frozen by schema-freeze.json during the soak window; wait until the operator removes schema-freeze.json."
+        }
         "schema_gen_refused" => {
             "Fix the schema file so ont schema check passes before generating code."
         }
@@ -280,6 +283,9 @@ fn default_hint(code: &str, extra: &Map<String, Value>) -> &'static str {
             "Reduce the number of objects or linked records touched by the action."
         }
         "store_busy" => "Another writer holds the SQLite lock; retry shortly.",
+        "store_frozen" => {
+            "Store writes are frozen by freeze.json during cutover; reads remain available until the operator removes freeze.json."
+        }
         "store_not_found" => {
             "Check --store / --sql-store path; pass an existing ont-sql store directory."
         }

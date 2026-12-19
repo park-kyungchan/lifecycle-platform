@@ -1,0 +1,1135 @@
+#!/usr/bin/env python3
+"""ap-store-cutover: guarded cutover, soak rollback, and dump verification for a domain store.
+
+Implements DESIGN-postgresql-vps.md H2, H11, and H12:
+  - One JSON line per step on stdout; stops immediately on the first failure.
+  - Reuses `ont-pg-corpus` (`sync-and-bench`, `export`) as subprocesses; duplicates no PG copy logic.
+  - Writes flag/marker files atomically (0600, no symlink traversal).
+  - Never prints credentials or PII.
+
+Subcommands:
+  plan        Dry-run precondition checks only (mutates nothing).
+  run         Execute cutover (--confirm required). Keeps freeze.json on any failure before backend.json.
+  rollback    Export PG back to SQLite inside the 48h soak window (--confirm required).
+  verify-dump Restore a pg_dump -Fc archive into an ephemeral scratch DB and check counts/sequences.
+
+Usage:
+  ap-store-cutover plan --store DIR --rehearsal FILE --pg-socket DIR --pg-db DB --pg-user USER --domain work
+  ap-store-cutover run --store DIR --rehearsal FILE --pg-socket DIR --pg-db DB --pg-user USER --domain work --confirm
+  ap-store-cutover rollback --store DIR --pg-socket DIR --pg-db DB --pg-user USER --domain work --confirm
+  ap-store-cutover verify-dump --dump FILE --pg-container NAME --pg-db DB --domain work
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+
+VALID_NAME = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
+VALID_CONTAINER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$")
+VALID_UNIT = re.compile(r"^[A-Za-z0-9_.@:-]+\.(service|timer)$")
+REHEARSAL_MAX_AGE_S = 7 * 24 * 3600
+REHEARSAL_MAX_FUTURE_S = 300
+DEFAULT_MIN_FREE_MIB = 10240  # 10 GiB (DESIGN H2)
+DEFAULT_PG_PORT = 5432
+DEFAULT_IO_TIMEOUT_MS = 600000
+DEFAULT_UNIT_DIR = "/etc/systemd/system"
+SOAK_HOURS = 48
+CONSUMER_SCRIPTS = (
+    "ap-storage-check",
+    "ap-store-archive",
+    "backup-store.sh",
+    "restore-drill.sh",
+)
+LONG_TIMEOUT_S = 4 * 3600
+SHORT_TIMEOUT_S = 120
+ACTIVE_STATES = frozenset(("active", "activating", "reloading", "deactivating"))
+SIDECARS = ("-wal", "-shm", "-journal")
+
+
+class StepError(Exception):
+    def __init__(self, step, detail, emitted=False, extra=None):
+        super().__init__(detail)
+        self.step = step
+        self.detail = detail
+        self.emitted = emitted
+        self.extra = extra or {}
+
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+
+def ms_since(start):
+    return round((time.monotonic() - start) * 1000, 1)
+
+
+def first_line(data):
+    text = data.decode("utf-8", "replace") if isinstance(data, bytes) else (data or "")
+    for line in text.splitlines():
+        if line.strip():
+            return line.strip()[:300]
+    return ""
+
+
+def parse_rfc3339(value):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("empty timestamp")
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    dt = datetime.fromisoformat(text)
+    if dt.tzinfo is None:
+        raise ValueError("timestamp lacks timezone offset")
+    return dt.astimezone(timezone.utc)
+
+
+def format_rfc3339(dt):
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def resolve_now(now_arg):
+    if not now_arg:
+        return datetime.now(timezone.utc)
+    return parse_rfc3339(now_arg)
+
+
+def check_valid_name(value, flag):
+    if not VALID_NAME.match(value):
+        raise StepError("args", f"{flag} must match {VALID_NAME.pattern}")
+    return value
+
+
+def check_valid_container(value):
+    if not VALID_CONTAINER.match(value):
+        raise StepError("args", f"--pg-container must match {VALID_CONTAINER.pattern}")
+    return value
+
+
+def check_no_symlink(path, step, label):
+    if os.path.islink(path):
+        raise StepError(step, f"{label} must not be a symbolic link: {path}")
+
+
+def write_atomic(path, payload, mode=0o600):
+    """Write text atomically to `path` with mode 0600, refusing symlinks."""
+    check_no_symlink(path, "write", os.path.basename(path))
+    parent = os.path.dirname(os.path.abspath(path))
+    tmp = os.path.join(parent, f".{os.path.basename(path)}.tmp.{os.getpid()}.{time.monotonic_ns()}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    dir_fd = os.open(parent, os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def fsync_dir(path):
+    dir_fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def read_json_bounded(path, max_bytes=1024 * 1024, step="read"):
+    check_no_symlink(path, step, path)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError as exc:
+        raise StepError(step, f"cannot open {path}: {exc.strerror}") from None
+    with os.fdopen(fd, "rb") as fh:
+        data = fh.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise StepError(step, f"{path} exceeds {max_bytes} bytes")
+    return data.decode("utf-8", "replace")
+
+
+def parse_rehearsal(path, now_dt):
+    """Parse rehearsal JSON or ap-store-rehearse JSONL and validate freshness + ok + bench_gate."""
+    raw = read_json_bounded(path, max_bytes=8 * 1024 * 1024, step="rehearsal")
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    if not lines:
+        raise StepError("rehearsal", "rehearsal file is empty")
+    records = []
+    # Try whole-document JSON first (pretty-printed single object); fall back to JSONL.
+    try:
+        whole = json.loads(raw)
+        if not isinstance(whole, dict):
+            raise StepError("rehearsal", "rehearsal JSON must be an object")
+        records = [whole]
+    except ValueError:
+        for idx, line in enumerate(lines, 1):
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                raise StepError("rehearsal", f"rehearsal line {idx} is not valid JSON") from None
+            if not isinstance(obj, dict):
+                raise StepError("rehearsal", f"rehearsal line {idx} is not a JSON object")
+            records.append(obj)
+    summary = records[-1]
+    if summary.get("ok") is not True:
+        raise StepError("rehearsal", "rehearsal ok is not true")
+
+    # Freshness check: explicit RFC3339 timestamp if present, else file mtime.
+    ts_source = "mtime"
+    ts_dt = None
+    for key in ("finished_at", "completed_at", "created_at", "timestamp", "started_at"):
+        val = summary.get(key)
+        if val is not None:
+            try:
+                ts_dt = parse_rfc3339(val)
+                ts_source = key
+            except ValueError:
+                raise StepError("rehearsal", f"rehearsal {key} is not valid RFC3339") from None
+            break
+    if ts_dt is None:
+        ts_dt = datetime.fromtimestamp(os.stat(path).st_mtime, tz=timezone.utc)
+    age_s = (now_dt - ts_dt).total_seconds()
+    if age_s > REHEARSAL_MAX_AGE_S:
+        raise StepError("rehearsal", f"rehearsal is older than 7 days ({round(age_s / 86400, 2)}d)")
+    if age_s < -REHEARSAL_MAX_FUTURE_S:
+        raise StepError("rehearsal", f"rehearsal timestamp is in the future ({round(-age_s, 1)}s)")
+
+    # Check bench_gate (either summary["bench_gate"], summary["functions_gate"], or JSONL step).
+    bench = summary.get("bench_gate")
+    if bench is None:
+        bench = summary.get("functions_gate")
+    if bench is None:
+        for rec in records:
+            if rec.get("step") == "bench_gate":
+                bench = {
+                    "ok": rec.get("pass") is True and rec.get("ok") is True,
+                    "checked": rec.get("checked"),
+                    "passed": rec.get("passed"),
+                    "failed": rec.get("failed"),
+                }
+                break
+    if not isinstance(bench, dict):
+        raise StepError("rehearsal", "rehearsal lacks bench_gate / functions_gate")
+    if bench.get("ok") is not True:
+        raise StepError("rehearsal", "rehearsal bench_gate.ok is not true")
+    failed = bench.get("failed")
+    checked = bench.get("checked")
+    passed = bench.get("passed")
+    if failed != 0 or not isinstance(checked, int) or checked <= 0 or passed != checked:
+        raise StepError(
+            "rehearsal",
+            f"rehearsal bench_gate must have checked>0, passed==checked, failed==0 (got checked={checked}, passed={passed}, failed={failed})",
+        )
+
+    # If command latency gate list is present, every command gate must pass.
+    gate = summary.get("gate")
+    if isinstance(gate, list):
+        bad = [g.get("command") for g in gate if not isinstance(g, dict) or g.get("pass") is not True]
+        if bad:
+            raise StepError("rehearsal", f"rehearsal latency gate failed for: {bad}")
+
+    return {
+        "timestamp": format_rfc3339(ts_dt),
+        "timestamp_source": ts_source,
+        "age_hours": round(age_s / 3600, 2),
+        "bench_checked": checked,
+        "bench_passed": passed,
+        "bench_failed": failed,
+    }
+
+
+def all_equal(value):
+    if isinstance(value, dict):
+        return all((v is True) if k == "equal" else all_equal(v) for k, v in value.items())
+    if isinstance(value, list):
+        return all(all_equal(v) for v in value)
+    return True
+
+
+def references_store(text, store_paths):
+    """True when a unit file references one of `store_paths` at a path boundary."""
+    for target in store_paths:
+        target = target.rstrip("/")
+        if not target:
+            continue
+        pattern = re.compile(re.escape(target) + r"(?=$|[/\s\"'`:;,])")
+        if pattern.search(text):
+            return True
+    return False
+
+
+def find_store_units(unit_dir, store_dir):
+    """Scan `unit_dir` for *.service and *.timer files referencing `store_dir`."""
+    if not os.path.isdir(unit_dir):
+        raise StepError("units", f"unit directory does not exist: {unit_dir}")
+    targets = sorted({os.path.abspath(store_dir), os.path.realpath(store_dir)})
+    matched = []
+    try:
+        entries = sorted(os.listdir(unit_dir))
+    except OSError as exc:
+        raise StepError("units", f"cannot list {unit_dir}: {exc.strerror}") from None
+    for name in entries:
+        if not VALID_UNIT.match(name):
+            continue
+        path = os.path.join(unit_dir, name)
+        if not os.path.isfile(path) or os.path.islink(path):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                content = fh.read(256 * 1024)
+        except OSError as exc:
+            raise StepError("units", f"cannot read unit {path}: {exc.strerror}") from None
+        if references_store(content, targets):
+            matched.append(name)
+    return matched
+
+
+def run_cmd(argv, timeout=SHORT_TIMEOUT_S, stdin_file=None, env=None):
+    try:
+        return subprocess.run(
+            argv,
+            stdin=stdin_file if stdin_file is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+            env=env,
+        )
+    except FileNotFoundError:
+        raise StepError("exec", f"{argv[0]} not found") from None
+    except subprocess.TimeoutExpired:
+        raise StepError("exec", f"{os.path.basename(argv[0])} timed out after {timeout}s") from None
+
+
+def unit_state(unit, systemctl_bin):
+    cp = run_cmd([systemctl_bin, "is-active", unit], timeout=30)
+    state = first_line(cp.stdout) or "unknown"
+    return state, (state in ACTIVE_STATES)
+
+
+def classify_units(units, systemctl_bin):
+    active, inactive, states = [], [], {}
+    for unit in units:
+        state, is_active = unit_state(unit, systemctl_bin)
+        states[unit] = state
+        if is_active:
+            active.append(unit)
+        else:
+            inactive.append(unit)
+    return active, inactive, states
+
+
+def sort_stop_order(units):
+    # Stop timers first so nothing new triggers, then non-serve services, then ont-serve.
+    timers = sorted(u for u in units if u.endswith(".timer"))
+    services = sorted(u for u in units if u.endswith(".service") and not u.startswith("ont-serve"))
+    serve = sorted(u for u in units if u.startswith("ont-serve") and u.endswith(".service"))
+    return timers + services + serve
+
+
+def sort_start_order(units):
+    # Start ont-serve first, then other services, then timers.
+    serve = sorted(u for u in units if u.startswith("ont-serve") and u.endswith(".service"))
+    services = sorted(u for u in units if u.endswith(".service") and not u.startswith("ont-serve"))
+    timers = sorted(u for u in units if u.endswith(".timer"))
+    return serve + services + timers
+
+
+def parse_last_json(step, cp):
+    text = cp.stdout.decode("utf-8", "replace").strip()
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        raise StepError(step, f"exit {cp.returncode}, no JSON output: {first_line(cp.stderr)}")
+    try:
+        value = json.loads(lines[-1])
+    except ValueError:
+        raise StepError(step, f"exit {cp.returncode}, invalid JSON output: {first_line(cp.stderr)}") from None
+    if not isinstance(value, dict):
+        raise StepError(step, "JSON output is not an object")
+    return value
+
+
+def resolve_corpus_bin(explicit):
+    if explicit:
+        if os.path.isfile(explicit) and os.access(explicit, os.X_OK):
+            return explicit
+        return None
+    return shutil.which("ont-pg-corpus")
+
+
+def resolve_bin(name):
+    found = shutil.which(name)
+    if not found:
+        raise StepError("exec", f"{name} not found on PATH")
+    return found
+
+
+def check_consumers(scripts_dir):
+    results = {}
+    missing = []
+    for name in CONSUMER_SCRIPTS:
+        path = os.path.join(scripts_dir, name)
+        if os.path.islink(path) or not os.path.isfile(path):
+            results[name] = False
+            missing.append(name)
+            continue
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                content = fh.read()
+        except OSError:
+            results[name] = False
+            missing.append(name)
+            continue
+        aware = "backend.json" in content
+        results[name] = aware
+        if not aware:
+            missing.append(name)
+    return results, missing
+
+
+def check_questions_dir(path):
+    if not os.path.isdir(path):
+        raise StepError("verify", f"questions directory not found: {path}")
+    cases_path = os.path.join(path, "cases.json")
+    raw = read_json_bounded(cases_path, max_bytes=2 * 1024 * 1024, step="verify")
+    try:
+        cases = json.loads(raw)
+    except ValueError:
+        raise StepError("verify", f"{cases_path} is not valid JSON") from None
+    if isinstance(cases, list):
+        count = len(cases)
+    elif isinstance(cases, dict) and isinstance(cases.get("cases"), list):
+        count = len(cases["cases"])
+    else:
+        raise StepError("verify", f"{cases_path} has unexpected shape")
+    return count
+
+
+def highest_sequence(reconcile):
+    seqs = reconcile.get("sequences")
+    if isinstance(seqs, dict):
+        return seqs
+    return None
+
+
+def step_emit(steps, name, ok, start, **detail):
+    ms = ms_since(start)
+    rec = {"step": name, "ok": ok, "ms": ms}
+    rec.update(detail)
+    emit(rec)
+    steps.append({"step": name, "ok": ok, "ms": ms})
+    if not ok:
+        raise StepError(name, detail.get("error") or f"{name} failed", emitted=True, extra=detail)
+
+
+def run_preconditions(args, steps, now_dt, rollback_mode=False):
+    # 1. Store directory and backend.json / sqlite presence.
+    t0 = time.monotonic()
+    store = os.path.abspath(args.store)
+    check_valid_name(args.domain, "--domain")
+    check_valid_name(args.pg_db, "--pg-db")
+    check_valid_name(args.pg_user, "--pg-user")
+    if not args.pg_socket.startswith("/"):
+        step_emit(steps, "store", False, t0, error="--pg-socket must be an absolute Unix socket directory")
+    if os.path.islink(store) or not os.path.isdir(store):
+        step_emit(steps, "store", False, t0, error=f"store directory missing or symlink: {store}")
+    marker = os.path.join(store, "backend.json")
+    if os.path.islink(marker):
+        step_emit(steps, "store", False, t0, error="backend.json must not be a symlink")
+    if not rollback_mode and os.path.exists(marker):
+        step_emit(steps, "store", False, t0, error="backend.json already exists; refusing cutover without --rollback")
+    sqlite_path = os.path.join(store, f"{args.domain}.sqlite")
+    if not rollback_mode:
+        if os.path.islink(sqlite_path) or not os.path.isfile(sqlite_path):
+            step_emit(steps, "store", False, t0, error=f"domain sqlite file missing or symlink: {sqlite_path}")
+    step_emit(steps, "store", True, t0, store=store, domain=args.domain, marker_present=os.path.exists(marker))
+
+    # 2. Rehearsal JSON freshness, ok, bench_gate.
+    t0 = time.monotonic()
+    reh_info = parse_rehearsal(args.rehearsal, now_dt)
+    step_emit(steps, "rehearsal", True, t0, **reh_info)
+
+    # 3. Free disk space >= 10 GiB (default 10240 MiB).
+    t0 = time.monotonic()
+    usage = shutil.disk_usage(store)
+    min_bytes = args.min_free_mib * 1024 * 1024
+    free_ok = usage.free >= min_bytes
+    step_emit(
+        steps,
+        "disk",
+        free_ok,
+        t0,
+        free_mib=round(usage.free / (1024 * 1024), 1),
+        min_free_mib=args.min_free_mib,
+        **({} if free_ok else {"error": f"free disk {round(usage.free / (1024 * 1024), 1)} MiB < {args.min_free_mib} MiB"}),
+    )
+
+    # 4. ont-pg-corpus binary exists and is executable.
+    t0 = time.monotonic()
+    corpus_bin = resolve_corpus_bin(args.ont_pg_corpus)
+    if not corpus_bin:
+        step_emit(steps, "binary", False, t0, error="ont-pg-corpus binary not found or not executable")
+    step_emit(steps, "binary", True, t0, ont_pg_corpus=corpus_bin)
+
+    # 5. Store consumer scripts contain backend.json awareness check (read-only).
+    t0 = time.monotonic()
+    scripts_dir = args.scripts_dir or os.path.dirname(os.path.abspath(__file__))
+    consumers, missing = check_consumers(scripts_dir)
+    if missing:
+        step_emit(
+            steps,
+            "consumers",
+            False,
+            t0,
+            scripts_dir=scripts_dir,
+            consumers=consumers,
+            missing_backend_json=missing,
+            error=f"consumer scripts lack backend.json awareness: {', '.join(missing)}",
+        )
+    step_emit(steps, "consumers", True, t0, scripts_dir=scripts_dir, consumers=consumers)
+
+    # 6. Discover systemd units referencing the store and inspect active state.
+    t0 = time.monotonic()
+    systemctl_bin = resolve_bin("systemctl")
+    units = find_store_units(args.unit_dir, store)
+    active, inactive, states = classify_units(units, systemctl_bin)
+    step_emit(
+        steps,
+        "units",
+        True,
+        t0,
+        unit_dir=args.unit_dir,
+        units=units,
+        active=active,
+        inactive=inactive,
+        states=states,
+    )
+
+    return {
+        "store": store,
+        "corpus_bin": corpus_bin,
+        "systemctl_bin": systemctl_bin,
+        "units": units,
+        "active": active,
+    }
+
+
+def stop_active_units(units, systemctl_bin, steps):
+    t0 = time.monotonic()
+    ordered = sort_stop_order(units)
+    stopped = []
+    for unit in ordered:
+        cp = run_cmd([systemctl_bin, "stop", unit], timeout=SHORT_TIMEOUT_S)
+        if cp.returncode != 0:
+            step_emit(
+                steps,
+                "stop_units",
+                False,
+                t0,
+                stopped=stopped,
+                failed_unit=unit,
+                error=f"systemctl stop {unit} exited {cp.returncode}: {first_line(cp.stderr)}",
+            )
+        state, still_active = unit_state(unit, systemctl_bin)
+        if still_active:
+            step_emit(
+                steps,
+                "stop_units",
+                False,
+                t0,
+                stopped=stopped,
+                failed_unit=unit,
+                state=state,
+                error=f"unit {unit} is still {state} after stop",
+            )
+        stopped.append(unit)
+    step_emit(steps, "stop_units", True, t0, stopped=stopped)
+    return stopped
+
+
+def start_stopped_units(units, systemctl_bin, steps):
+    t0 = time.monotonic()
+    ordered = sort_start_order(units)
+    started = []
+    for unit in ordered:
+        cp = run_cmd([systemctl_bin, "start", unit], timeout=SHORT_TIMEOUT_S)
+        if cp.returncode != 0:
+            step_emit(
+                steps,
+                "start_units",
+                False,
+                t0,
+                started=started,
+                failed_unit=unit,
+                error=f"systemctl start {unit} exited {cp.returncode}: {first_line(cp.stderr)}",
+            )
+        started.append(unit)
+    step_emit(steps, "start_units", True, t0, started=started)
+    return started
+
+
+def cmd_plan(args, steps):
+    now_dt = resolve_now(args.now)
+    info = run_preconditions(args, steps, now_dt, rollback_mode=args.rollback)
+    emit({
+        "ok": True,
+        "mode": "plan",
+        "store": info["store"],
+        "domain": args.domain,
+        "active_units": info["active"],
+        "steps": steps,
+    })
+    return 0
+
+
+def cmd_run(args, steps):
+    if not args.confirm:
+        raise StepError("confirm", "run requires --confirm")
+    now_dt = resolve_now(args.now)
+    started_at = format_rfc3339(now_dt)
+    soak_until = format_rfc3339(now_dt + timedelta(hours=SOAK_HOURS))
+
+    info = run_preconditions(args, steps, now_dt, rollback_mode=False)
+    store = info["store"]
+    corpus_bin = info["corpus_bin"]
+    systemctl_bin = info["systemctl_bin"]
+    all_units = info["units"]
+
+    # Refuse before touching any file if any active unit fails to stop or verify inactive.
+    stopped = stop_active_units(info["active"], systemctl_bin, steps)
+
+    freeze_path = os.path.join(store, "freeze.json")
+    sfreeze_path = os.path.join(store, "schema-freeze.json")
+    marker_path = os.path.join(store, "backend.json")
+    recovery_hint = (
+        f"rm -f {freeze_path}"
+        + (f" && systemctl start {' '.join(sort_start_order(stopped))}" if stopped else "")
+    )
+
+    # Step 1: write freeze.json atomically (0600) and verify no store unit is active.
+    t0 = time.monotonic()
+    freeze_doc = {"reason": "ap-store-cutover", "domain": args.domain, "started_at": started_at}
+    write_atomic(freeze_path, json.dumps(freeze_doc, separators=(",", ":")) + "\n", mode=0o600)
+    still_active, _, states = classify_units(all_units, systemctl_bin)
+    if still_active:
+        step_emit(
+            steps,
+            "freeze",
+            False,
+            t0,
+            active=still_active,
+            states=states,
+            recovery=recovery_hint,
+            error=f"active store units detected after freeze: {', '.join(still_active)}",
+        )
+    step_emit(steps, "freeze", True, t0, freeze_file=freeze_path)
+
+    marker_written = False
+    try:
+        # Step 2: copy via ont-pg-corpus sync-and-bench.
+        t0 = time.monotonic()
+        argv = [
+            corpus_bin,
+            "sync-and-bench",
+            "--domain", args.domain,
+            "--schema", args.domain,
+            "--host", args.pg_socket,
+            "--port", str(args.pg_port),
+            "--user", args.pg_user,
+            "--database", args.pg_db,
+            "--sqlite-dir", store,
+            "--io-timeout-ms", str(args.io_timeout_ms),
+        ]
+        cp = run_cmd(argv, timeout=LONG_TIMEOUT_S)
+        ans = parse_last_json("copy", cp)
+        copy_info = ans.get("copy")
+        if cp.returncode != 0 or ans.get("ok") is not True or not isinstance(copy_info, dict):
+            step_emit(
+                steps,
+                "copy",
+                False,
+                t0,
+                recovery=recovery_hint,
+                error=f"sync-and-bench failed (exit {cp.returncode}, ok={ans.get('ok')}): {first_line(cp.stderr)}",
+            )
+        step_emit(steps, "copy", True, t0, rows=copy_info.get("rows"), copy_ms=copy_info.get("ms"))
+
+        # Step 3: verify counts, canonical-JSON digests, highest action sequence, and optional questions.
+        t0 = time.monotonic()
+        reconcile = ans.get("reconcile")
+        pin_equal = isinstance(ans.get("pin"), dict) and ans["pin"].get("equal") is True
+        rec_equal = isinstance(reconcile, dict) and bool(reconcile) and all_equal(reconcile)
+        questions_count = None
+        q_equal = True
+        if args.questions_dir:
+            questions_count = check_questions_dir(args.questions_dir)
+            if isinstance(ans.get("questions"), (dict, list)):
+                q_equal = all_equal(ans["questions"])
+        verify_ok = pin_equal and rec_equal and q_equal
+        sequences = highest_sequence(reconcile) if isinstance(reconcile, dict) else None
+        step_emit(
+            steps,
+            "verify",
+            verify_ok,
+            t0,
+            pin_equal=pin_equal,
+            reconcile_equal=rec_equal,
+            questions_checked=bool(args.questions_dir),
+            questions_count=questions_count,
+            questions_equal=q_equal,
+            sequences=sequences,
+            tables=reconcile.get("tables") if isinstance(reconcile, dict) else None,
+            **({} if verify_ok else {
+                "recovery": recovery_hint,
+                "error": "reconcile/pin/questions mismatch after copy",
+            }),
+        )
+
+        # Step 4: write schema-freeze.json, write backend.json (exact 6-key R37 schema), remove freeze.json.
+        t0 = time.monotonic()
+        sfreeze_doc = {
+            "domains": [args.domain],
+            "started_at": started_at,
+            "soak_until": soak_until,
+        }
+        write_atomic(sfreeze_path, json.dumps(sfreeze_doc, separators=(",", ":")) + "\n", mode=0o600)
+        marker_doc = {
+            "backend": "postgresql",
+            "socket_dir": args.pg_socket,
+            "port": args.pg_port,
+            "database": args.pg_db,
+            "user": args.pg_user,
+            "domains": [{"name": args.domain, "pg_schema": args.domain}],
+        }
+        write_atomic(marker_path, json.dumps(marker_doc, separators=(",", ":")) + "\n", mode=0o600)
+        marker_written = True
+        os.unlink(freeze_path)
+        fsync_dir(store)
+        step_emit(
+            steps,
+            "switch",
+            True,
+            t0,
+            backend_marker=marker_path,
+            schema_freeze=sfreeze_path,
+            soak_until=soak_until,
+            frozen_sqlite_kept=os.path.join(store, f"{args.domain}.sqlite"),
+        )
+    except StepError as exc:
+        if not marker_written and "recovery" not in exc.extra:
+            exc.extra["recovery"] = recovery_hint
+        raise
+
+    restarted = start_stopped_units(stopped, systemctl_bin, steps)
+    emit({
+        "ok": True,
+        "mode": "run",
+        "store": store,
+        "domain": args.domain,
+        "started_at": started_at,
+        "soak_until": soak_until,
+        "backend_marker": marker_path,
+        "schema_freeze": sfreeze_path,
+        "restarted": restarted,
+        "sequences": sequences,
+        "steps": steps,
+    })
+    return 0
+
+
+def cmd_rollback(args, steps):
+    if not args.confirm:
+        raise StepError("confirm", "rollback requires --confirm")
+    now_dt = resolve_now(args.now)
+    stamp = now_dt.strftime("%Y%m%dt%H%M%Sz")
+    store = os.path.abspath(args.store)
+    check_valid_name(args.domain, "--domain")
+    check_valid_name(args.pg_db, "--pg-db")
+    check_valid_name(args.pg_user, "--pg-user")
+
+    # Check store, backend.json, and schema-freeze.json soak window.
+    t0 = time.monotonic()
+    if os.path.islink(store) or not os.path.isdir(store):
+        step_emit(steps, "soak_check", False, t0, error=f"store directory missing or symlink: {store}")
+    marker_path = os.path.join(store, "backend.json")
+    sfreeze_path = os.path.join(store, "schema-freeze.json")
+    freeze_path = os.path.join(store, "freeze.json")
+    if os.path.islink(marker_path) or not os.path.isfile(marker_path):
+        step_emit(steps, "soak_check", False, t0, error="backend.json missing or symlink; nothing to roll back")
+    try:
+        marker_doc = json.loads(read_json_bounded(marker_path, max_bytes=4096, step="soak_check"))
+    except ValueError:
+        step_emit(steps, "soak_check", False, t0, error="backend.json is not valid JSON")
+    if not isinstance(marker_doc, dict) or marker_doc.get("backend") != "postgresql":
+        step_emit(steps, "soak_check", False, t0, error="backend.json does not select postgresql")
+    if os.path.islink(sfreeze_path) or not os.path.isfile(sfreeze_path):
+        step_emit(steps, "soak_check", False, t0, error="schema-freeze.json missing; rollback allowed only during soak window")
+    try:
+        sf_doc = json.loads(read_json_bounded(sfreeze_path, max_bytes=4096, step="soak_check"))
+    except ValueError:
+        step_emit(steps, "soak_check", False, t0, error="schema-freeze.json is not valid JSON")
+    domains = sf_doc.get("domains") if isinstance(sf_doc, dict) else None
+    if not isinstance(domains, list) or args.domain not in domains:
+        step_emit(steps, "soak_check", False, t0, error=f"domain {args.domain} not listed in schema-freeze.json")
+    until_raw = sf_doc.get("soak_until") or sf_doc.get("until")
+    past_soak = False
+    if until_raw:
+        try:
+            until_dt = parse_rfc3339(until_raw)
+        except ValueError:
+            step_emit(steps, "soak_check", False, t0, error="schema-freeze.json soak_until/until is not valid RFC3339")
+        past_soak = now_dt > until_dt
+        if past_soak and not args.force_after_soak:
+            step_emit(
+                steps,
+                "soak_check",
+                False,
+                t0,
+                soak_until=until_raw,
+                error="past 48h soak window; pass --force-after-soak only with owner authorization",
+            )
+    corpus_bin = resolve_corpus_bin(args.ont_pg_corpus)
+    if not corpus_bin:
+        step_emit(steps, "soak_check", False, t0, error="ont-pg-corpus binary not found or not executable")
+    rollback_target = os.path.join(store, f"{args.domain}.sqlite.rollback")
+    for p in (rollback_target,) + tuple(rollback_target + s for s in SIDECARS):
+        if os.path.lexists(p):
+            step_emit(steps, "soak_check", False, t0, error=f"rollback target already exists: {p}")
+    step_emit(steps, "soak_check", True, t0, domain=args.domain, soak_until=until_raw, past_soak=past_soak)
+
+    systemctl_bin = resolve_bin("systemctl")
+    units = find_store_units(args.unit_dir, store)
+    active, _, _ = classify_units(units, systemctl_bin)
+    stopped = stop_active_units(active, systemctl_bin, steps)
+
+    t0 = time.monotonic()
+    freeze_doc = {"reason": "ap-store-cutover-rollback", "domain": args.domain, "started_at": format_rfc3339(now_dt)}
+    write_atomic(freeze_path, json.dumps(freeze_doc, separators=(",", ":")) + "\n", mode=0o600)
+    step_emit(steps, "freeze", True, t0, freeze_file=freeze_path)
+
+    # Export PG snapshot back to SQLite.
+    t0 = time.monotonic()
+    argv = [
+        corpus_bin,
+        "export",
+        "--domain", args.domain,
+        "--schema", args.domain,
+        "--host", args.pg_socket,
+        "--port", str(args.pg_port),
+        "--user", args.pg_user,
+        "--database", args.pg_db,
+        "--to", rollback_target,
+        "--io-timeout-ms", str(args.io_timeout_ms),
+    ]
+    cp = run_cmd(argv, timeout=LONG_TIMEOUT_S)
+    ans = parse_last_json("export", cp)
+    pin_ok = isinstance(ans.get("pin"), dict) and ans["pin"].get("equal") is True
+    rec = ans.get("reconcile")
+    rec_ok = isinstance(rec, dict) and bool(rec) and all_equal(rec)
+    ok = cp.returncode == 0 and ans.get("ok") is True and pin_ok and rec_ok
+    if not ok:
+        step_emit(
+            steps,
+            "export",
+            False,
+            t0,
+            pin_equal=pin_ok,
+            reconcile_equal=rec_ok,
+            recovery=f"backend.json and freeze.json kept; inspect {rollback_target}",
+            error=f"export failed (exit {cp.returncode}, ok={ans.get('ok')}): {first_line(cp.stderr)}",
+        )
+    os.chmod(rollback_target, 0o600)
+    step_emit(steps, "export", True, t0, to=rollback_target, rows=ans.get("rows"), export_ms=ans.get("export_ms"))
+
+    # Atomic swap of SQLite file, keep old as before-rollback-<stamp>, remove markers.
+    t0 = time.monotonic()
+    live_sqlite = os.path.join(store, f"{args.domain}.sqlite")
+    kept_before = None
+    if os.path.lexists(live_sqlite):
+        check_no_symlink(live_sqlite, "swap", live_sqlite)
+        kept_before = os.path.join(store, f"{args.domain}.sqlite.before-rollback-{stamp}")
+        os.replace(live_sqlite, kept_before)
+    os.replace(rollback_target, live_sqlite)
+    os.chmod(live_sqlite, 0o600)
+    os.unlink(marker_path)
+    os.unlink(freeze_path)
+    os.unlink(sfreeze_path)
+    fsync_dir(store)
+    step_emit(steps, "swap", True, t0, live_sqlite=live_sqlite, kept_before=kept_before)
+
+    restarted = start_stopped_units(stopped, systemctl_bin, steps)
+    emit({
+        "ok": True,
+        "mode": "rollback",
+        "store": store,
+        "domain": args.domain,
+        "kept_before": kept_before,
+        "restarted": restarted,
+        "steps": steps,
+    })
+    return 0
+
+
+def docker_psql(docker_bin, container, db, sql, timeout=SHORT_TIMEOUT_S):
+    argv = [
+        docker_bin, "exec", "-i", "--user", "postgres", container,
+        "psql", "-X", "-A", "-t", "-q", "-v", "ON_ERROR_STOP=1",
+        "-U", "postgres", "-d", db,
+    ]
+    cp = subprocess.run(
+        argv,
+        input=sql.encode("utf-8"),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=timeout,
+    )
+    return cp
+
+
+def cmd_verify_dump(args, steps):
+    now_dt = resolve_now(args.now)
+    stamp = now_dt.strftime("%Y%m%dt%H%M%Sz")
+    check_valid_container(args.pg_container)
+    check_valid_name(args.pg_db, "--pg-db")
+    check_valid_name(args.domain, "--domain")
+
+    t0 = time.monotonic()
+    dump_path = os.path.abspath(args.dump)
+    check_no_symlink(dump_path, "dump_check", "--dump")
+    if not os.path.isfile(dump_path) or os.path.getsize(dump_path) == 0:
+        step_emit(steps, "dump_check", False, t0, error=f"dump missing or empty: {dump_path}")
+    dump_bytes = os.path.getsize(dump_path)
+    step_emit(steps, "dump_check", True, t0, dump=dump_path, bytes=dump_bytes)
+
+    docker_bin = resolve_bin("docker")
+    scratch_db = f"rehearse_verify_{stamp}"
+    created = False
+    drop_error = None
+    counts = None
+    try:
+        t0 = time.monotonic()
+        cp = docker_psql(
+            docker_bin,
+            args.pg_container,
+            "postgres",
+            f"CREATE DATABASE {scratch_db};\n",
+        )
+        if cp.returncode != 0:
+            step_emit(
+                steps,
+                "create_scratch",
+                False,
+                t0,
+                database=scratch_db,
+                error=f"CREATE DATABASE failed: {first_line(cp.stderr)}",
+            )
+        created = True
+        step_emit(steps, "create_scratch", True, t0, database=scratch_db)
+
+        t0 = time.monotonic()
+        with open(dump_path, "rb") as fh:
+            cp = run_cmd(
+                [
+                    docker_bin, "exec", "-i", "--user", "postgres", args.pg_container,
+                    "pg_restore", "--exit-on-error", "-U", "postgres", "-d", scratch_db,
+                ],
+                timeout=LONG_TIMEOUT_S,
+                stdin_file=fh,
+            )
+        if cp.returncode != 0:
+            step_emit(
+                steps,
+                "restore",
+                False,
+                t0,
+                database=scratch_db,
+                error=f"pg_restore failed (exit {cp.returncode}): {first_line(cp.stderr)}",
+            )
+        step_emit(steps, "restore", True, t0, database=scratch_db)
+
+        t0 = time.monotonic()
+        s = args.domain
+        query = (
+            f"SELECT json_build_object("
+            f"'heads_count',(SELECT count(*) FROM \"{s}\".heads),"
+            f"'heads_latest_sequence',(SELECT coalesce(max(sequence),0) FROM \"{s}\".heads),"
+            f"'history_count',(SELECT count(*) FROM \"{s}\".history),"
+            f"'history_latest_sequence',(SELECT coalesce(max(sequence),0) FROM \"{s}\".history),"
+            f"'action_log_count',(SELECT count(*) FROM \"{s}\".action_log),"
+            f"'action_log_latest_seq',(SELECT coalesce(max(seq),0) FROM \"{s}\".action_log)"
+            f")::text;\n"
+        )
+        cp = docker_psql(docker_bin, args.pg_container, scratch_db, query)
+        if cp.returncode != 0:
+            step_emit(
+                steps,
+                "verify_counts",
+                False,
+                t0,
+                error=f"count query failed: {first_line(cp.stderr)}",
+            )
+        try:
+            counts = json.loads(first_line(cp.stdout))
+        except ValueError:
+            step_emit(steps, "verify_counts", False, t0, error=f"invalid count JSON: {first_line(cp.stdout)}")
+        if not isinstance(counts, dict):
+            step_emit(steps, "verify_counts", False, t0, error="count result is not a JSON object")
+        step_emit(
+            steps,
+            "verify_counts",
+            True,
+            t0,
+            domain=args.domain,
+            source_db=args.pg_db,
+            heads=counts.get("heads_count"),
+            history=counts.get("history_count"),
+            action_log=counts.get("action_log_count"),
+            latest_sequence=counts.get("history_latest_sequence"),
+            heads_latest_sequence=counts.get("heads_latest_sequence"),
+            action_log_latest_seq=counts.get("action_log_latest_seq"),
+        )
+    finally:
+        if created:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            signal.signal(signal.SIGHUP, signal.SIG_IGN)
+            t0 = time.monotonic()
+            try:
+                cp = docker_psql(
+                    docker_bin,
+                    args.pg_container,
+                    "postgres",
+                    f"DROP DATABASE IF EXISTS {scratch_db} WITH (FORCE);\n",
+                )
+                if cp.returncode != 0:
+                    drop_error = f"DROP DATABASE failed: {first_line(cp.stderr)}"
+            except Exception as exc:
+                drop_error = str(exc)
+            emit({
+                "step": "drop_scratch",
+                "ok": drop_error is None,
+                "ms": ms_since(t0),
+                "database": scratch_db,
+                **({"error": drop_error} if drop_error else {}),
+            })
+            steps.append({"step": "drop_scratch", "ok": drop_error is None, "ms": ms_since(t0)})
+
+    if drop_error is not None:
+        raise StepError("drop_scratch", drop_error, emitted=True)
+
+    emit({
+        "ok": True,
+        "mode": "verify-dump",
+        "dump": dump_path,
+        "pg_container": args.pg_container,
+        "pg_db": args.pg_db,
+        "domain": args.domain,
+        "counts": counts,
+        "steps": steps,
+    })
+    return 0
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(prog="ap-store-cutover")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    def add_common_store(p):
+        p.add_argument("--store", required=True)
+        p.add_argument("--pg-socket", required=True)
+        p.add_argument("--pg-db", required=True)
+        p.add_argument("--pg-user", required=True)
+        p.add_argument("--domain", required=True)
+        p.add_argument("--pg-port", type=int, default=DEFAULT_PG_PORT)
+        p.add_argument("--unit-dir", default=DEFAULT_UNIT_DIR)
+        p.add_argument("--scripts-dir", default=None)
+        p.add_argument("--ont-pg-corpus", default=None)
+        p.add_argument("--io-timeout-ms", type=int, default=DEFAULT_IO_TIMEOUT_MS)
+        p.add_argument("--now", default=None)
+
+    p_plan = sub.add_parser("plan")
+    add_common_store(p_plan)
+    p_plan.add_argument("--rehearsal", required=True)
+    p_plan.add_argument("--min-free-mib", type=int, default=DEFAULT_MIN_FREE_MIB)
+    p_plan.add_argument("--rollback", action="store_true")
+
+    p_run = sub.add_parser("run")
+    add_common_store(p_run)
+    p_run.add_argument("--rehearsal", required=True)
+    p_run.add_argument("--min-free-mib", type=int, default=DEFAULT_MIN_FREE_MIB)
+    p_run.add_argument("--questions-dir", default=None)
+    p_run.add_argument("--confirm", action="store_true")
+
+    p_rb = sub.add_parser("rollback")
+    add_common_store(p_rb)
+    p_rb.add_argument("--force-after-soak", action="store_true")
+    p_rb.add_argument("--confirm", action="store_true")
+
+    p_vd = sub.add_parser("verify-dump")
+    p_vd.add_argument("--dump", required=True)
+    p_vd.add_argument("--pg-container", required=True)
+    p_vd.add_argument("--pg-db", required=True)
+    p_vd.add_argument("--domain", required=True)
+    p_vd.add_argument("--now", default=None)
+
+    return parser
+
+
+def _handle_signal(signum, _frame):
+    raise StepError("signal", f"terminated by signal {signum}")
+
+
+def main(argv=None):
+    signal.signal(signal.SIGTERM, _handle_signal)
+    signal.signal(signal.SIGHUP, _handle_signal)
+    parser = build_parser()
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        return exc.code if isinstance(exc.code, int) else 2
+    if hasattr(args, "pg_port") and not (1 <= args.pg_port <= 65535):
+        emit({"ok": False, "error": "args", "detail": "--pg-port must be 1..65535"})
+        return 2
+    if hasattr(args, "io_timeout_ms") and not (1 <= args.io_timeout_ms <= 86_400_000):
+        emit({"ok": False, "error": "args", "detail": "--io-timeout-ms must be 1..86400000"})
+        return 2
+
+    steps = []
+    try:
+        if args.command == "plan":
+            return cmd_plan(args, steps)
+        if args.command == "run":
+            return cmd_run(args, steps)
+        if args.command == "rollback":
+            return cmd_rollback(args, steps)
+        if args.command == "verify-dump":
+            return cmd_verify_dump(args, steps)
+        raise StepError("args", f"unknown command {args.command}")
+    except StepError as exc:
+        if not exc.emitted:
+            line = {"step": exc.step, "ok": False, "ms": None, "error": exc.detail}
+            line.update(exc.extra)
+            emit(line)
+            steps.append({"step": exc.step, "ok": False, "ms": None})
+        final = {"ok": False, "mode": args.command, "error": {"step": exc.step, "detail": exc.detail}, "steps": steps}
+        if "recovery" in exc.extra:
+            final["recovery"] = exc.extra["recovery"]
+        emit(final)
+        return 2 if exc.step in ("args", "confirm") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
