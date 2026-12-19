@@ -1155,13 +1155,27 @@ fn work55_plan_install_and_sql_functions() {
             .code,
         "schema_version_conflict"
     );
-    // 3. Stale handle breaking v56 (removes request.lane, adds pg_plan_probe) refuses and rolls back DDL.
+    // 3. Stale handle breaking v56 (removes request.lane cleanly, adds pg_plan_probe) refuses and rolls back DDL.
     let mut v56_break = v56.clone();
     v56_break["object_types"]["request"]["properties"]
         .as_object_mut()
         .unwrap()
         .remove("lane");
+    for act in ["record_request", "route_request"] {
+        v56_break["action_types"][act]["parameters"]
+            .as_object_mut()
+            .unwrap()
+            .remove("lane");
+        v56_break["action_types"][act]["rules"][0]["set"]
+            .as_object_mut()
+            .unwrap()
+            .remove("lane");
+    }
     let v56_break_bytes = serde_json::to_vec(&v56_break).unwrap();
+    assert!(
+        Schema::check_bytes(&v56_break_bytes, &std::collections::BTreeSet::new()).is_ok(),
+        "breaking candidate must pass check_bytes to reach install_planned lock+gate"
+    );
     assert_eq!(
         stale_break
             .install_planned(&v56_break_bytes, &install())
@@ -1169,7 +1183,7 @@ fn work55_plan_install_and_sql_functions() {
             .code,
         "store_failure"
     );
-    // Confirm max(version) stayed 55 and pg_plan_probe column was rolled back.
+    // Confirm max(version) stayed 55, pg_plan_probe was rolled back, and lane stayed on object_request.
     let mut check_conn = db.conn();
     let ver55 = check_conn
         .query("SELECT max(version) FROM work.schema_installs", &[])
@@ -1182,6 +1196,13 @@ fn work55_plan_install_and_sql_functions() {
         )
         .unwrap();
     assert_eq!(col_absent.rows[0].get(0), Some("0"));
+    let lane_kept = check_conn
+        .query(
+            "SELECT count(*) FROM information_schema.columns WHERE table_schema='work' AND table_name='object_request' AND column_name='lane'",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(lane_kept.rows[0].get(0), Some("1"));
     drop(check_conn);
     drop(stale_noop);
     drop(stale_conflict);
