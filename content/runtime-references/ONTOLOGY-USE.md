@@ -1,6 +1,6 @@
 # Using the Ontology work store
 
-Query or write work state as Lead. Store: `/var/lib/ontology-platform/ont/v2/`.
+Query/write work state as Lead. Store: `/var/lib/ontology-platform/ont/v2/`.
 
 ## 1. Roles
 
@@ -34,7 +34,7 @@ printf '{"id":{"object_type":"intent","namespace":{"instance":"vps://palantirkc"
 
 ## 3. Ids
 
-Full Id: `{"object_type","namespace":{"instance":"vps://palantirkc","account":"root"},"native_key"}`. Ref filters/action params take full Ids; view args/`ap` take native keys. Lead picks intent/unit/finding/principle keys; requests/holds auto-generate.
+Full Id: `{"object_type","namespace":{"instance":"vps://palantirkc","account":"root"},"native_key"}`. Refs take full Ids; view args/`ap` take keys.
 
 ## 4. The Lead's writes
 
@@ -74,4 +74,4 @@ Fix `code`, `field`, `rule`, `hint`; never retry unchanged.
 | `projection_stale` | Repair schema |
 | `store_busy` | Wait & retry |
 
-Reconnect `ont` MCP after engine installs (`BUILD-AND-DELIVERY.md` s5). Backups: `backup/`. Archival: `ap-store-archive`, `ap-storage-check`.
+Reconnect `ont` MCP after engine installs (`BUILD-AND-DELIVERY.md` s5). Backups: `backup/` (authorized Lead restores only). Archival: `ap-store-archive`, `ap-storage-check`.
