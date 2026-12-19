@@ -2,12 +2,14 @@
 """Non-destructive post-hook for ap-disk-series.service (specs/ap/archive.md, deploy/README.md).
 
 Runs only when the configured rclone remote in AP_BACKUP_CONFIG (default /etc/agent-platform/backup.json)
-is `gdrive-lifecycle`. For `session-records` and `task-dirs`:
+is `gdrive-lifecycle`. Across `session-records`, `task-dirs`, and recurring cold-offload classes:
 - Retries `ap-archive upload --verify <id>` for any record currently in state `uploaded`.
 - Skips `plan` and `upload` for any class that already has a record in state `uploaded`, `verified`, or
-  `restorable`, so the remote never accumulates duplicate archives when local files await owner-word prune.
+  `restorable`, so the remote never accumulates duplicate archives when local files await owner-word prune
+  (upload-only cold classes upload once per pending cycle until a dedicated prune/close flow clears them).
 - Runs `ap-archive upload <class>` only when `/` free space is below 30 GiB or total reclaimable bytes
-  across eligible classes reach 1 GiB.
+  across prunable classes (`session-records`, `task-dirs`) reach 1 GiB.
+- Parses strictly JSON `error.code` from the trailing <=256 B of stderr (never leaking raw stderr/credentials).
 - Never calls `prune`, `prune-rebuildable`, or `close`.
 - On per-call timeout, sends SIGTERM first (allowing ap-archive's finally blocks to clean /dev/shm GnuPG
   homes) before escalating to SIGKILL after a grace period, and continues to the next class.
@@ -15,6 +17,7 @@ is `gdrive-lifecycle`. For `session-records` and `task-dirs`:
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -23,14 +26,46 @@ DEFAULT_CONFIG = "/etc/agent-platform/backup.json"
 DEFAULT_STATE = "/var/lib/agent-platform/archive"
 DEFAULT_AP_ARCHIVE = "/root/workspace/platforms/lifecycle-platform/scripts/ap-archive"
 ALLOWED_REMOTE = "gdrive-lifecycle"
-CLASSES = ("session-records", "task-dirs")
+PRUNABLE_CLASSES = ("session-records", "task-dirs")
+CLASSES = (
+    "session-records",
+    "task-dirs",
+    "evals-gt7d",
+    "units-closed-gt7d",
+    "corpus-releases-old",
+    "archive-cold",
+    "pg-dumps-old",
+    "agy-sessions",
+)
 PENDING_STATES = frozenset({"uploaded", "verified", "restorable"})
 FREE_FLOOR_BYTES = 30 * (1 << 30)
 RECLAIM_FLOOR_BYTES = 1 << 30
+STDERR_LIMIT_BYTES = 256
+ERROR_CODE_RE = re.compile(r"^[a-z0-9_]{1,64}$")
 
 
 def dumps(obj):
     return json.dumps(obj, separators=(",", ":"))
+
+
+def extract_error_code(err_bytes):
+    """Parse strictly JSON `error.code` from bounded trailing stderr; never returns raw stderr text."""
+    if not err_bytes:
+        return None
+    tail = err_bytes[-STDERR_LIMIT_BYTES:].decode("utf-8", "replace")
+    for line in reversed(tail.splitlines()):
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(obj, dict) and isinstance(obj.get("error"), dict):
+            code = obj["error"].get("code")
+            if isinstance(code, str) and ERROR_CODE_RE.match(code):
+                return code
+    return None
 
 
 def load_remote_name(config_path):
@@ -64,20 +99,22 @@ def load_records(log_path):
 
 
 def run_graceful(cmd, timeout, grace=10.0, capture_stdout=False):
-    """Run cmd; on timeout send SIGTERM, wait up to `grace` seconds, then SIGKILL. Never raises."""
+    """Run cmd; on timeout send SIGTERM, wait up to `grace` seconds, then SIGKILL. Never raises.
+    Returns `(returncode, stdout_text, error_code)` where `error_code` is parsed from bounded stderr JSON only."""
     stdout_opt = subprocess.PIPE if capture_stdout else subprocess.DEVNULL
     try:
         proc = subprocess.Popen(
             cmd,
             stdin=subprocess.DEVNULL,
             stdout=stdout_opt,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
         )
     except OSError:
-        return None, ""
+        return None, "", None
     try:
-        out, _ = proc.communicate(timeout=timeout)
-        return proc.returncode, (out.decode("utf-8", "replace") if out else "")
+        out, err = proc.communicate(timeout=timeout)
+        err_code = extract_error_code(err) if proc.returncode != 0 else None
+        return proc.returncode, (out.decode("utf-8", "replace") if out else ""), err_code
     except subprocess.TimeoutExpired:
         try:
             proc.terminate()
@@ -96,9 +133,9 @@ def run_graceful(cmd, timeout, grace=10.0, capture_stdout=False):
                 pass
         except OSError:
             pass
-        return -15, ""
+        return -15, "", "timeout"
     except OSError:
-        return None, ""
+        return None, "", None
 
 
 def parse_args(argv):
@@ -116,7 +153,15 @@ def parse_args(argv):
 
 def main(argv):
     args = parse_args(argv)
-    summary = {"remote_ok": False, "verified_tried": [], "skipped_pending": [], "planned": {}, "uploaded": []}
+    summary = {
+        "remote_ok": False,
+        "verified_tried": [],
+        "verify_errors": [],
+        "skipped_pending": [],
+        "planned": {},
+        "plan_errors": [],
+        "uploaded": [],
+    }
     if load_remote_name(args.config) != ALLOWED_REMOTE:
         print(dumps(summary), flush=True)
         return 0
@@ -128,11 +173,16 @@ def main(argv):
     for rid, rec in recs.items():
         if rec.get("state") == "uploaded" and rec.get("class") in CLASSES:
             summary["verified_tried"].append(rid)
-            run_graceful(
+            rc, _, err_code = run_graceful(
                 [py, "-I", "-B", args.ap_archive, "upload", "--verify", rid],
                 timeout=args.verify_timeout,
                 grace=args.term_grace,
             )
+            if rc != 0:
+                entry = {"id": rid, "class": rec.get("class"), "rc": rc}
+                if err_code:
+                    entry["error_code"] = err_code
+                summary["verify_errors"].append(entry)
 
     pending_classes = {
         rec.get("class")
@@ -145,7 +195,7 @@ def main(argv):
         if cls in pending_classes:
             summary["skipped_pending"].append(cls)
             continue
-        rc, out = run_graceful(
+        rc, out, err_code = run_graceful(
             [py, "-I", "-B", args.ap_archive, "plan", cls],
             timeout=args.plan_timeout,
             grace=args.term_grace,
@@ -155,21 +205,30 @@ def main(argv):
             try:
                 plan = json.loads(out)
             except ValueError:
+                summary["plan_errors"].append({"class": cls, "rc": rc, "error_code": "invalid_json"})
                 continue
             if isinstance(plan, dict):
                 plans[cls] = plan
                 summary["planned"][cls] = int(plan.get("bytes", 0))
+        elif rc != 0:
+            entry = {"class": cls, "rc": rc}
+            if err_code:
+                entry["error_code"] = err_code
+            summary["plan_errors"].append(entry)
 
-    total_reclaimable = sum(int(p.get("bytes", 0)) for p in plans.values())
+    total_reclaimable = sum(int(p.get("bytes", 0)) for cls, p in plans.items() if cls in PRUNABLE_CLASSES)
     if free_bytes < FREE_FLOOR_BYTES or total_reclaimable >= RECLAIM_FLOOR_BYTES:
         for cls, plan in plans.items():
             if int(plan.get("bytes", 0)) > 0:
-                rc, _ = run_graceful(
+                rc, _, err_code = run_graceful(
                     [py, "-I", "-B", args.ap_archive, "upload", cls],
                     timeout=args.upload_timeout,
                     grace=args.term_grace,
                 )
-                summary["uploaded"].append({"class": cls, "rc": rc})
+                entry = {"class": cls, "rc": rc}
+                if rc != 0 and err_code:
+                    entry["error_code"] = err_code
+                summary["uploaded"].append(entry)
 
     print(dumps(summary), flush=True)
     return 0
