@@ -1137,9 +1137,10 @@ fn base_model_of(model: &str) -> Option<&str> {
     None
 }
 
-/// Prices a model call in micro-USD; when the model has no row in `rates` (or prices at $0) and
-/// tokens are non-zero, increments `unpriced[model]`, emits a base-model fallback warning if a
-/// matching base model exists, and returns 0.
+/// Prices a model call in micro-USD; when the model has no row in `rates` (or has zero rate for
+/// every non-zero token kind in `tok`) and tokens are non-zero, increments `unpriced[model]`, emits
+/// a base-model fallback warning if a matching base model exists, and returns 0.
+/// A tiny-token call on a validly priced model that merely rounds to 0 micro-USD is NOT flagged.
 fn price_or_track(
     model: Option<&str>,
     tok: &[u64; KINDS],
@@ -1148,11 +1149,38 @@ fn price_or_track(
 ) -> i64 {
     let has_tokens = tok.iter().any(|&n| n > 0);
     match micros_priced(model, tok, rates) {
-        Some(usd) if usd > 0 || !has_tokens => usd,
-        Some(_) => {
-            let name = model.filter(|m| !m.is_empty()).unwrap_or("unknown");
-            *unpriced.entry(name.to_owned()).or_default() += 1;
-            0
+        Some(usd) => {
+            if has_tokens
+                && usd == 0
+                && let Some(m) = model
+                && let Some(base_row) = rates.get(m)
+            {
+                let prompt = tok[0] + tok[2] + tok[3] + tok[4];
+                let r = if base_row
+                    .get("long_over_tokens")
+                    .is_some_and(|over| prompt as f64 > *over)
+                {
+                    rates.get(&format!("{m}+long")).unwrap_or(base_row)
+                } else {
+                    base_row
+                };
+                let kinds = [
+                    "input",
+                    "output",
+                    "cache_read",
+                    "cache_write_5m",
+                    "cache_write_1h",
+                ];
+                let any_positive_rate = kinds
+                    .iter()
+                    .zip(tok)
+                    .any(|(k, &n)| n > 0 && r.get(*k).copied().unwrap_or(0.0) > 0.0);
+                if !any_positive_rate {
+                    let name = if m.is_empty() { "unknown" } else { m };
+                    *unpriced.entry(name.to_owned()).or_default() += 1;
+                }
+            }
+            usd
         }
         None => {
             if has_tokens {
@@ -2066,11 +2094,35 @@ struct ExtraRun {
     stage_read: bool,
 }
 
-fn read_adhoc_runs(dirs: &[String], since: &str) -> Vec<ExtraRun> {
+/// Parses an RFC 3339 timestamp or `YYYY-MM-DD` date string into `(epoch, canonical_utc_second)`.
+fn parse_ts_or_day(raw: &str) -> Option<(u64, String)> {
+    if let Some(ep) = parse_rfc3339(raw) {
+        return Some((ep, utc(ep)));
+    }
+    if raw.len() == 10 && raw.is_ascii() {
+        let ep = day_start(raw)?;
+        return Some((ep, utc(ep)));
+    }
+    None
+}
+
+fn read_adhoc_runs(
+    dirs: &[String],
+    since: &str,
+    include_academy: bool,
+) -> (Vec<ExtraRun>, u64, u64) {
     let mut files = vec![];
     let mut skipped = 0u64;
+    let mut unreadable = 0u64;
     for d in dirs {
-        stage_walk(Path::new(d), 0, Some(1), true, &mut files, &mut skipped);
+        stage_walk(
+            Path::new(d),
+            0,
+            Some(1),
+            include_academy,
+            &mut files,
+            &mut skipped,
+        );
     }
     let mut seen = BTreeSet::new();
     files.retain(|p| seen.insert(std::fs::canonicalize(p).unwrap_or_else(|_| p.clone())));
@@ -2078,10 +2130,12 @@ fn read_adhoc_runs(dirs: &[String], since: &str) -> Vec<ExtraRun> {
     let mut out = vec![];
     for f in files {
         let Ok(bytes) = std::fs::read(&f) else {
+            unreadable += 1;
             continue;
         };
         let Ok(Value::Object(o)) = serde_json::from_str::<Value>(&String::from_utf8_lossy(&bytes))
         else {
+            unreadable += 1;
             continue;
         };
         let text = |k: &str| {
@@ -2090,44 +2144,40 @@ fn read_adhoc_runs(dirs: &[String], since: &str) -> Vec<ExtraRun> {
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
         };
-        let started_raw = text("started_at")
-            .or_else(|| text("start"))
-            .unwrap_or_default();
-        let ended_raw = text("ended_at")
-            .or_else(|| text("end"))
-            .unwrap_or_else(|| started_raw.clone());
-        let ts = if ended_raw.len() >= 10 {
-            ended_raw.as_str()
-        } else if started_raw.len() >= 10 {
-            started_raw.as_str()
-        } else {
-            continue;
-        };
-        if &ts[..10] < since {
+        if text("state").as_deref() == Some("running")
+            || text("end_state").as_deref() == Some("running")
+        {
             continue;
         }
-        let started_at = if started_raw.len() >= 19 {
-            second(&started_raw)
-        } else {
-            second(ts)
+        let started_parsed = text("started_at")
+            .or_else(|| text("start"))
+            .and_then(|s| parse_ts_or_day(&s));
+        let ended_parsed = text("ended_at")
+            .or_else(|| text("end"))
+            .and_then(|s| parse_ts_or_day(&s));
+        let (start_ep, started_at, end_ep, ended_at) = match (started_parsed, ended_parsed) {
+            (Some((se, ss)), Some((ee, es))) => {
+                if ee < se {
+                    (se, ss.clone(), se, ss)
+                } else {
+                    (se, ss, ee, es)
+                }
+            }
+            (Some((se, ss)), None) => (se, ss.clone(), se, ss),
+            (None, Some((ee, es))) => (ee, es.clone(), ee, es),
+            (None, None) => {
+                unreadable += 1;
+                continue;
+            }
         };
-        let mut ended_at = if ended_raw.len() >= 19 {
-            second(&ended_raw)
-        } else {
-            started_at.clone()
-        };
-        if ended_at < started_at {
-            ended_at = started_at.clone();
+        if &ended_at[..10] < since {
+            continue;
         }
         let duration_seconds = o
             .get("duration_seconds")
             .and_then(Value::as_i64)
             .filter(|&d| d >= 0)
-            .or_else(|| {
-                let s = parse_rfc3339(&started_at)?;
-                let e = parse_rfc3339(&ended_at)?;
-                i64::try_from(e.saturating_sub(s)).ok()
-            });
+            .or_else(|| i64::try_from(end_ep.saturating_sub(start_ep)).ok());
         let model = text("model").unwrap_or_else(|| "unknown".to_owned());
         let runtime = text("runtime").unwrap_or_else(|| infer_runtime(&model).to_owned());
         let role = text("role").unwrap_or_else(|| "adhoc".to_owned());
@@ -2168,7 +2218,10 @@ fn read_adhoc_runs(dirs: &[String], since: &str) -> Vec<ExtraRun> {
         } else {
             (false, [0; KINDS])
         };
-        let settled_usd_micros = o.get("settled_usd_micros").and_then(Value::as_i64);
+        let settled_usd_micros = o
+            .get("settled_usd_micros")
+            .and_then(Value::as_i64)
+            .filter(|&v| v >= 0);
         out.push(ExtraRun {
             key: Key::Record(path_str),
             runtime,
@@ -2191,14 +2244,14 @@ fn read_adhoc_runs(dirs: &[String], since: &str) -> Vec<ExtraRun> {
             stage_read: true,
         });
     }
-    out
+    (out, skipped, unreadable)
 }
 
 fn read_vertex_ledger(path: &Path, since: &str) -> Vec<ExtraRun> {
     let Ok(bytes) = std::fs::read(path) else {
         return vec![];
     };
-    let mut starts: BTreeMap<String, String> = BTreeMap::new();
+    let mut starts: BTreeMap<String, (u64, String)> = BTreeMap::new();
     let mut settles: BTreeMap<String, serde_json::Map<String, Value>> = BTreeMap::new();
     for raw in String::from_utf8_lossy(&bytes).lines() {
         let Ok(Value::Object(o)) = serde_json::from_str::<Value>(raw) else {
@@ -2213,16 +2266,14 @@ fn read_vertex_ledger(path: &Path, since: &str) -> Vec<ExtraRun> {
         };
         match o.get("event").and_then(Value::as_str) {
             Some("reserve" | "submitted") => {
-                if let Some(at) = o
+                if let Some((ep, ts)) = o
                     .get("at")
                     .and_then(Value::as_str)
-                    .filter(|s| s.len() >= 19)
+                    .and_then(parse_ts_or_day)
                 {
-                    let e = starts
-                        .entry(rid.to_owned())
-                        .or_insert_with(|| at.to_owned());
-                    if at < e.as_str() {
-                        *e = at.to_owned();
+                    let e = starts.entry(rid.to_owned()).or_insert((ep, ts.clone()));
+                    if ep < e.0 {
+                        *e = (ep, ts);
                     }
                 }
             }
@@ -2234,28 +2285,27 @@ fn read_vertex_ledger(path: &Path, since: &str) -> Vec<ExtraRun> {
     }
     let mut out = vec![];
     for (rid, o) in settles {
-        let Some(ended_raw) = o
+        let Some((end_ep, mut ended_at)) = o
             .get("at")
             .and_then(Value::as_str)
-            .filter(|s| s.len() >= 10)
+            .and_then(parse_ts_or_day)
         else {
             continue;
         };
-        if &ended_raw[..10] < since {
+        if &ended_at[..10] < since {
             continue;
         }
-        let ended_at = if ended_raw.len() >= 19 {
-            second(ended_raw)
-        } else {
-            second(&format!("{}T00:00:00Z", &ended_raw[..10]))
-        };
-        let started_at = starts
+        let (start_ep, started_at) = starts
             .get(&rid)
-            .map(|s| second(s))
-            .unwrap_or_else(|| ended_at.clone());
-        let duration_seconds = parse_rfc3339(&started_at)
-            .zip(parse_rfc3339(&ended_at))
-            .and_then(|(s, e)| i64::try_from(e.saturating_sub(s)).ok());
+            .cloned()
+            .unwrap_or_else(|| (end_ep, ended_at.clone()));
+        let end_ep = if end_ep < start_ep {
+            ended_at = started_at.clone();
+            start_ep
+        } else {
+            end_ep
+        };
+        let duration_seconds = i64::try_from(end_ep.saturating_sub(start_ep)).ok();
         let base_model = o
             .get("model")
             .and_then(Value::as_str)
@@ -2284,7 +2334,10 @@ fn read_vertex_ledger(path: &Path, since: &str) -> Vec<ExtraRun> {
             0,
         ];
         let has_tokens = tok_obj.is_some();
-        let usd_micros = o.get("usd_micros").and_then(Value::as_i64).unwrap_or(0);
+        let settled_usd_micros = o
+            .get("usd_micros")
+            .and_then(Value::as_i64)
+            .filter(|&v| v >= 0);
         let priced = o.get("priced").and_then(Value::as_bool).unwrap_or(true);
         let requests = o
             .get("requests")
@@ -2310,7 +2363,7 @@ fn read_vertex_ledger(path: &Path, since: &str) -> Vec<ExtraRun> {
             end_state: Some("ok".to_owned()),
             effort: None,
             trace_id: Some(trace_id),
-            settled_usd_micros: Some(usd_micros),
+            settled_usd_micros,
             priced,
             messages: requests,
             tokens,
@@ -2343,42 +2396,54 @@ fn read_claude_ledger(path: &Path, since: &str) -> Vec<ExtraRun> {
             Some("ended") => {
                 ended.insert(bid.to_owned(), o);
             }
-            Some(_) => {
-                meta.insert(bid.to_owned(), o);
-            }
-            None => {
-                meta.entry(bid.to_owned()).or_insert(o);
+            _ => {
+                let entry = meta.entry(bid.to_owned()).or_default();
+                for (k, v) in o {
+                    if k == "started_at" {
+                        let new_ep = v.as_str().and_then(parse_ts_or_day).map(|(e, _)| e);
+                        let old_ep = entry
+                            .get("started_at")
+                            .and_then(Value::as_str)
+                            .and_then(parse_ts_or_day)
+                            .map(|(e, _)| e);
+                        if let Some(ne) = new_ep
+                            && old_ep.is_none_or(|oe| ne < oe)
+                        {
+                            entry.insert(k, v);
+                        }
+                    } else if !v.is_null() {
+                        entry.entry(k).or_insert(v);
+                    }
+                }
             }
         }
     }
     let mut out = vec![];
     for (bid, o) in ended {
-        let Some(ended_raw) = o
+        let Some((end_ep, mut ended_at)) = o
             .get("settled_at")
             .or_else(|| o.get("ended_at"))
             .and_then(Value::as_str)
-            .filter(|s| s.len() >= 10)
+            .and_then(parse_ts_or_day)
         else {
             continue;
         };
-        if &ended_raw[..10] < since {
+        if &ended_at[..10] < since {
             continue;
         }
         let m = meta.get(&bid);
-        let ended_at = if ended_raw.len() >= 19 {
-            second(ended_raw)
-        } else {
-            second(&format!("{}T00:00:00Z", &ended_raw[..10]))
-        };
-        let started_at = m
+        let (start_ep, started_at) = m
             .and_then(|mm| mm.get("started_at"))
             .and_then(Value::as_str)
-            .filter(|s| s.len() >= 19)
-            .map(second)
-            .unwrap_or_else(|| ended_at.clone());
-        let duration_seconds = parse_rfc3339(&started_at)
-            .zip(parse_rfc3339(&ended_at))
-            .and_then(|(s, e)| i64::try_from(e.saturating_sub(s)).ok());
+            .and_then(parse_ts_or_day)
+            .unwrap_or_else(|| (end_ep, ended_at.clone()));
+        let end_ep = if end_ep < start_ep {
+            ended_at = started_at.clone();
+            start_ep
+        } else {
+            end_ep
+        };
+        let duration_seconds = i64::try_from(end_ep.saturating_sub(start_ep)).ok();
         let job = m
             .and_then(|mm| mm.get("job"))
             .and_then(Value::as_str)
@@ -2396,15 +2461,16 @@ fn read_claude_ledger(path: &Path, since: &str) -> Vec<ExtraRun> {
             .and_then(Value::as_u64)
             .unwrap_or(1)
             .max(1);
-        let settled_usd = o
+        let settled_usd_micros = o
             .get("settled_usd")
             .and_then(Value::as_f64)
             .filter(|v| v.is_finite() && *v >= 0.0)
-            .unwrap_or(0.0);
-        let usd_micros = (settled_usd * 1_000_000.0).round() as i64;
+            .map(|v| (v * 1_000_000.0).round())
+            .filter(|v| v.is_finite() && *v >= 0.0 && *v <= i64::MAX as f64)
+            .map(|v| v as i64);
         let end_state = o.get("counts").and_then(Value::as_object).map(|c| {
             let get = |k: &str| c.get(k).and_then(Value::as_u64).unwrap_or(0);
-            if get("errored") == 0 && get("expired") == 0 {
+            if get("errored") == 0 && get("expired") == 0 && get("canceled") == 0 {
                 "ok"
             } else if get("succeeded") == 0 {
                 "failed"
@@ -2433,7 +2499,7 @@ fn read_claude_ledger(path: &Path, since: &str) -> Vec<ExtraRun> {
             end_state,
             effort: None,
             trace_id: Some(trace_id),
-            settled_usd_micros: Some(usd_micros),
+            settled_usd_micros,
             priced: true,
             messages: requests,
             tokens: [0; KINDS],
@@ -2450,7 +2516,9 @@ fn add_extra_runs(p: &mut Pass<'_>, extras: Vec<ExtraRun>) {
         if p.runs.contains_key(&er.key) {
             continue;
         }
-        let day = er.ended_at[..10].to_owned();
+        let Some(day) = er.ended_at.get(..10).map(str::to_owned) else {
+            continue;
+        };
         if day.as_str() < p.o.since.as_str() {
             continue;
         }
@@ -2523,7 +2591,10 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
         .claude_ledger
         .clone()
         .or_else(|| live_host.then(|| CLAUDE_LEDGER.to_owned()));
-    let mut extras = read_adhoc_runs(&adhoc_dirs, &o.since);
+    let include_academy = variable(s, "AP_MEASURE_INCLUDE_ACADEMY")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let (mut extras, adhoc_skipped, adhoc_unreadable) =
+        read_adhoc_runs(&adhoc_dirs, &o.since, include_academy);
     if let Some(vp) = vertex_path.as_deref() {
         extras.extend(read_vertex_ledger(Path::new(vp), &o.since));
     }
@@ -2554,11 +2625,9 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
     } else {
         checks::read_store(s, st)?
     };
-    let include_academy = variable(s, "AP_MEASURE_INCLUDE_ACADEMY")
-        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let (domain_clis, domain_clis_sha256, agy_accounts) = load_policy(s);
     let walked = session_files(&o.accounts, include_academy);
-    let mut skipped = walked.skipped;
+    let mut skipped = walked.skipped + adhoc_skipped;
     let stages = read_stages(&o.work_root, &o.stage_dirs, include_academy, &mut skipped);
     // The Lead conversations: each `lead_session` of an intent, the first intent by key (R3).
     let mut leads: BTreeMap<String, String> = BTreeMap::new();
@@ -2591,7 +2660,7 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
         &domain_clis_sha256,
     );
     let (files, cached) = (read.files, read.cached);
-    let unreadable = read.unreadable + agy.unreadable_lines;
+    let unreadable = read.unreadable + agy.unreadable_lines + adhoc_unreadable;
     let (agy_read, agy_missing, agy_unreadable) = (agy.read, agy.missing, agy.unreadable);
     let mut p = assemble(&o, include_academy, read, stages, now);
     add_agy_leads(&mut p, agy, &leads);

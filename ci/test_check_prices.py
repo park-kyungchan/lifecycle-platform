@@ -45,7 +45,8 @@ class CheckPricesTest(unittest.TestCase):
                 "model-zero\tinput\t0\nmodel-zero\toutput\t0\n",
             )
             errs = MOD.check_prices(p, t, known_unpriced={})
-            self.assertTrue(any("zero input/output" in e for e in errs), errs)
+            self.assertTrue(any("zero input price" in e for e in errs), errs)
+            self.assertTrue(any("zero output price" in e for e in errs), errs)
 
     def test_cross_variant_mismatch_fails_unless_annotated(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -83,6 +84,37 @@ class CheckPricesTest(unittest.TestCase):
             p2, t2 = self._write(Path(td), bad_policy, prices)
             errs = MOD.check_prices(p2, t2, known_unpriced={})
             self.assertTrue(any("banned model" in e for e in errs), errs)
+
+    def test_batch_vertex_api_jobs_and_zero_vs_nonzero_cache_read(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            policy = {
+                "models": {"allowed": ["gemini-z-high"], "never": ["*-xhigh"]},
+                "batch": {"vertex": {"models": ["gemini-z", "gemini-missing-v"]}},
+                "api": {"jobs": {"evals": {"models": ["claude-missing-api"]}}},
+            }
+            prices = (
+                "gemini-z-high\tinput\t1\n"
+                "gemini-z-high\toutput\t5\n"
+                "gemini-z-high\tcache_read\t0.1\n"
+                "gemini-z@global\tinput\t1\n"
+                "gemini-z@global\toutput\t5\n"
+                "gemini-z@global\tcache_read\t0\n"
+            )
+            p, t = self._write(Path(td), policy, prices)
+            errs = MOD.check_prices(p, t, known_unpriced={})
+            self.assertTrue(any("batch.vertex model: gemini-missing-v" in e for e in errs), errs)
+            self.assertTrue(any("api.jobs.evals model: claude-missing-api" in e for e in errs), errs)
+            self.assertTrue(any("zero vs non-zero" in e for e in errs), errs)
+
+    def test_generative_zero_output_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p, t = self._write(
+                Path(td),
+                {"models": {"allowed": ["gemini-gen-model"], "never": []}},
+                "gemini-gen-model\tinput\t1\ngemini-gen-model\toutput\t0\n",
+            )
+            errs = MOD.check_prices(p, t, known_unpriced={})
+            self.assertTrue(any("zero output price" in e for e in errs), errs)
 
 
 if __name__ == "__main__":

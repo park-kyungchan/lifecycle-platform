@@ -6546,12 +6546,13 @@ fn sync_to_store_projects_rules_and_sessions_idempotently() {
     fake.push_ok(json!({"status":"ok","result":{"outcome":"applied"}}));
     fake.push_refused(json!({"status":"refused","code":"unavailable"}));
     fake.push_ok(json!({"status":"ok","result":{"outcome":"applied"}}));
-    let r1 = orch.sync_to_store(&mut fake);
+    let r1 = orch.sync_to_store_for_euid(&mut fake, 0);
     assert_eq!(r1.rules_synced, 2, "{r1:?}");
     assert_eq!(r1.rules_failed, 0, "{r1:?}");
     assert_eq!(r1.sessions_synced, 1, "{r1:?}");
     assert_eq!(r1.sessions_failed, 0, "{r1:?}");
-    let actions: Vec<String> = applied_actions(&fake).into_iter().map(|(a, _)| a).collect();
+    let applied = applied_actions(&fake);
+    let actions: Vec<String> = applied.iter().map(|(a, _)| a.clone()).collect();
     assert_eq!(
         actions,
         vec![
@@ -6560,6 +6561,12 @@ fn sync_to_store_projects_rules_and_sessions_idempotently() {
             "start_agent_session"
         ]
     );
+    // Least-privilege role `dispatch` is claimed (not `lead`).
+    for call in &fake.calls {
+        if call.args.first().map(String::as_str) == Some("action") {
+            assert_eq!(call.input["role"], "dispatch", "{:?}", call.input);
+        }
+    }
 
     // Pass 2: store returns matching objects -> 0 writes!
     let mut fake2 = FakeOnt::default();
@@ -6576,15 +6583,6 @@ fn sync_to_store_projects_rules_and_sessions_idempotently() {
         ..RuleCondition::default()
     })
     .unwrap();
-    let mut rule_a = obs(json!({
-        "event_kind": val(json!("unit_stalled")),
-        "condition": val(json!(cond)),
-        "effect_action": val(json!("notify:local")),
-        "fallback_action": val(json!("notify:local")),
-        "enabled": val(json!(true)),
-        "cooldown_seconds": val(json!(0)),
-    }));
-    rule_a["result"]["objects"][0]["id"]["native_key"] = json!("deliver-run-on-merge");
     let mut r_del = obs(json!({
         "event_kind": val(json!("unit_merged")),
         "condition": val(json!(cond)),
@@ -6594,7 +6592,14 @@ fn sync_to_store_projects_rules_and_sessions_idempotently() {
         "cooldown_seconds": val(json!(0)),
     }));
     r_del["result"]["objects"][0]["id"]["native_key"] = json!("deliver-run-on-merge");
-    let mut r_a = rule_a;
+    let mut r_a = obs(json!({
+        "event_kind": val(json!("unit_stalled")),
+        "condition": val(json!(cond)),
+        "effect_action": val(json!("notify:local")),
+        "fallback_action": val(json!("notify:local")),
+        "enabled": val(json!(true)),
+        "cooldown_seconds": val(json!(0)),
+    }));
     r_a["result"]["objects"][0]["id"]["native_key"] = json!("rule-a");
     let mut s_ok = obs(json!({
         "state": val(json!("queued")),
@@ -6604,15 +6609,111 @@ fn sync_to_store_projects_rules_and_sessions_idempotently() {
     fake2.push_ok(r_del);
     fake2.push_ok(r_a);
     fake2.push_ok(s_ok);
-    let r2 = orch.sync_to_store(&mut fake2);
+    let r2 = orch.sync_to_store_for_euid(&mut fake2, 0);
     assert_eq!(r2.rules_synced, 0, "{r2:?}");
     assert_eq!(r2.rules_unchanged, 2, "{r2:?}");
     assert_eq!(r2.sessions_synced, 0, "{r2:?}");
     assert_eq!(r2.sessions_unchanged, 1, "{r2:?}");
     assert!(applied_actions(&fake2).is_empty());
 
+    // Non-root uid:970 (`ap-rule`) skips cleanly without touching the store.
+    let mut fake_nr = FakeOnt::default();
+    let r_nr = orch.sync_to_store_for_euid(&mut fake_nr, 970);
+    assert_eq!(r_nr.skipped.as_deref(), Some("role_lacks_grants"));
+    assert!(fake_nr.calls.is_empty());
+
     // Store unavailable -> gracefully skipped.
     let missing_orch = Orchestrator::with_store(dir.path(), dir.path().join("no-such-store"));
-    let r3 = missing_orch.sync_to_store(&mut fake2);
+    let r3 = missing_orch.sync_to_store_for_euid(&mut fake2, 0);
     assert_eq!(r3.skipped.as_deref(), Some("store_unavailable"));
+}
+
+#[test]
+fn sync_to_store_clears_signal_kind_and_gives_rule_revert_fresh_request_id() {
+    let dir = TempDir::new("sync-store-tx");
+    let store_dir = TempDir::new("sync-store-tx-ont");
+    let orch = Orchestrator::with_store(dir.path(), store_dir.path());
+    orch.upsert_rule(store_rule("rule-toggle", "unit_stalled", None))
+        .unwrap();
+    orch.start_session(
+        &StartRequest {
+            id: "sess-sig-1".to_owned(),
+            unit: None,
+            intent: None,
+            risk_tier: RiskTier::Low,
+            runtime: "claude".to_owned(),
+            model: "opus".to_owned(),
+            effort: "high".to_owned(),
+            account: "a".to_owned(),
+            start_running: true,
+        },
+        t(1_795_000_000),
+    )
+    .unwrap();
+    let cond = serde_json::to_string(&RuleCondition {
+        always: true,
+        ..RuleCondition::default()
+    })
+    .unwrap();
+    let obs = |key: &str, head: &str, fields: Value| {
+        json!({"status":"ok","result":{"objects":[{
+            "id":{"native_key":key},
+            "head":head,
+            "observations":[{"revision":head,"fields":fields}]
+        }]}})
+    };
+    let val = |v: Value| json!({"kind":"value","value":v});
+
+    // Rule revert (enabled true at head h1 vs h3) produces distinct request_ids;
+    // session transitioning WaitingSignal -> Running clears stale `signal_kind` by sending "".
+    let mut rids = Vec::new();
+    for (rule_head, sess_head) in [("h1", "s1"), ("h3", "s2")] {
+        let mut fake = FakeOnt::default();
+        fake.push_ok(obs(
+            "rule-toggle",
+            rule_head,
+            json!({
+                "event_kind": val(json!("unit_stalled")),
+                "condition": val(json!(cond)),
+                "effect_action": val(json!("notify:local")),
+                "enabled": val(json!(false)),
+                "cooldown_seconds": val(json!(0)),
+            }),
+        ));
+        fake.push_ok(json!({"status":"ok","result":{"outcome":"applied"}}));
+        fake.push_ok(obs(
+            "sess-sig-1",
+            sess_head,
+            json!({
+                "state": val(json!("waiting_signal")),
+                "signal_kind": val(json!("approval")),
+                "ledger_seq": val(json!(2)),
+            }),
+        ));
+        fake.push_ok(json!({"status":"ok","result":{"outcome":"applied"}}));
+        let rep = orch.sync_to_store_for_euid(&mut fake, 0);
+        assert_eq!(rep.rules_synced, 1, "{rep:?}");
+        assert_eq!(rep.sessions_synced, 1, "{rep:?}");
+        let apply_calls: Vec<&RecordedCall> = fake
+            .calls
+            .iter()
+            .filter(|c| c.args.first().map(String::as_str) == Some("action"))
+            .collect();
+        assert_eq!(apply_calls.len(), 2);
+        rids.push(
+            apply_calls[0].input["request_id"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        );
+        assert_eq!(
+            apply_calls[1].input["action_type"],
+            "transition_agent_session"
+        );
+        assert_eq!(apply_calls[1].input["parameters"]["signal_kind"], "");
+    }
+    assert_ne!(
+        rids[0], rids[1],
+        "head revision must be hashed into rule rid"
+    );
 }

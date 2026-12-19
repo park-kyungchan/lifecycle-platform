@@ -213,10 +213,10 @@ gemini-3-flash-preview@global	output	3
 gemini-3-flash-preview@global	cache_read	0.05
 gemini-3-flash-preview@global	cache_write_5m	0
 gemini-3-flash-preview@global	cache_write_1h	0
-# Reconciled 2026-12-19 from prior placeholder 3/15/0.15 to match canonical gemini-4-neon-{low,medium,high} (2.5/15/0.25).
-gemini-4-neon@global	input	2.5
+# Verified against live vertex-ledger.jsonl (6/6 settles match 3/15/0.15 to the micro-USD; 2026-12-19).
+gemini-4-neon@global	input	3
 gemini-4-neon@global	output	15
-gemini-4-neon@global	cache_read	0.25
+gemini-4-neon@global	cache_read	0.15
 gemini-4-neon@global	cache_write_5m	0
 gemini-4-neon@global	cache_write_1h	0
 gemini-helium@global	input	1.5
@@ -224,10 +224,12 @@ gemini-helium@global	output	7.5
 gemini-helium@global	cache_read	0.15
 gemini-helium@global	cache_write_5m	0
 gemini-helium@global	cache_write_1h	0
-# Reconciled 2026-12-19 from prior placeholder 4/20/0.2 to match canonical gemini-4-carbon-{low,medium,high} (0.25/1.5/0.025).
-gemini-4-carbon@global	input	0.25
-gemini-4-carbon@global	output	1.5
-gemini-4-carbon@global	cache_read	0.025
+# Verified against live vertex-ledger.jsonl (11/11 settles match 4/20/0.2 to the micro-USD; 2026-12-19).
+# Discrepancy with Dec 8 unverified reference guesses gemini-4-carbon-{low,medium,high} (0.25/1.5/0.025) pending official Vertex pricing check.
+# price-mismatch-ok: gemini-4-carbon@global
+gemini-4-carbon@global	input	4
+gemini-4-carbon@global	output	20
+gemini-4-carbon@global	cache_read	0.2
 gemini-4-carbon@global	cache_write_5m	0
 gemini-4-carbon@global	cache_write_1h	0
 gemini-embedding-001@us-central1	input	0.24

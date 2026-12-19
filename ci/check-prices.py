@@ -90,8 +90,39 @@ def check_prices(
         if row is None:
             errors.append(f"missing price row for allowed model: {model}")
             continue
-        if not any(row.get(k, 0.0) > 0.0 for k in ("input", "output")):
-            errors.append(f"zero input/output price for allowed model: {model}")
+        if row.get("input", 0.0) <= 0.0:
+            errors.append(f"zero input price for allowed model: {model}")
+        if "embedding" not in model and row.get("output", 0.0) <= 0.0:
+            errors.append(f"zero output price for generative allowed model: {model}")
+
+    # Check batch.vertex.models (<model>@<location>).
+    vertex_models = policy.get("batch", {}).get("vertex", {}).get("models", [])
+    for model in vertex_models:
+        if model in known_unpriced:
+            continue
+        matching = [k for k in rates if k == model or k.startswith(f"{model}@")]
+        if not matching:
+            errors.append(f"missing price row for batch.vertex model: {model}")
+            continue
+        for key in matching:
+            row = rates[key]
+            if row.get("input", 0.0) <= 0.0:
+                errors.append(f"zero input price for batch.vertex model: {key}")
+            if "embedding" not in model and row.get("output", 0.0) <= 0.0:
+                errors.append(f"zero output price for generative batch.vertex model: {key}")
+
+    # Check api.jobs.*.models.
+    api_jobs = policy.get("api", {}).get("jobs", {})
+    for job_name, job_cfg in sorted(api_jobs.items()):
+        for model in job_cfg.get("models", []):
+            if model in known_unpriced:
+                continue
+            row = rates.get(model)
+            if row is None:
+                errors.append(f"missing price row for api.jobs.{job_name} model: {model}")
+                continue
+            if row.get("input", 0.0) <= 0.0 or row.get("output", 0.0) <= 0.0:
+                errors.append(f"zero input/output price for api.jobs.{job_name} model: {model}")
 
     # Group effort-suffixed variants by base name, preferring `-high` when present.
     family_ref: dict[str, tuple[str, dict[str, float]]] = {}
@@ -115,7 +146,13 @@ def check_prices(
         for kind in COMPARED_KINDS:
             a = row.get(kind, 0.0)
             b = ref_row.get(kind, 0.0)
-            if a <= 0.0 or b <= 0.0:
+            if a <= 0.0 and b <= 0.0:
+                continue
+            if (a <= 0.0) != (b <= 0.0):
+                errors.append(
+                    f"cross-variant price mismatch (zero vs non-zero): "
+                    f"{model} {kind}={a} vs {ref_model} {kind}={b}"
+                )
                 continue
             ratio = max(a, b) / min(a, b)
             if ratio > MAX_RATIO:

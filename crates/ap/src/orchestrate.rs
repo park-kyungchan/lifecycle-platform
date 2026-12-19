@@ -2430,7 +2430,17 @@ impl Orchestrator {
     /// active/tracked sessions (`object_agent_session`) into the Ontology store.
     /// Never fails `tick` when the store is read-only, unavailable, or lacks grants.
     pub fn sync_to_store(&self, sys: &mut impl System) -> StoreSyncReport {
+        self.sync_to_store_for_euid(sys, rustix::process::geteuid().as_raw())
+    }
+
+    /// Like [`Self::sync_to_store`], evaluated for the caller `euid` (`uid:0` claims least-privilege
+    /// `dispatch`; non-root `ap-rule` currently lacks the 3 grants on `work@54` and skips cleanly).
+    pub fn sync_to_store_for_euid(&self, sys: &mut impl System, euid: u32) -> StoreSyncReport {
         let mut report = StoreSyncReport::default();
+        if euid != 0 {
+            report.skipped = Some("role_lacks_grants".to_owned());
+            return report;
+        }
         let Ok(state) = self.load_state() else {
             report.skipped = Some("state_unreadable".to_owned());
             return report;
@@ -2442,29 +2452,42 @@ impl Orchestrator {
         let actor = crate::store::Actor {
             agent: "ap-orchestrate",
             session: "sync-store",
-            role: rule_effect_role(),
+            role: "dispatch",
         };
+        fn norm_opt(v: Option<&str>) -> Option<&str> {
+            v.filter(|s| !s.is_empty())
+        }
         for rule in state.rules.values() {
             let cond = serde_json::to_string(&rule.condition)
                 .unwrap_or_else(|_| "{\"always\":true}".to_owned());
             let cond = truncate_utf8(&cond, 1000);
             let last_fired_at = rule.last_fired_at.map(crate::watch::utc);
             let cooldown = i64::try_from(rule.cooldown_seconds).unwrap_or(i64::MAX);
-            let existing =
-                match store_get_fields(sys, &self.store_dir, "automation_rule", &rule.name) {
-                    Ok(v) => v,
-                    Err(EffectOutcome::Failed(code, _)) => {
-                        report.rules_failed += 1;
-                        report.last_error = Some(code);
-                        continue;
-                    }
-                    Err(_) => None,
-                };
+            let (existing_head, existing) = match store_get_head_and_fields(
+                sys,
+                &self.store_dir,
+                "automation_rule",
+                &rule.name,
+            ) {
+                Ok(Some((h, f))) => (Some(h), Some(f)),
+                Ok(None) => (None, None),
+                Err(EffectOutcome::Failed(code, _)) | Err(EffectOutcome::Skipped(code)) => {
+                    report.rules_failed += 1;
+                    report.last_error = Some(code);
+                    continue;
+                }
+                Err(EffectOutcome::Applied(_)) | Err(EffectOutcome::Pending) => {
+                    report.rules_failed += 1;
+                    report.last_error = Some("unexpected_outcome".to_owned());
+                    continue;
+                }
+            };
             let matches = existing.as_ref().is_some_and(|f| {
                 f["event_kind"].as_str() == Some(rule.event_kind.as_str())
                     && f["condition"].as_str() == Some(cond.as_str())
                     && f["effect_action"].as_str() == Some(rule.effect_action.as_str())
-                    && f["fallback_action"].as_str() == rule.fallback_action.as_deref()
+                    && norm_opt(f["fallback_action"].as_str())
+                        == norm_opt(rule.fallback_action.as_deref())
                     && f["enabled"].as_bool() == Some(rule.enabled)
                     && f["cooldown_seconds"].as_i64() == Some(cooldown)
                     && f["last_fired_at"].as_str() == last_fired_at.as_deref()
@@ -2481,13 +2504,20 @@ impl Orchestrator {
                 "enabled": rule.enabled,
                 "cooldown_seconds": cooldown,
             });
-            if let Some(fb) = &rule.fallback_action {
+            if let Some(fb) = norm_opt(rule.fallback_action.as_deref()) {
                 params["fallback_action"] = json!(fb);
+            } else if existing
+                .as_ref()
+                .and_then(|f| norm_opt(f["fallback_action"].as_str()))
+                .is_some()
+            {
+                params["fallback_action"] = json!("");
             }
             if let Some(lf) = &last_fired_at {
                 params["last_fired_at"] = json!(lf);
             }
-            let digest_in = format!("{}:{params}", rule.name);
+            let head_key = existing_head.as_deref().unwrap_or("initial");
+            let digest_in = format!("{}:{head_key}:{params}", rule.name);
             let rid = format!("orch-rule-{}", &sha256_hex(digest_in.as_bytes())[..32]);
             let body = crate::store::body(&actor, "upsert_automation_rule", rid, params);
             match store_effect_call(
@@ -2496,12 +2526,20 @@ impl Orchestrator {
                 &["action", "apply", "--client", "ap"],
                 &body,
             ) {
-                Ok(_) => report.rules_synced += 1,
-                Err(EffectOutcome::Failed(code, _)) => {
+                Ok(v) => {
+                    if v["result"]["outcome"] == "applied" {
+                        report.rules_synced += 1;
+                    } else {
+                        report.rules_unchanged += 1;
+                    }
+                }
+                Err(EffectOutcome::Failed(code, _)) | Err(EffectOutcome::Skipped(code)) => {
                     report.rules_failed += 1;
                     report.last_error = Some(code);
                 }
-                Err(_) => report.rules_failed += 1,
+                Err(EffectOutcome::Applied(_)) | Err(EffectOutcome::Pending) => {
+                    report.rules_failed += 1
+                }
             }
         }
         for sess in state.sessions.values() {
@@ -2512,20 +2550,26 @@ impl Orchestrator {
                 RiskTier::High => "high",
             };
             let ledger_seq = i64::try_from(sess.ledger_seq).unwrap_or(i64::MAX);
-            let existing = match store_get_fields(sys, &self.store_dir, "agent_session", &sess.id) {
-                Ok(v) => v,
-                Err(EffectOutcome::Failed(code, _)) => {
-                    report.sessions_failed += 1;
-                    report.last_error = Some(code);
-                    continue;
-                }
-                Err(_) => None,
-            };
+            let (mut existing_head, existing) =
+                match store_get_head_and_fields(sys, &self.store_dir, "agent_session", &sess.id) {
+                    Ok(Some((h, f))) => (Some(h), Some(f)),
+                    Ok(None) => (None, None),
+                    Err(EffectOutcome::Failed(code, _)) | Err(EffectOutcome::Skipped(code)) => {
+                        report.sessions_failed += 1;
+                        report.last_error = Some(code);
+                        continue;
+                    }
+                    Err(EffectOutcome::Applied(_)) | Err(EffectOutcome::Pending) => {
+                        report.sessions_failed += 1;
+                        report.last_error = Some("unexpected_outcome".to_owned());
+                        continue;
+                    }
+                };
             let mut need_transition = false;
             if let Some(f) = &existing {
                 if f["state"].as_str() == Some(state_str)
                     && f["ledger_seq"].as_i64() == Some(ledger_seq)
-                    && f["signal_kind"].as_str() == sess.signal_kind.as_deref()
+                    && norm_opt(f["signal_kind"].as_str()) == norm_opt(sess.signal_kind.as_deref())
                 {
                     report.sessions_unchanged += 1;
                     continue;
@@ -2554,18 +2598,32 @@ impl Orchestrator {
                     &["action", "apply", "--client", "ap"],
                     &body,
                 ) {
-                    Ok(_) => {
-                        report.sessions_synced += 1;
-                        if sess.state != SessionState::Queued || ledger_seq != 1 {
+                    Ok(v) => {
+                        if v["result"]["outcome"] == "applied" {
+                            report.sessions_synced += 1;
+                        } else {
+                            report.sessions_unchanged += 1;
+                        }
+                        if let Some(rev) = v["result"]["edits"]
+                            .as_array()
+                            .and_then(|a| a.first())
+                            .and_then(|e| e["revision"].as_str())
+                        {
+                            existing_head = Some(rev.to_owned());
+                        }
+                        if sess.state != SessionState::Queued
+                            || ledger_seq != 1
+                            || sess.signal_kind.is_some()
+                        {
                             need_transition = true;
                         }
                     }
-                    Err(EffectOutcome::Failed(code, _)) => {
+                    Err(EffectOutcome::Failed(code, _)) | Err(EffectOutcome::Skipped(code)) => {
                         report.sessions_failed += 1;
                         report.last_error = Some(code);
                         continue;
                     }
-                    Err(_) => {
+                    Err(EffectOutcome::Applied(_)) | Err(EffectOutcome::Pending) => {
                         report.sessions_failed += 1;
                         continue;
                     }
@@ -2577,14 +2635,22 @@ impl Orchestrator {
                     "state": state_str,
                     "ledger_seq": ledger_seq,
                 });
-                if let Some(sk) = &sess.signal_kind {
+                if let Some(sk) = norm_opt(sess.signal_kind.as_deref()) {
                     params["signal_kind"] = json!(truncate_utf8(sk, 128));
+                } else if existing
+                    .as_ref()
+                    .and_then(|f| norm_opt(f["signal_kind"].as_str()))
+                    .is_some()
+                {
+                    params["signal_kind"] = json!("");
                 }
-                let sig = sess.signal_kind.as_deref().unwrap_or("");
+                let sig = norm_opt(sess.signal_kind.as_deref()).unwrap_or("");
+                let head_key = existing_head.as_deref().unwrap_or("initial");
                 let rid = format!(
                     "orch-sess-tx-{}",
-                    &sha256_hex(format!("{}:{state_str}:{ledger_seq}:{sig}", sess.id).as_bytes())
-                        [..32]
+                    &sha256_hex(
+                        format!("{}:{head_key}:{state_str}:{ledger_seq}:{sig}", sess.id).as_bytes()
+                    )[..32]
                 );
                 let body = crate::store::body(&actor, "transition_agent_session", rid, params);
                 match store_effect_call(
@@ -2593,13 +2659,21 @@ impl Orchestrator {
                     &["action", "apply", "--client", "ap"],
                     &body,
                 ) {
-                    Ok(_) if existing.is_some() => report.sessions_synced += 1,
+                    Ok(v) if existing.is_some() => {
+                        if v["result"]["outcome"] == "applied" {
+                            report.sessions_synced += 1;
+                        } else {
+                            report.sessions_unchanged += 1;
+                        }
+                    }
                     Ok(_) => {}
-                    Err(EffectOutcome::Failed(code, _)) => {
+                    Err(EffectOutcome::Failed(code, _)) | Err(EffectOutcome::Skipped(code)) => {
                         report.sessions_failed += 1;
                         report.last_error = Some(code);
                     }
-                    Err(_) => report.sessions_failed += 1,
+                    Err(EffectOutcome::Applied(_)) | Err(EffectOutcome::Pending) => {
+                        report.sessions_failed += 1
+                    }
                 }
             }
         }
@@ -4320,14 +4394,14 @@ fn store_effect_call(
     }
 }
 
-/// The fields of the head of one object by `ont get`, each the value or null; `None` when the store
-/// does not hold it (its refusal `unavailable`).
-fn store_get_fields(
+/// The head revision and fields of one object by `ont get`, each field its value or null;
+/// `None` when the store does not hold it (its refusal `unavailable`).
+fn store_get_head_and_fields(
     sys: &mut impl System,
     store_dir: &Path,
     kind: &str,
     key: &str,
-) -> Result<Option<Value>, EffectOutcome> {
+) -> Result<Option<(String, Value)>, EffectOutcome> {
     let object = crate::host::id(kind, key);
     let v = match store_effect_call(sys, store_dir, &["get"], &json!({ "id": object })) {
         Err(EffectOutcome::Failed(code, false)) if code == "unavailable" => return Ok(None),
@@ -4349,7 +4423,8 @@ fn store_get_fields(
         .find(|ob| ob["revision"] == head)
         .ok_or_else(unreadable)?;
     let fields = observation["fields"].as_object().ok_or_else(unreadable)?;
-    Ok(Some(
+    Ok(Some((
+        head.to_owned(),
         fields
             .iter()
             .map(|(k, f)| {
@@ -4361,7 +4436,18 @@ fn store_get_fields(
                 (k.clone(), value)
             })
             .collect(),
-    ))
+    )))
+}
+
+/// The fields of the head of one object by `ont get`, each the value or null; `None` when the store
+/// does not hold it (its refusal `unavailable`).
+fn store_get_fields(
+    sys: &mut impl System,
+    store_dir: &Path,
+    kind: &str,
+    key: &str,
+) -> Result<Option<Value>, EffectOutcome> {
+    Ok(store_get_head_and_fields(sys, store_dir, kind, key)?.map(|(_, fields)| fields))
 }
 
 /// Whether a failed call is the bound of `Host::call` passing: `process_failed` with the cause
@@ -6635,7 +6721,9 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
         }
         "tick" => match orch.tick(now) {
             Ok(report) => {
-                if orch.store_dir.join("roles.json").exists() {
+                if orch.store_dir.join("roles.json").exists()
+                    || crate::store::service_socket(&Host).is_some()
+                {
                     let sync = orch.sync_to_store(&mut Host);
                     if let Some(reason) = sync.skipped {
                         let _ = writeln!(

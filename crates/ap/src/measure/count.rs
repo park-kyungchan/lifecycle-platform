@@ -177,7 +177,7 @@ pub fn of_agy_tool(name: &str, args: &Value, domain_clis: &DomainClis) -> Counts
     let mut c = Counts::default();
     match name {
         "read_file" | "view_file" | "view_file_outline" | "view_code_item" | "grep_search"
-        | "find_by_name" | "list_dir" | "read_url_content" => c.file_reads = 1,
+        | "find_by_name" | "list_dir" => c.file_reads = 1,
         "write_file"
         | "write_to_file"
         | "edit_file"
@@ -647,6 +647,10 @@ mod tests {
         );
         assert_eq!(
             of_agy_tool("update_steps", &serde_json::json!({}), &clis),
+            Counts::default()
+        );
+        assert_eq!(
+            of_agy_tool("read_url_content", &serde_json::json!({}), &clis),
             Counts::default()
         );
     }

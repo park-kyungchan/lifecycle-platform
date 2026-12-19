@@ -6802,3 +6802,82 @@ fn checks_in_pass_dedupe_and_no_checks_flag() {
     assert_eq!(line2["checks"]["read"], 0, "{line2}");
     assert_eq!(line2["checks"]["recorded"], 0, "{line2}");
 }
+
+#[test]
+fn tiny_tokens_bad_timestamps_canceled_claude_and_running_adhoc_edge_cases() {
+    let bed = Bed::new();
+    let mut f = Fake::new(&bed.dir);
+    let adhoc_dir = bed.dir.at("adhoc-edge");
+    std::fs::create_dir_all(&adhoc_dir).unwrap();
+    // 1. Valid priced model (haiku, $0.10/1M input) with 1 token rounds to 0 micro-USD,
+    //    must NOT be flagged in unpriced_models.
+    std::fs::write(
+        adhoc_dir.join("tiny.run.json"),
+        json!({
+            "trace_id": "tiny-haiku",
+            "model": "haiku",
+            "started_at": "2026-11-19T10:00:00Z",
+            "ended_at": "2026-11-19T10:00:05Z",
+            "exit_code": 0,
+            "tokens": {"input": 1, "output": 0, "cache_read": 0, "cache_creation": 0}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // 2. Running adhoc run must be skipped.
+    std::fs::write(
+        adhoc_dir.join("running.run.json"),
+        json!({
+            "trace_id": "still-running",
+            "model": "gemini-4-neon-high",
+            "state": "running",
+            "started_at": "2026-11-19T10:00:00Z"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // 3. Non-ASCII / malformed timestamp must be safely skipped and counted unreadable (no panic).
+    std::fs::write(
+        adhoc_dir.join("bad-ts.run.json"),
+        json!({
+            "trace_id": "bad-ts",
+            "model": "gemini-4-neon-high",
+            "started_at": "가나다라123456",
+            "ended_at": "가나다라123456",
+            "exit_code": 0
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // 4. Corrupt JSON adhoc sidecar must increment files.unreadable_lines.
+    std::fs::write(adhoc_dir.join("corrupt.run.json"), "{not json").unwrap();
+
+    // 5. Canceled Claude batch must NOT be marked end_state "ok".
+    let claude_path = bed.dir.at("claude-edge.jsonl");
+    std::fs::write(
+        &claude_path,
+        format!(
+            "{}\n{}\n",
+            json!({"batch_id": "msgbatch_cancel", "job": "evals", "processing_status": "in_progress", "requests": 3, "started_at": "2026-11-19T08:00:00Z"}),
+            json!({"batch_id": "msgbatch_cancel", "processing_status": "ended", "settled_at": "2026-11-19T08:01:00Z", "settled_usd": 0.01, "counts": {"succeeded": 2, "errored": 0, "expired": 0, "canceled": 1}})
+        ),
+    )
+    .unwrap();
+
+    let mut args = bed.args("2026-11-18");
+    for x in [
+        "--adhoc-dir",
+        &adhoc_dir.to_string_lossy(),
+        "--claude-ledger",
+        &claude_path.to_string_lossy(),
+    ] {
+        args.push(OsString::from(x));
+    }
+    let (line, status) = measure::run(&mut f, &args).unwrap();
+    assert_eq!(status, 0, "{line}");
+    assert_eq!(line["unpriced_models"], json!({}), "{line}");
+    assert_eq!(line["runs"]["recorded"], 2, "{line}");
+    assert_eq!(line["files"]["unreadable_lines"], 2, "{line}");
+    let crun = f.run_of("session", "msgbatch_cancel");
+    assert_eq!(crun["end_state"], "partial", "{crun}");
+}
