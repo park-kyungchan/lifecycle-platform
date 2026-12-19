@@ -4923,3 +4923,158 @@ fn a_failed_lead_review_post_of_the_train_opens_one_finding_a_merge() {
     let _ = bed.run_all();
     assert_eq!(count(&bed), 1, "{:?}", bed.store.findings);
 }
+
+// spec: specs/ap/merge.md#R2
+#[test]
+fn r2_request_auto_carries_unit_and_intent_from_accepting_review() {
+    // Case 1: accepting review names both unit and intent; request omits both -> both carried into merge.
+    let repo = BareRepo::new("r2-autocarry-both");
+    let base = repo.tip("main");
+    let head = repo.commit_from("main", "feat/ac1", "a.txt", "ac1\n", "ac1");
+    let mut bed = Bed::new(&repo);
+    bed.store.units.insert(
+        "u-ac1".to_owned(),
+        json!({
+            "state": "accepted",
+            "head": head,
+            "class": "plain",
+            "repository": REPO,
+            "intent": FakeStore::obj_id("intent", "int-ac1"),
+        }),
+    );
+    bed.add_pr(41, "feat/ac1", &head, &base);
+    bed.add_accept_review("rev-41", 41, &head);
+    if let Some(rev) = bed.store.reviews.get_mut("rev-41") {
+        rev["unit"] = FakeStore::obj_id("unit", "u-ac1");
+        rev["intent"] = FakeStore::obj_id("intent", "int-ac1");
+    }
+    let m = bed.req(&req_body(41, &head)).unwrap().value["merge"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(bed.store.merges[&m]["unit"]["native_key"], "u-ac1");
+    assert_eq!(bed.store.merges[&m]["intent"]["native_key"], "int-ac1");
+
+    // Case 2: accepting review names unit only (no intent); intent is resolved from the unit object.
+    let repo2 = BareRepo::new("r2-autocarry-unit-only");
+    let base2 = repo2.tip("main");
+    let head2 = repo2.commit_from("main", "feat/ac2", "b.txt", "ac2\n", "ac2");
+    let mut bed2 = Bed::new(&repo2);
+    bed2.store.units.insert(
+        "u-ac2".to_owned(),
+        json!({
+            "state": "accepted",
+            "head": head2,
+            "class": "plain",
+            "repository": REPO,
+            "intent": FakeStore::obj_id("intent", "int-ac2"),
+        }),
+    );
+    bed2.add_pr(42, "feat/ac2", &head2, &base2);
+    bed2.add_accept_review("rev-42", 42, &head2);
+    if let Some(rev) = bed2.store.reviews.get_mut("rev-42") {
+        rev["unit"] = FakeStore::obj_id("unit", "u-ac2");
+    }
+    let m2 = bed2.req(&req_body(42, &head2)).unwrap().value["merge"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(bed2.store.merges[&m2]["unit"]["native_key"], "u-ac2");
+    assert_eq!(bed2.store.merges[&m2]["intent"]["native_key"], "int-ac2");
+
+    // Case 3: accepting review names a `draft` unit (not accepted) -> NOT auto-carried (avoids unit_not_accepted).
+    let repo3 = BareRepo::new("r2-autocarry-draft-skipped");
+    let base3 = repo3.tip("main");
+    let head3 = repo3.commit_from("main", "feat/ac3", "c.txt", "ac3\n", "ac3");
+    let mut bed3 = Bed::new(&repo3);
+    bed3.store.units.insert(
+        "u-draft".to_owned(),
+        json!({
+            "state": "draft",
+            "head": head3,
+            "class": "plain",
+            "repository": REPO,
+            "intent": FakeStore::obj_id("intent", "int-draft"),
+        }),
+    );
+    bed3.add_pr(43, "feat/ac3", &head3, &base3);
+    bed3.add_accept_review("rev-43", 43, &head3);
+    if let Some(rev) = bed3.store.reviews.get_mut("rev-43") {
+        rev["unit"] = FakeStore::obj_id("unit", "u-draft");
+        rev["intent"] = FakeStore::obj_id("intent", "int-draft");
+    }
+    let m3 = bed3.req(&req_body(43, &head3)).unwrap().value["merge"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        bed3.store.merges[&m3].get("unit").is_none(),
+        "draft unit must not be auto-carried: {}",
+        bed3.store.merges[&m3]
+    );
+    assert!(
+        bed3.store.merges[&m3].get("intent").is_none(),
+        "draft unit intent must not be auto-carried: {}",
+        bed3.store.merges[&m3]
+    );
+
+    // Case 4: accepting review names an accepted unit at a DIFFERENT head -> NOT auto-carried.
+    let repo4 = BareRepo::new("r2-autocarry-other-head-skipped");
+    let base4 = repo4.tip("main");
+    let head4 = repo4.commit_from("main", "feat/ac4", "d.txt", "ac4\n", "ac4");
+    let mut bed4 = Bed::new(&repo4);
+    bed4.store.units.insert(
+        "u-old-head".to_owned(),
+        json!({
+            "state": "accepted",
+            "head": base4,
+            "class": "plain",
+            "repository": REPO,
+            "intent": FakeStore::obj_id("intent", "int-old"),
+        }),
+    );
+    bed4.add_pr(44, "feat/ac4", &head4, &base4);
+    bed4.add_accept_review("rev-44", 44, &head4);
+    if let Some(rev) = bed4.store.reviews.get_mut("rev-44") {
+        rev["unit"] = FakeStore::obj_id("unit", "u-old-head");
+    }
+    let m4 = bed4.req(&req_body(44, &head4)).unwrap().value["merge"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        bed4.store.merges[&m4].get("unit").is_none(),
+        "unit at different head must not be auto-carried: {}",
+        bed4.store.merges[&m4]
+    );
+
+    // Case 5: explicit `"unit": null, "intent": null` behaves like omitted and auto-carries accepted unit + intent.
+    let repo5 = BareRepo::new("r2-autocarry-null-fields");
+    let base5 = repo5.tip("main");
+    let head5 = repo5.commit_from("main", "feat/ac5", "e.txt", "ac5\n", "ac5");
+    let mut bed5 = Bed::new(&repo5);
+    bed5.store.units.insert(
+        "u-ac5".to_owned(),
+        json!({
+            "state": "accepted",
+            "head": head5,
+            "class": "plain",
+            "repository": REPO,
+            "intent": FakeStore::obj_id("intent", "int-ac5"),
+        }),
+    );
+    bed5.add_pr(45, "feat/ac5", &head5, &base5);
+    bed5.add_accept_review("rev-45", 45, &head5);
+    if let Some(rev) = bed5.store.reviews.get_mut("rev-45") {
+        rev["unit"] = FakeStore::obj_id("unit", "u-ac5");
+    }
+    let mut req5 = req_body(45, &head5);
+    req5["unit"] = Value::Null;
+    req5["intent"] = Value::Null;
+    let m5 = bed5.req(&req5).unwrap().value["merge"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(bed5.store.merges[&m5]["unit"]["native_key"], "u-ac5");
+    assert_eq!(bed5.store.merges[&m5]["intent"]["native_key"], "int-ac5");
+}

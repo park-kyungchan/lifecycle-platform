@@ -139,7 +139,7 @@ fn get(kind: &str, fields: Value) -> Step {
 fn pr(head: &str, state: &str, base: &str) -> Step {
     step(
         "gh",
-        "pr view 12 --repo owner/repo --json state,baseRefName,headRefOid",
+        "pr view 12 --repo owner/repo --json state,baseRefName,headRefOid,headRefName,isCrossRepository",
         Value::Null,
         json!({"state":state,"baseRefName":base,"headRefOid":head}),
     )
@@ -232,7 +232,7 @@ fn close_exact_calls_and_store() {
             ),
             json!({"review":id("review"),"verdict":verdict,"report":REPORT,"report_sha256":h,"account":"b","session":"session"}),
         );
-        let mut s = Script::new(vec![a]);
+        let mut s = Script::new(vec![get("review", json!({"status": "running"})), a]);
         s.files.insert(REPORT.into(), bytes.to_vec());
         assert_eq!(
             execute(
@@ -302,7 +302,7 @@ fn abandoned_exact_calls_and_store() {
         format!("rv-close-{}", &hash(b"review\nabandoned")[..40]),
         json!({"review":id("review"),"verdict":"abandoned"}),
     );
-    let mut s = Script::new(vec![a]);
+    let mut s = Script::new(vec![get("review", json!({"status": "running"})), a]);
     assert_eq!(
         execute(
             &mut s,
@@ -474,7 +474,7 @@ fn repair_with_location_closes_repair() {
             ),
             json!({"review":id("review"),"verdict":"repair","report":REPORT,"report_sha256":h}),
         );
-        let mut s = Script::new(vec![a]);
+        let mut s = Script::new(vec![get("review", json!({"status": "running"})), a]);
         s.files.insert(REPORT.into(), bytes);
         assert_eq!(
             execute(
@@ -503,7 +503,7 @@ fn accept_without_location_closes_accept() {
         ),
         json!({"review":id("review"),"verdict":"accept","report":REPORT,"report_sha256":h}),
     );
-    let mut s = Script::new(vec![a]);
+    let mut s = Script::new(vec![get("review", json!({"status": "running"})), a]);
     s.files.insert(REPORT.into(), VERDICT.to_vec());
     assert_eq!(
         execute(
@@ -3776,4 +3776,290 @@ fn r9_the_refusal_exits_10_and_prints_its_error_on_standard_error() {
     let said: Value = serde_json::from_slice(&out.stderr).unwrap();
     assert_eq!(said["error"]["code"], "author_not_dependabot");
     assert_eq!(said["error"]["field"], "author_family");
+}
+
+// spec: specs/ap/review.md#R10
+#[test]
+fn r10_start_auto_links_unique_open_unit_by_branch() {
+    fn pr_with_branch(head: &str, branch: &str, is_cross_repo: bool) -> Step {
+        step(
+            "gh",
+            "pr view 12 --repo owner/repo --json state,baseRefName,headRefOid,headRefName,isCrossRepository",
+            Value::Null,
+            json!({
+                "state": "OPEN",
+                "baseRefName": "main",
+                "headRefOid": head,
+                "headRefName": branch,
+                "isCrossRepository": is_cross_repo,
+            }),
+        )
+    }
+    fn search_units(units: Vec<Value>) -> Step {
+        step(
+            "ont",
+            "search",
+            json!({"object_type": "unit", "where": {"all": []}, "limit": 200}),
+            json!({"status": "ok", "result": {"basis": {"qualified": true}, "objects": units, "continuation": null}}),
+        )
+    }
+    fn obj_id(kind: &str, key: &str) -> Value {
+        json!({
+            "object_type": kind,
+            "namespace": {"instance": "vps://palantirkc", "account": "root"},
+            "native_key": key,
+        })
+    }
+    fn unit_obj(key: &str, state: &str, branch: &str, repo: &str, intent: Option<&str>) -> Value {
+        let mut fields = serde_json::Map::new();
+        fields.insert("state".into(), json!({"kind": "value", "value": state}));
+        fields.insert("branch".into(), json!({"kind": "value", "value": branch}));
+        fields.insert("repository".into(), json!({"kind": "value", "value": repo}));
+        if let Some(ik) = intent {
+            fields.insert(
+                "intent".into(),
+                json!({"kind": "value", "value": obj_id("intent", ik)}),
+            );
+        }
+        json!({
+            "id": obj_id("unit", key),
+            "head": {"fields": fields}
+        })
+    }
+
+    let ph = hash(b"Review this head\n");
+    let req_id = format!(
+        "rv-start-{}",
+        &hash(format!("example\npacket\n{HEAD}\n{ph}").as_bytes())[..40]
+    );
+
+    // 1. Unique active unit matching headRefName on a non-fork PR (ignoring dropped/merged/done) -> auto-links unit + intent.
+    let expected_params = json!({
+        "kind": "packet",
+        "head": HEAD,
+        "base": BASE,
+        "repository": "owner/repo",
+        "pull_request": 12,
+        "model": "model",
+        "effort": "high",
+        "prompt": PROMPT,
+        "prompt_sha256": ph,
+        "unit": obj_id("unit", "u-active"),
+        "intent": obj_id("intent", "int-1"),
+    });
+    let mut s = Script::new(vec![
+        search_reviews(vec![]),
+        pr_with_branch(HEAD, "feat/autolink", false),
+        search_units(vec![
+            unit_obj(
+                "u-dropped",
+                "dropped",
+                "feat/autolink",
+                "owner/repo",
+                Some("int-old"),
+            ),
+            unit_obj(
+                "u-merged",
+                "merged",
+                "feat/autolink",
+                "owner/repo",
+                Some("int-old"),
+            ),
+            unit_obj(
+                "u-done",
+                "done",
+                "feat/autolink",
+                "owner/repo",
+                Some("int-old"),
+            ),
+            unit_obj(
+                "u-other-repo",
+                "running",
+                "feat/autolink",
+                "other/repo",
+                Some("int-other"),
+            ),
+            unit_obj(
+                "u-active",
+                "running",
+                "feat/autolink",
+                "owner/repo",
+                Some("int-1"),
+            ),
+        ]),
+        apply("start_unit_review", req_id.clone(), expected_params.clone()),
+    ]);
+    let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
+    assert_eq!((&v["status"], code), (&json!("started"), 0));
+    s.finish();
+
+    // 2. Ambiguous (two active units on same branch) -> leaves unit and intent omitted.
+    let plain_params = json!({
+        "kind": "packet",
+        "head": HEAD,
+        "base": BASE,
+        "repository": "owner/repo",
+        "pull_request": 12,
+        "model": "model",
+        "effort": "high",
+        "prompt": PROMPT,
+        "prompt_sha256": ph,
+    });
+    let mut s = Script::new(vec![
+        search_reviews(vec![]),
+        pr_with_branch(HEAD, "feat/ambiguous", false),
+        search_units(vec![
+            unit_obj(
+                "u-1",
+                "running",
+                "feat/ambiguous",
+                "owner/repo",
+                Some("int-1"),
+            ),
+            unit_obj(
+                "u-2",
+                "accepted",
+                "feat/ambiguous",
+                "owner/repo",
+                Some("int-2"),
+            ),
+        ]),
+        apply("start_unit_review", req_id.clone(), plain_params.clone()),
+    ]);
+    let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
+    assert_eq!((&v["status"], code), (&json!("started"), 0));
+    s.finish();
+
+    // 3. Zero matching units -> leaves unit and intent omitted.
+    let mut s = Script::new(vec![
+        search_reviews(vec![]),
+        pr_with_branch(HEAD, "feat/no-unit", false),
+        search_units(vec![]),
+        apply("start_unit_review", req_id.clone(), plain_params.clone()),
+    ]);
+    let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
+    assert_eq!((&v["status"], code), (&json!("started"), 0));
+    s.finish();
+
+    // 4. Fork PR (isCrossRepository: true) -> fail-closed: skips unit search and leaves unit omitted.
+    let mut s = Script::new(vec![
+        search_reviews(vec![]),
+        pr_with_branch(HEAD, "feat/autolink", true),
+        apply("start_unit_review", req_id.clone(), plain_params),
+    ]);
+    let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
+    assert_eq!((&v["status"], code), (&json!("started"), 0));
+    s.finish();
+
+    // 5. Delegated R7 cap decision + auto-linked branch unit -> q-cap-* ask_question still fires before start_unit_review.
+    let dec_key = "dec-cap-autolink";
+    let del_key = "rq-del-autolink";
+    let intent_key = "int-1";
+    let intent_id = obj_id("intent", intent_key);
+    let mut r_cap = start_request();
+    r_cap["intent"] = intent_id.clone();
+    r_cap["again"] = json!(format!("{dec_key}: delegate approved one more round"));
+    let valid_decision = json!({
+        "kind": "approval_with_reason",
+        "basis": "review-cap owner/repo#12\nautolink cap test",
+        "intent": intent_id,
+        "at": "2026-11-14T09:00:00Z",
+        "request": obj_id("request", del_key),
+    });
+    let valid_delegation = json!({
+        "status": "current",
+        "kind": "delegation",
+        "words_verified": true,
+        "route": "intent",
+        "intent": intent_id,
+    });
+    let mut s = Script::new(vec![
+        search_reviews(three_repairs()),
+        unavailable_get("request", dec_key),
+        get_of("decision", dec_key, valid_decision),
+        get_of("request", del_key, valid_delegation),
+        pr_with_branch(HEAD, "feat/autolink", false),
+        search_units(vec![unit_obj(
+            "u-active",
+            "running",
+            "feat/autolink",
+            "owner/repo",
+            Some(intent_key),
+        )]),
+        validate_start_step(expected_params.clone(), true, &[]),
+        cap_question_apply(dec_key, intent_key, "owner/repo#12", 3),
+        apply("start_unit_review", req_id, expected_params),
+    ]);
+    let (v, code) = execute(&mut s, "start", &r_cap).unwrap();
+    assert_eq!((&v["status"], code), (&json!("started"), 0));
+    s.finish();
+}
+
+// spec: specs/ap/review.md#R10
+#[test]
+fn r10_close_auto_carries_unit_from_running_review() {
+    let h = hash(VERDICT);
+    let unit = id("unit");
+    let req_id = format!(
+        "rv-close-{}",
+        &hash(format!("review\n{h}").as_bytes())[..40]
+    );
+
+    // Omitting `unit` or passing `"unit": null` reads the running review and carries its `unit`
+    // alongside the caller's `session` (required by close_unit_review's session_required/writer_cannot_review).
+    for close_req in [
+        json!({"review": id("review"), "report": REPORT, "session": "reviewer-sess-1"}),
+        json!({"review": id("review"), "unit": null, "report": REPORT, "session": "reviewer-sess-1"}),
+    ] {
+        let a = apply(
+            "close_unit_review",
+            req_id.clone(),
+            json!({"review": id("review"), "unit": unit, "session": "reviewer-sess-1", "verdict": "accept", "report": REPORT, "report_sha256": h}),
+        );
+        let mut s = Script::new(vec![
+            get("review", json!({"status": "running", "unit": unit})),
+            a,
+        ]);
+        s.files.insert(REPORT.into(), VERDICT.to_vec());
+        let (v, code) = execute(&mut s, "close", &close_req).unwrap();
+        assert_eq!(
+            (v, code),
+            (
+                json!({"status": "closed", "verdict": "accept", "report_sha256": h}),
+                0
+            )
+        );
+        s.finish();
+    }
+
+    // Omitting `session` never fabricates one: `unit` is carried without `session`, so the store refuses `session_required`.
+    let mut refused = step(
+        "ont",
+        "action apply --client lead",
+        json!({
+            "action_type": "close_unit_review",
+            "request_id": req_id,
+            "role": "lead",
+            "parameters": {"review": id("review"), "unit": unit, "verdict": "accept", "report": REPORT, "report_sha256": h},
+        }),
+        json!({
+            "status": "refused",
+            "result": {"criteria": [{"passed": false, "code": "session_required"}]}
+        }),
+    );
+    refused.success = false;
+    let mut s = Script::new(vec![
+        get("review", json!({"status": "running", "unit": unit})),
+        refused,
+    ]);
+    s.files.insert(REPORT.into(), VERDICT.to_vec());
+    let err = execute(
+        &mut s,
+        "close",
+        &json!({"review": id("review"), "report": REPORT}),
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "store_refused");
+    assert_eq!(err.detail, json!({"codes": ["session_required"]}));
+    s.finish();
 }
