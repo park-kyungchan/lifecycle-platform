@@ -9,6 +9,7 @@
 //! credential values (R54, `record_scan::triage`).
 pub mod accounts;
 pub mod checks;
+pub mod compliance;
 pub mod credit_expiry;
 pub mod detect;
 pub mod drift;
@@ -41,8 +42,8 @@ pub const DETECTORS: [&str; 9] = [
     "delivery", "login", "services", "host", "records", "accounts", "checks", "runtimes", "drift",
 ];
 /// The detectors in the order of a pass (R4): those of `DETECTORS`, then `storage` (R52), then
-/// `transcripts` (R50).
-pub const PASS_ORDER: [&str; 11] = [
+/// `transcripts` (R50), then `compliance`.
+pub const PASS_ORDER: [&str; 12] = [
     DETECTORS[0],
     DETECTORS[1],
     DETECTORS[2],
@@ -54,6 +55,7 @@ pub const PASS_ORDER: [&str; 11] = [
     DETECTORS[8],
     "storage",
     "transcripts",
+    "compliance",
 ];
 /// Fixed CLI flags `ap run` invokes per runtime (R26).
 pub struct RuntimeSpec {
@@ -166,6 +168,7 @@ pub fn families(detector: &str) -> Vec<String> {
         "drift" => &["drift", "drift pc ont", "drift cloud", "inventory"],
         "storage" => &["stage3"],
         "transcripts" => &["secret"],
+        "compliance" => &compliance::FAMILIES,
         _ => &[],
     };
     let mut all: Vec<String> = fixed.iter().map(|f| (*f).to_owned()).collect();
@@ -718,6 +721,7 @@ fn pass(s: &mut impl System, dir: &Path) -> (Value, u8) {
             "runtimes" => runtimes::detect(s, member(d)),
             "drift" => drift::detect(s, &policy),
             "storage" => storage::detect(s, now, &policy),
+            "compliance" => compliance::detect(s, now, &policy, &mut runs_cache),
             _ => record_scan::detect(s, now, member(d)),
         };
         readings.push((d, reading));

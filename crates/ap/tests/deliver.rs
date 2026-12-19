@@ -319,6 +319,8 @@ struct W {
     scripts: BTreeMap<String, BTreeMap<String, Unit>>,
     /// `git ls-tree <commit> -- scripts/...` fails.
     scripts_fail: bool,
+    pg_corpus_present: bool,
+    pg_corpus_mode: Option<&'static str>,
     /// `git ls-tree <commit> deploy/` fails; a checkout fails.
     units_fail: bool,
     checkout_fails: bool,
@@ -497,6 +499,8 @@ impl W {
             deploy: BTreeMap::new(),
             scripts: BTreeMap::new(),
             scripts_fail: false,
+            pg_corpus_present: false,
+            pg_corpus_mode: None,
             units_fail: false,
             checkout_fails: false,
             lost_units: vec![],
@@ -1037,6 +1041,22 @@ impl W {
                 };
                 Self::text(!self.engine_ls_fails, &entry)
             }
+            [
+                "ls-tree",
+                _tip,
+                "--",
+                "engine/crates/ont-pg/src/bin/ont-pg-corpus.rs",
+            ] => {
+                let line = if self.pg_corpus_present {
+                    format!(
+                        "100644 blob {}\tengine/crates/ont-pg/src/bin/ont-pg-corpus.rs\n",
+                        "c".repeat(40)
+                    )
+                } else {
+                    String::new()
+                };
+                Self::text(true, &line)
+            }
             ["ls-tree", tip, "--", "ontology/migrate"] => {
                 assert_eq!(*tip, self.tip());
                 let entry = self.migrate_mode.map_or(String::new(), |m| {
@@ -1533,6 +1553,59 @@ impl System for W {
             };
         }
         match program {
+            "bash" if a.len() >= 10 && a[0] == "-c" && a[2] == "ap-deliver-ont-pg-corpus" => {
+                let script = &a[1];
+                assert!(script.contains("unset GIT_DIR"), "missing unset GIT_DIR");
+                assert!(
+                    script.contains("cd \"$tmp/engine\""),
+                    "missing cd $tmp/engine"
+                );
+                assert!(
+                    script.contains("timeout --kill-after=20s"),
+                    "missing timeout --kill-after=20s"
+                );
+                assert!(
+                    script.contains("> \"$tmp/build.log\" 2>&1"),
+                    "missing build.log redirect"
+                );
+                assert!(
+                    script.contains("10485760"),
+                    "missing 10 GiB free-space check"
+                );
+                assert!(
+                    script.contains("install -m 0600"),
+                    "missing 0600 rollback mode"
+                );
+                assert!(script.contains("target_symlink"), "missing symlink refusal");
+                let tree = &a[5];
+                let state = &a[6];
+                let bin_dir = &a[7];
+                match self.pg_corpus_mode {
+                    Some("install") => {
+                        use std::os::unix::fs::PermissionsExt;
+                        std::fs::create_dir_all(state).unwrap();
+                        std::fs::create_dir_all(bin_dir).unwrap();
+                        let target = format!("{bin_dir}/ont-pg-corpus");
+                        let mut rb = String::new();
+                        if let Ok(old) = std::fs::read(&target) {
+                            let old_sha = sha(&old);
+                            rb = format!("{state}/ont-pg-corpus.before-{}", &old_sha[..12]);
+                            std::fs::write(&rb, &old).unwrap();
+                            std::fs::set_permissions(&rb, std::fs::Permissions::from_mode(0o600))
+                                .unwrap();
+                        }
+                        let new_bytes = b"#!/bin/sh\necho ont-pg-corpus\n";
+                        let new_sha = sha(new_bytes);
+                        std::fs::write(&target, new_bytes).unwrap();
+                        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755))
+                            .unwrap();
+                        std::fs::write(format!("{state}/ont-pg-corpus.tree"), format!("{tree}\n"))
+                            .unwrap();
+                        Self::text(true, &format!("OK {new_sha} {rb}\n"))
+                    }
+                    _ => Self::text(false, "build failed\n"),
+                }
+            }
             "/usr/bin/env" => self.env_git(a, body, ms),
             "git" => self.git(a, ms),
             "ont" => self.store(a, body),
@@ -1732,6 +1805,7 @@ impl System for W {
             ("AP_DELIVER_LOCK".into(), self.lock.clone()),
             ("AP_UNIT_DIR".into(), self.p("units")),
             ("AP_INSTALL_LOCK".into(), self.p("install.lock")),
+            ("AP_LIB_DIR".into(), self.p("lib")),
             ("ONT_INSTALL_BIN_DIR".into(), self.p("ont-bin")),
             ("ONT_INSTALL_STATE_DIR".into(), self.p("ont-state")),
         ]
@@ -3090,6 +3164,8 @@ fn d12_rollback_exact_calls() {
             "scripts/ap-batch-claude",
             "scripts/ap-batch-vertex",
         ]),
+        // backup-store.sh of A's `from`.
+        git(&["ls-tree", &back, "--", "scripts/backup-store.sh"]),
     ];
     assert_eq!(w.calls.len(), want.len(), "{:#?}", w.calls);
     for (n, (got, want)) in w.calls.iter().zip(&want).enumerate() {
@@ -4101,6 +4177,14 @@ fn d10_exact_calls_of_an_install() {
             "--",
             "scripts/ap-batch-claude",
             "scripts/ap-batch-vertex",
+        ]),
+        // Optional backup-store.sh and ont-pg-corpus probes (absent in mock repos).
+        git(&["ls-tree", &tip, "--", "scripts/backup-store.sh"]),
+        git(&[
+            "ls-tree",
+            &tip,
+            "--",
+            "engine/crates/ont-pg/src/bin/ont-pg-corpus.rs",
         ]),
         // R76: search landed merges at the end of every installed/current run.
         search("merge", vec![eq("outcome", json!("landed"))]),
@@ -11214,4 +11298,209 @@ fn r80_pass_line_redacts_unknown_installer_stderr_code() {
         assert_eq!(etc["member_result"], "failed", "{p}");
         assert_eq!(etc["reason_code"], want_etc, "{p}");
     }
+}
+
+#[test]
+fn spoke_cloud_unreachable_emits_expected_offline_in_ap_pass() {
+    const CASE: &str = "AP_TEST_CLOUD_EXPECTED_OFFLINE";
+    if let Ok(case) = std::env::var(CASE) {
+        let mut w = W::at_pin();
+        (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+        let v2 = fake_ont_script(&ec(2));
+        std::fs::write(w.p("ont-bin/ont"), &v2).unwrap();
+        plant_local_ont_installed(&mut w, &ec(2), 2);
+        w.invocation = Some("inv-cloud-pass".into());
+        let mut req = w.request();
+        req["cloud"] =
+            json!({"host": "cloud", "ssh": "apcheck@gce-checks", "bin": w.p("cloud-bin/ont")});
+        if case == "unreachable" {
+            w.pc_ssh = PcSsh::Script(std::collections::VecDeque::from([(255, String::new())]));
+            let (v, exit) = w.run_with(&req);
+            assert_eq!((exit, end(&v)), (0, ("current", "")), "{v}");
+            assert_eq!(v["cloud"]["result"], "unreachable", "{v}");
+            assert_eq!(v["cloud"]["code"], "cloud_unreachable", "{v}");
+        } else {
+            // Probe sees absent/different binary, push fails -> still `failed` in AP_PASS.
+            w.pc_ssh = PcSsh::Script(std::collections::VecDeque::from([
+                (0, "ABSENT\n".into()),
+                (1, String::new()),
+            ]));
+            let (v, exit) = w.run_with(&req);
+            assert_eq!((exit, end(&v)), (0, ("current", "")), "{v}");
+            assert_eq!(v["cloud"]["result"], "failed", "{v}");
+            assert_eq!(v["cloud"]["code"], "cloud_push_failed", "{v}");
+        }
+        return;
+    }
+    let err_off = run_pass_case(
+        "spoke_cloud_unreachable_emits_expected_offline_in_ap_pass",
+        CASE,
+        "unreachable",
+    );
+    let p_off = parse_one_pass_line(&err_off);
+    let m_off = pass_member(&p_off, "spoke:cloud");
+    assert_eq!(m_off["member_result"], "expected_offline", "{p_off}");
+    assert_eq!(m_off["reason_code"], "cloud_unreachable", "{p_off}");
+
+    let err_fail = run_pass_case(
+        "spoke_cloud_unreachable_emits_expected_offline_in_ap_pass",
+        CASE,
+        "push_failed",
+    );
+    let p_fail = parse_one_pass_line(&err_fail);
+    let m_fail = pass_member(&p_fail, "spoke:cloud");
+    assert_eq!(m_fail["member_result"], "failed", "{p_fail}");
+    assert_eq!(m_fail["reason_code"], "cloud_push_failed", "{p_fail}");
+}
+
+#[test]
+fn backup_script_is_delivered_with_readback_and_respects_hand_edits() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut w = W::new();
+    w.script(0..=1, "backup-store.sh", "100755", "#!/bin/sh\necho old\n");
+    w.script([2], "backup-store.sh", "100755", "#!/bin/sh\necho new\n");
+    let (v, exit) = w.run();
+    assert_eq!((exit, end(&v)), (0, ("installed", "")), "{v}");
+    assert_eq!(v["backup_script"]["result"], "written", "{v}");
+    let dst = std::path::PathBuf::from(w.p("lib")).join("backup-store.sh");
+    assert_eq!(
+        std::fs::read_to_string(&dst).unwrap(),
+        "#!/bin/sh\necho new\n"
+    );
+    assert_eq!(
+        std::fs::metadata(&dst).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+
+    // Same bytes and mode on a second (current) run -> `same`.
+    let (v2, exit2) = w.run();
+    assert_eq!((exit2, end(&v2)), (0, ("current", "")), "{v2}");
+    assert_eq!(v2["backup_script"]["result"], "same", "{v2}");
+
+    // Hand-edited host copy -> `host_differs`, preserved untouched.
+    std::fs::write(&dst, "#!/bin/sh\necho hand\n").unwrap();
+    let (v3, exit3) = w.run();
+    assert_eq!((exit3, end(&v3)), (0, ("current", "")), "{v3}");
+    assert_eq!(v3["backup_script"]["result"], "host_differs", "{v3}");
+    assert_eq!(
+        std::fs::read_to_string(&dst).unwrap(),
+        "#!/bin/sh\necho hand\n"
+    );
+}
+
+#[test]
+fn ont_pg_corpus_install_same_busy_and_failed() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut w = W::new();
+    w.pg_corpus_present = true;
+    w.pg_corpus_mode = Some("install");
+    let bin_dir = w.p("ont-bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let target = std::path::PathBuf::from(&bin_dir).join("ont-pg-corpus");
+    std::fs::write(&target, b"old-binary").unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let old_sha = sha(b"old-binary");
+
+    // 1. Installed with 0600 rollback copy, marker file, and 0755 readback.
+    let (v1, exit1) = w.run();
+    assert_eq!((exit1, end(&v1)), (0, ("installed", "")), "{v1}");
+    assert_eq!(v1["ont_pg_corpus"]["result"], "installed", "{v1}");
+    assert_eq!(v1["ont_pg_corpus"]["code"], Value::Null, "{v1}");
+    let rb = v1["ont_pg_corpus"]["rollback_binary"].as_str().unwrap();
+    assert!(rb.ends_with(&format!("ont-pg-corpus.before-{}", &old_sha[..12])));
+    assert_eq!(
+        std::fs::metadata(rb).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+
+    // 2. Marker matches + mode 0755 -> `same` without invoking bash build.
+    let before_calls = w.calls.len();
+    let (v2, exit2) = w.run();
+    assert_eq!((exit2, end(&v2)), (0, ("current", "")), "{v2}");
+    assert_eq!(v2["ont_pg_corpus"]["result"], "same", "{v2}");
+    assert!(
+        !w.calls[before_calls..].iter().any(|(p, a, _)| p == "bash"
+            && a.get(2).map(String::as_str) == Some("ap-deliver-ont-pg-corpus"))
+    );
+
+    // 3. Stale marker + held AP_INSTALL_LOCK -> `busy` (non-blocking).
+    std::fs::write(format!("{}/ont-pg-corpus.tree", w.p("state")), "stale\n").unwrap();
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(w.p("install.lock"))
+        .unwrap();
+    rustix::fs::flock(&lock_file, rustix::fs::FlockOperation::LockExclusive).unwrap();
+    let (v3, exit3) = w.run();
+    assert_eq!((exit3, end(&v3)), (0, ("current", "")), "{v3}");
+    assert_eq!(v3["ont_pg_corpus"]["result"], "busy", "{v3}");
+    assert_eq!(v3["ont_pg_corpus"]["code"], "busy", "{v3}");
+    drop(lock_file);
+
+    // 4. Build failure -> `failed` with code `ont_pg_corpus_install_failed`, exit still 0.
+    w.pg_corpus_mode = Some("fail");
+    let (v4, exit4) = w.run();
+    assert_eq!((exit4, end(&v4)), (0, ("current", "")), "{v4}");
+    assert_eq!(v4["ont_pg_corpus"]["result"], "failed", "{v4}");
+    assert_eq!(
+        v4["ont_pg_corpus"]["code"], "ont_pg_corpus_install_failed",
+        "{v4}"
+    );
+}
+
+#[test]
+fn ap_pass_emits_backup_script_and_ont_pg_corpus_members() {
+    const CASE: &str = "AP_TEST_BACKUP_AND_PG_CORPUS_PASS";
+    if let Ok(case) = std::env::var(CASE) {
+        let mut w = W::new();
+        w.invocation = Some("inv-pgc-pass".into());
+        w.script(0..=2, "backup-store.sh", "100755", "#!/bin/sh\necho ok\n");
+        w.pg_corpus_present = true;
+        w.pg_corpus_mode = Some(if case == "ok" { "install" } else { "fail" });
+        let (v, exit) = w.run();
+        assert_eq!((exit, end(&v)), (0, ("installed", "")), "{v}");
+        if case == "fail" {
+            assert_eq!(v["ont_pg_corpus"]["result"], "failed", "{v}");
+        }
+        return;
+    }
+    let err_ok = run_pass_case(
+        "ap_pass_emits_backup_script_and_ont_pg_corpus_members",
+        CASE,
+        "ok",
+    );
+    let p_ok = parse_one_pass_line(&err_ok);
+    assert_eq!(
+        pass_member(&p_ok, "backup_script")["member_result"],
+        "ok",
+        "{p_ok}"
+    );
+    assert_eq!(
+        pass_member(&p_ok, "ont_pg_corpus")["member_result"],
+        "ok",
+        "{p_ok}"
+    );
+
+    let err_fail = run_pass_case(
+        "ap_pass_emits_backup_script_and_ont_pg_corpus_members",
+        CASE,
+        "fail",
+    );
+    let p_fail = parse_one_pass_line(&err_fail);
+    assert_eq!(
+        pass_member(&p_fail, "ont_pg_corpus")["member_result"],
+        "failed",
+        "{p_fail}"
+    );
+    assert_eq!(
+        pass_member(&p_fail, "ont_pg_corpus")["reason_code"],
+        "ont_pg_corpus_install_failed",
+        "{p_fail}"
+    );
 }

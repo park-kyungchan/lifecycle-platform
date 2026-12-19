@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """A schema is held against five design anti-patterns.
 
-Usage: python3 -I -B ci/check-schema-design.py [--schema <path>] [<repository root>]
+Usage: python3 -I -B ci/check-schema-design.py [--schema <path>] [--max-debt <n>] [--base-debt <path-or-git-ref>] [<repository root>]
 
 Without `--schema`, it reads ontology/work.schema.json and ci/schema-design-debt.json of the root (the current
 directory without an argument) and, only when the debt file holds a waiver, the committer date of HEAD of the root,
 read with `git -C <root> log -1 --format=%cI HEAD`, its calendar date as written (never the wall clock). With
-`--schema <path>`, it reads that schema (relative to the root when not absolute) with no debt list and no waivers. It
-writes nothing. It reads only the head: a new offender added to the debt list passes. That the list only shrinks is
-held by the review of the debt file's diff, not by this script.
+`--schema <path>`, it reads that schema (relative to the root when not absolute) with no debt list and no waivers.
+With `--max-debt <n>`, it also counts an error when debt exceeds `n`. With `--base-debt <path-or-git-ref>`, it reads
+the base debt JSON from a file path or `<git-ref>:ci/schema-design-debt.json` and counts an error for every debt name
+absent from the base debt list (ratchet). It writes nothing.
 
 The classes. A name is `<object_type>.<property>` for a property and the type's or action's own name otherwise.
 A word is a part of a name between underscores.
@@ -265,7 +266,56 @@ def given(waiver, member):
     return isinstance(value, str) and value.strip() != ''
 
 
-def run(root, schema_path=None):
+def load_base_debt(root, spec):
+    """Load base debt JSON from a local file path or `<git-ref>:ci/schema-design-debt.json`."""
+    if spec.startswith('-'):
+        raise Unreadable('invalid base debt ref %r' % spec)
+    looks_like_path = os.sep in spec or spec.startswith('.') or spec.endswith('.json')
+    if not looks_like_path:
+        try:
+            check = subprocess.run(
+                ['git', '-C', root, 'rev-parse', '--verify', '--quiet', '%s^{commit}' % spec],
+                capture_output=True,
+                text=True,
+            )
+            if check.returncode == 0:
+                looks_like_path = False
+            else:
+                looks_like_path = True
+        except OSError:
+            looks_like_path = True
+    if looks_like_path:
+        candidates = [spec] if os.path.isabs(spec) else [os.path.join(root, spec), spec]
+        for path in candidates:
+            if os.path.isfile(path):
+                try:
+                    with open(path, encoding='utf-8') as handle:
+                        data = json.load(handle)
+                except (OSError, ValueError) as error:
+                    raise Unreadable('cannot read base debt %s: %s' % (spec, type(error).__name__))
+                if not isinstance(data, dict):
+                    raise Unreadable('base debt %s is not a JSON object' % spec)
+                return debt_of(data)
+    try:
+        done = subprocess.run(
+            ['git', '-C', root, 'show', '%s:%s' % (spec, DEBT)],
+            capture_output=True,
+            text=True,
+        )
+    except OSError as error:
+        raise Unreadable('cannot read base debt %s: %s' % (spec, type(error).__name__))
+    if done.returncode != 0:
+        raise Unreadable('cannot read base debt %s:%s' % (spec, DEBT))
+    try:
+        data = json.loads(done.stdout)
+    except ValueError as error:
+        raise Unreadable('base debt %s is not valid JSON: %s' % (spec, type(error).__name__))
+    if not isinstance(data, dict):
+        raise Unreadable('base debt %s is not a JSON object' % spec)
+    return debt_of(data)
+
+
+def run(root, schema_path=None, max_debt=None, base_debt=None):
     schema = load(root, SCHEMA if schema_path is None else schema_path)
     if schema_path is None:
         data = load(root, DEBT)
@@ -274,6 +324,7 @@ def run(root, schema_path=None):
     else:
         debt = {cls: [] for cls in CLASSES}
         waivers = []
+    base = load_base_debt(root, base_debt) if base_debt is not None else None
     offenders = {cls: list(dict.fromkeys(FINDERS[cls](schema))) for cls in CLASSES}
     today = None
     if waivers:
@@ -289,6 +340,11 @@ def run(root, schema_path=None):
             elif name not in offenders[cls]:
                 errors.append('stale debt %s %s' % (cls, name))
             seen.add(name)
+        if base is not None:
+            base_names = set(base[cls])
+            for name in dict.fromkeys(debt[cls]):
+                if name not in base_names:
+                    errors.append('new debt %s %s' % (cls, name))
     if len(waivers) > MAX_WAIVERS:
         errors.append('%d waivers, at most %d' % (len(waivers), MAX_WAIVERS))
     waived = {cls: set() for cls in CLASSES}
@@ -324,6 +380,8 @@ def run(root, schema_path=None):
         total += len(found)
         n_debt += len(in_debt)
         n_waived += len(in_waiver)
+    if max_debt is not None and n_debt > max_debt:
+        errors.append('debt %d exceeds max %d' % (n_debt, max_debt))
     outside = total - n_debt - n_waived
     lines.extend(new)
     lines.extend('error ' + e for e in errors)
@@ -331,40 +389,77 @@ def run(root, schema_path=None):
     return lines, 1 if outside or errors else 0
 
 
+def parse_non_neg_int(value):
+    if not re.fullmatch(r'[0-9]+', value):
+        return None
+    return int(value)
+
+
 def parse_args(argv):
     schema_path = None
+    max_debt = None
+    base_debt = None
     positional = []
     i = 1
     while i < len(argv):
         arg = argv[i]
         if arg == '--schema':
             if schema_path is not None or i + 1 >= len(argv) or not argv[i + 1]:
-                return None, None
+                return None, None, None, None
             schema_path = argv[i + 1]
             i += 2
         elif arg.startswith('--schema='):
             value = arg.split('=', 1)[1]
             if schema_path is not None or not value:
-                return None, None
+                return None, None, None, None
             schema_path = value
             i += 1
+        elif arg == '--max-debt':
+            if max_debt is not None or i + 1 >= len(argv):
+                return None, None, None, None
+            parsed = parse_non_neg_int(argv[i + 1])
+            if parsed is None:
+                return None, None, None, None
+            max_debt = parsed
+            i += 2
+        elif arg.startswith('--max-debt='):
+            parsed = parse_non_neg_int(arg.split('=', 1)[1])
+            if max_debt is not None or parsed is None:
+                return None, None, None, None
+            max_debt = parsed
+            i += 1
+        elif arg == '--base-debt':
+            if base_debt is not None or i + 1 >= len(argv) or not argv[i + 1]:
+                return None, None, None, None
+            base_debt = argv[i + 1]
+            i += 2
+        elif arg.startswith('--base-debt='):
+            value = arg.split('=', 1)[1]
+            if base_debt is not None or not value:
+                return None, None, None, None
+            base_debt = value
+            i += 1
         elif arg.startswith('-'):
-            return None, None
+            return None, None, None, None
         else:
             positional.append(arg)
             i += 1
     if len(positional) > 1:
-        return None, None
-    return (positional[0] if positional else '.'), schema_path
+        return None, None, None, None
+    return (positional[0] if positional else '.'), schema_path, max_debt, base_debt
 
 
 def main(argv):
-    root, schema_path = parse_args(argv)
+    root, schema_path, max_debt, base_debt = parse_args(argv)
     if root is None:
-        print('usage: ci/check-schema-design.py [--schema <path>] [<repository root>]', file=sys.stderr)
+        print(
+            'usage: ci/check-schema-design.py [--schema <path>] [--max-debt <n>] '
+            '[--base-debt <path-or-git-ref>] [<repository root>]',
+            file=sys.stderr,
+        )
         return 2
     try:
-        lines, code = run(root, schema_path=schema_path)
+        lines, code = run(root, schema_path=schema_path, max_debt=max_debt, base_debt=base_debt)
     except Unreadable as error:
         print('schema-design: %s' % error, file=sys.stderr)
         return 2

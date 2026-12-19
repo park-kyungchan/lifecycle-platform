@@ -345,6 +345,55 @@ class CheckSchemaDesignTest(unittest.TestCase):
         code, _, err = self.run_args("--schema", "/nonexistent/missing.schema.json")
         self.assertEqual(code, 2, err)
 
+    def test_max_debt_ratchet_passes_at_cap_and_fails_below(self):
+        code, lines, err = self.run_in(REPO, "--max-debt", "92")
+        self.assertEqual((code, err), (0, ""), lines)
+        code, lines, err = self.run_in(REPO, "--max-debt=91")
+        self.assertEqual((code, err), (1, ""), lines)
+        self.assertIn("error debt 92 exceeds max 91", lines)
+
+    def test_max_debt_invalid_exits_two(self):
+        for args in (("--max-debt",), ("--max-debt=-1",), ("--max-debt", "abc"), ("--max-debt", "1", "--max-debt", "2")):
+            code, _, err = self.run_args(*args)
+            self.assertEqual(code, 2, (args, err))
+
+    def test_base_debt_file_allows_shrinking_and_rejects_new_debt(self):
+        base = copy.deepcopy(BASE_DEBT)
+        root = self.make(debt=base)
+        base_file = root / "base-debt.json"
+        base_file.write_text(json.dumps({"debt": base, "waivers": []}), encoding="utf-8")
+        # Same debt passes
+        code, lines, err = self.run_in(root, "--base-debt", str(base_file))
+        self.assertEqual((code, err), (0, ""), lines)
+        # New offender added to debt fails ratchet
+        schema = self.with_schema(lambda s: s["object_types"]["tag"]["properties"].update(extra=prop(described=False)))
+        grown = copy.deepcopy(BASE_DEBT)
+        grown["no_description"].append("tag.extra")
+        root2 = self.make(schema=schema, debt=grown)
+        base_file2 = root2 / "base-debt.json"
+        base_file2.write_text(json.dumps({"debt": base, "waivers": []}), encoding="utf-8")
+        code, lines, err = self.run_in(root2, "--base-debt", str(base_file2))
+        self.assertEqual((code, err), (1, ""), lines)
+        self.assertIn("error new debt no_description tag.extra", lines)
+
+    def test_base_debt_git_ref_ratchet(self):
+        root = self.make(date="2026-12-01T12:00:00+00:00")
+        # Commit 2 adds tag.extra as debt -> fails against HEAD~1
+        schema = self.with_schema(lambda s: s["object_types"]["tag"]["properties"].update(extra=prop(described=False)))
+        grown = copy.deepcopy(BASE_DEBT)
+        grown["no_description"].append("tag.extra")
+        (root / "ontology/work.schema.json").write_text(json.dumps(schema), encoding="utf-8")
+        (root / "ci/schema-design-debt.json").write_text(json.dumps({"debt": grown, "waivers": []}), encoding="utf-8")
+        self.git(root, "add", ".")
+        self.git(root, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "grow",
+                 date="2026-12-02T12:00:00+00:00")
+        code, lines, err = self.run_in(root, "--base-debt", "HEAD~1")
+        self.assertEqual((code, err), (1, ""), lines)
+        self.assertIn("error new debt no_description tag.extra", lines)
+        # Missing git ref exits 2
+        code, _, err = self.run_in(root, "--base-debt", "no_such_ref")
+        self.assertEqual(code, 2, err)
+
 
 if __name__ == "__main__":
     unittest.main()

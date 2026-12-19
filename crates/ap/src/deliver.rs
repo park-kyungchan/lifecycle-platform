@@ -202,6 +202,8 @@ struct Call<'a> {
     scripts_at: Option<(String, String)>,
     /// `AP_INSTALL_LOCK`, the lock of `scripts/install-ap.sh` (R77).
     install_lock: String,
+    /// `AP_LIB_DIR`, the install directory for `scripts/backup-store.sh`.
+    lib_dir: String,
 }
 /// What one installer did: its exit (128 plus the signal for a signal), its code, and for the
 /// content installer the tarball it printed.
@@ -3444,6 +3446,254 @@ fn scripts(s: &mut impl System, c: &mut Call, base: &str, to: &str) {
     }
     c.rec["scripts"] = json!(out);
 }
+/// Installs `scripts/backup-store.sh` of `to` into `AP_LIB_DIR` (default
+/// `/usr/local/lib/agent-platform/backup-store.sh`, mode `0755`) whenever the commit carries it.
+/// Leaves `end`, `code`, and exit unchanged. Omits `rec["backup_script"]` when the commit lacks
+/// `scripts/backup-store.sh`.
+fn backup_script(s: &mut impl System, c: &mut Call, base: &str, to: &str) {
+    const WANTED: &str = "scripts/backup-store.sh";
+    const NAME: &str = "backup-store.sh";
+    let Some(listed) = git(s, c, &["ls-tree", to, "--", WANTED]) else {
+        return;
+    };
+    let blob = listed.lines().any(|x| {
+        x.split_once('\t')
+            .is_some_and(|(meta, p)| p == WANTED && meta.split(' ').take(2).eq(["100755", "blob"]))
+    });
+    if !blob {
+        return;
+    }
+    let dir = c.lib_dir.clone();
+    let target = format!("{dir}/{NAME}");
+    let before = file_digest(&target);
+    let Some(_lock) = take(&c.install_lock) else {
+        c.rec["backup_script"] =
+            json!({"name": NAME, "before": before, "after": before, "result": "busy"});
+        return;
+    };
+    let mut bytes = None;
+    let mut result = match git_bytes(s, c, &["show", &format!("{to}:{WANTED}")]) {
+        None => "failed",
+        Some(w) => match entry(&target) {
+            Entry::Absent => {
+                bytes = Some(w);
+                "written"
+            }
+            Entry::File(b) if b == w => {
+                if mode_755(&target) {
+                    "same"
+                } else {
+                    bytes = Some(w);
+                    "written"
+                }
+            }
+            Entry::File(b) => match had_path(s, c, base, WANTED, &b) {
+                Some(true) => {
+                    bytes = Some(w);
+                    "written"
+                }
+                Some(false) => "host_differs",
+                None => "failed",
+            },
+            Entry::Other => "host_differs",
+        },
+    };
+    if let Some(b) = &bytes
+        && (std::fs::create_dir_all(&dir).is_err() || !put(&dir, NAME, b, 0o755))
+    {
+        result = "failed";
+    }
+    let after = file_digest(&target);
+    if result == "written"
+        && (bytes.as_deref().map(|b| json!(digest(b))) != Some(after.clone()) || !mode_755(&target))
+    {
+        result = "failed";
+    }
+    c.rec["backup_script"] =
+        json!({"name": NAME, "before": before, "after": after, "result": result});
+}
+/// Builds and installs `ont-pg-corpus` alongside `ont` into `c.ont_dir` (default
+/// `/usr/local/bin/ont-pg-corpus`, mode `0755`) whenever `tip` carries
+/// `engine/crates/ont-pg/src/bin/ont-pg-corpus.rs`. Skips rebuild when `<state>/ont-pg-corpus.tree`
+/// matches the Git tree id of `engine/` at `tip` and the binary is already mode `0755`. Keeps a
+/// rollback copy `<state>/ont-pg-corpus.before-<sha12>` and verifies readback SHA-256 and mode.
+/// Leaves `end`, `code`, and exit unchanged.
+fn ont_pg_corpus(s: &mut impl System, c: &mut Call, tip: &str) {
+    const SRC: &str = "engine/crates/ont-pg/src/bin/ont-pg-corpus.rs";
+    const NAME: &str = "ont-pg-corpus";
+    let Some(listed) = git(s, c, &["ls-tree", tip, "--", SRC]) else {
+        return;
+    };
+    let present = listed
+        .lines()
+        .any(|x| x.split_once('\t').is_some_and(|(_, p)| p == SRC));
+    if !present {
+        return;
+    }
+    let Tree::Id(tree) = engine_tree(s, c, tip) else {
+        c.rec["ont_pg_corpus"] = json!({
+            "name": NAME,
+            "target": format!("{}/{NAME}", c.ont_dir),
+            "before": Value::Null,
+            "after": Value::Null,
+            "result": "failed",
+            "rollback_binary": Value::Null,
+            "code": "engine_tree_unreadable",
+        });
+        return;
+    };
+    let target = format!("{}/{NAME}", c.ont_dir);
+    let marker = format!("{}/{NAME}.tree", c.state);
+    let before = file_digest(&target);
+    let marker_tree = std::fs::read_to_string(&marker)
+        .ok()
+        .map(|t| t.trim().to_owned());
+    if marker_tree.as_deref() == Some(tree.as_str()) && before.is_string() && mode_755(&target) {
+        c.rec["ont_pg_corpus"] = json!({
+            "name": NAME,
+            "target": target,
+            "before": before,
+            "after": before,
+            "result": "same",
+            "rollback_binary": Value::Null,
+            "code": Value::Null,
+        });
+        return;
+    }
+    let Some(_lock) = take(&c.install_lock) else {
+        c.rec["ont_pg_corpus"] = json!({
+            "name": NAME,
+            "target": target,
+            "before": before,
+            "after": before,
+            "result": "busy",
+            "rollback_binary": Value::Null,
+            "code": "busy",
+        });
+        return;
+    };
+    let build_lock = c.r["build_lock"]
+        .as_str()
+        .unwrap_or("/var/lib/agent-platform/build.lock");
+    let wait_secs = c.r["build_wait_seconds"].as_u64().unwrap_or(480);
+    let build_timeout = wait_secs.saturating_add(360).min(860);
+    let script = r#"
+set -euo pipefail
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
+clone="$1"; tip="$2"; tree="$3"; state="$4"; bin_dir="$5"; build_lock="$6"; wait_secs="$7"; build_timeout="$8"
+target="$bin_dir/ont-pg-corpus"
+marker="$state/ont-pg-corpus.tree"
+tmp=""; tmp_bin=""; tmp_m=""; tmp_rb=""
+cleanup() {
+  [ -z "$tmp_bin" ] || rm -f -- "$tmp_bin"
+  [ -z "$tmp_m" ] || rm -f -- "$tmp_m"
+  [ -z "$tmp_rb" ] || rm -f -- "$tmp_rb"
+  [ -z "$tmp" ] || rm -rf -- "$tmp"
+}
+trap cleanup EXIT
+mkdir -p -- "$state" "$bin_dir"
+[ -d "$state" ] && [ ! -L "$state" ] || { echo "state_invalid" >&2; exit 2; }
+[ ! -L "$target" ] || { echo "target_symlink" >&2; exit 2; }
+# Sweep stale build directories left by killed runs while holding install_lock.
+find "$state" -mindepth 1 -maxdepth 1 -name '.ont-pg-corpus-build.*' -exec rm -rf -- {} +
+avail_kb=$(df -Pk -- "$state" | awk 'NR==2 {print $4}')
+[[ "$avail_kb" =~ ^[0-9]+$ ]] && [ "$avail_kb" -ge 10485760 ] || { echo "disk_low" >&2; exit 2; }
+tmp=$(mktemp -d "$state/.ont-pg-corpus-build.XXXXXX")
+chmod 0700 "$tmp"
+git -C "$clone" archive "$tip" engine | tar -x -C "$tmp"
+(
+  cd "$tmp/engine"
+  timeout --kill-after=20s "$build_timeout" flock -w "$wait_secs" "$build_lock" \
+    env CARGO_TARGET_DIR="$tmp/target" CARGO_BUILD_JOBS=2 ONT_TREE_ID="$tree" \
+    cargo build --locked --release -p ont-pg --bin ont-pg-corpus
+) > "$tmp/build.log" 2>&1
+built="$tmp/target/release/ont-pg-corpus"
+[ -f "$built" ] && [ -x "$built" ]
+want_sha=$(sha256sum -- "$built" | awk '{print $1}')
+rollback=""
+if [ -f "$target" ]; then
+  old_sha=$(sha256sum -- "$target" | awk '{print $1}')
+  rollback="$state/ont-pg-corpus.before-${old_sha:0:12}"
+  tmp_rb=$(mktemp "$state/.ont-pg-corpus.before.XXXXXX")
+  install -m 0600 -- "$target" "$tmp_rb"
+  mv -f -- "$tmp_rb" "$rollback"
+  tmp_rb=""
+  # Retain the newest 3 rollback copies.
+  ls -1t -- "$state"/ont-pg-corpus.before-* 2>/dev/null | tail -n +4 | xargs -r rm -f --
+fi
+tmp_bin=$(mktemp "$bin_dir/.ont-pg-corpus.XXXXXX")
+install -m 0755 -- "$built" "$tmp_bin"
+mv -f -- "$tmp_bin" "$target"
+tmp_bin=""
+got_sha=$(sha256sum -- "$target" | awk '{print $1}')
+if [ "$got_sha" != "$want_sha" ]; then
+  if [ -n "$rollback" ] && [ -f "$rollback" ]; then
+    tmp_bin=$(mktemp "$bin_dir/.ont-pg-corpus.XXXXXX")
+    install -m 0755 -- "$rollback" "$tmp_bin"
+    mv -f -- "$tmp_bin" "$target"
+    tmp_bin=""
+  fi
+  echo "sha_mismatch" >&2
+  exit 1
+fi
+tmp_m=$(mktemp "$state/.ont-pg-corpus.tree.XXXXXX")
+printf '%s\n' "$tree" > "$tmp_m"
+chmod 0644 "$tmp_m"
+mv -f -- "$tmp_m" "$marker"
+tmp_m=""
+printf 'OK %s %s\n' "$got_sha" "$rollback"
+"#;
+    let out = run(
+        s,
+        "bash",
+        args(&[
+            "-c",
+            script,
+            "ap-deliver-ont-pg-corpus",
+            &c.clone,
+            tip,
+            &tree,
+            &c.state,
+            &c.ont_dir,
+            build_lock,
+            &wait_secs.to_string(),
+            &build_timeout.to_string(),
+        ]),
+        900_000,
+    );
+    let after = file_digest(&target);
+    match out.and_then(|txt| {
+        let line = txt.lines().rev().find(|l| l.starts_with("OK "))?;
+        let mut parts = line.splitn(3, ' ');
+        let _ = parts.next()?;
+        let sha = parts.next()?.to_owned();
+        let rb = parts.next().filter(|s| !s.is_empty()).map(str::to_owned);
+        Some((sha, rb))
+    }) {
+        Some((sha, rb)) if after == json!(sha) && mode_755(&target) => {
+            c.rec["ont_pg_corpus"] = json!({
+                "name": NAME,
+                "target": target,
+                "before": before,
+                "after": after,
+                "result": "installed",
+                "rollback_binary": rb,
+                "code": Value::Null,
+            });
+        }
+        _ => {
+            c.rec["ont_pg_corpus"] = json!({
+                "name": NAME,
+                "target": target,
+                "before": before,
+                "after": after,
+                "result": "failed",
+                "rollback_binary": Value::Null,
+                "code": "ont_pg_corpus_install_failed",
+            });
+        }
+    }
+}
 /// Parses `owner/name` from a Git remote URL (HTTPS, SSH, or scp-like) or local path ending in
 /// `owner/name[.git]`.
 fn repo_from_url(url: &str) -> Option<String> {
@@ -4273,6 +4523,44 @@ fn collect_pass_members(rec: &Value, is_rollback: bool) -> Vec<PassMember> {
         }
     }
 
+    if let Some(bs) = rec.get("backup_script").and_then(Value::as_object) {
+        let res = bs.get("result").and_then(Value::as_str).unwrap_or("failed");
+        let mr = match res {
+            "written" | "same" => "ok",
+            "busy" => "skipped",
+            _ => "failed",
+        };
+        members.push(PassMember {
+            member: "backup_script".to_owned(),
+            member_result: mr,
+            reason_code: res.to_owned(),
+            detail: String::new(),
+        });
+    }
+
+    if let Some(pgc) = rec.get("ont_pg_corpus").and_then(Value::as_object) {
+        let res = pgc
+            .get("result")
+            .and_then(Value::as_str)
+            .unwrap_or("failed");
+        let code = pgc
+            .get("code")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(res);
+        let mr = match res {
+            "installed" | "same" => "ok",
+            "busy" => "skipped",
+            _ => "failed",
+        };
+        members.push(PassMember {
+            member: "ont_pg_corpus".to_owned(),
+            member_result: mr,
+            reason_code: code.to_owned(),
+            detail: String::new(),
+        });
+    }
+
     if let Some(checkouts_val) = rec.get("checkouts") {
         if let Some(rows) = checkouts_val.as_array() {
             for row in rows {
@@ -4336,6 +4624,9 @@ fn collect_pass_members(rec: &Value, is_rollback: bool) -> Vec<PassMember> {
                     "installed" | "same" => "ok",
                     "held" => "skipped",
                     "suppressed" if scode == "attempt_exists" => "skipped",
+                    "unreachable" if spoke == "cloud" && scode == "cloud_unreachable" => {
+                        "expected_offline"
+                    }
                     _ => "failed",
                 };
                 members.push(PassMember {
@@ -4420,6 +4711,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
         step6_reviews: HashMap::new(),
         scripts_at: None,
         install_lock: var(&env, "AP_INSTALL_LOCK", "/run/lock/ap-install.lock"),
+        lib_dir: var(&env, "AP_LIB_DIR", "/usr/local/lib/agent-platform"),
         env,
     };
     if let Some(e) = r.get("etc") {
@@ -4511,6 +4803,14 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
     }
     if ended && let Some((base, to)) = c.scripts_at.clone() {
         scripts(s, &mut c, &base, &to);
+        backup_script(s, &mut c, &base, &to);
+    }
+    if ended
+        && r.get("rollback").is_none()
+        && let Some(tip) = c.rec["tip"].as_str().map(str::to_owned)
+        && hex40(&tip)
+    {
+        ont_pg_corpus(s, &mut c, &tip);
     }
     if let (true, None, Some(list)) = (ended, r.get("rollback"), r["checkouts"].as_array()) {
         let rows: Vec<Value> = list
