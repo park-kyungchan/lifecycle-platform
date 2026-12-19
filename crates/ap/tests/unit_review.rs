@@ -6542,27 +6542,17 @@ fn r34_again_alone_is_refused_past_the_third_look() {
     );
     assert_eq!(spent(&f), before);
 
-    // Omitted `plan_digest` on `amend_unit` preserves the previous value: after a `plan_digest` is
-    // set, an ordinary `amend` (no `plan_digest`) before OR after the 3rd look must NOT cause a
-    // false digest change.
+    // Omitted `plan_digest` and explicit `plan_digest: null` on `amend_unit` inside the historical
+    // cutoff (`submitted_at <= started_at` of the 3rd look) preserve the previous value (R64/R65/R73):
+    // neither clears `d_init`, so the 4th look is still refused `review_round_cap`.
     let mut af = F::new();
     let d_init = af.restructure("u1");
-    three_page_looks(&mut af);
+    let _ = first_look(&mut af, "repair");
     af.tick(5);
-    af.amend("u1");
-    let mut ra = af.req("unit", "u1");
-    ra["again"] = json!("ordinary amend after restructure");
-    let e = af.refusal(&ra);
-    assert_eq!(
-        (code(&e), &e.detail["missing"]),
-        (
-            ("review_round_cap".into(), "unit".into()),
-            &json!(["plan_digest", "user_request"])
-        ),
-        "omitted plan_digest on amend_unit must preserve {d_init}"
-    );
-
-    // Explicit `plan_digest: null` on `amend_unit` also preserves the previous value (R64/R65/R73).
+    af.amend("u1"); // omits `plan_digest`
+    let _ = first_look(&mut af, "repair");
+    af.tick(5);
+    af.amend("u1"); // omits `plan_digest`, before the 3rd look
     af.tick(5);
     af.log_rows.push(json!({
         "action_type": "amend_unit",
@@ -6570,15 +6560,20 @@ fn r34_again_alone_is_refused_past_the_third_look() {
         "submitted_at": stamp(af.clock),
         "parameters": {"unit": oid("unit", "u1"), "plan_digest": null},
     }));
-    let mut rn = af.req("unit", "u1");
-    rn["again"] = json!("explicit null plan_digest");
-    let e = af.refusal(&rn);
+    af.tick(5);
+    let _ = first_look(&mut af, "accept"); // 3rd look starts AFTER omitted & null rows!
+    af.tick(5);
+    af.amend("u1");
+    let mut ra = af.req("unit", "u1");
+    ra["again"] = json!("omitted and null plan_digest before third look");
+    let e = af.refusal(&ra);
     assert_eq!(
         (code(&e), &e.detail["missing"]),
         (
             ("review_round_cap".into(), "unit".into()),
             &json!(["plan_digest", "user_request"])
-        )
+        ),
+        "omitted and null plan_digest on amend_unit must preserve {d_init}"
     );
 
     // Equal `submitted_at` tie-break: two `amend_unit` rows at the exact same second resolve to
