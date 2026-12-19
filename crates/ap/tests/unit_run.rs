@@ -9178,6 +9178,18 @@ fn r48_every_sample_policy_merge_runs_cross_family_audit_and_opens_finding_only_
         assert!(sp["base"].as_str().is_some_and(|b| !b.is_empty()));
         assert!(sp["model"].as_str().is_some_and(|m| !m.is_empty()));
         assert!(sp["effort"].as_str().is_some_and(|e| !e.is_empty()));
+        assert_eq!(sp["author_family"], "anthropic", "{sp}");
+        assert!(
+            sp["author_run"]["native_key"]
+                .as_str()
+                .is_some_and(|k| !k.is_empty()),
+            "{sp}"
+        );
+        assert!(
+            sp["runtime"].as_str().is_some_and(|r| !r.is_empty()),
+            "{sp}"
+        );
+        assert!(sp.get("same_family_admitted").is_none(), "{sp}");
         let prompt_path = sp["prompt"].as_str().unwrap();
         let prompt = std::fs::read_to_string(prompt_path).unwrap();
         assert!(prompt.contains("## Post-merge audit"), "{prompt}");
@@ -9298,6 +9310,43 @@ fn r48_every_sample_policy_merge_runs_cross_family_audit_and_opens_finding_only_
             .count();
         assert_eq!(audit_starts, 0);
         assert!(!f.actions().contains(&"open_finding".to_owned()));
+    }
+
+    // 5. R7 recovery closes a stale `running` integration review on a `merged` unit (F1).
+    {
+        let mut f = F::new();
+        f.set_unit(json!({"state": "merged", "approved_by": "policy"}));
+        let rev_key = "act-rq-stale-audit";
+        f.put(
+            "review",
+            rev_key,
+            json!({
+                "kind": "integration",
+                "status": "running",
+                "unit": {"namespace": {"account": "root", "instance": "vps://palantirkc"}, "native_key": KEY, "object_type": "unit"},
+                "started_at": "2026-12-19T00:00:00Z",
+            }),
+        );
+        let reviews_dir = f.t.join("reviews");
+        std::fs::create_dir_all(&reviews_dir).unwrap();
+        let rec_path = reviews_dir.join(format!("{rev_key}.md.run.json"));
+        std::fs::write(
+            &rec_path,
+            serde_json::to_vec(&json!({
+                "state": "running",
+                "session": "stale-audit-session",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let (a, status) = f.ok();
+        assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
+        let closes = f.bodies("close_unit_review");
+        assert_eq!(closes.len(), 1, "{closes:?}");
+        let cp = &closes[0]["parameters"];
+        assert_eq!(cp["review"]["native_key"], rev_key);
+        assert_eq!(cp["verdict"], "abandoned");
+        assert_eq!(cp["session"], "stale-audit-session");
     }
 }
 

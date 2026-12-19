@@ -2351,8 +2351,8 @@ impl Run {
         }
     }
 
-    /// The reviews of kind `packet` of the unit (R18).
-    fn verdicts(&mut self, s: &mut impl System) -> Step<Verdicts> {
+    /// The reviews of the unit of any kind in `reviews_of_unit` (R7, R18).
+    fn reviews_of(&mut self, s: &mut impl System) -> Step<Vec<(String, Value)>> {
         let args = json!({"unit": self.key});
         let keys = at(
             store::view_keys(s, self.store(), "reviews_of_unit", args),
@@ -2364,10 +2364,19 @@ impl Run {
                 store::get_of::<objects::Review>(s, self.store(), &k),
                 "reviews",
             )?;
-            if let Some(v) = v.filter(|v| v["kind"] == "packet") {
+            if let Some(v) = v {
                 list.push((k, v));
             }
         }
+        Ok(list)
+    }
+    /// The reviews of kind `packet` of the unit (R18).
+    fn verdicts(&mut self, s: &mut impl System) -> Step<Verdicts> {
+        let mut list: Vec<_> = self
+            .reviews_of(s)?
+            .into_iter()
+            .filter(|(_, v)| v["kind"] == "packet")
+            .collect();
         let started = |v: &Value| v["started_at"].as_str().map(str::to_owned);
         list.sort_by_key(|(k, v)| (started(v), v["round"].as_u64(), k.clone()));
         let amended = self.u["amended_at"].as_str().unwrap_or_default().to_owned();
@@ -2401,13 +2410,16 @@ impl Run {
         }
     }
 
-    /// The leftovers of a cut run, before the loop (R7).
+    /// The leftovers of a cut run, before the loop (R7), covering both `packet` and
+    /// `integration` (R48) reviews left `running`.
     fn leftovers(&mut self, s: &mut impl System) -> Step {
         for a in self.authors() {
             self.end_stage(s, &a.path, &a.rec)?;
         }
-        let v = self.verdicts(s)?;
-        for (k, _) in v.list.iter().filter(|(_, r)| r["status"] == "running") {
+        let reviews = self.reviews_of(s)?;
+        for (k, _) in reviews.iter().filter(|(_, r)| {
+            r["status"] == "running" && matches!(r["kind"].as_str(), Some("packet" | "integration"))
+        }) {
             let record = self.report(k).map(|out| format!("{out}.run.json"));
             let rec = record.as_deref().and_then(json_file);
             if let (Some(path), Some(rec)) = (&record, &rec) {
@@ -5466,9 +5478,16 @@ impl Run {
             sha: Some(sha),
             account: account.filter(|a| a.len() <= 40).map(str::to_owned),
         };
-        if !self.close(s, &review, closing)? {
-            let detail = json!({"review": review, "cause": "writer_cannot_review"});
-            return stop("verifier_failed", detail);
+        match self.close(s, &review, closing) {
+            Ok(true) => {}
+            Ok(false) => {
+                let detail = json!({"review": review, "cause": "writer_cannot_review"});
+                return stop("verifier_failed", detail);
+            }
+            Err(h) => {
+                let _ = self.close(s, &review, abandon());
+                return Err(h);
+            }
         }
         if verdict == "accept" {
             return Ok(());
@@ -6679,15 +6698,27 @@ fn audit_summary(key: &str, verdict: &str, report: &str, out: &str) -> String {
     let suffix = format!(" ({out})");
     let budget = 600usize.saturating_sub(prefix.len() + suffix.len());
     let detail = if detail.len() > budget {
-        let mut end = budget.saturating_sub(3);
-        while !detail.is_char_boundary(end) {
-            end -= 1;
+        if budget < 3 {
+            String::new()
+        } else {
+            let mut end = budget - 3;
+            while !detail.is_char_boundary(end) {
+                end -= 1;
+            }
+            format!("{}...", &detail[..end])
         }
-        format!("{}...", &detail[..end])
     } else {
         detail.to_owned()
     };
-    format!("{prefix}{detail}{suffix}")
+    let mut summary = format!("{prefix}{detail}{suffix}");
+    if summary.len() > 600 {
+        let mut end = 600;
+        while !summary.is_char_boundary(end) {
+            end -= 1;
+        }
+        summary.truncate(end);
+    }
+    summary
 }
 
 #[cfg(test)]
