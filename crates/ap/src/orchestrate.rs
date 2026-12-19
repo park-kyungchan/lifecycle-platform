@@ -6659,18 +6659,88 @@ fn emit_err(err: &OrchestrateError) -> ExitCode {
     ExitCode::from(code)
 }
 
-/// CLI entrypoint for `ap orchestrate <start|step|signal|emit|rule|tick|status> [--state-dir <dir>] [--store <dir>]`.
+fn parse_subcommand_dir_options(rest: &[OsString]) -> Result<CliOptions, OrchestrateError> {
+    let mut state_dir: Option<PathBuf> = None;
+    let mut store_dir: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < rest.len() {
+        let Some(tok) = rest[i].to_str() else {
+            return Err(OrchestrateError::new(
+                "usage",
+                "args",
+                "argument must be UTF-8",
+            ));
+        };
+        if tok == "--state-dir" || tok == "--store" {
+            let Some(val_os) = rest.get(i + 1) else {
+                return Err(OrchestrateError::new(
+                    "usage",
+                    "args",
+                    "expected directory value after option",
+                ));
+            };
+            let field = if tok == "--state-dir" {
+                "state_dir"
+            } else {
+                "store"
+            };
+            let val = val_os.to_str().ok_or_else(|| {
+                OrchestrateError::new("invalid_input", field, "path must be UTF-8")
+            })?;
+            if val.is_empty() {
+                return Err(OrchestrateError::new(
+                    "invalid_input",
+                    field,
+                    "path must not be empty",
+                ));
+            }
+            if tok == "--state-dir" {
+                if state_dir.is_some() {
+                    return Err(OrchestrateError::new(
+                        "usage",
+                        "args",
+                        "duplicate --state-dir",
+                    ));
+                }
+                state_dir = Some(PathBuf::from(val));
+            } else {
+                if store_dir.is_some() {
+                    return Err(OrchestrateError::new("usage", "args", "duplicate --store"));
+                }
+                store_dir = Some(PathBuf::from(val));
+            }
+            i += 2;
+        } else if tok == "--wave" || tok == "--reason" {
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    Ok(CliOptions {
+        state_dir: state_dir.unwrap_or_else(|| PathBuf::from(DEFAULT_STATE_DIR)),
+        store_dir: store_dir.unwrap_or_else(|| PathBuf::from(DEFAULT_STORE_DIR)),
+    })
+}
+
+/// CLI entrypoint for `ap orchestrate <start|step|signal|emit|rule|tick|status|plan|pause|resume> [--state-dir <dir>] [--store <dir>]`.
 pub fn cli(argv: &[OsString]) -> ExitCode {
     let Some(sub) = argv.first().and_then(|s| s.to_str()) else {
         return emit_err(&OrchestrateError::new(
             "usage",
             "args",
-            "expected subcommand: start, step, signal, emit, rule, tick, status",
+            "expected subcommand: start, step, signal, emit, rule, tick, status, plan, pause, resume",
         ));
     };
-    let opts = match parse_cli_options(&argv[1..]) {
-        Ok(o) => o,
-        Err(e) => return emit_err(&e),
+    let opts = if matches!(sub, "plan" | "pause" | "resume") {
+        match parse_subcommand_dir_options(&argv[1..]) {
+            Ok(o) => o,
+            Err(e) => return emit_err(&e),
+        }
+    } else {
+        match parse_cli_options(&argv[1..]) {
+            Ok(o) => o,
+            Err(e) => return emit_err(&e),
+        }
     };
     let orch = Orchestrator::with_store(opts.state_dir, opts.store_dir);
     let now = SystemTime::now();

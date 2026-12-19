@@ -304,3 +304,119 @@ fn scn_05_auto_pause_circuit_breaker_and_manual_resume() {
     );
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn cli_orchestrate_plan_explain_pause_and_resume_accept_flags() {
+    let tmp = std::env::temp_dir().join(format!("ap-orch-v2-cli-{}", std::process::id()));
+    let store = tmp.join("store");
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&store).unwrap();
+    let bin = env!("CARGO_BIN_EXE_ap");
+    let tmp_s = tmp.to_str().unwrap();
+    let store_s = store.to_str().unwrap();
+
+    // Seed one rule in the isolated state dir.
+    let orch = Orchestrator::with_store(&tmp, &store);
+    orch.upsert_rule(AutomationRule {
+        name: "cli-test-rule".to_owned(),
+        event_kind: "unit_merged".to_owned(),
+        condition: Default::default(),
+        effect_action: "notify:local".to_owned(),
+        fallback_action: None,
+        enabled: true,
+        cooldown_seconds: 0,
+        last_fired_at: None,
+        max_retries: Some(3),
+        request: None,
+    })
+    .unwrap();
+
+    // 1. plan --explain --json --wave --state-dir --store
+    let out = std::process::Command::new(bin)
+        .args([
+            "orchestrate",
+            "plan",
+            "--explain",
+            "--json",
+            "--wave",
+            "w-cli-test",
+            "--state-dir",
+            tmp_s,
+            "--store",
+            store_s,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "plan stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["mode"], "explain_read_only");
+    assert_eq!(v["plans"][0]["wave"], "w-cli-test");
+
+    // 2. pause with --reason before and after positional rule name
+    let p_out = std::process::Command::new(bin)
+        .args([
+            "orchestrate",
+            "pause",
+            "--reason",
+            "cli_pause_check",
+            "--state-dir",
+            tmp_s,
+            "--store",
+            store_s,
+            "cli-test-rule",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        p_out.status.success(),
+        "pause stderr={}",
+        String::from_utf8_lossy(&p_out.stderr)
+    );
+    let pv: serde_json::Value = serde_json::from_slice(&p_out.stdout).unwrap();
+    assert_eq!(pv["status"], "paused");
+    assert_eq!(pv["pause"]["reason"], "cli_pause_check");
+    assert!(!orch.load_state().unwrap().rules["cli-test-rule"].enabled);
+
+    // 3. resume with isolated --state-dir and --store
+    let r_out = std::process::Command::new(bin)
+        .args([
+            "orchestrate",
+            "resume",
+            "cli-test-rule",
+            "--state-dir",
+            tmp_s,
+            "--store",
+            store_s,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        r_out.status.success(),
+        "resume stderr={}",
+        String::from_utf8_lossy(&r_out.stderr)
+    );
+    let rv: serde_json::Value = serde_json::from_slice(&r_out.stdout).unwrap();
+    assert_eq!(rv["status"], "resumed");
+    assert!(orch.load_state().unwrap().rules["cli-test-rule"].enabled);
+
+    // 4. duplicate --state-dir must exit 2 (usage)
+    let bad = std::process::Command::new(bin)
+        .args([
+            "orchestrate",
+            "plan",
+            "--explain",
+            "--state-dir",
+            tmp_s,
+            "--state-dir",
+            tmp_s,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
