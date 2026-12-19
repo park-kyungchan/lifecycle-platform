@@ -39,6 +39,170 @@ const CLOSES: usize = 3;
 /// The time after the sweep's first close within which it may begin another (R28).
 const SWEEP: Duration = Duration::from_secs(60);
 
+/// Maximum suppression window duration enforced on CLI emitters (72 hours, D4).
+pub const MAX_SUPPRESSION_HOURS: u64 = 72;
+
+/// Parse a strict RFC3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`) into Unix epoch seconds.
+fn parse_rfc3339_utc(ts: &str) -> Option<i64> {
+    let b = ts.as_bytes();
+    if b.len() != 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || b[10] != b'T'
+        || b[13] != b':'
+        || b[16] != b':'
+        || b[19] != b'Z'
+    {
+        return None;
+    }
+    let num = |r: std::ops::Range<usize>| -> Option<i64> {
+        let slice = std::str::from_utf8(&b[r]).ok()?;
+        if !slice.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        slice.parse().ok()
+    };
+    let (y, m, d, hh, mm, ss) = (
+        num(0..4)?,
+        num(5..7)?,
+        num(8..10)?,
+        num(11..13)?,
+        num(14..16)?,
+        num(17..19)?,
+    );
+    if !(1..=12).contains(&m)
+        || !(1..=31).contains(&d)
+        || !(0..=23).contains(&hh)
+        || !(0..=59).contains(&mm)
+        || !(0..=59).contains(&ss)
+    {
+        return None;
+    }
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let dim = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        _ => 28,
+    };
+    if d > dim {
+        return None;
+    }
+    // Howard Hinnant civil-from-days inverse.
+    let y0 = if m <= 2 { y - 1 } else { y };
+    let era = if y0 >= 0 { y0 } else { y0 - 399 } / 400;
+    let yoe = y0 - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hh * 3_600 + mm * 60 + ss)
+}
+
+/// Guard suppression window duration: strict RFC3339 UTC, `until_at > starts_at`, and `<= 72h`.
+pub fn check_suppression_window(starts_at: &str, until_at: &str) -> Result<(), Failure> {
+    let s = parse_rfc3339_utc(starts_at)
+        .ok_or_else(|| fail("invalid_input", "starts_at", json!("expected RFC3339 UTC")))?;
+    let u = parse_rfc3339_utc(until_at)
+        .ok_or_else(|| fail("invalid_input", "until_at", json!("expected RFC3339 UTC")))?;
+    if u <= s {
+        return Err(fail(
+            "invalid_input",
+            "until_at",
+            json!("until_at must be strictly greater than starts_at"),
+        ));
+    }
+    let max_secs = (MAX_SUPPRESSION_HOURS as i64) * 3_600;
+    if u - s > max_secs {
+        return Err(fail(
+            "invalid_input",
+            "until_at",
+            json!("suppression window exceeds 72h maximum"),
+        ));
+    }
+    Ok(())
+}
+
+/// Resolve a unit's effective priority using `sql_next_units` order: wave -> intent -> 99.
+fn unit_priority(s: &mut impl System, store: Option<&str>, f: &Value) -> i64 {
+    let has_wave_ref = f["wave_ref"]["native_key"]
+        .as_str()
+        .is_some_and(|t| !t.is_empty());
+    if let Some(wk) = f["wave_ref"]["native_key"]
+        .as_str()
+        .filter(|t| !t.is_empty())
+        && let Ok(Some(w)) = store::at(store::get(s, store, "wave", wk), "wave")
+        && let Some(p) = w["priority"].as_i64()
+    {
+        return p;
+    }
+    if let Some(ik) = f["intent"]["native_key"].as_str().filter(|t| !t.is_empty()) {
+        if !has_wave_ref
+            && let Some(wnum) = f["wave"].as_i64()
+            && let Ok(waves) = store::search(s, store, "wave", vec![])
+            && let Some(p) = waves
+                .iter()
+                .find(|(_, wf)| {
+                    wf["intent"]["native_key"].as_str() == Some(ik)
+                        && wf["number"].as_i64() == Some(wnum)
+                })
+                .and_then(|(_, wf)| wf["priority"].as_i64())
+        {
+            return p;
+        }
+        if let Ok(Some(i)) = store::at(store::get(s, store, "intent", ik), "intent")
+            && let Some(p) = i["priority"].as_i64()
+        {
+            return p;
+        }
+    }
+    99
+}
+
+/// Query `sql_pace` on `work@56+` (`None` when the store predates `work@56`).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors sql_pace parameter list directly"
+)]
+pub fn pace_check(
+    s: &mut impl System,
+    store: Option<&str>,
+    pool: &str,
+    intent: Option<&str>,
+    wave: Option<&str>,
+    unit: Option<&str>,
+    priority: i64,
+    base_in_flight: i64,
+) -> Result<Option<(bool, i64, String, String)>, Failure> {
+    let mut params = json!({
+        "pool": pool,
+        "priority": priority,
+        "base_in_flight": base_in_flight,
+    });
+    if let Some(i) = intent.filter(|t| !t.is_empty()) {
+        params["intent"] = json!(i);
+    }
+    if let Some(w) = wave.filter(|t| !t.is_empty()) {
+        params["wave"] = json!(w);
+    }
+    if let Some(u) = unit.filter(|t| !t.is_empty()) {
+        params["unit"] = json!(u);
+    }
+    let ans = match store::function(s, store, "sql_pace", &params) {
+        Ok(v) => v,
+        Err(ref e) if store::code(e) == "unknown_function" => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let Some(row) = ans.as_array().and_then(|a| a.first()) else {
+        return Err(error("store_answer_unreadable", "sql_pace"));
+    };
+    let allowed = row["start_allowed"].as_bool().unwrap_or(false);
+    let max_if = row["in_flight_max"].as_i64().unwrap_or(0);
+    let reason = row["reason"].as_str().unwrap_or("unknown").to_owned();
+    let until = row["until"].as_str().unwrap_or("").to_owned();
+    Ok(Some((allowed, max_if, reason, until)))
+}
+
 /// The member `work` of the policy file (R3).
 pub(crate) struct Work {
     slots: usize,
@@ -47,6 +211,8 @@ pub(crate) struct Work {
     /// The writers in flight a pass may reach (R24), and the prefix of their units.
     pages: usize,
     page_prefix: String,
+    /// Optional `credit_pool` key gated via `sql_pace` (`work@56`).
+    pacing_pool: Option<String>,
 }
 fn invalid(member: &str, why: &str) -> Failure {
     fail("policy_invalid", "policy", json!(format!("{member} {why}")))
@@ -66,10 +232,17 @@ pub(crate) fn work(policy: &Value) -> Result<Option<Work>, Failure> {
     let w = w
         .as_object()
         .ok_or_else(|| invalid("work", "is not an object"))?;
-    if let Some(k) = w
-        .keys()
-        .find(|k| !["slots", "slice", "prefix", "pages", "page_prefix"].contains(&k.as_str()))
-    {
+    if let Some(k) = w.keys().find(|k| {
+        ![
+            "slots",
+            "slice",
+            "prefix",
+            "pages",
+            "page_prefix",
+            "pacing_pool",
+        ]
+        .contains(&k.as_str())
+    }) {
         return Err(invalid(
             "work",
             &format!("holds the member {k}, which is not read"),
@@ -119,12 +292,33 @@ pub(crate) fn work(policy: &Value) -> Result<Option<Work>, Failure> {
             "is the prefix, or one of the two begins with the other and -",
         ));
     }
+    let pacing_pool = match w.get("pacing_pool") {
+        None => None,
+        Some(v) => {
+            let p = v
+                .as_str()
+                .filter(|t| {
+                    !t.is_empty()
+                        && t.len() <= 80
+                        && t.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+                })
+                .ok_or_else(|| {
+                    invalid(
+                        "work.pacing_pool",
+                        "is not 1 to 80 bytes of A-Z, a-z, 0-9, -, _, .",
+                    )
+                })?;
+            Some(p.to_owned())
+        }
+    };
     Ok(Some(Work {
         slots,
         slice,
         prefix,
         pages,
         page_prefix,
+        pacing_pool,
     }))
 }
 /// The policy file as one JSON object; None when the host names none or it does not exist (R2).
@@ -1417,6 +1611,36 @@ impl Pass {
             // R27: right after the delivered dependencies, the routing map's tests.
             if let Some(why) = self.routed(s, f)? {
                 return Ok(Some(why));
+            }
+            // work@56: when `work.pacing_pool` is configured, gate starts through `sql_pace`.
+            if let Some(pool) = self.work.pacing_pool.clone() {
+                let intent = f["intent"]["native_key"].as_str();
+                let wave = f["wave_ref"]["native_key"].as_str();
+                let prio = unit_priority(s, self.store(), f);
+                let base_cap = self.work.slots as i64;
+                if let Some((allowed, max_if, reason, until)) = pace_check(
+                    s,
+                    self.store(),
+                    &pool,
+                    intent,
+                    wave,
+                    Some(key),
+                    prio,
+                    base_cap,
+                )? {
+                    if !allowed || max_if <= 0 {
+                        let msg = if until.is_empty() {
+                            format!("pace: {reason}")
+                        } else {
+                            format!("pace: {reason} until {until}")
+                        };
+                        return Ok(Some(msg));
+                    }
+                    let n_now = flying + self.started.len();
+                    if n_now >= max_if as usize {
+                        return Ok(Some(format!("pace: in_flight {n_now}/{max_if}")));
+                    }
+                }
             }
         } else {
             p["head"] = f["head"].clone();

@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+"""Backfill historical /var/lib/agent-platform/archive/log.jsonl records into work@56 offload_archive (R39).
+
+Usage:
+  scripts/ap-archive-backfill [--log PATH] [--dry-run] [--agent NAME] [--session ID]
+
+Each distinct archive `id` uses its latest JSON line and is applied once as `role: lead`
+via `import_offload_archive` with a <=64-byte deterministic `request_id`. Pre-checks
+`ont get` so already-imported records are skipped cleanly (zero `revision_conflict` or
+`request_id_reused`). Corrupt JSON lines and timeouts are reported per-row without aborting.
+"""
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+import sys
+
+DEFAULT_LOG = "/var/lib/agent-platform/archive/log.jsonl"
+NAMESPACE = {"instance": "vps://palantirkc", "account": "root"}
+
+
+def bounded_req_id(rid):
+    cand = f"r39-import-{rid}"
+    if len(cand) <= 64:
+        return cand
+    return f"r39-{hashlib.sha256(rid.encode('utf-8')).hexdigest()[:24]}"
+
+
+def archive_oid(rid):
+    return {"object_type": "offload_archive", "namespace": NAMESPACE, "native_key": rid}
+
+
+def build_body(rec, agent, session):
+    rid = rec["id"]
+    cls = rec["class"]
+    params = {
+        "archive": archive_oid(rid),
+        "archive_class": cls,
+        "state": rec["state"],
+        "word_target": f"ap-archive:{cls}:{rid}",
+    }
+    for k in (
+        "cutoff", "sessions", "files", "bytes", "links_skipped", "remote", "remote_id",
+        "md5", "remote_bytes", "sha256", "recipient_sha256", "owner_word",
+        "deleted", "bytes_freed", "kept_changed", "kept_open", "kept_with_session",
+        "already_absent", "work_root", "count", "client", "agent",
+    ):
+        v = rec.get(k)
+        if v is not None and v != "":
+            params[k] = v
+    if rec.get("remote_object"):
+        params["remote_name"] = rec["remote_object"]
+    if isinstance(rec.get("dirs"), list):
+        params["dir_count"] = len(rec["dirs"])
+    elif isinstance(rec.get("dir_count"), int):
+        params["dir_count"] = rec["dir_count"]
+    if isinstance(rec.get("unresolved_holds"), list):
+        params["unresolved_hold_count"] = len(rec["unresolved_holds"])
+    elif isinstance(rec.get("unresolved_hold_count"), int):
+        params["unresolved_hold_count"] = rec["unresolved_hold_count"]
+    return {
+        "action_type": "import_offload_archive",
+        "request_id": bounded_req_id(rid),
+        "agent": agent,
+        "session": session,
+        "parameters": params,
+    }
+
+
+def existing_state(rid, env):
+    """Return ('absent', None) | ('present', state_or_None) | ('error', None) so read failures never fail-open."""
+    try:
+        proc = subprocess.run(
+            ["ont", "get"],
+            input=(json.dumps({"id": archive_oid(rid)}) + "\n").encode("utf-8"),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            timeout=30,
+        )
+        out = json.loads(proc.stdout)
+        if not isinstance(out, dict):
+            return ("error", None)
+        if out.get("status") == "refused":
+            if out.get("code") == "unavailable":
+                return ("absent", None)
+            return ("error", None)
+        if out.get("status") != "ok":
+            return ("error", None)
+        objs = (out.get("result") or {}).get("objects")
+        if not isinstance(objs, list):
+            return ("error", None)
+        if not objs:
+            return ("absent", None)
+        head = objs[0].get("head")
+        obs = [ob for ob in objs[0].get("observations") or [] if isinstance(ob, dict) and ob.get("revision") == head]
+        if not obs:
+            return ("present", None)
+        st = ((obs[0].get("fields") or {}).get("state") or {}).get("value")
+        return ("present", st if isinstance(st, str) else None)
+    except (OSError, subprocess.SubprocessError, ValueError, AttributeError, TypeError, LookupError):
+        return ("error", None)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--log", default=DEFAULT_LOG)
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--agent", default="ap-archive-backfill")
+    ap.add_argument("--session", default="ap-archive-backfill")
+    args = ap.parse_args(argv)
+
+    latest = {}
+    corrupt = 0
+    with open(args.log, encoding="utf-8") as f:
+        for lineno, line in enumerate(f, 1):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+                if isinstance(row, dict) and isinstance(row.get("id"), str) and isinstance(row.get("class"), str) and isinstance(row.get("state"), str):
+                    latest[row["id"]] = row
+                else:
+                    corrupt += 1
+                    print(json.dumps({"line": lineno, "status": "corrupt_row"}), file=sys.stderr)
+            except ValueError:
+                corrupt += 1
+                print(json.dumps({"line": lineno, "status": "corrupt_json"}), file=sys.stderr)
+
+    env = dict(os.environ, ONT_ROLE="lead")
+    applied = already = skipped_present = failed = 0
+    for rid in sorted(latest):
+        body = build_body(latest[rid], args.agent, args.session)
+        assert len(body["request_id"]) <= 64, body["request_id"]
+        if args.dry_run:
+            print(json.dumps({"id": rid, "state": latest[rid]["state"], "request_id_len": len(body["request_id"]), "params_keys": sorted(body["parameters"])}))
+            continue
+        kind, st_now = existing_state(rid, env)
+        if kind == "error":
+            failed += 1
+            print(json.dumps({"id": rid, "status": "read_failed"}), file=sys.stderr)
+            continue
+        if kind == "present":
+            if st_now == latest[rid]["state"]:
+                skipped_present += 1
+                print(json.dumps({"id": rid, "state": st_now, "outcome": "already_present"}))
+            else:
+                failed += 1
+                print(json.dumps({"id": rid, "status": "state_mismatch", "store_state": st_now, "log_state": latest[rid]["state"]}), file=sys.stderr)
+            continue
+        try:
+            proc = subprocess.run(
+                ["ont", "action", "apply", "--client", "ap-archive-backfill"],
+                input=(json.dumps(body) + "\n").encode("utf-8"),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+                timeout=60,
+            )
+            out = json.loads(proc.stdout)
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            failed += 1
+            print(json.dumps({"id": rid, "status": "error", "error": type(exc).__name__}), file=sys.stderr)
+            continue
+        outcome = (out.get("result") or {}).get("outcome") if out.get("status") == "ok" else None
+        if outcome == "applied":
+            applied += 1
+            print(json.dumps({"id": rid, "state": latest[rid]["state"], "outcome": outcome}))
+        elif outcome == "already_applied":
+            already += 1
+            print(json.dumps({"id": rid, "state": latest[rid]["state"], "outcome": outcome}))
+        else:
+            failed += 1
+            print(json.dumps({"id": rid, "status": "refused", "code": out.get("code"), "failed": out.get("failed"), "outcome": outcome}), file=sys.stderr)
+
+    print(json.dumps({
+        "total": len(latest), "applied": applied, "already_applied": already,
+        "already_present": skipped_present, "corrupt": corrupt, "failed": failed,
+    }))
+    return 0 if failed == 0 and corrupt == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
