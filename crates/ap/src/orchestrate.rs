@@ -571,6 +571,9 @@ pub struct DurableState {
     /// Last epoch (UTC seconds) when `local` `object_host` readings were refreshed (`MF-04`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_host_refresh_epoch: Option<u64>,
+    /// Last epoch (UTC seconds) when `pc` `object_host` readings were attempted/refreshed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_pc_host_refresh_epoch: Option<u64>,
     /// Deduplication digests (`wave -> digest`) for `<state-dir>/plans-shadow.jsonl` (`MF-01`/`MF-04`).
     #[serde(default)]
     pub last_shadow_digests: BTreeMap<String, String>,
@@ -596,8 +599,12 @@ pub const AUTO_PAUSE_CONSECUTIVE_FAILURES: usize = 3;
 /// Failure count over a 30-run trailing window that triggers Auto-Mute (80%, Palantir `muting-pausing-expiration.md:19`).
 pub const AUTO_PAUSE_WINDOW_SIZE: usize = 30;
 pub const AUTO_PAUSE_WINDOW_FAILURES: usize = 24;
-/// Interval for refreshing `object_host` (`local`) readings on tick (`MF-04`).
+/// Interval for refreshing `object_host` (`local` and `pc`) readings on tick (`MF-04`).
 pub const HOST_REFRESH_INTERVAL_SECONDS: u64 = 300;
+/// Bounded probe timeout (ms) for refreshing `object_host` (`pc`) readings on tick.
+pub const PC_HOST_PROBE_TIMEOUT_MS: u64 = 5_000;
+/// Minimal non-blocking probe script for `pc`: prints `<cpus> <load1> <MemAvailable_kB>`.
+const PC_HOST_PROBE_SCRIPT: &str = r#"printf '%s %s %s\n' "$(nproc)" "$(cut -d ' ' -f 1 /proc/loadavg)" "$(sed -n 's/^MemAvailable: *\([0-9][0-9]*\) kB$/\1/p' /proc/meminfo 2>/dev/null)""#;
 /// Stale heartbeat threshold (seconds) for yielding an interactive Lead's turn on async wait (`MF-05`).
 pub const SESSION_STALE_YIELD_SECONDS: u64 = 300;
 
@@ -745,6 +752,7 @@ impl Default for DurableState {
             first_uninstalled_merge_at: None,
             rule_modes: BTreeMap::new(),
             last_host_refresh_epoch: None,
+            last_pc_host_refresh_epoch: None,
             last_shadow_digests: BTreeMap::new(),
         }
     }
@@ -7067,6 +7075,7 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
                         );
                     }
                     let _ = orch.refresh_local_host_if_due(&mut Host, now);
+                    let _ = orch.refresh_pc_host_if_due(&mut Host, now);
                 }
                 match serde_json::to_value(report) {
                     Ok(v) => emit_json(&v),
@@ -7481,6 +7490,136 @@ impl Orchestrator {
         false
     }
 
+    /// Refresh `object_host` (`pc`) readings in PG17 every 5 minutes (`HOST_REFRESH_INTERVAL_SECONDS`)
+    /// following Palantir Apollo's intermittent-agent best-effort model. Uses a bounded `<=5s`
+    /// `tailscale ssh` probe, skips when `sql_check_host(host="pc")` reports an active hold, and
+    /// never fails or blocks `tick` when the PC is offline or sleeping.
+    pub fn refresh_pc_host_if_due(&self, sys: &mut impl System, now: SystemTime) -> bool {
+        if rustix::process::geteuid().as_raw() != 0 {
+            return false;
+        }
+        self.refresh_pc_host_if_due_with(sys, now, |s, pc, scratch| {
+            let env = s.environment();
+            let cmd = format!(
+                "sh -c {} ap-orch-pc-probe",
+                crate::check::quote(PC_HOST_PROBE_SCRIPT)
+            );
+            let call = crate::deliver::SshCall {
+                env: &env,
+                cwd: "/",
+                ssh: &pc.ssh,
+                cmd: &cmd,
+                stdin: None,
+                ms: PC_HOST_PROBE_TIMEOUT_MS,
+                scratch,
+            };
+            crate::deliver::tailscale_ssh(s, &call)
+        })
+    }
+
+    /// Inner implementation of `refresh_pc_host_if_due` with an injectable probe for deterministic
+    /// unit tests (reachable, unreachable/offline, active hold, and cadence throttling).
+    fn refresh_pc_host_if_due_with<S: System>(
+        &self,
+        sys: &mut S,
+        now: SystemTime,
+        probe: impl FnOnce(&mut S, &crate::check::Pc, &Path) -> Option<(bool, String, String)>,
+    ) -> bool {
+        let now_s = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let Ok(_lock) = self.acquire_lock() else {
+            return false;
+        };
+        let Ok(mut state) = self.load_state() else {
+            return false;
+        };
+        if state
+            .last_pc_host_refresh_epoch
+            .is_some_and(|prev| now_s.saturating_sub(prev) < HOST_REFRESH_INTERVAL_SECONDS)
+        {
+            return false;
+        }
+        let Some(policy_path) = sys.policy_file() else {
+            return false;
+        };
+        let Ok(policy_bytes) = sys.read(&policy_path.to_string_lossy()) else {
+            return false;
+        };
+        let Ok(policy) = serde_json::from_slice::<Value>(&policy_bytes) else {
+            return false;
+        };
+        let Ok(Some(pc)) = crate::check::hosts(&policy) else {
+            return false;
+        };
+        // Honor active holds on `pc` via `sql_check_host` (Apollo suppression window).
+        // An unreadable or absent function continues best-effort rather than wedging refresh.
+        if let Ok(reply) = orchestrate_ont_call(
+            sys,
+            &self.store_dir,
+            &["fn", "sql_check_host"],
+            &json!({ "parameters": { "host": "pc" } }),
+            PC_HOST_PROBE_TIMEOUT_MS,
+            None,
+        ) && let Ok(v) = serde_json::from_slice::<Value>(&reply.bytes)
+            && reply.success
+            && v["function"] == "sql_check_host"
+            && v["answer"]["active_holds"].as_u64().is_some_and(|n| n > 0)
+        {
+            return false;
+        }
+        let probed = probe(sys, &pc, &self.state_dir);
+        // Throttle subsequent attempts even when PC is offline/sleeping so `tick` never hammers
+        // a sleeping host on every interval.
+        state.last_pc_host_refresh_epoch = Some(now_s);
+        let _ = self.save_state_atomic(&state);
+        let Some((true, out, _)) = probed else {
+            return false;
+        };
+        let Some(first_line) = out.lines().next() else {
+            return false;
+        };
+        let Some(parsed) = crate::check::probe_line(first_line.trim()) else {
+            return false;
+        };
+        let observed_at = crate::run::stamp(now);
+        let reading = crate::check::reading_of(&parsed, parsed.wsl_mb, &observed_at);
+        let host = crate::host::id("host", "pc");
+        let existing_decl = store_get_head_and_fields(sys, &self.store_dir, "host", "pc")
+            .ok()
+            .flatten()
+            .and_then(|(_, f)| {
+                let n = f["node"].as_str()?.to_owned();
+                let m = f["machine"].as_str()?.to_owned();
+                let d = f["declared_at"].as_str()?.to_owned();
+                Some((n, m, d))
+            });
+        let (node, machine, declared_at) =
+            existing_decl.unwrap_or((pc.ssh.clone(), "pc".to_owned(), observed_at.clone()));
+        let parameters = json!({
+            "host": host,
+            "node": node,
+            "machine": machine,
+            "declared_at": declared_at,
+            "cpus": reading.cpus,
+            "load_x100": reading.load_x100,
+            "available_mb": reading.available_mb,
+            "observed_at": reading.observed_at,
+        });
+        let actor = crate::store::Actor {
+            agent: "ap-orchestrate",
+            session: "host-refresh",
+            role: "dispatch",
+        };
+        let rid = format!("hr-pc-{now_s}");
+        let body = crate::store::body(&actor, "record_host_readings", rid, parameters);
+        store_effect_call(
+            sys,
+            &self.store_dir,
+            &["action", "apply", "--client", "ap"],
+            &body,
+        )
+        .is_ok()
+    }
+
     /// Record a rule execution outcome and trip Automatic Pausing (`>=3` consecutive identical
     /// terminal failures -> `Paused`) or Auto-Mute (`>=80%` fail rate over 30 runs -> `Muted`).
     pub fn record_rule_outcome(
@@ -7862,5 +8001,184 @@ mod tests {
         assert!(on_disk.outbox_pending.is_empty());
         assert!(on_disk.notified.is_empty());
         assert!(on_disk.rule_runs.is_empty());
+    }
+
+    struct FakePcSystem {
+        policy: Vec<u8>,
+        active_holds: u64,
+        calls: Vec<(Vec<String>, Value)>,
+    }
+
+    impl FakePcSystem {
+        fn new(active_holds: u64) -> Self {
+            let policy = serde_json::to_vec(&json!({
+                "hosts": {
+                    "pc": {
+                        "ssh": "apcheck@ap-checks",
+                        "work": "/home/apcheck/work/ap-checks",
+                        "busy_load": 1.0,
+                        "min_available_mb": 4096,
+                        "max_slots": 3,
+                        "cargo_jobs": 6
+                    }
+                }
+            }))
+            .unwrap_or_default();
+            Self {
+                policy,
+                active_holds,
+                calls: Vec::new(),
+            }
+        }
+    }
+
+    impl System for FakePcSystem {
+        fn policy_file(&self) -> Option<PathBuf> {
+            Some(PathBuf::from("/fake/policy.json"))
+        }
+
+        fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
+            if path == "/fake/policy.json" {
+                Ok(self.policy.clone())
+            } else {
+                Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+            }
+        }
+
+        fn environment(&self) -> Vec<(String, String)> {
+            Vec::new()
+        }
+
+        fn call(
+            &mut self,
+            _program: &str,
+            args: &[String],
+            input: &Value,
+            _ms: u64,
+        ) -> crate::host::Answer {
+            self.calls.push((args.to_vec(), input.clone()));
+            let resp = if args.starts_with(&["fn".to_owned(), "sql_check_host".to_owned()]) {
+                json!({
+                    "function": "sql_check_host",
+                    "answer": { "active_holds": self.active_holds }
+                })
+            } else if args.starts_with(&["get".to_owned()]) {
+                json!({
+                    "status": "ok",
+                    "result": {
+                        "objects": [{
+                            "id": { "native_key": "pc" },
+                            "head": "rev-1",
+                            "observations": [{
+                                "revision": "rev-1",
+                                "fields": {
+                                    "node": { "kind": "value", "value": "ap-checks" },
+                                    "machine": { "kind": "value", "value": "pc" },
+                                    "declared_at": { "kind": "value", "value": "2026-11-22T10:22:02Z" }
+                                }
+                            }]
+                        }]
+                    }
+                })
+            } else if args.starts_with(&["action".to_owned(), "apply".to_owned()]) {
+                json!({
+                    "status": "ok",
+                    "result": { "outcome": "applied" }
+                })
+            } else {
+                json!({ "status": "refused", "code": "unexpected_call" })
+            };
+            Ok(crate::host::Reply {
+                success: true,
+                exit: Some(0),
+                bytes: serde_json::to_vec(&resp).unwrap_or_default(),
+                stdout: Vec::new(),
+            })
+        }
+    }
+
+    #[test]
+    #[allow(
+        clippy::unwrap_used,
+        reason = "unit test assertions panic on unexpected error"
+    )]
+    fn refresh_pc_host_records_readings_throttles_and_skips_when_offline_or_held() {
+        let t0 = UNIX_EPOCH + Duration::from_secs(1_797_692_400);
+
+        // 1. Reachable PC records live readings and preserves declaration.
+        let dir = UnitTempDir::new("pc-refresh-ok");
+        let orch = Orchestrator::with_store(&dir.0, "/fake/sql-store");
+        let mut sys = FakePcSystem::new(0);
+        let ok = orch.refresh_pc_host_if_due_with(&mut sys, t0, |_, _, _| {
+            Some((true, "22 0.04 14957308\n".to_owned(), String::new()))
+        });
+        assert!(ok);
+        let state = orch.load_state().unwrap();
+        assert_eq!(state.last_pc_host_refresh_epoch, Some(1_797_692_400));
+        let apply = sys
+            .calls
+            .iter()
+            .find(|(a, _)| a.starts_with(&["action".to_owned(), "apply".to_owned()]))
+            .unwrap();
+        assert_eq!(apply.1["action_type"], "record_host_readings");
+        assert_eq!(apply.1["role"], "dispatch");
+        assert_eq!(apply.1["parameters"]["node"], "ap-checks");
+        assert_eq!(apply.1["parameters"]["machine"], "pc");
+        assert_eq!(
+            apply.1["parameters"]["declared_at"],
+            "2026-11-22T10:22:02Z"
+        );
+        assert_eq!(apply.1["parameters"]["cpus"], 22);
+        assert_eq!(apply.1["parameters"]["load_x100"], 4);
+        assert_eq!(apply.1["parameters"]["available_mb"], 14_606);
+
+        // 2. Cadence throttling skips probe and store calls inside HOST_REFRESH_INTERVAL_SECONDS.
+        let mut sys2 = FakePcSystem::new(0);
+        let mut probed = false;
+        let throttled = orch.refresh_pc_host_if_due_with(
+            &mut sys2,
+            t0 + Duration::from_secs(HOST_REFRESH_INTERVAL_SECONDS - 1),
+            |_, _, _| {
+                probed = true;
+                Some((true, "22 0.10 14000000\n".to_owned(), String::new()))
+            },
+        );
+        assert!(!throttled);
+        assert!(!probed);
+        assert!(sys2.calls.is_empty());
+
+        // 3. Unreachable/offline PC skips gracefully and advances throttle timestamp.
+        let dir_off = UnitTempDir::new("pc-refresh-offline");
+        let orch_off = Orchestrator::with_store(&dir_off.0, "/fake/sql-store");
+        let mut sys_off = FakePcSystem::new(0);
+        let offline = orch_off.refresh_pc_host_if_due_with(&mut sys_off, t0, |_, _, _| None);
+        assert!(!offline);
+        let state_off = orch_off.load_state().unwrap();
+        assert_eq!(state_off.last_pc_host_refresh_epoch, Some(1_797_692_400));
+        assert!(
+            !sys_off
+                .calls
+                .iter()
+                .any(|(a, _)| a.starts_with(&["action".to_owned(), "apply".to_owned()]))
+        );
+
+        // 4. Active hold on `pc` skips probing without recording.
+        let dir_held = UnitTempDir::new("pc-refresh-held");
+        let orch_held = Orchestrator::with_store(&dir_held.0, "/fake/sql-store");
+        let mut sys_held = FakePcSystem::new(1);
+        let mut probed_held = false;
+        let held = orch_held.refresh_pc_host_if_due_with(&mut sys_held, t0, |_, _, _| {
+            probed_held = true;
+            Some((true, "22 0.04 14957308\n".to_owned(), String::new()))
+        });
+        assert!(!held);
+        assert!(!probed_held);
+        assert!(
+            orch_held
+                .load_state()
+                .unwrap()
+                .last_pc_host_refresh_epoch
+                .is_none()
+        );
     }
 }
