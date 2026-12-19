@@ -1594,3 +1594,110 @@ fn parity_v51_dialect_rules() {
     let (_, views) = translate_select_views(schema, pg, sql, order).unwrap();
     assert!(views.contains("object_intent"), "{views:?}");
 }
+
+// spec: specs/ont/store-pg.md#R17
+// spec: specs/ont/store-pg.md#R19
+#[test]
+fn parity_v51_r2_counterexamples() {
+    let ls = link_desk();
+
+    // 1. Unqualified column in NOT EXISTS `<lhs>` must NOT be lifted out of the subquery.
+    let rel_schema = Schema::parse(
+        json!({
+            "format": "ontology-schema/v1",
+            "domain": "desk",
+            "version": 1,
+            "namespace": {"instance": "test", "account": "root"},
+            "object_types": {
+                "release": {
+                    "owner": "ontology",
+                    "primary_key": {"from": "$action_id"},
+                    "properties": {
+                        "replaces": {"type": "string", "required": false},
+                        "status": {"type": "string", "required": false}
+                    }
+                }
+            },
+            "link_types": {}
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .unwrap();
+    let unqual_lhs = translate_select(
+        &rel_schema,
+        "ont_desk",
+        "SELECT r._key FROM object_release AS r WHERE NOT EXISTS (SELECT 1 FROM object_release AS n WHERE n._key = replaces AND n.status = 'published')",
+        &[],
+    )
+    .unwrap()
+    .sql;
+    assert!(unqual_lhs.contains("NOT EXISTS ("), "{unqual_lhs}");
+    assert!(!unqual_lhs.contains("ANY(ARRAY("), "{unqual_lhs}");
+
+    // 2. Top-level OR skips CTE indexed-filter pushdown.
+    let cte_or = translate_select(
+        &ls,
+        "ont_desk",
+        "SELECT (SELECT count(*) FROM object_item AS i WHERE i.state = 'open' OR i.title = 'x'), (SELECT count(*) FROM object_item AS j WHERE j.state = 'closed')",
+        &[],
+    )
+    .unwrap()
+    .sql;
+    assert!(
+        cte_or.starts_with("WITH \"_ont_cte_0\" AS MATERIALIZED (SELECT "),
+        "{cte_or}"
+    );
+    let (cte_head, _) = cte_or.split_once(" SELECT ").unwrap();
+    assert!(!cte_head.contains(" WHERE "), "{cte_head}");
+
+    // 3. Two occurrences with different indexed filters merge as union.
+    let cte_union = translate_select(
+        &ls,
+        "ont_desk",
+        "SELECT (SELECT count(*) FROM object_item AS i WHERE i.state = 'open'), (SELECT count(*) FROM object_item AS j WHERE j.state = 'closed')",
+        &[],
+    )
+    .unwrap()
+    .sql;
+    assert!(
+        cte_union.starts_with(
+            "WITH \"_ont_cte_0\" AS MATERIALIZED (SELECT \"state\" FROM \"ont_desk\".\"object_item\" WHERE \"state\" IN ('closed', 'open')) "
+        ),
+        "{cte_union}"
+    );
+
+    // 4. One occurrence without a filter skips CTE indexed-filter pushdown.
+    let cte_unfiltered = translate_select(
+        &ls,
+        "ont_desk",
+        "SELECT (SELECT count(*) FROM object_item AS i WHERE i.state = 'open'), (SELECT count(*) FROM object_item AS j)",
+        &[],
+    )
+    .unwrap()
+    .sql;
+    assert!(
+        cte_unfiltered.starts_with("WITH \"_ont_cte_0\" AS MATERIALIZED (SELECT "),
+        "{cte_unfiltered}"
+    );
+    let (cte_head, _) = cte_unfiltered.split_once(" SELECT ").unwrap();
+    assert!(!cte_head.contains(" WHERE "), "{cte_head}");
+
+    // 5. `rest` referencing an outer alias leaves NOT EXISTS inline.
+    let rest_outer = translate_select(
+        &ls,
+        "ont_desk",
+        "SELECT r._key FROM object_item AS r WHERE NOT EXISTS (SELECT 1 FROM object_item AS n WHERE n._key = json_extract(r.parent, '$.native_key') AND n.state = r.state)",
+        &[],
+    )
+    .unwrap()
+    .sql;
+    assert!(rest_outer.contains("NOT EXISTS ("), "{rest_outer}");
+    assert!(!rest_outer.contains("ANY(ARRAY("), "{rest_outer}");
+
+    // 6. BETWEEN 0 AND 1 stays numeric (neither 0 nor 1 rewritten to FALSE/TRUE).
+    assert_eq!(
+        ok("SELECT 1 FROM object_desk_task AS t WHERE t.due BETWEEN 0 AND 1"),
+        format!("SELECT 1 FROM {T} AS t WHERE t.due BETWEEN 0 AND 1")
+    );
+}

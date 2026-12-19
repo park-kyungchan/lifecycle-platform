@@ -1948,6 +1948,47 @@ fn qual_aliases_in(t: &[Tok], start: usize, end: usize) -> BTreeSet<String> {
     out
 }
 
+/// Whether `t[start..end]` contains any unqualified column identifier
+/// (allowing keywords, type names after `AS`, function calls followed by `(`,
+/// literals, params, and explicitly qualified `<alias>.<col>` references).
+fn has_unqual_col(t: &[Tok], start: usize, end: usize) -> bool {
+    let mut prev_was_as = false;
+    for i in start..end {
+        match t.get(i) {
+            Some(Tok::Space) => continue,
+            Some(Tok::Word(w)) => {
+                let lw = w.to_ascii_lowercase();
+                let prev_is_dot = is_punct(t, prev_sig_from(t, i, start), ".");
+                let next = sig_before(t, i + 1, end);
+                let next_is_dot = is_punct(t, next, ".");
+                let next_is_open = is_punct(t, next, "(");
+                if !prev_was_as
+                    && !prev_is_dot
+                    && !next_is_dot
+                    && !next_is_open
+                    && !is_non_col_word(&lw)
+                {
+                    return true;
+                }
+                prev_was_as = lw == "as";
+            }
+            Some(Tok::Ident(_)) => {
+                let prev_is_dot = is_punct(t, prev_sig_from(t, i, start), ".");
+                let next = sig_before(t, i + 1, end);
+                let next_is_dot = is_punct(t, next, ".");
+                if !prev_was_as && !prev_is_dot && !next_is_dot {
+                    return true;
+                }
+                prev_was_as = false;
+            }
+            _ => {
+                prev_was_as = false;
+            }
+        }
+    }
+    false
+}
+
 /// Detect simple `EXISTS (SELECT 1 FROM <object_view> [AS] <a> WHERE <cond>)` subqueries
 /// that probe by PK (`<a>._key = <lhs>`):
 /// - `NOT EXISTS` where `<rest>` only references `<a>` -> InitPlan `= ANY(ARRAY(...))`
@@ -2093,7 +2134,7 @@ fn plan_pk_subqueries(
             let no_nested = rest
                 .iter()
                 .all(|&(rs, re)| !(rs..re).any(|k| word(t, Some(k)).as_deref() == Some("select")));
-            if rest_ok && no_nested {
+            if rest_ok && no_nested && !has_unqual_col(t, lhs_off, lhs_end) {
                 anti_joins.insert(
                     prev.unwrap_or(i),
                     AntiJoin {
