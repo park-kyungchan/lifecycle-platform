@@ -8,11 +8,11 @@ Wants=network-online.target
 [Service]
 Type=simple
 # The bootstrap password of the image's first initdb lies here (scripts/ap-pg prepare); systemd removes it on stop.
-# So does socket/ (0700, made by prepare), the container's /var/run/postgresql: the server's Unix socket
+# So does socket/ (created 0755 by prepare; postgres entrypoint sets 3775), the container's /var/run/postgresql:
 # /run/ap-pg/socket/.s.PGSQL.5432, where the engine logs in as ont_engine by peer through the map ont and
-# kcpalantir-feed logs in as kcpalantir_ro on corpus by peer through the map kcpalantir (roles writes
-# pg_hba.conf and pg_ident.conf). 0711 lets kcpalantir-feed traverse /run/ap-pg without listing it;
-# bootstrap-password stays 0400 and data/ + secrets.json stay 0700/0600.
+# kcpalantir-feed (uid 972, ensured in-container by scripts/ap-pg roles) logs in as kcpalantir_ro on corpus by
+# peer through the map kcpalantir (roles writes pg_hba.conf and pg_ident.conf). 0711 lets kcpalantir-feed traverse
+# /run/ap-pg without listing it; bootstrap-password stays 0400 and data/ + secrets.json stay 0700/0600.
 RuntimeDirectory=ap-pg
 RuntimeDirectoryMode=0711
 ExecStartPre=-/usr/bin/docker rm --force ap-pg

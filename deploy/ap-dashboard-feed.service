@@ -23,6 +23,7 @@ CPUQuota=15%
 Nice=10
 TimeoutStartSec=30
 NoNewPrivileges=yes
+RemoveIPC=yes
 ProtectSystem=full
 ProtectHome=yes
 PrivateTmp=yes

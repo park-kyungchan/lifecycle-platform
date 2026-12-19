@@ -66,6 +66,8 @@ if argv[:1] == ["exec"]:
     if name != env("FAKE_NAME", "ap-pg"):
         sys.stderr.write("Error: No such container: %s\n" % name)
         sys.exit(1)
+    if cmd[0] == "sh":
+        sys.exit(0)
     if cmd[0] == "pg_isready":
         sys.exit(int(env("FAKE_READY", "0")))
     if cmd[0] in ("psql", "pg_dump") and opts.get("user") != "postgres":
@@ -88,8 +90,9 @@ if argv[:1] == ["exec"]:
             hba, ident = rules("pg_hba.conf"), rules("pg_ident.conf")
             errors, trust = int(env("FAKE_HBA_ERRORS", "0")), int(env("FAKE_HBA_TRUST", "0"))
             trust += sum(1 for r in hba if "trust" in r)
-            maps = sum(1 for r in ident if len(r) == 3 and ((r[0] == "ont" and r[2] == "ont_engine") or (r[0] == "kcpalantir" and r[2] == "kcpalantir_ro")))
-            print("%d\t%d\t%d\t0\t%d" % (errors, trust, len(hba) + errors + int(env("FAKE_HBA_TRUST", "0")), maps))
+            ont_maps = sum(1 for r in ident if len(r) == 3 and r[0] == "ont" and r[2] == "ont_engine")
+            feed_maps = sum(1 for r in ident if len(r) == 3 and r[0] == "kcpalantir" and r[2] == "kcpalantir_ro")
+            print("%d\t%d\t%d\t0\t%d\t%d" % (errors, trust, len(hba) + errors + int(env("FAKE_HBA_TRUST", "0")), ont_maps, feed_maps))
         elif "pg_reload_conf" in stdin:
             print("t")
         elif "FROM pg_extension" in stdin:
@@ -261,17 +264,17 @@ class Prepare(Bed):
         self.assertEqual(stat.S_IMODE((self.run_dir / "bootstrap-password").stat().st_mode), 0o400)
         # The socket directory the container's /var/run/postgresql is mounted from.
         self.assertTrue((self.run_dir / "socket").is_dir())
-        self.assertEqual(stat.S_IMODE((self.run_dir / "socket").stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE((self.run_dir / "socket").stat().st_mode), 0o755)
 
         os.chmod(self.pg, 0o755)
-        os.chmod(self.run_dir / "socket", 0o755)
+        os.chmod(self.run_dir / "socket", 0o700)
         code, out, _ = self.ap_pg("prepare")
         self.assertEqual((code, out["secrets"]), (0, "kept"))
         self.assertEqual((path.read_bytes(), path.stat().st_ino, path.stat().st_mtime_ns), before)
         self.assertEqual(stat.S_IMODE(self.pg.stat().st_mode), 0o700)
         # A fresh throwaway bootstrap at each start, never a password of the secrets file.
         self.assertNotEqual((self.run_dir / "bootstrap-password").read_text(), boot)
-        self.assertEqual(stat.S_IMODE((self.run_dir / "socket").stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE((self.run_dir / "socket").stat().st_mode), 0o755)
 
     def test_prepare_never_rewrites_an_invalid_secrets_file(self):
         self.pg.mkdir(parents=True)
