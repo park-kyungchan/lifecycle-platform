@@ -2412,8 +2412,11 @@ apply("upsert_credit_pool", "w56-cp-res", {
     "credit_pool": w56_res_pool, "provider": "rt-w56-res", "pool_kind": "rolling_5h",
     "priority": 1, "remaining_pct": 15, "reserve_floor_pct": 20, "hard_used_pct": 95,
 }, role="watch")
-p_res = fn("sql_pace", {"pool": "w56-pool-reserve", "priority": 1}, "dispatch")
+p_res = fn_at("sql_pace", {"pool": "w56-pool-reserve", "priority": 1}, "dispatch", NOW)
 assert p_res[0]["start_allowed"] is False and p_res[0]["reason"] == "reserve_floor_pct", p_res
+# base_in_flight <= 0 never yields start_allowed=true with in_flight_max<=0.
+p_zero = fn_at("sql_pace", {"pool": "w56-pool-ok", "priority": 1, "base_in_flight": 0}, "dispatch", NOW)
+assert p_zero[0]["start_allowed"] is False and p_zero[0]["in_flight_max"] == 0 and p_zero[0]["reason"] == "base_in_flight_zero", p_zero
 
 # Unit suppressed & reserve-blocked in sql_next_units (MF-A)
 next_unit("n-w56-res", ["w56/r.rs"], intent=intent_x, runtime="rt-w56-res")
@@ -2426,6 +2429,20 @@ nu56 = {r["unit"]: r for r in fn_at("sql_next_units", {}, "dispatch", NOW) if r[
 assert (nu56["n-w56-res"]["decision"], nu56["n-w56-res"]["constraint"], nu56["n-w56-res"]["blocker"]) == ("wait", "pool_reserve", "w56-pool-reserve"), nu56["n-w56-res"]
 assert (nu56["n-w56-sup"]["decision"], nu56["n-w56-sup"]["constraint"], nu56["n-w56-sup"]["blocker"]) == ("wait", "suppressed", sup_u["native_key"]), nu56["n-w56-sup"]
 apply("end_suppression", "w56-sup-unit-end", {"suppression": sup_u, "end_reason": "done"}, role="lead")
+
+# Soft threshold + priority 1: idle -> start_now, 1 running on same provider -> wait/pool_soft.
+w56_soft_pool = oid("credit_pool", "w56-pool-soft-p1")
+apply("upsert_credit_pool", "w56-cp-soft-p1", {
+    "credit_pool": w56_soft_pool, "provider": "rt-w56-sp1", "pool_kind": "rolling_5h",
+    "priority": 1, "remaining_pct": 25, "soft_used_pct": 70, "hard_used_pct": 95,
+}, role="watch")
+next_unit("n-w56-sp1-a", ["w56/sa.rs"], intent=intent_x, runtime="rt-w56-sp1", wave=55)
+next_unit("n-w56-sp1-b", ["w56/sb.rs"], intent=intent_x, runtime="rt-w56-sp1", wave=55)
+nu_idle = {r["unit"]: r for r in fn_at("sql_next_units", {}, "dispatch", NOW) if r["repository"] == REPO_N}
+assert nu_idle["n-w56-sp1-a"]["priority"] == 1 and nu_idle["n-w56-sp1-a"]["decision"] == "start_now", nu_idle["n-w56-sp1-a"]
+apply("start_unit", "n-w56-sp1-b-start", {"unit": oid("unit", "n-w56-sp1-b"), "intent": intent_x}, role="dispatch")
+nu_busy = {r["unit"]: r for r in fn_at("sql_next_units", {}, "dispatch", NOW) if r["repository"] == REPO_N}
+assert (nu_busy["n-w56-sp1-a"]["decision"], nu_busy["n-w56-sp1-a"]["constraint"], nu_busy["n-w56-sp1-a"]["blocker"]) == ("wait", "pool_soft", "w56-pool-soft-p1"), nu_busy["n-w56-sp1-a"]
 
 # 4. offload_archive: import, record (monotonic + SF-A + SF-D), prune, close
 a_imp = oid("offload_archive", "rebuildable-older-3d-20261219T000000Z-deadbeef")
