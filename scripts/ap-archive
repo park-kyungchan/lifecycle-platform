@@ -1344,7 +1344,8 @@ def task_dir_exclusions():
         oid = o.get("id")
         hkey = oid.get("native_key") if isinstance(oid, dict) and isinstance(oid.get("native_key"), str) else "unknown"
         eff = head_field(o, "effect")
-        if isinstance(eff, str) and eff.strip():
+        has_effect = isinstance(eff, str) and bool(eff.strip())
+        if has_effect:
             effects.append(eff)
         subj = head_field(o, "subject")
         if isinstance(subj, dict) and subj.get("object_type") == "intent":
@@ -1358,6 +1359,11 @@ def task_dir_exclusions():
             if d:
                 excluded_dirs.add(d)
             else:
+                unresolved.append(hkey)
+        elif subj is None or (isinstance(subj, dict) and subj.get("object_type") == "host"):
+            # Standing program-wide (subject absent) or host-wide hold: enforced via `effect_matches`
+            # on every candidate directory when `effect` is non-empty; fail closed if `effect` is empty.
+            if not has_effect:
                 unresolved.append(hkey)
         else:
             unresolved.append(hkey)

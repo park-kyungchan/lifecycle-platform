@@ -872,29 +872,77 @@ json.dump(store, open(out, "w"))' "$work" "$t/store.json"
   { [ "$rc" -eq 2 ] && err_is store_unqualified && [ ! -s "$t/out" ]; } \
     && ok "task-dirs: unqualified store answer refuses store_unqualified (exit 2)" || bad "task-dirs unqualified rc=$rc $(cat "$t/err")"
 
-  # plan lists unresolved hold h-effect and selects ONLY eligible-old and eligible-git
-  reset
-  AP_ARCHIVE_WORK=$work AP_ARCHIVE_PROC=$t/proc-td AP_ARCHIVE_STATE=$td_state run plan task-dirs
-  local td_plan; td_plan=$(out)
-  { [ "$rc" -eq 0 ] && [ "$(js "$td_plan" 'r["class"]')" = task-dirs ] && [ "$(js "$td_plan" 'r["sessions"]')" = 2 ] \
-    && [ "$(js "$td_plan" 'r["links_skipped"]')" = 1 ] && [ "$(js "$td_plan" 'r["unresolved_holds"]')" = "['h-effect']" ] \
-    && [ ! -e "$td_state" ]; } \
-    && ok "task-dirs plan: selects only eligible-old and eligible-git (2 dirs, 1 link skipped), lists unresolved hold, read-only" || bad "task-dirs plan rc=$rc $td_plan $(cat "$t/err")"
-
-  # upload refuses holds_unresolved (exit 2) while h-effect is unresolved
-  reset
-  AP_ARCHIVE_WORK=$work AP_ARCHIVE_PROC=$t/proc-td AP_ARCHIVE_STATE=$td_state run upload task-dirs
-  { [ "$rc" -eq 2 ] && err_is holds_unresolved && [ ! -s "$t/out" ] && [ ! -e "$td_state/log.jsonl" ]; } \
-    && ok "task-dirs upload: refuses holds_unresolved (exit 2) before any write" || bad "task-dirs holds_unresolved rc=$rc $(cat "$t/err")"
-
-  # Resolve h-effect to an intent subject so upload can proceed while still protecting effect-protected
+  # plan lists standing holds with non-empty effect as resolved (unresolved_holds == []) while still excluding effect-protected
   python3 -I -c '
 import json, sys
 p = sys.argv[1]; s = json.load(open(p)); NS = {"instance": "vps://palantirkc", "account": "root"}
 v = lambda x: {"kind": "value", "value": x}
-s["intent"].append({"id": {"object_type": "intent", "namespace": NS, "native_key": "i-eff"}, "head": {"revision": "r1", "fields": {"status": v("met"), "directory": v(sys.argv[2] + "/effect-protected")}}})
-s["hold"][1]["head"]["fields"]["subject"] = v({"object_type": "intent", "namespace": NS, "native_key": "i-eff"})
-json.dump(s, open(p, "w"))' "$t/store.json" "$work"
+s["hold"].append({"id": {"object_type": "hold", "namespace": NS, "native_key": "h-host"},
+                  "head": {"revision": "r1", "fields": {"status": v("active"), "subject": v({"object_type": "host", "namespace": NS, "native_key": "vps"}), "effect": v("Change of the protected uncommitted edits (education-dc-gang-a AGENTS.md and README.md, agent-vps-operations AGENTS.md, custody and audit worktrees, /root/.hindsight-recovery)")}}})
+json.dump(s, open(p, "w"))' "$t/store.json"
+
+  # Verify effect_matches protects education-dc-gang-a and agent-vps-operations from the act-rq-ef1b89b7-style standing effect
+  python3 -I -c '
+import importlib.machinery, importlib.util, sys
+loader = importlib.machinery.SourceFileLoader("ap_archive", sys.argv[1])
+spec = importlib.util.spec_from_loader("ap_archive", loader)
+m = importlib.util.module_from_spec(spec); loader.exec_module(m)
+effs = ["Change of the protected uncommitted edits (education-dc-gang-a AGENTS.md and README.md, agent-vps-operations AGENTS.md, custody and audit worktrees, /root/.hindsight-recovery)"]
+assert m.effect_matches("education-dc-gang-a", "/root/workspace/work/education-dc-gang-a", effs)
+assert m.effect_matches("agent-vps-operations", "/root/workspace/work/agent-vps-operations", effs)
+assert not m.effect_matches("unrelated-dir", "/root/workspace/work/unrelated-dir", effs)
+' "$tool" \
+    && ok "task-dirs effect_matches: protects education-dc-gang-a and agent-vps-operations under standing hold effect" || bad "effect_matches failed"
+
+  reset
+  AP_ARCHIVE_WORK=$work AP_ARCHIVE_PROC=$t/proc-td AP_ARCHIVE_STATE=$td_state run plan task-dirs
+  local td_plan; td_plan=$(out)
+  { [ "$rc" -eq 0 ] && [ "$(js "$td_plan" 'r["class"]')" = task-dirs ] && [ "$(js "$td_plan" 'r["sessions"]')" = 2 ] \
+    && [ "$(js "$td_plan" 'r["links_skipped"]')" = 1 ] && [ "$(js "$td_plan" 'r["unresolved_holds"]')" = "[]" ] \
+    && [ ! -e "$td_state" ]; } \
+    && ok "task-dirs plan: selects only eligible-old and eligible-git (2 dirs, 1 link skipped), standing program/host holds resolved" || bad "task-dirs plan rc=$rc $td_plan $(cat "$t/err")"
+
+  # Standing hold with EMPTY effect STILL fails closed (holds_unresolved, exit 2)
+  python3 -I -c '
+import json, sys
+p = sys.argv[1]; s = json.load(open(p)); NS = {"instance": "vps://palantirkc", "account": "root"}
+v = lambda x: {"kind": "value", "value": x}
+s["hold"].append({"id": {"object_type": "hold", "namespace": NS, "native_key": "h-empty"},
+                  "head": {"revision": "r1", "fields": {"status": v("active"), "effect": v("   ")}}})
+json.dump(s, open(p, "w"))' "$t/store.json"
+  reset
+  AP_ARCHIVE_WORK=$work AP_ARCHIVE_PROC=$t/proc-td AP_ARCHIVE_STATE=$td_state run plan task-dirs
+  { [ "$rc" -eq 0 ] && [ "$(js "$(out)" 'r["unresolved_holds"]')" = "['h-empty']" ]; } \
+    && ok "task-dirs plan: standing hold with empty effect stays unresolved" || bad "task-dirs empty effect plan rc=$rc $(out) $(cat "$t/err")"
+  reset
+  AP_ARCHIVE_WORK=$work AP_ARCHIVE_PROC=$t/proc-td AP_ARCHIVE_STATE=$td_state run upload task-dirs
+  { [ "$rc" -eq 2 ] && err_is holds_unresolved && [ ! -s "$t/out" ] && [ ! -e "$td_state/log.jsonl" ]; } \
+    && ok "task-dirs upload: refuses holds_unresolved (exit 2) on empty-effect standing hold" || bad "task-dirs empty holds_unresolved rc=$rc $(cat "$t/err")"
+
+  # Unresolved intent hold (missing directory) STILL fails closed (holds_unresolved, exit 2)
+  python3 -I -c '
+import json, sys
+p = sys.argv[1]; s = json.load(open(p)); NS = {"instance": "vps://palantirkc", "account": "root"}
+v = lambda x: {"kind": "value", "value": x}
+s["hold"][-1] = {"id": {"object_type": "hold", "namespace": NS, "native_key": "h-missing-intent"},
+                 "head": {"revision": "r1", "fields": {"status": v("active"), "subject": v({"object_type": "intent", "namespace": NS, "native_key": "i-missing"}), "effect": v("missing intent")}}}
+json.dump(s, open(p, "w"))' "$t/store.json"
+  reset
+  AP_ARCHIVE_WORK=$work AP_ARCHIVE_PROC=$t/proc-td AP_ARCHIVE_STATE=$td_state run plan task-dirs
+  { [ "$rc" -eq 0 ] && [ "$(js "$(out)" 'r["unresolved_holds"]')" = "['h-missing-intent']" ]; } \
+    && ok "task-dirs plan: unresolved intent hold stays in unresolved_holds" || bad "task-dirs missing intent plan rc=$rc $(out) $(cat "$t/err")"
+  reset
+  AP_ARCHIVE_WORK=$work AP_ARCHIVE_PROC=$t/proc-td AP_ARCHIVE_STATE=$td_state run upload task-dirs
+  { [ "$rc" -eq 2 ] && err_is holds_unresolved && [ ! -s "$t/out" ] && [ ! -e "$td_state/log.jsonl" ]; } \
+    && ok "task-dirs upload: refuses holds_unresolved (exit 2) on unresolved intent hold" || bad "task-dirs missing intent holds_unresolved rc=$rc $(cat "$t/err")"
+
+  # Drop only the unresolved intent hold, keeping standing h-effect (subject=None) and h-host (subject=host):
+  # upload now proceeds while still excluding effect-protected!
+  python3 -I -c '
+import json, sys
+p = sys.argv[1]; s = json.load(open(p))
+s["hold"] = [h for h in s["hold"] if h["id"]["native_key"] != "h-missing-intent"]
+json.dump(s, open(p, "w"))' "$t/store.json"
 
   reset
   AP_ARCHIVE_WORK=$work AP_ARCHIVE_PROC=$t/proc-td AP_ARCHIVE_STATE=$td_state run upload task-dirs

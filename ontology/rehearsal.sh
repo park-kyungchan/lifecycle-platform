@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fast ont-sql v50 schema rehearsal for ontology/work.schema.json.
+# Fast ont-sql v54 schema rehearsal for ontology/work.schema.json.
 # Usage: bash ontology/rehearsal.sh /path/to/ont
 set -euo pipefail
 [[ $# == 1 ]] || { echo 'usage: rehearsal.sh /path/to/ont' >&2; exit 2; }
@@ -75,7 +75,7 @@ def created(res, kind):
     return next(e["id"] for e in res["edits"] if e["id"]["object_type"] == kind and e["change"] == "initial")
 
 
-# 1. Seed roles.json from deploy/roles.json and install work@53 into the fresh ont-sql store.
+# 1. Seed roles.json from deploy/roles.json and install work@54 into the fresh ont-sql store.
 roles_doc = json.loads(ROLES_SRC.read_text(encoding="utf-8"))["principals"]
 assert roles_doc["uid:970"] == ["rule"] and "rule" not in roles_doc["uid:0"], roles_doc
 all_roles = sorted(set(roles_doc["uid:0"]) | {"rule"})
@@ -86,12 +86,12 @@ if os.geteuid() != 0:
 (STORE / "roles.json").chmod(0o644)
 
 schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
-assert schema["version"] == 53, schema["version"]
+assert schema["version"] == 54, schema["version"]
 inst = ok(["schema", "install", str(SCHEMA)])
-assert inst["result"]["domain"] == "work" and inst["result"]["version"] == 53 and (STORE / "work.sqlite").is_file(), inst
+assert inst["result"]["domain"] == "work" and inst["result"]["version"] == 54 and (STORE / "work.sqlite").is_file(), inst
 
 desc = ok(["describe"])
-assert desc["schema"]["work"]["version"] == 53
+assert desc["schema"]["work"]["version"] == 54
 assert len(desc["result"]["object_types"]) == len(schema["object_types"])
 assert len(desc["result"]["action_types"]) == len(schema["action_types"])
 
@@ -318,7 +318,7 @@ apply("declare_trunk", "trunk-1", {"trunk": trunk_id, "repository": "owner/repo"
 merge_rev = created(apply("start_unit_review", "mrev-1", {
     "kind": "packet", "repository": "owner/repo", "pull_request": 42, "head": pr_head_sha,
     "model": "fixture-model", "effort": "high", "prompt": "/tmp/pm.md", "prompt_sha256": "d" * 64,
-    "round": 1, "family": "openai", "author_family": "anthropic",
+    "intent": intent_id, "round": 1, "family": "openai", "author_family": "anthropic",
 }, role="dispatch"), "review")
 apply("close_unit_review", "mrev-1-close", {
     "review": merge_rev, "verdict": "accept", "report": "/tmp/rm.md", "report_sha256": "e" * 64,
@@ -474,6 +474,8 @@ for idx, missing in enumerate(["pull_request", "family", "author_family", "runti
 def admission_review(tag, pr, head, family, author_family, admitted):
     p = {"kind": "packet", "repository": "owner/repo", "pull_request": pr, "head": head,
          "model": "fixture-model", "effort": "high", "prompt": f"/tmp/{tag}.md", "prompt_sha256": "d" * 64, "round": 1}
+    if author_family != "dependabot":
+        p["intent"] = intent_id
     for name, value in [("family", family), ("author_family", author_family), ("same_family_admitted", admitted)]:
         if value is not None:
             p[name] = value
@@ -1021,7 +1023,35 @@ def before_53(s):
     return b
 
 
-schema_52 = before_53(schema)
+def before_54(s):
+    b = json.loads(json.dumps(s))
+    b["version"] = 53
+    for c in b["action_types"]["start_unit_review"]["submission_criteria"]:
+        if c["code"] == "subject_required":
+            c["message"] = "A review of kind page names its unit, one of kind plan its intent."
+            c["none"] = c["none"][:2]
+    for c in b["action_types"]["close_unit_review"]["submission_criteria"]:
+        if c["code"] == "session_required":
+            c["message"] = "A review of a unit names the session that closes it."
+            c["none"] = [{"all": [{"present": "$unit"}, {"none": [{"present": "$session"}]}]}]
+    b["object_types"]["run"]["properties"].pop("trace_id", None)
+    b["action_types"]["start_run"]["parameters"].pop("trace_id", None)
+    b["action_types"]["start_run"]["rules"][0]["set"].pop("trace_id", None)
+    for k in ("effort", "settled_usd_micros", "trace_id"):
+        b["action_types"]["record_session"]["parameters"].pop(k, None)
+        b["action_types"]["record_session"]["rules"][0]["set"].pop(k, None)
+    for k in ("effort", "settled_usd_micros"):
+        b["action_types"]["extend_session"]["parameters"].pop(k, None)
+        b["action_types"]["extend_session"]["rules"][0]["set"].pop(k, None)
+    sql = b["functions"]["sql_cost_by_role"]["sql"]
+    b["functions"]["sql_cost_by_role"]["sql"] = sql.replace(">= substr(:since, 1, 10))", ">= :since)").replace("<= substr(:until, 1, 10))", "<= :until)")
+    return b
+
+
+schema_53 = before_54(schema)
+schema_53_text = json.dumps(schema_53, indent=1, ensure_ascii=False) + "\n"
+assert hashlib.sha256(schema_53_text.encode()).hexdigest() == "14917743e6dc7f6da9d7926da557b8a88a6dddc2b6b0095634b6b9a995288253"
+schema_52 = before_53(schema_53)
 schema_52_text = json.dumps(schema_52, indent=1, ensure_ascii=False) + "\n"
 assert hashlib.sha256(schema_52_text.encode()).hexdigest() == "6e674af9266badaad6d0288c7b2c2461c06907f7b055a77e6741b21bc4813287"
 schema_51 = before_52(schema_52)
@@ -1586,14 +1616,23 @@ inst_52 = ok(["schema", "install", str(SCHEMA_52)])["result"]
 assert inst_52["version"] == 52 and inst_52["breaking"] is False, inst_52
 assert migrate(51, 52)[:2] == (0, {"carried": 0, "already": 0, "without_role": 0})
 assert ok(["describe"])["schema"]["work"]["version"] == 52
-plan_53 = ok(["schema", "plan", str(SCHEMA)])
+SCHEMA_53 = STORE.parent / "work53.schema.json"
+SCHEMA_53.write_text(schema_53_text, encoding="utf-8")
+plan_53 = ok(["schema", "plan", str(SCHEMA_53)])
 assert plan_53["from"]["version"] == 52 and plan_53["to"]["version"] == 53 and plan_53["breaking"] is False and plan_53["uncovered"] == [], plan_53
 assert all(c["breaking"] is False and c["heads"] == 0 for c in plan_53["changes"]), plan_53
-inst_53 = ok(["schema", "install", str(SCHEMA)])["result"]
+inst_53 = ok(["schema", "install", str(SCHEMA_53)])["result"]
 assert inst_53["version"] == 53 and inst_53["breaking"] is False, inst_53
 assert migrate(52, 53)[:2] == (0, {"carried": 0, "already": 0, "without_role": 0})
-assert migrate(53, 54)[:2] == (2, {"status": "unknown_pair"})
 assert ok(["describe"])["schema"]["work"]["version"] == 53
+plan_54 = ok(["schema", "plan", str(SCHEMA)])
+assert plan_54["from"]["version"] == 53 and plan_54["to"]["version"] == 54 and plan_54["breaking"] is False and plan_54["uncovered"] == [], plan_54
+assert all(c["breaking"] is False and c["heads"] == 0 for c in plan_54["changes"]), plan_54
+inst_54 = ok(["schema", "install", str(SCHEMA)])["result"]
+assert inst_54["version"] == 54 and inst_54["breaking"] is False, inst_54
+assert migrate(53, 54)[:2] == (0, {"carried": 0, "already": 0, "without_role": 0})
+assert migrate(54, 55)[:2] == (2, {"status": "unknown_pair"})
+assert ok(["describe"])["schema"]["work"]["version"] == 54
 assert {k: fields_of(oid("unit", k)) for k in rows_49} == rows_49, rows_49
 assert not set(HANDOVER_50) & set(fields_of(wave_x)), fields_of(wave_x)
 
@@ -1972,4 +2011,78 @@ if os.geteuid() == 0:
     as_role("rule", "record_service_pass", "rule-ref-rsp", sp_body("ap-deliver.service", NOW, NOW + 1, NOW + 300, "ok", [sp_member("a", "ok")]), "not_granted")
 
 print("v53 ont-sql rehearsal: ok")
+
+# 30. work@54: G1 review lineage + additive telemetry hooks + sql_cost_by_role RFC3339 bounds.
+g1_base = {"model": "fixture-model", "effort": "high", "prompt": "/tmp/g1.md", "prompt_sha256": "d" * 64, "round": 1}
+for kind_unlinked in ("packet", "integrated", "integration", "design"):
+    refused(["action", "apply", "--client", "rehearsal"], "submission_criteria", now=tick(), failed="subject_required",
+            body={"action_type": "start_unit_review", "request_id": f"g1-unlinked-{kind_unlinked}", "agent": "rehearsal",
+                  "session": "rehearsal-dispatch", "role": "dispatch",
+                  "parameters": dict(g1_base, kind=kind_unlinked, head="a" * 40, author_family="anthropic")})
+
+# Dependabot packet review without unit/intent is accepted.
+g1_dep = created(apply("start_unit_review", "g1-dep-start",
+                       dict(g1_base, kind="packet", head="b" * 40, repository="owner/repo", pull_request=540,
+                            family="openai", author_family="dependabot"), role="dispatch"), "review")
+apply("close_unit_review", "g1-dep-close", {"review": g1_dep, "verdict": "accept", "report": "/tmp/g1-dep.md",
+                                            "report_sha256": "e" * 64}, role="dispatch")
+
+# Intent-only packet review: accepted on start; close without session refused for accept, accepted for abandoned and with session.
+g1_int_1 = created(apply("start_unit_review", "g1-int-1",
+                         dict(g1_base, kind="packet", head="c" * 39 + "1", intent=intent_x), role="dispatch"), "review")
+refused(["action", "apply", "--client", "rehearsal"], "submission_criteria", now=tick(), failed="session_required",
+        body={"action_type": "close_unit_review", "request_id": "g1-int-1-nosess", "agent": "rehearsal",
+              "session": "rehearsal-dispatch", "role": "dispatch",
+              "parameters": {"review": g1_int_1, "verdict": "accept", "report": "/tmp/g1-i1.md", "report_sha256": "e" * 64}})
+apply("close_unit_review", "g1-int-1-ok", {"review": g1_int_1, "verdict": "accept", "report": "/tmp/g1-i1.md",
+                                           "report_sha256": "e" * 64, "session": "g1-reviewer"}, role="dispatch")
+
+g1_int_2 = created(apply("start_unit_review", "g1-int-2",
+                         dict(g1_base, kind="packet", head="c" * 39 + "2", intent=intent_x), role="dispatch"), "review")
+apply("close_unit_review", "g1-int-2-abn", {"review": g1_int_2, "verdict": "abandoned"}, role="dispatch")
+
+# Unit-linked packet review: writer_cannot_review and session_required enforced on non-abandoned close; abandoned unobstructed.
+g1_u = wave_unit("g1-unit", "plain", wave_n=8)
+apply("record_head", "g1-unit-head", {"unit": g1_u, "head": "c" * 39 + "3", "writers": ["g1-writer"]}, role="dispatch")
+g1_ur = created(apply("start_unit_review", "g1-ur-1",
+                      dict(g1_base, kind="packet", head="c" * 39 + "3", unit=g1_u), role="dispatch"), "review")
+refused(["action", "apply", "--client", "rehearsal"], "submission_criteria", now=tick(), failed="session_required",
+        body={"action_type": "close_unit_review", "request_id": "g1-ur-nosess", "agent": "rehearsal",
+              "session": "rehearsal-dispatch", "role": "dispatch",
+              "parameters": {"review": g1_ur, "verdict": "accept", "unit": g1_u, "report": "/tmp/g1-u.md", "report_sha256": "e" * 64}})
+refused(["action", "apply", "--client", "rehearsal"], "submission_criteria", now=tick(), failed="writer_cannot_review",
+        body={"action_type": "close_unit_review", "request_id": "g1-ur-writer", "agent": "rehearsal",
+              "session": "rehearsal-dispatch", "role": "dispatch",
+              "parameters": {"review": g1_ur, "verdict": "accept", "unit": g1_u, "session": "g1-writer",
+                             "report": "/tmp/g1-u.md", "report_sha256": "e" * 64}})
+apply("close_unit_review", "g1-ur-abn", {"review": g1_ur, "verdict": "abandoned", "unit": g1_u}, role="dispatch")
+
+# Additive telemetry hooks: start_run.trace_id, record_session.{effort,settled_usd_micros,trace_id}, extend_session.{effort,settled_usd_micros}.
+t_run = created(apply("start_run", "g1-tel-start", {
+    "role": "implementer", "runtime": "claude", "model": "fixture-model", "trace_id": "trace-start-1"
+}, role="dispatch"), "run")
+assert fields_of(t_run)["trace_id"] == "trace-start-1", fields_of(t_run)
+
+t_now = utc(NOW - 60)
+t_end = utc(NOW - 30)
+t_end2 = utc(NOW - 10)
+s_run = created(apply("record_session", "g1-tel-rec", {
+    "session": "sess-tel-54", "role": "lead", "runtime": "claude", "model": "fixture-model",
+    "started_at": t_now, "ended_at": t_end, "effort": "medium", "settled_usd_micros": 1250000, "trace_id": "trace-sess-1"
+}, role="measure"), "run")
+sf = fields_of(s_run)
+assert sf["effort"] == "medium" and sf["settled_usd_micros"] == 1250000 and sf["trace_id"] == "trace-sess-1", sf
+apply("extend_session", "g1-tel-ext", {
+    "run": s_run, "ended_at": t_end2, "effort": "high", "settled_usd_micros": 2500000
+}, role="measure")
+sf2 = fields_of(s_run)
+assert sf2["effort"] == "high" and sf2["settled_usd_micros"] == 2500000 and sf2["trace_id"] == "trace-sess-1", sf2
+
+# sql_cost_by_role: YYYY-MM-DD and RFC3339 bounds return identical results.
+t_day = t_now[:10]
+c_day = fn("sql_cost_by_role", {"since": t_day, "until": t_day}, "lead")
+c_rfc = fn("sql_cost_by_role", {"since": t_day + "T00:00:00Z", "until": t_day + "T23:59:59Z"}, "lead")
+assert c_day == c_rfc and any(r["role"] == "lead" and r["usd"] == "2.500000" for r in c_day), (c_day, c_rfc)
+
+print("v54 ont-sql rehearsal: ok")
 PY
