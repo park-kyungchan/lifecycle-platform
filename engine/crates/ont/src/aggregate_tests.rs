@@ -172,7 +172,7 @@ fn search_page_loads_in_one_batch() {
             };
             for (limit, scan_limit, pages) in [
                 (1000, SCAN_LIMIT, vec![256, 44]),
-                (10, SCAN_LIMIT, vec![256]),
+                (10, SCAN_LIMIT, vec![10]),
                 (1000, 20, vec![20]),
             ] {
                 let batches = Batches {

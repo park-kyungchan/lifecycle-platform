@@ -640,7 +640,12 @@ impl StoreBackend for PgStore {
     }
     fn snapshot(&self, domain: &str) -> Result<PgSnapshot, Refusal> {
         let d = self.check_domain(domain)?;
-        PgSnapshot::begin(&self.config, &d, self.set.pin(domain))
+        let object_types = self
+            .set
+            .schema(domain)
+            .map(|s| s.object_types.keys().cloned().collect())
+            .unwrap_or_default();
+        PgSnapshot::begin(&self.config, &d, self.set.pin(domain), object_types)
     }
     fn write<T>(
         &mut self,
@@ -700,6 +705,7 @@ impl StoreBackend for PgStore {
 /// (avoiding `clippy::large_enum_variant`).
 struct SelectMemo {
     pin: Option<SchemaPin>,
+    object_types: BTreeSet<String>,
     cache: RefCell<SelectCache>,
 }
 
@@ -738,6 +744,7 @@ impl PgSnapshot {
         config: &PgStoreConfig,
         domain: &PgDomain,
         pin: Option<&SchemaPin>,
+        object_types: BTreeSet<String>,
     ) -> Result<Self, Refusal> {
         let mut conn = PgConn::connect(&config.wire).map_err(pg)?;
         let schema_q = quoted(&domain.pg_schema);
@@ -750,6 +757,7 @@ impl PgSnapshot {
             schema_q,
             memo: Box::new(SelectMemo {
                 pin: pin.cloned(),
+                object_types,
                 cache: RefCell::new(SelectCache::default()),
             }),
             select_timeout_ms: config.select_timeout_ms,
@@ -771,6 +779,7 @@ impl PgSnapshot {
             pg_schema: &self.pg_schema,
             s: &self.schema_q,
             pin: self.memo.pin.as_ref(),
+            known_types: KnownTypes::Set(&self.memo.object_types),
             select_cache: &self.memo.cache,
             select_timeout_ms: self.select_timeout_ms,
         }
@@ -804,6 +813,19 @@ impl std::fmt::Debug for PgWrite<'_> {
     }
 }
 
+enum KnownTypes<'a> {
+    Set(&'a BTreeSet<String>),
+    Map(&'a BTreeMap<String, ont_core::schema::ObjectType>),
+}
+impl KnownTypes<'_> {
+    fn contains(&self, name: &str) -> bool {
+        match self {
+            Self::Set(s) => s.contains(name),
+            Self::Map(m) => m.contains_key(name),
+        }
+    }
+}
+
 /// The reads of one connection (a snapshot's or a write's).
 struct Reader<'a> {
     conn: &'a RefCell<PgConn>,
@@ -811,6 +833,7 @@ struct Reader<'a> {
     pg_schema: &'a str,
     s: &'a str,
     pin: Option<&'a SchemaPin>,
+    known_types: KnownTypes<'a>,
     select_cache: &'a RefCell<SelectCache>,
     select_timeout_ms: u64,
 }
@@ -920,9 +943,11 @@ impl Reader<'_> {
     }
 
     /// The heads of `keys` with their history rows in one extended query
-    /// (`specs/ont/store-pg.md` R31): the pairs as two `text[]` parameters,
-    /// unnested with their ordinality and joined to `heads`, `history` and
-    /// `schema_installs`; each row decoded as `head` then `head_row`.
+    /// (`specs/ont/store-pg.md` R31): when every pair names one installed
+    /// object type, `unnest($2::text[]) WITH ORDINALITY` joins its partition
+    /// `heads_t_<type>` directly with `hd.type=$1` (avoiding 23-partition
+    /// parent planning); otherwise the pairs go as two `text[]` parameters
+    /// joined to `heads`. Each row decodes as `head` then `head_row`.
     fn heads_by_keys(&self, keys: &[(&str, &str)]) -> Result<Vec<HeadWithRow>, Refusal> {
         if keys.len() > HEADS_BY_KEYS_MAX {
             return Err(refusal("limit_too_large"));
@@ -930,22 +955,44 @@ impl Reader<'_> {
         if keys.is_empty() {
             return Ok(Vec::new());
         }
-        let types: Vec<&str> = keys.iter().map(|(t, _)| *t).collect();
         let names: Vec<&str> = keys.iter().map(|(_, k)| *k).collect();
         let s = self.s;
-        let rows = self.qp(
-            &format!(
-                "SELECT k.i,hd.fields::text,hd.revision,hd.sequence,hd.scope,hd.retracted,\
-                 h.sequence,h.type,h.key,h.revision,h.source_revision,h.observed_at,h.fresh_until,\
-                 h.change,h.supersedes,h.coverage,h.fields::text,h.lineage,h.ingested_at,\
-                 h.schema_version,si.sha256 \
-                 FROM unnest($1::text[],$2::text[]) WITH ORDINALITY AS k(t,ky,i) \
-                 JOIN {s}.heads hd ON hd.type=k.t AND hd.key=k.ky \
-                 LEFT JOIN {s}.history h ON h.sequence=hd.sequence \
-                 LEFT JOIN {s}.schema_installs si ON si.version=h.schema_version"
-            ),
-            &[PgParam::text_array(&types), PgParam::text_array(&names)],
-        )?;
+        let single_type = keys.first().map(|(t, _)| *t).filter(|t| {
+            valid_name(t)
+                && self.known_types.contains(t)
+                && keys.iter().all(|(other, _)| other == t)
+        });
+        let rows = if let Some(object_type) = single_type {
+            let part = quoted(&pg_ident(&format!("heads_t_{object_type}")));
+            self.qp(
+                &format!(
+                    "SELECT k.i,hd.fields::text,hd.revision,hd.sequence,hd.scope,hd.retracted,\
+                     h.sequence,h.type,h.key,h.revision,h.source_revision,h.observed_at,h.fresh_until,\
+                     h.change,h.supersedes,h.coverage,h.fields::text,h.lineage,h.ingested_at,\
+                     h.schema_version,si.sha256 \
+                     FROM unnest($2::text[]) WITH ORDINALITY AS k(ky,i) \
+                     JOIN {s}.{part} hd ON hd.type=$1 AND hd.key=k.ky \
+                     LEFT JOIN {s}.history h ON h.sequence=hd.sequence \
+                     LEFT JOIN {s}.schema_installs si ON si.version=h.schema_version"
+                ),
+                &[PgParam::text(object_type), PgParam::text_array(&names)],
+            )?
+        } else {
+            let types: Vec<&str> = keys.iter().map(|(t, _)| *t).collect();
+            self.qp(
+                &format!(
+                    "SELECT k.i,hd.fields::text,hd.revision,hd.sequence,hd.scope,hd.retracted,\
+                     h.sequence,h.type,h.key,h.revision,h.source_revision,h.observed_at,h.fresh_until,\
+                     h.change,h.supersedes,h.coverage,h.fields::text,h.lineage,h.ingested_at,\
+                     h.schema_version,si.sha256 \
+                     FROM unnest($1::text[],$2::text[]) WITH ORDINALITY AS k(t,ky,i) \
+                     JOIN {s}.heads hd ON hd.type=k.t AND hd.key=k.ky \
+                     LEFT JOIN {s}.history h ON h.sequence=hd.sequence \
+                     LEFT JOIN {s}.schema_installs si ON si.version=h.schema_version"
+                ),
+                &[PgParam::text_array(&types), PgParam::text_array(&names)],
+            )?
+        };
         let mut slots: Vec<Option<HeadWithRow>> = (0..keys.len()).map(|_| None).collect();
         for r in &rows.rows {
             let at = int(r, 0)
@@ -1016,9 +1063,17 @@ impl Reader<'_> {
         limit: usize,
     ) -> Result<Vec<HeadAccess>, Refusal> {
         let s = self.s;
+        let table = if valid_name(object_type) && self.known_types.contains(object_type) {
+            format!(
+                "{s}.{}",
+                quoted(&pg_ident(&format!("heads_t_{object_type}")))
+            )
+        } else {
+            format!("{s}.heads")
+        };
         let rows = match after_key {
             Some(after) => self.qp(
-                &format!("SELECT key,scope,retracted FROM {s}.heads WHERE type=$1 AND key>$2 ORDER BY key LIMIT $3"),
+                &format!("SELECT key,scope,retracted FROM {table} WHERE type=$1 AND key>$2 ORDER BY key LIMIT $3"),
                 &[
                     PgParam::text(object_type),
                     PgParam::text(after),
@@ -1026,7 +1081,7 @@ impl Reader<'_> {
                 ],
             )?,
             None => self.qp(
-                &format!("SELECT key,scope,retracted FROM {s}.heads WHERE type=$1 ORDER BY key LIMIT $2"),
+                &format!("SELECT key,scope,retracted FROM {table} WHERE type=$1 ORDER BY key LIMIT $2"),
                 &[PgParam::text(object_type), PgParam::int8(limit_i64(limit))],
             )?,
         };
@@ -1063,22 +1118,26 @@ impl Reader<'_> {
             return Err(failure());
         }
         let s = self.s;
-        let view = quoted(&pg_ident(&format!("object_{object_type}")));
         let part = quoted(&pg_ident(&format!("heads_t_{object_type}")));
         let head = format!(
-            "SELECT o._key, o._scope, hd.fields::text, hi.coverage, hi.fresh_until, hi.schema_version, si.sha256 \
-             FROM {s}.{view} o JOIN {s}.{part} hd ON hd.key=o._key \
-             JOIN {s}.history hi ON hi.sequence=o._sequence \
-             JOIN {s}.schema_installs si ON si.version=hi.schema_version"
+            "SELECT hd.key, hd.scope, hd.fields::text, hi.coverage, hi.fresh_until, hi.schema_version, si.sha256 \
+             FROM {s}.{part} hd \
+             JOIN {s}.history hi ON hi.sequence=hd.sequence \
+             JOIN {s}.schema_installs si ON si.version=hi.schema_version \
+             WHERE hd.type=$1 AND NOT hd.retracted"
         );
         let rows = match after_key {
             Some(after) => self.qp(
-                &format!("{head} WHERE o._key > $1 ORDER BY o._key LIMIT $2"),
-                &[PgParam::text(after), PgParam::int8(limit_i64(limit))],
+                &format!("{head} AND hd.key > $2 ORDER BY hd.key LIMIT $3"),
+                &[
+                    PgParam::text(object_type),
+                    PgParam::text(after),
+                    PgParam::int8(limit_i64(limit)),
+                ],
             )?,
             None => self.qp(
-                &format!("{head} ORDER BY o._key LIMIT $1"),
-                &[PgParam::int8(limit_i64(limit))],
+                &format!("{head} ORDER BY hd.key LIMIT $2"),
+                &[PgParam::text(object_type), PgParam::int8(limit_i64(limit))],
             )?,
         };
         rows.rows
@@ -1693,6 +1752,7 @@ impl<'a> PgWrite<'a> {
             pg_schema: self.pg_schema,
             s: &self.schema_q,
             pin: Some(self.pin),
+            known_types: KnownTypes::Map(&self.schema.object_types),
             select_cache: &self.select_cache,
             select_timeout_ms: self.select_timeout_ms,
         }
@@ -2140,7 +2200,12 @@ impl DomainWrite for PgWrite<'_> {
         let Some(configured) = self.config.domain(domain) else {
             return Err(refusal("unknown_domain"));
         };
-        PgSnapshot::begin(self.config, configured, Some(pin))
+        let object_types = self
+            .set
+            .schema(domain)
+            .map(|s| s.object_types.keys().cloned().collect())
+            .unwrap_or_default();
+        PgSnapshot::begin(self.config, configured, Some(pin), object_types)
     }
 }
 

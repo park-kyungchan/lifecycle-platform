@@ -1193,6 +1193,102 @@ fn where_pins_pk(t: &[Tok], ws: usize, we: usize, eff: &str) -> bool {
     pinned
 }
 
+/// Property names of `object_<T>` declared as `PropertyType::Ref(_)` (each
+/// receives an `idx_ont_<T>_<prop>_nk` partial expression index per R11).
+fn indexed_ref_cols(schema: &Schema, view: &str) -> BTreeSet<String> {
+    let Some(ty_name) = view.strip_prefix("object_") else {
+        return BTreeSet::new();
+    };
+    let Some(obj) = schema.object_types.get(ty_name) else {
+        return BTreeSet::new();
+    };
+    obj.properties
+        .iter()
+        .filter(|(_, def)| matches!(def.ty, PropertyType::Ref(_)))
+        .map(|(prop, _)| prop.clone())
+        .collect()
+}
+
+/// Whether a WHERE span has a standalone top-level conjunctive
+/// `json_extract(<eff>.<ref_prop>, '$.native_key') = <param|literal>` predicate
+/// (with no top-level `OR` outside parentheses/`CASE`), matching an
+/// `idx_ont_<T>_<ref_prop>_nk` index.
+fn where_pins_ref_nk(
+    t: &[Tok],
+    ws: usize,
+    we: usize,
+    eff: &str,
+    ref_props: &BTreeSet<String>,
+) -> bool {
+    let mut i = ws;
+    let mut depth = 0usize;
+    let mut case_depth = 0usize;
+    let mut pinned = false;
+    while i < we {
+        let Some(tok) = t.get(i) else { break };
+        match tok {
+            Tok::Punct(p) if p == "(" => {
+                depth += 1;
+                i += 1;
+                continue;
+            }
+            Tok::Punct(p) if p == ")" => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+                continue;
+            }
+            Tok::Word(w) if depth == 0 => {
+                let lw = w.to_ascii_lowercase();
+                if lw == "case" {
+                    case_depth += 1;
+                    i += 1;
+                    continue;
+                }
+                if lw == "end" {
+                    case_depth = case_depth.saturating_sub(1);
+                    i += 1;
+                    continue;
+                }
+                if case_depth == 0 && lw == "or" {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        if depth == 0 && case_depth == 0 && word(t, Some(i)).as_deref() == Some("json_extract") {
+            let before = prev_sig_from(t, i, ws);
+            let before_ok = before.is_none() || word(t, before).as_deref() == Some("and");
+            if before_ok
+                && let Some(open) = sig_before(t, i + 1, we)
+                && is_punct(t, Some(open), "(")
+                && let Some(alias_i) = sig_before(t, open + 1, we)
+                && name_at(t, Some(alias_i)).as_deref() == Some(eff)
+                && let Some(dot) = sig_before(t, alias_i + 1, we)
+                && is_punct(t, Some(dot), ".")
+                && let Some(col_i) = sig_before(t, dot + 1, we)
+                && name_at(t, Some(col_i)).is_some_and(|c| ref_props.contains(&c))
+                && let Some(comma) = sig_before(t, col_i + 1, we)
+                && is_punct(t, Some(comma), ",")
+                && let Some(path_i) = sig_before(t, comma + 1, we)
+                && matches!(t.get(path_i), Some(Tok::Str(p)) if p == "$.native_key")
+                && let Some(close_i) = sig_before(t, path_i + 1, we)
+                && is_punct(t, Some(close_i), ")")
+                && let Some(op) = sig_before(t, close_i + 1, we)
+                && (is_punct(t, Some(op), "=") || is_punct(t, Some(op), "=="))
+                && let Some(rhs) = sig_before(t, op + 1, we)
+                && matches!(t.get(rhs), Some(Tok::Param(_) | Tok::Str(_) | Tok::Num(_)))
+            {
+                let after = sig_before(t, rhs + 1, we);
+                if after.is_none() || word(t, after).as_deref() == Some("and") {
+                    pinned = true;
+                }
+            }
+        }
+        i += 1;
+    }
+    pinned
+}
+
 fn resolve_alias(
     scopes: &[ScopeInfo],
     mut scope: usize,
@@ -1425,9 +1521,13 @@ fn plan_view_ctes(schema: &Schema, t: &[Tok], skip_hoist: &BTreeSet<usize>) -> C
         if is_expr_subquery(occ.scope)
             && let Some(spans) = scopes[occ.scope].wheres.get(&occ.branch)
         {
-            occ.is_pk_pinned = spans
-                .iter()
-                .any(|&(ws, we)| where_pins_pk(t, ws, we, &occ.eff));
+            let ref_props = indexed_ref_cols(schema, &occ.view);
+            occ.is_pk_pinned = spans.iter().any(|&(ws, we)| {
+                where_pins_pk(t, ws, we, &occ.eff)
+                    || (!scopes[occ.scope].correlated
+                        && !ref_props.is_empty()
+                        && where_pins_ref_nk(t, ws, we, &occ.eff, &ref_props))
+            });
         }
     }
 

@@ -251,12 +251,13 @@ fn owner_rights_views() {
         "CREATE VIEW \"ont_desk\".\"object_desk_task\" WITH (security_invoker = false) AS SELECT key AS _key, revision AS _revision, sequence AS _sequence, scope AS _scope, \
 CAST((fields #>> '{due,value}') AS bigint) AS \"due\", (fields #> '{helpers,value}') AS \"helpers\", CAST((fields #>> '{minutes,value}') AS bigint) AS \"minutes\", \
 (fields #> '{owner,value}') AS \"owner\", ((fields #>> '{status,value}') COLLATE \"C\") AS \"status\", ((fields #>> '{title,value}') COLLATE \"C\") AS \"title\", \
-CAST(CAST((fields #>> '{urgent,value}') AS boolean) AS integer) AS \"urgent\" FROM \"ont_desk\".\"heads_t_desk_task\" WHERE NOT retracted"
+CAST(CAST((fields #>> '{urgent,value}') AS boolean) AS integer) AS \"urgent\" FROM \"ont_desk\".\"heads_t_desk_task\" WHERE type = 'desk_task' AND NOT retracted"
     );
     let one = find(&ddl, "CREATE VIEW \"ont_desk\".\"link_task_owner\"");
     assert!(
-        one.contains("FROM \"ont_desk\".\"heads_t_desk_task\" WHERE NOT retracted")
-            && one.contains("fields #>> '{owner,value,object_type}' AS _to_type")
+        one.contains(
+            "FROM \"ont_desk\".\"heads_t_desk_task\" WHERE type = 'desk_task' AND NOT retracted"
+        ) && one.contains("fields #>> '{owner,value,object_type}' AS _to_type")
             && one.contains("jsonb_typeof(fields #> '{owner,value}') = 'object'")
     );
     let many = find(&ddl, "CREATE VIEW \"ont_desk\".\"link_task_helpers\"");
@@ -265,7 +266,7 @@ CAST(CAST((fields #>> '{urgent,value}') AS boolean) AS integer) AS \"urgent\" FR
             "FROM \"ont_desk\".\"heads_t_desk_task\" AS h CROSS JOIN LATERAL jsonb_array_elements("
         ) && many.contains("j.value #>> '{native_key}' AS _to_key")
     );
-    assert!(many.contains("WHERE NOT h.retracted"));
+    assert!(many.contains("WHERE h.type = 'desk_task' AND NOT h.retracted"));
     for s in ddl.iter().filter(|s| s.starts_with("CREATE VIEW")) {
         assert!(s.contains("WITH (security_invoker = false)"));
     }
@@ -438,16 +439,17 @@ fn masked_sha256(schema: &Schema, pg: &str, reader: Option<&str>) -> String {
 // spec: specs/ont/store-pg.md#R11
 #[test]
 fn statements_other_than_statistics_and_cleanup_are_unchanged() {
-    // Pinned on the R11 DDL (LIST-partitioned heads, guarded lz4 fields DO
+    // Pinned on the R11/R12 DDL (LIST-partitioned heads, guarded lz4 fields DO
     // blocks, per-partition indexes including Ref `_nk`, stat comment tag,
-    // Option B views over heads_t_<type>, and partition revoke DO block).
+    // Option B views over heads_t_<type> with `type = '<type>' AND NOT retracted`,
+    // and partition revoke DO block).
     let with_reader = masked_sha256(&desk(), "ont_desk", Some("ont_reader"));
     let without = masked_sha256(&desk(), "ont_desk", None);
     assert_eq!(
         (with_reader.as_str(), without.as_str()),
         (
-            "da981c9580e458524df05f310fe6508a8beb42a1ae92d8e94d407e6bcd278db0",
-            "167ba019f3636e438c08ea5b330981d57b78db4daff91ae696d0499246ebcbcc"
+            "2d28adf54a4feee1342e76a900c899902de3993d55dd44d9d366161dcbc8b168",
+            "daa6bc46973633352a6fc8652064774057b621e893ee1b1f13ec631cbf682e64"
         )
     );
 }
@@ -533,7 +535,9 @@ fn default_type_name_does_not_collide_with_default_partition() {
         "CREATE TABLE IF NOT EXISTS \"ont_desk\".\"heads_t_default\" PARTITION OF \"ont_desk\".heads FOR VALUES IN ('default')",
     );
     let view = find(&ddl, "CREATE VIEW \"ont_desk\".\"object_default\"");
-    assert!(view.contains("FROM \"ont_desk\".\"heads_t_default\" WHERE NOT retracted"));
+    assert!(view.contains(
+        "FROM \"ont_desk\".\"heads_t_default\" WHERE type = 'default' AND NOT retracted"
+    ));
     // Removed types keep their partitions: cleanup never emits DROP TABLE.
     let v2 = json!({"format":"ontology-schema/v1","domain":"desk","version":2,
         "namespace":{"instance":"test","account":"root"},
