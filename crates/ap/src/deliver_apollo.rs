@@ -583,7 +583,10 @@ fn probe_pg_ddl_for_plan() -> Option<Value> {
         }
     }
     let corpus_bin = format!("{ont_dir}/ont-pg-corpus");
-    let corpus_cap = match std::process::Command::new(&corpus_bin).arg("help").output() {
+    let corpus_cap = match std::process::Command::new("timeout")
+        .args(["10", &corpus_bin, "help"])
+        .output()
+    {
         Ok(out) => crate::deliver::classify_corpus_help(
             out.status.code(),
             &String::from_utf8_lossy(&out.stdout),

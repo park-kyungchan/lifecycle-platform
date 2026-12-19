@@ -2289,7 +2289,7 @@ pub(crate) enum CorpusDdlCap {
 }
 
 pub(crate) fn classify_corpus_help(exit: Option<i32>, stdout: &str, stderr: &str) -> CorpusDdlCap {
-    if exit == Some(0) && stdout.contains("check-ddl") {
+    if exit == Some(0) && stdout.contains("check-ddl") && stderr.trim().is_empty() {
         CorpusDdlCap::Ready
     } else if exit == Some(2)
         && stdout.is_empty()
@@ -2336,7 +2336,16 @@ fn pg_ddl_step(s: &mut impl System, c: &mut Call, stage: PgDdlStage) -> Step<PgD
     let mut any_held = false;
     for spec in &domains {
         if spec.domain == "corpus" {
-            match corpus_ddl_capability(s, c) {
+            let mut cap = corpus_ddl_capability(s, c);
+            if !matches!(cap, CorpusDdlCap::Ready)
+                && c.r.get("rollback").is_none()
+                && let Some(tip) = c.rec["tip"].as_str().map(str::to_owned)
+                && hex40(&tip)
+            {
+                ont_pg_corpus(s, c, &tip);
+                cap = corpus_ddl_capability(s, c);
+            }
+            match cap {
                 CorpusDdlCap::Ready => {}
                 CorpusDdlCap::Legacy => {
                     any_held = true;
@@ -5727,6 +5736,10 @@ mod pg_ddl_tests {
         ));
         assert!(matches!(
             classify_corpus_help(None, "", ""),
+            CorpusDdlCap::Failed
+        ));
+        assert!(matches!(
+            classify_corpus_help(Some(0), "usage: ont-pg-corpus check-ddl", "unexpected warn"),
             CorpusDdlCap::Failed
         ));
         assert!(matches!(
