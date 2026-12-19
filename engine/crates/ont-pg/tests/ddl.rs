@@ -56,6 +56,7 @@ fn checks_names_and_is_deterministic_and_rerunnable() {
         let rerunnable = s.contains("IF NOT EXISTS")
             || s.starts_with("CREATE OR REPLACE")
             || s.starts_with("CREATE VIEW") // after the DO block drops every view
+            || s.starts_with("COMMENT ON STATISTICS") // idempotent overwrite of tag
             || s.starts_with("DO ")
             || s.starts_with("REVOKE")
             || s.starts_with("GRANT");
@@ -162,6 +163,13 @@ fn indexes_and_statistics_per_type() {
         && s.ends_with("WHERE NOT retracted")));
     assert!(
         ddl.iter()
+            .any(|s| s.contains("\"idx_ont_desk_task_owner_nk\"")
+                && s.contains("((fields #> '{owner,value}') #>> '{native_key}')")
+                && s.contains("ON \"ont_desk\".\"heads_t_desk_task\"")
+                && s.ends_with("WHERE NOT retracted"))
+    );
+    assert!(
+        ddl.iter()
             .any(|s| s.contains("\"idx_ont_desk_task_urgent\"")
                 && s.contains("ON \"ont_desk\".\"heads_t_desk_task\""))
     );
@@ -177,7 +185,7 @@ fn indexes_and_statistics_per_type() {
     );
     let stat = find(
         &ddl,
-        "CREATE STATISTICS IF NOT EXISTS \"ont_desk\".\"stat_ont_desk_task\" (mcv) ON retracted, (CAST((fields #>> '{due,value}') AS bigint))",
+        "CREATE STATISTICS IF NOT EXISTS \"ont_desk\".\"stat_ont_desk_task\" (mcv) ON retracted, (((fields #>> '{status,value}') COLLATE \"C\"))",
     );
     assert!(stat.ends_with("FROM \"ont_desk\".\"heads_t_desk_task\""));
     let (indexes, stats) = derived_names(&desk()).unwrap();
@@ -186,6 +194,7 @@ fn indexes_and_statistics_per_type() {
         [
             "idx_ont_desk_task_due",
             "idx_ont_desk_task_owner",
+            "idx_ont_desk_task_owner_nk",
             "idx_ont_desk_task_status",
             "idx_ont_desk_task_urgent"
         ]
@@ -197,11 +206,40 @@ fn indexes_and_statistics_per_type() {
                 .any(|s| s.starts_with(&format!("CREATE INDEX IF NOT EXISTS \"{name}\"")))
         );
     }
-    // At most 8 columns and expressions.
+    // At most 8 columns and expressions, prioritizing status/state/role/etc.
     let work = install_ddl(&repo_schema("work.schema.json"), "work", Some("ont_reader")).unwrap();
     for s in work.iter().filter(|s| s.starts_with("CREATE STATISTICS")) {
         assert!(s.matches("(fields").count() <= 6, "{s}");
     }
+    let unit_stat = find(
+        &work,
+        "CREATE STATISTICS IF NOT EXISTS \"work\".\"stat_ont_unit\"",
+    );
+    assert!(
+        unit_stat.contains("'{state,value}'"),
+        "stat_ont_unit must prioritize state over alphabetical timestamp columns: {unit_stat}"
+    );
+    let run_stat = find(
+        &work,
+        "CREATE STATISTICS IF NOT EXISTS \"work\".\"stat_ont_run\"",
+    );
+    assert!(
+        run_stat.contains("'{status,value}'") && run_stat.contains("'{role,value}'"),
+        "stat_ont_run must prioritize status and role: {run_stat}"
+    );
+    assert!(
+        work.iter().any(|s| s.contains("a.attcompression <> 'l'")
+            && s.contains(
+                "ALTER TABLE \"work\".\"heads\" ALTER COLUMN fields SET COMPRESSION lz4"
+            )),
+        "DDL must guard lz4 compression on heads.fields with attcompression <> 'l'"
+    );
+    assert!(
+        work.iter().any(
+            |s| s.starts_with("COMMENT ON STATISTICS \"work\".\"stat_ont_unit\" IS 'ont-stat:")
+        ),
+        "DDL must tag stat_ont_unit with an ont-stat: expression-list digest"
+    );
 }
 
 // spec: specs/ont/store-pg.md#R12
@@ -400,15 +438,16 @@ fn masked_sha256(schema: &Schema, pg: &str, reader: Option<&str>) -> String {
 // spec: specs/ont/store-pg.md#R11
 #[test]
 fn statements_other_than_statistics_and_cleanup_are_unchanged() {
-    // Pinned on the C1 DDL (LIST-partitioned heads, per-partition indexes,
+    // Pinned on the R11 DDL (LIST-partitioned heads, guarded lz4 fields DO
+    // blocks, per-partition indexes including Ref `_nk`, stat comment tag,
     // Option B views over heads_t_<type>, and partition revoke DO block).
     let with_reader = masked_sha256(&desk(), "ont_desk", Some("ont_reader"));
     let without = masked_sha256(&desk(), "ont_desk", None);
     assert_eq!(
         (with_reader.as_str(), without.as_str()),
         (
-            "856ad1d390559dfbf217e5014c6d4d4aaff96cfb03a6b901605779c438a4c9ed",
-            "86182d40a6aed756a9ad394f71036d5dcd2e839e73eb5914572645f4ea95dc9f"
+            "da981c9580e458524df05f310fe6508a8beb42a1ae92d8e94d407e6bcd278db0",
+            "167ba019f3636e438c08ea5b330981d57b78db4daff91ae696d0499246ebcbcc"
         )
     );
 }
@@ -424,7 +463,11 @@ fn statistics_objects_are_mcv_only() {
         let ddl = install_ddl(&schema, pg, Some("ont_reader")).unwrap();
         let stats: Vec<&String> = ddl
             .iter()
-            .filter(|s| s.contains("STATISTICS") && !s.starts_with("DO "))
+            .filter(|s| {
+                s.contains("STATISTICS")
+                    && !s.starts_with("DO ")
+                    && !s.starts_with("COMMENT ON STATISTICS")
+            })
             .collect();
         let (_, names) = derived_names(&schema).unwrap();
         assert_eq!(stats.len(), names.len());
@@ -461,9 +504,11 @@ fn cleanup_drops_statistics_of_other_kinds() {
     assert!(block.contains(
         "AND (x.stxname <> ALL (ARRAY['stat_ont_desk_task']::text[]) \
 OR 'd' = ANY (x.stxkind) OR 'f' = ANY (x.stxkind) \
-OR EXISTS (SELECT 1 FROM pg_catalog.pg_class t WHERE t.oid = x.stxrelid AND t.relname = 'heads')) LOOP \
-EXECUTE format('DROP STATISTICS %I.%I', 'ont_desk', r.stxname)"
+OR EXISTS (SELECT 1 FROM pg_catalog.pg_class t WHERE t.oid = x.stxrelid AND t.relname = 'heads') \
+OR NOT EXISTS (SELECT 1 FROM unnest(ARRAY['stat_ont_desk_task']::text[], ARRAY["
     ));
+    assert!(block.contains("pg_catalog.obj_description(x.oid, 'pg_statistic_ext')"));
+    assert!(block.contains("EXECUTE format('DROP STATISTICS %I.%I', 'ont_desk', r.stxname)"));
     assert!(!block.contains("indkey") && block.matches("stxkind").count() == 2);
     assert_eq!(block.matches('(').count(), block.matches(')').count());
 }

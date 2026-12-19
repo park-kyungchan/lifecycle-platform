@@ -5,7 +5,7 @@
 //! `ddl` in one PostgreSQL schema a domain, with the codes of the SQLite
 //! backend.
 use crate::ddl::{install_ddl, pg_ident, quoted};
-use crate::dialect::translate_select_views;
+use crate::dialect::{TranslatedSql, translate_select_views};
 use crate::wire::{
     OID_BOOL, OID_BYTEA, OID_FLOAT4, OID_FLOAT8, OID_INT2, OID_INT4, OID_INT8, OID_JSON, OID_JSONB,
     OID_NUMERIC, OID_OID, OID_TEXT, PgConfig, PgConn, PgError, PgParam, PgRow, PgRows, bytea_bytes,
@@ -24,7 +24,7 @@ use ont_sql::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 /// The domain of `PgStoreConfig::new`.
@@ -40,6 +40,66 @@ pub const LOCK_TIMEOUT_MS: u64 = 10_000;
 const SELECT_SAVEPOINT: &str = "ont_select";
 const STEP_SAVEPOINT: &str = "ont_step";
 const MAX_MESSAGE_BYTES: usize = 200;
+/// The most translated SQL function bodies cached per snapshot or write (LRU),
+/// mirroring `wire::MAX_PREPARED_STATEMENTS`.
+pub const MAX_TRANSLATED_SELECTS: usize = 64;
+
+#[derive(Debug, Clone, Hash, PartialEq, Eq)]
+struct SelectCacheKey {
+    schema_sha256: String,
+    schema_version: u64,
+    pg_schema: String,
+    sql: String,
+    param_order: Vec<String>,
+}
+
+struct SelectCacheEntry {
+    translated: TranslatedSql,
+    views: BTreeSet<String>,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct SelectCache {
+    clock: u64,
+    entries: HashMap<SelectCacheKey, SelectCacheEntry>,
+}
+
+impl SelectCache {
+    fn tick(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
+    }
+
+    fn get(&mut self, key: &SelectCacheKey) -> Option<(TranslatedSql, BTreeSet<String>)> {
+        let now = self.tick();
+        let entry = self.entries.get_mut(key)?;
+        entry.last_used = now;
+        Some((entry.translated.clone(), entry.views.clone()))
+    }
+
+    fn insert(&mut self, key: SelectCacheKey, translated: TranslatedSql, views: BTreeSet<String>) {
+        if self.entries.len() >= MAX_TRANSLATED_SELECTS
+            && !self.entries.contains_key(&key)
+            && let Some(evict) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&evict);
+        }
+        let now = self.tick();
+        self.entries.insert(
+            key,
+            SelectCacheEntry {
+                translated,
+                views,
+                last_used: now,
+            },
+        );
+    }
+}
 
 /// One domain the store serves (R33): its name, the PostgreSQL schema that
 /// holds it, and the role that may read its views only, if any.
@@ -635,14 +695,23 @@ impl StoreBackend for PgStore {
     }
 }
 
+/// Boxed snapshot metadata for `run_select` / `types_read` translation
+/// caching so `PgSnapshot` stays compact inside `ont::backend::BackendSnapshot`
+/// (avoiding `clippy::large_enum_variant`).
+struct SelectMemo {
+    pin: Option<SchemaPin>,
+    cache: RefCell<SelectCache>,
+}
+
 /// A read snapshot of one domain: its own connection inside one
 /// `REPEATABLE READ READ ONLY` transaction whose first read is the latest
 /// install of the domain, rolled back when dropped (R23).
 pub struct PgSnapshot {
-    conn: RefCell<PgConn>,
+    conn: Box<RefCell<PgConn>>,
     domain: String,
     pg_schema: String,
     schema_q: String,
+    memo: Box<SelectMemo>,
     select_timeout_ms: u64,
 }
 
@@ -675,10 +744,14 @@ impl PgSnapshot {
         conn.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .map_err(pg)?;
         let snapshot = Self {
-            conn: RefCell::new(conn),
+            conn: Box::new(RefCell::new(conn)),
             domain: domain.name.clone(),
             pg_schema: domain.pg_schema.clone(),
             schema_q,
+            memo: Box::new(SelectMemo {
+                pin: pin.cloned(),
+                cache: RefCell::new(SelectCache::default()),
+            }),
             select_timeout_ms: config.select_timeout_ms,
         };
         let latest = {
@@ -697,6 +770,8 @@ impl PgSnapshot {
             domain: &self.domain,
             pg_schema: &self.pg_schema,
             s: &self.schema_q,
+            pin: self.memo.pin.as_ref(),
+            select_cache: &self.memo.cache,
             select_timeout_ms: self.select_timeout_ms,
         }
     }
@@ -713,6 +788,7 @@ pub struct PgWrite<'a> {
     set: &'a SchemaSet,
     schema: &'a Schema,
     pin: &'a SchemaPin,
+    select_cache: RefCell<SelectCache>,
     select_timeout_ms: u64,
     step: bool,
 }
@@ -734,6 +810,8 @@ struct Reader<'a> {
     domain: &'a str,
     pg_schema: &'a str,
     s: &'a str,
+    pin: Option<&'a SchemaPin>,
+    select_cache: &'a RefCell<SelectCache>,
     select_timeout_ms: u64,
 }
 
@@ -1149,13 +1227,43 @@ impl Reader<'_> {
             .collect()
     }
 
+    fn translated_select(
+        &self,
+        schema: &Schema,
+        def: &FunctionDef,
+    ) -> Result<(TranslatedSql, BTreeSet<String>), SelectRefusal> {
+        let order: Vec<String> = def.parameters.keys().cloned().collect();
+        let Some(pin) = self
+            .pin
+            .filter(|p| p.domain == schema.domain && p.version == schema.version)
+        else {
+            return translate_select_views(schema, self.pg_schema, &def.sql, &order);
+        };
+        let key = SelectCacheKey {
+            schema_sha256: pin.sha256.clone(),
+            schema_version: pin.version,
+            pg_schema: self.pg_schema.to_string(),
+            sql: def.sql.clone(),
+            param_order: order,
+        };
+        if let Ok(mut cache) = self.select_cache.try_borrow_mut()
+            && let Some(hit) = cache.get(&key)
+        {
+            return Ok(hit);
+        }
+        let result = translate_select_views(schema, self.pg_schema, &def.sql, &key.param_order)?;
+        if let Ok(mut cache) = self.select_cache.try_borrow_mut() {
+            cache.insert(key, result.0.clone(), result.1.clone());
+        }
+        Ok(result)
+    }
+
     fn types_read(
         &self,
         schema: &Schema,
         def: &FunctionDef,
     ) -> Result<BTreeSet<String>, SelectRefusal> {
-        let order: Vec<String> = def.parameters.keys().cloned().collect();
-        let (_, views) = translate_select_views(schema, self.pg_schema, &def.sql, &order)?;
+        let (_, views) = self.translated_select(schema, def)?;
         Ok(types_of_views(schema, &views))
     }
 
@@ -1166,8 +1274,7 @@ impl Reader<'_> {
         args: &BTreeMap<String, Value>,
         now: u64,
     ) -> Result<SelectRows, SelectRefusal> {
-        let order: Vec<String> = def.parameters.keys().cloned().collect();
-        let (t, _) = translate_select_views(schema, self.pg_schema, &def.sql, &order)?;
+        let (t, _) = self.translated_select(schema, def)?;
         let params = t
             .params
             .iter()
@@ -1298,10 +1405,12 @@ fn select_param(
 }
 
 /// One SELECT under H7 (R25, R26): inside `SAVEPOINT ont_select`,
-/// `SET LOCAL statement_timeout`, then the text executed for at most
-/// `MAX_SELECT_ROWS + 1` rows; the savepoint is rolled back to and
-/// released on every return, so the time limit ends with it and a failure
-/// leaves the transaction usable. SQLSTATE 57014 is `StepBound`, a row
+/// `SET LOCAL statement_timeout` and `SET LOCAL jit = off` (PostgreSQL 17's
+/// LLVM JIT triggers falsely on `jsonb_array_elements` SRF cost estimates,
+/// adding ~300-400 ms of compile time to fast OLTP queries), then the text
+/// executed for at most `MAX_SELECT_ROWS + 1` rows; the savepoint is rolled
+/// back to and released on every return, so both settings end with it and a
+/// failure leaves the transaction usable. SQLSTATE 57014 is `StepBound`, a row
 /// past `MAX_SELECT_ROWS` `RowBound`, an error of class 42 `Prepare`, any
 /// other `Step`.
 pub fn bounded_select(
@@ -1314,7 +1423,9 @@ pub fn bounded_select(
     conn.savepoint(SELECT_SAVEPOINT).map_err(step)?;
     let max = u32::try_from(MAX_SELECT_ROWS + 1).unwrap_or(u32::MAX);
     let answer = conn
-        .batch_execute(&format!("SET LOCAL statement_timeout = {timeout_ms}"))
+        .batch_execute(&format!(
+            "SET LOCAL statement_timeout = {timeout_ms}; SET LOCAL jit = off"
+        ))
         .and_then(|()| conn.query_bounded_prepared(sql, params, max));
     let restored = conn
         .rollback_to_savepoint(SELECT_SAVEPOINT)
@@ -1569,6 +1680,7 @@ impl<'a> PgWrite<'a> {
             set,
             schema,
             pin,
+            select_cache: RefCell::new(SelectCache::default()),
             select_timeout_ms: config.select_timeout_ms,
             step: false,
         })
@@ -1580,6 +1692,8 @@ impl<'a> PgWrite<'a> {
             domain: self.domain,
             pg_schema: self.pg_schema,
             s: &self.schema_q,
+            pin: Some(self.pin),
+            select_cache: &self.select_cache,
             select_timeout_ms: self.select_timeout_ms,
         }
     }
@@ -2027,5 +2141,73 @@ impl DomainWrite for PgWrite<'_> {
             return Err(refusal("unknown_domain"));
         };
         PgSnapshot::begin(self.config, configured, Some(pin))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(sha: &str, version: u64, pg_schema: &str, sql: &str, params: &[&str]) -> SelectCacheKey {
+        SelectCacheKey {
+            schema_sha256: sha.into(),
+            schema_version: version,
+            pg_schema: pg_schema.into(),
+            sql: sql.into(),
+            param_order: params.iter().map(|s| (*s).to_string()).collect(),
+        }
+    }
+
+    fn entry(sql: &str) -> (TranslatedSql, BTreeSet<String>) {
+        (
+            TranslatedSql {
+                sql: sql.into(),
+                params: Vec::new(),
+            },
+            BTreeSet::from(["object_unit".to_string()]),
+        )
+    }
+
+    // spec: specs/ont/store-pg.md#R25
+    #[test]
+    fn select_cache_keys_on_schema_and_sql_and_evicts_lru() {
+        let mut cache = SelectCache::default();
+        let k1 = key("aaa", 1, "work", "SELECT 1", &["a"]);
+        let (t1, v1) = entry("PG1");
+        cache.insert(k1.clone(), t1.clone(), v1.clone());
+
+        assert_eq!(cache.get(&k1), Some((t1, v1)));
+        // Any change in schema sha256, version, pg_schema, SQL, or parameter order misses.
+        assert_eq!(cache.get(&key("bbb", 1, "work", "SELECT 1", &["a"])), None);
+        assert_eq!(cache.get(&key("aaa", 2, "work", "SELECT 1", &["a"])), None);
+        assert_eq!(cache.get(&key("aaa", 1, "other", "SELECT 1", &["a"])), None);
+        assert_eq!(cache.get(&key("aaa", 1, "work", "SELECT 2", &["a"])), None);
+        assert_eq!(cache.get(&key("aaa", 1, "work", "SELECT 1", &["b"])), None);
+
+        // Fill to capacity, touch k1 so k2 becomes the oldest, then insert one more.
+        let k2 = key("aaa", 1, "work", "SELECT 100", &[]);
+        let (t2, v2) = entry("PG100");
+        cache.insert(k2.clone(), t2, v2);
+        for i in 2..MAX_TRANSLATED_SELECTS {
+            let k = key("aaa", 1, "work", &format!("SELECT {i}"), &[]);
+            let (t, v) = entry(&format!("PG{i}"));
+            cache.insert(k, t, v);
+        }
+        assert_eq!(cache.entries.len(), MAX_TRANSLATED_SELECTS);
+        assert!(cache.get(&k1).is_some());
+        let overflow = key("aaa", 1, "work", "SELECT overflow", &[]);
+        let (to, vo) = entry("PG_OVER");
+        cache.insert(overflow.clone(), to, vo);
+        assert_eq!(cache.entries.len(), MAX_TRANSLATED_SELECTS);
+        assert!(cache.get(&k1).is_some());
+        assert!(cache.get(&overflow).is_some());
+        assert_eq!(cache.get(&k2), None);
+    }
+
+    // spec: specs/ont/store-pg.md#R25
+    #[test]
+    fn pg_snapshot_stays_compact_for_backend_enum() {
+        let size = std::mem::size_of::<PgSnapshot>();
+        assert!(size <= 240, "PgSnapshot grew to {size} bytes");
     }
 }

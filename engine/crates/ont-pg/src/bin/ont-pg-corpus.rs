@@ -325,10 +325,28 @@ fn same_cell(a: &SqlCell, b: &SqlCell) -> bool {
     }
 }
 
-fn same_rows(a: &Result<SelectRows, SelectRefusal>, b: &Result<SelectRows, SelectRefusal>) -> bool {
+/// Whether `returns` is a single-column scalar value whose column name
+/// `ont::function::row_value` ignores (`Scalar` or `ValueType`).
+fn is_scalar_return(returns: Option<&PropertyType>) -> bool {
+    matches!(
+        returns,
+        Some(PropertyType::Scalar(_) | PropertyType::ValueType(_))
+    )
+}
+
+fn same_rows(
+    a: &Result<SelectRows, SelectRefusal>,
+    b: &Result<SelectRows, SelectRefusal>,
+    scalar_return: bool,
+) -> bool {
     match (a, b) {
         (Ok(a), Ok(b)) => {
-            a.columns == b.columns
+            let cols_ok = if scalar_return {
+                a.columns.len() == 1 && b.columns.len() == 1
+            } else {
+                a.columns == b.columns
+            };
+            cols_ok
                 && a.rows.len() == b.rows.len()
                 && a.rows.iter().zip(&b.rows).all(|(x, y)| {
                     x.len() == y.len() && x.iter().zip(y).all(|(p, q)| same_cell(p, q))
@@ -628,6 +646,7 @@ fn bench_functions(
             continue;
         }
         let sets = argument_sets(schema, def, lite)?;
+        let scalar_return = is_scalar_return(def.returns.as_ref());
         let (mut tl, mut tp) = (Vec::new(), Vec::new());
         let mut mismatches = 0usize;
         let mut first: Option<String> = None;
@@ -646,7 +665,7 @@ fn bench_functions(
             tp.push(ms(start));
             if run == 0 {
                 for (i, (x, y)) in a.iter().zip(&b).enumerate() {
-                    if !same_rows(x, y) {
+                    if !same_rows(x, y, scalar_return) {
                         mismatches += 1;
                         if first.is_none() {
                             first = Some(format!(
@@ -1672,5 +1691,75 @@ mod tests {
         ] {
             assert!(eval_bench_gate(bad, &with_reads).is_err(), "{bad}");
         }
+    }
+
+    // spec: specs/ont/store-pg.md#R30
+    #[test]
+    fn same_rows_ignores_column_name_only_for_scalar_returns() {
+        let rows = |col: &str, val: SqlCell| -> Result<SelectRows, SelectRefusal> {
+            Ok(SelectRows {
+                columns: vec![col.to_string()],
+                rows: vec![vec![val]],
+            })
+        };
+        let long_expr = "coalesce((SELECT 1 FROM object_wave), 0)".repeat(40);
+        let pg_trunc = long_expr[..63].to_string();
+
+        // Scalar returns ignore mismatched column names (PG 63-byte truncation)
+        // while still requiring column count == 1, equal row count, and equal cells.
+        assert!(is_scalar_return(Some(&PropertyType::Scalar(
+            ScalarType::Integer
+        ))));
+        assert!(is_scalar_return(Some(&PropertyType::Scalar(
+            ScalarType::String
+        ))));
+        assert!(is_scalar_return(Some(&PropertyType::Scalar(
+            ScalarType::Boolean
+        ))));
+        assert!(is_scalar_return(Some(&PropertyType::Scalar(
+            ScalarType::Decimal
+        ))));
+        assert!(same_rows(
+            &rows(&long_expr, SqlCell::Integer(7)),
+            &rows(&pg_trunc, SqlCell::Integer(7)),
+            true,
+        ));
+        assert!(!same_rows(
+            &rows(&long_expr, SqlCell::Integer(7)),
+            &rows(&pg_trunc, SqlCell::Integer(8)),
+            true,
+        ));
+        assert!(!same_rows(
+            &Ok(SelectRows {
+                columns: vec!["a".into(), "b".into()],
+                rows: vec![vec![SqlCell::Integer(1), SqlCell::Integer(2)]],
+            }),
+            &Ok(SelectRows {
+                columns: vec!["a".into(), "b".into()],
+                rows: vec![vec![SqlCell::Integer(1), SqlCell::Integer(2)]],
+            }),
+            true,
+        ));
+
+        // Struct, array, and unknown returns keep exact column-name comparison.
+        let struct_ty = PropertyType::Struct(ont_core::schema::StructType {
+            struct_: BTreeMap::from([("x".into(), PropertyType::Scalar(ScalarType::Integer))]),
+        });
+        let array_ty = PropertyType::Array(ont_core::schema::ArrayType {
+            array: Box::new(struct_ty.clone()),
+        });
+        assert!(!is_scalar_return(Some(&struct_ty)));
+        assert!(!is_scalar_return(Some(&array_ty)));
+        assert!(!is_scalar_return(None));
+        assert!(!same_rows(
+            &rows("x", SqlCell::Integer(7)),
+            &rows("y", SqlCell::Integer(7)),
+            false,
+        ));
+        assert!(same_rows(
+            &rows("x", SqlCell::Integer(7)),
+            &rows("x", SqlCell::Integer(7)),
+            false,
+        ));
     }
 }
