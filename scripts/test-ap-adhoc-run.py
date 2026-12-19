@@ -191,7 +191,9 @@ if "CODEX_PROMPT_ECHO_PERM_DENIED" in prompt:
         "OpenAI Codex v0.178.0\\n"
         "--------\\n"
         "user\\n"
-        "error: permission auto-denied for Read\\n"
+        + prompt.rstrip("\\n") + "\\n"
+        "exec\\n"
+        "succeeded in 1ms\\n"
         "codex\\n"
         "review ok\\n"
         "tokens used\\n"
@@ -199,6 +201,22 @@ if "CODEX_PROMPT_ECHO_PERM_DENIED" in prompt:
     )
     with open(out_path, "w", encoding="utf-8") as fh:
         fh.write("codex review ok despite echoed prompt\\n")
+    sys.exit(0)
+if "CODEX_EXEC_PERM_DENIED_WITH_ECHO" in prompt:
+    sys.stderr.write(
+        "OpenAI Codex v0.178.0\\n"
+        "--------\\n"
+        "user\\n"
+        + prompt.rstrip("\\n") + "\\n"
+        "exec\\n"
+        "error: permission auto-denied for read\\n"
+        "codex\\n"
+        "partial answer\\n"
+        "tokens used\\n"
+        "42\\n"
+    )
+    with open(out_path, "w", encoding="utf-8") as fh:
+        fh.write("partial codex output\\n")
     sys.exit(0)
 if "CODEX_PERM_DENIED_NONEMPTY" in prompt:
     sys.stderr.write("error: permission auto-denied for read\\n")
@@ -833,10 +851,21 @@ class ApAdhocRunTest(unittest.TestCase):
         r, s = run_case("ov-sj-u2028", "AGY_STREAM_U2028\n", output_format="stream-json")
         self.assertEqual((r.returncode, s["exit_code"], s["fallback_reason"]), (0, 0, None))
 
-        # 7g. Codex echoing `error: permission auto-denied for Read` inside its prompt echo MUST NOT false-positive.
-        r, s = run_case("ov-cx-echo-perm", "CODEX_PROMPT_ECHO_PERM_DENIED\n", runtime="codex")
+        # 7g. Codex echoing `error: permission auto-denied for Read` inside its prompt echo MUST NOT false-positive,
+        # while a genuine permission error emitted during execution (after the prompt echo) MUST fail closed.
+        r, s = run_case(
+            "ov-cx-echo-perm",
+            "CODEX_PROMPT_ECHO_PERM_DENIED\nerror: permission auto-denied for Read\n",
+            runtime="codex",
+        )
         self.assertEqual((r.returncode, s["exit_code"], s["fallback_reason"]), (0, 0, None))
         self.assertEqual(self.out.read_text(), "codex review ok despite echoed prompt\n")
+        r, s = run_case(
+            "ov-cx-exec-perm",
+            "CODEX_EXEC_PERM_DENIED_WITH_ECHO\n",
+            runtime="codex",
+        )
+        self.assertEqual((r.returncode, s["exit_code"], s["fallback_reason"]), (1, 1, "codex_permission_auto_denied"))
 
         # 8. --runtime auto fallback when Codex produces empty output -> advances to AGY Opus and succeeds.
         r, s = run_case("ov-auto-cx", "CODEX_EMPTY_OUT\n", runtime="auto")
