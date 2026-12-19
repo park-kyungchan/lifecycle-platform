@@ -3394,6 +3394,7 @@ fn r5_here_propagates_check_fixture_base_from_tmpdir_and_bun_cache() {
 }
 
 // spec: specs/ap/check.md#R20
+// spec: specs/ap/check.md#R39
 #[test]
 fn r20_a_verifiers_bare_whole_check_runs_nothing_when_the_door_does_not_answer() {
     let w = World::new();
@@ -3411,30 +3412,33 @@ fn r20_a_verifiers_bare_whole_check_runs_nothing_when_the_door_does_not_answer()
         c.env("AP_DOOR", &door).env("ONT_ROLE", role);
         c.output().unwrap()
     };
-    let refusal = serde_json::json!({"error": {"code": "reason_required", "field": "reason", "detail": null}});
-    for args in [vec![d.as_str()], vec![d.as_str(), "--", "./check", "all"]] {
-        let out = call("verifier", &args);
-        assert_eq!(out.status.code(), Some(2), "{out:?}");
-        let err = String::from_utf8_lossy(&out.stderr).into_owned();
-        assert_eq!(err.lines().count(), 1, "{err}");
-        assert_eq!(serde_json::from_str::<Value>(&err).unwrap(), refusal);
-        assert!(out.stdout.is_empty(), "{out:?}");
-        assert!(!marker.exists(), "{args:?}");
-        assert!(!w.p("checks.jsonl").exists());
-        assert!(!w.p("pc/calls").exists());
+    let refusal = serde_json::json!({"error": {"code": "whole_suite_refused", "field": "command", "detail": null}});
+    for role in ["verifier", "implementer", "fixer"] {
+        for args in [
+            vec![d.as_str()],
+            vec![d.as_str(), "--reason", "a doubt of the gate"],
+            vec![d.as_str(), "--", "./check", "all"],
+        ] {
+            let out = call(role, &args);
+            assert_eq!(out.status.code(), Some(2), "{role} {args:?} {out:?}");
+            let err = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert_eq!(err.lines().count(), 1, "{role} {err}");
+            assert_eq!(serde_json::from_str::<Value>(&err).unwrap(), refusal);
+            assert!(out.stdout.is_empty(), "{out:?}");
+            assert!(!marker.exists(), "{role} {args:?}");
+            assert!(!w.p("checks.jsonl").exists());
+            assert!(!w.p("pc/calls").exists());
+        }
     }
-    // With its reason, or of another role, the call runs here as `no_door`.
-    let reasoned = call("verifier", &[&d, "--reason", "a doubt of the gate"]);
-    let implementer = call("implementer", &[&d]);
-    for out in [reasoned, implementer] {
-        assert_eq!(out.status.code(), Some(0), "{out:?}");
-        assert_eq!(
-            String::from_utf8_lossy(&out.stderr),
-            "check: on this host (no_door)\n"
-        );
-    }
+    // A partial shard command stays allowed for a verifier even when the door is down (`no_door`).
+    let partial = call("verifier", &[&d, "--", "./check", "test", "--shard", "one"]);
+    assert_eq!(partial.status.code(), Some(0), "{partial:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&partial.stderr),
+        "check: on this host (no_door)\n"
+    );
     let ran = fs::read_to_string(&marker).unwrap();
-    assert_eq!(ran.lines().count(), 2, "{ran}");
+    assert_eq!(ran.lines().count(), 1, "{ran}");
     assert!(!w.p("checks.jsonl").exists());
     assert!(!w.p("pc/calls").exists());
 }
@@ -4140,4 +4144,441 @@ exit 2
         .collect();
     got.sort_unstable();
     assert_eq!(got, ["beta", "suite::alpha", "suite::tail"]);
+}
+
+/// The JSON refusal `ap check` and the PC stage shim emit for a stage view's whole suite.
+fn whole_suite_refusal() -> Value {
+    serde_json::json!({"error": {"code": "whole_suite_refused", "field": "command", "detail": null}})
+}
+
+fn assert_whole_suite_refused(out: &Output, label: &str) {
+    assert_eq!(out.status.code(), Some(2), "{label}: {out:?}");
+    assert!(out.stdout.is_empty(), "{label}: {out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(err.lines().count(), 1, "{label}: {err}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&err).unwrap(),
+        whole_suite_refusal(),
+        "{label}: {err}"
+    );
+}
+
+// spec: specs/ap/check.md#R38
+// spec: specs/ap/check.md#R39
+#[test]
+fn whole_suite_refused_in_a_stage_view() {
+    let w = World::new();
+    let d = w.dir();
+    let marker = noting_check(&w);
+    // A broken policy file proves refusal happens after R1 parsing and before policy/worktree/door/lock.
+    write(&w.p("policy.json"), "{not json", 0o644);
+    let (door, door_lines) = fake_door(
+        &w,
+        "door",
+        &serde_json::json!({"here": "pc_unreachable", "call": "a".repeat(32)}),
+    );
+    let non_repo = w.s("does-not-exist");
+    let cases: [&[&str]; 10] = [
+        &[],
+        &["--reason", "a doubt"],
+        &["--", "./check"],
+        &["--", "./check", "all"],
+        &["--", "./check", "test"],
+        &["--", "cargo", "test"],
+        &["--", "cargo", "test", "--workspace"],
+        &["--", "cargo", "test", "-p", "ap"],
+        &["--", "bash", "-c", "./check"],
+        &["--", "ap", "check", "/x"],
+    ];
+    for role in ["implementer", "fixer", "verifier"] {
+        for extra in cases {
+            let mut args = vec![d.as_str()];
+            args.extend_from_slice(extra);
+            // Without AP_DOOR.
+            let mut c = w.command(&args);
+            c.env("ONT_ROLE", role);
+            assert_whole_suite_refused(&c.output().unwrap(), &format!("{role} no-door {extra:?}"));
+            // With AP_DOOR (door must receive zero requests).
+            let mut c = w.command(&args);
+            c.env("ONT_ROLE", role).env("AP_DOOR", &door);
+            assert_whole_suite_refused(&c.output().unwrap(), &format!("{role} door {extra:?}"));
+        }
+        // Even a non-worktree dir is refused after R1 syntax check and before worktree/policy checks.
+        let mut c = w.command(&[non_repo.as_str()]);
+        c.env("ONT_ROLE", role);
+        assert_whole_suite_refused(&c.output().unwrap(), &format!("{role} non-repo"));
+        // R1 form validation still runs before R39.
+        let mut c = w.command(&[d.as_str(), "--reason", ""]);
+        c.env("ONT_ROLE", role);
+        let out = c.output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{role}: {out:?}");
+        let v: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(v["error"]["code"], "invalid_input", "{role}: {v}");
+        assert_eq!(v["error"]["field"], "reason", "{role}: {v}");
+    }
+    assert!(door_lines.lock().unwrap().is_empty());
+    assert!(!marker.exists());
+    assert!(!w.p("checks.jsonl").exists());
+    assert!(!w.p("pc/calls").exists());
+
+    // A client without ONT_ROLE still treats a door's `whole_suite_refused` as a refusal and never runs locally.
+    write(&w.p("policy.json"), "{}", 0o644);
+    let (refusing_door, _) = fake_door(
+        &w,
+        "refusing-door",
+        &serde_json::json!({"refused": {"code": "whole_suite_refused", "field": "command"}}),
+    );
+    let out = door_client(&w, &refusing_door, &[&d]);
+    assert_whole_suite_refused(&out, "door refusal without ONT_ROLE");
+    assert!(!marker.exists());
+    assert!(!w.p("checks.jsonl").exists());
+}
+
+// spec: specs/ap/check.md#R38
+// spec: specs/ap/check.md#R39
+#[test]
+fn whole_suite_runs_without_a_stage_role() {
+    let w = World::new();
+    let d = w.dir();
+    let marker = noting_check(&w);
+    // Run locally (no hosts.pc) so the test exercises real execution without touching the fake PC.
+    write(&w.p("policy.json"), "{}", 0o644);
+    let mut expected = 0usize;
+    for role in [
+        None,
+        Some("lead"),
+        Some("reviewer"),
+        Some("driver"),
+        Some("dispatch"),
+    ] {
+        for extra in [&[][..], &["--", "./check", "all"][..]] {
+            let mut args = vec![d.as_str()];
+            args.extend_from_slice(extra);
+            let mut c = w.command(&args);
+            c.env_remove("ONT_ROLE");
+            if let Some(r) = role {
+                c.env("ONT_ROLE", r);
+            }
+            let out = c.output().unwrap();
+            assert_eq!(out.status.code(), Some(0), "{role:?} {extra:?}: {out:?}");
+            assert_eq!(
+                String::from_utf8_lossy(&out.stderr),
+                "check: on this host (no_pc_in_policy)\n"
+            );
+            expected += 1;
+        }
+    }
+    assert_eq!(
+        fs::read_to_string(&marker).unwrap().lines().count(),
+        expected
+    );
+    assert_eq!(w.records().len(), expected);
+}
+
+/// Extract the embedded `ap` shim heredoc from `crates/ap/src/check/stage.sh`.
+fn extract_stage_shim(cwd: &Path, deadline: u64, dest: &Path) {
+    let stage_sh = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/check/stage.sh");
+    let text = fs::read_to_string(&stage_sh).unwrap();
+    let anchor = "# The look's `ap` (R61)";
+    let start = text.find(anchor).expect("stage shim anchor");
+    let tail = &text[start..];
+    let marker = "cat <<'EOF'\n";
+    let body_start = tail.find(marker).expect("shim heredoc start") + marker.len();
+    let body_tail = &tail[body_start..];
+    let body_end = body_tail.find("\nEOF\n").expect("shim heredoc end");
+    let body = &body_tail[..body_end + 1];
+    let script = format!(
+        "#!/bin/bash\ncwd='{}'\ndeadline={deadline}\n{body}",
+        cwd.display().to_string().replace('\'', r"'\''")
+    );
+    write(dest, &script, 0o755);
+}
+
+// spec: specs/ap/check.md#R38
+// spec: specs/ap/check.md#R40
+#[test]
+fn stage_shim_refuses_a_whole_suite() {
+    let w = World::new();
+    let d = w.dir();
+    let marker = w.p("ran");
+    write(
+        &w.repo.join("check"),
+        &format!("#!/bin/sh\necho ran >> {}\nexit 0\n", marker.display()),
+        0o755,
+    );
+    // Keep policy local-only so the Rust `ap check` comparison runs allowed commands fast via stubs.
+    write(&w.p("policy.json"), "{}", 0o644);
+    for stub in ["cargo", "ap", "python3"] {
+        write(&w.p(&format!("bin/{stub}")), "#!/bin/sh\nexit 0\n", 0o755);
+    }
+    let shim = w.p("shim-ap");
+    let deadline = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 300;
+    extract_stage_shim(&w.repo, deadline, &shim);
+    let shim_path = format!("{}:/usr/bin:/bin", w.s("bin"));
+
+    // One shared table checked against BOTH the Rust predicate (via `ap check`) and the shim's bash predicate.
+    let table: [(&[&str], bool); 56] = [
+        // Whole-suite forms (must be refused by both).
+        (&["./check"], true),
+        (&["./check", "all"], true),
+        (&["./check", "all", "more"], true),
+        (&["./check", "test"], true),
+        (&["./check", "test", "--locked"], true),
+        (&["cargo", "test"], true),
+        (&["cargo", "t"], true),
+        (&["cargo", "test", "--locked"], true),
+        (&["cargo", "test", "--workspace"], true),
+        (&["cargo", "test", "--all"], true),
+        (&["cargo", "test", "--locked", "-p", "ap"], true),
+        (&["cargo", "test", "--package", "ap"], true),
+        (&["cargo", "test", "-p", "ap", "--tests"], true),
+        (&["cargo", "test", "--locked", "-p", "ap", "--doc"], true),
+        (&["cargo", "test", "-p", "ap", "--bins"], true),
+        (&["cargo", "test", "-p", "ap", "--example", "x"], true),
+        (&["cargo", "+stable", "test", "--workspace", "--lib"], true),
+        (&["cargo", "test", "-p", "ap", "--", "--nocapture"], true),
+        (&["bash", "-c", "./check"], true),
+        (&["sh", "-c", "cargo test --workspace"], true),
+        (&["bash", "-c", "cd engine && ./check all"], true),
+        (&["bash", "-lc", "cargo test --locked -p ap && true"], true),
+        (&["bash", "-o", "pipefail", "-c", "./check"], true),
+        (&["sh", "-c", "FOO=1 ./check test"], true),
+        (&["bash", "-c", "sh -c 'cargo test'"], true),
+        (&["ap", "check", "/x"], true),
+        (
+            &["ap", "check", "/x", "--timeout", "60", "--reason", "why"],
+            true,
+        ),
+        (&["bash", "-c", "./check 2>&1 | tail -50"], true),
+        (&["bash", "-c", "./check > /tmp/log"], true),
+        (&["bash", "-c", "./check >>/tmp/log 2>&1"], true),
+        (&["bash", "-c", "./check &>/tmp/log"], true),
+        (&["bash", "-c", "./check </dev/null"], true),
+        (&["bash", "-c", "cargo test -p ap 2>&1 | tail"], true),
+        (&["bash", "-c", "cargo test --locked -p ap >out.txt"], true),
+        (&["bash", "-c", "./check # all"], true),
+        (
+            &["sh", "-c", "true\n# note\n./check test 2>/dev/null"],
+            true,
+        ),
+        (&["bash", "-c", r#"sh -c "bash -c 'sh -c ./check'""#], true),
+        // Partial / allowed forms (must NOT be refused by either).
+        (
+            &["python3", "-I", "-B", "crates/ap/src/check/scoped.py"],
+            false,
+        ),
+        (&["./check", "content"], false),
+        (&["./check", "python"], false),
+        (&["./check", "lint"], false),
+        (&["./check", "engine"], false),
+        (&["./check", "test", "--shard", "one"], false),
+        (&["./check", "test", "--shard=one"], false),
+        (&["cargo", "test", "-p", "ap", "--test", "door"], false),
+        (&["cargo", "test", "--locked", "-p", "ap", "--lib"], false),
+        (&["cargo", "test", "-p", "ap", "--bin", "ap"], false),
+        (&["cargo", "test", "-p", "ap", "door_admits"], false),
+        (&["cargo", "test", "--locked", "--test", "door"], false),
+        (&["cargo", "test", "--lib"], false),
+        (&["cargo", "test", "door_admits"], false),
+        (&["cargo", "test", "--doc"], false),
+        (&["cargo", "build"], false),
+        (&["cargo", "clippy", "--workspace"], false),
+        (&["bash", "-c", "./check content"], false),
+        (
+            &["sh", "-c", "cargo test -p ap --test door && ./check lint"],
+            false,
+        ),
+    ];
+
+    let mut extra_allowed: [&[&str]; 6] = [
+        &["sh", "-c", "true"],
+        &["bash", "-c", "./check lint 2>&1 | tail -50"],
+        &["bash", "-c", "./check test --shard one >/dev/null 2>&1"],
+        &["bash", "-c", "cargo test -p ap --test door 2>&1 # whole"],
+        &[
+            "cargo",
+            "test",
+            "--locked",
+            "-p",
+            "ap",
+            "--test",
+            "door",
+            "--",
+            "--test-threads",
+            "1",
+        ],
+        &["ap", "check", "/x", "--", "./check", "content"],
+    ];
+    extra_allowed.sort();
+    let all_cases = table
+        .into_iter()
+        .chain(extra_allowed.into_iter().map(|c| (c, false)));
+
+    for (words, is_whole) in all_cases {
+        // 1. Rust predicate via `ap check`.
+        let mut ap_args = vec![d.as_str(), "--"];
+        ap_args.extend_from_slice(words);
+        let mut ap_cmd = w.command(&ap_args);
+        ap_cmd.env("ONT_ROLE", "implementer");
+        let ap_out = ap_cmd.output().unwrap();
+        let ap_refused = ap_out.status.code() == Some(2)
+            && serde_json::from_slice::<Value>(&ap_out.stderr).ok() == Some(whole_suite_refusal());
+        assert_eq!(ap_refused, is_whole, "ap check {words:?}: {ap_out:?}");
+        if !is_whole {
+            assert_eq!(
+                ap_out.status.code(),
+                Some(0),
+                "ap check {words:?}: {ap_out:?}"
+            );
+        }
+
+        // 2. Shim predicate for every stage role.
+        for role in ["implementer", "fixer", "verifier"] {
+            let mut sh_cmd = Command::new(&shim);
+            sh_cmd
+                .args(["check", &d, "--"])
+                .args(words)
+                .env("PATH", &shim_path)
+                .env("ONT_ROLE", role);
+            let sh_out = sh_cmd.output().unwrap();
+            let sh_refused = sh_out.status.code() == Some(2)
+                && serde_json::from_slice::<Value>(&sh_out.stderr).ok()
+                    == Some(whole_suite_refusal());
+            assert_eq!(
+                sh_refused, ap_refused,
+                "shim vs ap {role} {words:?}: {sh_out:?}"
+            );
+            if is_whole {
+                assert_whole_suite_refused(&sh_out, &format!("shim {role} {words:?}"));
+            } else {
+                assert_eq!(
+                    sh_out.status.code(),
+                    Some(0),
+                    "shim {role} {words:?}: {sh_out:?}"
+                );
+            }
+        }
+    }
+
+    // Default command (no `--`) is refused in a stage view, and runs when ONT_ROLE is unset or non-stage.
+    for role in ["implementer", "fixer", "verifier"] {
+        let out = Command::new(&shim)
+            .args(["check", &d])
+            .env("PATH", &shim_path)
+            .env("ONT_ROLE", role)
+            .output()
+            .unwrap();
+        assert_whole_suite_refused(&out, &format!("shim default {role}"));
+    }
+    let before = fs::read_to_string(&marker)
+        .unwrap_or_default()
+        .lines()
+        .count();
+    for role in [None, Some("lead")] {
+        let mut c = Command::new(&shim);
+        c.args(["check", &d])
+            .env("PATH", &shim_path)
+            .env_remove("ONT_ROLE");
+        if let Some(r) = role {
+            c.env("ONT_ROLE", r);
+        }
+        let out = c.output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "shim default {role:?}: {out:?}");
+    }
+    let after = fs::read_to_string(&marker)
+        .unwrap_or_default()
+        .lines()
+        .count();
+    assert_eq!(after, before + 2);
+}
+
+// spec: specs/ap/check.md#R38
+// spec: specs/ap/check.md#R41
+#[test]
+fn root_check_refuses_all_and_test_in_a_stage_view() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let check_script = root.join("check");
+    for role in ["implementer", "fixer", "verifier"] {
+        for args in [
+            &[][..],
+            &["all"][..],
+            &["all", "--jobs", "2"][..],
+            &["test"][..],
+        ] {
+            let out = Command::new(&check_script)
+                .args(args)
+                .env("ONT_ROLE", role)
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(2), "{role} {args:?}: {out:?}");
+            assert!(out.stdout.is_empty(), "{role} {args:?}: {out:?}");
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(err.lines().count(), 1, "{role} {args:?}: {err}");
+            assert!(
+                err.starts_with("whole_suite_refused:"),
+                "{role} {args:?}: {err}"
+            );
+            for needle in ["content", "python", "lint", "engine", "test --shard <name>"] {
+                assert!(
+                    err.contains(needle),
+                    "{role} {args:?} missing {needle:?}: {err}"
+                );
+            }
+        }
+        // Argument validation runs before the refusal: unknown shard and unknown mode stay usage errors.
+        let bad_shard = Command::new(&check_script)
+            .args(["test", "--shard", "nosuch"])
+            .env("ONT_ROLE", role)
+            .output()
+            .unwrap();
+        assert_eq!(bad_shard.status.code(), Some(2), "{bad_shard:?}");
+        let bad_err = String::from_utf8_lossy(&bad_shard.stderr);
+        assert!(bad_err.starts_with("usage:"), "{role}: {bad_err}");
+        assert!(
+            !bad_err.contains("whole_suite_refused"),
+            "{role}: {bad_err}"
+        );
+        let bad_mode = Command::new(&check_script)
+            .args(["bogus"])
+            .env("ONT_ROLE", role)
+            .output()
+            .unwrap();
+        assert_eq!(bad_mode.status.code(), Some(2), "{bad_mode:?}");
+        assert!(String::from_utf8_lossy(&bad_mode.stderr).starts_with("usage:"));
+    }
+
+    // Order check (R41): a copy with broken ci/quarantine.json hits whole_suite_refused in a stage
+    // view (before quarantine check) and quarantine_invalid@check: without a stage role.
+    let w = World::new();
+    let copy_root = w.p("root-check");
+    fs::create_dir_all(copy_root.join("ci")).unwrap();
+    fs::copy(&check_script, copy_root.join("check")).unwrap();
+    fs::copy(
+        root.join("ci/quarantine.py"),
+        copy_root.join("ci/quarantine.py"),
+    )
+    .unwrap();
+    write(&copy_root.join("ci/quarantine.json"), "{broken", 0o644);
+    let stage = Command::new(copy_root.join("check"))
+        .env("ONT_ROLE", "verifier")
+        .output()
+        .unwrap();
+    assert_eq!(stage.status.code(), Some(2), "{stage:?}");
+    assert!(String::from_utf8_lossy(&stage.stderr).starts_with("whole_suite_refused:"));
+    for role in [None, Some("lead")] {
+        let mut c = Command::new(copy_root.join("check"));
+        c.env_remove("ONT_ROLE");
+        if let Some(r) = role {
+            c.env("ONT_ROLE", r);
+        }
+        let out = c.output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{role:?}: {out:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("quarantine_invalid@check:"), "{role:?}: {err}");
+        assert!(!err.contains("whole_suite_refused"), "{role:?}: {err}");
+    }
 }
