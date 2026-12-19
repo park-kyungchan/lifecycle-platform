@@ -1,0 +1,37 @@
+[Unit]
+Description=ap-dashboard-feed: Fail-closed zero-PII PG17 snapshot publisher for kcpalantir.tech
+Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/deploy/kcpalantir-feed.sql
+After=network-online.target ap-pg.service
+Wants=network-online.target
+ConditionPathExists=/etc/agent-platform/kcpalantir-hmac.secret
+ConditionPathExists=/etc/agent-platform/kcpalantir-cf-id.secret
+ConditionPathExists=/etc/agent-platform/kcpalantir-cf-secret.secret
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+StateDirectory=kcpalantir-feed
+ExecStart=/usr/bin/python3 -I -B /usr/local/bin/ap-dashboard-feed --schema /usr/local/share/agent-platform/lifecycle-arch-snapshot-v1.schema.json
+LoadCredential=ingest_hmac_secret:/etc/agent-platform/kcpalantir-hmac.secret
+LoadCredential=cf_access_client_id:/etc/agent-platform/kcpalantir-cf-id.secret
+LoadCredential=cf_access_client_secret:/etc/agent-platform/kcpalantir-cf-secret.secret
+Environment=TZ=UTC
+Environment=KCPALANTIR_INGEST_URL=https://kcpalantir.tech/_internal/ingest
+MemoryMax=128M
+CPUQuota=15%
+Nice=10
+TimeoutStartSec=30
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native

@@ -1,0 +1,12 @@
+[Unit]
+Description=ap-dashboard-feed every 15s (delta-hash dedup + 60s heartbeat)
+Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/deploy/kcpalantir-feed.sql
+
+[Timer]
+OnBootSec=20s
+OnUnitActiveSec=15s
+AccuracySec=2s
+Persistent=false
+
+[Install]
+WantedBy=timers.target
