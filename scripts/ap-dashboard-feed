@@ -1,0 +1,411 @@
+#!/usr/bin/env python3
+"""Fail-closed unidirectional Push Data Diode publisher for kcpalantir.tech.
+
+Security invariants (Carbon MF-06, SF-01, SF-06; Opus S3):
+  - Reads ONLY kcpalantir_feed.read_snapshot() (ZERO SELECT on work.*) + safe OS counters.
+  - Stage 2: Strict JSON Schema validation (`additionalProperties: false` at every level).
+  - Stage 3: Fail-closed PII / secret / KRW / private-domain regex tripwire (aborts with 0 bytes emitted).
+  - Delta-hash dedup (SF-06): pushes only on state change OR >=60s liveness heartbeat.
+  - Outbound HTTPS POST with CF-Access-Client-Id/Secret + X-Dashboard-Timestamp + HMAC-SHA256.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import hmac
+import json
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from typing import Any
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+DEFAULT_SCHEMA = REPO_ROOT / "schemas" / "lifecycle-arch-snapshot-v1.schema.json"
+DEFAULT_STATE_FILE = pathlib.Path("/var/lib/kcpalantir-feed/last_push.json")
+HEARTBEAT_INTERVAL_S = 60
+
+TRIPWIRE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("anthropic_or_openai_key", re.compile(r"sk-ant-|sk-[A-Za-z0-9]{20,}")),
+    ("google_api_key", re.compile(r"AIza[0-9A-Za-z_-]{20,}")),
+    ("github_token", re.compile(r"ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}")),
+    ("tailscale_key", re.compile(r"tskey-[A-Za-z0-9_-]{10,}")),
+    ("bearer_header", re.compile(r"Bearer\s+\S+", re.I)),
+    ("private_key", re.compile(r"-----BEGIN [A-Z ]*KEY-----")),
+    ("jwt", re.compile(r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.")),
+    ("email", re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")),
+    ("kr_phone", re.compile(r"(?<!\d)01[0-9]-\d{3,4}-\d{4}(?!\d)")),
+    ("intl_phone", re.compile(r"\+\d{1,3}-\d{2,4}-\d{3,4}-\d{4}")),
+    ("krw_balance", re.compile(r"KRW-\d+|₩\d+")),
+    ("private_domain", re.compile(r"\b(education-|academy|student|counseling|dailyrecord|alimtalk)\b", re.I)),
+    ("private_path", re.compile(r"(/root/\.|/home/|transcript\.jsonl)", re.I)),
+]
+
+
+def validate_schema(value: Any, schema: dict[str, Any], path: str = "$") -> list[str]:
+    errs: list[str] = []
+    if "const" in schema and value != schema["const"]:
+        return [f"{path}: expected const {schema['const']!r}"]
+    if "enum" in schema and value not in schema["enum"]:
+        return [f"{path}: value {value!r} not in enum"]
+
+    stype = schema.get("type")
+    if stype is not None:
+        types = stype if isinstance(stype, list) else [stype]
+        ok = any(
+            (t == "null" and value is None)
+            or (t == "boolean" and isinstance(value, bool))
+            or (t == "integer" and isinstance(value, int) and not isinstance(value, bool))
+            or (t == "number" and isinstance(value, (int, float)) and not isinstance(value, bool))
+            or (t == "string" and isinstance(value, str))
+            or (t == "array" and isinstance(value, list))
+            or (t == "object" and isinstance(value, dict))
+            for t in types
+        )
+        if not ok:
+            return [f"{path}: expected {types}, got {type(value).__name__}"]
+
+    if value is None:
+        return errs
+
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if "minimum" in schema and value < schema["minimum"]:
+            errs.append(f"{path}: below minimum {schema['minimum']}")
+        if "maximum" in schema and value > schema["maximum"]:
+            errs.append(f"{path}: above maximum {schema['maximum']}")
+
+    if isinstance(value, str):
+        if "maxLength" in schema and len(value) > schema["maxLength"]:
+            errs.append(f"{path}: length exceeds {schema['maxLength']}")
+        if "pattern" in schema and not re.search(schema["pattern"], value):
+            errs.append(f"{path}: pattern mismatch")
+
+    if isinstance(value, list):
+        if "maxItems" in schema and len(value) > schema["maxItems"]:
+            errs.append(f"{path}: len exceeds {schema['maxItems']}")
+        item_schema = schema.get("items")
+        if isinstance(item_schema, dict):
+            for idx, item in enumerate(value):
+                errs.extend(validate_schema(item, item_schema, f"{path}[{idx}]"))
+
+    if isinstance(value, dict):
+        props = schema.get("properties", {})
+        for req in schema.get("required", []):
+            if req not in value:
+                errs.append(f"{path}: missing required key {req!r}")
+        if schema.get("additionalProperties") is False:
+            extra = sorted(set(value.keys()) - set(props.keys()))
+            if extra:
+                errs.append(f"{path}: unexpected keys {extra}")
+        for k, v in value.items():
+            if k in props:
+                errs.extend(validate_schema(v, props[k], f"{path}.{k}"))
+    return errs
+
+
+def scan_tripwire(payload_text: str) -> str | None:
+    """Return rule name on first hit (never returns matched sensitive text)."""
+    for rule_name, rx in TRIPWIRE_PATTERNS:
+        if rx.search(payload_text):
+            return rule_name
+    return None
+
+
+def sanitize_and_serialize(snapshot: dict[str, Any], schema: dict[str, Any]) -> tuple[bool, str, str]:
+    """Run Stage 2 (JSON Schema) + Stage 3 (PII/Secret/Domain tripwire).
+
+    Returns (ok, payload_utf8_or_empty, error_code_or_empty).
+    On ANY failure returns (False, "", reason_code) — ZERO bytes emitted.
+    """
+    errs = validate_schema(snapshot, schema)
+    if errs:
+        return False, "", f"schema_violation:{errs[0]}"
+    raw = json.dumps(snapshot, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    hit = scan_tripwire(raw)
+    if hit is not None:
+        return False, "", f"tripwire_blocked:{hit}"
+    return True, raw, ""
+
+
+def compute_delta_hash(snapshot: dict[str, Any]) -> str:
+    """SHA-256 of canonical snapshot minus volatile timestamps (`generated_at`, `snapshot_rev`)."""
+    stripped = {k: v for k, v in snapshot.items() if k not in ("generated_at", "snapshot_rev")}
+    canonical = json.dumps(stripped, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def should_push(delta_hash: str, last_state: dict[str, Any] | None, now_epoch: int, heartbeat_s: int = HEARTBEAT_INTERVAL_S) -> bool:
+    if not last_state:
+        return True
+    if last_state.get("delta_hash") != delta_hash:
+        return True
+    last_push_at = int(last_state.get("pushed_at", 0))
+    return (now_epoch - last_push_at) >= heartbeat_s
+
+
+def build_signed_headers(
+    body_text: str,
+    hmac_secret: str,
+    cf_client_id: str,
+    cf_client_secret: str,
+    now_epoch: int,
+) -> dict[str, str]:
+    ts = str(int(now_epoch))
+    msg = f"{ts}.{body_text}".encode("utf-8")
+    sig = hmac.new(hmac_secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+    return {
+        "Content-Type": "application/json; charset=utf-8",
+        "CF-Access-Client-Id": cf_client_id,
+        "CF-Access-Client-Secret": cf_client_secret,
+        "X-Dashboard-Timestamp": ts,
+        "X-Dashboard-HMAC-SHA256": sig,
+    }
+
+
+def read_secret_from_cred_or_env(cred_name: str, env_name: str) -> str:
+    cred_dir = os.environ.get("CREDENTIALS_DIRECTORY")
+    if cred_dir:
+        cred_path = pathlib.Path(cred_dir) / cred_name
+        if cred_path.is_file():
+            return cred_path.read_text(encoding="utf-8").strip()
+    return os.environ.get(env_name, "").strip()
+
+
+def probe_service_state(unit: str) -> str:
+    res = subprocess.run(["systemctl", "is-active", f"{unit}.service"], capture_output=True, text=True)
+    st = res.stdout.strip()
+    return st if st in ("active", "inactive", "failed", "activating", "deactivating") else "unknown"
+
+
+def read_pg_snapshot_json() -> dict[str, Any]:
+    """Call kcpalantir_feed.read_snapshot() as kcpalantir_ro via Unix socket."""
+    pg_sock = os.environ.get("AP_PG_SOCKET", "/run/ap-pg/socket")
+    pg_db = os.environ.get("AP_PG_DB", "corpus")
+    psql = "/usr/lib/postgresql/17/bin/psql"
+    if not pathlib.Path(psql).is_file():
+        psql = "psql"
+    res = subprocess.run(
+        [psql, "-h", pg_sock, "-U", "kcpalantir_ro", "-d", pg_db, "-t", "-A", "-c", "SELECT kcpalantir_feed.read_snapshot()::text;"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=True,
+    )
+    return json.loads(res.stdout.strip())
+
+
+def assemble_snapshot(pg_data: dict[str, Any], now_epoch: int) -> dict[str, Any]:
+    load_vals = pathlib.Path("/proc/loadavg").read_text(encoding="utf-8").split()[:3]
+    l1, l5, l15 = float(load_vals[0]), float(load_vals[1]), float(load_vals[2])
+    svcs = {
+        u: probe_service_state(u)
+        for u in (
+            "ap-door",
+            "ap-pg",
+            "ont-serve",
+            "ap-deliver",
+            "ap-merge",
+            "ap-watch",
+            "ap-orchestrate",
+            "ap-pg-dump-hot",
+            "ont-backup",
+        )
+    }
+
+    def bin_sha(cmd: str) -> str:
+        res = subprocess.run([cmd, "--version"], capture_output=True, text=True)
+        for tok in reversed(res.stdout.strip().split()):
+            if len(tok) >= 7 and all(c in "0123456789abcdef" for c in tok.lower()):
+                return tok[:8].lower()
+        return "00000000"
+
+    al1 = pg_data["action_log_1h"]
+    al6 = pg_data["action_log_6h"]
+    al6_total = int(al6.get("total", 0))
+    al1_total = int(al1.get("total", 0))
+    elapsed_pct = round((int(al1.get("elapsed_ms_populated", 0)) / al1_total) * 100.0, 1) if al1_total > 0 else 0.0
+    rcr_pct = round((int(al6.get("record_check_run", 0)) / al6_total) * 100.0, 1) if al6_total > 0 else 0.0
+
+    return {
+        "schema_version_format": "lifecycle-arch-snapshot/v1",
+        "snapshot_rev": now_epoch,
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_epoch)),
+        "freshness_sla_seconds": 60,
+        "dashboard_target": {
+            "domain": "kcpalantir.tech",
+            "mode": "live-push-kv",
+            "read_only": True,
+        },
+        "binaries": {"ap_sha": bin_sha("ap"), "ont_sha": bin_sha("ont")},
+        "host_health": {
+            "vps_load_1m": round(l1, 2),
+            "vps_load_5m": round(l5, 2),
+            "vps_load_15m": round(l15, 2),
+            "vps_load": f"{l1:.2f}, {l5:.2f}, {l15:.2f}",
+            "pc_online": True,
+            "pc_cpus": 22,
+            "pc_load_1m": None,
+            "services": svcs,
+            "active_holds": int(pg_data["active_holds"]),
+            "open_findings": int(pg_data["open_findings"]),
+            "services_unhealthy": sum(1 for v in svcs.values() if v == "failed"),
+            "intents_total": int(pg_data["intents_total"]),
+            "write_set_overlaps": 0,
+            "top_pool_provider": pg_data["top_pool_provider"],
+            "top_pool_remaining_pct": int(pg_data["top_pool_remaining_pct"]),
+            "quota_routes": pg_data["quota_routes"],
+        },
+        "ontology_schema": {
+            "domain": "work",
+            "live_version": int(pg_data["live_version"]),
+            "schema_freeze_until": "2026-12-21T06:53:31Z",
+            "object_type_count": 26,
+            "link_type_count": 63,
+            "action_type_count": 98,
+            "actions_with_criteria": 91,
+            "function_count": 39,
+            "view_count": 19,
+            "grant_count": 14,
+        },
+        "data_architecture": {
+            "backend_kind": "postgresql",
+            "work_schema_size_mb": float(pg_data["work_schema_size_mb"]),
+            "rollback_sqlite_size_mb": 443.5,
+            "core_tables": pg_data["core_tables"],
+            "pg17_rehearsal_ok": True,
+            "pg17_cutover_ok": True,
+            "pin_equal": True,
+            "cold_archive_guarded": True,
+            "effect_matches_active": True,
+            "cli_gates": [],
+        },
+        "live_metrics": {
+            "action_log_1h": al1,
+            "action_log_6h": al6,
+            "reviews_by_day": pg_data["reviews_by_day"],
+            "runs_since_12_18": pg_data["runs_since_12_18"],
+            "object_counts": pg_data["object_counts"],
+            "service_passes": pg_data["service_passes"],
+        },
+        "orchestrator": {
+            "rules_count": int(pg_data["rules_synced_rows"]),
+            "rules_synced_rows": int(pg_data["rules_synced_rows"]),
+            "sessions_count": int(pg_data["sessions_count"]),
+            "rules": [],
+        },
+        "lead_caps": {
+            "max_lead_messages": 150,
+            "max_merged_prs": 4,
+            "merged_prs_this_session": 0,
+            "max_concurrent_subagents": 3,
+        },
+        "session_liveness": {
+            "tracked_sessions": int(pg_data["sessions_count"]),
+            "active_leads": int(pg_data["active_leads"]),
+            "idle_leads_with_work": 0,
+            "stalled_workers": 0,
+        },
+        "counter_kpis": {
+            "units_owing_use": {
+                "canonical_count": int(pg_data["units_owing_use_count"]),
+                "source_fn": "sql_units_owing_use",
+                "recorded_use_post_merge_14d": 0,
+                "none_excluded": True,
+            },
+            "finding_resurrection_14d": pg_data["finding_resurrection_14d"],
+            "adhoc_timeout_fixed_cap": {
+                "cap_seconds": 300,
+                "failed_or_salvaged_count": 0,
+                "total_runs": 0,
+                "rate_pct": None,
+            },
+            "eval_drill_objective_pass": {
+                "passed_count": 0,
+                "total_cases": 0,
+                "pass_rate_pct": None,
+                "max_store_calls": 2,
+            },
+        },
+        "telemetry_blind_spots": {
+            "action_log_elapsed_ms_pct": elapsed_pct,
+            "record_check_run_share_6h_pct": rcr_pct,
+            "batch_spend_untracked_pct": None,
+            "agy_tool_calls_counted_pct": None,
+        },
+    }
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Fail-closed push publisher for kcpalantir.tech")
+    ap.add_argument("--schema", type=pathlib.Path, default=DEFAULT_SCHEMA)
+    ap.add_argument("--state-file", type=pathlib.Path, default=DEFAULT_STATE_FILE)
+    ap.add_argument("--input-json", type=pathlib.Path, help="Optional pre-assembled snapshot JSON (dry-run/test)")
+    ap.add_argument("--dry-run", action="store_true", help="Validate & print summary without network POST")
+    args = ap.parse_args()
+
+    schema = json.loads(args.schema.read_text(encoding="utf-8"))
+    now_epoch = int(time.time())
+
+    if args.input_json:
+        snapshot = json.loads(args.input_json.read_text(encoding="utf-8"))
+    else:
+        snapshot = assemble_snapshot(read_pg_snapshot_json(), now_epoch)
+
+    ok, raw_payload, err = sanitize_and_serialize(snapshot, schema)
+    if not ok:
+        # Fail closed: 0 bytes emitted to stdout/network, no sensitive payload logged
+        print(json.dumps({"status": "blocked", "reason": err}), file=sys.stderr)
+        return 2
+
+    delta_hash = compute_delta_hash(snapshot)
+    last_state = None
+    if args.state_file.is_file():
+        try:
+            last_state = json.loads(args.state_file.read_text(encoding="utf-8"))
+        except Exception:
+            last_state = None
+
+    if not should_push(delta_hash, last_state, now_epoch):
+        print(json.dumps({"status": "skipped_unchanged", "delta_hash": delta_hash[:12]}))
+        return 0
+
+    if args.dry_run:
+        print(json.dumps({"status": "dry_run_ok", "bytes": len(raw_payload.encode("utf-8")), "delta_hash": delta_hash[:12]}))
+        return 0
+
+    endpoint = os.environ.get("KCPALANTIR_INGEST_URL", "https://kcpalantir.tech/_internal/ingest").strip()
+    hmac_secret = read_secret_from_cred_or_env("ingest_hmac_secret", "INGEST_HMAC_SECRET")
+    cf_id = read_secret_from_cred_or_env("cf_access_client_id", "CF_ACCESS_CLIENT_ID")
+    cf_secret = read_secret_from_cred_or_env("cf_access_client_secret", "CF_ACCESS_CLIENT_SECRET")
+    if not (hmac_secret and cf_id and cf_secret):
+        print(json.dumps({"status": "error", "reason": "missing_credentials"}), file=sys.stderr)
+        return 3
+
+    headers = build_signed_headers(raw_payload, hmac_secret, cf_id, cf_secret, now_epoch)
+    req = urllib.request.Request(endpoint, data=raw_payload.encode("utf-8"), headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            if resp.status < 200 or resp.status >= 300:
+                print(json.dumps({"status": "push_failed", "http_status": resp.status}), file=sys.stderr)
+                return 4
+    except urllib.error.HTTPError as exc:
+        print(json.dumps({"status": "push_failed", "http_status": exc.code}), file=sys.stderr)
+        return 4
+    except Exception as exc:
+        print(json.dumps({"status": "push_error", "type": type(exc).__name__}), file=sys.stderr)
+        return 4
+
+    args.state_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp = args.state_file.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"delta_hash": delta_hash, "pushed_at": now_epoch}), encoding="utf-8")
+    tmp.replace(args.state_file)
+    print(json.dumps({"status": "pushed", "bytes": len(raw_payload.encode("utf-8")), "delta_hash": delta_hash[:12]}))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

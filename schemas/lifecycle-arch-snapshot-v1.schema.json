@@ -1,0 +1,413 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://kcpalantir.tech/schemas/lifecycle-arch-snapshot-v1.schema.json",
+  "title": "lifecycle-arch-snapshot/v1",
+  "description": "Strict zero-PII, zero-KRW, zero-Academy, aggregate-only operational snapshot contract for kcpalantir.tech. additionalProperties is false at every level. KPIs are strictly deterministic and counter-metric-paired (Opus S3).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version_format",
+    "snapshot_rev",
+    "generated_at",
+    "freshness_sla_seconds",
+    "dashboard_target",
+    "binaries",
+    "host_health",
+    "ontology_schema",
+    "data_architecture",
+    "live_metrics",
+    "orchestrator",
+    "lead_caps",
+    "session_liveness",
+    "counter_kpis",
+    "telemetry_blind_spots"
+  ],
+  "properties": {
+    "schema_version_format": { "type": "string", "const": "lifecycle-arch-snapshot/v1" },
+    "snapshot_rev": { "type": "integer", "minimum": 0 },
+    "generated_at": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$" },
+    "freshness_sla_seconds": { "type": "integer", "minimum": 5, "maximum": 300 },
+    "dashboard_target": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["domain", "mode", "read_only"],
+      "properties": {
+        "domain": { "type": "string", "const": "kcpalantir.tech" },
+        "mode": { "type": "string", "enum": ["static-embedded", "live-push-kv", "live-push-kv-sse"] },
+        "read_only": { "type": "boolean", "const": true }
+      }
+    },
+    "binaries": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ap_sha", "ont_sha"],
+      "properties": {
+        "ap_sha": { "type": "string", "pattern": "^[0-9a-f]{7,40}$" },
+        "ont_sha": { "type": "string", "pattern": "^[0-9a-f]{7,40}$" }
+      }
+    },
+    "host_health": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "vps_load_1m",
+        "vps_load_5m",
+        "vps_load_15m",
+        "vps_load",
+        "pc_online",
+        "pc_cpus",
+        "pc_load_1m",
+        "services",
+        "active_holds",
+        "open_findings",
+        "services_unhealthy",
+        "intents_total",
+        "write_set_overlaps",
+        "top_pool_provider",
+        "top_pool_remaining_pct",
+        "quota_routes"
+      ],
+      "properties": {
+        "vps_load_1m": { "type": "number", "minimum": 0 },
+        "vps_load_5m": { "type": "number", "minimum": 0 },
+        "vps_load_15m": { "type": "number", "minimum": 0 },
+        "vps_load": { "type": "string", "pattern": "^[0-9]+\\.[0-9]{1,2}, [0-9]+\\.[0-9]{1,2}, [0-9]+\\.[0-9]{1,2}$" },
+        "pc_online": { "type": "boolean" },
+        "pc_cpus": { "type": "integer", "minimum": 0, "maximum": 1024 },
+        "pc_load_1m": { "type": ["number", "null"], "minimum": 0 },
+        "services": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "ap-door",
+            "ap-pg",
+            "ont-serve",
+            "ap-deliver",
+            "ap-merge",
+            "ap-watch",
+            "ap-orchestrate",
+            "ap-pg-dump-hot",
+            "ont-backup"
+          ],
+          "properties": {
+            "ap-door": { "type": "string", "enum": ["active", "inactive", "failed", "activating", "deactivating", "unknown"] },
+            "ap-pg": { "type": "string", "enum": ["active", "inactive", "failed", "activating", "deactivating", "unknown"] },
+            "ont-serve": { "type": "string", "enum": ["active", "inactive", "failed", "activating", "deactivating", "unknown"] },
+            "ap-deliver": { "type": "string", "enum": ["active", "inactive", "failed", "activating", "deactivating", "unknown"] },
+            "ap-merge": { "type": "string", "enum": ["active", "inactive", "failed", "activating", "deactivating", "unknown"] },
+            "ap-watch": { "type": "string", "enum": ["active", "inactive", "failed", "activating", "deactivating", "unknown"] },
+            "ap-orchestrate": { "type": "string", "enum": ["active", "inactive", "failed", "activating", "deactivating", "unknown"] },
+            "ap-pg-dump-hot": { "type": "string", "enum": ["active", "inactive", "failed", "activating", "deactivating", "unknown"] },
+            "ont-backup": { "type": "string", "enum": ["active", "inactive", "failed", "activating", "deactivating", "unknown"] }
+          }
+        },
+        "active_holds": { "type": "integer", "minimum": 0 },
+        "open_findings": { "type": "integer", "minimum": 0 },
+        "services_unhealthy": { "type": "integer", "minimum": 0 },
+        "intents_total": { "type": "integer", "minimum": 0 },
+        "write_set_overlaps": { "type": "integer", "minimum": 0 },
+        "top_pool_provider": { "type": "string", "enum": ["agy", "codex", "claude", "gcp-vertex-ai", "none"] },
+        "top_pool_remaining_pct": { "type": "integer", "minimum": 0, "maximum": 100 },
+        "quota_routes": {
+          "type": "array",
+          "maxItems": 20,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["provider", "pool_kind", "remaining_pct", "tier_rank"],
+            "properties": {
+              "provider": { "type": "string", "enum": ["agy", "codex", "claude", "gcp-vertex-ai"] },
+              "pool_kind": { "type": "string", "enum": ["rolling_5h", "rolling_7d", "monthly_credit", "subscription"] },
+              "remaining_pct": { "type": "integer", "minimum": 0, "maximum": 100 },
+              "tier_rank": { "type": "integer", "minimum": 1, "maximum": 10 },
+              "expires_date": { "type": ["string", "null"], "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" }
+            }
+          }
+        }
+      }
+    },
+    "ontology_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "domain",
+        "live_version",
+        "schema_freeze_until",
+        "object_type_count",
+        "link_type_count",
+        "action_type_count",
+        "actions_with_criteria",
+        "function_count",
+        "view_count",
+        "grant_count"
+      ],
+      "properties": {
+        "domain": { "type": "string", "const": "work" },
+        "live_version": { "type": "integer", "minimum": 1 },
+        "schema_freeze_until": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$" },
+        "object_type_count": { "type": "integer", "minimum": 0 },
+        "link_type_count": { "type": "integer", "minimum": 0 },
+        "action_type_count": { "type": "integer", "minimum": 0 },
+        "actions_with_criteria": { "type": "integer", "minimum": 0 },
+        "function_count": { "type": "integer", "minimum": 0 },
+        "view_count": { "type": "integer", "minimum": 0 },
+        "grant_count": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "data_architecture": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "backend_kind",
+        "work_schema_size_mb",
+        "rollback_sqlite_size_mb",
+        "core_tables",
+        "pg17_rehearsal_ok",
+        "pg17_cutover_ok",
+        "pin_equal",
+        "cold_archive_guarded",
+        "effect_matches_active",
+        "cli_gates"
+      ],
+      "properties": {
+        "backend_kind": { "type": "string", "enum": ["postgresql", "sqlite"] },
+        "work_schema_size_mb": { "type": "number", "minimum": 0 },
+        "rollback_sqlite_size_mb": { "type": "number", "minimum": 0 },
+        "core_tables": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["heads", "history", "action_log", "action_edits", "fn_calls", "schema_installs"],
+          "properties": {
+            "heads": { "type": "integer", "minimum": 0 },
+            "history": { "type": "integer", "minimum": 0 },
+            "action_log": { "type": "integer", "minimum": 0 },
+            "action_edits": { "type": "integer", "minimum": 0 },
+            "fn_calls": { "type": "integer", "minimum": 0 },
+            "schema_installs": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "pg17_rehearsal_ok": { "type": "boolean" },
+        "pg17_cutover_ok": { "type": "boolean" },
+        "pin_equal": { "type": "boolean" },
+        "cold_archive_guarded": { "type": "boolean" },
+        "effect_matches_active": { "type": "boolean" },
+        "cli_gates": {
+          "type": "array",
+          "maxItems": 16,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["command", "sqlite_ms", "pg_ms", "limit_ms", "pass"],
+            "properties": {
+              "command": { "type": "string", "maxLength": 64, "pattern": "^[a-z0-9 _-]+$" },
+              "sqlite_ms": { "type": "number", "minimum": 0 },
+              "pg_ms": { "type": "number", "minimum": 0 },
+              "limit_ms": { "type": "number", "minimum": 0 },
+              "pass": { "type": "boolean" }
+            }
+          }
+        }
+      }
+    },
+    "live_metrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["action_log_1h", "action_log_6h", "reviews_by_day", "runs_since_12_18", "object_counts", "service_passes"],
+      "properties": {
+        "action_log_1h": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["total", "refused", "req_reused", "record_check_run", "elapsed_ms_populated", "p95_ms"],
+          "properties": {
+            "total": { "type": "integer", "minimum": 0 },
+            "refused": { "type": "integer", "minimum": 0 },
+            "req_reused": { "type": "integer", "minimum": 0 },
+            "record_check_run": { "type": "integer", "minimum": 0 },
+            "elapsed_ms_populated": { "type": "integer", "minimum": 0 },
+            "p95_ms": { "type": ["number", "null"], "minimum": 0 }
+          }
+        },
+        "action_log_6h": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["total", "refused", "req_reused", "record_check_run"],
+          "properties": {
+            "total": { "type": "integer", "minimum": 0 },
+            "refused": { "type": "integer", "minimum": 0 },
+            "req_reused": { "type": "integer", "minimum": 0 },
+            "record_check_run": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "reviews_by_day": {
+          "type": "array",
+          "maxItems": 31,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["day", "total", "unit_null", "repair", "accept"],
+            "properties": {
+              "day": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+              "total": { "type": "integer", "minimum": 0 },
+              "unit_null": { "type": "integer", "minimum": 0 },
+              "repair": { "type": "integer", "minimum": 0 },
+              "accept": { "type": "integer", "minimum": 0 }
+            }
+          }
+        },
+        "runs_since_12_18": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["total", "priced_settled", "xhigh_legacy"],
+          "properties": {
+            "total": { "type": "integer", "minimum": 0 },
+            "priced_settled": { "type": "integer", "minimum": 0 },
+            "xhigh_legacy": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "object_counts": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["intent", "unit", "merge", "review", "install", "run", "check_run", "finding", "hold"],
+          "properties": {
+            "intent": { "type": "integer", "minimum": 0 },
+            "unit": { "type": "integer", "minimum": 0 },
+            "merge": { "type": "integer", "minimum": 0 },
+            "review": { "type": "integer", "minimum": 0 },
+            "install": { "type": "integer", "minimum": 0 },
+            "run": { "type": "integer", "minimum": 0 },
+            "check_run": { "type": "integer", "minimum": 0 },
+            "finding": { "type": "integer", "minimum": 0 },
+            "hold": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "service_passes": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["ap_deliver", "ont_backup"],
+          "properties": {
+            "ap_deliver": { "type": "integer", "minimum": 0 },
+            "ont_backup": { "type": "integer", "minimum": 0 }
+          }
+        }
+      }
+    },
+    "orchestrator": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["rules_count", "rules_synced_rows", "sessions_count", "rules"],
+      "properties": {
+        "rules_count": { "type": "integer", "minimum": 0 },
+        "rules_synced_rows": { "type": "integer", "minimum": 0 },
+        "sessions_count": { "type": "integer", "minimum": 0 },
+        "rules": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "event_kind", "effect_action", "enabled"],
+            "properties": {
+              "name": { "type": "string", "maxLength": 64, "pattern": "^[a-z0-9_-]+$" },
+              "event_kind": { "type": "string", "maxLength": 64, "pattern": "^[a-z0-9_-]+$" },
+              "effect_action": { "type": "string", "maxLength": 64, "pattern": "^[a-z0-9:_-]+$" },
+              "enabled": { "type": "boolean" }
+            }
+          }
+        }
+      }
+    },
+    "lead_caps": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["max_lead_messages", "max_merged_prs", "merged_prs_this_session", "max_concurrent_subagents"],
+      "properties": {
+        "max_lead_messages": { "type": "integer", "minimum": 1 },
+        "max_merged_prs": { "type": "integer", "minimum": 1 },
+        "merged_prs_this_session": { "type": "integer", "minimum": 0 },
+        "max_concurrent_subagents": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "session_liveness": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tracked_sessions", "active_leads", "idle_leads_with_work", "stalled_workers"],
+      "properties": {
+        "tracked_sessions": { "type": "integer", "minimum": 0 },
+        "active_leads": { "type": "integer", "minimum": 0 },
+        "idle_leads_with_work": { "type": "integer", "minimum": 0 },
+        "stalled_workers": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "counter_kpis": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "units_owing_use",
+        "finding_resurrection_14d",
+        "adhoc_timeout_fixed_cap",
+        "eval_drill_objective_pass"
+      ],
+      "properties": {
+        "units_owing_use": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["canonical_count", "source_fn", "recorded_use_post_merge_14d", "none_excluded"],
+          "properties": {
+            "canonical_count": { "type": "integer", "minimum": 0 },
+            "source_fn": { "type": "string", "const": "sql_units_owing_use" },
+            "recorded_use_post_merge_14d": { "type": "integer", "minimum": 0 },
+            "none_excluded": { "type": "boolean", "const": true }
+          }
+        },
+        "finding_resurrection_14d": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["resurrected_count", "closed_count", "rate_pct"],
+          "properties": {
+            "resurrected_count": { "type": "integer", "minimum": 0 },
+            "closed_count": { "type": "integer", "minimum": 0 },
+            "rate_pct": { "type": ["number", "null"], "minimum": 0, "maximum": 100 }
+          }
+        },
+        "adhoc_timeout_fixed_cap": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["cap_seconds", "failed_or_salvaged_count", "total_runs", "rate_pct"],
+          "properties": {
+            "cap_seconds": { "type": "integer", "minimum": 1 },
+            "failed_or_salvaged_count": { "type": "integer", "minimum": 0 },
+            "total_runs": { "type": "integer", "minimum": 0 },
+            "rate_pct": { "type": ["number", "null"], "minimum": 0, "maximum": 100 }
+          }
+        },
+        "eval_drill_objective_pass": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["passed_count", "total_cases", "pass_rate_pct", "max_store_calls"],
+          "properties": {
+            "passed_count": { "type": "integer", "minimum": 0 },
+            "total_cases": { "type": "integer", "minimum": 0 },
+            "pass_rate_pct": { "type": ["number", "null"], "minimum": 0, "maximum": 100 },
+            "max_store_calls": { "type": "integer", "minimum": 1, "maximum": 2 }
+          }
+        }
+      }
+    },
+    "telemetry_blind_spots": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "action_log_elapsed_ms_pct",
+        "record_check_run_share_6h_pct",
+        "batch_spend_untracked_pct",
+        "agy_tool_calls_counted_pct"
+      ],
+      "properties": {
+        "action_log_elapsed_ms_pct": { "type": "number", "minimum": 0, "maximum": 100 },
+        "record_check_run_share_6h_pct": { "type": "number", "minimum": 0, "maximum": 100 },
+        "batch_spend_untracked_pct": { "type": ["number", "null"], "minimum": 0, "maximum": 100 },
+        "agy_tool_calls_counted_pct": { "type": ["number", "null"], "minimum": 0, "maximum": 100 }
+      }
+    }
+  }
+}

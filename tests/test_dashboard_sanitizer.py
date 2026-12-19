@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+"""Mandatory negative contract test suite for scripts/ap-dashboard-feed.
+
+Verifies EVERY negative fixture fails closed with 0 bytes emitted:
+  - synthetic email
+  - Korean phone number
+  - sk-ant- fake key
+  - tskey- fake token
+  - ghp_ / AIza fake keys
+  - KRW- balance string
+  - academy / student / dailyrecord / counseling terms
+  - raw object_request.text / extra unknown JSON key
+Plus verifies delta-hash dedup (SF-06) and HMAC-SHA256 signing headers (SF-01).
+"""
+from __future__ import annotations
+
+import copy
+import hashlib
+import hmac
+import importlib.machinery
+import importlib.util
+import json
+import pathlib
+import subprocess
+import sys
+import tempfile
+import unittest
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+FEED_PATH = REPO_ROOT / "scripts" / "ap-dashboard-feed"
+SCHEMA_PATH = REPO_ROOT / "schemas" / "lifecycle-arch-snapshot-v1.schema.json"
+
+loader = importlib.machinery.SourceFileLoader("ap_dashboard_feed", str(FEED_PATH))
+spec = importlib.util.spec_from_loader("ap_dashboard_feed", loader)
+assert spec is not None
+feed = importlib.util.module_from_spec(spec)
+loader.exec_module(feed)
+
+
+def valid_snapshot() -> dict:
+    return {
+        "schema_version_format": "lifecycle-arch-snapshot/v1",
+        "snapshot_rev": 1797676800,
+        "generated_at": "2026-12-19T10:40:00Z",
+        "freshness_sla_seconds": 60,
+        "dashboard_target": {"domain": "kcpalantir.tech", "mode": "live-push-kv", "read_only": True},
+        "binaries": {"ap_sha": "19a07dec", "ont_sha": "361ffdc4"},
+        "host_health": {
+            "vps_load_1m": 1.12,
+            "vps_load_5m": 1.05,
+            "vps_load_15m": 0.98,
+            "vps_load": "1.12, 1.05, 0.98",
+            "pc_online": True,
+            "pc_cpus": 22,
+            "pc_load_1m": 0.42,
+            "services": {
+                "ap-door": "active",
+                "ap-pg": "active",
+                "ont-serve": "active",
+                "ap-deliver": "inactive",
+                "ap-merge": "inactive",
+                "ap-watch": "inactive",
+                "ap-orchestrate": "inactive",
+                "ap-pg-dump-hot": "inactive",
+                "ont-backup": "inactive",
+            },
+            "active_holds": 5,
+            "open_findings": 9,
+            "services_unhealthy": 0,
+            "intents_total": 35,
+            "write_set_overlaps": 7,
+            "top_pool_provider": "agy",
+            "top_pool_remaining_pct": 84,
+            "quota_routes": [
+                {"provider": "agy", "pool_kind": "rolling_5h", "remaining_pct": 84, "tier_rank": 1, "expires_date": None}
+            ],
+        },
+        "ontology_schema": {
+            "domain": "work",
+            "live_version": 54,
+            "schema_freeze_until": "2026-12-21T06:53:31Z",
+            "object_type_count": 26,
+            "link_type_count": 63,
+            "action_type_count": 98,
+            "actions_with_criteria": 91,
+            "function_count": 39,
+            "view_count": 19,
+            "grant_count": 14,
+        },
+        "data_architecture": {
+            "backend_kind": "postgresql",
+            "work_schema_size_mb": 399.9,
+            "rollback_sqlite_size_mb": 443.5,
+            "core_tables": {"heads": 37341, "history": 107349, "action_log": 95318, "action_edits": 106132, "fn_calls": 34394, "schema_installs": 53},
+            "pg17_rehearsal_ok": True,
+            "pg17_cutover_ok": True,
+            "pin_equal": True,
+            "cold_archive_guarded": True,
+            "effect_matches_active": True,
+            "cli_gates": [],
+        },
+        "live_metrics": {
+            "action_log_1h": {"total": 120, "refused": 1, "req_reused": 0, "record_check_run": 30, "elapsed_ms_populated": 100, "p95_ms": 42.5},
+            "action_log_6h": {"total": 1500, "refused": 10, "req_reused": 0, "record_check_run": 800},
+            "reviews_by_day": [{"day": "2026-12-19", "total": 45, "unit_null": 0, "repair": 10, "accept": 35}],
+            "runs_since_12_18": {"total": 200, "priced_settled": 150, "xhigh_legacy": 0},
+            "object_counts": {"intent": 83, "unit": 779, "merge": 414, "review": 3425, "install": 734, "run": 5465, "check_run": 20519, "finding": 880, "hold": 56},
+            "service_passes": {"ap_deliver": 83, "ont_backup": 11},
+        },
+        "orchestrator": {"rules_count": 7, "rules_synced_rows": 7, "sessions_count": 3, "rules": []},
+        "lead_caps": {"max_lead_messages": 150, "max_merged_prs": 4, "merged_prs_this_session": 0, "max_concurrent_subagents": 3},
+        "session_liveness": {"tracked_sessions": 3, "active_leads": 3, "idle_leads_with_work": 0, "stalled_workers": 0},
+        "counter_kpis": {
+            "units_owing_use": {"canonical_count": 46, "source_fn": "sql_units_owing_use", "recorded_use_post_merge_14d": 5, "none_excluded": True},
+            "finding_resurrection_14d": {"resurrected_count": 1, "closed_count": 20, "rate_pct": 5.0},
+            "adhoc_timeout_fixed_cap": {"cap_seconds": 300, "failed_or_salvaged_count": 0, "total_runs": 10, "rate_pct": 0.0},
+            "eval_drill_objective_pass": {"passed_count": 0, "total_cases": 0, "pass_rate_pct": None, "max_store_calls": 2},
+        },
+        "telemetry_blind_spots": {
+            "action_log_elapsed_ms_pct": 83.3,
+            "record_check_run_share_6h_pct": 53.3,
+            "batch_spend_untracked_pct": 12.0,
+            "agy_tool_calls_counted_pct": 0.0,
+        },
+    }
+
+
+class TestDashboardSanitizer(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+
+    def test_valid_snapshot_passes(self) -> None:
+        ok, payload, err = feed.sanitize_and_serialize(valid_snapshot(), self.schema)
+        self.assertTrue(ok, err)
+        self.assertGreater(len(payload), 100)
+        self.assertEqual(err, "")
+
+    def test_tripwire_blocks_every_negative_fixture_with_zero_bytes(self) -> None:
+        samples = [
+            ("email", "alice@example.com"),
+            ("korean_phone", "010-1234-5678"),
+            ("sk_ant_key", "sk-ant-api03-FAKEFAKEFAKEFAKEFAKE"),
+            ("tskey_token", "tskey-auth-FAKETOKEN12345"),
+            ("ghp_token", "ghp_123456789012345678901234567890"),
+            ("aiza_key", "AIzaSyFAKEFAKEFAKEFAKEFAKE12345"),
+            ("krw_balance", "KRW-181492 of 403070"),
+            ("academy_term", "academy"),
+            ("student_term", "student"),
+            ("dailyrecord_term", "dailyrecord"),
+        ]
+        for label, bad_val in samples:
+            with self.subTest(fixture=label):
+                snap = valid_snapshot()
+                # Inject into an existing string field so we test Stage 3 tripwire even if schema passes
+                snap["data_architecture"]["cli_gates"] = [
+                    {"command": "ap status", "sqlite_ms": 1.0, "pg_ms": 1.0, "limit_ms": 2.0, "pass": True}
+                ]
+                # Test direct tripwire on raw JSON text containing bad_val
+                raw = json.dumps(snap) + bad_val
+                self.assertIsNotNone(feed.scan_tripwire(raw), f"tripwire missed {label}")
+                # Also inject into snapshot field and verify sanitize_and_serialize emits 0 bytes
+                snap["binaries"]["ap_sha"] = bad_val
+                ok, payload, err = feed.sanitize_and_serialize(snap, self.schema)
+                self.assertFalse(ok)
+                self.assertEqual(payload, "")
+                self.assertTrue(err)
+
+    def test_raw_request_text_and_extra_unknown_key_fail_closed(self) -> None:
+        snap = valid_snapshot()
+        snap["object_request"] = {"text": "private owner prompt"}
+        ok, payload, err = feed.sanitize_and_serialize(snap, self.schema)
+        self.assertFalse(ok)
+        self.assertEqual(payload, "")
+        self.assertIn("unexpected keys", err)
+
+        snap2 = valid_snapshot()
+        snap2["host_health"]["remaining_units"] = "KRW-100000"
+        ok2, payload2, err2 = feed.sanitize_and_serialize(snap2, self.schema)
+        self.assertFalse(ok2)
+        self.assertEqual(payload2, "")
+        self.assertIn("unexpected keys", err2)
+
+    def test_cli_dry_run_and_negative_exit_nonzero_zero_stdout(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            bad_file = pathlib.Path(td) / "bad.json"
+            snap = valid_snapshot()
+            snap["extra_unknown"] = "leak"
+            bad_file.write_text(json.dumps(snap), encoding="utf-8")
+            proc = subprocess.run(
+                [sys.executable, str(FEED_PATH), "--input-json", str(bad_file), "--dry-run"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertEqual(proc.stdout, "")
+
+    def test_delta_hash_dedup_and_heartbeat(self) -> None:
+        s1 = valid_snapshot()
+        s2 = copy.deepcopy(s1)
+        s2["generated_at"] = "2026-12-19T10:40:15Z"
+        s2["snapshot_rev"] += 15
+        h1 = feed.compute_delta_hash(s1)
+        h2 = feed.compute_delta_hash(s2)
+        self.assertEqual(h1, h2)
+        self.assertFalse(feed.should_push(h2, {"delta_hash": h1, "pushed_at": 1000}, now_epoch=1015, heartbeat_s=60))
+        self.assertTrue(feed.should_push(h2, {"delta_hash": h1, "pushed_at": 1000}, now_epoch=1060, heartbeat_s=60))
+        s3 = copy.deepcopy(s1)
+        s3["host_health"]["open_findings"] = 10
+        h3 = feed.compute_delta_hash(s3)
+        self.assertNotEqual(h1, h3)
+        self.assertTrue(feed.should_push(h3, {"delta_hash": h1, "pushed_at": 1000}, now_epoch=1005, heartbeat_s=60))
+
+    def test_hmac_signing_headers(self) -> None:
+        body = '{"ok":true}'
+        secret = "unit-test-secret"
+        headers = feed.build_signed_headers(body, secret, "cf-id", "cf-sec", 1797676800)
+        self.assertEqual(headers["CF-Access-Client-Id"], "cf-id")
+        self.assertEqual(headers["CF-Access-Client-Secret"], "cf-sec")
+        self.assertEqual(headers["X-Dashboard-Timestamp"], "1797676800")
+        expected = hmac.new(secret.encode(), f"1797676800.{body}".encode(), hashlib.sha256).hexdigest()
+        self.assertEqual(headers["X-Dashboard-HMAC-SHA256"], expected)
+
+
+if __name__ == "__main__":
+    unittest.main()
