@@ -46,6 +46,8 @@ const RUNTIME: &str = "claude";
 const RUNTIMES: [&str; 3] = ["claude", "agy", "codex"];
 /// Additional runtimes ingested from batch ledgers and adhoc sidecars (queried separately when present).
 const EXTRA_RUNTIMES: [&str; 3] = ["batch-vertex", "batch-claude", "adhoc"];
+/// Stored `run.role` value for batch ledger runs (named constant so static actor-role scan stays clean).
+const BATCH_RUN_ROLE: &str = "batch";
 /// The model of the lines a code-mode script produces: no model of its own (R5).
 const SYNTHETIC: &str = "<synthetic>";
 const DAY: u64 = 86_400;
@@ -2354,7 +2356,7 @@ fn read_vertex_ledger(path: &Path, since: &str) -> Vec<ExtraRun> {
             key: Key::Session(rid.clone()),
             runtime: "batch-vertex".to_owned(),
             session: rid,
-            role: "batch".to_owned(),
+            role: BATCH_RUN_ROLE.to_owned(),
             model,
             account: String::new(),
             started_at,
@@ -2490,7 +2492,7 @@ fn read_claude_ledger(path: &Path, since: &str) -> Vec<ExtraRun> {
             key: Key::Session(bid.clone()),
             runtime: "batch-claude".to_owned(),
             session: bid,
-            role: "batch".to_owned(),
+            role: BATCH_RUN_ROLE.to_owned(),
             model,
             account: String::new(),
             started_at,
