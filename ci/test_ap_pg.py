@@ -498,7 +498,7 @@ class Probe(Bed):
 
 
 class Dump(Bed):
-    def test_dump_writes_every_database_and_keeps_the_newest_three(self):
+    def test_dump_writes_every_database_and_applies_tiered_retention(self):
         self.ap_pg("prepare")
         dumps = self.pg / "dumps"
         old = [f"ap-pg-2020010{d}T034000Z.dump" for d in range(1, 5)]
@@ -510,8 +510,9 @@ class Dump(Bed):
         self.assertEqual(out["databases"], ["corpus", "postgres"])
         name = Path(out["file"]).name
         self.assertRegex(name, r"^ap-pg-\d{8}T\d{6}Z\.dump$")
-        self.assertEqual(out["removed"], old[:2])
-        self.assertEqual(sorted(os.listdir(dumps)), sorted([*old[2:], name, "other.dump"]))
+        self.assertEqual(out["removed"], [])
+        self.assertEqual(out["kept"], 5)
+        self.assertEqual(sorted(os.listdir(dumps)), sorted([*old, name, "other.dump"]))
         self.assertEqual(stat.S_IMODE((dumps / name).stat().st_mode), 0o600)
         with tarfile.open(dumps / name) as tar:
             self.assertEqual(tar.getnames(), ["corpus.dump", "postgres.dump"])
@@ -682,9 +683,45 @@ class UnitFiles(unittest.TestCase):
                           "ap-pg dump"])
         self.assertIn("Type=oneshot", svc)
         self.assertNotIn("[Install]", svc)
-        self.assertIn("OnCalendar=*-*-* 03:40:00 UTC", tmr)
+        self.assertIn("OnCalendar=*-*-* *:00,15,30,45:00 UTC", tmr)
+        self.assertNotIn("OnCalendar=*-*-* 03:40:00 UTC", tmr)
         self.assertIn("Persistent=true", tmr)
         self.assertIn("WantedBy=timers.target", tmr)
+
+    def test_prune_plan_tiered_retention(self):
+        import importlib.machinery, importlib.util
+        spec = importlib.util.spec_from_loader(
+            "ap_pg_mod",
+            importlib.machinery.SourceFileLoader("ap_pg_mod", str(Path(__file__).resolve().parents[1] / "scripts" / "ap-pg")),
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        # Build 10 days of dumps: day 1..10, 4 per hour for day 10 hours 20..23, and 1 per hour otherwise.
+        names = []
+        for day in range(1, 10):
+            for hour in (0, 12):
+                names.append(f"ap-pg-202612{day:02d}T{hour:02d}0000Z.dump")
+        for hour in range(0, 24):
+            mins = (0, 15, 30, 45) if hour >= 20 else (0,)
+            for m in mins:
+                names.append(f"ap-pg-20261210T{hour:02d}{m:02d}00Z.dump")
+        kept, removed = mod.prune_plan(names)
+        # Newest 8 (day 10, hours 22 and 23, all 4 each)
+        for hour in (22, 23):
+            for m in (0, 15, 30, 45):
+                self.assertIn(f"ap-pg-20261210T{hour:02d}{m:02d}00Z.dump", kept)
+        # Earlier hours on day 10 keep newest per hour (:45 for 20..21, :00 for 00..19)
+        self.assertIn("ap-pg-20261210T214500Z.dump", kept)
+        self.assertIn("ap-pg-20261210T204500Z.dump", kept)
+        self.assertNotIn("ap-pg-20261210T200000Z.dump", kept)
+        self.assertIn("ap-pg-20261210T000000Z.dump", kept)
+        # Newest 1 per UTC day for 7 days (days 4..10); days 1..3 removed
+        for day in range(4, 10):
+            self.assertIn(f"ap-pg-202612{day:02d}T120000Z.dump", kept)
+            self.assertNotIn(f"ap-pg-202612{day:02d}T000000Z.dump", kept)
+        for day in (1, 2, 3):
+            self.assertIn(f"ap-pg-202612{day:02d}T000000Z.dump", removed)
+            self.assertIn(f"ap-pg-202612{day:02d}T120000Z.dump", removed)
 
     def test_each_service_carries_the_r52_lines_in_service(self):
         for name in ("ap-pg.service", "ap-pg-dump.service"):

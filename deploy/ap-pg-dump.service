@@ -1,5 +1,5 @@
 [Unit]
-Description=Daily pg_dump -Fc of every database of ap-pg into /var/lib/agent-platform/pg/dumps (the newest 3 kept)
+Description=pg_dump -Fc of every database of ap-pg into /var/lib/agent-platform/pg/dumps (tiered retention: 8 recent, 24 hourly, 7 daily)
 Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/docs/runbooks/ap-pg.md
 After=ap-pg.service
 

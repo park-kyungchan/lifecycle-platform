@@ -19,7 +19,9 @@ Verbs (each prints one JSON line on stdout; exit 0 done, 1 failed, 2 usage):
                                 127.0.0.1:5432 alone; memory holds cgroup v2 current/anon/file/shmem/limit bytes or
                                 null when absent; socket is true when SELECT 1 answers as ont_engine through
                                 <RUNTIME_DIRECTORY>/socket/.s.PGSQL.5432 (peer), else false
-  dump                          pg_dump -Fc of every database into dumps/ap-pg-<UTC stamp>.dump; keeps the newest 3
+  dump                          pg_dump -Fc of every database into dumps/ap-pg-<UTC stamp>.dump; tiered retention:
+                                newest 8 dumps, plus newest 1 per UTC hour (24 hours), plus newest 1 per UTC day
+                                (7 days)
   scratch-create <name>         CREATE DATABASE <name> OWNER ont_engine, for a rehearsal on a scratch copy; a name that
                                 is not rehearse_ then 1 to 54 of [a-z0-9_] is refused (exit 2) before any statement
   scratch-drop <name>           DROP DATABASE IF EXISTS <name> WITH (FORCE), the same names only: no other database is
@@ -72,7 +74,9 @@ IDENT = f"ont root {ENGINE_ROLE}\n"
 HBA_RULES = 3
 SECRETS = "secrets.json"
 BOOTSTRAP = "bootstrap-password"
-KEEP = 3
+KEEP_RECENT = 8
+KEEP_HOURLY = 24
+KEEP_DAILY = 7
 PG_UID = 999  # the postgres user of the Debian-based postgres and pgvector images
 SCRAM_ITERATIONS = 4096
 DUMP_NAME = re.compile(r"^ap-pg-\d{8}T\d{6}Z\.dump$")
@@ -569,6 +573,29 @@ def probe(_args):
 
 # ---- dump ----------------------------------------------------------------------------------------------------------
 
+def prune_plan(names, keep_recent=KEEP_RECENT, keep_hourly=KEEP_HOURLY, keep_daily=KEEP_DAILY):
+    """Return (kept, removed) sorted ascending for tiered retention.
+
+    Keeps the newest `keep_recent` dumps, plus the newest 1 dump per UTC hour for
+    up to `keep_hourly` distinct hours, plus the newest 1 dump per UTC day for up
+    to `keep_daily` distinct days.
+    """
+    ordered = sorted(names)
+    keep = set(ordered[-keep_recent:]) if keep_recent > 0 else set()
+    hourly_seen = set()
+    daily_seen = set()
+    for name in reversed(ordered):
+        hour_key = name[6:17]  # YYYYMMDDTHH
+        day_key = name[6:14]   # YYYYMMDD
+        if hour_key not in hourly_seen and len(hourly_seen) < keep_hourly:
+            hourly_seen.add(hour_key)
+            keep.add(name)
+        if day_key not in daily_seen and len(daily_seen) < keep_daily:
+            daily_seen.add(day_key)
+            keep.add(name)
+    return [n for n in ordered if n in keep], [n for n in ordered if n not in keep]
+
+
 def dump(_args):
     dumps = os.path.join(pg_dir(), "dumps")
     if not os.path.isdir(dumps):
@@ -605,12 +632,12 @@ def dump(_args):
                 os.unlink(p)
             except FileNotFoundError:
                 pass
-    kept = sorted(n for n in os.listdir(dumps) if DUMP_NAME.match(n))
-    removed = kept[:-KEEP] if len(kept) > KEEP else []
+    found = sorted(n for n in os.listdir(dumps) if DUMP_NAME.match(n))
+    kept, removed = prune_plan(found)
     for n in removed:
         os.unlink(os.path.join(dumps, n))
     emit({"ok": True, "verb": "dump", "file": final, "databases": names, "bytes": os.path.getsize(final),
-          "removed": removed})
+          "kept": len(kept), "removed": removed})
     return 0
 
 

@@ -462,10 +462,10 @@ class StorageCheckPgAndVectorsTest(unittest.TestCase):
             self.assertFalse(data["vectors"]["present"])
             self.assertEqual(data["vectors"]["reason"], "release_index_invalid")
 
-    def test_pg_dump_timer_stays_daily_until_tiered_retention(self):
+    def test_pg_dump_timer_runs_every_15_minutes_with_tiered_retention(self):
         lines = DUMP_TIMER.read_text(encoding="utf-8").splitlines()
-        self.assertIn("OnCalendar=*-*-* 03:40:00 UTC", lines)
-        self.assertFalse(any("*:00,15,30,45" in line for line in lines))
+        self.assertIn("OnCalendar=*-*-* *:00,15,30,45:00 UTC", lines)
+        self.assertNotIn("OnCalendar=*-*-* 03:40:00 UTC", lines)
         self.assertIn("Persistent=true", lines)
 
 
