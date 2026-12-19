@@ -104,7 +104,7 @@ fn missing_unit(fields: &Value) -> bool {
             .is_some_and(|s| !s.trim().is_empty()),
         _ => false,
     };
-    if matches!(kind, Some("plan" | "design")) && has_intent {
+    if matches!(kind, Some("plan" | "design" | "packet")) && has_intent {
         return false;
     }
     match fields.get("unit") {

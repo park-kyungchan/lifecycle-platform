@@ -561,13 +561,45 @@ pub struct DurableState {
     /// Wave-coalescing debounce window for `deliver-run-on-merge` (default 120s; P0/rollback bypass).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deliver_coalesce_seconds: Option<u64>,
+    /// Anchored timestamp (UTC seconds) of the first uninstalled merge in the current coalesce
+    /// window (`SF-05`: never sliding!).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_uninstalled_merge_at: Option<u64>,
+    /// Explicit Automate rule mode (`Active | Muted | Paused | Disabled`, `SF-02`).
+    #[serde(default)]
+    pub rule_modes: BTreeMap<String, RuleMode>,
+    /// Last epoch (UTC seconds) when `local` `object_host` readings were refreshed (`MF-04`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_host_refresh_epoch: Option<u64>,
+    /// Deduplication digests (`wave -> digest`) for `<state-dir>/plans-shadow.jsonl` (`MF-01`/`MF-04`).
+    #[serde(default)]
+    pub last_shadow_digests: BTreeMap<String, String>,
+}
+
+/// Distinct Palantir Automate rule states (`SF-02`).
+/// - `Active`: evaluates and runs normally.
+/// - `Muted`: auto-muted due to high failure rate (`>=80%` over 30 events); still logs evaluations.
+/// - `Paused`: paused manually or due to fast deterministic fault (`>=3` consecutive same signature); manual runs allowed.
+/// - `Disabled`: explicitly disabled; refuses `--manual` runs as well.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleMode {
+    #[default]
+    Active,
+    Muted,
+    Paused,
+    Disabled,
 }
 
 /// Consecutive identical terminal failures that trigger Automatic Pausing.
 pub const AUTO_PAUSE_CONSECUTIVE_FAILURES: usize = 3;
-/// Failure count over a 10-run trailing window that triggers Automatic Pausing (80%).
-pub const AUTO_PAUSE_WINDOW_SIZE: usize = 10;
-pub const AUTO_PAUSE_WINDOW_FAILURES: usize = 8;
+/// Failure count over a 30-run trailing window that triggers Auto-Mute (80%, Palantir `muting-pausing-expiration.md:19`).
+pub const AUTO_PAUSE_WINDOW_SIZE: usize = 30;
+pub const AUTO_PAUSE_WINDOW_FAILURES: usize = 24;
+/// Interval for refreshing `object_host` (`local`) readings on tick (`MF-04`).
+pub const HOST_REFRESH_INTERVAL_SECONDS: u64 = 300;
+/// Stale heartbeat threshold (seconds) for yielding an interactive Lead's turn on async wait (`MF-05`).
+pub const SESSION_STALE_YIELD_SECONDS: u64 = 300;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AutoPauseRecord {
@@ -577,6 +609,8 @@ pub struct AutoPauseRecord {
     pub failure_signature: String,
     pub consecutive_failures: usize,
     pub manual: bool,
+    #[serde(default)]
+    pub mode: RuleMode,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -707,7 +741,11 @@ impl Default for DurableState {
             question_notified: BTreeSet::new(),
             paused_rules: BTreeMap::new(),
             rule_recent_outcomes: BTreeMap::new(),
-            deliver_coalesce_seconds: Some(crate::apollo_solver::DEFAULT_DELIVER_COALESCE_SECONDS),
+            deliver_coalesce_seconds: None,
+            first_uninstalled_merge_at: None,
+            rule_modes: BTreeMap::new(),
+            last_host_refresh_epoch: None,
+            last_shadow_digests: BTreeMap::new(),
         }
     }
 }
@@ -3888,6 +3926,29 @@ fn deliver_run_effect(
         p.again |= p.requested || p.terminal.is_some();
         return EffectOutcome::Applied("coalesced".to_owned());
     }
+    // Bounded non-sliding coalescing (`SF-05`): when `deliver_coalesce_seconds` is explicitly
+    // configured (> 0), anchor the deadline to first_uninstalled_merge_at + coalesce_s (never sliding).
+    // Bypass coalescing (0s) on P0, rollback, or wave_closed events.
+    let priority = event
+        .payload
+        .get("priority")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let is_bypass = priority.eq_ignore_ascii_case("p0")
+        || event
+            .payload
+            .get("rollback")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        || event.event_kind == "wave_closed";
+    let coalesce_s = state.deliver_coalesce_seconds.unwrap_or(0);
+    if !is_bypass && coalesce_s > 0 {
+        let first = *state.first_uninstalled_merge_at.get_or_insert(epoch);
+        if epoch < first.saturating_add(coalesce_s) {
+            return EffectOutcome::Pending;
+        }
+    }
+    state.first_uninstalled_merge_at = None;
     match deliver_request(sys, &rule.name) {
         Ok((before, running)) => {
             state.deliver_run = Some(DeliverPending {
@@ -4149,7 +4210,11 @@ fn poll_deliver_run(
     let key = finding.as_ref().ok().cloned();
     let id = format!("deliver-terminal:{}", term.digest);
     if !state.inbox.iter().any(|e| e.id == id) {
-        let _ = apply_rule_outcome_locked(state, &rule.name, false, Some(&term.reason), ts);
+        if let Some(paused) =
+            apply_rule_outcome_locked(state, &rule.name, false, Some(&term.reason), ts)
+        {
+            let _ = open_auto_pause_finding(sys, store_dir, &paused);
+        }
         state.inbox.push(InboxEvent {
             id,
             event_kind: DELIVER_TERMINAL.to_owned(),
@@ -5827,13 +5892,66 @@ fn lead_step(
         Ok(w) => w,
         Err(_) => return dirty | record_level_failure(state, &kind, &rule, ts, counters),
     };
+    // Collect post-merge `deliver_terminal` inbox events (`MF-05`).
+    let terminal_wave_events: Vec<String> = state
+        .inbox
+        .iter()
+        .filter(|e| !e.processed && e.event_kind == DELIVER_TERMINAL)
+        .map(|e| e.id.clone())
+        .collect();
+    let mut yielded_sessions: BTreeSet<String> = BTreeSet::new();
+    let mut stale_or_waiting_waves: BTreeSet<String> = BTreeSet::new();
+    // Seed from DurableState.sessions (zero extra store calls).
+    for (sess_key, sess) in &state.sessions {
+        let updated_ts = parse_utc_stamp(&sess.updated_at);
+        let is_waiting = sess.state == SessionState::WaitingSignal;
+        let is_stale =
+            updated_ts.is_some_and(|u| epoch.saturating_sub(u) > SESSION_STALE_YIELD_SECONDS);
+        if is_waiting || is_stale {
+            yielded_sessions.insert(sess_key.clone());
+        }
+    }
+    let any_external_session = waves.iter().any(|(_, fields)| {
+        field_str(fields, "lead_session").is_some_and(|s| !state.sessions.contains_key(&s))
+    });
+    if (any_external_session || !terminal_wave_events.is_empty())
+        && let Ok(agent_sessions) = search_objects(sys, store_dir, "agent_session", json!({}), 200)
+    {
+        for (sess_key, sfields) in agent_sessions {
+            let sstate = field_str(&sfields, "state").unwrap_or_default();
+            let updated_ts = field_str(&sfields, "updated_at").and_then(|s| parse_utc_stamp(&s));
+            let is_waiting = sstate == "waiting_signal";
+            let is_stale =
+                updated_ts.is_some_and(|u| epoch.saturating_sub(u) > SESSION_STALE_YIELD_SECONDS);
+            if is_waiting || is_stale {
+                yielded_sessions.insert(sess_key.clone());
+                if let Some(wave_ref) = field_ref(&sfields, "wave") {
+                    stale_or_waiting_waves.insert(wave_ref);
+                }
+            }
+        }
+    }
     let mut rows: Vec<WaveRow> = Vec::new();
     let mut lease_ahead: BTreeSet<String> = BTreeSet::new();
     let mut intents: BTreeMap<String, String> = BTreeMap::new();
+    let mut shadow_reported = crate::apollo_solver::ReportedState::collect_local(
+        epoch,
+        ts.to_owned(),
+        Path::new(crate::apollo_solver::DEFAULT_SCHEMA_FREEZE_PATH),
+    );
+    shadow_reported.paused_rules = state.paused_rules.keys().cloned().collect();
     for (wave, fields) in &waves {
         let lease = field_str(fields, "lead_lease_until").and_then(|s| parse_utc_stamp(&s));
-        if lease.is_some_and(|until| until > epoch) {
+        let holder_session = field_str(fields, "lead_session").unwrap_or_default();
+        let holder_yielded = (!holder_session.is_empty()
+            && yielded_sessions.contains(&holder_session))
+            || stale_or_waiting_waves.contains(wave);
+        if lease.is_some_and(|until| until > epoch) && !holder_yielded {
             lease_ahead.insert(wave.clone());
+            shadow_reported.active_leases.insert(
+                crate::apollo_solver::PartitionKey::Core.as_str(),
+                wave.clone(),
+            );
         }
         if let Some(intent) = field_ref(fields, "intent") {
             intents.insert(wave.clone(), intent);
@@ -5853,6 +5971,57 @@ fn lead_step(
                 })
             })),
             Err(_) => return dirty | record_level_failure(state, &kind, &rule, ts, counters),
+        }
+    }
+    // Evaluate Apollo 5-Constraint Solver in shadow mode for active waves, writing deduplicated
+    // entries strictly to `<state-dir>/plans-shadow.jsonl` (NEVER PG17 `orchestration_plan`).
+    let manual_pause = state
+        .paused_rules
+        .values()
+        .find(|p| p.manual)
+        .map(|p| format!("{}:{}", p.rule, p.reason));
+    let auto_pause = state
+        .paused_rules
+        .values()
+        .find(|p| !p.manual)
+        .map(|p| format!("{}:{}", p.rule, p.reason));
+    for (wave, _fields) in &waves {
+        let cand = crate::apollo_solver::WavePlanCandidate {
+            wave: wave.clone(),
+            repository: "park-kyungchan/lifecycle-platform".to_owned(),
+            write_set: Vec::new(),
+            action: Default::default(),
+            prefers_pc: true,
+            requires_owner_word: false,
+            owner_word_granted: false,
+            manual_suppression: manual_pause.clone(),
+            auto_suppression: auto_pause.clone(),
+            dependencies_installed: Vec::new(),
+            required_dependencies: Vec::new(),
+        };
+        let plan = crate::apollo_solver::OrchestrateConstraintSolver::evaluate_wave(
+            &cand,
+            &shadow_reported,
+        );
+        if append_shadow_plan(state_dir, state, &plan, ts) {
+            dirty = true;
+        }
+    }
+    if !terminal_wave_events.is_empty() {
+        for (wave, _) in &waves {
+            for ev_id in &terminal_wave_events {
+                if !rows
+                    .iter()
+                    .any(|r| r.wave == *wave && r.kind == DELIVER_TERMINAL && r.subject == *ev_id)
+                {
+                    rows.push(WaveRow {
+                        wave: wave.clone(),
+                        kind: DELIVER_TERMINAL.to_owned(),
+                        subject: ev_id.clone(),
+                        detail: "post_merge_deliver_terminal".to_owned(),
+                    });
+                }
+            }
         }
     }
     if state.failing_conditions.remove(&kind).is_some() {
@@ -5920,13 +6089,24 @@ fn lead_step(
             }
         });
         let c = entry.clone();
+        // MF-05: bypass 600s LEAD_HOLDBACK_SECONDS on urgent post-merge/CI wakeup events when
+        // the wave's session is waiting_signal or stale >5m.
+        let is_urgent_wakeup = matches!(
+            row.kind.as_str(),
+            DELIVER_TERMINAL | "ci_failed" | "unit_merged"
+        ) && stale_or_waiting_waves.contains(&row.wave);
+        let holdback_ok =
+            is_urgent_wakeup || epoch >= c.first_seen.saturating_add(LEAD_HOLDBACK_SECONDS);
+        let retry_ok = c.starts == 0
+            || is_urgent_wakeup
+            || epoch >= c.last_start.saturating_add(LEAD_HOLDBACK_SECONDS);
         if c.asked
             || lease_ahead.contains(&row.wave)
             || state.lead_turns.contains_key(&row.wave)
             || state.lead_busy.contains_key(&row.wave)
             || started_waves.contains(&row.wave)
-            || epoch < c.first_seen.saturating_add(LEAD_HOLDBACK_SECONDS)
-            || (c.starts > 0 && epoch < c.last_start.saturating_add(LEAD_HOLDBACK_SECONDS))
+            || !holdback_ok
+            || !retry_ok
         {
             continue;
         }
@@ -6847,6 +7027,7 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
                             sync.last_error.as_deref().unwrap_or("unknown")
                         );
                     }
+                    let _ = orch.refresh_local_host_if_due(&mut Host, now);
                 }
                 match serde_json::to_value(report) {
                     Ok(v) => emit_json(&v),
@@ -6920,7 +7101,14 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
                 ));
             };
             match orch.pause_rule(name, &reason, now) {
-                Ok(rec) => emit_json(&json!({"status": "paused", "pause": rec})),
+                Ok(rec) => {
+                    if orch.store_dir.join("roles.json").exists()
+                        || crate::store::service_socket(&Host).is_some()
+                    {
+                        let _ = orch.sync_to_store(&mut Host);
+                    }
+                    emit_json(&json!({"status": "paused", "pause": rec}))
+                }
                 Err(e) => emit_err(&e),
             }
         }
@@ -6945,7 +7133,14 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
                 ));
             };
             match orch.resume_rule(name) {
-                Ok(rule) => emit_json(&json!({"status": "resumed", "rule": rule})),
+                Ok(rule) => {
+                    if orch.store_dir.join("roles.json").exists()
+                        || crate::store::service_socket(&Host).is_some()
+                    {
+                        let _ = orch.sync_to_store(&mut Host);
+                    }
+                    emit_json(&json!({"status": "resumed", "rule": rule}))
+                }
                 Err(e) => emit_err(&e),
             }
         }
@@ -6993,17 +7188,24 @@ fn apply_rule_outcome_locked(
         }
     }
     let window_fails = hist.iter().filter(|e| !e.ok).count();
-    let trip_reason = if consec >= AUTO_PAUSE_CONSECUTIVE_FAILURES {
-        Some(format!("{consec}x_consecutive:{sig}"))
+    let (trip_reason, mode) = if consec >= AUTO_PAUSE_CONSECUTIVE_FAILURES {
+        (
+            Some(format!("{consec}x_consecutive:{sig}")),
+            RuleMode::Paused,
+        )
     } else if hist.len() >= AUTO_PAUSE_WINDOW_SIZE && window_fails >= AUTO_PAUSE_WINDOW_FAILURES {
-        Some(format!("fail_rate_{window_fails}_of_{}", hist.len()))
+        (
+            Some(format!("fail_rate_{window_fails}_of_{}", hist.len())),
+            RuleMode::Muted,
+        )
     } else {
-        None
+        (None, RuleMode::Active)
     };
     if let Some(reason) = trip_reason {
         if let Some(r) = state.rules.get_mut(rule_name) {
             r.enabled = false;
         }
+        state.rule_modes.insert(rule_name.to_owned(), mode);
         let rec = AutoPauseRecord {
             rule: rule_name.to_owned(),
             reason: reason.clone(),
@@ -7011,16 +7213,22 @@ fn apply_rule_outcome_locked(
             failure_signature: sig.to_owned(),
             consecutive_failures: consec,
             manual: false,
+            mode,
         };
         state.paused_rules.insert(rule_name.to_owned(), rec.clone());
         state.outbox_seq += 1;
         let oid = format!("n{}", state.outbox_seq);
+        let label = if mode == RuleMode::Muted {
+            "auto-muted"
+        } else {
+            "auto-paused"
+        };
         state.outbox_pending.push(OutboxEntry {
             id: oid,
             at: at.to_owned(),
             rule: rule_name.to_owned(),
             event: format!("auto_paused:{rule_name}"),
-            text: format!("[auto-paused] {rule_name}: {reason}"),
+            text: format!("[{label}] {rule_name}: {reason}"),
         });
         Some(rec)
     } else {
@@ -7028,9 +7236,188 @@ fn apply_rule_outcome_locked(
     }
 }
 
+/// Append a deduplicated shadow solver plan line to `<state-dir>/plans-shadow.jsonl` (`MF-01`/`MF-04`).
+/// Never writes to PG17 `orchestration_plan`. Returns true when `state.last_shadow_digests` changed.
+fn append_shadow_plan(
+    state_dir: &Path,
+    state: &mut DurableState,
+    plan: &crate::apollo_solver::WavePlan,
+    ts: &str,
+) -> bool {
+    let blocking_codes: Vec<&str> = plan
+        .blocking_constraints
+        .iter()
+        .map(|b| b.blocking.code.as_str())
+        .collect();
+    let digest_input = format!(
+        "{}|{:?}|{}",
+        plan.wave,
+        plan.status,
+        blocking_codes.join(",")
+    );
+    let digest = sha256_hex(digest_input.as_bytes());
+    let short = digest[..digest.len().min(16)].to_owned();
+    if state
+        .last_shadow_digests
+        .get(&plan.wave)
+        .map(String::as_str)
+        == Some(short.as_str())
+    {
+        return false;
+    }
+    let line = json!({
+        "at": ts,
+        "wave": plan.wave,
+        "partition_key": plan.partition_key,
+        "status": plan.status,
+        "blocking_codes": blocking_codes,
+        "digest": short,
+    });
+    if let Ok(encoded) = serde_json::to_string(&line) {
+        let path = state_dir.join("plans-shadow.jsonl");
+        if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&path) {
+            let _ = writeln!(f, "{encoded}");
+        }
+    }
+    state.last_shadow_digests.insert(plan.wave.clone(), short);
+    true
+}
+
+/// Open an `act` finding in PG17 when Automatic Pausing / Auto-Mute trips (`MF-04`).
+fn open_auto_pause_finding(
+    sys: &mut impl System,
+    store_dir: &Path,
+    rec: &AutoPauseRecord,
+) -> Result<(), EffectOutcome> {
+    let key = format!(
+        "auto-pause-{}",
+        rec.rule
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            })
+            .collect::<String>()
+    );
+    let actor = crate::store::Actor {
+        agent: "ap-orchestrate",
+        session: &rec.rule,
+        role: rule_effect_role(),
+    };
+    let rid = effect_request_id(
+        &rec.rule,
+        &format!("auto-pause:{}:{}", rec.paused_at, rec.reason),
+    );
+    let body = crate::store::body(
+        &actor,
+        "open_finding",
+        rid,
+        json!({
+            "finding": crate::host::id("finding", &key),
+            "kind": "incident",
+            "severity": "act",
+            "detector": "ap-orchestrate",
+            "summary": truncate_utf8(&format!("rule {} {:?}: {}", rec.rule, rec.mode, rec.reason), 600),
+            "evidence": truncate_utf8(&format!("paused_at={} sig={} consec={}", rec.paused_at, rec.failure_signature, rec.consecutive_failures), 2000),
+        }),
+    );
+    let _ = store_effect_call(
+        sys,
+        store_dir,
+        &["action", "apply", "--client", "ap"],
+        &body,
+    )?;
+    Ok(())
+}
+
 impl Orchestrator {
-    /// Record a rule execution outcome and trip Automatic Pausing when >=3 consecutive identical
-    /// terminal failures or >=80% fail rate across the trailing 10 runs occurs.
+    /// Refresh `object_host` (`local`) readings in PG17 every 5 minutes (`HOST_REFRESH_INTERVAL_SECONDS`)
+    /// under role `dispatch` (`record_host_readings`, `MF-04`). Best-effort; never fails `tick`.
+    pub fn refresh_local_host_if_due(&self, sys: &mut impl System, now: SystemTime) -> bool {
+        let now_s = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        if rustix::process::geteuid().as_raw() != 0 {
+            return false;
+        }
+        let Ok(_lock) = self.acquire_lock() else {
+            return false;
+        };
+        let Ok(mut state) = self.load_state() else {
+            return false;
+        };
+        if state
+            .last_host_refresh_epoch
+            .is_some_and(|prev| now_s.saturating_sub(prev) < HOST_REFRESH_INTERVAL_SECONDS)
+        {
+            return false;
+        }
+        let cpus = std::thread::available_parallelism()
+            .map(|n| i64::try_from(n.get()).unwrap_or(1))
+            .unwrap_or(1);
+        let load_x100 = fs::read_to_string("/proc/loadavg")
+            .ok()
+            .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
+            .map(|v| (v * 100.0).round() as i64)
+            .unwrap_or(0);
+        let available_mb = rustix::fs::statvfs("/")
+            .ok()
+            .map(|st| {
+                let free = (st.f_bavail as u128).saturating_mul(st.f_frsize as u128);
+                i64::try_from(free / (1024 * 1024)).unwrap_or(i64::MAX)
+            })
+            .unwrap_or(0);
+        let node = fs::read_to_string("/etc/hostname")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "local".to_owned());
+        let observed_at = crate::run::stamp(now);
+        let host = crate::host::id("host", "local");
+        let existing_decl = store_get_head_and_fields(sys, &self.store_dir, "host", "local")
+            .ok()
+            .flatten()
+            .and_then(|(_, f)| {
+                let n = f["node"].as_str()?.to_owned();
+                let m = f["machine"].as_str()?.to_owned();
+                let d = f["declared_at"].as_str()?.to_owned();
+                Some((n, m, d))
+            });
+        let (node, machine, declared_at) =
+            existing_decl.unwrap_or((node, "local".to_owned(), observed_at.clone()));
+        let parameters = json!({
+            "host": host,
+            "node": node,
+            "machine": machine,
+            "declared_at": declared_at,
+            "cpus": cpus,
+            "load_x100": load_x100,
+            "available_mb": available_mb,
+            "observed_at": observed_at,
+        });
+        let actor = crate::store::Actor {
+            agent: "ap-orchestrate",
+            session: "host-refresh",
+            role: "dispatch",
+        };
+        let rid = format!("hr-local-{now_s}");
+        let body = crate::store::body(&actor, "record_host_readings", rid, parameters);
+        if store_effect_call(
+            sys,
+            &self.store_dir,
+            &["action", "apply", "--client", "ap"],
+            &body,
+        )
+        .is_ok()
+        {
+            state.last_host_refresh_epoch = Some(now_s);
+            let _ = self.save_state_atomic(&state);
+            return true;
+        }
+        false
+    }
+
+    /// Record a rule execution outcome and trip Automatic Pausing (`>=3` consecutive identical
+    /// terminal failures -> `Paused`) or Auto-Mute (`>=80%` fail rate over 30 runs -> `Muted`).
     pub fn record_rule_outcome(
         &self,
         rule_name: &str,
@@ -7062,6 +7449,9 @@ impl Orchestrator {
             .get_mut(rule_name)
             .ok_or_else(|| OrchestrateError::new("unknown_rule", "rule", rule_name))?;
         rule.enabled = false;
+        state
+            .rule_modes
+            .insert(rule_name.to_owned(), RuleMode::Paused);
         let rec = AutoPauseRecord {
             rule: rule_name.to_owned(),
             reason: reason.to_owned(),
@@ -7069,10 +7459,54 @@ impl Orchestrator {
             failure_signature: "manual".to_owned(),
             consecutive_failures: 0,
             manual: true,
+            mode: RuleMode::Paused,
         };
         state.paused_rules.insert(rule_name.to_owned(), rec.clone());
         self.save_state_atomic(&state)?;
         Ok(rec)
+    }
+
+    pub fn disable_rule(
+        &self,
+        rule_name: &str,
+        reason: &str,
+        now: SystemTime,
+    ) -> Result<AutoPauseRecord, OrchestrateError> {
+        let _lock = self.acquire_lock()?;
+        let mut state = self.load_state()?;
+        let rule = state
+            .rules
+            .get_mut(rule_name)
+            .ok_or_else(|| OrchestrateError::new("unknown_rule", "rule", rule_name))?;
+        rule.enabled = false;
+        state
+            .rule_modes
+            .insert(rule_name.to_owned(), RuleMode::Disabled);
+        let rec = AutoPauseRecord {
+            rule: rule_name.to_owned(),
+            reason: reason.to_owned(),
+            paused_at: crate::run::stamp(now),
+            failure_signature: "manual_disable".to_owned(),
+            consecutive_failures: 0,
+            manual: true,
+            mode: RuleMode::Disabled,
+        };
+        state.paused_rules.insert(rule_name.to_owned(), rec.clone());
+        self.save_state_atomic(&state)?;
+        Ok(rec)
+    }
+
+    /// Check whether a manual run of `rule_name` is permitted (`Disabled` refuses manual runs, `SF-02`).
+    pub fn check_manual_run_allowed(&self, rule_name: &str) -> Result<(), OrchestrateError> {
+        let state = self.load_state()?;
+        if state.rule_modes.get(rule_name) == Some(&RuleMode::Disabled) {
+            return Err(OrchestrateError::new(
+                "rule_disabled",
+                "rule",
+                format!("rule {rule_name} is Disabled; manual runs are refused until resumed"),
+            ));
+        }
+        Ok(())
     }
 
     pub fn resume_rule(&self, rule_name: &str) -> Result<AutomationRule, OrchestrateError> {
@@ -7084,6 +7518,9 @@ impl Orchestrator {
             .ok_or_else(|| OrchestrateError::new("unknown_rule", "rule", rule_name))?;
         rule.enabled = true;
         let saved = rule.clone();
+        state
+            .rule_modes
+            .insert(rule_name.to_owned(), RuleMode::Active);
         state.paused_rules.remove(rule_name);
         state.rule_recent_outcomes.remove(rule_name);
         self.save_state_atomic(&state)?;

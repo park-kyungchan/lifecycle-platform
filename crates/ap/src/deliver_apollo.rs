@@ -9,8 +9,11 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-/// Minimum free disk space required before executing a release plan (10 GiB = 10,240 MiB).
+/// Minimum free disk space required before executing a release/rollback plan (10 GiB = 10,240 MiB).
 pub const DISK_FLOOR_MIB: u64 = 10_240;
+/// Soft dispatch floor for new waves/leads (12 GiB = 12,288 MiB), reserving a 2 GiB emergency buffer
+/// above `DISK_FLOOR_MIB` so install/rollback never deadlocks (`Carbon Section E #3`).
+pub const DISPATCH_DISK_FLOOR_MIB: u64 = 12_288;
 
 /// Connectivity posture of a deployment spoke (Apollo Detached / Intermittent / Connected modes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,6 +92,11 @@ pub enum ConstraintKind {
     SchemaCompat,
     ProductDependency,
     SpokeReachability,
+    WriteSetConflict,
+    SchemaFreeze,
+    HostCapacity,
+    QuotaFloor,
+    AuthorizationHold,
 }
 
 /// Transparent record of a constraint blocking a `ReleasePlan`.

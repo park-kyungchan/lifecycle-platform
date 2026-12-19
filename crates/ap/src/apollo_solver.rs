@@ -4,7 +4,8 @@
 //!
 //! Zero external crate dependencies; strictly read-only evaluation.
 use crate::deliver_apollo::{
-    BlockingConstraint, ConstraintKind, DISK_FLOOR_MIB, PlanAction, PlanStatus, SpokeMode,
+    BlockingConstraint, ConstraintKind, DISK_FLOOR_MIB, DISPATCH_DISK_FLOOR_MIB, PlanAction,
+    PlanStatus, SpokeMode,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -35,7 +36,7 @@ impl PartitionKey {
         match self {
             Self::Core => "repo:lifecycle-platform/core".to_owned(),
             Self::Content => "repo:lifecycle-platform/content".to_owned(),
-            Self::Dashboard => "repo:lifecycle-platform/dashboard".to_owned(),
+            Self::Dashboard => "repo:kcpalantir-dashboard".to_owned(),
             Self::Academy => "repo:academy-platform".to_owned(),
             Self::Compound(parts) => format!("compound:[{}]", parts.join("+")),
         }
@@ -51,10 +52,16 @@ impl PartitionKey {
     }
 
     /// Classify a list of `write_set` path globs into the narrowest disjoint partition.
+    /// `kcpalantir-dashboard` and `academy-platform` are dedicated repositories decoupled from
+    /// `lifecycle-platform`'s `build.lock`; `lifecycle-platform` itself has two internal
+    /// partitions (`core` and `content`, Carbon Section E #2).
     /// Units spanning >=2 partitions receive a fail-closed `Compound` lock.
     pub fn from_write_set(repository: &str, write_set: &[String]) -> Self {
         if repository.contains("academy-platform") {
             return Self::Academy;
+        }
+        if repository.contains("kcpalantir-dashboard") {
+            return Self::Dashboard;
         }
         let mut hit = BTreeSet::new();
         for raw in write_set {
@@ -62,10 +69,7 @@ impl PartitionKey {
             if p.is_empty() {
                 continue;
             }
-            if p.starts_with("dashboard/") || p == "schemas/lifecycle-arch-snapshot-v1.schema.json"
-            {
-                hit.insert("repo:lifecycle-platform/dashboard".to_owned());
-            } else if p.starts_with("content/")
+            if p.starts_with("content/")
                 || p.starts_with("specs/")
                 || p.starts_with("docs/")
                 || p.starts_with("evals/")
@@ -78,7 +82,6 @@ impl PartitionKey {
         match hit.len() {
             0 => Self::Core,
             1 => match hit.into_iter().next().unwrap_or_default().as_str() {
-                "repo:lifecycle-platform/dashboard" => Self::Dashboard,
                 "repo:lifecycle-platform/content" => Self::Content,
                 _ => Self::Core,
             },
@@ -114,19 +117,29 @@ pub struct ReportedState {
     pub active_holds: Vec<String>,
     #[serde(default)]
     pub active_leases: BTreeMap<String, String>,
+    /// Write-set paths held strictly by currently active/leased waves or sessions (`SF-03`).
+    #[serde(default)]
+    pub active_lease_write_sets: BTreeMap<String, Vec<String>>,
+    /// Compound-partition drain reservations (`partition_key -> compound_wave_key`, `SF-01`).
+    #[serde(default)]
+    pub draining_reservations: BTreeMap<String, String>,
     #[serde(default)]
     pub paused_rules: Vec<String>,
+    /// Advisory draft overlaps from `sql_write_set_overlap` (never block unleased peers, `SF-03`).
     #[serde(default)]
     pub write_set_overlaps: Vec<String>,
     #[serde(default)]
     pub installed_commits: BTreeMap<String, String>,
+    /// Fail-closed read errors encountered while collecting local `ReportedState` (`NIT-02`).
+    #[serde(default)]
+    pub reported_state_errors: Vec<String>,
 }
 
 impl Default for ReportedState {
     fn default() -> Self {
         Self {
             observed_at: "1970-01-01T00:00:00Z".to_owned(),
-            vps_root_free_mib: DISK_FLOOR_MIB,
+            vps_root_free_mib: DISPATCH_DISK_FLOOR_MIB,
             vps_load_1m: 0.0,
             build_lock_held: false,
             pc_reachable: true,
@@ -135,9 +148,12 @@ impl Default for ReportedState {
             schema_freeze: SchemaFreezeState::default(),
             active_holds: Vec::new(),
             active_leases: BTreeMap::new(),
+            active_lease_write_sets: BTreeMap::new(),
+            draining_reservations: BTreeMap::new(),
             paused_rules: Vec::new(),
             write_set_overlaps: Vec::new(),
             installed_commits: BTreeMap::new(),
+            reported_state_errors: Vec::new(),
         }
     }
 }
@@ -145,20 +161,38 @@ impl Default for ReportedState {
 impl ReportedState {
     /// Collect live VPS-local `ReportedState` strictly read-only from `/proc`, `statvfs`,
     /// `build.lock`, and `schema-freeze.json`.
+    /// `ENOENT` on `schema-freeze.json` means `active: false`; corrupt JSON or I/O errors
+    /// record a fail-closed `reported_state_errors` entry (`NIT-02`).
     pub fn collect_local(now_epoch: u64, observed_at: String, freeze_path: &Path) -> Self {
         let mut st = Self {
             observed_at,
             ..Self::default()
         };
-        if let Ok(stat) = rustix::fs::statvfs("/") {
-            let free = (stat.f_bavail as u128).saturating_mul(stat.f_frsize as u128);
-            st.vps_root_free_mib = (free / (1024 * 1024)) as u64;
+        match rustix::fs::statvfs("/") {
+            Ok(stat) => {
+                let free = (stat.f_bavail as u128).saturating_mul(stat.f_frsize as u128);
+                st.vps_root_free_mib = (free / (1024 * 1024)) as u64;
+            }
+            Err(err) => {
+                st.reported_state_errors
+                    .push(format!("statvfs_failed:{err}"));
+            }
         }
-        if let Ok(load) = fs::read_to_string("/proc/loadavg")
-            && let Some(first) = load.split_whitespace().next()
-            && let Ok(v) = first.parse::<f64>()
-        {
-            st.vps_load_1m = v;
+        match fs::read_to_string("/proc/loadavg") {
+            Ok(load) => {
+                if let Some(first) = load.split_whitespace().next()
+                    && let Ok(v) = first.parse::<f64>()
+                {
+                    st.vps_load_1m = v;
+                } else {
+                    st.reported_state_errors
+                        .push("proc_loadavg_unparseable".to_owned());
+                }
+            }
+            Err(err) => {
+                st.reported_state_errors
+                    .push(format!("proc_loadavg_unreadable:{err}"));
+            }
         }
         if let Ok(file) = fs::OpenOptions::new()
             .read(true)
@@ -172,32 +206,76 @@ impl ReportedState {
                 let _ = rustix::fs::flock(&file, rustix::fs::FlockOperation::Unlock);
             }
         }
-        if let Ok(raw) = fs::read_to_string(freeze_path)
-            && let Ok(v) = serde_json::from_str::<Value>(&raw)
-        {
-            let soak_until = v["soak_until"].as_str().map(str::to_owned);
-            let domains = v["domains"]
-                .as_array()
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default();
-            let remaining_seconds = soak_until
-                .as_deref()
-                .and_then(crate::watch::epoch)
-                .map_or(0, |end| end.saturating_sub(now_epoch));
-            st.schema_freeze = SchemaFreezeState {
-                active: remaining_seconds > 0,
-                domains,
-                soak_until,
-                remaining_seconds,
-            };
+        match fs::read_to_string(freeze_path) {
+            Ok(raw) => match serde_json::from_str::<Value>(&raw) {
+                Ok(v) if v.is_object() => {
+                    let soak_until = v["soak_until"].as_str().map(str::to_owned);
+                    let domains = v["domains"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let remaining_seconds = soak_until
+                        .as_deref()
+                        .and_then(crate::watch::epoch)
+                        .map_or(0, |end| end.saturating_sub(now_epoch));
+                    st.schema_freeze = SchemaFreezeState {
+                        active: remaining_seconds > 0,
+                        domains,
+                        soak_until,
+                        remaining_seconds,
+                    };
+                }
+                Ok(_) => {
+                    st.reported_state_errors
+                        .push("schema_freeze_not_object".to_owned());
+                }
+                Err(err) => {
+                    st.reported_state_errors
+                        .push(format!("schema_freeze_corrupt:{err}"));
+                }
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                st.schema_freeze = SchemaFreezeState::default();
+            }
+            Err(err) => {
+                st.reported_state_errors
+                    .push(format!("schema_freeze_unreadable:{err}"));
+            }
         }
         st
     }
+}
+
+/// Compute lexicographically ordered drain reservations for compound waves (`SF-01`).
+/// When a compound wave reaches index `0` of its first member partition queue, all of its
+/// member partitions are marked `draining_for = <wave_key>` so younger single-partition
+/// waves cannot jump ahead and starve the compound wave past the 45m queue-wait breaker.
+pub fn compute_drain_reservations(queue: &[(String, String)]) -> BTreeMap<String, String> {
+    let mut head_seen: BTreeSet<String> = BTreeSet::new();
+    let mut reservations: BTreeMap<String, String> = BTreeMap::new();
+    for (wave, partition_key) in queue {
+        let mut parts: Vec<String> = atomic_partition_parts(partition_key).into_iter().collect();
+        parts.sort();
+        let Some(first) = parts.first() else {
+            continue;
+        };
+        if parts.len() > 1 && !head_seen.contains(first) {
+            for p in &parts {
+                reservations
+                    .entry(p.clone())
+                    .or_insert_with(|| wave.clone());
+            }
+        }
+        for p in parts {
+            head_seen.insert(p);
+        }
+    }
+    reservations
 }
 
 /// Candidate wave/unit submitted to the 5-Constraint Apollo Solver.
@@ -320,7 +398,26 @@ impl OrchestrateConstraintSolver {
         let mut blocking = Vec::new();
         let mut bypassed = Vec::new();
 
-        // C1: Write-Set Disjointness (atomic intersection catches Compound <-> Core/Content leases!).
+        // Fail-closed on unreadable/corrupt ReportedState (`NIT-02`).
+        if !state.reported_state_errors.is_empty() {
+            blocking.push(ExplainedConstraint {
+                constraint: "C3".to_owned(),
+                blocking: BlockingConstraint {
+                    kind: ConstraintKind::HostCapacity,
+                    code: "reported_state_unreadable".to_owned(),
+                    detail: format!(
+                        "reported state collection failed: {}",
+                        state.reported_state_errors.join(", ")
+                    ),
+                    bypassable_by_rollback: false,
+                },
+                unblock_action: "Repair unreadable schema-freeze.json or host /proc readings before dispatching.".to_owned(),
+            });
+        }
+
+        // C1: Write-Set Disjointness restricted strictly to active/leased waves (`SF-03`)
+        // plus compound-partition drain reservations (`SF-01`). Unstarted draft overlaps never
+        // deadlock each other.
         for (lease_key, holder) in &state.active_leases {
             if holder == &cand.wave {
                 continue;
@@ -330,7 +427,7 @@ impl OrchestrateConstraintSolver {
                 blocking.push(ExplainedConstraint {
                     constraint: "C1".to_owned(),
                     blocking: BlockingConstraint {
-                        kind: ConstraintKind::ManualSuppression,
+                        kind: ConstraintKind::WriteSetConflict,
                         code: "write_set_overlap".to_owned(),
                         detail: format!(
                             "partition {pkey} intersects leased partition {lease_key} (wave {holder})"
@@ -343,6 +440,55 @@ impl OrchestrateConstraintSolver {
                 });
             }
         }
+        for (holder, leased_paths) in &state.active_lease_write_sets {
+            if holder == &cand.wave {
+                continue;
+            }
+            if cand
+                .write_set
+                .iter()
+                .any(|p| leased_paths.iter().any(|ov| paths_overlap(ov, p)))
+            {
+                if action == PlanAction::Rollback {
+                    bypassed.push(format!("active_write_set_bypassed_by_rollback:{holder}"));
+                } else {
+                    blocking.push(ExplainedConstraint {
+                        constraint: "C1".to_owned(),
+                        blocking: BlockingConstraint {
+                            kind: ConstraintKind::WriteSetConflict,
+                            code: "write_set_overlap".to_owned(),
+                            detail: format!(
+                                "write_set collides with active leased wave {holder}"
+                            ),
+                            bypassable_by_rollback: true,
+                        },
+                        unblock_action: format!(
+                            "Wait for active leased wave {holder} to finish or remove the shared path."
+                        ),
+                    });
+                }
+            }
+        }
+        for part in &cand_parts {
+            if let Some(reserved_for) = state.draining_reservations.get(part)
+                && reserved_for != &cand.wave
+            {
+                blocking.push(ExplainedConstraint {
+                    constraint: "C1".to_owned(),
+                    blocking: BlockingConstraint {
+                        kind: ConstraintKind::WriteSetConflict,
+                        code: "partition_draining_for_compound".to_owned(),
+                        detail: format!(
+                            "partition {part} is draining for queued compound wave {reserved_for}"
+                        ),
+                        bypassable_by_rollback: false,
+                    },
+                    unblock_action: format!(
+                        "Wait for compound wave {reserved_for} to drain reserved partition {part}."
+                    ),
+                });
+            }
+        }
         if !state.write_set_overlaps.is_empty()
             && cand.write_set.iter().any(|p| {
                 state
@@ -351,21 +497,11 @@ impl OrchestrateConstraintSolver {
                     .any(|ov| paths_overlap(ov, p))
             })
         {
-            blocking.push(ExplainedConstraint {
-                constraint: "C1".to_owned(),
-                blocking: BlockingConstraint {
-                    kind: ConstraintKind::ManualSuppression,
-                    code: "write_set_overlap".to_owned(),
-                    detail: format!(
-                        "write_set collides with active overlap(s): {}",
-                        state.write_set_overlaps.join(", ")
-                    ),
-                    bypassable_by_rollback: false,
-                },
-                unblock_action:
-                    "Serialize colliding unit inside its partition queue or remove the shared path."
-                        .to_owned(),
-            });
+            // Draft-only sql_write_set_overlap rows are advisory warnings (FIFO queue serializes peers).
+            bypassed.push(format!(
+                "draft_write_set_overlap_advisory:{}",
+                state.write_set_overlaps.join(",")
+            ));
         }
 
         // C2: Suppression & Schema Freeze Window.
@@ -378,7 +514,7 @@ impl OrchestrateConstraintSolver {
             blocking.push(ExplainedConstraint {
                 constraint: "C2".to_owned(),
                 blocking: BlockingConstraint {
-                    kind: ConstraintKind::SchemaCompat,
+                    kind: ConstraintKind::SchemaFreeze,
                     code: "schema_freeze_active".to_owned(),
                     detail: format!(
                         "schema-freeze.json active until {until} ({}s left)",
@@ -433,7 +569,10 @@ impl OrchestrateConstraintSolver {
             }
         }
 
-        // C3: Reported Capacity (disk floor, build.lock, VPS load).
+        // C3: Reported Capacity — two-tier disk floor (`Section E #3`), build.lock, VPS load.
+        // Hard install/rollback floor is DISK_FLOOR_MIB (10,240 MiB, never bypassed).
+        // Soft dispatch floor is DISPATCH_DISK_FLOOR_MIB (12,288 MiB, preserving a 2,048 MiB buffer
+        // so emergency Rollback can always finish).
         if req_lock && state.vps_root_free_mib < DISK_FLOOR_MIB {
             blocking.push(ExplainedConstraint {
                 constraint: "C3".to_owned(),
@@ -441,7 +580,7 @@ impl OrchestrateConstraintSolver {
                     kind: ConstraintKind::DiskFloor,
                     code: "disk_floor_unmet".to_owned(),
                     detail: format!(
-                        "available disk {} MiB < floor {DISK_FLOOR_MIB} MiB",
+                        "available disk {} MiB < hard floor {DISK_FLOOR_MIB} MiB",
                         state.vps_root_free_mib
                     ),
                     bypassable_by_rollback: false,
@@ -450,12 +589,39 @@ impl OrchestrateConstraintSolver {
                     "Reclaim disk via ap-archive prune-rebuildable or clean merged wt/ dirs."
                         .to_owned(),
             });
+        } else if req_lock
+            && state.vps_root_free_mib < DISPATCH_DISK_FLOOR_MIB
+            && action != PlanAction::Rollback
+        {
+            blocking.push(ExplainedConstraint {
+                constraint: "C3".to_owned(),
+                blocking: BlockingConstraint {
+                    kind: ConstraintKind::HostCapacity,
+                    code: "dispatch_disk_floor_unmet".to_owned(),
+                    detail: format!(
+                        "available disk {} MiB < dispatch floor {DISPATCH_DISK_FLOOR_MIB} MiB (2,048 MiB rollback buffer reserved)",
+                        state.vps_root_free_mib
+                    ),
+                    bypassable_by_rollback: true,
+                },
+                unblock_action:
+                    "Reclaim disk to >=12,288 MiB via ap-archive or clean merged wt/ dirs before dispatching new waves."
+                        .to_owned(),
+            });
+        } else if req_lock
+            && state.vps_root_free_mib < DISPATCH_DISK_FLOOR_MIB
+            && action == PlanAction::Rollback
+        {
+            bypassed.push(format!(
+                "dispatch_disk_floor_bypassed_by_rollback:{}",
+                state.vps_root_free_mib
+            ));
         }
         if req_lock && state.build_lock_held {
             blocking.push(ExplainedConstraint {
                 constraint: "C3".to_owned(),
                 blocking: BlockingConstraint {
-                    kind: ConstraintKind::DiskFloor,
+                    kind: ConstraintKind::HostCapacity,
                     code: "build_lock_held".to_owned(),
                     detail: "/var/lib/agent-platform/build.lock is currently held".to_owned(),
                     bypassable_by_rollback: false,
@@ -473,7 +639,7 @@ impl OrchestrateConstraintSolver {
                 blocking.push(ExplainedConstraint {
                     constraint: "C3".to_owned(),
                     blocking: BlockingConstraint {
-                        kind: ConstraintKind::DiskFloor,
+                        kind: ConstraintKind::HostCapacity,
                         code: "vps_load_high".to_owned(),
                         detail: format!(
                             "VPS load_1m {:.2} >= threshold {VPS_LOAD_THRESHOLD:.2}",
@@ -511,7 +677,7 @@ impl OrchestrateConstraintSolver {
             blocking.push(ExplainedConstraint {
                 constraint: "C5".to_owned(),
                 blocking: BlockingConstraint {
-                    kind: ConstraintKind::ManualSuppression,
+                    kind: ConstraintKind::AuthorizationHold,
                     code: "owner_word_required".to_owned(),
                     detail: "wave requires a granted owner_word before execution".to_owned(),
                     bypassable_by_rollback: false,
