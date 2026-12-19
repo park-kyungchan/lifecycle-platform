@@ -4394,31 +4394,107 @@ fn stage_shim_refuses_a_whole_suite() {
         ),
     ];
 
-    let mut extra_allowed: [&[&str]; 6] = [
-        &["sh", "-c", "true"],
-        &["bash", "-c", "./check lint 2>&1 | tail -50"],
-        &["bash", "-c", "./check test --shard one >/dev/null 2>&1"],
-        &["bash", "-c", "cargo test -p ap --test door 2>&1 # whole"],
-        &[
-            "cargo",
-            "test",
-            "--locked",
-            "-p",
-            "ap",
-            "--test",
-            "door",
-            "--",
-            "--test-threads",
-            "1",
-        ],
-        &["ap", "check", "/x", "--", "./check", "content"],
+    let mut extra_cases: Vec<(&[&str], bool, bool)> = vec![
+        (&["sh", "-c", "true"], false, true),
+        (&["bash", "-c", "./check lint 2>&1 | tail -50"], false, true),
+        (
+            &["bash", "-c", "./check test --shard one >/dev/null 2>&1"],
+            false,
+            true,
+        ),
+        (
+            &["bash", "-c", "cargo test -p ap --test door 2>&1 # whole"],
+            false,
+            true,
+        ),
+        (
+            &[
+                "cargo",
+                "test",
+                "--locked",
+                "-p",
+                "ap",
+                "--test",
+                "door",
+                "--",
+                "--test-threads",
+                "1",
+            ],
+            false,
+            true,
+        ),
+        (
+            &["ap", "check", "/x", "--", "./check", "content"],
+            false,
+            true,
+        ),
+        // Extra quoting, whitespace/tabs, env-var prefixes, and shell-parsing edge cases.
+        (&["bash", "-c", r#" './check' "#], true, false),
+        (&["bash", "-c", r#" "./check" "all" "#], true, false),
+        (&["bash", "-c", r#"\.\/check"#], true, false),
+        (&["bash", "-c", r#"./"ch"eck test"#], true, false),
+        (&["bash", "-c", r#"./check "content""#], false, true),
+        (&["bash", "-c", r#"cargo "test" --workspace"#], true, false),
+        (
+            &["bash", "-c", r#"cargo test -p ap --test "door""#],
+            false,
+            true,
+        ),
+        (&["bash", "-c", r#"'' ./check"#], false, false),
+        (&["bash", "-c", r#"echo "./check""#], false, true),
+        (
+            &["bash", "-c", r#"bash -c "sh -c \"./check\"""#],
+            true,
+            false,
+        ),
+        (&["bash", "-c", "  \t  ./check\tall  \t "], true, false),
+        (&["bash", "-c", "true;\t./check\n"], true, false),
+        (&["bash", "-c", "true && (./check test)"], true, false),
+        (&["bash", "-c", "  \t  ./check\tlint  \t "], false, true),
+        (&["FOO=1", "./check"], true, false),
+        (&["VAR=a b", "./check"], true, false),
+        (&["bash", "-c", "VAR='a b' ./check"], true, false),
+        (
+            &["bash", "-c", r#"VAR="a b" FOO=1 ./check test"#],
+            true,
+            false,
+        ),
+        (&["bash", "-c", "VAR='a b' ./check lint"], false, true),
+        (&["env", "FOO=1", "./check"], false, true),
+        (&["bash", "-c", "env FOO=1 ./check"], false, true),
+        (&["1BAD=1", "./check"], false, false),
+        (
+            &["bash", "-c", "./check >/dev/null >/dev/null"],
+            true,
+            false,
+        ),
+        (&["bash", "-c", "echo hi >/dev/null ./check"], false, true),
+        (&["bash", "-c", "cargo test -p=ap"], true, false),
+        (
+            &["bash", "-c", "cargo test --package=ap --test=door"],
+            false,
+            true,
+        ),
+        (
+            &[
+                "bash",
+                "-c",
+                r#"sh -c "bash -c 'sh -c \"bash -c ./check\"'""#,
+            ],
+            false,
+            false,
+        ),
+        (&["bash", "-c", "foo#bar ./check"], false, false),
+        (&["bash", "-c", "./check test --shard=one"], false, true),
+        (&["bash", "-c", "./check --shard one"], false, true),
+        (&["/usr/local/bin/check"], false, false),
     ];
-    extra_allowed.sort();
     let all_cases = table
         .into_iter()
-        .chain(extra_allowed.into_iter().map(|c| (c, false)));
+        .map(|(words, is_whole)| (words, is_whole, !is_whole))
+        .chain(extra_cases.drain(..));
 
-    for (words, is_whole) in all_cases {
+    for (words, is_whole, expect_zero) in all_cases {
         // 1. Rust predicate via `ap check`.
         let mut ap_args = vec![d.as_str(), "--"];
         ap_args.extend_from_slice(words);
@@ -4428,7 +4504,7 @@ fn stage_shim_refuses_a_whole_suite() {
         let ap_refused = ap_out.status.code() == Some(2)
             && serde_json::from_slice::<Value>(&ap_out.stderr).ok() == Some(whole_suite_refusal());
         assert_eq!(ap_refused, is_whole, "ap check {words:?}: {ap_out:?}");
-        if !is_whole {
+        if expect_zero {
             assert_eq!(
                 ap_out.status.code(),
                 Some(0),
@@ -4454,7 +4530,7 @@ fn stage_shim_refuses_a_whole_suite() {
             );
             if is_whole {
                 assert_whole_suite_refused(&sh_out, &format!("shim {role} {words:?}"));
-            } else {
+            } else if expect_zero {
                 assert_eq!(
                     sh_out.status.code(),
                     Some(0),
@@ -4562,6 +4638,11 @@ fn root_check_refuses_all_and_test_in_a_stage_view() {
         copy_root.join("ci/quarantine.py"),
     )
     .unwrap();
+    fs::copy(
+        root.join("ci/test-shards.json"),
+        copy_root.join("ci/test-shards.json"),
+    )
+    .unwrap();
     write(&copy_root.join("ci/quarantine.json"), "{broken", 0o644);
     let stage = Command::new(copy_root.join("check"))
         .env("ONT_ROLE", "verifier")
@@ -4569,6 +4650,32 @@ fn root_check_refuses_all_and_test_in_a_stage_view() {
         .unwrap();
     assert_eq!(stage.status.code(), Some(2), "{stage:?}");
     assert!(String::from_utf8_lossy(&stage.stderr).starts_with("whole_suite_refused:"));
+    // All 5 permitted partial modes pass R41 in every stage role and reach R37's quarantine check.
+    for role in ["implementer", "fixer", "verifier"] {
+        for args in [
+            &["content"][..],
+            &["python"][..],
+            &["lint"][..],
+            &["engine"][..],
+            &["test", "--shard", "check"][..],
+        ] {
+            let out = Command::new(copy_root.join("check"))
+                .args(args)
+                .env("ONT_ROLE", role)
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(2), "{role} {args:?}: {out:?}");
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                err.contains("quarantine_invalid@check:"),
+                "{role} {args:?}: {err}"
+            );
+            assert!(
+                !err.contains("whole_suite_refused"),
+                "{role} {args:?}: {err}"
+            );
+        }
+    }
     for role in [None, Some("lead")] {
         let mut c = Command::new(copy_root.join("check"));
         c.env_remove("ONT_ROLE");
