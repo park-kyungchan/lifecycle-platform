@@ -366,6 +366,114 @@ else
   bad "ont prune rc=$rc kept=$kept_ont files=$(ls "$t/bin-prune")"
 fi
 
+# 14. Symlink bin_dir is rejected bin_dir_unusable on --if-stale in both build and pair modes.
+ln -s "$t/bin-stale" "$t/bin-stale-link"
+run_pull --ap-url "$t/ap-bare.git" --bin-dir "$t/bin-stale-link" --state-dir "$t/state" --if-stale
+rc_b=$?
+err_b=$(cat "$t/err")
+ln -s "$t/bin-pair-stale" "$t/bin-pair-stale-link"
+run_pull --from-dir "$t/pair" --ap-sha256 "$pair_ap_sha" --ont-sha256 "$pair_ont_sha" --bin-dir "$t/bin-pair-stale-link" --if-stale
+rc_p=$?
+err_p=$(cat "$t/err")
+if [[ "$rc_b" -eq 1 && "$rc_p" -eq 1 ]] \
+  && [[ "$err_b" == bin_dir_unusable@pc-pull.sh:* ]] \
+  && [[ "$err_p" == bin_dir_unusable@pc-pull.sh:* ]]; then
+  ok "--if-stale rejects symlink bin_dir in both build and pair modes"
+else
+  bad "--if-stale symlink bin_dir rc_b=$rc_b err_b=$err_b rc_p=$rc_p err_p=$err_p"
+fi
+
+# 15. Non-executable matching binary in pair mode with --if-stale does NOT skip.
+mkdir -p "$t/bin-pair-noexec"
+cp "$t/pair/ap" "$t/bin-pair-noexec/ap"
+cp "$t/pair/ont" "$t/bin-pair-noexec/ont"
+chmod 0644 "$t/bin-pair-noexec/ap"
+run_pull --from-dir "$t/pair" --ap-sha256 "$pair_ap_sha" --ont-sha256 "$pair_ont_sha" --bin-dir "$t/bin-pair-noexec" --if-stale
+rc=$?
+if [[ "$rc" -eq 0 && -x "$t/bin-pair-noexec/ap" ]] \
+  && python3 -I -B -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["status"]=="installed" and d["mode"]=="pair"' "$t/out"; then
+  ok "--if-stale in pair mode reinstalls non-executable matching binary"
+else
+  bad "--if-stale pair noexec rc=$rc out=$(cat "$t/out") err=$(cat "$t/err")"
+fi
+
+# 16. Older protected ont.before-<12hex> backup reserves its slot so total kept is strictly 3.
+mkdir -p "$t/bin-prune-older"
+printf '#!/usr/bin/env bash\necho "ap 0.1.0 %s"\n' "$ap2" > "$t/bin-prune-older/ap"
+printf '#!/usr/bin/env bash\necho "ont 0.1.0 %s"\n' "$id2" > "$t/bin-prune-older/ont"
+chmod 0755 "$t/bin-prune-older/ap" "$t/bin-prune-older/ont"
+touch -d "2025-01-01 00:00:00 UTC" "$t/bin-prune-older/ont"
+older_ont_sha=$(sha_of "$t/bin-prune-older/ont")
+for i in 1 2 3 4; do
+  name=$(printf 'ont.before-%012x' "$i")
+  printf 'newer-%s\n' "$i" > "$t/bin-prune-older/$name"
+  touch -d "2026-01-01 00:0$i:00 UTC" "$t/bin-prune-older/$name"
+done
+run_pull --from-dir "$t/pair" --ap-sha256 "$pair_ap_sha" --ont-sha256 "$pair_ont_sha" --bin-dir "$t/bin-prune-older"
+rc=$?
+kept_older=$(find "$t/bin-prune-older" -maxdepth 1 -type f -regextype posix-extended -regex '.*/ont\.before-[0-9a-f]{12}' | wc -l)
+if [[ "$rc" -eq 0 ]] \
+  && [[ "$kept_older" -eq 3 ]] \
+  && [[ -f "$t/bin-prune-older/ont.before-${older_ont_sha:0:12}" ]] \
+  && [[ -f "$t/bin-prune-older/ont.before-000000000004" ]] \
+  && [[ -f "$t/bin-prune-older/ont.before-000000000003" ]] \
+  && [[ ! -e "$t/bin-prune-older/ont.before-000000000002" ]] \
+  && [[ ! -e "$t/bin-prune-older/ont.before-000000000001" ]]; then
+  ok "older protected ont backup keeps strictly 3 total (protected + 2 newest)"
+else
+  bad "ont prune older rc=$rc kept=$kept_older files=$(ls "$t/bin-prune-older")"
+fi
+
+# 17. Equal-mtime ont.before-<12hex> pruning breaks ties deterministically by name desc.
+mkdir -p "$t/bin-prune-tie"
+printf '#!/usr/bin/env bash\necho "ap 0.1.0 %s"\n' "$ap2" > "$t/bin-prune-tie/ap"
+printf '#!/usr/bin/env bash\necho "ont 0.1.0 %s"\n' "$id2" > "$t/bin-prune-tie/ont"
+chmod 0755 "$t/bin-prune-tie/ap" "$t/bin-prune-tie/ont"
+touch -d "2025-01-01 00:00:00 UTC" "$t/bin-prune-tie/ont"
+tie_ont_sha=$(sha_of "$t/bin-prune-tie/ont")
+for i in a b c d; do
+  name=$(printf 'ont.before-00000000000%s' "$i")
+  printf 'tie-%s\n' "$i" > "$t/bin-prune-tie/$name"
+  touch -d "2026-06-01 00:00:00 UTC" "$t/bin-prune-tie/$name"
+done
+run_pull --from-dir "$t/pair" --ap-sha256 "$pair_ap_sha" --ont-sha256 "$pair_ont_sha" --bin-dir "$t/bin-prune-tie"
+rc=$?
+kept_tie=$(find "$t/bin-prune-tie" -maxdepth 1 -type f -regextype posix-extended -regex '.*/ont\.before-[0-9a-f]{12}' | wc -l)
+if [[ "$rc" -eq 0 ]] \
+  && [[ "$kept_tie" -eq 3 ]] \
+  && [[ -f "$t/bin-prune-tie/ont.before-${tie_ont_sha:0:12}" ]] \
+  && [[ -f "$t/bin-prune-tie/ont.before-00000000000d" ]] \
+  && [[ -f "$t/bin-prune-tie/ont.before-00000000000c" ]] \
+  && [[ ! -e "$t/bin-prune-tie/ont.before-00000000000b" ]] \
+  && [[ ! -e "$t/bin-prune-tie/ont.before-00000000000a" ]]; then
+  ok "equal-mtime ont backups prune deterministically by name descending"
+else
+  bad "ont prune tie rc=$rc kept=$kept_tie files=$(ls "$t/bin-prune-tie")"
+fi
+
+# 18. Failed --version in pair mode suppresses ont.before-* pruning.
+mkdir -p "$t/pair-badver" "$t/bin-prune-badver"
+cp "$t/pair/ap" "$t/pair-badver/ap"
+printf '#!/usr/bin/env bash\nexit 1\n' > "$t/pair-badver/ont"
+chmod 0755 "$t/pair-badver/ap" "$t/pair-badver/ont"
+bv_ap_sha=$(sha_of "$t/pair-badver/ap")
+bv_ont_sha=$(sha_of "$t/pair-badver/ont")
+printf '#!/usr/bin/env bash\necho "ap 0.1.0 %s"\n' "$ap2" > "$t/bin-prune-badver/ap"
+printf '#!/usr/bin/env bash\necho "ont 0.1.0 %s"\n' "$id2" > "$t/bin-prune-badver/ont"
+chmod 0755 "$t/bin-prune-badver/ap" "$t/bin-prune-badver/ont"
+for i in 1 2 3 4 5; do
+  name=$(printf 'ont.before-%012x' "$i")
+  printf 'keep-%s\n' "$i" > "$t/bin-prune-badver/$name"
+done
+run_pull --from-dir "$t/pair-badver" --ap-sha256 "$bv_ap_sha" --ont-sha256 "$bv_ont_sha" --bin-dir "$t/bin-prune-badver"
+rc=$?
+kept_bv=$(find "$t/bin-prune-badver" -maxdepth 1 -type f -regextype posix-extended -regex '.*/ont\.before-[0-9a-f]{12}' | wc -l)
+if [[ "$rc" -eq 0 && "$kept_bv" -eq 6 ]]; then
+  ok "failed --version in pair mode suppresses ont.before-* pruning"
+else
+  bad "ont prune badver rc=$rc kept=$kept_bv files=$(ls "$t/bin-prune-badver")"
+fi
+
 if [[ "$fails" -eq 0 ]]; then
   echo "test-pc-pull: PASS"
 else

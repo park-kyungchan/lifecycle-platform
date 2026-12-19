@@ -77,9 +77,10 @@ check_backup_dir_usable() {
   fi
 }
 
-# Prune old ap.before-<7-hex> rollback backups in BACKUP_DIR, keeping the
-# newest `keep` regular files (by mtime) and never deleting `keep_current`.
-# Symlinks and non-matching names are never touched.
+# Prune old ap.before-<7-hex> rollback backups in BACKUP_DIR, keeping strictly
+# the newest `keep` regular files (by mtime desc, then name desc) and reserving
+# the slot of `keep_current` before counting so it is never deleted and total
+# kept stays `keep`. Symlinks and non-matching names are never touched.
 prune_ap_backups() {
   local keep_current="${1:-}"
   local keep="${2:-$AP_BACKUP_KEEP}"
@@ -95,21 +96,26 @@ prune_ap_backups() {
     base="${rec#* }"
     [[ "$base" =~ ^ap\.before-[0-9a-f]{7}$ ]] || continue
     entries+=("$base")
-  done < <(find "$BACKUP_DIR" -maxdepth 1 -type f -name 'ap.before-*' -printf '%T@ %f\0' 2>/dev/null | sort -z -t' ' -k1,1nr -k2,2)
+  done < <(find "$BACKUP_DIR" -maxdepth 1 -type f -name 'ap.before-*' -printf '%T@ %f\0' 2>/dev/null | sort -z -t' ' -k1,1nr -k2,2r)
 
-  local kept=0
-  local i=0
-  for i in "${!entries[@]}"; do
-    base="${entries[$i]}"
-    path="$BACKUP_DIR/$base"
+  local reserved=0
+  for base in "${entries[@]}"; do
     if [[ -n "$keep_base" && "$base" == "$keep_base" ]]; then
-      kept=$((kept + 1))
+      reserved=1
+      break
+    fi
+  done
+
+  local kept="$reserved"
+  for base in "${entries[@]}"; do
+    if [[ -n "$keep_base" && "$base" == "$keep_base" ]]; then
       continue
     fi
     if [[ "$kept" -lt "$keep" ]]; then
       kept=$((kept + 1))
       continue
     fi
+    path="$BACKUP_DIR/$base"
     if [[ -f "$path" && ! -L "$path" ]]; then
       rm -f -- "$path" 2>/dev/null || true
     fi

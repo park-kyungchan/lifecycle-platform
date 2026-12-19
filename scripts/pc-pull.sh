@@ -148,9 +148,16 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Prune old ont.before-<12-hex> rollback backups in bin_dir, keeping the newest
-# `keep` regular files (by mtime) and never deleting `keep_current`. Symlinks
-# and non-matching names are never touched.
+check_bin_dir_usable() {
+  if [[ -L "$bin_dir" || ( -e "$bin_dir" && ! -d "$bin_dir" ) ]]; then
+    fail "bin_dir_unusable" "$LINENO" "$bin_dir"
+  fi
+}
+
+# Prune old ont.before-<12-hex> rollback backups in bin_dir, keeping strictly the
+# newest `keep` regular files (by mtime desc, then name desc) and reserving the
+# slot of `keep_current` before counting so it is never deleted and total kept
+# stays `keep`. Symlinks and non-matching names are never touched.
 prune_ont_backups() {
   local dir="$1" keep_current="${2:-}" keep="${3:-$ONT_BACKUP_KEEP}"
   local keep_base=""
@@ -163,20 +170,26 @@ prune_ont_backups() {
     base="${rec#* }"
     [[ "$base" =~ ^ont\.before-[0-9a-f]{12}$ ]] || continue
     entries+=("$base")
-  done < <(find "$dir" -maxdepth 1 -type f -name 'ont.before-*' -printf '%T@ %f\0' 2>/dev/null | sort -z -t' ' -k1,1nr -k2,2)
+  done < <(find "$dir" -maxdepth 1 -type f -name 'ont.before-*' -printf '%T@ %f\0' 2>/dev/null | sort -z -t' ' -k1,1nr -k2,2r)
 
-  local kept=0 i=0
-  for i in "${!entries[@]}"; do
-    base="${entries[$i]}"
-    path="$dir/$base"
+  local reserved=0
+  for base in "${entries[@]}"; do
     if [[ -n "$keep_base" && "$base" == "$keep_base" ]]; then
-      kept=$((kept + 1))
+      reserved=1
+      break
+    fi
+  done
+
+  local kept="$reserved"
+  for base in "${entries[@]}"; do
+    if [[ -n "$keep_base" && "$base" == "$keep_base" ]]; then
       continue
     fi
     if [[ "$kept" -lt "$keep" ]]; then
       kept=$((kept + 1))
       continue
     fi
+    path="$dir/$base"
     if [[ -f "$path" && ! -L "$path" ]]; then
       rm -f -- "$path" 2>/dev/null || true
     fi
@@ -187,9 +200,7 @@ prune_ont_backups() {
 install_pair() {
   local src_ap="$1" src_ont="$2" expect_ap_sha="$3" expect_ont_sha="$4" check_commit="${5:-}" check_pin="${6:-}"
 
-  if [[ -L "$bin_dir" || ( -e "$bin_dir" && ! -d "$bin_dir" ) ]]; then
-    fail "bin_dir_unusable" "$LINENO" "$bin_dir"
-  fi
+  check_bin_dir_usable
   if [[ ! -d "$bin_dir" ]]; then
     mkdir -p -- "$bin_dir" || fail "bin_dir_unusable" "$LINENO" "$bin_dir"
   fi
@@ -296,7 +307,11 @@ install_pair() {
       fail "readback_failed" "$LINENO" "rollback incomplete"
     fi
   fi
-  prune_ont_backups "$bin_dir" "$bk_ont" "$ONT_BACKUP_KEEP"
+  if [[ -x "$bin_dir/ont" && -x "$bin_dir/ap" ]] \
+    && "$bin_dir/ont" --version </dev/null >/dev/null 2>&1 \
+    && "$bin_dir/ap" --version </dev/null >/dev/null 2>&1; then
+    prune_ont_backups "$bin_dir" "$bk_ont" "$ONT_BACKUP_KEEP"
+  fi
 }
 
 if [[ "$seen_pair_flag" -eq 1 ]]; then
@@ -320,13 +335,16 @@ if [[ "$seen_pair_flag" -eq 1 ]]; then
   if [[ "$got_ap_sha" != "$want_ap_sha" || "$got_ont_sha" != "$want_ont_sha" ]]; then
     refuse "digest_mismatch" "$LINENO" "sha256 mismatch before write"
   fi
-  if [[ "$if_stale" -eq 1 ]] \
-    && [[ -f "$bin_dir/ap" && ! -L "$bin_dir/ap" && -f "$bin_dir/ont" && ! -L "$bin_dir/ont" ]] \
-    && [[ "$(file_sha256 "$bin_dir/ap")" == "$want_ap_sha" ]] \
-    && [[ "$(file_sha256 "$bin_dir/ont")" == "$want_ont_sha" ]]; then
-    printf '{"status":"current","mode":"pair","bin_dir":"%s","ap_sha256":"%s","ont_sha256":"%s"}\n' \
-      "$(json_escape "$bin_dir")" "$want_ap_sha" "$want_ont_sha"
-    exit 0
+  if [[ "$if_stale" -eq 1 ]]; then
+    check_bin_dir_usable
+    if [[ -f "$bin_dir/ap" && ! -L "$bin_dir/ap" && -x "$bin_dir/ap" ]] \
+      && [[ -f "$bin_dir/ont" && ! -L "$bin_dir/ont" && -x "$bin_dir/ont" ]] \
+      && [[ "$(file_sha256 "$bin_dir/ap")" == "$want_ap_sha" ]] \
+      && [[ "$(file_sha256 "$bin_dir/ont")" == "$want_ont_sha" ]]; then
+      printf '{"status":"current","mode":"pair","bin_dir":"%s","ap_sha256":"%s","ont_sha256":"%s"}\n' \
+        "$(json_escape "$bin_dir")" "$want_ap_sha" "$want_ont_sha"
+      exit 0
+    fi
   fi
   install_pair "$src_ap" "$src_ont" "$want_ap_sha" "$want_ont_sha"
   printf '{"status":"installed","mode":"pair","bin_dir":"%s","ap_sha256":"%s","ont_sha256":"%s"}\n' \
@@ -391,16 +409,18 @@ fi
 pin=${tree_line#040000 tree }
 pin=${pin%$'\t'engine}
 
-if [[ "$if_stale" -eq 1 ]] \
-  && [[ -f "$bin_dir/ap" && ! -L "$bin_dir/ap" && -x "$bin_dir/ap" ]] \
-  && [[ -f "$bin_dir/ont" && ! -L "$bin_dir/ont" && -x "$bin_dir/ont" ]] \
-  && check_version "$bin_dir/ap" "ap" "$commit" \
-  && check_version "$bin_dir/ont" "ont" "$pin"; then
-  cur_ap_sha=$(file_sha256 "$bin_dir/ap")
-  cur_ont_sha=$(file_sha256 "$bin_dir/ont")
-  printf '{"status":"current","mode":"build","bin_dir":"%s","commit":"%s","pin":"%s","ap_sha256":"%s","ont_sha256":"%s"}\n' \
-    "$(json_escape "$bin_dir")" "$commit" "$pin" "$cur_ap_sha" "$cur_ont_sha"
-  exit 0
+if [[ "$if_stale" -eq 1 ]]; then
+  check_bin_dir_usable
+  if [[ -f "$bin_dir/ap" && ! -L "$bin_dir/ap" && -x "$bin_dir/ap" ]] \
+    && [[ -f "$bin_dir/ont" && ! -L "$bin_dir/ont" && -x "$bin_dir/ont" ]] \
+    && check_version "$bin_dir/ap" "ap" "$commit" \
+    && check_version "$bin_dir/ont" "ont" "$pin"; then
+    cur_ap_sha=$(file_sha256 "$bin_dir/ap")
+    cur_ont_sha=$(file_sha256 "$bin_dir/ont")
+    printf '{"status":"current","mode":"build","bin_dir":"%s","commit":"%s","pin":"%s","ap_sha256":"%s","ont_sha256":"%s"}\n' \
+      "$(json_escape "$bin_dir")" "$commit" "$pin" "$cur_ap_sha" "$cur_ont_sha"
+    exit 0
+  fi
 fi
 
 BUILD_TMP=$(mktemp -d "${TMPDIR:-/tmp}/ap-pc-pull.XXXXXXXX")
