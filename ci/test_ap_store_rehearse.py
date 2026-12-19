@@ -506,6 +506,25 @@ class Refusals(Bed):
         self.assertEqual(self.calls(), [])
         self.assert_clean()
 
+    def test_restore_db_dropped_and_checkpoint_analyze_run_before_cli_timings(self):
+        cp, lines = self.run_script("--runs", "1")
+        self.assertEqual(cp.returncode, 0, cp.stdout + cp.stderr)
+        db, restore = lines[0]["databases"]
+        calls = self.calls()
+        first_ap = next(i for i, c in enumerate(calls) if c["prog"] == "ap")
+        restore_drop = next(
+            i for i, c in enumerate(calls)
+            if c["prog"] == "docker" and c["stdin"].startswith(f'DROP DATABASE IF EXISTS "{restore}"')
+        )
+        quiesce = next(
+            i for i, c in enumerate(calls)
+            if c["prog"] == "docker" and "CHECKPOINT; ANALYZE;" in c["argv"] and db in c["argv"]
+        )
+        self.assertLess(restore_drop, quiesce)
+        self.assertLess(quiesce, first_ap)
+        self.assert_dropped(db, restore)
+        self.assert_clean()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -345,8 +345,24 @@ class Rehearsal:
             self.step("restore", False, ms, error=f"pg_restore exit {cp.returncode}: {first_line(cp.stderr)}")
         a, ok, wall, err = self.export("restore", self.restore_db,
                                        os.path.join(self.root, "restore", f"{DOMAIN}.sqlite"))
+        quiesce_ms = 0.0
+        if ok:
+            # Drop the throwaway restore DB and flush/analyze before CLI timings so pg_restore's
+            # dirty buffers and autovacuum on restore_db do not contend for ap-pg's vCPU during `time`.
+            q_start = time.monotonic()
+            self.ap_pg_verb("restore", "scratch-drop", self.restore_db)
+            if self.restore_db in self.created:
+                self.created.remove(self.restore_db)
+            cp, _ = self.call("restore", ["docker", "exec", "--user", "postgres", self.container, "psql",
+                                          "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", self.db,
+                                          "-c", "CHECKPOINT; ANALYZE;"], SHORT)
+            if cp.returncode != 0:
+                ok = False
+                err = {"error": f"post-restore quiesce failed (exit {cp.returncode}): {first_line(cp.stderr)}"}
+            quiesce_ms = ms_since(q_start)
         self.step("restore", ok, ms, database=self.restore_db, create_ms=create_ms,
-                  verify_ms=round((a.get("export_ms") or 0) + (a.get("verify_ms") or 0), 1), wall_ms=wall, **err)
+                  verify_ms=round((a.get("export_ms") or 0) + (a.get("verify_ms") or 0), 1),
+                  quiesce_ms=quiesce_ms, wall_ms=wall, **err)
 
     def policy(self, backend, i):
         units = os.path.join(self.root, "units", f"{backend}-{i}")
