@@ -162,6 +162,13 @@ fn indexes_and_statistics_per_type() {
         && s.ends_with("WHERE NOT retracted")));
     assert!(
         ddl.iter()
+            .any(|s| s.contains("\"idx_ont_desk_task_owner_nk\"")
+                && s.contains("((fields #> '{owner,value}') #>> '{native_key}')")
+                && s.contains("ON \"ont_desk\".\"heads_t_desk_task\"")
+                && s.ends_with("WHERE NOT retracted"))
+    );
+    assert!(
+        ddl.iter()
             .any(|s| s.contains("\"idx_ont_desk_task_urgent\"")
                 && s.contains("ON \"ont_desk\".\"heads_t_desk_task\""))
     );
@@ -177,7 +184,7 @@ fn indexes_and_statistics_per_type() {
     );
     let stat = find(
         &ddl,
-        "CREATE STATISTICS IF NOT EXISTS \"ont_desk\".\"stat_ont_desk_task\" (mcv) ON retracted, (CAST((fields #>> '{due,value}') AS bigint))",
+        "CREATE STATISTICS IF NOT EXISTS \"ont_desk\".\"stat_ont_desk_task\" (mcv) ON retracted, (((fields #>> '{status,value}') COLLATE \"C\"))",
     );
     assert!(stat.ends_with("FROM \"ont_desk\".\"heads_t_desk_task\""));
     let (indexes, stats) = derived_names(&desk()).unwrap();
@@ -186,6 +193,7 @@ fn indexes_and_statistics_per_type() {
         [
             "idx_ont_desk_task_due",
             "idx_ont_desk_task_owner",
+            "idx_ont_desk_task_owner_nk",
             "idx_ont_desk_task_status",
             "idx_ont_desk_task_urgent"
         ]
@@ -197,11 +205,33 @@ fn indexes_and_statistics_per_type() {
                 .any(|s| s.starts_with(&format!("CREATE INDEX IF NOT EXISTS \"{name}\"")))
         );
     }
-    // At most 8 columns and expressions.
+    // At most 8 columns and expressions, prioritizing status/state/role/etc.
     let work = install_ddl(&repo_schema("work.schema.json"), "work", Some("ont_reader")).unwrap();
     for s in work.iter().filter(|s| s.starts_with("CREATE STATISTICS")) {
         assert!(s.matches("(fields").count() <= 6, "{s}");
     }
+    let unit_stat = find(
+        &work,
+        "CREATE STATISTICS IF NOT EXISTS \"work\".\"stat_ont_unit\"",
+    );
+    assert!(
+        unit_stat.contains("'{state,value}'"),
+        "stat_ont_unit must prioritize state over alphabetical timestamp columns: {unit_stat}"
+    );
+    let run_stat = find(
+        &work,
+        "CREATE STATISTICS IF NOT EXISTS \"work\".\"stat_ont_run\"",
+    );
+    assert!(
+        run_stat.contains("'{status,value}'") && run_stat.contains("'{role,value}'"),
+        "stat_ont_run must prioritize status and role: {run_stat}"
+    );
+    assert!(
+        work.iter()
+            .any(|s| s
+                .contains("ALTER TABLE \"work\".heads ALTER COLUMN fields SET COMPRESSION lz4")),
+        "DDL must prefer lz4 compression on heads.fields"
+    );
 }
 
 // spec: specs/ont/store-pg.md#R12
@@ -400,15 +430,16 @@ fn masked_sha256(schema: &Schema, pg: &str, reader: Option<&str>) -> String {
 // spec: specs/ont/store-pg.md#R11
 #[test]
 fn statements_other_than_statistics_and_cleanup_are_unchanged() {
-    // Pinned on the C1 DDL (LIST-partitioned heads, per-partition indexes,
-    // Option B views over heads_t_<type>, and partition revoke DO block).
+    // Pinned on the R11 DDL (LIST-partitioned heads, lz4 fields DO blocks,
+    // per-partition indexes including Ref `_nk`, Option B views over
+    // heads_t_<type>, and partition revoke DO block).
     let with_reader = masked_sha256(&desk(), "ont_desk", Some("ont_reader"));
     let without = masked_sha256(&desk(), "ont_desk", None);
     assert_eq!(
         (with_reader.as_str(), without.as_str()),
         (
-            "856ad1d390559dfbf217e5014c6d4d4aaff96cfb03a6b901605779c438a4c9ed",
-            "86182d40a6aed756a9ad394f71036d5dcd2e839e73eb5914572645f4ea95dc9f"
+            "abd99aa62b53656e6147fa153bf7cb3355d0dbc4afd05e525ffb23929a654d5f",
+            "166af091adafb366b22cd7feb0895681c03331013ca983392921d80f86249476"
         )
     );
 }

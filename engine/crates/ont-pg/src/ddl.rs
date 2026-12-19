@@ -96,9 +96,10 @@ pub fn column_expr(schema: &Schema, property: &str, ty: &PropertyType) -> String
     }
 }
 
-/// The names of the partial expression indexes (`idx_ont_<type>_<prop>`)
-/// and of the statistics objects (`stat_ont_<type>`) the DDL of `schema`
-/// creates (R11), in the order of [`install_ddl`].
+/// The names of the partial expression indexes (`idx_ont_<type>_<prop>`
+/// and `idx_ont_<type>_<prop>_nk` for reference properties) and of the
+/// statistics objects (`stat_ont_<type>`) the DDL of `schema` creates (R11),
+/// in the order of [`install_ddl`].
 pub fn derived_names(schema: &Schema) -> Result<(Vec<String>, Vec<String>), Refusal> {
     let (mut indexes, mut stats) = (Vec::new(), Vec::new());
     for (name, ty) in &schema.object_types {
@@ -108,6 +109,9 @@ pub fn derived_names(schema: &Schema) -> Result<(Vec<String>, Vec<String>), Refu
             let property = checked(property)?;
             if indexed(schema, property, &def.ty) {
                 indexes.push(pg_ident(&format!("idx_ont_{name}_{property}")));
+                if matches!(def.ty, PropertyType::Ref(_)) {
+                    indexes.push(pg_ident(&format!("idx_ont_{name}_{property}_nk")));
+                }
                 has_indexed = true;
             }
         }
@@ -118,6 +122,34 @@ pub fn derived_names(schema: &Schema) -> Result<(Vec<String>, Vec<String>), Refu
         }
     }
     Ok((indexes, stats))
+}
+
+fn stat_priority(schema: &Schema, property: &str, ty: &PropertyType) -> u8 {
+    if INDEXED_PROPERTY_NAMES.contains(&property) {
+        0
+    } else if matches!(
+        ty,
+        PropertyType::ValueType(v)
+            if schema
+                .value_types
+                .get(&v.value_type)
+                .is_some_and(|d| d.enum_values.is_some())
+    ) {
+        1
+    } else {
+        2
+    }
+}
+
+/// Prefer `lz4` compression for `fields` (`jsonb`) when PG17 is built with
+/// `--with-lz4`: ~2x faster decompression than `pglz` at ~3-5% size cost, and
+/// a silent no-op if a build lacks `lz4`.
+fn lz4_fields_stmt(target: &str) -> String {
+    format!(
+        "DO $ont$ BEGIN \
+ALTER TABLE {target} ALTER COLUMN fields SET COMPRESSION lz4; \
+EXCEPTION WHEN feature_not_supported THEN NULL; END $ont$"
+    )
 }
 
 /// The DDL of `schema` in the PostgreSQL schema `pg_schema`, one statement
@@ -150,6 +182,7 @@ WHERE n.nspname = '{pg_schema}' AND c.relname = 'heads' AND c.relkind <> 'p') TH
 RAISE EXCEPTION 'heads is not partitioned; re-sync schema {pg_schema}' USING ERRCODE = '42809'; \
 END IF; END $ont$"
     ));
+    out.push(lz4_fields_stmt(&format!("{s}.heads")));
     out.push(format!(
         "CREATE TABLE IF NOT EXISTS {s}.heads_default PARTITION OF {s}.heads DEFAULT"
     ));
@@ -162,13 +195,14 @@ END IF; END $ont$"
         partitions.push(format!(
             "CREATE TABLE IF NOT EXISTS {s}.{part_q} PARTITION OF {s}.heads FOR VALUES IN ('{name}')"
         ));
+        partitions.push(lz4_fields_stmt(&format!("{s}.{part_q}")));
         let mut columns = vec![
             "key AS _key".to_string(),
             "revision AS _revision".to_string(),
             "sequence AS _sequence".to_string(),
             "scope AS _scope".to_string(),
         ];
-        let mut exprs = Vec::new();
+        let mut stat_exprs: Vec<(u8, &str, String)> = Vec::new();
         for (property, def) in &ty.properties {
             let property = checked(property)?;
             let expr = column_expr(schema, property, &def.ty);
@@ -180,18 +214,36 @@ END IF; END $ont$"
                     quoted(&idx)
                 ));
                 indexes.push(idx);
-                exprs.push(format!("({expr})"));
+                if matches!(def.ty, PropertyType::Ref(_)) {
+                    let nk_idx = pg_ident(&format!("idx_ont_{name}_{property}_nk"));
+                    tail.push(format!(
+                        "CREATE INDEX IF NOT EXISTS {} ON {s}.{part_q} (({expr} #>> '{{native_key}}')) WHERE NOT retracted",
+                        quoted(&nk_idx)
+                    ));
+                    indexes.push(nk_idx);
+                }
+                stat_exprs.push((
+                    stat_priority(schema, property, &def.ty),
+                    property,
+                    format!("({expr})"),
+                ));
             }
         }
         // One kind, mcv (R11): with ndistinct and dependencies the ANALYZE
         // of a schema with many types runs for minutes. `type` is constant
         // inside a LIST partition, so omit it from the statistics list; emit
         // only when at least one indexed property exists so PG17 receives >= 2
-        // expressions (`retracted` + >= 1 property).
-        if !exprs.is_empty() {
+        // expressions (`retracted` + >= 1 property). Prioritize high-frequency
+        // selector columns (`INDEXED_PROPERTY_NAMES`, then enums) because PG17
+        // ignores `pg_statistic` on partial expression indexes during `eqsel`.
+        if !stat_exprs.is_empty() {
             let stat = pg_ident(&format!("stat_ont_{name}"));
-            exprs.truncate(MAX_STAT_EXPRESSIONS);
-            let on: Vec<String> = ["retracted".to_string()].into_iter().chain(exprs).collect();
+            stat_exprs.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+            stat_exprs.truncate(MAX_STAT_EXPRESSIONS);
+            let on: Vec<String> = ["retracted".to_string()]
+                .into_iter()
+                .chain(stat_exprs.into_iter().map(|(_, _, e)| e))
+                .collect();
             tail.push(format!(
                 "CREATE STATISTICS IF NOT EXISTS {s}.{} (mcv) ON {} FROM {s}.{part_q}",
                 quoted(&stat),
