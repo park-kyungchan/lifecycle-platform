@@ -2754,6 +2754,22 @@ pub(crate) fn push_remote_engine(s: &mut impl System, req: &RemotePush<'_>) -> V
                 "code": code,
             })
         };
+    // Active holds targeting `req.label` (`pc` for `pc` and `pc_stage`, `cloud` for `cloud`) skip
+    // the remote SSH push before probing or starting an install, for both `ap deliver` and
+    // `ap check`'s direct `push_remote_engine` call; unreadable/missing store fails open (same
+    // convention as `check.rs` and `watch/detect.rs`).
+    if crate::store::host_active_holds(s, req.store_req["store"].as_str(), req.label)
+        .is_ok_and(|n| n > 0)
+    {
+        return make(
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            "held",
+            json!("pc_held"),
+        );
+    }
     let Some((ont_bytes, local_sha, pin)) = ont_local_env(s, req.env) else {
         return make(
             Value::Null,
@@ -4318,6 +4334,7 @@ fn collect_pass_members(rec: &Value, is_rollback: bool) -> Vec<PassMember> {
                 let scode = obj.get("code").and_then(Value::as_str).unwrap_or("");
                 let mr = match res {
                     "installed" | "same" => "ok",
+                    "held" => "skipped",
                     "suppressed" if scode == "attempt_exists" => "skipped",
                     _ => "failed",
                 };

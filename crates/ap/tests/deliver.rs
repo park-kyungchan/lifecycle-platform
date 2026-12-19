@@ -352,6 +352,8 @@ struct W {
     /// `tailscale ssh` behaves, local `ont` fault injection, and virtual clock for timeouts.
     pc: Option<Value>,
     pc_ssh: PcSsh,
+    /// Simulated per-host `sql_check_host` response for `push_remote_engine` (missing => `active_holds: 0`).
+    host_holds: std::collections::BTreeMap<String, Result<u64, String>>,
     ont_unreadable: bool,
     ont_version_bad: bool,
     extra_env: Vec<(String, String)>,
@@ -514,6 +516,7 @@ impl W {
             rcheckout_fails: false,
             pc: None,
             pc_ssh: PcSsh::Local,
+            host_holds: std::collections::BTreeMap::new(),
             ont_unreadable: false,
             ont_version_bad: false,
             extra_env: vec![],
@@ -1450,6 +1453,34 @@ impl W {
                 Self::ok(
                     json!({"status": "ok", "result": {"outcome": "applied", "edits": edits}, "schema": schema}),
                 )
+            }
+            "fn" => {
+                assert_eq!(a, args(&["fn", "sql_check_host"]));
+                let host = body["parameters"]["host"].as_str().unwrap_or("");
+                match self.host_holds.get(host) {
+                    None | Some(Ok(0)) => Self::ok(json!({
+                        "status": "ok",
+                        "function": "sql_check_host",
+                        "answer": {
+                            "host": host,
+                            "active_holds": 0,
+                            "admitted": true
+                        }
+                    })),
+                    Some(Ok(n)) => Self::ok(json!({
+                        "status": "ok",
+                        "function": "sql_check_host",
+                        "answer": {
+                            "host": host,
+                            "active_holds": n,
+                            "admitted": false
+                        }
+                    })),
+                    Some(Err(code)) => Self::ok(json!({
+                        "status": "refused",
+                        "code": code
+                    })),
+                }
             }
             _ => panic!("unexpected ont call {a:?}"),
         }
@@ -8082,6 +8113,121 @@ fn r61_pc_attempts_are_isolated_from_local_and_pc_dead_clears_running_attempts()
 }
 
 // spec: specs/ap/deliver.md#R62
+#[test]
+fn r62_pc_push_sql_check_host_hold_gate() {
+    // (a) `pc` hold skips both `pc` and `pc_stage` (`result: "held"`, `code: "pc_held"`)
+    //     while unheld `cloud` still probes normally.
+    let mut w = W::at_pin();
+    (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+    w.pc = Some(pc_target(&w));
+    w.host_holds.insert("pc".into(), Ok(1));
+    w.pc_ssh = PcSsh::Script(std::collections::VecDeque::from([(255, String::new())]));
+    let mut req = w.request();
+    req["pc_stage"] = stage_target(&w);
+    req["cloud"] = json!({
+        "host": "cloud",
+        "ssh": "apcheck@ap-cloud",
+        "bin": w.p("cloud-bin/ont")
+    });
+    let (v, exit) = w.run_with(&req);
+    assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
+    assert_eq!(
+        v["pc"],
+        json!({
+            "host": "pc",
+            "target": w.p("pc-bin/ont"),
+            "from": null,
+            "to": null,
+            "sha256": null,
+            "install": null,
+            "result": "held",
+            "code": "pc_held"
+        })
+    );
+    assert_eq!(v["pc_stage"]["result"], "held");
+    assert_eq!(v["pc_stage"]["code"], "pc_held");
+    assert_eq!(v["cloud"]["result"], "unreachable");
+    assert_eq!(v["cloud"]["code"], "cloud_unreachable");
+    let ts_targets: Vec<&str> = w
+        .calls
+        .iter()
+        .filter(|(p, _, _)| p == "tailscale")
+        .map(|(_, a, _)| a[1].as_str())
+        .collect();
+    assert_eq!(
+        ts_targets,
+        vec!["apcheck@ap-cloud"],
+        "only unheld cloud should invoke tailscale ssh"
+    );
+
+    // (b) `cloud` hold skips `cloud` while unheld `pc` still probes normally.
+    let mut w = W::at_pin();
+    (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+    w.pc = Some(pc_target(&w));
+    w.host_holds.insert("cloud".into(), Ok(1));
+    w.pc_ssh = PcSsh::Script(std::collections::VecDeque::from([(255, String::new())]));
+    let mut req = w.request();
+    req["cloud"] = json!({
+        "host": "cloud",
+        "ssh": "apcheck@ap-cloud",
+        "bin": w.p("cloud-bin/ont")
+    });
+    let (v, exit) = w.run_with(&req);
+    assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
+    assert_eq!(v["cloud"]["result"], "held");
+    assert_eq!(v["cloud"]["code"], "pc_held");
+    assert_eq!(v["pc"]["result"], "unreachable");
+    assert_eq!(v["pc"]["code"], "pc_unreachable");
+    let ts_targets: Vec<&str> = w
+        .calls
+        .iter()
+        .filter(|(p, _, _)| p == "tailscale")
+        .map(|(_, a, _)| a[1].as_str())
+        .collect();
+    assert_eq!(ts_targets, vec!["apcheck@ap-checks"]);
+
+    // (c) `sql_check_host` refusal/error fails open and proceeds to probe/push.
+    let mut w = W::at_pin();
+    (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+    w.pc = Some(pc_target(&w));
+    w.host_holds.insert("pc".into(), Err("unavailable".into()));
+    w.pc_ssh = PcSsh::Script(std::collections::VecDeque::from([(255, String::new())]));
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
+    assert_eq!(v["pc"]["result"], "unreachable");
+    assert_eq!(v["pc"]["code"], "pc_unreachable");
+    assert!(w.calls.iter().any(|(p, _, _)| p == "tailscale"));
+}
+
+#[test]
+fn r80_pass_line_held_spoke_records_skipped() {
+    const CASE: &str = "AP_TEST_R80_HELD_SPOKE";
+    if std::env::var(CASE).is_ok() {
+        let mut w = W::at_pin();
+        (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+        w.pc = Some(pc_target(&w));
+        w.host_holds.insert("pc".into(), Ok(1));
+        w.invocation = Some("inv-held-789".into());
+        let mut req = w.request();
+        req["pc_stage"] = stage_target(&w);
+        let (v, exit) = w.run_with(&req);
+        assert_eq!((exit, end(&v)), (0, ("current", "")), "{v}");
+        assert_eq!(v["pc"]["result"], "held", "{v}");
+        assert_eq!(v["pc_stage"]["result"], "held", "{v}");
+        return;
+    }
+    let err = run_pass_case("r80_pass_line_held_spoke_records_skipped", CASE, "1");
+    let p = parse_one_pass_line(&err);
+    assert_eq!(p["invocation"], "inv-held-789", "{p}");
+    assert_eq!(pass_member(&p, "deliver")["member_result"], "ok", "{p}");
+    let pc = pass_member(&p, "spoke:pc");
+    assert_eq!(pc["member_result"], "skipped", "{p}");
+    assert_eq!(pc["reason_code"], "pc_held", "{p}");
+    let stage = pass_member(&p, "spoke:pc_stage");
+    assert_eq!(stage["member_result"], "skipped", "{p}");
+    assert_eq!(stage["reason_code"], "pc_held", "{p}");
+}
+
 #[test]
 fn r62_pc_push_guards_unreachable_timeout_same_suppression_and_tailscale_env() {
     // 1. Without `pc`, `pc` is omitted completely from record.
