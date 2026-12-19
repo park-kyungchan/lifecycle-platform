@@ -5,7 +5,7 @@ Security invariants (Carbon MF-06, SF-01, SF-06; Opus S3):
   - Reads ONLY kcpalantir_feed.read_snapshot() (ZERO SELECT on work.*) + safe OS counters.
   - Stage 2: Strict JSON Schema validation (`additionalProperties: false` at every level).
   - Stage 3: Fail-closed PII / secret / KRW / private-domain regex tripwire (aborts with 0 bytes emitted).
-  - Delta-hash dedup (SF-06): pushes only on state change OR >=60s liveness heartbeat.
+  - Delta-hash dedup (SF-06): pushes only on state change OR >=300s liveness heartbeat, with a UTC daily KV budget guard (`--max-daily-writes 900`).
   - Outbound HTTPS POST with CF-Access-Client-Id/Secret + X-Dashboard-Timestamp + HMAC-SHA256.
 """
 from __future__ import annotations
@@ -29,7 +29,8 @@ from typing import Any
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 DEFAULT_SCHEMA = REPO_ROOT / "schemas" / "lifecycle-arch-snapshot-v1.schema.json"
 DEFAULT_STATE_FILE = pathlib.Path("/var/lib/kcpalantir-feed/last_push.json")
-HEARTBEAT_INTERVAL_S = 60
+HEARTBEAT_INTERVAL_S = 300
+DEFAULT_MAX_DAILY_WRITES = 900
 
 TRIPWIRE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("anthropic_or_openai_key", re.compile(r"sk-ant-|sk-[A-Za-z0-9]{20,}")),
@@ -147,6 +148,38 @@ def should_push(delta_hash: str, last_state: dict[str, Any] | None, now_epoch: i
         return True
     last_push_at = int(last_state.get("pushed_at", 0))
     return (now_epoch - last_push_at) >= heartbeat_s
+
+
+def utc_date_str(now_epoch: int) -> str:
+    return time.strftime("%Y-%m-%d", time.gmtime(now_epoch))
+
+
+def daily_write_count(last_state: dict[str, Any] | None, now_epoch: int) -> int:
+    if not isinstance(last_state, dict):
+        return 0
+    if last_state.get("daily_date") != utc_date_str(now_epoch):
+        return 0
+    raw = last_state.get("daily_count", 0)
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return 0
+    return max(0, raw)
+
+
+def budget_exhausted(
+    last_state: dict[str, Any] | None,
+    now_epoch: int,
+    max_daily_writes: int = DEFAULT_MAX_DAILY_WRITES,
+) -> bool:
+    return daily_write_count(last_state, now_epoch) >= max_daily_writes
+
+
+def next_push_state(delta_hash: str, last_state: dict[str, Any] | None, now_epoch: int) -> dict[str, Any]:
+    return {
+        "delta_hash": delta_hash,
+        "pushed_at": now_epoch,
+        "daily_date": utc_date_str(now_epoch),
+        "daily_count": daily_write_count(last_state, now_epoch) + 1,
+    }
 
 
 def build_signed_headers(
@@ -444,8 +477,12 @@ def main() -> int:
     ap.add_argument("--schema", type=pathlib.Path, default=DEFAULT_SCHEMA)
     ap.add_argument("--state-file", type=pathlib.Path, default=DEFAULT_STATE_FILE)
     ap.add_argument("--input-json", type=pathlib.Path, help="Optional pre-assembled snapshot JSON (dry-run/test)")
+    ap.add_argument("--max-daily-writes", type=int, default=DEFAULT_MAX_DAILY_WRITES, help="Skip pushes cleanly once UTC daily KV write count reaches this limit")
     ap.add_argument("--dry-run", action="store_true", help="Validate & print summary without network POST")
     args = ap.parse_args()
+    if args.max_daily_writes < 0:
+        print(json.dumps({"status": "error", "reason": "invalid_max_daily_writes"}), file=sys.stderr)
+        return 2
 
     schema = json.loads(args.schema.read_text(encoding="utf-8"))
     now_epoch = int(time.time())
@@ -471,6 +508,19 @@ def main() -> int:
 
     if not should_push(delta_hash, last_state, now_epoch):
         print(json.dumps({"status": "skipped_unchanged", "delta_hash": delta_hash[:12]}))
+        return 0
+
+    if budget_exhausted(last_state, now_epoch, args.max_daily_writes):
+        print(
+            json.dumps(
+                {
+                    "status": "daily_budget_paused",
+                    "daily_date": utc_date_str(now_epoch),
+                    "daily_count": daily_write_count(last_state, now_epoch),
+                    "max_daily_writes": args.max_daily_writes,
+                }
+            )
+        )
         return 0
 
     if args.dry_run:
@@ -501,7 +551,7 @@ def main() -> int:
 
     args.state_file.parent.mkdir(parents=True, exist_ok=True)
     tmp = args.state_file.with_suffix(".tmp")
-    tmp.write_text(json.dumps({"delta_hash": delta_hash, "pushed_at": now_epoch}), encoding="utf-8")
+    tmp.write_text(json.dumps(next_push_state(delta_hash, last_state, now_epoch)), encoding="utf-8")
     tmp.replace(args.state_file)
     print(json.dumps({"status": "pushed", "bytes": len(raw_payload.encode("utf-8")), "delta_hash": delta_hash[:12]}))
     return 0

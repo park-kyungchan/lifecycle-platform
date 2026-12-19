@@ -40,8 +40,13 @@ DEFAULT_CODEX_BIN = "codex"
 DEFAULT_CODEX_HOME = "/root/.codex"
 DEFAULT_CODEX_MODEL = "gpt-6.2-sol"
 DEFAULT_AGY_OPUS_MODEL = "claude-opus-5-5-high"
+DEFAULT_AGY_OPUS_PREFIX = "claude-opus-"
 DEFAULT_AGY_OPUS_HOME = "/root/.agy-accounts/a"
 DEFAULT_AGY_OPUS_ACCOUNT = ".agy-accounts/a"
+
+
+def _is_opus_model(model: str | None) -> bool:
+    return bool(model) and model.startswith(DEFAULT_AGY_OPUS_PREFIX)
 DEFAULT_POLICY_PATH = "/etc/agent-platform/policy.json"
 DEFAULT_TIMEOUT_SECONDS = 300
 MAX_TIMEOUT_SECONDS = 900
@@ -219,7 +224,7 @@ def resolve_candidates(
     reasons: list[str] = []
 
     if args.runtime == "agy":
-        if args.family == "opus" or args.model == DEFAULT_AGY_OPUS_MODEL:
+        if args.family == "opus" or _is_opus_model(args.model):
             if args.task != "review":
                 refuse("opus_review_only", f"task={args.task} requires task=review")
             route = _agy_opus_route(args)
@@ -344,6 +349,7 @@ def run_attempt(
     env.pop("ANTHROPIC_API_KEY", None)
     env.pop("ANTHROPIC_AUTH_TOKEN", None)
     log_offset = log_path.stat().st_size if log_path.exists() else 0
+    codex_diag: str | None = None
 
     if runtime == "agy":
         agy_bin = os.environ.get("AP_ADHOC_AGY_BIN", DEFAULT_AGY_BIN)
@@ -397,10 +403,16 @@ def run_attempt(
             str(out_path),
             "-",
         ]
-        with open(prompt_path, "rb") as in_fh, open(log_path, "ab") as log_fh:
+        with open(prompt_path, "rb") as in_fh, open(log_path, "ab") as log_fh, tempfile.TemporaryFile() as err_fh:
             log_fh.write(f"=== attempt runtime=codex model={model} ===\n".encode("utf-8"))
             log_fh.flush()
-            cp = subprocess.run(cmd, stdin=in_fh, stdout=log_fh, stderr=subprocess.STDOUT, env=env)
+            cp = subprocess.run(cmd, stdin=in_fh, stdout=log_fh, stderr=err_fh, env=env)
+            err_fh.seek(0)
+            err_bytes = err_fh.read()
+            if err_bytes:
+                log_fh.write(err_bytes)
+                log_fh.flush()
+            codex_diag = err_bytes.decode("utf-8", errors="replace")
     else:
         claude_bin = os.environ.get("AP_ADHOC_CLAUDE_BIN", DEFAULT_CLAUDE_BIN)
         env["CLAUDE_CONFIG_DIR"] = home
@@ -433,12 +445,15 @@ def run_attempt(
         output_bytes = out_path.stat().st_size
     except OSError:
         output_bytes = 0
-    try:
-        with open(log_path, "rb") as lf:
-            lf.seek(log_offset)
-            diag = lf.read().decode("utf-8", errors="replace")
-    except OSError:
-        diag = ""
+    if codex_diag is not None:
+        diag = codex_diag
+    else:
+        try:
+            with open(log_path, "rb") as lf:
+                lf.seek(log_offset)
+                diag = lf.read().decode("utf-8", errors="replace")
+        except OSError:
+            diag = ""
     return exit_code, timed_out, output_bytes, diag
 
 
@@ -546,7 +561,7 @@ def main(argv: list[str] | None = None) -> int:
             if runtime == "codex" and (exit_code == 3 or _is_exhausted_text(diag, ("usage limit", "rate limit", "try again at", "quota"))):
                 reasons.append("codex_5h_window" if exit_code != 3 else "codex_exhausted")
                 continue
-            if runtime == "agy" and model == DEFAULT_AGY_OPUS_MODEL and (
+            if runtime == "agy" and _is_opus_model(model) and (
                 exit_code == 3 or _is_exhausted_text(diag, ("quota", "rate limit", "resource_exhausted", "exhausted", "weekly limit", "usage limit"))
             ):
                 reasons.append("agy_opus_exhausted")

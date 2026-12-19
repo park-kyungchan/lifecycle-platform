@@ -13,7 +13,7 @@ WRAPPER = ROOT / "scripts" / "ap-adhoc-run"
 
 POLICY_JSON = {
     "models": {
-        "allowed": ["opus", "gpt-6.2-sol", "claude-opus-5-5-high", "gemini-4-neon-high"],
+        "allowed": ["opus", "gpt-6.2-sol", "claude-opus-5-5-high", "claude-opus-5-6-high", "gemini-4-neon-high"],
         "never": ["*-xhigh", "*-contributor"],
     }
 }
@@ -102,6 +102,10 @@ out_path = sys.argv[sys.argv.index("-o") + 1]
 if "CODEX_LIMIT" in prompt:
     sys.stderr.write("You've hit your usage limit. Try again at 19:57Z.\\n")
     sys.exit(1)
+if "CODEX_STDOUT_QUOTA_NONLIMIT" in prompt:
+    sys.stdout.write("reviewing prompt mentioning quota exhaustion handling\\n")
+    sys.stderr.write("transient parse error\\n")
+    sys.exit(7)
 with open(out_path, "w", encoding="utf-8") as fh:
     fh.write("codex review ok\\n")
 """
@@ -437,6 +441,69 @@ class ApAdhocRunTest(unittest.TestCase):
         )
         self.assertEqual(r_pol.returncode, 2)
         self.assertEqual(json.loads(r_pol.stderr)["code"], "model_not_allowed")
+
+        # claude-opus-* prefix gate: refuses non-review and pins .agy-accounts/a for review.
+        r_op_pref_bad = subprocess.run(
+            [
+                "python3", "-I", str(WRAPPER),
+                "--trace-id", "op-pref-bad",
+                "--runtime", "agy",
+                "--model", "claude-opus-5-6-high",
+                "--task", "implement",
+                "--prompt-file", str(self.prompt),
+                "--out", str(self.out),
+                "--runs-dir", str(self.runs),
+            ],
+            env=self.env(),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r_op_pref_bad.returncode, 2)
+        self.assertEqual(json.loads(r_op_pref_bad.stderr)["code"], "opus_review_only")
+
+        r_op_pref_ok = subprocess.run(
+            [
+                "python3", "-I", str(WRAPPER),
+                "--trace-id", "op-pref-ok",
+                "--runtime", "agy",
+                "--model", "claude-opus-5-6-high",
+                "--task", "review",
+                "--prompt-file", str(self.prompt),
+                "--out", str(self.out),
+                "--runs-dir", str(self.runs),
+                "--dry-run",
+            ],
+            env=self.env(),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r_op_pref_ok.returncode, 0, r_op_pref_ok.stderr)
+        s_op_pref = json.loads((self.runs / "op-pref-ok.run.json").read_text())
+        self.assertEqual((s_op_pref["model"], s_op_pref["account"]), ("claude-opus-5-6-high", ".agy-accounts/a"))
+
+        # Codex stdout mentioning "quota" must NOT trigger false-positive exhaustion fallback; stderr still preserved in log.
+        p_cx_stdout = self.t / "cx-stdout-quota.md"
+        p_cx_stdout.write_text("CODEX_STDOUT_QUOTA_NONLIMIT\n", encoding="utf-8")
+        r_cx_q = subprocess.run(
+            [
+                "python3", "-I", str(WRAPPER),
+                "--trace-id", "cx-stdout-q",
+                "--runtime", "auto",
+                "--task", "review",
+                "--prompt-file", str(p_cx_stdout),
+                "--out", str(self.out),
+                "--runs-dir", str(self.runs),
+            ],
+            env=self.env(),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r_cx_q.returncode, 7)
+        s_cx_q = json.loads((self.runs / "cx-stdout-q.run.json").read_text())
+        self.assertEqual((s_cx_q["runtime"], s_cx_q["model"]), ("codex", "gpt-6.2-sol"))
+        cx_log = (self.runs / "cx-stdout-q.err").read_text()
+        self.assertIn("quota exhaustion handling", cx_log)
+        self.assertIn("transient parse error", cx_log)
 
     def test_timeout_non_timeout_failure_and_refusals(self):
         hang_prompt = self.t / "hang.md"

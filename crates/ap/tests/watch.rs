@@ -3177,7 +3177,7 @@ fn r18_the_unit_files() {
         "Type=oneshot",
         "ExecStart=/usr/local/bin/ap watch --feed-quota",
         "Nice=10",
-        "CPUQuota=15%",
+        "CPUQuota=100%",
         "TimeoutStartSec=240",
         "Environment=TZ=UTC",
         "Environment=HOME=/root",

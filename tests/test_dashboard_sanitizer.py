@@ -27,6 +27,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -244,6 +245,70 @@ class TestDashboardSanitizer(unittest.TestCase):
         h3 = feed.compute_delta_hash(s3)
         self.assertNotEqual(h1, h3)
         self.assertTrue(feed.should_push(h3, {"delta_hash": h1, "pushed_at": 1000}, now_epoch=1005, heartbeat_s=60))
+
+        # Default constants: 300s heartbeat and 900/day budget guard.
+        self.assertEqual(feed.HEARTBEAT_INTERVAL_S, 300)
+        self.assertEqual(feed.DEFAULT_MAX_DAILY_WRITES, 900)
+        self.assertFalse(feed.should_push(h2, {"delta_hash": h1, "pushed_at": 1000}, now_epoch=1299))
+        self.assertTrue(feed.should_push(h2, {"delta_hash": h1, "pushed_at": 1000}, now_epoch=1300))
+
+    def test_daily_budget_guard_and_utc_day_rollover(self) -> None:
+        # 2026-12-19T23:59:00Z and 2026-12-20T00:01:00Z
+        day1 = 1797724740
+        day2 = day1 + 120
+        d1 = feed.utc_date_str(day1)
+        d2 = feed.utc_date_str(day2)
+        self.assertEqual(d1, "2026-12-19")
+        self.assertEqual(d2, "2026-12-20")
+
+        # Legacy state file without daily_date/daily_count starts at 0.
+        legacy = {"delta_hash": "abc", "pushed_at": day1 - 600}
+        self.assertEqual(feed.daily_write_count(legacy, day1), 0)
+        self.assertFalse(feed.budget_exhausted(legacy, day1, max_daily_writes=900))
+        st1 = feed.next_push_state("abc", legacy, day1)
+        self.assertEqual(st1["daily_date"], d1)
+        self.assertEqual(st1["daily_count"], 1)
+
+        # At max_daily_writes on the same UTC date, budget is exhausted.
+        at_cap = {"delta_hash": "abc", "pushed_at": day1 - 600, "daily_date": d1, "daily_count": 900}
+        self.assertTrue(feed.budget_exhausted(at_cap, day1, max_daily_writes=900))
+
+        # On UTC day rollover, counter resets cleanly to 0 (next push records 1).
+        self.assertEqual(feed.daily_write_count(at_cap, day2), 0)
+        self.assertFalse(feed.budget_exhausted(at_cap, day2, max_daily_writes=900))
+        st2 = feed.next_push_state("def", at_cap, day2)
+        self.assertEqual(st2["daily_date"], d2)
+        self.assertEqual(st2["daily_count"], 1)
+
+        # CLI exits 0 with daily_budget_paused when daily_count >= --max-daily-writes.
+        with tempfile.TemporaryDirectory() as td:
+            snap_file = pathlib.Path(td) / "snap.json"
+            state_file = pathlib.Path(td) / "last_push.json"
+            snap_file.write_text(json.dumps(valid_snapshot()), encoding="utf-8")
+            today = feed.utc_date_str(int(time.time()))
+            state_file.write_text(
+                json.dumps({"delta_hash": "different", "pushed_at": 0, "daily_date": today, "daily_count": 900}),
+                encoding="utf-8",
+            )
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(FEED_PATH),
+                    "--input-json",
+                    str(snap_file),
+                    "--state-file",
+                    str(state_file),
+                    "--max-daily-writes",
+                    "900",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            out = json.loads(proc.stdout.strip())
+            self.assertEqual(out["status"], "daily_budget_paused")
+            self.assertEqual(out["daily_count"], 900)
+            self.assertEqual(out["max_daily_writes"], 900)
 
     def test_hmac_signing_headers(self) -> None:
         body = '{"ok":true}'
