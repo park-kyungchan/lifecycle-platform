@@ -1166,9 +1166,14 @@ def prune_session(key, rows, counts):
         return remove_dirs(key, rows)
     held = open_inodes()
     last_scan = time.monotonic()
+    per_file = len(todo) <= PRUNE_SESSION_PROC_BATCH
     for n, r in enumerate(todo):
         now_m = time.monotonic()
-        if n > 0 and (n % PRUNE_SESSION_PROC_BATCH == 0 or (now_m - last_scan) >= PRUNE_SESSION_PROC_INTERVAL_S):
+        if n > 0 and (
+            per_file
+            or n % PRUNE_SESSION_PROC_BATCH == 0
+            or (now_m - last_scan) >= PRUNE_SESSION_PROC_INTERVAL_S
+        ):
             held = open_inodes()
             last_scan = now_m
         s = probe(r, held, delete=True)
