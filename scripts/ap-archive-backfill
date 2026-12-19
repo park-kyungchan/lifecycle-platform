@@ -68,7 +68,7 @@ def build_body(rec, agent, session):
     }
 
 
-def exists_in_store(rid, env):
+def existing_state(rid, env):
     try:
         proc = subprocess.run(
             ["ont", "get"],
@@ -79,9 +79,18 @@ def exists_in_store(rid, env):
             timeout=30,
         )
         out = json.loads(proc.stdout)
-        return out.get("status") == "ok" and bool((out.get("result") or {}).get("objects"))
+        if out.get("status") != "ok":
+            return None
+        objs = (out.get("result") or {}).get("objects") or []
+        if not objs:
+            return None
+        head = objs[0].get("head")
+        obs = [ob for ob in objs[0].get("observations") or [] if isinstance(ob, dict) and ob.get("revision") == head]
+        if not obs:
+            return None
+        return ((obs[0].get("fields") or {}).get("state") or {}).get("value")
     except (OSError, subprocess.SubprocessError, ValueError):
-        return False
+        return None
 
 
 def main(argv=None):
@@ -118,9 +127,14 @@ def main(argv=None):
         if args.dry_run:
             print(json.dumps({"id": rid, "state": latest[rid]["state"], "request_id_len": len(body["request_id"]), "params_keys": sorted(body["parameters"])}))
             continue
-        if exists_in_store(rid, env):
-            skipped_present += 1
-            print(json.dumps({"id": rid, "state": latest[rid]["state"], "outcome": "already_present"}))
+        st_now = existing_state(rid, env)
+        if st_now is not None:
+            if st_now == latest[rid]["state"]:
+                skipped_present += 1
+                print(json.dumps({"id": rid, "state": st_now, "outcome": "already_present"}))
+            else:
+                failed += 1
+                print(json.dumps({"id": rid, "status": "state_mismatch", "store_state": st_now, "log_state": latest[rid]["state"]}), file=sys.stderr)
             continue
         try:
             proc = subprocess.run(

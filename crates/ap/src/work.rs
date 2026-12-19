@@ -125,6 +125,9 @@ pub fn check_suppression_window(starts_at: &str, until_at: &str) -> Result<(), F
 
 /// Resolve a unit's effective priority using `sql_next_units` order: wave -> intent -> 99.
 fn unit_priority(s: &mut impl System, store: Option<&str>, f: &Value) -> i64 {
+    let has_wave_ref = f["wave_ref"]["native_key"]
+        .as_str()
+        .is_some_and(|t| !t.is_empty());
     if let Some(wk) = f["wave_ref"]["native_key"]
         .as_str()
         .filter(|t| !t.is_empty())
@@ -134,7 +137,8 @@ fn unit_priority(s: &mut impl System, store: Option<&str>, f: &Value) -> i64 {
         return p;
     }
     if let Some(ik) = f["intent"]["native_key"].as_str().filter(|t| !t.is_empty()) {
-        if let Some(wnum) = f["wave"].as_i64()
+        if !has_wave_ref
+            && let Some(wnum) = f["wave"].as_i64()
             && let Ok(waves) = store::search(s, store, "wave", vec![])
             && let Some(p) = waves
                 .iter()

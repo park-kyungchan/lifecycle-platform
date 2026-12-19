@@ -1043,7 +1043,7 @@ def record_offload_archive(rec):
     params = archive_params_from_rec(rec, include_post_prune=False)
     body = {
         "action_type": "record_offload_archive",
-        "request_id": _bounded_req_id("ar-", rec["id"], f"-{rec['state'][:4]}"),
+        "request_id": _bounded_req_id("ar-", rec["id"], f"-{rec['state']}"),
         "agent": "ap-archive",
         "session": "ap-archive",
         "role": "watch",
@@ -1185,44 +1185,50 @@ def close_body_56(rec, word_id, agent, session):
 
 
 def live_archive_state(rec):
-    """Read current offload_archive state + schema version via ont get; (state_or_None, schema_ver)."""
+    """Read current offload_archive state + schema version via ont get; (state_or_None, schema_ver_or_None, ok)."""
     kind, env_v = ont_raw_envelope(["get"], {"id": archive_oid(rec)})
+    sv = ((env_v.get("schema") or {}).get("work") or {}).get("version") if isinstance(env_v, dict) else None
+    sv = sv if isinstance(sv, int) and sv > 0 else None
     if kind != "ok":
-        sv = ((env_v.get("schema") or {}).get("work") or {}).get("version") if isinstance(env_v, dict) else 0
-        return None, sv if isinstance(sv, int) else 0
-    sv = ((env_v.get("schema") or {}).get("work") or {}).get("version")
-    sv = sv if isinstance(sv, int) else 0
+        return None, sv, False
     objs = (env_v.get("result") or {}).get("objects") or []
     if not objs:
-        return None, sv
+        return None, sv, True
     head = objs[0].get("head")
     obs = [ob for ob in objs[0].get("observations") or [] if isinstance(ob, dict) and ob.get("revision") == head]
     if not obs:
-        return None, sv
+        return None, sv, True
     st = ((obs[0].get("fields") or {}).get("state") or {}).get("value")
-    return st if isinstance(st, str) else None, sv
+    return (st if isinstance(st, str) else None), sv, True
 
 
 def use_word(state, rec, session, schema_ver=None):
-    """R28: apply `<id>-prune` + `<id>-close` on work@56+ (detected from live store schema version),
-    skipping prune if backfilled archive is already `pruned`; falling back to `use_owner_word` on pre-56 stores."""
+    """R28: apply `<id>-prune` + `<id>-close` on work@56+ (detected from confirmed live store schema version),
+    skipping prune if backfilled archive is already `pruned`; failing closed on unreadable schema in do_close."""
     word_id = rec.get("owner_word")
     if not isinstance(word_id, dict):
         raise fail("word_use_refused", rec)
-    use_56 = os.environ.get("AP_ARCHIVE_WORK56") == "1"
     live_st = None
     if os.environ.get("AP_ARCHIVE_WORK56") == "0":
         use_56 = False
-    elif schema_ver is not None:
+    elif os.environ.get("AP_ARCHIVE_WORK56") == "1":
+        use_56 = True
+    elif schema_ver is not None and schema_ver > 0:
         use_56 = schema_ver >= 56
-    elif not use_56:
-        # do_close path: only probe when should_record_live() so pre-56 fake tests make zero extra calls.
-        if should_record_live():
-            live_st, sv = live_archive_state(rec)
-            use_56 = sv >= 56
+    elif should_record_live():
+        live_st, sv, ok = live_archive_state(rec)
+        if not ok and sv is None:
+            raise fail("word_use_refused", rec)
+        if sv is None:
+            raise fail("word_use_refused", rec)
+        use_56 = sv >= 56
+    else:
+        use_56 = False
     if use_56:
         if live_st is None and should_record_live():
-            live_st, _ = live_archive_state(rec)
+            live_st, _, ok = live_archive_state(rec)
+            if not ok:
+                raise fail("word_use_refused", rec)
         if live_st != "closed":
             if live_st != "pruned":
                 k1, g1 = ont(["action", "apply", "--client", rec["client"]], prune_body_56(rec, word_id, rec["agent"], session))
