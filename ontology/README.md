@@ -3480,3 +3480,13 @@ Version 52 adds additive, non-breaking schema support for durable per-invocation
 - SQL functions: `sql_pass_outcome_of(members) -> string` (`failed` if `>=1` `failed` and `0` `ok`; `degraded` if `>=1` `failed` and `>=1` `ok`; else `ok` — legitimate `skipped`/`expected_offline` yield `ok`; held via `grants[0]` and `lead`) and `sql_service_health(service?) -> array<struct{service, last_outcome, last_ended_at, last_ok_at, next_due_by, silent, failed_reasons, repeated_failed_reasons}>` (sub-day UTC `silent` via `ont_day(:now)` arithmetic without `printf %02d`, `failed_reasons` from latest pass, `repeated_failed_reasons` in both last 2 passes; granted to `lead`, `watch`, and `grants[0]`). `sql_work_brief` is unchanged.
 - Criterion 3 (7-day pass-integrity read): count `service_pass` rows where `outcome = 'ok'` and any member has `member_result = 'failed'` (must be `0`).
 - `ontology/migrate` knows version 52 (`HIGHEST = 52`, `52: empty_step`); `51 52` carries nothing and `52 53` exits 2 (`unknown_pair`). `ontology/rehearsal.sh` installs `work@52` and ends with `v52 ont-sql rehearsal: ok`.
+
+## Version 53: `rule` grant and `dispatch` `sql_service_health` (`ais-rule-uid`)
+
+Version 52 remains pinned at `7b325273:ontology/work.schema.json`, sha256 `6e674af9266badaad6d0288c7b2c2461c06907f7b055a77e6741b21bc4813287`.
+Version 53 adds additive, non-breaking grant updates (`designs/neon-ais-wave3-design-20261218.md` section 2.3; finding `ohb-dispatch-sql-service-health-grant-20261219`):
+
+- Adds 14th grant `role: "rule"` (right after `train`; `grants[0]` stays unchanged with all 39 `work` functions) holding all `work` functions (including `sql_service_health`) and narrow non-gate rule actions: `ask_question`, `block_wave`, `open_finding`, `record_use`, `reopen_finding`, `see_finding_again`. Lead-only gates (`approve_unit` etc.) stay `lead`-only.
+- Adds `sql_service_health` to `dispatch`'s granted functions so `ap status --sql-brief` works under `ONT_ROLE=dispatch`.
+- `deploy/roles.json` maps `uid:970` (`ap-rule`) to `["rule"]`; `uid:0` does not gain `rule`.
+- `ontology/migrate` knows version 53 (`HIGHEST = 53`, `53: empty_step`); `52 53` carries nothing and `53 54` exits 2 (`unknown_pair`). `ontology/rehearsal.sh` installs `work@53` and ends with `v53 ont-sql rehearsal: ok`.

@@ -75,8 +75,10 @@ def created(res, kind):
     return next(e["id"] for e in res["edits"] if e["id"]["object_type"] == kind and e["change"] == "initial")
 
 
-# 1. Seed roles.json from deploy/roles.json and install work@50 into the fresh ont-sql store.
-all_roles = sorted(json.loads(ROLES_SRC.read_text(encoding="utf-8"))["principals"]["uid:0"])
+# 1. Seed roles.json from deploy/roles.json and install work@53 into the fresh ont-sql store.
+roles_doc = json.loads(ROLES_SRC.read_text(encoding="utf-8"))["principals"]
+assert roles_doc["uid:970"] == ["rule"] and "rule" not in roles_doc["uid:0"], roles_doc
+all_roles = sorted(set(roles_doc["uid:0"]) | {"rule"})
 principals = {"uid:0": all_roles}
 if os.geteuid() != 0:
     principals[f"uid:{os.geteuid()}"] = all_roles
@@ -84,12 +86,12 @@ if os.geteuid() != 0:
 (STORE / "roles.json").chmod(0o644)
 
 schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
-assert schema["version"] == 52, schema["version"]
+assert schema["version"] == 53, schema["version"]
 inst = ok(["schema", "install", str(SCHEMA)])
-assert inst["result"]["domain"] == "work" and inst["result"]["version"] == 52 and (STORE / "work.sqlite").is_file(), inst
+assert inst["result"]["domain"] == "work" and inst["result"]["version"] == 53 and (STORE / "work.sqlite").is_file(), inst
 
 desc = ok(["describe"])
-assert desc["schema"]["work"]["version"] == 52
+assert desc["schema"]["work"]["version"] == 53
 assert len(desc["result"]["object_types"]) == len(schema["object_types"])
 assert len(desc["result"]["action_types"]) == len(schema["action_types"])
 
@@ -1009,7 +1011,20 @@ def before_52(s):
     return b
 
 
-schema_51 = before_52(schema)
+def before_53(s):
+    b = json.loads(json.dumps(s))
+    b["version"] = 52
+    b["grants"] = [g for g in b["grants"] if g.get("role") != "rule"]
+    for g in b["grants"]:
+        if g.get("role") == "dispatch":
+            g["functions"] = [n for n in g["functions"] if n != "sql_service_health"]
+    return b
+
+
+schema_52 = before_53(schema)
+schema_52_text = json.dumps(schema_52, indent=1, ensure_ascii=False) + "\n"
+assert hashlib.sha256(schema_52_text.encode()).hexdigest() == "6e674af9266badaad6d0288c7b2c2461c06907f7b055a77e6741b21bc4813287"
+schema_51 = before_52(schema_52)
 schema_51_text = json.dumps(schema_51, indent=1, ensure_ascii=False) + "\n"
 assert hashlib.sha256(schema_51_text.encode()).hexdigest() == "3d9914b4070493185ddfab87f2352c1a0e49fc4d3bb53da6d3e0cf423ba9a09f"
 schema_50 = before_51(schema_51)
@@ -1562,14 +1577,23 @@ assert inst_50["version"] == 51 and inst_50["breaking"] is False, inst_50
 assert migrate(49, 50)[:2] == (0, {"carried": 0, "already": 0, "without_role": 0})
 assert migrate(50, 51)[:2] == (0, {"carried": 0, "already": 0, "without_role": 0})
 assert ok(["describe"])["schema"]["work"]["version"] == 51
-plan_52 = ok(["schema", "plan", str(SCHEMA)])
+SCHEMA_52 = STORE.parent / "work52.schema.json"
+SCHEMA_52.write_text(schema_52_text, encoding="utf-8")
+plan_52 = ok(["schema", "plan", str(SCHEMA_52)])
 assert plan_52["from"]["version"] == 51 and plan_52["to"]["version"] == 52 and plan_52["breaking"] is False and plan_52["uncovered"] == [], plan_52
 assert all(c["breaking"] is False and c["heads"] == 0 for c in plan_52["changes"]), plan_52
-inst_52 = ok(["schema", "install", str(SCHEMA)])["result"]
+inst_52 = ok(["schema", "install", str(SCHEMA_52)])["result"]
 assert inst_52["version"] == 52 and inst_52["breaking"] is False, inst_52
 assert migrate(51, 52)[:2] == (0, {"carried": 0, "already": 0, "without_role": 0})
-assert migrate(52, 53)[:2] == (2, {"status": "unknown_pair"})
 assert ok(["describe"])["schema"]["work"]["version"] == 52
+plan_53 = ok(["schema", "plan", str(SCHEMA)])
+assert plan_53["from"]["version"] == 52 and plan_53["to"]["version"] == 53 and plan_53["breaking"] is False and plan_53["uncovered"] == [], plan_53
+assert all(c["breaking"] is False and c["heads"] == 0 for c in plan_53["changes"]), plan_53
+inst_53 = ok(["schema", "install", str(SCHEMA)])["result"]
+assert inst_53["version"] == 53 and inst_53["breaking"] is False, inst_53
+assert migrate(52, 53)[:2] == (0, {"carried": 0, "already": 0, "without_role": 0})
+assert migrate(53, 54)[:2] == (2, {"status": "unknown_pair"})
+assert ok(["describe"])["schema"]["work"]["version"] == 53
 assert {k: fields_of(oid("unit", k)) for k in rows_49} == rows_49, rows_49
 assert not set(HANDOVER_50) & set(fields_of(wave_x)), fields_of(wave_x)
 
@@ -1923,4 +1947,29 @@ h_one = health({"service": "ont-backup.service"}, sp_now)
 assert len(h_one) == 1 and h_one[0]["service"] == "ont-backup.service", h_one
 
 print("v52 ont-sql rehearsal: ok")
+
+# 29. work@53 (ais-rule-uid): `rule` grant and `dispatch` `sql_service_health`.
+assert len(schema["grants"]) == 14, len(schema["grants"])
+rule_grant = next(g for g in schema["grants"] if g.get("role") == "rule")
+dispatch_grant = next(g for g in schema["grants"] if g.get("role") == "dispatch")
+assert rule_grant["actions"] == [
+    "ask_question",
+    "block_wave",
+    "open_finding",
+    "record_use",
+    "reopen_finding",
+    "see_finding_again",
+], rule_grant
+assert rule_grant["functions"] == sorted(schema["functions"].keys()), rule_grant["functions"]
+assert "sql_service_health" in rule_grant["functions"] and "sql_service_health" in dispatch_grant["functions"]
+assert "approve_unit" not in rule_grant["actions"]
+assert "record_service_pass" not in rule_grant["actions"]
+for role_chk in ("dispatch", "rule"):
+    rc, out = ont_raw(["fn", "sql_service_health"], body={"parameters": {}}, now=sp_now, role_env=role_chk)
+    assert rc == 0 and out.get("function") == "sql_service_health", f"role={role_chk} rc={rc} out={out}"
+if os.geteuid() == 0:
+    as_role("rule", "approve_unit", "rule-ref-approve", {"unit": oid("unit", "missing"), "head": "a" * 40}, "not_granted")
+    as_role("rule", "record_service_pass", "rule-ref-rsp", sp_body("ap-deliver.service", NOW, NOW + 1, NOW + 300, "ok", [sp_member("a", "ok")]), "not_granted")
+
+print("v53 ont-sql rehearsal: ok")
 PY
