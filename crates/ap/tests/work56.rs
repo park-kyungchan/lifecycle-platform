@@ -22,6 +22,7 @@ fn criteria_codes(s: &Value, action: &str) -> Vec<String> {
         .collect()
 }
 
+// spec: specs/ap/archive.md#R39
 #[test]
 fn work56_pacing_suppression_archive_contract() {
     let s = schema();
@@ -76,8 +77,7 @@ fn work56_pacing_suppression_archive_contract() {
     for action in ["prune_offload_archive", "close_offload_archive"] {
         let params = s["action_types"][action]["parameters"].as_object().unwrap();
         assert!(!params.contains_key("target"), "{action} must drop $target");
-        let crit = s["action_types"][action]["submission_criteria"]
-            .to_string();
+        let crit = s["action_types"][action]["submission_criteria"].to_string();
         assert!(
             crit.contains("$archive.word_target"),
             "{action} must bind $owner_word.target to $archive.word_target"
