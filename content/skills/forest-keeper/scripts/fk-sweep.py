@@ -1,287 +1,166 @@
 #!/usr/bin/env python3
-"""Parallel Phase-0 Forest Keeper sweep (read-only, stdlib only, <1.5s target).
-
-Combines live host liveness/disk/lock/quota/parity checks with PG17/CLI work
-store reads, [lane:<name>] validation, and settled batch-key ledger checks.
-Never mutates any repo, store, lock, pane, or tab.
-"""
+"""Fail-closed Forest Keeper sweep (read-only, stdlib only)."""
+import argparse,fcntl,json,os,re,shutil,subprocess,sys,time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
-import fcntl
-import json
-import os
+from datetime import datetime,timezone
 from pathlib import Path
-import re
-import shutil
-import subprocess
-import sys
-import time
-
-WORK_DIR = Path(os.environ.get("FK_WORK_DIR", "/root/workspace/work/ws-work-consolidation"))
-REPO_DIR = Path(os.environ.get("FK_REPO_DIR", "/root/workspace/platforms/lifecycle-platform"))
-FREEZE_PATH = Path(os.environ.get("FK_FREEZE_PATH", "/var/lib/ontology-platform/ont/v2/schema-freeze.json"))
-ADHOC_DIR = Path(os.environ.get("FK_ADHOC_DIR", "/var/lib/agent-platform/runs/adhoc"))
-LEDGER_DIR = Path(os.environ.get("FK_LEDGER_DIR", "/var/lib/agent-platform/api"))
-LANE_RE = re.compile(r"\[lane:(execution_order|design_intake|side_artifact|preference|stop)\]")
-ANY_LANE_RE = re.compile(r"\[lane:([^\]]+)\]")
-
-
-def run(argv, timeout=8):
-    try:
-        cp = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
-        return cp.returncode, cp.stdout.strip(), cp.stderr.strip()
-    except Exception as exc:
-        return -1, "", str(exc)
-
-
+W=Path(os.environ.get("FK_WORK_DIR","/root/workspace/work/ws-work-consolidation"))
+R=Path(os.environ.get("FK_REPO_DIR","/root/workspace/platforms/lifecycle-platform"))
+FREEZE_PATH=Path(os.environ.get("FK_FREEZE_PATH","/var/lib/ontology-platform/ont/v2/schema-freeze.json"))
+ADHOC_DIR=Path(os.environ.get("FK_ADHOC_DIR","/var/lib/agent-platform/runs/adhoc"))
+LEDGER_DIR=Path(os.environ.get("FK_LEDGER_DIR","/var/lib/agent-platform/api"))
+WORK_DIR,REPO_DIR=W,R
+BUILD_LOCK_PATH,ARCHIVE_LOCK_PATH=Path("/var/lib/agent-platform/build.lock"),Path("/var/lib/agent-platform/archive/lock")
+LR=re.compile(r"\[lane:(execution_order|design_intake|side_artifact|preference|stop)\]")
+AL=re.compile(r"\[lane:([^\]]+)\]")
+PG_SQL=("SELECT json_build_object("
+"'agent_sessions',(SELECT count(*) FROM work.object_agent_session),"
+"'automation_rules',(SELECT count(*) FROM work.object_automation_rule),"
+"'open_act_findings',(SELECT count(*) FROM work.object_finding WHERE state='open' AND severity='act'),"
+"'findings_by_state',coalesce((SELECT json_object_agg(state,c) FROM (SELECT state,count(*) c FROM work.object_finding GROUP BY 1)s),'{}'::json),"
+"'open_findings_by_age',coalesce((SELECT json_object_agg(b,c) FROM (SELECT CASE WHEN now()-first_seen_at::timestamptz<'24 hours' THEN 'lt_24h' WHEN now()-first_seen_at::timestamptz<'7 days' THEN 'd1_to_d7' WHEN now()-first_seen_at::timestamptz<'14 days' THEN 'd7_to_d14' ELSE 'gt_14d' END b,count(*) c FROM work.object_finding WHERE state='open' GROUP BY 1)a),'{}'::json),"
+"'unrouted_readings',coalesce((SELECT json_agg(left(coalesce(reading,''),80)) FROM work.object_request WHERE status='current' AND route IS NULL),'[]'::json),"
+"'quota_pools',coalesce((SELECT json_agg(json_build_object('key',_key,'provider',provider,'remaining_pct',remaining_pct,'reserve_floor_pct',reserve_floor_pct,'updated_at',updated_at) ORDER BY _key) FROM work.object_credit_pool WHERE _key LIKE 'quota-%'),'[]'::json));")
+def run(argv,timeout=8):
+ try:
+  c=subprocess.run(argv,stdin=subprocess.DEVNULL,capture_output=True,text=True,timeout=timeout)
+  return c.returncode,c.stdout.strip(),c.stderr.strip()
+ except Exception as x:return -1,"",str(x)
+def _e(p,c,d):return{"probe":p,"code":c,"detail":str(d)[:200]}
+def _j(t):
+ try:return json.loads(t)
+ except Exception:return None
+def _rj(p,argv,t):
+ rc,o,er=run(argv,t)
+ if rc!=0:return None,_e(p,f"rc_{rc}",er or o or "nonzero")
+ d=_j(o) if o.startswith("{") else None
+ return(d,None) if isinstance(d,dict) else(None,_e(p,"parse_error",o[:120] or "empty"))
 def check_lock_free(path):
-    p = Path(path)
-    if not p.exists():
-        return {"exists": False, "free": None}
+ p=Path(path)
+ if not p.exists():return{"exists":False,"free":None}
+ try:
+  fd=os.open(str(p),os.O_RDONLY)
+  try:
+   fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB);fcntl.flock(fd,fcntl.LOCK_UN)
+   return{"exists":True,"free":True}
+  except BlockingIOError:return{"exists":True,"free":False}
+  finally:os.close(fd)
+ except OSError as x:return{"exists":True,"free":None,"error":str(x)}
+def p_herdr():
+ if os.environ.get("HERDR_ENV")!="1":return[],None
+ d,e=_rj("herdr",["herdr","agent","list"],4)
+ if e:return[],e
+ r=d.get("result");a=r.get("agents") if isinstance(r,dict) else None
+ if not isinstance(a,list):return[],_e("herdr","bad_shape","agents not list")
+ return[{"name":x.get("name"),"pane_id":x.get("pane_id"),"tab_id":x.get("tab_id"),"status":x.get("agent_status"),"cwd":x.get("cwd")} for x in a if isinstance(x,dict)],None
+def p_brief():d,e=_rj("brief",["ap","status","--sql-brief"],10);return d or{},e
+def p_orch():d,e=_rj("orch",["ap","orchestrate","status"],8);return({} if e else{k:d.get(k,0) for k in("rules_count","sessions_count","inbox_depth")}),e
+def probe_pg():d,e=_rj("pg17",["docker","exec","--user","postgres","ap-pg","psql","-U","postgres","-d","corpus","-Atc",PG_SQL],6);return d or{},e
+def eval_q(pg,pe):
+ if pe:return[],_e("quota","pg_failed",pe["code"])
+ ps=pg.get("quota_pools")
+ if not isinstance(ps,list) or not ps:return[{"status":"missing","reason":"no_quota_credit_pools"}],_e("quota","empty","no quota-* rows")
+ iss,now=[],time.time()
+ for r in ps:
+  if not isinstance(r,dict):iss.append({"reason":"bad_row"});continue
+  pct,ts=r.get("remaining_pct"),r.get("updated_at")
+  bp=not isinstance(pct,(int,float)) or isinstance(pct,bool) or pct<0 or pct>100
+  st=True
+  if isinstance(ts,str):
+   try:st=(now-datetime.fromisoformat(ts.replace("Z","+00:00")).timestamp())>10800
+   except ValueError:pass
+  if bp or st:iss.append({"key":r.get("key"),"provider":r.get("provider"),"remaining_pct":pct,"reason":"unavailable_pct" if bp else "stale_pool"})
+ return iss,(_e("quota","pool_unavailable",f"{len(iss)} bad") if iss else None)
+def p_fn(n):
+ d,e=_rj(f"ont_fn:{n}",["ont","fn",n],5)
+ return(None,e) if e else((len(d["answer"]),None) if isinstance(d.get("answer"),list) else(None,_e(f"ont_fn:{n}","bad_shape","answer not list")))
+def p_git():
+ es=[];r1,av,e1=run(["ap","--version"],4)
+ if r1!=0 or not av:es.append(_e("parity:ap",f"rc_{r1}",e1 or "empty"))
+ r2,gt,e2=run(["git","-C",str(REPO_DIR),"rev-parse","--short","origin/main"],4)
+ if r2!=0 or not gt:es.append(_e("parity:git",f"rc_{r2}",e2 or "empty"))
+ s=av.split()[-1][:8] if r1==0 and av else ""
+ return{"ap_sha":s,"origin_main":gt if r2==0 else "","installed_matches_main":None if es else bool(s.startswith(gt[:7]))},es
+def p_adhoc():
+ nw,sil,es,st=time.time(),[],{},[]
+ sil_l=[]
+ if ADHOC_DIR.is_dir():
+  for p in ADHOC_DIR.glob("*.jsonl"):
+   try:
+    ag=int(nw-p.stat().st_mtime)
+    if 180<ag<1800 and not any((_j(l) or{}).get("event")=="result" for l in p.read_text("utf-8","replace").splitlines()[-5:]):sil_l.append({"log":p.name,"silent_s":ag})
+   except OSError as x:st.append(_e("adhoc","read_error",f"{p.name}: {x}"))
+ for n in("vertex-ledger.jsonl","claude-ledger.jsonl"):
+  lp=LEDGER_DIR/n
+  if not lp.is_file():continue
+  rs=set()
+  try:
+   ls=[l for l in lp.read_text("utf-8","replace").splitlines() if l.strip()]
+   for i,l in enumerate(ls):
     try:
-        fd = os.open(str(p), os.O_RDONLY)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            fcntl.flock(fd, fcntl.LOCK_UN)
-            return {"exists": True, "free": True}
-        except BlockingIOError:
-            return {"exists": True, "free": False}
-        finally:
-            os.close(fd)
-    except OSError as exc:
-        return {"exists": True, "free": None, "error": str(exc)}
-
-
-def probe_herdr():
-    agents = []
-    if os.environ.get("HERDR_ENV") == "1":
-        rc, out, _ = run(["herdr", "agent", "list"], timeout=4)
-        if rc == 0 and out:
-            try:
-                for a in json.loads(out).get("result", {}).get("agents", []):
-                    agents.append({
-                        "name": a.get("name"),
-                        "pane_id": a.get("pane_id"),
-                        "tab_id": a.get("tab_id"),
-                        "status": a.get("agent_status"),
-                        "cwd": a.get("cwd"),
-                    })
-            except Exception:
-                pass
-    return agents
-
-
-def _safe_json(text):
-    try:
-        return json.loads(text)
-    except (ValueError, TypeError):
-        return None
-
-
-def probe_brief():
-    rc, out, _ = run(["ap", "status", "--sql-brief"], timeout=10)
-    data = _safe_json(out) if rc == 0 and out.startswith("{") else None
-    return data if isinstance(data, dict) else {}
-
-
-def probe_quota():
-    rc, out, _ = run(["ap", "status", "--quota"], timeout=15)
-    issues = []
-    if rc == 0 and out.startswith("{"):
-        data = _safe_json(out)
-        for row in (data or {}).get("accounts", []):
-            if row.get("status") not in ("live", "observed"):
-                issues.append({
-                    "runtime": row.get("runtime"),
-                    "account": row.get("account"),
-                    "status": row.get("status"),
-                    "reason": row.get("reason"),
-                })
-    return issues
-
-
-def probe_orch():
-    rc, out, _ = run(["ap", "orchestrate", "status"], timeout=8)
-    if rc == 0 and out.startswith("{"):
-        d = _safe_json(out) or {}
-        return {
-            "rules_count": d.get("rules_count", 0),
-            "sessions_count": d.get("sessions_count", 0),
-            "inbox_depth": d.get("inbox_depth", 0),
-        }
-    return {}
-
-
-def probe_pg():
-    sql = (
-        "SELECT json_build_object("
-        "'agent_sessions', (SELECT count(*) FROM work.object_agent_session),"
-        "'automation_rules', (SELECT count(*) FROM work.object_automation_rule),"
-        "'open_act_findings', (SELECT count(*) FROM work.object_finding WHERE state='open' AND severity='act'),"
-        "'findings_by_state', coalesce((SELECT json_object_agg(state, cnt) FROM (SELECT state, count(*) AS cnt FROM work.object_finding GROUP BY state) s), '{}'::json),"
-        "'open_findings_by_age', coalesce((SELECT json_object_agg(bucket, cnt) FROM (SELECT CASE WHEN (now() - first_seen_at::timestamptz) < interval '24 hours' THEN 'lt_24h' WHEN (now() - first_seen_at::timestamptz) < interval '7 days' THEN 'd1_to_d7' WHEN (now() - first_seen_at::timestamptz) < interval '14 days' THEN 'd7_to_d14' ELSE 'gt_14d' END AS bucket, count(*) AS cnt FROM work.object_finding WHERE state='open' GROUP BY 1) a), '{}'::json),"
-        "'unrouted_readings', coalesce((SELECT json_agg(left(coalesce(reading,''), 80)) FROM work.object_request WHERE status='current' AND route IS NULL), '[]'::json)"
-        ");"
-    )
-    rc, out, _ = run(
-        ["docker", "exec", "--user", "postgres", "ap-pg", "psql", "-U", "postgres", "-d", "corpus", "-Atc", sql],
-        timeout=6,
-    )
-    data = _safe_json(out) if rc == 0 and out.startswith("{") else None
-    return data if isinstance(data, dict) else {}
-
-
-def probe_ont_fn_count(name):
-    rc, out, _ = run(["ont", "fn", name], timeout=5)
-    if rc == 0 and out.startswith("{"):
-        data = _safe_json(out)
-        if isinstance(data, dict) and isinstance(data.get("answer"), list):
-            return len(data["answer"])
-    return None
-
-
-def probe_git_parity():
-    _, ap_ver, _ = run(["ap", "--version"], timeout=4)
-    _, git_tip, _ = run(["git", "-C", str(REPO_DIR), "rev-parse", "--short", "origin/main"], timeout=4)
-    ap_sha = ap_ver.split()[-1][:8] if ap_ver else ""
-    return {
-        "ap_sha": ap_sha,
-        "origin_main": git_tip,
-        "installed_matches_main": bool(git_tip and ap_sha.startswith(git_tip[:7])),
-    }
-
-
-def probe_adhoc_and_batches():
-    now_ts = time.time()
-    silent_logs = []
-    if ADHOC_DIR.is_dir():
-        for p in ADHOC_DIR.glob("*.jsonl"):
-            try:
-                age_s = int(now_ts - p.stat().st_mtime)
-                if 180 < age_s < 1800:
-                    tail = p.read_text(encoding="utf-8", errors="replace").splitlines()[-5:]
-                    has_res = any((_safe_json(line) or {}).get("event") == "result" for line in tail)
-                    if not has_res:
-                        silent_logs.append({"log": p.name, "silent_s": age_s})
-            except OSError:
-                pass
-    batch_settled = {}
-    for name in ("vertex-ledger.jsonl", "claude-ledger.jsonl"):
-        lp = LEDGER_DIR / name
-        if not lp.is_file():
-            continue
-        rids = set()
-        try:
-            for line in lp.read_text(encoding="utf-8", errors="replace").splitlines():
-                line = line.strip()
-                if not line:
-                    continue
-                obj = json.loads(line)
-                if obj.get("event") in ("settle", "settled") and obj.get("rid"):
-                    rids.add(obj["rid"])
-        except Exception:
-            pass
-        batch_settled[name] = len(rids)
-    return {"silent_adhoc_logs": silent_logs, "settled_batch_keys": batch_settled}
-
-
-def validate_lanes(readings):
-    invalid = []
-    unclassified = 0
-    for r in readings or []:
-        text = r or ""
-        m_any = ANY_LANE_RE.search(text)
-        if not m_any:
-            unclassified += 1
-        elif not LANE_RE.search(text):
-            invalid.append(m_any.group(0))
-    return {"unclassified": unclassified, "invalid_tags": invalid}
-
-
-def main():
-    t0 = time.monotonic()
-    with ThreadPoolExecutor(max_workers=8) as ex:
-        f_herdr = ex.submit(probe_herdr)
-        f_brief = ex.submit(probe_brief)
-        f_quota = ex.submit(probe_quota)
-        f_orch = ex.submit(probe_orch)
-        f_pg = ex.submit(probe_pg)
-        f_git = ex.submit(probe_git_parity)
-        f_owing = ex.submit(probe_ont_fn_count, "sql_units_owing_use")
-        f_overlap = ex.submit(probe_ont_fn_count, "sql_write_set_overlap")
-        agents = f_herdr.result()
-        brief = f_brief.result()
-        quota_issues = f_quota.result()
-        orch = f_orch.result()
-        pg = f_pg.result()
-        parity = f_git.result()
-        owing_count = f_owing.result()
-        overlap_count = f_overlap.result()
-
-    adhoc = probe_adhoc_and_batches()
-    freeze = json.loads(FREEZE_PATH.read_text()) if FREEZE_PATH.exists() else {}
-    du = shutil.disk_usage("/")
-    disk_pct = round((du.used / du.total) * 100, 1)
-    disk_free_gib = round(du.free / (1024 ** 3), 1)
-    wt_dir = WORK_DIR / "wt"
-    wt_dirs = len(list(wt_dir.iterdir())) if wt_dir.is_dir() else 0
-    locks = {
-        "build_lock": check_lock_free("/var/lib/agent-platform/build.lock"),
-        "archive_lock": check_lock_free("/var/lib/agent-platform/archive/lock"),
-    }
-    lanes = validate_lanes(pg.get("unrouted_readings", []))
-
-    alerts = []
-    idle_leads = [a for a in agents if a["status"] == "idle" and a["cwd"] == str(WORK_DIR)]
-    if idle_leads and pg.get("open_act_findings", 0) > 0:
-        alerts.append({"severity": "high", "code": "idle_lead_with_open_act_work", "detail": [a["name"] for a in idle_leads]})
-    if pg.get("agent_sessions", 0) == 0 and agents:
-        alerts.append({"severity": "high", "code": "session_liveness_untracked_in_store", "detail": len(agents)})
-    if adhoc["silent_adhoc_logs"]:
-        alerts.append({"severity": "high", "code": "silent_headless_run_log", "detail": adhoc["silent_adhoc_logs"]})
-    if brief.get("services_unhealthy", 0) > 0:
-        alerts.append({"severity": "high", "code": "services_unhealthy", "detail": brief.get("services")})
-    if disk_pct >= 80.0:
-        alerts.append({"severity": "medium", "code": "root_disk_above_80pct", "detail": f"{disk_pct}% ({disk_free_gib} GiB free, wt={wt_dirs})"})
-    if locks["build_lock"].get("free") is False:
-        alerts.append({"severity": "high", "code": "build_lock_contended", "detail": "/var/lib/agent-platform/build.lock"})
-    if quota_issues:
-        alerts.append({"severity": "medium", "code": "quota_probe_unavailable", "detail": quota_issues})
-    if lanes["invalid_tags"]:
-        alerts.append({"severity": "medium", "code": "invalid_lane_tag", "detail": lanes["invalid_tags"]})
-    if not parity["installed_matches_main"]:
-        alerts.append({"severity": "medium", "code": "installed_behind_main", "detail": parity})
-
-    out = {
-        "observed_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "elapsed_ms": int((time.monotonic() - t0) * 1000),
-        "parity": parity,
-        "schema_freeze_until": freeze.get("soak_until"),
-        "disk_root": {"used_pct": disk_pct, "free_gib": disk_free_gib, "wt_dirs": wt_dirs},
-        "locks": locks,
-        "orch": orch,
-        "pg17": {k: v for k, v in pg.items() if k not in ("unrouted_readings", "findings_by_state", "open_findings_by_age")},
-        "backlog": {
-            "units_owing_use": owing_count,
-            "write_set_overlaps": overlap_count,
-            "findings_by_state": pg.get("findings_by_state", {}),
-            "open_findings_by_age": pg.get("open_findings_by_age", {}),
-        },
-        "brief": {
-            "active_holds": brief.get("active_holds"),
-            "open_findings": brief.get("open_findings"),
-            "services_unhealthy": brief.get("services_unhealthy"),
-            "write_set_overlaps": len(brief.get("write_set_overlaps", [])),
-        },
-        "herdr_agents": agents,
-        "adhoc": adhoc,
-        "lanes": lanes,
-        "quota_issues": quota_issues,
-        "alerts": alerts,
-    }
-    print(json.dumps(out, indent=2, ensure_ascii=False))
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())
+     o=json.loads(l)
+     if o.get("event") in("settle","settled") and o.get("rid"):rs.add(o["rid"])
+    except ValueError as x:
+     if i<len(ls)-1:st.append(_e(f"ledger:{n}","parse_error",x))
+  except OSError as x:st.append(_e(f"ledger:{n}","read_error",x))
+  es[n]=len(rs)
+ return{"silent_adhoc_logs":sil_l,"settled_batch_keys":es},st
+def lanes_of(rs):
+ inv,u=[],0
+ for r in rs or[]:
+  m=AL.search(r or "")
+  if not m:u+=1
+  elif not LR.search(r or ""):inv.append(m.group(0))
+ return{"unclassified":u,"invalid_tags":inv}
+def main(argv=None):
+ ap=argparse.ArgumentParser(description="Fail-closed Forest Keeper sweep.")
+ ap.add_argument("--strict",action="store_true");args=ap.parse_args(argv)
+ t0,es=time.monotonic(),[]
+ def gr(n,f,df):
+  try:return f.result()
+  except Exception as x:es.append(_e(n,"exception",x));return df
+ with ThreadPoolExecutor(max_workers=8) as ex:
+  fh,fb,fo,fg,fp=ex.submit(p_herdr),ex.submit(p_brief),ex.submit(p_orch),ex.submit(probe_pg),ex.submit(p_git)
+  fow,fov=ex.submit(p_fn,"sql_units_owing_use"),ex.submit(p_fn,"sql_write_set_overlap")
+  ag,e=gr("herdr",fh,([],None))
+  if e:es.append(e)
+  br,e=gr("brief",fb,({},None))
+  if e:es.append(e)
+  oc,e=gr("orch",fo,({},None))
+  if e:es.append(e)
+  pg,pe=gr("pg17",fg,({},None))
+  if pe:es.append(pe)
+  pa,pl=gr("parity",fp,({"ap_sha":"","origin_main":"","installed_matches_main":None},[]));es.extend(pl)
+  ow,e=gr("ont_fn:sql_units_owing_use",fow,(None,None))
+  if e:es.append(e)
+  ov,e=gr("ont_fn:sql_write_set_overlap",fov,(None,None))
+  if e:es.append(e)
+ qi,qe=eval_q(pg,pe)
+ if qe:es.append(qe)
+ ad,ae=p_adhoc();es.extend(ae)
+ fr={}
+ if FREEZE_PATH.exists():
+  try:p=json.loads(FREEZE_PATH.read_text("utf-8"));fr=p if isinstance(p,dict) else{}
+  except Exception as x:es.append(_e("freeze","parse_error",x))
+ try:du=shutil.disk_usage("/");dp,df=round(du.used/du.total*100,1),round(du.free/1024**3,1)
+ except OSError as x:dp,df=-1.0,-1.0;es.append(_e("disk","os_error",x))
+ wd=WORK_DIR/"wt";wn=len(list(wd.iterdir())) if wd.is_dir() else 0
+ lk={"build_lock":check_lock_free(BUILD_LOCK_PATH),"archive_lock":check_lock_free(ARCHIVE_LOCK_PATH)}
+ for k,v in lk.items():
+  if v.get("error"):es.append(_e(f"lock:{k}","os_error",v["error"]))
+ ln=lanes_of(pg.get("unrouted_readings",[]));al=[]
+ if es:al.append({"severity":"high","code":"probe_failed","detail":es})
+ idl=[a for a in ag if a["status"]=="idle" and a["cwd"]==str(WORK_DIR)]
+ if idl and (pg.get("open_act_findings") or 0)>0:al.append({"severity":"high","code":"idle_lead_with_open_act_work","detail":[a["name"] for a in idl]})
+ if pg.get("agent_sessions")==0 and ag and not pe:al.append({"severity":"high","code":"session_liveness_untracked_in_store","detail":len(ag)})
+ if ad["silent_adhoc_logs"]:al.append({"severity":"high","code":"silent_headless_run_log","detail":ad["silent_adhoc_logs"]})
+ if (br.get("services_unhealthy") or 0)>0:al.append({"severity":"high","code":"services_unhealthy","detail":br.get("services")})
+ if dp>=80:al.append({"severity":"medium","code":"root_disk_above_80pct","detail":f"{dp}% ({df} GiB free, wt={wn})"})
+ if lk["build_lock"].get("free") is False:al.append({"severity":"high","code":"build_lock_contended","detail":str(BUILD_LOCK_PATH)})
+ if qi:al.append({"severity":"medium","code":"quota_probe_unavailable","detail":qi})
+ if ln["invalid_tags"]:al.append({"severity":"medium","code":"invalid_lane_tag","detail":ln["invalid_tags"]})
+ if pa["installed_matches_main"] is False:al.append({"severity":"medium","code":"installed_behind_main","detail":pa})
+ wso=br.get("write_set_overlaps")
+ print(json.dumps({"observed_at":datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),"elapsed_ms":int((time.monotonic()-t0)*1000),"parity":pa,"schema_freeze_until":fr.get("soak_until"),"disk_root":{"used_pct":dp,"free_gib":df,"wt_dirs":wn},"locks":lk,"orch":oc,"pg17":{k:v for k,v in pg.items() if k not in("unrouted_readings","findings_by_state","open_findings_by_age","quota_pools")},"quota_pools":pg.get("quota_pools",[]),"backlog":{"units_owing_use":ow,"write_set_overlaps":ov,"findings_by_state":pg.get("findings_by_state",{}),"open_findings_by_age":pg.get("open_findings_by_age",{})},"brief":{"active_holds":br.get("active_holds"),"open_findings":br.get("open_findings"),"services_unhealthy":br.get("services_unhealthy"),"write_set_overlaps":len(wso) if isinstance(wso,list) else 0},"herdr_agents":ag,"adhoc":ad,"lanes":ln,"quota_issues":qi,"probe_errors":es,"alerts":al},indent=2,ensure_ascii=False))
+ return 1 if args.strict and es else 0
+if __name__=="__main__":sys.exit(main())

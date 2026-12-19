@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""Regression tests for content/skills/forest-keeper/scripts/fk-sweep.py (fail-closed + PG17 quota probe)."""
+from __future__ import annotations
+
+from collections import namedtuple
+from datetime import datetime, timezone
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+sys.dont_write_bytecode = True
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SWEEP_PATH = REPO_ROOT / "content" / "skills" / "forest-keeper" / "scripts" / "fk-sweep.py"
+DiskUsage = namedtuple("DiskUsage", ["total", "used", "free"])
+
+
+def load_sweep():
+    spec = importlib.util.spec_from_file_location("fk_sweep", SWEEP_PATH)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def fresh_ts() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def healthy_pg_payload(quota_pools=None):
+    ts = fresh_ts()
+    if quota_pools is None:
+        quota_pools = [
+            {"key": "quota-agy", "provider": "agy", "remaining_pct": 81, "reserve_floor_pct": None, "updated_at": ts},
+            {"key": "quota-claude", "provider": "claude", "remaining_pct": 9, "reserve_floor_pct": None, "updated_at": ts},
+            {"key": "quota-codex", "provider": "codex", "remaining_pct": 0, "reserve_floor_pct": None, "updated_at": ts},
+        ]
+    return {
+        "agent_sessions": 2,
+        "automation_rules": 7,
+        "open_act_findings": 0,
+        "findings_by_state": {"open": 1},
+        "open_findings_by_age": {"lt_24h": 1},
+        "unrouted_readings": [],
+        "quota_pools": quota_pools,
+    }
+
+
+def make_runner(overrides=None):
+    overrides = overrides or {}
+    calls = []
+
+    def fake_run(argv, timeout=8):
+        calls.append(tuple(argv))
+        key = " ".join(argv[:3])
+        if key in overrides:
+            return overrides[key]
+        if argv[:3] == ["ap", "status", "--sql-brief"]:
+            return 0, json.dumps({"active_holds": 5, "open_findings": 1, "services_unhealthy": 0, "write_set_overlaps": []}), ""
+        if argv[:3] == ["ap", "orchestrate", "status"]:
+            return 0, json.dumps({"rules_count": 7, "sessions_count": 1, "inbox_depth": 0}), ""
+        if argv[:2] == ["docker", "exec"]:
+            return 0, json.dumps(healthy_pg_payload()), ""
+        if argv[:2] == ["ont", "fn"]:
+            return 0, json.dumps({"answer": []}), ""
+        if argv[:2] == ["ap", "--version"]:
+            return 0, "ap 88cf74a4", ""
+        if argv[0] == "git":
+            return 0, "88cf74a4", ""
+        if argv[:3] == ["herdr", "agent", "list"]:
+            return 0, json.dumps({"result": {"agents": []}}), ""
+        raise AssertionError(f"unexpected subprocess argv: {argv!r}")
+
+    return fake_run, calls
+
+
+class FkSweepTest(unittest.TestCase):
+    def setUp(self):
+        self.mod = load_sweep()
+        self.td = tempfile.TemporaryDirectory(prefix="test-fk-sweep-")
+        self.addCleanup(self.td.cleanup)
+        root = Path(self.td.name)
+        (root / "adhoc").mkdir()
+        (root / "ledger").mkdir()
+        (root / "work" / "wt").mkdir(parents=True)
+        self.mod.ADHOC_DIR = root / "adhoc"
+        self.mod.LEDGER_DIR = root / "ledger"
+        self.mod.WORK_DIR = root / "work"
+        self.mod.FREEZE_PATH = root / "no-freeze.json"
+
+    def _run_main(self, fake_run, argv=None, *, herdr_env="0", lock_res=None, disk=None):
+        buf = io.StringIO()
+        lock_res = lock_res or {"exists": True, "free": True}
+        disk = disk or DiskUsage(total=100 * 1024**3, used=50 * 1024**3, free=50 * 1024**3)
+        with (
+            mock.patch.object(self.mod, "run", side_effect=fake_run),
+            mock.patch.object(self.mod, "check_lock_free", return_value=lock_res),
+            mock.patch.object(self.mod.shutil, "disk_usage", return_value=disk),
+            mock.patch.dict(os.environ, {"HERDR_ENV": herdr_env}, clear=False),
+            mock.patch("sys.stdout", buf),
+        ):
+            rc = self.mod.main(argv or [])
+        return rc, json.loads(buf.getvalue())
+
+    def test_healthy_fast_and_no_live_quota_subprocess(self):
+        fake_run, calls = make_runner()
+        rc, out = self._run_main(fake_run, ["--strict"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(out["probe_errors"], [])
+        self.assertEqual(out["quota_issues"], [])
+        self.assertEqual(out["alerts"], [])
+        self.assertLess(out["elapsed_ms"], 2000)
+        self.assertTrue(out["parity"]["installed_matches_main"])
+        self.assertFalse(any(c[:3] == ("ap", "status", "--quota") for c in calls))
+        self.assertEqual(len(out["quota_pools"]), 3)
+
+    def test_brief_timeout_nonzero_and_malformed_json_fail_closed(self):
+        for rc_in, out_in, err_in in [(-1, "", "Command timed out"), (2, "", "door refused"), (0, "not-json{", "")]:
+            with self.subTest(rc_in=rc_in, out_in=out_in):
+                fake_run, _ = make_runner({"ap status --sql-brief": (rc_in, out_in, err_in)})
+                rc, out = self._run_main(fake_run, ["--strict"])
+                self.assertEqual(rc, 1)
+                self.assertTrue(any(e["probe"] == "brief" for e in out["probe_errors"]))
+                self.assertTrue(any(a["code"] == "probe_failed" for a in out["alerts"]))
+
+    def test_pg_orch_ont_fn_timeouts_fail_closed(self):
+        for key, probe in [
+            ("docker exec --user", "pg17"),
+            ("ap orchestrate status", "orch"),
+            ("ont fn sql_units_owing_use", "ont_fn:sql_units_owing_use"),
+        ]:
+            with self.subTest(probe=probe):
+                fake_run, _ = make_runner({key: (-1, "", "timed out")})
+                rc, out = self._run_main(fake_run, ["--strict"])
+                self.assertEqual(rc, 1)
+                self.assertTrue(any(e["probe"] == probe for e in out["probe_errors"]))
+                self.assertTrue(any(a["code"] == "probe_failed" for a in out["alerts"]))
+
+    def test_bad_quota_values_and_staleness_fail_closed(self):
+        ts = fresh_ts()
+        bad_cases = [
+            [],
+            [{"key": "quota-agy", "provider": "agy", "remaining_pct": -1, "updated_at": ts}],
+            [{"key": "quota-agy", "provider": "agy", "remaining_pct": None, "updated_at": ts}],
+            [{"key": "quota-agy", "provider": "agy", "remaining_pct": True, "updated_at": ts}],
+            [{"key": "quota-agy", "provider": "agy", "remaining_pct": "80", "updated_at": ts}],
+            [{"key": "quota-agy", "provider": "agy", "remaining_pct": 105, "updated_at": ts}],
+            [{"key": "quota-agy", "provider": "agy", "remaining_pct": 50, "updated_at": "2020-01-01T00:00:00Z"}],
+        ]
+        for pools in bad_cases:
+            with self.subTest(pools=pools):
+                fake_run, _ = make_runner({"docker exec --user": (0, json.dumps(healthy_pg_payload(pools)), "")})
+                rc, out = self._run_main(fake_run, ["--strict"])
+                self.assertEqual(rc, 1)
+                codes = {a["code"] for a in out["alerts"]}
+                self.assertIn("quota_probe_unavailable", codes)
+                self.assertIn("probe_failed", codes)
+
+    def test_parity_herdr_lock_and_malformed_shapes_fail_closed(self):
+        fake_run, _ = make_runner({
+            "ap --version": (1, "", "missing ap"),
+            "herdr agent list": (0, json.dumps({"result": []}), ""),
+        })
+        rc, out = self._run_main(fake_run, ["--strict"], herdr_env="1", lock_res={"exists": True, "free": None, "error": "EACCES"})
+        self.assertEqual(rc, 1)
+        probes = {e["probe"] for e in out["probe_errors"]}
+        self.assertIn("parity:ap", probes)
+        self.assertIn("herdr", probes)
+        self.assertIn("lock:build_lock", probes)
+        # Parity probe error yields unknown (None), not false installed_behind_main.
+        self.assertIsNone(out["parity"]["installed_matches_main"])
+        self.assertNotIn("installed_behind_main", {a["code"] for a in out["alerts"]})
+
+    def test_freeze_and_ledger_corruption_detected(self):
+        self.mod.FREEZE_PATH = Path(self.td.name) / "freeze.json"
+        self.mod.FREEZE_PATH.write_text("{bad", encoding="utf-8")
+        (self.mod.LEDGER_DIR / "vertex-ledger.jsonl").write_text("{bad\n{\"event\":\"settle\",\"rid\":\"r1\"}\n", encoding="utf-8")
+        fake_run, _ = make_runner()
+        rc, out = self._run_main(fake_run, ["--strict"])
+        self.assertEqual(rc, 1)
+        probes = {e["probe"] for e in out["probe_errors"]}
+        self.assertIn("freeze", probes)
+        self.assertIn("ledger:vertex-ledger.jsonl", probes)
+
+
+if __name__ == "__main__":
+    unittest.main()

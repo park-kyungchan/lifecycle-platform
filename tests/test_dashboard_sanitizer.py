@@ -329,6 +329,59 @@ class TestDashboardSanitizer(unittest.TestCase):
                 feed.query_pg_unix_socket(str(sock_path), "kcpalantir_ro", "corpus", "SELECT 1;")
             t.join(timeout=2)
 
+    def test_assemble_snapshot_uses_dynamic_schema_counts_and_fails_closed(self) -> None:
+        pg_data = {
+            "live_version": 56,
+            "ontology_schema_counts": {
+                "object_type_count": 28,
+                "link_type_count": 63,
+                "action_type_count": 104,
+                "actions_with_criteria": 99,
+                "function_count": 45,
+                "view_count": 19,
+                "grant_count": 14,
+            },
+            "work_schema_size_mb": 400.1,
+            "core_tables": {"heads": 1, "history": 1, "action_log": 1, "action_edits": 1, "fn_calls": 1, "schema_installs": 56},
+            "active_holds": 5,
+            "open_findings": 10,
+            "intents_total": 33,
+            "top_pool_provider": "agy",
+            "top_pool_remaining_pct": 81,
+            "quota_routes": [],
+            "object_counts": {"intent": 1, "unit": 1, "merge": 1, "review": 1, "install": 1, "run": 1, "check_run": 1, "finding": 1, "hold": 1},
+            "action_log_1h": {"total": 10, "refused": 0, "req_reused": 0, "record_check_run": 1, "elapsed_ms_populated": 5, "p95_ms": 10.0},
+            "action_log_6h": {"total": 100, "refused": 0, "req_reused": 0, "record_check_run": 20},
+            "reviews_by_day": [],
+            "runs_since_12_18": {"total": 1, "priced_settled": 1, "xhigh_legacy": 0},
+            "service_passes": {"ap_deliver": 1, "ont_backup": 1},
+            "rules_synced_rows": 7,
+            "sessions_count": 1,
+            "active_leads": 1,
+            "units_owing_use_count": 10,
+            "finding_resurrection_14d": {"resurrected_count": 0, "closed_count": 1, "rate_pct": 0.0},
+        }
+        snap = feed.assemble_snapshot(pg_data, 1797676800)
+        self.assertEqual(snap["ontology_schema"]["live_version"], 56)
+        self.assertEqual(snap["ontology_schema"]["object_type_count"], 28)
+        self.assertEqual(snap["ontology_schema"]["action_type_count"], 104)
+        self.assertEqual(snap["ontology_schema"]["actions_with_criteria"], 99)
+        self.assertEqual(snap["ontology_schema"]["function_count"], 45)
+        schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+        ok, raw, err = feed.sanitize_and_serialize(snap, schema)
+        self.assertTrue(ok, err)
+        self.assertTrue(raw)
+
+        bad_pg = copy.deepcopy(pg_data)
+        del bad_pg["ontology_schema_counts"]
+        with self.assertRaisesRegex(RuntimeError, r"missing_ontology_schema_counts"):
+            feed.assemble_snapshot(bad_pg, 1797676800)
+
+        incomplete_pg = copy.deepcopy(pg_data)
+        del incomplete_pg["ontology_schema_counts"]["function_count"]
+        with self.assertRaisesRegex(RuntimeError, r"missing_ontology_schema_counts"):
+            feed.assemble_snapshot(incomplete_pg, 1797676800)
+
 
 if __name__ == "__main__":
     unittest.main()

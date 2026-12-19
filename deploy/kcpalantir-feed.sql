@@ -54,10 +54,43 @@ DECLARE
   v_resurrected_14d bigint;
   v_closed_14d bigint;
   v_resurrect_rate numeric;
+  v_schema_counts jsonb;
 BEGIN
   SELECT COALESCE(MAX(version), 0), COUNT(*)
     INTO v_live_version, v_schema_installs
     FROM work.schema_installs;
+
+  SELECT jsonb_build_object(
+    'object_type_count', CASE WHEN pg_catalog.jsonb_typeof(doc -> 'object_types') = 'object'
+      THEN (SELECT COUNT(*) FROM pg_catalog.jsonb_object_keys(doc -> 'object_types')) ELSE NULL END,
+    'link_type_count', CASE WHEN pg_catalog.jsonb_typeof(doc -> 'link_types') = 'object'
+      THEN (SELECT COUNT(*) FROM pg_catalog.jsonb_object_keys(doc -> 'link_types')) ELSE NULL END,
+    'action_type_count', CASE WHEN pg_catalog.jsonb_typeof(doc -> 'action_types') = 'object'
+      THEN (SELECT COUNT(*) FROM pg_catalog.jsonb_object_keys(doc -> 'action_types')) ELSE NULL END,
+    'actions_with_criteria', CASE WHEN pg_catalog.jsonb_typeof(doc -> 'action_types') = 'object'
+      THEN (
+        SELECT COUNT(*) FROM pg_catalog.jsonb_each(doc -> 'action_types') e
+        WHERE pg_catalog.jsonb_typeof(e.value -> 'submission_criteria') = 'array'
+          AND pg_catalog.jsonb_array_length(e.value -> 'submission_criteria') > 0
+      ) ELSE NULL END,
+    'function_count', CASE WHEN pg_catalog.jsonb_typeof(doc -> 'functions') = 'object'
+      THEN (SELECT COUNT(*) FROM pg_catalog.jsonb_object_keys(doc -> 'functions')) ELSE NULL END,
+    'view_count', CASE WHEN pg_catalog.jsonb_typeof(doc -> 'views') = 'object'
+      THEN (SELECT COUNT(*) FROM pg_catalog.jsonb_object_keys(doc -> 'views')) ELSE NULL END,
+    'grant_count', CASE
+      WHEN pg_catalog.jsonb_typeof(doc -> 'grants') = 'array' THEN pg_catalog.jsonb_array_length(doc -> 'grants')
+      WHEN pg_catalog.jsonb_typeof(doc -> 'grants') = 'object' THEN (SELECT COUNT(*) FROM pg_catalog.jsonb_object_keys(doc -> 'grants'))
+      ELSE NULL
+    END
+  )
+  INTO v_schema_counts
+  FROM (
+    SELECT pg_catalog.convert_from(bytes, 'UTF8')::jsonb AS doc
+    FROM work.schema_installs
+    WHERE version = v_live_version
+    ORDER BY version DESC
+    LIMIT 1
+  ) s;
 
   SELECT COUNT(*) INTO v_heads FROM work.heads WHERE NOT retracted;
   SELECT COUNT(*) INTO v_history FROM work.history;
@@ -245,6 +278,7 @@ BEGIN
 
   RETURN jsonb_build_object(
     'live_version', v_live_version,
+    'ontology_schema_counts', COALESCE(v_schema_counts, '{}'::jsonb),
     'work_schema_size_mb', pg_catalog.round((v_work_bytes::numeric / 1048576.0), 1),
     'core_tables', jsonb_build_object(
       'heads',           v_heads,
