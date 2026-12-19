@@ -552,6 +552,39 @@ pub struct DurableState {
     /// The `<question>|<due_at>` pairs a `question_due` line was staged for (R23): once each.
     #[serde(default)]
     pub question_notified: BTreeSet<String>,
+    /// Automatic pausing circuit-breaker records (Phase 2c zero-DDL), keyed by rule name.
+    #[serde(default)]
+    pub paused_rules: BTreeMap<String, AutoPauseRecord>,
+    /// Trailing rule outcomes (capped at 10 per rule) for auto-pause failure-rate evaluation.
+    #[serde(default)]
+    pub rule_recent_outcomes: BTreeMap<String, Vec<RuleOutcomeEntry>>,
+    /// Wave-coalescing debounce window for `deliver-run-on-merge` (default 120s; P0/rollback bypass).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deliver_coalesce_seconds: Option<u64>,
+}
+
+/// Consecutive identical terminal failures that trigger Automatic Pausing.
+pub const AUTO_PAUSE_CONSECUTIVE_FAILURES: usize = 3;
+/// Failure count over a 10-run trailing window that triggers Automatic Pausing (80%).
+pub const AUTO_PAUSE_WINDOW_SIZE: usize = 10;
+pub const AUTO_PAUSE_WINDOW_FAILURES: usize = 8;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoPauseRecord {
+    pub rule: String,
+    pub reason: String,
+    pub paused_at: String,
+    pub failure_signature: String,
+    pub consecutive_failures: usize,
+    pub manual: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleOutcomeEntry {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_signature: Option<String>,
+    pub at: String,
 }
 
 /// One wave exception `lead:start` has seen (`specs/ap/orchestrate.md` R23).
@@ -672,6 +705,9 @@ impl Default for DurableState {
             lead_turns: BTreeMap::new(),
             lead_busy: BTreeMap::new(),
             question_notified: BTreeSet::new(),
+            paused_rules: BTreeMap::new(),
+            rule_recent_outcomes: BTreeMap::new(),
+            deliver_coalesce_seconds: Some(crate::apollo_solver::DEFAULT_DELIVER_COALESCE_SECONDS),
         }
     }
 }
@@ -980,7 +1016,7 @@ impl Orchestrator {
         Ok(f)
     }
 
-    fn load_state(&self) -> Result<DurableState, OrchestrateError> {
+    pub fn load_state(&self) -> Result<DurableState, OrchestrateError> {
         let path = self.state_path();
         if !path.exists() {
             return Ok(DurableState::default());
@@ -3991,6 +4027,7 @@ fn poll_deliver_run(
                             p.requested = false;
                             request_now = true;
                         } else {
+                            let _ = apply_rule_outcome_locked(state, &rule.name, true, None, ts);
                             return deliver_conclude(sys, state, &rule, p, epoch, ts, counters);
                         }
                     }
@@ -4112,6 +4149,7 @@ fn poll_deliver_run(
     let key = finding.as_ref().ok().cloned();
     let id = format!("deliver-terminal:{}", term.digest);
     if !state.inbox.iter().any(|e| e.id == id) {
+        let _ = apply_rule_outcome_locked(state, &rule.name, false, Some(&term.reason), ts);
         state.inbox.push(InboxEvent {
             id,
             event_kind: DELIVER_TERMINAL.to_owned(),
@@ -6762,11 +6800,329 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
             },
             Err(e) => emit_err(&e),
         },
+        "plan" => {
+            let mut wave_filter: Option<String> = None;
+            let mut idx = 1;
+            while idx < argv.len() {
+                let tok = argv[idx].to_string_lossy();
+                match tok.as_ref() {
+                    "--explain" | "--json" => idx += 1,
+                    "--wave" => {
+                        if let Some(w) = argv.get(idx + 1) {
+                            wave_filter = Some(w.to_string_lossy().into_owned());
+                        }
+                        idx += 2;
+                    }
+                    "--state-dir" | "--store" => idx += 2,
+                    _ => idx += 1,
+                }
+            }
+            match orch.explain_plan(wave_filter.as_deref(), now) {
+                Ok(v) => emit_json(&v),
+                Err(e) => emit_err(&e),
+            }
+        }
+        "pause" => {
+            let mut positional = Vec::new();
+            let mut reason = "manual_pause".to_owned();
+            let mut idx = 1;
+            while idx < argv.len() {
+                let tok = argv[idx].to_string_lossy();
+                match tok.as_ref() {
+                    "--state-dir" | "--store" => idx += 2,
+                    "--reason" => {
+                        if let Some(r) = argv.get(idx + 1) {
+                            reason = r.to_string_lossy().into_owned();
+                        }
+                        idx += 2;
+                    }
+                    _ => {
+                        positional.push(tok.into_owned());
+                        idx += 1;
+                    }
+                }
+            }
+            let Some(name) = positional.first() else {
+                return emit_err(&OrchestrateError::new(
+                    "usage",
+                    "args",
+                    "expected rule name",
+                ));
+            };
+            match orch.pause_rule(name, &reason, now) {
+                Ok(rec) => emit_json(&json!({"status": "paused", "pause": rec})),
+                Err(e) => emit_err(&e),
+            }
+        }
+        "resume" => {
+            let mut positional = Vec::new();
+            let mut idx = 1;
+            while idx < argv.len() {
+                let tok = argv[idx].to_string_lossy();
+                match tok.as_ref() {
+                    "--state-dir" | "--store" => idx += 2,
+                    _ => {
+                        positional.push(tok.into_owned());
+                        idx += 1;
+                    }
+                }
+            }
+            let Some(name) = positional.first() else {
+                return emit_err(&OrchestrateError::new(
+                    "usage",
+                    "args",
+                    "expected rule name",
+                ));
+            };
+            match orch.resume_rule(name) {
+                Ok(rule) => emit_json(&json!({"status": "resumed", "rule": rule})),
+                Err(e) => emit_err(&e),
+            }
+        }
         _ => emit_err(&OrchestrateError::new(
             "usage",
             "args",
             "unknown orchestrate subcommand",
         )),
+    }
+}
+
+fn apply_rule_outcome_locked(
+    state: &mut DurableState,
+    rule_name: &str,
+    ok: bool,
+    failure_signature: Option<&str>,
+    at: &str,
+) -> Option<AutoPauseRecord> {
+    if !state.rules.contains_key(rule_name) {
+        return None;
+    }
+    let entry = RuleOutcomeEntry {
+        ok,
+        failure_signature: failure_signature.map(str::to_owned),
+        at: at.to_owned(),
+    };
+    let hist = state
+        .rule_recent_outcomes
+        .entry(rule_name.to_owned())
+        .or_default();
+    hist.push(entry);
+    if hist.len() > AUTO_PAUSE_WINDOW_SIZE {
+        let drop_n = hist.len() - AUTO_PAUSE_WINDOW_SIZE;
+        hist.drain(0..drop_n);
+    }
+    let mut consec = 0usize;
+    let sig = failure_signature.unwrap_or("unknown");
+    if !ok {
+        for e in hist.iter().rev() {
+            if !e.ok && e.failure_signature.as_deref().unwrap_or("unknown") == sig {
+                consec += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    let window_fails = hist.iter().filter(|e| !e.ok).count();
+    let trip_reason = if consec >= AUTO_PAUSE_CONSECUTIVE_FAILURES {
+        Some(format!("{consec}x_consecutive:{sig}"))
+    } else if hist.len() >= AUTO_PAUSE_WINDOW_SIZE && window_fails >= AUTO_PAUSE_WINDOW_FAILURES {
+        Some(format!("fail_rate_{window_fails}_of_{}", hist.len()))
+    } else {
+        None
+    };
+    if let Some(reason) = trip_reason {
+        if let Some(r) = state.rules.get_mut(rule_name) {
+            r.enabled = false;
+        }
+        let rec = AutoPauseRecord {
+            rule: rule_name.to_owned(),
+            reason: reason.clone(),
+            paused_at: at.to_owned(),
+            failure_signature: sig.to_owned(),
+            consecutive_failures: consec,
+            manual: false,
+        };
+        state.paused_rules.insert(rule_name.to_owned(), rec.clone());
+        state.outbox_seq += 1;
+        let oid = format!("n{}", state.outbox_seq);
+        state.outbox_pending.push(OutboxEntry {
+            id: oid,
+            at: at.to_owned(),
+            rule: rule_name.to_owned(),
+            event: format!("auto_paused:{rule_name}"),
+            text: format!("[auto-paused] {rule_name}: {reason}"),
+        });
+        Some(rec)
+    } else {
+        None
+    }
+}
+
+impl Orchestrator {
+    /// Record a rule execution outcome and trip Automatic Pausing when >=3 consecutive identical
+    /// terminal failures or >=80% fail rate across the trailing 10 runs occurs.
+    pub fn record_rule_outcome(
+        &self,
+        rule_name: &str,
+        ok: bool,
+        failure_signature: Option<&str>,
+        now: SystemTime,
+    ) -> Result<Option<AutoPauseRecord>, OrchestrateError> {
+        let _lock = self.acquire_lock()?;
+        let mut state = self.load_state()?;
+        if !state.rules.contains_key(rule_name) {
+            return Err(OrchestrateError::new("unknown_rule", "rule", rule_name));
+        }
+        let at = crate::run::stamp(now);
+        let paused = apply_rule_outcome_locked(&mut state, rule_name, ok, failure_signature, &at);
+        self.save_state_atomic(&state)?;
+        Ok(paused)
+    }
+
+    pub fn pause_rule(
+        &self,
+        rule_name: &str,
+        reason: &str,
+        now: SystemTime,
+    ) -> Result<AutoPauseRecord, OrchestrateError> {
+        let _lock = self.acquire_lock()?;
+        let mut state = self.load_state()?;
+        let rule = state
+            .rules
+            .get_mut(rule_name)
+            .ok_or_else(|| OrchestrateError::new("unknown_rule", "rule", rule_name))?;
+        rule.enabled = false;
+        let rec = AutoPauseRecord {
+            rule: rule_name.to_owned(),
+            reason: reason.to_owned(),
+            paused_at: crate::run::stamp(now),
+            failure_signature: "manual".to_owned(),
+            consecutive_failures: 0,
+            manual: true,
+        };
+        state.paused_rules.insert(rule_name.to_owned(), rec.clone());
+        self.save_state_atomic(&state)?;
+        Ok(rec)
+    }
+
+    pub fn resume_rule(&self, rule_name: &str) -> Result<AutomationRule, OrchestrateError> {
+        let _lock = self.acquire_lock()?;
+        let mut state = self.load_state()?;
+        let rule = state
+            .rules
+            .get_mut(rule_name)
+            .ok_or_else(|| OrchestrateError::new("unknown_rule", "rule", rule_name))?;
+        rule.enabled = true;
+        let saved = rule.clone();
+        state.paused_rules.remove(rule_name);
+        state.rule_recent_outcomes.remove(rule_name);
+        self.save_state_atomic(&state)?;
+        Ok(saved)
+    }
+
+    /// Strictly read-only Apollo 5-Constraint explainability view (`ap orchestrate plan --explain`).
+    pub fn explain_plan(
+        &self,
+        wave_filter: Option<&str>,
+        now: SystemTime,
+    ) -> Result<Value, OrchestrateError> {
+        use crate::apollo_solver::{
+            DEFAULT_DELIVER_COALESCE_SECONDS, DEFAULT_SCHEMA_FREEZE_PATH,
+            OrchestrateConstraintSolver, PartitionKey, ReportedState, WavePlanCandidate,
+        };
+        let state = self.load_state()?;
+        let now_secs = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let mut reported = ReportedState::collect_local(
+            now_secs,
+            crate::run::stamp(now),
+            Path::new(DEFAULT_SCHEMA_FREEZE_PATH),
+        );
+        reported.paused_rules = state.paused_rules.keys().cloned().collect();
+        let manual_pause = state
+            .paused_rules
+            .values()
+            .find(|p| p.manual)
+            .map(|p| format!("{}:{}", p.rule, p.reason));
+        let auto_pause = state
+            .paused_rules
+            .values()
+            .find(|p| !p.manual)
+            .map(|p| format!("{}:{}", p.rule, p.reason));
+        for (wave, until) in &state.lead_busy {
+            if *until > now_secs {
+                reported
+                    .active_leases
+                    .insert(PartitionKey::Core.as_str(), wave.clone());
+            }
+        }
+        let mut partition_queues: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for p in [
+            PartitionKey::Core,
+            PartitionKey::Content,
+            PartitionKey::Dashboard,
+            PartitionKey::Academy,
+        ] {
+            partition_queues.insert(p.as_str(), Vec::new());
+        }
+        let mut candidates = Vec::new();
+        if let Some(wf) = wave_filter {
+            candidates.push(WavePlanCandidate {
+                wave: wf.to_owned(),
+                repository: "park-kyungchan/lifecycle-platform".to_owned(),
+                write_set: vec![],
+                action: Default::default(),
+                prefers_pc: true,
+                requires_owner_word: false,
+                owner_word_granted: false,
+                manual_suppression: manual_pause.clone(),
+                auto_suppression: auto_pause.clone(),
+                dependencies_installed: vec![],
+                required_dependencies: vec![],
+            });
+        } else {
+            for wave in state.lead_cases.keys() {
+                let name = wave.split('|').next().unwrap_or(wave).to_owned();
+                candidates.push(WavePlanCandidate {
+                    wave: name,
+                    repository: "park-kyungchan/lifecycle-platform".to_owned(),
+                    write_set: vec![],
+                    action: Default::default(),
+                    prefers_pc: true,
+                    requires_owner_word: false,
+                    owner_word_granted: false,
+                    manual_suppression: manual_pause.clone(),
+                    auto_suppression: auto_pause.clone(),
+                    dependencies_installed: vec![],
+                    required_dependencies: vec![],
+                });
+            }
+        }
+        let mut plans = Vec::new();
+        let mut blocking_constraints = Vec::new();
+        for cand in &candidates {
+            let plan = OrchestrateConstraintSolver::evaluate_wave(cand, &reported);
+            partition_queues
+                .entry(plan.partition_key.clone())
+                .or_default()
+                .push(plan.wave.clone());
+            for b in &plan.blocking_constraints {
+                blocking_constraints.push(b.clone());
+            }
+            plans.push(plan);
+        }
+        let unblock_action = blocking_constraints
+            .first()
+            .map(|b| b.unblock_action.clone());
+        Ok(json!({
+            "mode": "explain_read_only",
+            "deliver_coalesce_seconds": state.deliver_coalesce_seconds.unwrap_or(DEFAULT_DELIVER_COALESCE_SECONDS),
+            "reported_state": reported,
+            "plans": plans,
+            "blocking_constraints": blocking_constraints,
+            "unblock_action": unblock_action,
+            "partition_queues": partition_queues,
+            "paused_rules": state.paused_rules,
+        }))
     }
 }
 

@@ -18,6 +18,8 @@ pub mod merge;
 
 pub mod deliver_apollo;
 
+pub mod apollo_solver;
+
 pub mod orchestrate;
 
 pub mod evolve;

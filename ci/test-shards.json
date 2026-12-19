@@ -30,6 +30,7 @@
     "door",
     "door_service",
     "orchestrate",
+    "orchestrate_v2",
     "work",
     "merge",
     "measure",
