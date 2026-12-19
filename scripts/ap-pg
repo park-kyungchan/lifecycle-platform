@@ -711,7 +711,7 @@ def undo(args):
     c = container()
     names = (f"{c}-dump-hot.timer", f"{c}-dump-hot.service", f"{c}-dump.timer", f"{c}-dump.service", f"{c}.service")
     for unit in names:
-        verb = ["stop"] if unit.endswith("-dump.service") or unit.endswith("-dump-hot.service") else ["disable", "--now"]
+        verb = ["stop"] if unit in (f"{c}-dump.service", f"{c}-dump-hot.service") else ["disable", "--now"]
         run(["systemctl", *verb, unit])
     for unit in names:
         active = first_line(run(["systemctl", "is-active", unit]).stdout) or "unknown"

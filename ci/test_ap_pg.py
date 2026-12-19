@@ -524,18 +524,49 @@ class Dump(Bed):
         self.ap_pg("prepare")
         dumps = self.pg / "dumps"
         full = "ap-pg-20200101T034000Z.dump"
+        old_hot = ["ap-pg-hot-20200101T030000Z.dump", "ap-pg-hot-20200101T034000Z.dump"]
+        old_hot += [f"ap-pg-hot-20200102T{h:02d}0000Z.dump" for h in range(24)]
         (dumps / full).write_bytes(b"full")
+        for n in old_hot:
+            (dumps / n).write_bytes(b"old-hot")
         code, out, _ = self.ap_pg("dump-hot")
         self.assertEqual((code, out["ok"], out["verb"]), (0, True, "dump-hot"), out)
         name = Path(out["file"]).name
         self.assertRegex(name, r"^ap-pg-hot-\d{8}T\d{6}Z\.dump$")
         self.assertIn(full, os.listdir(dumps))
+        # Day 1 03:00 is pruned (superseded by 03:40 in same hour/day, and 24 newer hourly buckets exist)
+        self.assertIn("ap-pg-hot-20200101T030000Z.dump", out["removed"])
         dumped = [c["argv"] for c in self.calls("docker") if "pg_dump" in c["argv"]]
         self.assertEqual(
             dumped,
             [["exec", "--user", "postgres", "ap-pg", "pg_dump", "-Fc", "-N", "public", "-U", "postgres", "-d", db]
              for db in ("corpus", "postgres")],
         )
+
+    def test_dump_hot_skips_scratch_and_refuses_empty_or_low_disk(self):
+        import importlib.machinery, importlib.util
+        from unittest import mock
+        spec = importlib.util.spec_from_loader(
+            "ap_pg_mod_hot",
+            importlib.machinery.SourceFileLoader("ap_pg_mod_hot", str(Path(__file__).resolve().parents[1] / "scripts" / "ap-pg")),
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        self.ap_pg("prepare")
+        dumps = self.pg / "dumps"
+        # low_disk refusal
+        Low = type("Usage", (), {"free": mod.MIN_FREE_BYTES - 1})
+        with mock.patch.object(mod.shutil, "disk_usage", return_value=Low()):
+            with self.assertRaises(mod.Fail) as ctx:
+                mod.check_disk_free(str(dumps))
+            self.assertEqual(ctx.exception.code, "low_disk")
+        # scratch DBs excluded; empty non-scratch DB list refused
+        with mock.patch.object(mod, "pg_dir", return_value=str(self.pg)), \
+             mock.patch.object(mod, "check_disk_free"), \
+             mock.patch.object(mod, "psql", return_value="rehearse_one\n"):
+            with self.assertRaises(mod.Fail) as ctx:
+                mod.dump_hot([])
+            self.assertEqual(ctx.exception.code, "database_names")
 
     def test_a_failed_dump_leaves_no_file(self):
         self.ap_pg("prepare")
@@ -724,7 +755,7 @@ class UnitFiles(unittest.TestCase):
         )
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
-        # Build 10 days of hot dumps: day 1..10, 4 per hour for day 10 hours 20..23, and 1 per hour otherwise.
+        # Build 10 days of hot dumps: day 1..9 twice daily, day 10 4/h for hours 20..23 and 1/h otherwise.
         names = []
         for day in range(1, 10):
             for hour in (0, 12):
@@ -752,7 +783,7 @@ class UnitFiles(unittest.TestCase):
             self.assertIn(f"ap-pg-hot-202612{day:02d}T120000Z.dump", removed)
 
     def test_each_service_carries_the_r52_lines_in_service(self):
-        for name in ("ap-pg.service", "ap-pg-dump.service"):
+        for name in ("ap-pg.service", "ap-pg-dump.service", "ap-pg-dump-hot.service"):
             section, service = "", []
             for l in self.lines(name):
                 if l.startswith("["):
