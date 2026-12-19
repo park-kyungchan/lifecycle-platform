@@ -59,6 +59,10 @@ pub(super) struct ChecksTally {
     pub already_applied: u64,
     pub unparsed: u64,
     pub failed: u64,
+    pub local_recorded: u64,
+    pub github_runs_recorded: u64,
+    pub github_jobs_recorded: u64,
+    pub deduped_in_pass: u64,
 }
 
 /// Store state read once before any effect of the pass (`specs/ap/measure.md` R8, R20, R21).
@@ -349,9 +353,11 @@ struct IngestCtx<'a> {
     actor: &'a Actor<'a>,
     tally: ChecksTally,
     failed: &'a mut BTreeMap<String, u64>,
-    /// The sent fields the store held before the pass (R29).
-    held_by_external_id: &'a BTreeMap<String, BTreeSet<String>>,
-    held_local: &'a BTreeSet<String>,
+    /// The sent fields the store held before the pass (R29), plus rows recorded in this pass.
+    held_by_external_id: &'a mut BTreeMap<String, BTreeSet<String>>,
+    held_local: &'a mut BTreeSet<String>,
+    /// Rows newly recorded during this pass (to report in-pass dedupe separately from pre-existing).
+    seen_local_in_pass: BTreeSet<String>,
 }
 
 /// Builds `record_check_run` parameters for one completed GitHub Actions workflow run attempt or
@@ -408,12 +414,13 @@ fn apply_github_row(
     s: &mut impl System,
     ctx: &mut IngestCtx<'_>,
     external_id: &str,
+    run_kind: &str,
     params: Value,
     known_external_ids: &mut BTreeSet<String>,
 ) -> bool {
+    let fields = held_digest(&params);
     let rid = match ctx.held_by_external_id.get(external_id) {
         Some(held) => {
-            let fields = held_digest(&params);
             if held.contains(&fields) {
                 ctx.tally.already_applied += 1;
                 return true;
@@ -426,12 +433,25 @@ fn apply_github_row(
     match store::unit_action(s, ctx.st, ctx.actor, "record_check_run", rid, params) {
         Ok(a) if a.outcome == "applied" => {
             ctx.tally.recorded += 1;
+            if run_kind == "job" {
+                ctx.tally.github_jobs_recorded += 1;
+            } else {
+                ctx.tally.github_runs_recorded += 1;
+            }
             known_external_ids.insert(external_id.to_owned());
+            ctx.held_by_external_id
+                .entry(external_id.to_owned())
+                .or_default()
+                .insert(fields);
             true
         }
         Ok(_) => {
             ctx.tally.already_applied += 1;
             known_external_ids.insert(external_id.to_owned());
+            ctx.held_by_external_id
+                .entry(external_id.to_owned())
+                .or_default()
+                .insert(fields);
             true
         }
         Err(e) if is_request_id_reused(&e) && known_external_ids.contains(external_id) => {
@@ -485,15 +505,29 @@ fn ingest_log(
             ctx.tally.unparsed += 1;
             continue;
         };
-        // A run the store already holds with these fields is not sent again (R29).
-        if ctx.held_local.contains(&held_digest(&p)) {
+        // A run the store already holds (or this pass already recorded) with these fields is not
+        // sent again (R29).
+        let digest_p = held_digest(&p);
+        if ctx.held_local.contains(&digest_p) {
             ctx.tally.already_applied += 1;
+            if ctx.seen_local_in_pass.contains(&digest_p) {
+                ctx.tally.deduped_in_pass += 1;
+            }
             continue;
         }
         let rid = format!("measure-check-{}", &digest(raw.as_bytes())[..32]);
         match store::unit_action(s, ctx.st, ctx.actor, "record_check_run", rid, p) {
-            Ok(a) if a.outcome == "applied" => ctx.tally.recorded += 1,
-            Ok(_) => ctx.tally.already_applied += 1,
+            Ok(a) if a.outcome == "applied" => {
+                ctx.tally.recorded += 1;
+                ctx.tally.local_recorded += 1;
+                ctx.held_local.insert(digest_p.clone());
+                ctx.seen_local_in_pass.insert(digest_p);
+            }
+            Ok(_) => {
+                ctx.tally.already_applied += 1;
+                ctx.held_local.insert(digest_p.clone());
+                ctx.seen_local_in_pass.insert(digest_p);
+            }
             Err(_) => {
                 ctx.tally.failed += 1;
                 *ctx.failed.entry("record_check_run".into()).or_default() += 1;
@@ -657,7 +691,8 @@ fn ingest_github(
                         ctx.tally.unparsed += 1;
                         continue;
                     };
-                    if !apply_github_row(s, ctx, &job_ext_id, job_params, known_external_ids) {
+                    if !apply_github_row(s, ctx, &job_ext_id, "job", job_params, known_external_ids)
+                    {
                         all_jobs_ok = false;
                     }
                 }
@@ -667,7 +702,7 @@ fn ingest_github(
             }
 
             ctx.tally.read += 1;
-            apply_github_row(s, ctx, &run_ext_id, run_params, known_external_ids);
+            apply_github_row(s, ctx, &run_ext_id, "run", run_params, known_external_ids);
         }
     }
 }
@@ -693,8 +728,9 @@ pub(super) fn ingest(
         actor: &actor,
         tally: ChecksTally::default(),
         failed,
-        held_by_external_id: &store.held_by_external_id,
-        held_local: &store.held_local,
+        held_by_external_id: &mut store.held_by_external_id,
+        held_local: &mut store.held_local,
+        seen_local_in_pass: BTreeSet::new(),
     };
     ingest_log(s, &mut ctx, since_epoch, store.latest_local_end);
     ingest_github(

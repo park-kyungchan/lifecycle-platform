@@ -2034,6 +2034,8 @@ pub(crate) struct SqlActionTx<'t, 'w> {
     /// The entries of the action's function runs for its applied row
     /// (`specs/ont/action-sql.md` R24).
     functions: Vec<Value>,
+    /// Wall-clock start of the current action (or batch item) for `action_log.elapsed_ms`.
+    started: std::time::Instant,
 }
 
 impl<'t, 'w> SqlActionTx<'t, 'w> {
@@ -2051,7 +2053,12 @@ impl<'t, 'w> SqlActionTx<'t, 'w> {
             others: BTreeMap::new(),
             sequences: Vec::new(),
             functions: Vec::new(),
+            started: std::time::Instant::now(),
         }
+    }
+    /// Sets the wall-clock start instant for the next applied row's `elapsed_ms`.
+    pub(crate) fn set_started(&mut self, started: std::time::Instant) {
+        self.started = started;
     }
     /// The `request_id` of the next applied row: a batch sets each item's
     /// (`specs/ont/action-sql.md` R15).
@@ -2295,7 +2302,7 @@ impl ActionTx for SqlActionTx<'_, '_> {
             code: None,
             failed: None,
             request_id: self.request_id.clone(),
-            elapsed_ms: None,
+            elapsed_ms: Some(self.started.elapsed().as_millis().min(i64::MAX as u128) as u64),
             functions: std::mem::take(&mut self.functions),
         };
         self.w.log_action(&row).map(|_| ()).map_err(action_err)

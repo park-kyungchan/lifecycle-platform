@@ -6511,3 +6511,108 @@ fn r9_save_state_atomic_matches_non_root_dir_owner() {
         assert_eq!(meta.mode() & 0o777, 0o600, "{name}");
     }
 }
+
+#[test]
+fn sync_to_store_projects_rules_and_sessions_idempotently() {
+    let dir = TempDir::new("sync-store");
+    let store_dir = TempDir::new("sync-store-ont");
+    let orch = Orchestrator::with_store(dir.path(), store_dir.path());
+    orch.upsert_rule(store_rule("rule-a", "unit_stalled", Some("notify:local")))
+        .unwrap();
+    orch.upsert_rule(deliver_rule()).unwrap();
+    let (sess, _created) = orch
+        .start_session(
+            &StartRequest {
+                id: "sess-sync-1".to_owned(),
+                unit: None,
+                intent: None,
+                risk_tier: RiskTier::Medium,
+                runtime: "agy".to_owned(),
+                model: "gemini-4-neon-high".to_owned(),
+                effort: "high".to_owned(),
+                account: "a".to_owned(),
+                start_running: false,
+            },
+            t(1_795_000_000),
+        )
+        .unwrap();
+    assert_eq!(sess.id, "sess-sync-1");
+
+    // Pass 1: 2 missing rules + 1 missing session -> 2 upserts + 1 start.
+    let mut fake = FakeOnt::default();
+    fake.push_refused(json!({"status":"refused","code":"unavailable"}));
+    fake.push_ok(json!({"status":"ok","result":{"outcome":"applied"}}));
+    fake.push_refused(json!({"status":"refused","code":"unavailable"}));
+    fake.push_ok(json!({"status":"ok","result":{"outcome":"applied"}}));
+    fake.push_refused(json!({"status":"refused","code":"unavailable"}));
+    fake.push_ok(json!({"status":"ok","result":{"outcome":"applied"}}));
+    let r1 = orch.sync_to_store(&mut fake);
+    assert_eq!(r1.rules_synced, 2, "{r1:?}");
+    assert_eq!(r1.rules_failed, 0, "{r1:?}");
+    assert_eq!(r1.sessions_synced, 1, "{r1:?}");
+    assert_eq!(r1.sessions_failed, 0, "{r1:?}");
+    let actions: Vec<String> = applied_actions(&fake).into_iter().map(|(a, _)| a).collect();
+    assert_eq!(
+        actions,
+        vec![
+            "upsert_automation_rule",
+            "upsert_automation_rule",
+            "start_agent_session"
+        ]
+    );
+
+    // Pass 2: store returns matching objects -> 0 writes!
+    let mut fake2 = FakeOnt::default();
+    let obs = |fields: Value| {
+        json!({"status":"ok","result":{"objects":[{
+            "id":{"native_key":"k"},
+            "head":"h1",
+            "observations":[{"revision":"h1","fields":fields}]
+        }]}})
+    };
+    let val = |v: Value| json!({"kind":"value","value":v});
+    let cond = serde_json::to_string(&RuleCondition {
+        always: true,
+        ..RuleCondition::default()
+    })
+    .unwrap();
+    let mut rule_a = obs(json!({
+        "event_kind": val(json!("unit_stalled")),
+        "condition": val(json!(cond)),
+        "effect_action": val(json!("notify:local")),
+        "fallback_action": val(json!("notify:local")),
+        "enabled": val(json!(true)),
+        "cooldown_seconds": val(json!(0)),
+    }));
+    rule_a["result"]["objects"][0]["id"]["native_key"] = json!("deliver-run-on-merge");
+    let mut r_del = obs(json!({
+        "event_kind": val(json!("unit_merged")),
+        "condition": val(json!(cond)),
+        "effect_action": val(json!("deliver:run")),
+        "fallback_action": val(json!("notify:local")),
+        "enabled": val(json!(true)),
+        "cooldown_seconds": val(json!(0)),
+    }));
+    r_del["result"]["objects"][0]["id"]["native_key"] = json!("deliver-run-on-merge");
+    let mut r_a = rule_a;
+    r_a["result"]["objects"][0]["id"]["native_key"] = json!("rule-a");
+    let mut s_ok = obs(json!({
+        "state": val(json!("queued")),
+        "ledger_seq": val(json!(1)),
+    }));
+    s_ok["result"]["objects"][0]["id"]["native_key"] = json!("sess-sync-1");
+    fake2.push_ok(r_del);
+    fake2.push_ok(r_a);
+    fake2.push_ok(s_ok);
+    let r2 = orch.sync_to_store(&mut fake2);
+    assert_eq!(r2.rules_synced, 0, "{r2:?}");
+    assert_eq!(r2.rules_unchanged, 2, "{r2:?}");
+    assert_eq!(r2.sessions_synced, 0, "{r2:?}");
+    assert_eq!(r2.sessions_unchanged, 1, "{r2:?}");
+    assert!(applied_actions(&fake2).is_empty());
+
+    // Store unavailable -> gracefully skipped.
+    let missing_orch = Orchestrator::with_store(dir.path(), dir.path().join("no-such-store"));
+    let r3 = missing_orch.sync_to_store(&mut fake2);
+    assert_eq!(r3.skipped.as_deref(), Some("store_unavailable"));
+}

@@ -35,16 +35,31 @@ claude-opus-5-5-low	output	20
 claude-opus-5-5-low	cache_read	0.2
 claude-opus-5-5-low	cache_write_5m	5
 claude-opus-5-5-low	cache_write_1h	8
+claude-opus-5-5-medium	input	4
+claude-opus-5-5-medium	output	20
+claude-opus-5-5-medium	cache_read	0.2
+claude-opus-5-5-medium	cache_write_5m	5
+claude-opus-5-5-medium	cache_write_1h	8
 claude-sonnet-5-5	input	2
 claude-sonnet-5-5	output	10
 claude-sonnet-5-5	cache_read	0.1
 claude-sonnet-5-5	cache_write_5m	2.5
 claude-sonnet-5-5	cache_write_1h	4
+claude-sonnet-5-5-high	input	2
+claude-sonnet-5-5-high	output	10
+claude-sonnet-5-5-high	cache_read	0.1
+claude-sonnet-5-5-high	cache_write_5m	2.5
+claude-sonnet-5-5-high	cache_write_1h	4
 claude-sonnet-5-5-medium	input	2
 claude-sonnet-5-5-medium	output	10
 claude-sonnet-5-5-medium	cache_read	0.1
 claude-sonnet-5-5-medium	cache_write_5m	2.5
 claude-sonnet-5-5-medium	cache_write_1h	4
+claude-sonnet-5-5-low	input	2
+claude-sonnet-5-5-low	output	10
+claude-sonnet-5-5-low	cache_read	0.1
+claude-sonnet-5-5-low	cache_write_5m	2.5
+claude-sonnet-5-5-low	cache_write_1h	4
 claude-sonnet-5	input	2
 claude-sonnet-5	output	10
 claude-sonnet-5	cache_read	0.2
@@ -98,6 +113,12 @@ gpt-6.2-sol	output	10
 gpt-6.2-sol	cache_read	0.1
 gpt-6.2-sol	cache_write_5m	2.5
 gpt-6.2-sol	cache_write_1h	5
+# audit-only: banned in policy.json
+gemini-4-neon-xhigh	input	2.5
+gemini-4-neon-xhigh	output	15
+gemini-4-neon-xhigh	cache_read	0.25
+gemini-4-neon-xhigh	cache_write_5m	2.5
+gemini-4-neon-xhigh	cache_write_1h	2.5
 gemini-4-neon-high	input	2.5
 gemini-4-neon-high	output	15
 gemini-4-neon-high	cache_read	0.25
@@ -115,6 +136,12 @@ gemini-4-neon-low	cache_write_5m	2.5
 gemini-4-neon-low	cache_write_1h	2.5
 # Owner-stated reference rates (2026-12-18, act-rq-5138475817ffe5364950aeb0c2bfb7ca): input 1.5, output 7.5 (Helium = Hydrogen).
 # Cache rates provisional following the Gemini 4 Antigravity ratio (0.1x input read, 1x input write).
+# audit-only: banned in policy.json
+gemini-helium-xhigh	input	1.5
+gemini-helium-xhigh	output	7.5
+gemini-helium-xhigh	cache_read	0.15
+gemini-helium-xhigh	cache_write_5m	1.5
+gemini-helium-xhigh	cache_write_1h	1.5
 gemini-helium-high	input	1.5
 gemini-helium-high	output	7.5
 gemini-helium-high	cache_read	0.15
@@ -175,14 +202,21 @@ gemini-4-carbon-low	output	1.5
 gemini-4-carbon-low	cache_read	0.025
 gemini-4-carbon-low	cache_write_5m	0.25
 gemini-4-carbon-low	cache_write_1h	0.25
+# Bare alias matching gemini-3-flash-preview@global (2026-12-19) for runs recorded without @location.
+gemini-3-flash-preview	input	0.5
+gemini-3-flash-preview	output	3
+gemini-3-flash-preview	cache_read	0.05
+gemini-3-flash-preview	cache_write_5m	0
+gemini-3-flash-preview	cache_write_1h	0
 gemini-3-flash-preview@global	input	0.5
 gemini-3-flash-preview@global	output	3
 gemini-3-flash-preview@global	cache_read	0.05
 gemini-3-flash-preview@global	cache_write_5m	0
 gemini-3-flash-preview@global	cache_write_1h	0
-gemini-4-neon@global	input	3
+# Reconciled 2026-12-19 from prior placeholder 3/15/0.15 to match canonical gemini-4-neon-{low,medium,high} (2.5/15/0.25).
+gemini-4-neon@global	input	2.5
 gemini-4-neon@global	output	15
-gemini-4-neon@global	cache_read	0.15
+gemini-4-neon@global	cache_read	0.25
 gemini-4-neon@global	cache_write_5m	0
 gemini-4-neon@global	cache_write_1h	0
 gemini-helium@global	input	1.5
@@ -190,9 +224,10 @@ gemini-helium@global	output	7.5
 gemini-helium@global	cache_read	0.15
 gemini-helium@global	cache_write_5m	0
 gemini-helium@global	cache_write_1h	0
-gemini-4-carbon@global	input	4
-gemini-4-carbon@global	output	20
-gemini-4-carbon@global	cache_read	0.2
+# Reconciled 2026-12-19 from prior placeholder 4/20/0.2 to match canonical gemini-4-carbon-{low,medium,high} (0.25/1.5/0.025).
+gemini-4-carbon@global	input	0.25
+gemini-4-carbon@global	output	1.5
+gemini-4-carbon@global	cache_read	0.025
 gemini-4-carbon@global	cache_write_5m	0
 gemini-4-carbon@global	cache_write_1h	0
 gemini-embedding-001@us-central1	input	0.24

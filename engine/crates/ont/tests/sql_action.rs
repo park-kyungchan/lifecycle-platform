@@ -1584,6 +1584,10 @@ fn refusal_rows_are_written_in_the_domain_file() {
     );
     let rows = t.rows("work");
     assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(
+        rows[0]["elapsed_ms"].is_u64(),
+        "applied row must record elapsed_ms: {rows:?}"
+    );
     let expected_actor_val = expected_actor("cli", Some("ag"), None, None);
     let expected_params = json!({"effect":"merge","task":task_id(),"until":"later"});
     assert_eq!(

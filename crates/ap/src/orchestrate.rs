@@ -2425,6 +2425,212 @@ impl Orchestrator {
     pub fn ledger(&self) -> Result<Vec<SessionEvent>, OrchestrateError> {
         self.load_ledger()
     }
+
+    /// Best-effort, idempotent projection of live Automate rules (`object_automation_rule`) and
+    /// active/tracked sessions (`object_agent_session`) into the Ontology store.
+    /// Never fails `tick` when the store is read-only, unavailable, or lacks grants.
+    pub fn sync_to_store(&self, sys: &mut impl System) -> StoreSyncReport {
+        let mut report = StoreSyncReport::default();
+        let Ok(state) = self.load_state() else {
+            report.skipped = Some("state_unreadable".to_owned());
+            return report;
+        };
+        if !self.store_dir.exists() {
+            report.skipped = Some("store_unavailable".to_owned());
+            return report;
+        }
+        let actor = crate::store::Actor {
+            agent: "ap-orchestrate",
+            session: "sync-store",
+            role: rule_effect_role(),
+        };
+        for rule in state.rules.values() {
+            let cond = serde_json::to_string(&rule.condition)
+                .unwrap_or_else(|_| "{\"always\":true}".to_owned());
+            let cond = truncate_utf8(&cond, 1000);
+            let last_fired_at = rule.last_fired_at.map(crate::watch::utc);
+            let cooldown = i64::try_from(rule.cooldown_seconds).unwrap_or(i64::MAX);
+            let existing =
+                match store_get_fields(sys, &self.store_dir, "automation_rule", &rule.name) {
+                    Ok(v) => v,
+                    Err(EffectOutcome::Failed(code, _)) => {
+                        report.rules_failed += 1;
+                        report.last_error = Some(code);
+                        continue;
+                    }
+                    Err(_) => None,
+                };
+            let matches = existing.as_ref().is_some_and(|f| {
+                f["event_kind"].as_str() == Some(rule.event_kind.as_str())
+                    && f["condition"].as_str() == Some(cond.as_str())
+                    && f["effect_action"].as_str() == Some(rule.effect_action.as_str())
+                    && f["fallback_action"].as_str() == rule.fallback_action.as_deref()
+                    && f["enabled"].as_bool() == Some(rule.enabled)
+                    && f["cooldown_seconds"].as_i64() == Some(cooldown)
+                    && f["last_fired_at"].as_str() == last_fired_at.as_deref()
+            });
+            if matches {
+                report.rules_unchanged += 1;
+                continue;
+            }
+            let mut params = json!({
+                "automation_rule": crate::host::id("automation_rule", &rule.name),
+                "event_kind": rule.event_kind,
+                "condition": cond,
+                "effect_action": rule.effect_action,
+                "enabled": rule.enabled,
+                "cooldown_seconds": cooldown,
+            });
+            if let Some(fb) = &rule.fallback_action {
+                params["fallback_action"] = json!(fb);
+            }
+            if let Some(lf) = &last_fired_at {
+                params["last_fired_at"] = json!(lf);
+            }
+            let digest_in = format!("{}:{params}", rule.name);
+            let rid = format!("orch-rule-{}", &sha256_hex(digest_in.as_bytes())[..32]);
+            let body = crate::store::body(&actor, "upsert_automation_rule", rid, params);
+            match store_effect_call(
+                sys,
+                &self.store_dir,
+                &["action", "apply", "--client", "ap"],
+                &body,
+            ) {
+                Ok(_) => report.rules_synced += 1,
+                Err(EffectOutcome::Failed(code, _)) => {
+                    report.rules_failed += 1;
+                    report.last_error = Some(code);
+                }
+                Err(_) => report.rules_failed += 1,
+            }
+        }
+        for sess in state.sessions.values() {
+            let state_str = session_state_word(sess.state);
+            let risk_str = match sess.risk_tier {
+                RiskTier::Low => "low",
+                RiskTier::Medium => "medium",
+                RiskTier::High => "high",
+            };
+            let ledger_seq = i64::try_from(sess.ledger_seq).unwrap_or(i64::MAX);
+            let existing = match store_get_fields(sys, &self.store_dir, "agent_session", &sess.id) {
+                Ok(v) => v,
+                Err(EffectOutcome::Failed(code, _)) => {
+                    report.sessions_failed += 1;
+                    report.last_error = Some(code);
+                    continue;
+                }
+                Err(_) => None,
+            };
+            let mut need_transition = false;
+            if let Some(f) = &existing {
+                if f["state"].as_str() == Some(state_str)
+                    && f["ledger_seq"].as_i64() == Some(ledger_seq)
+                    && f["signal_kind"].as_str() == sess.signal_kind.as_deref()
+                {
+                    report.sessions_unchanged += 1;
+                    continue;
+                }
+                need_transition = true;
+            } else {
+                let mut params = json!({
+                    "agent_session": crate::host::id("agent_session", &sess.id),
+                    "risk_tier": risk_str,
+                    "runtime": truncate_utf8(&sess.runtime, 40),
+                    "model": truncate_utf8(&sess.model, 80),
+                    "effort": truncate_utf8(&sess.effort, 20),
+                    "account": truncate_utf8(&sess.account, 200),
+                });
+                if let Some(u) = &sess.unit {
+                    params["unit"] = crate::host::id("unit", u);
+                }
+                if let Some(i) = &sess.intent {
+                    params["intent"] = crate::host::id("intent", i);
+                }
+                let rid = format!("orch-sess-start-{}", &sha256_hex(sess.id.as_bytes())[..32]);
+                let body = crate::store::body(&actor, "start_agent_session", rid, params);
+                match store_effect_call(
+                    sys,
+                    &self.store_dir,
+                    &["action", "apply", "--client", "ap"],
+                    &body,
+                ) {
+                    Ok(_) => {
+                        report.sessions_synced += 1;
+                        if sess.state != SessionState::Queued || ledger_seq != 1 {
+                            need_transition = true;
+                        }
+                    }
+                    Err(EffectOutcome::Failed(code, _)) => {
+                        report.sessions_failed += 1;
+                        report.last_error = Some(code);
+                        continue;
+                    }
+                    Err(_) => {
+                        report.sessions_failed += 1;
+                        continue;
+                    }
+                }
+            }
+            if need_transition {
+                let mut params = json!({
+                    "agent_session": crate::host::id("agent_session", &sess.id),
+                    "state": state_str,
+                    "ledger_seq": ledger_seq,
+                });
+                if let Some(sk) = &sess.signal_kind {
+                    params["signal_kind"] = json!(truncate_utf8(sk, 128));
+                }
+                let sig = sess.signal_kind.as_deref().unwrap_or("");
+                let rid = format!(
+                    "orch-sess-tx-{}",
+                    &sha256_hex(format!("{}:{state_str}:{ledger_seq}:{sig}", sess.id).as_bytes())
+                        [..32]
+                );
+                let body = crate::store::body(&actor, "transition_agent_session", rid, params);
+                match store_effect_call(
+                    sys,
+                    &self.store_dir,
+                    &["action", "apply", "--client", "ap"],
+                    &body,
+                ) {
+                    Ok(_) if existing.is_some() => report.sessions_synced += 1,
+                    Ok(_) => {}
+                    Err(EffectOutcome::Failed(code, _)) => {
+                        report.sessions_failed += 1;
+                        report.last_error = Some(code);
+                    }
+                    Err(_) => report.sessions_failed += 1,
+                }
+            }
+        }
+        report
+    }
+}
+
+/// Summary returned by [`Orchestrator::sync_to_store`].
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoreSyncReport {
+    pub rules_synced: usize,
+    pub rules_unchanged: usize,
+    pub rules_failed: usize,
+    pub sessions_synced: usize,
+    pub sessions_unchanged: usize,
+    pub sessions_failed: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+fn session_state_word(state: SessionState) -> &'static str {
+    match state {
+        SessionState::Queued => "queued",
+        SessionState::Running => "running",
+        SessionState::WaitingSignal => "waiting_signal",
+        SessionState::Completed => "completed",
+        SessionState::Failed => "failed",
+        SessionState::Paused => "paused",
+    }
 }
 
 #[derive(Default)]
@@ -6428,14 +6634,33 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
             }
         }
         "tick" => match orch.tick(now) {
-            Ok(report) => match serde_json::to_value(report) {
-                Ok(v) => emit_json(&v),
-                Err(_) => emit_err(&OrchestrateError::new(
-                    "io_error",
-                    "stdout",
-                    "serialization failed",
-                )),
-            },
+            Ok(report) => {
+                if orch.store_dir.join("roles.json").exists() {
+                    let sync = orch.sync_to_store(&mut Host);
+                    if let Some(reason) = sync.skipped {
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "orchestrate: sync_to_store skipped: {reason}"
+                        );
+                    } else if sync.rules_failed > 0 || sync.sessions_failed > 0 {
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "orchestrate: sync_to_store partial failure: rules_failed={} sessions_failed={} err={}",
+                            sync.rules_failed,
+                            sync.sessions_failed,
+                            sync.last_error.as_deref().unwrap_or("unknown")
+                        );
+                    }
+                }
+                match serde_json::to_value(report) {
+                    Ok(v) => emit_json(&v),
+                    Err(_) => emit_err(&OrchestrateError::new(
+                        "io_error",
+                        "stdout",
+                        "serialization failed",
+                    )),
+                }
+            }
             Err(e) => emit_err(&e),
         },
         "status" => match orch.status() {

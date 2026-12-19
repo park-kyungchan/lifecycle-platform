@@ -6,7 +6,7 @@
 //! `record_check_run`. Nothing is written but the four actions; no path, cwd, text or input leaves this file but a
 //! run's `record` and `check_run.command`.
 use super::checks;
-use super::count::{Counts, DomainClis, of_tool_with, policy_domain_clis, refusals};
+use super::count::{Counts, DomainClis, of_agy_tool, of_tool_with, policy_domain_clis, refusals};
 use crate::host::{Failure, System, error, id};
 use crate::run::{MAX_TIMEOUT, parse_rfc3339};
 use crate::store::{self, Actor};
@@ -36,11 +36,16 @@ pub const STAGE_DIRS: [&str; 3] = [
     "/var/lib/agent-platform/pages",
 ];
 const DOOR_LOG: &str = "/var/lib/agent-platform/door.jsonl";
+const ADHOC_DIR: &str = "/var/lib/agent-platform/runs/adhoc";
+const VERTEX_LEDGER: &str = "/var/lib/agent-platform/api/vertex-ledger.jsonl";
+const CLAUDE_LEDGER: &str = "/var/lib/agent-platform/api/claude-ledger.jsonl";
 const TEMP_ROOTS: [&str; 2] = ["/tmp", "/var/tmp"];
 /// The word `crates/ap/src/run.rs` gives a Claude stage's `runtime` (`Runtime::word`), also the pass's default.
 const RUNTIME: &str = "claude";
 /// The runtimes `ap measure sessions` reads and measures (`crates/ap/src/run.rs` `Runtime::word`).
 const RUNTIMES: [&str; 3] = ["claude", "agy", "codex"];
+/// Additional runtimes ingested from batch ledgers and adhoc sidecars (queried separately when present).
+const EXTRA_RUNTIMES: [&str; 3] = ["batch-vertex", "batch-claude", "adhoc"];
 /// The model of the lines a code-mode script produces: no model of its own (R5).
 const SYNTHETIC: &str = "<synthetic>";
 const DAY: u64 = 86_400;
@@ -68,6 +73,11 @@ struct Options {
     work_root: String,
     platforms_root: String,
     stage_dirs: Vec<String>,
+    adhoc_dirs: Vec<String>,
+    adhoc_explicit: bool,
+    vertex_ledger: Option<String>,
+    claude_ledger: Option<String>,
+    no_checks: bool,
     rates: Rates,
     store: Option<String>,
 }
@@ -105,18 +115,25 @@ fn options(s: &impl System, argv: &[OsString]) -> Result<Options, Failure> {
         words.push(a.to_str().ok_or_else(usage)?.to_owned());
     }
     let mut once: BTreeMap<&str, String> = BTreeMap::new();
-    let (mut accounts, mut stage_dirs) = (vec![], vec![]);
+    let (mut accounts, mut stage_dirs, mut adhoc_dirs) = (vec![], vec![], vec![]);
+    let mut no_checks = false;
     let mut it = words.iter();
     while let Some(w) = it.next() {
+        if w == "--no-checks" {
+            no_checks = true;
+            continue;
+        }
         let name = match w.as_str() {
             n @ ("--since" | "--accounts" | "--work-root" | "--platforms-root" | "--stage-dir"
-            | "--prices" | "--store") => n,
+            | "--adhoc-dir" | "--vertex-ledger" | "--claude-ledger" | "--prices"
+            | "--store") => n,
             _ => return Err(usage()),
         };
         let value = it.next().ok_or_else(usage)?.clone();
         match name {
             "--accounts" => accounts.push(value),
             "--stage-dir" => stage_dirs.push(value),
+            "--adhoc-dir" => adhoc_dirs.push(value),
             _ => {
                 if once.insert(name, value).is_some() {
                     return Err(usage());
@@ -132,9 +149,14 @@ fn options(s: &impl System, argv: &[OsString]) -> Result<Options, Failure> {
     if !stage_dirs.iter().all(absolute) {
         return Err(invalid("stage-dir"));
     }
+    if !adhoc_dirs.iter().all(absolute) {
+        return Err(invalid("adhoc-dir"));
+    }
     for (option, field) in [
         ("--work-root", "work-root"),
         ("--platforms-root", "platforms-root"),
+        ("--vertex-ledger", "vertex-ledger"),
+        ("--claude-ledger", "claude-ledger"),
         ("--prices", "prices"),
         ("--store", "store"),
     ] {
@@ -170,6 +192,25 @@ fn options(s: &impl System, argv: &[OsString]) -> Result<Options, Failure> {
     };
     let default_work = s.work_root().to_string_lossy().into_owned();
     let default_platforms = s.platforms_root().to_string_lossy().into_owned();
+    let adhoc_explicit = !adhoc_dirs.is_empty();
+    let env_adhoc = variable(s, "AP_ADHOC_DIR");
+    let adhoc_dirs = if adhoc_explicit {
+        adhoc_dirs
+    } else if let Some(d) = env_adhoc {
+        vec![d]
+    } else {
+        vec![]
+    };
+    let adhoc_explicit = adhoc_explicit || !adhoc_dirs.is_empty();
+    let vertex_ledger = once
+        .remove("--vertex-ledger")
+        .or_else(|| variable(s, "AP_VERTEX_LEDGER"));
+    let claude_ledger = once
+        .remove("--claude-ledger")
+        .or_else(|| variable(s, "AP_CLAUDE_LEDGER"));
+    let no_checks = no_checks
+        || variable(s, "AP_MEASURE_SKIP_CHECKS")
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     Ok(Options {
         since,
         accounts,
@@ -181,6 +222,11 @@ fn options(s: &impl System, argv: &[OsString]) -> Result<Options, Failure> {
         } else {
             stage_dirs
         },
+        adhoc_dirs,
+        adhoc_explicit,
+        vertex_ledger,
+        claude_ledger,
+        no_checks,
         rates,
         store: once.remove("--store"),
     })
@@ -983,6 +1029,18 @@ struct Run {
     ended_at: Option<String>,
     /// The intent whose `lead_session` this run's session is, for an `agy` Lead's run (R3).
     lead_of: Option<String>,
+    /// Explicit reasoning effort (`low`, `medium`, `high`) from sidecar/metadata.
+    effort: Option<String>,
+    /// Correlation trace id (`work@54`).
+    trace_id: Option<String>,
+    /// Authoritative settled USD in micros (`work@54`, from batch ledgers).
+    settled_usd_micros: Option<i64>,
+    /// Explicit duration in whole seconds when provided by sidecar/ledger.
+    duration_seconds: Option<i64>,
+    /// Explicit end state (`ok`, `failed`, `partial`) when provided by sidecar/ledger.
+    end_state: Option<String>,
+    /// When true, request id uses `measure-batch-<sha256[:32]>`.
+    is_batch: bool,
 }
 
 fn under(path: &str, root: &str) -> bool {
@@ -1051,20 +1109,65 @@ fn micros_priced(model: Option<&str>, tok: &[u64; KINDS], rates: &Rates) -> Opti
     Some(sum.round() as i64)
 }
 
-/// Prices a model call in micro-USD; when the model has no row in `rates` and tokens are non-zero,
-/// increments `unpriced[model]` and returns 0.
+/// Extracts reasoning effort from an explicit sidecar field or a model suffix (`-low|-medium|-high`).
+fn effort_of(explicit: Option<&str>, model: &str) -> Option<String> {
+    if let Some(e) = explicit.filter(|e| !e.is_empty()) {
+        return Some(cut(e, 20));
+    }
+    for suffix in ["low", "medium", "high"] {
+        if model
+            .strip_suffix(suffix)
+            .is_some_and(|base| base.ends_with('-'))
+        {
+            return Some(suffix.to_owned());
+        }
+    }
+    None
+}
+
+/// Strips `-low|-medium|-high` suffix if present, returning the base model name.
+fn base_model_of(model: &str) -> Option<&str> {
+    for suffix in ["-low", "-medium", "-high"] {
+        if let Some(base) = model.strip_suffix(suffix)
+            && !base.is_empty()
+        {
+            return Some(base);
+        }
+    }
+    None
+}
+
+/// Prices a model call in micro-USD; when the model has no row in `rates` (or prices at $0) and
+/// tokens are non-zero, increments `unpriced[model]`, emits a base-model fallback warning if a
+/// matching base model exists, and returns 0.
 fn price_or_track(
     model: Option<&str>,
     tok: &[u64; KINDS],
     rates: &Rates,
     unpriced: &mut BTreeMap<String, u64>,
 ) -> i64 {
+    let has_tokens = tok.iter().any(|&n| n > 0);
     match micros_priced(model, tok, rates) {
-        Some(usd) => usd,
+        Some(usd) if usd > 0 || !has_tokens => usd,
+        Some(_) => {
+            let name = model.filter(|m| !m.is_empty()).unwrap_or("unknown");
+            *unpriced.entry(name.to_owned()).or_default() += 1;
+            0
+        }
         None => {
-            if tok.iter().any(|&n| n > 0) {
+            if has_tokens {
                 let name = model.filter(|m| !m.is_empty()).unwrap_or("unknown");
-                *unpriced.entry(name.to_owned()).or_default() += 1;
+                let count = unpriced.entry(name.to_owned()).or_default();
+                if *count == 0
+                    && let Some(base) = base_model_of(name)
+                    && rates.contains_key(base)
+                {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "measure: unpriced_exact_model: {name} (base {base} exists in prices.tsv)"
+                    );
+                }
+                *count += 1;
             }
             0
         }
@@ -1573,6 +1676,8 @@ struct AgyLine {
     cache_read_tokens: Option<Value>,
     #[serde(default)]
     output_tokens: Option<Value>,
+    #[serde(default)]
+    tool_calls: Option<Vec<Value>>,
 }
 /// A token count of a transcript line: a whole number or its decimal text; an absent member is 0.
 fn agy_count(v: Option<&Value>) -> Option<u64> {
@@ -1632,25 +1737,33 @@ fn agy_subagents_from_line(line: &AgyLine) -> Vec<String> {
     out
 }
 #[derive(Default)]
+struct AgyConvData {
+    account: String,
+    calls: Vec<AgyCall>,
+    days: BTreeMap<String, (Counts, u64)>,
+}
+#[derive(Default)]
 struct AgyRead {
-    /// By Lead conversation: the account directory's last component and the calls.
-    conversations: BTreeMap<String, (String, Vec<AgyCall>)>,
-    /// By discovered subagent conversation: the account directory's last component, parent Lead's intent, and the calls.
-    subagents: BTreeMap<String, (String, String, Vec<AgyCall>)>,
+    /// By Lead conversation: the account directory's last component, calls, and per-day tool/refusal counts.
+    conversations: BTreeMap<String, AgyConvData>,
+    /// By discovered subagent conversation: parent Lead's intent and its `AgyConvData`.
+    subagents: BTreeMap<String, (String, AgyConvData)>,
     read: u64,
     missing: u64,
     unreadable: u64,
     unreadable_lines: u64,
 }
 /// Reads one `agy` conversation transcript from the first account (by path) that holds it when modified
-/// at or after `since_epoch`. Returns `(account_name, calls, discovered_subagent_ids)` when read.
+/// at or after `since_epoch`. Returns `(data, discovered_subagent_ids)` when read.
 fn read_agy_transcript(
     accounts: &[PathBuf],
     conversation: &str,
     since_epoch: u64,
+    since: &str,
+    domain_clis: &DomainClis,
     count_missing: bool,
     r: &mut AgyRead,
-) -> Option<(String, Vec<AgyCall>, Vec<String>)> {
+) -> Option<(AgyConvData, Vec<String>)> {
     for account in accounts {
         let path = agy_transcript(account, conversation);
         let Ok(meta) = std::fs::metadata(&path) else {
@@ -1668,6 +1781,7 @@ fn read_agy_transcript(
         };
         r.read += 1;
         let (mut calls, mut subs, mut bad) = (vec![], vec![], 0);
+        let mut days: BTreeMap<String, (Counts, u64)> = BTreeMap::new();
         for raw in String::from_utf8_lossy(&bytes).lines() {
             if raw.trim().is_empty() {
                 continue;
@@ -1676,10 +1790,38 @@ fn read_agy_transcript(
                 bad += 1;
                 continue;
             };
+            let day = line
+                .created_at
+                .as_ref()
+                .and_then(Value::as_str)
+                .and_then(parse_rfc3339)
+                .map(|t| utc(t)[..10].to_owned());
             match agy_call_from_line(&line) {
                 Ok(Some(call)) => calls.push(call),
                 Ok(None) => {}
                 Err(()) => bad += 1,
+            }
+            if let Some(ref d) = day
+                && d.as_str() >= since
+            {
+                if let Some(tool_calls) = line.tool_calls.as_ref() {
+                    let entry = days.entry(d.clone()).or_default();
+                    for tc in tool_calls {
+                        let Some(name) = tc.get("name").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        let args = tc.get("args").unwrap_or(&Value::Null);
+                        entry.0.add(of_agy_tool(name, args, domain_clis));
+                    }
+                }
+                if line.kind.as_ref().and_then(Value::as_str) == Some("GENERIC")
+                    && let Some(text) = line.content.as_ref().and_then(Value::as_str)
+                {
+                    let n: u64 = refusals(text).values().sum();
+                    if n > 0 {
+                        days.entry(d.clone()).or_default().1 += n;
+                    }
+                }
             }
             subs.extend(agy_subagents_from_line(&line));
         }
@@ -1690,7 +1832,14 @@ fn read_agy_transcript(
         let name = (account.file_name())
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        return Some((name, calls, subs));
+        return Some((
+            AgyConvData {
+                account: name,
+                calls,
+                days,
+            },
+            subs,
+        ));
     }
     if count_missing {
         r.missing += 1;
@@ -1702,11 +1851,17 @@ fn read_agy_transcript(
 /// (by path) that holds its transcript when modified at or after `since_epoch`, then follows validated
 /// `invoke_subagent` `conversationId`s breadth-first (deduplicated; skipping staged, Lead, and academy ids).
 /// No unreferenced conversation is opened.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "passes policy, window, and counting context without adding a single-use struct"
+)]
 fn read_agy_leads(
     accounts: &[PathBuf],
     leads: &BTreeMap<String, String>,
     staged: &BTreeSet<&str>,
     since_epoch: u64,
+    since: &str,
+    domain_clis: &DomainClis,
     include_academy: bool,
     skipped: &mut u64,
 ) -> AgyRead {
@@ -1724,12 +1879,18 @@ fn read_agy_leads(
             *skipped += 1;
             continue;
         }
-        let Some((name, calls, subs)) =
-            read_agy_transcript(accounts, conversation, since_epoch, false, &mut r)
-        else {
+        let Some((data, subs)) = read_agy_transcript(
+            accounts,
+            conversation,
+            since_epoch,
+            since,
+            domain_clis,
+            false,
+            &mut r,
+        ) else {
             continue;
         };
-        r.conversations.insert(conversation.clone(), (name, calls));
+        r.conversations.insert(conversation.clone(), data);
         for sub in subs {
             if staged.contains(sub.as_str())
                 || leads.contains_key(&sub)
@@ -1745,13 +1906,18 @@ fn read_agy_leads(
         }
     }
     while let Some((sub_conv, parent_intent)) = pending.pop_front() {
-        let Some((name, calls, nested)) =
-            read_agy_transcript(accounts, &sub_conv, since_epoch, true, &mut r)
-        else {
+        let Some((data, nested)) = read_agy_transcript(
+            accounts,
+            &sub_conv,
+            since_epoch,
+            since,
+            domain_clis,
+            true,
+            &mut r,
+        ) else {
             continue;
         };
-        r.subagents
-            .insert(sub_conv, (name, parent_intent.clone(), calls));
+        r.subagents.insert(sub_conv, (parent_intent.clone(), data));
         for child in nested {
             if staged.contains(child.as_str())
                 || leads.contains_key(&child)
@@ -1771,10 +1937,9 @@ fn read_agy_leads(
 fn insert_agy_run(
     p: &mut Pass<'_>,
     conversation: String,
-    account: String,
     role: &str,
     lead_of: Option<String>,
-    calls: Vec<AgyCall>,
+    data: AgyConvData,
 ) {
     let key = Key::Session(conversation.clone());
     if p.runs.contains_key(&key) {
@@ -1784,11 +1949,11 @@ fn insert_agy_run(
         runtime: RUNTIME_AGY.to_owned(),
         session: conversation,
         role: role.to_owned(),
-        account,
+        account: data.account,
         lead_of,
         ..Run::default()
     };
-    for (ts, model, tok) in calls {
+    for (ts, model, tok) in data.calls {
         let day = ts[..10].to_owned();
         if day.as_str() < p.o.since.as_str() {
             continue;
@@ -1800,6 +1965,16 @@ fn insert_agy_run(
         d.messages += 1;
         d.usd_micros += usd;
     }
+    for (day, (counts, ref_n)) in data.days {
+        if day.as_str() < p.o.since.as_str() {
+            continue;
+        }
+        if counts != Counts::default() || ref_n > 0 {
+            let d = run.days.entry(day).or_default();
+            d.counts.add(counts);
+            d.refusals += ref_n;
+        }
+    }
     if !run.messages.is_empty() {
         p.runs.insert(key, run);
     }
@@ -1808,19 +1983,514 @@ fn insert_agy_run(
 /// runtime `agy`, role `lead` (or `subagent`), linked to the Lead's intent, one message per call of a day
 /// at or after `--since`.
 fn add_agy_leads(p: &mut Pass<'_>, agy: AgyRead, leads: &BTreeMap<String, String>) {
-    for (conversation, (account, calls)) in agy.conversations {
+    for (conversation, data) in agy.conversations {
         let lead_of = leads.get(&conversation).cloned();
-        insert_agy_run(p, conversation, account, LEAD, lead_of, calls);
+        insert_agy_run(p, conversation, LEAD, lead_of, data);
     }
-    for (conversation, (account, parent_intent, calls)) in agy.subagents {
-        insert_agy_run(
-            p,
-            conversation,
+    for (conversation, (parent_intent, data)) in agy.subagents {
+        insert_agy_run(p, conversation, SUBAGENT, Some(parent_intent), data);
+    }
+}
+
+// Adhoc sidecar runs and Vertex / Claude batch ledgers (`work@54` zero-schema telemetry).
+
+fn infer_runtime(model: &str) -> &'static str {
+    if model.starts_with("gemini-") {
+        "agy"
+    } else if model.starts_with("claude-") || matches!(model, "opus" | "sonnet" | "haiku") {
+        "claude"
+    } else if model.starts_with("gpt-") {
+        "codex"
+    } else {
+        "adhoc"
+    }
+}
+
+/// Extracts numeric token totals from an AGY stream JSONL `event: "result"` line.
+/// Never stores or returns prompt, response, thinking, or command text.
+fn read_usage_from_log(log_path: &str) -> (bool, [u64; KINDS]) {
+    if log_path.is_empty() {
+        return (false, [0; KINDS]);
+    }
+    let Ok(bytes) = std::fs::read(log_path) else {
+        return (false, [0; KINDS]);
+    };
+    let mut found = false;
+    let mut tok = [0u64; KINDS];
+    for raw in String::from_utf8_lossy(&bytes).lines() {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(raw) else {
+            continue;
+        };
+        if v.get("event").and_then(Value::as_str) != Some("result") {
+            continue;
+        }
+        let Some(u) = v
+            .get("result")
+            .and_then(|r| r.get("usage"))
+            .and_then(Value::as_object)
+        else {
+            continue;
+        };
+        let get = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
+        tok[0] = get("input_tokens");
+        tok[1] = get("output_tokens");
+        tok[2] = get("cache_read_tokens");
+        tok[3] = get("cache_creation_input_tokens");
+        found = true;
+    }
+    (found, tok)
+}
+
+struct ExtraRun {
+    key: Key,
+    runtime: String,
+    session: String,
+    role: String,
+    model: String,
+    account: String,
+    started_at: String,
+    ended_at: String,
+    duration_seconds: Option<i64>,
+    end_state: Option<String>,
+    effort: Option<String>,
+    trace_id: Option<String>,
+    settled_usd_micros: Option<i64>,
+    priced: bool,
+    messages: u64,
+    tokens: [u64; KINDS],
+    has_tokens: bool,
+    is_batch: bool,
+    stage_read: bool,
+}
+
+fn read_adhoc_runs(dirs: &[String], since: &str) -> Vec<ExtraRun> {
+    let mut files = vec![];
+    let mut skipped = 0u64;
+    for d in dirs {
+        stage_walk(Path::new(d), 0, Some(1), true, &mut files, &mut skipped);
+    }
+    let mut seen = BTreeSet::new();
+    files.retain(|p| seen.insert(std::fs::canonicalize(p).unwrap_or_else(|_| p.clone())));
+    files.sort();
+    let mut out = vec![];
+    for f in files {
+        let Ok(bytes) = std::fs::read(&f) else {
+            continue;
+        };
+        let Ok(Value::Object(o)) = serde_json::from_str::<Value>(&String::from_utf8_lossy(&bytes))
+        else {
+            continue;
+        };
+        let text = |k: &str| {
+            o.get(k)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        let started_raw = text("started_at")
+            .or_else(|| text("start"))
+            .unwrap_or_default();
+        let ended_raw = text("ended_at")
+            .or_else(|| text("end"))
+            .unwrap_or_else(|| started_raw.clone());
+        let ts = if ended_raw.len() >= 10 {
+            ended_raw.as_str()
+        } else if started_raw.len() >= 10 {
+            started_raw.as_str()
+        } else {
+            continue;
+        };
+        if &ts[..10] < since {
+            continue;
+        }
+        let started_at = if started_raw.len() >= 19 {
+            second(&started_raw)
+        } else {
+            second(ts)
+        };
+        let mut ended_at = if ended_raw.len() >= 19 {
+            second(&ended_raw)
+        } else {
+            started_at.clone()
+        };
+        if ended_at < started_at {
+            ended_at = started_at.clone();
+        }
+        let duration_seconds = o
+            .get("duration_seconds")
+            .and_then(Value::as_i64)
+            .filter(|&d| d >= 0)
+            .or_else(|| {
+                let s = parse_rfc3339(&started_at)?;
+                let e = parse_rfc3339(&ended_at)?;
+                i64::try_from(e.saturating_sub(s)).ok()
+            });
+        let model = text("model").unwrap_or_else(|| "unknown".to_owned());
+        let runtime = text("runtime").unwrap_or_else(|| infer_runtime(&model).to_owned());
+        let role = text("role").unwrap_or_else(|| "adhoc".to_owned());
+        let trace_id = text("trace_id");
+        let path_str = f.to_string_lossy().into_owned();
+        let session = text("session")
+            .or_else(|| trace_id.clone())
+            .unwrap_or_else(|| format!("adhoc-{}", &hex32(&runtime, "", &path_str)[..16]));
+        let account = text("account")
+            .and_then(|a| {
+                Path::new(&a)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_default();
+        let effort = effort_of(text("effort").as_deref(), &model);
+        let end_state = text("end_state").or_else(|| text("state")).or_else(|| {
+            o.get("exit_code")
+                .and_then(Value::as_i64)
+                .map(|c| if c == 0 { "ok" } else { "failed" }.to_owned())
+        });
+        let tok_obj = o.get("tokens").and_then(Value::as_object);
+        let (has_tokens, tokens) = if let Some(t) = tok_obj {
+            let get = |k: &str| t.get(k).and_then(Value::as_u64).unwrap_or(0);
+            (
+                true,
+                [
+                    get("input"),
+                    get("output"),
+                    get("cache_read"),
+                    get("cache_creation"),
+                    0,
+                ],
+            )
+        } else if let Some(lp) = text("log_path") {
+            read_usage_from_log(&lp)
+        } else {
+            (false, [0; KINDS])
+        };
+        let settled_usd_micros = o.get("settled_usd_micros").and_then(Value::as_i64);
+        out.push(ExtraRun {
+            key: Key::Record(path_str),
+            runtime,
+            session,
+            role,
+            model,
             account,
-            SUBAGENT,
-            Some(parent_intent),
-            calls,
-        );
+            started_at,
+            ended_at,
+            duration_seconds,
+            end_state,
+            effort,
+            trace_id,
+            settled_usd_micros,
+            priced: true,
+            messages: 1,
+            tokens,
+            has_tokens,
+            is_batch: false,
+            stage_read: true,
+        });
+    }
+    out
+}
+
+fn read_vertex_ledger(path: &Path, since: &str) -> Vec<ExtraRun> {
+    let Ok(bytes) = std::fs::read(path) else {
+        return vec![];
+    };
+    let mut starts: BTreeMap<String, String> = BTreeMap::new();
+    let mut settles: BTreeMap<String, serde_json::Map<String, Value>> = BTreeMap::new();
+    for raw in String::from_utf8_lossy(&bytes).lines() {
+        let Ok(Value::Object(o)) = serde_json::from_str::<Value>(raw) else {
+            continue;
+        };
+        let Some(rid) = o
+            .get("rid")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        match o.get("event").and_then(Value::as_str) {
+            Some("reserve" | "submitted") => {
+                if let Some(at) = o
+                    .get("at")
+                    .and_then(Value::as_str)
+                    .filter(|s| s.len() >= 19)
+                {
+                    let e = starts
+                        .entry(rid.to_owned())
+                        .or_insert_with(|| at.to_owned());
+                    if at < e.as_str() {
+                        *e = at.to_owned();
+                    }
+                }
+            }
+            Some("settle" | "settled") => {
+                settles.insert(rid.to_owned(), o);
+            }
+            _ => {}
+        }
+    }
+    let mut out = vec![];
+    for (rid, o) in settles {
+        let Some(ended_raw) = o
+            .get("at")
+            .and_then(Value::as_str)
+            .filter(|s| s.len() >= 10)
+        else {
+            continue;
+        };
+        if &ended_raw[..10] < since {
+            continue;
+        }
+        let ended_at = if ended_raw.len() >= 19 {
+            second(ended_raw)
+        } else {
+            second(&format!("{}T00:00:00Z", &ended_raw[..10]))
+        };
+        let started_at = starts
+            .get(&rid)
+            .map(|s| second(s))
+            .unwrap_or_else(|| ended_at.clone());
+        let duration_seconds = parse_rfc3339(&started_at)
+            .zip(parse_rfc3339(&ended_at))
+            .and_then(|(s, e)| i64::try_from(e.saturating_sub(s)).ok());
+        let base_model = o
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unknown");
+        let location = o
+            .get("location")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let model = match location {
+            Some(loc) if !base_model.contains('@') => format!("{base_model}@{loc}"),
+            _ => base_model.to_owned(),
+        };
+        let tok_obj = o.get("tokens").and_then(Value::as_object);
+        let get_tok = |k: &str| {
+            tok_obj
+                .and_then(|t| t.get(k))
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+        };
+        let tokens = [
+            get_tok("input"),
+            get_tok("output"),
+            get_tok("cache_read"),
+            get_tok("cache_write").max(get_tok("cache_creation")),
+            0,
+        ];
+        let has_tokens = tok_obj.is_some();
+        let usd_micros = o.get("usd_micros").and_then(Value::as_i64).unwrap_or(0);
+        let priced = o.get("priced").and_then(Value::as_bool).unwrap_or(true);
+        let requests = o
+            .get("requests")
+            .and_then(Value::as_u64)
+            .unwrap_or(1)
+            .max(1);
+        let trace_id = o
+            .get("trace_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&rid)
+            .to_owned();
+        out.push(ExtraRun {
+            key: Key::Session(rid.clone()),
+            runtime: "batch-vertex".to_owned(),
+            session: rid,
+            role: "batch".to_owned(),
+            model,
+            account: String::new(),
+            started_at,
+            ended_at,
+            duration_seconds,
+            end_state: Some("ok".to_owned()),
+            effort: None,
+            trace_id: Some(trace_id),
+            settled_usd_micros: Some(usd_micros),
+            priced,
+            messages: requests,
+            tokens,
+            has_tokens,
+            is_batch: true,
+            stage_read: false,
+        });
+    }
+    out
+}
+
+fn read_claude_ledger(path: &Path, since: &str) -> Vec<ExtraRun> {
+    let Ok(bytes) = std::fs::read(path) else {
+        return vec![];
+    };
+    let mut meta: BTreeMap<String, serde_json::Map<String, Value>> = BTreeMap::new();
+    let mut ended: BTreeMap<String, serde_json::Map<String, Value>> = BTreeMap::new();
+    for raw in String::from_utf8_lossy(&bytes).lines() {
+        let Ok(Value::Object(o)) = serde_json::from_str::<Value>(raw) else {
+            continue;
+        };
+        let Some(bid) = o
+            .get("batch_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        match o.get("processing_status").and_then(Value::as_str) {
+            Some("ended") => {
+                ended.insert(bid.to_owned(), o);
+            }
+            Some(_) => {
+                meta.insert(bid.to_owned(), o);
+            }
+            None => {
+                meta.entry(bid.to_owned()).or_insert(o);
+            }
+        }
+    }
+    let mut out = vec![];
+    for (bid, o) in ended {
+        let Some(ended_raw) = o
+            .get("settled_at")
+            .or_else(|| o.get("ended_at"))
+            .and_then(Value::as_str)
+            .filter(|s| s.len() >= 10)
+        else {
+            continue;
+        };
+        if &ended_raw[..10] < since {
+            continue;
+        }
+        let m = meta.get(&bid);
+        let ended_at = if ended_raw.len() >= 19 {
+            second(ended_raw)
+        } else {
+            second(&format!("{}T00:00:00Z", &ended_raw[..10]))
+        };
+        let started_at = m
+            .and_then(|mm| mm.get("started_at"))
+            .and_then(Value::as_str)
+            .filter(|s| s.len() >= 19)
+            .map(second)
+            .unwrap_or_else(|| ended_at.clone());
+        let duration_seconds = parse_rfc3339(&started_at)
+            .zip(parse_rfc3339(&ended_at))
+            .and_then(|(s, e)| i64::try_from(e.saturating_sub(s)).ok());
+        let job = m
+            .and_then(|mm| mm.get("job"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("batch");
+        let model = o
+            .get("model")
+            .or_else(|| m.and_then(|mm| mm.get("model")))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("claude-batch-{job}"));
+        let requests = m
+            .and_then(|mm| mm.get("requests"))
+            .and_then(Value::as_u64)
+            .unwrap_or(1)
+            .max(1);
+        let settled_usd = o
+            .get("settled_usd")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.0);
+        let usd_micros = (settled_usd * 1_000_000.0).round() as i64;
+        let end_state = o.get("counts").and_then(Value::as_object).map(|c| {
+            let get = |k: &str| c.get(k).and_then(Value::as_u64).unwrap_or(0);
+            if get("errored") == 0 && get("expired") == 0 {
+                "ok"
+            } else if get("succeeded") == 0 {
+                "failed"
+            } else {
+                "partial"
+            }
+            .to_owned()
+        });
+        let trace_id = o
+            .get("trace_id")
+            .or_else(|| m.and_then(|mm| mm.get("trace_id")))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&bid)
+            .to_owned();
+        out.push(ExtraRun {
+            key: Key::Session(bid.clone()),
+            runtime: "batch-claude".to_owned(),
+            session: bid,
+            role: "batch".to_owned(),
+            model,
+            account: String::new(),
+            started_at,
+            ended_at,
+            duration_seconds,
+            end_state,
+            effort: None,
+            trace_id: Some(trace_id),
+            settled_usd_micros: Some(usd_micros),
+            priced: true,
+            messages: requests,
+            tokens: [0; KINDS],
+            has_tokens: false,
+            is_batch: true,
+            stage_read: false,
+        });
+    }
+    out
+}
+
+fn add_extra_runs(p: &mut Pass<'_>, extras: Vec<ExtraRun>) {
+    for er in extras {
+        if p.runs.contains_key(&er.key) {
+            continue;
+        }
+        let day = er.ended_at[..10].to_owned();
+        if day.as_str() < p.o.since.as_str() {
+            continue;
+        }
+        let usd = if let Some(settled) = er.settled_usd_micros {
+            if !er.priced || (settled == 0 && er.tokens.iter().any(|&n| n > 0)) {
+                *p.unpriced_models.entry(er.model.clone()).or_default() += 1;
+            }
+            settled
+        } else {
+            price_or_track(
+                Some(&er.model),
+                &er.tokens,
+                &p.o.rates,
+                &mut p.unpriced_models,
+            )
+        };
+        let mut run = Run {
+            runtime: er.runtime,
+            session: er.session,
+            role: er.role,
+            account: er.account,
+            stage_read: er.stage_read,
+            started_at: Some(er.started_at.clone()),
+            ended_at: Some(er.ended_at),
+            effort: er.effort,
+            trace_id: er.trace_id,
+            settled_usd_micros: er.settled_usd_micros,
+            duration_seconds: er.duration_seconds,
+            end_state: er.end_state,
+            is_batch: er.is_batch,
+            ..Run::default()
+        };
+        if er.has_tokens || er.messages > 0 {
+            run.messages.push((er.started_at, er.tokens));
+            *run.models.entry(er.model).or_default() += er.messages.max(1);
+        }
+        let d = run.days.entry(day).or_default();
+        d.messages += er.messages;
+        d.usd_micros += usd;
+        p.runs.insert(er.key, run);
     }
 }
 
@@ -1833,10 +2503,57 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
         .map_or(0, |d| d.as_secs());
     let since_epoch = day_start(&o.since).unwrap_or(0);
     let st = o.store.as_deref();
+    let default_work = s.work_root();
+    let default_work = default_work.to_string_lossy();
+    let live_host = o.store.is_none()
+        && o.default_accounts
+        && o.work_root.trim_end_matches('/') == default_work.trim_end_matches('/');
+    let adhoc_dirs: Vec<String> = if o.adhoc_explicit {
+        o.adhoc_dirs.clone()
+    } else if live_host {
+        vec![ADHOC_DIR.to_owned()]
+    } else {
+        vec![]
+    };
+    let vertex_path = o
+        .vertex_ledger
+        .clone()
+        .or_else(|| live_host.then(|| VERTEX_LEDGER.to_owned()));
+    let claude_path = o
+        .claude_ledger
+        .clone()
+        .or_else(|| live_host.then(|| CLAUDE_LEDGER.to_owned()));
+    let mut extras = read_adhoc_runs(&adhoc_dirs, &o.since);
+    if let Some(vp) = vertex_path.as_deref() {
+        extras.extend(read_vertex_ledger(Path::new(vp), &o.since));
+    }
+    if let Some(cp) = claude_path.as_deref() {
+        extras.extend(read_claude_ledger(Path::new(cp), &o.since));
+    }
     // The reads of the store come before any effect: a failed one ends the pass with nothing applied.
-    let found = store::search_bulk_timed(s, st, "run", vec![json!({"in": ["runtime", RUNTIMES]})])?;
+    let mut found =
+        store::search_bulk_timed(s, st, "run", vec![json!({"in": ["runtime", RUNTIMES]})])?;
+    if !extras.is_empty() {
+        let extra_found = store::search_bulk_timed(
+            s,
+            st,
+            "run",
+            vec![json!({"in": ["runtime", EXTRA_RUNTIMES]})],
+        )?;
+        found.extend(extra_found);
+    }
     let intents = store::search_every_where(s, st, "intent", None, store::PAGE)?.0;
-    let mut checks_store = checks::read_store(s, st)?;
+    let mut checks_store = if o.no_checks {
+        checks::ChecksStore {
+            latest_local_end: None,
+            known_external_ids: BTreeSet::new(),
+            repositories: vec![],
+            held_by_external_id: BTreeMap::new(),
+            held_local: BTreeSet::new(),
+        }
+    } else {
+        checks::read_store(s, st)?
+    };
     let include_academy = variable(s, "AP_MEASURE_INCLUDE_ACADEMY")
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let (domain_clis, domain_clis_sha256, agy_accounts) = load_policy(s);
@@ -1859,6 +2576,8 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
         &leads,
         &staged,
         since_epoch,
+        &o.since,
+        &domain_clis,
         include_academy,
         &mut skipped,
     );
@@ -1876,6 +2595,7 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
     let (agy_read, agy_missing, agy_unreadable) = (agy.read, agy.missing, agy.unreadable);
     let mut p = assemble(&o, include_academy, read, stages, now);
     add_agy_leads(&mut p, agy, &leads);
+    add_extra_runs(&mut p, extras);
     let stage_by_path: BTreeMap<String, usize> = p
         .stages
         .iter()
@@ -1966,11 +2686,25 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
                                 .sum()
                         };
                         let stored = |name: &str| f[name].as_u64().unwrap_or(0);
-                        let x = json!({"run": id("run", k), "ended_at": last,
+                        let mut x = json!({"run": id("run", k), "ended_at": last,
                             "input_tokens": stored("input_tokens") + sum(&[0]),
                             "cache_read_tokens": stored("cache_read_tokens") + sum(&[2]),
                             "cache_write_tokens": stored("cache_write_tokens") + sum(&[3, 4]),
                             "output_tokens": stored("output_tokens") + sum(&[1])});
+                        let ext_model = run
+                            .models
+                            .iter()
+                            .filter(|(m, _)| m.as_str() != SYNTHETIC)
+                            .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
+                            .map(|(m, _)| m.as_str())
+                            .or_else(|| f["model"].as_str())
+                            .unwrap_or_default();
+                        if let Some(eff) = effort_of(run.effort.as_deref(), ext_model) {
+                            x["effort"] = json!(eff);
+                        }
+                        if let Some(settled) = run.settled_usd_micros {
+                            x["settled_usd_micros"] = json!(settled);
+                        }
                         let rid = format!("measure-{base}-x-{}", hex16(&x));
                         match store::unit_action(s, st, &actor, "extend_session", rid, x) {
                             Ok(a) if a.outcome == "applied" => {
@@ -2053,20 +2787,39 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
                     {
                         x["duration_seconds"] = json!(secs);
                     }
+                } else if !stage.is_some_and(|st| run.stage_read && st.state == "running") {
+                    if let Some(es) = run.end_state.as_deref().filter(|s| !s.is_empty()) {
+                        x["end_state"] = json!(cut(es, 40));
+                    }
+                    let dur = run.duration_seconds.or_else(|| {
+                        let start = parse_rfc3339(&first)?;
+                        let end = parse_rfc3339(&last)?;
+                        i64::try_from(end.saturating_sub(start)).ok()
+                    });
+                    if let Some(secs) = dur {
+                        x["duration_seconds"] = json!(secs);
+                    }
+                }
+                if let Some(eff) = effort_of(run.effort.as_deref(), &model) {
+                    x["effort"] = json!(eff);
+                }
+                if let Some(settled) = run.settled_usd_micros {
+                    x["settled_usd_micros"] = json!(settled);
+                }
+                if let Some(tid) = run.trace_id.as_deref().filter(|s| !s.is_empty()) {
+                    x["trace_id"] = json!(cut(tid, 128));
                 }
                 if let Some(i) =
                     (run.lead_of.clone()).or_else(|| intent_of(&intents, &run.cwd, &run.session))
                 {
                     x["intent"] = id("intent", &i);
                 }
-                match store::unit_action(
-                    s,
-                    st,
-                    &actor,
-                    "record_session",
-                    format!("measure-{base}"),
-                    x,
-                ) {
+                let rid = if run.is_batch {
+                    format!("measure-batch-{base}")
+                } else {
+                    format!("measure-{base}")
+                };
+                match store::unit_action(s, st, &actor, "record_session", rid, x) {
                     Ok(a) => match a.made("run") {
                         Some(made) => {
                             t.recorded += u64::from(a.outcome == "applied");
@@ -2110,15 +2863,26 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
             Err(_) => *t.failed.entry("measure_run".into()).or_default() += 1,
         }
     }
-    let checks_tally = checks::ingest(
-        s,
-        st,
-        &actor_session,
-        &o.since,
-        since_epoch,
-        &mut checks_store,
-        &mut t.failed,
-    );
+    let checks_tally = if o.no_checks {
+        checks::ChecksTally::default()
+    } else {
+        checks::ingest(
+            s,
+            st,
+            &actor_session,
+            &o.since,
+            since_epoch,
+            &mut checks_store,
+            &mut t.failed,
+        )
+    };
+    if !p.unpriced_models.is_empty() {
+        let _ = writeln!(
+            std::io::stderr(),
+            "measure: unpriced_models: {}",
+            serde_json::to_string(&p.unpriced_models).unwrap_or_default()
+        );
+    }
     let unchanged = found.iter().filter(|(k, _)| !changed.contains(k)).count();
     let line = json!({"at": utc(now), "since": o.since,
         "files": {"read": files, "cached": cached, "skipped_academy": skipped, "unreadable_lines": unreadable,
@@ -2127,6 +2891,7 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
         "unpriced_models": p.unpriced_models,
         "runs": {"recorded": t.recorded, "extended": t.extended, "measured": t.measured, "unchanged": unchanged},
         "checks": {"read": checks_tally.read, "recorded": checks_tally.recorded, "already_applied": checks_tally.already_applied, "unparsed": checks_tally.unparsed, "failed": checks_tally.failed},
+        "checks_breakdown": {"local_recorded": checks_tally.local_recorded, "github_runs_recorded": checks_tally.github_runs_recorded, "github_jobs_recorded": checks_tally.github_jobs_recorded, "deduped_in_pass": checks_tally.deduped_in_pass},
         "failed": t.failed});
     let status = if t.failed.is_empty() { 0 } else { 3 };
     Ok((line, status))
