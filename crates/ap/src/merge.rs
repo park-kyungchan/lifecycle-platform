@@ -166,7 +166,7 @@ fn optional_key(v: &Value, key: &str) -> Result<Option<String>, Failure> {
         return Ok(None);
     };
     if val.is_null() {
-        return Err(error("invalid_input", key));
+        return Ok(None);
     }
     let s = nonempty_text(v, key, 200)?;
     require!(!s.contains(char::is_whitespace) => "invalid_input", key);

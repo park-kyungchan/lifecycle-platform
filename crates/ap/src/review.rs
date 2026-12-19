@@ -146,7 +146,7 @@ pub(crate) fn pr(s: &mut impl System, repository: &str, number: &Value) -> Resul
             "--repo",
             repository,
             "--json",
-            "state,baseRefName,headRefOid,headRefName",
+            "state,baseRefName,headRefOid,headRefName,isCrossRepository",
         ]),
         &Value::Null,
         30_000,
@@ -1427,6 +1427,7 @@ pub(crate) fn start(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
             return Err(fail("review_head_differs", "head", p["headRefOid"].clone()));
         }
         if !names_unit(r)
+            && p["isCrossRepository"].as_bool() == Some(false)
             && let Some(head_branch) = p["headRefName"].as_str().filter(|b| !b.is_empty())
             && let Some((unit_id, intent_id)) =
                 resolve_unit_by_branch(s, r, repository, head_branch)?
@@ -1437,7 +1438,6 @@ pub(crate) fn start(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
             {
                 parameters["intent"] = intent_id;
             }
-            delegated_cap = None;
         }
     }
     let mut input = format!("{label}\n{kind}\n{head}\n{prompt_sha256}");
