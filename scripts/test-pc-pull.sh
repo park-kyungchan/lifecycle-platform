@@ -275,6 +275,97 @@ else
   bad "no engine rc=$rc err=$(cat "$t/err")"
 fi
 
+# 9. --if-stale in build mode: current binaries skip build and emit status=current.
+mkdir -p "$t/bin-stale"
+run_pull --ap-url "$t/ap-bare.git" --commit "$ap1" --bin-dir "$t/bin-stale" --state-dir "$t/state"
+rm -f -- "$FAKE_TREE_RECORD" "$FAKE_AP_RECORD"
+run_pull --ap-url "$t/ap-bare.git" --commit "$ap1" --bin-dir "$t/bin-stale" --state-dir "$t/state" --if-stale
+rc=$?
+if [[ "$rc" -eq 0 ]] && [[ ! -e "$FAKE_TREE_RECORD" ]] && [[ ! -e "$FAKE_AP_RECORD" ]] \
+  && python3 -I -B -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["status"]=="current" and d["mode"]=="build" and d["commit"]==sys.argv[2] and d["pin"]==sys.argv[3] and d["ap_sha256"]==sys.argv[4] and d["ont_sha256"]==sys.argv[5]' \
+     "$t/out" "$ap1" "$id1" "$(sha_of "$t/bin-stale/ap")" "$(sha_of "$t/bin-stale/ont")"; then
+  ok "--if-stale skips build when ap and ont are already current"
+else
+  bad "--if-stale current rc=$rc out=$(cat "$t/out") err=$(cat "$t/err")"
+fi
+
+# 10. --if-stale in build mode: stale binaries pull and install origin/main tip (ap2, id2).
+run_pull --ap-url "$t/ap-bare.git" --bin-dir "$t/bin-stale" --state-dir "$t/state" --if-stale
+rc=$?
+if [[ "$rc" -eq 0 ]] \
+  && [[ "$("$t/bin-stale/ap" --version)" == "ap 0.1.0 $ap2" ]] \
+  && [[ "$("$t/bin-stale/ont" --version)" == "ont 0.1.0 $id2" ]] \
+  && python3 -I -B -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["status"]=="installed" and d["mode"]=="build" and d["commit"]==sys.argv[2] and d["pin"]==sys.argv[3]' \
+     "$t/out" "$ap2" "$id2"; then
+  ok "--if-stale pulls and installs when binaries are stale"
+else
+  bad "--if-stale stale rc=$rc out=$(cat "$t/out") err=$(cat "$t/err")"
+fi
+
+# 11. Omitting --if-stale on already-current binaries still runs build normally.
+rm -f -- "$FAKE_AP_RECORD"
+FAKE_ONT_ANY=1 run_pull --ap-url "$t/ap-bare.git" --bin-dir "$t/bin-stale" --state-dir "$t/state"
+rc=$?
+if [[ "$rc" -eq 0 ]] && [[ -f "$FAKE_AP_RECORD" ]] \
+  && python3 -I -B -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["status"]=="installed" and d["mode"]=="build" and d["commit"]==sys.argv[2]' \
+     "$t/out" "$ap2"; then
+  ok "omitting --if-stale runs build normally even when current"
+else
+  bad "omit --if-stale rc=$rc out=$(cat "$t/out") err=$(cat "$t/err")"
+fi
+
+# 12. --if-stale in pair mode: matching installed digests skip install with status=current.
+mkdir -p "$t/bin-pair-stale"
+cp "$t/pair/ap" "$t/bin-pair-stale/ap"
+cp "$t/pair/ont" "$t/bin-pair-stale/ont"
+run_pull --from-dir "$t/pair" --ap-sha256 "$pair_ap_sha" --ont-sha256 "$pair_ont_sha" --bin-dir "$t/bin-pair-stale" --if-stale
+rc=$?
+if [[ "$rc" -eq 0 ]] \
+  && [[ -z "$(find "$t/bin-pair-stale" -maxdepth 1 -name '*.before-*' -print -quit)" ]] \
+  && python3 -I -B -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["status"]=="current" and d["mode"]=="pair" and d["ap_sha256"]==sys.argv[2] and d["ont_sha256"]==sys.argv[3]' \
+     "$t/out" "$pair_ap_sha" "$pair_ont_sha"; then
+  ok "--if-stale in pair mode skips install when digests match"
+else
+  bad "--if-stale pair rc=$rc out=$(cat "$t/out") err=$(cat "$t/err")"
+fi
+
+# 13. Verified install_pair prunes ont.before-<12-hex> to newest 3 (keeping current run),
+#     never deleting symlinks or non-matching names.
+mkdir -p "$t/bin-prune" "$t/prune-target"
+printf 'keep-target\n' > "$t/prune-target/file"
+printf '#!/usr/bin/env bash\necho "ap 0.1.0 %s"\n' "$ap2" > "$t/bin-prune/ap"
+printf '#!/usr/bin/env bash\necho "ont 0.1.0 %s"\n' "$id2" > "$t/bin-prune/ont"
+chmod 0755 "$t/bin-prune/ap" "$t/bin-prune/ont"
+cur_ont_sha=$(sha_of "$t/bin-prune/ont")
+for i in 1 2 3 4 5; do
+  name=$(printf 'ont.before-%012x' "$i")
+  printf 'old-%s\n' "$i" > "$t/bin-prune/$name"
+  touch -d "2026-01-01 00:0$i:00 UTC" "$t/bin-prune/$name"
+done
+ln -s "$t/prune-target/file" "$t/bin-prune/ont.before-deadbeef0000"
+printf 'nonhex\n' > "$t/bin-prune/ont.before-nothex"
+printf 'short\n' > "$t/bin-prune/ont.before-123456"
+
+run_pull --from-dir "$t/pair" --ap-sha256 "$pair_ap_sha" --ont-sha256 "$pair_ont_sha" --bin-dir "$t/bin-prune"
+rc=$?
+kept_ont=$(find "$t/bin-prune" -maxdepth 1 -type f -regextype posix-extended -regex '.*/ont\.before-[0-9a-f]{12}' | wc -l)
+if [[ "$rc" -eq 0 ]] \
+  && [[ "$kept_ont" -eq 3 ]] \
+  && [[ -f "$t/bin-prune/ont.before-${cur_ont_sha:0:12}" ]] \
+  && [[ -f "$t/bin-prune/ont.before-000000000005" ]] \
+  && [[ -f "$t/bin-prune/ont.before-000000000004" ]] \
+  && [[ ! -e "$t/bin-prune/ont.before-000000000003" ]] \
+  && [[ ! -e "$t/bin-prune/ont.before-000000000002" ]] \
+  && [[ ! -e "$t/bin-prune/ont.before-000000000001" ]] \
+  && [[ -L "$t/bin-prune/ont.before-deadbeef0000" ]] \
+  && [[ -f "$t/prune-target/file" ]] \
+  && [[ -f "$t/bin-prune/ont.before-nothex" ]] \
+  && [[ -f "$t/bin-prune/ont.before-123456" ]]; then
+  ok "install_pair prunes ont.before-<12hex> to newest 3 and leaves symlinks and non-matching files"
+else
+  bad "ont prune rc=$rc kept=$kept_ont files=$(ls "$t/bin-prune")"
+fi
+
 if [[ "$fails" -eq 0 ]]; then
   echo "test-pc-pull: PASS"
 else

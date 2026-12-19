@@ -4,16 +4,17 @@
 #
 # Modes:
 #   1. GitHub-anchored source build (default):
-#      scripts/pc-pull.sh [--ap-url <url>] [--commit <40-hex>] [--bin-dir <dir>] [--state-dir <dir>]
+#      scripts/pc-pull.sh [--ap-url <url>] [--commit <40-hex>] [--bin-dir <dir>] [--state-dir <dir>] [--if-stale]
 #      The engine is engine/ of the commit itself, named by its Git tree id (specs/ap/deliver.md R66,
 #      R70): no second clone, no fetch of another repository.
 #   2. Digest-verified pair install:
 #      scripts/pc-pull.sh --from-dir <dir> --ap-sha256 <64-hex> --ont-sha256 <64-hex>
-#                         [--bin-dir <dir>]
+#                         [--bin-dir <dir>] [--if-stale]
 set -euo pipefail
 umask 077
 
 DEFAULT_AP_URL="https://github.com/park-kyungchan/lifecycle-platform.git"
+ONT_BACKUP_KEEP=3
 
 refuse() {
   local code="$1" line="$2" msg="${3:-}"
@@ -63,6 +64,7 @@ want_ap_sha=""
 want_ont_sha=""
 seen_build_flag=0
 seen_pair_flag=0
+if_stale=0
 
 require_val() {
   local flag="$1" remaining="$2"
@@ -100,6 +102,9 @@ while [[ $# -gt 0 ]]; do
     --bin-dir)
       require_val "$1" "$#"
       bin_dir="$2"; shift 2
+      ;;
+    --if-stale)
+      if_stale=1; shift
       ;;
     *)
       refuse "invalid_args" "$LINENO" "unknown argument: $1"
@@ -142,6 +147,41 @@ cleanup() {
   fi
 }
 trap cleanup EXIT
+
+# Prune old ont.before-<12-hex> rollback backups in bin_dir, keeping the newest
+# `keep` regular files (by mtime) and never deleting `keep_current`. Symlinks
+# and non-matching names are never touched.
+prune_ont_backups() {
+  local dir="$1" keep_current="${2:-}" keep="${3:-$ONT_BACKUP_KEEP}"
+  local keep_base=""
+  if [[ -n "$keep_current" ]]; then
+    keep_base="$(basename -- "$keep_current")"
+  fi
+  local -a entries=()
+  local rec="" base="" path=""
+  while IFS= read -r -d '' rec; do
+    base="${rec#* }"
+    [[ "$base" =~ ^ont\.before-[0-9a-f]{12}$ ]] || continue
+    entries+=("$base")
+  done < <(find "$dir" -maxdepth 1 -type f -name 'ont.before-*' -printf '%T@ %f\0' 2>/dev/null | sort -z -t' ' -k1,1nr -k2,2)
+
+  local kept=0 i=0
+  for i in "${!entries[@]}"; do
+    base="${entries[$i]}"
+    path="$dir/$base"
+    if [[ -n "$keep_base" && "$base" == "$keep_base" ]]; then
+      kept=$((kept + 1))
+      continue
+    fi
+    if [[ "$kept" -lt "$keep" ]]; then
+      kept=$((kept + 1))
+      continue
+    fi
+    if [[ -f "$path" && ! -L "$path" ]]; then
+      rm -f -- "$path" 2>/dev/null || true
+    fi
+  done
+}
 
 # Atomic pair installer with .before-<sha12> backup, readback, and rollback.
 install_pair() {
@@ -256,6 +296,7 @@ install_pair() {
       fail "readback_failed" "$LINENO" "rollback incomplete"
     fi
   fi
+  prune_ont_backups "$bin_dir" "$bk_ont" "$ONT_BACKUP_KEEP"
 }
 
 if [[ "$seen_pair_flag" -eq 1 ]]; then
@@ -278,6 +319,14 @@ if [[ "$seen_pair_flag" -eq 1 ]]; then
   got_ont_sha=$(file_sha256 "$src_ont")
   if [[ "$got_ap_sha" != "$want_ap_sha" || "$got_ont_sha" != "$want_ont_sha" ]]; then
     refuse "digest_mismatch" "$LINENO" "sha256 mismatch before write"
+  fi
+  if [[ "$if_stale" -eq 1 ]] \
+    && [[ -f "$bin_dir/ap" && ! -L "$bin_dir/ap" && -f "$bin_dir/ont" && ! -L "$bin_dir/ont" ]] \
+    && [[ "$(file_sha256 "$bin_dir/ap")" == "$want_ap_sha" ]] \
+    && [[ "$(file_sha256 "$bin_dir/ont")" == "$want_ont_sha" ]]; then
+    printf '{"status":"current","mode":"pair","bin_dir":"%s","ap_sha256":"%s","ont_sha256":"%s"}\n' \
+      "$(json_escape "$bin_dir")" "$want_ap_sha" "$want_ont_sha"
+    exit 0
   fi
   install_pair "$src_ap" "$src_ont" "$want_ap_sha" "$want_ont_sha"
   printf '{"status":"installed","mode":"pair","bin_dir":"%s","ap_sha256":"%s","ont_sha256":"%s"}\n' \
@@ -341,6 +390,18 @@ if [[ -z "$tree_line" ]]; then
 fi
 pin=${tree_line#040000 tree }
 pin=${pin%$'\t'engine}
+
+if [[ "$if_stale" -eq 1 ]] \
+  && [[ -f "$bin_dir/ap" && ! -L "$bin_dir/ap" && -x "$bin_dir/ap" ]] \
+  && [[ -f "$bin_dir/ont" && ! -L "$bin_dir/ont" && -x "$bin_dir/ont" ]] \
+  && check_version "$bin_dir/ap" "ap" "$commit" \
+  && check_version "$bin_dir/ont" "ont" "$pin"; then
+  cur_ap_sha=$(file_sha256 "$bin_dir/ap")
+  cur_ont_sha=$(file_sha256 "$bin_dir/ont")
+  printf '{"status":"current","mode":"build","bin_dir":"%s","commit":"%s","pin":"%s","ap_sha256":"%s","ont_sha256":"%s"}\n' \
+    "$(json_escape "$bin_dir")" "$commit" "$pin" "$cur_ap_sha" "$cur_ont_sha"
+  exit 0
+fi
 
 BUILD_TMP=$(mktemp -d "${TMPDIR:-/tmp}/ap-pc-pull.XXXXXXXX")
 chmod 0700 -- "$BUILD_TMP"

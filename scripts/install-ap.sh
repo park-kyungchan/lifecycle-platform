@@ -3,6 +3,7 @@ set -euo pipefail
 
 INSTALL_DIR="${AP_INSTALL_DIR:-/usr/local/bin}"
 BACKUP_DIR="${AP_BACKUP_DIR:-/var/lib/agent-platform/install}"
+AP_BACKUP_KEEP=10
 # Strip trailing slashes so a symlink cannot hide behind a directory suffix.
 while [[ "$BACKUP_DIR" != / && "$BACKUP_DIR" == */ ]]; do
   BACKUP_DIR="${BACKUP_DIR%/}"
@@ -74,6 +75,45 @@ check_backup_dir_usable() {
   if [[ ! -d "$BACKUP_DIR" || -L "$BACKUP_DIR" || ! -w "$BACKUP_DIR" ]]; then
     refuse "backup_dir_unusable" "$LINENO"
   fi
+}
+
+# Prune old ap.before-<7-hex> rollback backups in BACKUP_DIR, keeping the
+# newest `keep` regular files (by mtime) and never deleting `keep_current`.
+# Symlinks and non-matching names are never touched.
+prune_ap_backups() {
+  local keep_current="${1:-}"
+  local keep="${2:-$AP_BACKUP_KEEP}"
+  local keep_base=""
+  if [[ -n "$keep_current" ]]; then
+    keep_base="$(basename -- "$keep_current")"
+  fi
+  local -a entries=()
+  local rec=""
+  local base=""
+  local path=""
+  while IFS= read -r -d '' rec; do
+    base="${rec#* }"
+    [[ "$base" =~ ^ap\.before-[0-9a-f]{7}$ ]] || continue
+    entries+=("$base")
+  done < <(find "$BACKUP_DIR" -maxdepth 1 -type f -name 'ap.before-*' -printf '%T@ %f\0' 2>/dev/null | sort -z -t' ' -k1,1nr -k2,2)
+
+  local kept=0
+  local i=0
+  for i in "${!entries[@]}"; do
+    base="${entries[$i]}"
+    path="$BACKUP_DIR/$base"
+    if [[ -n "$keep_base" && "$base" == "$keep_base" ]]; then
+      kept=$((kept + 1))
+      continue
+    fi
+    if [[ "$kept" -lt "$keep" ]]; then
+      kept=$((kept + 1))
+      continue
+    fi
+    if [[ -f "$path" && ! -L "$path" ]]; then
+      rm -f -- "$path" 2>/dev/null || true
+    fi
+  done
 }
 
 # True when the component, read as it stands (never through a link), is a
@@ -524,6 +564,7 @@ do_install() {
     fi
     refuse "installed_version_mismatch_restored" "$LINENO"
   fi
+  prune_ap_backups "$backup" "$AP_BACKUP_KEEP"
   trap - EXIT
   cleanup_worktree
   WORKTREE_DIR=""
