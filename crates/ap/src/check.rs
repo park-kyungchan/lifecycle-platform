@@ -755,9 +755,23 @@ pub(crate) fn worktree(ctx: &Ctx, dir: &str) -> Result<Tree, Failure> {
     })
 }
 
-/// Every refusal comes before any effect (R1 to R3): the arguments, the worktree, the policy.
+/// Whether the process runs inside a stage view (`specs/ap/check.md` R38, `specs/ap/door.md` R15):
+/// `ONT_ROLE` is `implementer`, `fixer` or `verifier`.
+fn stage_view() -> bool {
+    matches!(
+        std::env::var_os("ONT_ROLE")
+            .as_deref()
+            .and_then(|v| v.to_str()),
+        Some("implementer" | "fixer" | "verifier")
+    )
+}
+/// Every refusal comes before any effect (R1 to R3, R39): the arguments, a stage view's whole
+/// suite, the worktree, the policy.
 pub fn prepare(s: &impl System, argv: &[OsString]) -> Result<(Call, Tree, Option<Hosts>), Failure> {
     let call = arguments(argv)?;
+    if stage_view() && door::whole_suite(&call.command) {
+        return Err(fail("whole_suite_refused", "command", Value::Null));
+    }
     let tree = worktree(&Ctx::own(), &call.dir)?;
     let configured = match work::policy(s)? {
         Some(v) => all_hosts(&v)?,
@@ -4165,13 +4179,13 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
     ExitCode::from(u8::try_from(exit).unwrap_or(1))
 }
 /// `ap check` under `AP_DOOR` (R20): one `check` request, whatever the policy says of the PC. The
-/// door ran the command on the PC; or refused a verifier's whole check without a reason, and
+/// door ran the command on the PC; or refused it (`whole_suite_refused` / `reason_required`), and
 /// nothing runs; or the command runs here, and when the door gave the call an id, the stage's
 /// report of it goes back in one `checked` request, from which the door appends the row. Both
-/// requests carry the head R2 read before the command ran. A verifier's (`ONT_ROLE`) whole check
-/// without a reason runs nothing here whatever the door answers, unless the door ran it. A green
-/// whole check on the PC that left owed rows runs each row's `how` here once, in order, within the
-/// call's deadline, each reported in a `checked` of its own (R27).
+/// requests carry the head R2 read before the command ran. A stage view's whole-suite command
+/// runs nothing here whatever the door answers. A green whole check on the PC that left owed rows
+/// runs each row's `how` here once, in order, within the call's deadline, each reported in a
+/// `checked` of its own (R27).
 fn under_door(
     at: &Path,
     call: &Call,
@@ -4197,10 +4211,8 @@ fn under_door(
             Err(_) => ExitCode::from(4),
         }
     };
-    // The client's own gate (R20): not a boundary, the door is the gate whenever it answers.
-    let bare = std::env::var_os("ONT_ROLE").is_some_and(|r| r == "verifier")
-        && whole(&call.command)
-        && call.reason.is_none();
+    // The client's own gate (R20, R39): not a boundary, the door is the gate whenever it answers.
+    let blocked = stage_view() && door::whole_suite(&call.command);
     let (reason, id) = match ended {
         Some((door::Closing::Exit(exit), _)) => {
             return ExitCode::from(u8::try_from(exit).unwrap_or(1));
@@ -4225,10 +4237,12 @@ fn under_door(
             }
             return ExitCode::from(u8::try_from(first).unwrap_or(1));
         }
-        Some((door::Closing::Refused(code, field), _)) if code == "reason_required" => {
+        Some((door::Closing::Refused(code, field), _))
+            if code == "reason_required" || code == "whole_suite_refused" =>
+        {
             return refuse(&code, &field);
         }
-        _ if bare => return refuse("reason_required", "reason"),
+        _ if blocked => return refuse("whole_suite_refused", "command"),
         Some((door::Closing::Here(reason), id)) => (reason, id),
         Some((door::Closing::Refused(..), id)) => ("door_refused".to_owned(), id),
         Some((door::Closing::Ended(_), _)) | None => ("no_door".to_owned(), None),

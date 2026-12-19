@@ -56,6 +56,15 @@ if not isinstance(data, dict) or sys.argv[2] not in data:
     echo "$usage_line" >&2; exit 2
     ;;
 esac
+# A stage view refuses a whole-suite check (specs/ap/check.md R41) before the quarantine check, lock or build.
+case "${ONT_ROLE:-}" in
+  implementer|fixer|verifier)
+    if [ "$mode" = all ] || { [ "$mode" = test ] && [ -z "$shard" ]; }; then
+      echo "whole_suite_refused: run a partial mode instead: content, python, lint, engine, or test --shard <name>" >&2
+      exit 2
+    fi
+    ;;
+esac
 # The declared skips (ci/skips.json, specs/ap/check.md R22): a step that cannot run here appends its row's id as one
 # line to the file CHECK_SKIPS names, and the line `check: skipped <id> ...` before the last line names them. The file
 # lies in a directory of its own, so that a step under sudo appends to it too (fs.protected_regular refuses root's
