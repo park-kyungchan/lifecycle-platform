@@ -12933,7 +12933,7 @@
    ]
   },
   "upsert_automation_rule": {
-   "description": "Create or update a declarative Palantir Automate rule.",
+   "description": "Create or update a declarative Palantir Automate rule. When mode is active it supersedes any prior paused_reason/auto_paused_at text (set paused_reason=\"\" to blank it).",
    "parameters": {
     "automation_rule": {
      "type": {
@@ -13038,6 +13038,74 @@
        "ge": [
         "$cooldown_seconds",
         0
+       ]
+      }
+     ]
+    },
+    {
+     "code": "depends_on_rule_unknown",
+     "message": "depends_on_rule must name an existing automation_rule.",
+     "none": [
+      {
+       "all": [
+        {
+         "present": "$depends_on_rule"
+        },
+        {
+         "none": [
+          {
+           "exists": "$depends_on_rule"
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "code": "mode_enabled_mismatch",
+     "message": "mode must agree with enabled (active requires enabled=true; muted/paused/disabled require enabled=false).",
+     "none": [
+      {
+       "all": [
+        {
+         "present": "$mode"
+        },
+        {
+         "eq": [
+          "$mode",
+          "active"
+         ]
+        },
+        {
+         "eq": [
+          "$enabled",
+          false
+         ]
+        }
+       ]
+      },
+      {
+       "all": [
+        {
+         "present": "$mode"
+        },
+        {
+         "in": [
+          "$mode",
+          [
+           "muted",
+           "paused",
+           "disabled"
+          ]
+         ]
+        },
+        {
+         "eq": [
+          "$enabled",
+          true
+         ]
+        }
        ]
       }
      ]

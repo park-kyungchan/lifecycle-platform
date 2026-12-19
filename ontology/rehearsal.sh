@@ -760,19 +760,21 @@ apply("add_unit", "w-unit", {"unit": oid("unit", "w-u1"), "lane": "objective", "
 apply("add_unit", "w-unit-other", {"unit": oid("unit", "w-u2"), "lane": "objective", "class": "plain", "intent": intent_w,
                                    "objective": "A unit of another wave.", "wave": 4})
 
-q_user, q_lead, q_gone = oid("question", "w-q-user"), oid("question", "w-q-lead"), oid("question", "w-q-gone")
+q_user, q_lead, q_gone, q_parked = oid("question", "w-q-user"), oid("question", "w-q-lead"), oid("question", "w-q-gone"), oid("question", "w-q-parked-ok")
 apply("ask_question", "w-ask-user", {"question": q_user, "intent": intent_w, "wave": wave, "from": "rehearsal-lead", "to": "user",
                                      "class": "decision", "text": "Ship wave 3a today?", "default_answer": "No.", "due_at": utc(NOW + 600)})
 apply("ask_question", "w-ask-lead", {"question": q_lead, "wave": wave, "unit": oid("unit", "w-u1"), "from": "rehearsal-lead",
                                      "to": "design_lead", "class": "clarification", "text": "Which heading binds?"})
 apply("ask_question", "w-ask-gone", {"question": q_gone, "wave": wave, "from": "rehearsal-lead", "to": "design_lead", "class": "clarification",
                                      "text": "Lift the hold?"})
+apply("ask_question", "w-ask-parked-ok", {"question": q_parked, "wave": wave, "from": "rehearsal-lead", "to": "user", "class": "parked_act",
+                                          "text": "Lift the hold?", "command": "ap unit run w-u1", "readback": "ap status", "undo": "ap unit defer w-u1"})
 lead_refused("ask_question", "w-ask-parked", {"question": oid("question", "w-q-parked"), "from": "rehearsal-lead", "to": "user",
                                               "class": "parked_act", "text": "Run it?"}, "parked_act_unnamed")
 lead_refused("ask_question", "w-ask-nowave", {"question": oid("question", "w-q-nowave"), "wave": oid("wave", "absent"),
                                               "from": "rehearsal-lead", "to": "user", "class": "reminder", "text": "Remember."}, "wave_unknown")
 qs = fn("sql_open_questions", {}, None)
-assert [r["question"] for r in qs] == ["w-q-user", "w-q-lead", "w-q-gone"], qs
+assert [r["question"] for r in qs] == ["w-q-user", "w-q-lead", "w-q-gone", "w-q-parked-ok"], qs
 assert qs[0]["to"] == "user" and qs[0]["from"] == "rehearsal-lead" and qs[0]["wave_key"] == "rehearsal-3a", qs
 assert [r["question"] for r in fn("sql_open_questions", {"to": "design_lead"}, "dispatch")] == ["w-q-lead", "w-q-gone"]
 assert fn("sql_open_questions", {"wave": "absent"}, None) == []
@@ -781,6 +783,7 @@ lead_refused("withdraw_question", "w-withdraw-user", {"question": q_user, "reaso
 lead_refused("answer_question", "w-answer-noword", {"question": q_user, "answer": "Yes."}, "by_not_the_users_word")
 yes_word = created(apply("record_request", "w-yes", dict(req_p, kind="answer", words="Yes, ship it.")), "request")
 apply("answer_question", "w-answer-user", {"question": q_user, "answer": "Yes.", "by": yes_word})
+apply("answer_question", "w-answer-parked-ok", {"question": q_parked, "answer": "Yes.", "by": yes_word})
 lead_refused("answer_question", "w-answer-nosession", {"question": q_lead, "answer": "The second."}, "session_missing")
 apply("answer_question", "w-answer-lead", {"question": q_lead, "answer": "The second.", "session": "rehearsal-design"})
 apply("withdraw_question", "w-withdraw", {"question": q_gone, "reason": "No hold any more.", "session": "rehearsal-lead"})
@@ -812,8 +815,8 @@ lead_refused("take_wave", "w-take-done", {"wave": wave, "intent": intent_w, "ses
 w = fields(wave)
 assert w["state"] == "done" and w["lead_lease_until"] == w["ended_at"] and w["end_reason"] == "Wave 3a ended.", w
 result = fn("sql_wave_result", {"wave": "rehearsal-3a"}, None)
-assert [r["kind"] for r in result] == ["decision", "question", "question", "question", "unit", "wave"], result
-assert {r["key"] for r in result} == {"w-d1", "w-q-user", "w-q-lead", "w-q-gone", "w-u1", "rehearsal-3a"}, result
+assert [r["kind"] for r in result] == ["decision", "question", "question", "question", "question", "unit", "wave"], result
+assert {r["key"] for r in result} == {"w-d1", "w-q-user", "w-q-parked-ok", "w-q-lead", "w-q-gone", "w-u1", "rehearsal-3a"}, result
 assert next(r for r in result if r["kind"] == "wave")["state"] == "done", result
 
 # The additive properties: intent.priority by amend_intent_metadata, credit_pool pacing and floors by upsert_credit_pool.
@@ -1067,6 +1070,7 @@ def before_55(s):
         b["object_types"]["automation_rule"]["properties"].pop(prop, None)
         b["action_types"]["upsert_automation_rule"]["parameters"].pop(prop, None)
         b["action_types"]["upsert_automation_rule"]["rules"][0]["set"].pop(prop, None)
+    b["action_types"]["upsert_automation_rule"]["description"] = "Create or update a declarative Palantir Automate rule."
     b["action_types"]["upsert_automation_rule"]["submission_criteria"] = []
     for prop in ("duration_seconds", "deliver_wait_seconds", "build_seconds"):
         b["object_types"]["install"]["properties"].pop(prop, None)
@@ -2162,6 +2166,22 @@ refused(["action", "apply", "--client", "rehearsal"], "submission_criteria", now
               "session": "rehearsal-dispatch", "role": "dispatch",
               "parameters": {"automation_rule": ar55_a, "event_kind": "merge", "condition": "true",
                              "effect_action": "deliver:run", "enabled": True, "cooldown_seconds": -5}})
+refused(["action", "apply", "--client", "rehearsal"], "submission_criteria", now=tick(), failed="depends_on_rule_unknown",
+        body={"action_type": "upsert_automation_rule", "request_id": "w55-ar-unk", "agent": "rehearsal",
+              "session": "rehearsal-dispatch", "role": "dispatch",
+              "parameters": {"automation_rule": ar55_a, "event_kind": "merge", "condition": "true",
+                             "effect_action": "deliver:run", "enabled": True, "cooldown_seconds": 60,
+                             "depends_on_rule": oid("automation_rule", "w55-missing")}})
+refused(["action", "apply", "--client", "rehearsal"], "submission_criteria", now=tick(), failed="mode_enabled_mismatch",
+        body={"action_type": "upsert_automation_rule", "request_id": "w55-ar-mm1", "agent": "rehearsal",
+              "session": "rehearsal-dispatch", "role": "dispatch",
+              "parameters": {"automation_rule": ar55_a, "event_kind": "merge", "condition": "true",
+                             "effect_action": "deliver:run", "enabled": True, "cooldown_seconds": 60, "mode": "paused"}})
+refused(["action", "apply", "--client", "rehearsal"], "submission_criteria", now=tick(), failed="mode_enabled_mismatch",
+        body={"action_type": "upsert_automation_rule", "request_id": "w55-ar-mm2", "agent": "rehearsal",
+              "session": "rehearsal-dispatch", "role": "dispatch",
+              "parameters": {"automation_rule": ar55_a, "event_kind": "merge", "condition": "true",
+                             "effect_action": "deliver:run", "enabled": False, "cooldown_seconds": 60, "mode": "active"}})
 apply("upsert_automation_rule", "w55-ar-a-ok", {
     "automation_rule": ar55_a, "event_kind": "merge", "condition": "true",
     "effect_action": "deliver:run", "enabled": True, "cooldown_seconds": 60,
@@ -2227,12 +2247,26 @@ rc, get_res = inst_call(["get"], body={"id": inst55_id})
 inst_fields = {k: v.get("value") for k, v in get_res["result"]["objects"][0]["observations"][-1]["fields"].items()}
 assert inst_fields["duration_seconds"] == 120 and inst_fields["build_seconds"] == 100, inst_fields
 
+# Wave partition_key / constraint_state + sql_orchestrator_queue row assertions (Opus F6).
+apply("close_wave", "w55-free-d1", {"wave": oid("wave", "rehearsal-d1"), "reason": "Free domain slot for w55 queue test."})
+w55 = oid("wave", "w55-q-wave")
+apply("open_wave", "w55-wave-open", {
+    "wave": w55, "intent": intent_x, "number": 55, "priority": 1,
+    "design_path": "docs/designs/w55.md", "design_heading": "W55", "design_digest": "a" * 64,
+    "limits": "2 units", "selector": "w55-q-wave", "mode": "standing", "line": "domain",
+    "close_bar": "ok", "stop_condition": "stop", "baseline": "none: test",
+    "write_paths": ["docs/w55/**"], "first_units": ["w55-u1"], "by": r55,
+    "partition_key": "repo:lifecycle-platform/content", "constraint_state": "queued",
+})
+assert fields_of(w55)["partition_key"] == "repo:lifecycle-platform/content" and fields_of(w55)["constraint_state"] == "queued"
+
 # sql_forest_brief & sql_orchestrator_queue under lead, rule, dispatch, and watch.
 for r in ("lead", "rule", "dispatch", "watch"):
     fb = fn("sql_forest_brief", {}, r)
     assert len(fb) == 1 and fb[0]["rules_enabled"] >= 1 and fb[0]["rules_disabled"] >= 1, (r, fb)
     oq = fn("sql_orchestrator_queue", {}, r)
-    assert isinstance(oq, list), (r, oq)
+    row = next((x for x in oq if x["wave"] == "w55-q-wave"), None)
+    assert row is not None and row["partition_key"] == "repo:lifecycle-platform/content" and row["constraint_state"] == "queued" and row["state"] == "planned", (r, oq)
 
 print("v55 ont-sql rehearsal: ok")
 PY

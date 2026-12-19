@@ -643,15 +643,17 @@ fn work55_schema_criteria_and_grants_contract() {
     );
 
     // Carbon MF-03: upsert_automation_rule enforces self_dependency_forbidden & cooldown_negative.
-    let uar_criteria: Vec<&str> = schema["action_types"]["upsert_automation_rule"]
-        ["submission_criteria"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|c| c["code"].as_str().unwrap())
-        .collect();
+    let uar_criteria: Vec<&str> =
+        schema["action_types"]["upsert_automation_rule"]["submission_criteria"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["code"].as_str().unwrap())
+            .collect();
     assert!(uar_criteria.contains(&"self_dependency_forbidden"));
     assert!(uar_criteria.contains(&"cooldown_negative"));
+    assert!(uar_criteria.contains(&"depends_on_rule_unknown"));
+    assert!(uar_criteria.contains(&"mode_enabled_mismatch"));
 
     // close_install enforces duration_negative.
     let ci_criteria: Vec<&str> = schema["action_types"]["close_install"]["submission_criteria"]
@@ -663,8 +665,7 @@ fn work55_schema_criteria_and_grants_contract() {
     assert!(ci_criteria.contains(&"duration_negative"));
 
     // Opus PRE-01: withdraw_question refuses withdrawing to=user questions.
-    let wq_criteria: Vec<&str> = schema["action_types"]["withdraw_question"]
-        ["submission_criteria"]
+    let wq_criteria: Vec<&str> = schema["action_types"]["withdraw_question"]["submission_criteria"]
         .as_array()
         .unwrap()
         .iter()
