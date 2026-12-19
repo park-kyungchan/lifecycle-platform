@@ -1311,9 +1311,13 @@ fn add_dependency_changes(answer: &mut Value, changes: &Option<(String, String)>
     }
 }
 /// When `ap review start` has a pull request with no `unit`, look for a unique open unit
-/// (not `dropped`, `merged`, or `done`) whose `branch` matches the PR's `headRefName`
-/// (and whose `repository`, when present, matches `repository` via `same_repository`).
-/// Returns `Ok(Some((unit_id, optional_intent_id)))` only when exactly one unit matches.
+/// (not `dropped`, `merged`, or `done`) matching the PR's `headRefName` (and whose `repository`,
+/// when present, matches `repository` via `same_repository`):
+/// - Pass 1 (exact branch): units whose `branch` equals `head_branch`.
+/// - Pass 2 (fallback, only when Pass 1 has 0 matches): when `head_branch` contains `/` and the
+///   segment after the last `/` is non-empty, units whose `_key` (`id.native_key`) equals that suffix.
+/// Returns `Ok(Some((unit_id, optional_intent_id)))` only when exactly one unit matches in the
+/// selected pass; multiple matches in Pass 1 fail closed without falling back.
 fn resolve_unit_by_branch(
     s: &mut impl System,
     r: &Value,
@@ -1321,30 +1325,46 @@ fn resolve_unit_by_branch(
     head_branch: &str,
 ) -> Result<Option<(Value, Option<Value>)>, Failure> {
     let (units, _) = objects(s, r, "unit", vec![])?;
-    let mut matched = units.into_iter().filter(|o| {
-        let state = field(o, "state").as_str().unwrap_or("");
-        if matches!(state, "dropped" | "merged" | "done") {
-            return false;
+    let open_units: Vec<Value> = units
+        .into_iter()
+        .filter(|o| {
+            let state = field(o, "state").as_str().unwrap_or("");
+            if matches!(state, "dropped" | "merged" | "done") {
+                return false;
+            }
+            match field(o, "repository").as_str() {
+                Some(repo) => crate::unit::object::same_repository(repo, repository),
+                None => true,
+            }
+        })
+        .collect();
+    let exact: Vec<&Value> = open_units
+        .iter()
+        .filter(|o| field(o, "branch").as_str() == Some(head_branch))
+        .collect();
+    let chosen = match exact.as_slice() {
+        [only] => *only,
+        [] => {
+            let Some((_, suffix)) = head_branch.rsplit_once('/').filter(|(_, s)| !s.is_empty())
+            else {
+                return Ok(None);
+            };
+            let fallback: Vec<&Value> = open_units
+                .iter()
+                .filter(|o| o["id"]["native_key"].as_str() == Some(suffix))
+                .collect();
+            match fallback.as_slice() {
+                [only] => *only,
+                _ => return Ok(None),
+            }
         }
-        if field(o, "branch").as_str() != Some(head_branch) {
-            return false;
-        }
-        match field(o, "repository").as_str() {
-            Some(repo) => crate::unit::object::same_repository(repo, repository),
-            None => true,
-        }
-    });
-    let Some(first) = matched.next() else {
-        return Ok(None);
+        _ => return Ok(None),
     };
-    if matched.next().is_some() {
-        return Ok(None);
-    }
-    let unit_id = first["id"].clone();
+    let unit_id = chosen["id"].clone();
     if !complete_id(&unit_id) || unit_id["object_type"] != "unit" {
         return Ok(None);
     }
-    let intent_id = Some(field(&first, "intent").clone())
+    let intent_id = Some(field(chosen, "intent").clone())
         .filter(|i| complete_id(i) && i["object_type"] == "intent");
     Ok(Some((unit_id, intent_id)))
 }

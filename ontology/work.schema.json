@@ -1,7 +1,7 @@
 {
  "format": "ontology-schema/v1",
  "domain": "work",
- "version": 53,
+ "version": 54,
  "namespace": {
   "instance": "vps://palantirkc",
   "account": "root"
@@ -2034,6 +2034,12 @@
      "required": false,
      "max_bytes": 40,
      "description": "The end state of the stage record a measured run (state session) was read from: ok, timeout, cut, killed... (version 33)."
+    },
+    "trace_id": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 128,
+     "description": "Correlation id linking runs across a trace."
     }
    }
   },
@@ -10144,7 +10150,7 @@
     },
     {
      "code": "subject_required",
-     "message": "A review of kind page names its unit, one of kind plan its intent.",
+     "message": "A review of kind page names its unit, one of kind plan its intent, and packet/integrated/integration/design names a unit or intent (except dependabot packet reviews).",
      "none": [
       {
        "all": [
@@ -10175,6 +10181,55 @@
          "none": [
           {
            "present": "$intent"
+          }
+         ]
+        }
+       ]
+      },
+      {
+       "all": [
+        {
+         "in": [
+          "$kind",
+          [
+           "packet",
+           "integrated",
+           "integration",
+           "design"
+          ]
+         ]
+        },
+        {
+         "none": [
+          {
+           "present": "$unit"
+          }
+         ]
+        },
+        {
+         "none": [
+          {
+           "present": "$intent"
+          }
+         ]
+        },
+        {
+         "none": [
+          {
+           "all": [
+            {
+             "eq": [
+              "$kind",
+              "packet"
+             ]
+            },
+            {
+             "eq": [
+              "$author_family",
+              "dependabot"
+             ]
+            }
+           ]
           }
          ]
         }
@@ -10368,12 +10423,46 @@
     },
     {
      "code": "session_required",
-     "message": "A review of a unit names the session that closes it.",
+     "message": "A non-abandoned review of a unit or intent names the session that closes it.",
      "none": [
       {
        "all": [
         {
-         "present": "$unit"
+         "none": [
+          {
+           "eq": [
+            "$verdict",
+            "abandoned"
+           ]
+          }
+         ]
+        },
+        {
+         "any": [
+          {
+           "present": "$unit"
+          },
+          {
+           "all": [
+            {
+             "exists": "$review"
+            },
+            {
+             "present": "$review.unit"
+            }
+           ]
+          },
+          {
+           "all": [
+            {
+             "exists": "$review"
+            },
+            {
+             "present": "$review.intent"
+            }
+           ]
+          }
+         ]
         },
         {
          "none": [
@@ -10703,6 +10792,11 @@
     "reserved_usd_micros": {
      "type": "integer",
      "required": false
+    },
+    "trace_id": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 128
     }
    },
    "submission_criteria": [
@@ -10767,7 +10861,8 @@
       "host": "$host",
       "uses": "$uses",
       "job": "$job",
-      "reserved_usd_micros": "$reserved_usd_micros"
+      "reserved_usd_micros": "$reserved_usd_micros",
+      "trace_id": "$trace_id"
      }
     }
    ]
@@ -11932,6 +12027,20 @@
     "duration_seconds": {
      "type": "integer",
      "required": false
+    },
+    "effort": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 20
+    },
+    "settled_usd_micros": {
+     "type": "integer",
+     "required": false
+    },
+    "trace_id": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 128
     }
    },
    "submission_criteria": [
@@ -11983,7 +12092,10 @@
       "state": "session",
       "measured_at": "$now",
       "end_state": "$end_state",
-      "duration_seconds": "$duration_seconds"
+      "duration_seconds": "$duration_seconds",
+      "effort": "$effort",
+      "settled_usd_micros": "$settled_usd_micros",
+      "trace_id": "$trace_id"
      }
     }
    ]
@@ -12023,6 +12135,15 @@
      "required": false
     },
     "output_tokens": {
+     "type": "integer",
+     "required": false
+    },
+    "effort": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 20
+    },
+    "settled_usd_micros": {
      "type": "integer",
      "required": false
     }
@@ -12087,7 +12208,9 @@
       "input_tokens": "$input_tokens",
       "cache_read_tokens": "$cache_read_tokens",
       "cache_write_tokens": "$cache_write_tokens",
-      "output_tokens": "$output_tokens"
+      "output_tokens": "$output_tokens",
+      "effort": "$effort",
+      "settled_usd_micros": "$settled_usd_micros"
      }
     }
    ]
@@ -17391,7 +17514,7 @@
      }
     }
    },
-   "sql": "SELECT r.role AS role, count(DISTINCT r._key) AS runs, printf('%.6f', coalesce(sum(coalesce(json_extract(d.value, '$.usd_micros'), r.settled_usd_micros, 0)), 0) / 1000000.0) AS usd, coalesce(sum(coalesce(json_extract(d.value, '$.messages'), 0)), 0) AS messages FROM object_run AS r LEFT JOIN json_each(coalesce(r.days, '[]')) AS d WHERE (:since IS NULL OR coalesce(json_extract(d.value, '$.day'), substr(r.started_at, 1, 10)) >= :since) AND (:until IS NULL OR coalesce(json_extract(d.value, '$.day'), substr(r.started_at, 1, 10)) <= :until) GROUP BY r.role ORDER BY coalesce(sum(coalesce(json_extract(d.value, '$.usd_micros'), r.settled_usd_micros, 0)), 0) DESC, role ASC",
+   "sql": "SELECT r.role AS role, count(DISTINCT r._key) AS runs, printf('%.6f', coalesce(sum(coalesce(json_extract(d.value, '$.usd_micros'), r.settled_usd_micros, 0)), 0) / 1000000.0) AS usd, coalesce(sum(coalesce(json_extract(d.value, '$.messages'), 0)), 0) AS messages FROM object_run AS r LEFT JOIN json_each(coalesce(r.days, '[]')) AS d WHERE (:since IS NULL OR coalesce(json_extract(d.value, '$.day'), substr(r.started_at, 1, 10)) >= substr(:since, 1, 10)) AND (:until IS NULL OR coalesce(json_extract(d.value, '$.day'), substr(r.started_at, 1, 10)) <= substr(:until, 1, 10)) GROUP BY r.role ORDER BY coalesce(sum(coalesce(json_extract(d.value, '$.usd_micros'), r.settled_usd_micros, 0)), 0) DESC, role ASC",
    "answer_bytes": 65536
   },
   "sql_unit_trace": {

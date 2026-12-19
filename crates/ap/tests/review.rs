@@ -3945,7 +3945,7 @@ fn r10_start_auto_links_unique_open_unit_by_branch() {
     let mut s = Script::new(vec![
         search_reviews(vec![]),
         pr_with_branch(HEAD, "feat/autolink", true),
-        apply("start_unit_review", req_id.clone(), plain_params),
+        apply("start_unit_review", req_id.clone(), plain_params.clone()),
     ]);
     let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
     assert_eq!((&v["status"], code), (&json!("started"), 0));
@@ -3988,9 +3988,202 @@ fn r10_start_auto_links_unique_open_unit_by_branch() {
         )]),
         validate_start_step(expected_params.clone(), true, &[]),
         cap_question_apply(dec_key, intent_key, "owner/repo#12", 3),
-        apply("start_unit_review", req_id, expected_params),
+        apply("start_unit_review", req_id.clone(), expected_params),
     ]);
     let (v, code) = execute(&mut s, "start", &r_cap).unwrap();
+    assert_eq!((&v["status"], code), (&json!("started"), 0));
+    s.finish();
+
+    // 6. Exact `branch` match wins over `_key` fallback.
+    let exact_params = json!({
+        "kind": "packet",
+        "head": HEAD,
+        "base": BASE,
+        "repository": "owner/repo",
+        "pull_request": 12,
+        "model": "model",
+        "effort": "high",
+        "prompt": PROMPT,
+        "prompt_sha256": ph,
+        "unit": obj_id("unit", "u-exact"),
+        "intent": obj_id("intent", "int-exact"),
+    });
+    let mut s = Script::new(vec![
+        search_reviews(vec![]),
+        pr_with_branch(HEAD, "feat/rs-merge-audit", false),
+        search_units(vec![
+            unit_obj(
+                "u-exact",
+                "running",
+                "feat/rs-merge-audit",
+                "owner/repo",
+                Some("int-exact"),
+            ),
+            unit_obj(
+                "rs-merge-audit",
+                "running",
+                "unit/rs-merge-audit",
+                "owner/repo",
+                Some("int-fallback"),
+            ),
+        ]),
+        apply("start_unit_review", req_id.clone(), exact_params),
+    ]);
+    let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
+    assert_eq!((&v["status"], code), (&json!("started"), 0));
+    s.finish();
+
+    // 7. Ambiguous exact match (>1) fails closed and does NOT fall back to `_key`.
+    let mut s = Script::new(vec![
+        search_reviews(vec![]),
+        pr_with_branch(HEAD, "feat/rs-merge-audit", false),
+        search_units(vec![
+            unit_obj(
+                "u-exact-1",
+                "running",
+                "feat/rs-merge-audit",
+                "owner/repo",
+                Some("int-1"),
+            ),
+            unit_obj(
+                "u-exact-2",
+                "accepted",
+                "feat/rs-merge-audit",
+                "owner/repo",
+                Some("int-2"),
+            ),
+            unit_obj(
+                "rs-merge-audit",
+                "running",
+                "unit/rs-merge-audit",
+                "owner/repo",
+                Some("int-fallback"),
+            ),
+        ]),
+        apply("start_unit_review", req_id.clone(), plain_params.clone()),
+    ]);
+    let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
+    assert_eq!((&v["status"], code), (&json!("started"), 0));
+    s.finish();
+
+    // 8. `<prefix>/<unit._key>` fallback matches unique open unit (ignoring merged/dropped/done and other repos).
+    let fb_params = json!({
+        "kind": "packet",
+        "head": HEAD,
+        "base": BASE,
+        "repository": "owner/repo",
+        "pull_request": 12,
+        "model": "model",
+        "effort": "high",
+        "prompt": PROMPT,
+        "prompt_sha256": ph,
+        "unit": obj_id("unit", "rs-merge-audit"),
+        "intent": obj_id("intent", "int-fb"),
+    });
+    let mut s = Script::new(vec![
+        search_reviews(vec![]),
+        pr_with_branch(HEAD, "feat/rs-merge-audit", false),
+        search_units(vec![
+            unit_obj(
+                "rs-merge-audit",
+                "running",
+                "unit/rs-merge-audit",
+                "owner/repo",
+                Some("int-fb"),
+            ),
+            unit_obj(
+                "u-other",
+                "running",
+                "feat/other",
+                "owner/repo",
+                Some("int-other"),
+            ),
+        ]),
+        apply("start_unit_review", req_id.clone(), fb_params.clone()),
+    ]);
+    let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
+    assert_eq!((&v["status"], code), (&json!("started"), 0));
+    s.finish();
+
+    // 9. Fallback works when `branch` is absent on the unit.
+    let mut no_branch = unit_obj(
+        "rs-merge-audit",
+        "running",
+        "",
+        "owner/repo",
+        Some("int-fb"),
+    );
+    no_branch["head"]["fields"]
+        .as_object_mut()
+        .unwrap()
+        .remove("branch");
+    let mut s = Script::new(vec![
+        search_reviews(vec![]),
+        pr_with_branch(HEAD, "fix/deep/rs-merge-audit", false),
+        search_units(vec![no_branch]),
+        apply("start_unit_review", req_id.clone(), fb_params),
+    ]);
+    let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
+    assert_eq!((&v["status"], code), (&json!("started"), 0));
+    s.finish();
+
+    // 10. Merged/dropped/done units are ignored by fallback; fork PRs never trigger fallback.
+    for state in ["merged", "dropped", "done"] {
+        let mut s = Script::new(vec![
+            search_reviews(vec![]),
+            pr_with_branch(HEAD, "feat/rs-merge-audit", false),
+            search_units(vec![unit_obj(
+                "rs-merge-audit",
+                state,
+                "unit/rs-merge-audit",
+                "owner/repo",
+                Some("int-old"),
+            )]),
+            apply("start_unit_review", req_id.clone(), plain_params.clone()),
+        ]);
+        let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
+        assert_eq!((&v["status"], code), (&json!("started"), 0));
+        s.finish();
+    }
+    let mut s = Script::new(vec![
+        search_reviews(vec![]),
+        pr_with_branch(HEAD, "feat/rs-merge-audit", true),
+        apply("start_unit_review", req_id.clone(), plain_params.clone()),
+    ]);
+    let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
+    assert_eq!((&v["status"], code), (&json!("started"), 0));
+    s.finish();
+
+    // 11. Branch without `/` or empty suffix never matches fallback `_key`.
+    for branch in ["rs-merge-audit", "feat/"] {
+        let mut s = Script::new(vec![
+            search_reviews(vec![]),
+            pr_with_branch(HEAD, branch, false),
+            search_units(vec![unit_obj(
+                "rs-merge-audit",
+                "running",
+                "unit/rs-merge-audit",
+                "owner/repo",
+                Some("int-fb"),
+            )]),
+            apply("start_unit_review", req_id.clone(), plain_params.clone()),
+        ]);
+        let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
+        assert_eq!((&v["status"], code), (&json!("started"), 0));
+        s.finish();
+    }
+
+    // 12. Ambiguous fallback (>1 units with same `_key` in matching repo) leaves `unit` omitted.
+    let mut s = Script::new(vec![
+        search_reviews(vec![]),
+        pr_with_branch(HEAD, "feat/dup-key", false),
+        search_units(vec![
+            unit_obj("dup-key", "running", "unit/a", "owner/repo", Some("int-1")),
+            unit_obj("dup-key", "accepted", "unit/b", "owner/repo", Some("int-2")),
+        ]),
+        apply("start_unit_review", req_id, plain_params),
+    ]);
+    let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
     assert_eq!((&v["status"], code), (&json!("started"), 0));
     s.finish();
 }

@@ -3490,3 +3490,14 @@ Version 53 adds additive, non-breaking grant updates (`designs/neon-ais-wave3-de
 - Adds `sql_service_health` to `dispatch`'s granted functions so `ap status --sql-brief` works under `ONT_ROLE=dispatch`.
 - `deploy/roles.json` maps `uid:970` (`ap-rule`) to `["rule"]`; `uid:0` does not gain `rule`.
 - `ontology/migrate` knows version 53 (`HIGHEST = 53`, `53: empty_step`); `52 53` carries nothing and `53 54` exits 2 (`unknown_pair`). `ontology/rehearsal.sh` installs `work@53` and ends with `v53 ont-sql rehearsal: ok`.
+
+## Version 54: G1 review lineage and additive telemetry hooks
+
+Version 53 remains pinned at `d9daf04c:ontology/work.schema.json`, sha256 `14917743e6dc7f6da9d7926da557b8a88a6dddc2b6b0095634b6b9a995288253`.
+Version 54 adds G1 review lineage enforcement and additive telemetry hooks prior to the PG17 schema freeze:
+
+- `start_unit_review.submission_criteria` `subject_required`: keeps `page` requiring `$unit` and `plan` requiring `$intent`, and requires `packet`, `integrated`, `integration`, and `design` reviews to name `$unit` or `$intent` (except `kind: "packet"` with `author_family: "dependabot"`).
+- `close_unit_review.submission_criteria` `session_required`: requires `$session` whenever `$verdict != "abandoned"` and any of `$unit`, `$review.unit`, or `$review.intent` is present (preserving `writer_cannot_review` and leaving `abandoned` closes unobstructed).
+- `run` gains optional `trace_id` (`string`, `max_bytes: 128`); `start_run` gains optional `trace_id`; `record_session` gains optional `effort` (`string`, `max_bytes: 20`), `settled_usd_micros` (`integer`), and `trace_id` (`string`, `max_bytes: 128`); `extend_session` gains optional `effort` (`string`, `max_bytes: 20`) and `settled_usd_micros` (`integer`), each mapped in its rule.
+- `sql_cost_by_role` compares against `substr(:since, 1, 10)` and `substr(:until, 1, 10)` so both `YYYY-MM-DD` and RFC3339 timestamps evaluate identically on SQLite and PostgreSQL.
+- `ontology/migrate` knows version 54 (`HIGHEST = 54`, `54: empty_step`); `53 54` carries nothing and `54 55` exits 2 (`unknown_pair`). `ontology/rehearsal.sh` installs `work@54` and ends with `v54 ont-sql rehearsal: ok`.
