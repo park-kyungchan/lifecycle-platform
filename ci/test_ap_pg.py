@@ -498,7 +498,7 @@ class Probe(Bed):
 
 
 class Dump(Bed):
-    def test_dump_writes_every_database_and_applies_tiered_retention(self):
+    def test_dump_writes_every_database_and_keeps_the_newest_three(self):
         self.ap_pg("prepare")
         dumps = self.pg / "dumps"
         old = [f"ap-pg-2020010{d}T034000Z.dump" for d in range(1, 5)]
@@ -510,9 +510,8 @@ class Dump(Bed):
         self.assertEqual(out["databases"], ["corpus", "postgres"])
         name = Path(out["file"]).name
         self.assertRegex(name, r"^ap-pg-\d{8}T\d{6}Z\.dump$")
-        self.assertEqual(out["removed"], [])
-        self.assertEqual(out["kept"], 5)
-        self.assertEqual(sorted(os.listdir(dumps)), sorted([*old, name, "other.dump"]))
+        self.assertEqual(out["removed"], old[:2])
+        self.assertEqual(sorted(os.listdir(dumps)), sorted([*old[2:], name, "other.dump"]))
         self.assertEqual(stat.S_IMODE((dumps / name).stat().st_mode), 0o600)
         with tarfile.open(dumps / name) as tar:
             self.assertEqual(tar.getnames(), ["corpus.dump", "postgres.dump"])
@@ -520,6 +519,23 @@ class Dump(Bed):
         dumped = [c["argv"] for c in self.calls("docker") if "pg_dump" in c["argv"]]
         self.assertEqual(dumped, [["exec", "--user", "postgres", "ap-pg", "pg_dump", "-Fc", "-U", "postgres", "-d", db]
                                   for db in ("corpus", "postgres")])
+
+    def test_dump_hot_excludes_public_and_leaves_full_dumps_alone(self):
+        self.ap_pg("prepare")
+        dumps = self.pg / "dumps"
+        full = "ap-pg-20200101T034000Z.dump"
+        (dumps / full).write_bytes(b"full")
+        code, out, _ = self.ap_pg("dump-hot")
+        self.assertEqual((code, out["ok"], out["verb"]), (0, True, "dump-hot"), out)
+        name = Path(out["file"]).name
+        self.assertRegex(name, r"^ap-pg-hot-\d{8}T\d{6}Z\.dump$")
+        self.assertIn(full, os.listdir(dumps))
+        dumped = [c["argv"] for c in self.calls("docker") if "pg_dump" in c["argv"]]
+        self.assertEqual(
+            dumped,
+            [["exec", "--user", "postgres", "ap-pg", "pg_dump", "-Fc", "-N", "public", "-U", "postgres", "-d", db]
+             for db in ("corpus", "postgres")],
+        )
 
     def test_a_failed_dump_leaves_no_file(self):
         self.ap_pg("prepare")
@@ -537,7 +553,8 @@ class Undo(Bed):
         self.assertTrue((self.pg / "data" / "PG_VERSION").exists())
         self.assertTrue((self.pg / "secrets.json").exists())
         acts = [c["argv"] for c in self.calls("systemctl") if c["argv"][0] in ("disable", "stop")]
-        self.assertEqual(acts, [["disable", "--now", "ap-pg-dump.timer"], ["stop", "ap-pg-dump.service"],
+        self.assertEqual(acts, [["disable", "--now", "ap-pg-dump-hot.timer"], ["stop", "ap-pg-dump-hot.service"],
+                                ["disable", "--now", "ap-pg-dump.timer"], ["stop", "ap-pg-dump.service"],
                                 ["disable", "--now", "ap-pg.service"]])
         self.assertIn(["rm", "--force", "ap-pg"], [c["argv"] for c in self.calls("docker")])
         self.assertEqual(out["units"]["ap-pg.service"], {"active": "inactive", "enabled": "disabled"})
@@ -556,7 +573,8 @@ class Undo(Bed):
         code, out, _ = self.ap_pg("undo", AP_PG_CONTAINER="ap-pg-scratch")
         self.assertEqual(code, 0)
         named = {c["argv"][-1] for c in self.calls("systemctl")}
-        self.assertEqual(named, {"ap-pg-scratch.service", "ap-pg-scratch-dump.timer", "ap-pg-scratch-dump.service"})
+        self.assertEqual(named, {"ap-pg-scratch.service", "ap-pg-scratch-dump.timer", "ap-pg-scratch-dump.service",
+                                 "ap-pg-scratch-dump-hot.timer", "ap-pg-scratch-dump-hot.service"})
         self.assertIn(["rm", "--force", "ap-pg-scratch"], [c["argv"] for c in self.calls("docker")])
 
     def test_undo_fails_when_a_unit_stays_enabled(self):
@@ -683,8 +701,18 @@ class UnitFiles(unittest.TestCase):
                           "ap-pg dump"])
         self.assertIn("Type=oneshot", svc)
         self.assertNotIn("[Install]", svc)
+        self.assertIn("OnCalendar=*-*-* 03:40:00 UTC", tmr)
+        self.assertIn("Persistent=true", tmr)
+        self.assertIn("WantedBy=timers.target", tmr)
+
+    def test_the_dump_hot_timer_and_service(self):
+        svc, tmr = self.lines("ap-pg-dump-hot.service"), self.lines("ap-pg-dump-hot.timer")
+        self.assertEqual([l for l in svc if l.startswith("ExecStart=")],
+                         ["ExecStart=/usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/"
+                          "ap-pg dump-hot"])
+        self.assertIn("Type=oneshot", svc)
+        self.assertNotIn("[Install]", svc)
         self.assertIn("OnCalendar=*-*-* *:00,15,30,45:00 UTC", tmr)
-        self.assertNotIn("OnCalendar=*-*-* 03:40:00 UTC", tmr)
         self.assertIn("Persistent=true", tmr)
         self.assertIn("WantedBy=timers.target", tmr)
 
@@ -696,32 +724,32 @@ class UnitFiles(unittest.TestCase):
         )
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
-        # Build 10 days of dumps: day 1..10, 4 per hour for day 10 hours 20..23, and 1 per hour otherwise.
+        # Build 10 days of hot dumps: day 1..10, 4 per hour for day 10 hours 20..23, and 1 per hour otherwise.
         names = []
         for day in range(1, 10):
             for hour in (0, 12):
-                names.append(f"ap-pg-202612{day:02d}T{hour:02d}0000Z.dump")
+                names.append(f"ap-pg-hot-202612{day:02d}T{hour:02d}0000Z.dump")
         for hour in range(0, 24):
             mins = (0, 15, 30, 45) if hour >= 20 else (0,)
             for m in mins:
-                names.append(f"ap-pg-20261210T{hour:02d}{m:02d}00Z.dump")
+                names.append(f"ap-pg-hot-20261210T{hour:02d}{m:02d}00Z.dump")
         kept, removed = mod.prune_plan(names)
         # Newest 8 (day 10, hours 22 and 23, all 4 each)
         for hour in (22, 23):
             for m in (0, 15, 30, 45):
-                self.assertIn(f"ap-pg-20261210T{hour:02d}{m:02d}00Z.dump", kept)
+                self.assertIn(f"ap-pg-hot-20261210T{hour:02d}{m:02d}00Z.dump", kept)
         # Earlier hours on day 10 keep newest per hour (:45 for 20..21, :00 for 00..19)
-        self.assertIn("ap-pg-20261210T214500Z.dump", kept)
-        self.assertIn("ap-pg-20261210T204500Z.dump", kept)
-        self.assertNotIn("ap-pg-20261210T200000Z.dump", kept)
-        self.assertIn("ap-pg-20261210T000000Z.dump", kept)
-        # Newest 1 per UTC day for 7 days (days 4..10); days 1..3 removed
-        for day in range(4, 10):
-            self.assertIn(f"ap-pg-202612{day:02d}T120000Z.dump", kept)
-            self.assertNotIn(f"ap-pg-202612{day:02d}T000000Z.dump", kept)
-        for day in (1, 2, 3):
-            self.assertIn(f"ap-pg-202612{day:02d}T000000Z.dump", removed)
-            self.assertIn(f"ap-pg-202612{day:02d}T120000Z.dump", removed)
+        self.assertIn("ap-pg-hot-20261210T214500Z.dump", kept)
+        self.assertIn("ap-pg-hot-20261210T204500Z.dump", kept)
+        self.assertNotIn("ap-pg-hot-20261210T200000Z.dump", kept)
+        self.assertIn("ap-pg-hot-20261210T000000Z.dump", kept)
+        # Newest 1 per UTC day for 3 days (days 8..10); days 1..7 removed
+        for day in (8, 9):
+            self.assertIn(f"ap-pg-hot-202612{day:02d}T120000Z.dump", kept)
+            self.assertNotIn(f"ap-pg-hot-202612{day:02d}T000000Z.dump", kept)
+        for day in range(1, 8):
+            self.assertIn(f"ap-pg-hot-202612{day:02d}T000000Z.dump", removed)
+            self.assertIn(f"ap-pg-hot-202612{day:02d}T120000Z.dump", removed)
 
     def test_each_service_carries_the_r52_lines_in_service(self):
         for name in ("ap-pg.service", "ap-pg-dump.service"):
