@@ -44,8 +44,9 @@ fn work57_counts_and_grants_contract() {
     assert_eq!(grants.len(), 14);
     for g in grants {
         let is_base = g.get("role").is_none();
+        let is_lead = g.get("role").and_then(Value::as_str) == Some("lead");
         let is_rule = g.get("role").and_then(Value::as_str) == Some("rule");
-        if is_base || is_rule {
+        if is_base || is_lead || is_rule {
             let list: Vec<&str> = g["functions"]
                 .as_array()
                 .unwrap()

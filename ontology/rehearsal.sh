@@ -1128,7 +1128,7 @@ def before_57(s):
         if c["code"] != "objective_use_required"
     ]
     for g in b["grants"]:
-        if "role" not in g or g["role"] == "rule":
+        if "role" not in g or g["role"] in ("lead", "rule"):
             g["functions"] = [n for n in g["functions"] if n not in ("sql_ontology_governance_metrics", "sql_decisions_due")]
     return b
 
