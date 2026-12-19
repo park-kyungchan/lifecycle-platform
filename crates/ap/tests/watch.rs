@@ -9025,7 +9025,7 @@ fn j_failed(unit: &str, inv: &str, ts_secs: u64, cursor: &str, result: &str) -> 
 // spec: specs/ap/watch.md#R10
 // spec: specs/ap/watch.md#R13
 #[test]
-fn pass_order_stays_eleven_and_pass_family_registered_on_delivery_and_records() {
+fn pass_order_stays_twelve_and_pass_family_registered_on_delivery_and_records() {
     assert_eq!(ap::watch::PASS_ORDER.len(), 12);
     assert!(!ap::watch::PASS_ORDER.contains(&"service-pass"));
     assert_eq!(
@@ -9548,8 +9548,14 @@ fn compliance_detects_missing_review_unit_and_banned_models() {
         "AP_COMPLIANCE_REVIEW_CUTOFF".into(),
         "2026-12-19T05:31:00Z".into(),
     ));
+    f.extra_env.push((
+        "AP_COMPLIANCE_RUN_CUTOFF".into(),
+        "2026-12-19T07:00:00Z".into(),
+    ));
     let pre_cutoff = "2026-12-19T05:30:59Z";
     let post_cutoff = "2026-12-19T05:31:00Z";
+    let pre_run_cutoff = "2026-12-19T06:59:59Z";
+    let post_run_cutoff = "2026-12-19T07:00:00Z";
     f.reviews = vec![
         (
             "rev-pre".into(),
@@ -9566,16 +9572,20 @@ fn compliance_detects_missing_review_unit_and_banned_models() {
     ];
     f.runs = BTreeMap::from([
         (
+            "run-pre-xhigh".into(),
+            json!({"started_at": pre_run_cutoff, "model": "gemini-helium-xhigh"}),
+        ),
+        (
             "run-good".into(),
-            json!({"started_at": utc(BASE - 60), "model": "gemini-helium-high"}),
+            json!({"started_at": post_run_cutoff, "model": "gemini-helium-high"}),
         ),
         (
             "run-xhigh".into(),
-            json!({"started_at": utc(BASE - 60), "model": "gemini-helium-xhigh"}),
+            json!({"started_at": post_run_cutoff, "model": "gemini-helium-xhigh"}),
         ),
         (
             "run-contrib".into(),
-            json!({"started_at": utc(BASE - 60), "model": "gpt-5-contributor"}),
+            json!({"started_at": post_run_cutoff, "model": "gpt-5-contributor"}),
         ),
     ]);
     let v = f.pass();
@@ -9603,7 +9613,8 @@ fn compliance_detects_missing_review_unit_and_banned_models() {
     assert!(
         mod_ev.contains("run-xhigh")
             && mod_ev.contains("run-contrib")
-            && !mod_ev.contains("run-good"),
+            && !mod_ev.contains("run-good")
+            && !mod_ev.contains("run-pre-xhigh"),
         "{mod_ev}"
     );
 
@@ -9620,7 +9631,8 @@ fn compliance_detects_missing_review_unit_and_banned_models() {
     // Clearing offenders closes both compliance findings.
     f.review_search_fails = false;
     f.reviews.retain(|(k, _)| k != "rev-bad");
-    f.runs.retain(|k, _| k == "run-good");
+    f.runs
+        .retain(|k, _| k == "run-good" || k == "run-pre-xhigh");
     let v_ok = f.pass();
     assert_eq!(
         v_ok["detectors"]["compliance"],

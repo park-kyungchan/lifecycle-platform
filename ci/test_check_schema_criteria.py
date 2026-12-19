@@ -57,12 +57,33 @@ class CheckSchemaCriteriaTest(unittest.TestCase):
                 "submission_criteria": [{"code": "box_label_empty", "all": []}],
             }
         })
-        root = self.make_repo(curr, tests_text='assert_eq!(code, "box_label_empty");\n')
+        root = self.make_repo(curr, tests_text='// CreateBox\nassert_eq!(code, "box_label_empty");\n')
         base_path = root / "base.json"
         base_path.write_text(json.dumps(base), encoding="utf-8")
         code, lines, err = self.run_script(root, "--base-schema", str(base_path))
         self.assertEqual((code, err), (0, ""), lines)
         self.assertEqual(lines[-1], "schema-criteria: 1 checked, 0 waived, 0 errors")
+
+    def test_code_without_action_name_fails_refusal_test_check(self):
+        base = make_schema({})
+        curr = make_schema({
+            "create_box": {
+                "rules": [{"create_object": "box", "set": {"label": "$l"}}],
+                "submission_criteria": [{"code": "box_label_empty", "all": []}],
+            }
+        })
+        root = self.make_repo(curr, tests_text='assert_eq!(code, "box_label_empty");\n')
+        base_path = root / "base.json"
+        base_path.write_text(json.dumps(base), encoding="utf-8")
+        code, lines, err = self.run_script(root, "--base-schema", str(base_path))
+        self.assertEqual((code, err), (1, ""), lines)
+        self.assertIn("missing_refusal_test create_box", lines)
+
+    def test_allowlist_requires_reason_and_owner(self):
+        curr = make_schema({"waived_action": {"rules": [{"create_object": "box", "set": {}}]}})
+        root = self.make_repo(curr, allowlist={"waivers": [{"action": "waived_action"}]})
+        code, _, err = self.run_script(root, "--allowlist", str(root / "allow.json"))
+        self.assertEqual(code, 2, err)
 
     def test_new_action_missing_criteria_and_test_fails(self):
         base = make_schema({})

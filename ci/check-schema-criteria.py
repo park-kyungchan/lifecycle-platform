@@ -75,8 +75,12 @@ def load_allowlist(path):
         raise Unreadable("allowlist waivers is not a list")
     out = set()
     for item in waivers:
-        if not isinstance(item, dict) or not isinstance(item.get("action"), str) or not item["action"].strip():
-            raise Unreadable("allowlist waiver must be an object with non-empty string action")
+        if not isinstance(item, dict):
+            raise Unreadable("allowlist waiver must be an object")
+        for field in ("action", "reason", "owner"):
+            val = item.get(field)
+            if not isinstance(val, str) or not val.strip():
+                raise Unreadable("allowlist waiver must have non-empty string %s" % field)
         out.add(item["action"].strip())
     return out
 
@@ -110,6 +114,17 @@ def criteria_codes(decl):
     return codes if codes else None
 
 
+TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
+
+
+def to_pascal(name):
+    return "".join(part[:1].upper() + part[1:] for part in name.split("_") if part)
+
+
+def tokenize(text):
+    return frozenset(TOKEN_RE.findall(text))
+
+
 def read_test_corpus(tests_dir, rehearsal):
     rust_files = []
     if tests_dir and os.path.isdir(tests_dir):
@@ -120,48 +135,52 @@ def read_test_corpus(tests_dir, rehearsal):
                     fpath = os.path.join(dirpath, fname)
                     try:
                         with open(fpath, encoding="utf-8", errors="replace") as handle:
-                            rust_files.append((fpath, handle.read()))
+                            text = handle.read()
+                            rust_files.append((fpath, text, tokenize(text)))
                     except OSError:
                         pass
     rehearsal_text = ""
+    rehearsal_tokens = frozenset()
     if rehearsal and os.path.isfile(rehearsal):
         try:
             with open(rehearsal, encoding="utf-8", errors="replace") as handle:
                 rehearsal_text = handle.read()
+                rehearsal_tokens = tokenize(rehearsal_text)
         except OSError:
             pass
-    return rust_files, rehearsal_text
+    return rust_files, rehearsal_text, rehearsal_tokens
 
 
-def word_present(word, text):
-    return re.search(r"(?<![A-Za-z0-9_])" + re.escape(word) + r"(?![A-Za-z0-9_])", text) is not None
-
-
-def has_refusal_test(action_name, codes, rust_files, rehearsal_text):
-    all_texts = [text for _, text in rust_files]
+def has_refusal_test(action_name, codes, rust_files, rehearsal_text, rehearsal_tokens):
+    pascal = to_pascal(action_name)
+    all_entries = [(text, tokens) for _, text, tokens in rust_files]
     if rehearsal_text:
-        all_texts.append(rehearsal_text)
+        all_entries.append((rehearsal_text, rehearsal_tokens))
 
+    # A criterion code match must appear in the same file as the action name (or its PascalCase type name).
     for code in codes or []:
-        if any(word_present(code, text) for text in all_texts):
-            return True
+        for _, tokens in all_entries:
+            if code in tokens and (action_name in tokens or pascal in tokens):
+                return True
 
     # Check rehearsal.sh for `refused(...)` blocks mentioning the action within a short window.
-    if rehearsal_text:
+    if rehearsal_text and action_name in rehearsal_tokens:
         r_lines = rehearsal_text.splitlines()
         for idx, line in enumerate(r_lines):
             if "refused(" in line:
                 window = "\n".join(r_lines[idx : idx + 6])
-                if word_present(action_name, window):
+                w_tokens = tokenize(window)
+                if action_name in w_tokens or pascal in w_tokens:
                     return True
 
     # Check Rust integration tests for a refusal hint near the action name.
-    for _, text in rust_files:
-        if not word_present(action_name, text):
+    for _, text, tokens in rust_files:
+        if action_name not in tokens and pascal not in tokens:
             continue
         lines = text.splitlines()
         for idx, line in enumerate(lines):
-            if word_present(action_name, line):
+            l_tokens = tokenize(line)
+            if action_name in l_tokens or pascal in l_tokens:
                 start = max(0, idx - 5)
                 end = min(len(lines), idx + 6)
                 window = "\n".join(lines[start:end])
@@ -195,7 +214,7 @@ def run(root, schema_rel=DEFAULT_SCHEMA, base_ref=None, base_schema=None, report
         checked = list(curr_actions.keys())
 
     waived_set = load_allowlist(resolve_path(root, allowlist) if allowlist else None)
-    rust_files, rehearsal_text = read_test_corpus(
+    rust_files, rehearsal_text, rehearsal_tokens = read_test_corpus(
         resolve_path(root, tests_dir) if tests_dir else None,
         resolve_path(root, rehearsal) if rehearsal else None,
     )
@@ -212,7 +231,7 @@ def run(root, schema_rel=DEFAULT_SCHEMA, base_ref=None, base_schema=None, report
         if codes is None:
             errors += 1
             lines.append("missing_criteria %s" % name)
-        if not has_refusal_test(name, codes, rust_files, rehearsal_text):
+        if not has_refusal_test(name, codes, rust_files, rehearsal_text, rehearsal_tokens):
             errors += 1
             lines.append("missing_refusal_test %s" % name)
 

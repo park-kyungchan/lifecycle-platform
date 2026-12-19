@@ -22,7 +22,7 @@ PLACEHOLDERS = frozenset(("todo", "tbd", "xxx", "???"))
 LINE_RE = re.compile(
     r"^\s*(?:[-*+]\s+)?\*{0,2}`?("
     + "|".join(re.escape(k) for k in REQUIRED_KEYS)
-    + r")`?\*{0,2}\s*[:=]\s*(.*?)\s*$"
+    + r")`?\*{0,2}\s*[:=]\*{0,2}\s*(.*?)\s*$"
 )
 JSON_BLOCK_RE = re.compile(r"```json\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
 

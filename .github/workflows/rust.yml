@@ -320,7 +320,7 @@ jobs:
           set -euo pipefail
           python3 -I -B ci/check-schema-use.py
           base_sha=""
-          if [ "${GITHUB_EVENT_NAME:-}" = pull_request ] || [ "${GITHUB_EVENT_NAME:-}" = workflow_dispatch ]; then
+          if [ "${GITHUB_EVENT_NAME:-}" = pull_request ] || [ "${GITHUB_EVENT_NAME:-}" = workflow_dispatch ] || [ "${GITHUB_EVENT_NAME:-}" = push ]; then
             base_sha=$(git rev-parse --verify HEAD^1 2>/dev/null || true)
           fi
           if [ -n "$base_sha" ] && git cat-file -e "$base_sha:ci/schema-design-debt.json" 2>/dev/null; then
@@ -335,7 +335,7 @@ jobs:
           fi
           if [ "${GITHUB_EVENT_NAME:-}" = pull_request ] && [ -n "$base_sha" ]; then
             if ! git diff --quiet "$base_sha" HEAD -- ontology/; then
-              python3 -I -B ci/check-ontology-pr.py --pr-body-env PR_BODY --skip-if-env-empty
+              python3 -I -B ci/check-ontology-pr.py --pr-body-env PR_BODY
             fi
           fi
       - name: Ontology Gates 4-5 (observe-only)
@@ -344,7 +344,7 @@ jobs:
         run: |
           set -euo pipefail
           base_sha=""
-          if [ "${GITHUB_EVENT_NAME:-}" = pull_request ] || [ "${GITHUB_EVENT_NAME:-}" = workflow_dispatch ]; then
+          if [ "${GITHUB_EVENT_NAME:-}" = pull_request ] || [ "${GITHUB_EVENT_NAME:-}" = workflow_dispatch ] || [ "${GITHUB_EVENT_NAME:-}" = push ]; then
             base_sha=$(git rev-parse --verify HEAD^1 2>/dev/null || true)
           fi
           if [ -z "$base_sha" ] || git diff --quiet "$base_sha" HEAD -- ontology/work.schema.json; then
@@ -352,12 +352,13 @@ jobs:
             exit 0
           fi
           missing=0
-          if [ ! -d ontology/scenarios ] || ! find ontology/scenarios -type f | grep -q .; then
+          if [ ! -d ontology/scenarios ] || [ -z "$(find ontology/scenarios -type f -print -quit)" ]; then
             echo "warning: gate 4 (observe-only): ontology/scenarios/ has no scenario fixtures for schema change"
             missing=1
           fi
-          if ! find ontology/ -maxdepth 3 -iname '*drill*' -o -iname '*rehearsal*' | grep -q .; then
-            echo "warning: gate 5 (observe-only): no cross-model drill or rehearsal fixture found under ontology/"
+          changed_ontology=$(git diff --name-only "$base_sha" HEAD -- ontology/)
+          if [ -z "$(printf '%s\n' "$changed_ontology" | grep -iE 'drill|rehearsal|eval' || true)" ]; then
+            echo "warning: gate 5 (observe-only): no cross-model drill, rehearsal, or eval file changed under ontology/"
             missing=1
           fi
           exit "$missing"

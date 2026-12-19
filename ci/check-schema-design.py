@@ -268,19 +268,34 @@ def given(waiver, member):
 
 def load_base_debt(root, spec):
     """Load base debt JSON from a local file path or `<git-ref>:ci/schema-design-debt.json`."""
-    candidates = [spec] if os.path.isabs(spec) else [os.path.join(root, spec), spec]
-    for path in candidates:
-        if os.path.isfile(path):
-            try:
-                with open(path, encoding='utf-8') as handle:
-                    data = json.load(handle)
-            except (OSError, ValueError) as error:
-                raise Unreadable('cannot read base debt %s: %s' % (spec, type(error).__name__))
-            if not isinstance(data, dict):
-                raise Unreadable('base debt %s is not a JSON object' % spec)
-            return debt_of(data)
     if spec.startswith('-'):
         raise Unreadable('invalid base debt ref %r' % spec)
+    looks_like_path = os.sep in spec or spec.startswith('.') or spec.endswith('.json')
+    if not looks_like_path:
+        try:
+            check = subprocess.run(
+                ['git', '-C', root, 'rev-parse', '--verify', '--quiet', '%s^{commit}' % spec],
+                capture_output=True,
+                text=True,
+            )
+            if check.returncode == 0:
+                looks_like_path = False
+            else:
+                looks_like_path = True
+        except OSError:
+            looks_like_path = True
+    if looks_like_path:
+        candidates = [spec] if os.path.isabs(spec) else [os.path.join(root, spec), spec]
+        for path in candidates:
+            if os.path.isfile(path):
+                try:
+                    with open(path, encoding='utf-8') as handle:
+                        data = json.load(handle)
+                except (OSError, ValueError) as error:
+                    raise Unreadable('cannot read base debt %s: %s' % (spec, type(error).__name__))
+                if not isinstance(data, dict):
+                    raise Unreadable('base debt %s is not a JSON object' % spec)
+                return debt_of(data)
     try:
         done = subprocess.run(
             ['git', '-C', root, 'show', '%s:%s' % (spec, DEBT)],

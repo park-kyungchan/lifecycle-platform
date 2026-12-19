@@ -30,7 +30,7 @@ class CheckOntologyPrTest(unittest.TestCase):
     def test_markdown_block_passes(self):
         body = (
             "## Summary\n"
-            "- **construct**: action_type\n"
+            "- **construct:** action_type\n"
             "- decision_table_row: state transition with submission_criteria\n"
             "- anti_patterns_checked: no_description, string_key, unreferenced_type, single_property_action, vague_name\n"
             "- reuse_check: checked existing actions, none match\n"
