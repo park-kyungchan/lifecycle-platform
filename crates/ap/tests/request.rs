@@ -3725,3 +3725,113 @@ fn r30_preinvocation_idempotent_zero_reused_refusals_and_preserves_distinct_and_
         "{out_err}"
     );
 }
+
+// spec: specs/ap/request.md#R7
+// spec: specs/ap/request.md#R10
+// spec: specs/ap/request.md#R30
+#[test]
+fn r30_antigravity_unwraps_user_request_envelope_in_preinvocation_and_stop() {
+    let mut f = F::new();
+    let home = f.home.as_ref().unwrap().to_str().unwrap().to_owned();
+    let agy_record = format!(
+        "{home}/.gemini/antigravity-cli/brain/conv-env-1/.system_generated/logs/transcript.jsonl"
+    );
+    let inner_words = "  keep inner whitespace\nline two  ";
+    let transcript = format!(
+        "{}\n",
+        json!({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": "2026-11-16T03:04:05Z",
+            "content": format!("<USER_REQUEST>\n{inner_words}\n</USER_REQUEST>")
+        })
+    );
+    f.files
+        .insert(agy_record.clone(), transcript.as_bytes().to_vec());
+
+    // (a) PreInvocation matches `<USER_REQUEST>\n...\n</USER_REQUEST>` and records verified
+    // with the exact unwrapped inner words (R10: no trimming/normalization).
+    let pre = json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": "conv-env-1",
+        "lastUserInput": inner_words,
+        "transcriptPath": agy_record,
+        "cwd": "/work/ws-work-consolidation"
+    });
+    let out = ap::request::hook(&mut f, None, &pre).unwrap();
+    let j: Value = serde_json::from_str(&out).unwrap();
+    let msg = j["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap();
+    assert!(msg.contains("(verified, unrouted) by the hook"), "{msg}");
+    let rec = f
+        .requests()
+        .into_iter()
+        .find(|(_, o)| o["session"] == "conv-env-1" && o["status"] == "current")
+        .unwrap();
+    assert_eq!(rec.1["words_verified"], true);
+    assert_eq!(rec.1["words"], inner_words);
+    assert_eq!(rec.1["record"], agy_record);
+    assert_eq!(rec.1["said_at"], "2026-11-16T03:04:05Z");
+
+    // (b) Stop upgrades an unverified AGY hook request whose transcript.jsonl USER_INPUT line
+    // is wrapped in `<USER_REQUEST>\n...\n</USER_REQUEST>` to `words_verified: true`.
+    let agy_record_2 = format!(
+        "{home}/.gemini/antigravity-cli/brain/conv-env-2/.system_generated/logs/transcript.jsonl"
+    );
+    let stop_words = "approve policy update";
+    let pre_unv = json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": "conv-env-2",
+        "lastUserInput": stop_words,
+        "transcriptPath": agy_record_2,
+        "cwd": "/work/ws-work-consolidation"
+    });
+    let out_u = ap::request::hook(&mut f, None, &pre_unv).unwrap();
+    assert!(
+        out_u.contains("(unverified, unrouted) by the hook"),
+        "{out_u}"
+    );
+    let unv_key = f
+        .requests()
+        .into_iter()
+        .find(|(_, o)| o["session"] == "conv-env-2" && o["status"] == "current")
+        .unwrap()
+        .0
+        .clone();
+    assert_eq!(f.request(&unv_key)["words_verified"], false);
+
+    let transcript_2 = format!(
+        "{}\n",
+        json!({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": "2026-11-17T12:00:00Z",
+            "content": format!("<USER_REQUEST>\n{stop_words}\n</USER_REQUEST>")
+        })
+    );
+    f.files
+        .insert(agy_record_2.clone(), transcript_2.as_bytes().to_vec());
+    let stop = json!({
+        "hookEventName": "Stop",
+        "conversationId": "conv-env-2",
+        "transcriptPath": agy_record_2,
+        "continuationActive": false
+    });
+    let sout = ap::request::hook(&mut f, None, &stop).unwrap();
+    let sj: Value = serde_json::from_str(&sout).unwrap();
+    assert_eq!(sj["decision"], "allow", "{sj}");
+    assert_eq!(f.request(&unv_key)["status"], "superseded");
+    let upgraded = f
+        .requests()
+        .into_iter()
+        .find(|(_, o)| o["session"] == "conv-env-2" && o["status"] == "current")
+        .unwrap();
+    assert_eq!(upgraded.1["words_verified"], true);
+    assert_eq!(upgraded.1["words"], stop_words);
+    assert_eq!(upgraded.1["record"], agy_record_2);
+}

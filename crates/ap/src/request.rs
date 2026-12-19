@@ -101,6 +101,19 @@ fn lead_message(text: &str) -> bool {
             .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
     })
 }
+/// Strips an outer Antigravity `<USER_REQUEST>` envelope from a `USER_INPUT` line's `content`
+/// without trimming or normalizing the inner user words (R7 (d), R10).
+fn unwrap_agy_user_request(content: &str) -> &str {
+    content
+        .strip_prefix("<USER_REQUEST>\n")
+        .and_then(|s| s.strip_suffix("\n</USER_REQUEST>"))
+        .or_else(|| {
+            content
+                .strip_prefix("<USER_REQUEST>")
+                .and_then(|s| s.strip_suffix("</USER_REQUEST>"))
+        })
+        .unwrap_or(content)
+}
 /// The words of a session record at the second `at`: the strings of the user's lines of that second
 /// (`specs/ap/request.md` R7 (a) to (d)), byte-equal ones counted once; exactly one is the words.
 fn from_record(bytes: &[u8], at: &str) -> Result<String, Failure> {
@@ -115,7 +128,7 @@ fn from_record(bytes: &[u8], at: &str) -> Result<String, Failure> {
         {
             continue;
         }
-        let (time, said, by_user) = match v["type"].as_str() {
+        let (time, said, by_user, agy_user) = match v["type"].as_str() {
             Some("user") => {
                 let human = match &v["origin"] {
                     Value::Null => true,
@@ -125,24 +138,29 @@ fn from_record(bytes: &[u8], at: &str) -> Result<String, Failure> {
                 if !human || matches!(row, Some("harness" | "local" | "hook")) {
                     continue;
                 }
-                (&v["timestamp"], &v["message"]["content"], true)
+                (&v["timestamp"], &v["message"]["content"], true, false)
             }
             Some("queue-operation") if v["operation"] == "enqueue" => {
-                (&v["timestamp"], &v["content"], false)
+                (&v["timestamp"], &v["content"], false, false)
             }
             Some("attachment")
                 if v["attachment"]["type"] == "queued_command"
                     && v["attachment"]["origin"]["kind"] == "human" =>
             {
-                (&v["timestamp"], &v["attachment"]["prompt"], false)
+                (&v["timestamp"], &v["attachment"]["prompt"], false, false)
             }
             Some("USER_INPUT") if v["source"].is_null() || v["source"] == "USER_EXPLICIT" => {
-                (&v["created_at"], &v["content"], true)
+                (&v["created_at"], &v["content"], true, true)
             }
             _ => continue,
         };
         let (Some(time), Some(w)) = (time.as_str(), said.as_str()) else {
             continue;
+        };
+        let w = if agy_user {
+            unwrap_agy_user_request(w)
+        } else {
+            w
         };
         if (by_user || !envelope(w)) && time.starts_with(at) && !found.iter().any(|f| f == w) {
             found.push(w.to_owned());
@@ -886,7 +904,7 @@ fn agy_prompt_line(bytes: &[u8], prompt: &str) -> Option<String> {
         };
         if v["type"] == "USER_INPUT"
             && (v["source"].is_null() || v["source"] == "USER_EXPLICIT")
-            && v["content"].as_str() == Some(prompt)
+            && v["content"].as_str().map(unwrap_agy_user_request) == Some(prompt)
         {
             found = Some(v["created_at"].clone());
         }
@@ -1221,6 +1239,11 @@ fn record_has_user_words(bytes: &[u8], claude: bool, words: &str, truncated: boo
         };
         let (Some(time), Some(w)) = (time.as_str(), said.as_str()) else {
             continue;
+        };
+        let w = if claude {
+            w
+        } else {
+            unwrap_agy_user_request(w)
         };
         if !by_user && envelope(w) {
             continue;
