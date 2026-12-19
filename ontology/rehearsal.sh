@@ -2588,32 +2588,70 @@ assert mig_ok.returncode == 0 and json.loads(mig_ok.stdout) == {"carried": 0, "a
 mig_bad = subprocess.run([str(SCHEMA.parent / "migrate"), str(v57_mig_store), "57", "58"], text=True, capture_output=True, env=dict(os.environ, ONT_BIN=ONT))
 assert mig_bad.returncode == 2 and json.loads(mig_bad.stdout) == {"status": "unknown_pair"}, (mig_bad.returncode, mig_bad.stdout)
 
-# 32b. #1/#2/#3 SQLite parity: exact work@56 vs work@57 on the populated rehearsal store (read-only temp copy)
-import shutil, sqlite3
-def run_sql_in_copy(db_src, sql, params):
-    tmp_db = STORE.parent / "parity-tmp.sqlite"
-    shutil.copy2(db_src, tmp_db)
-    con = sqlite3.connect(str(tmp_db))
-    con.create_function("ont_day", 1, lambda ts: datetime.datetime.fromtimestamp(int(ts), datetime.timezone.utc).strftime("%Y-%m-%d"))
-    try:
-        cur = con.execute(sql, params)
-        cols = [d[0] for d in cur.description]
-        rows = [list(r) for r in cur.fetchall()]
-        return cols, rows
-    finally:
-        con.close()
-        tmp_db.unlink(missing_ok=True)
+# 32b. #1/#2/#3 SQLite parity: exact work@56 vs work@57 on a dedicated non-empty fixture covering ALL 10 wave exception kinds
+def ins_head(db, ot, key, fields):
+    wrapped = json.dumps({k: {"kind": "value", "value": v} for k, v in fields.items()})
+    cur = db.execute(
+        "INSERT INTO history(type, key, revision, source_revision, observed_at, fresh_until, change, coverage, fields, lineage, ingested_at, schema_version) "
+        "VALUES (?, ?, 'r1', 'r1', ?, ?, 'initial', 'complete', ?, '{}', ?, 57)",
+        (ot, key, NOW, NOW + 86400, wrapped, NOW),
+    )
+    db.execute(
+        "INSERT OR REPLACE INTO heads(type, key, fields, revision, sequence, scope, retracted) VALUES (?, ?, ?, 'r1', ?, '{}', 0)",
+        (ot, key, wrapped, cur.lastrowid),
+    )
+
+import sqlite3
+par_store = STORE.parent / "store-w57-parity"
+par_store.mkdir(parents=True, exist_ok=True)
+(par_store / "roles.json").write_bytes((STORE / "roles.json").read_bytes())
+rc, out = ont_at(par_store, ["schema", "install", str(SCHEMA)])
+assert rc == 0 and out["result"]["version"] == 57, out
+par_db = sqlite3.connect(str(par_store / "work.sqlite"))
+par_db.create_function("ont_day", 1, lambda ts: datetime.datetime.fromtimestamp(int(ts), datetime.timezone.utc).strftime("%Y-%m-%d"))
+par_ref = lambda t, k: {"object_type": t, "namespace": NS, "native_key": k}
+ins_head(par_db, "intent", "pi1", {"status": "confirmed", "outcome": "o1", "amended_at": utc(NOW - 500)})
+ins_head(par_db, "intent", "pi2", {"status": "draft", "outcome": "o2", "amended_at": utc(NOW - 400)})
+ins_head(par_db, "hold", "ph1", {"status": "active"})
+ins_head(par_db, "credit_pool", "pcp1", {"pool_kind": "monthly_credit", "remaining_pct": 50, "priority": 1, "expires_at": "2027-01-01T00:00:00Z"})
+ins_head(par_db, "wave", "pw1", {"number": 1, "state": "running", "intent": par_ref("intent", "pi1")})
+ins_head(par_db, "unit", "pu-ov1", {"lane": "objective", "state": "running", "intent": par_ref("intent", "pi1"), "wave_ref": par_ref("wave", "pw1"), "repository": "o/r", "write_set": ["src/a/**", "src/exact.rs"]})
+ins_head(par_db, "unit", "pu-ov2", {"lane": "objective", "state": "ready", "intent": par_ref("intent", "pi2"), "repository": "o/r", "write_set": ["src/a/b.rs", "src/exact.rs"]})
+ins_head(par_db, "unit", "pu-owing", {"lane": "objective", "state": "merged", "intent": par_ref("intent", "pi1"), "use": "real use"})
+ins_head(par_db, "unit", "pu-stop", {"state": "stopped", "stop_cause": "boom", "wave_ref": par_ref("wave", "pw1")})
+ins_head(par_db, "unit", "pu-rdy", {"state": "ready", "ready_at": utc(NOW - 3600), "waits_on": "start failed", "wave_ref": par_ref("wave", "pw1")})
+ins_head(par_db, "unit", "pu-app", {"state": "accepted", "guarded": 1, "head": "h1", "approved_head": "", "approval_packet_digest": "dig1", "wave_ref": par_ref("wave", "pw1")})
+ins_head(par_db, "unit", "pu-pkt", {"state": "accepted", "guarded": 1, "head": "h2", "approved_head": "", "wave_ref": par_ref("wave", "pw1")})
+ins_head(par_db, "unit", "pu-amd", {"state": "draft", "stop_cause": "prev stop", "wave_ref": par_ref("wave", "pw1")})
+ins_head(par_db, "unit", "pu-eff", {"state": "accepted", "class": "effect", "guarded": 0, "head": "h3", "wave_ref": par_ref("wave", "pw1")})
+ins_head(par_db, "unit", "pu-mref", {"state": "accepted", "guarded": 0, "class": "plain", "head": "h4", "wave_ref": par_ref("wave", "pw1")})
+ins_head(par_db, "merge", "pm-ref", {"unit": par_ref("unit", "pu-mref"), "head": "h4", "status": "closed", "outcome": "check_failed", "queued_at": utc(NOW - 100)})
+ins_head(par_db, "unit", "pu-done", {"state": "done", "wave_ref": par_ref("wave", "pw1")})
+ins_head(par_db, "install", "pins-f", {"outcome": "failed"})
+ins_head(par_db, "merge", "pm-ins", {"unit": par_ref("unit", "pu-done"), "install": par_ref("install", "pins-f"), "installed_at": utc(NOW - 50), "status": "closed", "outcome": "landed", "queued_at": utc(NOW - 60)})
+ins_head(par_db, "finding", "pf-unit", {"state": "open", "unit": par_ref("unit", "pu-done"), "severity": "urgent", "summary": "s1"})
+ins_head(par_db, "finding", "pf-subj", {"state": "open", "subject": par_ref("unit", "pu-done"), "severity": "act", "summary": "s2"})
+ins_head(par_db, "question", "pq-due", {"state": "open", "wave": par_ref("wave", "pw1"), "due_at": utc(NOW - 10), "text": "q"})
+ins_head(par_db, "question", "pq-eq", {"state": "open", "wave": par_ref("wave", "pw1"), "due_at": utc(NOW), "text": "q-boundary"})
+par_db.commit()
 
 for fn_name, params in [
     ("sql_work_brief", {}),
     ("sql_write_set_overlap", {}),
-    ("sql_wave_exceptions", {"wave": "rehearsal-7", "now": NOW}),
+    ("sql_wave_exceptions", {"wave": "pw1", "now": NOW}),
 ]:
-    c56, r56 = run_sql_in_copy(STORE / "work.sqlite", schema_56["functions"][fn_name]["sql"], params)
-    c57, r57 = run_sql_in_copy(STORE / "work.sqlite", schema["functions"][fn_name]["sql"], params)
+    cur56 = par_db.execute(schema_56["functions"][fn_name]["sql"], params)
+    c56, r56 = [d[0] for d in cur56.description], [list(r) for r in cur56.fetchall()]
+    cur57 = par_db.execute(schema["functions"][fn_name]["sql"], params)
+    c57, r57 = [d[0] for d in cur57.description], [list(r) for r in cur57.fetchall()]
     assert len(r56) > 0, (fn_name, "parity fixture must be non-empty")
     assert c56 == c57 and r56 == r57, (fn_name, c56, c57, len(r56), len(r57), r56[:3], r57[:3])
+    if fn_name == "sql_wave_exceptions":
+        want_kinds = {"stopped", "ready_waiting", "approve", "packet_missing", "amended_after_stop", "effect_unguarded", "merge_refused", "install_failed", "finding_open", "question_due"}
+        assert {r[0] for r in r57} == want_kinds, {r[0] for r in r57}
+        assert not any(r[1] == "pq-eq" for r in r57), "question_due strict < boundary failed"
     print(f"SQLite parity {fn_name}: {len(r56)}={len(r57)} rows, 0 diffs")
+par_db.close()
 
 # 32c. FX-5: D1 sql_ontology_governance_metrics empty window + literal §4.1 5-merge fixture (4/2/2/1/5000)
 d1_store = STORE.parent / "store-w57-d1"
