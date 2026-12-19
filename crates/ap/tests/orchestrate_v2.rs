@@ -633,7 +633,7 @@ fn cli_orchestrate_plan_explain_pause_and_resume_accept_flags() {
 fn work55_schema_criteria_and_grants_contract() {
     let raw = include_str!("../../../ontology/work.schema.json");
     let schema: serde_json::Value = serde_json::from_str(raw).unwrap();
-    assert_eq!(schema["version"], 55);
+    assert_eq!(schema["version"], 56);
     // Carbon MF-01: zero orchestration_plan event object.
     assert!(schema["object_types"].get("orchestration_plan").is_none());
     assert!(

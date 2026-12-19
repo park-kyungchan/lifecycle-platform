@@ -42,7 +42,7 @@ fn sorted(mut v: Vec<String>) -> Vec<String> {
 #[test]
 fn grants_hold_the_roles_of_the_table() {
     let s = schema();
-    assert_eq!(s["version"], 55);
+    assert_eq!(s["version"], 56);
     let grants = s["grants"].as_array().unwrap();
     assert_eq!(grants.len(), 14);
     // The grant without a role: the reads and derivations of all kept OTs, no actions, and every work function.
@@ -122,6 +122,9 @@ fn grants_hold_the_roles_of_the_table() {
         "mark_plan_reviewed",
         "mark_design_reviewed",
         "use_owner_word",
+        "import_offload_archive",
+        "prune_offload_archive",
+        "close_offload_archive",
     ] {
         let owners: Vec<&str> = held
             .iter()
@@ -164,6 +167,7 @@ fn grants_hold_the_roles_of_the_table() {
         json!([
             "close_finding",
             "open_finding",
+            "record_offload_archive",
             "record_service_pass",
             "reopen_finding",
             "see_finding_again",
@@ -175,6 +179,7 @@ fn grants_hold_the_roles_of_the_table() {
         [
             "cost",
             "share",
+            "sql_archives_pending_prune",
             "sql_check_host",
             "sql_forest_brief",
             "sql_merge_clearance",
@@ -228,10 +233,12 @@ fn grants_hold_the_roles_of_the_table() {
         json!([
             "ask_question",
             "block_wave",
+            "end_suppression",
             "open_finding",
             "record_use",
             "reopen_finding",
-            "see_finding_again"
+            "see_finding_again",
+            "set_suppression"
         ])
     );
     assert_eq!(strings(&held["rule"]["functions"]), functions);
@@ -241,6 +248,7 @@ fn grants_hold_the_roles_of_the_table() {
         [
             "cost",
             "share",
+            "sql_active_suppressions",
             "sql_check_host",
             "sql_forest_brief",
             "sql_merge_clearance",
@@ -249,6 +257,7 @@ fn grants_hold_the_roles_of_the_table() {
             "sql_open_questions",
             "sql_open_sessions",
             "sql_orchestrator_queue",
+            "sql_pace",
             "sql_route_model",
             "sql_service_health",
             "sql_stop_disposition",
