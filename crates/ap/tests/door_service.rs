@@ -59,6 +59,8 @@ struct TempEnv {
     store_dir: PathBuf,
     bin_dir: PathBuf,
     log_path: PathBuf,
+    rules_path: PathBuf,
+    merge_flag: PathBuf,
     calls_log: PathBuf,
     systemctl_log: PathBuf,
     sleep_file: PathBuf,
@@ -92,6 +94,8 @@ impl TempEnv {
         }
         let sock = sock_dir.join("door.sock");
         let log_path = root.join("door-service.jsonl");
+        let rules_path = root.join("orchestrate-rules.json");
+        let merge_flag = root.join("pending-merge");
         let calls_log = root.join("ont-calls.jsonl");
         let systemctl_log = root.join("systemctl-calls.jsonl");
         let sleep_file = root.join("ont-sleep");
@@ -102,6 +106,8 @@ impl TempEnv {
             store_dir,
             bin_dir,
             log_path,
+            rules_path,
+            merge_flag,
             calls_log,
             systemctl_log,
             sleep_file,
@@ -207,16 +213,25 @@ elif argv and argv[0] == "action":
             "edits": [],
         }},
     }}) + "\n")
+elif argv and argv[0] == "search":
+    objs = [{{"id": {{"object_type": "merge", "native_key": "m-pending"}}}}] if (os.path.exists({merge_flag:?}) and body.get("object_type") == "merge") else []
+    sys.stdout.write(json.dumps({{
+        "status": "ok",
+        "now": 1795000000,
+        "schema": {{"work": {{"version": 53}}}},
+        "result": {{"assertion": assertion, "op": "search", "basis": {{"qualified": True}}, "objects": objs}},
+    }}) + "\n")
 else:
     sys.stdout.write(json.dumps({{
         "status": "ok",
         "now": 1795000000,
-        "schema": {{"work": {{"version": 51}}}},
+        "schema": {{"work": {{"version": 53}}}},
         "result": {{"assertion": assertion, "op": argv[0] if argv else None}},
     }}) + "\n")
 "#,
             sleep_path = self.sleep_file.to_string_lossy(),
             calls_log = self.calls_log.to_string_lossy(),
+            merge_flag = self.merge_flag.to_string_lossy(),
         );
         let ont_path = self.bin_dir.join("ont");
         fs::write(&ont_path, ont_script).unwrap();
@@ -254,6 +269,22 @@ sys.stdout.write("queued\n")
         fs::rename(&tmp, &path).unwrap();
     }
 
+    fn write_rules(&self, doc: Value, mode: u32) {
+        let tmp = self.root.join(".orchestrate-rules.json.tmp");
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(mode)
+            .open(&tmp)
+            .unwrap();
+        f.write_all(doc.to_string().as_bytes()).unwrap();
+        f.sync_all().unwrap();
+        drop(f);
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(mode)).unwrap();
+        fs::rename(&tmp, &self.rules_path).unwrap();
+    }
+
     fn start_daemon(&self) -> DaemonGuard {
         let path_env = format!(
             "{}:/usr/local/bin:/usr/bin:/bin",
@@ -271,6 +302,8 @@ sys.stdout.write("queued\n")
                 self.store_dir.to_str().unwrap(),
                 "--log",
                 self.log_path.to_str().unwrap(),
+                "--rules",
+                self.rules_path.to_str().unwrap(),
             ])
             .env_clear()
             .env("PATH", path_env)
@@ -798,9 +831,74 @@ fn r13_assertion_fd_minimal_env_roles_live_reread_and_deliver_run() {
     assert_eq!(calls[6]["argv"][2], "--client");
     assert_eq!(calls[6]["argv"][3], "ap");
 
-    // 3. deliver_run proxied over socket for admitted `rule` principal.
+    // 3. deliver_run proxied over socket for admitted `rule` principal, gated by orchestrate-rules.json
+    // and live store fact existence (Design §12.1 I3).
+    // 3a. Missing rules file -> refused rule_scope, nothing queued.
+    let (_, _, end) = env.send_as_nobody(
+        &json!({"door": 1, "verb": "deliver_run", "role": "rule", "rule": "deliver-run-on-merge", "run": "tick-0"}).to_string(),
+    );
+    assert_eq!(
+        end,
+        json!({"refused": {"code": "not_admitted", "field": "rule_scope"}})
+    );
+    // 3b. Disabled rule -> refused rule_scope.
+    env.write_rules(
+        json!({"rules": [{"name": "deliver-run-on-merge", "effect_action": "deliver:run", "enabled": false}]}),
+        0o644,
+    );
+    let (_, _, end) = env.send_as_nobody(
+        &json!({"door": 1, "verb": "deliver_run", "role": "rule", "rule": "deliver-run-on-merge"})
+            .to_string(),
+    );
+    assert_eq!(
+        end,
+        json!({"refused": {"code": "not_admitted", "field": "rule_scope"}})
+    );
+    // 3c. Enabled rule with wrong scope -> refused rule_scope.
+    env.write_rules(
+        json!({"rules": [{"name": "deliver-run-on-merge", "effect_action": "deliver:run", "enabled": true, "scope": ["unit:used"]}]}),
+        0o644,
+    );
+    let (_, _, end) = env.send_as_nobody(
+        &json!({"door": 1, "verb": "deliver_run", "role": "rule", "rule": "deliver-run-on-merge"})
+            .to_string(),
+    );
+    assert_eq!(
+        end,
+        json!({"refused": {"code": "not_admitted", "field": "rule_scope"}})
+    );
+    // 3d. Enabled rule with expired timestamp -> refused rule_scope.
+    env.write_rules(
+        json!({"rules": [{"name": "deliver-run-on-merge", "effect_action": "deliver:run", "enabled": true, "expiry": "2020-01-01T00:00:00Z"}]}),
+        0o644,
+    );
+    let (_, _, end) = env.send_as_nobody(
+        &json!({"door": 1, "verb": "deliver_run", "role": "rule", "rule": "deliver-run-on-merge"})
+            .to_string(),
+    );
+    assert_eq!(
+        end,
+        json!({"refused": {"code": "not_admitted", "field": "rule_scope"}})
+    );
+    // 3e. Enabled rule, no pending merge fact in store -> refused rule_scope.
+    env.write_rules(
+        json!({"rules": [{"name": "deliver-run-on-merge", "effect_action": "deliver:run", "enabled": true, "scope": ["deliver:run"]}]}),
+        0o644,
+    );
+    let (_, _, end) = env.send_as_nobody(
+        &json!({"door": 1, "verb": "deliver_run", "role": "rule", "rule": "deliver-run-on-merge"})
+            .to_string(),
+    );
+    assert_eq!(
+        end,
+        json!({"refused": {"code": "not_admitted", "field": "rule_scope"}})
+    );
+    assert!(TempEnv::read_jsonl(&env.systemctl_log).is_empty());
+
+    // 3f. Enabled rule + pending landed-not-installed merge -> queued.
+    fs::write(&env.merge_flag, "1").unwrap();
     let (out, _, end) = env.send_as_nobody(
-        &json!({"door": 1, "verb": "deliver_run", "role": "rule", "run": "tick-1"}).to_string(),
+        &json!({"door": 1, "verb": "deliver_run", "role": "rule", "rule": "deliver-run-on-merge", "run": "tick-1"}).to_string(),
     );
     assert_eq!(end, json!({"exit": 0}));
     assert_eq!(

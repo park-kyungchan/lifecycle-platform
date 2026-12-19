@@ -571,7 +571,10 @@ fn cli_end_to_end_and_systemd_units_match_contract() {
     let svc = fs::read_to_string(repo_root.join("deploy/ap-orchestrate.service")).unwrap();
     assert!(svc.contains("ExecStart=/usr/local/bin/ap orchestrate tick"));
     assert!(svc.contains("CPUQuota=15%"));
-    assert!(svc.contains("Environment=ONT_ROLE=dispatch"));
+    assert!(svc.contains("User=ap-rule"));
+    assert!(svc.contains("Group=ap-rule"));
+    assert!(svc.contains("Environment=ONT_ROLE=rule"));
+    assert!(svc.contains("Environment=HOME=/var/lib/agent-platform/orchestrator"));
     assert!(svc.contains("NoNewPrivileges=yes"));
     assert!(svc.contains("UMask=0077"));
     assert!(svc.contains("StateDirectory=agent-platform/orchestrator"));
@@ -4030,6 +4033,7 @@ fn applied_answer(outcome: &str) -> Value {
 // spec: specs/ap/orchestrate.md#R12
 // spec: specs/ap/orchestrate.md#R21
 #[test]
+// spec: specs/ap/orchestrate.md#R15
 fn effect_unit_used_runs_use_check_and_skips_free_text() {
     let dir = TempDir::new("unit-used");
     let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
@@ -4181,7 +4185,7 @@ fn effect_unit_used_runs_use_check_and_skips_free_text() {
         effect_request_id("unit-used-on-install", "level:use:u-check")
     );
     assert!(ont_admits_request_id(sent), "{sent}");
-    assert_eq!(apply.input["role"], "lead");
+    assert_eq!(apply.input["role"], "rule");
     assert_eq!(apply.input["parameters"]["unit"]["native_key"], "u-check");
     assert_eq!(
         apply.input["parameters"]["evidence"],
@@ -5406,6 +5410,7 @@ fn deliver_once(
 
 // spec: specs/ap/orchestrate.md#R22
 #[test]
+// spec: specs/ap/orchestrate.md#R15
 fn r22_every_terminal_end_opens_a_finding_and_emits_deliver_terminal() {
     let cases: Vec<(Value, i32, &str)> = vec![
         (
@@ -5495,7 +5500,7 @@ fn r22_every_terminal_end_opens_a_finding_and_emits_deliver_terminal() {
         assert_eq!(body["action_type"], "open_finding");
         assert_eq!(
             (body["agent"].as_str(), body["role"].as_str()),
-            (Some("ap-orchestrate"), Some("lead"))
+            (Some("ap-orchestrate"), Some("rule"))
         );
         let p = &body["parameters"];
         let key = format!("deliver-run-{}", reason.replace([':', '_'], "-"));

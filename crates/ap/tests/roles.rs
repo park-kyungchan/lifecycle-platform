@@ -38,12 +38,13 @@ fn sorted(mut v: Vec<String>) -> Vec<String> {
 
 // spec: specs/ap/roles.md#R1
 // spec: specs/ap/roles.md#R2
+// spec: specs/ap/roles.md#R7
 #[test]
 fn grants_hold_the_roles_of_the_table() {
     let s = schema();
-    assert_eq!(s["version"], 52);
+    assert_eq!(s["version"], 53);
     let grants = s["grants"].as_array().unwrap();
-    assert_eq!(grants.len(), 13);
+    assert_eq!(grants.len(), 14);
     // The grant without a role: the reads and derivations of all kept OTs, no actions, and every work function.
     let functions = sorted(
         s["functions"]
@@ -69,6 +70,7 @@ fn grants_hold_the_roles_of_the_table() {
         "watch",
         "measure",
         "train",
+        "rule",
     ]
     .into_iter()
     .chain(STAGES)
@@ -186,24 +188,52 @@ fn grants_hold_the_roles_of_the_table() {
             "sql_write_set_overlap"
         ]
     );
-    // Schema version 52: only `lead` and `watch` hold `record_service_pass` and `sql_service_health`
-    // (`sql_pass_outcome_of` is held via `grants[0]` and `lead`).
-    for (name, field) in [
-        ("record_service_pass", "actions"),
-        ("sql_service_health", "functions"),
-    ] {
-        let owners: Vec<&str> = held
-            .iter()
-            .filter(|(_, g)| strings(&g[field]).iter().any(|x| x == name))
-            .map(|(r, _)| *r)
-            .collect();
-        assert_eq!(owners, ["lead", "watch"], "{name}");
-    }
+    // Schema version 52/53: `record_service_pass` stays `lead` and `watch` only;
+    // `sql_service_health` is held by `dispatch`, `lead`, `rule`, and `watch`
+    // (`sql_pass_outcome_of` is held via `grants[0]`, `lead`, and `rule`).
+    let rsp_owners: Vec<&str> = held
+        .iter()
+        .filter(|(_, g)| {
+            strings(&g["actions"])
+                .iter()
+                .any(|x| x == "record_service_pass")
+        })
+        .map(|(r, _)| *r)
+        .collect();
+    assert_eq!(rsp_owners, ["lead", "watch"], "record_service_pass");
+    let health_owners: Vec<&str> = held
+        .iter()
+        .filter(|(_, g)| {
+            strings(&g["functions"])
+                .iter()
+                .any(|x| x == "sql_service_health")
+        })
+        .map(|(r, _)| *r)
+        .collect();
+    assert_eq!(
+        health_owners,
+        ["dispatch", "lead", "rule", "watch"],
+        "sql_service_health"
+    );
     assert!(
         strings(&base["functions"])
             .iter()
             .any(|x| x == "sql_pass_outcome_of")
     );
+    // Schema version 53: `rule` holds all work functions and narrow non-gate rule actions only.
+    assert_eq!(
+        held["rule"]["actions"],
+        json!([
+            "ask_question",
+            "block_wave",
+            "open_finding",
+            "record_use",
+            "reopen_finding",
+            "see_finding_again"
+        ])
+    );
+    assert_eq!(strings(&held["rule"]["functions"]), functions);
+    assert!(!strings(&held["rule"]["actions"]).contains(&"approve_unit".to_owned()));
     assert_eq!(
         strings(&held["dispatch"]["functions"]),
         [
@@ -216,6 +246,7 @@ fn grants_hold_the_roles_of_the_table() {
             "sql_open_questions",
             "sql_open_sessions",
             "sql_route_model",
+            "sql_service_health",
             "sql_stop_disposition",
             "sql_unit_trace",
             "sql_units_owing_use",
@@ -367,6 +398,7 @@ fn grants_hold_the_roles_of_the_table() {
 }
 
 // spec: specs/ap/roles.md#R5
+// spec: specs/ap/roles.md#R7
 #[test]
 fn roles_file_lists_every_role() {
     let file: Value =
@@ -375,7 +407,7 @@ fn roles_file_lists_every_role() {
     assert_eq!(file.as_object().unwrap().len(), 1);
     let mut keys: Vec<&str> = principals.keys().map(String::as_str).collect();
     keys.sort();
-    assert_eq!(keys, ["ts:park-kyungchan@github", "uid:0"]);
+    assert_eq!(keys, ["ts:park-kyungchan@github", "uid:0", "uid:970"]);
     let listed = strings(&principals["uid:0"]);
     assert_eq!(listed, sorted(listed.clone()));
     let granted: BTreeSet<String> = schema()["grants"]
@@ -384,13 +416,16 @@ fn roles_file_lists_every_role() {
         .iter()
         .filter_map(|g| g["role"].as_str().map(str::to_owned))
         .collect();
-    // `uid:0` holds the roles of the grants and `academy`, the role of the
-    // Academy's domain, which no work grant names.
+    // `uid:0` holds the roles of the grants except `rule` (held solely by `uid:970` / `ap-rule`),
+    // plus `academy`, the role of the Academy's domain, which no work grant names.
     assert!(!granted.contains("academy"));
+    assert!(!listed.contains(&"rule".to_owned()));
     let mut expected = granted.clone();
+    expected.remove("rule");
     expected.insert("academy".to_owned());
     assert_eq!(listed.iter().cloned().collect::<BTreeSet<_>>(), expected);
     assert_eq!(listed.len(), expected.len());
+    assert_eq!(strings(&principals["uid:970"]), ["rule"]);
     let ts_roles = strings(&principals["ts:park-kyungchan@github"]);
     assert_eq!(ts_roles, ["lead"]);
     for role in &ts_roles {
@@ -412,7 +447,7 @@ fn roles_file_lists_every_role() {
 fn every_service_names_its_role() {
     let table: BTreeMap<&str, &str> = BTreeMap::from([
         ("ap-work", "dispatch"),
-        ("ap-orchestrate", "dispatch"),
+        ("ap-orchestrate", "rule"),
         ("ap-deliver", "deliver"),
         ("ap-watch", "watch"),
         ("ap-watch-settings", "watch"),

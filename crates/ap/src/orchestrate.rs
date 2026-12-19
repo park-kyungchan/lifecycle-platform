@@ -88,8 +88,8 @@ pub const LEAD_START_ROLE: &str = "lead";
 pub const DELIVER_TERMINAL: &str = "deliver_terminal";
 
 /// The role a `deliver:run` effect claims for its finding (`open_finding`, `see_finding_again`,
-/// `reopen_finding`): `lead`, whose grant holds them, while `deploy/roles.json` has no role `rule`.
-pub const DELIVER_FINDING_ROLE: &str = "lead";
+/// `reopen_finding`): `rule` (`work@53`, `specs/ap/roles.md` R7).
+pub const DELIVER_FINDING_ROLE: &str = "rule";
 
 /// The detector of the findings of `deliver:run` (`specs/ap/orchestrate.md` R22).
 pub const DELIVER_DETECTOR: &str = "ap-deliver-run";
@@ -131,9 +131,8 @@ const LEVEL_READ_MAX: usize = 1_000;
 /// (`specs/ap/orchestrate.md` R21).
 pub const USE_CHECK_SECONDS: u64 = 300;
 
-/// The role a `unit:used` effect claims for `record_use`: the role whose grant holds that action
-/// (`specs/ap/roles.md` R2) until the role `rule` of `specs/ap/roles.md` R7 exists.
-pub const UNIT_USED_ROLE: &str = "lead";
+/// The role a `unit:used` effect claims for `record_use`: `rule` (`work@53`, `specs/ap/roles.md` R7).
+pub const UNIT_USED_ROLE: &str = "rule";
 
 /// The bound of `record_use`'s `evidence` in bytes (`ontology/work.schema.json`).
 const USE_EVIDENCE_MAX_BYTES: usize = 1_000;
@@ -3464,14 +3463,44 @@ fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-/// Asks the door for `deliver_run` as the rule engine (`specs/ap/door.md` R14) after reading the
-/// record as it stands: the record's digest before the request, and whether the service was
+/// Asks the door for `deliver_run` as the rule engine (`specs/ap/door.md` R11, R14) after reading
+/// the record as it stands: the record's digest before the request, and whether the service was
 /// already running (its run may predate the merge, so one more delivery follows it).
 fn deliver_request(
     sys: &mut impl System,
+    rule_name: &str,
 ) -> Result<(Option<String>, bool), crate::door::DeliverError> {
     let st = crate::door::deliver_state(sys).map_err(crate::door::DeliverError::Failed)?;
-    crate::door::deliver_run(sys, &crate::door::Caller::RULE_ENGINE)?;
+    if let Some(sock) = crate::store::service_socket(sys) {
+        let req = json!({
+            "door": 1,
+            "verb": "deliver_run",
+            "role": "rule",
+            "rule": rule_name,
+        });
+        match crate::door::call_service(Path::new(&sock), &req, 30_000) {
+            Ok(r) if r.success && r.exit == Some(0) => {}
+            Ok(r) => {
+                return Err(crate::door::DeliverError::Failed(match r.exit {
+                    Some(n) => format!("systemctl_exit_{n}"),
+                    None => "systemctl_killed".to_owned(),
+                }));
+            }
+            Err(f) if f.code == "not_admitted" => {
+                let field: &'static str = match f.field.as_str() {
+                    "rule_scope" => "rule_scope",
+                    "role" => "role",
+                    "uid" => "uid",
+                    "principal" => "principal",
+                    _ => "rule_scope",
+                };
+                return Err(crate::door::DeliverError::Refused("not_admitted", field));
+            }
+            Err(f) => return Err(crate::door::DeliverError::Failed(f.code.to_owned())),
+        }
+    } else {
+        crate::door::deliver_run(sys, &crate::door::Caller::RULE_ENGINE)?;
+    }
     Ok((st.record.as_deref().map(sha256_hex), st.running))
 }
 
@@ -3496,7 +3525,7 @@ fn deliver_run_effect(
         p.again |= p.requested || p.terminal.is_some();
         return EffectOutcome::Applied("coalesced".to_owned());
     }
-    match deliver_request(sys) {
+    match deliver_request(sys, &rule.name) {
         Ok((before, running)) => {
             state.deliver_run = Some(DeliverPending {
                 rule: rule.name.clone(),
@@ -3682,7 +3711,7 @@ fn poll_deliver_run(
             state.deliver_run = None;
             return true;
         }
-        match deliver_request(sys) {
+        match deliver_request(sys, &rule.name) {
             Ok((before, running)) => {
                 p.requested = true;
                 p.requested_epoch = epoch;
@@ -3860,7 +3889,7 @@ fn deliver_conclude(
         terminal: None,
         finding_tries: 0,
     };
-    match deliver_request(sys) {
+    match deliver_request(sys, &rule.name) {
         Ok((before, running)) => {
             state.deliver_run = Some(DeliverPending {
                 requested: true,
@@ -3983,14 +4012,10 @@ fn store_effect_call(
     command: &[&str],
     body: &Value,
 ) -> Result<Value, EffectOutcome> {
-    let store_str = store_dir.to_string_lossy();
-    let mut cmd_args = args(command);
-    cmd_args.extend(args(&["--sql-store", store_str.as_ref()]));
     let again = |code: &str| EffectOutcome::Failed(code.to_owned(), true);
     let mut tries = 0usize;
     loop {
-        let reply = sys
-            .call("ont", &cmd_args, body, 30_000)
+        let reply = orchestrate_ont_call(sys, store_dir, command, body, 30_000, None)
             .map_err(|f| again(f.code))?;
         let v: Value =
             serde_json::from_slice(&reply.bytes).map_err(|_| again("store_answer_unreadable"))?;
@@ -4079,28 +4104,25 @@ fn run_use_check_store(
     pointer: &str,
     equals: &Value,
 ) -> Result<(), EffectOutcome> {
-    let store_str = store_dir.to_string_lossy();
-    let (mut cmd_args, body) = match source {
-        UseCheckSource::Function(name) => {
-            (args(&["fn", name]), json!({ "parameters": check_args }))
-        }
-        UseCheckSource::View(name) => (
-            args(&["render"]),
-            json!({ "view": name, "args": check_args }),
+    let (command, body): (Vec<&str>, Value) = match source {
+        UseCheckSource::Function(name) => (
+            vec!["fn", name.as_str()],
+            json!({ "parameters": check_args }),
         ),
+        UseCheckSource::View(name) => (vec!["render"], json!({ "view": name, "args": check_args })),
     };
-    cmd_args.extend(args(&["--sql-store", store_str.as_ref()]));
     let again = |code: &str| EffectOutcome::Failed(code.to_owned(), true);
     let within = (USE_CHECK_SECONDS + 30) * 1_000;
     let mut tries = 0usize;
     let v = loop {
-        let reply = sys.call("ont", &cmd_args, &body, within).map_err(|f| {
-            again(if is_call_timeout(&f) {
-                "use_check_timeout"
-            } else {
-                f.code
-            })
-        })?;
+        let reply =
+            orchestrate_ont_call(sys, store_dir, &command, &body, within, None).map_err(|f| {
+                again(if is_call_timeout(&f) {
+                    "use_check_timeout"
+                } else {
+                    f.code
+                })
+            })?;
         let v: Value =
             serde_json::from_slice(&reply.bytes).map_err(|_| again("store_answer_unreadable"))?;
         if v["code"] == "store_busy" {
@@ -4801,20 +4823,18 @@ fn ont_fn_rows(
     name: &str,
     params: &Value,
 ) -> Result<Vec<Value>, String> {
-    let store_str = store_dir.to_string_lossy();
-    let cmd_args = args(&["fn", name, "--sql-store", store_str.as_ref()]);
     let body = json!({ "parameters": params });
     let mut tries = 0usize;
     loop {
-        let reply = sys
-            .call_env(
-                "ont",
-                &cmd_args,
-                &body,
-                30_000,
-                &[("ONT_ROLE", LEAD_START_ROLE)],
-            )
-            .map_err(|f| f.code.to_owned())?;
+        let reply = orchestrate_ont_call(
+            sys,
+            store_dir,
+            &["fn", name],
+            &body,
+            30_000,
+            Some(LEAD_START_ROLE),
+        )
+        .map_err(|f| f.code.to_owned())?;
         let v: Value = serde_json::from_slice(&reply.bytes)
             .map_err(|_| "store_answer_unreadable".to_owned())?;
         if v["code"] == "store_busy" && tries < 5 {
@@ -5840,19 +5860,79 @@ fn lead_start_exception(
     }
 }
 
+/// Calls `ont` directly when running as root (or without a door service socket), or routes
+/// transparently over `/run/ap-door/door.sock` (`AP_DOOR_SERVICE`) when running as non-root
+/// `ap-rule` (`specs/ap/door.md` R11).
+fn orchestrate_ont_call(
+    sys: &mut impl System,
+    store_dir: &Path,
+    command: &[&str],
+    body: &Value,
+    ms: u64,
+    role_override: Option<&str>,
+) -> Result<crate::host::Reply, crate::host::Failure> {
+    let store_str = store_dir.to_string_lossy();
+    let Some(sock) = crate::store::service_socket(sys) else {
+        let mut cmd_args = args(command);
+        cmd_args.extend(args(&["--sql-store", store_str.as_ref()]));
+        return match role_override {
+            Some(role) => sys.call_env("ont", &cmd_args, body, ms, &[("ONT_ROLE", role)]),
+            None => sys.call("ont", &cmd_args, body, ms),
+        };
+    };
+    let mut req = match command {
+        [op @ ("get" | "search" | "aggregate" | "log" | "describe")] => {
+            json!({ "door": 1, "verb": "read", "op": op, "input": body })
+        }
+        ["action", op @ ("validate" | "apply"), ..] => {
+            json!({ "door": 1, "verb": "action", "op": op, "input": body })
+        }
+        ["fn", name] => {
+            json!({ "door": 1, "verb": "fn", "name": name, "input": body })
+        }
+        _ => {
+            return Err(crate::host::fail(
+                "not_admitted",
+                "verb",
+                json!(command.first().copied().unwrap_or("")),
+            ));
+        }
+    };
+    let env = sys.environment();
+    let env_role = env
+        .iter()
+        .find_map(|(k, v)| (k == "ONT_ROLE" && !v.is_empty()).then(|| v.clone()));
+    // Under the door service, `ap-rule` holds role `rule` only; prefer its own `ONT_ROLE` for
+    // reads/functions when it is set rather than claiming `dispatch` or `lead`.
+    let body_role = body.get("role").and_then(Value::as_str).map(str::to_owned);
+    let role = body_role
+        .or(env_role)
+        .or_else(|| role_override.map(str::to_owned));
+    req["store"] = json!(store_str.as_ref());
+    req["agent"] = json!("ap-orchestrate");
+    if let Some(r) = role {
+        req["role"] = json!(r);
+    }
+    crate::door::call_service(Path::new(&sock), &req, ms)
+}
+
 fn ont_dispatch_call(
     sys: &mut impl System,
     store_dir: &Path,
     subcommand: &str,
     body: &Value,
 ) -> Result<Value, String> {
-    let store_str = store_dir.to_string_lossy();
-    let cmd_args = args(&[subcommand, "--sql-store", store_str.as_ref()]);
     let mut tries = 0usize;
     loop {
-        let reply = sys
-            .call_env("ont", &cmd_args, body, 30_000, &[("ONT_ROLE", "dispatch")])
-            .map_err(|f| f.code.to_owned())?;
+        let reply = orchestrate_ont_call(
+            sys,
+            store_dir,
+            &[subcommand],
+            body,
+            30_000,
+            Some("dispatch"),
+        )
+        .map_err(|f| f.code.to_owned())?;
         let v: Value = serde_json::from_slice(&reply.bytes)
             .map_err(|_| "store_answer_unreadable".to_owned())?;
         if v["code"] == "store_busy" && tries < 5 {

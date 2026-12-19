@@ -46,6 +46,14 @@ pub const SERVICE_SOCKET_ENV: &str = "AP_DOOR_SERVICE";
 const DEFAULT_SERVICE_STATE: &str = "/var/lib/agent-platform/door";
 /// Default store directory holding `roles.json` when `ONT_INSTALL_STATE_DIR` is unset.
 const DEFAULT_SERVICE_STORE: &str = "/var/lib/ontology-platform/ont/v2";
+/// Default declarative rules file read by the door for `deliver_run` scope checks (Design §12.1 I3).
+const DEFAULT_ORCHESTRATE_RULES: &str = "/etc/agent-platform/orchestrate-rules.json";
+/// Maximum bytes read from `orchestrate-rules.json`.
+const RULES_MAX_BYTES: usize = 65_536;
+/// Maximum bytes read from the internal `ont search` fact-existence probe.
+const SCOPE_PROBE_MAX_BYTES: usize = 65_536;
+/// Timeout for the internal `ont search` fact-existence probe.
+const SCOPE_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default audit JSONL log path (mode 0600).
 const DEFAULT_SERVICE_LOG: &str = "/var/lib/agent-platform/door-service.jsonl";
 /// File inside the state directory persisting SHA-256 hashes of minted run capabilities.
@@ -80,7 +88,7 @@ const DELIVER_RULE_ROLE: &str = "rule";
 const CLIENT_MIN_MS: u64 = 1_000;
 
 /// `ap door --help`.
-pub const DOOR_HELP: &str = "Usage: ap door serve [--socket <path>] [--state-dir <dir>] [--store-dir <dir>] [--log <path>]\nRuns the root-owned door service on /run/ap-door/door.sock (0666, override AP_DOOR_SERVICE). Authenticates peers via SO_PEERCRED, rejects uid:0 on store verbs (admitting uid:0 only on register_run/revoke_run), re-reads <store_dir>/roles.json per call, and invokes ont with an inherited --door-assertion-fd pipe and minimal environment.\n";
+pub const DOOR_HELP: &str = "Usage: ap door serve [--socket <path>] [--state-dir <dir>] [--store-dir <dir>] [--log <path>] [--rules <path>]\nRuns the root-owned door service on /run/ap-door/door.sock (0666, override AP_DOOR_SERVICE). Authenticates peers via SO_PEERCRED, rejects uid:0 on store verbs (admitting uid:0 only on register_run/revoke_run), re-reads <store_dir>/roles.json per call, checks orchestrate-rules.json and target store fact for deliver_run, and invokes ont with an inherited --door-assertion-fd pipe and minimal environment.\n";
 
 /// Runtime configuration for `ap door serve`.
 #[derive(Clone, Debug)]
@@ -89,6 +97,7 @@ struct ServiceConfig {
     state_dir: PathBuf,
     store_dir: PathBuf,
     log_path: PathBuf,
+    rules_path: PathBuf,
 }
 
 impl ServiceConfig {
@@ -99,6 +108,7 @@ impl ServiceConfig {
         let mut state_dir = PathBuf::from(DEFAULT_SERVICE_STATE);
         let mut store_dir = default_store_dir();
         let mut log_path = PathBuf::from(DEFAULT_SERVICE_LOG);
+        let mut rules_path = PathBuf::from(DEFAULT_ORCHESTRATE_RULES);
 
         let mut it = args.iter();
         match it.next().and_then(|s| s.to_str()) {
@@ -117,6 +127,7 @@ impl ServiceConfig {
                 "--state-dir" => state_dir = PathBuf::from(val),
                 "--store-dir" => store_dir = PathBuf::from(val),
                 "--log" => log_path = PathBuf::from(val),
+                "--rules" => rules_path = PathBuf::from(val),
                 _ => return Err(("usage", "args")),
             }
         }
@@ -125,6 +136,7 @@ impl ServiceConfig {
             state_dir,
             store_dir,
             log_path,
+            rules_path,
         })
     }
 }
@@ -201,6 +213,7 @@ enum ServiceWhat {
     },
     DeliverRun {
         role: Option<String>,
+        rule: Option<String>,
     },
 }
 
@@ -715,16 +728,33 @@ fn parse_action(o: &Map<String, Value>, entry: &mut AuditEntry) -> Result<Servic
     })
 }
 
+fn parse_rule_name_opt(o: &Map<String, Value>) -> Result<Option<String>, Refusal> {
+    match o.get("rule") {
+        None => Ok(None),
+        Some(Value::String(s))
+            if !s.is_empty()
+                && s.len() <= 128
+                && s.bytes().all(|b| {
+                    b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_'
+                }) =>
+        {
+            Ok(Some(s.clone()))
+        }
+        _ => invalid("rule"),
+    }
+}
+
 fn parse_deliver_run(
     o: &Map<String, Value>,
     entry: &mut AuditEntry,
 ) -> Result<ServiceWhat, Refusal> {
-    allow_keys(o, &["door", "verb", "role", "run"])?;
+    allow_keys(o, &["door", "verb", "role", "run", "rule"])?;
     let role = parse_role_opt(o)?;
     entry.role.clone_from(&role);
     let run = parse_run_key(o, false)?;
     entry.run.clone_from(&run);
-    Ok(ServiceWhat::DeliverRun { role })
+    let rule = parse_rule_name_opt(o)?;
+    Ok(ServiceWhat::DeliverRun { role, rule })
 }
 
 fn dispatch_request(
@@ -841,7 +871,9 @@ fn dispatch_request(
                 },
             )
         }
-        ServiceWhat::DeliverRun { role } => handle_deliver_run(shared, stream, uid, role, entry),
+        ServiceWhat::DeliverRun { role, rule } => {
+            handle_deliver_run(shared, stream, uid, role, rule, entry)
+        }
     }
 }
 
@@ -992,11 +1024,198 @@ fn handle_ont_verb(
     )
 }
 
+fn check_deliver_rule_scope(shared: &Arc<ServiceShared>, uid: u32, req_rule: Option<&str>) -> bool {
+    use rustix::fs::{FileType, Mode, OFlags};
+    let Ok(fd) = rustix::fs::open(
+        &shared.cfg.rules_path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return false;
+    };
+    let Ok(st) = rustix::fs::fstat(&fd) else {
+        return false;
+    };
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+        return false;
+    }
+    let self_uid = rustix::process::getuid().as_raw();
+    if st.st_uid != 0 && st.st_uid != self_uid {
+        return false;
+    }
+    if (st.st_mode & 0o022) != 0 {
+        return false;
+    }
+    let mut bytes = Vec::new();
+    if File::from(fd)
+        .take(RULES_MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() > RULES_MAX_BYTES
+    {
+        return false;
+    }
+    let Ok(Value::Object(root)) = serde_json::from_slice::<Value>(&bytes) else {
+        return false;
+    };
+    let Some(rules) = root.get("rules").and_then(Value::as_array) else {
+        return false;
+    };
+    let matched = match req_rule {
+        Some(name) => rules
+            .iter()
+            .find(|r| r.get("name").and_then(Value::as_str) == Some(name)),
+        None => rules.iter().find(|r| {
+            r.get("effect_action").and_then(Value::as_str) == Some("deliver:run")
+                && r.get("enabled").and_then(Value::as_bool) == Some(true)
+        }),
+    };
+    let Some(rule) = matched else {
+        return false;
+    };
+    if rule.get("enabled").and_then(Value::as_bool) != Some(true) {
+        return false;
+    }
+    if rule.get("effect_action").and_then(Value::as_str) != Some("deliver:run") {
+        return false;
+    }
+    if let Some(scope) = rule.get("scope").filter(|v| !v.is_null()) {
+        let Some(arr) = scope.as_array() else {
+            return false;
+        };
+        if !arr.iter().any(|item| item.as_str() == Some("deliver:run")) {
+            return false;
+        }
+    }
+    if let Some(expiry) = rule.get("expiry").filter(|v| !v.is_null()) {
+        let Some(exp_secs) = expiry.as_str().and_then(crate::run::parse_rfc3339) else {
+            return false;
+        };
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        if exp_secs <= now_secs {
+            return false;
+        }
+    }
+    ont_search_has_pending_merge(shared, uid)
+}
+
+fn ont_search_has_pending_merge(shared: &Arc<ServiceShared>, uid: u32) -> bool {
+    let Ok((read_end, write_end)) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)
+    else {
+        return false;
+    };
+    let fd_num = read_end.as_raw_fd();
+    if fd_num < 3 {
+        return false;
+    }
+    let payload = format!("{{\"principal\":\"uid:{uid}\"}}\n");
+    let mut writer = File::from(write_end);
+    if writer.write_all(payload.as_bytes()).is_err() {
+        return false;
+    }
+    drop(writer);
+
+    let mut cmd = Command::new("ont");
+    cmd.args([
+        "search",
+        "--store",
+        &shared.cfg.store_dir.to_string_lossy(),
+        "--door-assertion-fd",
+        &fd_num.to_string(),
+    ]);
+    cmd.env_clear();
+    for (k, v) in &shared.env_vars {
+        cmd.env(k, v);
+    }
+    cmd.env("ONT_ROLE", DELIVER_RULE_ROLE)
+        .env("ONT_AGENT", "ap-door-scope")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0);
+
+    let query = json!({
+        "object_type": "merge",
+        "where": {
+            "all": [
+                {"eq": ["status", "closed"]},
+                {"eq": ["outcome", "landed"]},
+                {"unresolved": "installed_at"}
+            ]
+        },
+        "limit": 1
+    });
+    let mut body = query.to_string().into_bytes();
+    body.push(b'\n');
+
+    let spawned = {
+        let _launching = crate::host::LAUNCH
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if rustix::io::fcntl_setfd(&read_end, rustix::io::FdFlags::empty()).is_err() {
+            return false;
+        }
+        let _guard = std::mem::DropGuard::new(&read_end, |fd| {
+            let _ = rustix::io::fcntl_setfd(fd, rustix::io::FdFlags::CLOEXEC);
+        });
+        cmd.spawn()
+    };
+    drop(read_end);
+
+    let Ok(mut child) = spawned else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(&body);
+    }
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return false;
+    };
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout
+            .take(SCOPE_PROBE_MAX_BYTES as u64 + 1)
+            .read_to_end(&mut buf);
+        buf
+    });
+    let deadline = Instant::now() + SCOPE_PROBE_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let Ok(out) = reader.join() else {
+        return false;
+    };
+    if !status.is_some_and(|st| st.success()) || out.len() > SCOPE_PROBE_MAX_BYTES {
+        return false;
+    }
+    let Ok(v) = serde_json::from_slice::<Value>(&out) else {
+        return false;
+    };
+    v["status"] == "ok"
+        && v["result"]["basis"]["qualified"] == true
+        && v["result"]["objects"]
+            .as_array()
+            .is_some_and(|objs| !objs.is_empty())
+}
+
 fn handle_deliver_run(
     shared: &Arc<ServiceShared>,
     stream: &UnixStream,
     uid: u32,
     role: Option<String>,
+    rule: Option<String>,
     entry: &mut AuditEntry,
 ) -> Closing {
     if let Err((code, field)) = admit_uid_role(&shared.cfg.store_dir, uid, role.as_deref(), true) {
@@ -1004,6 +1223,9 @@ fn handle_deliver_run(
     }
     if role.as_deref() != Some(DELIVER_RULE_ROLE) {
         return Closing::Refused("not_admitted".to_owned(), "role".to_owned());
+    }
+    if !check_deliver_rule_scope(shared, uid, rule.as_deref()) {
+        return Closing::Refused("not_admitted".to_owned(), "rule_scope".to_owned());
     }
     entry.name = Some(DELIVER_SERVICE.to_owned());
     let mut cmd = Command::new("systemctl");

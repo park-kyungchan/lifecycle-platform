@@ -4,12 +4,14 @@ Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/spe
 
 [Service]
 Type=oneshot
+User=ap-rule
+Group=ap-rule
 ExecStart=/usr/local/bin/ap orchestrate tick
 TimeoutStartSec=120
 CPUQuota=15%
-Environment=HOME=/root
+Environment=HOME=/var/lib/agent-platform/orchestrator
 Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
-Environment=ONT_ROLE=dispatch
+Environment=ONT_ROLE=rule
 NoNewPrivileges=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes

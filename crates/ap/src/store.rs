@@ -100,7 +100,7 @@ fn call_in(
 }
 /// Route non-root `ap` calls transparently through `/run/ap-door/door.sock` (override
 /// `AP_DOOR_SERVICE`) when `AP_DOOR_SERVICE` is set or the default socket exists (`specs/ap/door.md` R11).
-fn service_socket(s: &impl System) -> Option<String> {
+pub(crate) fn service_socket(s: &impl System) -> Option<String> {
     if rustix::process::geteuid().as_raw() == 0 {
         return None;
     }
