@@ -12364,8 +12364,15 @@ fn r60_approve_holds_a_changed_model_list_to_its_citations() {
     );
     let source = edit.join("host/etc/agent-platform/policy.json");
     std::fs::create_dir_all(source.parent().unwrap()).unwrap();
-    let policy = json!({"models": {"allowed": ["opus"], "never": []},
-        "ontology": {"qualified": [["claude", "opus"]]}});
+    let policy = json!({
+        "models": {"allowed": ["opus"], "never": []},
+        "ontology": {
+            "qualified": [["claude", "opus"]],
+            "suite": "oec-design-briefs",
+            "bar_bps": 8000,
+            "evidence": [{"pair": ["claude", "opus"], "eval_run": EVAL_RUN, "score_bps": 8500}]
+        }
+    });
     std::fs::write(&source, policy.to_string()).unwrap();
     git(&edit, &["add", "-A"]);
     git(&edit, &["commit", "--quiet", "-m", "qualify opus"]);
@@ -12384,7 +12391,14 @@ fn r60_approve_holds_a_changed_model_list_to_its_citations() {
     );
     assert_eq!(
         e.detail["changed"],
-        json!(["models.allowed", "models.never", "ontology.qualified"])
+        json!([
+            "models.allowed",
+            "models.never",
+            "ontology.qualified",
+            "ontology.suite",
+            "ontology.bar_bps",
+            "ontology.evidence"
+        ])
     );
     // A cited request the store does not hold, then one that is not the owner's word.
     f.set_unit(json!({"notes": format!("Owner request {OWNER}; eval_run {EVAL_RUN}.")}));
@@ -12405,7 +12419,12 @@ fn r60_approve_holds_a_changed_model_list_to_its_citations() {
         (
             "qualification_requires_eval_run",
             "eval_run",
-            &json!(["ontology.qualified"])
+            &json!([
+                "ontology.qualified",
+                "ontology.suite",
+                "ontology.bar_bps",
+                "ontology.evidence"
+            ])
         )
     );
     assert!(f.bodies("approve_unit").is_empty());
@@ -12413,7 +12432,7 @@ fn r60_approve_holds_a_changed_model_list_to_its_citations() {
     f.put(
         "eval_run",
         EVAL_RUN,
-        json!({"suite": "invented", "target_model": "opus", "effort": "high"}),
+        json!({"suite": "oec-design-briefs", "target_model": "opus", "score_bps": 8500, "effort": "high"}),
     );
     let answer = f.decide("approve", "lead-1", r).unwrap();
     assert_eq!(

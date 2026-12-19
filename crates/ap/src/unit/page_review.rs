@@ -858,6 +858,7 @@ fn reviewer_stage(
             "reviewer",
             &requested,
             None,
+            false,
             allowed_models,
             avoid,
         )?

@@ -518,7 +518,39 @@ pub fn wait_text(f: &Failure) -> String {
     }
 }
 
-/// The check of `ap unit add`, `amend` and `ready` (R3, R7): with the host's member `routing`, the effort test over
+/// Checks `ontology.qualified` for a unit of kind `schema` (`specs/ap/routing.md` R16).
+/// When `ontology` is absent or `ontology.qualified` is empty, nothing is tested.
+/// Both `implementer` and `verifier` pairs present on the unit must be in `ontology.qualified`,
+/// else `tier_not_qualified` (field `implementer` or `verifier`, detail `{"qualified": [...]}`).
+pub fn check_qualified(policy: &Value, u: &Value) -> Result<(), Failure> {
+    if u["kind"] != "schema" {
+        return Ok(());
+    }
+    let Some(qualified) = crate::policy::ontology(policy)? else {
+        return Ok(());
+    };
+    if qualified.is_empty() {
+        return Ok(());
+    }
+    let list: Vec<Value> = qualified.iter().map(pair_value).collect();
+    for field in ["implementer", "verifier"] {
+        let t = &u[field];
+        // Missing tiers are skipped here; `ready_unit` enforces `tiers_missing` in the store.
+        let (Some(runtime), Some(model)) = (t["runtime"].as_str(), t["model"].as_str()) else {
+            continue;
+        };
+        if !qualified.iter().any(|(c, m)| c == runtime && m == model) {
+            return Err(fail(
+                "tier_not_qualified",
+                field,
+                json!({"qualified": list}),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The check of `ap unit add` and `amend` (R3): with the host's member `routing`, the effort test over
 /// every unit with an implementer tier, then one search of the findings and the three tests over the unit `u` as the
 /// op leaves it; nothing without the member, and no search for a unit without a kind and both tiers.
 pub fn check_unit(s: &mut impl System, store: Option<&str>, u: &Value) -> Result<(), Failure> {
@@ -535,4 +567,21 @@ pub fn check_unit(s: &mut impl System, store: Option<&str>, u: &Value) -> Result
     }
     let live = live_bars(s, store)?;
     map_tests(&r, &live, u)
+}
+
+/// The check of `ap unit ready` and `program_first` (R7, R16): runs the `routing` checks when present,
+/// then checks `ontology.qualified` for units of kind `schema` even when `routing` is absent.
+pub fn check_ready(s: &mut impl System, store: Option<&str>, u: &Value) -> Result<(), Failure> {
+    let Some(policy) = crate::work::policy(s)? else {
+        return Ok(());
+    };
+    if let Some(r) = routing(&policy)? {
+        effort(&r, u)?;
+        family(&r, u, |f| admitted(s, &policy, store, f))?;
+        if checked(u) {
+            let live = live_bars(s, store)?;
+            map_tests(&r, &live, u)?;
+        }
+    }
+    check_qualified(&policy, u)
 }
