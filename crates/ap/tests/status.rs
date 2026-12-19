@@ -5585,7 +5585,7 @@ fn r58_sql_brief_runs_sql_functions_and_formats_json_and_text() {
     );
 
     let v = execute(&mut f, Some("/tmp/store"), &Call::SqlBrief).unwrap();
-    assert_eq!(f.calls.len(), 4, "must execute 4 SQL functions");
+    assert_eq!(f.calls.len(), 5, "must execute 5 SQL functions");
     assert_eq!(f.calls[0].0, vec!["fn", "sql_work_brief"]);
     assert_eq!(f.calls[0].1, json!({"parameters": {}}));
     assert_eq!(f.calls[1].0, vec!["fn", "sql_route_model"]);
@@ -5594,7 +5594,9 @@ fn r58_sql_brief_runs_sql_functions_and_formats_json_and_text() {
     assert_eq!(f.calls[2].1, json!({"parameters": {}}));
     assert_eq!(f.calls[3].0, vec!["fn", "sql_next_units"]);
     assert_eq!(f.calls[3].1, json!({"parameters": {}}));
-    assert_eq!(f.stores, vec![Some("/tmp/store".into()); 4]);
+    assert_eq!(f.calls[4].0, vec!["fn", "sql_service_health"]);
+    assert_eq!(f.calls[4].1, json!({"parameters": {}}));
+    assert_eq!(f.stores, vec![Some("/tmp/store".into()); 5]);
     assert_eq!(v["active_holds"], 1);
     assert_eq!(v["open_findings"], 3);
     assert_eq!(v["top_pool"]["pool_key"], "agy-ultra-5h");
@@ -5624,7 +5626,7 @@ fn r58_sql_brief_runs_sql_functions_and_formats_json_and_text() {
     );
 
     let rendered = text_of(&Call::SqlBrief, &v);
-    assert!(rendered.contains("sql-brief intents=1 active_holds=1 open_findings=3 top_pool=agy-ultra-5h (frontier_high, 85%) overlaps=2 next=unreadable\n"), "{rendered}");
+    assert!(rendered.contains("sql-brief intents=1 active_holds=1 open_findings=3 top_pool=agy-ultra-5h (frontier_high, 85%) overlaps=2 next=unreadable services=unreadable\n"), "{rendered}");
     assert!(rendered.contains("intent psul-v32 [confirmed] merged=2 draft=1 owing_use=1: Fast SQL brief with newline\n"), "{rendered}");
     assert!(rendered.contains("owed: 1 units_owing_use\n"), "{rendered}");
     assert!(
@@ -5696,7 +5698,9 @@ fn r58_sql_brief_includes_next_units_queue() {
     let v = execute(&mut f, None, &Call::SqlBrief).unwrap();
     assert_eq!(f.calls[3].0, vec!["fn", "sql_next_units"]);
     assert_eq!(f.calls[3].1, json!({"parameters": {}}));
-    assert_eq!(f.calls.len(), 4);
+    assert_eq!(f.calls[4].0, vec!["fn", "sql_service_health"]);
+    assert_eq!(f.calls[4].1, json!({"parameters": {}}));
+    assert_eq!(f.calls.len(), 5);
     // The rows as the store gives them, in its order, whole.
     assert_eq!(v["next_units"], queue);
     let members: BTreeSet<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
@@ -5711,7 +5715,10 @@ fn r58_sql_brief_includes_next_units_queue() {
             "routes",
             "routes_total",
             "write_set_overlaps",
-            "next_units"
+            "next_units",
+            "services",
+            "services_total",
+            "services_unhealthy"
         ])
     );
     let rendered = text_of(&Call::SqlBrief, &v);
@@ -5779,7 +5786,7 @@ fn shared_docs_are_no_overlap_in_the_brief() {
     f.files
         .insert("/etc/invented-policy.json".into(), policy.to_string());
     let v = run(&mut f, &Call::SqlBrief);
-    assert_eq!(f.calls.len(), 4, "the four functions, no more");
+    assert_eq!(f.calls.len(), 5, "the five functions, no more");
     assert_eq!(
         v["write_set_overlaps"],
         json!([
@@ -5933,4 +5940,135 @@ fn r58_sql_brief_caps_intents_routes_and_text_lines() {
     assert!(!under_text.contains("more)"), "{under_text}");
     assert!(!under_text.contains("wait:"), "{under_text}");
     assert!(!under_text.contains("owed:"), "{under_text}");
+}
+
+// spec: specs/ap/status.md#R58
+#[test]
+fn r58_sql_brief_reports_service_health() {
+    let svc = |name: &str, outcome: &str, silent: bool, reasons: &str, repeated: &str| {
+        json!({
+            "service": name,
+            "last_outcome": outcome,
+            "last_ended_at": "2026-12-19T00:10:00Z",
+            "last_ok_at": "2026-12-18T23:00:00Z",
+            "next_due_by": "2026-12-19T00:20:00Z",
+            "silent": silent,
+            "failed_reasons": reasons,
+            "repeated_failed_reasons": repeated,
+        })
+    };
+
+    // (a) unknown_function -> services/services_total/services_unhealthy are null.
+    let mut f = F::empty();
+    f.fns.insert("sql_work_brief".into(), json!([]));
+    f.fns.insert("sql_route_model".into(), json!([]));
+    f.fns.insert("sql_write_set_overlap".into(), json!([]));
+    f.fns.insert("sql_next_units".into(), json!([]));
+    let old = run(&mut f, &Call::SqlBrief);
+    assert_eq!(old["services"], Value::Null);
+    assert_eq!(old["services_total"], Value::Null);
+    assert_eq!(old["services_unhealthy"], Value::Null);
+    let old_text = text_of(&Call::SqlBrief, &old);
+    assert!(old_text.contains("services=unreadable\n"), "{old_text}");
+    assert!(!old_text.contains("\nservice "), "{old_text}");
+
+    // (b) Unhealthy services (degraded/failed/silent) rendered even with 0 open intents.
+    f.fns.insert(
+        "sql_service_health".into(),
+        json!([
+            svc(
+                "ap-deliver.service",
+                "degraded",
+                false,
+                "pc_sync",
+                "pc_sync"
+            ),
+            svc("ap-merge.service", "ok", false, "", ""),
+            svc(
+                "ont-backup.service",
+                "failed",
+                false,
+                "remote_copy\nerr",
+                ""
+            ),
+            svc("ap-watch.service", "ok", true, "", ""),
+        ]),
+    );
+    let v = run(&mut f, &Call::SqlBrief);
+    assert_eq!(v["intents"], json!([]));
+    assert_eq!(v["services_total"], 4);
+    assert_eq!(v["services_unhealthy"], 3);
+    let bad_names: Vec<&str> = v["services"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["service"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        bad_names,
+        [
+            "ap-deliver.service",
+            "ont-backup.service",
+            "ap-watch.service"
+        ]
+    );
+    let rendered = text_of(&Call::SqlBrief, &v);
+    assert!(rendered.contains("intents=0 "), "{rendered}");
+    assert!(rendered.contains("services=3/4\n"), "{rendered}");
+    assert!(
+        rendered.contains(
+            "service ap-deliver.service degraded reasons=pc_sync repeated=pc_sync ended=2026-12-19T00:10:00Z\n"
+        ),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains(
+            "service ont-backup.service failed reasons=remote_copy err ended=2026-12-19T00:10:00Z\n"
+        ),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("service ap-watch.service ok silent ended=2026-12-19T00:10:00Z\n"),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("ap-merge.service"), "{rendered}");
+
+    // (c) Healthy-only services stay compact/bounded (empty array, no per-service lines).
+    f.fns.insert(
+        "sql_service_health".into(),
+        json!([
+            svc("ap-deliver.service", "ok", false, "", ""),
+            svc("ont-backup.service", "ok", false, "", ""),
+        ]),
+    );
+    let healthy = run(&mut f, &Call::SqlBrief);
+    assert_eq!(healthy["services"], json!([]));
+    assert_eq!(healthy["services_total"], 2);
+    assert_eq!(healthy["services_unhealthy"], 0);
+    let healthy_text = text_of(&Call::SqlBrief, &healthy);
+    assert!(healthy_text.contains("services=0/2\n"), "{healthy_text}");
+    assert!(!healthy_text.contains("\nservice "), "{healthy_text}");
+
+    // Cap unhealthy services to 6 and emit truncation marker.
+    let many: Vec<Value> = (0..8)
+        .map(|i| svc(&format!("svc-{i:02}.service"), "failed", false, "boom", ""))
+        .collect();
+    f.fns.insert("sql_service_health".into(), json!(many));
+    let capped = run(&mut f, &Call::SqlBrief);
+    assert_eq!(capped["services"].as_array().unwrap().len(), 6);
+    assert_eq!(capped["services_total"], 8);
+    assert_eq!(capped["services_unhealthy"], 8);
+    let capped_text = text_of(&Call::SqlBrief, &capped);
+    assert!(capped_text.contains("services=8/8\n"), "{capped_text}");
+    assert!(
+        capped_text.contains("services (+2 more)\n"),
+        "{capped_text}"
+    );
+    assert!(capped_text.lines().count() <= 40, "{capped_text}");
+
+    // Any refusal other than unknown_function passes through.
+    f.fn_refusals
+        .insert("sql_service_health".into(), json!({"code": "not_granted"}));
+    let err = execute(&mut f, None, &Call::SqlBrief).unwrap_err();
+    assert_eq!(ap::store::code(&err), "not_granted");
 }
