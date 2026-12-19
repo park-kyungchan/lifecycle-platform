@@ -9116,11 +9116,35 @@ fn r47_policy_approval_refused_or_cut_waits_for_the_lead() {
 
 // spec: specs/ap/unit-run.md#R48
 #[test]
-fn r48_policy_sample_opens_a_finding_on_every_sampleth_merge_the_policy_approved() {
-    // One unit approved by the policy merged before: this merge is the second, and `sample` 2
-    // opens the finding; the store refusing it changes nothing of the answer.
-    for refused in [false, true] {
+fn r48_every_sample_policy_merge_runs_cross_family_audit_and_opens_finding_only_on_defect() {
+    let install_audit_stage = |f: &F| {
+        let replacement = r#"auditaccept|auditrepair)
+    mc=$(sed -n 's/^- Merged commit: //p' "$here/prompt.$n")
+    if [ "$act" = auditaccept ]; then
+      printf 'Verdict: accept\n%s\nNo blocking defects.\n' "$mc"
+    else
+      printf 'Verdict: repair\n%s\nMissing bounds check in src/widgets.rs.\n' "$mc"
+    fi
+    ;;
+  accept|repair) verdict "$act" ;;"#;
+        let script = STAGE.replace("accept|repair) verdict \"$act\" ;;", replacement);
+        for e in std::fs::read_dir(f.t.join("bin")).unwrap().flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with("script-") && name.ends_with(".sh") {
+                std::fs::write(e.path(), &script).unwrap();
+            }
+        }
+    };
+    let read_audit_record = |report_path: &str| -> Value {
+        let rec_path = format!("{report_path}.run.json");
+        serde_json::from_slice(&std::fs::read(&rec_path).expect("audit stage run record"))
+            .expect("audit run record json")
+    };
+
+    // 1. Clean audit (`Verdict: accept`): records integration review, opens NO finding.
+    {
         let mut f = F::new();
+        install_audit_stage(&f);
         f.put(
             "unit",
             "earlier-unit",
@@ -9133,26 +9157,92 @@ fn r48_policy_sample_opens_a_finding_on_every_sampleth_merge_the_policy_approved
         );
         f.set_unit(json!({"class": "contract"}));
         f.approval(json!({"contract": "verifier", "guarded": ["ci/**"], "sample": 2}));
-        if refused {
-            f.refuse = Some(("open_finding", "revision_conflict"));
-        }
-        f.steps(&["implement", "accept"]);
+        f.steps(&["implement", "accept", "auditaccept"]);
         let (a, status) = f.ok();
         assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
         assert!(a.get("refused").is_none(), "{a}");
+        assert_eq!(a["cleanup"]["worktree"], "removed", "{a}");
         let n = a["pull_request"].as_u64().unwrap();
+        let merged_commit = a["merged_commit"].as_str().unwrap().to_owned();
+        let starts = f.bodies("start_unit_review");
+        let audit_starts: Vec<_> = starts
+            .iter()
+            .filter(|b| b["parameters"]["kind"] == "integration")
+            .collect();
+        assert_eq!(audit_starts.len(), 1, "{starts:?}");
+        let sp = &audit_starts[0]["parameters"];
+        assert_eq!(sp["unit"]["native_key"], KEY);
+        assert_eq!(sp["repository"], "invented/widgets");
+        assert_eq!(sp["pull_request"], json!(n));
+        assert_eq!(sp["head"], merged_commit);
+        assert!(sp["base"].as_str().is_some_and(|b| !b.is_empty()));
+        assert!(sp["model"].as_str().is_some_and(|m| !m.is_empty()));
+        assert!(sp["effort"].as_str().is_some_and(|e| !e.is_empty()));
+        assert_eq!(sp["author_family"], "anthropic", "{sp}");
+        assert!(
+            sp["author_run"]["native_key"]
+                .as_str()
+                .is_some_and(|k| !k.is_empty()),
+            "{sp}"
+        );
+        assert!(
+            sp["runtime"].as_str().is_some_and(|r| !r.is_empty()),
+            "{sp}"
+        );
+        assert!(sp.get("same_family_admitted").is_none(), "{sp}");
+        let prompt_path = sp["prompt"].as_str().unwrap();
+        let prompt = std::fs::read_to_string(prompt_path).unwrap();
+        assert!(prompt.contains("## Post-merge audit"), "{prompt}");
+        let closes = f.bodies("close_unit_review");
+        let last_close = closes.last().unwrap();
+        assert_eq!(
+            last_close["parameters"]["verdict"], "accept",
+            "{last_close}"
+        );
+        let report_path = last_close["parameters"]["report"].as_str().unwrap();
+        assert!(last_close["parameters"]["report_sha256"].as_str().is_some());
+        let rec = read_audit_record(report_path);
+        assert_eq!(rec["cwd"], f.p("clone"), "{rec}");
+        assert!(rec["limits"].get("write").is_none(), "{rec}");
+        assert!(rec["limits"].get("over").is_none(), "{rec}");
+        assert!(rec["limits"].get("show").is_none(), "{rec}");
+        assert!(rec["env"].get("GH_TOKEN").is_none(), "{rec}");
+        assert!(
+            f.bodies("open_finding").is_empty(),
+            "clean audit must open no finding: {:?}",
+            f.bodies("open_finding")
+        );
+    }
+
+    // 2. Defect audit (`Verdict: repair`): opens policy-audit-<unit>; store refusal never fails merge.
+    for refused in [false, true] {
+        let mut f = F::new();
+        install_audit_stage(&f);
+        f.put(
+            "unit",
+            "earlier-unit",
+            json!({"state": "done", "approved_by": "policy"}),
+        );
+        f.set_unit(json!({"class": "contract"}));
+        f.approval(json!({"contract": "verifier", "guarded": ["ci/**"], "sample": 2}));
+        if refused {
+            f.refuse = Some(("open_finding", "revision_conflict"));
+        }
+        f.steps(&["implement", "accept", "auditrepair"]);
+        let (a, status) = f.ok();
+        assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
+        assert!(a.get("refused").is_none(), "{a}");
         let actions = f.actions();
         let at = |name: &str| actions.iter().rposition(|a| a == name);
         assert!(at("request_merge") < at("open_finding"), "{actions:?}");
-        let opened = f
-            .calls
-            .iter()
-            .filter(|c| c.0 == "ont" && c.2["action_type"] == "open_finding")
-            .map(|c| c.2.clone())
-            .collect::<Vec<_>>();
-        assert_eq!(opened.len(), 1);
+        let closes = f.bodies("close_unit_review");
+        let last_close = closes.last().unwrap();
+        assert_eq!(last_close["parameters"]["verdict"], "repair");
+        let report_path = last_close["parameters"]["report"].as_str().unwrap();
+        let opened = f.bodies("open_finding");
+        assert_eq!(opened.len(), 1, "{opened:?}");
         let p = &opened[0]["parameters"];
-        assert_eq!(p["finding"]["native_key"], format!("policy-sample-{KEY}"));
+        assert_eq!(p["finding"]["native_key"], format!("policy-audit-{KEY}"));
         assert_eq!(p["subject"]["native_key"], KEY);
         assert_eq!(
             (
@@ -9163,19 +9253,42 @@ fn r48_policy_sample_opens_a_finding_on_every_sampleth_merge_the_policy_approved
             ),
             (
                 &json!("ap-unit"),
-                &json!("note"),
+                &json!("bottleneck"),
                 &json!("act"),
                 &json!("dispatch")
             )
         );
-        assert_eq!(
-            p["summary"],
-            format!("sample: read the merged diff of {KEY}, pull request {n}")
+        let summary = p["summary"].as_str().unwrap();
+        assert!(
+            summary.contains("Missing bounds check in src/widgets.rs.")
+                && summary.contains(report_path),
+            "{summary}"
         );
-        // The cleanup of R32 came before it.
         assert_eq!(a["cleanup"]["worktree"], "removed", "{a}");
     }
-    // The first merge of `sample` 2, and a plain unit's merge: no finding.
+
+    // 3. Audit stage failure never alters the merged answer or exit status.
+    {
+        let mut f = F::new();
+        install_audit_stage(&f);
+        f.put(
+            "unit",
+            "earlier-unit",
+            json!({"state": "done", "approved_by": "policy"}),
+        );
+        f.set_unit(json!({"class": "contract"}));
+        f.approval(json!({"contract": "verifier", "guarded": ["ci/**"], "sample": 2}));
+        f.steps(&["implement", "accept", "noform"]);
+        let (a, status) = f.ok();
+        assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
+        assert!(a.get("refused").is_none(), "{a}");
+        let closes = f.bodies("close_unit_review");
+        let last_close = closes.last().unwrap();
+        assert_eq!(last_close["parameters"]["verdict"], "abandoned");
+        assert!(f.bodies("open_finding").is_empty());
+    }
+
+    // 4. First merge of `sample` 2 and a plain unit's merge: no audit review, no finding.
     for (class, earlier) in [("contract", false), ("plain", true)] {
         let mut f = F::new();
         if earlier {
@@ -9190,7 +9303,50 @@ fn r48_policy_sample_opens_a_finding_on_every_sampleth_merge_the_policy_approved
         f.steps(&["implement", "accept"]);
         let (a, status) = f.ok();
         assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
+        let audit_starts = f
+            .bodies("start_unit_review")
+            .into_iter()
+            .filter(|b| b["parameters"]["kind"] == "integration")
+            .count();
+        assert_eq!(audit_starts, 0);
         assert!(!f.actions().contains(&"open_finding".to_owned()));
+    }
+
+    // 5. R7 recovery closes a stale `running` integration review on a `merged` unit (F1).
+    {
+        let mut f = F::new();
+        f.set_unit(json!({"state": "merged", "approved_by": "policy"}));
+        let rev_key = "act-rq-stale-audit";
+        f.put(
+            "review",
+            rev_key,
+            json!({
+                "kind": "integration",
+                "status": "running",
+                "unit": {"namespace": {"account": "root", "instance": "vps://palantirkc"}, "native_key": KEY, "object_type": "unit"},
+                "started_at": "2026-12-19T00:00:00Z",
+            }),
+        );
+        let reviews_dir = f.t.join("reviews");
+        std::fs::create_dir_all(&reviews_dir).unwrap();
+        let rec_path = reviews_dir.join(format!("{rev_key}.md.run.json"));
+        std::fs::write(
+            &rec_path,
+            serde_json::to_vec(&json!({
+                "state": "running",
+                "session": "stale-audit-session",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let (a, status) = f.ok();
+        assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
+        let closes = f.bodies("close_unit_review");
+        assert_eq!(closes.len(), 1, "{closes:?}");
+        let cp = &closes[0]["parameters"];
+        assert_eq!(cp["review"]["native_key"], rev_key);
+        assert_eq!(cp["verdict"], "abandoned");
+        assert_eq!(cp["session"], "stale-audit-session");
     }
 }
 

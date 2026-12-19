@@ -40,6 +40,8 @@ const DESCRIPTION_TAIL: &str =
 const PAT: &str = "github_pat_";
 const SECOND_LOOK: &str = include_str!("frames/second-look.md");
 const CONTINUE: &str = include_str!("frames/continue.md");
+/// The frame of the read-only post-merge audit stage (R48).
+const AUDIT: &str = include_str!("frames/audit.md");
 /// The frame after the others of an author stage that asks for the PC: files only, no commit, no
 /// push, no pull request; its final message is the description (R59).
 const PATCH: &str = include_str!("frames/patch.md");
@@ -2349,8 +2351,8 @@ impl Run {
         }
     }
 
-    /// The reviews of kind `packet` of the unit (R18).
-    fn verdicts(&mut self, s: &mut impl System) -> Step<Verdicts> {
+    /// The reviews of the unit of any kind in `reviews_of_unit` (R7, R18).
+    fn reviews_of(&mut self, s: &mut impl System) -> Step<Vec<(String, Value)>> {
         let args = json!({"unit": self.key});
         let keys = at(
             store::view_keys(s, self.store(), "reviews_of_unit", args),
@@ -2362,10 +2364,19 @@ impl Run {
                 store::get_of::<objects::Review>(s, self.store(), &k),
                 "reviews",
             )?;
-            if let Some(v) = v.filter(|v| v["kind"] == "packet") {
+            if let Some(v) = v {
                 list.push((k, v));
             }
         }
+        Ok(list)
+    }
+    /// The reviews of kind `packet` of the unit (R18).
+    fn verdicts(&mut self, s: &mut impl System) -> Step<Verdicts> {
+        let mut list: Vec<_> = self
+            .reviews_of(s)?
+            .into_iter()
+            .filter(|(_, v)| v["kind"] == "packet")
+            .collect();
         let started = |v: &Value| v["started_at"].as_str().map(str::to_owned);
         list.sort_by_key(|(k, v)| (started(v), v["round"].as_u64(), k.clone()));
         let amended = self.u["amended_at"].as_str().unwrap_or_default().to_owned();
@@ -2399,13 +2410,16 @@ impl Run {
         }
     }
 
-    /// The leftovers of a cut run, before the loop (R7).
+    /// The leftovers of a cut run, before the loop (R7), covering both `packet` and
+    /// `integration` (R48) reviews left `running`.
     fn leftovers(&mut self, s: &mut impl System) -> Step {
         for a in self.authors() {
             self.end_stage(s, &a.path, &a.rec)?;
         }
-        let v = self.verdicts(s)?;
-        for (k, _) in v.list.iter().filter(|(_, r)| r["status"] == "running") {
+        let reviews = self.reviews_of(s)?;
+        for (k, _) in reviews.iter().filter(|(_, r)| {
+            r["status"] == "running" && matches!(r["kind"].as_str(), Some("packet" | "integration"))
+        }) {
             let record = self.report(k).map(|out| format!("{out}.run.json"));
             let rec = record.as_deref().and_then(json_file);
             if let (Some(path), Some(rec)) = (&record, &rec) {
@@ -5289,20 +5303,28 @@ impl Run {
             }
         }
     }
-    /// The merge of R31, then, for a unit the policy approved, the sample of R48. `None` when the
-    /// train closed `conflict` and the unit was reopened (R31).
+    /// The merge of R31, then, for a unit the policy approved, the sample audit of R48. `None` when
+    /// the train closed `conflict` and the unit was reopened (R31).
     fn merged(&mut self, s: &mut impl System, n: u64, head: &str) -> Step<Option<Outcome>> {
         let out = self.merge(s, n, head)?;
-        let landed = out.as_ref().is_some_and(|o| o.cleanup.is_some());
-        if landed && self.u["approved_by"] == "policy" {
-            self.sample(s, n);
+        if let Some(o) = out.as_ref().filter(|o| o.cleanup.is_some())
+            && self.u["approved_by"] == "policy"
+        {
+            let commit = o
+                .merged_commit
+                .as_deref()
+                .or_else(|| self.u["merged_commit"].as_str())
+                .filter(|c| !c.is_empty())
+                .unwrap_or(head)
+                .to_owned();
+            self.sample(s, n, &commit);
         }
         Ok(out)
     }
     /// R48: after a merge the policy approved, the units so approved that are `merged` or `done`
-    /// are counted; every `sample`-th opens a finding for the Lead's reading. Nothing of it changes
-    /// the call's answer or exit.
-    fn sample(&mut self, s: &mut impl System, n: u64) {
+    /// are counted; every `sample`-th runs one read-only cross-family post-merge audit. Nothing of
+    /// it changes the call's answer or exit.
+    fn sample(&mut self, s: &mut impl System, n: u64, commit: &str) {
         let Some(every) = self.approval.as_ref().map(|a| a.sample) else {
             return;
         };
@@ -5317,19 +5339,170 @@ impl Run {
         if count == 0 || !count.is_multiple_of(every) {
             return;
         }
-        let action = actions::OpenFinding {
+        let _ = self.audit(s, n, commit);
+    }
+    /// One read-only cross-family post-merge audit on `commit` (R48), recorded as a review of kind
+    /// `integration`. Opens `policy-audit-<unit>` only when the verdict is not `accept`.
+    fn audit(&mut self, s: &mut impl System, number: u64, commit: &str) -> Step {
+        let mut avoid = vec![];
+        if crate::unit::routing::cross_family(&self.policy) {
+            avoid.push(self.implementer.route.runtime.clone());
+            for a in self.authors() {
+                if let Some(r) = a.rec["runtime"].as_str()
+                    && !avoid.iter().any(|x| x == r)
+                {
+                    avoid.push(r.to_owned());
+                }
+            }
+        }
+        let (author_run, author_word) = self
+            .authors()
+            .into_iter()
+            .rev()
+            .find_map(|a| {
+                let key = a.rec["run_object"]["key"]
+                    .as_str()
+                    .filter(|k| !k.is_empty())?;
+                let family = a.rec["model"].as_str().and_then(crate::review::family_of);
+                Some((Some(Id::new(key)), family))
+            })
+            .unwrap_or((None, None));
+        let author_family = author_word.and_then(values::ModelFamily::parse);
+        let cross = self
+            .policy
+            .pointer("/routing/cross_family")
+            .and_then(Value::as_bool);
+        let judged = Avoid {
+            runtimes: &avoid,
+            family: author_word.filter(|_| cross == Some(true)),
+        };
+        let (tier, same_family) =
+            self.verifier
+                .judged(s, &self.policy, self.store(), "reviewer", None, &judged)?;
+        let look_family = tier["model"].as_str().and_then(crate::review::family_of);
+        let on_author_family = look_family.is_some() && look_family == author_word;
+        let same_family_admitted = match cross {
+            Some(true) if on_author_family => {
+                if same_family != Some(true) {
+                    let detail = json!({"family": author_word, "runtime": tier["runtime"]});
+                    return stop("verifier_same_family", detail);
+                }
+                Some(true)
+            }
+            Some(false) if on_author_family => Some(true),
+            _ => None,
+        };
+        let n = self.next();
+        let mut text = self.page(s, Role::Verifier)?;
+        text.push_str(&format!(
+            "\n## The change\n\n- Repository: {}\n- Pull request: {number}\n- Base: {}\n- Merged commit: {commit}\n\n{AUDIT}\n",
+            self.repo, self.base
+        ));
+        let prompt = self.prompt(&format!("{n}.audit.prompt.md"), &text)?;
+        let name = actions::StartUnitReview::NAME;
+        let word = |k: &str| tier[k].as_str().map(str::to_owned);
+        let word = |k: &str| word(k).ok_or_else(|| error("store_answer_unreadable", name));
+        let model = word("model")?;
+        let runtime = runtime_of(&tier).map(str::to_owned);
+        let family = crate::review::family_of(&model).and_then(values::ModelFamily::parse);
+        let action = actions::StartUnitReview {
+            author_family,
+            author_run,
+            base: Some(values::CommitOrDigest(self.base.clone())),
+            effort: word("effort")?,
+            family,
+            head: values::CommitOrDigest(commit.to_owned()),
+            intent: None,
+            kind: values::ReviewKind::Integration,
+            model,
+            prompt: values::FilePath(prompt.clone()),
+            prompt_sha256: values::Sha256Hex(digest(text.as_bytes())),
+            pull_request: Some(store::integer(number, name)?),
+            repository: Some(self.repo.clone()),
+            round: None,
+            runtime,
+            same_family_admitted,
+            unit: Some(Id::new(&self.key)),
+        };
+        let rid = self.rid();
+        let actor = Actor {
+            agent: "ap-unit",
+            session: &self.session,
+            role: "dispatch",
+        };
+        let call = actor.call(rid);
+        let mut req = self.stage(&tier, "reviewer", "verifier", (&prompt, ""));
+        req["cwd"] = json!(self.clone);
+        (req["ont_role"], req["expect"]) = (json!("verifier"), json!({"first_line": "Verdict: *"}));
+        (req["limits"], req["env"]) = self.limits(s, n, false, false, &[])?;
+        let review = self.start_review(s, (&call, &action), &mut req)?;
+        let out = req["out"].as_str().unwrap_or_default().to_owned();
+        let rec = match crate::run::execute(s, &req) {
+            Ok((rec, _)) => rec,
+            Err(f) => {
+                let _ = self.close(s, &review, Closing::abandoned(None));
+                return Err(refused(f));
+            }
+        };
+        let session = session(&rec).map(str::to_owned);
+        let abandon = || Closing::abandoned(session.clone());
+        if let Err(h) = ceiling("verifier", &rec, &out) {
+            let _ = self.close(s, &review, abandon());
+            return Err(h);
+        }
+        let bytes = std::fs::read(&out).unwrap_or_default();
+        let sha = digest(&bytes);
+        let named = rec["answer"]["path"] == *out && rec["answer"]["sha256"] == *sha;
+        let report = String::from_utf8_lossy(&bytes);
+        let mut lines = report.split('\n').map(|l| l.trim_end_matches('\r'));
+        let verdict = match lines.next() {
+            Some("Verdict: accept") => Some("accept"),
+            Some("Verdict: repair") => Some("repair"),
+            _ => None,
+        };
+        let head_line = super::names_head(lines.next(), commit);
+        let Some(verdict) = verdict.filter(|_| rec["state"] == "ok" && named && head_line) else {
+            let _ = self.close(s, &review, abandon());
+            return stop(
+                "verifier_failed",
+                json!({"review": review, "state": rec["state"]}),
+            );
+        };
+        let account = rec["account"]
+            .as_str()
+            .and_then(|a| Path::new(a).file_name()?.to_str());
+        let closing = Closing {
+            verdict,
+            session: session.clone(),
+            report: Some(out.clone()),
+            sha: Some(sha),
+            account: account.filter(|a| a.len() <= 40).map(str::to_owned),
+        };
+        match self.close(s, &review, closing) {
+            Ok(true) => {}
+            Ok(false) => {
+                let detail = json!({"review": review, "cause": "writer_cannot_review"});
+                return stop("verifier_failed", detail);
+            }
+            Err(h) => {
+                let _ = self.close(s, &review, abandon());
+                return Err(h);
+            }
+        }
+        if verdict == "accept" {
+            return Ok(());
+        }
+        let finding = actions::OpenFinding {
             detector: "ap-unit".to_owned(),
             evidence: None,
-            finding: Id::new(format!("policy-sample-{}", self.key)),
-            kind: values::FindingKind::Note,
+            finding: Id::new(format!("policy-audit-{}", self.key)),
+            kind: values::FindingKind::Bottleneck,
             severity: values::FindingSeverity::Act,
             subject: store::subject_of("unit", &self.key),
-            summary: format!(
-                "sample: read the merged diff of {}, pull request {n}",
-                self.key
-            ),
+            summary: audit_summary(&self.key, verdict, &report, &out),
         };
-        let _ = self.apply(s, &action);
+        let _ = self.apply(s, &finding);
+        Ok(())
     }
     /// `reopen_unit` with `cause`; the store's refusal ends the call with the unit `accepted` (R30).
     fn reopen(&mut self, s: &mut impl System, cause: &str) -> Step {
@@ -6510,6 +6683,42 @@ fn decide_as(
         json!({"unit": key, "outcome": applied.outcome, "state": back["state"],
         "lead_review": posted}),
     )
+}
+
+/// Summary for a post-merge audit defect finding (R48), keeping the report path intact within the
+/// store's 600-byte limit.
+fn audit_summary(key: &str, verdict: &str, report: &str, out: &str) -> String {
+    let mut lines = report.split('\n').map(|l| l.trim_end_matches('\r'));
+    let _ = (lines.next(), lines.next());
+    let detail = lines
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or(verdict);
+    let prefix = format!("audit {verdict} of {key}: ");
+    let suffix = format!(" ({out})");
+    let budget = 600usize.saturating_sub(prefix.len() + suffix.len());
+    let detail = if detail.len() > budget {
+        if budget < 3 {
+            String::new()
+        } else {
+            let mut end = budget - 3;
+            while !detail.is_char_boundary(end) {
+                end -= 1;
+            }
+            format!("{}...", &detail[..end])
+        }
+    } else {
+        detail.to_owned()
+    };
+    let mut summary = format!("{prefix}{detail}{suffix}");
+    if summary.len() > 600 {
+        let mut end = 600;
+        while !summary.is_char_boundary(end) {
+            end -= 1;
+        }
+        summary.truncate(end);
+    }
+    summary
 }
 
 #[cfg(test)]
