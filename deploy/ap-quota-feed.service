@@ -6,8 +6,8 @@ Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/dep
 Type=oneshot
 ExecStart=/usr/local/bin/ap watch --feed-quota
 Nice=10
-# The quota feed's own CPU: at most 15 per cent of one CPU's time (p07-09).
-CPUQuota=15%
+# The quota feed runs parallel CLI probes across accounts; allow one full CPU core while staying Nice=10 (~6s CPU/hour).
+CPUQuota=100%
 TimeoutStartSec=240
 Environment=TZ=UTC
 Environment=HOME=/root

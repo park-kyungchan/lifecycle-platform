@@ -28,7 +28,7 @@ use std::{
 type ClaudeWindows = BTreeMap<String, BTreeMap<String, Value>>;
 type LiveProbe = (Option<Vec<Value>>, SystemTime);
 
-const PROBE: Duration = Duration::from_secs(15);
+const PROBE: Duration = Duration::from_secs(25);
 const MAX_PARALLEL_PROBES: usize = 8;
 const CLAUDE_OBSERVATION_LOOKBACK: Duration = Duration::from_secs(8 * 24 * 3600);
 const CLAUDE_STALE_FALLBACK_AGE: Duration = Duration::from_secs(6 * 3600);
@@ -3867,10 +3867,32 @@ mod tests {
     #[test]
     fn parallel_live_probes_preserve_order_and_run_concurrently() {
         let targets = [("agy", "/a"), ("agy", "/b"), ("codex", "/c")];
-        let barrier = std::sync::Barrier::new(3);
+        let latch = (std::sync::Mutex::new(0usize), std::sync::Condvar::new());
         let out = probe_live_concurrently(&targets, MAX_PARALLEL_PROBES, |rt, acct| {
-            // Only completes if all 3 scoped threads run concurrently.
-            barrier.wait();
+            // Bounded latch (5s watchdog) instead of unbounded Barrier so a failure cannot hang CI.
+            let (lock, cvar) = &latch;
+            let mut arrived = lock.lock().unwrap();
+            *arrived += 1;
+            if *arrived == 3 {
+                cvar.notify_all();
+            } else {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while *arrived < 3 {
+                    let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                    assert!(
+                        !rem.is_zero(),
+                        "timed out waiting for parallel live probe threads ({}/3 arrived)",
+                        *arrived
+                    );
+                    let (guard, timeout) = cvar.wait_timeout(arrived, rem).unwrap();
+                    arrived = guard;
+                    assert!(
+                        !timeout.timed_out() || *arrived == 3,
+                        "timed out waiting for parallel live probe threads ({}/3 arrived)",
+                        *arrived
+                    );
+                }
+            }
             (rt.to_owned(), acct.to_owned())
         });
         assert_eq!(

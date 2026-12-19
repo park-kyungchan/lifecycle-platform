@@ -70,8 +70,11 @@ BEGIN
     'actions_with_criteria', CASE WHEN pg_catalog.jsonb_typeof(doc -> 'action_types') = 'object'
       THEN (
         SELECT COUNT(*) FROM pg_catalog.jsonb_each(doc -> 'action_types') e
-        WHERE pg_catalog.jsonb_typeof(e.value -> 'submission_criteria') = 'array'
-          AND pg_catalog.jsonb_array_length(e.value -> 'submission_criteria') > 0
+        WHERE CASE
+          WHEN pg_catalog.jsonb_typeof(e.value -> 'submission_criteria') = 'array'
+            THEN pg_catalog.jsonb_array_length(e.value -> 'submission_criteria') > 0
+          ELSE false
+        END
       ) ELSE NULL END,
     'function_count', CASE WHEN pg_catalog.jsonb_typeof(doc -> 'functions') = 'object'
       THEN (SELECT COUNT(*) FROM pg_catalog.jsonb_object_keys(doc -> 'functions')) ELSE NULL END,

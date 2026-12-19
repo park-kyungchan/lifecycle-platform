@@ -883,4 +883,45 @@ mod tests {
         assert_eq!(account_label("/root/.claude"), "claude");
         assert_eq!(account_label("/"), "account");
     }
+
+    #[test]
+    fn agy_picks_highest_readable_account_over_low_fallback() {
+        let policy = json!({"accounts": {
+            "agy": ["/invented/.agy-accounts/a", "/invented/.agy-accounts/b"]
+        }});
+        let read_at = "2026-12-19T19:33:00Z";
+        let both_live = json!({"accounts": [
+            {"runtime": "agy", "account": "/invented/.agy-accounts/a", "status": "live", "reason": null, "windows": [
+                {"pool": "Gemini Models", "window": "5h", "remaining_percent": 81.2, "resets_at": "2026-12-20T00:00:00Z", "disabled": false}
+            ]},
+            {"runtime": "agy", "account": "/invented/.agy-accounts/b", "status": "live", "reason": null, "windows": [
+                {"pool": "Gemini Models", "window": "5h", "remaining_percent": 2.9, "resets_at": "2026-12-19T23:00:00Z", "disabled": false}
+            ]}
+        ]});
+        let plan = plan_feed(&policy, &both_live, None, read_at);
+        let agy = &plan.actions[0]["parameters"];
+        assert_eq!(agy["remaining_pct"], 81);
+        assert_eq!(agy["priority"], 1);
+        assert_eq!(agy["resets_at"], "2026-12-20T00:00:00Z");
+
+        // When account a times out and only b responds, quota-agy falls back to b's 2%.
+        let a_timeout = json!({"accounts": [
+            {"runtime": "agy", "account": "/invented/.agy-accounts/a", "status": "unavailable", "reason": "live_quota_unavailable", "windows": []},
+            {"runtime": "agy", "account": "/invented/.agy-accounts/b", "status": "live", "reason": null, "windows": [
+                {"pool": "Gemini Models", "window": "5h", "remaining_percent": 2.9, "resets_at": "2026-12-19T23:00:00Z", "disabled": false}
+            ]}
+        ]});
+        let plan_b = plan_feed(&policy, &a_timeout, None, read_at);
+        assert_eq!(plan_b.actions[0]["parameters"]["remaining_pct"], 2);
+        assert_eq!(plan_b.actions[0]["parameters"]["priority"], 1);
+
+        // When both timeout, quota-agy records unknown (-1, priority 99).
+        let both_timeout = json!({"accounts": [
+            {"runtime": "agy", "account": "/invented/.agy-accounts/a", "status": "unavailable", "reason": "live_quota_unavailable", "windows": []},
+            {"runtime": "agy", "account": "/invented/.agy-accounts/b", "status": "unavailable", "reason": "live_quota_unavailable", "windows": []}
+        ]});
+        let plan_none = plan_feed(&policy, &both_timeout, None, read_at);
+        assert_eq!(plan_none.actions[0]["parameters"]["remaining_pct"], -1);
+        assert_eq!(plan_none.actions[0]["parameters"]["priority"], 99);
+    }
 }
