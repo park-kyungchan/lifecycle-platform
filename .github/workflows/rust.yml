@@ -338,6 +338,30 @@ jobs:
               python3 -I -B ci/check-ontology-pr.py --pr-body-env PR_BODY
             fi
           fi
+      - name: Ontology Gates 4-5 (observe-only)
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          base_sha=""
+          if [ "${GITHUB_EVENT_NAME:-}" = pull_request ] || [ "${GITHUB_EVENT_NAME:-}" = workflow_dispatch ] || [ "${GITHUB_EVENT_NAME:-}" = push ]; then
+            base_sha=$(git rev-parse --verify HEAD^1 2>/dev/null || true)
+          fi
+          if [ -z "$base_sha" ] || git diff --quiet "$base_sha" HEAD -- ontology/work.schema.json; then
+            echo "gates 4-5 (observe-only): ontology/work.schema.json unchanged"
+            exit 0
+          fi
+          missing=0
+          if [ ! -d ontology/scenarios ] || [ -z "$(find ontology/scenarios -type f -print -quit)" ]; then
+            echo "warning: gate 4 (observe-only): ontology/scenarios/ has no scenario fixtures for schema change"
+            missing=1
+          fi
+          changed_ontology=$(git diff --name-only "$base_sha" HEAD -- ontology/)
+          if [ -z "$(printf '%s\n' "$changed_ontology" | grep -iE 'drill|rehearsal|eval' || true)" ]; then
+            echo "warning: gate 5 (observe-only): no cross-model drill, rehearsal, or eval file changed under ontology/"
+            missing=1
+          fi
+          exit "$missing"
   python-pg:
     name: python-pg
     needs: scope
@@ -403,30 +427,6 @@ jobs:
             echo "python_pg_zero_tests@.github/workflows/rust.yml: test_kcpalantir_feed.py executed zero tests" >&2
             exit 1
           fi
-      - name: Ontology Gates 4-5 (observe-only)
-        continue-on-error: true
-        shell: bash
-        run: |
-          set -euo pipefail
-          base_sha=""
-          if [ "${GITHUB_EVENT_NAME:-}" = pull_request ] || [ "${GITHUB_EVENT_NAME:-}" = workflow_dispatch ] || [ "${GITHUB_EVENT_NAME:-}" = push ]; then
-            base_sha=$(git rev-parse --verify HEAD^1 2>/dev/null || true)
-          fi
-          if [ -z "$base_sha" ] || git diff --quiet "$base_sha" HEAD -- ontology/work.schema.json; then
-            echo "gates 4-5 (observe-only): ontology/work.schema.json unchanged"
-            exit 0
-          fi
-          missing=0
-          if [ ! -d ontology/scenarios ] || [ -z "$(find ontology/scenarios -type f -print -quit)" ]; then
-            echo "warning: gate 4 (observe-only): ontology/scenarios/ has no scenario fixtures for schema change"
-            missing=1
-          fi
-          changed_ontology=$(git diff --name-only "$base_sha" HEAD -- ontology/)
-          if [ -z "$(printf '%s\n' "$changed_ontology" | grep -iE 'drill|rehearsal|eval' || true)" ]; then
-            echo "warning: gate 5 (observe-only): no cross-model drill, rehearsal, or eval file changed under ontology/"
-            missing=1
-          fi
-          exit "$missing"
   lint:
     name: lint
     needs: [scope, engine-tree]

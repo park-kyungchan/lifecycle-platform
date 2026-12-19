@@ -4506,6 +4506,7 @@ fn collect_pass_members(rec: &Value, is_rollback: bool) -> Vec<PassMember> {
     if let Some(scripts) = rec["scripts"].as_array() {
         for row in scripts {
             let name = match row["name"].as_str().unwrap_or("") {
+                "ap-adhoc-run" => "ap-adhoc-run",
                 "ap-batch-claude" => "ap-batch-claude",
                 "ap-batch-vertex" => "ap-batch-vertex",
                 _ => "unknown",

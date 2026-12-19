@@ -209,8 +209,13 @@ EMPTY_OUTPUT_REASONS = (
 )
 
 AGY_PERMISSION_DENIED_RE = re.compile(
-    r"(?:permission\s+(?:was\s+)?auto[- ]?denied|auto[- ]?denied\s+permission|error:\s*permission[_ ]denied)",
-    re.I,
+    r"^\s*(?:error:\s*)?(?:permission\s+(?:was\s+)?auto[- ]?denied\b|auto[- ]?denied\s+permission\b|permission[_ ]denied\b)",
+    re.I | re.M,
+)
+
+JETSKI_NO_OUTPUT_RE = re.compile(
+    r"^\s*(?:error:\s*)?jetski:\s*no output produced\b",
+    re.I | re.M,
 )
 
 
@@ -225,23 +230,23 @@ def validate_attempt_output(
 
     Returns None on valid output, or an explicit failure reason string to fail closed.
     """
-    diag_low = diag.lower()
-    jetski_no_output = "jetski: no output produced" in diag_low
+    # Codex echoes the full prompt to stderr; only trust jetski/permission line markers on
+    # non-codex runtimes (or for codex, anchored line matches without false substring hits).
+    jetski_no_output = runtime == "agy" and bool(JETSKI_NO_OUTPUT_RE.search(diag))
     perm_denied = bool(AGY_PERMISSION_DENIED_RE.search(diag))
 
     if runtime == "agy" and output_format == "stream-json":
+        if jetski_no_output:
+            return "empty_output_jetski_no_output"
+        if perm_denied:
+            return "permission_auto_denied"
         if not out_path.is_file() or output_bytes == 0:
-            if jetski_no_output:
-                return "empty_output_jetski_no_output"
-            if perm_denied:
-                return "permission_auto_denied"
             return "empty_output"
         try:
             raw_text = out_path.read_text(encoding="utf-8", errors="replace")
         except OSError:
-            return "empty_output_jetski_no_output" if jetski_no_output else "empty_output"
-        last_result: dict | None = None
-        bad_json = False
+            return "empty_output"
+        non_empty_events: list[dict] = []
         for line in raw_text.splitlines():
             stripped = line.strip()
             if not stripped:
@@ -249,47 +254,37 @@ def validate_attempt_output(
             try:
                 obj = json.loads(stripped)
             except ValueError:
-                bad_json = True
-                continue
-            if isinstance(obj, dict) and obj.get("event") == "result":
-                last_result = obj
-        if last_result is None:
-            if jetski_no_output:
-                return "empty_output_jetski_no_output"
-            if perm_denied:
-                return "permission_auto_denied"
+                return "incomplete_stream_json"
+            if not isinstance(obj, dict):
+                return "incomplete_stream_json"
+            non_empty_events.append(obj)
+        if not non_empty_events:
+            return "empty_output"
+        # Require the LAST non-empty JSONL event to be the terminal `result` event.
+        last_event = non_empty_events[-1]
+        if last_event.get("event") != "result":
             return "incomplete_stream_json"
-        res_body = last_result.get("result")
+        res_body = last_event.get("result")
         if not isinstance(res_body, dict) or res_body.get("status") != "SUCCESS":
-            if jetski_no_output:
-                return "empty_output_jetski_no_output"
             return "stream_json_result_failed"
         resp = res_body.get("response")
         if not isinstance(resp, str) or not resp.strip():
-            if jetski_no_output:
-                return "empty_output_jetski_no_output"
-            if perm_denied:
-                return "permission_auto_denied"
             return "empty_output"
-        if jetski_no_output:
-            return "empty_output_jetski_no_output"
-        if bad_json and not resp.strip():
-            return "incomplete_stream_json"
         return None
 
     # Text contract: AGY text, Claude, Codex
     if jetski_no_output:
         return "empty_output_jetski_no_output"
+    if perm_denied:
+        return "permission_auto_denied"
     if not out_path.is_file() or output_bytes == 0:
-        return "permission_auto_denied" if perm_denied else "empty_output"
+        return "empty_output"
     try:
         text = out_path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return "empty_output"
     if not text.strip():
-        return "permission_auto_denied" if perm_denied else "whitespace_only_output"
-    if runtime == "agy" and perm_denied:
-        return "permission_auto_denied"
+        return "whitespace_only_output"
     return None
 
 

@@ -7069,6 +7069,7 @@ fn fx6_ready_refuses_blank_and_whitespace_none_use_on_objective_draft() {
             "class": "plain",
             "origin": "q-small",
             "objective": "fx6 small exempt",
+            "repository": "invented/widgets",
             "write_set": ["src/sm/**"],
             "acceptance": [{"check": "true", "kind": "invariant"}],
             "implementer": {"runtime": "agy", "model": "m", "effort": "high"},
