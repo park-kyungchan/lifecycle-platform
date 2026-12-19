@@ -1328,6 +1328,7 @@ fn add_dependency_changes(answer: &mut Value, changes: &Option<(String, String)>
 /// - Pass 1 (exact branch): units whose `branch` equals `head_branch`.
 /// - Pass 2 (fallback, only when Pass 1 has 0 matches): when `head_branch` contains `/` and the
 ///   segment after the last `/` is non-empty, units whose `_key` (`id.native_key`) equals that suffix.
+///
 /// Returns `Ok(Some((unit_id, optional_intent_id)))` only when exactly one unit matches in the
 /// selected pass; multiple matches in Pass 1 fail closed without falling back.
 fn resolve_unit_by_branch(
