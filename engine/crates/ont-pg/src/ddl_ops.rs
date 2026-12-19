@@ -737,7 +737,7 @@ pub fn audit_acls(
             }
         }
     }
-    // Check zero unexpected column-level grants on base tables/partitions.
+    // Check zero unexpected column-level grants on base tables, partitions, and views.
     let col_acl = conn
         .query(
             "SELECT c.relname, a.attname, COALESCE(pg_catalog.pg_get_userbyid(x.grantee), 'public'), x.privilege_type \
@@ -745,7 +745,7 @@ pub fn audit_acls(
              JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
              JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace, \
              LATERAL pg_catalog.aclexplode(a.attacl) x \
-             WHERE n.nspname = $1 AND c.relkind IN ('r', 'p') AND a.attacl IS NOT NULL AND x.grantee <> c.relowner",
+             WHERE n.nspname = $1 AND c.relkind IN ('r', 'p', 'v') AND a.attacl IS NOT NULL AND x.grantee <> c.relowner",
             &[PgParam::text(pg_schema.to_string())],
         )
         .map_err(pg_err)?;
