@@ -577,6 +577,75 @@ class Dump(Bed):
         self.assertEqual((code, out["error"]), (1, "pg_dump_failed"))
         self.assertEqual(os.listdir(self.pg / "dumps"), [])
 
+    def test_dump_hot_lock_serializes_concurrent_runs_and_uses_pid_unique_part_files(self):
+        import fcntl
+        from unittest import mock
+        self.ap_pg("prepare")
+        dumps = self.pg / "dumps"
+        seen_parts = []
+        real_open = open
+
+        def tracking_open(path, *args, **kwargs):
+            s = str(path)
+            if s.endswith(".part"):
+                seen_parts.append(Path(s).name)
+            return real_open(path, *args, **kwargs)
+
+        fake_cp = type("CP", (), {"returncode": 0, "stderr": b""})()
+        # Hold .dump-hot.lock externally and verify dump_hot waits until released.
+        lock_path = dumps / appg.DUMP_HOT_LOCK
+        lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        started = threading.Event()
+        finished = threading.Event()
+        result = {}
+
+        def worker():
+            started.set()
+            with mock.patch.object(appg, "pg_dir", return_value=str(self.pg)), \
+                 mock.patch.object(appg, "check_disk_free"), \
+                 mock.patch.object(appg, "psql", return_value="corpus\n"), \
+                 mock.patch.object(appg, "run", return_value=fake_cp), \
+                 mock.patch.object(appg, "emit", side_effect=lambda obj: result.update(obj)), \
+                 mock.patch("builtins.open", side_effect=tracking_open):
+                result["rc"] = appg.dump_hot([])
+            finished.set()
+
+        t = threading.Thread(target=worker)
+        t.start()
+        self.assertTrue(started.wait(2.0))
+        self.assertFalse(finished.wait(0.25), "dump_hot did not wait for exclusive .dump-hot.lock")
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
+        self.assertTrue(finished.wait(5.0))
+        t.join(5.0)
+        self.assertEqual((result.get("rc"), result.get("ok")), (0, True))
+        self.assertEqual(len(seen_parts), 1)
+        self.assertIn(f".{os.getpid()}.corpus.part", seen_parts[0])
+        self.assertEqual(list(dumps.glob("*.part")), [])
+        self.assertEqual(list(dumps.glob("*.partial*")), [])
+
+    def test_ensure_feed_user_in_container_asserts_uid_972_owner_name(self):
+        from unittest import mock
+        captured = []
+
+        def fake_run(argv, **_kwargs):
+            captured.append(argv)
+            return type("CP", (), {"returncode": 0, "stderr": b""})()
+
+        with mock.patch.object(appg, "run", side_effect=fake_run):
+            appg.ensure_feed_user_in_container()
+        self.assertEqual(len(captured), 1)
+        script = captured[0][-1]
+        self.assertIn('elif [ "$g" != "kcpalantir-feed" ]; then', script)
+        self.assertIn('elif [ "$u" != "kcpalantir-feed" ]; then', script)
+        fail_cp = type("CP", (), {"returncode": 1, "stderr": b"uid 972 owned by wronguser\n"})()
+        with mock.patch.object(appg, "run", return_value=fail_cp):
+            with self.assertRaises(appg.Fail) as ctx:
+                appg.ensure_feed_user_in_container()
+            self.assertEqual(ctx.exception.code, "feed_user_failed")
+            self.assertIn("wronguser", ctx.exception.detail)
+
 
 class Undo(Bed):
     def test_undo_keeps_the_data_directory(self):

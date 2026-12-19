@@ -18,6 +18,10 @@ LoadCredential=cf_access_client_id:/etc/agent-platform/kcpalantir-cf-id.secret
 LoadCredential=cf_access_client_secret:/etc/agent-platform/kcpalantir-cf-secret.secret
 Environment=TZ=UTC
 Environment=KCPALANTIR_INGEST_URL=https://kcpalantir.tech/_internal/ingest
+LogLevelMax=notice
+StandardOutput=null
+StandardError=journal
+SyslogLevel=warning
 MemoryMax=128M
 CPUQuota=15%
 Nice=10
