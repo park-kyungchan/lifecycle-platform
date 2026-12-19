@@ -28,7 +28,7 @@ ANY_LANE_RE = re.compile(r"\[lane:([^\]]+)\]")
 
 def run(argv, timeout=8):
     try:
-        cp = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        cp = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
         return cp.returncode, cp.stdout.strip(), cp.stderr.strip()
     except Exception as exc:
         return -1, "", str(exc)
@@ -118,6 +118,8 @@ def probe_pg():
         "'agent_sessions', (SELECT count(*) FROM work.object_agent_session),"
         "'automation_rules', (SELECT count(*) FROM work.object_automation_rule),"
         "'open_act_findings', (SELECT count(*) FROM work.object_finding WHERE state='open' AND severity='act'),"
+        "'findings_by_state', coalesce((SELECT json_object_agg(state, cnt) FROM (SELECT state, count(*) AS cnt FROM work.object_finding GROUP BY state) s), '{}'::json),"
+        "'open_findings_by_age', coalesce((SELECT json_object_agg(bucket, cnt) FROM (SELECT CASE WHEN (now() - first_seen_at::timestamptz) < interval '24 hours' THEN 'lt_24h' WHEN (now() - first_seen_at::timestamptz) < interval '7 days' THEN 'd1_to_d7' WHEN (now() - first_seen_at::timestamptz) < interval '14 days' THEN 'd7_to_d14' ELSE 'gt_14d' END AS bucket, count(*) AS cnt FROM work.object_finding WHERE state='open' GROUP BY 1) a), '{}'::json),"
         "'unrouted_readings', coalesce((SELECT json_agg(left(coalesce(reading,''), 80)) FROM work.object_request WHERE status='current' AND route IS NULL), '[]'::json)"
         ");"
     )
@@ -127,6 +129,15 @@ def probe_pg():
     )
     data = _safe_json(out) if rc == 0 and out.startswith("{") else None
     return data if isinstance(data, dict) else {}
+
+
+def probe_ont_fn_count(name):
+    rc, out, _ = run(["ont", "fn", name], timeout=5)
+    if rc == 0 and out.startswith("{"):
+        data = _safe_json(out)
+        if isinstance(data, dict) and isinstance(data.get("answer"), list):
+            return len(data["answer"])
+    return None
 
 
 def probe_git_parity():
@@ -189,19 +200,23 @@ def validate_lanes(readings):
 
 def main():
     t0 = time.monotonic()
-    with ThreadPoolExecutor(max_workers=6) as ex:
+    with ThreadPoolExecutor(max_workers=8) as ex:
         f_herdr = ex.submit(probe_herdr)
         f_brief = ex.submit(probe_brief)
         f_quota = ex.submit(probe_quota)
         f_orch = ex.submit(probe_orch)
         f_pg = ex.submit(probe_pg)
         f_git = ex.submit(probe_git_parity)
+        f_owing = ex.submit(probe_ont_fn_count, "sql_units_owing_use")
+        f_overlap = ex.submit(probe_ont_fn_count, "sql_write_set_overlap")
         agents = f_herdr.result()
         brief = f_brief.result()
         quota_issues = f_quota.result()
         orch = f_orch.result()
         pg = f_pg.result()
         parity = f_git.result()
+        owing_count = f_owing.result()
+        overlap_count = f_overlap.result()
 
     adhoc = probe_adhoc_and_batches()
     freeze = json.loads(FREEZE_PATH.read_text()) if FREEZE_PATH.exists() else {}
@@ -245,7 +260,13 @@ def main():
         "disk_root": {"used_pct": disk_pct, "free_gib": disk_free_gib, "wt_dirs": wt_dirs},
         "locks": locks,
         "orch": orch,
-        "pg17": {k: v for k, v in pg.items() if k != "unrouted_readings"},
+        "pg17": {k: v for k, v in pg.items() if k not in ("unrouted_readings", "findings_by_state", "open_findings_by_age")},
+        "backlog": {
+            "units_owing_use": owing_count,
+            "write_set_overlaps": overlap_count,
+            "findings_by_state": pg.get("findings_by_state", {}),
+            "open_findings_by_age": pg.get("open_findings_by_age", {}),
+        },
         "brief": {
             "active_holds": brief.get("active_holds"),
             "open_findings": brief.get("open_findings"),

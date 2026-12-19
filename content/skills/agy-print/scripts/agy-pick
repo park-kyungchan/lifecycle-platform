@@ -20,7 +20,7 @@ limit). Largest weekly share wins; ties go to policy order. Forced --account als
 when at/below floor or unreadable. Refusals: "refused" (exit 2). Never prints tokens.
 Test hooks: AGY_PICK_POLICY, AGY_PICK_AGY, AGY_PICK_MIN_WEEKLY.
 """
-import json, math, os, shutil, subprocess, sys, tempfile
+import fnmatch, json, math, os, shutil, subprocess, sys, tempfile
 
 POLICY = os.environ.get("AGY_PICK_POLICY", "/etc/agent-platform/policy.json")
 AGY = os.environ.get("AGY_PICK_AGY", "/root/.local/bin/agy")
@@ -183,11 +183,21 @@ def main(argv):
         with open(POLICY) as fh:
             pol = json.load(fh)
         allowed = pol["models"]["allowed"]
+        raw_never = pol["models"].get("never")
+        never = [] if raw_never is None else raw_never
         homes = pol.get("accounts", {}).get("agy") or []
-        if not isinstance(allowed, list) or not isinstance(homes, list):
+        if not isinstance(allowed, list) or not isinstance(never, list) or not isinstance(homes, list):
+            raise ValueError
+        if any(not isinstance(pat, str) or not pat.strip() for pat in never):
             raise ValueError
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         refuse("policy_unreadable")
+    model_l = model.lower()
+    candidates = (model_l, f"agy/{model_l}")
+    for pat in never:
+        p = pat.strip().lower()
+        if any(fnmatch.fnmatchcase(cand, p) for cand in candidates):
+            refuse("model_never_allowed", f"{model} matches {pat}")
     if model not in allowed:
         refuse("model_not_allowed", model)
     if not homes:
