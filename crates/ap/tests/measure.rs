@@ -4950,8 +4950,8 @@ fn r5_r6_stage_record_sets_end_state_and_duration_seconds() {
 
     let r_pl = f.run_of("session", "s-plain");
     assert!(
-        r_pl.get("end_state").is_none() && r_pl.get("duration_seconds").is_none(),
-        "session without stage record gets neither: {r_pl}"
+        r_pl.get("end_state").is_none() && r_pl["duration_seconds"] == 0,
+        "session without stage record gets no end_state and computes duration_seconds: {r_pl}"
     );
 }
 
@@ -6584,4 +6584,300 @@ fn r31_the_defaults_are_seven_days_back_and_the_accounts_of_home() {
         ]
     );
     assert_eq!(args[at + 3], "--top");
+}
+
+#[test]
+fn adhoc_runs_and_batch_ledgers_ingest_with_work54_fields_and_idempotency() {
+    let bed = Bed::new();
+    let mut f = Fake::new(&bed.dir);
+    let adhoc_dir = bed.dir.at("adhoc");
+    std::fs::create_dir_all(&adhoc_dir).unwrap();
+    let log_path = bed.dir.at("adhoc-logs/run-1.jsonl");
+    std::fs::create_dir_all(log_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &log_path,
+        format!(
+            "{}\n{}\n",
+            json!({"event": "init", "init": {"model": "gemini-4-neon-high"}}),
+            json!({"event": "result", "result": {
+                "status": "SUCCESS",
+                "response": "SECRET_RESPONSE_TEXT_MUST_NOT_LEAK",
+                "usage": {"input_tokens": 100000, "output_tokens": 20000, "cache_read_tokens": 50000}
+            }})
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        adhoc_dir.join("adhoc-t1.run.json"),
+        json!({
+            "trace_id": "adhoc-trace-1",
+            "task_class": "side_artifact",
+            "lane": "side_artifact",
+            "model": "gemini-4-neon-high",
+            "effort": "high",
+            "account": "a",
+            "started_at": "2026-11-19T07:05:29Z",
+            "ended_at": "2026-11-19T07:12:17Z",
+            "duration_seconds": 408,
+            "exit_code": 0,
+            "output_path": bed.dir.path("out.html"),
+            "log_path": log_path.to_string_lossy()
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let vertex_path = bed.dir.at("vertex-ledger.jsonl");
+    std::fs::write(
+        &vertex_path,
+        format!(
+            "{}\n{}\n{}\n{}\n",
+            json!({"event": "reserve", "at": "2026-11-19T10:00:00Z", "rid": "v-rid-1", "model": "gemini-4-neon", "location": "global", "requests": 10, "usd_micros": 500000, "priced": true}),
+            json!({"event": "submitted", "at": "2026-11-19T10:00:05Z", "rid": "v-rid-1", "model": "gemini-4-neon", "location": "global", "requests": 10, "usd_micros": 500000, "priced": true}),
+            json!({"event": "settle", "at": "2026-11-19T10:05:00Z", "rid": "v-rid-1", "model": "gemini-4-neon", "location": "global", "requests": 10, "usd_micros": 412345, "priced": true, "tokens": {"input": 1000, "output": 500, "cache_read": 200}}),
+            // Unsettled reserve must be ignored.
+            json!({"event": "reserve", "at": "2026-11-19T11:00:00Z", "rid": "v-rid-open", "model": "gemini-4-neon", "location": "global", "requests": 2, "usd_micros": 100000, "priced": true})
+        ),
+    )
+    .unwrap();
+
+    let claude_path = bed.dir.at("claude-ledger.jsonl");
+    std::fs::write(
+        &claude_path,
+        format!(
+            "{}\n{}\n{}\n",
+            json!({"batch_id": "msgbatch_1", "job": "evals", "processing_status": "in_progress", "requests": 4, "started_at": "2026-11-19T08:00:00Z", "reserved_usd": 0.5}),
+            json!({"batch_id": "msgbatch_1", "processing_status": "ended", "settled_at": "2026-11-19T08:02:30Z", "settled_usd": 0.123456, "counts": {"succeeded": 4, "errored": 0, "expired": 0, "canceled": 0}}),
+            // Non-ended batch must be ignored.
+            json!({"batch_id": "msgbatch_open", "job": "mining", "processing_status": "in_progress", "requests": 2, "started_at": "2026-11-19T09:00:00Z", "reserved_usd": 1.0})
+        ),
+    )
+    .unwrap();
+
+    let mut args = bed.args("2026-11-18");
+    for x in [
+        "--adhoc-dir",
+        &adhoc_dir.to_string_lossy(),
+        "--vertex-ledger",
+        &vertex_path.to_string_lossy(),
+        "--claude-ledger",
+        &claude_path.to_string_lossy(),
+    ] {
+        args.push(OsString::from(x));
+    }
+
+    let (line1, status1) = measure::run(&mut f, &args).unwrap();
+    assert_eq!(status1, 0, "{line1}");
+    assert_eq!(line1["runs"]["recorded"], 3, "{line1}");
+    assert_eq!(line1["failed"], json!({}));
+
+    let adhoc = f.run_of("session", "adhoc-trace-1");
+    assert_eq!(adhoc["role"], "adhoc");
+    assert_eq!(adhoc["effort"], "high");
+    assert_eq!(adhoc["trace_id"], "adhoc-trace-1");
+    assert_eq!(adhoc["duration_seconds"], 408);
+    assert_eq!(adhoc["end_state"], "ok");
+    assert_eq!(adhoc["input_tokens"], 100000);
+    assert_eq!(adhoc["output_tokens"], 20000);
+    assert_eq!(adhoc["cache_read_tokens"], 50000);
+    assert!(!adhoc.to_string().contains("SECRET_RESPONSE_TEXT"));
+
+    let vrun = f.run_of("session", "v-rid-1");
+    assert_eq!(vrun["role"], "batch");
+    assert_eq!(vrun["runtime"], "batch-vertex");
+    assert_eq!(vrun["model"], "gemini-4-neon@global");
+    assert_eq!(vrun["settled_usd_micros"], 412345);
+    assert_eq!(vrun["duration_seconds"], 300);
+    assert_eq!(vrun["trace_id"], "v-rid-1");
+    assert_eq!(vrun["input_tokens"], 1000);
+    assert_eq!(vrun["output_tokens"], 500);
+    assert_eq!(vrun["cache_read_tokens"], 200);
+    assert!(
+        f.applies()
+            .iter()
+            .any(|(a, r)| a == "record_session" && r.starts_with("measure-batch-"))
+    );
+
+    let crun = f.run_of("session", "msgbatch_1");
+    assert_eq!(crun["role"], "batch");
+    assert_eq!(crun["runtime"], "batch-claude");
+    assert_eq!(crun["settled_usd_micros"], 123456);
+    assert_eq!(crun["duration_seconds"], 150);
+    assert_eq!(crun["trace_id"], "msgbatch_1");
+    assert_eq!(crun["end_state"], "ok");
+
+    // Second pass is strictly idempotent.
+    let (line2, status2) = measure::run(&mut f, &args).unwrap();
+    assert_eq!(status2, 0, "{line2}");
+    assert_eq!(line2["runs"]["recorded"], 0, "{line2}");
+    assert_eq!(line2["runs"]["extended"], 0, "{line2}");
+}
+
+#[test]
+fn agy_lead_counts_tool_calls_and_populates_duration_and_effort() {
+    let bed = Bed::new();
+    let mut f = Fake::new(&bed.dir);
+    agy_policy(&bed, &mut f);
+    f.put(
+        "intent",
+        "int-1",
+        json!({"directory": bed.dir.path("work/t"), "lead_session": "conv-tool-1"}),
+    );
+    let tp = bed.dir.at(&agy_transcript("a", "conv-tool-1"));
+    std::fs::create_dir_all(tp.parent().unwrap()).unwrap();
+    std::fs::write(
+        &tp,
+        format!(
+            "{}\n{}\n{}\n",
+            json!({
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-11-19T10:00:00Z",
+                "model": "gemini-4-neon-high",
+                "input_tokens": 1000,
+                "output_tokens": 200,
+                "cache_read_tokens": 0,
+                "tool_calls": [
+                    {"name": "read_file", "args": {"Path": "/a"}},
+                    {"name": "write_file", "args": {"Path": "/b", "Content": "c"}},
+                    {"name": "run_command", "args": {"CommandLine": "cat x && ont --sql-store /s search --type run"}},
+                    {"name": "mcp__ont__ont_get", "args": {}}
+                ]
+            }),
+            json!({
+                "type": "GENERIC",
+                "created_at": "2026-11-19T10:00:10Z",
+                "content": "{\"status\":\"refused\",\"code\":\"invalid_request\"}"
+            }),
+            json!({
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-11-19T10:02:00Z",
+                "model": "gemini-4-neon-high",
+                "input_tokens": 500,
+                "output_tokens": 100,
+                "cache_read_tokens": 0
+            })
+        ),
+    )
+    .unwrap();
+    touch(&tp, "2026-11-19T10:02:00Z");
+
+    let line = bed.pass(&mut f, "2026-11-18");
+    assert_eq!(line["failed"], json!({}));
+    let run = f.run_of("session", "conv-tool-1");
+    assert_eq!(run["effort"], "high");
+    assert_eq!(run["duration_seconds"], 120);
+    let d = day(&run, "2026-11-19");
+    assert_eq!(d["file_reads"], 2);
+    assert_eq!(d["file_writes"], 1);
+    assert_eq!(d["store_reads"], 2);
+    assert_eq!(d["store_writes"], 0);
+    assert_eq!(d["refusals"], 1);
+}
+
+#[test]
+fn checks_in_pass_dedupe_and_no_checks_flag() {
+    let bed = Bed::new();
+    let checks_path = bed.dir.at("checks.jsonl");
+    let dup = json!({
+        "start": "2026-11-19T10:00:00Z",
+        "end": "2026-11-19T10:00:05Z",
+        "command": ["cargo", "test"],
+        "exit": 0,
+        "seconds": 5
+    });
+    std::fs::write(&checks_path, format!("{dup}\n{dup}\n")).unwrap();
+
+    let mut f = Fake::new(&bed.dir);
+    let line = bed.pass(&mut f, "2026-11-18");
+    assert_eq!(line["checks"]["recorded"], 1, "{line}");
+    assert_eq!(line["checks"]["already_applied"], 1, "{line}");
+    assert_eq!(line["checks_breakdown"]["local_recorded"], 1, "{line}");
+    assert_eq!(line["checks_breakdown"]["deduped_in_pass"], 1, "{line}");
+
+    let mut f2 = Fake::new(&bed.dir);
+    let mut args = bed.args("2026-11-18");
+    args.push(OsString::from("--no-checks"));
+    let (line2, status2) = measure::run(&mut f2, &args).unwrap();
+    assert_eq!(status2, 0, "{line2}");
+    assert_eq!(line2["checks"]["read"], 0, "{line2}");
+    assert_eq!(line2["checks"]["recorded"], 0, "{line2}");
+}
+
+#[test]
+fn tiny_tokens_bad_timestamps_canceled_claude_and_running_adhoc_edge_cases() {
+    let bed = Bed::new();
+    let mut f = Fake::new(&bed.dir);
+    let adhoc_dir = bed.dir.at("adhoc-edge");
+    std::fs::create_dir_all(&adhoc_dir).unwrap();
+    // 1. Valid priced model (haiku, $0.10/1M input) with 1 token rounds to 0 micro-USD,
+    //    must NOT be flagged in unpriced_models.
+    std::fs::write(
+        adhoc_dir.join("tiny.run.json"),
+        json!({
+            "trace_id": "tiny-haiku",
+            "model": "haiku",
+            "started_at": "2026-11-19T10:00:00Z",
+            "ended_at": "2026-11-19T10:00:05Z",
+            "exit_code": 0,
+            "tokens": {"input": 1, "output": 0, "cache_read": 0, "cache_creation": 0}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // 2. Running adhoc run must be skipped.
+    std::fs::write(
+        adhoc_dir.join("running.run.json"),
+        json!({
+            "trace_id": "still-running",
+            "model": "gemini-4-neon-high",
+            "state": "running",
+            "started_at": "2026-11-19T10:00:00Z"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // 3. Non-ASCII / malformed timestamp must be safely skipped and counted unreadable (no panic).
+    std::fs::write(
+        adhoc_dir.join("bad-ts.run.json"),
+        json!({
+            "trace_id": "bad-ts",
+            "model": "gemini-4-neon-high",
+            "started_at": "가나다라123456",
+            "ended_at": "가나다라123456",
+            "exit_code": 0
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // 4. Corrupt JSON adhoc sidecar must increment files.unreadable_lines.
+    std::fs::write(adhoc_dir.join("corrupt.run.json"), "{not json").unwrap();
+
+    // 5. Canceled Claude batch must NOT be marked end_state "ok".
+    let claude_path = bed.dir.at("claude-edge.jsonl");
+    std::fs::write(
+        &claude_path,
+        format!(
+            "{}\n{}\n",
+            json!({"batch_id": "msgbatch_cancel", "job": "evals", "processing_status": "in_progress", "requests": 3, "started_at": "2026-11-19T08:00:00Z"}),
+            json!({"batch_id": "msgbatch_cancel", "processing_status": "ended", "settled_at": "2026-11-19T08:01:00Z", "settled_usd": 0.01, "counts": {"succeeded": 2, "errored": 0, "expired": 0, "canceled": 1}})
+        ),
+    )
+    .unwrap();
+
+    let mut args = bed.args("2026-11-18");
+    for x in [
+        "--adhoc-dir",
+        &adhoc_dir.to_string_lossy(),
+        "--claude-ledger",
+        &claude_path.to_string_lossy(),
+    ] {
+        args.push(OsString::from(x));
+    }
+    let (line, status) = measure::run(&mut f, &args).unwrap();
+    assert_eq!(status, 0, "{line}");
+    assert_eq!(line["unpriced_models"], json!({}), "{line}");
+    assert_eq!(line["runs"]["recorded"], 2, "{line}");
+    assert_eq!(line["files"]["unreadable_lines"], 2, "{line}");
+    let crun = f.run_of("session", "msgbatch_cancel");
+    assert_eq!(crun["end_state"], "partial", "{crun}");
 }

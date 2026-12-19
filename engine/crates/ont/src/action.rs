@@ -3641,6 +3641,7 @@ fn apply_found_sql(
     found: &mut Option<String>,
     calls: &mut FunctionCalls,
 ) -> Result<Answer, Failure> {
+    let started = std::time::Instant::now();
     let set = store.schema_set().clone();
     let (schema, at) = resolve_action_type(&set, &req.action_type, req.domain.as_deref())?;
     let (schema, at) = (schema.clone(), at.clone());
@@ -3664,6 +3665,7 @@ fn apply_found_sql(
         let tx_set = w.schema_set().clone();
         let mut tx =
             crate::sql::SqlActionTx::new(w, &schema.domain, ctx.now, req.request_id.clone());
+        tx.set_started(started);
         match apply_in_tx(ctx, req, &roles, &params_canon, &actor, &mut tx, calls) {
             Ok(o) => {
                 outcome = Some(o);
@@ -3894,8 +3896,10 @@ fn batch_found_sql(
     let write_result = store.write(&domain, |w| {
         let mut tx = crate::sql::SqlActionTx::new(w, &domain, ctx.now, None);
         for (i, (item, params_canon)) in req.actions.iter().zip(&canons).enumerate() {
+            let item_started = std::time::Instant::now();
             let request_id = item_request_id(req, item);
             tx.set_request_id(Some(request_id.clone()));
+            tx.set_started(item_started);
             let item_req = ApplyActionRequest {
                 op: None,
                 action_type: item.action_type.clone(),

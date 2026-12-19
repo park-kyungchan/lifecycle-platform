@@ -2425,6 +2425,286 @@ impl Orchestrator {
     pub fn ledger(&self) -> Result<Vec<SessionEvent>, OrchestrateError> {
         self.load_ledger()
     }
+
+    /// Best-effort, idempotent projection of live Automate rules (`object_automation_rule`) and
+    /// active/tracked sessions (`object_agent_session`) into the Ontology store.
+    /// Never fails `tick` when the store is read-only, unavailable, or lacks grants.
+    pub fn sync_to_store(&self, sys: &mut impl System) -> StoreSyncReport {
+        self.sync_to_store_for_euid(sys, rustix::process::geteuid().as_raw())
+    }
+
+    /// Like [`Self::sync_to_store`], evaluated for the caller `euid` (`uid:0` claims least-privilege
+    /// `dispatch`; non-root `ap-rule` currently lacks the 3 grants on `work@54` and skips cleanly).
+    pub fn sync_to_store_for_euid(&self, sys: &mut impl System, euid: u32) -> StoreSyncReport {
+        let mut report = StoreSyncReport::default();
+        if euid != 0 {
+            report.skipped = Some("role_lacks_grants".to_owned());
+            return report;
+        }
+        let Ok(state) = self.load_state() else {
+            report.skipped = Some("state_unreadable".to_owned());
+            return report;
+        };
+        if !self.store_dir.exists() {
+            report.skipped = Some("store_unavailable".to_owned());
+            return report;
+        }
+        let actor = crate::store::Actor {
+            agent: "ap-orchestrate",
+            session: "sync-store",
+            role: "dispatch",
+        };
+        fn norm_opt(v: Option<&str>) -> Option<&str> {
+            v.filter(|s| !s.is_empty())
+        }
+        for rule in state.rules.values() {
+            let cond = serde_json::to_string(&rule.condition)
+                .unwrap_or_else(|_| "{\"always\":true}".to_owned());
+            let cond = truncate_utf8(&cond, 1000);
+            let last_fired_at = rule.last_fired_at.map(crate::watch::utc);
+            let cooldown = i64::try_from(rule.cooldown_seconds).unwrap_or(i64::MAX);
+            let (existing_head, existing) = match store_get_head_and_fields(
+                sys,
+                &self.store_dir,
+                "automation_rule",
+                &rule.name,
+            ) {
+                Ok(Some((h, f))) => (Some(h), Some(f)),
+                Ok(None) => (None, None),
+                Err(EffectOutcome::Failed(code, _)) | Err(EffectOutcome::Skipped(code)) => {
+                    report.rules_failed += 1;
+                    report.last_error = Some(code);
+                    continue;
+                }
+                Err(EffectOutcome::Applied(_)) | Err(EffectOutcome::Pending) => {
+                    report.rules_failed += 1;
+                    report.last_error = Some("unexpected_outcome".to_owned());
+                    continue;
+                }
+            };
+            let matches = existing.as_ref().is_some_and(|f| {
+                f["event_kind"].as_str() == Some(rule.event_kind.as_str())
+                    && f["condition"].as_str() == Some(cond.as_str())
+                    && f["effect_action"].as_str() == Some(rule.effect_action.as_str())
+                    && norm_opt(f["fallback_action"].as_str())
+                        == norm_opt(rule.fallback_action.as_deref())
+                    && f["enabled"].as_bool() == Some(rule.enabled)
+                    && f["cooldown_seconds"].as_i64() == Some(cooldown)
+                    && f["last_fired_at"].as_str() == last_fired_at.as_deref()
+            });
+            if matches {
+                report.rules_unchanged += 1;
+                continue;
+            }
+            let mut params = json!({
+                "automation_rule": crate::host::id("automation_rule", &rule.name),
+                "event_kind": rule.event_kind,
+                "condition": cond,
+                "effect_action": rule.effect_action,
+                "enabled": rule.enabled,
+                "cooldown_seconds": cooldown,
+            });
+            if let Some(fb) = norm_opt(rule.fallback_action.as_deref()) {
+                params["fallback_action"] = json!(fb);
+            } else if existing
+                .as_ref()
+                .and_then(|f| norm_opt(f["fallback_action"].as_str()))
+                .is_some()
+            {
+                params["fallback_action"] = json!("");
+            }
+            if let Some(lf) = &last_fired_at {
+                params["last_fired_at"] = json!(lf);
+            }
+            let head_key = existing_head.as_deref().unwrap_or("initial");
+            let digest_in = format!("{}:{head_key}:{params}", rule.name);
+            let rid = format!("orch-rule-{}", &sha256_hex(digest_in.as_bytes())[..32]);
+            let body = crate::store::body(&actor, "upsert_automation_rule", rid, params);
+            match store_effect_call(
+                sys,
+                &self.store_dir,
+                &["action", "apply", "--client", "ap"],
+                &body,
+            ) {
+                Ok(v) => {
+                    if v["result"]["outcome"] == "applied" {
+                        report.rules_synced += 1;
+                    } else {
+                        report.rules_unchanged += 1;
+                    }
+                }
+                Err(EffectOutcome::Failed(code, _)) | Err(EffectOutcome::Skipped(code)) => {
+                    report.rules_failed += 1;
+                    report.last_error = Some(code);
+                }
+                Err(EffectOutcome::Applied(_)) | Err(EffectOutcome::Pending) => {
+                    report.rules_failed += 1
+                }
+            }
+        }
+        for sess in state.sessions.values() {
+            let state_str = session_state_word(sess.state);
+            let risk_str = match sess.risk_tier {
+                RiskTier::Low => "low",
+                RiskTier::Medium => "medium",
+                RiskTier::High => "high",
+            };
+            let ledger_seq = i64::try_from(sess.ledger_seq).unwrap_or(i64::MAX);
+            let (mut existing_head, existing) =
+                match store_get_head_and_fields(sys, &self.store_dir, "agent_session", &sess.id) {
+                    Ok(Some((h, f))) => (Some(h), Some(f)),
+                    Ok(None) => (None, None),
+                    Err(EffectOutcome::Failed(code, _)) | Err(EffectOutcome::Skipped(code)) => {
+                        report.sessions_failed += 1;
+                        report.last_error = Some(code);
+                        continue;
+                    }
+                    Err(EffectOutcome::Applied(_)) | Err(EffectOutcome::Pending) => {
+                        report.sessions_failed += 1;
+                        report.last_error = Some("unexpected_outcome".to_owned());
+                        continue;
+                    }
+                };
+            let mut need_transition = false;
+            if let Some(f) = &existing {
+                if f["state"].as_str() == Some(state_str)
+                    && f["ledger_seq"].as_i64() == Some(ledger_seq)
+                    && norm_opt(f["signal_kind"].as_str()) == norm_opt(sess.signal_kind.as_deref())
+                {
+                    report.sessions_unchanged += 1;
+                    continue;
+                }
+                need_transition = true;
+            } else {
+                let mut params = json!({
+                    "agent_session": crate::host::id("agent_session", &sess.id),
+                    "risk_tier": risk_str,
+                    "runtime": truncate_utf8(&sess.runtime, 40),
+                    "model": truncate_utf8(&sess.model, 80),
+                    "effort": truncate_utf8(&sess.effort, 20),
+                    "account": truncate_utf8(&sess.account, 200),
+                });
+                if let Some(u) = &sess.unit {
+                    params["unit"] = crate::host::id("unit", u);
+                }
+                if let Some(i) = &sess.intent {
+                    params["intent"] = crate::host::id("intent", i);
+                }
+                let rid = format!("orch-sess-start-{}", &sha256_hex(sess.id.as_bytes())[..32]);
+                let body = crate::store::body(&actor, "start_agent_session", rid, params);
+                match store_effect_call(
+                    sys,
+                    &self.store_dir,
+                    &["action", "apply", "--client", "ap"],
+                    &body,
+                ) {
+                    Ok(v) => {
+                        if v["result"]["outcome"] == "applied" {
+                            report.sessions_synced += 1;
+                        } else {
+                            report.sessions_unchanged += 1;
+                        }
+                        if let Some(rev) = v["result"]["edits"]
+                            .as_array()
+                            .and_then(|a| a.first())
+                            .and_then(|e| e["revision"].as_str())
+                        {
+                            existing_head = Some(rev.to_owned());
+                        }
+                        if sess.state != SessionState::Queued
+                            || ledger_seq != 1
+                            || sess.signal_kind.is_some()
+                        {
+                            need_transition = true;
+                        }
+                    }
+                    Err(EffectOutcome::Failed(code, _)) | Err(EffectOutcome::Skipped(code)) => {
+                        report.sessions_failed += 1;
+                        report.last_error = Some(code);
+                        continue;
+                    }
+                    Err(EffectOutcome::Applied(_)) | Err(EffectOutcome::Pending) => {
+                        report.sessions_failed += 1;
+                        continue;
+                    }
+                }
+            }
+            if need_transition {
+                let mut params = json!({
+                    "agent_session": crate::host::id("agent_session", &sess.id),
+                    "state": state_str,
+                    "ledger_seq": ledger_seq,
+                });
+                if let Some(sk) = norm_opt(sess.signal_kind.as_deref()) {
+                    params["signal_kind"] = json!(truncate_utf8(sk, 128));
+                } else if existing
+                    .as_ref()
+                    .and_then(|f| norm_opt(f["signal_kind"].as_str()))
+                    .is_some()
+                {
+                    params["signal_kind"] = json!("");
+                }
+                let sig = norm_opt(sess.signal_kind.as_deref()).unwrap_or("");
+                let head_key = existing_head.as_deref().unwrap_or("initial");
+                let rid = format!(
+                    "orch-sess-tx-{}",
+                    &sha256_hex(
+                        format!("{}:{head_key}:{state_str}:{ledger_seq}:{sig}", sess.id).as_bytes()
+                    )[..32]
+                );
+                let body = crate::store::body(&actor, "transition_agent_session", rid, params);
+                match store_effect_call(
+                    sys,
+                    &self.store_dir,
+                    &["action", "apply", "--client", "ap"],
+                    &body,
+                ) {
+                    Ok(v) if existing.is_some() => {
+                        if v["result"]["outcome"] == "applied" {
+                            report.sessions_synced += 1;
+                        } else {
+                            report.sessions_unchanged += 1;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(EffectOutcome::Failed(code, _)) | Err(EffectOutcome::Skipped(code)) => {
+                        report.sessions_failed += 1;
+                        report.last_error = Some(code);
+                    }
+                    Err(EffectOutcome::Applied(_)) | Err(EffectOutcome::Pending) => {
+                        report.sessions_failed += 1
+                    }
+                }
+            }
+        }
+        report
+    }
+}
+
+/// Summary returned by [`Orchestrator::sync_to_store`].
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoreSyncReport {
+    pub rules_synced: usize,
+    pub rules_unchanged: usize,
+    pub rules_failed: usize,
+    pub sessions_synced: usize,
+    pub sessions_unchanged: usize,
+    pub sessions_failed: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+fn session_state_word(state: SessionState) -> &'static str {
+    match state {
+        SessionState::Queued => "queued",
+        SessionState::Running => "running",
+        SessionState::WaitingSignal => "waiting_signal",
+        SessionState::Completed => "completed",
+        SessionState::Failed => "failed",
+        SessionState::Paused => "paused",
+    }
 }
 
 #[derive(Default)]
@@ -4114,14 +4394,14 @@ fn store_effect_call(
     }
 }
 
-/// The fields of the head of one object by `ont get`, each the value or null; `None` when the store
-/// does not hold it (its refusal `unavailable`).
-fn store_get_fields(
+/// The head revision and fields of one object by `ont get`, each field its value or null;
+/// `None` when the store does not hold it (its refusal `unavailable`).
+fn store_get_head_and_fields(
     sys: &mut impl System,
     store_dir: &Path,
     kind: &str,
     key: &str,
-) -> Result<Option<Value>, EffectOutcome> {
+) -> Result<Option<(String, Value)>, EffectOutcome> {
     let object = crate::host::id(kind, key);
     let v = match store_effect_call(sys, store_dir, &["get"], &json!({ "id": object })) {
         Err(EffectOutcome::Failed(code, false)) if code == "unavailable" => return Ok(None),
@@ -4143,7 +4423,8 @@ fn store_get_fields(
         .find(|ob| ob["revision"] == head)
         .ok_or_else(unreadable)?;
     let fields = observation["fields"].as_object().ok_or_else(unreadable)?;
-    Ok(Some(
+    Ok(Some((
+        head.to_owned(),
         fields
             .iter()
             .map(|(k, f)| {
@@ -4155,7 +4436,18 @@ fn store_get_fields(
                 (k.clone(), value)
             })
             .collect(),
-    ))
+    )))
+}
+
+/// The fields of the head of one object by `ont get`, each the value or null; `None` when the store
+/// does not hold it (its refusal `unavailable`).
+fn store_get_fields(
+    sys: &mut impl System,
+    store_dir: &Path,
+    kind: &str,
+    key: &str,
+) -> Result<Option<Value>, EffectOutcome> {
+    Ok(store_get_head_and_fields(sys, store_dir, kind, key)?.map(|(_, fields)| fields))
 }
 
 /// Whether a failed call is the bound of `Host::call` passing: `process_failed` with the cause
@@ -6428,14 +6720,35 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
             }
         }
         "tick" => match orch.tick(now) {
-            Ok(report) => match serde_json::to_value(report) {
-                Ok(v) => emit_json(&v),
-                Err(_) => emit_err(&OrchestrateError::new(
-                    "io_error",
-                    "stdout",
-                    "serialization failed",
-                )),
-            },
+            Ok(report) => {
+                if orch.store_dir.join("roles.json").exists()
+                    || crate::store::service_socket(&Host).is_some()
+                {
+                    let sync = orch.sync_to_store(&mut Host);
+                    if let Some(reason) = sync.skipped {
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "orchestrate: sync_to_store skipped: {reason}"
+                        );
+                    } else if sync.rules_failed > 0 || sync.sessions_failed > 0 {
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "orchestrate: sync_to_store partial failure: rules_failed={} sessions_failed={} err={}",
+                            sync.rules_failed,
+                            sync.sessions_failed,
+                            sync.last_error.as_deref().unwrap_or("unknown")
+                        );
+                    }
+                }
+                match serde_json::to_value(report) {
+                    Ok(v) => emit_json(&v),
+                    Err(_) => emit_err(&OrchestrateError::new(
+                        "io_error",
+                        "stdout",
+                        "serialization failed",
+                    )),
+                }
+            }
             Err(e) => emit_err(&e),
         },
         "status" => match orch.status() {

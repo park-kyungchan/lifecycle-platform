@@ -1011,3 +1011,27 @@ fn single_apply_answer_is_unchanged() {
     assert_eq!(code, 0, "{ans}");
     assert_eq!(ans["result"]["action_id"], derived("v-2"));
 }
+
+#[test]
+fn batch_applied_rows_record_elapsed_ms() {
+    let t = setup();
+    let (code, ans) = t.batch(json!({
+        "request_id": "b-elapsed",
+        "actions": [tag("a", "i-1"), tag("b", "i-2")]
+    }));
+    assert_eq!(code, 0, "{ans}");
+    let file = t.file("work");
+    let mut stmt = file
+        .prepare("SELECT outcome, elapsed_ms FROM action_log ORDER BY seq")
+        .unwrap();
+    let got: Vec<(String, Option<i64>)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(got.len(), 2, "{got:?}");
+    for (outcome, ms) in got {
+        assert_eq!(outcome, "applied");
+        assert!(ms.is_some_and(|v| v >= 0), "missing elapsed_ms: {ms:?}");
+    }
+}

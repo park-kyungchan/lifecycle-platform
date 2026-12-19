@@ -170,6 +170,38 @@ pub fn of_tool_with(name: &str, input: &Value, domain_clis: &DomainClis) -> Coun
     c
 }
 
+/// What one Antigravity `tool_calls[]` entry counts (`specs/ap/measure.md` R7).
+/// Handles native AGY tool names (`read_file`, `write_file`, `edit_file`, `run_command`, ...)
+/// and `mcp__ont__*` / `mcp_ont_*` calls. Only counts leave this function.
+pub fn of_agy_tool(name: &str, args: &Value, domain_clis: &DomainClis) -> Counts {
+    let mut c = Counts::default();
+    match name {
+        "read_file" | "view_file" | "view_file_outline" | "view_code_item" | "grep_search"
+        | "find_by_name" | "list_dir" => c.file_reads = 1,
+        "write_file"
+        | "write_to_file"
+        | "edit_file"
+        | "replace_file_content"
+        | "multi_replace_file_content" => c.file_writes = 1,
+        "run_command" => {
+            let cmd = args["CommandLine"]
+                .as_str()
+                .or_else(|| args["command"].as_str())
+                .unwrap_or_default();
+            return of_bash_with(cmd, domain_clis);
+        }
+        _ => match name
+            .strip_prefix("mcp__ont__")
+            .or_else(|| name.strip_prefix("mcp_ont_"))
+        {
+            Some("ont_action_apply") => c.store_writes = 1,
+            Some(tool) if STORE_READS.contains(&tool) => c.store_reads = 1,
+            _ => {}
+        },
+    }
+    c
+}
+
 /// The parts of a shell command: split at `&&`, `||`, `;`, `|` and line breaks outside quotes.
 fn parts(command: &str) -> Vec<String> {
     let (mut out, mut cur) = (vec![], String::new());
@@ -555,5 +587,71 @@ mod tests {
         // Without configured domain_clis, nothing is counted.
         let empty = of_bash("edu-academy-memory --store /s brief s1 && edu-academy-memory note s1");
         assert_eq!(empty, Counts::default());
+    }
+
+    // spec: specs/ap/measure.md#R7
+    #[test]
+    fn agy_tool_calls_count_reads_writes_commands_and_ont_mcp() {
+        let clis = DomainClis::new();
+        assert_eq!(
+            of_agy_tool("read_file", &serde_json::json!({"Path": "/x"}), &clis),
+            Counts {
+                file_reads: 1,
+                ..Counts::default()
+            }
+        );
+        assert_eq!(
+            of_agy_tool(
+                "write_file",
+                &serde_json::json!({"Path": "/x", "Content": "y"}),
+                &clis
+            ),
+            Counts {
+                file_writes: 1,
+                ..Counts::default()
+            }
+        );
+        assert_eq!(
+            of_agy_tool("edit_file", &serde_json::json!({"Path": "/x"}), &clis),
+            Counts {
+                file_writes: 1,
+                ..Counts::default()
+            }
+        );
+        assert_eq!(
+            of_agy_tool(
+                "run_command",
+                &serde_json::json!({"CommandLine": "cat a.txt && ont --sql-store /s search --type run && ont --sql-store /s action apply"}),
+                &clis
+            ),
+            Counts {
+                file_reads: 1,
+                store_reads: 1,
+                store_writes: 1,
+                file_writes: 0,
+            }
+        );
+        assert_eq!(
+            of_agy_tool("mcp__ont__ont_get", &serde_json::json!({}), &clis),
+            Counts {
+                store_reads: 1,
+                ..Counts::default()
+            }
+        );
+        assert_eq!(
+            of_agy_tool("mcp__ont__ont_action_apply", &serde_json::json!({}), &clis),
+            Counts {
+                store_writes: 1,
+                ..Counts::default()
+            }
+        );
+        assert_eq!(
+            of_agy_tool("update_steps", &serde_json::json!({}), &clis),
+            Counts::default()
+        );
+        assert_eq!(
+            of_agy_tool("read_url_content", &serde_json::json!({}), &clis),
+            Counts::default()
+        );
     }
 }
