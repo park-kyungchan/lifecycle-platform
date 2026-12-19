@@ -241,6 +241,10 @@ struct F {
     trunk_search_fails: bool,
     /// Whether the pass's one `run` search (`started_at` since a time) fails.
     run_search_fails: bool,
+    /// `review` objects in the store: (native_key, fields).
+    reviews: Vec<(String, Value)>,
+    /// Whether the `review` search fails.
+    review_search_fails: bool,
     /// `env ... agy usage --json` answer.
     agy_quota: Answer,
     /// `codex app-server` `account/rateLimits/read` `result` object; None closes stdout immediately.
@@ -331,6 +335,8 @@ impl F {
             trunks: None,
             trunk_search_fails: false,
             run_search_fails: false,
+            reviews: vec![],
+            review_search_fails: false,
             agy_quota: ok("{}"),
             codex_quota: None,
             batches: RefCell::default(),
@@ -775,6 +781,33 @@ impl F {
                         })
                         .map(|(k, f)| json!({
                             "id": {"object_type": "run", "namespace": {"instance": "vps://palantirkc", "account": "root"}, "native_key": k},
+                            "head": {"fields": wrap(f)}
+                        }))
+                        .collect();
+                    json_reply(
+                        true,
+                        &json!({"status": "ok", "result": {"basis": {"qualified": true},
+                        "objects": objects, "continuation": null}}),
+                    )
+                }
+                Some("review") => {
+                    if self.review_search_fails {
+                        return json_reply(false, &json!({"status": "refused", "code": "busy"}));
+                    }
+                    let ge = &input["where"]["all"][0]["ge"];
+                    assert_eq!(ge[0], "started_at");
+                    let since = ge[1].as_str().and_then(epoch).unwrap();
+                    let objects: Vec<Value> = self
+                        .reviews
+                        .iter()
+                        .filter(|(_, f)| {
+                            f["started_at"]
+                                .as_str()
+                                .and_then(epoch)
+                                .is_some_and(|t| t >= since)
+                        })
+                        .map(|(k, f)| json!({
+                            "id": {"object_type": "review", "namespace": {"instance": "vps://palantirkc", "account": "root"}, "native_key": k},
                             "head": {"fields": wrap(f)}
                         }))
                         .collect();
@@ -1909,7 +1942,12 @@ fn r6_a_finding_of_another_detector_is_never_read_for_closing_or_changed() {
     assert_eq!(f.finding("watching-1"), &look_alike);
     let touched: Vec<String> = f.actions().into_iter().map(|(_, k)| k).collect();
     assert_eq!(touched, [mine]);
-    for c in f.calls.borrow().iter().filter(|c| c.1[0] == "search") {
+    for c in f
+        .calls
+        .borrow()
+        .iter()
+        .filter(|c| c.1[0] == "search" && c.2["object_type"] == "finding")
+    {
         assert!(
             c.2["where"]["all"][0]["eq"][1]
                 .as_str()
@@ -3046,9 +3084,13 @@ fn r17_the_answer_and_the_exits() {
         .keys()
         .map(String::as_str)
         .collect();
-    assert_eq!(names.len(), 10);
+    assert_eq!(names.len(), 11);
     assert_eq!(
         v["detectors"]["storage"],
+        json!({"state": "ok", "signals": 0})
+    );
+    assert_eq!(
+        v["detectors"]["compliance"],
         json!({"state": "ok", "signals": 0})
     );
     for d in ap::watch::DETECTORS {
@@ -3075,7 +3117,7 @@ fn r17_the_answer_and_the_exits() {
     let (v, exit) = f.run(&[]);
     assert_eq!(exit, 1);
     assert_eq!(v["failed"][0]["key"], "watch:delivery");
-    assert_eq!(v["failed"].as_array().unwrap().len(), 10);
+    assert_eq!(v["failed"].as_array().unwrap().len(), 11);
     assert!(f.dir.join("state.json").exists());
 }
 
@@ -8984,7 +9026,7 @@ fn j_failed(unit: &str, inv: &str, ts_secs: u64, cursor: &str, result: &str) -> 
 // spec: specs/ap/watch.md#R13
 #[test]
 fn pass_order_stays_eleven_and_pass_family_registered_on_delivery_and_records() {
-    assert_eq!(ap::watch::PASS_ORDER.len(), 11);
+    assert_eq!(ap::watch::PASS_ORDER.len(), 12);
     assert!(!ap::watch::PASS_ORDER.contains(&"service-pass"));
     assert_eq!(
         family("delivery", "pass roles roles_install_failed").as_deref(),
@@ -9497,4 +9539,94 @@ fn journalctl_uses_all_and_preserves_ap_pass_over_4kib_and_skips_bad_member() {
         f.service_passes["sp-deliver-88888888888844448888aaaaaaaa0001"]["outcome"],
         "degraded"
     );
+}
+
+#[test]
+fn compliance_detects_missing_review_unit_and_banned_models() {
+    let mut f = F::quiet();
+    f.extra_env.push((
+        "AP_COMPLIANCE_REVIEW_CUTOFF".into(),
+        "2026-12-19T05:31:00Z".into(),
+    ));
+    let pre_cutoff = "2026-12-19T05:30:59Z";
+    let post_cutoff = "2026-12-19T05:31:00Z";
+    f.reviews = vec![
+        (
+            "rev-pre".into(),
+            json!({"started_at": pre_cutoff, "unit": null}),
+        ),
+        (
+            "rev-ok".into(),
+            json!({"started_at": post_cutoff, "unit": {"native_key": "u1"}}),
+        ),
+        (
+            "rev-bad".into(),
+            json!({"started_at": post_cutoff, "unit": null}),
+        ),
+    ];
+    f.runs = BTreeMap::from([
+        (
+            "run-good".into(),
+            json!({"started_at": utc(BASE - 60), "model": "gemini-helium-high"}),
+        ),
+        (
+            "run-xhigh".into(),
+            json!({"started_at": utc(BASE - 60), "model": "gemini-helium-xhigh"}),
+        ),
+        (
+            "run-contrib".into(),
+            json!({"started_at": utc(BASE - 60), "model": "gpt-5-contributor"}),
+        ),
+    ]);
+    let v = f.pass();
+    let rk = k("compliance", "review_unit_missing");
+    let mk = k("compliance", "banned_model_run");
+    assert_eq!(
+        v["detectors"]["compliance"],
+        json!({"state": "ok", "signals": 2}),
+        "{v}"
+    );
+    let opened: BTreeSet<String> = v["opened"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_str().unwrap().to_owned())
+        .collect();
+    assert!(opened.contains(&rk), "{v}");
+    assert!(opened.contains(&mk), "{v}");
+    let rev_ev = f.finding(&rk)["evidence"].as_str().unwrap().to_owned();
+    assert!(
+        rev_ev.contains("rev-bad") && !rev_ev.contains("rev-pre"),
+        "{rev_ev}"
+    );
+    let mod_ev = f.finding(&mk)["evidence"].as_str().unwrap().to_owned();
+    assert!(
+        mod_ev.contains("run-xhigh")
+            && mod_ev.contains("run-contrib")
+            && !mod_ev.contains("run-good"),
+        "{mod_ev}"
+    );
+
+    // Search failure marks detector unreadable without closing open findings.
+    f.review_search_fails = true;
+    let v_err = f.pass();
+    assert_eq!(
+        v_err["detectors"]["compliance"]["state"], "unreadable",
+        "{v_err}"
+    );
+    assert_eq!(f.finding(&rk)["state"], "open");
+    assert_eq!(f.finding(&mk)["state"], "open");
+
+    // Clearing offenders closes both compliance findings.
+    f.review_search_fails = false;
+    f.reviews.retain(|(k, _)| k != "rev-bad");
+    f.runs.retain(|k, _| k == "run-good");
+    let v_ok = f.pass();
+    assert_eq!(
+        v_ok["detectors"]["compliance"],
+        json!({"state": "ok", "signals": 0}),
+        "{v_ok}"
+    );
+    assert_eq!(f.finding(&rk)["state"], "closed");
+    assert_eq!(f.finding(&mk)["state"], "closed");
 }

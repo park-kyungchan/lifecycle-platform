@@ -312,6 +312,55 @@ jobs:
           fi
       - name: Python checks and unit tests
         run: ./check python --jobs 4
+      - name: Ontology Gates 1-3 (fail-closed)
+        shell: bash
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          set -euo pipefail
+          python3 -I -B ci/check-schema-use.py
+          base_sha=""
+          if [ "${GITHUB_EVENT_NAME:-}" = pull_request ] || [ "${GITHUB_EVENT_NAME:-}" = workflow_dispatch ]; then
+            base_sha=$(git rev-parse --verify HEAD^1 2>/dev/null || true)
+          fi
+          if [ -n "$base_sha" ] && git cat-file -e "$base_sha:ci/schema-design-debt.json" 2>/dev/null; then
+            python3 -I -B ci/check-schema-design.py --max-debt 92 --base-debt "$base_sha"
+          else
+            python3 -I -B ci/check-schema-design.py --max-debt 92
+          fi
+          if [ -n "$base_sha" ] && git cat-file -e "$base_sha:ontology/work.schema.json" 2>/dev/null; then
+            if ! git diff --quiet "$base_sha" HEAD -- ontology/work.schema.json; then
+              python3 -I -B ci/check-schema-criteria.py --base-ref "$base_sha"
+            fi
+          fi
+          if [ "${GITHUB_EVENT_NAME:-}" = pull_request ] && [ -n "$base_sha" ]; then
+            if ! git diff --quiet "$base_sha" HEAD -- ontology/; then
+              python3 -I -B ci/check-ontology-pr.py --pr-body-env PR_BODY --skip-if-env-empty
+            fi
+          fi
+      - name: Ontology Gates 4-5 (observe-only)
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          base_sha=""
+          if [ "${GITHUB_EVENT_NAME:-}" = pull_request ] || [ "${GITHUB_EVENT_NAME:-}" = workflow_dispatch ]; then
+            base_sha=$(git rev-parse --verify HEAD^1 2>/dev/null || true)
+          fi
+          if [ -z "$base_sha" ] || git diff --quiet "$base_sha" HEAD -- ontology/work.schema.json; then
+            echo "gates 4-5 (observe-only): ontology/work.schema.json unchanged"
+            exit 0
+          fi
+          missing=0
+          if [ ! -d ontology/scenarios ] || ! find ontology/scenarios -type f | grep -q .; then
+            echo "warning: gate 4 (observe-only): ontology/scenarios/ has no scenario fixtures for schema change"
+            missing=1
+          fi
+          if ! find ontology/ -maxdepth 3 -iname '*drill*' -o -iname '*rehearsal*' | grep -q .; then
+            echo "warning: gate 5 (observe-only): no cross-model drill or rehearsal fixture found under ontology/"
+            missing=1
+          fi
+          exit "$missing"
   lint:
     name: lint
     needs: [scope, engine-tree]

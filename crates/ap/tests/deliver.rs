@@ -1037,6 +1037,12 @@ impl W {
                 };
                 Self::text(!self.engine_ls_fails, &entry)
             }
+            [
+                "ls-tree",
+                _tip,
+                "--",
+                "engine/crates/ont-pg/src/bin/ont-pg-corpus.rs",
+            ] => Self::text(true, ""),
             ["ls-tree", tip, "--", "ontology/migrate"] => {
                 assert_eq!(*tip, self.tip());
                 let entry = self.migrate_mode.map_or(String::new(), |m| {
@@ -1732,6 +1738,7 @@ impl System for W {
             ("AP_DELIVER_LOCK".into(), self.lock.clone()),
             ("AP_UNIT_DIR".into(), self.p("units")),
             ("AP_INSTALL_LOCK".into(), self.p("install.lock")),
+            ("AP_LIB_DIR".into(), self.p("lib")),
             ("ONT_INSTALL_BIN_DIR".into(), self.p("ont-bin")),
             ("ONT_INSTALL_STATE_DIR".into(), self.p("ont-state")),
         ]
@@ -4101,6 +4108,14 @@ fn d10_exact_calls_of_an_install() {
             "--",
             "scripts/ap-batch-claude",
             "scripts/ap-batch-vertex",
+        ]),
+        // Optional backup-store.sh and ont-pg-corpus probes (absent in mock repos).
+        git(&["ls-tree", &tip, "--", "scripts/backup-store.sh"]),
+        git(&[
+            "ls-tree",
+            &tip,
+            "--",
+            "engine/crates/ont-pg/src/bin/ont-pg-corpus.rs",
         ]),
         // R76: search landed merges at the end of every installed/current run.
         search("merge", vec![eq("outcome", json!("landed"))]),
@@ -11214,4 +11229,92 @@ fn r80_pass_line_redacts_unknown_installer_stderr_code() {
         assert_eq!(etc["member_result"], "failed", "{p}");
         assert_eq!(etc["reason_code"], want_etc, "{p}");
     }
+}
+
+#[test]
+fn spoke_cloud_unreachable_emits_expected_offline_in_ap_pass() {
+    const CASE: &str = "AP_TEST_CLOUD_EXPECTED_OFFLINE";
+    if let Ok(case) = std::env::var(CASE) {
+        let mut w = W::at_pin();
+        (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+        let v2 = fake_ont_script(&ec(2));
+        std::fs::write(w.p("ont-bin/ont"), &v2).unwrap();
+        plant_local_ont_installed(&mut w, &ec(2), 2);
+        w.invocation = Some("inv-cloud-pass".into());
+        let mut req = w.request();
+        req["cloud"] =
+            json!({"host": "cloud", "ssh": "apcheck@gce-checks", "bin": w.p("cloud-bin/ont")});
+        if case == "unreachable" {
+            w.pc_ssh = PcSsh::Script(std::collections::VecDeque::from([(255, String::new())]));
+            let (v, exit) = w.run_with(&req);
+            assert_eq!((exit, end(&v)), (0, ("current", "")), "{v}");
+            assert_eq!(v["cloud"]["result"], "unreachable", "{v}");
+            assert_eq!(v["cloud"]["code"], "cloud_unreachable", "{v}");
+        } else {
+            // Probe sees absent/different binary, push fails -> still `failed` in AP_PASS.
+            w.pc_ssh = PcSsh::Script(std::collections::VecDeque::from([
+                (0, "ABSENT\n".into()),
+                (1, String::new()),
+            ]));
+            let (v, exit) = w.run_with(&req);
+            assert_eq!((exit, end(&v)), (0, ("current", "")), "{v}");
+            assert_eq!(v["cloud"]["result"], "failed", "{v}");
+            assert_eq!(v["cloud"]["code"], "cloud_push_failed", "{v}");
+        }
+        return;
+    }
+    let err_off = run_pass_case(
+        "spoke_cloud_unreachable_emits_expected_offline_in_ap_pass",
+        CASE,
+        "unreachable",
+    );
+    let p_off = parse_one_pass_line(&err_off);
+    let m_off = pass_member(&p_off, "spoke:cloud");
+    assert_eq!(m_off["member_result"], "expected_offline", "{p_off}");
+    assert_eq!(m_off["reason_code"], "cloud_unreachable", "{p_off}");
+
+    let err_fail = run_pass_case(
+        "spoke_cloud_unreachable_emits_expected_offline_in_ap_pass",
+        CASE,
+        "push_failed",
+    );
+    let p_fail = parse_one_pass_line(&err_fail);
+    let m_fail = pass_member(&p_fail, "spoke:cloud");
+    assert_eq!(m_fail["member_result"], "failed", "{p_fail}");
+    assert_eq!(m_fail["reason_code"], "cloud_push_failed", "{p_fail}");
+}
+
+#[test]
+fn backup_script_is_delivered_with_readback_and_respects_hand_edits() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut w = W::new();
+    w.script(0..=1, "backup-store.sh", "100755", "#!/bin/sh\necho old\n");
+    w.script([2], "backup-store.sh", "100755", "#!/bin/sh\necho new\n");
+    let (v, exit) = w.run();
+    assert_eq!((exit, end(&v)), (0, ("installed", "")), "{v}");
+    assert_eq!(v["backup_script"]["result"], "written", "{v}");
+    let dst = std::path::PathBuf::from(w.p("lib")).join("backup-store.sh");
+    assert_eq!(
+        std::fs::read_to_string(&dst).unwrap(),
+        "#!/bin/sh\necho new\n"
+    );
+    assert_eq!(
+        std::fs::metadata(&dst).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+
+    // Same bytes and mode on a second (current) run -> `same`.
+    let (v2, exit2) = w.run();
+    assert_eq!((exit2, end(&v2)), (0, ("current", "")), "{v2}");
+    assert_eq!(v2["backup_script"]["result"], "same", "{v2}");
+
+    // Hand-edited host copy -> `host_differs`, preserved untouched.
+    std::fs::write(&dst, "#!/bin/sh\necho hand\n").unwrap();
+    let (v3, exit3) = w.run();
+    assert_eq!((exit3, end(&v3)), (0, ("current", "")), "{v3}");
+    assert_eq!(v3["backup_script"]["result"], "host_differs", "{v3}");
+    assert_eq!(
+        std::fs::read_to_string(&dst).unwrap(),
+        "#!/bin/sh\necho hand\n"
+    );
 }

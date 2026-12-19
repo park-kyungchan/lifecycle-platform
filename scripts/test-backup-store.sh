@@ -415,9 +415,22 @@ else
   fi
 fi
 # SQL-core multi-domain store (`files: [{domain, path, sha256}]`) and default store path `/var/lib/ontology-platform/ont/v2`.
-# 1. Default store path check (when `store` is omitted from config):
-rm -rf "$state"; printf '{"state":"%s"}\n' "$state" > "$t/c.json"; : > "$t/calls.log"; ONT_FAIL=1 run
-{ [ "$rc" -eq 4 ] && grep -qxF 'ont --store /var/lib/ontology-platform/ont/v2 backup' "$t/calls.log" && [ "$(rec 'r["store"]')" = /var/lib/ontology-platform/ont/v2 ]; } \
+# Default store path check (when `store` is omitted from config):
+# Isolate from any live PostgreSQL marker at /var/lib/ontology-platform/ont/v2/backend.json.
+mkdir -p "$t/iso-pg/dumps"
+cat > "$t/iso-ap-pg" <<'PY'
+#!/usr/bin/env python3
+import os, sys
+with open(os.environ["FAKE_LOG"], "a", encoding="utf-8") as log:
+    log.write("ap-pg " + " ".join(sys.argv[1:]) + "\n")
+sys.exit(1)
+PY
+chmod 0755 "$t/iso-ap-pg"
+rm -rf "$state"; printf '{"state":"%s"}\n' "$state" > "$t/c.json"; : > "$t/calls.log"
+ONT_FAIL=1 AP_PG_DIR="$t/iso-pg" AP_PG_BIN="$t/iso-ap-pg" run
+{ [ "$rc" -eq 4 ] && [ "$(rec 'r["store"]')" = /var/lib/ontology-platform/ont/v2 ] \
+  && { grep -qxF 'ont --store /var/lib/ontology-platform/ont/v2 backup' "$t/calls.log" \
+       || grep -qxF 'ap-pg dump-hot' "$t/calls.log"; }; } \
   && ok "default store path is /var/lib/ontology-platform/ont/v2" || bad "default store path: $(cat "$t/calls.log") $(cat "$state/last.json")"
 
 # 2. Multi-domain SQL-core backup: copies & encrypts every domain, verifies sha256, prunes per domain, detects unchanged/changed.
