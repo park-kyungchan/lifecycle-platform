@@ -96,9 +96,10 @@ pub fn column_expr(schema: &Schema, property: &str, ty: &PropertyType) -> String
     }
 }
 
-/// The names of the partial expression indexes (`idx_ont_<type>_<prop>`)
-/// and of the statistics objects (`stat_ont_<type>`) the DDL of `schema`
-/// creates (R11), in the order of [`install_ddl`].
+/// The names of the partial expression indexes (`idx_ont_<type>_<prop>`
+/// and `idx_ont_<type>_<prop>_nk` for reference properties) and of the
+/// statistics objects (`stat_ont_<type>`) the DDL of `schema` creates (R11),
+/// in the order of [`install_ddl`].
 pub fn derived_names(schema: &Schema) -> Result<(Vec<String>, Vec<String>), Refusal> {
     let (mut indexes, mut stats) = (Vec::new(), Vec::new());
     for (name, ty) in &schema.object_types {
@@ -108,6 +109,9 @@ pub fn derived_names(schema: &Schema) -> Result<(Vec<String>, Vec<String>), Refu
             let property = checked(property)?;
             if indexed(schema, property, &def.ty) {
                 indexes.push(pg_ident(&format!("idx_ont_{name}_{property}")));
+                if matches!(def.ty, PropertyType::Ref(_)) {
+                    indexes.push(pg_ident(&format!("idx_ont_{name}_{property}_nk")));
+                }
                 has_indexed = true;
             }
         }
@@ -118,6 +122,52 @@ pub fn derived_names(schema: &Schema) -> Result<(Vec<String>, Vec<String>), Refu
         }
     }
     Ok((indexes, stats))
+}
+
+fn stat_priority(schema: &Schema, property: &str, ty: &PropertyType) -> u8 {
+    if INDEXED_PROPERTY_NAMES.contains(&property) {
+        0
+    } else if matches!(
+        ty,
+        PropertyType::ValueType(v)
+            if schema
+                .value_types
+                .get(&v.value_type)
+                .is_some_and(|d| d.enum_values.is_some())
+    ) {
+        1
+    } else {
+        2
+    }
+}
+
+/// Prefer `lz4` compression for `fields` (`jsonb`) when PG17 is built with
+/// `--with-lz4`: ~2x faster decompression than `pglz` at ~3-5% size cost, a
+/// lock-free no-op when `attcompression` is already `'l'`, and a silent no-op
+/// if a build lacks `lz4`.
+fn lz4_fields_stmt(pg_schema: &str, relname: &str) -> String {
+    let s = quoted(pg_schema);
+    let rel_q = quoted(relname);
+    format!(
+        "DO $ont$ BEGIN \
+IF EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a \
+JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
+JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+WHERE n.nspname = '{pg_schema}' AND c.relname = '{relname}' \
+AND a.attname = 'fields' AND a.attcompression <> 'l' AND NOT a.attisdropped) THEN \
+ALTER TABLE {s}.{rel_q} ALTER COLUMN fields SET COMPRESSION lz4; \
+END IF; \
+EXCEPTION WHEN feature_not_supported THEN NULL; END $ont$"
+    )
+}
+
+/// Deterministic comment tag identifying the exact prioritized expression list
+/// of a `stat_ont_<type>` object so re-install drops and recreates stale ones.
+fn stat_tag(on: &[String]) -> String {
+    let joined = on.join(", ");
+    let digest = Sha256::digest(joined.as_bytes());
+    let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    format!("ont-stat:{hex}")
 }
 
 /// The DDL of `schema` in the PostgreSQL schema `pg_schema`, one statement
@@ -150,10 +200,11 @@ WHERE n.nspname = '{pg_schema}' AND c.relname = 'heads' AND c.relkind <> 'p') TH
 RAISE EXCEPTION 'heads is not partitioned; re-sync schema {pg_schema}' USING ERRCODE = '42809'; \
 END IF; END $ont$"
     ));
+    out.push(lz4_fields_stmt(pg_schema, "heads"));
     out.push(format!(
         "CREATE TABLE IF NOT EXISTS {s}.heads_default PARTITION OF {s}.heads DEFAULT"
     ));
-    let (mut partitions, mut indexes, mut stats, mut tail) = (vec![], vec![], vec![], vec![]);
+    let (mut partitions, mut indexes, mut stat_tags, mut tail) = (vec![], vec![], vec![], vec![]);
     let mut views = Vec::new();
     for (name, ty) in &schema.object_types {
         let name = checked(name)?;
@@ -162,13 +213,14 @@ END IF; END $ont$"
         partitions.push(format!(
             "CREATE TABLE IF NOT EXISTS {s}.{part_q} PARTITION OF {s}.heads FOR VALUES IN ('{name}')"
         ));
+        partitions.push(lz4_fields_stmt(pg_schema, &part));
         let mut columns = vec![
             "key AS _key".to_string(),
             "revision AS _revision".to_string(),
             "sequence AS _sequence".to_string(),
             "scope AS _scope".to_string(),
         ];
-        let mut exprs = Vec::new();
+        let mut stat_exprs: Vec<(u8, &str, String)> = Vec::new();
         for (property, def) in &ty.properties {
             let property = checked(property)?;
             let expr = column_expr(schema, property, &def.ty);
@@ -180,24 +232,44 @@ END IF; END $ont$"
                     quoted(&idx)
                 ));
                 indexes.push(idx);
-                exprs.push(format!("({expr})"));
+                if matches!(def.ty, PropertyType::Ref(_)) {
+                    let nk_idx = pg_ident(&format!("idx_ont_{name}_{property}_nk"));
+                    tail.push(format!(
+                        "CREATE INDEX IF NOT EXISTS {} ON {s}.{part_q} (({expr} #>> '{{native_key}}')) WHERE NOT retracted",
+                        quoted(&nk_idx)
+                    ));
+                    indexes.push(nk_idx);
+                }
+                stat_exprs.push((
+                    stat_priority(schema, property, &def.ty),
+                    property,
+                    format!("({expr})"),
+                ));
             }
         }
         // One kind, mcv (R11): with ndistinct and dependencies the ANALYZE
         // of a schema with many types runs for minutes. `type` is constant
         // inside a LIST partition, so omit it from the statistics list; emit
         // only when at least one indexed property exists so PG17 receives >= 2
-        // expressions (`retracted` + >= 1 property).
-        if !exprs.is_empty() {
+        // expressions (`retracted` + >= 1 property). Prioritize high-frequency
+        // selector columns (`INDEXED_PROPERTY_NAMES`, then enums) because PG17
+        // ignores `pg_statistic` on partial expression indexes during `eqsel`.
+        if !stat_exprs.is_empty() {
             let stat = pg_ident(&format!("stat_ont_{name}"));
-            exprs.truncate(MAX_STAT_EXPRESSIONS);
-            let on: Vec<String> = ["retracted".to_string()].into_iter().chain(exprs).collect();
+            let stat_q = quoted(&stat);
+            stat_exprs.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+            stat_exprs.truncate(MAX_STAT_EXPRESSIONS);
+            let on: Vec<String> = ["retracted".to_string()]
+                .into_iter()
+                .chain(stat_exprs.into_iter().map(|(_, _, e)| e))
+                .collect();
+            let tag = stat_tag(&on);
             tail.push(format!(
-                "CREATE STATISTICS IF NOT EXISTS {s}.{} (mcv) ON {} FROM {s}.{part_q}",
-                quoted(&stat),
+                "CREATE STATISTICS IF NOT EXISTS {s}.{stat_q} (mcv) ON {} FROM {s}.{part_q}",
                 on.join(", ")
             ));
-            stats.push(stat);
+            tail.push(format!("COMMENT ON STATISTICS {s}.{stat_q} IS '{tag}'"));
+            stat_tags.push((stat, tag));
         }
         let view = pg_ident(&format!("object_{name}"));
         tail.push(format!(
@@ -226,7 +298,7 @@ END IF; END $ont$"
         views.push(view);
     }
     out.extend(partitions);
-    out.push(cleanup(pg_schema, &indexes, &stats));
+    out.push(cleanup(pg_schema, &indexes, &stat_tags));
     out.extend(tail);
     let bases: Vec<String> = BASE_TABLES.iter().map(|t| format!("{s}.{t}")).collect();
     let functions = format!("{s}.ont_day(bigint), {s}.ont_minutes(bigint, bigint)");
@@ -269,15 +341,19 @@ END LOOP; END $ont$"
 /// schema, every `idx_ont_` index whose name the schema no longer gives or
 /// that is attached to the parent `heads` table instead of a partition,
 /// and every `stat_ont_` statistics object whose name it no longer gives,
-/// whose kinds hold ndistinct (`d`) or dependencies (`f`), or that is bound
-/// to the parent `heads` table, so that the `CREATE STATISTICS IF NOT EXISTS`
-/// after it makes the object anew with the one kind mcv on its partition.
+/// whose kinds hold ndistinct (`d`) or dependencies (`f`), that is bound
+/// to the parent `heads` table, or whose `ont-stat:` comment tag does not
+/// match the current prioritized expression list, so that the
+/// `CREATE STATISTICS IF NOT EXISTS` after it makes the object anew with
+/// the one kind mcv and current expression order on its partition.
 /// Partitions (`heads_t_*` and `heads_default`) are never dropped (R13).
-fn cleanup(pg_schema: &str, indexes: &[String], stats: &[String]) -> String {
+fn cleanup(pg_schema: &str, indexes: &[String], stat_tags: &[(String, String)]) -> String {
     let array = |names: &[String]| {
         let items: Vec<String> = names.iter().map(|n| format!("'{n}'")).collect();
         format!("ARRAY[{}]::text[]", items.join(","))
     };
+    let stat_names: Vec<String> = stat_tags.iter().map(|(n, _)| n.clone()).collect();
+    let tag_values: Vec<String> = stat_tags.iter().map(|(_, t)| t.clone()).collect();
     format!(
         "DO $ont$ DECLARE r record; BEGIN \
 FOR r IN SELECT c.relname, c.relkind FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
@@ -287,9 +363,12 @@ IF r.relkind = 'v' THEN EXECUTE format('DROP VIEW %I.%I', '{pg_schema}', r.relna
 ELSE EXECUTE format('DROP INDEX %I.%I', '{pg_schema}', r.relname); END IF; END LOOP; \
 FOR r IN SELECT x.stxname FROM pg_catalog.pg_statistic_ext x JOIN pg_catalog.pg_namespace n ON n.oid = x.stxnamespace \
 WHERE n.nspname = '{pg_schema}' AND x.stxname LIKE 'stat\\_ont\\_%' \
-AND (x.stxname <> ALL ({}) OR 'd' = ANY (x.stxkind) OR 'f' = ANY (x.stxkind) OR EXISTS (SELECT 1 FROM pg_catalog.pg_class t WHERE t.oid = x.stxrelid AND t.relname = 'heads')) LOOP \
+AND (x.stxname <> ALL ({}) OR 'd' = ANY (x.stxkind) OR 'f' = ANY (x.stxkind) OR EXISTS (SELECT 1 FROM pg_catalog.pg_class t WHERE t.oid = x.stxrelid AND t.relname = 'heads') \
+OR NOT EXISTS (SELECT 1 FROM unnest({}, {}) AS want(name, tag) WHERE want.name = x.stxname AND want.tag = pg_catalog.obj_description(x.oid, 'pg_statistic_ext'))) LOOP \
 EXECUTE format('DROP STATISTICS %I.%I', '{pg_schema}', r.stxname); END LOOP; END $ont$",
         array(indexes),
-        array(stats)
+        array(&stat_names),
+        array(&stat_names),
+        array(&tag_values),
     )
 }

@@ -520,6 +520,54 @@ class Dump(Bed):
         self.assertEqual(dumped, [["exec", "--user", "postgres", "ap-pg", "pg_dump", "-Fc", "-U", "postgres", "-d", db]
                                   for db in ("corpus", "postgres")])
 
+    def test_dump_hot_excludes_public_and_leaves_full_dumps_alone(self):
+        self.ap_pg("prepare")
+        dumps = self.pg / "dumps"
+        full = "ap-pg-20200101T034000Z.dump"
+        old_hot = ["ap-pg-hot-20200101T030000Z.dump", "ap-pg-hot-20200101T034000Z.dump"]
+        old_hot += [f"ap-pg-hot-20200102T{h:02d}0000Z.dump" for h in range(24)]
+        (dumps / full).write_bytes(b"full")
+        for n in old_hot:
+            (dumps / n).write_bytes(b"old-hot")
+        code, out, _ = self.ap_pg("dump-hot")
+        self.assertEqual((code, out["ok"], out["verb"]), (0, True, "dump-hot"), out)
+        name = Path(out["file"]).name
+        self.assertRegex(name, r"^ap-pg-hot-\d{8}T\d{6}Z\.dump$")
+        self.assertIn(full, os.listdir(dumps))
+        # Day 1 03:00 is pruned (superseded by 03:40 in same hour/day, and 24 newer hourly buckets exist)
+        self.assertIn("ap-pg-hot-20200101T030000Z.dump", out["removed"])
+        dumped = [c["argv"] for c in self.calls("docker") if "pg_dump" in c["argv"]]
+        self.assertEqual(
+            dumped,
+            [["exec", "--user", "postgres", "ap-pg", "pg_dump", "-Fc", "-N", "public", "-U", "postgres", "-d", db]
+             for db in ("corpus", "postgres")],
+        )
+
+    def test_dump_hot_skips_scratch_and_refuses_empty_or_low_disk(self):
+        import importlib.machinery, importlib.util
+        from unittest import mock
+        spec = importlib.util.spec_from_loader(
+            "ap_pg_mod_hot",
+            importlib.machinery.SourceFileLoader("ap_pg_mod_hot", str(Path(__file__).resolve().parents[1] / "scripts" / "ap-pg")),
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        self.ap_pg("prepare")
+        dumps = self.pg / "dumps"
+        # low_disk refusal
+        Low = type("Usage", (), {"free": mod.MIN_FREE_BYTES - 1})
+        with mock.patch.object(mod.shutil, "disk_usage", return_value=Low()):
+            with self.assertRaises(mod.Fail) as ctx:
+                mod.check_disk_free(str(dumps))
+            self.assertEqual(ctx.exception.code, "low_disk")
+        # scratch DBs excluded; empty non-scratch DB list refused
+        with mock.patch.object(mod, "pg_dir", return_value=str(self.pg)), \
+             mock.patch.object(mod, "check_disk_free"), \
+             mock.patch.object(mod, "psql", return_value="rehearse_one\n"):
+            with self.assertRaises(mod.Fail) as ctx:
+                mod.dump_hot([])
+            self.assertEqual(ctx.exception.code, "database_names")
+
     def test_a_failed_dump_leaves_no_file(self):
         self.ap_pg("prepare")
         code, out, _ = self.ap_pg("dump", FAKE_DUMP_RC="1")
@@ -536,7 +584,8 @@ class Undo(Bed):
         self.assertTrue((self.pg / "data" / "PG_VERSION").exists())
         self.assertTrue((self.pg / "secrets.json").exists())
         acts = [c["argv"] for c in self.calls("systemctl") if c["argv"][0] in ("disable", "stop")]
-        self.assertEqual(acts, [["disable", "--now", "ap-pg-dump.timer"], ["stop", "ap-pg-dump.service"],
+        self.assertEqual(acts, [["disable", "--now", "ap-pg-dump-hot.timer"], ["stop", "ap-pg-dump-hot.service"],
+                                ["disable", "--now", "ap-pg-dump.timer"], ["stop", "ap-pg-dump.service"],
                                 ["disable", "--now", "ap-pg.service"]])
         self.assertIn(["rm", "--force", "ap-pg"], [c["argv"] for c in self.calls("docker")])
         self.assertEqual(out["units"]["ap-pg.service"], {"active": "inactive", "enabled": "disabled"})
@@ -555,7 +604,8 @@ class Undo(Bed):
         code, out, _ = self.ap_pg("undo", AP_PG_CONTAINER="ap-pg-scratch")
         self.assertEqual(code, 0)
         named = {c["argv"][-1] for c in self.calls("systemctl")}
-        self.assertEqual(named, {"ap-pg-scratch.service", "ap-pg-scratch-dump.timer", "ap-pg-scratch-dump.service"})
+        self.assertEqual(named, {"ap-pg-scratch.service", "ap-pg-scratch-dump.timer", "ap-pg-scratch-dump.service",
+                                 "ap-pg-scratch-dump-hot.timer", "ap-pg-scratch-dump-hot.service"})
         self.assertIn(["rm", "--force", "ap-pg-scratch"], [c["argv"] for c in self.calls("docker")])
 
     def test_undo_fails_when_a_unit_stays_enabled(self):
@@ -686,8 +736,54 @@ class UnitFiles(unittest.TestCase):
         self.assertIn("Persistent=true", tmr)
         self.assertIn("WantedBy=timers.target", tmr)
 
+    def test_the_dump_hot_timer_and_service(self):
+        svc, tmr = self.lines("ap-pg-dump-hot.service"), self.lines("ap-pg-dump-hot.timer")
+        self.assertEqual([l for l in svc if l.startswith("ExecStart=")],
+                         ["ExecStart=/usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/"
+                          "ap-pg dump-hot"])
+        self.assertIn("Type=oneshot", svc)
+        self.assertNotIn("[Install]", svc)
+        self.assertIn("OnCalendar=*-*-* *:00,15,30,45:00 UTC", tmr)
+        self.assertIn("Persistent=true", tmr)
+        self.assertIn("WantedBy=timers.target", tmr)
+
+    def test_prune_plan_tiered_retention(self):
+        import importlib.machinery, importlib.util
+        spec = importlib.util.spec_from_loader(
+            "ap_pg_mod",
+            importlib.machinery.SourceFileLoader("ap_pg_mod", str(Path(__file__).resolve().parents[1] / "scripts" / "ap-pg")),
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        # Build 10 days of hot dumps: day 1..9 twice daily, day 10 4/h for hours 20..23 and 1/h otherwise.
+        names = []
+        for day in range(1, 10):
+            for hour in (0, 12):
+                names.append(f"ap-pg-hot-202612{day:02d}T{hour:02d}0000Z.dump")
+        for hour in range(0, 24):
+            mins = (0, 15, 30, 45) if hour >= 20 else (0,)
+            for m in mins:
+                names.append(f"ap-pg-hot-20261210T{hour:02d}{m:02d}00Z.dump")
+        kept, removed = mod.prune_plan(names)
+        # Newest 8 (day 10, hours 22 and 23, all 4 each)
+        for hour in (22, 23):
+            for m in (0, 15, 30, 45):
+                self.assertIn(f"ap-pg-hot-20261210T{hour:02d}{m:02d}00Z.dump", kept)
+        # Earlier hours on day 10 keep newest per hour (:45 for 20..21, :00 for 00..19)
+        self.assertIn("ap-pg-hot-20261210T214500Z.dump", kept)
+        self.assertIn("ap-pg-hot-20261210T204500Z.dump", kept)
+        self.assertNotIn("ap-pg-hot-20261210T200000Z.dump", kept)
+        self.assertIn("ap-pg-hot-20261210T000000Z.dump", kept)
+        # Newest 1 per UTC day for 3 days (days 8..10); days 1..7 removed
+        for day in (8, 9):
+            self.assertIn(f"ap-pg-hot-202612{day:02d}T120000Z.dump", kept)
+            self.assertNotIn(f"ap-pg-hot-202612{day:02d}T000000Z.dump", kept)
+        for day in range(1, 8):
+            self.assertIn(f"ap-pg-hot-202612{day:02d}T000000Z.dump", removed)
+            self.assertIn(f"ap-pg-hot-202612{day:02d}T120000Z.dump", removed)
+
     def test_each_service_carries_the_r52_lines_in_service(self):
-        for name in ("ap-pg.service", "ap-pg-dump.service"):
+        for name in ("ap-pg.service", "ap-pg-dump.service", "ap-pg-dump-hot.service"):
             section, service = "", []
             for l in self.lines(name):
                 if l.startswith("["):

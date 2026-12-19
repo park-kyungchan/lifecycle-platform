@@ -21,7 +21,11 @@ use std::path::{Path, PathBuf};
 
 /// The marker's file name in the store directory (R36).
 pub(crate) const MARKER: &str = "backend.json";
-/// The bytes a marker holds at most (R36).
+/// The cutover freeze flag in the store directory (DESIGN H2 step 1).
+pub(crate) const FREEZE_FLAG: &str = "freeze.json";
+/// The soak schema-freeze flag in the store directory (DESIGN H11 a / H12 a).
+pub(crate) const SCHEMA_FREEZE_FLAG: &str = "schema-freeze.json";
+/// The bytes a marker or freeze flag holds at most (R36).
 pub(crate) const MARKER_MAX: u64 = 4096;
 /// The members of a marker naming PostgreSQL, each required (R37).
 const PG_MEMBERS: [&str; 6] = [
@@ -107,6 +111,19 @@ impl Store {
         }
     }
 
+    /// Refuse mutations while `<store>/freeze.json` is present, a symlink, or unreadable.
+    #[track_caller]
+    pub(crate) fn check_not_frozen(&self) -> Result<(), Failure> {
+        check_freeze(&self.dir).map_err(flag_failure)
+    }
+
+    /// Refuse schema installs touching a domain listed in `<store>/schema-freeze.json`,
+    /// or when the flag is a symlink, unreadable, oversized, or invalid JSON.
+    #[track_caller]
+    pub(crate) fn check_schema_not_frozen(&self, domain: Option<&str>) -> Result<(), Failure> {
+        check_schema_freeze(&self.dir, domain).map_err(flag_failure)
+    }
+
     /// A command that writes files of the directory beside the domain files
     /// (`ont schema install`, `ont backup`, `ont scenario`) runs on SQLite
     /// only: on PostgreSQL it answers `store_failure` before any effect
@@ -156,9 +173,18 @@ impl StoreBackend for Store {
         domain: &str,
         f: impl FnOnce(&mut Write<'_>) -> Result<T, ont_sql::Refusal>,
     ) -> Result<T, ont_sql::Refusal> {
+        let dir = self.dir.clone();
+        check_freeze(&dir)?;
         match &mut self.backend {
-            Backend::Sql(s) => StoreBackend::write(s, domain, |w| f(&mut Write::Sql(w))),
-            Backend::Pg(p) => p.write(domain, |w| f(&mut Write::Pg(w))),
+            Backend::Sql(s) => StoreBackend::write(s, domain, |w| {
+                // Re-check after acquiring the backend write lock to close the in-flight race.
+                check_freeze(&dir)?;
+                f(&mut Write::Sql(w))
+            }),
+            Backend::Pg(p) => p.write(domain, |w| {
+                check_freeze(&dir)?;
+                f(&mut Write::Pg(w))
+            }),
         }
     }
     fn write_domain<T>(
@@ -166,9 +192,18 @@ impl StoreBackend for Store {
         domain: &str,
         f: impl FnOnce(&mut Write<'_>) -> Result<T, ont_sql::Refusal>,
     ) -> Result<T, ont_sql::Refusal> {
+        let dir = self.dir.clone();
+        check_freeze(&dir)?;
         match &self.backend {
-            Backend::Sql(s) => StoreBackend::write_domain(s, domain, |w| f(&mut Write::Sql(w))),
-            Backend::Pg(p) => p.write_domain(domain, |w| f(&mut Write::Pg(w))),
+            Backend::Sql(s) => StoreBackend::write_domain(s, domain, |w| {
+                // Re-check after acquiring the backend write lock to close the in-flight race.
+                check_freeze(&dir)?;
+                f(&mut Write::Sql(w))
+            }),
+            Backend::Pg(p) => p.write_domain(domain, |w| {
+                check_freeze(&dir)?;
+                f(&mut Write::Pg(w))
+            }),
         }
     }
     fn trial<T>(
@@ -192,6 +227,9 @@ impl StoreBackend for Store {
         bytes: &[u8],
         install: &Install,
     ) -> Result<SchemaPin, ont_sql::Refusal> {
+        check_freeze(&self.dir)?;
+        let domain = Schema::parse(bytes).ok().map(|s| s.domain);
+        check_schema_freeze(&self.dir, domain.as_deref())?;
         match &mut self.backend {
             Backend::Sql(s) => StoreBackend::install_schema(s, bytes, install),
             Backend::Pg(p) => p.install_schema(bytes, install),
@@ -209,6 +247,9 @@ impl StoreBackend for Store {
         install: &Install,
         backup: Option<&Path>,
     ) -> Result<Planned, ont_sql::Refusal> {
+        check_freeze(&self.dir)?;
+        let domain = Schema::parse(bytes).ok().map(|s| s.domain);
+        check_schema_freeze(&self.dir, domain.as_deref())?;
         match &mut self.backend {
             Backend::Sql(s) => StoreBackend::install_planned(s, bytes, install, backup),
             Backend::Pg(p) => p.install_planned(bytes, install, backup),
@@ -481,6 +522,124 @@ fn read_marker(path: &Path) -> Result<Vec<u8>, ont_sql::Refusal> {
         .read_to_end(&mut bytes)
         .map_err(|_| failure())?;
     Ok(bytes)
+}
+
+fn frozen(code: &'static str) -> ont_sql::Refusal {
+    ont_sql::Refusal {
+        code,
+        violations: Vec::new(),
+    }
+}
+
+#[track_caller]
+fn flag_failure(e: ont_sql::Refusal) -> Failure {
+    match e.code {
+        "store_path_is_symlink" => Refusal::input(
+            "store_path_is_symlink",
+            "--sql-store",
+            "the store path, parent directories and adjacent files must not be symbolic links",
+        )
+        .into(),
+        _ => sql_err(e),
+    }
+}
+
+/// Read an optional flag file in `dir` without following symlinks, bounded to
+/// [`MARKER_MAX`] bytes. Only `NotFound` counts as absent; any other error,
+/// non-regular file, or oversized file fails closed with `fail_code`.
+fn read_flag(
+    dir: &Path,
+    name: &str,
+    fail_code: &'static str,
+) -> Result<Option<Vec<u8>>, ont_sql::Refusal> {
+    let path = dir.join(name);
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(frozen(fail_code)),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(symlink());
+    }
+    if !meta.file_type().is_file() || meta.len() > MARKER_MAX {
+        return Err(frozen(fail_code));
+    }
+    let bytes = read_marker(&path).map_err(|e| {
+        if e.code == "store_path_is_symlink" {
+            e
+        } else {
+            frozen(fail_code)
+        }
+    })?;
+    if bytes.len() as u64 > MARKER_MAX {
+        return Err(frozen(fail_code));
+    }
+    Ok(Some(bytes))
+}
+
+/// Refuse writes whenever `<dir>/freeze.json` exists (valid or corrupt), is a
+/// symlink, or cannot be read.
+fn check_freeze(dir: &Path) -> Result<(), ont_sql::Refusal> {
+    match read_flag(dir, FREEZE_FLAG, "store_frozen")? {
+        None => Ok(()),
+        Some(_) => Err(frozen("store_frozen")),
+    }
+}
+
+/// Parse `<dir>/schema-freeze.json`: one JSON object with no duplicate members
+/// and a non-empty `"domains"` array of valid schema names. `until` /
+/// `soak_until` are informational and never auto-expire the freeze.
+fn parse_schema_freeze(bytes: &[u8]) -> Result<BTreeSet<String>, ont_sql::Refusal> {
+    let fail = || frozen("schema_frozen");
+    let top = serde_json::from_slice::<Json>(bytes).map_err(|_| fail())?;
+    let Json::Object(list) = top else {
+        return Err(fail());
+    };
+    let mut map = BTreeMap::new();
+    for (k, v) in &list {
+        if map.insert(k.as_str(), v).is_some() {
+            return Err(fail());
+        }
+    }
+    for key in ["until", "soak_until", "started_at", "reason"] {
+        if let Some(v) = map.get(key)
+            && !matches!(v, Json::String(_))
+        {
+            return Err(fail());
+        }
+    }
+    let Some(Json::Array(items)) = map.get("domains") else {
+        return Err(fail());
+    };
+    if items.is_empty() {
+        return Err(fail());
+    }
+    let mut domains = BTreeSet::new();
+    for item in items {
+        let Json::String(name) = item else {
+            return Err(fail());
+        };
+        if !valid_name(name) {
+            return Err(fail());
+        }
+        domains.insert(name.clone());
+    }
+    Ok(domains)
+}
+
+/// Refuse schema installs when `<dir>/schema-freeze.json` is invalid/symlink/
+/// unreadable, or when `domain` is listed in its `"domains"` array.
+fn check_schema_freeze(dir: &Path, domain: Option<&str>) -> Result<(), ont_sql::Refusal> {
+    let Some(bytes) = read_flag(dir, SCHEMA_FREEZE_FLAG, "schema_frozen")? else {
+        return Ok(());
+    };
+    let frozen_domains = parse_schema_freeze(&bytes)?;
+    if let Some(d) = domain
+        && frozen_domains.contains(d)
+    {
+        return Err(frozen("schema_frozen"));
+    }
+    Ok(())
 }
 
 /// The checks of `ont_sql::Store::open` on the directory itself: absolute,

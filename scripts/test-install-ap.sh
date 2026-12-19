@@ -518,6 +518,129 @@ EOF
     AP_SYSUSERS_BIN="$FAKE_BIN/noop-sysusers" AP_SYSUSERS_ROOT="$SYSROOT_REFUSE" \
     CARGO_TARGET_DIR="$SYS_TARGET_DIR" bash "$SYS_INSTALL" install "$SYS_SYM_COMMIT"
   check_prev_intact sysusers_symlink_config
+
+  # Backup pruning: after verified install, keep newest 10 ap.before-<7-hex>
+  # regular files (including current run's backup); never touch symlinks or
+  # non-matching names.
+  PRUNE_INSTALL_DIR="$TMP_ROOT/prune-install-dir"
+  PRUNE_BACKUP_DIR="$TMP_ROOT/prune-backups"
+  PRUNE_TARGET_DIR="$TMP_ROOT/prune-target"
+  PRUNE_OUTSIDE="$TMP_ROOT/prune-outside"
+  mkdir -p "$PRUNE_INSTALL_DIR" "$PRUNE_BACKUP_DIR" "$PRUNE_TARGET_DIR" "$PRUNE_OUTSIDE"
+  printf 'outside-keep\n' >"$PRUNE_OUTSIDE/target"
+  make_fake_ap "$PRUNE_INSTALL_DIR/ap" "$PREV_COMMIT"
+  PRUNE_PREV_SHA="$(sha256sum "$PRUNE_INSTALL_DIR/ap" | awk '{print $1}')"
+  for i in $(seq 1 12); do
+    bname="$(printf 'ap.before-%07x' "$i")"
+    printf 'old-%s\n' "$i" >"$PRUNE_BACKUP_DIR/$bname"
+    touch -d "$(printf '2026-01-01 00:%02d:00 UTC' "$i")" "$PRUNE_BACKUP_DIR/$bname"
+  done
+  ln -s "$PRUNE_OUTSIDE/target" "$PRUNE_BACKUP_DIR/ap.before-abcdef0"
+  printf 'nonhex\n' >"$PRUNE_BACKUP_DIR/ap.before-nothex"
+  printf 'eight\n' >"$PRUNE_BACKUP_DIR/ap.before-12345678"
+
+  if env PATH="$FAKE_BIN:$PATH" FAKE_AP_COMMIT="$SYS_SYM_COMMIT" \
+    AP_INSTALL_DIR="$PRUNE_INSTALL_DIR" AP_BACKUP_DIR="$PRUNE_BACKUP_DIR" \
+    AP_INSTALL_BUILD_DIR="$SYS_BUILD_DIR" AP_INSTALL_LOCK="$LOCK_FILE" \
+    AP_SYSUSERS_BIN="$FAKE_BIN/noop-sysusers" AP_SYSUSERS_ROOT="$SYSROOT_REFUSE" \
+    CARGO_TARGET_DIR="$PRUNE_TARGET_DIR" bash "$SYS_INSTALL" install "$SYS_SYM_COMMIT" \
+    >"$TMP_ROOT/prune.out" 2>"$TMP_ROOT/prune.err"; then
+    report FAIL backup_prune_symlink_blocked_unexpected
+  fi
+  # Reset origin/main to SYS_COMMIT (which has a real non-symlink sysusers conf).
+  git -C "$SYS_SCRATCH_REPO" update-ref refs/remotes/origin/main "$SYS_COMMIT"
+  if env PATH="$FAKE_BIN:$PATH" FAKE_AP_COMMIT="$SYS_COMMIT" \
+    AP_INSTALL_DIR="$PRUNE_INSTALL_DIR" AP_BACKUP_DIR="$PRUNE_BACKUP_DIR" \
+    AP_INSTALL_BUILD_DIR="$SYS_BUILD_DIR" AP_INSTALL_LOCK="$LOCK_FILE" \
+    AP_SYSUSERS_BIN="systemd-sysusers" AP_SYSUSERS_ROOT="$SYSROOT_E2E" \
+    CARGO_TARGET_DIR="$PRUNE_TARGET_DIR" bash "$SYS_INSTALL" install "$SYS_COMMIT" \
+    >"$TMP_ROOT/prune_ok.out" 2>"$TMP_ROOT/prune_ok.err"; then
+    PRUNE_KEPT="$(find "$PRUNE_BACKUP_DIR" -maxdepth 1 -type f -regextype posix-extended -regex '.*/ap\.before-[0-9a-f]{7}' | wc -l)"
+    if [[ "$("$PRUNE_INSTALL_DIR/ap" --version)" == "ap 0.1.0 $SYS_COMMIT" ]] \
+      && [[ "$PRUNE_KEPT" -eq 10 ]] \
+      && [[ -f "$PRUNE_BACKUP_DIR/ap.before-${PRUNE_PREV_SHA:0:7}" ]] \
+      && [[ -f "$PRUNE_BACKUP_DIR/ap.before-000000c" ]] \
+      && [[ -f "$PRUNE_BACKUP_DIR/ap.before-0000004" ]] \
+      && [[ ! -e "$PRUNE_BACKUP_DIR/ap.before-0000003" ]] \
+      && [[ ! -e "$PRUNE_BACKUP_DIR/ap.before-0000002" ]] \
+      && [[ ! -e "$PRUNE_BACKUP_DIR/ap.before-0000001" ]] \
+      && [[ -L "$PRUNE_BACKUP_DIR/ap.before-abcdef0" ]] \
+      && [[ -f "$PRUNE_OUTSIDE/target" ]] \
+      && [[ -f "$PRUNE_BACKUP_DIR/ap.before-nothex" ]] \
+      && [[ -f "$PRUNE_BACKUP_DIR/ap.before-12345678" ]]; then
+      report ok backup_prune_keeps_newest_10_and_skips_links
+    else
+      report FAIL backup_prune_keeps_newest_10_and_skips_links
+    fi
+  else
+    report FAIL backup_prune_keeps_newest_10_and_skips_links
+  fi
+
+  # Older protected backup reserves its slot so total kept is strictly 10.
+  PRUNE_OLDER_INSTALL="$TMP_ROOT/prune-older-install"
+  PRUNE_OLDER_BACKUP="$TMP_ROOT/prune-older-backups"
+  mkdir -p "$PRUNE_OLDER_INSTALL" "$PRUNE_OLDER_BACKUP"
+  make_fake_ap "$PRUNE_OLDER_INSTALL/ap" "$PREV_COMMIT"
+  OLDER_PREV_SHA="$(sha256sum "$PRUNE_OLDER_INSTALL/ap" | awk '{print $1}')"
+  for i in $(seq 1 12); do
+    bname="$(printf 'ap.before-%07x' "$i")"
+    printf 'future-%s\n' "$i" >"$PRUNE_OLDER_BACKUP/$bname"
+    touch -d "$(printf '2027-01-01 00:%02d:00 UTC' "$i")" "$PRUNE_OLDER_BACKUP/$bname"
+  done
+  if env PATH="$FAKE_BIN:$PATH" FAKE_AP_COMMIT="$SYS_COMMIT" \
+    AP_INSTALL_DIR="$PRUNE_OLDER_INSTALL" AP_BACKUP_DIR="$PRUNE_OLDER_BACKUP" \
+    AP_INSTALL_BUILD_DIR="$SYS_BUILD_DIR" AP_INSTALL_LOCK="$LOCK_FILE" \
+    AP_SYSUSERS_BIN="systemd-sysusers" AP_SYSUSERS_ROOT="$SYSROOT_E2E" \
+    CARGO_TARGET_DIR="$PRUNE_TARGET_DIR" bash "$SYS_INSTALL" install "$SYS_COMMIT" \
+    >"$TMP_ROOT/prune_older.out" 2>"$TMP_ROOT/prune_older.err"; then
+    OLDER_KEPT="$(find "$PRUNE_OLDER_BACKUP" -maxdepth 1 -type f -regextype posix-extended -regex '.*/ap\.before-[0-9a-f]{7}' | wc -l)"
+    if [[ "$OLDER_KEPT" -eq 10 ]] \
+      && [[ -f "$PRUNE_OLDER_BACKUP/ap.before-${OLDER_PREV_SHA:0:7}" ]] \
+      && [[ -f "$PRUNE_OLDER_BACKUP/ap.before-000000c" ]] \
+      && [[ -f "$PRUNE_OLDER_BACKUP/ap.before-0000004" ]] \
+      && [[ ! -e "$PRUNE_OLDER_BACKUP/ap.before-0000003" ]] \
+      && [[ ! -e "$PRUNE_OLDER_BACKUP/ap.before-0000002" ]] \
+      && [[ ! -e "$PRUNE_OLDER_BACKUP/ap.before-0000001" ]]; then
+      report ok backup_prune_older_protected_keeps_strictly_10
+    else
+      report FAIL backup_prune_older_protected_keeps_strictly_10
+    fi
+  else
+    report FAIL backup_prune_older_protected_keeps_strictly_10
+  fi
+
+  # Equal-mtime ap.before-<7hex> pruning breaks ties deterministically by name desc.
+  PRUNE_TIE_INSTALL="$TMP_ROOT/prune-tie-install"
+  PRUNE_TIE_BACKUP="$TMP_ROOT/prune-tie-backups"
+  mkdir -p "$PRUNE_TIE_INSTALL" "$PRUNE_TIE_BACKUP"
+  make_fake_ap "$PRUNE_TIE_INSTALL/ap" "$PREV_COMMIT"
+  TIE_PREV_SHA="$(sha256sum "$PRUNE_TIE_INSTALL/ap" | awk '{print $1}')"
+  for i in $(seq 1 12); do
+    bname="$(printf 'ap.before-%07x' "$i")"
+    printf 'tie-%s\n' "$i" >"$PRUNE_TIE_BACKUP/$bname"
+    touch -d "2027-06-01 00:00:00 UTC" "$PRUNE_TIE_BACKUP/$bname"
+  done
+  if env PATH="$FAKE_BIN:$PATH" FAKE_AP_COMMIT="$SYS_COMMIT" \
+    AP_INSTALL_DIR="$PRUNE_TIE_INSTALL" AP_BACKUP_DIR="$PRUNE_TIE_BACKUP" \
+    AP_INSTALL_BUILD_DIR="$SYS_BUILD_DIR" AP_INSTALL_LOCK="$LOCK_FILE" \
+    AP_SYSUSERS_BIN="systemd-sysusers" AP_SYSUSERS_ROOT="$SYSROOT_E2E" \
+    CARGO_TARGET_DIR="$PRUNE_TARGET_DIR" bash "$SYS_INSTALL" install "$SYS_COMMIT" \
+    >"$TMP_ROOT/prune_tie.out" 2>"$TMP_ROOT/prune_tie.err"; then
+    TIE_KEPT="$(find "$PRUNE_TIE_BACKUP" -maxdepth 1 -type f -regextype posix-extended -regex '.*/ap\.before-[0-9a-f]{7}' | wc -l)"
+    if [[ "$TIE_KEPT" -eq 10 ]] \
+      && [[ -f "$PRUNE_TIE_BACKUP/ap.before-${TIE_PREV_SHA:0:7}" ]] \
+      && [[ -f "$PRUNE_TIE_BACKUP/ap.before-000000c" ]] \
+      && [[ -f "$PRUNE_TIE_BACKUP/ap.before-0000004" ]] \
+      && [[ ! -e "$PRUNE_TIE_BACKUP/ap.before-0000003" ]] \
+      && [[ ! -e "$PRUNE_TIE_BACKUP/ap.before-0000002" ]] \
+      && [[ ! -e "$PRUNE_TIE_BACKUP/ap.before-0000001" ]]; then
+      report ok backup_prune_equal_mtime_deterministic
+    else
+      report FAIL backup_prune_equal_mtime_deterministic
+    fi
+  else
+    report FAIL backup_prune_equal_mtime_deterministic
+  fi
 fi
 
 if [[ "$FAILURES" -ne 0 ]]; then

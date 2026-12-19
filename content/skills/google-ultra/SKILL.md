@@ -11,7 +11,7 @@ Use when routing workloads across Google Ultra subscription pools, GCP/GenAI clo
 
 Consume renewable and expiring pools in this order before spending durable budget or scarce VPS disk (check live pool rankings with `ont fn sql_route_model`):
 
-1. **Rolling-window pools first**: send interactive coding, review, and reasoning bursts to Antigravity (`agy`) subscription pools before touching weekly caps or metered API credits; read the windows with `ap status --quota`.
+1. **Rolling-window pools first**: send coding/reasoning bursts to `agy` before weekly caps or metered API credits (`claude`/`codex` are review-only, `AGENTS.md` section 6); read windows with `ap status --quota`.
 2. **Monthly expiring GCP / GenAI cloud credits**: route eligible workloads across all 6 multi-purpose axes below so monthly credits never expire unused; prioritize earliest-expiring pools.
 3. **Colab GPU units**: read units from the pool's row in the view; when the view has no Colab row, Colab is not a route. Otherwise run GPU-bound training, embedding, or heavy evaluation there instead of on the CPU-bound VPS.
 4. **Large cloud storage offload (GCS / Drive)**: move cold archives, dataset snapshots, task-dir archives (`ap-archive plan task-dirs`, indexed in `archive/INDEX.md`), and build/backup artifacts off the VPS root filesystem to stay safely above the 10,240 MiB disk floor (`BUILD-AND-DELIVERY.md` section 2). Drive's size and every pool's remainder are read from the view: `printf '{"view":"credit_pools"}\n' | ont render`.

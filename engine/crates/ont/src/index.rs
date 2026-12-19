@@ -116,6 +116,7 @@ pub fn index_sql(ctx: &Context, req: &IndexRequest, dir: &Path) -> Result<Answer
     crate::refuse_read_only(ctx)?;
     check_sources(req)?;
     let mut store = crate::sql::open(dir)?;
+    store.check_not_frozen()?;
     let _run_lock = take_run_lock(&store.dir().join("index.lock"))?;
     let set = store.schema_set().clone();
     run_plan(req, &set, |schema, name| {

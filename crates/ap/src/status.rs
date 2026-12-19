@@ -57,7 +57,7 @@ pub enum Call {
     /// that directory, or of the working directory.
     Open(Option<String>),
     /// `--sql-brief`: deterministic pre-turn context packet from `sql_work_brief`, `sql_route_model`,
-    /// `sql_write_set_overlap` and `sql_next_units`.
+    /// `sql_write_set_overlap`, `sql_next_units` and `sql_service_health`.
     SqlBrief,
 }
 pub struct Args {
@@ -1134,6 +1134,8 @@ const OVERLAP_LIMIT: usize = 50;
 const INTENT_LIMIT: usize = 6;
 /// Maximum number of credit-pool routes reported by `--sql-brief`.
 const ROUTE_LIMIT: usize = 3;
+/// Maximum number of unhealthy services reported by `--sql-brief`.
+const SERVICE_LIMIT: usize = 6;
 /// Maximum number of lines emitted by `--sql-brief --text`.
 const TEXT_MAX_LINES: usize = 40;
 
@@ -1168,6 +1170,33 @@ fn cap_routes(raw: Value) -> (Value, usize) {
         return (raw, total);
     }
     (Value::Array(rows[..ROUTE_LIMIT].to_vec()), total)
+}
+
+/// True when a `sql_service_health` row reports a degraded, failed or silent service.
+fn is_unhealthy_service(row: &Value) -> bool {
+    matches!(row["last_outcome"].as_str(), Some("degraded" | "failed"))
+        || row["silent"].as_bool() == Some(true)
+}
+
+/// Keep only unhealthy `sql_service_health` rows, capped to `SERVICE_LIMIT`, preserving SQL order.
+/// Returns `(capped_unhealthy, services_total, services_unhealthy)`.
+fn cap_services(raw: Value) -> (Value, Value, Value) {
+    let Some(rows) = raw.as_array() else {
+        return (raw, Value::Null, Value::Null);
+    };
+    let total = rows.len();
+    let mut unhealthy: Vec<Value> = rows
+        .iter()
+        .filter(|r| is_unhealthy_service(r))
+        .cloned()
+        .collect();
+    let unhealthy_total = unhealthy.len();
+    unhealthy.truncate(SERVICE_LIMIT);
+    (
+        Value::Array(unhealthy),
+        json!(total),
+        json!(unhealthy_total),
+    )
 }
 
 /// Keep the first row for each `(unit, other_unit)` pair (the first shared pattern in SQL order),
@@ -1226,7 +1255,16 @@ fn next_units(s: &mut impl System, store: Option<&str>) -> Result<Value, Failure
     }
 }
 
-/// Deterministic fast pre-turn context packet (R58): four SQL function calls, zero writes.
+/// Service health summary of `sql_service_health` (schema version 52), or null when the store's
+/// schema has no such function yet (`unknown_function`); any other refusal passes on (R58).
+fn service_health(s: &mut impl System, store: Option<&str>) -> Result<Value, Failure> {
+    match store::function_with_default_role(s, store, "sql_service_health", &json!({}), "watch") {
+        Err(f) if store::code(&f) == "unknown_function" => Ok(Value::Null),
+        answer => answer,
+    }
+}
+
+/// Deterministic fast pre-turn context packet (R58): five SQL function calls, zero writes.
 fn sql_brief(s: &mut impl System, store: Option<&str>) -> Result<Value, Failure> {
     let intents =
         store::function_with_default_role(s, store, "sql_work_brief", &json!({}), "watch")?;
@@ -1240,6 +1278,8 @@ fn sql_brief(s: &mut impl System, store: Option<&str>) -> Result<Value, Failure>
     let overlaps =
         store::function_with_default_role(s, store, "sql_write_set_overlap", &json!({}), "watch")?;
     let next_units = next_units(s, store)?;
+    let raw_services = service_health(s, store)?;
+    let (services, services_total, services_unhealthy) = cap_services(raw_services);
     let first_intent = intents.as_array().and_then(|rows| rows.first());
     let active_holds = first_intent
         .and_then(|row| row["active_holds"].as_u64())
@@ -1265,6 +1305,9 @@ fn sql_brief(s: &mut impl System, store: Option<&str>) -> Result<Value, Failure>
         "routes_total": routes_total,
         "write_set_overlaps": write_set_overlaps,
         "next_units": next_units,
+        "services": services,
+        "services_total": services_total,
+        "services_unhealthy": services_unhealthy,
     }))
 }
 
@@ -2093,6 +2136,16 @@ fn sql_brief_text(v: &Value) -> String {
         Some(rows) => rows.len().to_string(),
         None => "unreadable".to_owned(),
     };
+    let service_rows = v["services"].as_array().map(Vec::as_slice);
+    let services_total = v["services_total"].as_u64();
+    let services_unhealthy = v["services_unhealthy"]
+        .as_u64()
+        .or_else(|| service_rows.map(|rows| rows.len() as u64));
+    let services_label = match (service_rows, services_total, services_unhealthy) {
+        (Some(_), Some(total), Some(bad)) => format!("{bad}/{total}"),
+        (Some(rows), None, Some(bad)) => format!("{bad}/{}", rows.len()),
+        _ => "unreadable".to_owned(),
+    };
     let top_pool = if v["top_pool"].is_object() {
         format!(
             "{} ({}, {}%)",
@@ -2105,12 +2158,49 @@ fn sql_brief_text(v: &Value) -> String {
     };
     let mut lines = Vec::new();
     lines.push(format!(
-        "sql-brief intents={} active_holds={} open_findings={} top_pool={top_pool} overlaps={} next={next_label}",
+        "sql-brief intents={} active_holds={} open_findings={} top_pool={top_pool} overlaps={} next={next_label} services={services_label}",
         intents.len(),
         cell(&v["active_holds"]),
         cell(&v["open_findings"]),
         overlaps.len(),
     ));
+    if let Some(rows) = service_rows {
+        let shown = &rows[..rows.len().min(SERVICE_LIMIT)];
+        for svc in shown {
+            let outcome = match svc["last_outcome"].as_str() {
+                Some(s) if !s.is_empty() => one(s),
+                _ => "unknown".to_owned(),
+            };
+            let silent = if svc["silent"].as_bool() == Some(true) {
+                " silent"
+            } else {
+                ""
+            };
+            let reasons = match svc["failed_reasons"].as_str() {
+                Some(s) if !s.is_empty() => format!(" reasons={}", one(s)),
+                _ => String::new(),
+            };
+            let repeated = match svc["repeated_failed_reasons"].as_str() {
+                Some(s) if !s.is_empty() => format!(" repeated={}", one(s)),
+                _ => String::new(),
+            };
+            let last_ended = match svc["last_ended_at"].as_str() {
+                Some(s) if !s.is_empty() => format!(" ended={}", one(s)),
+                _ => String::new(),
+            };
+            lines.push(format!(
+                "service {} {outcome}{silent}{reasons}{repeated}{last_ended}",
+                one(text(&svc["service"])),
+            ));
+        }
+        let unhealthy_total = services_unhealthy.unwrap_or(rows.len() as u64) as usize;
+        if unhealthy_total > shown.len() {
+            lines.push(format!(
+                "services (+{} more)",
+                unhealthy_total - shown.len()
+            ));
+        }
+    }
     let shown_intents = &intents[..intents.len().min(INTENT_LIMIT)];
     for row in shown_intents {
         lines.push(format!(

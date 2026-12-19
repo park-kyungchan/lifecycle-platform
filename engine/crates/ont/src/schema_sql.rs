@@ -241,6 +241,10 @@ pub(crate) fn install(
         }
     };
     let mut store = crate::sql::open(dir)?;
+    // Cutover / soak freeze guards run before files_only so callers see the freeze refusal on both backends.
+    store.check_not_frozen()?;
+    let candidate_domain = Schema::parse(&bytes).ok().map(|s| s.domain);
+    store.check_schema_not_frozen(candidate_domain.as_deref())?;
     // store-pg.md R40: no install on PostgreSQL yet, before any file.
     store.files_only()?;
     let identity = crate::principal::engine_identity()?;
@@ -260,10 +264,7 @@ pub(crate) fn install(
         request: accepted_by.map(str::to_string),
     };
     // Only a domain that has a file is copied before its install.
-    let domain = Schema::parse(&bytes)
-        .ok()
-        .map(|s| s.domain)
-        .filter(|d| store.domains().contains(&d.as_str()));
+    let domain = candidate_domain.filter(|d| store.domains().contains(&d.as_str()));
     let target = match &domain {
         Some(d) => Some(backup_target(&store, d)?),
         None => None,

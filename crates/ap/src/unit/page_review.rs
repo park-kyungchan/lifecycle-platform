@@ -33,8 +33,7 @@ const ALWAYS_BLOCKING: [&str; 4] = ["credential", "private_data", "irreversible"
 const EARLIER: &str =
     "## Earlier reports (claims of earlier reviewers; check them, do not trust them)";
 const CYCLE: &str = "These units depend on each other in a cycle:";
-const MEMBERS: &str =
-    "request_id agent session unit intent task reviewer resume earlier timeout_seconds again wave";
+const MEMBERS: &str = "request_id agent session unit intent task reviewer resume earlier timeout_seconds again user_request wave";
 const REVIEWER: [&str; 8] = [
     "runtime",
     "model",
@@ -47,8 +46,8 @@ const REVIEWER: [&str; 8] = [
 ];
 const DIRECTORY: &str = "/var/lib/agent-platform/reviews";
 const TIMEOUT: u64 = 7200;
-/// Hard review convergence cap: at most 3 closed `accept`/`repair` reviews per unit or intent
-/// subject unless `--again <reason>` (or `again` in JSON) is explicitly given (R34).
+/// Hard review convergence cap: at most 3 closed `accept`/`repair` reviews per unit unless
+/// `again` is given with a changed `plan_digest` or a routed `user_request` (R34).
 pub const MAX_REVIEW_ROUNDS: usize = 3;
 /// The states `systemctl is-active` answers while something of a unit may live.
 const ALIVE: [&str; 5] = [
@@ -195,7 +194,7 @@ pub fn key_form(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8), B
             reviews: Value::Null,
         })
     };
-    let form = super::key_arguments(argv, &["intent", "again"]).map_err(refused)?;
+    let form = super::key_arguments(argv, &["intent", "again", "user-request"]).map_err(refused)?;
     let (member, subject) = match (&form.key, form.named.get("intent")) {
         (Some(key), None) => ("unit", key),
         (None, Some(intent)) => ("intent", intent),
@@ -206,6 +205,10 @@ pub fn key_form(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8), B
     // `--again <reason>` stands for the member `again` (R33), for both subjects.
     if let Some(again) = form.named.get("again") {
         r["again"] = json!(again);
+    }
+    // `--user-request <key>` stands for the member `user_request` (R34).
+    if let Some(user_request) = form.named.get("user-request") {
+        r["user_request"] = json!(user_request);
     }
     look(s, form.store.as_deref(), &r, "lead", History::Latest)
 }
@@ -349,6 +352,8 @@ struct New<'a> {
     history: History<'a>,
     /// Why the caller looks again at a digest that has a closed review (R33): one line of 1 to 600 bytes.
     again: Option<&'a str>,
+    /// A routed user request key that lets a look past the cap (R34).
+    user_request: Option<&'a str>,
     /// The wave of the intent whose design record, or its section, a look at a plan reads (R26).
     wave: Option<&'a str>,
 }
@@ -387,6 +392,10 @@ fn request(r: &Value) -> Result<New<'_>, Failure> {
     if again.is_some_and(|a| a.contains(['\n', '\r'])) {
         return Err(bad("again"));
     }
+    let user_request = r
+        .get("user_request")
+        .map(|v| key(v, "user_request"))
+        .transpose()?;
     let wave = r.get("wave").map(|v| key(v, "wave")).transpose()?;
     let timeout = match r.get("timeout_seconds") {
         None => TIMEOUT,
@@ -403,6 +412,7 @@ fn request(r: &Value) -> Result<New<'_>, Failure> {
         timeout,
         history: History::Request,
         again,
+        user_request,
         wave,
     })
 }
@@ -857,6 +867,175 @@ fn reviewer_stage(
     Ok(stage)
 }
 
+/// What let a page look past `MAX_REVIEW_ROUNDS` (R34).
+enum Past {
+    Request(String),
+    PlanDigest { old: Option<String>, new: String },
+}
+impl Past {
+    fn line(&self) -> String {
+        match self {
+            Past::Request(key) => format!("Past the cap: user request {key}"),
+            Past::PlanDigest { old, new } => {
+                format!(
+                    "Past the cap: plan digest {} -> {new}",
+                    old.as_deref().unwrap_or("none")
+                )
+            }
+        }
+    }
+}
+
+/// Judge a `user_request` key for R34: `None` means it qualifies; `Some(reason)` names why not.
+fn request_reason(
+    s: &mut impl System,
+    store: Option<&str>,
+    key: &str,
+    unit_intent: Option<&str>,
+    after: &str,
+) -> Result<Option<&'static str>, Failure> {
+    let Some(req) = store::get_of::<objects::Request>(s, store, key)? else {
+        return Ok(Some("unknown"));
+    };
+    if req["status"] != "current" {
+        return Ok(Some("not_current"));
+    }
+    if req["words_verified"] != true {
+        return Ok(Some("words_not_verified"));
+    }
+    let routed = unit_intent.is_some_and(|intent| {
+        (req["route"] == "intent" && req["intent"]["native_key"] == intent)
+            || (req["route"] == "subject"
+                && req["subject"]["object_type"] == "intent"
+                && req["subject"]["native_key"] == intent)
+    });
+    if !routed {
+        return Ok(Some("not_routed_to_the_intent"));
+    }
+    let recorded_at = req["recorded_at"].as_str().unwrap_or_default();
+    if after.is_empty() || recorded_at <= after {
+        return Ok(Some("not_after_the_last_look"));
+    }
+    Ok(None)
+}
+
+/// The `plan_digest` the unit held at `started_at`, reconstructed from applied `amend_unit` and
+/// `add_unit` rows submitted at or before `started_at`.
+///
+/// `ont log` returns rows newest-first (no `sequence` field), so equal `submitted_at` values are
+/// broken by original row order (smaller index is newer). Per `engine/specs/ont/action.md` R64–R65
+/// and R73, an omitted or `null` `plan_digest` on `amend_unit` skips the field and preserves the
+/// prior value; `Ok(None)` means unknown (no such row, or the store withheld log rows).
+fn digest_at(
+    s: &mut impl System,
+    store: Option<&str>,
+    unit_key: &str,
+    started_at: &str,
+) -> Result<Option<Option<String>>, Failure> {
+    for action in ["amend_unit", "add_unit"] {
+        let logged = store::logged(s, store, action)?;
+        if logged.withheld != 0 {
+            return Ok(None);
+        }
+        let mut candidates: Vec<(&str, usize, &Value)> = logged
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row["parameters"]["unit"]["native_key"] == unit_key)
+            .filter_map(|(idx, row)| {
+                let at = row["submitted_at"].as_str()?;
+                (at <= started_at).then_some((at, idx, row))
+            })
+            .collect();
+        // Newest first: descending `submitted_at`, then ascending original index (newest-first).
+        candidates.sort_by(|a, b| b.0.cmp(a.0).then_with(|| a.1.cmp(&b.1)));
+        if action == "amend_unit" {
+            // An omitted or `null` `plan_digest` on `amend_unit` preserves the previous value, so
+            // return the newest row that actually supplied a non-empty string value.
+            for (_, _, row) in candidates {
+                if let Some(d) = row["parameters"]
+                    .get("plan_digest")
+                    .and_then(Value::as_str)
+                    .filter(|d| !d.is_empty())
+                {
+                    return Ok(Some(Some(d.to_owned())));
+                }
+            }
+        } else if let Some((_, _, row)) = candidates.first() {
+            let digest = row["parameters"]
+                .get("plan_digest")
+                .and_then(Value::as_str)
+                .filter(|d| !d.is_empty())
+                .map(str::to_owned);
+            return Ok(Some(digest));
+        }
+    }
+    Ok(None)
+}
+
+/// Enforce the 3-round page review cap (R34).
+fn page_cap(
+    s: &mut impl System,
+    look: &Look,
+    subject: &Value,
+    list: &[(String, Value)],
+    again: Option<&str>,
+    user_request: Option<&str>,
+) -> Result<Option<Past>, Failure> {
+    let closed_looks: Vec<&(String, Value)> = list
+        .iter()
+        .filter(|(_, v)| {
+            v["status"] == "closed" && (v["verdict"] == "accept" || v["verdict"] == "repair")
+        })
+        .collect();
+    let closed = closed_looks.len();
+    if closed < MAX_REVIEW_ROUNDS {
+        return Ok(None);
+    }
+    if again.is_none() {
+        return Err(fail(
+            "review_round_cap",
+            look.member(),
+            json!({"closed": closed, "limit": MAX_REVIEW_ROUNDS, "missing": ["again"]}),
+        ));
+    }
+    let last = &closed_looks[closed - 1].1;
+    let started_at = last["started_at"].as_str().unwrap_or_default();
+    let after = last["closed_at"]
+        .as_str()
+        .filter(|t| !t.is_empty())
+        .unwrap_or(started_at);
+    let mut rejected = None;
+    if let Some(req_key) = user_request {
+        let unit_intent = subject["intent"]["native_key"].as_str();
+        match request_reason(s, look.store, req_key, unit_intent, after)? {
+            None => return Ok(Some(Past::Request(req_key.to_owned()))),
+            Some(why) => rejected = Some(why),
+        }
+    }
+    let now_digest = subject["plan_digest"]
+        .as_str()
+        .filter(|d| !d.is_empty())
+        .map(str::to_owned);
+    if let Some(old) = digest_at(s, look.store, look.key, started_at)?
+        && old != now_digest
+    {
+        return Ok(Some(Past::PlanDigest {
+            old,
+            new: now_digest.unwrap_or_else(|| "none".to_owned()),
+        }));
+    }
+    let mut detail = json!({
+        "closed": closed,
+        "limit": MAX_REVIEW_ROUNDS,
+        "missing": ["plan_digest", "user_request"],
+    });
+    if let Some(why) = rejected {
+        detail["user_request"] = json!(why);
+    }
+    Err(fail("review_round_cap", look.member(), detail))
+}
+
 /// A new look (R5 to R14, R20, R21, R23).
 fn look_at(
     s: &mut impl System,
@@ -941,22 +1120,13 @@ fn look_at(
         }
     }
     // Hard 3-round review convergence cap of a page look (R34): at most MAX_REVIEW_ROUNDS closed
-    // accept/repair reviews per unit unless `again` / `--again <reason>` is explicitly passed.
-    if look.page && new.again.is_none() {
-        let closed = list
-            .iter()
-            .filter(|(_, v)| {
-                v["status"] == "closed" && (v["verdict"] == "accept" || v["verdict"] == "repair")
-            })
-            .count();
-        if closed >= MAX_REVIEW_ROUNDS {
-            return Err(fail(
-                "review_round_cap",
-                look.member(),
-                json!({"closed": closed, "limit": MAX_REVIEW_ROUNDS}),
-            ));
-        }
-    }
+    // accept/repair reviews per unit unless `again` is given with a changed `plan_digest` or a
+    // routed `user_request`.
+    let past_cap = if look.page {
+        page_cap(s, look, &subject, &list, new.again, new.user_request)?
+    } else {
+        None
+    };
     let policy = crate::work::policy(s)?.unwrap_or_default();
     quota::config(&policy)?;
     let allowed_models = reviews
@@ -1182,9 +1352,12 @@ fn look_at(
     if !earlier.is_empty() {
         text.push_str(&format!("\n{EARLIER}\n\n{earlier}"));
     }
-    // Why the caller looks again, after the frames and the earlier reports (R33).
+    // Why the caller looks again, after the frames and the earlier reports (R33, R34).
     if let Some(again) = new.again {
         text.push_str(&format!("\n## Again\n\n{again}\n"));
+        if let Some(past) = &past_cap {
+            text.push_str(&format!("{}\n", past.line()));
+        }
     }
     // The pages of a page's dependencies: the stage reads no store (R6).
     if look.page {

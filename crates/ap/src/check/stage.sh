@@ -256,6 +256,301 @@ if [ "$#" -gt 0 ]; then
   shift
   cmd=("$@")
 fi
+# Refuse a whole-suite command in a stage view (specs/ap/check.md R40, specs/ap/door.md R15).
+env_name() {
+  case $1 in
+    '' | [0-9]* | *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_]*) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+ap_check_whole() {
+  [ "$#" -ge 2 ] && [ "$1" = check ] || return 1
+  case $2 in -*) return 1 ;; esac
+  shift 2
+  while [ "$#" -ge 2 ]; do
+    case $1 in
+      --timeout | --reason) shift 2 ;;
+      *) break ;;
+    esac
+  done
+  [ "$#" -eq 0 ]
+}
+cargo_test_whole() {
+  while [ "$#" -gt 0 ]; do
+    case $1 in
+      +* | --locked | --offline | --frozen | -q | --quiet | -v | --verbose) shift ;;
+      *) break ;;
+    esac
+  done
+  [ "$#" -gt 0 ] || return 1
+  case $1 in
+    test | t) shift ;;
+    *) return 1 ;;
+  esac
+  local workspace=0 target=0 name=0 package=0 scoped_pkg=0 harness=0 w bare
+  while [ "$#" -gt 0 ]; do
+    w=$1
+    shift
+    if [ "$harness" -eq 1 ]; then
+      case $w in
+        --test-threads | --skip | --format | --color | --logfile | --report-time | --shuffle-seed)
+          [ "$#" -gt 0 ] && shift
+          ;;
+        -*) ;;
+        *) name=1; scoped_pkg=1 ;;
+      esac
+      continue
+    fi
+    bare=${w%%=*}
+    case $bare in
+      --) harness=1 ;;
+      --workspace | --all) workspace=1 ;;
+      -p | --package)
+        package=1
+        [ "$w" = "$bare" ] && [ "$#" -gt 0 ] && shift
+        ;;
+      --test | --bin)
+        target=1
+        scoped_pkg=1
+        [ "$w" = "$bare" ] && [ "$#" -gt 0 ] && shift
+        ;;
+      --example | --bench)
+        target=1
+        [ "$w" = "$bare" ] && [ "$#" -gt 0 ] && shift
+        ;;
+      --lib)
+        target=1
+        scoped_pkg=1
+        ;;
+      --bins | --doc | --tests)
+        target=1
+        ;;
+      --features | -F | --jobs | -j | --profile | --target | --manifest-path | --target-dir | --exclude | --color | --message-format | --config | -Z | --lockfile-path | --artifact-dir | --build-dir)
+        [ "$w" = "$bare" ] && [ "$#" -gt 0 ] && shift
+        ;;
+      -*) ;;
+      *) name=1; scoped_pkg=1 ;;
+    esac
+  done
+  if [ "$package" -eq 1 ]; then
+    [ "$workspace" -eq 1 ] || [ "$scoped_pkg" -eq 0 ]
+  else
+    [ "$workspace" -eq 1 ] || { [ "$target" -eq 0 ] && [ "$name" -eq 0 ]; }
+  fi
+}
+script_check() {
+  local depth=$1 s=$2 len=${#2} i=0 quote="" word="" open=0 target=0 c n
+  local -a words=()
+  while [ "$i" -lt "$len" ]; do
+    c=${s:i:1}
+    i=$((i + 1))
+    if [ -n "$quote" ]; then
+      if [ "$c" = "$quote" ]; then
+        quote=""
+      elif [ "$quote" = '"' ] && [ "$c" = '\' ]; then
+        if [ "$i" -lt "$len" ]; then
+          word+=${s:i:1}
+          i=$((i + 1))
+        fi
+      else
+        word+=$c
+      fi
+      continue
+    fi
+    case $c in
+      "'" | '"')
+        quote=$c
+        open=1
+        ;;
+      '\')
+        if [ "$i" -lt "$len" ]; then
+          word+=${s:i:1}
+          i=$((i + 1))
+        fi
+        ;;
+      '#')
+        if [ -z "$word" ] && [ "$open" -eq 0 ]; then
+          while [ "$i" -lt "$len" ]; do
+            n=${s:i:1}
+            i=$((i + 1))
+            [ "$n" = $'\n' ] && break
+          done
+          target=0
+          if [ "${#words[@]}" -gt 0 ]; then
+            whole_suite_in "$depth" "${words[@]}" && return 0
+            words=()
+          fi
+        else
+          word+=$c
+        fi
+        ;;
+      ' ' | $'\t')
+        if [ "$open" -eq 1 ] || [ -n "$word" ]; then
+          if [ "$target" -eq 1 ]; then
+            target=0
+          else
+            words+=("$word")
+          fi
+          word=""
+          open=0
+        fi
+        ;;
+      '>' | '<' | '&')
+        n=""
+        [ "$i" -lt "$len" ] && n=${s:i:1}
+        if [ "$c" != '&' ] || [ "$n" = '>' ]; then
+          if [ "$open" -eq 0 ] && [ -n "$word" ]; then
+            case $word in
+              *[!0-9]*)
+                if [ "$target" -eq 1 ]; then
+                  target=0
+                else
+                  words+=("$word")
+                fi
+                ;;
+            esac
+            word=""
+          elif [ "$open" -eq 1 ]; then
+            if [ "$target" -eq 1 ]; then
+              target=0
+            else
+              words+=("$word")
+            fi
+            word=""
+            open=0
+          fi
+          while [ "$i" -lt "$len" ]; do
+            n=${s:i:1}
+            case $n in
+              '>' | '<' | '&' | '|') i=$((i + 1)) ;;
+              *) break ;;
+            esac
+          done
+          target=1
+        else
+          if [ "$open" -eq 1 ] || [ -n "$word" ]; then
+            if [ "$target" -eq 1 ]; then
+              target=0
+            else
+              words+=("$word")
+            fi
+            word=""
+            open=0
+          fi
+          target=0
+          if [ "${#words[@]}" -gt 0 ]; then
+            whole_suite_in "$depth" "${words[@]}" && return 0
+            words=()
+          fi
+        fi
+        ;;
+      $'\n' | ';' | '|' | '(' | ')')
+        if [ "$open" -eq 1 ] || [ -n "$word" ]; then
+          if [ "$target" -eq 1 ]; then
+            target=0
+          else
+            words+=("$word")
+          fi
+          word=""
+          open=0
+        fi
+        target=0
+        if [ "${#words[@]}" -gt 0 ]; then
+          whole_suite_in "$depth" "${words[@]}" && return 0
+          words=()
+        fi
+        ;;
+      *)
+        word+=$c
+        ;;
+    esac
+  done
+  if [ "$open" -eq 1 ] || [ -n "$word" ]; then
+    if [ "$target" -eq 1 ]; then
+      target=0
+    else
+      words+=("$word")
+    fi
+  fi
+  if [ "${#words[@]}" -gt 0 ]; then
+    whole_suite_in "$depth" "${words[@]}" && return 0
+  fi
+  return 1
+}
+whole_suite_in() {
+  local depth=$1
+  shift
+  while [ "$#" -gt 0 ]; do
+    case $1 in
+      *=*)
+        env_name "${1%%=*}" && shift || break
+        ;;
+      *) break ;;
+    esac
+  done
+  [ "$#" -gt 0 ] || return 1
+  local first=$1 prog=${1##*/} f has_c
+  if [ "$first" = ./check ]; then
+    [ "$#" -eq 1 ] && return 0
+    [ "$2" = all ] && return 0
+    if [ "$2" = test ]; then
+      shift 2
+      while [ "$#" -gt 0 ]; do
+        case $1 in
+          --shard | --shard=*) return 1 ;;
+        esac
+        shift
+      done
+      return 0
+    fi
+    return 1
+  fi
+  case $prog in
+    cargo)
+      shift
+      cargo_test_whole "$@"
+      ;;
+    ap)
+      shift
+      ap_check_whole "$@"
+      ;;
+    bash | sh)
+      [ "$depth" -lt 4 ] || return 1
+      shift
+      while [ "$#" -gt 0 ]; do
+        f=$1
+        if [ "$f" = -o ] || [ "$f" = +o ]; then
+          shift
+          [ "$#" -gt 0 ] && shift
+          continue
+        fi
+        case $f in
+          --* | - | +*) break ;;
+          -?*) ;;
+          *) break ;;
+        esac
+        has_c=0
+        case ${f#-} in *c*) has_c=1 ;; esac
+        shift
+        if [ "$has_c" -eq 1 ]; then
+          [ "$#" -gt 0 ] || return 1
+          script_check "$((depth + 1))" "$1"
+          return $?
+        fi
+      done
+      return 1
+      ;;
+    *) return 1 ;;
+  esac
+}
+case ${ONT_ROLE-} in
+  implementer | fixer | verifier)
+    if whole_suite_in 0 "${cmd[@]}"; then
+      printf '%s\n' '{"error":{"code":"whole_suite_refused","field":"command","detail":null}}' >&2
+      exit 2
+    fi
+    ;;
+esac
 # A stage's own cap (AP_CHECK_MAX_SECONDS, whole seconds from 1): the timeout never goes past it.
 case ${AP_CHECK_MAX_SECONDS-} in
 '' | *[!0-9]* | 0*) ;;

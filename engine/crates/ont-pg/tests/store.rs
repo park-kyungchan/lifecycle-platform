@@ -606,7 +606,10 @@ fn runs_sql_functions_under_the_time_and_row_bounds() {
     assert_eq!(rows.rows, [[SqlCell::Integer(3)]]);
     let sqls = mock.sqls();
     assert_eq!(sqls[0], "SAVEPOINT ont_select");
-    assert_eq!(sqls[1], "SET LOCAL statement_timeout = 5000");
+    assert_eq!(
+        sqls[1],
+        "SET LOCAL statement_timeout = 5000; SET LOCAL jit = off"
+    );
     assert!(sqls[2].starts_with(
         "WITH \"_ont_cte_0\" AS MATERIALIZED (SELECT \"replaces\", \"status\" FROM \"corpus\".\"object_search_release\" WHERE \"status\" = 'published') SELECT count(*) AS count FROM \"corpus\".\"object_search_release\""
     ));
