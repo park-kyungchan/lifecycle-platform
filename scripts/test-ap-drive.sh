@@ -13,7 +13,7 @@ mkdir -p "$fake_home/.gemini/config" "$fake_home/.codex" "$fake_home/.config/rcl
 
 # 1. Seed fake MCP configs (claude + codex configured, gemini unconfigured) & rclone with fake secrets.
 cat > "$fake_home/.claude.json" <<'JSON'
-{"mcpServers": {"gdrive": {"url": "https://drivemcp.googleapis.com/mcp/v1"}}}
+{"mcpServers": {"gdrive": {"url": "https://drivemcp.googleapis.com/mcp/v1"}, "notebook": {"url": "https://notebook.googleapis.com/mcp"}}}
 JSON
 cat > "$fake_home/.gemini/config/mcp_config.json" <<'JSON'
 {"mcpServers": {"other": {"url": "https://example.invalid/mcp"}}}
@@ -69,8 +69,11 @@ python3 -I -B - "$status_json" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
 assert d["mcp_configs"]["claude"]["managed_drive_mcp"] is True, d
+assert d["mcp_configs"]["claude"]["managed_notebook_mcp"] is True, d
 assert d["mcp_configs"]["gemini"]["managed_drive_mcp"] is False, d
+assert d["mcp_configs"]["gemini"]["managed_notebook_mcp"] is False, d
 assert d["mcp_configs"]["codex"]["managed_drive_mcp"] is True, d
+assert d["mcp_configs"]["codex"]["managed_notebook_mcp"] is False, d
 assert d["gcloud"]["available"] is True and d["gcloud"]["storage_ready"] is True, d
 assert d["gcloud"]["active_accounts_count"] == 1, d
 assert d["gcloud"]["active_account_masked"] == "o***@example.org", d
@@ -87,7 +90,7 @@ for secret in "$SECRET_CID" "$SECRET_CSEC" "$SECRET_TOK" "operator@example.org";
     exit 1
   fi
 done
-printf '%s' "$status_text" | grep -q "claude: configured"
+printf '%s' "$status_text" | grep -q "claude: drive=configured notebook=configured"
 printf '%s' "$status_text" | grep -q "gdrive-main (drive): has_client_id=True"
 
 # 5. Test `offload --dry-run` computes exact sha256 without invoking gcloud cp.
