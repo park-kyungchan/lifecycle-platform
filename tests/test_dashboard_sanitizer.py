@@ -371,7 +371,7 @@ class TestDashboardSanitizer(unittest.TestCase):
             def failing_urlopen(req, timeout=10):
                 st = json.loads(state_file.read_text(encoding="utf-8"))
                 seen_before_post.append(st["daily_count"])
-                raise feed.urllib.error.HTTPError(req.full_url, 500, "kv limit", {}, None)
+                raise feed.urllib.error.HTTPError(req.full_url, 500, "kv limit", {}, io.BytesIO(b""))
 
             err_buf = io.StringIO()
             with (
@@ -397,7 +397,10 @@ class TestDashboardSanitizer(unittest.TestCase):
             after_fail = json.loads(state_file.read_text(encoding="utf-8"))
             self.assertEqual(after_fail["daily_count"], 900)
             self.assertEqual(after_fail["delta_hash"], "old-hash")
-            self.assertEqual(json.loads(err_buf.getvalue().strip()), {"status": "push_failed", "http_status": 500})
+            self.assertEqual(
+                json.loads(err_buf.getvalue().strip().splitlines()[0]),
+                {"status": "push_failed", "http_status": 500},
+            )
 
             # Concurrent callers at daily_count=899 serialize via flock: EXACTLY 1 POST occurs.
             state_file.write_text(
@@ -571,7 +574,12 @@ class TestDashboardSanitizer(unittest.TestCase):
             "units_owing_use_count": 10,
             "finding_resurrection_14d": {"resurrected_count": 0, "closed_count": 1, "rate_pct": 0.0},
         }
-        snap = feed.assemble_snapshot(pg_data, 1797676800)
+        def fake_run(cmd, *args, **kwargs):
+            name = cmd[0] if cmd else "bin"
+            return mock.Mock(returncode=0, stdout=f"{name} 0.1.0 abcdef123456\n", stderr="")
+
+        with mock.patch.object(feed.subprocess, "run", side_effect=fake_run):
+            snap = feed.assemble_snapshot(pg_data, 1797676800)
         self.assertEqual(snap["ontology_schema"]["live_version"], 56)
         self.assertEqual(snap["ontology_schema"]["object_type_count"], 28)
         self.assertEqual(snap["ontology_schema"]["action_type_count"], 104)

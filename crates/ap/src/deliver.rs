@@ -3355,15 +3355,16 @@ fn units(s: &mut impl System, c: &mut Call, base: &str, to: &str, _rollback: boo
     }
 }
 /// The scripts of the delivered commit that are installed beside `ap` (R77), by name.
-const SCRIPTS: [&str; 2] = ["ap-batch-claude", "ap-batch-vertex"];
+const SCRIPTS: [&str; 3] = ["ap-adhoc-run", "ap-batch-claude", "ap-batch-vertex"];
 /// Whether the file at `path` is a regular file of mode 0755.
 fn mode_755(path: &str) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::symlink_metadata(path).is_ok_and(|m| m.permissions().mode() & 0o7777 == 0o755)
 }
-/// The runners `scripts/ap-batch-claude` and `scripts/ap-batch-vertex` of `to` on the host, from
-/// `base` (R77, R78): the record's `scripts`. It sets no code and changes neither the outcome nor the
-/// end. Nothing is written when the lock `AP_INSTALL_LOCK` is busy (every row `busy`).
+/// The runners `scripts/ap-adhoc-run`, `scripts/ap-batch-claude` and `scripts/ap-batch-vertex` of
+/// `to` on the host, from `base` (R77, R78): the record's `scripts`. It sets no code and changes
+/// neither the outcome nor the end. Nothing is written when the lock `AP_INSTALL_LOCK` is busy
+/// (every row `busy`).
 fn scripts(s: &mut impl System, c: &mut Call, base: &str, to: &str) {
     let dir = c.dir.clone();
     let path = |n: &str| format!("{dir}/{n}");
@@ -3376,6 +3377,7 @@ fn scripts(s: &mut impl System, c: &mut Call, base: &str, to: &str) {
                 "ls-tree",
                 to,
                 "--",
+                "scripts/ap-adhoc-run",
                 "scripts/ap-batch-claude",
                 "scripts/ap-batch-vertex",
             ],
@@ -4504,6 +4506,7 @@ fn collect_pass_members(rec: &Value, is_rollback: bool) -> Vec<PassMember> {
     if let Some(scripts) = rec["scripts"].as_array() {
         for row in scripts {
             let name = match row["name"].as_str().unwrap_or("") {
+                "ap-adhoc-run" => "ap-adhoc-run",
                 "ap-batch-claude" => "ap-batch-claude",
                 "ap-batch-vertex" => "ap-batch-vertex",
                 _ => "unknown",

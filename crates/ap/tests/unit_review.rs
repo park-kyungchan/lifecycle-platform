@@ -4342,6 +4342,44 @@ fn routing_policy(f: &F) {
 
 // spec: specs/ap/unit-review.md#R28
 // spec: specs/ap/unit-review.md#R29
+// spec: specs/ap/unit.md#R48
+// spec: specs/ap/unit.md#R56
+// spec: specs/ap/unit.md#R57
+#[test]
+fn r28_program_first_refuses_blank_and_whitespace_none_use_on_objective_draft() {
+    let mut f = F::new();
+    for bad_use in [
+        json!("none:   "),
+        json!("none:"),
+        json!("none:\t\n"),
+        json!("   "),
+        json!(""),
+        Value::Null,
+    ] {
+        f.modify("unit", "u1", json!({"use": bad_use}));
+        let e = refused_first(&mut f, "u1");
+        assert_eq!(e.0, "objective_use_required", "bad_use={bad_use}");
+        assert_eq!(ready_of(&mut f, "u1").unwrap_err(), e, "bad_use={bad_use}");
+        assert!(f.bodies("validate", "ready_unit").is_empty(), "no validate");
+        assert!(f.reviews_of("unit", "u1").is_empty(), "no review started");
+    }
+    // Positive: valid regular use passes program_first and reaches review.
+    f.modify(
+        "unit",
+        "u1",
+        json!({"use": "Run ap status --sql-brief in task dir"}),
+    );
+    let (v, _) = f.ok(&f.req("unit", "u1"));
+    assert_eq!(v["verdict"], "accept", "{v}");
+    // Positive: valid "none: <reason>" passes program_first and reaches review.
+    let mut f2 = F::new();
+    f2.modify("unit", "u1", json!({"use": "none: internal refactor"}));
+    let (v2, _) = f2.ok(&f2.req("unit", "u1"));
+    assert_eq!(v2["verdict"], "accept", "{v2}");
+}
+
+// spec: specs/ap/unit-review.md#R28
+// spec: specs/ap/unit-review.md#R29
 // spec: specs/ap/unit.md#R53
 // spec: specs/ap/unit.md#R56
 // spec: specs/ap/unit.md#R57

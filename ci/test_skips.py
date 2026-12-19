@@ -255,8 +255,12 @@ class CheckSkips(unittest.TestCase):
             (repo / "scripts" / name).write_text("exit 0\n")
         for name in ("test-git-config.sh", "test-install-etc.sh", "test-retire-hindsight.sh"):
             (repo / "host" / "scripts" / name).write_text("exit 0\n")
-        for d in ("github", "ci"):
+        for d in ("github", "ci", "tests"):
+            (repo / d).mkdir(parents=True, exist_ok=True)
             (repo / d / "test_none.py").write_text("import unittest\nclass T(unittest.TestCase):\n    def test_x(self): pass\n")
+        for name in ("test_dashboard_sanitizer.py", "test_kcpalantir_feed.py"):
+            (repo / "tests" / name).write_text("import unittest\nclass T(unittest.TestCase):\n    def test_x(self): pass\n")
+        (repo / "scripts" / "test-ap-adhoc-run.py").write_text("import sys\nsys.exit(0)\n")
 
     def run_check(self, extra=None, mode="content", jobs=None):
         env = dict(ENV, TMPDIR=str(self.tmp), **(extra or {}))
