@@ -244,7 +244,6 @@ pub(crate) fn install(
     // Cutover / soak freeze guards run on both backends before any DDL or backup file.
     store.check_not_frozen()?;
     let candidate_domain = Schema::parse(&bytes).ok().map(|s| s.domain);
-    // Check cutover / soak freeze guards on both backends before any DDL or backup file.
     store.check_schema_not_frozen(candidate_domain.as_deref())?;
     let identity = crate::principal::engine_identity()?;
     // Taken before the commit: nothing after the install can fail the

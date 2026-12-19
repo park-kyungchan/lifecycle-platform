@@ -1129,11 +1129,63 @@ fn work55_plan_install_and_sql_functions() {
         pg_schema: "work".to_string(),
         reader_role: None,
     };
-    let mut store =
-        PgStore::open(PgStoreConfig::with_domains(db.wire(), vec![domain]).unwrap()).unwrap();
+    let mk_store = || {
+        PgStore::open(PgStoreConfig::with_domains(db.wire(), vec![domain.clone()]).unwrap())
+            .unwrap()
+    };
+    let mut store = mk_store();
+    // Open three stale handles before first install (`has_table == false` on each, exercising F1).
+    let mut stale_noop = mk_store();
+    let mut stale_conflict = mk_store();
+    let mut stale_break = mk_store();
     // First install through install_planned (exercises the !has_table locked re-read path).
     let first = store.install_planned(&v55_bytes, &install()).unwrap();
     assert!(first.changed && !first.backed_up && first.pin.version == 55);
+    // 1. Stale handle same-bytes install is a no-op under the lock.
+    let noop_res = stale_noop.install_planned(&v55_bytes, &install()).unwrap();
+    assert!(!noop_res.changed && noop_res.pin.version == 55);
+    // 2. Stale handle version-conflict (v55 with different bytes) refuses and rolls back DDL.
+    let mut v55_diff = v56.clone();
+    v55_diff["version"] = serde_json::json!(55);
+    let v55_diff_bytes = serde_json::to_vec(&v55_diff).unwrap();
+    assert_eq!(
+        stale_conflict
+            .install_planned(&v55_diff_bytes, &install())
+            .unwrap_err()
+            .code,
+        "schema_version_conflict"
+    );
+    // 3. Stale handle breaking v56 (removes request.lane, adds pg_plan_probe) refuses and rolls back DDL.
+    let mut v56_break = v56.clone();
+    v56_break["object_types"]["request"]["properties"]
+        .as_object_mut()
+        .unwrap()
+        .remove("lane");
+    let v56_break_bytes = serde_json::to_vec(&v56_break).unwrap();
+    assert_eq!(
+        stale_break
+            .install_planned(&v56_break_bytes, &install())
+            .unwrap_err()
+            .code,
+        "store_failure"
+    );
+    // Confirm max(version) stayed 55 and pg_plan_probe column was rolled back.
+    let mut check_conn = db.conn();
+    let ver55 = check_conn
+        .query("SELECT max(version) FROM work.schema_installs", &[])
+        .unwrap();
+    assert_eq!(ver55.rows[0].get(0), Some("55"));
+    let col_absent = check_conn
+        .query(
+            "SELECT count(*) FROM information_schema.columns WHERE table_schema='work' AND table_name='object_request' AND column_name='pg_plan_probe'",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(col_absent.rows[0].get(0), Some("0"));
+    drop(check_conn);
+    drop(stale_noop);
+    drop(stale_conflict);
+    drop(stale_break);
     // Execute both new work@55 SQL functions directly on real PG17.
     let mut conn = db.conn();
     for fn_name in ["sql_forest_brief", "sql_orchestrator_queue"] {
