@@ -5,12 +5,12 @@ Usage:
   scripts/ap-archive-backfill [--log PATH] [--dry-run] [--agent NAME] [--session ID]
 
 Each distinct archive `id` uses its latest JSON line and is applied once as `role: lead`
-via `import_offload_archive` with fixed request_id `r39-import-<id>` (idempotent).
-Maps `log.jsonl` `remote_object` -> `remote_name`, `dirs` -> `dir_count` (int length),
-`unresolved_holds` -> `unresolved_hold_count` (int length), and sets immutable
-`word_target = ap-archive:<class>:<id>`. Never passes `updated_at` (engine writes `$now`).
+via `import_offload_archive` with a <=64-byte deterministic `request_id`. Pre-checks
+`ont get` so already-imported records are skipped cleanly (zero `revision_conflict` or
+`request_id_reused`). Corrupt JSON lines and timeouts are reported per-row without aborting.
 """
 import argparse
+import hashlib
 import json
 import os
 import subprocess
@@ -20,11 +20,22 @@ DEFAULT_LOG = "/var/lib/agent-platform/archive/log.jsonl"
 NAMESPACE = {"instance": "vps://palantirkc", "account": "root"}
 
 
+def bounded_req_id(rid):
+    cand = f"r39-import-{rid}"
+    if len(cand) <= 64:
+        return cand
+    return f"r39-{hashlib.sha256(rid.encode('utf-8')).hexdigest()[:24]}"
+
+
+def archive_oid(rid):
+    return {"object_type": "offload_archive", "namespace": NAMESPACE, "native_key": rid}
+
+
 def build_body(rec, agent, session):
     rid = rec["id"]
     cls = rec["class"]
     params = {
-        "archive": {"object_type": "offload_archive", "namespace": NAMESPACE, "native_key": rid},
+        "archive": archive_oid(rid),
         "archive_class": cls,
         "state": rec["state"],
         "word_target": f"ap-archive:{cls}:{rid}",
@@ -50,11 +61,27 @@ def build_body(rec, agent, session):
         params["unresolved_hold_count"] = rec["unresolved_hold_count"]
     return {
         "action_type": "import_offload_archive",
-        "request_id": f"r39-import-{rid}",
+        "request_id": bounded_req_id(rid),
         "agent": agent,
         "session": session,
         "parameters": params,
     }
+
+
+def exists_in_store(rid, env):
+    try:
+        proc = subprocess.run(
+            ["ont", "get"],
+            input=(json.dumps({"id": archive_oid(rid)}) + "\n").encode("utf-8"),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            timeout=30,
+        )
+        out = json.loads(proc.stdout)
+        return out.get("status") == "ok" and bool((out.get("result") or {}).get("objects"))
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False
 
 
 def main(argv=None):
@@ -66,48 +93,65 @@ def main(argv=None):
     args = ap.parse_args(argv)
 
     latest = {}
+    corrupt = 0
     with open(args.log, encoding="utf-8") as f:
-        for line in f:
+        for lineno, line in enumerate(f, 1):
             line = line.strip()
             if not line:
                 continue
-            row = json.loads(line)
-            latest[row["id"]] = row
+            try:
+                row = json.loads(line)
+                if isinstance(row, dict) and isinstance(row.get("id"), str) and isinstance(row.get("class"), str) and isinstance(row.get("state"), str):
+                    latest[row["id"]] = row
+                else:
+                    corrupt += 1
+                    print(json.dumps({"line": lineno, "status": "corrupt_row"}), file=sys.stderr)
+            except ValueError:
+                corrupt += 1
+                print(json.dumps({"line": lineno, "status": "corrupt_json"}), file=sys.stderr)
 
     env = dict(os.environ, ONT_ROLE="lead")
-    applied = already = failed = 0
+    applied = already = skipped_present = failed = 0
     for rid in sorted(latest):
         body = build_body(latest[rid], args.agent, args.session)
+        assert len(body["request_id"]) <= 64, body["request_id"]
         if args.dry_run:
-            print(json.dumps({"id": rid, "state": latest[rid]["state"], "params_keys": sorted(body["parameters"])}))
+            print(json.dumps({"id": rid, "state": latest[rid]["state"], "request_id_len": len(body["request_id"]), "params_keys": sorted(body["parameters"])}))
             continue
-        proc = subprocess.run(
-            ["ont", "action", "apply", "--client", "ap-archive-backfill"],
-            input=(json.dumps(body) + "\n").encode("utf-8"),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=env,
-            timeout=60,
-        )
+        if exists_in_store(rid, env):
+            skipped_present += 1
+            print(json.dumps({"id": rid, "state": latest[rid]["state"], "outcome": "already_present"}))
+            continue
         try:
+            proc = subprocess.run(
+                ["ont", "action", "apply", "--client", "ap-archive-backfill"],
+                input=(json.dumps(body) + "\n").encode("utf-8"),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+                timeout=60,
+            )
             out = json.loads(proc.stdout)
-        except ValueError:
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
             failed += 1
-            print(json.dumps({"id": rid, "status": "unreadable", "rc": proc.returncode}), file=sys.stderr)
+            print(json.dumps({"id": rid, "status": "error", "error": type(exc).__name__}), file=sys.stderr)
             continue
-        if out.get("status") == "ok":
-            outcome = (out.get("result") or {}).get("outcome")
-            if outcome == "already_applied":
-                already += 1
-            else:
-                applied += 1
+        outcome = (out.get("result") or {}).get("outcome") if out.get("status") == "ok" else None
+        if outcome == "applied":
+            applied += 1
+            print(json.dumps({"id": rid, "state": latest[rid]["state"], "outcome": outcome}))
+        elif outcome == "already_applied":
+            already += 1
             print(json.dumps({"id": rid, "state": latest[rid]["state"], "outcome": outcome}))
         else:
             failed += 1
-            print(json.dumps({"id": rid, "status": "refused", "code": out.get("code"), "failed": out.get("failed"), "message": out.get("message")}), file=sys.stderr)
+            print(json.dumps({"id": rid, "status": "refused", "code": out.get("code"), "failed": out.get("failed"), "outcome": outcome}), file=sys.stderr)
 
-    print(json.dumps({"total": len(latest), "applied": applied, "already_applied": already, "failed": failed}))
-    return 0 if failed == 0 else 1
+    print(json.dumps({
+        "total": len(latest), "applied": applied, "already_applied": already,
+        "already_present": skipped_present, "corrupt": corrupt, "failed": failed,
+    }))
+    return 0 if failed == 0 and corrupt == 0 else 1
 
 
 if __name__ == "__main__":

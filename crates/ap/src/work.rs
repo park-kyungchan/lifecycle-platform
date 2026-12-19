@@ -123,6 +123,38 @@ pub fn check_suppression_window(starts_at: &str, until_at: &str) -> Result<(), F
     Ok(())
 }
 
+/// Resolve a unit's effective priority using `sql_next_units` order: wave -> intent -> 99.
+fn unit_priority(s: &mut impl System, store: Option<&str>, f: &Value) -> i64 {
+    if let Some(wk) = f["wave_ref"]["native_key"]
+        .as_str()
+        .filter(|t| !t.is_empty())
+        && let Ok(Some(w)) = store::at(store::get(s, store, "wave", wk), "wave")
+        && let Some(p) = w["priority"].as_i64()
+    {
+        return p;
+    }
+    if let Some(ik) = f["intent"]["native_key"].as_str().filter(|t| !t.is_empty()) {
+        if let Some(wnum) = f["wave"].as_i64()
+            && let Ok(waves) = store::search(s, store, "wave", vec![])
+            && let Some(p) = waves
+                .iter()
+                .find(|(_, wf)| {
+                    wf["intent"]["native_key"].as_str() == Some(ik)
+                        && wf["number"].as_i64() == Some(wnum)
+                })
+                .and_then(|(_, wf)| wf["priority"].as_i64())
+        {
+            return p;
+        }
+        if let Ok(Some(i)) = store::at(store::get(s, store, "intent", ik), "intent")
+            && let Some(p) = i["priority"].as_i64()
+        {
+            return p;
+        }
+    }
+    99
+}
+
 /// Query `sql_pace` on `work@56+` (`None` when the store predates `work@56`).
 #[allow(clippy::too_many_arguments)]
 pub fn pace_check(
@@ -1577,7 +1609,7 @@ impl Pass {
             if let Some(pool) = self.work.pacing_pool.clone() {
                 let intent = f["intent"]["native_key"].as_str();
                 let wave = f["wave_ref"]["native_key"].as_str();
-                let prio = f["priority"].as_i64().unwrap_or(1);
+                let prio = unit_priority(s, self.store(), f);
                 let base_cap = self.work.slots as i64;
                 if let Some((allowed, max_if, reason, until)) = pace_check(
                     s,

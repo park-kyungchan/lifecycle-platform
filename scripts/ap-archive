@@ -1025,6 +1025,15 @@ def should_record_live():
     return os.environ.get("AP_ARCHIVE_STATE", "") in ("", DEFAULT_STATE)
 
 
+def _bounded_req_id(prefix, rid, suffix=""):
+    cand = f"{prefix}{rid}{suffix}"
+    if len(cand) <= 64:
+        return cand
+    import hashlib as _hl
+    h = _hl.sha256(rid.encode("utf-8")).hexdigest()[:20]
+    return f"{prefix}{h}{suffix}"[:64]
+
+
 def record_offload_archive(rec):
     """Best-effort R36 live state recording of non-destructive pre-prune states as `watch` (client/agent ap-archive)."""
     if not should_record_live():
@@ -1034,7 +1043,7 @@ def record_offload_archive(rec):
     params = archive_params_from_rec(rec, include_post_prune=False)
     body = {
         "action_type": "record_offload_archive",
-        "request_id": f"{rec['id']}-rec-{rec['state']}",
+        "request_id": _bounded_req_id("ar-", rec["id"], f"-{rec['state'][:4]}"),
         "agent": "ap-archive",
         "session": "ap-archive",
         "role": "watch",
@@ -1052,12 +1061,39 @@ def ont_read(args, body):
     raise refuse(got if kind == "refused" else "store_unreadable")
 
 
+def ont_raw_envelope(args, body, role_env=None):
+    """Like ont(), but returns the full JSON envelope so callers can inspect schema.work.version without extra calls."""
+    env = {k: v for k, v in os.environ.items() if k != "ONT_ROLE"}
+    if role_env:
+        env["ONT_ROLE"] = role_env
+    try:
+        done = subprocess.run(["ont"] + args, input=dumps(body).encode(), stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, env=env, timeout=120)
+        v = json.loads(done.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return "unreadable", None
+    if not isinstance(v, dict):
+        return "unreadable", None
+    if v.get("status") == "refused" and isinstance(v.get("code"), str):
+        return "refused", v
+    if v.get("status") != "ok" or not isinstance(v.get("result"), dict):
+        return "unreadable", None
+    return "ok", v
+
+
 def find_word(key):
     """The owner word of the native key `key`: every page of `ont search` of `owner_word` (limit 1000), each row's
-    `id.native_key` compared with the key, then one `ont get` of that id. (id as the store answered it, its fields)."""
+    `id.native_key` compared with the key, then one `ont get` of that id. (id, fields, schema_ver)."""
     q, ids = {"object_type": "owner_word", "limit": 1000}, []
+    schema_ver = 0
     while True:
-        r = ont_read(["search"], q)
+        kind, env_v = ont_raw_envelope(["search"], q)
+        if kind != "ok":
+            raise refuse(env_v.get("code") if kind == "refused" else "store_unreadable")
+        sv = ((env_v.get("schema") or {}).get("work") or {}).get("version")
+        if isinstance(sv, int):
+            schema_ver = max(schema_ver, sv)
+        r = env_v["result"]
         objs = r.get("objects")
         if not isinstance(objs, list):
             raise refuse("store_unreadable")
@@ -1087,7 +1123,7 @@ def find_word(key):
         raise refuse("store_unreadable")
     fields = {k: (v.get("value") if isinstance(v, dict) and v.get("kind") == "value" else None)
               for k, v in obs[0]["fields"].items()}
-    return objs[0]["id"], fields
+    return objs[0]["id"], fields, schema_ver
 
 
 def target_of(rec):
@@ -1130,7 +1166,7 @@ def prune_body_56(rec, word_id, agent, session):
         params["unresolved_hold_count"] = len(rec["unresolved_holds"])
     elif isinstance(rec.get("unresolved_hold_count"), int):
         params["unresolved_hold_count"] = rec["unresolved_hold_count"]
-    return {"action_type": "prune_offload_archive", "request_id": f"{rec['id']}-prune", "agent": agent,
+    return {"action_type": "prune_offload_archive", "request_id": _bounded_req_id("", rec["id"], "-prune"), "agent": agent,
             "session": session, "role": "lead", "parameters": params}
 
 
@@ -1144,26 +1180,57 @@ def close_body_56(rec, word_id, agent, session):
         params["unresolved_hold_count"] = len(rec["unresolved_holds"])
     elif isinstance(rec.get("unresolved_hold_count"), int):
         params["unresolved_hold_count"] = rec["unresolved_hold_count"]
-    return {"action_type": "close_offload_archive", "request_id": f"{rec['id']}-close", "agent": agent,
+    return {"action_type": "close_offload_archive", "request_id": _bounded_req_id("", rec["id"], "-close"), "agent": agent,
             "session": session, "role": "lead", "parameters": params}
 
 
-def use_word(state, rec, session):
-    """R28: apply `<id>-prune` + `<id>-close` on work@56 (when AP_ARCHIVE_WORK56=1 or live default state),
-    falling back to `use_owner_word` on pre-56 stores."""
+def live_archive_state(rec):
+    """Read current offload_archive state + schema version via ont get; (state_or_None, schema_ver)."""
+    kind, env_v = ont_raw_envelope(["get"], {"id": archive_oid(rec)})
+    if kind != "ok":
+        sv = ((env_v.get("schema") or {}).get("work") or {}).get("version") if isinstance(env_v, dict) else 0
+        return None, sv if isinstance(sv, int) else 0
+    sv = ((env_v.get("schema") or {}).get("work") or {}).get("version")
+    sv = sv if isinstance(sv, int) else 0
+    objs = (env_v.get("result") or {}).get("objects") or []
+    if not objs:
+        return None, sv
+    head = objs[0].get("head")
+    obs = [ob for ob in objs[0].get("observations") or [] if isinstance(ob, dict) and ob.get("revision") == head]
+    if not obs:
+        return None, sv
+    st = ((obs[0].get("fields") or {}).get("state") or {}).get("value")
+    return st if isinstance(st, str) else None, sv
+
+
+def use_word(state, rec, session, schema_ver=None):
+    """R28: apply `<id>-prune` + `<id>-close` on work@56+ (detected from live store schema version),
+    skipping prune if backfilled archive is already `pruned`; falling back to `use_owner_word` on pre-56 stores."""
     word_id = rec.get("owner_word")
     if not isinstance(word_id, dict):
         raise fail("word_use_refused", rec)
-    use_56 = os.environ.get("AP_ARCHIVE_WORK56") == "1" or (
-        os.environ.get("AP_ARCHIVE_WORK56") != "0" and should_record_live()
-    )
+    use_56 = os.environ.get("AP_ARCHIVE_WORK56") == "1"
+    live_st = None
+    if os.environ.get("AP_ARCHIVE_WORK56") == "0":
+        use_56 = False
+    elif schema_ver is not None:
+        use_56 = schema_ver >= 56
+    elif not use_56:
+        # do_close path: only probe when should_record_live() so pre-56 fake tests make zero extra calls.
+        if should_record_live():
+            live_st, sv = live_archive_state(rec)
+            use_56 = sv >= 56
     if use_56:
-        k1, g1 = ont(["action", "apply", "--client", rec["client"]], prune_body_56(rec, word_id, rec["agent"], session))
-        if k1 != "ok" or g1.get("outcome") not in ("applied", "already_applied"):
-            raise fail("word_use_refused", rec)
-        k2, g2 = ont(["action", "apply", "--client", rec["client"]], close_body_56(rec, word_id, rec["agent"], session))
-        if k2 != "ok" or g2.get("outcome") not in ("applied", "already_applied"):
-            raise fail("word_use_refused", rec)
+        if live_st is None and should_record_live():
+            live_st, _ = live_archive_state(rec)
+        if live_st != "closed":
+            if live_st != "pruned":
+                k1, g1 = ont(["action", "apply", "--client", rec["client"]], prune_body_56(rec, word_id, rec["agent"], session))
+                if k1 != "ok" or g1.get("outcome") not in ("applied", "already_applied"):
+                    raise fail("word_use_refused", rec)
+            k2, g2 = ont(["action", "apply", "--client", rec["client"]], close_body_56(rec, word_id, rec["agent"], session))
+            if k2 != "ok" or g2.get("outcome") not in ("applied", "already_applied"):
+                raise fail("word_use_refused", rec)
     else:
         kind, got = ont(["action", "apply", "--client", rec["client"]], use_body(rec, word_id, rec["agent"], session))
         if kind != "ok" or got.get("outcome") not in ("applied", "already_applied"):
@@ -1490,15 +1557,22 @@ def do_prune(rid, opts):
         rec_work = rec.get("work_root")
         if not isinstance(rec_work, str) or not rec_work or os.path.abspath(rec_work) != work_root():
             raise refuse("work_root_differs")
-    word_id, fields = find_word(opts["--owner-word"])
+    word_id, fields, schema_ver = find_word(opts["--owner-word"])
     if fields.get("status") != "granted":
         raise refuse("word_not_granted")
     if fields.get("act_class") != "deletion":
         raise refuse("word_other_act")
     if fields.get("target") != target_of(rec):
         raise refuse("word_other_target")
-    result = ont_read(["action", "validate", "--client", opts["--client"]],
-                      use_body(rec, word_id, opts["--agent"], opts["--session"]))
+    use_56_val = os.environ.get("AP_ARCHIVE_WORK56") == "1" or (
+        os.environ.get("AP_ARCHIVE_WORK56") != "0" and schema_ver >= 56
+    )
+    val_body = (
+        prune_body_56(dict(rec, client=opts["--client"]), word_id, opts["--agent"], opts["--session"])
+        if use_56_val
+        else use_body(rec, word_id, opts["--agent"], opts["--session"])
+    )
+    result = ont_read(["action", "validate", "--client", opts["--client"]], val_body)
     if result.get("valid") is not True:
         raise refuse(first_failed(result))
     counts = {"deleted": 0, "kept_changed": 0, "kept_open": 0, "kept_with_session": 0, "already_absent": 0,
@@ -1522,7 +1596,7 @@ def do_prune(rid, opts):
             prune_session(key, rs, counts)
     new = dict(rec, state="pruned", **counts, client=opts["--client"], agent=opts["--agent"], owner_word=word_id)
     state.append(new)
-    return use_word(state, new, opts["--session"])
+    return use_word(state, new, opts["--session"], schema_ver=schema_ver)
 
 
 def do_close(rid, opts):
@@ -2175,15 +2249,22 @@ def do_prune_rebuildable(rid, opts):
         raise refuse("record_not_planned")
     root_rel = rel(os.path.abspath(rec_work))
     groups = rebuildable_dirs_of(rec, rows, root_rel)
-    word_id, fields = find_word(opts["--owner-word"])
+    word_id, fields, schema_ver = find_word(opts["--owner-word"])
     if fields.get("status") != "granted":
         raise refuse("word_not_granted")
     if fields.get("act_class") != "deletion":
         raise refuse("word_other_act")
     if fields.get("target") != target_of(rec):
         raise refuse("word_other_target")
-    result = ont_read(["action", "validate", "--client", opts["--client"]],
-                      use_body(rec, word_id, opts["--agent"], opts["--session"]))
+    use_56_val = os.environ.get("AP_ARCHIVE_WORK56") == "1" or (
+        os.environ.get("AP_ARCHIVE_WORK56") != "0" and schema_ver >= 56
+    )
+    val_body = (
+        prune_body_56(dict(rec, client=opts["--client"]), word_id, opts["--agent"], opts["--session"])
+        if use_56_val
+        else use_body(rec, word_id, opts["--agent"], opts["--session"])
+    )
+    result = ont_read(["action", "validate", "--client", opts["--client"]], val_body)
     if result.get("valid") is not True:
         raise refuse(first_failed(result))
     counts = {"deleted": 0, "kept_changed": 0, "kept_open": 0, "kept_with_session": 0, "already_absent": 0,
@@ -2259,7 +2340,7 @@ def do_prune_rebuildable(rid, opts):
         effect_occurred = effect_occurred or counts["deleted"] > 0 or dirs_removed > 0
     new = dict(rec, state="pruned", **counts, client=opts["--client"], agent=opts["--agent"], owner_word=word_id)
     state.append(new)
-    return use_word(state, new, opts["--session"])
+    return use_word(state, new, opts["--session"], schema_ver=schema_ver)
 
 
 # ---- recurring cold-offload classes (upload-only, R5) ----
