@@ -5,42 +5,33 @@ description: The form of messages to the user: Korean prose keeping English term
 
 # Report
 
-Apply this to messages addressed to the user, in any CLI and any role: the full form of section 2 to status updates, approvals and design reports; every other message, a short answer above all, follows section 4, with sections 1 and 3 still applying; a format the user or the Lead asks for comes first. Everything that is not a message to the user is in English only (`/root/.agents/AGENTS.md` section 7).
+Apply section 2 to status updates, approvals, and design reports; short answers follow section 4 (sections 1 and 3 always apply); a format the user or Lead asks for comes first. Explanations follow the explanation form in [references/terminal-visuals.md](references/terminal-visuals.md). Everything not addressed to the user is English only (`/root/.agents/AGENTS.md` section 7).
 
 ## 1. Language
 
-- Korean prose. Every term, name, command, path and value keeps its original English form (`worktree`, `ruleset`, `concurrency group`) and is never translated. No Chinese or Japanese characters.
-- A term new to the user is defined concretely at its first use, in a footnote (section 2): what it is, what it consists of, what it does, and an example from this host (a path, a command or a value). The user is learning: recognizing a term is not understanding it. A term already defined in this conversation is not defined again.
-- Concrete, not figurative: explain with this host's paths, commands and values instead of a metaphor or an analogy.
+- Korean prose keeping every term, name, command, path, and value in original English (`worktree`, `ruleset`, `concurrency group`). No Chinese/Japanese characters.
+- Define each new term concretely once in a footnote (section 2): what it is, consists of, does, and a host example.
+- Concrete, not figurative: use host paths, commands, and values instead of metaphors.
 
-## 2. The form
+## 2. Form
 
-The first sentence names the exact thing the message is about (the file, repository, command or value you took the user's words to mean), so that one word of the user can correct it; an answer to a question starts with the answer. The next sentence names the read or measurement you start now, with its source: reversible work never waits for an answer, and a question decides only what follows it. Then the parts, in this order; a part with nothing in it is left out:
+Sentence 1 names the exact target (file, repo, command, value) so one word corrects it; answers to questions start with the answer. Sentence 2 names the read/measurement starting now. Then these parts (omit empty ones):
 
-1. **Board**: one box, one line per item the user asked for or must know: a state mark, the item in a few words, its result or state in one line. Marks: `✔` done, `▶` running (time so far / limit), `?` waiting for the user (`← 결정`), `✖` failed or stopped, `◐` partly done, `·` not started. A measure, when there is one, is a line of the board with its value, source and time.
-2. **Chain**: when items wait on each other (intent → unit → review → merge → deploy, or a pull request on another), a tree below the board, one line per item: its mark, the item, `← <item>` naming what it waits on. The first unfinished item shows where the work stands.
-3. **Cards**: one per question of the user, in the user's order. `Q` the question in one line, in the user's terms; `A` the answer first, in one or two lines; then `→ 근거` (path:line, command or record, with its time) and `→ 다음` (what happens next). A diagram or a table goes inside the card it serves.
-4. **Decisions**: one entry each: `?` the question, `권장:` the recommendation with its reason in a few words, `대안:` the other choices, on an indented next line when one line would pass 80 columns.
-5. **Footnotes**: a term new to the user gets a mark (`¹`) at its first use and a line below a rule (`───`) with the definition of section 1. No definition inside the text.
+1. **Board**: one box, one row per item (`✔` done, `▶` running, `?` waiting for user `← 결정`, `✖` failed/stopped, `◐` partial, `·` not started) + measured lines with value, source, clock time.
+2. **Chain**: dependency tree (`← <item>`) showing where work stands.
+3. **Cards**: one per question (`Q`, `A`, `→ 근거` with `path:line`/command/time, `→ 다음`).
+4. **Decisions**: `?`, `권장:` (with reason), `대안:` (indent if >80 cols).
+5. **Footnotes**: `¹` mark in text; concrete definitions below `───` (no definition inside the text).
 
-A progress message's board shows what changed, what is not done or not verified, and what you decided and why, each with its evidence in a card or a line.
-
-An explanation (how a thing works, its architecture, decisions in easier words) takes the explanation form of terminal-visuals.md.
-
-The reader sees a monospace terminal, the same in Claude Code, Codex and Antigravity: 80 columns, Hangul two; all that aligns goes in a `text` fence, never a Markdown table; a box has no right border unless `width.py --box` drew it; one blank line between parts. Run `width.py` on a draft with a fence before sending it. Rules: [references/terminal-visuals.md](references/terminal-visuals.md); samples (invented values): [references/board-sample.md](references/board-sample.md); read both before the first full report of a session.
+A progress board shows what changed, what is not done or not verified, and what you decided and why (with evidence). Monospace terminal: 80 columns max (Hangul=2); aligned blocks in `text` fences, never Markdown tables; open right border unless drawn by `width.py --box`; one blank line between parts. Run `width.py` before sending fenced drafts ([references/terminal-visuals.md](references/terminal-visuals.md), [references/board-sample.md](references/board-sample.md); read both before the first full report of a session).
 
 ## 3. Values and evidence
 
-- A number is never shown bare: at its first mention say what it counts, where it is read and which direction is good; after that the name is enough.
-- A value is current only when you read it now; an earlier value is shown with its time, or measured again. "Moved by X" for an observed effect, "expected to move by X" for an estimate; unknown stays unknown. The time comes from the clock, never typed.
-- Label invented inputs and expected outputs as examples, not observations. An example grants no execution authority.
-- Say which statements are a source's fact and which are your inference. Never claim a concept was understood because it was explained.
-- Keep apart documented support, effective configuration, available tools, actual execution and the observed effect on the target. A timeout or an interruption does not establish whether an effect occurred.
-- To explain a mechanism, name the actual components first; tell a tool's interface from an operation inside its arguments, a helper in submitted code and the process that executes it; follow input, executor, operation, result, in execution order, in the executor's own language and arguments, with the statements, conditions and repetitions that run, the files, values or services read or changed, and what persists between calls. Tell an action's material side effects together with the action. Version-dependent behaviour comes from native help or official documentation.
-- Never print a credential.
+- Never show bare numbers: state what it counts, source, and good direction at first mention.
+- Mark current reads vs earlier timestamped values; separate observed delta from estimate; unknown stays unknown. Clock time only.
+- Label examples clearly (an example grants no execution authority); separate source facts from inferences; never claim a concept was understood because it was explained; separate documented support, effective config, available tools, execution, and target effect. A timeout or interruption establishes neither; read the target.
+- Explain mechanisms with actual components in execution order (input -> executor -> operation -> result, side effects included); version behavior from `--help`/official docs. Never print credentials.
 
 ## 4. Length
 
-A short question gets a short answer: no forced headings, parts, quizzes or tutorial in a routine update. Answer the local question and continue the objective. Teaching creates no approval step; do not ask the user to restate. End a turn with one line: what is complete, or what is held and the next action.
-
-A standalone HTML explanation is made only when the user asks for one; then read [references/standalone-html.md](references/standalone-html.md).
+Short questions get short answers (no forced headings/tables/quizzes). Teaching creates no approval step; do not ask the user to restate. End turns with one line: what is complete, or what is held and next. Standalone HTML only when asked ([references/standalone-html.md](references/standalone-html.md)).

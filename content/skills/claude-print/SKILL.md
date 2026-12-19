@@ -5,14 +5,10 @@ description: One headless Claude Code run from Antigravity or Codex ("claude -p"
 
 # claude-print
 
-One prompt, one non-interactive `claude -p` run. Unit stages use `ap run`; routine work uses helium in AGY.
+One non-interactive `claude -p` run (unit stages use `ap run`; routine work uses `agy`).
 
-1. **Route.** Run `scripts/claude-pick --task <review|lookup|check|design|arch> [--effort <level>] [--floor <frac>] [--allow-non-review] [--account <label|home>]`.
-   - Default policy reserves Claude for `review`; use `agy-print` (`neon`/`carbon`) for Corpus SSoT deep designs and plans. Non-review tasks require `--allow-non-review` at the owner's direction.
-   - Task class selects tier and effort separately: `lookup` (light tier, low), `check` (primary tier, medium), `review` and `design` (primary tier, high), `arch` (primary tier, top effort).
-   - `review`, `design` and `arch` always use the primary tier. Excludes `api_key_accounts` (batch hold `act-rq-5803d722`). Stops (`exhausted`, exit 3) at or below `--floor` / `CLAUDE_PICK_MIN_WEEKLY` (default `0.0`, pool exhaustion only) or when quota is unreadable (auto or named `--account`).
-2. **Run** from a scratch dir with prompt on stdin, in background:
+1. **Route**: `scripts/claude-pick --task <review|lookup|check|design|arch> [--effort <level>] [--floor <frac>] [--allow-non-review] [--account <label|home>]`. Default policy reserves Claude for `review`; non-review tasks need `--allow-non-review` **and** explicit owner direction in this task (policy: Claude review-only). Excludes `api_key_accounts` (hold `act-rq-5803d722`); stops (`exhausted`, exit 3) at/below floor (default `0.0`) or unreadable quota.
+2. **Run** (background, stdin prompt, scratch dir):
    `CLAUDE_CONFIG_DIR=<home> timeout <s> claude -p --model <model> --effort <effort> --permission-mode plan --allowedTools "Read,Bash" < prompt.md > out.md 2> run.err`
-   Stdout buffers until exit (0 bytes while running is normal). Never switch model silently after failure. No repo or store writes unless asked.
-3. **Prompt** (English): goal, exact file paths and line ranges (never scan all repos), deliverable format with `path:line` citations, zero filler; never print credentials, tokens, cookies or student names.
-4. **Report.** Read the output file, verify the deciding claim against source, store or CI, then report task, model, effort, account, duration and answer.
+   Stdout buffers until exit (0 bytes while running is normal). Never silently swap models after failure. No repo/store writes unless asked.
+3. **Prompt & report**: English prompt with exact `path:line` ranges (never scan all repos; zero filler; deliverable cites `path:line`; zero creds/tokens/cookies/student names); verify deciding claim against source/store/CI, report task/model/effort/account/duration/answer.

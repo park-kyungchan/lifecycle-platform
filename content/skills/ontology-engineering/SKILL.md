@@ -5,25 +5,17 @@ description: Loads when a design adds or changes a recurring decision, or an obj
 
 # Ontology engineering
 
-A method for a recurring decision, on this host's Ontology engine (`ontology/work.schema.json`). Palantir's Ontology only, never OWL or RDF. The corpus is `/root/workspace/external/reference-docs/palantir/`; the engine specs are `engine/specs/ont/`.
+Palantir's Ontology only (never OWL/RDF) for `ontology/work.schema.json`. Corpus: `/root/workspace/external/reference-docs/palantir/`; engine specs: `engine/specs/ont/`.
 
 ## Method
 
-1. **Name the decision**: what is decided, by whom, how often, from which real case. No case, no decision.
-2. **Split it in four**: the data it reads, the logic that judges, the action that changes the world, and the security of who may act (`palantir/docs/foundry/architecture-center/ontology-system.md:13`).
-3. **Ask if it is Ontology at all.** It must change in the world and be decided again and again. A one-time act, a rule of conduct, or a fact the hosting service owns stays text or stays outside; answer `construct=none`.
-4. **Choose the construct** by the tables in [references/decision-tables.md](references/decision-tables.md), in their order: entity or event, links, who applies an action, criteria that hold an invariant. Take the first row that fits; each row gives its corpus range and engine clause.
-5. **Check the eight anti-patterns** in [references/anti-patterns.md](references/anti-patterns.md).
-6. **Settle a conflict by the order of the principles** (`palantir/docs/foundry/ontology/ontology-best-practices.md:39-47`): domain, no repetition, extension, composition. Naming and security are held at every step.
-7. **Validate** by plan (`ont schema plan`), by scenario (`ont scenario`) and by drill: real questions answered from the Ontology alone (`palantir/docs/foundry/ontology/ontology-design-validation.md:15-118`).
-8. **Present** the change in [references/proposal-form.md](references/proposal-form.md), ending in its answer line. Install after the user accepts in a typed message.
+1. **Name the decision** (what, who, cadence, real case; no case, no decision).
+2. **Split in four**: Data, Logic, Action, Security (`palantir/docs/foundry/architecture-center/ontology-system.md:13`).
+3. **Ask if Ontology at all**: must change in the world and recur; a one-time act, rule of conduct, or fact the hosting service owns stays text or outside (`construct=none`).
+4. **Pick construct** from [references/decision-tables.md](references/decision-tables.md) in order; first fitting row wins.
+5. **Check eight anti-patterns**: [references/anti-patterns.md](references/anti-patterns.md).
+6. **Settle conflicts** (`palantir/docs/foundry/ontology/ontology-best-practices.md:39-47`): domain -> no repetition -> extension -> composition (naming & security always held).
+7. **Validate**: `ont schema plan`, `ont scenario`, and drill (`palantir/docs/foundry/ontology/ontology-design-validation.md:15-118`).
+8. **Present** via [references/proposal-form.md](references/proposal-form.md), ending in its answer line; install after typed user acceptance.
 
-Translate with [references/engine-map.md](references/engine-map.md). A decision it marks `absent` is a finding, not a workaround.
-
-## Where things are
-
-| What | Where |
-| --- | --- |
-| Corpus start | `/root/workspace/external/reference-docs/palantir/START.md` |
-| Search the corpus | `python3 -I -B /root/workspace/external/reference-docs/tools/find.py <words>` |
-| Engine specs | `git -C /root/workspace/platforms/lifecycle-platform show origin/main:engine/specs/ont/<file>` |
+Translate via [references/engine-map.md](references/engine-map.md) (`absent` = finding, not workaround). Corpus start: `/root/workspace/external/reference-docs/palantir/START.md`; search: `python3 -I -B /root/workspace/external/reference-docs/tools/find.py <words>`; specs: `git -C /root/workspace/platforms/lifecycle-platform show origin/main:engine/specs/ont/<file>`.

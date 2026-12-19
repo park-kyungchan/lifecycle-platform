@@ -81,7 +81,7 @@ herdr agent get <name>
 herdr agent read <name> --source recent-unwrapped --lines 120
 ```
 
-- `agent prompt` sends bracketed paste + Enter; rejects blocked agents with `agent_blocked` (`CONCURRENT-WORK.md` section 5).
+- `agent prompt` sends bracketed paste + Enter; rejects blocked agents with `agent_blocked` (`CONCURRENT-WORK.md` section 4).
 - `--wait` requires observed `working`/`blocked` activity within 5s from non-working state (`agent_prompt_stalled` otherwise) and waits for settled `idle`/`done`/`blocked` (don't repeat defaults in `--until`). Without `--timeout`, wait is indefinite.
 - Wait tracks lifecycle, not individual turns. On timeout/stall/blocked, inspect `agent get`/`read` before deciding; never blindly re-submit.
 
