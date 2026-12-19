@@ -3501,3 +3501,17 @@ Version 54 adds G1 review lineage enforcement and additive telemetry hooks prior
 - `run` gains optional `trace_id` (`string`, `max_bytes: 128`); `start_run` gains optional `trace_id`; `record_session` gains optional `effort` (`string`, `max_bytes: 20`), `settled_usd_micros` (`integer`), and `trace_id` (`string`, `max_bytes: 128`); `extend_session` gains optional `effort` (`string`, `max_bytes: 20`) and `settled_usd_micros` (`integer`), each mapped in its rule.
 - `sql_cost_by_role` compares against `substr(:since, 1, 10)` and `substr(:until, 1, 10)` so both `YYYY-MM-DD` and RFC3339 timestamps evaluate identically on SQLite and PostgreSQL.
 - `ontology/migrate` knows version 54 (`HIGHEST = 54`, `54: empty_step`); `53 54` carries nothing and `54 55` exits 2 (`unknown_pair`). `ontology/rehearsal.sh` installs `work@54` and ends with `v54 ont-sql rehearsal: ok`.
+
+## Version 55: Carbon+Opus-trimmed AP Orchestrator v2 additive migration
+
+Version 54 remains pinned at `2afe3861:ontology/work.schema.json`, sha256 `e9a3afec9febe1aa7c6025a379adb2b783059dba34561d87942a4d6689c2848e`.
+Version 55 adds strictly additive, non-breaking fields, criteria, and read-only SQL functions under verified owner Option B order `act-rq-d62e2914460b49ba2e18ea0ebc40d0d2` (zero `orchestration_plan` event object, zero new single-property setter actions):
+
+- Value types: `request_lane`, `wave_constraint_state`, `automation_rule_mode`.
+- `request.lane` (optional, folded into `record_request` and `route_request`).
+- `wave.{partition_key, constraint_state}` (optional, folded into `open_wave`, `take_wave`, and `block_wave`).
+- `automation_rule.{depends_on_rule, partition_key, paused_reason, auto_paused_at, mode}` (optional, folded into `upsert_automation_rule`, with `depends_on_rule` typed as `{"ref": "automation_rule"}`). Adds `submission_criteria` `self_dependency_forbidden`, `cooldown_negative`, `depends_on_rule_unknown`, and `mode_enabled_mismatch` (checked when `$mode` is supplied; checking stored `$automation_rule.mode` when `$mode` is omitted is tracked as a follow-up) on `upsert_automation_rule`. When `mode` is `active` it supersedes any prior `paused_reason`/`auto_paused_at` text (`paused_reason=""` blanks the text).
+- `install.{duration_seconds, deliver_wait_seconds, build_seconds}` (optional integers, folded into `close_install`, with `duration_negative` submission criterion rejecting negative values).
+- `withdraw_question.submission_criteria` adds `user_question_cannot_be_withdrawn` rejecting withdrawal when `$question.to == "user"` (Opus `PRE-01`).
+- Read-only SQL functions `sql_forest_brief()` and `sql_orchestrator_queue()` (no raw PG views), added alphabetically to `grants[0]`, `lead`, `rule`, `dispatch`, and `watch`.
+- `ontology/migrate` knows version 55 (`HIGHEST = 55`, `55: empty_step`); `54 55` carries nothing and `55 56` exits 2 (`unknown_pair`). `ontology/rehearsal.sh` installs `work@55` and ends with `v55 ont-sql rehearsal: ok`.

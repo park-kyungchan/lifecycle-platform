@@ -1,6 +1,6 @@
 # Using the Ontology work store
 
-Query work state or write as Lead. Store: `/var/lib/ontology-platform/ont/v2/` (`work.sqlite`, `academy_memory.sqlite`).
+Query/write work state as Lead. Store: `/var/lib/ontology-platform/ont/v2/`.
 
 ## 1. Roles
 
@@ -29,12 +29,12 @@ printf '{"id":{"object_type":"intent","namespace":{"instance":"vps://palantirkc"
 
 - Zero-arg views: `installs`, `requests_unrouted`, `intents_open`, `units_live`, `runs_running`, `findings_open`, `holds_on_work`, `principles`, `bottlenecks`, `credit_pools`, `eval_runs`, `merge_queue`.
 - Views with args: `requests_by_topic` (`topic`), `criteria_of_intent` (`intent`), `units_of_intent` (`intent`), `waves_of_intent` (`intent`), `reviews_of_unit` (`unit`), `runs_of_unit` (`unit`), `wave_handover` (`selector`).
-- Functions (`ont fn <name>`): `horizon`, `cost`, `flow`, `share`; SQL `sql_cost_by_role`, `sql_unit_trace`, `sql_check_host`, `sql_open_sessions`, `sql_merge_clearance`, `sql_stop_disposition`, `sql_route_model`, `sql_units_owing_use`, `sql_work_brief`, `sql_waste`, `sql_owner_words`, `sql_relevels`, `sql_merge_queue`, `sql_merge_flow`, `sql_ci_flow`, `sql_wave_brief`, `sql_wave_result`, `sql_open_questions`, `sql_wave_exceptions`, `sql_next_units`, `sql_handover_bytes`, `sql_list_size`, `sql_list_widest`, `sql_wave_cap_room`, `sql_wave_key`, `sql_wave_paths_overlap`, `sql_write_set_overlap`, `sql_design_depth`, `sql_design_depth_level`, `sql_design_forest`, `sql_design_amendments`, `sql_design_ledger`, `sql_first_units_valid`, `sql_pass_outcome_of`, `sql_service_health`.
+- Functions (`ont fn <name>`): `horizon`, `cost`, `flow`, `share`; SQL `sql_cost_by_role`, `sql_unit_trace`, `sql_check_host`, `sql_open_sessions`, `sql_merge_clearance`, `sql_stop_disposition`, `sql_route_model`, `sql_units_owing_use`, `sql_work_brief`, `sql_waste`, `sql_owner_words`, `sql_relevels`, `sql_merge_queue`, `sql_merge_flow`, `sql_ci_flow`, `sql_wave_brief`, `sql_wave_result`, `sql_open_questions`, `sql_wave_exceptions`, `sql_next_units`, `sql_handover_bytes`, `sql_list_size`, `sql_list_widest`, `sql_wave_cap_room`, `sql_wave_key`, `sql_wave_paths_overlap`, `sql_write_set_overlap`, `sql_design_depth`, `sql_design_depth_level`, `sql_design_forest`, `sql_design_amendments`, `sql_design_ledger`, `sql_first_units_valid`, `sql_pass_outcome_of`, `sql_service_health`, `sql_forest_brief`, `sql_orchestrator_queue`.
 - Output: `search`/`around` `result.objects[].head.fields.<p>.value`; `get` `observations[]`; `render` `markdown`,`rows`,`truncated`. Check `basis.qualified`; loop `continuation` until null.
 
 ## 3. Ids
 
-Full Id: `{"object_type","namespace":{"instance":"vps://palantirkc","account":"root"},"native_key"}`. Ref filters/action params take full Ids; view args/`ap` take native keys. Lead picks intent/unit/finding/principle keys; requests/holds auto-generate.
+Full Id: `{"object_type","namespace":{"instance":"vps://palantirkc","account":"root"},"native_key"}`. Refs take full Ids; view args/`ap` take keys.
 
 ## 4. The Lead's writes
 

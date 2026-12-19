@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fast ont-sql v54 schema rehearsal for ontology/work.schema.json.
+# Fast ont-sql v55 schema rehearsal for ontology/work.schema.json.
 # Usage: bash ontology/rehearsal.sh /path/to/ont
 set -euo pipefail
 [[ $# == 1 ]] || { echo 'usage: rehearsal.sh /path/to/ont' >&2; exit 2; }
@@ -75,7 +75,7 @@ def created(res, kind):
     return next(e["id"] for e in res["edits"] if e["id"]["object_type"] == kind and e["change"] == "initial")
 
 
-# 1. Seed roles.json from deploy/roles.json and install work@54 into the fresh ont-sql store.
+# 1. Seed roles.json from deploy/roles.json and install work@55 into the fresh ont-sql store.
 roles_doc = json.loads(ROLES_SRC.read_text(encoding="utf-8"))["principals"]
 assert roles_doc["uid:970"] == ["rule"] and "rule" not in roles_doc["uid:0"], roles_doc
 all_roles = sorted(set(roles_doc["uid:0"]) | {"rule"})
@@ -86,12 +86,12 @@ if os.geteuid() != 0:
 (STORE / "roles.json").chmod(0o644)
 
 schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
-assert schema["version"] == 54, schema["version"]
+assert schema["version"] == 55, schema["version"]
 inst = ok(["schema", "install", str(SCHEMA)])
-assert inst["result"]["domain"] == "work" and inst["result"]["version"] == 54 and (STORE / "work.sqlite").is_file(), inst
+assert inst["result"]["domain"] == "work" and inst["result"]["version"] == 55 and (STORE / "work.sqlite").is_file(), inst
 
 desc = ok(["describe"])
-assert desc["schema"]["work"]["version"] == 54
+assert desc["schema"]["work"]["version"] == 55
 assert len(desc["result"]["object_types"]) == len(schema["object_types"])
 assert len(desc["result"]["action_types"]) == len(schema["action_types"])
 
@@ -760,26 +760,30 @@ apply("add_unit", "w-unit", {"unit": oid("unit", "w-u1"), "lane": "objective", "
 apply("add_unit", "w-unit-other", {"unit": oid("unit", "w-u2"), "lane": "objective", "class": "plain", "intent": intent_w,
                                    "objective": "A unit of another wave.", "wave": 4})
 
-q_user, q_lead, q_gone = oid("question", "w-q-user"), oid("question", "w-q-lead"), oid("question", "w-q-gone")
+q_user, q_lead, q_gone, q_parked = oid("question", "w-q-user"), oid("question", "w-q-lead"), oid("question", "w-q-gone"), oid("question", "w-q-parked-ok")
 apply("ask_question", "w-ask-user", {"question": q_user, "intent": intent_w, "wave": wave, "from": "rehearsal-lead", "to": "user",
                                      "class": "decision", "text": "Ship wave 3a today?", "default_answer": "No.", "due_at": utc(NOW + 600)})
 apply("ask_question", "w-ask-lead", {"question": q_lead, "wave": wave, "unit": oid("unit", "w-u1"), "from": "rehearsal-lead",
                                      "to": "design_lead", "class": "clarification", "text": "Which heading binds?"})
-apply("ask_question", "w-ask-gone", {"question": q_gone, "wave": wave, "from": "rehearsal-lead", "to": "user", "class": "parked_act",
-                                     "text": "Lift the hold?", "command": "ap unit run w-u1", "readback": "ap status", "undo": "ap unit defer w-u1"})
+apply("ask_question", "w-ask-gone", {"question": q_gone, "wave": wave, "from": "rehearsal-lead", "to": "design_lead", "class": "clarification",
+                                     "text": "Lift the hold?"})
+apply("ask_question", "w-ask-parked-ok", {"question": q_parked, "wave": wave, "from": "rehearsal-lead", "to": "user", "class": "parked_act",
+                                          "text": "Lift the hold?", "command": "ap unit run w-u1", "readback": "ap status", "undo": "ap unit defer w-u1"})
 lead_refused("ask_question", "w-ask-parked", {"question": oid("question", "w-q-parked"), "from": "rehearsal-lead", "to": "user",
                                               "class": "parked_act", "text": "Run it?"}, "parked_act_unnamed")
 lead_refused("ask_question", "w-ask-nowave", {"question": oid("question", "w-q-nowave"), "wave": oid("wave", "absent"),
                                               "from": "rehearsal-lead", "to": "user", "class": "reminder", "text": "Remember."}, "wave_unknown")
 qs = fn("sql_open_questions", {}, None)
-assert [r["question"] for r in qs] == ["w-q-user", "w-q-lead", "w-q-gone"], qs
+assert [r["question"] for r in qs] == ["w-q-user", "w-q-lead", "w-q-gone", "w-q-parked-ok"], qs
 assert qs[0]["to"] == "user" and qs[0]["from"] == "rehearsal-lead" and qs[0]["wave_key"] == "rehearsal-3a", qs
-assert [r["question"] for r in fn("sql_open_questions", {"to": "design_lead"}, "dispatch")] == ["w-q-lead"]
+assert [r["question"] for r in fn("sql_open_questions", {"to": "design_lead"}, "dispatch")] == ["w-q-lead", "w-q-gone"]
 assert fn("sql_open_questions", {"wave": "absent"}, None) == []
 
+lead_refused("withdraw_question", "w-withdraw-user", {"question": q_user, "reason": "Try withdraw.", "session": "rehearsal-lead"}, "user_question_cannot_be_withdrawn")
 lead_refused("answer_question", "w-answer-noword", {"question": q_user, "answer": "Yes."}, "by_not_the_users_word")
 yes_word = created(apply("record_request", "w-yes", dict(req_p, kind="answer", words="Yes, ship it.")), "request")
 apply("answer_question", "w-answer-user", {"question": q_user, "answer": "Yes.", "by": yes_word})
+apply("answer_question", "w-answer-parked-ok", {"question": q_parked, "answer": "Yes.", "by": yes_word})
 lead_refused("answer_question", "w-answer-nosession", {"question": q_lead, "answer": "The second."}, "session_missing")
 apply("answer_question", "w-answer-lead", {"question": q_lead, "answer": "The second.", "session": "rehearsal-design"})
 apply("withdraw_question", "w-withdraw", {"question": q_gone, "reason": "No hold any more.", "session": "rehearsal-lead"})
@@ -811,8 +815,8 @@ lead_refused("take_wave", "w-take-done", {"wave": wave, "intent": intent_w, "ses
 w = fields(wave)
 assert w["state"] == "done" and w["lead_lease_until"] == w["ended_at"] and w["end_reason"] == "Wave 3a ended.", w
 result = fn("sql_wave_result", {"wave": "rehearsal-3a"}, None)
-assert [r["kind"] for r in result] == ["decision", "question", "question", "question", "unit", "wave"], result
-assert {r["key"] for r in result} == {"w-d1", "w-q-user", "w-q-lead", "w-q-gone", "w-u1", "rehearsal-3a"}, result
+assert [r["kind"] for r in result] == ["decision", "question", "question", "question", "question", "unit", "wave"], result
+assert {r["key"] for r in result} == {"w-d1", "w-q-user", "w-q-parked-ok", "w-q-lead", "w-q-gone", "w-u1", "rehearsal-3a"}, result
 assert next(r for r in result if r["kind"] == "wave")["state"] == "done", result
 
 # The additive properties: intent.priority by amend_intent_metadata, credit_pool pacing and floors by upsert_credit_pool.
@@ -1048,7 +1052,47 @@ def before_54(s):
     return b
 
 
-schema_53 = before_54(schema)
+def before_55(s):
+    b = json.loads(json.dumps(s))
+    b["version"] = 54
+    for vt in ("request_lane", "wave_constraint_state", "automation_rule_mode"):
+        b["value_types"].pop(vt, None)
+    b["object_types"]["request"]["properties"].pop("lane", None)
+    for act_name in ("record_request", "route_request"):
+        b["action_types"][act_name]["parameters"].pop("lane", None)
+        b["action_types"][act_name]["rules"][0]["set"].pop("lane", None)
+    for prop in ("partition_key", "constraint_state"):
+        b["object_types"]["wave"]["properties"].pop(prop, None)
+        for act_name in ("open_wave", "take_wave", "block_wave"):
+            b["action_types"][act_name]["parameters"].pop(prop, None)
+            b["action_types"][act_name]["rules"][0]["set"].pop(prop, None)
+    for prop in ("depends_on_rule", "partition_key", "paused_reason", "auto_paused_at", "mode"):
+        b["object_types"]["automation_rule"]["properties"].pop(prop, None)
+        b["action_types"]["upsert_automation_rule"]["parameters"].pop(prop, None)
+        b["action_types"]["upsert_automation_rule"]["rules"][0]["set"].pop(prop, None)
+    b["action_types"]["upsert_automation_rule"]["description"] = "Create or update a declarative Palantir Automate rule."
+    b["action_types"]["upsert_automation_rule"]["submission_criteria"] = []
+    for prop in ("duration_seconds", "deliver_wait_seconds", "build_seconds"):
+        b["object_types"]["install"]["properties"].pop(prop, None)
+        b["action_types"]["close_install"]["parameters"].pop(prop, None)
+        b["action_types"]["close_install"]["rules"][0]["set"].pop(prop, None)
+    b["action_types"]["close_install"]["submission_criteria"] = [
+        c for c in b["action_types"]["close_install"]["submission_criteria"] if c["code"] != "duration_negative"
+    ]
+    b["action_types"]["withdraw_question"]["submission_criteria"] = [
+        c for c in b["action_types"]["withdraw_question"]["submission_criteria"] if c["code"] != "user_question_cannot_be_withdrawn"
+    ]
+    for fn_name in ("sql_forest_brief", "sql_orchestrator_queue"):
+        b["functions"].pop(fn_name, None)
+        for g in b["grants"]:
+            g["functions"] = [n for n in g["functions"] if n != fn_name]
+    return b
+
+
+schema_54 = before_55(schema)
+schema_54_text = json.dumps(schema_54, indent=1, ensure_ascii=False) + "\n"
+assert hashlib.sha256(schema_54_text.encode()).hexdigest() == "e9a3afec9febe1aa7c6025a379adb2b783059dba34561d87942a4d6689c2848e"
+schema_53 = before_54(schema_54)
 schema_53_text = json.dumps(schema_53, indent=1, ensure_ascii=False) + "\n"
 assert hashlib.sha256(schema_53_text.encode()).hexdigest() == "14917743e6dc7f6da9d7926da557b8a88a6dddc2b6b0095634b6b9a995288253"
 schema_52 = before_53(schema_53)
@@ -1625,14 +1669,23 @@ inst_53 = ok(["schema", "install", str(SCHEMA_53)])["result"]
 assert inst_53["version"] == 53 and inst_53["breaking"] is False, inst_53
 assert migrate(52, 53)[:2] == (0, {"carried": 0, "already": 0, "without_role": 0})
 assert ok(["describe"])["schema"]["work"]["version"] == 53
-plan_54 = ok(["schema", "plan", str(SCHEMA)])
+SCHEMA_54 = STORE.parent / "work54.schema.json"
+SCHEMA_54.write_text(schema_54_text, encoding="utf-8")
+plan_54 = ok(["schema", "plan", str(SCHEMA_54)])
 assert plan_54["from"]["version"] == 53 and plan_54["to"]["version"] == 54 and plan_54["breaking"] is False and plan_54["uncovered"] == [], plan_54
 assert all(c["breaking"] is False and c["heads"] == 0 for c in plan_54["changes"]), plan_54
-inst_54 = ok(["schema", "install", str(SCHEMA)])["result"]
+inst_54 = ok(["schema", "install", str(SCHEMA_54)])["result"]
 assert inst_54["version"] == 54 and inst_54["breaking"] is False, inst_54
 assert migrate(53, 54)[:2] == (0, {"carried": 0, "already": 0, "without_role": 0})
-assert migrate(54, 55)[:2] == (2, {"status": "unknown_pair"})
 assert ok(["describe"])["schema"]["work"]["version"] == 54
+plan_55 = ok(["schema", "plan", str(SCHEMA)])
+assert plan_55["from"]["version"] == 54 and plan_55["to"]["version"] == 55 and plan_55["breaking"] is False and plan_55["uncovered"] == [], plan_55
+assert all(c["breaking"] is False and c["heads"] == 0 for c in plan_55["changes"]), plan_55
+inst_55 = ok(["schema", "install", str(SCHEMA)])["result"]
+assert inst_55["version"] == 55 and inst_55["breaking"] is False, inst_55
+assert migrate(54, 55)[:2] == (0, {"carried": 0, "already": 0, "without_role": 0})
+assert migrate(55, 56)[:2] == (2, {"status": "unknown_pair"})
+assert ok(["describe"])["schema"]["work"]["version"] == 55
 assert {k: fields_of(oid("unit", k)) for k in rows_49} == rows_49, rows_49
 assert not set(HANDOVER_50) & set(fields_of(wave_x)), fields_of(wave_x)
 
@@ -2085,4 +2138,135 @@ c_rfc = fn("sql_cost_by_role", {"since": t_day + "T00:00:00Z", "until": t_day + 
 assert c_day == c_rfc and any(r["role"] == "lead" and r["usd"] == "2.500000" for r in c_day), (c_day, c_rfc)
 
 print("v54 ont-sql rehearsal: ok")
+
+# 31. work@55: Carbon+Opus-trimmed AP Orchestrator v2 additive fields, criteria & SQL functions.
+assert "orchestration_plan" not in schema["object_types"]
+r55 = created(apply("record_request", "w55-req", {
+    "words": "Run Wave 3", "words_verified": True, "reading": "Wave 3 order",
+    "kind": "order", "topic": "w55", "said_at": utc(NOW), "lane": "execution_order"
+}), "request")
+assert fields_of(r55)["lane"] == "execution_order", fields_of(r55)
+# route_request omitting lane must preserve lane (or check behavior explicitly).
+apply("route_request", "w55-route", {"request": r55, "subject": intent_x})
+assert fields_of(r55)["lane"] == "execution_order", fields_of(r55)
+apply("route_request", "w55-route-lane", {"request": r55, "subject": intent_x, "lane": "owner_approval"})
+assert fields_of(r55)["lane"] == "owner_approval", fields_of(r55)
+
+ar55_a = oid("automation_rule", "w55-rule-a")
+ar55_b = oid("automation_rule", "w55-rule-b")
+# Negative criteria checks for upsert_automation_rule (MF-03).
+refused(["action", "apply", "--client", "rehearsal"], "submission_criteria", now=tick(), failed="self_dependency_forbidden",
+        body={"action_type": "upsert_automation_rule", "request_id": "w55-ar-self", "agent": "rehearsal",
+              "session": "rehearsal-dispatch", "role": "dispatch",
+              "parameters": {"automation_rule": ar55_a, "event_kind": "merge", "condition": "true",
+                             "effect_action": "deliver:run", "enabled": True, "cooldown_seconds": 60,
+                             "depends_on_rule": ar55_a}})
+refused(["action", "apply", "--client", "rehearsal"], "submission_criteria", now=tick(), failed="cooldown_negative",
+        body={"action_type": "upsert_automation_rule", "request_id": "w55-ar-neg", "agent": "rehearsal",
+              "session": "rehearsal-dispatch", "role": "dispatch",
+              "parameters": {"automation_rule": ar55_a, "event_kind": "merge", "condition": "true",
+                             "effect_action": "deliver:run", "enabled": True, "cooldown_seconds": -5}})
+refused(["action", "apply", "--client", "rehearsal"], "submission_criteria", now=tick(), failed="depends_on_rule_unknown",
+        body={"action_type": "upsert_automation_rule", "request_id": "w55-ar-unk", "agent": "rehearsal",
+              "session": "rehearsal-dispatch", "role": "dispatch",
+              "parameters": {"automation_rule": ar55_a, "event_kind": "merge", "condition": "true",
+                             "effect_action": "deliver:run", "enabled": True, "cooldown_seconds": 60,
+                             "depends_on_rule": oid("automation_rule", "w55-missing")}})
+refused(["action", "apply", "--client", "rehearsal"], "submission_criteria", now=tick(), failed="mode_enabled_mismatch",
+        body={"action_type": "upsert_automation_rule", "request_id": "w55-ar-mm1", "agent": "rehearsal",
+              "session": "rehearsal-dispatch", "role": "dispatch",
+              "parameters": {"automation_rule": ar55_a, "event_kind": "merge", "condition": "true",
+                             "effect_action": "deliver:run", "enabled": True, "cooldown_seconds": 60, "mode": "paused"}})
+refused(["action", "apply", "--client", "rehearsal"], "submission_criteria", now=tick(), failed="mode_enabled_mismatch",
+        body={"action_type": "upsert_automation_rule", "request_id": "w55-ar-mm2", "agent": "rehearsal",
+              "session": "rehearsal-dispatch", "role": "dispatch",
+              "parameters": {"automation_rule": ar55_a, "event_kind": "merge", "condition": "true",
+                             "effect_action": "deliver:run", "enabled": False, "cooldown_seconds": 60, "mode": "active"}})
+apply("upsert_automation_rule", "w55-ar-a-ok", {
+    "automation_rule": ar55_a, "event_kind": "merge", "condition": "true",
+    "effect_action": "deliver:run", "enabled": True, "cooldown_seconds": 60,
+    "partition_key": "repo:lifecycle-platform/core", "mode": "active"
+}, role="dispatch")
+apply("upsert_automation_rule", "w55-ar-b-ok", {
+    "automation_rule": ar55_b, "event_kind": "install", "condition": "true",
+    "effect_action": "unit:used", "enabled": False, "cooldown_seconds": 30,
+    "depends_on_rule": ar55_a, "paused_reason": "test_pause", "auto_paused_at": utc(NOW), "mode": "paused"
+}, role="dispatch")
+assert fields_of(ar55_b)["depends_on_rule"] == ar55_a and fields_of(ar55_b)["mode"] == "paused", fields_of(ar55_b)
+
+# close_install duration_negative check (isolated store with installed_binaries pointing at ONT so CI needs no /usr/local/bin/ap).
+INST_STORE = STORE.parent / "inst55_store"
+INST_STORE.mkdir()
+(INST_STORE / "roles.json").write_text((STORE / "roles.json").read_text(encoding="utf-8"), encoding="utf-8")
+(INST_STORE / "roles.json").chmod(0o644)
+inst_schema = json.loads(json.dumps(schema))
+inst_schema["sources"]["installed_binaries"]["paths"] = [str(Path(ONT).resolve())]
+INST_SCHEMA_FILE = STORE.parent / "inst55.schema.json"
+INST_SCHEMA_FILE.write_text(json.dumps(inst_schema, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def inst_call(args, body=None, now=None):
+    cmd = [ONT, "--sql-store", str(INST_STORE)] + (["--now", str(now)] if now is not None else []) + args
+    done = subprocess.run(cmd, input=json.dumps(body) if body is not None else None, text=True, capture_output=True)
+    return done.returncode, json.loads(done.stdout)
+
+
+assert inst_call(["schema", "install", str(INST_SCHEMA_FILE)])[0] == 0
+assert inst_call(["index", "--source", "installed_binaries"])[0] == 0
+art_key = str(Path(ONT).resolve())
+rc, s_res = inst_call(["action", "apply", "--client", "rehearsal"], now=tick(), body={
+    "action_type": "start_install", "request_id": "w55-inst-s", "agent": "rehearsal",
+    "session": "rehearsal-deliver", "role": "deliver",
+    "parameters": {
+        "target": oid("installed_artifact", art_key), "kind": "rollback",
+        "repository": "park-kyungchan/lifecycle-platform", "commit": "d" * 40,
+        "from": "0" * 40, "attempt": 1, "by": "rehearsal",
+    },
+})
+assert rc == 0 and s_res["status"] == "ok", (rc, s_res)
+inst55_id = created(s_res["result"], "install")
+rc, neg_res = inst_call(["action", "apply", "--client", "rehearsal"], now=tick(), body={
+    "action_type": "close_install", "request_id": "w55-inst-neg", "agent": "rehearsal",
+    "session": "rehearsal-deliver", "role": "deliver",
+    "parameters": {
+        "install": inst55_id, "outcome": "installed", "to": "ok",
+        "duration_seconds": -1, "deliver_wait_seconds": 0, "build_seconds": 0,
+    },
+})
+assert rc == 2 and neg_res["code"] == "submission_criteria" and "duration_negative" in neg_res["failed"], (rc, neg_res)
+rc, ok_res = inst_call(["action", "apply", "--client", "rehearsal"], now=tick(), body={
+    "action_type": "close_install", "request_id": "w55-inst-ok", "agent": "rehearsal",
+    "session": "rehearsal-deliver", "role": "deliver",
+    "parameters": {
+        "install": inst55_id, "outcome": "installed", "to": "ok",
+        "duration_seconds": 120, "deliver_wait_seconds": 20, "build_seconds": 100,
+    },
+})
+assert rc == 0 and ok_res["status"] == "ok", (rc, ok_res)
+rc, get_res = inst_call(["get"], body={"id": inst55_id})
+inst_fields = {k: v.get("value") for k, v in get_res["result"]["objects"][0]["observations"][-1]["fields"].items()}
+assert inst_fields["duration_seconds"] == 120 and inst_fields["build_seconds"] == 100, inst_fields
+
+# Wave partition_key / constraint_state + sql_orchestrator_queue row assertions (Opus F6).
+apply("close_wave", "w55-free-d1", {"wave": oid("wave", "rehearsal-d1"), "reason": "Free domain slot for w55 queue test."})
+w55 = oid("wave", "w55-q-wave")
+apply("open_wave", "w55-wave-open", {
+    "wave": w55, "intent": intent_x, "number": 55, "priority": 1,
+    "design_path": "docs/designs/w55.md", "design_heading": "W55", "design_digest": "a" * 64,
+    "limits": "2 units", "selector": "w55-q-wave", "mode": "standing", "line": "domain",
+    "close_bar": "ok", "stop_condition": "stop", "baseline": "none: test",
+    "write_paths": ["docs/w55/**"], "first_units": ["w55-u1"], "by": r55,
+    "partition_key": "repo:lifecycle-platform/content", "constraint_state": "queued",
+})
+assert fields_of(w55)["partition_key"] == "repo:lifecycle-platform/content" and fields_of(w55)["constraint_state"] == "queued"
+
+# sql_forest_brief & sql_orchestrator_queue under lead, rule, dispatch, and watch.
+for r in ("lead", "rule", "dispatch", "watch"):
+    fb = fn("sql_forest_brief", {}, r)
+    assert len(fb) == 1 and fb[0]["rules_enabled"] >= 1 and fb[0]["rules_disabled"] >= 1, (r, fb)
+    oq = fn("sql_orchestrator_queue", {}, r)
+    row = next((x for x in oq if x["wave"] == "w55-q-wave"), None)
+    assert row is not None and row["partition_key"] == "repo:lifecycle-platform/content" and row["constraint_state"] == "queued" and row["state"] == "planned", (r, oq)
+
+print("v55 ont-sql rehearsal: ok")
 PY

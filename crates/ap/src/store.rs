@@ -463,6 +463,7 @@ pub fn route_request(
     let action = work::actions::RouteRequest {
         request: work::Id::new(request),
         subject,
+        lane: None,
     };
     apply_action(s, store, &actor.call(rid), &action)
 }
