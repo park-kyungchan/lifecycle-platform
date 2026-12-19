@@ -1,77 +1,36 @@
 # Herdr
 
-Herdr organizes terminals into workspaces, tabs, and panes, recognizes coding agents running inside panes, and exposes the current session through the `herdr` CLI.
+Herdr groups terminals into workspaces (`w1`), tabs (`w1:t1`), and panes (`w1:p1`), tracks live coding agents, and exposes the session via `herdr`.
 
-Before issuing any control command, verify that this agent is running inside a Herdr-managed pane:
+## 1. Caller check and CLI discovery
+
+Verify you are inside a Herdr-managed pane before issuing any control command:
 
 ```bash
 test "${HERDR_ENV:-}" = 1
 ```
 
-If the check fails, say that you are not running inside Herdr and stop. Do not inspect or control the focused Herdr session from outside Herdr.
+If this fails, state you are outside Herdr and stop; never inspect or control the focused session from outside.
 
-When the check passes, the `herdr` binary in `PATH` talks to the current session. Use it to inspect neighboring work, create terminal layout, start agents and commands, read output, and wait for state changes.
-
-## Learn the current CLI
-
-The installed binary is the authority for command syntax. Start with:
+The installed binary is the syntax authority:
 
 ```bash
 herdr --help
+herdr <group>   # agent | pane | workspace | tab | worktree | terminal | notification | integration | session | machine
 ```
 
-Then print the relevant command group by running the group without a subcommand:
+Never run bare `herdr` (launches TUI) or probe mutating subcommands by omitting args (e.g., `herdr workspace create` executes with defaults). Most commands return JSON; read IDs and state from JSON responses, never predict them.
 
-```bash
-herdr agent
-herdr pane
-herdr workspace
-herdr tab
-herdr worktree
-herdr terminal
-herdr notification
-herdr integration
-herdr session
-herdr machine
-```
+## 2. Primitives, IDs, and caller context
 
-Do not run bare `herdr` for discovery; it launches or attaches the TUI. Do not probe a mutating nested command by omitting arguments. Commands such as `herdr workspace create` are valid with defaults and will execute.
+- **Pane** commands control shells, tests, servers, I/O. **Agent** commands control the recognized agent occupying a pane (`idle`, `working`, `blocked`, `done`, `unknown`), accepting a unique live name (`[a-z][a-z0-9_-]{0,31}`) or its hosting pane ID (never terminal IDs or bare kind labels).
+- `agent start` needs an existing shell pane at its prompt; it never creates or moves layout.
+- Live identity follows the occupant until exit/release/replacement; Ctrl+Z keeps identity while that process lives, not foreground status—inspect before sending input.
+- `idle`/`done` do not guarantee absence of unrecognized dialogs; Antigravity can appear `idle` while background tasks/subagents run. `blocked` = recognized approval/question UI; `unknown` = unclassified (not done).
+- Closed tab/pane IDs are not reused; `pane move` to another workspace assigns a new pane ID (`.result.move_result.pane.pane_id`—do not keep `.previous_pane_id`).
+- Caller env vars: `$HERDR_WORKSPACE_ID`, `$HERDR_TAB_ID`, `$HERDR_PANE_ID`. Prefer `--current` for calling pane (`pane split` defaults to `$HERDR_PANE_ID`, else UI-focused pane).
 
-Most control commands return JSON. Read identifiers and state from those responses instead of predicting them.
-
-## Understand layout, panes, and agents
-
-Choose the primitive that matches the job:
-
-- Workspace, tab, and pane topology organize terminal locations.
-- Pane commands control raw terminals, shells, tests, servers, input, and output.
-- Agent commands control the recognized coding agent currently occupying a pane.
-
-A pane exists whether or not it contains an agent. `agent start` requires an existing available shell pane and never creates, splits, or moves layout. Use pane commands for ordinary processes. Use agent commands when Herdr must validate agent identity or interpret `idle`, `working`, `blocked`, `done`, and `unknown` lifecycle states.
-
-Agent commands accept either a unique live agent name or the pane ID currently hosting that agent. They do not accept terminal IDs or bare agent-kind labels. Names must match `[a-z][a-z0-9_-]{0,31}` and be unique among live agents. A name follows the current pane occupant and is cleared when that agent exits, is released, or is replaced. Suspending an agent with Ctrl+Z and running a non-agent command preserves its identity while the exact process remains alive. This does not preserve the original identity across another recognized agent taking over. A retained identity does not mean the agent is in the foreground; inspect the pane before sending input.
-
-`idle` and `done` normally indicate the agent is ready for input; neither guarantees that an unfamiliar approval dialog was recognized or that a retained agent is in the foreground. The CLI/API uses the server's seen state to distinguish them; explicit focus commands mark the target seen, while reads do not. Each TUI client tracks viewed completions independently, so its Done badge can differ from the CLI or another client's badge. Antigravity can be idle while background tasks or subagents keep running, so a settled-state wait is not proof those jobs have finished. `blocked` means Herdr recognized an approval or question UI. `unknown` means an agent is present but Herdr cannot classify it confidently; it does not prove completion.
-
-## Use IDs and caller context
-
-Public IDs are opaque stable handles:
-
-- workspace: `w1`
-- tab: `w1:t1`
-- pane: `w1:p1`
-
-Closed tab and pane IDs are not reused. A pane moved into another workspace receives a new workspace-qualified pane ID. After `pane move`, continue with `.result.move_result.pane.pane_id` or the live agent name. The old value is reported as `.result.move_result.previous_pane_id`; only the moved process's inherited caller context keeps resolving that old ID, so do not use it as a general agent target.
-
-Herdr injects the caller's context into each managed pane:
-
-```bash
-printf '%s\n' "$HERDR_WORKSPACE_ID" "$HERDR_TAB_ID" "$HERDR_PANE_ID"
-```
-
-Prefer `--current` when a pane command should target the calling pane. An omitted `pane split` target uses the calling pane when `HERDR_PANE_ID` is available, otherwise the focused pane. Other commands may use the UI-focused pane, which can belong to the user or another client.
-
-Discover live state with:
+Discover live state:
 
 ```bash
 herdr workspace list
@@ -81,136 +40,70 @@ herdr pane list --workspace "$HERDR_WORKSPACE_ID"
 herdr agent list
 ```
 
-Creation responses expose the IDs to use next. `workspace create` returns `.result.workspace`, `.result.tab`, and `.result.root_pane`. `tab create` returns `.result.tab` and `.result.root_pane`. `pane split` returns the new pane as `.result.pane`.
+Ontology cross-check for tracked sessions: `ont search <<< '{"object_type":"agent_session","limit":50}'` (`work.object_agent_session`).
 
-IDs and live agent names are scoped to one server. Two saved SSH machines can both have `w1:p1` or an agent named `reviewer`. Selecting a machine in the TUI does not retarget commands running in your pane: without `--machine`, they still use the inherited session and socket context.
+## 3. Remote SSH machines
 
-To control a saved SSH machine, use the same global prefix for discovery and every later command:
+IDs and names are per-server. Selecting a machine in TUI does not retarget commands. Pass the same global prefix on discovery and every subsequent call (enabled profile ID or unique case-sensitive label; never combine with `--session` or `--remote`):
 
 ```bash
 herdr --machine <label-or-id> agent list
 herdr --machine <label-or-id> pane list
-herdr --machine <label-or-id> agent prompt <remote-agent-name> "Reply with your current status." --wait --timeout 120000
+herdr --machine <label-or-id> agent prompt <remote-agent-name> "Reply with status." --wait --timeout 120000
 ```
 
-The selector must be an enabled saved profile ID or a unique, case-sensitive label, not an arbitrary SSH hostname. Commands use that profile's remote session without an open TUI. Do not combine `--machine` with `--session` or `--remote`. Discover IDs on that machine; inherited local IDs and `--current` do not identify remote panes.
+- Inherited local IDs and `--current` do not apply remotely. Remote server must already run an API-compatible version (no auto-install/start/fallback to Local).
+- Remote worktree paths must be absolute, `~`, or start with `~/`; plugin link paths must be absolute.
+- `herdr machine list [--json]` lists saved profiles (not panes); `herdr machine status [<label-or-id>] --json` diagnoses failures. Change profiles only when asked. `herdr machine reconnect` requires user SSH auth in terminal; do not run it for them. Never approve incompatible-server replacement without user consent.
+- Connection failure != unapplied mutation; inspect remote state before retrying.
 
-Both installations must support machine API forwarding, and the remote server must already be running and API-compatible. Forwarding never installs, starts, or restarts a server and never falls back to Local. Local configuration, session management, installation commands, and interactive attachment are not forwarded. Remote worktree paths must be absolute, `~`, or start with `~/`; plugin link paths must be absolute. A connection failure does not prove a mutation was not applied: inspect remote state before retrying.
+## 4. Start and coordinate an agent
 
-`herdr machine list` lists saved connection profiles, not a cross-machine pane inventory; add `--json` for scripts. Only add, remove, enable, or disable profiles when the user asks. Removing a profile disconnects the client but does not stop remote sessions. Interactive `machine add` discovers running remote sessions and may ask the user to pick one; non-interactive setup uses the remote default session unless `--remote-session` is explicitly supplied. Use `herdr machine status [<label-or-id>] --json` to diagnose a failing machine. `herdr machine reconnect` needs the user to complete SSH authentication in their terminal; do not run it for them. Setup asks before stopping an incompatible server and defaults to No; do not approve replacement without the user's consent. Experimental handoff is not part of `machine add`.
+Follow assigned TASK/STATE topology and worktree first. An assigned Lead uses [lead](../../lead/SKILL.md) (one tab per worker, disjoint write set); do not replace an assigned tab/worktree with a sibling in the caller's checkout (default sibling only when topology is unspecified). See [Context Governance](../../../runtime-references/CONTEXT-GOVERNANCE.md) for isolation and [report](../../report/SKILL.md) for user output; do not copy their protocols or infer delegation authority from these links.
 
-## Start and coordinate an agent
-
-Follow the exact topology, worktree and cwd assigned by the current TASK/STATE before using any example below. An assigned Lead follows [lead](../../lead/SKILL.md): one tab per worker, with the task-owned checkout and disjoint write set. Do not replace an assigned tab/worktree with a sibling in the caller's checkout. Only when task topology/location are unspecified may ordinary authorized pane work default to a sibling in the current tab and cwd. Discover creation syntax through native help and use returned IDs; preserve user focus.
-
-Use [Context Governance](../../../runtime-references/CONTEXT-GOVERNANCE.md) for isolation versus same-task continuity, and [lead](../../lead/SKILL.md) for the rules of a handoff and of a worker's end, [report](../../report/SKILL.md) for messages to the user; do not copy their protocols or infer delegation authority from these links.
-
-For an authorized sibling split only, honor the requested direction. Otherwise inspect the caller pane:
+For an authorized sibling split only:
 
 ```bash
 herdr pane layout --pane "$HERDR_PANE_ID"
+herdr pane split --current --direction right --cwd "$PWD" --no-focus   # use down if narrow/tall
+herdr agent start <name> --kind <kind> --pane <pane-id> [-- <agent-args...>]
 ```
 
-Split a wide pane to the right and a narrow or tall pane down. Avoid repeated same-direction splits that create unusably narrow columns or short rows. Keep the user's focus in the calling pane and explicitly preserve the caller's working directory:
+Read `.result.pane.pane_id` from `pane split`; inspect supported kinds via `herdr agent`. `agent start` waits up to 30s until ready; `agent_not_ready` means blocked at startup—wait until idle before prompting.
+
+Submit a bounded handoff (goal, canonical paths, branch/base/candidate, allowed files/effects, checks, expected output):
+
+```bash
+herdr agent prompt <name> "<bounded prompt>" --wait --timeout 120000
+herdr agent wait <name> --until blocked --timeout 120000   # state-specific only
+herdr agent send-keys <name> esc                           # or ctrl+c; validated before write
+herdr agent get <name>
+herdr agent read <name> --source recent-unwrapped --lines 120
+```
+
+- `agent prompt` sends bracketed paste + Enter; rejects blocked agents with `agent_blocked` (`CONCURRENT-WORK.md` section 5).
+- `--wait` requires observed `working`/`blocked` activity within 5s from non-working state (`agent_prompt_stalled` otherwise) and waits for settled `idle`/`done`/`blocked` (don't repeat defaults in `--until`). Without `--timeout`, wait is indefinite.
+- Wait tracks lifecycle, not individual turns. On timeout/stall/blocked, inspect `agent get`/`read` before deciding; never blindly re-submit.
+
+## 5. Run ordinary commands in another pane
 
 ```bash
 herdr pane split --current --direction right --cwd "$PWD" --no-focus
+herdr pane run <pane-id> "just test"
+herdr pane wait-output <pane-id> --match "test result" --timeout 120000   # or --regex <pattern>
+herdr pane read <pane-id> --source recent-unwrapped --lines 120
 ```
 
-Replace `right` with `down` when appropriate. Read the new pane ID from `.result.pane.pane_id`.
+`pane run` acknowledges queueing, not execution; wait for shell prompt before retrying. `pane wait-output` checks the current snapshot immediately. Read sources: `visible`, `recent`, `recent-unwrapped` (preferred for logs), `detection`, optional `--format ansi`. Alternate-screen rows skip scrollback; if a larger read still misses a completed response, ask the agent to write Markdown in a temp dir and reply with the path (fallback only).
 
-An available shell pane must be at its interactive prompt, with the shell itself in the foreground and no foreground command, editor, or agent running. Start a supported agent in that pane with a useful unique name:
+## 6. Result, closure, and safety rules
 
-```bash
-herdr agent start reviewer --kind claude --pane <returned-pane-id>
-```
+Reconcile outputs, processes, and uncertain effects per [lead](../../lead/SKILL.md) (section "Your own limits"); do not import another transcript. DONE/idle/submission ack are signals to inspect, not proof.
 
-Use the kind requested by the user. Run `herdr agent` to inspect the installed kind list and options. Pass native agent arguments only after `--`:
-
-```bash
-herdr agent start reviewer --kind claude --pane <returned-pane-id> -- <agent-args...>
-```
-
-A successful `agent start` returns only after Herdr detects the expected agent in the same pane and considers it ready for interactive input. If the agent is blocked during startup, the command returns `agent_not_ready` immediately but keeps the name available for `agent read` and `agent send-keys`. Wait until the agent becomes idle before prompting it. Startup defaults to a 30-second timeout.
-
-Submit work through the agent surface. Replace the brief example prompt below with the actual bounded handoff: goal, exact TASK/STATE/canonical paths, branch/base/candidate, allowed files/effects, expected output/checks, Strategy link, KPI/guardrail moved and shared-build owner when applicable. A generic review request alone is insufficient for an assigned worker.
-
-
-```bash
-herdr agent prompt reviewer "Review the current diff and report only actionable findings." --wait --timeout 120000
-```
-
-`agent prompt` honors the pane's live bracketed-paste mode and sends text followed by encoded Enter as one ordered submission. It reports successful submission only after both have been written; that alone does not prove the agent started a turn. It rejects an agent already waiting at an approval or question dialog with `agent_blocked` before sending any input. Inspect the blocked UI before answering it. Who answers which dialog: `CONCURRENT-WORK.md` section 5. For normal agent work, `--wait` is enough: it waits for the first settled `idle`, `done`, or `blocked` state. Do not repeat those defaults with `--until`.
-
-With `--wait`, a prompt sent from a non-working state must produce observed `working` or `blocked` activity. After submission, Herdr waits up to five seconds for that activity; unrelated `idle`, `done`, or session changes do not satisfy this gate. It returns `agent_prompt_stalled` if no activity is observed, or `timeout` if the caller's timeout expires first. The caller timeout includes submission time. Without a timeout, the settled-state wait is indefinite after activity is observed. This wait tracks lifecycle state, not an individual turn; if the agent is already working, completion of the active turn may satisfy it.
-
-Use `--until` only for a state-specific workflow, such as waiting for an already-running agent to request input:
-
-```bash
-herdr agent wait reviewer --until blocked --timeout 120000
-```
-
-Without `--until`, standalone `agent wait` uses the same settled-state defaults as `agent prompt --wait`.
-
-Use logical keys for interactive agent UI controls:
-
-```bash
-herdr agent send-keys reviewer esc
-herdr agent send-keys reviewer ctrl+c
-```
-
-Herdr validates all keys before writing any bytes. Read the result through the resolved agent:
-
-```bash
-herdr agent get reviewer
-herdr agent read reviewer --source recent-unwrapped --lines 120
-```
-
-If a wait fails or returns `blocked`, inspect `agent get` and `agent read` before deciding what input to send. A timeout or stalled response does not prove the prompt was never delivered; do not blindly submit it again. Use the pane surface only when raw terminal control is intentional.
-
-## Run an ordinary command in another pane
-
-Use the task-assigned command pane/tab and cwd first. Only when unspecified, create a sibling pane with the same geometry rule, preserve the caller's working directory, and keep user focus unchanged:
-
-```bash
-herdr pane split --current --direction right --cwd "$PWD" --no-focus
-```
-
-Read the new pane ID from `.result.pane.pane_id`, then run and inspect the command:
-
-```bash
-herdr pane run <returned-pane-id> "just test"
-herdr pane wait-output <returned-pane-id> --match "test result" --timeout 120000
-herdr pane read <returned-pane-id> --source recent-unwrapped --lines 120
-```
-
-`pane run` queues command text and Enter together; success acknowledges admission, not command execution. On macOS, `pane run` and `agent start` reject a command that exceeds the terminal's current canonical line-input limit before queuing it. Wait for the interactive shell prompt before retrying. The check covers this submission, not an earlier incomplete line or a later terminal-mode change. `pane wait-output` searches the selected snapshot immediately, so output that already exists can match. Use `--match <text>` for a literal substring or `--regex <pattern>` for a Rust regular expression. Omitting `--timeout` allows an indefinite wait.
-
-Use the read source that matches the task:
-
-- `visible`: the currently rendered viewport.
-- `recent`: recent rendered output, including soft wraps.
-- `recent-unwrapped`: recent output with soft wraps joined; prefer it for logs and transcripts.
-- `detection`: the plain-text bottom-buffer snapshot used for agent detection.
-
-Use `--format ansi` when colors and terminal styling are evidence. Otherwise use text.
-
-`--lines` asks Herdr for more rows from the pane's available screen and host scrollback. Alternate-screen rows do not enter ordinary host scrollback. For supported idle agents, Herdr can collect application-owned history and restore the viewport afterward, but not every application or response can be recovered this way.
-
-If a larger recent read still does not reveal the completed response, ask the agent to write it as Markdown in a temporary directory and reply only with the file path, then read that file on the same machine. Use this only as a fallback; do not request file output in the initial prompt.
-
-## Result and closure
-
-Read the actual output/artifact and reconcile owned processes and uncertain effects using [the Lead's worker closure](../../lead/SKILL.md) (section "Your own limits"). A DONE marker, successful submission or idle state is only a signal to inspect. Preserve native session identity/results within task authority; do not import another transcript or require a lesson for routine success.
-
-## Safety and coordination rules
-
-- Use `--no-focus` for background work unless the user asked to switch context.
-- Use `--current`, an explicit pane ID, or a unique agent name. Do not rely on another client's focused pane.
-- Parse IDs from JSON responses. Do not derive them from sidebar order or examples.
-- Do not close workspaces, tabs, panes, or sessions you did not create unless the user explicitly asked. Ordinary CLI/API closes do not inherit the TUI's last-pane confirmation. `workspace close --group` closes the primary workspace and its linked worktree workspaces; never add it merely to bypass `workspace_group_close_required`.
-- Use `--trust-repository` only after the user has verified the repository. It grants per-request Git trust; it is not a routine retry for a failed worktree command.
-- Client and server versions can differ after an update. Check `herdr status` before relying on new server features. A missing method is not permission to stop or upgrade a server.
-- Never run `herdr server stop` from an active session unless the user explicitly intends to stop the server and its pane processes.
-- Never kill the main Herdr process. Use named test sessions for experiments that need an isolated server.
-- CLI server errors are JSON on stderr with exit status 1. CLI syntax errors exit with status 2.
+- Always pass `--no-focus` for background work unless asked to switch context.
+- Target `--current`, explicit pane ID, or unique live name—never another client's focus.
+- Parse IDs from JSON; never derive from sidebar order or examples.
+- Never close workspaces, tabs, panes, or sessions you did not create unless asked. Ordinary CLI/API closes do not inherit the TUI's last-pane confirmation. Never add `workspace close --group` (which also closes linked worktree workspaces) to bypass `workspace_group_close_required`.
+- Use `--trust-repository` only after user verifies the repository (not a routine retry for a failed worktree command).
+- Check `herdr status` on client/server version drift; never stop/upgrade the server to fix a missing method, never run `herdr server stop` from an active session without explicit user intent, and never kill the main Herdr process. Use named test sessions for experiments.
+- Exit codes: `1` = JSON server error on stderr, `2` = CLI syntax error.

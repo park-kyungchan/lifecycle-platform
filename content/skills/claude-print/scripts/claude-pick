@@ -1,23 +1,13 @@
 #!/usr/bin/env python3
-"""claude-pick: choose the Claude model, effort and subscription account for one headless claude -p run.
+"""claude-pick: select Claude (model, effort, subscription account) for headless review.
 
-Usage:
-  claude-pick --task <review|lookup|check|design|arch> [--model opus|haiku] [--effort low|medium|high|xhigh] [--floor <frac>] [--allow-non-review] [--account <label|home>]
-
-By default Claude is reserved for cross-family review tasks (`--task review`); non-review tasks refuse with
-`review_only_policy` (exit 2) unless `--allow-non-review` is passed at the owner's direction. Use `agy-print`
-(`neon`/`carbon`) for Corpus SSoT deep designs and plans.
-Task classes are distinct from effort levels:
-  lookup -> (haiku, low)    check  -> (opus, medium)   review -> (opus, high)
-  design -> (opus, high)    arch   -> (opus, xhigh)
-Design, review and arch always use opus (haiku is refused with model_not_allowed_for_task). Sonnet is never allowed.
-Reads /etc/agent-platform/policy.json (models.allowed, accounts, api_key_accounts) and live quota from
-"ap status --quota" (override JSON with CLAUDE_PICK_QUOTA for tests), always skipping api_key_accounts (hold
-act-rq-5803d722). Answers ONE JSON line:
-  {"status":"ok","account":...,"home":...,"model":...,"effort":...,"task":...,
-   "weekly":0.09,"five_hour":0.95,"min_weekly":0.0,"reason":...,"accounts":[...]}
-At or below floor (--floor else CLAUDE_PICK_MIN_WEEKLY, default 0.0) or 5h <= 0 (auto or forced --account):
-status "exhausted" (exit 3). Refusals: status "refused" (exit 2). Never prints tokens.
+Usage: claude-pick --task <review|lookup|check|design|arch> [--model opus|haiku] [--effort low|medium|high|xhigh] [--floor <frac>] [--allow-non-review] [--account <label|home>]
+Review-only by default (non-review refuses review_only_policy unless --allow-non-review).
+Routes: lookup=(haiku,low), check=(opus,medium), review/design=(opus,high), arch=(opus,xhigh).
+Design/review/arch always use opus (haiku -> model_not_allowed_for_task); Sonnet is never allowed.
+Skips api_key_accounts (hold act-rq-5803d722); reads live quota via "ap status --quota".
+At/below floor (--floor else CLAUDE_PICK_MIN_WEEKLY, default 0.0) or 5h <= 0 (auto or forced --account)
+-> exhausted (exit 3). Outputs one JSON line; refused -> exit 2. Never prints tokens.
 Test hooks: CLAUDE_PICK_POLICY, CLAUDE_PICK_QUOTA, CLAUDE_PICK_MIN_WEEKLY.
 """
 from decimal import Decimal, InvalidOperation

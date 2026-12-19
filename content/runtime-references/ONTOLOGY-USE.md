@@ -1,78 +1,51 @@
 # Ontology work store
 
-Store: `/var/lib/ontology-platform/ont/v2/`.
+Backends: PG17 (`work`, `corpus`) and `/var/lib/ontology-platform/ont/v2/` (`academy_memory.sqlite`, `backup/`; via `ont` only). Roles: `deploy/roles.json` (`specs/ap/roles.md`).
 
 ## 1. Roles
 
-|Who|Allowed|
-|---|---|
-| All | `ap status`, `ap request` (`op: list`), `ont` reads (`help`, `describe`, `search`, `around`, `get`, `aggregate`, `render`, `fn`, `action list`/`validate`) |
-| Lead | `ap request`, `ap intent`, `ap unit`, `ont action apply` (`role: lead`, s4), `ont schema plan`/`install` |
-| Stages | Read-only |
-
-Roles: `deploy/roles.json` (`specs/ap/roles.md`). `not_granted` on a function means schema is not yet installed. `< /dev/null` for 0-arg `describe`/`action list`.
+- **All**: `ap status`, `ap request` (`op: list`), `ont` reads (`help`, `describe`, `search`, `around`, `get`, `aggregate`, `render`, `fn`, `action list`/`validate`).
+- **Lead**: `ap request`, `ap intent`, `ap unit`, `ont action apply` (`role: lead`, section 4), `ont schema plan`/`install`.
+- **Stages**: read-only. (`not_granted` on a function means schema not installed; `< /dev/null` for 0-arg `describe`/`action list`.)
 
 ## 2. Reads
 
 ```sh
 set -o pipefail
-ap status --sql-brief # pre-turn SQL packet
-ap status --brief # open intents here
-ap status --text # all open work/waits
-ont fn <name> <<< '{}' # work domain (role-less)
-ONT_ROLE=academy ont fn <name> <<< '{}' # academy_memory
-printf '%s\n' '{"view":"intents_open"}' | ont render
-ap status --brief "$KEY" # one intent
-printf '{"view":"units_of_intent","args":{"intent":"%s"}}\n' "$KEY" | ont render
-printf '{"id":{"object_type":"intent","namespace":{"instance":"vps://palantirkc","account":"root"},"native_key":"%s"}}\n' "$KEY" | ont get
+ap status --sql-brief                                         # fallback: ap status --brief (in task dir)
+ONT_ROLE=academy ont fn <name> <<< '{}'                       # academy_memory
+ont fn sql_check_host <<< '{"parameters":{"host":"pc"}}'      # advisory host lookup
+ont fn sql_waste <<< '{"parameters":{"since":"<iso>","until":"<iso>"}}'  # [since, until)
+ont fn sql_pace <<< '{"parameters":{"pool":"quota-agy"}}'     # pacing check
+ont render <<< '{"view":"intents_open"}'
+ont search <<< '{"object_type":"unit","limit":20}'
 ```
 
 - Zero-arg views: `installs`, `requests_unrouted`, `intents_open`, `units_live`, `runs_running`, `findings_open`, `holds_on_work`, `principles`, `bottlenecks`, `credit_pools`, `eval_runs`, `merge_queue`.
 - Views with args: `requests_by_topic` (`topic`), `criteria_of_intent` (`intent`), `units_of_intent` (`intent`), `waves_of_intent` (`intent`), `reviews_of_unit` (`unit`), `runs_of_unit` (`unit`), `wave_handover` (`selector`).
 - Functions (`ont fn <name>`): `horizon`, `cost`, `flow`, `share`; SQL `sql_cost_by_role`, `sql_unit_trace`, `sql_check_host`, `sql_open_sessions`, `sql_merge_clearance`, `sql_stop_disposition`, `sql_route_model`, `sql_units_owing_use`, `sql_work_brief`, `sql_waste`, `sql_owner_words`, `sql_relevels`, `sql_merge_queue`, `sql_merge_flow`, `sql_ci_flow`, `sql_wave_brief`, `sql_wave_result`, `sql_open_questions`, `sql_wave_exceptions`, `sql_next_units`, `sql_handover_bytes`, `sql_list_size`, `sql_list_widest`, `sql_wave_cap_room`, `sql_wave_key`, `sql_wave_paths_overlap`, `sql_write_set_overlap`, `sql_design_depth`, `sql_design_depth_level`, `sql_design_forest`, `sql_design_amendments`, `sql_design_ledger`, `sql_first_units_valid`, `sql_pass_outcome_of`, `sql_service_health`, `sql_forest_brief`, `sql_orchestrator_queue`, `sql_active_suppressions`, `sql_archives_pending_prune`, `sql_pace`, `sql_pool_daily_share`.
-- Output: `search`/`around` `result.objects[].head.fields.<p>.value`; `get` `observations[]`; `render` `markdown`,`rows`,`truncated`. Check `basis.qualified`; loop `continuation` until null.
+- Output: `search`/`around` `result.objects[].head.fields.<p>.value`; `get` `observations[]`; `render` `markdown`/`rows`/`truncated`. Check `basis.qualified`; loop `continuation` until null.
 
 ## 3. Ids
 
 Full Id: `{"object_type","namespace":{"instance":"vps://palantirkc","account":"root"},"native_key"}`. Refs take full Ids; view args/`ap` take keys.
 
-## 4. The Lead's writes
+## 4. Lead writes
 
-- User words: `ap request` (`specs/ap/request.md`).
-- Intents (`draft`, `clarify`, `amend`, `answer`, `note`, `lead`, `design`, `assume`, `confirm`, `criterion`, `close`, `retire`, `end_delegation`): `ap intent` (`specs/ap/intent.md`).
-- Units (`add`, `amend`, `ready`, `drop`, `defer`, `undefer`, `used`, `done`, `run`, `approve`, `reject`): `ap unit` (`specs/ap/unit.md`, `specs/ap/unit-run.md`).
-- Lead actions: `ont action apply --client <cli>` (`action validate` dry-run), `request_id`, `"role":"lead"`, `agent`, `session`:
-
-|Action|Purpose|
-|---|---|
-| `open_finding`, `see_finding_again`, `close_finding`, `reopen_finding`, `dismiss_finding`, `plan_finding_as_intent`, `plan_finding_as_unit` | Findings |
-| `set_hold`, `lift_hold` | Block/unblock (`hold_lift` word) |
-| `grant_owner_word`, `use_owner_word`, `revoke_owner_word` | Owner words |
-| `record_principle`, `amend_principle`, `retire_principle`, `set_intent_principles` | Principles |
-| `declare_host`, `declare_trunk` | Host/trunk |
-| `request_merge`, `withdraw_merge`, `start_merge`, `permit_landing`, `close_merge`, `refuse_merge`, `sync_trunk`, `mark_merge_installed` | Merge train & `ap deliver` |
-| `start_agent_session`, `transition_agent_session`, `upsert_automation_rule` | Sessions, rules |
-| `record_check_run`, `record_eval_run`, `record_service_pass`, `upsert_credit_pool` | Checks, evals, passes, pools |
-| `set_suppression`, `end_suppression`, `import_offload_archive`, `record_offload_archive`, `prune_offload_archive`, `close_offload_archive` | Suppressions, archives |
-| `record_approval_packet` | Approval packet |
-| `open_wave`, `take_wave`, `block_wave`, `close_wave`, `record_decision`, `ask_question`, `answer_question`, `withdraw_question`, `upsert_repository` | Waves, questions |
+- `ap request` (`specs/ap/request.md`); `ap intent` JSON `op: draft|clarify|amend|answer|note|lead|design|assume|confirm|criterion|close|retire|end_delegation` (`specs/ap/intent.md`; pre-check via `ap intent check-design <abs-path>`, structural only); `ap unit` (`specs/ap/unit.md`, `specs/ap/unit-run.md`).
+- `ont action apply --client <cli>` (`action validate` dry-run, `request_id`, `"role":"lead"`, `agent`, `session`); list live schemas via `ont action list <<< '{"domain":"work"}'`:
+  - Findings: `open_finding`, `see_finding_again`, `close_finding`, `reopen_finding`, `dismiss_finding`, `plan_finding_as_intent`, `plan_finding_as_unit`.
+  - Holds/words/principles: `set_hold`, `lift_hold` (`hold_lift` word), `grant_owner_word`, `use_owner_word`, `revoke_owner_word`, `record_principle`, `amend_principle`, `retire_principle`, `set_intent_principles`.
+  - Hosts/merges: `declare_host`, `declare_trunk`, `request_merge`, `withdraw_merge`, `start_merge`, `permit_landing`, `close_merge`, `refuse_merge`, `sync_trunk`, `mark_merge_installed`.
+  - Ops/telemetry: `start_agent_session`, `transition_agent_session`, `upsert_automation_rule`, `record_check_run`, `record_eval_run`, `record_service_pass`, `upsert_credit_pool`, `record_approval_packet`.
+  - Pacing/archives: `set_suppression`, `end_suppression`, `import_offload_archive`, `record_offload_archive`, `prune_offload_archive`, `close_offload_archive`.
+  - Waves/questions: `open_wave`, `take_wave`, `block_wave`, `close_wave`, `record_decision`, `ask_question`, `answer_question`, `withdraw_question`, `upsert_repository`.
 
 ## 5. Refusals
 
-Fix `code`, `field`, `rule`, `hint`; never retry unchanged.
+Fix `code`/`field`/`rule`/`hint`; never retry unchanged:
+- Uncertain end -> retry exact body + `request_id`; `request_id_reused` -> new `request_id`.
+- `not_granted`/`role_not_admitted` -> set `role`; `role_in_environment` -> unset `ONT_ROLE` for `ap`; `not_the_lead` -> session != `lead_session`.
+- `invalid_parameter`/`submission_criteria` -> fix field/criterion; `revision_conflict` -> re-read; `wrong_value_type` -> full Id; `result_too_large` -> narrow filter; `projection_stale` -> repair schema; `store_busy` -> wait & retry.
 
-|Refusal|Fix|
-|---|---|
-| Uncertain end / `after` | Retry exact body + `request_id` |
-| `request_id_reused` | New `request_id` |
-| `not_granted`, `role_not_admitted` | Set `role` |
-| `role_in_environment` | Unset `ONT_ROLE` for `ap` |
-| `not_the_lead` | Session != `lead_session` |
-| `invalid_parameter` / `submission_criteria` | Fix field / `failed` criterion |
-| `revision_conflict` | Re-read or new key |
-| `wrong_value_type` | Full Id in ref filter |
-| `result_too_large` | Narrow filter |
-| `projection_stale` | Repair schema |
-| `store_busy` | Wait & retry |
-
-Reconnect `ont` MCP after engine installs (`BUILD-AND-DELIVERY.md` s5). Backups: `backup/` (Lead restores). Archival: `ap-store-archive`, `ap-storage-check`.
+Reconnect `ont` MCP after engine installs (`BUILD-AND-DELIVERY.md` section 5). Backups: `backup/` (Lead restores). Archival: `ap-archive`, `ap-store-archive`, `ap-storage-check`.

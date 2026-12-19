@@ -1,141 +1,100 @@
-# The coding CLIs on this host: files, commands and what a session loads
+# Coding CLIs on this host
 
-Read when starting, running headless, resuming, or configuring Claude Code (`claude`), Antigravity (`agy`), Grok Build (`grok`) or Codex (`codex`), MCPs, or session load checks. Commands show mechanisms; permission comes from task authority.
-
-Sections: 1 files; 2 start/resume; 3 records; 4 compaction; 5 MCP; 6 hooks; 7 skills; 8 memory; 9 stages; 10 Claude; 11 Antigravity; 12 Claude code mode; 13 Grok & Codex.
+Read when starting, running headless, resuming, or inspecting Claude Code (`claude`), Antigravity (`agy`), Grok Build (`grok`), or Codex (`codex`), MCPs, hooks, or skills. Commands show mechanisms; authority comes from the task.
 
 ## 1. Files per CLI
 
-| CLI | Instruction pointer | Custom MCP config | Skills directory |
+| CLI | Instruction pointer | MCP config | Skills dir |
 | --- | --- | --- | --- |
-| Claude Code | `~/.claude/CLAUDE.md` (`@` import) | `~/.claude.json` / `mcpServers` | `~/.claude/skills/` (symlinks to `/root/.agents/skills/*`) |
-| Antigravity | `~/.gemini/AGENTS.md`, `~/.gemini/GEMINI.md` (symlinks) | `~/.gemini/config/mcp_config.json` / `mcpServers` | `~/.gemini/config/skills/` (symlinks to `/root/.agents/skills/*`) |
-| Grok Build | `~/.grok/AGENTS.md` (symlink) | `~/.grok/config.toml` / `[mcp_servers.<name>]` | `/root/.agents/skills/`, native |
-| Codex | `~/.codex/AGENTS.md` (symlink) | `~/.codex/config.toml` / `[mcp_servers.<name>]` | `/root/.agents/skills/`, native |
+| Claude Code | `~/.claude/CLAUDE.md` (`@` import) | `~/.claude.json` (`mcpServers`) | `~/.claude/skills/` -> `/root/.agents/skills/*` |
+| Antigravity | `~/.gemini/AGENTS.md`, `GEMINI.md` | `~/.gemini/config/mcp_config.json` | `~/.gemini/config/skills/` -> `/root/.agents/skills/*` |
+| Grok Build | `~/.grok/AGENTS.md` | `~/.grok/config.toml` (`[mcp_servers.<name>]`) | `/root/.agents/skills/` (native) |
+| Codex | `~/.codex/AGENTS.md` | `~/.codex/config.toml` (`[mcp_servers.<name>]`) | `/root/.agents/skills/` (native) |
 
-All pointers resolve to `/root/.agents/AGENTS.md`; repair broken ones instead of pasting. Antigravity multi-account profiles (`/root/.agy-accounts/<acct>`) override `HOME`: prefix `HOME=/root` for `gh`, `gcloud`, or `rclone` so they read `/root/.config/`. Agents start Antigravity as `agy-a` (AI Ultra primary pool); only skill `agy-print` picks `HOME` of account a or b by quota. Grok Build and Codex exist where `command -v grok|codex` answers; Grok also reads Claude's files, so facts can load twice.
+All pointers resolve to `/root/.agents/AGENTS.md`. Under `/root/.agy-accounts/<acct>`, prefix `HOME=/root` for `gh`, `gcloud`, or `rclone`. Start interactive Antigravity tabs as `ag-a` (`agy-a` alias if present); `agy-print` picks account a/b by quota. Grok also reads Claude's files (facts may load twice).
 
-## 2. Start, run without a terminal UI, resume
+## 2. Launch, headless, and resume
 
 | CLI | Interactive | Headless | Resume exact session |
 | --- | --- | --- | --- |
-| Claude Code | `claude --model <model> --effort <effort>` | `claude --print <prompt>` (section 10; stage: `ap run`, section 9) | `claude --print --resume <session-id> <prompt>` |
-| Antigravity | `agy --model <model>` | `agy --print <prompt> --output-format stream-json` (section 11) | `agy --print <prompt> --conversation <id>` |
-| Grok Build | `grok --model <model> --effort <effort>` | `grok -p <prompt> --output-format streaming-json` (section 13) | `grok -p <prompt> --resume <session-id>` |
-| Codex | `codex --model <model>` | `codex exec "<prompt>" --json` (section 13) | `codex exec resume <session-id>` |
+| Claude Code | `claude --model <m> --effort <e>` | `claude --print "<p>"` (section 10) | `claude --print --resume <id> "<p>"` |
+| Antigravity | `agy --model <m>` | `agy --print "<p>" --output-format stream-json` (section 11) | `agy --print "<p>" --conversation <id>` |
+| Grok Build | `grok --model <m> --effort <e>` | `grok -p "<p>" --output-format streaming-json` (section 13) | `grok -p "<p>" --resume <id>` |
+| Codex | `codex --model <m>` | `codex exec "<p>" --json` (section 13) | `codex exec resume <id>` |
 
-- Resume by exact session/conversation ID, never `--last`; re-read task limits after resuming.
-- Neutral session env precedence for `ap`: `--session` > `AP_SESSION_ID` > `CLAUDE_CODE_SESSION_ID` / `AGY_CONVERSATION_ID` (Grok: pass `--session`).
-- Pass `--timeout` below the CLI command limit (e.g. `BASH_MAX_TIMEOUT_MS`) to `ap status --wait <intent>`.
-- Check `<cli> --help` on unknown flags; update via native updater with task authority only; inspecting config never lifts a hold (`ap status --text`).
+- Resume by exact ID only (never `--last`); re-read task limits after resume.
+- Session env precedence in `ap`: `--session` > `AP_SESSION_ID` > `CLAUDE_CODE_SESSION_ID` / `AGY_CONVERSATION_ID` (Grok: pass `--session`).
+- Keep `ap status --wait <intent> --timeout <sec>` below CLI timeout (e.g. `BASH_MAX_TIMEOUT_MS`). Check `<cli> --help` on unknown flags; update via native updater with task authority only; inspecting config never lifts a hold (`ap status --text`).
 
-## 3. What a session loads, and how to check it
+## 3. Session records
 
-| CLI | Session record | Key limits |
-| --- | --- | --- |
-| Claude Code | `~/.claude/projects/<cwd-dashes>/<session-id>.jsonl` (or under `$CLAUDE_CONFIG_DIR`) | Subagents may omit project files; excluding ToolSearch loads all MCP schemas |
-| Antigravity | `~/.gemini/antigravity-cli/conversations/<conversation-id>.db` + `brain/<id>/.system_generated/logs/transcript.jsonl` | Native include is `@[label](path)`; bare `@filename` is a reference only |
+- Claude `~/.claude/projects/<cwd-dashes>/<id>.jsonl` (`$CLAUDE_CONFIG_DIR`); Antigravity `~/.gemini/antigravity-cli/conversations/<id>.db` + `brain/<id>/.system_generated/logs/transcript.jsonl` (`@[label](path)` includes natively). Config edits apply to new sessions only; child agents inherit no parent skills.
 
-Listing, body read, and skill use are distinct; child agents inherit no parent skills. Config edits affect new sessions only.
+## 4. Compaction
 
-## 4. Context compaction
-
-| CLI | Native control |
-| --- | --- |
-| Claude Code | `/autocompact <size>`, `autoCompactWindow` in `~/.claude/settings.json`, or `--autocompact <tokens>` (one launch); environment overrides: section 10 |
-| Antigravity | Automatic checkpoint near limit; `/compact [instructions]` on demand; no window flag in `agy --help` (section 11) |
+Claude `/autocompact <size>`, `autoCompactWindow`, or `--autocompact <tokens>` (section 10); Antigravity auto-checkpoint or `/compact [instructions]` (no window flag).
 
 ## 5. MCP servers
 
-- Shared custom servers: `academy_operations` (registered in section 1 files); `ont` (`ont mcp`) where configured, else `ont` CLI (`ONTOLOGY-USE.md`).
-- Remote MCPs (Drive `https://drivemcp.googleapis.com/mcp/v1`, NotebookLM) are optional unless configured in section 1; else use `scripts/ap-drive` / `google-ultra`.
-- Never copy another CLI's cache into custom MCP configs. Registered, enabled, handshake OK, tool visible, effect allowed are five separate facts.
-- `academy_operations` uses one lock/account: only the current lesson owner acts; never bypass via direct HTTP/browser/shell or swap unaccepted binaries. Never print credential values.
+- Shared: `academy_operations` (one lock/account; only active lesson owner acts; never bypass via direct HTTP/browser/shell or swap unaccepted binaries; never print credential values), `ont` (`ont mcp`) where configured, else `ont` CLI (`ONTOLOGY-USE.md`).
+- Remote MCPs (Drive, NotebookLM) are optional; check active CLI config, else `ap-drive` / `google-ultra`.
+- Registered, enabled, handshake OK, tool visible, effect allowed are five distinct facts. Never copy another CLI's cache into MCP configs.
 
-## 6. Hooks
+## 6. Hooks (`ap request`)
 
-Claude (`~/.claude/settings.json` + policy `claude` accounts: `UserPromptSubmit`, `Stop`) and Antigravity (`~/.gemini/config/hooks.json`, `/root/.agy-accounts/<acct>/.gemini/config/hooks.json`: `ap-request` `PreInvocation`, `Stop`) run `/usr/local/bin/ap request || exit 1` (`timeout: 30`); `scripts/install-content.sh` merges `deploy/hooks/`. Hookless `ap request` remains first-class (`specs/ap/request.md`).
+Claude (`UserPromptSubmit`, `Stop`) and Antigravity (`PreInvocation`, `Stop` in `~/.gemini/config/hooks.json` and account profiles) run `/usr/local/bin/ap request || exit 1` (`timeout: 30`); `scripts/install-content.sh` merges `deploy/hooks/`. Hookless `ap request` remains first-class (`specs/ap/request.md`).
 
-- Claude `UserPromptSubmit`: silent on envelope prompts (R27); verified (`words_from`) if flushed, else unverified at UTC second.
-- Antigravity `PreInvocation`: reads `conversationId`, `lastUserInput`, `transcriptPath`, `cwd`; deduplicates per `(conversationId, lastUserInput)`.
-- `Stop` (both): re-reads record to upgrade unverified hook records (keeping route), then advises non-blockingly if unrouted.
-- Handling: `recorded <key>` -> route/supersede; `not recorded` -> record if human; mid-turn queue (section 12) -> `ap request`, set aside duplicates.
-- Skip (`specs/ap/request.md` R31): `AP_REQUEST_SKIP=1` in hook mode exits 0 unread. Grok/Codex lack hooks; call `ap request`. Never export global hook-disable vars; use per-run flags (sections 9–11, 13).
+- `UserPromptSubmit`: silent on envelope prompts (R27); verified (`words_from`) if flushed. `PreInvocation`: deduplicates `(conversationId, lastUserInput)`. `Stop`: upgrades unverified hook records (keeping route) and advises if unrouted.
+- `recorded <key>` -> route/supersede; `not recorded` -> record if human; `AP_REQUEST_SKIP=1` in hook mode exits 0 unread (R31). Grok/Codex lack hooks: call `ap request`. Never export global hook-disable vars; use per-run flags.
 
 ## 7. Skills
 
-| Skill | Source |
-| --- | --- |
-| `lead`, `herdr`, `report`, `ontology-engineering`, `egress-tunnel`, `google-ultra`, `agy-print`, `claude-print` | `lifecycle-platform` `content/skills/` |
-| `academy-lesson-day`, `academy-dailyrecord-authoring`, `academy-prestudy-review`, `academy-counseling` | `academy-platform` `content/skills/` |
-| Built-in / marketplace / synced | Vendor CLI only |
+- `lifecycle-platform` `content/skills/`: `lead`, `herdr`, `report`, `ontology-engineering`, `egress-tunnel`, `google-ultra`, `agy-print`, `claude-print`, `forest-keeper`.
+- `academy-platform` `content/skills/`: `academy-lesson-day`, `academy-dailyrecord-authoring`, `academy-prestudy-review`, `academy-counseling`.
+- Installed at `/root/.agents/skills/<skill>/SKILL.md` (linked into Claude/Antigravity; Grok/Codex native). Edit source repos only (`BUILD-AND-DELIVERY.md` section 6). Only `name` and `description` frontmatter are portable.
 
-Installed at `/root/.agents/skills/<skill>/SKILL.md`, linked into `~/.claude/skills/` and `~/.gemini/config/skills/` by `scripts/install-content.sh` (Grok/Codex read natively). Edit source repos only (`BUILD-AND-DELIVERY.md` section 6). Only `name` and `description` frontmatter are portable.
+## 8. Private memory
 
-## 8. Private memory of each CLI
+Claude `~/.claude/projects/<project>/memory/`; Antigravity `~/.gemini/antigravity-cli/brain/`; Grok/Codex `--experimental-memory` / `[features] memories` (never enable, `AGENTS.md` section 6). Private memory is invisible to other agents; store shared facts in PG17 (`ONTOLOGY-USE.md`).
 
-| CLI | Location | Loaded when |
-| --- | --- | --- |
-| Claude Code | `~/.claude/projects/<project>/memory/` (`MEMORY.md` + entries, shared across worktrees) | Every session in that repo |
-| Antigravity | `~/.gemini/antigravity-cli/brain/` | Per conversation |
-| Grok Build, Codex | `--experimental-memory` / `[features] memories` | Never enable (`AGENTS.md` section 6) |
+## 9. Stages, pacing, and standing policy
 
-Private memory is unreviewed and invisible to other agents (`AGENTS.md` section 5); delete entries contradicting shared instructions or task state.
+- Start stages via `ap run < request.json` (`crates/ap/README.md`, "One stage"); unit pipeline via `ap unit run <key>` (`specs/ap/unit-run.md`). Wrap headless runs in `bwrap`; `claude`/`codex` are **review-only** (`/etc/agent-platform/policy.json`, `AGENTS.md` section 6); `implementer`/`fixer` use `agy`. Cross-family reviews use `ap run`/`ap review`, never direct CLI on stage accounts.
+- The `ontology.qualified` key of `/etc/agent-platform/policy.json` is checked by `ap unit ready` for `kind == schema` only (passes when absent/empty); it does not replace policy allowlists or review-only rules.
+- `codex` stages mount stripped `auth.json` under `CODEX_HOME`, cap effort (`low`/`medium`/`high`), ignore `compact_window`/`compact_percent`, and cannot resume (`specs/ap/run.md`). `env` refuses `CLAUDE_*`, `CODEX_*`, `OPENAI_*` (`env_forbidden`).
+- Live reads:
+  - `ont fn sql_pace <<< '{"parameters":{"pool":"quota-agy"}}'` (pacing / `in_flight_max` / `start_allowed`)
+  - `ont fn sql_pool_daily_share <<< '{}'` (daily pool share)
+  - `ont fn sql_active_suppressions <<< '{}'` (active pauses)
+  - `ont fn sql_route_model <<< '{}'` (live model/pool ranking)
+  - `ap measure sessions` (session telemetry, `specs/ap/measure.md`)
+- Live process != progress: check CPU, last stream event, lock holders; guards read refusal `code`, not text. Record `systemctl is-active` before stopping timers; restart only those. `tailscale status` `-` means offline (check `--json` `Online`).
 
-## 9. A stage or a unit of work on this host
+## 10. Claude Code headless
 
-- Start a stage (`implementer`, `fixer`, `verifier`, `reviewer`) via `ap run < request.json` (`crates/ap/README.md`, "One stage"): `claude`/`codex` are review-only (`AGENTS.md` section 6); `implementer`/`fixer` use `agy`. Transient scope, `timeout_seconds`, `<out>.run.json`, allow-list `bwrap`. Cross-family reviews use `ap run`/`ap review`, never direct CLI on stage accounts.
-- `codex` stages mount stripped `auth.json` under `CODEX_HOME=<home>`, cap `effort` (`low`/`medium`/`high`), ignore `compact_window`/`compact_percent`, cannot resume (`specs/ap/run.md`).
-- Telemetry of the three runtimes: `ap measure sessions` (`specs/ap/measure.md`).
-- Live process != progress: check CPU, last stream event, lock holders first. Guards read refusal `code`, never text. Before stopping timers keep `systemctl is-active`; restart only those. `tailscale status` `-` means offline: read `--json` `Online`.
-- Unit pipeline: `ap unit run <key>` (`specs/ap/unit-run.md`). `compact_window` (`100000`–`1000000`) sets `CLAUDE_CODE_AUTO_COMPACT_WINDOW` on Claude; `env` refuses `CLAUDE_*`, `CODEX_*`, `OPENAI_*` (`env_forbidden`).
+`claude --print --output-format stream-json --verbose --model <m> --effort <e> --session-id <uuid> "<p>"` (`--add-dir <dir>`). Resume: `--resume <id>` in same cwd.
 
-## 10. Claude Code without a terminal UI
+- Caps/perms: `timeout <sec>`, `--max-turns <n>`, `--max-budget-usd <amt>`, `--permission-mode bypassPermissions|auto|dontAsk` (`--allowedTools`), `--permission-prompts none`.
+- Isolation: `--strict-mcp-config`, `--settings '{"disableAllHooks":true,"autoMemoryEnabled":false}'`, `--disable-slash-commands`, `--setting-sources user`, `--safe-mode` (`--bare` needs API key).
+- Compaction: `--autocompact <tokens>`, `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` (lowers only).
+- Events/limits: `init.session_id`, `result.{is_error,num_turns,permission_denials,usage,modelUsage}`, `rate_limit_event` (`"error":"rate_limit"` / `ap run` exit 75 `cut`).
 
-Account dir: `~/.claude` or `CLAUDE_CONFIG_DIR`.
+## 11. Antigravity headless
 
-| Need | Flag / detail |
-| --- | --- |
-| Run | `claude --print --output-format stream-json --verbose --model <model> --effort <effort> --session-id <uuid> "<prompt>"` (`--add-dir <dir>`; `stream-json` needs `--verbose`) |
-| Caps | `timeout <sec>` or `ap run`; `--max-turns <n>`, `--max-budget-usd <amt>` |
-| Permissions | `--permission-mode bypassPermissions`; `auto`; `dontAsk` + `--allowedTools "<rule>"`; `--permission-prompts none` (`result.permission_denials`) |
-| Isolation | `--strict-mcp-config` (+ `--mcp-config <file>`); `--settings '{"disableAllHooks":true,"autoMemoryEnabled":false}'`; `--disable-slash-commands`; `--setting-sources user`; `--safe-mode` (`--bare` needs API key) |
-| Compaction | `--autocompact <tokens>` (launch only); `CLAUDE_CODE_AUTO_COMPACT_WINDOW` overrides; `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` lowers only; `--debug-file` |
-| Events & usage | `session_id` on `init`; `result` (`is_error`, `num_turns`, `permission_denials`, `usage`, `modelUsage`); `tool_use` in `assistant` |
-| Resume | `claude --print --output-format stream-json --verbose --resume <session-id> "<prompt>"` in same cwd |
-| Subagents | async; follow up: `SendMessage`; cost: `subagents/*.jsonl` |
-| Rate limits | `rate_limit_event` (`rate_limit_info.status`, `unifiedWindows.{five_hour,seven_day}`); `"error":"rate_limit"` / `ap run` exit 75 (`cut`) |
+`agy --print "<p>" --output-format stream-json --model <slug> --effort <e>` (`--add-dir <dir>`, `agy models`, stdin JSON via `--input-format stream-json` without `--print`). Resume: `--conversation <id>` in same cwd & `HOME`.
 
-## 11. Antigravity CLI without a terminal UI
+- Safety/bounds: `AGY_CLI_DISABLE_AUTO_UPDATE=true`, `--print-timeout <dur>` (read result before retry), `--dangerously-skip-permissions` or `--mode auto|accept-edits|plan` (`auto` needs terminal sandbox, else `default` soft-denies exit 0), wrap in `bwrap`.
+- Isolation: disposable `HOME` linking only `.gemini/antigravity-cli/antigravity-oauth-token` + pointers (no `.gemini/config/`); never edit `mcp_config.json`, `agy mcp disable/remove`, or `HOME=` a stage home.
+- One-off runs: `scripts/ap-adhoc-run` (enforces `policy.json` allowlist and review-only rule; 3-tier cross-family review fallback via `--runtime auto --task review`), `agy-print` (`agy-pick --task ...`), `claude-print` (`claude-pick --task review`, `--allow-non-review` override, no API keys), bulk non-PII `ap-batch-vertex`.
+- Quota: `agy usage --json` or `ap status --quota`.
 
-Config dir: `~/.gemini` (multi-account profiles: section 1).
+## 12. Claude Code code mode
 
-| Need | Flag / detail |
-| --- | --- |
-| Run | `agy --print "<prompt>" --output-format stream-json --model <slug> --effort <effort>` (`--add-dir <dir>`; `agy models` lists slugs; stdin JSON: `--input-format stream-json` + `--output-format stream-json`, no `--print`) |
-| Auto-update / bound | `AGY_CLI_DISABLE_AUTO_UPDATE=true`; `--print-timeout <duration>` (e.g. `15m`; read result before retrying) |
-| Permissions | `--dangerously-skip-permissions`; `--mode auto\|accept-edits\|plan` (`auto` needs terminal sandbox, else `default` soft-denies exit 0); `permissions.allow`; wrap headless runs in `bwrap` |
-| Isolation | Disposable `HOME=<dir>` linking only `.gemini/antigravity-cli/antigravity-oauth-token` + pointers, no `.gemini/config/` (never edit `mcp_config.json`, `agy mcp disable/remove`, or `HOME=` a stage home); `--disable-slash-commands`, `--settings '<json>'` |
-| Compaction & events | Auto-checkpoint near limit; `/compact`; `/context` (TUI). `conversation_id` on `init`/`step_update`/`result`; `result.{response,status,error,usage}` |
-| Resume & quota | `--conversation <conversation_id>` in same cwd & `HOME` (`--continue` latest). `agy usage` (`--json`) or `agy --print /usage` |
-| One-off runs | `agy-print` (`agy-pick --task ...`, floor default `0.0`): primary for Corpus SSoT designs/plans (`neon`/`carbon`); `claude-print` (`claude-pick --task review`, floor default `0.0`): review-only by default (`--allow-non-review` override, no API keys); bulk non-PII audits/evals/triage: `ap-batch-vertex` |
+In JS REPL turns: one blocking `ap status --wait <intent>`; UTF-8 bytes `unescape(encodeURIComponent(s)).length`; stdin JSON via file (`< file`, never `< /dev/stdin`); regex in JS string `${re}`; await `.then` inside script; mid-turn messages appear as `queue-operation` (`"enqueue"`) in session record.
 
-## 12. Claude Code's code mode
+## 13. Grok Build and Codex headless
 
-In code-mode JS REPL turns:
-- Blocking wait: one `ap status --wait <intent>` (section 2).
-- UTF-8 byte count: `unescape(encodeURIComponent(s)).length` (no `Buffer`/`TextEncoder`/`process`).
-- Stdin JSON: write a file and redirect `< file`, never `< /dev/stdin`.
-- Backslashes: store regex in a JS string, interpolate `${re}` (templates pass `\\` verbatim).
-- Unawaited `.then` after script end makes no call: await inside.
-- Mid-turn messages: `queue-operation` (`"enqueue"`) in session record (section 3), matched by text.
+Sign-in: `grok login --device-auth`, `codex login` (`XAI_API_KEY` in scripts). Wrap in `bwrap`; `grok --always-approve`, `codex --sandbox danger-full-access`, `codex --dangerously-bypass-approvals-and-sandbox` need task authority.
 
-## 13. Grok Build and Codex without a terminal UI
-
-Config dirs: `~/.grok`, `$CODEX_HOME` (`~/.codex`). Sign-in: `grok login --device-auth`, `codex login` (`codex login status`); `XAI_API_KEY` in scripts. Wrap headless runs in `bwrap` (section 11); `grok --always-approve`, `codex --sandbox danger-full-access`, `codex --dangerously-bypass-approvals-and-sandbox` need task authority.
-
-| Need | Grok Build | Codex |
-| --- | --- | --- |
-| Run | `grok --no-auto-update -p "<prompt>" --output-format streaming-json --model <model> --effort <effort> --cwd <dir>` (`plain`, `json`, `streaming-json`; `grok agent stdio` ACP) | `codex exec "<prompt>" --json --sandbox workspace-write --cd <dir> --model <model>` (`-o <file>` final message) |
-| Isolation | `--max-turns <n>`; `--no-memory`, `--no-subagents`; `--allow`, `--deny`, `--sandbox <profile>` | `--ignore-user-config`, `--ignore-rules`; project config/MCP only if trusted (never `--trust`) |
-| Session | `--session-id <uuid>`; `.sessionId` in JSON; `grok sessions list`; `--resume <session-id>` in same cwd | Rollouts under `$CODEX_HOME/sessions/` unless `--ephemeral`; `thread.started` -> `thread_id`; `codex exec resume <session-id>` |
+- **Grok**: `grok --no-auto-update -p "<p>" --output-format streaming-json --model <m> --effort <e> --cwd <dir>` (`--max-turns`, `--no-memory`, `--no-subagents`, `--sandbox <profile>`, `--resume <id>`).
+- **Codex**: `codex exec "<p>" --json --sandbox workspace-write --cd <dir> --model <m>` (`-o <file>`, `--ignore-user-config`, `--ignore-rules`, never `--trust`, `codex exec resume <id>`).
