@@ -4146,6 +4146,7 @@ fn poll_deliver_run(
         Err(_) => Err("finding_not_opened".to_owned()),
     };
     let key = finding.as_ref().ok().cloned();
+    let _ = apply_rule_outcome_locked(state, &rule.name, false, Some(&term.reason), ts);
     let id = format!("deliver-terminal:{}", term.digest);
     if !state.inbox.iter().any(|e| e.id == id) {
         state.inbox.push(InboxEvent {
@@ -6821,25 +6822,51 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
             }
         }
         "pause" => {
-            let Some(name) = argv.get(1).and_then(|s| s.to_str()) else {
+            let mut positional = Vec::new();
+            let mut reason = "manual_pause".to_owned();
+            let mut idx = 1;
+            while idx < argv.len() {
+                let tok = argv[idx].to_string_lossy();
+                match tok.as_ref() {
+                    "--state-dir" | "--store" => idx += 2,
+                    "--reason" => {
+                        if let Some(r) = argv.get(idx + 1) {
+                            reason = r.to_string_lossy().into_owned();
+                        }
+                        idx += 2;
+                    }
+                    _ => {
+                        positional.push(tok.into_owned());
+                        idx += 1;
+                    }
+                }
+            }
+            let Some(name) = positional.first() else {
                 return emit_err(&OrchestrateError::new(
                     "usage",
                     "args",
                     "expected rule name",
                 ));
             };
-            let reason = argv
-                .windows(2)
-                .find(|w| w[0].to_string_lossy() == "--reason")
-                .map(|w| w[1].to_string_lossy().into_owned())
-                .unwrap_or_else(|| "manual_pause".to_owned());
             match orch.pause_rule(name, &reason, now) {
                 Ok(rec) => emit_json(&json!({"status": "paused", "pause": rec})),
                 Err(e) => emit_err(&e),
             }
         }
         "resume" => {
-            let Some(name) = argv.get(1).and_then(|s| s.to_str()) else {
+            let mut positional = Vec::new();
+            let mut idx = 1;
+            while idx < argv.len() {
+                let tok = argv[idx].to_string_lossy();
+                match tok.as_ref() {
+                    "--state-dir" | "--store" => idx += 2,
+                    _ => {
+                        positional.push(tok.into_owned());
+                        idx += 1;
+                    }
+                }
+            }
+            let Some(name) = positional.first() else {
                 return emit_err(&OrchestrateError::new(
                     "usage",
                     "args",
@@ -6859,6 +6886,77 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
     }
 }
 
+fn apply_rule_outcome_locked(
+    state: &mut DurableState,
+    rule_name: &str,
+    ok: bool,
+    failure_signature: Option<&str>,
+    at: &str,
+) -> Option<AutoPauseRecord> {
+    if !state.rules.contains_key(rule_name) {
+        return None;
+    }
+    let entry = RuleOutcomeEntry {
+        ok,
+        failure_signature: failure_signature.map(str::to_owned),
+        at: at.to_owned(),
+    };
+    let hist = state
+        .rule_recent_outcomes
+        .entry(rule_name.to_owned())
+        .or_default();
+    hist.push(entry);
+    if hist.len() > AUTO_PAUSE_WINDOW_SIZE {
+        let drop_n = hist.len() - AUTO_PAUSE_WINDOW_SIZE;
+        hist.drain(0..drop_n);
+    }
+    let mut consec = 0usize;
+    let sig = failure_signature.unwrap_or("unknown");
+    if !ok {
+        for e in hist.iter().rev() {
+            if !e.ok && e.failure_signature.as_deref().unwrap_or("unknown") == sig {
+                consec += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    let window_fails = hist.iter().filter(|e| !e.ok).count();
+    let trip_reason = if consec >= AUTO_PAUSE_CONSECUTIVE_FAILURES {
+        Some(format!("{consec}x_consecutive:{sig}"))
+    } else if hist.len() >= AUTO_PAUSE_WINDOW_SIZE && window_fails >= AUTO_PAUSE_WINDOW_FAILURES {
+        Some(format!("fail_rate_{window_fails}_of_{}", hist.len()))
+    } else {
+        None
+    };
+    if let Some(reason) = trip_reason {
+        if let Some(r) = state.rules.get_mut(rule_name) {
+            r.enabled = false;
+        }
+        let rec = AutoPauseRecord {
+            rule: rule_name.to_owned(),
+            reason: reason.clone(),
+            paused_at: at.to_owned(),
+            failure_signature: sig.to_owned(),
+            consecutive_failures: consec,
+            manual: false,
+        };
+        state.paused_rules.insert(rule_name.to_owned(), rec.clone());
+        state.outbox_seq += 1;
+        let oid = format!("n{}", state.outbox_seq);
+        state.outbox_pending.push(OutboxEntry {
+            id: oid,
+            at: at.to_owned(),
+            rule: rule_name.to_owned(),
+            event: format!("auto_paused:{rule_name}"),
+            text: format!("[auto-paused] {rule_name}: {reason}"),
+        });
+        Some(rec)
+    } else {
+        None
+    }
+}
+
 impl Orchestrator {
     /// Record a rule execution outcome and trip Automatic Pausing when >=3 consecutive identical
     /// terminal failures or >=80% fail rate across the trailing 10 runs occurs.
@@ -6869,71 +6967,13 @@ impl Orchestrator {
         failure_signature: Option<&str>,
         now: SystemTime,
     ) -> Result<Option<AutoPauseRecord>, OrchestrateError> {
+        let _lock = self.acquire_lock()?;
         let mut state = self.load_state()?;
         if !state.rules.contains_key(rule_name) {
             return Err(OrchestrateError::new("unknown_rule", "rule", rule_name));
         }
         let at = crate::run::stamp(now);
-        let entry = RuleOutcomeEntry {
-            ok,
-            failure_signature: failure_signature.map(str::to_owned),
-            at: at.clone(),
-        };
-        let hist = state
-            .rule_recent_outcomes
-            .entry(rule_name.to_owned())
-            .or_default();
-        hist.push(entry);
-        if hist.len() > AUTO_PAUSE_WINDOW_SIZE {
-            let drop_n = hist.len() - AUTO_PAUSE_WINDOW_SIZE;
-            hist.drain(0..drop_n);
-        }
-        let mut consec = 0usize;
-        let sig = failure_signature.unwrap_or("unknown");
-        if !ok {
-            for e in hist.iter().rev() {
-                if !e.ok && e.failure_signature.as_deref().unwrap_or("unknown") == sig {
-                    consec += 1;
-                } else {
-                    break;
-                }
-            }
-        }
-        let window_fails = hist.iter().filter(|e| !e.ok).count();
-        let trip_reason = if consec >= AUTO_PAUSE_CONSECUTIVE_FAILURES {
-            Some(format!("{consec}x_consecutive:{sig}"))
-        } else if hist.len() >= AUTO_PAUSE_WINDOW_SIZE && window_fails >= AUTO_PAUSE_WINDOW_FAILURES
-        {
-            Some(format!("fail_rate_{window_fails}_of_{}", hist.len()))
-        } else {
-            None
-        };
-        let paused = if let Some(reason) = trip_reason {
-            if let Some(r) = state.rules.get_mut(rule_name) {
-                r.enabled = false;
-            }
-            let rec = AutoPauseRecord {
-                rule: rule_name.to_owned(),
-                reason: reason.clone(),
-                paused_at: at.clone(),
-                failure_signature: sig.to_owned(),
-                consecutive_failures: consec,
-                manual: false,
-            };
-            state.paused_rules.insert(rule_name.to_owned(), rec.clone());
-            state.outbox_seq += 1;
-            let oid = format!("n{}", state.outbox_seq);
-            state.outbox_pending.push(OutboxEntry {
-                id: oid,
-                at,
-                rule: rule_name.to_owned(),
-                event: format!("auto_paused:{rule_name}"),
-                text: format!("[auto-paused] {rule_name}: {reason}"),
-            });
-            Some(rec)
-        } else {
-            None
-        };
+        let paused = apply_rule_outcome_locked(&mut state, rule_name, ok, failure_signature, &at);
         self.save_state_atomic(&state)?;
         Ok(paused)
     }
@@ -6944,6 +6984,7 @@ impl Orchestrator {
         reason: &str,
         now: SystemTime,
     ) -> Result<AutoPauseRecord, OrchestrateError> {
+        let _lock = self.acquire_lock()?;
         let mut state = self.load_state()?;
         let rule = state
             .rules
@@ -6964,6 +7005,7 @@ impl Orchestrator {
     }
 
     pub fn resume_rule(&self, rule_name: &str) -> Result<AutomationRule, OrchestrateError> {
+        let _lock = self.acquire_lock()?;
         let mut state = self.load_state()?;
         let rule = state
             .rules
@@ -6987,7 +7029,7 @@ impl Orchestrator {
             DEFAULT_DELIVER_COALESCE_SECONDS, DEFAULT_SCHEMA_FREEZE_PATH,
             OrchestrateConstraintSolver, PartitionKey, ReportedState, WavePlanCandidate,
         };
-        let state = self.load_state().unwrap_or_default();
+        let state = self.load_state()?;
         let now_secs = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let mut reported = ReportedState::collect_local(
             now_secs,
@@ -6995,6 +7037,16 @@ impl Orchestrator {
             Path::new(DEFAULT_SCHEMA_FREEZE_PATH),
         );
         reported.paused_rules = state.paused_rules.keys().cloned().collect();
+        let manual_pause = state
+            .paused_rules
+            .values()
+            .find(|p| p.manual)
+            .map(|p| format!("{}:{}", p.rule, p.reason));
+        let auto_pause = state
+            .paused_rules
+            .values()
+            .find(|p| !p.manual)
+            .map(|p| format!("{}:{}", p.rule, p.reason));
         for (wave, until) in &state.lead_busy {
             if *until > now_secs {
                 reported
@@ -7016,35 +7068,29 @@ impl Orchestrator {
             candidates.push(WavePlanCandidate {
                 wave: wf.to_owned(),
                 repository: "park-kyungchan/lifecycle-platform".to_owned(),
-                write_set: vec!["crates/ap/src/orchestrate.rs".to_owned()],
+                write_set: vec![],
                 action: Default::default(),
                 prefers_pc: true,
                 requires_owner_word: false,
                 owner_word_granted: false,
-                manual_suppression: None,
-                auto_suppression: state
-                    .paused_rules
-                    .get("deliver-run-on-merge")
-                    .map(|p| p.reason.clone()),
+                manual_suppression: manual_pause.clone(),
+                auto_suppression: auto_pause.clone(),
                 dependencies_installed: vec![],
                 required_dependencies: vec![],
             });
         } else {
-            for (wave, _) in &state.lead_cases {
+            for wave in state.lead_cases.keys() {
                 let name = wave.split('|').next().unwrap_or(wave).to_owned();
                 candidates.push(WavePlanCandidate {
                     wave: name,
                     repository: "park-kyungchan/lifecycle-platform".to_owned(),
-                    write_set: vec!["crates/ap/src/orchestrate.rs".to_owned()],
+                    write_set: vec![],
                     action: Default::default(),
                     prefers_pc: true,
                     requires_owner_word: false,
                     owner_word_granted: false,
-                    manual_suppression: None,
-                    auto_suppression: state
-                        .paused_rules
-                        .get("deliver-run-on-merge")
-                        .map(|p| p.reason.clone()),
+                    manual_suppression: manual_pause.clone(),
+                    auto_suppression: auto_pause.clone(),
                     dependencies_installed: vec![],
                     required_dependencies: vec![],
                 });

@@ -269,6 +269,41 @@ fn touches_schema(write_set: &[String]) -> bool {
     })
 }
 
+fn atomic_partition_parts(key: &str) -> BTreeSet<String> {
+    if let Some(inner) = key
+        .strip_prefix("compound:[")
+        .and_then(|s| s.strip_suffix(']'))
+    {
+        inner
+            .split('+')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect()
+    } else if !key.trim().is_empty() {
+        [key.trim().to_owned()].into_iter().collect()
+    } else {
+        BTreeSet::new()
+    }
+}
+
+fn paths_overlap(a: &str, b: &str) -> bool {
+    let na = a.trim().trim_start_matches("./").trim_start_matches('/');
+    let nb = b.trim().trim_start_matches("./").trim_start_matches('/');
+    if na.is_empty() || nb.is_empty() {
+        return false;
+    }
+    if na == nb {
+        return true;
+    }
+    let pa = na.trim_end_matches('/');
+    let pb = nb.trim_end_matches('/');
+    na.ends_with('/') && nb.starts_with(na)
+        || nb.ends_with('/') && na.starts_with(nb)
+        || nb.starts_with(&format!("{pa}/"))
+        || na.starts_with(&format!("{pb}/"))
+}
+
 /// Pure deterministic 5-Constraint Apollo Solver (`C1`..`C5`).
 pub struct OrchestrateConstraintSolver;
 
@@ -276,6 +311,7 @@ impl OrchestrateConstraintSolver {
     pub fn evaluate_wave(cand: &WavePlanCandidate, state: &ReportedState) -> WavePlan {
         let partition = PartitionKey::from_write_set(&cand.repository, &cand.write_set);
         let pkey = partition.as_str();
+        let cand_parts = atomic_partition_parts(&pkey);
         let req_lock = partition.requires_build_lock();
         let action = match cand.action {
             PlanActionOverride::Upgrade => PlanAction::Upgrade,
@@ -284,29 +320,35 @@ impl OrchestrateConstraintSolver {
         let mut blocking = Vec::new();
         let mut bypassed = Vec::new();
 
-        // C1: Write-Set Disjointness (partition lock + cross-partition overlaps).
-        if let Some(holder) = state.active_leases.get(&pkey)
-            && holder != &cand.wave
-        {
-            blocking.push(ExplainedConstraint {
-                constraint: "C1".to_owned(),
-                blocking: BlockingConstraint {
-                    kind: ConstraintKind::ManualSuppression,
-                    code: "write_set_overlap".to_owned(),
-                    detail: format!("partition {pkey} already leased by wave {holder}"),
-                    bypassable_by_rollback: false,
-                },
-                unblock_action: format!(
-                    "Wait for active lease {holder} on partition {pkey} (or remove shared path from write_set)."
-                ),
-            });
+        // C1: Write-Set Disjointness (atomic intersection catches Compound <-> Core/Content leases!).
+        for (lease_key, holder) in &state.active_leases {
+            if holder == &cand.wave {
+                continue;
+            }
+            let lease_parts = atomic_partition_parts(lease_key);
+            if cand_parts.intersection(&lease_parts).next().is_some() {
+                blocking.push(ExplainedConstraint {
+                    constraint: "C1".to_owned(),
+                    blocking: BlockingConstraint {
+                        kind: ConstraintKind::ManualSuppression,
+                        code: "write_set_overlap".to_owned(),
+                        detail: format!(
+                            "partition {pkey} intersects leased partition {lease_key} (wave {holder})"
+                        ),
+                        bypassable_by_rollback: false,
+                    },
+                    unblock_action: format!(
+                        "Wait for active lease {holder} on partition {lease_key} (or remove shared path from write_set)."
+                    ),
+                });
+            }
         }
         if !state.write_set_overlaps.is_empty()
             && cand.write_set.iter().any(|p| {
                 state
                     .write_set_overlaps
                     .iter()
-                    .any(|ov| ov == p || ov.contains(p.as_str()))
+                    .any(|ov| paths_overlap(ov, p))
             })
         {
             blocking.push(ExplainedConstraint {
@@ -409,7 +451,7 @@ impl OrchestrateConstraintSolver {
                         .to_owned(),
             });
         }
-        if req_lock && state.build_lock_held && action != PlanAction::Rollback {
+        if req_lock && state.build_lock_held {
             blocking.push(ExplainedConstraint {
                 constraint: "C3".to_owned(),
                 blocking: BlockingConstraint {
@@ -421,20 +463,27 @@ impl OrchestrateConstraintSolver {
                 unblock_action: "Wait for build.lock holder to exit or run non-Rust partitions (content/dashboard).".to_owned(),
             });
         }
-        if req_lock && state.vps_load_1m >= VPS_LOAD_THRESHOLD && action != PlanAction::Rollback {
-            blocking.push(ExplainedConstraint {
-                constraint: "C3".to_owned(),
-                blocking: BlockingConstraint {
-                    kind: ConstraintKind::DiskFloor,
-                    code: "vps_load_high".to_owned(),
-                    detail: format!(
-                        "VPS load_1m {:.2} >= threshold {VPS_LOAD_THRESHOLD:.2}",
-                        state.vps_load_1m
-                    ),
-                    bypassable_by_rollback: false,
-                },
-                unblock_action: "Offload checks/builds to Local PC (apcheck@ap-checks) or wait for load to drop.".to_owned(),
-            });
+        if req_lock && state.vps_load_1m >= VPS_LOAD_THRESHOLD {
+            if action == PlanAction::Rollback {
+                bypassed.push(format!(
+                    "vps_load_bypassed_by_rollback:{:.2}",
+                    state.vps_load_1m
+                ));
+            } else {
+                blocking.push(ExplainedConstraint {
+                    constraint: "C3".to_owned(),
+                    blocking: BlockingConstraint {
+                        kind: ConstraintKind::DiskFloor,
+                        code: "vps_load_high".to_owned(),
+                        detail: format!(
+                            "VPS load_1m {:.2} >= threshold {VPS_LOAD_THRESHOLD:.2}",
+                            state.vps_load_1m
+                        ),
+                        bypassable_by_rollback: true,
+                    },
+                    unblock_action: "Offload checks/builds to Local PC (apcheck@ap-checks) or wait for load to drop.".to_owned(),
+                });
+            }
         }
 
         // C4: Product Dependency & Quality-First.

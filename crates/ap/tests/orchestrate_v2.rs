@@ -5,10 +5,12 @@ use ap::apollo_solver::{
     SchemaFreezeState, WavePlanCandidate,
 };
 use ap::deliver_apollo::{PlanStatus, SpokeMode};
-use ap::orchestrate::{AUTO_PAUSE_CONSECUTIVE_FAILURES, AutomationRule, Orchestrator};
-use std::collections::BTreeMap;
+use ap::orchestrate::{
+    AUTO_PAUSE_CONSECUTIVE_FAILURES, AUTO_PAUSE_WINDOW_FAILURES, AUTO_PAUSE_WINDOW_SIZE,
+    AutomationRule, Orchestrator,
+};
 use std::fs;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 #[test]
 fn scn_01_write_set_partition_collision_and_dashboard_parallel() {
@@ -71,8 +73,41 @@ fn scn_01_write_set_partition_collision_and_dashboard_parallel() {
             "content/SHA256SUMS".to_owned(),
         ],
     );
-    assert!(compound.requires_build_lock());
-    assert!(compound.as_str().starts_with("compound:["));
+    // Compound <-> Core atomic lease intersection must fail closed in both directions.
+    let mut core_leased = ReportedState::default();
+    core_leased
+        .active_leases
+        .insert(PartitionKey::Core.as_str(), "wave-core-active".to_owned());
+    let compound_cand = WavePlanCandidate {
+        wave: "wave-compound".to_owned(),
+        repository: "park-kyungchan/lifecycle-platform".to_owned(),
+        write_set: vec![
+            "crates/ap/src/orchestrate.rs".to_owned(),
+            "content/SHA256SUMS".to_owned(),
+        ],
+        action: PlanActionOverride::Upgrade,
+        prefers_pc: false,
+        requires_owner_word: false,
+        owner_word_granted: false,
+        manual_suppression: None,
+        auto_suppression: None,
+        dependencies_installed: vec![],
+        required_dependencies: vec![],
+    };
+    assert_eq!(
+        OrchestrateConstraintSolver::evaluate_wave(&compound_cand, &core_leased).status,
+        PlanStatus::Blocked
+    );
+
+    // Compound lease must also block an atomic Content wave.
+    let mut comp_leased = ReportedState::default();
+    comp_leased
+        .active_leases
+        .insert(compound.as_str(), "wave-compound".to_owned());
+    assert_eq!(
+        OrchestrateConstraintSolver::evaluate_wave(&content_colliding, &comp_leased).status,
+        PlanStatus::Blocked
+    );
 }
 
 #[test]
@@ -208,7 +243,40 @@ fn scn_05_auto_pause_circuit_breaker_and_manual_resume() {
     assert!(resumed.enabled);
     let st2 = orch.load_state().unwrap();
     assert!(!st2.paused_rules.contains_key("deliver-run-on-merge"));
-    let _ = SystemTime::now();
-    let _ = BTreeMap::<String, String>::new();
+
+    // 8-of-10 failure-rate window trips auto-pause even with distinct signatures.
+    for i in 0..AUTO_PAUSE_WINDOW_SIZE {
+        let ok = i < (AUTO_PAUSE_WINDOW_SIZE - AUTO_PAUSE_WINDOW_FAILURES);
+        let sig = format!("sig-{i}");
+        let _ = orch
+            .record_rule_outcome(
+                "deliver-run-on-merge",
+                ok,
+                if ok { None } else { Some(sig.as_str()) },
+                now,
+            )
+            .unwrap();
+    }
+    let st3 = orch.load_state().unwrap();
+    assert!(!st3.rules["deliver-run-on-merge"].enabled);
+    assert!(
+        st3.paused_rules["deliver-run-on-merge"]
+            .reason
+            .starts_with("fail_rate_")
+    );
+
+    // Manual pause must surface as manual_suppression (never rollback-bypassable auto_suppression).
+    let _ = orch.resume_rule("deliver-run-on-merge").unwrap();
+    let _ = orch
+        .pause_rule("deliver-run-on-merge", "owner_stop", now)
+        .unwrap();
+    let explained = orch.explain_plan(Some("w-check"), now).unwrap();
+    let blocking = explained["blocking_constraints"].as_array().unwrap();
+    assert!(
+        blocking
+            .iter()
+            .any(|b| b["blocking"]["code"] == "manual_suppression_active"),
+        "{explained}"
+    );
     let _ = fs::remove_dir_all(&tmp);
 }

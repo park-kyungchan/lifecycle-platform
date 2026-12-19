@@ -33,14 +33,29 @@ fn adhoc_dir(s: &impl System) -> String {
         .unwrap_or_else(|| DEFAULT_ADHOC_DIR.to_owned())
 }
 
+use std::io::{Read as IoRead, Seek, SeekFrom};
+
 fn has_result_tail(path: &Path) -> bool {
-    let Ok(text) = fs::read_to_string(path) else {
+    let Ok(mut f) = fs::File::open(path) else {
         return true; // unreadable is handled separately; avoid false stall alerts.
     };
-    text.lines()
-        .rev()
-        .take(5)
-        .any(|line| line.contains("\"event\":\"result\""))
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let start = len.saturating_sub(4096);
+    if f.seek(SeekFrom::Start(start)).is_err() {
+        return true;
+    }
+    let mut buf = Vec::new();
+    if f.read_to_end(&mut buf).is_err() {
+        return true;
+    }
+    let text = String::from_utf8_lossy(&buf);
+    text.lines().rev().take(5).any(|line| {
+        line.contains("\"event\"")
+            && line.contains("\"result\"")
+            && serde_json::from_str::<Value>(line)
+                .ok()
+                .is_some_and(|v| v["event"] == "result")
+    })
 }
 
 pub(crate) fn scan_silent_adhoc(dir: &Path, now: u64) -> Vec<(String, u64)> {
@@ -98,7 +113,8 @@ pub(crate) fn detect(s: &mut impl System, now: u64) -> Reading {
         ));
     }
 
-    // 2. Idle agent_session rows while open severity=act findings remain.
+    // 2. Idle agent_session rows while non-sessions open severity=act findings remain
+    // (excludes watch:sessions itself so the finding auto-resolves once real act work clears!).
     if let Ok(findings) = store::search_bulk(
         s,
         None,
@@ -107,30 +123,37 @@ pub(crate) fn detect(s: &mut impl System, now: u64) -> Reading {
             json!({"eq": ["state", "open"]}),
             json!({"eq": ["severity", "act"]}),
         ],
-    ) && !findings.is_empty()
-        && let Ok(sessions) = store::search_bulk(s, None, "agent_session", vec![])
-    {
-        let idle: Vec<String> = sessions
+    ) {
+        let real_act: Vec<_> = findings
             .into_iter()
-            .filter(|(_, f)| {
-                matches!(
-                    f.get("state").and_then(Value::as_str),
-                    Some("idle" | "waiting")
-                )
-            })
-            .map(|(k, _)| k)
+            .filter(|(_, f)| f.get("detector").and_then(Value::as_str) != Some("watch:sessions"))
             .collect();
-        if !idle.is_empty() {
-            r.signals.push(Signal::new(
-                "idle_lead_with_pending_work".into(),
-                "act",
-                &format!(
-                    "{} idle/waiting session(s) while {} open act finding(s) remain",
-                    idle.len(),
-                    findings.len()
-                ),
-                format!("sessions={}", idle.join(", ")),
-            ));
+        if !real_act.is_empty()
+            && let Ok(sessions) = store::search_bulk(s, None, "agent_session", vec![])
+        {
+            let mut idle: Vec<String> = sessions
+                .into_iter()
+                .filter(|(_, f)| {
+                    matches!(
+                        f.get("state").and_then(Value::as_str),
+                        Some("idle" | "waiting")
+                    ) && f.get("unit").is_none_or(Value::is_null)
+                })
+                .map(|(k, _)| k)
+                .collect();
+            idle.sort();
+            if !idle.is_empty() {
+                r.signals.push(Signal::new(
+                    "idle_lead_with_pending_work".into(),
+                    "act",
+                    &format!(
+                        "{} idle/waiting lead session(s) while {} open act finding(s) remain",
+                        idle.len(),
+                        real_act.len()
+                    ),
+                    format!("sessions={}", idle.join(", ")),
+                ));
+            }
         }
     }
 

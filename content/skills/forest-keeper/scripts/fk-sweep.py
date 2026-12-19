@@ -71,16 +71,25 @@ def probe_herdr():
     return agents
 
 
+def _safe_json(text):
+    try:
+        return json.loads(text)
+    except (ValueError, TypeError):
+        return None
+
+
 def probe_brief():
     rc, out, _ = run(["ap", "status", "--sql-brief"], timeout=10)
-    return json.loads(out) if rc == 0 and out.startswith("{") else {}
+    data = _safe_json(out) if rc == 0 and out.startswith("{") else None
+    return data if isinstance(data, dict) else {}
 
 
 def probe_quota():
     rc, out, _ = run(["ap", "status", "--quota"], timeout=15)
     issues = []
     if rc == 0 and out.startswith("{"):
-        for row in json.loads(out).get("accounts", []):
+        data = _safe_json(out)
+        for row in (data or {}).get("accounts", []):
             if row.get("status") not in ("live", "observed"):
                 issues.append({
                     "runtime": row.get("runtime"),
@@ -94,7 +103,7 @@ def probe_quota():
 def probe_orch():
     rc, out, _ = run(["ap", "orchestrate", "status"], timeout=8)
     if rc == 0 and out.startswith("{"):
-        d = json.loads(out)
+        d = _safe_json(out) or {}
         return {
             "rules_count": d.get("rules_count", 0),
             "sessions_count": d.get("sessions_count", 0),
@@ -116,7 +125,8 @@ def probe_pg():
         ["docker", "exec", "--user", "postgres", "ap-pg", "psql", "-U", "postgres", "-d", "corpus", "-Atc", sql],
         timeout=6,
     )
-    return json.loads(out) if rc == 0 and out.startswith("{") else {}
+    data = _safe_json(out) if rc == 0 and out.startswith("{") else None
+    return data if isinstance(data, dict) else {}
 
 
 def probe_git_parity():
@@ -138,8 +148,9 @@ def probe_adhoc_and_batches():
             try:
                 age_s = int(now_ts - p.stat().st_mtime)
                 if 180 < age_s < 1800:
-                    tail = p.read_text(encoding="utf-8", errors="replace").splitlines()[-3:]
-                    if not any('"event":"result"' in line for line in tail):
+                    tail = p.read_text(encoding="utf-8", errors="replace").splitlines()[-5:]
+                    has_res = any((_safe_json(line) or {}).get("event") == "result" for line in tail)
+                    if not has_res:
                         silent_logs.append({"log": p.name, "silent_s": age_s})
             except OSError:
                 pass
