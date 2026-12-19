@@ -1,23 +1,13 @@
 #!/usr/bin/env python3
-"""agy-pick: choose the Antigravity (agy) model, effort and account for one headless run.
+"""agy-pick: select agy (model, effort, account) from policy.json and live quota.
 
-Usage:
-  agy-pick --task <extract|bounded|debug|review|design> [--family helium|neon|carbon] [--effort low|medium|high|xhigh] [--floor <frac>] [--account <label|home>]
-  agy-pick <model> [--floor <frac>] [--account <label|home>]
-
-Task classes are distinct from effort levels:
-  extract -> (helium, low)    bounded -> (helium, medium)   debug -> (helium, high)
-  review  -> (neon, high)     design  -> (neon, high)
-Override family (--family) or effort (--effort low|medium|high|xhigh); models.allowed still gates the final slug
-(no silent downgrade). Retired gemini-4-hydrogen-* slugs are always refused (model_retired, exit 2).
-
-Reads agy accounts of /etc/agent-platform/policy.json (key "agy", in policy order), reads each account's quota
-with "agy usage --json" in a throwaway HOME holding only a copy of the OAuth token, and answers ONE JSON line:
-  {"status":"ok","account":"a","home":"/root/.agy-accounts/a","model":...,"effort":...,
-   "task":...,"family":...,"group":...,"weekly":0.80,"five_hour":0.19,"min_weekly":0.0,"reason":...,"accounts":[...]}
-An account is usable when weekly > floor (--floor else AGY_PICK_MIN_WEEKLY, default 0.0) and 5h > 0 (absent 5h does not
-limit). Largest weekly share wins; ties go to policy order. Forced --account also stops with "exhausted" (exit 3)
-when at/below floor or unreadable. Refusals: "refused" (exit 2). Never prints tokens.
+Usage: agy-pick (--task <extract|bounded|debug|review|design> [--family helium|neon|carbon] [--effort low|medium|high|xhigh] | <model>) [--floor <frac>] [--account <label|home>]
+Routes: extract=(helium,low), bounded=(helium,medium), debug=(helium,high), review/design=(neon,high).
+Gates final slug via models.allowed/never; refuses retired gemini-4-hydrogen-* (exit 2).
+Reads quota in a throwaway HOME holding only a copy of the OAuth token. Usable when weekly > floor
+(--floor else AGY_PICK_MIN_WEEKLY, default 0.0) and 5h > 0 (absent 5h does not limit). Largest weekly
+wins (ties: policy order). Forced --account at/below floor or unreadable -> exhausted (exit 3).
+Outputs one JSON line; exhausted -> exit 3, refused -> exit 2. Never prints tokens.
 Test hooks: AGY_PICK_POLICY, AGY_PICK_AGY, AGY_PICK_MIN_WEEKLY.
 """
 import fnmatch, json, math, os, shutil, subprocess, sys, tempfile
