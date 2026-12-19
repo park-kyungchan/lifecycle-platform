@@ -9578,6 +9578,14 @@ fn compliance_detects_missing_review_unit_and_banned_models() {
             "rev-bad".into(),
             json!({"started_at": post_cutoff, "unit": null}),
         ),
+        (
+            "rev-packet-intent".into(),
+            json!({"started_at": post_cutoff, "kind": "packet", "unit": null, "intent": {"native_key": "forest-keeper-interaction"}}),
+        ),
+        (
+            "rev-packet-orphan".into(),
+            json!({"started_at": post_cutoff, "kind": "packet", "unit": null}),
+        ),
     ];
     f.runs = BTreeMap::from([
         (
@@ -9615,7 +9623,10 @@ fn compliance_detects_missing_review_unit_and_banned_models() {
     assert!(opened.contains(&mk), "{v}");
     let rev_ev = f.finding(&rk)["evidence"].as_str().unwrap().to_owned();
     assert!(
-        rev_ev.contains("rev-bad") && !rev_ev.contains("rev-pre"),
+        rev_ev.contains("rev-bad")
+            && rev_ev.contains("rev-packet-orphan")
+            && !rev_ev.contains("rev-packet-intent")
+            && !rev_ev.contains("rev-pre"),
         "{rev_ev}"
     );
     let mod_ev = f.finding(&mk)["evidence"].as_str().unwrap().to_owned();
@@ -9639,7 +9650,8 @@ fn compliance_detects_missing_review_unit_and_banned_models() {
 
     // Clearing offenders closes both compliance findings.
     f.review_search_fails = false;
-    f.reviews.retain(|(k, _)| k != "rev-bad");
+    f.reviews
+        .retain(|(k, _)| k != "rev-bad" && k != "rev-packet-orphan");
     f.runs
         .retain(|k, _| k == "run-good" || k == "run-pre-xhigh");
     let v_ok = f.pass();

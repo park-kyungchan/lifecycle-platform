@@ -2,12 +2,14 @@
 //! write-set partition queues, schema-freeze & rollback precedence, and auto-pause/resume).
 use ap::apollo_solver::{
     OrchestrateConstraintSolver, PartitionKey, PlanActionOverride, ReportedState,
-    SchemaFreezeState, WavePlanCandidate,
+    SchemaFreezeState, WavePlanCandidate, compute_drain_reservations,
 };
-use ap::deliver_apollo::{PlanStatus, SpokeMode};
+use ap::deliver_apollo::{
+    ConstraintKind, DISK_FLOOR_MIB, DISPATCH_DISK_FLOOR_MIB, PlanStatus, SpokeMode,
+};
 use ap::orchestrate::{
     AUTO_PAUSE_CONSECUTIVE_FAILURES, AUTO_PAUSE_WINDOW_FAILURES, AUTO_PAUSE_WINDOW_SIZE,
-    AutomationRule, Orchestrator,
+    AutomationRule, Orchestrator, RuleMode,
 };
 use std::fs;
 use std::time::UNIX_EPOCH;
@@ -19,6 +21,7 @@ fn scn_01_write_set_partition_collision_and_dashboard_parallel() {
         PartitionKey::Content.as_str(),
         "wave-content-active".to_owned(),
     );
+    // SF-03: draft-only write_set_overlaps must NOT deadlock unleased peers.
     state
         .write_set_overlaps
         .push("content/SHA256SUMS".to_owned());
@@ -36,10 +39,11 @@ fn scn_01_write_set_partition_collision_and_dashboard_parallel() {
         dependencies_installed: vec![],
         required_dependencies: vec![],
     };
+    // Section E #2: kcpalantir-dashboard is its own repo partition (requires_build_lock = false).
     let dashboard_parallel = WavePlanCandidate {
         wave: "wave-dashboard-1".to_owned(),
-        repository: "park-kyungchan/lifecycle-platform".to_owned(),
-        write_set: vec!["dashboard/content/glossary.json".to_owned()],
+        repository: "park-kyungchan/kcpalantir-dashboard".to_owned(),
+        write_set: vec!["content/glossary.json".to_owned()],
         action: PlanActionOverride::Upgrade,
         prefers_pc: false,
         requires_owner_word: false,
@@ -53,15 +57,48 @@ fn scn_01_write_set_partition_collision_and_dashboard_parallel() {
     let p_content = OrchestrateConstraintSolver::evaluate_wave(&content_colliding, &state);
     assert_eq!(p_content.status, PlanStatus::Blocked);
     assert!(!p_content.requires_build_lock);
+    assert!(p_content.blocking_constraints.iter().any(|c| {
+        c.constraint == "C1"
+            && c.blocking.code == "write_set_overlap"
+            && c.blocking.kind == ConstraintKind::WriteSetConflict
+    }));
+
+    // SF-03: Two unstarted draft waves sharing content/SHA256SUMS must NOT mutually deadlock.
+    let draft_only = ReportedState {
+        write_set_overlaps: vec!["content/SHA256SUMS".to_owned()],
+        ..ReportedState::default()
+    };
+    let p_draft = OrchestrateConstraintSolver::evaluate_wave(&content_colliding, &draft_only);
+    assert_eq!(p_draft.status, PlanStatus::Planned);
     assert!(
-        p_content
-            .blocking_constraints
+        p_draft
+            .bypassed_constraints
             .iter()
-            .any(|c| c.constraint == "C1" && c.blocking.code == "write_set_overlap")
+            .any(|b| b.starts_with("draft_write_set_overlap_advisory:"))
     );
+
+    // SF-03: Active leased write_set conflict blocks Upgrade (WriteSetConflict) but Rollback bypasses it.
+    let mut active_ws = ReportedState::default();
+    active_ws.active_lease_write_sets.insert(
+        "wave-holder".to_owned(),
+        vec!["content/SHA256SUMS".to_owned()],
+    );
+    let p_ws_up = OrchestrateConstraintSolver::evaluate_wave(&content_colliding, &active_ws);
+    assert_eq!(p_ws_up.status, PlanStatus::Blocked);
+    assert_eq!(
+        p_ws_up.blocking_constraints[0].blocking.kind,
+        ConstraintKind::WriteSetConflict
+    );
+    let rb_ws = WavePlanCandidate {
+        action: PlanActionOverride::Rollback,
+        ..content_colliding.clone()
+    };
+    let p_ws_rb = OrchestrateConstraintSolver::evaluate_wave(&rb_ws, &active_ws);
+    assert_eq!(p_ws_rb.status, PlanStatus::Planned);
 
     let p_dash = OrchestrateConstraintSolver::evaluate_wave(&dashboard_parallel, &state);
     assert_eq!(p_dash.status, PlanStatus::Planned);
+    assert_eq!(p_dash.partition_key, "repo:kcpalantir-dashboard");
     assert!(!p_dash.requires_build_lock);
     assert!(p_dash.blocking_constraints.is_empty());
 
@@ -73,6 +110,44 @@ fn scn_01_write_set_partition_collision_and_dashboard_parallel() {
             "content/SHA256SUMS".to_owned(),
         ],
     );
+    // SF-01: Compound wave at head of first partition reserves all member partitions.
+    let resv = compute_drain_reservations(&[
+        ("wave-compound".to_owned(), compound.as_str()),
+        ("wave-content-2".to_owned(), PartitionKey::Content.as_str()),
+    ]);
+    assert_eq!(
+        resv.get(&PartitionKey::Content.as_str())
+            .map(String::as_str),
+        Some("wave-compound")
+    );
+    let draining_state = ReportedState {
+        draining_reservations: resv,
+        ..ReportedState::default()
+    };
+    let p_drained = OrchestrateConstraintSolver::evaluate_wave(&content_colliding, &draining_state);
+    assert_eq!(p_drained.status, PlanStatus::Blocked);
+    assert!(
+        p_drained
+            .blocking_constraints
+            .iter()
+            .any(|c| c.blocking.code == "partition_draining_for_compound")
+    );
+    // Emergency Rollback bypasses unstarted compound drain reservations.
+    let rb_drained = WavePlanCandidate {
+        action: PlanActionOverride::Rollback,
+        ..content_colliding.clone()
+    };
+    assert_eq!(
+        OrchestrateConstraintSolver::evaluate_wave(&rb_drained, &draining_state).status,
+        PlanStatus::Planned
+    );
+    // Younger compound wave MUST NOT reserve core when an older core wave is already ahead of it.
+    let no_invert = compute_drain_reservations(&[
+        ("wave-core-older".to_owned(), PartitionKey::Core.as_str()),
+        ("wave-compound-younger".to_owned(), compound.as_str()),
+    ]);
+    assert!(no_invert.is_empty(), "{no_invert:?}");
+
     // Compound <-> Core atomic lease intersection must fail closed in both directions.
     let mut core_leased = ReportedState::default();
     core_leased
@@ -108,6 +183,17 @@ fn scn_01_write_set_partition_collision_and_dashboard_parallel() {
         OrchestrateConstraintSolver::evaluate_wave(&content_colliding, &comp_leased).status,
         PlanStatus::Blocked
     );
+
+    // Wave-scoped active_leases key (`<partition>#<wave>`) still detects C1 collision.
+    let mut scoped_leased = ReportedState::default();
+    scoped_leased.active_leases.insert(
+        format!("{}#wave-content-active", PartitionKey::Content.as_str()),
+        "wave-content-active".to_owned(),
+    );
+    assert_eq!(
+        OrchestrateConstraintSolver::evaluate_wave(&content_colliding, &scoped_leased).status,
+        PlanStatus::Blocked
+    );
 }
 
 #[test]
@@ -122,7 +208,7 @@ fn scn_02_schema_freeze_and_suppression_rollback_precedence() {
         ..ReportedState::default()
     };
 
-    // Schema DDL wave blocked by C2 schema_freeze_active.
+    // Schema DDL wave blocked by C2 schema_freeze_active with distinct ConstraintKind::SchemaFreeze.
     let ddl = WavePlanCandidate {
         wave: "wave-ddl".to_owned(),
         repository: "park-kyungchan/lifecycle-platform".to_owned(),
@@ -138,14 +224,11 @@ fn scn_02_schema_freeze_and_suppression_rollback_precedence() {
     };
     let p_ddl = OrchestrateConstraintSolver::evaluate_wave(&ddl, &state);
     assert_eq!(p_ddl.status, PlanStatus::Blocked);
-    assert!(
-        p_ddl
-            .blocking_constraints
-            .iter()
-            .any(|c| c.blocking.code == "schema_freeze_active")
-    );
+    assert!(p_ddl.blocking_constraints.iter().any(|c| {
+        c.blocking.code == "schema_freeze_active" && c.blocking.kind == ConstraintKind::SchemaFreeze
+    }));
 
-    // Rollback bypasses auto-suppression, but NEVER manual suppression.
+    // Rollback bypasses auto-suppression, but NEVER manual suppression or owner_word.
     let rb_auto = WavePlanCandidate {
         wave: "wave-rb-auto".to_owned(),
         repository: "park-kyungchan/lifecycle-platform".to_owned(),
@@ -165,7 +248,7 @@ fn scn_02_schema_freeze_and_suppression_rollback_precedence() {
 
     let rb_manual = WavePlanCandidate {
         manual_suppression: Some("act-rq-hold".to_owned()),
-        ..rb_auto
+        ..rb_auto.clone()
     };
     let p_manual = OrchestrateConstraintSolver::evaluate_wave(&rb_manual, &state);
     assert_eq!(p_manual.status, PlanStatus::Blocked);
@@ -175,6 +258,92 @@ fn scn_02_schema_freeze_and_suppression_rollback_precedence() {
             .iter()
             .any(|c| c.blocking.code == "manual_suppression_active")
     );
+
+    let rb_auth = WavePlanCandidate {
+        requires_owner_word: true,
+        owner_word_granted: false,
+        ..rb_auto.clone()
+    };
+    let p_auth = OrchestrateConstraintSolver::evaluate_wave(&rb_auth, &state);
+    assert_eq!(p_auth.status, PlanStatus::Blocked);
+    assert!(p_auth.blocking_constraints.iter().any(|c| {
+        c.blocking.code == "owner_word_required"
+            && c.blocking.kind == ConstraintKind::AuthorizationHold
+    }));
+
+    // Section E #3: Two-tier disk floor (12 GiB soft dispatch floor vs 10 GiB hard rollback floor).
+    let mid_disk = ReportedState {
+        vps_root_free_mib: (DISK_FLOOR_MIB + DISPATCH_DISK_FLOOR_MIB) / 2,
+        ..ReportedState::default()
+    };
+    let up_core = WavePlanCandidate {
+        action: PlanActionOverride::Upgrade,
+        auto_suppression: None,
+        ..rb_auto.clone()
+    };
+    assert!(
+        OrchestrateConstraintSolver::evaluate_wave(&up_core, &mid_disk)
+            .blocking_constraints
+            .iter()
+            .any(|c| c.blocking.code == "dispatch_disk_floor_unmet")
+    );
+    assert_eq!(
+        OrchestrateConstraintSolver::evaluate_wave(&rb_auto, &mid_disk).status,
+        PlanStatus::Planned
+    );
+    let low_disk = ReportedState {
+        vps_root_free_mib: DISK_FLOOR_MIB - 1,
+        ..ReportedState::default()
+    };
+    assert!(
+        OrchestrateConstraintSolver::evaluate_wave(&rb_auto, &low_disk)
+            .blocking_constraints
+            .iter()
+            .any(|c| c.blocking.code == "disk_floor_unmet")
+    );
+
+    // NIT-02: ReportedState::collect_local() fails closed on corrupt schema-freeze.json
+    // and treats ENOENT as active: false.
+    let tmp = std::env::temp_dir().join(format!("ap-nit02-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    let missing = ReportedState::collect_local(
+        1_766_136_000,
+        "2026-12-19T10:00:00Z".to_owned(),
+        &tmp.join("absent.json"),
+    );
+    assert!(!missing.schema_freeze.active);
+    assert!(missing.reported_state_errors.is_empty());
+    let corrupt_path = tmp.join("corrupt.json");
+    fs::write(&corrupt_path, "{not-valid-json").unwrap();
+    let corrupt = ReportedState::collect_local(
+        1_766_136_000,
+        "2026-12-19T10:00:00Z".to_owned(),
+        &corrupt_path,
+    );
+    assert!(!corrupt.reported_state_errors.is_empty());
+    let bad_soak_path = tmp.join("bad-soak.json");
+    fs::write(&bad_soak_path, r#"{"soak_until":"not-a-timestamp"}"#).unwrap();
+    let bad_soak = ReportedState::collect_local(
+        1_766_136_000,
+        "2026-12-19T10:00:00Z".to_owned(),
+        &bad_soak_path,
+    );
+    assert!(
+        bad_soak
+            .reported_state_errors
+            .iter()
+            .any(|e| e == "schema_freeze_invalid_soak_until")
+    );
+    let p_corrupt = OrchestrateConstraintSolver::evaluate_wave(&rb_auto, &corrupt);
+    assert_eq!(p_corrupt.status, PlanStatus::Blocked);
+    assert!(
+        p_corrupt
+            .blocking_constraints
+            .iter()
+            .any(|c| c.blocking.code == "reported_state_unreadable")
+    );
+    let _ = fs::remove_dir_all(&tmp);
 
     // PC Intermittent offline yields Deferred (not Blocked).
     let pc_offline = ReportedState {
@@ -268,7 +437,7 @@ fn scn_05_auto_pause_circuit_breaker_and_manual_resume() {
     );
     assert!(orch.load_state().unwrap().rules["deliver-run-on-merge"].enabled);
 
-    // 8-of-10 failure-rate window trips auto-pause even with distinct signatures.
+    // 24-of-30 failure-rate window trips Auto-Mute (RuleMode::Muted) even with distinct signatures.
     for i in 0..AUTO_PAUSE_WINDOW_SIZE {
         let ok = i < (AUTO_PAUSE_WINDOW_SIZE - AUTO_PAUSE_WINDOW_FAILURES);
         let sig = format!("sig-{i}");
@@ -283,14 +452,53 @@ fn scn_05_auto_pause_circuit_breaker_and_manual_resume() {
     }
     let st3 = orch.load_state().unwrap();
     assert!(!st3.rules["deliver-run-on-merge"].enabled);
+    assert_eq!(
+        st3.paused_rules["deliver-run-on-merge"].mode,
+        RuleMode::Muted
+    );
+    assert_eq!(
+        st3.rule_modes.get("deliver-run-on-merge"),
+        Some(&RuleMode::Muted)
+    );
     assert!(
         st3.paused_rules["deliver-run-on-merge"]
             .reason
             .starts_with("fail_rate_")
     );
 
+    // Post-resume single transient failure must NOT re-trip Auto-Mute (`SF-02`).
+    let _ = orch.resume_rule("deliver-run-on-merge").unwrap();
+    assert!(
+        orch.record_rule_outcome("deliver-run-on-merge", false, Some("transient-1"), now)
+            .unwrap()
+            .is_none()
+    );
+    assert!(orch.load_state().unwrap().rules["deliver-run-on-merge"].enabled);
+    assert_eq!(
+        orch.load_state()
+            .unwrap()
+            .rule_modes
+            .get("deliver-run-on-merge"),
+        Some(&RuleMode::Active)
+    );
+
+    // Disabled mode refuses manual runs (`SF-02`).
+    let _ = orch
+        .disable_rule("deliver-run-on-merge", "owner_disable", now)
+        .unwrap();
+    assert_eq!(
+        orch.check_manual_run_allowed("deliver-run-on-merge")
+            .unwrap_err()
+            .code,
+        "rule_disabled"
+    );
+
     // Manual pause must surface as manual_suppression (never rollback-bypassable auto_suppression).
     let _ = orch.resume_rule("deliver-run-on-merge").unwrap();
+    assert!(
+        orch.check_manual_run_allowed("deliver-run-on-merge")
+            .is_ok()
+    );
     let _ = orch
         .pause_rule("deliver-run-on-merge", "owner_stop", now)
         .unwrap();
