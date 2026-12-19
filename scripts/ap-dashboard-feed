@@ -17,6 +17,8 @@ import json
 import os
 import pathlib
 import re
+import socket
+import struct
 import subprocess
 import sys
 import time
@@ -181,21 +183,108 @@ def probe_service_state(unit: str) -> str:
     return st if st in ("active", "inactive", "failed", "activating", "deactivating") else "unknown"
 
 
+def _pg_recv_exact(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise RuntimeError("pg_eof")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _pg_parse_error(body: bytes) -> str:
+    fields: dict[bytes, str] = {}
+    for part in body.split(b"\x00"):
+        if len(part) >= 2:
+            fields[part[:1]] = part[1:].decode("utf-8", errors="replace")
+    code = fields.get(b"C", "unknown")
+    msg = fields.get(b"M", "error")
+    return f"pg_error:{code}:{msg}"
+
+
+def query_pg_unix_socket(
+    sock_path: str,
+    user: str,
+    database: str,
+    sql: str,
+    timeout: float = 10.0,
+) -> str:
+    """Pure-stdlib PostgreSQL v3 wire-protocol SimpleQuery over a Unix domain socket.
+
+    Supports peer/trust (AuthenticationOk=0) only and fails closed on ErrorResponse ('E'),
+    EOF, or unsupported authentication challenges.
+    """
+    target = pathlib.Path(sock_path)
+    if target.is_dir():
+        target = target / ".s.PGSQL.5432"
+    params = f"user\x00{user}\x00database\x00{database}\x00\x00".encode("utf-8")
+    startup = struct.pack("!II", 8 + len(params), 196608) + params
+    q_bytes = f"{sql}\x00".encode("utf-8")
+    query_msg = b"Q" + struct.pack("!I", 4 + len(q_bytes)) + q_bytes
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(timeout)
+        sock.connect(str(target))
+        sock.sendall(startup)
+        while True:
+            msg_type = _pg_recv_exact(sock, 1)
+            msg_len = struct.unpack("!I", _pg_recv_exact(sock, 4))[0]
+            if msg_len < 4:
+                raise RuntimeError("pg_malformed_frame")
+            body = _pg_recv_exact(sock, msg_len - 4)
+            if msg_type == b"R":
+                if len(body) < 4:
+                    raise RuntimeError("pg_malformed_auth")
+                auth_code = struct.unpack("!I", body[:4])[0]
+                if auth_code != 0:
+                    raise RuntimeError(f"pg_unsupported_auth:{auth_code}")
+            elif msg_type == b"E":
+                raise RuntimeError(_pg_parse_error(body))
+            elif msg_type == b"Z":
+                break
+        sock.sendall(query_msg)
+        row_text: str | None = None
+        while True:
+            msg_type = _pg_recv_exact(sock, 1)
+            msg_len = struct.unpack("!I", _pg_recv_exact(sock, 4))[0]
+            if msg_len < 4:
+                raise RuntimeError("pg_malformed_frame")
+            body = _pg_recv_exact(sock, msg_len - 4)
+            if msg_type == b"D":
+                if len(body) < 6:
+                    raise RuntimeError("pg_malformed_row")
+                ncols = struct.unpack("!H", body[:2])[0]
+                col_len = struct.unpack("!i", body[2:6])[0]
+                if ncols >= 1 and col_len >= 0:
+                    if len(body) < 6 + col_len:
+                        raise RuntimeError("pg_truncated_row")
+                    row_text = body[6 : 6 + col_len].decode("utf-8")
+            elif msg_type == b"E":
+                raise RuntimeError(_pg_parse_error(body))
+            elif msg_type == b"Z":
+                break
+        try:
+            sock.sendall(b"X" + struct.pack("!I", 4))
+        except OSError:
+            pass
+    if row_text is None:
+        raise RuntimeError("pg_empty_result")
+    return row_text
+
+
 def read_pg_snapshot_json() -> dict[str, Any]:
-    """Call kcpalantir_feed.read_snapshot() as kcpalantir_ro via Unix socket."""
+    """Call kcpalantir_feed.read_snapshot() as kcpalantir_ro via PG v3 Unix socket."""
     pg_sock = os.environ.get("AP_PG_SOCKET", "/run/ap-pg/socket")
+    pg_user = os.environ.get("AP_PG_USER", "kcpalantir_ro")
     pg_db = os.environ.get("AP_PG_DB", "corpus")
-    psql = "/usr/lib/postgresql/17/bin/psql"
-    if not pathlib.Path(psql).is_file():
-        psql = "psql"
-    res = subprocess.run(
-        [psql, "-h", pg_sock, "-U", "kcpalantir_ro", "-d", pg_db, "-t", "-A", "-c", "SELECT kcpalantir_feed.read_snapshot()::text;"],
-        capture_output=True,
-        text=True,
-        timeout=10,
-        check=True,
+    raw = query_pg_unix_socket(
+        pg_sock,
+        pg_user,
+        pg_db,
+        "SELECT kcpalantir_feed.read_snapshot()::text;",
+        timeout=10.0,
     )
-    return json.loads(res.stdout.strip())
+    return json.loads(raw.strip())
 
 
 def assemble_snapshot(pg_data: dict[str, Any], now_epoch: int) -> dict[str, Any]:

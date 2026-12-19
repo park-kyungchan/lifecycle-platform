@@ -21,9 +21,12 @@ import importlib.machinery
 import importlib.util
 import json
 import pathlib
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -251,6 +254,78 @@ class TestDashboardSanitizer(unittest.TestCase):
         self.assertEqual(headers["X-Dashboard-Timestamp"], "1797676800")
         expected = hmac.new(secret.encode(), f"1797676800.{body}".encode(), hashlib.sha256).hexdigest()
         self.assertEqual(headers["X-Dashboard-HMAC-SHA256"], expected)
+
+    def _serve_mock_pg(self, sock_path: pathlib.Path, handler) -> threading.Thread:
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(sock_path))
+        srv.listen(1)
+
+        def run() -> None:
+            try:
+                conn, _ = srv.accept()
+                with conn:
+                    handler(conn)
+            finally:
+                srv.close()
+
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        return t
+
+    @staticmethod
+    def _pg_msg(msg_type: bytes, body: bytes) -> bytes:
+        return msg_type + struct.pack("!I", 4 + len(body)) + body
+
+    def test_pg_unix_socket_reader_happy_path(self) -> None:
+        payload = json.dumps({"live_version": 54}).encode("utf-8")
+
+        def handle(conn: socket.socket) -> None:
+            # Read StartupMessage length + body
+            s_len = struct.unpack("!I", feed._pg_recv_exact(conn, 4))[0]
+            _ = feed._pg_recv_exact(conn, s_len - 4)
+            conn.sendall(self._pg_msg(b"R", struct.pack("!I", 0)))
+            conn.sendall(self._pg_msg(b"Z", b"I"))
+            # Read SimpleQuery
+            q_type = feed._pg_recv_exact(conn, 1)
+            q_len = struct.unpack("!I", feed._pg_recv_exact(conn, 4))[0]
+            q_body = feed._pg_recv_exact(conn, q_len - 4)
+            assert q_type == b"Q" and b"kcpalantir_feed.read_snapshot()" in q_body
+            row = struct.pack("!Hi", 1, len(payload)) + payload
+            conn.sendall(self._pg_msg(b"D", row))
+            conn.sendall(self._pg_msg(b"Z", b"I"))
+
+        with tempfile.TemporaryDirectory() as td:
+            sock_path = pathlib.Path(td) / ".s.PGSQL.5432"
+            t = self._serve_mock_pg(sock_path, handle)
+            out = feed.query_pg_unix_socket(td, "kcpalantir_ro", "corpus", "SELECT kcpalantir_feed.read_snapshot()::text;")
+            t.join(timeout=2)
+            self.assertEqual(json.loads(out), {"live_version": 54})
+
+    def test_pg_unix_socket_reader_fails_closed_on_error_and_auth(self) -> None:
+        def handle_err(conn: socket.socket) -> None:
+            s_len = struct.unpack("!I", feed._pg_recv_exact(conn, 4))[0]
+            _ = feed._pg_recv_exact(conn, s_len - 4)
+            err = b"SFATAL\x00C28000\x00Mno pg_hba.conf entry\x00\x00"
+            conn.sendall(self._pg_msg(b"E", err))
+
+        with tempfile.TemporaryDirectory() as td:
+            sock_path = pathlib.Path(td) / ".s.PGSQL.5432"
+            t = self._serve_mock_pg(sock_path, handle_err)
+            with self.assertRaisesRegex(RuntimeError, r"pg_error:28000"):
+                feed.query_pg_unix_socket(str(sock_path), "kcpalantir_ro", "corpus", "SELECT 1;")
+            t.join(timeout=2)
+
+        def handle_scram(conn: socket.socket) -> None:
+            s_len = struct.unpack("!I", feed._pg_recv_exact(conn, 4))[0]
+            _ = feed._pg_recv_exact(conn, s_len - 4)
+            conn.sendall(self._pg_msg(b"R", struct.pack("!I", 10)))
+
+        with tempfile.TemporaryDirectory() as td:
+            sock_path = pathlib.Path(td) / ".s.PGSQL.5432"
+            t = self._serve_mock_pg(sock_path, handle_scram)
+            with self.assertRaisesRegex(RuntimeError, r"pg_unsupported_auth:10"):
+                feed.query_pg_unix_socket(str(sock_path), "kcpalantir_ro", "corpus", "SELECT 1;")
+            t.join(timeout=2)
 
 
 if __name__ == "__main__":
