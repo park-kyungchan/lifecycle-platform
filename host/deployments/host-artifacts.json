@@ -32,7 +32,7 @@
   {
     "source": "/etc/host-firewall.nft",
     "destination": "deployments/host-firewall/host-firewall.nft",
-    "sha256": "43aa8087e1bcbbd7e5db274920202269da52e14b93da29646f1dbe06cc37746e",
+    "sha256": "ede353d79dccb3bd91f2e8e69692bbc2ae659c90b015bc035f390622603019b6",
     "sanitization": "none; real tailnet IPs live in host-only /etc/host-firewall.d/tailnet.nft"
   },
   {

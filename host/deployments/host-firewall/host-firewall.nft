@@ -15,8 +15,8 @@
 # Host-local tailnet address definitions live outside this public repository in
 # /etc/host-firewall.d/tailnet.nft (0600 root:root), keeping this file byte-identical
 # to /etc/host-firewall.nft so ci/check-host.py and ap-watch drift (R27) both pass.
-# Updated: 2026-12-19 CyberSecurity Audit (act-rq-85b39c6b8942e9438e160edd215a067e)
-# Undo on host: cp /etc/host-firewall.nft.bak-20261219 /etc/host-firewall.nft && nft -f /etc/host-firewall.nft
+# Updated: 2026-12-19 CyberSecurity Audit (act-rq-85b39c6b8942e9438e160edd215a067e) + Wave 4 log rules (PR #884)
+# Undo on host: cp /etc/host-firewall.nft.bak-20261219-pre884 /etc/host-firewall.nft && nft -f /etc/host-firewall.nft
 include "/etc/host-firewall.d/tailnet.nft"
 table inet hostfw
 delete table inet hostfw

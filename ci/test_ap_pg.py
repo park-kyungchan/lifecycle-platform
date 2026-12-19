@@ -577,11 +577,19 @@ class Dump(Bed):
         self.assertEqual((code, out["error"]), (1, "pg_dump_failed"))
         self.assertEqual(os.listdir(self.pg / "dumps"), [])
 
-    def test_dump_hot_lock_serializes_concurrent_runs_and_uses_pid_unique_part_files(self):
+    def test_dump_hot_lock_serializes_concurrent_runs_and_cleans_stale_temps(self):
         import fcntl
         from unittest import mock
         self.ap_pg("prepare")
         dumps = self.pg / "dumps"
+        # Seed orphaned temp files from a simulated SIGTERM/OOM-killed prior run.
+        stale_partial = dumps / "ap-pg-hot-20261219T000000Z.dump.partial.99999"
+        stale_part = dumps / ".ap-pg-hot-20261219T000000Z.99999.corpus.part"
+        stale_partial.write_bytes(b"stale")
+        stale_part.write_bytes(b"stale")
+        full_dump = dumps / "ap-pg-20261219T000000Z.dump"
+        full_dump.write_bytes(b"keep-full")
+
         seen_parts = []
         real_open = open
 
@@ -595,6 +603,16 @@ class Dump(Bed):
         # Hold .dump-hot.lock externally and verify dump_hot waits until released.
         lock_path = dumps / appg.DUMP_HOT_LOCK
         lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        locked = True
+
+        def cleanup_lock():
+            if locked:
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(lock_fd)
+
+        self.addCleanup(cleanup_lock)
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
         started = threading.Event()
         finished = threading.Event()
@@ -611,40 +629,115 @@ class Dump(Bed):
                 result["rc"] = appg.dump_hot([])
             finished.set()
 
-        t = threading.Thread(target=worker)
+        t = threading.Thread(target=worker, daemon=True)
         t.start()
         self.assertTrue(started.wait(2.0))
         self.assertFalse(finished.wait(0.25), "dump_hot did not wait for exclusive .dump-hot.lock")
+        self.assertEqual(seen_parts, [], "dump_hot started writing .part before acquiring lock")
+        self.assertTrue(stale_partial.exists(), "dump_hot cleaned stale temps before acquiring lock")
         fcntl.flock(lock_fd, fcntl.LOCK_UN)
         os.close(lock_fd)
+        locked = False
         self.assertTrue(finished.wait(5.0))
         t.join(5.0)
         self.assertEqual((result.get("rc"), result.get("ok")), (0, True))
         self.assertEqual(len(seen_parts), 1)
         self.assertIn(f".{os.getpid()}.corpus.part", seen_parts[0])
+        self.assertFalse(stale_partial.exists())
+        self.assertFalse(stale_part.exists())
+        self.assertTrue(full_dump.exists())
         self.assertEqual(list(dumps.glob("*.part")), [])
         self.assertEqual(list(dumps.glob("*.partial*")), [])
 
-    def test_ensure_feed_user_in_container_asserts_uid_972_owner_name(self):
+        # Distinct PIDs yield distinct .part temp filenames.
+        seen_pids = []
+        with mock.patch.object(appg, "run", return_value=fake_cp), \
+             mock.patch("builtins.open", side_effect=tracking_open):
+            for fake_pid in (11111, 22222):
+                with mock.patch.object(appg.os, "getpid", return_value=fake_pid):
+                    appg._write_dump_archive(str(dumps), ["corpus"], "ap-pg-hot", ("-N", "public"))
+                seen_pids.append(seen_parts[-1])
+        self.assertNotEqual(seen_pids[0], seen_pids[1])
+        self.assertIn(".11111.corpus.part", seen_pids[0])
+        self.assertIn(".22222.corpus.part", seen_pids[1])
+
+    def test_ensure_feed_user_in_container_executes_script_all_cases(self):
         from unittest import mock
         captured = []
 
-        def fake_run(argv, **_kwargs):
+        def capture_run(argv, **_kwargs):
             captured.append(argv)
             return type("CP", (), {"returncode": 0, "stderr": b""})()
 
-        with mock.patch.object(appg, "run", side_effect=fake_run):
+        with mock.patch.object(appg, "run", side_effect=capture_run):
             appg.ensure_feed_user_in_container()
         self.assertEqual(len(captured), 1)
         script = captured[0][-1]
-        self.assertIn('elif [ "$g" != "kcpalantir-feed" ]; then', script)
-        self.assertIn('elif [ "$u" != "kcpalantir-feed" ]; then', script)
-        fail_cp = type("CP", (), {"returncode": 1, "stderr": b"uid 972 owned by wronguser\n"})()
-        with mock.patch.object(appg, "run", return_value=fail_cp):
-            with self.assertRaises(appg.Fail) as ctx:
-                appg.ensure_feed_user_in_container()
-            self.assertEqual(ctx.exception.code, "feed_user_failed")
-            self.assertIn("wronguser", ctx.exception.detail)
+        self.assertTrue(script.startswith("set -eu; "))
+
+        # Execute the real shell script against stub getent/groupadd/useradd for 4 cases.
+        stub_dir = Path(self.tmp.name) / "feed-stubs"
+        stub_dir.mkdir()
+        stub_log = stub_dir / "calls.log"
+        (stub_dir / "getent").write_text(
+            "#!/bin/sh\n"
+            'if [ "$1" = "group" ] && [ -n "${STUB_GROUP:-}" ]; then echo "$STUB_GROUP:x:$2:"; fi\n'
+            'if [ "$1" = "passwd" ] && [ -n "${STUB_USER:-}" ]; then echo "$STUB_USER:x:$2:$2::/nonexistent:/usr/sbin/nologin"; fi\n'
+            "exit 0\n"
+        )
+        (stub_dir / "groupadd").write_text(
+            f'#!/bin/sh\necho "groupadd $*" >> "{stub_log}"\nexit "${{STUB_GROUPADD_RC:-0}}"\n'
+        )
+        (stub_dir / "useradd").write_text(
+            f'#!/bin/sh\necho "useradd $*" >> "{stub_log}"\nexit 0\n'
+        )
+        for name in ("getent", "groupadd", "useradd"):
+            (stub_dir / name).chmod(0o755)
+        base_env = {"PATH": f"{stub_dir}:/usr/bin:/bin"}
+
+        # 1. Both absent -> both created, rc 0.
+        cp = subprocess.run(["sh", "-c", script], env=base_env, capture_output=True, text=True)
+        self.assertEqual(cp.returncode, 0, cp.stderr)
+        calls = stub_log.read_text().splitlines()
+        self.assertEqual(len(calls), 2, calls)
+        self.assertIn("groupadd -g 972 -r kcpalantir-feed", calls[0])
+        self.assertIn("useradd -u 972 -g 972", calls[1])
+
+        # 2. Both already correct -> no creates, rc 0.
+        stub_log.write_text("")
+        cp = subprocess.run(
+            ["sh", "-c", script],
+            env={**base_env, "STUB_GROUP": "kcpalantir-feed", "STUB_USER": "kcpalantir-feed"},
+            capture_output=True, text=True,
+        )
+        self.assertEqual(cp.returncode, 0, cp.stderr)
+        self.assertEqual(stub_log.read_text(), "")
+
+        # 3. uid 972 owned by wrong user -> rc 1.
+        cp = subprocess.run(
+            ["sh", "-c", script],
+            env={**base_env, "STUB_GROUP": "kcpalantir-feed", "STUB_USER": "wronguser"},
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(cp.returncode, 0)
+        self.assertIn("wronguser", cp.stderr)
+
+        # 4. gid 972 owned by wrong group -> rc 1.
+        cp = subprocess.run(
+            ["sh", "-c", script],
+            env={**base_env, "STUB_GROUP": "wronggroup", "STUB_USER": "kcpalantir-feed"},
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(cp.returncode, 0)
+        self.assertIn("wronggroup", cp.stderr)
+
+        # 5. groupadd fails while user already exists -> set -e still fails rc != 0.
+        cp = subprocess.run(
+            ["sh", "-c", script],
+            env={**base_env, "STUB_GROUPADD_RC": "9", "STUB_USER": "kcpalantir-feed"},
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(cp.returncode, 0)
 
 
 class Undo(Bed):

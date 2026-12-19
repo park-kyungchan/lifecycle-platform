@@ -434,6 +434,7 @@ def ensure_feed_user_in_container():
     """Ensure kcpalantir-feed (uid/gid 972) exists inside the container's /etc/passwd so PostgreSQL peer auth
     can resolve SO_PEERCRED uid 972 to kcpalantir-feed for map=kcpalantir on every container start."""
     script = (
+        "set -eu; "
         f"g=$(getent group {FEED_UID} | cut -d: -f1); "
         f'if [ -z "$g" ]; then groupadd -g {FEED_UID} -r {FEED_OS_USER}; '
         f'elif [ "$g" != "{FEED_OS_USER}" ]; then echo "gid {FEED_UID} owned by $g" >&2; exit 1; fi; '
@@ -662,6 +663,21 @@ def dump_hot_lock(dumps):
             os.close(fd)
 
 
+def _cleanup_stale_hot_temps(dumps):
+    """Remove orphaned hot dump temp files left by a SIGTERM/OOM-killed prior run.
+
+    Safe only while holding dump_hot_lock(dumps), when no other dump-hot runs.
+    """
+    for name in os.listdir(dumps):
+        if (name.startswith("ap-pg-hot-") and ".dump.partial" in name) or (
+            name.startswith(".ap-pg-hot-") and name.endswith(".part")
+        ):
+            try:
+                os.unlink(os.path.join(dumps, name))
+            except FileNotFoundError:
+                pass
+
+
 def _write_dump_archive(dumps, names, prefix, pg_dump_extra=()):
     stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     final = os.path.join(dumps, f"{prefix}-{stamp}.dump")
@@ -678,7 +694,8 @@ def _write_dump_archive(dumps, names, prefix, pg_dump_extra=()):
     parts = []
     try:
         # pg_dump -Fc holds one database: the file of a stamp is a tar of one -Fc archive per database.
-        # Include PID in temporary filenames so concurrent dump/dump-hot invocations never collide on .part files.
+        # Include PID in temp filenames so concurrent runs never clobber each other's temp files;
+        # final link uses os.link() (never overwriting an existing archive).
         with tarfile.open(tmp, "w") as tar:
             for name in names:
                 part = os.path.join(dumps, f".{prefix}-{stamp}.{pid}.{name}.part")
@@ -691,7 +708,11 @@ def _write_dump_archive(dumps, names, prefix, pg_dump_extra=()):
                 tar.add(part, arcname=f"{name}.dump", recursive=False)
                 os.unlink(part)
         os.chmod(tmp, 0o600)
-        os.replace(tmp, final)
+        try:
+            os.link(tmp, final)
+        except FileExistsError:
+            raise Fail("dump_exists", f"{final} exists") from None
+        os.unlink(tmp)
     finally:
         for p in [tmp, *parts]:
             try:
@@ -725,16 +746,17 @@ def dump_hot(_args):
     dumps = os.path.join(pg_dir(), "dumps")
     if not os.path.isdir(dumps):
         raise Fail("dir_missing", f"{dumps} is absent: run prepare")
-    check_disk_free(dumps)
-    all_names = [l for l in psql("SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate"
-                                 " ORDER BY datname;\n").splitlines() if l]
-    bad = [n for n in all_names if not DB_NAME.match(n)]
-    if bad or not all_names:
-        raise Fail("database_names", "a database name is not plain" if bad else "no database answered")
-    names = [n for n in all_names if not SCRATCH_NAME.match(n)]
-    if not names:
-        raise Fail("database_names", "no non-scratch database answered")
     with dump_hot_lock(dumps):
+        _cleanup_stale_hot_temps(dumps)
+        check_disk_free(dumps)
+        all_names = [l for l in psql("SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate"
+                                     " ORDER BY datname;\n").splitlines() if l]
+        bad = [n for n in all_names if not DB_NAME.match(n)]
+        if bad or not all_names:
+            raise Fail("database_names", "a database name is not plain" if bad else "no database answered")
+        names = [n for n in all_names if not SCRATCH_NAME.match(n)]
+        if not names:
+            raise Fail("database_names", "no non-scratch database answered")
         final = _write_dump_archive(dumps, names, "ap-pg-hot", pg_dump_extra=("-N", "public"))
         found = sorted(n for n in os.listdir(dumps) if HOT_DUMP_NAME.match(n))
         kept, removed = prune_plan(found)

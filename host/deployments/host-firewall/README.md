@@ -41,6 +41,6 @@ What the files set:
 - The unit `host-firewall.service` loads the table at boot (`nft -f /etc/host-firewall.nft`,
   before `network-online.target` and `tailscaled.service`); stopping it deletes the table.
 
-Undo on host: `cp /etc/host-firewall.nft.bak-20261219 /etc/host-firewall.nft && nft -f /etc/host-firewall.nft` (or `cp /etc/host-firewall.nft.bak-20261219-inline /etc/host-firewall.nft && nft -f /etc/host-firewall.nft` to restore the pre-split inline ruleset).
+Undo on host: `cp /etc/host-firewall.nft.bak-20261219-pre884 /etc/host-firewall.nft && nft -f /etc/host-firewall.nft` (older backups: `bak-20261219` = original Nov 22 public-`eth0` ruleset; `bak-20261219-inline` = pre-split inline ruleset).
 
 The login path and this firewall change only by the user's procedure in `host/README.md` ("The login path").
