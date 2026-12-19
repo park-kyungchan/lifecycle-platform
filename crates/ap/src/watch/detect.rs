@@ -297,6 +297,16 @@ pub(crate) fn delivery(
     if !pc_blocked.is_null() {
         state["pc_blocked"] = pc_blocked;
     }
+    let mut end_codes: Vec<&str> = Vec::new();
+    if !ended && code != "-" {
+        end_codes.push(code.as_str());
+    }
+    if let Some(ref k) = kept
+        && k != "-"
+        && !end_codes.contains(&k.as_str())
+    {
+        end_codes.push(k.as_str());
+    }
     ingest_pass(
         s,
         now,
@@ -304,6 +314,7 @@ pub(crate) fn delivery(
         "ap-deliver.service",
         "deliver",
         600,
+        &end_codes,
         &mut r,
         &mut state,
         pass_failed,
@@ -1136,6 +1147,7 @@ pub(crate) fn records(
         "ont-backup.service",
         "backup",
         3_600,
+        &[],
         &mut r,
         &mut state,
         pass_failed,
@@ -1153,6 +1165,7 @@ const MSG_FAILED_TO_START: &str = "be02cf6855d2428ba40df7e9d022f03d";
 const PASS_PREFIX: &str = "AP_PASS ";
 const PASS_BOOTSTRAP_SECS: u64 = 6 * 3_600;
 const PASS_SEEN_MAX: usize = 32;
+const PASS_JOURNAL_LIMIT: &str = "+250";
 const PASS_OUTPUT_FIELDS: &str = "MESSAGE,MESSAGE_ID,UNIT,INVOCATION_ID,UNIT_RESULT,RESULT,_SYSTEMD_INVOCATION_ID,_SYSTEMD_UNIT,__CURSOR,__REALTIME_TIMESTAMP";
 
 struct JournalInvocation {
@@ -1167,12 +1180,31 @@ struct JournalInvocation {
     last_cursor: Option<String>,
 }
 
-fn pass_member_covered(service: &str, member: &str) -> bool {
+fn pass_member_always_covered(service: &str, member: &str) -> bool {
     service == "ap-deliver.service"
         && (member == "deliver"
             || member == "checkouts"
             || member.starts_with("checkout:")
             || member == "spoke:pc")
+}
+
+fn pass_member_covered_by_end(
+    service: &str,
+    member: &str,
+    reason: &str,
+    end_codes: &[&str],
+) -> bool {
+    service == "ap-deliver.service"
+        && !reason.is_empty()
+        && (matches!(member, "roles" | "schema" | "units") || member.starts_with("installer:"))
+        && end_codes.contains(&reason)
+}
+
+fn is_unreachable_reason(reason: &str) -> bool {
+    reason == "unreachable"
+        || reason == "cloud_unreachable"
+        || reason == "pc_unreachable"
+        || reason.ends_with("_unreachable")
 }
 
 fn normalize_member_result(raw: Option<&str>) -> &'static str {
@@ -1240,10 +1272,13 @@ fn parse_ap_pass_members(service: &str, msg: &str) -> Option<(Option<String>, Ve
         let Some(m) = item.as_object() else {
             continue;
         };
-        let member = m
+        let Some(member) = m
             .get("member")
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())?;
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
         let res = normalize_member_result(m.get("member_result").and_then(Value::as_str));
         let reason = m.get("reason_code").and_then(Value::as_str).unwrap_or("");
         let detail = m.get("detail").and_then(Value::as_str).unwrap_or("");
@@ -1378,13 +1413,30 @@ fn update_pass_active(
     ended_at: &str,
     members: &[Value],
     is_unit_only: bool,
+    end_codes: &[&str],
     active: &mut serde_json::Map<String, Value>,
 ) {
+    let mut effective_end_codes: Vec<&str> = end_codes.to_vec();
+    if service == "ap-deliver.service" {
+        for m in members {
+            if m.get("member").and_then(Value::as_str) == Some("deliver")
+                && normalize_member_result(m.get("member_result").and_then(Value::as_str))
+                    == "failed"
+                && let Some(rc) = m
+                    .get("reason_code")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                && !effective_end_codes.contains(&rc)
+            {
+                effective_end_codes.push(rc);
+            }
+        }
+    }
     for m in members {
         let Some(name) = m.get("member").and_then(Value::as_str) else {
             continue;
         };
-        if pass_member_covered(service, name) {
+        if pass_member_always_covered(service, name) {
             continue;
         }
         let res = normalize_member_result(m.get("member_result").and_then(Value::as_str));
@@ -1402,7 +1454,11 @@ fn update_pass_active(
                 // Legitimate skipped/expected_offline never opens a finding and never closes an open one.
             }
             "failed" => {
-                if intermittent_spoke && reason == "unreachable" {
+                if pass_member_covered_by_end(service, name, &reason, &effective_end_codes) {
+                    active.retain(|k, _| !k.starts_with(&prefix));
+                    continue;
+                }
+                if intermittent_spoke && is_unreachable_reason(&reason) {
                     // Intermittent spoke offline: preserve prior open findings without falsely closing them.
                     continue;
                 }
@@ -1478,6 +1534,7 @@ fn ingest_pass(
     service: &str,
     short: &str,
     interval_secs: u64,
+    end_codes: &[&str],
     r: &mut Read,
     state: &mut Value,
     pass_failed: &mut Vec<Value>,
@@ -1510,9 +1567,12 @@ fn ingest_pass(
             &[
                 "-u",
                 service,
+                "--all",
                 "--no-pager",
                 "-o",
                 "json",
+                "-n",
+                PASS_JOURNAL_LIMIT,
                 "--output-fields",
                 PASS_OUTPUT_FIELDS,
                 "--after-cursor",
@@ -1527,9 +1587,12 @@ fn ingest_pass(
                 &[
                     "-u",
                     service,
+                    "--all",
                     "--no-pager",
                     "-o",
                     "json",
+                    "-n",
+                    PASS_JOURNAL_LIMIT,
                     "--output-fields",
                     PASS_OUTPUT_FIELDS,
                     "--since",
@@ -1620,6 +1683,7 @@ fn ingest_pass(
                     &ended_at,
                     &members,
                     is_unit_only,
+                    end_codes,
                     &mut active,
                 );
                 if let Some(c) = inv.last_cursor {

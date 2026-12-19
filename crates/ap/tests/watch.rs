@@ -9005,9 +9005,9 @@ fn delivery_pass_feed_deduplicates_covered_causes_ignores_skipped_and_is_idempot
     let t = f.now() - 120;
     f.deliver = Some(json!({
         "at": utc(t),
-        "end": "installed",
-        "code": null,
-        "outcome": "installed",
+        "end": "failed",
+        "code": "roles_install_failed",
+        "outcome": "failed",
         "tip": "a".repeat(40),
         "checkouts": [{"path": "/invented/b", "from": "a", "to": "b", "result": "dirty"}],
         "pc": {"host": "pc", "target": "t", "from": "a", "to": "b", "result": "differs", "code": "engine_differs"}
@@ -9020,11 +9020,13 @@ fn delivery_pass_feed_deduplicates_covered_causes_ignores_skipped_and_is_idempot
             t + 5,
             "c2",
             json!([
-                {"member": "deliver", "member_result": "failed", "reason_code": "pair_differs", "detail": ""},
+                {"member": "deliver", "member_result": "failed", "reason_code": "roles_install_failed", "detail": ""},
+                {"member": "roles", "member_result": "failed", "reason_code": "roles_install_failed", "detail": ""},
+                {"member": "installer:migrate", "member_result": "failed", "reason_code": "roles_install_failed", "detail": ""},
                 {"member": "checkout:abcdef123456", "member_result": "failed", "reason_code": "dirty", "detail": ""},
                 {"member": "spoke:pc", "member_result": "failed", "reason_code": "engine_differs", "detail": ""},
-                {"member": "scripts:ap-batch-claude", "member_result": "skipped", "reason_code": "busy", "detail": ""},
-                {"member": "roles", "member_result": "failed", "reason_code": "roles_install_failed", "detail": ""}
+                {"member": "scripts:ap-batch-vertex", "member_result": "skipped", "reason_code": "busy", "detail": ""},
+                {"member": "scripts:ap-batch-claude", "member_result": "failed", "reason_code": "write_failed", "detail": ""}
             ]),
         ),
         j_finished("ap-deliver.service", inv1, t + 6, "c3"),
@@ -9033,7 +9035,11 @@ fn delivery_pass_feed_deduplicates_covered_causes_ignores_skipped_and_is_idempot
     f.journalctl_out
         .insert("ap-deliver.service".into(), ok(&journal1));
 
-    // Pass 1: opens checkout, pc, and ONE pass finding (`roles`), with ZERO duplicate for deliver/checkout/spoke:pc/skipped.
+    // Pass 1:
+    // - `end failed roles_install_failed` opens (urgent); NO duplicate `pass roles` or `pass installer:migrate`
+    // - `checkout` and `pc` open; NO duplicate `pass checkout:*` or `pass spoke:pc`
+    // - `skipped` (`scripts:ap-batch-vertex`) opens nothing
+    // - genuinely separate failure (`scripts:ap-batch-claude` `write_failed`) opens ONE `pass` finding
     let v1 = f.pass();
     let opened: BTreeSet<String> = v1["opened"]
         .as_array()
@@ -9044,9 +9050,10 @@ fn delivery_pass_feed_deduplicates_covered_causes_ignores_skipped_and_is_idempot
     assert_eq!(
         opened,
         BTreeSet::from([
+            k("delivery", "end failed roles_install_failed"),
             k("delivery", "checkout /invented/b dirty"),
             k("delivery", "pc pc differs engine_differs"),
-            k("delivery", "pass roles roles_install_failed"),
+            k("delivery", "pass scripts:ap-batch-claude write_failed"),
         ]),
         "{v1}"
     );
@@ -9064,7 +9071,7 @@ fn delivery_pass_feed_deduplicates_covered_causes_ignores_skipped_and_is_idempot
     let v2 = f.pass();
     assert_eq!(v2["closed"], json!([]), "{v2}");
     assert_eq!(
-        f.finding(&k("delivery", "pass roles roles_install_failed"))["state"],
+        f.finding(&k("delivery", "pass scripts:ap-batch-claude write_failed"))["state"],
         "open"
     );
     assert!(f.programs().iter().any(|(p, a)| {
@@ -9073,7 +9080,7 @@ fn delivery_pass_feed_deduplicates_covered_causes_ignores_skipped_and_is_idempot
     assert_eq!(f.service_passes.len(), 1);
     assert_eq!(f.pass_reused.get(), 0);
 
-    // Pass 3: roles succeeds -> closes pass finding cleanly.
+    // Pass 3: scripts:ap-batch-claude succeeds -> closes pass finding cleanly.
     let inv2 = "11111111111144448888aaaaaaaa0002";
     let t2 = f.now();
     f.deliver = Some(json!({
@@ -9095,6 +9102,7 @@ fn delivery_pass_feed_deduplicates_covered_causes_ignores_skipped_and_is_idempot
             json!([
                 {"member": "deliver", "member_result": "ok", "reason_code": "installed", "detail": ""},
                 {"member": "roles", "member_result": "ok", "reason_code": "ok", "detail": ""},
+                {"member": "scripts:ap-batch-claude", "member_result": "ok", "reason_code": "same", "detail": ""},
                 {"member": "spoke:pc", "member_result": "ok", "reason_code": "same", "detail": ""}
             ]),
         ),
@@ -9105,7 +9113,7 @@ fn delivery_pass_feed_deduplicates_covered_causes_ignores_skipped_and_is_idempot
         .insert("ap-deliver.service".into(), ok(&journal2));
     let v3 = f.pass();
     assert_eq!(
-        f.finding(&k("delivery", "pass roles roles_install_failed"))["state"],
+        f.finding(&k("delivery", "pass scripts:ap-batch-claude write_failed"))["state"],
         "closed",
         "{v3}"
     );
@@ -9129,7 +9137,8 @@ fn delivery_pass_preserves_intermittent_cloud_spoke_finding_across_gaps() {
             "d2",
             json!([
                 {"member": "deliver", "member_result": "ok", "reason_code": "current", "detail": ""},
-                {"member": "spoke:cloud", "member_result": "failed", "reason_code": "engine_differs", "detail": ""}
+                {"member": "spoke:cloud", "member_result": "failed", "reason_code": "engine_differs", "detail": ""},
+                {"member": "spoke:pc_stage", "member_result": "failed", "reason_code": "engine_differs", "detail": ""}
             ]),
         ),
         j_finished("ap-deliver.service", inv1, t + 3, "d3"),
@@ -9139,9 +9148,16 @@ fn delivery_pass_preserves_intermittent_cloud_spoke_finding_across_gaps() {
         .insert("ap-deliver.service".into(), ok(&journal1));
     let v1 = f.pass();
     let ck = k("delivery", "pass spoke:cloud engine_differs");
-    assert_eq!(v1["opened"], json!([ck]), "{v1}");
+    let pk = k("delivery", "pass spoke:pc_stage engine_differs");
+    let opened: BTreeSet<String> = v1["opened"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(opened, BTreeSet::from([ck.clone(), pk.clone()]), "{v1}");
 
-    // Gap 1: spoke:cloud reports unreachable -> stays open.
+    // Gap 1: real production codes `cloud_unreachable` / `pc_unreachable` -> both stay open, no new *_unreachable finding.
     let inv2 = "22222222222244448888aaaaaaaa0002";
     let journal2 = [
         j_start("ap-deliver.service", inv2, t + 300, "d4"),
@@ -9152,7 +9168,8 @@ fn delivery_pass_preserves_intermittent_cloud_spoke_finding_across_gaps() {
             "d5",
             json!([
                 {"member": "deliver", "member_result": "ok", "reason_code": "current", "detail": ""},
-                {"member": "spoke:cloud", "member_result": "failed", "reason_code": "unreachable", "detail": ""}
+                {"member": "spoke:cloud", "member_result": "failed", "reason_code": "cloud_unreachable", "detail": ""},
+                {"member": "spoke:pc_stage", "member_result": "failed", "reason_code": "pc_unreachable", "detail": ""}
             ]),
         ),
     ]
@@ -9160,8 +9177,10 @@ fn delivery_pass_preserves_intermittent_cloud_spoke_finding_across_gaps() {
     f.journalctl_out
         .insert("ap-deliver.service".into(), ok(&journal2));
     let v2 = f.pass();
+    assert_eq!(v2["opened"], json!([]), "{v2}");
     assert_eq!(v2["closed"], json!([]), "{v2}");
     assert_eq!(f.finding(&ck)["state"], "open");
+    assert_eq!(f.finding(&pk)["state"], "open");
 
     // Gap 2: spoke:cloud skipped (and trailing Finished of inv2 ignored) -> stays open.
     let inv3 = "22222222222244448888aaaaaaaa0003";
@@ -9185,9 +9204,10 @@ fn delivery_pass_preserves_intermittent_cloud_spoke_finding_across_gaps() {
     let v3 = f.pass();
     assert_eq!(v3["closed"], json!([]), "{v3}");
     assert_eq!(f.finding(&ck)["state"], "open");
+    assert_eq!(f.finding(&pk)["state"], "open");
     assert_eq!(f.service_passes.len(), 3);
 
-    // Recovery: spoke:cloud ok -> closes cleanly.
+    // Recovery: spoke:cloud and spoke:pc_stage ok -> close cleanly.
     let inv4 = "22222222222244448888aaaaaaaa0004";
     let journal4 = [
         j_start("ap-deliver.service", inv4, t + 900, "d9"),
@@ -9198,7 +9218,8 @@ fn delivery_pass_preserves_intermittent_cloud_spoke_finding_across_gaps() {
             "d10",
             json!([
                 {"member": "deliver", "member_result": "ok", "reason_code": "current", "detail": ""},
-                {"member": "spoke:cloud", "member_result": "ok", "reason_code": "same", "detail": ""}
+                {"member": "spoke:cloud", "member_result": "ok", "reason_code": "same", "detail": ""},
+                {"member": "spoke:pc_stage", "member_result": "ok", "reason_code": "same", "detail": ""}
             ]),
         ),
     ]
@@ -9206,8 +9227,15 @@ fn delivery_pass_preserves_intermittent_cloud_spoke_finding_across_gaps() {
     f.journalctl_out
         .insert("ap-deliver.service".into(), ok(&journal4));
     let v4 = f.pass();
-    assert_eq!(v4["closed"], json!([ck]), "{v4}");
+    let closed: BTreeSet<String> = v4["closed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(closed, BTreeSet::from([ck.clone(), pk.clone()]), "{v4}");
     assert_eq!(f.finding(&ck)["state"], "closed");
+    assert_eq!(f.finding(&pk)["state"], "closed");
 }
 
 // spec: specs/ap/watch.md#R13
@@ -9423,4 +9451,50 @@ fn journalctl_failure_keeps_records_readable_and_preserves_open_pass_finding() {
     assert_eq!(v2["closed"], json!([]), "{v2}");
     assert_eq!(f.finding(&bk)["state"], "open");
     assert_eq!(f.state()["records"]["pass_cursor"], "j1");
+}
+
+// spec: specs/ap/watch.md#R10
+#[test]
+fn journalctl_uses_all_and_preserves_ap_pass_over_4kib_and_skips_bad_member() {
+    let mut f = F::quiet();
+    let inv = "88888888888844448888aaaaaaaa0001";
+    let t = f.now() - 60;
+    let mut members: Vec<Value> = vec![
+        json!({"member": "deliver", "member_result": "ok", "reason_code": "current", "detail": ""}),
+        json!({"member": "", "member_result": "failed", "reason_code": "bad_entry", "detail": ""}),
+    ];
+    for i in 0..45 {
+        members.push(json!({
+            "member": format!("checkout:{i:012x}"),
+            "member_result": "ok",
+            "reason_code": "current",
+            "detail": "x".repeat(40)
+        }));
+    }
+    members.push(json!({
+        "member": "merges",
+        "member_result": "failed",
+        "reason_code": "merges_failed",
+        "detail": "failed=1"
+    }));
+    let line = j_pass("ap-deliver.service", inv, t + 2, "l1", json!(members));
+    assert!(
+        line.len() > 4096,
+        "expected >4 KiB AP_PASS line, got {}",
+        line.len()
+    );
+    f.journalctl_out
+        .insert("ap-deliver.service".into(), ok(&line));
+    let v = f.pass();
+    assert!(f.programs().iter().any(|(p, a)| {
+        p == "journalctl"
+            && a.iter().any(|x| x == "--all")
+            && a.windows(2).any(|w| w == ["-n", "+250"])
+    }));
+    let mk = k("delivery", "pass merges merges_failed");
+    assert_eq!(v["opened"], json!([mk]), "{v}");
+    assert_eq!(
+        f.service_passes["sp-deliver-88888888888844448888aaaaaaaa0001"]["outcome"],
+        "degraded"
+    );
 }
