@@ -15,9 +15,7 @@ pub mod store;
 pub mod sync;
 pub mod wire;
 
-pub use backup_trust::{
-    DEFAULT_BACKUP_ROOT, load_verified_backup, load_verified_backup_with_root,
-};
+pub use backup_trust::{DEFAULT_BACKUP_ROOT, load_verified_backup, load_verified_backup_with_root};
 
 pub use ddl::{
     DDL_STATE_FORMAT, DdlMode, DdlState, HOT_ENVELOPE_MAX_BYTES, HOT_PACK_VERSION,

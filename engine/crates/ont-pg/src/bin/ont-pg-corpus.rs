@@ -1280,6 +1280,10 @@ fn run_bench_gate(args: &GateArgs) -> Result<bool, String> {
 
 fn run_ddl_verb(argv: &[String]) -> Option<Result<bool, String>> {
     let verb = argv.first()?.as_str();
+    if matches!(verb, "help" | "--help" | "-h") {
+        println!("{USAGE}");
+        return Some(Ok(true));
+    }
     if !matches!(verb, "check-ddl" | "refresh-ddl" | "rollback-ddl") {
         return None;
     }
@@ -1377,7 +1381,7 @@ fn run_ddl_verb_inner(verb: &str, rest: &[String]) -> Result<bool, String> {
     let pg_schema = pg_schema.ok_or_else(|| "missing --pg-schema".to_string())?;
     let domain = domain.unwrap_or_else(|| pg_schema.clone());
     let target = DdlTarget {
-        config: PgConfig::new(sock, port, user, db),
+        config: PgConfig::new(&sock, port, &user, &db),
         domain,
         pg_schema,
         reader_role,

@@ -582,6 +582,25 @@ fn probe_pg_ddl_for_plan() -> Option<Value> {
             );
         }
     }
+    let corpus_bin = format!("{ont_dir}/ont-pg-corpus");
+    let corpus_ready = std::process::Command::new(&corpus_bin)
+        .arg("help")
+        .output()
+        .is_ok_and(|out| {
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("check-ddl")
+        });
+    if !corpus_ready {
+        domains.insert(
+            "corpus".to_owned(),
+            json!({
+                "ok": false,
+                "pg_ddl_pending": false,
+                "pg_ddl_held_legacy": true,
+                "mode": "corpus_lacks_pg_ddl",
+            }),
+        );
+        return Some(Value::Object(domains));
+    }
     match std::process::Command::new("docker")
         .args(["inspect", "ap-pg", "--format", "{{.Config.Image}}"])
         .output()

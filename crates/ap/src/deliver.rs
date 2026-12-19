@@ -2282,6 +2282,11 @@ fn ap_pg_backup_and_verify(
     Ok((manifest, dump_sha))
 }
 
+fn corpus_supports_pg_ddl(s: &mut impl System, c: &Call) -> bool {
+    let bin = format!("{}/ont-pg-corpus", c.ont_dir);
+    run(s, &bin, args(&["help"]), 10_000).is_some_and(|out| out.contains("check-ddl"))
+}
+
 fn pg_ddl_step(s: &mut impl System, c: &mut Call, stage: PgDdlStage) -> Step<PgDdlOutcome> {
     let store_dir = pg_store_dir(c);
     if !has_pg_backend(s, &store_dir) {
@@ -2301,6 +2306,15 @@ fn pg_ddl_step(s: &mut impl System, c: &mut Call, stage: PgDdlStage) -> Step<PgD
     let mut any_activated = false;
     let mut any_held = false;
     for spec in &domains {
+        if spec.domain == "corpus" && !corpus_supports_pg_ddl(s, c) {
+            any_held = true;
+            results.push(json!({
+                "domain": spec.domain,
+                "result": "held_legacy",
+                "mode": "corpus_lacks_pg_ddl",
+            }));
+            continue;
+        }
         let chk_out =
             run_ont_pg(s, c, &store_dir, spec, &["check-ddl"], 30_000).ok_or_else(|| {
                 No(
