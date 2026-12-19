@@ -1814,7 +1814,10 @@ mod tests {
         let windows = row["windows"].as_array().unwrap();
         assert_eq!(windows.len(), 1, "{row}");
         assert_eq!(windows[0]["window"], "seven_day");
-        assert_eq!(windows[0]["remaining_percent"].as_f64().unwrap().round(), 9.0);
+        assert_eq!(
+            windows[0]["remaining_percent"].as_f64().unwrap().round(),
+            9.0
+        );
         assert_eq!(windows[0]["observation_age_seconds"], 10 * 3600);
         assert_eq!(windows[0]["stale_window_fallback"], true);
 
