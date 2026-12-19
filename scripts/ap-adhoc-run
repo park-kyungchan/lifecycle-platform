@@ -57,10 +57,11 @@ def is_under_work_dir(path: Path) -> bool:
 
 
 def ensure_dir_0750(path: Path) -> None:
-    """Create path if absent and apply 0o750 ONLY to newly created directories."""
-    if path.exists():
+    """Create path if absent and apply 0o750 ONLY to newly created directories (TOCTOU-safe)."""
+    try:
+        path.mkdir(parents=True, exist_ok=False)
+    except FileExistsError:
         return
-    path.mkdir(parents=True, exist_ok=True)
     try:
         os.chmod(path, 0o750)
     except OSError:
@@ -152,7 +153,11 @@ def resolve_route(args: argparse.Namespace) -> tuple[str, dict, str | None]:
         }.get(args.task, "review")
         arc, ainfo = pick_agy(fallback_task, include_account=False)
         if arc != 0 or ainfo.get("status") != "ok":
-            refuse(ainfo.get("code", "fallback_pick_failed"), f"claude_exit=3 agy_exit={arc}")
+            refuse(
+                ainfo.get("code", "fallback_pick_failed"),
+                f"claude_exit=3 agy_exit={arc}",
+                exit_code=3 if arc == 3 else 2,
+            )
         return "agy", ainfo, "claude_pick_exhausted"
     if rc == 3:
         refuse(info.get("code", "claude_exhausted"), "exit=3", exit_code=3)
@@ -199,6 +204,8 @@ def main(argv: list[str] | None = None) -> int:
         refuse("prompt_file_missing", str(prompt_path))
     try:
         prompt_bytes = prompt_path.read_bytes()
+        if b"\x00" in prompt_bytes:
+            refuse("prompt_contains_nul", str(prompt_path))
         prompt_text = prompt_bytes.decode("utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         refuse("prompt_file_unreadable", f"{type(exc).__name__}: {prompt_path}")
@@ -247,7 +254,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.output_format,
                 "--print-timeout",
                 f"{print_mins}m",
-                f"-p={prompt_text}",
+                f"--print={prompt_text}",
             ]
             with open(out_path, "wb") as out_fh, open(log_path, "wb") as log_fh:
                 cp = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=out_fh, stderr=log_fh, env=env)

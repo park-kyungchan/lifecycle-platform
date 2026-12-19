@@ -47,7 +47,7 @@ print(json.dumps({
 
 FAKE_AGY_BIN = """#!/usr/bin/env python3
 import sys, time
-prompt_arg = next((a[3:] for a in sys.argv[1:] if a.startswith("-p=")), "")
+prompt_arg = next((a[8:] for a in sys.argv[1:] if a.startswith("--print=")), "")
 if "HANG_TEST" in prompt_arg:
     time.sleep(10)
 if "FAIL_TEST" in prompt_arg:
@@ -164,6 +164,8 @@ class ApAdhocRunTest(unittest.TestCase):
         self.assertEqual(side["fallback_reason"], "claude_pick_exhausted")
         self.assertEqual(side["exit_code"], 0)
         self.assertFalse(side["timed_out"])
+        self.assertEqual(side["output_bytes"], len("review ok\n"))
+        self.assertEqual(self.runs.stat().st_mode & 0o777, 0o750)
 
     def test_explicit_claude_exhausted_exits_3_and_claude_ok_runs_read_only(self):
         r_ex = subprocess.run(
@@ -224,6 +226,7 @@ class ApAdhocRunTest(unittest.TestCase):
         self.assertIn(r.returncode, (124, 137))
         side = json.loads((self.runs / "to-003.run.json").read_text())
         self.assertTrue(side["timed_out"])
+        self.assertEqual(side["exit_code"], r.returncode)
 
         fail_prompt = self.t / "fail.md"
         fail_prompt.write_text("FAIL_TEST\n", encoding="utf-8")
