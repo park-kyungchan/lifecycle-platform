@@ -544,6 +544,142 @@ env -i PATH=/nonexistent INVOCATION_ID='bk-nopy/1"2' AP_BACKUP_CONFIG="$t/c.json
 { [ "$rc" -eq 2 ] && check_pass 'bk-nopy_1_2' "config=failed=config_invalid"; } \
   && ok "AP_PASS PATH=/nonexistent: pure-bash fallback emits 1 valid JSON line" || bad "AP_PASS nopy rc=$rc $(cat "$t/err")"
 
+# PostgreSQL backend.json support: refuses invalid markers, uses `ap-pg dump-hot` (never `ont backup`),
+# uploads `pg-hot-<stamp>-<12hex>.dump.gpg`, prunes only pg-hot-*.dump.gpg while leaving legacy .sqlite.gpg untouched.
+export AP_PG_DIR=$t/pg-dir
+mkdir -p "$AP_PG_DIR/dumps"
+cat > "$fake/ap-pg" <<'FAKE'
+#!/usr/bin/env bash
+[ "$1" = dump-hot ] && [ "$#" -eq 1 ] || { echo "fake ap-pg: unexpected: $*" >> "$FAKE_LOG"; exit 9; }
+echo "ap-pg $*" >> "$FAKE_LOG"
+[ -z "${AP_PG_FAIL:-}" ] || { echo '{"ok":false,"verb":"dump-hot","error":"pg_dump_failed"}'; exit 1; }
+mkdir -p "$AP_PG_DIR/dumps"
+f=$AP_PG_DIR/dumps/ap-pg-hot-20261219T000000Z.dump
+if [ "${AP_PG_BAD_PATH:-}" = outside ]; then
+  f=$FAKE_DIR/outside-dump.dump
+elif [ "${AP_PG_BAD_PATH:-}" = badname ]; then
+  f=$AP_PG_DIR/dumps/not-a-hot-dump.dump
+fi
+tar -cf "$f" -C "$FAKE_DIR/pg-src" .
+sz=$(stat -c %s "$f")
+[ -z "${AP_PG_BAD_BYTES:-}" ] || sz=$((sz + 1))
+printf '{"ok":true,"verb":"dump-hot","file":"%s","databases":["corpus"],"bytes":%s,"kept":1,"removed":[]}\n' "$f" "$sz"
+FAKE
+chmod +x "$fake/ap-pg"
+
+pgsrc=$t/pg-src; mkdir -p "$pgsrc"; printf 'PGDMP-v1' > "$pgsrc/corpus.dump"
+pgstore=$t/pg-store; mkdir -p "$pgstore"
+valid_pg_marker='{"backend":"postgresql","socket_dir":"/run/ap-pg/socket","port":5432,"database":"corpus","user":"ont_engine","domains":[{"name":"work","pg_schema":"work"},{"name":"academy_memory","pg_schema":"academy_memory"}]}'
+
+# Invalid / corrupt / edge-case / symlink / non-regular backend.json markers refuse cleanly (exit 2), before lock, nothing run.
+rm -rf "$state"; printf '{"store":"%s","state":"%s"%s}\n' "$pgstore" "$state" "$R" > "$t/c.json"
+good=1
+for bad_marker in \
+  'not json' \
+  '{"backend":"postgres"}' \
+  '{"backend":"sqlite","backend":"sqlite"}' \
+  '{"backend":"sqlite","extra":1}' \
+  '{"backend":"postgresql","socket_dir":"/run/ap-pg/socket","port":5432,"database":"corpus","user":"ont_engine"}' \
+  '{"backend":"postgresql","socket_dir":"/run/ap-pg/socket","port":true,"database":"corpus","user":"ont_engine","domains":[{"name":"work","pg_schema":"work"}]}' \
+  '{"backend":"postgresql","socket_dir":"/run/ap-pg/socket","port":"5432","database":"corpus","user":"ont_engine","domains":[{"name":"work","pg_schema":"work"}]}' \
+  '{"backend":"postgresql","socket_dir":"/run/ap-pg/socket","port":5432,"database":"corpus","user":"ont_engine","domains":[]}' \
+  '{"backend":"postgresql","socket_dir":"/run/ap-pg/socket","port":5432,"database":"corpus","user":"ont_engine","domains":[{"name":"work","pg_schema":"Work"}]}' \
+  '{"backend":"postgresql","socket_dir":"/run/ap-pg/socket","port":5432,"database":"corpus","user":"ont_engine","domains":[{"name":"work","pg_schema":"work"},{"name":"other","pg_schema":"work"}]}' \
+  '{"backend":"postgresql","socket_dir":"/run/ap-pg/socket","port":5432,"database":"corpus","user":"ont_engine","domains":[{"name":"work","pg_schema":"work"}],"password":"secret"}'
+do
+  rm -rf "$state"; printf '%s\n' "$bad_marker" > "$pgstore/backend.json"; : > "$t/calls.log"; AP_PG_BIN=$fake/ap-pg run
+  { [ "$rc" -eq 2 ] && [ ! -e "$state" ] && [ ! -s "$t/calls.log" ]; } || { good=0; bad "pg bad marker rc=$rc marker=$bad_marker"; }
+done
+# >4096 bytes marker
+rm -rf "$state"; python3 -I -c 'import sys; open(sys.argv[1],"w").write("{\"backend\":\"sqlite\",\"pad\":\"" + "a"*4200 + "\"}")' "$pgstore/backend.json"; : > "$t/calls.log"; AP_PG_BIN=$fake/ap-pg run
+{ [ "$rc" -eq 2 ] && [ ! -e "$state" ] && [ ! -s "$t/calls.log" ]; } || { good=0; bad "pg oversized marker rc=$rc"; }
+# non-regular file (directory)
+rm -rf "$state" "$pgstore/backend.json"; mkdir -p "$pgstore/backend.json"; : > "$t/calls.log"; AP_PG_BIN=$fake/ap-pg run
+{ [ "$rc" -eq 2 ] && [ ! -e "$state" ] && [ ! -s "$t/calls.log" ]; } || { good=0; bad "pg dir marker rc=$rc"; }
+rm -rf "$pgstore/backend.json"
+# symlink
+rm -rf "$state"; ln -s "$t/nonexistent" "$pgstore/backend.json"; : > "$t/calls.log"; AP_PG_BIN=$fake/ap-pg run
+{ [ "$rc" -eq 2 ] && [ ! -e "$state" ] && [ ! -s "$t/calls.log" ]; } || { good=0; bad "pg symlink marker rc=$rc"; }
+rm -f "$pgstore/backend.json"
+[ "$good" -eq 1 ] && ok "backend.json invalid/corrupt/dupes/oversized/dir/port/schema/empty-domains/extra/symlink markers: exit 2, no state dir, nothing run"
+
+# Explicit {"backend":"sqlite"} marker stays on SQLite path (`ont backup`, never `ap-pg`).
+sq_marker_store=$t/sq-marker; mkdir -p "$sq_marker_store"
+printf 'SQLite format 3\0work-m1' > "$sq_marker_store/work.sqlite"
+printf '{"backend":"sqlite"}\n' > "$sq_marker_store/backend.json"
+rm -rf "$state" "$t/remote/r/dir"; mkdir -p "$t/remote/r/dir"
+printf '{"store":"%s","state":"%s","remote":"r:dir","recipient":"%s"}\n' "$sq_marker_store" "$state" "$rcp" > "$t/c.json"
+: > "$t/calls.log"; AP_PG_BIN=$fake/ap-pg run
+{ [ "$rc" -eq 0 ] && grep -q '^ont --store ' "$t/calls.log" && ! grep -q '^ap-pg ' "$t/calls.log"; } \
+  && ok "explicit backend.json sqlite: uses ont backup, never ap-pg" || bad "sqlite marker rc=$rc $(cat "$t/calls.log")"
+
+# Valid postgresql marker: calls `ap-pg dump-hot` (never `ont backup`), uploads pg-hot-*.dump.gpg,
+# prunes only pg-hot-*.dump.gpg while leaving legacy .sqlite.gpg untouched.
+printf '%s\n' "$valid_pg_marker" > "$pgstore/backend.json"
+rm -rf "$state" "$t/remote/r/dir"; mkdir -p "$t/remote/r/dir"
+: > "$t/remote/r/dir/work-20200101T000000Z-aaaaaaaaaaaa.sqlite.gpg"
+: > "$t/remote/r/dir/pg-hot-20200101T000000Z-bbbbbbbbbbbb.dump.gpg"
+: > "$t/remote/r/dir/pg-hot-20200201T000000Z-cccccccccccc.dump.gpg"
+: > "$t/remote/r/dir/notes.txt"
+printf '{"store":"%s","state":"%s","remote":"r:dir","recipient":"%s","keep":2}\n' "$pgstore" "$state" "$rcp" > "$t/c.json"
+: > "$t/calls.log"; AP_PG_BIN=$fake/ap-pg run; pg_name=$(rec 'r["remote_name"]'); pg_sha=$(rec 'r["sha256"]')
+{ [ "$rc" -eq 0 ] && [ "$(rec 'r["remote"]')" = copied ] && [ "$(rec 'r["code"]')" = null ] \
+  && [[ "$pg_name" =~ ^pg-hot-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\.dump\.gpg$ ]] \
+  && [[ "$pg_name" == *"-${pg_sha:0:12}.dump.gpg" ]] \
+  && grep -qxF 'ap-pg dump-hot' "$t/calls.log" && ! grep -q '^ont ' "$t/calls.log" \
+  && [ "$(rec 'list(r)')" = "['at', 'store', 'backup', 'sha256', 'bytes', 'retention_failure', 'remote', 'remote_name', 'recipient_sha256', 'deleted', 'code']" ] \
+  && [ -e "$t/remote/r/dir/$pg_name" ] \
+  && [ ! -e "$t/remote/r/dir/pg-hot-20200101T000000Z-bbbbbbbbbbbb.dump.gpg" ] \
+  && [ -e "$t/remote/r/dir/pg-hot-20200201T000000Z-cccccccccccc.dump.gpg" ] \
+  && [ -e "$t/remote/r/dir/work-20200101T000000Z-aaaaaaaaaaaa.sqlite.gpg" ] \
+  && [ -e "$t/remote/r/dir/notes.txt" ] \
+  && [ "$(rec 'r["deleted"]')" = "['pg-hot-20200101T000000Z-bbbbbbbbbbbb.dump.gpg']" ] \
+  && ! grep -rq SECRET_TOKEN "$t/out" "$t/err" "$state" \
+  && state_clean; } \
+  && ok "pg dump-hot: calls ap-pg (not ont), uploads pg-hot-*.dump.gpg, prunes pg-hot only, preserves legacy .sqlite.gpg and exact last.json schema" \
+  || bad "pg dump-hot rc=$rc name=$pg_name $(cat "$t/out" "$t/err" "$t/calls.log" "$state/last.json")"
+
+# Unchanged PG dump digest -> remote unchanged, 0 gpg, 0 rclone.
+: > "$t/calls.log"; AP_PG_BIN=$fake/ap-pg run
+{ [ "$rc" -eq 0 ] && [ "$(rec 'r["remote"]')" = unchanged ] && nothing_left; } \
+  && ok "pg unchanged digest: no gpg and no rclone calls" || bad "pg unchanged rc=$rc"
+
+# Default ap-pg resolution without AP_PG_BIN override (invokes sibling python3 -I -B <dir>/ap-pg, not PATH).
+sib=$t/sib; mkdir -p "$sib"
+cp "$script" "$sib/backup-store.sh"
+cat > "$sib/ap-pg" <<'PY'
+import json, os, sys, tarfile
+assert sys.argv[1:] == ["dump-hot"], sys.argv
+with open(os.environ["FAKE_LOG"], "a", encoding="utf-8") as log:
+    log.write("sib-ap-pg dump-hot\n")
+dumps = os.path.join(os.environ["AP_PG_DIR"], "dumps")
+os.makedirs(dumps, exist_ok=True)
+f = os.path.join(dumps, "ap-pg-hot-20261219T000001Z.dump")
+with tarfile.open(f, "w") as tf:
+    tf.add(os.path.join(os.environ["FAKE_DIR"], "pg-src", "corpus.dump"), arcname="corpus.dump")
+print(json.dumps({"ok": True, "verb": "dump-hot", "file": f, "databases": ["corpus"], "bytes": os.path.getsize(f), "kept": 1, "removed": []}))
+PY
+printf 'PGDMP-v2-sib' > "$pgsrc/corpus.dump"
+: > "$t/calls.log"
+env -u AP_PG_BIN AP_BACKUP_CONFIG="$t/c.json" bash "$sib/backup-store.sh" > "$t/out" 2> "$t/err"; rc=$?
+{ [ "$rc" -eq 0 ] && [ "$(rec 'r["remote"]')" = copied ] && grep -qxF 'sib-ap-pg dump-hot' "$t/calls.log"; } \
+  && ok "pg default resolution without AP_PG_BIN: invokes sibling ap-pg via python3 -I -B" \
+  || bad "pg sibling rc=$rc $(cat "$t/out" "$t/err" "$t/calls.log")"
+
+# ap-pg failure, byte-size mismatch, or path outside AP_PG_DIR/dumps / bad basename -> exit 4, backup_failed, nothing encrypted or copied.
+: > "$t/calls.log"; AP_PG_BIN=$fake/ap-pg AP_PG_FAIL=1 run
+{ [ "$rc" -eq 4 ] && [ "$(rec 'r["code"]')" = backup_failed ] && nothing_left && state_clean; } \
+  && ok "pg dump-hot failure: exit 4, backup_failed, nothing encrypted or copied" || bad "pg fail rc=$rc"
+: > "$t/calls.log"; AP_PG_BIN=$fake/ap-pg AP_PG_BAD_BYTES=1 run
+{ [ "$rc" -eq 4 ] && [ "$(rec 'r["code"]')" = backup_failed ] && nothing_left && state_clean; } \
+  && ok "pg dump-hot byte mismatch: exit 4, backup_failed, nothing encrypted or copied" || bad "pg bad bytes rc=$rc"
+: > "$t/calls.log"; AP_PG_BIN=$fake/ap-pg AP_PG_BAD_PATH=outside run
+{ [ "$rc" -eq 4 ] && [ "$(rec 'r["code"]')" = backup_failed ] && nothing_left && state_clean; } \
+  && ok "pg dump-hot path outside AP_PG_DIR/dumps: exit 4, backup_failed, nothing encrypted or copied" || bad "pg bad path outside rc=$rc"
+: > "$t/calls.log"; AP_PG_BIN=$fake/ap-pg AP_PG_BAD_PATH=badname run
+{ [ "$rc" -eq 4 ] && [ "$(rec 'r["code"]')" = backup_failed ] && nothing_left && state_clean; } \
+  && ok "pg dump-hot invalid dump basename: exit 4, backup_failed, nothing encrypted or copied" || bad "pg bad path name rc=$rc"
+
 # the home of the user was neither read nor written: HOME is still empty and GNUPGHOME was never made.
 [ -z "$(ls -A "$HOME")" ] && [ ! -e "$GNUPGHOME" ] && ok "the GnuPG home of the user is untouched (HOME empty, GNUPGHOME not made)" || bad "HOME or GNUPGHOME touched: $(ls -A "$HOME")"
 [ "$fails" -eq 0 ] && echo "test-backup-store: PASS" || { echo "test-backup-store: $fails FAILED"; exit 1; }

@@ -214,6 +214,100 @@ print(store, state, remote, keep, keep_daily, recipient, sep="\n")
 [ "${#cfgv[@]}" -eq 6 ] || { pass_config=failed; pass_config_code=config_invalid; echo "refuse: the settings file is not valid" >&2; exit 2; }
 store=${cfgv[0]}; state=${cfgv[1]}; remote=${cfgv[2]}; keep=${cfgv[3]}; keep_daily=${cfgv[4]}; recipient=${cfgv[5]}
 [ -n "$store" ] && [ -n "$state" ] || { pass_config=failed; pass_config_code=config_invalid; echo "refuse: a path setting is empty" >&2; exit 2; }
+# Parse `<store>/backend.json` using the `engine/crates/ont/src/backend.rs` R36-R37 contract.
+store_backend=$(python3 -I -c '
+import json, os, re, stat, sys
+from pathlib import Path
+
+store = Path(sys.argv[1])
+if not store.is_dir():
+    print("sqlite")
+    sys.exit(0)
+marker = store / "backend.json"
+MARKER_MAX_BYTES = 4096
+SCHEMA_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}\Z")
+PG_MARKER_KEYS = frozenset({"backend", "socket_dir", "port", "database", "user", "domains"})
+DOMAIN_MARKER_KEYS = frozenset({"name", "pg_schema"})
+
+def no_dupes(pairs):
+    obj = {}
+    for k, v in pairs:
+        if k in obj:
+            raise ValueError("duplicate key")
+        obj[k] = v
+    return obj
+
+try:
+    st = os.lstat(marker)
+except FileNotFoundError:
+    print("sqlite")
+    sys.exit(0)
+except OSError:
+    sys.exit(2)
+if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size > MARKER_MAX_BYTES:
+    sys.exit(2)
+flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
+try:
+    fd = os.open(marker, flags)
+except OSError:
+    sys.exit(2)
+try:
+    fst = os.fstat(fd)
+    if not stat.S_ISREG(fst.st_mode):
+        sys.exit(2)
+    chunks = []
+    total = 0
+    while total <= MARKER_MAX_BYTES:
+        chunk = os.read(fd, MARKER_MAX_BYTES + 1 - total)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    if total > MARKER_MAX_BYTES:
+        sys.exit(2)
+    raw = b"".join(chunks)
+finally:
+    os.close(fd)
+data = json.loads(raw.decode("utf-8"), object_pairs_hook=no_dupes)
+if not isinstance(data, dict):
+    sys.exit(2)
+backend = data.get("backend")
+if backend == "sqlite":
+    if set(data.keys()) != {"backend"}:
+        sys.exit(2)
+    print("sqlite")
+    sys.exit(0)
+if backend != "postgresql" or set(data.keys()) != PG_MARKER_KEYS:
+    sys.exit(2)
+socket_dir = data["socket_dir"]
+if not isinstance(socket_dir, str) or not socket_dir.startswith("/") or len(socket_dir) > 255 or "\0" in socket_dir:
+    sys.exit(2)
+port = data["port"]
+if type(port) is not int or not (1 <= port <= 65535):
+    sys.exit(2)
+database, user = data["database"], data["user"]
+if not (isinstance(database, str) and SCHEMA_NAME_RE.fullmatch(database)):
+    sys.exit(2)
+if not (isinstance(user, str) and SCHEMA_NAME_RE.fullmatch(user)):
+    sys.exit(2)
+items = data["domains"]
+if not isinstance(items, list) or not items:
+    sys.exit(2)
+domains_seen, schemas_seen = set(), set()
+for item in items:
+    if not isinstance(item, dict) or set(item.keys()) != DOMAIN_MARKER_KEYS:
+        sys.exit(2)
+    name, pg_schema = item["name"], item["pg_schema"]
+    if not (isinstance(name, str) and SCHEMA_NAME_RE.fullmatch(name)):
+        sys.exit(2)
+    if not (isinstance(pg_schema, str) and SCHEMA_NAME_RE.fullmatch(pg_schema)):
+        sys.exit(2)
+    if name in domains_seen or pg_schema in schemas_seen:
+        sys.exit(2)
+    domains_seen.add(name)
+    schemas_seen.add(pg_schema)
+print("postgresql")
+' "$store" 2> /dev/null) || { pass_config=failed; pass_config_code=backend_marker_invalid; echo "refuse: the backend marker is not valid" >&2; exit 2; }
 pass_config=ok; pass_config_code=ok
 
 mkdir -p -- "$state" || { pass_lock=failed; pass_lock_code=state_dir_failed; exit 4; }
@@ -292,13 +386,64 @@ except Exception:
 ' "$state/last.json")" || true
 fi
 
-answer=$(ont --store "$store" backup 2> /dev/null) || answer=""
-# Parse and verify `ont backup` output:
-# - SQL core: result.files = [{domain, path, sha256}] (non-empty); every file's on-disk sha256 is verified.
-# - Legacy single-file fallback: result.path + result.sha256; on-disk sha256 is verified.
-# Output lines: mode (sql|single), primary backup path, overall sha256, total bytes, retention_failure JSON,
-# followed by `<domain>\t<sha256>\t<path>` lines when mode=sql.
-mapfile -t got < <(python3 -I -c '
+if [ "$store_backend" = postgresql ]; then
+  ap_pg_dir=${AP_PG_DIR:-/var/lib/agent-platform/pg}
+  ap_pg_cmd=()
+  if [ -n "${AP_PG_BIN:-}" ]; then
+    ap_pg_cmd=("$AP_PG_BIN")
+  elif [ -f "$(dirname -- "${BASH_SOURCE[0]}")/ap-pg" ]; then
+    ap_pg_cmd=(python3 -I -B "$(dirname -- "${BASH_SOURCE[0]}")/ap-pg")
+  elif [ -f /root/workspace/platforms/lifecycle-platform/scripts/ap-pg ]; then
+    ap_pg_cmd=(python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-pg)
+  fi
+  if [ "${#ap_pg_cmd[@]}" -eq 0 ]; then
+    pass_backup=failed; pass_backup_code=backup_failed
+    [ -z "$remote" ] || { pass_copy=skipped; pass_copy_code=backup_failed; }
+    code=backup_failed; remote_state=none; finish 4
+  fi
+  answer=$("${ap_pg_cmd[@]}" dump-hot 2> /dev/null) || answer=""
+  mapfile -t got < <(python3 -I -c '
+import hashlib, json, os, re, stat, sys
+def file_sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+try:
+    a = json.loads(sys.argv[1])
+    dumps_dir = os.path.realpath(os.path.join(sys.argv[2], "dumps"))
+    assert isinstance(a, dict) and a.get("ok") is True and a.get("verb") == "dump-hot"
+    path = a["file"]
+    assert isinstance(path, str) and path and "\n" not in path and "\t" not in path
+    st = os.lstat(path)
+    assert stat.S_ISREG(st.st_mode) and not stat.S_ISLNK(st.st_mode)
+    real_path = os.path.realpath(path)
+    assert os.path.dirname(real_path) == dumps_dir
+    assert re.fullmatch(r"ap-pg-hot-\d{8}T\d{6}Z\.dump", os.path.basename(real_path))
+    size = os.path.getsize(real_path)
+    reported = a.get("bytes")
+    assert type(reported) is int and reported == size
+    sha = file_sha256(real_path)
+    print("pg", real_path, sha, size, "null", sep="\n")
+except Exception:
+    pass
+' "$answer" "$ap_pg_dir")
+  if [ "${#got[@]}" -ne 5 ] || [ "${got[0]}" != pg ]; then
+    pass_backup=failed; pass_backup_code=backup_failed
+    [ -z "$remote" ] || { pass_copy=skipped; pass_copy_code=backup_failed; }
+    code=backup_failed; remote_state=none; finish 4
+  fi
+  mode=${got[0]}; backup=${got[1]}; sha=${got[2]}; bytes=${got[3]}; retention=${got[4]}
+  sql_entries=()
+else
+  answer=$(ont --store "$store" backup 2> /dev/null) || answer=""
+  # Parse and verify `ont backup` output:
+  # - SQL core: result.files = [{domain, path, sha256}] (non-empty); every file's on-disk sha256 is verified.
+  # - Legacy single-file fallback: result.path + result.sha256; on-disk sha256 is verified.
+  # Output lines: mode (sql|single), primary backup path, overall sha256, total bytes, retention_failure JSON,
+  # followed by `<domain>\t<sha256>\t<path>` lines when mode=sql.
+  mapfile -t got < <(python3 -I -c '
 import hashlib, json, os, re, sys
 def file_sha256(path):
     h = hashlib.sha256()
@@ -345,24 +490,25 @@ try:
 except Exception:
     pass
 ' "$answer")
-if [ "${#got[@]}" -lt 5 ]; then
-  pass_backup=failed; pass_backup_code=backup_failed
-  [ -z "$remote" ] || { pass_copy=skipped; pass_copy_code=backup_failed; }
-  code=backup_failed; remote_state=none; finish 4
-fi
-mode=${got[0]}; backup=${got[1]}; sha=${got[2]}; bytes=${got[3]}; retention=${got[4]}
-sql_entries=()
-if [ "$mode" = sql ]; then
-  if [ "${#got[@]}" -lt 6 ]; then
+  if [ "${#got[@]}" -lt 5 ]; then
     pass_backup=failed; pass_backup_code=backup_failed
     [ -z "$remote" ] || { pass_copy=skipped; pass_copy_code=backup_failed; }
     code=backup_failed; remote_state=none; finish 4
   fi
-  sql_entries=("${got[@]:5}")
-elif [ "$mode" != single ] || [ "${#got[@]}" -ne 5 ]; then
-  pass_backup=failed; pass_backup_code=backup_failed
-  [ -z "$remote" ] || { pass_copy=skipped; pass_copy_code=backup_failed; }
-  code=backup_failed; remote_state=none; finish 4
+  mode=${got[0]}; backup=${got[1]}; sha=${got[2]}; bytes=${got[3]}; retention=${got[4]}
+  sql_entries=()
+  if [ "$mode" = sql ]; then
+    if [ "${#got[@]}" -lt 6 ]; then
+      pass_backup=failed; pass_backup_code=backup_failed
+      [ -z "$remote" ] || { pass_copy=skipped; pass_copy_code=backup_failed; }
+      code=backup_failed; remote_state=none; finish 4
+    fi
+    sql_entries=("${got[@]:5}")
+  elif [ "$mode" != single ] || [ "${#got[@]}" -ne 5 ]; then
+    pass_backup=failed; pass_backup_code=backup_failed
+    [ -z "$remote" ] || { pass_copy=skipped; pass_copy_code=backup_failed; }
+    code=backup_failed; remote_state=none; finish 4
+  fi
 fi
 pass_backup=ok; pass_backup_code=ok
 if [ "$retention" != "null" ] && [ -n "$retention" ]; then
@@ -504,6 +650,26 @@ if [ "$mode" = sql ]; then
       [ -n "$g" ] || continue
       delete_one "$g"
     done
+  done
+  pass_prune=ok; pass_prune_code=ok
+elif [ "$mode" = pg ]; then
+  enc=$work/backup.gpg
+  encrypt_one "$backup" "$enc" || { pass_encrypt=failed; pass_encrypt_code=encrypt_failed; code=encrypt_failed; finish 3; }
+  enc_facts "$enc" || { pass_encrypt=failed; pass_encrypt_code=encrypt_failed; code=encrypt_failed; finish 3; }
+  pass_encrypt=ok; pass_encrypt_code=ok
+  name=pg-hot-${stamp}-${sha:0:12}.dump.gpg
+  copy_one "$enc" "$base$name"
+  pass_copy=ok; pass_copy_code=ok
+  list_remote
+  verify_listing "$name" "$enc_size" "$enc_md5" || { pass_verify=failed; pass_verify_code=remote_verify_failed; code=remote_verify_failed; finish 3; }
+  pass_verify=ok; pass_verify_code=ok
+  remote_state=copied; remote_name=$name
+  # Keep legacy .sqlite(.gpg) untouched; prune only pg-hot-*.dump.gpg with the same keep / keep_daily rules.
+  mapfile -t old < <(candidates '^pg-hot-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\.dump\.gpg$')
+  mapfile -t gone < <(printf '%s\n' "${old[@]}" | prune_names "$keep" "$keep_daily" "$name")
+  for g in "${gone[@]}"; do
+    [ -n "$g" ] || continue
+    delete_one "$g"
   done
   pass_prune=ok; pass_prune_code=ok
 else
