@@ -1,13 +1,37 @@
 #!/usr/sbin/nft -f
-# The public interface eth0 takes no new inbound connection except Tailscale's UDP port 41641;
-# replies to the host's own connections and ICMP pass. Every other interface is untouched.
-# 2026-11-22, the user's order to block everything unnecessary (ap request act-rq-966eb833...).
-# Undo: systemctl disable --now host-firewall.service
+# Host firewall (inet hostfw):
+# 1. Public eth0: drop all new inbound except ICMP and Tailscale UDP 41641
+#    (original 2026-11-22 order: ap request act-rq-966eb833...).
+# 2. Tailscale0 :7432 (ont serve): fail-closed allowlist ON tailscale0 — only the
+#    owner Windows PC and Android phone ($ont_serve_allow_v4 / $ont_serve_allow_v6)
+#    may initiate new connections; every other tailnet IP drops automatically.
+#    (Other non-eth0 interfaces still match `iifname != "eth0" accept`.)
+# 3. Tailscale0 :22 (sshd): untrusted workers & GCP PDF VM drop (IPv6 rules are
+#    defense-in-depth; current sshd listens IPv4-only); shared-netns WSL2
+#    ($wsl_ssh_v4 / $wsl_ssh_v6) is rate-limited to <=4 new conn/min burst 4
+#    (mitigates TOTP brute-force while sshd enforces PAM Password+TOTP MFA).
+# 4. Note: tailscale serve (:443) terminates in tailscaled userspace netstack
+#    before kernel tailscale0; close via Tailscale ACL and host controls.
+# Host-local tailnet address definitions live outside this public repository in
+# /etc/host-firewall.d/tailnet.nft (0600 root:root), keeping this file byte-identical
+# to /etc/host-firewall.nft so ci/check-host.py and ap-watch drift (R27) both pass.
+# Updated: 2026-12-19 CyberSecurity Audit (act-rq-85b39c6b8942e9438e160edd215a067e)
+# Undo on host: cp /etc/host-firewall.nft.bak-20261219 /etc/host-firewall.nft && nft -f /etc/host-firewall.nft
+include "/etc/host-firewall.d/tailnet.nft"
 table inet hostfw
 delete table inet hostfw
 table inet hostfw {
 	chain input {
 		type filter hook input priority filter - 10; policy accept;
+		# Untrusted nodes & GCP VM cannot initiate SSH (:22) on tailscale0 (IPv6 defense-in-depth)
+		iifname "tailscale0" ct state new ip6 saddr $untrusted_nodes_v6 tcp dport 22 counter drop comment "untrusted-nodes-no-ssh6"
+		iifname "tailscale0" ct state new ip saddr $untrusted_nodes_v4 tcp dport 22 counter drop comment "untrusted-nodes-no-ssh"
+		# Rate-limit SSH new connections from shared-netns WSL2 IP (mitigates TOTP brute-force)
+		iifname "tailscale0" ct state new ip saddr $wsl_ssh_v4 tcp dport 22 limit rate over 4/minute burst 4 packets counter drop comment "wsl-ssh-ratelimit"
+		iifname "tailscale0" ct state new ip6 saddr $wsl_ssh_v6 tcp dport 22 limit rate over 4/minute burst 4 packets counter drop comment "wsl-ssh-ratelimit6"
+		# Fail-closed allowlist for ont serve (:7432) on tailscale0: ONLY owner Windows PC & Android phone
+		iifname "tailscale0" ct state new ip saddr != $ont_serve_allow_v4 tcp dport 7432 counter drop comment "ont-serve-allowlist-only"
+		iifname "tailscale0" ct state new ip6 saddr != $ont_serve_allow_v6 tcp dport 7432 counter drop comment "ont-serve-allowlist-only6"
 		iifname != "eth0" accept
 		ct state established,related accept
 		ct state invalid drop
