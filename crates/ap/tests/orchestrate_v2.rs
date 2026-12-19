@@ -244,6 +244,30 @@ fn scn_05_auto_pause_circuit_breaker_and_manual_resume() {
     let st2 = orch.load_state().unwrap();
     assert!(!st2.paused_rules.contains_key("deliver-run-on-merge"));
 
+    // Intervening success resets consecutive failure count and prevents false auto-pause.
+    let _ = orch.resume_rule("deliver-run-on-merge").unwrap();
+    assert!(
+        orch.record_rule_outcome("deliver-run-on-merge", false, Some("etc_differs"), now)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        orch.record_rule_outcome("deliver-run-on-merge", false, Some("etc_differs"), now)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        orch.record_rule_outcome("deliver-run-on-merge", true, None, now)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        orch.record_rule_outcome("deliver-run-on-merge", false, Some("etc_differs"), now)
+            .unwrap()
+            .is_none()
+    );
+    assert!(orch.load_state().unwrap().rules["deliver-run-on-merge"].enabled);
+
     // 8-of-10 failure-rate window trips auto-pause even with distinct signatures.
     for i in 0..AUTO_PAUSE_WINDOW_SIZE {
         let ok = i < (AUTO_PAUSE_WINDOW_SIZE - AUTO_PAUSE_WINDOW_FAILURES);

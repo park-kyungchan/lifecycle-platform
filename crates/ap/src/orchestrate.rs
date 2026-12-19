@@ -4027,6 +4027,7 @@ fn poll_deliver_run(
                             p.requested = false;
                             request_now = true;
                         } else {
+                            let _ = apply_rule_outcome_locked(state, &rule.name, true, None, ts);
                             return deliver_conclude(sys, state, &rule, p, epoch, ts, counters);
                         }
                     }
@@ -4146,9 +4147,9 @@ fn poll_deliver_run(
         Err(_) => Err("finding_not_opened".to_owned()),
     };
     let key = finding.as_ref().ok().cloned();
-    let _ = apply_rule_outcome_locked(state, &rule.name, false, Some(&term.reason), ts);
     let id = format!("deliver-terminal:{}", term.digest);
     if !state.inbox.iter().any(|e| e.id == id) {
+        let _ = apply_rule_outcome_locked(state, &rule.name, false, Some(&term.reason), ts);
         state.inbox.push(InboxEvent {
             id,
             event_kind: DELIVER_TERMINAL.to_owned(),
