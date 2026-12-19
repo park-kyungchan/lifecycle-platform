@@ -640,6 +640,65 @@ fn schema_json(schema: &Schema) -> Result<Value, Refusal> {
     serde_json::to_value(schema).map_err(|_| Refusal::store_failure())
 }
 
+/// Compute a schema plan when no change is breaking (no head scan required).
+/// Breaking changes fail closed with `store_failure` on backends without head scanning (e.g. PG17).
+pub fn plan_non_breaking(
+    domain: &str,
+    from_version: u64,
+    from_sha256: &str,
+    installed_bytes: &[u8],
+    checked: &CheckedSchema,
+) -> Result<Plan, Refusal> {
+    let pin = checked.pin();
+    let from = PlanPin {
+        version: from_version,
+        sha256: from_sha256.to_string(),
+    };
+    if from_sha256 == pin.sha256 {
+        return Ok(Plan::unchanged(domain, Some(from), pin));
+    }
+    if pin.version <= from_version {
+        return Err(Refusal::new("schema_version_conflict"));
+    }
+    let installed = Schema::parse(installed_bytes).map_err(|_| Refusal::store_failure())?;
+    let b = checked.schema();
+    let raws = diff(&schema_json(&installed)?, &schema_json(b)?);
+    if raws.iter().any(|r| r.breaking) {
+        return Err(Refusal::store_failure());
+    }
+    let changes = raws
+        .into_iter()
+        .map(
+            |Raw {
+                 kind,
+                 pointer,
+                 touch,
+                 ..
+             }| PlanChange {
+                kind,
+                pointer,
+                breaking: false,
+                heads: 0,
+                keys: Vec::new(),
+                migration: covering(kind, &touch, &b.migrations),
+                touch,
+                touched: Vec::new(),
+            },
+        )
+        .collect();
+    Ok(Plan {
+        domain: domain.to_string(),
+        from: Some(from),
+        to: PlanPin {
+            version: pin.version,
+            sha256: pin.sha256.clone(),
+        },
+        breaking: false,
+        changes,
+        uncovered: Vec::new(),
+    })
+}
+
 /// The plan of `checked` over the rows `connection` reads, whose latest
 /// install is `latest` (R3 to R6): equal bytes no change, a version not
 /// above `schema_version_conflict`.

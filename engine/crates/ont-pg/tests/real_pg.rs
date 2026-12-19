@@ -1099,3 +1099,155 @@ fn reader_role_reads_materialized_cte_view_only() {
     drop(admin);
     drop(db);
 }
+
+// spec: specs/ont/store-pg.md#R29
+// spec: specs/ont/store-pg.md#R40
+#[test]
+fn work55_plan_install_and_sql_functions() {
+    let Some(db) = database() else { return };
+    let v55_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../ontology/work.schema.json");
+    let v55_bytes = std::fs::read(&v55_path).unwrap();
+    let v55_schema = Schema::parse(&v55_bytes).unwrap();
+    let mut v56: serde_json::Value = serde_json::from_slice(&v55_bytes).unwrap();
+    v56["version"] = serde_json::json!(56);
+    v56["object_types"]["request"]["properties"]["pg_plan_probe"] = serde_json::json!({
+        "type": "string",
+        "required": false,
+        "description": "Additive test property for PG17 plan_schema and install_planned."
+    });
+    let v56_bytes = serde_json::to_vec(&v56).unwrap();
+    let mut v57 = v56.clone();
+    v57["version"] = serde_json::json!(57);
+    v57["object_types"]["request"]["properties"]
+        .as_object_mut()
+        .unwrap()
+        .remove("pg_plan_probe");
+    let v57_bytes = serde_json::to_vec(&v57).unwrap();
+
+    let domain = PgDomain {
+        name: "work".to_string(),
+        pg_schema: "work".to_string(),
+        reader_role: None,
+    };
+    let mk_store = || {
+        PgStore::open(PgStoreConfig::with_domains(db.wire(), vec![domain.clone()]).unwrap())
+            .unwrap()
+    };
+    let mut store = mk_store();
+    // Open three stale handles before first install (`has_table == false` on each, exercising F1).
+    let mut stale_noop = mk_store();
+    let mut stale_conflict = mk_store();
+    let mut stale_break = mk_store();
+    // First install through install_planned (exercises the !has_table locked re-read path).
+    let first = store.install_planned(&v55_bytes, &install()).unwrap();
+    assert!(first.changed && !first.backed_up && first.pin.version == 55);
+    // 1. Stale handle same-bytes install is a no-op under the lock.
+    let noop_res = stale_noop.install_planned(&v55_bytes, &install()).unwrap();
+    assert!(!noop_res.changed && noop_res.pin.version == 55);
+    // 2. Stale handle version-conflict (v55 with different bytes) refuses and rolls back DDL.
+    let mut v55_diff = v56.clone();
+    v55_diff["version"] = serde_json::json!(55);
+    let v55_diff_bytes = serde_json::to_vec(&v55_diff).unwrap();
+    assert_eq!(
+        stale_conflict
+            .install_planned(&v55_diff_bytes, &install())
+            .unwrap_err()
+            .code,
+        "schema_version_conflict"
+    );
+    // 3. Stale handle breaking v56 (removes request.lane cleanly, adds pg_plan_probe) refuses and rolls back DDL.
+    let mut v56_break = v56.clone();
+    v56_break["object_types"]["request"]["properties"]
+        .as_object_mut()
+        .unwrap()
+        .remove("lane");
+    for act in ["record_request", "route_request"] {
+        v56_break["action_types"][act]["parameters"]
+            .as_object_mut()
+            .unwrap()
+            .remove("lane");
+        v56_break["action_types"][act]["rules"][0]["set"]
+            .as_object_mut()
+            .unwrap()
+            .remove("lane");
+    }
+    let v56_break_bytes = serde_json::to_vec(&v56_break).unwrap();
+    assert!(
+        Schema::check_bytes(&v56_break_bytes, &std::collections::BTreeSet::new()).is_ok(),
+        "breaking candidate must pass check_bytes to reach install_planned lock+gate"
+    );
+    assert_eq!(
+        stale_break
+            .install_planned(&v56_break_bytes, &install())
+            .unwrap_err()
+            .code,
+        "store_failure"
+    );
+    // Confirm max(version) stayed 55, pg_plan_probe was rolled back, and lane stayed on object_request.
+    let mut check_conn = db.conn();
+    let ver55 = check_conn
+        .query("SELECT max(version) FROM work.schema_installs", &[])
+        .unwrap();
+    assert_eq!(ver55.rows[0].get(0), Some("55"));
+    let col_absent = check_conn
+        .query(
+            "SELECT count(*) FROM information_schema.columns WHERE table_schema='work' AND table_name='object_request' AND column_name='pg_plan_probe'",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(col_absent.rows[0].get(0), Some("0"));
+    let lane_kept = check_conn
+        .query(
+            "SELECT count(*) FROM information_schema.columns WHERE table_schema='work' AND table_name='object_request' AND column_name='lane'",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(lane_kept.rows[0].get(0), Some("1"));
+    drop(check_conn);
+    drop(stale_noop);
+    drop(stale_conflict);
+    drop(stale_break);
+    // Execute both new work@55 SQL functions directly on real PG17.
+    let mut conn = db.conn();
+    for fn_name in ["sql_forest_brief", "sql_orchestrator_queue"] {
+        let def = &v55_schema.functions[fn_name];
+        let translated = translate_select(&v55_schema, "work", &def.sql, &[]).unwrap();
+        let rows = conn.query(&translated.sql, &[]).unwrap();
+        if fn_name == "sql_forest_brief" {
+            assert_eq!(rows.rows.len(), 1, "{fn_name}: {}", translated.sql);
+        }
+    }
+    drop(conn);
+    // Additive v55 -> v56 plans and installs atomically without SQLite backup.
+    let plan = store.plan_schema(&v56_bytes).unwrap();
+    assert!(!plan.breaking && plan.uncovered.is_empty());
+    assert_eq!(plan.from.as_ref().map(|f| f.version), Some(55));
+    assert_eq!(plan.to.version, 56);
+    let planned = store.install_planned(&v56_bytes, &install()).unwrap();
+    assert!(planned.changed && !planned.backed_up && planned.pin.version == 56);
+    // Re-installing the exact same bytes is a no-op.
+    let noop = store.install_planned(&v56_bytes, &install()).unwrap();
+    assert!(!noop.changed && noop.pin.version == 56);
+    // Breaking v56 -> v57 fails closed with store_failure.
+    assert_eq!(
+        store.plan_schema(&v57_bytes).unwrap_err().code,
+        "store_failure"
+    );
+    assert_eq!(
+        store
+            .install_planned(&v57_bytes, &install())
+            .unwrap_err()
+            .code,
+        "store_failure"
+    );
+    // Confirm latest install stayed at 56 after breaking v57 refusal.
+    assert_eq!(store.schema_set().pin("work").map(|p| p.version), Some(56));
+    let mut check_conn = db.conn();
+    let ver = check_conn
+        .query("SELECT max(version) FROM work.schema_installs", &[])
+        .unwrap();
+    assert_eq!(ver.rows[0].get(0), Some("56"));
+    drop(check_conn);
+    drop(store);
+    drop(db);
+}
