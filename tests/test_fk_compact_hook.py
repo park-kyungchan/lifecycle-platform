@@ -160,6 +160,22 @@ class FkCompactHookTest(unittest.TestCase):
         )
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(json.loads(r.stdout)["hook_status"], "ok")
+        # UTF-16 encoded hook JSON MUST be rejected silently (0 B stdout).
+        utf16_env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "FK_SWEEP_BIN": str(self.mock_sweep),
+            "HERDR_BIN": str(self.mock_herdr),
+            "AP_FK_SESSION": "1",
+            "AP_FK_ROLE": "forest-keeper",
+        }
+        r16 = subprocess.run(
+            ["sh", str(HOOK)],
+            input=self._compact_payload().encode("utf-16"),
+            env=utf16_env,
+            capture_output=True,
+            timeout=10,
+        )
+        self.assertEqual((r16.returncode, r16.stdout), (0, b""))
 
     def test_strict_passes_strict_flag_and_fails_on_probe_errors_with_exit_0(self):
         payload = valid_sweep_payload(
@@ -304,6 +320,7 @@ class FkCompactHookTest(unittest.TestCase):
             {"rules_count": 2, "rules": [{"name": "ok", "enabled": True}]},  # count mismatch
             {"rules_count": 1, "rules": [{"name": "ok", "enabled": "yes"}]},  # non-bool enabled
             {"rules_count": 1, "rules": [{"name": "bad name!", "enabled": True}]},  # unsafe name
+            {"rules_count": 1, "rules": [{"name": "ok\n", "enabled": True}]},  # trailing newline rejected by fullmatch
         ]
         try:
             for payload in bad_payloads:

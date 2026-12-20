@@ -537,32 +537,58 @@ AP_CONTENT_DST=$t/dstss AP_CONTENT_BACKUP_DIR=$t/bkss AP_CLAUDE_SETTINGS_FILES="
   || bad "W11 settings byte-identical rollback rc=$rc $(cat "$t/err")"
 
 # W11-8: Path B exact full Git-revert rollback fixture (NO preceding host rollback!):
-#   Wave 11 install over external symlink + external dangling symlink + SessionStart hook
-#   -> simulated reverted legacy installer (leaves SessionStart hook behind, overwrites external symlink, deletes external dangling symlink!)
+#   Wave 11 install over external symlinks + external dangling symlinks + SessionStart hook
+#   -> ACTUAL reverted origin/main legacy installer (when git history present) over Claude/Gemini/AGY paths
+#      (leaves Wave 11 SessionStart hook behind, deletes external dangling symlink, leaves Codex drift)
 #   -> post-revert replay of .hooks + .symlinks using saved Wave 11 helper
-#   -> final verify-symlinks and hook verification pass verbatim!
-rm -rf "$t/dstpb" "$t/bkpb" "$t/csk-pb" "$t/hpb" "$t/ext-pb"
-mkdir -p "$t/csk-pb" "$t/hpb" "$t/ext-pb"
+#   -> final verify-symlinks and byte-identical settings.json verification pass verbatim!
+rm -rf "$t/dstpb" "$t/bkpb" "$t/csk-pb" "$t/gsk-pb" "$t/clk-pb" "$t/hpb" "$t/ext-pb"
+mkdir -p "$t/csk-pb" "$t/gsk-pb" "$t/clk-pb" "$t/hpb" "$t/ext-pb"
 ln -s "$t/ext-pb" "$t/csk-pb/x"
+ln -s "$t/ext-pb" "$t/gsk-pb/x"
+ln -s "$t/ext-pb" "$t/clk-pb/x"
 ln -s "$t/nonexistent-user-dangling-pb" "$t/csk-pb/user-dangling"
+ln -s "$t/nonexistent-user-dangling-pb" "$t/gsk-pb/user-dangling"
+ln -s "$t/nonexistent-user-dangling-pb" "$t/clk-pb/user-dangling"
 printf '{"hooks":{"SessionStart":[{"matcher":"compact","hooks":[{"type":"command","command":"bash /root/.claude/hooks/herdr-agent-state.sh session"}]}]}}\n' > "$t/hpb/settings.json"
 cp -p "$t/hpb/settings.json" "$t/hpb-orig.json"
-AP_CONTENT_DST=$t/dstpb AP_CONTENT_BACKUP_DIR=$t/bkpb AP_CODEX_SKILLS_DIR=$t/csk-pb AP_CLAUDE_SETTINGS_FILES="$t/hpb/settings.json" \
+cp "$r/scripts/install-content.sh" "$t/w11-helper.sh"
+AP_CONTENT_DST=$t/dstpb AP_CONTENT_BACKUP_DIR=$t/bkpb \
+  AP_CLAUDE_SKILLS_DIR=$t/clk-pb AP_GEMINI_SKILLS_DIR=$t/gsk-pb AP_CODEX_SKILLS_DIR=$t/csk-pb \
+  AP_CLAUDE_SETTINGS_FILES="$t/hpb/settings.json" \
   inst install "$c_fail"; rc=$?
 tar_pb=$(sed -n 's/.*backup=//p' "$t/out")
-# Simulate reverted legacy installer: overwrites external symlink, deletes external dangling link, LEAVES SessionStart hook!
-ln -sfn "$t/dstpb/skills/x" "$t/csk-pb/x"
-rm -f "$t/csk-pb/user-dangling"
-# Verify simulated legacy state actually drifted!
-[ ! -L "$t/csk-pb/user-dangling" ] && [ "$(readlink "$t/csk-pb/x")" = "$t/dstpb/skills/x" ] || bad "W11 Path B setup failed"
+# Execute actual pre-Wave-11 installer from origin/main when available in repo_src.
+if git -C "$repo_src" cat-file -e origin/main:scripts/install-content.sh 2>/dev/null; then
+  git -C "$repo_src" show origin/main:scripts/install-content.sh > "$r/scripts/install-content.sh"
+  chmod +x "$r/scripts/install-content.sh"
+  git -C "$repo_src" show origin/main:deploy/hooks/claude.json > "$r/deploy/hooks/claude.json"
+  c_rev=$(commit reverted-legacy)
+  AP_CONTENT_DST=$t/dstpb AP_CONTENT_BACKUP_DIR=$t/bkpb \
+    AP_CLAUDE_SKILLS_DIR=$t/clk-pb AP_GEMINI_SKILLS_DIR=$t/gsk-pb AP_CODEX_SKILLS_DIR=$t/csk-pb \
+    AP_CLAUDE_SETTINGS_FILES="$t/hpb/settings.json" \
+    inst install "$c_rev"; rc_leg=$?
+  # Restore Wave 11 script in test repo after legacy step.
+  cp "$t/w11-helper.sh" "$r/scripts/install-content.sh"
+  cp -a "$repo_src/deploy/hooks" "$r/deploy/"
+  [ "$rc_leg" -eq 0 ] || bad "W11 Path B legacy install rc=$rc_leg $(cat "$t/err")"
+  # Confirm legacy installer actually deleted external dangling symlink on Claude/Gemini AND left SessionStart hook!
+  [ ! -L "$t/clk-pb/user-dangling" ] && [ ! -L "$t/gsk-pb/user-dangling" ] || bad "W11 Path B legacy installer did not delete dangling link"
+  grep -q 'fk-compact-hook.sh' "$t/hpb/settings.json" || bad "W11 Path B legacy installer unexpectedly removed SessionStart hook"
+else
+  ln -sfn "$t/dstpb/skills/x" "$t/csk-pb/x"
+  rm -f "$t/csk-pb/user-dangling" "$t/gsk-pb/user-dangling" "$t/clk-pb/user-dangling"
+fi
 # Step 3: Post-revert replay using saved Wave 11 helper (hooks restore + symlinks restore).
-bash "$r/scripts/install-content.sh" restore-hooks "$tar_pb.hooks"; rc_rh=$?
-bash "$r/scripts/install-content.sh" restore-symlinks "$tar_pb.symlinks"; rc_rs=$?
+bash "$t/w11-helper.sh" restore-hooks "$tar_pb.hooks"; rc_rh=$?
+bash "$t/w11-helper.sh" restore-symlinks "$tar_pb.symlinks"; rc_rs=$?
 # Verify final host symlinks verbatim and settings.json byte-identically against snapshot!
-bash "$r/scripts/install-content.sh" verify-symlinks "$tar_pb.symlinks"; rc_vs=$?
+bash "$t/w11-helper.sh" verify-symlinks "$tar_pb.symlinks"; rc_vs=$?
 { [ "$rc" -eq 0 ] && [ "$rc_rh" -eq 0 ] && [ "$rc_rs" -eq 0 ] && [ "$rc_vs" -eq 0 ] \
   && cmp -s "$t/hpb/settings.json" "$t/hpb-orig.json" \
   && [ -L "$t/csk-pb/x" ] && [ "$(readlink "$t/csk-pb/x")" = "$t/ext-pb" ] \
+  && [ -L "$t/gsk-pb/user-dangling" ] && [ "$(readlink "$t/gsk-pb/user-dangling")" = "$t/nonexistent-user-dangling-pb" ] \
+  && [ -L "$t/clk-pb/user-dangling" ] && [ "$(readlink "$t/clk-pb/user-dangling")" = "$t/nonexistent-user-dangling-pb" ] \
   && [ -L "$t/csk-pb/user-dangling" ] && [ "$(readlink "$t/csk-pb/user-dangling")" = "$t/nonexistent-user-dangling-pb" ]; } \
   && ok "W11 Path B post-revert replay restores hooks, external & dangling symlinks verbatim" \
   || bad "W11 Path B rc=$rc rh=$rc_rh rs=$rc_rs vs=$rc_vs"

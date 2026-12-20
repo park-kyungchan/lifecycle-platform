@@ -12,13 +12,13 @@ def ho(rc):
  if E("HERDR_ENV")!="1"or not(p:=E("HERDR_PANE_ID","")):return 0
  try:
   c=P.run([E("HERDR_BIN","herdr"),"agent","list"],stdin=-3,capture_output=1,timeout=.5)
-  a=not c.returncode and L(c.stdout)<=262144 and J(c.stdout).get("result",{}).get("agents")
+  a=not c.returncode and L(c.stdout)<=262144 and J(c.stdout.decode()).get("result",{}).get("agents")
   return I(a,list)and any(I(e,dict)and e.get("pane_id")==p and e.get("name")=="forest-keeper"and I(w:=e.get("cwd"),str)and w and os.path.realpath(w)==rc for e in a)
  except Exception:return 0
 def gt():
  r=0 if sys.stdin.isatty()else sys.stdin.buffer.read(65537)
  if not r or L(r)>65536:return 0
- try:h=J(r)
+ try:h=J(r.decode("utf-8"))
  except Exception:return 0
  if not I(h,dict)or h.get("agent_id")or E("AP_ADHOC_ROLE")or h.get("hook_event_name")!="SessionStart"or h.get("source")!="compact":return 0
  pm=h.get("permission_mode");cw=h.get("cwd")

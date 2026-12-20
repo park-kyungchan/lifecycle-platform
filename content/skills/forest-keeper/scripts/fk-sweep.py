@@ -13,7 +13,7 @@ WORK_DIR,REPO_DIR=W,R
 BUILD_LOCK_PATH,ARCHIVE_LOCK_PATH=Path("/var/lib/agent-platform/build.lock"),Path("/var/lib/agent-platform/archive/lock")
 LR=re.compile(r"\[lane:(execution_order|design_intake|side_artifact|preference|stop)\]")
 AL=re.compile(r"\[lane:([^\]]+)\]")
-SRN=re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+SRN=re.compile(r"[A-Za-z0-9._-]{1,64}")
 PG_SQL=("SELECT json_build_object("
 "'agent_sessions',(SELECT count(*) FROM work.object_agent_session),"
 "'automation_rules',(SELECT count(*) FROM work.object_automation_rule),"
@@ -62,11 +62,11 @@ def p_orch():
  if not isinstance(rs,list)or type(rc)is not int or rc!=len(rs):return be("rules")
  ds=set()
  for r in rs:
-  if not isinstance(r,dict)or not isinstance(r.get("name"),str)or not SRN.match(r["name"])or type(r.get("enabled"))is not bool:return be("rule")
+  if not isinstance(r,dict)or not isinstance(r.get("name"),str)or not SRN.fullmatch(r["name"])or type(r.get("enabled"))is not bool:return be("rule")
   if not r["enabled"]or str(r.get("state")or"").lower()in("disabled","paused","auto_paused")or r.get("paused")is True:ds.add(r["name"])
  if"disabled_rules"in d:
   td=d["disabled_rules"]
-  if not isinstance(td,list)or any(not isinstance(x,str)or not SRN.match(x)for x in td):return be("disabled")
+  if not isinstance(td,list)or any(not isinstance(x,str)or not SRN.fullmatch(x)for x in td):return be("disabled")
   ds.update(td)
  if"disabled_rules_count"in d and(type(d["disabled_rules_count"])is not int or d["disabled_rules_count"]!=len(ds)):return be("count")
  dl=sorted(ds)

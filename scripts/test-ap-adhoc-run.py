@@ -1448,6 +1448,38 @@ class ApAdhocRunWave11Test(unittest.TestCase):
         self.assertEqual(s["failure_reason"], "whitespace_only_output")
         self.assertIsNone(s["output_sha256"])
 
+    def test_non_production_policy_refuses_production_runs_dir(self):
+        r = subprocess.run(
+            [
+                "python3", "-I", str(WRAPPER),
+                "--trace-id", "iso-viol", "--runtime", "agy", "--task", "design",
+                "--policy", str(self.policy),
+                "--runs-dir", "/var/lib/agent-platform/runs/adhoc",
+                "--prompt-file", str(self.prompt), "--out", str(self.out), "--dry-run",
+            ],
+            env=self._env(), capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(json.loads(r.stderr)["code"], "policy_isolation_violation")
+
+    def test_picker_invalid_utf8_falls_back_in_auto(self):
+        pick_bad_utf8 = self.t / "pick-bad-utf8"
+        pick_bad_utf8.write_text("#!/usr/bin/env python3\nimport sys\nsys.stdout.buffer.write(b'\\xff\\xfe{\"status\":\"ok\"}\\n')\n")
+        pick_bad_utf8.chmod(0o755)
+        r = subprocess.run(
+            [
+                "python3", "-I", str(WRAPPER),
+                "--trace-id", "utf8-fb", "--runtime", "auto", "--task", "review",
+                "--prompt-file", str(self.prompt), "--out", str(self.out), "--runs-dir", str(self.runs),
+            ],
+            env=self._env(AP_ADHOC_CLAUDE_PICK=str(pick_bad_utf8)),
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        s = json.loads((self.runs / "utf8-fb.run.json").read_text())
+        self.assertEqual(s["runtime"], "codex")
+        self.assertEqual(s["fallback_reason"], "claude_pick_malformed")
+
 
 if __name__ == "__main__":
     unittest.main()

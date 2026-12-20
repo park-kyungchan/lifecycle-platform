@@ -1346,13 +1346,27 @@ rollback)
   tar -C "$stage" -xpf "$tarball" --exclude='.backup-contract-version' --exclude='.backup-requires-hooks'
   # Snapshot pre-rollback state so failures mid-rollback restore cleanly (W11-R4-S3).
   if [ -f "$tarball.symlinks" ]; then
-    symlinks_tool backup "$rb_tmp/pre.symlinks" "$DST/skills/" "${skill_names[@]:-}" -- "${managed_skill_dirs[@]:-}"
+    rb_snap_names=("${skill_names[@]:-}")
+    if ! rb_extra=$(python3 -I -B -c 'import json,os,sys; d=json.load(open(sys.argv[1],"r",encoding="utf-8")); [print(os.path.basename(e["path"])) for e in d.get("entries",[]) if isinstance(e,dict) and isinstance(e.get("path"),str)]' "$tarball.symlinks"); then
+      refuse "symlinks_snapshot_unreadable_in_rollback"
+    fi
+    while IFS= read -r _sn; do
+      [ -n "$_sn" ] || continue
+      rb_snap_names+=("$_sn")
+    done <<< "$rb_extra"
+    symlinks_tool backup "$rb_tmp/pre.symlinks" "$DST/skills/" "${rb_snap_names[@]:-}" -- "${managed_skill_dirs[@]:-}"
   fi
   if [ -f "$tarball.hooks" ]; then
     rb_hook_specs=()
-    mapfile -t rb_hook_specs < <(python3 -I -B -c 'import json,sys; d=json.load(open(sys.argv[1])); [print(f"{t[\"kind\"]}:{t[\"path\"]}") for t in d.get("targets",[])]' "$tarball.hooks")
+    if ! rb_hooks_out=$(python3 -I -B -c 'import json,sys; d=json.load(open(sys.argv[1],"r",encoding="utf-8")); [print(t["kind"]+":"+t["path"]) for t in d.get("targets",[])]' "$tarball.hooks"); then
+      refuse "hooks_backup_unreadable_in_rollback"
+    fi
+    while IFS= read -r _hs; do
+      [ -n "$_hs" ] || continue
+      rb_hook_specs+=("$_hs")
+    done <<< "$rb_hooks_out"
     if [ "${#rb_hook_specs[@]}" -gt 0 ]; then
-      hooks_tool backup "$REPO/deploy/hooks" "$rb_tmp/pre.hooks" "${rb_hook_specs[@]}" 2>/dev/null || true
+      hooks_tool backup "$REPO/deploy/hooks" "$rb_tmp/pre.hooks" "${rb_hook_specs[@]}" || refuse "hooks_prerollback_snapshot_failed"
     fi
   fi
   [ -f "$DST/.content-paths" ] && cp -p -- "$DST/.content-paths" "$rb_tmp/owned-before"
@@ -1398,9 +1412,9 @@ PY
     fi
   fi
   if [ -f "$tarball.owned-before" ]; then
-    cp -p -- "$tarball.owned-before" "$DST/.content-paths"
+    cp -p -- "$tarball.owned-before" "$DST/.content-paths" || rollback_revert
   else
-    rm -f -- "$DST/.content-paths"
+    rm -f -- "$DST/.content-paths" || rollback_revert
   fi
   # For Wave 11 backups (contract >= 2 or .symlinks present), restore exact snapshot WITHOUT calling sync_skill_links();
   # for historical pre-Wave-11 backups lacking .symlinks, preserve legacy sync_skill_links() (W11-R3-F3, W11-R4-S3).

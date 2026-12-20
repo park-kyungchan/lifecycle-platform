@@ -25,7 +25,7 @@ Tag `ap request` `reading` with `[lane:<name>]`: `execution_order` (store intent
 
 ## 4. External design & cross-family gate
 
-Follow [references/external-gate.md](references/external-gate.md) for whole-host, schema, security, `policy.json`, or `content/skills/` changes: Stage 1 `ap-adhoc-run --runtime agy --task design`, Stage 2 `ap-adhoc-run --runtime auto --task review --author-sidecar <s1> --target-artifact <design>` (`model_family != author_family`), verify sidecar digests and `author_provenance` before `mark_design_reviewed` / `confirm_intent`. Never self-waive.
+Follow [references/external-gate.md](references/external-gate.md) for whole-host, schema, security, `policy.json`, or `content/skills/` changes: Stage 1 `ap-adhoc-run --runtime agy --task design`, Stage 2 `ap-adhoc-run --runtime auto --task review --author-sidecar <s1> --target-artifact <design>` (`model_family != author_family`). Clear all `[Must-Fix]`, verify digests/`author_provenance` before `mark_design_reviewed`/`confirm_intent`. Never self-waive.
 
 ## 5. Communication
 
