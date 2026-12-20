@@ -1,11 +1,5 @@
 #!/usr/bin/env python3
-"""agy-pick: select agy (model, effort, account) from policy.json and live quota.
-
-Usage: agy-pick (--task <extract|bounded|debug|review|design> [--family helium|neon|carbon] [--effort low|medium|high|xhigh] | <model>) [--floor <frac>] [--min-5h <frac>] [--account <label|home>]
-Scale: 0..1 fraction. Usable: weekly > floor (--floor, AGY_PICK_MIN_WEEKLY, policy min_remaining_percent/100, else 0.0)
-and 5h is None or >= --min-5h (else AGY_PICK_MIN_5H, default 0.05). Ranks by weekly*capacity (ties: policy order).
-Exit: 0 ok, 2 refused, 3 exhausted. Never prints tokens.
-"""
+"""agy-pick: select agy (model, effort, account) from policy.json and live quota (0..1 scale; exit 0/2/3)."""
 import fnmatch, json, math, os, shutil, subprocess, sys, tempfile
 
 POLICY = os.environ.get("AGY_PICK_POLICY", "/etc/agent-platform/policy.json")
@@ -38,18 +32,24 @@ def group_of(model):
 
 
 def num_ok(x):
-    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+    if isinstance(x, bool) or not isinstance(x, (int, float)):
+        return False
+    try:
+        v = float(x)
+    except OverflowError:
+        return False
+    return math.isfinite(v)
 
 
 def parse_frac(raw, code, allow_one=False):
     if isinstance(raw, bool):
-        refuse(code, str(raw))
+        refuse(code, "invalid")
     try:
         v = float(raw)
-    except (ValueError, TypeError):
-        refuse(code, str(raw))
+    except (ValueError, TypeError, OverflowError):
+        refuse(code, "invalid")
     if not math.isfinite(v) or v < 0.0 or (v > 1.0 if allow_one else v >= 1.0):
-        refuse(code, str(raw))
+        refuse(code, "invalid")
     return v
 
 
@@ -125,32 +125,42 @@ def usage(home):
         for b in g.get("buckets", []):
             if not isinstance(b, dict):
                 raise RuntimeError("agy_usage_unreadable")
-            f = 0.0 if b.get("disabled") is True else b.get("remaining_fraction")
-            w[b.get("window")] = (float(f) if num_ok(f) else None, b.get("reset_time"))
+            if b.get("disabled") is True:
+                f = 0.0
+            elif "remaining_fraction" not in b:
+                f = None
+            else:
+                raw_f = b.get("remaining_fraction")
+                f = float(raw_f) if num_ok(raw_f) and 0.0 <= float(raw_f) <= 1.0 else (0.0 if b.get("window") == "5h" else None)
+            w[b.get("window")] = (f, b.get("reset_time"))
         res[g.get("name")] = w
     return res
 
 
+class PolicyErr(ValueError):
+    pass
+
+
 def load_routing(pol):
-    qr = pol.get("quota_routing")
-    if qr is None:
+    if "quota_routing" not in pol:
         return {}, None
+    qr = pol["quota_routing"]
     if not isinstance(qr, dict):
-        raise ValueError("quota_routing_not_dict")
+        raise PolicyErr("quota_routing_not_dict")
     pol_min = None
-    mrp = qr.get("min_remaining_percent")
-    if mrp is not None:
-        if not num_ok(mrp) or not (0 <= mrp < 100):
-            raise ValueError("invalid_min_remaining_percent")
+    if "min_remaining_percent" in qr:
+        mrp = qr["min_remaining_percent"]
+        if not num_ok(mrp) or not (0 <= float(mrp) < 100):
+            raise PolicyErr("invalid_min_remaining_percent")
         pol_min = float(mrp) / 100.0
-    raw_cap = qr.get("capacity")
     cap_map = {}
-    if raw_cap is not None:
-        if not isinstance(raw_cap, dict):
-            raise ValueError("capacity_not_dict")
-        for k, v in raw_cap.items():
-            if not isinstance(k, str) or not num_ok(v) or v <= 0:
-                raise ValueError(f"invalid_capacity:{k}")
+    if "capacity" in qr:
+        rc = qr["capacity"]
+        if not isinstance(rc, dict):
+            raise PolicyErr("capacity_not_dict")
+        for k, v in rc.items():
+            if not isinstance(k, str) or not num_ok(v) or float(v) <= 0:
+                raise PolicyErr("invalid_capacity")
             cap_map[os.path.normpath(k)] = float(v)
     return cap_map, pol_min
 
@@ -168,13 +178,13 @@ def main(argv, policy=None):
         allowed = pol["models"]["allowed"]
         never = [] if pol["models"].get("never") is None else pol["models"].get("never")
         homes = pol.get("accounts", {}).get("agy") or []
-        if not all(isinstance(x, list) for x in (allowed, never, homes)):
-            raise ValueError("bad_policy_shape")
-        if any(not isinstance(p, str) or not p.strip() for p in never):
-            raise ValueError("bad_never_entry")
+        if not all(isinstance(x, list) for x in (allowed, never, homes)) or any(not isinstance(p, str) or not p.strip() for p in never):
+            raise PolicyErr("bad_policy_shape")
         cap_map, pol_min = load_routing(pol)
-    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+    except PolicyErr as exc:
         refuse("policy_unreadable", str(exc))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        refuse("policy_unreadable", "policy_unreadable")
     if floor is not None:
         min_weekly = parse_frac(floor, "invalid_min_weekly")
     elif "AGY_PICK_MIN_WEEKLY" in os.environ:

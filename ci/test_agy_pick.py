@@ -283,20 +283,38 @@ class AgyPick(unittest.TestCase):
         mod = self._load_mod()
         base_q = {"tok-a": {"gemini": [0.8, 0.8], "other": [1, 1]}, "tok-b": {"gemini": [0.8, 0.8], "other": [1, 1]}}
         base_pol = {"models": {"allowed": ["gemini-4-neon-high"]}, "accounts": {"agy": self.homes}}
-        for bad_qr in ([], "bad", 123, True):
+        for bad_qr in ([], "bad", 123, True, None):
             code, out = self._call_injected(mod, base_q, dict(base_pol, quota_routing=bad_qr), ["--task", "design"])
             self.assertEqual((code, out["code"]), (2, "policy_unreadable"), bad_qr)
-        for bad_cap in ([], "bad", 123, True):
+        for bad_cap in ([], "bad", 123, True, None):
             code, out = self._call_injected(mod, base_q, dict(base_pol, quota_routing={"capacity": bad_cap}), ["--task", "design"])
             self.assertEqual((code, out["code"]), (2, "policy_unreadable"), bad_cap)
-        for bad_v in (True, False, 0, -2, float("nan"), float("inf"), float("-inf"), "20", None):
+        for bad_v in (True, False, 0, -2, float("nan"), float("inf"), float("-inf"), "20", None, 10**400):
             pol = dict(base_pol, quota_routing={"capacity": {self.homes[0]: bad_v}})
             code, out = self._call_injected(mod, base_q, pol, ["--task", "design"])
             self.assertEqual((code, out["code"]), (2, "policy_unreadable"), repr(bad_v))
-        for bad_mrp in (True, -1, 100, float("nan"), float("inf"), "15"):
+            self.assertEqual(out["detail"], "invalid_capacity")
+        for bad_mrp in (True, -1, 100, float("nan"), float("inf"), "15", None):
             pol = dict(base_pol, quota_routing={"min_remaining_percent": bad_mrp})
             code, out = self._call_injected(mod, base_q, pol, ["--task", "design"])
             self.assertEqual((code, out["code"]), (2, "policy_unreadable"), repr(bad_mrp))
+        # Out-of-range or malformed 5h fraction fails closed (0.0), not None bypass
+        code, out = self._call_injected(
+            mod,
+            {"tok-a": {"gemini": [0.9, 1.5], "other": [1, 1]},
+             "tok-b": {"gemini": [0.5, 0.5], "other": [1, 1]}},
+            base_pol, ["--task", "design"],
+        )
+        self.assertEqual((code, out["account"]), (0, "b"))
+        self.assertEqual(out["accounts"][0]["five_hour"], 0.0)
+        code, out = self._call_injected(
+            mod,
+            {"tok-a": {"gemini": [0.9, "bad"], "other": [1, 1]},
+             "tok-b": {"gemini": [0.5, 0.5], "other": [1, 1]}},
+            base_pol, ["--task", "design"],
+        )
+        self.assertEqual((code, out["account"]), (0, "b"))
+        self.assertEqual(out["accounts"][0]["five_hour"], 0.0)
         for bad_5h in ("abc", "-0.1", "1.1", "nan", "inf"):
             code, out = self.run_pick(base_q, "--task", "design", "--min-5h", bad_5h)
             self.assertEqual((code, out["code"]), (2, "invalid_min_5h"), bad_5h)
