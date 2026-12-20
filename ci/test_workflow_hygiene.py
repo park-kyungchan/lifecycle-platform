@@ -88,12 +88,18 @@ def _compute_non_comment_mask(raw_lines: list[str]) -> list[bool]:
                 if ch == "#" and not in_single and not in_double and (i == 0 or line[i - 1].isspace()):
                     break
                 if ch == "'" and not in_double:
-                    if in_single and i + 1 < len(line) and line[i + 1] == "'":
-                        i += 2
-                        continue
-                    in_single = not in_single
+                    if in_single:
+                        if i + 1 < len(line) and line[i + 1] == "'":
+                            i += 2
+                            continue
+                        in_single = False
+                    elif i == 0 or line[i - 1] in " \t:[,{-":
+                        in_single = True
                 elif ch == '"' and not in_single:
-                    in_double = not in_double
+                    if in_double:
+                        in_double = False
+                    elif i == 0 or line[i - 1] in " \t:[,{-":
+                        in_double = True
                 i += 1
     return mask
 
@@ -264,6 +270,17 @@ def _validate_workflow_dispatch(name: str, triggers: dict, group: str, jobs: dic
             lines = _strip_shell_comments(run_raw)
             step_if = str(step.get("if") or "")
             if step_if == "github.event_name == 'workflow_dispatch'" and _has_exact_sequence(
+                lines,
+                (
+                    'if ! pr_info=$(timeout 30 gh api "repos/${GITHUB_REPOSITORY}/pulls/${INPUT_PULL_REQUEST}" --jq \'[.head.sha // "", (.mergeable | tostring), (.draft | tostring)] | @tsv\' 2>/dev/null); then',
+                    'pr_info=""',
+                    "fi",
+                    'pr_head=""',
+                    'pr_mergeable=""',
+                    'pr_draft=""',
+                    "IFS=$'\\t' read -r pr_head pr_mergeable pr_draft <<< \"$pr_info\" || true",
+                ),
+            ) and _has_exact_sequence(
                 lines,
                 (
                     'if [ "$pr_draft" = "true" ]; then',
@@ -453,7 +470,7 @@ jobs:
 
         tagged_job = MINIMAL_VALID_WF.replace(
             "  check:\n",
-            "  # hygiene-allow-write: publishes release artifact\n  check:\n",
+            "  prep:\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:\n      - name: The engine's steps\n        run: echo ok\n  # hygiene-allow-write: publishes release artifact\n  check:\n",
         ).replace(
             "    timeout-minutes: 15",
             "    permissions:\n      contents: write\n    timeout-minutes: 15",

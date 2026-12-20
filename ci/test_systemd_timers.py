@@ -35,6 +35,9 @@ STRICT_ARM_RE = re.compile(
     r'^\(\s*"([a-z0-9-]+)"\s*,\s*(?:crate::deliver::)?(StoreBackend::Pg|StoreBackend::Sqlite|SqliteOnly)\s*\)$'
 )
 SCHEDULE_KEYS = frozenset({"OnCalendar", "OnUnitActiveSec", "OnUnitInactiveSec"})
+RESET_SCHEDULE_KEYS = SCHEDULE_KEYS | frozenset(
+    {"OnBootSec", "OnActiveSec", "OnStartupSec", "OnClockChangeSec", "OnTimezoneChangeSec"}
+)
 
 UNWATCHED_BY_DESIGN: dict[str, str] = {
     "ap-bypass-audit": "auxiliary hourly audit report; non-critical to control-plane liveness",
@@ -222,14 +225,13 @@ def _parse_ini_sections(text: str) -> dict[str, list[tuple[str, str]]]:
 
 
 def _effective_schedule_present(timer_entries: list[tuple[str, str]]) -> bool:
-    """In systemd.timer(5), an empty assignment to any schedule key resets ALL prior timer expressions."""
+    """In systemd.timer(5), an empty assignment to any timer trigger key resets ALL prior expressions."""
     has_active = False
     for k, v in timer_entries:
-        if k in SCHEDULE_KEYS:
-            if not v:
-                has_active = False
-            else:
-                has_active = True
+        if k in RESET_SCHEDULE_KEYS and not v:
+            has_active = False
+        elif k in SCHEDULE_KEYS and v:
+            has_active = True
     return has_active
 
 
@@ -431,15 +433,16 @@ class SystemdTimersInvariantTest(unittest.TestCase):
 
     # spec: specs/ap/rsi.md#R5
     def test_rejects_reset_schedule_and_continuation_section_spoof(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            d = Path(tmp)
-            (d / "ont-backup.timer").write_text(
-                "[Unit]\nDescription=backup\n[Timer]\nOnUnitActiveSec=10m\nOnCalendar=\n",
-                encoding="utf-8",
-            )
-            (d / "ont-backup.service").write_text("[Unit]\nDescription=backup\n", encoding="utf-8")
-            with self.assertRaisesRegex(AssertionError, "missing effective schedule key"):
-                validate_systemd_timers(d, self.deliver_text, self.detect_text)
+        for reset_key in ("OnCalendar=", "OnBootSec=", "OnActiveSec=", "OnStartupSec="):
+            with self.subTest(reset_key=reset_key), tempfile.TemporaryDirectory() as tmp:
+                d = Path(tmp)
+                (d / "ont-backup.timer").write_text(
+                    f"[Unit]\nDescription=backup\n[Timer]\nOnUnitActiveSec=10m\n{reset_key}\n",
+                    encoding="utf-8",
+                )
+                (d / "ont-backup.service").write_text("[Unit]\nDescription=backup\n", encoding="utf-8")
+                with self.assertRaisesRegex(AssertionError, "missing effective schedule key"):
+                    validate_systemd_timers(d, self.deliver_text, self.detect_text)
 
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
