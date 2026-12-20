@@ -19,6 +19,7 @@ GRANT USAGE ON SCHEMA kcpalantir_feed TO kcpalantir_ro;
 CREATE OR REPLACE FUNCTION kcpalantir_feed.read_snapshot()
 RETURNS jsonb
 LANGUAGE plpgsql
+STABLE
 SECURITY DEFINER
 SET search_path = pg_catalog
 AS $$
