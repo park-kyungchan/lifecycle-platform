@@ -24,26 +24,75 @@ ALLOW_WRITE_RE = re.compile(r"#\s*hygiene-allow-write:\s*\S+")
 ALLOW_TIMEOUT_RE = re.compile(r"#\s*hygiene-allow-timeout:\s*\S+")
 JOB_HEADER_RE = re.compile(r"^  ([A-Za-z0-9_-]+):\s*(?:#.*)?$")
 BLOCK_SCALAR_RE = re.compile(r":\s*[|>][0-9+-]*\s*(?:#.*)?$")
+CANONICAL_DISPATCH_CONCURRENCY_RE = re.compile(
+    r"^\$\{\{.*github\.event_name == 'workflow_dispatch' && "
+    r"format\('rust-dispatch-\{0\}-\{1\}', inputs\.pull_request, inputs\.head\).*\}\}$"
+)
 
 
 def _is_expr(value: object) -> bool:
     return isinstance(value, str) and "${{" in value and "}}" in value
 
 
-def _strip_shell_comments(run_script: str) -> str:
-    return "\n".join(
-        ln for ln in run_script.splitlines() if ln.strip() and not ln.lstrip().startswith("#")
-    )
+def _strip_shell_comments(run_script: str) -> list[str]:
+    return [
+        ln.strip()
+        for ln in run_script.splitlines()
+        if ln.strip() and not ln.lstrip().startswith("#")
+    ]
 
 
-def _has_allow_comment(raw_lines: list[str], job_name: str, regex: re.Pattern[str]) -> bool:
-    """Return True only if a genuine YAML comment bound to `job_name` matches `regex`.
+def _compute_block_scalar_mask(raw_lines: list[str]) -> list[bool]:
+    """Return a mask marking lines that belong to the body of a YAML block scalar (`|` / `>`)."""
+    mask = [False] * len(raw_lines)
+    block_indent: int | None = None
+    for idx, line in enumerate(raw_lines):
+        stripped = line.lstrip()
+        indent = len(line) - len(stripped)
+        if block_indent is not None:
+            if not stripped or indent > block_indent:
+                mask[idx] = True
+                continue
+            block_indent = None
+        if not stripped.startswith("#") and BLOCK_SCALAR_RE.search(line):
+            block_indent = indent
+    return mask
 
-    Never accepts comments belonging to a previous job or text inside block scalars (`run: |`).
-    """
+
+def _extract_unquoted_inline_comment(line: str) -> str | None:
+    """Return the trailing `# ...` YAML comment outside single/double quotes, or None."""
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if in_double and ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double:
+            if i == 0 or line[i - 1].isspace():
+                return line[i:]
+        i += 1
+    return None
+
+
+def _has_allow_comment(
+    raw_lines: list[str],
+    block_mask: list[bool],
+    job_name: str,
+    regex: re.Pattern[str],
+) -> bool:
+    """Return True only if a genuine YAML comment bound to `job_name` matches `regex`."""
     in_jobs = False
     job_idx: int | None = None
     for idx, line in enumerate(raw_lines):
+        if block_mask[idx]:
+            continue
         stripped = line.lstrip()
         if not line.startswith(" ") and line.startswith("jobs:"):
             in_jobs = True
@@ -58,14 +107,16 @@ def _has_allow_comment(raw_lines: list[str], job_name: str, regex: re.Pattern[st
     if job_idx is None:
         return False
 
-    # 1. Check inline comment on the job header line itself.
-    header_line = raw_lines[job_idx]
-    if "#" in header_line and regex.search(header_line[header_line.index("#") :]):
+    # 1. Inline comment on the job header line itself.
+    hc = _extract_unquoted_inline_comment(raw_lines[job_idx])
+    if hc and regex.search(hc):
         return True
 
-    # 2. Check contiguous standalone YAML comment lines immediately above the job header.
+    # 2. Contiguous standalone YAML comments immediately above the job header (never block scalars).
     k = job_idx - 1
     while k >= 0:
+        if block_mask[k]:
+            break
         s = raw_lines[k].strip()
         if not s:
             k -= 1
@@ -77,34 +128,24 @@ def _has_allow_comment(raw_lines: list[str], job_name: str, regex: re.Pattern[st
             continue
         break
 
-    # 3. Check standalone/inline YAML comments inside the job's own metadata (before `steps:` and
-    #    outside block scalars such as `run: |`).
-    block_indent: int | None = None
-    for line in raw_lines[job_idx + 1 :]:
+    # 3. Genuine YAML comments inside the job's own metadata (before `steps:`, outside block scalars).
+    for idx in range(job_idx + 1, len(raw_lines)):
+        if block_mask[idx]:
+            continue
+        line = raw_lines[idx]
         if line and not line.startswith(" "):
             break
         if JOB_HEADER_RE.match(line):
             break
         stripped = line.lstrip()
-        indent = len(line) - len(stripped)
-        if block_indent is not None:
-            if stripped and indent > block_indent:
-                continue
-            if not stripped:
-                continue
-            block_indent = None
         if stripped.startswith("steps:"):
             break
         if stripped.startswith("#"):
             if regex.search(stripped):
                 return True
             continue
-        if BLOCK_SCALAR_RE.search(line):
-            block_indent = indent
-            continue
-        # Check inline comment after mapping value (only if preceded by whitespace and outside quotes).
-        m_hash = re.search(r"\s(#.*)$", line)
-        if m_hash and regex.search(m_hash.group(1)):
+        hc = _extract_unquoted_inline_comment(line)
+        if hc and regex.search(hc):
             return True
     return False
 
@@ -143,10 +184,25 @@ def _check_action_uses(name: str, job_name: str, uses: object, with_cfg: object 
             )
 
 
+def _has_ordered_lines(lines: list[str], required_substrings: tuple[str, ...]) -> bool:
+    pos = 0
+    for needle in required_substrings:
+        found = False
+        while pos < len(lines):
+            if needle in lines[pos]:
+                pos += 1
+                found = True
+                break
+            pos += 1
+        if not found:
+            return False
+    return True
+
+
 def _validate_workflow_dispatch(name: str, triggers: dict, group: str, jobs: dict) -> None:
-    wd = triggers.get("workflow_dispatch")
     if "workflow_dispatch" not in triggers:
         return
+    wd = triggers.get("workflow_dispatch")
     inputs = wd.get("inputs") if isinstance(wd, dict) else None
     if not isinstance(inputs, dict):
         raise AssertionError(f"{name}: workflow_dispatch must declare required inputs")
@@ -156,14 +212,10 @@ def _validate_workflow_dispatch(name: str, triggers: dict, group: str, jobs: dic
             raise AssertionError(
                 f"{name}: workflow_dispatch input {req!r} must have required: true"
             )
-    if not (
-        "github.event_name == 'workflow_dispatch'" in group
-        and "rust-dispatch-" in group
-        and "inputs.pull_request" in group
-        and "inputs.head" in group
-    ):
+    if not CANONICAL_DISPATCH_CONCURRENCY_RE.fullmatch(group.strip()):
         raise AssertionError(
-            f"{name}: concurrency.group must isolate workflow_dispatch runs by pull_request and head"
+            f"{name}: concurrency.group must isolate workflow_dispatch via "
+            "format('rust-dispatch-{0}-{1}', inputs.pull_request, inputs.head)"
         )
 
     found_draft_guard = False
@@ -177,21 +229,28 @@ def _validate_workflow_dispatch(name: str, triggers: dict, group: str, jobs: dic
             run_raw = step.get("run")
             if not isinstance(run_raw, str):
                 continue
-            code = _strip_shell_comments(run_raw)
+            lines = _strip_shell_comments(run_raw)
             step_if = str(step.get("if") or "")
-            if (
-                "github.event_name == 'workflow_dispatch'" in step_if
-                and ".draft" in code
-                and "draft_pr_disallowed" in code
-                and "exit 1" in code
+            if step_if == "github.event_name == 'workflow_dispatch'" and _has_ordered_lines(
+                lines,
+                (
+                    "gh api \"repos/${GITHUB_REPOSITORY}/pulls/${INPUT_PULL_REQUEST}\"",
+                    'if [ "$pr_draft" = "true" ]; then',
+                    'echo "draft_pr_disallowed@',
+                    "status=1",
+                ),
             ):
-                found_draft_guard = True
-            if (
-                "workflow_dispatch" in code
-                and "gh api" in code
-                and "INPUT_PULL_REQUEST" in code
-                and "pr_body_unread" in code
-                and "exit 1" in code
+                if any(ln == 'exit "$status"' for ln in lines):
+                    found_draft_guard = True
+            if _has_ordered_lines(
+                lines,
+                (
+                    'if [ "${GITHUB_EVENT_NAME:-}" = workflow_dispatch ]; then',
+                    'if ! PR_BODY=$(timeout 30 gh api "repos/${GITHUB_REPOSITORY}/pulls/${INPUT_PULL_REQUEST}"',
+                    'echo "pr_body_unread@',
+                    "exit 1",
+                    "python3 -I -B ci/check-ontology-pr.py --pr-body-env PR_BODY",
+                ),
             ):
                 found_pr_gate_guard = True
     if not found_draft_guard:
@@ -209,15 +268,14 @@ def validate_workflow_text(name: str, raw_text: str) -> None:
     if not isinstance(data, dict):
         raise AssertionError(f"{name}: workflow YAML must be a mapping")
     raw_lines = raw_text.splitlines()
+    block_mask = _compute_block_scalar_mask(raw_lines)
 
-    # (a) Top-level permissions must exist and be read-only / none.
     if "permissions" not in data:
         raise AssertionError(f"{name}: missing top-level permissions:")
     top_perms = data["permissions"]
     if not _is_read_only_permissions(top_perms):
         raise AssertionError(f"{name}: top-level permissions must be read-only/none, got {top_perms!r}")
 
-    # (b) Top-level concurrency must specify non-empty group and cancel-in-progress.
     conc = data.get("concurrency")
     if not isinstance(conc, dict):
         raise AssertionError(f"{name}: missing top-level concurrency mapping")
@@ -230,7 +288,6 @@ def validate_workflow_text(name: str, raw_text: str) -> None:
     if not (isinstance(cip, bool) or _is_expr(cip)):
         raise AssertionError(f"{name}: concurrency.cancel-in-progress must be bool or GHA expr, got {cip!r}")
 
-    # (d) YAML 1.1 parses `on:` as boolean True.
     triggers = data.get(True, data.get("on"))
     if not isinstance(triggers, dict):
         raise AssertionError(f"{name}: workflow 'on:' trigger must be a mapping")
@@ -247,34 +304,29 @@ def validate_workflow_text(name: str, raw_text: str) -> None:
     if not isinstance(jobs, dict) or not jobs:
         raise AssertionError(f"{name}: workflow missing jobs mapping")
 
-    # (e) workflow_dispatch E2E-7 / R2-MF-2 enforcement (cannot be bypassed by empty inputs).
     _validate_workflow_dispatch(name, triggers, group, jobs)
 
     for job_name, job_cfg in jobs.items():
         if not isinstance(job_cfg, dict):
             raise AssertionError(f"{name}: job {job_name!r} must be a mapping")
 
-        # (a2) Job-level write permissions rejected unless `# hygiene-allow-write: <reason>` (S3).
         job_perms = job_cfg.get("permissions")
         if job_perms is not None and _has_write_permission(job_perms):
-            if not _has_allow_comment(raw_lines, job_name, ALLOW_WRITE_RE):
+            if not _has_allow_comment(raw_lines, block_mask, job_name, ALLOW_WRITE_RE):
                 raise AssertionError(
                     f"{name}: job {job_name!r} declares write permissions without # hygiene-allow-write: <reason>"
                 )
 
-        # (c) Non-reusable job must have integer timeout-minutes in 1..=60.
-        # (f1) Job-level reusable workflow `uses:` must also pin a 40-hex SHA.
         if "uses" in job_cfg:
             _check_action_uses(name, job_name, job_cfg.get("uses"))
         else:
             timeout = job_cfg.get("timeout-minutes")
             valid_timeout = isinstance(timeout, int) and not isinstance(timeout, bool) and 1 <= timeout <= 60
-            if not valid_timeout and not _has_allow_comment(raw_lines, job_name, ALLOW_TIMEOUT_RE):
+            if not valid_timeout and not _has_allow_comment(raw_lines, block_mask, job_name, ALLOW_TIMEOUT_RE):
                 raise AssertionError(
                     f"{name}: job {job_name!r} requires integer timeout-minutes in 1..=60, got {timeout!r}"
                 )
 
-        # (f2) Step-level pinned action SHAs and case-insensitive checkout persist-credentials: false.
         for step in job_cfg.get("steps") or []:
             if not isinstance(step, dict):
                 continue
@@ -323,12 +375,12 @@ class WorkflowHygieneTest(unittest.TestCase):
         self.assertIn("rust.yml", checked)
 
     # spec: specs/ap/rsi.md#R5
-    def test_rejects_write_all_and_unscoped_job_write_annotations(self) -> None:
+    def test_rejects_write_all_block_scalar_tail_and_quoted_spoof(self) -> None:
         bad_top = MINIMAL_VALID_WF.replace("permissions:\n  contents: read", "permissions: write-all")
         with self.assertRaisesRegex(AssertionError, "top-level permissions must be read-only"):
             validate_workflow_text("bad-top.yml", bad_top)
 
-        # Previous job's `run: |` text containing `# hygiene-allow-write:` must NOT authorize next job.
+        # Even as the VERY LAST line of the previous job's block scalar, it must NOT authorize next job.
         bleed_wf = """\
 name: sample
 on:
@@ -345,8 +397,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - run: |
-          # hygiene-allow-write: fake annotation inside shell script
           echo ok
+          # hygiene-allow-write: fake annotation at end of block scalar
   second:
     runs-on: ubuntu-latest
     permissions:
@@ -358,7 +410,13 @@ jobs:
         with self.assertRaisesRegex(AssertionError, "write permissions without # hygiene-allow-write"):
             validate_workflow_text("bleed.yml", bleed_wf)
 
-        # Explicit YAML comment directly above target job IS accepted.
+        quoted_spoof = MINIMAL_VALID_WF.replace(
+            "    timeout-minutes: 15",
+            '    name: "fake # hygiene-allow-write: quoted"\n    permissions:\n      contents: write\n    timeout-minutes: 15',
+        )
+        with self.assertRaisesRegex(AssertionError, "write permissions without # hygiene-allow-write"):
+            validate_workflow_text("quoted.yml", quoted_spoof)
+
         tagged_job = MINIMAL_VALID_WF.replace(
             "  check:\n",
             "  # hygiene-allow-write: publishes release artifact\n  check:\n",
@@ -417,7 +475,7 @@ jobs:
             validate_workflow_text("mixed-case.yml", mixed_case_checkout)
 
     # spec: specs/ap/rsi.md#R5
-    def test_rejects_workflow_dispatch_without_inputs_or_comment_spoof(self) -> None:
+    def test_rejects_workflow_dispatch_without_inputs_or_echo_spoof(self) -> None:
         empty_wd = MINIMAL_VALID_WF.replace(
             "  push:\n    branches: [main]",
             "  push:\n    branches: [main]\n  workflow_dispatch:",
@@ -425,6 +483,7 @@ jobs:
         with self.assertRaisesRegex(AssertionError, "must declare required inputs"):
             validate_workflow_text("empty-wd.yml", empty_wd)
 
+        # Static string containing keywords without real GHA expression / checks must fail.
         spoofed_wd = """\
 name: sample
 on:
@@ -441,7 +500,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: ${{ github.event_name == 'workflow_dispatch' && format('rust-dispatch-{0}-{1}', inputs.pull_request, inputs.head) || format('push-{0}', github.sha) }}
+  group: static-github.event_name == 'workflow_dispatch'-rust-dispatch-inputs.pull_request-inputs.head
   cancel-in-progress: true
 jobs:
   check:
@@ -450,10 +509,9 @@ jobs:
     steps:
       - if: github.event_name == 'workflow_dispatch'
         run: |
-          # .draft draft_pr_disallowed pr_body_unread gh api INPUT_PULL_REQUEST exit 1
-          echo ok
+          echo ".draft draft_pr_disallowed pr_body_unread gh api INPUT_PULL_REQUEST exit 1"
 """
-        with self.assertRaisesRegex(AssertionError, "fail closed on draft pull requests"):
+        with self.assertRaisesRegex(AssertionError, "concurrency.group must isolate"):
             validate_workflow_text("spoofed-wd.yml", spoofed_wd)
 
         with tempfile.TemporaryDirectory() as tmp:
