@@ -4435,6 +4435,15 @@ fn ont_pg_corpus(s: &mut impl System, c: &mut Call, tip: &str) {
         });
         return;
     };
+    // W10C-F8: never overwrite a parity-verified ont-pg-corpus when engine_at()
+    // differs from tip's engine/ tree (e.g. after an engine rollback).
+    let installed_engine = engine_at(s, c);
+    if installed_engine
+        .as_deref()
+        .is_some_and(|e| e != tree.as_str())
+    {
+        return;
+    }
     let target = format!("{}/{NAME}", c.ont_dir);
     let marker = format!("{}/{NAME}.tree", c.state);
     let before = file_digest(&target);
@@ -5708,16 +5717,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
         && let Some(tip) = c.rec["tip"].as_str().map(str::to_owned)
         && hex40(&tip)
     {
-        // W10C-F8: never overwrite a parity-verified ont-pg-corpus when engine_at()
-        // differs from tip's engine/ tree (e.g. after an engine rollback).
-        let tip_tree = match engine_tree(s, &c, &tip) {
-            Tree::Id(id) => Some(id),
-            _ => None,
-        };
-        let installed_engine = engine_at(s, &c);
-        if installed_engine.is_none() || tip_tree == installed_engine {
-            ont_pg_corpus(s, &mut c, &tip);
-        }
+        ont_pg_corpus(s, &mut c, &tip);
     }
     if let (true, None, Some(list)) = (ended, r.get("rollback"), r["checkouts"].as_array()) {
         let rows: Vec<Value> = list

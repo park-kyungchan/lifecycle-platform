@@ -1278,6 +1278,7 @@ mod tests {
                         "--batch-sleep-ms" => "0",
                         "--lock-timeout-ms" => "5000",
                         "--target" => "legacy-fields-v0",
+                        "--reason" => "operator",
                         _ => "value",
                     }
                     .into(),
