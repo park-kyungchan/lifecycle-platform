@@ -11565,8 +11565,8 @@ fn archive_scripts_bundle_installs_before_units_on_forward_current_and_rollback(
     let link_2 = std::fs::read_link(&current_link).unwrap();
     let link_2_str = link_2.to_str().unwrap().to_owned();
     assert!(
-        link_2_str.starts_with(&format!("rev-{}-", &c(2)[..12])),
-        "unexpected rev dir for commit 2: {link_2_str}"
+        link_2_str.starts_with("rev-") && link_2_str.len() == 16,
+        "unexpected content-addressed rev dir for commit 2: {link_2_str}"
     );
     assert_eq!(
         std::fs::read_to_string(current_link.join("ap-disk-auto-prune")).unwrap(),
@@ -11663,8 +11663,8 @@ fn archive_scripts_bundle_installs_before_units_on_forward_current_and_rollback(
     let link_0 = std::fs::read_link(&current_link).unwrap();
     let link_0_str = link_0.to_str().unwrap().to_owned();
     assert!(
-        link_0_str.starts_with(&format!("rev-{}-", &c(0)[..12])),
-        "unexpected rev dir for commit 0: {link_0_str}"
+        link_0_str.starts_with("rev-") && link_0_str.len() == 16,
+        "unexpected content-addressed rev dir for commit 0: {link_0_str}"
     );
     assert_ne!(link_0_str, link_2_str);
     assert_eq!(
@@ -11912,6 +11912,165 @@ fn archive_scripts_concurrent_runner_stays_pinned_across_atomic_symlink_flip() {
         String::from_utf8_lossy(&out2.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&out2.stdout).trim(), "v2:v2:v2");
+}
+
+#[test]
+fn archive_scripts_busy_install_retries_and_deploys_service_on_next_current_run() {
+    let old_unit = "[Service]\nExecStart=/usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-disk-auto-prune --dry-run\n";
+    let new_unit = "[Service]\nExecStart=/usr/bin/python3 -I -B /usr/local/lib/agent-platform/archive/current/ap-disk-auto-prune --dry-run\n";
+    let mut w = W::new();
+    w.script(
+        0..=1,
+        "ap-disk-auto-prune",
+        "100755",
+        "#!/usr/bin/env python3\n# v0\n",
+    );
+    w.script(
+        0..=1,
+        "ap-archive",
+        "100755",
+        "#!/usr/bin/env python3\n# v0\n",
+    );
+    w.script(0..=1, "ap_storage_denylist.py", "100644", "# v0\n");
+    w.script(
+        [2],
+        "ap-disk-auto-prune",
+        "100755",
+        "#!/usr/bin/env python3\n# v2\n",
+    );
+    w.script(
+        [2],
+        "ap-archive",
+        "100755",
+        "#!/usr/bin/env python3\n# v2\n",
+    );
+    w.script([2], "ap_storage_denylist.py", "100644", "# v2\n");
+    w.unit(0..=1, "ap-disk-auto-prune.service", old_unit);
+    w.unit([2], "ap-disk-auto-prune.service", new_unit);
+    // Simulate prior v0 unit already on host.
+    std::fs::create_dir_all(w.p("units")).unwrap();
+    std::fs::write(w.p("units/ap-disk-auto-prune.service"), old_unit).unwrap();
+
+    // 1. Forward install hits held AP_INSTALL_LOCK -> `busy` + `units_failed`, old service kept.
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(w.p("install.lock"))
+        .unwrap();
+    rustix::fs::flock(&lock_file, rustix::fs::FlockOperation::LockExclusive).unwrap();
+    let (v1, exit1) = w.run();
+    drop(lock_file);
+    assert_eq!(exit1, 0, "{v1}");
+    assert_eq!(v1["end"], "installed", "{v1}");
+    assert_eq!(v1["code"], "units_failed", "{v1}");
+    for row in v1["archive_scripts"].as_array().unwrap() {
+        assert_eq!(row["result"], "busy", "{v1}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(w.p("units/ap-disk-auto-prune.service")).unwrap(),
+        old_unit
+    );
+
+    // 2. Next run is `current` (from == tip == c(2)): installs bundle AND retries gated service!
+    let (v2, exit2) = w.run();
+    assert_eq!((exit2, end(&v2)), (0, ("current", "")), "{v2}");
+    for row in v2["archive_scripts"].as_array().unwrap() {
+        assert_eq!(row["result"], "written", "{v2}");
+    }
+    let urow = v2["units"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["name"] == "ap-disk-auto-prune.service")
+        .expect("retried archive unit must be recorded in units");
+    assert_eq!(urow["result"], "written", "{v2}");
+    assert_eq!(
+        std::fs::read_to_string(w.p("units/ap-disk-auto-prune.service")).unwrap(),
+        new_unit
+    );
+    assert_eq!(
+        std::fs::read_to_string(w.p("lib/archive/current/ap-disk-auto-prune")).unwrap(),
+        "#!/usr/bin/env python3\n# v2\n"
+    );
+
+    // 3. Subsequent `current` run: bundle is `same` and units are not rewritten.
+    let (v3, exit3) = w.run();
+    assert_eq!((exit3, end(&v3)), (0, ("current", "")), "{v3}");
+    for row in v3["archive_scripts"].as_array().unwrap() {
+        assert_eq!(row["result"], "same", "{v3}");
+    }
+    assert!(
+        v3["units"].is_null(),
+        "no-op current run must not rewrite units: {v3}"
+    );
+}
+
+#[test]
+fn archive_scripts_absent_bundle_converges_on_current_run_and_avoids_rev_churn() {
+    let mut w = W::new();
+    // Same archive bundle bytes across commits 0..=2 (testing N3 no-churn + bootstrap convergence).
+    w.script(
+        0..=2,
+        "ap-disk-auto-prune",
+        "100755",
+        "#!/usr/bin/env python3\n# stable\n",
+    );
+    w.script(
+        0..=2,
+        "ap-archive",
+        "100755",
+        "#!/usr/bin/env python3\n# stable\n",
+    );
+    w.script(0..=2, "ap_storage_denylist.py", "100644", "# stable\n");
+    // Simulate first deploy by previous binary: pair is already at tip c(2), bundle absent on host.
+    installed_by_a(&mut w);
+    assert!(!std::path::Path::new(&w.p("lib/archive/current")).exists());
+
+    // First `current` run with new binary converges bundle -> `written`.
+    let (v1, exit1) = w.run();
+    assert_eq!((exit1, end(&v1)), (0, ("current", "")), "{v1}");
+    for row in v1["archive_scripts"].as_array().unwrap() {
+        assert_eq!(row["result"], "written", "{v1}");
+    }
+    let archive_root = std::path::PathBuf::from(w.p("lib")).join("archive");
+    let target1 = std::fs::read_link(archive_root.join("current")).unwrap();
+    let rev_dirs_1: Vec<_> = std::fs::read_dir(&archive_root)
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with("rev-"))
+        })
+        .collect();
+    assert_eq!(rev_dirs_1.len(), 1);
+
+    // Rollback to commit 0 carrying identical bundle bytes -> `same` with ZERO new rev dirs (N3).
+    let (v_rb, exit_rb) = rolls(&mut w);
+    assert_eq!((exit_rb, end(&v_rb)), (0, ("installed", "")), "{v_rb}");
+    for row in v_rb["archive_scripts"].as_array().unwrap() {
+        assert_eq!(row["result"], "same", "{v_rb}");
+    }
+    assert_eq!(
+        std::fs::read_link(archive_root.join("current")).unwrap(),
+        target1
+    );
+    let rev_dirs_2: Vec<_> = std::fs::read_dir(&archive_root)
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with("rev-"))
+        })
+        .collect();
+    assert_eq!(
+        rev_dirs_2.len(),
+        1,
+        "unchanged bundle must not churn rev dirs"
+    );
 }
 
 #[test]

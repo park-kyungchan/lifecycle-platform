@@ -4958,12 +4958,24 @@ fn stage_and_swap_archive_bundle(
             std::fs::rename(&stage_dir, &rev_dir)?;
         }
         // Atomic bundle flip: single POSIX rename(2) replacing `current` symlink.
+        let prev_link = std::fs::read_link(&current_link).ok();
         symlink(rev_name, &tmp_link)?;
         std::fs::rename(&tmp_link, &current_link)?;
-        // Final readback through `{archive_root}/current/<name>`.
+        // Final readback through `{archive_root}/current/<name>`; restore prior symlink on failure.
         for (name, fs_mode, bytes) in files {
             let p = format!("{current_link}/{name}");
-            if !mode_eq(&p, *fs_mode) || std::fs::read(&p)? != *bytes {
+            let matched = mode_eq(&p, *fs_mode) && std::fs::read(&p).is_ok_and(|b| b == *bytes);
+            if !matched {
+                let restore_link = format!("{archive_root}/.current.restore.{pid}.{seq}");
+                let _ = std::fs::remove_file(&restore_link);
+                if let Some(prev) = &prev_link {
+                    if symlink(prev, &restore_link).is_ok() {
+                        let _ = std::fs::rename(&restore_link, &current_link);
+                    }
+                    let _ = std::fs::remove_file(&restore_link);
+                } else {
+                    let _ = std::fs::remove_file(&current_link);
+                }
                 return Err(std::io::Error::other("current_readback_mismatch"));
             }
         }
@@ -5085,8 +5097,7 @@ fn archive_scripts(s: &mut impl System, c: &mut Call, base: &str, to: &str) -> b
         manifest.push_str(&format!("{name} {fs_mode:04o} {}\n", digest(w)));
     }
     let bundle_sha = digest(manifest.as_bytes());
-    let rev_suffix = &to[..to.len().min(12)];
-    let rev_name = format!("rev-{rev_suffix}-{}", &bundle_sha[..12]);
+    let rev_name = format!("rev-{}", &bundle_sha[..12]);
     match std::fs::symlink_metadata(&current_link) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Ok(m) if m.file_type().is_symlink() => {
@@ -5142,6 +5153,108 @@ fn archive_scripts(s: &mut impl System, c: &mut Call, base: &str, to: &str) -> b
     }
     record_uniform(c, "written");
     true
+}
+/// Self-healing retry for `ARCHIVE_UNITS` on `current` sync: once `archive_scripts()` succeeds on
+/// a `current` run, if any `ARCHIVE_UNITS` file carried by `to` is missing or differs from the
+/// host copy (e.g. held back on a prior run due to `busy` or transient failure), deploys those
+/// unit files, reloads systemd, and enables any newly installed timer.
+fn retry_archive_units(s: &mut impl System, c: &mut Call, base: &str, to: &str) {
+    if c.rec.get("archive_scripts").is_none() || !archive_bundle_present_on_disk(&c.lib_dir) {
+        return;
+    }
+    let dir = c.units.clone();
+    let mut rows = vec![];
+    for name in ARCHIVE_UNITS {
+        let wanted_path = format!("deploy/{name}");
+        let Some(listed) = git(s, c, &["ls-tree", to, &wanted_path]) else {
+            continue;
+        };
+        let is_unit_blob = listed.lines().any(|l| {
+            l.split_once('\t').is_some_and(|(meta, p)| {
+                p == wanted_path && meta.split(' ').take(2).eq(["100644", "blob"])
+            })
+        });
+        if !is_unit_blob {
+            continue;
+        }
+        let host = entry(&format!("{dir}/{name}"));
+        let before = match &host {
+            Entry::File(b) => json!(digest(b)),
+            _ => Value::Null,
+        };
+        let new = matches!(host, Entry::Absent);
+        let mut bytes = None;
+        let result = match (git(s, c, &["show", &format!("{to}:{wanted_path}")]), host) {
+            (None, _) => "failed",
+            (Some(w), Entry::File(b)) if w.as_bytes() == b => "same",
+            (Some(w), Entry::Absent) => {
+                bytes = Some(w.into_bytes());
+                "written"
+            }
+            (Some(w), Entry::File(b)) => match had(s, c, base, name, &b) {
+                Some(true) => {
+                    bytes = Some(w.into_bytes());
+                    "written"
+                }
+                Some(false) => "host_differs",
+                None => "failed",
+            },
+            (Some(_), Entry::Other) => "host_differs",
+        };
+        rows.push(Unit {
+            name: name.to_owned(),
+            before,
+            result,
+            enabled: Value::Null,
+            bytes,
+            new,
+        });
+    }
+    if rows.is_empty() || rows.iter().all(|r| r.result == "same") {
+        return;
+    }
+    let mut changed = false;
+    for r in &mut rows {
+        let done = match (r.result, &r.bytes) {
+            ("written", Some(b)) => put(&dir, &r.name, b, 0o644),
+            _ => continue,
+        };
+        changed |= done;
+        if !done {
+            r.result = "failed";
+        }
+    }
+    let reloaded = changed && systemctl(s, &["daemon-reload"]).is_some();
+    if changed && !reloaded {
+        for r in rows.iter_mut().filter(|r| r.result == "written") {
+            r.result = "failed";
+        }
+    } else if reloaded {
+        for r in rows.iter_mut().filter(|r| r.result == "written") {
+            if !r.name.ends_with(".timer") {
+                continue;
+            }
+            if r.new {
+                let started = systemctl(s, &["enable", "--now", &r.name]).is_some();
+                let enabled = systemctl(s, &["is-enabled", &r.name])
+                    .is_some_and(|o| o.trim_end() == "enabled");
+                r.enabled = json!(enabled);
+                if !started || !enabled {
+                    r.result = "failed";
+                }
+            } else {
+                let enabled = systemctl(s, &["is-enabled", &r.name])
+                    .is_some_and(|o| o.trim_end() == "enabled");
+                r.enabled = json!(enabled);
+            }
+        }
+    }
+    let mut out = vec![];
+    for r in rows {
+        let after = file_digest(&format!("{dir}/{}", r.name));
+        out.push(json!({"name": r.name, "before": r.before, "after": after, "result": r.result, "enabled": r.enabled}));
+    }
+    c.rec["units"] = json!(out);
 }
 /// The runners `scripts/ap-adhoc-run`, `scripts/ap-batch-claude` and `scripts/ap-batch-vertex` of
 /// `to` on the host, from `base` (R77, R78): the record's `scripts`. It sets no code and changes
@@ -6646,7 +6759,10 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
     }
     if ended && let Some((base, to)) = c.scripts_at.clone() {
         if !c.archive_scripts_ran {
-            let _ = archive_scripts(s, &mut c, &base, &to);
+            let ready = archive_scripts(s, &mut c, &base, &to);
+            if ready && r.get("rollback").is_none() {
+                retry_archive_units(s, &mut c, &base, &to);
+            }
         }
         scripts(s, &mut c, &base, &to);
         backup_script(s, &mut c, &base, &to);
