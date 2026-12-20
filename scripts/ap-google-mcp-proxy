@@ -293,12 +293,31 @@ def _strict_parse_float(raw):
     return val
 
 
+def _strict_object_pairs_hook(pairs):
+    obj = {}
+    for key, val in pairs:
+        if key in obj:
+            raise ValueError("duplicate_json_key")
+        try:
+            key.encode("utf-8")
+        except UnicodeEncodeError:
+            raise ValueError("invalid_utf8_key") from None
+        if isinstance(val, str):
+            try:
+                val.encode("utf-8")
+            except UnicodeEncodeError:
+                raise ValueError("invalid_utf8_value") from None
+        obj[key] = val
+    return obj
+
+
 def strict_json_loads(raw_text):
     return json.loads(
         raw_text,
         parse_constant=_reject_json_constant,
         parse_int=_strict_parse_int,
         parse_float=_strict_parse_float,
+        object_pairs_hook=_strict_object_pairs_hook,
     )
 
 
@@ -588,7 +607,9 @@ class McpHttpBridge:
 
         expects_response = kind == "request"
         is_initialize = kind == "request" and msg.get("method") == "initialize"
-        body_bytes = raw_line.encode("utf-8")
+        body_bytes = json.dumps(
+            msg, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+        ).encode("utf-8")
 
         for attempt in range(2):
             try:
@@ -756,9 +777,9 @@ def main(argv):
 
         # Run initialize and notifications/initialized synchronously so lifecycle handshake
         # and session headers complete before subsequent operations; dispatch other messages
-        # concurrently with a dedicated semaphore for client responses so full request slots
-        # can never deadlock a server-to-client request waiting for a client response.
-        msg, kind, _msg_id, err = validate_jsonrpc_message(line)
+        # concurrently. Never block the stdin reader on request_sem so client responses can
+        # always be read and forwarded even when all request slots are occupied.
+        msg, kind, msg_id, err = validate_jsonrpc_message(line)
         if err is not None:
             emit_line(err)
             continue
@@ -769,8 +790,17 @@ def main(argv):
                 emit_line(out_line)
             continue
 
-        sem = response_sem if kind == "response" else request_sem
-        sem.acquire()
+        if kind == "response":
+            if not response_sem.acquire(blocking=False):
+                continue
+            sem = response_sem
+        else:
+            if not request_sem.acquire(blocking=False):
+                if kind == "request":
+                    emit_line(jsonrpc_error(msg_id, -32008, "too_many_inflight_requests"))
+                continue
+            sem = request_sem
+
         t = threading.Thread(target=run_line, args=(line, sem), daemon=True)
         t.start()
         threads = [th for th in threads if th.is_alive()]

@@ -752,6 +752,8 @@ class TestProxyProtocolAndSecurity(unittest.TestCase):
                     '{"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":1e400}}',
                     '{"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":-1e400}}',
                     '{"jsonrpc":"2.0","id":"\\ud800","method":null}',
+                    '{"jsonrpc":"2.0","id":"\\ud800","id":1,"method":"ping"}',
+                    '{"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":"\\ud800","x":"valid"}}',
                     '{"jsonrpc":"2.0","id":null,"method":"ping"}',
                     '{"jsonrpc":"2.0","id":1,"method":"ping","params":null}',
                     '{"jsonrpc":"2.0","id":1,"error":"not-an-object"}',
@@ -883,6 +885,102 @@ class TestProxyProtocolAndSecurity(unittest.TestCase):
         self.assertEqual(seen_headers[2]["session"], "sess-42")
         self.assertEqual(seen_headers[0]["project"], "env-billing-proj")
         self.assertEqual(seen_headers[2]["project"], "env-billing-proj")
+
+    def test_client_response_not_blocked_after_request_saturation(self):
+        release_sse = threading.Event()
+        resp_arrived = threading.Event()
+        opened_lock = threading.Lock()
+        opened_count = [0]
+        all_32_opened = threading.Event()
+
+        class SatHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                return
+
+            def do_POST(self):
+                msg = json.loads(self.rfile.read(int(self.headers["Content-Length"])).decode())
+                if "method" not in msg and msg.get("id") == "srv-unblock":
+                    self.send_response(202)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    resp_arrived.set()
+                    return
+                with opened_lock:
+                    opened_count[0] += 1
+                    if opened_count[0] >= 32:
+                        all_32_opened.set()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                release_sse.wait()
+                done = json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"ok": True}})
+                self.wfile.write(f"data: {done}\n\n".encode())
+                self.wfile.flush()
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), SatHandler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                tok_cmd = self._make_fake_tok(td, ["SAT_TOK_1"])
+                env = {**os.environ, "AP_GOOGLE_MCP_TOKEN_CMD": tok_cmd}
+                proc = subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-I",
+                        str(PROXY_SCRIPT),
+                        "--url",
+                        f"http://127.0.0.1:{port}/mcp",
+                        "--allow-loopback-http",
+                    ],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    env=env,
+                )
+                # Saturate all 32 request slots.
+                for idx in range(1, 33):
+                    proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": idx, "method": "hold"}) + "\n")
+                proc.stdin.flush()
+                self.assertTrue(all_32_opened.wait(timeout=10), "32 SSE slots did not open")
+
+                # 33rd request must fail fast (-32008) without blocking stdin reader.
+                proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 33, "method": "overflow"}) + "\n")
+                # Client response after 33rd request MUST arrive while all 32 SSE slots are still held!
+                proc.stdin.write(
+                    json.dumps({"jsonrpc": "2.0", "id": "srv-unblock", "result": {"ok": True}}) + "\n"
+                )
+                proc.stdin.flush()
+
+                ready, _, _ = select.select([proc.stdout], [], [], 5.0)
+                self.assertTrue(ready, "33rd request did not return -32008 immediately")
+                err33 = json.loads(proc.stdout.readline())
+                self.assertEqual(err33["id"], 33)
+                self.assertEqual(err33["error"]["code"], -32008)
+
+                self.assertTrue(
+                    resp_arrived.wait(timeout=5.0),
+                    "client response was blocked while 32 SSE slots were saturated",
+                )
+
+                release_sse.set()
+                proc.stdin.close()
+                rest = [json.loads(line) for line in proc.stdout.read().strip().splitlines() if line.strip()]
+                stderr_text = proc.stderr.read()
+                proc.stdout.close()
+                proc.stderr.close()
+                proc.wait(timeout=10)
+                self.assertEqual(proc.returncode, 0, stderr_text)
+                self.assertEqual({item["id"] for item in rest}, set(range(1, 33)))
+        finally:
+            release_sse.set()
+            srv.shutdown()
+            srv.server_close()
 
 
 class TestApDriveEndToEnd(unittest.TestCase):
