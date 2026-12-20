@@ -188,6 +188,26 @@ class FkSweepTest(unittest.TestCase):
         self.assertIn("freeze", probes)
         self.assertIn("ledger:vertex-ledger.jsonl", probes)
 
+    def test_main_ci_red_alert_fires_only_when_nonempty(self):
+        # Empty main_red stays silent.
+        empty_pg = healthy_pg_payload()
+        empty_pg["main_red"] = []
+        fake_run, _ = make_runner({"docker exec --user": (0, json.dumps(empty_pg), "")})
+        rc, out = self._run_main(fake_run, ["--strict"])
+        self.assertEqual(rc, 0)
+        self.assertNotIn("main_ci_red", {a["code"] for a in out["alerts"]})
+        # Non-empty main_red emits high-severity main_ci_red alert.
+        red_rows = [{"key": "watch-checks-abc", "summary": "main red park-kyungchan/lifecycle-platform CI: failure"}]
+        red_pg = healthy_pg_payload()
+        red_pg["main_red"] = red_rows
+        fake_run2, _ = make_runner({"docker exec --user": (0, json.dumps(red_pg), "")})
+        rc2, out2 = self._run_main(fake_run2, ["--strict"])
+        self.assertEqual(rc2, 0)
+        matching = [a for a in out2["alerts"] if a["code"] == "main_ci_red"]
+        self.assertEqual(len(matching), 1)
+        self.assertEqual(matching[0]["severity"], "high")
+        self.assertEqual(matching[0]["detail"], red_rows)
+
 
 if __name__ == "__main__":
     unittest.main()

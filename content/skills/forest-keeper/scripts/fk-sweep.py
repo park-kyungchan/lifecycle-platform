@@ -21,7 +21,8 @@ PG_SQL=("SELECT json_build_object("
 "'findings_by_state',coalesce((SELECT json_object_agg(state,c) FROM (SELECT state,count(*) c FROM work.object_finding GROUP BY 1)s),'{}'::json),"
 "'open_findings_by_age',coalesce((SELECT json_object_agg(b,c) FROM (SELECT CASE WHEN now()-first_seen_at::timestamptz<'24 hours' THEN 'lt_24h' WHEN now()-first_seen_at::timestamptz<'7 days' THEN 'd1_to_d7' WHEN now()-first_seen_at::timestamptz<'14 days' THEN 'd7_to_d14' ELSE 'gt_14d' END b,count(*) c FROM work.object_finding WHERE state='open' GROUP BY 1)a),'{}'::json),"
 "'unrouted_readings',coalesce((SELECT json_agg(left(coalesce(reading,''),80)) FROM work.object_request WHERE status='current' AND route IS NULL),'[]'::json),"
-"'quota_pools',coalesce((SELECT json_agg(json_build_object('key',_key,'provider',provider,'remaining_pct',remaining_pct,'reserve_floor_pct',reserve_floor_pct,'updated_at',updated_at) ORDER BY _key) FROM work.object_credit_pool WHERE _key LIKE 'quota-%'),'[]'::json));")
+"'quota_pools',coalesce((SELECT json_agg(json_build_object('key',_key,'provider',provider,'remaining_pct',remaining_pct,'reserve_floor_pct',reserve_floor_pct,'updated_at',updated_at) ORDER BY _key) FROM work.object_credit_pool WHERE _key LIKE 'quota-%'),'[]'::json),"
+"'main_red',coalesce((SELECT json_agg(json_build_object('key',_key,'summary',left(summary,120)) ORDER BY _key) FROM work.object_finding WHERE state='open' AND detector='watch:checks' AND summary LIKE 'main red %'),'[]'::json));")
 def run(argv,timeout=8):
  try:
   c=subprocess.run(argv,stdin=subprocess.DEVNULL,capture_output=True,text=True,timeout=timeout)
@@ -164,19 +165,20 @@ def main(argv=None):
  lk={"build_lock":check_lock_free(BUILD_LOCK_PATH),"archive_lock":check_lock_free(ARCHIVE_LOCK_PATH)}
  for k,v in lk.items():
   if v.get("error"):es.append(_e(f"lock:{k}","os_error",v["error"]))
- ln=lanes_of(pg.get("unrouted_readings",[]));al=[]
- if es:al.append({"severity":"high","code":"probe_failed","detail":es})
+ ln=lanes_of(pg.get("unrouted_readings",[]));al=[];_a=lambda s,c,d:al.append({"severity":s,"code":c,"detail":d})
+ if es:_a("high","probe_failed",es)
  idl=[a for a in ag if a["status"]=="idle" and a["cwd"]==str(WORK_DIR)]
- if idl and (pg.get("open_act_findings") or 0)>0:al.append({"severity":"high","code":"idle_lead_with_open_act_work","detail":[a["name"] for a in idl]})
- if pg.get("agent_sessions")==0 and ag and not pe:al.append({"severity":"high","code":"session_liveness_untracked_in_store","detail":len(ag)})
- if ad["silent_adhoc_logs"]:al.append({"severity":"high","code":"silent_headless_run_log","detail":ad["silent_adhoc_logs"]})
- if (br.get("services_unhealthy") or 0)>0:al.append({"severity":"high","code":"services_unhealthy","detail":br.get("services")})
- if dp>=80:al.append({"severity":"medium","code":"root_disk_above_80pct","detail":f"{dp}% ({df} GiB free, wt={wn})"})
- if lk["build_lock"].get("free") is False:al.append({"severity":"high","code":"build_lock_contended","detail":str(BUILD_LOCK_PATH)})
- if qi:al.append({"severity":"medium","code":"quota_probe_unavailable","detail":qi})
- if ln["invalid_tags"]:al.append({"severity":"medium","code":"invalid_lane_tag","detail":ln["invalid_tags"]})
- if pa["installed_matches_main"] is False:al.append({"severity":"medium","code":"installed_behind_main","detail":pa})
- if (oc.get("disabled_rules_count") or 0)>0:al.append({"severity":"high","code":"orchestrate_rules_disabled","detail":oc.get("disabled_rules",[])})
+ if idl and (pg.get("open_act_findings") or 0)>0:_a("high","idle_lead_with_open_act_work",[a["name"] for a in idl])
+ if pg.get("agent_sessions")==0 and ag and not pe:_a("high","session_liveness_untracked_in_store",len(ag))
+ if ad["silent_adhoc_logs"]:_a("high","silent_headless_run_log",ad["silent_adhoc_logs"])
+ if (br.get("services_unhealthy") or 0)>0:_a("high","services_unhealthy",br.get("services"))
+ if dp>=80:_a("medium","root_disk_above_80pct",f"{dp}% ({df} GiB free, wt={wn})")
+ if lk["build_lock"].get("free") is False:_a("high","build_lock_contended",str(BUILD_LOCK_PATH))
+ if qi:_a("medium","quota_probe_unavailable",qi)
+ if ln["invalid_tags"]:_a("medium","invalid_lane_tag",ln["invalid_tags"])
+ if pa["installed_matches_main"] is False:_a("medium","installed_behind_main",pa)
+ if (oc.get("disabled_rules_count") or 0)>0:_a("high","orchestrate_rules_disabled",oc.get("disabled_rules",[]))
+ if pg.get("main_red"):_a("high","main_ci_red",pg["main_red"])
  wso=br.get("write_set_overlaps")
  print(json.dumps({"observed_at":datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),"elapsed_ms":int((time.monotonic()-t0)*1000),"parity":pa,"schema_freeze_until":fr.get("soak_until"),"disk_root":{"used_pct":dp,"free_gib":df,"wt_dirs":wn},"locks":lk,"orch":oc,"pg17":{k:v for k,v in pg.items() if k not in("unrouted_readings","findings_by_state","open_findings_by_age","quota_pools")},"quota_pools":pg.get("quota_pools",[]),"backlog":{"units_owing_use":ow,"write_set_overlaps":ov,"findings_by_state":pg.get("findings_by_state",{}),"open_findings_by_age":pg.get("open_findings_by_age",{})},"brief":{"active_holds":br.get("active_holds"),"open_findings":br.get("open_findings"),"services_unhealthy":br.get("services_unhealthy"),"write_set_overlaps":len(wso) if isinstance(wso,list) else 0},"herdr_agents":ag,"adhoc":ad,"lanes":ln,"quota_issues":qi,"probe_errors":es,"alerts":al},indent=2,ensure_ascii=False))
  return 1 if args.strict and es else 0
