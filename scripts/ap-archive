@@ -125,7 +125,8 @@ REMOTE_NAME_RE = re.compile(r"^[A-Za-z0-9_.+@][A-Za-z0-9_.+@ -]*$")
 RECORD_OFFLOAD_PARAMS = frozenset({
     "archive", "archive_class", "state", "word_target", "cutoff", "sessions", "files", "bytes",
     "links_skipped", "remote", "remote_id", "remote_name", "md5", "remote_bytes", "sha256",
-    "recipient_sha256", "work_root", "dir_count", "count", "unresolved_hold_count", "client", "agent",
+    "recipient_sha256", "ciphertext_sha256", "recipient_keyid", "pipeline_digest",
+    "work_root", "dir_count", "count", "unresolved_hold_count", "client", "agent",
 })
 
 
@@ -1249,6 +1250,7 @@ def compute_pipeline_digest():
     for mod_path in (
         os.path.abspath(__file__),
         os.path.abspath(ap_storage_denylist.__file__),
+        os.path.abspath(tarfile.__file__),
     ):
         try:
             with open(mod_path, "rb") as f:

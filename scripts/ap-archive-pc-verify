@@ -65,13 +65,89 @@ def _ssh_cmd(target: str, remote_cmd: str, stdin_bytes: bytes | None = None) -> 
     return cp.stdout
 
 
+def _extract_pkesk_keyids(header_bytes: bytes) -> list[str]:
+    """Extract v3 PKESK keyids directly from streamed ciphertext header bytes and reject tag 9/v6/wildcard."""
+    pos = 0
+    keyids: list[str] = []
+    saw_seipd = False
+    while pos < len(header_bytes):
+        b0 = header_bytes[pos]
+        if (b0 & 0x80) == 0:
+            break
+        if b0 & 0x40:
+            tag = b0 & 0x3F
+            pos += 1
+            if pos >= len(header_bytes):
+                break
+            l1 = header_bytes[pos]
+            pos += 1
+            if l1 < 192:
+                blen = l1
+            elif l1 < 224:
+                if pos >= len(header_bytes):
+                    break
+                blen = ((l1 - 192) << 8) + header_bytes[pos] + 192
+                pos += 1
+            elif l1 == 255:
+                if pos + 4 > len(header_bytes):
+                    break
+                blen = int.from_bytes(header_bytes[pos:pos + 4], "big")
+                pos += 4
+            else:
+                blen = None
+            body_start = pos
+            body_end = None if blen is None else pos + blen
+        else:
+            tag = (b0 >> 2) & 0x0F
+            lt = b0 & 0x03
+            pos += 1
+            if lt == 0:
+                if pos >= len(header_bytes):
+                    break
+                blen = header_bytes[pos]
+                pos += 1
+            elif lt == 1:
+                if pos + 2 > len(header_bytes):
+                    break
+                blen = int.from_bytes(header_bytes[pos:pos + 2], "big")
+                pos += 2
+            elif lt == 2:
+                if pos + 4 > len(header_bytes):
+                    break
+                blen = int.from_bytes(header_bytes[pos:pos + 4], "big")
+                pos += 4
+            else:
+                blen = None
+            body_start = pos
+            body_end = None if blen is None else pos + blen
+        if tag in (9, 20):
+            raise RuntimeError("unsafe_packet_type")
+        if tag == 1:
+            if body_start + 9 > len(header_bytes) or header_bytes[body_start] != 3:
+                raise RuntimeError("unsupported_pkesk_version")
+            kid = header_bytes[body_start + 1:body_start + 9].hex().upper()
+            if kid == "0000000000000000":
+                raise RuntimeError("wildcard_keyid")
+            keyids.append(kid)
+        elif tag == 18:
+            saw_seipd = True
+            break
+        if body_end is None or body_end > len(header_bytes):
+            break
+        pos = body_end
+    if not keyids or not saw_seipd:
+        raise RuntimeError("missing_pkesk_or_seipd")
+    return keyids
+
+
 def _stream_verify_remote(
     remote_obj: str,
     gpg_key_file: str,
     expected_manifest_sha256: str,
     expected_md5: str | None,
-) -> tuple[str, int]:
-    """Stream remote object -> tee(md5, sha256) -> gpg --decrypt -> zstd -d -> tar verify (zero disk writes)."""
+    expected_keyid: str,
+) -> tuple[str, int, str]:
+    """Stream remote object -> tee(md5, sha256, header) -> gpg --decrypt -> zstd -d -> tar verify (zero disk writes)."""
     home = tempfile.mkdtemp(prefix="ap-pc-gpg-", dir="/dev/shm" if os.path.isdir("/dev/shm") else None)
     os.chmod(home, 0o700)
     try:
@@ -96,6 +172,7 @@ def _stream_verify_remote(
 
         sha_ct = hashlib.sha256()
         md5_ct = hashlib.md5()
+        header_buf = bytearray()
         ct_bytes = 0
         import tarfile
         manifest_sha = None
@@ -117,6 +194,8 @@ def _stream_verify_remote(
                     ct_bytes += len(chunk)
                     sha_ct.update(chunk)
                     md5_ct.update(chunk)
+                    if len(header_buf) < 65536:
+                        header_buf.extend(chunk[: 65536 - len(header_buf)])
                     gpg.stdin.write(chunk)
             except BrokenPipeError:
                 pass
@@ -133,9 +212,18 @@ def _stream_verify_remote(
         t.start()
         assert zstd.stdout is not None
         with tarfile.open(fileobj=zstd.stdout, mode="r|") as tf:
+            first_member = True
             for member in tf:
                 if not member.isfile():
                     raise RuntimeError("member_unsafe")
+                if first_member:
+                    first_member = False
+                    if member.name != "manifest.jsonl":
+                        raise RuntimeError("manifest_not_first")
+                elif member.name == "manifest.jsonl":
+                    raise RuntimeError("duplicate_manifest")
+                elif member.name in seen_members:
+                    raise RuntimeError("duplicate_member")
                 fobj = tf.extractfile(member)
                 if fobj is None:
                     raise RuntimeError("member_unreadable")
@@ -155,6 +243,8 @@ def _stream_verify_remote(
                     manifest_sha = digest
                     for line in raw_manifest.decode("utf-8").splitlines():
                         row = json.loads(line)
+                        if row["path"] in manifest_rows:
+                            raise RuntimeError("duplicate_manifest_row")
                         manifest_rows[row["path"]] = (row["size"], row["sha256"])
                 else:
                     seen_members[member.name] = (size, digest)
@@ -164,13 +254,16 @@ def _stream_verify_remote(
         rc_z = zstd.wait(timeout=30)
         if tee_err or rc_r != 0 or rc_g != 0 or rc_z != 0:
             raise RuntimeError("decrypt_stream_failed")
+        extracted_keyids = _extract_pkesk_keyids(bytes(header_buf))
+        if expected_keyid.upper() not in extracted_keyids:
+            raise RuntimeError("recipient_keyid_mismatch")
         if manifest_sha != expected_manifest_sha256:
             raise RuntimeError("manifest_sha256_mismatch")
         if seen_members != manifest_rows:
             raise RuntimeError("restore_mismatch")
         if expected_md5 and md5_ct.hexdigest() != expected_md5:
             raise RuntimeError("md5_mismatch")
-        return sha_ct.hexdigest(), ct_bytes
+        return sha_ct.hexdigest(), ct_bytes, extracted_keyids[0]
     finally:
         if shutil.which("gpgconf"):
             subprocess.run(
@@ -211,6 +304,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--recipient-keyid", required=True)
     ap.add_argument("--gpg-key-file", required=True)
     ap.add_argument("--expected-md5", default=None)
+    ap.add_argument("--legacy-source", action="store_true", default=False)
     args = ap.parse_args(argv)
 
     if args.kind == "archive_v2" and not args.archive_id:
@@ -220,12 +314,14 @@ def main(argv: list[str] | None = None) -> int:
     kid = args.recipient_keyid.upper()
     if not KEYID_16_RE.match(kid) or kid == "0000000000000000":
         ap.error("recipient-keyid must be a non-wildcard 16-char hex subkey ID")
+    if args.kind == "archive_v2" and not args.expected_md5:
+        ap.error("--expected-md5 is required for archive_v2")
     if args.expected_md5 and not MD5_RE.match(args.expected_md5):
         ap.error("expected-md5 must be 32-char lowercase hex")
 
     chal = json.loads(_ssh_cmd(args.vps_ssh, "--challenge").decode("utf-8"))
-    ct_sha256, ct_bytes = _stream_verify_remote(
-        args.remote, args.gpg_key_file, args.manifest_sha256, args.expected_md5
+    ct_sha256, ct_bytes, actual_kid = _stream_verify_remote(
+        args.remote, args.gpg_key_file, args.manifest_sha256, args.expected_md5, kid
     )
     payload = {
         "schema": 1,
@@ -236,7 +332,8 @@ def main(argv: list[str] | None = None) -> int:
         "pipeline_digest": args.pipeline_digest,
         "manifest_sha256": args.manifest_sha256,
         "ciphertext_sha256": ct_sha256,
-        "recipient_keyid": kid,
+        "recipient_keyid": actual_kid,
+        "legacy_source": bool(args.legacy_source),
         "verifier_host": args.verifier_host,
         "verifier_key_id": args.verifier_key_id,
         "verified_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),

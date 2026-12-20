@@ -37,6 +37,7 @@ import errno
 import fcntl
 import gzip
 import hashlib
+import importlib.machinery
 import importlib.util
 import json
 import os
@@ -75,6 +76,7 @@ CLASS_A = frozenset({
     "codex-homes",
     "deliver-reviews-gt7d",
 })
+UPLOAD_ONLY_CLASSES = frozenset({"codex-homes", "deliver-reviews-gt7d"})
 REBUILDABLE_DISPOSITION = "manual_r41_only"
 
 # In-process test DI hooks ONLY (never controlled by env/argv/files).
@@ -151,11 +153,12 @@ def _atomic_write_json(path: Path, data: dict, mode: int = 0o644) -> None:
 
 def _load_ap_archive_module():
     path = os.path.join(SCRIPT_DIR, "ap-archive")
-    spec = importlib.util.spec_from_file_location("ap_archive_mod", path)
-    if spec is None or spec.loader is None:
+    loader = importlib.machinery.SourceFileLoader("ap_archive_mod", path)
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    if spec is None:
         raise RuntimeError("ap_archive_unavailable")
     mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    loader.exec_module(mod)
     return mod
 
 
@@ -212,9 +215,10 @@ def _read_manifest_single_fd(state_dir: Path, archive_id: str, expected_sha256: 
 def check_parity_with_legacy(log_rec: dict, pg_row: dict) -> tuple[bool, list[str], str | None]:
     """Compare shared fields between `log.jsonl` and PG17 (MF-1).
 
-    Returns `(ok, legacy_missing_fields, refusal_code)`. Absent pre-19A metadata fields are
-    recorded as `legacy` rather than raising `state_divergent`; mismatches on present shared
-    fields ALWAYS fail closed with `state_divergent`.
+    Allows the expected `log.jsonl="verified" -> PG17="restorable"` transition when
+    `pg_row.attestation_id` is present (Local PC V2 attestation upgrades PG17 without
+    mutating VPS `log.jsonl`). Absent pre-19A metadata fields are recorded as `legacy`;
+    all other mismatches on shared fields fail closed with `state_divergent`.
     """
     log_norm = {
         "archive_class": log_rec.get("class"),
@@ -226,6 +230,8 @@ def check_parity_with_legacy(log_rec: dict, pg_row: dict) -> tuple[bool, list[st
     for field in SHARED_PARITY_FIELDS:
         lv = log_norm.get(field)
         pv = pg_row.get(field)
+        if field == "state" and lv == "verified" and pv == "restorable" and pg_row.get("attestation_id"):
+            continue
         if lv is not None and pv is not None and lv != pv:
             return False, [], "state_divergent"
     legacy_fields = [f for f in LEGACY_META_FIELDS if not log_rec.get(f) or not pg_row.get(f)]
@@ -341,12 +347,19 @@ def _search_all(object_type: str) -> list[dict]:
         for obj in res.get("objects") or []:
             key = (obj.get("id") or {}).get("native_key")
             raw_fields = {}
-            obs = obj.get("observations") or []
-            if obs:
-                for k, v in (obs[-1].get("fields") or {}).items():
-                    raw_fields[k] = v.get("value") if isinstance(v, dict) else v
+            head = obj.get("head") if isinstance(obj.get("head"), dict) else None
+            if head is not None:
+                fields_src = head.get("fields") or {}
+                rev = head.get("revision")
+            else:
+                obs = obj.get("observations") or []
+                fields_src = (obs[-1].get("fields") or {}) if obs else {}
+                rev = (obs[-1].get("revision") if obs else None)
+            for k, v in fields_src.items():
+                raw_fields[k] = v.get("value") if isinstance(v, dict) else v
             raw_fields["_key"] = key
             raw_fields["_id"] = obj.get("id")
+            raw_fields["_revision"] = rev
             out.append(raw_fields)
         cont = res.get("continuation")
         if not cont:
@@ -369,13 +382,70 @@ def _sha256_file_fd(fd: int) -> str:
     return h.hexdigest()
 
 
+def _is_inode_open_in_proc(target_dev: int, target_ino: int) -> bool:
+    """Return True if any live process holds `(target_dev, target_ino)` open (fail-closed on EACCES)."""
+    proc_root = os.environ.get("AP_ARCHIVE_PROC", "/proc")
+    try:
+        entries = list(os.scandir(proc_root))
+    except OSError:
+        return True
+    for ent in entries:
+        if not ent.name.isdigit():
+            continue
+        fd_dir = os.path.join(ent.path, "fd")
+        try:
+            fds = os.listdir(fd_dir)
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except PermissionError:
+            return True
+        except OSError:
+            continue
+        for fdn in fds:
+            try:
+                st = os.stat(os.path.join(fd_dir, fdn))
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            except PermissionError:
+                return True
+            except OSError:
+                continue
+            if st.st_dev == target_dev and st.st_ino == target_ino:
+                return True
+    return False
+
+
+def _policy_revoked_or_held(pol_key: str, archive_key: str) -> bool:
+    """Real PG17 mid-loop hold/revocation check (SF-8)."""
+    if _HOLD_CHECK_FN is not None:
+        return _HOLD_CHECK_FN(pol_key, archive_key)
+    try:
+        pols = _search_all("standing_prune_policy")
+        pol = next((p for p in pols if p.get("_key") == pol_key), None)
+        if pol is None or pol.get("status") != "active" or pol.get("mode") != "enforce":
+            return True
+        holds = [h for h in _search_all("hold") if h.get("status") == "active"]
+        for h in holds:
+            subj = h.get("subject")
+            if subj is None:
+                return True
+            if isinstance(subj, dict) and subj.get("object_type") == "host":
+                return True
+            if isinstance(subj, dict) and subj.get("object_type") == "offload_archive" and subj.get("native_key") == archive_key:
+                return True
+        return False
+    except Exception:
+        return True
+
+
 def _unlink_verified_file(
     rel_path: str,
     row: dict,
     require_full_sha256: bool,
     denylist,
 ) -> tuple[bool, str]:
-    """Unlink one manifest file after shared denylist + O_NOFOLLOW walk + identity/sha256 check."""
+    """Unlink one manifest file after shared denylist + O_NOFOLLOW walk + identity/sha256/open-FD check.
+    Keeps `ffd` open until `lstat(leaf, dir_fd=dfd)` confirms identity parity right before `unlink` (SF-10)."""
     abs_path = "/" + rel_path.lstrip("/")
     try:
         ap_storage_denylist.assert_not_protected(abs_path, denylist)
@@ -385,6 +455,7 @@ def _unlink_verified_file(
     if not parts or any(p in (".", "..") for p in parts):
         return False, "member_unsafe"
     dfd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    ffd = None
     try:
         for comp in parts[:-1]:
             try:
@@ -398,24 +469,33 @@ def _unlink_verified_file(
             ffd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dfd)
         except FileNotFoundError:
             return False, "already_absent"
-        try:
-            st = os.fstat(ffd)
-            if not stat.S_ISREG(st.st_mode):
+        st = os.fstat(ffd)
+        if not stat.S_ISREG(st.st_mode):
+            return False, "kept_changed"
+        if st.st_size != row.get("size") or st.st_mtime_ns != row.get("mtime_ns"):
+            return False, "kept_changed"
+        if "st_ino" in row and st.st_ino != row["st_ino"]:
+            return False, "kept_changed"
+        if "ctime_ns" in row and st.st_ctime_ns != row["ctime_ns"]:
+            return False, "kept_changed"
+        legacy_manifest = "st_ino" not in row or "ctime_ns" not in row
+        if require_full_sha256 or legacy_manifest:
+            got_sha = _sha256_file_fd(ffd)
+            if got_sha != row.get("sha256"):
                 return False, "kept_changed"
-            if st.st_size != row.get("size") or st.st_mtime_ns != row.get("mtime_ns"):
-                return False, "kept_changed"
-            if "st_ino" in row and st.st_ino != row["st_ino"]:
-                return False, "kept_changed"
-            if "ctime_ns" in row and st.st_ctime_ns != row["ctime_ns"]:
-                return False, "kept_changed"
-            legacy_manifest = "st_ino" not in row or "ctime_ns" not in row
-            if require_full_sha256 or legacy_manifest:
-                got_sha = _sha256_file_fd(ffd)
-                if got_sha != row.get("sha256"):
-                    return False, "kept_changed"
-        finally:
-            os.close(ffd)
-        # Re-check shared hard denylist RIGHT BEFORE unlink (MF-7).
+        if _is_inode_open_in_proc(st.st_dev, st.st_ino):
+            return False, "kept_open"
+        # Re-check directory entry matches the verified open descriptor AND denylist RIGHT BEFORE unlink.
+        lst = os.lstat(leaf, dir_fd=dfd)
+        if (
+            not stat.S_ISREG(lst.st_mode)
+            or lst.st_dev != st.st_dev
+            or lst.st_ino != st.st_ino
+            or lst.st_size != st.st_size
+            or lst.st_mtime_ns != st.st_mtime_ns
+            or lst.st_ctime_ns != st.st_ctime_ns
+        ):
+            return False, "kept_changed"
         ap_storage_denylist.assert_not_protected(abs_path, denylist)
         os.unlink(leaf, dir_fd=dfd)
         return True, "deleted"
@@ -426,6 +506,8 @@ def _unlink_verified_file(
             return False, "already_absent"
         return False, "delete_failed"
     finally:
+        if ffd is not None:
+            os.close(ffd)
         os.close(dfd)
 
 
@@ -542,8 +624,19 @@ def run(mode: str = "dry_run", state_dir_override: str | None = None, kill_senti
         ap_archive_mod = _load_ap_archive_module()
         log_records, log_hashes = _load_log_records(state_dir)
         members: list[dict] = []
+        halt_all = False
+        day_cutoff = _now_utc() - dt.timedelta(hours=24)
+        daily_bytes_used = sum(
+            int(a.get("bytes_freed") or 0)
+            for a in pg_archives.values()
+            if a.get("state") in ("pruned", "closed")
+            and a.get("prune_policy_id")
+            and (_parse_utc(a.get("updated_at")) or dt.datetime.min.replace(tzinfo=dt.timezone.utc)) >= day_cutoff
+        )
 
         for pol in policies:
+            if halt_all:
+                break
             pol_key = pol["_key"]
             pol_mode = pol.get("mode", "dry_run")
             effective_enforce = mode == "enforce" and pol_mode == "enforce"
@@ -554,8 +647,11 @@ def run(mode: str = "dry_run", state_dir_override: str | None = None, kill_senti
             allowed_kids = pol.get("allowed_recipient_keyids") or []
             max_files = int(pol.get("max_files_per_cycle") or 50000)
             max_bytes_cycle = int(pol.get("max_bytes_per_cycle") or 0)
+            max_bytes_day = int(pol.get("max_bytes_per_day") or 0)
             files_done = 0
             bytes_done = 0
+            pol_had_error = False
+            pol_eligible = 0
 
             exp = _parse_utc(pol.get("expires_at"))
             if exp is None or exp <= _now_utc():
@@ -563,8 +659,13 @@ def run(mode: str = "dry_run", state_dir_override: str | None = None, kill_senti
                 continue
 
             for aid, pg_row in sorted(pg_archives.items()):
+                if halt_all:
+                    break
                 cls = pg_row.get("archive_class")
                 if cls not in pol_classes:
+                    continue
+                if cls in UPLOAD_ONLY_CLASSES:
+                    _bump("upload_only_class")
                     continue
                 if cls == "rebuildable":
                     _bump(REBUILDABLE_DISPOSITION)
@@ -658,11 +759,11 @@ def run(mode: str = "dry_run", state_dir_override: str | None = None, kill_senti
                     continue
 
                 summary["eligible"] += 1
+                pol_eligible += 1
                 if not effective_enforce:
-                    members.append({"member": cls, "member_result": "ok", "reason_code": "dry_run_eligible", "detail": "ok"})
                     continue
 
-                # Gate 4: acquire Level 1 lock + per-archive CAS (SF-1) + unlink loop.
+                # Gate 4: acquire Level 1 lock + per-archive CAS (log hash + PG revision, SF-1) + unlink loop.
                 lock1_path = state_dir / "lock"
                 l1 = os.open(str(lock1_path), os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
                 try:
@@ -673,6 +774,16 @@ def run(mode: str = "dry_run", state_dir_override: str | None = None, kill_senti
                         continue
 
                     if _archive_cas_hash(state_dir, aid) != log_hashes.get(aid):
+                        _bump("state_changed_retry")
+                        continue
+                    rc_rev, ans_rev = _ont_call(["get"], {"id": pg_row["_id"]})
+                    if rc_rev != 0 or ans_rev.get("status") != "ok":
+                        _bump("state_changed_retry")
+                        continue
+                    fresh_objs = (ans_rev.get("result") or {}).get("objects") or []
+                    fresh_obs = (fresh_objs[0].get("observations") or []) if fresh_objs else []
+                    fresh_rev = fresh_obs[-1].get("revision") if fresh_obs else None
+                    if pg_row.get("_revision") is not None and fresh_rev != pg_row.get("_revision"):
                         _bump("state_changed_retry")
                         continue
 
@@ -704,26 +815,34 @@ def run(mode: str = "dry_run", state_dir_override: str | None = None, kill_senti
                     partial_unit = False
 
                     for idx, row in enumerate(manifest_rows):
-                        if files_done >= max_files or freed >= max_bytes_cycle:
+                        row_sz = int(row.get("size") or 0)
+                        if (
+                            files_done >= max_files
+                            or bytes_done + row_sz > max_bytes_cycle
+                            or daily_bytes_used + bytes_done + row_sz > max_bytes_day
+                        ):
                             partial_unit = True
                             break
                         if idx > 0 and (idx % KILL_CHECK_INTERVAL_FILES == 0 or (time.monotonic() - last_kill_check) >= KILL_CHECK_INTERVAL_SECONDS):
                             last_kill_check = time.monotonic()
                             if _kill_sentinel_active(sentinel):
                                 summary["status"] = "degraded"
+                                pol_had_error = True
                                 _bump("kill_switch_active")
                                 partial_unit = True
+                                halt_all = True
                                 break
-                            if _HOLD_CHECK_FN is not None and _HOLD_CHECK_FN(pol_key, aid):
+                            if _policy_revoked_or_held(pol_key, aid):
                                 _bump("hold_or_revoke_mid_loop")
                                 partial_unit = True
+                                halt_all = True
                                 break
                         ok_del, dcode = _unlink_verified_file(row["path"], row, require_full_sha, denylist)
                         if ok_del:
                             deleted += 1
                             files_done += 1
-                            freed += int(row.get("size") or 0)
-                            bytes_done += int(row.get("size") or 0)
+                            freed += row_sz
+                            bytes_done += row_sz
                         elif dcode == "already_absent":
                             already_absent += 1
                         else:
@@ -772,12 +891,19 @@ def run(mode: str = "dry_run", state_dir_override: str | None = None, kill_senti
                         summary["pruned_archives"] += 1
                         summary["files_deleted"] += deleted
                         summary["bytes_freed"] += freed
-                        members.append({"member": cls, "member_result": "ok", "reason_code": "pruned", "detail": f"freed={freed}"})
+                        daily_bytes_used += freed
+                        members.append({"member": pol_key, "member_result": "ok", "reason_code": "pruned", "detail": f"freed={freed}"})
                     else:
                         summary["status"] = "degraded"
+                        pol_had_error = True
                         _bump("store_apply_failed")
                 finally:
                     os.close(l1)
+
+            if not effective_enforce and not pol_had_error and summary["status"] == "ok" and pol_eligible > 0:
+                members.append({"member": pol_key, "member_result": "ok", "reason_code": "dry_run_eligible", "detail": f"eligible={pol_eligible}"})
+            elif pol_had_error:
+                members.append({"member": pol_key, "member_result": "failed", "reason_code": "policy_error", "detail": "see_skipped_reasons"})
 
         _atomic_write_json(state_dir / "prune-last.json", summary, mode=0o644)
         pass_outcome = "ok" if summary["status"] == "ok" else "degraded"

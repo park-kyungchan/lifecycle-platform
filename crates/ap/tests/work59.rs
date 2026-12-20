@@ -47,7 +47,10 @@ fn work59_enums_and_objects_contract() {
         "prune_policy_id",
         "attestation_id",
     ] {
-        assert!(oa_props.contains_key(field), "missing offload_archive.{field}");
+        assert!(
+            oa_props.contains_key(field),
+            "missing offload_archive.{field}"
+        );
     }
     // SF-15: verification_profile must not be duplicated on offload_archive.
     assert!(!oa_props.contains_key("verification_profile"));
@@ -130,6 +133,7 @@ fn work59_submission_criteria_and_refusal_codes() {
             "attestation_archive_mismatch",
             "attestation_ciphertext_mismatch",
             "attestation_wildcard_keyid",
+            "attestation_legacy_flag_invalid",
         ],
     );
 

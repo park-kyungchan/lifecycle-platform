@@ -19,13 +19,28 @@ SCHEMA_REL = "ontology/work.schema.json"
 def read_version_git(root: Path, ref: str, rel: str = SCHEMA_REL) -> int | None:
     if ref.startswith("-"):
         raise ValueError(f"invalid ref: {ref}")
+    cat = subprocess.run(
+        ["git", "-C", str(root), "cat-file", "-e", f"{ref}:{rel}"],
+        capture_output=True,
+        text=True,
+    )
+    if cat.returncode != 0:
+        # Confirm base_ref itself exists; only return None if the schema file genuinely didn't exist there.
+        rev = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--verify", f"{ref}^{{commit}}"],
+            capture_output=True,
+            text=True,
+        )
+        if rev.returncode != 0:
+            raise ValueError(f"cannot resolve base ref {ref}")
+        return None
     cp = subprocess.run(
         ["git", "-C", str(root), "show", f"{ref}:{rel}"],
         capture_output=True,
         text=True,
     )
     if cp.returncode != 0:
-        return None
+        raise ValueError(f"cannot read {ref}:{rel}")
     data = json.loads(cp.stdout)
     ver = data.get("version")
     if not isinstance(ver, int):

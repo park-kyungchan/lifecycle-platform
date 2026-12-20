@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import base64
 import datetime as dt
+import fcntl
 import hashlib
 import json
 import os
@@ -132,50 +133,68 @@ def _prune_nonces(nonces: dict, now_epoch: int) -> dict:
     }
 
 
+def _with_nonce_lock(fn):
+    sd = _state_dir()
+    sd.mkdir(parents=True, exist_ok=True)
+    lock_path = sd / "nonces.lock"
+    lfd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(lfd, fcntl.LOCK_EX)
+        return fn()
+    finally:
+        os.close(lfd)
+
+
 def issue_challenge() -> dict:
-    now = _now_utc()
-    now_ep = int(now.timestamp())
-    data = _load_nonces()
-    active = _prune_nonces(data["nonces"], now_ep)
-    if len(active) >= MAX_NONCES:
-        # Evict oldest expiry to stay strictly bounded.
-        oldest = sorted(active.items(), key=lambda kv: kv[1]["expires_at"])[: len(active) - MAX_NONCES + 1]
-        for k, _ in oldest:
-            active.pop(k, None)
-    nonce = secrets.token_hex(32)
-    nonce_sha = hashlib.sha256(nonce.encode("ascii")).hexdigest()
-    exp_ep = now_ep + NONCE_TTL_SECONDS
-    active[nonce_sha] = {
-        "issued_at": now_ep,
-        "expires_at": exp_ep,
-        "used": False,
-    }
-    _atomic_write_json(_nonces_path(), {"schema_version": 1, "nonces": active}, mode=0o600)
-    return {
-        "schema": 1,
-        "nonce": nonce,
-        "expires_at": _fmt_utc(dt.datetime.fromtimestamp(exp_ep, tz=dt.timezone.utc)),
-        "ttl_seconds": NONCE_TTL_SECONDS,
-    }
+    def _do() -> dict:
+        now = _now_utc()
+        now_ep = int(now.timestamp())
+        data = _load_nonces()
+        active = _prune_nonces(data["nonces"], now_ep)
+        if len(active) >= MAX_NONCES:
+            oldest = sorted(active.items(), key=lambda kv: kv[1]["expires_at"])[: len(active) - MAX_NONCES + 1]
+            for k, _ in oldest:
+                active.pop(k, None)
+        nonce = secrets.token_hex(32)
+        nonce_sha = hashlib.sha256(nonce.encode("ascii")).hexdigest()
+        exp_ep = now_ep + NONCE_TTL_SECONDS
+        active[nonce_sha] = {
+            "issued_at": now_ep,
+            "expires_at": exp_ep,
+            "used": False,
+        }
+        _atomic_write_json(_nonces_path(), {"schema_version": 1, "nonces": active}, mode=0o600)
+        return {
+            "schema": 1,
+            "nonce": nonce,
+            "expires_at": _fmt_utc(dt.datetime.fromtimestamp(exp_ep, tz=dt.timezone.utc)),
+            "ttl_seconds": NONCE_TTL_SECONDS,
+        }
+
+    return _with_nonce_lock(_do)
 
 
 def consume_nonce(nonce: str) -> str:
     if not isinstance(nonce, str) or not HEX64_RE.match(nonce):
         raise RecvError("invalid_nonce", 2)
-    now_ep = int(_now_utc().timestamp())
-    nonce_sha = hashlib.sha256(nonce.encode("ascii")).hexdigest()
-    data = _load_nonces()
-    active = _prune_nonces(data["nonces"], now_ep)
-    entry = active.get(nonce_sha)
-    if entry is None:
-        raise RecvError("nonce_unknown_or_expired", 2)
-    if entry.get("used"):
-        raise RecvError("nonce_replayed", 2)
-    entry["used"] = True
-    entry["used_at"] = now_ep
-    active[nonce_sha] = entry
-    _atomic_write_json(_nonces_path(), {"schema_version": 1, "nonces": active}, mode=0o600)
-    return nonce_sha
+
+    def _do() -> str:
+        now_ep = int(_now_utc().timestamp())
+        nonce_sha = hashlib.sha256(nonce.encode("ascii")).hexdigest()
+        data = _load_nonces()
+        active = _prune_nonces(data["nonces"], now_ep)
+        entry = active.get(nonce_sha)
+        if entry is None:
+            raise RecvError("nonce_unknown_or_expired", 2)
+        if entry.get("used"):
+            raise RecvError("nonce_replayed", 2)
+        entry["used"] = True
+        entry["used_at"] = now_ep
+        active[nonce_sha] = entry
+        _atomic_write_json(_nonces_path(), {"schema_version": 1, "nonces": active}, mode=0o600)
+        return nonce_sha
+
+    return _with_nonce_lock(_do)
 
 
 def load_verifier_pubkey(verifier_key_id: str) -> dict:
@@ -392,6 +411,7 @@ def submit_attestation(raw_bytes: bytes) -> dict:
     }
     if payload["kind"] == "archive_v2":
         common_params["attestation_id"] = att_key
+        common_params["legacy_source"] = bool(payload.get("legacy_source", False))
         common_params["archive"] = {
             "object_type": "offload_archive",
             "namespace": ns,

@@ -215,7 +215,11 @@ fn grants_hold_the_roles_of_the_table() {
         })
         .map(|(r, _)| *r)
         .collect();
-    assert_eq!(rsp_owners, ["lead", "prune_runner", "watch"], "record_service_pass");
+    assert_eq!(
+        rsp_owners,
+        ["lead", "prune_runner", "watch"],
+        "record_service_pass"
+    );
     let health_owners: Vec<&str> = held
         .iter()
         .filter(|(_, g)| {

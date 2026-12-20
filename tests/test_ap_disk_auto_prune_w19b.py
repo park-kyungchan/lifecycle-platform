@@ -208,6 +208,31 @@ class TestWave19BAutoPrune(unittest.TestCase):
         self.assertFalse(ok2)
         self.assertEqual(code2, "state_divergent")
 
+        # V2 attestation upgrades PG17 from verified -> restorable with attestation_id (allowed!).
+        pg_att = dict(pg_leg, state="restorable", attestation_id="att-v2-1")
+        ok3, _m3, code3 = self.mod.check_parity_with_legacy(log_leg, pg_att)
+        self.assertTrue(ok3)
+        self.assertIsNone(code3)
+
+    def test_search_all_reads_head_and_loader_loads_ap_archive(self):
+        ap_mod = self.mod._load_ap_archive_module()
+        self.assertTrue(hasattr(ap_mod, "parse_openpgp_ciphertext"))
+        self.mod._ONT_FN = lambda args, body: (0, {
+            "status": "ok",
+            "result": {
+                "objects": [{
+                    "id": {"object_type": "offload_archive", "namespace": {}, "native_key": "a1"},
+                    "title": "evals-gt7d",
+                    "head": {"revision": "rev-42", "fields": {"state": {"value": "verified"}}},
+                }],
+                "continuation": None,
+            },
+        })
+        rows = self.mod._search_all("offload_archive")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["state"], "verified")
+        self.assertEqual(rows[0]["_revision"], "rev-42")
+
     def test_denylist_blocks_forged_manifest_targeting_protected_dir(self):
         target = self.prot_dir / "precious.txt"
         target.write_text("keep me", encoding="utf-8")

@@ -37,6 +37,9 @@ fn work58_archive_class_kind_enum_contract() {
         "ont-v2-frozen",
         "pg-hot-dumps-old",
     ] {
-        assert!(got.contains(&expected), "missing archive_class_kind {expected}");
+        assert!(
+            got.contains(&expected),
+            "missing archive_class_kind {expected}"
+        );
     }
 }

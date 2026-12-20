@@ -4056,6 +4056,11 @@
      "required": false,
      "max_bytes": 128,
      "description": "restore_attestation native key proving V2 Local PC decryption of this archive."
+    },
+    "legacy_v2_only": {
+     "type": "boolean",
+     "required": false,
+     "description": "True when pre-19A archive metadata was populated via V2 attestation (MF-1); blocks V1 reuse."
     }
    }
   },
@@ -4294,6 +4299,11 @@
      },
      "required": true,
      "description": "Store-stamped receipt time ($now), authoritative for canary TTL checks (MF-2, T5)."
+    },
+    "legacy_source": {
+     "type": "boolean",
+     "required": false,
+     "description": "True when source archive lacked pre-19A ciphertext metadata; never counts as V1 pipeline proof (MF-1/MF-2)."
     }
    }
   }
@@ -19896,7 +19906,7 @@
     },
     {
      "code": "policy_grant_word_invalid",
-     "message": "grant requires an unused granted standing_policy_grant owner_word matching ap-archive:policy:<policy_id>:<scope_digest>",
+     "message": "grant requires an unused granted standing_policy_grant owner_word matching the store-computed canonical policy target",
      "all": [
       {
        "exists": "$owner_word"
@@ -19922,8 +19932,16 @@
          "fn": "sql_policy_word_target",
          "args": {
           "policy_id": "$policy_id",
-          "scope_digest": "$scope_digest",
+          "classes": "$classes",
           "verification_profile": "$verification_profile",
+          "grace_days": "$grace_days",
+          "max_bytes_per_cycle": "$max_bytes_per_cycle",
+          "max_bytes_per_day": "$max_bytes_per_day",
+          "max_files_per_cycle": "$max_files_per_cycle",
+          "canary_max_age_days": "$canary_max_age_days",
+          "allowed_recipient_keyids": "$allowed_recipient_keyids",
+          "min_dry_run_passes": "$min_dry_run_passes",
+          "expires_at": "$expires_at",
           "phase": "grant"
          }
         },
@@ -20050,6 +20068,7 @@
         {
          "fn": "sql_policy_burnin_ready",
          "args": {
+          "policy_id": "$policy_id",
           "granted_at": "$policy.granted_at",
           "min_passes": "$policy.min_dry_run_passes"
          }
@@ -20087,8 +20106,16 @@
          "fn": "sql_policy_word_target",
          "args": {
           "policy_id": "$policy_id",
-          "scope_digest": "$policy.scope_digest",
+          "classes": "$policy.classes",
           "verification_profile": "$policy.verification_profile",
+          "grace_days": "$policy.grace_days",
+          "max_bytes_per_cycle": "$policy.max_bytes_per_cycle",
+          "max_bytes_per_day": "$policy.max_bytes_per_day",
+          "max_files_per_cycle": "$policy.max_files_per_cycle",
+          "canary_max_age_days": "$policy.canary_max_age_days",
+          "allowed_recipient_keyids": "$policy.allowed_recipient_keyids",
+          "min_dry_run_passes": "$policy.min_dry_run_passes",
+          "expires_at": "$policy.expires_at",
           "phase": "enforce"
          }
         },
@@ -20256,6 +20283,10 @@
      "type": "string",
      "required": true,
      "max_bytes": 128
+    },
+    "legacy_source": {
+     "type": "boolean",
+     "required": true
     }
    },
    "submission_criteria": [
@@ -20376,6 +20407,27 @@
        ]
       }
      ]
+    },
+    {
+     "code": "attestation_legacy_flag_invalid",
+     "message": "legacy_source must match store legacy status of archive (cannot launder pre-19A archive into V1 proof)",
+     "all": [
+      {
+       "present": "$archive.word_target"
+      },
+      {
+       "eq": [
+        {
+         "fn": "sql_legacy_flag_ok",
+         "args": {
+          "archive_word_target": "$archive.word_target",
+          "legacy_source": "$legacy_source"
+         }
+        },
+        1
+       ]
+      }
+     ]
     }
    ],
    "rules": [
@@ -20394,7 +20446,8 @@
       "nonce_sha256": "$nonce_sha256",
       "signature": "$signature",
       "verified_at": "$verified_at",
-      "recorded_at": "$now"
+      "recorded_at": "$now",
+      "legacy_source": "$legacy_source"
      }
     },
     {
@@ -20405,7 +20458,8 @@
       "ciphertext_sha256": "$ciphertext_sha256",
       "recipient_keyid": "$recipient_keyid",
       "pipeline_digest": "$pipeline_digest",
-      "updated_at": "$now"
+      "updated_at": "$now",
+      "legacy_v2_only": "$legacy_source"
      }
     }
    ]
@@ -22048,7 +22102,7 @@
    },
    "returns": "string",
    "answer_bytes": 128,
-   "sql": "SELECT CASE WHEN (SELECT count(*) FROM json_each(:classes)) = 0 THEN 'empty_classes' WHEN :verification_profile = 'v1_ciphertext_proof' AND EXISTS (SELECT 1 FROM json_each(:classes) AS c WHERE c.value IN ('ont-v2-frozen', 'task-dirs', 'corpus-releases-old', 'session-records', 'codex-homes', 'deliver-reviews-gt7d')) THEN 'class_a_requires_v2' WHEN :verification_profile = 'v1_ciphertext_proof' AND :grace_days < 7 THEN 'v1_grace_too_short' WHEN :grace_days < 0 THEN 'grace_negative' WHEN :max_bytes_per_cycle <= 0 OR :max_bytes_per_cycle > 5368709120 THEN 'bytes_cycle_out_of_bounds' WHEN :max_bytes_per_day <= 0 OR :max_bytes_per_day > 10737418240 OR :max_bytes_per_day < :max_bytes_per_cycle THEN 'bytes_day_out_of_bounds' WHEN :max_files_per_cycle <= 0 OR :max_files_per_cycle > 50000 THEN 'files_cycle_out_of_bounds' WHEN :canary_max_age_days <= 0 OR :canary_max_age_days > 30 THEN 'canary_age_out_of_bounds' WHEN (SELECT count(*) FROM json_each(:allowed_recipient_keyids)) = 0 THEN 'empty_keyids' WHEN EXISTS (SELECT 1 FROM json_each(:allowed_recipient_keyids) AS k WHERE k.value = '0000000000000000') THEN 'wildcard_keyid' ELSE 'ok' END"
+   "sql": "SELECT CASE WHEN (SELECT count(*) FROM json_each(:classes)) = 0 THEN 'empty_classes' WHEN EXISTS (SELECT 1 FROM json_each(:classes) AS c WHERE c.value IN ('codex-homes', 'deliver-reviews-gt7d')) THEN 'upload_only_class' WHEN :verification_profile = 'v1_ciphertext_proof' AND EXISTS (SELECT 1 FROM json_each(:classes) AS c WHERE c.value IN ('ont-v2-frozen', 'task-dirs', 'corpus-releases-old', 'session-records', 'codex-homes', 'deliver-reviews-gt7d')) THEN 'class_a_requires_v2' WHEN :verification_profile = 'v1_ciphertext_proof' AND :grace_days < 7 THEN 'v1_grace_too_short' WHEN :grace_days < 0 THEN 'grace_negative' WHEN :max_bytes_per_cycle <= 0 OR :max_bytes_per_cycle > 5368709120 THEN 'bytes_cycle_out_of_bounds' WHEN :max_bytes_per_day <= 0 OR :max_bytes_per_day > 10737418240 OR :max_bytes_per_day < :max_bytes_per_cycle THEN 'bytes_day_out_of_bounds' WHEN :max_files_per_cycle <= 0 OR :max_files_per_cycle > 50000 THEN 'files_cycle_out_of_bounds' WHEN :canary_max_age_days <= 0 OR :canary_max_age_days > 30 THEN 'canary_age_out_of_bounds' WHEN (SELECT count(*) FROM json_each(:allowed_recipient_keyids)) = 0 THEN 'empty_keyids' WHEN EXISTS (SELECT 1 FROM json_each(:allowed_recipient_keyids) AS k WHERE k.value = '0000000000000000') THEN 'wildcard_keyid' ELSE 'ok' END"
   },
   "sql_policy_expiry_valid": {
    "kind": "sql",
@@ -22067,21 +22121,61 @@
   },
   "sql_policy_word_target": {
    "kind": "sql",
-   "description": "Compute canonical scope-bound owner_word.target for standing_policy_grant or standing_policy_enforce (:v1-r25-ack for V1).",
+   "description": "Compute canonical store-verified owner_word.target directly from all policy scope fields (MF-3; :v1-r25-ack for V1 enforce).",
    "parameters": {
     "policy_id": {
      "type": "string",
      "required": true
     },
-    "scope_digest": {
+    "classes": {
      "type": {
-      "value_type": "sha256_hex"
+      "array": {
+       "value_type": "archive_class_kind"
+      }
      },
      "required": true
     },
     "verification_profile": {
      "type": {
       "value_type": "prune_verification_profile"
+     },
+     "required": true
+    },
+    "grace_days": {
+     "type": "integer",
+     "required": true
+    },
+    "max_bytes_per_cycle": {
+     "type": "integer",
+     "required": true
+    },
+    "max_bytes_per_day": {
+     "type": "integer",
+     "required": true
+    },
+    "max_files_per_cycle": {
+     "type": "integer",
+     "required": true
+    },
+    "canary_max_age_days": {
+     "type": "integer",
+     "required": true
+    },
+    "allowed_recipient_keyids": {
+     "type": {
+      "array": {
+       "value_type": "keyid_16_hex"
+      }
+     },
+     "required": true
+    },
+    "min_dry_run_passes": {
+     "type": "integer",
+     "required": true
+    },
+    "expires_at": {
+     "type": {
+      "value_type": "utc_time"
      },
      "required": true
     },
@@ -22092,12 +22186,16 @@
    },
    "returns": "string",
    "answer_bytes": 300,
-   "sql": "SELECT 'ap-archive:policy:' || :policy_id || ':' || :scope_digest || CASE WHEN :phase = 'enforce' AND :verification_profile = 'v1_ciphertext_proof' THEN ':v1-r25-ack' ELSE '' END"
+   "sql": "SELECT 'ap-archive:policy:' || :policy_id || ':' || :verification_profile || ':' || CAST(:grace_days AS TEXT) || ':' || CAST(:max_bytes_per_cycle AS TEXT) || ':' || CAST(:max_bytes_per_day AS TEXT) || ':' || CAST(:max_files_per_cycle AS TEXT) || ':' || CAST(:canary_max_age_days AS TEXT) || ':' || CAST(:min_dry_run_passes AS TEXT) || ':' || :expires_at || ':' || coalesce((SELECT group_concat(c.value, ',') FROM (SELECT DISTINCT value FROM json_each(:classes) ORDER BY value ASC) AS c), '') || ':' || coalesce((SELECT group_concat(k.value, ',') FROM (SELECT DISTINCT upper(value) AS value FROM json_each(:allowed_recipient_keyids) ORDER BY value ASC) AS k), '') || CASE WHEN :phase = 'enforce' AND :verification_profile = 'v1_ciphertext_proof' THEN ':v1-r25-ack' ELSE '' END"
   },
   "sql_policy_burnin_ready": {
    "kind": "sql",
-   "description": "Return 1 when granted_at is >=72h before store :now and at least min_dry_run_passes ok service_pass records exist since granted_at.",
+   "description": "Return 1 when granted_at <= now-72h, zero failed/degraded passes since granted_at, and >= min_passes ok dry_run_eligible passes exist for policy_id (ended_at <= now).",
    "parameters": {
+    "policy_id": {
+     "type": "string",
+     "required": true
+    },
     "granted_at": {
      "type": {
       "value_type": "utc_time"
@@ -22111,7 +22209,7 @@
    },
    "returns": "integer",
    "answer_bytes": 32,
-   "sql": "SELECT CASE WHEN :granted_at <= (ont_day(CAST((:now - 259200) AS INTEGER)) || 'T' || substr(CAST(100 + ((CAST((:now - 259200) AS INTEGER) % 86400) / 3600) AS TEXT), 2, 2) || ':' || substr(CAST(100 + ((CAST((:now - 259200) AS INTEGER) % 3600) / 60) AS TEXT), 2, 2) || ':' || substr(CAST(100 + (CAST((:now - 259200) AS INTEGER) % 60) AS TEXT), 2, 2) || 'Z') AND :min_passes >= 1 AND (SELECT count(*) FROM object_service_pass AS sp WHERE sp.service = 'ap-disk-auto-prune.service' AND sp.outcome = 'ok' AND sp.started_at >= :granted_at) >= :min_passes THEN 1 ELSE 0 END"
+   "sql": "SELECT CASE WHEN :granted_at <= (ont_day(CAST((:now - 259200) AS INTEGER)) || 'T' || substr(CAST(100 + ((CAST((:now - 259200) AS INTEGER) % 86400) / 3600) AS TEXT), 2, 2) || ':' || substr(CAST(100 + ((CAST((:now - 259200) AS INTEGER) % 3600) / 60) AS TEXT), 2, 2) || ':' || substr(CAST(100 + (CAST((:now - 259200) AS INTEGER) % 60) AS TEXT), 2, 2) || 'Z') AND :min_passes >= 1 AND NOT EXISTS (SELECT 1 FROM object_service_pass AS bad WHERE bad.service = 'ap-disk-auto-prune.service' AND bad.outcome IN ('failed', 'degraded') AND bad.started_at >= :granted_at AND bad.ended_at <= (ont_day(CAST((:now) AS INTEGER)) || 'T' || substr(CAST(100 + ((CAST((:now) AS INTEGER) % 86400) / 3600) AS TEXT), 2, 2) || ':' || substr(CAST(100 + ((CAST((:now) AS INTEGER) % 3600) / 60) AS TEXT), 2, 2) || ':' || substr(CAST(100 + (CAST((:now) AS INTEGER) % 60) AS TEXT), 2, 2) || 'Z')) AND (SELECT count(*) FROM object_service_pass AS sp WHERE sp.service = 'ap-disk-auto-prune.service' AND sp.outcome = 'ok' AND sp.started_at >= :granted_at AND sp.ended_at <= (ont_day(CAST((:now) AS INTEGER)) || 'T' || substr(CAST(100 + ((CAST((:now) AS INTEGER) % 86400) / 3600) AS TEXT), 2, 2) || ':' || substr(CAST(100 + ((CAST((:now) AS INTEGER) % 3600) / 60) AS TEXT), 2, 2) || ':' || substr(CAST(100 + (CAST((:now) AS INTEGER) % 60) AS TEXT), 2, 2) || 'Z') AND EXISTS (SELECT 1 FROM json_each(sp.members) AS m WHERE json_extract(m.value, '$.member') = :policy_id AND json_extract(m.value, '$.reason_code') = 'dry_run_eligible')) >= :min_passes THEN 1 ELSE 0 END"
   },
   "sql_auto_prune_gate_ok": {
    "kind": "sql",
@@ -22132,7 +22230,7 @@
    },
    "returns": "string",
    "answer_bytes": 128,
-   "sql": "SELECT coalesce((SELECT CASE WHEN p.status != 'active' THEN 'policy_not_active' WHEN p.mode != 'enforce' THEN 'policy_not_enforced' WHEN p.expires_at <= (ont_day(CAST((:now) AS INTEGER)) || 'T' || substr(CAST(100 + ((CAST((:now) AS INTEGER) % 86400) / 3600) AS TEXT), 2, 2) || ':' || substr(CAST(100 + ((CAST((:now) AS INTEGER) % 3600) / 60) AS TEXT), 2, 2) || ':' || substr(CAST(100 + (CAST((:now) AS INTEGER) % 60) AS TEXT), 2, 2) || 'Z') THEN 'policy_expired' WHEN NOT EXISTS (SELECT 1 FROM json_each(p.classes) AS c WHERE c.value = a.archive_class) THEN 'class_not_in_policy' WHEN a.state NOT IN ('verified', 'restorable') THEN 'archive_state_invalid' WHEN a.verified_at IS NULL THEN 'verified_at_missing' WHEN a.verified_at > (ont_day(CAST((:now - (p.grace_days * 86400)) AS INTEGER)) || 'T' || substr(CAST(100 + ((CAST((:now - (p.grace_days * 86400)) AS INTEGER) % 86400) / 3600) AS TEXT), 2, 2) || ':' || substr(CAST(100 + ((CAST((:now - (p.grace_days * 86400)) AS INTEGER) % 3600) / 60) AS TEXT), 2, 2) || ':' || substr(CAST(100 + (CAST((:now - (p.grace_days * 86400)) AS INTEGER) % 60) AS TEXT), 2, 2) || 'Z') THEN 'grace_not_elapsed' WHEN :bytes_freed < 0 OR :bytes_freed > p.max_bytes_per_cycle THEN 'bytes_cycle_exceeded' WHEN (:bytes_freed + coalesce((SELECT sum(coalesce(x.bytes_freed, 0)) FROM object_offload_archive AS x WHERE x.state IN ('pruned', 'closed') AND x.prune_policy_id IS NOT NULL AND x.updated_at >= (ont_day(CAST((:now - 86400) AS INTEGER)) || 'T' || substr(CAST(100 + ((CAST((:now - 86400) AS INTEGER) % 86400) / 3600) AS TEXT), 2, 2) || ':' || substr(CAST(100 + ((CAST((:now - 86400) AS INTEGER) % 3600) / 60) AS TEXT), 2, 2) || ':' || substr(CAST(100 + (CAST((:now - 86400) AS INTEGER) % 60) AS TEXT), 2, 2) || 'Z')), 0)) > p.max_bytes_per_day THEN 'bytes_day_exceeded' WHEN EXISTS (SELECT 1 FROM object_hold AS h WHERE h.status = 'active' AND (h.subject IS NULL OR json_extract(h.subject, '$.object_type') = 'host' OR (json_extract(h.subject, '$.object_type') = 'offload_archive' AND json_extract(h.subject, '$.native_key') = a._key) )) THEN 'active_hold_blocks_prune' WHEN p.verification_profile = 'v2_pc_decrypt_attest' AND (a.state != 'restorable' OR a.attestation_id IS NULL OR NOT EXISTS (SELECT 1 FROM object_restore_attestation AS r WHERE r._key = a.attestation_id AND r.kind = 'archive_v2' AND json_extract(r.archive, '$.native_key') = a._key AND r.archive_class = a.archive_class AND r.manifest_sha256 = a.sha256 AND r.ciphertext_sha256 = a.ciphertext_sha256 AND r.recipient_keyid = a.recipient_keyid AND r.pipeline_digest = a.pipeline_digest AND EXISTS (SELECT 1 FROM json_each(p.allowed_recipient_keyids) AS k WHERE k.value = r.recipient_keyid))) THEN 'v2_attestation_missing' WHEN p.verification_profile = 'v1_ciphertext_proof' AND (a.ciphertext_sha256 IS NULL OR a.recipient_keyid IS NULL OR a.pipeline_digest IS NULL) THEN 'legacy_requires_v2' WHEN p.verification_profile = 'v1_ciphertext_proof' AND NOT EXISTS (SELECT 1 FROM json_each(p.allowed_recipient_keyids) AS k WHERE k.value = a.recipient_keyid) THEN 'recipient_keyid_denied' WHEN p.verification_profile = 'v1_ciphertext_proof' AND NOT EXISTS (SELECT 1 FROM object_restore_attestation AS r WHERE r.kind = 'archive_v2' AND r.archive_class = a.archive_class AND r.pipeline_digest = a.pipeline_digest) THEN 'pipeline_digest_unverified' WHEN p.verification_profile = 'v1_ciphertext_proof' AND NOT EXISTS (SELECT 1 FROM object_restore_attestation AS r WHERE r.recipient_keyid = a.recipient_keyid AND r.recorded_at >= (ont_day(CAST((:now - (p.canary_max_age_days * 86400)) AS INTEGER)) || 'T' || substr(CAST(100 + ((CAST((:now - (p.canary_max_age_days * 86400)) AS INTEGER) % 86400) / 3600) AS TEXT), 2, 2) || ':' || substr(CAST(100 + ((CAST((:now - (p.canary_max_age_days * 86400)) AS INTEGER) % 3600) / 60) AS TEXT), 2, 2) || ':' || substr(CAST(100 + (CAST((:now - (p.canary_max_age_days * 86400)) AS INTEGER) % 60) AS TEXT), 2, 2) || 'Z')) THEN 'canary_expired' ELSE 'ok' END FROM object_standing_prune_policy AS p JOIN object_offload_archive AS a ON a.word_target = :archive_word_target WHERE p._key = :policy_key), 'policy_or_archive_missing')"
+   "sql": "SELECT CASE WHEN (SELECT count(*) FROM object_offload_archive WHERE word_target = :archive_word_target) != 1 THEN 'archive_ambiguous' ELSE coalesce((SELECT CASE WHEN p.status != 'active' THEN 'policy_not_active' WHEN p.mode != 'enforce' THEN 'policy_not_enforced' WHEN p.expires_at <= (ont_day(CAST((:now) AS INTEGER)) || 'T' || substr(CAST(100 + ((CAST((:now) AS INTEGER) % 86400) / 3600) AS TEXT), 2, 2) || ':' || substr(CAST(100 + ((CAST((:now) AS INTEGER) % 3600) / 60) AS TEXT), 2, 2) || ':' || substr(CAST(100 + (CAST((:now) AS INTEGER) % 60) AS TEXT), 2, 2) || 'Z') THEN 'policy_expired' WHEN a.archive_class IN ('codex-homes', 'deliver-reviews-gt7d') THEN 'upload_only_class' WHEN NOT EXISTS (SELECT 1 FROM json_each(p.classes) AS c WHERE c.value = a.archive_class) THEN 'class_not_in_policy' WHEN a.state NOT IN ('verified', 'restorable') THEN 'archive_state_invalid' WHEN a.verified_at IS NULL THEN 'verified_at_missing' WHEN a.verified_at > (ont_day(CAST((:now - (p.grace_days * 86400)) AS INTEGER)) || 'T' || substr(CAST(100 + ((CAST((:now - (p.grace_days * 86400)) AS INTEGER) % 86400) / 3600) AS TEXT), 2, 2) || ':' || substr(CAST(100 + ((CAST((:now - (p.grace_days * 86400)) AS INTEGER) % 3600) / 60) AS TEXT), 2, 2) || ':' || substr(CAST(100 + (CAST((:now - (p.grace_days * 86400)) AS INTEGER) % 60) AS TEXT), 2, 2) || 'Z') THEN 'grace_not_elapsed' WHEN :bytes_freed < 0 OR :bytes_freed > p.max_bytes_per_cycle THEN 'bytes_cycle_exceeded' WHEN (:bytes_freed + coalesce((SELECT sum(coalesce(x.bytes_freed, 0)) FROM object_offload_archive AS x WHERE x.state IN ('pruned', 'closed') AND x.prune_policy_id IS NOT NULL AND x.updated_at >= (ont_day(CAST((:now - 86400) AS INTEGER)) || 'T' || substr(CAST(100 + ((CAST((:now - 86400) AS INTEGER) % 86400) / 3600) AS TEXT), 2, 2) || ':' || substr(CAST(100 + ((CAST((:now - 86400) AS INTEGER) % 3600) / 60) AS TEXT), 2, 2) || ':' || substr(CAST(100 + (CAST((:now - 86400) AS INTEGER) % 60) AS TEXT), 2, 2) || 'Z')), 0)) > p.max_bytes_per_day THEN 'bytes_day_exceeded' WHEN EXISTS (SELECT 1 FROM object_hold AS h WHERE h.status = 'active' AND (h.subject IS NULL OR json_extract(h.subject, '$.object_type') = 'host' OR (json_extract(h.subject, '$.object_type') = 'offload_archive' AND json_extract(h.subject, '$.native_key') = a._key) )) THEN 'active_hold_blocks_prune' WHEN p.verification_profile = 'v2_pc_decrypt_attest' AND (a.state != 'restorable' OR a.attestation_id IS NULL OR NOT EXISTS (SELECT 1 FROM object_restore_attestation AS r WHERE r._key = a.attestation_id AND r.kind = 'archive_v2' AND json_extract(r.archive, '$.native_key') = a._key AND r.archive_class = a.archive_class AND r.manifest_sha256 = a.sha256 AND r.ciphertext_sha256 = a.ciphertext_sha256 AND r.recipient_keyid = a.recipient_keyid AND r.pipeline_digest = a.pipeline_digest AND EXISTS (SELECT 1 FROM json_each(p.allowed_recipient_keyids) AS k WHERE k.value = r.recipient_keyid))) THEN 'v2_attestation_missing' WHEN p.verification_profile = 'v1_ciphertext_proof' AND (coalesce(a.legacy_v2_only, 0) = 1 OR a.ciphertext_sha256 IS NULL OR a.recipient_keyid IS NULL OR a.pipeline_digest IS NULL) THEN 'legacy_requires_v2' WHEN p.verification_profile = 'v1_ciphertext_proof' AND NOT EXISTS (SELECT 1 FROM json_each(p.allowed_recipient_keyids) AS k WHERE k.value = a.recipient_keyid) THEN 'recipient_keyid_denied' WHEN p.verification_profile = 'v1_ciphertext_proof' AND NOT EXISTS (SELECT 1 FROM object_restore_attestation AS r WHERE r.kind = 'archive_v2' AND coalesce(r.legacy_source, 0) = 0 AND r.archive_class = a.archive_class AND r.pipeline_digest = a.pipeline_digest) THEN 'pipeline_digest_unverified' WHEN p.verification_profile = 'v1_ciphertext_proof' AND NOT EXISTS (SELECT 1 FROM object_restore_attestation AS r WHERE r.recipient_keyid = a.recipient_keyid AND r.recorded_at >= (ont_day(CAST((:now - (p.canary_max_age_days * 86400)) AS INTEGER)) || 'T' || substr(CAST(100 + ((CAST((:now - (p.canary_max_age_days * 86400)) AS INTEGER) % 86400) / 3600) AS TEXT), 2, 2) || ':' || substr(CAST(100 + ((CAST((:now - (p.canary_max_age_days * 86400)) AS INTEGER) % 3600) / 60) AS TEXT), 2, 2) || ':' || substr(CAST(100 + (CAST((:now - (p.canary_max_age_days * 86400)) AS INTEGER) % 60) AS TEXT), 2, 2) || 'Z')) THEN 'canary_expired' ELSE 'ok' END FROM object_standing_prune_policy AS p JOIN object_offload_archive AS a ON a.word_target = :archive_word_target WHERE p._key = :policy_key ORDER BY a._key ASC LIMIT 1), 'policy_or_archive_missing') END"
   },
   "sql_attestation_fresh_for_class": {
    "kind": "sql",
@@ -22163,7 +22261,24 @@
    },
    "returns": "string",
    "answer_bytes": 64,
-   "sql": "SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM object_restore_attestation AS r WHERE r.kind = 'archive_v2' AND r.archive_class = :archive_class AND r.pipeline_digest = :pipeline_digest) THEN 'pipeline_digest_unverified' WHEN NOT EXISTS (SELECT 1 FROM object_restore_attestation AS r WHERE r.recipient_keyid = :recipient_keyid AND r.recorded_at >= (ont_day(CAST((:now - (:max_age_days * 86400)) AS INTEGER)) || 'T' || substr(CAST(100 + ((CAST((:now - (:max_age_days * 86400)) AS INTEGER) % 86400) / 3600) AS TEXT), 2, 2) || ':' || substr(CAST(100 + ((CAST((:now - (:max_age_days * 86400)) AS INTEGER) % 3600) / 60) AS TEXT), 2, 2) || ':' || substr(CAST(100 + (CAST((:now - (:max_age_days * 86400)) AS INTEGER) % 60) AS TEXT), 2, 2) || 'Z')) THEN 'canary_expired' ELSE 'ok' END"
+   "sql": "SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM object_restore_attestation AS r WHERE r.kind = 'archive_v2' AND coalesce(r.legacy_source, 0) = 0 AND r.archive_class = :archive_class AND r.pipeline_digest = :pipeline_digest) THEN 'pipeline_digest_unverified' WHEN NOT EXISTS (SELECT 1 FROM object_restore_attestation AS r WHERE r.recipient_keyid = :recipient_keyid AND r.recorded_at >= (ont_day(CAST((:now - (:max_age_days * 86400)) AS INTEGER)) || 'T' || substr(CAST(100 + ((CAST((:now - (:max_age_days * 86400)) AS INTEGER) % 86400) / 3600) AS TEXT), 2, 2) || ':' || substr(CAST(100 + ((CAST((:now - (:max_age_days * 86400)) AS INTEGER) % 3600) / 60) AS TEXT), 2, 2) || ':' || substr(CAST(100 + (CAST((:now - (:max_age_days * 86400)) AS INTEGER) % 60) AS TEXT), 2, 2) || 'Z')) THEN 'canary_expired' ELSE 'ok' END"
+  },
+  "sql_legacy_flag_ok": {
+   "kind": "sql",
+   "description": "Verify client-supplied legacy_source boolean matches store state of archive (MF-1/MF-2).",
+   "parameters": {
+    "archive_word_target": {
+     "type": "string",
+     "required": true
+    },
+    "legacy_source": {
+     "type": "boolean",
+     "required": true
+    }
+   },
+   "returns": "integer",
+   "answer_bytes": 32,
+   "sql": "SELECT CASE WHEN EXISTS (SELECT 1 FROM object_offload_archive AS a WHERE a.word_target = :archive_word_target AND ((a.ciphertext_sha256 IS NULL OR a.recipient_keyid IS NULL OR a.pipeline_digest IS NULL OR coalesce(a.legacy_v2_only, 0) = 1) = :legacy_source)) THEN 1 ELSE 0 END"
   }
  },
  "grants": [
@@ -22251,6 +22366,7 @@
     "sql_first_units_valid",
     "sql_forest_brief",
     "sql_handover_bytes",
+    "sql_legacy_flag_ok",
     "sql_list_size",
     "sql_list_widest",
     "sql_merge_clearance",
@@ -22457,6 +22573,7 @@
     "sql_first_units_valid",
     "sql_forest_brief",
     "sql_handover_bytes",
+    "sql_legacy_flag_ok",
     "sql_list_size",
     "sql_list_widest",
     "sql_merge_clearance",
@@ -22942,6 +23059,7 @@
     "sql_first_units_valid",
     "sql_forest_brief",
     "sql_handover_bytes",
+    "sql_legacy_flag_ok",
     "sql_list_size",
     "sql_list_widest",
     "sql_merge_clearance",

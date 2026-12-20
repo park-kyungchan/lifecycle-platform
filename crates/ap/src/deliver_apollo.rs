@@ -292,7 +292,7 @@ impl ConstraintCheck {
                     bypassable_by_rollback: false,
                 });
             } else if to_ver > from_ver {
-                if req.pre_migration_backup_ready == Some(false) {
+                if req.pre_migration_backup_ready != Some(true) {
                     blocking.push(BlockingConstraint {
                         kind: ConstraintKind::SchemaCompat,
                         code: "wave16_16_0b_backup_unready".to_owned(),
@@ -302,7 +302,7 @@ impl ConstraintCheck {
                         bypassable_by_rollback: false,
                     });
                 }
-                if req.pre_migration_hold_active == Some(false) {
+                if req.pre_migration_hold_active != Some(true) {
                     blocking.push(BlockingConstraint {
                         kind: ConstraintKind::SchemaFreeze,
                         code: "pre_migration_hold_missing".to_owned(),

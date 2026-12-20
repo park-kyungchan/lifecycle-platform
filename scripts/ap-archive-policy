@@ -28,6 +28,7 @@ def canonical_scope_digest(
     canary_max_age_days: int,
     allowed_recipient_keyids: list[str],
     expires_at: str,
+    min_dry_run_passes: int = 3,
 ) -> str:
     payload = {
         "allowed_recipient_keyids": sorted(k.upper() for k in allowed_recipient_keyids),
@@ -38,14 +39,34 @@ def canonical_scope_digest(
         "max_bytes_per_cycle": int(max_bytes_per_cycle),
         "max_bytes_per_day": int(max_bytes_per_day),
         "max_files_per_cycle": int(max_files_per_cycle),
+        "min_dry_run_passes": int(min_dry_run_passes),
         "verification_profile": verification_profile,
     }
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
 
 
-def expected_word_target(policy_id: str, scope_digest: str, verification_profile: str, phase: str) -> str:
-    base = f"ap-archive:policy:{policy_id}:{scope_digest}"
+def expected_word_target(
+    policy_id: str,
+    classes: list[str],
+    verification_profile: str,
+    grace_days: int,
+    max_bytes_per_cycle: int,
+    max_bytes_per_day: int,
+    max_files_per_cycle: int,
+    canary_max_age_days: int,
+    min_dry_run_passes: int,
+    expires_at: str,
+    allowed_recipient_keyids: list[str],
+    phase: str,
+) -> str:
+    cls_part = ",".join(sorted(set(classes)))
+    kid_part = ",".join(sorted({k.upper() for k in allowed_recipient_keyids}))
+    base = (
+        f"ap-archive:policy:{policy_id}:{verification_profile}:{int(grace_days)}:"
+        f"{int(max_bytes_per_cycle)}:{int(max_bytes_per_day)}:{int(max_files_per_cycle)}:"
+        f"{int(canary_max_age_days)}:{int(min_dry_run_passes)}:{expires_at}:{cls_part}:{kid_part}"
+    )
     if phase == "enforce" and verification_profile == "v1_ciphertext_proof":
         return f"{base}:v1-r25-ack"
     return base
@@ -119,13 +140,22 @@ def main(argv: list[str] | None = None) -> int:
         digest = canonical_scope_digest(
             classes, args.profile, args.max_bytes_cycle, args.max_bytes_day,
             args.max_files_cycle, args.grace_days, args.canary_max_age_days, keyids, args.expires_at,
+            args.min_dry_run_passes,
         )
         if args.dry_run_digest_only:
             print(json.dumps({
                 "policy_id": args.policy_id,
                 "scope_digest": digest,
-                "grant_word_target": expected_word_target(args.policy_id, digest, args.profile, "grant"),
-                "enforce_word_target": expected_word_target(args.policy_id, digest, args.profile, "enforce"),
+                "grant_word_target": expected_word_target(
+                    args.policy_id, classes, args.profile, args.grace_days,
+                    args.max_bytes_cycle, args.max_bytes_day, args.max_files_cycle,
+                    args.canary_max_age_days, args.min_dry_run_passes, args.expires_at, keyids, "grant",
+                ),
+                "enforce_word_target": expected_word_target(
+                    args.policy_id, classes, args.profile, args.grace_days,
+                    args.max_bytes_cycle, args.max_bytes_day, args.max_files_cycle,
+                    args.canary_max_age_days, args.min_dry_run_passes, args.expires_at, keyids, "enforce",
+                ),
             }, sort_keys=True))
             return 0
         rc, ans = _apply("grant_standing_prune_policy", f"grant-{args.policy_id}", {

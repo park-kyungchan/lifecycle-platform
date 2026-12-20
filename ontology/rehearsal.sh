@@ -1142,13 +1142,14 @@ def before_59(s):
     for k in ("keyid_16_hex", "prune_verification_profile", "standing_policy_status", "standing_policy_mode", "attestation_kind"):
         vt.pop(k, None)
     oa_props = out["object_types"]["offload_archive"]["properties"]
-    for k in ("ciphertext_sha256", "recipient_keyid", "pipeline_digest", "verified_at", "prune_policy_id", "attestation_id"):
+    for k in ("ciphertext_sha256", "recipient_keyid", "pipeline_digest", "verified_at", "prune_policy_id", "attestation_id", "legacy_v2_only"):
         oa_props.pop(k, None)
     out["object_types"].pop("standing_prune_policy", None)
     out["object_types"].pop("restore_attestation", None)
     for k in (
         "sql_policy_scope_valid", "sql_policy_expiry_valid", "sql_policy_word_target",
         "sql_policy_burnin_ready", "sql_auto_prune_gate_ok", "sql_attestation_fresh_for_class",
+        "sql_legacy_flag_ok",
     ):
         out["functions"].pop(k, None)
     for k in (
@@ -3004,30 +3005,55 @@ w59_must_refuse("grant_standing_prune_policy", "w59-pol-role", {
     "min_dry_run_passes": 2, "expires_at": utc(NOW + 30 * 86400), "owner_word": w_bad_scope,
 }, role="watch", want_code="not_granted")
 
-# Grant valid V1 policy in dry_run
-w_grant_v1 = w59_make_word("grant-v1", "standing_policy_grant", f"ap-archive:policy:{POLICY_V1_ID}:{SCOPE_V1}")
+# Grant valid V1 policy in dry_run using store-verified canonical policy target!
+def w59_pol_target(pid, classes, profile, grace, cyc, day, files, canary, min_p, exp, kids, phase):
+    base = (
+        f"ap-archive:policy:{pid}:{profile}:{grace}:{cyc}:{day}:{files}:{canary}:{min_p}:{exp}:"
+        f"{','.join(sorted(classes))}:{','.join(sorted(k.upper() for k in kids))}"
+    )
+    return base + (":v1-r25-ack" if phase == "enforce" and profile == "v1_ciphertext_proof" else "")
+
+T_POL_EXP = utc(NOW + 30 * 86400)
+w_grant_v1 = w59_make_word(
+    "grant-v1",
+    "standing_policy_grant",
+    w59_pol_target(POLICY_V1_ID, ["evals-gt7d"], "v1_ciphertext_proof", 7, 1048576, 2097152, 1000, 30, 2, T_POL_EXP, [KID_1], "grant"),
+)
+# Mutating a single policy parameter (max_bytes_per_cycle) MUST be refused by store-computed target!
+w59_must_refuse("grant_standing_prune_policy", "w59-pol-tampered", {
+    "policy": POLICY_V1, "policy_id": POLICY_V1_ID,
+    "classes": ["evals-gt7d"], "verification_profile": "v1_ciphertext_proof",
+    "grace_days": 7, "max_bytes_per_cycle": 2097152, "max_bytes_per_day": 2097152,
+    "max_files_per_cycle": 1000, "canary_max_age_days": 30,
+    "allowed_recipient_keyids": [KID_1], "scope_digest": SCOPE_V1,
+    "min_dry_run_passes": 2, "expires_at": T_POL_EXP, "owner_word": w_grant_v1,
+}, want_failed="policy_grant_word_invalid")
 w59_must_ok("grant_standing_prune_policy", "w59-pol-ok", {
     "policy": POLICY_V1, "policy_id": POLICY_V1_ID,
     "classes": ["evals-gt7d"], "verification_profile": "v1_ciphertext_proof",
     "grace_days": 7, "max_bytes_per_cycle": 1048576, "max_bytes_per_day": 2097152,
     "max_files_per_cycle": 1000, "canary_max_age_days": 30,
     "allowed_recipient_keyids": [KID_1], "scope_digest": SCOPE_V1,
-    "min_dry_run_passes": 2, "expires_at": utc(NOW + 30 * 86400), "owner_word": w_grant_v1,
+    "min_dry_run_passes": 2, "expires_at": T_POL_EXP, "owner_word": w_grant_v1,
 })
 
 # Promote without :v1-r25-ack or before 72h refused
-w_enf_noack = w59_make_word("enf-noack", "standing_policy_enforce", f"ap-archive:policy:{POLICY_V1_ID}:{SCOPE_V1}")
+w_enf_noack = w59_make_word(
+    "enf-noack",
+    "standing_policy_enforce",
+    w59_pol_target(POLICY_V1_ID, ["evals-gt7d"], "v1_ciphertext_proof", 7, 1048576, 2097152, 1000, 30, 2, T_POL_EXP, [KID_1], "grant"),
+)
 w59_must_refuse("promote_standing_prune_policy", "w59-prom-early", {
     "policy": POLICY_V1, "policy_id": POLICY_V1_ID, "owner_word": w_enf_noack,
 }, now=NOW + 3600, want_failed="policy_burnin_not_met")
 
-# Record 2 clean dry-run service passes for ap-disk-auto-prune.service
+# Record 2 clean policy-scoped dry-run service passes for ap-disk-auto-prune.service
 for idx in (1, 2):
     w59_must_ok("record_service_pass", f"w59-sp-{idx}", {
         "service": "ap-disk-auto-prune.service", "host": w59_host, "trigger": "manual",
         "started_at": utc(NOW + idx * 3600), "ended_at": utc(NOW + idx * 3600 + 5),
         "next_due_by": utc(NOW + idx * 3600 + 21600), "outcome": "ok",
-        "members": [{"member": "evals-gt7d", "member_result": "ok", "reason_code": "dry_run", "detail": "ok"}],
+        "members": [{"member": POLICY_V1_ID, "member_result": "ok", "reason_code": "dry_run_eligible", "detail": "ok"}],
     }, role="prune_runner", now=NOW + idx * 3600 + 5)
 
 # After 72h, missing :v1-r25-ack MUST still be refused!
@@ -3037,7 +3063,12 @@ w59_must_refuse("promote_standing_prune_policy", "w59-prom-noack", {
 }, now=T_PROM, want_failed="policy_enforce_word_invalid")
 
 # Promote with :v1-r25-ack succeeds!
-w_enf_ack = w59_make_word("enf-ack", "standing_policy_enforce", f"ap-archive:policy:{POLICY_V1_ID}:{SCOPE_V1}:v1-r25-ack", now=T_PROM)
+w_enf_ack = w59_make_word(
+    "enf-ack",
+    "standing_policy_enforce",
+    w59_pol_target(POLICY_V1_ID, ["evals-gt7d"], "v1_ciphertext_proof", 7, 1048576, 2097152, 1000, 30, 2, T_POL_EXP, [KID_1], "enforce"),
+    now=T_PROM,
+)
 w59_must_ok("promote_standing_prune_policy", "w59-prom-ok", {
     "policy": POLICY_V1, "policy_id": POLICY_V1_ID, "owner_word": w_enf_ack,
 }, now=T_PROM)
@@ -3093,14 +3124,40 @@ w59_must_refuse("auto_prune_offload_archive", "w59-ap-legacy-v1", {
     "archive": A_LEGACY, "policy": POLICY_V1, "policy_key": POLICY_V1_ID, "deleted": 1, "bytes_freed": 512,
 }, role="prune_runner", now=T_PRUNE, want_failed="auto_prune_gate_refused")
 
-# MF-1: attest_verifier records archive_v2 for A_LEGACY (populates legacy ciphertext_sha256/keyid/pipeline_digest & transitions to restorable!)
-w59_must_ok("record_restore_attestation", "w59-att-leg", {
-    "attestation": oid("restore_attestation", "att-v2-leg"),
-    "attestation_id": "att-v2-leg",
+# MF-1: attest_verifier records archive_v2 for A_LEGACY (legacy_source=True -> cannot launder into V1 proof!)
+w59_must_refuse("record_restore_attestation", "w59-att-leg-launder", {
+    "attestation": oid("restore_attestation", "att-v2-leg-bad"),
+    "attestation_id": "att-v2-leg-bad",
+    "legacy_source": False,
     "archive": A_LEGACY, "archive_class": "evals-gt7d", "pipeline_digest": PIPE_1,
     "manifest_sha256": SHA_M1, "ciphertext_sha256": SHA_CT1, "recipient_keyid": KID_1,
     "verifier_host": "pc", "verifier_key_id": "k1", "nonce_sha256": NONCE_1,
     "signature": "sig-v2", "verified_at": utc(T_PRUNE),
+}, role="attest_verifier", now=T_PRUNE, want_failed="attestation_legacy_flag_invalid")
+w59_must_ok("record_restore_attestation", "w59-att-leg", {
+    "attestation": oid("restore_attestation", "att-v2-leg"),
+    "attestation_id": "att-v2-leg",
+    "legacy_source": True,
+    "archive": A_LEGACY, "archive_class": "evals-gt7d", "pipeline_digest": PIPE_1,
+    "manifest_sha256": SHA_M1, "ciphertext_sha256": SHA_CT1, "recipient_keyid": KID_1,
+    "verifier_host": "pc", "verifier_key_id": "k1", "nonce_sha256": NONCE_1,
+    "signature": "sig-v2", "verified_at": utc(T_PRUNE),
+}, role="attest_verifier", now=T_PRUNE)
+
+# Still refused for A_NEW until a NON-LEGACY archive_v2 proves pipeline_digest!
+w59_must_refuse("auto_prune_offload_archive", "w59-ap-only-legacy-pipe", {
+    "archive": A_NEW, "policy": POLICY_V1, "policy_key": POLICY_V1_ID, "deleted": 1, "bytes_freed": 512,
+}, role="prune_runner", now=T_PRUNE, want_failed="auto_prune_gate_refused")
+
+# Record non-legacy archive_v2 for A_NEW (legacy_source=False) -> now V1 pipeline proof holds!
+w59_must_ok("record_restore_attestation", "w59-att-new", {
+    "attestation": oid("restore_attestation", "att-v2-new"),
+    "attestation_id": "att-v2-new",
+    "legacy_source": False,
+    "archive": A_NEW, "archive_class": "evals-gt7d", "pipeline_digest": PIPE_1,
+    "manifest_sha256": SHA_M1, "ciphertext_sha256": SHA_CT1, "recipient_keyid": KID_1,
+    "verifier_host": "pc", "verifier_key_id": "k1", "nonce_sha256": NONCE_1,
+    "signature": "sig-v2-new", "verified_at": utc(T_PRUNE),
 }, role="attest_verifier", now=T_PRUNE)
 
 # Before grace (T_PROM + 6d) still refused
