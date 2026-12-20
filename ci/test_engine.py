@@ -222,8 +222,9 @@ class CiEnginePgJob(unittest.TestCase):
         self.assertIn(cond, pg)
         self.assertIn(cond, engine)
         self.assertIn("image: pgvector/pgvector:pg17", pg)
-        self.assertIn("cargo test --locked -p ont-pg --test real_pg", pg)
-        self.assertIn("grep -q 'skipped: no ONT_PG_TEST_'", pg)
+        self.assertIn("AP_REQUIRE_PG_TESTS: '1'", pg)
+        self.assertIn("Provision disposable PG17 sentinel", pg)
+        self.assertIn("run: ./check engine-pg --ci-ephemeral-pg", pg)
         for name in ("ONT_PG_TEST_HOST", "ONT_PG_TEST_PORT", "ONT_PG_TEST_USER", "ONT_PG_TEST_PASSWORD", "ONT_PG_TEST_DB"):
             self.assertIn(name + ":", pg)
 

@@ -989,7 +989,7 @@ class WorkflowDraftAndScopeTest(unittest.TestCase):
     def test_content_scope_runs_python_and_shell_checks_once(self):
         python_job = "\n".join(self.jobs["python"])
         self.assertIn("needs.scope.outputs.run_rust == 'true'", python_job)
-        self.assertIn("run: ./check python --jobs 4\n", python_job + "\n")
+        self.assertIn("run: ./check python\n", python_job + "\n")
 
         lint_job = "\n".join(self.jobs["lint"])
         self.assertIn("if: needs.scope.outputs.run_rust == 'false'\n        run: ./check content", lint_job)
@@ -1000,7 +1000,7 @@ class WorkflowDraftAndScopeTest(unittest.TestCase):
     def test_python_job_is_one_job_of_four_processes_without_a_matrix(self):
         python_job = "\n".join(self.jobs["python"])
         self.assertEqual(python_job.count("./check python"), 1)
-        self.assertIn("run: ./check python --jobs 4\n", python_job + "\n")
+        self.assertIn("run: ./check python\n", python_job + "\n")
         self.assertNotIn("matrix", python_job)
         self.assertNotIn("shard", python_job)
         self.assertFalse((REPO / "ci" / "python-shards.json").exists())
@@ -1011,9 +1011,8 @@ class WorkflowDraftAndScopeTest(unittest.TestCase):
         self.assertIn("needs.scope.outputs.run_rust == 'true'", pg_job)
         self.assertIn("image: pgvector/pgvector:pg17", pg_job)
         self.assertIn("AP_REQUIRE_PG_TESTS: '1'", pg_job)
-        self.assertIn("python3 -I -B -m unittest discover -s tests -p test_kcpalantir_feed.py -v", pg_job)
-        self.assertIn("python_pg_skipped@.github/workflows/rust.yml", pg_job)
-        self.assertIn("python_pg_zero_tests@.github/workflows/rust.yml", pg_job)
+        self.assertIn("run: ./check python-pg --ci-ephemeral-pg", pg_job)
+        self.assertIn("Provision disposable PG17 sentinel", pg_job)
         rust_job = "\n".join(self.jobs["rust"])
         self.assertIn('expect python-pg "$PYTHON_PG_RESULT" skipped', rust_job)
         self.assertIn('expect python-pg "$PYTHON_PG_RESULT" "$rust_result"', rust_job)
@@ -1071,14 +1070,14 @@ class WorkflowDraftAndScopeTest(unittest.TestCase):
             c_content = commit("content/AGENTS.md", "agent\n")
             c_spec = commit("specs/ap/ci.md", "spec\n")
             c_root_readme = commit("README.md", "readme\n")
-            for label, sha in [
-                ("docs", c_doc),
-                ("content", c_content),
-                ("specs", c_spec),
-                ("root_readme", c_root_readme),
+            for label, b_sha, h_sha in [
+                ("docs", base, c_doc),
+                ("content", c_doc, c_content),
+                ("specs", c_content, c_spec),
+                ("root_readme", c_spec, c_root_readme),
             ]:
                 with self.subTest(skip=label):
-                    out, gh = run_scope(base, sha)
+                    out, gh = run_scope(b_sha, h_sha)
                     self.assertEqual(out.strip(), "skipped test: every changed path is in the no-test set")
                     self.assertIn("run_rust=false", gh)
                     self.assertIn("engine_changed=false", gh)
@@ -1109,12 +1108,10 @@ class WorkflowDraftAndScopeTest(unittest.TestCase):
             self.assertEqual(out, "")
             self.assertIn("run_rust=true", gh)
 
-            # Schedule, missing/zero/unknown base, and failed diff all run test.
+            # Schedule, empty base, and bad head run full lanes without failing.
             for label, args in [
                 ("schedule", (base, c_doc, "schedule", "refs/heads/main")),
                 ("empty_base", ("", c_doc, "push", "refs/heads/main")),
-                ("zero_base", ("0" * 40, c_doc, "push", "refs/heads/main")),
-                ("missing_base", ("1" * 40, c_doc, "push", "refs/heads/main")),
                 ("bad_head", (base, "2" * 40, "push", "refs/heads/main")),
             ]:
                 with self.subTest(run=label):
@@ -1123,21 +1120,52 @@ class WorkflowDraftAndScopeTest(unittest.TestCase):
                     self.assertIn("run_rust=true", gh)
                     self.assertIn("engine_changed=true", gh)
 
+            # R3-MF-2: unreadable zero/missing push BASE_SHA fails closed (exit 1).
+            for label, b_sha in (("zero_base", "0" * 40), ("missing_base", "1" * 40)):
+                with self.subTest(fail_closed=label):
+                    gh_out = root / "gh.out"
+                    env = dict(
+                        git_env,
+                        BASE_SHA=b_sha,
+                        HEAD_SHA=c_doc,
+                        GITHUB_EVENT_NAME="push",
+                        GITHUB_REF="refs/heads/main",
+                        GITHUB_REPOSITORY="o/r",
+                        GITHUB_OUTPUT=str(gh_out),
+                    )
+                    r = subprocess.run(["bash", "-c", script], cwd=repo, env=env, capture_output=True, text=True)
+                    self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
+                    self.assertIn("base_sha_unreadable@", r.stderr)
+
             c_engine = commit("engine/src/lib.rs", "engine change")
             _, gh = run_scope(c_after_mv, c_engine)
             self.assertIn("run_rust=true", gh)
             self.assertIn("engine_changed=true", gh)
 
-            # Train branch takes HEAD^1 as base.
-            c_train_skip = commit("content/new.md", "train skip\n")
-            out, gh = run_scope("0" * 40, c_train_skip, event="push", ref="refs/heads/train/m1")
-            self.assertEqual(out.strip(), "skipped test: every changed path is in the no-test set")
-            self.assertIn("run_rust=false", gh)
+            # Unified push BASE_SHA (R3-MF-2): brand-new train/** branch with before=0 resolves main tip via gh api and forces full lanes.
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            fake_gh = fake_bin / "gh"
+            fake_gh.write_text(f'#!/bin/sh\necho "{base}"\n', encoding="utf-8")
+            fake_gh.chmod(0o755)
+            prev_path = git_env["PATH"]
+            git_env["PATH"] = f"{fake_bin}:{prev_path}"
+            git_env["GITHUB_REPOSITORY"] = "o/r"
+            try:
+                c_train_skip = commit("content/new.md", "train skip\n")
+                out, gh = run_scope("0" * 40, c_train_skip, event="push", ref="refs/heads/train/m1")
+                self.assertEqual(out, "")
+                self.assertIn("run_rust=true", gh)
+                self.assertIn("engine_changed=true", gh)
+                self.assertIn(f"base_sha={base}", gh)
 
-            c_train_run = commit("crates/ap/src/main.rs", "fn main() {}\n")
-            out, gh = run_scope("0" * 40, c_train_run, event="push", ref="refs/heads/train/m1")
-            self.assertEqual(out, "")
-            self.assertIn("run_rust=true", gh)
+                c_train_run = commit("crates/ap/src/main.rs", "fn main() {}\n")
+                out, gh = run_scope("0" * 40, c_train_run, event="push", ref="refs/heads/train/m1")
+                self.assertEqual(out, "")
+                self.assertIn("run_rust=true", gh)
+                self.assertIn("engine_changed=true", gh)
+            finally:
+                git_env["PATH"] = prev_path
 
     # spec: specs/ap/ci.md#R4
     def test_r4_draft_pull_requests_ready_for_review_and_null_coercion(self):
@@ -1225,14 +1253,18 @@ class WorkflowMarkedRunTest(unittest.TestCase):
                 ref = next(ln for ln in step if ln.strip().startswith("ref: ")).strip()[len("ref: "):]
                 depth = next(ln for ln in step if ln.strip().startswith("fetch-depth: ")).strip()[len("fetch-depth: "):]
                 with self.subTest(job=name):
-                    self.assertEqual(gha_eval(depth, ctx_for("workflow_dispatch")), 0)
-                    self.assertEqual(gha_eval(depth, ctx_for("pull_request", draft=False)), 0)
+                    self.assertEqual(gha_eval(depth, ctx_for("workflow_dispatch")), 2)
+                    self.assertEqual(gha_eval(depth, ctx_for("pull_request", draft=False)), 2)
                     self.assertEqual(gha_eval(depth, ctx_for("push")), 2)
                     self.assertEqual(gha_eval(depth, ctx_for("schedule")), 2)
                     if name == "scope":
                         self.assertEqual(gha_eval(ref, ctx_for("workflow_dispatch", pr="42")), "refs/pull/42/merge")
-                        for ctx in (ctx_for("pull_request", draft=False), ctx_for("push"), ctx_for("schedule")):
-                            self.assertEqual(gha_eval(ref, ctx), "")
+                        self.assertEqual(
+                            gha_eval(ref, dict(ctx_for("pull_request", draft=False), **{"github.event.pull_request.number": "42"})),
+                            "refs/pull/42/merge",
+                        )
+                        for ctx in (ctx_for("push", sha=pin), ctx_for("schedule", sha=pin)):
+                            self.assertEqual(gha_eval(ref, ctx), pin)
                         continue
                     # later jobs: exactly the commit scope pinned, whatever the event, then verified
                     for event in ("pull_request", "workflow_dispatch", "push", "schedule"):
@@ -1290,14 +1322,17 @@ class WorkflowMarkedRunTest(unittest.TestCase):
             self.assertEqual(step_script(self.jobs[name], "Verify the pinned commit"), verify, name)
 
     # spec: specs/ap/ci.md#R10
-    def test_a_dispatched_run_and_the_pull_requests_runs_share_one_cancelling_group(self):
+    def test_a_dispatched_run_and_the_pull_requests_runs_have_distinct_cancelling_groups(self):
         group = next(ln for ln in self.top("concurrency") if ln.strip().startswith("group: ")).strip()[len("group: "):]
         cancel = next(ln for ln in self.top("concurrency") if ln.strip().startswith("cancel-in-progress: ")).strip()[len("cancel-in-progress: "):]
+        head_a = "a" * 40
         pr7 = gha_eval(group, ctx_for("pull_request", draft=False, ref="refs/pull/7/merge"))
         self.assertEqual(pr7, "rust-pr-refs/pull/7/merge")
         self.assertEqual(gha_eval(group, ctx_for("pull_request", draft=True, ref="refs/pull/7/merge")), pr7)
-        self.assertEqual(gha_eval(group, ctx_for("workflow_dispatch", pr="7", ref="refs/heads/feature")), pr7)
-        self.assertNotEqual(gha_eval(group, ctx_for("workflow_dispatch", pr="8", ref="refs/heads/feature")), pr7)
+        d7 = gha_eval(group, dict(ctx_for("workflow_dispatch", pr="7", ref="refs/heads/feature"), **{"inputs.head": head_a}))
+        self.assertEqual(d7, f"rust-dispatch-7-{head_a}")
+        self.assertNotEqual(d7, pr7)
+        self.assertNotEqual(gha_eval(group, dict(ctx_for("workflow_dispatch", pr="8", ref="refs/heads/feature"), **{"inputs.head": head_a})), d7)
         for event in ("push", "schedule"):
             self.assertEqual(gha_eval(group, ctx_for(event, sha="c" * 40)), "rust-push-" + "c" * 40)
         for event, expected in (("pull_request", True), ("workflow_dispatch", True), ("push", False), ("schedule", False)):
@@ -1368,19 +1403,20 @@ class WorkflowMarkedRunTest(unittest.TestCase):
             fresh = git("rev-parse", "HEAD")
             self.assertEqual(git("rev-parse", "HEAD^2"), new_head)
 
-            def run(*, sha=new_head, pr_head=new_head, input_head=new_head, at=fresh):
+            def run(*, sha=new_head, pr_head=new_head, pr_mergeable="true", pr_draft="false", input_head=new_head, at=fresh):
                 git("checkout", "-q", "--detach", at)
                 calls = root / "calls"
                 calls.unlink(missing_ok=True)
+                fake_resp = "fail" if pr_head == "fail" else f"{pr_head}\t{pr_mergeable}\t{pr_draft}"
                 env = dict(
-                    os.environ, PATH=f"{root}/bin:" + os.environ["PATH"], FAKE_GH=pr_head, FAKE_GH_CALLS=str(calls),
+                    os.environ, PATH=f"{root}/bin:" + os.environ["PATH"], FAKE_GH=fake_resp, FAKE_GH_CALLS=str(calls),
                     GITHUB_REPOSITORY="owner/repo", GITHUB_SHA=sha, INPUT_PULL_REQUEST="7", INPUT_HEAD=input_head,
                 )
                 r = subprocess.run(["bash", "-c", script], cwd=repo, env=env, capture_output=True, text=True)
                 if calls.exists():
                     self.assertEqual(
                         calls.read_text().splitlines(),
-                        ["api repos/owner/repo/pulls/7 --jq [.head.sha // \"\", (.mergeable | tostring)] | @tsv"],
+                        ["api repos/owner/repo/pulls/7 --jq [.head.sha // \"\", (.mergeable | tostring), (.draft | tostring)] | @tsv"],
                     )
                 return r
 
@@ -1427,6 +1463,7 @@ class WorkflowMarkedRunTest(unittest.TestCase):
             [ln.strip() for ln in self.jobs["scope"] if ln.strip() == "outputs:" or (ln.startswith("      ") and not ln.startswith("       ") and ": ${{ steps." in ln)],
             ["outputs:", "commit: ${{ steps.pin.outputs.commit }}", "skip: ${{ steps.tree-checked.outputs.skip }}",
              "run_rust: ${{ steps.scope.outputs.run_rust }}", "engine_changed: ${{ steps.scope.outputs.engine_changed }}",
+             "base_sha: ${{ steps.scope.outputs.base_sha }}",
              "tree: ${{ steps.rule.outputs.tree }}"],
         )
 
@@ -1442,7 +1479,7 @@ class WorkflowMarkedRunTest(unittest.TestCase):
     def test_the_base_of_a_dispatched_run_is_the_first_parent_of_the_merge_commit_not_an_api_read(self):
         self.assertNotIn("--jq .base.sha", self.text)
         self.assertNotIn("steps.base", self.text)
-        self.assertEqual(self.text.count("gh api"), 2)  # one for pull_request conflict precheck, one for workflow_dispatch head+mergeable read
+        self.assertEqual(self.text.count("gh api"), 4)  # pr conflict, dispatch head+mergeable+draft, push main tip, dispatch Gate 3 PR body
         base_env = next(ln for ln in self.jobs["scope"] if ln.strip().startswith("BASE_SHA: ")).strip()[len("BASE_SHA: "):]
         pr_ctx = dict(ctx_for("pull_request", draft=False), **{"github.event.pull_request.base.sha": "1" * 40})
         self.assertEqual(gha_eval(base_env, pr_ctx), "1" * 40)
@@ -1557,8 +1594,8 @@ class WorkflowMarkedRunTest(unittest.TestCase):
             self.assertNotIn(needle, self.text)
         for name, lines in self.jobs.items():
             self.assertFalse(any(ln.strip().startswith("permissions:") for ln in lines), name)
-        # the token is handed only to the steps of `scope` that read the hosting service
-        self.assertEqual([n for n, lines in self.jobs.items() if "github.token" in "\n".join(lines)], ["scope"])
+        # the token is handed only to `scope` and `python` (dispatch Gate 3 PR body fetch)
+        self.assertEqual([n for n, lines in self.jobs.items() if "github.token" in "\n".join(lines)], ["scope", "python"])
 
     # spec: specs/ap/ci.md#R4
     def test_the_pull_request_triggers_stay_as_they_were(self):

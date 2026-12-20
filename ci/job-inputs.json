@@ -94,7 +94,8 @@
       "lanes": [
         "run_lint",
         "run_python",
-        "run_python_pg"
+        "run_python_pg",
+        "run_rust_tests"
       ]
     },
     "ci_infra": {
