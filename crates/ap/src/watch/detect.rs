@@ -422,8 +422,22 @@ pub(crate) fn services(s: &mut impl System, now: u64) -> Reading {
             .cloned()
             .unwrap_or_default()
     };
+    let env = s.environment();
+    let store_dir = env
+        .iter()
+        .find(|(k, _)| k == "ONT_STORE_DIR")
+        .map(|(_, v)| v.as_str())
+        .unwrap_or(crate::orchestrate::DEFAULT_STORE_DIR);
+    let backend = crate::deliver::detect_store_backend(s, store_dir);
     for ((name, interval), (t, u)) in TIMERS.iter().zip(&names) {
         let (timer, service) = (of(t), of(u));
+        if matches!(
+            (*name, backend),
+            ("ap-store-archive", crate::deliver::StoreBackend::Pg)
+                | ("ap-pg-dump", crate::deliver::StoreBackend::Sqlite)
+        ) {
+            continue;
+        }
         if matches!(
             *name,
             "ap-work"

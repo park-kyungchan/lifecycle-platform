@@ -2088,7 +2088,7 @@ const WORK_PG_DOMAIN: PgDomainSpec = PgDomainSpec {
     reader_role: None,
 };
 
-fn detect_store_backend(s: &impl System, store_dir: &str) -> StoreBackend {
+pub(crate) fn detect_store_backend(s: &impl System, store_dir: &str) -> StoreBackend {
     let path = format!("{store_dir}/backend.json");
     match s.read(&path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {

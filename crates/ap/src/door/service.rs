@@ -7,7 +7,7 @@
 //! and minimal environment (`PATH`, `HOME`, `LANG`, `ONT_ROLE`, `ONT_AGENT`).
 use super::{
     Closing, DELIVER_CALL_MS, DELIVER_SERVICE, READ_WITHIN, Refusal, Req, TAG_END, TAG_ERR,
-    TAG_OUT, bind, cut, invalid, lock, name_ok, not_admitted, read_line, remove_socket,
+    TAG_OUT, bind_with_mode, cut, invalid, lock, name_ok, not_admitted, read_line, remove_socket,
 };
 use crate::check;
 use crate::host::{Failure, Reply, error, fail};
@@ -22,7 +22,7 @@ use std::{
     os::{
         fd::{AsRawFd, OwnedFd},
         unix::{
-            fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt},
+            fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
             net::{UnixListener, UnixStream},
             process::CommandExt,
         },
@@ -261,23 +261,7 @@ fn ensure_state_dir(dir: &Path) -> std::io::Result<()> {
 }
 
 fn bind_service_socket(path: &Path) -> std::io::Result<UnixListener> {
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_socket() {
-            remove_socket(path);
-        } else {
-            return Err(std::io::Error::new(
-                ErrorKind::AlreadyExists,
-                "socket path occupied by non-socket",
-            ));
-        }
-    }
-    let listener = bind(path)?;
-    if let Err(e) = fs::set_permissions(path, fs::Permissions::from_mode(0o666)) {
-        drop(listener);
-        remove_socket(path);
-        return Err(e);
-    }
-    Ok(listener)
+    bind_with_mode(path, Some(0o666), true)
 }
 
 fn minimal_host_env() -> Vec<(String, String)> {
