@@ -7966,6 +7966,61 @@ fn w15_sf_r2_5_terminal_failure_preserves_first_uninstalled_merge_at() {
             .is_some(),
         "terminal failure with installed_tip != target_tip must re-arm drift timestamp"
     );
+
+    // SF-R2-5 (Opus PR review): terminal build_error that already fetched target_tip (tip == C)
+    // must STILL re-arm drift timestamp!
+    let dir2 = TempDir::new("w15-term-drift-same-tip");
+    let orch2 = Orchestrator::with_store(dir2.path(), "/fake/sql-store");
+    orch2.upsert_rule(deliver_rule()).unwrap();
+    orch2.set_deliver_coalesce(Some(0)).unwrap();
+    let mut h2 = DeliverHost::new(Some(deliver_record(0, "current", None, json!({}))));
+    h2.merged_sha("u-fail-same-tip", TEST_SHA_C);
+    orch2.tick_with(&mut h2, t(t0)).unwrap();
+    h2.ended_id(
+        Some(deliver_record(
+            1,
+            "failed",
+            Some("build_error"),
+            json!({"by": "timer:22222222222222222222222222222222", "tip": TEST_SHA_C}),
+        )),
+        1,
+        Some("22222222222222222222222222222222"),
+    );
+    h2.store = vec![(true, applied_answer("applied"))].into();
+    orch2.tick_with(&mut h2, t(t0 + 20)).unwrap();
+    assert!(
+        orch2
+            .load_state()
+            .unwrap()
+            .first_uninstalled_merge_at
+            .is_some(),
+        "terminal failure with fetched tip == target_tip must still re-arm drift timestamp"
+    );
+
+    // Negative check: Success with non-40-hex merged_commit must NOT re-arm drift timestamp.
+    let dir3 = TempDir::new("w15-ok-non-sha");
+    let orch3 = Orchestrator::with_store(dir3.path(), "/fake/sql-store");
+    orch3.upsert_rule(deliver_rule()).unwrap();
+    orch3.set_deliver_coalesce(Some(0)).unwrap();
+    let mut h3 = DeliverHost::new(Some(deliver_record(0, "current", None, json!({}))));
+    h3.merged_sha("u-ok-short", "deadbeef");
+    orch3.tick_with(&mut h3, t(t0)).unwrap();
+    h3.ended_id(
+        Some(deliver_record(
+            1,
+            "installed",
+            None,
+            json!({"by": "timer:22222222222222222222222222222222", "tip": TEST_SHA_C}),
+        )),
+        0,
+        Some("22222222222222222222222222222222"),
+    );
+    orch3.tick_with(&mut h3, t(t0 + 20)).unwrap();
+    assert_eq!(
+        orch3.load_state().unwrap().first_uninstalled_merge_at,
+        None,
+        "successful delivery must not re-arm drift timestamp"
+    );
 }
 
 #[test]

@@ -199,8 +199,8 @@ jobs:
           fi
           echo "run_rust=$run_rust" >> "$GITHUB_OUTPUT"
           echo "engine_changed=$engine_changed" >> "$GITHUB_OUTPUT"
-          echo "base_sha=$BASE_SHA" >> "$GITHUB_OUTPUT"
-          echo "head_sha=$HEAD_SHA" >> "$GITHUB_OUTPUT"
+          echo "base_sha=${BASE_SHA:-}" >> "$GITHUB_OUTPUT"
+          echo "head_sha=${HEAD_SHA:-}" >> "$GITHUB_OUTPUT"
       - name: Shadow scope resolution (non-blocking)
         id: scope_shadow
         if: steps.tree-checked.outputs.skip != 'true'

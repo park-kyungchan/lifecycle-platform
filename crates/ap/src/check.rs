@@ -3525,10 +3525,9 @@ pub enum AppendOutcome {
 
 /// Validates strict W3C Trace Context v00 `TRACEPARENT` (`00-<32hex>-<16hex>-<2hex>`).
 /// Rejects non-`00` versions (including `ff`), uppercase hex, wrong length, all-zero trace-id
-/// or parent-id, whitespace, quotes, and shell metacharacters.
+/// or parent-id, leading/trailing/embedded whitespace, quotes, and shell metacharacters.
 pub fn parse_valid_w3c_traceparent(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    let bytes = trimmed.as_bytes();
+    let bytes = raw.as_bytes();
     if bytes.len() != 55 {
         return None;
     }
@@ -3548,7 +3547,7 @@ pub fn parse_valid_w3c_traceparent(raw: &str) -> Option<String> {
     if trace_id.iter().all(|&b| b == b'0') || parent_id.iter().all(|&b| b == b'0') {
         return None;
     }
-    Some(trimmed.to_owned())
+    Some(raw.to_owned())
 }
 
 /// Builds the POSIX environment prefix for the remote PC `bash -c` command (`check.rs:3195`).
@@ -3571,14 +3570,37 @@ pub fn format_pc_env_prefix(pc: &Pc, traceparent: Option<&str>) -> String {
 const CHECKS_LOCK_WAIT: Duration = Duration::from_secs(3);
 const CHECKS_LOCK_POLL: Duration = Duration::from_millis(10);
 
-fn acquire_checks_lock(lock_path: &Path) -> Result<File, std::io::Error> {
-    let file = OpenOptions::new()
+fn open_checks_lockfile(log_path: &Path, lock_path: &Path) -> Result<File, std::io::Error> {
+    // Open an existing lockfile read-only first so multi-user callers can flock without EACCES.
+    // Require a regular file so a blocking directory at `<path>.lock` triggers fail-open cleanly.
+    match OpenOptions::new().read(true).open(lock_path) {
+        Ok(f) => {
+            if !f.metadata()?.is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "lock path is not a regular file",
+                ));
+            }
+            return Ok(f);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    // Mirror the log file's mode when creating a new empty sidecar lockfile (default 0o600).
+    let mode = fs::metadata(log_path)
+        .map(|m| m.permissions().mode() & 0o666)
+        .unwrap_or(0o600);
+    OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .mode(0o600)
-        .open(lock_path)?;
+        .mode(mode)
+        .open(lock_path)
+}
+
+fn acquire_checks_lock(log_path: &Path, lock_path: &Path) -> Result<File, std::io::Error> {
+    let file = open_checks_lockfile(log_path, lock_path)?;
     let start = Instant::now();
     loop {
         match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
@@ -3609,8 +3631,8 @@ fn acquire_checks_lock(lock_path: &Path) -> Result<File, std::io::Error> {
 /// Lock-ordering invariant: serializes JSON into memory first, acquires `<path>.lock`, opens `path`
 /// with `O_APPEND`, writes the entire buffer with `write_all`, and drops the lock before returning.
 /// Broad fail-open (`SF-R2-6`): on ANY lockfile open or `flock` error (including `EACCES`, `ENOENT`,
-/// `EROFS`, `ENOLCK`, `EIO`, `EISDIR`, or 3s timeout), warns once per call to stderr and performs
-/// one unlocked `O_APPEND` `write_all`.
+/// `EROFS`, `ENOLCK`, `EIO`, `EISDIR`, or 3s timeout), performs one unlocked `O_APPEND` `write_all`
+/// and returns `Ok(AppendOutcome::FallbackUnlocked)`.
 pub fn append_check_record_to(
     path: &Path,
     record: &Value,
@@ -3623,12 +3645,9 @@ pub fn append_check_record_to(
     lock_os.push(".lock");
     let lock_path = PathBuf::from(lock_os);
 
-    let (lock_guard, outcome) = match acquire_checks_lock(&lock_path) {
+    let (lock_guard, outcome) = match acquire_checks_lock(path, &lock_path) {
         Ok(f) => (Some(f), AppendOutcome::Locked),
-        Err(err) => {
-            eprintln!("ap check: jsonl lock fallback ({err}); appending unlocked");
-            (None, AppendOutcome::FallbackUnlocked)
-        }
+        Err(_) => (None, AppendOutcome::FallbackUnlocked),
     };
 
     // A file made here is the caller's alone; one that exists keeps its mode and owner.
@@ -3648,10 +3667,18 @@ fn append(ctx: &Ctx, line: &Value) {
     let path = ctx
         .var("AP_CHECKS_LOG")
         .unwrap_or_else(|| DEFAULT_LOG.to_owned());
-    if append_check_record_to(Path::new(&path), line).is_err() {
-        ctx.say(&format!(
-            "check: the record could not be appended to {path}"
-        ));
+    match append_check_record_to(Path::new(&path), line) {
+        Ok(AppendOutcome::Locked) => {}
+        Ok(AppendOutcome::FallbackUnlocked) => {
+            ctx.say(&format!(
+                "check: jsonl lock fallback on {path}.lock; appended unlocked"
+            ));
+        }
+        Err(_) => {
+            ctx.say(&format!(
+                "check: the record could not be appended to {path}"
+            ));
+        }
     }
 }
 

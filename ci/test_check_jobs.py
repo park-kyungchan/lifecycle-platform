@@ -315,16 +315,20 @@ class CheckJobs(unittest.TestCase):
                     dst.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(src, dst)
             (tmp_repo / "tests").mkdir(exist_ok=True)
-            cp = subprocess.run(
-                ["bash", str(tmp_repo / "check"), "python", "--jobs", "1"],
-                cwd=tmp_repo,
-                capture_output=True,
-                text=True,
-                timeout=30,
-                env=ENV,
-            )
-            self.assertNotEqual(cp.returncode, 0, cp.stdout + cp.stderr)
-            self.assertIn("discovered 0 tests/test_*.py", cp.stderr)
+            for jobs in ("1", "4"):
+                with self.subTest(jobs=jobs):
+                    cp = subprocess.run(
+                        ["bash", str(tmp_repo / "check"), "python", "--jobs", jobs],
+                        cwd=tmp_repo,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                        env=ENV,
+                    )
+                    self.assertNotEqual(cp.returncode, 0, cp.stdout + cp.stderr)
+                    self.assertIn("discovered 0 tests/test_*.py", cp.stderr)
+                    self.assertNotIn("Ran ", cp.stdout + cp.stderr)
+                    self.assertNotIn("check: ok", cp.stdout)
 
 
 if __name__ == "__main__":

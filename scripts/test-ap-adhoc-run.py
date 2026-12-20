@@ -1496,6 +1496,7 @@ class ApAdhocRunWave11Test(unittest.TestCase):
             "  'TRACEPARENT': os.environ.get('TRACEPARENT'),\n"
             "  'TRACESTATE': os.environ.get('TRACESTATE'),\n"
             "  'tracestate': os.environ.get('tracestate'),\n"
+            "  'traceparent': os.environ.get('traceparent'),\n"
             "}))\n"
         )
         probe_agy.chmod(0o755)
@@ -1511,6 +1512,7 @@ class ApAdhocRunWave11Test(unittest.TestCase):
             env=self._env(
                 AP_ADHOC_AGY_BIN=str(probe_agy),
                 TRACEPARENT=inbound_tp,
+                traceparent="00-invalid-lowercase-header",
                 TRACESTATE="rojo=00f067aa0ba902b7",
                 tracestate="congo=t61rcWkgMzE",
             ),
@@ -1521,6 +1523,7 @@ class ApAdhocRunWave11Test(unittest.TestCase):
         self.assertEqual(child_env["AP_REQUEST_SKIP"], "1")
         self.assertIsNone(child_env["TRACESTATE"])
         self.assertIsNone(child_env["tracestate"])
+        self.assertIsNone(child_env["traceparent"])
         side = json.loads((self.runs / "tp-valid.run.json").read_text())
         self.assertEqual(side["trace_id"], "tp-valid")
         self.assertEqual(side["w3c_trace_id"], inbound_tid)

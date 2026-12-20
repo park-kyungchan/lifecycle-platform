@@ -269,7 +269,8 @@ def format_shadow_summary(result: dict, legacy: dict[str, bool], event_name: str
     for lane in LANE_UNIVERSE:
         rows.append(f"| `{lane}` | `{str(flags[lane]).lower()}` |")
     if result["unmapped_paths"]:
-        sample = ", ".join(f"`{p}`" for p in result["unmapped_paths"][:10])
+        safe = lambda s: s.replace("`", "\\`")
+        sample = ", ".join(f"`{safe(p)}`" for p in result["unmapped_paths"][:10])
         rows.append(f"\n- unmapped_paths (sample): {sample}")
     return "\n".join(rows) + "\n"
 

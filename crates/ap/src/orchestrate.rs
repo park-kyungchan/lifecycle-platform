@@ -4619,11 +4619,10 @@ fn poll_deliver_run(
         );
         counters.fallback_fired += 1;
     }
-    // SF-R2-5: On terminal delivery failure, never leave drift silently cleared while the target
-    // tip has not been installed; keep/re-arm first_uninstalled_merge_at so drift stays visible.
-    if term.tip.as_deref() != p.merged_commit.as_deref() || p.merged_commit.is_none() {
-        state.first_uninstalled_merge_at.get_or_insert(epoch);
-    }
+    // SF-R2-5: We are strictly inside the terminal-failure branch (after `p.terminal` is `Some`).
+    // Never leave drift silently cleared on a terminal failure — even if the failed build already
+    // fetched `target_tip` (`term.tip == p.merged_commit`) without installing it.
+    state.first_uninstalled_merge_at.get_or_insert(epoch);
     deliver_conclude(sys, state, &rule, p, epoch, ts, counters)
 }
 

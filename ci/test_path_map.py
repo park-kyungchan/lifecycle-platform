@@ -230,7 +230,10 @@ class ShadowPathMapTests(unittest.TestCase):
         self.assertTrue(resolver.posix_glob_match("content/skills/agy-print/scripts/agy-pick", "content/skills/**/scripts/**"))
         self.assertTrue(resolver.posix_glob_match("content/skills/scripts/helper.sh", "content/skills/**/scripts/**"))
         self.assertFalse(resolver.posix_glob_match("content/skills/lead/SKILL.md", "content/skills/**/scripts/**"))
-        # `?` matches single non-slash char.
+        # `?` matches single non-slash char; `*` does not cross `/`.
+        self.assertTrue(resolver.posix_glob_match("a.rs", "?.rs"))
+        self.assertFalse(resolver.posix_glob_match("ab.rs", "?.rs"))
+        self.assertFalse(resolver.posix_glob_match("/.rs", "?.rs"))
         self.assertTrue(resolver.posix_glob_match("rust-toolchain.toml", "rust-toolchain*"))
 
     def test_union_matching_docs_skip_and_unmapped_fail_closed(self):
@@ -307,7 +310,9 @@ class ShadowPathMapTests(unittest.TestCase):
         scope_text = "\n".join(self.jobs["scope"])
         idx = scope_text.find("id: scope_shadow")
         self.assertGreater(idx, 0)
-        shadow_block = scope_text[idx:]
+        rest = scope_text[idx:]
+        next_step = rest.find("\n      - name:")
+        shadow_block = rest[:next_step] if next_step != -1 else rest
         self.assertIn("continue-on-error: true", shadow_block)
         # F-2: proper bash exit-code capture, NEVER `if ! python3 ...; then rc=$?`.
         self.assertNotIn("if ! python3", shadow_block)
