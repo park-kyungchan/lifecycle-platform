@@ -1557,7 +1557,9 @@ fn r4_a_client_gone_mid_call_ends_it_and_leaves_no_process() {
     child.kill().unwrap();
     child.wait().unwrap();
     wait_for("the call's end", || !alive(&carrier));
-    wait_for("the line", || t.join("door.jsonl").exists());
+    wait_for("the line", || {
+        fs::read_to_string(t.join("door.jsonl")).is_ok_and(|s| s.ends_with('\n'))
+    });
     // What the fake PC still runs ends at its own bound (`specs/ap/check.md` R10); here, now.
     let _ = Command::new("kill").args(["-KILL", pid.trim()]).status();
     let (f, result) = running.finish();

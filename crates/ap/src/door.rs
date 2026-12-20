@@ -22,7 +22,7 @@ use std::{
     collections::HashMap,
     ffi::{OsStr, OsString},
     fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
     net::Shutdown,
     os::{
         fd::AsRawFd,
@@ -399,31 +399,192 @@ pub(crate) struct Door {
 }
 
 static TEMPORARY: AtomicU32 = AtomicU32::new(0);
+const STALE_TMP_PREFIX: &str = ".ap-door-tmp-";
+const STALE_TMP_AGE_SECS: u64 = 60;
+
+struct StageGuard {
+    parent: File,
+    stage_name: OsString,
+    stage_dir: Option<File>,
+    sock_name: &'static str,
+}
+impl Drop for StageGuard {
+    fn drop(&mut self) {
+        if let Some(sd) = self.stage_dir.take() {
+            let _ = rustix::fs::unlinkat(&sd, self.sock_name, rustix::fs::AtFlags::empty());
+        }
+        let _ = rustix::fs::unlinkat(
+            &self.parent,
+            &self.stage_name,
+            rustix::fs::AtFlags::REMOVEDIR,
+        );
+    }
+}
+
+fn random_hex8() -> std::io::Result<String> {
+    let mut buf = [0u8; 8];
+    File::open("/dev/urandom")?.read_exact(&mut buf)?;
+    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Nonblocking, length-aware stale-socket probe anchored to `dir` fd: opens `name` with
+/// `O_PATH | O_NOFOLLOW` (so even basenames > 108 B work via `/proc/self/fd/<fd>`) and connects on
+/// a `SOCK_NONBLOCK` stream socket. Returns `Ok(true)` ONLY on `ECONNREFUSED`.
+fn is_stale_socket_at(dir: &File, name: &OsStr) -> bool {
+    let Ok(fd) = rustix::fs::openat(
+        dir,
+        name,
+        rustix::fs::OFlags::PATH | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    ) else {
+        return false;
+    };
+    let Ok(sock) = rustix::net::socket_with(
+        rustix::net::AddressFamily::UNIX,
+        rustix::net::SocketType::STREAM,
+        rustix::net::SocketFlags::NONBLOCK | rustix::net::SocketFlags::CLOEXEC,
+        None,
+    ) else {
+        return false;
+    };
+    let addr_path = format!("/proc/self/fd/{}", fd.as_raw_fd());
+    let Ok(addr) = rustix::net::SocketAddrUnix::new(addr_path.as_bytes()) else {
+        return false;
+    };
+    matches!(
+        rustix::net::connect(&sock, &addr),
+        Err(rustix::io::Errno::CONNREFUSED)
+    )
+}
+
+fn clean_stale_tmps(dir: &File, parent: &Path) {
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with(STALE_TMP_PREFIX) {
+            continue;
+        }
+        let anchored = through(dir, &name);
+        let Ok(meta) = fs::symlink_metadata(&anchored) else {
+            continue;
+        };
+        if !meta.file_type().is_socket() {
+            continue;
+        }
+        let old = meta
+            .modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .is_some_and(|age| age.as_secs() > STALE_TMP_AGE_SECS);
+        if old && is_stale_socket_at(dir, &name) {
+            let _ = rustix::fs::unlinkat(dir, &name, rustix::fs::AtFlags::empty());
+        }
+    }
+}
+
 /// The address of `name` in the directory `dir` holds: `/proc/self/fd/<n>/<name>`.
 fn through(dir: &File, name: &OsStr) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd())).join(name)
 }
-/// Binds the socket at `path`, whatever its length (R1): a path a socket address cannot hold is
-/// reached through a descriptor of its directory, and a name too long even so is bound at a short
-/// name there and then linked to its own, which fails when that name is taken.
-fn bind(path: &Path) -> std::io::Result<UnixListener> {
-    if path.as_os_str().len() <= ADDRESS_MAX {
-        return UnixListener::bind(path);
-    }
+
+/// Binds a Unix socket atomically across all path lengths (R1, `UNIX_PATH_MAX = 108`):
+/// opens and locks the parent directory fd (`O_DIRECTORY | O_NOFOLLOW` + exclusive `flock`),
+/// validates parent permissions on that fd when `mode` is set, checks live/stale anchored to the
+/// fd, binds a random temp socket via `/proc/self/fd/<dir>/<temp>` (same FS, `< 108 B` even when
+/// `path > 108 B`), applies `mode` before publishing, then `linkat`s atomically (never `rename`).
+pub(crate) fn bind_with_mode(
+    path: &Path,
+    mode: Option<u32>,
+    unlink_stale: bool,
+) -> std::io::Result<UnixListener> {
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
-        return Err(std::io::ErrorKind::InvalidInput.into());
+        return Err(ErrorKind::InvalidInput.into());
     };
-    let dir = File::open(parent)?;
-    let short = through(&dir, name);
-    if short.as_os_str().len() <= ADDRESS_MAX {
-        return UnixListener::bind(short);
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let dir = OpenOptions::new()
+        .read(true)
+        .custom_flags((rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::NOFOLLOW).bits() as i32)
+        .open(parent)?;
+    // Serialize stale detection, unlink, temp bind, chmod, and linkat across concurrent binders.
+    rustix::fs::flock(&dir, rustix::fs::FlockOperation::LockExclusive)
+        .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;
+    if mode.is_some() {
+        let dir_mode = dir.metadata()?.permissions().mode();
+        if (dir_mode & 0o022) != 0 && (dir_mode & 0o1000) == 0 {
+            return Err(std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                "socket parent directory is group/world-writable without sticky bit",
+            ));
+        }
     }
+    let target_via_fd = through(&dir, name);
+    if let Ok(meta) = fs::symlink_metadata(&target_via_fd) {
+        if !meta.file_type().is_socket() {
+            return Err(std::io::Error::new(
+                ErrorKind::AlreadyExists,
+                "socket path occupied by non-socket",
+            ));
+        }
+        if !unlink_stale {
+            return Err(std::io::Error::new(
+                ErrorKind::AlreadyExists,
+                "socket path already exists",
+            ));
+        }
+        if is_stale_socket_at(&dir, name) {
+            let _ = rustix::fs::unlinkat(&dir, name, rustix::fs::AtFlags::empty());
+        } else {
+            return Err(std::io::Error::new(
+                ErrorKind::AlreadyExists,
+                "socket already listening",
+            ));
+        }
+    }
+    clean_stale_tmps(&dir, parent);
     let n = TEMPORARY.fetch_add(1, Ordering::SeqCst);
-    let temporary = format!(".ap-door.{}.{n}", std::process::id());
-    let listener = UnixListener::bind(through(&dir, OsStr::new(&temporary)))?;
-    let linked = fs::hard_link(parent.join(&temporary), path);
-    let _ = fs::remove_file(parent.join(&temporary));
-    linked.map(|()| listener)
+    let stage_name = format!("{STALE_TMP_PREFIX}dir-{}-{n}", random_hex8()?);
+    let stage_os = OsStr::new(&stage_name);
+    let parent_clone = dir.try_clone()?;
+    // Bind inside a private 0o700 staging directory so no other user can connect before chmod.
+    rustix::fs::mkdirat(&dir, stage_os, rustix::fs::Mode::from_raw_mode(0o700))
+        .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;
+    let mut guard = StageGuard {
+        parent: parent_clone,
+        stage_name: stage_os.to_os_string(),
+        stage_dir: None,
+        sock_name: "s",
+    };
+    let stage_fd = rustix::fs::openat(
+        &dir,
+        stage_os,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::DIRECTORY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;
+    let stage_file = File::from(stage_fd);
+    let stage_clone = stage_file.try_clone()?;
+    guard.stage_dir = Some(stage_clone);
+    let temp_via_fd = through(&stage_file, OsStr::new("s"));
+    let listener = UnixListener::bind(&temp_via_fd)?;
+    if let Some(m) = mode {
+        fs::set_permissions(&temp_via_fd, fs::Permissions::from_mode(m))?;
+    }
+    rustix::fs::linkat(&stage_file, "s", &dir, name, rustix::fs::AtFlags::empty())
+        .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;
+    Ok(listener)
 }
 /// Connects to the socket at `path`, whatever its length (R8).
 fn connect(path: &Path) -> std::io::Result<UnixStream> {
@@ -457,10 +618,8 @@ pub(crate) fn open(s: &impl System, stage: Stage, path: &str) -> std::io::Result
     let vars = Arc::new(s.environment());
     let policy = s.policy_file();
     let hooks = s.git_hooks();
-    let listener = bind(Path::new(path))?;
-    let ready = fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-        .and_then(|()| listener.set_nonblocking(true));
-    if let Err(e) = ready {
+    let listener = bind_with_mode(Path::new(path), Some(0o600), false)?;
+    if let Err(e) = listener.set_nonblocking(true) {
         drop(listener);
         remove_socket(Path::new(path));
         return Err(e);
@@ -2045,7 +2204,7 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
         _ => refuse("no_door", "AP_DOOR", 3),
     }
 }
-/// `ap hook pre-commit` (R10).
+
 pub fn hook_cli(argv: &[OsString]) -> ExitCode {
     if !matches!(argv, [word] if word == HOOK) {
         return refuse("usage", "args", 2);
@@ -2079,5 +2238,72 @@ pub fn hook_cli(argv: &[OsString]) -> ExitCode {
         Some(Closing::Exit(n)) => ExitCode::from(u8::try_from(n).unwrap_or(1)),
         Some(Closing::Refused(code, field)) => refuse(&code, &field, 2),
         _ => refuse("no_door", "AP_DOOR", 3),
+    }
+}
+
+#[cfg(test)]
+mod bind_tests {
+    use super::*;
+
+    #[test]
+    fn bind_with_mode_handles_long_socket_path_over_108_bytes() {
+        let base = std::env::temp_dir().join(format!(
+            "ap-door-long-{}-{}",
+            std::process::id(),
+            "x".repeat(95)
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
+        let sock = base.join("door-service.sock");
+        assert!(
+            sock.as_os_str().len() > 108,
+            "expected >108B path, got {}",
+            sock.as_os_str().len()
+        );
+        let listener = bind_with_mode(&sock, Some(0o600), true).unwrap();
+        let meta = fs::symlink_metadata(&sock).unwrap();
+        assert!(meta.file_type().is_socket());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        // Live socket at long path must be refused without overwriting.
+        let err = bind_with_mode(&sock, Some(0o600), true).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+        drop(listener);
+        // Stale socket at long path must be cleaned when unlink_stale is true.
+        let listener2 = bind_with_mode(&sock, Some(0o600), true).unwrap();
+        drop(listener2);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn bind_with_mode_reclaims_stale_oversized_basename() {
+        let dir = std::env::temp_dir().join(format!("ap-door-bigbase-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let big_name = format!("{}.sock", "b".repeat(120));
+        let sock = dir.join(&big_name);
+        let l1 = bind_with_mode(&sock, Some(0o600), true).unwrap();
+        let err = bind_with_mode(&sock, Some(0o600), true).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+        drop(l1);
+        let l2 = bind_with_mode(&sock, Some(0o600), true).unwrap();
+        drop(l2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bind_with_mode_refuses_world_writable_non_sticky_parent() {
+        let dir = std::env::temp_dir().join(format!("ap-door-ww-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
+        let sock = dir.join("s.sock");
+        let err = bind_with_mode(&sock, Some(0o666), true).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o775)).unwrap();
+        let err_g = bind_with_mode(&sock, Some(0o666), true).unwrap_err();
+        assert_eq!(err_g.kind(), ErrorKind::PermissionDenied);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

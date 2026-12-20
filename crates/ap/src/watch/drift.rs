@@ -58,15 +58,102 @@ fn is_blob(s: &mut impl System, commit: &str, dest: &str) -> Result<bool, String
     Ok(reply.success && String::from_utf8_lossy(&reply.stdout).trim() == "blob")
 }
 
+/// Drift families deferred into `Read.unknown` while `ap-deliver.service` is actively rolling out.
+/// Explicitly excludes `"drift cloud"`, which `ap-deliver` does not mutate.
+pub(crate) const DELIVER_DEFERRED_DRIFT_FAMILIES: &[&str] = &["drift", "drift pc ont", "inventory"];
+/// Upper bound (seconds) on deferring drift during an active `ap-deliver.service` oneshot rollout
+/// (strictly below `TimeoutStartSec=3600`).
+pub(crate) const DEPLOY_DRIFT_GRACE_SECS: u64 = 1_800;
+
+fn parse_u64_prop(block: &str, key: &str) -> Option<u64> {
+    block
+        .lines()
+        .find_map(|l| l.strip_prefix(key).and_then(|v| v.strip_prefix('=')))
+        .and_then(|v| v.trim().parse::<u64>().ok())
+}
+
+fn parse_str_prop<'a>(block: &'a str, key: &str) -> Option<&'a str> {
+    block
+        .lines()
+        .find_map(|l| l.strip_prefix(key).and_then(|v| v.strip_prefix('=')))
+        .map(str::trim)
+}
+
+/// Pure predicate deciding whether `ap-deliver.service` is genuinely in flight within the bounded
+/// monotonic grace window. Fails safe (`false`) on any state other than `"activating"`, missing or
+/// zero timestamps, backward clock jump, or elapsed duration past `DEPLOY_DRIFT_GRACE_SECS`.
+pub(crate) fn is_deliver_in_flight(
+    active_state: &str,
+    inactive_exit_mono_us: Option<u64>,
+    exec_main_start_mono_us: Option<u64>,
+    now_mono_us: u64,
+) -> bool {
+    if active_state != "activating" {
+        return false;
+    }
+    let Some(start_us) = inactive_exit_mono_us
+        .filter(|&v| v > 0)
+        .or_else(|| exec_main_start_mono_us.filter(|&v| v > 0))
+    else {
+        return false;
+    };
+    now_mono_us >= start_us && (now_mono_us - start_us) <= DEPLOY_DRIFT_GRACE_SECS * 1_000_000
+}
+
+fn monotonic_now_us() -> Option<u64> {
+    let ts = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    let secs = u64::try_from(ts.tv_sec).ok()?;
+    let nsecs = u64::try_from(ts.tv_nsec).ok()?;
+    secs.checked_mul(1_000_000)?.checked_add(nsecs / 1_000)
+}
+
+fn deliver_in_flight(s: &mut impl System) -> bool {
+    let Ok(out) = output(
+        s,
+        "systemctl",
+        &[
+            "show",
+            "ap-deliver.service",
+            "-p",
+            "ActiveState",
+            "-p",
+            "SubState",
+            "-p",
+            "InactiveExitTimestampMonotonic",
+            "-p",
+            "ExecMainStartTimestampMonotonic",
+        ],
+    ) else {
+        return false;
+    };
+    let Some(active) = parse_str_prop(&out, "ActiveState") else {
+        return false;
+    };
+    let inactive_exit = parse_u64_prop(&out, "InactiveExitTimestampMonotonic");
+    let exec_main_start = parse_u64_prop(&out, "ExecMainStartTimestampMonotonic");
+    let Some(now_us) = monotonic_now_us() else {
+        return false;
+    };
+    is_deliver_in_flight(active, inactive_exit, exec_main_start, now_us)
+}
+
 /// `drift` (R20, R27 to R29, R33): compares host files against the inventory, unit files and
 /// configuration files at the installed commit K, and the PC checks account's `ont` binary.
 pub(crate) fn detect(s: &mut impl System, policy: &Result<Option<Value>, String>) -> Reading {
-    let k = installed_commit(s)?;
     let mut r = Read::default();
+    if deliver_in_flight(s) {
+        for fam in DELIVER_DEFERRED_DRIFT_FAMILIES {
+            r.unknown.push((*fam).to_owned());
+        }
+        let k = installed_commit(s)?;
+        pc_ont(s, &mut r, policy, &k, true)?;
+        return Ok(r);
+    }
+    let k = installed_commit(s)?;
     inventory(s, &mut r, &k)?;
     units(s, &mut r, &k)?;
     configuration(s, &mut r, &k)?;
-    pc_ont(s, &mut r, policy, &k)?;
+    pc_ont(s, &mut r, policy, &k, false)?;
     Ok(r)
 }
 /// R27: the rows of `host/deployments/host-artifacts.json` at K, each host file against its digest;
@@ -283,6 +370,7 @@ fn pc_ont(
     r: &mut Read,
     policy: &Result<Option<Value>, String>,
     k: &str,
+    cloud_only: bool,
 ) -> Result<(), String> {
     let Ok(Some(policy)) = policy else {
         r.unknown.push("drift cloud".into());
@@ -296,16 +384,18 @@ fn pc_ont(
             return Ok(());
         }
     };
-    remote_ont(
-        s,
-        r,
-        k,
-        "pc",
-        "PC",
-        &hosts.pc.ssh,
-        "/pc/bin",
-        "drift pc ont",
-    )?;
+    if !cloud_only {
+        remote_ont(
+            s,
+            r,
+            k,
+            "pc",
+            "PC",
+            &hosts.pc.ssh,
+            "/pc/bin",
+            "drift pc ont",
+        )?;
+    }
     if let Some(cloud) = &hosts.cloud {
         remote_ont(
             s,
@@ -422,4 +512,58 @@ fn remote_ont(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deferred_drift_families_match_registry_and_exclude_cloud() {
+        let mut registered = crate::watch::families("drift");
+        registered.sort();
+        let mut expected: Vec<String> = DELIVER_DEFERRED_DRIFT_FAMILIES
+            .iter()
+            .copied()
+            .chain(["drift cloud", "unreadable"])
+            .map(str::to_owned)
+            .collect();
+        expected.sort();
+        assert_eq!(
+            registered, expected,
+            "registered drift families must exactly equal deferred + drift cloud + unreadable"
+        );
+        assert!(
+            !DELIVER_DEFERRED_DRIFT_FAMILIES.contains(&"drift cloud"),
+            "drift cloud must not be deferred during ap-deliver.service"
+        );
+    }
+
+    #[test]
+    fn is_deliver_in_flight_cases() {
+        let now = 2_000_000_000u64;
+        let us = |secs_ago: u64| Some(now - secs_ago * 1_000_000);
+        assert!(is_deliver_in_flight("activating", us(120), Some(0), now));
+        assert!(is_deliver_in_flight("activating", us(1800), Some(0), now));
+        assert!(is_deliver_in_flight("activating", Some(0), us(90), now));
+        // 1800s + 1us must NOT defer (strict microsecond comparison, no integer truncation)
+        assert!(!is_deliver_in_flight(
+            "activating",
+            Some(now - 1_800_000_001),
+            Some(0),
+            now
+        ));
+        assert!(!is_deliver_in_flight("activating", us(1801), Some(0), now));
+        assert!(!is_deliver_in_flight("failed", us(30), us(30), now));
+        assert!(!is_deliver_in_flight("inactive", us(30), us(30), now));
+        assert!(!is_deliver_in_flight("active", us(30), us(30), now));
+        assert!(!is_deliver_in_flight("activating", Some(0), Some(0), now));
+        assert!(!is_deliver_in_flight("activating", None, None, now));
+        assert!(!is_deliver_in_flight(
+            "activating",
+            Some(now + 1_000_000),
+            None,
+            now
+        ));
+    }
 }

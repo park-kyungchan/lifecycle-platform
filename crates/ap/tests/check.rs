@@ -4029,7 +4029,10 @@ fn r10_r11_pc_cmd_timeout_buffer_and_term_trailer_never_reruns_locally() {
         .spawn()
         .unwrap();
     let wait_start = Instant::now();
-    while !marker.exists() && wait_start.elapsed() < Duration::from_secs(5) {
+    while !marker.exists() && wait_start.elapsed() < Duration::from_secs(10) {
+        if let Some(st) = child.try_wait().unwrap() {
+            panic!("pc.sh exited early ({st}) before reaching bwrap");
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
     assert!(marker.exists(), "pc.sh never reached bwrap");

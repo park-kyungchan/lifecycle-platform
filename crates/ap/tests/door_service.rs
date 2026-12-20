@@ -289,6 +289,9 @@ else:
     }
 
     fn start_daemon(&self) -> DaemonGuard {
+        let _ = fs::remove_file(&self.sock);
+        let stderr_path = self.root.join("daemon.stderr");
+        let stderr_file = fs::File::create(&stderr_path).unwrap();
         let path_env = format!(
             "{}:/usr/local/bin:/usr/bin:/bin",
             self.bin_dir.to_string_lossy()
@@ -316,18 +319,29 @@ else:
             .env("AP_DOOR", "/must/not/leak")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::from(stderr_file))
             .spawn()
             .unwrap();
-        let guard = DaemonGuard { child };
+        let mut guard = DaemonGuard { child };
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
+            if let Some(status) = guard.child.try_wait().unwrap() {
+                let stderr = fs::read_to_string(&stderr_path).unwrap_or_default();
+                panic!(
+                    "ap door serve exited early ({status}) before socket appeared at {:?}: {stderr}",
+                    self.sock
+                );
+            }
             if self.sock.exists() {
                 return guard;
             }
             thread::sleep(Duration::from_millis(20));
         }
-        panic!("ap door serve socket did not appear at {:?}", self.sock);
+        let stderr = fs::read_to_string(&stderr_path).unwrap_or_default();
+        panic!(
+            "ap door serve socket did not appear at {:?}: {stderr}",
+            self.sock
+        );
     }
 
     fn read_jsonl(path: &Path) -> Vec<Value> {
