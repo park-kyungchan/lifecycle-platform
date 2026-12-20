@@ -180,10 +180,15 @@ DISABLE_STRICT_RE = re.compile(r"\bset\s+(?:\+[euo]|-o\s+nopipefail|\+o\s+pipefa
 FORBIDDEN_META_RE = re.compile(r"([><|;&`]|<\(|>\(|\$\()")
 
 
+_NON_LF_LINE_SEPS = ("\r", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029")
+
+
 def _strip_comments(run: str) -> list[str]:
+    if any(ch in run for ch in _NON_LF_LINE_SEPS):
+        raise AssertionError("non-LF line separator forbidden in run script")
     return [
         ln.strip()
-        for ln in run.splitlines()
+        for ln in run.split("\n")
         if ln.strip() and not ln.strip().startswith("#")
     ]
 
@@ -571,6 +576,16 @@ class ThinShimWorkflowTest(unittest.TestCase):
         setup["run"] += 'echo "$(cargo test --locked)"\n'
         with self.assertRaisesRegex(AssertionError, "canonical pinned executable lines"):
             validate_workflow(wf4, self.modes)
+
+    def test_rejects_unicode_line_separator_comment_bypass(self) -> None:
+        wf = self._clone()
+        g13 = next(s for s in wf["jobs"]["python"]["steps"] if s.get("name") == "Ontology Gates 1-3 (fail-closed)")
+        g13["run"] = g13["run"].replace(
+            "python3 -I -B ci/check-schema-use.py",
+            "# bypass\u2028python3 -I -B ci/check-schema-use.py",
+        )
+        with self.assertRaisesRegex(AssertionError, "non-LF line separator forbidden"):
+            validate_workflow(wf, self.modes)
 
     def test_rejects_sentinel_in_infra_job_and_uses_sentinel(self) -> None:
         wf = self._clone()
