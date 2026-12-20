@@ -47,6 +47,126 @@ ALLOWED_SETUP_STEP_NAMES = frozenset({
     "Install repository-pinned Rust",
     "Put the engine of the tree on PATH",
 })
+CANONICAL_SENTINEL_LINES = (
+    "set -euo pipefail",
+    'for v in $(compgen -e PG || true); do unset "$v"; done',
+    "if ! command -v psql >/dev/null 2>&1; then",
+    "sudo apt-get update",
+    "sudo apt-get install -y --no-install-recommends postgresql-client",
+    "fi",
+    'NONCE="$(python3 -I -B -c \'import os; print(os.urandom(16).hex())\')"',
+    'PGPASSWORD="$ONT_PG_TEST_PASSWORD" PGOPTIONS="" \\',
+    "psql -X -v ON_ERROR_STOP=1 \\",
+    '-h "$ONT_PG_TEST_HOST" -p "$ONT_PG_TEST_PORT" -U "$ONT_PG_TEST_USER" -d "$ONT_PG_TEST_DB" \\',
+    '-c "CREATE DATABASE \\"ont_ephemeral_${NONCE}\\";" >/dev/null',
+    'meta_path="$RUNNER_TEMP/ont-pg-ci-provisioner.meta"',
+    'rm -f -- "$meta_path"',
+    "(umask 077; printf 'run_id=%s\\nrun_attempt=%s\\njob=%s\\nhost=%s\\nport=%s\\nnonce=%s\\n' \\",
+    '"$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_JOB" \\',
+    '"$ONT_PG_TEST_HOST" "$ONT_PG_TEST_PORT" "$NONCE" > "$meta_path")',
+    'chmod 0600 "$meta_path"',
+    'printf \'ONT_PG_TEST_NONCE=%s\\n\' "$NONCE" >> "$GITHUB_ENV"',
+)
+
+CANONICAL_ONTOLOGY_GATES_13_LINES = (
+    "set -euo pipefail",
+    "python3 -I -B ci/check-schema-use.py",
+    'base_sha="${BASE_SHA:-}"',
+    'if [ -z "$base_sha" ] && [ "${GITHUB_EVENT_NAME:-}" != schedule ]; then',
+    'echo "base_sha_missing@.github/workflows/rust.yml: BASE_SHA required for event \'${GITHUB_EVENT_NAME:-unknown}\'" >&2',
+    "exit 1",
+    "fi",
+    'if [ -n "$base_sha" ]; then',
+    'if ! [[ "$base_sha" =~ ^[0-9a-f]{40}$ ]]; then',
+    'echo "base_sha_invalid@.github/workflows/rust.yml: invalid BASE_SHA \'$base_sha\'" >&2',
+    "exit 1",
+    "fi",
+    'if ! git cat-file -e "${base_sha}^{commit}" 2>/dev/null; then',
+    'if ! git fetch --no-tags --depth=1 origin "$base_sha" >&2; then',
+    'echo "base_sha_unreadable@.github/workflows/rust.yml: failed to fetch $base_sha" >&2',
+    "exit 1",
+    "fi",
+    "fi",
+    "fi",
+    'if [ -n "$base_sha" ] && git cat-file -e "$base_sha:ci/schema-design-debt.json" 2>/dev/null; then',
+    'python3 -I -B ci/check-schema-design.py --max-debt 92 --base-debt "$base_sha"',
+    "else",
+    "python3 -I -B ci/check-schema-design.py --max-debt 92",
+    "fi",
+    'if [ -n "$base_sha" ] && git cat-file -e "$base_sha:ontology/work.schema.json" 2>/dev/null; then',
+    'python3 -I -B ci/check-schema-downgrade.py --base-ref "$base_sha"',
+    'if ! git diff --quiet "$base_sha" HEAD -- ontology/work.schema.json; then',
+    'python3 -I -B ci/check-schema-criteria.py --base-ref "$base_sha"',
+    "fi",
+    "fi",
+    'if [ -n "$base_sha" ]; then',
+    'python3 -I -B ci/check-policy-model-lists.py --git --base-ref "$base_sha"',
+    "fi",
+    'if { [ "${GITHUB_EVENT_NAME:-}" = pull_request ] || [ "${GITHUB_EVENT_NAME:-}" = workflow_dispatch ]; } && [ -n "$base_sha" ]; then',
+    'if ! git diff --quiet "$base_sha" HEAD -- ontology/; then',
+    'if [ "${GITHUB_EVENT_NAME:-}" = workflow_dispatch ]; then',
+    'if ! PR_BODY=$(timeout 30 gh api "repos/${GITHUB_REPOSITORY}/pulls/${INPUT_PULL_REQUEST}" --jq \'.body // ""\' 2>/dev/null); then',
+    'echo "pr_body_unread@.github/workflows/rust.yml: failed to read PR body for ${INPUT_PULL_REQUEST}" >&2',
+    "exit 1",
+    "fi",
+    "export PR_BODY",
+    "fi",
+    "python3 -I -B ci/check-ontology-pr.py --pr-body-env PR_BODY",
+    "fi",
+    "fi",
+)
+
+CANONICAL_ONTOLOGY_GATES_45_LINES = (
+    "set -euo pipefail",
+    'base_sha="${BASE_SHA:-}"',
+    'if [ -n "$base_sha" ] && ! git cat-file -e "${base_sha}^{commit}" 2>/dev/null; then',
+    'git fetch --no-tags --depth=1 origin "$base_sha" >&2',
+    "fi",
+    'if [ -z "$base_sha" ] || git diff --quiet "$base_sha" HEAD -- ontology/work.schema.json; then',
+    'echo "gates 4-5 (observe-only): ontology/work.schema.json unchanged"',
+    "exit 0",
+    "fi",
+    "missing=0",
+    'if [ ! -d ontology/scenarios ] || [ -z "$(find ontology/scenarios -type f -print -quit)" ]; then',
+    'echo "warning: gate 4 (observe-only): ontology/scenarios/ has no scenario fixtures for schema change"',
+    "missing=1",
+    "fi",
+    'changed_ontology=$(git diff --name-only "$base_sha" HEAD -- ontology/)',
+    'if [ -z "$(printf \'%s\\n\' "$changed_ontology" | grep -iE \'drill|rehearsal|eval\' || true)" ]; then',
+    'echo "warning: gate 5 (observe-only): no cross-model drill, rehearsal, or eval file changed under ontology/"',
+    "missing=1",
+    "fi",
+    'exit "$missing"',
+)
+
+CANONICAL_SETUP_LINES = {
+    "Verify the pinned commit": (
+        "set -euo pipefail",
+        "head=$(git rev-parse --verify HEAD)",
+        'if ! [[ "$PINNED_COMMIT" =~ ^[0-9a-f]{40}$ ]] || [ "$head" != "$PINNED_COMMIT" ]; then',
+        'echo "commit_differs@.github/workflows/rust.yml: checked out ${head:-none}, scope pinned ${PINNED_COMMIT:-none}" >&2',
+        "exit 1",
+        "fi",
+    ),
+    "Install repository-pinned Rust": (
+        "set -euo pipefail",
+        'toolchain="$(sed -n \'s/^channel = "\\([^"]*\\)"/\\1/p\' rust-toolchain.toml)"',
+        'test -n "$toolchain"',
+        'rustup toolchain install "$toolchain" --profile minimal --component clippy --component rustfmt',
+    ),
+    "Put the engine of the tree on PATH": (
+        "set -euo pipefail",
+        'version=$("$HOME/engine-tree/bin/ont" --version 2>/dev/null || true)',
+        'read -r w1 w2 w3 extra <<<"$version" || true',
+        'if [ "${w1:-}" != ont ] || [ -z "${w2:-}" ] || [ "${w3:-}" != "$TREE_ID" ] || [ -n "${extra:-}" ]; then',
+        'echo "engine_version_differs@.github/workflows/rust.yml" >&2',
+        "exit 1",
+        "fi",
+        'echo "$version"',
+        'echo "$HOME/engine-tree/bin" >> "$GITHUB_PATH"',
+    ),
+}
+
 LINT_ALLOWED_IFS = frozenset({
     "needs.scope.outputs.run_rust == 'false'",
     "needs.scope.outputs.run_rust == 'true'",
@@ -165,6 +285,15 @@ def _validate_thin_shim_step(
     if job_name == "lint":
         if mode not in ("lint", "content") or flags != ():
             raise AssertionError(f"{job_name}: disallowed ./check invocation: {cmd!r}")
+        expected_if = (
+            "needs.scope.outputs.run_rust == 'false'"
+            if mode == "content"
+            else "needs.scope.outputs.run_rust == 'true'"
+        )
+        if step.get("if") != expected_if:
+            raise AssertionError(
+                f"{job_name}: ./check {mode} requires exact if {expected_if!r}, got {step.get('if')!r}"
+            )
         return
 
     if mode != job_name:
@@ -208,39 +337,11 @@ def _validate_sentinel_step(job_name: str, step: dict, job_cfg: dict) -> None:
     raw_run = step["run"]
     if "${{" in raw_run or "}}" in raw_run:
         raise AssertionError(f"{job_name}: GHA expression expansion forbidden in sentinel step")
-    active = "\n".join(_strip_comments(raw_run))
-    if not active.startswith("set -euo pipefail"):
-        raise AssertionError(f"{job_name}: sentinel step must begin with set -euo pipefail")
-    if DISABLE_STRICT_RE.search(active):
-        raise AssertionError(f"{job_name}: sentinel step must not disable strict shell flags")
-
-    scrub_idx = active.find("compgen -e PG")
-    psql_idx = active.find("psql ")
-    if scrub_idx == -1 or psql_idx == -1 or scrub_idx >= psql_idx:
-        raise AssertionError(f"{job_name}: sentinel step must scrub PG* before invoking psql")
-    if "unset" not in active[scrub_idx:psql_idx]:
-        raise AssertionError(f"{job_name}: sentinel step PG* scrub must unset variables")
-    for required in (
-        "os.urandom(16).hex()",
-        "-X -v ON_ERROR_STOP=1",
-        '-h "$ONT_PG_TEST_HOST" -p "$ONT_PG_TEST_PORT" -U "$ONT_PG_TEST_USER" -d "$ONT_PG_TEST_DB"',
-        'CREATE DATABASE \\"ont_ephemeral_${NONCE}\\"',
-        "$RUNNER_TEMP/ont-pg-ci-provisioner.meta",
-        "run_id=%s",
-        "run_attempt=%s",
-        "job=%s",
-        "host=%s",
-        "port=%s",
-        "nonce=%s",
-        "$GITHUB_RUN_ID",
-        "$GITHUB_RUN_ATTEMPT",
-        "$GITHUB_JOB",
-        "chmod 0600",
-        "ONT_PG_TEST_NONCE=",
-        "$GITHUB_ENV",
-    ):
-        if required not in active:
-            raise AssertionError(f"{job_name}: sentinel step missing {required!r}")
+    active_lines = tuple(_strip_comments(raw_run))
+    if active_lines != CANONICAL_SENTINEL_LINES:
+        raise AssertionError(
+            f"{job_name}: sentinel step body does not match canonical pinned executable lines"
+        )
 
 
 def _validate_ontology_gates_step(job_name: str, step: dict) -> None:
@@ -252,7 +353,7 @@ def _validate_ontology_gates_step(job_name: str, step: dict) -> None:
         raise AssertionError(f"{job_name}: Ontology Gates 1-3 missing string run:")
     if "${{" in raw_run or "}}" in raw_run:
         raise AssertionError(f"{job_name}: GHA expression expansion forbidden in Ontology Gates 1-3")
-    active_lines = _strip_comments(raw_run)
+    active_lines = tuple(_strip_comments(raw_run))
     active = "\n".join(active_lines)
     if not active_lines or active_lines[0] != "set -euo pipefail":
         raise AssertionError(f"{job_name}: Ontology Gates 1-3 must begin with set -euo pipefail")
@@ -260,32 +361,10 @@ def _validate_ontology_gates_step(job_name: str, step: dict) -> None:
         raise AssertionError(f"{job_name}: Ontology Gates 1-3 must not disable strict shell flags")
     if MASKING_RE.search(active):
         raise AssertionError(f"{job_name}: Ontology Gates 1-3 must not mask failures")
-    for script in (
-        "ci/check-schema-use.py",
-        "ci/check-schema-design.py",
-        "ci/check-schema-downgrade.py",
-        "ci/check-schema-criteria.py",
-        "ci/check-policy-model-lists.py",
-        "ci/check-ontology-pr.py",
-    ):
-        if not any(f"python3 -I -B {script}" in ln for ln in active_lines):
-            raise AssertionError(f"{job_name}: Ontology Gates 1-3 missing executable {script!r}")
-    for ln in active_lines:
-        if "python3" in ln and not any(
-            f"python3 -I -B {s}" in ln
-            for s in (
-                "ci/check-schema-use.py",
-                "ci/check-schema-design.py",
-                "ci/check-schema-downgrade.py",
-                "ci/check-schema-criteria.py",
-                "ci/check-policy-model-lists.py",
-                "ci/check-ontology-pr.py",
-            )
-        ):
-            raise AssertionError(f"{job_name}: disallowed python3 command in Ontology Gates 1-3: {ln!r}")
-        for forbidden in ("pytest", "unittest", "cargo test"):
-            if forbidden in ln:
-                raise AssertionError(f"{job_name}: disallowed command {forbidden!r} in Ontology Gates 1-3")
+    if active_lines != CANONICAL_ONTOLOGY_GATES_13_LINES:
+        raise AssertionError(
+            f"{job_name}: Ontology Gates 1-3 body does not match canonical pinned executable lines"
+        )
 
 
 def _validate_ontology_gates_45_step(job_name: str, step: dict) -> None:
@@ -297,15 +376,11 @@ def _validate_ontology_gates_45_step(job_name: str, step: dict) -> None:
     raw_run = step.get("run")
     if not isinstance(raw_run, str) or "${{" in raw_run or "}}" in raw_run:
         raise AssertionError(f"{job_name}: invalid Ontology Gates 4-5 run block")
-    active_lines = _strip_comments(raw_run)
-    active = "\n".join(active_lines)
-    if not active_lines or active_lines[0] != "set -euo pipefail":
-        raise AssertionError(f"{job_name}: Ontology Gates 4-5 must begin with set -euo pipefail")
-    if "ontology/work.schema.json" not in active or "ontology/scenarios" not in active:
-        raise AssertionError(f"{job_name}: Ontology Gates 4-5 missing expected observe-only checks")
-    for forbidden in ("python3", "pytest", "unittest", "cargo ", "./check"):
-        if forbidden in active:
-            raise AssertionError(f"{job_name}: disallowed command {forbidden!r} in Ontology Gates 4-5")
+    active_lines = tuple(_strip_comments(raw_run))
+    if active_lines != CANONICAL_ONTOLOGY_GATES_45_LINES:
+        raise AssertionError(
+            f"{job_name}: Ontology Gates 4-5 body does not match canonical pinned executable lines"
+        )
 
 
 def _validate_setup_step(job_name: str, name: str, step: dict) -> None:
@@ -317,37 +392,25 @@ def _validate_setup_step(job_name: str, name: str, step: dict) -> None:
     raw_run = step.get("run")
     if not isinstance(raw_run, str) or "${{" in raw_run or "}}" in raw_run:
         raise AssertionError(f"{job_name}: invalid setup step {name!r}")
-    active_lines = _strip_comments(raw_run)
-    if not active_lines or active_lines[0] != "set -euo pipefail":
-        raise AssertionError(f"{job_name}: setup step {name!r} must begin with set -euo pipefail")
-    active = "\n".join(active_lines)
-    allowed_tokens: tuple[str, ...]
-    if name == "Verify the pinned commit":
-        if "git rev-parse --verify HEAD" not in active or "commit_differs@" not in active:
-            raise AssertionError(f"{job_name}: invalid 'Verify the pinned commit' step")
-        allowed_tokens = ("set ", "head=", "if ", "echo ", "exit ", "fi")
-    elif name == "Install repository-pinned Rust":
-        if "rust-toolchain.toml" not in active or "rustup toolchain install" not in active:
-            raise AssertionError(f"{job_name}: invalid 'Install repository-pinned Rust' step")
-        allowed_tokens = ("set ", "toolchain=", "test ", "rustup ")
-    elif name == "Put the engine of the tree on PATH":
-        if "engine_version_differs@" not in active or "GITHUB_PATH" not in active:
-            raise AssertionError(f"{job_name}: invalid 'Put the engine of the tree on PATH' step")
-        allowed_tokens = ("set ", "version=", "read ", "if ", "echo ", "exit ", "fi")
-    else:
-        raise AssertionError(f"{job_name}: unknown setup step {name!r}")
-    for ln in active_lines:
-        if not ln.startswith(allowed_tokens):
-            raise AssertionError(f"{job_name}: disallowed line in setup step {name!r}: {ln!r}")
+    active_lines = tuple(_strip_comments(raw_run))
+    canonical = CANONICAL_SETUP_LINES.get(name)
+    if canonical is None or active_lines != canonical:
+        raise AssertionError(
+            f"{job_name}: setup step {name!r} body does not match canonical pinned executable lines"
+        )
 
 
 def validate_workflow(data: dict, check_modes: set[str]) -> None:
+    if data.get("defaults") is not None:
+        raise AssertionError("workflow-level defaults forbidden (prevents inherited shell override)")
     jobs = data.get("jobs")
     if not isinstance(jobs, dict) or not jobs:
         raise AssertionError("workflow missing jobs mapping")
 
-    # H5: enforce sentinel placement globally across ALL jobs (including exempt infra jobs).
+    # H3/H5: forbid inherited job defaults and enforce sentinel placement globally across ALL jobs.
     for job_name, job_cfg in jobs.items():
+        if job_cfg.get("defaults") is not None:
+            raise AssertionError(f"{job_name}: job-level defaults forbidden (prevents inherited shell override)")
         steps = job_cfg.get("steps") or []
         sentinel_steps = [s for s in steps if s.get("name") == "Provision disposable PG17 sentinel"]
         if job_name in PG_SENTINEL_JOBS:
@@ -439,7 +502,7 @@ class ThinShimWorkflowTest(unittest.TestCase):
             "python3 -I -B ci/check-schema-use.py",
             "# python3 -I -B ci/check-schema-use.py",
         )
-        with self.assertRaisesRegex(AssertionError, "missing executable"):
+        with self.assertRaisesRegex(AssertionError, "canonical pinned executable lines"):
             validate_workflow(wf, self.modes)
 
         wf2 = self._clone()
@@ -452,14 +515,62 @@ class ThinShimWorkflowTest(unittest.TestCase):
         wf = self._clone()
         step = next(s for s in wf["jobs"]["python"]["steps"] if s.get("name") == "Verify the pinned commit")
         step["run"] += "python3 -c 'print(1)'\n"
-        with self.assertRaisesRegex(AssertionError, "disallowed line in setup step"):
+        with self.assertRaisesRegex(AssertionError, "canonical pinned executable lines"):
             validate_workflow(wf, self.modes)
 
         wf2 = self._clone()
         step2 = next(s for s in wf2["jobs"]["python"]["steps"] if s.get("name") == "Ontology Gates 4-5 (observe-only)")
         step2["run"] += "python3 -c 'print(1)'\n"
-        with self.assertRaisesRegex(AssertionError, "disallowed command"):
+        with self.assertRaisesRegex(AssertionError, "canonical pinned executable lines"):
             validate_workflow(wf2, self.modes)
+
+    def test_rejects_inherited_defaults_shell_and_swapped_lint_condition(self) -> None:
+        wf = self._clone()
+        wf["jobs"]["python"]["defaults"] = {"run": {"shell": "bash -n {0}"}}
+        with self.assertRaisesRegex(AssertionError, "defaults forbidden"):
+            validate_workflow(wf, self.modes)
+
+        wf2 = self._clone()
+        wf2["defaults"] = {"run": {"shell": "bash -n {0}"}}
+        with self.assertRaisesRegex(AssertionError, "workflow-level defaults forbidden"):
+            validate_workflow(wf2, self.modes)
+
+        wf3 = self._clone()
+        lint_step = next(s for s in wf3["jobs"]["lint"]["steps"] if s.get("name") == "Lint")
+        lint_step["if"] = "needs.scope.outputs.run_rust == 'false'"
+        with self.assertRaisesRegex(AssertionError, "requires exact if"):
+            validate_workflow(wf3, self.modes)
+
+    def test_rejects_codex_r2_h5_exception_body_bypasses(self) -> None:
+        wf1 = self._clone()
+        sent = next(s for s in wf1["jobs"]["python-pg"]["steps"] if s.get("name") == "Provision disposable PG17 sentinel")
+        sent["run"] = sent["run"].replace(
+            'for v in $(compgen -e PG || true); do unset "$v"; done',
+            "echo 'compgen -e PG unset'",
+        )
+        with self.assertRaisesRegex(AssertionError, "canonical pinned executable lines"):
+            validate_workflow(wf1, self.modes)
+
+        wf2 = self._clone()
+        g13 = next(s for s in wf2["jobs"]["python"]["steps"] if s.get("name") == "Ontology Gates 1-3 (fail-closed)")
+        g13["run"] = g13["run"].replace(
+            "python3 -I -B ci/check-schema-use.py",
+            "echo 'python3 -I -B ci/check-schema-use.py'",
+        )
+        with self.assertRaisesRegex(AssertionError, "canonical pinned executable lines"):
+            validate_workflow(wf2, self.modes)
+
+        wf3 = self._clone()
+        g45 = next(s for s in wf3["jobs"]["python"]["steps"] if s.get("name") == "Ontology Gates 4-5 (observe-only)")
+        g45["run"] += "bash scripts/test-deliver.sh\n"
+        with self.assertRaisesRegex(AssertionError, "canonical pinned executable lines"):
+            validate_workflow(wf3, self.modes)
+
+        wf4 = self._clone()
+        setup = next(s for s in wf4["jobs"]["python"]["steps"] if s.get("name") == "Verify the pinned commit")
+        setup["run"] += 'echo "$(cargo test --locked)"\n'
+        with self.assertRaisesRegex(AssertionError, "canonical pinned executable lines"):
+            validate_workflow(wf4, self.modes)
 
     def test_rejects_sentinel_in_infra_job_and_uses_sentinel(self) -> None:
         wf = self._clone()
@@ -532,7 +643,7 @@ class ThinShimWorkflowTest(unittest.TestCase):
         wf3 = self._clone()
         step = next(s for s in wf3["jobs"]["python"]["steps"] if s.get("name") == "Ontology Gates 1-3 (fail-closed)")
         step["run"] += "python3 -m unittest\n"
-        with self.assertRaisesRegex(AssertionError, "disallowed python3 command"):
+        with self.assertRaisesRegex(AssertionError, "canonical pinned executable lines"):
             validate_workflow(wf3, self.modes)
 
     def test_rejects_masked_failure_in_ontology_gates(self) -> None:
@@ -563,13 +674,13 @@ class ThinShimWorkflowTest(unittest.TestCase):
         wf = self._clone()
         sent = next(s for s in wf["jobs"]["python-pg"]["steps"] if s.get("name") == "Provision disposable PG17 sentinel")
         sent["run"] = sent["run"].replace('for v in $(compgen -e PG || true); do unset "$v"; done\n', "")
-        with self.assertRaisesRegex(AssertionError, "scrub PG\\*"):
+        with self.assertRaisesRegex(AssertionError, "canonical pinned executable lines"):
             validate_workflow(wf, self.modes)
 
         wf2 = self._clone()
         sent2 = next(s for s in wf2["jobs"]["engine-pg"]["steps"] if s.get("name") == "Provision disposable PG17 sentinel")
         sent2["run"] = sent2["run"].replace("run_attempt=%s\\n", "")
-        with self.assertRaisesRegex(AssertionError, "run_attempt=%s"):
+        with self.assertRaisesRegex(AssertionError, "canonical pinned executable lines"):
             validate_workflow(wf2, self.modes)
 
     def test_rejects_ci_ephemeral_pg_flag_outside_pg_jobs_or_missing_require(self) -> None:
