@@ -1,7 +1,7 @@
 {
  "format": "ontology-schema/v1",
  "domain": "work",
- "version": 57,
+ "version": 58,
  "namespace": {
   "instance": "vps://palantirkc",
   "account": "root"
@@ -521,7 +521,9 @@
     "corpus-releases-old",
     "archive-cold",
     "pg-dumps-old",
-    "agy-sessions"
+    "agy-sessions",
+    "ont-v2-frozen",
+    "pg-hot-dumps-old"
    ]
   },
   "md5_hex": {

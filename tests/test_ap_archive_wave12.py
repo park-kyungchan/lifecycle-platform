@@ -290,10 +290,11 @@ class ApArchiveWave12Tests(unittest.TestCase):
         os.link(a, b)
         os.utime(a, (1_700_000_000, 1_700_000_000))
         cutoff_ns = 1_750_000_000 * 10**9
+        rm = self.mod._mount_for_path(str(d), None)
         with self.assertRaises(self.mod.Stop) as ctx:
-            self.mod.read_session([(str(a), 3)], cutoff_ns, strict_hardlinks=True)
+            self.mod.read_session([(str(a), 3)], cutoff_ns, strict_hardlinks=True, root_mount=rm)
         self.assertEqual(ctx.exception.code, "unsafe_hardlink")
-        rows, metas = self.mod.read_session([(str(a), 3)], cutoff_ns, strict_hardlinks=False)
+        rows, metas = self.mod.read_session([(str(a), 3)], cutoff_ns, strict_hardlinks=False, root_mount=rm)
         self.assertEqual(len(rows), 1)
         # F11: manifest row keeps exact pre-Wave-12 format
         self.assertEqual(set(rows[0].keys()), {"path", "size", "mtime_ns", "sha256"})

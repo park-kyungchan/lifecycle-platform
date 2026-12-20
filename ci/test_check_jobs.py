@@ -40,7 +40,7 @@ UNIT = RUN + (
 ORDER = ["check-content", "github/test_gh.py", "check-host", "check-policy-model-lists", "check-map", "check-spec-trace",
          "check-citations", "check-schema-use", "check-schema-design", "check-schema-design", "skips",
          "tests/test_dashboard_sanitizer.py", "tests/test_fk_compact_hook.py", "scripts/test-ap-adhoc-run.py", "tests/test_kcpalantir_feed.py",
-         "tests/test_ap_archive_wave12.py", "tests/test_ap_pg_dump_lock.py", "tests/test_ap_disk_archive_hook.py",
+         "tests/test_ap_archive_wave12.py", "tests/test_ap_archive_wave14.py", "tests/test_ap_pg_dump_lock.py", "tests/test_ap_disk_archive_hook.py",
          "tests/test_ap_storage_check.py", "tests/test_ap_storage_audit.py",
          "ci/test_a.py", "ci/test_b.py"]
 SCRIPTS = ["check-content", "check-host", "check-policy-model-lists", "check-map", "check-spec-trace", "check-citations",
@@ -62,7 +62,7 @@ class CheckJobs(unittest.TestCase):
         for name in SCRIPTS:
             (repo / "ci" / f"{name}.py").write_text(SCRIPT % name)
         for rel in ("github/test_gh.py", "tests/test_dashboard_sanitizer.py", "tests/test_fk_compact_hook.py", "tests/test_kcpalantir_feed.py",
-                    "tests/test_ap_archive_wave12.py", "tests/test_ap_pg_dump_lock.py", "tests/test_ap_disk_archive_hook.py",
+                    "tests/test_ap_archive_wave12.py", "tests/test_ap_archive_wave14.py", "tests/test_ap_pg_dump_lock.py", "tests/test_ap_disk_archive_hook.py",
                     "tests/test_ap_storage_check.py", "tests/test_ap_storage_audit.py",
                     "ci/test_a.py", "ci/test_b.py"):
             (repo / rel).write_text(UNIT % rel)
@@ -251,6 +251,7 @@ class CheckJobs(unittest.TestCase):
                      "-s tests -p test_dashboard_sanitizer.py", "-s tests -p test_fk_compact_hook.py", "scripts/test-ap-adhoc-run.py",
                      "-s tests -p test_kcpalantir_feed.py",
                      "-s tests -p test_ap_archive_wave12.py",
+                     "-s tests -p test_ap_archive_wave14.py",
                      "-s tests -p test_ap_pg_dump_lock.py",
                      "-s tests -p test_ap_disk_archive_hook.py",
                      "-s tests -p test_ap_storage_check.py",

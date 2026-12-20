@@ -158,6 +158,7 @@ python3 -I -B -m unittest discover -s tests -p test_fk_compact_hook.py -v
 python3 -I -B scripts/test-ap-adhoc-run.py
 python3 -I -B -m unittest discover -s tests -p test_kcpalantir_feed.py -v
 python3 -I -B -m unittest discover -s tests -p test_ap_archive_wave12.py -v
+python3 -I -B -m unittest discover -s tests -p test_ap_archive_wave14.py -v
 python3 -I -B -m unittest discover -s tests -p test_ap_pg_dump_lock.py -v
 python3 -I -B -m unittest discover -s tests -p test_ap_disk_archive_hook.py -v
 python3 -I -B -m unittest discover -s tests -p test_ap_storage_check.py -v

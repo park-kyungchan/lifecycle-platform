@@ -2,7 +2,7 @@
 """Non-destructive post-hook for ap-disk-series.service (specs/ap/archive.md, deploy/README.md).
 
 Runs only when the configured rclone remote in AP_BACKUP_CONFIG (default /etc/agent-platform/backup.json)
-is `gdrive-lifecycle`. Operates strictly over the 8 existing `work@57` cold-offload classes:
+is `gdrive-lifecycle`. Operates strictly over the 10 `work@58` cold-offload classes:
 - Serializes the full cycle under non-blocking `AP_ARCHIVE_STATE/hook.lock` (mode 0600).
 - Validates the entire ancestor directory chain of `AP_ARCHIVE_STATE` (no symlinks, safe ownership/mode bits).
 - Dispatches explicit `ap-archive upload --reconcile-only <class>` for any record in state `uploading`
@@ -48,6 +48,8 @@ UPLOAD_ONLY_CLASSES = (
     "archive-cold",
     "pg-dumps-old",
     "agy-sessions",
+    "ont-v2-frozen",
+    "pg-hot-dumps-old",
 )
 CLASSES = PRUNABLE_CLASSES + UPLOAD_ONLY_CLASSES
 PRUNABLE_PENDING_STATES = frozenset({"uploaded", "verified", "restorable"})
@@ -92,6 +94,10 @@ ALLOWED_ERROR_CODES = frozenset({
     "deadline_exceeded",
     "spawn_failed",
     "unknown_error",
+    "mount_root_unverified",
+    "wal_nonzero_refused",
+    "frozen_preconditions_unmet",
+    "source_in_use",
 })
 ARCHIVE_ID_RE = re.compile(r"^[a-z0-9-]+-older-\d+d-\d{8}T\d{6}Z-[0-9a-f]{8}\Z")
 UTC_TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\Z")
@@ -435,8 +441,21 @@ def parse_args(argv):
     return p.parse_args(argv)
 
 
+ALLOWED_CHILD_ENV_KEYS = ("PATH", "HOME", "TZ", "LANG", "LC_ALL")
+
+
 def _child_env(config_path, state_path):
-    env = dict(os.environ)
+    """Build child `ap-archive` env strictly from an empty dict + minimal allowlist (MF-R2-3).
+    Never copies ambient `os.environ` or strips a denylist of `AP_ARCHIVE_*` names."""
+    env = {}
+    for k in ALLOWED_CHILD_ENV_KEYS:
+        v = os.environ.get(k)
+        if v is not None:
+            env[k] = v
+    env.setdefault("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+    rcfg = os.environ.get("RCLONE_CONFIG")
+    if isinstance(rcfg, str) and os.path.isabs(rcfg):
+        env["RCLONE_CONFIG"] = rcfg
     env["AP_BACKUP_CONFIG"] = os.path.abspath(config_path)
     env["AP_ARCHIVE_STATE"] = os.path.abspath(state_path)
     return env
@@ -486,6 +505,7 @@ def main(argv):
             "free_bytes": None,
             "reconciled": [],
             "reconcile_errors": [],
+            "reconcile_degraded": [],
             "verified_tried": [],
             "verify_errors": [],
             "plan_errors": [],
@@ -527,14 +547,22 @@ def main(argv):
                 summary["reconcile_errors"].append({"class": cls, "error_code": "deadline_exceeded"})
                 deferred_classes.add(cls)
                 break
-            rc, _, err_code, _ = run_graceful(
+            rc, out, err_code, _ = run_graceful(
                 [py, "-I", "-B", args.ap_archive, "upload", "--reconcile-only", cls],
                 timeout=budget,
                 grace=args.term_grace,
+                capture_stdout=True,
                 env=env,
             )
             if rc == 0:
                 summary["reconciled"].append(cls)
+                if out.strip():
+                    try:
+                        rec_out = json.loads(out)
+                    except ValueError:
+                        rec_out = None
+                    if isinstance(rec_out, dict) and rec_out.get("remote_listing") == "unavailable":
+                        summary["reconcile_degraded"].append({"class": cls, "remote_listing": "unavailable"})
             else:
                 summary["reconcile_errors"].append({
                     "class": cls,
@@ -700,6 +728,7 @@ def main(argv):
 
         has_errors = bool(
             summary["reconcile_errors"]
+            or summary["reconcile_degraded"]
             or summary["verify_errors"]
             or summary["plan_errors"]
             or summary["upload_errors"]
