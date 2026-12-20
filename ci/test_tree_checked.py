@@ -583,10 +583,8 @@ class WorkflowTextTest(unittest.TestCase):
         self.assertEqual(cron_match.group(1), "0 3 * * 1")
         self.assertEqual(self.text.count("ci/tree-checked.sh"), 1)
         scope = "\n".join(self.jobs["scope"])
-        self.assertEqual(
-            self.text.count("fetch-depth: ${{ github.event_name != 'pull_request' && github.event_name != 'workflow_dispatch' && 2 || 0 }}"), 8
-        )
-        self.assertNotIn("fetch-depth: ${{ github.event_name != 'pull_request' && 2 || 0 }}", self.text)
+        self.assertEqual(self.text.count("fetch-depth: 2"), 8)
+        self.assertNotIn("fetch-depth: 0", self.text)
         self.assertIn('[[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ]]', scope)
         self.assertIn("GH_TOKEN: ${{ github.token }}", scope)
         for name in ("python", "python-pg", "lint", "test", "engine", "engine-tree", "engine-pg"):
@@ -669,8 +667,10 @@ class WorkflowTextTest(unittest.TestCase):
         self.assertIn("train/**", branches_line[0])
 
         scope = "\n".join(self.jobs["scope"])
-        self.assertIn("refs/heads/train/*", scope)
+        # R3-MF-2: unified push BASE_SHA removes the train/** -> HEAD^1 shortcut.
+        self.assertNotIn("refs/heads/train/*", scope)
         self.assertIn("HEAD^1", scope)
+        self.assertIn("git fetch --no-tags --depth=1 origin", scope)
         self.assertIn("git cat-file -e", scope)
 
 

@@ -47,7 +47,6 @@ TEST_FILES_SORTED = sorted([
     "tests/test_ap_storage_check.py",
     "tests/test_dashboard_sanitizer.py",
     "tests/test_fk_compact_hook.py",
-    "tests/test_kcpalantir_feed.py",
 ])
 ORDER = ["check-content", "github/test_gh.py", "check-host", "check-policy-model-lists", "check-map", "check-spec-trace",
          "check-citations", "check-schema-use", "check-schema-design", "check-schema-design", "skips",
@@ -135,32 +134,35 @@ class CheckJobs(unittest.TestCase):
     # spec: specs/ap/check.md#R42
     def test_serial_without_jobs_and_with_one_run_the_same_steps_in_order(self):
         base = None
-        for args in [("python",), ("python", "--jobs", "1")]:
+        for args in [("content",), ("python", "--jobs", "1")]:
             with self.subTest(args=args):
                 code, out, err, events = self.run_check(*args)
                 self.assertEqual(code, 0, (out, err))
-                self.assertEqual(out[-1], "check: ok (python)")
+                expected_ok = "check: ok (content)" if args == ("content",) else "check: ok (python)"
+                self.assertEqual(out[-1], expected_ok)
                 self.assertEqual(self.max_running(events), 1)
-                started = self.names(events, "start")
+                started = [n for n in self.names(events, "start") if not n.startswith("shell ")]
                 self.assertEqual(started, ORDER)
                 self.assertEqual(out[0], "check-content: begin")
                 if base is None:
-                    base = out
-                self.assertEqual(out, base)
+                    base = [line for line in out if line.startswith(("check-", "ci/", "github/", "tests/", "scripts/"))]
+                else:
+                    self.assertEqual([line for line in out if line.startswith(("check-", "ci/", "github/", "tests/", "scripts/"))], base)
 
     # spec: specs/ap/check.md#R42
     def test_serial_stops_at_the_first_failing_step(self):
-        for args in [("python",), ("python", "--jobs", "1")]:
+        for args in [("content",), ("python", "--jobs", "1")]:
             with self.subTest(args=args):
                 code, out, err, events = self.run_check(*args, extra={"JOBS_FAIL": "check-host"})
                 self.assertEqual(code, 1, (out, err))
                 self.assertNotIn("check: ok (python)", out)
+                self.assertNotIn("check: ok (content)", out)
                 self.assertEqual(self.names(events, "start"), ORDER[:3])
                 self.assertFalse(any(line.startswith("python_step_failed@check") for line in err), err)
 
     # spec: specs/ap/check.md#R42
     def test_parallel_runs_the_same_steps_with_the_same_output_in_base_order(self):
-        _, serial_out, _, serial_events = self.run_check("python")
+        _, serial_out, _, serial_events = self.run_check("python", "--jobs", "1")
         # The first step is the slowest and the last one the quickest: the output still comes in the steps' order.
         delays = "check-content=0.6,ci/test_b.py=0.0"
         for n in (2, 4, 16):
@@ -269,6 +271,8 @@ class CheckJobs(unittest.TestCase):
         # Every tracked tests/test_*.py appears in dynamic discovery output unless listed in TESTS_EXCLUDE.
         tracked_py = sorted(p.name for p in (REPO / "tests").glob("test_*.py"))
         self.assertGreater(len(tracked_py), 0)
+        m_ex = re.search(r"(?ms)^TESTS_EXCLUDE=\((.*?)\)", text)
+        excluded_names = {Path(p).name for p in re.findall(r'"([^"]+)"', m_ex.group(1))} if m_ex else set()
         out = subprocess.check_output(
             ["bash", "-c", "source <(sed -n '/^TESTS_EXCLUDE=/,/^}/p' check); python_step_list"],
             cwd=REPO,
@@ -276,7 +280,7 @@ class CheckJobs(unittest.TestCase):
         )
         discovered = re.findall(r"-s tests -p (test_\S+\.py)", out)
         self.assertEqual(discovered, sorted(discovered))
-        self.assertEqual(discovered, tracked_py)
+        self.assertEqual(discovered, [n for n in tracked_py if n not in excluded_names])
 
     # Wave 15: TESTS_EXCLUDE contract (every entry exists on disk and has a documented reason).
     def test_tests_exclude_entries_exist_and_have_reasons(self):

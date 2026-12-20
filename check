@@ -5,32 +5,45 @@
 # when the file system has less than 10,240 MiB free.
 #   ./check          everything
 #   ./check content  only the steps that need no Rust build (a change of content/ or documents)
-#   ./check python   only the non-engine Python checks and unit tests (the CI job `python`, as `./check python --jobs 4`)
+#   ./check python   only the non-engine Python checks and unit tests (defaults to --jobs 4; CI job `python`)
+#   ./check python-pg [--ci-ephemeral-pg]
+#                    PG17 feed SQL regression tests (local clean skip unless --ci-ephemeral-pg in GitHub CI)
+#   ./check engine-pg [--ci-ephemeral-pg]
+#                    engine ont-pg real_pg integration tests (local clean skip unless --ci-ephemeral-pg in GitHub CI)
 #   ./check lint     the non-Python content steps, then rustfmt and clippy (the CI job `lint`)
 #   ./check test [--shard <name>]
 #                    everything of ./check but the content steps, rustfmt and clippy (the CI job `test`), or one entry of ci/test-shards.json
 #   --jobs <N>       (modes all, content and python; N is 1 to 16) runs the Python steps as up to N processes at once,
-#                    each step's output printed whole in the steps' order; without it, or with 1, they run one by one
+#                    each step's output printed whole in the steps' order; python defaults to 4, all/content to 1
 #   ./check engine   only the engine's steps: rustfmt, clippy and the tests of the workspace engine/, its trace of
 #                    specs/ont/ and the test of its installer (the CI job `engine` when engine/ changed)
 set -euo pipefail
 self=$(realpath "$0")
 cd "$(dirname "$self")"
-usage_line="usage: ./check [all|content|python|lint|test [--shard <name>]|engine] [--jobs <N>] (--jobs <N>, N 1 to 16, only with all, content or python)"
+usage_line="usage: ./check [all|content|python|python-pg [--ci-ephemeral-pg]|engine-pg [--ci-ephemeral-pg]|lint|test [--shard <name>]|engine] [--jobs <N>] (--jobs <N>, N 1 to 16, only with all, content or python)"
 mode=all
 shard=""
 jobs=1
+jobs_set=0
+ci_ephemeral_pg=0
 rest=("$@")
 if [ "$#" -gt 0 ] && [ "$1" != --jobs ]; then
   mode=$1
   rest=("${@:2}")
 fi
 case "$mode" in
-  all|content|python|lint|test|engine) ;;
+  all|content|python|python-pg|engine-pg|lint|test|engine) ;;
   *) echo "$usage_line" >&2; exit 2 ;;
 esac
 case "${#rest[@]}" in
   0) ;;
+  1)
+    if [ "${rest[0]}" = --ci-ephemeral-pg ] && { [ "$mode" = python-pg ] || [ "$mode" = engine-pg ]; }; then
+      ci_ephemeral_pg=1
+    else
+      echo "$usage_line" >&2; exit 2
+    fi
+    ;;
   2)
     if [ "${rest[0]}" = --shard ] && [ "$mode" = test ] && [ -n "${rest[1]}" ]; then
       shard=${rest[1]}
@@ -45,7 +58,7 @@ if not isinstance(data, dict) or sys.argv[2] not in data:
       fi
     elif [ "${rest[0]}" = --jobs ] && { [ "$mode" = all ] || [ "$mode" = content ] || [ "$mode" = python ]; }; then
       case "${rest[1]}" in
-        [1-9]|1[0-6]) jobs=${rest[1]} ;;
+        [1-9]|1[0-6]) jobs=${rest[1]}; jobs_set=1 ;;
         *) echo "$usage_line" >&2; exit 2 ;;
       esac
     else
@@ -56,6 +69,9 @@ if not isinstance(data, dict) or sys.argv[2] not in data:
     echo "$usage_line" >&2; exit 2
     ;;
 esac
+if [ "$mode" = python ] && [ "$jobs_set" -eq 0 ]; then
+  jobs=4
+fi
 # A stage view refuses a whole-suite check (specs/ap/check.md R41) before the quarantine check, lock or build.
 case "${ONT_ROLE:-}" in
   implementer|fixer|verifier)
@@ -126,9 +142,13 @@ tail_step() {
 
 after_build="test_lesson_replay.py test_intake_suite.py test_question_set.py"
 # Single-place exclusion list for tests/test_*.py (every entry must exist and have a reason; checked by ci/test_check_jobs.py).
-TESTS_EXCLUDE=()
+TESTS_EXCLUDE=(
+  "tests/test_kcpalantir_feed.py" # python-pg lane
+)
 # Paired reasons: "tests/test_example.py:reason"
-TESTS_EXCLUDE_REASONS=()
+TESTS_EXCLUDE_REASONS=(
+  "tests/test_kcpalantir_feed.py:python-pg lane — runs in GitHub CI python-pg job via ./check python-pg --ci-ephemeral-pg"
+)
 # The Python steps, the one list of them: python_step_list prints one step per line, as the shell runs it (a line that
 # is empty or starts with `#` is no step). python_steps runs them one by one, in this order, and stops at the first
 # that fails; with `--jobs <N>` above 1 they run as up to N processes at once (python_steps_parallel).
@@ -217,15 +237,18 @@ python_steps() {
 # the steps' order, so that the line of the skips is as one by one. All started steps run to their end; then each failed step has one line on standard error, and the check
 # ends with exit 1.
 python_steps_parallel() {
-  local n=$1 total=${#python_step_lines[@]} dir i started=0 finished=0 printed=0 waited
+  local n=$1 total=${#python_step_lines[@]} dir i started=0 finished=0 printed=0 waited step_tmp
   local ids_file=$CHECK_SKIPS
-  dir=$(mktemp -d "$skips_dir/steps.XXXXXXXX")
+  dir=$(mktemp -d "${TMPDIR:-/tmp}/ap-check-python.XXXXXXXX")
+  trap 'rm -rf -- "$dir" "$skips_dir"' EXIT
   while [ "$printed" -lt "$total" ]; do
     while [ "$started" -lt "$total" ] && [ $((started - finished)) -lt "$n" ]; do
+      step_tmp="$dir/tmp-$started"
+      mkdir -p -- "$step_tmp"
       (
         rc=0
         : > "$dir/$started.skips"
-        CHECK_SKIPS="$dir/$started.skips" bash -c "set -e; ${python_step_lines[$started]}" > "$dir/$started.out" 2>&1 || rc=$?
+        TMPDIR="$step_tmp" CHECK_SKIPS="$dir/$started.skips" bash -c "set -e; ${python_step_lines[$started]}" > "$dir/$started.out" 2>&1 || rc=$?
         echo "$rc" > "$dir/$started.rc.tmp"
         mv -- "$dir/$started.rc.tmp" "$dir/$started.rc"
       ) &
@@ -257,6 +280,7 @@ python_steps_parallel() {
     fi
   done
   rm -rf -- "$dir"
+  trap 'rm -rf -- "$skips_dir"' EXIT
   if [ "$failed" -ne 0 ]; then exit 1; fi
 }
 shell_steps() {
@@ -276,6 +300,190 @@ if [ "$mode" = python ]; then
   python_steps
   say_skips
   echo "check: ok (python)"
+  exit 0
+fi
+if [ "$mode" = python-pg ] || [ "$mode" = engine-pg ]; then
+  # Step 0 (unconditional): scrub ALL ambient PG* variables before any probe or test.
+  for v in $(compgen -e PG || true); do unset "$v"; done
+  if [ "$ci_ephemeral_pg" -eq 0 ]; then
+    # Local mode refuses ANY externally set ONT_PG_TEST_* variable (including empty values via variable presence).
+    if [ -n "$(compgen -e ONT_PG_TEST_ || true)" ]; then
+      echo "pg_test_external_env_forbidden@check: external ONT_PG_TEST_* forbidden in local mode; runs only with --ci-ephemeral-pg in GitHub CI" >&2
+      exit 2
+    fi
+    if [ "${AP_REQUIRE_PG_TESTS:-}" = "1" ]; then
+      echo "pg_test_ci_ephemeral_flag_required@check: AP_REQUIRE_PG_TESTS=1 requires --ci-ephemeral-pg" >&2
+      exit 2
+    fi
+    if [ "$mode" = python-pg ]; then
+      echo python-pg-ci-only >> "$CHECK_SKIPS"
+    else
+      echo engine-pg-ci-only >> "$CHECK_SKIPS"
+    fi
+    printf '{"mode":"%s","skipped":true,"reason":"ci_ephemeral_pg_container_required"}\n' "$mode"
+    say_skips
+    echo "check: ok ($mode)"
+    exit 0
+  fi
+  # CI ephemeral mode: validate runner binding, mode-0600 O_NOFOLLOW 6-field metadata, strict 6-var config, and nonce probe.
+  python3 -I -B - <<'PYEOF'
+import os, re, stat, sys
+
+def fail(code, msg):
+    print(f"{code}@check: {msg}", file=sys.stderr)
+    sys.exit(2)
+
+if os.environ.get("GITHUB_ACTIONS") != "true":
+    fail("pg_test_ci_provenance_failed", "GITHUB_ACTIONS must equal 'true'")
+run_id = os.environ.get("GITHUB_RUN_ID", "")
+run_attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "")
+job = os.environ.get("GITHUB_JOB", "")
+runner_temp = os.environ.get("RUNNER_TEMP", "")
+if not re.fullmatch(r"[0-9]+", run_id):
+    fail("pg_test_ci_provenance_failed", "GITHUB_RUN_ID missing or invalid")
+if not re.fullmatch(r"[0-9]+", run_attempt):
+    fail("pg_test_ci_provenance_failed", "GITHUB_RUN_ATTEMPT missing or invalid")
+if not re.fullmatch(r"[A-Za-z0-9_.-]+", job):
+    fail("pg_test_ci_provenance_failed", "GITHUB_JOB missing or invalid")
+if not runner_temp or not os.path.isdir(runner_temp):
+    fail("pg_test_ci_provenance_failed", "RUNNER_TEMP missing or not a directory")
+try:
+    rt_st = os.lstat(runner_temp)
+except OSError as exc:
+    fail("pg_test_ci_provenance_failed", f"RUNNER_TEMP unreadable: {exc}")
+if not stat.S_ISDIR(rt_st.st_mode) or rt_st.st_uid != os.geteuid():
+    fail("pg_test_ci_provenance_failed", "RUNNER_TEMP must be a directory owned by current UID")
+
+if "ONT_PG_TEST_DSN" in os.environ:
+    fail("pg_test_dsn_unsupported", "ONT_PG_TEST_DSN is unsupported")
+
+required_vars = (
+    "ONT_PG_TEST_HOST",
+    "ONT_PG_TEST_PORT",
+    "ONT_PG_TEST_USER",
+    "ONT_PG_TEST_PASSWORD",
+    "ONT_PG_TEST_DB",
+    "ONT_PG_TEST_NONCE",
+)
+missing = [k for k in required_vars if k not in os.environ]
+if missing:
+    fail("pg_test_config_invalid", f"missing ONT_PG_TEST_* vars: {', '.join(missing)}")
+
+host = os.environ["ONT_PG_TEST_HOST"]
+port = os.environ["ONT_PG_TEST_PORT"]
+user = os.environ["ONT_PG_TEST_USER"]
+password = os.environ["ONT_PG_TEST_PASSWORD"]
+db = os.environ["ONT_PG_TEST_DB"]
+nonce = os.environ["ONT_PG_TEST_NONCE"]
+
+if host not in ("127.0.0.1", "localhost"):
+    fail("pg_test_config_invalid", "ONT_PG_TEST_HOST must be 127.0.0.1 or localhost in CI mode")
+if not re.fullmatch(r"[0-9]{1,5}", port) or not (1 <= int(port) <= 65535):
+    fail("pg_test_config_invalid", "ONT_PG_TEST_PORT must be an integer in 1..=65535")
+ident_re = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,62}")
+if not ident_re.fullmatch(user):
+    fail("pg_test_config_invalid", "ONT_PG_TEST_USER failed identifier regex")
+if not ident_re.fullmatch(db) or db in ("work", "corpus"):
+    fail("pg_test_config_invalid", "ONT_PG_TEST_DB invalid or forbidden")
+if not password or any(ord(c) < 0x20 or ord(c) == 0x7F for c in password):
+    fail("pg_test_config_invalid", "ONT_PG_TEST_PASSWORD empty or contains control characters")
+if not re.fullmatch(r"[0-9a-f]{32}", nonce):
+    fail("pg_test_config_invalid", "ONT_PG_TEST_NONCE must be 32 lowercase hex chars")
+
+meta_path = os.path.join(runner_temp, "ont-pg-ci-provisioner.meta")
+flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+try:
+    fd = os.open(meta_path, flags)
+except OSError as exc:
+    fail("pg_test_ci_provenance_failed", f"cannot open provisioner metadata {meta_path}: {exc}")
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        fail("pg_test_ci_provenance_failed", "provisioner metadata is not a regular file")
+    if st.st_uid != os.geteuid():
+        fail("pg_test_ci_provenance_failed", "provisioner metadata owner mismatch")
+    if stat.S_IMODE(st.st_mode) != 0o600:
+        fail("pg_test_ci_provenance_failed", f"provisioner metadata mode must be 0600, got {oct(stat.S_IMODE(st.st_mode))}")
+    if st.st_size > 8192:
+        fail("pg_test_ci_provenance_failed", f"provisioner metadata exceeds 8192 bytes ({st.st_size})")
+    chunks = []
+    total = 0
+    while True:
+        chunk = os.read(fd, 4096)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > 8192:
+            fail("pg_test_ci_provenance_failed", "provisioner metadata exceeds 8192 bytes")
+        chunks.append(chunk)
+    raw = b"".join(chunks).decode("utf-8", "strict")
+except (OSError, UnicodeDecodeError) as exc:
+    fail("pg_test_ci_provenance_failed", f"provisioner metadata unreadable: {exc}")
+finally:
+    os.close(fd)
+
+expected = {
+    "run_id": run_id,
+    "run_attempt": run_attempt,
+    "job": job,
+    "host": host,
+    "port": port,
+    "nonce": nonce,
+}
+parsed = {}
+for line in raw.splitlines():
+    if not line.strip():
+        continue
+    if "=" not in line:
+        fail("pg_test_ci_provenance_failed", "malformed provisioner metadata line")
+    k, v = line.split("=", 1)
+    if k in parsed or k not in expected:
+        fail("pg_test_ci_provenance_failed", f"unexpected or duplicate metadata key: {k}")
+    parsed[k] = v
+if parsed != expected:
+    fail("pg_test_ci_provenance_failed", "provisioner metadata fields do not match live runner environment")
+PYEOF
+  if ! command -v psql >/dev/null 2>&1; then
+    echo "pg_test_psql_missing@check: psql binary not found on PATH" >&2
+    exit 2
+  fi
+  probe_out=""
+  if ! probe_out=$(PGPASSWORD="$ONT_PG_TEST_PASSWORD" PGOPTIONS="" \
+    psql -X -At -F '|' -v ON_ERROR_STOP=1 \
+      -h "$ONT_PG_TEST_HOST" -p "$ONT_PG_TEST_PORT" -U "$ONT_PG_TEST_USER" -d "$ONT_PG_TEST_DB" \
+      -c "SELECT EXISTS(SELECT 1 FROM pg_database WHERE datname = 'ont_ephemeral_${ONT_PG_TEST_NONCE}'), EXISTS(SELECT 1 FROM pg_database WHERE datname IN ('work', 'corpus'));" </dev/null); then
+    echo "pg_test_cluster_nonce_failed@check: psql sentinel probe failed" >&2
+    exit 2
+  fi
+  if [ "$probe_out" != "t|f" ]; then
+    echo "pg_test_cluster_nonce_failed@check: expected t|f from sentinel probe, got '$probe_out'" >&2
+    exit 2
+  fi
+  pg_log="$skips_dir/${mode}.log"
+  if [ "$mode" = python-pg ]; then
+    export ONT_PG_TEST_CI_MODE=1
+    python3 -I -B -m unittest discover -s tests -p test_kcpalantir_feed.py -v 2>&1 | tee "$pg_log"
+    if grep -qE '(^OK \(skipped=|skipped:| \.\.\. skipped)' "$pg_log"; then
+      echo "python_pg_skipped@check: test_kcpalantir_feed.py skipped without reaching PG17" >&2
+      exit 2
+    fi
+    if ! grep -qE '^Ran [1-9][0-9]* tests?' "$pg_log"; then
+      echo "python_pg_zero_tests@check: test_kcpalantir_feed.py executed zero tests" >&2
+      exit 2
+    fi
+  else
+    (cd engine && cargo test --locked -p ont-pg --test real_pg -- --nocapture) 2>&1 | tee "$pg_log"
+    if grep -q 'skipped: no ONT_PG_TEST_' "$pg_log"; then
+      echo "engine_pg_skipped@check: real_pg.rs skipped without reaching PG17" >&2
+      exit 2
+    fi
+    if ! grep -qE '^test result: ok\. [1-9][0-9]* passed;' "$pg_log"; then
+      echo "engine_pg_zero_tests@check: real_pg.rs executed zero tests" >&2
+      exit 2
+    fi
+  fi
+  say_skips
+  echo "check: ok ($mode)"
   exit 0
 fi
 if [ "$mode" = all ] || [ "$mode" = content ]; then

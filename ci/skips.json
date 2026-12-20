@@ -17,5 +17,7 @@
   {"id": "door-pc", "file": "crates/ap/tests/door.rs", "covers": ["crates/ap/src/door.rs", "crates/ap/src/run.rs", "crates/ap/src/run/**", "crates/ap/src/policy.rs", "crates/ap/src/check/stage.sh", "crates/ap/tests/door.rs", "crates/ap/tests/fixtures/**"], "runs_on": "vps", "how": "cargo test --locked -p ap --test door"},
   {"id": "door-service-root", "file": "crates/ap/tests/door_service.rs", "covers": ["crates/ap/src/door/service.rs", "crates/ap/src/door.rs", "crates/ap/src/store.rs", "crates/ap/tests/door_service.rs"], "runs_on": "vps-root", "how": "cargo test --locked -p ap --test door_service"},
   {"id": "work-systemd", "file": "crates/ap/tests/work.rs", "covers": ["crates/ap/src/work.rs", "crates/ap/tests/work.rs"], "runs_on": "vps", "how": "cargo test --locked -p ap --test work -- --exact r19_the_only_effects_and_no_call_of_a_test_reaches_the_real_service_manager"},
-  {"id": "citations-corpus", "file": "ci/check-citations.py", "covers": ["docs/designs/**", "specs/**", "ci/check-citations.py", "ci/corpus-pin.txt"], "runs_on": "vps", "how": "python3 -I -B ci/check-citations.py"}
+  {"id": "citations-corpus", "file": "ci/check-citations.py", "covers": ["docs/designs/**", "specs/**", "ci/check-citations.py", "ci/corpus-pin.txt"], "runs_on": "vps", "how": "python3 -I -B ci/check-citations.py"},
+  {"id": "python-pg-ci-only", "file": "check", "covers": ["tests/test_kcpalantir_feed.py", "deploy/kcpalantir-feed.sql"], "runs_on": "ci", "how": "./check python-pg --ci-ephemeral-pg (GitHub CI services.postgres)"},
+  {"id": "engine-pg-ci-only", "file": "check", "covers": ["engine/crates/ont-pg/tests/real_pg.rs", "engine/crates/ont-pg/**"], "runs_on": "ci", "how": "./check engine-pg --ci-ephemeral-pg (GitHub CI services.postgres)"}
 ]}

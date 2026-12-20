@@ -189,7 +189,7 @@ def parse(argv):
         rest = argv[1:]
         if not rest:
             return "git", None
-        if len(rest) == 2 and rest[0] == "--base-commit" and rest[1]:
+        if len(rest) == 2 and rest[0] in ("--base-commit", "--base-ref") and rest[1]:
             return "git", rest[1]
         raise Refusal("usage", "args")
     base = head = None
