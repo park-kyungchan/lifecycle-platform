@@ -15,7 +15,7 @@ Environment=HOME=/root
 Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 Environment=ONT_ROLE=watch
 PrivateTmp=no
-ProtectSystem=strict
+ProtectSystem=full
 ReadWritePaths=-/tmp -/root/.npm/_cacache -/root/.agy-accounts/a/.npm/_cacache -/root/.bun/install/cache -/root/.agy-accounts/a/.bun/install/cache -/root/.agy-accounts/b/.bun/install/cache -/var/lib/agent-platform/archive -/run/ap-pg/socket
 NoNewPrivileges=yes
 ProtectKernelModules=yes

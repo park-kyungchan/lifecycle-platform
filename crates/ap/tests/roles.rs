@@ -472,6 +472,7 @@ fn every_service_names_its_role() {
         ("ap-credit-feed", "watch"),
         ("ap-bypass-audit", "watch"),
         ("ap-record-triage", "watch"),
+        ("ap-local-hygiene", "watch"),
         ("ap-measure-sessions", "measure"),
         ("ap-restore-drill", "measure"),
         ("ap-storage-check", "verifier"),
