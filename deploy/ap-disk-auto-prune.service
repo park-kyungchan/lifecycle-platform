@@ -6,7 +6,7 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-disk-auto-prune --dry-run
+ExecStart=/usr/bin/python3 -I -B /usr/local/lib/agent-platform/archive/ap-disk-auto-prune --dry-run
 Slice=agents.slice
 Nice=19
 IOSchedulingClass=idle

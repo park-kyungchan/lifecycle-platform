@@ -1892,6 +1892,145 @@ fn r18_show_prints_the_criteria_of_a_draft_in_the_order_it_listed_them() {
     );
 }
 
+// spec: specs/ap/intent.md#R18
+#[test]
+fn r18_show_skips_log_when_criteria_added_at_are_distinct() {
+    let keys = |v: &Value| {
+        v["criteria"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["criterion"].clone())
+            .collect::<Vec<_>>()
+    };
+    // 0 criteria: zero `ont log` calls.
+    let mut f = F::new();
+    f.put(
+        "widget-report",
+        json!({"object_type": "intent", "status": "draft", "outcome": "O", "first_user": "U"}),
+    );
+    f.calls.clear();
+    let v = show(&mut f);
+    assert!(keys(&v).is_empty());
+    assert_eq!(f.calls.iter().filter(|c| c.0[0] == "log").count(), 0);
+
+    // 1 criterion: zero `ont log` calls.
+    f.put(
+        "k-only",
+        json!({"object_type": "criterion", "intent": oid("intent", "widget-report"),
+            "statement": "One.", "check": "c1", "state": "open", "added_at": "2026-11-17T12:00:01Z"}),
+    );
+    f.calls.clear();
+    let v = show(&mut f);
+    assert_eq!(keys(&v), [json!("k-only")]);
+    assert_eq!(f.calls.iter().filter(|c| c.0[0] == "log").count(), 0);
+
+    // Multiple criteria with distinct `added_at` timestamps (keys out of chronological order):
+    // zero `ont log` calls and strictly ordered by `added_at` ascending.
+    let mut f = F::new();
+    f.put(
+        "widget-report",
+        json!({"object_type": "intent", "status": "draft", "outcome": "O", "first_user": "U"}),
+    );
+    for (k, at) in [
+        ("k-zz", "2026-11-17T12:00:01Z"),
+        ("k-mm", "2026-11-17T12:00:02Z"),
+        ("k-aa", "2026-11-17T12:00:03Z"),
+    ] {
+        f.put(
+            k,
+            json!({"object_type": "criterion", "intent": oid("intent", "widget-report"),
+                "statement": k, "check": "c", "state": "open", "added_at": at}),
+        );
+    }
+    f.calls.clear();
+    let v = show(&mut f);
+    assert_eq!(keys(&v), [json!("k-zz"), json!("k-mm"), json!("k-aa")]);
+    assert_eq!(
+        f.calls.iter().filter(|c| c.0[0] == "log").count(),
+        0,
+        "distinct added_at must skip ont log completely"
+    );
+}
+
+// spec: specs/ap/intent.md#R18
+#[test]
+fn r18_show_tied_criteria_breaks_early_without_reading_trailing_log_pages() {
+    let mut f = F::new();
+    // Seed 5 older unrelated `add_criterion` log rows that sit on trailing pages.
+    for i in 0..5 {
+        f.rows.push(json!({
+            "action_type": "add_criterion",
+            "outcome": "applied",
+            "parameters": {"intent": oid("intent", "other-intent")},
+            "edits": [{"change": "initial", "id": oid("criterion", &format!("old-{i}"))}]
+        }));
+    }
+    // Draft with one early criterion at 12:00:01Z, then two tied at 12:00:02Z (`k-zz`, `k-aa`),
+    // then one later distinct criterion at 12:00:03Z (`c-late`).
+    f.keys = vec!["c-early", "k-zz", "k-aa", "c-late"];
+    f.now = "2026-11-17T12:00:01Z".into();
+    run(
+        &mut f,
+        &with(
+            draft(),
+            json!({"criteria": [{"statement": "Early.", "check": "c0"}]}),
+        ),
+    );
+    // Add two tied criteria at 12:00:02Z whose creation order (`k-zz`, `k-aa`) reverses key order.
+    f.now = "2026-11-17T12:00:02Z".into();
+    run(
+        &mut f,
+        &with(
+            writer("criterion", "t1"),
+            json!({"do": "add", "intent": "widget-report", "statement": "Tie1.", "check": "c1"}),
+        ),
+    );
+    run(
+        &mut f,
+        &with(
+            writer("criterion", "t2"),
+            json!({"do": "add", "intent": "widget-report", "statement": "Tie2.", "check": "c2"}),
+        ),
+    );
+    // Add one later criterion at 12:00:03Z (distinct, sits on page 1 newest-first).
+    f.now = "2026-11-17T12:00:03Z".into();
+    run(
+        &mut f,
+        &with(
+            writer("criterion", "t3"),
+            json!({"do": "add", "intent": "widget-report", "statement": "Late.", "check": "c3"}),
+        ),
+    );
+
+    // Total log rows = 5 older + c-early + k-zz + k-aa + c-late = 9 pages when page = 1.
+    // Newest-first pages: [c-late], [k-aa], [k-zz], [c-early], [old-4..old-0].
+    // Only {k-zz, k-aa} are tied -> must break after page 3 without scanning pages 4..9!
+    f.page = 1;
+    f.calls.clear();
+    let v = show(&mut f);
+    let got: Vec<Value> = v["criteria"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["criterion"].clone())
+        .collect();
+    assert_eq!(
+        got,
+        [
+            json!("c-early"),
+            json!("k-zz"),
+            json!("k-aa"),
+            json!("c-late")
+        ]
+    );
+    let logs = f.calls.iter().filter(|c| c.0[0] == "log").count();
+    assert_eq!(
+        logs, 3,
+        "must stop paging ont log as soon as all tied keys are found"
+    );
+}
+
 // spec: specs/ap/intent.md#R19
 #[test]
 fn r19_show_answers_the_intent_as_stored_and_how_it_was_confirmed() {

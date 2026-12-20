@@ -918,7 +918,37 @@ fn r10_r11_status_request_and_intent_run_over_http_and_skip_local_vps_files() {
                 }
             }),
         ),
-        ServerAction::Json(200, empty_search()), // criteria
+        ServerAction::Json(
+            200,
+            json!({
+                "status": "ok",
+                "now": 1_795_000_000,
+                "result": {
+                    "objects": [
+                        {
+                            "id": {"object_type": "criterion", "namespace": {"instance": "vps://palantirkc", "account": "root"}, "native_key": "cr-b"},
+                            "head": {"fields": {
+                                "statement": {"kind": "value", "value": "Second"},
+                                "check": {"kind": "value", "value": "c2"},
+                                "state": {"kind": "value", "value": "open"},
+                                "added_at": {"kind": "value", "value": "2026-11-24T12:00:00Z"}
+                            }}
+                        },
+                        {
+                            "id": {"object_type": "criterion", "namespace": {"instance": "vps://palantirkc", "account": "root"}, "native_key": "cr-a"},
+                            "head": {"fields": {
+                                "statement": {"kind": "value", "value": "First"},
+                                "check": {"kind": "value", "value": "c1"},
+                                "state": {"kind": "value", "value": "open"},
+                                "added_at": {"kind": "value", "value": "2026-11-24T12:00:00Z"}
+                            }}
+                        }
+                    ],
+                    "basis": {"qualified": true},
+                    "continuation": null
+                }
+            }),
+        ), // tied criteria trigger POST /v1/log
         ServerAction::Json(200, empty_search()), // requests route=intent
         ServerAction::Json(200, empty_search()), // requests route=subject
         ServerAction::Json(

@@ -206,8 +206,10 @@ struct Call<'a> {
     scripts_at: Option<(String, String)>,
     /// `AP_INSTALL_LOCK`, the lock of `scripts/install-ap.sh` (R77).
     install_lock: String,
-    /// `AP_LIB_DIR`, the install directory for `scripts/backup-store.sh`.
+    /// `AP_LIB_DIR`, the install directory for `scripts/backup-store.sh` and `archive/` bundle.
     lib_dir: String,
+    /// True once `archive_scripts` has run in this call (before `units()` on install/rollback).
+    archive_scripts_ran: bool,
     /// Validated single-use `owner_word` id for `ci_override` (E-1: attached ONLY to `deliver_pair` `TARGET`).
     ci_override_word: Option<Value>,
 }
@@ -1731,6 +1733,7 @@ fn deliver_pair(
         }
         c.pair_installed = Some((tip.clone(), Some(from.clone())));
         c.scripts_at = Some((from.clone(), tip.clone()));
+        archive_scripts(s, c, &from, &tip);
         let units = units(s, c, &from, &tip, false);
         if code.is_null() {
             code = units;
@@ -1932,6 +1935,7 @@ fn rollback(s: &mut impl System, c: &mut Call, target: &Value) -> Step<()> {
     let mut code = first_code(&ran);
     if outcome == "installed" {
         c.scripts_at = Some((here.clone(), back.clone()));
+        archive_scripts(s, c, &here, &back);
         let units = units(s, c, &here, &back, true);
         if code.is_null() {
             code = units;
@@ -4836,10 +4840,144 @@ fn units(s: &mut impl System, c: &mut Call, base: &str, to: &str, _rollback: boo
 }
 /// The scripts of the delivered commit that are installed beside `ap` (R77), by name.
 const SCRIPTS: [&str; 3] = ["ap-adhoc-run", "ap-batch-claude", "ap-batch-vertex"];
+/// The archive runner bundle installed under `{AP_LIB_DIR}/archive/` before `units()` runs.
+const ARCHIVE_SCRIPTS: [(&str, &str, u32); 3] = [
+    ("ap-disk-auto-prune", "100755", 0o755),
+    ("ap-archive", "100755", 0o755),
+    ("ap_storage_denylist.py", "100644", 0o644),
+];
+/// Whether the file at `path` is a regular file of exact mode `expected` (no special bits).
+fn mode_eq(path: &str, expected: u32) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|m| m.file_type().is_file() && m.permissions().mode() & 0o7777 == expected)
+}
 /// Whether the file at `path` is a regular file of mode 0755.
 fn mode_755(path: &str) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::symlink_metadata(path).is_ok_and(|m| m.permissions().mode() & 0o7777 == 0o755)
+    mode_eq(path, 0o755)
+}
+/// Installs the archive runner bundle (`scripts/ap-disk-auto-prune` `0755`,
+/// `scripts/ap-archive` `0755`, `scripts/ap_storage_denylist.py` `0644`) of `to` into
+/// `{AP_LIB_DIR}/archive/` (default `/usr/local/lib/agent-platform/archive/`) atomically before
+/// `units()` runs on forward install and rollback (and on `current` sync). Leaves `end`, `code`,
+/// and exit unchanged. Omits `rec["archive_scripts"]` when the commit carries none of the bundle.
+fn archive_scripts(s: &mut impl System, c: &mut Call, base: &str, to: &str) {
+    c.archive_scripts_ran = true;
+    let Some(listed) = git(
+        s,
+        c,
+        &[
+            "ls-tree",
+            to,
+            "--",
+            "scripts/ap-disk-auto-prune",
+            "scripts/ap-archive",
+            "scripts/ap_storage_denylist.py",
+        ],
+    ) else {
+        return;
+    };
+    let present: Vec<bool> = ARCHIVE_SCRIPTS
+        .iter()
+        .map(|(name, git_mode, _)| {
+            let wanted = format!("scripts/{name}");
+            listed.lines().any(|x| {
+                x.split_once('\t').is_some_and(|(meta, p)| {
+                    p == wanted && meta.split(' ').take(2).eq([*git_mode, "blob"])
+                })
+            })
+        })
+        .collect();
+    if !present.iter().any(|&p| p) {
+        return;
+    }
+    let dir = format!("{}/archive", c.lib_dir);
+    let path = |n: &str| format!("{dir}/{n}");
+    let Some(_lock) = take(&c.install_lock) else {
+        let out: Vec<Value> = ARCHIVE_SCRIPTS
+            .iter()
+            .map(|(name, _, _)| {
+                let before = file_digest(&path(name));
+                json!({"name": name, "before": before, "after": before, "result": "busy"})
+            })
+            .collect();
+        c.rec["archive_scripts"] = json!(out);
+        return;
+    };
+    struct ArchiveRow {
+        name: &'static str,
+        mode: u32,
+        before: Value,
+        result: &'static str,
+        bytes: Option<Vec<u8>>,
+    }
+    let mut rows: Vec<ArchiveRow> = vec![];
+    for ((name, _, fs_mode), is_present) in ARCHIVE_SCRIPTS.iter().zip(present) {
+        let target = path(name);
+        let before = file_digest(&target);
+        let wanted = format!("scripts/{name}");
+        let mut bytes = None;
+        let result = if !is_present {
+            "absent"
+        } else if let Some(w) = git_bytes(s, c, &["show", &format!("{to}:{wanted}")]) {
+            let result = match entry(&target) {
+                Entry::Absent => "written",
+                Entry::File(b) if b == w => {
+                    if mode_eq(&target, *fs_mode) {
+                        "same"
+                    } else {
+                        "written"
+                    }
+                }
+                Entry::File(b) => match had_path(s, c, base, &wanted, &b) {
+                    Some(true) => "written",
+                    Some(false) => "host_differs",
+                    None => "failed",
+                },
+                Entry::Other => "host_differs",
+            };
+            if result == "written" {
+                bytes = Some(w);
+            }
+            result
+        } else {
+            "failed"
+        };
+        rows.push(ArchiveRow {
+            name,
+            mode: *fs_mode,
+            before,
+            result,
+            bytes,
+        });
+    }
+    // Never write a partial bundle if reading or verifying any member failed before writes start.
+    let pre_failed = rows.iter().any(|r| r.result == "failed");
+    let any_writes = !pre_failed && rows.iter().any(|r| r.bytes.is_some());
+    let dir_ok = !any_writes || std::fs::create_dir_all(&dir).is_ok();
+    let mut out = vec![];
+    for row in rows {
+        let mut result = row.result;
+        if pre_failed {
+            if result == "written" {
+                result = "failed";
+            }
+        } else if let Some(b) = &row.bytes
+            && (!dir_ok || !put(&dir, row.name, b, row.mode))
+        {
+            result = "failed";
+        }
+        let target = path(row.name);
+        let after = file_digest(&target);
+        if result == "written"
+            && (row.bytes.as_deref().map(|b| json!(digest(b))) != Some(after.clone())
+                || !mode_eq(&target, row.mode))
+        {
+            result = "failed";
+        }
+        out.push(json!({"name": row.name, "before": row.before, "after": after, "result": result}));
+    }
+    c.rec["archive_scripts"] = json!(out);
 }
 /// The runners `scripts/ap-adhoc-run`, `scripts/ap-batch-claude` and `scripts/ap-batch-vertex` of
 /// `to` on the host, from `base` (R77, R78): the record's `scripts`. It sets no code and changes
@@ -6036,6 +6174,29 @@ fn collect_pass_members(rec: &Value, is_rollback: bool) -> Vec<PassMember> {
         }
     }
 
+    if let Some(archive_rows) = rec.get("archive_scripts").and_then(Value::as_array) {
+        for row in archive_rows {
+            let name = match row["name"].as_str().unwrap_or("") {
+                "ap-disk-auto-prune" => "ap-disk-auto-prune",
+                "ap-archive" => "ap-archive",
+                "ap_storage_denylist.py" => "ap_storage_denylist.py",
+                _ => "unknown",
+            };
+            let res = row["result"].as_str().unwrap_or("failed");
+            let mr = match res {
+                "same" | "written" | "absent" => "ok",
+                "busy" => "skipped",
+                _ => "failed",
+            };
+            members.push(PassMember {
+                member: format!("archive_scripts:{name}"),
+                member_result: mr,
+                reason_code: res.to_owned(),
+                detail: String::new(),
+            });
+        }
+    }
+
     if let Some(bs) = rec.get("backup_script").and_then(Value::as_object) {
         let res = bs.get("result").and_then(Value::as_str).unwrap_or("failed");
         let mr = match res {
@@ -6225,6 +6386,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
         scripts_at: None,
         install_lock: var(&env, "AP_INSTALL_LOCK", "/run/lock/ap-install.lock"),
         lib_dir: var(&env, "AP_LIB_DIR", "/usr/local/lib/agent-platform"),
+        archive_scripts_ran: false,
         ci_override_word: None,
         env,
     };
@@ -6319,6 +6481,9 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
         c.rec["etc"] = configuration(s, &mut c);
     }
     if ended && let Some((base, to)) = c.scripts_at.clone() {
+        if !c.archive_scripts_ran {
+            archive_scripts(s, &mut c, &base, &to);
+        }
         scripts(s, &mut c, &base, &to);
         backup_script(s, &mut c, &base, &to);
     }
@@ -6533,6 +6698,7 @@ mod pg_ddl_tests {
             scripts_at: None,
             install_lock: "/tmp/ilock".into(),
             lib_dir: "/tmp/lib".into(),
+            archive_scripts_ran: false,
             ci_override_word: None,
         }
     }

@@ -1479,14 +1479,53 @@ fn show(s: &mut impl System, store: Option<&str>, r: &Value) -> Result<Value, Fa
     let key = key(r, "intent")?;
     let intent = at(store::get(s, store, "intent", key), "intent")?;
     let v = intent.ok_or_else(|| error("unknown_intent", "intent"))?;
-    let mut v = store::intent_shown(s, store, key, v)?;
+    let (mut v, added_at) = store::intent_shown_with_added_at(s, store, key, v)?;
+    if added_at.len() <= 1 {
+        return Ok(v);
+    }
     // `added_at` is equal to the second for the criteria of one `draft` and their keys are hashes:
-    // the order of the draft is the order the log gives their creation.
-    let logged = at(store::criteria_logged(s, store, key), "criteria")?;
+    // only when two criteria share the same `added_at` (or one lacks `added_at`) must we read the
+    // action log to recover creation order.
+    if added_at.iter().any(|(_, ts)| ts.is_none()) {
+        let logged = at(store::criteria_logged(s, store, key), "criteria")?;
+        let place = |c: &Value| logged.iter().position(|k| c["criterion"] == *k);
+        if let Some(list) = v["criteria"].as_array_mut() {
+            // Stable: a criterion the log does not hold keeps its place, ahead of the logged ones.
+            list.sort_by_key(place);
+        }
+        return Ok(v);
+    }
+    // `intent_shown_with_added_at` sorted `criteria` (and `added_at`) by `(added_at, key)`,
+    // so equal timestamps form contiguous runs.
+    let mut tied_runs: Vec<std::ops::Range<usize>> = vec![];
+    let mut tied_keys = std::collections::HashSet::new();
+    let mut i = 0;
+    while i < added_at.len() {
+        let mut j = i + 1;
+        while j < added_at.len() && added_at[j].1 == added_at[i].1 {
+            j += 1;
+        }
+        if j - i > 1 {
+            for (k, _) in &added_at[i..j] {
+                tied_keys.insert(k.clone());
+            }
+            tied_runs.push(i..j);
+        }
+        i = j;
+    }
+    if tied_keys.is_empty() {
+        return Ok(v);
+    }
+    let logged = at(
+        store::criteria_logged_subset(s, store, key, &tied_keys),
+        "criteria",
+    )?;
     let place = |c: &Value| logged.iter().position(|k| c["criterion"] == *k);
     if let Some(list) = v["criteria"].as_array_mut() {
-        // Stable: a criterion the log does not hold keeps its place, ahead of the logged ones.
-        list.sort_by_key(place);
+        for run in tied_runs {
+            // Stable within each tied second: unlogged criteria keep their place ahead of logged ones.
+            list[run].sort_by_key(place);
+        }
     }
     Ok(v)
 }

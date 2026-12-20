@@ -1031,10 +1031,32 @@ pub fn criteria_logged(
     store: Option<&str>,
     key: &str,
 ) -> Result<Vec<String>, Failure> {
+    criteria_logged_matching(s, store, key, None)
+}
+/// Like `criteria_logged`, restricted to the criterion keys in `needed`, breaking out of the
+/// `ont log` pagination loop as soon as every needed key has been seen.
+pub fn criteria_logged_subset(
+    s: &mut impl System,
+    store: Option<&str>,
+    key: &str,
+    needed: &std::collections::HashSet<String>,
+) -> Result<Vec<String>, Failure> {
+    if needed.is_empty() {
+        return Ok(vec![]);
+    }
+    criteria_logged_matching(s, store, key, Some(needed))
+}
+fn criteria_logged_matching(
+    s: &mut impl System,
+    store: Option<&str>,
+    key: &str,
+    needed: Option<&std::collections::HashSet<String>>,
+) -> Result<Vec<String>, Failure> {
     let mut q = json!({"action_type": "add_criterion", "outcome": "applied", "parameters": true,
         "limit": 200});
     let mut newest_first = vec![];
-    loop {
+    let mut seen = needed.map(|n| std::collections::HashSet::with_capacity(n.len()));
+    'pages: loop {
         let v = call(s, store, &["log"], &q)?;
         let r = &v["result"];
         let unreadable = || error("store_answer_unreadable", "log");
@@ -1045,7 +1067,16 @@ pub fn criteria_logged(
             for e in row["edits"].as_array().into_iter().flatten() {
                 let made = e["change"] == "initial" && e["id"]["object_type"] == "criterion";
                 if let Some(k) = e["id"]["native_key"].as_str().filter(|_| made) {
-                    newest_first.push(k.to_owned());
+                    if let (Some(need), Some(found)) = (needed, seen.as_mut()) {
+                        if need.contains(k) && found.insert(k.to_owned()) {
+                            newest_first.push(k.to_owned());
+                            if found.len() == need.len() {
+                                break 'pages;
+                            }
+                        }
+                    } else {
+                        newest_first.push(k.to_owned());
+                    }
                 }
             }
         }
@@ -1282,14 +1313,26 @@ pub fn confirmed(v: &Value) -> &'static str {
         _ => "no",
     }
 }
+/// One criterion's native key and optional non-empty `added_at` timestamp, in `intent_shown` order.
+pub type CriterionAddedAt = (String, Option<String>);
 /// The intent `key`, whose fields `v` were read, as `ap intent show` prints it: with `intent`, its
 /// `criteria` (by `added_at`), the `requests` routed to it (by `said_at`) and `confirmed`.
 pub fn intent_shown(
     s: &mut impl System,
     store: Option<&str>,
     key: &str,
-    mut v: Value,
+    v: Value,
 ) -> Result<Value, Failure> {
+    Ok(intent_shown_with_added_at(s, store, key, v)?.0)
+}
+/// Like `intent_shown`, also returning each criterion's `(native_key, added_at)` in the same order
+/// as `v["criteria"]` so `ap intent show` can skip `ont log` when no `added_at` timestamps collide.
+pub fn intent_shown_with_added_at(
+    s: &mut impl System,
+    store: Option<&str>,
+    key: &str,
+    mut v: Value,
+) -> Result<(Value, Vec<CriterionAddedAt>), Failure> {
     let by = |t: &'static str| {
         move |o: &Found| (o.1[t].as_str().unwrap_or_default().to_owned(), o.0.clone())
     };
@@ -1299,6 +1342,16 @@ pub fn intent_shown(
         "criteria",
     )?;
     criteria.sort_by_key(by("added_at"));
+    let added_at: Vec<(String, Option<String>)> = criteria
+        .iter()
+        .map(|(k, f)| {
+            let ts = f["added_at"]
+                .as_str()
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned);
+            (k.clone(), ts)
+        })
+        .collect();
     let all = vec![eq("status", json!("current")), eq("route", json!("intent"))];
     let mut requests = at(search(s, store, "request", all), "requests")?;
     requests.retain(|(_, f)| f["intent"]["native_key"] == key);
@@ -1325,7 +1378,7 @@ pub fn intent_shown(
     v["criteria"] = criteria.into_iter().map(criterion).collect();
     v["requests"] = requests.into_iter().map(request).collect();
     v["confirmed"] = json!(confirmed(&v));
-    Ok(v)
+    Ok((v, added_at))
 }
 pub fn bad(f: &str) -> Failure {
     error("invalid_input", f)
