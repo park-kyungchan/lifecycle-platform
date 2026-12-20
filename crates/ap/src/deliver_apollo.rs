@@ -519,11 +519,25 @@ fn summarize_check_ddl(parsed: &Value) -> Value {
         .get("phase")
         .and_then(Value::as_str)
         .unwrap_or("legacy_v0");
+    let pack_upgrade_required = parsed
+        .get("pack_upgrade_required")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let pack_version_newer = parsed
+        .get("pack_version_newer")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     json!({
         "phase": phase,
         "ok": ok,
-        "pg_ddl_pending": !ok && !held,
+        "pg_ddl_pending": (!ok && !held) || pack_upgrade_required || pack_version_newer,
         "pg_ddl_held_legacy": held,
+        "hot_pack_version": parsed.get("hot_pack_version"),
+        "expected_hot_pack_version": parsed.get("expected_hot_pack_version"),
+        "rollback_reason": parsed.get("rollback_reason"),
+        "target_pack_version": parsed.get("target_pack_version"),
+        "pack_upgrade_required": pack_upgrade_required,
+        "pack_version_newer": pack_version_newer,
         "installed_ddl_digest": parsed.get("installed_ddl_digest"),
         "expected_ddl_digest": parsed.get("expected_ddl_digest"),
     })
@@ -728,5 +742,41 @@ mod tests {
         assert_eq!(out["status"], "deferred", "{out}");
         assert_eq!(out["defer_reason"], "spoke_intermittent_offline", "{out}");
         assert_eq!(out["blocking_constraints"], json!([]), "{out}");
+    }
+
+    #[test]
+    fn summarize_check_ddl_includes_pack_upgrade_and_downgrade_fields() {
+        let up = summarize_check_ddl(&json!({
+            "phase": "active",
+            "ok": false,
+            "hold_auto_reactivate": false,
+            "hot_pack_version": 1,
+            "expected_hot_pack_version": 2,
+            "rollback_reason": null,
+            "target_pack_version": null,
+            "pack_upgrade_required": true,
+            "pack_version_newer": false,
+            "installed_ddl_digest": "aa",
+            "expected_ddl_digest": "bb"
+        }));
+        assert_eq!(up["pg_ddl_pending"], true);
+        assert_eq!(up["pack_upgrade_required"], true);
+        assert_eq!(up["pack_version_newer"], false);
+        assert_eq!(up["hot_pack_version"], 1);
+        assert_eq!(up["expected_hot_pack_version"], 2);
+
+        let down = summarize_check_ddl(&json!({
+            "phase": "active",
+            "ok": true,
+            "hold_auto_reactivate": false,
+            "hot_pack_version": 3,
+            "expected_hot_pack_version": 2,
+            "rollback_reason": null,
+            "target_pack_version": null,
+            "pack_upgrade_required": false,
+            "pack_version_newer": true
+        }));
+        assert_eq!(down["pg_ddl_pending"], true);
+        assert_eq!(down["pack_version_newer"], true);
     }
 }

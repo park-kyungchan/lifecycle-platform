@@ -29,15 +29,21 @@ pub const MAX_IDENT_BYTES: usize = 63;
 /// `retracted`, PostgreSQL's limit of 8).
 pub const MAX_STAT_EXPRESSIONS: usize = 6;
 /// Current `hot_fields` packer format version.
-pub const HOT_PACK_VERSION: u32 = 1;
+pub const HOT_PACK_VERSION: u32 = 2;
 /// Maximum on-disk JSONB size (`pg_column_size`) of a `hot_fields` envelope.
-pub const HOT_ENVELOPE_MAX_BYTES: usize = 1200;
+pub const HOT_ENVELOPE_MAX_BYTES: usize = 2400;
 /// Fast per-value reject threshold for `hot_fields` packing.
-pub const HOT_SINGLE_VAL_MAX_BYTES: usize = 384;
+pub const HOT_SINGLE_VAL_MAX_BYTES: usize = 512;
+/// Maximum UTF-8 byte length for a Tier-0 string scalar in packer v2.
+pub const HOT_TIER0_STR_MAX_BYTES: usize = 64;
+/// Maximum `pg_column_size` for a Tier-0 `ont-core::Id` reference object in packer v2.
+pub const HOT_TIER0_REF_MAX_BYTES: usize = 256;
+/// Conservative byte margin for bulk prefix jump (varlena header + alignment).
+pub const HOT_PREFIX_MARGIN_BYTES: usize = 16;
 /// Format tag of the persisted schema DDL state JSON document.
 pub const DDL_STATE_FORMAT: &str = "ont_ddl_state_v1";
 /// Comment prefix on `ont_pack_hot_fields(jsonb)`.
-pub const PACK_TAG_PREFIX: &str = "ont-pack:v1:";
+pub const PACK_TAG_PREFIX: &str = "ont-pack:v2:";
 /// Comment prefix on `hot_fields`-based leaf expression indexes.
 pub const IDX_TAG_PREFIX: &str = "ont-idx:v2:";
 /// Comment prefix on legacy `fields`-based staged rollback indexes.
@@ -85,17 +91,26 @@ pub struct DdlState {
     pub backfill_cursor: Option<(String, String)>,
     pub needs_full_recompute: bool,
     pub hold_auto_reactivate: bool,
+    /// Rollback reason (`None | Some("operator") | Some("pack_upgrade")`), backward-compatible with v1 comments.
+    pub rollback_reason: Option<String>,
+    /// Target pack version persisted during `pack_upgrade` rollback so `rolled_back` keeps downgrade checks intact (`W10C-F6`).
+    pub target_pack_version: Option<u32>,
     pub updated_at: i64,
 }
 
 impl DdlState {
+    /// Forward intermediate migration states that must match `HOT_PACK_VERSION` (`W10C-F6`).
+    pub fn is_forward_intermediate(&self) -> bool {
+        matches!(
+            self.phase.as_str(),
+            "backfilling" | "validating_not_null" | "swapping"
+        )
+    }
+
     /// Intermediate migration states that block `install_schema` /
     /// `install_planned` with `store_busy` even after controller disconnect (`MF3-2`).
     pub fn is_intermediate(&self) -> bool {
-        matches!(
-            self.phase.as_str(),
-            "backfilling" | "validating_not_null" | "swapping" | "rolling_back"
-        )
+        self.is_forward_intermediate() || self.phase == "rolling_back"
     }
 
     pub fn parse_comment(comment: &str) -> Option<Self> {
@@ -139,6 +154,16 @@ impl DdlState {
                 .get("hold_auto_reactivate")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            rollback_reason: match obj.get("rollback_reason") {
+                Some(Value::String(s)) => Some(s.clone()),
+                Some(Value::Null) | None => None,
+                _ => return None,
+            },
+            target_pack_version: match obj.get("target_pack_version") {
+                Some(Value::Number(n)) => Some(u32::try_from(n.as_u64()?).ok()?),
+                Some(Value::Null) | None => None,
+                _ => return None,
+            },
             updated_at: obj.get("updated_at")?.as_i64()?,
         })
     }
@@ -156,6 +181,8 @@ impl DdlState {
             "backfill_cursor": self.backfill_cursor.as_ref().map(|(t, k)| json!([t, k])),
             "needs_full_recompute": self.needs_full_recompute,
             "hold_auto_reactivate": self.hold_auto_reactivate,
+            "rollback_reason": self.rollback_reason,
+            "target_pack_version": self.target_pack_version,
             "updated_at": self.updated_at,
         })
     }
@@ -318,85 +345,210 @@ pub fn pack_function_body_pub(pg_schema: &str) -> Result<String, Refusal> {
     pack_function_body(pg_schema)
 }
 
-/// Canonical PL/pgSQL body of `ont_pack_hot_fields(jsonb)` (`COLLATE "C"`,
-/// `SET search_path = ''`, hard cap `pg_column_size <= 1200`, `'{"a":1}'` fallback).
+/// SQL predicate matching a real `ont_core::Id` JSON shape (`W10C-F2`):
+/// `{"object_type": "<nonempty>", "namespace": {"instance": "<nonempty>", "account": "<nonempty>"}, "native_key": "<nonempty>"}`
+/// with exact key counts matching `#[serde(deny_unknown_fields)]` (`engine/crates/ont-core/src/lib.rs:69-81`).
+/// Guarded by `CASE WHEN` so `jsonb_object_keys` is never called on non-objects.
+const TIER0_REF_PREDICATE: &str = "CASE WHEN typ = 'object' AND sz <= c_tier0_ref THEN \
+CASE WHEN pg_catalog.jsonb_exists(val, 'object_type') \
+AND pg_catalog.jsonb_exists(val, 'namespace') \
+AND pg_catalog.jsonb_exists(val, 'native_key') \
+AND (SELECT pg_catalog.count(*) FROM pg_catalog.jsonb_object_keys(val)) = 3 \
+AND pg_catalog.jsonb_typeof(val OPERATOR(pg_catalog.->) 'object_type') = 'string' \
+AND pg_catalog.jsonb_typeof(val OPERATOR(pg_catalog.->) 'native_key') = 'string' \
+AND pg_catalog.jsonb_typeof(val OPERATOR(pg_catalog.->) 'namespace') = 'object' \
+THEN CASE WHEN pg_catalog.jsonb_exists(val OPERATOR(pg_catalog.->) 'namespace', 'instance') \
+AND pg_catalog.jsonb_exists(val OPERATOR(pg_catalog.->) 'namespace', 'account') \
+AND (SELECT pg_catalog.count(*) FROM pg_catalog.jsonb_object_keys(val OPERATOR(pg_catalog.->) 'namespace')) = 2 \
+AND pg_catalog.jsonb_typeof((val OPERATOR(pg_catalog.->) 'namespace') OPERATOR(pg_catalog.->) 'instance') = 'string' \
+AND pg_catalog.jsonb_typeof((val OPERATOR(pg_catalog.->) 'namespace') OPERATOR(pg_catalog.->) 'account') = 'string' \
+AND pg_catalog.octet_length(val OPERATOR(pg_catalog.#>>) ARRAY['object_type']) > 0 \
+AND pg_catalog.octet_length(val OPERATOR(pg_catalog.#>>) ARRAY['native_key']) > 0 \
+AND pg_catalog.octet_length((val OPERATOR(pg_catalog.->) 'namespace') OPERATOR(pg_catalog.#>>) ARRAY['instance']) > 0 \
+AND pg_catalog.octet_length((val OPERATOR(pg_catalog.->) 'namespace') OPERATOR(pg_catalog.#>>) ARRAY['account']) > 0 \
+THEN true ELSE false END ELSE false END ELSE false END";
+
+/// Canonical PL/pgSQL body of `ont_pack_hot_fields(jsonb)` v2 (`W10C-F1..F3`, `W10C-N1`):
+/// monotonic `x`-first reserve-and-promote packer with `COLLATE "C"`,
+/// explicit `OPERATOR(pg_catalog.<op>)` qualification, `SET search_path = ''`,
+/// single-SQL fast-path, safe bulk prefix jump using temporary `v_pref_x_rem`,
+/// exact greedy tail promotion (no unsound failure-pruning), and hard cap
+/// `pg_column_size <= HOT_ENVELOPE_MAX_BYTES` (2400).
 /// Never referenced by any index expression (`N4-7`).
 fn pack_function_body(_pg_schema: &str) -> Result<String, Refusal> {
     Ok(format!(
         "DECLARE
-  v_map       jsonb := '{{}}'::jsonb;
-  x_map       jsonb := '{{}}'::jsonb;
-  v_cand      jsonb;
-  v_final     jsonb;
-  v_next_v    jsonb;
-  rec         record;
-  c_max_env   CONSTANT integer := {HOT_ENVELOPE_MAX_BYTES};
-  c_max_val   CONSTANT integer := {HOT_SINGLE_VAL_MAX_BYTES};
+  v_map          jsonb := '{{}}'::jsonb;
+  x_map          jsonb := '{{}}'::jsonb;
+  v_cur_env      jsonb;
+  v_cand         jsonb;
+  v_next_v       jsonb;
+  v_next_x       jsonb;
+  v_base_sz      integer;
+  v_pref_ord     integer := 0;
+  v_x_rem        integer := 0;
+  v_pref_x_rem   integer := 0;
+  rec            record;
+  c_max_env      CONSTANT integer := {HOT_ENVELOPE_MAX_BYTES};
+  c_max_val      CONSTANT integer := {HOT_SINGLE_VAL_MAX_BYTES};
+  c_tier0_str    CONSTANT integer := {HOT_TIER0_STR_MAX_BYTES};
+  c_tier0_ref    CONSTANT integer := {HOT_TIER0_REF_MAX_BYTES};
+  c_pref_margin  CONSTANT integer := {HOT_PREFIX_MARGIN_BYTES};
 BEGIN
   IF pg_catalog.jsonb_typeof(p_fields) <> 'object' THEN
     RETURN '{{\"a\":1}}'::jsonb;
   END IF;
 
-  SELECT COALESCE(pg_catalog.jsonb_object_agg(e.key, 1), '{{}}'::jsonb)
-  INTO x_map
+  SELECT
+    COALESCE(pg_catalog.jsonb_object_agg(e.key, 1), '{{}}'::jsonb),
+    pg_catalog.count(*)::integer
+  INTO x_map, v_x_rem
   FROM pg_catalog.jsonb_each(p_fields) AS e(key, obj)
   WHERE pg_catalog.jsonb_typeof(e.obj) = 'object'
-    AND pg_catalog.jsonb_exists(e.obj, 'value')
-    AND pg_catalog.pg_column_size(e.obj OPERATOR(pg_catalog.->) 'value') > c_max_val;
+    AND pg_catalog.jsonb_exists(e.obj, 'value');
 
-  IF x_map <> '{{}}'::jsonb THEN
-    v_cand := pg_catalog.jsonb_build_object('v', v_map, 'x', x_map);
-    IF pg_catalog.pg_column_size(v_cand) > c_max_env THEN
-      RETURN '{{\"a\":1}}'::jsonb;
+  IF v_x_rem = 0 THEN
+    RETURN '{{\"v\":{{}}}}'::jsonb;
+  END IF;
+
+  v_cur_env := pg_catalog.jsonb_build_object('v', v_map, 'x', x_map);
+  v_base_sz := pg_catalog.pg_column_size(v_cur_env);
+  IF v_base_sz > c_max_env THEN
+    RETURN '{{\"a\":1}}'::jsonb;
+  END IF;
+
+  SELECT
+    CASE
+      WHEN COALESCE(x_cold, '{{}}'::jsonb) = '{{}}'::jsonb
+        THEN pg_catalog.jsonb_build_object('v', COALESCE(v_hot, '{{}}'::jsonb))
+      ELSE pg_catalog.jsonb_build_object('v', COALESCE(v_hot, '{{}}'::jsonb), 'x', x_cold)
+    END
+  INTO v_cand
+  FROM (
+    SELECT
+      pg_catalog.jsonb_object_agg(e.key, e.obj OPERATOR(pg_catalog.->) 'value')
+        FILTER (WHERE pg_catalog.pg_column_size(e.obj OPERATOR(pg_catalog.->) 'value') <= c_max_val) AS v_hot,
+      pg_catalog.jsonb_object_agg(e.key, 1)
+        FILTER (WHERE pg_catalog.pg_column_size(e.obj OPERATOR(pg_catalog.->) 'value') > c_max_val)  AS x_cold
+    FROM pg_catalog.jsonb_each(p_fields) AS e(key, obj)
+    WHERE pg_catalog.jsonb_typeof(e.obj) = 'object'
+      AND pg_catalog.jsonb_exists(e.obj, 'value')
+  ) s;
+
+  IF pg_catalog.pg_column_size(v_cand) <= c_max_env THEN
+    RETURN v_cand;
+  END IF;
+
+  WITH raw AS (
+    SELECT
+      e.key,
+      e.obj OPERATOR(pg_catalog.->) 'value' AS val,
+      pg_catalog.pg_column_size(e.obj OPERATOR(pg_catalog.->) 'value') AS sz,
+      pg_catalog.jsonb_typeof(e.obj OPERATOR(pg_catalog.->) 'value') AS typ
+    FROM pg_catalog.jsonb_each(p_fields) AS e(key, obj)
+    WHERE pg_catalog.jsonb_typeof(e.obj) = 'object'
+      AND pg_catalog.jsonb_exists(e.obj, 'value')
+  ),
+  ranked AS (
+    SELECT
+      key,
+      val,
+      sz,
+      CASE
+        WHEN sz > c_max_val THEN 2::smallint
+        WHEN typ IN ('boolean', 'number', 'null') THEN 0::smallint
+        WHEN typ = 'string' AND pg_catalog.octet_length(val OPERATOR(pg_catalog.#>>) '{{}}'::text[]) <= c_tier0_str THEN 0::smallint
+        WHEN {TIER0_REF_PREDICATE} THEN 0::smallint
+        ELSE 1::smallint
+      END AS tier
+    FROM raw
+  ),
+  ordered AS (
+    SELECT
+      key, val, sz, tier,
+      pg_catalog.row_number() OVER (ORDER BY tier ASC, sz ASC, key COLLATE \"C\" ASC) AS ord,
+      pg_catalog.sum(CASE WHEN tier < 2 THEN sz ELSE 0 END)
+        OVER (ORDER BY tier ASC, sz ASC, key COLLATE \"C\" ASC) AS cum_sz
+    FROM ranked
+  ),
+  cutoff AS (
+    SELECT COALESCE(pg_catalog.max(ord), 0)::integer AS k_pref
+    FROM ordered
+    WHERE tier < 2 AND (v_base_sz + cum_sz) <= (c_max_env - c_pref_margin)
+  )
+  SELECT
+    c.k_pref,
+    COALESCE(pg_catalog.jsonb_object_agg(o.key, o.val) FILTER (WHERE o.ord <= c.k_pref AND o.tier < 2), '{{}}'::jsonb),
+    COALESCE(pg_catalog.jsonb_object_agg(o.key, 1) FILTER (WHERE o.ord > c.k_pref OR o.tier = 2), '{{}}'::jsonb),
+    pg_catalog.count(*) FILTER (WHERE o.ord > c.k_pref OR o.tier = 2)::integer
+  INTO v_pref_ord, v_next_v, v_next_x, v_pref_x_rem
+  FROM ordered o CROSS JOIN cutoff c
+  GROUP BY c.k_pref;
+
+  IF v_pref_ord > 0 THEN
+    v_cand := CASE
+      WHEN v_next_x = '{{}}'::jsonb THEN pg_catalog.jsonb_build_object('v', v_next_v)
+      ELSE pg_catalog.jsonb_build_object('v', v_next_v, 'x', v_next_x)
+    END;
+    IF pg_catalog.pg_column_size(v_cand) <= c_max_env THEN
+      v_map := v_next_v;
+      x_map := v_next_x;
+      v_cur_env := v_cand;
+      v_x_rem := v_pref_x_rem;
+    ELSE
+      v_pref_ord := 0;
     END IF;
   END IF;
 
   FOR rec IN
-    SELECT
-      e.key AS k,
-      (e.obj OPERATOR(pg_catalog.->) 'value') AS val,
-      CASE
-        WHEN e.key IN (
-          'state','status','lane','class','kind','domain','repository','branch',
-          'intent','unit','request','target','outcome','code','severity','priority',
-          'owner','actor','role','sha','commit','version','use','used_at',
-          'created_at','updated_at','submitted_at','closed_at','expires_at',
-          'scope','name','key','id','path','type','host','service'
-        ) THEN 0
-        ELSE 1
-      END AS tier,
-      pg_catalog.pg_column_size(e.obj OPERATOR(pg_catalog.->) 'value') AS val_bytes
-    FROM pg_catalog.jsonb_each(p_fields) AS e(key, obj)
-    WHERE pg_catalog.jsonb_typeof(e.obj) = 'object'
-      AND pg_catalog.jsonb_exists(e.obj, 'value')
-      AND pg_catalog.pg_column_size(e.obj OPERATOR(pg_catalog.->) 'value') <= c_max_val
-    ORDER BY tier ASC, val_bytes ASC, e.key COLLATE \"C\" ASC
+    WITH raw AS (
+      SELECT
+        e.key,
+        e.obj OPERATOR(pg_catalog.->) 'value' AS val,
+        pg_catalog.pg_column_size(e.obj OPERATOR(pg_catalog.->) 'value') AS sz,
+        pg_catalog.jsonb_typeof(e.obj OPERATOR(pg_catalog.->) 'value') AS typ
+      FROM pg_catalog.jsonb_each(p_fields) AS e(key, obj)
+      WHERE pg_catalog.jsonb_typeof(e.obj) = 'object'
+        AND pg_catalog.jsonb_exists(e.obj, 'value')
+        AND pg_catalog.pg_column_size(e.obj OPERATOR(pg_catalog.->) 'value') <= c_max_val
+    ),
+    ranked AS (
+      SELECT
+        key, val, sz,
+        CASE
+          WHEN typ IN ('boolean', 'number', 'null') THEN 0::smallint
+          WHEN typ = 'string' AND pg_catalog.octet_length(val OPERATOR(pg_catalog.#>>) '{{}}'::text[]) <= c_tier0_str THEN 0::smallint
+          WHEN {TIER0_REF_PREDICATE} THEN 0::smallint
+          ELSE 1::smallint
+        END AS tier
+      FROM raw
+    ),
+    ordered AS (
+      SELECT key, val, sz, tier,
+             pg_catalog.row_number() OVER (ORDER BY tier ASC, sz ASC, key COLLATE \"C\" ASC) AS ord
+      FROM ranked
+    )
+    SELECT key, val, sz, tier
+    FROM ordered
+    WHERE ord > v_pref_ord
+    ORDER BY ord ASC
   LOOP
-    v_next_v := v_map OPERATOR(pg_catalog.||) pg_catalog.jsonb_build_object(rec.k, rec.val);
-    IF x_map = '{{}}'::jsonb THEN
-      v_cand := pg_catalog.jsonb_build_object('v', v_next_v);
-    ELSE
-      v_cand := pg_catalog.jsonb_build_object('v', v_next_v, 'x', x_map);
-    END IF;
+    v_next_v := v_map OPERATOR(pg_catalog.||) pg_catalog.jsonb_build_object(rec.key, rec.val);
+    v_next_x := x_map OPERATOR(pg_catalog.-) rec.key;
+    v_cand := CASE
+      WHEN v_next_x = '{{}}'::jsonb THEN pg_catalog.jsonb_build_object('v', v_next_v)
+      ELSE pg_catalog.jsonb_build_object('v', v_next_v, 'x', v_next_x)
+    END;
 
     IF pg_catalog.pg_column_size(v_cand) <= c_max_env THEN
       v_map := v_next_v;
-    ELSE
-      x_map := x_map OPERATOR(pg_catalog.||) pg_catalog.jsonb_build_object(rec.k, 1);
+      x_map := v_next_x;
+      v_cur_env := v_cand;
+      v_x_rem := v_x_rem - 1;
     END IF;
   END LOOP;
 
-  IF x_map = '{{}}'::jsonb THEN
-    v_final := pg_catalog.jsonb_build_object('v', v_map);
-  ELSE
-    v_final := pg_catalog.jsonb_build_object('v', v_map, 'x', x_map);
-  END IF;
-
-  IF pg_catalog.pg_column_size(v_final) > c_max_env THEN
-    RETURN '{{\"a\":1}}'::jsonb;
-  END IF;
-
-  RETURN v_final;
+  RETURN v_cur_env;
 END;"
     ))
 }

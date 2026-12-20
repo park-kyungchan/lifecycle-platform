@@ -366,6 +366,12 @@ fn parse_args(args: &[String]) -> Result<Cli, Refusal> {
                 }
                 cli.pg_ddl.target = Some(v.clone());
             }
+            "--reason" => {
+                let v = it.next().ok_or_else(|| invalid_argument("--reason"))?;
+                let parsed = ont_pg::RollbackReason::parse_cli(v)
+                    .ok_or_else(|| crate::usage::invalid("--reason", "operator or pack-upgrade"))?;
+                cli.pg_ddl.reason = Some(parsed);
+            }
             "--drop-column" => cli.pg_ddl.drop_column = true,
             "--version" => cli.version = true,
             "--help" | "-h" => cli.help = true,

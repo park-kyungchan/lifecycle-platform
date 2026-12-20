@@ -163,10 +163,39 @@ impl Default for RefreshOptions {
     }
 }
 
+/// Reason for a `rollback-ddl` transition (`W10C-F5`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum RollbackReason {
+    /// Manual operator emergency rollback: sets `hold_auto_reactivate = true`.
+    #[default]
+    Operator,
+    /// Automated pack-version upgrade rollback: preserves `hold_auto_reactivate = false`
+    /// and refuses if an operator hold is already active (`pg_rollback_held`).
+    PackUpgrade,
+}
+
+impl RollbackReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Operator => "operator",
+            Self::PackUpgrade => "pack_upgrade",
+        }
+    }
+
+    pub fn parse_cli(s: &str) -> Option<Self> {
+        match s {
+            "operator" => Some(Self::Operator),
+            "pack-upgrade" => Some(Self::PackUpgrade),
+            _ => None,
+        }
+    }
+}
+
 /// Options for `ont pg rollback-ddl`.
 #[derive(Clone, Debug)]
 pub struct RollbackOptions {
     pub target: String,
+    pub reason: RollbackReason,
     pub drop_column: bool,
     pub lock_timeout_ms: u64,
     pub dry_run: bool,
@@ -177,6 +206,7 @@ impl Default for RollbackOptions {
     fn default() -> Self {
         Self {
             target: "legacy-fields-v0".to_string(),
+            reason: RollbackReason::Operator,
             drop_column: false,
             lock_timeout_ms: 5_000,
             dry_run: false,
@@ -586,6 +616,10 @@ pub fn audit_acls(
 ) -> Result<Vec<String>, DdlError> {
     let mut issues = Vec::new();
     let s = quoted(pg_schema);
+    // 0. W10C-F11: forbid kcpalantir_ro as reader_role on work (R14 would grant view SELECT).
+    if pg_schema == "work" && reader_role == Some("kcpalantir_ro") {
+        issues.push("kcpalantir_ro must never be configured as reader_role on work".to_string());
+    }
     // 1. Schema CREATE / USAGE for lowercase 'public' (N4-1), and reader_role USAGE / no CREATE.
     for priv_name in ["CREATE", "USAGE"] {
         let r = conn
@@ -637,12 +671,35 @@ pub fn audit_acls(
             issues.push(format!("{reader} lacks USAGE on schema {pg_schema}"));
         }
     }
-    // 2. Packer & trigger functions must not be executable by 'public' or reader_role.
+    // 2. Packer & trigger functions: proowner must match schema owner (even when
+    // audited as superuser, W10C-F11), and neither 'public', reader_role, nor
+    // any non-owner role may hold EXECUTE.
     for (fname, sig) in [
         (HOT_PACK_FN_NAME, format!("{s}.{HOT_PACK_FN_NAME}(jsonb)")),
         (HOT_TRIGGER_FN_NAME, format!("{s}.{HOT_TRIGGER_FN_NAME}()")),
     ] {
         if has_function(conn, pg_schema, fname)? {
+            let own_r = conn
+                .query(
+                    "SELECT pg_catalog.pg_get_userbyid(p.proowner), pg_catalog.pg_get_userbyid(n.nspowner) \
+                     FROM pg_catalog.pg_proc p \
+                     JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
+                     WHERE n.nspname = $1 AND p.proname = $2",
+                    &[
+                        PgParam::text(pg_schema.to_string()),
+                        PgParam::text(fname.to_string()),
+                    ],
+                )
+                .map_err(pg_err)?;
+            if let Some(row) = own_r.rows.first() {
+                let powner = col_text(row, 0).unwrap_or_default();
+                let nowner = col_text(row, 1).unwrap_or_default();
+                if powner != nowner {
+                    issues.push(format!(
+                        "function {pg_schema}.{fname} proowner={powner} != schema owner {nowner}"
+                    ));
+                }
+            }
             let r = conn
                 .query(
                     "SELECT pg_catalog.has_function_privilege('public', $1, 'EXECUTE')",
@@ -665,6 +722,26 @@ pub fn audit_acls(
                 if r.rows.first().and_then(|x| col_bool(x, 0)).unwrap_or(false) {
                     issues.push(format!("{reader} holds EXECUTE on {sig}"));
                 }
+            }
+            let non_owner_exec = conn
+                .query(
+                    "SELECT COALESCE(pg_catalog.pg_get_userbyid(a.grantee), 'public'), a.privilege_type \
+                     FROM pg_catalog.pg_proc p \
+                     JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace, \
+                     LATERAL pg_catalog.aclexplode(COALESCE(p.proacl, pg_catalog.acldefault('f', p.proowner))) a \
+                     WHERE n.nspname = $1 AND p.proname = $2 AND a.grantee <> p.proowner",
+                    &[
+                        PgParam::text(pg_schema.to_string()),
+                        PgParam::text(fname.to_string()),
+                    ],
+                )
+                .map_err(pg_err)?;
+            for row in &non_owner_exec.rows {
+                issues.push(format!(
+                    "unexpected function grant on {pg_schema}.{fname}: {} {}",
+                    col_text(row, 0).unwrap_or_default(),
+                    col_text(row, 1).unwrap_or_default()
+                ));
             }
         }
     }
@@ -952,11 +1029,20 @@ pub fn check_ddl(target: &DdlTarget, opts: &CheckOptions) -> Result<Value, DdlEr
         .as_ref()
         .map(|st| st.hold_auto_reactivate)
         .unwrap_or(false);
+    let rollback_reason = state.as_ref().and_then(|st| st.rollback_reason.clone());
+    let target_pack_version = state.as_ref().and_then(|st| st.target_pack_version);
     let needs_full_recompute = state
         .as_ref()
         .map(|st| st.needs_full_recompute)
         .unwrap_or(false);
     let hot_pack_version = state.as_ref().map(|st| st.hot_pack_version).unwrap_or(0);
+    let pack_upgrade_required = hot_pack_version > 0
+        && hot_pack_version < HOT_PACK_VERSION
+        && state
+            .as_ref()
+            .is_some_and(|st| st.phase == "active" || st.is_forward_intermediate());
+    let pack_version_newer = hot_pack_version > HOT_PACK_VERSION
+        || target_pack_version.is_some_and(|v| v > HOT_PACK_VERSION);
     let installed_digest = state.as_ref().and_then(|st| st.ddl_digest.clone());
     let checking_legacy = opts.expect_legacy;
     let (_, views) = view_sqls(&schema, &target.pg_schema, !checking_legacy).map_err(ref_err)?;
@@ -1399,9 +1485,14 @@ pub fn check_ddl(target: &DdlTarget, opts: &CheckOptions) -> Result<Value, DdlEr
         "schema_sha256": pin.sha256,
         "phase": phase,
         "hot_pack_version": hot_pack_version,
+        "expected_hot_pack_version": HOT_PACK_VERSION,
         "installed_ddl_digest": installed_digest,
         "expected_ddl_digest": if checking_legacy { expected_legacy_digest } else { expected_hot_digest },
         "hold_auto_reactivate": hold_auto_reactivate,
+        "rollback_reason": rollback_reason,
+        "target_pack_version": target_pack_version,
+        "pack_upgrade_required": pack_upgrade_required,
+        "pack_version_newer": pack_version_newer,
         "needs_full_recompute": needs_full_recompute,
         "drift_reasons": drift,
     }))
@@ -1609,8 +1700,30 @@ fn refresh_ddl_locked(
             "finish rollback-ddl before refresh-ddl",
         ));
     }
+    let cur_pack = current.as_ref().map(|s| s.hot_pack_version).unwrap_or(0);
+    let cur_target = current.as_ref().and_then(|s| s.target_pack_version);
+    if cur_pack > HOT_PACK_VERSION || cur_target.is_some_and(|v| v > HOT_PACK_VERSION) {
+        return Err(DdlError::new(
+            "pg_pack_version_downgrade",
+            format!(
+                "database pack version ({cur_pack}, target={cur_target:?}) exceeds binary HOT_PACK_VERSION={HOT_PACK_VERSION}"
+            ),
+        ));
+    }
+    // W10C-F6: enforce pack version match across ALL forward intermediate phases as well as active.
+    if current
+        .as_ref()
+        .is_some_and(|s| s.is_forward_intermediate())
+        && cur_pack != HOT_PACK_VERSION
+    {
+        return Err(DdlError::new(
+            "pg_pack_upgrade_requires_legacy",
+            format!(
+                "intermediate phase={cur_phase} hot_pack_version={cur_pack} != {HOT_PACK_VERSION}; rollback to legacy first"
+            ),
+        ));
+    }
     if cur_phase == "active" {
-        let cur_pack = current.as_ref().map(|s| s.hot_pack_version).unwrap_or(0);
         if cur_pack != HOT_PACK_VERSION {
             return Err(DdlError::new(
                 "pg_pack_upgrade_requires_legacy",
@@ -1689,6 +1802,8 @@ fn refresh_ddl_locked(
         backfill_cursor: None,
         needs_full_recompute: false,
         hold_auto_reactivate: false,
+        rollback_reason: None,
+        target_pack_version: None,
         updated_at: now_secs(opts.now_epoch_secs),
     });
 
@@ -1776,6 +1891,8 @@ fn refresh_ddl_locked(
                 backfill_cursor: None,
                 needs_full_recompute: force_full,
                 hold_auto_reactivate: false,
+                rollback_reason: None,
+                target_pack_version: None,
                 updated_at: now_secs(opts.now_epoch_secs),
             };
             conn.batch_execute(&state.to_comment_sql(&target.pg_schema).map_err(ref_err)?)
@@ -2123,6 +2240,8 @@ fn refresh_ddl_locked(
             backfill_cursor: None,
             needs_full_recompute: false,
             hold_auto_reactivate: false,
+            rollback_reason: None,
+            target_pack_version: None,
             updated_at: now_secs(opts.now_epoch_secs),
         };
         conn.batch_execute(&state.to_comment_sql(&target.pg_schema).map_err(ref_err)?)
@@ -2180,9 +2299,19 @@ fn refresh_ddl_locked(
     }))
 }
 
-/// Same-version rollback to canonical `fields` views/indexes/statistics with
-/// `hold_auto_reactivate = true` and `needs_full_recompute = true` (`MF3-6`).
-pub fn rollback_ddl(target: &DdlTarget, opts: &RollbackOptions) -> Result<Value, DdlError> {
+/// Same-version rollback to canonical `fields` views/indexes/statistics.
+/// - `RollbackReason::Operator` (default): sets `hold_auto_reactivate = true`,
+///   `rollback_reason = "operator"`, `target_pack_version = None`, `needs_full_recompute = true` (`MF3-6`, `W10C-F5`).
+/// - `RollbackReason::PackUpgrade`: refuses when `hold_auto_reactivate == true`
+///   (`pg_rollback_held`), requires a verified backup manifest validated under
+///   the advisory session lock (`W10C-F9`), persists `rollback_reason = "pack_upgrade"`,
+///   `hold_auto_reactivate = false`, `target_pack_version = Some(HOT_PACK_VERSION)`,
+///   and `needs_full_recompute = true` (`W10C-F5`, `W10C-F6`).
+pub fn rollback_ddl(
+    target: &DdlTarget,
+    opts: &RollbackOptions,
+    backup: Option<&VerifiedBackup>,
+) -> Result<Value, DdlError> {
     let t0 = Instant::now();
     if opts.target != "legacy-fields-v0" {
         return Err(DdlError::new(
@@ -2198,7 +2327,7 @@ pub fn rollback_ddl(target: &DdlTarget, opts: &RollbackOptions) -> Result<Value,
             format!("DDL lock held for schema {}", target.pg_schema),
         ));
     }
-    let res = rollback_ddl_locked(&mut conn, target, opts, t0);
+    let res = rollback_ddl_locked(&mut conn, target, opts, backup, t0);
     unlock_advisory_session(&mut conn, &target.pg_schema);
     res
 }
@@ -2207,8 +2336,10 @@ fn rollback_ddl_locked(
     conn: &mut PgConn,
     target: &DdlTarget,
     opts: &RollbackOptions,
+    backup: Option<&VerifiedBackup>,
     t0: Instant,
 ) -> Result<Value, DdlError> {
+    // W10C-F5 / W10C-F9: re-read pin, partitions, and DDL state AFTER acquiring advisory lock.
     let pin = read_latest_schema(conn, &target.pg_schema)?;
     let schema = parse_schema(&pin.bytes)?;
     let partitions = list_leaf_partitions(conn, &target.pg_schema)?;
@@ -2217,52 +2348,197 @@ fn rollback_ddl_locked(
         .as_ref()
         .map(|s| s.phase.as_str())
         .unwrap_or("legacy_v0");
+    let cur_pack = current.as_ref().map(|s| s.hot_pack_version).unwrap_or(0);
+    let cur_hold = current.as_ref().is_some_and(|s| s.hold_auto_reactivate);
+    let cur_reason = current.as_ref().and_then(|s| s.rollback_reason.as_deref());
+    let cur_target = current.as_ref().and_then(|s| s.target_pack_version);
     let has_col = has_hot_fields_column(conn, &target.pg_schema)?;
-    if cur_phase == "legacy_v0" && !has_col {
-        let rb = check_ddl(
-            target,
-            &CheckOptions {
-                expect_legacy: true,
-            },
-        )?;
-        if rb.get("ok").and_then(Value::as_bool) != Some(true) {
+    let is_pack_upgrade = opts.reason == RollbackReason::PackUpgrade;
+
+    // W10C-F5 + W10C-F6 + W10C-F9: strict guards for --reason pack-upgrade.
+    if is_pack_upgrade {
+        if cur_hold {
             return Err(DdlError::new(
-                "store_failure",
-                format!("legacy_v0 readback failed: {rb}"),
+                "pg_rollback_held",
+                "hold_auto_reactivate is true; pack-upgrade rollback refused",
             ));
         }
-        return Ok(json!({
-            "status": "ok",
-            "changed": false,
-            "domain": target.domain,
-            "pg_schema": target.pg_schema,
-            "phase": "legacy_v0",
-            "elapsed_ms": t0.elapsed().as_millis() as u64,
-        }));
-    }
-    if cur_phase == "rolled_back" && !(opts.drop_column && has_col) {
-        let rb = check_ddl(
-            target,
-            &CheckOptions {
-                expect_legacy: true,
-            },
-        )?;
-        if rb.get("ok").and_then(Value::as_bool) != Some(true) {
+        if cur_pack > HOT_PACK_VERSION || cur_target.is_some_and(|v| v > HOT_PACK_VERSION) {
             return Err(DdlError::new(
-                "store_failure",
-                format!("rolled_back readback failed: {rb}"),
+                "pg_pack_version_downgrade",
+                format!(
+                    "database pack version ({cur_pack}, target={cur_target:?}) exceeds binary HOT_PACK_VERSION={HOT_PACK_VERSION}"
+                ),
             ));
         }
-        return Ok(json!({
-            "status": "ok",
-            "changed": false,
-            "domain": target.domain,
-            "pg_schema": target.pg_schema,
-            "phase": "rolled_back",
-            "hold_auto_reactivate": current.as_ref().is_some_and(|s| s.hold_auto_reactivate),
-            "elapsed_ms": t0.elapsed().as_millis() as u64,
-        }));
+        let valid_source = match cur_phase {
+            "active" | "backfilling" | "validating_not_null" | "swapping" => {
+                cur_pack > 0 && cur_pack < HOT_PACK_VERSION
+            }
+            "rolling_back" => {
+                cur_reason == Some("pack_upgrade")
+                    && matches!(cur_target, None | Some(HOT_PACK_VERSION))
+            }
+            _ => false,
+        };
+        if !valid_source {
+            return Err(DdlError::new(
+                "pg_invalid_phase",
+                format!(
+                    "pack-upgrade rollback refused from phase={cur_phase}, hot_pack_version={cur_pack}, rollback_reason={cur_reason:?}, target_pack_version={cur_target:?}"
+                ),
+            ));
+        }
+        if !opts.dry_run {
+            let Some(backup_ref) = backup else {
+                return Err(DdlError::new(
+                    "pg_backup_invalid",
+                    "--verified-backup <manifest> is required for --reason pack-upgrade",
+                ));
+            };
+            verify_backup_manifest(
+                target,
+                backup_ref,
+                &pin,
+                &partitions,
+                false,
+                opts.now_epoch_secs,
+            )?;
+        }
+    } else {
+        // Operator rollback (default).
+        if cur_phase == "legacy_v0" && !has_col {
+            let rb = check_ddl(
+                target,
+                &CheckOptions {
+                    expect_legacy: true,
+                },
+            )?;
+            if rb.get("ok").and_then(Value::as_bool) != Some(true) {
+                return Err(DdlError::new(
+                    "store_failure",
+                    format!("legacy_v0 readback failed: {rb}"),
+                ));
+            }
+            return Ok(json!({
+                "status": "ok",
+                "changed": false,
+                "domain": target.domain,
+                "pg_schema": target.pg_schema,
+                "phase": "legacy_v0",
+                "hold_auto_reactivate": false,
+                "rollback_reason": Value::Null,
+                "target_pack_version": Value::Null,
+                "elapsed_ms": t0.elapsed().as_millis() as u64,
+            }));
+        }
+        if cur_phase == "rolled_back" && !(opts.drop_column && has_col) {
+            // W10C-F5: if rolled_back was written by pack_upgrade (hold=false),
+            // an operator rollback MUST persist rollback_reason="operator" and
+            // hold_auto_reactivate=true under lock instead of early-returning!
+            if cur_reason != Some("operator") || !cur_hold {
+                let mut st = current.clone().unwrap_or(DdlState {
+                    format: DDL_STATE_FORMAT.to_string(),
+                    ddl_digest: None,
+                    hot_pack_version: 0,
+                    schema_version: pin.version,
+                    schema_sha256: pin.sha256.clone(),
+                    reader_role: target.reader_role.clone(),
+                    phase: "rolled_back".to_string(),
+                    backfill_mode: None,
+                    backfill_cursor: None,
+                    needs_full_recompute: true,
+                    hold_auto_reactivate: true,
+                    rollback_reason: Some("operator".to_string()),
+                    target_pack_version: None,
+                    updated_at: now_secs(opts.now_epoch_secs),
+                });
+                st.phase = "rolled_back".to_string();
+                st.hot_pack_version = 0;
+                st.hold_auto_reactivate = true;
+                st.rollback_reason = Some("operator".to_string());
+                st.target_pack_version = None;
+                st.needs_full_recompute = true;
+                st.updated_at = now_secs(opts.now_epoch_secs);
+                if opts.dry_run {
+                    return Ok(json!({
+                        "status": "ok",
+                        "dry_run": true,
+                        "changed": true,
+                        "domain": target.domain,
+                        "pg_schema": target.pg_schema,
+                        "from_phase": cur_phase,
+                        "to_phase": "rolled_back",
+                        "hold_auto_reactivate": true,
+                        "rollback_reason": "operator",
+                        "target_pack_version": Value::Null,
+                        "needs_full_recompute": true,
+                    }));
+                }
+                conn.batch_execute(&st.to_comment_sql(&target.pg_schema).map_err(ref_err)?)
+                    .map_err(pg_err)?;
+                let rb = check_ddl(
+                    target,
+                    &CheckOptions {
+                        expect_legacy: true,
+                    },
+                )?;
+                if rb.get("ok").and_then(Value::as_bool) != Some(true) {
+                    return Err(DdlError::new(
+                        "store_failure",
+                        format!("rolled_back readback failed: {rb}"),
+                    ));
+                }
+                return Ok(json!({
+                    "status": "ok",
+                    "changed": true,
+                    "domain": target.domain,
+                    "pg_schema": target.pg_schema,
+                    "phase": "rolled_back",
+                    "hot_pack_version": 0,
+                    "hold_auto_reactivate": true,
+                    "rollback_reason": "operator",
+                    "target_pack_version": Value::Null,
+                    "needs_full_recompute": true,
+                    "elapsed_ms": t0.elapsed().as_millis() as u64,
+                }));
+            }
+            let rb = check_ddl(
+                target,
+                &CheckOptions {
+                    expect_legacy: true,
+                },
+            )?;
+            if rb.get("ok").and_then(Value::as_bool) != Some(true) {
+                return Err(DdlError::new(
+                    "store_failure",
+                    format!("rolled_back readback failed: {rb}"),
+                ));
+            }
+            return Ok(json!({
+                "status": "ok",
+                "changed": false,
+                "domain": target.domain,
+                "pg_schema": target.pg_schema,
+                "phase": "rolled_back",
+                "hot_pack_version": 0,
+                "hold_auto_reactivate": true,
+                "rollback_reason": "operator",
+                "target_pack_version": Value::Null,
+                "needs_full_recompute": true,
+                "elapsed_ms": t0.elapsed().as_millis() as u64,
+            }));
+        }
     }
+
+    let next_hold = !is_pack_upgrade;
+    let next_reason = opts.reason.as_str().to_string();
+    let next_target = if is_pack_upgrade {
+        Some(HOT_PACK_VERSION)
+    } else {
+        None
+    };
+
     if opts.dry_run {
         return Ok(json!({
             "status": "ok",
@@ -2272,6 +2548,9 @@ fn rollback_ddl_locked(
             "pg_schema": target.pg_schema,
             "from_phase": cur_phase,
             "to_phase": "rolled_back",
+            "hold_auto_reactivate": next_hold,
+            "rollback_reason": next_reason,
+            "target_pack_version": next_target,
         }));
     }
 
@@ -2288,10 +2567,16 @@ fn rollback_ddl_locked(
         backfill_mode: None,
         backfill_cursor: None,
         needs_full_recompute: true,
-        hold_auto_reactivate: true,
+        hold_auto_reactivate: next_hold,
+        rollback_reason: Some(next_reason.clone()),
+        target_pack_version: next_target,
         updated_at: now_secs(opts.now_epoch_secs),
     });
     state.phase = "rolling_back".to_string();
+    state.hold_auto_reactivate = next_hold;
+    state.rollback_reason = Some(next_reason.clone());
+    state.target_pack_version = next_target;
+    state.needs_full_recompute = true;
     state.updated_at = now_secs(opts.now_epoch_secs);
     conn.batch_execute(&state.to_comment_sql(&target.pg_schema).map_err(ref_err)?)
         .map_err(pg_err)?;
@@ -2318,6 +2603,16 @@ fn rollback_ddl_locked(
         conn.batch_execute(&format!("LOCK TABLE {s}.schema_installs IN EXCLUSIVE MODE"))
             .map_err(pg_err)?;
         let live_pin = read_latest_schema(conn, &target.pg_schema)?;
+        if is_pack_upgrade && let Some(backup_ref) = backup {
+            verify_backup_manifest(
+                target,
+                backup_ref,
+                &live_pin,
+                &partitions,
+                false,
+                opts.now_epoch_secs,
+            )?;
+        }
         let preserved =
             snapshot_preserved_grants(conn, &target.pg_schema, target.reader_role.as_deref())
                 .map_err(pg_err)?;
@@ -2465,7 +2760,9 @@ fn rollback_ddl_locked(
             backfill_mode: None,
             backfill_cursor: None,
             needs_full_recompute: true,
-            hold_auto_reactivate: true,
+            hold_auto_reactivate: next_hold,
+            rollback_reason: Some(next_reason.clone()),
+            target_pack_version: next_target,
             updated_at: now_secs(opts.now_epoch_secs),
         };
         conn.batch_execute(&state.to_comment_sql(&target.pg_schema).map_err(ref_err)?)
@@ -2504,7 +2801,10 @@ fn rollback_ddl_locked(
         "database": target.config.database,
         "pg_schema": target.pg_schema,
         "phase": "rolled_back",
-        "hold_auto_reactivate": true,
+        "hot_pack_version": 0,
+        "hold_auto_reactivate": next_hold,
+        "rollback_reason": next_reason,
+        "target_pack_version": next_target,
         "needs_full_recompute": true,
         "drop_column": opts.drop_column,
         "indexes_created": idx_created,

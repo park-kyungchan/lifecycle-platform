@@ -43,6 +43,21 @@ fn ont_help_lists_pg_subcommands_without_now_or_password() {
             ] {
                 assert!(opts.contains(&required), "missing {required} on {name}");
             }
+            assert!(
+                !opts.contains(&"--reason"),
+                "{name} must not accept --reason"
+            );
+        }
+        if name == "pg rollback-ddl" {
+            for required in ["--reason", "--verified-backup"] {
+                assert!(opts.contains(&required), "missing {required} on {name}");
+            }
+        }
+        if name == "pg check-ddl" {
+            assert!(
+                !opts.contains(&"--reason"),
+                "{name} must not accept --reason"
+            );
         }
     }
 }
@@ -56,7 +71,8 @@ fn ont_pg_rejects_now_password_store_and_cross_command_flags() {
         &["pg", "check-ddl", "--password", "secret"][..],
         &["pg", "check-ddl", "--store", "/tmp"][..],
         &["pg", "check-ddl", "--drop-column"][..],
-        &["pg", "rollback-ddl", "--verified-backup", "/tmp/x"][..],
+        &["pg", "check-ddl", "--reason", "pack-upgrade"][..],
+        &["pg", "refresh-ddl", "--reason", "pack-upgrade"][..],
         &["pg", "rollback-ddl", "--batch-sleep-ms", "10"][..],
     ] {
         let (code, val) = invoke(bad);
@@ -78,6 +94,7 @@ fn ont_pg_validates_numeric_and_enum_bounds_before_connecting() {
         &["pg", "refresh-ddl", "--lock-timeout-ms", "50"][..],
         &["pg", "refresh-ddl", "--mode", "bogus"][..],
         &["pg", "rollback-ddl", "--target", "bogus"][..],
+        &["pg", "rollback-ddl", "--reason", "bogus"][..],
         &["pg", "check-ddl", "--pg-port", "0"][..],
     ] {
         let (code, val) = invoke(bad);
@@ -99,6 +116,31 @@ fn ont_pg_refuses_sqlite_store_without_backend_json() {
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(code, 2, "got {val}");
     assert_eq!(val["code"].as_str(), Some("store_failure"));
+}
+
+#[test]
+fn ont_pg_rollback_rejects_verified_backup_with_operator_reason() {
+    let dir = std::env::temp_dir().join(format!("ont-pg-rb-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("backend.json"),
+        r#"{"backend":"postgresql","socket_dir":"/run/ap-pg/socket","port":5432,"database":"corpus","user":"ont_engine","domains":[{"name":"work","pg_schema":"work"}]}"#,
+    )
+    .unwrap();
+    let (code, val) = invoke(&[
+        "pg",
+        "rollback-ddl",
+        "--sql-store",
+        dir.to_str().unwrap(),
+        "--reason",
+        "operator",
+        "--verified-backup",
+        "/var/lib/agent-platform/pg/ddl-backups/x.verify.json",
+    ]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(code, 2, "got {val}");
+    assert_eq!(val["code"].as_str(), Some("invalid_argument"));
 }
 
 #[test]

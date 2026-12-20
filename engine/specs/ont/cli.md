@@ -30,3 +30,5 @@ Moved from crates/ont/README.md ("binary install script", "Usage and input diagn
 
 The tailnet HTTP server subcommand `ont serve` is specified in `specs/ont/serve.md`.
 
+- R17: `ont pg check-ddl | refresh-ddl | rollback-ddl` and `ont-pg-corpus check-ddl | refresh-ddl | rollback-ddl` expose `--reason operator|pack-upgrade` on `rollback-ddl` only (default `operator`) and `--verified-backup <manifest>` on `refresh-ddl` and on `rollback-ddl` only when `--reason pack-upgrade`. Invalid `--reason`, missing values, `--verified-backup` with `--reason operator`, and cross-command flags are refused `invalid_argument` (exit 2) before connecting. `check-ddl` emits `hot_pack_version`, `expected_hot_pack_version`, `rollback_reason`, `target_pack_version`, `pack_upgrade_required`, and `pack_version_newer`.
+

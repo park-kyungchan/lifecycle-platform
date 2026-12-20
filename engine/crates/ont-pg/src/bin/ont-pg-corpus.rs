@@ -41,7 +41,7 @@ const USAGE: &str = "usage: ont-pg-corpus sync-and-bench --sqlite-dir <dir> [--s
        ont-pg-corpus install-ddl --sqlite-dir <dir> [--io-timeout-ms <n>] and the connection options above
        ont-pg-corpus export --to <new.sqlite> [--sqlite-dir <dir>] [--io-timeout-ms <n>] and the connection options above
        ont-pg-corpus bench-gate --input <path|-> [--factor 1.5] [--floor-ms 15.0] [--include-reads]
-       ont-pg-corpus check-ddl|refresh-ddl|rollback-ddl --pg-socket-dir <dir> --pg-port <port> --pg-database <db> --pg-user <user> --pg-schema <schema> [--domain <name>] [--reader-role <role>] [--expect-legacy] [--verified-backup <path>] [--mode phased|atomic] [--batch-size <n>] [--batch-sleep-ms <n>] [--lock-timeout-ms <n>] [--allow-unverified-restore] [--clear-rollback-hold] [--target legacy-fields-v0] [--drop-column] [--dry-run]
+       ont-pg-corpus check-ddl|refresh-ddl|rollback-ddl --pg-socket-dir <dir> --pg-port <port> --pg-database <db> --pg-user <user> --pg-schema <schema> [--domain <name>] [--reader-role <role>] [--expect-legacy] [--verified-backup <path>] [--mode phased|atomic] [--batch-size <n>] [--batch-sleep-ms <n>] [--lock-timeout-ms <n>] [--allow-unverified-restore] [--clear-rollback-hold] [--target legacy-fields-v0] [--reason operator|pack-upgrade] [--drop-column] [--dry-run]
 sync-and-bench also takes [--io-timeout-ms <n>] (its copy connection; none by default)
 --secrets-json is required unless --host is a socket directory (beginning with /) and --user is not postgres";
 /// The one reader role, of the domain `corpus` only; no other domain has one.
@@ -1292,8 +1292,8 @@ fn run_ddl_verb(argv: &[String]) -> Option<Result<bool, String>> {
 
 fn run_ddl_verb_inner(verb: &str, rest: &[String]) -> Result<bool, String> {
     use ont_pg::{
-        CheckOptions, DdlTarget, RefreshOptions, RollbackOptions, check_ddl, load_verified_backup,
-        refresh_ddl, rollback_ddl,
+        CheckOptions, DdlTarget, RefreshOptions, RollbackOptions, RollbackReason, check_ddl,
+        load_verified_backup, refresh_ddl, rollback_ddl,
     };
     let mut sock: Option<String> = None;
     let mut port: u16 = 5432;
@@ -1311,6 +1311,7 @@ fn run_ddl_verb_inner(verb: &str, rest: &[String]) -> Result<bool, String> {
     let mut allow_unverified_restore = false;
     let mut clear_rollback_hold = false;
     let mut target_name = "legacy-fields-v0".to_string();
+    let mut reason: Option<RollbackReason> = None;
     let mut drop_column = false;
     let mut dry_run = false;
 
@@ -1339,6 +1340,9 @@ fn run_ddl_verb_inner(verb: &str, rest: &[String]) -> Result<bool, String> {
             "--reader-role" => reader_role = Some(next_val(&mut i, "--reader-role")?),
             "--expect-legacy" => expect_legacy = true,
             "--verified-backup" => {
+                if verb == "check-ddl" {
+                    return Err("--verified-backup is not valid for check-ddl".to_string());
+                }
                 verified_backup = Some(PathBuf::from(next_val(&mut i, "--verified-backup")?))
             }
             "--mode" => mode = next_val(&mut i, "--mode")?,
@@ -1369,6 +1373,17 @@ fn run_ddl_verb_inner(verb: &str, rest: &[String]) -> Result<bool, String> {
             "--allow-unverified-restore" => allow_unverified_restore = true,
             "--clear-rollback-hold" => clear_rollback_hold = true,
             "--target" => target_name = next_val(&mut i, "--target")?,
+            "--reason" => {
+                if verb != "rollback-ddl" {
+                    return Err(format!(
+                        "--reason is only valid for rollback-ddl, not {verb}"
+                    ));
+                }
+                let v = next_val(&mut i, "--reason")?;
+                reason = Some(RollbackReason::parse_cli(&v).ok_or_else(|| {
+                    format!("invalid --reason: {v} (expected operator or pack-upgrade)")
+                })?);
+            }
             "--drop-column" => drop_column = true,
             "--dry-run" => dry_run = true,
             other => return Err(format!("unknown option for {verb}: {other}")),
@@ -1414,16 +1429,37 @@ fn run_ddl_verb_inner(verb: &str, rest: &[String]) -> Result<bool, String> {
                 backup.as_ref(),
             )
         }
-        "rollback-ddl" => rollback_ddl(
-            &target,
-            &RollbackOptions {
-                target: target_name,
-                drop_column,
-                lock_timeout_ms,
-                dry_run,
-                now_epoch_secs: None,
-            },
-        ),
+        "rollback-ddl" => {
+            let reason = reason.unwrap_or_default();
+            if reason == RollbackReason::Operator && verified_backup.is_some() {
+                return Err(
+                    "--verified-backup is only valid with --reason pack-upgrade on rollback-ddl"
+                        .to_string(),
+                );
+            }
+            let backup = match verified_backup.as_deref() {
+                Some(p) => Some(load_verified_backup(p).map_err(|e| {
+                    println!(
+                        "{}",
+                        json!({"status":"refused","code":e.code,"message":e.message})
+                    );
+                    format!("{}: {}", e.code, e.message)
+                })?),
+                None => None,
+            };
+            rollback_ddl(
+                &target,
+                &RollbackOptions {
+                    target: target_name,
+                    reason,
+                    drop_column,
+                    lock_timeout_ms,
+                    dry_run,
+                    now_epoch_secs: None,
+                },
+                backup.as_ref(),
+            )
+        }
         _ => return Err(format!("unknown verb: {verb}")),
     };
     match res {
