@@ -381,241 +381,53 @@ fn leading_spaces(line: &str) -> (usize, &str) {
     let count = line.bytes().take_while(|&b| b == b' ').count();
     (count, &line[count..])
 }
-/// CommonMark §5.1–§5.3 enclosing container stack tracked exclusively inside `null_hypothesis()`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Container {
-    Blockquote,
-    List { content_col: usize },
-}
-/// CommonMark §4.5 / §5.2 fence state tracked exclusively inside `null_hypothesis()`.
-#[derive(Debug, Clone)]
-struct FenceState {
-    ch: u8,
-    len: usize,
-    containers: Vec<Container>,
-}
-/// Byte cursor tracking CommonMark 4-column tab stops and residual virtual spaces when a tab is
-/// only partially consumed by a container prefix.
-#[derive(Debug, Clone, Copy)]
-struct Cursor<'a> {
-    rest: &'a str,
-    extra_spaces: usize,
-    col: usize,
-}
-impl<'a> Cursor<'a> {
-    fn new(line: &'a str) -> Self {
-        Self {
-            rest: line,
-            extra_spaces: 0,
-            col: 0,
-        }
-    }
-    fn consume_indent_up_to(&mut self, max_cols: usize) -> usize {
-        let mut consumed = 0usize;
-        while consumed < max_cols {
-            if self.extra_spaces > 0 {
-                let take = (max_cols - consumed).min(self.extra_spaces);
-                self.extra_spaces -= take;
-                self.col += take;
-                consumed += take;
-                continue;
-            }
-            match self.rest.as_bytes().first() {
-                Some(b' ') => {
-                    self.rest = &self.rest[1..];
-                    self.col += 1;
-                    consumed += 1;
-                }
-                Some(b'\t') => {
-                    let tab_width = 4 - (self.col % 4);
-                    self.rest = &self.rest[1..];
-                    let need = max_cols - consumed;
-                    if tab_width <= need {
-                        self.col += tab_width;
-                        consumed += tab_width;
-                    } else {
-                        self.col += need;
-                        consumed += need;
-                        self.extra_spaces = tab_width - need;
-                    }
-                }
-                _ => break,
-            }
-        }
-        consumed
-    }
-    fn peek_indent(&self) -> usize {
-        let mut cols = self.extra_spaces;
-        let mut col = self.col + self.extra_spaces;
-        for &b in self.rest.as_bytes() {
-            match b {
-                b' ' => {
-                    cols += 1;
-                    col += 1;
-                }
-                b'\t' => {
-                    let w = 4 - (col % 4);
-                    cols += w;
-                    col += w;
-                }
-                _ => break,
-            }
-        }
-        cols
-    }
-    fn is_blank(&self) -> bool {
-        self.rest.bytes().all(|b| b == b' ' || b == b'\t')
-    }
-    fn consume_blockquote(&mut self) -> bool {
-        let saved = *self;
-        let indent = self.consume_indent_up_to(3);
-        if indent <= 3 && self.peek_indent() == 0 && self.rest.starts_with('>') {
-            self.rest = &self.rest[1..];
-            self.col += 1;
-            self.consume_indent_up_to(1);
-            true
-        } else {
-            *self = saved;
-            false
-        }
-    }
-    fn consume_list_marker(&mut self) -> Option<usize> {
-        let saved = *self;
-        let start_col = self.col;
-        let indent = self.consume_indent_up_to(3);
-        if indent > 3 || self.peek_indent() > 0 {
-            *self = saved;
-            return None;
-        }
-        let bytes = self.rest.as_bytes();
-        let marker_len = if matches!(bytes.first(), Some(b'-' | b'*' | b'+'))
-            && matches!(bytes.get(1), Some(b' ' | b'\t'))
-        {
-            1
-        } else {
-            let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
-            if (1..=9).contains(&digits)
-                && matches!(bytes.get(digits), Some(b'.' | b')'))
-                && matches!(bytes.get(digits + 1), Some(b' ' | b'\t'))
-            {
-                digits + 1
-            } else {
-                *self = saved;
-                return None;
-            }
-        };
-        self.rest = &self.rest[marker_len..];
-        self.col += marker_len;
-        let ws_cols = self.peek_indent();
-        if ws_cols == 0 {
-            *self = saved;
-            return None;
-        }
-        if ws_cols <= 4 {
-            self.consume_indent_up_to(ws_cols);
-        } else {
-            self.consume_indent_up_to(1);
-        }
-        Some(self.col - start_col)
-    }
-}
-/// CommonMark §4.5 opening fence: 0..=3 columns + >= 3 `` ` `` (no backtick in info string) or `~`.
-fn fence_open_cursor(c: &Cursor<'_>) -> Option<(u8, usize)> {
-    let mut probe = *c;
-    let indent = probe.consume_indent_up_to(3);
-    if indent > 3 || probe.peek_indent() > 0 {
+/// Top-level CommonMark §4.5 opening fence: 0..=3 spaces + >= 3 `` ` `` (no backtick in info
+/// string) or `>= 3` `~`. Blockquote/list-item container nesting (§5.1–§5.3) is an explicit
+/// non-goal (R26, Design v8 §2 21.2b).
+fn fence_open(line: &str) -> Option<(u8, usize)> {
+    let (indent, rest) = leading_spaces(line);
+    if indent > 3 {
         return None;
     }
-    let ch = *probe.rest.as_bytes().first()?;
+    let ch = *rest.as_bytes().first()?;
     if ch != b'`' && ch != b'~' {
         return None;
     }
-    let len = probe.rest.bytes().take_while(|&b| b == ch).count();
+    let len = rest.bytes().take_while(|&b| b == ch).count();
     if len < 3 {
         return None;
     }
-    if ch == b'`' && probe.rest.as_bytes()[len..].contains(&b'`') {
+    if ch == b'`' && rest.as_bytes()[len..].contains(&b'`') {
         return None;
     }
     Some((ch, len))
 }
-/// CommonMark §4.5 closing fence: 0..=3 columns + >= `min_len` of `ch` + optional spaces/tabs to EOL.
-fn fence_close_cursor(c: &Cursor<'_>, ch: u8, min_len: usize) -> bool {
-    let mut probe = *c;
-    let indent = probe.consume_indent_up_to(3);
-    if indent > 3 || probe.peek_indent() > 0 {
+/// Top-level CommonMark §4.5 closing fence: 0..=3 spaces + >= `min_len` of `ch` + optional
+/// spaces/tabs to EOL.
+fn fence_close(line: &str, ch: u8, min_len: usize) -> bool {
+    let (indent, rest) = leading_spaces(line);
+    if indent > 3 {
         return false;
     }
-    let len = probe.rest.bytes().take_while(|&b| b == ch).count();
+    let len = rest.bytes().take_while(|&b| b == ch).count();
     if len < min_len {
         return false;
     }
-    probe.rest.as_bytes()[len..]
+    rest.as_bytes()[len..]
         .iter()
         .all(|&b| b == b' ' || b == b'\t')
 }
-/// Advance `fence` for `line`. Returns `true` if `line` is consumed as part of the fenced block.
-/// Matches the exact enclosing container stack (`Blockquote` / `List`) so top-level fences never
-/// strip `>`, closed blockquotes end their fences, nested list+blockquote fences stay open, and
-/// tab-stop overshoots preserve residual virtual spaces per CommonMark §4.5/§5.1–§5.3.
-fn advance_fence(fence: &mut Option<FenceState>, line: &str) -> bool {
-    if let Some(state) = fence.as_ref() {
-        let mut cur = Cursor::new(line);
-        let mut matched_all = true;
-        for (i, &ct) in state.containers.iter().enumerate() {
-            match ct {
-                Container::Blockquote => {
-                    if !cur.consume_blockquote() {
-                        matched_all = false;
-                        break;
-                    }
-                }
-                Container::List { content_col } => {
-                    if cur.is_blank() {
-                        if state.containers[i + 1..]
-                            .iter()
-                            .all(|c| matches!(c, Container::List { .. }))
-                        {
-                            return true;
-                        }
-                        matched_all = false;
-                        break;
-                    }
-                    if cur.consume_indent_up_to(content_col) < content_col {
-                        matched_all = false;
-                        break;
-                    }
-                }
-            }
+/// Advance top-level CommonMark §4.5 fence state. Returns `true` if `line` is part of a fence.
+fn advance_fence(fence: &mut Option<(u8, usize)>, line: &str) -> bool {
+    if let Some((ch, min_len)) = *fence {
+        if fence_close(line, ch, min_len) {
+            *fence = None;
         }
-        if matched_all {
-            if fence_close_cursor(&cur, state.ch, state.len) {
-                *fence = None;
-            }
-            return true;
-        }
-        *fence = None;
+        return true;
     }
-    let mut cur = Cursor::new(line);
-    let mut containers = Vec::new();
-    loop {
-        if let Some((ch, len)) = fence_open_cursor(&cur) {
-            *fence = Some(FenceState {
-                ch,
-                len,
-                containers,
-            });
-            return true;
-        }
-        if cur.consume_blockquote() {
-            containers.push(Container::Blockquote);
-            continue;
-        }
-        if let Some(content_col) = cur.consume_list_marker() {
-            containers.push(Container::List { content_col });
-            continue;
-        }
-        break;
+    if let Some(open) = fence_open(line) {
+        *fence = Some(open);
+        return true;
     }
     false
 }
@@ -705,14 +517,14 @@ fn is_substantive_null_row(line: &str) -> bool {
     has_null_marker && has_verdict
 }
 /// Checks the structured `## Null Hypothesis` / `## Alternatives` section of a design (R26).
-/// Tracks CommonMark fenced code blocks exclusively here so `ontology()` stays byte-for-byte unchanged.
+/// Tracks top-level CommonMark §4.5 fenced code blocks exclusively here so `ontology()` stays byte-for-byte unchanged.
 pub fn null_hypothesis(bytes: &[u8]) -> Result<NullHypothesisCheck, Failure> {
     if bytes.len() as u64 > crate::host::LIMIT {
         return Err(fail("design_unreadable", "design", json!(bytes.len())));
     }
     let text = String::from_utf8_lossy(bytes);
     let lines: Vec<&str> = text.split('\n').map(|l| l.trim_end_matches('\r')).collect();
-    let mut fence: Option<FenceState> = None;
+    let mut fence: Option<(u8, usize)> = None;
     let mut heading_idx: Option<usize> = None;
     for (i, line) in lines.iter().enumerate() {
         if advance_fence(&mut fence, line) {
@@ -728,7 +540,7 @@ pub fn null_hypothesis(bytes: &[u8]) -> Result<NullHypothesisCheck, Failure> {
     let heading = lines[heading_idx].trim().to_owned();
     let mut content_lines = 0usize;
     let mut valid_rows = 0usize;
-    let mut section_fence: Option<FenceState> = None;
+    let mut section_fence: Option<(u8, usize)> = None;
     for line in lines.iter().skip(heading_idx + 1) {
         if advance_fence(&mut section_fence, line) {
             continue;
