@@ -42,6 +42,7 @@ const USAGE: &str = "usage: ont-pg-corpus sync-and-bench --sqlite-dir <dir> [--s
        ont-pg-corpus export --to <new.sqlite> [--sqlite-dir <dir>] [--io-timeout-ms <n>] and the connection options above
        ont-pg-corpus bench-gate --input <path|-> [--factor 1.5] [--floor-ms 15.0] [--include-reads]
        ont-pg-corpus check-ddl|refresh-ddl|rollback-ddl --pg-socket-dir <dir> --pg-port <port> --pg-database <db> --pg-user <user> --pg-schema <schema> [--domain <name>] [--reader-role <role>] [--expect-legacy] [--verified-backup <path>] [--mode phased|atomic] [--batch-size <n>] [--batch-sleep-ms <n>] [--lock-timeout-ms <n>] [--allow-unverified-restore] [--clear-rollback-hold] [--target legacy-fields-v0] [--reason operator|pack-upgrade] [--drop-column] [--dry-run]
+       ont-pg-corpus reconcile-indexes --pg-socket-dir <dir> --pg-port <port> --pg-database <db> --pg-user <user> --pg-schema <schema> [--domain <name>] [--reader-role <role>]
 sync-and-bench also takes [--io-timeout-ms <n>] (its copy connection; none by default)
 --secrets-json is required unless --host is a socket directory (beginning with /) and --user is not postgres";
 /// The one reader role, of the domain `corpus` only; no other domain has one.
@@ -1284,7 +1285,10 @@ fn run_ddl_verb(argv: &[String]) -> Option<Result<bool, String>> {
         println!("{USAGE}");
         return Some(Ok(true));
     }
-    if !matches!(verb, "check-ddl" | "refresh-ddl" | "rollback-ddl") {
+    if !matches!(
+        verb,
+        "check-ddl" | "refresh-ddl" | "rollback-ddl" | "reconcile-indexes"
+    ) {
         return None;
     }
     Some(run_ddl_verb_inner(verb, &argv[1..]))
@@ -1292,8 +1296,9 @@ fn run_ddl_verb(argv: &[String]) -> Option<Result<bool, String>> {
 
 fn run_ddl_verb_inner(verb: &str, rest: &[String]) -> Result<bool, String> {
     use ont_pg::{
-        CheckOptions, DdlTarget, RefreshOptions, RollbackOptions, RollbackReason, check_ddl,
-        load_verified_backup, refresh_ddl, rollback_ddl,
+        CheckOptions, DdlTarget, ReconcileOptions, RefreshOptions, RollbackOptions, RollbackReason,
+        check_ddl, load_verified_backup, reconcile_engine_indexes_online, refresh_ddl,
+        rollback_ddl,
     };
     let mut sock: Option<String> = None;
     let mut port: u16 = 5432;
@@ -1358,10 +1363,10 @@ fn run_ddl_verb_inner(verb: &str, rest: &[String]) -> Result<bool, String> {
                 expect_legacy = true;
             }
             "--verified-backup" => {
-                if verb == "check-ddl" {
-                    return Err(inv_arg(
-                        "--verified-backup is not valid for check-ddl".to_string(),
-                    ));
+                if matches!(verb, "check-ddl" | "reconcile-indexes") {
+                    return Err(inv_arg(format!(
+                        "--verified-backup is not valid for {verb}"
+                    )));
                 }
                 verified_backup = Some(PathBuf::from(next_val(&mut i, "--verified-backup")?))
             }
@@ -1400,10 +1405,10 @@ fn run_ddl_verb_inner(verb: &str, rest: &[String]) -> Result<bool, String> {
                     .ok_or_else(|| inv_arg(format!("invalid --batch-sleep-ms: {v}")))?;
             }
             "--lock-timeout-ms" => {
-                if verb == "check-ddl" {
-                    return Err(inv_arg(
-                        "--lock-timeout-ms is not valid for check-ddl".to_string(),
-                    ));
+                if matches!(verb, "check-ddl" | "reconcile-indexes") {
+                    return Err(inv_arg(format!(
+                        "--lock-timeout-ms is not valid for {verb}"
+                    )));
                 }
                 let v = next_val(&mut i, "--lock-timeout-ms")?;
                 lock_timeout_ms = v
@@ -1458,8 +1463,8 @@ fn run_ddl_verb_inner(verb: &str, rest: &[String]) -> Result<bool, String> {
                 drop_column = true;
             }
             "--dry-run" => {
-                if verb == "check-ddl" {
-                    return Err(inv_arg("--dry-run is not valid for check-ddl".to_string()));
+                if matches!(verb, "check-ddl" | "reconcile-indexes") {
+                    return Err(inv_arg(format!("--dry-run is not valid for {verb}")));
                 }
                 dry_run = true;
             }
@@ -1489,6 +1494,9 @@ fn run_ddl_verb_inner(verb: &str, rest: &[String]) -> Result<bool, String> {
     };
     let res = match verb {
         "check-ddl" => check_ddl(&target, &CheckOptions { expect_legacy }),
+        "reconcile-indexes" => {
+            reconcile_engine_indexes_online(&target, ReconcileOptions::from_env())
+        }
         "refresh-ddl" => {
             let backup = match verified_backup.as_deref() {
                 Some(p) => Some(load_verified_backup(p).map_err(|e| {

@@ -1259,3 +1259,277 @@ fn work55_plan_install_and_sql_functions() {
     drop(store);
     drop(db);
 }
+
+#[test]
+fn wave18_online_engine_index_reconciler_and_usability() {
+    let Some(env) = Env::read() else { return };
+    let db = TestDb::create(env);
+    let mut conn = db.conn();
+
+    // 1. skip_env short-circuits cleanly without issuing DDL.
+    let skipped = ont_pg::reconcile_engine_indexes_on_conn(
+        &mut conn,
+        "missing_schema",
+        ont_pg::ReconcileOptions {
+            skip_env: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(skipped["result"], "skipped_by_env");
+
+    // 2. Missing schema -> engine_index_table_missing (0-row branch).
+    let err = ont_pg::reconcile_engine_indexes_on_conn(
+        &mut conn,
+        "missing_schema",
+        ont_pg::ReconcileOptions::default(),
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "engine_index_table_missing", "{err:?}");
+
+    // 3. Schema exists without action_log table -> engine_index_table_missing.
+    conn.batch_execute("CREATE SCHEMA empty_s").unwrap();
+    let err = ont_pg::reconcile_engine_indexes_on_conn(
+        &mut conn,
+        "empty_s",
+        ont_pg::ReconcileOptions::default(),
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "engine_index_table_missing", "{err:?}");
+
+    // 4. Connection in a transaction -> concurrent_ddl_in_transaction.
+    conn.begin().unwrap();
+    let err = ont_pg::reconcile_engine_indexes_on_conn(
+        &mut conn,
+        "empty_s",
+        ont_pg::ReconcileOptions::default(),
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "concurrent_ddl_in_transaction", "{err:?}");
+    conn.rollback().unwrap();
+
+    // 5. Fresh schema (install_ddl leaves action_log_by_outcome_seq absent).
+    let schema_json = serde_json::to_vec(&json!({
+        "format": "ontology-schema/v1",
+        "domain": "work",
+        "version": 1,
+        "namespace": {"instance": "test", "account": "root"},
+        "object_types": {
+            "task": {
+                "owner": "ontology",
+                "primary_key": {"from": "$action_id"},
+                "properties": {
+                    "title": {"type": "string", "required": true}
+                }
+            }
+        }
+    }))
+    .unwrap();
+    let schema = Schema::parse(&schema_json).unwrap();
+    for stmt in install_ddl(&schema, "work", None).unwrap() {
+        conn.batch_execute(&stmt).unwrap();
+    }
+    conn.query(
+        "INSERT INTO work.schema_installs (version, sha256, bytes, installed_at) VALUES (1, $1, $2, 1)",
+        &[
+            PgParam::text(sha256_hex(&schema_json)),
+            PgParam::bytea(&schema_json),
+        ],
+    )
+    .unwrap();
+    let (ok_before, probed_before) = ont_pg::probe_engine_indexes(&mut conn, "work").unwrap();
+    assert!(!ok_before);
+    assert_eq!(probed_before[0]["present"], false);
+    assert_eq!(probed_before[0]["table_missing"], false);
+
+    // 6. Parent idle-in-transaction holding a REPEATABLE READ snapshot -> busy.
+    let mut blocker = db.conn();
+    blocker
+        .batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        .unwrap();
+    blocker
+        .query("SELECT count(*) FROM work.action_log", &[])
+        .unwrap();
+    let err = ont_pg::reconcile_engine_indexes_on_conn(
+        &mut conn,
+        "work",
+        ont_pg::ReconcileOptions {
+            skip_env: false,
+            min_xact_age_secs: 0,
+            total_budget_secs: 240,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "engine_index_reconcile_busy", "{err:?}");
+    blocker.rollback().unwrap();
+
+    // 7. Advisory lock contention -> busy (explicit unlock avoids drop race).
+    let mut lock_holder = db.conn();
+    let locked = lock_holder
+        .query(
+            &format!(
+                "SELECT pg_try_advisory_lock({}, hashtext('work'))",
+                ont_pg::ENGINE_INDEX_LOCK_NS
+            ),
+            &[],
+        )
+        .unwrap();
+    assert_eq!(locked.rows[0].get(0), Some("t"));
+    let err = ont_pg::reconcile_engine_indexes_on_conn(
+        &mut conn,
+        "work",
+        ont_pg::ReconcileOptions::default(),
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "engine_index_reconcile_busy", "{err:?}");
+    let unlocked = lock_holder
+        .query(
+            &format!(
+                "SELECT pg_advisory_unlock({}, hashtext('work'))",
+                ont_pg::ENGINE_INDEX_LOCK_NS
+            ),
+            &[],
+        )
+        .unwrap();
+    assert_eq!(unlocked.rows[0].get(0), Some("t"));
+    drop(lock_holder);
+
+    // 8. Normal create -> created, then idempotent -> already_valid.
+    let created = ont_pg::reconcile_engine_indexes_on_conn(
+        &mut conn,
+        "work",
+        ont_pg::ReconcileOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(created["result"], "created", "{created}");
+    let (ok_after, probed_after) = ont_pg::probe_engine_indexes(&mut conn, "work").unwrap();
+    assert!(ok_after, "{probed_after:?}");
+    assert_eq!(probed_after[0]["present"], true);
+    assert_eq!(probed_after[0]["valid"], true);
+    assert_eq!(probed_after[0]["ready"], true);
+    assert_eq!(probed_after[0]["live"], true);
+    assert_eq!(probed_after[0]["canonical_match"], true);
+
+    let again = ont_pg::reconcile_engine_indexes_on_conn(
+        &mut conn,
+        "work",
+        ont_pg::ReconcileOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(again["result"], "already_valid", "{again}");
+
+    // 9. Duplicate equivalent index under another name -> warning (S-8).
+    conn.batch_execute("CREATE INDEX action_log_dup_tmp ON work.action_log (outcome, seq DESC)")
+        .unwrap();
+    let with_dup = ont_pg::reconcile_engine_indexes_on_conn(
+        &mut conn,
+        "work",
+        ont_pg::ReconcileOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(with_dup["result"], "already_valid");
+    assert!(
+        with_dup["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().is_some_and(|s| s.contains("action_log_dup_tmp"))),
+        "{with_dup}"
+    );
+    conn.batch_execute("DROP INDEX work.action_log_dup_tmp")
+        .unwrap();
+
+    // 10. INVALID remnant recovery -> recovered_and_created.
+    conn.batch_execute(
+        "UPDATE pg_catalog.pg_index SET indisvalid = false \
+         WHERE indexrelid = 'work.action_log_by_outcome_seq'::regclass",
+    )
+    .unwrap();
+    let (ok_inv, probed_inv) = ont_pg::probe_engine_indexes(&mut conn, "work").unwrap();
+    assert!(!ok_inv);
+    assert_eq!(probed_inv[0]["valid"], false, "{probed_inv:?}");
+    let rec = ont_pg::reconcile_engine_indexes_on_conn(
+        &mut conn,
+        "work",
+        ont_pg::ReconcileOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(rec["result"], "recovered_and_created", "{rec}");
+    let (ok_fixed, _) = ont_pg::probe_engine_indexes(&mut conn, "work").unwrap();
+    assert!(ok_fixed);
+
+    // 11. Definition mismatch under same name -> engine_index_definition_mismatch.
+    conn.batch_execute("DROP INDEX work.action_log_by_outcome_seq")
+        .unwrap();
+    conn.batch_execute(
+        "CREATE INDEX action_log_by_outcome_seq ON work.action_log (action_type, seq DESC)",
+    )
+    .unwrap();
+    let err = ont_pg::reconcile_engine_indexes_on_conn(
+        &mut conn,
+        "work",
+        ont_pg::ReconcileOptions::default(),
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "engine_index_definition_mismatch", "{err:?}");
+    conn.batch_execute("DROP INDEX work.action_log_by_outcome_seq")
+        .unwrap();
+    let _ = ont_pg::reconcile_engine_indexes_on_conn(
+        &mut conn,
+        "work",
+        ont_pg::ReconcileOptions::default(),
+    )
+    .unwrap();
+
+    // 12. Usability test (enable_seqscan = off) across all 4 engine queries.
+    conn.batch_execute(
+        "INSERT INTO work.action_log (action_id, action_type, domain, schema_domain, schema_version, actor, submitted_at, parameters, basis, edits, outcome, code, failed, request_id, elapsed_ms) \
+         SELECT \
+           CASE WHEN g % 10 = 0 THEN NULL ELSE 'act-' || g END, \
+           't', 'work', 'work', 1, '{}', g, '{}', '{}', '[]', \
+           CASE WHEN g % 10 = 0 THEN 'refused' ELSE 'applied' END, \
+           CASE WHEN g % 10 = 0 THEN 'err' ELSE NULL END, \
+           CASE WHEN g % 10 = 0 THEN '{}' ELSE NULL END, \
+           CASE WHEN g % 10 = 0 THEN 'req-' || g ELSE NULL END, \
+           1 \
+         FROM generate_series(1, 500) AS g",
+    )
+    .unwrap();
+    conn.batch_execute("VACUUM (ANALYZE) work.action_log")
+        .unwrap();
+    conn.batch_execute("SET enable_seqscan = off").unwrap();
+    for sql in [
+        "SELECT seq FROM work.action_log WHERE outcome = 'applied' ORDER BY seq DESC LIMIT 50",
+        "SELECT seq FROM work.action_log WHERE outcome = 'refused' AND request_id IS NOT NULL ORDER BY seq DESC LIMIT 50",
+        "SELECT COUNT(*) FROM work.action_log WHERE outcome = 'applied'",
+        "SELECT MAX(seq) FROM work.action_log WHERE outcome = 'applied'",
+    ] {
+        let rows = conn
+            .query(&format!("EXPLAIN (FORMAT JSON) {sql}"), &[])
+            .unwrap();
+        let plan_text = rows.rows[0].get(0).unwrap();
+        assert!(
+            plan_text.contains("action_log_by_outcome_seq"),
+            "expected action_log_by_outcome_seq in plan for {sql}: {plan_text}"
+        );
+    }
+    conn.batch_execute("RESET enable_seqscan").unwrap();
+
+    // 13. Reserved-keyword/quoted schema identifier round-trip via format('%I', $1).
+    let quoted_schema = "order";
+    for stmt in install_ddl(&schema, quoted_schema, None).unwrap() {
+        conn.batch_execute(&stmt).unwrap();
+    }
+    let qres = ont_pg::reconcile_engine_indexes_on_conn(
+        &mut conn,
+        quoted_schema,
+        ont_pg::ReconcileOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(qres["result"], "created", "{qres}");
+    let (qok, qprobe) = ont_pg::probe_engine_indexes(&mut conn, quoted_schema).unwrap();
+    assert!(qok, "{qprobe:?}");
+    assert_eq!(qprobe[0]["canonical_match"], true);
+    drop(conn);
+    drop(db);
+}

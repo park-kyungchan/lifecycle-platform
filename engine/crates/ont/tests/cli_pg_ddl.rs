@@ -19,7 +19,12 @@ fn ont_help_lists_pg_subcommands_without_now_or_password() {
     let (code, val) = invoke(&["help"]);
     assert_eq!(code, 0);
     let cmds = val["commands"].as_array().expect("commands array");
-    for name in ["pg check-ddl", "pg refresh-ddl", "pg rollback-ddl"] {
+    for name in [
+        "pg check-ddl",
+        "pg refresh-ddl",
+        "pg rollback-ddl",
+        "pg reconcile-indexes",
+    ] {
         let entry = cmds
             .iter()
             .find(|c| c["command"].as_str() == Some(name))
@@ -67,6 +72,11 @@ fn ont_help_lists_pg_subcommands_without_now_or_password() {
 fn ont_pg_rejects_now_password_store_and_cross_command_flags() {
     for bad in [
         &["pg", "check-ddl", "--now", "123"][..],
+        &["pg", "reconcile-indexes", "--now", "123"][..],
+        &["pg", "reconcile-indexes", "--password", "secret"][..],
+        &["pg", "reconcile-indexes", "--store", "/tmp"][..],
+        &["pg", "reconcile-indexes", "--dry-run"][..],
+        &["pg", "reconcile-indexes", "--verified-backup", "/tmp/x"][..],
         &["pg", "refresh-ddl", "--now", "123"][..],
         &["pg", "rollback-ddl", "--now", "123"][..],
         &["pg", "check-ddl", "--password", "secret"][..],

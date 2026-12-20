@@ -304,23 +304,43 @@ pub(crate) fn install(
         _ => None,
     };
     let pin = &planned.pin;
+    // M-2: CLI post-commit hook for PG domains (separate direct connection,
+    // strictly outside the install transaction). Never fatal to the already-
+    // committed schema install; surfaced explicitly in the answer payload.
+    let engine_indexes = store.domain_ddl_target(&pin.domain).map(|ddl_target| {
+        match ont_pg::reconcile_engine_indexes_online(
+            &ddl_target,
+            ont_pg::ReconcileOptions::from_env(),
+        ) {
+            Ok(v) => v,
+            Err(e) => json!({
+                "status": "deferred",
+                "code": e.code,
+                "message": e.message,
+            }),
+        }
+    });
+    let mut result = json!({
+        "domain": pin.domain,
+        "previous_version": planned.plan.from.as_ref().map(|f| f.version),
+        "version": pin.version,
+        "pin": pin_json(pin),
+        "changed": planned.changed,
+        "backup": backup,
+        "source_repository": install.source_repository,
+        "source_commit": install.source_commit,
+        "source_path": install.source_path,
+        "breaking": planned.plan.breaking,
+        "plan_sha256": planned.plan.sha256(),
+        "accepted_by": accepted_by,
+        "migrated": planned.migrated,
+    });
+    if let (Some(idx), Some(obj)) = (engine_indexes, result.as_object_mut()) {
+        obj.insert("engine_indexes".to_string(), idx);
+    }
     Ok(Answer::Enveloped {
         pins: store.schema_set().pins().clone(),
         revision,
-        result: json!({
-            "domain": pin.domain,
-            "previous_version": planned.plan.from.as_ref().map(|f| f.version),
-            "version": pin.version,
-            "pin": pin_json(pin),
-            "changed": planned.changed,
-            "backup": backup,
-            "source_repository": install.source_repository,
-            "source_commit": install.source_commit,
-            "source_path": install.source_path,
-            "breaking": planned.plan.breaking,
-            "plan_sha256": planned.plan.sha256(),
-            "accepted_by": accepted_by,
-            "migrated": planned.migrated,
-        }),
+        result,
     })
 }

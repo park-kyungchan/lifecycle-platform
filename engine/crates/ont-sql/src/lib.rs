@@ -284,7 +284,7 @@ impl Store {
         let path = self.domain_path(domain);
         check_file(&path)?;
         let mut connection = open_existing(&path)?;
-        fn_calls_index(&connection);
+        ensure_engine_indexes(&connection);
         let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
         let refreshed = refresh(&tx, domain, &self.set)?;
         let current = refreshed.as_ref().unwrap_or(&self.set);
@@ -763,31 +763,92 @@ fn fn_calls_table() -> Result<&'static str, Refusal> {
         .ok_or_else(Refusal::store_failure)
 }
 
-/// The `CREATE INDEX IF NOT EXISTS fn_calls_by_call` statement of
-/// [`SCHEMA`], without its `;`.
-fn fn_calls_index_statement() -> Option<&'static str> {
-    let start = SCHEMA.find("CREATE INDEX IF NOT EXISTS fn_calls_by_call ")?;
-    let end = SCHEMA.get(start..)?.find(';')?;
-    SCHEMA.get(start..start + end)
+/// Single-source DDL for engine-internal SQLite indexes (`specs/ont/store-sql.md` R8).
+/// A unit test asserts every statement appears verbatim in `schema.sql`.
+pub const ENGINE_SQLITE_INDEXES: &[(&str, &str)] = &[
+    (
+        "fn_calls_by_call",
+        "CREATE INDEX IF NOT EXISTS fn_calls_by_call ON fn_calls(function, parameters_sha256, seq);",
+    ),
+    (
+        "action_log_by_outcome_seq",
+        "CREATE INDEX IF NOT EXISTS action_log_by_outcome_seq ON action_log(outcome, seq DESC);",
+    ),
+];
+
+/// Ensure every engine-internal index in [`ENGINE_SQLITE_INDEXES`] exists on
+/// a file opened by `Store::write_domain` (`specs/ont/store-sql.md` R8):
+/// fast-path lookup on `sqlite_master` filtered by `tbl_name`, then one
+/// standalone statement per missing index with no `user_version` change and no
+/// row rewritten. Only `SQLITE_READONLY`, `SQLITE_BUSY`, and `SQLITE_LOCKED`
+/// are deferred silently for the next writable open; unexpected errors are
+/// logged to stderr.
+fn ensure_engine_indexes(connection: &Connection) {
+    let mut present = BTreeSet::new();
+    let names_sql = ENGINE_SQLITE_INDEXES
+        .iter()
+        .map(|(n, _)| format!("'{n}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let probe_sql = format!(
+        "SELECT name FROM sqlite_master \
+         WHERE type='index' \
+           AND tbl_name IN ('fn_calls', 'action_log') \
+           AND name IN ({names_sql})"
+    );
+    let query_res = connection.prepare(&probe_sql);
+    match query_res {
+        Ok(mut stmt) => match stmt.query_map([], |r| r.get::<_, String>(0)) {
+            Ok(rows) => {
+                for row in rows {
+                    match row {
+                        Ok(name) => {
+                            present.insert(name);
+                        }
+                        Err(err) => {
+                            if !is_deferrable_sqlite_index_error(&err) {
+                                eprintln!("ont-sql: engine index probe row error: {err}");
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                if !is_deferrable_sqlite_index_error(&err) {
+                    eprintln!("ont-sql: engine index probe error: {err}");
+                }
+                return;
+            }
+        },
+        Err(err) => {
+            if !is_deferrable_sqlite_index_error(&err) {
+                eprintln!("ont-sql: engine index probe prepare error: {err}");
+            }
+            return;
+        }
+    }
+    for (name, statement) in ENGINE_SQLITE_INDEXES {
+        if present.contains(*name) {
+            continue;
+        }
+        if let Err(err) = connection.execute_batch(statement)
+            && !is_deferrable_sqlite_index_error(&err)
+        {
+            eprintln!("ont-sql: failed to create engine index {name}: {err}");
+        }
+    }
 }
 
-/// Create the index `fn_calls_by_call` of [`SCHEMA`] on a file that lacks it
-/// (`specs/ont/store-sql.md` R8): one statement in its own transaction, no
-/// `user_version` change and no row rewritten. The index only speeds the
-/// lookup of a repeated answer (`specs/ont/fn.md` R43), so a failure (a busy
-/// or read-only file) leaves the file as it was and the next open tries
-/// again.
-fn fn_calls_index(connection: &Connection) {
-    let present = connection
-        .query_row(
-            "SELECT 1 FROM sqlite_schema WHERE type='index' AND name='fn_calls_by_call'",
-            [],
-            |_| Ok(()),
+fn is_deferrable_sqlite_index_error(err: &rusqlite::Error) -> bool {
+    matches!(
+        err.sqlite_error_code(),
+        Some(
+            rusqlite::ErrorCode::ReadOnly
+                | rusqlite::ErrorCode::DatabaseBusy
+                | rusqlite::ErrorCode::DatabaseLocked
         )
-        .optional();
-    if let (Ok(None), Some(statement)) = (present, fn_calls_index_statement()) {
-        let _ = connection.execute_batch(statement);
-    }
+    )
 }
 
 /// Upgrade a file read as version 1 (`specs/ont/store-sql.md` R32): in one

@@ -516,6 +516,19 @@ impl PgStore {
         &self.config
     }
 
+    /// Build a [`crate::ddl_ops::DdlTarget`] for a configured domain so CLI
+    /// post-commit hooks (`ont schema install`) can invoke online index
+    /// reconciliation on a separate direct connection outside any transaction.
+    pub fn domain_ddl_target(&self, domain: &str) -> Option<crate::ddl_ops::DdlTarget> {
+        let d = self.config.domain(domain)?;
+        Some(crate::ddl_ops::DdlTarget {
+            config: self.config.wire.clone(),
+            domain: d.name.clone(),
+            pg_schema: d.pg_schema.clone(),
+            reader_role: d.reader_role.clone(),
+        })
+    }
+
     /// The domain must be configured and installed, else
     /// `unknown_domain`; the answer is its configuration.
     fn check_domain(&self, domain: &str) -> Result<PgDomain, Refusal> {

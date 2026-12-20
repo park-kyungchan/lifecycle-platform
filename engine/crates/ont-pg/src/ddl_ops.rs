@@ -1489,6 +1489,12 @@ pub fn check_ddl(target: &DdlTarget, opts: &CheckOptions) -> Result<Value, DdlEr
     )?;
     drift.extend(acl_issues);
 
+    // M-4: Read-only probe for ENGINE_ACTION_LOG_INDEXES surfaced separately
+    // from `drift_reasons` so missing/INVALID engine indexes are visible
+    // without triggering idx_ont_% drift or full hot_fields refreshes.
+    let (engine_indexes_ok, engine_indexes) =
+        crate::engine_indexes::probe_engine_indexes(&mut conn, &target.pg_schema)?;
+
     let ok = drift.is_empty();
     Ok(json!({
         "status": if ok { "ok" } else { "drift" },
@@ -1511,6 +1517,8 @@ pub fn check_ddl(target: &DdlTarget, opts: &CheckOptions) -> Result<Value, DdlEr
         "pack_version_newer": pack_version_newer,
         "needs_full_recompute": needs_full_recompute,
         "drift_reasons": drift,
+        "engine_indexes_ok": engine_indexes_ok,
+        "engine_indexes": engine_indexes,
     }))
 }
 
