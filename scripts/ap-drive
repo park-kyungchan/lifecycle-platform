@@ -26,6 +26,53 @@ import sys
 from pathlib import Path
 
 DRIVE_MCP_URL = "https://drivemcp.googleapis.com/mcp/v1"
+NOTEBOOK_MCP_URL = "https://notebook.googleapis.com/mcp"
+DEFAULT_POLICY_FILE = "/etc/agent-platform/policy.json"
+
+
+def configured_agy_homes(policy_path=None):
+    """Return realpaths of exact AGY account homes configured in policy.json."""
+    path = Path(policy_path or os.environ.get("AP_POLICY_FILE") or DEFAULT_POLICY_FILE)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return frozenset()
+    if not isinstance(data, dict):
+        return frozenset()
+    accounts = data.get("accounts")
+    if not isinstance(accounts, dict):
+        return frozenset()
+    agy = accounts.get("agy")
+    if not isinstance(agy, list):
+        return frozenset()
+    homes = set()
+    for entry in agy:
+        if isinstance(entry, str) and entry.strip():
+            homes.add(os.path.realpath(entry.strip()))
+    return frozenset(homes)
+
+
+def resolve_host_home(home, policy_path=None, host_root="/root"):
+    """Return host_root only when home matches an exact configured AGY account home."""
+    raw = str(home or "").strip()
+    if not raw:
+        return Path(raw)
+    real_home = os.path.realpath(raw)
+    if real_home in configured_agy_homes(policy_path=policy_path) and (Path(host_root) / ".config").is_dir():
+        return Path(host_root)
+    return Path(raw)
+
+
+def gcloud_env(home, policy_path=None, host_root="/root"):
+    env = dict(os.environ)
+    env["CLOUDSDK_CORE_LOG_HTTP"] = "false"
+    env["CLOUDSDK_CORE_DISABLE_FILE_LOGGING"] = "true"
+    env["CLOUDSDK_CORE_VERBOSITY"] = "none"
+    env["CLOUDSDK_CORE_DISABLE_PROMPTS"] = "1"
+    host_home = resolve_host_home(home, policy_path=policy_path, host_root=host_root)
+    if os.path.realpath(str(host_home)) != os.path.realpath(str(home)):
+        env["HOME"] = str(host_home)
+    return env
 
 
 def mask_email(raw):
@@ -41,19 +88,30 @@ def mask_email(raw):
 def check_mcp_file(path):
     p = Path(path)
     if not p.is_file():
-        return {"path": str(p), "exists": False, "managed_drive_mcp": False}
+        return {
+            "path": str(p),
+            "exists": False,
+            "managed_drive_mcp": False,
+            "managed_notebook_mcp": False,
+        }
     try:
         content = p.read_text(encoding="utf-8", errors="replace")
     except OSError:
-        return {"path": str(p), "exists": True, "managed_drive_mcp": False}
+        return {
+            "path": str(p),
+            "exists": True,
+            "managed_drive_mcp": False,
+            "managed_notebook_mcp": False,
+        }
     return {
         "path": str(p),
         "exists": True,
         "managed_drive_mcp": DRIVE_MCP_URL in content,
+        "managed_notebook_mcp": NOTEBOOK_MCP_URL in content,
     }
 
 
-def inspect_gcloud():
+def inspect_gcloud(home=None):
     gcloud = shutil.which("gcloud")
     if not gcloud:
         return {
@@ -62,10 +120,12 @@ def inspect_gcloud():
             "active_accounts_count": 0,
             "active_account_masked": None,
         }
+    env = gcloud_env(home or Path.home())
     storage_ready = False
     try:
         p = subprocess.run(
             [gcloud, "storage", "--help"],
+            env=env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -79,6 +139,7 @@ def inspect_gcloud():
     try:
         p = subprocess.run(
             [gcloud, "auth", "list", "--filter=status:ACTIVE", "--format=value(account)"],
+            env=env,
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -126,21 +187,30 @@ def inspect_rclone(home):
 
 def cmd_status(as_json):
     home = Path(os.environ.get("HOME", str(Path.home())))
-    claude_cfg = os.environ.get("AP_DRIVE_CLAUDE_CONFIG") or str(home / ".claude.json")
+    host_home = resolve_host_home(home)
+    claude_cfg = os.environ.get("AP_DRIVE_CLAUDE_CONFIG") or str(host_home / ".claude.json")
     gemini_cfg = os.environ.get("AP_DRIVE_GEMINI_CONFIG") or str(
         home / ".gemini" / "config" / "mcp_config.json"
     )
-    codex_cfg = os.environ.get("AP_DRIVE_CODEX_CONFIG") or str(home / ".codex" / "config.toml")
+    codex_cfg = os.environ.get("AP_DRIVE_CODEX_CONFIG") or str(host_home / ".codex" / "config.toml")
+
+    mcp_configs = {
+        "claude": check_mcp_file(claude_cfg),
+        "gemini": check_mcp_file(gemini_cfg),
+        "codex": check_mcp_file(codex_cfg),
+    }
+    if not os.environ.get("AP_DRIVE_GEMINI_CONFIG") and home == host_home:
+        acct_a_cfg = host_home / ".agy-accounts" / "a" / ".gemini" / "config" / "mcp_config.json"
+        if acct_a_cfg.is_file():
+            mcp_configs["gemini_a"] = check_mcp_file(str(acct_a_cfg))
 
     report = {
         "managed_drive_mcp_url": DRIVE_MCP_URL,
-        "mcp_configs": {
-            "claude": check_mcp_file(claude_cfg),
-            "gemini": check_mcp_file(gemini_cfg),
-            "codex": check_mcp_file(codex_cfg),
-        },
-        "gcloud": inspect_gcloud(),
-        "rclone": inspect_rclone(home),
+        "managed_notebook_mcp_url": NOTEBOOK_MCP_URL,
+        "host_home": str(host_home),
+        "mcp_configs": mcp_configs,
+        "gcloud": inspect_gcloud(home),
+        "rclone": inspect_rclone(host_home),
     }
 
     if as_json:
@@ -148,10 +218,11 @@ def cmd_status(as_json):
         return 0
 
     print("ap-drive status")
-    print("MCP configs (managed Drive MCP):")
+    print("MCP configs (managed Drive / Notebook MCP):")
     for cli, info in report["mcp_configs"].items():
-        state = "configured" if info["managed_drive_mcp"] else ("present_unconfigured" if info["exists"] else "absent")
-        print(f"  {cli}: {state}")
+        d_state = "configured" if info["managed_drive_mcp"] else ("present_unconfigured" if info["exists"] else "absent")
+        n_state = "configured" if info["managed_notebook_mcp"] else ("present_unconfigured" if info["exists"] else "absent")
+        print(f"  {cli}: drive={d_state} notebook={n_state}")
     gc = report["gcloud"]
     print(
         f"gcloud storage: available={gc['available']} storage_ready={gc['storage_ready']} "
@@ -209,6 +280,7 @@ def cmd_offload(local_file, destination, dry_run):
 
     proc = subprocess.run(
         [gcloud, "storage", "cp", str(src), destination],
+        env=gcloud_env(Path(os.environ.get("HOME", str(Path.home())))),
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
