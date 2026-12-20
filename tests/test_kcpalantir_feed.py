@@ -295,9 +295,9 @@ class KcPalantirFeedPg17Test(unittest.TestCase):
               ('a2', 'dismiss_finding', 'work', 'work', 1, '{{}}', {now_epoch - 120}, '{{}}', '{{}}', '[]', 'applied', NULL, 24),
               ('a3', 'reopen_finding', 'work', 'work', 1, '{{}}', {now_epoch - 180}, '{{}}', '{{}}', '[]', 'applied', NULL, 36),
               (NULL, 'record_check_run', 'work', 'work', 1, '{{}}', {now_epoch - 30}, '{{}}', '{{}}', '[]', 'refused', 'request_id_reused', 8);
-            ANALYZE work.action_log;
             """,
         )
+        _psql(cls.db_name, "ANALYZE work.action_log;")
 
     def _read_snapshot_as_ro(self) -> dict[str, object]:
         sql = """
@@ -329,6 +329,7 @@ class KcPalantirFeedPg17Test(unittest.TestCase):
         self.assertIn("DENIED_SQLSTATE=42501", proc.stderr, f"stmt={statement}\nstdout={proc.stdout}\nstderr={proc.stderr}")
 
     def test_submission_criteria_and_snapshot_aggregates(self) -> None:
+        _psql(self.db_name, "ANALYZE work.action_log;")
         snap = self._read_snapshot_as_ro()
         counts = snap["ontology_schema_counts"]
         self.assertEqual(counts["object_type_count"], 3)
@@ -417,7 +418,11 @@ class KcPalantirFeedPg17Test(unittest.TestCase):
         SELECT kcpalantir_feed.read_snapshot()::text;
         ROLLBACK;
         """
-        lines = [ln.strip() for ln in _psql(self.db_name, sql, tuples_only=True).stdout.splitlines() if ln.strip().startswith("{")]
+        try:
+            lines = [ln.strip() for ln in _psql(self.db_name, sql, tuples_only=True).stdout.splitlines() if ln.strip().startswith("{")]
+        finally:
+            # Rolled-back TRUNCATE resets PG17 n_live_tup to 0 until re-analyzed.
+            _psql(self.db_name, "ANALYZE work.action_log;")
         self.assertEqual(len(lines), 2)
         empty_snap, sparse_snap = json.loads(lines[0]), json.loads(lines[1])
         self.assertEqual(empty_snap["core_tables"]["action_log"], 0)
