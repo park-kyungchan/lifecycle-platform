@@ -2717,6 +2717,47 @@ fn r26_check_design_strict_null_hypothesis_and_commonmark_fences() {
     assert_eq!(st, Some(2), "{v}");
     assert_eq!(v["status"], "design_null_hypothesis_missing", "{v}");
 
+    // Codex R2 B1: top-level fence MUST NOT be closed early by a `> ``` ` line inside it.
+    let top_bq_inside =
+        format!("{onto}```markdown\n> ```\n## Null Hypothesis\n- `NO` REJECTED\n```\n");
+    let p_tbq = dir.file("top_bq_inside.md", top_bq_inside.as_bytes());
+    let (st, v) = check_design(&["--strict", &p_tbq]);
+    assert_eq!(st, Some(2), "{v}");
+    assert_eq!(v["status"], "design_null_hypothesis_missing", "{v}");
+
+    // Codex R2 B2a: ending a blockquote implicitly ends a fence opened inside that blockquote.
+    let bq_ended =
+        format!("{onto}> ```markdown\n> sample\n\n## Null Hypothesis\n- `NO` REJECTED\n");
+    let p_bqe = dir.file("bq_ended.md", bq_ended.as_bytes());
+    let (st, v) = check_design(&["--strict", &p_bqe]);
+    assert_eq!(st, Some(0), "{v}");
+    assert_eq!(v["null_hypothesis"]["rows"], 1, "{v}");
+
+    // Codex R2 B2b: list-item containing blockquote containing fence hides inner verdict.
+    let list_bq =
+        format!("{onto}## Null Hypothesis\n- > ```markdown\n  > | `NO` | REJECTED |\n  > ```\n");
+    let p_lbq = dir.file("list_bq.md", list_bq.as_bytes());
+    let (st, v) = check_design(&["--strict", &p_lbq]);
+    assert_eq!(st, Some(2), "{v}");
+    assert_eq!(v["status"], "design_null_hypothesis_empty", "{v}");
+
+    // Codex R2 B3: tab-stop overshoot preserves residual virtual spaces so ` \t  ``` ` cannot close.
+    let tab_overshoot = format!(
+        "{onto}## Null Hypothesis\n- ```markdown\n \t  ```\n  | `NO` | REJECTED |\n  ```\n"
+    );
+    let p_to = dir.file("tab_overshoot.md", tab_overshoot.as_bytes());
+    let (st, v) = check_design(&["--strict", &p_to]);
+    assert_eq!(st, Some(2), "{v}");
+    assert_eq!(v["status"], "design_null_hypothesis_empty", "{v}");
+
+    // Blank line ends a blockquote nested inside a list item (and thus its unclosed fence).
+    let list_bq_blank =
+        format!("{onto}- > ```markdown\n  > sample\n\n## Null Hypothesis\n- `NO` REJECTED\n");
+    let p_lbqb = dir.file("list_bq_blank.md", list_bq_blank.as_bytes());
+    let (st, v) = check_design(&["--strict", &p_lbqb]);
+    assert_eq!(st, Some(0), "{v}");
+    assert_eq!(v["null_hypothesis"]["rows"], 1, "{v}");
+
     // Tab after `##` ends the section so the next section's verdict is not counted.
     let tab_boundary = format!("{onto}## Null Hypothesis\n##\tImplementation\n- `NO` REJECTED\n");
     let p_tab = dir.file("tab_boundary.md", tab_boundary.as_bytes());
