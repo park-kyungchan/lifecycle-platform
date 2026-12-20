@@ -36,6 +36,8 @@ fn base_req(product: &str, spoke: &str) -> PlanRequest {
         dependencies: Vec::new(),
         google_cloud_hook: None,
         health_probes: None,
+        ci_check_status: None,
+        deliver_state_dir: None,
     }
 }
 

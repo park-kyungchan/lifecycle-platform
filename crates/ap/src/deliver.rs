@@ -22,7 +22,10 @@ use std::{
     time::SystemTime,
 };
 
-const MEMBERS: &str = "repository url state build_lock build_wait_seconds by reason past rollback engine etc checkouts pc pc_stage cloud";
+const MEMBERS: &str = "repository url state build_lock build_wait_seconds by reason past rollback engine etc checkouts pc pc_stage cloud ci_gate ci_override";
+const DEFAULT_CI_REPO: &str = "park-kyungchan/lifecycle-platform";
+const DEFAULT_CI_CHECK: &str = "rust";
+const DEFAULT_CI_APP_ID: u64 = 15368;
 const TARGET: &str = "/usr/local/bin/ap";
 const ENGINE: &str = "/usr/local/bin/ont";
 const MARKER: &str = "migrate.pending";
@@ -205,6 +208,8 @@ struct Call<'a> {
     install_lock: String,
     /// `AP_LIB_DIR`, the install directory for `scripts/backup-store.sh`.
     lib_dir: String,
+    /// Validated single-use `owner_word` id for `ci_override` (E-1: attached ONLY to `deliver_pair` `TARGET`).
+    ci_override_word: Option<Value>,
 }
 /// What one installer did: its exit (128 plus the signal for a signal), its code, and for the
 /// content installer the tarball it printed.
@@ -315,6 +320,39 @@ fn checkouts(v: &Value) -> bool {
         (1..=20).contains(&a.len()) && a.iter().all(path) && distinct.len() == a.len()
     })
 }
+/// Strict check-run name character set for `ci_gate.required_check` (`^[A-Za-z0-9._-]{1,100}$`, E-9).
+fn valid_ci_check_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 100
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+/// Safe native key characters for `ci_override` (`owner_word` native key).
+fn valid_ci_override_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 512
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
+}
+/// Effective CI-gate policy `(required_check, app_id)` for a delivery request (E-2).
+fn effective_ci_policy(r: &Value) -> Option<(String, u64)> {
+    if r["repository"]
+        .as_str()
+        .is_some_and(|repo| repo.eq_ignore_ascii_case(DEFAULT_CI_REPO))
+    {
+        return Some((DEFAULT_CI_CHECK.to_owned(), DEFAULT_CI_APP_ID));
+    }
+    let g = r.get("ci_gate")?.as_object()?;
+    let check_name = g.get("required_check")?.as_str()?;
+    let app_id = g.get("app_id")?.as_u64()?;
+    if valid_ci_check_name(check_name) && app_id > 0 {
+        Some((check_name.to_owned(), app_id))
+    } else {
+        None
+    }
+}
 /// The member that makes the request unusable, if one does.
 fn check(r: &Value) -> Result<(), String> {
     let o = r.as_object().ok_or("stdin")?;
@@ -352,10 +390,37 @@ fn check(r: &Value) -> Result<(), String> {
         let free = |n: &str| same || (n != own && n != MARKER);
         members && url_of(&e["url"]) && name.is_some_and(free)
     });
-    // Three forms: a Lead's install, a Lead's rollback (no `past`), the timer's (none of the four).
-    let lead = ["by", "reason", "past", "rollback"]
+    let is_default_ci_repo = r["repository"]
+        .as_str()
+        .is_some_and(|repo| repo.eq_ignore_ascii_case(DEFAULT_CI_REPO));
+    let ci_gate_ok = r.get("ci_gate").is_none_or(|g| {
+        let Some(obj) = g.as_object() else {
+            return false;
+        };
+        if obj.len() != 2 {
+            return false;
+        }
+        let Some(check_name) = obj.get("required_check").and_then(Value::as_str) else {
+            return false;
+        };
+        let Some(app_id) = obj.get("app_id").and_then(Value::as_u64) else {
+            return false;
+        };
+        if !valid_ci_check_name(check_name) || app_id == 0 {
+            return false;
+        }
+        // E-2: refuse explicit weakening of default repo policy.
+        !is_default_ci_repo || (check_name == DEFAULT_CI_CHECK && app_id == DEFAULT_CI_APP_ID)
+    });
+    // Three forms: a Lead's install, a Lead's rollback (no `past`), the timer's (none of the five).
+    let lead = ["by", "reason", "past", "rollback", "ci_override"]
         .iter()
         .any(|k| o.contains_key(*k));
+    let ci_override_ok = r.get("ci_override").is_none_or(|v| {
+        !o.contains_key("rollback")
+            && v.as_str().is_some_and(valid_ci_override_key)
+            && effective_ci_policy(r).is_some()
+    });
     let checks = [
         ("repository", named),
         ("url", url),
@@ -367,6 +432,10 @@ fn check(r: &Value) -> Result<(), String> {
                 .is_none_or(|v| v.as_u64().is_some_and(|n| n <= 900)),
         ),
         ("rollback", r.get("rollback").is_none_or(|v| *v == true)),
+        // Validate `ci_gate` and `ci_override` before Lead fields so E-5 always reports
+        // `field: "ci_override"` on unconfigured repos even without `by`/`reason`.
+        ("ci_gate", ci_gate_ok),
+        ("ci_override", ci_override_ok),
         ("by", !lead || text("by", 200).is_some()),
         ("reason", !lead || text("reason", 400).is_some()),
         (
@@ -1281,6 +1350,8 @@ fn deliver(s: &mut impl System, c: &mut Call) -> Step<()> {
     )?;
     c.step6_commits = step6_commits;
     c.step6_reviews = step6_reviews;
+    // Step 6.5: post-merge CI truth gate (`specs/ap/deliver.md` R82, R83, R85).
+    ci_gate_step(s, c, repository, &tip, &target)?;
     let pin = pin.unwrap_or_default();
     if c.r.get("by").is_none() {
         limits(s, c, &target, Some(&tip))?;
@@ -1308,6 +1379,202 @@ fn deliver(s: &mut impl System, c: &mut Call) -> Step<()> {
     }
     // 8. The attempt, applied before any installer.
     deliver_pair(s, c, &target, &tip, &from, accepted)
+}
+/// Step 6.5: fail-closed post-merge CI truth gate on GitHub check-runs (`specs/ap/deliver.md` R82, R83, R85).
+fn ci_gate_step(
+    s: &mut impl System,
+    c: &mut Call,
+    repository: &str,
+    tip: &str,
+    target: &Value,
+) -> Step<()> {
+    c.ci_override_word = None;
+    let Some((required_check, app_id)) = effective_ci_policy(c.r) else {
+        c.rec["ci_gate"] = json!({"state": "unconfigured"});
+        return Ok(());
+    };
+    // E-4: always pass `filter=all` so reruns cannot be masked by `filter=latest`.
+    let endpoint = format!(
+        "/repos/{repository}/commits/{tip}/check-runs?check_name={required_check}&filter=all&per_page=100"
+    );
+    let (state, code, detail, check_run_id): (&str, &'static str, Value, Option<u64>) = match s
+        .call("gh", &args(&["api", &endpoint]), &Value::Null, 15_000)
+    {
+        Err(_) => (
+            "unverified",
+            "deliver_ci_unverified",
+            json!({"why": "gh_error", "repository": repository, "tip": tip, "required_check": required_check}),
+            None,
+        ),
+        Ok(reply) if !reply.success => (
+            "unverified",
+            "deliver_ci_unverified",
+            json!({"why": "gh_exit", "exit": reply.exit, "repository": repository, "tip": tip, "required_check": required_check}),
+            None,
+        ),
+        Ok(reply) => match serde_json::from_slice::<Value>(&reply.stdout) {
+            Err(_) => (
+                "unverified",
+                "deliver_ci_unverified",
+                json!({"why": "invalid_json", "repository": repository, "tip": tip, "required_check": required_check}),
+                None,
+            ),
+            Ok(body) => {
+                let runs = body.get("check_runs").and_then(Value::as_array);
+                let total = body.get("total_count").and_then(Value::as_u64);
+                match (runs, total) {
+                    (None, _) | (_, None) => (
+                        "unverified",
+                        "deliver_ci_unverified",
+                        json!({"why": "missing_check_runs", "repository": repository, "tip": tip, "required_check": required_check}),
+                        None,
+                    ),
+                    (Some(runs), Some(total)) if total > runs.len() as u64 => (
+                        "unverified",
+                        "deliver_ci_unverified",
+                        json!({"why": "truncated_check_runs", "total_count": total, "returned": runs.len(), "repository": repository, "tip": tip, "required_check": required_check}),
+                        None,
+                    ),
+                    (Some(runs), Some(_)) => {
+                        let matching: Vec<&Value> = runs
+                            .iter()
+                            .filter(|r| {
+                                r["name"].as_str() == Some(required_check.as_str())
+                                    && r["app"]["id"].as_u64() == Some(app_id)
+                            })
+                            .collect();
+                        if matching
+                            .iter()
+                            .any(|r| r["id"].as_u64().is_none_or(|id| id == 0))
+                        {
+                            (
+                                "unverified",
+                                "deliver_ci_unverified",
+                                json!({"why": "invalid_check_run_id", "repository": repository, "tip": tip, "required_check": required_check, "app_id": app_id}),
+                                None,
+                            )
+                        } else {
+                            let latest = matching
+                                .into_iter()
+                                .max_by_key(|r| r["id"].as_u64().unwrap_or(0));
+                            match latest {
+                                None => (
+                                    "pending",
+                                    "deliver_ci_pending",
+                                    json!({"why": "no_matching_check_run", "repository": repository, "tip": tip, "required_check": required_check, "app_id": app_id}),
+                                    None,
+                                ),
+                                Some(run) => {
+                                    let run_id = run["id"].as_u64();
+                                    let status = run["status"].as_str().unwrap_or("");
+                                    let conclusion = run["conclusion"].as_str();
+                                    if status == "completed" && conclusion == Some("success") {
+                                        // E-5: CI passed; do not consume `owner_word` even if `ci_override` was supplied.
+                                        c.rec["ci_gate"] = json!({
+                                            "state": "passed",
+                                            "check_run_id": run_id,
+                                            "conclusion": "success",
+                                            "required_check": required_check,
+                                            "app_id": app_id
+                                        });
+                                        c.ci_override_word = None;
+                                        return Ok(());
+                                    }
+                                    // E-3: map `cancelled` to `deliver_ci_pending` (30m watch grace).
+                                    if status != "completed" || conclusion == Some("cancelled") {
+                                        (
+                                            "pending",
+                                            "deliver_ci_pending",
+                                            json!({"status": status, "conclusion": run["conclusion"], "check_run_id": run_id, "repository": repository, "tip": tip, "required_check": required_check, "app_id": app_id}),
+                                            run_id,
+                                        )
+                                    } else {
+                                        (
+                                            "failed",
+                                            "deliver_ci_failed",
+                                            json!({"status": status, "conclusion": run["conclusion"], "check_run_id": run_id, "repository": repository, "tip": tip, "required_check": required_check, "app_id": app_id}),
+                                            run_id,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+    };
+    let Some(override_key) = c.r.get("ci_override").and_then(Value::as_str) else {
+        c.rec["ci_gate"] = json!({
+            "state": state,
+            "check_run_id": check_run_id,
+            "required_check": required_check,
+            "app_id": app_id
+        });
+        return Err(No(code, detail));
+    };
+    let owner_word_id = id("owner_word", override_key);
+    let word = crate::review::fields(
+        s,
+        c.r,
+        &owner_word_id,
+        "deliver_ci_override_invalid",
+        "owner_word",
+    )
+    .map_err(|_| {
+        No(
+            "deliver_ci_override_invalid",
+            json!({"why": "missing_or_unreadable", "owner_word": override_key}),
+        )
+    })?;
+    if word["status"].as_str() != Some("granted") {
+        return Err(No(
+            "deliver_ci_override_invalid",
+            json!({"why": "status_not_granted", "owner_word": override_key}),
+        ));
+    }
+    if word["act_class"].as_str() != Some("host_install") {
+        return Err(No(
+            "deliver_ci_override_invalid",
+            json!({"why": "act_class_mismatch", "owner_word": override_key}),
+        ));
+    }
+    if word["artifact"] != *target {
+        return Err(No(
+            "deliver_ci_override_invalid",
+            json!({"why": "artifact_mismatch", "owner_word": override_key}),
+        ));
+    }
+    let expected_target = format!("ci_override:{repository}@{tip}");
+    if word["target"].as_str() != Some(expected_target.as_str()) {
+        return Err(No(
+            "deliver_ci_override_invalid",
+            json!({"why": "target_mismatch", "owner_word": override_key, "expected": expected_target}),
+        ));
+    }
+    let (prior, _) =
+        search(s, c, "install", &[("owner_word", owner_word_id.clone())]).map_err(|_| {
+            No(
+                "deliver_ci_override_invalid",
+                json!({"why": "store_unreadable", "owner_word": override_key}),
+            )
+        })?;
+    if !prior.is_empty() {
+        return Err(No(
+            "deliver_ci_override_invalid",
+            json!({"why": "already_used", "owner_word": override_key}),
+        ));
+    }
+    // E-5: record the overridden CI state and check_run_id in `last.json`.
+    c.rec["ci_gate"] = json!({
+        "state": "overridden",
+        "overridden_state": state,
+        "check_run_id": check_run_id,
+        "owner_word": override_key,
+        "target": expected_target
+    });
+    c.ci_override_word = Some(owner_word_id);
+    Ok(())
 }
 /// The engine of a commit of the clone (R66): the Git tree id of its `engine/`, read from the clone's
 /// objects only (`git ls-tree <commit> -- engine`). Any other entry of the commit is not read: a file of an
@@ -1401,6 +1668,10 @@ fn deliver_pair(
     let past = strs(&c.r["past"]);
     if !past.is_empty() {
         p["past"] = json!(past.join(" "));
+    }
+    // E-1: attach `ci_override` owner_word ONLY to `deliver_pair` (`TARGET`), never `engine_install`.
+    if let Some(word) = &c.ci_override_word {
+        p["owner_word"] = word.clone();
     }
     start(
         s,
@@ -5304,6 +5575,8 @@ fn allow_invalid_field(field: &str) -> &'static str {
         "cloud.host" => "cloud.host",
         "cloud.ssh" => "cloud.ssh",
         "cloud.bin" => "cloud.bin",
+        "ci_gate" => "ci_gate",
+        "ci_override" => "ci_override",
         "args" => "args",
         "stdin" => "stdin",
         _ => "field_invalid",
@@ -5321,6 +5594,20 @@ fn allow_why(why: &str) -> &'static str {
         "report_differs" => "report_differs",
         "no engine/" => "no_engine",
         "plan_not_accepted" => "plan_not_accepted",
+        "gh_error" => "gh_error",
+        "gh_exit" => "gh_exit",
+        "invalid_json" => "invalid_json",
+        "missing_check_runs" => "missing_check_runs",
+        "truncated_check_runs" => "truncated_check_runs",
+        "invalid_check_run_id" => "invalid_check_run_id",
+        "no_matching_check_run" => "no_matching_check_run",
+        "missing_or_unreadable" => "missing_or_unreadable",
+        "status_not_granted" => "status_not_granted",
+        "act_class_mismatch" => "act_class_mismatch",
+        "artifact_mismatch" => "artifact_mismatch",
+        "target_mismatch" => "target_mismatch",
+        "already_used" => "already_used",
+        "store_unreadable" => "store_unreadable",
         _ => "",
     }
 }
@@ -5363,6 +5650,10 @@ fn allow_installer_code(code: &str, exit: Option<i64>) -> String {
         "schema_differs",
         "engine_missing",
         "not_accepted",
+        "deliver_ci_pending",
+        "deliver_ci_failed",
+        "deliver_ci_unverified",
+        "deliver_ci_override_invalid",
         "past_not_on_chain",
         "suppressed",
         "held_by_rollback",
@@ -5934,6 +6225,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
         scripts_at: None,
         install_lock: var(&env, "AP_INSTALL_LOCK", "/run/lock/ap-install.lock"),
         lib_dir: var(&env, "AP_LIB_DIR", "/usr/local/lib/agent-platform"),
+        ci_override_word: None,
         env,
     };
     if let Some(e) = r.get("etc") {
@@ -6241,6 +6533,7 @@ mod pg_ddl_tests {
             scripts_at: None,
             install_lock: "/tmp/ilock".into(),
             lib_dir: "/tmp/lib".into(),
+            ci_override_word: None,
         }
     }
 
