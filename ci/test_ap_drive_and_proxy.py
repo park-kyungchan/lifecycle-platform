@@ -51,6 +51,9 @@ class TestUrlAllowlist(unittest.TestCase):
             "https://storage.googleapis.com/mcp",
             "https://notebook.googleapis.com/mcp/../other",
             "https://notebook.googleapis.com/mcp/extra",
+            "https://notebook.googleapis.com/mcp;",
+            "https://notebook.googleapis.com/mcp?",
+            "https://notebook.googleapis.com/mcp#",
             "https://notebook.googleapis.com/mcp?foo=bar",
             "https://drivemcp.googleapis.com/mcp/v2",
             "https://a.b.googleapis.com/mcp",
@@ -79,6 +82,7 @@ class TestUrlAllowlist(unittest.TestCase):
             "http://evil.example/mcp",
             "https://evil.example/mcp",
             "http://user:pass@127.0.0.1:9999/mcp",
+            "http://127.0.0.1:9999/mcp#",
             "http://127.0.0.1:9999/mcp#frag",
         ):
             with self.assertRaises(ValueError, msg=f"should reject {bad}"):
@@ -386,6 +390,8 @@ class TestProxyProtocolAndSecurity(unittest.TestCase):
                     [
                         sys.executable,
                         "-I",
+                        "-X",
+                        "int_max_str_digits=0",
                         str(PROXY_SCRIPT),
                         "--url",
                         f"http://127.0.0.1:{port}/mcp",
@@ -452,8 +458,7 @@ class TestProxyProtocolAndSecurity(unittest.TestCase):
                     ev1 = json.dumps({"jsonrpc": "2.0", "method": "notifications/progress", "params": {"p": 1}})
                     self.wfile.write(f"data: {ev1}\n\n".encode())
                     self.wfile.flush()
-                    if not gate.wait(timeout=10):
-                        return
+                    gate.wait()
                     ev2 = json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"chunk": 2}})
                     self.wfile.write(f"data: {ev2}\n\n".encode())
                     self.wfile.flush()
@@ -606,6 +611,16 @@ class TestProxyProtocolAndSecurity(unittest.TestCase):
                     self.send_header("Content-Type", "application/json")
                     self.end_headers()
                     self.wfile.write(b'{"jsonrpc":"2.0","id":9,"result":{"bad":"\\ud800"}}')
+                elif m == "json_null":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(b"null")
+                elif m == "sse_null":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    self.wfile.write(b"data: null\n\n")
 
         srv = ThreadingHTTPServer(("127.0.0.1", 0), CorrHandler)
         port = srv.server_address[1]
@@ -626,6 +641,8 @@ class TestProxyProtocolAndSecurity(unittest.TestCase):
                         json.dumps({"jsonrpc": "2.0", "id": 7, "method": "scalar_42"}),
                         json.dumps({"jsonrpc": "2.0", "id": 8, "method": "valid_then_malformed_sse"}),
                         json.dumps({"jsonrpc": "2.0", "id": 9, "method": "surrogate_json"}),
+                        json.dumps({"jsonrpc": "2.0", "id": 10, "method": "json_null"}),
+                        json.dumps({"jsonrpc": "2.0", "id": 11, "method": "sse_null"}),
                         json.dumps({"jsonrpc": "2.0", "method": "http202"}),
                         json.dumps({"jsonrpc": "2.0", "id": "cli-resp-1", "result": {"ok": True}}),
                     ]
@@ -634,6 +651,8 @@ class TestProxyProtocolAndSecurity(unittest.TestCase):
                     [
                         sys.executable,
                         "-I",
+                        "-X",
+                        "int_max_str_digits=0",
                         str(PROXY_SCRIPT),
                         "--url",
                         f"http://127.0.0.1:{port}/mcp",
@@ -662,7 +681,7 @@ class TestProxyProtocolAndSecurity(unittest.TestCase):
         self.assertTrue(progress_seen)
         self.assertNotIn("cli-resp-1", by_id, "accepted HTTP 202 client response must not emit error")
         self.assertNotIn(999, by_id, "mismatched response id must not be forwarded")
-        for err_id in (1, 2, 3, 4, 5, 6, 7, 9):
+        for err_id in (1, 2, 3, 4, 5, 6, 7, 9, 10, 11):
             self.assertEqual(len(by_id.get(err_id, [])), 1, f"expected 1 response for id={err_id}: {by_id}")
             self.assertEqual(by_id[err_id][0]["error"]["code"], -32004)
         # id=8 must emit ONLY the valid result, not a duplicate error from trailing malformed SSE.
@@ -730,6 +749,9 @@ class TestProxyProtocolAndSecurity(unittest.TestCase):
                     "[]",
                     "{not-json",
                     '{"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":NaN}}',
+                    '{"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":1e400}}',
+                    '{"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":-1e400}}',
+                    '{"jsonrpc":"2.0","id":"\\ud800","method":null}',
                     '{"jsonrpc":"2.0","id":null,"method":"ping"}',
                     '{"jsonrpc":"2.0","id":1,"method":"ping","params":null}',
                     '{"jsonrpc":"2.0","id":1,"error":"not-an-object"}',
@@ -745,6 +767,8 @@ class TestProxyProtocolAndSecurity(unittest.TestCase):
                     [
                         sys.executable,
                         "-I",
+                        "-X",
+                        "int_max_str_digits=0",
                         str(PROXY_SCRIPT),
                         "--url",
                         f"http://127.0.0.1:{port}/mcp",
@@ -798,7 +822,12 @@ class TestProxyProtocolAndSecurity(unittest.TestCase):
                     self.send_header("Mcp-Session-Id", "sess-42")
                     self.end_headers()
                     self.wfile.write(body)
+                elif msg["method"] == "notifications/initialized":
+                    seen_headers[-1]["method"] = "notifications/initialized"
+                    self.send_response(202)
+                    self.end_headers()
                 else:
+                    seen_headers[-1]["method"] = msg["method"]
                     body = json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"tools": []}}).encode()
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
@@ -820,6 +849,7 @@ class TestProxyProtocolAndSecurity(unittest.TestCase):
                 inp = "\n".join(
                     [
                         json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+                        json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
                         json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
                     ]
                 ) + "\n"
@@ -827,6 +857,8 @@ class TestProxyProtocolAndSecurity(unittest.TestCase):
                     [
                         sys.executable,
                         "-I",
+                        "-X",
+                        "int_max_str_digits=0",
                         str(PROXY_SCRIPT),
                         "--url",
                         f"http://127.0.0.1:{port}/mcp",
@@ -843,12 +875,14 @@ class TestProxyProtocolAndSecurity(unittest.TestCase):
             srv.server_close()
 
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(len(seen_headers), 2)
+        self.assertEqual(len(seen_headers), 3)
         self.assertEqual(seen_headers[0]["proto"], "")
-        self.assertEqual(seen_headers[1]["proto"], "2025-06-18")
-        self.assertEqual(seen_headers[1]["session"], "sess-42")
+        self.assertEqual(seen_headers[1]["method"], "notifications/initialized")
+        self.assertEqual(seen_headers[2]["method"], "tools/list")
+        self.assertEqual(seen_headers[2]["proto"], "2025-06-18")
+        self.assertEqual(seen_headers[2]["session"], "sess-42")
         self.assertEqual(seen_headers[0]["project"], "env-billing-proj")
-        self.assertEqual(seen_headers[1]["project"], "env-billing-proj")
+        self.assertEqual(seen_headers[2]["project"], "env-billing-proj")
 
 
 class TestApDriveEndToEnd(unittest.TestCase):

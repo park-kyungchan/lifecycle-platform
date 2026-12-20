@@ -18,6 +18,7 @@ Security invariants:
 """
 import argparse
 import json
+import math
 import os
 import subprocess
 import sys
@@ -40,10 +41,12 @@ APPROVED_GOOGLE_MCP_ENDPOINTS = frozenset(
 
 MAX_INPUT_LINE_BYTES = 4 * 1024 * 1024
 MAX_JSON_DEPTH = 64
+MAX_JSON_NUM_CHARS = 1000
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 MAX_SSE_LINE_BYTES = 1 * 1024 * 1024
 MAX_SSE_EVENT_BYTES = 4 * 1024 * 1024
 MAX_INFLIGHT_REQUESTS = 32
+MAX_INFLIGHT_RESPONSES = 64
 
 
 def configured_agy_homes(policy_path=None):
@@ -226,6 +229,8 @@ def validate_url(url, allow_loopback_http):
     if parsed.scheme == "https":
         if port not in (None, 443):
             raise ValueError("unsafe_url_port")
+        if any(sep in url for sep in (";", "?", "#")):
+            raise ValueError("unapproved_url_delimiter")
         if parsed.params or parsed.query:
             raise ValueError("unapproved_query")
         if (host, parsed.path) not in APPROVED_GOOGLE_MCP_ENDPOINTS:
@@ -233,6 +238,8 @@ def validate_url(url, allow_loopback_http):
         return url
 
     if allow_loopback_http and parsed.scheme == "http":
+        if "#" in url:
+            raise ValueError("unsafe_url_fragment")
         if host in ALLOWED_LOOPBACK_HOSTS:
             return url
         raise ValueError(f"unapproved_loopback_host:{host or 'none'}")
@@ -270,12 +277,40 @@ def _reject_json_constant(constant):
     raise ValueError(f"invalid_json_constant:{constant}")
 
 
+def _strict_parse_int(raw):
+    digits = raw[1:] if raw.startswith("-") else raw
+    if len(digits) > MAX_JSON_NUM_CHARS:
+        raise ValueError("int_too_large")
+    return int(raw)
+
+
+def _strict_parse_float(raw):
+    if len(raw) > MAX_JSON_NUM_CHARS:
+        raise ValueError("float_too_large")
+    val = float(raw)
+    if not math.isfinite(val):
+        raise ValueError("non_finite_float")
+    return val
+
+
 def strict_json_loads(raw_text):
-    return json.loads(raw_text, parse_constant=_reject_json_constant)
+    return json.loads(
+        raw_text,
+        parse_constant=_reject_json_constant,
+        parse_int=_strict_parse_int,
+        parse_float=_strict_parse_float,
+    )
 
 
 def _is_valid_jsonrpc_id(val):
-    return isinstance(val, (str, int)) and not isinstance(val, bool)
+    if isinstance(val, bool) or not isinstance(val, (str, int)):
+        return False
+    if isinstance(val, str):
+        try:
+            val.encode("utf-8")
+        except UnicodeEncodeError:
+            return False
+    return True
 
 
 def _is_valid_jsonrpc_error_object(err):
@@ -291,10 +326,11 @@ def _ids_equal(a, b):
 
 
 def jsonrpc_error(msg_id, code, message):
+    safe_id = msg_id if (msg_id is None or _is_valid_jsonrpc_id(msg_id)) else None
     return json.dumps(
         {
             "jsonrpc": "2.0",
-            "id": msg_id,
+            "id": safe_id,
             "error": {"code": code, "message": message},
         },
         ensure_ascii=False,
@@ -328,6 +364,11 @@ def validate_jsonrpc_message(raw_line):
         if not _is_valid_jsonrpc_id(raw_id):
             return None, None, None, jsonrpc_error(None, -32600, "invalid_request_id")
         msg_id = raw_id
+
+    try:
+        json.dumps(msg, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+    except (TypeError, ValueError, UnicodeEncodeError):
+        return None, None, msg_id, jsonrpc_error(msg_id, -32600, "invalid_utf8")
 
     if msg.get("jsonrpc") != "2.0":
         return None, None, msg_id, jsonrpc_error(msg_id, -32600, "invalid_jsonrpc_version")
@@ -430,21 +471,31 @@ class McpHttpBridge:
 
     def _sanitize_and_parse(self, raw_payload, expects_response, msg_id):
         if self._contains_token(raw_payload):
-            return None, None, (jsonrpc_error(msg_id, -32006, "upstream_token_reflection_blocked") if expects_response else None)
+            return False, None, None, (
+                jsonrpc_error(msg_id, -32006, "upstream_token_reflection_blocked") if expects_response else None
+            )
         if not check_json_depth(raw_payload, MAX_JSON_DEPTH):
-            return None, None, (jsonrpc_error(msg_id, -32004, "upstream_json_depth_exceeded") if expects_response else None)
+            return False, None, None, (
+                jsonrpc_error(msg_id, -32004, "upstream_json_depth_exceeded") if expects_response else None
+            )
         try:
             obj = strict_json_loads(raw_payload)
         except (json.JSONDecodeError, RecursionError, ValueError):
-            return None, None, (jsonrpc_error(msg_id, -32004, "upstream_invalid_json") if expects_response else None)
+            return False, None, None, (
+                jsonrpc_error(msg_id, -32004, "upstream_invalid_json") if expects_response else None
+            )
         try:
             compact = json.dumps(obj, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
             compact.encode("utf-8")
         except (TypeError, ValueError, UnicodeEncodeError):
-            return None, None, (jsonrpc_error(msg_id, -32004, "upstream_invalid_utf8") if expects_response else None)
+            return False, None, None, (
+                jsonrpc_error(msg_id, -32004, "upstream_invalid_utf8") if expects_response else None
+            )
         if self._contains_token(compact):
-            return None, None, (jsonrpc_error(msg_id, -32006, "upstream_token_reflection_blocked") if expects_response else None)
-        return obj, compact, None
+            return False, None, None, (
+                jsonrpc_error(msg_id, -32006, "upstream_token_reflection_blocked") if expects_response else None
+            )
+        return True, obj, compact, None
 
     def _stream_sse(self, resp, expects_response, msg_id, is_initialize):
         data_lines = []
@@ -461,12 +512,12 @@ class McpHttpBridge:
             if not payload or payload == "[DONE]":
                 return None, None, False
 
-            obj, compact, err = self._sanitize_and_parse(
+            ok, obj, compact, err = self._sanitize_and_parse(
                 payload, expects_response and not matched_response, msg_id
             )
             if err is not None:
                 return None, err, True
-            if obj is None:
+            if not ok:
                 return None, None, True
 
             u_kind, u_id = classify_upstream_jsonrpc(obj)
@@ -604,11 +655,11 @@ class McpHttpBridge:
                         if expects_response:
                             yield jsonrpc_error(msg_id, -32004, "upstream_empty_response")
                         return
-                    obj, compact, cerr = self._sanitize_and_parse(raw_text, expects_response, msg_id)
+                    ok, obj, compact, cerr = self._sanitize_and_parse(raw_text, expects_response, msg_id)
                     if cerr is not None:
                         yield cerr
                         return
-                    if obj is None:
+                    if not ok:
                         return
                     u_kind, u_id = classify_upstream_jsonrpc(obj)
                     if u_kind is None:
@@ -672,7 +723,8 @@ def main(argv):
     )
 
     stdout_lock = threading.Lock()
-    inflight_sem = threading.BoundedSemaphore(MAX_INFLIGHT_REQUESTS)
+    request_sem = threading.BoundedSemaphore(MAX_INFLIGHT_REQUESTS)
+    response_sem = threading.BoundedSemaphore(MAX_INFLIGHT_RESPONSES)
     threads = []
 
     def emit_line(text):
@@ -680,12 +732,12 @@ def main(argv):
             sys.stdout.write(text + "\n")
             sys.stdout.flush()
 
-    def run_line(line):
+    def run_line(line, sem):
         try:
             for out_line in bridge.iter_forward(line):
                 emit_line(out_line)
         finally:
-            inflight_sem.release()
+            sem.release()
 
     while True:
         raw_line = sys.stdin.readline(MAX_INPUT_LINE_BYTES + 1)
@@ -702,20 +754,24 @@ def main(argv):
         if not line:
             continue
 
-        # Run initialize synchronously so Mcp-Session-Id and MCP-Protocol-Version are set
-        # before subsequent messages; dispatch all other messages concurrently so client
-        # responses can be forwarded while an upstream SSE stream is open.
+        # Run initialize and notifications/initialized synchronously so lifecycle handshake
+        # and session headers complete before subsequent operations; dispatch other messages
+        # concurrently with a dedicated semaphore for client responses so full request slots
+        # can never deadlock a server-to-client request waiting for a client response.
         msg, kind, _msg_id, err = validate_jsonrpc_message(line)
         if err is not None:
             emit_line(err)
             continue
-        if kind == "request" and msg.get("method") == "initialize":
+        if (kind == "request" and msg.get("method") == "initialize") or (
+            kind == "notification" and msg.get("method") == "notifications/initialized"
+        ):
             for out_line in bridge.iter_forward(line):
                 emit_line(out_line)
             continue
 
-        inflight_sem.acquire()
-        t = threading.Thread(target=run_line, args=(line,), daemon=True)
+        sem = response_sem if kind == "response" else request_sem
+        sem.acquire()
+        t = threading.Thread(target=run_line, args=(line, sem), daemon=True)
         t.start()
         threads = [th for th in threads if th.is_alive()]
         threads.append(t)
