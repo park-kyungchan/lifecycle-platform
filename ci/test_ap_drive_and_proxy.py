@@ -1096,6 +1096,7 @@ class TestProxyProtocolAndSecurity(unittest.TestCase):
         port = srv.server_address[1]
         threading.Thread(target=srv.serve_forever, daemon=True).start()
 
+        proc = None
         try:
             with tempfile.TemporaryDirectory() as td:
                 tok_cmd = self._make_fake_tok(td, ["NOTIF_TOK_1"])
@@ -1115,7 +1116,9 @@ class TestProxyProtocolAndSecurity(unittest.TestCase):
                     text=True,
                     env=env,
                 )
-                for idx in range(40):
+                # Exceed both notification_executor (32) and the old R6 shared aux_executor (64)
+                # so this regression test fails if response_executor is ever merged back with notifications.
+                for idx in range(72):
                     proc.stdin.write(
                         json.dumps({"jsonrpc": "2.0", "method": "notifications/slow", "params": {"i": idx}}) + "\n"
                     )
@@ -1140,6 +1143,13 @@ class TestProxyProtocolAndSecurity(unittest.TestCase):
                 self.assertEqual(proc.returncode, 0, stderr_text)
         finally:
             release_notifs.set()
+            if proc is not None:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                for s in (proc.stdin, proc.stdout, proc.stderr):
+                    if s is not None and not s.closed:
+                        s.close()
             srv.shutdown()
             srv.server_close()
 
