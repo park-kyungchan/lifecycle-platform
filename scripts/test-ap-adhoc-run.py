@@ -370,7 +370,7 @@ class ApAdhocRunTest(unittest.TestCase):
         s3 = json.loads((self.runs / "fb-t3.run.json").read_text())
         self.assertEqual(s3["runtime"], "agy")
         self.assertEqual(s3["model"], "claude-opus-5-5-high")
-        self.assertEqual(s3["fallback_reason"], "claude_weekly_limit->codex_5h_window")
+        self.assertEqual(s3["fallback_reason"], "claude_weekly_limit;codex_5h_window")
 
         # Tier 1-3 all exhausted -> Tier 4 same-family agy-pick succeeds (and drops Claude --account).
         p_t4 = self.t / "t4.md"
@@ -394,7 +394,7 @@ class ApAdhocRunTest(unittest.TestCase):
         self.assertEqual(self.out.read_text(), "agy ok (gemini-4-neon-high)\n")
         s4 = json.loads((self.runs / "fb-t4.run.json").read_text())
         self.assertEqual(s4["model"], "gemini-4-neon-high")
-        self.assertEqual(s4["fallback_reason"], "claude_pick_exhausted->codex_5h_window->agy_opus_exhausted")
+        self.assertEqual(s4["fallback_reason"], "claude_pick_exhausted;codex_5h_window;agy_opus_exhausted")
         self.assertEqual(self.runs.stat().st_mode & 0o777, 0o750)
         # Ensure earlier tier logs were preserved (appended).
         err_log = (self.runs / "fb-t4.err").read_text()
@@ -671,7 +671,7 @@ class ApAdhocRunTest(unittest.TestCase):
         )
         self.assertEqual(r_cx_j.returncode, 0, r_cx_j.stderr)
         s_cx_j = json.loads((self.runs / "cx-json-lim.run.json").read_text())
-        self.assertEqual((s_cx_j["runtime"], s_cx_j["fallback_reason"]), ("agy", "claude_pick_exhausted->codex_5h_window"))
+        self.assertEqual((s_cx_j["runtime"], s_cx_j["fallback_reason"]), ("agy", "claude_pick_exhausted;codex_5h_window"))
 
         # Codex stdout AND benign stderr mentioning "quota exceeded" / "try again at" / prose JSON key must NOT trigger fallback.
         p_cx_stdout = self.t / "cx-stdout-quota.md"
@@ -779,10 +779,11 @@ class ApAdhocRunTest(unittest.TestCase):
 
     def test_output_validity_guards_stream_json_and_auto_fallback(self):
         expected_keys = {
-            "trace_id", "task_class", "lane", "runtime", "role", "model", "effort",
+            "trace_id", "task_class", "lane", "runtime", "role", "model", "model_family", "effort",
             "account", "session", "started_at", "ended_at", "duration_seconds",
-            "exit_code", "timed_out", "output_bytes", "output_path", "log_path",
-            "fallback_reason",
+            "exit_code", "timed_out", "dry_run", "failure_reason", "output_bytes", "output_sha256",
+            "output_path", "log_path", "author_family", "author_provenance", "author_sidecar",
+            "target_artifact_sha256", "candidates_skipped", "fallback_reason",
         }
 
         def run_case(trace_id, prompt_text, *, runtime="agy", output_format="text", claude_pick=None, extra=()):
@@ -801,8 +802,7 @@ class ApAdhocRunTest(unittest.TestCase):
             ]
             r = subprocess.run(cmd, env=self.env(claude_pick=claude_pick), capture_output=True, text=True)
             side = json.loads((self.runs / f"{trace_id}.run.json").read_text())
-            want = expected_keys | {"dry_run"} if "--dry-run" in extra else expected_keys
-            self.assertEqual(set(side.keys()), want, f"{trace_id}: {side.keys()}")
+            self.assertEqual(set(side.keys()), expected_keys, f"{trace_id}: {side.keys()}")
             return r, side
 
         # 1. Fixed AGY 0-byte + jetski: no output produced -> fails closed (no fallback).
@@ -888,13 +888,13 @@ class ApAdhocRunTest(unittest.TestCase):
         # 8. --runtime auto fallback when Codex produces empty output -> advances to AGY Opus and succeeds.
         r, s = run_case("ov-auto-cx", "CODEX_EMPTY_OUT\n", runtime="auto")
         self.assertEqual((r.returncode, s["runtime"], s["model"]), (0, "agy", "claude-opus-5-5-high"))
-        self.assertEqual(s["fallback_reason"], "claude_pick_exhausted->codex_empty_output")
+        self.assertEqual(s["fallback_reason"], "claude_pick_exhausted;codex_empty_output")
         self.assertEqual(self.out.read_text(), "agy ok (claude-opus-5-5-high)\n")
 
         # 9. Multi-attempt isolation: Codex missing output + AGY Opus jetski empty (with partial stdout) -> final AGY succeeds cleanly.
         r, s = run_case("ov-auto-multi", "CODEX_STALE_THEN_EMPTY AGY_MULTIFAIL_STALE\n", runtime="auto")
         self.assertEqual((r.returncode, s["runtime"], s["model"]), (0, "agy", "gemini-4-neon-high"))
-        self.assertEqual(s["fallback_reason"], "claude_pick_exhausted->codex_empty_output->agy_empty_output_jetski_no_output")
+        self.assertEqual(s["fallback_reason"], "claude_pick_exhausted;codex_empty_output;agy_empty_output_jetski_no_output")
         self.assertEqual(self.out.read_text(), "clean final agy output\n")
 
         # 10. Final candidate empty output -> fails closed with full chain recorded.
@@ -902,14 +902,587 @@ class ApAdhocRunTest(unittest.TestCase):
         self.assertEqual((r.returncode, s["exit_code"], s["output_bytes"]), (1, 1, 0))
         self.assertEqual(
             s["fallback_reason"],
-            "claude_pick_exhausted->codex_empty_output->agy_empty_output_jetski_no_output->agy_empty_output_jetski_no_output",
+            "claude_pick_exhausted;codex_empty_output;agy_empty_output_jetski_no_output;agy_empty_output_jetski_no_output",
         )
 
-        # 11. Dry-run keeps exact 19 keys (18 base + dry_run) — verify key count delta is strictly dry_run.
+        # 11. Dry-run keeps exact 27-key schema with dry_run=True and output_sha256=None.
         r, s = run_case("ov-dry-keys", "review\n", extra=("--dry-run",))
         self.assertEqual(r.returncode, 0)
-        self.assertEqual(set(s.keys()), expected_keys | {"dry_run"})
+        self.assertEqual(set(s.keys()), expected_keys)
         self.assertTrue(s["dry_run"])
+        self.assertIsNone(s["output_sha256"])
+
+
+class ApAdhocRunWave11Test(unittest.TestCase):
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp(prefix="test-ap-adhoc-w11-"))
+        self.addCleanup(shutil.rmtree, self.t, True)
+        self.runs = self.t / "runs"
+        self.runs.mkdir()
+        self.prompt = self.t / "prompt.md"
+        self.prompt.write_text("Review the design carefully.\n", encoding="utf-8")
+        self.out = self.t / "out.md"
+        self.policy = self.t / "policy.json"
+        self.policy.write_text(json.dumps(POLICY_JSON), encoding="utf-8")
+        self.home_a = self.t / "home-a"
+        self.home_a.mkdir()
+        self.home_claude = self.t / "home-claude"
+        self.home_claude.mkdir()
+        self.home_codex = self.t / "home-codex"
+        self.home_codex.mkdir()
+
+        self.agy_pick = self.t / "agy-pick"
+        self.agy_pick.write_text(FAKE_AGY_PICK)
+        self.agy_pick.chmod(0o755)
+        self.claude_pick = self.t / "claude-pick"
+        self.claude_pick.write_text(FAKE_CLAUDE_PICK_EXHAUSTED)
+        self.claude_pick.chmod(0o755)
+        self.claude_pick_ok = self.t / "claude-pick-ok"
+        self.claude_pick_ok.write_text(FAKE_CLAUDE_PICK_OK)
+        self.claude_pick_ok.chmod(0o755)
+        self.agy_bin = self.t / "agy"
+        self.agy_bin.write_text(FAKE_AGY_BIN)
+        self.agy_bin.chmod(0o755)
+        self.claude_bin = self.t / "claude"
+        self.claude_bin.write_text(FAKE_CLAUDE_BIN)
+        self.claude_bin.chmod(0o755)
+        self.codex_bin = self.t / "codex"
+        self.codex_bin.write_text(FAKE_CODEX_BIN)
+        self.codex_bin.chmod(0o755)
+
+    def _load_mod(self):
+        import importlib.machinery, importlib.util
+        loader = importlib.machinery.SourceFileLoader("ap_adhoc_run_mod", str(WRAPPER))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        return mod
+
+    def _env(self, **overrides):
+        env = dict(
+            os.environ,
+            ANTHROPIC_API_KEY="sk-ant-strip",
+            ANTHROPIC_AUTH_TOKEN="tok-strip",
+            AP_FK_SESSION="1",
+            AP_FK_ROLE="forest-keeper",
+            AP_ADHOC_POLICY=str(self.policy),
+            AP_ADHOC_AGY_PICK=str(self.agy_pick),
+            AP_ADHOC_CLAUDE_PICK=str(self.claude_pick),
+            AP_ADHOC_AGY_BIN=str(self.agy_bin),
+            AP_ADHOC_CLAUDE_BIN=str(self.claude_bin),
+            AP_ADHOC_CODEX_BIN=str(self.codex_bin),
+            AP_ADHOC_CODEX_HOME=str(self.home_codex),
+            AP_ADHOC_AGY_OPUS_HOME=str(self.home_a),
+            FAKE_HOME=str(self.home_a),
+            FAKE_CLAUDE_HOME=str(self.home_claude),
+        )
+        env.update(overrides)
+        return env
+
+    def _run_stage1_design(self, artifact_path: Path, trace_id: str = "s1-design"):
+        p = self.t / f"{trace_id}-prompt.md"
+        p.write_text("Write design doc.\n", encoding="utf-8")
+        r = subprocess.run(
+            [
+                "python3", "-I", str(WRAPPER),
+                "--trace-id", trace_id,
+                "--runtime", "agy",
+                "--task", "design",
+                "--prompt-file", str(p),
+                "--out", str(artifact_path),
+                "--runs-dir", str(self.runs),
+            ],
+            env=self._env(),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return self.runs / f"{trace_id}.run.json"
+
+    def test_canonical_model_family_rejects_prefix_spoofs_and_relabelling(self):
+        mod = self._load_mod()
+        self.assertEqual(len(mod.CANONICAL_MODEL_FAMILIES), 17)
+        self.assertEqual(mod.model_family("opus"), "anthropic")
+        self.assertEqual(mod.model_family("haiku"), "anthropic")
+        self.assertEqual(mod.model_family("claude-opus-5-5-high"), "anthropic")
+        self.assertEqual(mod.model_family("gemini-4-neon-high"), "google")
+        self.assertEqual(mod.model_family("gemini-helium-medium"), "google")
+        self.assertEqual(mod.model_family("gpt-6.2-sol"), "openai")
+        self.assertEqual(mod.model_family("gpt-6.1-terra"), "openai")
+        for spoof in ("neon-spoof", "opus-custom", "codex-local", "gpt-999-fake", ""):
+            self.assertEqual(mod.model_family(spoof), "unknown")
+        # Attempt to relabel canonical production IDs via test policy must be ignored.
+        relabel_pol = self.t / "relabel.json"
+        relabel_pol.write_text(json.dumps({
+            "models": {
+                "allowed": ["opus", "gpt-6.2-sol", "custom-test-model"],
+                "families": {
+                    "opus": "openai",
+                    "gpt-6.2-sol": "google",
+                    "custom-test-model": "openai",
+                },
+            }
+        }), encoding="utf-8")
+        fams = mod.load_test_policy_families(relabel_pol)
+        self.assertNotIn("opus", fams)
+        self.assertNotIn("gpt-6.2-sol", fams)
+        self.assertEqual(mod.model_family("opus", fams), "anthropic")
+        self.assertEqual(mod.model_family("gpt-6.2-sol", fams), "openai")
+        self.assertEqual(mod.model_family("custom-test-model", fams), "openai")
+
+    def test_custom_policy_families_ignored_on_production_policy_path(self):
+        mod = self._load_mod()
+        self.assertTrue(mod.is_production_policy(Path("/etc/agent-platform/policy.json")))
+        self.assertIsNone(mod.load_test_policy_families(Path("/etc/agent-platform/policy.json")))
+        self.assertFalse(mod.is_production_policy(self.policy))
+
+    def test_runtime_model_compat_and_review_only_enforced(self):
+        mod = self._load_mod()
+        self.assertEqual(mod.check_runtime_model_compat("claude", "gpt-6.2-sol", "review")[0], False)
+        self.assertEqual(mod.check_runtime_model_compat("claude", "claude-opus-5-5-high", "review")[0], False)
+        self.assertEqual(mod.check_runtime_model_compat("codex", "opus", "review")[0], False)
+        self.assertEqual(mod.check_runtime_model_compat("agy", "claude-opus-5-5-high", "design")[0], False)
+        self.assertEqual(mod.check_runtime_model_compat("agy", "claude-opus-5-5-high", "review")[0], True)
+        self.assertEqual(mod.check_runtime_model_compat("claude", "opus", "review")[0], True)
+        self.assertEqual(mod.check_runtime_model_compat("codex", "gpt-6.2-sol", "review")[0], True)
+        # Non-review on claude refused.
+        r = subprocess.run(
+            [
+                "python3", "-I", str(WRAPPER),
+                "--trace-id", "cl-nonrev", "--runtime", "claude", "--task", "design",
+                "--prompt-file", str(self.prompt), "--out", str(self.out), "--runs-dir", str(self.runs),
+            ],
+            env=self._env(AP_ADHOC_CLAUDE_PICK=str(self.claude_pick_ok)),
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(json.loads(r.stderr)["code"], "claude_review_only")
+
+    def test_stage1_sidecar_emits_output_sha256_only_on_success(self):
+        import hashlib
+        design = self.t / "design.md"
+        sc_path = self._run_stage1_design(design, "s1-ok")
+        sc = json.loads(sc_path.read_text())
+        self.assertEqual(sc["task_class"], "design")
+        self.assertFalse(sc["dry_run"])
+        self.assertIsNone(sc["failure_reason"])
+        self.assertEqual(sc["model_family"], "google")
+        self.assertEqual(sc["output_bytes"], design.stat().st_size)
+        self.assertEqual(sc["output_sha256"], hashlib.sha256(design.read_bytes()).hexdigest())
+
+        # Dry-run, failure, zero-byte -> output_sha256 is None.
+        r_dry = subprocess.run(
+            [
+                "python3", "-I", str(WRAPPER),
+                "--trace-id", "s1-dry", "--runtime", "agy", "--task", "design",
+                "--prompt-file", str(self.prompt), "--out", str(self.out),
+                "--runs-dir", str(self.runs), "--dry-run",
+            ],
+            env=self._env(), capture_output=True, text=True,
+        )
+        self.assertEqual(r_dry.returncode, 0)
+        self.assertIsNone(json.loads((self.runs / "s1-dry.run.json").read_text())["output_sha256"])
+
+        p_fail = self.t / "pfail.md"
+        p_fail.write_text("FAIL_TEST\n")
+        r_fail = subprocess.run(
+            [
+                "python3", "-I", str(WRAPPER),
+                "--trace-id", "s1-fail", "--runtime", "agy", "--task", "design",
+                "--prompt-file", str(p_fail), "--out", str(self.out), "--runs-dir", str(self.runs),
+            ],
+            env=self._env(), capture_output=True, text=True,
+        )
+        self.assertEqual(r_fail.returncode, 7)
+        self.assertIsNone(json.loads((self.runs / "s1-fail.run.json").read_text())["output_sha256"])
+
+    def test_author_sidecar_valid_verified_with_target_artifact_and_snapshot_binding(self):
+        import hashlib
+        design = self.t / "design.md"
+        sc_path = self._run_stage1_design(design, "s1-bind")
+        # Spy codex binary asserts prompt contains the verified artifact snapshot even when --prompt-file doesn't.
+        spy_codex = self.t / "spy-codex"
+        spy_codex.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "prompt = sys.stdin.read()\n"
+            "out_path = sys.argv[sys.argv.index('-o') + 1]\n"
+            "with open(out_path, 'w', encoding='utf-8') as f:\n"
+            "    f.write('BOUND=' + str('agy ok (gemini-4-neon-high)' in prompt) + '\\n')\n"
+        )
+        spy_codex.chmod(0o755)
+        unrelated_prompt = self.t / "short-prompt.md"
+        unrelated_prompt.write_text("Please review the attached artifact.\n")
+        r = subprocess.run(
+            [
+                "python3", "-I", str(WRAPPER),
+                "--trace-id", "s2-bind", "--runtime", "auto", "--task", "review",
+                "--author-sidecar", str(sc_path),
+                "--target-artifact", str(design),
+                "--prompt-file", str(unrelated_prompt),
+                "--out", str(self.out), "--runs-dir", str(self.runs),
+            ],
+            env=self._env(AP_ADHOC_CODEX_BIN=str(spy_codex)),
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.out.read_text(), "BOUND=True\n")
+        s2 = json.loads((self.runs / "s2-bind.run.json").read_text())
+        self.assertEqual(s2["author_provenance"], "verified_sidecar")
+        self.assertEqual(s2["author_family"], "google")
+        self.assertEqual(s2["model_family"], "openai")
+        self.assertEqual(s2["author_sidecar"], str(sc_path.resolve()))
+        self.assertEqual(s2["target_artifact_sha256"], hashlib.sha256(design.read_bytes()).hexdigest())
+        self.assertEqual(s2["output_sha256"], hashlib.sha256(self.out.read_bytes()).hexdigest())
+
+    def test_author_sidecar_rejects_minimal_failed_dryrun_timedout_review_and_incompatible(self):
+        design = self.t / "design.md"
+        sc_path = self._run_stage1_design(design, "s1-base")
+        base = json.loads(sc_path.read_text())
+        bad_variants = [
+            {"model": "gpt-6.2-sol"},
+            dict(base, exit_code=1),
+            dict(base, dry_run=True),
+            dict(base, timed_out=True),
+            dict(base, failure_reason="timeout"),
+            dict(base, output_bytes=0),
+            dict(base, output_bytes=base["output_bytes"] + 5),
+            dict(base, task_class="review"),  # W11-R4-S1: review sidecar must NOT qualify as Stage 1 design!
+            dict(base, runtime="codex"),  # incompatible with google model
+            dict(base, model_family="openai"),  # disagrees with canonical google
+            dict(base, output_sha256="not-a-sha"),
+        ]
+        for idx, obj in enumerate(bad_variants):
+            bp = self.runs / f"bad-{idx}.run.json"
+            bp.write_text(json.dumps(obj), encoding="utf-8")
+            r = subprocess.run(
+                [
+                    "python3", "-I", str(WRAPPER),
+                    "--trace-id", f"s2-bad-{idx}", "--runtime", "auto", "--task", "review",
+                    "--author-sidecar", str(bp), "--target-artifact", str(design),
+                    "--prompt-file", str(self.prompt), "--out", str(self.out),
+                    "--runs-dir", str(self.runs), "--dry-run",
+                ],
+                env=self._env(), capture_output=True, text=True,
+            )
+            self.assertEqual(r.returncode, 2, f"variant {idx}: {r.stdout} {r.stderr}")
+            self.assertIn(json.loads(r.stderr)["code"], ("author_sidecar_invalid", "author_sidecar_artifact_mismatch"))
+
+    def test_author_sidecar_rejects_missing_stale_modified_or_unrelated_target_artifact(self):
+        design = self.t / "design.md"
+        sc_path = self._run_stage1_design(design, "s1-art")
+        # Missing --target-artifact
+        r1 = subprocess.run(
+            [
+                "python3", "-I", str(WRAPPER),
+                "--trace-id", "s2-no-art", "--runtime", "auto", "--task", "review",
+                "--author-sidecar", str(sc_path),
+                "--prompt-file", str(self.prompt), "--out", str(self.out),
+                "--runs-dir", str(self.runs), "--dry-run",
+            ],
+            env=self._env(), capture_output=True, text=True,
+        )
+        self.assertEqual(r1.returncode, 2)
+        self.assertEqual(json.loads(r1.stderr)["code"], "author_sidecar_artifact_mismatch")
+        # Modified artifact bytes
+        edited = self.t / "edited.md"
+        edited.write_text(design.read_text() + "tampered\n")
+        r2 = subprocess.run(
+            [
+                "python3", "-I", str(WRAPPER),
+                "--trace-id", "s2-tampered", "--runtime", "auto", "--task", "review",
+                "--author-sidecar", str(sc_path), "--target-artifact", str(edited),
+                "--prompt-file", str(self.prompt), "--out", str(self.out),
+                "--runs-dir", str(self.runs), "--dry-run",
+            ],
+            env=self._env(), capture_output=True, text=True,
+        )
+        self.assertEqual(r2.returncode, 2)
+        self.assertEqual(json.loads(r2.stderr)["code"], "author_sidecar_artifact_mismatch")
+        # Disagreeing --author-family
+        r3 = subprocess.run(
+            [
+                "python3", "-I", str(WRAPPER),
+                "--trace-id", "s2-fam-mismatch", "--runtime", "auto", "--task", "review",
+                "--author-sidecar", str(sc_path), "--target-artifact", str(design),
+                "--author-family", "openai",
+                "--prompt-file", str(self.prompt), "--out", str(self.out),
+                "--runs-dir", str(self.runs), "--dry-run",
+            ],
+            env=self._env(), capture_output=True, text=True,
+        )
+        self.assertEqual(r3.returncode, 2)
+        self.assertEqual(json.loads(r3.stderr)["code"], "author_family_mismatch")
+
+    def test_production_policy_rejects_untrusted_author_sidecar_dir(self):
+        design = self.t / "design.md"
+        sc_path = self._run_stage1_design(design, "s1-untrusted")
+        # Using real production policy path must reject sidecar outside /var/lib/agent-platform/runs/adhoc/
+        r = subprocess.run(
+            [
+                "python3", "-I", str(WRAPPER),
+                "--trace-id", "s2-untrusted", "--runtime", "auto", "--task", "review",
+                "--policy", "/etc/agent-platform/policy.json",
+                "--author-sidecar", str(sc_path), "--target-artifact", str(design),
+                "--prompt-file", str(self.prompt), "--out", str(self.out),
+                "--runs-dir", str(self.runs), "--dry-run",
+            ],
+            env=self._env(), capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(json.loads(r.stderr)["code"], "author_sidecar_invalid")
+
+    def test_explicit_author_family_records_explicit_flag_provenance(self):
+        r = subprocess.run(
+            [
+                "python3", "-I", str(WRAPPER),
+                "--trace-id", "s2-exp-flag", "--runtime", "auto", "--task", "review",
+                "--author-family", "google",
+                "--prompt-file", str(self.prompt), "--out", str(self.out),
+                "--runs-dir", str(self.runs), "--dry-run",
+            ],
+            env=self._env(), capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        s = json.loads((self.runs / "s2-exp-flag.run.json").read_text())
+        self.assertEqual(s["author_provenance"], "explicit_flag")
+        self.assertIsNone(s["author_sidecar"])
+        self.assertEqual(s["author_family"], "google")
+        self.assertNotEqual(s["model_family"], "google")
+
+    def test_legacy_omitted_author_family_preserves_existing_behavior(self):
+        custom_pol = self.t / "custom.json"
+        custom_pol.write_text(json.dumps({"models": {"allowed": ["legacy-custom-model"], "never": []}}))
+        pick = self.t / "pick-legacy"
+        pick.write_text(
+            "#!/usr/bin/env python3\nimport json, os\n"
+            "print(json.dumps({'status':'ok','account':'a','home':os.environ['FAKE_HOME'],'model':'legacy-custom-model','effort':'high'}))\n"
+        )
+        pick.chmod(0o755)
+        r = subprocess.run(
+            [
+                "python3", "-I", str(WRAPPER),
+                "--trace-id", "leg-01", "--runtime", "agy", "--task", "design",
+                "--policy", str(custom_pol),
+                "--prompt-file", str(self.prompt), "--out", str(self.out),
+                "--runs-dir", str(self.runs), "--dry-run",
+            ],
+            env=self._env(AP_ADHOC_AGY_PICK=str(pick)), capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        s = json.loads((self.runs / "leg-01.run.json").read_text())
+        self.assertIsNone(s["author_provenance"])
+
+    def test_child_env_strips_fk_role_vars_and_sets_adhoc_role(self):
+        spy_pick = self.t / "spy-pick"
+        spy_pick.write_text(
+            "#!/usr/bin/env python3\nimport json, os, sys\n"
+            "for k in ('ANTHROPIC_API_KEY','ANTHROPIC_AUTH_TOKEN','AP_FK_SESSION','AP_FK_ROLE'):\n"
+            "    if k in os.environ: sys.exit(99)\n"
+            "if os.environ.get('AP_ADHOC_ROLE') != 'review': sys.exit(98)\n"
+            "print(json.dumps({'status':'exhausted','code':'exhausted'})); sys.exit(3)\n"
+        )
+        spy_pick.chmod(0o755)
+        spy_codex = self.t / "spy-codex-env"
+        spy_codex.write_text(
+            "#!/usr/bin/env python3\nimport os, sys\n"
+            "for k in ('ANTHROPIC_API_KEY','ANTHROPIC_AUTH_TOKEN','AP_FK_SESSION','AP_FK_ROLE'):\n"
+            "    if k in os.environ: sys.exit(97)\n"
+            "if os.environ.get('AP_ADHOC_ROLE') != 'review': sys.exit(96)\n"
+            "out = sys.argv[sys.argv.index('-o') + 1]\n"
+            "open(out, 'w').write('env clean\\n')\n"
+        )
+        spy_codex.chmod(0o755)
+        r = subprocess.run(
+            [
+                "python3", "-I", str(WRAPPER),
+                "--trace-id", "env-clean", "--runtime", "auto", "--task", "review",
+                "--prompt-file", str(self.prompt), "--out", str(self.out), "--runs-dir", str(self.runs),
+            ],
+            env=self._env(AP_ADHOC_CLAUDE_PICK=str(spy_pick), AP_ADHOC_CODEX_BIN=str(spy_codex)),
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.out.read_text(), "env clean\n")
+
+    def test_explicit_runtime_same_family_refused_under_python_O(self):
+        r = subprocess.run(
+            [
+                "python3", "-O", "-I", str(WRAPPER),
+                "--trace-id", "py-o-same", "--runtime", "agy", "--task", "review",
+                "--author-family", "google",
+                "--prompt-file", str(self.prompt), "--out", str(self.out), "--runs-dir", str(self.runs),
+            ],
+            env=self._env(), capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(json.loads(r.stderr)["code"], "same_family_reviewer_forbidden")
+
+    def test_explicit_runtime_route_home_unavailable_preserves_exit_3(self):
+        r = subprocess.run(
+            [
+                "python3", "-I", str(WRAPPER),
+                "--trace-id", "miss-home", "--runtime", "codex", "--task", "review",
+                "--prompt-file", str(self.prompt), "--out", str(self.out), "--runs-dir", str(self.runs),
+            ],
+            env=self._env(AP_ADHOC_CODEX_HOME=str(self.t / "no-such-home")),
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 3)
+        self.assertEqual(json.loads(r.stderr)["code"], "codex_unavailable")
+
+    def test_auto_claude_rc2_falls_back_to_codex_and_separates_diagnostics(self):
+        pick_rc2 = self.t / "pick-rc2"
+        pick_rc2.write_text(
+            "#!/usr/bin/env python3\nimport json, sys\n"
+            "print(json.dumps({'status':'refused','code':'api_key_hold'})); sys.exit(2)\n"
+        )
+        pick_rc2.chmod(0o755)
+        r = subprocess.run(
+            [
+                "python3", "-I", str(WRAPPER),
+                "--trace-id", "cl-rc2", "--runtime", "auto", "--task", "review",
+                "--author-family", "google",
+                "--prompt-file", str(self.prompt), "--out", str(self.out), "--runs-dir", str(self.runs),
+            ],
+            env=self._env(AP_ADHOC_CLAUDE_PICK=str(pick_rc2)), capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        s = json.loads((self.runs / "cl-rc2.run.json").read_text())
+        self.assertEqual(s["runtime"], "codex")
+        self.assertEqual(s["fallback_reason"], "claude_pick_refused:api_key_hold")
+        self.assertIn("claude_pick_refused:api_key_hold", s["candidates_skipped"])
+        self.assertIn("agy_pick_skipped:same_family_reviewer_forbidden", s["candidates_skipped"])
+
+    def test_auto_claude_rc0_non_ok_malformed_falls_back_and_picker_error_falls_back(self):
+        pick_mal = self.t / "pick-mal"
+        pick_mal.write_text("#!/usr/bin/env python3\nimport json\nprint(json.dumps({'status':'error'}))\n")
+        pick_mal.chmod(0o755)
+        r_auto = subprocess.run(
+            [
+                "python3", "-I", str(WRAPPER),
+                "--trace-id", "cl-mal-auto", "--runtime", "auto", "--task", "review",
+                "--prompt-file", str(self.prompt), "--out", str(self.out), "--runs-dir", str(self.runs),
+            ],
+            env=self._env(AP_ADHOC_CLAUDE_PICK=str(pick_mal)), capture_output=True, text=True,
+        )
+        self.assertEqual(r_auto.returncode, 0, r_auto.stderr)
+        s = json.loads((self.runs / "cl-mal-auto.run.json").read_text())
+        self.assertEqual(s["fallback_reason"], "claude_pick_malformed")
+        # Explicit claude fails closed with exit 2.
+        r_exp = subprocess.run(
+            [
+                "python3", "-I", str(WRAPPER),
+                "--trace-id", "cl-mal-exp", "--runtime", "claude", "--task", "review",
+                "--prompt-file", str(self.prompt), "--out", str(self.out), "--runs-dir", str(self.runs),
+            ],
+            env=self._env(AP_ADHOC_CLAUDE_PICK=str(pick_mal)), capture_output=True, text=True,
+        )
+        self.assertEqual(r_exp.returncode, 2)
+        self.assertEqual(json.loads(r_exp.stderr)["code"], "picker_malformed")
+        # Picker OSError in auto falls back instead of aborting.
+        r_oserr = subprocess.run(
+            [
+                "python3", "-I", str(WRAPPER),
+                "--trace-id", "cl-oserr", "--runtime", "auto", "--task", "review",
+                "--prompt-file", str(self.prompt), "--out", str(self.out), "--runs-dir", str(self.runs),
+            ],
+            env=self._env(AP_ADHOC_CLAUDE_PICK="/nonexistent/claude-pick"), capture_output=True, text=True,
+        )
+        # Missing script returns rc=2 from python3, normalized cleanly to fallback.
+        self.assertEqual(r_oserr.returncode, 0, r_oserr.stderr)
+
+    def test_auto_incomplete_first_candidate_does_not_abort_later_tiers(self):
+        pick_inc = self.t / "pick-inc"
+        pick_inc.write_text("#!/usr/bin/env python3\nimport json\nprint(json.dumps({'status':'ok','model':'opus','home':''}))\n")
+        pick_inc.chmod(0o755)
+        r = subprocess.run(
+            [
+                "python3", "-I", str(WRAPPER),
+                "--trace-id", "cl-inc", "--runtime", "auto", "--task", "review",
+                "--prompt-file", str(self.prompt), "--out", str(self.out), "--runs-dir", str(self.runs),
+            ],
+            env=self._env(AP_ADHOC_CLAUDE_PICK=str(pick_inc)), capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        s = json.loads((self.runs / "cl-inc.run.json").read_text())
+        self.assertEqual(s["runtime"], "codex")
+        self.assertIn("claude_ineligible:claude_incomplete_route", s["candidates_skipped"])
+
+    def test_auto_google_author_evaluates_tier4_and_all_exhausted_exits_3(self):
+        r = subprocess.run(
+            [
+                "python3", "-I", str(WRAPPER),
+                "--trace-id", "all-exh", "--runtime", "auto", "--task", "review",
+                "--author-family", "google",
+                "--prompt-file", str(self.prompt), "--out", str(self.out), "--runs-dir", str(self.runs),
+            ],
+            env=self._env(
+                AP_ADHOC_CODEX_HOME=str(self.t / "no-cx"),
+                AP_ADHOC_AGY_OPUS_HOME=str(self.t / "no-op"),
+            ),
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 3)
+        self.assertEqual(json.loads(r.stderr)["code"], "no_cross_family_reviewer")
+
+    def test_zero_exit_invalid_output_and_picker_code_sanitization(self):
+        mod = self._load_mod()
+        self.assertEqual(mod.normalize_picker_code(2, {"code": "SECRET raw stderr\nline"}), "rc2")
+        self.assertEqual(mod.normalize_picker_code(9, {"code": "evil\n"}), "rc_other")
+        self.assertEqual(mod.normalize_picker_code(2, {"code": "api_key_hold"}), "api_key_hold")
+        self.assertEqual(mod.normalize_policy_reason("model_not_allowed:foo-secret"), "model_not_allowed")
+        p = self.t / "empty-out.md"
+        p.write_text("AGY_WHITESPACE_ONLY\n")
+        r = subprocess.run(
+            [
+                "python3", "-I", str(WRAPPER),
+                "--trace-id", "ws-fail", "--runtime", "agy", "--task", "review",
+                "--prompt-file", str(p), "--out", str(self.out), "--runs-dir", str(self.runs),
+            ],
+            env=self._env(), capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 1)
+        s = json.loads((self.runs / "ws-fail.run.json").read_text())
+        self.assertEqual(s["exit_code"], 1)
+        self.assertEqual(s["failure_reason"], "whitespace_only_output")
+        self.assertIsNone(s["output_sha256"])
+
+    def test_non_production_policy_refuses_production_runs_dir(self):
+        for bad_runs in (
+            "/var/lib/agent-platform/runs/adhoc",
+            "/var/lib/agent-platform/runs/adhoc/test-runs",
+        ):
+            r = subprocess.run(
+                [
+                    "python3", "-I", str(WRAPPER),
+                    "--trace-id", "iso-viol", "--runtime", "agy", "--task", "design",
+                    "--policy", str(self.policy),
+                    "--runs-dir", bad_runs,
+                    "--prompt-file", str(self.prompt), "--out", str(self.out), "--dry-run",
+                ],
+                env=self._env(), capture_output=True, text=True,
+            )
+            self.assertEqual(r.returncode, 2, bad_runs)
+            self.assertEqual(json.loads(r.stderr)["code"], "policy_isolation_violation", bad_runs)
+
+    def test_picker_invalid_utf8_falls_back_in_auto(self):
+        pick_bad_utf8 = self.t / "pick-bad-utf8"
+        pick_bad_utf8.write_text("#!/usr/bin/env python3\nimport sys\nsys.stdout.buffer.write(b'\\xff\\xfe{\"status\":\"ok\"}\\n')\n")
+        pick_bad_utf8.chmod(0o755)
+        r = subprocess.run(
+            [
+                "python3", "-I", str(WRAPPER),
+                "--trace-id", "utf8-fb", "--runtime", "auto", "--task", "review",
+                "--prompt-file", str(self.prompt), "--out", str(self.out), "--runs-dir", str(self.runs),
+            ],
+            env=self._env(AP_ADHOC_CLAUDE_PICK=str(pick_bad_utf8)),
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        s = json.loads((self.runs / "utf8-fb.run.json").read_text())
+        self.assertEqual(s["runtime"], "codex")
+        self.assertEqual(s["fallback_reason"], "claude_pick_malformed")
 
 
 if __name__ == "__main__":

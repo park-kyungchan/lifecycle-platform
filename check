@@ -154,6 +154,7 @@ python3 -I -B ci/check-schema-design.py --schema ontology/corpus.schema.json
 # Every skip site appends a declared id of ci/skips.json, and every declared id has its site.
 python3 -I -B ci/skips.py declared
 python3 -I -B -m unittest discover -s tests -p test_dashboard_sanitizer.py -v
+python3 -I -B -m unittest discover -s tests -p test_fk_compact_hook.py -v
 python3 -I -B scripts/test-ap-adhoc-run.py
 python3 -I -B -m unittest discover -s tests -p test_kcpalantir_feed.py -v
 STEPS

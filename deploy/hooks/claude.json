@@ -20,5 +20,17 @@
         }
       ]
     }
+  ],
+  "SessionStart": [
+    {
+      "matcher": "^compact$",
+      "hooks": [
+        {
+          "type": "command",
+          "command": "/root/.agents/skills/forest-keeper/scripts/fk-compact-hook.sh",
+          "timeout": 15
+        }
+      ]
+    }
   ]
 }

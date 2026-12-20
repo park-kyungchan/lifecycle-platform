@@ -258,7 +258,7 @@ class CheckSkips(unittest.TestCase):
         for d in ("github", "ci", "tests"):
             (repo / d).mkdir(parents=True, exist_ok=True)
             (repo / d / "test_none.py").write_text("import unittest\nclass T(unittest.TestCase):\n    def test_x(self): pass\n")
-        for name in ("test_dashboard_sanitizer.py", "test_kcpalantir_feed.py"):
+        for name in ("test_dashboard_sanitizer.py", "test_fk_compact_hook.py", "test_kcpalantir_feed.py"):
             (repo / "tests" / name).write_text("import unittest\nclass T(unittest.TestCase):\n    def test_x(self): pass\n")
         (repo / "scripts" / "test-ap-adhoc-run.py").write_text("import sys\nsys.exit(0)\n")
 

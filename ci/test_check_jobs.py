@@ -39,7 +39,7 @@ UNIT = RUN + (
 # The steps of ./check's list in their order, as the stand-ins name them.
 ORDER = ["check-content", "github/test_gh.py", "check-host", "check-policy-model-lists", "check-map", "check-spec-trace",
          "check-citations", "check-schema-use", "check-schema-design", "check-schema-design", "skips",
-         "tests/test_dashboard_sanitizer.py", "scripts/test-ap-adhoc-run.py", "tests/test_kcpalantir_feed.py",
+         "tests/test_dashboard_sanitizer.py", "tests/test_fk_compact_hook.py", "scripts/test-ap-adhoc-run.py", "tests/test_kcpalantir_feed.py",
          "ci/test_a.py", "ci/test_b.py"]
 SCRIPTS = ["check-content", "check-host", "check-policy-model-lists", "check-map", "check-spec-trace", "check-citations",
            "check-schema-use", "check-schema-design", "skips"]
@@ -59,7 +59,7 @@ class CheckJobs(unittest.TestCase):
         (repo / "ci" / "quarantine.py").write_text("")
         for name in SCRIPTS:
             (repo / "ci" / f"{name}.py").write_text(SCRIPT % name)
-        for rel in ("github/test_gh.py", "tests/test_dashboard_sanitizer.py", "tests/test_kcpalantir_feed.py",
+        for rel in ("github/test_gh.py", "tests/test_dashboard_sanitizer.py", "tests/test_fk_compact_hook.py", "tests/test_kcpalantir_feed.py",
                     "ci/test_a.py", "ci/test_b.py"):
             (repo / rel).write_text(UNIT % rel)
         (repo / "scripts" / "test-ap-adhoc-run.py").write_text(SCRIPT % "scripts/test-ap-adhoc-run.py")
@@ -195,8 +195,8 @@ class CheckJobs(unittest.TestCase):
                 args = (mode, "--jobs", "3") if mode != "all" else ("--jobs", "3")
                 code, out, err, events = self.run_check(*args, extra={"JOBS_FAIL": "check-host,ci/test_a.py,check-content"})
                 self.assertEqual(code, 1, (out, err))
-                self.assertEqual(len(self.names(events, "start")), 16)
-                self.assertEqual(len(self.names(events, "end")), 16)
+                self.assertEqual(len(self.names(events, "start")), len(ORDER))
+                self.assertEqual(len(self.names(events, "end")), len(ORDER))
                 self.assertEqual(err[-3:], [
                     "python_step_failed@check: python3 -I -B ci/check-content.py",
                     "python_step_failed@check: python3 -I -B ci/check-host.py",
@@ -237,14 +237,14 @@ class CheckJobs(unittest.TestCase):
             code, out, err, events = self.run_check(*args)
             self.assertEqual(code, 0, (out, err))
             self.assertNotIn("check-policy-model-lists", self.names(events, "start"))
-            self.assertEqual(len(events), 30)
+            self.assertEqual(len(events), 2 * (len(ORDER) - 1))
 
     # spec: specs/ap/check.md#R42
     def test_the_python_steps_are_one_list_in_check(self):
         text = CHECK.read_text(encoding="utf-8")
         for step in ("ci/check-content.py", "ci/check-host.py", "ci/check-map.py", "ci/check-spec-trace.py",
                      "ci/check-citations.py", "ci/check-schema-use.py", "ci/skips.py declared", "-s github -p",
-                     "-s tests -p test_dashboard_sanitizer.py", "scripts/test-ap-adhoc-run.py",
+                     "-s tests -p test_dashboard_sanitizer.py", "-s tests -p test_fk_compact_hook.py", "scripts/test-ap-adhoc-run.py",
                      "-s tests -p test_kcpalantir_feed.py"):
             self.assertEqual(len(re.findall(r"^python3 -I -B .*" + re.escape(step), text, re.M)), 1, step)
         self.assertEqual(len(re.findall(r"^python_step_list\(\)", text, re.M)), 1)

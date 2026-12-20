@@ -13,6 +13,7 @@ WORK_DIR,REPO_DIR=W,R
 BUILD_LOCK_PATH,ARCHIVE_LOCK_PATH=Path("/var/lib/agent-platform/build.lock"),Path("/var/lib/agent-platform/archive/lock")
 LR=re.compile(r"\[lane:(execution_order|design_intake|side_artifact|preference|stop)\]")
 AL=re.compile(r"\[lane:([^\]]+)\]")
+SRN=re.compile(r"[A-Za-z0-9._-]{1,64}")
 PG_SQL=("SELECT json_build_object("
 "'agent_sessions',(SELECT count(*) FROM work.object_agent_session),"
 "'automation_rules',(SELECT count(*) FROM work.object_automation_rule),"
@@ -54,7 +55,22 @@ def p_herdr():
  if not isinstance(a,list):return[],_e("herdr","bad_shape","agents not list")
  return[{"name":x.get("name"),"pane_id":x.get("pane_id"),"tab_id":x.get("tab_id"),"status":x.get("agent_status"),"cwd":x.get("cwd")} for x in a if isinstance(x,dict)],None
 def p_brief():d,e=_rj("brief",["ap","status","--sql-brief"],10);return d or{},e
-def p_orch():d,e=_rj("orch",["ap","orchestrate","status"],8);return({} if e else{k:d.get(k,0) for k in("rules_count","sessions_count","inbox_depth")}),e
+def p_orch():
+ d,e=_rj("orch",["ap","orchestrate","status"],8)
+ if e:return{},e
+ rs,rc,be=d.get("rules"),d.get("rules_count"),lambda m:({},_e("orch","bad_rules_schema",m))
+ if not isinstance(rs,list)or type(rc)is not int or rc!=len(rs):return be("rules")
+ ds=set()
+ for r in rs:
+  if not isinstance(r,dict)or not isinstance(r.get("name"),str)or not SRN.fullmatch(r["name"])or type(r.get("enabled"))is not bool:return be("rule")
+  if not r["enabled"]or str(r.get("state")or"").lower()in("disabled","paused","auto_paused")or r.get("paused")is True:ds.add(r["name"])
+ if"disabled_rules"in d:
+  td=d["disabled_rules"]
+  if not isinstance(td,list)or any(not isinstance(x,str)or not SRN.fullmatch(x)for x in td):return be("disabled")
+  ds.update(td)
+ if"disabled_rules_count"in d and(type(d["disabled_rules_count"])is not int or d["disabled_rules_count"]!=len(ds)):return be("count")
+ dl=sorted(ds)
+ return{"rules_count":rc,"sessions_count":d.get("sessions_count",0),"inbox_depth":d.get("inbox_depth",0),"disabled_rules_count":len(dl),"disabled_rules":dl},None
 def probe_pg():d,e=_rj("pg17",["docker","exec","--user","postgres","ap-pg","psql","-U","postgres","-d","corpus","-Atc",PG_SQL],6);return d or{},e
 def eval_q(pg,pe):
  if pe:return[],_e("quota","pg_failed",pe["code"])
@@ -160,6 +176,7 @@ def main(argv=None):
  if qi:al.append({"severity":"medium","code":"quota_probe_unavailable","detail":qi})
  if ln["invalid_tags"]:al.append({"severity":"medium","code":"invalid_lane_tag","detail":ln["invalid_tags"]})
  if pa["installed_matches_main"] is False:al.append({"severity":"medium","code":"installed_behind_main","detail":pa})
+ if (oc.get("disabled_rules_count") or 0)>0:al.append({"severity":"high","code":"orchestrate_rules_disabled","detail":oc.get("disabled_rules",[])})
  wso=br.get("write_set_overlaps")
  print(json.dumps({"observed_at":datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),"elapsed_ms":int((time.monotonic()-t0)*1000),"parity":pa,"schema_freeze_until":fr.get("soak_until"),"disk_root":{"used_pct":dp,"free_gib":df,"wt_dirs":wn},"locks":lk,"orch":oc,"pg17":{k:v for k,v in pg.items() if k not in("unrouted_readings","findings_by_state","open_findings_by_age","quota_pools")},"quota_pools":pg.get("quota_pools",[]),"backlog":{"units_owing_use":ow,"write_set_overlaps":ov,"findings_by_state":pg.get("findings_by_state",{}),"open_findings_by_age":pg.get("open_findings_by_age",{})},"brief":{"active_holds":br.get("active_holds"),"open_findings":br.get("open_findings"),"services_unhealthy":br.get("services_unhealthy"),"write_set_overlaps":len(wso) if isinstance(wso,list) else 0},"herdr_agents":ag,"adhoc":ad,"lanes":ln,"quota_issues":qi,"probe_errors":es,"alerts":al},indent=2,ensure_ascii=False))
  return 1 if args.strict and es else 0

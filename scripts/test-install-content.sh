@@ -75,7 +75,7 @@ inst install "$c1"; rc=$?; [ "$rc" -eq 2 ] && ok "checkout at another commit ref
 # wrote passes; each refusal is the line and the exit rollback prints for the same inputs; no file changes.
 snap() { (cd "$1" && find . -type f -o -type d | sort | xargs -d '\n' stat -c '%n %s %Y' | sha256sum | cut -c1-16); }
 ck=$t/ck; mkdir -p "$ck"; absent=$t/no-such-target
-fresh() { rm -f "$ck"/k.tar*; cp "$tar2" "$ck/k.tar"; cp "$tar2.paths" "$ck/k.tar.paths"; (cd "$ck" && sha256sum k.tar > k.tar.sha256); }
+fresh() { rm -f "$ck"/k.tar*; cp "$tar2" "$ck/k.tar"; cp "$tar2.paths" "$ck/k.tar.paths"; (cd "$ck" && sha256sum k.tar > k.tar.sha256); if [ -f "$tar2.symlinks" ]; then cp "$tar2.symlinks" "$ck/k.tar.symlinks"; (cd "$ck" && sha256sum k.tar.symlinks > k.tar.symlinks.sha256); fi; }
 rcheck() { # <name> <expected stderr prefix>: rollback-check refuses as rollback does, and changes nothing
   local before after rc1 rc2 e1 e2; before=$(snap "$ck")
   AP_CONTENT_DST=$absent inst rollback-check "$ck/k.tar"; rc1=$?; e1=$(cat "$t/err")
@@ -337,5 +337,280 @@ AP_CONTENT_DST=$t/dst8 AP_CONTENT_BACKUP_DIR=$t/bk7 inst install "$c9"; rc=$?
 { [ "$rc" -eq 0 ] && ! grep -q 'hooks=' "$t/out"; } \
   && ok "empty hook target set skips hook step without refusing" \
   || bad "empty hook targets rc=$rc out=$(cat "$t/out") err=$(cat "$t/err")"
+
+# --- Wave 11 Installer, Symlink Snapshot, Event-Scoped Hooks & Path B Rollback Fixtures ---
+
+# W11-1: Codex default/custom-dst isolation, .system/ preserved, external dangling link preserved, owned dangling link pruned.
+rm -rf "$t/dstw" "$t/bkw" "$t/codex-skills" "$t/gemini-skills-w" "$t/claude-skills-w" "$t/ext-target-w"
+mkdir -p "$t/codex-skills/.system/sys-a" "$t/ext-target-w"
+echo sys > "$t/codex-skills/.system/sys-a/SKILL.md"
+ln -s "$t/tmp-nonexistent-external-skill" "$t/codex-skills/ext-dangling"
+ln -s "$t/dstw/skills/retired-managed" "$t/codex-skills/retired-managed"
+ln -s "$t/ext-target-w" "$t/codex-skills/x"
+AP_CONTENT_DST=$t/dstw AP_CONTENT_BACKUP_DIR=$t/bkw \
+  AP_CLAUDE_SKILLS_DIR=$t/claude-skills-w AP_GEMINI_SKILLS_DIR=$t/gemini-skills-w AP_CODEX_SKILLS_DIR=$t/codex-skills \
+  inst install "$c9"; rc=$?
+tar_w1=$(sed -n 's/.*backup=//p' "$t/out")
+{ [ "$rc" -eq 0 ] \
+  && [ -f "$t/codex-skills/.system/sys-a/SKILL.md" ] \
+  && [ -L "$t/codex-skills/ext-dangling" ] \
+  && [ "$(readlink "$t/codex-skills/ext-dangling")" = "$t/tmp-nonexistent-external-skill" ] \
+  && [ ! -L "$t/codex-skills/retired-managed" ] \
+  && [ "$(readlink "$t/codex-skills/x")" = "$t/dstw/skills/x" ] \
+  && [ -f "$tar_w1.symlinks" ] && [ -f "$tar_w1.symlinks.sha256" ] \
+  && [ "$(stat -c '%a' "$tar_w1.symlinks")" = 600 ]; } \
+  && ok "W11 codex sync preserves .system and external dangling, prunes owned dangling, writes 0600 .symlinks" \
+  || bad "W11 codex sync rc=$rc out=$(cat "$t/out") err=$(cat "$t/err")"
+
+# W11-2: Host rollback restores pre-existing external symlink verbatim without calling sync_skill_links() and verifies snapshot.
+AP_CONTENT_DST=$t/dstw AP_CONTENT_BACKUP_DIR=$t/bkw \
+  AP_CLAUDE_SKILLS_DIR=$t/claude-skills-w AP_GEMINI_SKILLS_DIR=$t/gemini-skills-w AP_CODEX_SKILLS_DIR=$t/codex-skills \
+  inst rollback "$tar_w1"; rc=$?
+{ [ "$rc" -eq 0 ] \
+  && [ -L "$t/codex-skills/x" ] && [ "$(readlink "$t/codex-skills/x")" = "$t/ext-target-w" ] \
+  && [ -L "$t/codex-skills/retired-managed" ] \
+  && [ -L "$t/codex-skills/ext-dangling" ] \
+  && [ -f "$tar_w1" ] && [ -f "$tar_w1.symlinks" ] && [ -f "$tar_w1.symlinks.sha256" ]; } \
+  && ok "W11 host rollback restores exact external symlinks and keeps recovery copies" \
+  || bad "W11 host rollback rc=$rc $(cat "$t/err")"
+
+# W11-3: Non-symlink collision refused fail-closed on install preflight AND detected on check.
+rm -rf "$t/dstcol" "$t/bkcol" "$t/col-codex"
+mkdir -p "$t/col-codex/x"
+echo collide > "$t/col-codex/x/SKILL.md"
+AP_CONTENT_DST=$t/dstcol AP_CONTENT_BACKUP_DIR=$t/bkcol AP_CODEX_SKILLS_DIR=$t/col-codex \
+  inst install "$c9"; rc=$?
+{ [ "$rc" -eq 2 ] && grep -q 'skill_collision@' "$t/err" && [ ! -e "$t/dstcol/AGENTS.md" ]; } \
+  && ok "W11 regular dir collision refused in preflight with zero partial mutations" \
+  || bad "W11 collision preflight rc=$rc $(cat "$t/err")"
+AP_CONTENT_DST=$t/dstw AP_CONTENT_BACKUP_DIR=$t/bkw AP_CODEX_SKILLS_DIR=$t/col-codex \
+  inst install "$c9"; rc=$?
+mkdir -p "$t/dstcol-ck"; AP_CONTENT_DST=$t/dstcol-ck AP_CONTENT_BACKUP_DIR=$t/bkcol inst install "$c9"
+AP_CONTENT_DST=$t/dstcol-ck AP_CONTENT_BACKUP_DIR=$t/bkcol AP_CODEX_SKILLS_DIR=$t/col-codex \
+  inst check; rc=$?
+{ [ "$rc" -eq 1 ] && grep -q 'collision_not_symlink' "$t/out"; } \
+  && ok "W11 check detects non-symlink collision consistently" \
+  || bad "W11 check collision rc=$rc out=$(cat "$t/out")"
+
+# W11-4: Versioned backup contract requires .symlinks for Wave 11 tarballs (contract >= 2)
+#        and .hooks for .backup-requires-hooks, while allowing pre-Wave-11 legacy tarballs without markers.
+cp "$tar_w1" "$t/nosym.tar"; cp "$tar_w1.sha256" "$t/nosym.tar.sha256"; cp "$tar_w1.paths" "$t/nosym.tar.paths"
+sed -i "s|$(basename "$tar_w1")|nosym.tar|" "$t/nosym.tar.sha256"
+AP_CONTENT_DST=$absent inst rollback-check "$t/nosym.tar"; rc=$?
+{ [ "$rc" -eq 2 ] && grep -q 'symlinks snapshot' "$t/err"; } \
+  && ok "W11 versioned backup refuses missing .symlinks" \
+  || bad "W11 missing .symlinks rc=$rc $(cat "$t/err")"
+
+# Legacy tarball lacking .backup-contract-version still passes rollback-check without .symlinks.
+mkdir -p "$t/legacy-stage"
+echo leg > "$t/legacy-stage/AGENTS.md"
+tar -C "$t/legacy-stage" -cf "$t/legacy.tar" AGENTS.md
+printf 'AGENTS.md\n' > "$t/legacy.tar.paths"
+(cd "$t" && sha256sum legacy.tar > legacy.tar.sha256)
+AP_CONTENT_DST=$absent inst rollback-check "$t/legacy.tar"; rc=$?
+[ "$rc" -eq 0 ] \
+  && ok "W11 legacy pre-Wave-11 tarball passes rollback-check without .symlinks" \
+  || bad "W11 legacy tarball rc=$rc $(cat "$t/err")"
+
+# Tarball with .backup-requires-hooks refuses missing .hooks/.hooks.sha256.
+rm -rf "$t/dsthr" "$t/bkhr" "$t/hroot-hr"
+mkdir -p "$t/hroot-hr/claude"
+printf '{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"herdr stop"}]}]}}\n' > "$t/hroot-hr/claude/settings.json"
+AP_CONTENT_DST=$t/dsthr AP_CONTENT_BACKUP_DIR=$t/bkhr \
+  AP_CLAUDE_SETTINGS_FILES="$t/hroot-hr/claude/settings.json" \
+  inst install "$c9"; rc=$?
+tar_hr=$(sed -n 's/.*backup=//p' "$t/out")
+cp "$tar_hr" "$t/nohk.tar"; cp "$tar_hr.paths" "$t/nohk.tar.paths"; cp "$tar_hr.symlinks" "$t/nohk.tar.symlinks"
+(cd "$t" && sha256sum nohk.tar > nohk.tar.sha256 && sha256sum nohk.tar.symlinks > nohk.tar.symlinks.sha256)
+AP_CONTENT_DST=$absent inst rollback-check "$t/nohk.tar"; rc=$?
+{ [ "$rc" -eq 2 ] && grep -q 'hooks kept copy' "$t/err"; } \
+  && ok "W11 backup with .backup-requires-hooks refuses missing .hooks" \
+  || bad "W11 missing .hooks rc=$rc $(cat "$t/err")"
+
+# W11-5: Transactional failure recovery AFTER partial symlink sync restores content, hooks, manifest, and symlinks.
+rm -rf "$t/dstfail" "$t/bkfail" "$t/csk-fail" "$t/hfail"
+mkdir -p "$t/csk-fail" "$t/hfail"
+ln -s "$t/ext-target-w" "$t/csk-fail/x"
+printf '{"env":{"K":"V"},"hooks":{"SessionStart":[{"matcher":"compact","hooks":[{"type":"command","command":"bash /root/.claude/hooks/herdr-agent-state.sh session"}]}]}}\n' > "$t/hfail/settings.json"
+cp -p "$t/hfail/settings.json" "$t/hfail-orig.json"
+AP_CONTENT_DST=$t/dstfail AP_CONTENT_BACKUP_DIR=$t/bkfail AP_CODEX_SKILLS_DIR=$t/csk-fail AP_CLAUDE_SETTINGS_FILES="$t/hfail/settings.json" \
+  inst install "$c9"; rc=$?
+echo changed > content/AGENTS.md; c_fail=$(commit fail-mid-sync)
+printf '#!/bin/sh\nfor a in "$@"; do case "$a" in */dstfail/skills/x) exit 1;; esac; done\nexec /bin/ln "$@"\n' > "$t/fakebin/ln"
+# Force symlink swap failure by wrapping readlink? Even simpler: point x to something else so ln -sfn is invoked.
+ln -sfn "$t/ext-target-w" "$t/csk-fail/x"
+PATH="$t/fakebin:$PATH" chmod +x "$t/fakebin/ln"
+PATH="$t/fakebin:$PATH" AP_CONTENT_DST=$t/dstfail AP_CONTENT_BACKUP_DIR=$t/bkfail AP_CODEX_SKILLS_DIR=$t/csk-fail AP_CLAUDE_SETTINGS_FILES="$t/hfail/settings.json" \
+  inst install "$c_fail"; rc=$?
+{ [ "$rc" -eq 1 ] && grep -q '^install_failed_restored@' "$t/err" \
+  && [ -L "$t/csk-fail/x" ] && [ "$(readlink "$t/csk-fail/x")" = "$t/ext-target-w" ] \
+  && ! ls -d "$t/dstfail"/.old-* > /dev/null 2>&1; } \
+  && ok "W11 failure after swap/during symlink sync restores previous state cleanly" \
+  || bad "W11 mid-sync failure rc=$rc err=$(cat "$t/err") x=$(readlink "$t/csk-fail/x" 2>/dev/null)"
+
+# W11-6: Event-scoped SessionStart merge preserves herdr, foreign paths, exact AP_REQ_RE delimiters,
+#        does NOT capture 'agent-platform request', deduplicates managed entries, and actively removes obsolete events.
+rm -rf "$t/dstss" "$t/bkss" "$t/hss"
+mkdir -p "$t/hss"
+cat > "$t/hss/settings.json" <<'JSON'
+{
+  "env": {"KEEP": "yes"},
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "^(startup|resume|clear|compact|fork)$",
+        "hooks": [
+          {"type": "command", "command": "bash '/root/.claude/hooks/herdr-agent-state.sh' session", "timeout": 10},
+          {"type": "command", "command": "/another/location/fk-compact-hook.sh"},
+          {"type": "command", "command": "echo fk-compact-hook.sh"},
+          {"type": "command", "command": "/root/.agents/skills/forest-keeper/scripts/fk-compact-hook.sh"},
+          {"type": "command", "command": "bash '/root/.agents/skills/forest-keeper/scripts/fk-compact-hook.sh'"}
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {"hooks": [{"type": "command", "command": "true && /usr/local/bin/ap request; echo done"}]},
+      {"hooks": [{"type": "command", "command": "agent-platform request --custom"}]}
+    ]
+  }
+}
+JSON
+cp -p "$t/hss/settings.json" "$t/hss-orig.json"
+AP_CONTENT_DST=$t/dstss AP_CONTENT_BACKUP_DIR=$t/bkss AP_CLAUDE_SETTINGS_FILES="$t/hss/settings.json" \
+  inst install "$c_fail"; rc=$?
+tar_ss=$(sed -n 's/.*backup=//p' "$t/out")
+ss_verify=$(python3 -c '
+import json, sys
+h = json.load(open(sys.argv[1]))["hooks"]
+ss = h["SessionStart"]
+cmds = [x["command"] for g in ss for x in g["hooks"]]
+canon = "/root/.agents/skills/forest-keeper/scripts/fk-compact-hook.sh"
+assert "bash \x27/root/.claude/hooks/herdr-agent-state.sh\x27 session" in cmds, cmds
+assert "/another/location/fk-compact-hook.sh" in cmds, cmds
+assert "echo fk-compact-hook.sh" in cmds, cmds
+assert cmds.count(canon) == 1, cmds
+assert not any("bash \x27" + canon in c for c in cmds), cmds
+ups_cmds = [x["command"] for g in h["UserPromptSubmit"] for x in g["hooks"]]
+# Exact AP_REQ_RE must preserve unmanaged "agent-platform request --custom" and replace chained ap request.
+assert "agent-platform request --custom" in ups_cmds, ups_cmds
+assert "/usr/local/bin/ap request || exit 1" in ups_cmds, ups_cmds
+print("OK")
+' "$t/hss/settings.json" 2>&1)
+{ [ "$rc" -eq 0 ] && [ "$ss_verify" = "OK" ]; } \
+  && ok "W11 event-scoped merge preserves herdr/foreign/agent-platform-request, deduplicates canonical hook" \
+  || bad "W11 event-scoped merge rc=$rc verify=$ss_verify err=$(cat "$t/err")"
+
+# Idempotent second install reports hooks=same.
+AP_CONTENT_DST=$t/dstss AP_CONTENT_BACKUP_DIR=$t/bkss AP_CLAUDE_SETTINGS_FILES="$t/hss/settings.json" \
+  inst install "$c_fail"; rc=$?
+{ [ "$rc" -eq 0 ] && grep -q 'hooks=same' "$t/out"; } \
+  && ok "W11 second SessionStart install is idempotent (hooks=same)" \
+  || bad "W11 idempotent SessionStart rc=$rc out=$(cat "$t/out")"
+
+# W11-7: Obsolete managed event removal: remove SessionStart from deploy/hooks/claude.json -> active removal keeps herdr & foreign.
+python3 -c 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); d.pop("SessionStart",None); json.dump(d,open(p,"w"),indent=2)' "$r/deploy/hooks/claude.json"
+c_obs=$(commit obsolete-sessionstart)
+AP_CONTENT_DST=$t/dstss AP_CONTENT_BACKUP_DIR=$t/bkss AP_CLAUDE_SETTINGS_FILES="$t/hss/settings.json" \
+  inst install "$c_obs"; rc=$?
+obs_ok=$(python3 -c '
+import json, sys
+h = json.load(open(sys.argv[1]))["hooks"]
+cmds = [x["command"] for g in h["SessionStart"] for x in g["hooks"]]
+canon = "/root/.agents/skills/forest-keeper/scripts/fk-compact-hook.sh"
+assert canon not in cmds, cmds
+assert "bash \x27/root/.claude/hooks/herdr-agent-state.sh\x27 session" in cmds, cmds
+assert "/another/location/fk-compact-hook.sh" in cmds, cmds
+print("OK")
+' "$t/hss/settings.json" 2>&1)
+AP_CONTENT_DST=$t/dstss AP_CONTENT_BACKUP_DIR=$t/bkss AP_CLAUDE_SETTINGS_FILES="$t/hss/settings.json" inst check; rc_ck=$?
+{ [ "$rc" -eq 0 ] && [ "$obs_ok" = "OK" ] && [ "$rc_ck" -eq 0 ]; } \
+  && ok "W11 obsolete SessionStart managed hook actively removed and check passes" \
+  || bad "W11 obsolete removal rc=$rc ck=$rc_ck ok=$obs_ok err=$(cat "$t/err")"
+
+# Rollback restores pre-Wave-11 settings.json byte-identically.
+# First roll back c_obs (latest), then roll back tar_ss!
+git checkout -q "$c_fail"
+AP_CONTENT_DST=$t/dstss AP_CONTENT_BACKUP_DIR=$t/bkss AP_CLAUDE_SETTINGS_FILES="$t/hss/settings.json" \
+  inst rollback "$tar_ss"; rc=$?
+{ [ "$rc" -eq 0 ] && cmp -s "$t/hss/settings.json" "$t/hss-orig.json"; } \
+  && ok "W11 rollback restores settings.json byte-identically" \
+  || bad "W11 settings byte-identical rollback rc=$rc $(cat "$t/err")"
+
+# W11-8: Path B exact full Git-revert rollback fixture (NO preceding host rollback!):
+#   Wave 11 install over external symlinks + external dangling symlinks + SessionStart hook
+#   -> ACTUAL reverted origin/main legacy installer (when git history present) over Claude/Gemini/AGY paths
+#      (leaves Wave 11 SessionStart hook behind, deletes external dangling symlink, leaves Codex drift)
+#   -> post-revert replay of .hooks + .symlinks using saved Wave 11 helper
+#   -> final verify-symlinks and byte-identical settings.json verification pass verbatim!
+rm -rf "$t/dstpb" "$t/bkpb" "$t/csk-pb" "$t/gsk-pb" "$t/clk-pb" "$t/hpb" "$t/ext-pb"
+mkdir -p "$t/csk-pb" "$t/gsk-pb" "$t/clk-pb" "$t/hpb" "$t/ext-pb"
+ln -s "$t/ext-pb" "$t/csk-pb/x"
+ln -s "$t/ext-pb" "$t/gsk-pb/x"
+ln -s "$t/ext-pb" "$t/clk-pb/x"
+ln -s "$t/nonexistent-user-dangling-pb" "$t/csk-pb/user-dangling"
+ln -s "$t/nonexistent-user-dangling-pb" "$t/gsk-pb/user-dangling"
+ln -s "$t/nonexistent-user-dangling-pb" "$t/clk-pb/user-dangling"
+printf '{"hooks":{"SessionStart":[{"matcher":"compact","hooks":[{"type":"command","command":"bash /root/.claude/hooks/herdr-agent-state.sh session"}]}]}}\n' > "$t/hpb/settings.json"
+cp -p "$t/hpb/settings.json" "$t/hpb-orig.json"
+cp "$r/scripts/install-content.sh" "$t/w11-helper.sh"
+AP_CONTENT_DST=$t/dstpb AP_CONTENT_BACKUP_DIR=$t/bkpb \
+  AP_CLAUDE_SKILLS_DIR=$t/clk-pb AP_GEMINI_SKILLS_DIR=$t/gsk-pb AP_CODEX_SKILLS_DIR=$t/csk-pb \
+  AP_CLAUDE_SETTINGS_FILES="$t/hpb/settings.json" \
+  inst install "$c_fail"; rc=$?
+tar_pb=$(sed -n 's/.*backup=//p' "$t/out")
+# Execute pinned pre-Wave-11 installer (f01af09e) when available in repo_src (never moving origin/main).
+if git -C "$repo_src" cat-file -e f01af09e:scripts/install-content.sh 2>/dev/null; then
+  git -C "$repo_src" show f01af09e:scripts/install-content.sh > "$r/scripts/install-content.sh"
+  chmod +x "$r/scripts/install-content.sh"
+  git -C "$repo_src" show f01af09e:deploy/hooks/claude.json > "$r/deploy/hooks/claude.json"
+  c_rev=$(commit reverted-legacy)
+  AP_CONTENT_DST=$t/dstpb AP_CONTENT_BACKUP_DIR=$t/bkpb \
+    AP_CLAUDE_SKILLS_DIR=$t/clk-pb AP_GEMINI_SKILLS_DIR=$t/gsk-pb AP_CODEX_SKILLS_DIR=$t/csk-pb \
+    AP_CLAUDE_SETTINGS_FILES="$t/hpb/settings.json" \
+    inst install "$c_rev"; rc_leg=$?
+  # Restore Wave 11 script in test repo after legacy step.
+  cp "$t/w11-helper.sh" "$r/scripts/install-content.sh"
+  cp -a "$repo_src/deploy/hooks" "$r/deploy/"
+  [ "$rc_leg" -eq 0 ] || bad "W11 Path B legacy install rc=$rc_leg $(cat "$t/err")"
+  # Confirm legacy installer actually deleted external dangling symlink on Claude/Gemini AND left SessionStart hook!
+  [ ! -L "$t/clk-pb/user-dangling" ] && [ ! -L "$t/gsk-pb/user-dangling" ] || bad "W11 Path B legacy installer did not delete dangling link"
+  grep -q 'fk-compact-hook.sh' "$t/hpb/settings.json" || bad "W11 Path B legacy installer unexpectedly removed SessionStart hook"
+else
+  ln -sfn "$t/dstpb/skills/x" "$t/csk-pb/x"
+  rm -f "$t/csk-pb/user-dangling" "$t/gsk-pb/user-dangling" "$t/clk-pb/user-dangling"
+fi
+# Step 3: Post-revert replay using saved Wave 11 helper (hooks restore + symlinks restore).
+bash "$t/w11-helper.sh" restore-hooks "$tar_pb.hooks"; rc_rh=$?
+bash "$t/w11-helper.sh" restore-symlinks "$tar_pb.symlinks"; rc_rs=$?
+# Verify final host symlinks verbatim and settings.json byte-identically against snapshot!
+bash "$t/w11-helper.sh" verify-symlinks "$tar_pb.symlinks"; rc_vs=$?
+{ [ "$rc" -eq 0 ] && [ "$rc_rh" -eq 0 ] && [ "$rc_rs" -eq 0 ] && [ "$rc_vs" -eq 0 ] \
+  && cmp -s "$t/hpb/settings.json" "$t/hpb-orig.json" \
+  && [ -L "$t/csk-pb/x" ] && [ "$(readlink "$t/csk-pb/x")" = "$t/ext-pb" ] \
+  && [ -L "$t/gsk-pb/user-dangling" ] && [ "$(readlink "$t/gsk-pb/user-dangling")" = "$t/nonexistent-user-dangling-pb" ] \
+  && [ -L "$t/clk-pb/user-dangling" ] && [ "$(readlink "$t/clk-pb/user-dangling")" = "$t/nonexistent-user-dangling-pb" ] \
+  && [ -L "$t/csk-pb/user-dangling" ] && [ "$(readlink "$t/csk-pb/user-dangling")" = "$t/nonexistent-user-dangling-pb" ]; } \
+  && ok "W11 Path B post-revert replay restores hooks, external & dangling symlinks verbatim" \
+  || bad "W11 Path B rc=$rc rh=$rc_rh rs=$rc_rs vs=$rc_vs"
+
+# W11-8b: Non-symlink collision during rollback restore refused fail-closed without partial mutation.
+rm -rf "$t/csk-pb/x" && mkdir -p "$t/csk-pb/x"
+bash "$r/scripts/install-content.sh" restore-symlinks "$tar_pb.symlinks" > "$t/out" 2> "$t/err"; rc_col=$?
+{ [ "$rc_col" -eq 2 ] && grep -q 'skill_collision@' "$t/err"; } \
+  && ok "W11 rollback restore refuses non-symlink collision fail-closed" \
+  || bad "W11 rollback restore collision rc=$rc_col $(cat "$t/err")"
+
+# W11-9: check catches non-executable fk-compact-hook.sh (0644).
+rm -rf "$t/dstchk" "$t/bkchk"
+mkdir -p "$r/content/skills/forest-keeper/scripts"
+printf '#!/bin/sh\nexit 0\n' > "$r/content/skills/forest-keeper/scripts/fk-compact-hook.sh"
+chmod 0755 "$r/content/skills/forest-keeper/scripts/fk-compact-hook.sh"
+c_hk=$(commit fk-hook-mode)
+AP_CONTENT_DST=$t/dstchk AP_CONTENT_BACKUP_DIR=$t/bkchk inst install "$c_hk"; rc=$?
+chmod 0644 "$t/dstchk/skills/forest-keeper/scripts/fk-compact-hook.sh"
+AP_CONTENT_DST=$t/dstchk AP_CONTENT_BACKUP_DIR=$t/bkchk inst check; rc_ck=$?
+{ [ "$rc" -eq 0 ] && [ "$rc_ck" -eq 1 ] && grep -q 'mode_644' "$t/out"; } \
+  && ok "W11 check detects non-executable fk-compact-hook.sh" \
+  || bad "W11 hook mode check rc=$rc ck=$rc_ck out=$(cat "$t/out")"
 
 [ "$fails" -eq 0 ] && echo "test-install-content: PASS" || { echo "test-install-content: $fails FAILED"; exit 1; }
