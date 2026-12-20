@@ -347,27 +347,47 @@ class TestWave19BAutoPrune(unittest.TestCase):
             self.assertIsNone(bad_re.search(text), f"R38 violation in {fname}")
 
     def test_ci_schema_downgrade_guard_rejects_downgrade(self):
-        guard = _load_script("../ci/check-schema-downgrade.py") if False else None
-        spec = importlib.util.spec_from_file_location("csd", str(REPO / "ci" / "check-schema-downgrade.py"))
+        guard_path = REPO / "ci" / "check-schema-downgrade.py"
+        spec = importlib.util.spec_from_file_location("csd", str(guard_path))
         assert spec and spec.loader
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
-        # Current HEAD (v59) vs origin/main (v58) passes.
-        ok, msg = mod.check(REPO, "origin/main")
+        # Hermetic scratch git repo (no dependency on origin/main or live REPO refs).
+        schema_repo = self.root / "schema_repo"
+        schema_file = schema_repo / "ontology" / "work.schema.json"
+        schema_file.parent.mkdir(parents=True)
+        git_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        git = lambda *args: subprocess.run(
+            ["git", "-C", str(schema_repo), *args],
+            check=True,
+            capture_output=True,
+            text=True,
+            env=git_env,
+        )
+        git("init")
+        git("config", "user.name", "test")
+        git("config", "user.email", "test@example.com")
+        schema_file.write_text('{"version": 58}', encoding="utf-8")
+        git("add", "ontology/work.schema.json")
+        git("commit", "-m", "v58")
+        schema_file.write_text('{"version": 59}', encoding="utf-8")
+        git("add", "ontology/work.schema.json")
+        git("commit", "-m", "v59")
+        # Forward 58 -> 59 passes.
+        ok, msg = mod.check(schema_repo, "HEAD~1")
         self.assertTrue(ok, msg)
-        # Fake downgrade (v58 vs HEAD v59) fails.
-        fake_root = self.root / "fake_repo"
-        (fake_root / "ontology").mkdir(parents=True)
-        (fake_root / "ontology" / "work.schema.json").write_text('{"version": 57}', encoding="utf-8")
-        # Copy git repo lookup via HEAD of REPO
-        orig_read = mod.read_version_git
-        mod.read_version_git = lambda _r, _ref, _rel="ontology/work.schema.json": 59
-        try:
-            ok2, msg2 = mod.check(fake_root, "origin/main")
-            self.assertFalse(ok2, msg2)
-            self.assertIn("REFUSED downgrade", msg2)
-        finally:
-            mod.read_version_git = orig_read
+        # Working-tree downgrade 58 -> 57 is refused.
+        schema_file.write_text('{"version": 57}', encoding="utf-8")
+        ok2, msg2 = mod.check(schema_repo, "HEAD~1")
+        self.assertFalse(ok2, msg2)
+        self.assertIn("REFUSED downgrade", msg2)
+        # CLI requires --base-ref (no moving origin/main default).
+        cli = subprocess.run(
+            [sys.executable, "-I", "-B", str(guard_path), str(schema_repo)],
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(cli.returncode, 0, cli.stdout + cli.stderr)
 
 
 if __name__ == "__main__":

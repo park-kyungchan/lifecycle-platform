@@ -2,7 +2,7 @@
 """CI schema-downgrade guard (Wave 19B, SF-8).
 
 Fails closed if `ontology/work.schema.json` version in HEAD is strictly lower than the
-version in `--base-ref` (default `origin/main`). PG17 migrations are strictly forward-only
+version in `--base-ref` (required). PG17 migrations are strictly forward-only
 (`crates/ap/src/deliver.rs:1257-1262` refuses lower schema versions with `schema_differs`).
 """
 from __future__ import annotations
@@ -72,7 +72,7 @@ def check(root: Path, base_ref: str, schema_rel: str = SCHEMA_REL) -> tuple[bool
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Fail if ontology/work.schema.json version decreases")
-    ap.add_argument("--base-ref", default="origin/main")
+    ap.add_argument("--base-ref", required=True)
     ap.add_argument("--schema", default=SCHEMA_REL)
     ap.add_argument("root", nargs="?", default=".")
     args = ap.parse_args(argv)
