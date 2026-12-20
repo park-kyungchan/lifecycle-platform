@@ -320,6 +320,14 @@ class AgyPick(unittest.TestCase):
             self.assertEqual((code, out["code"]), (2, "invalid_min_5h"), bad_5h)
             code, out = self.run_pick(base_q, "--task", "design", min_5h=bad_5h)
             self.assertEqual((code, out["code"]), (2, "invalid_min_5h"), bad_5h)
+        # Even with --min-5h 0, exhausted (0.0), disabled, or malformed 5h remain ineligible
+        for bad_fh in (0.0, "disabled", "bad", 1.5):
+            code, out = self.run_pick(
+                {"tok-a": {"gemini": [0.9, bad_fh], "other": [1, 1]},
+                 "tok-b": {"gemini": [0.5, 0.5], "other": [1, 1]}},
+                "--task", "design", "--min-5h", "0",
+            )
+            self.assertEqual((code, out["account"]), (0, "b"), repr(bad_fh))
 
 
 if __name__ == "__main__":

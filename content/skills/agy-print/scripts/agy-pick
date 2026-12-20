@@ -217,7 +217,7 @@ def main(argv, policy=None):
             row["five_hour"], row["five_hour_reset"] = w.get("5h", (None, None))
             wk, fh = row["weekly"], row["five_hour"]
             row["weighted_weekly"] = wk * cap if wk is not None else None
-            row["usable"] = wk is not None and wk > min_weekly and (fh is None or fh >= min_5h)
+            row["usable"] = wk is not None and wk > min_weekly and (fh is None or (fh > 0 and fh >= min_5h))
         except Exception as e:  # noqa: BLE001
             row["error"] = str(e) if str(e).startswith("agy_") else "agy_usage_unreadable"
             row["weighted_weekly"], row["usable"] = None, False
