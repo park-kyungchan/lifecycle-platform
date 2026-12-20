@@ -206,8 +206,10 @@ struct Call<'a> {
     scripts_at: Option<(String, String)>,
     /// `AP_INSTALL_LOCK`, the lock of `scripts/install-ap.sh` (R77).
     install_lock: String,
-    /// `AP_LIB_DIR`, the install directory for `scripts/backup-store.sh`.
+    /// `AP_LIB_DIR`, the install directory for `scripts/backup-store.sh` and `archive/` bundle.
     lib_dir: String,
+    /// True once `archive_scripts` has run in this call (before `units()` on install/rollback).
+    archive_scripts_ran: bool,
     /// Validated single-use `owner_word` id for `ci_override` (E-1: attached ONLY to `deliver_pair` `TARGET`).
     ci_override_word: Option<Value>,
 }
@@ -1731,7 +1733,8 @@ fn deliver_pair(
         }
         c.pair_installed = Some((tip.clone(), Some(from.clone())));
         c.scripts_at = Some((from.clone(), tip.clone()));
-        let units = units(s, c, &from, &tip, false);
+        let archive_ready = archive_scripts(s, c, &from, &tip);
+        let units = units(s, c, &from, &tip, false, archive_ready);
         if code.is_null() {
             code = units;
         }
@@ -1932,7 +1935,8 @@ fn rollback(s: &mut impl System, c: &mut Call, target: &Value) -> Step<()> {
     let mut code = first_code(&ran);
     if outcome == "installed" {
         c.scripts_at = Some((here.clone(), back.clone()));
-        let units = units(s, c, &here, &back, true);
+        let archive_ready = archive_scripts(s, c, &here, &back);
+        let units = units(s, c, &here, &back, true, archive_ready);
         if code.is_null() {
             code = units;
         }
@@ -4647,7 +4651,14 @@ struct Unit {
 /// step's code. Both forward installs and rollbacks retire unit files present in `base` that are
 /// absent from `to` (disabling and stopping removed timers and standalone services before removing
 /// their unit files). It changes neither the outcome nor the end.
-fn units(s: &mut impl System, c: &mut Call, base: &str, to: &str, _rollback: bool) -> Value {
+fn units(
+    s: &mut impl System,
+    c: &mut Call,
+    base: &str,
+    to: &str,
+    _rollback: bool,
+    archive_ready: bool,
+) -> Value {
     let dir = c.units.clone();
     let names = unit_files(s, c, to);
     let gone: Option<Vec<String>> = match &names {
@@ -4726,6 +4737,22 @@ fn units(s: &mut impl System, c: &mut Call, base: &str, to: &str, _rollback: boo
                     .is_some_and(|stem| !removed_timers.contains(stem)));
         if disable_target && systemctl(s, &["disable", "--now", &r.name]).is_none() {
             (r.result, failed) = ("failed", true);
+        }
+    }
+    // Fail closed: never deploy or enable archive-runner units when the archive bundle failed
+    // preparation/verification (or when the unit references the installed bundle before it exists).
+    for r in &mut rows {
+        if r.result == "written" && ARCHIVE_UNITS.contains(&r.name.as_str()) {
+            let needs_installed_bundle = r.bytes.as_deref().is_some_and(|b| {
+                String::from_utf8_lossy(b).contains("/archive/current/ap-disk-auto-prune")
+            });
+            if !archive_ready
+                || (needs_installed_bundle && !archive_bundle_present_on_disk(&c.lib_dir))
+            {
+                r.result = "failed";
+                r.bytes = None;
+                failed = true;
+            }
         }
     }
     let mut changed = false;
@@ -4836,10 +4863,398 @@ fn units(s: &mut impl System, c: &mut Call, base: &str, to: &str, _rollback: boo
 }
 /// The scripts of the delivered commit that are installed beside `ap` (R77), by name.
 const SCRIPTS: [&str; 3] = ["ap-adhoc-run", "ap-batch-claude", "ap-batch-vertex"];
+/// The archive runner bundle installed atomically under `{AP_LIB_DIR}/archive/rev-<to12>/` with
+/// `{AP_LIB_DIR}/archive/current` symlink swapped before `units()` runs.
+const ARCHIVE_SCRIPTS: [(&str, &str, u32); 3] = [
+    ("ap-disk-auto-prune", "100755", 0o755),
+    ("ap-archive", "100755", 0o755),
+    ("ap_storage_denylist.py", "100644", 0o644),
+];
+/// Units whose deployment is gated on a verified archive runner bundle.
+const ARCHIVE_UNITS: [&str; 2] = ["ap-disk-auto-prune.service", "ap-disk-auto-prune.timer"];
+/// Monotonic counter for unique staging directories and temp symlinks within a process.
+static ARCHIVE_STAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Whether the file at `path` is a regular file of exact mode `expected` (no special bits).
+fn mode_eq(path: &str, expected: u32) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|m| m.file_type().is_file() && m.permissions().mode() & 0o7777 == expected)
+}
 /// Whether the file at `path` is a regular file of mode 0755.
 fn mode_755(path: &str) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::symlink_metadata(path).is_ok_and(|m| m.permissions().mode() & 0o7777 == 0o755)
+    mode_eq(path, 0o755)
+}
+/// Whether `{lib_dir}/archive/current` is a symlink whose 3 bundle files exist with exact modes.
+fn archive_bundle_present_on_disk(lib_dir: &str) -> bool {
+    let current = format!("{lib_dir}/archive/current");
+    let is_link = std::fs::symlink_metadata(&current).is_ok_and(|m| m.file_type().is_symlink());
+    is_link
+        && ARCHIVE_SCRIPTS
+            .iter()
+            .all(|(name, _, fs_mode)| mode_eq(&format!("{current}/{name}"), *fs_mode))
+}
+/// Writes all 3 archive bundle files into a fresh staging directory, verifies every file's bytes
+/// and mode, promotes the directory to `{archive_root}/{rev_name}`, atomically replaces
+/// `{archive_root}/current` via a temp symlink + `rename(2)`, verifies readback through `current`,
+/// and prunes old `rev-*` directories keeping the active target plus the 2 newest prior releases.
+/// On any error, staging artifacts are removed and any previous `current` symlink stays untouched.
+fn stage_and_swap_archive_bundle(
+    archive_root: &str,
+    rev_name: &str,
+    files: &[(&'static str, u32, Vec<u8>)],
+) -> bool {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
+    if std::fs::create_dir_all(archive_root).is_err() {
+        return false;
+    }
+    let seq = ARCHIVE_STAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = std::process::id();
+    let stage_dir = format!("{archive_root}/.stage-{rev_name}-{pid}-{seq}");
+    let tmp_link = format!("{archive_root}/.current.link.{pid}.{seq}");
+    let rev_dir = format!("{archive_root}/{rev_name}");
+    let current_link = format!("{archive_root}/current");
+    let _ = std::fs::remove_dir_all(&stage_dir);
+    let _ = std::fs::remove_file(&tmp_link);
+
+    let ok = (|| -> std::io::Result<()> {
+        std::fs::create_dir(&stage_dir)?;
+        std::fs::set_permissions(&stage_dir, std::fs::Permissions::from_mode(0o755))?;
+        for (name, fs_mode, bytes) in files {
+            let dst = format!("{stage_dir}/{name}");
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(*fs_mode)
+                .open(&dst)?;
+            f.write_all(bytes)?;
+            f.set_permissions(std::fs::Permissions::from_mode(*fs_mode))?;
+            f.sync_all()?;
+        }
+        // Readback verify all 3 staged files before publishing rev_dir or flipping `current`.
+        for (name, fs_mode, bytes) in files {
+            let dst = format!("{stage_dir}/{name}");
+            if !mode_eq(&dst, *fs_mode) || std::fs::read(&dst)? != *bytes {
+                return Err(std::io::Error::other("staged_readback_mismatch"));
+            }
+        }
+        let rev_matches = files.iter().all(|(name, fs_mode, bytes)| {
+            let p = format!("{rev_dir}/{name}");
+            mode_eq(&p, *fs_mode) && std::fs::read(&p).is_ok_and(|b| b == *bytes)
+        });
+        if std::fs::symlink_metadata(&rev_dir).is_ok() {
+            if rev_matches {
+                let _ = std::fs::remove_dir_all(&stage_dir);
+            } else {
+                let stale = format!("{archive_root}/.stale-{rev_name}-{pid}-{seq}");
+                let _ = std::fs::remove_dir_all(&stale);
+                std::fs::rename(&rev_dir, &stale)?;
+                if let Err(e) = std::fs::rename(&stage_dir, &rev_dir) {
+                    let _ = std::fs::rename(&stale, &rev_dir);
+                    return Err(e);
+                }
+                let _ = std::fs::remove_dir_all(&stale);
+            }
+        } else {
+            std::fs::rename(&stage_dir, &rev_dir)?;
+        }
+        // Atomic bundle flip: single POSIX rename(2) replacing `current` symlink.
+        let prev_link = std::fs::read_link(&current_link).ok();
+        symlink(rev_name, &tmp_link)?;
+        std::fs::rename(&tmp_link, &current_link)?;
+        // Final readback through `{archive_root}/current/<name>`; restore prior symlink on failure.
+        for (name, fs_mode, bytes) in files {
+            let p = format!("{current_link}/{name}");
+            let matched = mode_eq(&p, *fs_mode) && std::fs::read(&p).is_ok_and(|b| b == *bytes);
+            if !matched {
+                let restore_link = format!("{archive_root}/.current.restore.{pid}.{seq}");
+                let _ = std::fs::remove_file(&restore_link);
+                if let Some(prev) = &prev_link {
+                    if symlink(prev, &restore_link).is_ok() {
+                        let _ = std::fs::rename(&restore_link, &current_link);
+                    }
+                    let _ = std::fs::remove_file(&restore_link);
+                } else {
+                    let _ = std::fs::remove_file(&current_link);
+                }
+                return Err(std::io::Error::other("current_readback_mismatch"));
+            }
+        }
+        Ok(())
+    })();
+    if ok.is_err() {
+        let _ = std::fs::remove_dir_all(&stage_dir);
+        let _ = std::fs::remove_file(&tmp_link);
+        return false;
+    }
+    // Keep the active rev plus the 2 newest prior `rev-*` dirs so in-flight runners finish safely.
+    if let Ok(entries) = std::fs::read_dir(archive_root) {
+        let mut priors: Vec<(std::time::SystemTime, String, std::path::PathBuf)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_str()?.to_owned();
+                if !name.starts_with("rev-") || name == rev_name {
+                    return None;
+                }
+                let m = e.metadata().ok()?;
+                if !m.is_dir() {
+                    return None;
+                }
+                let mtime = m.modified().unwrap_or(std::time::UNIX_EPOCH);
+                Some((mtime, name, e.path()))
+            })
+            .collect();
+        priors.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        for (_, _, path) in priors.into_iter().skip(2) {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+    true
+}
+/// Installs the 3-file archive runner bundle (`scripts/ap-disk-auto-prune` `0755`,
+/// `scripts/ap-archive` `0755`, `scripts/ap_storage_denylist.py` `0644`) of `to` into
+/// `{AP_LIB_DIR}/archive/rev-<to12>/` and atomically flips `{AP_LIB_DIR}/archive/current` BEFORE
+/// `units()` runs on forward install and rollback (and on `current` sync).
+/// Returns `true` when the bundle is ready (or absent from pre-archive commits), and `false` on
+/// any failure/lock contention/hand-edit so `units()` fails closed for archive-runner units.
+fn archive_scripts(s: &mut impl System, c: &mut Call, base: &str, to: &str) -> bool {
+    c.archive_scripts_ran = true;
+    let archive_root = format!("{}/archive", c.lib_dir);
+    let current_link = format!("{archive_root}/current");
+    let current_path = |n: &str| format!("{current_link}/{n}");
+    let before_map: [Value; 3] = [
+        file_digest(&current_path(ARCHIVE_SCRIPTS[0].0)),
+        file_digest(&current_path(ARCHIVE_SCRIPTS[1].0)),
+        file_digest(&current_path(ARCHIVE_SCRIPTS[2].0)),
+    ];
+    let record_uniform = |c: &mut Call, res: &str| {
+        let out: Vec<Value> = ARCHIVE_SCRIPTS
+            .iter()
+            .enumerate()
+            .map(|(i, (name, _, _))| {
+                let after = file_digest(&current_path(name));
+                json!({"name": name, "before": before_map[i], "after": after, "result": res})
+            })
+            .collect();
+        c.rec["archive_scripts"] = json!(out);
+    };
+    let Some(listed) = git(
+        s,
+        c,
+        &[
+            "ls-tree",
+            to,
+            "--",
+            "scripts/ap-disk-auto-prune",
+            "scripts/ap-archive",
+            "scripts/ap_storage_denylist.py",
+        ],
+    ) else {
+        // Never omit `ls-tree` failures: record explicit `failed` rows for AP_PASS and block units().
+        record_uniform(c, "failed");
+        return false;
+    };
+    let present: [bool; 3] = std::array::from_fn(|i| {
+        let (name, git_mode, _) = ARCHIVE_SCRIPTS[i];
+        let wanted = format!("scripts/{name}");
+        listed.lines().any(|x| {
+            x.split_once('\t').is_some_and(|(meta, p)| {
+                p == wanted && meta.split(' ').take(2).eq([git_mode, "blob"])
+            })
+        })
+    });
+    if present.iter().all(|&p| !p) {
+        return true;
+    }
+    if !present.iter().all(|&p| p) {
+        // Incomplete bundle (1 or 2 files missing): never install a partial bundle; report failure.
+        let out: Vec<Value> = ARCHIVE_SCRIPTS
+            .iter()
+            .enumerate()
+            .map(|(i, (name, _, _))| {
+                let after = file_digest(&current_path(name));
+                let res = if present[i] { "failed" } else { "absent" };
+                json!({"name": name, "before": before_map[i], "after": after, "result": res})
+            })
+            .collect();
+        c.rec["archive_scripts"] = json!(out);
+        return false;
+    }
+    let Some(_lock) = take(&c.install_lock) else {
+        record_uniform(c, "busy");
+        return false;
+    };
+    let mut files: Vec<(&'static str, u32, Vec<u8>)> = Vec::with_capacity(3);
+    for (name, _, fs_mode) in ARCHIVE_SCRIPTS {
+        let wanted = format!("scripts/{name}");
+        let Some(w) = git_bytes(s, c, &["show", &format!("{to}:{wanted}")]) else {
+            record_uniform(c, "failed");
+            return false;
+        };
+        files.push((name, fs_mode, w));
+    }
+    let mut manifest = String::new();
+    for (name, fs_mode, w) in &files {
+        manifest.push_str(&format!("{name} {fs_mode:04o} {}\n", digest(w)));
+    }
+    let bundle_sha = digest(manifest.as_bytes());
+    let rev_name = format!("rev-{}", &bundle_sha[..12]);
+    match std::fs::symlink_metadata(&current_link) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(m) if m.file_type().is_symlink() => {
+            let link_matches = std::fs::read_link(&current_link)
+                .is_ok_and(|t| t == std::path::Path::new(&rev_name));
+            let all_same = link_matches
+                && files.iter().all(|(name, fs_mode, w)| {
+                    let p = current_path(name);
+                    mode_eq(&p, *fs_mode) && std::fs::read(&p).is_ok_and(|b| b == *w)
+                });
+            if all_same {
+                record_uniform(c, "same");
+                return true;
+            }
+            // Check every live file for operator hand-edits before touching anything.
+            for (name, _, w) in &files {
+                let p = current_path(name);
+                let wanted = format!("scripts/{name}");
+                match entry(&p) {
+                    Entry::Absent => {}
+                    Entry::File(b) if b == *w => {}
+                    Entry::File(b) => match had_path(s, c, base, &wanted, &b) {
+                        Some(true) => {}
+                        Some(false) => {
+                            record_uniform(c, "host_differs");
+                            return false;
+                        }
+                        None => {
+                            record_uniform(c, "failed");
+                            return false;
+                        }
+                    },
+                    Entry::Other => {
+                        record_uniform(c, "host_differs");
+                        return false;
+                    }
+                }
+            }
+        }
+        Ok(_) => {
+            // `current` exists but is not a symlink; never clobber an operator file/directory.
+            record_uniform(c, "host_differs");
+            return false;
+        }
+        Err(_) => {
+            record_uniform(c, "failed");
+            return false;
+        }
+    }
+    if !stage_and_swap_archive_bundle(&archive_root, &rev_name, &files) {
+        record_uniform(c, "failed");
+        return false;
+    }
+    record_uniform(c, "written");
+    true
+}
+/// Self-healing retry for `ARCHIVE_UNITS` on `current` sync: once `archive_scripts()` succeeds on
+/// a `current` run, if any `ARCHIVE_UNITS` file carried by `to` is missing or differs from the
+/// host copy (e.g. held back on a prior run due to `busy` or transient failure), deploys those
+/// unit files, reloads systemd, and enables any newly installed timer.
+fn retry_archive_units(s: &mut impl System, c: &mut Call, base: &str, to: &str) {
+    if c.rec.get("archive_scripts").is_none() || !archive_bundle_present_on_disk(&c.lib_dir) {
+        return;
+    }
+    let dir = c.units.clone();
+    let mut rows = vec![];
+    for name in ARCHIVE_UNITS {
+        let wanted_path = format!("deploy/{name}");
+        let Some(listed) = git(s, c, &["ls-tree", to, &wanted_path]) else {
+            continue;
+        };
+        let is_unit_blob = listed.lines().any(|l| {
+            l.split_once('\t').is_some_and(|(meta, p)| {
+                p == wanted_path && meta.split(' ').take(2).eq(["100644", "blob"])
+            })
+        });
+        if !is_unit_blob {
+            continue;
+        }
+        let host = entry(&format!("{dir}/{name}"));
+        let before = match &host {
+            Entry::File(b) => json!(digest(b)),
+            _ => Value::Null,
+        };
+        let new = matches!(host, Entry::Absent);
+        let mut bytes = None;
+        let result = match (git(s, c, &["show", &format!("{to}:{wanted_path}")]), host) {
+            (None, _) => "failed",
+            (Some(w), Entry::File(b)) if w.as_bytes() == b => "same",
+            (Some(w), Entry::Absent) => {
+                bytes = Some(w.into_bytes());
+                "written"
+            }
+            (Some(w), Entry::File(b)) => match had(s, c, base, name, &b) {
+                Some(true) => {
+                    bytes = Some(w.into_bytes());
+                    "written"
+                }
+                Some(false) => "host_differs",
+                None => "failed",
+            },
+            (Some(_), Entry::Other) => "host_differs",
+        };
+        rows.push(Unit {
+            name: name.to_owned(),
+            before,
+            result,
+            enabled: Value::Null,
+            bytes,
+            new,
+        });
+    }
+    if rows.is_empty() || rows.iter().all(|r| r.result == "same") {
+        return;
+    }
+    let mut changed = false;
+    for r in &mut rows {
+        let done = match (r.result, &r.bytes) {
+            ("written", Some(b)) => put(&dir, &r.name, b, 0o644),
+            _ => continue,
+        };
+        changed |= done;
+        if !done {
+            r.result = "failed";
+        }
+    }
+    let reloaded = changed && systemctl(s, &["daemon-reload"]).is_some();
+    if changed && !reloaded {
+        for r in rows.iter_mut().filter(|r| r.result == "written") {
+            r.result = "failed";
+        }
+    } else if reloaded {
+        for r in rows.iter_mut().filter(|r| r.result == "written") {
+            if !r.name.ends_with(".timer") {
+                continue;
+            }
+            if r.new {
+                let started = systemctl(s, &["enable", "--now", &r.name]).is_some();
+                let enabled = systemctl(s, &["is-enabled", &r.name])
+                    .is_some_and(|o| o.trim_end() == "enabled");
+                r.enabled = json!(enabled);
+                if !started || !enabled {
+                    r.result = "failed";
+                }
+            } else {
+                let enabled = systemctl(s, &["is-enabled", &r.name])
+                    .is_some_and(|o| o.trim_end() == "enabled");
+                r.enabled = json!(enabled);
+            }
+        }
+    }
+    let mut out = vec![];
+    for r in rows {
+        let after = file_digest(&format!("{dir}/{}", r.name));
+        out.push(json!({"name": r.name, "before": r.before, "after": after, "result": r.result, "enabled": r.enabled}));
+    }
+    c.rec["units"] = json!(out);
 }
 /// The runners `scripts/ap-adhoc-run`, `scripts/ap-batch-claude` and `scripts/ap-batch-vertex` of
 /// `to` on the host, from `base` (R77, R78): the record's `scripts`. It sets no code and changes
@@ -6036,6 +6451,29 @@ fn collect_pass_members(rec: &Value, is_rollback: bool) -> Vec<PassMember> {
         }
     }
 
+    if let Some(archive_rows) = rec.get("archive_scripts").and_then(Value::as_array) {
+        for row in archive_rows {
+            let name = match row["name"].as_str().unwrap_or("") {
+                "ap-disk-auto-prune" => "ap-disk-auto-prune",
+                "ap-archive" => "ap-archive",
+                "ap_storage_denylist.py" => "ap_storage_denylist.py",
+                _ => "unknown",
+            };
+            let res = row["result"].as_str().unwrap_or("failed");
+            let mr = match res {
+                "same" | "written" => "ok",
+                "busy" => "skipped",
+                _ => "failed",
+            };
+            members.push(PassMember {
+                member: format!("archive_scripts:{name}"),
+                member_result: mr,
+                reason_code: res.to_owned(),
+                detail: String::new(),
+            });
+        }
+    }
+
     if let Some(bs) = rec.get("backup_script").and_then(Value::as_object) {
         let res = bs.get("result").and_then(Value::as_str).unwrap_or("failed");
         let mr = match res {
@@ -6225,6 +6663,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
         scripts_at: None,
         install_lock: var(&env, "AP_INSTALL_LOCK", "/run/lock/ap-install.lock"),
         lib_dir: var(&env, "AP_LIB_DIR", "/usr/local/lib/agent-platform"),
+        archive_scripts_ran: false,
         ci_override_word: None,
         env,
     };
@@ -6319,6 +6758,12 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
         c.rec["etc"] = configuration(s, &mut c);
     }
     if ended && let Some((base, to)) = c.scripts_at.clone() {
+        if !c.archive_scripts_ran {
+            let ready = archive_scripts(s, &mut c, &base, &to);
+            if ready && r.get("rollback").is_none() {
+                retry_archive_units(s, &mut c, &base, &to);
+            }
+        }
         scripts(s, &mut c, &base, &to);
         backup_script(s, &mut c, &base, &to);
     }
@@ -6533,6 +6978,7 @@ mod pg_ddl_tests {
             scripts_at: None,
             install_lock: "/tmp/ilock".into(),
             lib_dir: "/tmp/lib".into(),
+            archive_scripts_ran: false,
             ci_override_word: None,
         }
     }
@@ -7558,7 +8004,7 @@ mod pg_ddl_tests {
             ]),
         };
 
-        let code = units(&mut s, &mut c, "base", "to", false);
+        let code = units(&mut s, &mut c, "base", "to", false, true);
         let _ = std::fs::remove_dir_all(&tmp);
         assert!(code.is_null(), "unexpected units code: {code}");
         let sc: Vec<Vec<String>> = s
@@ -7615,7 +8061,7 @@ mod pg_ddl_tests {
             files_base: BTreeMap::from([("ap-watch.timer".to_owned(), old_watch.to_owned())]),
             files_to: BTreeMap::from([("ap-watch.timer".to_owned(), new_watch.to_owned())]),
         };
-        let code = units(&mut s, &mut c, "base", "to", false);
+        let code = units(&mut s, &mut c, "base", "to", false, true);
         let _ = std::fs::remove_dir_all(&tmp);
         assert!(
             code.is_null(),
@@ -7628,5 +8074,73 @@ mod pg_ddl_tests {
             "changed disabled timer must never be re-enabled"
         );
         assert_eq!(c.rec["units"][0]["enabled"], false);
+    }
+
+    #[test]
+    fn archive_bundle_second_file_write_failure_preserves_previous_current_intact() {
+        let tmp = format!(
+            "/tmp/archive-bundle-atomic-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+        let root = format!("{tmp}/archive");
+        let v1 = vec![
+            ("ap-disk-auto-prune", 0o755, b"v1-prune".to_vec()),
+            ("ap-archive", 0o755, b"v1-archive".to_vec()),
+            ("ap_storage_denylist.py", 0o644, b"v1-denylist".to_vec()),
+        ];
+        assert!(stage_and_swap_archive_bundle(
+            &root,
+            "rev-111111111111",
+            &v1
+        ));
+        assert_eq!(
+            std::fs::read_link(format!("{root}/current")).unwrap(),
+            std::path::PathBuf::from("rev-111111111111")
+        );
+
+        // Simulate a failure on the 2nd file write (missing subdirectory inside stage dir).
+        let v2_failing = vec![
+            ("ap-disk-auto-prune", 0o755, b"v2-prune".to_vec()),
+            ("missing-dir/ap-archive", 0o755, b"v2-archive".to_vec()),
+            ("ap_storage_denylist.py", 0o644, b"v2-denylist".to_vec()),
+        ];
+        assert!(!stage_and_swap_archive_bundle(
+            &root,
+            "rev-222222222222",
+            &v2_failing
+        ));
+        // Previous `current` symlink and all 3 v1 files must remain untouched, with zero staging leftovers.
+        assert_eq!(
+            std::fs::read_link(format!("{root}/current")).unwrap(),
+            std::path::PathBuf::from("rev-111111111111")
+        );
+        assert_eq!(
+            std::fs::read(format!("{root}/current/ap-disk-auto-prune")).unwrap(),
+            b"v1-prune"
+        );
+        assert_eq!(
+            std::fs::read(format!("{root}/current/ap-archive")).unwrap(),
+            b"v1-archive"
+        );
+        assert_eq!(
+            std::fs::read(format!("{root}/current/ap_storage_denylist.py")).unwrap(),
+            b"v1-denylist"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with(".stage-") || n.starts_with(".current.link."))
+            })
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "leftover staging files: {leftovers:?}"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

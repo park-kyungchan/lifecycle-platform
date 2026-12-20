@@ -8234,7 +8234,14 @@ mod tests {
 
     #[test]
     fn no_wait_lock_contention_returns_75_and_lock_busy() {
-        let dir = std::env::temp_dir().join(format!("ap-check-lock75-{}", std::process::id()));
+        let _launch = crate::host::LAUNCH
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "ap-check-lock75-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let lock_path = dir.join("build.lock");
@@ -8245,6 +8252,8 @@ mod tests {
         assert!(!err.started);
         assert_eq!(err.lock_wait, Some(0.0));
         assert_eq!(err.reason_override, Some("lock_busy"));
+        // Explicit LOCK_UN releases the shared OFD lock immediately even if a sibling thread forked.
+        rustix::fs::flock(&held, rustix::fs::FlockOperation::Unlock).unwrap();
         drop(held);
         assert!(try_lock_no_wait(lock_path.to_str().unwrap()).is_ok());
         let _ = fs::remove_dir_all(&dir);

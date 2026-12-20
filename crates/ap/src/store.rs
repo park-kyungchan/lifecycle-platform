@@ -1031,10 +1031,33 @@ pub fn criteria_logged(
     store: Option<&str>,
     key: &str,
 ) -> Result<Vec<String>, Failure> {
+    criteria_logged_matching(s, store, key, None)
+}
+/// Like `criteria_logged`, restricted to the criterion keys in `needed`, breaking out of the
+/// `ont log` pagination loop as soon as every needed key has been seen.
+pub fn criteria_logged_subset(
+    s: &mut impl System,
+    store: Option<&str>,
+    key: &str,
+    needed: &std::collections::HashSet<String>,
+) -> Result<Vec<String>, Failure> {
+    if needed.is_empty() {
+        return Ok(vec![]);
+    }
+    criteria_logged_matching(s, store, key, Some(needed))
+}
+fn criteria_logged_matching(
+    s: &mut impl System,
+    store: Option<&str>,
+    key: &str,
+    needed: Option<&std::collections::HashSet<String>>,
+) -> Result<Vec<String>, Failure> {
+    let limit = if needed.is_some() { 1000 } else { 200 };
     let mut q = json!({"action_type": "add_criterion", "outcome": "applied", "parameters": true,
-        "limit": 200});
+        "limit": limit});
     let mut newest_first = vec![];
-    loop {
+    let mut seen = needed.map(|n| std::collections::HashSet::with_capacity(n.len()));
+    'pages: loop {
         let v = call(s, store, &["log"], &q)?;
         let r = &v["result"];
         let unreadable = || error("store_answer_unreadable", "log");
@@ -1045,7 +1068,16 @@ pub fn criteria_logged(
             for e in row["edits"].as_array().into_iter().flatten() {
                 let made = e["change"] == "initial" && e["id"]["object_type"] == "criterion";
                 if let Some(k) = e["id"]["native_key"].as_str().filter(|_| made) {
-                    newest_first.push(k.to_owned());
+                    if let (Some(need), Some(found)) = (needed, seen.as_mut()) {
+                        if need.contains(k) && found.insert(k.to_owned()) {
+                            newest_first.push(k.to_owned());
+                            if found.len() == need.len() {
+                                break 'pages;
+                            }
+                        }
+                    } else {
+                        newest_first.push(k.to_owned());
+                    }
                 }
             }
         }

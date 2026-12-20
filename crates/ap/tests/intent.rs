@@ -1892,6 +1892,149 @@ fn r18_show_prints_the_criteria_of_a_draft_in_the_order_it_listed_them() {
     );
 }
 
+// spec: specs/ap/intent.md#R18
+#[test]
+fn r18_show_skips_log_for_zero_or_one_criterion_and_preserves_unlogged_before_logged() {
+    let keys = |v: &Value| {
+        v["criteria"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["criterion"].clone())
+            .collect::<Vec<_>>()
+    };
+    // 0 criteria: zero `ont log` calls.
+    let mut f = F::new();
+    f.put(
+        "widget-report",
+        json!({"object_type": "intent", "status": "draft", "outcome": "O", "first_user": "U"}),
+    );
+    f.calls.clear();
+    let v = show(&mut f);
+    assert!(keys(&v).is_empty());
+    assert_eq!(f.calls.iter().filter(|c| c.0[0] == "log").count(), 0);
+
+    // 1 criterion: zero `ont log` calls.
+    f.put(
+        "k-only",
+        json!({"object_type": "criterion", "intent": oid("intent", "widget-report"),
+            "statement": "One.", "check": "c1", "state": "open", "added_at": "2026-11-17T12:00:01Z"}),
+    );
+    f.calls.clear();
+    let v = show(&mut f);
+    assert_eq!(keys(&v), [json!("k-only")]);
+    assert_eq!(f.calls.iter().filter(|c| c.0[0] == "log").count(), 0);
+
+    // R18 contract: an unlogged criterion with a LATER distinct `added_at` MUST still sort ahead
+    // of a logged criterion with an earlier `added_at`.
+    let mut f = F::new();
+    f.keys = vec!["c-logged"];
+    f.now = "2026-11-17T12:00:01Z".into();
+    run(
+        &mut f,
+        &with(
+            draft(),
+            json!({"criteria": [{"statement": "Logged.", "check": "c1"}]}),
+        ),
+    );
+    // Inject an unlogged criterion with a strictly later distinct timestamp.
+    f.put(
+        "c-unlogged",
+        json!({"object_type": "criterion", "intent": oid("intent", "widget-report"),
+            "statement": "Unlogged.", "check": "c2", "state": "open", "added_at": "2026-11-17T12:00:02Z"}),
+    );
+    f.calls.clear();
+    let v = show(&mut f);
+    assert_eq!(
+        keys(&v),
+        [json!("c-unlogged"), json!("c-logged")],
+        "R18 requires unlogged criteria ahead of logged criteria even with distinct timestamps"
+    );
+}
+
+// spec: specs/ap/intent.md#R18
+#[test]
+fn r18_show_breaks_early_once_all_criteria_found_without_reading_trailing_log_pages() {
+    let mut f = F::new();
+    // Seed 5 older unrelated `add_criterion` log rows that sit on trailing pages.
+    for i in 0..5 {
+        f.rows.push(json!({
+            "action_type": "add_criterion",
+            "outcome": "applied",
+            "parameters": {"intent": oid("intent", "other-intent")},
+            "edits": [{"change": "initial", "id": oid("criterion", &format!("old-{i}"))}]
+        }));
+    }
+    // Draft with one early criterion at 12:00:01Z, then two tied at 12:00:02Z (`k-zz`, `k-aa`),
+    // then one later distinct criterion at 12:00:03Z (`c-late`).
+    f.keys = vec!["c-early", "k-zz", "k-aa", "c-late"];
+    f.now = "2026-11-17T12:00:01Z".into();
+    run(
+        &mut f,
+        &with(
+            draft(),
+            json!({"criteria": [{"statement": "Early.", "check": "c0"}]}),
+        ),
+    );
+    f.now = "2026-11-17T12:00:02Z".into();
+    run(
+        &mut f,
+        &with(
+            writer("criterion", "t1"),
+            json!({"do": "add", "intent": "widget-report", "statement": "Tie1.", "check": "c1"}),
+        ),
+    );
+    run(
+        &mut f,
+        &with(
+            writer("criterion", "t2"),
+            json!({"do": "add", "intent": "widget-report", "statement": "Tie2.", "check": "c2"}),
+        ),
+    );
+    f.now = "2026-11-17T12:00:03Z".into();
+    run(
+        &mut f,
+        &with(
+            writer("criterion", "t3"),
+            json!({"do": "add", "intent": "widget-report", "statement": "Late.", "check": "c3"}),
+        ),
+    );
+
+    // Total log rows = 5 older + 4 of widget-report = 9 pages when page = 1.
+    // Newest-first pages: [c-late], [k-aa], [k-zz], [c-early], [old-4..old-0].
+    // Must stop after page 4 once all 4 criteria are found, without scanning pages 5..9!
+    f.page = 1;
+    f.calls.clear();
+    let v = show(&mut f);
+    let got: Vec<Value> = v["criteria"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["criterion"].clone())
+        .collect();
+    assert_eq!(
+        got,
+        [
+            json!("c-early"),
+            json!("k-zz"),
+            json!("k-aa"),
+            json!("c-late")
+        ]
+    );
+    let log_calls: Vec<&Value> = f
+        .calls
+        .iter()
+        .filter(|c| c.0[0] == "log")
+        .map(|c| &c.1)
+        .collect();
+    assert_eq!(
+        log_calls.len(),
+        4,
+        "must stop paging ont log as soon as all intent criteria are found"
+    );
+    assert_eq!(log_calls[0]["limit"], 1000);
+}
+
 // spec: specs/ap/intent.md#R19
 #[test]
 fn r19_show_answers_the_intent_as_stored_and_how_it_was_confirmed() {

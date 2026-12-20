@@ -1,6 +1,6 @@
 # Ontology work store
 
-Backends: PG17 (`work`, `corpus`) and `/var/lib/ontology-platform/ont/v2/` (`academy_memory.sqlite`, `backup/`; via `ont` only). Roles: `deploy/roles.json` (`specs/ap/roles.md`).
+Backends: PG17 (`work`, `corpus`) and `/var/lib/ontology-platform/ont/v2/` (`academy_memory.sqlite`, `backup/`; via `ont` only; note: `academy_memory.sqlite` is currently stranded behind PG17 `backend.json` — finding `academy-memory-stranded-by-pg-backend-json` — until multi-domain routing is split). Roles: `deploy/roles.json` (`specs/ap/roles.md`).
 
 ## 1. Roles
 

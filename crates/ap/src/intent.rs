@@ -1480,9 +1480,23 @@ fn show(s: &mut impl System, store: Option<&str>, r: &Value) -> Result<Value, Fa
     let intent = at(store::get(s, store, "intent", key), "intent")?;
     let v = intent.ok_or_else(|| error("unknown_intent", "intent"))?;
     let mut v = store::intent_shown(s, store, key, v)?;
-    // `added_at` is equal to the second for the criteria of one `draft` and their keys are hashes:
-    // the order of the draft is the order the log gives their creation.
-    let logged = at(store::criteria_logged(s, store, key), "criteria")?;
+    let needed: std::collections::HashSet<String> = v["criteria"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c["criterion"].as_str().map(str::to_owned))
+        .collect();
+    // 0 or 1 criteria has only one order, so R18 needs no `ont log` scan.
+    if needed.len() <= 1 {
+        return Ok(v);
+    }
+    // `added_at` is equal to the second for the criteria of one `draft` and their keys are hashes,
+    // and R18 places any criterion absent from the log ahead of logged ones: read `ont log` with
+    // early exit as soon as every criterion key of this intent has been found.
+    let logged = at(
+        store::criteria_logged_subset(s, store, key, &needed),
+        "criteria",
+    )?;
     let place = |c: &Value| logged.iter().position(|k| c["criterion"] == *k);
     if let Some(list) = v["criteria"].as_array_mut() {
         // Stable: a criterion the log does not hold keeps its place, ahead of the logged ones.

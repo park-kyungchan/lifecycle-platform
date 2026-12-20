@@ -41,7 +41,7 @@ Workspace root: `/root/workspace` (`AP_WORKSPACE_ROOT` overrides in `ap`). Main 
 - Timers/daemons: `ap-deliver.timer`, `ap-watch.timer`, `ap-work.timer`, `ap-orchestrate.timer`, `ap-measure-sessions.timer`, `ont-backup.timer`, `ont-serve.service`.
 - Installed instructions/delivery: `/root/.agents/`, `/etc/agent-platform/deliver.json`, `/var/lib/agent-platform/deliver/`, `/var/lib/agent-platform/build.lock`.
 - Academy MCP: `/root/.local/share/academy-mcp-host-20261106/release.json`.
-- External tools: `/root/workspace/tools/` (`rea`, `ghidra_12.1.4_PUBLIC`), `/root/workspace/external/` (pinned read-only), design corpus `/root/workspace/external/reference-docs/` (`OFFICIAL-DOCS.md` section 4). Static analysis only when named by task; building/registering needs task authority; dynamic attach/capture needs explicit user word each time.
+- External tools: `/root/workspace/tools/` (`rea`, `ghidra_12.2_PUBLIC`), `/root/workspace/external/` (pinned read-only), design corpus `/root/workspace/external/reference-docs/` (`OFFICIAL-DOCS.md` section 4). Static analysis only when named by task; building/registering needs task authority; dynamic attach/capture needs explicit user word each time.
 
 ## 5. Searching
 
