@@ -18,23 +18,43 @@ import ast
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
+import secrets
 import subprocess
 import sys
 from typing import Any
 
 VALID_AXES = ("config-consumer", "mutator-detector", "spec-runtime", "metric-validity")
 VALID_DISMISS_REASONS = ("false-positive", "by-design", "wontfix", "duplicate")
-ALLOWED_CLOSING_ROLES = frozenset({"lead", "human", "owner"})
+ALLOWED_CLOSING_ROLES = frozenset({"lead", "human"})
 SLICE_HEADROOM_BYTES = 4096
 DEFAULT_MAX_FINDINGS = 3
 DEFAULT_MIN_CONFIDENCE = 0.80
 MAX_ONT_PAGES = 20
 DEFAULT_ONT_LIMIT = 1000
 MAX_DISMISSAL_BLOCK_BYTES = 16 * 1024
-DEFAULT_MAX_AGY_PROMPT_BYTES = 120 * 1024
 SUBPROCESS_TIMEOUT_SECS = 30
+
+STOPPING_RULES_SCHEMA: dict[str, Any] = {
+    "walk_precision_threshold": 0.40,
+    "walk_min_sample_size": 12,
+    "kill_switch_days": 60,
+    "kill_switch_min_accepted": 1,
+}
+
+AUDIT_METRICS_SCHEMA: dict[str, Any] = {
+    "cost_proxy_formula": "prompt_bytes + output_bytes",
+    "finding_id_format": "rsi:<axis>:<trace_id>:<n>",
+    "acceptance_query": {
+        "tool": "ont search",
+        "object_type": "finding",
+        "client_post_filter": "exact_native_key_match",
+        "exclude_trailer": "RSI-DISMISS:",
+    },
+    "stopping_rules": STOPPING_RULES_SCHEMA,
+}
 
 HEX40_RE = re.compile(r"^[0-9a-f]{40}\Z")
 SAFE_PATH_RE = re.compile(r"^[A-Za-z0-9_./-]+\Z")
@@ -92,15 +112,15 @@ def compute_claim_hash(
 
 
 def is_safe_repo_path(path: str) -> bool:
-    """Reject traversal, NUL, leading '-', absolute paths, backslashes, and unsafe chars."""
+    """Reject traversal ('..' anywhere), NUL, leading '-', absolute paths, backslashes, and unsafe chars."""
     if not isinstance(path, str) or not path:
         return False
-    if "\x00" in path or path.startswith("-") or path.startswith("/") or "\\" in path:
+    if "\x00" in path or ".." in path or path.startswith("-") or path.startswith("/") or "\\" in path:
         return False
     if not SAFE_PATH_RE.fullmatch(path):
         return False
     parts = path.split("/")
-    if any(part in ("", ".", "..") for part in parts):
+    if any(part in ("", ".") for part in parts):
         return False
     return True
 
@@ -264,35 +284,44 @@ def load_canonical_preamble_and_budget(
         )
     spec_preamble = match.group(1).rstrip("\n")
 
-    max_prompt_bytes = DEFAULT_MAX_AGY_PROMPT_BYTES
     adhoc_path = "scripts/ap-adhoc-run"
-    if adhoc_path in tree_paths:
-        adhoc_src = git_show_blob(repo, scanned_rev, adhoc_path).decode("utf-8")
-        try:
-            tree = ast.parse(adhoc_src, filename=adhoc_path)
-        except SyntaxError as exc:
-            raise AuditError("adhoc_parse_failed", f"cannot parse {adhoc_path}: {exc}") from exc
-        found_preamble: str | None = None
-        for node in tree.body:
-            if isinstance(node, ast.Assign):
-                for target in node.targets:
-                    if isinstance(target, ast.Name) and target.id == "ADVERSARIAL_PREAMBLE_V1":
-                        if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
-                            found_preamble = node.value.value.rstrip("\n")
-                    elif isinstance(target, ast.Name) and target.id == "MAX_AGY_PROMPT_BYTES":
-                        val = _eval_int_expr(node.value)
-                        if val is not None and val > 0:
-                            max_prompt_bytes = val
-        if found_preamble is None:
-            raise AuditError(
-                "preamble_drift",
-                f"ADVERSARIAL_PREAMBLE_V1 missing from {adhoc_path} at {scanned_rev}",
-            )
-        if found_preamble != spec_preamble:
-            raise AuditError(
-                "preamble_drift",
-                f"ADVERSARIAL_PREAMBLE_V1 in {adhoc_path} diverges from {spec_path} at {scanned_rev}",
-            )
+    if adhoc_path not in tree_paths:
+        raise AuditError(
+            "preamble_source_missing",
+            f"{adhoc_path} missing at {scanned_rev}",
+        )
+    adhoc_src = git_show_blob(repo, scanned_rev, adhoc_path).decode("utf-8")
+    try:
+        tree = ast.parse(adhoc_src, filename=adhoc_path)
+    except SyntaxError as exc:
+        raise AuditError("adhoc_parse_failed", f"cannot parse {adhoc_path}: {exc}") from exc
+    found_preamble: str | None = None
+    max_prompt_bytes: int | None = None
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == "ADVERSARIAL_PREAMBLE_V1":
+                    if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                        found_preamble = node.value.value.rstrip("\n")
+                elif isinstance(target, ast.Name) and target.id == "MAX_AGY_PROMPT_BYTES":
+                    val = _eval_int_expr(node.value)
+                    if val is not None and val > 0:
+                        max_prompt_bytes = val
+    if found_preamble is None:
+        raise AuditError(
+            "preamble_drift",
+            f"ADVERSARIAL_PREAMBLE_V1 missing from {adhoc_path} at {scanned_rev}",
+        )
+    if found_preamble != spec_preamble:
+        raise AuditError(
+            "preamble_drift",
+            f"ADVERSARIAL_PREAMBLE_V1 in {adhoc_path} diverges from {spec_path} at {scanned_rev}",
+        )
+    if max_prompt_bytes is None:
+        raise AuditError(
+            "budget_source_missing",
+            f"MAX_AGY_PROMPT_BYTES missing or unparseable in {adhoc_path} at {scanned_rev}",
+        )
 
     sha = hashlib.sha256(spec_preamble.encode("utf-8")).hexdigest()
     return spec_preamble, sha, max_prompt_bytes
@@ -327,7 +356,10 @@ def _run_ont(ont_bin: str, subcmd: str, payload: dict[str, Any]) -> dict[str, An
 
 
 def _closing_actor_is_lead_or_human(
-    ont_bin: str, source_revision: str, finding_id: str, cache: dict[str, dict[str, Any] | None]
+    ont_bin: str,
+    source_revision: str,
+    expected_id: dict[str, Any],
+    cache: dict[str, dict[str, Any] | None],
 ) -> bool:
     """Verify via `ont log` that `source_revision` is an applied close_finding by Lead/human."""
     if not source_revision or not isinstance(source_revision, str):
@@ -363,11 +395,7 @@ def _closing_actor_is_lead_or_human(
         if not isinstance(edit, dict):
             continue
         eid = edit.get("id")
-        if (
-            isinstance(eid, dict)
-            and eid.get("object_type") == "finding"
-            and eid.get("native_key") == finding_id
-        ):
+        if isinstance(eid, dict) and eid == expected_id:
             return True
     return False
 
@@ -441,7 +469,7 @@ def load_dismissal_memory(
             continue
 
         source_revision = head.get("source_revision")
-        if not _closing_actor_is_lead_or_human(ont_bin, str(source_revision or ""), finding_id, log_cache):
+        if not _closing_actor_is_lead_or_human(ont_bin, str(source_revision or ""), obj_id, log_cache):
             rejected_untrusted_actor += len(trailers)
             continue
 
@@ -557,6 +585,27 @@ def _pack_file_entry(
     }
 
 
+def _extract_metrics_schema_slice(raw: bytes) -> bytes:
+    """Extract STOPPING_RULES_SCHEMA and AUDIT_METRICS_SCHEMA definitions verbatim from source."""
+    text = raw.decode("utf-8", "replace")
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return b""
+    lines = text.splitlines(keepends=True)
+    parts: list[str] = []
+    wanted = ("STOPPING_RULES_SCHEMA", "AUDIT_METRICS_SCHEMA")
+    for node in tree.body:
+        name: str | None = None
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            name = node.target.id
+        elif isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            name = node.targets[0].id
+        if name in wanted and node.lineno is not None and node.end_lineno is not None:
+            parts.append("".join(lines[node.lineno - 1 : node.end_lineno]))
+    return "\n".join(parts).encode("utf-8")
+
+
 def _collect_axis_slices(
     repo: Path, scanned_rev: str, axis: str, tree_paths: list[str]
 ) -> tuple[list[dict[str, Any]], bytes]:
@@ -593,12 +642,11 @@ def _collect_axis_slices(
         )
         if "crates/ap/src/deliver.rs" in tree_set:
             raw = git_show_blob(repo, scanned_rev, "crates/ap/src/deliver.rs")
-            extracted, trunc = _extract_matching_lines(raw, DELIVER_LIFECYCLE_RE, max_bytes=24 * 1024)
+            extracted, trunc = _extract_matching_lines(raw, DELIVER_LIFECYCLE_RE, max_bytes=20 * 1024)
             add_slice("crates/ap/src/deliver.rs", "extract", extracted, trunc)
         if "crates/ap/src/watch/detect.rs" in tree_set:
-            raw = git_show_blob(repo, scanned_rev, "crates/ap/src/watch/detect.rs")
-            extracted, trunc = _extract_matching_lines(raw, WATCH_EXTRACT_RE, max_bytes=24 * 1024)
-            add_slice("crates/ap/src/watch/detect.rs", "extract", extracted, trunc)
+            # Full file preserves complete TIMERS array elements and SqliteOnly gating.
+            add_slice("crates/ap/src/watch/detect.rs", "full", git_show_blob(repo, scanned_rev, "crates/ap/src/watch/detect.rs"))
         if "crates/ap/src/watch/drift.rs" in tree_set:
             add_slice("crates/ap/src/watch/drift.rs", "full", git_show_blob(repo, scanned_rev, "crates/ap/src/watch/drift.rs"))
 
@@ -642,15 +690,16 @@ def _collect_axis_slices(
                 git_show_blob(repo, scanned_rev, "crates/ap/src/watch/checks.rs"),
             )
         if "crates/ap/src/watch/detect.rs" in tree_set:
-            raw = git_show_blob(repo, scanned_rev, "crates/ap/src/watch/detect.rs")
-            extracted, trunc_d = _extract_matching_lines(raw, WATCH_EXTRACT_RE, max_bytes=24 * 1024)
-            add_slice("crates/ap/src/watch/detect.rs", "extract", extracted, trunc_d)
+            # Full file preserves complete threshold constants and TIMERS array elements.
+            add_slice(
+                "crates/ap/src/watch/detect.rs",
+                "full",
+                git_show_blob(repo, scanned_rev, "crates/ap/src/watch/detect.rs"),
+            )
         if "scripts/ap-rsi-seam-audit" in tree_set:
             raw = git_show_blob(repo, scanned_rev, "scripts/ap-rsi-seam-audit")
-            extracted, trunc_s = _extract_matching_lines(
-                raw, re.compile(r"^(?:VALID_|MAX_|DEFAULT_|SLICE_|def |class )"), max_bytes=16 * 1024
-            )
-            add_slice("scripts/ap-rsi-seam-audit", "extract", extracted, trunc_s)
+            schema_slice = _extract_metrics_schema_slice(raw)
+            add_slice("scripts/ap-rsi-seam-audit", "schema", schema_slice, False)
 
     else:
         raise AuditError("invalid_axis", f"unknown axis: {axis}")
@@ -734,14 +783,13 @@ def run_seam_scan(
         )
 
     now = datetime.now(timezone.utc)
-    ts = now.strftime("%Y%m%dT%H%M%SZ")
-    trace_id = hashlib.sha256(f"{axis}:{scanned_rev}:{ts}".encode("utf-8")).hexdigest()[:12]
+    ts = now.strftime("%Y%m%dT%H%M%S%fZ")
+    nonce = secrets.token_hex(4)
+    trace_id = hashlib.sha256(f"{axis}:{scanned_rev}:{ts}:{nonce}".encode("utf-8")).hexdigest()[:12]
     finding_id_prefix = f"rsi:{axis}:{trace_id}:"
 
-    planned_cmd = (
-        f"ap-adhoc-run --lane execution_order --role rsi_seam_scan --task review "
-        f"--max-findings {max_findings} --min-confidence {min_confidence:.2f}"
-    )
+    # Strict parity with scripts/ap-adhoc-run CLI flags (no unsupported options).
+    planned_cmd = "ap-adhoc-run --lane execution_order --role rsi_seam_scan --task review"
 
     artifact: dict[str, Any] = {
         "schema_version": 1,
@@ -769,25 +817,27 @@ def run_seam_scan(
         "finding_id_prefix": finding_id_prefix,
         "findings": [],
         "planned_command_template": planned_cmd,
+        "planned_scan_params": {
+            "max_findings": max_findings,
+            "min_confidence": min_confidence,
+        },
         "acceptance_query": {
-            "tool": "ont search",
-            "object_type": "finding",
-            "client_post_filter": "exact_native_key_match",
+            **AUDIT_METRICS_SCHEMA["acceptance_query"],
             "prefix": finding_id_prefix,
-            "exclude_trailer": "RSI-DISMISS:",
         },
-        "stopping_rules": {
-            "walk_precision_threshold": 0.40,
-            "walk_min_sample_size": 12,
-            "kill_switch_days": 60,
-            "kill_switch_min_accepted": 1,
-        },
+        "stopping_rules": dict(STOPPING_RULES_SCHEMA),
     }
 
     if runs_dir is not None:
         runs_dir.mkdir(parents=True, exist_ok=True)
-        out_path = runs_dir / f"rsi-seam-{axis}-{ts}.json"
-        out_path.write_text(json.dumps(artifact, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        out_path = runs_dir / f"rsi-seam-{axis}-{ts}-{nonce}.json"
+        payload = (json.dumps(artifact, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        try:
+            fd = os.open(str(out_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        except FileExistsError as exc:
+            raise AuditError("artifact_exists", f"refusing to overwrite {out_path}") from exc
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(payload)
         artifact["artifact_path"] = str(out_path)
 
     return artifact

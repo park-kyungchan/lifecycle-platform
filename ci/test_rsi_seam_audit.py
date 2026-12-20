@@ -279,12 +279,58 @@ class RsiSeamAuditTest(unittest.TestCase):
             self.assertLessEqual(art["prompt_bytes"], art["max_agy_prompt_bytes"])
             self.assertTrue(art["finding_id_prefix"].startswith(f"rsi:{axis}:"))
             self.assertEqual(art["findings"], [])
-            self.assertIn("--lane execution_order --role rsi_seam_scan --task review", art["planned_command_template"])
+            self.assertEqual(
+                art["planned_command_template"],
+                "ap-adhoc-run --lane execution_order --role rsi_seam_scan --task review",
+            )
+            self.assertNotIn("--max-findings", art["planned_command_template"])
+            self.assertNotIn("--min-confidence", art["planned_command_template"])
             self.assertNotIn("--target-artifact", art["planned_command_template"])
             self.assertNotIn("--author-family", art["planned_command_template"])
+            self.assertEqual(art["planned_scan_params"], {"max_findings": 3, "min_confidence": 0.8})
             self.assertEqual(art["dismissal_store_status"], "ont_unavailable")
             self.assertEqual(art["stopping_rules"]["walk_min_sample_size"], 12)
             self.assertTrue(Path(art["artifact_path"]).is_file())
+
+    # spec: specs/ap/rsi.md#R4
+    def test_axis_slices_include_timers_body_and_metrics_schema(self) -> None:
+        rev = self.mod.resolve_scanned_rev(ROOT)
+        tree_paths = self.mod.git_list_tree(ROOT, rev)
+        _, mut_bytes = self.mod._collect_axis_slices(ROOT, rev, "mutator-detector", tree_paths)
+        self.assertIn(b'("ap-deliver", 600)', mut_bytes)
+        self.assertIn(b"StoreBackend::Pg", mut_bytes)
+        # Verify the actual committed/current schema extractor captures STOPPING_RULES_SCHEMA.
+        schema_bytes = self.mod._extract_metrics_schema_slice(SCRIPT.read_bytes())
+        self.assertIn(b"STOPPING_RULES_SCHEMA", schema_bytes)
+        self.assertIn(b"AUDIT_METRICS_SCHEMA", schema_bytes)
+        self.assertIn(b"walk_min_sample_size", schema_bytes)
+        self.assertIn(b"cost_proxy_formula", schema_bytes)
+
+    # spec: specs/ap/rsi.md#R4
+    def test_repeat_dry_runs_generate_unique_trace_and_artifact_paths(self) -> None:
+        runs_dir = self.t / "repeat-runs"
+        art1 = self.mod.run_seam_scan(
+            repo=ROOT,
+            axis="config-consumer",
+            dry_run=True,
+            runs_dir=runs_dir,
+            max_findings=3,
+            min_confidence=0.80,
+            ont_bin=str(self.t / "missing-ont"),
+        )
+        art2 = self.mod.run_seam_scan(
+            repo=ROOT,
+            axis="config-consumer",
+            dry_run=True,
+            runs_dir=runs_dir,
+            max_findings=3,
+            min_confidence=0.80,
+            ont_bin=str(self.t / "missing-ont"),
+        )
+        self.assertNotEqual(art1["trace_id"], art2["trace_id"])
+        self.assertNotEqual(art1["artifact_path"], art2["artifact_path"])
+        self.assertTrue(Path(art1["artifact_path"]).is_file())
+        self.assertTrue(Path(art2["artifact_path"]).is_file())
 
     # spec: specs/ap/rsi.md#R3
     def test_dirty_working_tree_ignored_committed_blob_only(self) -> None:
@@ -463,6 +509,23 @@ class RsiSeamAuditTest(unittest.TestCase):
             f"counterpart={FIXED_CLAIM_COUNTERPART} "
             f"claim=9999999999999999 reason=by-design"
         )
+        # Closed with disallowed 'owner' role (R3 permits Lead/human only) must fail closed.
+        owner_trailer = (
+            f"RSI-DISMISS: axis=config-consumer "
+            f"anchor={FIXED_CLAIM_ANCHOR}@{head_rev} "
+            f"counterpart={FIXED_CLAIM_COUNTERPART} "
+            f"claim=aaaaaaaaaaaaaaaa reason=by-design"
+        )
+        # Closed with mismatched edit namespace must fail closed (NB2 full Id equality).
+        badns_trailer = (
+            f"RSI-DISMISS: axis=config-consumer "
+            f"anchor={FIXED_CLAIM_ANCHOR}@{head_rev} "
+            f"counterpart={FIXED_CLAIM_COUNTERPART} "
+            f"claim=bbbbbbbbbbbbbbbb reason=by-design"
+        )
+
+        bad_ns_row = _make_log_row("act-rq-13", "f-badns", role="lead")
+        bad_ns_row["edits"][0]["id"]["namespace"] = {"account": "other", "instance": "vps://other"}
 
         findings = [
             _make_finding("f-active", reason=f"INJECTED_FREE_TEXT_SHOULD_NOT_APPEAR\n{active_trailer}", source_revision="act-rq-1"),
@@ -476,6 +539,8 @@ class RsiSeamAuditTest(unittest.TestCase):
             _make_finding("f-open", state="open", reason=open_trailer, source_revision="act-rq-9"),
             _make_finding("f-watch", reason=watch_trailer, source_revision="act-rq-10"),
             _make_finding("f-norole", reason=norole_trailer, source_revision="act-rq-11"),
+            _make_finding("f-owner", reason=owner_trailer, source_revision="act-rq-12"),
+            _make_finding("f-badns", reason=badns_trailer, source_revision="act-rq-13"),
         ]
         log_rows = {
             "act-rq-1": _make_log_row("act-rq-1", "f-active", role="lead"),
@@ -489,6 +554,8 @@ class RsiSeamAuditTest(unittest.TestCase):
             "act-rq-9": _make_log_row("act-rq-9", "f-open", role="lead"),
             "act-rq-10": _make_log_row("act-rq-10", "f-watch", role="watch"),
             "act-rq-11": _make_log_row("act-rq-11", "f-norole", role=""),
+            "act-rq-12": _make_log_row("act-rq-12", "f-owner", role="owner"),
+            "act-rq-13": bad_ns_row,
         }
         ont_bin = _make_fake_ont(self.t / "fake-ont-val", findings, log_rows)
 
@@ -507,7 +574,7 @@ class RsiSeamAuditTest(unittest.TestCase):
         self.assertEqual(art["expired_dismissals_count"], 1)
         self.assertEqual(art["rejected_non_ancestor_dismissals_count"], 1)
         self.assertEqual(art["rejected_invalid_dismissals_count"], 4)  # unknown + short + trav + dash
-        self.assertEqual(art["rejected_untrusted_actor_dismissals_count"], 2)  # watch + norole
+        self.assertEqual(art["rejected_untrusted_actor_dismissals_count"], 4)  # watch + norole + owner + badns
 
         # Ensure zero free text leaks into rendered dismissal block.
         rendered = self.mod.render_dismissal_block(art["active_dismissals"])
@@ -539,6 +606,7 @@ class RsiSeamAuditTest(unittest.TestCase):
         self.assertFalse(self.mod.is_safe_repo_path("--option"))
         self.assertFalse(self.mod.is_safe_repo_path("../escape"))
         self.assertFalse(self.mod.is_safe_repo_path("a/../b"))
+        self.assertFalse(self.mod.is_safe_repo_path("a..b"))
         self.assertFalse(self.mod.is_safe_repo_path("/abs/path"))
         self.assertFalse(self.mod.is_safe_repo_path("a\\b"))
         self.assertFalse(self.mod.is_safe_repo_path("bad\x00path"))
@@ -599,6 +667,31 @@ class RsiSeamAuditTest(unittest.TestCase):
         with self.assertRaises(self.mod.AuditError) as ctx:
             self.mod.load_canonical_preamble_and_budget(repo, new_rev, tree)
         self.assertEqual(ctx.exception.code, "preamble_drift")
+
+    # spec: specs/ap/rsi.md#R4
+    def test_missing_canonical_wrapper_and_unparseable_budget_fail_closed(self) -> None:
+        # 1. Missing scripts/ap-adhoc-run fails closed.
+        repo1 = self.t / "repo-no-adhoc"
+        repo1.mkdir()
+        _git(repo1, "init", "-q", "-b", "main")
+        rev1 = _commit_file(repo1, "specs/ap/rsi.md", RSI_SPEC.read_text(encoding="utf-8"), "spec only")
+        tree1 = set(self.mod.git_list_tree(repo1, rev1))
+        with self.assertRaises(self.mod.AuditError) as ctx1:
+            self.mod.load_canonical_preamble_and_budget(repo1, rev1, tree1)
+        self.assertEqual(ctx1.exception.code, "preamble_source_missing")
+
+        # 2. Unparseable MAX_AGY_PROMPT_BYTES fails closed (no silent 120*1024 fallback).
+        sub2 = self.t / "sub2"
+        sub2.mkdir()
+        repo2, _ = _init_scratch_repo(sub2)
+        bad_budget = ADHOC_WRAPPER.read_text(encoding="utf-8").replace(
+            "MAX_AGY_PROMPT_BYTES = 120 * 1024", "MAX_AGY_PROMPT_BYTES = int('122880')"
+        )
+        rev2 = _commit_file(repo2, "scripts/ap-adhoc-run", bad_budget, "dynamic budget")
+        tree2 = set(self.mod.git_list_tree(repo2, rev2))
+        with self.assertRaises(self.mod.AuditError) as ctx2:
+            self.mod.load_canonical_preamble_and_budget(repo2, rev2, tree2)
+        self.assertEqual(ctx2.exception.code, "budget_source_missing")
 
     # spec: specs/ap/rsi.md#R4
     def test_slice_budget_exceeded_refuses(self) -> None:
