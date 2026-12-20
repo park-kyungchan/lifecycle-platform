@@ -767,6 +767,10 @@ def inspect_archive_hook(
         return summary, mf, tr
 
     age_hours = (now_dt - obs_dt).total_seconds() / 3600.0
+    raw_skipped_cap = data.get("skipped_cap", [])
+    skipped_cap = [x for x in raw_skipped_cap if isinstance(x, str)] if isinstance(raw_skipped_cap, list) else []
+    raw_corrupt = data.get("manifest_corrupt_archives", [])
+    corrupt_archives = [x for x in raw_corrupt if isinstance(x, str)] if isinstance(raw_corrupt, list) else []
     summary = {
         "observed_at": obs_str,
         "age_hours": round(age_hours, 2),
@@ -774,6 +778,8 @@ def inspect_archive_hook(
         "remote_ok": data["remote_ok"],
         "consecutive_degraded_cycles": data["consecutive_degraded_cycles"],
         "skip_reason": data.get("skip_reason") if isinstance(data.get("skip_reason"), str) else None,
+        "skipped_cap": skipped_cap,
+        "manifest_corrupt_archives": corrupt_archives,
     }
     if age_hours < -0.25:
         mf.append({"metric": "archive_hook_status", "target": HOOK_STATUS_NAME, "cause": "future_timestamp"})
@@ -786,6 +792,22 @@ def inspect_archive_hook(
             "target": "ap-disk-archive-hook",
             "value": data["consecutive_degraded_cycles"],
             "threshold": max_degraded_cycles,
+        })
+    if skipped_cap:
+        tr.append({
+            "metric": "archive_hook_skipped_cap",
+            "target": "ap-disk-archive-hook",
+            "value": len(skipped_cap),
+            "threshold": 1,
+            "classes": skipped_cap,
+        })
+    if corrupt_archives:
+        tr.append({
+            "metric": "archive_hook_manifest_corrupt",
+            "target": "ap-disk-archive-hook",
+            "value": len(corrupt_archives),
+            "threshold": 1,
+            "archives": corrupt_archives,
         })
     return summary, mf, tr
 

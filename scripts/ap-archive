@@ -45,6 +45,11 @@ import tempfile
 import threading
 import time
 
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+import ap_storage_denylist  # noqa: E402
+
 DEFAULT_CONFIG = "/etc/agent-platform/backup.json"
 DEFAULT_RCLONE_CONFIG = "/root/.config/rclone/rclone.conf"
 DEFAULT_STATE = "/var/lib/agent-platform/archive"
@@ -61,14 +66,14 @@ DEFAULT_BUILD_LOCK = "/var/lib/agent-platform/build.lock"
 SHM = "/dev/shm"
 # The class table (R5, R40). Cold-offload classes are strictly upload-only until dedicated prune flows exist.
 CLASSES = {
-    "session-records": {"days": 14, "dir": "vps-session-records-enc"},
+    "session-records": {"days": 7, "dir": "vps-session-records-enc"},
     "task-dirs": {"days": 7, "dir": "vps-task-dirs-enc"},
     "evals-gt7d": {"days": 7, "dir": "vps-evals-enc", "upload_only": True},
     "units-closed-gt7d": {"days": 7, "dir": "vps-units-enc", "upload_only": True},
     "corpus-releases-old": {"days": 1, "dir": "vps-corpus-enc", "upload_only": True},
-    "archive-cold": {"days": 14, "dir": "vps-archive-cold-enc", "upload_only": True},
+    "archive-cold": {"days": 7, "dir": "vps-archive-cold-enc", "upload_only": True},
     "pg-dumps-old": {"days": 2, "dir": "vps-pg-dumps-enc", "upload_only": True},
-    "agy-sessions": {"days": 14, "dir": "vps-agy-sessions-enc", "upload_only": True},
+    "agy-sessions": {"days": 7, "dir": "vps-agy-sessions-enc", "upload_only": True},
     "ont-v2-frozen": {"days": 0, "dir": "vps-ont-v2-frozen-enc", "upload_only": True},
     "pg-hot-dumps-old": {"days": 1, "dir": "vps-pg-hot-dumps-enc", "upload_only": True},
 }
@@ -78,6 +83,10 @@ STRICT_NO_HARDLINK_CLASSES = frozenset({
     "session-records", "agy-sessions", "corpus-releases-old", "pg-dumps-old",
     "ont-v2-frozen", "pg-hot-dumps-old",
 })
+# R13 (Wave 19A): session-level exclusion so a hardlinked file skips only its session.
+SESSION_LEVEL_HARDLINK_CLASSES = frozenset({"session-records", "agy-sessions"})
+WILDCARD_KEYID = "0000000000000000"
+_LAST_STREAM_META = {}
 CLOSED_UNIT_STATES = frozenset({"done", "merged", "dropped"})
 PG_DUMP_RE = re.compile(r"^ap-pg-\d{8}T\d{6}Z\.dump$")
 HOT_DUMP_RE = re.compile(r"^ap-pg-hot-(\d{8}T\d{6}Z)\.dump$")
@@ -146,12 +155,17 @@ def parse_args(argv):
              "prune": ("--owner-word", "--client", "--agent", "--session"),
              "prune-rebuildable": ("--owner-word", "--client", "--agent", "--session"),
              "close": ("--client", "--agent", "--session")}
+    flags = {"plan": ("--diagnostics",)}
     if not argv or argv[0] not in known:
         return None
     verb, words, opts, i = argv[0], [], {}, 1
     while i < len(argv):
         w = argv[i]
         if w.startswith("--"):
+            if w in flags.get(verb, ()) and w not in opts:
+                opts[w] = True
+                i += 1
+                continue
             if w not in known[verb] or w in opts or i + 1 >= len(argv) or argv[i + 1].startswith("--"):
                 return None
             opts[w] = argv[i + 1]
@@ -159,7 +173,7 @@ def parse_args(argv):
         else:
             words.append(w)
             i += 1
-    if verb == "plan" and len(words) == 1 and not opts:
+    if verb == "plan" and len(words) == 1 and set(opts).issubset({"--diagnostics"}):
         return verb, words[0], opts
     if verb == "plan-rebuildable" and not words and not opts:
         return verb, None, opts
@@ -547,10 +561,14 @@ def read_session(files, cutoff_ns, strict_hardlinks=False, mount_table=None, roo
             except OSError:
                 return None
             rpath = rel(path)
-            rows.append({"path": rpath, "size": size, "mtime_ns": st.st_mtime_ns, "sha256": h.hexdigest()})
+            rows.append({
+                "path": rpath, "size": size, "mtime_ns": st.st_mtime_ns,
+                "st_ino": st.st_ino, "ctime_ns": st.st_ctime_ns, "sha256": h.hexdigest(),
+            })
             metas[rpath] = {
                 "st_dev": st.st_dev, "st_ino": st.st_ino, "st_size": st.st_size,
-                "st_mtime_ns": st.st_mtime_ns, "st_nlink": st.st_nlink, "mount_id": mid,
+                "st_mtime_ns": st.st_mtime_ns, "st_ctime_ns": st.st_ctime_ns,
+                "st_nlink": st.st_nlink, "mount_id": mid,
             }
             continue
         try:
@@ -589,10 +607,14 @@ def read_session(files, cutoff_ns, strict_hardlinks=False, mount_table=None, roo
             os.close(fd)
             os.close(pfd)
         rpath = rel(path)
-        rows.append({"path": rpath, "size": size, "mtime_ns": st.st_mtime_ns, "sha256": h.hexdigest()})
+        rows.append({
+            "path": rpath, "size": size, "mtime_ns": st.st_mtime_ns,
+            "st_ino": st.st_ino, "ctime_ns": st.st_ctime_ns, "sha256": h.hexdigest(),
+        })
         metas[rpath] = {
             "st_dev": st.st_dev, "st_ino": st.st_ino, "st_size": st.st_size,
-            "st_mtime_ns": st.st_mtime_ns, "st_nlink": st.st_nlink, "mount_id": mid,
+            "st_mtime_ns": st.st_mtime_ns, "st_ctime_ns": st.st_ctime_ns,
+            "st_nlink": st.st_nlink, "mount_id": mid,
         }
     return rows, metas
 
@@ -1055,10 +1077,194 @@ def is_openpgp_packet(first):
     return tag != 0
 
 
+def _read_pgp_packet_header(buf, pos):
+    """Parse one OpenPGP packet header at `buf[pos:]` (RFC 4880/9580 §4.2).
+    Returns `(tag, body_start, body_end_or_None, is_partial)` or `None` if truncated/invalid."""
+    if pos >= len(buf):
+        return None
+    b = buf[pos]
+    if not (b & 0x80):
+        return None
+    if b & 0x40:
+        # New packet format
+        tag = b & 0x3F
+        if tag == 0 or pos + 1 >= len(buf):
+            return None
+        l1 = buf[pos + 1]
+        if l1 < 192:
+            return tag, pos + 2, pos + 2 + l1, False
+        if l1 < 224:
+            if pos + 2 >= len(buf):
+                return None
+            length = ((l1 - 192) << 8) + buf[pos + 2] + 192
+            return tag, pos + 3, pos + 3 + length, False
+        if l1 == 255:
+            if pos + 5 >= len(buf):
+                return None
+            length = int.from_bytes(buf[pos + 2:pos + 6], "big")
+            return tag, pos + 6, pos + 6 + length, False
+        # Partial body length (224..254): valid for streaming packets like SEIPD
+        return tag, pos + 2, None, True
+    # Old packet format
+    tag = (b >> 2) & 0x0F
+    ltype = b & 0x03
+    if tag == 0:
+        return None
+    if ltype == 0:
+        if pos + 1 >= len(buf):
+            return None
+        length = buf[pos + 1]
+        return tag, pos + 2, pos + 2 + length, False
+    if ltype == 1:
+        if pos + 2 >= len(buf):
+            return None
+        length = int.from_bytes(buf[pos + 1:pos + 3], "big")
+        return tag, pos + 3, pos + 3 + length, False
+    if ltype == 2:
+        if pos + 4 >= len(buf):
+            return None
+        length = int.from_bytes(buf[pos + 1:pos + 5], "big")
+        return tag, pos + 5, pos + 5 + length, False
+    # Indeterminate length (ltype == 3)
+    return tag, pos + 1, None, True
+
+
+def parse_openpgp_ciphertext(header_bytes):
+    """Directly inspect OpenPGP packet headers from tee ciphertext bytes (RFC 4880/9580 §4.2, §5.1, §5.13).
+
+    Returns dict `{recipient_keyid, recipient_keyids, seipd_version}` or raises `Stop(3, code)`:
+    - rejects tag 9 SED (`unsafe_packet_type`)
+    - rejects v6 PKESK (`unsupported_pkesk_version`)
+    - rejects wildcard keyid `0000000000000000` (`wildcard_keyid`)
+    - requires >=1 v3 PKESK packet (`missing_pkesk`) and tag 18 SEIPD (`missing_seipd`).
+    """
+    if not is_openpgp_packet(header_bytes):
+        return None
+    pos = 0
+    keyids = []
+    seipd_version = None
+    while pos < len(header_bytes):
+        hdr = _read_pgp_packet_header(header_bytes, pos)
+        if hdr is None:
+            break
+        tag, body_start, body_end, is_partial = hdr
+        if tag == 9:
+            raise Stop(3, "unsafe_packet_type")
+        if tag == 1:
+            if body_start >= len(header_bytes):
+                break
+            ver = header_bytes[body_start]
+            if ver == 6:
+                raise Stop(3, "unsupported_pkesk_version")
+            if ver != 3:
+                raise Stop(3, "unsupported_pkesk_version")
+            if body_start + 9 > len(header_bytes):
+                break
+            kid = header_bytes[body_start + 1:body_start + 9].hex().upper()
+            if kid == WILDCARD_KEYID:
+                raise Stop(3, "wildcard_keyid")
+            keyids.append(kid)
+        elif tag == 18:
+            if body_start < len(header_bytes):
+                ver = header_bytes[body_start]
+                if ver in (1, 2):
+                    seipd_version = ver
+                else:
+                    raise Stop(3, "unsafe_packet_type")
+            break  # SEIPD covers the rest of the stream
+        if is_partial or body_end is None or body_end > len(header_bytes):
+            break
+        pos = body_end
+    if not keyids:
+        raise Stop(3, "missing_pkesk")
+    if seipd_version is None:
+        raise Stop(3, "missing_seipd")
+    return {
+        "recipient_keyid": keyids[0],
+        "recipient_keyids": keyids,
+        "seipd_version": seipd_version,
+    }
+
+
+def crosscheck_gpg_status(header_bytes, parsed_keyids):
+    """Cross-check parsed PKESK keyids with `gpg --batch --status-fd 1 --list-packets` (never relies on exit code)."""
+    home = None
+    try:
+        home = gpg_home()
+        cp = subprocess.run(
+            gpg_base(home) + ["--status-fd", "1", "--list-packets"],
+            input=header_bytes,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+        )
+        out = cp.stdout.decode("utf-8", "replace")
+    except (OSError, subprocess.SubprocessError):
+        return None
+    finally:
+        remove_home(home)
+    enc_to = []
+    no_seckey = []
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[0] == "[GNUPG:]":
+            if parts[1] == "ENC_TO":
+                kid = parts[2].upper()
+                if kid == WILDCARD_KEYID:
+                    raise Stop(3, "wildcard_keyid")
+                enc_to.append(kid)
+            elif parts[1] == "NO_SECKEY":
+                no_seckey.append(parts[2].upper())
+    status_kids = enc_to or no_seckey
+    if status_kids and parsed_keyids:
+        if not set(parsed_keyids).issubset(set(status_kids)) and set(status_kids) != set(parsed_keyids):
+            raise Stop(3, "pkesk_status_mismatch")
+    return status_kids
+
+
+def _tool_version_line(argv):
+    try:
+        cp = subprocess.run(
+            argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10,
+        )
+        if cp.returncode == 0 and cp.stdout:
+            return cp.stdout.decode("utf-8", "replace").splitlines()[0].strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return "unavailable"
+
+
+def compute_pipeline_digest():
+    """Expanded deterministic digest of the upload encode pipeline (Opus R2 MF-2)."""
+    h = hashlib.sha256()
+    # Script itself + imported local encode module(s)
+    for mod_path in (
+        os.path.abspath(__file__),
+        os.path.abspath(ap_storage_denylist.__file__),
+    ):
+        try:
+            with open(mod_path, "rb") as f:
+                h.update(os.path.basename(mod_path).encode("utf-8") + b"\0")
+                h.update(f.read() + b"\0")
+        except OSError:
+            h.update(b"missing:" + os.path.basename(mod_path).encode("utf-8") + b"\0")
+    h.update(f"python:{sys.version}\n".encode("utf-8"))
+    for label, cmd in (
+        ("gpg", ["gpg", "--version"]),
+        ("zstd", ["zstd", "--version"]),
+        ("tar", ["tar", "--version"]),
+    ):
+        h.update(f"{label}:{_tool_version_line(cmd)}\n".encode("utf-8"))
+    return h.hexdigest()
+
+
 def stream(manifest, rows, mtime, recipient, dest, lock_fd=None, metas=None, open_fds=None, allow_unlinked=True):
     """tar | zstd | gpg --encrypt | rclone rcat: (all ended 0, md5 hex, byte count, err_code).
-    Children stay in the inherited process group and inherit `lock_fd` (F3) so AP_ARCHIVE_STATE/lock stays held
-    until the last child exits even if this process receives SIGKILL."""
+    Tee records `ciphertext_sha256`, PKESK `recipient_keyid(s)`, `seipd_version`, and `pipeline_digest` in
+    `_LAST_STREAM_META`. Children stay in the inherited process group and inherit `lock_fd` (F3) so
+    AP_ARCHIVE_STATE/lock stays held until the last child exits even if this process receives SIGKILL."""
+    global _LAST_STREAM_META
+    _LAST_STREAM_META = {}
     home, procs, rcl = None, [], None
     tar_err = []
     pass_fds = (lock_fd,) if isinstance(lock_fd, int) and lock_fd >= 0 else ()
@@ -1086,11 +1292,20 @@ def stream(manifest, rows, mtime, recipient, dest, lock_fd=None, metas=None, ope
 
         writer = threading.Thread(target=tar_writer, daemon=True)
         writer.start()
-        md5, count, ok = hashlib.md5(), 0, True
+        md5, sha256_ct, count, ok = hashlib.md5(), hashlib.sha256(), 0, True
         first = gp.stdout.read(65536)
+        pkt_info = None
         if not is_openpgp_packet(first):
             ok = False
         else:
+            try:
+                pkt_info = parse_openpgp_ciphertext(first)
+                if pkt_info is not None:
+                    crosscheck_gpg_status(first, pkt_info["recipient_keyids"])
+            except Stop as s:
+                tar_err.append(s.code)
+                ok = False
+        if ok:
             rcl = subprocess.Popen(["rclone", "rcat", dest], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                                    stderr=subprocess.DEVNULL, env=rclone_env(), pass_fds=pass_fds)
             chunk = first
@@ -1098,6 +1313,7 @@ def stream(manifest, rows, mtime, recipient, dest, lock_fd=None, metas=None, ope
                 while chunk:
                     rcl.stdin.write(chunk)
                     md5.update(chunk)
+                    sha256_ct.update(chunk)
                     count += len(chunk)
                     chunk = gp.stdout.read(CHUNK)
             except OSError:
@@ -1122,6 +1338,15 @@ def stream(manifest, rows, mtime, recipient, dest, lock_fd=None, metas=None, ope
                     rcl.stdin.close()
                 except OSError:
                     pass
+        if ok:
+            _LAST_STREAM_META = {
+                "ciphertext_sha256": sha256_ct.hexdigest(),
+                "pipeline_digest": compute_pipeline_digest(),
+            }
+            if pkt_info is not None:
+                _LAST_STREAM_META["recipient_keyid"] = pkt_info["recipient_keyid"]
+                _LAST_STREAM_META["recipient_keyids"] = pkt_info["recipient_keyids"]
+                _LAST_STREAM_META["seipd_version"] = pkt_info["seipd_version"]
         err_code = (tar_err[0] if tar_err else "stream_failed") if not ok else None
         return ok, md5.hexdigest(), count, err_code
     except OSError:
@@ -1387,6 +1612,96 @@ def _pin_ont_v2_frozen_fds(selected):
         raise
 
 
+def _read_manifest_single_fd(state, rid):
+    """Open `<id>.manifest.gz` once via O_NOFOLLOW, read buffer once, decompress in memory, return bytes or None."""
+    try:
+        fd, pfd = _open_abs_nofollow(state.manifest_path(rid))
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        chunks = []
+        while True:
+            b = os.read(fd, CHUNK)
+            if not b:
+                break
+            chunks.append(b)
+        return gzip.decompress(b"".join(chunks))
+    except (OSError, EOFError, gzip.BadGzipFile):
+        return None
+    finally:
+        os.close(fd)
+        os.close(pfd)
+
+
+def load_covered_entries(state, cls):
+    """Load delta-coverage set `(path, st_ino, size, mtime_ns, ctime_ns)` from intact open verified/restorable
+    archives of `cls`. Single-FD manifest verification isolates corrupt manifests per archive without stalling
+    the class. Legacy manifests lacking `st_ino`/`ctime_ns` are treated as uncovered for delta exclusion (MF-1)."""
+    covered = set()
+    corrupt_ids = []
+    for rec in state.records().values():
+        if rec.get("class") != cls or rec.get("state") not in ("verified", "restorable"):
+            continue
+        rid = rec.get("id")
+        if not isinstance(rid, str) or not rid:
+            continue
+        plain = _read_manifest_single_fd(state, rid)
+        if plain is None or hashlib.sha256(plain).hexdigest() != rec.get("sha256"):
+            corrupt_ids.append(rid)
+            continue
+        try:
+            rows = [json.loads(line) for line in plain.decode("utf-8").splitlines() if line.strip()]
+        except (UnicodeDecodeError, ValueError):
+            corrupt_ids.append(rid)
+            continue
+        if not rows or not all(isinstance(r, dict) for r in rows):
+            corrupt_ids.append(rid)
+            continue
+        def _whole(v):
+            return isinstance(v, int) and not isinstance(v, bool) and v >= 0
+        # Legacy manifest check (Opus R2 MF-1): require st_ino & ctime_ns for delta coverage.
+        if not all(
+            isinstance(r.get("path"), str) and r["path"]
+            and _whole(r.get("st_ino")) and _whole(r.get("size"))
+            and _whole(r.get("mtime_ns")) and _whole(r.get("ctime_ns"))
+            for r in rows
+        ):
+            continue
+        for r in rows:
+            covered.add((r["path"], r["st_ino"], r["size"], r["mtime_ns"], r["ctime_ns"]))
+    return covered, sorted(corrupt_ids)
+
+
+def _session_covered(srows, covered):
+    if not covered or not srows:
+        return False
+    return all(
+        (r["path"], r.get("st_ino"), r["size"], r["mtime_ns"], r.get("ctime_ns")) in covered
+        for r in srows
+    )
+
+
+def _session_has_hardlink(files, open_fds=None):
+    """True when any file in a candidate session has `st_nlink > 1` (R13 read-only check)."""
+    for path, _ in files:
+        if open_fds is not None and path in open_fds:
+            try:
+                if os.fstat(open_fds[path]).st_nlink > 1:
+                    return True
+            except OSError:
+                continue
+        else:
+            try:
+                if os.lstat(path).st_nlink > 1:
+                    return True
+            except OSError:
+                continue
+    return False
+
+
 def do_upload(cls, now):
     if cls not in CLASSES:
         raise refuse("unknown_class")
@@ -1430,23 +1745,44 @@ def do_upload(cls, now):
         # S1: anchor FD-based (st_dev, mnt_id) against canonical class roots (never dirname(first_file)).
         root_mounts = _verify_selected_mounts(cls, selected, open_fds=open_fds)
         strict_hl = cls in STRICT_NO_HARDLINK_CLASSES
+        session_hl_exclude = cls in SESSION_LEVEL_HARDLINK_CLASSES
         # SF-R2-2 & SF-6: bypass generic mtime cutoff for filename-UTC `pg-hot-dumps-old` and `days: 0` `ont-v2-frozen`.
         check_mtime = cls not in ("pg-hot-dumps-old", "ont-v2-frozen")
-        rows, metas, sessions, links = [], {}, 0, 0
+        # Atomic snapshot class `ont-v2-frozen` relies on full-manifest `_dedup_match` (`manifest_already_verified`).
+        use_delta = cls != "ont-v2-frozen"
+        covered, corrupt_manifests = load_covered_entries(state, cls) if use_delta else (set(), [])
+        rows, metas, sessions, links, excluded_hl, excluded_covered = [], {}, 0, 0, 0, 0
         for files, nlinks in selected:
-            got = read_session(
-                files, cutoff_ns, strict_hardlinks=strict_hl,
-                open_fds=open_fds, root_mounts=root_mounts, check_mtime=check_mtime,
-            )
+            try:
+                got = read_session(
+                    files, cutoff_ns, strict_hardlinks=strict_hl,
+                    open_fds=open_fds, root_mounts=root_mounts, check_mtime=check_mtime,
+                )
+            except Stop as s:
+                if session_hl_exclude and s.code == "unsafe_hardlink":
+                    excluded_hl += 1
+                    continue
+                raise
             if got is None:
                 continue  # selected whole or not at all
             srows, smetas = got
+            if use_delta and _session_covered(srows, covered):
+                excluded_covered += 1
+                continue
             rows.extend(srows)
             metas.update(smetas)
             sessions += 1
             links += nlinks
         if not rows:
-            raise Stop(0, None, {"state": "nothing_selected"})
+            nothing = {"state": "nothing_selected"}
+            if excluded_hl:
+                nothing["excluded_unsafe_hardlink"] = excluded_hl
+            if excluded_covered:
+                nothing["reason"] = "delta_empty"
+                nothing["excluded_covered"] = excluded_covered
+            if corrupt_manifests:
+                nothing["manifest_corrupt_archives"] = corrupt_manifests
+            raise Stop(0, None, nothing)
         rows.sort(key=lambda r: r["path"])
         manifest = "".join(dumps(r) + "\n" for r in rows).encode()
         sha = hashlib.sha256(manifest).hexdigest()
@@ -1463,6 +1799,10 @@ def do_upload(cls, now):
             "remote": f"{remote}:{row['dir']}/{object_name(rid)}", "remote_id": "", "md5": "", "remote_bytes": None,
             "sha256": sha, "recipient_sha256": rsha, "state": "uploading",
         }
+        if excluded_hl:
+            rec["excluded_unsafe_hardlink"] = excluded_hl
+        if corrupt_manifests:
+            rec["manifest_corrupt_archives"] = corrupt_manifests
         if cls == "task-dirs":
             rec["work_root"] = work_root()
         # R33, R14: the manifest file, then the line `uploading`, then the stream.
@@ -1491,8 +1831,11 @@ def do_upload(cls, now):
                 _check_ont_v2_wal_companions(["/" + r["path"] for r in rows if r["path"].endswith(".sqlite")])
             except Stop as s:
                 raise fail(s.code, rec)
-        # F1: stable_stream and rotated_during_stream live ONLY in log.jsonl (never forwarded to PG17).
+        # F1: stable_stream, rotated_during_stream, and Wave 19A tee metadata live ONLY in log.jsonl
+        # (never forwarded to work@58 PG17 due to closed RECORD_OFFLOAD_PARAMS allowlist).
         rec = dict(rec, state="uploaded", md5=md5, remote_bytes=count, stable_stream=True)
+        for mk, mv in _LAST_STREAM_META.items():
+            rec[mk] = mv
         if rotated:
             rec["rotated_during_stream"] = True
         state.append(rec)
@@ -1547,8 +1890,9 @@ def compare_stream(fileobj, rows, sha):
 
 
 def manifest_rows(state, rec):
-    """The rows of the manifest of a record, or None when its file cannot be read or its SHA-256 is not the record's."""
-    manifest = state.read_manifest(rec["id"])
+    """The rows of the manifest of a record, or None when its file cannot be read or its SHA-256 is not the record's.
+    Accepts both legacy manifests (path, size, mtime_ns, sha256) and Wave 19A manifests adding st_ino & ctime_ns."""
+    manifest = _read_manifest_single_fd(state, rec["id"])
     if manifest is None or hashlib.sha256(manifest).hexdigest() != rec.get("sha256"):
         return None
     try:
@@ -1557,8 +1901,13 @@ def manifest_rows(state, rec):
         return None
     def whole(v):
         return isinstance(v, int) and not isinstance(v, bool) and v >= 0
-    ok = all(isinstance(r, dict) and isinstance(r.get("path"), str) and r["path"] and whole(r.get("size"))
-             and whole(r.get("mtime_ns")) and isinstance(r.get("sha256"), str) for r in rows)
+    ok = all(
+        isinstance(r, dict) and isinstance(r.get("path"), str) and r["path"] and whole(r.get("size"))
+        and whole(r.get("mtime_ns")) and isinstance(r.get("sha256"), str)
+        and (r.get("st_ino") is None or whole(r.get("st_ino")))
+        and (r.get("ctime_ns") is None or whole(r.get("ctime_ns")))
+        for r in rows
+    )
     return rows if ok else None
 
 
@@ -3899,12 +4248,226 @@ def select_cold_class(cls, cutoff_ns, now_ns=None):
 
 # ---- plan (R10) ----
 
-def do_plan(cls, now):
+def _rebuildable_bytes_in_dir(dir_path):
+    """Read-only sum of bytes inside top-level/nested target, node_modules, .venv subdirs."""
+    total = 0
+    stack = [dir_path]
+    while stack:
+        cur = stack.pop()
+        entries = lsdir(cur)
+        if entries is None:
+            continue
+        for e in entries:
+            try:
+                est = e.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if stat.S_ISDIR(est.st_mode):
+                if e.name in REBUILDABLE_DIR_NAMES:
+                    sub = [e.path]
+                    while sub:
+                        sc = sub.pop()
+                        for se in lsdir(sc) or ():
+                            try:
+                                sst = se.stat(follow_symlinks=False)
+                            except OSError:
+                                continue
+                            if stat.S_ISDIR(sst.st_mode):
+                                sub.append(se.path)
+                            elif stat.S_ISREG(sst.st_mode):
+                                total += sst.st_size
+                else:
+                    stack.append(e.path)
+    return total
+
+
+def _has_git_entry(dir_path):
+    stack = [dir_path]
+    while stack:
+        cur = stack.pop()
+        entries = lsdir(cur)
+        if entries is None:
+            return False
+        for e in entries:
+            if e.name == ".git":
+                return True
+            try:
+                if stat.S_ISDIR(e.stat(follow_symlinks=False).st_mode):
+                    stack.append(e.path)
+            except OSError:
+                continue
+    return False
+
+
+def _diagnose_git_reason(task_dir):
+    """Read-only git classification strictly for UNHELD/UNPROTECTED directories (R40, R42 allowlist env)."""
+    stack, worktrees = [task_dir], []
+    while stack:
+        cur = stack.pop()
+        entries = lsdir(cur)
+        if entries is None:
+            return "unreadable", False
+        for e in entries:
+            if e.name == ".git":
+                worktrees.append(cur)
+                continue
+            try:
+                est = e.stat(follow_symlinks=False)
+            except OSError:
+                return "unreadable", False
+            if stat.S_ISDIR(est.st_mode):
+                stack.append(e.path)
+    git_env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": "/nonexistent",
+        "GIT_OPTIONAL_LOCKS": "0",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_NO_LAZY_FETCH": "1",
+    }
+    for wt in worktrees:
+        try:
+            st = subprocess.run(
+                ["git", "-C", wt, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+                 "status", "--porcelain", "--untracked-files=normal"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                env=git_env, timeout=30,
+            )
+            if st.returncode != 0:
+                return "git_error", True
+            if st.stdout.strip():
+                return "dirty_worktree", True
+            br = subprocess.run(
+                ["git", "-C", wt, "symbolic-ref", "-q", "HEAD"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                env=git_env, timeout=30,
+            )
+            if br.returncode != 0 or not br.stdout.strip():
+                return "detached_head", True
+            un = subprocess.run(
+                ["git", "-C", wt, "rev-list", "--count", "HEAD", "--not", "--remotes"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                env=git_env, timeout=30,
+            )
+            if un.returncode != 0 or un.stdout.strip() != b"0":
+                return "unpushed_commits", True
+        except (OSError, subprocess.SubprocessError):
+            return "git_error", True
+    return None, bool(worktrees)
+
+
+def _dir_logical_bytes(dir_path):
+    total = 0
+    stack = [dir_path]
+    while stack:
+        cur = stack.pop()
+        for e in lsdir(cur) or ():
+            try:
+                est = e.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if stat.S_ISDIR(est.st_mode):
+                stack.append(e.path)
+            elif stat.S_ISREG(est.st_mode):
+                total += est.st_size
+    return total
+
+
+def diagnose_task_dirs(cutoff_ns):
+    """Read-only per-directory diagnostics for `task-dirs`.
+
+    Short-circuit order (Opus R2 MF-7/SF-11): checks `protected-worktrees.json`, built-in protected roots,
+    open intents, and active holds FIRST with ZERO `git` invocations on protected/held directories.
+    """
+    try:
+        pstate = ap_storage_denylist.build_protected_state(work_root=work_root(), require_manifest=True)
+    except ap_storage_denylist.ProtectedDenylistError as exc:
+        raise refuse(exc.code)
+    exclusions = task_dir_exclusions()
+    cwds = proc_cwds()
+    if cwds is None:
+        raise refuse("proc_unreadable")
+    root = work_root()
+    entries = lsdir(root)
+    if entries is None:
+        return [], exclusions["unresolved_holds"]
+    root_real = os.path.realpath(root)
+    diag = []
+    for e in entries:
+        if not e.is_dir(follow_symlinks=False):
+            continue
+        norm = os.path.normpath(e.path)
+        sz = _dir_logical_bytes(norm)
+        rb = _rebuildable_bytes_in_dir(norm)
+        # Short-circuit 1: built-in protected dir or protected-worktrees.json (0 git calls)
+        if e.name in PROTECTED_TASK_DIRS or ap_storage_denylist.is_worktree_manifest_protected(norm, pstate):
+            diag.append({
+                "dir": e.name, "bytes": sz, "selected": False, "reason": "protected_dir",
+                "rebuildable_bytes": rb, "has_registered_worktrees": False,
+            })
+            continue
+        if ap_storage_denylist.is_protected(norm, pstate):
+            diag.append({
+                "dir": e.name, "bytes": sz, "selected": False, "reason": "protected_dir",
+                "rebuildable_bytes": rb, "has_registered_worktrees": False,
+            })
+            continue
+        # Short-circuit 2: open intent or active hold (0 git calls)
+        if dir_conflicts(norm, exclusions["excluded_dirs"]):
+            diag.append({
+                "dir": e.name, "bytes": sz, "selected": False, "reason": "open_intent",
+                "rebuildable_bytes": rb, "has_registered_worktrees": False,
+            })
+            continue
+        if effect_matches(e.name, norm, exclusions["effects"]):
+            diag.append({
+                "dir": e.name, "bytes": sz, "selected": False, "reason": "active_hold",
+                "rebuildable_bytes": rb, "has_registered_worktrees": False,
+            })
+            continue
+        # Short-circuit 3: active cwd (0 git calls)
+        if any(c == norm or c.startswith(norm + "/") for c in cwds):
+            diag.append({
+                "dir": e.name, "bytes": sz, "selected": False, "reason": "cwd_active",
+                "rebuildable_bytes": rb, "has_registered_worktrees": False,
+            })
+            continue
+        # Short-circuit 4: recent mtime (0 git calls)
+        got = task_dir_files(e.path, root_real, cutoff_ns)
+        if got is None:
+            diag.append({
+                "dir": e.name, "bytes": sz, "selected": False, "reason": "recent_mtime",
+                "rebuildable_bytes": rb, "has_registered_worktrees": False,
+            })
+            continue
+        # Only now run read-only git checks on unheld, unprotected, stale candidate directories.
+        git_reason, has_wt = _diagnose_git_reason(norm)
+        if git_reason is not None:
+            diag.append({
+                "dir": e.name, "bytes": sz, "selected": False, "reason": git_reason,
+                "rebuildable_bytes": rb, "has_registered_worktrees": has_wt,
+            })
+            continue
+        diag.append({
+            "dir": e.name, "bytes": sz, "selected": True, "reason": "selected",
+            "rebuildable_bytes": rb, "has_registered_worktrees": has_wt,
+        })
+    return diag, exclusions["unresolved_holds"]
+
+
+def do_plan(cls, now, diagnostics=False):
     if cls not in CLASSES:
         raise refuse("unknown_class")
     cutoff = now - datetime.timedelta(days=CLASSES[cls]["days"])
     cutoff_ns = int(cutoff.timestamp()) * 10**9
     if cls == "task-dirs":
+        if diagnostics:
+            diag, unresolved = diagnose_task_dirs(cutoff_ns)
+            return {
+                "class": cls, "cutoff": cutoff.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "diagnostics": diag, "unresolved_holds": unresolved,
+            }
         selected, unresolved = select_task_dirs(cutoff_ns, fail_on_unresolved=False)
         _verify_selected_mounts(cls, selected)
         return {
@@ -3914,13 +4477,27 @@ def do_plan(cls, now):
         }
     now_ns = int(now.timestamp()) * 10**9
     sessions = select(cutoff_ns) if cls == "session-records" else select_cold_class(cls, cutoff_ns, now_ns=now_ns)
+    excluded_hl = 0
+    if cls in SESSION_LEVEL_HARDLINK_CLASSES:
+        clean = []
+        for files, nlinks in sessions:
+            if _session_has_hardlink(files):
+                excluded_hl += 1
+                continue
+            clean.append((files, nlinks))
+        sessions = clean
     # MF-R2-1: exercise read-only S1 FD-based (st_dev, mnt_id) verification in `plan` across all 10 classes.
     _verify_selected_mounts(cls, sessions)
-    return {
+    out = {
         "class": cls, "cutoff": cutoff.strftime("%Y-%m-%dT%H:%M:%SZ"), "sessions": len(sessions),
         "files": sum(len(f) for f, _ in sessions), "bytes": sum(s for f, _ in sessions for _, s in f),
         "links_skipped": sum(n for _, n in sessions),
     }
+    if excluded_hl:
+        out["excluded_unsafe_hardlink"] = excluded_hl
+    if diagnostics:
+        out["diagnostics"] = []
+    return out
 
 
 def _on_sigterm(_signum, _frame):
@@ -3937,7 +4514,7 @@ def main(argv):
             raise refuse("usage")
         verb, word, opts = parsed
         if verb == "plan":
-            line = do_plan(word, now)
+            line = do_plan(word, now, diagnostics=bool(opts.get("--diagnostics")))
         elif verb == "plan-rebuildable":
             line = do_plan_rebuildable(now)
         elif verb == "upload" and "--verify" in opts:
