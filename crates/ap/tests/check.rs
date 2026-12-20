@@ -2025,6 +2025,7 @@ fn r15_each_call_appends_one_record_line() {
     let want = [
         "command",
         "dir",
+        "dirty",
         "end",
         "exit",
         "failed_tests",
@@ -2039,8 +2040,10 @@ fn r15_each_call_appends_one_record_line() {
         "pc_wsl_available_mb",
         "reason",
         "repository",
+        "scope",
         "seconds",
         "start",
+        "worktree_tree",
     ];
     for v in &r {
         assert_eq!(keys(v), want);
