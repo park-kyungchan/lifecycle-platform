@@ -1,6 +1,6 @@
 //! The detectors `delivery`, `services`, `host` and `records` of `ap watch` (`specs/ap/watch.md` R10 to
 //! R13), and the reads every detector shares. Each reads through `System` only and changes nothing.
-use super::{Read, Reading, Signal, epoch, utc};
+use super::{Read, Reading, Severity, Signal, epoch, utc};
 use crate::host::{System, digest};
 use serde_json::{Value, json};
 
@@ -141,7 +141,7 @@ pub(crate) fn delivery(
             utc(now)
         );
         r.signals
-            .push(Signal::new("stale".into(), "act", &what, evidence));
+            .push(Signal::new("stale".into(), Severity::Act, &what, evidence));
     }
     let (end, code) = (word(&last["end"]), word(&last["code"]));
     let evidence = format!(
@@ -170,7 +170,7 @@ pub(crate) fn delivery(
         let what = "delivery ended failed: a rollback that did not restore; a person acts";
         r.signals.push(Signal::new(
             format!("end failed {k}"),
-            "urgent",
+            Severity::Urgent,
             what,
             evidence.clone(),
         ));
@@ -188,7 +188,7 @@ pub(crate) fn delivery(
                 let what = format!("delivery has ended {end} with {code} since {}", utc(since));
                 r.signals.push(Signal::new(
                     format!("end {end} {code}"),
-                    "act",
+                    Severity::Act,
                     &what,
                     evidence.clone(),
                 ));
@@ -199,7 +199,7 @@ pub(crate) fn delivery(
             let what = format!("the last delivery ended {end} with {code}");
             r.signals.push(Signal::new(
                 format!("end {end} {code}"),
-                "act",
+                Severity::Act,
                 &what,
                 evidence,
             ));
@@ -220,7 +220,7 @@ pub(crate) fn delivery(
                     );
                     r.signals.push(Signal::new(
                         format!("checkout {path} {result}"),
-                        "act",
+                        Severity::Act,
                         &what,
                         evidence,
                     ));
@@ -268,9 +268,9 @@ pub(crate) fn delivery(
                         "since": since,
                     });
                     let severity = if now.saturating_sub(since) > 60 * 60 {
-                        "urgent"
+                        Severity::Urgent
                     } else {
-                        "act"
+                        Severity::Act
                     };
                     let what =
                         format!("delivery PC engine sync for {host} ended {result} ({pc_code})");
@@ -385,7 +385,7 @@ pub(crate) fn services(s: &mut impl System, now: u64) -> Reading {
         let what = format!("the unit {unit} is failed");
         r.signals.push(Signal::new(
             format!("failed {unit}"),
-            "act",
+            Severity::Act,
             &what,
             evidence,
         ));
@@ -461,8 +461,12 @@ pub(crate) fn services(s: &mut impl System, now: u64) -> Reading {
                 word(&service["ActiveState"]),
                 uptime as u64
             );
-            r.signals
-                .push(Signal::new(format!("timer {name}"), "act", &what, evidence));
+            r.signals.push(Signal::new(
+                format!("timer {name}"),
+                Severity::Act,
+                &what,
+                evidence,
+            ));
         }
     }
     r.state = None;
@@ -505,7 +509,7 @@ fn host_read(
         let what = format!("the file system of {DISK} has {free} MiB free (the floor is 10240)");
         r.signals.push(Signal::new(
             "disk floor".into(),
-            "act",
+            Severity::Act,
             &what,
             format!("df {DISK}: {free} MiB available"),
         ));
@@ -537,7 +541,7 @@ fn host_read(
                 );
                 r.signals.push(Signal::new(
                     "slice memory high".into(),
-                    "info",
+                    Severity::Info,
                     what,
                     evidence,
                 ));
@@ -566,8 +570,10 @@ fn host_read(
                         "Start-Date {start} in {APT}; the newest of the pass before: {}",
                         if before.is_empty() { "-" } else { before }
                     );
-                    r.signals
-                        .push(Signal::new(format!("apt {start}"), "info", what, evidence));
+                    r.signals.push(
+                        Signal::new(format!("apt {start}"), Severity::Info, what, evidence)
+                            .edge_triggered(),
+                    );
                 }
             }
             let newest = starts.into_iter().chain(before).max().unwrap_or_default();
@@ -594,7 +600,7 @@ fn host_read(
                 format!("pid {pid}, command {command}, started {start}, elapsed {elapsed} seconds");
             r.signals.push(Signal::new(
                 format!("old cli {pid} {start}"),
-                "info",
+                Severity::Info,
                 &what,
                 evidence,
             ));
@@ -745,7 +751,7 @@ fn cpu_over(
         );
         r.signals.push(Signal::new(
             format!("cpu over {limit}%"),
-            "act",
+            Severity::Act,
             &what,
             evidence.trim_end().to_owned(),
         ));
@@ -884,8 +890,12 @@ fn pc_down(
                 ),
                 file => format!("{file} at {}: reason {}", utc(n.at), n.reason),
             };
-            r.signals
-                .push(Signal::new("pc down".into(), "act", &what, evidence));
+            r.signals.push(Signal::new(
+                "pc down".into(),
+                Severity::Act,
+                &what,
+                evidence,
+            ));
         }
     }
     Ok(())
@@ -1023,7 +1033,8 @@ fn pc_flow(
         let evidence = format!(
             "peer {peer}, port {port}, at {at_str}, bytes_in {bytes_in}, bytes_out {bytes_out}"
         );
-        r.signals.push(Signal::new(sig, "act", &what, evidence));
+        r.signals
+            .push(Signal::new(sig, Severity::Act, &what, evidence));
     }
     if runs_failed {
         r.unknown.push("pc flow idle".into());
@@ -1034,8 +1045,12 @@ fn pc_flow(
         let evidence = format!(
             "peer {peer}, port {port}, at {at_str}, bytes_in {bytes_in}, bytes_out {bytes_out}"
         );
-        r.signals
-            .push(Signal::new("pc flow idle".into(), "info", &what, evidence));
+        r.signals.push(Signal::new(
+            "pc flow idle".into(),
+            Severity::Info,
+            &what,
+            evidence,
+        ));
     }
     Ok(())
 }
@@ -1116,8 +1131,12 @@ pub(crate) fn records(
                 word(&last["backup"]),
                 word(&last["code"])
             );
-            r.signals
-                .push(Signal::new("backup stale".into(), "act", &what, evidence));
+            r.signals.push(Signal::new(
+                "backup stale".into(),
+                Severity::Act,
+                &what,
+                evidence,
+            ));
         }
     }
     if now.saturating_sub(copied_at) > 86_400 {
@@ -1134,7 +1153,7 @@ pub(crate) fn records(
         );
         r.signals.push(Signal::new(
             "backup copy stale".into(),
-            "act",
+            Severity::Act,
             &what,
             evidence,
         ));
@@ -1500,7 +1519,7 @@ fn emit_pass_active(service: &str, active: &serde_json::Map<String, Value>, r: &
         let evidence = ev.as_str().unwrap_or_default().to_owned();
         let what = format!("{service} pass member failure");
         r.signals
-            .push(Signal::new(sig.clone(), "act", &what, evidence));
+            .push(Signal::new(sig.clone(), Severity::Act, &what, evidence));
     }
 }
 

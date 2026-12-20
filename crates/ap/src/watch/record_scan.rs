@@ -4,7 +4,7 @@
 //! two forms of pasted sign-in output. Only the bytes a record added since the last pass are read,
 //! at most `BOUND` bytes per pass. Record bytes are held in memory only: of a hit only its path,
 //! its line and its form are kept.
-use super::{EVIDENCE, Read, Reading, SUMMARY, Signal, cut, key, refusal};
+use super::{EVIDENCE, Read, Reading, SUMMARY, Severity, Signal, cut, key, refusal};
 use crate::host::{System, digest, effective_uid, id, new_session_id};
 use crate::store::{
     self,
@@ -469,7 +469,7 @@ fn signals(scanned: &Scanned) -> Vec<Signal> {
         }
         out.push(Signal::new(
             format!("secret {name}"),
-            "act",
+            Severity::Act,
             "a session record of this host holds a secret of this form",
             evidence,
         ));

@@ -1039,7 +1039,7 @@ class TestDeployUnitsAndDocs(unittest.TestCase):
         self.assertIn("TimeoutStartSec=3600", svc)
         self.assertIn("CPUQuota=15%", svc)
         self.assertIn("Persistent=true", tmr)
-        self.assertIn("OnCalendar=*-*-* 03:30:00 UTC", tmr)
+        self.assertIn("OnCalendar=*-*-* 02:04:10 UTC", tmr)
 
     def _extract_manual_restore_block(self) -> str:
         text = DEPLOY_README.read_text(encoding="utf-8")

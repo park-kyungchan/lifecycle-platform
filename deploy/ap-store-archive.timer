@@ -4,7 +4,7 @@ Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/dep
 
 [Timer]
 OnCalendar=*-*-* 04:10:00 UTC
-AccuracySec=1m
+AccuracySec=1s
 Persistent=true
 
 [Install]

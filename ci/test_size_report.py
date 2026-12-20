@@ -464,7 +464,7 @@ class TestUnitsAndDocs(unittest.TestCase):
             "ProtectSystem=full",
         ):
             self.assertEqual(svc_lines.count(line), 1, line)
-        self.assertEqual(self.value(tmr, "OnCalendar"), ["*-*-* 03:50:00 UTC"])
+        self.assertEqual(self.value(tmr, "OnCalendar"), ["*-*-* 02:44:20 UTC"])
         self.assertEqual(self.value(tmr, "Persistent"), ["true"])
         self.assertEqual(self.value(tmr, "WantedBy"), ["timers.target"])
 

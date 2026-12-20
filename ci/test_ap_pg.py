@@ -900,7 +900,7 @@ class UnitFiles(unittest.TestCase):
                           "ap-pg dump"])
         self.assertIn("Type=oneshot", svc)
         self.assertNotIn("[Install]", svc)
-        self.assertIn("OnCalendar=*-*-* 03:40:00 UTC", tmr)
+        self.assertIn("OnCalendar=*-*-* 02:21:15 UTC", tmr)
         self.assertIn("Persistent=true", tmr)
         self.assertIn("WantedBy=timers.target", tmr)
 
@@ -911,7 +911,7 @@ class UnitFiles(unittest.TestCase):
                           "ap-pg dump-hot"])
         self.assertIn("Type=oneshot", svc)
         self.assertNotIn("[Install]", svc)
-        self.assertIn("OnCalendar=*-*-* *:00,15,30,45:00 UTC", tmr)
+        self.assertIn("OnCalendar=*-*-* *:03,18,33,48:15 UTC", tmr)
         self.assertIn("Persistent=true", tmr)
         self.assertIn("WantedBy=timers.target", tmr)
 

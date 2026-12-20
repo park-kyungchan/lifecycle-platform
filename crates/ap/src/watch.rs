@@ -24,6 +24,7 @@ use crate::host::{Failure, Host, LIMIT, System, digest, fail, id, new_session_id
 use crate::run::stamp;
 use crate::store::work::{Action, actions};
 use crate::store::{self, Actor};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -105,28 +106,100 @@ const SEEN_AFTER: u64 = 57 * 60;
 const SUMMARY: usize = 600;
 const EVIDENCE: usize = 2_000;
 
+/// Typed finding severity (`specs/ap/watch.md` R56). Invalid values cannot be constructed in code.
+/// Persisted state deserialization maps unknown legacy strings (e.g. `"warn"`) to `Info` with a
+/// warning rather than failing `state.json` load.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Severity {
+    #[default]
+    Info,
+    Act,
+    Urgent,
+}
+impl Severity {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Info => "info",
+            Self::Act => "act",
+            Self::Urgent => "urgent",
+        }
+    }
+    /// Consecutive breach passes required to open a finding (R56).
+    pub const fn n_open(self) -> u64 {
+        match self {
+            Self::Info => 2,
+            Self::Act | Self::Urgent => 1,
+        }
+    }
+    /// Consecutive clean passes required to close an open finding (R56).
+    pub const fn m_close(self) -> u64 {
+        match self {
+            Self::Info => 3,
+            Self::Act | Self::Urgent => 2,
+        }
+    }
+    /// Tolerant parse for persisted/store strings (maps unknown legacy values like `"warn"` to `Info`).
+    pub fn parse_tolerant(s: &str) -> Self {
+        match s {
+            "urgent" => Self::Urgent,
+            "act" => Self::Act,
+            "info" => Self::Info,
+            other => {
+                eprintln!("ap watch: mapping legacy/unknown severity {other:?} to \"info\"");
+                Self::Info
+            }
+        }
+    }
+}
+impl<'de> Deserialize<'de> for Severity {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        Ok(Self::parse_tolerant(&s))
+    }
+}
+
+/// Per-finding hysteresis counters persisted in `state.json` under canonical native finding key
+/// (`watch-<detector>-<hash>`). `detector` and `family` are stored explicitly so keys are never
+/// parsed and unopened `Info` streaks freeze properly on unknown families (R56).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct StreakState {
+    pub(crate) detector: String,
+    #[serde(default)]
+    pub(crate) family: String,
+    #[serde(default)]
+    pub(crate) breach_streak: u64,
+    #[serde(default)]
+    pub(crate) clear_streak: u64,
+    #[serde(default)]
+    pub(crate) severity: Severity,
+}
+
 /// One signal of a detector: its signature (unique within the detector), severity, summary (which
 /// begins with the signature) and evidence.
 #[derive(Debug, Clone)]
 pub(crate) struct Signal {
     pub(crate) signature: String,
-    pub(crate) severity: &'static str,
+    pub(crate) severity: Severity,
     pub(crate) summary: String,
     pub(crate) evidence: String,
+    /// True for single-pass edge-triggered signals (e.g. `apt <start>`) that must open on pass 1
+    /// rather than wait for `Info`'s `N_open = 2` (R56).
+    pub(crate) edge_triggered: bool,
 }
 impl Signal {
-    pub(crate) fn new(
-        signature: String,
-        severity: &'static str,
-        what: &str,
-        evidence: String,
-    ) -> Self {
+    pub(crate) fn new(signature: String, severity: Severity, what: &str, evidence: String) -> Self {
         Signal {
             summary: format!("{signature}: {what}"),
             signature,
             severity,
             evidence,
+            edge_triggered: false,
         }
+    }
+    pub(crate) fn edge_triggered(mut self) -> Self {
+        self.edge_triggered = true;
+        self
     }
 }
 /// What a detector that read its sources yields: its signals, the families its sources did not hold
@@ -482,6 +555,33 @@ struct Pass {
     reopened: Vec<String>,
     closed: Vec<String>,
     failed: Vec<Value>,
+    hysteresis: BTreeMap<String, StreakState>,
+}
+
+/// Loads `hysteresis` from `state.json` tolerantly: missing member yields empty map, and legacy
+/// unknown severity strings (e.g. `"warn"`) map to `Severity::Info` without failing load (R56).
+fn load_hysteresis(prior: Option<&Value>) -> BTreeMap<String, StreakState> {
+    let Some(obj) = prior
+        .and_then(|p| p.get("hysteresis"))
+        .and_then(Value::as_object)
+    else {
+        return BTreeMap::new();
+    };
+    let mut out = BTreeMap::new();
+    for (k, v) in obj {
+        match serde_json::from_value::<StreakState>(v.clone()) {
+            Ok(streak) => {
+                // Prune entries belonging to retired/unknown detectors (SF-4).
+                if PASS_ORDER.contains(&streak.detector.as_str()) {
+                    out.insert(k.clone(), streak);
+                }
+            }
+            Err(e) => {
+                eprintln!("ap watch: dropping malformed hysteresis entry {k:?}: {e}");
+            }
+        }
+    }
+    out
 }
 /// Which list an applied action joins.
 #[derive(Clone, Copy)]
@@ -567,9 +667,9 @@ impl Pass {
             Err(cause) => {
                 let what = format!("ap watch could not read the sources of the detector {d}");
                 let severity = if unreadable_count >= 12 {
-                    "urgent"
+                    Severity::Urgent
                 } else {
-                    "act"
+                    Severity::Act
                 };
                 own = vec![Signal::new(
                     "unreadable".into(),
@@ -587,25 +687,59 @@ impl Pass {
             let finding = id("finding", &key);
             let evidence = cut(&sig.evidence, EVIDENCE);
             let f = found.get(&key);
+            // Update breach streak; clean streak resets on breach (R56).
+            let sig_family = family(d, &sig.summary).unwrap_or_default();
+            let streak = self
+                .hysteresis
+                .entry(key.clone())
+                .or_insert_with(|| StreakState {
+                    detector: d.to_owned(),
+                    family: sig_family.clone(),
+                    breach_streak: 0,
+                    clear_streak: 0,
+                    severity: sig.severity,
+                });
+            streak.detector = d.to_owned();
+            streak.family = sig_family;
+            streak.breach_streak = streak.breach_streak.saturating_add(1);
+            streak.clear_streak = 0;
+            let breach_streak = streak.breach_streak;
             match f.and_then(|f| f["state"].as_str()) {
                 None => {
-                    let mut p = json!({"finding": finding, "kind": kind, "detector": detector,
-                        "summary": cut(&sig.summary, SUMMARY), "evidence": evidence,
-                        "severity": sig.severity});
-                    if let Some(subject) = subject(d, sig) {
-                        p["subject"] = subject;
+                    streak.severity = sig.severity;
+                    let n_open = if sig.edge_triggered {
+                        1
+                    } else {
+                        sig.severity.n_open()
+                    };
+                    if breach_streak >= n_open {
+                        let mut p = json!({"finding": finding, "kind": kind, "detector": detector,
+                            "summary": cut(&sig.summary, SUMMARY), "evidence": evidence,
+                            "severity": sig.severity.as_str()});
+                        if let Some(subject) = subject(d, sig) {
+                            p["subject"] = subject;
+                        }
+                        self.apply(s, actions::OpenFinding::NAME, &key, p, Some(Done::Opened));
                     }
-                    self.apply(s, actions::OpenFinding::NAME, &key, p, Some(Done::Opened));
                 }
                 Some("open" | "planned") => {
+                    // Already-open findings (including pre-upgrade `Info`) are NEVER re-gated by
+                    // `N_open` (R56). Escalate on higher severity; keep existing severity on
+                    // lower/equal severity (`S2`).
                     let f = f.unwrap_or(&Value::Null);
-                    let differs = f["severity"] != sig.severity;
+                    let existing = f["severity"]
+                        .as_str()
+                        .map(Severity::parse_tolerant)
+                        .unwrap_or(Severity::Info);
+                    let effective = existing.max(sig.severity);
+                    streak.severity = effective;
+                    let escalate = sig.severity > existing;
                     let last = f["last_seen_at"].as_str().and_then(epoch);
                     let old = last.is_none_or(|t| self.now.saturating_sub(t) > SEEN_AFTER);
-                    if differs || old {
+                    if escalate || old {
                         let mut p = json!({"finding": finding, "evidence": evidence});
-                        if differs {
-                            p["severity"] = json!(sig.severity);
+                        if escalate {
+                            p["severity"] = json!(sig.severity.as_str());
                         }
                         if let Some(subject) = subject(d, sig) {
                             p["subject"] = subject;
@@ -614,45 +748,116 @@ impl Pass {
                     }
                 }
                 Some("closed") => {
-                    let stored = f.map(|f| f["severity"].clone()).unwrap_or(Value::Null);
-                    let mut p = json!({"finding": finding.clone(), "evidence": evidence.clone()});
-                    if let Some(subject) = subject(d, sig) {
-                        p["subject"] = subject;
-                    }
-                    if self.apply(
-                        s,
-                        actions::ReopenFinding::NAME,
-                        &key,
-                        p,
-                        Some(Done::Reopened),
-                    ) && stored != sig.severity
-                    {
-                        // reopen_finding keeps the stored severity (R38): set the signal's in the same pass,
-                        // keeping the key once in `reopened` (not in `seen`).
-                        let mut p = json!({"finding": finding, "evidence": evidence,
-                            "severity": sig.severity});
+                    streak.severity = sig.severity;
+                    let n_open = if sig.edge_triggered {
+                        1
+                    } else {
+                        sig.severity.n_open()
+                    };
+                    if breach_streak >= n_open {
+                        let stored = f.map(|f| f["severity"].clone()).unwrap_or(Value::Null);
+                        let mut p =
+                            json!({"finding": finding.clone(), "evidence": evidence.clone()});
                         if let Some(subject) = subject(d, sig) {
                             p["subject"] = subject;
                         }
-                        self.apply(s, actions::SeeFindingAgain::NAME, &key, p, None);
+                        if self.apply(
+                            s,
+                            actions::ReopenFinding::NAME,
+                            &key,
+                            p,
+                            Some(Done::Reopened),
+                        ) && stored != sig.severity.as_str()
+                        {
+                            // reopen_finding keeps the stored severity (R38): set the signal's in the same pass,
+                            // keeping the key once in `reopened` (not in `seen`).
+                            let mut p = json!({"finding": finding, "evidence": evidence,
+                                "severity": sig.severity.as_str()});
+                            if let Some(subject) = subject(d, sig) {
+                                p["subject"] = subject;
+                            }
+                            self.apply(s, actions::SeeFindingAgain::NAME, &key, p, None);
+                        }
                     }
                 }
-                Some(_) => {}
+                Some(_) => {
+                    streak.severity = sig.severity;
+                }
             }
         }
+        // Detector `Err`: freeze all streaks of this detector (never auto-close on unknown/error).
         let Some(unknown) = unknown else {
             return;
         };
         for (key, f) in &found {
+            if yielded.contains(key) {
+                continue;
+            }
             let live = matches!(f["state"].as_str(), Some("open" | "planned"));
             let summary = f["summary"].as_str().unwrap_or_default();
-            let known = family(d, summary).is_none_or(|fam| !unknown.contains(&fam));
-            if live && known && !yielded.contains(key) {
-                let reason = format!("not seen by ap watch {d} at {}", self.at);
-                let p = json!({"finding": id("finding", key), "reason": reason});
-                self.apply(s, "close_finding", key, p, Some(Done::Closed));
+            let fam = family(d, summary).unwrap_or_default();
+            let known = fam.is_empty() || !unknown.contains(&fam);
+            if !known {
+                // Unknown family: freeze both streaks (R56).
+                continue;
+            }
+            if live {
+                let existing = f["severity"]
+                    .as_str()
+                    .map(Severity::parse_tolerant)
+                    .unwrap_or(Severity::Info);
+                let streak = self
+                    .hysteresis
+                    .entry(key.clone())
+                    .or_insert_with(|| StreakState {
+                        detector: d.to_owned(),
+                        family: fam.clone(),
+                        breach_streak: 0,
+                        clear_streak: 0,
+                        severity: existing,
+                    });
+                streak.detector = d.to_owned();
+                streak.family = fam;
+                streak.breach_streak = 0;
+                streak.clear_streak = streak.clear_streak.saturating_add(1);
+                streak.severity = existing;
+                if streak.clear_streak >= existing.m_close() {
+                    let reason = format!("not seen by ap watch {d} at {}", self.at);
+                    let p = json!({"finding": id("finding", key), "reason": reason});
+                    if self.apply(s, "close_finding", key, p, Some(Done::Closed)) {
+                        self.hysteresis.remove(key);
+                    }
+                }
+            } else {
+                // Prune idle non-live entry on clean pass (R56).
+                self.hysteresis.remove(key);
             }
         }
+        // Also prune any hysteresis entries for this detector that are neither yielded nor live
+        // in the store (e.g. a deferred `Info` breach that cleared before opening).
+        let live_keys: BTreeSet<&String> = found
+            .iter()
+            .filter(|(_, f)| matches!(f["state"].as_str(), Some("open" | "planned")))
+            .map(|(k, _)| k)
+            .collect();
+        self.hysteresis.retain(|k, st| {
+            if st.detector != d || yielded.contains(k) || live_keys.contains(k) {
+                return true;
+            }
+            // Keep frozen entries for unknown families (using stored `family` even when unopened,
+            // falling back to stored finding summary if present).
+            if !st.family.is_empty() && unknown.contains(&st.family) {
+                return true;
+            }
+            if let Some(f) = found.get(k) {
+                let summary = f["summary"].as_str().unwrap_or_default();
+                let known = family(d, summary).is_none_or(|fam| !unknown.contains(&fam));
+                if !known {
+                    return true;
+                }
+            }
+            false
+        });
     }
 }
 
@@ -774,6 +979,7 @@ fn pass(s: &mut impl System, dir: &Path) -> (Value, u8) {
         reopened: vec![],
         closed: vec![],
         failed: pass_failed,
+        hysteresis: load_hysteresis(prior.as_ref()),
     };
     for (((d, reading), &count), &idle) in readings.iter().zip(&counts).zip(&idle) {
         if !idle {
@@ -803,6 +1009,7 @@ fn pass(s: &mut impl System, dir: &Path) -> (Value, u8) {
         }
     }
     next.insert("unreadable".to_owned(), Value::Object(unreadable));
+    next.insert("hysteresis".to_owned(), json!(p.hysteresis));
     let bytes = format!("{}\n", Value::Object(next));
     if replace_file(dir, "state.json", bytes.as_bytes()).is_err() {
         p.failed
@@ -812,4 +1019,48 @@ fn pass(s: &mut impl System, dir: &Path) -> (Value, u8) {
     let v = json!({"at": at, "detectors": detectors, "opened": p.opened, "seen": p.seen,
         "reopened": p.reopened, "closed": p.closed, "failed": p.failed});
     (v, exit)
+}
+
+#[cfg(test)]
+mod w16_tests {
+    use super::*;
+
+    #[test]
+    fn severity_thresholds_and_tolerant_legacy_parse() {
+        assert_eq!(Severity::Urgent.n_open(), 1);
+        assert_eq!(Severity::Urgent.m_close(), 2);
+        assert_eq!(Severity::Act.n_open(), 1);
+        assert_eq!(Severity::Act.m_close(), 2);
+        assert_eq!(Severity::Info.n_open(), 2);
+        assert_eq!(Severity::Info.m_close(), 3);
+        assert_eq!(Severity::parse_tolerant("warn"), Severity::Info);
+        assert_eq!(Severity::parse_tolerant("act"), Severity::Act);
+        assert_eq!(Severity::parse_tolerant("urgent"), Severity::Urgent);
+        assert!(Severity::Urgent > Severity::Act && Severity::Act > Severity::Info);
+    }
+
+    #[test]
+    fn legacy_state_without_hysteresis_and_with_warn_severity_loads() {
+        let empty = json!({"unreadable": {}});
+        assert!(load_hysteresis(Some(&empty)).is_empty());
+        assert!(load_hysteresis(None).is_empty());
+
+        let legacy = json!({
+            "hysteresis": {
+                "watch-host-abcdef0123456789": {
+                    "detector": "host",
+                    "breach_streak": 1,
+                    "clear_streak": 0,
+                    "severity": "warn"
+                }
+            }
+        });
+        let loaded = load_hysteresis(Some(&legacy));
+        let st = loaded
+            .get("watch-host-abcdef0123456789")
+            .expect("entry loaded");
+        assert_eq!(st.detector, "host");
+        assert_eq!(st.breach_streak, 1);
+        assert_eq!(st.severity, Severity::Info);
+    }
 }

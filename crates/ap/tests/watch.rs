@@ -485,6 +485,16 @@ impl F {
         f.reset();
         f
     }
+    /// spec: specs/ap/watch.md#R56 — 1st clean pass keeps act/urgent open; 2nd closes.
+    fn pass_close2(&mut self) -> Value {
+        let v1 = self.pass();
+        assert_eq!(
+            v1["closed"],
+            json!([]),
+            "R56: 1st clean pass must not close: {v1}"
+        );
+        self.pass()
+    }
     fn reset(&mut self) {
         self.calls.borrow_mut().clear();
         self.reads.borrow_mut().clear();
@@ -1659,15 +1669,18 @@ fn r5_a_signal_opens_one_finding_and_the_next_pass_records_nothing_for_it() {
         v["detectors"]["services"],
         json!({"state": "ok", "signals": 1})
     );
-    // The probe reset: the next pass closes it.
+    // spec: specs/ap/watch.md#R56 — act finding requires M_close = 2 consecutive clean passes.
     f.failed_units.clear();
     f.at(10);
+    let v = f.pass();
+    assert_eq!(v["closed"], json!([]));
+    f.at(15);
     let v = f.pass();
     assert_eq!(v["closed"], json!([kp]));
     let reason = f.finding(&kp)["reason"].as_str().unwrap().to_owned();
     assert_eq!(
         reason,
-        format!("not seen by ap watch services at {}", utc(BASE + 600))
+        format!("not seen by ap watch services at {}", utc(BASE + 900))
     );
 }
 
@@ -1834,6 +1847,8 @@ fn r32_findings_of_host_name_the_host_local() {
     f.reset();
     f.failed_units.clear();
     f.at(10);
+    let _ = f.pass();
+    f.at(15);
     f.pass();
     assert_eq!(f.bodies()[0]["action_type"], "close_finding");
     assert_eq!(subject_of(&f.bodies()[0]), None);
@@ -1843,6 +1858,8 @@ fn r32_findings_of_host_name_the_host_local() {
     f.reset();
     f.df = " Avail\n10240M\n".into();
     f.at(5);
+    let _ = f.pass();
+    f.at(10);
     f.pass();
     assert_eq!(f.bodies()[0]["action_type"], "close_finding");
     assert_eq!(
@@ -1873,6 +1890,10 @@ fn r6_an_unseen_live_finding_of_a_detector_that_read_is_closed() {
         &closed,
         stored("services", "failed old.service: x", "act", "closed", BASE),
     );
+    // spec: specs/ap/watch.md#R56 — 1st clean pass keeps live act findings open; 2nd closes them.
+    let v = f.pass();
+    assert_eq!(v["closed"], json!([]));
+    f.at(5);
     let v = f.pass();
     let mut c: Vec<String> = serde_json::from_value(v["closed"].clone()).unwrap();
     c.sort();
@@ -1918,9 +1939,12 @@ fn r6_an_unreadable_detector_closes_nothing_and_opens_its_own_finding() {
     );
     assert_eq!(f.finding(&live)["state"], "open");
     assert_eq!(v["closed"], json!([]));
-    // Readable again: its `unreadable` finding closes.
+    // Readable again: spec: specs/ap/watch.md#R56 — M_close = 2 consecutive clean passes.
     f.dead.clear();
     f.at(5);
+    let v = f.pass();
+    assert_eq!(v["closed"], json!([]));
+    f.at(10);
     let v = f.pass();
     assert!(v["closed"].as_array().unwrap().contains(&json!(ku)));
     assert!(v["closed"].as_array().unwrap().contains(&json!(live)));
@@ -1941,6 +1965,10 @@ fn r6_a_finding_of_another_detector_is_never_read_for_closing_or_changed() {
     let mut look_alike = stored("services", "failed y.service: x", "act", "open", BASE);
     look_alike["detector"] = json!("watching:services");
     f.plant("watching-1", look_alike.clone());
+    // spec: specs/ap/watch.md#R56 — M_close = 2 consecutive clean passes.
+    let v = f.pass();
+    assert_eq!(v["closed"], json!([]));
+    f.at(5);
     let v = f.pass();
     assert_eq!(v["closed"], json!([mine]));
     assert_eq!(f.finding("lead-note-1"), &lead);
@@ -2087,6 +2115,8 @@ fn r9_actions_go_as_ap_watch_with_request_ids_of_the_pass_and_cut_texts() {
     f.reset();
     f.failed_units.clear();
     f.at(5);
+    let _ = f.pass();
+    f.at(10);
     f.pass();
     let second = f.bodies()[0]["request_id"].as_str().unwrap().to_owned();
     assert_ne!(second, rid);
@@ -2144,7 +2174,7 @@ fn r10_a_stale_last_json_and_an_end_not_current() {
     f.deliver_age = 60;
     f.deliver.as_mut().unwrap()["end"] = json!("installed");
     f.at(5);
-    let v = f.pass();
+    let v = f.pass_close2();
     assert_eq!(v["closed"].as_array().unwrap().len(), 2);
 }
 
@@ -2182,7 +2212,7 @@ fn r10_failed_is_urgent_and_failed_then_suppressed_keeps_one_urgent_finding_open
     let d = f.deliver.as_mut().unwrap();
     (d["end"], d["code"]) = (json!("current"), Value::Null);
     f.at(25);
-    let v = f.pass();
+    let v = f.pass_close2();
     assert!(v["closed"].as_array().unwrap().contains(&json!(kf)));
     assert_eq!(f.state()["delivery"]["failed"], Value::Null);
 }
@@ -2221,6 +2251,9 @@ fn r10_a_build_busy_refusal_cleared_within_30_minutes_gives_no_signal() {
     f.at(75);
     let v = f.pass();
     assert_eq!(v["opened"], json!([k("delivery", "end refused busy")]));
+    assert_eq!(v["closed"], json!([]));
+    f.at(80);
+    let v = f.pass();
     assert_eq!(v["closed"], json!([other]));
 }
 
@@ -2251,7 +2284,7 @@ fn r10_a_checkout_not_forwarded_signals_and_null_checkouts_is_unknown() {
     assert_eq!(f.finding(&kc)["state"], "open");
     f.deliver.as_mut().unwrap()["checkouts"] = json!([]);
     f.at(15);
-    let v = f.pass();
+    let v = f.pass_close2();
     assert_eq!(v["closed"], json!([kc]));
 }
 
@@ -2303,7 +2336,7 @@ fn r11_a_timer_that_did_not_fire_unless_its_service_is_active() {
     // Under three intervals: no signal; the finding closes.
     f.trigger_age.insert("ap-deliver.timer".into(), 29 * 60);
     f.at(2);
-    let v = f.pass();
+    let v = f.pass_close2();
     assert_eq!(v["closed"], json!([kt]));
 }
 
@@ -2338,7 +2371,7 @@ fn r11_ap_work_is_read_once_installed() {
     // 5-minute interval (300s): 3 intervals = 900s.
     f.trigger_age.insert("ap-work.timer".into(), 800);
     f.at(5);
-    let v = f.pass();
+    let v = f.pass_close2();
     assert_eq!(v["opened"], json!([]));
     f.trigger_age.insert("ap-work.timer".into(), 901);
     f.at(10);
@@ -2360,7 +2393,7 @@ fn r11_ap_orchestrate_is_read_once_installed() {
     // 5-minute interval (300s): 3 intervals = 900s.
     f.trigger_age.insert("ap-orchestrate.timer".into(), 800);
     f.at(5);
-    let v = f.pass();
+    let v = f.pass_close2();
     assert_eq!(v["opened"], json!([]));
     f.trigger_age.insert("ap-orchestrate.timer".into(), 901);
     f.at(10);
@@ -2389,7 +2422,7 @@ fn r11_ap_watch_settings_is_read_once_installed() {
     f.trigger_age
         .insert("ap-watch-settings.timer".into(), 10_700);
     f.at(5);
-    let v = f.pass();
+    let v = f.pass_close2();
     assert_eq!(v["opened"], json!([]));
     f.trigger_age
         .insert("ap-watch-settings.timer".into(), 10_801);
@@ -2421,7 +2454,7 @@ fn r11_ap_quota_feed_is_read_once_installed() {
     // 60-minute interval (3600s): 3 intervals = 10800s.
     f.trigger_age.insert("ap-quota-feed.timer".into(), 10_700);
     f.at(10);
-    let v = f.pass();
+    let v = f.pass_close2();
     assert_eq!(v["opened"], json!([]));
     f.trigger_age.insert("ap-quota-feed.timer".into(), 10_801);
     f.at(15);
@@ -2482,7 +2515,7 @@ fn r11_ap_storage_check_is_read_once_installed() {
     f.trigger_age
         .insert("ap-storage-check.timer".into(), 259_100);
     f.at(5);
-    let v = f.pass();
+    let v = f.pass_close2();
     assert_eq!(v["opened"], json!([]));
     f.trigger_age
         .insert("ap-storage-check.timer".into(), 259_201);
@@ -2510,7 +2543,7 @@ fn r11_ap_disk_series_is_read_once_installed() {
     // 24-hour interval (86400s): 3 intervals = 259200s.
     f.trigger_age.insert("ap-disk-series.timer".into(), 259_100);
     f.at(5);
-    let v = f.pass();
+    let v = f.pass_close2();
     assert_eq!(v["opened"], json!([]));
     f.trigger_age.insert("ap-disk-series.timer".into(), 259_201);
     f.at(10);
@@ -2549,7 +2582,7 @@ fn r11_ap_restore_drill_is_read_once_installed() {
     f.trigger_age
         .insert("ap-restore-drill.timer".into(), 8_035_100);
     f.at(5);
-    let v = f.pass();
+    let v = f.pass_close2();
     assert_eq!(v["opened"], json!([]));
     f.trigger_age
         .insert("ap-restore-drill.timer".into(), 8_035_201);
@@ -2604,6 +2637,10 @@ fn r12_the_disk_floor() {
     assert_eq!(v["opened"], json!([k("host", "disk floor")]));
     f.df = " Avail\n10240M\n".into();
     f.at(5);
+    // spec: specs/ap/watch.md#R56 — act finding stays open on 1st clean pass, closes on 2nd.
+    let v = f.pass();
+    assert_eq!(v["closed"], json!([]));
+    f.at(10);
     let v = f.pass();
     assert_eq!(v["closed"], json!([k("host", "disk floor")]));
 }
@@ -2615,6 +2652,9 @@ fn r12_slice_memory_high_holds_for_60_minutes_after_the_counter_rose() {
     f.files.insert(MEMORY_EVENTS.into(), b"high 6\n".to_vec());
     f.at(5);
     let v = f.pass();
+    assert_eq!(v["opened"], json!([]));
+    f.at(6);
+    let v = f.pass();
     let km = k("host", "slice memory high");
     assert_eq!(v["opened"], json!([km]));
     assert_eq!(f.finding(&km)["severity"], "info");
@@ -2623,7 +2663,11 @@ fn r12_slice_memory_high_holds_for_60_minutes_after_the_counter_rose() {
     f.pass();
     assert!(f.actions().iter().all(|(a, _)| a == "see_finding_again"));
     assert_eq!(f.finding(&km)["state"], "open");
-    f.at(65);
+    f.at(66);
+    assert_eq!(f.pass()["closed"], json!([]));
+    f.at(67);
+    assert_eq!(f.pass()["closed"], json!([]));
+    f.at(68);
     let v = f.pass();
     assert_eq!(v["closed"], json!([km]));
     // A lower counter (the slice made again) is no rise; an absent file is unknown.
@@ -2646,10 +2690,15 @@ fn r12_an_apt_start_newer_than_state_json_signals_for_one_pass() {
     f.files.insert(APT.into(), log);
     f.at(5);
     let v = f.pass();
+    // spec: specs/ap/watch.md#R56 — edge-triggered `apt <start>` opens on 1st pass, closes on M_close = 3.
     let ka = k("host", "apt 2026-11-19 00:02:00");
     assert_eq!(v["opened"], json!([ka]));
     assert_eq!(f.finding(&ka)["severity"], "info");
     f.at(10);
+    assert_eq!(f.pass()["closed"], json!([]));
+    f.at(15);
+    assert_eq!(f.pass()["closed"], json!([]));
+    f.at(20);
     let v = f.pass();
     assert_eq!(v["closed"], json!([ka]));
     assert_eq!(f.state()["host"]["apt_start"], "2026-11-19 00:02:00");
@@ -2666,6 +2715,8 @@ fn r12_an_old_agent_cli_is_listed_with_its_pid_name_and_times_only() {
         "   4244  999999 Sat Nov  7 07:03:38 2026 node",
     ]
     .join("\n");
+    let v1 = f.pass();
+    assert_eq!(v1["opened"], json!([]));
     let v = f.pass();
     let ko = k("host", "old cli 4242 Wed Nov 11 23:59:59 2026");
     assert_eq!(v["opened"], json!([ko]));
@@ -2699,7 +2750,7 @@ fn r13_backup_stale_only_while_actions_were_applied_after_it() {
     f.backup_age = 60;
     f.backup.as_mut().unwrap()["backup"] = json!("/invented/backups/c.sqlite");
     f.at(130);
-    let v = f.pass();
+    let v = f.pass_close2();
     assert_eq!(v["closed"], json!([k("records", "backup stale")]));
 }
 
@@ -2723,7 +2774,7 @@ fn r13_a_remote_that_fails_for_25_hours_raises_backup_copy_stale() {
     assert_eq!(f.finding(&kc)["state"], "open");
     f.backup.as_mut().unwrap()["remote"] = json!("unchanged");
     f.at(26 * 60);
-    let v = f.pass();
+    let v = f.pass_close2();
     assert_eq!(v["closed"], json!([kc]));
 }
 
@@ -2759,7 +2810,7 @@ fn r13_no_remote_raises_no_copy_stale() {
     g.backup.as_mut().unwrap()["remote"] = json!("none");
     g.backup_age = 60;
     g.at(25 * 60);
-    let v = g.pass();
+    let v = g.pass_close2();
     assert_eq!(v["closed"], json!([kc]));
     assert_eq!(g.finding(&kc)["state"], "closed");
     assert_eq!(
@@ -2823,7 +2874,7 @@ fn r16_no_login_json_is_no_baseline_and_the_parts_are_unknown() {
     assert_eq!(f.finding(&part)["state"], "open");
     f.record();
     f.at(5);
-    let v = f.pass();
+    let v = f.pass_close2();
     let mut closed: Vec<String> = serde_json::from_value(v["closed"].clone()).unwrap();
     closed.sort();
     let mut want = vec![kn, part];
@@ -3153,7 +3204,9 @@ fn r18_the_unit_files() {
     let timer = include_str!("../../../deploy/ap-watch.timer");
     for line in [
         "[Timer]",
-        "OnCalendar=*:0/5",
+        "OnCalendar=*-*-* *:01/5:30 UTC",
+        "RandomizedDelaySec=5s",
+        "FixedRandomDelay=yes",
         "AccuracySec=1s",
         "Persistent=false",
         "WantedBy=timers.target",
@@ -3203,7 +3256,9 @@ fn r18_the_unit_files() {
     let feed_timer = include_str!("../../../deploy/ap-quota-feed.timer");
     for line in [
         "[Timer]",
-        "OnCalendar=*:30:00",
+        "OnCalendar=*-*-* *:23:10 UTC",
+        "RandomizedDelaySec=10s",
+        "FixedRandomDelay=yes",
         "AccuracySec=1s",
         "Persistent=false",
         "WantedBy=timers.target",
@@ -3238,7 +3293,9 @@ fn r18_the_unit_files() {
     let settings_timer = include_str!("../../../deploy/ap-watch-settings.timer");
     for line in [
         "[Timer]",
-        "OnCalendar=hourly",
+        "OnCalendar=*-*-* *:07:20 UTC",
+        "RandomizedDelaySec=10s",
+        "FixedRandomDelay=yes",
         "AccuracySec=1s",
         "Persistent=false",
         "WantedBy=timers.target",
@@ -3377,7 +3434,7 @@ fn r8_no_state_json_keeps_a_kept_end_failed_finding_open() {
     let d = f.deliver.as_mut().unwrap();
     (d["end"], d["code"]) = (json!("current"), Value::Null);
     f.at(30);
-    let v = f.pass();
+    let v = f.pass_close2();
     assert!(v["closed"].as_array().unwrap().contains(&json!(kf)), "{v}");
     assert_eq!(f.state()["delivery"]["failed"], Value::Null);
 }
@@ -3391,21 +3448,31 @@ fn r8_no_state_json_keeps_the_host_findings_that_compare_with_it() {
     let mut log = f.files[APT].clone();
     log.extend(b"\nStart-Date: 2026-11-19  00:02:00\nCommandline: apt-get install x\n");
     f.files.insert(APT.into(), log);
-    f.at(5);
-    let v = f.pass();
     let (km, ka) = (
         k("host", "slice memory high"),
         k("host", "apt 2026-11-19 00:02:00"),
     );
-    assert_eq!(v["opened"].as_array().unwrap().len(), 2, "{v}");
+    // Pre-existing open info findings (R56: already-open findings are never re-gated by N_open).
+    f.plant(
+        &km,
+        stored("host", "slice memory high: x", "info", "open", BASE),
+    );
+    f.plant(
+        &ka,
+        stored("host", "apt 2026-11-19 00:02:00: x", "info", "open", BASE),
+    );
     std::fs::remove_file(f.dir.join("state.json")).unwrap();
     f.at(10);
     let v = f.pass();
     assert_eq!(v["closed"], json!([]), "{v}");
     assert_eq!(f.finding(&km)["state"], "open");
     assert_eq!(f.finding(&ka)["state"], "open");
-    // The next pass has its baseline: both families are known again.
+    // Info M_close = 3 consecutive clean passes once state.json baseline exists.
     f.at(15);
+    assert_eq!(f.pass()["closed"], json!([]));
+    f.at(20);
+    assert_eq!(f.pass()["closed"], json!([]));
+    f.at(25);
     let v = f.pass();
     let closed = v["closed"].as_array().unwrap();
     assert!(
@@ -3544,6 +3611,17 @@ fn r12_cpu_at_the_limit_is_no_signal() {
     f.reset();
     f.at(5);
     cpu(&mut f, CPU50, 150_000_000, 0);
+    let v1 = f.pass();
+    assert_eq!(v1["detectors"]["host"]["busy"], 50, "{v1}");
+    assert_eq!(v1["closed"], json!([]));
+    // Second consecutive clean pass at 50% busy closes the act finding (R56 M_close = 2).
+    f.at(10);
+    cpu(
+        &mut f,
+        [1_800, 0, 200, 1_600, 200, 0, 0, 200],
+        300_000_000,
+        0,
+    );
     let v = f.pass();
     assert_eq!(v["detectors"]["host"]["busy"], 50, "{v}");
     assert_eq!(cpu_actions(&f), vec!["close_finding"], "{v}");
@@ -3831,7 +3909,7 @@ fn r21_accounts_sign_in_expiry_absent_and_no_secret_bytes() {
             .into_bytes(),
     );
     f.at(74 * 60);
-    let v = f.pass();
+    let v = f.pass_close2();
     assert_eq!(v["closed"], json!([k1]));
     assert_eq!(f.finding(&k2a)["state"], "open");
     // Check no secret text entered state.json or any store body.
@@ -3915,6 +3993,7 @@ fn r22_accounts_limit_newest_per_window_and_search_failure() {
             "limit": json!({"window": "five_hour", "utilization": 0.99}).to_string()
         }),
     );
+    let _ = f.pass();
     let v = f.pass();
     let kb = k("accounts", &format!("limit {d2}"));
     let kc = k("accounts", &format!("limit {d3}"));
@@ -4000,8 +4079,10 @@ fn accounts_unused_for_30_days_listed() {
     f.runs
         .insert("run-codex-ws".into(), run_of("codex", "ws-x", 45 * DAY));
     f.runs.insert("run-agy-c".into(), run_of("agy", "c", DAY));
-    let v = f.pass();
+    let v1 = f.pass();
     assert_eq!(run_searches(&f), 1);
+    assert_eq!(v1["opened"], json!([]));
+    let v = f.pass();
     let kc = k("accounts", "unused claude .claude");
     let kb = k("accounts", "unused agy b");
     let kx = k("accounts", "unused codex .codex-template");
@@ -4035,7 +4116,12 @@ fn accounts_unused_for_30_days_listed() {
     // A run of agy b closes its finding; the others stay open.
     f.runs
         .insert("run-agy-b".into(), run_of("agy", "b", 2 * DAY));
+    // spec: specs/ap/watch.md#R56 — Info finding closes on 3rd consecutive clean pass.
     f.at(5);
+    assert_eq!(f.pass()["closed"], json!([]));
+    f.at(10);
+    assert_eq!(f.pass()["closed"], json!([]));
+    f.at(15);
     f.reset();
     let v = f.pass();
     assert_eq!(run_searches(&f), 1);
@@ -4093,6 +4179,7 @@ fn accounts_unused_reads_no_account_file() {
     }
     f.runs
         .insert("run-other".into(), run_of("agy", "other", 3_600));
+    let _ = f.pass();
     let v = f.pass();
     let mut opened: Vec<String> = serde_json::from_value(v["opened"].clone()).unwrap();
     opened.sort();
@@ -4108,7 +4195,14 @@ fn accounts_unused_reads_no_account_file() {
         .iter()
         .filter(|p| [claude, agy, codex].iter().any(|d| p.starts_with(d)))
         .collect();
-    assert_eq!(touched, [&format!("{claude}/.credentials.json")]);
+    // Two passes ran for R56 N_open = 2 on Info findings; each pass read only .credentials.json.
+    assert!(
+        !touched.is_empty()
+            && touched
+                .iter()
+                .all(|p| **p == format!("{claude}/.credentials.json")),
+        "{touched:?}"
+    );
     for (program, args) in f.programs() {
         assert!(
             !args
@@ -4162,7 +4256,7 @@ fn r23_checks_main_red_newest_completed_workflow() {
         ),
     );
     f.at(5);
-    let v = f.pass();
+    let v = f.pass_close2();
     assert_eq!(v["closed"], json!([kr]));
 }
 
@@ -4216,7 +4310,7 @@ fn trunk_missing_closes_when_declared() {
     assert_eq!(v["opened"], json!([kt]), "{v}");
     f.trunks = Some(BTreeMap::from([(format!("{repo}:main"), repo.to_owned())]));
     f.at(5);
-    let v = f.pass();
+    let v = f.pass_close2();
     assert_eq!(v["opened"], json!([]), "{v}");
     assert_eq!(v["closed"], json!([kt]), "{v}");
 }
@@ -4334,6 +4428,7 @@ fn r25_checks_settings_exit_1_refused_failed_and_gh_failures() {
 
     // A pass uses the fresh settings.json and makes no github/apply (python3) call.
     f.reset();
+    let _ = f.pass();
     let v = f.pass();
     assert_eq!(v["detectors"]["checks"]["state"], "ok");
     assert!(
@@ -4558,7 +4653,7 @@ fn r38_unreadable_escalates_to_urgent_on_twelfth_consecutive_pass() {
         "answer": {"mode": "check", "repositories": []}
     }));
     f.at(14 * 5);
-    let v = f.pass();
+    let v = f.pass_close2();
     assert_eq!(v["detectors"]["checks"]["state"], "ok");
     assert_eq!(v["closed"], json!([ku]));
     let s = f.state();
@@ -4615,7 +4710,7 @@ fn r26_runtimes_version_change_help_matching_and_kept_version() {
         ok("  --print, --output-format <fmt>\n  --model <m>\n  --dangerously-skip-permissions\n  --print-timeout <t>\n  --x, --conversation <id>\n"),
     );
     f.at(15);
-    let v = f.pass();
+    let v = f.pass_close2();
     assert_eq!(v["closed"], json!([kf]));
     assert_eq!(f.state()["runtimes"]["agy"]["version"], "agy 2.0.0");
     // `--help` failure -> `cli <name> help`, kept version unchanged.
@@ -5079,7 +5174,7 @@ fn r28_unit_files_of_the_installed_commit_are_compared() {
         f.deploy["ap-watch.timer"].2.clone(),
     );
     f.at(10);
-    let v = f.pass();
+    let v = f.pass_close2();
     let mut closed: Vec<String> = serde_json::from_value(v["closed"].clone()).unwrap();
     closed.sort();
     assert_eq!(closed, want);
@@ -5359,7 +5454,7 @@ fn r30_an_unreachable_check_opens_pc_down_and_a_newer_one_on_the_pc_closes_it() 
         checks_line(now - 60, "pc", Value::Null),
     ];
     put(&mut f, CHECKS_LOG, &lines);
-    let v = f.pass();
+    let v = f.pass_close2();
     assert_eq!(v["closed"], json!([pc_key()]), "{v}");
     assert_eq!(f.finding(&pc_key())["state"], "closed");
 }
@@ -5414,7 +5509,7 @@ fn r30_a_door_check_that_fell_back_is_a_reading_and_a_door_fn_is_not() {
         &[checks_line(now - 840, "pc", Value::Null)],
     );
     f.at(32);
-    let v = f.pass();
+    let v = f.pass_close2();
     assert_eq!(v["closed"], json!([pc_key()]), "{v}");
     // A door line with an integer exit reached the PC; a later one that ran on it closes as well.
     lines.push(door_line(
@@ -5542,7 +5637,7 @@ fn r30_without_a_reading_of_the_last_60_minutes_an_open_pc_down_is_neither_seen_
         &[checks_line(now + 90, "pc", Value::Null)],
     );
     f.at(71);
-    let v = f.pass();
+    let v = f.pass_close2();
     assert_eq!(v["closed"], json!([pc_key()]), "{v}");
 }
 
@@ -5610,7 +5705,7 @@ fn r30_a_policy_without_the_pc_closes_it_and_no_policy_or_a_malformed_one_leaves
         );
         f.reset();
         f.at(12);
-        let v = f.pass();
+        let v = f.pass_close2();
         assert!(
             v["closed"].as_array().unwrap().contains(&json!(pc_key())),
             "{v}"
@@ -5621,14 +5716,14 @@ fn r30_a_policy_without_the_pc_closes_it_and_no_policy_or_a_malformed_one_leaves
             "{reads:?}"
         );
     }
-    // The pass reads the policy file once.
+    // Each pass in pass_close2 reads the policy file once (2 passes = 2 reads).
     let reads = f.reads.borrow();
     assert_eq!(
         reads
             .iter()
             .filter(|p| *p == "/invented/policy.json")
             .count(),
-        1
+        2
     );
 }
 
@@ -5666,7 +5761,7 @@ fn r30_a_busy_pc_that_answered_gives_no_signal_and_closes_an_open_finding() {
             now - 7_200,
         ),
     );
-    let v = f.pass();
+    let v = f.pass_close2();
     assert_eq!(v["closed"], json!([pc_key()]), "{v}");
 }
 
@@ -5861,9 +5956,11 @@ fn r33_pc_ont_drift_detects_absent_and_altered_and_skips_offline_or_unconfigured
     let bad_sha = sha("tampered-ont\n");
     f.pc_ssh = Ok((0, format!("{bad_sha}\n")));
     f.at(10);
-    let v = f.pass();
+    let v1 = f.pass();
     let kd = k("drift", "drift pc ont");
-    assert_eq!(opened(&v), vec![kd.clone()], "{v}");
+    assert_eq!(opened(&v1), vec![kd.clone()], "{v1}");
+    assert_eq!(v1["closed"], json!([]));
+    let v = f.pass();
     assert_eq!(v["closed"], json!([ka]), "{v}");
     let found = f.finding(&kd);
     assert_eq!(
@@ -5879,7 +5976,7 @@ fn r33_pc_ont_drift_detects_absent_and_altered_and_skips_offline_or_unconfigured
     // 5. Next pass with matching digest closes `drift pc ont`.
     f.pc_ssh = Ok((0, format!("{}\n", sha("ont-binary\n"))));
     f.at(15);
-    let v = f.pass();
+    let v = f.pass_close2();
     assert_eq!(v["closed"], json!([kd]), "{v}");
 
     // 6. PC offline (non-zero exit or 15 s timeout) emits NO drift signal.
@@ -5917,7 +6014,7 @@ fn r33_pc_ont_drift_detects_absent_and_altered_and_skips_offline_or_unconfigured
     assert_eq!(f.finding(&kd)["state"], "open");
     f.pc_ssh = Ok((0, format!("{}\n", sha("ont-binary\n"))));
     f.at(15);
-    let v = f.pass();
+    let v = f.pass_close2();
     assert_eq!(v["closed"], json!([kd]), "{v}");
 }
 
@@ -6003,7 +6100,7 @@ fn r10_delivery_pc_sync_blocked_opens_escalates_preserves_on_unreachable_and_clo
         "code": null,
     });
     f.at(75);
-    let v = f.pass();
+    let v = f.pass_close2();
     assert_eq!(v["closed"], json!([kp]), "{v}");
 }
 
@@ -6172,7 +6269,7 @@ fn token_expiry_within_14_days_emits_act_signal() {
         ))),
     );
     f.at(5);
-    let v = f.pass();
+    let v = f.pass_close2();
     assert_eq!(v["closed"], json!([kt]), "{v}");
 }
 
@@ -6863,9 +6960,11 @@ fn r30_r33_stopped_cloud_is_never_pc_down_or_drift_and_drift_runs_only_when_it_a
     // 3. When cloud answers `ABSENT` -> emits `drift cloud ont absent` and closes `drift cloud ont`.
     f.cloud_ssh = Some(Ok((0, "ABSENT\n".into())));
     f.at(10);
-    let v = f.pass();
+    let v1 = f.pass();
     let ka = k("drift", "drift cloud ont absent");
-    assert_eq!(opened(&v), vec![ka.clone()], "{v}");
+    assert_eq!(opened(&v1), vec![ka.clone()], "{v1}");
+    assert_eq!(v1["closed"], json!([]));
+    let v = f.pass();
     assert_eq!(v["closed"], json!([kc]), "{v}");
 }
 
@@ -6912,7 +7011,7 @@ fn r33_stopped_cloud_vm_preserves_open_drift_cloud_ont_until_fixed() {
     let good_sha = sha("ont-binary\n");
     f.cloud_ssh = Some(Ok((0, format!("{good_sha}\n"))));
     f.at(20);
-    let v = f.pass();
+    let v = f.pass_close2();
     assert_eq!(v["closed"], json!([kc]), "{v}");
     assert_eq!(f.finding(&kc)["state"], "closed");
 }
@@ -7063,7 +7162,7 @@ fn r25_r38_one_failed_hourly_settings_read_uses_last_good_and_does_not_escalate(
     assert_eq!(written["last_good"]["read_at"], utc(BASE + 120 * 60));
 
     f.at(125);
-    let v = f.pass();
+    let v = f.pass_close2();
     assert_eq!(v["detectors"]["checks"]["state"], "ok", "{v}");
     assert_eq!(f.finding(&ksr)["state"], "closed");
     assert_eq!(f.finding(&kd)["state"], "closed");
@@ -7433,7 +7532,7 @@ fn r25_r38_gh_read_failure_in_apply_uses_last_good_and_does_not_escalate() {
     assert_eq!(written["last_good"]["read_at"], utc(BASE + 120 * 60));
 
     f.at(125);
-    let v = f.pass();
+    let v = f.pass_close2();
     assert_eq!(v["detectors"]["checks"]["state"], "ok", "{v}");
     assert_eq!(f.finding(&ksr)["state"], "closed");
     assert_eq!(f.finding(&kd)["state"], "closed");
@@ -7703,7 +7802,7 @@ fn transcripts_hit_names_path_and_line_never_the_text() {
     set_mtime(std::path::Path::new(&rec), now + 600);
     f.reset();
     f.at(10);
-    let v = f.pass();
+    let v = f.pass_close2();
     assert_eq!(v["closed"], json!([kt]), "{v}");
     assert_eq!(
         v["detectors"]["transcripts"],
@@ -7990,9 +8089,12 @@ fn transcripts_reads_appended_bytes_only_and_bounds_a_pass() {
     std::fs::write(&rec, &dirty).unwrap();
     set_mtime(std::path::Path::new(&rec), now + 300);
     f.at(6);
-    let v = f.pass();
+    let v1 = f.pass();
     let kg = k("transcripts", "secret github_token");
-    assert_eq!(v["opened"], json!([kg]), "{v}");
+    assert_eq!(v1["opened"], json!([kg]), "{v1}");
+    assert_eq!(v1["closed"], json!([]));
+    f.at(7);
+    let v = f.pass();
     assert_eq!(v["closed"], json!([ko]), "{v}");
     assert_eq!(
         f.finding(&kg)["evidence"],
@@ -8142,7 +8244,7 @@ fn a_met_stage3_trigger_opens_one_storage_finding() {
     let only = storage_line(f.now() - 60, &json!([describe_trigger()]));
     put_storage(&mut f, STORAGE_CHECK, &[newest.clone(), only]);
     f.at(75);
-    let v = f.pass();
+    let v = f.pass_close2();
     assert_eq!(v["closed"], json!([db.clone()]), "{v}");
     assert!(
         f.finding(&db)["reason"]
@@ -8153,7 +8255,7 @@ fn a_met_stage3_trigger_opens_one_storage_finding() {
     let none = storage_line(f.now() - 60, &json!([]));
     put_storage(&mut f, STORAGE_CHECK, &[newest.clone(), none]);
     f.at(80);
-    let v = f.pass();
+    let v = f.pass_close2();
     assert_eq!(v["closed"], json!([describe.clone()]), "{v}");
     // Met again: the closed findings reopen.
     put_storage(&mut f, STORAGE_CHECK, std::slice::from_ref(&newest));
@@ -8223,7 +8325,7 @@ fn a_stale_or_bad_storage_line_makes_the_detector_unreadable() {
     f.at(15);
     let edge = storage_line(f.now() - 48 * 3_600, &json!([db_trigger()]));
     put_storage(&mut f, STORAGE_CHECK, &[edge]);
-    let v = f.pass();
+    let v = f.pass_close2();
     assert_eq!(v["detectors"]["storage"]["state"], "ok", "{v}");
     assert_eq!(v["closed"], json!([unreadable.clone()]), "{v}");
     // A newest line that is not JSON, one without `stage3_triggers`, a trigger without a metric
@@ -8280,7 +8382,7 @@ fn the_storage_record_is_the_one_the_policys_measure_member_names() {
     );
     f.at(10);
     f.reset();
-    let v = f.pass();
+    let v = f.pass_close2();
     assert!(v["closed"].as_array().unwrap().contains(&json!(db)), "{v}");
     assert!(f.reads.borrow().iter().any(|p| p == STORAGE_CHECK));
 }
@@ -8304,7 +8406,7 @@ fn r11_ap_pg_dump_and_ap_store_archive_are_read_once_installed() {
         // A daily timer: three intervals are 259,200 seconds.
         f.trigger_age.insert(format!("{name}.timer"), 259_100);
         f.at(5);
-        let v = f.pass();
+        let v = f.pass_close2();
         assert_eq!(
             v["closed"],
             json!([k("services", &format!("timer {name}"))])
@@ -8359,12 +8461,40 @@ fn pc_flow_port_and_idle_open_findings_with_pc_subject_watch_md_r53() {
         .to_string()
         .into_bytes(),
     );
+    let v1 = f.pass();
+    assert!(
+        v1["opened"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(k("host", "pc flow port 8080"))),
+        "{v1}"
+    );
+    // Append a newer load.jsonl minute so pass #2 satisfies R56 N_open = 2 for Info `pc flow idle`.
+    let mut load = f.files["/var/lib/agent-platform/measure/load.jsonl"].clone();
+    load.extend(b"\n");
+    load.extend(
+        json!({
+            "at": "2026-11-18T23:58:00Z",
+            "load1": 0.5,
+            "cpus": 2,
+            "agents_slice": null,
+            "tailnet": [{
+                "peer": "ap-stages",
+                "port": 8080,
+                "opened_by": "peer",
+                "bytes_in": 123,
+                "bytes_out": 456,
+                "sockets": 1,
+                "new": 1
+            }]
+        })
+        .to_string()
+        .into_bytes(),
+    );
+    f.files
+        .insert("/var/lib/agent-platform/measure/load.jsonl".into(), load);
     let v = f.pass();
     let opened = v["opened"].as_array().unwrap();
-    assert!(
-        opened.contains(&json!(k("host", "pc flow port 8080"))),
-        "{v}"
-    );
     assert!(opened.contains(&json!(k("host", "pc flow idle"))), "{v}");
 }
 
@@ -8451,6 +8581,31 @@ fn pc_flow_idle_respects_open_and_ended_pc_runs_watch_md_r53() {
         .to_string()
         .into_bytes(),
     );
+    let _ = f.pass();
+    // Append a second idle minute after flow_at so R56 N_open = 2 opens `pc flow idle`.
+    let mut load = f.files["/var/lib/agent-platform/measure/load.jsonl"].clone();
+    load.extend(b"\n");
+    load.extend(
+        json!({
+            "at": "2026-11-18T23:58:00Z",
+            "load1": 0.5,
+            "cpus": 2,
+            "agents_slice": null,
+            "tailnet": [{
+                "peer": "ap-stages",
+                "port": 7432,
+                "opened_by": "peer",
+                "bytes_in": 100,
+                "bytes_out": 200,
+                "sockets": 1,
+                "new": 0
+            }]
+        })
+        .to_string()
+        .into_bytes(),
+    );
+    f.files
+        .insert("/var/lib/agent-platform/measure/load.jsonl".into(), load);
     let v2 = f.pass();
     let opened2 = v2["opened"].as_array().unwrap();
     assert!(opened2.contains(&json!(k("host", "pc flow idle"))), "{v2}");
@@ -8486,6 +8641,12 @@ fn pc_flow_a_failed_run_search_makes_only_pc_flow_idle_unknown_watch_md_r53() {
         "/var/lib/agent-platform/measure/load.jsonl".into(),
         series("2026-11-18T23:55:00Z", 7432),
     );
+    let _ = f.pass();
+    let mut load = f.files["/var/lib/agent-platform/measure/load.jsonl"].clone();
+    load.push(b'\n');
+    load.extend(series("2026-11-18T23:55:30Z", 7432));
+    f.files
+        .insert("/var/lib/agent-platform/measure/load.jsonl".into(), load);
     let v = f.pass();
     let idle = k("host", "pc flow idle");
     assert!(
@@ -8949,7 +9110,7 @@ fn r30_pc_down_suppressed_by_active_host_hold_and_counts_pc_queue_timeout_reache
             checks_line(now - 30, "local", json!("pc_queue_timeout")),
         ],
     );
-    let v = f.pass();
+    let v = f.pass_close2();
     assert_eq!(v["closed"], json!([pc_key()]), "{v}");
     assert_eq!(f.finding(&pc_key())["state"], "closed");
     // 6. Door line with `pc_queue_timeout` also counts as `reached` (re-check against unreachable).
@@ -9162,7 +9323,7 @@ fn delivery_pass_feed_deduplicates_covered_causes_ignores_skipped_and_is_idempot
     .join("\n");
     f.journalctl_out
         .insert("ap-deliver.service".into(), ok(&journal2));
-    let v3 = f.pass();
+    let v3 = f.pass_close2();
     assert_eq!(
         f.finding(&k("delivery", "pass scripts:ap-batch-claude write_failed"))["state"],
         "closed",
@@ -9277,7 +9438,7 @@ fn delivery_pass_preserves_intermittent_cloud_spoke_finding_across_gaps() {
     .join("\n");
     f.journalctl_out
         .insert("ap-deliver.service".into(), ok(&journal4));
-    let v4 = f.pass();
+    let v4 = f.pass_close2();
     let closed: BTreeSet<String> = v4["closed"]
         .as_array()
         .unwrap()
@@ -9413,7 +9574,7 @@ fn unit_only_failure_without_ap_pass_opens_pass_unit_and_recovers() {
             json!([{"member": "backup", "member_result": "ok", "reason_code": "ok", "detail": ""}]),
         )),
     );
-    let v2 = f.pass();
+    let v2 = f.pass_close2();
     let closed: BTreeSet<String> = v2["closed"]
         .as_array()
         .unwrap()
@@ -9648,7 +9809,7 @@ fn compliance_detects_missing_review_unit_and_banned_models() {
     assert_eq!(f.finding(&rk)["state"], "open");
     assert_eq!(f.finding(&mk)["state"], "open");
 
-    // Clearing offenders closes both compliance findings.
+    // Clearing offenders closes both compliance findings after M_close = 2 clean passes (R56).
     f.review_search_fails = false;
     f.reviews
         .retain(|(k, _)| k != "rev-bad" && k != "rev-packet-orphan");
@@ -9660,6 +9821,135 @@ fn compliance_detects_missing_review_unit_and_banned_models() {
         json!({"state": "ok", "signals": 0}),
         "{v_ok}"
     );
+    assert_eq!(f.finding(&rk)["state"], "open");
+    assert_eq!(f.finding(&mk)["state"], "open");
+    f.at(10);
+    let _ = f.pass();
     assert_eq!(f.finding(&rk)["state"], "closed");
     assert_eq!(f.finding(&mk)["state"], "closed");
+}
+
+// spec: specs/ap/watch.md#R56
+#[test]
+fn w16_r56_info_hysteresis_opens_on_2_and_closes_on_3_and_error_freezes() {
+    let mut f = F::quiet();
+    let key = k("host", "slice memory high");
+    // F::quiet() already recorded memory_high = 0, so high 6 is breach #1 (deferred by N_open=2).
+    f.files.insert(MEMORY_EVENTS.into(), b"high 6\n".to_vec());
+    f.at(5);
+    let v = f.pass();
+    assert_eq!(v["opened"], json!([]), "Info must not open on 1st breach");
+    // Rise counter -> 7 (2nd consecutive Info breach within 60m hold): opens!
+    f.files.insert(MEMORY_EVENTS.into(), b"high 7\n".to_vec());
+    f.at(10);
+    let v = f.pass();
+    assert!(v["opened"].as_array().unwrap().contains(&json!(key)));
+    assert_eq!(f.finding(&key)["severity"], "info");
+
+    // Advance past 60m hold so signal clears: 1st clean pass keeps open.
+    f.at(80);
+    let v = f.pass();
+    assert_eq!(v["closed"], json!([]));
+    // 2nd clean pass keeps open (Info M_close = 3).
+    f.at(85);
+    let v = f.pass();
+    assert_eq!(v["closed"], json!([]));
+    // Detector error freezes clear_streak at 2 (never closes!).
+    f.dead.insert("df".into());
+    f.at(90);
+    let v = f.pass();
+    assert_eq!(v["detectors"]["host"]["state"], "unreadable");
+    assert_eq!(v["closed"], json!([]));
+    assert_eq!(f.finding(&key)["state"], "open");
+    // Detector recovers: 3rd clean pass closes!
+    f.dead.clear();
+    f.at(95);
+    let v = f.pass();
+    assert!(v["closed"].as_array().unwrap().contains(&json!(key)));
+}
+
+// spec: specs/ap/watch.md#R56
+#[test]
+fn w16_r56_pre_upgrade_open_info_not_regated_and_warn_state_loads() {
+    let mut f = F::quiet();
+    let key = k("host", "slice memory high");
+    // Plant pre-upgrade open Info finding with RECENT last_seen_at + legacy state.json holding "warn".
+    f.plant(
+        &key,
+        stored("host", "slice memory high: x", "info", "open", BASE),
+    );
+    std::fs::write(
+        f.dir.join("state.json"),
+        serde_json::to_vec(&json!({
+            "host": {"memory_high": 6, "memory_high_at": BASE},
+            "hysteresis": {
+                key.clone(): {
+                    "detector": "host",
+                    "breach_streak": 0,
+                    "clear_streak": 0,
+                    "severity": "warn"
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    f.files.insert(MEMORY_EVENTS.into(), b"high 7\n".to_vec());
+    f.at(5);
+    let _ = f.pass();
+    // Legacy "warn" loaded cleanly and streak incremented to 1 on open finding (not reset/dropped).
+    assert_eq!(f.state()["hysteresis"][&key]["breach_streak"], 1);
+    assert_eq!(f.finding(&key)["state"], "open");
+}
+
+// spec: specs/ap/watch.md#R56
+#[test]
+fn w16_r56_unopened_info_unknown_family_freezes_streak() {
+    let mut f = F::quiet();
+    f.policy = Some("/etc/agent-platform/policy.json".into());
+    f.files.insert(
+        "/etc/agent-platform/policy.json".into(),
+        json!({"hosts": {"pc": {"ssh": "apcheck@ap-checks", "stages": {"ssh": "apstage@ap-stages"}}}})
+            .to_string()
+            .into_bytes(),
+    );
+    let series = |at: &str| {
+        format!(
+            r#"{{"at":"{at}","load1":0.5,"cpus":2,"agents_slice":null,"tailnet":[{{"peer":"ap-stages","port":7432,"opened_by":"peer","bytes_in":10,"bytes_out":20,"sockets":1,"new":1}}]}}"#
+        )
+        .into_bytes()
+    };
+    let idle = k("host", "pc flow idle");
+    // Pass 1: 1st Info breach (N_open = 2 defers opening, breach_streak = 1 saved with family).
+    f.files.insert(
+        "/var/lib/agent-platform/measure/load.jsonl".into(),
+        series("2026-11-18T23:55:00Z"),
+    );
+    assert_eq!(f.pass()["opened"], json!([]));
+    assert_eq!(f.state()["hysteresis"][&idle]["breach_streak"], 1);
+    assert_eq!(f.state()["hysteresis"][&idle]["family"], "pc flow idle");
+
+    // Pass 2: run search fails -> `pc flow idle` is unknown; unopened streak MUST freeze, not prune!
+    f.run_search_fails = true;
+    f.at(5);
+    let v2 = f.pass();
+    assert!(
+        !v2["opened"].as_array().unwrap().contains(&json!(idle)),
+        "{v2}"
+    );
+    assert_eq!(f.state()["hysteresis"][&idle]["breach_streak"], 1);
+
+    // Pass 3: run search recovers + 2nd breach -> opens immediately (streak reached 2).
+    f.run_search_fails = false;
+    let mut load = f.files["/var/lib/agent-platform/measure/load.jsonl"].clone();
+    load.push(b'\n');
+    load.extend(series("2026-11-18T23:56:00Z"));
+    f.files
+        .insert("/var/lib/agent-platform/measure/load.jsonl".into(), load);
+    f.at(10);
+    let v = f.pass();
+    assert!(
+        v["opened"].as_array().unwrap().contains(&json!(idle)),
+        "{v}"
+    );
 }

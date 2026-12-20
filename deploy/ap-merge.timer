@@ -5,6 +5,7 @@ Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/dep
 [Timer]
 OnBootSec=1min
 OnUnitInactiveSec=1min
+RandomizedDelaySec=5s
 AccuracySec=1s
 
 [Install]

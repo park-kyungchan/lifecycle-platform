@@ -3,7 +3,150 @@
 use crate::host::{Failure, Host, LIMIT, System, digest, error, fail, id};
 use crate::store::{self, Actor, Applied, Found, at, bad, only, shaped, sized};
 use serde_json::{Value, json};
-use std::{ffi::OsString, io::Write, process::ExitCode};
+use std::{
+    ffi::OsString,
+    fs::{DirBuilder, OpenOptions},
+    io::Write,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+    process::ExitCode,
+    time::{Duration, Instant},
+};
+
+const SEEN_CACHE_DEFAULT: &str = "/var/lib/agent-platform/request-hook/seen.json";
+const SEEN_CACHE_ENV: &str = "AP_REQUEST_SEEN_FILE";
+const SEEN_CACHE_CAP: usize = 512;
+const SEEN_LOCK_BUDGET: Duration = Duration::from_millis(100);
+
+fn seen_cache_path(s: &impl System) -> Option<PathBuf> {
+    if let Some((_, v)) = s
+        .environment()
+        .into_iter()
+        .rev()
+        .find(|(k, _)| k == SEEN_CACHE_ENV)
+    {
+        return (!v.is_empty()).then(|| PathBuf::from(v));
+    }
+    Some(PathBuf::from(SEEN_CACHE_DEFAULT))
+}
+
+fn load_seen_entries(path: &Path) -> Vec<(String, String)> {
+    let Ok(bytes) = std::fs::read(path) else {
+        return Vec::new();
+    };
+    let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
+        return Vec::new();
+    };
+    v["entries"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| {
+            let rid = e["rid"].as_str()?.to_owned();
+            let seen_at = e["seen_at"].as_str().unwrap_or_default().to_owned();
+            Some((rid, seen_at))
+        })
+        .collect()
+}
+
+fn seen_cache_contains(path: &Path, rid: &str) -> bool {
+    load_seen_entries(path).iter().any(|(k, _)| k == rid)
+}
+
+/// Persists a verified `apply_rid` into `<state_dir>/request-hook/seen.json` (M6: NEVER sets
+/// `0o700` on shared parent `state_dir`; creates missing parent with default umask and creates
+/// ONLY the leaf `request-hook/` dir with `0o700`, rejecting symlinks, lock/temp files `0o600`).
+/// Fails open if lock acquisition exceeds `100ms` or any I/O fails.
+fn seen_cache_record(path: &Path, rid: &str, seen_at: &str) {
+    let Some(dir) = path.parent() else {
+        return;
+    };
+    if !dir.exists() {
+        // Create any missing parent directory WITHOUT mode 0o700 so shared state_dir keeps umask.
+        if let Some(parent) = dir.parent()
+            && !parent.exists()
+            && std::fs::create_dir_all(parent).is_err()
+        {
+            return;
+        }
+        let mut b = DirBuilder::new();
+        if dir.file_name().and_then(|n| n.to_str()) == Some("request-hook") {
+            b.mode(0o700);
+        }
+        if b.create(dir).is_err() && !dir.is_dir() {
+            return;
+        }
+    }
+    // Reject symlinks on the leaf directory and never chmod a shared parent directory.
+    if let Ok(meta) = std::fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return;
+        }
+        if dir.file_name().and_then(|n| n.to_str()) == Some("request-hook") {
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
+    } else {
+        return;
+    }
+    let lock_path = path.with_extension("json.lock");
+    let Ok(lock_file) = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+        .open(&lock_path)
+    else {
+        return;
+    };
+    let deadline = Instant::now() + SEEN_LOCK_BUDGET;
+    loop {
+        match rustix::fs::flock(
+            &lock_file,
+            rustix::fs::FlockOperation::NonBlockingLockExclusive,
+        ) {
+            Ok(()) => break,
+            Err(_) => {
+                if Instant::now() >= deadline {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+    let mut entries = load_seen_entries(path);
+    entries.retain(|(k, _)| k != rid);
+    entries.push((rid.to_owned(), seen_at.to_owned()));
+    if entries.len() > SEEN_CACHE_CAP {
+        let drop_n = entries.len() - SEEN_CACHE_CAP;
+        entries.drain(..drop_n);
+    }
+    let json_entries: Vec<Value> = entries
+        .into_iter()
+        .map(|(k, t)| json!({"rid": k, "seen_at": t}))
+        .collect();
+    let payload = json!({"entries": json_entries}).to_string();
+    let tmp_path = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp_path);
+    let wrote = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+        .open(&tmp_path)
+        .and_then(|mut f| {
+            f.write_all(payload.as_bytes())?;
+            f.sync_all()
+        })
+        .is_ok();
+    if wrote {
+        let _ = std::fs::rename(&tmp_path, path);
+    } else {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    let _ = rustix::fs::flock(&lock_file, rustix::fs::FlockOperation::Unlock);
+}
 
 /// The usage text of `ap request` (`ap request --help` and `ap request help` print it).
 pub const HELP: &str = "Usage: ap request [--store <path>] [--text] < request.json\nRecords a message of the user as a request of the store with its words, routes it, sets requests aside, or lists the current requests of a topic; one JSON answer.\n";
@@ -860,25 +1003,49 @@ fn agy_prompt_recorded(
         role: "lead",
     };
     let apply_rid = format!("{rid}-record");
+    // Scope seen-cache keys by store path digest so `--store` overrides never cross-contaminate.
+    let store_scope = &digest(store.unwrap_or("default").as_bytes())[..12];
+    let cache_key = format!("{store_scope}:{apply_rid}");
+    let cache_path = seen_cache_path(s);
+    // W16 16.3 (M9): PreInvocation-only verified `rid` fast-path BEFORE `store::action_applied`
+    // (avoids PG17 seq scan on repeated fires). Unverified `rid`s are NEVER cached.
+    if verified
+        && let Some(ref cp) = cache_path
+        && seen_cache_contains(cp, &cache_key)
+    {
+        return Ok(None);
+    }
     // Check action_log before calling record_request so repeated PreInvocation fires for the same
     // (conversationId, lastUserInput) do not emit request_id_reused refusals when said_at advances.
     if matches!(
         store::action_applied(s, store, "ap", actor.agent, &apply_rid, "record_request"),
         Ok(true)
     ) {
+        if verified && let Some(ref cp) = cache_path {
+            seen_cache_record(cp, &cache_key, &w.said_at);
+        }
         return Ok(None);
     }
-    let applied = match store::record_request(s, store, &actor, apply_rid, p) {
+    let applied = match store::record_request(s, store, &actor, apply_rid.clone(), p) {
         Ok(a) => a,
         Err(f) => {
             let code = store::code(&f);
             // Concurrent race: same (conversationId, lastUserInput) committed after the log check.
             if code == "request_id_reused" {
+                if verified && let Some(ref cp) = cache_path {
+                    seen_cache_record(cp, &cache_key, &w.said_at);
+                }
                 return Ok(None);
             }
             return Err(code);
         }
     };
+    if verified
+        && matches!(applied.outcome.as_str(), "applied" | "already_applied")
+        && let Some(ref cp) = cache_path
+    {
+        seen_cache_record(cp, &cache_key, &w.said_at);
+    }
     if applied.outcome != "applied" {
         // Deduplicated: already recorded on an earlier invocation of this turn.
         return Ok(None);
@@ -1458,4 +1625,233 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
         }
     };
     ExitCode::from(if written.is_ok() { status } else { 4 })
+}
+
+#[cfg(test)]
+mod w16_seen_cache_tests {
+    use super::*;
+    use crate::host::{Answer, Reply};
+
+    #[test]
+    fn seen_cache_permissions_dedupe_and_fifo_cap_512() {
+        let base = std::env::temp_dir().join(format!("w16-seen-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let hook_dir = base.join("request-hook");
+        let cache = hook_dir.join("seen.json");
+
+        for i in 1..=513 {
+            seen_cache_record(
+                &cache,
+                &format!("hook-rid-{i}-record"),
+                "2026-12-20T04:00:00Z",
+            );
+        }
+        // Shared parent dir permissions MUST stay untouched (M6).
+        let base_mode = std::fs::metadata(&base).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            base_mode, 0o755,
+            "parent state_dir mode must not be modified"
+        );
+        let hook_mode = std::fs::metadata(&hook_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(hook_mode, 0o700, "request-hook subdir must be 0o700");
+        let file_mode = std::fs::metadata(&cache).unwrap().permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o600, "seen.json must be 0o600");
+        let lock_mode = std::fs::metadata(cache.with_extension("json.lock"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(lock_mode, 0o600, "seen.json.lock must be 0o600");
+
+        let entries = load_seen_entries(&cache);
+        assert_eq!(entries.len(), SEEN_CACHE_CAP);
+        assert!(
+            !seen_cache_contains(&cache, "hook-rid-1-record"),
+            "oldest entry must be evicted"
+        );
+        assert!(seen_cache_contains(&cache, "hook-rid-2-record"));
+        assert!(seen_cache_contains(&cache, "hook-rid-513-record"));
+
+        // Re-inserting an existing rid deduplicates without growing beyond 512.
+        seen_cache_record(&cache, "hook-rid-513-record", "2026-12-20T04:01:00Z");
+        assert_eq!(load_seen_entries(&cache).len(), SEEN_CACHE_CAP);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn seen_cache_contended_lock_fails_open() {
+        let base = std::env::temp_dir().join(format!("w16-seen-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let hook_dir = base.join("request-hook");
+        std::fs::create_dir_all(&hook_dir).unwrap();
+        let cache = hook_dir.join("seen.json");
+        let lock_path = cache.with_extension("json.lock");
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(&lock_path)
+            .unwrap();
+        rustix::fs::flock(&lock_file, rustix::fs::FlockOperation::LockExclusive).unwrap();
+        let t0 = Instant::now();
+        seen_cache_record(&cache, "hook-contended-record", "2026-12-20T04:00:00Z");
+        assert!(t0.elapsed() >= SEEN_LOCK_BUDGET);
+        assert!(!seen_cache_contains(&cache, "hook-contended-record"));
+        let _ = rustix::fs::flock(&lock_file, rustix::fs::FlockOperation::Unlock);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    struct HookFake {
+        cache: PathBuf,
+        transcript: PathBuf,
+        home: PathBuf,
+        store_calls: Vec<Vec<String>>,
+    }
+
+    impl System for HookFake {
+        fn call(&mut self, _program: &str, args: &[String], _input: &Value, _ms: u64) -> Answer {
+            self.store_calls.push(args.to_vec());
+            let body = if args.first().map(String::as_str) == Some("log") {
+                json!({"status": "ok", "result": {"entries": [], "basis": {"qualified": true}}})
+            } else {
+                json!({
+                    "status": "ok",
+                    "result": {
+                        "outcome": "applied",
+                        "edits": [{"kind": "create", "object": {"object_type": "request", "native_key": "act-rq-1"}}]
+                    }
+                })
+            };
+            let bytes = serde_json::to_vec(&body).unwrap();
+            Ok(Reply {
+                success: true,
+                exit: Some(0),
+                stdout: bytes.clone(),
+                bytes,
+            })
+        }
+        fn environment(&self) -> Vec<(String, String)> {
+            vec![(SEEN_CACHE_ENV.to_owned(), self.cache.display().to_string())]
+        }
+        fn home(&self) -> Option<PathBuf> {
+            Some(self.home.clone())
+        }
+        fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
+            if path == self.transcript.to_str().unwrap_or_default() {
+                return std::fs::read(&self.transcript);
+            }
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+        }
+    }
+
+    #[test]
+    fn verified_pre_invocation_short_circuits_and_repeated_prompt_gets_distinct_rids() {
+        let base = std::env::temp_dir().join(format!("w16-seen-hook-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let tdir = home.join(".gemini/antigravity-cli/brain/s1/.system_generated/logs");
+        std::fs::create_dir_all(&tdir).unwrap();
+        let transcript = tdir.join("transcript.jsonl");
+        let cache = base.join("request-hook/seen.json");
+
+        // Turn 1: "계속" at T1
+        let line1 = json!({"type":"USER_INPUT","source":"USER_EXPLICIT","content":"<USER_REQUEST>\n계속\n</USER_REQUEST>","created_at":"2026-12-20T04:00:01Z"});
+        std::fs::write(&transcript, format!("{line1}\n")).unwrap();
+        let mut f = HookFake {
+            cache: cache.clone(),
+            transcript: transcript.clone(),
+            home: home.clone(),
+            store_calls: vec![],
+        };
+        let req = json!({
+            "hookEventName": "PreInvocation",
+            "conversationId": "conv-1",
+            "lastUserInput": "계속",
+            "transcriptPath": transcript.to_str().unwrap(),
+            "cwd": "/tmp",
+        });
+        let rid1 = format!(
+            "hook-{}-record",
+            &digest(b"agy\nconv-1\n2026-12-20T04:00:01\n\xea\xb3\x84\xec\x86\x8d")[..40]
+        );
+        // Simulate verified cache hit for turn 1 (store-scoped key) -> zero store calls, byte-identical "{}"
+        let scope = &digest(b"default")[..12];
+        seen_cache_record(&cache, &format!("{scope}:{rid1}"), "2026-12-20T04:00:01Z");
+        let out_hit = hook(&mut f, None, &req);
+        assert_eq!(out_hit.as_deref(), Some("{}"));
+        assert!(
+            f.store_calls.is_empty(),
+            "cache hit must not call store: {:?}",
+            f.store_calls
+        );
+
+        // Missing parent dir test (M6): parent must NOT get mode 0o700; only leaf `request-hook` does.
+        let fresh_parent = base.join("fresh-state-dir");
+        let fresh_cache = fresh_parent.join("request-hook/seen.json");
+        seen_cache_record(&fresh_cache, "k-fresh", "2026-12-20T04:00:00Z");
+        let p_mode = std::fs::metadata(&fresh_parent)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_ne!(
+            p_mode, 0o700,
+            "newly created parent state_dir must NOT be forced to 0o700"
+        );
+        let l_mode = std::fs::metadata(fresh_parent.join("request-hook"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(l_mode, 0o700, "leaf request-hook subdir must be 0o700");
+
+        // Turn 2: identical prompt "계속" at T2 yields a DISTINCT verified rid -> calls store!
+        let line2 = json!({"type":"USER_INPUT","source":"USER_EXPLICIT","content":"<USER_REQUEST>\n계속\n</USER_REQUEST>","created_at":"2026-12-20T04:02:00Z"});
+        std::fs::write(&transcript, format!("{line1}\n{line2}\n")).unwrap();
+        let rid2 = format!(
+            "hook-{}-record",
+            &digest(b"agy\nconv-1\n2026-12-20T04:02:00\n\xea\xb3\x84\xec\x86\x8d")[..40]
+        );
+        assert_ne!(rid1, rid2);
+        let _ = hook(&mut f, None, &req);
+        assert!(
+            !f.store_calls.is_empty(),
+            "repeated prompt with newer USER_INPUT timestamp must NOT be short-circuited"
+        );
+        // Positive test: verified `applied` turn 2 MUST now be stored under `<scope>:<rid2>`.
+        assert!(
+            seen_cache_contains(&cache, &format!("{scope}:{rid2}")),
+            "verified applied rid2 must be recorded in seen cache"
+        );
+        let entries_before_unv = load_seen_entries(&cache).len();
+
+        // Unverified request (missing transcript line) is NEVER cached (checked WITH store scope!).
+        let unverified_rid = format!(
+            "hook-{}-record",
+            &digest(b"agy\nconv-1\nunseen-prompt")[..40]
+        );
+        f.store_calls.clear();
+        let req_unv = json!({
+            "hookEventName": "PreInvocation",
+            "conversationId": "conv-1",
+            "lastUserInput": "unseen-prompt",
+            "transcriptPath": transcript.to_str().unwrap(),
+            "cwd": "/tmp",
+        });
+        let _ = hook(&mut f, None, &req_unv);
+        assert!(
+            !seen_cache_contains(&cache, &format!("{scope}:{unverified_rid}")),
+            "unverified PreInvocation rid must NEVER be cached"
+        );
+        assert_eq!(
+            load_seen_entries(&cache).len(),
+            entries_before_unv,
+            "unverified PreInvocation must not add any entry to seen cache"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

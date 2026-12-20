@@ -6,7 +6,7 @@
 //! checks account's `ont` binary against `/usr/local/bin/ont` (R33). It only reads: no clone or
 //! checkout is fetched, checked out or written.
 use super::detect::output;
-use super::{Read, Reading, Signal};
+use super::{Read, Reading, Severity, Signal};
 use crate::host::{System, digest};
 use serde_json::Value;
 use std::io::ErrorKind;
@@ -99,7 +99,7 @@ fn inventory(s: &mut impl System, r: &mut Read, commit: &str) -> Result<(), Stri
         if !valid_destination(destination) || !valid_source(source) {
             r.signals.push(Signal::new(
                 format!("inventory {destination}"),
-                "act",
+                Severity::Act,
                 &format!("inventory row {destination} has an invalid path"),
                 format!("commit {commit}, destination {destination}, source {source}"),
             ));
@@ -108,7 +108,7 @@ fn inventory(s: &mut impl System, r: &mut Read, commit: &str) -> Result<(), Stri
         if !is_blob(s, commit, destination)? {
             r.signals.push(Signal::new(
                 format!("inventory {destination}"),
-                "act",
+                Severity::Act,
                 &format!("inventory row {destination} is not a blob at {commit}"),
                 format!("commit {commit}, destination {destination} is not a blob"),
             ));
@@ -121,7 +121,7 @@ fn inventory(s: &mut impl System, r: &mut Read, commit: &str) -> Result<(), Stri
                 if actual != expected {
                     r.signals.push(Signal::new(
                         format!("drift {destination}"),
-                        "act",
+                        Severity::Act,
                         &format!("host artifact {destination} differs from {commit}"),
                         format!("expected {expected}, actual {actual}, commit {commit}"),
                     ));
@@ -130,7 +130,7 @@ fn inventory(s: &mut impl System, r: &mut Read, commit: &str) -> Result<(), Stri
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 r.signals.push(Signal::new(
                     format!("drift {destination} absent"),
-                    "act",
+                    Severity::Act,
                     &format!("host artifact {destination} is absent"),
                     format!("expected {expected}, absent, commit {commit}"),
                 ));
@@ -178,7 +178,7 @@ fn compare(
             if actual != expected {
                 r.signals.push(Signal::new(
                     format!("drift {label}"),
-                    "act",
+                    Severity::Act,
                     &format!("host file {host} differs from {label} at {commit}"),
                     format!("expected {expected}, actual {actual}, commit {commit}"),
                 ));
@@ -188,7 +188,7 @@ fn compare(
         Err(e) if e.kind() == ErrorKind::NotFound => {
             r.signals.push(Signal::new(
                 format!("drift {label} absent"),
-                "act",
+                Severity::Act,
                 &format!("host file {host} of {label} at {commit} is absent"),
                 format!("expected {expected}, absent, commit {commit}"),
             ));
@@ -249,7 +249,7 @@ fn configuration(s: &mut impl System, r: &mut Read, k: &str) -> Result<(), Strin
         if !file {
             r.signals.push(Signal::new(
                 format!("inventory {path}"),
-                "act",
+                Severity::Act,
                 &format!("entry {full} of host/etc/ is not a file the watch compares"),
                 format!("commit {k}, entry {full} is not a plain file"),
             ));
@@ -407,7 +407,7 @@ fn remote_ont(
     if absent {
         r.signals.push(Signal::new(
             format!("drift {label} ont absent"),
-            "act",
+            Severity::Act,
             &format!("{display} checks binary {bin} is absent"),
             format!("expected {expected}, absent, commit {commit}"),
         ));
@@ -416,7 +416,7 @@ fn remote_ont(
     {
         r.signals.push(Signal::new(
             format!("drift {label} ont"),
-            "act",
+            Severity::Act,
             &format!("{display} checks binary {bin} differs from {commit}"),
             format!("expected {expected}, actual {actual}, commit {commit}"),
         ));

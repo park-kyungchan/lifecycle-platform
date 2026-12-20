@@ -98,7 +98,7 @@ HOT_DUMP_NAME = re.compile(r"^ap-pg-hot-\d{8}T\d{6}Z\.dump$")
 DUMP_STAMP = re.compile(r"(\d{8}T\d{6})Z\.dump$")
 DB_NAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,62}$")
 SCRATCH_NAME = re.compile(r"^rehearse_[a-z0-9_]{1,54}$")
-USAGE = ("ap-pg prepare | roles | probe | dump | dump-hot | dump-domain --database DB --schema S [--out-dir DIR]"
+USAGE = ("ap-pg prepare | roles | probe | dump | dump-hot | dump-domain --database DB --schema S [--out-dir DIR] [--lock-wait-sec N]"
          " | verify-dump --file FILE --database DB --schema S [--verify-restore] [--from-hot-tar TAR]"
          " | scratch-create <name> | scratch-drop <name>"
          " | undo [--remove-data --confirm]")
@@ -652,8 +652,13 @@ DUMP_DAILY_LOCK = ".dump-daily.lock"
 
 
 @contextlib.contextmanager
-def _validated_dump_lock(dumps, lock_name):
-    """Acquire an exclusive validated lock file inside `dumps` without following symlinks."""
+def _validated_dump_lock(dumps, lock_name, lock_wait_sec=None):
+    """Acquire an exclusive validated lock file inside `dumps` without following symlinks.
+
+    When `lock_wait_sec` is `None`, block indefinitely (`LOCK_EX`).
+    When `lock_wait_sec == 0`, fail immediately with `lock_busy` (`LOCK_EX | LOCK_NB`).
+    When `lock_wait_sec > 0`, poll `LOCK_EX | LOCK_NB` until deadline or raise `lock_timeout`.
+    """
     real_dumps = os.path.abspath(dumps)
     dir_fd = _open_validated_dir(real_dumps)
     try:
@@ -666,7 +671,24 @@ def _validated_dump_lock(dumps, lock_name):
         if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid():
             raise Fail("lock_invalid", f"{lock_name} is not a regular file owned by current uid")
         os.fchmod(fd, 0o600)
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        if lock_wait_sec is None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        elif lock_wait_sec == 0:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise Fail("lock_busy", f"{lock_name} is held") from None
+        else:
+            deadline = time.monotonic() + lock_wait_sec
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise Fail("lock_timeout", f"{lock_name} held for > {lock_wait_sec}s") from None
+                    time.sleep(min(0.2, remaining))
         yield os.path.join(real_dumps, lock_name)
     finally:
         try:
@@ -713,9 +735,9 @@ def _open_validated_dir(abs_path):
 
 
 @contextlib.contextmanager
-def dump_hot_lock(dumps):
-    """Serialize concurrent dump-hot invocations (e.g. ap-pg-dump-hot.service and ont-backup.service)."""
-    with _validated_dump_lock(dumps, DUMP_HOT_LOCK) as lock_path:
+def dump_hot_lock(dumps, lock_wait_sec=None):
+    """Serialize concurrent dump-hot/dump-domain invocations (e.g. ap-pg-dump-hot.service and ont-backup.service)."""
+    with _validated_dump_lock(dumps, DUMP_HOT_LOCK, lock_wait_sec=lock_wait_sec) as lock_path:
         yield lock_path
 
 
@@ -963,41 +985,62 @@ def _parse_toc(toc_text, schema):
     return tables, table_data
 
 
+def _parse_lock_wait_sec(raw):
+    if raw is None:
+        return 0
+    if not (raw.isascii() and raw.isdigit()):
+        raise Fail("usage", "--lock-wait-sec must be a non-negative integer")
+    val = int(raw)
+    if val > 3600:
+        raise Fail("usage", "--lock-wait-sec must be <= 3600")
+    return val
+
+
 def dump_domain(args):
-    flags = _parse_kv_flags(args, ("--database", "--schema", "--out-dir"), ())
+    # Pre-DDL domain dumps under `ddl-backups/` are retained for rollback/audit (not auto-pruned
+    # by `dump` or `dump-hot`); prune manually only after the corresponding migration is closed.
+    flags = _parse_kv_flags(args, ("--database", "--schema", "--out-dir", "--lock-wait-sec"), ())
     database = flags.get("--database") or ""
     schema = flags.get("--schema") or ""
     if not DB_NAME.fullmatch(database) or not DB_NAME.fullmatch(schema):
         raise Fail("usage", "valid --database and --schema are required")
+    lock_wait_sec = _parse_lock_wait_sec(flags.get("--lock-wait-sec"))
     _, out_dir = _ensure_ddl_backups_dir(flags.get("--out-dir"))
-    check_disk_free(out_dir)
-    ver, sha, parts, heads_count = _live_schema_info(database, schema)
-    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-    final = os.path.join(out_dir, f"ap-pg-domain-{database}-{schema}-{stamp}.dump")
-    if os.path.lexists(final):
-        raise Fail("dump_exists", f"{final} exists")
-    pid = os.getpid()
-    tmp = f"{final}.partial.{pid}"
-    gid = _domain_gid(schema)
-    try:
-        with open(tmp, "wb") as fh:
-            cp = run(["docker", "exec", "--user", "postgres", container(),
-                      "pg_dump", "-Fc", "-n", schema, "-U", "postgres", "-d", database],
-                     stdout=fh, timeout=3000)
-        if cp.returncode != 0:
-            raise Fail("pg_dump_failed", first_line(cp.stderr) or f"exit status {cp.returncode}")
-        os.chown(tmp, 0, gid)
-        os.chmod(tmp, 0o640)
+    dumps_dir = os.path.join(pg_dir(), "dumps")
+    lock_ctx = (
+        dump_hot_lock(dumps_dir, lock_wait_sec=lock_wait_sec)
+        if os.path.isdir(dumps_dir)
+        else contextlib.nullcontext()
+    )
+    with lock_ctx:
+        check_disk_free(out_dir)
+        ver, sha, parts, heads_count = _live_schema_info(database, schema)
+        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+        final = os.path.join(out_dir, f"ap-pg-domain-{database}-{schema}-{stamp}.dump")
+        if os.path.lexists(final):
+            raise Fail("dump_exists", f"{final} exists")
+        pid = os.getpid()
+        tmp = f"{final}.partial.{pid}"
+        gid = _domain_gid(schema)
         try:
-            os.link(tmp, final)
-        except FileExistsError:
-            raise Fail("dump_exists", f"{final} exists") from None
-        os.unlink(tmp)
-    finally:
-        try:
+            with open(tmp, "wb") as fh:
+                cp = run(["docker", "exec", "--user", "postgres", container(),
+                          "pg_dump", "-Fc", "-n", schema, "-U", "postgres", "-d", database],
+                         stdout=fh, timeout=3000)
+            if cp.returncode != 0:
+                raise Fail("pg_dump_failed", first_line(cp.stderr) or f"exit status {cp.returncode}")
+            os.chown(tmp, 0, gid)
+            os.chmod(tmp, 0o640)
+            try:
+                os.link(tmp, final)
+            except FileExistsError:
+                raise Fail("dump_exists", f"{final} exists") from None
             os.unlink(tmp)
-        except FileNotFoundError:
-            pass
+        finally:
+            try:
+                os.unlink(tmp)
+            except FileNotFoundError:
+                pass
     digest = _sha256_file(final)
     emit({
         "ok": True,

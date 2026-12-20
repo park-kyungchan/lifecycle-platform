@@ -181,6 +181,11 @@ pub trait System {
         }
         std::fs::read(path)
     }
+    /// Whether `path` exists on disk (used by `deliver::detect_store_backend` to distinguish a
+    /// missing `backend.json` in a real SQLite store directory from an invalid store path).
+    fn path_exists(&self, path: &str) -> bool {
+        std::path::Path::new(path).exists()
+    }
     /// The workspace root (`AP_WORKSPACE_ROOT` when set, non-empty and absolute, else `/root/workspace`).
     fn workspace_root(&self) -> PathBuf {
         self.environment()

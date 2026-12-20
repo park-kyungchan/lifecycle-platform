@@ -4165,7 +4165,7 @@ fn the_hourly_timer_runs_the_sessions_pass_alone() {
             .iter()
             .filter(|l| l.starts_with("OnCalendar="))
             .collect::<Vec<_>>(),
-        [&"OnCalendar=*-*-* *:50:00 UTC"]
+        [&"OnCalendar=*-*-* *:52:10 UTC"]
     );
     assert!(timer.contains(&"WantedBy=timers.target"));
     assert!(!timer.iter().any(|l| l.starts_with("Persistent=")));

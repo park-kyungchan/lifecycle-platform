@@ -1,7 +1,7 @@
 //! The detector `storage` of `ap watch` (`specs/ap/watch.md` R52): the newest line of the storage
 //! check's record (`scripts/ap-storage-check --record`) and its ADR-001 Stage 3 triggers, one signal
 //! per met trigger. It reads one file through `System` and changes nothing.
-use super::{Read, Reading, Signal, epoch};
+use super::{Read, Reading, Severity, Signal, epoch};
 use crate::host::System;
 use serde_json::Value;
 use std::io::ErrorKind;
@@ -93,7 +93,7 @@ pub(crate) fn detect(
         let evidence =
             format!("{path}: at {at_text}; {name}: value {value}, threshold {threshold}");
         r.signals
-            .push(Signal::new(signature, "act", &what, evidence));
+            .push(Signal::new(signature, Severity::Act, &what, evidence));
     }
     Ok(r)
 }

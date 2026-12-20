@@ -117,6 +117,30 @@ pub(crate) fn fields(
             .collect(),
     ))
 }
+fn non_empty_trimmed(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned)
+}
+
+/// Resolves optional self-asserted caller attribution (`agent`, `session`) from stdin JSON
+/// first, falling back to `AP_AGENT` / `AP_SESSION`, and omitting when absent.
+/// NEVER synthesizes `"ap-review"` or `INVOCATION_ID` (Wave 16 16.4).
+fn resolve_attribution(s: &impl System, r: &Value) -> (Option<String>, Option<String>) {
+    let env = s.environment();
+    let env_var = |name: &str| {
+        env.iter()
+            .rev()
+            .find(|(k, _)| k == name)
+            .and_then(|(_, v)| non_empty_trimmed(Some(v.as_str())))
+    };
+    let agent =
+        non_empty_trimmed(r.get("agent").and_then(Value::as_str)).or_else(|| env_var("AP_AGENT"));
+    let session = non_empty_trimmed(r.get("session").and_then(Value::as_str))
+        .or_else(|| env_var("AP_SESSION"));
+    (agent, session)
+}
+
 pub(crate) fn apply(
     s: &mut impl System,
     r: &Value,
@@ -124,8 +148,15 @@ pub(crate) fn apply(
     request: String,
     parameters: Value,
 ) -> Result<Value, Failure> {
-    let body =
+    let mut body =
         json!({"action_type":action,"request_id":request,"role":"lead","parameters":parameters});
+    let (agent, session) = resolve_attribution(s, r);
+    if let Some(a) = agent {
+        body["agent"] = json!(a);
+    }
+    if let Some(sess) = session {
+        body["session"] = json!(sess);
+    }
     let v = apply_answer(
         ont(s, r, &["action", "apply", "--client", "lead"], &body)?,
         "store_answer_unreadable",
@@ -1852,4 +1883,84 @@ pub fn cli(args: &[OsString]) -> ExitCode {
         execute(host, verb, r).inspect_err(|e| status.set(refusal_exit(e.code)))
     });
     status.get().map_or(exit, ExitCode::from)
+}
+
+#[cfg(test)]
+mod w16_attribution_tests {
+    use super::*;
+    use crate::host::{Answer, Reply};
+
+    struct AttrFake {
+        env: Vec<(String, String)>,
+        seen_body: Option<Value>,
+    }
+
+    impl System for AttrFake {
+        fn call(&mut self, _program: &str, _args: &[String], input: &Value, _ms: u64) -> Answer {
+            self.seen_body = Some(input.clone());
+            let bytes =
+                serde_json::to_vec(&json!({"status": "ok", "result": {"outcome": "applied"}}))
+                    .unwrap();
+            Ok(Reply {
+                success: true,
+                exit: Some(0),
+                stdout: bytes.clone(),
+                bytes,
+            })
+        }
+        fn environment(&self) -> Vec<(String, String)> {
+            self.env.clone()
+        }
+    }
+
+    #[test]
+    fn explicit_stdin_overrides_env_and_flows_to_actor_body() {
+        let mut s = AttrFake {
+            env: vec![
+                ("AP_AGENT".into(), "env-agent".into()),
+                ("AP_SESSION".into(), "env-sess".into()),
+            ],
+            seen_body: None,
+        };
+        let r = json!({"agent": "  stdin-agent ", "session": "stdin-sess"});
+        apply(&mut s, &r, "start_unit_review", "req-1".into(), json!({})).unwrap();
+        let body = s.seen_body.unwrap();
+        assert_eq!(body["agent"], "stdin-agent");
+        assert_eq!(body["session"], "stdin-sess");
+    }
+
+    #[test]
+    fn env_fallback_used_when_stdin_keys_absent_or_blank() {
+        let mut s = AttrFake {
+            env: vec![
+                ("AP_AGENT".into(), "env-agent".into()),
+                ("AP_SESSION".into(), "env-sess".into()),
+            ],
+            seen_body: None,
+        };
+        let r = json!({"agent": "   "});
+        apply(&mut s, &r, "close_unit_review", "req-2".into(), json!({})).unwrap();
+        let body = s.seen_body.unwrap();
+        assert_eq!(body["agent"], "env-agent");
+        assert_eq!(body["session"], "env-sess");
+    }
+
+    #[test]
+    fn absent_attribution_is_omitted_never_ap_review_or_invocation_id() {
+        let mut s = AttrFake {
+            env: vec![("INVOCATION_ID".into(), "systemd-inv-123".into())],
+            seen_body: None,
+        };
+        let r = json!({});
+        apply(&mut s, &r, "revoke_review", "req-3".into(), json!({})).unwrap();
+        let body = s.seen_body.unwrap();
+        assert!(
+            body.get("agent").is_none(),
+            "agent must be omitted, got {body}"
+        );
+        assert!(
+            body.get("session").is_none(),
+            "session must be omitted, got {body}"
+        );
+    }
 }

@@ -1,9 +1,11 @@
 [Unit]
-Description=Daily pg_dump of ap-pg at 03:40 UTC
+Description=Daily pg_dump of ap-pg at 02:21:15 UTC
 Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/docs/runbooks/ap-pg.md
 
 [Timer]
-OnCalendar=*-*-* 03:40:00 UTC
+OnCalendar=*-*-* 02:21:15 UTC
+RandomizedDelaySec=10s
+FixedRandomDelay=yes
 AccuracySec=1s
 Persistent=true
 

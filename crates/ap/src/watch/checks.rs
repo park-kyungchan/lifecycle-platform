@@ -1,7 +1,7 @@
 //! The detector `checks` of `ap watch` (`specs/ap/watch.md` R20, R23 to R25, R37): GitHub main
 //! workflow conclusions, open Dependabot alerts, settings drift from `github/apply --check`, and
 //! stage-token expiry via `gh api --include /rate_limit`.
-use super::{Read, Reading, Signal, epoch, utc};
+use super::{Read, Reading, Severity, Signal, epoch, utc};
 use crate::host::{Failure, Reply, System};
 use crate::store;
 use serde_json::Value;
@@ -162,7 +162,7 @@ fn collect_main_red(s: &mut impl System, repo: &str, out: &mut Vec<Signal>) -> R
             let head12: String = head_sha.chars().take(12).collect();
             out.push(Signal::new(
                 format!("main red {repo} {workflow}"),
-                "act",
+                Severity::Act,
                 &format!("workflow {workflow} on {repo} main concluded {conclusion}"),
                 format!("workflow {workflow}, conclusion {conclusion}, head {head12}"),
             ));
@@ -251,7 +251,7 @@ fn collect_dependabot(
     let count = alerts.len();
     out.push(Signal::new(
         format!("dependabot {repo}"),
-        "act",
+        Severity::Act,
         &format!("{repo} has {count} open dependabot alerts (highest {highest})"),
         format!("open alerts: {count}, highest severity: {highest}"),
     ));
@@ -371,7 +371,7 @@ fn collect_settings(v: &Value, out: &mut Vec<Signal>) -> Result<(), String> {
                     let code = entry["code"].as_str().unwrap_or("-");
                     out.push(Signal::new(
                         format!("settings {repo} classic protection"),
-                        "act",
+                        Severity::Act,
                         &format!("{repo} has classic branch protection"),
                         format!("repository {repo}, result refused, code {code}"),
                     ));
@@ -386,7 +386,11 @@ fn collect_settings(v: &Value, out: &mut Vec<Signal>) -> Result<(), String> {
                     let wanted = diff
                         .get("wanted")
                         .ok_or_else(|| format!("github/apply diff for {repo} lacks wanted"))?;
-                    let severity = if wanted.is_null() { "info" } else { "act" };
+                    let severity = if wanted.is_null() {
+                        Severity::Info
+                    } else {
+                        Severity::Act
+                    };
                     let what = if wanted.is_null() {
                         format!("{repo} has unlisted {setting}")
                     } else {
@@ -569,7 +573,7 @@ fn collect_token_expiry(
             Err(status) => {
                 out.push(Signal::new(
                     format!("token expiry {repo}"),
-                    "act",
+                    Severity::Act,
                     &format!("stage token file for {repo} is unusable ({status})"),
                     format!("repository {repo}, status {status}"),
                 ));
@@ -590,7 +594,7 @@ fn collect_token_expiry(
             if is_http_401(&reply) {
                 out.push(Signal::new(
                     format!("token expiry {repo}"),
-                    "act",
+                    Severity::Act,
                     &format!("stage token for {repo} was rejected (HTTP 401)"),
                     format!("repository {repo}, status unauthorized"),
                 ));
@@ -614,7 +618,7 @@ fn collect_token_expiry(
         let Some(raw_expiry) = header else {
             out.push(Signal::new(
                 format!("token expiry {repo}"),
-                "act",
+                Severity::Act,
                 &format!("stage token expiry header absent for {repo}"),
                 format!("repository {repo}, status header_absent"),
             ));
@@ -623,7 +627,7 @@ fn collect_token_expiry(
         let Some(expires_at) = parse_token_expiry(&raw_expiry) else {
             out.push(Signal::new(
                 format!("token expiry {repo}"),
-                "act",
+                Severity::Act,
                 &format!("stage token expiry header unparsable for {repo}"),
                 format!("repository {repo}, status header_unparsable"),
             ));
@@ -633,7 +637,7 @@ fn collect_token_expiry(
             let exp_utc = utc(expires_at);
             out.push(Signal::new(
                 format!("token expiry {repo}"),
-                "act",
+                Severity::Act,
                 &format!("stage token for {repo} expired at {exp_utc}"),
                 format!("repository {repo}, status expired, expires_at {exp_utc}"),
             ));
@@ -641,7 +645,7 @@ fn collect_token_expiry(
             let exp_utc = utc(expires_at);
             out.push(Signal::new(
                 format!("token expiry {repo}"),
-                "act",
+                Severity::Act,
                 &format!("stage token for {repo} expires at {exp_utc} (within 14 days)"),
                 format!("repository {repo}, status expiring, expires_at {exp_utc}"),
             ));
@@ -667,7 +671,7 @@ fn collect_trunk_missing<'a>(
         if !declared.contains(key.as_str()) {
             out.push(Signal::new(
                 format!("trunk missing {key}"),
-                "act",
+                Severity::Act,
                 &format!("{key} is in the policy's repositories and has no trunk object"),
                 format!("repository {key}, policy_key {key}"),
             ));
@@ -718,7 +722,7 @@ pub(crate) fn detect(
         if let Some(failed) = failed_read {
             r.signals.push(Signal::new(
                 format!("settings read {}", failed.cause),
-                "act",
+                Severity::Act,
                 &format!(
                     "settings read failed ({}); using last good answer from {}",
                     failed.cause, failed.last_good_read_at

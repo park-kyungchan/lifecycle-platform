@@ -1667,6 +1667,9 @@ impl System for W {
         }
         std::fs::read(path)
     }
+    fn path_exists(&self, path: &str) -> bool {
+        std::path::Path::new(path).exists() || path.ends_with("/ont/v2")
+    }
     fn launch(
         &mut self,
         argv: &[String],
@@ -4801,6 +4804,9 @@ fn e_schema_higher_is_backed_up_then_installed_and_the_pair_follows() {
             "from": 8,
             "to": 9,
             "backup": backup,
+            "backup_manifest": null,
+            "backup_sha256": null,
+            "backup_error": null,
             "migrate": "none",
             "breaking": false,
             "plan_sha256": w.schema_plan_sha256,
@@ -5274,6 +5280,9 @@ fn r44_breaking_schema_passes_accepted_by_from_lead_approved_unit() {
             "from": 8,
             "to": 9,
             "backup": w.p("ont-state/ont/v2/backup/work-20261117T000000Z.sqlite"),
+            "backup_manifest": null,
+            "backup_sha256": null,
+            "backup_error": null,
             "migrate": "none",
             "breaking": true,
             "plan_sha256": w.schema_plan_sha256,
@@ -6687,7 +6696,8 @@ fn u3_the_calls_of_the_service_manager_and_their_order() {
                 w.unit(1..=2, "t.timer", "T2\n");
                 std::fs::write(w.host("t.timer"), "T0\n").unwrap();
             },
-            &["daemon-reload", "try-restart t.timer"],
+            // spec: specs/ap/deliver.md#R50 (changed active timers reload via daemon-reload only, never try-restart)
+            &["daemon-reload", "is-enabled t.timer"],
         ),
         (
             |w| {
@@ -6848,7 +6858,8 @@ fn u5_a_rollback_restores_and_removes() {
         [
             urow("v.service", "same", Value::Null),
             urow("w.timer", "host_differs", Value::Null),
-            urow("x.timer", "written", Value::Null),
+            // spec: specs/ap/deliver.md#R50 — is-enabled readback recorded after daemon-reload
+            urow("x.timer", "written", json!(true)),
             urow("y.service", "same", Value::Null),
             urow("z.timer", "removed", Value::Null),
         ]
@@ -6858,7 +6869,8 @@ fn u5_a_rollback_restores_and_removes() {
         [
             "disable --now z.timer",
             "daemon-reload",
-            "try-restart x.timer"
+            // spec: specs/ap/deliver.md#R50 (changed active timers never trigger try-restart)
+            "is-enabled x.timer"
         ]
     );
     assert_eq!(std::fs::read_to_string(w.host("x.timer")).unwrap(), "X0\n");
@@ -6880,7 +6892,7 @@ fn u5_a_rollback_restores_and_removes() {
         [
             "disable --now z.timer",
             "daemon-reload",
-            "try-restart x.timer"
+            "is-enabled x.timer"
         ]
     );
 }
