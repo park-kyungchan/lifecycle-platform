@@ -1,0 +1,16 @@
+[Unit]
+Description=Wave 19B 5-gate autonomous archive prune runner (dry_run by default)
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+Environment=ONT_ROLE=prune_runner
+Environment=ONT_STORE_DIR=/var/lib/ontology-platform/ont/v2
+ExecStart=/root/workspace/platforms/lifecycle-platform/scripts/ap-disk-auto-prune --dry-run
+TimeoutStartSec=3600
+PrivateTmp=no
+ProtectSystem=full
+NoNewPrivileges=true
+UMask=0077

@@ -147,6 +147,13 @@ pub struct PlanRequest {
     pub dependencies: Vec<ProductDependency>,
     #[serde(default)]
     pub google_cloud_hook: Option<GoogleCloudHook>,
+    /// Minimum `from_schema_version` bump constraint: when `to_schema_version > from_schema_version`
+    /// on a PG17 store, Wave 16 `16.0b` pre-migration backup capability (`pre_migration_backup_ready`)
+    /// MUST be verified (SF-8) and pre-migration hold must pause writers.
+    #[serde(default)]
+    pub pre_migration_backup_ready: Option<bool>,
+    #[serde(default)]
+    pub pre_migration_hold_active: Option<bool>,
     #[serde(default)]
     pub health_probes: Option<Vec<ProbeResult>>,
 }
@@ -257,7 +264,8 @@ impl ConstraintCheck {
             }
         }
 
-        // 4. SchemaCompat: refuse rollback across a schema version bump.
+        // 4. SchemaCompat: refuse rollback across a schema version bump, AND refuse forward downgrade,
+        //    AND enforce Wave 16 16.0b pre-migration backup readiness on any forward schema bump (SF-8).
         if action == PlanAction::Rollback
             && let (Some(from_ver), Some(to_ver)) = (req.from_schema_version, req.to_schema_version)
             && from_ver != to_ver
@@ -270,6 +278,41 @@ impl ConstraintCheck {
                 ),
                 bypassable_by_rollback: false,
             });
+        }
+        if action != PlanAction::Rollback
+            && let (Some(from_ver), Some(to_ver)) = (req.from_schema_version, req.to_schema_version)
+        {
+            if to_ver < from_ver {
+                blocking.push(BlockingConstraint {
+                    kind: ConstraintKind::SchemaCompat,
+                    code: "schema_downgrade_forbidden".to_owned(),
+                    detail: format!(
+                        "forward-only schema: cannot downgrade v{from_ver} -> v{to_ver}"
+                    ),
+                    bypassable_by_rollback: false,
+                });
+            } else if to_ver > from_ver {
+                if req.pre_migration_backup_ready == Some(false) {
+                    blocking.push(BlockingConstraint {
+                        kind: ConstraintKind::SchemaCompat,
+                        code: "wave16_16_0b_backup_unready".to_owned(),
+                        detail: format!(
+                            "schema bump v{from_ver} -> v{to_ver} requires Wave 16 16.0b pre-migration PG17 backup probe ready"
+                        ),
+                        bypassable_by_rollback: false,
+                    });
+                }
+                if req.pre_migration_hold_active == Some(false) {
+                    blocking.push(BlockingConstraint {
+                        kind: ConstraintKind::SchemaFreeze,
+                        code: "pre_migration_hold_missing".to_owned(),
+                        detail: format!(
+                            "schema bump v{from_ver} -> v{to_ver} requires pre-migration hold pausing archive hook, auto-prune, and pg_dump"
+                        ),
+                        bypassable_by_rollback: false,
+                    });
+                }
+            }
         }
 
         // 5. ProductDependency: every declared upstream dependency must match its required commit.

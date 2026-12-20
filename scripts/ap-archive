@@ -76,6 +76,9 @@ CLASSES = {
     "agy-sessions": {"days": 7, "dir": "vps-agy-sessions-enc", "upload_only": True},
     "ont-v2-frozen": {"days": 0, "dir": "vps-ont-v2-frozen-enc", "upload_only": True},
     "pg-hot-dumps-old": {"days": 1, "dir": "vps-pg-hot-dumps-enc", "upload_only": True},
+    # Wave 19B (work@59): both start upload_only until dedicated allowlist/evidence-sha audits complete (SF-12).
+    "codex-homes": {"days": 7, "dir": "vps-codex-homes-enc", "upload_only": True},
+    "deliver-reviews-gt7d": {"days": 7, "dir": "vps-deliver-reviews-enc", "upload_only": True},
 }
 ALLOWED_PROD_REMOTE = "gdrive-lifecycle"
 UPLOAD_ONLY_CLASSES = frozenset(k for k, v in CLASSES.items() if v.get("upload_only"))

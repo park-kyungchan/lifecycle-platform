@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+"""Local PC pull-only V2 restore verifier & Ed25519 attestation emitter (Wave 19B).
+
+Runs EXCLUSIVELY on Local PC where the owner's offline GPG private key resides.
+NEVER copies private keys to the VPS (T1) and NEVER deletes remote Drive objects (R38).
+
+Usage:
+  ap-archive-pc-verify --vps-ssh attest@vps-node --signing-key /path/to/ed25519.pem \
+      --verifier-key-id pc-ed25519-1 --verifier-host local-pc \
+      --remote gdrive-lifecycle:vps-ont-v2-frozen-enc/obj.tar.zst.gpg \
+      --archive-id <id> --archive-class <cls> --manifest-sha256 <hex64> \
+      --pipeline-digest <hex64> --recipient-keyid <hex16> \
+      --gpg-key-file /path/to/private.asc [--kind archive_v2|key_canary] [--expected-md5 <hex32>]
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import datetime as dt
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+KEYID_16_RE = re.compile(r"^[0-9A-F]{16}$")
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+MD5_RE = re.compile(r"^[0-9a-f]{32}$")
+CHUNK = 1 << 16
+
+
+def _canonical_bytes(payload: dict) -> bytes:
+    fields = {
+        "schema": payload["schema"],
+        "kind": payload["kind"],
+        "nonce": payload["nonce"],
+        "archive_id": payload.get("archive_id"),
+        "archive_class": payload["archive_class"],
+        "pipeline_digest": payload["pipeline_digest"],
+        "manifest_sha256": payload["manifest_sha256"],
+        "ciphertext_sha256": payload["ciphertext_sha256"],
+        "recipient_keyid": payload["recipient_keyid"],
+        "verifier_host": payload["verifier_host"],
+        "verifier_key_id": payload["verifier_key_id"],
+        "verified_at": payload["verified_at"],
+    }
+    return json.dumps(fields, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def _ssh_cmd(target: str, remote_cmd: str, stdin_bytes: bytes | None = None) -> bytes:
+    # Strictly preserves SSH host-key checking (no StrictHostKeyChecking=no).
+    cp = subprocess.run(
+        ["ssh", "--", target, remote_cmd],
+        input=stdin_bytes,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=60,
+    )
+    if cp.returncode != 0:
+        raise RuntimeError(f"ssh_failed:{cp.returncode}")
+    return cp.stdout
+
+
+def _stream_verify_remote(
+    remote_obj: str,
+    gpg_key_file: str,
+    expected_manifest_sha256: str,
+    expected_md5: str | None,
+) -> tuple[str, int]:
+    """Stream remote object -> tee(md5, sha256) -> gpg --decrypt -> zstd -d -> tar verify (zero disk writes)."""
+    home = tempfile.mkdtemp(prefix="ap-pc-gpg-", dir="/dev/shm" if os.path.isdir("/dev/shm") else None)
+    os.chmod(home, 0o700)
+    try:
+        subprocess.run(
+            ["gpg", "--homedir", home, "--batch", "--import", gpg_key_file],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=30,
+        )
+        rclone = subprocess.Popen(
+            ["rclone", "cat", remote_obj],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
+        gpg = subprocess.Popen(
+            ["gpg", "--homedir", home, "--batch", "--decrypt"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
+        zstd = subprocess.Popen(
+            ["zstd", "-d", "-c"],
+            stdin=gpg.stdout, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
+        assert gpg.stdout is not None
+        gpg.stdout.close()
+
+        sha_ct = hashlib.sha256()
+        md5_ct = hashlib.md5()
+        ct_bytes = 0
+        import tarfile
+        manifest_sha = None
+        seen_members: dict[str, tuple[int, str]] = {}
+        manifest_rows: dict[str, tuple[int, str]] = {}
+
+        # Tee ciphertext on reader thread so decrypt pipeline never deadlocks.
+        import threading
+        tee_err: list[Exception] = []
+
+        def _pump() -> None:
+            nonlocal ct_bytes
+            try:
+                assert rclone.stdout is not None and gpg.stdin is not None
+                while True:
+                    chunk = rclone.stdout.read(CHUNK)
+                    if not chunk:
+                        break
+                    ct_bytes += len(chunk)
+                    sha_ct.update(chunk)
+                    md5_ct.update(chunk)
+                    gpg.stdin.write(chunk)
+            except BrokenPipeError:
+                pass
+            except Exception as exc:  # noqa: BLE001
+                tee_err.append(exc)
+            finally:
+                try:
+                    if gpg.stdin:
+                        gpg.stdin.close()
+                except OSError:
+                    pass
+
+        t = threading.Thread(target=_pump, daemon=True)
+        t.start()
+        assert zstd.stdout is not None
+        with tarfile.open(fileobj=zstd.stdout, mode="r|") as tf:
+            for member in tf:
+                if not member.isfile():
+                    raise RuntimeError("member_unsafe")
+                fobj = tf.extractfile(member)
+                if fobj is None:
+                    raise RuntimeError("member_unreadable")
+                mh = hashlib.sha256()
+                size = 0
+                raw_manifest = bytearray() if member.name == "manifest.jsonl" else None
+                while True:
+                    buf = fobj.read(CHUNK)
+                    if not buf:
+                        break
+                    size += len(buf)
+                    mh.update(buf)
+                    if raw_manifest is not None:
+                        raw_manifest.extend(buf)
+                digest = mh.hexdigest()
+                if member.name == "manifest.jsonl":
+                    manifest_sha = digest
+                    for line in raw_manifest.decode("utf-8").splitlines():
+                        row = json.loads(line)
+                        manifest_rows[row["path"]] = (row["size"], row["sha256"])
+                else:
+                    seen_members[member.name] = (size, digest)
+        t.join(timeout=60)
+        rc_r = rclone.wait(timeout=30)
+        rc_g = gpg.wait(timeout=30)
+        rc_z = zstd.wait(timeout=30)
+        if tee_err or rc_r != 0 or rc_g != 0 or rc_z != 0:
+            raise RuntimeError("decrypt_stream_failed")
+        if manifest_sha != expected_manifest_sha256:
+            raise RuntimeError("manifest_sha256_mismatch")
+        if seen_members != manifest_rows:
+            raise RuntimeError("restore_mismatch")
+        if expected_md5 and md5_ct.hexdigest() != expected_md5:
+            raise RuntimeError("md5_mismatch")
+        return sha_ct.hexdigest(), ct_bytes
+    finally:
+        if shutil.which("gpgconf"):
+            subprocess.run(
+                ["gpgconf", "--homedir", home, "--kill", "all"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
+            )
+        shutil.rmtree(home, ignore_errors=True)
+
+
+def _sign_ed25519(signing_key_pem: str, msg: bytes) -> str:
+    with tempfile.TemporaryDirectory(prefix="ap-pc-sign-") as tmp:
+        msg_p = Path(tmp) / "msg.bin"
+        sig_p = Path(tmp) / "sig.bin"
+        msg_p.write_bytes(msg)
+        subprocess.run(
+            [
+                "openssl", "pkeyutl", "-sign",
+                "-inkey", signing_key_pem, "-rawin",
+                "-in", str(msg_p), "-out", str(sig_p),
+            ],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=10,
+        )
+        return base64.b64encode(sig_p.read_bytes()).decode("ascii")
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Local PC V2 restore verifier and attestation emitter")
+    ap.add_argument("--vps-ssh", required=True)
+    ap.add_argument("--signing-key", required=True)
+    ap.add_argument("--verifier-key-id", required=True)
+    ap.add_argument("--verifier-host", required=True)
+    ap.add_argument("--remote", required=True)
+    ap.add_argument("--kind", choices=("archive_v2", "key_canary"), default="archive_v2")
+    ap.add_argument("--archive-id", default=None)
+    ap.add_argument("--archive-class", required=True)
+    ap.add_argument("--manifest-sha256", required=True)
+    ap.add_argument("--pipeline-digest", required=True)
+    ap.add_argument("--recipient-keyid", required=True)
+    ap.add_argument("--gpg-key-file", required=True)
+    ap.add_argument("--expected-md5", default=None)
+    args = ap.parse_args(argv)
+
+    if args.kind == "archive_v2" and not args.archive_id:
+        ap.error("--archive-id is required for archive_v2")
+    if not HEX64_RE.match(args.manifest_sha256) or not HEX64_RE.match(args.pipeline_digest):
+        ap.error("manifest-sha256 and pipeline-digest must be 64-char lowercase hex")
+    kid = args.recipient_keyid.upper()
+    if not KEYID_16_RE.match(kid) or kid == "0000000000000000":
+        ap.error("recipient-keyid must be a non-wildcard 16-char hex subkey ID")
+    if args.expected_md5 and not MD5_RE.match(args.expected_md5):
+        ap.error("expected-md5 must be 32-char lowercase hex")
+
+    chal = json.loads(_ssh_cmd(args.vps_ssh, "--challenge").decode("utf-8"))
+    ct_sha256, ct_bytes = _stream_verify_remote(
+        args.remote, args.gpg_key_file, args.manifest_sha256, args.expected_md5
+    )
+    payload = {
+        "schema": 1,
+        "kind": args.kind,
+        "nonce": chal["nonce"],
+        "archive_id": args.archive_id if args.kind == "archive_v2" else None,
+        "archive_class": args.archive_class,
+        "pipeline_digest": args.pipeline_digest,
+        "manifest_sha256": args.manifest_sha256,
+        "ciphertext_sha256": ct_sha256,
+        "recipient_keyid": kid,
+        "verifier_host": args.verifier_host,
+        "verifier_key_id": args.verifier_key_id,
+        "verified_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    payload["signature"] = _sign_ed25519(args.signing_key, _canonical_bytes(payload))
+    resp = json.loads(_ssh_cmd(args.vps_ssh, "--submit", (json.dumps(payload) + "\n").encode("utf-8")).decode("utf-8"))
+    resp["ciphertext_bytes"] = ct_bytes
+    print(json.dumps(resp, sort_keys=True, separators=(",", ":")))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

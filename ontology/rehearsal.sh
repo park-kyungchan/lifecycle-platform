@@ -86,12 +86,12 @@ if os.geteuid() != 0:
 (STORE / "roles.json").chmod(0o644)
 
 schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
-assert schema["version"] == 58, schema["version"]
+assert schema["version"] == 59, schema["version"]
 inst = ok(["schema", "install", str(SCHEMA)])
-assert inst["result"]["domain"] == "work" and inst["result"]["version"] == 58 and (STORE / "work.sqlite").is_file(), inst
+assert inst["result"]["domain"] == "work" and inst["result"]["version"] == 59 and (STORE / "work.sqlite").is_file(), inst
 
 desc = ok(["describe"])
-assert desc["schema"]["work"]["version"] == 58
+assert desc["schema"]["work"]["version"] == 59
 assert len(desc["result"]["object_types"]) == len(schema["object_types"])
 assert len(desc["result"]["action_types"]) == len(schema["action_types"])
 
@@ -1133,6 +1133,72 @@ def before_57(s):
     return b
 
 
+def before_59(s):
+    out = json.loads(json.dumps(s))
+    out["version"] = 58
+    vt = out["value_types"]
+    vt["act_class"]["enum"] = [v for v in vt["act_class"]["enum"] if v not in ("standing_policy_grant", "standing_policy_enforce")]
+    vt["archive_class_kind"]["enum"] = [v for v in vt["archive_class_kind"]["enum"] if v not in ("codex-homes", "deliver-reviews-gt7d")]
+    for k in ("keyid_16_hex", "prune_verification_profile", "standing_policy_status", "standing_policy_mode", "attestation_kind"):
+        vt.pop(k, None)
+    oa_props = out["object_types"]["offload_archive"]["properties"]
+    for k in ("ciphertext_sha256", "recipient_keyid", "pipeline_digest", "verified_at", "prune_policy_id", "attestation_id"):
+        oa_props.pop(k, None)
+    out["object_types"].pop("standing_prune_policy", None)
+    out["object_types"].pop("restore_attestation", None)
+    for k in (
+        "sql_policy_scope_valid", "sql_policy_expiry_valid", "sql_policy_word_target",
+        "sql_policy_burnin_ready", "sql_auto_prune_gate_ok", "sql_attestation_fresh_for_class",
+    ):
+        out["functions"].pop(k, None)
+    for k in (
+        "grant_standing_prune_policy", "promote_standing_prune_policy", "revoke_standing_prune_policy",
+        "record_restore_attestation", "record_key_canary", "stamp_offload_verified_at",
+        "auto_prune_offload_archive",
+    ):
+        out["action_types"].pop(k, None)
+    for crit in out["action_types"]["grant_owner_word"]["submission_criteria"]:
+        if crit.get("code") == "act_unnamed":
+            for branch in crit.get("any", []):
+                for cond in branch.get("all", []):
+                    if "in" in cond and cond["in"][0] == "$act_class":
+                        cond["in"][1] = [v for v in cond["in"][1] if v not in ("standing_policy_grant", "standing_policy_enforce")]
+    roa = out["action_types"]["record_offload_archive"]
+    for k in ("ciphertext_sha256", "recipient_keyid", "pipeline_digest"):
+        roa["parameters"].pop(k, None)
+        roa["rules"][0]["set"].pop(k, None)
+    coa = out["action_types"]["close_offload_archive"]
+    coa["description"] = "Transition a pruned offload_archive to closed using the same consumed deletion owner_word bound to the archive."
+    coa["parameters"]["owner_word"]["required"] = True
+    coa["parameters"].pop("prune_policy_id", None)
+    coa["submission_criteria"] = [
+        {"code": "archive_close_actor_denied", "message": "only lead may close an offload_archive", "all": [{"actor": {"role": "lead"}}]},
+        {"code": "archive_close_precondition", "message": "only a pruned offload_archive may transition to closed (R32)", "all": [{"exists": "$archive"}, {"eq": ["$archive.state", "pruned"]}]},
+        {"code": "archive_close_owner_word", "message": "closing requires the same used deletion owner_word bound to the pruned archive and word_target", "all": [
+            {"exists": "$owner_word"}, {"eq": ["$owner_word.status", "used"]}, {"eq": ["$owner_word.act_class", "deletion"]},
+            {"present": "$owner_word.target"}, {"present": "$archive.word_target"}, {"eq": ["$owner_word.target", "$archive.word_target"]},
+            {"present": "$archive.owner_word"}, {"eq": ["$archive.owner_word", "$owner_word"]},
+        ]},
+    ]
+    out["grants"] = [g for g in out["grants"] if g.get("role") not in ("prune_runner", "attest_verifier")]
+    base_read = sorted(x for x in out["grants"][0]["read"] if x not in ("restore_attestation", "standing_prune_policy"))
+    all_actions = sorted(out["action_types"].keys())
+    all_fns = sorted(out["functions"].keys())
+    out["grants"][0]["read"] = base_read
+    out["grants"][0]["functions"] = all_fns
+    for g in out["grants"][1:]:
+        if g.get("role") == "lead":
+            g["read"] = list(base_read)
+            g["actions"] = list(all_actions)
+            g["functions"] = list(all_fns)
+        elif g.get("role") == "rule":
+            g["read"] = list(base_read)
+            g["functions"] = list(all_fns)
+        elif g.get("actions"):
+            g["read"] = list(base_read)
+    return out
+
+
 def before_58(s):
     out = json.loads(json.dumps(s))
     out["version"] = 57
@@ -1143,7 +1209,8 @@ def before_58(s):
     return out
 
 
-schema_57 = before_58(schema)
+schema_58 = before_59(schema)
+schema_57 = before_58(schema_58)
 schema_56 = before_57(schema_57)
 schema_56_text = json.dumps(schema_56, indent=1, ensure_ascii=False) + "\n"
 assert hashlib.sha256(schema_56_text.encode()).hexdigest() == "49ff87703e10af03629a971b2c5d956a978ef48ab3a8801c6bb03c8736144a62", hashlib.sha256(schema_56_text.encode()).hexdigest()
@@ -1758,14 +1825,15 @@ assert inst_56["version"] == 56 and inst_56["breaking"] is False, inst_56
 assert migrate(55, 56)[:2] == (0, {"carried": 0, "already": 0, "without_role": 0})
 assert ok(["describe"])["schema"]["work"]["version"] == 56
 plan_58 = ok(["schema", "plan", str(SCHEMA)])
-assert plan_58["from"]["version"] == 56 and plan_58["to"]["version"] == 58 and plan_58["breaking"] is False and plan_58["uncovered"] == [], plan_58
+assert plan_58["from"]["version"] == 56 and plan_58["to"]["version"] == 59 and plan_58["breaking"] is False and plan_58["uncovered"] == [], plan_58
 assert all(c["breaking"] is False and c["heads"] == 0 for c in plan_58["changes"]), plan_58
 inst_58 = ok(["schema", "install", str(SCHEMA)])["result"]
-assert inst_58["version"] == 58 and inst_58["breaking"] is False, inst_58
+assert inst_58["version"] == 59 and inst_58["breaking"] is False, inst_58
 assert migrate(56, 57)[:2] == (0, {"carried": 0, "already": 0, "without_role": 0})
 assert migrate(57, 58)[:2] == (0, {"carried": 0, "already": 0, "without_role": 0})
-assert migrate(58, 59)[:2] == (2, {"status": "unknown_pair"})
-assert ok(["describe"])["schema"]["work"]["version"] == 58
+assert migrate(58, 59)[:2] == (0, {"carried": 0, "already": 0, "without_role": 0})
+assert migrate(59, 60)[:2] == (2, {"status": "unknown_pair"})
+assert ok(["describe"])["schema"]["work"]["version"] == 59
 assert {k: fields_of(oid("unit", k)) for k in rows_49} == rows_49, rows_49
 assert not set(HANDOVER_50) & set(fields_of(wave_x)), fields_of(wave_x)
 
@@ -2121,7 +2189,7 @@ assert len(h_one) == 1 and h_one[0]["service"] == "ont-backup.service", h_one
 print("v52 ont-sql rehearsal: ok")
 
 # 29. work@53 (ais-rule-uid): `rule` grant and `dispatch` `sql_service_health`.
-assert len(schema["grants"]) == 14, len(schema["grants"])
+assert len(schema["grants"]) == 16, len(schema["grants"])
 rule_grant = next(g for g in schema["grants"] if g.get("role") == "rule")
 dispatch_grant = next(g for g in schema["grants"] if g.get("role") == "dispatch")
 assert rule_grant["actions"] == [
@@ -2593,13 +2661,15 @@ assert rc == 0 and out["result"]["version"] == 56, out
 rc, plan58 = ont_at(v57_mig_store, ["schema", "plan", str(SCHEMA)])
 assert rc == 0 and plan58["breaking"] is False and plan58["uncovered"] == [], plan58
 rc, inst58 = ont_at(v57_mig_store, ["schema", "install", str(SCHEMA)])
-assert rc == 0 and inst58["result"]["version"] == 58, inst58
+assert rc == 0 and inst58["result"]["version"] == 59, inst58
 
 mig_ok = subprocess.run([str(SCHEMA.parent / "migrate"), str(v57_mig_store), "56", "57"], text=True, capture_output=True, env=dict(os.environ, ONT_BIN=ONT))
 assert mig_ok.returncode == 0 and json.loads(mig_ok.stdout) == {"carried": 0, "already": 0, "without_role": 0}, (mig_ok.returncode, mig_ok.stdout, mig_ok.stderr)
 mig_58 = subprocess.run([str(SCHEMA.parent / "migrate"), str(v57_mig_store), "57", "58"], text=True, capture_output=True, env=dict(os.environ, ONT_BIN=ONT))
 assert mig_58.returncode == 0 and json.loads(mig_58.stdout) == {"carried": 0, "already": 0, "without_role": 0}, (mig_58.returncode, mig_58.stdout, mig_58.stderr)
-mig_bad = subprocess.run([str(SCHEMA.parent / "migrate"), str(v57_mig_store), "58", "59"], text=True, capture_output=True, env=dict(os.environ, ONT_BIN=ONT))
+mig_59 = subprocess.run([str(SCHEMA.parent / "migrate"), str(v57_mig_store), "58", "59"], text=True, capture_output=True, env=dict(os.environ, ONT_BIN=ONT))
+assert mig_59.returncode == 0 and json.loads(mig_59.stdout) == {"carried": 0, "already": 0, "without_role": 0}, (mig_59.returncode, mig_59.stdout, mig_59.stderr)
+mig_bad = subprocess.run([str(SCHEMA.parent / "migrate"), str(v57_mig_store), "59", "60"], text=True, capture_output=True, env=dict(os.environ, ONT_BIN=ONT))
 assert mig_bad.returncode == 2 and json.loads(mig_bad.stdout) == {"status": "unknown_pair"}, (mig_bad.returncode, mig_bad.stdout)
 
 # 32b. #1/#2/#3 SQLite parity: exact work@56 vs work@57 on a dedicated non-empty fixture covering ALL 10 wave exception kinds
@@ -2620,7 +2690,7 @@ par_store = STORE.parent / "store-w57-parity"
 par_store.mkdir(parents=True, exist_ok=True)
 (par_store / "roles.json").write_bytes((STORE / "roles.json").read_bytes())
 rc, out = ont_at(par_store, ["schema", "install", str(SCHEMA)])
-assert rc == 0 and out["result"]["version"] == 58, out
+assert rc == 0 and out["result"]["version"] == 59, out
 par_db = sqlite3.connect(str(par_store / "work.sqlite"))
 par_db.create_function("ont_day", 1, lambda ts: datetime.datetime.fromtimestamp(int(ts), datetime.timezone.utc).strftime("%Y-%m-%d"))
 par_ref = lambda t, k: {"object_type": t, "namespace": NS, "native_key": k}
@@ -2672,7 +2742,7 @@ d1_store = STORE.parent / "store-w57-d1"
 d1_store.mkdir(parents=True, exist_ok=True)
 (d1_store / "roles.json").write_bytes((STORE / "roles.json").read_bytes())
 rc, out = ont_at(d1_store, ["schema", "install", str(SCHEMA)])
-assert rc == 0 and out["result"]["version"] == 58, out
+assert rc == 0 and out["result"]["version"] == 59, out
 
 def d1_fn(name, params, now=NOW, role="lead"):
     rc, out = ont_at(d1_store, ["fn", name], {"parameters": params}, now=now, role_env=role)
@@ -2758,7 +2828,7 @@ d5_store = STORE.parent / "store-w57-d5"
 d5_store.mkdir(parents=True, exist_ok=True)
 (d5_store / "roles.json").write_bytes((STORE / "roles.json").read_bytes())
 rc, out = ont_at(d5_store, ["schema", "install", str(SCHEMA)])
-assert rc == 0 and out["result"]["version"] == 58, out
+assert rc == 0 and out["result"]["version"] == 59, out
 d5_db = sqlite3.connect(str(d5_store / "work.sqlite"))
 ko_text = "가나다라마바사아자차카타파하" * 10
 for i in range(205):
@@ -2819,6 +2889,242 @@ adv_ascii_bytes = len(json.dumps(adv_out["answer"], ensure_ascii=True).encode("u
 assert adv_ascii_bytes <= 65536, f"FX-4 ASCII-escaped byte cap exceeded: {adv_ascii_bytes}"
 print(f"FX-4 adversarial 80-row byte size: utf8={adv_bytes} B, ascii_escaped={adv_ascii_bytes} B (<= 65536 B)")
 
+# 33. Wave 19B (work@59): standing_prune_policy, restore_attestation, split V1/V2 Gate 2, legacy rules, least privilege
+w59_store = STORE.parent / "store-w59"
+w59_store.mkdir(parents=True, exist_ok=True)
+(w59_store / "roles.json").write_bytes((STORE / "roles.json").read_bytes())
+rc, out = ont_at(w59_store, ["schema", "install", str(SCHEMA)])
+assert rc == 0 and out["result"]["version"] == 59, out
+
+def w59_apply(action, rid, params, role="lead", now=NOW):
+    body = {
+        "action_type": action,
+        "request_id": rid,
+        "agent": "rehearsal-w59",
+        "session": "rehearsal-w59",
+        "role": role,
+        "parameters": params,
+    }
+    return ont_at(w59_store, ["action", "apply"], body, now=now, role_env=None)
+
+def w59_must_ok(action, rid, params, role="lead", now=NOW):
+    rc, ans = w59_apply(action, rid, params, role=role, now=now)
+    assert rc == 0 and ans.get("status") == "ok", (action, rid, rc, ans)
+    return ans["result"]
+
+def w59_must_refuse(action, rid, params, role="lead", now=NOW, want_failed=None, want_code=None):
+    rc, ans = w59_apply(action, rid, params, role=role, now=now)
+    assert rc == 2 and ans.get("status") == "refused", (action, rid, rc, ans)
+    if want_code is not None:
+        assert ans.get("code") == want_code, (action, rid, want_code, ans)
+    if want_failed is not None:
+        assert want_failed in (ans.get("failed") or []), (action, rid, want_failed, ans)
+    return ans
+
+def w59_make_word(tag, act_class, target, now=NOW):
+    rec = w59_must_ok("record_request", f"w59-rq-{tag}", {
+        "words": f"owner approves {tag}",
+        "words_verified": True,
+        "record": f"rec-{tag}",
+        "reading": f"reading {tag}",
+        "kind": "order",
+        "topic": "w59",
+        "said_at": utc(now),
+    }, role="lead", now=now)
+    req_id = next(e["id"] for e in rec["edits"] if e["id"]["object_type"] == "request")
+    gw = w59_must_ok("grant_owner_word", f"w59-gw-{tag}", {
+        "request": req_id,
+        "act_class": act_class,
+        "target": target,
+    }, role="lead", now=now)
+    return next(e["id"] for e in gw["edits"] if e["id"]["object_type"] == "owner_word")
+
+import hashlib
+def w59_sha(s):
+    return hashlib.sha256(s.encode("utf-8")).hexdigest()
+
+w59_host = oid("host", "local")
+w59_must_ok("declare_host", "w59-dh", {"host": w59_host, "machine": "local-vps", "node": "local"})
+
+SHA_M1 = "a" * 64
+SHA_CT1 = "b" * 64
+PIPE_1 = "c" * 64
+KID_1 = "0123456789ABCDEF"
+MD5_1 = "d" * 32
+NONCE_1 = "e" * 64
+SCOPE_V1 = w59_sha("v1-scope-1")
+POLICY_V1_ID = "pol-v1-evals"
+POLICY_V1 = oid("standing_prune_policy", POLICY_V1_ID)
+
+# Grant negative checks
+w_bad_scope = w59_make_word("bad-scope", "standing_policy_grant", f"ap-archive:policy:pol-bad:{SCOPE_V1}")
+# Class-A with V1 refused
+w59_must_refuse("grant_standing_prune_policy", "w59-pol-classa-v1", {
+    "policy": oid("standing_prune_policy", "pol-bad"), "policy_id": "pol-bad",
+    "classes": ["ont-v2-frozen"], "verification_profile": "v1_ciphertext_proof",
+    "grace_days": 7, "max_bytes_per_cycle": 1024, "max_bytes_per_day": 2048,
+    "max_files_per_cycle": 100, "canary_max_age_days": 30,
+    "allowed_recipient_keyids": [KID_1], "scope_digest": SCOPE_V1,
+    "min_dry_run_passes": 2, "expires_at": utc(NOW + 30 * 86400), "owner_word": w_bad_scope,
+}, want_failed="policy_scope_invalid")
+# V1 grace < 7 refused
+w59_must_refuse("grant_standing_prune_policy", "w59-pol-grace", {
+    "policy": oid("standing_prune_policy", "pol-bad"), "policy_id": "pol-bad",
+    "classes": ["evals-gt7d"], "verification_profile": "v1_ciphertext_proof",
+    "grace_days": 6, "max_bytes_per_cycle": 1024, "max_bytes_per_day": 2048,
+    "max_files_per_cycle": 100, "canary_max_age_days": 30,
+    "allowed_recipient_keyids": [KID_1], "scope_digest": SCOPE_V1,
+    "min_dry_run_passes": 2, "expires_at": utc(NOW + 30 * 86400), "owner_word": w_bad_scope,
+}, want_failed="policy_scope_invalid")
+# Wildcard keyid refused
+w59_must_refuse("grant_standing_prune_policy", "w59-pol-wild", {
+    "policy": oid("standing_prune_policy", "pol-bad"), "policy_id": "pol-bad",
+    "classes": ["evals-gt7d"], "verification_profile": "v1_ciphertext_proof",
+    "grace_days": 7, "max_bytes_per_cycle": 1024, "max_bytes_per_day": 2048,
+    "max_files_per_cycle": 100, "canary_max_age_days": 30,
+    "allowed_recipient_keyids": ["0000000000000000"], "scope_digest": SCOPE_V1,
+    "min_dry_run_passes": 2, "expires_at": utc(NOW + 30 * 86400), "owner_word": w_bad_scope,
+}, want_failed="policy_scope_invalid")
+# Expiry > 90d refused
+w59_must_refuse("grant_standing_prune_policy", "w59-pol-exp", {
+    "policy": oid("standing_prune_policy", "pol-bad"), "policy_id": "pol-bad",
+    "classes": ["evals-gt7d"], "verification_profile": "v1_ciphertext_proof",
+    "grace_days": 7, "max_bytes_per_cycle": 1024, "max_bytes_per_day": 2048,
+    "max_files_per_cycle": 100, "canary_max_age_days": 30,
+    "allowed_recipient_keyids": [KID_1], "scope_digest": SCOPE_V1,
+    "min_dry_run_passes": 2, "expires_at": utc(NOW + 91 * 86400), "owner_word": w_bad_scope,
+}, want_failed="policy_expiry_out_of_bounds")
+# Non-lead denied
+w59_must_refuse("grant_standing_prune_policy", "w59-pol-role", {
+    "policy": oid("standing_prune_policy", "pol-bad"), "policy_id": "pol-bad",
+    "classes": ["evals-gt7d"], "verification_profile": "v1_ciphertext_proof",
+    "grace_days": 7, "max_bytes_per_cycle": 1024, "max_bytes_per_day": 2048,
+    "max_files_per_cycle": 100, "canary_max_age_days": 30,
+    "allowed_recipient_keyids": [KID_1], "scope_digest": SCOPE_V1,
+    "min_dry_run_passes": 2, "expires_at": utc(NOW + 30 * 86400), "owner_word": w_bad_scope,
+}, role="watch", want_code="not_granted")
+
+# Grant valid V1 policy in dry_run
+w_grant_v1 = w59_make_word("grant-v1", "standing_policy_grant", f"ap-archive:policy:{POLICY_V1_ID}:{SCOPE_V1}")
+w59_must_ok("grant_standing_prune_policy", "w59-pol-ok", {
+    "policy": POLICY_V1, "policy_id": POLICY_V1_ID,
+    "classes": ["evals-gt7d"], "verification_profile": "v1_ciphertext_proof",
+    "grace_days": 7, "max_bytes_per_cycle": 1048576, "max_bytes_per_day": 2097152,
+    "max_files_per_cycle": 1000, "canary_max_age_days": 30,
+    "allowed_recipient_keyids": [KID_1], "scope_digest": SCOPE_V1,
+    "min_dry_run_passes": 2, "expires_at": utc(NOW + 30 * 86400), "owner_word": w_grant_v1,
+})
+
+# Promote without :v1-r25-ack or before 72h refused
+w_enf_noack = w59_make_word("enf-noack", "standing_policy_enforce", f"ap-archive:policy:{POLICY_V1_ID}:{SCOPE_V1}")
+w59_must_refuse("promote_standing_prune_policy", "w59-prom-early", {
+    "policy": POLICY_V1, "policy_id": POLICY_V1_ID, "owner_word": w_enf_noack,
+}, now=NOW + 3600, want_failed="policy_burnin_not_met")
+
+# Record 2 clean dry-run service passes for ap-disk-auto-prune.service
+for idx in (1, 2):
+    w59_must_ok("record_service_pass", f"w59-sp-{idx}", {
+        "service": "ap-disk-auto-prune.service", "host": w59_host, "trigger": "manual",
+        "started_at": utc(NOW + idx * 3600), "ended_at": utc(NOW + idx * 3600 + 5),
+        "next_due_by": utc(NOW + idx * 3600 + 21600), "outcome": "ok",
+        "members": [{"member": "evals-gt7d", "member_result": "ok", "reason_code": "dry_run", "detail": "ok"}],
+    }, role="prune_runner", now=NOW + idx * 3600 + 5)
+
+# After 72h, missing :v1-r25-ack MUST still be refused!
+T_PROM = NOW + 72 * 3600 + 60
+w59_must_refuse("promote_standing_prune_policy", "w59-prom-noack", {
+    "policy": POLICY_V1, "policy_id": POLICY_V1_ID, "owner_word": w_enf_noack,
+}, now=T_PROM, want_failed="policy_enforce_word_invalid")
+
+# Promote with :v1-r25-ack succeeds!
+w_enf_ack = w59_make_word("enf-ack", "standing_policy_enforce", f"ap-archive:policy:{POLICY_V1_ID}:{SCOPE_V1}:v1-r25-ack", now=T_PROM)
+w59_must_ok("promote_standing_prune_policy", "w59-prom-ok", {
+    "policy": POLICY_V1, "policy_id": POLICY_V1_ID, "owner_word": w_enf_ack,
+}, now=T_PROM)
+
+# Legacy archive (no ciphertext_sha256/recipient_keyid/pipeline_digest) + new 19A archive
+A_LEGACY = oid("offload_archive", "evals-gt7d-legacy-01")
+w59_must_ok("record_offload_archive", "w59-leg-rec", {
+    "archive": A_LEGACY, "archive_class": "evals-gt7d", "state": "verified",
+    "word_target": "ap-archive:evals-gt7d:evals-gt7d-legacy-01",
+    "remote_id": "rem-leg", "md5": MD5_1, "remote_bytes": 1000, "sha256": SHA_M1,
+}, role="watch", now=T_PROM)
+
+A_NEW = oid("offload_archive", "evals-gt7d-new-01")
+w59_must_ok("record_offload_archive", "w59-new-rec", {
+    "archive": A_NEW, "archive_class": "evals-gt7d", "state": "verified",
+    "word_target": "ap-archive:evals-gt7d:evals-gt7d-new-01",
+    "remote_id": "rem-new", "md5": MD5_1, "remote_bytes": 1000, "sha256": SHA_M1,
+    "ciphertext_sha256": SHA_CT1, "recipient_keyid": KID_1, "pipeline_digest": PIPE_1,
+}, role="watch", now=T_PROM)
+
+# watch MUST be denied stamp_offload_verified_at, record_restore_attestation, auto_prune_offload_archive
+w59_must_refuse("stamp_offload_verified_at", "w59-st-watch", {"archive": A_NEW}, role="watch", now=T_PROM, want_code="not_granted")
+w59_must_refuse("record_key_canary", "w59-can-watch", {
+    "attestation": oid("restore_attestation", "att-can-1"),
+    "archive_class": "evals-gt7d", "pipeline_digest": PIPE_1, "manifest_sha256": SHA_M1,
+    "ciphertext_sha256": SHA_CT1, "recipient_keyid": KID_1, "verifier_host": "pc",
+    "verifier_key_id": "k1", "nonce_sha256": NONCE_1, "signature": "sig", "verified_at": utc(T_PROM),
+}, role="watch", now=T_PROM, want_code="not_granted")
+w59_must_refuse("auto_prune_offload_archive", "w59-ap-watch", {
+    "archive": A_NEW, "policy": POLICY_V1, "policy_key": POLICY_V1_ID, "deleted": 1, "bytes_freed": 512,
+}, role="watch", now=T_PROM, want_code="not_granted")
+
+# stamp_offload_verified_at by prune_runner succeeds once, refuses second time
+w59_must_ok("stamp_offload_verified_at", "w59-st-leg", {"archive": A_LEGACY}, role="prune_runner", now=T_PROM)
+w59_must_ok("stamp_offload_verified_at", "w59-st-new", {"archive": A_NEW}, role="prune_runner", now=T_PROM)
+w59_must_refuse("stamp_offload_verified_at", "w59-st-dup", {"archive": A_NEW}, role="prune_runner", now=T_PROM, want_failed="stamp_verified_precondition")
+
+# Legacy archive MUST be refused under V1
+T_PRUNE = T_PROM + 8 * 86400
+w59_must_ok("record_key_canary", "w59-can-ok", {
+    "attestation": oid("restore_attestation", "att-can-1"),
+    "archive_class": "evals-gt7d", "pipeline_digest": PIPE_1, "manifest_sha256": SHA_M1,
+    "ciphertext_sha256": SHA_CT1, "recipient_keyid": KID_1, "verifier_host": "pc",
+    "verifier_key_id": "k1", "nonce_sha256": NONCE_1, "signature": "sig", "verified_at": utc(T_PRUNE),
+}, role="attest_verifier", now=T_PRUNE)
+
+# MF-2: key_canary ALONE must NOT satisfy pipeline proof!
+w59_must_refuse("auto_prune_offload_archive", "w59-ap-nocanary-pipe", {
+    "archive": A_NEW, "policy": POLICY_V1, "policy_key": POLICY_V1_ID, "deleted": 1, "bytes_freed": 512,
+}, role="prune_runner", now=T_PRUNE, want_failed="auto_prune_gate_refused")
+# MF-1: legacy archive refused under V1
+w59_must_refuse("auto_prune_offload_archive", "w59-ap-legacy-v1", {
+    "archive": A_LEGACY, "policy": POLICY_V1, "policy_key": POLICY_V1_ID, "deleted": 1, "bytes_freed": 512,
+}, role="prune_runner", now=T_PRUNE, want_failed="auto_prune_gate_refused")
+
+# MF-1: attest_verifier records archive_v2 for A_LEGACY (populates legacy ciphertext_sha256/keyid/pipeline_digest & transitions to restorable!)
+w59_must_ok("record_restore_attestation", "w59-att-leg", {
+    "attestation": oid("restore_attestation", "att-v2-leg"),
+    "attestation_id": "att-v2-leg",
+    "archive": A_LEGACY, "archive_class": "evals-gt7d", "pipeline_digest": PIPE_1,
+    "manifest_sha256": SHA_M1, "ciphertext_sha256": SHA_CT1, "recipient_keyid": KID_1,
+    "verifier_host": "pc", "verifier_key_id": "k1", "nonce_sha256": NONCE_1,
+    "signature": "sig-v2", "verified_at": utc(T_PRUNE),
+}, role="attest_verifier", now=T_PRUNE)
+
+# Before grace (T_PROM + 6d) still refused
+w59_must_refuse("auto_prune_offload_archive", "w59-ap-early", {
+    "archive": A_NEW, "policy": POLICY_V1, "policy_key": POLICY_V1_ID, "deleted": 1, "bytes_freed": 512,
+}, role="prune_runner", now=T_PROM + 6 * 86400, want_failed="auto_prune_gate_refused")
+
+# Now A_NEW has split V1 proof (archive_v2 on same class+pipeline_digest AND fresh key liveness) + grace >= 7d -> SUCCEEDS!
+w59_must_ok("auto_prune_offload_archive", "w59-ap-ok", {
+    "archive": A_NEW, "policy": POLICY_V1, "policy_key": POLICY_V1_ID, "deleted": 1, "bytes_freed": 512,
+}, role="prune_runner", now=T_PRUNE)
+w59_must_ok("close_offload_archive", "w59-cl-ok", {
+    "archive": A_NEW, "prune_policy_id": POLICY_V1_ID,
+}, role="prune_runner", now=T_PRUNE)
+
+# Revoke immediately blocks subsequent auto-prune
+w59_must_ok("revoke_standing_prune_policy", "w59-rev-ok", {
+    "policy": POLICY_V1, "revoke_reason": "drill revoke",
+}, role="prune_runner", now=T_PRUNE)
+w59_must_refuse("auto_prune_offload_archive", "w59-ap-revoked", {
+    "archive": A_LEGACY, "policy": POLICY_V1, "policy_key": POLICY_V1_ID, "deleted": 1, "bytes_freed": 512,
+}, role="prune_runner", now=T_PRUNE, want_failed="auto_prune_gate_refused")
+
+print("v59 Wave 19B rehearsal: ok")
 print("v57 ont-sql rehearsal: ok")
 
 PY
