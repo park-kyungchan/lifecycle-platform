@@ -382,11 +382,32 @@ def assert_not_protected(path: str, state: ProtectedState) -> None:
 
 
 def is_worktree_manifest_protected(path: str, state: ProtectedState) -> bool:
-    """Check whether `path` falls under `state.manifest_paths` (without running git)."""
+    """Check whether `path` falls under OR CONTAINS any entry in `state.manifest_paths` (without running git)."""
     norm = os.path.normpath(path)
     real = os.path.realpath(norm)
     for mp in state.manifest_paths:
         mreal = os.path.realpath(mp)
-        if _has_prefix(norm, mp) or _has_prefix(real, mp) or _has_prefix(norm, mreal) or _has_prefix(real, mreal):
+        if (
+            _has_prefix(norm, mp) or _has_prefix(real, mp)
+            or _has_prefix(norm, mreal) or _has_prefix(real, mreal)
+            or _has_prefix(mp, norm) or _has_prefix(mp, real)
+            or _has_prefix(mreal, norm) or _has_prefix(mreal, real)
+        ):
             return True
     return False
+
+
+def has_protected_descendant(path: str, state: ProtectedState) -> str | None:
+    """Return a protection reason if any manifest/active/configured prefix lies strictly below `path`."""
+    norm = os.path.normpath(path)
+    real = os.path.realpath(norm)
+    for pref in (*state.manifest_paths, *state.active_task_dirs):
+        preal = os.path.realpath(pref)
+        if (
+            _has_prefix(pref, norm) or _has_prefix(pref, real)
+            or _has_prefix(preal, norm) or _has_prefix(preal, real)
+        ):
+            if pref in state.manifest_paths:
+                return "protected_worktree_manifest"
+            return "protected_active_task_dir"
+    return None

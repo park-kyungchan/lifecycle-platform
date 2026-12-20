@@ -214,6 +214,22 @@ class Wave19AArchiveTests(unittest.TestCase):
         self.assertEqual(by_dir["held-wt"]["reason"], "protected_dir")
         self.assertFalse(by_dir["held-wt"]["selected"])
 
+        # Regression (Opus PR R1 MF-1): protected worktree NESTED below a task dir MUST short-circuit parent with 0 git calls!
+        nested_wt = work / "parent-task" / "wt" / "protected-repo"
+        (nested_wt / ".git").mkdir(parents=True, exist_ok=True)
+        (nested_wt / "dirty.txt").write_text("do not touch")
+        os.utime(nested_wt / "dirty.txt", (old_t, old_t))
+        desc_manifest = self.tmp / "desc-protected.json"
+        desc_manifest.write_text(json.dumps({"schema_version": 1, "paths": [str(self.protected_wt), str(nested_wt)]}))
+        env2 = dict(env, AP_PROTECTED_WORKTREES=str(desc_manifest))
+        with mock.patch.dict(os.environ, env2, clear=False), \
+             mock.patch.object(self.mod, "task_dir_exclusions", return_value={"excluded_dirs": set(), "effects": [], "unresolved_holds": []}):
+            out2 = self.mod.do_plan("task-dirs", now, diagnostics=True)
+        self.assertFalse(git_sentinel.exists(), "git MUST NOT be invoked when protected worktree is a descendant of task dir")
+        by_dir2 = {d["dir"]: d for d in out2["diagnostics"]}
+        self.assertEqual(by_dir2["parent-task"]["reason"], "protected_dir")
+        self.assertFalse(by_dir2["parent-task"]["selected"])
+
     # spec: specs/ap/archive.md#R43
     # spec: specs/ap/archive.md#R48
     # R43 / MF-1: delta coverage + legacy manifest uncovered + per-archive manifest_corrupt isolation
@@ -272,6 +288,24 @@ class Wave19AArchiveTests(unittest.TestCase):
         with self.assertRaises(self.mod.Stop) as ctx_ms:
             self.mod.parse_openpgp_ciphertext(_make_v3_pkesk("330F0AEBAEE46756"))
         self.assertEqual(ctx_ms.exception.code, "missing_seipd")
+
+        # Tag 20 AEAD packet rejected explicitly with unsupported_aead_packet
+        with self.assertRaises(self.mod.Stop) as ctx_aead:
+            self.mod.parse_openpgp_ciphertext(_make_v3_pkesk("330F0AEBAEE46756") + b"\xd4\x04test")
+        self.assertEqual(ctx_aead.exception.code, "unsupported_aead_packet")
+
+        # crosscheck_gpg_status fails closed on empty status or mismatched keyid set
+        fake_empty = mock.MagicMock(stdout=b"")
+        with mock.patch("subprocess.run", return_value=fake_empty):
+            with self.assertRaises(self.mod.Stop) as ctx_empty:
+                self.mod.crosscheck_gpg_status(good, ["330F0AEBAEE46756"])
+        self.assertEqual(ctx_empty.exception.code, "pkesk_status_mismatch")
+
+        fake_extra = mock.MagicMock(stdout=b"[GNUPG:] ENC_TO 330F0AEBAEE46756 1 0\n[GNUPG:] ENC_TO AAAABBBBCCCCDDDD 1 0\n")
+        with mock.patch("subprocess.run", return_value=fake_extra):
+            with self.assertRaises(self.mod.Stop) as ctx_extra:
+                self.mod.crosscheck_gpg_status(good, ["330F0AEBAEE46756"])
+        self.assertEqual(ctx_extra.exception.code, "pkesk_status_mismatch")
 
         # Pipeline digest is deterministic 64-hex
         d1 = self.mod.compute_pipeline_digest()

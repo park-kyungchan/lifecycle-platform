@@ -643,9 +643,15 @@ def run_npm_cache_hygiene(cache_roots: list[str], now_ns: int, enforce: bool) ->
             if not npm_bin:
                 _bump(res["skipped_reasons"], "npm_missing")
                 continue
+            norm_root = os.path.normpath(root)
+            if os.path.basename(norm_root) != "_cacache":
+                _bump(res["skipped_reasons"], "npm_cache_root_invalid")
+                continue
+            # npm expects the parent dir (e.g. ~/.npm) and appends `_cacache` automatically (Opus PR R1 MF-2).
+            npm_cache_parent = os.path.dirname(norm_root)
             try:
                 cp = subprocess.run(
-                    [npm_bin, "cache", "verify", "--cache", root],
+                    [npm_bin, "cache", "verify", "--cache", npm_cache_parent, "--logs-dir", "/tmp"],
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,

@@ -183,6 +183,21 @@ class ApLocalHygieneTests(unittest.TestCase):
         self.assertEqual(nres["roots_present"], 0)
         self.assertEqual(nres["skipped_reasons"].get("protected_npx"), 1)
 
+        # Regression (Opus PR R1 MF-2): npm cache verify receives parent dir of _cacache, never _cacache itself!
+        npm_parent = self.tmp / "fake-npm-home"
+        cacache = npm_parent / "_cacache"
+        cacache.mkdir(parents=True)
+        calls = []
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd)
+            return mock.MagicMock(returncode=0)
+        with mock.patch("shutil.which", return_value="/usr/bin/npm"), \
+             mock.patch("subprocess.run", side_effect=fake_run):
+            nres2 = self.mod.run_npm_cache_hygiene([str(cacache)], self.cache_future_ns, enforce=True)
+        self.assertEqual(nres2["verify_runs"], 1)
+        self.assertEqual(calls[0][1:5], ["cache", "verify", "--cache", str(npm_parent)])
+        self.assertIn("--logs-dir", calls[0])
+
     # spec: specs/ap/hygiene.md#H1
     # spec: specs/ap/hygiene.md#H9
     # H1 / H9: dry-run zero deletions, metadata-only hygiene-last.json (no paths/PII), record_service_pass payload

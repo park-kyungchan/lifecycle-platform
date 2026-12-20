@@ -1150,6 +1150,8 @@ def parse_openpgp_ciphertext(header_bytes):
         tag, body_start, body_end, is_partial = hdr
         if tag == 9:
             raise Stop(3, "unsafe_packet_type")
+        if tag == 20:
+            raise Stop(3, "unsupported_aead_packet")
         if tag == 1:
             if body_start >= len(header_bytes):
                 break
@@ -1187,7 +1189,9 @@ def parse_openpgp_ciphertext(header_bytes):
 
 
 def crosscheck_gpg_status(header_bytes, parsed_keyids):
-    """Cross-check parsed PKESK keyids with `gpg --batch --status-fd 1 --list-packets` (never relies on exit code)."""
+    """Cross-check parsed PKESK keyids with `gpg --batch --status-fd 1 --list-packets`.
+    Never relies on gpg exit code (non-zero without secret key), but fails closed if status output
+    is missing/empty or if the keyid set does not match `parsed_keyids` strictly."""
     home = None
     try:
         home = gpg_home()
@@ -1200,7 +1204,7 @@ def crosscheck_gpg_status(header_bytes, parsed_keyids):
         )
         out = cp.stdout.decode("utf-8", "replace")
     except (OSError, subprocess.SubprocessError):
-        return None
+        raise Stop(3, "pkesk_status_mismatch")
     finally:
         remove_home(home)
     enc_to = []
@@ -1216,9 +1220,10 @@ def crosscheck_gpg_status(header_bytes, parsed_keyids):
             elif parts[1] == "NO_SECKEY":
                 no_seckey.append(parts[2].upper())
     status_kids = enc_to or no_seckey
-    if status_kids and parsed_keyids:
-        if not set(parsed_keyids).issubset(set(status_kids)) and set(status_kids) != set(parsed_keyids):
-            raise Stop(3, "pkesk_status_mismatch")
+    if not status_kids:
+        raise Stop(3, "pkesk_status_mismatch")
+    if set(status_kids) != set(parsed_keyids):
+        raise Stop(3, "pkesk_status_mismatch")
     return status_kids
 
 
@@ -1801,6 +1806,8 @@ def do_upload(cls, now):
         }
         if excluded_hl:
             rec["excluded_unsafe_hardlink"] = excluded_hl
+        if excluded_covered:
+            rec["excluded_covered"] = excluded_covered
         if corrupt_manifests:
             rec["manifest_corrupt_archives"] = corrupt_manifests
         if cls == "task-dirs":
@@ -4299,7 +4306,7 @@ def _has_git_entry(dir_path):
     return False
 
 
-def _diagnose_git_reason(task_dir):
+def _diagnose_git_reason(task_dir, pstate=None):
     """Read-only git classification strictly for UNHELD/UNPROTECTED directories (R40, R42 allowlist env)."""
     stack, worktrees = [task_dir], []
     while stack:
@@ -4317,6 +4324,14 @@ def _diagnose_git_reason(task_dir):
                 return "unreadable", False
             if stat.S_ISDIR(est.st_mode):
                 stack.append(e.path)
+    # Fail closed before any git subprocess if any discovered worktree is protected (Opus PR R1 MF-1).
+    if pstate is not None:
+        for wt in worktrees:
+            if (
+                ap_storage_denylist.is_worktree_manifest_protected(wt, pstate)
+                or ap_storage_denylist.is_protected(wt, pstate)
+            ):
+                return "protected_dir", False
     git_env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "HOME": "/nonexistent",
@@ -4400,14 +4415,13 @@ def diagnose_task_dirs(cutoff_ns):
         norm = os.path.normpath(e.path)
         sz = _dir_logical_bytes(norm)
         rb = _rebuildable_bytes_in_dir(norm)
-        # Short-circuit 1: built-in protected dir or protected-worktrees.json (0 git calls)
-        if e.name in PROTECTED_TASK_DIRS or ap_storage_denylist.is_worktree_manifest_protected(norm, pstate):
-            diag.append({
-                "dir": e.name, "bytes": sz, "selected": False, "reason": "protected_dir",
-                "rebuildable_bytes": rb, "has_registered_worktrees": False,
-            })
-            continue
-        if ap_storage_denylist.is_protected(norm, pstate):
+        # Short-circuit 1: built-in protected dir, protected-worktrees.json (ancestor OR descendant), or static rule (0 git calls)
+        if (
+            e.name in PROTECTED_TASK_DIRS
+            or ap_storage_denylist.is_worktree_manifest_protected(norm, pstate)
+            or ap_storage_denylist.has_protected_descendant(norm, pstate) is not None
+            or ap_storage_denylist.is_protected(norm, pstate)
+        ):
             diag.append({
                 "dir": e.name, "bytes": sz, "selected": False, "reason": "protected_dir",
                 "rebuildable_bytes": rb, "has_registered_worktrees": False,
@@ -4442,7 +4456,7 @@ def diagnose_task_dirs(cutoff_ns):
             })
             continue
         # Only now run read-only git checks on unheld, unprotected, stale candidate directories.
-        git_reason, has_wt = _diagnose_git_reason(norm)
+        git_reason, has_wt = _diagnose_git_reason(norm, pstate=pstate)
         if git_reason is not None:
             diag.append({
                 "dir": e.name, "bytes": sz, "selected": False, "reason": git_reason,
