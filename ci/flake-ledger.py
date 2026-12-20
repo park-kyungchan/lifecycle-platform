@@ -98,45 +98,93 @@ class Ledger:
         return out
 
 
+EXCLUDED_REASONS = frozenset({"interrupted", "cancelled", "lock_busy", "lock_timeout"})
+INTERRUPTED_EXITS = frozenset({75, 130, 143})
+
+
 def read_host(path, start, end, ledger):
-    """Add the host's failures of the window; returns (lines read, lines not read)."""
+    """Add the host's failures of the window; returns (lines read, lines not read, unreadable_by_reason)."""
     lines, unread = [], 0
+    by_reason = {}
+
+    def bump(reason):
+        nonlocal unread
+        unread += 1
+        by_reason[reason] = by_reason.get(reason, 0) + 1
+
     with open(path, "rb") as handle:
         for raw in handle:
             try:
                 obj = json.loads(raw.decode("utf-8"))
             except (ValueError, RecursionError):
-                unread += 1
+                bump("malformed_json")
                 continue
-            when = parse_time(obj.get("end")) if isinstance(obj, dict) else None
-            if when is None or not all(isinstance(obj.get(k), str) for k in ("repository", "head")) \
-                    or not isinstance(obj.get("exit"), int) or isinstance(obj.get("exit"), bool):
-                unread += 1
+            if not isinstance(obj, dict):
+                bump("malformed_json")
+                continue
+            has_repo = isinstance(obj.get("repository"), str)
+            has_head = isinstance(obj.get("head"), str)
+            if not has_repo and not has_head:
+                bump("missing_head_and_repository")
+                continue
+            if not has_head:
+                bump("missing_head")
+                continue
+            if not has_repo:
+                bump("missing_repository")
+                continue
+            when = parse_time(obj.get("end"))
+            if when is None:
+                bump("bad_end_time")
+                continue
+            code = obj.get("exit")
+            if code is None:
+                bump("null_exit")
+                continue
+            if not isinstance(code, int) or isinstance(code, bool):
+                bump("null_exit")
                 continue
             command = obj.get("command")
             if not isinstance(command, list) or not command or not all(isinstance(c, str) for c in command):
-                unread += 1
+                bump("command_not_array")
                 continue
-            key = json.dumps(command)
             tests = obj.get("failed_tests")
             if tests is None:
                 tests = []
             elif not isinstance(tests, list) or not all(isinstance(t, str) and t for t in tests):
-                unread += 1
+                bump("failed_tests_not_array")
                 continue
-            lines.append((when, obj["repository"], obj["head"], key, obj["exit"], list(dict.fromkeys(tests))))
+            # N5(a)(b): require explicit boolean `dirty` and valid `scope`; legacy rows go to missing_provenance.
+            dirty = obj.get("dirty")
+            scope = obj.get("scope")
+            if not isinstance(dirty, bool) or scope not in ("full", "resolved", "filtered"):
+                bump("missing_provenance")
+                continue
+            reason = obj.get("reason")
+            head_reported = obj.get("head_reported")
+            head_ok = head_reported is None or (isinstance(head_reported, str) and head_reported == obj["head"])
+            eligible = (
+                dirty is False
+                and code >= 0
+                and code not in INTERRUPTED_EXITS
+                and (not isinstance(reason, str) or reason not in EXCLUDED_REASONS)
+                and scope in ("full", "resolved")
+                and head_ok
+            )
+            key = json.dumps(command)
+            lines.append((when, obj["repository"], obj["head"], key, code, list(dict.fromkeys(tests)), eligible))
     # The log is appended to in order: a later line is one further down the file (two lines can share a second).
     passes = {}
-    for index, (when, repository, head, key, code, _) in enumerate(lines):
-        if code == 0 and start <= when <= end:
+    for index, (when, repository, head, key, code, _, eligible) in enumerate(lines):
+        if eligible and code == 0 and start <= when <= end:
             passes.setdefault((repository, head, key), []).append(index)
-    for index, (when, repository, head, key, code, tests) in enumerate(lines):
+    for index, (when, repository, head, key, code, tests, eligible) in enumerate(lines):
         if code == 0 or not tests or not (start <= when <= end):
             continue
-        later = any(p > index for p in passes.get((repository, head, key), ()))
+        later = eligible and any(p > index for p in passes.get((repository, head, key), ()))
         for test in tests:
             ledger.add(test, repository, "host", head, later)
-    return len(lines), unread
+    return len(lines), unread, by_reason
 
 
 def gh_json(args):
@@ -278,7 +326,7 @@ def main(argv):
         return usage()
     ledger = Ledger()
     try:
-        window["host_lines"], window["host_unreadable"] = read_host(log, start, end, ledger)
+        window["host_lines"], window["host_unreadable"], window["unreadable_by_reason"] = read_host(log, start, end, ledger)
     except OSError:
         print("log_unreadable@flake-ledger: the checks log cannot be read", file=sys.stderr)
         return 1

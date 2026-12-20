@@ -1186,6 +1186,7 @@ fn check_of(
         timeout,
         command,
         reason,
+        no_wait: false,
     };
     Ok(What::Check(call, head))
 }

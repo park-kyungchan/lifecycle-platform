@@ -153,6 +153,11 @@ class TestContentLeadInvariants(unittest.TestCase):
         self.assertIn("Stage 1 tests NO/`construct=none`; Stage 2 flags framing bias or omitted NO as `[Must-Fix]`.", ext)
         self.assertIn("SHA-256 proves local integrity.", ext)
         self.assertIn("NO (do not build)", self.skill_text)
+        self.assertIn("ap check --verify-ready", self.skill_text)
+        self.assertIn("exit 75", self.skill_text)
+        fk = (ROOT / "content" / "skills" / "forest-keeper" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("ap check --verify-ready", fk)
+        self.assertIn("exit 75", fk)
 
 
 if __name__ == "__main__":
