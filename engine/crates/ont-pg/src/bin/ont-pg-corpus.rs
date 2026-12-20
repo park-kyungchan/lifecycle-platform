@@ -1338,15 +1338,32 @@ fn run_ddl_verb_inner(verb: &str, rest: &[String]) -> Result<bool, String> {
             "--pg-schema" => pg_schema = Some(next_val(&mut i, "--pg-schema")?),
             "--domain" => domain = Some(next_val(&mut i, "--domain")?),
             "--reader-role" => reader_role = Some(next_val(&mut i, "--reader-role")?),
-            "--expect-legacy" => expect_legacy = true,
+            "--expect-legacy" => {
+                if verb != "check-ddl" {
+                    return Err(format!(
+                        "--expect-legacy is only valid for check-ddl, not {verb}"
+                    ));
+                }
+                expect_legacy = true;
+            }
             "--verified-backup" => {
                 if verb == "check-ddl" {
                     return Err("--verified-backup is not valid for check-ddl".to_string());
                 }
                 verified_backup = Some(PathBuf::from(next_val(&mut i, "--verified-backup")?))
             }
-            "--mode" => mode = next_val(&mut i, "--mode")?,
+            "--mode" => {
+                if verb != "refresh-ddl" {
+                    return Err(format!("--mode is only valid for refresh-ddl, not {verb}"));
+                }
+                mode = next_val(&mut i, "--mode")?;
+            }
             "--batch-size" => {
+                if verb != "refresh-ddl" {
+                    return Err(format!(
+                        "--batch-size is only valid for refresh-ddl, not {verb}"
+                    ));
+                }
                 let v = next_val(&mut i, "--batch-size")?;
                 batch_size = v
                     .parse::<usize>()
@@ -1355,6 +1372,11 @@ fn run_ddl_verb_inner(verb: &str, rest: &[String]) -> Result<bool, String> {
                     .ok_or_else(|| format!("invalid --batch-size: {v}"))?;
             }
             "--batch-sleep-ms" => {
+                if verb != "refresh-ddl" {
+                    return Err(format!(
+                        "--batch-sleep-ms is only valid for refresh-ddl, not {verb}"
+                    ));
+                }
                 let v = next_val(&mut i, "--batch-sleep-ms")?;
                 batch_sleep_ms = v
                     .parse::<u64>()
@@ -1363,6 +1385,9 @@ fn run_ddl_verb_inner(verb: &str, rest: &[String]) -> Result<bool, String> {
                     .ok_or_else(|| format!("invalid --batch-sleep-ms: {v}"))?;
             }
             "--lock-timeout-ms" => {
+                if verb == "check-ddl" {
+                    return Err("--lock-timeout-ms is not valid for check-ddl".to_string());
+                }
                 let v = next_val(&mut i, "--lock-timeout-ms")?;
                 lock_timeout_ms = v
                     .parse::<u64>()
@@ -1370,9 +1395,30 @@ fn run_ddl_verb_inner(verb: &str, rest: &[String]) -> Result<bool, String> {
                     .filter(|n| (100..=60_000).contains(n))
                     .ok_or_else(|| format!("invalid --lock-timeout-ms: {v}"))?;
             }
-            "--allow-unverified-restore" => allow_unverified_restore = true,
-            "--clear-rollback-hold" => clear_rollback_hold = true,
-            "--target" => target_name = next_val(&mut i, "--target")?,
+            "--allow-unverified-restore" => {
+                if verb != "refresh-ddl" {
+                    return Err(format!(
+                        "--allow-unverified-restore is only valid for refresh-ddl, not {verb}"
+                    ));
+                }
+                allow_unverified_restore = true;
+            }
+            "--clear-rollback-hold" => {
+                if verb != "refresh-ddl" {
+                    return Err(format!(
+                        "--clear-rollback-hold is only valid for refresh-ddl, not {verb}"
+                    ));
+                }
+                clear_rollback_hold = true;
+            }
+            "--target" => {
+                if verb != "rollback-ddl" {
+                    return Err(format!(
+                        "--target is only valid for rollback-ddl, not {verb}"
+                    ));
+                }
+                target_name = next_val(&mut i, "--target")?;
+            }
             "--reason" => {
                 if verb != "rollback-ddl" {
                     return Err(format!(
@@ -1384,11 +1430,32 @@ fn run_ddl_verb_inner(verb: &str, rest: &[String]) -> Result<bool, String> {
                     format!("invalid --reason: {v} (expected operator or pack-upgrade)")
                 })?);
             }
-            "--drop-column" => drop_column = true,
-            "--dry-run" => dry_run = true,
+            "--drop-column" => {
+                if verb != "rollback-ddl" {
+                    return Err(format!(
+                        "--drop-column is only valid for rollback-ddl, not {verb}"
+                    ));
+                }
+                drop_column = true;
+            }
+            "--dry-run" => {
+                if verb == "check-ddl" {
+                    return Err("--dry-run is not valid for check-ddl".to_string());
+                }
+                dry_run = true;
+            }
             other => return Err(format!("unknown option for {verb}: {other}")),
         }
         i += 1;
+    }
+    if verb == "rollback-ddl"
+        && reason.unwrap_or_default() == RollbackReason::Operator
+        && verified_backup.is_some()
+    {
+        return Err(
+            "--verified-backup is only valid with --reason pack-upgrade on rollback-ddl"
+                .to_string(),
+        );
     }
     let sock = sock.ok_or_else(|| "missing --pg-socket-dir".to_string())?;
     let db = db.ok_or_else(|| "missing --pg-database".to_string())?;

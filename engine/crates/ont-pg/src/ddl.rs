@@ -435,7 +435,9 @@ BEGIN
       AND pg_catalog.jsonb_exists(e.obj, 'value')
   ) s;
 
-  IF pg_catalog.pg_column_size(v_cand) <= c_max_env THEN
+  -- W10C-F3: accept fast-path only when EVERY intermediate sequential-greedy
+  -- state strictly fits within c_max_env (handles trailing `x` drop & 0-byte scalars).
+  IF (pg_catalog.pg_column_size(v_cand) + pg_catalog.pg_column_size(x_map) + c_pref_margin) <= c_max_env THEN
     RETURN v_cand;
   END IF;
 
@@ -965,6 +967,10 @@ pub fn install_ddl_with_mode(
     );
     let s = quoted(checked(pg_schema)?);
     let reader_raw = reader_role.map(checked).transpose()?;
+    // W10C-F11: forbid kcpalantir_ro as reader_role on work at the shared DDL entry point.
+    if pg_schema == "work" && reader_raw == Some("kcpalantir_ro") {
+        return Err(refusal());
+    }
     let reader = reader_raw.map(quoted);
     let mut out = vec![format!("CREATE SCHEMA IF NOT EXISTS {s}")];
     out.extend(

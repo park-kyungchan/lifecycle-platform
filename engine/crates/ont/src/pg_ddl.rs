@@ -208,7 +208,6 @@ pub(crate) fn run_refresh(args: &PgDdlArgs) -> Result<Answer, Failure> {
 }
 
 pub(crate) fn run_rollback(args: &PgDdlArgs) -> Result<Answer, Failure> {
-    let targets = resolve_targets(args)?;
     let reason = args.reason.unwrap_or_default();
     if reason == RollbackReason::Operator && args.verified_backup.is_some() {
         return Err(Refusal::input(
@@ -218,6 +217,7 @@ pub(crate) fn run_rollback(args: &PgDdlArgs) -> Result<Answer, Failure> {
         )
         .into());
     }
+    let targets = resolve_targets(args)?;
     let backup = match args.verified_backup.as_deref() {
         Some(p) => Some(load_verified_backup(p).map_err(ddl_failure)?),
         None => None,

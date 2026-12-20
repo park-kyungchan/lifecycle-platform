@@ -15,6 +15,7 @@ fn invoke(args: &[&str]) -> (i32, Value) {
 
 #[test]
 fn ont_help_lists_pg_subcommands_without_now_or_password() {
+    // spec: specs/ont/cli.md#R17
     let (code, val) = invoke(&["help"]);
     assert_eq!(code, 0);
     let cmds = val["commands"].as_array().expect("commands array");
@@ -120,14 +121,10 @@ fn ont_pg_refuses_sqlite_store_without_backend_json() {
 
 #[test]
 fn ont_pg_rollback_rejects_verified_backup_with_operator_reason() {
+    // W10C-F10 / R17: option combo validation runs BEFORE resolving backend.json or connecting.
     let dir = std::env::temp_dir().join(format!("ont-pg-rb-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(
-        dir.join("backend.json"),
-        r#"{"backend":"postgresql","socket_dir":"/run/ap-pg/socket","port":5432,"database":"corpus","user":"ont_engine","domains":[{"name":"work","pg_schema":"work"}]}"#,
-    )
-    .unwrap();
     let (code, val) = invoke(&[
         "pg",
         "rollback-ddl",

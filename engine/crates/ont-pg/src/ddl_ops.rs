@@ -606,74 +606,15 @@ pub fn check_ownership(conn: &mut PgConn, pg_schema: &str) -> Result<(), DdlErro
     Ok(())
 }
 
-/// Audit ACL invariants inside a TX or during `check-ddl`. Always uses
-/// lowercase `'public'` (`N4-1`).
-pub fn audit_acls(
+/// Audit packer & trigger function ownership (`proowner == nspowner`, even when
+/// running as superuser) and zero non-owner `EXECUTE` grants (`W10C-F11`).
+fn audit_packer_functions(
     conn: &mut PgConn,
     pg_schema: &str,
     reader_role: Option<&str>,
-    expect_views: &[String],
 ) -> Result<Vec<String>, DdlError> {
     let mut issues = Vec::new();
     let s = quoted(pg_schema);
-    // 0. W10C-F11: forbid kcpalantir_ro as reader_role on work (R14 would grant view SELECT).
-    if pg_schema == "work" && reader_role == Some("kcpalantir_ro") {
-        issues.push("kcpalantir_ro must never be configured as reader_role on work".to_string());
-    }
-    // 1. Schema CREATE / USAGE for lowercase 'public' (N4-1), and reader_role USAGE / no CREATE.
-    for priv_name in ["CREATE", "USAGE"] {
-        let r = conn
-            .query(
-                "SELECT pg_catalog.has_schema_privilege('public', $1, $2)",
-                &[
-                    PgParam::text(pg_schema.to_string()),
-                    PgParam::text(priv_name.to_string()),
-                ],
-            )
-            .map_err(pg_err)?;
-        if r.rows.first().and_then(|x| col_bool(x, 0)).unwrap_or(false) {
-            issues.push(format!("public holds {priv_name} on schema {pg_schema}"));
-        }
-    }
-    if let Some(reader) = reader_role {
-        let r_create = conn
-            .query(
-                "SELECT pg_catalog.has_schema_privilege($1, $2, 'CREATE')",
-                &[
-                    PgParam::text(reader.to_string()),
-                    PgParam::text(pg_schema.to_string()),
-                ],
-            )
-            .map_err(pg_err)?;
-        if r_create
-            .rows
-            .first()
-            .and_then(|x| col_bool(x, 0))
-            .unwrap_or(false)
-        {
-            issues.push(format!("{reader} holds CREATE on schema {pg_schema}"));
-        }
-        let r_usage = conn
-            .query(
-                "SELECT pg_catalog.has_schema_privilege($1, $2, 'USAGE')",
-                &[
-                    PgParam::text(reader.to_string()),
-                    PgParam::text(pg_schema.to_string()),
-                ],
-            )
-            .map_err(pg_err)?;
-        if !r_usage
-            .rows
-            .first()
-            .and_then(|x| col_bool(x, 0))
-            .unwrap_or(false)
-        {
-            issues.push(format!("{reader} lacks USAGE on schema {pg_schema}"));
-        }
-    }
-    // 2. Packer & trigger functions: proowner must match schema owner (even when
-    // audited as superuser, W10C-F11), and neither 'public', reader_role, nor
-    // any non-owner role may hold EXECUTE.
     for (fname, sig) in [
         (HOT_PACK_FN_NAME, format!("{s}.{HOT_PACK_FN_NAME}(jsonb)")),
         (HOT_TRIGGER_FN_NAME, format!("{s}.{HOT_TRIGGER_FN_NAME}()")),
@@ -745,6 +686,78 @@ pub fn audit_acls(
             }
         }
     }
+    Ok(issues)
+}
+
+/// Audit ACL invariants inside a TX or during `check-ddl`. Always uses
+/// lowercase `'public'` (`N4-1`).
+pub fn audit_acls(
+    conn: &mut PgConn,
+    pg_schema: &str,
+    reader_role: Option<&str>,
+    expect_views: &[String],
+) -> Result<Vec<String>, DdlError> {
+    let mut issues = Vec::new();
+    let s = quoted(pg_schema);
+    // 0. W10C-F11: forbid kcpalantir_ro as reader_role on work (R14 would grant view SELECT).
+    if pg_schema == "work" && reader_role == Some("kcpalantir_ro") {
+        issues.push("kcpalantir_ro must never be configured as reader_role on work".to_string());
+    }
+    // 1. Schema CREATE / USAGE for lowercase 'public' (N4-1), and reader_role USAGE / no CREATE.
+    for priv_name in ["CREATE", "USAGE"] {
+        let r = conn
+            .query(
+                "SELECT pg_catalog.has_schema_privilege('public', $1, $2)",
+                &[
+                    PgParam::text(pg_schema.to_string()),
+                    PgParam::text(priv_name.to_string()),
+                ],
+            )
+            .map_err(pg_err)?;
+        if r.rows.first().and_then(|x| col_bool(x, 0)).unwrap_or(false) {
+            issues.push(format!("public holds {priv_name} on schema {pg_schema}"));
+        }
+    }
+    if let Some(reader) = reader_role {
+        let r_create = conn
+            .query(
+                "SELECT pg_catalog.has_schema_privilege($1, $2, 'CREATE')",
+                &[
+                    PgParam::text(reader.to_string()),
+                    PgParam::text(pg_schema.to_string()),
+                ],
+            )
+            .map_err(pg_err)?;
+        if r_create
+            .rows
+            .first()
+            .and_then(|x| col_bool(x, 0))
+            .unwrap_or(false)
+        {
+            issues.push(format!("{reader} holds CREATE on schema {pg_schema}"));
+        }
+        let r_usage = conn
+            .query(
+                "SELECT pg_catalog.has_schema_privilege($1, $2, 'USAGE')",
+                &[
+                    PgParam::text(reader.to_string()),
+                    PgParam::text(pg_schema.to_string()),
+                ],
+            )
+            .map_err(pg_err)?;
+        if !r_usage
+            .rows
+            .first()
+            .and_then(|x| col_bool(x, 0))
+            .unwrap_or(false)
+        {
+            issues.push(format!("{reader} lacks USAGE on schema {pg_schema}"));
+        }
+    }
+    // 2. Packer & trigger functions: proowner must match schema owner (even when
+    // audited as superuser, W10C-F11), and neither 'public', reader_role, nor
+    // any non-owner role may hold EXECUTE.
+    issues.extend(audit_packer_functions(conn, pg_schema, reader_role)?);
     // 3. Base functions must not be executable by 'public'; reader_role must hold EXECUTE.
     for sig in [
         format!("{s}.ont_day(bigint)"),
@@ -1858,23 +1871,11 @@ fn refresh_ddl_locked(
             {
                 conn.batch_execute(&stmt).map_err(pg_err)?;
             }
-            // In-TX privilege check using lowercase 'public' (N4-1).
-            for sig in [
-                format!("{s}.{HOT_PACK_FN_NAME}(jsonb)"),
-                format!("{s}.{HOT_TRIGGER_FN_NAME}()"),
-            ] {
-                let r = conn
-                    .query(
-                        "SELECT pg_catalog.has_function_privilege('public', $1, 'EXECUTE')",
-                        &[PgParam::text(sig.clone())],
-                    )
-                    .map_err(pg_err)?;
-                if r.rows.first().and_then(|x| col_bool(x, 0)).unwrap_or(false) {
-                    return Err(DdlError::new(
-                        "pg_acl_audit_failed",
-                        format!("public retained EXECUTE on {sig} in Phase 1"),
-                    ));
-                }
+            // In-TX ownership & non-owner EXECUTE check BEFORE Phase 1 commits (W10C-F11, N4-1).
+            let fn_issues =
+                audit_packer_functions(conn, &target.pg_schema, target.reader_role.as_deref())?;
+            if !fn_issues.is_empty() {
+                return Err(DdlError::new("pg_acl_audit_failed", fn_issues.join("; ")));
             }
             for stmt in create_trigger_sql(&target.pg_schema).map_err(ref_err)? {
                 conn.batch_execute(&stmt).map_err(pg_err)?;

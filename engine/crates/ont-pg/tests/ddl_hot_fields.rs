@@ -63,6 +63,7 @@ fn sample_schema() -> Schema {
 
 #[test]
 fn preserve_packer_never_emits_create_or_replace_on_packer_or_trigger_fn() {
+    // spec: specs/ont/store-pg.md#R44
     let s = sample_schema();
     let ddl = install_ddl_with_mode(
         &s,
@@ -251,6 +252,21 @@ fn ddl_digest_is_deterministic_and_mode_sensitive() {
     // Legacy install_ddl remains unchanged in signature and works.
     let legacy = install_ddl(&s, "ont_desk", None).unwrap();
     assert!(!legacy.iter().any(|x| x.contains("ont_pack_hot_fields")));
+}
+
+#[test]
+fn install_ddl_forbids_kcpalantir_ro_as_reader_role_on_work() {
+    let s = sample_schema();
+    let err = install_ddl_with_mode(
+        &s,
+        "work",
+        Some("kcpalantir_ro"),
+        DdlMode::HotFields {
+            preserve_packer: false,
+        },
+    )
+    .expect_err("must refuse kcpalantir_ro on work");
+    assert_eq!(err.code, "store_failure");
 }
 
 #[test]
