@@ -171,7 +171,25 @@ class StorageScalingTests(unittest.TestCase):
         os.environ["PATH"] = poisoned_path
         self.addCleanup(self._restore_path)
         self.addCleanup(self._assert_no_poison_ont)
-        self.isolated_env = dict(os.environ)
+        arch = poison_root / "archive"
+        arch.mkdir(mode=0o700)
+        cfg = poison_root / "backup.json"
+        cfg.write_text(json.dumps({"remote": "gdrive-lifecycle:enc"}), encoding="utf-8")
+        import datetime as _dt
+        obs = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        (arch / "hook-last.json").write_text(
+            json.dumps({
+                "schema_version": 1,
+                "cycle_id": "hk-test",
+                "observed_at": obs,
+                "status": "ok",
+                "remote_ok": True,
+                "consecutive_degraded_cycles": 0,
+                "skip_reason": None,
+            }),
+            encoding="utf-8",
+        )
+        self.isolated_env = dict(os.environ, AP_BACKUP_CONFIG=str(cfg), AP_ARCHIVE_STATE=str(arch))
 
     def _restore_path(self):
         if self._orig_path is None:

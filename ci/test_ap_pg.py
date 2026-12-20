@@ -514,7 +514,10 @@ class Dump(Bed):
         name = Path(out["file"]).name
         self.assertRegex(name, r"^ap-pg-\d{8}T\d{6}Z\.dump$")
         self.assertEqual(out["removed"], old[:2])
-        self.assertEqual(sorted(os.listdir(dumps)), sorted([*old[2:], name, "other.dump"]))
+        self.assertEqual(
+            sorted(n for n in os.listdir(dumps) if n != ".dump-daily.lock"),
+            sorted([*old[2:], name, "other.dump"]),
+        )
         self.assertEqual(stat.S_IMODE((dumps / name).stat().st_mode), 0o600)
         with tarfile.open(dumps / name) as tar:
             self.assertEqual(tar.getnames(), ["corpus.dump", "postgres.dump"])
@@ -575,7 +578,7 @@ class Dump(Bed):
         self.ap_pg("prepare")
         code, out, _ = self.ap_pg("dump", FAKE_DUMP_RC="1")
         self.assertEqual((code, out["error"]), (1, "pg_dump_failed"))
-        self.assertEqual(os.listdir(self.pg / "dumps"), [])
+        self.assertEqual([n for n in os.listdir(self.pg / "dumps") if n != ".dump-daily.lock"], [])
 
     def test_dump_hot_lock_serializes_concurrent_runs_and_cleans_stale_temps(self):
         import fcntl

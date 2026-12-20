@@ -1,0 +1,1061 @@
+#!/usr/bin/env python3
+"""Read-only owner-approval storage inventory (scripts/ap-storage-audit, specs/ap/archive.md R42).
+
+Guarantees zero tool-initiated content, index, or lock writes and zero deletions
+(`autonomous_reclamation_bytes: 0`, `mode: "read_only_audit"`). Do NOT commit or publish output.
+
+Inspects:
+- Git worktrees under `<work-root>/*/wt/*` (hardened zero-write Git flags disabling fsmonitor,
+  untrackedCache, diff.external, protocol.ext, hooks, and all filter.* helpers discovered via
+  `git config --list -z --includes`; fail-closed on unreadable config, store, hold, /proc fd+cwd,
+  Git error, locked/prunable worktree, submodule, cross-device boundary, and unverified registration).
+- `/tmp/tmp.*` directories (descriptor-relative O_NOFOLLOW same-st_dev scan; `unclassified_review_required`).
+- Local Docker volumes via direct Unix socket HTTP on root-owned `/var/run/docker.sock` (never
+  affected by DOCKER_CONTEXT; arbitrary labels, driver options, and host mountpoints redacted;
+  partial `/containers/json` failure reports `referenced_by_count: null`, `status: "partial"`).
+- Verified/restorable archives from `AP_ARCHIVE_STATE/log.jsonl` (surfacing read errors explicitly)
+  with shlex.quote-escaped owner-review commands containing all required arguments
+  (`--key-file`, `--owner-word`, `--client`, `--agent`, `--session`).
+- Read-only visibility for deferred `work@58` cold candidates (`ont-v2-frozen`, `pg-hot-dumps-old`).
+"""
+import argparse
+import datetime as dt
+import errno
+import http.client
+import json
+import os
+import re
+import shlex
+import socket
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+DEFAULT_WORK_ROOT = "/root/workspace/work"
+DEFAULT_TMP_ROOT = "/tmp"
+DEFAULT_ARCHIVE_STATE = "/var/lib/agent-platform/archive"
+DEFAULT_ONT_V2_ROOT = "/var/lib/ontology-platform/ont/v2"
+DEFAULT_PG_DUMPS_ROOT = "/var/lib/agent-platform/pg/dumps"
+DEFAULT_DOCKER_SOCKET = "/var/run/docker.sock"
+
+MARKER_NAME = "backend.json"
+MARKER_MAX_BYTES = 4096
+DOCKER_MAX_BYTES = 4 * 1024 * 1024
+ARCHIVE_LOG_MAX_BYTES = 16 * 1024 * 1024
+SCHEMA_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}\Z")
+PG_MARKER_KEYS = frozenset({"backend", "socket_dir", "port", "database", "user", "domains"})
+DOMAIN_MARKER_KEYS = frozenset({"name", "pg_schema"})
+SAFE_DOCKER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
+HOT_DUMP_RE = re.compile(r"^ap-pg-hot-\d{8}T\d{6}Z\.dump\Z")
+HOT_DUMP_KEEP_PREVIEW = 12
+HOT_DUMP_AGE_SECONDS = 86400
+PRUNABLE_CLASSES = frozenset({"session-records", "task-dirs"})
+UPLOAD_ONLY_CLASSES = (
+    "evals-gt7d",
+    "units-closed-gt7d",
+    "corpus-releases-old",
+    "archive-cold",
+    "pg-dumps-old",
+    "agy-sessions",
+)
+PROTECTED_TASK_DIRS = frozenset({"edu-lessons"})
+
+
+def _load_json_no_dupes(raw: bytes):
+    def no_dupes(pairs):
+        obj = {}
+        for k, v in pairs:
+            if k in obj:
+                raise ValueError("duplicate key")
+            obj[k] = v
+        return obj
+
+    return json.loads(raw.decode("utf-8"), object_pairs_hook=no_dupes)
+
+
+def _read_regular_limited(path: Path, max_bytes: int):
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None, "missing"
+    except OSError:
+        return None, "unreadable"
+    if stat.S_ISLNK(st.st_mode):
+        return None, "symlink"
+    if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+        return None, "invalid"
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    except OSError as exc:
+        return None, "symlink" if exc.errno == errno.ELOOP else "unreadable"
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            return None, "invalid"
+        chunks, total = [], 0
+        while total <= max_bytes:
+            c = os.read(fd, max_bytes + 1 - total)
+            if not c:
+                break
+            chunks.append(c)
+            total += len(c)
+        if total > max_bytes:
+            return None, "oversized"
+        return b"".join(chunks), None
+    finally:
+        os.close(fd)
+
+
+def _scan_dir_sizes(root_path: str):
+    """Descriptor-relative O_NOFOLLOW same-st_dev scan with bounded open FDs (depth only).
+    Returns `(logical, allocated, files, newest_mtime_ns, error)`."""
+    try:
+        root_fd = os.open(root_path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return 0, 0, 0, 0, "unreadable"
+    frames = []
+    try:
+        rst = os.fstat(root_fd)
+        root_dev = rst.st_dev
+        logical = 0
+        allocated = 0
+        files = 0
+        newest = rst.st_mtime_ns
+        seen_inodes = set()
+        error = None
+        with os.scandir(root_fd) as it:
+            names = [e.name for e in it]
+        frames.append((root_fd, iter(names)))
+        while frames:
+            dfd, it = frames[-1]
+            try:
+                name = next(it)
+            except StopIteration:
+                fd_done, _ = frames.pop()
+                if fd_done != root_fd:
+                    os.close(fd_done)
+                continue
+            try:
+                est = os.lstat(name, dir_fd=dfd)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                error = "partial_unreadable"
+                continue
+            if est.st_dev != root_dev:
+                error = "cross_device_boundary"
+                continue
+            if stat.S_ISLNK(est.st_mode):
+                continue
+            if est.st_mtime_ns > newest:
+                newest = est.st_mtime_ns
+            if stat.S_ISDIR(est.st_mode):
+                try:
+                    sub_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dfd)
+                except OSError:
+                    error = "partial_unreadable"
+                    continue
+                try:
+                    with os.scandir(sub_fd) as sit:
+                        sub_names = [e.name for e in sit]
+                except OSError:
+                    os.close(sub_fd)
+                    error = "partial_unreadable"
+                    continue
+                frames.append((sub_fd, iter(sub_names)))
+            elif stat.S_ISREG(est.st_mode):
+                files += 1
+                logical += est.st_size
+                key = (est.st_dev, est.st_ino)
+                if key not in seen_inodes:
+                    seen_inodes.add(key)
+                    allocated += est.st_blocks * 512
+        return logical, allocated, files, newest, error
+    except OSError:
+        return 0, 0, 0, 0, "unreadable"
+    finally:
+        while frames:
+            dfd, _ = frames.pop()
+            if dfd != root_fd:
+                try:
+                    os.close(dfd)
+                except OSError:
+                    pass
+        os.close(root_fd)
+
+
+def _has_nested_git(root_path: str) -> tuple[bool, bool]:
+    """Descriptor-relative O_NOFOLLOW same-st_dev scan for nested `.git` entries (bounded open FDs).
+    Cross-device boundaries and non-ENOENT errors fail closed `(False, True)`."""
+    try:
+        root_fd = os.open(root_path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return False, True
+    frames = []
+    try:
+        root_dev = os.fstat(root_fd).st_dev
+        with os.scandir(root_fd) as it:
+            names = [e.name for e in it]
+        frames.append((root_fd, 0, iter(names)))
+        while frames:
+            dfd, depth, it = frames[-1]
+            try:
+                name = next(it)
+            except StopIteration:
+                fd_done, _, _ = frames.pop()
+                if fd_done != root_fd:
+                    os.close(fd_done)
+                continue
+            if depth > 0 and name == ".git":
+                return True, False
+            if depth == 0 and name == ".git":
+                continue
+            try:
+                est = os.lstat(name, dir_fd=dfd)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return False, True
+            if est.st_dev != root_dev:
+                return False, True
+            if stat.S_ISLNK(est.st_mode):
+                continue
+            if stat.S_ISDIR(est.st_mode):
+                try:
+                    sfd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dfd)
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    return False, True
+                try:
+                    with os.scandir(sfd) as sit:
+                        sub_names = [e.name for e in sit]
+                except OSError:
+                    os.close(sfd)
+                    return False, True
+                frames.append((sfd, depth + 1, iter(sub_names)))
+        return False, False
+    except OSError:
+        return False, True
+    finally:
+        while frames:
+            dfd, _, _ = frames.pop()
+            if dfd != root_fd:
+                try:
+                    os.close(dfd)
+                except OSError:
+                    pass
+        os.close(root_fd)
+
+
+def _proc_references(proc_base: str = "/proc"):
+    """Read `/proc/*/fd` and `/proc/*/cwd` targets read-only; returns `(paths_set, error_or_None)`."""
+    refs = set()
+    try:
+        pids = [n for n in os.listdir(proc_base) if n.isdigit()]
+    except OSError:
+        return None, "proc_unreadable"
+    for pid in pids:
+        try:
+            cwd = os.readlink(os.path.join(proc_base, pid, "cwd"))
+            refs.add(os.path.normpath(cwd))
+        except (FileNotFoundError, ProcessLookupError):
+            pass
+        except OSError:
+            return None, "proc_unreadable"
+        fd_dir = os.path.join(proc_base, pid, "fd")
+        try:
+            fd_names = os.listdir(fd_dir)
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except OSError:
+            return None, "proc_unreadable"
+        for fn in fd_names:
+            try:
+                tgt = os.readlink(os.path.join(fd_dir, fn))
+                if tgt.startswith("/"):
+                    refs.add(os.path.normpath(tgt))
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            except OSError:
+                return None, "proc_unreadable"
+    return refs, None
+
+
+def _path_referenced(target: str, refs: set) -> bool:
+    norm = os.path.normpath(target)
+    return any(r == norm or r.startswith(norm + "/") for r in refs)
+
+
+def _base_git_env() -> dict:
+    return {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "GIT_OPTIONAL_LOCKS": "0",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_NO_LAZY_FETCH": "1",
+    }
+
+
+def _discover_git_filters_fail_closed(repo_or_wt: str):
+    """Discover all `filter.*` names via `git config --list -z --includes` under hardened env (M1).
+    Returns `(sorted_filter_names, ok)`. Fails closed `(None, False)` on any unreadable config error."""
+    env = _base_git_env()
+    cmd = ["git", "-C", repo_or_wt, "config", "--list", "-z", "--includes", "--name-only"]
+    try:
+        cp = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return None, False
+    if cp.returncode != 0:
+        return None, False
+    filters = set()
+    for raw in cp.stdout.split(b"\0"):
+        if not raw:
+            continue
+        key = raw.decode("utf-8", "surrogateescape")
+        if key.lower().startswith("filter."):
+            parts = key.split(".")
+            if len(parts) >= 3:
+                fname = ".".join(parts[1:-1])
+                if fname:
+                    filters.add(fname)
+    return sorted(filters), True
+
+
+def _run_git(wt: str, extra_args: list, timeout: float = 30.0):
+    """Execute hardened read-only git; returns `(returncode, stdout, config_ok)`."""
+    filters, cfg_ok = _discover_git_filters_fail_closed(wt)
+    if not cfg_ok:
+        return None, "", False
+    cmd = [
+        "git",
+        "-C", wt,
+        "-c", "core.fsmonitor=false",
+        "-c", "core.untrackedCache=false",
+        "-c", "diff.external=",
+        "-c", "protocol.ext.allow=never",
+        "-c", "core.hooksPath=/dev/null",
+        "-c", "core.pager=cat",
+        "-c", "status.showUntrackedFiles=all",
+    ]
+    for fname in filters:
+        cmd.extend([
+            "-c", f"filter.{fname}.process=",
+            "-c", f"filter.{fname}.clean=",
+            "-c", f"filter.{fname}.smudge=",
+            "-c", f"filter.{fname}.required=false",
+        ])
+    cmd.extend(extra_args)
+    try:
+        cp = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=_base_git_env(), timeout=timeout)
+        return cp.returncode, cp.stdout.decode("utf-8", "replace"), True
+    except (OSError, subprocess.SubprocessError):
+        return None, "", True
+
+
+def _head_field(obj: dict, name: str):
+    head = obj.get("head")
+    if isinstance(head, dict):
+        fields = head.get("fields")
+    else:
+        obs = [ob for ob in obj.get("observations") or [] if isinstance(ob, dict) and ob.get("revision") == head]
+        fields = obs[0].get("fields") if obs else None
+    if not isinstance(fields, dict):
+        return None
+    v = fields.get(name)
+    return v.get("value") if isinstance(v, dict) and v.get("kind") == "value" else None
+
+
+def _ont_search_all(otype: str):
+    q = {"object_type": otype, "limit": 1000}
+    objs = []
+    while True:
+        try:
+            cp = subprocess.run(
+                ["ont", "search"],
+                input=json.dumps(q).encode("utf-8"),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=30,
+            )
+            ans = json.loads(cp.stdout)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return None
+        if not isinstance(ans, dict) or ans.get("status") != "ok":
+            return None
+        res = ans.get("result")
+        if not isinstance(res, dict) or not isinstance(res.get("basis"), dict) or res["basis"].get("qualified") is not True:
+            return None
+        batch = res.get("objects")
+        if not isinstance(batch, list):
+            return None
+        objs.extend(o for o in batch if isinstance(o, dict))
+        cont = res.get("continuation")
+        if cont is None:
+            break
+        if not isinstance(cont, str) or cont == q.get("continuation"):
+            return None
+        q = dict(q, continuation=cont)
+    return objs
+
+
+def _unit_intent_dir(unit_id: dict, intent_dirs: dict):
+    try:
+        cp = subprocess.run(
+            ["ont", "get"],
+            input=json.dumps({"id": unit_id}).encode("utf-8"),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+        )
+        ans = json.loads(cp.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    if not isinstance(ans, dict) or ans.get("status") != "ok":
+        return None
+    objs = (ans.get("result") or {}).get("objects") or []
+    if len(objs) != 1 or not isinstance(objs[0], dict):
+        return None
+    iref = _head_field(objs[0], "intent")
+    if isinstance(iref, dict) and isinstance(iref.get("native_key"), str):
+        return intent_dirs.get(iref["native_key"])
+    return None
+
+
+def _effect_matches(name: str, path: str, effects: list) -> bool:
+    pat = re.compile(r"(?<![A-Za-z0-9_.-])" + re.escape(name) + r"(?![A-Za-z0-9_.-])")
+    norm = os.path.normpath(path)
+    return any(norm in eff or pat.search(eff) for eff in effects)
+
+
+def _read_store_exclusions():
+    """Read intents and holds via `ont search` matching R41 semantics (M2)."""
+    intents = _ont_search_all("intent")
+    if intents is None:
+        return None, None, None, "store_unreadable"
+    holds = _ont_search_all("hold")
+    if holds is None:
+        return None, None, None, "store_unreadable"
+    excluded = set()
+    intent_dirs = {}
+    effects = []
+    unresolved = []
+    for o in intents:
+        oid = o.get("id")
+        key = oid.get("native_key") if isinstance(oid, dict) else None
+        st_v = _head_field(o, "status")
+        d_v = _head_field(o, "directory")
+        norm = os.path.normpath(d_v) if isinstance(d_v, str) and d_v.strip() else None
+        if isinstance(key, str) and norm:
+            intent_dirs[key] = norm
+        if st_v not in ("met", "retired") and norm:
+            excluded.add(norm)
+    for o in holds:
+        if _head_field(o, "status") != "active":
+            continue
+        oid = o.get("id")
+        hkey = oid.get("native_key") if isinstance(oid, dict) and isinstance(oid.get("native_key"), str) else "unknown"
+        eff_v = _head_field(o, "effect")
+        has_effect = isinstance(eff_v, str) and bool(eff_v.strip())
+        if has_effect:
+            effects.append(eff_v)
+        subj_v = _head_field(o, "subject")
+        if isinstance(subj_v, dict) and subj_v.get("object_type") == "intent":
+            d = intent_dirs.get(subj_v.get("native_key"))
+            if d:
+                excluded.add(d)
+            else:
+                unresolved.append(hkey)
+        elif isinstance(subj_v, dict) and subj_v.get("object_type") == "unit":
+            d = _unit_intent_dir(subj_v, intent_dirs)
+            if d:
+                excluded.add(d)
+            else:
+                unresolved.append(hkey)
+        elif subj_v is None or (isinstance(subj_v, dict) and subj_v.get("object_type") == "host"):
+            if not has_effect:
+                unresolved.append(hkey)
+        else:
+            unresolved.append(hkey)
+    return excluded, effects, sorted(unresolved), None
+
+
+def _parse_worktree_porcelain(out_wl: str, target_wp: str):
+    """Return `(registered, locked_or_prunable)` for `target_wp` stanza (S5)."""
+    norm_t = os.path.normpath(target_wp)
+    cur_path = None
+    cur_locked = False
+    for line in out_wl.splitlines() + [""]:
+        if not line.strip():
+            if cur_path == norm_t:
+                return True, cur_locked
+            cur_path = None
+            cur_locked = False
+            continue
+        if line.startswith("worktree "):
+            cur_path = os.path.normpath(line.split(" ", 1)[1].strip())
+            cur_locked = False
+        elif line == "locked" or line.startswith("locked ") or line == "prunable" or line.startswith("prunable "):
+            cur_locked = True
+    return False, False
+
+
+def audit_worktrees(work_root: str, refs, store_excluded, store_effects, unresolved_holds, store_err, proc_err) -> list:
+    results = []
+    if not os.path.isdir(work_root):
+        return results
+    try:
+        task_entries = sorted(os.scandir(work_root), key=lambda e: e.name)
+    except OSError:
+        return []
+    for te in task_entries:
+        if not te.is_dir(follow_symlinks=False):
+            continue
+        wt_root = os.path.join(te.path, "wt")
+        if not os.path.isdir(wt_root) or os.path.islink(wt_root):
+            continue
+        try:
+            wts = sorted(os.scandir(wt_root), key=lambda e: e.name)
+        except OSError:
+            continue
+        for we in wts:
+            if not we.is_dir(follow_symlinks=False):
+                continue
+            wp = os.path.normpath(we.path)
+            logical, allocated, files, _, sz_err = _scan_dir_sizes(wp)
+            item = {
+                "path": wp,
+                "task_dir": te.name,
+                "name": we.name,
+                "logical_bytes": logical,
+                "allocated_bytes": allocated,
+                "files": files,
+                "classification": "protected_git_error",
+                "reason": None,
+                "owner_review_cmd": None,
+            }
+            if store_err:
+                item["classification"] = "protected_store_unreadable"
+                item["reason"] = store_err
+                results.append(item)
+                continue
+            if unresolved_holds:
+                item["classification"] = "protected_hold_unresolved"
+                item["reason"] = f"{len(unresolved_holds)} unresolved hold(s)"
+                results.append(item)
+                continue
+            if proc_err or refs is None:
+                item["classification"] = "protected_proc_unreadable"
+                item["reason"] = proc_err or "proc_unreadable"
+                results.append(item)
+                continue
+            if sz_err:
+                item["classification"] = "protected_git_error"
+                item["reason"] = sz_err
+                results.append(item)
+                continue
+            if te.name in PROTECTED_TASK_DIRS:
+                item["classification"] = "protected_task_dir"
+                item["reason"] = "protected_task_dir"
+                results.append(item)
+                continue
+            tpath = os.path.normpath(te.path)
+            if any(tpath == e or tpath.startswith(e + "/") or e.startswith(tpath + "/") for e in (store_excluded or set())):
+                item["classification"] = "protected_open_intent"
+                item["reason"] = "open_intent_or_hold"
+                results.append(item)
+                continue
+            if _effect_matches(te.name, tpath, store_effects or []) or _effect_matches(we.name, wp, store_effects or []):
+                item["classification"] = "protected_open_intent"
+                item["reason"] = "standing_hold_effect_match"
+                results.append(item)
+                continue
+            if _path_referenced(wp, refs):
+                item["classification"] = "protected_in_use"
+                item["reason"] = "proc_fd_or_cwd"
+                results.append(item)
+                continue
+            nested, nerr = _has_nested_git(wp)
+            if nerr or nested:
+                item["classification"] = "protected_nested_git"
+                item["reason"] = "scan_error_or_cross_device" if nerr else "nested_git_present"
+                results.append(item)
+                continue
+
+            rc_st, out_st, cfg_ok = _run_git(wp, ["status", "--porcelain=v2", "--ignored=matching", "--untracked-files=all"])
+            if not cfg_ok:
+                item["classification"] = "protected_git_config_unverified"
+                item["reason"] = "git_config_unreadable"
+                results.append(item)
+                continue
+            if rc_st != 0:
+                item["classification"] = "protected_git_error"
+                item["reason"] = "git_status_failed"
+                results.append(item)
+                continue
+            if out_st.strip():
+                item["classification"] = "protected_dirty"
+                item["reason"] = "dirty_or_ignored_present"
+                results.append(item)
+                continue
+
+            rc_ls, out_ls, cfg_ok = _run_git(wp, ["ls-files", "-v"])
+            if not cfg_ok:
+                item["classification"] = "protected_git_config_unverified"
+                item["reason"] = "git_config_unreadable"
+                results.append(item)
+                continue
+            if rc_ls != 0:
+                item["classification"] = "protected_git_error"
+                item["reason"] = "git_ls_files_failed"
+                results.append(item)
+                continue
+            if any(line[:1] in ("h", "S") for line in out_ls.splitlines() if line):
+                item["classification"] = "protected_assumed_or_skip_worktree"
+                item["reason"] = "assume_unchanged_or_skip_worktree"
+                results.append(item)
+                continue
+
+            rc_sm, out_sm, cfg_ok = _run_git(wp, ["submodule", "status", "--recursive"])
+            if not cfg_ok:
+                item["classification"] = "protected_git_config_unverified"
+                item["reason"] = "git_config_unreadable"
+                results.append(item)
+                continue
+            if rc_sm != 0:
+                item["classification"] = "protected_submodule"
+                item["reason"] = "submodule_status_failed"
+                results.append(item)
+                continue
+            if any(line[:1] in ("-", "+", "U") for line in out_sm.splitlines() if line):
+                item["classification"] = "protected_submodule"
+                item["reason"] = "submodule_dirty_or_uninitialized"
+                results.append(item)
+                continue
+
+            rc_cd, out_cd, cfg_ok = _run_git(wp, ["rev-parse", "--git-common-dir"])
+            if not cfg_ok:
+                item["classification"] = "protected_git_config_unverified"
+                item["reason"] = "git_config_unreadable"
+                results.append(item)
+                continue
+            if rc_cd != 0 or not out_cd.strip():
+                item["classification"] = "protected_unverified_registration"
+                item["reason"] = "common_dir_failed"
+                results.append(item)
+                continue
+            common_dir = out_cd.strip()
+            if not os.path.isabs(common_dir):
+                common_dir = os.path.normpath(os.path.join(wp, common_dir))
+            common_repo = os.path.dirname(common_dir) if os.path.basename(common_dir) == ".git" else common_dir
+
+            rc_wl, out_wl, cfg_ok = _run_git(common_repo, ["worktree", "list", "--porcelain"])
+            if not cfg_ok:
+                item["classification"] = "protected_git_config_unverified"
+                item["reason"] = "git_config_unreadable"
+                results.append(item)
+                continue
+            registered, locked = _parse_worktree_porcelain(out_wl, wp) if rc_wl == 0 else (False, False)
+            if not registered:
+                item["classification"] = "protected_unverified_registration"
+                item["reason"] = "worktree_not_registered"
+                results.append(item)
+                continue
+            if locked:
+                item["classification"] = "protected_locked"
+                item["reason"] = "worktree_locked_or_prunable"
+                results.append(item)
+                continue
+
+            rc_head, _, cfg_ok = _run_git(wp, ["symbolic-ref", "-q", "HEAD"])
+            if not cfg_ok:
+                item["classification"] = "protected_git_config_unverified"
+                item["reason"] = "git_config_unreadable"
+                results.append(item)
+                continue
+            if rc_head != 0:
+                item["classification"] = "protected_detached_head"
+                item["reason"] = "detached_head"
+                results.append(item)
+                continue
+
+            rc_ref, _, cfg_ok = _run_git(wp, ["rev-parse", "--verify", "-q", "origin/main"])
+            if not cfg_ok:
+                item["classification"] = "protected_git_config_unverified"
+                item["reason"] = "git_config_unreadable"
+                results.append(item)
+                continue
+            if rc_ref != 0:
+                item["classification"] = "protected_git_error"
+                item["reason"] = "origin_main_missing"
+                results.append(item)
+                continue
+
+            rc_mb, _, cfg_ok = _run_git(wp, ["merge-base", "--is-ancestor", "HEAD", "origin/main"])
+            if not cfg_ok:
+                item["classification"] = "protected_git_config_unverified"
+                item["reason"] = "git_config_unreadable"
+                results.append(item)
+                continue
+            if rc_mb != 0:
+                item["classification"] = "protected_unmerged"
+                item["reason"] = "not_ancestor_of_origin_main"
+                results.append(item)
+                continue
+
+            item["classification"] = "clean_merged_owner_candidate"
+            item["reason"] = "verified_clean_merged_unreferenced"
+            item["owner_review_cmd"] = f"git -C {shlex.quote(common_repo)} worktree remove {shlex.quote(wp)}"
+            results.append(item)
+    return results
+
+
+def audit_tmp_dirs(tmp_root: str, refs, proc_err, now_ns: int) -> list:
+    items = []
+    if not os.path.isdir(tmp_root):
+        return items
+    try:
+        entries = sorted(os.scandir(tmp_root), key=lambda e: e.name)
+    except OSError:
+        return items
+    for e in entries:
+        if not e.name.startswith("tmp."):
+            continue
+        try:
+            st = os.lstat(e.path)
+        except OSError:
+            continue
+        if not stat.S_ISDIR(st.st_mode):
+            continue
+        logical, allocated, files, newest_ns, sz_err = _scan_dir_sizes(e.path)
+        age_hours = round(max(0.0, (now_ns - newest_ns) / 1e9) / 3600.0, 2)
+        in_use = None if (proc_err or refs is None) else _path_referenced(e.path, refs)
+        items.append({
+            "path": os.path.normpath(e.path),
+            "owner_uid": st.st_uid,
+            "age_hours": age_hours,
+            "logical_bytes": logical,
+            "allocated_bytes": allocated,
+            "files": files,
+            "in_use": in_use,
+            "scan_error": sz_err,
+            "classification": "unclassified_review_required",
+        })
+    return items
+
+
+class _UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, socket_path: str, timeout: float = 10.0):
+        super().__init__("localhost", timeout=timeout)
+        self._socket_path = socket_path
+
+    def connect(self):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        sock.connect(self._socket_path)
+        self.sock = sock
+
+
+def _docker_get_json(socket_path: str, path: str):
+    conn = _UnixHTTPConnection(socket_path, timeout=10.0)
+    try:
+        conn.request("GET", path)
+        resp = conn.getresponse()
+        body = resp.read(DOCKER_MAX_BYTES + 1)
+        if len(body) > DOCKER_MAX_BYTES:
+            return None, "docker_response_truncated"
+        if resp.status != 200:
+            return None, f"http_{resp.status}"
+        return json.loads(body.decode("utf-8")), None
+    except (OSError, ValueError, http.client.HTTPException):
+        return None, "docker_query_failed"
+    finally:
+        conn.close()
+
+
+def audit_docker_volumes(socket_path: str = DEFAULT_DOCKER_SOCKET) -> dict:
+    """Inspect Docker volumes strictly over root-owned local Unix socket (F9); redact labels/options/paths."""
+    dh = os.environ.get("DOCKER_HOST", "").strip()
+    if dh and dh != f"unix://{socket_path}":
+        return {"status": "refused", "error": "docker_nonlocal_endpoint", "volumes": []}
+    try:
+        st = os.lstat(socket_path)
+    except FileNotFoundError:
+        return {"status": "unavailable", "error": "docker_socket_missing", "volumes": []}
+    except OSError:
+        return {"status": "refused", "error": "docker_socket_unreadable", "volumes": []}
+    if not stat.S_ISSOCK(st.st_mode):
+        return {"status": "refused", "error": "docker_socket_not_socket", "volumes": []}
+    if st.st_uid != 0:
+        return {"status": "refused", "error": "docker_socket_untrusted_owner", "volumes": []}
+
+    vdata, verr = _docker_get_json(socket_path, "/volumes")
+    if verr or not isinstance(vdata, dict):
+        return {"status": "error", "error": verr or "docker_query_failed", "volumes": []}
+    cdata, cerr = _docker_get_json(socket_path, "/containers/json?all=1")
+    containers_ok = cerr is None and isinstance(cdata, list)
+    used_counts = {}
+    if containers_ok:
+        for c in cdata:
+            if not isinstance(c, dict):
+                continue
+            for m in c.get("Mounts") or []:
+                if isinstance(m, dict) and m.get("Type") == "volume" and isinstance(m.get("Name"), str):
+                    used_counts[m["Name"]] = used_counts.get(m["Name"], 0) + 1
+
+    out = []
+    for v in vdata.get("Volumes") or []:
+        if not isinstance(v, dict):
+            continue
+        raw_name = v.get("Name")
+        safe_name = raw_name if isinstance(raw_name, str) and SAFE_DOCKER_NAME_RE.match(raw_name) else "<redacted>"
+        labels = v.get("Labels") if isinstance(v.get("Labels"), dict) else {}
+        opts = v.get("Options") if isinstance(v.get("Options"), dict) else {}
+        driver = v.get("Driver") if isinstance(v.get("Driver"), str) and SAFE_DOCKER_NAME_RE.match(v["Driver"]) else "<redacted>"
+        ref_count = used_counts.get(raw_name, 0) if (containers_ok and isinstance(raw_name, str)) else None
+        out.append({
+            "name": safe_name,
+            "driver": driver,
+            "label_count": len(labels),
+            "has_driver_options": bool(opts),
+            "referenced_by_count": ref_count,
+            "classification": "unclassified_review_required",
+        })
+    return {
+        "status": "ok" if containers_ok else "partial",
+        "error": None if containers_ok else (cerr or "containers_query_failed"),
+        "volumes": out,
+    }
+
+
+def audit_archives(archive_state: str) -> dict:
+    log_path = Path(archive_state) / "log.jsonl"
+    raw, err = _read_regular_limited(log_path, ARCHIVE_LOG_MAX_BYTES)
+    recs = {}
+    if err and err != "missing":
+        return {"error": f"log_{err}", "prunable_candidates": [], "upload_only_latest": {}}
+    if raw:
+        for line in raw.splitlines():
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(obj, dict) and isinstance(obj.get("id"), str):
+                recs[obj["id"]] = obj
+    prunable = []
+    latest_upload_only = {}
+    for rid, r in recs.items():
+        cls = r.get("class")
+        st = r.get("state")
+        if cls in PRUNABLE_CLASSES and st in ("verified", "restorable"):
+            qid = shlex.quote(rid)
+            prunable.append({
+                "id": rid,
+                "class": cls,
+                "state": st,
+                "bytes": r.get("bytes"),
+                "stable_stream": bool(r.get("stable_stream") is True),
+                "check_restore_cmd": f"ap-archive check-restore {qid} --key-file <OWNER_KEY_FILE>",
+                "prune_cmd": f"ap-archive prune {qid} --owner-word <OWNER_WORD> --client <CLIENT> --agent <AGENT> --session <SESSION>",
+            })
+        if cls in UPLOAD_ONLY_CLASSES and st in ("verified", "restorable"):
+            latest_upload_only[cls] = {
+                "id": rid,
+                "state": st,
+                "bytes": r.get("bytes"),
+                "stable_stream": bool(r.get("stable_stream") is True),
+            }
+    return {"error": None, "prunable_candidates": prunable, "upload_only_latest": latest_upload_only}
+
+
+def _validate_ont_v2_marker(ont_v2_root: Path):
+    raw, err = _read_regular_limited(ont_v2_root / MARKER_NAME, MARKER_MAX_BYTES)
+    if err is not None:
+        return False, f"marker_{err}", {}
+    try:
+        data = _load_json_no_dupes(raw)
+    except (UnicodeDecodeError, ValueError):
+        return False, "marker_malformed_json", {}
+    if not isinstance(data, dict) or data.get("backend") != "postgresql" or set(data.keys()) != PG_MARKER_KEYS:
+        return False, "marker_schema_invalid", {}
+    sdir = data["socket_dir"]
+    if not isinstance(sdir, str) or not sdir.startswith("/") or len(sdir) > 255 or "\0" in sdir:
+        return False, "marker_socket_invalid", {}
+    if type(data["port"]) is not int or not (1 <= data["port"] <= 65535):
+        return False, "marker_port_invalid", {}
+    if not (isinstance(data["database"], str) and SCHEMA_NAME_RE.fullmatch(data["database"])):
+        return False, "marker_database_invalid", {}
+    if not (isinstance(data["user"], str) and SCHEMA_NAME_RE.fullmatch(data["user"])):
+        return False, "marker_user_invalid", {}
+    items = data["domains"]
+    if not isinstance(items, list) or not items:
+        return False, "marker_domains_invalid", {}
+    names, schemas = set(), set()
+    for item in items:
+        if not isinstance(item, dict) or set(item.keys()) != DOMAIN_MARKER_KEYS:
+            return False, "marker_domain_entry_invalid", {}
+        dn, sc = item["name"], item["pg_schema"]
+        if not (isinstance(dn, str) and SCHEMA_NAME_RE.fullmatch(dn)) or not (isinstance(sc, str) and SCHEMA_NAME_RE.fullmatch(sc)):
+            return False, "marker_domain_name_invalid", {}
+        if dn in names or sc in schemas:
+            return False, "marker_domain_duplicate", {}
+        names.add(dn)
+        schemas.add(sc)
+    sock_path = os.path.join(sdir, f".s.PGSQL.{data['port']}")
+    try:
+        sst = os.lstat(sock_path)
+        sock_ok = stat.S_ISSOCK(sst.st_mode)
+    except OSError:
+        sock_ok = False
+    if not sock_ok:
+        return False, "marker_socket_missing", {}
+    return True, None, {"domain_count": len(names)}
+
+
+def _service_inactive(unit_name: str):
+    """Single `systemctl show -p LoadState -p ActiveState` check; trusts inactive only when LoadState==loaded (S3)."""
+    try:
+        cp = subprocess.run(
+            ["systemctl", "show", "-p", "LoadState", "-p", "ActiveState", unit_name],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        )
+        if cp.returncode != 0:
+            return None
+        vals = {}
+        for line in cp.stdout.decode("utf-8", "replace").splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                vals[k.strip()] = v.strip()
+        if vals.get("LoadState") != "loaded":
+            return None
+        return vals.get("ActiveState") in ("inactive", "dead", "failed")
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def audit_deferred_work58_candidates(ont_v2_root: str, pg_dumps_root: str, now_ns: int) -> list:
+    candidates = []
+    # 1. ont-v2-frozen (read-only; excludes backend.json, roles.json, and all academy_* files)
+    v2 = Path(ont_v2_root)
+    marker_ok, marker_err, marker_meta = _validate_ont_v2_marker(v2) if v2.is_dir() else (False, "root_missing", {})
+    svc_inactive = _service_inactive("ap-store-archive.service")
+    wal_shm = []
+    logical = allocated = 0
+    files = []
+    if v2.is_dir():
+        for name in ("work.sqlite", "archive.jsonl"):
+            p = v2 / name
+            try:
+                st = os.lstat(p)
+                if stat.S_ISREG(st.st_mode):
+                    logical += st.st_size
+                    allocated += st.st_blocks * 512
+                    files.append(name)
+            except OSError:
+                pass
+        for name in ("work.sqlite-wal", "work.sqlite-shm"):
+            if os.path.lexists(v2 / name):
+                wal_shm.append(name)
+        bdir = v2 / "backup"
+        if bdir.is_dir() and not bdir.is_symlink():
+            try:
+                for e in sorted(os.scandir(bdir), key=lambda x: x.name):
+                    if e.name.startswith("work-") and e.name.endswith(".sqlite") and not e.name.startswith("academy_"):
+                        st = e.stat(follow_symlinks=False)
+                        if stat.S_ISREG(st.st_mode):
+                            logical += st.st_size
+                            allocated += st.st_blocks * 512
+                            files.append(f"backup/{e.name}")
+            except OSError:
+                pass
+    candidates.append({
+        "name": "ont-v2-frozen",
+        "deferred_schema_wave": "work@58",
+        "frozen_preconditions_met": bool(marker_ok and not wal_shm and svc_inactive is True),
+        "marker_valid": marker_ok,
+        "marker_error": marker_err,
+        "domain_count": marker_meta.get("domain_count", 0),
+        "wal_shm_present": wal_shm,
+        "store_archive_service_inactive": svc_inactive,
+        "file_count": len(files),
+        "logical_bytes": logical,
+        "allocated_bytes": allocated,
+        "note": "Read-only inventory; excludes backend.json, roles.json, and all academy_* files.",
+    })
+
+    # 2. pg-hot-dumps-old (read-only preview of ap-pg-hot-*.dump; preview cap 12 is independent of ap-pg KEEP_RECENT=8/KEEP_HOURLY=24)
+    pd = Path(pg_dumps_root)
+    hot = []
+    if pd.is_dir() and not pd.is_symlink():
+        try:
+            for e in sorted(os.scandir(pd), key=lambda x: x.name):
+                if HOT_DUMP_RE.match(e.name):
+                    st = e.stat(follow_symlinks=False)
+                    if stat.S_ISREG(st.st_mode):
+                        hot.append((st.st_mtime_ns, e.name, st.st_size, st.st_blocks * 512))
+        except OSError:
+            pass
+    hot.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    cutoff_ns = now_ns - HOT_DUMP_AGE_SECONDS * 10**9
+    older = [item for item in hot[HOT_DUMP_KEEP_PREVIEW:] if item[0] < cutoff_ns]
+    candidates.append({
+        "name": "pg-hot-dumps-old",
+        "deferred_schema_wave": "work@58",
+        "total_hot_dumps": len(hot),
+        "keep_newest_preview": min(HOT_DUMP_KEEP_PREVIEW, len(hot)),
+        "older_than_24h_candidates": len(older),
+        "total_logical_bytes": sum(x[2] for x in hot),
+        "total_allocated_bytes": sum(x[3] for x in hot),
+        "candidate_logical_bytes": sum(x[2] for x in older),
+        "candidate_allocated_bytes": sum(x[3] for x in older),
+        "note": "Read-only inventory; no upload class or store write exists in work@57.",
+    })
+    return candidates
+
+
+def parse_args(argv):
+    p = argparse.ArgumentParser(add_help=True)
+    p.add_argument("--json", action="store_true", help="Emit JSON output")
+    p.add_argument("--work-root", default=DEFAULT_WORK_ROOT)
+    p.add_argument("--tmp-root", default=DEFAULT_TMP_ROOT)
+    p.add_argument("--archive-state", default=os.environ.get("AP_ARCHIVE_STATE", DEFAULT_ARCHIVE_STATE))
+    p.add_argument("--ont-v2-root", default=DEFAULT_ONT_V2_ROOT)
+    p.add_argument("--pg-dumps-root", default=DEFAULT_PG_DUMPS_ROOT)
+    p.add_argument("--docker-socket", default=DEFAULT_DOCKER_SOCKET)
+    p.add_argument("--skip-docker", action="store_true")
+    p.add_argument("--skip-store", action="store_true")
+    return p.parse_args(argv)
+
+
+def main(argv):
+    args = parse_args(argv)
+    now_dt = dt.datetime.now(dt.timezone.utc)
+    now_ns = int(now_dt.timestamp() * 1e9)
+    refs, proc_err = _proc_references("/proc")
+    if args.skip_store:
+        store_excluded, store_effects, unresolved_holds, store_err = None, None, None, "store_skipped"
+    else:
+        store_excluded, store_effects, unresolved_holds, store_err = _read_store_exclusions()
+
+    report = {
+        "schema_version": 1,
+        "at": now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "mode": "read_only_audit",
+        "autonomous_reclamation_bytes": 0,
+        "worktrees": audit_worktrees(args.work_root, refs, store_excluded, store_effects, unresolved_holds, store_err, proc_err),
+        "tmp_dirs": audit_tmp_dirs(args.tmp_root, refs, proc_err, now_ns),
+        "docker": {"status": "skipped", "error": None, "volumes": []} if args.skip_docker else audit_docker_volumes(args.docker_socket),
+        "archives": audit_archives(args.archive_state),
+        "deferred_cold_candidates": audit_deferred_work58_candidates(args.ont_v2_root, args.pg_dumps_root, now_ns),
+    }
+    print(json.dumps(report, indent=2, sort_keys=True), flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

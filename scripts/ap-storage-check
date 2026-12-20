@@ -32,6 +32,7 @@ import errno
 import json
 import os
 import re
+import shutil
 import socket
 import sqlite3
 import stat
@@ -44,6 +45,16 @@ DEFAULT_STORE_DIR = "/var/lib/ontology-platform/ont/v2"
 DEFAULT_CORPUS_RELEASES_DIR = "/var/lib/agent-platform/corpus-releases"
 DEFAULT_VECTORS_DB = "/var/lib/agent-platform/corpus-vectors.sqlite"
 DEFAULT_ONT = "ont"
+DEFAULT_ARCHIVE_STATE = "/var/lib/agent-platform/archive"
+DEFAULT_BACKUP_CONFIG = "/etc/agent-platform/backup.json"
+ALLOWED_ARCHIVE_REMOTE = "gdrive-lifecycle"
+HOOK_STATUS_NAME = "hook-last.json"
+HOOK_STATUS_MAX_BYTES = 65536
+DEFAULT_HOOK_MAX_AGE_HOURS = 36.0
+DEFAULT_HOOK_MAX_DEGRADED_CYCLES = 2
+DEFAULT_MIN_ROOT_FREE_GIB = 15.0
+GIB = 1024 * 1024 * 1024
+UTC_TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\Z")
 
 MARKER_NAME = "backend.json"
 MARKER_MAX_BYTES = 4096
@@ -620,11 +631,163 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="Exit with code 1 only when measurement_failed is non-empty (Stage 3 triggers still exit 0)",
     )
     p.add_argument(
+        "--archive-state",
+        default=os.environ.get("AP_ARCHIVE_STATE", DEFAULT_ARCHIVE_STATE),
+        help=f"Archive state directory containing hook-last.json (default: {DEFAULT_ARCHIVE_STATE})",
+    )
+    p.add_argument(
+        "--backup-config",
+        default=os.environ.get("AP_BACKUP_CONFIG", DEFAULT_BACKUP_CONFIG),
+        help=f"Backup config JSON path (default: {DEFAULT_BACKUP_CONFIG})",
+    )
+    p.add_argument(
+        "--hook-max-age-hours",
+        type=float,
+        default=DEFAULT_HOOK_MAX_AGE_HOURS,
+        help=f"Maximum age in hours for hook-last.json before measurement_failed (default: {DEFAULT_HOOK_MAX_AGE_HOURS})",
+    )
+    p.add_argument(
+        "--hook-max-degraded-cycles",
+        type=int,
+        default=DEFAULT_HOOK_MAX_DEGRADED_CYCLES,
+        help=f"Consecutive degraded cycles trigger threshold (default: {DEFAULT_HOOK_MAX_DEGRADED_CYCLES})",
+    )
+    p.add_argument(
+        "--min-root-free-gib",
+        type=float,
+        default=DEFAULT_MIN_ROOT_FREE_GIB,
+        help=f"Critical free space threshold on / in GiB (default: {DEFAULT_MIN_ROOT_FREE_GIB})",
+    )
+    p.add_argument(
+        "--root-free-bytes",
+        type=int,
+        default=None,
+        help="Override measured / free bytes (tests only)",
+    )
+    p.add_argument(
         "--fail-on-warn",
         action="store_true",
         help="Exit with code 1 when status is warn (a Stage 3 trigger fires or a measurement fails)",
     )
     return p.parse_args(argv)
+
+
+def _check_backup_config(backup_config: Path) -> tuple[str | None, str | None]:
+    """Validate backup.json fail-closed via O_RDONLY|O_NOFOLLOW (<=65536 bytes).
+    Returns `(remote_name, error_cause)`."""
+    try:
+        raw = _read_regular_file_limited(
+            backup_config,
+            HOOK_STATUS_MAX_BYTES,
+            symlink_code="symlink",
+            invalid_code="invalid",
+        )
+    except BackendMarkerError as exc:
+        return None, exc.code
+    if raw is None:
+        return None, "missing"
+    try:
+        data = _load_json_no_dupes(raw)
+    except (UnicodeDecodeError, ValueError):
+        return None, "malformed_json"
+    if not isinstance(data, dict):
+        return None, "not_object"
+    remote = data.get("remote")
+    if not isinstance(remote, str) or ":" not in remote:
+        return None, "missing_remote"
+    rname = remote.split(":", 1)[0]
+    if rname != ALLOWED_ARCHIVE_REMOTE:
+        return rname, "unexpected_remote"
+    return rname, None
+
+
+def inspect_archive_hook(
+    archive_state: Path,
+    backup_config: Path,
+    max_age_hours: float,
+    max_degraded_cycles: int,
+    now_dt: dt.datetime,
+) -> tuple[dict, list[dict], list[dict]]:
+    """Inspect backup.json and hook-last.json fail-closed.
+    Returns `(summary_dict, measurement_failed_entries, trigger_entries)`."""
+    mf: list[dict] = []
+    tr: list[dict] = []
+    summary = {
+        "observed_at": None,
+        "age_hours": None,
+        "status": None,
+        "remote_ok": None,
+        "consecutive_degraded_cycles": None,
+        "skip_reason": None,
+    }
+    remote_name, cfg_err = _check_backup_config(backup_config)
+    if cfg_err is not None:
+        mf.append({"metric": "archive_hook_config", "target": "backup.json", "cause": cfg_err})
+        return summary, mf, tr
+
+    hook_path = archive_state / HOOK_STATUS_NAME
+    try:
+        raw = _read_regular_file_limited(
+            hook_path,
+            HOOK_STATUS_MAX_BYTES,
+            symlink_code="symlink",
+            invalid_code="invalid",
+        )
+    except BackendMarkerError as exc:
+        mf.append({"metric": "archive_hook_status", "target": HOOK_STATUS_NAME, "cause": exc.code})
+        return summary, mf, tr
+    if raw is None:
+        mf.append({"metric": "archive_hook_status", "target": HOOK_STATUS_NAME, "cause": "missing"})
+        return summary, mf, tr
+    try:
+        data = _load_json_no_dupes(raw)
+    except (UnicodeDecodeError, ValueError):
+        mf.append({"metric": "archive_hook_status", "target": HOOK_STATUS_NAME, "cause": "malformed_json"})
+        return summary, mf, tr
+    if (
+        not isinstance(data, dict)
+        or data.get("schema_version") != 1
+        or not isinstance(data.get("cycle_id"), str)
+        or not data.get("cycle_id")
+        or not isinstance(data.get("observed_at"), str)
+        or not UTC_TS_RE.match(data["observed_at"])
+        or data.get("status") not in ("ok", "degraded", "skipped")
+        or type(data.get("remote_ok")) is not bool
+        or type(data.get("consecutive_degraded_cycles")) is not int
+        or not (0 <= data["consecutive_degraded_cycles"] <= 1_000_000)
+    ):
+        mf.append({"metric": "archive_hook_status", "target": HOOK_STATUS_NAME, "cause": "schema_invalid"})
+        return summary, mf, tr
+
+    obs_str = data["observed_at"]
+    try:
+        obs_dt = dt.datetime.strptime(obs_str, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
+    except ValueError:
+        mf.append({"metric": "archive_hook_status", "target": HOOK_STATUS_NAME, "cause": "invalid_timestamp"})
+        return summary, mf, tr
+
+    age_hours = (now_dt - obs_dt).total_seconds() / 3600.0
+    summary = {
+        "observed_at": obs_str,
+        "age_hours": round(age_hours, 2),
+        "status": data["status"],
+        "remote_ok": data["remote_ok"],
+        "consecutive_degraded_cycles": data["consecutive_degraded_cycles"],
+        "skip_reason": data.get("skip_reason") if isinstance(data.get("skip_reason"), str) else None,
+    }
+    if age_hours < -0.25:
+        mf.append({"metric": "archive_hook_status", "target": HOOK_STATUS_NAME, "cause": "future_timestamp"})
+    elif age_hours > max_age_hours:
+        mf.append({"metric": "archive_hook_status", "target": HOOK_STATUS_NAME, "cause": "stale"})
+
+    if data["consecutive_degraded_cycles"] >= max_degraded_cycles or data["remote_ok"] is False:
+        tr.append({
+            "metric": "archive_hook_degraded",
+            "target": "ap-disk-archive-hook",
+            "value": data["consecutive_degraded_cycles"],
+            "threshold": max_degraded_cycles,
+        })
+    return summary, mf, tr
 
 
 def main(argv: list[str]) -> int:
@@ -749,18 +912,59 @@ def main(argv: list[str]) -> int:
             }
         )
 
+    now_dt = dt.datetime.now(dt.timezone.utc)
+    archive_hook, hook_mf, hook_tr = inspect_archive_hook(
+        Path(args.archive_state),
+        Path(args.backup_config),
+        max_age_hours=args.hook_max_age_hours,
+        max_degraded_cycles=args.hook_max_degraded_cycles,
+        now_dt=now_dt,
+    )
+    measurement_failed.extend(hook_mf)
+    triggers.extend(hook_tr)
+
+    # Evaluate live `/` free space independently of backup.json and hook-last.json availability.
+    try:
+        root_free_bytes = (
+            int(args.root_free_bytes) if args.root_free_bytes is not None else shutil.disk_usage("/").free
+        )
+    except OSError as exc:
+        root_free_bytes = None
+        measurement_failed.append(
+            {
+                "metric": "root_free_gib",
+                "target": "/",
+                "cause": exc.strerror or type(exc).__name__,
+            }
+        )
+    root_free_gib = round(root_free_bytes / GIB, 2) if root_free_bytes is not None else None
+    if root_free_bytes is not None and root_free_gib < args.min_root_free_gib:
+        triggers.append(
+            {
+                "metric": "root_free_gib_critical",
+                "target": "/",
+                "value": root_free_gib,
+                "threshold": args.min_root_free_gib,
+            }
+        )
+
     status = "warn" if (triggers or measurement_failed) else "ok"
     report = {
-        "at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "at": now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "status": status,
         "backend": backend_label,
         "stage3_triggers": triggers,
         "measurement_failed": measurement_failed,
+        "archive_hook": archive_hook,
+        "root_free_gib": root_free_gib,
         "thresholds": {
             "heads": args.max_heads,
             "db_mib": args.max_db_mib,
             "vector_chunks": args.max_vector_chunks,
             "describe_bytes": args.max_describe_bytes,
+            "min_root_free_gib": args.min_root_free_gib,
+            "hook_max_age_hours": args.hook_max_age_hours,
+            "hook_max_degraded_cycles": args.hook_max_degraded_cycles,
         },
         "store_dir": str(store_dir),
         "domains": domains,

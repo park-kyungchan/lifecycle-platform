@@ -183,7 +183,33 @@ def run_check(extra_args: list[str], env: dict[str, str]) -> subprocess.Complete
 
 class StorageCheckPgAndVectorsTest(unittest.TestCase):
     def setUp(self):
-        self.base_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": "/nonexistent"}
+        import datetime as _dt
+        self._hook_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._hook_tmp.cleanup)
+        hroot = Path(self._hook_tmp.name)
+        arch = hroot / "archive"
+        arch.mkdir(mode=0o700)
+        cfg = hroot / "backup.json"
+        cfg.write_text(json.dumps({"remote": "gdrive-lifecycle:enc"}), encoding="utf-8")
+        obs = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        (arch / "hook-last.json").write_text(
+            json.dumps({
+                "schema_version": 1,
+                "cycle_id": "hk-test",
+                "observed_at": obs,
+                "status": "ok",
+                "remote_ok": True,
+                "consecutive_degraded_cycles": 0,
+                "skip_reason": None,
+            }),
+            encoding="utf-8",
+        )
+        self.base_env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": "/nonexistent",
+            "AP_BACKUP_CONFIG": str(cfg),
+            "AP_ARCHIVE_STATE": str(arch),
+        }
 
     def test_pg_marker_measures_pg_skips_frozen_sqlite_and_keeps_mixed_domains(self):
         with tempfile.TemporaryDirectory() as tmp:
