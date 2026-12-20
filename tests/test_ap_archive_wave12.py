@@ -130,8 +130,10 @@ class ApArchiveWave12Tests(unittest.TestCase):
             rec_v = dict(rec_u, state="verified", remote_id="rid-123")
             ok, err = self.mod.record_offload_archive(rec_v)
             self.assertEqual((ok, err), (True, None))
-            # Verify stable_stream was NEVER sent to record_offload_archive
+            # Verify stable_stream was NEVER sent to record_offload_archive (both pre- and post-prune paths)
             self.assertNotIn("stable_stream", seen_calls[-1]["parameters"])
+            pp_params = self.mod.archive_params_from_rec(rec_v, include_post_prune=True)
+            self.assertNotIn("stable_stream", pp_params)
             # Verify uploading -> abandoned transition on a separate record
             rid2 = f"{cls}-older-{row['days']}d-20261219T000001Z-{sha[:8]}"
             rec2 = dict(rec_up, id=rid2)
@@ -174,7 +176,7 @@ class ApArchiveWave12Tests(unittest.TestCase):
         )[2]
         self.mod.list_remote = lambda remote, directory: [{"Name": f"{rid}.tar.zst.gpg", "Size": 5}]
         out = self.mod.do_reconcile_only("evals-gt7d")
-        self.assertEqual(out, {"state": "reconciled", "class": "evals-gt7d", "abandoned": [rid]})
+        self.assertEqual(out, {"state": "reconciled", "class": "evals-gt7d", "abandoned": [rid], "listing_ok": True})
         self.assertEqual(len(store_calls), 1)
         self.assertEqual(store_calls[0]["parameters"]["state"], "abandoned")
         self.assertEqual(store_calls[0]["parameters"]["remote_name"], f"{rid}.tar.zst.gpg")

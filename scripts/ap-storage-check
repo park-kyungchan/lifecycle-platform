@@ -724,8 +724,6 @@ def inspect_archive_hook(
     if cfg_err is not None:
         mf.append({"metric": "archive_hook_config", "target": "backup.json", "cause": cfg_err})
         return summary, mf, tr
-    if remote_name != ALLOWED_ARCHIVE_REMOTE:
-        return summary, mf, tr
 
     hook_path = archive_state / HOOK_STATUS_NAME
     try:

@@ -89,9 +89,6 @@ RECORD_OFFLOAD_PARAMS = frozenset({
     "links_skipped", "remote", "remote_id", "remote_name", "md5", "remote_bytes", "sha256",
     "recipient_sha256", "work_root", "dir_count", "count", "unresolved_hold_count", "client", "agent",
 })
-SCHEMA_ARCHIVE_STATES = frozenset({
-    "uploading", "abandoned", "uploaded", "verified", "restorable", "planned", "pruned", "closed",
-})
 
 
 class Stop(Exception):
@@ -321,6 +318,18 @@ def _open_abs_nofollow(path, flags=os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK):
         raise
 
 
+def _mount_for_path(path, mount_table):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        return (st.st_dev, _mount_id_for_fd(fd, mount_table))
+    finally:
+        os.close(fd)
+
+
 def read_session(files, cutoff_ns, strict_hardlinks=False, mount_table=None, root_mount=None, open_fds=None):
     """One descriptor-relative read of every file of a session: `(manifest_rows, meta_by_path)`, or None when the
     session is no longer whole. Raises `Stop` on `unsafe_hardlink` or `mount_boundary_crossed`."""
@@ -336,6 +345,11 @@ def read_session(files, cutoff_ns, strict_hardlinks=False, mount_table=None, roo
                     return None
                 if strict_hardlinks and st.st_nlink > 1:
                     raise refuse("unsafe_hardlink")
+                mid = _mount_id_for_fd(fd, mount_table)
+                if root_mount is None:
+                    root_mount = (st.st_dev, mid)
+                elif (st.st_dev, mid) != root_mount:
+                    raise refuse("mount_boundary_crossed")
                 os.lseek(fd, 0, os.SEEK_SET)
                 h, size = hashlib.sha256(), 0
                 while True:
@@ -345,13 +359,10 @@ def read_session(files, cutoff_ns, strict_hardlinks=False, mount_table=None, roo
                     h.update(b)
                     size += len(b)
                 st2 = os.fstat(fd)
-                if (st2.st_dev, st2.st_ino, st2.st_size, st2.st_mtime_ns, st2.st_nlink) != (
-                    st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_nlink
-                ) or size != st.st_size:
+                if (st2.st_dev, st2.st_ino, st2.st_size, st2.st_mtime_ns) != (
+                    st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
+                ) or st2.st_nlink not in (st.st_nlink, 0) or size != st.st_size:
                     return None
-                mid = _mount_id_for_fd(fd, mount_table)
-                if root_mount is not None and (st.st_dev, mid) != root_mount:
-                    raise refuse("mount_boundary_crossed")
             except Stop:
                 raise
             except OSError:
@@ -746,9 +757,10 @@ def write_tar(out, manifest, rows, mtime, metas=None, open_fds=None):
                 if not stat.S_ISREG(st.st_mode):
                     raise RuntimeError("source_changed")
                 if meta is not None:
-                    if (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_nlink) != (
-                        meta["st_dev"], meta["st_ino"], meta["st_size"], meta["st_mtime_ns"], meta["st_nlink"]
-                    ):
+                    nlink_ok = (st.st_nlink == meta["st_nlink"]) or (open_fds is not None and abs_path in open_fds and st.st_nlink == 0)
+                    if (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns) != (
+                        meta["st_dev"], meta["st_ino"], meta["st_size"], meta["st_mtime_ns"]
+                    ) or not nlink_ok:
                         raise RuntimeError("source_changed")
                     mid = _mount_id_for_fd(fd, mount_table)
                     if mid != meta["mount_id"]:
@@ -765,12 +777,14 @@ def write_tar(out, manifest, rows, mtime, metas=None, open_fds=None):
                 if st.st_size > 0 and not reader.verified:
                     raise RuntimeError("source_changed")
                 st_after = os.fstat(fd)
-                if meta is not None and (
-                    st_after.st_dev, st_after.st_ino, st_after.st_size, st_after.st_mtime_ns, st_after.st_nlink
-                ) != (
-                    meta["st_dev"], meta["st_ino"], meta["st_size"], meta["st_mtime_ns"], meta["st_nlink"]
-                ):
-                    raise RuntimeError("source_changed")
+                if meta is not None:
+                    nlink_after_ok = (st_after.st_nlink == meta["st_nlink"]) or (open_fds is not None and abs_path in open_fds and st_after.st_nlink == 0)
+                    if (
+                        st_after.st_dev, st_after.st_ino, st_after.st_size, st_after.st_mtime_ns
+                    ) != (
+                        meta["st_dev"], meta["st_ino"], meta["st_size"], meta["st_mtime_ns"]
+                    ) or not nlink_after_ok:
+                        raise RuntimeError("source_changed")
             finally:
                 if pfd is not None:
                     os.close(fd)
@@ -798,9 +812,10 @@ def verify_post_stream(rows, metas, open_fds=None):
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
                 return False
-            if (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_nlink) != (
-                meta["st_dev"], meta["st_ino"], meta["st_size"], meta["st_mtime_ns"], meta["st_nlink"]
-            ):
+            nlink_ok = (st.st_nlink == meta["st_nlink"]) or (open_fds is not None and abs_path in open_fds and st.st_nlink == 0)
+            if (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns) != (
+                meta["st_dev"], meta["st_ino"], meta["st_size"], meta["st_mtime_ns"]
+            ) or not nlink_ok:
                 return False
             if _mount_id_for_fd(fd, mount_table) != meta["mount_id"]:
                 return False
@@ -941,25 +956,32 @@ def _reconcile_uploading_records(state, cls, records, names):
 
 
 def do_reconcile_only(cls):
-    """Explicit R11 reconciliation under AP_ARCHIVE_STATE/lock: `uploading` -> `abandoned` (F4)."""
+    """Explicit R11 reconciliation under AP_ARCHIVE_STATE/lock: `uploading` -> `abandoned` (F4).
+    Remote listing is best-effort (populates `remote_object` when available) so transient remote
+    outages never deadlock reconciliation; does not require recipient key."""
     if cls not in CLASSES:
         raise refuse("unknown_class")
     row = CLASSES[cls]
     state = State()
     state.lock()
     try:
-        bind_remote_and_recipient()
+        cfg_path = os.environ.get("AP_BACKUP_CONFIG", DEFAULT_CONFIG)
+        state_dir = os.path.abspath(os.environ.get("AP_ARCHIVE_STATE") or DEFAULT_STATE)
         _, remote = settings()
+        is_non_default = (
+            os.path.abspath(cfg_path) != os.path.abspath(DEFAULT_CONFIG)
+            and state_dir != os.path.abspath(DEFAULT_STATE)
+        )
+        if remote is None or (remote != ALLOWED_PROD_REMOTE and not is_non_default):
+            raise refuse("remote_missing")
         records = state.records()
         has_uploading = any(r.get("state") == "uploading" and r.get("class") == cls for r in records.values())
         if not has_uploading:
             return {"state": "nothing_to_reconcile", "class": cls, "abandoned": []}
         listing = list_remote(remote, row["dir"])
-        if listing is None:
-            raise fail("remote_failed")
-        names = {o.get("Name") for o in listing}
+        names = {o.get("Name") for o in listing} if listing is not None else set()
         abandoned = _reconcile_uploading_records(state, cls, records, names)
-        return {"state": "reconciled", "class": cls, "abandoned": abandoned}
+        return {"state": "reconciled", "class": cls, "abandoned": abandoned, "listing_ok": listing is not None}
     finally:
         state.unlock()
 
@@ -1112,9 +1134,12 @@ def do_upload(cls, now):
             selected = select(cutoff_ns)
         strict_hl = cls in STRICT_NO_HARDLINK_CLASSES
         mount_table = _load_mount_table()
+        root_mount = None
+        if selected and selected[0][0]:
+            root_mount = _mount_for_path(os.path.dirname(selected[0][0][0][0]), mount_table)
         rows, metas, sessions, links = [], {}, 0, 0
         for files, nlinks in selected:
-            got = read_session(files, cutoff_ns, strict_hardlinks=strict_hl, mount_table=mount_table, open_fds=open_fds)
+            got = read_session(files, cutoff_ns, strict_hardlinks=strict_hl, mount_table=mount_table, root_mount=root_mount, open_fds=open_fds)
             if got is None:
                 continue  # selected whole or not at all
             srows, smetas = got
@@ -1473,6 +1498,7 @@ def archive_params_from_rec(rec, include_post_prune=False):
             v = rec.get(k)
             if v is not None and v != "":
                 p[k] = v
+        p.pop("stable_stream", None)
         return p
     # F1: strictly enforce closed work@57 record_offload_archive parameter allowlist (never send stable_stream).
     return {k: v for k, v in p.items() if k in RECORD_OFFLOAD_PARAMS}

@@ -100,9 +100,15 @@ class ApStorageAuditTests(unittest.TestCase):
         spec = importlib.util.spec_from_loader("ap_audit_w12", loader)
         mod = importlib.util.module_from_spec(spec)
         loader.exec_module(mod)
-        rc, out = mod._run_git(str(wt), ["status", "--porcelain=v2", "--ignored=matching", "--untracked-files=all"])
+        rc, out, cfg_ok = mod._run_git(str(wt), ["status", "--porcelain=v2", "--ignored=matching", "--untracked-files=all"])
+        self.assertTrue(cfg_ok)
         self.assertEqual(rc, 0, out)
         self.assertFalse(sentinel.exists(), "git filter helper executed during direct _run_git status!")
+        # Also verify locked/prunable stanza parsing (S5)
+        reg, locked = mod._parse_worktree_porcelain(
+            f"worktree {wt}\nHEAD abc\nlocked reason here\n\n", str(wt)
+        )
+        self.assertEqual((reg, locked), (True, True))
 
     # F9: direct Unix socket query redacts labels, options, mountpoint; rejects nonlocal DOCKER_HOST
     def test_f9_docker_redaction_and_nonlocal_refusal(self):
@@ -200,6 +206,23 @@ class ApStorageAuditTests(unittest.TestCase):
         self.assertEqual(ont_c["marker_error"], "marker_malformed_json")
         # Strictly excludes academy_* files!
         self.assertEqual(ont_c["logical_bytes"], 150)
+        # Verify unreadable/symlink log.jsonl surfaces archives.error (S4)
+        bad_arch = self.tmp / "bad-arch"
+        bad_arch.mkdir()
+        (bad_arch / "log.jsonl").symlink_to(self.tmp / "no-such")
+        cp_bad = subprocess.run(
+            [
+                sys.executable, "-I", "-B", str(AUDIT), "--json",
+                "--work-root", str(self.tmp / "no-w"),
+                "--tmp-root", str(self.tmp / "no-t"),
+                "--archive-state", str(bad_arch),
+                "--ont-v2-root", str(self.tmp / "no-v"),
+                "--pg-dumps-root", str(self.tmp / "no-p"),
+                "--skip-docker", "--skip-store",
+            ],
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(json.loads(cp_bad.stdout)["archives"]["error"], "log_symlink")
 
 
 if __name__ == "__main__":

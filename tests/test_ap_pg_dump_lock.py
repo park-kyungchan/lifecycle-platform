@@ -72,6 +72,9 @@ class ApPgDumpLockTests(unittest.TestCase):
     # F5 + F6: open FDs under .dump-daily.lock and RELEASE lock immediately before network streaming
     def test_f6_daily_lock_released_after_opening_fds(self):
         os.environ["AP_ARCHIVE_PG_DUMPS"] = str(self.dumps)
+        empty_proc = self.tmp / "proc-empty"
+        empty_proc.mkdir()
+        os.environ["AP_ARCHIVE_PROC"] = str(empty_proc)
         p = self.dumps / "ap-pg-20261214T034000Z.dump"
         p.write_bytes(b"dump-content")
         selected = [([(str(p), len(b"dump-content"))], 0)]
