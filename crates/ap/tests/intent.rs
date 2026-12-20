@@ -2725,6 +2725,13 @@ fn r26_check_design_strict_null_hypothesis_and_commonmark_fences() {
     assert_eq!(st, Some(2), "{v}");
     assert_eq!(v["status"], "design_null_hypothesis_missing", "{v}");
 
+    // Non-ASCII whitespace after `## ` is NOT stripped (R26 ASCII space/tab only).
+    let nbsp_heading = format!("{onto}## \u{00A0}Null Hypothesis\n- `NO` REJECTED\n");
+    let p_nbsp = dir.file("nbsp_heading.md", nbsp_heading.as_bytes());
+    let (st, v) = check_design(&["--strict", &p_nbsp]);
+    assert_eq!(st, Some(2), "{v}");
+    assert_eq!(v["status"], "design_null_hypothesis_missing", "{v}");
+
     // Tab after `##` ends the section so the next section's verdict is not counted.
     let tab_boundary = format!("{onto}## Null Hypothesis\n##\tImplementation\n- `NO` REJECTED\n");
     let p_tab = dir.file("tab_boundary.md", tab_boundary.as_bytes());

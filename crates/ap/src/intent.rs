@@ -442,7 +442,9 @@ fn is_null_hypothesis_heading(line: &str) -> bool {
     if !matches!(after_hashes.as_bytes().first(), Some(b' ' | b'\t')) {
         return false;
     }
-    let trimmed = after_hashes.trim_start().trim_end();
+    let trimmed = after_hashes
+        .trim_start_matches([' ', '\t'])
+        .trim_end_matches([' ', '\t']);
     let without_num = {
         let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
         if digits > 0 && trimmed.as_bytes().get(digits) == Some(&b'.') {
