@@ -142,6 +142,7 @@ class AdversarialPreambleUnitTest(unittest.TestCase):
             "AP_ADHOC_AGY_PICK": str(self.agy_pick),
             "AP_ADHOC_AGY_BIN": str(self.spy_agy),
             "AP_ADHOC_CODEX_BIN": str(self.spy_codex),
+            "AP_ADHOC_CODEX_HOME": str(self.home_codex),
             "CODEX_HOME": str(self.home_codex),
             "CAPTURE_FILE": str(self.capture),
         })
