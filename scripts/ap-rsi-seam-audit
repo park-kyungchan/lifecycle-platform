@@ -624,9 +624,9 @@ def _extract_rust_fn_block(
                 block_comment_depth = 1
                 i += 2
                 continue
-            # Raw string literal: r"...", r#"..."#, br"...", br#"..."#
-            if ch == "r" or (ch == "b" and i + 1 < n and line[i + 1] == "r"):
-                j = i + (2 if ch == "b" else 1)
+            # Raw string literal: r"...", r#"..."#, br"...", br#"..."#, cr"...", cr#"..."#
+            if ch == "r" or (ch in ("b", "c") and i + 1 < n and line[i + 1] == "r"):
+                j = i + (2 if ch in ("b", "c") else 1)
                 # Ensure not part of an identifier (e.g. `foo_r"`).
                 prev_ok = i == 0 or not (line[i - 1].isalnum() or line[i - 1] == "_")
                 if prev_ok:
@@ -642,11 +642,11 @@ def _extract_rust_fn_block(
                 in_string = True
                 i += 1
                 continue
-            # Char literal (avoid lifetimes like `'a` or `'static`).
+            # Char literal (avoid lifetimes like `'a` or `'static`, handle '\'' and '\u{...}').
             if ch == "'":
-                if i + 2 < n and line[i + 1] == "\\":
-                    end_q = line.find("'", i + 2)
-                    if end_q != -1 and end_q <= i + 10:
+                if i + 3 < n and line[i + 1] == "\\":
+                    end_q = line.find("'", i + 3)
+                    if end_q != -1 and end_q <= i + 12:
                         i = end_q + 1
                         continue
                 elif i + 2 < n and line[i + 2] == "'":
