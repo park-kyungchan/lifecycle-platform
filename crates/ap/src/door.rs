@@ -1907,43 +1907,21 @@ pub fn deliver_run(s: &mut impl System, caller: &Caller) -> Result<(), DeliverEr
 }
 /// What the delivery service shows (R14): whether it runs (its `ActiveState` is `activating`,
 /// `active`, `deactivating`, `reloading` or `refreshing`), the exit status of its last run
-/// (`ExecMainStatus`), and the bytes of the record of `ap deliver`, `<state>/last.json` of the
-/// fixed request (`specs/ap/deliver.md` R35), None when there is no such file.
+/// (`ExecMainStatus`), its trimmed `InvocationID` when non-empty, and the bytes of the record of
+/// `ap deliver`, `<state>/last.json` of the fixed request (`specs/ap/deliver.md` R35), None when
+/// there is no such file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeliverState {
     pub running: bool,
     pub exit: Option<i32>,
+    pub invocation_id: Option<String>,
     pub record: Option<Vec<u8>>,
 }
-/// Reads what the delivery service shows (R14) with one `systemctl show` and the read of its
-/// record, the path of which comes from the member `state` (an absolute path) of the fixed
-/// request; else the reason it cannot be read.
+/// Reads what the delivery service shows (R14) in pinned order: `<state>/last.json` FIRST, then
+/// `systemctl show` (with `ActiveState`, `ExecMainStatus`, and `InvocationID`), then re-reads
+/// `<state>/last.json` and runs `systemctl show` at most once more if the record changed in
+/// between. The record path comes from the member `state` (an absolute path) of the fixed request.
 pub fn deliver_state(s: &mut impl System) -> Result<DeliverState, String> {
-    let words = crate::host::args(&[
-        "show",
-        DELIVER_SERVICE,
-        "--property=ActiveState",
-        "--property=ExecMainStatus",
-    ]);
-    let shown = match s.call("systemctl", &words, &Value::Null, DELIVER_CALL_MS) {
-        Ok(r) if r.success => String::from_utf8_lossy(&r.stdout).into_owned(),
-        Ok(_) => return Err("systemctl_show_failed".to_owned()),
-        Err(f) => return Err(format!("systemctl_{}", f.code)),
-    };
-    let value = |key: &str| {
-        shown
-            .lines()
-            .find_map(|l| l.trim().strip_prefix(key)?.strip_prefix('='))
-            .map(str::to_owned)
-    };
-    let Some(active) = value("ActiveState") else {
-        return Err("systemctl_show_unreadable".to_owned());
-    };
-    let running = matches!(
-        active.as_str(),
-        "activating" | "active" | "deactivating" | "reloading" | "refreshing"
-    );
-    let exit = value("ExecMainStatus").and_then(|n| n.trim().parse::<i32>().ok());
     let request: Value = s
         .read(DELIVER_REQUEST)
         .ok()
@@ -1954,15 +1932,56 @@ pub fn deliver_state(s: &mut impl System) -> Result<DeliverState, String> {
         .filter(|p| p.starts_with('/') && !p.contains('\0'))
         .ok_or_else(|| "request_unreadable".to_owned())?;
     let last = Path::new(state).join("last.json");
-    let record = match s.read(&last.to_string_lossy()) {
-        Ok(bytes) => Some(bytes),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(_) => return Err("record_unreadable".to_owned()),
+    let last_str = last.to_string_lossy();
+    let read_last = |sys: &mut dyn FnMut(&str) -> std::io::Result<Vec<u8>>| match sys(&last_str) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err("record_unreadable".to_owned()),
     };
+    let words = crate::host::args(&[
+        "show",
+        DELIVER_SERVICE,
+        "--property=ActiveState",
+        "--property=ExecMainStatus",
+        "--property=InvocationID",
+    ]);
+    let show_once = |s: &mut dyn FnMut(&str, &[String]) -> crate::host::Answer| -> Result<(bool, Option<i32>, Option<String>), String> {
+        let shown = match s("systemctl", &words) {
+            Ok(r) if r.success => String::from_utf8_lossy(&r.stdout).into_owned(),
+            Ok(_) => return Err("systemctl_show_failed".to_owned()),
+            Err(f) => return Err(format!("systemctl_{}", f.code)),
+        };
+        let value = |key: &str| {
+            shown
+                .lines()
+                .find_map(|l| l.trim().strip_prefix(key)?.strip_prefix('='))
+                .map(str::to_owned)
+        };
+        let Some(active) = value("ActiveState") else {
+            return Err("systemctl_show_unreadable".to_owned());
+        };
+        let running = matches!(
+            active.as_str(),
+            "activating" | "active" | "deactivating" | "reloading" | "refreshing"
+        );
+        let exit = value("ExecMainStatus").and_then(|n| n.trim().parse::<i32>().ok());
+        let invocation_id = value("InvocationID")
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty());
+        Ok((running, exit, invocation_id))
+    };
+    let rec1 = read_last(&mut |p| s.read(p))?;
+    let mut snap = show_once(&mut |prog, args| s.call(prog, args, &Value::Null, DELIVER_CALL_MS))?;
+    let rec2 = read_last(&mut |p| s.read(p))?;
+    if rec2 != rec1 {
+        snap = show_once(&mut |prog, args| s.call(prog, args, &Value::Null, DELIVER_CALL_MS))?;
+    }
+    let (running, exit, invocation_id) = snap;
     Ok(DeliverState {
         running,
         exit,
-        record,
+        invocation_id,
+        record: rec2,
     })
 }
 

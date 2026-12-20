@@ -4172,6 +4172,7 @@ fn r14_deliver_state_reads_the_service_and_the_record_of_the_fixed_request() {
         Ok(DeliverState {
             running: false,
             exit: Some(0),
+            invocation_id: None,
             record: None
         })
     );
@@ -4182,7 +4183,8 @@ fn r14_deliver_state_reads_the_service_and_the_record_of_the_fixed_request() {
             "show",
             "ap-deliver.service",
             "--property=ActiveState",
-            "--property=ExecMainStatus"
+            "--property=ExecMainStatus",
+            "--property=InvocationID"
         ]
     );
     // The record under the request's `state`; a running service whatever the order of the lines.
@@ -4230,6 +4232,148 @@ fn r14_deliver_state_reads_the_service_and_the_record_of_the_fixed_request() {
     }
     h.files.remove(ap::door::DELIVER_REQUEST);
     assert_eq!(deliver_state(&mut h), Err("request_unreadable".to_owned()));
+}
+
+// spec: specs/ap/door.md#R14
+#[test]
+fn r14_deliver_state_pins_read_order_invocation_id_and_retries_once_on_mid_read_change() {
+    use ap::door::{DeliverState, deliver_state};
+    use std::cell::RefCell;
+
+    struct OrderedHost {
+        events: RefCell<Vec<String>>,
+        records: RefCell<Vec<Option<Vec<u8>>>>,
+        shows: RefCell<Vec<Answer>>,
+    }
+    impl System for OrderedHost {
+        fn call(&mut self, program: &str, args: &[String], _input: &Value, _ms: u64) -> Answer {
+            assert_eq!(program, "systemctl");
+            assert_eq!(
+                args,
+                [
+                    "show",
+                    "ap-deliver.service",
+                    "--property=ActiveState",
+                    "--property=ExecMainStatus",
+                    "--property=InvocationID"
+                ]
+            );
+            self.events.borrow_mut().push("show".to_owned());
+            self.shows.borrow_mut().remove(0)
+        }
+        fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
+            if path == ap::door::DELIVER_REQUEST {
+                self.events.borrow_mut().push("read:request".to_owned());
+                return Ok(br#"{"repository":"o/r","state":"/fake/deliver"}"#.to_vec());
+            }
+            if path == "/fake/deliver/last.json" {
+                self.events.borrow_mut().push("read:last".to_owned());
+                return self
+                    .records
+                    .borrow_mut()
+                    .remove(0)
+                    .ok_or_else(|| std::io::ErrorKind::NotFound.into());
+            }
+            Err(std::io::ErrorKind::NotFound.into())
+        }
+    }
+
+    // T-01 fast path: last.json read BEFORE systemctl show, single show when record unchanged.
+    let mut h = OrderedHost {
+        events: RefCell::new(Vec::new()),
+        records: RefCell::new(vec![
+            Some(br#"{"end":"installed"}"#.to_vec()),
+            Some(br#"{"end":"installed"}"#.to_vec()),
+        ]),
+        shows: RefCell::new(vec![answer(
+            true,
+            0,
+            "ActiveState=inactive\nExecMainStatus=0\nInvocationID=ae412148a6b948ab9be9a4a5ca224370\n",
+        )]),
+    };
+    assert_eq!(
+        deliver_state(&mut h),
+        Ok(DeliverState {
+            running: false,
+            exit: Some(0),
+            invocation_id: Some("ae412148a6b948ab9be9a4a5ca224370".to_owned()),
+            record: Some(br#"{"end":"installed"}"#.to_vec()),
+        })
+    );
+    assert_eq!(
+        *h.events.borrow(),
+        ["read:request", "read:last", "show", "read:last"]
+    );
+
+    // T-01 mid-read change path: rec2 != rec1 triggers exactly one retry of systemctl show.
+    let mut h = OrderedHost {
+        events: RefCell::new(Vec::new()),
+        records: RefCell::new(vec![
+            Some(br#"{"end":"old"}"#.to_vec()),
+            Some(br#"{"end":"new"}"#.to_vec()),
+        ]),
+        shows: RefCell::new(vec![
+            answer(
+                true,
+                0,
+                "ActiveState=activating\nExecMainStatus=3\nInvocationID=11111111111111111111111111111111\n",
+            ),
+            answer(
+                true,
+                0,
+                "ActiveState=inactive\nExecMainStatus=0\nInvocationID=22222222222222222222222222222222\n",
+            ),
+        ]),
+    };
+    assert_eq!(
+        deliver_state(&mut h),
+        Ok(DeliverState {
+            running: false,
+            exit: Some(0),
+            invocation_id: Some("22222222222222222222222222222222".to_owned()),
+            record: Some(br#"{"end":"new"}"#.to_vec()),
+        })
+    );
+    assert_eq!(
+        *h.events.borrow(),
+        ["read:request", "read:last", "show", "read:last", "show"]
+    );
+
+    // T-02 edge: empty InvocationID= or omitted property yields None without error.
+    for shown in [
+        "ActiveState=inactive\nExecMainStatus=0\nInvocationID=\n",
+        "ActiveState=inactive\nExecMainStatus=0\nInvocationID=   \n",
+        "ActiveState=inactive\nExecMainStatus=0\n",
+    ] {
+        let mut h = OrderedHost {
+            events: RefCell::new(Vec::new()),
+            records: RefCell::new(vec![None, None]),
+            shows: RefCell::new(vec![answer(true, 0, shown)]),
+        };
+        let got = deliver_state(&mut h).unwrap();
+        assert_eq!(got.invocation_id, None, "{shown:?}");
+    }
+
+    // F6: failure of the second systemctl show on mid-read change fails closed.
+    let mut h = OrderedHost {
+        events: RefCell::new(Vec::new()),
+        records: RefCell::new(vec![
+            Some(br#"{"end":"old"}"#.to_vec()),
+            Some(br#"{"end":"new"}"#.to_vec()),
+        ]),
+        shows: RefCell::new(vec![
+            answer(
+                true,
+                0,
+                "ActiveState=inactive\nExecMainStatus=0\nInvocationID=11111111111111111111111111111111\n",
+            ),
+            answer(false, 1, ""),
+        ]),
+    };
+    assert_eq!(
+        deliver_state(&mut h),
+        Err("systemctl_show_failed".to_owned())
+    );
 }
 
 // spec: specs/ap/door.md#R2
