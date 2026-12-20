@@ -1111,8 +1111,10 @@ def main(argv: list[str] | None = None) -> int:
     policy_path = Path(args.policy or os.environ.get("AP_ADHOC_POLICY", DEFAULT_POLICY_PATH))
     if not is_production_policy(policy_path):
         try:
-            if runs_dir.resolve(strict=False) == Path(DEFAULT_RUNS_DIR).resolve(strict=False):
-                refuse("policy_isolation_violation", "non-production policy cannot write sidecars to production runs dir", exit_code=2)
+            resolved_runs = runs_dir.resolve(strict=False)
+            prod_runs = Path(DEFAULT_RUNS_DIR).resolve(strict=False)
+            if resolved_runs == prod_runs or prod_runs in resolved_runs.parents:
+                refuse("policy_isolation_violation", "non-production policy cannot write sidecars under production runs dir", exit_code=2)
         except OSError:
             refuse("policy_isolation_violation", "unable to resolve runs dir for policy isolation check", exit_code=2)
     policy_families = load_test_policy_families(policy_path)

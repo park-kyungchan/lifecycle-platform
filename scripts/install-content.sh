@@ -1344,17 +1344,32 @@ rollback)
   rm -rf -- "$stage"; mkdir -p -- "$stage"
   trap 'rm -rf -- "$stage" "$rb_tmp"' EXIT
   tar -C "$stage" -xpf "$tarball" --exclude='.backup-contract-version' --exclude='.backup-requires-hooks'
-  # Snapshot pre-rollback state so failures mid-rollback restore cleanly (W11-R4-S3).
+  # Snapshot pre-rollback state covering BOTH currently configured dirs AND every dir/path in $tarball.symlinks (W11-R4-S3).
   if [ -f "$tarball.symlinks" ]; then
     rb_snap_names=("${skill_names[@]:-}")
-    if ! rb_extra=$(python3 -I -B -c 'import json,os,sys; d=json.load(open(sys.argv[1],"r",encoding="utf-8")); [print(os.path.basename(e["path"])) for e in d.get("entries",[]) if isinstance(e,dict) and isinstance(e.get("path"),str)]' "$tarball.symlinks"); then
+    rb_snap_dirs=("${managed_skill_dirs[@]:-}")
+    if ! rb_meta=$(python3 -I -B -c '
+import json, os, sys
+d = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+for md in d.get("managed_dirs", []):
+    if isinstance(md, str) and md:
+        print("D\t" + md)
+for e in d.get("entries", []):
+    if isinstance(e, dict) and isinstance(e.get("path"), str):
+        print("D\t" + os.path.dirname(e["path"]))
+        print("N\t" + os.path.basename(e["path"]))
+' "$tarball.symlinks"); then
       refuse "symlinks_snapshot_unreadable_in_rollback"
     fi
-    while IFS= read -r _sn; do
-      [ -n "$_sn" ] || continue
-      rb_snap_names+=("$_sn")
-    done <<< "$rb_extra"
-    symlinks_tool backup "$rb_tmp/pre.symlinks" "$DST/skills/" "${rb_snap_names[@]:-}" -- "${managed_skill_dirs[@]:-}"
+    while IFS=$'\t' read -r _kind _val; do
+      [ -n "$_val" ] || continue
+      if [ "$_kind" = "D" ]; then
+        rb_snap_dirs+=("$_val")
+      elif [ "$_kind" = "N" ]; then
+        rb_snap_names+=("$_val")
+      fi
+    done <<< "$rb_meta"
+    symlinks_tool backup "$rb_tmp/pre.symlinks" "$DST/skills/" "${rb_snap_names[@]:-}" -- "${rb_snap_dirs[@]:-}"
   fi
   if [ -f "$tarball.hooks" ]; then
     rb_hook_specs=()

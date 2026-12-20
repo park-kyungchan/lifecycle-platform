@@ -1449,18 +1449,22 @@ class ApAdhocRunWave11Test(unittest.TestCase):
         self.assertIsNone(s["output_sha256"])
 
     def test_non_production_policy_refuses_production_runs_dir(self):
-        r = subprocess.run(
-            [
-                "python3", "-I", str(WRAPPER),
-                "--trace-id", "iso-viol", "--runtime", "agy", "--task", "design",
-                "--policy", str(self.policy),
-                "--runs-dir", "/var/lib/agent-platform/runs/adhoc",
-                "--prompt-file", str(self.prompt), "--out", str(self.out), "--dry-run",
-            ],
-            env=self._env(), capture_output=True, text=True,
-        )
-        self.assertEqual(r.returncode, 2)
-        self.assertEqual(json.loads(r.stderr)["code"], "policy_isolation_violation")
+        for bad_runs in (
+            "/var/lib/agent-platform/runs/adhoc",
+            "/var/lib/agent-platform/runs/adhoc/test-runs",
+        ):
+            r = subprocess.run(
+                [
+                    "python3", "-I", str(WRAPPER),
+                    "--trace-id", "iso-viol", "--runtime", "agy", "--task", "design",
+                    "--policy", str(self.policy),
+                    "--runs-dir", bad_runs,
+                    "--prompt-file", str(self.prompt), "--out", str(self.out), "--dry-run",
+                ],
+                env=self._env(), capture_output=True, text=True,
+            )
+            self.assertEqual(r.returncode, 2, bad_runs)
+            self.assertEqual(json.loads(r.stderr)["code"], "policy_isolation_violation", bad_runs)
 
     def test_picker_invalid_utf8_falls_back_in_auto(self):
         pick_bad_utf8 = self.t / "pick-bad-utf8"

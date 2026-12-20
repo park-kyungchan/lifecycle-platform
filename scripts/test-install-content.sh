@@ -558,11 +558,11 @@ AP_CONTENT_DST=$t/dstpb AP_CONTENT_BACKUP_DIR=$t/bkpb \
   AP_CLAUDE_SETTINGS_FILES="$t/hpb/settings.json" \
   inst install "$c_fail"; rc=$?
 tar_pb=$(sed -n 's/.*backup=//p' "$t/out")
-# Execute actual pre-Wave-11 installer from origin/main when available in repo_src.
-if git -C "$repo_src" cat-file -e origin/main:scripts/install-content.sh 2>/dev/null; then
-  git -C "$repo_src" show origin/main:scripts/install-content.sh > "$r/scripts/install-content.sh"
+# Execute pinned pre-Wave-11 installer (f01af09e) when available in repo_src (never moving origin/main).
+if git -C "$repo_src" cat-file -e f01af09e:scripts/install-content.sh 2>/dev/null; then
+  git -C "$repo_src" show f01af09e:scripts/install-content.sh > "$r/scripts/install-content.sh"
   chmod +x "$r/scripts/install-content.sh"
-  git -C "$repo_src" show origin/main:deploy/hooks/claude.json > "$r/deploy/hooks/claude.json"
+  git -C "$repo_src" show f01af09e:deploy/hooks/claude.json > "$r/deploy/hooks/claude.json"
   c_rev=$(commit reverted-legacy)
   AP_CONTENT_DST=$t/dstpb AP_CONTENT_BACKUP_DIR=$t/bkpb \
     AP_CLAUDE_SKILLS_DIR=$t/clk-pb AP_GEMINI_SKILLS_DIR=$t/gsk-pb AP_CODEX_SKILLS_DIR=$t/csk-pb \

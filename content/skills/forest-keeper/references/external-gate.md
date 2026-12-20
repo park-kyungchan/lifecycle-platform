@@ -20,4 +20,4 @@ Pre-existing/external designs pass `--author-family {anthropic,google,openai}` (
 
 ## Gate & Refusals
 
-Before `mark_design_reviewed`: clear all `[Must-Fix]`, confirm `exit_code == 0`, `failure_reason == null`, non-empty review, design == `target_artifact_sha256`, review == `output_sha256`, and `model_family not in (author_family, "unknown")`. SHA-256 proves integrity in the trusted local workflow. Refusals: `author_sidecar_invalid`, `author_sidecar_artifact_mismatch`, `author_family_mismatch`, `same_family_reviewer_forbidden`, `no_cross_family_reviewer`. On exhaustion, stop; never fall back to the same family.
+Before `mark_design_reviewed`: clear all `[Must-Fix]`, confirm `exit_code == 0`, `failure_reason == null`, non-empty review, review == `output_sha256`, `model_family not in (author_family, "unknown")`, and for `verified_sidecar` design == `target_artifact_sha256` (`explicit_flag` logs external SHA-256). SHA-256 proves integrity locally. Refusals: `author_sidecar_invalid`, `author_sidecar_artifact_mismatch`, `author_family_mismatch`, `same_family_reviewer_forbidden`, `no_cross_family_reviewer`. On exhaustion, stop; never fall back to the same family.
