@@ -22278,7 +22278,7 @@
    },
    "returns": "integer",
    "answer_bytes": 32,
-   "sql": "SELECT CASE WHEN EXISTS (SELECT 1 FROM object_offload_archive AS a WHERE a.word_target = :archive_word_target AND ((a.ciphertext_sha256 IS NULL OR a.recipient_keyid IS NULL OR a.pipeline_digest IS NULL OR coalesce(a.legacy_v2_only, 0) = 1) = :legacy_source)) THEN 1 ELSE 0 END"
+   "sql": "SELECT CASE WHEN (SELECT count(*) FROM object_offload_archive WHERE word_target = :archive_word_target) = 1 AND EXISTS (SELECT 1 FROM object_offload_archive AS a WHERE a.word_target = :archive_word_target AND (CASE WHEN (a.ciphertext_sha256 IS NULL OR a.recipient_keyid IS NULL OR a.pipeline_digest IS NULL OR coalesce(a.legacy_v2_only, 0) = 1) THEN 1 ELSE 0 END) = :legacy_source) THEN 1 ELSE 0 END"
   }
  },
  "grants": [

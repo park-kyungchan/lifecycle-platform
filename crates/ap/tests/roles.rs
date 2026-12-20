@@ -130,7 +130,6 @@ fn grants_hold_the_roles_of_the_table() {
         "use_owner_word",
         "import_offload_archive",
         "prune_offload_archive",
-        "close_offload_archive",
         "grant_standing_prune_policy",
         "promote_standing_prune_policy",
     ] {
@@ -141,6 +140,21 @@ fn grants_hold_the_roles_of_the_table() {
             .collect();
         assert_eq!(owners, ["lead"], "{gate}");
     }
+    // `close_offload_archive` accepts manual `owner_word` (lead-only criterion) or `prune_policy_id` (prune_runner).
+    let close_owners: Vec<&str> = held
+        .iter()
+        .filter(|(_, g)| {
+            strings(&g["actions"])
+                .iter()
+                .any(|a| a == "close_offload_archive")
+        })
+        .map(|(r, _)| *r)
+        .collect();
+    assert_eq!(
+        close_owners,
+        ["lead", "prune_runner"],
+        "close_offload_archive"
+    );
     // A stage role applies nothing and calls no schema function.
     for role in STAGES {
         assert_eq!(held[role]["actions"], json!([]), "{role}");

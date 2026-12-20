@@ -263,7 +263,7 @@ def _stream_verify_remote(
             raise RuntimeError("restore_mismatch")
         if expected_md5 and md5_ct.hexdigest() != expected_md5:
             raise RuntimeError("md5_mismatch")
-        return sha_ct.hexdigest(), ct_bytes, extracted_keyids[0]
+        return sha_ct.hexdigest(), ct_bytes, expected_keyid.upper()
     finally:
         if shutil.which("gpgconf"):
             subprocess.run(

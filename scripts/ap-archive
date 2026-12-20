@@ -2153,7 +2153,8 @@ def archive_params_from_rec(rec, include_post_prune=False):
         "word_target": target_of(rec),
     }
     for k in ("cutoff", "sessions", "files", "bytes", "links_skipped", "remote", "remote_id",
-              "md5", "remote_bytes", "sha256", "recipient_sha256", "work_root", "count", "client", "agent"):
+              "md5", "remote_bytes", "sha256", "recipient_sha256", "ciphertext_sha256",
+              "recipient_keyid", "pipeline_digest", "work_root", "count", "client", "agent"):
         v = rec.get(k)
         if v is not None and v != "":
             p[k] = v

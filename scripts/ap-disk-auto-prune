@@ -382,8 +382,13 @@ def _sha256_file_fd(fd: int) -> str:
     return h.hexdigest()
 
 
-def _is_inode_open_in_proc(target_dev: int, target_ino: int) -> bool:
-    """Return True if any live process holds `(target_dev, target_ino)` open (fail-closed on EACCES)."""
+def _is_inode_open_in_proc(
+    target_dev: int,
+    target_ino: int,
+    skip_fd: tuple[int, int] | None = None,
+) -> bool:
+    """Return True if any live process holds `(target_dev, target_ino)` open (fail-closed on EACCES).
+    Skips only our own verification descriptor `skip_fd = (pid, fd)` (MF-07)."""
     proc_root = os.environ.get("AP_ARCHIVE_PROC", "/proc")
     try:
         entries = list(os.scandir(proc_root))
@@ -392,6 +397,7 @@ def _is_inode_open_in_proc(target_dev: int, target_ino: int) -> bool:
     for ent in entries:
         if not ent.name.isdigit():
             continue
+        pid = int(ent.name)
         fd_dir = os.path.join(ent.path, "fd")
         try:
             fds = os.listdir(fd_dir)
@@ -402,6 +408,8 @@ def _is_inode_open_in_proc(target_dev: int, target_ino: int) -> bool:
         except OSError:
             continue
         for fdn in fds:
+            if skip_fd is not None and pid == skip_fd[0] and fdn == str(skip_fd[1]):
+                continue
             try:
                 st = os.stat(os.path.join(fd_dir, fdn))
             except (FileNotFoundError, ProcessLookupError):
@@ -483,7 +491,7 @@ def _unlink_verified_file(
             got_sha = _sha256_file_fd(ffd)
             if got_sha != row.get("sha256"):
                 return False, "kept_changed"
-        if _is_inode_open_in_proc(st.st_dev, st.st_ino):
+        if _is_inode_open_in_proc(st.st_dev, st.st_ino, skip_fd=(os.getpid(), ffd)):
             return False, "kept_open"
         # Re-check directory entry matches the verified open descriptor AND denylist RIGHT BEFORE unlink.
         lst = os.lstat(leaf, dir_fd=dfd)
@@ -673,6 +681,16 @@ def run(mode: str = "dry_run", state_dir_override: str | None = None, kill_senti
                 if pg_row.get("state") not in ("verified", "restorable"):
                     continue
                 summary["candidates"] += 1
+                # MF-05: skip archives targeted by an active hold and mark policy ineligible for burn-in.
+                if any(
+                    isinstance(h.get("subject"), dict)
+                    and h["subject"].get("object_type") == "offload_archive"
+                    and h["subject"].get("native_key") == aid
+                    for h in holds
+                ):
+                    _bump("active_hold_blocks_prune")
+                    pol_had_error = True
+                    continue
 
                 # Hysteresis: < 55% disk skips optional pruning unless age > 2 * grace_days.
                 va = _parse_utc(pg_row.get("verified_at"))
@@ -783,7 +801,8 @@ def run(mode: str = "dry_run", state_dir_override: str | None = None, kill_senti
                     fresh_objs = (ans_rev.get("result") or {}).get("objects") or []
                     fresh_obs = (fresh_objs[0].get("observations") or []) if fresh_objs else []
                     fresh_rev = fresh_obs[-1].get("revision") if fresh_obs else None
-                    if pg_row.get("_revision") is not None and fresh_rev != pg_row.get("_revision"):
+                    # MF-07: fail closed if initial or fresh PG revision is absent or changed.
+                    if pg_row.get("_revision") is None or fresh_rev is None or fresh_rev != pg_row.get("_revision"):
                         _bump("state_changed_retry")
                         continue
 
@@ -823,7 +842,8 @@ def run(mode: str = "dry_run", state_dir_override: str | None = None, kill_senti
                         ):
                             partial_unit = True
                             break
-                        if idx > 0 and (idx % KILL_CHECK_INTERVAL_FILES == 0 or (time.monotonic() - last_kill_check) >= KILL_CHECK_INTERVAL_SECONDS):
+                        # MF-06: check kill-switch sentinel at idx == 0 (before very first unlink!) and every interval.
+                        if idx == 0 or idx % KILL_CHECK_INTERVAL_FILES == 0 or (time.monotonic() - last_kill_check) >= KILL_CHECK_INTERVAL_SECONDS:
                             last_kill_check = time.monotonic()
                             if _kill_sentinel_active(sentinel):
                                 summary["status"] = "degraded"
@@ -833,6 +853,7 @@ def run(mode: str = "dry_run", state_dir_override: str | None = None, kill_senti
                                 halt_all = True
                                 break
                             if _policy_revoked_or_held(pol_key, aid):
+                                pol_had_error = True
                                 _bump("hold_or_revoke_mid_loop")
                                 partial_unit = True
                                 halt_all = True
@@ -852,7 +873,8 @@ def run(mode: str = "dry_run", state_dir_override: str | None = None, kill_senti
                         summary["partial_units"] += 1
                         summary["files_deleted"] += deleted
                         summary["bytes_freed"] += freed
-                        members.append({"member": cls, "member_result": "ok", "reason_code": "partial_unit", "detail": "halted_safely"})
+                        daily_bytes_used += freed
+                        members.append({"member": pol_key, "member_result": "failed" if pol_had_error else "ok", "reason_code": "partial_unit", "detail": "halted_safely"})
                         break
 
                     rc_p, ans_p = _ont_call(["action", "apply"], {
@@ -896,6 +918,7 @@ def run(mode: str = "dry_run", state_dir_override: str | None = None, kill_senti
                     else:
                         summary["status"] = "degraded"
                         pol_had_error = True
+                        daily_bytes_used += freed
                         _bump("store_apply_failed")
                 finally:
                     os.close(l1)
@@ -905,9 +928,20 @@ def run(mode: str = "dry_run", state_dir_override: str | None = None, kill_senti
             elif pol_had_error:
                 members.append({"member": pol_key, "member_result": "failed", "reason_code": "policy_error", "detail": "see_skipped_reasons"})
 
+        # Compute outcome identically to sql_pass_outcome_of(members) so store never refuses outcome_mismatch.
+        n_fail = sum(1 for m in members if m.get("member_result") == "failed")
+        n_ok = sum(1 for m in members if m.get("member_result") == "ok")
+        if n_fail > 0 and n_ok == 0:
+            pass_outcome = "failed"
+        elif n_fail > 0 and n_ok > 0:
+            pass_outcome = "degraded"
+        elif summary["status"] != "ok":
+            members.append({"member": "runner", "member_result": "failed", "reason_code": "status_degraded", "detail": summary["status"]})
+            pass_outcome = "degraded" if n_ok > 0 else "failed"
+        else:
+            pass_outcome = "ok"
+        summary["store_recorded"] = _record_service_pass(started_at, pass_outcome, members)
         _atomic_write_json(state_dir / "prune-last.json", summary, mode=0o644)
-        pass_outcome = "ok" if summary["status"] == "ok" else "degraded"
-        _record_service_pass(started_at, pass_outcome, members)
         return summary, 0 if summary["status"] == "ok" else 3
     finally:
         os.close(l0)

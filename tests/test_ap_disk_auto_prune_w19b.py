@@ -284,6 +284,42 @@ class TestWave19BAutoPrune(unittest.TestCase):
         self.assertEqual(code, "kept_changed")
         self.assertTrue(f.exists())
 
+    def test_unlink_verified_file_deletes_clean_file_ignoring_own_ffd(self):
+        f = self.root / "clean.bin"
+        payload = b"clean-bytes-123"
+        f.write_bytes(payload)
+        st = os.stat(f)
+        row = {
+            "path": str(f).lstrip("/"),
+            "size": st.st_size,
+            "mtime_ns": st.st_mtime_ns,
+            "ctime_ns": st.st_ctime_ns,
+            "st_ino": st.st_ino,
+            "sha256": hashlib.sha256(payload).hexdigest(),
+        }
+        ok, code = self.mod._unlink_verified_file(row["path"], row, True, self.denylist)
+        self.assertTrue(ok, code)
+        self.assertEqual(code, "deleted")
+        self.assertFalse(f.exists())
+
+    def test_ap_archive_forwards_wave19a_tee_metadata_params(self):
+        rec = {
+            "id": "evals-gt7d-older-7d-20261220T000000Z-12345678",
+            "class": "evals-gt7d",
+            "state": "verified",
+            "sha256": "a" * 64,
+            "md5": "d" * 32,
+            "remote_bytes": 100,
+            "remote_id": "rid",
+            "ciphertext_sha256": "b" * 64,
+            "recipient_keyid": "0123456789ABCDEF",
+            "pipeline_digest": "c" * 64,
+        }
+        params = self.ap_arch.archive_params_from_rec(rec)
+        self.assertEqual(params.get("ciphertext_sha256"), "b" * 64)
+        self.assertEqual(params.get("recipient_keyid"), "0123456789ABCDEF")
+        self.assertEqual(params.get("pipeline_digest"), "c" * 64)
+
     def test_wildcard_keyid_and_tag9_sed_refused_in_remote_stream(self):
         # Construct old-format tag 9 SED packet header (0xA4 = 10100100 -> tag 9)
         tag9 = bytes([0xA4, 0x05]) + b"hello"

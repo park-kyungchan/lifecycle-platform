@@ -173,11 +173,11 @@ class Wave19AArchiveTests(unittest.TestCase):
         self.assertEqual(rec["ciphertext_sha256"], "a" * 64)
         self.assertEqual(rec["recipient_keyid"], "330F0AEBAEE46756")
         self.assertEqual(rec["pipeline_digest"], "b" * 64)
-        # Verify RECORD_OFFLOAD_PARAMS strips Wave 19A tee metadata for work@58 compatibility
+        # On work@59, RECORD_OFFLOAD_PARAMS forwards Wave 19A tee metadata to record_offload_archive
         params = self.mod.archive_params_from_rec(rec)
-        self.assertNotIn("ciphertext_sha256", params)
-        self.assertNotIn("recipient_keyid", params)
-        self.assertNotIn("pipeline_digest", params)
+        self.assertEqual(params.get("ciphertext_sha256"), "a" * 64)
+        self.assertEqual(params.get("recipient_keyid"), "330F0AEBAEE46756")
+        self.assertEqual(params.get("pipeline_digest"), "b" * 64)
 
     # spec: specs/ap/archive.md#R46
     # R46: --diagnostics short-circuits protected-worktrees.json & holds with ZERO git invocations
