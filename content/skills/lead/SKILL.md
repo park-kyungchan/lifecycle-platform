@@ -34,6 +34,7 @@ Count domain use, not merges. Prefer SQL/code over agents (`ap status --sql-brie
 - Stages do the work: start no subagent, write no page.
 - Keep one thread delivering use.
 - Amend sends only the member a refusal or report names; past three review rounds or repeated stops, redesign.
+- Open PRs `--draft`; stay Draft on `ap check --no-wait` exit 75; promote via `gh pr ready` after `ap check --verify-ready`.
 - Read store facts via a view (`ont render <<< '{"view":"..."}'`) or `ap status` (`ONTOLOGY-USE.md`), never a custom parser.
 
 ## 3. Your own limits

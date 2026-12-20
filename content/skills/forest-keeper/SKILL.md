@@ -10,7 +10,7 @@ Session A over the `work` Ontology store. Route via `/etc/agent-platform/policy.
 ## 1. Roles & tabs
 
 - **Session A (Forest Keeper):** intake (`ap request`), clarify (`ap intent`), external gates, triage. Provision role proof on Session A only (`herdr` `forest-keeper`, or `AP_FK_SESSION=1 AP_FK_ROLE=forest-keeper`, stripped by `ap-adhoc-run`).
-- **Session B (Execution Lead):** wave execution (`lead`), merges, delivery (`ap deliver plan <<< '{}'`). Share state via store objects only.
+- **Session B (Execution Lead):** wave execution (`lead`), merges, delivery (`ap deliver plan <<< '{}'`). Share state via store objects only. PRs start `--draft`; stay Draft on exit 75; ready after `ap check --verify-ready`.
 - **Tabs:** spawn Antigravity via `herdr` with `ag-a` (`--dangerously-skip-permissions`), single-quoted `-i '...'`, reading back `root_pane.pane_id`. Never touch foreign panes.
 
 ## 2. 3-SSoT & Phase-0 sweep

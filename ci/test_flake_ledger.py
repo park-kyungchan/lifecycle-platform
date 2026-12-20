@@ -43,8 +43,16 @@ sys.exit(3)
 """
 
 
-def line(head, exit_code, end, tests=None, command=("./check", "test"), repository=R, absent=False):
+def line(head, exit_code, end, tests=None, command=("./check", "test"), repository=R, absent=False, dirty=False, scope="full", reason=None, head_reported=None):
     obj = {"repository": repository, "head": head, "command": list(command), "exit": exit_code, "end": end}
+    if dirty is not None:
+        obj["dirty"] = dirty
+    if scope is not None:
+        obj["scope"] = scope
+    if reason is not None:
+        obj["reason"] = reason
+    if head_reported is not None:
+        obj["head_reported"] = head_reported
     if not absent:
         obj["failed_tests"] = tests
     return obj
@@ -410,6 +418,59 @@ class Ledger(unittest.TestCase):
         self.assertEqual(missing.stderr.count("\n"), 1)
         for bad in (["--days", "0"], ["--days", "x"], ["--now", "soon"], ["--nope"]):
             self.assertEqual(self.run_ledger(str(self.log), *bad, expect=2).stdout, "", bad)
+
+    def test_unreadable_by_reason_and_provenance_exclusions(self):
+        # All structured unreadable buckets + legacy missing_provenance (never treated as clean).
+        rows = [
+            "not json",
+            {"end": "2026-12-15T10:00:00Z", "exit": 1, "command": ["./check"]},
+            {"repository": R, "end": "2026-12-15T10:00:00Z", "exit": 1, "command": ["./check"]},
+            {"head": "h1", "end": "2026-12-15T10:00:00Z", "exit": 1, "command": ["./check"]},
+            {"repository": R, "head": "h1", "end": "2026-12-15T10:00:00Z", "exit": None, "command": ["./check"]},
+            {"repository": R, "head": "h1", "end": "not-a-time", "exit": 1, "command": ["./check"]},
+            {"repository": R, "head": "h1", "end": "2026-12-15T10:00:00Z", "exit": 1, "command": "bad"},
+            {"repository": R, "head": "h1", "end": "2026-12-15T10:00:00Z", "exit": 1, "command": ["./check"], "failed_tests": "t"},
+            # Legacy row lacking `dirty` -> missing_provenance, never chance_failures / quarantine_candidate
+            line("h_leg", 1, "2026-12-15T10:00:00Z", ["t_leg"], dirty=None),
+            line("h_leg", 0, "2026-12-15T10:05:00Z", dirty=None),
+            # 1) dirty == True excluded
+            line("h_dirty", 1, "2026-12-15T10:00:00Z", ["t_dirty"], dirty=True),
+            line("h_dirty", 0, "2026-12-15T10:05:00Z", dirty=False),
+            # 2) interrupted/cancelled/lock_busy excluded
+            line("h_lock", 75, "2026-12-15T10:00:00Z", ["t_lock"], reason="lock_busy"),
+            line("h_lock", 0, "2026-12-15T10:05:00Z"),
+            line("h_cancel", 1, "2026-12-15T10:00:00Z", ["t_cancel"], reason="cancelled"),
+            line("h_cancel", 0, "2026-12-15T10:05:00Z"),
+            # 3) filtered scope excluded
+            line("h_filt", 1, "2026-12-15T10:00:00Z", ["t_filt"], scope="filtered"),
+            line("h_filt", 0, "2026-12-15T10:05:00Z", scope="filtered"),
+            # 4) head_reported mismatch excluded
+            line("h_mis", 1, "2026-12-15T10:00:00Z", ["t_mis"], head_reported="h_other"),
+            line("h_mis", 0, "2026-12-15T10:05:00Z"),
+            # Valid clean full failure + later clean pass counts as chance failure
+            line("h_ok", 1, "2026-12-15T10:00:00Z", ["t_ok"]),
+            line("h_ok", 0, "2026-12-15T10:05:00Z"),
+        ]
+        self.write_log(rows)
+        out = self.run_ledger(str(self.log), "--now", NOW)
+        by_reason = out["window"]["unreadable_by_reason"]
+        self.assertEqual(by_reason, {
+            "malformed_json": 1,
+            "missing_head_and_repository": 1,
+            "missing_head": 1,
+            "missing_repository": 1,
+            "null_exit": 1,
+            "bad_end_time": 1,
+            "command_not_array": 1,
+            "failed_tests_not_array": 1,
+            "missing_provenance": 2,
+        })
+        by_test = {r["test"]: r for r in out["tests"]}
+        self.assertNotIn("t_leg", by_test)
+        for excluded in ("t_dirty", "t_lock", "t_cancel", "t_filt", "t_mis"):
+            self.assertEqual(by_test[excluded]["chance_failures"], 0, excluded)
+            self.assertFalse(by_test[excluded]["quarantine_candidate"], excluded)
+        self.assertEqual(by_test["t_ok"]["chance_failures"], 1)
 
 
 if __name__ == "__main__":

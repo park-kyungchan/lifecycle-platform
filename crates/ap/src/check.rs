@@ -590,6 +590,33 @@ pub struct Call {
     pub command: Vec<String>,
     /// The text of `--reason`: a verifier's doubt for a whole check (R1, R20).
     pub reason: Option<String>,
+    /// Fail immediately with exit 75 (`EX_TEMPFAIL`, `reason: "lock_busy"`) if `build.lock` is busy.
+    pub no_wait: bool,
+}
+/// Scope label stored in `checks.jsonl` and read by both `ci/flake-ledger.py` and `--verify-ready`.
+pub(crate) fn command_scope(command: &[String]) -> &'static str {
+    if matches!(
+        command
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .as_slice(),
+        ["./check"] | ["./check", "all"] | ["./check", "test"]
+    ) {
+        return "full";
+    }
+    if command.first().map(String::as_str) == Some("./check")
+        && matches!(
+            command.get(1).map(String::as_str),
+            Some("all" | "test" | "python" | "lint" | "content" | "rust" | "engine")
+        )
+        && !command
+            .iter()
+            .any(|w| matches!(w.as_str(), "--test" | "-k" | "-p" | "--filter" | "--shard"))
+    {
+        return "resolved";
+    }
+    "filtered"
 }
 /// The form of a reason (R1, `specs/ap/door.md` R2): 1 to 500 bytes of UTF-8, no NUL, no line feed.
 pub(crate) fn reason_ok(text: &str) -> bool {
@@ -627,19 +654,27 @@ pub fn arguments(argv: &[OsString]) -> Result<Call, Failure> {
         rest = more;
     }
     let mut reason = None;
-    while rest.first().is_some_and(|a| a == "--reason") {
-        // At most once: a second `--reason` is refused by its field, with or without a value.
-        if reason.is_some() {
-            return Err(invalid_input("reason"));
+    let mut no_wait = false;
+    while let Some(opt) = rest.first() {
+        if opt == "--reason" {
+            // At most once: a second `--reason` is refused by its field, with or without a value.
+            if reason.is_some() {
+                return Err(invalid_input("reason"));
+            }
+            let [_, value, more @ ..] = rest else {
+                return Err(usage());
+            };
+            let text = (value.to_str())
+                .filter(|v| reason_ok(v))
+                .ok_or_else(|| invalid_input("reason"))?;
+            reason = Some(text.to_owned());
+            rest = more;
+        } else if opt == "--no-wait" {
+            no_wait = true;
+            rest = &rest[1..];
+        } else {
+            break;
         }
-        let [_, value, more @ ..] = rest else {
-            return Err(usage());
-        };
-        let text = (value.to_str())
-            .filter(|v| reason_ok(v))
-            .ok_or_else(|| invalid_input("reason"))?;
-        reason = Some(text.to_owned());
-        rest = more;
     }
     let command = match rest {
         [] => vec!["./check".to_owned()],
@@ -666,6 +701,7 @@ pub fn arguments(argv: &[OsString]) -> Result<Call, Failure> {
         timeout,
         command,
         reason,
+        no_wait,
     })
 }
 
@@ -675,6 +711,52 @@ pub struct Tree {
     pub dir: String,
     pub head: String,
     pub repository: String,
+    pub dirty: bool,
+    pub worktree_tree: Option<String>,
+}
+
+/// Pre-sync worktree provenance: `dirty` is true iff `git status --porcelain` is non-empty.
+/// When dirty, computes `worktree_tree` via a temporary `GIT_INDEX_FILE` (`read-tree HEAD`,
+/// `add -A`, `write-tree`) without altering the repository's real index.
+pub(crate) fn capture_provenance(ctx: &Ctx, dir: &str) -> (bool, Option<String>) {
+    let Some(status) = git(
+        ctx,
+        dir,
+        &[
+            "--no-optional-locks",
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+        ],
+    ) else {
+        return (true, None);
+    };
+    if status.is_empty() {
+        return (false, None);
+    }
+    let Some(stage) = own_temp_dir() else {
+        return (true, None);
+    };
+    let idx = stage.0.join("index");
+    let run_idx = |args: &[&str]| {
+        ctx.output(
+            ctx.git_command()
+                .arg("-C")
+                .arg(dir)
+                .env("GIT_INDEX_FILE", &idx)
+                .args(args)
+                .stdin(Stdio::null())
+                .stderr(Stdio::null()),
+        )
+        .filter(|o| o.status.success())
+        .map(|o| o.stdout)
+    };
+    let tree = run_idx(&["read-tree", "HEAD"])
+        .and_then(|_| run_idx(&["add", "-A"]))
+        .and_then(|_| run_idx(&["write-tree"]))
+        .and_then(line)
+        .filter(|h| is_hex(h));
+    (true, tree)
 }
 pub(crate) fn git(ctx: &Ctx, dir: &str, words: &[&str]) -> Option<Vec<u8>> {
     let out = ctx.output(
@@ -748,10 +830,13 @@ pub(crate) fn worktree(ctx: &Ctx, dir: &str) -> Result<Tree, Failure> {
         .and_then(line)
         .and_then(|u| github(&u))
         .ok_or_else(|| fail("origin_not_github", "origin", Value::Null))?;
+    let (dirty, worktree_tree) = capture_provenance(ctx, &real);
     Ok(Tree {
         dir: real,
         head,
         repository,
+        dirty,
+        worktree_tree,
     })
 }
 
@@ -2380,12 +2465,15 @@ pub fn placement(pc: &Pc, probe: &Probe) -> Option<&'static str> {
 
 /// What a command run on this host left (R5, R14, R15): `ap check`'s exit status, whether the command
 /// started, and the seconds it waited for this host's build lock (None where no wait was measured).
+#[derive(Debug)]
 pub(crate) struct Ran {
     pub exit: i32,
     pub started: bool,
     pub lock_wait: Option<f64>,
     /// The names of the failed tests of the output (R15), None where the output was not read whole.
     pub failed: Option<Vec<String>>,
+    /// Optional structured reason overriding placement reason (`lock_busy`, `static_fast_fail`).
+    pub reason_override: Option<&'static str>,
 }
 /// Seconds to the millisecond.
 fn seconds_of(d: Duration) -> f64 {
@@ -2488,6 +2576,48 @@ fn engine_of_tree(
     Ok(())
 }
 
+fn try_lock_no_wait(lock: &str) -> Result<(File, Duration), Ran> {
+    let file = match File::open(lock) {
+        Ok(f) => f,
+        Err(_) => {
+            say("check: the build lock could not be taken");
+            return Err(Ran {
+                exit: 127,
+                started: false,
+                lock_wait: None,
+                failed: None,
+                reason_override: None,
+            });
+        }
+    };
+    match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => {
+            let _ = rustix::io::fcntl_setfd(&file, rustix::io::FdFlags::empty());
+            Ok((file, Duration::ZERO))
+        }
+        Err(rustix::io::Errno::WOULDBLOCK) => {
+            say("check: build.lock busy (--no-wait)");
+            Err(Ran {
+                exit: 75,
+                started: false,
+                lock_wait: Some(0.0),
+                failed: None,
+                reason_override: Some("lock_busy"),
+            })
+        }
+        Err(_) => {
+            say("check: the build lock could not be taken");
+            Err(Ran {
+                exit: 127,
+                started: false,
+                lock_wait: None,
+                failed: None,
+                reason_override: None,
+            })
+        }
+    }
+}
+
 /// The command in the worktree on this host (R5), bounded by the deadline (R10). With `collect` its
 /// output is relayed as it comes, and the names of its failed tests are read from it (R15); a
 /// stream that is a terminal is left to the command, and its names are then unread.
@@ -2497,23 +2627,67 @@ fn here(call: &Call, tree: &Tree, deadline: Instant, collect: bool) -> Ran {
         started: false,
         lock_wait: None,
         failed: None,
+        reason_override: None,
     };
     if Instant::now() >= deadline {
         return not_started(124);
     }
-    let lock = variable("HOST_CARGO_LOCK", DEFAULT_LOCK);
     let argv = &call.command;
-    // `./check` takes the lock by itself, with any of its arguments; taking it here too would wait on itself.
-    let wrapped = argv[0] != "./check" && Path::new(&lock).exists();
+    // Lock-free static fast-fail stage before acquiring build.lock.
+    if whole(argv) && !stage_view() {
+        let content_check = Path::new(&tree.dir).join("ci/check-content.py");
+        if content_check.is_file() {
+            let mut fast = Command::new("python3");
+            fast.args(["-I", "-B", "ci/check-content.py"])
+                .current_dir(&tree.dir)
+                .stdin(Stdio::null());
+            match fast.spawn() {
+                Ok(mut child) => {
+                    if let Some(st) = wait_until(&Ctx::own(), &mut child, deadline)
+                        && !st.success()
+                    {
+                        return Ran {
+                            exit: code(st),
+                            started: true,
+                            lock_wait: None,
+                            failed: None,
+                            reason_override: Some("static_fast_fail"),
+                        };
+                    }
+                }
+                Err(_) => {
+                    say("check: static fast-fail stage (ci/check-content.py) failed to spawn");
+                    return Ran {
+                        exit: 127,
+                        started: false,
+                        lock_wait: None,
+                        failed: None,
+                        reason_override: Some("static_fast_fail"),
+                    };
+                }
+            }
+        }
+    }
+    let lock = variable("HOST_CARGO_LOCK", DEFAULT_LOCK);
+    // `./check` takes the lock internally unless `CHECK_LOCKED=1`; with `--no-wait`, acquire the
+    // nonblocking lock here, hold it across `./check`, and pass `CHECK_LOCKED=1` (zero TOCTOU).
+    let wrapped = (argv[0] != "./check" || call.no_wait) && Path::new(&lock).exists();
     // A wrapped command's lock is taken in this process, bounded by the deadline, and its wait measured (R5).
     let mut held = None;
     if wrapped {
-        match take_lock(&lock, deadline) {
-            Ok(Some(taken)) => held = Some(taken),
-            Ok(None) => return not_started(124),
-            Err(_) => {
-                say("check: the build lock could not be taken");
-                return not_started(127);
+        if call.no_wait {
+            match try_lock_no_wait(&lock) {
+                Ok(taken) => held = Some(taken),
+                Err(ran) => return ran,
+            }
+        } else {
+            match take_lock(&lock, deadline) {
+                Ok(Some(taken)) => held = Some(taken),
+                Ok(None) => return not_started(124),
+                Err(_) => {
+                    say("check: the build lock could not be taken");
+                    return not_started(127);
+                }
             }
         }
     }
@@ -2582,6 +2756,7 @@ fn here(call: &Call, tree: &Tree, deadline: Instant, collect: bool) -> Ran {
             started,
             lock_wait: own_wait.or_else(|| wait_file.as_deref().and_then(written_wait)),
             failed: None,
+            reason_override: None,
         };
     }
     command.arg0(program).args(rest);
@@ -2650,6 +2825,7 @@ fn here(call: &Call, tree: &Tree, deadline: Instant, collect: bool) -> Ran {
         started: true,
         lock_wait,
         failed: collect.then(|| names.of(exit)).flatten(),
+        reason_override: None,
     }
 }
 
@@ -3420,6 +3596,9 @@ fn record(
         "dir": tree.dir,
         "repository": tree.repository,
         "head": tree.head,
+        "dirty": tree.dirty,
+        "worktree_tree": tree.worktree_tree,
+        "scope": command_scope(&call.command),
         "command": call.command,
         "exit": exit,
         "pc_cpus": probe.map(|p| p.cpus),
@@ -4196,7 +4375,134 @@ fn worktree_skip_rows(dir: &Path) -> Option<Vec<(SkipRow, Meta)>> {
     }
     skip_table(&String::from_utf8(bytes).ok()?)
 }
+pub(crate) fn verify_ready_in_log(
+    log_text: &str,
+    repository: &str,
+    head: &str,
+) -> Result<&'static str, &'static str> {
+    let mut found: Option<&'static str> = None;
+    for raw in log_text.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(raw) else {
+            continue;
+        };
+        if v.get("repository").and_then(Value::as_str) != Some(repository) {
+            continue;
+        }
+        if v.get("head").and_then(Value::as_str) != Some(head) {
+            continue;
+        }
+        if v.get("dirty").and_then(Value::as_bool) != Some(false) {
+            continue;
+        }
+        if v.get("exit").and_then(Value::as_i64) != Some(0) {
+            continue;
+        }
+        match v.get("head_reported") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(hr)) if hr == head => {}
+            _ => continue,
+        }
+        match v.get("scope").and_then(Value::as_str) {
+            Some("full") => return Ok("full"),
+            Some("resolved") => found = Some("resolved"),
+            _ => {}
+        }
+    }
+    found.ok_or("no_clean_passing_check")
+}
+
+fn verify_ready(argv: &[OsString]) -> ExitCode {
+    let dir = match argv {
+        [] => ".",
+        [d] => match d.to_str() {
+            Some(s) => s,
+            None => {
+                let _ = writeln!(
+                    std::io::stdout(),
+                    "{}",
+                    json!({"status": "not_ready", "reason": "invalid_dir"})
+                );
+                return ExitCode::from(1);
+            }
+        },
+        _ => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "{}",
+                json!({"error": {"code": "usage", "field": "args", "detail": null}})
+            );
+            return ExitCode::from(2);
+        }
+    };
+    let ctx = Ctx::own();
+    let tree = match worktree(&ctx, dir) {
+        Ok(t) => t,
+        Err(_) => {
+            let _ = writeln!(
+                std::io::stdout(),
+                "{}",
+                json!({"status": "not_ready", "reason": "not_a_worktree"})
+            );
+            return ExitCode::from(1);
+        }
+    };
+    if tree.dirty {
+        let _ = writeln!(
+            std::io::stdout(),
+            "{}",
+            json!({"status": "not_ready", "reason": "worktree_dirty", "head": tree.head})
+        );
+        return ExitCode::from(1);
+    }
+    let upstream = git(&ctx, &tree.dir, &["rev-parse", "--verify", "@{u}"])
+        .and_then(line)
+        .filter(|h| is_hex(h));
+    if upstream.as_deref() != Some(tree.head.as_str()) {
+        let _ = writeln!(
+            std::io::stdout(),
+            "{}",
+            json!({"status": "not_ready", "reason": "head_not_pushed", "head": tree.head, "upstream": upstream})
+        );
+        return ExitCode::from(1);
+    }
+    let log_path = ctx
+        .var("AP_CHECKS_LOG")
+        .unwrap_or_else(|| DEFAULT_LOG.to_owned());
+    let text = match fs::read_to_string(&log_path) {
+        Ok(t) => t,
+        Err(_) => {
+            let _ = writeln!(
+                std::io::stdout(),
+                "{}",
+                json!({"status": "not_ready", "reason": "checks_log_unreadable", "head": tree.head})
+            );
+            return ExitCode::from(1);
+        }
+    };
+    match verify_ready_in_log(&text, &tree.repository, &tree.head) {
+        Ok(scope) => {
+            let _ = writeln!(
+                std::io::stdout(),
+                "{}",
+                json!({"status": "ready", "head": tree.head, "scope": scope})
+            );
+            ExitCode::SUCCESS
+        }
+        Err(reason) => {
+            let _ = writeln!(
+                std::io::stdout(),
+                "{}",
+                json!({"status": "not_ready", "reason": reason, "head": tree.head})
+            );
+            ExitCode::from(1)
+        }
+    }
+}
+
 pub fn cli(argv: &[OsString]) -> ExitCode {
+    if argv.first().is_some_and(|a| a == "--verify-ready") {
+        return verify_ready(&argv[1..]);
+    }
     let start = SystemTime::now();
     let started = Instant::now();
     let (call, tree, configured) = match prepare(&Host, argv) {
@@ -4224,7 +4530,13 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
     let key = digest(tree.dir.as_bytes())[..16].to_owned();
     let local = |reason: &'static str| {
         let ran = local(reason, true);
-        ("local", Some(reason), ran.exit, ran.lock_wait, ran.failed)
+        (
+            "local",
+            Some(ran.reason_override.unwrap_or(reason)),
+            ran.exit,
+            ran.lock_wait,
+            ran.failed,
+        )
     };
     let (probe, low, (host, reason, exit, lock_wait, failed)) = match &configured {
         None => (None, None, local("no_pc_in_policy")),
@@ -4390,6 +4702,7 @@ fn under_door(
                     timeout: call.timeout,
                     command: vec!["bash".into(), "-c".into(), row.how.clone()],
                     reason: None,
+                    no_wait: call.no_wait,
                 };
                 let ran = here(&how, tree, deadline, false);
                 report(at, &row.call, &ran, seconds_of(begun.elapsed()), tree);
@@ -7820,5 +8133,120 @@ mod tests {
         names.end(OUT);
         names.end(ERR);
         assert_eq!(names.of(1), Some(vec![]));
+    }
+
+    #[test]
+    fn command_scope_and_verify_ready_in_log_cases() {
+        let s = |xs: &[&str]| xs.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>();
+        assert_eq!(command_scope(&s(&["./check"])), "full");
+        assert_eq!(command_scope(&s(&["./check", "all"])), "full");
+        assert_eq!(command_scope(&s(&["./check", "test"])), "full");
+        assert_eq!(
+            command_scope(&s(&["./check", "python", "--jobs", "4"])),
+            "resolved"
+        );
+        assert_eq!(command_scope(&s(&["./check", "lint"])), "resolved");
+        assert_eq!(
+            command_scope(&s(&["./check", "test", "--shard", "check"])),
+            "filtered"
+        );
+        assert_eq!(
+            command_scope(&s(&["cargo", "test", "-p", "ap", "--lib"])),
+            "filtered"
+        );
+
+        let repo = "park-kyungchan/lifecycle-platform";
+        let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let other = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let legacy =
+            json!({"repository": repo, "head": head, "scope": "full", "exit": 0}).to_string();
+        assert_eq!(
+            verify_ready_in_log(&legacy, repo, head),
+            Err("no_clean_passing_check")
+        );
+        let dirty =
+            json!({"repository": repo, "head": head, "dirty": true, "scope": "full", "exit": 0})
+                .to_string();
+        assert_eq!(
+            verify_ready_in_log(&dirty, repo, head),
+            Err("no_clean_passing_check")
+        );
+        let filtered = json!({"repository": repo, "head": head, "dirty": false, "scope": "filtered", "exit": 0}).to_string();
+        assert_eq!(
+            verify_ready_in_log(&filtered, repo, head),
+            Err("no_clean_passing_check")
+        );
+        let bad_hr = json!({"repository": repo, "head": head, "head_reported": 123, "dirty": false, "scope": "full", "exit": 0}).to_string();
+        assert_eq!(
+            verify_ready_in_log(&bad_hr, repo, head),
+            Err("no_clean_passing_check")
+        );
+        let mismatch = json!({"repository": repo, "head": head, "head_reported": other, "dirty": false, "scope": "full", "exit": 0}).to_string();
+        assert_eq!(
+            verify_ready_in_log(&mismatch, repo, head),
+            Err("no_clean_passing_check")
+        );
+        let resolved = json!({"repository": repo, "head": head, "dirty": false, "scope": "resolved", "exit": 0}).to_string();
+        assert_eq!(verify_ready_in_log(&resolved, repo, head), Ok("resolved"));
+        let full = json!({"repository": repo, "head": head, "head_reported": head, "dirty": false, "scope": "full", "exit": 0}).to_string();
+        assert_eq!(
+            verify_ready_in_log(&format!("{resolved}\n{full}"), repo, head),
+            Ok("full")
+        );
+    }
+
+    #[test]
+    fn capture_provenance_leaves_index_untouched() {
+        let dir = std::env::temp_dir().join(format!("ap-check-prov-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let run_git = |args: &[&str]| {
+            let st = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@example.com")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@example.com")
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        run_git(&["init", "-q"]);
+        fs::write(dir.join("a.txt"), "one\n").unwrap();
+        run_git(&["add", "a.txt"]);
+        run_git(&["commit", "-q", "-m", "init"]);
+        let ctx = Ctx::own();
+        let (dirty0, tree0) = capture_provenance(&ctx, dir.to_str().unwrap());
+        assert_eq!((dirty0, tree0), (false, None));
+        let idx_before = fs::read(dir.join(".git/index")).unwrap();
+        // Hidden untracked files config must not hide dirty worktrees from provenance.
+        run_git(&["config", "status.showUntrackedFiles", "no"]);
+        fs::write(dir.join("untracked.txt"), "two\n").unwrap();
+        let (dirty1, tree1) = capture_provenance(&ctx, dir.to_str().unwrap());
+        assert!(dirty1);
+        assert!(tree1.as_deref().is_some_and(is_hex));
+        let idx_after = fs::read(dir.join(".git/index")).unwrap();
+        assert_eq!(idx_before, idx_after, "real .git/index must stay untouched");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_wait_lock_contention_returns_75_and_lock_busy() {
+        let dir = std::env::temp_dir().join(format!("ap-check-lock75-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let lock_path = dir.join("build.lock");
+        let held = File::create(&lock_path).unwrap();
+        rustix::fs::flock(&held, rustix::fs::FlockOperation::LockExclusive).unwrap();
+        let err = try_lock_no_wait(lock_path.to_str().unwrap()).unwrap_err();
+        assert_eq!(err.exit, 75);
+        assert!(!err.started);
+        assert_eq!(err.lock_wait, Some(0.0));
+        assert_eq!(err.reason_override, Some("lock_busy"));
+        drop(held);
+        assert!(try_lock_no_wait(lock_path.to_str().unwrap()).is_ok());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
