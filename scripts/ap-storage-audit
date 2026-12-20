@@ -32,7 +32,13 @@ import subprocess
 import sys
 from pathlib import Path
 
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+import ap_storage_denylist  # noqa: E402
+
 DEFAULT_WORK_ROOT = "/root/workspace/work"
+DEFAULT_HOMES_ROOT = "/root/.claude/homes"
 DEFAULT_TMP_ROOT = "/tmp"
 DEFAULT_ARCHIVE_STATE = "/var/lib/agent-platform/archive"
 DEFAULT_ONT_V2_ROOT = "/var/lib/ontology-platform/ont/v2"
@@ -577,7 +583,8 @@ def _parse_worktree_porcelain(out_wl: str, target_wp: str):
     return False, False
 
 
-def audit_worktrees(work_root: str, refs, store_excluded, store_effects, unresolved_holds, store_err, proc_err) -> list:
+def audit_worktrees(work_root: str, refs, store_excluded, store_effects, unresolved_holds, store_err, proc_err,
+                    protected_state=None, protected_err=None) -> list:
     results = []
     if not os.path.isdir(work_root):
         return results
@@ -611,6 +618,17 @@ def audit_worktrees(work_root: str, refs, store_excluded, store_effects, unresol
                 "reason": None,
                 "owner_review_cmd": None,
             }
+            # Short-circuit protected-worktrees.json and holds FIRST (zero git calls).
+            if protected_err:
+                item["classification"] = "protected_manifest_unreadable"
+                item["reason"] = protected_err
+                results.append(item)
+                continue
+            if protected_state is not None and ap_storage_denylist.is_worktree_manifest_protected(wp, protected_state):
+                item["classification"] = "protected_worktree_manifest"
+                item["reason"] = "protected_worktrees_manifest"
+                results.append(item)
+                continue
             if store_err:
                 item["classification"] = "protected_store_unreadable"
                 item["reason"] = store_err
@@ -1143,10 +1161,108 @@ def audit_deferred_work58_candidates(ont_v2_root: str, pg_dumps_root: str, now_n
     return candidates
 
 
+def audit_homes_hardlinks(homes_root: str, now_ns: int, days: int = 7) -> dict:
+    """Strictly read-only hardlink inventory under `<homes_root>/*/projects` separating `st_nlink == 1`
+    vs `st_nlink > 1` files and bytes older than `days` (Wave 19A R13 audit)."""
+    cutoff_ns = now_ns - days * 86400 * 10**9
+    res = {
+        "root": homes_root,
+        "days": days,
+        "status": "ok",
+        "single_link_files": 0,
+        "single_link_bytes": 0,
+        "hardlink_files": 0,
+        "hardlink_bytes": 0,
+        "clean_sessions": 0,
+        "hardlinked_sessions": 0,
+        "note": "Read-only hardlink audit (0 B deleted; st_nlink > 1 sessions excluded under R13).",
+    }
+    if not os.path.isdir(homes_root) or os.path.islink(homes_root):
+        res["status"] = "missing"
+        return res
+    try:
+        homes = sorted(os.scandir(homes_root), key=lambda e: e.name)
+    except OSError:
+        res["status"] = "unreadable"
+        return res
+    for home in homes:
+        if not home.is_dir(follow_symlinks=False):
+            continue
+        proj_root = os.path.join(home.path, "projects")
+        if not os.path.isdir(proj_root) or os.path.islink(proj_root):
+            continue
+        try:
+            projs = sorted(os.scandir(proj_root), key=lambda e: e.name)
+        except OSError:
+            continue
+        for proj in projs:
+            if not proj.is_dir(follow_symlinks=False):
+                continue
+            try:
+                entries = sorted(os.scandir(proj.path), key=lambda e: e.name)
+            except OSError:
+                continue
+            for e in entries:
+                if not e.name.endswith(".jsonl") or len(e.name) <= len(".jsonl"):
+                    continue
+                if not e.is_file(follow_symlinks=False):
+                    continue
+                try:
+                    st = e.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if st.st_mtime_ns >= cutoff_ns:
+                    continue
+                sfiles = [(st.st_size, st.st_nlink)]
+                sdir = os.path.join(proj.path, e.name[: -len(".jsonl")])
+                fresh = False
+                if os.path.isdir(sdir) and not os.path.islink(sdir):
+                    stack = [sdir]
+                    while stack and not fresh:
+                        cur = stack.pop()
+                        try:
+                            kids = list(os.scandir(cur))
+                        except OSError:
+                            fresh = True
+                            break
+                        for k in kids:
+                            try:
+                                kst = k.stat(follow_symlinks=False)
+                            except OSError:
+                                fresh = True
+                                break
+                            if stat.S_ISLNK(kst.st_mode):
+                                continue
+                            if stat.S_ISDIR(kst.st_mode):
+                                stack.append(k.path)
+                            elif stat.S_ISREG(kst.st_mode):
+                                if kst.st_mtime_ns >= cutoff_ns:
+                                    fresh = True
+                                    break
+                                sfiles.append((kst.st_size, kst.st_nlink))
+                if fresh:
+                    continue
+                has_hl = any(nl > 1 for _, nl in sfiles)
+                if has_hl:
+                    res["hardlinked_sessions"] += 1
+                else:
+                    res["clean_sessions"] += 1
+                for sz, nl in sfiles:
+                    if nl > 1:
+                        res["hardlink_files"] += 1
+                        res["hardlink_bytes"] += sz
+                    else:
+                        res["single_link_files"] += 1
+                        res["single_link_bytes"] += sz
+    return res
+
+
 def parse_args(argv):
     p = argparse.ArgumentParser(add_help=True)
     p.add_argument("--json", action="store_true", help="Emit JSON output")
     p.add_argument("--work-root", default=DEFAULT_WORK_ROOT)
+    p.add_argument("--homes-root", default=DEFAULT_HOMES_ROOT)
+    p.add_argument("--protected-manifest", default=None)
     p.add_argument("--tmp-root", default=DEFAULT_TMP_ROOT)
     p.add_argument("--archive-state", default=os.environ.get("AP_ARCHIVE_STATE", DEFAULT_ARCHIVE_STATE))
     p.add_argument("--ont-v2-root", default=DEFAULT_ONT_V2_ROOT)
@@ -1167,15 +1283,29 @@ def main(argv):
     else:
         store_excluded, store_effects, unresolved_holds, store_err = _read_store_exclusions()
 
+    manifest_path = args.protected_manifest or os.environ.get("AP_PROTECTED_WORKTREES") or ap_storage_denylist.DEFAULT_PROTECTED_MANIFEST
+    protected_state, protected_err = None, None
+    if args.protected_manifest or os.environ.get("AP_PROTECTED_WORKTREES") or os.path.lexists(manifest_path):
+        try:
+            protected_state = ap_storage_denylist.build_protected_state(
+                manifest_path=manifest_path, work_root=args.work_root, require_manifest=True,
+            )
+        except ap_storage_denylist.ProtectedDenylistError as exc:
+            protected_err = exc.code
+
     report = {
         "schema_version": 1,
         "at": now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "mode": "read_only_audit",
         "autonomous_reclamation_bytes": 0,
-        "worktrees": audit_worktrees(args.work_root, refs, store_excluded, store_effects, unresolved_holds, store_err, proc_err),
+        "worktrees": audit_worktrees(
+            args.work_root, refs, store_excluded, store_effects, unresolved_holds, store_err, proc_err,
+            protected_state=protected_state, protected_err=protected_err,
+        ),
         "tmp_dirs": audit_tmp_dirs(args.tmp_root, refs, proc_err, now_ns),
         "docker": {"status": "skipped", "error": None, "volumes": []} if args.skip_docker else audit_docker_volumes(args.docker_socket),
         "archives": audit_archives(args.archive_state),
+        "hardlink_audit": audit_homes_hardlinks(args.homes_root, now_ns, days=7),
         "deferred_cold_candidates": audit_deferred_work58_candidates(args.ont_v2_root, args.pg_dumps_root, now_ns),
     }
     print(json.dumps(report, indent=2, sort_keys=True), flush=True)

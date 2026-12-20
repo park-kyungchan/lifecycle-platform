@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily Tier 3 rebuildable local hygiene at 04:15 UTC
+Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/specs/ap/hygiene.md
+
+[Timer]
+OnCalendar=*-*-* 04:15:00 UTC
+AccuracySec=1s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -202,7 +202,13 @@ class ApArchiveWave12Tests(unittest.TestCase):
         )
         os.chmod(fake_bin / "rclone", 0o755)
         (fake_bin / "gpg").write_text(
-            "#!/usr/bin/env python3\nimport sys\nsys.stdout.buffer.write(b'\\x85\\x01' + b'X'*4096); sys.stdout.buffer.flush()\n"
+            "#!/usr/bin/env python3\nimport sys\n"
+            "if '--list-packets' in sys.argv:\n"
+            "    sys.stdout.write('[GNUPG:] ENC_TO 330F0AEBAEE46756 1 0\\n'); sys.exit(2)\n"
+            "if '--version' in sys.argv:\n"
+            "    sys.stdout.write('gpg (GnuPG) 2.4.4-fake\\n'); sys.exit(0)\n"
+            "hdr = b'\\x85\\x00\\x0c\\x03\\x33\\x0f\\x0a\\xeb\\xae\\xe4\\x67\\x56\\x01\\x00\\x00\\xd2\\xe0\\x01'\n"
+            "sys.stdout.buffer.write(hdr + b'X'*4096); sys.stdout.buffer.flush()\n"
         )
         os.chmod(fake_bin / "gpg", 0o755)
         (fake_bin / "gpgconf").write_text("#!/bin/sh\nexit 0\n")
@@ -296,8 +302,8 @@ class ApArchiveWave12Tests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "unsafe_hardlink")
         rows, metas = self.mod.read_session([(str(a), 3)], cutoff_ns, strict_hardlinks=False, root_mount=rm)
         self.assertEqual(len(rows), 1)
-        # F11: manifest row keeps exact pre-Wave-12 format
-        self.assertEqual(set(rows[0].keys()), {"path", "size", "mtime_ns", "sha256"})
+        # Wave 19A (R13/R43): manifest rows include st_ino and ctime_ns for delta & swap detection.
+        self.assertEqual(set(rows[0].keys()), {"path", "size", "mtime_ns", "st_ino", "ctime_ns", "sha256"})
         self.assertEqual(metas[rows[0]["path"]]["st_nlink"], 2)
 
     # Dedup requires stable_stream == True (or restorable), exact remote, recipient_sha256, remote_id, md5, size

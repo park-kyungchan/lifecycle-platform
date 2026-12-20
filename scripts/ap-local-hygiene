@@ -1,0 +1,841 @@
+#!/usr/bin/env python3
+"""Tier 3 rebuildable local hygiene runner (specs/ap/hygiene.md).
+
+Wave 19A (High-Tier, Zero-DDL):
+- Defaults strictly to `--dry-run`; pass `--enforce` explicitly to delete.
+- Never calls `rclone` or touches remote storage (R38).
+- Imports shared `ap_storage_denylist` (fail-closed if `/etc/agent-platform/protected-worktrees.json`
+  is missing, unreadable, symlinked, or malformed).
+- `/tmp` allowlist: direct children matching `^tmp\\.[A-Za-z0-9]{6,16}$` or `^ap-check\\.[A-Za-z0-9._-]{4,32}$`:
+  - `/tmp` sticky bit (`01777`) verified and `(st_dev, mnt_id)` anchored.
+  - Explicit exclusions: `^corpus-build-v2-.*`, `^systemd-private-.*`, symlinks, sockets, FIFOs, mountpoints.
+  - Whole-tree BOTH `mtime` AND `ctime` strictly older than `24h`.
+  - MF-4: skips ANY candidate tree containing `.git` anywhere (file or dir, reason `contains_git`).
+  - MF-4: scans `/proc/<pid>/{cmdline,environ,cwd,fd,map_files}` matching `(st_dev, st_ino)` for
+    `cwd`/`fd`/`map_files` and NUL-split path references for `cmdline`/`environ`; treats `EACCES`/`EPERM`
+    as fail-closed skip (`proc_eacces`), ignoring ONLY `ESRCH`/`ENOENT`.
+  - Probes `/proc/locks` read-only for `/var/lib/agent-platform/build.lock` `(st_dev, st_ino)` for
+    `ap-check.*` (NEVER `flock`!).
+- Package caches (`>7d`):
+  - `_npx` is COMPLETELY EXCLUDED from Wave 19.
+  - `.bun/install/cache`: deletes ONLY whole package directories where ALL files are `>7d` (mtime & ctime)
+    AND `st_nlink == 1`, zero `/proc` hits, and shared denylist passes right before unlink.
+  - npm cache: dry-run measures `_cacache` (`>7d`, `st_nlink == 1`) read-only; enforce invokes `npm cache verify`
+    (never raw-unlinking partial cacache entries).
+- Publishes atomic metadata-only `hygiene-last.json` (mode `0644`, zero raw paths/filenames/PII) AND
+  records a run summary via `work@58` `record_service_pass` (`ap-local-hygiene.service`, host `local`).
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import errno
+import fcntl
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import time
+import uuid
+
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+import ap_storage_denylist  # noqa: E402
+
+DEFAULT_STATE = "/var/lib/agent-platform/archive"
+DEFAULT_TMP_ROOT = "/tmp"
+DEFAULT_BUILD_LOCK = "/var/lib/agent-platform/build.lock"
+DEFAULT_PROC = "/proc"
+DEFAULT_BUN_CACHES = (
+    "/root/.bun/install/cache",
+    "/root/.agy-accounts/a/.bun/install/cache",
+    "/root/.agy-accounts/b/.bun/install/cache",
+)
+DEFAULT_NPM_CACACHES = (
+    "/root/.npm/_cacache",
+    "/root/.agy-accounts/a/.npm/_cacache",
+)
+
+HYGIENE_LOCK_NAME = "hygiene.lock"
+HYGIENE_STATUS_NAME = "hygiene-last.json"
+TMP_ALLOW_RE = re.compile(r"^(?:tmp\.[A-Za-z0-9]{6,16}|ap-check\.[A-Za-z0-9._-]{4,32})\Z")
+TMP_DENY_RE = re.compile(r"^(?:corpus-build-v2-.*|systemd-private-.*)\Z")
+TMP_MAX_AGE_SECONDS = 24 * 3600
+CACHE_MAX_AGE_SECONDS = 7 * 24 * 3600
+SERVICE_UNIT = "ap-local-hygiene.service"
+HOST_KEY = "local"
+NEXT_DUE_SECONDS = 36 * 3600
+
+
+def dumps(obj) -> str:
+    return json.dumps(obj, separators=(",", ":"))
+
+
+def utc_now_dt() -> dt.datetime:
+    return dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+
+
+def utc_str(t: dt.datetime) -> str:
+    return t.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_now_override() -> dt.datetime:
+    raw = os.environ.get("AP_HYGIENE_NOW", "")
+    if not raw:
+        return utc_now_dt()
+    m = re.fullmatch(r"(\d{4}-\d{2}-\d{2})[Tt](\d{2}:\d{2}:\d{2})(?:\.\d+)?(?:[Zz]|\+00:00)", raw)
+    if not m:
+        raise ValueError("invalid AP_HYGIENE_NOW")
+    return dt.datetime.fromisoformat(f"{m.group(1)}T{m.group(2)}+00:00")
+
+
+def _acquire_hygiene_lock(state_dir: str) -> tuple[int | None, int | None, bool]:
+    if not os.path.isdir(state_dir):
+        os.makedirs(state_dir, mode=0o700, exist_ok=True)
+        os.chmod(state_dir, 0o700)
+    chain = ap_storage_denylist.walk_dir_chain_nofollow(state_dir, allow_missing=False)
+    assert chain is not None
+    dir_fd, _, _ = chain
+    try:
+        lock_fd = os.open(HYGIENE_LOCK_NAME, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dir_fd)
+    except BaseException:
+        os.close(dir_fd)
+        raise
+    try:
+        st = os.fstat(lock_fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid():
+            os.close(lock_fd)
+            os.close(dir_fd)
+            raise PermissionError("hygiene.lock invalid")
+        os.fchmod(lock_fd, 0o600)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return dir_fd, lock_fd, True
+    except OSError as exc:
+        os.close(lock_fd)
+        os.close(dir_fd)
+        if exc.errno in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES):
+            return None, None, False
+        raise
+
+
+def write_status_atomic(dir_fd: int, status_obj: dict) -> None:
+    tmp_name = f".{HYGIENE_STATUS_NAME}.tmp.{os.getpid()}"
+    data = (dumps(status_obj) + "\n").encode("utf-8")
+    try:
+        os.unlink(tmp_name, dir_fd=dir_fd)
+    except FileNotFoundError:
+        pass
+    fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644, dir_fd=dir_fd)
+    try:
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+        os.fchmod(fd, 0o644)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp_name, HYGIENE_STATUS_NAME, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    os.fsync(dir_fd)
+
+
+def probe_build_lock_readonly(build_lock_path: str, proc_base: str = DEFAULT_PROC) -> tuple[bool, str | None]:
+    """Read-only `/proc/locks` check for `build.lock` `(st_dev, st_ino)`. NEVER calls `flock`.
+    Returns `(is_busy, reason_code)` — fails closed `(True, 'build_busy')` on unreadable `/proc/locks`.
+    """
+    try:
+        lst = os.lstat(build_lock_path)
+    except FileNotFoundError:
+        return False, None
+    except OSError:
+        return True, "build_busy"
+    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+        return True, "build_busy"
+    target_major = os.major(lst.st_dev)
+    target_minor = os.minor(lst.st_dev)
+    target_ino = lst.st_ino
+    locks_path = os.path.join(proc_base, "locks")
+    try:
+        with open(locks_path, "r", encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return True, "build_busy"
+    for line in text.splitlines():
+        parts = line.split()
+        # Format: 1: FLOCK ADVISORY WRITE 12345 08:01:123456 0 EOF
+        if len(parts) < 6:
+            continue
+        dev_ino = parts[5].split(":")
+        if len(dev_ino) != 3:
+            continue
+        try:
+            maj = int(dev_ino[0], 16)
+            mnr = int(dev_ino[1], 16)
+            ino = int(dev_ino[2])
+        except ValueError:
+            continue
+        if maj == target_major and mnr == target_minor and ino == target_ino:
+            return True, "build_busy"
+    return False, None
+
+
+def collect_proc_snapshot(proc_base: str = DEFAULT_PROC) -> tuple[set[tuple[int, int]], list[bytes], str | None]:
+    """Collect live `(st_dev, st_ino)` refs from `cwd`/`fd`/`map_files` and NUL-split tokens from
+    `cmdline`/`environ`.
+
+    MF-4 fail-closed rule:
+    - Ignore ONLY `FileNotFoundError` (`ENOENT`) and `ProcessLookupError` (`ESRCH`).
+    - Any `PermissionError` (`EACCES`/`EPERM`) or other `OSError` returns `(inodes, tokens, 'proc_eacces')`
+      so callers skip deletion fail-closed.
+    """
+    inodes: set[tuple[int, int]] = set()
+    tokens: list[bytes] = []
+    my_pid = str(os.getpid())
+    try:
+        pids = [n for n in os.listdir(proc_base) if n.isdigit() and n != my_pid]
+    except OSError:
+        return inodes, tokens, "proc_eacces"
+
+    for pid in pids:
+        pdir = os.path.join(proc_base, pid)
+        # cmdline & environ (NUL-split byte strings)
+        for fname in ("cmdline", "environ"):
+            fpath = os.path.join(pdir, fname)
+            try:
+                with open(fpath, "rb") as f:
+                    raw = f.read()
+                if raw:
+                    tokens.extend(t for t in raw.split(b"\0") if t)
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            except PermissionError:
+                return inodes, tokens, "proc_eacces"
+            except OSError as exc:
+                if exc.errno in (errno.ENOENT, errno.ESRCH):
+                    continue
+                return inodes, tokens, "proc_eacces"
+
+        # cwd
+        try:
+            st = os.stat(os.path.join(pdir, "cwd"))
+            inodes.add((st.st_dev, st.st_ino))
+        except (FileNotFoundError, ProcessLookupError):
+            pass
+        except PermissionError:
+            return inodes, tokens, "proc_eacces"
+        except OSError as exc:
+            if exc.errno not in (errno.ENOENT, errno.ESRCH):
+                return inodes, tokens, "proc_eacces"
+
+        # fd and map_files
+        for sub in ("fd", "map_files"):
+            sdir = os.path.join(pdir, sub)
+            try:
+                names = os.listdir(sdir)
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            except PermissionError:
+                return inodes, tokens, "proc_eacces"
+            except OSError as exc:
+                if exc.errno in (errno.ENOENT, errno.ESRCH):
+                    continue
+                return inodes, tokens, "proc_eacces"
+            for name in names:
+                ep = os.path.join(sdir, name)
+                try:
+                    st = os.stat(ep)
+                    inodes.add((st.st_dev, st.st_ino))
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+                except PermissionError:
+                    return inodes, tokens, "proc_eacces"
+                except OSError as exc:
+                    if exc.errno not in (errno.ENOENT, errno.ESRCH):
+                        return inodes, tokens, "proc_eacces"
+    return inodes, tokens, None
+
+
+def _path_mentioned_in_tokens(abs_path: str, tokens: list[bytes]) -> bool:
+    needle = os.path.normpath(abs_path).encode("utf-8", errors="surrogateescape")
+    needle_slash = needle + b"/"
+    for tok in tokens:
+        if needle in tok or needle_slash in tok:
+            return True
+    return False
+
+
+def _inspect_tree_nofollow(
+    dir_path: str,
+    expected_mount: tuple[int, int],
+    cutoff_ns: int,
+    proc_inodes: set[tuple[int, int]],
+    require_single_link: bool = False,
+    forbid_git: bool = True,
+) -> tuple[bool, str | None, list[str], list[str], int]:
+    """Walk `dir_path` using `O_NOFOLLOW | O_DIRECTORY` verifying mount parity, age (`mtime` & `ctime`),
+    optional `.git` absence (MF-4), optional `st_nlink == 1`, and `/proc` `(st_dev, st_ino)` safety.
+
+    Returns `(eligible, skip_reason, file_paths, dir_paths_deepest_first, logical_bytes)`.
+    """
+    chain = ap_storage_denylist.walk_dir_chain_nofollow(dir_path, allow_missing=False)
+    assert chain is not None
+    root_fd, _, root_mnt = chain
+    try:
+        rst = os.fstat(root_fd)
+        if (rst.st_dev, root_mnt) != expected_mount:
+            return False, "mount_boundary_crossed", [], [], 0
+        if (rst.st_dev, rst.st_ino) in proc_inodes:
+            return False, "proc_in_use", [], [], 0
+        if rst.st_mtime_ns >= cutoff_ns or rst.st_ctime_ns >= cutoff_ns:
+            return False, "too_recent", [], [], 0
+    finally:
+        os.close(root_fd)
+
+    files: list[str] = []
+    dirs: list[str] = []
+    total_bytes = 0
+    stack: list[tuple[str, int]] = [(dir_path, 0)]
+    visited_order: list[str] = []
+
+    while stack:
+        cur, _ = stack.pop()
+        visited_order.append(cur)
+        try:
+            cur_fd = os.open(cur, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except OSError:
+            return False, "unreadable", [], [], 0
+        try:
+            cst = os.fstat(cur_fd)
+            cmnt = ap_storage_denylist.fd_mount_id(cur_fd)
+            if (cst.st_dev, cmnt) != expected_mount:
+                return False, "mount_boundary_crossed", [], [], 0
+            if (cst.st_dev, cst.st_ino) in proc_inodes:
+                return False, "proc_in_use", [], [], 0
+            if cst.st_mtime_ns >= cutoff_ns or cst.st_ctime_ns >= cutoff_ns:
+                return False, "too_recent", [], [], 0
+            with os.scandir(cur_fd) as it:
+                names = [e.name for e in it]
+            for name in names:
+                if forbid_git and name == ".git":
+                    return False, "contains_git", [], [], 0
+                if name == "_npx":
+                    return False, "protected_npx", [], [], 0
+                try:
+                    est = os.stat(name, dir_fd=cur_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    return False, "unreadable", [], [], 0
+                full = os.path.join(cur, name)
+                if est.st_dev != expected_mount[0]:
+                    return False, "mount_boundary_crossed", [], [], 0
+                if (est.st_dev, est.st_ino) in proc_inodes:
+                    return False, "proc_in_use", [], [], 0
+                if stat.S_ISLNK(est.st_mode):
+                    # Symlinks inside /tmp trees are unlinked only if tree passes; never followed.
+                    if forbid_git and est.st_mtime_ns >= cutoff_ns:
+                        return False, "too_recent", [], [], 0
+                    if require_single_link:
+                        return False, "symlink_in_cache", [], [], 0
+                    files.append(full)
+                    continue
+                if stat.S_ISDIR(est.st_mode):
+                    stack.append((full, 0))
+                elif stat.S_ISREG(est.st_mode):
+                    if est.st_mtime_ns >= cutoff_ns or est.st_ctime_ns >= cutoff_ns:
+                        return False, "too_recent", [], [], 0
+                    if require_single_link and est.st_nlink > 1:
+                        return False, "hardlink_in_cache", [], [], 0
+                    files.append(full)
+                    total_bytes += est.st_size
+                else:
+                    # Socket, FIFO, device node inside candidate -> skip whole dir.
+                    return False, "special_file", [], [], 0
+        except ap_storage_denylist.ProtectedDenylistError:
+            return False, "mount_root_unverified", [], [], 0
+        finally:
+            os.close(cur_fd)
+
+    dirs = list(reversed(visited_order))
+    return True, None, files, dirs, total_bytes
+
+
+def _unlink_tree_safe(files: list[str], dirs: list[str], pstate: ap_storage_denylist.ProtectedState) -> tuple[int, int, str | None]:
+    """Delete files and empty dirs deepest-first via `O_NOFOLLOW | O_DIRECTORY`, checking shared denylist
+    right before every unlink/rmdir."""
+    deleted_files = 0
+    bytes_freed = 0
+    for fpath in files:
+        try:
+            ap_storage_denylist.assert_not_protected(fpath, pstate)
+        except ap_storage_denylist.ProtectedDenylistError as exc:
+            return deleted_files, bytes_freed, exc.code
+        parent = os.path.dirname(fpath)
+        name = os.path.basename(fpath)
+        try:
+            chain = ap_storage_denylist.walk_dir_chain_nofollow(parent, allow_missing=False)
+            assert chain is not None
+            pfd, _, _ = chain
+        except ap_storage_denylist.ProtectedDenylistError as exc:
+            return deleted_files, bytes_freed, exc.code
+        try:
+            st = os.stat(name, dir_fd=pfd, follow_symlinks=False)
+            sz = st.st_size if stat.S_ISREG(st.st_mode) else 0
+            os.unlink(name, dir_fd=pfd)
+            deleted_files += 1
+            bytes_freed += sz
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return deleted_files, bytes_freed, "delete_failed"
+        finally:
+            os.close(pfd)
+    for dpath in dirs:
+        try:
+            ap_storage_denylist.assert_not_protected(dpath, pstate)
+        except ap_storage_denylist.ProtectedDenylistError as exc:
+            return deleted_files, bytes_freed, exc.code
+        parent = os.path.dirname(dpath)
+        name = os.path.basename(dpath)
+        try:
+            chain = ap_storage_denylist.walk_dir_chain_nofollow(parent, allow_missing=False)
+            assert chain is not None
+            pfd, _, _ = chain
+        except ap_storage_denylist.ProtectedDenylistError as exc:
+            return deleted_files, bytes_freed, exc.code
+        try:
+            os.rmdir(name, dir_fd=pfd)
+        except (FileNotFoundError, OSError):
+            pass
+        finally:
+            os.close(pfd)
+    return deleted_files, bytes_freed, None
+
+
+def _bump(reasons: dict[str, int], reason: str) -> None:
+    reasons[reason] = reasons.get(reason, 0) + 1
+
+
+def run_tmp_hygiene(
+    tmp_root: str,
+    now_ns: int,
+    proc_inodes: set[tuple[int, int]],
+    proc_tokens: list[bytes],
+    proc_err: str | None,
+    build_lock_path: str,
+    proc_base: str,
+    pstate: ap_storage_denylist.ProtectedState,
+    enforce: bool,
+    allow_non_sticky: bool = False,
+) -> dict:
+    res = {
+        "candidates": 0,
+        "eligible_dirs": 0,
+        "eligible_bytes": 0,
+        "deleted_dirs": 0,
+        "deleted_files": 0,
+        "bytes_freed": 0,
+        "skipped_reasons": {},
+    }
+    if not os.path.isdir(tmp_root) or os.path.islink(tmp_root):
+        _bump(res["skipped_reasons"], "tmp_root_invalid")
+        return res
+    try:
+        chain = ap_storage_denylist.walk_dir_chain_nofollow(tmp_root, allow_missing=False)
+        assert chain is not None
+        tfd, _, tmnt = chain
+    except ap_storage_denylist.ProtectedDenylistError:
+        _bump(res["skipped_reasons"], "tmp_root_invalid")
+        return res
+    try:
+        tst = os.fstat(tfd)
+        mode = stat.S_IMODE(tst.st_mode)
+        if not allow_non_sticky and (mode & stat.S_ISVTX) == 0:
+            _bump(res["skipped_reasons"], "tmp_not_sticky")
+            return res
+        tmp_mount = (tst.st_dev, tmnt)
+        with os.scandir(tfd) as it:
+            entries = sorted(e.name for e in it)
+    finally:
+        os.close(tfd)
+
+    cutoff_ns = now_ns - TMP_MAX_AGE_SECONDS * 10**9
+    build_busy, _ = probe_build_lock_readonly(build_lock_path, proc_base=proc_base)
+
+    for name in entries:
+        if TMP_DENY_RE.match(name):
+            _bump(res["skipped_reasons"], "protected_tmp_denylist")
+            continue
+        if not TMP_ALLOW_RE.match(name):
+            continue
+        res["candidates"] += 1
+        full = os.path.join(tmp_root, name)
+        try:
+            st = os.lstat(full)
+        except OSError:
+            _bump(res["skipped_reasons"], "unreadable")
+            continue
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            _bump(res["skipped_reasons"], "not_regular_dir")
+            continue
+        if os.geteuid() == 0 and st.st_uid != 0:
+            _bump(res["skipped_reasons"], "non_root_owner")
+            continue
+        if ap_storage_denylist.is_protected(full, pstate):
+            _bump(res["skipped_reasons"], "protected_denylist")
+            continue
+        if proc_err is not None:
+            _bump(res["skipped_reasons"], proc_err)
+            continue
+        if name.startswith("ap-check.") and build_busy:
+            _bump(res["skipped_reasons"], "build_busy")
+            continue
+        if _path_mentioned_in_tokens(full, proc_tokens):
+            _bump(res["skipped_reasons"], "proc_referenced")
+            continue
+        eligible, reason, files, dirs, total_bytes = _inspect_tree_nofollow(
+            full, tmp_mount, cutoff_ns, proc_inodes,
+            require_single_link=False, forbid_git=True,
+        )
+        if not eligible:
+            _bump(res["skipped_reasons"], reason or "skipped")
+            continue
+        res["eligible_dirs"] += 1
+        res["eligible_bytes"] += total_bytes
+        if enforce:
+            df, bf, derr = _unlink_tree_safe(files, dirs, pstate)
+            res["deleted_files"] += df
+            res["bytes_freed"] += bf
+            if derr is None:
+                res["deleted_dirs"] += 1
+            else:
+                _bump(res["skipped_reasons"], derr)
+    return res
+
+
+def run_bun_cache_hygiene(
+    cache_roots: list[str],
+    now_ns: int,
+    proc_inodes: set[tuple[int, int]],
+    proc_tokens: list[bytes],
+    proc_err: str | None,
+    pstate: ap_storage_denylist.ProtectedState,
+    enforce: bool,
+) -> dict:
+    """Whole package-dir hygiene for `.bun/install/cache` (`>7d`, ALL files `st_nlink == 1`, zero `_npx`)."""
+    res = {
+        "roots_present": 0,
+        "eligible_pkgs": 0,
+        "eligible_bytes": 0,
+        "deleted_pkgs": 0,
+        "deleted_files": 0,
+        "bytes_freed": 0,
+        "skipped_reasons": {},
+    }
+    cutoff_ns = now_ns - CACHE_MAX_AGE_SECONDS * 10**9
+    for root in cache_roots:
+        if "_npx" in root.split("/"):
+            _bump(res["skipped_reasons"], "protected_npx")
+            continue
+        if not os.path.isdir(root) or os.path.islink(root):
+            continue
+        res["roots_present"] += 1
+        try:
+            chain = ap_storage_denylist.walk_dir_chain_nofollow(root, allow_missing=False)
+            assert chain is not None
+            rfd, _, rmnt = chain
+        except ap_storage_denylist.ProtectedDenylistError:
+            _bump(res["skipped_reasons"], "cache_root_invalid")
+            continue
+        try:
+            rst = os.fstat(rfd)
+            root_mount = (rst.st_dev, rmnt)
+            with os.scandir(rfd) as it:
+                pkg_names = sorted(e.name for e in it)
+        finally:
+            os.close(rfd)
+        if proc_err is not None:
+            _bump(res["skipped_reasons"], proc_err)
+            continue
+        if _path_mentioned_in_tokens(root, proc_tokens):
+            _bump(res["skipped_reasons"], "proc_referenced")
+            continue
+        for pname in pkg_names:
+            if pname == "_npx":
+                _bump(res["skipped_reasons"], "protected_npx")
+                continue
+            pkg_path = os.path.join(root, pname)
+            try:
+                pst = os.lstat(pkg_path)
+            except OSError:
+                continue
+            if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode):
+                continue
+            if ap_storage_denylist.is_protected(pkg_path, pstate):
+                _bump(res["skipped_reasons"], "protected_denylist")
+                continue
+            eligible, reason, files, dirs, total_bytes = _inspect_tree_nofollow(
+                pkg_path, root_mount, cutoff_ns, proc_inodes,
+                require_single_link=True, forbid_git=True,
+            )
+            if not eligible:
+                _bump(res["skipped_reasons"], reason or "skipped")
+                continue
+            res["eligible_pkgs"] += 1
+            res["eligible_bytes"] += total_bytes
+            if enforce:
+                df, bf, derr = _unlink_tree_safe(files, dirs, pstate)
+                res["deleted_files"] += df
+                res["bytes_freed"] += bf
+                if derr is None:
+                    res["deleted_pkgs"] += 1
+                else:
+                    _bump(res["skipped_reasons"], derr)
+    return res
+
+
+def run_npm_cache_hygiene(cache_roots: list[str], now_ns: int, enforce: bool) -> dict:
+    """Read-only measurement in dry-run; `npm cache verify` in enforce (never raw-unlinks `_cacache` or `_npx`)."""
+    res = {
+        "roots_present": 0,
+        "measured_gt7d_single_link_bytes": 0,
+        "verify_runs": 0,
+        "verify_errors": 0,
+        "skipped_reasons": {},
+    }
+    cutoff_ns = now_ns - CACHE_MAX_AGE_SECONDS * 10**9
+    for root in cache_roots:
+        if "_npx" in root.split("/"):
+            _bump(res["skipped_reasons"], "protected_npx")
+            continue
+        if not os.path.isdir(root) or os.path.islink(root):
+            continue
+        res["roots_present"] += 1
+        # Measure gt7d st_nlink==1 read-only.
+        stack = [root]
+        while stack:
+            cur = stack.pop()
+            try:
+                with os.scandir(cur) as it:
+                    kids = list(it)
+            except OSError:
+                continue
+            for k in kids:
+                if k.name == "_npx":
+                    continue
+                try:
+                    st = k.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(st.st_mode):
+                    continue
+                if stat.S_ISDIR(st.st_mode):
+                    stack.append(k.path)
+                elif stat.S_ISREG(st.st_mode):
+                    if st.st_nlink == 1 and st.st_mtime_ns < cutoff_ns and st.st_ctime_ns < cutoff_ns:
+                        res["measured_gt7d_single_link_bytes"] += st.st_size
+        if enforce:
+            npm_bin = shutil.which("npm")
+            if not npm_bin:
+                _bump(res["skipped_reasons"], "npm_missing")
+                continue
+            norm_root = os.path.normpath(root)
+            if os.path.basename(norm_root) != "_cacache":
+                _bump(res["skipped_reasons"], "npm_cache_root_invalid")
+                continue
+            # npm expects the parent dir (e.g. ~/.npm) and appends `_cacache` automatically (Opus PR R1 MF-2).
+            npm_cache_parent = os.path.dirname(norm_root)
+            try:
+                cp = subprocess.run(
+                    [npm_bin, "cache", "verify", "--cache", npm_cache_parent, "--logs-dir", "/tmp"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=120,
+                )
+                if cp.returncode == 0:
+                    res["verify_runs"] += 1
+                else:
+                    res["verify_errors"] += 1
+            except (OSError, subprocess.SubprocessError):
+                res["verify_errors"] += 1
+    return res
+
+
+def _should_record_store(state_dir: str) -> bool:
+    flag = os.environ.get("AP_HYGIENE_RECORD", "")
+    if flag == "1":
+        return True
+    if flag == "0":
+        return False
+    return os.path.abspath(state_dir) == os.path.abspath(DEFAULT_STATE)
+
+
+def record_service_pass(started_at: dt.datetime, ended_at: dt.datetime, mode: str, summary: dict) -> tuple[bool, str | None]:
+    """Record Tier 3 run summary via existing `work@58` `record_service_pass` action (zero DDL)."""
+    members = []
+    for section_name, sec in (
+        ("tmp", summary["tmp"]),
+        ("bun_cache", summary["bun_cache"]),
+        ("npm_cache", summary["npm_cache"]),
+    ):
+        skipped = sec.get("skipped_reasons", {})
+        if section_name == "npm_cache" and sec.get("verify_errors", 0) > 0:
+            members.append({
+                "member": section_name,
+                "member_result": "failed",
+                "reason_code": "npm_verify_failed",
+                "detail": f"errors={sec['verify_errors']}",
+            })
+        else:
+            detail = f"mode={mode};bytes_freed={sec.get('bytes_freed', 0)};eligible={sec.get('eligible_bytes', sec.get('measured_gt7d_single_link_bytes', 0))}"
+            if skipped:
+                detail += f";skipped={sum(skipped.values())}"
+            members.append({
+                "member": section_name,
+                "member_result": "ok",
+                "reason_code": "",
+                "detail": detail[:200],
+            })
+    outcome = "failed" if any(m["member_result"] == "failed" for m in members) else "ok"
+    body = {
+        "action_type": "record_service_pass",
+        "request_id": f"hyg-{summary['run_id']}",
+        "agent": "ap-local-hygiene",
+        "session": "ap-local-hygiene",
+        "role": "watch",
+        "parameters": {
+            "service": SERVICE_UNIT,
+            "host": {"object_type": "host", "namespace": {"instance": "vps://palantirkc", "account": "root"}, "native_key": HOST_KEY},
+            "trigger": f"ap-local-hygiene:{mode}"[:200],
+            "started_at": utc_str(started_at),
+            "ended_at": utc_str(ended_at),
+            "next_due_by": utc_str(ended_at + dt.timedelta(seconds=NEXT_DUE_SECONDS)),
+            "outcome": outcome,
+            "members": members,
+        },
+    }
+    env = {k: v for k, v in os.environ.items() if k != "ONT_ROLE"}
+    env["ONT_ROLE"] = "watch"
+    ont_bin = os.environ.get("AP_HYGIENE_ONT_BIN") or "ont"
+    try:
+        cp = subprocess.run(
+            [ont_bin, "action", "apply", "--client", "ap-local-hygiene"],
+            input=dumps(body).encode("utf-8"),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            timeout=30,
+        )
+        ans = json.loads(cp.stdout.decode("utf-8", "replace"))
+        if isinstance(ans, dict) and ans.get("status") == "ok":
+            return True, None
+        code = ans.get("code") if isinstance(ans, dict) else None
+        return False, code if isinstance(code, str) else "store_record_failed"
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False, "store_record_failed"
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Tier 3 rebuildable local hygiene (dry-run default)")
+    mode_grp = p.add_mutually_exclusive_group()
+    mode_grp.add_argument("--dry-run", action="store_true", help="Measure eligible reclamation only (default)")
+    mode_grp.add_argument("--enforce", action="store_true", help="Delete verified eligible local rebuildables")
+    p.add_argument("--state", default=os.environ.get("AP_ARCHIVE_STATE", DEFAULT_STATE))
+    p.add_argument("--tmp-root", default=DEFAULT_TMP_ROOT)
+    p.add_argument("--proc-root", default=DEFAULT_PROC)
+    p.add_argument("--build-lock", default=os.environ.get("AP_BUILD_LOCK", DEFAULT_BUILD_LOCK))
+    p.add_argument("--protected-manifest", default=None)
+    p.add_argument("--bun-cache", action="append", default=None)
+    p.add_argument("--npm-cache", action="append", default=None)
+    p.add_argument("--allow-non-sticky-tmp", action="store_true", help=argparse.SUPPRESS)
+    return p.parse_args(argv)
+
+
+def main(argv: list[str]) -> int:
+    args = parse_args(argv)
+    enforce = bool(args.enforce)
+    mode = "enforce" if enforce else "dry_run"
+    started_at = _parse_now_override()
+    now_ns = int(started_at.timestamp()) * 10**9
+    run_id = uuid.uuid4().hex[:16]
+
+    try:
+        pstate = ap_storage_denylist.build_protected_state(
+            manifest_path=args.protected_manifest,
+            require_manifest=True,
+        )
+    except ap_storage_denylist.ProtectedDenylistError as exc:
+        print(dumps({"status": "refused", "error": {"code": exc.code}}), file=sys.stderr, flush=True)
+        return 2
+
+    try:
+        dir_fd, lock_fd, acquired = _acquire_hygiene_lock(os.path.abspath(args.state))
+    except (OSError, PermissionError, ap_storage_denylist.ProtectedDenylistError):
+        print(dumps({"status": "error", "error": {"code": "state_dir_invalid"}}), file=sys.stderr, flush=True)
+        return 1
+    if not acquired:
+        print(dumps({"status": "hygiene_busy", "run_id": run_id}), flush=True)
+        return 0
+
+    try:
+        proc_inodes, proc_tokens, proc_err = collect_proc_snapshot(args.proc_root)
+        bun_roots = args.bun_cache if args.bun_cache is not None else list(DEFAULT_BUN_CACHES)
+        npm_roots = args.npm_cache if args.npm_cache is not None else list(DEFAULT_NPM_CACACHES)
+
+        tmp_res = run_tmp_hygiene(
+            args.tmp_root, now_ns, proc_inodes, proc_tokens, proc_err,
+            args.build_lock, args.proc_root, pstate, enforce=enforce,
+            allow_non_sticky=bool(args.allow_non_sticky_tmp),
+        )
+        bun_res = run_bun_cache_hygiene(
+            bun_roots, now_ns, proc_inodes, proc_tokens, proc_err, pstate, enforce=enforce,
+        )
+        npm_res = run_npm_cache_hygiene(npm_roots, now_ns, enforce=enforce)
+
+        ended_at = utc_now_dt()
+        if ended_at < started_at:
+            ended_at = started_at
+        status = "degraded" if (proc_err is not None or npm_res["verify_errors"] > 0) else "ok"
+        summary = {
+            "schema_version": 1,
+            "run_id": run_id,
+            "observed_at": utc_str(ended_at),
+            "mode": mode,
+            "status": status,
+            "proc_error": proc_err,
+            "npx_excluded": True,
+            "tmp": tmp_res,
+            "bun_cache": bun_res,
+            "npm_cache": npm_res,
+            "total_eligible_bytes": (
+                tmp_res["eligible_bytes"] + bun_res["eligible_bytes"] + npm_res["measured_gt7d_single_link_bytes"]
+            ),
+            "total_bytes_freed": tmp_res["bytes_freed"] + bun_res["bytes_freed"],
+        }
+        store_ok, store_err = True, None
+        if _should_record_store(args.state):
+            store_ok, store_err = record_service_pass(started_at, ended_at, mode, summary)
+        summary["store_recorded"] = store_ok
+        if store_err:
+            summary["store_error"] = store_err
+        write_status_atomic(dir_fd, summary)
+        print(dumps(summary), flush=True)
+        return 0
+    finally:
+        if lock_fd is not None:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(lock_fd)
+        if dir_fd is not None:
+            os.close(dir_fd)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

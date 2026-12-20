@@ -1,0 +1,29 @@
+[Unit]
+Description=Daily Tier 3 rebuildable local hygiene (dry-run baseline first; specs/ap/hygiene.md)
+Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/specs/ap/hygiene.md
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-local-hygiene --dry-run
+Slice=agents.slice
+Nice=19
+IOSchedulingClass=idle
+CPUQuota=15%
+TimeoutStartSec=900
+Environment=TZ=UTC
+Environment=HOME=/root
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=ONT_ROLE=watch
+PrivateTmp=no
+ProtectSystem=full
+ReadWritePaths=-/tmp -/root/.npm/_cacache -/root/.agy-accounts/a/.npm/_cacache -/root/.bun/install/cache -/root/.agy-accounts/a/.bun/install/cache -/root/.agy-accounts/b/.bun/install/cache -/var/lib/agent-platform/archive -/run/ap-pg/socket
+NoNewPrivileges=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native

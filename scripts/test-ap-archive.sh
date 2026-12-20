@@ -68,22 +68,38 @@ export LC_ALL=C
 echo "gpg $*" >> "$FAKE_LOG"; echo SECRET_TOKEN >&2
 home=""; rf=""; mode=""; key=""
 while [ $# -gt 0 ]; do
-  case "$1" in --homedir) home=$2; shift ;; --recipient-file) rf=$2; shift ;; --encrypt) mode=enc ;; --decrypt) mode=dec ;; --import) mode=imp; key=$2; shift ;; esac
+  case "$1" in --homedir) home=$2; shift ;; --recipient-file) rf=$2; shift ;; --encrypt) mode=enc ;; --decrypt) mode=dec ;; --import) mode=imp; key=$2; shift ;; --list-packets) mode=list ;; --status-fd) shift ;; --version) mode=ver ;; esac
   shift
 done
+if [ "$mode" = ver ]; then echo "gpg (GnuPG) 2.4.4-fake"; exit 0; fi
 [ -d "$home" ] && [ "$(stat -c %a "$home")" = 700 ] && [[ "$home" == /dev/shm/* ]] || { echo "fake gpg: bad home $home" >> "$FAKE_LOG"; exit 9; }
 echo "home $home" >> "$FAKE_LOG"
 case "$mode" in
+  list)
+    cat > /dev/null
+    printf '[GNUPG:] ENC_TO 330F0CEBAEE46756 1 0\n'
+    exit 2 ;;
   enc)
     [ -f "$rf" ] || exit 9
     case "${GPG_MODE:-}" in fail) cat > /dev/null; exit 1 ;; plain) cat; exit 0 ;; esac
-    printf '\205FAKEPGP %s\n' "$(sha256sum < "$rf" | cut -d' ' -f1)"; tr '\000-\377' '\200-\377\000-\177'
+    # Minimal valid RFC 4880 v3 PKESK (tag 1, first byte 0x85, keyid 330F0CEBAEE46756) + tag 18 SEIPD v1 header.
+    printf '\205\000\014\003\063\017\014\353\256\344\147\126\001\000\000\322\340\001FAKEPGP %s\n' "$(sha256sum < "$rf" | cut -d' ' -f1)"; tr '\000-\377' '\200-\377\000-\177'
     [ "${GPG_MODE:-}" != late ] || exit 1 ;;
   imp) cp -- "$key" "$home/imported" ;;
   dec)
-    IFS= read -r head; want=$(cat "$home/imported" 2> /dev/null)
-    [ "${head#?}" = "FAKEPGP ${want#KEY }" ] || { cat > /dev/null; exit 2; }
-    tr '\000-\377' '\200-\377\000-\177' ;;
+    python3 -I -c '
+import sys
+want = open(sys.argv[1], "rb").read().decode().strip().removeprefix("KEY ") if sys.argv[1] else ""
+data = sys.stdin.buffer.read()
+marker_pos = data.find(b"FAKEPGP ")
+if marker_pos < 0: sys.exit(2)
+nl = data.find(b"\n", marker_pos)
+if nl < 0: sys.exit(2)
+hdr = data[marker_pos:nl]
+if hdr != (f"FAKEPGP {want}").encode(): sys.exit(2)
+rot = bytes((b + 128) % 256 for b in range(256))
+sys.stdout.buffer.write(data[nl+1:].translate(rot))
+' "$home/imported" || exit 2 ;;
   *) exit 9 ;;
 esac
 FAKE
@@ -207,7 +223,7 @@ printf '{"recipient":"%s"}\n' "$rcp" > "$t/c-noremote.json"
 printf '{"remote":"r:vps-store-backup-enc"}\n' > "$t/c-norecipient.json"
 export AP_BACKUP_CONFIG=$t/c.json AP_ARCHIVE_STATE=$state AP_ARCHIVE_ROOTS="$t/tree/a:$t/tree/b" AP_ARCHIVE_NOW=2026-12-11T14:00:00Z
 ep() { date -u -d "$1" +%s; }
-old=$(ep 2026-11-01T00:00:00Z); new=$(ep 2026-12-10T00:00:00Z); cutoff=$(ep 2026-11-27T14:00:00Z)
+old=$(ep 2026-11-01T00:00:00Z); new=$(ep 2026-12-10T00:00:00Z); cutoff=$(ep 2026-12-04T14:00:00Z)
 mk() { mkdir -p "$(dirname "$1")"; printf '%s\n' "$2" > "$1"; touch -d "@$3" "$1"; }
 
 # The scratch tree: two roots, sessions with and without a directory, old and new files, links, and FIFOs where a
@@ -280,8 +296,8 @@ run plan no-such-class; p1=$rc; e1=$(cat "$t/err"); run upload no-such-class
 # spec: specs/ap/archive.md#R10
 rm -rf -- "$state"; reset
 run plan session-records
-plan_want='{"class":"session-records","cutoff":"2026-11-27T14:00:00Z","sessions":3,"files":4,"bytes":'$(( $(stat -c %s "$A/s1.jsonl") + $(stat -c %s "$A/s1/sub/tool.txt") + $(stat -c %s "$A/s2.jsonl") + $(stat -c %s "$B/s7.jsonl") ))',"links_skipped":1}'
-{ [ "$rc" -eq 0 ] && [ "$(out)" = "$plan_want" ] && [ ! -s "$t/err" ]; } && ok "plan: three whole old sessions of two roots, four files, one link skipped, the cutoff now minus 14 days" || bad "plan rc=$rc $(out) $(cat "$t/err")"
+plan_want='{"class":"session-records","cutoff":"2026-12-04T14:00:00Z","sessions":3,"files":4,"bytes":'$(( $(stat -c %s "$A/s1.jsonl") + $(stat -c %s "$A/s1/sub/tool.txt") + $(stat -c %s "$A/s2.jsonl") + $(stat -c %s "$B/s7.jsonl") ))',"links_skipped":1}'
+{ [ "$rc" -eq 0 ] && [ "$(out)" = "$plan_want" ] && [ ! -s "$t/err" ]; } && ok "plan: three whole old sessions of two roots, four files, one link skipped, the cutoff now minus 7 days" || bad "plan rc=$rc $(out) $(cat "$t/err")"
 { [ ! -e "$state" ] && [ ! -s "$FAKE_LOG" ]; } && ok "plan reads neither settings, remote nor state: no state directory, no process" || bad "plan touched $(cat "$FAKE_LOG")"
 AP_ARCHIVE_ROOTS=$t/no-such-root run plan session-records
 { [ "$rc" -eq 0 ] && [ "$(js "$(out)" 'r["sessions"]')" = 0 ]; } && ok "plan exits 0 when nothing is selected" || bad "plan empty rc=$rc"
@@ -331,20 +347,20 @@ python3 -I -c '
 import gzip, sys
 sys.stdout.buffer.write(gzip.decompress(open(sys.argv[1], "rb").read()))' "$state/$id.manifest.gz" > "$t/manifest" 2> /dev/null
 msha=$(sha256sum < "$t/manifest" | cut -d' ' -f1)
-{ [ "$rc" -eq 0 ] && [ ! -s "$t/err" ] && [[ "$id" =~ ^session-records-older-14d-20261211T140000Z-[0-9a-f]{8}$ ]] && [ "${id##*-}" = "${msha:0:8}" ] \
+{ [ "$rc" -eq 0 ] && [ ! -s "$t/err" ] && [[ "$id" =~ ^session-records-older-7d-20261211T140000Z-[0-9a-f]{8}$ ]] && [ "${id##*-}" = "${msha:0:8}" ] \
   && [ "$(js "$rec" 'r["state"]')" = verified ] && [ "$(js "$rec" 'r["sha256"]')" = "$msha" ]; } \
-  && ok "upload: exit 0, the id <class>-older-14d-<now>-<8 hex of the manifest>, the record verified, its sha256 that of the manifest" || bad "upload rc=$rc $rec $(cat "$t/err")"
+  && ok "upload: exit 0, the id <class>-older-7d-<now>-<8 hex of the manifest>, the record verified, its sha256 that of the manifest" || bad "upload rc=$rc $rec $(cat "$t/err")"
 want_manifest=$(python3 -I -c '
 import hashlib, json, os, sys
 rows = []
 for p in sys.argv[1:]:
     st = os.stat(p); data = open(p, "rb").read()
-    rows.append({"path": p[1:], "size": len(data), "mtime_ns": st.st_mtime_ns, "sha256": hashlib.sha256(data).hexdigest()})
+    rows.append({"path": p[1:], "size": len(data), "mtime_ns": st.st_mtime_ns, "st_ino": st.st_ino, "ctime_ns": st.st_ctime_ns, "sha256": hashlib.sha256(data).hexdigest()})
 rows.sort(key=lambda r: r["path"])
 sys.stdout.write("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows))' "$A/s1.jsonl" "$A/s1/sub/tool.txt" "$A/s2.jsonl" "$B/s7.jsonl")
-[ "$(cat "$t/manifest")" = "$want_manifest" ] && ok "the manifest: one line a file, sorted by path (absolute without its first /), size, mtime_ns, sha256; nothing outside the three sessions" || bad "manifest $(cat "$t/manifest")"
-{ [ "$(js "$rec" 'list(r)')" = "['id', 'class', 'cutoff', 'sessions', 'files', 'bytes', 'links_skipped', 'remote', 'remote_id', 'md5', 'remote_bytes', 'sha256', 'recipient_sha256', 'state', 'stable_stream']" ] \
-  && [ "$(js "$rec" '(r["class"], r["cutoff"], r["sessions"], r["files"], r["links_skipped"], r["recipient_sha256"])')" = "('session-records', '2026-11-27T14:00:00Z', 3, 4, 1, '$rcp_sha')" ] \
+[ "$(cat "$t/manifest")" = "$want_manifest" ] && ok "the manifest: one line a file, sorted by path (absolute without its first /), size, mtime_ns, st_ino, ctime_ns, sha256; nothing outside the three sessions" || bad "manifest $(cat "$t/manifest")"
+{ [ "$(js "$rec" 'list(r)')" = "['id', 'class', 'cutoff', 'sessions', 'files', 'bytes', 'links_skipped', 'remote', 'remote_id', 'md5', 'remote_bytes', 'sha256', 'recipient_sha256', 'state', 'stable_stream', 'ciphertext_sha256', 'pipeline_digest', 'recipient_keyid', 'recipient_keyids', 'seipd_version']" ] \
+  && [ "$(js "$rec" '(r["class"], r["cutoff"], r["sessions"], r["files"], r["links_skipped"], r["recipient_sha256"])')" = "('session-records', '2026-12-04T14:00:00Z', 3, 4, 1, '$rcp_sha')" ] \
   && [ "$(js "$rec" 'r["bytes"]')" = "$(js "$plan_want" 'r["bytes"]')" ] \
   && [ "$(js "$rec" 'r["remote"]')" = "r:vps-session-records-enc/$id.tar.zst.gpg" ] && [ "$(js "$rec" 'r["remote_id"]')" = "id-$id.tar.zst.gpg" ] \
   && [ "$(js "$rec" 'r["md5"]')" = "$(md5sum < "$remote/$id.tar.zst.gpg" | cut -d' ' -f1)" ] && [ "$(js "$rec" 'r["remote_bytes"]')" = "$(stat -c %s "$remote/$id.tar.zst.gpg")" ]; } \
@@ -353,8 +369,8 @@ states=$(python3 -I -c 'import json, sys; print(" ".join(json.loads(l)["state"] 
 up=$(sed -n 1p "$state/log.jsonl")
 { [ "$states" = "uploading uploaded verified" ] && [ "$(js "$up" '(r["md5"], r["remote_id"], r["remote_bytes"])')" = "('', '', None)" ] \
   && [ "$(js "$up" 'r["sha256"]')" = "$msha" ]; } && ok "the log: uploading (md5 and remote_id empty), uploaded, verified; each line the whole record" || bad "log states: $states"
-gl=$(grep '^gpg ' "$FAKE_LOG" | head -n 1)
-{ [ "$(calls 'gpg ')" -eq 1 ] && [[ "$gl" == "gpg --homedir /dev/shm/ap-archive."*" --batch --no-tty --quiet --encrypt --recipient-file $rcp" ]] \
+gl=$(grep '^gpg .* --encrypt ' "$FAKE_LOG" | head -n 1)
+{ [ "$(grep -c '^gpg .* --encrypt ' "$FAKE_LOG")" -eq 1 ] && [[ "$gl" == "gpg --homedir /dev/shm/ap-archive."*" --batch --no-tty --quiet --encrypt --recipient-file $rcp" ]] \
   && [[ "$gl" != *symmetric* ]] && [[ "$gl" != *passphrase* ]] && homes_gone; } && ok "gpg: one public-key encryption to the recipient file in a 0700 home of the run, removed at its end" || bad "gpg: $gl"
 { [ "$(grep '^rcat-first ' "$FAKE_LOG")" = "rcat-first 85" ] && [ "$(head -c 1 "$remote/$id.tar.zst.gpg" | od -An -tx1 | tr -d ' ')" = 85 ] \
   && ! grep -aq 'ALPHA-CONTENT-OF-S7\|tool output of s1' "$remote/$id.tar.zst.gpg" && ! grep -aq '"sha256"' "$remote/$id.tar.zst.gpg"; } \
@@ -381,6 +397,8 @@ run check-restore no-such-id --key-file "$key"; { [ "$rc" -eq 2 ] && err_is unkn
 # spec: specs/ap/archive.md#R19
 # spec: specs/ap/archive.md#R34
 # Between uploaded and verified: the listing hides the object, then holds it twice, with another MD5, or fails.
+# Use a fresh state dir so Wave 19A delta exclusion does not omit s1/s2/s7 from `vid`.
+saved_state=$state; state=$t/state-hide; mkdir -m 0700 -p "$state"; export AP_ARCHIVE_STATE=$state
 nowv=2026-12-11T14:01:00Z
 reset; AP_ARCHIVE_NOW=$nowv LSJSON_HIDE=1 run upload session-records; vrec=$(out); vid=$(js "$vrec" 'r["id"]')
 { [ "$rc" -eq 3 ] && err_is readback_mismatch && [ "$(js "$vrec" 'r["state"]')" = uploaded ] && [ "$(last "$vid")" = "$vrec" ] && [ -f "$remote/$vid.tar.zst.gpg" ]; } \
@@ -421,7 +439,15 @@ run check-restore "$vid" --key-file "$badkey"; b1=$rc; e1=$(cat "$t/err"); CAT_F
 { [ "$b1" -eq 3 ] && [ "$e1" = '{"error":{"code":"stream_failed"}}' ] && [ "$rc" -eq 3 ] && err_is remote_failed && [ "$(lines)" = "$lines_before" ] && homes_gone; } \
   && ok "another key: stream_failed; an object that cannot be read: remote_failed; the state unchanged, the homes removed" || bad "key/cat $b1 $rc"
 
+# Wave 19A R43: re-uploading identical already-verified files against saved_state at same cutoff returns delta_empty.
+state=$saved_state; export AP_ARCHIVE_STATE=$state
+reset; AP_ARCHIVE_NOW="2026-12-11T14:00:00Z" run upload session-records
+{ [ "$rc" -eq 0 ] && [ "$(js "$(out)" 'r.get("reason")')" = delta_empty ] && [ "$(calls 'rclone rcat')" -eq 0 ]; } \
+  && ok "delta exclusion: identical already-verified files return delta_empty without re-uploading" || bad "delta_empty rc=$rc $(out)"
+
 # A stream that fails: gpg ends 1 with nothing, gpg writes no OpenPGP packet, gpg ends 1 after its output, rclone ends 1.
+# Run in a fresh state directory so Wave 19A delta exclusion does not skip the fixture files.
+state=$t/state-stream; export AP_ARCHIVE_STATE=$state
 n=2; streamok=1
 for mode in GPG_MODE=fail GPG_MODE=plain GPG_MODE=late RCAT_FAIL=1; do
   n=$((n+1)); reset
@@ -450,8 +476,11 @@ ab=$(last "$kid")
 run check-restore "$nid" --key-file "$key"; [ "$rc" -eq 0 ] && [ "$(js "$(out)" 'r["state"]')" = restorable ] && ok "the new archive reads back restorable" || bad "nid check-restore rc=$rc"
 # spec: specs/ap/archive.md#R38
 # An id already used is never written again: the same now and the same selection fail before any write.
-lines_before=$(lines); reset; AP_ARCHIVE_NOW=2026-12-11T14:11:00Z run upload session-records
-{ [ "$rc" -eq 3 ] && err_is stream_failed && [ "$(calls 'rclone rcat')" -eq 0 ] && [ "$(( $(lines) - lines_before ))" -eq 0 ]; } && ok "an id the log already holds: the upload fails before it writes, the remote object is not overwritten" || bad "reuse rc=$rc"
+# Move the verified record's id to uploading/abandoned check? In fresh state-reuse, seed identical id directly.
+state_reuse=$t/state-reuse; mkdir -m 0700 -p "$state_reuse"; export AP_ARCHIVE_STATE=$state_reuse
+python3 -I -c 'import json, sys; r = json.loads(open(sys.argv[1]).read().splitlines()[-1]); r["state"] = "abandoned"; open(sys.argv[2], "w").write(json.dumps(r) + "\n")' "$state/log.jsonl" "$state_reuse/log.jsonl"
+lines_before=$(wc -l < "$state_reuse/log.jsonl"); reset; AP_ARCHIVE_NOW=2026-12-11T14:11:00Z run upload session-records
+{ [ "$rc" -eq 3 ] && err_is stream_failed && [ "$(calls 'rclone rcat')" -eq 0 ] && [ "$(( $(wc -l < "$state_reuse/log.jsonl") - lines_before ))" -eq 0 ]; } && ok "an id the log already holds: the upload fails before it writes, the remote object is not overwritten" || bad "reuse rc=$rc"
 
 # ---- restore, prune and close: their own scratch trees and state directory, so the tree and state above stay as the
 # invariants below read them. The open-file test reads AP_ARCHIVE_PROC, a scratch tree of <pid>/fd/<n> links.
@@ -692,9 +721,11 @@ assert sorted(os.path.relpath(f, into) for f in files) == sorted(r["path"] for r
   mkdir -p "$t/into-a"; AP_BACKUP_CONFIG=$t/c-noremote.json run restore "$rid" --into "$t/into-a" --key-file "$key"
   { [ "$n1$n2$n3$rc" = 2222 ] && [ "$e1" = '{"error":{"code":"into_not_empty"}}' ] && [ "$e2" = "$e1" ] && [ "$e3" = '{"error":{"code":"unknown_record"}}' ] && err_is remote_missing; } \
     && ok "restore refuses a directory that is not empty or not there (into_not_empty), an unknown id, no remote (exit 2)" || bad "restore refusals $n1$n2$n3$rc"
-  # A record that is only uploaded: record_not_verified.
-  minute=$((minute+1)); AP_ARCHIVE_ROOTS=$t/p/rest AP_ARCHIVE_NOW=$(printf '2026-12-11T13:%02d:00Z' "$minute") LSJSON_HIDE=1 run upload session-records; uid=$(js "$(out)" 'r["id"]')
-  run restore "$uid" --into "$t/into-a" --key-file "$key"; { [ "$rc" -eq 2 ] && err_is record_not_verified; } && ok "restore of an uploaded record: record_not_verified" || bad "restore uploaded rc=$rc"
+  # A record that is only uploaded: record_not_verified (fresh state dir avoids Wave 19A delta_empty).
+  minute=$((minute+1)); mkdir -m 0700 -p "$t/state-up-only"
+  AP_ARCHIVE_STATE="$t/state-up-only" AP_ARCHIVE_ROOTS=$t/p/rest AP_ARCHIVE_NOW=$(printf '2026-12-11T13:%02d:00Z' "$minute") LSJSON_HIDE=1 run upload session-records; uid=$(js "$(out)" 'r["id"]')
+  AP_ARCHIVE_STATE="$t/state-up-only" run restore "$uid" --into "$t/into-a" --key-file "$key"
+  { [ "$rc" -eq 2 ] && err_is record_not_verified; } && ok "restore of an uploaded record: record_not_verified (exit 2)" || bad "restore uploaded rc=$rc"
   # Crafted objects: the record's manifest first, then a member that escapes, a link, or a file whose SHA-256 differs.
   cp -- "$obj" "$t/rest.obj"; lines_before=$(lines)
   craft() {
@@ -745,7 +776,7 @@ test_no_gpg_agent_outlives_the_verb() {
   mkdir -p "$t/into-g"; run restore "$rid" --into "$t/into-g" --key-file "$key"; r=$rc
   PATH=$P0
   local homes; homes=$(sed -n 's|^home ||p' "$FAKE_LOG" | sort -u)
-  { [ "$u$c$r" = 000 ] && [ "$(printf '%s\n' "$homes" | grep -c .)" -eq 3 ] \
+  { [ "$u$c$r" = 000 ] && [ "$(printf '%s\n' "$homes" | grep -c .)" -eq 4 ] \
     && ! printf '%s\n' "$homes" | while read -r h; do grep -qx "gpgconf-call --homedir $h --kill all present" "$FAKE_LOG" && [ ! -e "$h" ] || echo "$h"; done | grep -q .; } \
     && ok "upload, check-restore and restore: gpgconf --homedir <home> --kill all before each GnuPG home of the run is removed; no home left" || bad "gpg agent $u$c$r $(grep gpgconf-call "$FAKE_LOG")"
 }
@@ -1591,22 +1622,30 @@ STUB
   printf '{"log":"%s/calls.log","state":"%s/state","plan_bytes":{"session-records":500,"task-dirs":500},"upload_state":"verified"}\n' "$hdir" "$hdir" > "$hdir/stub-cfg.json"
   python3 -I -B "$hook_script" --config "$hdir/cfg-lc.json" --state "$hdir/state" --ap-archive "$hdir/stub-ap-archive" --free-bytes $(( 20 * 1024 * 1024 * 1024 )) > "$hdir/out"
   python3 -I -B "$hook_script" --config "$hdir/cfg-lc.json" --state "$hdir/state" --ap-archive "$hdir/stub-ap-archive" --free-bytes $(( 20 * 1024 * 1024 * 1024 )) > "$hdir/out2"
+  # Hook case C (Wave 19A): running twice with free < 30 GiB uses 24h cadence floor so recent verified records aren't re-uploaded.
+  local hnow; hnow=$(date -u +%Y%m%dT%H%M%SZ)
   local up_sr up_td
+  printf '{"id":"session-records-older-7d-%s-11111111","class":"session-records","state":"verified","sha256":"%s"}\n' "$hnow" "$(printf '{"path":"x"}\n' | sha256sum | cut -d' ' -f1)" > "$hdir/state/log.jsonl"
+  printf '{"id":"task-dirs-older-7d-%s-22222222","class":"task-dirs","state":"verified","sha256":"%s"}\n' "$hnow" "$(printf '{"path":"y"}\n' | sha256sum | cut -d' ' -f1)" >> "$hdir/state/log.jsonl"
+  printf '{"path":"x"}\n' | gzip > "$hdir/state/session-records-older-7d-${hnow}-11111111.manifest.gz"
+  printf '{"path":"y"}\n' | gzip > "$hdir/state/task-dirs-older-7d-${hnow}-22222222.manifest.gz"
+  : > "$hdir/calls.log"
+  python3 -I -B "$hook_script" --config "$hdir/cfg-lc.json" --state "$hdir/state" --ap-archive "$hdir/stub-ap-archive" --free-bytes $(( 10 * 1024 * 1024 * 1024 )) > "$hdir/out"
   up_sr=$(grep -c '^upload session-records$' "$hdir/calls.log" || true)
   up_td=$(grep -c '^upload task-dirs$' "$hdir/calls.log" || true)
-  { [ "$up_sr" = 1 ] && [ "$up_td" = 1 ]; } \
-    && ok "hook: running twice with free < 30 GiB uploads each class exactly once (skips verified)" \
-    || bad "hook duplicate upload check failed: up_sr=$up_sr up_td=$up_td calls=$(cat "$hdir/calls.log")"
+  { [ "$up_sr" = 0 ] && [ "$up_td" = 0 ] && grep -q '"skipped_cadence":\["session-records","task-dirs"\]' "$hdir/state/hook-last.json"; } \
+    && ok "hook: 24h cadence floor prevents same-day re-upload of verified records (Wave 19A)" \
+    || bad "hook duplicate upload check failed: up_sr=$up_sr up_td=$up_td calls=$(cat "$hdir/calls.log") out=$(cat "$hdir/state/hook-last.json")"
 
-  # Hook case D: uploaded record triggers --verify and skips new upload; restorable record skips new upload
+  # Hook case D (Wave 19A): uploaded record triggers --verify and skips new upload; restorable record does NOT stall task-dirs
   : > "$hdir/calls.log"
   printf '{"id":"sr-up","class":"session-records","state":"uploaded"}\n{"id":"td-res","class":"task-dirs","state":"restorable"}\n' > "$hdir/state/log.jsonl"
   printf '{"log":"%s/calls.log","state":"%s/state","plan_bytes":{"session-records":2000000000,"task-dirs":2000000000}}\n' "$hdir" "$hdir" > "$hdir/stub-cfg.json"
   python3 -I -B "$hook_script" --config "$hdir/cfg-lc.json" --state "$hdir/state" --ap-archive "$hdir/stub-ap-archive" --free-bytes $(( 10 * 1024 * 1024 * 1024 )) > "$hdir/out"
   { grep -q '^upload --verify sr-up$' "$hdir/calls.log" \
     && ! grep -q '^upload session-records$' "$hdir/calls.log" \
-    && ! grep -q '^upload task-dirs$' "$hdir/calls.log"; } \
-    && ok "hook: uploaded record runs --verify and skips upload; restorable record skips upload" \
+    && grep -q '^upload task-dirs$' "$hdir/calls.log"; } \
+    && ok "hook: uploaded record runs --verify and skips upload; restorable record no longer stalls task-dirs (Wave 19A)" \
     || bad "hook pending state check failed: $(cat "$hdir/calls.log")"
 
   # Hook case E: timeout sends SIGTERM (not SIGKILL) and continues to the next class

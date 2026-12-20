@@ -24,6 +24,8 @@ import argparse
 import datetime as dt
 import errno
 import fcntl
+import gzip
+import hashlib
 import json
 import os
 import re
@@ -52,8 +54,12 @@ UPLOAD_ONLY_CLASSES = (
     "pg-hot-dumps-old",
 )
 CLASSES = PRUNABLE_CLASSES + UPLOAD_ONLY_CLASSES
-PRUNABLE_PENDING_STATES = frozenset({"uploaded", "verified", "restorable"})
+# Wave 19A (R43/MF-3): verified/restorable archives awaiting Phase 19B do NOT stall uploads;
+# only `uploaded` (awaiting remote verification) stalls the class.
+PRUNABLE_PENDING_STATES = frozenset({"uploaded"})
 UPLOAD_ONLY_PENDING_STATES = frozenset({"uploaded"})
+CLASS_UPLOAD_CADENCE_SECONDS = 86400
+MAX_OPEN_VERIFIED_PER_CLASS = 8
 FREE_FLOOR_BYTES = 30 * (1 << 30)
 RECLAIM_FLOOR_BYTES = 1 << 30
 STATUS_RESERVE_SECONDS = 60.0
@@ -471,6 +477,70 @@ def _safe_id(rid):
     return rid if isinstance(rid, str) and ARCHIVE_ID_RE.match(rid) else None
 
 
+_ARCHIVE_TS_RE = re.compile(r"-(\d{8}T\d{6}Z)-[0-9a-f]{8}\Z")
+
+
+def _record_timestamp_epoch(rec):
+    rid = rec.get("id")
+    if isinstance(rid, str):
+        m = _ARCHIVE_TS_RE.search(rid)
+        if m:
+            try:
+                t = dt.datetime.strptime(m.group(1), "%Y%m%dT%H%M%SZ").replace(tzinfo=dt.timezone.utc)
+                return t.timestamp()
+            except ValueError:
+                pass
+    return None
+
+
+def _verify_manifest_single_fd(dir_fd, rid, expected_sha):
+    """Single-FD read, decompress, and sha256 check of `<rid>.manifest.gz` relative to `dir_fd`."""
+    if not isinstance(rid, str) or "/" in rid or ".." in rid or not isinstance(expected_sha, str):
+        return False
+    fname = f"{rid}.manifest.gz"
+    try:
+        fd = os.open(fname, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+    except OSError:
+        return False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        chunks = []
+        while True:
+            b = os.read(fd, 1 << 20)
+            if not b:
+                break
+            chunks.append(b)
+        plain = gzip.decompress(b"".join(chunks))
+        return hashlib.sha256(plain).hexdigest() == expected_sha
+    except (OSError, EOFError, gzip.BadGzipFile):
+        return False
+    finally:
+        os.close(fd)
+
+
+def _inspect_open_verified(dir_fd, recs, now_epoch=None):
+    """Return `(open_counts_by_class, latest_ts_by_class, corrupt_archive_ids)` for Wave 19A cadence/cap/isolation."""
+    open_counts = {}
+    latest_ts = {}
+    corrupt_ids = []
+    for rid, rec in recs.items():
+        cls = rec.get("class")
+        st = rec.get("state")
+        if cls not in CLASSES:
+            continue
+        if st in ("verified", "restorable"):
+            open_counts[cls] = open_counts.get(cls, 0) + 1
+            if not _verify_manifest_single_fd(dir_fd, rid, rec.get("sha256")):
+                corrupt_ids.append(rid)
+        if st in ("uploaded", "verified", "restorable", "pruned", "closed"):
+            ts = _record_timestamp_epoch(rec)
+            if ts is not None and (cls not in latest_ts or ts > latest_ts[cls]):
+                latest_ts[cls] = ts
+    return open_counts, latest_ts, sorted(corrupt_ids)
+
+
 def main(argv):
     args = parse_args(argv)
     config_path = os.path.abspath(args.config)
@@ -513,6 +583,9 @@ def main(argv):
             "uploaded": [],
             "upload_errors": [],
             "skipped_pending": [],
+            "skipped_cadence": [],
+            "skipped_cap": [],
+            "manifest_corrupt_archives": [],
             "total_planned_bytes": 0,
         }
 
@@ -613,6 +686,19 @@ def main(argv):
             elif cls in CLASSES and st == "uploading":
                 pending_classes.add(cls)
 
+        now_epoch = time.time()
+        open_counts, latest_ts, corrupt_ids = _inspect_open_verified(dir_fd, recs, now_epoch=now_epoch)
+        summary["manifest_corrupt_archives"] = [_safe_id(rid) or rid for rid in corrupt_ids]
+        cap_classes = set()
+        cadence_classes = set()
+        for cls in CLASSES:
+            if open_counts.get(cls, 0) >= MAX_OPEN_VERIFIED_PER_CLASS:
+                cap_classes.add(cls)
+                summary["skipped_cap"].append(cls)
+            elif cls in latest_ts and (now_epoch - latest_ts[cls]) < CLASS_UPLOAD_CADENCE_SECONDS:
+                cadence_classes.add(cls)
+                summary["skipped_cadence"].append(cls)
+
         free_bytes = args.free_bytes if args.free_bytes is not None else shutil.disk_usage("/").free
         summary["free_bytes"] = int(free_bytes)
 
@@ -623,6 +709,8 @@ def main(argv):
                 break
             if cls in pending_classes:
                 summary["skipped_pending"].append(cls)
+                continue
+            if cls in cap_classes or cls in cadence_classes:
                 continue
             budget = step_budget(args.plan_timeout)
             if budget is None:
@@ -734,11 +822,26 @@ def main(argv):
             or summary["verify_errors"]
             or summary["plan_errors"]
             or summary["upload_errors"]
+            or summary["skipped_cap"]
+            or summary["manifest_corrupt_archives"]
             or deadline_hit
         )
         if has_errors:
             summary["status"] = "degraded"
-            summary["skip_reason"] = "deadline_exceeded" if deadline_hit else None
+            if deadline_hit:
+                summary["skip_reason"] = "deadline_exceeded"
+            elif summary["skipped_cap"] and not (
+                summary["reconcile_errors"] or summary["reconcile_degraded"] or summary["verify_errors"]
+                or summary["plan_errors"] or summary["upload_errors"] or summary["manifest_corrupt_archives"]
+            ):
+                summary["skip_reason"] = "skipped_cap"
+            elif summary["manifest_corrupt_archives"] and not (
+                summary["reconcile_errors"] or summary["reconcile_degraded"] or summary["verify_errors"]
+                or summary["plan_errors"] or summary["upload_errors"]
+            ):
+                summary["skip_reason"] = "manifest_corrupt"
+            else:
+                summary["skip_reason"] = None
             summary["consecutive_degraded_cycles"] = min(MAX_DEGRADED_COUNTER, prev_consec + 1)
         elif not did_upload and not (free_bytes < FREE_FLOOR_BYTES or total_reclaimable >= RECLAIM_FLOOR_BYTES):
             summary["status"] = "skipped"
