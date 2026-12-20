@@ -5,11 +5,13 @@ Guards against config <-> consumer drift (Wave 20 Bug #1 / Wave 21 PR-1b, N2, S4
   `CONSUMERS`, `EXISTING_CHECKER`, and `METADATA_ONLY`.
 - Enforces closed-world child keys (`set(policy[key].keys()) <= registered_leaves[key] | METADATA_ONLY_LEAVES.get(key, set())`)
   for every top-level key with >= 1 dotted leaf in `CONSUMERS`.
-- Verifies structured consumer key-access regexes (never raw substring greps) against live
-  repository files, anchored to merged Wave 20 `content/skills/agy-print/scripts/agy-pick`.
+- Verifies structured executable key-access consumers: Python files are parsed with `ast`
+  (never matched against comments or inert string literals); Rust files have `//` and
+  `/* ... */` comments stripped before structured key-access matching.
 """
 from __future__ import annotations
 
+import ast
 import json
 import re
 import tempfile
@@ -28,43 +30,193 @@ METADATA_ONLY: frozenset[str] = frozenset()
 
 METADATA_ONLY_LEAVES: dict[str, frozenset[str]] = {}
 
+
+def _strip_rust_comments(text: str) -> str:
+    """Replace Rust line and block comments with spaces while keeping string literals intact."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if ch == "/" and nxt == "/":
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if text[i : i + 2] == "/*":
+                    depth += 1
+                    i += 2
+                elif text[i : i + 2] == "*/":
+                    depth -= 1
+                    i += 2
+                else:
+                    if text[i] == "\n":
+                        out.append("\n")
+                    i += 1
+            out.append(" ")
+            continue
+        # Raw string r#"..."# / r"..."
+        if ch == "r" and nxt in ('"', "#"):
+            j = i + 1
+            hashes = 0
+            while j < n and text[j] == "#":
+                hashes += 1
+                j += 1
+            if j < n and text[j] == '"':
+                end_delim = '"' + "#" * hashes
+                close = text.find(end_delim, j + 1)
+                if close != -1:
+                    out.append(text[i : close + len(end_delim)])
+                    i = close + len(end_delim)
+                    continue
+        if ch == '"':
+            j = i + 1
+            while j < n:
+                if text[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if text[j] == '"':
+                    j += 1
+                    break
+                j += 1
+            out.append(text[i:j])
+            i = j
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _py_has_dict_key_get(tree: ast.AST, key: str, *, receiver: str | None = None) -> bool:
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "get"
+            and node.args
+            and isinstance(node.args[0], ast.Constant)
+            and node.args[0].value == key
+        ):
+            if receiver is None or (isinstance(node.func.value, ast.Name) and node.func.value.id == receiver):
+                return True
+    return False
+
+
+def _py_has_dict_membership_and_subscript(tree: ast.AST, key: str, receiver: str) -> bool:
+    has_in = False
+    has_sub = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Compare) and isinstance(node.left, ast.Constant) and node.left.value == key:
+            if any(isinstance(op, (ast.In, ast.NotIn)) for op in node.ops):
+                if any(isinstance(c, ast.Name) and c.id == receiver for c in node.comparators):
+                    has_in = True
+        if (
+            isinstance(node, ast.Subscript)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == receiver
+            and isinstance(node.slice, ast.Constant)
+            and node.slice.value == key
+        ):
+            has_sub = True
+    return has_in and has_sub
+
+
+def _py_has_membership(tree: ast.AST, key: str, receiver: str) -> bool:
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Compare) and isinstance(node.left, ast.Constant) and node.left.value == key:
+            if any(isinstance(op, (ast.In, ast.NotIn)) for op in node.ops):
+                if any(isinstance(c, ast.Name) and c.id == receiver for c in node.comparators):
+                    return True
+    return False
+
+
+def _rust_anchor(rel: str, pattern: str) -> tuple[str, str, str]:
+    return (rel, "rust_regex", pattern)
+
+
+def _py_anchor(rel: str, mode: str, key: str, receiver: str) -> tuple[str, str, str]:
+    return (rel, f"py_{mode}", f"{receiver}:{key}")
+
+
 # Each entry maps a top-level policy key (or dotted `parent.child` leaf) to a tuple of
-# (repo-relative path, compiled regex matching structured key access).
-CONSUMERS: dict[str, tuple[tuple[str, str], ...]] = {
-    "accounts": (("crates/ap/src/measure/sessions.rs", r'\.get\("accounts"\)'),),
-    "repositories": (("crates/ap/src/merge.rs", r'\.get\("repositories"\)'),),
-    "reviews": (("crates/ap/src/unit/page_review.rs", r'\.get\("reviews"\)'),),
-    "units": (("crates/ap/src/unit/drive.rs", r'\.get\("units"\)'),),
-    "quota": (("crates/ap/src/watch/detect.rs", r'\.get\("quota"\)'),),
-    "stage_tokens": (("crates/ap/src/watch/checks.rs", r'\.get\("stage_tokens"\)'),),
-    "work": (("crates/ap/src/work.rs", r'\.get\("work"\)'),),
-    "hosts": (("crates/ap/src/check.rs", r'\.get\("hosts"\)'),),
-    "credit_grants": (("scripts/ap-credit-feed", r'\.get\("credit_grants"\)'),),
-    "api": (("crates/ap/src/run.rs", r'\.get\("api"\)'),),
-    "batch": (("scripts/ap-batch-vertex", r'data\.get\("batch"\)'),),
-    "routing": (("crates/ap/src/policy.rs", r'\.get\("routing"\)'),),
-    "writer": (("crates/ap/src/unit/page_write.rs", r'\.get\("writer"\)'),),
-    "measure": (("crates/ap/src/measure/count.rs", r'\.get\("measure"\)'),),
-    "scheduling": (("crates/ap/src/policy.rs", r'member_object\(policy,\s*"scheduling"'),),
-    "scheduling.lead_preference": (("crates/ap/src/policy.rs", r'"lead_preference"'),),
+# (repo-relative path, kind, spec).
+CONSUMERS: dict[str, tuple[tuple[str, str, str], ...]] = {
+    "accounts": (_rust_anchor("crates/ap/src/measure/sessions.rs", r'\.get\("accounts"\)'),),
+    "repositories": (_rust_anchor("crates/ap/src/merge.rs", r'\.get\("repositories"\)'),),
+    "reviews": (_rust_anchor("crates/ap/src/unit/page_review.rs", r'\.get\("reviews"\)'),),
+    "units": (_rust_anchor("crates/ap/src/unit/drive.rs", r'\.get\("units"\)'),),
+    "quota": (_rust_anchor("crates/ap/src/watch/detect.rs", r'\.get\("quota"\)'),),
+    "stage_tokens": (_rust_anchor("crates/ap/src/watch/checks.rs", r'\.get\("stage_tokens"\)'),),
+    "work": (_rust_anchor("crates/ap/src/work.rs", r'\.get\("work"\)'),),
+    "hosts": (_rust_anchor("crates/ap/src/check.rs", r'\.get\("hosts"\)'),),
+    "credit_grants": (_py_anchor("scripts/ap-credit-feed", "get", "credit_grants", ""),),
+    "api": (_rust_anchor("crates/ap/src/run.rs", r'\.get\("api"\)'),),
+    "batch": (_py_anchor("scripts/ap-batch-vertex", "get", "batch", "data"),),
+    "routing": (_rust_anchor("crates/ap/src/policy.rs", r'\.get\("routing"\)'),),
+    "writer": (_rust_anchor("crates/ap/src/unit/page_write.rs", r'\.get\("writer"\)'),),
+    "measure": (_rust_anchor("crates/ap/src/measure/count.rs", r'\.get\("measure"\)'),),
+    "scheduling": (_rust_anchor("crates/ap/src/policy.rs", r'member_object\(\s*policy\s*,\s*"scheduling"\s*,'),),
+    "scheduling.lead_preference": (
+        _rust_anchor(
+            "crates/ap/src/policy.rs",
+            r'member_object\(\s*policy\s*,\s*"scheduling"\s*,\s*&\s*\[\s*"lead_preference"\s*\]\s*\)',
+        ),
+    ),
     "quota_routing": (
-        (AGY_PICK_PATH, r'if\s+"quota_routing"\s+not\s+in\s+pol\s*:'),
-        ("crates/ap/src/status/quota.rs", r'policy\.get\("quota_routing"\)'),
+        _py_anchor(AGY_PICK_PATH, "membership", "quota_routing", "pol"),
+        _rust_anchor("crates/ap/src/status/quota.rs", r'policy\s*\.get\("quota_routing"\)'),
     ),
     "quota_routing.capacity": (
-        (AGY_PICK_PATH, r'if\s+"capacity"\s+in\s+qr\s*:\s*\n\s*rc\s*=\s*qr\["capacity"\]'),
+        _py_anchor(AGY_PICK_PATH, "sub", "capacity", "qr"),
     ),
     "quota_routing.min_remaining_percent": (
-        (AGY_PICK_PATH, r'if\s+"min_remaining_percent"\s+in\s+qr\s*:\s*\n\s*mrp\s*=\s*qr\["min_remaining_percent"\]'),
+        _py_anchor(AGY_PICK_PATH, "sub", "min_remaining_percent", "qr"),
     ),
     "quota_routing.tiers": (
-        ("crates/ap/src/status/quota.rs", r'o\s*\.get\("tiers"\)'),
+        _rust_anchor("crates/ap/src/status/quota.rs", r'o\s*\.get\("tiers"\)'),
     ),
 }
 
 
+def _check_anchor(repo_root: Path, key: str, rel: str, kind: str, spec: str) -> None:
+    path = repo_root / rel
+    if not path.is_file():
+        raise AssertionError(f"consumer file missing for {key!r}: {rel}")
+    text = path.read_text(encoding="utf-8")
+    if kind == "rust_regex":
+        code = _strip_rust_comments(text)
+        if re.search(spec, code, re.MULTILINE) is None:
+            raise AssertionError(
+                f"consumer anchor broken for {key!r}: /{spec}/ not found in executable code of {rel}"
+            )
+    elif kind.startswith("py_"):
+        try:
+            tree = ast.parse(text, filename=rel)
+        except SyntaxError as exc:
+            raise AssertionError(f"consumer file {rel} failed Python parse: {exc}") from exc
+        receiver, target_key = spec.split(":", 1)
+        ok = False
+        if kind == "py_get":
+            ok = _py_has_dict_key_get(tree, target_key, receiver=receiver or None)
+        elif kind == "py_membership":
+            ok = _py_has_membership(tree, target_key, receiver)
+        elif kind == "py_sub":
+            ok = _py_has_dict_membership_and_subscript(tree, target_key, receiver)
+        if not ok:
+            raise AssertionError(
+                f"consumer anchor broken for {key!r}: Python AST {kind}({spec!r}) not found in {rel}"
+            )
+    else:
+        raise AssertionError(f"unknown anchor kind {kind!r} for {key!r}")
+
+
 def _partition_sets(
-    consumers: dict[str, tuple[tuple[str, str], ...]],
+    consumers: dict[str, tuple[tuple[str, str, str], ...]],
     existing_checker: dict[str, str],
     metadata_only: frozenset[str],
 ) -> tuple[set[str], dict[str, set[str]]]:
@@ -92,7 +244,7 @@ def validate_policy_consumption(
     policy: dict,
     repo_root: Path,
     *,
-    consumers: dict[str, tuple[tuple[str, str], ...]] = CONSUMERS,
+    consumers: dict[str, tuple[tuple[str, str, str], ...]] = CONSUMERS,
     existing_checker: dict[str, str] = EXISTING_CHECKER,
     metadata_only: frozenset[str] = METADATA_ONLY,
     metadata_only_leaves: dict[str, frozenset[str]] = METADATA_ONLY_LEAVES,
@@ -111,7 +263,6 @@ def validate_policy_consumption(
     if stale_top:
         raise AssertionError(f"stale registered policy top-level key(s): {stale_top}")
 
-    # Verify EXISTING_CHECKER scripts exist.
     for key, rel in existing_checker.items():
         if not (repo_root / rel).is_file():
             raise AssertionError(f"existing checker missing for {key!r}: {rel}")
@@ -136,19 +287,22 @@ def validate_policy_consumption(
                 f"stale registered child key(s) under policy[{parent!r}]: {stale_children}"
             )
 
-    # Structured consumer anchor verification (S4).
     for key, checks in sorted(consumers.items()):
         if not checks:
             raise AssertionError(f"consumer key {key!r} has empty anchor list")
-        for rel, pattern in checks:
-            path = repo_root / rel
-            if not path.is_file():
-                raise AssertionError(f"consumer file missing for {key!r}: {rel}")
-            text = path.read_text(encoding="utf-8")
-            if re.search(pattern, text, re.MULTILINE) is None:
-                raise AssertionError(
-                    f"consumer anchor broken for {key!r}: /{pattern}/ not found in {rel}"
-                )
+        for rel, kind, spec in checks:
+            _check_anchor(repo_root, key, rel, kind, spec)
+
+
+def _mirror_repo_for_fixture(tmp: Path, overrides: dict[str, str]) -> Path:
+    needed = {rel for checks in CONSUMERS.values() for rel, _, _ in checks}
+    needed.update(EXISTING_CHECKER.values())
+    for rel in needed:
+        dst = tmp / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        content = overrides[rel] if rel in overrides else (REPO / rel).read_text(encoding="utf-8")
+        dst.write_text(content, encoding="utf-8")
+    return tmp
 
 
 class PolicyConsumptionTest(unittest.TestCase):
@@ -163,12 +317,42 @@ class PolicyConsumptionTest(unittest.TestCase):
 
     # spec: specs/ap/rsi.md#R5
     def test_positive_fixture_matches_live_agy_pick_capacity_consumer(self) -> None:
-        agy_pick_text = (REPO / AGY_PICK_PATH).read_text(encoding="utf-8")
-        pattern = CONSUMERS["quota_routing.capacity"][0][1]
-        self.assertIsNotNone(re.search(pattern, agy_pick_text, re.MULTILINE))
-        self.assertIsNone(
-            re.search(pattern, "let mut buf = Vec::with_capacity(1024);\n", re.MULTILINE)
+        _check_anchor(REPO, "quota_routing.capacity", *CONSUMERS["quota_routing.capacity"][0])
+        tree = ast.parse("buf = Vec_with_capacity(1024)\n")
+        self.assertFalse(_py_has_dict_membership_and_subscript(tree, "capacity", "qr"))
+
+    # spec: specs/ap/rsi.md#R5
+    def test_rejects_commented_or_string_only_consumers(self) -> None:
+        orig_pick = (REPO / AGY_PICK_PATH).read_text(encoding="utf-8")
+        commented_pick = orig_pick.replace(
+            'if "capacity" in qr:',
+            'if False:  # if "capacity" in qr:',
+        ).replace(
+            'rc = qr["capacity"]',
+            'rc = {}  # rc = qr["capacity"]',
         )
+        string_pick = orig_pick.replace(
+            'if "capacity" in qr:',
+            '_inert = \'if "capacity" in qr:\\n        rc = qr["capacity"]\'\n    if False:',
+        ).replace(
+            'rc = qr["capacity"]',
+            'rc = {}',
+        )
+        for label, bad_src in (("comment", commented_pick), ("string", string_pick)):
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
+                root = _mirror_repo_for_fixture(Path(tmp), {AGY_PICK_PATH: bad_src})
+                with self.assertRaisesRegex(AssertionError, r"consumer anchor broken.*quota_routing\.capacity"):
+                    validate_policy_consumption(self.policy, root)
+
+        orig_pol = (REPO / "crates/ap/src/policy.rs").read_text(encoding="utf-8")
+        commented_pol = orig_pol.replace(
+            'member_object(policy, "scheduling", &["lead_preference"])',
+            'member_object(policy, "scheduling", &[] /* "lead_preference" */)',
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _mirror_repo_for_fixture(Path(tmp), {"crates/ap/src/policy.rs": commented_pol})
+            with self.assertRaisesRegex(AssertionError, r"consumer anchor broken.*scheduling\.lead_preference"):
+                validate_policy_consumption(self.policy, root)
 
     # spec: specs/ap/rsi.md#R5
     def test_rejects_unregistered_top_level_key(self) -> None:
@@ -183,23 +367,6 @@ class PolicyConsumptionTest(unittest.TestCase):
         pol["quota_routing"]["new_knob"] = 42
         with self.assertRaisesRegex(AssertionError, r"unregistered child key.*quota_routing.*new_knob"):
             validate_policy_consumption(pol, REPO)
-
-    # spec: specs/ap/rsi.md#R5
-    def test_rejects_broken_agy_pick_capacity_consumer(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            # Mirror all referenced files, then break agy-pick's capacity consumer.
-            needed = {rel for checks in CONSUMERS.values() for rel, _ in checks}
-            needed.update(EXISTING_CHECKER.values())
-            for rel in needed:
-                dst = root / rel
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                content = (REPO / rel).read_text(encoding="utf-8")
-                if rel == AGY_PICK_PATH:
-                    content = content.replace('rc = qr["capacity"]', 'rc = {}')
-                dst.write_text(content, encoding="utf-8")
-            with self.assertRaisesRegex(AssertionError, r"consumer anchor broken.*quota_routing\.capacity"):
-                validate_policy_consumption(self.policy, root)
 
     # spec: specs/ap/rsi.md#R5
     def test_rejects_overlapping_partition(self) -> None:
