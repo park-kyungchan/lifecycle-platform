@@ -20,8 +20,13 @@ pub const ENGINE_INDEX_LOCK_NS: i32 = 1_869_509_681;
 /// `pg_stat_activity` to defer online index reconciliation as `busy`.
 pub const DEFAULT_MIN_XACT_AGE_SECS: u64 = 10;
 
-/// Statement timeout applied on the dedicated reconciler connection.
-pub const DEFAULT_RECONCILE_STATEMENT_TIMEOUT: &str = "300s";
+/// Statement timeout / total budget (seconds) applied on the dedicated
+/// reconciler connection, well inside `ap-deliver`'s 330s subprocess cap.
+pub const DEFAULT_RECONCILE_BUDGET_SECS: u64 = 240;
+
+/// Minimum remaining budget (seconds) required to run optional
+/// `VACUUM (ANALYZE)` after index creation.
+const MIN_VACUUM_BUDGET_SECS: u64 = 15;
 
 /// Environment variable that opts out of online engine index reconciliation
 /// during rollback (`ONT_SKIP_ENGINE_INDEX_RECONCILE=1`).
@@ -94,7 +99,7 @@ pub const ENGINE_ACTION_LOG_INDEXES: &[EngineIndexSpec] = &[EngineIndexSpec {
 pub struct ReconcileOptions {
     pub skip_env: bool,
     pub min_xact_age_secs: u64,
-    pub statement_timeout: &'static str,
+    pub total_budget_secs: u64,
 }
 
 impl Default for ReconcileOptions {
@@ -102,7 +107,7 @@ impl Default for ReconcileOptions {
         Self {
             skip_env: false,
             min_xact_age_secs: DEFAULT_MIN_XACT_AGE_SECS,
-            statement_timeout: DEFAULT_RECONCILE_STATEMENT_TIMEOUT,
+            total_budget_secs: DEFAULT_RECONCILE_BUDGET_SECS,
         }
     }
 }
@@ -147,6 +152,40 @@ fn exec_single_statement(conn: &mut PgConn, sql: &str) -> Result<(), DdlError> {
 
 fn pg_err(e: PgError) -> DdlError {
     DdlError::new("store_failure", e.to_string())
+}
+
+/// Classify transient CIC/DCI failures (`57014` statement_timeout/cancel,
+/// `40P01` deadlock, `55P03` lock_not_available, `08*` connection errors) as
+/// retryable deferrals rather than hard `store_failure` halts (`R47`).
+fn concurrent_ddl_err(e: PgError, is_create: bool) -> DdlError {
+    let sqlstate = e.sqlstate.as_deref().unwrap_or_default();
+    if matches!(sqlstate, "57014" | "40P01" | "55P03") || sqlstate.starts_with("08") {
+        let code = if is_create {
+            "engine_index_build_invalid"
+        } else {
+            "engine_index_reconcile_busy"
+        };
+        return DdlError::new(code, e.to_string());
+    }
+    pg_err(e)
+}
+
+fn remaining_secs(deadline: std::time::Instant) -> u64 {
+    deadline
+        .saturating_duration_since(std::time::Instant::now())
+        .as_secs()
+}
+
+fn set_remaining_timeout(conn: &mut PgConn, deadline: std::time::Instant) -> Result<u64, DdlError> {
+    let rem = remaining_secs(deadline);
+    if rem == 0 {
+        return Err(DdlError::new(
+            "engine_index_reconcile_busy",
+            "online index reconcile budget exhausted before completing DDL",
+        ));
+    }
+    exec_single_statement(conn, &format!("SET statement_timeout = '{rem}s'"))?;
+    Ok(rem)
 }
 
 fn col_text(row: &PgRow, i: usize) -> Option<&str> {
@@ -421,12 +460,38 @@ pub fn reconcile_engine_indexes_on_conn(
         ));
     }
 
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_secs(opts.total_budget_secs.max(1));
+
+    // B1: Always release session advisory lock and reset session GUCs on every
+    // exit path (production `_online` also drops the dedicated connection).
+    let result = reconcile_locked_body(conn, pg_schema, opts, deadline);
+    if !conn.is_broken() && conn.transaction_status() == b'I' {
+        let _ = exec_single_statement(conn, "RESET statement_timeout");
+        let _ = exec_single_statement(conn, "RESET lock_timeout");
+        let _ = conn.query(
+            &format!(
+                "SELECT pg_catalog.pg_advisory_unlock({ENGINE_INDEX_LOCK_NS}, pg_catalog.hashtext($1))"
+            ),
+            &[PgParam::text(pg_schema.to_string())],
+        );
+    }
+    result
+}
+
+fn reconcile_locked_body(
+    conn: &mut PgConn,
+    pg_schema: &str,
+    opts: ReconcileOptions,
+    deadline: std::time::Instant,
+) -> Result<Value, DdlError> {
     let formatted_schema = pg_format_ident(conn, pg_schema)?;
     let mut warnings: Vec<String> = Vec::new();
 
     // S-1: Pre-check pg_stat_activity strictly for client backends holding a
     // snapshot (backend_xmin IS NOT NULL) older than min_xact_age_secs.
-    // Warn only on snapshot-less idle-in-transaction sessions.
+    // Warn only on snapshot-less idle-in-transaction sessions or rows whose
+    // state is hidden due to insufficient stats privileges (N1).
     let min_age_i64 = i64::try_from(opts.min_xact_age_secs)
         .map_err(|_| DdlError::new("invalid_argument", "min_xact_age_secs out of range"))?;
     let act_rows = conn
@@ -436,7 +501,8 @@ pub fn reconcile_engine_indexes_on_conn(
                COALESCE(state, ''), \
                (backend_xmin IS NOT NULL), \
                COALESCE(extract(epoch FROM (clock_timestamp() - xact_start))::bigint, 0)::text, \
-               (backend_xmin IS NOT NULL AND xact_start <= now() - ($1::bigint * interval '1 second')) \
+               (backend_xmin IS NOT NULL AND xact_start <= now() - ($1::bigint * interval '1 second')), \
+               (state IS NULL) \
              FROM pg_catalog.pg_stat_activity \
              WHERE datname = current_database() \
                AND pid <> pg_backend_pid() \
@@ -444,6 +510,7 @@ pub fn reconcile_engine_indexes_on_conn(
                AND ( \
                  (backend_xmin IS NOT NULL AND xact_start <= now() - ($1::bigint * interval '1 second')) \
                  OR (state IN ('idle in transaction', 'idle in transaction (aborted)') AND backend_xmin IS NULL) \
+                 OR state IS NULL \
                ) \
              ORDER BY 5 DESC, xact_start ASC NULLS LAST",
             &[PgParam::int8(min_age_i64)],
@@ -454,6 +521,7 @@ pub fn reconcile_engine_indexes_on_conn(
         let state = col_text(r, 1).unwrap_or("unknown");
         let age_s = col_text(r, 3).unwrap_or("0");
         let blocks = col_bool(r, 4).unwrap_or(false);
+        let hidden = col_bool(r, 5).unwrap_or(false);
         if blocks {
             return Err(DdlError::new(
                 "engine_index_reconcile_busy",
@@ -462,18 +530,19 @@ pub fn reconcile_engine_indexes_on_conn(
                 ),
             ));
         }
-        warnings.push(format!(
-            "snapshotless_idle_in_transaction:pid={pid}:state={state}:age_s={age_s}"
-        ));
+        if hidden {
+            warnings.push(format!("stats_visibility_restricted:pid={pid}"));
+        } else {
+            warnings.push(format!(
+                "snapshotless_idle_in_transaction:pid={pid}:state={state}:age_s={age_s}"
+            ));
+        }
     }
 
     // Lock safety: never set a short lock_timeout during CIC/DCI; bound solely
-    // via statement_timeout.
+    // via remaining overall deadline budget.
     exec_single_statement(conn, "SET lock_timeout = 0")?;
-    exec_single_statement(
-        conn,
-        &format!("SET statement_timeout = '{}'", opts.statement_timeout),
-    )?;
+    let _ = set_remaining_timeout(conn, deadline)?;
 
     let mut index_results = Vec::new();
     let mut overall = "already_valid";
@@ -493,7 +562,7 @@ pub fn reconcile_engine_indexes_on_conn(
             ));
         };
 
-        if let Some(ref rel_oid) = initial.rel_oid {
+        if initial.rel_oid.is_some() {
             let wrong_kind = initial.relkind.as_deref() != Some("i");
             let wrong_table = initial.indrelid.as_deref() != Some(target_oid.as_str());
             if wrong_kind || wrong_table {
@@ -505,7 +574,6 @@ pub fn reconcile_engine_indexes_on_conn(
                     ),
                 ));
             }
-            let _ = rel_oid;
         }
 
         // S-8: warn if duplicate equivalent index exists under another name.
@@ -567,12 +635,20 @@ pub fn reconcile_engine_indexes_on_conn(
                 "recovering_invalid_index:{pg_schema}.{}:valid={}:ready={}:live={}",
                 spec.name, initial.indisvalid, initial.indisready, initial.indislive
             ));
-            exec_single_statement(conn, &spec.drop_sql(&formatted_schema))?;
+            let _ = set_remaining_timeout(conn, deadline)?;
+            let drop_sql = spec.drop_sql(&formatted_schema);
+            let drop_stmt = assert_single_statement(&drop_sql)?;
+            conn.simple_query(drop_stmt)
+                .map_err(|e| concurrent_ddl_err(e, false))?;
             recovered = true;
         }
 
         // State 3: Create (never schema-qualify index name in CREATE INDEX).
-        exec_single_statement(conn, &spec.create_sql(&formatted_schema))?;
+        let _ = set_remaining_timeout(conn, deadline)?;
+        let create_sql = spec.create_sql(&formatted_schema);
+        let create_stmt = assert_single_statement(&create_sql)?;
+        conn.simple_query(create_stmt)
+            .map_err(|e| concurrent_ddl_err(e, true))?;
 
         // Mandatory catalog readback verification.
         let after = inspect_index(conn, pg_schema, spec)?.ok_or_else(|| {
@@ -605,10 +681,19 @@ pub fn reconcile_engine_indexes_on_conn(
 
         // S-2: standalone VACUUM (ANALYZE) updates visibility map for
         // Index-Only Scans on action_count (SHARE UPDATE EXCLUSIVE only).
-        if let Err(e) = exec_single_statement(
-            conn,
-            &format!("VACUUM (ANALYZE) {formatted_schema}.{}", quoted(spec.table)),
-        ) {
+        // Skip cleanly if remaining budget is below MIN_VACUUM_BUDGET_SECS.
+        let vac_rem = remaining_secs(deadline);
+        if vac_rem < MIN_VACUUM_BUDGET_SECS {
+            warnings.push(format!(
+                "vacuum_analyze_skipped_budget:{pg_schema}.{}:rem_s={vac_rem}",
+                spec.table
+            ));
+        } else if let Err(e) = set_remaining_timeout(conn, deadline).and_then(|_| {
+            exec_single_statement(
+                conn,
+                &format!("VACUUM (ANALYZE) {formatted_schema}.{}", quoted(spec.table)),
+            )
+        }) {
             warnings.push(format!(
                 "vacuum_analyze_failed:{pg_schema}.{}:{}",
                 spec.table, e.message
@@ -681,5 +766,21 @@ mod tests {
         assert!(assert_single_statement("SET lock_timeout = 0; DROP INDEX x").is_err());
         assert!(assert_single_statement("SET lock_timeout = 0;").is_ok());
         assert!(assert_single_statement("SET lock_timeout = 0").is_ok());
+    }
+
+    #[test]
+    fn transient_concurrent_ddl_sqlstates_defer_instead_of_halting() {
+        for state in ["57014", "40P01", "55P03", "08006"] {
+            assert_eq!(
+                concurrent_ddl_err(PgError::server(state, "transient"), true).code,
+                "engine_index_build_invalid"
+            );
+            assert_eq!(
+                concurrent_ddl_err(PgError::server(state, "transient"), false).code,
+                "engine_index_reconcile_busy"
+            );
+        }
+        let perm = PgError::server("42501", "permission denied");
+        assert_eq!(concurrent_ddl_err(perm, true).code, "store_failure");
     }
 }

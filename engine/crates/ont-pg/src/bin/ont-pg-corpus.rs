@@ -41,7 +41,8 @@ const USAGE: &str = "usage: ont-pg-corpus sync-and-bench --sqlite-dir <dir> [--s
        ont-pg-corpus install-ddl --sqlite-dir <dir> [--io-timeout-ms <n>] and the connection options above
        ont-pg-corpus export --to <new.sqlite> [--sqlite-dir <dir>] [--io-timeout-ms <n>] and the connection options above
        ont-pg-corpus bench-gate --input <path|-> [--factor 1.5] [--floor-ms 15.0] [--include-reads]
-       ont-pg-corpus check-ddl|refresh-ddl|rollback-ddl|reconcile-indexes --pg-socket-dir <dir> --pg-port <port> --pg-database <db> --pg-user <user> --pg-schema <schema> [--domain <name>] [--reader-role <role>] [--expect-legacy] [--verified-backup <path>] [--mode phased|atomic] [--batch-size <n>] [--batch-sleep-ms <n>] [--lock-timeout-ms <n>] [--allow-unverified-restore] [--clear-rollback-hold] [--target legacy-fields-v0] [--reason operator|pack-upgrade] [--drop-column] [--dry-run]
+       ont-pg-corpus check-ddl|refresh-ddl|rollback-ddl --pg-socket-dir <dir> --pg-port <port> --pg-database <db> --pg-user <user> --pg-schema <schema> [--domain <name>] [--reader-role <role>] [--expect-legacy] [--verified-backup <path>] [--mode phased|atomic] [--batch-size <n>] [--batch-sleep-ms <n>] [--lock-timeout-ms <n>] [--allow-unverified-restore] [--clear-rollback-hold] [--target legacy-fields-v0] [--reason operator|pack-upgrade] [--drop-column] [--dry-run]
+       ont-pg-corpus reconcile-indexes --pg-socket-dir <dir> --pg-port <port> --pg-database <db> --pg-user <user> --pg-schema <schema> [--domain <name>] [--reader-role <role>]
 sync-and-bench also takes [--io-timeout-ms <n>] (its copy connection; none by default)
 --secrets-json is required unless --host is a socket directory (beginning with /) and --user is not postgres";
 /// The one reader role, of the domain `corpus` only; no other domain has one.

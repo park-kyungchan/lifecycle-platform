@@ -534,6 +534,8 @@ fn summarize_check_ddl(parsed: &Value) -> Value {
     let engine_indexes_ok = parsed.get("engine_indexes_ok").and_then(Value::as_bool);
     let reconcile_step = if skip_env {
         "skipped_by_env"
+    } else if engine_indexes_ok.is_none() {
+        "capability_unknown"
     } else if engine_indexes_ok == Some(false) {
         "reconcile_pending"
     } else {

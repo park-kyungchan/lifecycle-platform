@@ -1356,14 +1356,14 @@ fn wave18_online_engine_index_reconciler_and_usability() {
         ont_pg::ReconcileOptions {
             skip_env: false,
             min_xact_age_secs: 0,
-            statement_timeout: "300s",
+            total_budget_secs: 240,
         },
     )
     .unwrap_err();
     assert_eq!(err.code, "engine_index_reconcile_busy", "{err:?}");
     blocker.rollback().unwrap();
 
-    // 7. Advisory lock contention -> busy.
+    // 7. Advisory lock contention -> busy (explicit unlock avoids drop race).
     let mut lock_holder = db.conn();
     let locked = lock_holder
         .query(
@@ -1382,6 +1382,16 @@ fn wave18_online_engine_index_reconciler_and_usability() {
     )
     .unwrap_err();
     assert_eq!(err.code, "engine_index_reconcile_busy", "{err:?}");
+    let unlocked = lock_holder
+        .query(
+            &format!(
+                "SELECT pg_advisory_unlock({}, hashtext('work'))",
+                ont_pg::ENGINE_INDEX_LOCK_NS
+            ),
+            &[],
+        )
+        .unwrap();
+    assert_eq!(unlocked.rows[0].get(0), Some("t"));
     drop(lock_holder);
 
     // 8. Normal create -> created, then idempotent -> already_valid.

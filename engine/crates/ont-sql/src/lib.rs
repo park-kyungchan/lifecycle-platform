@@ -785,12 +785,18 @@ pub const ENGINE_SQLITE_INDEXES: &[(&str, &str)] = &[
 /// logged to stderr.
 fn ensure_engine_indexes(connection: &Connection) {
     let mut present = BTreeSet::new();
-    let query_res = connection.prepare(
+    let names_sql = ENGINE_SQLITE_INDEXES
+        .iter()
+        .map(|(n, _)| format!("'{n}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let probe_sql = format!(
         "SELECT name FROM sqlite_master \
          WHERE type='index' \
            AND tbl_name IN ('fn_calls', 'action_log') \
-           AND name IN ('fn_calls_by_call', 'action_log_by_outcome_seq')",
+           AND name IN ({names_sql})"
     );
+    let query_res = connection.prepare(&probe_sql);
     match query_res {
         Ok(mut stmt) => match stmt.query_map([], |r| r.get::<_, String>(0)) {
             Ok(rows) => {

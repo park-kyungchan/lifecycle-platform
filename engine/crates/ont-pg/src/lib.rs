@@ -29,7 +29,7 @@ pub use ddl_ops::{
 };
 pub use dialect::{TranslatedSql, translate_select, translate_select_views};
 pub use engine_indexes::{
-    DEFAULT_MIN_XACT_AGE_SECS, DEFAULT_RECONCILE_STATEMENT_TIMEOUT, ENGINE_ACTION_LOG_INDEXES,
+    DEFAULT_MIN_XACT_AGE_SECS, DEFAULT_RECONCILE_BUDGET_SECS, ENGINE_ACTION_LOG_INDEXES,
     ENGINE_INDEX_LOCK_NS, EngineIndexSpec, ReconcileOptions, SKIP_RECONCILE_ENV,
     probe_engine_indexes, reconcile_engine_indexes_on_conn, reconcile_engine_indexes_online,
 };
