@@ -5708,7 +5708,16 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
         && let Some(tip) = c.rec["tip"].as_str().map(str::to_owned)
         && hex40(&tip)
     {
-        ont_pg_corpus(s, &mut c, &tip);
+        // W10C-F8: never overwrite a parity-verified ont-pg-corpus when engine_at()
+        // differs from tip's engine/ tree (e.g. after an engine rollback).
+        let tip_tree = match engine_tree(s, &c, &tip) {
+            Tree::Id(id) => Some(id),
+            _ => None,
+        };
+        let installed_engine = engine_at(s, &c);
+        if installed_engine.is_none() || tip_tree == installed_engine {
+            ont_pg_corpus(s, &mut c, &tip);
+        }
     }
     if let (true, None, Some(list)) = (ended, r.get("rollback"), r["checkouts"].as_array()) {
         let rows: Vec<Value> = list
@@ -6240,6 +6249,14 @@ mod pg_ddl_tests {
                 if program.ends_with("/ont") && args == ["help"] {
                     return ok_out(r#"{"commands":[{"command":"pg check-ddl"}]}"#);
                 }
+                if program.ends_with("/ont") && args == ["--version"] {
+                    return Ok(Reply {
+                        success: false,
+                        exit: Some(1),
+                        bytes: Vec::new(),
+                        stdout: Vec::new(),
+                    });
+                }
                 if program.ends_with("/ont-pg-corpus") && args == ["help"] {
                     return ok_out("usage: ont-pg-corpus check-ddl");
                 }
@@ -6292,6 +6309,14 @@ mod pg_ddl_tests {
             fn call(&mut self, program: &str, args: &[String], _input: &Value, _ms: u64) -> Answer {
                 if program.ends_with("/ont") && args == ["help"] {
                     return ok_out(r#"{"commands":[{"command":"pg check-ddl"}]}"#);
+                }
+                if program.ends_with("/ont") && args == ["--version"] {
+                    return Ok(Reply {
+                        success: false,
+                        exit: Some(1),
+                        bytes: Vec::new(),
+                        stdout: Vec::new(),
+                    });
                 }
                 Ok(Reply {
                     success: false,

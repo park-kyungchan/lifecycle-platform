@@ -619,71 +619,74 @@ fn audit_packer_functions(
         (HOT_PACK_FN_NAME, format!("{s}.{HOT_PACK_FN_NAME}(jsonb)")),
         (HOT_TRIGGER_FN_NAME, format!("{s}.{HOT_TRIGGER_FN_NAME}()")),
     ] {
-        if has_function(conn, pg_schema, fname)? {
-            let own_r = conn
-                .query(
-                    "SELECT pg_catalog.pg_get_userbyid(p.proowner), pg_catalog.pg_get_userbyid(n.nspowner) \
-                     FROM pg_catalog.pg_proc p \
-                     JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
-                     WHERE n.nspname = $1 AND p.proname = $2",
-                    &[
-                        PgParam::text(pg_schema.to_string()),
-                        PgParam::text(fname.to_string()),
-                    ],
-                )
-                .map_err(pg_err)?;
-            if let Some(row) = own_r.rows.first() {
-                let powner = col_text(row, 0).unwrap_or_default();
-                let nowner = col_text(row, 1).unwrap_or_default();
-                if powner != nowner {
-                    issues.push(format!(
-                        "function {pg_schema}.{fname} proowner={powner} != schema owner {nowner}"
-                    ));
-                }
+        let oid_r = conn
+            .query(
+                "SELECT pg_catalog.to_regprocedure($1)::oid::text",
+                &[PgParam::text(sig.clone())],
+            )
+            .map_err(pg_err)?;
+        let Some(_oid) = oid_r.rows.first().and_then(|x| col_text(x, 0)) else {
+            if has_function(conn, pg_schema, fname)? {
+                issues.push(format!("missing exact function signature {sig}"));
             }
+            continue;
+        };
+        let own_r = conn
+            .query(
+                "SELECT pg_catalog.pg_get_userbyid(p.proowner), pg_catalog.pg_get_userbyid(n.nspowner) \
+                 FROM pg_catalog.pg_proc p \
+                 JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
+                 WHERE p.oid = pg_catalog.to_regprocedure($1)",
+                &[PgParam::text(sig.clone())],
+            )
+            .map_err(pg_err)?;
+        for row in &own_r.rows {
+            let powner = col_text(row, 0).unwrap_or_default();
+            let nowner = col_text(row, 1).unwrap_or_default();
+            if powner != nowner {
+                issues.push(format!(
+                    "function {sig} proowner={powner} != schema owner {nowner}"
+                ));
+            }
+        }
+        let r = conn
+            .query(
+                "SELECT pg_catalog.has_function_privilege('public', $1, 'EXECUTE')",
+                &[PgParam::text(sig.clone())],
+            )
+            .map_err(pg_err)?;
+        if r.rows.first().and_then(|x| col_bool(x, 0)).unwrap_or(false) {
+            issues.push(format!("public holds EXECUTE on {sig}"));
+        }
+        if let Some(reader) = reader_role {
             let r = conn
                 .query(
-                    "SELECT pg_catalog.has_function_privilege('public', $1, 'EXECUTE')",
-                    &[PgParam::text(sig.clone())],
+                    "SELECT pg_catalog.has_function_privilege($1, $2, 'EXECUTE')",
+                    &[
+                        PgParam::text(reader.to_string()),
+                        PgParam::text(sig.clone()),
+                    ],
                 )
                 .map_err(pg_err)?;
             if r.rows.first().and_then(|x| col_bool(x, 0)).unwrap_or(false) {
-                issues.push(format!("public holds EXECUTE on {sig}"));
+                issues.push(format!("{reader} holds EXECUTE on {sig}"));
             }
-            if let Some(reader) = reader_role {
-                let r = conn
-                    .query(
-                        "SELECT pg_catalog.has_function_privilege($1, $2, 'EXECUTE')",
-                        &[
-                            PgParam::text(reader.to_string()),
-                            PgParam::text(sig.clone()),
-                        ],
-                    )
-                    .map_err(pg_err)?;
-                if r.rows.first().and_then(|x| col_bool(x, 0)).unwrap_or(false) {
-                    issues.push(format!("{reader} holds EXECUTE on {sig}"));
-                }
-            }
-            let non_owner_exec = conn
-                .query(
-                    "SELECT COALESCE(pg_catalog.pg_get_userbyid(a.grantee), 'public'), a.privilege_type \
-                     FROM pg_catalog.pg_proc p \
-                     JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace, \
-                     LATERAL pg_catalog.aclexplode(COALESCE(p.proacl, pg_catalog.acldefault('f', p.proowner))) a \
-                     WHERE n.nspname = $1 AND p.proname = $2 AND a.grantee <> p.proowner",
-                    &[
-                        PgParam::text(pg_schema.to_string()),
-                        PgParam::text(fname.to_string()),
-                    ],
-                )
-                .map_err(pg_err)?;
-            for row in &non_owner_exec.rows {
-                issues.push(format!(
-                    "unexpected function grant on {pg_schema}.{fname}: {} {}",
-                    col_text(row, 0).unwrap_or_default(),
-                    col_text(row, 1).unwrap_or_default()
-                ));
-            }
+        }
+        let non_owner_exec = conn
+            .query(
+                "SELECT COALESCE(pg_catalog.pg_get_userbyid(a.grantee), 'public'), a.privilege_type \
+                 FROM pg_catalog.pg_proc p, \
+                 LATERAL pg_catalog.aclexplode(COALESCE(p.proacl, pg_catalog.acldefault('f', p.proowner))) a \
+                 WHERE p.oid = pg_catalog.to_regprocedure($1) AND a.grantee <> p.proowner",
+                &[PgParam::text(sig.clone())],
+            )
+            .map_err(pg_err)?;
+        for row in &non_owner_exec.rows {
+            issues.push(format!(
+                "unexpected function grant on {sig}: {} {}",
+                col_text(row, 0).unwrap_or_default(),
+                col_text(row, 1).unwrap_or_default()
+            ));
         }
     }
     Ok(issues)

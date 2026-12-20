@@ -96,6 +96,7 @@ fn ont_pg_validates_numeric_and_enum_bounds_before_connecting() {
         &["pg", "refresh-ddl", "--mode", "bogus"][..],
         &["pg", "rollback-ddl", "--target", "bogus"][..],
         &["pg", "rollback-ddl", "--reason", "bogus"][..],
+        &["pg", "rollback-ddl", "--domain", "--dry-run"][..],
         &["pg", "check-ddl", "--pg-port", "0"][..],
     ] {
         let (code, val) = invoke(bad);
