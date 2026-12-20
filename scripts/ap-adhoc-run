@@ -35,6 +35,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -120,7 +121,39 @@ STRIPPED_CHILD_ENV_VARS: tuple[str, ...] = (
     "ANTHROPIC_AUTH_TOKEN",
     "AP_FK_SESSION",
     "AP_FK_ROLE",
+    "TRACESTATE",
+    "tracestate",
+    "traceparent",
 )
+
+W3C_TRACEPARENT_RE = re.compile(r"^00-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})\Z")
+
+
+def _mint_nonzero_hex(nbytes: int) -> str:
+    zero = "0" * (nbytes * 2)
+    while True:
+        val = secrets.token_hex(nbytes)
+        if val != zero:
+            return val
+
+
+def resolve_or_mint_traceparent(raw: str | None) -> tuple[str, str, str | None]:
+    """Validate strict W3C v00 TRACEPARENT and return (child_traceparent, w3c_trace_id, parent_span_id).
+
+    Preserves trace_id and trace_flags on valid v00 input while minting a fresh non-zero child span_id.
+    On missing, non-v00 (including ff), malformed, or all-zero IDs, mints fresh non-zero trace_id and
+    span_id with parent_span_id=None and trace_flags='01'.
+    """
+    if raw:
+        m = W3C_TRACEPARENT_RE.match(raw.strip())
+        if m:
+            trace_id, parent_id, flags = m.group(1), m.group(2), m.group(3)
+            if trace_id != "0" * 32 and parent_id != "0" * 16:
+                span_id = _mint_nonzero_hex(8)
+                return f"00-{trace_id}-{span_id}-{flags}", trace_id, parent_id
+    trace_id = _mint_nonzero_hex(16)
+    span_id = _mint_nonzero_hex(8)
+    return f"00-{trace_id}-{span_id}-01", trace_id, None
 
 
 def _is_opus_model(model: str | None) -> bool:
@@ -136,10 +169,19 @@ def refuse(code: str, detail: str, exit_code: int = 2) -> None:
     sys.exit(exit_code)
 
 
-def sanitize_env(base: dict[str, str] | None = None, *, task: str | None = None) -> dict[str, str]:
+def sanitize_env(
+    base: dict[str, str] | None = None,
+    *,
+    task: str | None = None,
+    traceparent: str | None = None,
+) -> dict[str, str]:
     env = dict(os.environ if base is None else base)
     for var in STRIPPED_CHILD_ENV_VARS:
         env.pop(var, None)
+    # Prevent internal ad-hoc worker invocations from recording synthetic PreInvocation requests (W5-4).
+    env["AP_REQUEST_SKIP"] = "1"
+    if traceparent:
+        env["TRACEPARENT"] = traceparent
     if task:
         env["AP_ADHOC_ROLE"] = task
     return env
@@ -920,6 +962,7 @@ def run_attempt(
     prompt_text: str,
     out_path: Path,
     log_path: Path,
+    traceparent: str | None = None,
 ) -> tuple[int, bool, int, str, str | None]:
     model = str(route["model"]).strip()
     effort = str(route.get("effort") or "").strip()
@@ -929,7 +972,7 @@ def run_attempt(
     if out_path.exists():
         out_path.unlink()
 
-    env = sanitize_env(task=args.task)
+    env = sanitize_env(task=args.task, traceparent=traceparent)
     log_offset = log_path.stat().st_size if log_path.exists() else 0
     codex_diag: str | None = None
 
@@ -1085,9 +1128,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    # Strip Anthropic API credentials and Session A FK role proof BEFORE any picker or child runs.
+    # Capture inbound W3C TRACEPARENT before stripping anything else, and drop TRACESTATE.
+    inbound_traceparent = os.environ.get("TRACEPARENT")
+    child_traceparent, w3c_trace_id, parent_span_id = resolve_or_mint_traceparent(inbound_traceparent)
+    # Strip Anthropic API credentials, Session A FK role proof, and TRACESTATE BEFORE any picker or child runs.
     for var in STRIPPED_CHILD_ENV_VARS:
         os.environ.pop(var, None)
+    os.environ["AP_REQUEST_SKIP"] = "1"
+    os.environ["TRACEPARENT"] = child_traceparent
     args = build_parser().parse_args(argv)
     if not TRACE_RE.match(args.trace_id):
         refuse("invalid_trace_id", args.trace_id, exit_code=2)
@@ -1202,7 +1250,8 @@ def main(argv: list[str] | None = None) -> int:
                 home = cand_home
                 attempts_run += 1
                 exit_code, timed_out, output_bytes, diag, failure_reason = run_attempt(
-                    runtime, route, args, effective_prompt_path, prompt_text, out_path, log_path
+                    runtime, route, args, effective_prompt_path, prompt_text, out_path, log_path,
+                    traceparent=child_traceparent,
                 )
                 if failure_reason is not None and exit_code == 0:
                     exit_code = 1
@@ -1253,6 +1302,9 @@ def main(argv: list[str] | None = None) -> int:
         fallback_reason = ";".join(fallback_transitions) if fallback_transitions else None
         sidecar = {
             "trace_id": args.trace_id,
+            "traceparent": child_traceparent,
+            "w3c_trace_id": w3c_trace_id,
+            "parent_span_id": parent_span_id,
             "task_class": args.task,
             "lane": args.lane,
             "runtime": runtime,

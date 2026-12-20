@@ -924,10 +924,51 @@ def main(argv: list[str]) -> int:
     triggers.extend(hook_tr)
 
     # Evaluate live `/` free space independently of backup.json and hook-last.json availability.
+    # Test-only override via AP_STORAGE_FAKE_DISK_JSON is strictly refused under systemd (INVOCATION_ID set).
+    fake_disk_raw = os.environ.get("AP_STORAGE_FAKE_DISK_JSON")
+    fake_disk_free: int | None = None
+    if fake_disk_raw:
+        if os.environ.get("INVOCATION_ID"):
+            print(
+                "ap-storage-check: ignoring AP_STORAGE_FAKE_DISK_JSON because INVOCATION_ID is set",
+                file=sys.stderr,
+            )
+        else:
+            try:
+                fd_obj = json.loads(fake_disk_raw)
+                if not isinstance(fd_obj, dict):
+                    raise ValueError("must be object")
+                total_b = fd_obj.get("total")
+                used_b = fd_obj.get("used")
+                free_b = fd_obj.get("free")
+                if (
+                    type(total_b) is not int
+                    or type(used_b) is not int
+                    or type(free_b) is not int
+                    or total_b <= 0
+                    or used_b < 0
+                    or free_b < 0
+                    or used_b + free_b > total_b
+                ):
+                    raise ValueError("invalid bounds")
+                fake_disk_free = free_b
+            except (ValueError, TypeError) as exc:
+                measurement_failed.append(
+                    {
+                        "metric": "root_free_gib",
+                        "target": "/",
+                        "cause": f"invalid_fake_disk_json: {exc}",
+                    }
+                )
     try:
-        root_free_bytes = (
-            int(args.root_free_bytes) if args.root_free_bytes is not None else shutil.disk_usage("/").free
-        )
+        if args.root_free_bytes is not None:
+            root_free_bytes = int(args.root_free_bytes)
+        elif fake_disk_free is not None:
+            root_free_bytes = fake_disk_free
+        elif fake_disk_raw and not os.environ.get("INVOCATION_ID"):
+            root_free_bytes = None
+        else:
+            root_free_bytes = shutil.disk_usage("/").free
     except OSError as exc:
         root_free_bytes = None
         measurement_failed.append(

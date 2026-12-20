@@ -125,6 +125,10 @@ tail_step() {
 }
 
 after_build="test_lesson_replay.py test_intake_suite.py test_question_set.py"
+# Single-place exclusion list for tests/test_*.py (every entry must exist and have a reason; checked by ci/test_check_jobs.py).
+TESTS_EXCLUDE=()
+# Paired reasons: "tests/test_example.py:reason"
+TESTS_EXCLUDE_REASONS=()
 # The Python steps, the one list of them: python_step_list prints one step per line, as the shell runs it (a line that
 # is empty or starts with `#` is no step). python_steps runs them one by one, in this order, and stops at the first
 # that fails; with `--jobs <N>` above 1 they run as up to N processes at once (python_steps_parallel).
@@ -153,31 +157,48 @@ python3 -I -B ci/check-schema-design.py
 python3 -I -B ci/check-schema-design.py --schema ontology/corpus.schema.json
 # Every skip site appends a declared id of ci/skips.json, and every declared id has its site.
 python3 -I -B ci/skips.py declared
-python3 -I -B -m unittest discover -s tests -p test_dashboard_sanitizer.py -v
-python3 -I -B -m unittest discover -s tests -p test_fk_compact_hook.py -v
 python3 -I -B scripts/test-ap-adhoc-run.py
-python3 -I -B -m unittest discover -s tests -p test_kcpalantir_feed.py -v
-python3 -I -B -m unittest discover -s tests -p test_ap_archive_wave12.py -v
-python3 -I -B -m unittest discover -s tests -p test_ap_archive_wave14.py -v
-python3 -I -B -m unittest discover -s tests -p test_ap_pg_dump_lock.py -v
-python3 -I -B -m unittest discover -s tests -p test_ap_disk_archive_hook.py -v
-python3 -I -B -m unittest discover -s tests -p test_ap_storage_check.py -v
-python3 -I -B -m unittest discover -s tests -p test_ap_storage_audit.py -v
 STEPS
+  # Every tests/test_*.py in LC_ALL=C sorted order, minus TESTS_EXCLUDE (Wave 15 auto-discovery).
+  local test excluded ex
+  if [ -d tests ]; then
+    for test in $(cd tests && LC_ALL=C ls -1 test_*.py 2>/dev/null | LC_ALL=C sort || true); do
+      excluded=0
+      for ex in "${TESTS_EXCLUDE[@]+"${TESTS_EXCLUDE[@]}"}"; do
+        if [ "$ex" = "tests/$test" ] || [ "$ex" = "$test" ]; then
+          excluded=1
+          break
+        fi
+      done
+      [ "$excluded" -eq 1 ] && continue
+      printf 'python3 -I -B -m unittest discover -s tests -p %s -v\n' "$test"
+    done
+  fi
   # Every ci/test_*.py in sorted order, but those that build their stores with the engine: each of these has a step
   # of its own after the build.
-  local test
   for test in $(cd ci && printf '%s\n' test_*.py | LC_ALL=C sort); do
     case " $after_build " in *" $test "*) continue ;; esac
     printf 'python3 -I -B -m unittest discover -s ci -p %s\n' "$test"
   done
 }
 python_steps_load() {
-  local line
+  local line py_tests=0
   python_step_lines=()
   while IFS= read -r line; do
-    case "$line" in ''|'#'*) ;; *) python_step_lines+=("$line") ;; esac
+    case "$line" in
+      ''|'#'*) ;;
+      *)
+        python_step_lines+=("$line")
+        case "$line" in
+          *"-s tests -p test_"*.py*) py_tests=$((py_tests + 1)) ;;
+        esac
+        ;;
+    esac
   done < <(python_step_list)
+  if [ "$py_tests" -eq 0 ]; then
+    echo "discovered 0 tests/test_*.py" >&2
+    return 1
+  fi
 }
 python_steps() {
   local step

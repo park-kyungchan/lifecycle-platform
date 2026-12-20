@@ -199,6 +199,36 @@ jobs:
           fi
           echo "run_rust=$run_rust" >> "$GITHUB_OUTPUT"
           echo "engine_changed=$engine_changed" >> "$GITHUB_OUTPUT"
+          echo "base_sha=${BASE_SHA:-}" >> "$GITHUB_OUTPUT"
+          echo "head_sha=${HEAD_SHA:-}" >> "$GITHUB_OUTPUT"
+      - name: Shadow scope resolution (non-blocking)
+        id: scope_shadow
+        if: steps.tree-checked.outputs.skip != 'true'
+        continue-on-error: true
+        shell: bash
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF: ${{ github.ref }}
+          BASE_SHA: ${{ steps.scope.outputs.base_sha }}
+          HEAD_SHA: ${{ steps.scope.outputs.head_sha }}
+          LEGACY_RUN_RUST: ${{ steps.scope.outputs.run_rust }}
+          LEGACY_ENGINE_CHANGED: ${{ steps.scope.outputs.engine_changed }}
+        run: |
+          set -euo pipefail
+          err_file="$(mktemp)"
+          trap 'rm -f "$err_file"' EXIT
+          rc=0
+          python3 -I -B ci/resolve-scope.py --shadow-step 2>"$err_file" || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            {
+              echo "### SHADOW_ERROR (ci/resolve-scope.py exited ${rc})"
+              echo '```text'
+              tail -n 40 "$err_file"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            cat "$err_file" >&2
+            exit "$rc"
+          fi
       - name: The engine of this tree
         id: rule
         if: steps.tree-checked.outputs.skip != 'true' && steps.scope.outputs.run_rust == 'true'

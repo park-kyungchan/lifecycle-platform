@@ -779,7 +779,8 @@ class ApAdhocRunTest(unittest.TestCase):
 
     def test_output_validity_guards_stream_json_and_auto_fallback(self):
         expected_keys = {
-            "trace_id", "task_class", "lane", "runtime", "role", "model", "model_family", "effort",
+            "trace_id", "traceparent", "w3c_trace_id", "parent_span_id",
+            "task_class", "lane", "runtime", "role", "model", "model_family", "effort",
             "account", "session", "started_at", "ended_at", "duration_seconds",
             "exit_code", "timed_out", "dry_run", "failure_reason", "output_bytes", "output_sha256",
             "output_path", "log_path", "author_family", "author_provenance", "author_sidecar",
@@ -1483,6 +1484,92 @@ class ApAdhocRunWave11Test(unittest.TestCase):
         s = json.loads((self.runs / "utf8-fb.run.json").read_text())
         self.assertEqual(s["runtime"], "codex")
         self.assertEqual(s["fallback_reason"], "claude_pick_malformed")
+
+    def test_w5_4_request_skip_and_w3c_traceparent_propagation(self):
+        # Verify child subprocess receives AP_REQUEST_SKIP=1, validated child TRACEPARENT, and NO TRACESTATE.
+        probe_agy = self.t / "probe-agy"
+        probe_agy.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "print(json.dumps({\n"
+            "  'AP_REQUEST_SKIP': os.environ.get('AP_REQUEST_SKIP'),\n"
+            "  'TRACEPARENT': os.environ.get('TRACEPARENT'),\n"
+            "  'TRACESTATE': os.environ.get('TRACESTATE'),\n"
+            "  'tracestate': os.environ.get('tracestate'),\n"
+            "  'traceparent': os.environ.get('traceparent'),\n"
+            "}))\n"
+        )
+        probe_agy.chmod(0o755)
+        inbound_tid = "4bf92f3577b34da6a3ce929d0e0e4736"
+        inbound_pid = "00f067aa0ba902b7"
+        inbound_tp = f"00-{inbound_tid}-{inbound_pid}-00"
+        r = subprocess.run(
+            [
+                "python3", "-I", str(WRAPPER),
+                "--trace-id", "tp-valid", "--runtime", "agy", "--task", "review",
+                "--prompt-file", str(self.prompt), "--out", str(self.out), "--runs-dir", str(self.runs),
+            ],
+            env=self._env(
+                AP_ADHOC_AGY_BIN=str(probe_agy),
+                TRACEPARENT=inbound_tp,
+                traceparent="00-invalid-lowercase-header",
+                TRACESTATE="rojo=00f067aa0ba902b7",
+                tracestate="congo=t61rcWkgMzE",
+            ),
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        child_env = json.loads(self.out.read_text())
+        self.assertEqual(child_env["AP_REQUEST_SKIP"], "1")
+        self.assertIsNone(child_env["TRACESTATE"])
+        self.assertIsNone(child_env["tracestate"])
+        self.assertIsNone(child_env["traceparent"])
+        side = json.loads((self.runs / "tp-valid.run.json").read_text())
+        self.assertEqual(side["trace_id"], "tp-valid")
+        self.assertEqual(side["w3c_trace_id"], inbound_tid)
+        self.assertEqual(side["parent_span_id"], inbound_pid)
+        self.assertEqual(side["traceparent"], child_env["TRACEPARENT"])
+        self.assertEqual(len(side["traceparent"]), 55)
+        parts = side["traceparent"].split("-")
+        self.assertEqual(parts[0], "00")
+        self.assertEqual(parts[1], inbound_tid)
+        self.assertNotEqual(parts[2], inbound_pid)
+        self.assertNotEqual(parts[2], "0" * 16)
+        self.assertEqual(parts[3], "00")
+
+        # Invalid, ff-version, and all-zero TRACEPARENT must mint fresh non-zero v00 TRACEPARENT with parent_span_id=None.
+        for label, bad_tp in (
+            ("missing", None),
+            ("ff", f"ff-{inbound_tid}-{inbound_pid}-01"),
+            ("zero_trace", f"00-{'0'*32}-{inbound_pid}-01"),
+            ("zero_parent", f"00-{inbound_tid}-{'0'*16}-01"),
+            ("inject", f"00-{inbound_tid}-{inbound_pid}-01; rm -rf /"),
+        ):
+            with self.subTest(case=label):
+                env = self._env(AP_ADHOC_AGY_BIN=str(probe_agy))
+                if bad_tp is None:
+                    env.pop("TRACEPARENT", None)
+                else:
+                    env["TRACEPARENT"] = bad_tp
+                r2 = subprocess.run(
+                    [
+                        "python3", "-I", str(WRAPPER),
+                        "--trace-id", f"tp-{label}", "--runtime", "agy", "--task", "review",
+                        "--prompt-file", str(self.prompt), "--out", str(self.out), "--runs-dir", str(self.runs),
+                        "--dry-run",
+                    ],
+                    env=env, capture_output=True, text=True,
+                )
+                self.assertEqual(r2.returncode, 0, r2.stderr)
+                s2 = json.loads((self.runs / f"tp-{label}.run.json").read_text())
+                self.assertIsNone(s2["parent_span_id"])
+                self.assertEqual(len(s2["traceparent"]), 55)
+                p2 = s2["traceparent"].split("-")
+                self.assertEqual(p2[0], "00")
+                self.assertNotEqual(p2[1], "0" * 32)
+                self.assertNotEqual(p2[2], "0" * 16)
+                self.assertEqual(p2[3], "01")
+                self.assertEqual(s2["w3c_trace_id"], p2[1])
 
 
 if __name__ == "__main__":

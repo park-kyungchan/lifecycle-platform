@@ -4689,3 +4689,181 @@ fn root_check_refuses_all_and_test_in_a_stage_view() {
         assert!(!err.contains("whole_suite_refused"), "{role:?}: {err}");
     }
 }
+
+/// Top-level child worker for `check_append_concurrent_threads_and_processes` (Wave 15, R2-MF-4).
+/// Double fork-bomb guard: returns immediately unless `AP_TEST_APPEND_CHILD_ID` is set.
+#[test]
+fn check_append_child_worker() {
+    let Ok(worker_raw) = std::env::var("AP_TEST_APPEND_CHILD_ID") else {
+        return;
+    };
+    let worker_id: usize = worker_raw.parse().expect("valid worker id");
+    let log_path = PathBuf::from(std::env::var("AP_TEST_APPEND_LOG").expect("AP_TEST_APPEND_LOG"));
+    let pad = "x".repeat(8192);
+    for seq in 0..50usize {
+        let rec = if seq % 2 == 0 {
+            serde_json::json!({"worker": worker_id, "seq": seq, "kind": "short"})
+        } else {
+            serde_json::json!({"worker": worker_id, "seq": seq, "kind": "wide", "pad": pad})
+        };
+        let outcome = ap::check::append_check_record_to(&log_path, &rec).expect("child append ok");
+        assert_eq!(
+            outcome,
+            ap::check::AppendOutcome::Locked,
+            "child worker {worker_id} seq {seq} must acquire flock"
+        );
+    }
+}
+
+/// Stress test: 16 OS threads + 8 child processes = 1,200 mixed short / 8 KiB JSONL appends.
+/// Asserts `AppendOutcome::Locked` in BOTH parent threads and child workers (R2-MF-4)
+/// plus exact `(worker, seq)` bijection and 1,200/1,200 valid JSON lines.
+#[test]
+fn check_append_concurrent_threads_and_processes() {
+    // Double fork-bomb guard: never spawn children when invoked in child mode.
+    if std::env::var_os("AP_TEST_APPEND_CHILD_ID").is_some() {
+        return;
+    }
+    let tmp = std::env::temp_dir().join(format!(
+        "ap-check-append-stress-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&tmp).unwrap();
+    let log_path = tmp.join("checks.jsonl");
+    let exe = std::env::current_exe().unwrap();
+
+    let mut handles = Vec::new();
+    for worker_id in 0..16usize {
+        let lp = log_path.clone();
+        handles.push(std::thread::spawn(move || {
+            let pad = "p".repeat(8192);
+            for seq in 0..50usize {
+                let rec = if seq % 2 == 0 {
+                    serde_json::json!({"worker": worker_id, "seq": seq, "kind": "short"})
+                } else {
+                    serde_json::json!({"worker": worker_id, "seq": seq, "kind": "wide", "pad": pad})
+                };
+                let outcome =
+                    ap::check::append_check_record_to(&lp, &rec).expect("thread append ok");
+                assert_eq!(
+                    outcome,
+                    ap::check::AppendOutcome::Locked,
+                    "parent thread {worker_id} seq {seq} must acquire flock"
+                );
+            }
+        }));
+    }
+
+    let mut children = Vec::new();
+    for worker_id in 16..24usize {
+        let child = Command::new(&exe)
+            .args([
+                "--exact",
+                "check_append_child_worker",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env("AP_TEST_APPEND_CHILD_ID", worker_id.to_string())
+            .env("AP_TEST_APPEND_LOG", &log_path)
+            .spawn()
+            .expect("spawn child worker");
+        children.push((worker_id, child));
+    }
+
+    for h in handles {
+        h.join().expect("thread finished cleanly");
+    }
+    for (wid, mut c) in children {
+        let status = c.wait().expect("wait child");
+        assert!(status.success(), "child worker {wid} failed: {status:?}");
+    }
+
+    let content = fs::read_to_string(&log_path).expect("read checks.jsonl");
+    let lines: Vec<&str> = content.lines().collect();
+    assert_eq!(lines.len(), 24 * 50, "expected exactly 1200 JSONL lines");
+    let mut seen = std::collections::BTreeSet::new();
+    for (i, line) in lines.iter().enumerate() {
+        let v: Value =
+            serde_json::from_str(line).unwrap_or_else(|e| panic!("line {i} invalid JSON: {e}"));
+        let w = v["worker"].as_u64().expect("worker u64") as usize;
+        let s = v["seq"].as_u64().expect("seq u64") as usize;
+        assert!(w < 24 && s < 50, "out of range ({w}, {s})");
+        assert!(seen.insert((w, s)), "duplicate ({w}, {s})");
+    }
+    assert_eq!(seen.len(), 24 * 50);
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn check_append_fail_open_when_lock_blocked_by_directory() {
+    let tmp = std::env::temp_dir().join(format!(
+        "ap-check-append-failopen-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&tmp).unwrap();
+    let log_path = tmp.join("checks.jsonl");
+    // Block sibling `<path>.lock` with a directory so open(O_RDWR) fails with EISDIR.
+    fs::create_dir_all(tmp.join("checks.jsonl.lock")).unwrap();
+    let rec = serde_json::json!({"ok": true, "mode": "failopen"});
+    let outcome = ap::check::append_check_record_to(&log_path, &rec).expect("fail-open write ok");
+    assert_eq!(outcome, ap::check::AppendOutcome::FallbackUnlocked);
+    let content = fs::read_to_string(&log_path).unwrap();
+    let parsed: Value = serde_json::from_str(content.trim()).unwrap();
+    assert_eq!(parsed, rec);
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn check_traceparent_validation_and_pc_env_prefix() {
+    let valid = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    assert_eq!(
+        ap::check::parse_valid_w3c_traceparent(valid).as_deref(),
+        Some(valid)
+    );
+    for bad in [
+        "",
+        "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        "00-00000000000000000000000000000000-00f067aa0ba902b7-01",
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01",
+        "00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01",
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01; rm -rf /",
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-0",
+        " 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01 ",
+    ] {
+        assert!(
+            ap::check::parse_valid_w3c_traceparent(bad).is_none(),
+            "must reject {bad:?}"
+        );
+    }
+    let pc = ap::check::Pc {
+        ssh: "user@pc".to_owned(),
+        work: "/tmp/work".to_owned(),
+        busy_load: 8.0,
+        min_available_mb: 2048,
+        max_slots: 3,
+        cargo_jobs: 6,
+        slot_wait_seconds: 180,
+        stages: None,
+    };
+    assert_eq!(
+        ap::check::format_pc_env_prefix(&pc, Some(valid)),
+        format!("TRACEPARENT={valid} AP_MAX_SLOTS=3 AP_CARGO_JOBS=6 AP_SLOT_WAIT_SECONDS=180")
+    );
+    assert_eq!(
+        ap::check::format_pc_env_prefix(&pc, Some("00-bad; id")),
+        "AP_MAX_SLOTS=3 AP_CARGO_JOBS=6 AP_SLOT_WAIT_SECONDS=180"
+    );
+    assert_eq!(
+        ap::check::format_pc_env_prefix(&pc, None),
+        "AP_MAX_SLOTS=3 AP_CARGO_JOBS=6 AP_SLOT_WAIT_SECONDS=180"
+    );
+}

@@ -5171,6 +5171,7 @@ fn r22_deliver_run_watches_unit_merged_alone_and_is_no_fallback() {
     let dir = TempDir::new("deliver-rule");
     let orch = Orchestrator::new(dir.path());
     orch.upsert_rule(deliver_rule()).unwrap();
+    orch.set_deliver_coalesce(Some(0)).unwrap();
     for kind in ["merge_installed", "finding_urgent", "deliver_terminal"] {
         let mut rule = deliver_rule();
         rule.name = format!("deliver-on-{kind}");
@@ -5197,6 +5198,7 @@ fn r22_a_merge_asks_for_one_delivery_without_waiting_and_later_merges_coalesce()
     let dir = TempDir::new("deliver-coalesce");
     let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
     orch.upsert_rule(deliver_rule()).unwrap();
+    orch.set_deliver_coalesce(Some(0)).unwrap();
     let t0 = 1_796_000_000;
     // An inbox event of the rule's kind asks for nothing: the rule reads the store, the merges
     // landed and not installed, and consumes no event.
@@ -5309,6 +5311,7 @@ fn r22_a_first_pass_that_installed_the_engine_runs_the_second_pass() {
     let dir = TempDir::new("deliver-engine");
     let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
     orch.upsert_rule(deliver_rule()).unwrap();
+    orch.set_deliver_coalesce(Some(0)).unwrap();
     let t0 = 1_796_000_000;
     let mut h = DeliverHost::new(None);
     h.merged("u-e");
@@ -5362,6 +5365,7 @@ fn r22_a_busy_delivery_is_asked_again_then_left_to_the_timer_without_a_finding()
     let dir = TempDir::new("deliver-busy");
     let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
     orch.upsert_rule(deliver_rule()).unwrap();
+    orch.set_deliver_coalesce(Some(0)).unwrap();
     let t0 = 1_796_000_000;
     let mut h = DeliverHost::new(None);
     h.merged("u-b");
@@ -5410,6 +5414,7 @@ fn deliver_once(
     let dir = TempDir::new(tag);
     let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
     orch.upsert_rule(deliver_rule()).unwrap();
+    orch.set_deliver_coalesce(Some(0)).unwrap();
     let t0 = 1_796_000_000;
     let mut h = DeliverHost::new(Some(deliver_record(0, "current", None, json!({}))));
     h.merged("u-t");
@@ -5618,6 +5623,7 @@ fn r22_a_finding_in_use_is_seen_again_or_reopened_and_a_busy_store_waits() {
     let dir = TempDir::new("deliver-finding-later");
     let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
     orch.upsert_rule(deliver_rule()).unwrap();
+    orch.set_deliver_coalesce(Some(0)).unwrap();
     let t0 = 1_796_000_000;
     let mut h = DeliverHost::new(None);
     h.merged("u-l");
@@ -5642,6 +5648,7 @@ fn r22_a_service_that_ends_without_a_record_is_terminal_after_the_grace() {
     let dir = TempDir::new("deliver-norecord");
     let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
     orch.upsert_rule(deliver_rule()).unwrap();
+    orch.set_deliver_coalesce(Some(0)).unwrap();
     let t0 = 1_796_000_000;
     let mut h = DeliverHost::new(Some(deliver_record(0, "current", None, json!({}))));
     h.merged("u-n");
@@ -5678,6 +5685,7 @@ fn r22_a_start_systemctl_refuses_is_retried_then_falls_back() {
     let dir = TempDir::new("deliver-start-fails");
     let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
     orch.upsert_rule(deliver_rule()).unwrap();
+    orch.set_deliver_coalesce(Some(0)).unwrap();
     let t0 = 1_796_000_000;
     let mut h = DeliverHost::new(None);
     h.merged("u-s");
@@ -5705,6 +5713,7 @@ fn r22_w13_stale_exit_foreign_success_and_mismatched_timer_y() {
     let dir = TempDir::new("w13-t03");
     let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
     orch.upsert_rule(deliver_rule()).unwrap();
+    orch.set_deliver_coalesce(Some(0)).unwrap();
     let t0 = 1_796_100_000;
     let mut h = DeliverHost::new(Some(deliver_record(
         0,
@@ -5746,6 +5755,7 @@ fn r22_w13_stale_exit_foreign_success_and_mismatched_timer_y() {
     let dir = TempDir::new("w13-t04a-ok");
     let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
     orch.upsert_rule(deliver_rule()).unwrap();
+    orch.set_deliver_coalesce(Some(0)).unwrap();
     let mut h = DeliverHost::new(Some(deliver_record(
         0,
         "current",
@@ -5772,6 +5782,7 @@ fn r22_w13_stale_exit_foreign_success_and_mismatched_timer_y() {
     let dir = TempDir::new("w13-t04a-fail");
     let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
     orch.upsert_rule(deliver_rule()).unwrap();
+    orch.set_deliver_coalesce(Some(0)).unwrap();
     let mut h = DeliverHost::new(Some(deliver_record(
         0,
         "current",
@@ -5821,6 +5832,7 @@ fn r22_w13_stale_exit_foreign_success_and_mismatched_timer_y() {
     let dir = TempDir::new("w13-t04b");
     let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
     orch.upsert_rule(deliver_rule()).unwrap();
+    orch.set_deliver_coalesce(Some(0)).unwrap();
     let mut h = DeliverHost::new(Some(deliver_record(
         0,
         "failed",
@@ -5854,6 +5866,7 @@ fn r22_w13_own_exit_own_failure_and_malformed_by_fail_closed() {
     let dir = TempDir::new("w13-t05");
     let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
     orch.upsert_rule(deliver_rule()).unwrap();
+    orch.set_deliver_coalesce(Some(0)).unwrap();
     let mut h = DeliverHost::new(Some(deliver_record(0, "current", None, json!({}))));
     h.invocation_id = Some("11111111111111111111111111111111");
     h.merged("u-t05");
@@ -5876,6 +5889,7 @@ fn r22_w13_own_exit_own_failure_and_malformed_by_fail_closed() {
     let dir = TempDir::new("w13-t06");
     let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
     orch.upsert_rule(deliver_rule()).unwrap();
+    orch.set_deliver_coalesce(Some(0)).unwrap();
     let mut h = DeliverHost::new(None);
     h.merged("u-t06");
     orch.tick_with(&mut h, t(t0)).unwrap();
@@ -5971,6 +5985,7 @@ fn r22_w13_own_exit_own_failure_and_malformed_by_fail_closed() {
         let dir = TempDir::new(&format!("w13-t07-{i}"));
         let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
         orch.upsert_rule(deliver_rule()).unwrap();
+        orch.set_deliver_coalesce(Some(0)).unwrap();
         let mut h = DeliverHost::new(Some(deliver_record(0, "current", None, json!({}))));
         h.invocation_id = Some("11111111111111111111111111111111");
         h.merged("u-t07");
@@ -5996,6 +6011,7 @@ fn r22_w13_grace_and_rearm_paths_t08_t09_t10_t13() {
     let dir = TempDir::new("w13-t08");
     let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
     orch.upsert_rule(deliver_rule()).unwrap();
+    orch.set_deliver_coalesce(Some(0)).unwrap();
     let mut h = DeliverHost::new(Some(deliver_record(0, "current", None, json!({}))));
     h.invocation_id = Some("11111111111111111111111111111111");
     h.merged("u-t08");
@@ -6012,6 +6028,7 @@ fn r22_w13_grace_and_rearm_paths_t08_t09_t10_t13() {
     let dir = TempDir::new("w13-t09");
     let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
     orch.upsert_rule(deliver_rule()).unwrap();
+    orch.set_deliver_coalesce(Some(0)).unwrap();
     let mut h = DeliverHost::new(Some(deliver_record(0, "current", None, json!({}))));
     h.invocation_id = Some("69a240cbe07e4aff92d9106d71318e37");
     h.exit = 3;
@@ -6027,6 +6044,7 @@ fn r22_w13_grace_and_rearm_paths_t08_t09_t10_t13() {
     let dir = TempDir::new("w13-t10");
     let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
     orch.upsert_rule(deliver_rule()).unwrap();
+    orch.set_deliver_coalesce(Some(0)).unwrap();
     let mut h = DeliverHost::new(Some(deliver_record(0, "current", None, json!({}))));
     h.exit = 3;
     h.merged("u-t10");
@@ -6042,6 +6060,7 @@ fn r22_w13_grace_and_rearm_paths_t08_t09_t10_t13() {
     let dir = TempDir::new("w13-t13a");
     let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
     orch.upsert_rule(deliver_rule()).unwrap();
+    orch.set_deliver_coalesce(Some(0)).unwrap();
     let mut h = DeliverHost::new(Some(deliver_record(0, "current", None, json!({}))));
     h.invocation_id = Some("11111111111111111111111111111111");
     h.merged("u-t13a");
@@ -6080,6 +6099,7 @@ fn r22_w13_grace_and_rearm_paths_t08_t09_t10_t13() {
     let dir = TempDir::new("w13-t13b");
     let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
     orch.upsert_rule(deliver_rule()).unwrap();
+    orch.set_deliver_coalesce(Some(0)).unwrap();
     let mut h = DeliverHost::new(Some(deliver_record(0, "current", None, json!({}))));
     h.invocation_id = Some("11111111111111111111111111111111");
     h.merged("u-t13b-1");
@@ -6176,6 +6196,7 @@ fn r22_w13_incident_a_n1_recheck_then_overwritten_exit_3_t14() {
     let dir = TempDir::new("w13-t14");
     let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
     orch.upsert_rule(deliver_rule()).unwrap();
+    orch.set_deliver_coalesce(Some(0)).unwrap();
     let t0 = 1_796_200_000;
     let mut h = DeliverHost::new(Some(deliver_record(
         0,
@@ -6236,6 +6257,7 @@ fn r22_w13_tip_recheck_older_b_and_newer_d_t15() {
     let dir = TempDir::new("w13-t15a");
     let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
     orch.upsert_rule(deliver_rule()).unwrap();
+    orch.set_deliver_coalesce(Some(0)).unwrap();
     let mut h = DeliverHost::new(Some(deliver_record(0, "current", None, json!({}))));
     h.invocation_id = Some("11111111111111111111111111111111");
     h.exit = 3;
@@ -6272,6 +6294,7 @@ fn r22_w13_tip_recheck_older_b_and_newer_d_t15() {
     let dir = TempDir::new("w13-t15a-bound");
     let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
     orch.upsert_rule(deliver_rule()).unwrap();
+    orch.set_deliver_coalesce(Some(0)).unwrap();
     let mut h = DeliverHost::new(Some(deliver_record(0, "current", None, json!({}))));
     h.invocation_id = Some("11111111111111111111111111111111");
     h.merged_sha("u-c-bound", TEST_SHA_C);
@@ -6308,6 +6331,7 @@ fn r22_w13_tip_recheck_older_b_and_newer_d_t15() {
     let dir = TempDir::new("w13-t15b-own");
     let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
     orch.upsert_rule(deliver_rule()).unwrap();
+    orch.set_deliver_coalesce(Some(0)).unwrap();
     let mut h = DeliverHost::new(Some(deliver_record(0, "current", None, json!({}))));
     h.invocation_id = Some("11111111111111111111111111111111");
     h.merged_sha("u-c2-own", TEST_SHA_C);
@@ -6342,6 +6366,7 @@ fn r22_w13_tip_recheck_older_b_and_newer_d_t15() {
     let dir = TempDir::new("w13-t15b");
     let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
     orch.upsert_rule(deliver_rule()).unwrap();
+    orch.set_deliver_coalesce(Some(0)).unwrap();
     let mut h = DeliverHost::new(Some(deliver_record(0, "current", None, json!({}))));
     h.invocation_id = Some("11111111111111111111111111111111");
     h.merged_sha("u-c2", TEST_SHA_C);
@@ -6382,6 +6407,7 @@ fn r22_w13_foreign_error_isolation_grace_and_ceiling_t16() {
     let dir = TempDir::new("w13-t16a");
     let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
     orch.upsert_rule(deliver_rule()).unwrap();
+    orch.set_deliver_coalesce(Some(0)).unwrap();
     let mut h = DeliverHost::new(Some(deliver_record(0, "current", None, json!({}))));
     h.invocation_id = Some("11111111111111111111111111111111");
     h.merged("u-t16a");
@@ -6427,6 +6453,7 @@ fn r22_w13_foreign_error_isolation_grace_and_ceiling_t16() {
     let dir = TempDir::new("w13-t16b");
     let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
     orch.upsert_rule(deliver_rule()).unwrap();
+    orch.set_deliver_coalesce(Some(0)).unwrap();
     let mut h = DeliverHost::new(Some(deliver_record(0, "current", None, json!({}))));
     h.invocation_id = Some("11111111111111111111111111111111");
     h.merged("u-t16b");
@@ -6483,6 +6510,7 @@ fn r22_w13_already_running_merge_n2_t17() {
     let dir = TempDir::new("w13-t17a");
     let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
     orch.upsert_rule(deliver_rule()).unwrap();
+    orch.set_deliver_coalesce(Some(0)).unwrap();
     let mut h = DeliverHost::new(Some(deliver_record(0, "current", None, json!({}))));
     h.active = "activating";
     h.invocation_id = Some(ID_R);
@@ -6514,20 +6542,16 @@ fn r22_w13_already_running_merge_n2_t17() {
         Some("cccccccccccccccccccccccccccccccc"),
     );
     let tick = orch.tick_with(&mut h, t(t0 + 20)).unwrap();
-    assert_eq!(
-        statuses(&tick),
-        [
-            st("delivered", "installed"),
-            st("deliver_requested", "again"),
-        ]
-    );
-    assert_eq!(h.starts(), 3);
+    // Wave 13 N-2: redundant `again` cleared on rearm when no newer merge coalesced -> 2 starts total.
+    assert_eq!(statuses(&tick), [st("delivered", "installed")]);
+    assert_eq!(h.starts(), 2);
 
     // T-17(b): running service R finishes without changing last.json (!fresh) -> rearms once cleanly
     // and concludes delivered on the subsequent own run.
     let dir = TempDir::new("w13-t17b");
     let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
     orch.upsert_rule(deliver_rule()).unwrap();
+    orch.set_deliver_coalesce(Some(0)).unwrap();
     let mut h = DeliverHost::new(Some(deliver_record(0, "current", None, json!({}))));
     h.active = "activating";
     h.invocation_id = Some(ID_R);
@@ -6549,14 +6573,9 @@ fn r22_w13_already_running_merge_n2_t17() {
         Some("dddddddddddddddddddddddddddddddd"),
     );
     let tick = orch.tick_with(&mut h, t(t0 + 20)).unwrap();
-    assert_eq!(
-        statuses(&tick),
-        [
-            st("delivered", "installed"),
-            st("deliver_requested", "again"),
-        ]
-    );
-    assert_eq!(h.starts(), 3);
+    // Wave 13 N-2: redundant `again` cleared on rearm when no newer merge coalesced -> 2 starts total.
+    assert_eq!(statuses(&tick), [st("delivered", "installed")]);
+    assert_eq!(h.starts(), 2);
 }
 
 // spec: specs/ap/orchestrate.md#R22
@@ -6569,6 +6588,7 @@ fn r22_w13_coalesced_again_tip_and_long_running_preexisting_run_t19() {
     let dir = TempDir::new("w13-t19-f1");
     let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
     orch.upsert_rule(deliver_rule()).unwrap();
+    orch.set_deliver_coalesce(Some(0)).unwrap();
     let mut h = DeliverHost::new(Some(deliver_record(0, "current", None, json!({}))));
     h.invocation_id = Some("11111111111111111111111111111111");
     h.merged_sha("u-1", TEST_SHA_C);
@@ -6632,6 +6652,7 @@ fn r22_w13_coalesced_again_tip_and_long_running_preexisting_run_t19() {
     let dir = TempDir::new("w13-t19-f2");
     let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
     orch.upsert_rule(deliver_rule()).unwrap();
+    orch.set_deliver_coalesce(Some(0)).unwrap();
     let mut h = DeliverHost::new(Some(deliver_record(0, "current", None, json!({}))));
     h.active = "activating";
     h.invocation_id = Some(ID_R);
@@ -6659,6 +6680,7 @@ fn r22_w13_request_budget_and_pass2_keeps_tip_rechecked_t18() {
     let dir = TempDir::new("w13-t18");
     let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
     orch.upsert_rule(deliver_rule()).unwrap();
+    orch.set_deliver_coalesce(Some(0)).unwrap();
     let t0 = 1_796_200_000;
     let mut h = DeliverHost::new(Some(deliver_record(0, "current", None, json!({}))));
     h.invocation_id = Some("11111111111111111111111111111111");
@@ -7757,4 +7779,288 @@ fn sync_to_store_clears_signal_kind_and_gives_rule_revert_fresh_request_id() {
         rids[0], rids[1],
         "head revision must be hashed into rule rid"
     );
+}
+
+#[test]
+fn w15_deliver_coalesce_default_180_pending_zero_retry_burn_and_burst_tip() {
+    let t0 = 1_796_300_000;
+    let dir = TempDir::new("w15-coalesce-default");
+    let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
+    orch.upsert_rule(deliver_rule()).unwrap();
+    let state0 = orch.load_state().unwrap();
+    assert_eq!(ap::orchestrate::effective_coalesce_seconds(&state0), 180);
+    assert_eq!(ap::apollo_solver::DEFAULT_DELIVER_COALESCE_SECONDS, 180);
+
+    let mut h = DeliverHost::new(Some(deliver_record(0, "current", None, json!({}))));
+    h.merged_sha("u-m1", TEST_SHA_B);
+    // Tick 1 at t0: arms first_uninstalled_merge_at = t0, stays Pending, 0 starts, 0 retry burn.
+    orch.tick_with(&mut h, t(t0)).unwrap();
+    assert_eq!(h.starts(), 0);
+    let s1 = orch.load_state().unwrap();
+    assert_eq!(s1.first_uninstalled_merge_at, Some(t0));
+    assert!(
+        s1.effect_attempts.is_empty(),
+        "Pending must not burn retries"
+    );
+
+    // Tick 2 at t0 + 179 (within 180s window) with second merge M2: deadline MUST NOT slide.
+    h.merged_sha("u-m2", TEST_SHA_C);
+    orch.tick_with(&mut h, t(t0 + 179)).unwrap();
+    assert_eq!(h.starts(), 0);
+    let s2 = orch.load_state().unwrap();
+    assert_eq!(s2.first_uninstalled_merge_at, Some(t0));
+    assert!(s2.effect_attempts.is_empty());
+
+    // Tick 3 at t0 + 180: window elapsed -> dispatches and coalesces u-m2 (1 start total).
+    let tick3 = orch.tick_with(&mut h, t(t0 + 180)).unwrap();
+    assert_eq!(h.starts(), 1);
+    assert_eq!(
+        statuses(&tick3),
+        [st("fired", "requested"), st("fired", "coalesced")]
+    );
+    let s3 = orch.load_state().unwrap();
+    assert_eq!(s3.first_uninstalled_merge_at, None);
+}
+
+#[test]
+fn w15_n1_coalesce_without_sha_clears_stale_again_merged_commit() {
+    let t0 = 1_796_310_000;
+    let dir = TempDir::new("w15-n1");
+    let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
+    orch.upsert_rule(deliver_rule()).unwrap();
+    orch.set_deliver_coalesce(Some(0)).unwrap();
+    let mut h = DeliverHost::new(Some(deliver_record(0, "current", None, json!({}))));
+    h.invocation_id = Some("11111111111111111111111111111111");
+    h.merged_sha("u-1", TEST_SHA_B);
+    orch.tick_with(&mut h, t(t0)).unwrap();
+
+    // Coalesce event with valid 40-hex SHA sets again_merged_commit.
+    h.active = "activating";
+    h.merged_sha("u-2", TEST_SHA_C);
+    orch.tick_with(&mut h, t(t0 + 5)).unwrap();
+    assert_eq!(
+        orch.status()
+            .unwrap()
+            .deliver_run
+            .unwrap()
+            .again_merged_commit
+            .as_deref(),
+        Some(TEST_SHA_C)
+    );
+
+    // Coalesce newer event WITHOUT a valid 40-hex SHA -> N-1 unconditionally clears to None.
+    h.merged_sha("u-3", "not-a-sha");
+    orch.tick_with(&mut h, t(t0 + 10)).unwrap();
+    assert_eq!(
+        orch.status()
+            .unwrap()
+            .deliver_run
+            .unwrap()
+            .again_merged_commit,
+        None
+    );
+}
+
+#[test]
+fn w15_n3_f5_non_hex_merged_commit_and_f2_ceiling() {
+    let t0 = 1_796_320_000;
+    const ID_R: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    // F5: non-40-hex merged_commit skips tip recheck -> closes delivered in 1 start.
+    let dir = TempDir::new("w15-n3-f5");
+    let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
+    orch.upsert_rule(deliver_rule()).unwrap();
+    orch.set_deliver_coalesce(Some(0)).unwrap();
+    let mut h = DeliverHost::new(Some(deliver_record(0, "current", None, json!({}))));
+    h.merged_sha("u-short-sha", "deadbeef");
+    orch.tick_with(&mut h, t(t0)).unwrap();
+    h.ended_id(
+        Some(deliver_record(
+            1,
+            "installed",
+            None,
+            json!({"by": "timer:22222222222222222222222222222222", "tip": TEST_SHA_C}),
+        )),
+        0,
+        Some("22222222222222222222222222222222"),
+    );
+    let tick = orch.tick_with(&mut h, t(t0 + 10)).unwrap();
+    assert_eq!(statuses(&tick), [st("delivered", "installed")]);
+    assert_eq!(h.starts(), 1);
+
+    // F2 ceiling: once tip_rechecked == true and grace expired, !advanced foreign non-Success
+    // closes as bare `no_record` instead of looping.
+    let dir = TempDir::new("w15-n3-f2-ceil");
+    let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
+    orch.upsert_rule(deliver_rule()).unwrap();
+    orch.set_deliver_coalesce(Some(0)).unwrap();
+    let mut h = DeliverHost::new(Some(deliver_record(0, "current", None, json!({}))));
+    h.active = "activating";
+    h.invocation_id = Some(ID_R);
+    h.merged_sha("u-f2", TEST_SHA_C);
+    orch.tick_with(&mut h, t(t0)).unwrap();
+    h.ended_id(
+        Some(deliver_record(
+            1,
+            "refused",
+            Some("busy"),
+            json!({"by": "lead:other"}),
+        )),
+        2,
+        Some(ID_R),
+    );
+    let tick1 = orch.tick_with(&mut h, t(t0 + 350)).unwrap();
+    assert_eq!(statuses(&tick1), [st("deliver_requested", "recheck")]);
+    assert!(orch.status().unwrap().deliver_run.unwrap().tip_rechecked);
+    assert_eq!(h.starts(), 2);
+    // Second foreign !advanced non-Success past grace after tip_rechecked -> bare no_record!
+    h.ended_id(
+        Some(deliver_record(
+            2,
+            "refused",
+            Some("busy"),
+            json!({"by": "lead:other2"}),
+        )),
+        2,
+        Some(ID_R),
+    );
+    h.store = vec![(true, applied_answer("applied"))].into();
+    let tick2 = orch.tick_with(&mut h, t(t0 + 700)).unwrap();
+    assert!(
+        statuses(&tick2)
+            .iter()
+            .any(|(s, r)| s == "effect_failed" && r.as_deref() == Some("no_record")),
+        "expected bare no_record, got {:?}",
+        statuses(&tick2)
+    );
+    assert_eq!(h.starts(), 2);
+}
+
+#[test]
+fn w15_sf_r2_5_terminal_failure_preserves_first_uninstalled_merge_at() {
+    let t0 = 1_796_330_000;
+    let dir = TempDir::new("w15-term-drift");
+    let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
+    orch.upsert_rule(deliver_rule()).unwrap();
+    orch.set_deliver_coalesce(Some(0)).unwrap();
+    let mut h = DeliverHost::new(Some(deliver_record(0, "current", None, json!({}))));
+    h.merged_sha("u-fail", TEST_SHA_C);
+    orch.tick_with(&mut h, t(t0)).unwrap();
+    assert_eq!(orch.load_state().unwrap().first_uninstalled_merge_at, None);
+    // Deliver fails terminally with old tip B != C.
+    h.ended_id(
+        Some(deliver_record(
+            1,
+            "failed",
+            Some("build_error"),
+            json!({"by": "timer:22222222222222222222222222222222", "tip": TEST_SHA_B}),
+        )),
+        1,
+        Some("22222222222222222222222222222222"),
+    );
+    h.store = vec![(true, applied_answer("applied"))].into();
+    orch.tick_with(&mut h, t(t0 + 20)).unwrap();
+    assert!(
+        orch.load_state()
+            .unwrap()
+            .first_uninstalled_merge_at
+            .is_some(),
+        "terminal failure with installed_tip != target_tip must re-arm drift timestamp"
+    );
+
+    // SF-R2-5 (Opus PR review): terminal build_error that already fetched target_tip (tip == C)
+    // must STILL re-arm drift timestamp!
+    let dir2 = TempDir::new("w15-term-drift-same-tip");
+    let orch2 = Orchestrator::with_store(dir2.path(), "/fake/sql-store");
+    orch2.upsert_rule(deliver_rule()).unwrap();
+    orch2.set_deliver_coalesce(Some(0)).unwrap();
+    let mut h2 = DeliverHost::new(Some(deliver_record(0, "current", None, json!({}))));
+    h2.merged_sha("u-fail-same-tip", TEST_SHA_C);
+    orch2.tick_with(&mut h2, t(t0)).unwrap();
+    h2.ended_id(
+        Some(deliver_record(
+            1,
+            "failed",
+            Some("build_error"),
+            json!({"by": "timer:22222222222222222222222222222222", "tip": TEST_SHA_C}),
+        )),
+        1,
+        Some("22222222222222222222222222222222"),
+    );
+    h2.store = vec![(true, applied_answer("applied"))].into();
+    orch2.tick_with(&mut h2, t(t0 + 20)).unwrap();
+    assert!(
+        orch2
+            .load_state()
+            .unwrap()
+            .first_uninstalled_merge_at
+            .is_some(),
+        "terminal failure with fetched tip == target_tip must still re-arm drift timestamp"
+    );
+
+    // Negative check: Success with non-40-hex merged_commit must NOT re-arm drift timestamp.
+    let dir3 = TempDir::new("w15-ok-non-sha");
+    let orch3 = Orchestrator::with_store(dir3.path(), "/fake/sql-store");
+    orch3.upsert_rule(deliver_rule()).unwrap();
+    orch3.set_deliver_coalesce(Some(0)).unwrap();
+    let mut h3 = DeliverHost::new(Some(deliver_record(0, "current", None, json!({}))));
+    h3.merged_sha("u-ok-short", "deadbeef");
+    orch3.tick_with(&mut h3, t(t0)).unwrap();
+    h3.ended_id(
+        Some(deliver_record(
+            1,
+            "installed",
+            None,
+            json!({"by": "timer:22222222222222222222222222222222", "tip": TEST_SHA_C}),
+        )),
+        0,
+        Some("22222222222222222222222222222222"),
+    );
+    orch3.tick_with(&mut h3, t(t0 + 20)).unwrap();
+    assert_eq!(
+        orch3.load_state().unwrap().first_uninstalled_merge_at,
+        None,
+        "successful delivery must not re-arm drift timestamp"
+    );
+}
+
+#[test]
+fn w15_set_deliver_coalesce_validation_flock_and_interleave() {
+    let dir = TempDir::new("w15-set-coalesce");
+    let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
+    let v0 = orch.set_deliver_coalesce(Some(0)).unwrap();
+    assert_eq!(v0["deliver_coalesce_seconds"], 0);
+    assert_eq!(v0["override"], 0);
+
+    let v300 = orch.set_deliver_coalesce(Some(300)).unwrap();
+    assert_eq!(v300["deliver_coalesce_seconds"], 300);
+    assert_eq!(v300["override"], 300);
+
+    let vdef = orch.set_deliver_coalesce(None).unwrap();
+    assert_eq!(vdef["deliver_coalesce_seconds"], 180);
+    assert!(vdef["override"].is_null());
+
+    // Reject out-of-range value (> 3600).
+    let err = orch.set_deliver_coalesce(Some(3601)).unwrap_err();
+    assert_eq!(err.code, "usage");
+
+    // Verify flock serialization: concurrent set_deliver_coalesce + tick preserve both fields.
+    let orch_a = Orchestrator::with_store(dir.path(), "/fake/sql-store");
+    let orch_b = Orchestrator::with_store(dir.path(), "/fake/sql-store");
+    orch_a.upsert_rule(deliver_rule()).unwrap();
+    let t_a = std::thread::spawn(move || {
+        for s in [60u64, 120, 240, 180] {
+            orch_a.set_deliver_coalesce(Some(s)).unwrap();
+        }
+    });
+    let t_b = std::thread::spawn(move || {
+        let mut h = DeliverHost::new(Some(deliver_record(0, "current", None, json!({}))));
+        for i in 0..4 {
+            let _ = orch_b.tick_with(&mut h, t(1_796_340_000 + i));
+        }
+    });
+    t_a.join().unwrap();
+    t_b.join().unwrap();
+    let final_state = orch.load_state().unwrap();
+    assert_eq!(final_state.deliver_coalesce_seconds, Some(180));
+    assert!(final_state.rules.contains_key("deliver-run-on-merge"));
 }

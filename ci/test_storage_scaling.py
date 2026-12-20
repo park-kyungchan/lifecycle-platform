@@ -189,7 +189,8 @@ class StorageScalingTests(unittest.TestCase):
             }),
             encoding="utf-8",
         )
-        self.isolated_env = dict(os.environ, AP_BACKUP_CONFIG=str(cfg), AP_ARCHIVE_STATE=str(arch))
+        self.isolated_env = {k: v for k, v in os.environ.items() if k != "INVOCATION_ID"}
+        self.isolated_env.update(AP_BACKUP_CONFIG=str(cfg), AP_ARCHIVE_STATE=str(arch))
 
     def _restore_path(self):
         if self._orig_path is None:
