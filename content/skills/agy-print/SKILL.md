@@ -12,4 +12,4 @@ One prompt, one non-interactive run (unit stages use `ap run`).
 3. **Run** (background, awaited, scratch dir):
    `HOME=<home> AGY_CLI_DISABLE_AUTO_UPDATE=true timeout <s> agy -p "<prompt>" --model <model> --output-format stream-json --print-timeout <n>m > run.jsonl 2>&1`
    Add `--dangerously-skip-permissions` only when asked and bounded. Wrap in `bwrap` (`runtime-references/CLI-RUNTIMES.md` section 11) unless tool owns a lock (`edu-ops`). No commits, PRs, LMS writes, messages, or store actions.
-4. **Prompt & report**: English prompt (goal, known facts, allowed/forbidden commands, output path, command bound; zero creds/tokens/cookies/student names); read output (else last `result` event of `run.jsonl`), verify deciding claim once, report task/model/effort/account/duration/answer.
+4. **Prompt & report**: English prompt (goal, known facts, allowed/forbidden commands, output path, command bound; neutral framing, refute/test NO; zero creds/tokens/cookies/student names); read output (else last `result` event of `run.jsonl`), verify deciding claim once, report task/model/effort/account/duration/answer.

@@ -11,4 +11,4 @@ One non-interactive `claude -p` run (unit stages use `ap run`; routine work uses
 2. **Run** (background, stdin prompt, scratch dir):
    `CLAUDE_CONFIG_DIR=<home> timeout <s> claude -p --model <model> --effort <effort> --permission-mode plan --allowedTools "Read,Bash" < prompt.md > out.md 2> run.err`
    Stdout buffers until exit (0 bytes while running is normal). Never silently swap models after failure. No repo/store writes unless asked.
-3. **Prompt & report**: English prompt with exact `path:line` ranges (never scan all repos; zero filler; deliverable cites `path:line`; zero creds/tokens/cookies/student names); verify deciding claim against source/store/CI, report task/model/effort/account/duration/answer.
+3. **Prompt & report**: English prompt with exact `path:line` ranges (never scan all repos; zero filler; deliverable cites `path:line`; neutral framing, refute/test NO; zero creds/tokens/cookies/student names); verify deciding claim against source/store/CI, report task/model/effort/account/duration/answer.

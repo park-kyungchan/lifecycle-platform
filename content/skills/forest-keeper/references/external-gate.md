@@ -7,8 +7,8 @@ Route via `/etc/agent-platform/policy.json` and `/usr/local/bin/ap-adhoc-run`. N
 | Scope | Stage 1 Design | Stage 2 Review | Check |
 | --- | --- | --- | --- |
 | Whole-host / orchestration / delivery | `ap-adhoc-run --runtime agy --task design` | `ap-adhoc-run --runtime auto --task review --author-sidecar <s1> --target-artifact <design>` | `ap intent check-design` + `mark_design_reviewed` |
-| Schema / Engine / Security / Policy | REQUIRED (same) | REQUIRED (same) | `ci/check-ontology-pr.py` + `ci/check-schema-criteria.py` |
-| Cross-repo `content/skills/` or `AGENTS.md` | REQUIRED (same) | REQUIRED (same) | `ci/check-content.py` + `ci/check-ontology-pr.py` |
+| Schema / Engine / Security / Policy | REQUIRED | REQUIRED | `ci/check-ontology-pr.py` + `ci/check-schema-criteria.py` |
+| Cross-repo `content/skills/` or `AGENTS.md` | REQUIRED | REQUIRED | `ci/check-content.py` + `ci/check-ontology-pr.py` |
 | Medium single-module change | Optional | PR diff review | `ap check` + CI |
 | Low doc/typo/JSON edit | Exempt | Exempt | `ap check` |
 
@@ -20,4 +20,4 @@ Pre-existing/external designs pass `--author-family {anthropic,google,openai}` (
 
 ## Gate & Refusals
 
-Before `mark_design_reviewed`: clear `[Must-Fix]`, confirm `exit_code == 0`, `failure_reason == null`, non-empty review == `output_sha256`, `author_provenance` in `(verified_sidecar, explicit_flag)` (never `null`), `model_family not in (author_family, "unknown")`, and for `verified_sidecar` design == `target_artifact_sha256` (`explicit_flag` logs external SHA-256). SHA-256 proves local integrity. Refusals: `author_sidecar_invalid`, `author_sidecar_artifact_mismatch`, `author_family_mismatch`, `same_family_reviewer_forbidden`, `no_cross_family_reviewer`. On exhaustion, stop.
+Stage 1 tests NO/`construct=none`; Stage 2 flags framing bias or omitted NO as `[Must-Fix]`. Before `mark_design_reviewed`: clear `[Must-Fix]`, confirm `exit_code == 0`, `failure_reason == null`, non-empty review == `output_sha256`, `author_provenance` in `(verified_sidecar, explicit_flag)` (never `null`), `model_family not in (author_family, "unknown")`, and for `verified_sidecar` design == `target_artifact_sha256` (`explicit_flag` logs external SHA-256). SHA-256 proves local integrity. Refusals: `author_sidecar_invalid`, `author_sidecar_artifact_mismatch`, `author_family_mismatch`, `same_family_reviewer_forbidden`, `no_cross_family_reviewer`. On exhaustion, stop.

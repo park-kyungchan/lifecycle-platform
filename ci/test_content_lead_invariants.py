@@ -139,6 +139,21 @@ class TestContentLeadInvariants(unittest.TestCase):
             "interview.md must map Risk (irreversible, private data, external, login) to edge_failure",
         )
 
+    def test_10_anti_sycophancy_pushback_invariants(self) -> None:
+        """Invariant 10 (20.3b): pushback rules sit alongside user authority without dropping guards."""
+        agents = (ROOT / "content" / "AGENTS.md").read_text(encoding="utf-8")
+        self.assertIn("User words bind", agents)
+        self.assertIn("corrections/stops override", agents)
+        self.assertIn("Refute flawed premises first (facts; test NO).", agents)
+        for rel in ("content/skills/agy-print/SKILL.md", "content/skills/claude-print/SKILL.md"):
+            text = (ROOT / rel).read_text(encoding="utf-8")
+            self.assertIn("neutral framing, refute/test NO", text, rel)
+            self.assertIn("student names", text, rel)
+        ext = (ROOT / "content" / "skills" / "forest-keeper" / "references" / "external-gate.md").read_text(encoding="utf-8")
+        self.assertIn("Stage 1 tests NO/`construct=none`; Stage 2 flags framing bias or omitted NO as `[Must-Fix]`.", ext)
+        self.assertIn("SHA-256 proves local integrity.", ext)
+        self.assertIn("NO (do not build)", self.skill_text)
+
 
 if __name__ == "__main__":
     unittest.main()

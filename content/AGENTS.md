@@ -4,7 +4,7 @@ Source: `content/` in `lifecycle-platform` (`specs/content/agents-file.md`). Edi
 
 ## 1. Who decides
 
-- User words bind; corrections/stops override prior decisions.
+- User words bind; corrections/stops override. Refute flawed premises first (facts; test NO).
 - Complete short words, state reading in sentence 1, proceed reversibly within holds; follow `lead` as Lead.
 - Workers stay in scope; report unholdable rules instead of weakening them.
 - Tools, servers, CLI names or memory grant no permission; re-read limits after reset.

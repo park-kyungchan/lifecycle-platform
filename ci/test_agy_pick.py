@@ -45,14 +45,37 @@ class AgyPick(unittest.TestCase):
         agy.write_text(FAKE)
         agy.chmod(0o755)
 
-    def run_pick(self, quota, *args, min_weekly=None):
+    def run_pick(self, quota, *args, min_weekly=None, min_5h=None):
         (self.t / "quota.json").write_text(json.dumps(quota))
         env = dict(os.environ, AGY_PICK_POLICY=str(self.t / "policy.json"), AGY_PICK_AGY=str(self.t / "agy"),
                    FAKE_QUOTA=str(self.t / "quota.json"))
         if min_weekly is not None:
             env["AGY_PICK_MIN_WEEKLY"] = str(min_weekly)
+        if min_5h is not None:
+            env["AGY_PICK_MIN_5H"] = str(min_5h)
         r = subprocess.run(["python3", "-I", str(PICK), *args], env=env, capture_output=True, text=True)
         return r.returncode, json.loads(r.stdout)
+
+    def _load_mod(self):
+        import importlib.machinery, importlib.util
+        loader = importlib.machinery.SourceFileLoader("agy_pick_mod", str(PICK))
+        spec = importlib.util.spec_from_loader("agy_pick_mod", loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        mod.AGY = str(self.t / "agy")
+        return mod
+
+    def _call_injected(self, mod, quota, policy, argv):
+        import contextlib, io
+        (self.t / "quota.json").write_text(json.dumps(quota))
+        buf = io.StringIO()
+        code = 0
+        with contextlib.redirect_stdout(buf):
+            try:
+                mod.main(argv, policy=policy)
+            except SystemExit as exc:
+                code = exc.code if isinstance(exc.code, int) else 1
+        return code, json.loads(buf.getvalue())
 
     def test_picks_the_account_with_quota_in_the_model_group(self):
         code, out = self.run_pick({"tok-a": {"gemini": [0, None], "other": [0.4, 0.9]},
@@ -180,6 +203,131 @@ class AgyPick(unittest.TestCase):
             (self.t / "policy.json").write_text(json.dumps(pol))
             code, out = self.run_pick(q, "--task", "review")
             self.assertEqual((code, out["code"]), (2, "policy_unreadable"), bad_never)
+
+    def test_capacity_weighted_routing_and_five_hour_floor(self):
+        mod = self._load_mod()
+        pol = {
+            "models": {"allowed": ["gemini-4-neon-high"]},
+            "accounts": {"agy": self.homes},
+            "quota_routing": {
+                "min_remaining_percent": 15,
+                "capacity": {self.homes[0]: 20, self.homes[1]: 1},
+            },
+        }
+        # Raw 0.0177 (1.77%) 5h excluded despite 20x capacity -> picks b
+        code, out = self._call_injected(
+            mod,
+            {"tok-a": {"gemini": [0.727, 0.0177], "other": [1, 1]},
+             "tok-b": {"gemini": [0.988, 1.0], "other": [1, 1]}},
+            pol, ["--task", "design"],
+        )
+        self.assertEqual((code, out["status"], out["account"], out["min_weekly"], out["five_hour_floor"]),
+                         (0, "ok", "b", 0.15, 0.05))
+        self.assertEqual((out["capacity"], out["capacity_source"]), (1.0, "policy"))
+        # Above 5h floor: 0.279 * 20 = 5.58 beats 1.0 * 1 = 1.0 -> picks a
+        code, out = self._call_injected(
+            mod,
+            {"tok-a": {"gemini": [0.279, 0.10], "other": [1, 1]},
+             "tok-b": {"gemini": [1.0, 1.0], "other": [1, 1]}},
+            pol, ["--task", "design"],
+        )
+        self.assertEqual((code, out["status"], out["account"], out["capacity"], out["capacity_source"]),
+                         (0, "ok", "a", 20.0, "policy"))
+        self.assertAlmostEqual(out["weighted_weekly"], 5.58, places=6)
+        self.assertIn("capacity-weighted", out["reason"])
+        # Exact weighted tie preserves input order (0.20*5 == 1.0*1 -> picks a)
+        tie_pol = dict(pol, quota_routing={"min_remaining_percent": 15, "capacity": {self.homes[0]: 5, self.homes[1]: 1}})
+        code, out = self._call_injected(
+            mod,
+            {"tok-a": {"gemini": [0.20, 0.5], "other": [1, 1]},
+             "tok-b": {"gemini": [1.0, 0.5], "other": [1, 1]}},
+            tie_pol, ["--task", "design"],
+        )
+        self.assertEqual((code, out["account"]), (0, "a"))
+        # Missing capacity defaults to 1.0 with capacity_source == "default"
+        def_pol = dict(pol, quota_routing={"min_remaining_percent": 15, "capacity": {self.homes[1]: 1}})
+        code, out = self._call_injected(
+            mod,
+            {"tok-a": {"gemini": [0.9, 0.5], "other": [1, 1]},
+             "tok-b": {"gemini": [0.5, 0.5], "other": [1, 1]}},
+            def_pol, ["--task", "design"],
+        )
+        self.assertEqual((code, out["account"], out["capacity"], out["capacity_source"]), (0, "a", 1.0, "default"))
+        # Forced --account bypasses weighted ranking
+        code, out = self._call_injected(
+            mod,
+            {"tok-a": {"gemini": [0.8, 0.8], "other": [1, 1]},
+             "tok-b": {"gemini": [0.5, 0.8], "other": [1, 1]}},
+            pol, ["--task", "design", "--account", "b"],
+        )
+        self.assertEqual((code, out["account"], out["reason"]), (0, "b", "named by the user"))
+        # weekly=None is ineligible (no TypeError); five_hour=None is eligible
+        code, out = self._call_injected(
+            mod,
+            {"tok-a": {"gemini": [None, 1.0], "other": [1, 1]},
+             "tok-b": {"gemini": [0.5, None], "other": [1, 1]}},
+            pol, ["--task", "design"],
+        )
+        self.assertEqual((code, out["status"], out["account"]), (0, "ok", "b"))
+        self.assertFalse(out["accounts"][0]["usable"])
+        # All exhausted below floors
+        code, out = self._call_injected(
+            mod,
+            {"tok-a": {"gemini": [0.10, 0.8], "other": [1, 1]},
+             "tok-b": {"gemini": [0.80, 0.04], "other": [1, 1]}},
+            pol, ["--task", "design"],
+        )
+        self.assertEqual((code, out["status"]), (3, "exhausted"))
+
+    def test_capacity_and_min_5h_fail_closed(self):
+        mod = self._load_mod()
+        base_q = {"tok-a": {"gemini": [0.8, 0.8], "other": [1, 1]}, "tok-b": {"gemini": [0.8, 0.8], "other": [1, 1]}}
+        base_pol = {"models": {"allowed": ["gemini-4-neon-high"]}, "accounts": {"agy": self.homes}}
+        for bad_qr in ([], "bad", 123, True, None):
+            code, out = self._call_injected(mod, base_q, dict(base_pol, quota_routing=bad_qr), ["--task", "design"])
+            self.assertEqual((code, out["code"]), (2, "policy_unreadable"), bad_qr)
+        for bad_cap in ([], "bad", 123, True, None):
+            code, out = self._call_injected(mod, base_q, dict(base_pol, quota_routing={"capacity": bad_cap}), ["--task", "design"])
+            self.assertEqual((code, out["code"]), (2, "policy_unreadable"), bad_cap)
+        for bad_v in (True, False, 0, -2, float("nan"), float("inf"), float("-inf"), "20", None, 10**400):
+            pol = dict(base_pol, quota_routing={"capacity": {self.homes[0]: bad_v}})
+            code, out = self._call_injected(mod, base_q, pol, ["--task", "design"])
+            self.assertEqual((code, out["code"]), (2, "policy_unreadable"), repr(bad_v))
+            self.assertEqual(out["detail"], "invalid_capacity")
+        for bad_mrp in (True, -1, 100, float("nan"), float("inf"), "15", None):
+            pol = dict(base_pol, quota_routing={"min_remaining_percent": bad_mrp})
+            code, out = self._call_injected(mod, base_q, pol, ["--task", "design"])
+            self.assertEqual((code, out["code"]), (2, "policy_unreadable"), repr(bad_mrp))
+        # Out-of-range or malformed 5h fraction fails closed (0.0), not None bypass
+        code, out = self._call_injected(
+            mod,
+            {"tok-a": {"gemini": [0.9, 1.5], "other": [1, 1]},
+             "tok-b": {"gemini": [0.5, 0.5], "other": [1, 1]}},
+            base_pol, ["--task", "design"],
+        )
+        self.assertEqual((code, out["account"]), (0, "b"))
+        self.assertEqual(out["accounts"][0]["five_hour"], 0.0)
+        code, out = self._call_injected(
+            mod,
+            {"tok-a": {"gemini": [0.9, "bad"], "other": [1, 1]},
+             "tok-b": {"gemini": [0.5, 0.5], "other": [1, 1]}},
+            base_pol, ["--task", "design"],
+        )
+        self.assertEqual((code, out["account"]), (0, "b"))
+        self.assertEqual(out["accounts"][0]["five_hour"], 0.0)
+        for bad_5h in ("abc", "-0.1", "1.1", "nan", "inf"):
+            code, out = self.run_pick(base_q, "--task", "design", "--min-5h", bad_5h)
+            self.assertEqual((code, out["code"]), (2, "invalid_min_5h"), bad_5h)
+            code, out = self.run_pick(base_q, "--task", "design", min_5h=bad_5h)
+            self.assertEqual((code, out["code"]), (2, "invalid_min_5h"), bad_5h)
+        # Even with --min-5h 0, exhausted (0.0), disabled, or malformed 5h remain ineligible
+        for bad_fh in (0.0, "disabled", "bad", 1.5):
+            code, out = self.run_pick(
+                {"tok-a": {"gemini": [0.9, bad_fh], "other": [1, 1]},
+                 "tok-b": {"gemini": [0.5, 0.5], "other": [1, 1]}},
+                "--task", "design", "--min-5h", "0",
+            )
+            self.assertEqual((code, out["account"]), (0, "b"), repr(bad_fh))
 
 
 if __name__ == "__main__":
