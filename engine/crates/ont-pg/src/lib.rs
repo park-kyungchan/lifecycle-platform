@@ -19,11 +19,12 @@ pub use backup_trust::{DEFAULT_BACKUP_ROOT, load_verified_backup, load_verified_
 
 pub use ddl::{
     DDL_STATE_FORMAT, DdlMode, DdlState, HOT_ENVELOPE_MAX_BYTES, HOT_PACK_VERSION,
-    HOT_SINGLE_VAL_MAX_BYTES, ddl_digest, install_ddl, install_ddl_with_mode,
+    HOT_PREFIX_MARGIN_BYTES, HOT_SINGLE_VAL_MAX_BYTES, HOT_TIER0_REF_MAX_BYTES,
+    HOT_TIER0_STR_MAX_BYTES, ddl_digest, install_ddl, install_ddl_with_mode,
 };
 pub use ddl_ops::{
-    CheckOptions, DdlError, DdlTarget, RefreshOptions, RollbackOptions, VerifiedBackup, check_ddl,
-    guard_schema_install, is_scratch_db_name, refresh_ddl, rollback_ddl,
+    CheckOptions, DdlError, DdlTarget, RefreshOptions, RollbackOptions, RollbackReason,
+    VerifiedBackup, check_ddl, guard_schema_install, is_scratch_db_name, refresh_ddl, rollback_ddl,
 };
 pub use dialect::{TranslatedSql, translate_select, translate_select_views};
 pub use store::{PgDomain, PgSnapshot, PgStore, PgStoreConfig, PgWrite};

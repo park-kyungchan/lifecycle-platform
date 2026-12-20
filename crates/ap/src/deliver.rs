@@ -2067,42 +2067,63 @@ struct PgDomainSpec {
     reader_role: Option<&'static str>,
 }
 
-fn pg_ddl_domains(s: &mut impl System, _c: &Call, _store_dir: &str) -> Vec<PgDomainSpec> {
+fn pg_ddl_domains(s: &mut impl System, _c: &Call, _store_dir: &str) -> Step<Vec<PgDomainSpec>> {
     // Always manage `work`; include `corpus` when present in `corpus` DB.
+    // W10C-F8: distinguish domain discovery failure from corpus not installed.
     let mut domains = vec![PgDomainSpec {
         domain: "work",
         database: "corpus",
         pg_schema: "work",
         reader_role: None,
     }];
-    let check_corpus = run(
-        s,
-        "docker",
-        args(&[
-            "exec",
-            "--user",
-            "postgres",
-            "ap-pg",
-            "psql",
-            "-U",
-            "postgres",
-            "-d",
-            "corpus",
-            "-At",
-            "-c",
-            "SELECT 1 FROM pg_namespace WHERE nspname = 'corpus'",
-        ]),
-        15_000,
-    );
-    if check_corpus.is_some_and(|out| out.trim() == "1") {
+    let reply = s
+        .call(
+            "docker",
+            &args(&[
+                "exec",
+                "--user",
+                "postgres",
+                "ap-pg",
+                "psql",
+                "-U",
+                "postgres",
+                "-d",
+                "corpus",
+                "-At",
+                "-c",
+                "SELECT 1 FROM pg_namespace WHERE nspname = 'corpus'",
+            ]),
+            &Value::Null,
+            15_000,
+        )
+        .map_err(|_| {
+            No(
+                "pg_ddl_failed",
+                json!({"step": "discover-domains", "domain": "corpus"}),
+            )
+        })?;
+    if reply.exit != Some(0) {
+        return Err(No(
+            "pg_ddl_failed",
+            json!({"step": "discover-domains", "domain": "corpus", "exit": reply.exit}),
+        ));
+    }
+    let out = String::from_utf8_lossy(&reply.stdout);
+    let trimmed = out.trim();
+    if trimmed == "1" {
         domains.push(PgDomainSpec {
             domain: "corpus",
             database: "corpus",
             pg_schema: "corpus",
             reader_role: Some("corpus_reader"),
         });
+    } else if !trimmed.is_empty() {
+        return Err(No(
+            "pg_ddl_failed",
+            json!({"step": "discover-domains", "domain": "corpus", "out": trimmed}),
+        ));
     }
-    domains
+    Ok(domains)
 }
 
 fn run_ont_pg(
@@ -2316,6 +2337,115 @@ fn corpus_ddl_capability(s: &mut impl System, c: &Call) -> CorpusDdlCap {
     classify_corpus_help(reply.exit, &stdout, &stderr)
 }
 
+fn verify_legacy_rollback_state(
+    s: &mut impl System,
+    c: &Call,
+    store_dir: &str,
+    spec: &PgDomainSpec,
+    expect_reason: Option<&str>,
+    expect_hold: bool,
+) -> Step<Value> {
+    let leg_out = run_ont_pg(
+        s,
+        c,
+        store_dir,
+        spec,
+        &["check-ddl", "--expect-legacy"],
+        30_000,
+    )
+    .ok_or_else(|| {
+        No(
+            "pg_ddl_failed",
+            json!({"step": "rollback-readback", "domain": spec.domain}),
+        )
+    })?;
+    let leg: Value =
+        serde_json::from_str(leg_out.lines().last().unwrap_or_default()).map_err(|_| {
+            No(
+                "pg_ddl_failed",
+                json!({"step": "rollback-readback-json", "domain": spec.domain}),
+            )
+        })?;
+    let ok = leg.get("ok").and_then(Value::as_bool) == Some(true)
+        && leg.get("phase").and_then(Value::as_str) == Some("rolled_back")
+        && leg.get("hot_pack_version").and_then(Value::as_u64) == Some(0)
+        && leg.get("hold_auto_reactivate").and_then(Value::as_bool) == Some(expect_hold)
+        && leg.get("needs_full_recompute").and_then(Value::as_bool) == Some(true)
+        && expect_reason
+            .is_none_or(|r| leg.get("rollback_reason").and_then(Value::as_str) == Some(r));
+    if !ok {
+        return Err(No(
+            "pg_ddl_failed",
+            json!({"step": "rollback-readback", "domain": spec.domain, "out": leg}),
+        ));
+    }
+    Ok(leg)
+}
+
+fn run_refresh_and_verify(
+    s: &mut impl System,
+    c: &Call,
+    store_dir: &str,
+    spec: &PgDomainSpec,
+    manifest: &str,
+    expected_pack: Option<u64>,
+) -> Step<Value> {
+    let ref_out = run_ont_pg(
+        s,
+        c,
+        store_dir,
+        spec,
+        &["refresh-ddl", "--verified-backup", manifest],
+        1_800_000,
+    )
+    .ok_or_else(|| {
+        No(
+            "pg_ddl_failed",
+            json!({"step": "refresh-ddl", "domain": spec.domain}),
+        )
+    })?;
+    let ref_json: Value = serde_json::from_str(ref_out.lines().last().unwrap_or_default())
+        .map_err(|_| {
+            No(
+                "pg_ddl_failed",
+                json!({"step": "refresh-ddl-json", "domain": spec.domain}),
+            )
+        })?;
+    if ref_json.get("status").and_then(Value::as_str) != Some("ok") {
+        return Err(No(
+            "pg_ddl_failed",
+            json!({"step": "refresh-ddl", "domain": spec.domain, "out": ref_json}),
+        ));
+    }
+    let post_out = run_ont_pg(s, c, store_dir, spec, &["check-ddl"], 30_000).ok_or_else(|| {
+        No(
+            "pg_ddl_failed",
+            json!({"step": "post-check-ddl", "domain": spec.domain}),
+        )
+    })?;
+    let post: Value =
+        serde_json::from_str(post_out.lines().last().unwrap_or_default()).map_err(|_| {
+            No(
+                "pg_ddl_failed",
+                json!({"step": "post-check-ddl-json", "domain": spec.domain}),
+            )
+        })?;
+    let version_ok = match expected_pack {
+        Some(want) => post.get("hot_pack_version").and_then(Value::as_u64) == Some(want),
+        None => false,
+    };
+    if post.get("ok").and_then(Value::as_bool) != Some(true)
+        || post.get("phase").and_then(Value::as_str) != Some("active")
+        || !version_ok
+    {
+        return Err(No(
+            "pg_ddl_failed",
+            json!({"step": "post-check-ddl", "domain": spec.domain, "out": post}),
+        ));
+    }
+    Ok(ref_json)
+}
+
 fn pg_ddl_step(s: &mut impl System, c: &mut Call, stage: PgDdlStage) -> Step<PgDdlOutcome> {
     let store_dir = pg_store_dir(c);
     if !has_pg_backend(s, &store_dir) {
@@ -2330,10 +2460,11 @@ fn pg_ddl_step(s: &mut impl System, c: &mut Call, stage: PgDdlStage) -> Step<PgD
         });
         return Ok(PgDdlOutcome::HeldLegacy);
     }
-    let domains = pg_ddl_domains(s, c, &store_dir);
+    let domains = pg_ddl_domains(s, c, &store_dir)?;
     let mut results = Vec::new();
     let mut any_activated = false;
     let mut any_held = false;
+    let mut work_expected_pack: Option<u64> = None;
     for spec in &domains {
         if spec.domain == "corpus" {
             let mut cap = corpus_ddl_capability(s, c);
@@ -2348,19 +2479,56 @@ fn pg_ddl_step(s: &mut impl System, c: &mut Call, stage: PgDdlStage) -> Step<PgD
             match cap {
                 CorpusDdlCap::Ready => {}
                 CorpusDdlCap::Legacy => {
-                    any_held = true;
-                    results.push(json!({
-                        "domain": spec.domain,
-                        "result": "held_legacy",
-                        "mode": "corpus_lacks_pg_ddl",
-                    }));
-                    continue;
+                    if c.r.get("rollback").is_some() {
+                        any_held = true;
+                        results.push(json!({
+                            "domain": spec.domain,
+                            "result": "held_legacy",
+                            "mode": "corpus_lacks_pg_ddl",
+                        }));
+                        continue;
+                    }
+                    // W10C-F8: fail closed on forward delivery when corpus binary cannot report DDL version.
+                    return Err(No(
+                        "pg_ddl_failed",
+                        json!({"step": "corpus-capability-missing", "domain": spec.domain}),
+                    ));
                 }
                 CorpusDdlCap::Failed => {
                     return Err(No(
                         "pg_ddl_failed",
                         json!({"step": "corpus-probe", "domain": spec.domain}),
                     ));
+                }
+            }
+            // W10C-F8: verify installed ont-pg-corpus tree matches engine_at() when known.
+            if c.r.get("rollback").is_none()
+                && let Some(want_tree) = engine_at(s, c)
+            {
+                let marker = format!("{}/ont-pg-corpus.tree", c.state);
+                let got_tree = std::fs::read_to_string(&marker)
+                    .ok()
+                    .map(|t| t.trim().to_owned());
+                if got_tree.as_deref() != Some(want_tree.as_str()) {
+                    if let Some(tip) = c.rec["tip"].as_str().map(str::to_owned)
+                        && hex40(&tip)
+                    {
+                        ont_pg_corpus(s, c, &tip);
+                    }
+                    let got_after = std::fs::read_to_string(&marker)
+                        .ok()
+                        .map(|t| t.trim().to_owned());
+                    if got_after.as_deref() != Some(want_tree.as_str()) {
+                        return Err(No(
+                            "pg_ddl_failed",
+                            json!({
+                                "step": "corpus-tree-mismatch",
+                                "domain": spec.domain,
+                                "want_tree": want_tree,
+                                "got_tree": got_after,
+                            }),
+                        ));
+                    }
                 }
             }
         }
@@ -2371,13 +2539,57 @@ fn pg_ddl_step(s: &mut impl System, c: &mut Call, stage: PgDdlStage) -> Step<PgD
                     json!({"step": "check-ddl", "domain": spec.domain}),
                 )
             })?;
-        let chk: Value =
-            serde_json::from_str(chk_out.lines().last().unwrap_or_default()).map_err(|_| {
+        let mut chk: Value = serde_json::from_str(chk_out.lines().last().unwrap_or_default())
+            .map_err(|_| {
                 No(
                     "pg_ddl_failed",
                     json!({"step": "check-ddl-json", "domain": spec.domain}),
                 )
             })?;
+        // W10C-F8: enforce ont (work) and ont-pg-corpus (corpus) pack-version parity.
+        if spec.domain == "work" {
+            work_expected_pack = chk.get("expected_hot_pack_version").and_then(Value::as_u64);
+        } else if spec.domain == "corpus"
+            && let Some(want_pack) = work_expected_pack
+        {
+            let got_pack = chk.get("expected_hot_pack_version").and_then(Value::as_u64);
+            if got_pack != Some(want_pack) {
+                if c.r.get("rollback").is_none()
+                    && let Some(tip) = c.rec["tip"].as_str().map(str::to_owned)
+                    && hex40(&tip)
+                {
+                    ont_pg_corpus(s, c, &tip);
+                    let re_out = run_ont_pg(s, c, &store_dir, spec, &["check-ddl"], 30_000)
+                        .ok_or_else(|| {
+                            No(
+                                "pg_ddl_failed",
+                                json!({"step": "corpus-recheck-ddl", "domain": spec.domain}),
+                            )
+                        })?;
+                    chk = serde_json::from_str(re_out.lines().last().unwrap_or_default()).map_err(
+                        |_| {
+                            No(
+                                "pg_ddl_failed",
+                                json!({"step": "corpus-recheck-ddl-json", "domain": spec.domain}),
+                            )
+                        },
+                    )?;
+                }
+                let got_after = chk.get("expected_hot_pack_version").and_then(Value::as_u64);
+                if got_after != Some(want_pack) {
+                    return Err(No(
+                        "pg_ddl_failed",
+                        json!({
+                            "step": "corpus-pack-version-mismatch",
+                            "domain": spec.domain,
+                            "work_expected_hot_pack_version": want_pack,
+                            "corpus_expected_hot_pack_version": got_after,
+                        }),
+                    ));
+                }
+            }
+        }
+
         let phase = chk
             .get("phase")
             .and_then(Value::as_str)
@@ -2387,8 +2599,104 @@ fn pg_ddl_step(s: &mut impl System, c: &mut Call, stage: PgDdlStage) -> Step<PgD
             .get("hold_auto_reactivate")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        // Trigger `pg_ddl_step` rollback resume in BOTH `PreSchema` AND `Activate` stages (`F4-3`).
+        let rollback_reason = chk.get("rollback_reason").and_then(Value::as_str);
+        let hot_pack_version = chk
+            .get("hot_pack_version")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        // W10C-F6/F8: require version-capable check-ddl metadata before any
+        // automatic DDL decision so an emergency v1 binary rollback fails closed.
+        let Some(expected_pack) = chk
+            .get("expected_hot_pack_version")
+            .and_then(Value::as_u64)
+            .filter(|v| *v >= 1)
+        else {
+            return Err(No(
+                "pg_ddl_failed",
+                json!({"step": "check-ddl-missing-version-metadata", "domain": spec.domain, "field": "expected_hot_pack_version"}),
+            ));
+        };
+        let Some(pack_upgrade_required) = chk.get("pack_upgrade_required").and_then(Value::as_bool)
+        else {
+            return Err(No(
+                "pg_ddl_failed",
+                json!({"step": "check-ddl-missing-version-metadata", "domain": spec.domain, "field": "pack_upgrade_required"}),
+            ));
+        };
+        let Some(pack_version_newer) = chk.get("pack_version_newer").and_then(Value::as_bool)
+        else {
+            return Err(No(
+                "pg_ddl_failed",
+                json!({"step": "check-ddl-missing-version-metadata", "domain": spec.domain, "field": "pack_version_newer"}),
+            ));
+        };
+
+        // W10C-F6: fail closed on binary downgrade BEFORE any mutation.
+        if pack_version_newer {
+            return Err(No(
+                "pg_pack_version_downgrade",
+                json!({
+                    "domain": spec.domain,
+                    "hot_pack_version": hot_pack_version,
+                    "expected_hot_pack_version": expected_pack,
+                    "target_pack_version": chk.get("target_pack_version"),
+                }),
+            ));
+        }
+
+        // W10C-F5: handle `rolling_back` BEFORE hold check so interrupted operator
+        // rollbacks always finish instead of wedging `store_busy`.
         if phase == "rolling_back" {
+            if rollback_reason == Some("pack_upgrade") && !held {
+                let (manifest, dump_sha) =
+                    ap_pg_backup_and_verify(s, c, spec.database, spec.pg_schema)?;
+                let rb_out = run_ont_pg(
+                    s,
+                    c,
+                    &store_dir,
+                    spec,
+                    &[
+                        "rollback-ddl",
+                        "--target",
+                        "legacy-fields-v0",
+                        "--reason",
+                        "pack-upgrade",
+                        "--verified-backup",
+                        &manifest,
+                    ],
+                    600_000,
+                )
+                .ok_or_else(|| {
+                    No(
+                        "pg_ddl_failed",
+                        json!({"step": "rollback-resume-pack-upgrade", "domain": spec.domain}),
+                    )
+                })?;
+                verify_legacy_rollback_state(s, c, &store_dir, spec, Some("pack_upgrade"), false)?;
+                if stage == PgDdlStage::PreSchema {
+                    results.push(json!({
+                        "domain": spec.domain,
+                        "result": "pack_upgrade_rollback_resumed_for_schema",
+                        "out": rb_out.lines().last(),
+                    }));
+                    continue;
+                }
+                let ref_json =
+                    run_refresh_and_verify(s, c, &store_dir, spec, &manifest, Some(expected_pack))?;
+                any_activated = true;
+                results.push(json!({
+                    "domain": spec.domain,
+                    "result": "activated",
+                    "from_phase": phase,
+                    "to_phase": "active",
+                    "ddl_digest": ref_json["ddl_digest"],
+                    "backup_manifest": manifest,
+                    "backup_sha256": dump_sha,
+                    "elapsed_ms": ref_json["elapsed_ms"],
+                }));
+                continue;
+            }
+            // Operator or legacy no-reason `rolling_back`: complete as operator rollback -> HeldLegacy.
             let rb_out = run_ont_pg(
                 s,
                 c,
@@ -2403,107 +2711,139 @@ fn pg_ddl_step(s: &mut impl System, c: &mut Call, stage: PgDdlStage) -> Step<PgD
                     json!({"step": "rollback-resume", "domain": spec.domain}),
                 )
             })?;
-            let leg_out = run_ont_pg(
+            verify_legacy_rollback_state(s, c, &store_dir, spec, Some("operator"), true)?;
+            any_held = true;
+            results.push(json!({
+                "domain": spec.domain,
+                "result": "held_legacy",
+                "phase": "rolled_back",
+                "mode": "rollback_resumed_operator",
+                "out": rb_out.lines().last(),
+            }));
+            continue;
+        }
+
+        // W10C-F5: operator hold wins across all non-rolling_back phases.
+        if held {
+            if stage == PgDdlStage::PreSchema {
+                continue;
+            }
+            any_held = true;
+            results.push(json!({
+                "domain": spec.domain,
+                "result": "held_legacy",
+                "phase": phase,
+                "rollback_reason": rollback_reason,
+            }));
+            continue;
+        }
+
+        // W10C-F6 + W10C-F7 + W10C-F9: automated 2-step pack-version upgrade
+        // (verified backup -> rollback-ddl --reason pack-upgrade -> expect-legacy check -> refresh-ddl).
+        if pack_upgrade_required {
+            let (manifest, dump_sha) =
+                ap_pg_backup_and_verify(s, c, spec.database, spec.pg_schema)?;
+            let _rb_out = run_ont_pg(
                 s,
                 c,
                 &store_dir,
                 spec,
-                &["check-ddl", "--expect-legacy"],
-                30_000,
+                &[
+                    "rollback-ddl",
+                    "--target",
+                    "legacy-fields-v0",
+                    "--reason",
+                    "pack-upgrade",
+                    "--verified-backup",
+                    &manifest,
+                ],
+                600_000,
             )
             .ok_or_else(|| {
                 No(
                     "pg_ddl_failed",
-                    json!({"step": "rollback-readback", "domain": spec.domain}),
+                    json!({"step": "pack-upgrade-rollback", "domain": spec.domain}),
                 )
             })?;
-            let leg: Value = serde_json::from_str(leg_out.lines().last().unwrap_or_default())
-                .map_err(|_| {
-                    No(
-                        "pg_ddl_failed",
-                        json!({"step": "rollback-readback-json", "domain": spec.domain}),
-                    )
-                })?;
-            if leg.get("ok").and_then(Value::as_bool) != Some(true) {
-                return Err(No(
-                    "pg_ddl_failed",
-                    json!({"step": "rollback-readback", "domain": spec.domain, "out": leg}),
-                ));
+            verify_legacy_rollback_state(s, c, &store_dir, spec, Some("pack_upgrade"), false)?;
+            if stage == PgDdlStage::PreSchema {
+                results.push(json!({
+                    "domain": spec.domain,
+                    "result": "pack_upgrade_rolled_back_for_schema",
+                    "from_phase": phase,
+                    "from_pack_version": hot_pack_version,
+                }));
+                continue;
             }
-            results.push(json!({"domain": spec.domain, "result": "rollback_resumed", "out": rb_out.lines().last()}));
+            let ref_json =
+                run_refresh_and_verify(s, c, &store_dir, spec, &manifest, Some(expected_pack))?;
             any_activated = true;
+            results.push(json!({
+                "domain": spec.domain,
+                "result": "activated",
+                "from_phase": phase,
+                "from_pack_version": hot_pack_version,
+                "to_phase": "active",
+                "to_pack_version": expected_pack,
+                "ddl_digest": ref_json["ddl_digest"],
+                "backup_manifest": manifest,
+                "backup_sha256": dump_sha,
+                "elapsed_ms": ref_json["elapsed_ms"],
+            }));
             continue;
         }
+
+        // Crash Point 2: rolled_back with rollback_reason = pack_upgrade and hold = false.
+        // W10C-F9: always verify all 6 legacy rollback fields before resuming schema/refresh!
+        if phase == "rolled_back" && rollback_reason == Some("pack_upgrade") {
+            verify_legacy_rollback_state(s, c, &store_dir, spec, Some("pack_upgrade"), false)?;
+            if stage == PgDdlStage::PreSchema {
+                continue;
+            }
+            let (manifest, dump_sha) =
+                ap_pg_backup_and_verify(s, c, spec.database, spec.pg_schema)?;
+            let ref_json =
+                run_refresh_and_verify(s, c, &store_dir, spec, &manifest, Some(expected_pack))?;
+            any_activated = true;
+            results.push(json!({
+                "domain": spec.domain,
+                "result": "activated",
+                "from_phase": phase,
+                "to_phase": "active",
+                "to_pack_version": expected_pack,
+                "ddl_digest": ref_json["ddl_digest"],
+                "backup_manifest": manifest,
+                "backup_sha256": dump_sha,
+                "elapsed_ms": ref_json["elapsed_ms"],
+            }));
+            continue;
+        }
+
         if stage == PgDdlStage::PreSchema
             && !matches!(phase, "backfilling" | "validating_not_null" | "swapping")
         {
             continue;
         }
-        // Fall through to finish intermediate forward migration to active via verified backup.
-        if phase == "rolled_back" && held {
-            any_held = true;
-            results.push(json!({"domain": spec.domain, "result": "held_legacy", "phase": phase}));
-            continue;
-        }
-        if ok && phase == "active" {
-            results.push(json!({"domain": spec.domain, "result": "current", "phase": phase, "ddl_digest": chk["installed_ddl_digest"]}));
+        if ok && phase == "active" && hot_pack_version == expected_pack {
+            results.push(json!({
+                "domain": spec.domain,
+                "result": "current",
+                "phase": phase,
+                "hot_pack_version": hot_pack_version,
+                "ddl_digest": chk["installed_ddl_digest"],
+            }));
             continue;
         }
         let (manifest, dump_sha) = ap_pg_backup_and_verify(s, c, spec.database, spec.pg_schema)?;
-        let ref_out = run_ont_pg(
-            s,
-            c,
-            &store_dir,
-            spec,
-            &["refresh-ddl", "--verified-backup", &manifest],
-            1_800_000,
-        )
-        .ok_or_else(|| {
-            No(
-                "pg_ddl_failed",
-                json!({"step": "refresh-ddl", "domain": spec.domain}),
-            )
-        })?;
-        let ref_json: Value = serde_json::from_str(ref_out.lines().last().unwrap_or_default())
-            .map_err(|_| {
-                No(
-                    "pg_ddl_failed",
-                    json!({"step": "refresh-ddl-json", "domain": spec.domain}),
-                )
-            })?;
-        if ref_json.get("status").and_then(Value::as_str) != Some("ok") {
-            return Err(No(
-                "pg_ddl_failed",
-                json!({"step": "refresh-ddl", "domain": spec.domain, "out": ref_json}),
-            ));
-        }
-        // Independent readback check.
-        let post_out =
-            run_ont_pg(s, c, &store_dir, spec, &["check-ddl"], 30_000).ok_or_else(|| {
-                No(
-                    "pg_ddl_failed",
-                    json!({"step": "post-check-ddl", "domain": spec.domain}),
-                )
-            })?;
-        let post: Value = serde_json::from_str(post_out.lines().last().unwrap_or_default())
-            .map_err(|_| {
-                No(
-                    "pg_ddl_failed",
-                    json!({"step": "post-check-ddl-json", "domain": spec.domain}),
-                )
-            })?;
-        if post.get("ok").and_then(Value::as_bool) != Some(true) {
-            return Err(No(
-                "pg_ddl_failed",
-                json!({"step": "post-check-ddl", "domain": spec.domain, "out": post}),
-            ));
-        }
+        let ref_json =
+            run_refresh_and_verify(s, c, &store_dir, spec, &manifest, Some(expected_pack))?;
         any_activated = true;
         results.push(json!({
             "domain": spec.domain,
             "result": "activated",
             "from_phase": phase,
             "to_phase": "active",
+            "to_pack_version": expected_pack,
             "ddl_digest": ref_json["ddl_digest"],
             "backup_manifest": manifest,
             "backup_sha256": dump_sha,
@@ -4095,6 +4435,15 @@ fn ont_pg_corpus(s: &mut impl System, c: &mut Call, tip: &str) {
         });
         return;
     };
+    // W10C-F8: never overwrite a parity-verified ont-pg-corpus when engine_at()
+    // differs from tip's engine/ tree (e.g. after an engine rollback).
+    let installed_engine = engine_at(s, c);
+    if installed_engine
+        .as_deref()
+        .is_some_and(|e| e != tree.as_str())
+    {
+        return;
+    }
     let target = format!("{}/{NAME}", c.ont_dir);
     let marker = format!("{}/{NAME}.tree", c.state);
     let before = file_digest(&target);
@@ -5483,6 +5832,7 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
 
 #[cfg(test)]
 mod pg_ddl_tests {
+    // spec: specs/ap/deliver.md#R81
     use super::*;
     use crate::host::{Answer, Reply};
     use std::collections::VecDeque;
@@ -5509,8 +5859,8 @@ mod pg_ddl_tests {
                 return Ok(Reply {
                     success: true,
                     exit: Some(0),
-                    bytes: b"0\n".to_vec(),
-                    stdout: b"0\n".to_vec(),
+                    bytes: Vec::new(),
+                    stdout: Vec::new(),
                 });
             }
             self.responses.pop_front().unwrap_or_else(|| {
@@ -5618,17 +5968,17 @@ mod pg_ddl_tests {
             ont_help: r#"{"commands":[{"command":"pg check-ddl"}]}"#.into(),
             responses: VecDeque::from([
                 ok_out(
-                    r#"{"status":"drift","ok":false,"phase":"backfilling","hold_auto_reactivate":false}"#,
+                    r#"{"status":"drift","ok":false,"phase":"backfilling","hot_pack_version":2,"expected_hot_pack_version":2,"hold_auto_reactivate":false,"pack_upgrade_required":false,"pack_version_newer":false}"#,
                 ),
                 ok_out(r#"{"ok":true,"file":"/var/lib/agent-platform/pg/ddl-backups/w.dump"}"#),
                 ok_out(
                     r#"{"ok":true,"manifest":"/var/lib/agent-platform/pg/ddl-backups/w.dump.verify.json","dump_sha256":"aa","staging_restore_verified":true}"#,
                 ),
                 ok_out(
-                    r#"{"status":"ok","changed":true,"phase":"active","ddl_digest":"dd","elapsed_ms":42}"#,
+                    r#"{"status":"ok","changed":true,"phase":"active","hot_pack_version":2,"ddl_digest":"dd","elapsed_ms":42}"#,
                 ),
                 ok_out(
-                    r#"{"status":"ok","ok":true,"phase":"active","hold_auto_reactivate":false}"#,
+                    r#"{"status":"ok","ok":true,"phase":"active","hot_pack_version":2,"expected_hot_pack_version":2,"hold_auto_reactivate":false,"pack_upgrade_required":false,"pack_version_newer":false}"#,
                 ),
             ]),
             calls: vec![],
@@ -5652,15 +6002,342 @@ mod pg_ddl_tests {
             ont_help: r#"{"commands":[{"command":"pg check-ddl"}]}"#.into(),
             responses: VecDeque::from([
                 ok_out(
-                    r#"{"status":"drift","ok":false,"phase":"rolling_back","hold_auto_reactivate":true}"#,
+                    r#"{"status":"drift","ok":false,"phase":"rolling_back","hot_pack_version":1,"expected_hot_pack_version":2,"hold_auto_reactivate":true,"rollback_reason":"operator","pack_upgrade_required":false,"pack_version_newer":false}"#,
                 ),
-                ok_out(r#"{"status":"ok","changed":true,"phase":"rolled_back"}"#),
-                ok_out(r#"{"status":"ok","ok":true,"phase":"rolled_back"}"#),
+                ok_out(
+                    r#"{"status":"ok","changed":true,"phase":"rolled_back","hot_pack_version":0,"hold_auto_reactivate":true,"rollback_reason":"operator","needs_full_recompute":true}"#,
+                ),
+                ok_out(
+                    r#"{"status":"ok","ok":true,"phase":"rolled_back","hot_pack_version":0,"hold_auto_reactivate":true,"rollback_reason":"operator","needs_full_recompute":true}"#,
+                ),
             ]),
             calls: vec![],
         };
         let _ = pg_ddl_step(&mut s, &mut c, PgDdlStage::PreSchema).expect("finishes rollback");
-        assert_eq!(c.rec["pg_ddl_pre_schema"][0]["result"], "rollback_resumed");
+        assert_eq!(
+            c.rec["pg_ddl_pre_schema"][0]["mode"],
+            "rollback_resumed_operator"
+        );
+        assert_eq!(c.rec["pg_ddl_pre_schema"][0]["result"], "held_legacy");
+    }
+
+    #[test]
+    fn w10c_f6_pack_version_newer_refuses_downgrade() {
+        let r = json!({});
+        let mut c = fake_call(&r);
+        let mut s = FakePg {
+            has_pg_backend: true,
+            ont_help: r#"{"commands":[{"command":"pg check-ddl"}]}"#.into(),
+            responses: VecDeque::from([ok_out(
+                r#"{"status":"drift","ok":false,"phase":"active","hot_pack_version":3,"expected_hot_pack_version":2,"hold_auto_reactivate":false,"pack_upgrade_required":false,"pack_version_newer":true}"#,
+            )]),
+            calls: vec![],
+        };
+        let err = pg_ddl_step(&mut s, &mut c, PgDdlStage::Activate).expect_err("must refuse");
+        assert_eq!(err.0, "pg_pack_version_downgrade");
+    }
+
+    #[test]
+    fn w10c_f7_pre_schema_resolves_active_v1_mismatch_before_schema_step() {
+        let r = json!({});
+        let mut c = fake_call(&r);
+        let mut s = FakePg {
+            has_pg_backend: true,
+            ont_help: r#"{"commands":[{"command":"pg check-ddl"}]}"#.into(),
+            responses: VecDeque::from([
+                ok_out(
+                    r#"{"status":"drift","ok":false,"phase":"active","hot_pack_version":1,"expected_hot_pack_version":2,"hold_auto_reactivate":false,"pack_upgrade_required":true,"pack_version_newer":false}"#,
+                ),
+                ok_out(r#"{"ok":true,"file":"/var/lib/agent-platform/pg/ddl-backups/w.dump"}"#),
+                ok_out(
+                    r#"{"ok":true,"manifest":"/var/lib/agent-platform/pg/ddl-backups/w.dump.verify.json","dump_sha256":"aa","staging_restore_verified":true}"#,
+                ),
+                ok_out(
+                    r#"{"status":"ok","changed":true,"phase":"rolled_back","hot_pack_version":0,"hold_auto_reactivate":false,"rollback_reason":"pack_upgrade","target_pack_version":2,"needs_full_recompute":true}"#,
+                ),
+                ok_out(
+                    r#"{"status":"ok","ok":true,"phase":"rolled_back","hot_pack_version":0,"hold_auto_reactivate":false,"rollback_reason":"pack_upgrade","target_pack_version":2,"needs_full_recompute":true}"#,
+                ),
+            ]),
+            calls: vec![],
+        };
+        let _ = pg_ddl_step(&mut s, &mut c, PgDdlStage::PreSchema).expect("rolls back for schema");
+        assert_eq!(
+            c.rec["pg_ddl_pre_schema"][0]["result"],
+            "pack_upgrade_rolled_back_for_schema"
+        );
+        assert!(
+            s.calls
+                .iter()
+                .any(|(_, a)| a.contains(&"pack-upgrade".to_owned()))
+        );
+        assert!(
+            !s.calls
+                .iter()
+                .any(|(_, a)| a.iter().any(|t| t == "refresh-ddl")),
+            "PreSchema must defer refresh-ddl until after schema_step()"
+        );
+    }
+
+    #[test]
+    fn w10c_f9_pack_upgrade_2_step_rollout_verifies_backup_and_expect_legacy() {
+        let r = json!({});
+        let mut c = fake_call(&r);
+        let mut s = FakePg {
+            has_pg_backend: true,
+            ont_help: r#"{"commands":[{"command":"pg check-ddl"}]}"#.into(),
+            responses: VecDeque::from([
+                ok_out(
+                    r#"{"status":"drift","ok":false,"phase":"active","hot_pack_version":1,"expected_hot_pack_version":2,"hold_auto_reactivate":false,"pack_upgrade_required":true,"pack_version_newer":false}"#,
+                ),
+                ok_out(r#"{"ok":true,"file":"/var/lib/agent-platform/pg/ddl-backups/w.dump"}"#),
+                ok_out(
+                    r#"{"ok":true,"manifest":"/var/lib/agent-platform/pg/ddl-backups/w.dump.verify.json","dump_sha256":"cc","staging_restore_verified":true}"#,
+                ),
+                ok_out(
+                    r#"{"status":"ok","changed":true,"phase":"rolled_back","hot_pack_version":0,"hold_auto_reactivate":false,"rollback_reason":"pack_upgrade","target_pack_version":2,"needs_full_recompute":true}"#,
+                ),
+                ok_out(
+                    r#"{"status":"ok","ok":true,"phase":"rolled_back","hot_pack_version":0,"hold_auto_reactivate":false,"rollback_reason":"pack_upgrade","target_pack_version":2,"needs_full_recompute":true}"#,
+                ),
+                ok_out(
+                    r#"{"status":"ok","changed":true,"phase":"active","hot_pack_version":2,"ddl_digest":"ff","elapsed_ms":55}"#,
+                ),
+                ok_out(
+                    r#"{"status":"ok","ok":true,"phase":"active","hot_pack_version":2,"expected_hot_pack_version":2,"hold_auto_reactivate":false}"#,
+                ),
+            ]),
+            calls: vec![],
+        };
+        let out = pg_ddl_step(&mut s, &mut c, PgDdlStage::Activate).expect("upgraded");
+        assert_eq!(out, PgDdlOutcome::Activated);
+        assert_eq!(c.rec["pg_ddl"]["domains"][0]["to_pack_version"], 2);
+        let rb_call = s
+            .calls
+            .iter()
+            .find(|(_, a)| a.iter().any(|t| t == "rollback-ddl"))
+            .expect("rollback-ddl invoked");
+        assert!(rb_call.1.contains(&"--reason".to_owned()));
+        assert!(rb_call.1.contains(&"pack-upgrade".to_owned()));
+        assert!(rb_call.1.contains(&"--verified-backup".to_owned()));
+    }
+
+    #[test]
+    fn w10c_crash_point_2_rolled_back_pack_upgrade_resumes_refresh() {
+        let r = json!({});
+        let mut c = fake_call(&r);
+        let mut s = FakePg {
+            has_pg_backend: true,
+            ont_help: r#"{"commands":[{"command":"pg check-ddl"}]}"#.into(),
+            responses: VecDeque::from([
+                ok_out(
+                    r#"{"status":"drift","ok":false,"phase":"rolled_back","hot_pack_version":0,"expected_hot_pack_version":2,"hold_auto_reactivate":false,"rollback_reason":"pack_upgrade","target_pack_version":2,"pack_upgrade_required":false,"pack_version_newer":false,"needs_full_recompute":true}"#,
+                ),
+                // W10C-F9: mandatory legacy readback check BEFORE refresh-ddl!
+                ok_out(
+                    r#"{"status":"ok","ok":true,"phase":"rolled_back","hot_pack_version":0,"hold_auto_reactivate":false,"rollback_reason":"pack_upgrade","target_pack_version":2,"needs_full_recompute":true}"#,
+                ),
+                ok_out(r#"{"ok":true,"file":"/var/lib/agent-platform/pg/ddl-backups/w.dump"}"#),
+                ok_out(
+                    r#"{"ok":true,"manifest":"/var/lib/agent-platform/pg/ddl-backups/w.dump.verify.json","dump_sha256":"dd","staging_restore_verified":true}"#,
+                ),
+                ok_out(
+                    r#"{"status":"ok","changed":true,"phase":"active","hot_pack_version":2,"ddl_digest":"gg","elapsed_ms":33}"#,
+                ),
+                ok_out(
+                    r#"{"status":"ok","ok":true,"phase":"active","hot_pack_version":2,"expected_hot_pack_version":2,"hold_auto_reactivate":false,"pack_upgrade_required":false,"pack_version_newer":false}"#,
+                ),
+            ]),
+            calls: vec![],
+        };
+        let out = pg_ddl_step(&mut s, &mut c, PgDdlStage::Activate).expect("resumed refresh");
+        assert_eq!(out, PgDdlOutcome::Activated);
+        assert!(
+            !s.calls
+                .iter()
+                .any(|(_, a)| a.iter().any(|t| t == "rollback-ddl"))
+        );
+        assert!(
+            s.calls
+                .iter()
+                .any(|(_, a)| a.iter().any(|t| t == "--expect-legacy"))
+        );
+    }
+
+    #[test]
+    fn w10c_f6_v1_binary_rollback_missing_version_metadata_fails_closed() {
+        let r = json!({});
+        let mut c = fake_call(&r);
+        let mut s = FakePg {
+            has_pg_backend: true,
+            ont_help: r#"{"commands":[{"command":"pg check-ddl"}]}"#.into(),
+            // Exact v1 check-ddl response shape (lacks expected_hot_pack_version / pack_version_newer / pack_upgrade_required).
+            responses: VecDeque::from([ok_out(
+                r#"{"status":"drift","ok":false,"phase":"rolled_back","hot_pack_version":0,"hold_auto_reactivate":false,"needs_full_recompute":true}"#,
+            )]),
+            calls: vec![],
+        };
+        let err = pg_ddl_step(&mut s, &mut c, PgDdlStage::Activate).expect_err("must fail closed");
+        assert_eq!(err.0, "pg_ddl_failed");
+        assert_eq!(err.1["step"], "check-ddl-missing-version-metadata");
+        assert!(
+            !s.calls
+                .iter()
+                .any(|(_, a)| a.iter().any(|t| t == "refresh-ddl"))
+        );
+    }
+
+    #[test]
+    fn w10c_f7_successive_ticks_schema_bump_then_activate() {
+        let r = json!({});
+        let mut c = fake_call(&r);
+        let mut s = FakePg {
+            has_pg_backend: true,
+            ont_help: r#"{"commands":[{"command":"pg check-ddl"}]}"#.into(),
+            responses: VecDeque::from([
+                // PreSchema: active(v1) -> backup -> rollback-ddl pack-upgrade -> expect-legacy
+                ok_out(
+                    r#"{"status":"drift","ok":false,"phase":"active","hot_pack_version":1,"expected_hot_pack_version":2,"hold_auto_reactivate":false,"pack_upgrade_required":true,"pack_version_newer":false}"#,
+                ),
+                ok_out(r#"{"ok":true,"file":"/var/lib/agent-platform/pg/ddl-backups/w1.dump"}"#),
+                ok_out(
+                    r#"{"ok":true,"manifest":"/var/lib/agent-platform/pg/ddl-backups/w1.dump.verify.json","dump_sha256":"11","staging_restore_verified":true}"#,
+                ),
+                ok_out(
+                    r#"{"status":"ok","changed":true,"phase":"rolled_back","hot_pack_version":0,"hold_auto_reactivate":false,"rollback_reason":"pack_upgrade","target_pack_version":2,"needs_full_recompute":true}"#,
+                ),
+                ok_out(
+                    r#"{"status":"ok","ok":true,"phase":"rolled_back","hot_pack_version":0,"hold_auto_reactivate":false,"rollback_reason":"pack_upgrade","target_pack_version":2,"needs_full_recompute":true}"#,
+                ),
+                // Activate (after schema_step bumped pin): rolled_back(pack_upgrade) -> expect-legacy -> fresh backup -> refresh-ddl -> check-ddl
+                ok_out(
+                    r#"{"status":"drift","ok":false,"phase":"rolled_back","hot_pack_version":0,"expected_hot_pack_version":2,"hold_auto_reactivate":false,"rollback_reason":"pack_upgrade","target_pack_version":2,"pack_upgrade_required":false,"pack_version_newer":false,"needs_full_recompute":true}"#,
+                ),
+                ok_out(
+                    r#"{"status":"ok","ok":true,"phase":"rolled_back","hot_pack_version":0,"hold_auto_reactivate":false,"rollback_reason":"pack_upgrade","target_pack_version":2,"needs_full_recompute":true}"#,
+                ),
+                ok_out(r#"{"ok":true,"file":"/var/lib/agent-platform/pg/ddl-backups/w2.dump"}"#),
+                ok_out(
+                    r#"{"ok":true,"manifest":"/var/lib/agent-platform/pg/ddl-backups/w2.dump.verify.json","dump_sha256":"22","staging_restore_verified":true}"#,
+                ),
+                ok_out(
+                    r#"{"status":"ok","changed":true,"phase":"active","hot_pack_version":2,"ddl_digest":"h2","elapsed_ms":40}"#,
+                ),
+                ok_out(
+                    r#"{"status":"ok","ok":true,"phase":"active","hot_pack_version":2,"expected_hot_pack_version":2,"hold_auto_reactivate":false,"pack_upgrade_required":false,"pack_version_newer":false}"#,
+                ),
+            ]),
+            calls: vec![],
+        };
+        let _ = pg_ddl_step(&mut s, &mut c, PgDdlStage::PreSchema).expect("PreSchema ok");
+        assert_eq!(
+            c.rec["pg_ddl_pre_schema"][0]["result"],
+            "pack_upgrade_rolled_back_for_schema"
+        );
+        let out = pg_ddl_step(&mut s, &mut c, PgDdlStage::Activate).expect("Activate ok");
+        assert_eq!(out, PgDdlOutcome::Activated);
+        assert_eq!(c.rec["pg_ddl"]["domains"][0]["backup_sha256"], "22");
+    }
+
+    #[test]
+    fn w10c_f8_stale_corpus_binary_refuses_false_current() {
+        struct FakeCorpusMismatch {
+            responses: VecDeque<Answer>,
+        }
+        impl System for FakeCorpusMismatch {
+            fn call(&mut self, program: &str, args: &[String], _input: &Value, _ms: u64) -> Answer {
+                if program.ends_with("/ont") && args == ["help"] {
+                    return ok_out(r#"{"commands":[{"command":"pg check-ddl"}]}"#);
+                }
+                if program.ends_with("/ont") && args == ["--version"] {
+                    return Ok(Reply {
+                        success: false,
+                        exit: Some(1),
+                        bytes: Vec::new(),
+                        stdout: Vec::new(),
+                    });
+                }
+                if program.ends_with("/ont-pg-corpus") && args == ["help"] {
+                    return ok_out("usage: ont-pg-corpus check-ddl");
+                }
+                if program == "docker" && args.iter().any(|a| a.contains("pg_namespace")) {
+                    return ok_out("1\n");
+                }
+                if program == "docker" && args.first().map(String::as_str) == Some("inspect") {
+                    return ok_out("pgvector/pgvector:pg17\n");
+                }
+                self.responses.pop_front().unwrap_or_else(|| {
+                    Ok(Reply {
+                        success: false,
+                        exit: Some(1),
+                        bytes: b"unexpected".to_vec(),
+                        stdout: Vec::new(),
+                    })
+                })
+            }
+            fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
+                if path.ends_with("/backend.json") {
+                    return Ok(br#"{"backend":"postgresql"}"#.to_vec());
+                }
+                Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+            }
+        }
+        let r = json!({});
+        let mut c = fake_call(&r);
+        let mut s = FakeCorpusMismatch {
+            responses: VecDeque::from([
+                // work check-ddl (v2)
+                ok_out(
+                    r#"{"status":"ok","ok":true,"phase":"active","hot_pack_version":2,"expected_hot_pack_version":2,"hold_auto_reactivate":false,"pack_upgrade_required":false,"pack_version_newer":false,"installed_ddl_digest":"w2"}"#,
+                ),
+                // stale corpus check-ddl (v1 binary!)
+                ok_out(
+                    r#"{"status":"ok","ok":true,"phase":"active","hot_pack_version":1,"expected_hot_pack_version":1,"hold_auto_reactivate":false,"installed_ddl_digest":"c1"}"#,
+                ),
+            ]),
+        };
+        let err = pg_ddl_step(&mut s, &mut c, PgDdlStage::Activate)
+            .expect_err("must refuse stale corpus");
+        assert_eq!(err.0, "pg_ddl_failed");
+        assert_eq!(err.1["step"], "corpus-pack-version-mismatch");
+    }
+
+    #[test]
+    fn w10c_f8_corpus_discovery_failure_fails_closed() {
+        struct FakeDiscFail;
+        impl System for FakeDiscFail {
+            fn call(&mut self, program: &str, args: &[String], _input: &Value, _ms: u64) -> Answer {
+                if program.ends_with("/ont") && args == ["help"] {
+                    return ok_out(r#"{"commands":[{"command":"pg check-ddl"}]}"#);
+                }
+                if program.ends_with("/ont") && args == ["--version"] {
+                    return Ok(Reply {
+                        success: false,
+                        exit: Some(1),
+                        bytes: Vec::new(),
+                        stdout: Vec::new(),
+                    });
+                }
+                Ok(Reply {
+                    success: false,
+                    exit: Some(1),
+                    bytes: b"docker down".to_vec(),
+                    stdout: Vec::new(),
+                })
+            }
+            fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
+                if path.ends_with("/backend.json") {
+                    return Ok(br#"{"backend":"postgresql"}"#.to_vec());
+                }
+                Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+            }
+        }
+        let r = json!({});
+        let mut c = fake_call(&r);
+        let mut s = FakeDiscFail;
+        let err = pg_ddl_step(&mut s, &mut c, PgDdlStage::Activate).expect_err("must fail closed");
+        assert_eq!(err.0, "pg_ddl_failed");
+        assert_eq!(err.1["step"], "discover-domains");
     }
 
     #[test]
@@ -5671,7 +6348,7 @@ mod pg_ddl_tests {
             has_pg_backend: true,
             ont_help: r#"{"commands":[{"command":"pg check-ddl"}]}"#.into(),
             responses: VecDeque::from([ok_out(
-                r#"{"status":"drift","ok":false,"phase":"rolled_back","hold_auto_reactivate":true}"#,
+                r#"{"status":"drift","ok":false,"phase":"rolled_back","hot_pack_version":0,"expected_hot_pack_version":2,"hold_auto_reactivate":true,"rollback_reason":"operator","pack_upgrade_required":false,"pack_version_newer":false}"#,
             )]),
             calls: vec![],
         };
@@ -5695,17 +6372,17 @@ mod pg_ddl_tests {
             ont_help: r#"{"commands":[{"command":"pg check-ddl"}]}"#.into(),
             responses: VecDeque::from([
                 ok_out(
-                    r#"{"status":"drift","ok":false,"phase":"legacy_v0","hold_auto_reactivate":false}"#,
+                    r#"{"status":"drift","ok":false,"phase":"legacy_v0","hot_pack_version":0,"expected_hot_pack_version":2,"hold_auto_reactivate":false,"pack_upgrade_required":false,"pack_version_newer":false}"#,
                 ),
                 ok_out(r#"{"ok":true,"file":"/var/lib/agent-platform/pg/ddl-backups/w.dump"}"#),
                 ok_out(
                     r#"{"ok":true,"manifest":"/var/lib/agent-platform/pg/ddl-backups/w.dump.verify.json","dump_sha256":"bb","staging_restore_verified":true}"#,
                 ),
                 ok_out(
-                    r#"{"status":"ok","changed":true,"phase":"active","ddl_digest":"ee","elapsed_ms":100}"#,
+                    r#"{"status":"ok","changed":true,"phase":"active","hot_pack_version":2,"ddl_digest":"ee","elapsed_ms":100}"#,
                 ),
                 ok_out(
-                    r#"{"status":"ok","ok":true,"phase":"active","hold_auto_reactivate":false}"#,
+                    r#"{"status":"ok","ok":true,"phase":"active","hot_pack_version":2,"expected_hot_pack_version":2,"hold_auto_reactivate":false,"pack_upgrade_required":false,"pack_version_newer":false}"#,
                 ),
             ]),
             calls: vec![],

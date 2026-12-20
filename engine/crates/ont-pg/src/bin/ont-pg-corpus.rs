@@ -41,7 +41,7 @@ const USAGE: &str = "usage: ont-pg-corpus sync-and-bench --sqlite-dir <dir> [--s
        ont-pg-corpus install-ddl --sqlite-dir <dir> [--io-timeout-ms <n>] and the connection options above
        ont-pg-corpus export --to <new.sqlite> [--sqlite-dir <dir>] [--io-timeout-ms <n>] and the connection options above
        ont-pg-corpus bench-gate --input <path|-> [--factor 1.5] [--floor-ms 15.0] [--include-reads]
-       ont-pg-corpus check-ddl|refresh-ddl|rollback-ddl --pg-socket-dir <dir> --pg-port <port> --pg-database <db> --pg-user <user> --pg-schema <schema> [--domain <name>] [--reader-role <role>] [--expect-legacy] [--verified-backup <path>] [--mode phased|atomic] [--batch-size <n>] [--batch-sleep-ms <n>] [--lock-timeout-ms <n>] [--allow-unverified-restore] [--clear-rollback-hold] [--target legacy-fields-v0] [--drop-column] [--dry-run]
+       ont-pg-corpus check-ddl|refresh-ddl|rollback-ddl --pg-socket-dir <dir> --pg-port <port> --pg-database <db> --pg-user <user> --pg-schema <schema> [--domain <name>] [--reader-role <role>] [--expect-legacy] [--verified-backup <path>] [--mode phased|atomic] [--batch-size <n>] [--batch-sleep-ms <n>] [--lock-timeout-ms <n>] [--allow-unverified-restore] [--clear-rollback-hold] [--target legacy-fields-v0] [--reason operator|pack-upgrade] [--drop-column] [--dry-run]
 sync-and-bench also takes [--io-timeout-ms <n>] (its copy connection; none by default)
 --secrets-json is required unless --host is a socket directory (beginning with /) and --user is not postgres";
 /// The one reader role, of the domain `corpus` only; no other domain has one.
@@ -1292,8 +1292,8 @@ fn run_ddl_verb(argv: &[String]) -> Option<Result<bool, String>> {
 
 fn run_ddl_verb_inner(verb: &str, rest: &[String]) -> Result<bool, String> {
     use ont_pg::{
-        CheckOptions, DdlTarget, RefreshOptions, RollbackOptions, check_ddl, load_verified_backup,
-        refresh_ddl, rollback_ddl,
+        CheckOptions, DdlTarget, RefreshOptions, RollbackOptions, RollbackReason, check_ddl,
+        load_verified_backup, refresh_ddl, rollback_ddl,
     };
     let mut sock: Option<String> = None;
     let mut port: u16 = 5432;
@@ -1311,15 +1311,27 @@ fn run_ddl_verb_inner(verb: &str, rest: &[String]) -> Result<bool, String> {
     let mut allow_unverified_restore = false;
     let mut clear_rollback_hold = false;
     let mut target_name = "legacy-fields-v0".to_string();
+    let mut reason: Option<RollbackReason> = None;
     let mut drop_column = false;
     let mut dry_run = false;
 
     let mut i = 0;
+    let inv_arg = |msg: String| -> String {
+        println!(
+            "{}",
+            json!({"status":"refused","code":"invalid_argument","message":msg})
+        );
+        format!("invalid_argument: {msg}")
+    };
     let next_val = |i: &mut usize, flag: &str| -> Result<String, String> {
         *i += 1;
-        rest.get(*i)
-            .cloned()
-            .ok_or_else(|| format!("missing value for {flag}"))
+        let v = rest
+            .get(*i)
+            .ok_or_else(|| inv_arg(format!("missing value for {flag}")))?;
+        if v.starts_with("--") {
+            return Err(inv_arg(format!("missing value for {flag}")));
+        }
+        Ok(v.clone())
     };
     while i < rest.len() {
         match rest[i].as_str() {
@@ -1330,55 +1342,144 @@ fn run_ddl_verb_inner(verb: &str, rest: &[String]) -> Result<bool, String> {
                     .parse::<u16>()
                     .ok()
                     .filter(|p| *p >= 1)
-                    .ok_or_else(|| format!("invalid --pg-port: {v}"))?;
+                    .ok_or_else(|| inv_arg(format!("invalid --pg-port: {v}")))?;
             }
             "--pg-database" => db = Some(next_val(&mut i, "--pg-database")?),
             "--pg-user" => user = Some(next_val(&mut i, "--pg-user")?),
             "--pg-schema" => pg_schema = Some(next_val(&mut i, "--pg-schema")?),
             "--domain" => domain = Some(next_val(&mut i, "--domain")?),
             "--reader-role" => reader_role = Some(next_val(&mut i, "--reader-role")?),
-            "--expect-legacy" => expect_legacy = true,
+            "--expect-legacy" => {
+                if verb != "check-ddl" {
+                    return Err(inv_arg(format!(
+                        "--expect-legacy is only valid for check-ddl, not {verb}"
+                    )));
+                }
+                expect_legacy = true;
+            }
             "--verified-backup" => {
+                if verb == "check-ddl" {
+                    return Err(inv_arg(
+                        "--verified-backup is not valid for check-ddl".to_string(),
+                    ));
+                }
                 verified_backup = Some(PathBuf::from(next_val(&mut i, "--verified-backup")?))
             }
-            "--mode" => mode = next_val(&mut i, "--mode")?,
+            "--mode" => {
+                if verb != "refresh-ddl" {
+                    return Err(inv_arg(format!(
+                        "--mode is only valid for refresh-ddl, not {verb}"
+                    )));
+                }
+                mode = next_val(&mut i, "--mode")?;
+            }
             "--batch-size" => {
+                if verb != "refresh-ddl" {
+                    return Err(inv_arg(format!(
+                        "--batch-size is only valid for refresh-ddl, not {verb}"
+                    )));
+                }
                 let v = next_val(&mut i, "--batch-size")?;
                 batch_size = v
                     .parse::<usize>()
                     .ok()
                     .filter(|n| (1..=5_000).contains(n))
-                    .ok_or_else(|| format!("invalid --batch-size: {v}"))?;
+                    .ok_or_else(|| inv_arg(format!("invalid --batch-size: {v}")))?;
             }
             "--batch-sleep-ms" => {
+                if verb != "refresh-ddl" {
+                    return Err(inv_arg(format!(
+                        "--batch-sleep-ms is only valid for refresh-ddl, not {verb}"
+                    )));
+                }
                 let v = next_val(&mut i, "--batch-sleep-ms")?;
                 batch_sleep_ms = v
                     .parse::<u64>()
                     .ok()
                     .filter(|n| *n <= 5_000)
-                    .ok_or_else(|| format!("invalid --batch-sleep-ms: {v}"))?;
+                    .ok_or_else(|| inv_arg(format!("invalid --batch-sleep-ms: {v}")))?;
             }
             "--lock-timeout-ms" => {
+                if verb == "check-ddl" {
+                    return Err(inv_arg(
+                        "--lock-timeout-ms is not valid for check-ddl".to_string(),
+                    ));
+                }
                 let v = next_val(&mut i, "--lock-timeout-ms")?;
                 lock_timeout_ms = v
                     .parse::<u64>()
                     .ok()
                     .filter(|n| (100..=60_000).contains(n))
-                    .ok_or_else(|| format!("invalid --lock-timeout-ms: {v}"))?;
+                    .ok_or_else(|| inv_arg(format!("invalid --lock-timeout-ms: {v}")))?;
             }
-            "--allow-unverified-restore" => allow_unverified_restore = true,
-            "--clear-rollback-hold" => clear_rollback_hold = true,
-            "--target" => target_name = next_val(&mut i, "--target")?,
-            "--drop-column" => drop_column = true,
-            "--dry-run" => dry_run = true,
-            other => return Err(format!("unknown option for {verb}: {other}")),
+            "--allow-unverified-restore" => {
+                if verb != "refresh-ddl" {
+                    return Err(inv_arg(format!(
+                        "--allow-unverified-restore is only valid for refresh-ddl, not {verb}"
+                    )));
+                }
+                allow_unverified_restore = true;
+            }
+            "--clear-rollback-hold" => {
+                if verb != "refresh-ddl" {
+                    return Err(inv_arg(format!(
+                        "--clear-rollback-hold is only valid for refresh-ddl, not {verb}"
+                    )));
+                }
+                clear_rollback_hold = true;
+            }
+            "--target" => {
+                if verb != "rollback-ddl" {
+                    return Err(inv_arg(format!(
+                        "--target is only valid for rollback-ddl, not {verb}"
+                    )));
+                }
+                target_name = next_val(&mut i, "--target")?;
+            }
+            "--reason" => {
+                if verb != "rollback-ddl" {
+                    return Err(inv_arg(format!(
+                        "--reason is only valid for rollback-ddl, not {verb}"
+                    )));
+                }
+                let v = next_val(&mut i, "--reason")?;
+                reason = Some(RollbackReason::parse_cli(&v).ok_or_else(|| {
+                    inv_arg(format!(
+                        "invalid --reason: {v} (expected operator or pack-upgrade)"
+                    ))
+                })?);
+            }
+            "--drop-column" => {
+                if verb != "rollback-ddl" {
+                    return Err(inv_arg(format!(
+                        "--drop-column is only valid for rollback-ddl, not {verb}"
+                    )));
+                }
+                drop_column = true;
+            }
+            "--dry-run" => {
+                if verb == "check-ddl" {
+                    return Err(inv_arg("--dry-run is not valid for check-ddl".to_string()));
+                }
+                dry_run = true;
+            }
+            other => return Err(inv_arg(format!("unknown option for {verb}: {other}"))),
         }
         i += 1;
     }
-    let sock = sock.ok_or_else(|| "missing --pg-socket-dir".to_string())?;
-    let db = db.ok_or_else(|| "missing --pg-database".to_string())?;
-    let user = user.ok_or_else(|| "missing --pg-user".to_string())?;
-    let pg_schema = pg_schema.ok_or_else(|| "missing --pg-schema".to_string())?;
+    if verb == "rollback-ddl"
+        && reason.unwrap_or_default() == RollbackReason::Operator
+        && verified_backup.is_some()
+    {
+        return Err(inv_arg(
+            "--verified-backup is only valid with --reason pack-upgrade on rollback-ddl"
+                .to_string(),
+        ));
+    }
+    let sock = sock.ok_or_else(|| inv_arg("missing --pg-socket-dir".to_string()))?;
+    let db = db.ok_or_else(|| inv_arg("missing --pg-database".to_string()))?;
+    let user = user.ok_or_else(|| inv_arg("missing --pg-user".to_string()))?;
+    let pg_schema = pg_schema.ok_or_else(|| inv_arg("missing --pg-schema".to_string()))?;
     let domain = domain.unwrap_or_else(|| pg_schema.clone());
     let target = DdlTarget {
         config: PgConfig::new(&sock, port, &user, &db),
@@ -1414,16 +1515,37 @@ fn run_ddl_verb_inner(verb: &str, rest: &[String]) -> Result<bool, String> {
                 backup.as_ref(),
             )
         }
-        "rollback-ddl" => rollback_ddl(
-            &target,
-            &RollbackOptions {
-                target: target_name,
-                drop_column,
-                lock_timeout_ms,
-                dry_run,
-                now_epoch_secs: None,
-            },
-        ),
+        "rollback-ddl" => {
+            let reason = reason.unwrap_or_default();
+            if reason == RollbackReason::Operator && verified_backup.is_some() {
+                return Err(
+                    "--verified-backup is only valid with --reason pack-upgrade on rollback-ddl"
+                        .to_string(),
+                );
+            }
+            let backup = match verified_backup.as_deref() {
+                Some(p) => Some(load_verified_backup(p).map_err(|e| {
+                    println!(
+                        "{}",
+                        json!({"status":"refused","code":e.code,"message":e.message})
+                    );
+                    format!("{}: {}", e.code, e.message)
+                })?),
+                None => None,
+            };
+            rollback_ddl(
+                &target,
+                &RollbackOptions {
+                    target: target_name,
+                    reason,
+                    drop_column,
+                    lock_timeout_ms,
+                    dry_run,
+                    now_epoch_secs: None,
+                },
+                backup.as_ref(),
+            )
+        }
         _ => return Err(format!("unknown verb: {verb}")),
     };
     match res {

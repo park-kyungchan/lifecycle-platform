@@ -321,7 +321,7 @@ const SPECS: &[Spec] = &[
         command: PgRollbackDdl,
         words: &["pg", "rollback-ddl"],
         files: &[0],
-        form: "pg rollback-ddl [--sql-store DIR | --pg-socket-dir DIR ...] [--target legacy-fields-v0] [--drop-column] [--lock-timeout-ms N] [--dry-run]",
+        form: "pg rollback-ddl [--sql-store DIR | --pg-socket-dir DIR ...] [--target legacy-fields-v0] [--reason operator|pack-upgrade] [--verified-backup FILE] [--drop-column] [--lock-timeout-ms N] [--dry-run]",
         options: &[
             "--sql-store",
             "--domain",
@@ -333,6 +333,8 @@ const SPECS: &[Spec] = &[
             "--pg-schema",
             "--reader-role",
             "--target",
+            "--reason",
+            "--verified-backup",
             "--drop-column",
             "--lock-timeout-ms",
             "--dry-run",
@@ -397,6 +399,7 @@ pub(crate) const OPTIONS: &[(&str, &str)] = &[
     ("--lock-timeout-ms", "N (100..=60000)"),
     ("--dry-run", ""),
     ("--target", "legacy-fields-v0"),
+    ("--reason", "operator|pack-upgrade"),
     ("--drop-column", ""),
     ("--version", ""),
     ("--help", ""),
@@ -517,9 +520,9 @@ mod tests {
     fn usage_and_dispatch_have_the_same_commands_and_options() {
         let help = help(&[]).unwrap_or(Value::Null);
         assert_eq!(help["commands"].as_array().map(Vec::len), Some(SPECS.len()));
-        // Help text budget in bytes, raised from 5500 by 406 bytes when serve was added (2026-11-24) and by 74 bytes when --sql-store was added, and by 163 bytes when store convert was added, and by 150 bytes when aggregate and log took --sql-store, and by 93 bytes when describe, render and backup took --sql-store, and by 28 bytes when action validate and apply took --sql-store, and by 494 bytes when action batch was added, and by 13 bytes when fn took --sql-store; mcp and serve taking --sql-store (28 bytes) fit under it; and by 310 bytes when schema plan was added (the entry 196, --markdown 16, --accepted-by 68, schema install's --sql-store and --accepted-by 30), and by 494 bytes when scenario was added, and by 383 bytes when --door-assertion-fd (345) and log actor_trust (38) were added, and by 2392 bytes when pg check-ddl/refresh-ddl/rollback-ddl were added (Wave 10 Track A).
+        // Help text budget in bytes, raised from 5500 by 406 bytes when serve was added (2026-11-24) and by 74 bytes when --sql-store was added, and by 163 bytes when store convert was added, and by 150 bytes when aggregate and log took --sql-store, and by 93 bytes when describe, render and backup took --sql-store, and by 28 bytes when action validate and apply took --sql-store, and by 494 bytes when action batch was added, and by 13 bytes when fn took --sql-store; mcp and serve taking --sql-store (28 bytes) fit under it; and by 310 bytes when schema plan was added (the entry 196, --markdown 16, --accepted-by 68, schema install's --sql-store and --accepted-by 30), and by 494 bytes when scenario was added, and by 383 bytes when --door-assertion-fd (345) and log actor_trust (38) were added, and by 2392 bytes when pg check-ddl/refresh-ddl/rollback-ddl were added (Wave 10 Track A), and by 161 bytes when --reason and --verified-backup were added to pg rollback-ddl (Wave 10C).
         assert!(
-            help.to_string().len() < 10500,
+            help.to_string().len() < 10700,
             "help length {}",
             help.to_string().len()
         );

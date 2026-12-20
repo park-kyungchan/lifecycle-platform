@@ -2,8 +2,8 @@
 //! backup trust verifier (`MF3-4`, `N4-6`, zero `unsafe`, zero new crates).
 use crate::{Answer, Failure, Refusal};
 use ont_pg::{
-    CheckOptions, DdlError, DdlTarget, PgConfig, RefreshOptions, RollbackOptions, check_ddl,
-    refresh_ddl, rollback_ddl,
+    CheckOptions, DdlError, DdlTarget, PgConfig, RefreshOptions, RollbackOptions, RollbackReason,
+    check_ddl, refresh_ddl, rollback_ddl,
 };
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -33,6 +33,7 @@ pub(crate) struct PgDdlArgs {
     pub lock_timeout_ms: Option<u64>,
     pub dry_run: bool,
     pub target: Option<String>,
+    pub reason: Option<RollbackReason>,
     pub drop_column: bool,
 }
 
@@ -207,12 +208,26 @@ pub(crate) fn run_refresh(args: &PgDdlArgs) -> Result<Answer, Failure> {
 }
 
 pub(crate) fn run_rollback(args: &PgDdlArgs) -> Result<Answer, Failure> {
+    let reason = args.reason.unwrap_or_default();
+    if reason == RollbackReason::Operator && args.verified_backup.is_some() {
+        return Err(Refusal::input(
+            "invalid_argument",
+            "--verified-backup",
+            "only valid with --reason pack-upgrade on rollback-ddl",
+        )
+        .into());
+    }
     let targets = resolve_targets(args)?;
+    let backup = match args.verified_backup.as_deref() {
+        Some(p) => Some(load_verified_backup(p).map_err(ddl_failure)?),
+        None => None,
+    };
     let opts = RollbackOptions {
         target: args
             .target
             .clone()
             .unwrap_or_else(|| "legacy-fields-v0".to_string()),
+        reason,
         drop_column: args.drop_column,
         lock_timeout_ms: args.lock_timeout_ms.unwrap_or(5_000),
         dry_run: args.dry_run,
@@ -220,7 +235,7 @@ pub(crate) fn run_rollback(args: &PgDdlArgs) -> Result<Answer, Failure> {
     };
     let mut results = Vec::new();
     for t in &targets {
-        results.push(rollback_ddl(t, &opts).map_err(ddl_failure)?);
+        results.push(rollback_ddl(t, &opts, backup.as_ref()).map_err(ddl_failure)?);
     }
     let payload = if results.len() == 1 {
         results.pop().unwrap_or(Value::Null)

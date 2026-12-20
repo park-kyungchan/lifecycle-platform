@@ -154,7 +154,11 @@ fn parse_args(args: &[String]) -> Result<Cli, Refusal> {
                 cli.store_given = true;
             }
             "--sql-store" => {
-                let p = PathBuf::from(it.next().ok_or_else(|| invalid_argument("--sql-store"))?);
+                let v = it.next().ok_or_else(|| invalid_argument("--sql-store"))?;
+                if v.starts_with("--") {
+                    return Err(invalid_argument("--sql-store"));
+                }
+                let p = PathBuf::from(v);
                 cli.pg_ddl.sql_store = Some(p.clone());
                 cli.sql_store = Some(p);
             }
@@ -257,19 +261,21 @@ fn parse_args(args: &[String]) -> Result<Cli, Refusal> {
                 );
             }
             "--domain" => {
-                cli.pg_ddl.domain = Some(
-                    it.next()
-                        .ok_or_else(|| invalid_argument("--domain"))?
-                        .clone(),
-                );
+                let v = it.next().ok_or_else(|| invalid_argument("--domain"))?;
+                if v.starts_with("--") {
+                    return Err(invalid_argument("--domain"));
+                }
+                cli.pg_ddl.domain = Some(v.clone());
             }
             "--all-domains" => cli.pg_ddl.all_domains = true,
             "--pg-socket-dir" => {
-                cli.pg_ddl.pg_socket_dir = Some(
-                    it.next()
-                        .ok_or_else(|| invalid_argument("--pg-socket-dir"))?
-                        .clone(),
-                );
+                let v = it
+                    .next()
+                    .ok_or_else(|| invalid_argument("--pg-socket-dir"))?;
+                if v.starts_with("--") {
+                    return Err(invalid_argument("--pg-socket-dir"));
+                }
+                cli.pg_ddl.pg_socket_dir = Some(v.clone());
             }
             "--pg-port" => {
                 let v = it.next().ok_or_else(|| invalid_argument("--pg-port"))?;
@@ -280,32 +286,32 @@ fn parse_args(args: &[String]) -> Result<Cli, Refusal> {
                 cli.pg_ddl.pg_port = Some(p);
             }
             "--pg-database" => {
-                cli.pg_ddl.pg_database = Some(
-                    it.next()
-                        .ok_or_else(|| invalid_argument("--pg-database"))?
-                        .clone(),
-                );
+                let v = it.next().ok_or_else(|| invalid_argument("--pg-database"))?;
+                if v.starts_with("--") {
+                    return Err(invalid_argument("--pg-database"));
+                }
+                cli.pg_ddl.pg_database = Some(v.clone());
             }
             "--pg-user" => {
-                cli.pg_ddl.pg_user = Some(
-                    it.next()
-                        .ok_or_else(|| invalid_argument("--pg-user"))?
-                        .clone(),
-                );
+                let v = it.next().ok_or_else(|| invalid_argument("--pg-user"))?;
+                if v.starts_with("--") {
+                    return Err(invalid_argument("--pg-user"));
+                }
+                cli.pg_ddl.pg_user = Some(v.clone());
             }
             "--pg-schema" => {
-                cli.pg_ddl.pg_schema = Some(
-                    it.next()
-                        .ok_or_else(|| invalid_argument("--pg-schema"))?
-                        .clone(),
-                );
+                let v = it.next().ok_or_else(|| invalid_argument("--pg-schema"))?;
+                if v.starts_with("--") {
+                    return Err(invalid_argument("--pg-schema"));
+                }
+                cli.pg_ddl.pg_schema = Some(v.clone());
             }
             "--reader-role" => {
-                cli.pg_ddl.reader_role = Some(
-                    it.next()
-                        .ok_or_else(|| invalid_argument("--reader-role"))?
-                        .clone(),
-                );
+                let v = it.next().ok_or_else(|| invalid_argument("--reader-role"))?;
+                if v.starts_with("--") {
+                    return Err(invalid_argument("--reader-role"));
+                }
+                cli.pg_ddl.reader_role = Some(v.clone());
             }
             "--expect-legacy" => cli.pg_ddl.expect_legacy = true,
             "--mode" => {
@@ -338,10 +344,13 @@ fn parse_args(args: &[String]) -> Result<Cli, Refusal> {
                 cli.pg_ddl.batch_sleep_ms = Some(n);
             }
             "--verified-backup" => {
-                cli.pg_ddl.verified_backup = Some(PathBuf::from(
-                    it.next()
-                        .ok_or_else(|| invalid_argument("--verified-backup"))?,
-                ));
+                let v = it
+                    .next()
+                    .ok_or_else(|| invalid_argument("--verified-backup"))?;
+                if v.starts_with("--") {
+                    return Err(invalid_argument("--verified-backup"));
+                }
+                cli.pg_ddl.verified_backup = Some(PathBuf::from(v));
             }
             "--allow-unverified-restore" => cli.pg_ddl.allow_unverified_restore = true,
             "--clear-rollback-hold" => cli.pg_ddl.clear_rollback_hold = true,
@@ -365,6 +374,12 @@ fn parse_args(args: &[String]) -> Result<Cli, Refusal> {
                     return Err(crate::usage::invalid("--target", "legacy-fields-v0"));
                 }
                 cli.pg_ddl.target = Some(v.clone());
+            }
+            "--reason" => {
+                let v = it.next().ok_or_else(|| invalid_argument("--reason"))?;
+                let parsed = ont_pg::RollbackReason::parse_cli(v)
+                    .ok_or_else(|| crate::usage::invalid("--reason", "operator or pack-upgrade"))?;
+                cli.pg_ddl.reason = Some(parsed);
             }
             "--drop-column" => cli.pg_ddl.drop_column = true,
             "--version" => cli.version = true,
@@ -1263,6 +1278,7 @@ mod tests {
                         "--batch-sleep-ms" => "0",
                         "--lock-timeout-ms" => "5000",
                         "--target" => "legacy-fields-v0",
+                        "--reason" => "operator",
                         _ => "value",
                     }
                     .into(),

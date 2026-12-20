@@ -63,6 +63,7 @@ fn sample_schema() -> Schema {
 
 #[test]
 fn preserve_packer_never_emits_create_or_replace_on_packer_or_trigger_fn() {
+    // spec: specs/ont/store-pg.md#R44
     let s = sample_schema();
     let ddl = install_ddl_with_mode(
         &s,
@@ -125,11 +126,38 @@ fn pack_function_uses_collate_c_and_empty_search_path() {
     let sqls = pack_function_sql("ont_desk").expect("pack sql");
     assert_eq!(sqls.len(), 2);
     assert!(sqls[0].contains("SET search_path = ''"));
+    assert!(sqls[0].contains("IMMUTABLE STRICT PARALLEL SAFE"));
     assert!(sqls[0].contains("COLLATE \"C\""));
     assert!(sqls[0].contains("OPERATOR(pg_catalog.||)"));
+    assert!(sqls[0].contains("OPERATOR(pg_catalog.->)"));
+    assert!(sqls[0].contains("OPERATOR(pg_catalog.#>>)"));
+    assert!(sqls[0].contains("OPERATOR(pg_catalog.-)"));
     assert!(sqls[0].contains("COALESCE("));
     assert!(!sqls[0].contains("pg_catalog.coalesce"));
-    assert!(sqls[1].contains("ont-pack:v1:"));
+    // W10C-N1: STRICT handles SQL NULL before entering body.
+    assert!(!sqls[0].contains("p_fields IS NULL"));
+    // W10C-F2: real ont-core::Id JSON shape.
+    for field in [
+        "object_type",
+        "namespace",
+        "instance",
+        "account",
+        "native_key",
+    ] {
+        assert!(
+            sqls[0].contains(&format!("'{field}'")),
+            "missing Id field {field} in packer v2 SQL"
+        );
+    }
+    // W10C-F3: temporary v_pref_x_rem and no unsound failure-pruning.
+    assert!(sqls[0].contains("v_pref_x_rem"));
+    assert!(!sqls[0].contains("v_tier_failed"));
+    // Single-source Rust constants interpolated into SQL.
+    assert!(sqls[0].contains("CONSTANT integer := 2400;"));
+    assert!(sqls[0].contains("CONSTANT integer := 512;"));
+    assert!(sqls[0].contains("CONSTANT integer := 64;"));
+    assert!(sqls[0].contains("CONSTANT integer := 256;"));
+    assert!(sqls[1].contains("ont-pack:v2:"));
 }
 
 #[test]
@@ -172,6 +200,8 @@ fn ddl_state_round_trip_and_intermediate_guard() {
             backfill_cursor: Some(("unit".into(), "k1".into())),
             needs_full_recompute: false,
             hold_auto_reactivate: false,
+            rollback_reason: Some("pack_upgrade".into()),
+            target_pack_version: Some(HOT_PACK_VERSION),
             updated_at: 1_797_714_000,
         };
         assert!(st.is_intermediate(), "{phase} must be intermediate");
@@ -179,6 +209,17 @@ fn ddl_state_round_trip_and_intermediate_guard() {
         let parsed = DdlState::parse_comment(&raw).expect("parse back");
         assert_eq!(parsed, st);
     }
+    // Backward compatibility: parse legacy v1 comment lacking rollback_reason & target_pack_version.
+    let v1_raw = format!(
+        r#"{{"format":"ont_ddl_state_v1","ddl_digest":"{}","hot_pack_version":1,"schema_version":57,"schema_sha256":"{}","reader_role":null,"phase":"active","backfill_mode":null,"backfill_cursor":null,"needs_full_recompute":false,"hold_auto_reactivate":false,"updated_at":1797714000}}"#,
+        "b".repeat(64),
+        "a".repeat(64)
+    );
+    let v1_parsed = DdlState::parse_comment(&v1_raw).expect("parse legacy v1 comment");
+    assert_eq!(v1_parsed.hot_pack_version, 1);
+    assert_eq!(v1_parsed.rollback_reason, None);
+    assert_eq!(v1_parsed.target_pack_version, None);
+
     let active = DdlState {
         format: "ont_ddl_state_v1".into(),
         ddl_digest: Some("b".repeat(64)),
@@ -191,6 +232,8 @@ fn ddl_state_round_trip_and_intermediate_guard() {
         backfill_cursor: None,
         needs_full_recompute: false,
         hold_auto_reactivate: false,
+        rollback_reason: None,
+        target_pack_version: None,
         updated_at: 1_797_714_000,
     };
     assert!(!active.is_intermediate());
@@ -212,8 +255,30 @@ fn ddl_digest_is_deterministic_and_mode_sensitive() {
 }
 
 #[test]
-fn ddl_ops_uses_pg17_statisticsobjdef_not_nonexistent_extdef() {
+fn install_ddl_forbids_kcpalantir_ro_as_reader_role_on_work() {
+    let s = sample_schema();
+    let err = install_ddl_with_mode(
+        &s,
+        "work",
+        Some("kcpalantir_ro"),
+        DdlMode::HotFields {
+            preserve_packer: false,
+        },
+    )
+    .expect_err("must refuse kcpalantir_ro on work");
+    assert_eq!(err.code, "store_failure");
+}
+
+#[test]
+fn ddl_ops_enforces_w10c_f5_f6_f9_f11_guards() {
     let src = include_str!("../src/ddl_ops.rs");
     assert!(src.contains("pg_catalog.pg_get_statisticsobjdef(x.oid)"));
     assert!(!src.contains("pg_get_statisticsextdef"));
+    assert!(src.contains("pg_rollback_held"));
+    assert!(src.contains("pg_pack_version_downgrade"));
+    assert!(src.contains("is_forward_intermediate"));
+    assert!(src.contains("kcpalantir_ro must never be configured as reader_role on work"));
+    assert!(src.contains("expected_hot_pack_version"));
+    assert!(src.contains("pack_upgrade_required"));
+    assert!(src.contains("pack_version_newer"));
 }
