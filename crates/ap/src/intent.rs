@@ -30,10 +30,11 @@ enum Act<S> {
     Plain(Plain<S>),
     Role(Role<S>),
 }
-/// One action of a writing `op`: the action, its request id suffix, its parameters, and the object
-/// read back (`kind`, and its key, or none when the action creates it).
+/// One action of a writing `op`: the action, its engine action type name, its request id suffix,
+/// its parameters, and the object read back (`kind`, and its key, or none when the action creates it).
 struct Plan<S> {
     act: Act<S>,
+    action_name: &'static str,
     suffix: &'static str,
     p: Value,
     kind: &'static str,
@@ -41,10 +42,17 @@ struct Plan<S> {
 }
 impl<S> Plan<S> {
     /// An action on the intent `key`, read back as the intent.
-    fn on(act: Act<S>, suffix: &'static str, p: Value, key: &str) -> Self {
+    fn on(
+        act: Act<S>,
+        action_name: &'static str,
+        suffix: &'static str,
+        p: Value,
+        key: &str,
+    ) -> Self {
         let (kind, key) = ("intent", Some(key.to_owned()));
         Self {
             act,
+            action_name,
             suffix,
             p,
             kind,
@@ -65,6 +73,25 @@ const SUBSTANCE: [(&str, usize); 6] = [
 const MAX_QUESTIONS: usize = 25;
 /// Valid SDD entry modes on an intent.
 const ENTRY_MODES: [&str; 2] = ["requirements_first", "design_first"];
+/// Canonical clarification focus vocabulary (warning-only in Phase A, R28).
+const CANONICAL_FOCUS: [&str; 6] = [
+    "niche_problem",
+    "host_lifecycle",
+    "edge_failure",
+    "ontology_fit",
+    "criteria_lock",
+    "other",
+];
+/// The five substantive canonical focus axes tracked by `uncovered_focus_axes` (excluding `other`).
+const SUBSTANTIVE_FOCUS: [&str; 5] = [
+    "niche_problem",
+    "host_lifecycle",
+    "edge_failure",
+    "ontology_fit",
+    "criteria_lock",
+];
+/// Target ops admitted by read-only `op: readiness` (R27).
+const READINESS_OPS: [&str; 3] = ["confirm", "design", "close"];
 /// A string of at most `max` bytes (an empty one is the store's to refuse), or none when not required.
 fn text<'a>(
     v: Option<&'a Value>,
@@ -357,15 +384,55 @@ pub fn check_design(argv: &[OsString]) -> Result<Value, Failure> {
     let (form, rows) = ontology(&read_design(path)?)?;
     Ok(json!({"status": "ok", "path": path, "ontology": form, "rows": rows}))
 }
-fn entry_mode(r: &Value) -> Result<Option<&str>, Failure> {
+fn entry_mode(r: &Value, allow_blank: bool) -> Result<Option<&str>, Failure> {
     match r.get("entry_mode") {
         None => Ok(None),
+        Some(Value::Null) if allow_blank => Ok(None),
+        Some(Value::String(s)) if allow_blank && s.trim().is_empty() => Ok(None),
         Some(v) => v
             .as_str()
             .filter(|m| ENTRY_MODES.contains(m))
             .map(Some)
             .ok_or_else(|| bad("entry_mode")),
     }
+}
+/// Non-blocking warnings for `questions[].focus` on `op: clarify` (R28).
+fn focus_warnings(q: &Value) -> Vec<Value> {
+    let mut warnings = vec![];
+    for (i, item) in q.as_array().into_iter().flatten().enumerate() {
+        let field = format!("questions.{i}.focus");
+        match item.get("focus").and_then(Value::as_str).map(str::trim) {
+            None | Some("") => warnings.push(json!({
+                "code": "missing_focus",
+                "field": field,
+                "allowed": CANONICAL_FOCUS,
+            })),
+            Some(f) if !CANONICAL_FOCUS.contains(&f) => warnings.push(json!({
+                "code": "non_canonical_focus",
+                "field": field,
+                "value": f,
+                "allowed": CANONICAL_FOCUS,
+            })),
+            Some(_) => {}
+        }
+    }
+    warnings
+}
+/// Non-blocking warning when `entry_mode` is omitted, `null`, or empty/whitespace on `op: draft` (R29).
+fn missing_entry_mode_warning(r: &Value) -> Option<Value> {
+    let missing = r
+        .get("entry_mode")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none();
+    missing.then(|| {
+        json!({
+            "code": "missing_entry_mode",
+            "field": "entry_mode",
+            "allowed": ENTRY_MODES,
+        })
+    })
 }
 /// The substance of `draft` (`required`) or `amend` into the parameters `p`.
 fn substance(r: &Value, p: &mut Map<String, Value>, required: bool) -> Result<(), Failure> {
@@ -374,7 +441,7 @@ fn substance(r: &Value, p: &mut Map<String, Value>, required: bool) -> Result<()
             p.insert(k.into(), json!(t));
         }
     }
-    if let Some(m) = entry_mode(r)? {
+    if let Some(m) = entry_mode(r, required)? {
         p.insert("entry_mode".into(), json!(m));
     }
     if let Some(q) = r.get("questions") {
@@ -485,7 +552,7 @@ fn plan<S: System>(op: &str, r: &Value) -> Result<Plan<S>, Failure> {
                     if let Some(d) = text(r.get("directory"), "directory", 300, false)? {
                         p.insert("directory".into(), json!(d));
                     }
-                    if let Some(m) = entry_mode(r)? {
+                    if let Some(m) = entry_mode(r, false)? {
                         p.insert("entry_mode".into(), json!(m));
                     }
                     if let Some(n) = text(r.get("notes"), "notes", 4000, false)? {
@@ -496,6 +563,7 @@ fn plan<S: System>(op: &str, r: &Value) -> Result<Plan<S>, Failure> {
                     }
                     return Ok(Plan::on(
                         Act::Plain(store::amend_intent_metadata),
+                        "amend_intent_metadata",
                         "amend",
                         p.into(),
                         k,
@@ -512,13 +580,20 @@ fn plan<S: System>(op: &str, r: &Value) -> Result<Plan<S>, Failure> {
             if op == "amend" {
                 return Ok(Plan::on(
                     Act::Plain(store::amend_intent),
+                    "amend_intent",
                     "amend",
                     p.into(),
                     k,
                 ));
             }
             p.insert("origin".into(), id("request", key(r, "origin")?));
-            Plan::on(Act::Plain(store::draft_intent), "draft", p.into(), k)
+            Plan::on(
+                Act::Plain(store::draft_intent),
+                "draft_intent",
+                "draft",
+                p.into(),
+                k,
+            )
         }
         "clarify" => {
             let k = k()?;
@@ -536,62 +611,106 @@ fn plan<S: System>(op: &str, r: &Value) -> Result<Plan<S>, Failure> {
             {
                 return Err(bad("append"));
             }
-            Plan::on(Act::Plain(store::clarify_intent), "clarify", p.into(), k)
+            Plan::on(
+                Act::Plain(store::clarify_intent),
+                "clarify_intent",
+                "clarify",
+                p.into(),
+                k,
+            )
         }
         "answer" => {
             // The whole list of questions is filled in `write`, once the intent is read.
             let mut p = on(k()?);
             p["by"] = id("request", key(r, "by")?);
-            Plan::on(Act::Plain(store::answer_questions), "answer", p, k()?)
+            Plan::on(
+                Act::Plain(store::answer_questions),
+                "answer_questions",
+                "answer",
+                p,
+                k()?,
+            )
         }
         "note" => {
             let mut p = on(k()?);
             p["notes"] = json!(need(r, "notes", 4000)?);
-            Plan::on(Act::Plain(store::note_intent), "note", p, k()?)
+            Plan::on(
+                Act::Plain(store::note_intent),
+                "note_intent",
+                "note",
+                p,
+                k()?,
+            )
         }
         "design" => {
             let mut p = on(k()?);
             p["design"] = json!(design(r)?);
-            Plan::on(Act::Plain(store::name_design), "design", p, k()?)
+            Plan::on(
+                Act::Plain(store::name_design),
+                "name_design",
+                "design",
+                p,
+                k()?,
+            )
         }
         "lead" => {
             let mut p = on(k()?);
             p["session"] = json!(shaped(r, "lead_session", 64, "._:-")?);
             p["by"] = id("request", key(r, "by")?);
-            Plan::on(Act::Plain(store::name_lead), "lead", p, k()?)
+            Plan::on(Act::Plain(store::name_lead), "name_lead", "lead", p, k()?)
         }
         "assume" | "close" | "retire" => {
             let mut p = on(k()?);
             p["reason"] = json!(reason(600)?);
-            let (act, suffix) = match op {
-                "assume" => (Act::Role(store::assume_intent as Role<S>), "assume"),
-                "close" => (Act::Plain(store::close_intent as Plain<S>), "close"),
-                _ => (Act::Plain(store::retire_intent as Plain<S>), "retire"),
+            let (act, action_name, suffix) = match op {
+                "assume" => (
+                    Act::Role(store::assume_intent as Role<S>),
+                    "assume_intent",
+                    "assume",
+                ),
+                "close" => (
+                    Act::Plain(store::close_intent as Plain<S>),
+                    "close_intent",
+                    "close",
+                ),
+                _ => (
+                    Act::Plain(store::retire_intent as Plain<S>),
+                    "retire_intent",
+                    "retire",
+                ),
             };
-            Plan::on(act, suffix, p, k()?)
+            Plan::on(act, action_name, suffix, p, k()?)
         }
         "confirm" => {
             let mut p = on(k()?);
-            let act = match (r.get("by"), r.get("delegation"), r.get("reason")) {
+            let (act, action_name) = match (r.get("by"), r.get("delegation"), r.get("reason")) {
                 (Some(_), None, None) => {
                     p["by"] = id("request", key(r, "by")?);
-                    Act::Plain(store::confirm_intent as Plain<S>)
+                    (
+                        Act::Plain(store::confirm_intent as Plain<S>),
+                        "confirm_intent",
+                    )
                 }
                 (Some(_), None, Some(_)) => return Err(bad("reason")),
                 (None, Some(_), _) => {
                     p["delegation"] = id("request", key(r, "delegation")?);
                     p["reason"] = json!(reason(600)?);
-                    Act::Role(store::confirm_intent_delegated as Role<S>)
+                    (
+                        Act::Role(store::confirm_intent_delegated as Role<S>),
+                        "confirm_intent_delegated",
+                    )
                 }
                 (Some(_), Some(_), _) => return Err(bad("delegation")),
                 (None, None, _) => return Err(bad("by")),
             };
-            Plan::on(act, "confirm", p, k()?)
+            Plan::on(act, action_name, "confirm", p, k()?)
         }
         "criterion" => {
-            let (act, suffix, p, key): (Plain<S>, _, _, _) = match r["do"].as_str() {
+            let (act, action_name, suffix, p, key): (Plain<S>, _, _, _, _) = match r["do"].as_str()
+            {
                 Some("add") => (
                     store::add_criterion,
+                    "add_criterion",
                     "criterion",
                     criterion(r, "", k()?)?,
                     None,
@@ -602,6 +721,7 @@ fn plan<S: System>(op: &str, r: &Value) -> Result<Plan<S>, Failure> {
                         "state": state.ok_or_else(|| bad("state"))?, "evidence": need(r, "evidence", 1000)?});
                     (
                         store::check_criterion,
+                        "check_criterion",
                         "check",
                         p,
                         Some(key(r, "criterion")?),
@@ -612,6 +732,7 @@ fn plan<S: System>(op: &str, r: &Value) -> Result<Plan<S>, Failure> {
                         "by": id("request", key(r, "by")?), "reason": reason(1000)?});
                     (
                         store::waive_criterion,
+                        "waive_criterion",
                         "waive",
                         p,
                         Some(key(r, "criterion")?),
@@ -621,6 +742,7 @@ fn plan<S: System>(op: &str, r: &Value) -> Result<Plan<S>, Failure> {
             let (act, key) = (Act::Plain(act), key.map(str::to_owned));
             Plan {
                 act,
+                action_name,
                 suffix,
                 p,
                 kind: "criterion",
@@ -633,6 +755,7 @@ fn plan<S: System>(op: &str, r: &Value) -> Result<Plan<S>, Failure> {
             let (act, key) = (Act::Plain(store::end_delegation), Some(k.to_owned()));
             Plan {
                 act,
+                action_name: "end_delegation",
                 suffix: "end",
                 p,
                 kind: "request",
@@ -727,6 +850,27 @@ fn step<S: System>(
     let back = back.ok_or_else(|| error("store_answer_unreadable", plan.kind))?;
     Ok((key, applied.outcome, back))
 }
+/// Shared Lead/environment check used by both `write()` and `readiness()` (S1).
+fn lead_check<S: System>(
+    s: &mut S,
+    store: Option<&str>,
+    plan: &Plan<S>,
+    actor: &Actor<'_>,
+) -> Result<Option<Lead>, Failure> {
+    match (&plan.act, &plan.key) {
+        (Act::Role(_), Some(k)) => Ok(Some(lead(s, store, actor.session, k)?)),
+        _ if lead_in_environment(s) => Err(error("role_in_environment", "ONT_ROLE")),
+        _ => Ok(None),
+    }
+}
+/// Resolve the actor identically for writing ops and read-only `op: readiness` (N1).
+fn actor_of(r: &Value) -> Result<Actor<'_>, Failure> {
+    Ok(Actor {
+        agent: shaped(r, "agent", 64, "._:-")?,
+        session: shaped(r, "session", 64, "._:-")?,
+        role: "lead",
+    })
+}
 /// A writing `op`: its plan, the role when it needs it, the apply, the read back and the answer.
 fn write<S: System>(
     s: &mut S,
@@ -742,11 +886,7 @@ fn write<S: System>(
     )?;
     done.intent = r["intent"].as_str().map(str::to_owned);
     let rid = shaped(r, "request_id", 44, "._-")?;
-    let actor = Actor {
-        agent: shaped(r, "agent", 64, "._:-")?,
-        session: shaped(r, "session", 64, "._:-")?,
-        role: "lead",
-    };
+    let actor = actor_of(r)?;
     let mut plan: Plan<S> = plan(op, r)?;
     let added = match op {
         "draft" => criteria(r, plan.key.as_deref().unwrap_or_default())?,
@@ -756,11 +896,7 @@ fn write<S: System>(
         "answer" => answers(r)?,
         _ => vec![],
     };
-    let lead = match (&plan.act, &plan.key) {
-        (Act::Role(_), Some(k)) => Some(lead(s, store, actor.session, k)?),
-        _ if lead_in_environment(s) => return Err(error("role_in_environment", "ONT_ROLE")),
-        _ => None,
-    };
+    let lead = lead_check(s, store, &plan, &actor)?;
     if op == "design" && objective(s, store, plan.key.as_deref().unwrap_or_default())? {
         design_checked(s, plan.p["design"].as_str().unwrap_or_default())?;
     }
@@ -820,6 +956,7 @@ fn write<S: System>(
         let (act, kind) = (Act::Plain(store::add_criterion), "criterion");
         let one = Plan::<S> {
             act,
+            action_name: "add_criterion",
             suffix: "criterion",
             p,
             kind,
@@ -832,8 +969,281 @@ fn write<S: System>(
     let mut answer = json!({plan.kind: key, "outcome": outcome, "status": back["status"]});
     if op == "draft" {
         answer["criteria"] = json!(done.criteria);
+        if let Some(w) = missing_entry_mode_warning(r) {
+            answer["warnings"] = json!([w]);
+        }
+    } else if op == "clarify" {
+        let warnings = focus_warnings(&r["questions"]);
+        if !warnings.is_empty() {
+            answer["warnings"] = Value::from(warnings);
+        }
     }
     Ok(answer)
+}
+/// Whether a failure is an R6 intent/policy/design/store refusal surfaced as a `readiness` blocker
+/// (exit 0) rather than an infrastructure failure (exit 2).
+fn is_readiness_blocker(f: &Failure) -> bool {
+    matches!(
+        f.code,
+        store::REFUSED
+            | "unknown_intent"
+            | "not_the_lead"
+            | "role_in_environment"
+            | "design_unreadable"
+            | "design_ontology_missing"
+            | "design_ontology_malformed"
+    )
+}
+fn ap_blocker(f: Failure) -> Value {
+    let field = if f.field.is_empty() {
+        Value::Null
+    } else {
+        json!(f.field)
+    };
+    json!({
+        "code": store::code(&f),
+        "source": "ap",
+        "field": field,
+        "detail": f.detail,
+    })
+}
+fn push_store_validate_blockers(v: &Value, blockers: &mut Vec<Value>) -> Result<(), Failure> {
+    if v["result"]["valid"] == true {
+        return Ok(());
+    }
+    let Some(criteria) = v["result"]["criteria"].as_array() else {
+        return Err(error("store_answer_unreadable", "validate"));
+    };
+    let failed: Vec<&Value> = criteria.iter().filter(|c| c["passed"] == false).collect();
+    if failed.is_empty() {
+        return Err(error("store_answer_unreadable", "validate"));
+    }
+    let codes: Vec<&str> = failed.iter().filter_map(|c| c["code"].as_str()).collect();
+    for c in failed {
+        let code = c["code"]
+            .as_str()
+            .ok_or_else(|| error("store_answer_unreadable", "validate"))?;
+        blockers.push(json!({
+            "code": code,
+            "source": "store",
+            "field": Value::Null,
+            "detail": {
+                "code": "submission_criteria",
+                "failed": codes,
+                "message": c["message"],
+            },
+        }));
+    }
+    Ok(())
+}
+fn push_store_refusal_blockers(f: Failure, blockers: &mut Vec<Value>) {
+    if f.detail["code"] == "submission_criteria"
+        && let Some(failed) = f.detail["failed"].as_array()
+        && !failed.is_empty()
+    {
+        for item in failed {
+            if let Some(code) = item.as_str() {
+                blockers.push(json!({
+                    "code": code,
+                    "source": "store",
+                    "field": Value::Null,
+                    "detail": f.detail,
+                }));
+            }
+        }
+        return;
+    }
+    blockers.push(json!({
+        "code": store::code(&f),
+        "source": "store",
+        "field": Value::Null,
+        "detail": f.detail,
+    }));
+}
+fn readiness_advisories(
+    s: &mut impl System,
+    store: Option<&str>,
+    k: &str,
+    target_op: &str,
+) -> Result<Vec<Value>, Failure> {
+    let mut advisories = vec![];
+    let intent = match store::get(s, store, "intent", k) {
+        Ok(Some(v)) => v,
+        Ok(None) => return Ok(advisories),
+        Err(f) if is_readiness_blocker(&f) => return Ok(advisories),
+        Err(f) => return Err(f),
+    };
+    let entry_mode_val = intent["entry_mode"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if entry_mode_val.is_none() {
+        advisories.push(json!({
+            "code": "missing_entry_mode",
+            "detail": {"allowed": ENTRY_MODES},
+        }));
+    }
+    let question_count = intent["questions"].as_array().map_or(0, Vec::len);
+    let rounds = intent["clarify_rounds"].as_array();
+    let mut covered: Vec<&str> = vec![];
+    let mut covered_indices: Vec<usize> = vec![];
+    let mut missing_or_bad_focus = false;
+    match rounds.filter(|l| !l.is_empty()) {
+        None => {
+            if question_count > 0 {
+                missing_or_bad_focus = true;
+            }
+        }
+        Some(list) => {
+            for item in list {
+                let focus = item["focus"].as_str().map(str::trim).unwrap_or("");
+                if focus.is_empty() || !CANONICAL_FOCUS.contains(&focus) {
+                    missing_or_bad_focus = true;
+                } else {
+                    if !covered.contains(&focus) {
+                        covered.push(focus);
+                    }
+                    if let Some(idx) = item["index"].as_u64() {
+                        let idx = idx as usize;
+                        if !covered_indices.contains(&idx) {
+                            covered_indices.push(idx);
+                        }
+                    }
+                }
+            }
+            // Catch questions that lack a corresponding canonical clarify_rounds entry (S3).
+            if (1..=question_count).any(|i| !covered_indices.contains(&i)) {
+                missing_or_bad_focus = true;
+            }
+        }
+    }
+    if missing_or_bad_focus {
+        advisories.push(json!({
+            "code": "missing_canonical_focus",
+            "detail": {"allowed": CANONICAL_FOCUS},
+        }));
+    }
+    // Suppress uncovered_focus_axes when entry_mode is design_first (N5).
+    if entry_mode_val != Some("design_first") {
+        let missing: Vec<&str> = SUBSTANTIVE_FOCUS
+            .iter()
+            .copied()
+            .filter(|axis| !covered.contains(axis))
+            .collect();
+        if !missing.is_empty() {
+            advisories.push(json!({
+                "code": "uncovered_focus_axes",
+                "detail": {"missing": missing},
+            }));
+        }
+    }
+    if target_op == "close" {
+        let shown = match store::intent_shown(s, store, k, intent) {
+            Ok(v) => Some(v),
+            Err(f) if is_readiness_blocker(&f) => None,
+            Err(f) => return Err(f),
+        };
+        if let Some(shown) = shown {
+            let mut pass = 0u64;
+            let mut waived = 0u64;
+            for c in shown["criteria"].as_array().into_iter().flatten() {
+                match c["state"].as_str() {
+                    Some("pass") => pass += 1,
+                    Some("waived") => waived += 1,
+                    _ => {}
+                }
+            }
+            let total = pass + waived;
+            if total > 0 && waived * 100 > total * 30 {
+                advisories.push(json!({
+                    "code": "high_waiver_share",
+                    "detail": {
+                        "waived": waived,
+                        "pass": pass,
+                        "ratio": (waived as f64) / (total as f64),
+                    },
+                }));
+            }
+        }
+    }
+    Ok(advisories)
+}
+/// Read-only pre-flight readiness check (R27): shares `actor_of`, `plan`, `ap` pre-checks, and
+/// `store::validate` (`ont action validate --client ap`). Never writes to the store.
+fn readiness<S: System>(
+    s: &mut S,
+    store: Option<&str>,
+    r: &Value,
+    done: &mut Done,
+) -> Result<Value, Failure> {
+    done.intent = r["intent"].as_str().map(str::to_owned);
+    if r.get("request_id").is_some() {
+        return Err(fail(
+            "invalid_input",
+            "request_id",
+            json!("readiness synthesizes its own request_id"),
+        ));
+    }
+    let target_op = r["for"]
+        .as_str()
+        .filter(|t| READINESS_OPS.contains(t))
+        .ok_or_else(|| bad("for"))?;
+    only(
+        r,
+        &format!("op for agent session {}", members(target_op, r)?),
+        "",
+    )?;
+    let actor = actor_of(r)?;
+    let plan: Plan<S> = plan(target_op, r)?;
+    let k = plan.key.as_deref().unwrap_or_default();
+    let seed = format!("{target_op}:{k}:{}:{}", actor.agent, actor.session);
+    // Fixed-length synthetic request_id (34 bytes <= 64-byte engine limit, N2).
+    let rid = format!("readiness-{}", &crate::host::digest(seed.as_bytes())[..24]);
+    let mut blockers: Vec<Value> = vec![];
+    let mut stopped = false;
+    let lead_opt = match lead_check(s, store, &plan, &actor) {
+        Ok(l) => l,
+        Err(f) if is_readiness_blocker(&f) => {
+            blockers.push(ap_blocker(f));
+            stopped = true;
+            None
+        }
+        Err(f) => return Err(f),
+    };
+    if !stopped && target_op == "design" {
+        match objective(s, store, k) {
+            Ok(true) => match design_checked(s, plan.p["design"].as_str().unwrap_or_default()) {
+                Ok(_) => {}
+                Err(f) if is_readiness_blocker(&f) => blockers.push(ap_blocker(f)),
+                Err(f) => return Err(f),
+            },
+            Ok(false) => {}
+            Err(f) if is_readiness_blocker(&f) => {
+                blockers.push(ap_blocker(f));
+                stopped = true;
+            }
+            Err(f) => return Err(f),
+        }
+    }
+    if !stopped {
+        let mut body = store::body(&actor, plan.action_name, rid, plan.p.clone());
+        if let Some(l) = &lead_opt {
+            body["expected"] = json!([{"id": l.intent, "revision": l.revision}]);
+        }
+        match store::validate(s, store, &body) {
+            Ok(v) => push_store_validate_blockers(&v, &mut blockers)?,
+            Err(f) if f.code == store::REFUSED => push_store_refusal_blockers(f, &mut blockers),
+            Err(f) => return Err(f),
+        }
+    }
+    let advisories = readiness_advisories(s, store, k, target_op)?;
+    Ok(json!({
+        "intent": k,
+        "for": target_op,
+        "ready": blockers.is_empty(),
+        "blockers": blockers,
+        "advisories": advisories,
+    }))
 }
 /// `show`: the intent as the store holds it, with its criteria and the requests routed to it.
 fn show(s: &mut impl System, store: Option<&str>, r: &Value) -> Result<Value, Failure> {
@@ -910,6 +1320,7 @@ fn run<S: System>(
     match r["op"].as_str() {
         _ if !r.is_object() => Err(bad("stdin")),
         Some("show") => show(s, store, r),
+        Some("readiness") => readiness(s, store, r, done),
         Some(op) => write(s, store, r, op, done),
         None => Err(bad("op")),
     }

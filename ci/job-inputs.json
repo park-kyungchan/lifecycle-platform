@@ -59,6 +59,7 @@
       "patterns": [
         "content/skills/**/scripts/**",
         "content/skills/lead/SKILL.md",
+        "content/skills/lead/references/interview.md",
         "specs/evals/ontology.md",
         "specs/ap/watch.md"
       ],

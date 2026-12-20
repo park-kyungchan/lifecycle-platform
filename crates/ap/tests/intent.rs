@@ -1429,6 +1429,28 @@ fn r12_draft_applies_the_draft_then_each_criterion_in_order_checked_first() {
     let v = run(&mut f, &without(draft(), "criteria"));
     assert_eq!(
         v,
+        json!({
+            "intent": "widget-report",
+            "outcome": "applied",
+            "status": "draft",
+            "criteria": [],
+            "warnings": [{
+                "code": "missing_entry_mode",
+                "field": "entry_mode",
+                "allowed": ["requirements_first", "design_first"]
+            }]
+        })
+    );
+    let mut f = F::new();
+    let v = run(
+        &mut f,
+        &with(
+            without(draft(), "criteria"),
+            json!({"entry_mode": "design_first"}),
+        ),
+    );
+    assert_eq!(
+        v,
         json!({"intent": "widget-report", "outcome": "applied", "status": "draft", "criteria": []})
     );
 }
