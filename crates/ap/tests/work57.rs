@@ -27,7 +27,7 @@ fn criteria_codes(s: &Value, action: &str) -> Vec<String> {
 #[test]
 fn work57_counts_and_grants_contract() {
     let s = schema();
-    assert_eq!(s["version"], 57);
+    assert!(s["version"].as_u64().unwrap() >= 57);
     assert_eq!(s["object_types"].as_object().unwrap().len(), 28);
     assert_eq!(s["action_types"].as_object().unwrap().len(), 104);
 

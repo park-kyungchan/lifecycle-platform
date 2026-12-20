@@ -1535,25 +1535,27 @@ WRAP
   cat > "$hdir/stub-ap-archive" <<'STUB'
 #!/usr/bin/env python3
 import json, os, signal, sys, time
-log = os.environ["HOOK_LOG"]
+hdir = os.path.dirname(os.path.abspath(__file__))
+cfg = json.load(open(os.path.join(hdir, "stub-cfg.json")))
+log = cfg["log"]
 args = sys.argv[1:]
 with open(log, "a") as f:
     f.write(" ".join(args) + "\n")
 if args[0] == "plan":
     cls = args[1]
-    if os.environ.get("HOOK_HANG_CLASS") == cls:
+    if cfg.get("hang_class") == cls:
         def _term(_s, _f):
-            open(os.environ["HOOK_TERM_MARKER"], "w").write(cls)
+            open(cfg["term_marker"], "w").write(cls)
             sys.exit(143)
         signal.signal(signal.SIGTERM, _term)
         time.sleep(30)
-    b = int(os.environ.get("HOOK_PLAN_BYTES_" + cls.replace("-", "_").upper(), "0"))
+    b = int(cfg.get("plan_bytes", {}).get(cls, 0))
     print(json.dumps({"class": cls, "bytes": b}))
     sys.exit(0)
 if args[0] == "upload" and len(args) == 2:
     cls = args[1]
-    state_log = os.path.join(os.environ["HOOK_STATE"], "log.jsonl")
-    rec = {"id": f"{cls}-rec-1", "class": cls, "state": os.environ.get("HOOK_UPLOAD_STATE", "verified")}
+    state_log = os.path.join(cfg["state"], "log.jsonl")
+    rec = {"id": f"{cls}-rec-1", "class": cls, "state": cfg.get("upload_state", "verified")}
     with open(state_log, "a") as f:
         f.write(json.dumps(rec) + "\n")
     print(json.dumps(rec))
@@ -1567,18 +1569,18 @@ STUB
 
   # Hook case A: non-gdrive-lifecycle remote is a strict no-op
   printf '{"remote":"gdrive-ultra:00-system"}\n' > "$hdir/cfg-ultra.json"
+  printf '{"log":"%s/calls.log","state":"%s/state","plan_bytes":{"session-records":2000000000}}\n' "$hdir" "$hdir" > "$hdir/stub-cfg.json"
   : > "$hdir/calls.log"
-  HOOK_LOG="$hdir/calls.log" HOOK_STATE="$hdir/state" HOOK_PLAN_BYTES_SESSION_RECORDS=2000000000 \
-    python3 -I -B "$hook_script" --config "$hdir/cfg-ultra.json" --state "$hdir/state" --ap-archive "$hdir/stub-ap-archive" --free-bytes 1000000 > "$hdir/out"
+  python3 -I -B "$hook_script" --config "$hdir/cfg-ultra.json" --state "$hdir/state" --ap-archive "$hdir/stub-ap-archive" --free-bytes 1000000 > "$hdir/out"
   [ ! -s "$hdir/calls.log" ] \
     && ok "hook: non-gdrive-lifecycle remote is a strict no-op (0 calls)" \
     || bad "hook ultra remote called: $(cat "$hdir/calls.log")"
 
   # Hook case B: free >= 30 GiB and reclaimable < 1 GiB skips upload
   printf '{"remote":"gdrive-lifecycle:00-system"}\n' > "$hdir/cfg-lc.json"
+  printf '{"log":"%s/calls.log","state":"%s/state","plan_bytes":{"session-records":1000,"task-dirs":1000}}\n' "$hdir" "$hdir" > "$hdir/stub-cfg.json"
   : > "$hdir/calls.log"
-  HOOK_LOG="$hdir/calls.log" HOOK_STATE="$hdir/state" HOOK_PLAN_BYTES_SESSION_RECORDS=1000 HOOK_PLAN_BYTES_TASK_DIRS=1000 \
-    python3 -I -B "$hook_script" --config "$hdir/cfg-lc.json" --state "$hdir/state" --ap-archive "$hdir/stub-ap-archive" --free-bytes $(( 35 * 1024 * 1024 * 1024 )) > "$hdir/out"
+  python3 -I -B "$hook_script" --config "$hdir/cfg-lc.json" --state "$hdir/state" --ap-archive "$hdir/stub-ap-archive" --free-bytes $(( 35 * 1024 * 1024 * 1024 )) > "$hdir/out"
   { grep -q '^plan session-records$' "$hdir/calls.log" && grep -q '^plan task-dirs$' "$hdir/calls.log" \
     && ! grep -q '^upload ' "$hdir/calls.log"; } \
     && ok "hook: free >= 30 GiB and reclaimable < 1 GiB plans only (0 uploads)" \
@@ -1586,12 +1588,9 @@ STUB
 
   # Hook case C: run hook TWICE with free < 30 GiB; assert EXACTLY 1 upload per class (no duplicate daily upload!)
   : > "$hdir/calls.log"; : > "$hdir/state/log.jsonl"
-  HOOK_LOG="$hdir/calls.log" HOOK_STATE="$hdir/state" HOOK_PLAN_BYTES_SESSION_RECORDS=500 HOOK_PLAN_BYTES_TASK_DIRS=500 \
-    HOOK_UPLOAD_STATE=verified \
-    python3 -I -B "$hook_script" --config "$hdir/cfg-lc.json" --state "$hdir/state" --ap-archive "$hdir/stub-ap-archive" --free-bytes $(( 20 * 1024 * 1024 * 1024 )) > "$hdir/out"
-  HOOK_LOG="$hdir/calls.log" HOOK_STATE="$hdir/state" HOOK_PLAN_BYTES_SESSION_RECORDS=500 HOOK_PLAN_BYTES_TASK_DIRS=500 \
-    HOOK_UPLOAD_STATE=verified \
-    python3 -I -B "$hook_script" --config "$hdir/cfg-lc.json" --state "$hdir/state" --ap-archive "$hdir/stub-ap-archive" --free-bytes $(( 20 * 1024 * 1024 * 1024 )) > "$hdir/out2"
+  printf '{"log":"%s/calls.log","state":"%s/state","plan_bytes":{"session-records":500,"task-dirs":500},"upload_state":"verified"}\n' "$hdir" "$hdir" > "$hdir/stub-cfg.json"
+  python3 -I -B "$hook_script" --config "$hdir/cfg-lc.json" --state "$hdir/state" --ap-archive "$hdir/stub-ap-archive" --free-bytes $(( 20 * 1024 * 1024 * 1024 )) > "$hdir/out"
+  python3 -I -B "$hook_script" --config "$hdir/cfg-lc.json" --state "$hdir/state" --ap-archive "$hdir/stub-ap-archive" --free-bytes $(( 20 * 1024 * 1024 * 1024 )) > "$hdir/out2"
   local up_sr up_td
   up_sr=$(grep -c '^upload session-records$' "$hdir/calls.log" || true)
   up_td=$(grep -c '^upload task-dirs$' "$hdir/calls.log" || true)
@@ -1602,8 +1601,8 @@ STUB
   # Hook case D: uploaded record triggers --verify and skips new upload; restorable record skips new upload
   : > "$hdir/calls.log"
   printf '{"id":"sr-up","class":"session-records","state":"uploaded"}\n{"id":"td-res","class":"task-dirs","state":"restorable"}\n' > "$hdir/state/log.jsonl"
-  HOOK_LOG="$hdir/calls.log" HOOK_STATE="$hdir/state" HOOK_PLAN_BYTES_SESSION_RECORDS=2000000000 HOOK_PLAN_BYTES_TASK_DIRS=2000000000 \
-    python3 -I -B "$hook_script" --config "$hdir/cfg-lc.json" --state "$hdir/state" --ap-archive "$hdir/stub-ap-archive" --free-bytes $(( 10 * 1024 * 1024 * 1024 )) > "$hdir/out"
+  printf '{"log":"%s/calls.log","state":"%s/state","plan_bytes":{"session-records":2000000000,"task-dirs":2000000000}}\n' "$hdir" "$hdir" > "$hdir/stub-cfg.json"
+  python3 -I -B "$hook_script" --config "$hdir/cfg-lc.json" --state "$hdir/state" --ap-archive "$hdir/stub-ap-archive" --free-bytes $(( 10 * 1024 * 1024 * 1024 )) > "$hdir/out"
   { grep -q '^upload --verify sr-up$' "$hdir/calls.log" \
     && ! grep -q '^upload session-records$' "$hdir/calls.log" \
     && ! grep -q '^upload task-dirs$' "$hdir/calls.log"; } \
@@ -1612,9 +1611,8 @@ STUB
 
   # Hook case E: timeout sends SIGTERM (not SIGKILL) and continues to the next class
   : > "$hdir/calls.log"; : > "$hdir/state/log.jsonl"; rm -f "$hdir/term-marker"
-  HOOK_LOG="$hdir/calls.log" HOOK_STATE="$hdir/state" HOOK_HANG_CLASS=session-records HOOK_TERM_MARKER="$hdir/term-marker" \
-    HOOK_PLAN_BYTES_TASK_DIRS=2000000000 \
-    python3 -I -B "$hook_script" --config "$hdir/cfg-lc.json" --state "$hdir/state" --ap-archive "$hdir/stub-ap-archive" \
+  printf '{"log":"%s/calls.log","state":"%s/state","hang_class":"session-records","term_marker":"%s/term-marker","plan_bytes":{"task-dirs":2000000000}}\n' "$hdir" "$hdir" "$hdir" > "$hdir/stub-cfg.json"
+  python3 -I -B "$hook_script" --config "$hdir/cfg-lc.json" --state "$hdir/state" --ap-archive "$hdir/stub-ap-archive" \
       --free-bytes $(( 40 * 1024 * 1024 * 1024 )) --plan-timeout 0.4 --term-grace 2.0 > "$hdir/out"
   { [ "$(cat "$hdir/term-marker" 2>/dev/null)" = session-records ] \
     && grep -q '^plan task-dirs$' "$hdir/calls.log" && grep -q '^upload task-dirs$' "$hdir/calls.log"; } \
@@ -1927,7 +1925,7 @@ assert "SENSITIVE_RAW_STDERR_SHOULD_NEVER_LEAK" not in raw, raw
 assert "Bearer secret" not in raw, raw
 d = json.loads(raw)
 assert d["remote_ok"] is True
-assert len(d["plan_errors"]) == 8, len(d["plan_errors"])
+assert len(d["plan_errors"]) == 10, len(d["plan_errors"])
 by_cls = {e["class"]: e for e in d["plan_errors"]}
 assert by_cls["evals-gt7d"].get("error_code") == "store_unqualified", by_cls["evals-gt7d"]
 assert by_cls["pg-dumps-old"].get("error_code") == "unknown_error", by_cls["pg-dumps-old"]

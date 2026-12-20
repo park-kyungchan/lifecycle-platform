@@ -16,7 +16,7 @@ Inspects:
 - Verified/restorable archives from `AP_ARCHIVE_STATE/log.jsonl` (surfacing read errors explicitly)
   with shlex.quote-escaped owner-review commands containing all required arguments
   (`--key-file`, `--owner-word`, `--client`, `--agent`, `--session`).
-- Read-only visibility for deferred `work@58` cold candidates (`ont-v2-frozen`, `pg-hot-dumps-old`).
+- Read-only status for `work@58` cold offload classes (`ont-v2-frozen`, `pg-hot-dumps-old`).
 """
 import argparse
 import datetime as dt
@@ -47,7 +47,7 @@ SCHEMA_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}\Z")
 PG_MARKER_KEYS = frozenset({"backend", "socket_dir", "port", "database", "user", "domains"})
 DOMAIN_MARKER_KEYS = frozenset({"name", "pg_schema"})
 SAFE_DOCKER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
-HOT_DUMP_RE = re.compile(r"^ap-pg-hot-\d{8}T\d{6}Z\.dump\Z")
+HOT_DUMP_RE = re.compile(r"^ap-pg-hot-(\d{8}T\d{6}Z)\.dump\Z")
 HOT_DUMP_KEEP_PREVIEW = 12
 HOT_DUMP_AGE_SECONDS = 86400
 PRUNABLE_CLASSES = frozenset({"session-records", "task-dirs"})
@@ -58,6 +58,24 @@ UPLOAD_ONLY_CLASSES = (
     "archive-cold",
     "pg-dumps-old",
     "agy-sessions",
+    "ont-v2-frozen",
+    "pg-hot-dumps-old",
+)
+# In-process Python test DI hook ONLY (MF-R2-3): never read from env/argv/files.
+_GIT_VERSION_FN = None
+_GIT_VERSION_CACHE = None
+_GIT_MIN_VERSION = (2, 31)
+_GIT_ALLOWLIST_ENV_KEYS = ("PATH", "LANG", "LC_ALL", "TZ")
+_GIT_STATIC_CONFIG = (
+    ("core.fsmonitor", "false"),
+    ("core.untrackedCache", "false"),
+    ("diff.external", ""),
+    ("protocol.ext.allow", "never"),
+    ("core.hooksPath", "/dev/null"),
+    ("core.pager", "cat"),
+    ("status.showUntrackedFiles", "all"),
+    ("core.sshCommand", "false"),
+    ("credential.helper", ""),
 )
 PROTECTED_TASK_DIRS = frozenset({"edu-lessons"})
 
@@ -289,23 +307,86 @@ def _path_referenced(target: str, refs: set) -> bool:
 
 
 def _base_git_env() -> dict:
-    return {
-        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-        "GIT_OPTIONAL_LOCKS": "0",
-        "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_CONFIG_GLOBAL": "/dev/null",
-        "GIT_TERMINAL_PROMPT": "0",
-        "GIT_NO_LAZY_FETCH": "1",
-    }
+    """Strict allowlist env starting from an empty dict (S2, SF-8)."""
+    env = {}
+    for k in _GIT_ALLOWLIST_ENV_KEYS:
+        v = os.environ.get(k)
+        if v is not None:
+            env[k] = v
+    env.setdefault("PATH", "/usr/bin:/bin")
+    env["HOME"] = "/nonexistent"
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_NO_LAZY_FETCH"] = "1"
+    return env
+
+
+def _is_safe_git_filter_name(fname: str) -> bool:
+    if not fname or "=" in fname:
+        return False
+    return all(0x20 <= ord(ch) and ord(ch) != 0x7F for ch in fname)
+
+
+def _ensure_git_min_version() -> bool:
+    """Require `git --version >= (2, 31)` for safe `GIT_CONFIG_COUNT` support (S2, M5, S6 cached)."""
+    global _GIT_VERSION_CACHE
+    if _GIT_VERSION_FN is not None:
+        ver = _GIT_VERSION_FN()
+        return isinstance(ver, tuple) and len(ver) >= 2 and (ver[0], ver[1]) >= _GIT_MIN_VERSION
+    if _GIT_VERSION_CACHE is not None:
+        return _GIT_VERSION_CACHE
+    try:
+        cp = subprocess.run(
+            ["git", "--version"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=_base_git_env(),
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if cp.returncode != 0:
+        return False
+    m = re.search(r"\bgit version (\d+)\.(\d+)", cp.stdout.decode("utf-8", "replace"))
+    if not m:
+        return False
+    _GIT_VERSION_CACHE = (int(m.group(1)), int(m.group(2))) >= _GIT_MIN_VERSION
+    return _GIT_VERSION_CACHE
+
+
+def _git_config_count_env(filters: list) -> dict:
+    """Inject static overrides and neutralized `filter.<f>.*` via `GIT_CONFIG_COUNT` (zero `-c filter.*` argv)."""
+    env = _base_git_env()
+    pairs = list(_GIT_STATIC_CONFIG)
+    for fname in filters:
+        pairs.extend((
+            (f"filter.{fname}.process", ""),
+            (f"filter.{fname}.clean", ""),
+            (f"filter.{fname}.smudge", ""),
+            (f"filter.{fname}.required", "false"),
+        ))
+    env["GIT_CONFIG_COUNT"] = str(len(pairs))
+    for i, (k, v) in enumerate(pairs):
+        env[f"GIT_CONFIG_KEY_{i}"] = k
+        env[f"GIT_CONFIG_VALUE_{i}"] = v
+    return env
 
 
 def _discover_git_filters_fail_closed(repo_or_wt: str):
-    """Discover all `filter.*` names via `git config --list -z --includes` under hardened env (M1).
-    Returns `(sorted_filter_names, ok)`. Fails closed `(None, False)` on any unreadable config error."""
+    """Discover all `filter.*` names via `git config --list -z --includes` under allowlist env (S2, SF-R2-3).
+    Fails closed `(None, False)` on `git < 2.31`, `.gitmodules`, dubious ownership, unsafe filter name, or error."""
+    if not _ensure_git_min_version():
+        return None, False
+    # SF-R2-3: fail closed if `.gitmodules` exists in the worktree (prevents un-neutralized submodule filters).
+    if os.path.lexists(os.path.join(repo_or_wt, ".gitmodules")):
+        return None, False
     env = _base_git_env()
     cmd = ["git", "-C", repo_or_wt, "config", "--list", "-z", "--includes", "--name-only"]
     try:
-        cp = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, timeout=15)
+        cp = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=15)
     except (OSError, subprocess.SubprocessError):
         return None, False
     if cp.returncode != 0:
@@ -319,37 +400,31 @@ def _discover_git_filters_fail_closed(repo_or_wt: str):
             parts = key.split(".")
             if len(parts) >= 3:
                 fname = ".".join(parts[1:-1])
-                if fname:
-                    filters.add(fname)
+                if not _is_safe_git_filter_name(fname):
+                    return None, False
+                filters.add(fname)
     return sorted(filters), True
 
 
 def _run_git(wt: str, extra_args: list, timeout: float = 30.0):
-    """Execute hardened read-only git; returns `(returncode, stdout, config_ok)`."""
+    """Execute hardened read-only git via `GIT_CONFIG_COUNT` (S2, SF-R2-3); returns `(returncode, stdout, config_ok)`."""
     filters, cfg_ok = _discover_git_filters_fail_closed(wt)
     if not cfg_ok:
         return None, "", False
-    cmd = [
-        "git",
-        "-C", wt,
-        "-c", "core.fsmonitor=false",
-        "-c", "core.untrackedCache=false",
-        "-c", "diff.external=",
-        "-c", "protocol.ext.allow=never",
-        "-c", "core.hooksPath=/dev/null",
-        "-c", "core.pager=cat",
-        "-c", "status.showUntrackedFiles=all",
-    ]
-    for fname in filters:
-        cmd.extend([
-            "-c", f"filter.{fname}.process=",
-            "-c", f"filter.{fname}.clean=",
-            "-c", f"filter.{fname}.smudge=",
-            "-c", f"filter.{fname}.required=false",
-        ])
+    cmd = ["git", "-C", wt]
     cmd.extend(extra_args)
     try:
-        cp = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=_base_git_env(), timeout=timeout)
+        cp = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=_git_config_count_env(filters),
+            timeout=timeout,
+        )
+        # SF-R2-3: map git 2.43 dubious-ownership refusal strictly to protected_git_config_unverified.
+        if cp.returncode == 128 and b"dubious ownership" in cp.stderr.lower():
+            return None, "", False
         return cp.returncode, cp.stdout.decode("utf-8", "replace"), True
     except (OSError, subprocess.SubprocessError):
         return None, "", True
@@ -911,14 +986,18 @@ def _validate_ont_v2_marker(ont_v2_root: Path):
         sock_ok = False
     if not sock_ok:
         return False, "marker_socket_missing", {}
+    if "work" not in names:
+        return False, "marker_work_domain_missing", {}
     return True, None, {"domain_count": len(names)}
 
 
 def _service_inactive(unit_name: str):
-    """Single `systemctl show -p LoadState -p ActiveState` check; trusts inactive only when LoadState==loaded (S3)."""
+    """Structured `systemctl show --property=LoadState,ActiveState` check matching `ap-archive` Gate 3 (SF-5, F1).
+    Requires `ActiveState == "inactive"` even when `LoadState == "not-found"` (deleted running unit)."""
+    systemctl_bin = "/usr/bin/systemctl" if os.path.exists("/usr/bin/systemctl") else "systemctl"
     try:
         cp = subprocess.run(
-            ["systemctl", "show", "-p", "LoadState", "-p", "ActiveState", unit_name],
+            [systemctl_bin, "show", unit_name, "--property=LoadState,ActiveState"],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -931,23 +1010,43 @@ def _service_inactive(unit_name: str):
             if "=" in line:
                 k, v = line.split("=", 1)
                 vals[k.strip()] = v.strip()
-        if vals.get("LoadState") != "loaded":
+        load_st = vals.get("LoadState")
+        active_st = vals.get("ActiveState")
+        if load_st is None or active_st is None:
             return None
-        return vals.get("ActiveState") in ("inactive", "dead", "failed")
+        if load_st in ("not-found", "loaded", "masked") and active_st == "inactive":
+            return True
+        return False
     except (OSError, subprocess.SubprocessError):
         return None
 
 
+def _parse_hot_dump_ts_ns(name: str):
+    m = HOT_DUMP_RE.fullmatch(name)
+    if not m:
+        return None
+    try:
+        ts = dt.datetime.strptime(m.group(1), "%Y%m%dT%H%M%SZ").replace(tzinfo=dt.timezone.utc)
+    except ValueError:
+        return None
+    return int(ts.timestamp()) * 10**9
+
+
 def audit_deferred_work58_candidates(ont_v2_root: str, pg_dumps_root: str, now_ns: int) -> list:
     candidates = []
-    # 1. ont-v2-frozen (read-only; excludes backend.json, roles.json, and all academy_* files)
+    # 1. ont-v2-frozen (live work@58 upload-only readiness; excludes backend.json, roles.json, and all academy_* files)
     v2 = Path(ont_v2_root)
-    marker_ok, marker_err, marker_meta = _validate_ont_v2_marker(v2) if v2.is_dir() else (False, "root_missing", {})
+    v2_ok = v2.is_dir() and not v2.is_symlink()
+    marker_ok, marker_err, marker_meta = _validate_ont_v2_marker(v2) if v2_ok else (False, "root_symlink" if v2.is_symlink() else "root_missing", {})
+    freeze_present = os.path.lexists(v2 / "schema-freeze.json") if v2_ok else False
     svc_inactive = _service_inactive("ap-store-archive.service")
+    timer_inactive = _service_inactive("ap-store-archive.timer")
     wal_shm = []
+    wal_nonzero = []
     logical = allocated = 0
     files = []
-    if v2.is_dir():
+    sqlite_files = []
+    if v2_ok:
         for name in ("work.sqlite", "archive.jsonl"):
             p = v2 / name
             try:
@@ -956,6 +1055,8 @@ def audit_deferred_work58_candidates(ont_v2_root: str, pg_dumps_root: str, now_n
                     logical += st.st_size
                     allocated += st.st_blocks * 512
                     files.append(name)
+                    if name.endswith(".sqlite"):
+                        sqlite_files.append(p)
             except OSError:
                 pass
         for name in ("work.sqlite-wal", "work.sqlite-shm"):
@@ -971,33 +1072,55 @@ def audit_deferred_work58_candidates(ont_v2_root: str, pg_dumps_root: str, now_n
                             logical += st.st_size
                             allocated += st.st_blocks * 512
                             files.append(f"backup/{e.name}")
+                            sqlite_files.append(Path(e.path))
             except OSError:
                 pass
+        # 0-byte WAL / journal rule (matching scripts/ap-archive Gate 4)
+        for sp in sqlite_files:
+            for suffix in ("-wal", "-journal"):
+                cp = Path(str(sp) + suffix)
+                try:
+                    cst = os.lstat(cp)
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    wal_nonzero.append(cp.name)
+                    continue
+                if stat.S_ISLNK(cst.st_mode) or not stat.S_ISREG(cst.st_mode) or cst.st_size > 0:
+                    wal_nonzero.append(cp.name)
     candidates.append({
         "name": "ont-v2-frozen",
         "deferred_schema_wave": "work@58",
-        "frozen_preconditions_met": bool(marker_ok and not wal_shm and svc_inactive is True),
+        "status": "upload_only_live",
+        "upload_only": True,
+        "frozen_preconditions_met": bool(
+            marker_ok and not freeze_present and not wal_nonzero and svc_inactive is True and timer_inactive is True
+        ),
         "marker_valid": marker_ok,
         "marker_error": marker_err,
+        "schema_freeze_present": freeze_present,
         "domain_count": marker_meta.get("domain_count", 0),
         "wal_shm_present": wal_shm,
+        "wal_nonzero": wal_nonzero,
         "store_archive_service_inactive": svc_inactive,
+        "store_archive_timer_inactive": timer_inactive,
         "file_count": len(files),
         "logical_bytes": logical,
         "allocated_bytes": allocated,
-        "note": "Read-only inventory; excludes backend.json, roles.json, and all academy_* files.",
+        "note": "Read-only work@58 inventory (0-byte WAL rule); excludes backend.json, roles.json, and all academy_* files.",
     })
 
-    # 2. pg-hot-dumps-old (read-only preview of ap-pg-hot-*.dump; preview cap 12 is independent of ap-pg KEEP_RECENT=8/KEEP_HOURLY=24)
+    # 2. pg-hot-dumps-old (filename-UTC timestamp ranking & >24h age, aligned with scripts/ap-archive SF-3/SF-R2-2)
     pd = Path(pg_dumps_root)
     hot = []
     if pd.is_dir() and not pd.is_symlink():
         try:
             for e in sorted(os.scandir(pd), key=lambda x: x.name):
-                if HOT_DUMP_RE.match(e.name):
+                ts_ns = _parse_hot_dump_ts_ns(e.name)
+                if ts_ns is not None and ts_ns <= now_ns:
                     st = e.stat(follow_symlinks=False)
                     if stat.S_ISREG(st.st_mode):
-                        hot.append((st.st_mtime_ns, e.name, st.st_size, st.st_blocks * 512))
+                        hot.append((ts_ns, e.name, st.st_size, st.st_blocks * 512))
         except OSError:
             pass
     hot.sort(key=lambda item: (item[0], item[1]), reverse=True)
@@ -1006,6 +1129,8 @@ def audit_deferred_work58_candidates(ont_v2_root: str, pg_dumps_root: str, now_n
     candidates.append({
         "name": "pg-hot-dumps-old",
         "deferred_schema_wave": "work@58",
+        "status": "upload_only_live",
+        "upload_only": True,
         "total_hot_dumps": len(hot),
         "keep_newest_preview": min(HOT_DUMP_KEEP_PREVIEW, len(hot)),
         "older_than_24h_candidates": len(older),
@@ -1013,7 +1138,7 @@ def audit_deferred_work58_candidates(ont_v2_root: str, pg_dumps_root: str, now_n
         "total_allocated_bytes": sum(x[3] for x in hot),
         "candidate_logical_bytes": sum(x[2] for x in older),
         "candidate_allocated_bytes": sum(x[3] for x in older),
-        "note": "Read-only inventory; no upload class or store write exists in work@57.",
+        "note": "Read-only work@58 inventory (filename-UTC ranking and >24h cutoff; 0 B local deletion).",
     })
     return candidates
 

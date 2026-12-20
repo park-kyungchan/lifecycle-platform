@@ -75,7 +75,7 @@ def created(res, kind):
     return next(e["id"] for e in res["edits"] if e["id"]["object_type"] == kind and e["change"] == "initial")
 
 
-# 1. Seed roles.json from deploy/roles.json and install work@57 into the fresh ont-sql store.
+# 1. Seed roles.json from deploy/roles.json and install work@58 into the fresh ont-sql store.
 roles_doc = json.loads(ROLES_SRC.read_text(encoding="utf-8"))["principals"]
 assert roles_doc["uid:970"] == ["rule"] and "rule" not in roles_doc["uid:0"], roles_doc
 all_roles = sorted(set(roles_doc["uid:0"]) | {"rule"})
@@ -86,12 +86,12 @@ if os.geteuid() != 0:
 (STORE / "roles.json").chmod(0o644)
 
 schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
-assert schema["version"] == 57, schema["version"]
+assert schema["version"] == 58, schema["version"]
 inst = ok(["schema", "install", str(SCHEMA)])
-assert inst["result"]["domain"] == "work" and inst["result"]["version"] == 57 and (STORE / "work.sqlite").is_file(), inst
+assert inst["result"]["domain"] == "work" and inst["result"]["version"] == 58 and (STORE / "work.sqlite").is_file(), inst
 
 desc = ok(["describe"])
-assert desc["schema"]["work"]["version"] == 57
+assert desc["schema"]["work"]["version"] == 58
 assert len(desc["result"]["object_types"]) == len(schema["object_types"])
 assert len(desc["result"]["action_types"]) == len(schema["action_types"])
 
@@ -1133,7 +1133,18 @@ def before_57(s):
     return b
 
 
-schema_56 = before_57(schema)
+def before_58(s):
+    out = json.loads(json.dumps(s))
+    out["version"] = 57
+    out["value_types"]["archive_class_kind"]["enum"] = [
+        v for v in out["value_types"]["archive_class_kind"]["enum"]
+        if v not in ("ont-v2-frozen", "pg-hot-dumps-old")
+    ]
+    return out
+
+
+schema_57 = before_58(schema)
+schema_56 = before_57(schema_57)
 schema_56_text = json.dumps(schema_56, indent=1, ensure_ascii=False) + "\n"
 assert hashlib.sha256(schema_56_text.encode()).hexdigest() == "49ff87703e10af03629a971b2c5d956a978ef48ab3a8801c6bb03c8736144a62", hashlib.sha256(schema_56_text.encode()).hexdigest()
 schema_55 = before_56(schema_56)
@@ -1746,14 +1757,15 @@ inst_56 = ok(["schema", "install", str(SCHEMA_56)])["result"]
 assert inst_56["version"] == 56 and inst_56["breaking"] is False, inst_56
 assert migrate(55, 56)[:2] == (0, {"carried": 0, "already": 0, "without_role": 0})
 assert ok(["describe"])["schema"]["work"]["version"] == 56
-plan_57 = ok(["schema", "plan", str(SCHEMA)])
-assert plan_57["from"]["version"] == 56 and plan_57["to"]["version"] == 57 and plan_57["breaking"] is False and plan_57["uncovered"] == [], plan_57
-assert all(c["breaking"] is False and c["heads"] == 0 for c in plan_57["changes"]), plan_57
-inst_57 = ok(["schema", "install", str(SCHEMA)])["result"]
-assert inst_57["version"] == 57 and inst_57["breaking"] is False, inst_57
+plan_58 = ok(["schema", "plan", str(SCHEMA)])
+assert plan_58["from"]["version"] == 56 and plan_58["to"]["version"] == 58 and plan_58["breaking"] is False and plan_58["uncovered"] == [], plan_58
+assert all(c["breaking"] is False and c["heads"] == 0 for c in plan_58["changes"]), plan_58
+inst_58 = ok(["schema", "install", str(SCHEMA)])["result"]
+assert inst_58["version"] == 58 and inst_58["breaking"] is False, inst_58
 assert migrate(56, 57)[:2] == (0, {"carried": 0, "already": 0, "without_role": 0})
-assert migrate(57, 58)[:2] == (2, {"status": "unknown_pair"})
-assert ok(["describe"])["schema"]["work"]["version"] == 57
+assert migrate(57, 58)[:2] == (0, {"carried": 0, "already": 0, "without_role": 0})
+assert migrate(58, 59)[:2] == (2, {"status": "unknown_pair"})
+assert ok(["describe"])["schema"]["work"]["version"] == 58
 assert {k: fields_of(oid("unit", k)) for k in rows_49} == rows_49, rows_49
 assert not set(HANDOVER_50) & set(fields_of(wave_x)), fields_of(wave_x)
 
@@ -2578,14 +2590,16 @@ def ont_at(st, args, body=None, now=None, role_env="lead"):
 
 rc, out = ont_at(v57_mig_store, ["schema", "install", str(SCHEMA_56)])
 assert rc == 0 and out["result"]["version"] == 56, out
-rc, plan57 = ont_at(v57_mig_store, ["schema", "plan", str(SCHEMA)])
-assert rc == 0 and plan57["breaking"] is False and plan57["uncovered"] == [], plan57
-rc, inst57 = ont_at(v57_mig_store, ["schema", "install", str(SCHEMA)])
-assert rc == 0 and inst57["result"]["version"] == 57, inst57
+rc, plan58 = ont_at(v57_mig_store, ["schema", "plan", str(SCHEMA)])
+assert rc == 0 and plan58["breaking"] is False and plan58["uncovered"] == [], plan58
+rc, inst58 = ont_at(v57_mig_store, ["schema", "install", str(SCHEMA)])
+assert rc == 0 and inst58["result"]["version"] == 58, inst58
 
 mig_ok = subprocess.run([str(SCHEMA.parent / "migrate"), str(v57_mig_store), "56", "57"], text=True, capture_output=True, env=dict(os.environ, ONT_BIN=ONT))
 assert mig_ok.returncode == 0 and json.loads(mig_ok.stdout) == {"carried": 0, "already": 0, "without_role": 0}, (mig_ok.returncode, mig_ok.stdout, mig_ok.stderr)
-mig_bad = subprocess.run([str(SCHEMA.parent / "migrate"), str(v57_mig_store), "57", "58"], text=True, capture_output=True, env=dict(os.environ, ONT_BIN=ONT))
+mig_58 = subprocess.run([str(SCHEMA.parent / "migrate"), str(v57_mig_store), "57", "58"], text=True, capture_output=True, env=dict(os.environ, ONT_BIN=ONT))
+assert mig_58.returncode == 0 and json.loads(mig_58.stdout) == {"carried": 0, "already": 0, "without_role": 0}, (mig_58.returncode, mig_58.stdout, mig_58.stderr)
+mig_bad = subprocess.run([str(SCHEMA.parent / "migrate"), str(v57_mig_store), "58", "59"], text=True, capture_output=True, env=dict(os.environ, ONT_BIN=ONT))
 assert mig_bad.returncode == 2 and json.loads(mig_bad.stdout) == {"status": "unknown_pair"}, (mig_bad.returncode, mig_bad.stdout)
 
 # 32b. #1/#2/#3 SQLite parity: exact work@56 vs work@57 on a dedicated non-empty fixture covering ALL 10 wave exception kinds
@@ -2606,7 +2620,7 @@ par_store = STORE.parent / "store-w57-parity"
 par_store.mkdir(parents=True, exist_ok=True)
 (par_store / "roles.json").write_bytes((STORE / "roles.json").read_bytes())
 rc, out = ont_at(par_store, ["schema", "install", str(SCHEMA)])
-assert rc == 0 and out["result"]["version"] == 57, out
+assert rc == 0 and out["result"]["version"] == 58, out
 par_db = sqlite3.connect(str(par_store / "work.sqlite"))
 par_db.create_function("ont_day", 1, lambda ts: datetime.datetime.fromtimestamp(int(ts), datetime.timezone.utc).strftime("%Y-%m-%d"))
 par_ref = lambda t, k: {"object_type": t, "namespace": NS, "native_key": k}
@@ -2658,7 +2672,7 @@ d1_store = STORE.parent / "store-w57-d1"
 d1_store.mkdir(parents=True, exist_ok=True)
 (d1_store / "roles.json").write_bytes((STORE / "roles.json").read_bytes())
 rc, out = ont_at(d1_store, ["schema", "install", str(SCHEMA)])
-assert rc == 0 and out["result"]["version"] == 57, out
+assert rc == 0 and out["result"]["version"] == 58, out
 
 def d1_fn(name, params, now=NOW, role="lead"):
     rc, out = ont_at(d1_store, ["fn", name], {"parameters": params}, now=now, role_env=role)
@@ -2744,7 +2758,7 @@ d5_store = STORE.parent / "store-w57-d5"
 d5_store.mkdir(parents=True, exist_ok=True)
 (d5_store / "roles.json").write_bytes((STORE / "roles.json").read_bytes())
 rc, out = ont_at(d5_store, ["schema", "install", str(SCHEMA)])
-assert rc == 0 and out["result"]["version"] == 57, out
+assert rc == 0 and out["result"]["version"] == 58, out
 d5_db = sqlite3.connect(str(d5_store / "work.sqlite"))
 ko_text = "가나다라마바사아자차카타파하" * 10
 for i in range(205):

@@ -26,7 +26,7 @@ fn criteria_codes(s: &Value, action: &str) -> Vec<String> {
 #[test]
 fn work56_pacing_suppression_archive_contract() {
     let s = schema();
-    assert_eq!(s["version"], 57);
+    assert!(s["version"].as_u64().unwrap() >= 57);
 
     // Value types
     assert_eq!(s["value_types"]["daily_cap_pct_val"]["min"], 1);

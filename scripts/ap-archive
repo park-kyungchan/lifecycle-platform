@@ -56,6 +56,7 @@ DEFAULT_CORPUS_RELEASES = "/var/lib/agent-platform/corpus-releases"
 DEFAULT_ARCHIVE_ROOT = "/root/workspace/archive"
 DEFAULT_PG_DUMPS = "/var/lib/agent-platform/pg/dumps"
 DEFAULT_AGY_ACCOUNTS = "/root/.agy-accounts"
+DEFAULT_ONT_V2 = "/var/lib/ontology-platform/ont/v2"
 DEFAULT_BUILD_LOCK = "/var/lib/agent-platform/build.lock"
 SHM = "/dev/shm"
 # The class table (R5, R40). Cold-offload classes are strictly upload-only until dedicated prune flows exist.
@@ -68,15 +69,40 @@ CLASSES = {
     "archive-cold": {"days": 14, "dir": "vps-archive-cold-enc", "upload_only": True},
     "pg-dumps-old": {"days": 2, "dir": "vps-pg-dumps-enc", "upload_only": True},
     "agy-sessions": {"days": 14, "dir": "vps-agy-sessions-enc", "upload_only": True},
+    "ont-v2-frozen": {"days": 0, "dir": "vps-ont-v2-frozen-enc", "upload_only": True},
+    "pg-hot-dumps-old": {"days": 1, "dir": "vps-pg-hot-dumps-enc", "upload_only": True},
 }
 ALLOWED_PROD_REMOTE = "gdrive-lifecycle"
 UPLOAD_ONLY_CLASSES = frozenset(k for k, v in CLASSES.items() if v.get("upload_only"))
-STRICT_NO_HARDLINK_CLASSES = frozenset({"session-records", "agy-sessions", "corpus-releases-old", "pg-dumps-old"})
+STRICT_NO_HARDLINK_CLASSES = frozenset({
+    "session-records", "agy-sessions", "corpus-releases-old", "pg-dumps-old",
+    "ont-v2-frozen", "pg-hot-dumps-old",
+})
 CLOSED_UNIT_STATES = frozenset({"done", "merged", "dropped"})
 PG_DUMP_RE = re.compile(r"^ap-pg-\d{8}T\d{6}Z\.dump$")
+HOT_DUMP_RE = re.compile(r"^ap-pg-hot-(\d{8}T\d{6}Z)\.dump$")
+ONT_V2_WORK_BACKUP_RE = re.compile(r"^work-[0-9]{8}T[0-9]{6}Z(?:-[A-Za-z0-9._-]+)?\.sqlite$")
 PG_DUMPS_KEEP_NEWEST = 2
+PG_HOT_DUMPS_KEEP_NEWEST = 12
 DUMP_DAILY_LOCK = ".dump-daily.lock"
+DUMP_HOT_LOCK = ".dump-hot.lock"
 PG_DUMP_LOCK_MAX_HOLD_SECONDS = 240.0
+PG_HOT_DUMP_LOCK_MAX_HOLD_SECONDS = 5.0
+PG_DUMP_LOCK_BY_CLASS = {
+    "pg-dumps-old": (DUMP_DAILY_LOCK, PG_DUMP_LOCK_MAX_HOLD_SECONDS),
+    "pg-hot-dumps-old": (DUMP_HOT_LOCK, PG_HOT_DUMP_LOCK_MAX_HOLD_SECONDS),
+}
+# In-process Python test DI hooks ONLY (MF-R2-3): never controlled by env, argv, or files.
+_SYSTEMCTL_SHOW_FN = None
+_GETEUID_FN = None
+_READ_MOUNTINFO_FN = None
+_READLINK_NS_FN = None
+_FD_MOUNT_ID_FN = None
+_LIST_PROC_PIDS_FN = None
+_LIST_PROC_FDS_FN = None
+_STAT_PROC_ENTRY_FN = None
+_LIST_MAP_FILES_FN = None
+_READ_MAPS_FN = None
 PROTECTED_TASK_DIRS = frozenset({"edu-lessons"})
 REBUILDABLE_CLASS = "rebuildable"
 REBUILDABLE_DAYS = 3
@@ -318,37 +344,190 @@ def _open_abs_nofollow(path, flags=os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK):
         raise
 
 
+def _fd_mount_identity(fd):
+    """FD-based `(st_dev, mnt_id)` identity from `fstat(fd)` + `/proc/self/fdinfo/<fd>` (S1).
+    Fails closed with `mount_root_unverified` if unreadable or `mnt_id` absent."""
+    try:
+        st_dev = os.fstat(fd).st_dev
+    except OSError:
+        raise refuse("mount_root_unverified")
+    if _FD_MOUNT_ID_FN is not None:
+        mid = _FD_MOUNT_ID_FN(fd)
+        if type(mid) is not int:
+            raise refuse("mount_root_unverified")
+        return (st_dev, mid)
+    try:
+        with open(f"/proc/self/fdinfo/{fd}", "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.startswith("mnt_id:"):
+                    val = line.split(":", 1)[1].strip()
+                    return (st_dev, int(val))
+    except (OSError, ValueError):
+        raise refuse("mount_root_unverified")
+    raise refuse("mount_root_unverified")
+
+
+def _class_roots(cls):
+    """Canonical root directories for each of the 10 uploadable archive classes (S1)."""
+    if cls == "session-records":
+        return [os.path.abspath(r) for r in roots()]
+    if cls == "task-dirs":
+        return [os.path.abspath(work_root())]
+    if cls == "evals-gt7d":
+        return [os.path.abspath(os.environ.get("AP_ARCHIVE_EVALS") or DEFAULT_EVALS)]
+    if cls == "units-closed-gt7d":
+        return [os.path.abspath(os.environ.get("AP_ARCHIVE_UNITS") or DEFAULT_UNITS)]
+    if cls == "corpus-releases-old":
+        return [os.path.abspath(os.environ.get("AP_ARCHIVE_CORPUS_RELEASES") or DEFAULT_CORPUS_RELEASES)]
+    if cls == "archive-cold":
+        return [os.path.abspath(os.environ.get("AP_ARCHIVE_ARCHIVE_ROOT") or DEFAULT_ARCHIVE_ROOT)]
+    if cls in ("pg-dumps-old", "pg-hot-dumps-old"):
+        return [os.path.abspath(os.environ.get("AP_ARCHIVE_PG_DUMPS") or DEFAULT_PG_DUMPS)]
+    if cls == "ont-v2-frozen":
+        return [os.path.abspath(os.environ.get("AP_ARCHIVE_ONT_V2") or DEFAULT_ONT_V2)]
+    if cls == "agy-sessions":
+        base = os.path.abspath(os.environ.get("AP_ARCHIVE_AGY_ACCOUNTS") or DEFAULT_AGY_ACCOUNTS)
+        try:
+            bst = os.lstat(base)
+        except FileNotFoundError:
+            return []
+        except OSError:
+            raise refuse("mount_root_unverified")
+        if stat.S_ISLNK(bst.st_mode) or not stat.S_ISDIR(bst.st_mode):
+            raise refuse("mount_root_unverified")
+        out = []
+        try:
+            with os.scandir(base) as it:
+                for e in sorted(it, key=lambda x: x.name):
+                    if e.is_dir(follow_symlinks=False):
+                        out.append(os.path.abspath(e.path))
+        except OSError:
+            raise refuse("mount_root_unverified")
+        return out or [base]
+    raise refuse("unknown_class")
+
+
+def _open_dir_chain_nofollow(abs_path, allow_missing=False):
+    """Walk every component from `/` using `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`.
+    Prevents ancestor-directory symlink bypass (B3). Returns open `dir_fd` (or `None` if `allow_missing`
+    and a component is genuinely absent); raises `refuse("mount_root_unverified")` on any symlink/error."""
+    if not abs_path or not os.path.isabs(abs_path):
+        raise refuse("mount_root_unverified")
+    parts = [p for p in abs_path.split("/") if p]
+    if any(p in (".", "..") for p in parts):
+        raise refuse("mount_root_unverified")
+    try:
+        fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        raise refuse("mount_root_unverified")
+    try:
+        for comp in parts:
+            try:
+                nfd = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+            except FileNotFoundError:
+                if allow_missing:
+                    os.close(fd)
+                    return None
+                raise refuse("mount_root_unverified")
+            except OSError:
+                raise refuse("mount_root_unverified")
+            os.close(fd)
+            fd = nfd
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _open_root_mounts(cls):
+    """Open every canonical root of `cls` walking all ancestors with `O_NOFOLLOW` (B3) and return
+    `{root_abs: (st_dev, mnt_id)}`. Fails closed `mount_root_unverified` on symlink/unreadable root (MF-R2-2)."""
+    out = {}
+    for r in _class_roots(cls):
+        fd = _open_dir_chain_nofollow(r, allow_missing=(cls != "ont-v2-frozen"))
+        if fd is None:
+            continue
+        try:
+            out[r] = _fd_mount_identity(fd)
+        finally:
+            os.close(fd)
+    if cls == "ont-v2-frozen" and not out:
+        raise refuse("mount_root_unverified")
+    return out
+
+
+def _owning_root_mount(path, root_mounts):
+    """Longest-prefix canonical root mount identity for `path`; fails closed `mount_root_unverified`."""
+    norm = os.path.abspath(path)
+    best_len = -1
+    best_mid = None
+    for r, mid in root_mounts.items():
+        if norm == r or r == "/" or norm.startswith(r + "/"):
+            if len(r) > best_len:
+                best_len = len(r)
+                best_mid = mid
+    if best_mid is None:
+        raise refuse("mount_root_unverified")
+    return best_mid
+
+
+def _verify_selected_mounts(cls, selected, open_fds=None):
+    """Read-only S1 verification executed in BOTH `do_plan` and `do_upload` (MF-R2-1)."""
+    root_mounts = _open_root_mounts(cls)
+    for files, _ in selected:
+        for path, _ in files:
+            expected = _owning_root_mount(path, root_mounts)
+            if open_fds is not None and path in open_fds:
+                actual = _fd_mount_identity(open_fds[path])
+                if actual != expected:
+                    raise refuse("mount_boundary_crossed")
+            else:
+                try:
+                    fd, pfd = _open_abs_nofollow(path)
+                except OSError as exc:
+                    if exc.errno == errno.ELOOP and cls == "ont-v2-frozen":
+                        raise refuse("frozen_preconditions_unmet")
+                    raise refuse("mount_root_unverified")
+                try:
+                    actual = _fd_mount_identity(fd)
+                finally:
+                    os.close(fd)
+                    os.close(pfd)
+                if actual != expected:
+                    raise refuse("mount_boundary_crossed")
+    return root_mounts
+
+
 def _mount_for_path(path, mount_table):
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
     except OSError:
         return None
     try:
-        st = os.fstat(fd)
-        return (st.st_dev, _mount_id_for_fd(fd, mount_table))
+        return _fd_mount_identity(fd)
     finally:
         os.close(fd)
 
 
-def read_session(files, cutoff_ns, strict_hardlinks=False, mount_table=None, root_mount=None, open_fds=None):
+def read_session(files, cutoff_ns, strict_hardlinks=False, mount_table=None, root_mount=None, open_fds=None,
+                 root_mounts=None, check_mtime=True):
     """One descriptor-relative read of every file of a session: `(manifest_rows, meta_by_path)`, or None when the
-    session is no longer whole. Raises `Stop` on `unsafe_hardlink` or `mount_boundary_crossed`."""
-    if mount_table is None:
-        mount_table = _load_mount_table()
+    session is no longer whole. Raises `Stop` on `unsafe_hardlink`, `mount_root_unverified`, or `mount_boundary_crossed`."""
     rows, metas = [], {}
     for path, _ in files:
         if open_fds is not None and path in open_fds:
             fd = open_fds[path]
             try:
                 st = os.fstat(fd)
-                if not stat.S_ISREG(st.st_mode) or st.st_mtime_ns >= cutoff_ns:
+                if not stat.S_ISREG(st.st_mode) or (check_mtime and st.st_mtime_ns >= cutoff_ns):
                     return None
                 if strict_hardlinks and st.st_nlink > 1:
                     raise refuse("unsafe_hardlink")
-                mid = _mount_id_for_fd(fd, mount_table)
-                if root_mount is None:
-                    root_mount = (st.st_dev, mid)
-                elif (st.st_dev, mid) != root_mount:
+                mid = _fd_mount_identity(fd)
+                expected = _owning_root_mount(path, root_mounts) if root_mounts is not None else root_mount
+                if expected is None:
+                    raise refuse("mount_root_unverified")
+                if mid != expected:
                     raise refuse("mount_boundary_crossed")
                 os.lseek(fd, 0, os.SEEK_SET)
                 h, size = hashlib.sha256(), 0
@@ -380,14 +559,15 @@ def read_session(files, cutoff_ns, strict_hardlinks=False, mount_table=None, roo
             return None
         try:
             st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode) or st.st_mtime_ns >= cutoff_ns:
+            if not stat.S_ISREG(st.st_mode) or (check_mtime and st.st_mtime_ns >= cutoff_ns):
                 return None
             if strict_hardlinks and st.st_nlink > 1:
                 raise refuse("unsafe_hardlink")
-            mid = _mount_id_for_fd(fd, mount_table)
-            if root_mount is None:
-                root_mount = (st.st_dev, mid)
-            elif (st.st_dev, mid) != root_mount:
+            mid = _fd_mount_identity(fd)
+            expected = _owning_root_mount(path, root_mounts) if root_mounts is not None else root_mount
+            if expected is None:
+                raise refuse("mount_root_unverified")
+            if mid != expected:
                 raise refuse("mount_boundary_crossed")
             h, size = hashlib.sha256(), 0
             while True:
@@ -735,7 +915,7 @@ class ExactHashingReader:
         return b
 
 
-def write_tar(out, manifest, rows, mtime, metas=None, open_fds=None):
+def write_tar(out, manifest, rows, mtime, metas=None, open_fds=None, allow_unlinked=True):
     """Stream tar with manifest first, then each file verified descriptor-relative via ExactHashingReader."""
     mount_table = _load_mount_table()
     with tarfile.open(fileobj=out, mode="w|", format=tarfile.PAX_FORMAT) as tf:
@@ -757,12 +937,13 @@ def write_tar(out, manifest, rows, mtime, metas=None, open_fds=None):
                 if not stat.S_ISREG(st.st_mode):
                     raise RuntimeError("source_changed")
                 if meta is not None:
-                    nlink_ok = (st.st_nlink == meta["st_nlink"]) or (open_fds is not None and abs_path in open_fds and st.st_nlink == 0)
+                    nlink_allow = allow_unlinked and open_fds is not None and abs_path in open_fds
+                    nlink_ok = (st.st_nlink == meta["st_nlink"]) or (nlink_allow and st.st_nlink == 0)
                     if (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns) != (
                         meta["st_dev"], meta["st_ino"], meta["st_size"], meta["st_mtime_ns"]
                     ) or not nlink_ok:
                         raise RuntimeError("source_changed")
-                    mid = _mount_id_for_fd(fd, mount_table)
+                    mid = _fd_mount_identity(fd) if isinstance(meta["mount_id"], tuple) else _mount_id_for_fd(fd, mount_table)
                     if mid != meta["mount_id"]:
                         raise RuntimeError("mount_boundary_crossed")
                 elif st.st_size != row["size"] or st.st_mtime_ns != row["mtime_ns"]:
@@ -778,7 +959,8 @@ def write_tar(out, manifest, rows, mtime, metas=None, open_fds=None):
                     raise RuntimeError("source_changed")
                 st_after = os.fstat(fd)
                 if meta is not None:
-                    nlink_after_ok = (st_after.st_nlink == meta["st_nlink"]) or (open_fds is not None and abs_path in open_fds and st_after.st_nlink == 0)
+                    nlink_after_allow = allow_unlinked and open_fds is not None and abs_path in open_fds
+                    nlink_after_ok = (st_after.st_nlink == meta["st_nlink"]) or (nlink_after_allow and st_after.st_nlink == 0)
                     if (
                         st_after.st_dev, st_after.st_ino, st_after.st_size, st_after.st_mtime_ns
                     ) != (
@@ -791,14 +973,21 @@ def write_tar(out, manifest, rows, mtime, metas=None, open_fds=None):
                     os.close(pfd)
 
 
-def verify_post_stream(rows, metas, open_fds=None):
+def verify_post_stream(rows, metas, open_fds=None, allow_unlinked=True, check_path_lstat=False):
     """Re-verify every selected file's `(st_dev, st_ino, st_size, st_mtime_ns, st_nlink, mount_id)` after streaming."""
+    ok, _ = _verify_post_stream_detail(rows, metas, open_fds=open_fds, allow_unlinked=allow_unlinked, check_path_lstat=check_path_lstat)
+    return ok
+
+
+def _verify_post_stream_detail(rows, metas, open_fds=None, allow_unlinked=True, check_path_lstat=False):
+    """Detailed post-stream verifier returning `(ok, rotated_during_stream)`."""
     mount_table = _load_mount_table()
+    rotated = False
     for row in rows:
         rpath = row["path"]
         meta = metas.get(rpath)
         if meta is None:
-            return False
+            return False, rotated
         abs_path = "/" + rpath
         if open_fds is not None and abs_path in open_fds:
             fd = open_fds[abs_path]
@@ -807,25 +996,41 @@ def verify_post_stream(rows, metas, open_fds=None):
             try:
                 fd, pfd = _open_abs_nofollow(abs_path)
             except OSError:
-                return False
+                return False, rotated
         try:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
-                return False
-            nlink_ok = (st.st_nlink == meta["st_nlink"]) or (open_fds is not None and abs_path in open_fds and st.st_nlink == 0)
+                return False, rotated
+            unlinked = allow_unlinked and open_fds is not None and abs_path in open_fds and st.st_nlink == 0
+            if unlinked:
+                rotated = True
+            nlink_ok = (st.st_nlink == meta["st_nlink"]) or unlinked
             if (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns) != (
                 meta["st_dev"], meta["st_ino"], meta["st_size"], meta["st_mtime_ns"]
             ) or not nlink_ok:
-                return False
-            if _mount_id_for_fd(fd, mount_table) != meta["mount_id"]:
-                return False
-        except OSError:
-            return False
+                return False, rotated
+            mid = _fd_mount_identity(fd) if isinstance(meta["mount_id"], tuple) else _mount_id_for_fd(fd, mount_table)
+            if mid != meta["mount_id"]:
+                return False, rotated
+            if check_path_lstat:
+                try:
+                    lst = os.lstat(abs_path)
+                except OSError:
+                    return False, rotated
+                if (
+                    stat.S_ISLNK(lst.st_mode)
+                    or not stat.S_ISREG(lst.st_mode)
+                    or (lst.st_dev, lst.st_ino, lst.st_size, lst.st_mtime_ns, lst.st_nlink)
+                    != (meta["st_dev"], meta["st_ino"], meta["st_size"], meta["st_mtime_ns"], meta["st_nlink"])
+                ):
+                    return False, rotated
+        except (OSError, Stop):
+            return False, rotated
         finally:
             if pfd is not None:
                 os.close(fd)
                 os.close(pfd)
-    return True
+    return True, rotated
 
 
 class _Bytes:
@@ -850,7 +1055,7 @@ def is_openpgp_packet(first):
     return tag != 0
 
 
-def stream(manifest, rows, mtime, recipient, dest, lock_fd=None, metas=None, open_fds=None):
+def stream(manifest, rows, mtime, recipient, dest, lock_fd=None, metas=None, open_fds=None, allow_unlinked=True):
     """tar | zstd | gpg --encrypt | rclone rcat: (all ended 0, md5 hex, byte count, err_code).
     Children stay in the inherited process group and inherit `lock_fd` (F3) so AP_ARCHIVE_STATE/lock stays held
     until the last child exits even if this process receives SIGKILL."""
@@ -869,7 +1074,7 @@ def stream(manifest, rows, mtime, recipient, dest, lock_fd=None, metas=None, ope
 
         def tar_writer():
             try:
-                write_tar(zs.stdin, manifest, rows, mtime, metas=metas, open_fds=open_fds)
+                write_tar(zs.stdin, manifest, rows, mtime, metas=metas, open_fds=open_fds, allow_unlinked=allow_unlinked)
             except Exception as exc:  # noqa: BLE001
                 msg = str(exc)
                 tar_err.append(msg if msg in ("source_changed", "mount_boundary_crossed") else "stream_failed")
@@ -941,14 +1146,18 @@ def _record_store_or_fail(rec):
         raise fail("store_record_failed", rec)
 
 
-def _reconcile_uploading_records(state, cls, records, names):
-    """Deterministic R11 reconciliation: transition `uploading` -> `abandoned` (never deletes remote objects)."""
+def _reconcile_uploading_records(state, cls, records, names, listing_ok=True):
+    """Deterministic R11 reconciliation: transition `uploading` -> `abandoned` (never deletes remote objects).
+    When `not listing_ok`, tags the local JSONL record with `remote_listing="unavailable"` (S3)."""
     abandoned = []
     for rec in records.values():
         if rec.get("state") == "uploading" and rec.get("class") == cls:
             new = dict(rec, state="abandoned")
-            if object_name(rec["id"]) in names:
-                new["remote_object"] = object_name(rec["id"])
+            if listing_ok:
+                if object_name(rec["id"]) in names:
+                    new["remote_object"] = object_name(rec["id"])
+            else:
+                new["remote_listing"] = "unavailable"
             state.append(new)
             _record_store_or_fail(new)
             abandoned.append(new["id"])
@@ -956,9 +1165,9 @@ def _reconcile_uploading_records(state, cls, records, names):
 
 
 def do_reconcile_only(cls):
-    """Explicit R11 reconciliation under AP_ARCHIVE_STATE/lock: `uploading` -> `abandoned` (F4).
+    """Explicit R11 reconciliation under AP_ARCHIVE_STATE/lock: `uploading` -> `abandoned` (F4, S3).
     Remote listing is best-effort (populates `remote_object` when available) so transient remote
-    outages never deadlock reconciliation; does not require recipient key."""
+    outages never deadlock reconciliation; tags outage abandonment with `remote_listing="unavailable"`."""
     if cls not in CLASSES:
         raise refuse("unknown_class")
     row = CLASSES[cls]
@@ -979,9 +1188,13 @@ def do_reconcile_only(cls):
         if not has_uploading:
             return {"state": "nothing_to_reconcile", "class": cls, "abandoned": []}
         listing = list_remote(remote, row["dir"])
-        names = {o.get("Name") for o in listing} if listing is not None else set()
-        abandoned = _reconcile_uploading_records(state, cls, records, names)
-        return {"state": "reconciled", "class": cls, "abandoned": abandoned, "listing_ok": listing is not None}
+        listing_ok = listing is not None
+        names = {o.get("Name") for o in listing} if listing_ok else set()
+        abandoned = _reconcile_uploading_records(state, cls, records, names, listing_ok=listing_ok)
+        out = {"state": "reconciled", "class": cls, "abandoned": abandoned, "listing_ok": listing_ok}
+        if not listing_ok:
+            out["remote_listing"] = "unavailable"
+        return out
     finally:
         state.unlock()
 
@@ -1042,15 +1255,20 @@ def _dedup_match(records, cls, sha, remote, remote_dir, rsha, listing_by_name):
     return None
 
 
-def _open_pg_dumps_under_daily_lock(selected):
-    """Acquire `.dump-daily.lock` non-blocking, verify open_inodes, open selected dump FDs, then release lock (F5, F6)."""
-    root = os.environ.get("AP_ARCHIVE_PG_DUMPS") or DEFAULT_PG_DUMPS
-    dir_fd = _validate_dir_chain(os.path.abspath(root))
+def _open_pg_dumps_under_lock(selected, lock_name, max_hold_seconds):
+    """Acquire `lock_name` non-blocking, verify open_inodes, hardlinks, and FD mount identity,
+    open selected dump FDs, then release lock before network streaming (F5, F6, M6, S1, SF-4)."""
+    root = os.path.abspath(os.environ.get("AP_ARCHIVE_PG_DUMPS") or DEFAULT_PG_DUMPS)
+    dir_fd = _validate_dir_chain(root)
     lock_fd = None
     open_fds = {}
     t0 = time.monotonic()
     try:
-        lock_fd = os.open(DUMP_DAILY_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dir_fd)
+        root_mount = _fd_mount_identity(dir_fd)
+        try:
+            lock_fd = os.open(lock_name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dir_fd)
+        except OSError:
+            raise refuse("dump_busy")
         st = os.fstat(lock_fd)
         if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid():
             raise refuse("dump_busy")
@@ -1066,7 +1284,7 @@ def _open_pg_dumps_under_daily_lock(selected):
             raise refuse("proc_unreadable")
         for files, _ in selected:
             for path, _ in files:
-                if time.monotonic() - t0 > PG_DUMP_LOCK_MAX_HOLD_SECONDS:
+                if time.monotonic() - t0 > max_hold_seconds:
                     raise refuse("lock_budget_exceeded")
                 name = os.path.basename(path)
                 try:
@@ -1077,6 +1295,17 @@ def _open_pg_dumps_under_daily_lock(selected):
                 if not stat.S_ISREG(fst.st_mode):
                     os.close(fd)
                     raise refuse("source_changed")
+                if fst.st_nlink > 1:
+                    os.close(fd)
+                    raise refuse("unsafe_hardlink")
+                try:
+                    fmid = _fd_mount_identity(fd)
+                except Stop:
+                    os.close(fd)
+                    raise
+                if fmid != root_mount:
+                    os.close(fd)
+                    raise refuse("mount_boundary_crossed")
                 if (fst.st_dev, fst.st_ino) in held:
                     os.close(fd)
                     raise refuse("dump_busy")
@@ -1099,6 +1328,65 @@ def _open_pg_dumps_under_daily_lock(selected):
         os.close(dir_fd)
 
 
+def _open_pg_dumps_under_daily_lock(selected):
+    """Backward-compatible wrapper for `.dump-daily.lock` (240.0s hold budget)."""
+    return _open_pg_dumps_under_lock(selected, DUMP_DAILY_LOCK, PG_DUMP_LOCK_MAX_HOLD_SECONDS)
+
+
+def _pin_ont_v2_frozen_fds(selected):
+    """Open every selected `ont-v2-frozen` file via `O_NOFOLLOW`, verify `S_ISREG`, `st_nlink == 1`,
+    and FD mount identity, then re-run Gate 2, Gate 3, Gate 4, and Gate 5 to close TOCTOU windows (M7, S1, N2, N3)."""
+    root_mounts = _open_root_mounts("ont-v2-frozen")
+    v2_root = os.path.abspath(os.environ.get("AP_ARCHIVE_ONT_V2") or DEFAULT_ONT_V2)
+    open_fds = {}
+    sqlite_paths = []
+    target_paths = []
+    try:
+        for files, _ in selected:
+            for path, _ in files:
+                target_paths.append(path)
+                if path.endswith(".sqlite"):
+                    sqlite_paths.append(path)
+                expected = _owning_root_mount(path, root_mounts)
+                try:
+                    fd, pfd = _open_abs_nofollow(path)
+                except OSError as exc:
+                    if exc.errno == errno.ELOOP:
+                        raise refuse("frozen_preconditions_unmet")
+                    raise refuse("source_changed")
+                os.close(pfd)
+                try:
+                    fst = os.fstat(fd)
+                    if not stat.S_ISREG(fst.st_mode):
+                        raise refuse("frozen_preconditions_unmet")
+                    if fst.st_nlink > 1:
+                        raise refuse("unsafe_hardlink")
+                    fmid = _fd_mount_identity(fd)
+                    if fmid != expected:
+                        raise refuse("mount_boundary_crossed")
+                except BaseException:
+                    os.close(fd)
+                    raise
+                open_fds[path] = fd
+        # Re-run Gate 2, Gate 3, Gate 4, and Gate 5 immediately after pinning FDs (N3).
+        root_fd = _open_dir_chain_nofollow(v2_root, allow_missing=False)
+        try:
+            _check_ont_v2_backend_marker(root_fd)
+        finally:
+            os.close(root_fd)
+        _check_ont_v2_units_inactive()
+        _check_ont_v2_wal_companions(sqlite_paths)
+        _check_ont_v2_proc_in_use(target_paths)
+        return open_fds
+    except BaseException:
+        for fd in open_fds.values():
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        raise
+
+
 def do_upload(cls, now):
     if cls not in CLASSES:
         raise refuse("unknown_class")
@@ -1113,11 +1401,18 @@ def do_upload(cls, now):
     open_fds = None
     if cls == "task-dirs":
         selected, _ = select_task_dirs(cutoff_ns, fail_on_unresolved=True)
-    elif cls == "pg-dumps-old":
-        # F5/F6: check daily dump lock non-blocking & open selected FDs under lock, then release before network I/O.
-        selected = select_pg_dumps_old(cutoff_ns, owns_dump_lock=False)
+    elif cls in PG_DUMP_LOCK_BY_CLASS:
+        lock_name, max_hold = PG_DUMP_LOCK_BY_CLASS[cls]
+        if cls == "pg-dumps-old":
+            selected = select_pg_dumps_old(cutoff_ns, owns_dump_lock=False)
+        else:
+            selected = select_pg_hot_dumps_old(cutoff_ns, owns_dump_lock=False, now_ns=int(now.timestamp()) * 10**9)
         if selected:
-            open_fds = _open_pg_dumps_under_daily_lock(selected)
+            open_fds = _open_pg_dumps_under_lock(selected, lock_name, max_hold)
+    elif cls == "ont-v2-frozen":
+        selected = select_ont_v2_frozen(cutoff_ns)
+        if selected:
+            open_fds = _pin_ont_v2_frozen_fds(selected)
     elif cls != "session-records":
         selected = select_cold_class(cls, cutoff_ns)
     try:
@@ -1127,19 +1422,22 @@ def do_upload(cls, now):
         names = {o.get("Name") for o in listing}
         listing_by_name = {o.get("Name"): o for o in listing if isinstance(o.get("Name"), str)}
         records = state.records()
-        _reconcile_uploading_records(state, cls, records, names)
+        _reconcile_uploading_records(state, cls, records, names, listing_ok=True)
 
         # R12, R13: session selection (already computed for task-dirs/cold classes) and manifest read.
         if cls == "session-records":
             selected = select(cutoff_ns)
+        # S1: anchor FD-based (st_dev, mnt_id) against canonical class roots (never dirname(first_file)).
+        root_mounts = _verify_selected_mounts(cls, selected, open_fds=open_fds)
         strict_hl = cls in STRICT_NO_HARDLINK_CLASSES
-        mount_table = _load_mount_table()
-        root_mount = None
-        if selected and selected[0][0]:
-            root_mount = _mount_for_path(os.path.dirname(selected[0][0][0][0]), mount_table)
+        # SF-R2-2 & SF-6: bypass generic mtime cutoff for filename-UTC `pg-hot-dumps-old` and `days: 0` `ont-v2-frozen`.
+        check_mtime = cls not in ("pg-hot-dumps-old", "ont-v2-frozen")
         rows, metas, sessions, links = [], {}, 0, 0
         for files, nlinks in selected:
-            got = read_session(files, cutoff_ns, strict_hardlinks=strict_hl, mount_table=mount_table, root_mount=root_mount, open_fds=open_fds)
+            got = read_session(
+                files, cutoff_ns, strict_hardlinks=strict_hl,
+                open_fds=open_fds, root_mounts=root_mounts, check_mtime=check_mtime,
+            )
             if got is None:
                 continue  # selected whole or not at all
             srows, smetas = got
@@ -1171,16 +1469,32 @@ def do_upload(cls, now):
         state.write_manifest(rid, manifest)
         state.append(rec)
         _record_store_or_fail(rec)
+        is_ont_frozen = cls == "ont-v2-frozen"
+        allow_unlinked = cls in PG_DUMP_LOCK_BY_CLASS
         ok, md5, count, err_code = stream(
             manifest, rows, int(now.timestamp()), recipient, rec["remote"],
             lock_fd=state.lock_fd, metas=metas, open_fds=open_fds,
+            allow_unlinked=allow_unlinked,
         )
         if not ok:
             raise fail(err_code or "stream_failed", rec)
-        if not verify_post_stream(rows, metas, open_fds=open_fds):
+        post_ok, rotated = _verify_post_stream_detail(
+            rows, metas, open_fds=open_fds,
+            allow_unlinked=allow_unlinked,
+            check_path_lstat=is_ont_frozen,
+        )
+        if not post_ok:
             raise fail("source_changed", rec)
-        # F1: stable_stream lives ONLY in log.jsonl (never forwarded to work@57 record_offload_archive).
+        if is_ont_frozen:
+            # Post-stream Gate 4 recheck before committing PG17 receipt (N1: fail exit 3 with record).
+            try:
+                _check_ont_v2_wal_companions(["/" + r["path"] for r in rows if r["path"].endswith(".sqlite")])
+            except Stop as s:
+                raise fail(s.code, rec)
+        # F1: stable_stream and rotated_during_stream live ONLY in log.jsonl (never forwarded to PG17).
         rec = dict(rec, state="uploaded", md5=md5, remote_bytes=count, stable_stream=True)
+        if rotated:
+            rec["rotated_during_stream"] = True
         state.append(rec)
         _record_store_or_fail(rec)
         return verify_step(state, rec, remote)
@@ -1500,7 +1814,8 @@ def archive_params_from_rec(rec, include_post_prune=False):
                 p[k] = v
         p.pop("stable_stream", None)
         return p
-    # F1: strictly enforce closed work@57 record_offload_archive parameter allowlist (never send stable_stream).
+    # F1/S3: strictly enforce closed work@58 record_offload_archive parameter allowlist
+    # (never send local-only stable_stream, remote_listing, or rotated_during_stream).
     return {k: v for k, v in p.items() if k in RECORD_OFFLOAD_PARAMS}
 
 
@@ -3029,8 +3344,50 @@ def select_archive_cold(cutoff_ns):
     return selected
 
 
-def _pg_dump_lock_held(dumps_root):
-    return _lock_file_busy(os.path.join(dumps_root, DUMP_DAILY_LOCK))
+def _lock_file_busy_readonly(lock_path, fail_on_nonregular=False):
+    """True when `lock_path` exists and cannot take an exclusive non-blocking flock.
+    Opens strictly `O_RDONLY | O_NOFOLLOW | O_CLOEXEC` (NEVER `O_CREAT`)."""
+    try:
+        lst = os.lstat(lock_path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+        return fail_on_nonregular
+    try:
+        fd = os.open(lock_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            return fail_on_nonregular
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    except OSError:
+        return True
+    finally:
+        os.close(fd)
+
+
+def _pg_dump_lock_held(dumps_root, lock_name=DUMP_DAILY_LOCK):
+    return _lock_file_busy_readonly(os.path.join(dumps_root, lock_name), fail_on_nonregular=True)
+
+
+def _parse_hot_dump_ts_ns(name):
+    """Parse UTC timestamp from `HOT_DUMP_RE` filename into nanoseconds since epoch."""
+    m = HOT_DUMP_RE.fullmatch(name)
+    if not m:
+        return None
+    try:
+        ts = datetime.datetime.strptime(m.group(1), "%Y%m%dT%H%M%SZ").replace(tzinfo=datetime.timezone.utc)
+    except ValueError:
+        return None
+    return int(ts.timestamp()) * 10**9
 
 
 def select_pg_dumps_old(cutoff_ns, owns_dump_lock=False):
@@ -3039,7 +3396,7 @@ def select_pg_dumps_old(cutoff_ns, owns_dump_lock=False):
     entries = lsdir(root)
     if entries is None:
         return []
-    if not owns_dump_lock and _pg_dump_lock_held(root):
+    if not owns_dump_lock and _pg_dump_lock_held(root, DUMP_DAILY_LOCK):
         raise refuse("dump_busy")
     candidates = []
     for e in entries:
@@ -3057,6 +3414,379 @@ def select_pg_dumps_old(cutoff_ns, owns_dump_lock=False):
         if mtime_ns < cutoff_ns:
             selected.append(([(path, size)], 0))
     return selected
+
+
+def select_pg_hot_dumps_old(cutoff_ns, owns_dump_lock=False, now_ns=None):
+    """Hot `ap-pg-hot-YYYYMMDDTHHMMSSZ.dump` files strictly >24h old by filename UTC timestamp,
+    ignoring future-dated filenames (S4), keeping newest 12 (`PG_HOT_DUMPS_KEEP_NEWEST`),
+    and isolating on `.dump-hot.lock` (M6, SF-3, SF-R2-2)."""
+    root = os.environ.get("AP_ARCHIVE_PG_DUMPS") or DEFAULT_PG_DUMPS
+    entries = lsdir(root)
+    if entries is None:
+        return []
+    if not owns_dump_lock and _pg_dump_lock_held(root, DUMP_HOT_LOCK):
+        raise refuse("dump_busy")
+    if now_ns is None:
+        now_ns = int(time.time()) * 10**9
+    candidates = []
+    for e in entries:
+        ts_ns = _parse_hot_dump_ts_ns(e.name)
+        if ts_ns is None or ts_ns > now_ns:
+            continue
+        try:
+            est = e.stat(follow_symlinks=False)
+        except OSError:
+            continue
+        if stat.S_ISREG(est.st_mode):
+            candidates.append((ts_ns, e.name, e.path, est.st_size))
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    selected = []
+    for ts_ns, _, path, size in candidates[PG_HOT_DUMPS_KEEP_NEWEST:]:
+        if ts_ns < cutoff_ns:
+            selected.append(([(path, size)], 0))
+    return selected
+
+
+def _check_ont_v2_backend_marker(root_fd):
+    """Gate 2: prove `backend.json` declares PostgreSQL cutover with UNIX socket AND `work` in `domains`."""
+    try:
+        fd = os.open("backend.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=root_fd)
+    except OSError:
+        raise refuse("frozen_preconditions_unmet")
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 65536:
+            raise refuse("frozen_preconditions_unmet")
+        raw = os.read(fd, 65537)
+        if len(raw) > 65536:
+            raise refuse("frozen_preconditions_unmet")
+        data = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError):
+        raise refuse("frozen_preconditions_unmet")
+    finally:
+        os.close(fd)
+    if not isinstance(data, dict) or data.get("backend") != "postgresql":
+        raise refuse("frozen_preconditions_unmet")
+    socket_dir = data.get("socket_dir")
+    port = data.get("port")
+    if not (isinstance(socket_dir, str) and os.path.isabs(socket_dir)):
+        raise refuse("frozen_preconditions_unmet")
+    if type(port) is not int or not (1 <= port <= 65535):
+        raise refuse("frozen_preconditions_unmet")
+    sock_path = os.path.join(socket_dir, f".s.PGSQL.{port}")
+    try:
+        sst = os.stat(sock_path)
+    except OSError:
+        raise refuse("frozen_preconditions_unmet")
+    if not stat.S_ISSOCK(sst.st_mode):
+        raise refuse("frozen_preconditions_unmet")
+    domains = data.get("domains")
+    if not isinstance(domains, list) or not any(
+        isinstance(d, dict) and d.get("name") == "work" and isinstance(d.get("pg_schema"), str) and bool(d["pg_schema"].strip())
+        for d in domains
+    ):
+        raise refuse("frozen_preconditions_unmet")
+
+
+def _systemctl_show_props(unit):
+    if _SYSTEMCTL_SHOW_FN is not None:
+        return _SYSTEMCTL_SHOW_FN(unit)
+    systemctl_bin = "/usr/bin/systemctl" if os.path.exists("/usr/bin/systemctl") else "systemctl"
+    try:
+        cp = subprocess.run(
+            [systemctl_bin, "show", unit, "--property=LoadState,ActiveState"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if cp.returncode != 0:
+        return None
+    props = {}
+    for line in cp.stdout.decode("utf-8", "replace").splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            props[k.strip()] = v.strip()
+    return props
+
+
+def _check_ont_v2_units_inactive():
+    """Gate 3: structured `systemctl show` check for BOTH `ap-store-archive.service` and `.timer` (SF-5).
+    Requires `ActiveState == "inactive"` even when `LoadState == "not-found"` (deleted running unit, F1)."""
+    for unit in ("ap-store-archive.service", "ap-store-archive.timer"):
+        props = _systemctl_show_props(unit)
+        if not isinstance(props, dict) or "LoadState" not in props or "ActiveState" not in props:
+            raise refuse("frozen_preconditions_unmet")
+        load_st = props["LoadState"]
+        active_st = props["ActiveState"]
+        if load_st in ("not-found", "loaded", "masked") and active_st == "inactive":
+            continue
+        raise refuse("frozen_preconditions_unmet")
+
+
+def _check_ont_v2_wal_companions(sqlite_paths):
+    """Gate 4: absent or 0-byte regular `-wal`/`-journal` PASS; >0-byte or symlink/non-regular refuses `wal_nonzero_refused`."""
+    for path in sqlite_paths:
+        if not path.endswith(".sqlite"):
+            continue
+        for suffix in ("-wal", "-journal"):
+            comp = path + suffix
+            try:
+                st = os.lstat(comp)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                raise refuse("wal_nonzero_refused")
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size > 0:
+                raise refuse("wal_nonzero_refused")
+
+
+def _check_ont_v2_proc_preconditions():
+    """Gate 5a/5b/5c: require root (`uid=0`), `/proc` mounted without `hidepid`, and host PID namespace match."""
+    euid = _GETEUID_FN() if _GETEUID_FN is not None else os.geteuid()
+    if euid != 0:
+        raise refuse("proc_unreadable")
+    try:
+        if _READ_MOUNTINFO_FN is not None:
+            mountinfo = _READ_MOUNTINFO_FN()
+        else:
+            with open("/proc/self/mountinfo", "r", encoding="utf-8", errors="replace") as f:
+                mountinfo = f.read()
+    except OSError:
+        raise refuse("proc_unreadable")
+    if not isinstance(mountinfo, str):
+        raise refuse("proc_unreadable")
+    proc_found = False
+    for line in mountinfo.splitlines():
+        if " - " not in line:
+            continue
+        left, right = line.split(" - ", 1)
+        lparts = left.split()
+        rparts = right.split()
+        if len(lparts) < 6 or len(rparts) < 3:
+            continue
+        if lparts[4] == "/proc" and rparts[0] == "proc":
+            proc_found = True
+            opts = lparts[5].split(",") + rparts[2].split(",")
+            if any(o.strip().lower().startswith("hidepid") for o in opts):
+                raise refuse("proc_unreadable")
+    if not proc_found:
+        raise refuse("proc_unreadable")
+    try:
+        if _READLINK_NS_FN is not None:
+            self_ns = _READLINK_NS_FN("/proc/self/ns/pid")
+            init_ns = _READLINK_NS_FN("/proc/1/ns/pid")
+        else:
+            self_ns = os.readlink("/proc/self/ns/pid")
+            init_ns = os.readlink("/proc/1/ns/pid")
+    except OSError:
+        raise refuse("proc_unreadable")
+    if not self_ns or self_ns != init_ns:
+        raise refuse("proc_unreadable")
+
+
+def _check_ont_v2_proc_in_use(target_paths):
+    """Gate 5: scan `/proc/<pid>/fd/*` and `/proc/<pid>/map_files/*` (falling back to `/proc/<pid>/maps`
+    inode-only match strictly on `ENOENT`; `EACCES`/`EPERM` fails closed `proc_unreadable`, MF-R2-4).
+    Note: Linux shares the FD table (`CLONE_FILES`) and address space (`CLONE_VM`) across standard threads
+    of `<pid>`, so scanning `/proc/<pid>/fd` and `/proc/<pid>/map_files` covers all standard threads."""
+    _check_ont_v2_proc_preconditions()
+    target_inodes = set()
+    target_inos_only = set()
+    for p in target_paths:
+        candidates = [p]
+        if p.endswith(".sqlite"):
+            candidates.extend([p + "-wal", p + "-shm", p + "-journal"])
+        for cp in candidates:
+            try:
+                st = os.lstat(cp)
+                target_inodes.add((st.st_dev, st.st_ino))
+                target_inos_only.add(st.st_ino)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                raise refuse("source_in_use")
+    if not target_inodes:
+        return
+    # B1 (MF-R2-3): NEVER honor AP_ARCHIVE_PROC in Gate 5; always scan real `/proc` (or in-process DI).
+    proc_base = "/proc"
+    my_pid = str(os.getpid())
+    try:
+        if _LIST_PROC_PIDS_FN is not None:
+            pids = [n for n in _LIST_PROC_PIDS_FN() if n.isdigit() and n != my_pid]
+        else:
+            pids = [n for n in os.listdir(proc_base) if n.isdigit() and n != my_pid]
+    except OSError:
+        raise refuse("proc_unreadable")
+    for pid in pids:
+        fd_dir = os.path.join(proc_base, pid, "fd")
+        try:
+            if _LIST_PROC_FDS_FN is not None:
+                fd_names = _LIST_PROC_FDS_FN(pid)
+            else:
+                fd_names = os.listdir(fd_dir)
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except OSError:
+            raise refuse("proc_unreadable")
+        for fdn in fd_names:
+            fd_path = os.path.join(fd_dir, fdn)
+            try:
+                fst = _STAT_PROC_ENTRY_FN(fd_path) if _STAT_PROC_ENTRY_FN is not None else os.stat(fd_path)
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            except PermissionError:
+                raise refuse("proc_unreadable")
+            except OSError as exc:
+                if exc.errno in (errno.EACCES, errno.EPERM):
+                    raise refuse("proc_unreadable")
+                continue
+            if (fst.st_dev, fst.st_ino) in target_inodes:
+                raise refuse("source_in_use")
+
+        # Memory mappings: /proc/<pid>/map_files first; EACCES/EPERM fails closed `proc_unreadable` (MF-R2-4).
+        map_files_dir = os.path.join(proc_base, pid, "map_files")
+        mf_entries = None
+        use_maps_fallback = False
+        try:
+            if _LIST_MAP_FILES_FN is not None:
+                mf_entries = _LIST_MAP_FILES_FN(pid)
+            else:
+                mf_entries = os.listdir(map_files_dir)
+        except FileNotFoundError:
+            use_maps_fallback = True
+        except ProcessLookupError:
+            continue
+        except PermissionError:
+            raise refuse("proc_unreadable")
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EPERM):
+                raise refuse("proc_unreadable")
+            raise refuse("proc_unreadable")
+
+        if use_maps_fallback:
+            maps_path = os.path.join(proc_base, pid, "maps")
+            try:
+                if _READ_MAPS_FN is not None:
+                    maps_text = _READ_MAPS_FN(pid)
+                else:
+                    with open(maps_path, "r", encoding="utf-8", errors="replace") as f:
+                        maps_text = f.read()
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            except PermissionError:
+                raise refuse("proc_unreadable")
+            except OSError:
+                raise refuse("proc_unreadable")
+            if isinstance(maps_text, str):
+                for line in maps_text.splitlines():
+                    parts = line.split()
+                    if len(parts) < 5:
+                        continue
+                    try:
+                        ino = int(parts[4])
+                    except ValueError:
+                        continue
+                    if ino != 0 and ino in target_inos_only:
+                        raise refuse("source_in_use")
+        else:
+            for mfn in mf_entries or ():
+                mf_path = os.path.join(map_files_dir, mfn)
+                try:
+                    mst = _STAT_PROC_ENTRY_FN(mf_path) if _STAT_PROC_ENTRY_FN is not None else os.stat(mf_path)
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+                except PermissionError:
+                    raise refuse("proc_unreadable")
+                except OSError as exc:
+                    if exc.errno in (errno.EACCES, errno.EPERM):
+                        raise refuse("proc_unreadable")
+                    continue
+                if (mst.st_dev, mst.st_ino) in target_inodes:
+                    raise refuse("source_in_use")
+
+
+def select_ont_v2_frozen(_cutoff_ns):
+    """Strict 5-gate fail-closed selector for frozen legacy `ont/v2` `work` files (MF-R2-2, MF-R2-4, SF-5, SF-11)."""
+    v2_root = os.path.abspath(os.environ.get("AP_ARCHIVE_ONT_V2") or DEFAULT_ONT_V2)
+    # Gate 1: walk every ancestor + root with `O_NOFOLLOW` -> `mount_root_unverified` (B3, MF-R2-2).
+    root_fd = _open_dir_chain_nofollow(v2_root, allow_missing=False)
+    try:
+        _fd_mount_identity(root_fd)
+        # schema-freeze.json present -> `frozen_preconditions_unmet`.
+        try:
+            os.lstat("schema-freeze.json", dir_fd=root_fd)
+            raise refuse("frozen_preconditions_unmet")
+        except FileNotFoundError:
+            pass
+        except OSError:
+            raise refuse("frozen_preconditions_unmet")
+
+        files = []
+        sqlite_paths = []
+        for name in ("work.sqlite", "archive.jsonl"):
+            try:
+                st = os.lstat(name, dir_fd=root_fd)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                raise refuse("frozen_preconditions_unmet")
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                raise refuse("frozen_preconditions_unmet")
+            if st.st_nlink > 1:
+                raise refuse("unsafe_hardlink")
+            full = os.path.join(v2_root, name)
+            files.append((full, st.st_size))
+            if name.endswith(".sqlite"):
+                sqlite_paths.append(full)
+
+        # Direct children of backup/ matching strict ONT_V2_WORK_BACKUP_RE only.
+        try:
+            bst = os.lstat("backup", dir_fd=root_fd)
+        except FileNotFoundError:
+            bst = None
+        except OSError:
+            raise refuse("frozen_preconditions_unmet")
+        if bst is not None:
+            if stat.S_ISLNK(bst.st_mode) or not stat.S_ISDIR(bst.st_mode):
+                raise refuse("frozen_preconditions_unmet")
+            try:
+                bdir_fd = os.open("backup", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=root_fd)
+            except OSError:
+                raise refuse("frozen_preconditions_unmet")
+            try:
+                for name in sorted(os.listdir(bdir_fd)):
+                    if not ONT_V2_WORK_BACKUP_RE.fullmatch(name):
+                        continue
+                    try:
+                        cst = os.lstat(name, dir_fd=bdir_fd)
+                    except OSError:
+                        raise refuse("frozen_preconditions_unmet")
+                    if stat.S_ISLNK(cst.st_mode) or not stat.S_ISREG(cst.st_mode):
+                        raise refuse("frozen_preconditions_unmet")
+                    if cst.st_nlink > 1:
+                        raise refuse("unsafe_hardlink")
+                    full = os.path.join(v2_root, "backup", name)
+                    files.append((full, cst.st_size))
+                    sqlite_paths.append(full)
+            finally:
+                os.close(bdir_fd)
+
+        # Gate 2: strict backend.json check.
+        _check_ont_v2_backend_marker(root_fd)
+    finally:
+        os.close(root_fd)
+
+    # Gate 3: structured systemctl show on BOTH .service and .timer.
+    _check_ont_v2_units_inactive()
+    # Gate 4: 0-byte WAL / journal companion check.
+    _check_ont_v2_wal_companions(sqlite_paths)
+    # Gate 5: root-only /proc hidepid + PID ns + FD + mmap scan.
+    _check_ont_v2_proc_in_use([p for p, _ in files])
+
+    return [(files, 0)] if files else []
 
 
 def _active_agy_session_ids():
@@ -3147,7 +3877,7 @@ def select_agy_sessions(cutoff_ns):
     return selected
 
 
-def select_cold_class(cls, cutoff_ns):
+def select_cold_class(cls, cutoff_ns, now_ns=None):
     if cls == "evals-gt7d":
         return select_evals_gt7d(cutoff_ns)
     if cls == "units-closed-gt7d":
@@ -3158,6 +3888,10 @@ def select_cold_class(cls, cutoff_ns):
         return select_archive_cold(cutoff_ns)
     if cls == "pg-dumps-old":
         return select_pg_dumps_old(cutoff_ns)
+    if cls == "pg-hot-dumps-old":
+        return select_pg_hot_dumps_old(cutoff_ns, now_ns=now_ns)
+    if cls == "ont-v2-frozen":
+        return select_ont_v2_frozen(cutoff_ns)
     if cls == "agy-sessions":
         return select_agy_sessions(cutoff_ns)
     raise refuse("unknown_class")
@@ -3172,12 +3906,16 @@ def do_plan(cls, now):
     cutoff_ns = int(cutoff.timestamp()) * 10**9
     if cls == "task-dirs":
         selected, unresolved = select_task_dirs(cutoff_ns, fail_on_unresolved=False)
+        _verify_selected_mounts(cls, selected)
         return {
             "class": cls, "cutoff": cutoff.strftime("%Y-%m-%dT%H:%M:%SZ"), "sessions": len(selected),
             "files": sum(len(f) for f, _ in selected), "bytes": sum(s for f, _ in selected for _, s in f),
             "links_skipped": sum(n for _, n in selected), "unresolved_holds": unresolved,
         }
-    sessions = select(cutoff_ns) if cls == "session-records" else select_cold_class(cls, cutoff_ns)
+    now_ns = int(now.timestamp()) * 10**9
+    sessions = select(cutoff_ns) if cls == "session-records" else select_cold_class(cls, cutoff_ns, now_ns=now_ns)
+    # MF-R2-1: exercise read-only S1 FD-based (st_dev, mnt_id) verification in `plan` across all 10 classes.
+    _verify_selected_mounts(cls, sessions)
     return {
         "class": cls, "cutoff": cutoff.strftime("%Y-%m-%dT%H:%M:%SZ"), "sessions": len(sessions),
         "files": sum(len(f) for f, _ in sessions), "bytes": sum(s for f, _ in sessions for _, s in f),
