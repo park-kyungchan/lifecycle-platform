@@ -48,6 +48,7 @@ MAX_SSE_LINE_BYTES = 1 * 1024 * 1024
 MAX_SSE_EVENT_BYTES = 4 * 1024 * 1024
 MAX_INFLIGHT_REQUESTS = 32
 MAX_INFLIGHT_RESPONSES = 64
+MAX_INFLIGHT_NOTIFICATIONS = 32
 
 
 def configured_agy_homes(policy_path=None):
@@ -748,7 +749,8 @@ def main(argv):
 
     stdout_lock = threading.Lock()
     request_sem = threading.BoundedSemaphore(MAX_INFLIGHT_REQUESTS)
-    aux_executor = ThreadPoolExecutor(max_workers=MAX_INFLIGHT_RESPONSES)
+    response_executor = ThreadPoolExecutor(max_workers=MAX_INFLIGHT_RESPONSES)
+    notification_executor = ThreadPoolExecutor(max_workers=MAX_INFLIGHT_NOTIFICATIONS)
     threads = []
 
     def emit_line(text):
@@ -785,8 +787,8 @@ def main(argv):
 
             # Run initialize and notifications/initialized synchronously so lifecycle handshake
             # and session headers complete before subsequent operations. Client responses and
-            # other notifications are queued on aux_executor (never dropped, never blocking stdin);
-            # requests fail fast (-32008) when all request slots are occupied.
+            # notifications run on separate executors so stalled notifications never delay
+            # client responses; requests fail fast (-32008) when all request slots are occupied.
             msg, kind, msg_id, err = validate_jsonrpc_message(line)
             if err is not None:
                 emit_line(err)
@@ -798,8 +800,11 @@ def main(argv):
                     emit_line(out_line)
                 continue
 
-            if kind in ("response", "notification"):
-                aux_executor.submit(run_aux, line)
+            if kind == "response":
+                response_executor.submit(run_aux, line)
+                continue
+            if kind == "notification":
+                notification_executor.submit(run_aux, line)
                 continue
 
             if not request_sem.acquire(blocking=False):
@@ -813,7 +818,8 @@ def main(argv):
     finally:
         for th in threads:
             th.join()
-        aux_executor.shutdown(wait=True)
+        response_executor.shutdown(wait=True)
+        notification_executor.shutdown(wait=True)
     return 0
 
 

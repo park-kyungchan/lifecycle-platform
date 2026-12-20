@@ -1059,6 +1059,90 @@ class TestProxyProtocolAndSecurity(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(captured_bodies, [raw_req])
 
+    def test_client_response_not_delayed_by_stalled_notifications(self):
+        release_notifs = threading.Event()
+        notifs_lock = threading.Lock()
+        notifs_in_flight = [0]
+        notifs_saturated = threading.Event()
+        resp_arrived = threading.Event()
+
+        class NotifSatHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                return
+
+            def do_POST(self):
+                msg = json.loads(self.rfile.read(int(self.headers["Content-Length"])).decode())
+                if "method" not in msg and msg.get("id") == "srv-fast-resp":
+                    self.send_response(202)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    resp_arrived.set()
+                    return
+                with notifs_lock:
+                    notifs_in_flight[0] += 1
+                    if notifs_in_flight[0] >= 32:
+                        notifs_saturated.set()
+                release_notifs.wait()
+                self.send_response(202)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        class BigThreadingHTTPServer(ThreadingHTTPServer):
+            request_queue_size = 128
+
+        srv = BigThreadingHTTPServer(("127.0.0.1", 0), NotifSatHandler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                tok_cmd = self._make_fake_tok(td, ["NOTIF_TOK_1"])
+                env = {**os.environ, "AP_GOOGLE_MCP_TOKEN_CMD": tok_cmd}
+                proc = subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-I",
+                        str(PROXY_SCRIPT),
+                        "--url",
+                        f"http://127.0.0.1:{port}/mcp",
+                        "--allow-loopback-http",
+                    ],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    env=env,
+                )
+                for idx in range(40):
+                    proc.stdin.write(
+                        json.dumps({"jsonrpc": "2.0", "method": "notifications/slow", "params": {"i": idx}}) + "\n"
+                    )
+                proc.stdin.flush()
+                self.assertTrue(notifs_saturated.wait(timeout=10), "notifications did not saturate executor")
+
+                proc.stdin.write(
+                    json.dumps({"jsonrpc": "2.0", "id": "srv-fast-resp", "result": {"ok": True}}) + "\n"
+                )
+                proc.stdin.flush()
+                self.assertTrue(
+                    resp_arrived.wait(timeout=5.0),
+                    "client response was delayed by stalled notifications",
+                )
+
+                release_notifs.set()
+                proc.stdin.close()
+                stderr_text = proc.stderr.read()
+                proc.stdout.close()
+                proc.stderr.close()
+                proc.wait(timeout=10)
+                self.assertEqual(proc.returncode, 0, stderr_text)
+        finally:
+            release_notifs.set()
+            srv.shutdown()
+            srv.server_close()
+
 
 class TestApDriveEndToEnd(unittest.TestCase):
     def test_shell_scripts_pass(self):
