@@ -343,7 +343,7 @@ for p in sys.argv[1:]:
 rows.sort(key=lambda r: r["path"])
 sys.stdout.write("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows))' "$A/s1.jsonl" "$A/s1/sub/tool.txt" "$A/s2.jsonl" "$B/s7.jsonl")
 [ "$(cat "$t/manifest")" = "$want_manifest" ] && ok "the manifest: one line a file, sorted by path (absolute without its first /), size, mtime_ns, sha256; nothing outside the three sessions" || bad "manifest $(cat "$t/manifest")"
-{ [ "$(js "$rec" 'list(r)')" = "['id', 'class', 'cutoff', 'sessions', 'files', 'bytes', 'links_skipped', 'remote', 'remote_id', 'md5', 'remote_bytes', 'sha256', 'recipient_sha256', 'state']" ] \
+{ [ "$(js "$rec" 'list(r)')" = "['id', 'class', 'cutoff', 'sessions', 'files', 'bytes', 'links_skipped', 'remote', 'remote_id', 'md5', 'remote_bytes', 'sha256', 'recipient_sha256', 'state', 'stable_stream']" ] \
   && [ "$(js "$rec" '(r["class"], r["cutoff"], r["sessions"], r["files"], r["links_skipped"], r["recipient_sha256"])')" = "('session-records', '2026-11-27T14:00:00Z', 3, 4, 1, '$rcp_sha')" ] \
   && [ "$(js "$rec" 'r["bytes"]')" = "$(js "$plan_want" 'r["bytes"]')" ] \
   && [ "$(js "$rec" 'r["remote"]')" = "r:vps-session-records-enc/$id.tar.zst.gpg" ] && [ "$(js "$rec" 'r["remote_id"]')" = "id-$id.tar.zst.gpg" ] \
@@ -440,6 +440,8 @@ kid=$(python3 -I -c 'import json, sys; print([json.loads(l) for l in open(sys.ar
 tree_sums > "$t/tree.after"
 { [ "$rc" -eq 137 ] && [ "$(js "$(last "$kid")" 'r["state"]')" = uploading ] && [ -f "$remote/$kid.tar.zst.gpg" ] && cmp -s "$t/tree.before" "$t/tree.after"; } \
   && ok "killed during the upload: the record says uploading, no local file is changed" || bad "kill rc=$rc"
+# F3: fake rclone inherits AP_ARCHIVE_STATE/lock and sleeps 1s after kill -9 $PPID; wait for it to release lock.
+sleep 1.3
 reset; AP_ARCHIVE_NOW=2026-12-11T14:11:00Z run upload session-records; nid=$(js "$(out)" 'r["id"]')
 ab=$(last "$kid")
 { [ "$rc" -eq 0 ] && [ "$(js "$ab" 'r["state"]')" = abandoned ] && [ "$(js "$ab" 'r["remote_object"]')" = "$kid.tar.zst.gpg" ] && [ -f "$remote/$kid.tar.zst.gpg" ] \
@@ -1862,7 +1864,7 @@ with open(log_path, "w") as f:
     f.write(json.dumps(uploading_rec) + "\n")
 os.environ["AP_BACKUP_CONFIG"] = cfg_path
 os.environ["AP_ARCHIVE_STATE"] = st_dir
-pfd = os.open(os.path.join(w5, "pg", ".dump-hot.lock"), os.O_RDWR)
+pfd = os.open(os.path.join(w5, "pg", ".dump-daily.lock"), os.O_CREAT | os.O_RDWR, 0o600)
 fcntl.flock(pfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
 list_called = []
 mod.list_remote = lambda *a, **k: list_called.append(1) or []
@@ -1928,7 +1930,7 @@ assert d["remote_ok"] is True
 assert len(d["plan_errors"]) == 8, len(d["plan_errors"])
 by_cls = {e["class"]: e for e in d["plan_errors"]}
 assert by_cls["evals-gt7d"].get("error_code") == "store_unqualified", by_cls["evals-gt7d"]
-assert "error_code" not in by_cls["pg-dumps-old"], by_cls["pg-dumps-old"]
+assert by_cls["pg-dumps-old"].get("error_code") == "unknown_error", by_cls["pg-dumps-old"]
 assert by_cls["agy-sessions"].get("error_code") == "timeout", by_cls["agy-sessions"]
 ' "$h_out" && ok "w5: ap-disk-archive-hook parses valid error_code, rejects invalid codes, reports timeout, leaks nothing" || bad "w5 hook test failed: $h_out"
 }

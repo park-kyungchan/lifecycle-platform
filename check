@@ -157,6 +157,11 @@ python3 -I -B -m unittest discover -s tests -p test_dashboard_sanitizer.py -v
 python3 -I -B -m unittest discover -s tests -p test_fk_compact_hook.py -v
 python3 -I -B scripts/test-ap-adhoc-run.py
 python3 -I -B -m unittest discover -s tests -p test_kcpalantir_feed.py -v
+python3 -I -B -m unittest discover -s tests -p test_ap_archive_wave12.py -v
+python3 -I -B -m unittest discover -s tests -p test_ap_pg_dump_lock.py -v
+python3 -I -B -m unittest discover -s tests -p test_ap_disk_archive_hook.py -v
+python3 -I -B -m unittest discover -s tests -p test_ap_storage_check.py -v
+python3 -I -B -m unittest discover -s tests -p test_ap_storage_audit.py -v
 STEPS
   # Every ci/test_*.py in sorted order, but those that build their stores with the engine: each of these has a step
   # of its own after the build.
