@@ -64,7 +64,7 @@ def make_runner(overrides=None):
         if argv[:3] == ["ap", "status", "--sql-brief"]:
             return 0, json.dumps({"active_holds": 5, "open_findings": 1, "services_unhealthy": 0, "write_set_overlaps": []}), ""
         if argv[:3] == ["ap", "orchestrate", "status"]:
-            return 0, json.dumps({"rules_count": 7, "sessions_count": 1, "inbox_depth": 0}), ""
+            return 0, json.dumps({"rules_count": 7, "sessions_count": 1, "inbox_depth": 0, "rules": [{"name": f"rule-{i}", "enabled": True} for i in range(7)]}), ""
         if argv[:2] == ["docker", "exec"]:
             return 0, json.dumps(healthy_pg_payload()), ""
         if argv[:2] == ["ont", "fn"]:

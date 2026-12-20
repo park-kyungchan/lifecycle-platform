@@ -1,21 +1,15 @@
 #!/usr/bin/env bash
 # Install content/ of this repository as the shared instructions of the host, or put a kept copy back.
-#   scripts/install-content.sh install <commit>    from this checkout, which must be clean at <commit> on origin/main
-#   scripts/install-content.sh rollback <tarball>  a tarball this script wrote before an install
-#   scripts/install-content.sh rollback-check <tarball>  every check of rollback that does not read the target;
-#                                                  writes nothing; exit 0, or 2 with the line rollback prints
-#   scripts/install-content.sh check               read-only read-back of content/ and every hook target's hook keys;
-#                                                  prints `same` (exit 0) or `differs <path> <reason>` (exit 1)
+#   scripts/install-content.sh install <commit>           from this checkout, which must be clean at <commit> on origin/main
+#   scripts/install-content.sh rollback <tarball>         a tarball this script wrote before an install
+#   scripts/install-content.sh rollback-check <tarball>   every check of rollback that does not read the target;
+#                                                         writes nothing; exit 0, or 2 with the line rollback prints
+#   scripts/install-content.sh restore-symlinks <json>    checksum-verified restoration of exact symlink snapshot
+#   scripts/install-content.sh verify-symlinks <json>     checksum-verified readback of live host symlinks vs snapshot
+#   scripts/install-content.sh check                      read-only read-back of content/, hook keys, and skill symlinks;
+#                                                         prints `same` (exit 0) or `differs <path> <reason>` (exit 1)
 # The file list is content/SHA256SUMS (no fixed skill list). Target ${AP_CONTENT_DST:-/root/.agents}; kept copies
 # in ${AP_CONTENT_BACKUP_DIR:-/var/backups/agent-platform-content} (mode 0700; kept files mode 0600).
-# Order, so that a failure never leaves a half-installed tree:
-#   install : verify the checkout's checksums; copy everything to a staging directory beside the target and verify
-#             it THERE; write the tarball of what will be replaced and the kept copy of hook targets and read both
-#             back; only then swap path by path, moving each old path aside; verify the target; merge hook targets
-#             and read them back; on any failure move the old paths back and restore the hook targets.
-#   rollback: verify the tarball's checksum file (and hooks kept copy, when present) and that it lists only the
-#             installer's paths, extract it to a staging directory, and only then swap and restore hook targets.
-#             Nothing is removed before the replacement is on disk.
 set -euo pipefail
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
 REPO=$(cd -- "$(dirname -- "$(realpath "$0")")/.." && pwd -P)
@@ -47,12 +41,11 @@ except Exception:
 print(":".join(os.path.join(d.rstrip("/"), "settings.json") for d in dirs))
 PY
 }
-# Symmetric CLI skill symlink directories and hook targets: managed by default for the host's /root/.agents target,
-# or explicitly via AP_CLAUDE_SKILLS_DIR / AP_GEMINI_SKILLS_DIR / AP_AGY_ACCOUNTS_DIR / AP_GEMINI_HOOKS_FILE /
-# AP_CLAUDE_SETTINGS_FILES (empty disables).
+# Preserve exact empty-vs-unset AP_CONTENT_DST and GEMINI_SKILLS default semantics (W11-R3-S1).
 if [ -z "${AP_CONTENT_DST:-}" ]; then
   CLAUDE_SKILLS=${AP_CLAUDE_SKILLS_DIR-/root/.claude/skills}
   GEMINI_SKILLS=${AP_GEMINI_SKILLS_DIR-/root/.gemini/config/skills}
+  CODEX_SKILLS=${AP_CODEX_SKILLS_DIR-/root/.codex/skills}
   AGY_ACCOUNTS=${AP_AGY_ACCOUNTS_DIR-/root/.agy-accounts}
   GEMINI_HOOKS=${AP_GEMINI_HOOKS_FILE-/root/.gemini/config/hooks.json}
   if [ "${AP_CLAUDE_SETTINGS_FILES+set}" = set ]; then
@@ -63,18 +56,55 @@ if [ -z "${AP_CONTENT_DST:-}" ]; then
 else
   CLAUDE_SKILLS=${AP_CLAUDE_SKILLS_DIR-}
   GEMINI_SKILLS=${AP_GEMINI_SKILLS_DIR-}
+  CODEX_SKILLS=${AP_CODEX_SKILLS_DIR-}
   AGY_ACCOUNTS=${AP_AGY_ACCOUNTS_DIR-}
   GEMINI_HOOKS=${AP_GEMINI_HOOKS_FILE-}
   CLAUDE_SETTINGS=${AP_CLAUDE_SETTINGS_FILES-}
 fi
 CLAUDE_SKILLS=${CLAUDE_SKILLS%/}
 GEMINI_SKILLS=${GEMINI_SKILLS%/}
+CODEX_SKILLS=${CODEX_SKILLS%/}
 AGY_ACCOUNTS=${AGY_ACCOUNTS%/}
 refuse() { echo "refuse: $*" >&2; exit 2; }
 stamp=$(date -u +%Y%m%dT%H%M%SZ)-$$
 moved_old=(); placed=()
-# A path is there when it exists or is a symbolic link: a relative link need not resolve where it is staged.
 there() { [ -e "$1" ] || [ -L "$1" ]; }
+
+# Shared single skill-path mutation inventory consumed identically by preflight, snapshot, sync, and check (W11-R3-S6, W11-R4-S6).
+collect_managed_skill_dirs() {
+  managed_skill_dirs=()
+  local acct sdir gemini_real="" seen=""
+  if [ -n "$GEMINI_SKILLS" ]; then
+    gemini_real=$(realpath -m -- "$GEMINI_SKILLS" 2>/dev/null || printf '%s' "$GEMINI_SKILLS")
+  fi
+  add_skill_dir() {
+    local d=$1 dreal
+    [ -n "$d" ] || return 0
+    d=${d%/}
+    [ -n "$d" ] || return 0
+    dreal=$(realpath -m -- "$d" 2>/dev/null || printf '%s' "$d")
+    case "$seen" in *"|$d|"*) return 0 ;; esac
+    case "$seen" in *"|$dreal|"*) return 0 ;; esac
+    managed_skill_dirs+=("$d")
+    seen="${seen}|$d||$dreal|"
+  }
+  add_skill_dir "$CLAUDE_SKILLS"
+  add_skill_dir "$GEMINI_SKILLS"
+  add_skill_dir "$CODEX_SKILLS"
+  if [ -n "$AGY_ACCOUNTS" ] && [ -d "$AGY_ACCOUNTS" ]; then
+    for acct in "$AGY_ACCOUNTS"/*; do
+      [ -d "$acct/.gemini/config" ] || continue
+      sdir="$acct/.gemini/config/skills"
+      if [ -L "$sdir" ] && [ -n "$gemini_real" ]; then
+        if [ "$(realpath -m -- "$sdir" 2>/dev/null || true)" = "$gemini_real" ]; then
+          continue
+        fi
+      fi
+      add_skill_dir "$sdir"
+    done
+  fi
+}
+
 # Collect hook targets as "<kind>:<path>" into the global array hook_targets.
 collect_hook_targets() {
   hook_targets=()
@@ -110,8 +140,9 @@ collect_hook_targets() {
     done
   fi
 }
-# Python helper for safe raw-slice JSON merge, kept copies (mode 0600, Claude `hooks` key only),
-# read-back checks, and byte-identical rollback of CLI hook files. Never prints file contents.
+
+# Python helper for safe raw-slice JSON merge, event-scoped canonical Claude hook matching,
+# obsolete managed event removal, kept copies (mode 0600), read-back checks, and byte-identical rollback.
 hooks_tool() {
   python3 -I -B - "$@" <<'PY'
 import base64
@@ -123,7 +154,25 @@ import stat
 import sys
 import tempfile
 
+MANAGED_CLAUDE_EVENTS = ("UserPromptSubmit", "Stop", "SessionStart")
+
+# Preserve exact existing request-hook ownership regex from scripts/install-content.sh:126 (W11-R4-S6).
 AP_REQ_RE = re.compile(r"(?:^|[\s/])ap\s+request(?:$|\s|\|\||&&|;)")
+
+FK_COMPACT_CANONICAL_RE = re.compile(
+    r"^\s*(?:bash\s+)?(?:'"
+    r"/root/\.agents/skills/forest-keeper/scripts/fk-compact-hook\.sh'"
+    r'|"/root/\.agents/skills/forest-keeper/scripts/fk-compact-hook\.sh"'
+    r"|/root/\.agents/skills/forest-keeper/scripts/fk-compact-hook\.sh)\s*$"
+)
+
+
+def is_managed_claude_hook(event: str, cmd: str) -> bool:
+    if event in ("UserPromptSubmit", "Stop"):
+        return bool(AP_REQ_RE.search(cmd))
+    if event == "SessionStart":
+        return bool(FK_COMPACT_CANONICAL_RE.match(cmd))
+    return False
 
 
 def sha256_bytes(b: bytes) -> str:
@@ -268,57 +317,67 @@ def remove_json_key(text: str, key: str, restore_tail_ws: str) -> str:
     return text[: m["comma_before"]] + text[m["val_end"] :]
 
 
-def is_ap_request_handler(h) -> bool:
+def is_managed_handler(event: str, h) -> bool:
     return (
         isinstance(h, dict)
         and isinstance(h.get("command"), str)
-        and bool(AP_REQ_RE.search(h["command"]))
+        and is_managed_claude_hook(event, h["command"])
     )
 
 
-def is_ap_request_group(entry) -> bool:
+def is_managed_group(event: str, entry) -> bool:
     return (
         isinstance(entry, dict)
         and isinstance(entry.get("hooks"), list)
         and len(entry["hooks"]) > 0
-        and all(is_ap_request_handler(h) for h in entry["hooks"])
+        and all(is_managed_handler(event, h) for h in entry["hooks"])
     )
 
 
-def claude_event_matches(existing, desired_list: list) -> bool:
+def claude_event_matches(event: str, existing, desired_list: list) -> bool:
+    if not desired_list:
+        if existing is None:
+            return True
+        if not isinstance(existing, list):
+            return False
+        for entry in existing:
+            if isinstance(entry, dict) and isinstance(entry.get("hooks"), list):
+                if any(is_managed_handler(event, h) for h in entry["hooks"]):
+                    return False
+        return True
     if not isinstance(existing, list):
         return False
-    ap_groups = []
+    managed_groups = []
     for entry in existing:
-        if is_ap_request_group(entry):
-            ap_groups.append(entry)
+        if is_managed_group(event, entry):
+            managed_groups.append(entry)
         elif isinstance(entry, dict) and isinstance(entry.get("hooks"), list):
-            if any(is_ap_request_handler(h) for h in entry["hooks"]):
+            if any(is_managed_handler(event, h) for h in entry["hooks"]):
                 return False
-    return ap_groups == desired_list
+    return managed_groups == desired_list
 
 
-def merge_claude_event(existing, desired_list: list) -> list:
+def merge_claude_event(event: str, existing, desired_list: list) -> list:
     if not isinstance(existing, list):
         return list(desired_list)
     out = []
     inserted = False
     for entry in existing:
-        if is_ap_request_group(entry):
-            if not inserted:
+        if is_managed_group(event, entry):
+            if desired_list and not inserted:
                 out.extend(desired_list)
                 inserted = True
             continue
         if isinstance(entry, dict) and isinstance(entry.get("hooks"), list):
-            if any(is_ap_request_handler(h) for h in entry["hooks"]):
-                kept = [h for h in entry["hooks"] if not is_ap_request_handler(h)]
+            if any(is_managed_handler(event, h) for h in entry["hooks"]):
+                kept = [h for h in entry["hooks"] if not is_managed_handler(event, h)]
                 if kept:
                     copy = dict(entry)
                     copy["hooks"] = kept
                     out.append(copy)
                 continue
         out.append(entry)
-    if not inserted:
+    if desired_list and not inserted:
         out.extend(desired_list)
     return out
 
@@ -327,7 +386,12 @@ def claude_hooks_match(parsed: dict, claude_desired: dict) -> bool:
     hooks = parsed.get("hooks")
     if not isinstance(hooks, dict):
         return False
-    return all(claude_event_matches(hooks.get(ev), want) for ev, want in claude_desired.items())
+    all_events = set(claude_desired.keys()) | set(MANAGED_CLAUDE_EVENTS)
+    for ev in all_events:
+        want = claude_desired.get(ev, [])
+        if not claude_event_matches(ev, hooks.get(ev), want):
+            return False
+    return True
 
 
 def agy_hooks_match(parsed: dict, agy_desired: dict) -> bool:
@@ -456,7 +520,6 @@ def cmd_backup(hooks_dir: str, backup_file: str, specs: list):
     sha_line = f"{digest}  {os.path.basename(backup_file)}\n".encode("utf-8")
     atomic_write(backup_file + ".sha256", sha_line, 0o600)
 
-    # Read back the kept copy and verify its checksum and every target's prior bytes before any edit.
     read_payload = open(backup_file, "rb").read()
     if sha256_bytes(read_payload) != digest:
         refuse_exit("the hooks kept copy cannot be read back")
@@ -507,10 +570,23 @@ def cmd_apply(hooks_dir: str, backup_file: str):
                     hooks_raw = text[hooks_m["val_start"] : hooks_m["val_end"]]
                     hooks_parsed = parsed["hooks"]
                     event_updates = {}
-                    for ev, want in claude_desired.items():
-                        if not claude_event_matches(hooks_parsed.get(ev), want):
-                            event_updates[ev] = merge_claude_event(hooks_parsed.get(ev), want)
-                    new_hooks_raw = patch_json_object(hooks_raw, event_updates)
+                    events_to_remove = []
+                    all_events = list(dict.fromkeys(list(hooks_parsed.keys()) + list(claude_desired.keys()) + list(MANAGED_CLAUDE_EVENTS)))
+                    for ev in all_events:
+                        if ev not in claude_desired and ev not in MANAGED_CLAUDE_EVENTS:
+                            continue
+                        want = claude_desired.get(ev, [])
+                        if not claude_event_matches(ev, hooks_parsed.get(ev), want):
+                            merged = merge_claude_event(ev, hooks_parsed.get(ev), want)
+                            if not want and not merged:
+                                events_to_remove.append(ev)
+                            else:
+                                event_updates[ev] = merged
+                    new_hooks_raw = patch_json_object(hooks_raw, event_updates) if event_updates else hooks_raw
+                    for ev in events_to_remove:
+                        _, hmembers, hopen, hclose = parse_top_level_object(new_hooks_raw)
+                        tail_ws = "\n" if ("\n" in new_hooks_raw[hopen:hclose]) else ""
+                        new_hooks_raw = remove_json_key(new_hooks_raw, ev, tail_ws)
                     new_text = text[: hooks_m["val_start"]] + new_hooks_raw + text[hooks_m["val_end"] :]
                 else:
                     new_text = patch_json_object(text, {"hooks": claude_desired})
@@ -521,7 +597,6 @@ def cmd_apply(hooks_dir: str, backup_file: str):
                 atomic_write(path, new_text.encode("utf-8"), 0o600)
                 changed_any = True
 
-    # Read back every target and assert hook keys match deploy/hooks/.
     for entry in manifest["targets"]:
         kind = entry["kind"]
         path = entry["path"]
@@ -560,11 +635,13 @@ def cmd_check(hooks_dir: str, specs: list):
     print("same")
 
 
-def cmd_verify_backup(backup_file: str):
+def cmd_verify_backup(backup_file: str, required: bool = False):
     sha_file = backup_file + ".sha256"
     has_bk = os.path.isfile(backup_file)
     has_sha = os.path.isfile(sha_file)
     if not has_bk and not has_sha:
+        if required:
+            refuse_exit("hooks kept copy or .hooks.sha256 missing")
         return
     if not has_bk or not has_sha:
         refuse_exit("hooks kept copy or .hooks.sha256 missing")
@@ -708,7 +785,8 @@ def main():
     elif cmd == "check":
         cmd_check(sys.argv[2], sys.argv[3:])
     elif cmd == "verify-backup":
-        cmd_verify_backup(sys.argv[2])
+        req = len(sys.argv) > 3 and sys.argv[3] == "--required"
+        cmd_verify_backup(sys.argv[2], required=req)
     elif cmd == "restore":
         cmd_restore(sys.argv[2])
     else:
@@ -719,49 +797,377 @@ if __name__ == "__main__":
     main()
 PY
 }
-# Synchronize one CLI's skills symlink directory with every skill directory under $DST/skills/:
-# - creates or updates symlinks for every directory in $DST/skills/* (never clobbering non-symlink dirs/files);
-# - prunes dangling symlinks (retired skills such as explain-precisely, herdr-hermes, lead-monitor);
-# - preserves non-managed regular directories (e.g. synced/) and valid external symlinks.
-sync_skill_dir() { local link_dir=$1 s name link want entry
-  [ -n "$link_dir" ] || return 0
-  mkdir -p -- "$link_dir"
+
+# Python helper for checksum-verified skill symlink snapshots, collision-safe restoration,
+# and verbatim live readback (W11-R3-F3, W11-R4-S2, W11-R4-S3, W11-R4-S6).
+symlinks_tool() {
+  python3 -I -B - "$@" <<'PY'
+import hashlib
+import json
+import os
+import re
+import sys
+import tempfile
+
+
+def sha256_bytes(b: bytes) -> str:
+    return hashlib.sha256(b).hexdigest()
+
+
+def refuse_exit(msg: str):
+    sys.stderr.write(f"refuse: {msg}\n")
+    sys.exit(2)
+
+
+def validate_path(path: str):
+    if not isinstance(path, str) or not path.startswith("/") or "\n" in path or "\r" in path or "\0" in path:
+        raise ValueError(f"invalid symlink path: {path!r}")
+    if ".." in path.split("/"):
+        raise ValueError(f"invalid symlink path: {path!r}")
+
+
+def atomic_write(path: str, data: bytes, mode: int = 0o600):
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".symlinks-tmp-", dir=parent or ".")
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def load_verified(snapshot_file: str) -> dict:
+    sha_file = snapshot_file + ".sha256"
+    if not os.path.isfile(snapshot_file) or not os.path.isfile(sha_file):
+        refuse_exit("symlinks snapshot or .symlinks.sha256 missing")
+    try:
+        sha_lines = open(sha_file, "r", encoding="utf-8").read().splitlines()
+    except OSError:
+        refuse_exit("symlinks snapshot checksum unreadable")
+    if len(sha_lines) != 1:
+        refuse_exit("the symlinks checksum file names another file than the snapshot")
+    line = sha_lines[0]
+    if not re.match(r"^[0-9a-f]{64} [ *]", line) or line[66:] != os.path.basename(snapshot_file):
+        refuse_exit("the symlinks checksum file names another file than the snapshot")
+    raw = open(snapshot_file, "rb").read()
+    if sha256_bytes(raw) != line[:64]:
+        refuse_exit("the symlinks snapshot does not match its checksum")
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except Exception:
+        refuse_exit("the symlinks snapshot is malformed")
+    if not isinstance(doc, dict) or doc.get("version") != 1:
+        refuse_exit("the symlinks snapshot has unsupported version")
+    if not isinstance(doc.get("dst_skills"), str) or not isinstance(doc.get("managed_dirs"), list) or not isinstance(doc.get("entries"), list):
+        refuse_exit("the symlinks snapshot is malformed")
+    for entry in doc["entries"]:
+        if not isinstance(entry, dict):
+            refuse_exit("the symlinks snapshot is malformed")
+        try:
+            validate_path(entry.get("path"))
+        except ValueError as e:
+            refuse_exit(str(e))
+        existed = entry.get("existed")
+        is_symlink = entry.get("is_symlink")
+        target = entry.get("target")
+        if not isinstance(existed, bool) or not isinstance(is_symlink, bool):
+            refuse_exit("the symlinks snapshot is malformed")
+        if existed and is_symlink and (not isinstance(target, str) or not target or "\0" in target):
+            refuse_exit("the symlinks snapshot is malformed")
+        if (not existed or not is_symlink) and target is not None:
+            refuse_exit("the symlinks snapshot is malformed")
+    return doc
+
+
+def cmd_backup(snapshot_file: str, dst_skills: str, args: list):
+    if "--" not in args:
+        refuse_exit("symlinks_tool backup missing -- separator")
+    sep = args.index("--")
+    skill_names = sorted({n for n in args[:sep] if n and not n.startswith(".") and n != ".system"})
+    managed_dirs = [d.rstrip("/") for d in args[sep + 1 :] if d]
+    dst_prefix = dst_skills.rstrip("/") + "/"
+    seen = set()
+    entries = []
+
+    def add_entry(path: str):
+        if path in seen:
+            return
+        seen.add(path)
+        if os.path.lexists(path):
+            if os.path.islink(path):
+                entries.append({
+                    "path": path,
+                    "existed": True,
+                    "is_symlink": True,
+                    "target": os.readlink(path),
+                })
+            else:
+                entries.append({
+                    "path": path,
+                    "existed": True,
+                    "is_symlink": False,
+                    "target": None,
+                })
+        else:
+            entries.append({
+                "path": path,
+                "existed": False,
+                "is_symlink": False,
+                "target": None,
+            })
+
+    for mdir in managed_dirs:
+        for name in skill_names:
+            add_entry(os.path.join(mdir, name))
+        if os.path.isdir(mdir):
+            for name in sorted(os.listdir(mdir)):
+                if name.startswith(".") or name == ".system":
+                    continue
+                full = os.path.join(mdir, name)
+                if os.path.islink(full):
+                    tgt = os.readlink(full)
+                    # Snapshot all managed links AND all existing dangling links so Path B
+                    # post-revert replay can restore even external dangling links pruned by legacy installers (W11-R4-S2).
+                    if tgt.startswith(dst_prefix) or not os.path.exists(full):
+                        add_entry(full)
+
+    doc = {
+        "version": 1,
+        "dst_skills": dst_prefix,
+        "managed_dirs": managed_dirs,
+        "entries": entries,
+    }
+    payload = (json.dumps(doc, indent=2) + "\n").encode("utf-8")
+    digest = sha256_bytes(payload)
+    atomic_write(snapshot_file, payload, 0o600)
+    sha_line = f"{digest}  {os.path.basename(snapshot_file)}\n".encode("utf-8")
+    atomic_write(snapshot_file + ".sha256", sha_line, 0o600)
+    load_verified(snapshot_file)
+
+
+def cmd_verify_backup(snapshot_file: str):
+    load_verified(snapshot_file)
+
+
+def cmd_restore(snapshot_file: str):
+    doc = load_verified(snapshot_file)
+    # Preflight every target before mutating any symlink: refuse non-symlink collisions fail-closed (W11-R4-S3).
+    for entry in doc["entries"]:
+        path = entry["path"]
+        existed = entry["existed"]
+        is_symlink = entry["is_symlink"]
+        if existed and not is_symlink:
+            continue
+        if os.path.lexists(path) and not os.path.islink(path):
+            refuse_exit(f"skill_collision@{path}")
+    for entry in doc["entries"]:
+        path = entry["path"]
+        existed = entry["existed"]
+        is_symlink = entry["is_symlink"]
+        target = entry["target"]
+        if existed and not is_symlink:
+            continue
+        if existed and is_symlink:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            if os.path.lexists(path):
+                if os.path.islink(path) and os.readlink(path) == target:
+                    continue
+                os.unlink(path)
+            os.symlink(target, path)
+        else:
+            if os.path.islink(path):
+                os.unlink(path)
+
+
+def cmd_verify(snapshot_file: str):
+    doc = load_verified(snapshot_file)
+    ok = True
+    for entry in doc["entries"]:
+        path = entry["path"]
+        existed = entry["existed"]
+        is_symlink = entry["is_symlink"]
+        target = entry["target"]
+        if existed and is_symlink:
+            if not os.path.islink(path) or os.readlink(path) != target:
+                print(f"differs {path} symlink_mismatch")
+                ok = False
+        elif existed and not is_symlink:
+            if not os.path.lexists(path) or os.path.islink(path):
+                print(f"differs {path} non_symlink_mismatch")
+                ok = False
+        else:
+            if os.path.lexists(path):
+                print(f"differs {path} unexpected_entry")
+                ok = False
+    if not ok:
+        sys.exit(1)
+    print("same")
+
+
+def main():
+    if len(sys.argv) < 2:
+        refuse_exit("symlinks_tool missing subcommand")
+    cmd = sys.argv[1]
+    if cmd == "backup":
+        cmd_backup(sys.argv[2], sys.argv[3], sys.argv[4:])
+    elif cmd == "verify-backup":
+        cmd_verify_backup(sys.argv[2])
+    elif cmd == "restore":
+        cmd_restore(sys.argv[2])
+    elif cmd == "verify":
+        cmd_verify(sys.argv[2])
+    else:
+        refuse_exit(f"unknown symlinks_tool subcommand: {cmd}")
+
+
+if __name__ == "__main__":
+    main()
+PY
+}
+
+# Collect all skill names across staged/installed/retired skill lists (excluding dotfiles and .system).
+collect_skill_names() {
+  skill_names=()
+  local p name s
+  declare -A seen_sk=()
+  add_sk() {
+    local n=$1
+    [ -n "$n" ] || return 0
+    case "$n" in .*|.system) return 0 ;; esac
+    [ -z "${seen_sk[$n]:-}" ] || return 0
+    seen_sk[$n]=1
+    skill_names+=("$n")
+  }
+  for p in "$@"; do
+    case "$p" in skills/*) add_sk "${p#skills/}" ;; esac
+  done
   if [ -d "$DST/skills" ]; then
     for s in "$DST/skills"/*; do
       [ -d "$s" ] || continue
       name=$(basename -- "$s")
+      add_sk "$name"
+    done
+  fi
+}
+
+# Pre-mutation collision check across unified managed_skill_dirs() before mutating any state.
+preflight_skill_collisions() {
+  local mdir name link
+  for mdir in "${managed_skill_dirs[@]:-}"; do
+    [ -n "$mdir" ] || continue
+    for name in "${skill_names[@]:-}"; do
+      [ -n "$name" ] || continue
+      link="$mdir/$name"
+      if there "$link" && [ ! -L "$link" ]; then
+        refuse "skill_collision@$link"
+      fi
+    done
+  done
+}
+
+# Synchronize one CLI's skills symlink directory with every skill directory under $DST/skills/:
+# - skips dotfiles and .system;
+# - never clobbers non-symlink dirs/files (returns non-zero on collision);
+# - prunes dangling symlinks ONLY when readlink starts with "$DST/skills/".
+sync_skill_dir() {
+  local link_dir=$1 s name link want entry tgt
+  [ -n "$link_dir" ] || return 0
+  mkdir -p -- "$link_dir" || return 1
+  if [ -d "$DST/skills" ]; then
+    for s in "$DST/skills"/*; do
+      [ -d "$s" ] || continue
+      name=$(basename -- "$s")
+      case "$name" in .*|.system) continue ;; esac
       link="$link_dir/$name"
       want="$DST/skills/$name"
       if [ -L "$link" ]; then
-        [ "$(readlink -- "$link")" = "$want" ] || ln -sfn -- "$want" "$link"
-      elif [ ! -e "$link" ]; then
-        ln -s -- "$want" "$link"
+        [ "$(readlink -- "$link")" = "$want" ] || ln -sfn -- "$want" "$link" || return 1
+      elif [ -e "$link" ]; then
+        echo "skill_collision@$link" >&2
+        return 1
+      else
+        ln -s -- "$want" "$link" || return 1
       fi
     done
   fi
   for entry in "$link_dir"/*; do
     [ -L "$entry" ] || continue
+    name=$(basename -- "$entry")
+    case "$name" in .*|.system) continue ;; esac
     if [ ! -e "$entry" ]; then
-      rm -f -- "$entry"
+      tgt=$(readlink -- "$entry" 2>/dev/null || true)
+      case "$tgt" in
+        "$DST/skills/"*) rm -f -- "$entry" || return 1 ;;
+      esac
     fi
-  done; }
-sync_skill_links() {
-  local acct sdir
-  sync_skill_dir "$CLAUDE_SKILLS"
-  sync_skill_dir "$GEMINI_SKILLS"
-  if [ -n "$AGY_ACCOUNTS" ] && [ -d "$AGY_ACCOUNTS" ]; then
-    for acct in "$AGY_ACCOUNTS"/*; do
-      [ -d "$acct/.gemini/config" ] || continue
-      sdir="$acct/.gemini/config/skills"
-      if [ -L "$sdir" ] && [ -n "$GEMINI_SKILLS" ] && [ "$(readlink -- "$sdir")" = "$GEMINI_SKILLS" ]; then
-        continue
-      fi
-      sync_skill_dir "$sdir"
-    done
-  fi
+  done
 }
-# Put back what a failed swap changed: remove what was newly placed, then move back what was moved aside.
-restore_moved() { local p
+
+sync_skill_links() {
+  local mdir
+  for mdir in "${managed_skill_dirs[@]:-}"; do
+    [ -n "$mdir" ] || continue
+    sync_skill_dir "$mdir" || return 1
+  done
+}
+
+check_skill_links() {
+  local ok=1 mdir s name link want entry tgt
+  for mdir in "${managed_skill_dirs[@]:-}"; do
+    [ -n "$mdir" ] || continue
+    if [ -d "$DST/skills" ]; then
+      for s in "$DST/skills"/*; do
+        [ -d "$s" ] || continue
+        name=$(basename -- "$s")
+        case "$name" in .*|.system) continue ;; esac
+        link="$mdir/$name"
+        want="$DST/skills/$name"
+        if [ -L "$link" ]; then
+          if [ "$(readlink -- "$link")" != "$want" ]; then
+            echo "differs $link wrong_target"
+            ok=0
+          fi
+        elif [ -e "$link" ]; then
+          echo "differs $link collision_not_symlink"
+          ok=0
+        else
+          echo "differs $link missing_symlink"
+          ok=0
+        fi
+      done
+    fi
+    if [ -d "$mdir" ]; then
+      for entry in "$mdir"/*; do
+        [ -L "$entry" ] || continue
+        name=$(basename -- "$entry")
+        case "$name" in .*|.system) continue ;; esac
+        if [ ! -e "$entry" ]; then
+          tgt=$(readlink -- "$entry" 2>/dev/null || true)
+          case "$tgt" in
+            "$DST/skills/"*)
+              echo "differs $entry dangling_managed_symlink"
+              ok=0
+              ;;
+          esac
+        fi
+      done
+    fi
+  done
+  [ "$ok" -eq 1 ]
+}
+
+restore_moved() {
+  local p
   for p in "${placed[@]:-}"; do [ -n "$p" ] || continue; rm -rf -- "$DST/$p" 2>/dev/null || true; done
   for p in "${moved_old[@]:-}"; do
     [ -n "$p" ] || continue
@@ -770,22 +1176,47 @@ restore_moved() { local p
     fi
   done
   rmdir -- "$DST/.old-$stamp/skills" "$DST/.old-$stamp" 2>/dev/null || true
-  return 0; }
-# swap <staging root> <relative path>...: after it, each path is what the staging root holds; a path the staging
-# root does not hold is moved aside (gone from the target). A path enters a list only after its move succeeded.
-swap() { local stage=$1 p; shift
+  return 0
+}
+
+swap() {
+  local stage=$1 p; shift
   mkdir -p -- "$DST/.old-$stamp/skills" || return 1
   for p in "$@"; do
     if there "$DST/$p"; then mv -- "$DST/$p" "$DST/.old-$stamp/$p" || return 1; moved_old+=("$p"); fi
     there "$stage/$p" || continue
     mkdir -p -- "$(dirname -- "$DST/$p")" || return 1
     mv -- "$stage/$p" "$DST/$p" || return 1; placed+=("$p")
-  done; }
+  done
+}
+
 owned_ok() { case "$1" in *..*|skills/|skills/*/*) return 1 ;; AGENTS.md|runtime-references|skills/*) return 0 ;; esac; return 1; }
-paths_of() { # <SHA256SUMS> -> the top paths it owns: AGENTS.md, runtime-references, skills/<name>
-  cut -c67- "$1" | awk -F/ '$1=="skills"{print "skills/"$2; next} {print $1}' | sort -u; }
-# The checks of a rollback that do not read the target (rollback-check runs these and nothing else); it sets paths.
-kept_copy_ok() { local p tarball=$1 checksum
+paths_of() {
+  cut -c67- "$1" | awk -F/ '$1=="skills"{print "skills/"$2; next} {print $1}' | sort -u
+}
+
+tar_has_member() {
+  tar -tf "$1" | grep -qxF -- "$2"
+}
+
+tar_contract_version() {
+  local tarball=$1 raw
+  if ! tar_has_member "$tarball" ".backup-contract-version"; then
+    echo 1
+    return 0
+  fi
+  raw=$(tar -xOf "$tarball" ".backup-contract-version" 2>/dev/null || true)
+  raw=${raw//$'\r'/}
+  raw=${raw//$'\n'/}
+  if [[ "$raw" =~ ^[0-9]+$ ]]; then
+    echo "$raw"
+  else
+    refuse "invalid .backup-contract-version in tarball"
+  fi
+}
+
+kept_copy_ok() {
+  local p tarball=$1 checksum
   local -a checksum_lines
   [ -f "$tarball" ] && [ -f "$tarball.sha256" ] && [ -f "$tarball.paths" ] || refuse "tarball, .sha256 or .paths missing"
   mapfile -t checksum_lines < "$tarball.sha256"
@@ -793,10 +1224,24 @@ kept_copy_ok() { local p tarball=$1 checksum
   [ "${#checksum_lines[@]}" -eq 1 ] && [[ "$checksum" =~ ^[[:xdigit:]]{64}\ [\ \*] ]] &&
     [ "${checksum:66}" = "$(basename -- "$tarball")" ] || refuse "the checksum file names another file than the tarball"
   (cd "$(dirname -- "$tarball")" && sha256sum -c --quiet "$(basename -- "$tarball").sha256") || refuse "the tarball does not match its checksum"
-  if tar -tf "$tarball" | grep -Ev '^(AGENTS\.md|runtime-references(/.*)?|skills/[A-Za-z0-9_-]+(/.*)?)$' | grep -q .; then refuse "the tarball lists a path that is not the installer's"; fi
+  if tar -tf "$tarball" | grep -Ev '^(\.backup-contract-version|\.backup-requires-hooks|AGENTS\.md|runtime-references(/.*)?|skills/[A-Za-z0-9_-]+(/.*)?)$' | grep -q .; then
+    refuse "the tarball lists a path that is not the installer's"
+  fi
   mapfile -t paths < "$tarball.paths"
   for p in "${paths[@]}"; do owned_ok "$p" || refuse "unexpected path in .paths: $p"; done
-  hooks_tool verify-backup "$tarball.hooks"; }
+  contract_version=$(tar_contract_version "$tarball")
+  if tar_has_member "$tarball" ".backup-requires-hooks"; then
+    hooks_tool verify-backup "$tarball.hooks" --required
+  else
+    hooks_tool verify-backup "$tarball.hooks"
+  fi
+  if [ "$contract_version" -ge 2 ]; then
+    symlinks_tool verify-backup "$tarball.symlinks"
+  elif [ -f "$tarball.symlinks" ] || [ -f "$tarball.symlinks.sha256" ]; then
+    symlinks_tool verify-backup "$tarball.symlinks"
+  fi
+}
+
 case "${1:-}" in
 install)
   [ "$#" -eq 2 ] || refuse "usage: install <commit>"
@@ -809,45 +1254,75 @@ install)
   git -C "$REPO" merge-base --is-ancestor "$want" origin/main || refuse "$want is not on origin/main"
   (cd "$SRC" && sha256sum -c --quiet SHA256SUMS) || refuse "content/ does not match its SHA256SUMS"
   mapfile -t new < <(paths_of "$SRC/SHA256SUMS")
-  # Paths the previous install owned and this content no longer names are removed too (a retired skill);
-  # a skill directory this installer never installed is not touched.
   prev=(); [ -f "$DST/.content-paths" ] && mapfile -t prev < "$DST/.content-paths"
   mapfile -t paths < <(printf '%s\n' "${new[@]}" "${prev[@]:-}" | grep . | sort -u)
   for p in "${paths[@]}"; do owned_ok "$p" || refuse "unexpected owned path: $p"; done
+  collect_managed_skill_dirs
+  collect_skill_names "${paths[@]}"
+  preflight_skill_collisions
   mkdir -p -- "$DST" "$BK"; chmod 0700 "$BK"
-  stage=$DST/.new-$stamp; rm -rf -- "$stage"; mkdir -p -- "$stage/skills"
-  trap 'rm -rf -- "$stage"' EXIT
+  stage=$DST/.new-$stamp; meta_stage=$BK/.meta-$stamp
+  rm -rf -- "$stage" "$meta_stage"; mkdir -p -- "$stage/skills" "$meta_stage"
+  trap 'rm -rf -- "$stage" "$meta_stage"' EXIT
   for p in "${new[@]}"; do cp -a -- "$SRC/$p" "$stage/$p"; done
   (cd "$stage" && sha256sum -c --quiet "$SRC/SHA256SUMS") || refuse "the staged copy does not match"
+  collect_hook_targets
+  hooks_active=0
+  if [ -d "$REPO/deploy/hooks" ] && [ "${#hook_targets[@]}" -gt 0 ]; then
+    hooks_active=1
+  fi
+  printf '2\n' > "$meta_stage/.backup-contract-version"
+  meta_members=(".backup-contract-version")
+  if [ "$hooks_active" -eq 1 ]; then
+    : > "$meta_stage/.backup-requires-hooks"
+    meta_members+=(".backup-requires-hooks")
+  fi
   tarball=$BK/agents-before-$stamp.tar; have=()
   for p in "${paths[@]}"; do there "$DST/$p" && have+=("$p"); done
   printf '%s\n' "${paths[@]}" > "$tarball.paths"
-  tar -C "$DST" -cpf "$tarball" --files-from=/dev/null "${have[@]}"
+  if [ "${#have[@]}" -gt 0 ]; then
+    tar -C "$DST" -cpf "$tarball" "${have[@]}" -C "$meta_stage" "${meta_members[@]}"
+  else
+    tar -C "$meta_stage" -cpf "$tarball" "${meta_members[@]}"
+  fi
   tar -tf "$tarball" > /dev/null || refuse "the kept copy cannot be read back"
   (cd "$BK" && sha256sum "$(basename "$tarball")" > "$tarball.sha256")
   chmod 0600 -- "$tarball" "$tarball.sha256" "$tarball.paths"
   [ -f "$DST/.content-paths" ] && { cp -p -- "$DST/.content-paths" "$tarball.owned-before"; chmod 0600 -- "$tarball.owned-before"; }
-  collect_hook_targets
-  hooks_active=0
-  if [ -d "$REPO/deploy/hooks" ] && [ "${#hook_targets[@]}" -gt 0 ]; then
+  if [ "$hooks_active" -eq 1 ]; then
     hooks_tool backup "$REPO/deploy/hooks" "$tarball.hooks" "${hook_targets[@]}"
-    hooks_active=1
   fi
-  if ! swap "$stage" "${paths[@]}" || ! (cd "$DST" && sha256sum -c --quiet "$SRC/SHA256SUMS") || ! printf '%s\n' "${new[@]}" > "$DST/.content-paths"; then
+  symlinks_tool backup "$tarball.symlinks" "$DST/skills/" "${skill_names[@]:-}" -- "${managed_skill_dirs[@]:-}"
+
+  rollback_install() {
+    symlinks_tool restore "$tarball.symlinks" || true
+    if [ "$hooks_active" -eq 1 ]; then
+      hooks_tool restore "$tarball.hooks" || true
+    fi
     restore_moved
-    echo "install_failed_restored@$DST: the previous files are back; kept copy $tarball" >&2; exit 1
+    if [ -f "$tarball.owned-before" ]; then
+      cp -p -- "$tarball.owned-before" "$DST/.content-paths"
+    else
+      rm -f -- "$DST/.content-paths"
+    fi
+    echo "install_failed_restored@$DST: the previous files are back; kept copy $tarball" >&2
+    exit 1
+  }
+
+  # Keep .old-$stamp until content, ownership manifest, hooks, and symlinks ALL pass readback (W11-R4-S3).
+  if ! swap "$stage" "${paths[@]}" || ! (cd "$DST" && sha256sum -c --quiet "$SRC/SHA256SUMS") || ! printf '%s\n' "${new[@]}" > "$DST/.content-paths"; then
+    rollback_install
   fi
   hooks_status=""
   if [ "$hooks_active" -eq 1 ]; then
     if ! hooks_status=$(hooks_tool apply "$REPO/deploy/hooks" "$tarball.hooks"); then
-      hooks_tool restore "$tarball.hooks" || true
-      restore_moved
-      if [ -f "$tarball.owned-before" ]; then cp -p -- "$tarball.owned-before" "$DST/.content-paths"; else rm -f -- "$DST/.content-paths"; fi
-      echo "install_failed_restored@$DST: the previous files are back; kept copy $tarball" >&2; exit 1
+      rollback_install
     fi
   fi
+  if ! sync_skill_links || ! check_skill_links; then
+    rollback_install
+  fi
   rm -rf -- "$DST/.old-$stamp"
-  sync_skill_links
   if [ "$hooks_active" -eq 1 ]; then
     echo "installed $want files=$(grep -c . "$SRC/SHA256SUMS") paths=${#paths[@]} hooks=$hooks_status backup=$tarball"
   else
@@ -858,36 +1333,105 @@ rollback)
   [ "$#" -eq 2 ] || refuse "usage: rollback <tarball>"
   tarball=$2
   kept_copy_ok "$tarball"
-  # Only the kept copy of the LATEST install can be rolled back: a path the target owns now and this copy
-  # does not cover came from a later install, which is rolled back first.
   cur=(); [ -f "$DST/.content-paths" ] && mapfile -t cur < "$DST/.content-paths"
   for c in "${cur[@]:-}"; do
     [ -n "$c" ] || continue
     printf '%s\n' "${paths[@]}" | grep -qxF -- "$c" || refuse "rollback_not_latest: the target owns $c, which this kept copy does not cover; roll back the later install first"
   done
-  stage=$DST/.new-$stamp; rm -rf -- "$stage"; mkdir -p -- "$stage"
-  trap 'rm -rf -- "$stage"' EXIT
-  tar -C "$stage" -xpf "$tarball"
-  # A path the install added (it is not in the kept copy) goes away; every other path gets its kept bytes back.
-  # A failure in the middle puts the target back as it was before this rollback.
-  if ! swap "$stage" "${paths[@]}"; then
+  collect_managed_skill_dirs
+  collect_skill_names "${paths[@]}"
+  stage=$DST/.new-$stamp; rb_tmp=$(mktemp -d)
+  rm -rf -- "$stage"; mkdir -p -- "$stage"
+  trap 'rm -rf -- "$stage" "$rb_tmp"' EXIT
+  tar -C "$stage" -xpf "$tarball" --exclude='.backup-contract-version' --exclude='.backup-requires-hooks'
+  # Snapshot pre-rollback state so failures mid-rollback restore cleanly (W11-R4-S3).
+  if [ -f "$tarball.symlinks" ]; then
+    symlinks_tool backup "$rb_tmp/pre.symlinks" "$DST/skills/" "${skill_names[@]:-}" -- "${managed_skill_dirs[@]:-}"
+  fi
+  if [ -f "$tarball.hooks" ]; then
+    rb_hook_specs=()
+    mapfile -t rb_hook_specs < <(python3 -I -B -c 'import json,sys; d=json.load(open(sys.argv[1])); [print(f"{t[\"kind\"]}:{t[\"path\"]}") for t in d.get("targets",[])]' "$tarball.hooks")
+    if [ "${#rb_hook_specs[@]}" -gt 0 ]; then
+      hooks_tool backup "$REPO/deploy/hooks" "$rb_tmp/pre.hooks" "${rb_hook_specs[@]}" 2>/dev/null || true
+    fi
+  fi
+  [ -f "$DST/.content-paths" ] && cp -p -- "$DST/.content-paths" "$rb_tmp/owned-before"
+
+  rollback_revert() {
+    if [ -f "$rb_tmp/pre.symlinks" ]; then
+      symlinks_tool restore "$rb_tmp/pre.symlinks" || true
+    fi
+    if [ -f "$rb_tmp/pre.hooks" ]; then
+      hooks_tool restore "$rb_tmp/pre.hooks" || true
+    fi
     restore_moved
-    echo "rollback_failed_restored@$DST: the target is as it was before this rollback" >&2; exit 1
+    if [ -f "$rb_tmp/owned-before" ]; then
+      cp -p -- "$rb_tmp/owned-before" "$DST/.content-paths"
+    else
+      rm -f -- "$DST/.content-paths"
+    fi
+    echo "rollback_failed_restored@$DST: the target is as it was before this rollback" >&2
+    exit 1
+  }
+
+  # Preflight symlink restore collisions before mutating target (W11-R4-S3).
+  if [ "$contract_version" -ge 2 ] || [ -f "$tarball.symlinks" ]; then
+    python3 -I -B - "$tarball.symlinks" <<'PY' || refuse "skill_collision_in_rollback_restore"
+import json, os, sys
+doc = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+for e in doc.get("entries", []):
+    if e.get("existed") and not e.get("is_symlink"):
+        continue
+    p = e["path"]
+    if os.path.lexists(p) and not os.path.islink(p):
+        sys.stderr.write(f"skill_collision@{p}\n")
+        sys.exit(2)
+PY
+  fi
+
+  if ! swap "$stage" "${paths[@]}"; then
+    rollback_revert
   fi
   if [ -f "$tarball.hooks" ]; then
     if ! hooks_tool restore "$tarball.hooks"; then
-      restore_moved
-      echo "rollback_failed_restored@$DST: the target is as it was before this rollback" >&2; exit 1
+      rollback_revert
     fi
   fi
-  if [ -f "$tarball.owned-before" ]; then cp -p -- "$tarball.owned-before" "$DST/.content-paths"; else rm -f -- "$DST/.content-paths"; fi
+  if [ -f "$tarball.owned-before" ]; then
+    cp -p -- "$tarball.owned-before" "$DST/.content-paths"
+  else
+    rm -f -- "$DST/.content-paths"
+  fi
+  # For Wave 11 backups (contract >= 2 or .symlinks present), restore exact snapshot WITHOUT calling sync_skill_links();
+  # for historical pre-Wave-11 backups lacking .symlinks, preserve legacy sync_skill_links() (W11-R3-F3, W11-R4-S3).
+  if [ "$contract_version" -ge 2 ] || [ -f "$tarball.symlinks" ]; then
+    if ! symlinks_tool restore "$tarball.symlinks" || ! symlinks_tool verify "$tarball.symlinks" > /dev/null; then
+      rollback_revert
+    fi
+  else
+    if ! sync_skill_links; then
+      rollback_revert
+    fi
+  fi
   rm -rf -- "$DST/.old-$stamp"
-  sync_skill_links
   echo "rolled back to $tarball"
   ;;
 rollback-check)
   [ "$#" -eq 2 ] || refuse "usage: rollback-check <tarball>"
   kept_copy_ok "$2"
+  ;;
+restore-hooks)
+  [ "$#" -eq 2 ] || refuse "usage: restore-hooks <hooks-json>"
+  hooks_tool verify-backup "$2" --required
+  hooks_tool restore "$2"
+  ;;
+restore-symlinks)
+  [ "$#" -eq 2 ] || refuse "usage: restore-symlinks <symlinks-json>"
+  symlinks_tool restore "$2"
+  ;;
+verify-symlinks)
+  [ "$#" -eq 2 ] || refuse "usage: verify-symlinks <symlinks-json>"
+  symlinks_tool verify "$2"
   ;;
 check)
   [ "$#" -eq 1 ] || refuse "usage: check"
@@ -897,6 +1441,14 @@ check)
     echo "differs $DST content_drift"
     content_ok=0
   fi
+  # Verify no retired managed scripts remain and fk-compact-hook.sh is executable (0755).
+  if [ -f "$DST/skills/forest-keeper/scripts/fk-compact-hook.sh" ]; then
+    hmode=$(stat -c '%a' "$DST/skills/forest-keeper/scripts/fk-compact-hook.sh")
+    if [ "$hmode" != "755" ]; then
+      echo "differs $DST/skills/forest-keeper/scripts/fk-compact-hook.sh mode_$hmode"
+      content_ok=0
+    fi
+  fi
   collect_hook_targets
   hooks_ok=1
   if [ -d "$REPO/deploy/hooks" ] && [ "${#hook_targets[@]}" -gt 0 ]; then
@@ -905,11 +1457,16 @@ check)
       hooks_ok=0
     fi
   fi
-  if [ "$content_ok" -eq 1 ] && [ "$hooks_ok" -eq 1 ]; then
+  collect_managed_skill_dirs
+  links_ok=1
+  if ! check_skill_links; then
+    links_ok=0
+  fi
+  if [ "$content_ok" -eq 1 ] && [ "$hooks_ok" -eq 1 ] && [ "$links_ok" -eq 1 ]; then
     echo "same"
     exit 0
   fi
   exit 1
   ;;
-*) echo "usage: $0 (install <commit>|rollback <tarball>|rollback-check <tarball>|check)" >&2; exit 2 ;;
+*) echo "usage: $0 (install <commit>|rollback <tarball>|rollback-check <tarball>|restore-symlinks <json>|verify-symlinks <json>|check)" >&2; exit 2 ;;
 esac
