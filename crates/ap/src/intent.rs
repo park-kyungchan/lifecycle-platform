@@ -447,8 +447,8 @@ fn is_null_hypothesis_heading(line: &str) -> bool {
         let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
         if digits > 0 && trimmed.as_bytes().get(digits) == Some(&b'.') {
             let after_dot = &trimmed[digits + 1..];
-            if after_dot.starts_with(|c: char| c.is_ascii_whitespace()) {
-                after_dot.trim_start()
+            if matches!(after_dot.as_bytes().first(), Some(b' ' | b'\t')) {
+                after_dot.trim_start_matches([' ', '\t'])
             } else {
                 trimmed
             }

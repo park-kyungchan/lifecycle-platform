@@ -2702,6 +2702,21 @@ fn r26_check_design_strict_null_hypothesis_and_commonmark_fences() {
     assert_eq!(st, Some(0), "{v}");
     assert_eq!(v["null_hypothesis"]["rows"], 1, "{v}");
 
+    // Independent shorter-closer and mismatched-closer regression fixtures (fence stays open).
+    let shorter_closer =
+        format!("{onto}````markdown\n```\n## Null Hypothesis\n- `NO` REJECTED\n````\n");
+    let p_sc = dir.file("shorter_closer.md", shorter_closer.as_bytes());
+    let (st, v) = check_design(&["--strict", &p_sc]);
+    assert_eq!(st, Some(2), "{v}");
+    assert_eq!(v["status"], "design_null_hypothesis_missing", "{v}");
+
+    let mismatched_closer =
+        format!("{onto}```markdown\n~~~\n## Null Hypothesis\n- `NO` REJECTED\n```\n");
+    let p_mc = dir.file("mismatched_closer.md", mismatched_closer.as_bytes());
+    let (st, v) = check_design(&["--strict", &p_mc]);
+    assert_eq!(st, Some(2), "{v}");
+    assert_eq!(v["status"], "design_null_hypothesis_missing", "{v}");
+
     // Top-level fence MUST NOT be closed early by a `> ``` ` line inside it (CommonMark §4.5).
     let top_bq_inside =
         format!("{onto}```markdown\n> ```\n## Null Hypothesis\n- `NO` REJECTED\n```\n");
