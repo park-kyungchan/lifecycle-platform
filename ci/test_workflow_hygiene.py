@@ -55,14 +55,17 @@ def _compute_non_comment_mask(raw_lines: list[str]) -> list[bool]:
         if isinstance(tok, yaml.ScalarToken):
             start_ln = tok.start_mark.line
             end_ln = tok.end_mark.line
+            # In PyYAML, a block scalar's end_mark has column == 0 when it terminates at the
+            # start of the next line; exclude that line so a following genuine comment is visible.
+            end_excl = end_ln if tok.end_mark.column == 0 else end_ln + 1
             if tok.style in ("|", ">"):
-                for ln in range(start_ln, min(end_ln + 1, len(mask))):
+                for ln in range(start_ln, min(end_excl, len(mask))):
                     mask[ln] = True
             elif tok.style in ("'", '"') and end_ln > start_ln:
-                for ln in range(start_ln + 1, min(end_ln + 1, len(mask))):
+                for ln in range(start_ln + 1, min(end_excl, len(mask))):
                     mask[ln] = True
             elif tok.style is None and end_ln > start_ln:
-                for ln in range(start_ln + 1, min(end_ln + 1, len(mask))):
+                for ln in range(start_ln + 1, min(end_excl, len(mask))):
                     mask[ln] = True
     return mask
 
@@ -463,7 +466,7 @@ jobs:
 
         tagged_job = MINIMAL_VALID_WF.replace(
             "  check:\n",
-            "  prep:\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:\n      - name: The engine's \"quoted\" steps\n        run: echo ok\n  # hygiene-allow-write: publishes release artifact\n  check:\n",
+            "  prep:\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:\n      - name: The engine's \"quoted\" steps\n        run: |\n          echo prep\n  # hygiene-allow-write: publishes release artifact\n  check:\n",
         ).replace(
             "    timeout-minutes: 15",
             "    permissions:\n      contents: write\n    timeout-minutes: 15",
