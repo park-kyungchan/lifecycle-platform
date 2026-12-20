@@ -11545,10 +11545,10 @@ fn archive_scripts_bundle_installs_before_units_on_forward_current_and_rollback(
     w.unit(
         [2],
         "ap-disk-auto-prune.service",
-        "[Service]\nExecStart=/usr/bin/python3 -I -B /usr/local/lib/agent-platform/archive/ap-disk-auto-prune --dry-run\n",
+        "[Service]\nExecStart=/usr/bin/python3 -I -B /usr/local/lib/agent-platform/archive/current/ap-disk-auto-prune --dry-run\n",
     );
 
-    // 1. Forward install: bundle is written atomically BEFORE units() inspects deploy/.
+    // 1. Forward install: commit-scoped rev dir + atomic `current` symlink BEFORE units().
     let (v, exit) = w.run();
     assert_eq!((exit, end(&v)), (0, ("installed", "")), "{v}");
     let rows = v["archive_scripts"].as_array().unwrap();
@@ -11560,21 +11560,28 @@ fn archive_scripts_bundle_installs_before_units_on_forward_current_and_rollback(
         assert_eq!(rows[i]["name"], *name, "{v}");
         assert_eq!(rows[i]["result"], "written", "{v}");
     }
-    let archive_dir = std::path::PathBuf::from(w.p("lib")).join("archive");
+    let archive_root = std::path::PathBuf::from(w.p("lib")).join("archive");
+    let current_link = archive_root.join("current");
+    let link_2 = std::fs::read_link(&current_link).unwrap();
+    let link_2_str = link_2.to_str().unwrap().to_owned();
+    assert!(
+        link_2_str.starts_with(&format!("rev-{}-", &c(2)[..12])),
+        "unexpected rev dir for commit 2: {link_2_str}"
+    );
     assert_eq!(
-        std::fs::read_to_string(archive_dir.join("ap-disk-auto-prune")).unwrap(),
+        std::fs::read_to_string(current_link.join("ap-disk-auto-prune")).unwrap(),
         "#!/usr/bin/env python3\n# new prune\n"
     );
     assert_eq!(
-        std::fs::read_to_string(archive_dir.join("ap-archive")).unwrap(),
+        std::fs::read_to_string(current_link.join("ap-archive")).unwrap(),
         "#!/usr/bin/env python3\n# new archive\n"
     );
     assert_eq!(
-        std::fs::read_to_string(archive_dir.join("ap_storage_denylist.py")).unwrap(),
+        std::fs::read_to_string(current_link.join("ap_storage_denylist.py")).unwrap(),
         "# new denylist\n"
     );
     assert_eq!(
-        std::fs::metadata(archive_dir.join("ap-disk-auto-prune"))
+        std::fs::metadata(current_link.join("ap-disk-auto-prune"))
             .unwrap()
             .permissions()
             .mode()
@@ -11582,7 +11589,7 @@ fn archive_scripts_bundle_installs_before_units_on_forward_current_and_rollback(
         0o755
     );
     assert_eq!(
-        std::fs::metadata(archive_dir.join("ap-archive"))
+        std::fs::metadata(current_link.join("ap-archive"))
             .unwrap()
             .permissions()
             .mode()
@@ -11590,7 +11597,7 @@ fn archive_scripts_bundle_installs_before_units_on_forward_current_and_rollback(
         0o755
     );
     assert_eq!(
-        std::fs::metadata(archive_dir.join("ap_storage_denylist.py"))
+        std::fs::metadata(current_link.join("ap_storage_denylist.py"))
             .unwrap()
             .permissions()
             .mode()
@@ -11629,22 +11636,21 @@ fn archive_scripts_bundle_installs_before_units_on_forward_current_and_rollback(
         assert_eq!(row["result"], "same", "{v2}");
     }
 
-    // 3. Hand-edited host file is preserved (`host_differs`) while siblings stay `same`.
-    std::fs::write(archive_dir.join("ap_storage_denylist.py"), "# hand edit\n").unwrap();
+    // 3. Hand-edited host file preserves whole bundle (`host_differs`, zero partial swap).
+    std::fs::write(current_link.join("ap_storage_denylist.py"), "# hand edit\n").unwrap();
     let (v3, exit3) = w.run();
     assert_eq!((exit3, end(&v3)), (0, ("current", "")), "{v3}");
-    let r3 = v3["archive_scripts"].as_array().unwrap();
-    assert_eq!(r3[0]["result"], "same", "{v3}");
-    assert_eq!(r3[1]["result"], "same", "{v3}");
-    assert_eq!(r3[2]["result"], "host_differs", "{v3}");
+    for row in v3["archive_scripts"].as_array().unwrap() {
+        assert_eq!(row["result"], "host_differs", "{v3}");
+    }
     assert_eq!(
-        std::fs::read_to_string(archive_dir.join("ap_storage_denylist.py")).unwrap(),
+        std::fs::read_to_string(current_link.join("ap_storage_denylist.py")).unwrap(),
         "# hand edit\n"
     );
 
-    // Restore clean copy so rollback cleanly restores commit 0's bundle before units().
+    // 4. Restore clean copy so rollback atomically flips `current` -> commit 0 BEFORE units().
     std::fs::write(
-        archive_dir.join("ap_storage_denylist.py"),
+        current_link.join("ap_storage_denylist.py"),
         "# new denylist\n",
     )
     .unwrap();
@@ -11654,18 +11660,27 @@ fn archive_scripts_bundle_installs_before_units_on_forward_current_and_rollback(
     for row in v4["archive_scripts"].as_array().unwrap() {
         assert_eq!(row["result"], "written", "{v4}");
     }
+    let link_0 = std::fs::read_link(&current_link).unwrap();
+    let link_0_str = link_0.to_str().unwrap().to_owned();
+    assert!(
+        link_0_str.starts_with(&format!("rev-{}-", &c(0)[..12])),
+        "unexpected rev dir for commit 0: {link_0_str}"
+    );
+    assert_ne!(link_0_str, link_2_str);
     assert_eq!(
-        std::fs::read_to_string(archive_dir.join("ap-disk-auto-prune")).unwrap(),
+        std::fs::read_to_string(current_link.join("ap-disk-auto-prune")).unwrap(),
         "#!/usr/bin/env python3\n# old prune\n"
     );
     assert_eq!(
-        std::fs::read_to_string(archive_dir.join("ap-archive")).unwrap(),
+        std::fs::read_to_string(current_link.join("ap-archive")).unwrap(),
         "#!/usr/bin/env python3\n# old archive\n"
     );
     assert_eq!(
-        std::fs::read_to_string(archive_dir.join("ap_storage_denylist.py")).unwrap(),
+        std::fs::read_to_string(current_link.join("ap_storage_denylist.py")).unwrap(),
         "# old denylist\n"
     );
+    // Prior rev-2 dir stays retained for any in-flight runner.
+    assert!(archive_root.join(&link_2_str).is_dir());
     let rb_calls = &w.calls[calls_before_rb..];
     let rb_archive_show = rb_calls
         .iter()
@@ -11691,7 +11706,216 @@ fn archive_scripts_bundle_installs_before_units_on_forward_current_and_rollback(
 }
 
 #[test]
-fn ap_disk_auto_prune_service_uses_installed_archive_bundle_and_keeps_dry_run() {
+fn archive_scripts_failures_gate_units_and_report_explicit_failure() {
+    let unit_body = "[Service]\nExecStart=/usr/bin/python3 -I -B /usr/local/lib/agent-platform/archive/current/ap-disk-auto-prune --dry-run\n";
+
+    // 1. `ls-tree` failure records explicit `failed` rows (never omitted) and holds back service.
+    let mut w = W::new();
+    w.scripts_fail = true;
+    w.unit([2], "ap-disk-auto-prune.service", unit_body);
+    let (v, exit) = w.run();
+    assert_eq!(exit, 0, "{v}");
+    assert_eq!(v["code"], "units_failed", "{v}");
+    let rows = v["archive_scripts"].as_array().unwrap();
+    assert_eq!(rows.len(), 3, "{v}");
+    for row in rows {
+        assert_eq!(row["result"], "failed", "{v}");
+    }
+    let unit_row = v["units"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["name"] == "ap-disk-auto-prune.service")
+        .unwrap();
+    assert_eq!(unit_row["result"], "failed", "{v}");
+    assert!(!std::path::Path::new(&w.p("units/ap-disk-auto-prune.service")).exists());
+
+    // 2. Incomplete bundle (missing `ap_storage_denylist.py`) installs nothing and blocks service.
+    let mut w = W::new();
+    w.script(
+        [2],
+        "ap-disk-auto-prune",
+        "100755",
+        "#!/usr/bin/env python3\n",
+    );
+    w.script([2], "ap-archive", "100755", "#!/usr/bin/env python3\n");
+    w.unit([2], "ap-disk-auto-prune.service", unit_body);
+    let (v, exit) = w.run();
+    assert_eq!(exit, 0, "{v}");
+    assert_eq!(v["code"], "units_failed", "{v}");
+    let rows = v["archive_scripts"].as_array().unwrap();
+    assert_eq!(rows[0]["result"], "failed", "{v}");
+    assert_eq!(rows[1]["result"], "failed", "{v}");
+    assert_eq!(rows[2]["result"], "absent", "{v}");
+    assert!(!std::path::Path::new(&w.p("lib/archive/current")).exists());
+    assert!(!std::path::Path::new(&w.p("units/ap-disk-auto-prune.service")).exists());
+
+    // 3. Held AP_INSTALL_LOCK -> `busy`, leaves service undeployed (`units_failed`).
+    let mut w = W::new();
+    w.script(
+        [2],
+        "ap-disk-auto-prune",
+        "100755",
+        "#!/usr/bin/env python3\n",
+    );
+    w.script([2], "ap-archive", "100755", "#!/usr/bin/env python3\n");
+    w.script([2], "ap_storage_denylist.py", "100644", "# denylist\n");
+    w.unit([2], "ap-disk-auto-prune.service", unit_body);
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(w.p("install.lock"))
+        .unwrap();
+    rustix::fs::flock(&lock_file, rustix::fs::FlockOperation::LockExclusive).unwrap();
+    let (v, exit) = w.run();
+    drop(lock_file);
+    assert_eq!(exit, 0, "{v}");
+    assert_eq!(v["code"], "units_failed", "{v}");
+    for row in v["archive_scripts"].as_array().unwrap() {
+        assert_eq!(row["result"], "busy", "{v}");
+    }
+    assert!(!std::path::Path::new(&w.p("units/ap-disk-auto-prune.service")).exists());
+}
+
+#[test]
+fn ap_pass_reports_archive_scripts_incomplete_bundle_as_failed() {
+    const CASE: &str = "AP_TEST_ARCHIVE_SCRIPTS_PASS";
+    if let Ok(case) = std::env::var(CASE) {
+        let mut w = W::new();
+        w.invocation = Some("inv-arch-pass".into());
+        if case == "incomplete" {
+            w.script(
+                [2],
+                "ap-disk-auto-prune",
+                "100755",
+                "#!/usr/bin/env python3\n",
+            );
+            w.script([2], "ap-archive", "100755", "#!/usr/bin/env python3\n");
+        } else {
+            w.scripts_fail = true;
+        }
+        let (_v, exit) = w.run();
+        assert_eq!(exit, 0);
+        return;
+    }
+    let err_inc = run_pass_case(
+        "ap_pass_reports_archive_scripts_incomplete_bundle_as_failed",
+        CASE,
+        "incomplete",
+    );
+    let p_inc = parse_one_pass_line(&err_inc);
+    assert_eq!(
+        pass_member(&p_inc, "archive_scripts:ap_storage_denylist.py")["member_result"],
+        "failed",
+        "{p_inc}"
+    );
+    assert_eq!(
+        pass_member(&p_inc, "archive_scripts:ap_storage_denylist.py")["reason_code"],
+        "absent",
+        "{p_inc}"
+    );
+
+    let err_ls = run_pass_case(
+        "ap_pass_reports_archive_scripts_incomplete_bundle_as_failed",
+        CASE,
+        "ls_fail",
+    );
+    let p_ls = parse_one_pass_line(&err_ls);
+    assert_eq!(
+        pass_member(&p_ls, "archive_scripts:ap-disk-auto-prune")["member_result"],
+        "failed",
+        "{p_ls}"
+    );
+}
+
+#[test]
+fn archive_scripts_concurrent_runner_stays_pinned_across_atomic_symlink_flip() {
+    let mut w = W::new();
+    let prune_py = |ver: &str| {
+        concat!(
+            "#!/usr/bin/env python3\n",
+            "import importlib.machinery, importlib.util, os, sys, time\n",
+            "SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))\n",
+            "sys.path.insert(0, SCRIPT_DIR)\n",
+            "import ap_storage_denylist\n",
+            "ready, go = sys.argv[1], sys.argv[2]\n",
+            "with open(ready, 'w') as fh:\n",
+            "    fh.write('ok')\n",
+            "while not os.path.exists(go):\n",
+            "    time.sleep(0.01)\n",
+            "loader = importlib.machinery.SourceFileLoader('ap_archive_mod', os.path.join(SCRIPT_DIR, 'ap-archive'))\n",
+            "spec = importlib.util.spec_from_loader(loader.name, loader)\n",
+            "mod = importlib.util.module_from_spec(spec)\n",
+            "loader.exec_module(mod)\n",
+            "print(f'__VER__:{ap_storage_denylist.VER}:{mod.VER}')\n",
+        )
+        .replace("__VER__", ver)
+    };
+    w.script(0..=1, "ap-disk-auto-prune", "100755", &prune_py("v1"));
+    w.script(0..=1, "ap-archive", "100755", "VER = 'v1'\n");
+    w.script(0..=1, "ap_storage_denylist.py", "100644", "VER = 'v1'\n");
+    w.script([2], "ap-disk-auto-prune", "100755", &prune_py("v2"));
+    w.script([2], "ap-archive", "100755", "VER = 'v2'\n");
+    w.script([2], "ap_storage_denylist.py", "100644", "VER = 'v2'\n");
+
+    // Deploy commit 2 (v2), then roll back to commit 0 (v1) so v1 is live first.
+    let (v, exit) = w.run();
+    assert_eq!((exit, end(&v)), (0, ("installed", "")), "{v}");
+    let (v_rb, exit_rb) = rolls(&mut w);
+    assert_eq!((exit_rb, end(&v_rb)), (0, ("installed", "")), "{v_rb}");
+
+    let entry_script = w.p("lib/archive/current/ap-disk-auto-prune");
+    let ready_flag = w.p("runner.ready");
+    let go_flag = w.p("runner.go");
+    let child = std::process::Command::new("python3")
+        .args(["-I", "-B", &entry_script, &ready_flag, &go_flag])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    for _ in 0..200 {
+        if std::path::Path::new(&ready_flag).exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        std::path::Path::new(&ready_flag).exists(),
+        "in-flight runner failed to start"
+    );
+
+    // Atomically flip `current` from v1 to v2 while the v1 runner is mid-execution!
+    let (v_fwd, exit_fwd) = w.run();
+    assert_eq!((exit_fwd, end(&v_fwd)), (0, ("installed", "")), "{v_fwd}");
+
+    // Release the in-flight runner to dynamically load `ap-archive`.
+    std::fs::write(&go_flag, "go").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "in-flight runner failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "v1:v1:v1");
+
+    // A fresh invocation after the flip sees v2 across all 3 files.
+    let ready2 = w.p("runner2.ready");
+    let out2 = std::process::Command::new("python3")
+        .args(["-I", "-B", &entry_script, &ready2, &go_flag])
+        .output()
+        .unwrap();
+    assert!(
+        out2.status.success(),
+        "post-flip runner failed: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out2.stdout).trim(), "v2:v2:v2");
+}
+
+#[test]
+fn ap_disk_auto_prune_service_keeps_dry_run() {
     let unit = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../deploy/ap-disk-auto-prune.service"
@@ -11701,9 +11925,9 @@ fn ap_disk_auto_prune_service_uses_installed_archive_bundle_and_keeps_dry_run() 
         .lines()
         .find(|l| l.starts_with("ExecStart="))
         .expect("ExecStart= must be present");
-    assert_eq!(
-        exec,
-        "ExecStart=/usr/bin/python3 -I -B /usr/local/lib/agent-platform/archive/ap-disk-auto-prune --dry-run"
+    assert!(
+        exec.ends_with(" --dry-run"),
+        "ap-disk-auto-prune.service must keep --dry-run: {exec}"
     );
 }
 
