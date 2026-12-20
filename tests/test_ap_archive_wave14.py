@@ -473,9 +473,11 @@ class ApArchiveWave14Tests(unittest.TestCase):
                 # Set mtime to RIGHT NOW to verify filename UTC overrides mtime (SF-R2-2)
                 future_ts = now.timestamp()
                 os.utime(p, (future_ts, future_ts))
-        # S4: future-dated filename must NOT steal a newest-12 keep slot!
-        fut = now + datetime.timedelta(hours=2)
-        (dumps / f"ap-pg-hot-{fut.strftime('%Y%m%dT%H%M%SZ')}.dump").write_bytes(b"FUTURE")
+        # S4: future-dated filenames must NOT steal newest-12 keep slots!
+        # Two future files would push h=13 (26h > 24h) into candidates if not excluded.
+        for fh in (2, 4):
+            fut = now + datetime.timedelta(hours=fh)
+            (dumps / f"ap-pg-hot-{fut.strftime('%Y%m%dT%H%M%SZ')}.dump").write_bytes(b"FUTURE")
         # Daily dump + .tmp must be ignored
         (dumps / "ap-pg-20261215T000000Z.dump").write_bytes(b"DAILY")
         (dumps / "ap-pg-hot-20261210T000000Z.dump.tmp").write_bytes(b"TMP")
@@ -489,6 +491,20 @@ class ApArchiveWave14Tests(unittest.TestCase):
         rec = self._run_upload_releasing_lock("pg-hot-dumps-old", now)
         self.assertEqual(rec["state"], "verified")
         self.assertEqual(rec["files"], 4)
+
+        # S4 distinguishing fixture: 11 recent (2h..22h) + 5 old (26h..34h) + 2 future (+2h, +4h).
+        # With S4 (future excluded): keep-12 holds 11 recent + 1 old -> 4 selected.
+        # Without S4 (future included): keep-12 holds 2 future + 10 recent -> 5 selected!
+        dumps_s4 = self.tmp / "dumps-s4"
+        dumps_s4.mkdir(mode=0o700)
+        os.environ["AP_ARCHIVE_PG_DUMPS"] = str(dumps_s4)
+        for h in list(range(2, 24, 2)) + [26, 28, 30, 32, 34]:
+            ts = now - datetime.timedelta(hours=h)
+            (dumps_s4 / f"ap-pg-hot-{ts.strftime('%Y%m%dT%H%M%SZ')}.dump").write_bytes(b"S4")
+        for fh in (2, 4):
+            fut = now + datetime.timedelta(hours=fh)
+            (dumps_s4 / f"ap-pg-hot-{fut.strftime('%Y%m%dT%H%M%SZ')}.dump").write_bytes(b"FUT")
+        self.assertEqual(self.mod.do_plan("pg-hot-dumps-old", now)["files"], 4)
 
         # MF-5 counterexample (a): 16 files 1h apart (outside newest 12, ALL < 24h) -> expect 0!
         dumps_a = self.tmp / "dumps-mf5a"

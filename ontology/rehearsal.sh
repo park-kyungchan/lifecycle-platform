@@ -1134,7 +1134,7 @@ def before_57(s):
 
 
 def before_58(s):
-    out = copy.deepcopy(s)
+    out = json.loads(json.dumps(s))
     out["version"] = 57
     out["value_types"]["archive_class_kind"]["enum"] = [
         v for v in out["value_types"]["archive_class_kind"]["enum"]
