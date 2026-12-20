@@ -1344,31 +1344,36 @@ rollback)
   rm -rf -- "$stage"; mkdir -p -- "$stage"
   trap 'rm -rf -- "$stage" "$rb_tmp"' EXIT
   tar -C "$stage" -xpf "$tarball" --exclude='.backup-contract-version' --exclude='.backup-requires-hooks'
-  # Snapshot pre-rollback state covering BOTH currently configured dirs AND every dir/path in $tarball.symlinks (W11-R4-S3).
+  # Snapshot pre-rollback state covering BOTH currently configured dirs AND every exact path/dir in $tarball.symlinks
+  # using NUL-delimited JSON extraction so leading/trailing tabs or whitespace are preserved verbatim (W11-R4-S3).
   if [ -f "$tarball.symlinks" ]; then
     rb_snap_names=("${skill_names[@]:-}")
     rb_snap_dirs=("${managed_skill_dirs[@]:-}")
-    if ! rb_meta=$(python3 -I -B -c '
+    rb_meta_file="$rb_tmp/rb-meta.nul"
+    if ! python3 -I -B -c '
 import json, os, sys
 d = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+out = sys.stdout.buffer
 for md in d.get("managed_dirs", []):
     if isinstance(md, str) and md:
-        print("D\t" + md)
+        out.write(b"D" + md.encode("utf-8") + b"\0")
 for e in d.get("entries", []):
     if isinstance(e, dict) and isinstance(e.get("path"), str):
-        print("D\t" + os.path.dirname(e["path"]))
-        print("N\t" + os.path.basename(e["path"]))
-' "$tarball.symlinks"); then
+        out.write(b"D" + os.path.dirname(e["path"]).encode("utf-8") + b"\0")
+        out.write(b"N" + os.path.basename(e["path"]).encode("utf-8") + b"\0")
+' "$tarball.symlinks" > "$rb_meta_file"; then
       refuse "symlinks_snapshot_unreadable_in_rollback"
     fi
-    while IFS=$'\t' read -r _kind _val; do
-      [ -n "$_val" ] || continue
+    while IFS= read -r -d '' _item; do
+      [ -n "$_item" ] || continue
+      _kind=${_item:0:1}
+      _val=${_item:1}
       if [ "$_kind" = "D" ]; then
         rb_snap_dirs+=("$_val")
       elif [ "$_kind" = "N" ]; then
         rb_snap_names+=("$_val")
       fi
-    done <<< "$rb_meta"
+    done < "$rb_meta_file"
     symlinks_tool backup "$rb_tmp/pre.symlinks" "$DST/skills/" "${rb_snap_names[@]:-}" -- "${rb_snap_dirs[@]:-}"
   fi
   if [ -f "$tarball.hooks" ]; then
