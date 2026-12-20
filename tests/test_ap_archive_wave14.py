@@ -145,6 +145,26 @@ class ApArchiveWave14Tests(unittest.TestCase):
         self.mod._GETEUID_FN = lambda: 0
         self.mod._READ_MOUNTINFO_FN = lambda: HEALTHY_MOUNTINFO
         self.mod._READLINK_NS_FN = lambda _p: "pid:[4026531836]"
+        self.mod._LIST_PROC_PIDS_FN = lambda: []
+        self.mod._LIST_PROC_FDS_FN = None
+        self.mod._STAT_PROC_ENTRY_FN = None
+        self.mod._LIST_MAP_FILES_FN = None
+        self.mod._READ_MAPS_FN = None
+
+    def _run_upload_releasing_lock(self, cls, now):
+        """Run in-process `do_upload` while releasing its `State` lock afterward (preserving F3 in prod!)."""
+        held_states = []
+        orig_lock = self.mod.State.lock
+        def tracked_lock(state_self):
+            orig_lock(state_self)
+            held_states.append(state_self)
+        self.mod.State.lock = tracked_lock
+        try:
+            return self.mod.do_upload(cls, now)
+        finally:
+            self.mod.State.lock = orig_lock
+            for s in held_states:
+                s.unlock()
 
     def _build_ont_v2(self):
         v2 = self.tmp / "ont-v2"
@@ -224,14 +244,13 @@ class ApArchiveWave14Tests(unittest.TestCase):
         self.assertEqual(plan["bytes"], expected_bytes)
 
         seen_ont, uploaded_objs, _ = self._setup_fake_upload()
-        rec = self.mod.do_upload("ont-v2-frozen", now)
+        rec = self._run_upload_releasing_lock("ont-v2-frozen", now)
         self.assertEqual(rec["state"], "verified")
         self.assertEqual(rec["class"], "ont-v2-frozen")
         self.assertEqual(rec["files"], 3)
         self.assertEqual(len(uploaded_objs), 1)
         self.assertGreaterEqual(len(seen_ont), 3)
         # Ensure zero Academy or work-install.sqlite leaked into tar manifest
-        manifest_raw = self.mod.State().read_manifest(rec["id"]) if hasattr(self.mod.State(), "read_manifest") else None
         mp = self.state_dir / f"{rec['id']}.manifest.gz"
         import gzip
         manifest_text = gzip.decompress(mp.read_bytes()).decode("utf-8")
@@ -247,7 +266,7 @@ class ApArchiveWave14Tests(unittest.TestCase):
 
         # W14-T22: Repeat upload short-circuits via _dedup_match (0 B uploaded)
         with self.assertRaises(self.mod.Stop) as ctx:
-            self.mod.do_upload("ont-v2-frozen", now)
+            self._run_upload_releasing_lock("ont-v2-frozen", now)
         self.assertEqual(ctx.exception.exit_code, 0)
         self.assertEqual(ctx.exception.line.get("reason"), "manifest_already_verified")
         self.assertEqual(len(uploaded_objs), 1)
@@ -296,13 +315,23 @@ class ApArchiveWave14Tests(unittest.TestCase):
             self.mod.do_plan("ont-v2-frozen", now)
         self.assertEqual(ctx.exception.code, "frozen_preconditions_unmet")
 
-        # Active service refuses
+        # Active service (active and failed) refuses
+        self.mod._SYSTEMCTL_SHOW_FN = lambda u: {"LoadState": "loaded", "ActiveState": "active" if u.endswith(".service") else "inactive"}
+        with self.assertRaises(self.mod.Stop) as ctx:
+            self.mod.do_plan("ont-v2-frozen", now)
+        self.assertEqual(ctx.exception.code, "frozen_preconditions_unmet")
         self.mod._SYSTEMCTL_SHOW_FN = lambda u: {"LoadState": "loaded", "ActiveState": "failed" if u.endswith(".service") else "inactive"}
         with self.assertRaises(self.mod.Stop) as ctx:
             self.mod.do_plan("ont-v2-frozen", now)
         self.assertEqual(ctx.exception.code, "frozen_preconditions_unmet")
 
-        # not-found accepted
+        # F1: LoadState=not-found with ActiveState=active (deleted running unit) MUST refuse!
+        self.mod._SYSTEMCTL_SHOW_FN = lambda _u: {"LoadState": "not-found", "ActiveState": "active"}
+        with self.assertRaises(self.mod.Stop) as ctx:
+            self.mod.do_plan("ont-v2-frozen", now)
+        self.assertEqual(ctx.exception.code, "frozen_preconditions_unmet")
+
+        # not-found + inactive accepted
         self.mod._SYSTEMCTL_SHOW_FN = lambda _u: {"LoadState": "not-found", "ActiveState": "inactive"}
         self.assertEqual(self.mod.do_plan("ont-v2-frozen", now)["files"], 3)
 
@@ -337,22 +366,31 @@ class ApArchiveWave14Tests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "proc_unreadable")
         self.mod._READLINK_NS_FN = lambda _p: "pid:[4026531836]"
 
-        # Fake pid holding work.sqlite-shm FD -> source_in_use
-        fake_pid = self.proc_dir / "99999"
-        (fake_pid / "fd").mkdir(parents=True)
-        (fake_pid / "map_files").mkdir(parents=True)
-        (fake_pid / "fd" / "3").symlink_to(v2 / "work.sqlite-shm")
+        # In-process proc DI (B1: Gate 5 never honors AP_ARCHIVE_PROC!)
+        self.mod._LIST_PROC_PIDS_FN = lambda: ["99999"]
+        self.mod._LIST_PROC_FDS_FN = lambda _pid: ["3"]
+        shm_st = os.lstat(v2 / "work.sqlite-shm")
+        work_st = os.lstat(v2 / "work.sqlite")
+        self.mod._STAT_PROC_ENTRY_FN = lambda p: shm_st if p.endswith("/fd/3") else work_st
+        # FD holding work.sqlite-shm -> source_in_use
         with self.assertRaises(self.mod.Stop) as ctx:
             self.mod.do_plan("ont-v2-frozen", now)
         self.assertEqual(ctx.exception.code, "source_in_use")
-        (fake_pid / "fd" / "3").unlink()
 
-        # map_files holding work.sqlite -> source_in_use
-        (fake_pid / "map_files" / "1000-2000").symlink_to(v2 / "work.sqlite")
+        # fd dir EACCES -> proc_unreadable
+        def raise_fd_eacces(_pid):
+            raise PermissionError(errno.EACCES, "denied")
+        self.mod._LIST_PROC_FDS_FN = raise_fd_eacces
+        with self.assertRaises(self.mod.Stop) as ctx:
+            self.mod.do_plan("ont-v2-frozen", now)
+        self.assertEqual(ctx.exception.code, "proc_unreadable")
+
+        # Clear FD match, test map_files holding work.sqlite -> source_in_use
+        self.mod._LIST_PROC_FDS_FN = lambda _pid: []
+        self.mod._LIST_MAP_FILES_FN = lambda _pid: ["1000-2000"]
         with self.assertRaises(self.mod.Stop) as ctx:
             self.mod.do_plan("ont-v2-frozen", now)
         self.assertEqual(ctx.exception.code, "source_in_use")
-        (fake_pid / "map_files" / "1000-2000").unlink()
 
         # MF-R2-4: EACCES on map_files MUST fail closed `proc_unreadable` (never fall back!)
         def raise_eacces(_pid):
@@ -363,7 +401,7 @@ class ApArchiveWave14Tests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "proc_unreadable")
 
         # MF-R2-4: ENOENT on map_files falls back to maps matching on inode ONLY (even with different dev!)
-        work_ino = os.lstat(v2 / "work.sqlite").st_ino
+        work_ino = work_st.st_ino
         def raise_enoent(_pid):
             raise FileNotFoundError(errno.ENOENT, "missing")
         self.mod._LIST_MAP_FILES_FN = raise_enoent
@@ -371,6 +409,17 @@ class ApArchiveWave14Tests(unittest.TestCase):
         with self.assertRaises(self.mod.Stop) as ctx:
             self.mod.do_plan("ont-v2-frozen", now)
         self.assertEqual(ctx.exception.code, "source_in_use")
+
+        # ENOENT on map_files followed by EACCES on maps -> proc_unreadable
+        def raise_maps_eacces(_pid):
+            raise PermissionError(errno.EACCES, "denied")
+        self.mod._READ_MAPS_FN = raise_maps_eacces
+        with self.assertRaises(self.mod.Stop) as ctx:
+            self.mod.do_plan("ont-v2-frozen", now)
+        self.assertEqual(ctx.exception.code, "proc_unreadable")
+        self.mod._LIST_PROC_PIDS_FN = lambda: []
+        self.mod._LIST_PROC_FDS_FN = None
+        self.mod._STAT_PROC_ENTRY_FN = None
         self.mod._LIST_MAP_FILES_FN = None
         self.mod._READ_MAPS_FN = None
 
@@ -405,16 +454,16 @@ class ApArchiveWave14Tests(unittest.TestCase):
             return True, "0" * 32, 10, None
         self.mod.stream = tamper_stream
         with self.assertRaises(self.mod.Stop) as ctx:
-            self.mod.do_upload("ont-v2-frozen", now)
+            self._run_upload_releasing_lock("ont-v2-frozen", now)
         self.assertEqual(ctx.exception.code, "source_changed")
 
-    # W14-T10 & SF-R2-2: pg-hot-dumps-old filename-UTC ranking & >24h cutoff ignoring skewed mtime
+    # W14-T10 & SF-R2-2 & MF-5 & S4: filename-UTC ranking, distinguishing counterexamples, and future-date exclusion
     def test_w14_t10_pg_hot_dumps_filename_utc_selection(self):
         dumps = self.tmp / "dumps"
         dumps.mkdir(mode=0o700)
         os.environ["AP_ARCHIVE_PG_DUMPS"] = str(dumps)
         now = datetime.datetime(2026, 12, 20, 4, 0, 0, tzinfo=datetime.timezone.utc)
-        # 12 newest (<24h), 2 older (<24h), 2 older (>24h) — skew mtime on oldest to future!
+        # 16 files 2h apart (2h..32h ago): 12 newest (2h..24h <=24h), 4 outside newest 12 & >24h (26h..32h)
         for h in range(1, 17):
             ts = now - datetime.timedelta(hours=h * 2)  # 2h..32h ago
             name = f"ap-pg-hot-{ts.strftime('%Y%m%dT%H%M%SZ')}.dump"
@@ -424,20 +473,40 @@ class ApArchiveWave14Tests(unittest.TestCase):
                 # Set mtime to RIGHT NOW to verify filename UTC overrides mtime (SF-R2-2)
                 future_ts = now.timestamp()
                 os.utime(p, (future_ts, future_ts))
+        # S4: future-dated filename must NOT steal a newest-12 keep slot!
+        fut = now + datetime.timedelta(hours=2)
+        (dumps / f"ap-pg-hot-{fut.strftime('%Y%m%dT%H%M%SZ')}.dump").write_bytes(b"FUTURE")
         # Daily dump + .tmp must be ignored
         (dumps / "ap-pg-20261215T000000Z.dump").write_bytes(b"DAILY")
         (dumps / "ap-pg-hot-20261210T000000Z.dump.tmp").write_bytes(b"TMP")
 
         plan = self.mod.do_plan("pg-hot-dumps-old", now)
         self.assertEqual(plan["class"], "pg-hot-dumps-old")
-        # h=13 (26h), h=14 (28h), h=15 (30h), h=16 (32h) are beyond newest 12 AND >24h!
         self.assertEqual(plan["files"], 4)
         self.assertEqual(plan["bytes"], 4 * len(b"HOTDATA"))
 
         self._setup_fake_upload()
-        rec = self.mod.do_upload("pg-hot-dumps-old", now)
+        rec = self._run_upload_releasing_lock("pg-hot-dumps-old", now)
         self.assertEqual(rec["state"], "verified")
         self.assertEqual(rec["files"], 4)
+
+        # MF-5 counterexample (a): 16 files 1h apart (outside newest 12, ALL < 24h) -> expect 0!
+        dumps_a = self.tmp / "dumps-mf5a"
+        dumps_a.mkdir(mode=0o700)
+        os.environ["AP_ARCHIVE_PG_DUMPS"] = str(dumps_a)
+        for h in range(1, 17):
+            ts = now - datetime.timedelta(hours=h)
+            (dumps_a / f"ap-pg-hot-{ts.strftime('%Y%m%dT%H%M%SZ')}.dump").write_bytes(b"A")
+        self.assertEqual(self.mod.do_plan("pg-hot-dumps-old", now)["files"], 0)
+
+        # MF-5 counterexample (b): 10 files ALL > 24h (all inside newest 12) -> expect 0!
+        dumps_b = self.tmp / "dumps-mf5b"
+        dumps_b.mkdir(mode=0o700)
+        os.environ["AP_ARCHIVE_PG_DUMPS"] = str(dumps_b)
+        for h in range(30, 40):
+            ts = now - datetime.timedelta(hours=h)
+            (dumps_b / f"ap-pg-hot-{ts.strftime('%Y%m%dT%H%M%SZ')}.dump").write_bytes(b"B")
+        self.assertEqual(self.mod.do_plan("pg-hot-dumps-old", now)["files"], 0)
 
     # W14-T11: .dump-hot.lock read-only plan (never O_CREAT), isolation from .dump-daily.lock, 5.0s budget
     def test_w14_t11_pg_hot_lock_isolation_and_budget(self):
@@ -511,14 +580,14 @@ class ApArchiveWave14Tests(unittest.TestCase):
             listing_state.append({"Name": name, "ID": "rot-1", "Size": len(data), "Hashes": {"md5": md5}})
             return True, md5, len(data), None
         self.mod.stream = rot_stream
-        rec = self.mod.do_upload("pg-hot-dumps-old", now)
+        rec = self._run_upload_releasing_lock("pg-hot-dumps-old", now)
         self.assertEqual(rec["state"], "verified")
         self.assertTrue(rec.get("rotated_during_stream"))
         for call in seen_ont:
             self.assertNotIn("rotated_during_stream", call["parameters"])
             self.assertNotIn("stable_stream", call["parameters"])
 
-    # W14-T13 & W14-T14 (MF-R2-1 & MF-R2-2): S1 FD mount identity in plan + symlinked root -> mount_root_unverified
+    # W14-T13 & W14-T14 (MF-R2-1, MF-R2-2, B3, MF-2): S1 FD mount identity in BOTH plan and upload
     def test_w14_t13_t14_s1_mount_checks_in_plan_and_upload(self):
         v2 = self._build_ont_v2()
         now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
@@ -526,6 +595,12 @@ class ApArchiveWave14Tests(unittest.TestCase):
         sym_v2 = self.tmp / "sym-v2"
         sym_v2.symlink_to(v2)
         os.environ["AP_ARCHIVE_ONT_V2"] = str(sym_v2)
+        with self.assertRaises(self.mod.Stop) as ctx:
+            self.mod.do_plan("ont-v2-frozen", now)
+        self.assertEqual(ctx.exception.code, "mount_root_unverified")
+
+        # B3: Symlinked ancestor above ont-v2 root -> mount_root_unverified
+        os.environ["AP_ARCHIVE_ONT_V2"] = str(sym_v2 / "backup")
         with self.assertRaises(self.mod.Stop) as ctx:
             self.mod.do_plan("ont-v2-frozen", now)
         self.assertEqual(ctx.exception.code, "mount_root_unverified")
@@ -537,15 +612,30 @@ class ApArchiveWave14Tests(unittest.TestCase):
             self.mod.do_plan("ont-v2-frozen", now)
         self.assertEqual(ctx.exception.code, "mount_root_unverified")
 
-        # Nested mountpoint mismatch in plan (MF-R2-1) -> mount_boundary_crossed
-        call_n = {"n": 0}
-        def mismatch_mnt(_fd):
-            call_n["n"] += 1
-            # First call is root dir FD inside select_ont_v2_frozen; subsequent calls include file FDs
-            return 100 if call_n["n"] <= 2 else 999
-        self.mod._FD_MOUNT_ID_FN = mismatch_mnt
+        # MF-R2-1 & MF-2: Root-vs-file FD aware mismatch in BOTH plan AND upload!
+        import stat as _stat
+        def root_vs_file_mnt(fd):
+            st = os.fstat(fd)
+            return 100 if _stat.S_ISDIR(st.st_mode) else 999
+        self.mod._FD_MOUNT_ID_FN = root_vs_file_mnt
         with self.assertRaises(self.mod.Stop) as ctx:
             self.mod.do_plan("ont-v2-frozen", now)
+        self.assertEqual(ctx.exception.code, "mount_boundary_crossed")
+        self._setup_fake_upload()
+        with self.assertRaises(self.mod.Stop) as ctx:
+            self._run_upload_releasing_lock("ont-v2-frozen", now)
+        self.assertEqual(ctx.exception.code, "mount_boundary_crossed")
+
+        # MF-2: pg-hot-dumps-old upload path also enforces S1 FD mount identity
+        dumps = self.tmp / "dumps-s1"
+        dumps.mkdir(mode=0o700)
+        os.environ["AP_ARCHIVE_PG_DUMPS"] = str(dumps)
+        now_pg = datetime.datetime(2026, 12, 20, 4, 0, 0, tzinfo=datetime.timezone.utc)
+        for h in range(1, 14):
+            ts = now_pg - datetime.timedelta(hours=h * 3)
+            (dumps / f"ap-pg-hot-{ts.strftime('%Y%m%dT%H%M%SZ')}.dump").write_bytes(b"S1")
+        with self.assertRaises(self.mod.Stop) as ctx:
+            self._run_upload_releasing_lock("pg-hot-dumps-old", now_pg)
         self.assertEqual(ctx.exception.code, "mount_boundary_crossed")
         self.mod._FD_MOUNT_ID_FN = None
 
@@ -564,6 +654,11 @@ class ApArchiveWave14Tests(unittest.TestCase):
         subprocess.run(["git", "-C", str(wt), "config", "filter.my.dotted.name.required", "true"], check=True)
         (wt / "f.dat").write_text("changed\n")
 
+        # MF-3: same-size edit + bumped mtime forces git to run filter.clean (racy check bypassed)
+        (wt / "f.dat").write_text("HELLO\n")
+        bumped = time.time() + 10
+        os.utime(wt / "f.dat", (bumped, bumped))
+
         # git < 2.31 fails closed
         self.audit._GIT_VERSION_FN = lambda: (2, 30)
         rc, _, cfg_ok = self.audit._run_git(str(wt), ["status", "--porcelain=v2"])
@@ -578,10 +673,15 @@ class ApArchiveWave14Tests(unittest.TestCase):
         self.assertNotIn("GIT_DIR", env)
         self.assertNotIn("GIT_CONFIG_PARAMETERS", env)
         self.assertEqual(env["HOME"], "/nonexistent")
+        self.assertEqual(env["GIT_CONFIG_NOSYSTEM"], "1")
         self.assertEqual(env["GIT_CONFIG_GLOBAL"], "/dev/null")
         self.assertEqual(env["GIT_OPTIONAL_LOCKS"], "0")
         self.assertIn("GIT_CONFIG_COUNT", env)
         vals = {env[f"GIT_CONFIG_KEY_{i}"]: env[f"GIT_CONFIG_VALUE_{i}"] for i in range(int(env["GIT_CONFIG_COUNT"]))}
+        self.assertEqual(vals["core.fsmonitor"], "false")
+        self.assertEqual(vals["filter.my.dotted.name.process"], "")
+        self.assertEqual(vals["filter.my.dotted.name.clean"], "")
+        self.assertEqual(vals["filter.my.dotted.name.smudge"], "")
         self.assertEqual(vals["filter.my.dotted.name.required"], "false")
         self.assertEqual(vals["status.showUntrackedFiles"], "all")
 
@@ -666,17 +766,19 @@ class ApArchiveWave14Tests(unittest.TestCase):
         self.assertEqual(hst["status"], "degraded")
         self.assertEqual(hst["reconcile_degraded"], [{"class": "ont-v2-frozen", "remote_listing": "unavailable"}])
 
-    # W14-T17 (MF-R2-3): hook uses strict allowlist child env + audit 0-byte WAL & filename-UTC alignment
+    # W14-T17 (MF-R2-3, MF-1): exact allowlist child env + audit 0-byte WAL & filename-UTC alignment
     def test_w14_t17_hook_allowlist_child_env(self):
         os.environ["AP_ARCHIVE_ONT_V2"] = "/evil/v2"
         os.environ["AP_ARCHIVE_PG_DUMPS"] = "/evil/dumps"
         os.environ["GNUPGHOME"] = "/evil/gnupg"
+        os.environ["LD_PRELOAD"] = "/evil/preload.so"
+        os.environ["PYTHONPATH"] = "/evil/py"
         os.environ["AP_ARCHIVE_TEST_SENTINEL"] = "1"
         env = self.hook._child_env(str(self.cfg), str(self.state_dir))
-        self.assertNotIn("AP_ARCHIVE_ONT_V2", env)
-        self.assertNotIn("AP_ARCHIVE_PG_DUMPS", env)
-        self.assertNotIn("GNUPGHOME", env)
-        self.assertNotIn("AP_ARCHIVE_TEST_SENTINEL", env)
+        allowed_keys = {"PATH", "HOME", "TZ", "LANG", "LC_ALL", "AP_RCLONE_CONFIG", "RCLONE_CONFIG", "AP_BACKUP_CONFIG", "AP_ARCHIVE_STATE"}
+        self.assertTrue(set(env.keys()).issubset(allowed_keys), f"unexpected keys: {set(env.keys()) - allowed_keys}")
+        for forbidden in ("AP_ARCHIVE_PROC", "AP_ARCHIVE_RECORD", "AP_ARCHIVE_ONT_V2", "AP_ARCHIVE_PG_DUMPS", "GNUPGHOME", "LD_PRELOAD", "PYTHONPATH", "AP_ARCHIVE_TEST_SENTINEL"):
+            self.assertNotIn(forbidden, env)
         self.assertEqual(env["AP_BACKUP_CONFIG"], os.path.abspath(str(self.cfg)))
         self.assertEqual(env["AP_ARCHIVE_STATE"], os.path.abspath(str(self.state_dir)))
         self.assertEqual(len(self.hook.CLASSES), 10)
@@ -723,44 +825,64 @@ class ApArchiveWave14Tests(unittest.TestCase):
             err = json.loads(cp.stderr.strip())
             self.assertEqual(err["error"]["code"], "upload_only_class")
 
-        # Scoped deletion spy strictly under class root (SF-R2-1)
+        # MF-4: Scoped deletion spy strictly under class root resolving `dir_fd` + spying `builtins.open`
+        import builtins
         v2 = self._build_ont_v2()
         v2_str = str(v2)
         orig_unlink, orig_remove = os.unlink, os.remove
         orig_rename, orig_replace = os.rename, os.replace
         orig_rmdir, orig_rmtree = os.rmdir, shutil.rmtree
-        orig_trunc, orig_open = os.truncate, os.open
+        orig_trunc, orig_open, orig_bopen = os.truncate, os.open, builtins.open
         violations = []
 
-        def _is_under_root(p):
+        def _is_under_root(p, dir_fd=None):
+            if isinstance(p, int):
+                try:
+                    sp = os.readlink(f"/proc/self/fd/{p}")
+                except OSError:
+                    return False
+                return sp == v2_str or sp.startswith(v2_str + "/")
             try:
                 sp = os.fspath(p)
             except TypeError:
                 return False
+            if isinstance(sp, bytes):
+                sp = sp.decode("utf-8", "replace")
+            if dir_fd is not None and not os.path.isabs(sp):
+                try:
+                    base = os.readlink(f"/proc/self/fd/{dir_fd}")
+                    sp = os.path.normpath(os.path.join(base, sp))
+                except OSError:
+                    return True
             return sp == v2_str or sp.startswith(v2_str + "/")
 
-        os.unlink = lambda p, *a, **k: (violations.append(("unlink", p)) if _is_under_root(p) else None, orig_unlink(p, *a, **k))[1]
-        os.remove = lambda p, *a, **k: (violations.append(("remove", p)) if _is_under_root(p) else None, orig_remove(p, *a, **k))[1]
-        os.rename = lambda s, d, *a, **k: (violations.append(("rename", s, d)) if (_is_under_root(s) or _is_under_root(d)) else None, orig_rename(s, d, *a, **k))[1]
-        os.replace = lambda s, d, *a, **k: (violations.append(("replace", s, d)) if (_is_under_root(s) or _is_under_root(d)) else None, orig_replace(s, d, *a, **k))[1]
-        os.rmdir = lambda p, *a, **k: (violations.append(("rmdir", p)) if _is_under_root(p) else None, orig_rmdir(p, *a, **k))[1]
+        os.unlink = lambda p, *a, dir_fd=None, **k: (violations.append(("unlink", p, dir_fd)) if _is_under_root(p, dir_fd) else None, orig_unlink(p, *a, dir_fd=dir_fd, **k))[1]
+        os.remove = lambda p, *a, dir_fd=None, **k: (violations.append(("remove", p, dir_fd)) if _is_under_root(p, dir_fd) else None, orig_remove(p, *a, dir_fd=dir_fd, **k))[1]
+        os.rename = lambda s, d, *a, src_dir_fd=None, dst_dir_fd=None, **k: (violations.append(("rename", s, d)) if (_is_under_root(s, src_dir_fd) or _is_under_root(d, dst_dir_fd)) else None, orig_rename(s, d, *a, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd, **k))[1]
+        os.replace = lambda s, d, *a, src_dir_fd=None, dst_dir_fd=None, **k: (violations.append(("replace", s, d)) if (_is_under_root(s, src_dir_fd) or _is_under_root(d, dst_dir_fd)) else None, orig_replace(s, d, *a, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd, **k))[1]
+        os.rmdir = lambda p, *a, dir_fd=None, **k: (violations.append(("rmdir", p, dir_fd)) if _is_under_root(p, dir_fd) else None, orig_rmdir(p, *a, dir_fd=dir_fd, **k))[1]
         shutil.rmtree = lambda p, *a, **k: (violations.append(("rmtree", p)) if _is_under_root(p) else None, orig_rmtree(p, *a, **k))[1]
         os.truncate = lambda p, *a, **k: (violations.append(("truncate", p)) if _is_under_root(p) else None, orig_trunc(p, *a, **k))[1]
-        def spy_open(p, flags, *a, **k):
-            if _is_under_root(p) and (flags & (os.O_WRONLY | os.O_RDWR | os.O_TRUNC | os.O_CREAT)):
-                violations.append(("open_write", p, flags))
-            return orig_open(p, flags, *a, **k)
+        def spy_open(p, flags, *a, dir_fd=None, **k):
+            if _is_under_root(p, dir_fd) and (flags & (os.O_WRONLY | os.O_RDWR | os.O_TRUNC | os.O_CREAT)):
+                violations.append(("open_write", p, flags, dir_fd))
+            return orig_open(p, flags, *a, dir_fd=dir_fd, **k)
+        def spy_bopen(file, mode="r", *a, **k):
+            if any(ch in mode for ch in ("w", "a", "+", "x")) and _is_under_root(file):
+                violations.append(("bopen_write", file, mode))
+            return orig_bopen(file, mode, *a, **k)
         os.open = spy_open
+        builtins.open = spy_bopen
         try:
             now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
             self._setup_fake_upload()
             self.mod.do_plan("ont-v2-frozen", now)
-            self.mod.do_upload("ont-v2-frozen", now)
+            self._run_upload_releasing_lock("ont-v2-frozen", now)
         finally:
             os.unlink, os.remove = orig_unlink, orig_remove
             os.rename, os.replace = orig_rename, orig_replace
             os.rmdir, shutil.rmtree = orig_rmdir, orig_rmtree
-            os.truncate, os.open = orig_trunc, orig_open
+            os.truncate, os.open, builtins.open = orig_trunc, orig_open, orig_bopen
         self.assertEqual(violations, [], f"unexpected mutations under class root: {violations}")
 
     # W14-T21 (SF-R2-7): exact literal ALLOWED_ERROR_CODES check (excludes protected_git_config_unverified)

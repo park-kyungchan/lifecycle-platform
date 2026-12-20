@@ -98,6 +98,9 @@ _GETEUID_FN = None
 _READ_MOUNTINFO_FN = None
 _READLINK_NS_FN = None
 _FD_MOUNT_ID_FN = None
+_LIST_PROC_PIDS_FN = None
+_LIST_PROC_FDS_FN = None
+_STAT_PROC_ENTRY_FN = None
 _LIST_MAP_FILES_FN = None
 _READ_MAPS_FN = None
 PROTECTED_TASK_DIRS = frozenset({"edu-lessons"})
@@ -404,19 +407,46 @@ def _class_roots(cls):
     raise refuse("unknown_class")
 
 
+def _open_dir_chain_nofollow(abs_path, allow_missing=False):
+    """Walk every component from `/` using `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`.
+    Prevents ancestor-directory symlink bypass (B3). Returns open `dir_fd` (or `None` if `allow_missing`
+    and a component is genuinely absent); raises `refuse("mount_root_unverified")` on any symlink/error."""
+    if not abs_path or not os.path.isabs(abs_path):
+        raise refuse("mount_root_unverified")
+    parts = [p for p in abs_path.split("/") if p]
+    if any(p in (".", "..") for p in parts):
+        raise refuse("mount_root_unverified")
+    try:
+        fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        raise refuse("mount_root_unverified")
+    try:
+        for comp in parts:
+            try:
+                nfd = os.open(comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+            except FileNotFoundError:
+                if allow_missing:
+                    os.close(fd)
+                    return None
+                raise refuse("mount_root_unverified")
+            except OSError:
+                raise refuse("mount_root_unverified")
+            os.close(fd)
+            fd = nfd
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def _open_root_mounts(cls):
-    """Open every canonical root of `cls` with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW` and return
+    """Open every canonical root of `cls` walking all ancestors with `O_NOFOLLOW` (B3) and return
     `{root_abs: (st_dev, mnt_id)}`. Fails closed `mount_root_unverified` on symlink/unreadable root (MF-R2-2)."""
     out = {}
     for r in _class_roots(cls):
-        try:
-            fd = os.open(r, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        except FileNotFoundError:
-            if cls == "ont-v2-frozen":
-                raise refuse("mount_root_unverified")
+        fd = _open_dir_chain_nofollow(r, allow_missing=(cls != "ont-v2-frozen"))
+        if fd is None:
             continue
-        except OSError:
-            raise refuse("mount_root_unverified")
         try:
             out[r] = _fd_mount_identity(fd)
         finally:
@@ -1305,8 +1335,9 @@ def _open_pg_dumps_under_daily_lock(selected):
 
 def _pin_ont_v2_frozen_fds(selected):
     """Open every selected `ont-v2-frozen` file via `O_NOFOLLOW`, verify `S_ISREG`, `st_nlink == 1`,
-    and FD mount identity, then re-run Gate 5 `/proc` FD+mmap scan to close the TOCTOU window (M7, S1)."""
+    and FD mount identity, then re-run Gate 2, Gate 3, Gate 4, and Gate 5 to close TOCTOU windows (M7, S1, N2, N3)."""
     root_mounts = _open_root_mounts("ont-v2-frozen")
+    v2_root = os.path.abspath(os.environ.get("AP_ARCHIVE_ONT_V2") or DEFAULT_ONT_V2)
     open_fds = {}
     sqlite_paths = []
     target_paths = []
@@ -1324,23 +1355,26 @@ def _pin_ont_v2_frozen_fds(selected):
                         raise refuse("frozen_preconditions_unmet")
                     raise refuse("source_changed")
                 os.close(pfd)
-                fst = os.fstat(fd)
-                if not stat.S_ISREG(fst.st_mode):
-                    os.close(fd)
-                    raise refuse("frozen_preconditions_unmet")
-                if fst.st_nlink > 1:
-                    os.close(fd)
-                    raise refuse("unsafe_hardlink")
                 try:
+                    fst = os.fstat(fd)
+                    if not stat.S_ISREG(fst.st_mode):
+                        raise refuse("frozen_preconditions_unmet")
+                    if fst.st_nlink > 1:
+                        raise refuse("unsafe_hardlink")
                     fmid = _fd_mount_identity(fd)
-                except Stop:
+                    if fmid != expected:
+                        raise refuse("mount_boundary_crossed")
+                except BaseException:
                     os.close(fd)
                     raise
-                if fmid != expected:
-                    os.close(fd)
-                    raise refuse("mount_boundary_crossed")
                 open_fds[path] = fd
-        # Re-run Gate 4 + Gate 5 immediately after pinning FDs.
+        # Re-run Gate 2, Gate 3, Gate 4, and Gate 5 immediately after pinning FDs (N3).
+        root_fd = _open_dir_chain_nofollow(v2_root, allow_missing=False)
+        try:
+            _check_ont_v2_backend_marker(root_fd)
+        finally:
+            os.close(root_fd)
+        _check_ont_v2_units_inactive()
         _check_ont_v2_wal_companions(sqlite_paths)
         _check_ont_v2_proc_in_use(target_paths)
         return open_fds
@@ -1372,7 +1406,7 @@ def do_upload(cls, now):
         if cls == "pg-dumps-old":
             selected = select_pg_dumps_old(cutoff_ns, owns_dump_lock=False)
         else:
-            selected = select_pg_hot_dumps_old(cutoff_ns, owns_dump_lock=False)
+            selected = select_pg_hot_dumps_old(cutoff_ns, owns_dump_lock=False, now_ns=int(now.timestamp()) * 10**9)
         if selected:
             open_fds = _open_pg_dumps_under_lock(selected, lock_name, max_hold)
     elif cls == "ont-v2-frozen":
@@ -1452,8 +1486,11 @@ def do_upload(cls, now):
         if not post_ok:
             raise fail("source_changed", rec)
         if is_ont_frozen:
-            # Post-stream Gate 4 recheck before committing PG17 receipt.
-            _check_ont_v2_wal_companions(["/" + r["path"] for r in rows if r["path"].endswith(".sqlite")])
+            # Post-stream Gate 4 recheck before committing PG17 receipt (N1: fail exit 3 with record).
+            try:
+                _check_ont_v2_wal_companions(["/" + r["path"] for r in rows if r["path"].endswith(".sqlite")])
+            except Stop as s:
+                raise fail(s.code, rec)
         # F1: stable_stream and rotated_during_stream live ONLY in log.jsonl (never forwarded to PG17).
         rec = dict(rec, state="uploaded", md5=md5, remote_bytes=count, stable_stream=True)
         if rotated:
@@ -1468,7 +1505,6 @@ def do_upload(cls, now):
                     os.close(fd)
                 except OSError:
                     pass
-        state.unlock()
 
 
 def do_verify(rid):
@@ -3380,19 +3416,22 @@ def select_pg_dumps_old(cutoff_ns, owns_dump_lock=False):
     return selected
 
 
-def select_pg_hot_dumps_old(cutoff_ns, owns_dump_lock=False):
+def select_pg_hot_dumps_old(cutoff_ns, owns_dump_lock=False, now_ns=None):
     """Hot `ap-pg-hot-YYYYMMDDTHHMMSSZ.dump` files strictly >24h old by filename UTC timestamp,
-    keeping newest 12 (`PG_HOT_DUMPS_KEEP_NEWEST`) and isolating on `.dump-hot.lock` (M6, SF-3, SF-R2-2)."""
+    ignoring future-dated filenames (S4), keeping newest 12 (`PG_HOT_DUMPS_KEEP_NEWEST`),
+    and isolating on `.dump-hot.lock` (M6, SF-3, SF-R2-2)."""
     root = os.environ.get("AP_ARCHIVE_PG_DUMPS") or DEFAULT_PG_DUMPS
     entries = lsdir(root)
     if entries is None:
         return []
     if not owns_dump_lock and _pg_dump_lock_held(root, DUMP_HOT_LOCK):
         raise refuse("dump_busy")
+    if now_ns is None:
+        now_ns = int(time.time()) * 10**9
     candidates = []
     for e in entries:
         ts_ns = _parse_hot_dump_ts_ns(e.name)
-        if ts_ns is None:
+        if ts_ns is None or ts_ns > now_ns:
             continue
         try:
             est = e.stat(follow_symlinks=False)
@@ -3452,9 +3491,10 @@ def _check_ont_v2_backend_marker(root_fd):
 def _systemctl_show_props(unit):
     if _SYSTEMCTL_SHOW_FN is not None:
         return _SYSTEMCTL_SHOW_FN(unit)
+    systemctl_bin = "/usr/bin/systemctl" if os.path.exists("/usr/bin/systemctl") else "systemctl"
     try:
         cp = subprocess.run(
-            ["systemctl", "show", unit, "--property=LoadState,ActiveState"],
+            [systemctl_bin, "show", unit, "--property=LoadState,ActiveState"],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -3473,16 +3513,15 @@ def _systemctl_show_props(unit):
 
 
 def _check_ont_v2_units_inactive():
-    """Gate 3: structured `systemctl show` check for BOTH `ap-store-archive.service` and `.timer` (SF-5)."""
+    """Gate 3: structured `systemctl show` check for BOTH `ap-store-archive.service` and `.timer` (SF-5).
+    Requires `ActiveState == "inactive"` even when `LoadState == "not-found"` (deleted running unit, F1)."""
     for unit in ("ap-store-archive.service", "ap-store-archive.timer"):
         props = _systemctl_show_props(unit)
         if not isinstance(props, dict) or "LoadState" not in props or "ActiveState" not in props:
             raise refuse("frozen_preconditions_unmet")
         load_st = props["LoadState"]
         active_st = props["ActiveState"]
-        if load_st == "not-found":
-            continue
-        if load_st in ("loaded", "masked") and active_st == "inactive":
+        if load_st in ("not-found", "loaded", "masked") and active_st == "inactive":
             continue
         raise refuse("frozen_preconditions_unmet")
 
@@ -3571,23 +3610,31 @@ def _check_ont_v2_proc_in_use(target_paths):
                 raise refuse("source_in_use")
     if not target_inodes:
         return
-    proc_base = os.environ.get("AP_ARCHIVE_PROC") or "/proc"
+    # B1 (MF-R2-3): NEVER honor AP_ARCHIVE_PROC in Gate 5; always scan real `/proc` (or in-process DI).
+    proc_base = "/proc"
     my_pid = str(os.getpid())
     try:
-        pids = [n for n in os.listdir(proc_base) if n.isdigit() and n != my_pid]
+        if _LIST_PROC_PIDS_FN is not None:
+            pids = [n for n in _LIST_PROC_PIDS_FN() if n.isdigit() and n != my_pid]
+        else:
+            pids = [n for n in os.listdir(proc_base) if n.isdigit() and n != my_pid]
     except OSError:
         raise refuse("proc_unreadable")
     for pid in pids:
         fd_dir = os.path.join(proc_base, pid, "fd")
         try:
-            fd_names = os.listdir(fd_dir)
+            if _LIST_PROC_FDS_FN is not None:
+                fd_names = _LIST_PROC_FDS_FN(pid)
+            else:
+                fd_names = os.listdir(fd_dir)
         except (FileNotFoundError, ProcessLookupError):
             continue
         except OSError:
             raise refuse("proc_unreadable")
         for fdn in fd_names:
+            fd_path = os.path.join(fd_dir, fdn)
             try:
-                fst = os.stat(os.path.join(fd_dir, fdn))
+                fst = _STAT_PROC_ENTRY_FN(fd_path) if _STAT_PROC_ENTRY_FN is not None else os.stat(fd_path)
             except (FileNotFoundError, ProcessLookupError):
                 continue
             except PermissionError:
@@ -3646,8 +3693,9 @@ def _check_ont_v2_proc_in_use(target_paths):
                         raise refuse("source_in_use")
         else:
             for mfn in mf_entries or ():
+                mf_path = os.path.join(map_files_dir, mfn)
                 try:
-                    mst = os.stat(os.path.join(map_files_dir, mfn))
+                    mst = _STAT_PROC_ENTRY_FN(mf_path) if _STAT_PROC_ENTRY_FN is not None else os.stat(mf_path)
                 except (FileNotFoundError, ProcessLookupError):
                     continue
                 except PermissionError:
@@ -3663,11 +3711,8 @@ def _check_ont_v2_proc_in_use(target_paths):
 def select_ont_v2_frozen(_cutoff_ns):
     """Strict 5-gate fail-closed selector for frozen legacy `ont/v2` `work` files (MF-R2-2, MF-R2-4, SF-5, SF-11)."""
     v2_root = os.path.abspath(os.environ.get("AP_ARCHIVE_ONT_V2") or DEFAULT_ONT_V2)
-    # Gate 1: root symlink/unreadable -> `mount_root_unverified` (MF-R2-2).
-    try:
-        root_fd = os.open(v2_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    except OSError:
-        raise refuse("mount_root_unverified")
+    # Gate 1: walk every ancestor + root with `O_NOFOLLOW` -> `mount_root_unverified` (B3, MF-R2-2).
+    root_fd = _open_dir_chain_nofollow(v2_root, allow_missing=False)
     try:
         _fd_mount_identity(root_fd)
         # schema-freeze.json present -> `frozen_preconditions_unmet`.
@@ -3714,8 +3759,6 @@ def select_ont_v2_frozen(_cutoff_ns):
             try:
                 for name in sorted(os.listdir(bdir_fd)):
                     if not ONT_V2_WORK_BACKUP_RE.fullmatch(name):
-                        continue
-                    if name.endswith(("-wal", "-shm", "-journal")):
                         continue
                     try:
                         cst = os.lstat(name, dir_fd=bdir_fd)
@@ -3834,7 +3877,7 @@ def select_agy_sessions(cutoff_ns):
     return selected
 
 
-def select_cold_class(cls, cutoff_ns):
+def select_cold_class(cls, cutoff_ns, now_ns=None):
     if cls == "evals-gt7d":
         return select_evals_gt7d(cutoff_ns)
     if cls == "units-closed-gt7d":
@@ -3846,7 +3889,7 @@ def select_cold_class(cls, cutoff_ns):
     if cls == "pg-dumps-old":
         return select_pg_dumps_old(cutoff_ns)
     if cls == "pg-hot-dumps-old":
-        return select_pg_hot_dumps_old(cutoff_ns)
+        return select_pg_hot_dumps_old(cutoff_ns, now_ns=now_ns)
     if cls == "ont-v2-frozen":
         return select_ont_v2_frozen(cutoff_ns)
     if cls == "agy-sessions":
@@ -3869,7 +3912,8 @@ def do_plan(cls, now):
             "files": sum(len(f) for f, _ in selected), "bytes": sum(s for f, _ in selected for _, s in f),
             "links_skipped": sum(n for _, n in selected), "unresolved_holds": unresolved,
         }
-    sessions = select(cutoff_ns) if cls == "session-records" else select_cold_class(cls, cutoff_ns)
+    now_ns = int(now.timestamp()) * 10**9
+    sessions = select(cutoff_ns) if cls == "session-records" else select_cold_class(cls, cutoff_ns, now_ns=now_ns)
     # MF-R2-1: exercise read-only S1 FD-based (st_dev, mnt_id) verification in `plan` across all 10 classes.
     _verify_selected_mounts(cls, sessions)
     return {

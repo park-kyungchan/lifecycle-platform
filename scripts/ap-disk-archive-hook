@@ -445,7 +445,7 @@ ALLOWED_CHILD_ENV_KEYS = ("PATH", "HOME", "TZ", "LANG", "LC_ALL")
 
 
 def _child_env(config_path, state_path):
-    """Build child `ap-archive` env strictly from an empty dict + minimal allowlist (MF-R2-3).
+    """Build child `ap-archive` env strictly from an empty dict + minimal allowlist (MF-R2-3, S1).
     Never copies ambient `os.environ` or strips a denylist of `AP_ARCHIVE_*` names."""
     env = {}
     for k in ALLOWED_CHILD_ENV_KEYS:
@@ -453,9 +453,10 @@ def _child_env(config_path, state_path):
         if v is not None:
             env[k] = v
     env.setdefault("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
-    rcfg = os.environ.get("RCLONE_CONFIG")
-    if isinstance(rcfg, str) and os.path.isabs(rcfg):
-        env["RCLONE_CONFIG"] = rcfg
+    for cfg_key in ("AP_RCLONE_CONFIG", "RCLONE_CONFIG"):
+        rcfg = os.environ.get(cfg_key)
+        if isinstance(rcfg, str) and os.path.isabs(rcfg):
+            env[cfg_key] = rcfg
     env["AP_BACKUP_CONFIG"] = os.path.abspath(config_path)
     env["AP_ARCHIVE_STATE"] = os.path.abspath(state_path)
     return env
@@ -563,6 +564,7 @@ def main(argv):
                         rec_out = None
                     if isinstance(rec_out, dict) and rec_out.get("remote_listing") == "unavailable":
                         summary["reconcile_degraded"].append({"class": cls, "remote_listing": "unavailable"})
+                        deferred_classes.add(cls)
             else:
                 summary["reconcile_errors"].append({
                     "class": cls,
