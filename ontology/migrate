@@ -22,7 +22,7 @@ import os
 import subprocess
 import sys
 
-HIGHEST = 58
+HIGHEST = 59
 ONT = os.environ.get('ONT_BIN', 'ont')
 ENV = {k: v for k, v in os.environ.items() if k not in ('ONT_AGENT', 'ONT_ROLE')}
 
@@ -205,7 +205,7 @@ STEPS = {1: empty_step, 2: empty_step, 3: empty_step, 4: empty_step, 5: empty_st
          15: empty_step, 16: empty_step, 17: empty_step, 18: empty_step, 19: empty_step, 20: empty_step, 21: empty_step, 22: empty_step, 23: empty_step, 24: empty_step,
          25: empty_step, 26: empty_step, 27: empty_step, 28: empty_step, 29: empty_step, 30: empty_step, 31: empty_step, 32: empty_step, 33: empty_step, 34: empty_step, 35: empty_step, 36: empty_step,
          37: empty_step, 38: empty_step, 39: empty_step, 40: empty_step, 41: empty_step, 42: empty_step, 43: empty_step, 44: empty_step, 45: step_45,
-         46: empty_step, 47: empty_step, 48: empty_step, 49: empty_step, 50: empty_step, 51: empty_step, 52: empty_step, 53: empty_step, 54: empty_step, 55: empty_step, 56: empty_step, 57: empty_step, 58: empty_step}
+         46: empty_step, 47: empty_step, 48: empty_step, 49: empty_step, 50: empty_step, 51: empty_step, 52: empty_step, 53: empty_step, 54: empty_step, 55: empty_step, 56: empty_step, 57: empty_step, 58: empty_step, 59: empty_step}
 assert sorted(STEPS) == list(range(1, HIGHEST + 1))
 
 

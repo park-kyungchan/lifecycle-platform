@@ -1,0 +1,458 @@
+#!/usr/bin/env python3
+"""Forced-command SSH receiver for Local PC V2 restore attestations (Wave 19B, SF-6).
+
+Installed behind a non-root unix user's `authorized_keys`:
+  restrict,command="/usr/local/libexec/ap-attest-recv" ssh-ed25519 ...
+
+Security properties:
+- Zero GPG private keys on VPS (T1).
+- Issues single-use 256-bit challenge nonces with 15-minute TTL (`--challenge`).
+- Verifies Ed25519 signatures strictly against `/etc/agent-platform/archive-verifiers.json`
+  (checking `not_before`/`not_after` key validity window; never stored in `policy.json`).
+- Changes to `archive-verifiers.json` are gated by `key_custody` owner_word or `ap deliver`.
+- Submits `record_restore_attestation` (archive_v2) or `record_key_canary` (key_canary)
+  strictly as least-privilege `role: attest_verifier` (never `watch` or `lead`).
+"""
+from __future__ import annotations
+
+import base64
+import datetime as dt
+import fcntl
+import hashlib
+import json
+import os
+import re
+import secrets
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+DEFAULT_STATE_DIR = "/var/lib/agent-platform/archive"
+DEFAULT_VERIFIERS_FILE = "/etc/agent-platform/archive-verifiers.json"
+DEFAULT_ONT_BIN = os.environ.get("ONT_BIN", "/usr/local/bin/ont")
+DEFAULT_NAMESPACE = {"instance": "vps://palantirkc", "account": "root"}
+NONCE_TTL_SECONDS = 900
+MAX_SUBMIT_BYTES = 16384
+MAX_NONCES = 256
+KEYID_16_RE = re.compile(r"^[0-9A-F]{16}$")
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+UTC_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")
+WILDCARD_KEYID = "0000000000000000"
+
+# In-process test hook ONLY (never controlled by env/argv/files).
+_VERIFY_ED25519_FN = None
+_ONT_APPLY_FN = None
+_NOW_FN = None
+
+
+class RecvError(RuntimeError):
+    def __init__(self, code: str, exit_code: int = 2):
+        super().__init__(code)
+        self.code = code
+        self.exit_code = exit_code
+
+
+def _now_utc() -> dt.datetime:
+    if _NOW_FN is not None:
+        return _NOW_FN()
+    return dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+
+
+def _fmt_utc(ts: dt.datetime) -> str:
+    return ts.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_utc(raw: str) -> dt.datetime:
+    if not isinstance(raw, str) or not UTC_RE.match(raw):
+        raise RecvError("invalid_timestamp", 2)
+    return dt.datetime.strptime(raw, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
+
+
+def _state_dir() -> Path:
+    return Path(os.environ.get("AP_ARCHIVE_STATE", DEFAULT_STATE_DIR))
+
+
+def _verifiers_path() -> Path:
+    return Path(os.environ.get("AP_ARCHIVE_VERIFIERS", DEFAULT_VERIFIERS_FILE))
+
+
+def _nonces_path() -> Path:
+    return _state_dir() / "nonces.json"
+
+
+def _atomic_write_json(path: Path, data: dict, mode: int = 0o600) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", dir=str(path.parent))
+    try:
+        os.fchmod(fd, mode)
+        raw = (json.dumps(data, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+        os.write(fd, raw)
+        os.fsync(fd)
+    except BaseException:
+        os.close(fd)
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    os.close(fd)
+    os.replace(tmp_name, str(path))
+    try:
+        dfd = os.open(str(path.parent), os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError:
+        pass
+
+
+def _load_nonces() -> dict:
+    p = _nonces_path()
+    if not p.exists():
+        return {"schema_version": 1, "nonces": {}}
+    st = os.lstat(p)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise RecvError("nonces_unreadable", 3)
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise RecvError("nonces_unreadable", 3) from exc
+    if not isinstance(data, dict) or not isinstance(data.get("nonces"), dict):
+        raise RecvError("nonces_unreadable", 3)
+    return data
+
+
+def _prune_nonces(nonces: dict, now_epoch: int) -> dict:
+    return {
+        k: v for k, v in nonces.items()
+        if isinstance(v, dict) and isinstance(v.get("expires_at"), int) and v["expires_at"] > now_epoch
+    }
+
+
+def _with_nonce_lock(fn):
+    sd = _state_dir()
+    sd.mkdir(parents=True, exist_ok=True)
+    lock_path = sd / "nonces.lock"
+    lfd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(lfd, fcntl.LOCK_EX)
+        return fn()
+    finally:
+        os.close(lfd)
+
+
+def issue_challenge() -> dict:
+    def _do() -> dict:
+        now = _now_utc()
+        now_ep = int(now.timestamp())
+        data = _load_nonces()
+        active = _prune_nonces(data["nonces"], now_ep)
+        if len(active) >= MAX_NONCES:
+            oldest = sorted(active.items(), key=lambda kv: kv[1]["expires_at"])[: len(active) - MAX_NONCES + 1]
+            for k, _ in oldest:
+                active.pop(k, None)
+        nonce = secrets.token_hex(32)
+        nonce_sha = hashlib.sha256(nonce.encode("ascii")).hexdigest()
+        exp_ep = now_ep + NONCE_TTL_SECONDS
+        active[nonce_sha] = {
+            "issued_at": now_ep,
+            "expires_at": exp_ep,
+            "used": False,
+        }
+        _atomic_write_json(_nonces_path(), {"schema_version": 1, "nonces": active}, mode=0o600)
+        return {
+            "schema": 1,
+            "nonce": nonce,
+            "expires_at": _fmt_utc(dt.datetime.fromtimestamp(exp_ep, tz=dt.timezone.utc)),
+            "ttl_seconds": NONCE_TTL_SECONDS,
+        }
+
+    return _with_nonce_lock(_do)
+
+
+def consume_nonce(nonce: str) -> str:
+    if not isinstance(nonce, str) or not HEX64_RE.match(nonce):
+        raise RecvError("invalid_nonce", 2)
+
+    def _do() -> str:
+        now_ep = int(_now_utc().timestamp())
+        nonce_sha = hashlib.sha256(nonce.encode("ascii")).hexdigest()
+        data = _load_nonces()
+        active = _prune_nonces(data["nonces"], now_ep)
+        entry = active.get(nonce_sha)
+        if entry is None:
+            raise RecvError("nonce_unknown_or_expired", 2)
+        if entry.get("used"):
+            raise RecvError("nonce_replayed", 2)
+        entry["used"] = True
+        entry["used_at"] = now_ep
+        active[nonce_sha] = entry
+        _atomic_write_json(_nonces_path(), {"schema_version": 1, "nonces": active}, mode=0o600)
+        return nonce_sha
+
+    return _with_nonce_lock(_do)
+
+
+def load_verifier_pubkey(verifier_key_id: str) -> dict:
+    vp = _verifiers_path()
+    try:
+        st = os.lstat(vp)
+    except OSError as exc:
+        raise RecvError("verifiers_unreadable", 2) from exc
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise RecvError("verifiers_unreadable", 2)
+    if st.st_mode & 0o022:
+        raise RecvError("verifiers_insecure_mode", 2)
+    try:
+        cfg = json.loads(vp.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise RecvError("verifiers_unreadable", 2) from exc
+    keys = cfg.get("verifiers") if isinstance(cfg, dict) else None
+    if not isinstance(keys, list):
+        raise RecvError("verifiers_unreadable", 2)
+    now = _now_utc()
+    for entry in keys:
+        if not isinstance(entry, dict) or entry.get("key_id") != verifier_key_id:
+            continue
+        nb = entry.get("not_before")
+        na = entry.get("not_after")
+        if nb and now < _parse_utc(nb):
+            raise RecvError("verifier_key_not_yet_valid", 2)
+        if na and now > _parse_utc(na):
+            raise RecvError("verifier_key_expired", 2)
+        pub = entry.get("pubkey_pem") or entry.get("pubkey")
+        if not isinstance(pub, str) or not pub.strip():
+            raise RecvError("verifiers_unreadable", 2)
+        return entry
+    raise RecvError("verifier_key_unknown", 2)
+
+
+def canonical_attestation_bytes(payload: dict) -> bytes:
+    """Deterministic unsigned JSON bytes signed by Local PC Ed25519 private key."""
+    fields = {
+        "schema": payload["schema"],
+        "kind": payload["kind"],
+        "nonce": payload["nonce"],
+        "archive_id": payload.get("archive_id"),
+        "archive_class": payload["archive_class"],
+        "pipeline_digest": payload["pipeline_digest"],
+        "manifest_sha256": payload["manifest_sha256"],
+        "ciphertext_sha256": payload["ciphertext_sha256"],
+        "recipient_keyid": payload["recipient_keyid"],
+        "verifier_host": payload["verifier_host"],
+        "verifier_key_id": payload["verifier_key_id"],
+        "verified_at": payload["verified_at"],
+    }
+    return json.dumps(fields, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def verify_ed25519(pubkey_entry: dict, message: bytes, signature_b64: str) -> None:
+    if _VERIFY_ED25519_FN is not None:
+        if not _VERIFY_ED25519_FN(pubkey_entry, message, signature_b64):
+            raise RecvError("signature_invalid", 2)
+        return
+    try:
+        sig_bytes = base64.b64decode(signature_b64, validate=True)
+    except ValueError as exc:
+        raise RecvError("signature_invalid", 2) from exc
+    if len(sig_bytes) != 64:
+        raise RecvError("signature_invalid", 2)
+    pub_pem = pubkey_entry.get("pubkey_pem")
+    if not pub_pem:
+        raw_hex = pubkey_entry.get("pubkey", "")
+        try:
+            raw_key = bytes.fromhex(raw_hex)
+        except ValueError as exc:
+            raise RecvError("verifiers_unreadable", 2) from exc
+        if len(raw_key) != 32:
+            raise RecvError("verifiers_unreadable", 2)
+        # RFC 8410 SubjectPublicKeyInfo prefix for Ed25519
+        der = bytes.fromhex("302a300506032b6570032100") + raw_key
+        b64 = base64.encodebytes(der).decode("ascii")
+        pub_pem = f"-----BEGIN PUBLIC KEY-----\n{b64}-----END PUBLIC KEY-----\n"
+
+    openssl = shutil.which("openssl")
+    if not openssl:
+        raise RecvError("openssl_unavailable", 3)
+    with tempfile.TemporaryDirectory(prefix="ap-attest-") as tmp:
+        pub_p = Path(tmp) / "pub.pem"
+        msg_p = Path(tmp) / "msg.bin"
+        sig_p = Path(tmp) / "sig.bin"
+        pub_p.write_text(pub_pem, encoding="utf-8")
+        msg_p.write_bytes(message)
+        sig_p.write_bytes(sig_bytes)
+        try:
+            cp = subprocess.run(
+                [
+                    openssl, "pkeyutl", "-verify", "-pubin",
+                    "-inkey", str(pub_p), "-rawin",
+                    "-in", str(msg_p), "-sigfile", str(sig_p),
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise RecvError("signature_verify_failed", 3) from exc
+        if cp.returncode != 0:
+            raise RecvError("signature_invalid", 2)
+
+
+def _validate_payload(obj: dict) -> None:
+    if not isinstance(obj, dict) or obj.get("schema") != 1:
+        raise RecvError("invalid_payload", 2)
+    kind = obj.get("kind")
+    if kind not in ("archive_v2", "key_canary"):
+        raise RecvError("invalid_kind", 2)
+    if kind == "archive_v2":
+        aid = obj.get("archive_id")
+        if not isinstance(aid, str) or not aid or len(aid) > 128:
+            raise RecvError("invalid_archive_id", 2)
+    for f in ("pipeline_digest", "manifest_sha256", "ciphertext_sha256"):
+        if not isinstance(obj.get(f), str) or not HEX64_RE.match(obj[f]):
+            raise RecvError(f"invalid_{f}", 2)
+    kid = obj.get("recipient_keyid")
+    if not isinstance(kid, str) or not KEYID_16_RE.match(kid):
+        raise RecvError("invalid_recipient_keyid", 2)
+    if kid == WILDCARD_KEYID:
+        raise RecvError("wildcard_keyid", 2)
+    for f in ("verifier_host", "verifier_key_id"):
+        v = obj.get(f)
+        if not isinstance(v, str) or not v.strip() or len(v) > 128:
+            raise RecvError(f"invalid_{f}", 2)
+    _parse_utc(obj.get("verified_at"))
+    if not isinstance(obj.get("signature"), str) or not obj["signature"] or len(obj["signature"]) > 256:
+        raise RecvError("invalid_signature", 2)
+
+
+def _store_namespace() -> dict:
+    raw = os.environ.get("AP_ARCHIVE_NAMESPACE")
+    if raw:
+        try:
+            ns = json.loads(raw)
+            if isinstance(ns, dict):
+                return ns
+        except ValueError:
+            pass
+    return dict(DEFAULT_NAMESPACE)
+
+
+def _apply_attestation(action_type: str, req_id: str, params: dict) -> dict:
+    if _ONT_APPLY_FN is not None:
+        return _ONT_APPLY_FN(action_type, req_id, params)
+    body = {
+        "action_type": action_type,
+        "request_id": req_id,
+        "agent": "ap-attest-recv",
+        "session": "ap-attest-recv",
+        "role": "attest_verifier",
+        "parameters": params,
+    }
+    env = {k: v for k, v in os.environ.items() if k != "ONT_ROLE"}
+    store_args = []
+    if os.environ.get("ONT_STORE_DIR"):
+        store_args = ["--sql-store", os.environ["ONT_STORE_DIR"]]
+    try:
+        cp = subprocess.run(
+            [DEFAULT_ONT_BIN, *store_args, "action", "apply", "--client", "ap-attest-recv"],
+            input=json.dumps(body),
+            text=True,
+            capture_output=True,
+            env=env,
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RecvError("store_apply_failed", 3) from exc
+    try:
+        ans = json.loads(cp.stdout)
+    except ValueError as exc:
+        raise RecvError("store_unreadable", 3) from exc
+    if cp.returncode != 0 or ans.get("status") != "ok":
+        code = ans.get("code") or "store_refused"
+        raise RecvError(str(code), 2 if cp.returncode == 2 else 3)
+    return ans
+
+
+def submit_attestation(raw_bytes: bytes) -> dict:
+    if len(raw_bytes) > MAX_SUBMIT_BYTES:
+        raise RecvError("payload_too_large", 2)
+    try:
+        payload = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise RecvError("invalid_json", 2) from exc
+    _validate_payload(payload)
+    # Verify verifier key & Ed25519 signature BEFORE consuming nonce (or before store write).
+    pubkey_entry = load_verifier_pubkey(payload["verifier_key_id"])
+    msg = canonical_attestation_bytes(payload)
+    verify_ed25519(pubkey_entry, msg, payload["signature"])
+    # Consume single-use replay nonce atomically.
+    nonce_sha = consume_nonce(payload["nonce"])
+
+    ns = _store_namespace()
+    att_key = f"att-{payload['kind'].replace('_', '-')}-{nonce_sha[:16]}"
+    att_ref = {"object_type": "restore_attestation", "namespace": ns, "native_key": att_key}
+    common_params = {
+        "attestation": att_ref,
+        "archive_class": payload["archive_class"],
+        "pipeline_digest": payload["pipeline_digest"],
+        "manifest_sha256": payload["manifest_sha256"],
+        "ciphertext_sha256": payload["ciphertext_sha256"],
+        "recipient_keyid": payload["recipient_keyid"],
+        "verifier_host": payload["verifier_host"],
+        "verifier_key_id": payload["verifier_key_id"],
+        "nonce_sha256": nonce_sha,
+        "signature": payload["signature"],
+        "verified_at": payload["verified_at"],
+    }
+    if payload["kind"] == "archive_v2":
+        common_params["attestation_id"] = att_key
+        common_params["legacy_source"] = bool(payload.get("legacy_source", False))
+        common_params["archive"] = {
+            "object_type": "offload_archive",
+            "namespace": ns,
+            "native_key": payload["archive_id"],
+        }
+        action_type = "record_restore_attestation"
+    else:
+        action_type = "record_key_canary"
+
+    res = _apply_attestation(action_type, f"{att_key}-apply", common_params)
+    return {
+        "status": "ok",
+        "attestation_id": att_key,
+        "kind": payload["kind"],
+        "action_type": action_type,
+        "outcome": (res.get("result") or {}).get("outcome", "applied"),
+    }
+
+
+def _parse_ssh_command(argv: list[str]) -> list[str]:
+    ssh_orig = os.environ.get("SSH_ORIGINAL_COMMAND", "").strip()
+    if ssh_orig:
+        return ssh_orig.split()
+    return argv
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parse_ssh_command(list(sys.argv[1:] if argv is None else argv))
+    try:
+        if args == ["--challenge"]:
+            print(json.dumps(issue_challenge(), sort_keys=True, separators=(",", ":")))
+            return 0
+        if args == ["--submit"]:
+            raw = sys.stdin.buffer.read(MAX_SUBMIT_BYTES + 1)
+            print(json.dumps(submit_attestation(raw), sort_keys=True, separators=(",", ":")))
+            return 0
+        raise RecvError("usage", 2)
+    except RecvError as err:
+        print(json.dumps({"error": {"code": err.code}}, separators=(",", ":")), file=sys.stderr)
+        return err.exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

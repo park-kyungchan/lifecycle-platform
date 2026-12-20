@@ -31,6 +31,8 @@ fn base_req(product: &str, spoke: &str) -> PlanRequest {
         auto_suppression: None,
         from_schema_version: Some(29),
         to_schema_version: Some(29),
+        pre_migration_backup_ready: None,
+        pre_migration_hold_active: None,
         dependencies: Vec::new(),
         google_cloud_hook: None,
         health_probes: None,
@@ -282,6 +284,51 @@ fn health_gate_and_auto_recall_trigger_rollback_and_auto_suppress() {
     let (err_val, err_exit) = plan_request(b"not-json");
     assert_eq!(err_exit, 2);
     assert_eq!(err_val["code"], "invalid_input");
+}
+
+// spec: specs/ap/archive.md#R49
+#[test]
+fn wave19b_schema_downgrade_and_16_0b_constraints() {
+    let mut down = base_req("lifecycle-platform", "vps");
+    down.from_schema_version = Some(59);
+    down.to_schema_version = Some(58);
+    let dp = ConstraintCheck::evaluate(&down);
+    assert_eq!(dp.status, PlanStatus::Blocked);
+    assert!(
+        dp.blocking_constraints
+            .iter()
+            .any(|c| c.code == "schema_downgrade_forbidden")
+    );
+
+    // Fail-closed: omitted None AND explicit false both block a forward schema bump.
+    for (bk, hd) in [(None, None), (Some(false), Some(false))] {
+        let mut unready = base_req("lifecycle-platform", "vps");
+        unready.from_schema_version = Some(58);
+        unready.to_schema_version = Some(59);
+        unready.pre_migration_backup_ready = bk;
+        unready.pre_migration_hold_active = hd;
+        let up = ConstraintCheck::evaluate(&unready);
+        assert_eq!(up.status, PlanStatus::Blocked);
+        assert!(
+            up.blocking_constraints
+                .iter()
+                .any(|c| c.code == "wave16_16_0b_backup_unready")
+        );
+        assert!(
+            up.blocking_constraints
+                .iter()
+                .any(|c| c.code == "pre_migration_hold_missing")
+        );
+    }
+
+    let mut ready = base_req("lifecycle-platform", "vps");
+    ready.from_schema_version = Some(58);
+    ready.to_schema_version = Some(59);
+    ready.pre_migration_backup_ready = Some(true);
+    ready.pre_migration_hold_active = Some(true);
+    let rp = ConstraintCheck::evaluate(&ready);
+    assert_eq!(rp.status, PlanStatus::Planned);
+    assert!(rp.blocking_constraints.is_empty());
 }
 
 #[test]

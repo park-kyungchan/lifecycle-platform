@@ -1,0 +1,12 @@
+[Unit]
+Description=Run Wave 19B ap-disk-auto-prune (dry_run) every 6 hours with jitter
+
+[Timer]
+OnBootSec=25min
+OnUnitActiveSec=6h
+AccuracySec=1s
+RandomizedDelaySec=5s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

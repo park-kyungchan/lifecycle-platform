@@ -1,7 +1,7 @@
 {
  "format": "ontology-schema/v1",
  "domain": "work",
- "version": 58,
+ "version": 59,
  "namespace": {
   "instance": "vps://palantirkc",
   "account": "root"
@@ -296,7 +296,9 @@
     "hold_lift",
     "secret_removal",
     "bypass_merge",
-    "host_install"
+    "host_install",
+    "standing_policy_grant",
+    "standing_policy_enforce"
    ]
   },
   "owner_word_status": {
@@ -523,12 +525,48 @@
     "pg-dumps-old",
     "agy-sessions",
     "ont-v2-frozen",
-    "pg-hot-dumps-old"
+    "pg-hot-dumps-old",
+    "codex-homes",
+    "deliver-reviews-gt7d"
    ]
   },
   "md5_hex": {
    "base": "string",
    "pattern": "^[0-9a-f]{32}$"
+  },
+  "keyid_16_hex": {
+   "base": "string",
+   "pattern": "^[0-9A-F]{16}$"
+  },
+  "prune_verification_profile": {
+   "base": "string",
+   "enum": [
+    "v1_ciphertext_proof",
+    "v2_pc_decrypt_attest"
+   ]
+  },
+  "standing_policy_status": {
+   "base": "string",
+   "enum": [
+    "active",
+    "paused",
+    "revoked",
+    "expired"
+   ]
+  },
+  "standing_policy_mode": {
+   "base": "string",
+   "enum": [
+    "dry_run",
+    "enforce"
+   ]
+  },
+  "attestation_kind": {
+   "base": "string",
+   "enum": [
+    "archive_v2",
+    "key_canary"
+   ]
   }
  },
  "sources": {
@@ -3978,6 +4016,294 @@
      "required": false,
      "max_bytes": 128,
      "description": "Agent identifier recorded alongside the archive step."
+    },
+    "ciphertext_sha256": {
+     "type": {
+      "value_type": "sha256_hex"
+     },
+     "required": false,
+     "description": "SHA-256 hex digest of the encrypted ciphertext streamed to remote (Wave 19A/19B)."
+    },
+    "recipient_keyid": {
+     "type": {
+      "value_type": "keyid_16_hex"
+     },
+     "required": false,
+     "description": "64-bit uppercase hex OpenPGP v3 PKESK encryption subkey ID verified at upload tee."
+    },
+    "pipeline_digest": {
+     "type": {
+      "value_type": "sha256_hex"
+     },
+     "required": false,
+     "description": "Expanded SHA-256 digest of the encode pipeline (scripts, Python version, gpg/zstd/tar)."
+    },
+    "verified_at": {
+     "type": {
+      "value_type": "utc_time"
+     },
+     "required": false,
+     "description": "Store-stamped RFC3339 UTC verification time ($now). Never backfilled from updated_at (SF-7)."
+    },
+    "prune_policy_id": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 128,
+     "description": "standing_prune_policy native key authorizing autonomous prune and close."
+    },
+    "attestation_id": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 128,
+     "description": "restore_attestation native key proving V2 Local PC decryption of this archive."
+    },
+    "legacy_v2_only": {
+     "type": "boolean",
+     "required": false,
+     "description": "True when pre-19A archive metadata was populated via V2 attestation (MF-1); blocks V1 reuse."
+    }
+   }
+  },
+  "standing_prune_policy": {
+   "description": "Immutable-scope standing policy authorizing dry-run or owner-promoted autonomous local archive pruning (Wave 19B, specs/ap/archive.md).",
+   "owner": "ontology",
+   "primary_key": {
+    "from": "/native_key"
+   },
+   "title": "verification_profile",
+   "properties": {
+    "policy_key": {
+     "type": "string",
+     "required": true,
+     "max_bytes": 128,
+     "description": "Immutable policy native key echoed from create for ref-to-string binding."
+    },
+    "status": {
+     "type": {
+      "value_type": "standing_policy_status"
+     },
+     "required": true,
+     "description": "Lifecycle status of the standing policy."
+    },
+    "mode": {
+     "type": {
+      "value_type": "standing_policy_mode"
+     },
+     "required": true,
+     "description": "Always starts in dry_run; transitions to enforce only after >=72h burn-in, clean dry-run passes, and a second owner_word."
+    },
+    "classes": {
+     "type": {
+      "array": {
+       "value_type": "archive_class_kind"
+      }
+     },
+     "required": true,
+     "description": "Archive classes covered by this policy (immutable after grant)."
+    },
+    "verification_profile": {
+     "type": {
+      "value_type": "prune_verification_profile"
+     },
+     "required": true,
+     "description": "V2 (mandatory for Class-A) or V1 ciphertext proof (Class-B with >=7d grace and R25 ack)."
+    },
+    "grace_days": {
+     "type": "integer",
+     "required": true,
+     "description": "Minimum days between store-stamped verified_at and autonomous prune (>=7 for V1)."
+    },
+    "max_bytes_per_cycle": {
+     "type": "integer",
+     "required": true,
+     "description": "Per-cycle byte reclamation ceiling (<= 5 GiB)."
+    },
+    "max_bytes_per_day": {
+     "type": "integer",
+     "required": true,
+     "description": "Rolling 24h byte reclamation ceiling (<= 10 GiB)."
+    },
+    "max_files_per_cycle": {
+     "type": "integer",
+     "required": true,
+     "description": "Per-cycle file unlink ceiling (<= 50000)."
+    },
+    "canary_max_age_days": {
+     "type": "integer",
+     "required": true,
+     "description": "Maximum allowed age in days of key-liveness attestation by store recorded_at (<= 30)."
+    },
+    "allowed_recipient_keyids": {
+     "type": {
+      "array": {
+       "value_type": "keyid_16_hex"
+      }
+     },
+     "required": true,
+     "description": "Allowlist of 64-bit uppercase hex encryption subkey IDs (no wildcard 0000000000000000)."
+    },
+    "scope_digest": {
+     "type": {
+      "value_type": "sha256_hex"
+     },
+     "required": true,
+     "description": "Canonical SHA-256 binding owner_word targets to exact policy scope parameters."
+    },
+    "min_dry_run_passes": {
+     "type": "integer",
+     "required": true,
+     "description": "Minimum clean ok dry-run ap-disk-auto-prune.service passes required before promote (SF-15)."
+    },
+    "granted_by_word": {
+     "type": {
+      "ref": "owner_word"
+     },
+     "required": true,
+     "description": "Consumed standing_policy_grant owner_word bound to ap-archive:policy:<id>:<scope_digest>."
+    },
+    "granted_at": {
+     "type": {
+      "value_type": "utc_time"
+     },
+     "required": true,
+     "description": "Store-stamped grant time ($now); client timestamps forbidden (MF-3)."
+    },
+    "promoted_by_word": {
+     "type": {
+      "ref": "owner_word"
+     },
+     "required": false,
+     "description": "Consumed standing_policy_enforce owner_word bound to policy scope digest (with :v1-r25-ack for V1)."
+    },
+    "promoted_at": {
+     "type": {
+      "value_type": "utc_time"
+     },
+     "required": false,
+     "description": "Store-stamped promotion time ($now); client timestamps forbidden (MF-3)."
+    },
+    "expires_at": {
+     "type": {
+      "value_type": "utc_time"
+     },
+     "required": true,
+     "description": "Hard expiry timestamp (<= granted_at + 90 days)."
+    },
+    "revoked_at": {
+     "type": {
+      "value_type": "utc_time"
+     },
+     "required": false,
+     "description": "Store-stamped revocation time ($now)."
+    },
+    "revoke_reason": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 600,
+     "description": "Optional reason recorded on revocation."
+    }
+   }
+  },
+  "restore_attestation": {
+   "description": "Immutable Ed25519-verified Local PC decryption attestation for an archive (archive_v2) or key liveness canary (key_canary), store-timed via recorded_at=$now (Wave 19B).",
+   "owner": "ontology",
+   "primary_key": {
+    "from": "/native_key"
+   },
+   "title": "kind",
+   "properties": {
+    "kind": {
+     "type": {
+      "value_type": "attestation_kind"
+     },
+     "required": true,
+     "description": "archive_v2 (real archive decryption) or key_canary (synthetic key liveness only)."
+    },
+    "archive": {
+     "type": {
+      "ref": "offload_archive"
+     },
+     "required": false,
+     "description": "Target offload_archive for archive_v2 attestations (absent for key_canary)."
+    },
+    "archive_class": {
+     "type": {
+      "value_type": "archive_class_kind"
+     },
+     "required": true,
+     "description": "Archive class covered by this attestation."
+    },
+    "pipeline_digest": {
+     "type": {
+      "value_type": "sha256_hex"
+     },
+     "required": true,
+     "description": "Expanded encode pipeline digest proved by archive_v2."
+    },
+    "manifest_sha256": {
+     "type": {
+      "value_type": "sha256_hex"
+     },
+     "required": true,
+     "description": "SHA-256 of the verified manifest."
+    },
+    "ciphertext_sha256": {
+     "type": {
+      "value_type": "sha256_hex"
+     },
+     "required": true,
+     "description": "SHA-256 of the remote encrypted object decrypted by Local PC."
+    },
+    "recipient_keyid": {
+     "type": {
+      "value_type": "keyid_16_hex"
+     },
+     "required": true,
+     "description": "64-bit uppercase hex encryption subkey ID used for decryption."
+    },
+    "verifier_host": {
+     "type": "string",
+     "required": true,
+     "max_bytes": 128,
+     "description": "Hostname of the Local PC verifier node."
+    },
+    "verifier_key_id": {
+     "type": "string",
+     "required": true,
+     "max_bytes": 128,
+     "description": "Ed25519 key_id from /etc/agent-platform/archive-verifiers.json."
+    },
+    "nonce_sha256": {
+     "type": {
+      "value_type": "sha256_hex"
+     },
+     "required": true,
+     "description": "SHA-256 of the consumed single-use 15m VPS challenge nonce."
+    },
+    "signature": {
+     "type": "string",
+     "required": true,
+     "max_bytes": 256,
+     "description": "Base64 or hex Ed25519 signature verified by ap-attest-recv."
+    },
+    "verified_at": {
+     "type": {
+      "value_type": "utc_time"
+     },
+     "required": true,
+     "description": "Local PC self-reported verification time (informational only; never used for TTL)."
+    },
+    "recorded_at": {
+     "type": {
+      "value_type": "utc_time"
+     },
+     "required": true,
+     "description": "Store-stamped receipt time ($now), authoritative for canary TTL checks (MF-2, T5)."
+    },
+    "legacy_source": {
+     "type": "boolean",
+     "required": false,
+     "description": "True when source archive lacked pre-19A ciphertext metadata; never counts as V1 pipeline proof (MF-1/MF-2)."
     }
    }
   }
@@ -14045,7 +14371,9 @@
            "key_custody",
            "deletion",
            "secret_removal",
-           "bypass_merge"
+           "bypass_merge",
+           "standing_policy_grant",
+           "standing_policy_enforce"
           ]
          ]
         },
@@ -18741,6 +19069,24 @@
      "type": "string",
      "required": false,
      "max_bytes": 128
+    },
+    "ciphertext_sha256": {
+     "type": {
+      "value_type": "sha256_hex"
+     },
+     "required": false
+    },
+    "recipient_keyid": {
+     "type": {
+      "value_type": "keyid_16_hex"
+     },
+     "required": false
+    },
+    "pipeline_digest": {
+     "type": {
+      "value_type": "sha256_hex"
+     },
+     "required": false
     }
    },
    "submission_criteria": [
@@ -19047,7 +19393,10 @@
       "count": "$count",
       "unresolved_hold_count": "$unresolved_hold_count",
       "client": "$client",
-      "agent": "$agent"
+      "agent": "$agent",
+      "ciphertext_sha256": "$ciphertext_sha256",
+      "recipient_keyid": "$recipient_keyid",
+      "pipeline_digest": "$pipeline_digest"
      }
     }
    ]
@@ -19215,7 +19564,7 @@
    ]
   },
   "close_offload_archive": {
-   "description": "Transition a pruned offload_archive to closed using the same consumed deletion owner_word bound to the archive.",
+   "description": "Transition a pruned offload_archive to closed using either the consumed deletion owner_word (lead) or the bound prune_policy_id (lead/prune_runner).",
    "parameters": {
     "archive": {
      "type": {
@@ -19227,7 +19576,7 @@
      "type": {
       "ref": "owner_word"
      },
-     "required": true
+     "required": false
     },
     "kept_changed": {
      "type": "integer",
@@ -19253,17 +19602,41 @@
      "type": "string",
      "required": false,
      "max_bytes": 128
+    },
+    "prune_policy_id": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 128
     }
    },
    "submission_criteria": [
     {
      "code": "archive_close_actor_denied",
-     "message": "only lead may close an offload_archive",
-     "all": [
+     "message": "only lead may close manually via owner_word; lead or prune_runner may close via prune_policy_id",
+     "any": [
       {
        "actor": {
         "role": "lead"
        }
+      },
+      {
+       "all": [
+        {
+         "actor": {
+          "role": "prune_runner"
+         }
+        },
+        {
+         "present": "$prune_policy_id"
+        },
+        {
+         "none": [
+          {
+           "present": "$owner_word"
+          }
+         ]
+        }
+       ]
       }
      ]
     },
@@ -19284,42 +19657,79 @@
     },
     {
      "code": "archive_close_owner_word",
-     "message": "closing requires the same used deletion owner_word bound to the pruned archive and word_target",
-     "all": [
+     "message": "closing requires either the bound used deletion owner_word OR the bound prune_policy_id",
+     "any": [
       {
-       "exists": "$owner_word"
-      },
-      {
-       "eq": [
-        "$owner_word.status",
-        "used"
+       "all": [
+        {
+         "present": "$owner_word"
+        },
+        {
+         "none": [
+          {
+           "present": "$prune_policy_id"
+          }
+         ]
+        },
+        {
+         "exists": "$owner_word"
+        },
+        {
+         "eq": [
+          "$owner_word.status",
+          "used"
+         ]
+        },
+        {
+         "eq": [
+          "$owner_word.act_class",
+          "deletion"
+         ]
+        },
+        {
+         "present": "$owner_word.target"
+        },
+        {
+         "present": "$archive.word_target"
+        },
+        {
+         "eq": [
+          "$owner_word.target",
+          "$archive.word_target"
+         ]
+        },
+        {
+         "present": "$archive.owner_word"
+        },
+        {
+         "eq": [
+          "$archive.owner_word",
+          "$owner_word"
+         ]
+        }
        ]
       },
       {
-       "eq": [
-        "$owner_word.act_class",
-        "deletion"
-       ]
-      },
-      {
-       "present": "$owner_word.target"
-      },
-      {
-       "present": "$archive.word_target"
-      },
-      {
-       "eq": [
-        "$owner_word.target",
-        "$archive.word_target"
-       ]
-      },
-      {
-       "present": "$archive.owner_word"
-      },
-      {
-       "eq": [
-        "$archive.owner_word",
-        "$owner_word"
+       "all": [
+        {
+         "present": "$prune_policy_id"
+        },
+        {
+         "none": [
+          {
+           "present": "$owner_word"
+          }
+         ]
+        },
+        {
+         "present": "$archive.prune_policy_id"
+        },
+        {
+         "eq": [
+          "$archive.prune_policy_id",
+          "$prune_policy_id"
+         ]
+        }
        ]
       }
      ]
@@ -19335,6 +19745,1039 @@
       "kept_with_session": "$kept_with_session",
       "already_absent": "$already_absent",
       "unresolved_hold_count": "$unresolved_hold_count",
+      "agent": "$agent",
+      "updated_at": "$now"
+     }
+    }
+   ]
+  },
+  "grant_standing_prune_policy": {
+   "description": "Grant a new immutable-scope standing_prune_policy strictly in dry_run mode, consuming a single-use standing_policy_grant owner_word bound to policy_id and canonical scope_digest (MF-3).",
+   "parameters": {
+    "policy": {
+     "type": {
+      "ref": "standing_prune_policy"
+     },
+     "required": true
+    },
+    "policy_id": {
+     "type": "string",
+     "required": true,
+     "max_bytes": 128
+    },
+    "classes": {
+     "type": {
+      "array": {
+       "value_type": "archive_class_kind"
+      }
+     },
+     "required": true
+    },
+    "verification_profile": {
+     "type": {
+      "value_type": "prune_verification_profile"
+     },
+     "required": true
+    },
+    "grace_days": {
+     "type": "integer",
+     "required": true
+    },
+    "max_bytes_per_cycle": {
+     "type": "integer",
+     "required": true
+    },
+    "max_bytes_per_day": {
+     "type": "integer",
+     "required": true
+    },
+    "max_files_per_cycle": {
+     "type": "integer",
+     "required": true
+    },
+    "canary_max_age_days": {
+     "type": "integer",
+     "required": true
+    },
+    "allowed_recipient_keyids": {
+     "type": {
+      "array": {
+       "value_type": "keyid_16_hex"
+      }
+     },
+     "required": true
+    },
+    "scope_digest": {
+     "type": {
+      "value_type": "sha256_hex"
+     },
+     "required": true
+    },
+    "min_dry_run_passes": {
+     "type": "integer",
+     "required": true
+    },
+    "expires_at": {
+     "type": {
+      "value_type": "utc_time"
+     },
+     "required": true
+    },
+    "owner_word": {
+     "type": {
+      "ref": "owner_word"
+     },
+     "required": true
+    }
+   },
+   "submission_criteria": [
+    {
+     "code": "policy_grant_actor_denied",
+     "message": "only lead may grant a standing_prune_policy",
+     "all": [
+      {
+       "actor": {
+        "role": "lead"
+       }
+      }
+     ]
+    },
+    {
+     "code": "policy_already_exists",
+     "message": "standing_prune_policy is immutable; choose a new policy_id",
+     "none": [
+      {
+       "exists": "$policy"
+      }
+     ]
+    },
+    {
+     "code": "policy_scope_invalid",
+     "message": "policy scope violates Class-A V2-only, V1 grace>=7, cap ceiling, or keyid rules",
+     "all": [
+      {
+       "eq": [
+        {
+         "fn": "sql_policy_scope_valid",
+         "args": {
+          "classes": "$classes",
+          "verification_profile": "$verification_profile",
+          "grace_days": "$grace_days",
+          "max_bytes_per_cycle": "$max_bytes_per_cycle",
+          "max_bytes_per_day": "$max_bytes_per_day",
+          "max_files_per_cycle": "$max_files_per_cycle",
+          "canary_max_age_days": "$canary_max_age_days",
+          "allowed_recipient_keyids": "$allowed_recipient_keyids"
+         }
+        },
+        "ok"
+       ]
+      }
+     ]
+    },
+    {
+     "code": "policy_expiry_out_of_bounds",
+     "message": "expires_at must be in the future and at most 90 days after store $now",
+     "all": [
+      {
+       "eq": [
+        {
+         "fn": "sql_policy_expiry_valid",
+         "args": {
+          "expires_at": "$expires_at"
+         }
+        },
+        1
+       ]
+      }
+     ]
+    },
+    {
+     "code": "policy_min_passes_invalid",
+     "message": "min_dry_run_passes must be at least 1",
+     "all": [
+      {
+       "ge": [
+        "$min_dry_run_passes",
+        1
+       ]
+      }
+     ]
+    },
+    {
+     "code": "policy_grant_word_invalid",
+     "message": "grant requires an unused granted standing_policy_grant owner_word matching the store-computed canonical policy target",
+     "all": [
+      {
+       "exists": "$owner_word"
+      },
+      {
+       "eq": [
+        "$owner_word.status",
+        "granted"
+       ]
+      },
+      {
+       "eq": [
+        "$owner_word.act_class",
+        "standing_policy_grant"
+       ]
+      },
+      {
+       "present": "$owner_word.target"
+      },
+      {
+       "eq": [
+        {
+         "fn": "sql_policy_word_target",
+         "args": {
+          "policy_id": "$policy_id",
+          "classes": "$classes",
+          "verification_profile": "$verification_profile",
+          "grace_days": "$grace_days",
+          "max_bytes_per_cycle": "$max_bytes_per_cycle",
+          "max_bytes_per_day": "$max_bytes_per_day",
+          "max_files_per_cycle": "$max_files_per_cycle",
+          "canary_max_age_days": "$canary_max_age_days",
+          "allowed_recipient_keyids": "$allowed_recipient_keyids",
+          "min_dry_run_passes": "$min_dry_run_passes",
+          "expires_at": "$expires_at",
+          "phase": "grant"
+         }
+        },
+        "$owner_word.target"
+       ]
+      }
+     ]
+    }
+   ],
+   "rules": [
+    {
+     "create_object": "standing_prune_policy",
+     "set": {
+      "policy_key": "$policy_id",
+      "status": "active",
+      "mode": "dry_run",
+      "classes": "$classes",
+      "verification_profile": "$verification_profile",
+      "grace_days": "$grace_days",
+      "max_bytes_per_cycle": "$max_bytes_per_cycle",
+      "max_bytes_per_day": "$max_bytes_per_day",
+      "max_files_per_cycle": "$max_files_per_cycle",
+      "canary_max_age_days": "$canary_max_age_days",
+      "allowed_recipient_keyids": "$allowed_recipient_keyids",
+      "scope_digest": "$scope_digest",
+      "min_dry_run_passes": "$min_dry_run_passes",
+      "granted_by_word": "$owner_word",
+      "granted_at": "$now",
+      "expires_at": "$expires_at"
+     }
+    },
+    {
+     "modify_object": "owner_word",
+     "set": {
+      "status": "used",
+      "used_at": "$now"
+     }
+    }
+   ]
+  },
+  "promote_standing_prune_policy": {
+   "description": "Promote an active dry_run standing_prune_policy to enforce after >=72h burn-in, >=min_dry_run_passes ok service_pass records, and a second standing_policy_enforce owner_word (with :v1-r25-ack for V1).",
+   "parameters": {
+    "policy": {
+     "type": {
+      "ref": "standing_prune_policy"
+     },
+     "required": true
+    },
+    "policy_id": {
+     "type": "string",
+     "required": true,
+     "max_bytes": 128
+    },
+    "owner_word": {
+     "type": {
+      "ref": "owner_word"
+     },
+     "required": true
+    }
+   },
+   "submission_criteria": [
+    {
+     "code": "policy_promote_actor_denied",
+     "message": "only lead may promote a standing_prune_policy to enforce",
+     "all": [
+      {
+       "actor": {
+        "role": "lead"
+       }
+      }
+     ]
+    },
+    {
+     "code": "policy_promote_precondition",
+     "message": "only an active dry_run standing_prune_policy matching policy_id may be promoted",
+     "all": [
+      {
+       "exists": "$policy"
+      },
+      {
+       "eq": [
+        "$policy.policy_key",
+        "$policy_id"
+       ]
+      },
+      {
+       "eq": [
+        "$policy.status",
+        "active"
+       ]
+      },
+      {
+       "eq": [
+        "$policy.mode",
+        "dry_run"
+       ]
+      }
+     ]
+    },
+    {
+     "code": "policy_promote_expired",
+     "message": "cannot promote an expired standing_prune_policy",
+     "all": [
+      {
+       "eq": [
+        {
+         "fn": "sql_policy_expiry_valid",
+         "args": {
+          "expires_at": "$policy.expires_at"
+         }
+        },
+        1
+       ]
+      }
+     ]
+    },
+    {
+     "code": "policy_burnin_not_met",
+     "message": "policy requires >=72h since store-stamped granted_at and >=min_dry_run_passes clean ok ap-disk-auto-prune.service passes",
+     "all": [
+      {
+       "eq": [
+        {
+         "fn": "sql_policy_burnin_ready",
+         "args": {
+          "policy_id": "$policy_id",
+          "granted_at": "$policy.granted_at",
+          "min_passes": "$policy.min_dry_run_passes"
+         }
+        },
+        1
+       ]
+      }
+     ]
+    },
+    {
+     "code": "policy_enforce_word_invalid",
+     "message": "promote requires an unused granted standing_policy_enforce owner_word matching the policy scope digest (with :v1-r25-ack for V1)",
+     "all": [
+      {
+       "exists": "$owner_word"
+      },
+      {
+       "eq": [
+        "$owner_word.status",
+        "granted"
+       ]
+      },
+      {
+       "eq": [
+        "$owner_word.act_class",
+        "standing_policy_enforce"
+       ]
+      },
+      {
+       "present": "$owner_word.target"
+      },
+      {
+       "eq": [
+        {
+         "fn": "sql_policy_word_target",
+         "args": {
+          "policy_id": "$policy_id",
+          "classes": "$policy.classes",
+          "verification_profile": "$policy.verification_profile",
+          "grace_days": "$policy.grace_days",
+          "max_bytes_per_cycle": "$policy.max_bytes_per_cycle",
+          "max_bytes_per_day": "$policy.max_bytes_per_day",
+          "max_files_per_cycle": "$policy.max_files_per_cycle",
+          "canary_max_age_days": "$policy.canary_max_age_days",
+          "allowed_recipient_keyids": "$policy.allowed_recipient_keyids",
+          "min_dry_run_passes": "$policy.min_dry_run_passes",
+          "expires_at": "$policy.expires_at",
+          "phase": "enforce"
+         }
+        },
+        "$owner_word.target"
+       ]
+      }
+     ]
+    }
+   ],
+   "rules": [
+    {
+     "modify_object": "standing_prune_policy",
+     "set": {
+      "mode": "enforce",
+      "promoted_by_word": "$owner_word",
+      "promoted_at": "$now"
+     }
+    },
+    {
+     "modify_object": "owner_word",
+     "set": {
+      "status": "used",
+      "used_at": "$now"
+     }
+    }
+   ]
+  },
+  "revoke_standing_prune_policy": {
+   "description": "Immediately revoke a standing_prune_policy, stamping revoked_at from store $now.",
+   "parameters": {
+    "policy": {
+     "type": {
+      "ref": "standing_prune_policy"
+     },
+     "required": true
+    },
+    "revoke_reason": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 600
+    }
+   },
+   "submission_criteria": [
+    {
+     "code": "policy_revoke_actor_denied",
+     "message": "only lead, prune_runner, or watch may revoke a standing_prune_policy",
+     "any": [
+      {
+       "actor": {
+        "role": "lead"
+       }
+      },
+      {
+       "actor": {
+        "role": "prune_runner"
+       }
+      },
+      {
+       "actor": {
+        "role": "watch"
+       }
+      }
+     ]
+    },
+    {
+     "code": "policy_revoke_precondition",
+     "message": "standing_prune_policy must exist and not already be revoked",
+     "all": [
+      {
+       "exists": "$policy"
+      },
+      {
+       "ne": [
+        "$policy.status",
+        "revoked"
+       ]
+      }
+     ]
+    }
+   ],
+   "rules": [
+    {
+     "modify_object": "standing_prune_policy",
+     "set": {
+      "status": "revoked",
+      "revoked_at": "$now",
+      "revoke_reason": "$revoke_reason"
+     }
+    }
+   ]
+  },
+  "record_restore_attestation": {
+   "description": "Record a verified archive_v2 Local PC decryption attestation (recorded_at=$now), transitioning the matching offload_archive to restorable and populating legacy ciphertext metadata if absent (MF-1, SF-6).",
+   "parameters": {
+    "attestation": {
+     "type": {
+      "ref": "restore_attestation"
+     },
+     "required": true
+    },
+    "archive": {
+     "type": {
+      "ref": "offload_archive"
+     },
+     "required": true
+    },
+    "archive_class": {
+     "type": {
+      "value_type": "archive_class_kind"
+     },
+     "required": true
+    },
+    "pipeline_digest": {
+     "type": {
+      "value_type": "sha256_hex"
+     },
+     "required": true
+    },
+    "manifest_sha256": {
+     "type": {
+      "value_type": "sha256_hex"
+     },
+     "required": true
+    },
+    "ciphertext_sha256": {
+     "type": {
+      "value_type": "sha256_hex"
+     },
+     "required": true
+    },
+    "recipient_keyid": {
+     "type": {
+      "value_type": "keyid_16_hex"
+     },
+     "required": true
+    },
+    "verifier_host": {
+     "type": "string",
+     "required": true,
+     "max_bytes": 128
+    },
+    "verifier_key_id": {
+     "type": "string",
+     "required": true,
+     "max_bytes": 128
+    },
+    "nonce_sha256": {
+     "type": {
+      "value_type": "sha256_hex"
+     },
+     "required": true
+    },
+    "signature": {
+     "type": "string",
+     "required": true,
+     "max_bytes": 256
+    },
+    "verified_at": {
+     "type": {
+      "value_type": "utc_time"
+     },
+     "required": true
+    },
+    "attestation_id": {
+     "type": "string",
+     "required": true,
+     "max_bytes": 128
+    },
+    "legacy_source": {
+     "type": "boolean",
+     "required": true
+    }
+   },
+   "submission_criteria": [
+    {
+     "code": "attestation_actor_denied",
+     "message": "only lead or attest_verifier may record restore attestations (never watch)",
+     "any": [
+      {
+       "actor": {
+        "role": "lead"
+       }
+      },
+      {
+       "actor": {
+        "role": "attest_verifier"
+       }
+      }
+     ]
+    },
+    {
+     "code": "attestation_archive_mismatch",
+     "message": "archive must exist in verified or restorable state and match archive_class and manifest_sha256",
+     "all": [
+      {
+       "exists": "$archive"
+      },
+      {
+       "in": [
+        "$archive.state",
+        [
+         "verified",
+         "restorable"
+        ]
+       ]
+      },
+      {
+       "eq": [
+        "$archive.archive_class",
+        "$archive_class"
+       ]
+      },
+      {
+       "present": "$archive.sha256"
+      },
+      {
+       "eq": [
+        "$archive.sha256",
+        "$manifest_sha256"
+       ]
+      }
+     ]
+    },
+    {
+     "code": "attestation_ciphertext_mismatch",
+     "message": "when archive already carries ciphertext_sha256/recipient_keyid/pipeline_digest, attestation must match exactly (absent legacy fields are populated per MF-1)",
+     "all": [
+      {
+       "none": [
+        {
+         "all": [
+          {
+           "present": "$archive.ciphertext_sha256"
+          },
+          {
+           "ne": [
+            "$archive.ciphertext_sha256",
+            "$ciphertext_sha256"
+           ]
+          }
+         ]
+        }
+       ]
+      },
+      {
+       "none": [
+        {
+         "all": [
+          {
+           "present": "$archive.recipient_keyid"
+          },
+          {
+           "ne": [
+            "$archive.recipient_keyid",
+            "$recipient_keyid"
+           ]
+          }
+         ]
+        }
+       ]
+      },
+      {
+       "none": [
+        {
+         "all": [
+          {
+           "present": "$archive.pipeline_digest"
+          },
+          {
+           "ne": [
+            "$archive.pipeline_digest",
+            "$pipeline_digest"
+           ]
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "code": "attestation_wildcard_keyid",
+     "message": "wildcard encryption subkey ID 0000000000000000 is forbidden",
+     "all": [
+      {
+       "ne": [
+        "$recipient_keyid",
+        "0000000000000000"
+       ]
+      }
+     ]
+    },
+    {
+     "code": "attestation_legacy_flag_invalid",
+     "message": "legacy_source must match store legacy status of archive (cannot launder pre-19A archive into V1 proof)",
+     "all": [
+      {
+       "present": "$archive.word_target"
+      },
+      {
+       "eq": [
+        {
+         "fn": "sql_legacy_flag_ok",
+         "args": {
+          "archive_word_target": "$archive.word_target",
+          "legacy_source": "$legacy_source"
+         }
+        },
+        1
+       ]
+      }
+     ]
+    }
+   ],
+   "rules": [
+    {
+     "create_object": "restore_attestation",
+     "set": {
+      "kind": "archive_v2",
+      "archive": "$archive",
+      "archive_class": "$archive_class",
+      "pipeline_digest": "$pipeline_digest",
+      "manifest_sha256": "$manifest_sha256",
+      "ciphertext_sha256": "$ciphertext_sha256",
+      "recipient_keyid": "$recipient_keyid",
+      "verifier_host": "$verifier_host",
+      "verifier_key_id": "$verifier_key_id",
+      "nonce_sha256": "$nonce_sha256",
+      "signature": "$signature",
+      "verified_at": "$verified_at",
+      "recorded_at": "$now",
+      "legacy_source": "$legacy_source"
+     }
+    },
+    {
+     "modify_object": "offload_archive",
+     "set": {
+      "state": "restorable",
+      "attestation_id": "$attestation_id",
+      "ciphertext_sha256": "$ciphertext_sha256",
+      "recipient_keyid": "$recipient_keyid",
+      "pipeline_digest": "$pipeline_digest",
+      "updated_at": "$now",
+      "legacy_v2_only": "$legacy_source"
+     }
+    }
+   ]
+  },
+  "record_key_canary": {
+   "description": "Record a synthetic key_canary Local PC decryption attestation (recorded_at=$now) proving key liveness only; never accepted as pipeline proof (MF-2, SF-6).",
+   "parameters": {
+    "attestation": {
+     "type": {
+      "ref": "restore_attestation"
+     },
+     "required": true
+    },
+    "archive_class": {
+     "type": {
+      "value_type": "archive_class_kind"
+     },
+     "required": true
+    },
+    "pipeline_digest": {
+     "type": {
+      "value_type": "sha256_hex"
+     },
+     "required": true
+    },
+    "manifest_sha256": {
+     "type": {
+      "value_type": "sha256_hex"
+     },
+     "required": true
+    },
+    "ciphertext_sha256": {
+     "type": {
+      "value_type": "sha256_hex"
+     },
+     "required": true
+    },
+    "recipient_keyid": {
+     "type": {
+      "value_type": "keyid_16_hex"
+     },
+     "required": true
+    },
+    "verifier_host": {
+     "type": "string",
+     "required": true,
+     "max_bytes": 128
+    },
+    "verifier_key_id": {
+     "type": "string",
+     "required": true,
+     "max_bytes": 128
+    },
+    "nonce_sha256": {
+     "type": {
+      "value_type": "sha256_hex"
+     },
+     "required": true
+    },
+    "signature": {
+     "type": "string",
+     "required": true,
+     "max_bytes": 256
+    },
+    "verified_at": {
+     "type": {
+      "value_type": "utc_time"
+     },
+     "required": true
+    }
+   },
+   "submission_criteria": [
+    {
+     "code": "canary_actor_denied",
+     "message": "only lead or attest_verifier may record key canary attestations",
+     "any": [
+      {
+       "actor": {
+        "role": "lead"
+       }
+      },
+      {
+       "actor": {
+        "role": "attest_verifier"
+       }
+      }
+     ]
+    },
+    {
+     "code": "canary_wildcard_keyid",
+     "message": "wildcard encryption subkey ID 0000000000000000 is forbidden",
+     "all": [
+      {
+       "ne": [
+        "$recipient_keyid",
+        "0000000000000000"
+       ]
+      }
+     ]
+    }
+   ],
+   "rules": [
+    {
+     "create_object": "restore_attestation",
+     "set": {
+      "kind": "key_canary",
+      "archive_class": "$archive_class",
+      "pipeline_digest": "$pipeline_digest",
+      "manifest_sha256": "$manifest_sha256",
+      "ciphertext_sha256": "$ciphertext_sha256",
+      "recipient_keyid": "$recipient_keyid",
+      "verifier_host": "$verifier_host",
+      "verifier_key_id": "$verifier_key_id",
+      "nonce_sha256": "$nonce_sha256",
+      "signature": "$signature",
+      "verified_at": "$verified_at",
+      "recorded_at": "$now"
+     }
+    }
+   ]
+  },
+  "stamp_offload_verified_at": {
+   "description": "Stamp verified_at from store $now on a verified/restorable offload_archive missing verified_at (never backfilled from updated_at, SF-7).",
+   "parameters": {
+    "archive": {
+     "type": {
+      "ref": "offload_archive"
+     },
+     "required": true
+    }
+   },
+   "submission_criteria": [
+    {
+     "code": "stamp_verified_actor_denied",
+     "message": "only lead or prune_runner may stamp verified_at (never watch)",
+     "any": [
+      {
+       "actor": {
+        "role": "lead"
+       }
+      },
+      {
+       "actor": {
+        "role": "prune_runner"
+       }
+      }
+     ]
+    },
+    {
+     "code": "stamp_verified_precondition",
+     "message": "archive must exist in verified or restorable state with remote proof and without existing verified_at",
+     "all": [
+      {
+       "exists": "$archive"
+      },
+      {
+       "in": [
+        "$archive.state",
+        [
+         "verified",
+         "restorable"
+        ]
+       ]
+      },
+      {
+       "present": "$archive.remote_id"
+      },
+      {
+       "present": "$archive.md5"
+      },
+      {
+       "present": "$archive.remote_bytes"
+      },
+      {
+       "none": [
+        {
+         "present": "$archive.verified_at"
+        }
+       ]
+      }
+     ]
+    }
+   ],
+   "rules": [
+    {
+     "modify_object": "offload_archive",
+     "set": {
+      "verified_at": "$now",
+      "updated_at": "$now"
+     }
+    }
+   ]
+  },
+  "auto_prune_offload_archive": {
+   "description": "Transition an offload_archive to pruned under an active enforce standing_prune_policy after passing all store-side split V1/V2, grace, cap, and hold checks.",
+   "parameters": {
+    "archive": {
+     "type": {
+      "ref": "offload_archive"
+     },
+     "required": true
+    },
+    "policy": {
+     "type": {
+      "ref": "standing_prune_policy"
+     },
+     "required": true
+    },
+    "policy_key": {
+     "type": "string",
+     "required": true,
+     "max_bytes": 128
+    },
+    "deleted": {
+     "type": "integer",
+     "required": true
+    },
+    "bytes_freed": {
+     "type": "integer",
+     "required": true
+    },
+    "kept_changed": {
+     "type": "integer",
+     "required": false
+    },
+    "kept_open": {
+     "type": "integer",
+     "required": false
+    },
+    "kept_with_session": {
+     "type": "integer",
+     "required": false
+    },
+    "already_absent": {
+     "type": "integer",
+     "required": false
+    },
+    "unresolved_hold_count": {
+     "type": "integer",
+     "required": false
+    },
+    "client": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 64
+    },
+    "agent": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 128
+    }
+   },
+   "submission_criteria": [
+    {
+     "code": "auto_prune_actor_denied",
+     "message": "only lead or prune_runner may auto-prune an offload_archive (never watch)",
+     "any": [
+      {
+       "actor": {
+        "role": "lead"
+       }
+      },
+      {
+       "actor": {
+        "role": "prune_runner"
+       }
+      }
+     ]
+    },
+    {
+     "code": "auto_prune_gate_refused",
+     "message": "standing_prune_policy gate rejected this archive (policy state, mode, expiry, split V1/V2 proof, legacy V2-only, grace, cap, or hold)",
+     "all": [
+      {
+       "exists": "$archive"
+      },
+      {
+       "exists": "$policy"
+      },
+      {
+       "eq": [
+        "$policy.policy_key",
+        "$policy_key"
+       ]
+      },
+      {
+       "present": "$archive.word_target"
+      },
+      {
+       "eq": [
+        {
+         "fn": "sql_auto_prune_gate_ok",
+         "args": {
+          "policy_key": "$policy_key",
+          "archive_word_target": "$archive.word_target",
+          "bytes_freed": "$bytes_freed"
+         }
+        },
+        "ok"
+       ]
+      }
+     ]
+    }
+   ],
+   "rules": [
+    {
+     "modify_object": "offload_archive",
+     "set": {
+      "state": "pruned",
+      "prune_policy_id": "$policy_key",
+      "deleted": "$deleted",
+      "bytes_freed": "$bytes_freed",
+      "kept_changed": "$kept_changed",
+      "kept_open": "$kept_open",
+      "kept_with_session": "$kept_with_session",
+      "already_absent": "$already_absent",
+      "unresolved_hold_count": "$unresolved_hold_count",
+      "client": "$client",
       "agent": "$agent",
       "updated_at": "$now"
      }
@@ -20609,6 +22052,233 @@
    },
    "answer_bytes": 262144,
    "sql": "SELECT\n  d.priority AS priority,\n  d.severity AS severity,\n  d.kind AS kind,\n  d.subject AS subject,\n  d.since_at AS since_at,\n  d.detail AS detail,\n  d.recommended_action AS recommended_action\nFROM (\n  SELECT\n    CASE\n      WHEN u.state = 'accepted'\n        AND coalesce(u.guarded, 0) = 1\n        AND coalesce(u.approved_head, '') != coalesce(u.head, '')\n        AND u.approval_packet_digest IS NOT NULL\n        THEN 1\n      WHEN u.state = 'accepted'\n        AND coalesce(u.guarded, 0) = 1\n        AND coalesce(u.approved_head, '') != coalesce(u.head, '')\n        AND u.approval_packet_digest IS NULL\n        THEN 1\n      WHEN u.state = 'merged'\n        AND u.use IS NOT NULL\n        AND u.use != ''\n        AND substr(u.use, 1, 5) != 'none:'\n        AND u.used_at IS NULL\n        AND (u.intent IS NULL OR i._key IS NULL OR coalesce(i.status, '') NOT IN ('met', 'retired'))\n        THEN 2\n      ELSE NULL\n    END AS priority,\n    CASE\n      WHEN u.state = 'accepted'\n        AND coalesce(u.guarded, 0) = 1\n        AND coalesce(u.approved_head, '') != coalesce(u.head, '')\n        THEN 'urgent'\n      WHEN u.state = 'merged'\n        AND u.use IS NOT NULL\n        AND u.use != ''\n        AND substr(u.use, 1, 5) != 'none:'\n        AND u.used_at IS NULL\n        AND (u.intent IS NULL OR i._key IS NULL OR coalesce(i.status, '') NOT IN ('met', 'retired'))\n        THEN 'act'\n      ELSE NULL\n    END AS severity,\n    CASE\n      WHEN u.state = 'accepted'\n        AND coalesce(u.guarded, 0) = 1\n        AND coalesce(u.approved_head, '') != coalesce(u.head, '')\n        AND u.approval_packet_digest IS NOT NULL\n        THEN 'approve_unit'\n      WHEN u.state = 'accepted'\n        AND coalesce(u.guarded, 0) = 1\n        AND coalesce(u.approved_head, '') != coalesce(u.head, '')\n        AND u.approval_packet_digest IS NULL\n        THEN 'packet_missing'\n      WHEN u.state = 'merged'\n        AND u.use IS NOT NULL\n        AND u.use != ''\n        AND substr(u.use, 1, 5) != 'none:'\n        AND u.used_at IS NULL\n        AND (u.intent IS NULL OR i._key IS NULL OR coalesce(i.status, '') NOT IN ('met', 'retired'))\n        THEN 'use_owed'\n      ELSE NULL\n    END AS kind,\n    u._key AS subject,\n    CASE\n      WHEN u.state = 'merged' THEN coalesce(u.merged_at, '')\n      ELSE coalesce(u.ready_at, '')\n    END AS since_at,\n    substr(\n      CASE\n        WHEN u.state = 'accepted' AND u.approval_packet_digest IS NOT NULL THEN u.approval_packet_digest\n        WHEN u.state = 'accepted' AND u.approval_packet_digest IS NULL THEN coalesce(u.head, '')\n        WHEN u.state = 'merged' THEN coalesce(u.use, '')\n        ELSE ''\n      END,\n      1,\n      64\n    ) AS detail,\n    CASE\n      WHEN u.state = 'accepted' AND u.approval_packet_digest IS NOT NULL THEN 'action:approve_unit'\n      WHEN u.state = 'accepted' AND u.approval_packet_digest IS NULL THEN 'action:record_approval_packet'\n      WHEN u.state = 'merged' THEN 'action:record_use'\n      ELSE ''\n    END AS recommended_action\n  FROM object_unit AS u\n  LEFT JOIN object_intent AS i\n    ON i._key = json_extract(u.intent, '$.native_key')\n  WHERE u.state IN ('accepted', 'merged')\n  UNION ALL\n  SELECT\n    CASE\n      WHEN q.due_at IS NOT NULL AND q.due_at < clk.now_ts THEN 1\n      ELSE 2\n    END AS priority,\n    CASE\n      WHEN q.due_at IS NOT NULL AND q.due_at < clk.now_ts THEN 'urgent'\n      ELSE 'act'\n    END AS severity,\n    'question_due' AS kind,\n    q._key AS subject,\n    coalesce(q.due_at, q.asked_at, '') AS since_at,\n    substr(coalesce(q.text, ''), 1, 64) AS detail,\n    'action:answer_question' AS recommended_action\n  FROM object_question AS q\n  JOIN (\n    SELECT\n      ont_day(CAST(:now AS INTEGER)) || 'T' || substr(printf('%d', 100 + (CAST(:now AS INTEGER) % 86400) / 3600), 2) || ':' || substr(printf('%d', 100 + (CAST(:now AS INTEGER) % 3600) / 60), 2) || ':' || substr(printf('%d', 100 + CAST(:now AS INTEGER) % 60), 2) || 'Z' AS now_ts\n  ) AS clk ON 1 = 1\n  WHERE q.state = 'open'\n  UNION ALL\n  SELECT\n    CASE\n      WHEN f.severity = 'urgent' THEN 1\n      WHEN f.severity = 'act' THEN 2\n      ELSE 3\n    END AS priority,\n    CASE\n      WHEN f.severity IN ('urgent', 'act', 'info') THEN f.severity\n      ELSE 'info'\n    END AS severity,\n    'finding_open' AS kind,\n    f._key AS subject,\n    coalesce(f.first_seen_at, '') AS since_at,\n    substr(coalesce(f.summary, ''), 1, 64) AS detail,\n    'action:plan_finding_as_unit|plan_finding_as_intent|close_finding|dismiss_finding' AS recommended_action\n  FROM object_finding AS f\n  WHERE f.state = 'open'\n  UNION ALL\n  SELECT\n    3 AS priority,\n    'info' AS severity,\n    'archive_prune' AS kind,\n    a._key AS subject,\n    coalesce(a.updated_at, a.cutoff, '') AS since_at,\n    substr(coalesce(a.archive_class, '') || ' ' || coalesce(a.state, '') || ' ' || coalesce(a.word_target, ''), 1, 64) AS detail,\n    'action:prune_offload_archive' AS recommended_action\n  FROM object_offload_archive AS a\n  WHERE a.state = 'restorable'\n     OR (a.state = 'planned' AND a.archive_class = 'rebuildable')\n  UNION ALL\n  SELECT\n    CASE\n      WHEN sp.until_at <= clk.now_ts THEN 1\n      ELSE 3\n    END AS priority,\n    CASE\n      WHEN sp.until_at <= clk.now_ts THEN 'urgent'\n      ELSE 'info'\n    END AS severity,\n    'suppression_review' AS kind,\n    sp._key AS subject,\n    coalesce(sp.until_at, '') AS since_at,\n    substr(\n      CASE WHEN sp.until_at <= clk.now_ts THEN 'expired_active ' ELSE 'expiring_24h ' END\n        || coalesce(sp.scope, '') || '/' || coalesce(sp.target, '') || ' ' || coalesce(sp.reason, ''),\n      1,\n      64\n    ) AS detail,\n    'action:end_suppression' AS recommended_action\n  FROM object_suppression AS sp\n  JOIN (\n    SELECT\n      ont_day(CAST(:now AS INTEGER)) || 'T' || substr(printf('%d', 100 + (CAST(:now AS INTEGER) % 86400) / 3600), 2) || ':' || substr(printf('%d', 100 + (CAST(:now AS INTEGER) % 3600) / 60), 2) || ':' || substr(printf('%d', 100 + CAST(:now AS INTEGER) % 60), 2) || 'Z' AS now_ts,\n      ont_day(CAST((:now + 86400) AS INTEGER)) || 'T' || substr(printf('%d', 100 + (CAST((:now + 86400) AS INTEGER) % 86400) / 3600), 2) || ':' || substr(printf('%d', 100 + (CAST((:now + 86400) AS INTEGER) % 3600) / 60), 2) || ':' || substr(printf('%d', 100 + CAST((:now + 86400) AS INTEGER) % 60), 2) || 'Z' AS soon_ts\n  ) AS clk ON 1 = 1\n  WHERE sp.status = 'active'\n    AND sp.until_at IS NOT NULL\n    AND sp.until_at <= clk.soon_ts\n) AS d\nWHERE d.kind IS NOT NULL\n  AND (:kind IS NULL OR d.kind = :kind)\n  AND (:after_subject IS NULL OR (:kind IS NOT NULL AND d.subject > :after_subject))\nORDER BY\n  CASE WHEN :kind IS NOT NULL THEN 0 ELSE d.priority END ASC,\n  CASE WHEN :kind IS NOT NULL THEN '' ELSE d.since_at END ASC,\n  d.kind ASC,\n  d.subject ASC\nLIMIT 80"
+  },
+  "sql_policy_scope_valid": {
+   "kind": "sql",
+   "description": "Validate standing_prune_policy scope bounds (Class-A V2-only, V1 grace>=7, caps, no wildcard keyid).",
+   "parameters": {
+    "classes": {
+     "type": {
+      "array": {
+       "value_type": "archive_class_kind"
+      }
+     },
+     "required": true
+    },
+    "verification_profile": {
+     "type": {
+      "value_type": "prune_verification_profile"
+     },
+     "required": true
+    },
+    "grace_days": {
+     "type": "integer",
+     "required": true
+    },
+    "max_bytes_per_cycle": {
+     "type": "integer",
+     "required": true
+    },
+    "max_bytes_per_day": {
+     "type": "integer",
+     "required": true
+    },
+    "max_files_per_cycle": {
+     "type": "integer",
+     "required": true
+    },
+    "canary_max_age_days": {
+     "type": "integer",
+     "required": true
+    },
+    "allowed_recipient_keyids": {
+     "type": {
+      "array": {
+       "value_type": "keyid_16_hex"
+      }
+     },
+     "required": true
+    }
+   },
+   "returns": "string",
+   "answer_bytes": 128,
+   "sql": "SELECT CASE WHEN (SELECT count(*) FROM json_each(:classes)) = 0 THEN 'empty_classes' WHEN EXISTS (SELECT 1 FROM json_each(:classes) AS c WHERE c.value IN ('codex-homes', 'deliver-reviews-gt7d')) THEN 'upload_only_class' WHEN :verification_profile = 'v1_ciphertext_proof' AND EXISTS (SELECT 1 FROM json_each(:classes) AS c WHERE c.value IN ('ont-v2-frozen', 'task-dirs', 'corpus-releases-old', 'session-records', 'codex-homes', 'deliver-reviews-gt7d')) THEN 'class_a_requires_v2' WHEN :verification_profile = 'v1_ciphertext_proof' AND :grace_days < 7 THEN 'v1_grace_too_short' WHEN :grace_days < 0 THEN 'grace_negative' WHEN :max_bytes_per_cycle <= 0 OR :max_bytes_per_cycle > 5368709120 THEN 'bytes_cycle_out_of_bounds' WHEN :max_bytes_per_day <= 0 OR :max_bytes_per_day > 10737418240 OR :max_bytes_per_day < :max_bytes_per_cycle THEN 'bytes_day_out_of_bounds' WHEN :max_files_per_cycle <= 0 OR :max_files_per_cycle > 50000 THEN 'files_cycle_out_of_bounds' WHEN :canary_max_age_days <= 0 OR :canary_max_age_days > 30 THEN 'canary_age_out_of_bounds' WHEN (SELECT count(*) FROM json_each(:allowed_recipient_keyids)) = 0 THEN 'empty_keyids' WHEN EXISTS (SELECT 1 FROM json_each(:allowed_recipient_keyids) AS k WHERE k.value = '0000000000000000') THEN 'wildcard_keyid' ELSE 'ok' END"
+  },
+  "sql_policy_expiry_valid": {
+   "kind": "sql",
+   "description": "Return 1 when expires_at is strictly in the future and at most 90 days after store :now.",
+   "parameters": {
+    "expires_at": {
+     "type": {
+      "value_type": "utc_time"
+     },
+     "required": true
+    }
+   },
+   "returns": "integer",
+   "answer_bytes": 32,
+   "sql": "SELECT CASE WHEN :expires_at > (ont_day(CAST((:now) AS INTEGER)) || 'T' || substr(CAST(100 + ((CAST((:now) AS INTEGER) % 86400) / 3600) AS TEXT), 2, 2) || ':' || substr(CAST(100 + ((CAST((:now) AS INTEGER) % 3600) / 60) AS TEXT), 2, 2) || ':' || substr(CAST(100 + (CAST((:now) AS INTEGER) % 60) AS TEXT), 2, 2) || 'Z') AND :expires_at <= (ont_day(CAST((:now + 7776000) AS INTEGER)) || 'T' || substr(CAST(100 + ((CAST((:now + 7776000) AS INTEGER) % 86400) / 3600) AS TEXT), 2, 2) || ':' || substr(CAST(100 + ((CAST((:now + 7776000) AS INTEGER) % 3600) / 60) AS TEXT), 2, 2) || ':' || substr(CAST(100 + (CAST((:now + 7776000) AS INTEGER) % 60) AS TEXT), 2, 2) || 'Z') THEN 1 ELSE 0 END"
+  },
+  "sql_policy_word_target": {
+   "kind": "sql",
+   "description": "Compute canonical store-verified owner_word.target directly from all policy scope fields (MF-3; :v1-r25-ack for V1 enforce).",
+   "parameters": {
+    "policy_id": {
+     "type": "string",
+     "required": true
+    },
+    "classes": {
+     "type": {
+      "array": {
+       "value_type": "archive_class_kind"
+      }
+     },
+     "required": true
+    },
+    "verification_profile": {
+     "type": {
+      "value_type": "prune_verification_profile"
+     },
+     "required": true
+    },
+    "grace_days": {
+     "type": "integer",
+     "required": true
+    },
+    "max_bytes_per_cycle": {
+     "type": "integer",
+     "required": true
+    },
+    "max_bytes_per_day": {
+     "type": "integer",
+     "required": true
+    },
+    "max_files_per_cycle": {
+     "type": "integer",
+     "required": true
+    },
+    "canary_max_age_days": {
+     "type": "integer",
+     "required": true
+    },
+    "allowed_recipient_keyids": {
+     "type": {
+      "array": {
+       "value_type": "keyid_16_hex"
+      }
+     },
+     "required": true
+    },
+    "min_dry_run_passes": {
+     "type": "integer",
+     "required": true
+    },
+    "expires_at": {
+     "type": {
+      "value_type": "utc_time"
+     },
+     "required": true
+    },
+    "phase": {
+     "type": "string",
+     "required": true
+    }
+   },
+   "returns": "string",
+   "answer_bytes": 300,
+   "sql": "SELECT 'ap-archive:policy:' || :policy_id || ':' || :verification_profile || ':' || CAST(:grace_days AS TEXT) || ':' || CAST(:max_bytes_per_cycle AS TEXT) || ':' || CAST(:max_bytes_per_day AS TEXT) || ':' || CAST(:max_files_per_cycle AS TEXT) || ':' || CAST(:canary_max_age_days AS TEXT) || ':' || CAST(:min_dry_run_passes AS TEXT) || ':' || :expires_at || ':' || coalesce((SELECT group_concat(c.value, ',') FROM (SELECT DISTINCT value FROM json_each(:classes) ORDER BY value ASC) AS c), '') || ':' || coalesce((SELECT group_concat(k.value, ',') FROM (SELECT DISTINCT upper(value) AS value FROM json_each(:allowed_recipient_keyids) ORDER BY value ASC) AS k), '') || CASE WHEN :phase = 'enforce' AND :verification_profile = 'v1_ciphertext_proof' THEN ':v1-r25-ack' ELSE '' END"
+  },
+  "sql_policy_burnin_ready": {
+   "kind": "sql",
+   "description": "Return 1 when granted_at <= now-72h, zero failed/degraded passes since granted_at, and >= min_passes ok dry_run_eligible passes exist for policy_id (ended_at <= now).",
+   "parameters": {
+    "policy_id": {
+     "type": "string",
+     "required": true
+    },
+    "granted_at": {
+     "type": {
+      "value_type": "utc_time"
+     },
+     "required": true
+    },
+    "min_passes": {
+     "type": "integer",
+     "required": true
+    }
+   },
+   "returns": "integer",
+   "answer_bytes": 32,
+   "sql": "SELECT CASE WHEN :granted_at <= (ont_day(CAST((:now - 259200) AS INTEGER)) || 'T' || substr(CAST(100 + ((CAST((:now - 259200) AS INTEGER) % 86400) / 3600) AS TEXT), 2, 2) || ':' || substr(CAST(100 + ((CAST((:now - 259200) AS INTEGER) % 3600) / 60) AS TEXT), 2, 2) || ':' || substr(CAST(100 + (CAST((:now - 259200) AS INTEGER) % 60) AS TEXT), 2, 2) || 'Z') AND :min_passes >= 1 AND NOT EXISTS (SELECT 1 FROM object_service_pass AS bad WHERE bad.service = 'ap-disk-auto-prune.service' AND bad.outcome IN ('failed', 'degraded') AND bad.started_at >= :granted_at AND bad.ended_at <= (ont_day(CAST((:now) AS INTEGER)) || 'T' || substr(CAST(100 + ((CAST((:now) AS INTEGER) % 86400) / 3600) AS TEXT), 2, 2) || ':' || substr(CAST(100 + ((CAST((:now) AS INTEGER) % 3600) / 60) AS TEXT), 2, 2) || ':' || substr(CAST(100 + (CAST((:now) AS INTEGER) % 60) AS TEXT), 2, 2) || 'Z')) AND (SELECT count(*) FROM object_service_pass AS sp WHERE sp.service = 'ap-disk-auto-prune.service' AND sp.outcome = 'ok' AND sp.started_at >= :granted_at AND sp.ended_at <= (ont_day(CAST((:now) AS INTEGER)) || 'T' || substr(CAST(100 + ((CAST((:now) AS INTEGER) % 86400) / 3600) AS TEXT), 2, 2) || ':' || substr(CAST(100 + ((CAST((:now) AS INTEGER) % 3600) / 60) AS TEXT), 2, 2) || ':' || substr(CAST(100 + (CAST((:now) AS INTEGER) % 60) AS TEXT), 2, 2) || 'Z') AND EXISTS (SELECT 1 FROM json_each(sp.members) AS m WHERE json_extract(m.value, '$.member') = :policy_id AND json_extract(m.value, '$.reason_code') = 'dry_run_eligible')) >= :min_passes THEN 1 ELSE 0 END"
+  },
+  "sql_auto_prune_gate_ok": {
+   "kind": "sql",
+   "description": "Authoritative store-side check for auto_prune_offload_archive: policy active/enforce/unexpired, split V1/V2 Gate 2, legacy rules, grace, caps, and zero active holds.",
+   "parameters": {
+    "policy_key": {
+     "type": "string",
+     "required": true
+    },
+    "archive_word_target": {
+     "type": "string",
+     "required": true
+    },
+    "bytes_freed": {
+     "type": "integer",
+     "required": true
+    }
+   },
+   "returns": "string",
+   "answer_bytes": 128,
+   "sql": "SELECT CASE WHEN (SELECT count(*) FROM object_offload_archive WHERE word_target = :archive_word_target) != 1 THEN 'archive_ambiguous' ELSE coalesce((SELECT CASE WHEN p.status != 'active' THEN 'policy_not_active' WHEN p.mode != 'enforce' THEN 'policy_not_enforced' WHEN p.expires_at <= (ont_day(CAST((:now) AS INTEGER)) || 'T' || substr(CAST(100 + ((CAST((:now) AS INTEGER) % 86400) / 3600) AS TEXT), 2, 2) || ':' || substr(CAST(100 + ((CAST((:now) AS INTEGER) % 3600) / 60) AS TEXT), 2, 2) || ':' || substr(CAST(100 + (CAST((:now) AS INTEGER) % 60) AS TEXT), 2, 2) || 'Z') THEN 'policy_expired' WHEN a.archive_class IN ('codex-homes', 'deliver-reviews-gt7d') THEN 'upload_only_class' WHEN NOT EXISTS (SELECT 1 FROM json_each(p.classes) AS c WHERE c.value = a.archive_class) THEN 'class_not_in_policy' WHEN a.state NOT IN ('verified', 'restorable') THEN 'archive_state_invalid' WHEN a.verified_at IS NULL THEN 'verified_at_missing' WHEN a.verified_at > (ont_day(CAST((:now - (p.grace_days * 86400)) AS INTEGER)) || 'T' || substr(CAST(100 + ((CAST((:now - (p.grace_days * 86400)) AS INTEGER) % 86400) / 3600) AS TEXT), 2, 2) || ':' || substr(CAST(100 + ((CAST((:now - (p.grace_days * 86400)) AS INTEGER) % 3600) / 60) AS TEXT), 2, 2) || ':' || substr(CAST(100 + (CAST((:now - (p.grace_days * 86400)) AS INTEGER) % 60) AS TEXT), 2, 2) || 'Z') THEN 'grace_not_elapsed' WHEN :bytes_freed < 0 OR :bytes_freed > p.max_bytes_per_cycle THEN 'bytes_cycle_exceeded' WHEN (:bytes_freed + coalesce((SELECT sum(coalesce(x.bytes_freed, 0)) FROM object_offload_archive AS x WHERE x.state IN ('pruned', 'closed') AND x.prune_policy_id IS NOT NULL AND x.updated_at >= (ont_day(CAST((:now - 86400) AS INTEGER)) || 'T' || substr(CAST(100 + ((CAST((:now - 86400) AS INTEGER) % 86400) / 3600) AS TEXT), 2, 2) || ':' || substr(CAST(100 + ((CAST((:now - 86400) AS INTEGER) % 3600) / 60) AS TEXT), 2, 2) || ':' || substr(CAST(100 + (CAST((:now - 86400) AS INTEGER) % 60) AS TEXT), 2, 2) || 'Z')), 0)) > p.max_bytes_per_day THEN 'bytes_day_exceeded' WHEN EXISTS (SELECT 1 FROM object_hold AS h WHERE h.status = 'active' AND (h.subject IS NULL OR json_extract(h.subject, '$.object_type') = 'host' OR (json_extract(h.subject, '$.object_type') = 'offload_archive' AND json_extract(h.subject, '$.native_key') = a._key) )) THEN 'active_hold_blocks_prune' WHEN p.verification_profile = 'v2_pc_decrypt_attest' AND (a.state != 'restorable' OR a.attestation_id IS NULL OR NOT EXISTS (SELECT 1 FROM object_restore_attestation AS r WHERE r._key = a.attestation_id AND r.kind = 'archive_v2' AND json_extract(r.archive, '$.native_key') = a._key AND r.archive_class = a.archive_class AND r.manifest_sha256 = a.sha256 AND r.ciphertext_sha256 = a.ciphertext_sha256 AND r.recipient_keyid = a.recipient_keyid AND r.pipeline_digest = a.pipeline_digest AND EXISTS (SELECT 1 FROM json_each(p.allowed_recipient_keyids) AS k WHERE k.value = r.recipient_keyid))) THEN 'v2_attestation_missing' WHEN p.verification_profile = 'v1_ciphertext_proof' AND (coalesce(a.legacy_v2_only, 0) = 1 OR a.ciphertext_sha256 IS NULL OR a.recipient_keyid IS NULL OR a.pipeline_digest IS NULL) THEN 'legacy_requires_v2' WHEN p.verification_profile = 'v1_ciphertext_proof' AND NOT EXISTS (SELECT 1 FROM json_each(p.allowed_recipient_keyids) AS k WHERE k.value = a.recipient_keyid) THEN 'recipient_keyid_denied' WHEN p.verification_profile = 'v1_ciphertext_proof' AND NOT EXISTS (SELECT 1 FROM object_restore_attestation AS r WHERE r.kind = 'archive_v2' AND coalesce(r.legacy_source, 0) = 0 AND r.archive_class = a.archive_class AND r.pipeline_digest = a.pipeline_digest) THEN 'pipeline_digest_unverified' WHEN p.verification_profile = 'v1_ciphertext_proof' AND NOT EXISTS (SELECT 1 FROM object_restore_attestation AS r WHERE r.recipient_keyid = a.recipient_keyid AND r.recorded_at >= (ont_day(CAST((:now - (p.canary_max_age_days * 86400)) AS INTEGER)) || 'T' || substr(CAST(100 + ((CAST((:now - (p.canary_max_age_days * 86400)) AS INTEGER) % 86400) / 3600) AS TEXT), 2, 2) || ':' || substr(CAST(100 + ((CAST((:now - (p.canary_max_age_days * 86400)) AS INTEGER) % 3600) / 60) AS TEXT), 2, 2) || ':' || substr(CAST(100 + (CAST((:now - (p.canary_max_age_days * 86400)) AS INTEGER) % 60) AS TEXT), 2, 2) || 'Z')) THEN 'canary_expired' ELSE 'ok' END FROM object_standing_prune_policy AS p JOIN object_offload_archive AS a ON a.word_target = :archive_word_target WHERE p._key = :policy_key ORDER BY a._key ASC LIMIT 1), 'policy_or_archive_missing') END"
+  },
+  "sql_attestation_fresh_for_class": {
+   "kind": "sql",
+   "description": "Read-only split V1 Gate 2 status for an (archive_class, pipeline_digest, recipient_keyid, max_age_days) tuple.",
+   "parameters": {
+    "archive_class": {
+     "type": {
+      "value_type": "archive_class_kind"
+     },
+     "required": true
+    },
+    "pipeline_digest": {
+     "type": {
+      "value_type": "sha256_hex"
+     },
+     "required": true
+    },
+    "recipient_keyid": {
+     "type": {
+      "value_type": "keyid_16_hex"
+     },
+     "required": true
+    },
+    "max_age_days": {
+     "type": "integer",
+     "required": true
+    }
+   },
+   "returns": "string",
+   "answer_bytes": 64,
+   "sql": "SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM object_restore_attestation AS r WHERE r.kind = 'archive_v2' AND coalesce(r.legacy_source, 0) = 0 AND r.archive_class = :archive_class AND r.pipeline_digest = :pipeline_digest) THEN 'pipeline_digest_unverified' WHEN NOT EXISTS (SELECT 1 FROM object_restore_attestation AS r WHERE r.recipient_keyid = :recipient_keyid AND r.recorded_at >= (ont_day(CAST((:now - (:max_age_days * 86400)) AS INTEGER)) || 'T' || substr(CAST(100 + ((CAST((:now - (:max_age_days * 86400)) AS INTEGER) % 86400) / 3600) AS TEXT), 2, 2) || ':' || substr(CAST(100 + ((CAST((:now - (:max_age_days * 86400)) AS INTEGER) % 3600) / 60) AS TEXT), 2, 2) || ':' || substr(CAST(100 + (CAST((:now - (:max_age_days * 86400)) AS INTEGER) % 60) AS TEXT), 2, 2) || 'Z')) THEN 'canary_expired' ELSE 'ok' END"
+  },
+  "sql_legacy_flag_ok": {
+   "kind": "sql",
+   "description": "Verify client-supplied legacy_source boolean matches store state of archive (MF-1/MF-2).",
+   "parameters": {
+    "archive_word_target": {
+     "type": "string",
+     "required": true
+    },
+    "legacy_source": {
+     "type": "boolean",
+     "required": true
+    }
+   },
+   "returns": "integer",
+   "answer_bytes": 32,
+   "sql": "SELECT CASE WHEN (SELECT count(*) FROM object_offload_archive WHERE word_target = :archive_word_target) = 1 AND EXISTS (SELECT 1 FROM object_offload_archive AS a WHERE a.word_target = :archive_word_target AND (CASE WHEN (a.ciphertext_sha256 IS NULL OR a.recipient_keyid IS NULL OR a.pipeline_digest IS NULL OR coalesce(a.legacy_v2_only, 0) = 1) THEN 1 ELSE 0 END) = :legacy_source) THEN 1 ELSE 0 END"
   }
  },
  "grants": [
@@ -20637,9 +22307,11 @@
     "question",
     "repository",
     "request",
+    "restore_attestation",
     "review",
     "run",
     "service_pass",
+    "standing_prune_policy",
     "suppression",
     "trunk",
     "unit",
@@ -20680,6 +22352,8 @@
     "share",
     "sql_active_suppressions",
     "sql_archives_pending_prune",
+    "sql_attestation_fresh_for_class",
+    "sql_auto_prune_gate_ok",
     "sql_check_host",
     "sql_ci_flow",
     "sql_cost_by_role",
@@ -20692,6 +22366,7 @@
     "sql_first_units_valid",
     "sql_forest_brief",
     "sql_handover_bytes",
+    "sql_legacy_flag_ok",
     "sql_list_size",
     "sql_list_widest",
     "sql_merge_clearance",
@@ -20705,6 +22380,10 @@
     "sql_owner_words",
     "sql_pace",
     "sql_pass_outcome_of",
+    "sql_policy_burnin_ready",
+    "sql_policy_expiry_valid",
+    "sql_policy_scope_valid",
+    "sql_policy_word_target",
     "sql_pool_daily_share",
     "sql_relevels",
     "sql_route_model",
@@ -20749,9 +22428,11 @@
     "question",
     "repository",
     "request",
+    "restore_attestation",
     "review",
     "run",
     "service_pass",
+    "standing_prune_policy",
     "suppression",
     "trunk",
     "unit",
@@ -20772,6 +22453,7 @@
     "approve_unit_by_policy",
     "ask_question",
     "assume_intent",
+    "auto_prune_offload_archive",
     "block_wave",
     "carry_hold_role",
     "carry_install_role",
@@ -20799,6 +22481,7 @@
     "end_suppression",
     "extend_session",
     "grant_owner_word",
+    "grant_standing_prune_policy",
     "import_offload_archive",
     "lift_hold",
     "mark_design_reviewed",
@@ -20815,6 +22498,7 @@
     "permit_landing",
     "plan_finding_as_intent",
     "plan_finding_as_unit",
+    "promote_standing_prune_policy",
     "prune_offload_archive",
     "ready_unit",
     "record_approval_packet",
@@ -20823,9 +22507,11 @@
     "record_eval_run",
     "record_head",
     "record_host_readings",
+    "record_key_canary",
     "record_offload_archive",
     "record_principle",
     "record_request",
+    "record_restore_attestation",
     "record_service_pass",
     "record_session",
     "record_use",
@@ -20838,12 +22524,14 @@
     "retire_principle",
     "revoke_owner_word",
     "revoke_review",
+    "revoke_standing_prune_policy",
     "route_request",
     "see_finding_again",
     "set_hold",
     "set_intent_principles",
     "set_request_aside",
     "set_suppression",
+    "stamp_offload_verified_at",
     "start_agent_session",
     "start_install",
     "start_merge",
@@ -20871,6 +22559,8 @@
     "share",
     "sql_active_suppressions",
     "sql_archives_pending_prune",
+    "sql_attestation_fresh_for_class",
+    "sql_auto_prune_gate_ok",
     "sql_check_host",
     "sql_ci_flow",
     "sql_cost_by_role",
@@ -20883,6 +22573,7 @@
     "sql_first_units_valid",
     "sql_forest_brief",
     "sql_handover_bytes",
+    "sql_legacy_flag_ok",
     "sql_list_size",
     "sql_list_widest",
     "sql_merge_clearance",
@@ -20896,6 +22587,10 @@
     "sql_owner_words",
     "sql_pace",
     "sql_pass_outcome_of",
+    "sql_policy_burnin_ready",
+    "sql_policy_expiry_valid",
+    "sql_policy_scope_valid",
+    "sql_policy_word_target",
     "sql_pool_daily_share",
     "sql_relevels",
     "sql_route_model",
@@ -20940,9 +22635,11 @@
     "question",
     "repository",
     "request",
+    "restore_attestation",
     "review",
     "run",
     "service_pass",
+    "standing_prune_policy",
     "suppression",
     "trunk",
     "unit",
@@ -20995,9 +22692,11 @@
     "question",
     "repository",
     "request",
+    "restore_attestation",
     "review",
     "run",
     "service_pass",
+    "standing_prune_policy",
     "suppression",
     "trunk",
     "unit",
@@ -21080,9 +22779,11 @@
     "question",
     "repository",
     "request",
+    "restore_attestation",
     "review",
     "run",
     "service_pass",
+    "standing_prune_policy",
     "suppression",
     "trunk",
     "unit",
@@ -21133,9 +22834,11 @@
     "question",
     "repository",
     "request",
+    "restore_attestation",
     "review",
     "run",
     "service_pass",
+    "standing_prune_policy",
     "suppression",
     "trunk",
     "unit",
@@ -21196,9 +22899,11 @@
     "question",
     "repository",
     "request",
+    "restore_attestation",
     "review",
     "run",
     "service_pass",
+    "standing_prune_policy",
     "suppression",
     "trunk",
     "unit",
@@ -21261,9 +22966,11 @@
     "question",
     "repository",
     "request",
+    "restore_attestation",
     "review",
     "run",
     "service_pass",
+    "standing_prune_policy",
     "suppression",
     "trunk",
     "unit",
@@ -21310,9 +23017,11 @@
     "question",
     "repository",
     "request",
+    "restore_attestation",
     "review",
     "run",
     "service_pass",
+    "standing_prune_policy",
     "suppression",
     "trunk",
     "unit",
@@ -21336,6 +23045,8 @@
     "share",
     "sql_active_suppressions",
     "sql_archives_pending_prune",
+    "sql_attestation_fresh_for_class",
+    "sql_auto_prune_gate_ok",
     "sql_check_host",
     "sql_ci_flow",
     "sql_cost_by_role",
@@ -21348,6 +23059,7 @@
     "sql_first_units_valid",
     "sql_forest_brief",
     "sql_handover_bytes",
+    "sql_legacy_flag_ok",
     "sql_list_size",
     "sql_list_widest",
     "sql_merge_clearance",
@@ -21361,6 +23073,10 @@
     "sql_owner_words",
     "sql_pace",
     "sql_pass_outcome_of",
+    "sql_policy_burnin_ready",
+    "sql_policy_expiry_valid",
+    "sql_policy_scope_valid",
+    "sql_policy_word_target",
     "sql_pool_daily_share",
     "sql_relevels",
     "sql_route_model",
@@ -21378,6 +23094,100 @@
     "sql_work_brief",
     "sql_write_set_overlap"
    ]
+  },
+  {
+   "principal": "agent",
+   "role": "prune_runner",
+   "scope": {},
+   "read": [
+    "account",
+    "agent_session",
+    "automation_rule",
+    "check_run",
+    "credit_pool",
+    "criterion",
+    "decision",
+    "eval_run",
+    "finding",
+    "hold",
+    "host",
+    "install",
+    "installed_artifact",
+    "intent",
+    "merge",
+    "offload_archive",
+    "owner_word",
+    "principle",
+    "question",
+    "repository",
+    "request",
+    "restore_attestation",
+    "review",
+    "run",
+    "service_pass",
+    "standing_prune_policy",
+    "suppression",
+    "trunk",
+    "unit",
+    "wave"
+   ],
+   "derive": [],
+   "actions": [
+    "auto_prune_offload_archive",
+    "close_offload_archive",
+    "record_service_pass",
+    "revoke_standing_prune_policy",
+    "stamp_offload_verified_at"
+   ],
+   "functions": [
+    "sql_archives_pending_prune",
+    "sql_attestation_fresh_for_class",
+    "sql_auto_prune_gate_ok",
+    "sql_pass_outcome_of"
+   ]
+  },
+  {
+   "principal": "agent",
+   "role": "attest_verifier",
+   "scope": {},
+   "read": [
+    "account",
+    "agent_session",
+    "automation_rule",
+    "check_run",
+    "credit_pool",
+    "criterion",
+    "decision",
+    "eval_run",
+    "finding",
+    "hold",
+    "host",
+    "install",
+    "installed_artifact",
+    "intent",
+    "merge",
+    "offload_archive",
+    "owner_word",
+    "principle",
+    "question",
+    "repository",
+    "request",
+    "restore_attestation",
+    "review",
+    "run",
+    "service_pass",
+    "standing_prune_policy",
+    "suppression",
+    "trunk",
+    "unit",
+    "wave"
+   ],
+   "derive": [],
+   "actions": [
+    "record_key_canary",
+    "record_restore_attestation"
+   ],
+   "functions": []
   },
   {
    "principal": "agent",

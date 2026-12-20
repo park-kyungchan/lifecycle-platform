@@ -48,7 +48,7 @@ fn grants_hold_the_roles_of_the_table() {
             && s["version"] == common::current_work_schema_version()
     );
     let grants = s["grants"].as_array().unwrap();
-    assert_eq!(grants.len(), 14);
+    assert_eq!(grants.len(), 16);
     // The grant without a role: the reads and derivations of all kept OTs, no actions, and every work function.
     let functions = sorted(
         s["functions"]
@@ -75,6 +75,8 @@ fn grants_hold_the_roles_of_the_table() {
         "measure",
         "train",
         "rule",
+        "prune_runner",
+        "attest_verifier",
     ]
     .into_iter()
     .chain(STAGES)
@@ -128,7 +130,8 @@ fn grants_hold_the_roles_of_the_table() {
         "use_owner_word",
         "import_offload_archive",
         "prune_offload_archive",
-        "close_offload_archive",
+        "grant_standing_prune_policy",
+        "promote_standing_prune_policy",
     ] {
         let owners: Vec<&str> = held
             .iter()
@@ -137,6 +140,21 @@ fn grants_hold_the_roles_of_the_table() {
             .collect();
         assert_eq!(owners, ["lead"], "{gate}");
     }
+    // `close_offload_archive` accepts manual `owner_word` (lead-only criterion) or `prune_policy_id` (prune_runner).
+    let close_owners: Vec<&str> = held
+        .iter()
+        .filter(|(_, g)| {
+            strings(&g["actions"])
+                .iter()
+                .any(|a| a == "close_offload_archive")
+        })
+        .map(|(r, _)| *r)
+        .collect();
+    assert_eq!(
+        close_owners,
+        ["lead", "prune_runner"],
+        "close_offload_archive"
+    );
     // A stage role applies nothing and calls no schema function.
     for role in STAGES {
         assert_eq!(held[role]["actions"], json!([]), "{role}");
@@ -211,7 +229,11 @@ fn grants_hold_the_roles_of_the_table() {
         })
         .map(|(r, _)| *r)
         .collect();
-    assert_eq!(rsp_owners, ["lead", "watch"], "record_service_pass");
+    assert_eq!(
+        rsp_owners,
+        ["lead", "prune_runner", "watch"],
+        "record_service_pass"
+    );
     let health_owners: Vec<&str> = held
         .iter()
         .filter(|(_, g)| {
@@ -473,6 +495,7 @@ fn every_service_names_its_role() {
         ("ap-bypass-audit", "watch"),
         ("ap-record-triage", "watch"),
         ("ap-local-hygiene", "watch"),
+        ("ap-disk-auto-prune", "prune_runner"),
         ("ap-measure-sessions", "measure"),
         ("ap-restore-drill", "measure"),
         ("ap-storage-check", "verifier"),

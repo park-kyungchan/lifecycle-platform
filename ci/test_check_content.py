@@ -834,7 +834,7 @@ class OntologyUseSchemaLists(Scratch, unittest.TestCase):
     def test_an_out_of_sync_list_in_ontology_use_fails(self):
         root = self.fixture()
         path = root / "content" / self.DOC
-        text = path.read_text(encoding="utf-8").replace(", `sql_decisions_due`.", ".", 1)
+        text = path.read_text(encoding="utf-8").replace(", `sql_legacy_flag_ok`.", ".", 1)
         self.write_doc(root, text)
         code, out = run_check(root)
         self.assertEqual(code, 1, out)

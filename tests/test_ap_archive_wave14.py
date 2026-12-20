@@ -220,10 +220,10 @@ class ApArchiveWave14Tests(unittest.TestCase):
 
     # W14-T01: schema work@58 enum contract
     def test_w14_t01_schema_work58_enum(self):
-        self.assertEqual(self.schema["version"], 58)
+        self.assertGreaterEqual(self.schema["version"], 58)
         vt = self.schema["value_types"]["archive_class_kind"]
         self.assertEqual(vt["base"], "string")
-        self.assertEqual(len(vt["enum"]), 11)
+        self.assertGreaterEqual(len(vt["enum"]), 11)
         self.assertIn("ont-v2-frozen", vt["enum"])
         self.assertIn("pg-hot-dumps-old", vt["enum"])
         self.assertEqual(self.mod.CLASSES["ont-v2-frozen"]["upload_only"], True)
