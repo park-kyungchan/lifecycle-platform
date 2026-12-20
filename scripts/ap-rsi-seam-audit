@@ -549,6 +549,16 @@ def render_dismissal_block(active_dismissals: list[dict[str, str]]) -> str:
     return text
 
 
+def _is_rust_xid_start(ch: str) -> bool:
+    return ch == "_" or ch.isidentifier()
+
+
+def _is_rust_xid_continue(ch: str) -> bool:
+    # Python 3.12 str.isidentifier() exposes Unicode UAX #31 XID_Continue
+    # (including combining marks such as U+0301) with zero external dependencies.
+    return ch == "_" or ("a" + ch).isidentifier()
+
+
 def _extract_rust_fn_block(
     raw: bytes, fn_start_re: re.Pattern[str], *, max_bytes: int
 ) -> tuple[bytes, bool]:
@@ -624,11 +634,12 @@ def _extract_rust_fn_block(
                 block_comment_depth = 1
                 i += 2
                 continue
-            # Raw identifier (`r#ident`, e.g. `r#cr"\"}`) must not be misread as `cr"..."`.
-            prev_ok = i == 0 or not (line[i - 1].isalnum() or line[i - 1] == "_")
-            if prev_ok and ch == "r" and i + 2 < n and line[i + 1] == "#" and (line[i + 2].isalpha() or line[i + 2] == "_"):
+            # Raw identifier (`r#ident`, e.g. `r#cr"\"}` or `r#e\u0301cr"\"}`)
+            # must not be misread as a raw string prefix (`r`, `br`, `cr`).
+            prev_ok = i == 0 or not _is_rust_xid_continue(line[i - 1])
+            if prev_ok and ch == "r" and i + 2 < n and line[i + 1] == "#" and _is_rust_xid_start(line[i + 2]):
                 j = i + 3
-                while j < n and (line[j].isalnum() or line[j] == "_"):
+                while j < n and _is_rust_xid_continue(line[j]):
                     j += 1
                 i = j
                 continue

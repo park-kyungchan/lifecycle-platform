@@ -321,8 +321,9 @@ class RsiSeamAuditTest(unittest.TestCase):
             b"    let raw = r#\"}\n"
             b"}\"#;\n"
             b"    let craw = cr#\"\"\"#;\n"
-            b"    eat!(r#cr\"\\\"}\");\n"
-            b"    let tail_marker = 42;\n"
+            + b"    eat!(r#cr\"\\\"}\");\n"
+            + "    eat!(r#e\u0301cr\"\\\"}\");\n".encode("utf-8")
+            + b"    let tail_marker = 42;\n"
             b"}\n"
             b"fn next_fn() {}\n"
         )
