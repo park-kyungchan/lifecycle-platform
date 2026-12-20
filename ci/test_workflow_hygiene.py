@@ -23,7 +23,6 @@ SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 ALLOW_WRITE_RE = re.compile(r"#\s*hygiene-allow-write:\s*\S+")
 ALLOW_TIMEOUT_RE = re.compile(r"#\s*hygiene-allow-timeout:\s*\S+")
 JOB_HEADER_RE = re.compile(r"^  ([A-Za-z0-9_-]+):\s*(?:#.*)?$")
-BLOCK_SCALAR_RE = re.compile(r":\s*[|>][0-9+-]*\s*(?:#.*)?$")
 CANONICAL_DISPATCH_CONCURRENCY_GROUP = (
     "${{ github.event_name == 'pull_request' && format('rust-pr-{0}', github.ref) "
     "|| github.event_name == 'workflow_dispatch' && format('rust-dispatch-{0}-{1}', inputs.pull_request, inputs.head) "
@@ -44,63 +43,27 @@ def _strip_shell_comments(run_script: str) -> list[str]:
 
 
 def _compute_non_comment_mask(raw_lines: list[str]) -> list[bool]:
-    """Mark lines inside YAML block scalars (`|` / `>`) OR multiline quoted scalars."""
+    """Use PyYAML's real lexer (`yaml.scan`) to mask every line belonging to a scalar value.
+
+    A line is masked if it falls inside a block/quoted scalar (`'`, `"`, `|`, `>`) or on a
+    continuation line of a multiline plain scalar — so text inside YAML values can NEVER
+    masquerade as a `# hygiene-allow-*: <reason>` comment.
+    """
     mask = [False] * len(raw_lines)
-    block_indent: int | None = None
-    in_single = False
-    in_double = False
-    for idx, line in enumerate(raw_lines):
-        if in_single or in_double:
-            mask[idx] = True
-            i = 0
-            while i < len(line):
-                ch = line[i]
-                if in_double and ch == "\\" and i + 1 < len(line):
-                    i += 2
-                    continue
-                if in_single and ch == "'":
-                    if i + 1 < len(line) and line[i + 1] == "'":
-                        i += 2
-                        continue
-                    in_single = False
-                elif in_double and ch == '"':
-                    in_double = False
-                i += 1
-            continue
-        stripped = line.lstrip()
-        indent = len(line) - len(stripped)
-        if block_indent is not None:
-            if not stripped or indent > block_indent:
-                mask[idx] = True
-                continue
-            block_indent = None
-        if not stripped.startswith("#") and BLOCK_SCALAR_RE.search(line):
-            block_indent = indent
-            continue
-        # Detect start of a multiline single/double-quoted scalar outside comments.
-        if not stripped.startswith("#"):
-            i = 0
-            while i < len(line):
-                ch = line[i]
-                if in_double and ch == "\\" and i + 1 < len(line):
-                    i += 2
-                    continue
-                if ch == "#" and not in_single and not in_double and (i == 0 or line[i - 1].isspace()):
-                    break
-                if ch == "'" and not in_double:
-                    if in_single:
-                        if i + 1 < len(line) and line[i + 1] == "'":
-                            i += 2
-                            continue
-                        in_single = False
-                    elif i == 0 or line[i - 1] in " \t:[,{-":
-                        in_single = True
-                elif ch == '"' and not in_single:
-                    if in_double:
-                        in_double = False
-                    elif i == 0 or line[i - 1] in " \t:[,{-":
-                        in_double = True
-                i += 1
+    raw_text = "\n".join(raw_lines)
+    for tok in yaml.scan(raw_text):
+        if isinstance(tok, yaml.ScalarToken):
+            start_ln = tok.start_mark.line
+            end_ln = tok.end_mark.line
+            if tok.style in ("|", ">"):
+                for ln in range(start_ln, min(end_ln + 1, len(mask))):
+                    mask[ln] = True
+            elif tok.style in ("'", '"') and end_ln > start_ln:
+                for ln in range(start_ln + 1, min(end_ln + 1, len(mask))):
+                    mask[ln] = True
+            elif tok.style is None and end_ln > start_ln:
+                for ln in range(start_ln + 1, min(end_ln + 1, len(mask))):
+                    mask[ln] = True
     return mask
 
 
@@ -237,6 +200,52 @@ def _has_exact_sequence(lines: list[str], seq: tuple[str, ...]) -> bool:
     return False
 
 
+CANONICAL_DISPATCH_DRAFT_LINES = (
+    "set -euo pipefail",
+    'pr_info=""',
+    'if ! pr_info=$(timeout 30 gh api "repos/${GITHUB_REPOSITORY}/pulls/${INPUT_PULL_REQUEST}" --jq \'[.head.sha // "", (.mergeable | tostring), (.draft | tostring)] | @tsv\' 2>/dev/null); then',
+    'pr_info=""',
+    "fi",
+    'pr_head=""',
+    'pr_mergeable=""',
+    'pr_draft=""',
+    "IFS=$'\\t' read -r pr_head pr_mergeable pr_draft <<< \"$pr_info\" || true",
+    'if ! [[ "$pr_head" =~ ^[0-9a-f]{40}$ ]]; then',
+    'echo "head_unread@.github/workflows/rust.yml: no head read for pull request ${INPUT_PULL_REQUEST}" >&2',
+    "exit 1",
+    "fi",
+    'parent2=$(git rev-parse --verify "HEAD^2" 2>/dev/null || true)',
+    "status=0",
+    'if [ "$GITHUB_SHA" != "$INPUT_HEAD" ]; then',
+    'echo "head_differs: github.sha $GITHUB_SHA is not the input head $INPUT_HEAD" >&2',
+    "status=1",
+    "fi",
+    'if [ "$pr_head" != "$INPUT_HEAD" ]; then',
+    'echo "head_differs: the head of pull request ${INPUT_PULL_REQUEST} read now, $pr_head, is not the input head $INPUT_HEAD" >&2',
+    "status=1",
+    "fi",
+    'if [ "$parent2" != "$INPUT_HEAD" ]; then',
+    'echo "head_differs: the second parent of the merge ref, ${parent2:-none}, is not the input head $INPUT_HEAD" >&2',
+    "status=1",
+    "fi",
+    'if [ "$pr_draft" = "true" ]; then',
+    'echo "draft_pr_disallowed@.github/workflows/rust.yml: pull request ${INPUT_PULL_REQUEST} is a draft" >&2',
+    "status=1",
+    'elif [ "$pr_draft" != "false" ]; then',
+    'echo "head_unread@.github/workflows/rust.yml: draft state unresolved (${pr_draft:-empty}) for pull request ${INPUT_PULL_REQUEST}" >&2',
+    "status=1",
+    "fi",
+    'if [ "$pr_mergeable" = "false" ]; then',
+    'echo "merge_conflict@.github/workflows/rust.yml: pull request ${INPUT_PULL_REQUEST} has conflicts" >&2',
+    "status=1",
+    'elif [ "$pr_mergeable" != "true" ]; then',
+    'echo "head_unread@.github/workflows/rust.yml: mergeable state unresolved (${pr_mergeable:-empty}) for pull request ${INPUT_PULL_REQUEST}" >&2',
+    "status=1",
+    "fi",
+    'exit "$status"',
+)
+
+
 def _validate_workflow_dispatch(name: str, triggers: dict, group: str, jobs: dict) -> None:
     if "workflow_dispatch" not in triggers:
         return
@@ -269,27 +278,11 @@ def _validate_workflow_dispatch(name: str, triggers: dict, group: str, jobs: dic
                 continue
             lines = _strip_shell_comments(run_raw)
             step_if = str(step.get("if") or "")
-            if step_if == "github.event_name == 'workflow_dispatch'" and _has_exact_sequence(
-                lines,
-                (
-                    'if ! pr_info=$(timeout 30 gh api "repos/${GITHUB_REPOSITORY}/pulls/${INPUT_PULL_REQUEST}" --jq \'[.head.sha // "", (.mergeable | tostring), (.draft | tostring)] | @tsv\' 2>/dev/null); then',
-                    'pr_info=""',
-                    "fi",
-                    'pr_head=""',
-                    'pr_mergeable=""',
-                    'pr_draft=""',
-                    "IFS=$'\\t' read -r pr_head pr_mergeable pr_draft <<< \"$pr_info\" || true",
-                ),
-            ) and _has_exact_sequence(
-                lines,
-                (
-                    'if [ "$pr_draft" = "true" ]; then',
-                    'echo "draft_pr_disallowed@.github/workflows/rust.yml: pull request ${INPUT_PULL_REQUEST} is a draft" >&2',
-                    "status=1",
-                ),
+            if (
+                step_if == "github.event_name == 'workflow_dispatch'"
+                and tuple(lines) == CANONICAL_DISPATCH_DRAFT_LINES
             ):
-                if any(ln == 'exit "$status"' for ln in lines):
-                    found_draft_guard = True
+                found_draft_guard = True
             if _has_exact_sequence(
                 lines,
                 (
@@ -470,7 +463,7 @@ jobs:
 
         tagged_job = MINIMAL_VALID_WF.replace(
             "  check:\n",
-            "  prep:\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:\n      - name: The engine's steps\n        run: echo ok\n  # hygiene-allow-write: publishes release artifact\n  check:\n",
+            "  prep:\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:\n      - name: The engine's \"quoted\" steps\n        run: echo ok\n  # hygiene-allow-write: publishes release artifact\n  check:\n",
         ).replace(
             "    timeout-minutes: 15",
             "    permissions:\n      contents: write\n    timeout-minutes: 15",
@@ -564,6 +557,15 @@ jobs:
 """
         with self.assertRaisesRegex(AssertionError, "concurrency.group must isolate"):
             validate_workflow_text("spoofed-wd.yml", spoofed_wd)
+
+        # Inserting `pr_draft=false` after live gh api read must fail closed.
+        rust_wf = (REPO / ".github/workflows/rust.yml").read_text(encoding="utf-8")
+        tampered_rust = rust_wf.replace(
+            'if [ "$pr_draft" = "true" ]; then',
+            'pr_draft=false\n          if [ "$pr_draft" = "true" ]; then',
+        )
+        with self.assertRaisesRegex(AssertionError, "fail closed on draft pull requests"):
+            validate_workflow_text("tampered-rust.yml", tampered_rust)
 
         with tempfile.TemporaryDirectory() as tmp:
             wf_dir = Path(tmp) / ".github" / "workflows"
