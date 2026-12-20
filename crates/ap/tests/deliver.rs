@@ -11834,14 +11834,21 @@ fn r83_ci_gate_unverified_errors_and_truncation() {
             "total_count": 2,
             "check_runs": [{"id": 1, "name": "rust", "status": "completed", "conclusion": "success", "app": {"id": 15368}}]
         })),
-        // Missing / nonnumeric / zero check-run IDs must fail closed as unverified.
+        // Missing / nonnumeric / zero check-run IDs (including beside an older success)
+        // must fail closed as unverified.
         GhCiMock::OkJson(json!({
-            "total_count": 1,
-            "check_runs": [{"name": "rust", "status": "completed", "conclusion": "success", "app": {"id": 15368}}]
+            "total_count": 2,
+            "check_runs": [
+                {"id": 100, "name": "rust", "status": "completed", "conclusion": "success", "app": {"id": 15368}},
+                {"name": "rust", "status": "completed", "conclusion": "failure", "app": {"id": 15368}}
+            ]
         })),
         GhCiMock::OkJson(json!({
-            "total_count": 1,
-            "check_runs": [{"id": "abc", "name": "rust", "status": "completed", "conclusion": "success", "app": {"id": 15368}}]
+            "total_count": 2,
+            "check_runs": [
+                {"id": 100, "name": "rust", "status": "completed", "conclusion": "success", "app": {"id": 15368}},
+                {"id": "abc", "name": "rust", "status": "completed", "conclusion": "failure", "app": {"id": 15368}}
+            ]
         })),
         GhCiMock::OkJson(json!({
             "total_count": 2,
@@ -11897,6 +11904,34 @@ fn r83_ci_gate_wrong_app_id_and_rerun_selection() {
     let (v, exit) = w.run_with(&r);
     assert_eq!((exit, end(&v)), (0, ("installed", "")), "{v}");
     assert_eq!(v["ci_gate"]["check_run_id"], 200);
+
+    // E-4: older success (id: 100) must NOT mask a newer pending or failed run (reversed order too).
+    for (runs, want_code) in [
+        (
+            json!([
+                {"id": 201, "name": "rust", "status": "in_progress", "conclusion": null, "app": {"id": 15368}},
+                {"id": 100, "name": "rust", "status": "completed", "conclusion": "success", "app": {"id": 15368}}
+            ]),
+            "deliver_ci_pending",
+        ),
+        (
+            json!([
+                {"id": 202, "name": "rust", "status": "completed", "conclusion": "failure", "app": {"id": 15368}},
+                {"id": 100, "name": "rust", "status": "completed", "conclusion": "success", "app": {"id": 15368}}
+            ]),
+            "deliver_ci_failed",
+        ),
+    ] {
+        let mut w = W::new();
+        w.gh_ci = Some(GhCiMock::OkJson(json!({
+            "total_count": 2,
+            "check_runs": runs
+        })));
+        let mut r = w.request();
+        r["ci_gate"] = json!({"required_check": "rust", "app_id": 15368});
+        let (v, exit) = w.run_with(&r);
+        assert_eq!((exit, end(&v)), (2, ("refused", want_code)), "{v}");
+    }
 }
 
 // spec: specs/ap/deliver.md#R85
