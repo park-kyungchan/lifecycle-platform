@@ -22,7 +22,7 @@ DEPLOY_DIR = REPO / "deploy"
 DELIVER_RS = REPO / "crates/ap/src/deliver.rs"
 DETECT_RS = REPO / "crates/ap/src/watch/detect.rs"
 
-PG_TIMER_NAME_RE = re.compile(r"^PG_[A-Z_]*TIMER$")
+PG_TIMER_NAME_RE = re.compile(r"^PG_[A-Z0-9_]*TIMER$")
 PG_TIMER_VALID_RE = re.compile(r"^([a-z0-9-]+)\.timer$")
 TIMERS_BLOCK_RE = re.compile(r"\bpub\s+const\s+TIMERS\s*:\s*\[[^\]]+\]\s*=\s*\[(.*?)\];", re.DOTALL)
 TIMER_ENTRY_EXACT_RE = re.compile(r'^\(\s*"([a-z0-9-]+)"\s*,\s*[0-9_]+\s*\)$')
@@ -188,12 +188,15 @@ def _split_top_level(block: str, sep: str) -> list[str]:
 
 
 def _parse_ini_sections(text: str) -> dict[str, list[tuple[str, str]]]:
-    """Parse systemd unit INI honoring trailing backslash line continuations."""
+    """Parse systemd unit INI honoring backslash continuations and comments inside them."""
     logical_lines: list[str] = []
     buf = ""
     for raw in text.splitlines():
         stripped = raw.strip()
-        if not buf and (not stripped or stripped.startswith(("#", ";"))):
+        if stripped.startswith(("#", ";")):
+            # Per systemd.syntax(5), comment lines inside a continuation are ignored without ending it.
+            continue
+        if not buf and not stripped:
             continue
         if raw.endswith("\\") and not raw.endswith("\\\\"):
             buf += raw[:-1].rstrip() + " "
@@ -219,15 +222,15 @@ def _parse_ini_sections(text: str) -> dict[str, list[tuple[str, str]]]:
 
 
 def _effective_schedule_present(timer_entries: list[tuple[str, str]]) -> bool:
-    """In systemd, an empty assignment (`OnCalendar=`) resets prior values of that key."""
-    active: dict[str, list[str]] = {k: [] for k in SCHEDULE_KEYS}
+    """In systemd.timer(5), an empty assignment to any schedule key resets ALL prior timer expressions."""
+    has_active = False
     for k, v in timer_entries:
-        if k in active:
+        if k in SCHEDULE_KEYS:
             if not v:
-                active[k] = []
+                has_active = False
             else:
-                active[k].append(v)
-    return any(vals for vals in active.values())
+                has_active = True
+    return has_active
 
 
 def parse_deployed_timers(deploy_dir: Path) -> set[str]:
@@ -255,8 +258,8 @@ def parse_deployed_timers(deploy_dir: Path) -> set[str]:
 def parse_pg_disabled_timers(deliver_text: str) -> set[str]:
     code = _strip_rust_comments_and_nonplain_strings(deliver_text)
     found: set[str] = set()
-    # Match ANY `const PG_*TIMER ... = <rhs>;` regardless of whitespace, `& str`, raw string, or concat!.
-    for m in re.finditer(r"\bconst\s+(PG_[A-Z_]*TIMER)\b\s*:\s*[^=]+=\s*([^;]+);", code):
+    # Match ANY `const [r#]PG_*TIMER ... = <rhs>;` (including digits and raw identifiers).
+    for m in re.finditer(r"\bconst\s+(?:r#)?(PG_[A-Z0-9_]*TIMER)\b\s*:\s*[^=]+=\s*([^;]+);", code):
         name, rhs = m.group(1), m.group(2).strip()
         if not PG_TIMER_NAME_RE.fullmatch(name):
             continue
@@ -292,6 +295,13 @@ def parse_watched_timers(detect_text: str) -> tuple[set[str], set[str]]:
     if loop_m:
         loop_body = _extract_brace_block(code, loop_m.end() - 1)
         for gate_m in MATCHES_CONTINUE_RE.finditer(loop_body):
+            # Reject gates nested inside any enclosing conditional/block (e.g. `if false { ... }`).
+            prefix = loop_body[: gate_m.start()]
+            brace_depth = prefix.count("{") - prefix.count("}")
+            if brace_depth != 0:
+                raise AssertionError(
+                    f"TIMERS backend gate must sit unconditionally at loop top level (depth={brace_depth})"
+                )
             arms_raw = gate_m.group(1).strip()
             if re.search(r"\bif\b", arms_raw):
                 raise AssertionError(f"guarded matches! arm forbidden in TIMERS backend gate: {arms_raw!r}")
@@ -378,6 +388,15 @@ class SystemdTimersInvariantTest(unittest.TestCase):
                 r"without SqliteOnly / StoreBackend::Pg gating.*ap-store-archive",
             ),
             (
+                "nested_if_false_block",
+                'pub const TIMERS: [(&str, u64); 1] = [("ap-store-archive", 86_400)];\n'
+                'fn f(backend: Backend) {\n'
+                '  for (name, _) in TIMERS.iter() {\n'
+                '    if false { if matches!((*name, backend), ("ap-store-archive", crate::deliver::StoreBackend::Pg)) { continue; } }\n'
+                '  }\n}\n',
+                r"must sit unconditionally at loop top level",
+            ),
+            (
                 "no_continue",
                 'pub const TIMERS: [(&str, u64); 1] = [("ap-store-archive", 86_400)];\n'
                 'fn f(backend: Backend) {\n'
@@ -397,6 +416,7 @@ class SystemdTimersInvariantTest(unittest.TestCase):
         for decl in (
             'const PG_WATCH_TIMER: &str = r"ap-watch.timer";',
             'const PG_WATCH_TIMER : & str = concat!("ap-watch", ".timer");',
+            'const r#PG_WATCH2_TIMER: &str = r"ap-watch.timer";',
         ):
             with self.subTest(decl=decl):
                 with self.assertRaisesRegex(AssertionError, "unparseable PG_\\*TIMER RHS"):
@@ -414,7 +434,7 @@ class SystemdTimersInvariantTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
             (d / "ont-backup.timer").write_text(
-                "[Unit]\nDescription=backup\n[Timer]\nOnCalendar=hourly\nOnCalendar=\n",
+                "[Unit]\nDescription=backup\n[Timer]\nOnUnitActiveSec=10m\nOnCalendar=\n",
                 encoding="utf-8",
             )
             (d / "ont-backup.service").write_text("[Unit]\nDescription=backup\n", encoding="utf-8")
@@ -424,7 +444,7 @@ class SystemdTimersInvariantTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
             (d / "ont-backup.timer").write_text(
-                "[Unit]\nDescription=backup \\\n[Timer]\nOnCalendar=hourly\n",
+                "[Unit]\nDescription=backup \\\n# comment inside continuation\n[Timer]\nOnCalendar=hourly\n",
                 encoding="utf-8",
             )
             (d / "ont-backup.service").write_text("[Unit]\nDescription=backup\n", encoding="utf-8")

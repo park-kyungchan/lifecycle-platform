@@ -24,9 +24,10 @@ ALLOW_WRITE_RE = re.compile(r"#\s*hygiene-allow-write:\s*\S+")
 ALLOW_TIMEOUT_RE = re.compile(r"#\s*hygiene-allow-timeout:\s*\S+")
 JOB_HEADER_RE = re.compile(r"^  ([A-Za-z0-9_-]+):\s*(?:#.*)?$")
 BLOCK_SCALAR_RE = re.compile(r":\s*[|>][0-9+-]*\s*(?:#.*)?$")
-CANONICAL_DISPATCH_CONCURRENCY_RE = re.compile(
-    r"^\$\{\{.*github\.event_name == 'workflow_dispatch' && "
-    r"format\('rust-dispatch-\{0\}-\{1\}', inputs\.pull_request, inputs\.head\).*\}\}$"
+CANONICAL_DISPATCH_CONCURRENCY_GROUP = (
+    "${{ github.event_name == 'pull_request' && format('rust-pr-{0}', github.ref) "
+    "|| github.event_name == 'workflow_dispatch' && format('rust-dispatch-{0}-{1}', inputs.pull_request, inputs.head) "
+    "|| format('rust-push-{0}', github.sha) }}"
 )
 
 
@@ -42,11 +43,30 @@ def _strip_shell_comments(run_script: str) -> list[str]:
     ]
 
 
-def _compute_block_scalar_mask(raw_lines: list[str]) -> list[bool]:
-    """Return a mask marking lines that belong to the body of a YAML block scalar (`|` / `>`)."""
+def _compute_non_comment_mask(raw_lines: list[str]) -> list[bool]:
+    """Mark lines inside YAML block scalars (`|` / `>`) OR multiline quoted scalars."""
     mask = [False] * len(raw_lines)
     block_indent: int | None = None
+    in_single = False
+    in_double = False
     for idx, line in enumerate(raw_lines):
+        if in_single or in_double:
+            mask[idx] = True
+            i = 0
+            while i < len(line):
+                ch = line[i]
+                if in_double and ch == "\\" and i + 1 < len(line):
+                    i += 2
+                    continue
+                if in_single and ch == "'":
+                    if i + 1 < len(line) and line[i + 1] == "'":
+                        i += 2
+                        continue
+                    in_single = False
+                elif in_double and ch == '"':
+                    in_double = False
+                i += 1
+            continue
         stripped = line.lstrip()
         indent = len(line) - len(stripped)
         if block_indent is not None:
@@ -56,6 +76,25 @@ def _compute_block_scalar_mask(raw_lines: list[str]) -> list[bool]:
             block_indent = None
         if not stripped.startswith("#") and BLOCK_SCALAR_RE.search(line):
             block_indent = indent
+            continue
+        # Detect start of a multiline single/double-quoted scalar outside comments.
+        if not stripped.startswith("#"):
+            i = 0
+            while i < len(line):
+                ch = line[i]
+                if in_double and ch == "\\" and i + 1 < len(line):
+                    i += 2
+                    continue
+                if ch == "#" and not in_single and not in_double and (i == 0 or line[i - 1].isspace()):
+                    break
+                if ch == "'" and not in_double:
+                    if in_single and i + 1 < len(line) and line[i + 1] == "'":
+                        i += 2
+                        continue
+                    in_single = not in_single
+                elif ch == '"' and not in_single:
+                    in_double = not in_double
+                i += 1
     return mask
 
 
@@ -184,19 +223,12 @@ def _check_action_uses(name: str, job_name: str, uses: object, with_cfg: object 
             )
 
 
-def _has_ordered_lines(lines: list[str], required_substrings: tuple[str, ...]) -> bool:
-    pos = 0
-    for needle in required_substrings:
-        found = False
-        while pos < len(lines):
-            if needle in lines[pos]:
-                pos += 1
-                found = True
-                break
-            pos += 1
-        if not found:
-            return False
-    return True
+def _has_exact_sequence(lines: list[str], seq: tuple[str, ...]) -> bool:
+    k = len(seq)
+    for i in range(len(lines) - k + 1):
+        if tuple(lines[i : i + k]) == seq:
+            return True
+    return False
 
 
 def _validate_workflow_dispatch(name: str, triggers: dict, group: str, jobs: dict) -> None:
@@ -212,7 +244,7 @@ def _validate_workflow_dispatch(name: str, triggers: dict, group: str, jobs: dic
             raise AssertionError(
                 f"{name}: workflow_dispatch input {req!r} must have required: true"
             )
-    if not CANONICAL_DISPATCH_CONCURRENCY_RE.fullmatch(group.strip()):
+    if group.strip() != CANONICAL_DISPATCH_CONCURRENCY_GROUP:
         raise AssertionError(
             f"{name}: concurrency.group must isolate workflow_dispatch via "
             "format('rust-dispatch-{0}-{1}', inputs.pull_request, inputs.head)"
@@ -231,24 +263,26 @@ def _validate_workflow_dispatch(name: str, triggers: dict, group: str, jobs: dic
                 continue
             lines = _strip_shell_comments(run_raw)
             step_if = str(step.get("if") or "")
-            if step_if == "github.event_name == 'workflow_dispatch'" and _has_ordered_lines(
+            if step_if == "github.event_name == 'workflow_dispatch'" and _has_exact_sequence(
                 lines,
                 (
-                    "gh api \"repos/${GITHUB_REPOSITORY}/pulls/${INPUT_PULL_REQUEST}\"",
                     'if [ "$pr_draft" = "true" ]; then',
-                    'echo "draft_pr_disallowed@',
+                    'echo "draft_pr_disallowed@.github/workflows/rust.yml: pull request ${INPUT_PULL_REQUEST} is a draft" >&2',
                     "status=1",
                 ),
             ):
                 if any(ln == 'exit "$status"' for ln in lines):
                     found_draft_guard = True
-            if _has_ordered_lines(
+            if _has_exact_sequence(
                 lines,
                 (
                     'if [ "${GITHUB_EVENT_NAME:-}" = workflow_dispatch ]; then',
-                    'if ! PR_BODY=$(timeout 30 gh api "repos/${GITHUB_REPOSITORY}/pulls/${INPUT_PULL_REQUEST}"',
-                    'echo "pr_body_unread@',
+                    'if ! PR_BODY=$(timeout 30 gh api "repos/${GITHUB_REPOSITORY}/pulls/${INPUT_PULL_REQUEST}" --jq \'.body // ""\' 2>/dev/null); then',
+                    'echo "pr_body_unread@.github/workflows/rust.yml: failed to read PR body for ${INPUT_PULL_REQUEST}" >&2',
                     "exit 1",
+                    "fi",
+                    "export PR_BODY",
+                    "fi",
                     "python3 -I -B ci/check-ontology-pr.py --pr-body-env PR_BODY",
                 ),
             ):
@@ -268,7 +302,7 @@ def validate_workflow_text(name: str, raw_text: str) -> None:
     if not isinstance(data, dict):
         raise AssertionError(f"{name}: workflow YAML must be a mapping")
     raw_lines = raw_text.splitlines()
-    block_mask = _compute_block_scalar_mask(raw_lines)
+    block_mask = _compute_non_comment_mask(raw_lines)
 
     if "permissions" not in data:
         raise AssertionError(f"{name}: missing top-level permissions:")
@@ -412,7 +446,7 @@ jobs:
 
         quoted_spoof = MINIMAL_VALID_WF.replace(
             "    timeout-minutes: 15",
-            '    name: "fake # hygiene-allow-write: quoted"\n    permissions:\n      contents: write\n    timeout-minutes: 15',
+            '    name: "fake\n      # hygiene-allow-write: multiline-quoted\n      "\n    permissions:\n      contents: write\n    timeout-minutes: 15',
         )
         with self.assertRaisesRegex(AssertionError, "write permissions without # hygiene-allow-write"):
             validate_workflow_text("quoted.yml", quoted_spoof)

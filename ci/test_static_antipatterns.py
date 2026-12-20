@@ -214,9 +214,9 @@ def _enclosing_scopes(tokens: list[Tok]) -> list[str]:
             if i + 1 < n and tokens[i + 1].kind == "ident":
                 pending = tokens[i + 1].value
         elif tok.kind == "ident" and tok.value == "impl":
-            # Grab target type name (after optional `<...>` and optional `Trait for`).
+            # Grab full `::`-qualified target type path (after optional `<...>` and `Trait for`).
             j = i + 1
-            last_type: str | None = None
+            path_parts: list[str] = []
             angle = 0
             while j < n and tokens[j].value not in ("{", ";"):
                 v = tokens[j].value
@@ -224,14 +224,19 @@ def _enclosing_scopes(tokens: list[Tok]) -> list[str]:
                     angle += 1
                 elif v == ">":
                     angle = max(0, angle - 1)
-                elif angle == 0 and tokens[j].kind == "ident":
-                    if v == "for":
-                        last_type = None
-                    elif v != "where":
-                        last_type = v
+                elif angle == 0:
+                    if tokens[j].kind == "ident":
+                        if v == "for":
+                            path_parts = []
+                        elif v == "where":
+                            break
+                        else:
+                            path_parts.append(v)
+                    elif v == "::":
+                        pass
                 j += 1
-            if last_type:
-                pending = last_type
+            if path_parts:
+                pending = "::".join(path_parts)
         if tok.kind == "punct" and tok.value == "{":
             depth += 1
             if pending is not None:
@@ -290,24 +295,24 @@ def _call_args_signature(tokens: list[Tok], open_paren_idx: int) -> tuple[str, l
 
 
 def _receiver_expr_tokens(tokens: list[Tok], dot_idx: int) -> tuple[int, list[Tok]]:
-    """Walk backwards across chained fields, method calls `(...)`, and parenthesized receivers."""
+    """Walk backwards across chained fields, method calls `(...)`, indexes `[...]`, and parens."""
     j = dot_idx - 1
     parts: list[Tok] = []
     while j >= 0:
         t = tokens[j]
-        if t.kind == "punct" and t.value == ")":
-            # Balance backwards to matching '('.
+        if t.kind == "punct" and t.value in (")", "]"):
+            close_ch = t.value
+            open_ch = "(" if close_ch == ")" else "["
             depth = 1
             parts.append(t)
             j -= 1
             while j >= 0 and depth > 0:
-                if tokens[j].kind == "punct" and tokens[j].value == ")":
+                if tokens[j].kind == "punct" and tokens[j].value == close_ch:
                     depth += 1
-                elif tokens[j].kind == "punct" and tokens[j].value == "(":
+                elif tokens[j].kind == "punct" and tokens[j].value == open_ch:
                     depth -= 1
                 parts.append(tokens[j])
                 j -= 1
-            # Continue if immediately preceded by a method name / field / '.'.
             continue
         if t.kind == "ident":
             parts.append(t)
@@ -485,6 +490,7 @@ class StaticAntipatternsTest(unittest.TestCase):
             "if sock.exists() {}",
             "if (sock).exists() {}",
             "if socket_path.as_path().exists() {}",
+            "if socket_paths[0].exists() {}",
             "if sock\n        .exists() {}",
             "if sock.try_exists().unwrap() {}",
             "let _ = std::fs::metadata(\n    &socket_path\n);",
@@ -579,7 +585,23 @@ class StaticAntipatternsTest(unittest.TestCase):
             self.assertEqual(len(hits), 1, hits)
             self.assertIn(":3:", hits[0])
 
-        # Moving identical baseline call into another module with SAME fn name must fail closed.
+        # Moving identical baseline call into another module/impl path must fail closed.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            t = root / "crates/ap/tests/door_service.rs"
+            t.parent.mkdir(parents=True)
+            t.write_text(
+                "impl other::TempEnv {\n"
+                "  fn start_daemon(&self) {\n"
+                "    if self.sock.exists() {}\n"
+                "  }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            hits = scan_rule_a(root)
+            self.assertEqual(len(hits), 1, hits)
+            self.assertIn("other::TempEnv::start_daemon", hits[0])
+
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             f = root / "crates/ap/src/door/service.rs"

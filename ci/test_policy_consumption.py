@@ -136,6 +136,18 @@ def _const_truthiness(node: ast.AST) -> bool | None:
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
         inner = _const_truthiness(node.operand)
         return (not inner) if inner is not None else None
+    if isinstance(node, ast.BoolOp):
+        vals = [_const_truthiness(v) for v in node.values]
+        if isinstance(node.op, ast.And):
+            if any(v is False for v in vals):
+                return False
+            if all(v is True for v in vals):
+                return True
+        elif isinstance(node.op, ast.Or):
+            if any(v is True for v in vals):
+                return True
+            if all(v is False for v in vals):
+                return False
     return None
 
 
@@ -410,6 +422,7 @@ class PolicyConsumptionTest(unittest.TestCase):
             ("comment", commented_pick),
             ("string", string_pick),
             ("dead_if_false", dead_branch_pick),
+            ("dead_if_false_and", orig_pick.replace('if "capacity" in qr:', 'if False and enabled and "capacity" in qr:')),
         ):
             with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
                 root = _mirror_repo_for_fixture(Path(tmp), {AGY_PICK_PATH: bad_src})
