@@ -371,18 +371,228 @@ fn read_design(path: &str) -> Result<Vec<u8>, Failure> {
     }
     Ok(bytes)
 }
-/// `ap intent check-design <absolute path>` (R26): the verdict of `ontology` on that one file, by its
-/// arguments alone: no standard input, no store, no write.
+/// Result of validating the structured `## Null Hypothesis` / `## Alternatives` section (R26).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NullHypothesisCheck {
+    pub heading: String,
+    pub rows: usize,
+}
+fn leading_spaces(line: &str) -> (usize, &str) {
+    let count = line.bytes().take_while(|&b| b == b' ').count();
+    (count, &line[count..])
+}
+/// CommonMark §4.5 opening fence: 0..=3 spaces + >= 3 `` ` `` (no backtick in info string) or `~`.
+fn fence_open(line: &str) -> Option<(u8, usize)> {
+    let (indent, rest) = leading_spaces(line);
+    if indent > 3 {
+        return None;
+    }
+    let ch = *rest.as_bytes().first()?;
+    if ch != b'`' && ch != b'~' {
+        return None;
+    }
+    let len = rest.bytes().take_while(|&b| b == ch).count();
+    if len < 3 {
+        return None;
+    }
+    if ch == b'`' && rest.as_bytes()[len..].contains(&b'`') {
+        return None;
+    }
+    Some((ch, len))
+}
+/// CommonMark §4.5 closing fence: 0..=3 spaces + >= `min_len` of `ch` + optional spaces/tabs to EOL.
+fn fence_close(line: &str, ch: u8, min_len: usize) -> bool {
+    let (indent, rest) = leading_spaces(line);
+    if indent > 3 {
+        return false;
+    }
+    let len = rest.bytes().take_while(|&b| b == ch).count();
+    if len < min_len {
+        return false;
+    }
+    rest[len..].bytes().all(|b| b == b' ' || b == b'\t')
+}
+fn is_null_hypothesis_heading(line: &str) -> bool {
+    let (indent, rest) = leading_spaces(line);
+    if indent > 3 {
+        return false;
+    }
+    let Some(after_hashes) = rest.strip_prefix("## ") else {
+        return false;
+    };
+    let trimmed = after_hashes.trim_start().trim_end();
+    let without_num = {
+        let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits > 0 && trimmed.as_bytes().get(digits) == Some(&b'.') {
+            let after_dot = &trimmed[digits + 1..];
+            if after_dot.starts_with(|c: char| c.is_ascii_whitespace()) {
+                after_dot.trim_start()
+            } else {
+                trimmed
+            }
+        } else {
+            trimmed
+        }
+    };
+    let lower = without_num.to_ascii_lowercase();
+    lower.starts_with("null hypothesis") || lower.starts_with("alternatives")
+}
+fn is_section_boundary(line: &str) -> bool {
+    let (indent, rest) = leading_spaces(line);
+    if indent > 3 {
+        return false;
+    }
+    rest.starts_with("# ") || rest.starts_with("## ") || rest == "#" || rest == "##"
+}
+fn is_table_divider(line: &str) -> bool {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('|') {
+        return false;
+    }
+    let inner = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    let inner = inner.strip_suffix('|').unwrap_or(inner);
+    let mut saw_cell = false;
+    for cell in inner.split('|') {
+        let c = cell.trim();
+        let d = c.trim_start_matches(':').trim_end_matches(':');
+        if d.is_empty() || !d.bytes().all(|b| b == b'-') {
+            return false;
+        }
+        saw_cell = true;
+    }
+    saw_cell
+}
+fn has_word(line: &str, token: &str) -> bool {
+    let bytes = line.as_bytes();
+    let tbytes = token.as_bytes();
+    let mut start = 0;
+    while let Some(pos) = line[start..].find(token) {
+        let abs = start + pos;
+        let end = abs + tbytes.len();
+        let left_ok =
+            abs == 0 || !(bytes[abs - 1].is_ascii_alphanumeric() || bytes[abs - 1] == b'_');
+        let right_ok =
+            end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+        if left_ok && right_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+fn is_substantive_null_row(line: &str) -> bool {
+    let has_null_marker = line.contains("`NO`") || line.contains("construct=none");
+    let has_verdict =
+        has_word(line, "REJECTED") || has_word(line, "HELD") || has_word(line, "ACCEPTED");
+    has_null_marker && has_verdict
+}
+/// Checks the structured `## Null Hypothesis` / `## Alternatives` section of a design (R26).
+/// Tracks CommonMark fenced code blocks exclusively here so `ontology()` stays byte-for-byte unchanged.
+pub fn null_hypothesis(bytes: &[u8]) -> Result<NullHypothesisCheck, Failure> {
+    if bytes.len() as u64 > crate::host::LIMIT {
+        return Err(fail("design_unreadable", "design", json!(bytes.len())));
+    }
+    let text = String::from_utf8_lossy(bytes);
+    let lines: Vec<&str> = text.split('\n').map(|l| l.trim_end_matches('\r')).collect();
+    let mut fence: Option<(u8, usize)> = None;
+    let mut heading_idx: Option<usize> = None;
+    for (i, line) in lines.iter().enumerate() {
+        if let Some((ch, min_len)) = fence {
+            if fence_close(line, ch, min_len) {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(open) = fence_open(line) {
+            fence = Some(open);
+            continue;
+        }
+        if is_null_hypothesis_heading(line) {
+            heading_idx = Some(i);
+            break;
+        }
+    }
+    let heading_idx =
+        heading_idx.ok_or_else(|| error("design_null_hypothesis_missing", "design"))?;
+    let heading = lines[heading_idx].trim().to_owned();
+    let mut content_lines = 0usize;
+    let mut valid_rows = 0usize;
+    let mut section_fence: Option<(u8, usize)> = None;
+    for line in lines.iter().skip(heading_idx + 1) {
+        if let Some((ch, min_len)) = section_fence {
+            if fence_close(line, ch, min_len) {
+                section_fence = None;
+            }
+            continue;
+        }
+        if let Some(open) = fence_open(line) {
+            section_fence = Some(open);
+            continue;
+        }
+        if is_section_boundary(line) {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() || is_table_divider(trimmed) {
+            continue;
+        }
+        content_lines += 1;
+        if is_substantive_null_row(trimmed) {
+            valid_rows += 1;
+        }
+    }
+    if content_lines == 0 {
+        return Err(fail(
+            "design_null_hypothesis_empty",
+            "design",
+            json!(heading_idx + 1),
+        ));
+    }
+    if valid_rows == 0 {
+        return Err(fail(
+            "design_null_hypothesis_no_option",
+            "design",
+            json!(heading_idx + 1),
+        ));
+    }
+    Ok(NullHypothesisCheck {
+        heading,
+        rows: valid_rows,
+    })
+}
+/// `ap intent check-design [--strict] <absolute path>` (R26): the verdict of `ontology` and
+/// `null_hypothesis` on that one file, by its arguments alone: no standard input, no store, no write.
 pub fn check_design(argv: &[OsString]) -> Result<Value, Failure> {
-    let [path] = argv else {
-        return Err(fail("usage", "args", json!(argv.len())));
+    let (strict, path) = match argv {
+        [path] => (false, path),
+        [flag, path] if flag == "--strict" => (true, path),
+        _ => return Err(fail("usage", "args", json!(argv.len()))),
     };
     let lossy = path.to_string_lossy();
     let path = (path.to_str())
         .filter(|p| p.starts_with('/'))
         .ok_or_else(|| fail("usage", "args", json!(lossy)))?;
-    let (form, rows) = ontology(&read_design(path)?)?;
-    Ok(json!({"status": "ok", "path": path, "ontology": form, "rows": rows}))
+    let bytes = read_design(path)?;
+    let (form, rows) = ontology(&bytes)?;
+    match null_hypothesis(&bytes) {
+        Ok(nh) => Ok(json!({
+            "status": "ok",
+            "path": path,
+            "ontology": form,
+            "rows": rows,
+            "null_hypothesis": {"ok": true, "code": Value::Null, "rows": nh.rows},
+            "warnings": [],
+        })),
+        Err(f) if strict => Err(f),
+        Err(f) => Ok(json!({
+            "status": "ok",
+            "path": path,
+            "ontology": form,
+            "rows": rows,
+            "null_hypothesis": {"ok": false, "code": f.code},
+            "warnings": [{"code": f.code, "field": f.field, "detail": f.detail}],
+        })),
+    }
 }
 fn entry_mode(r: &Value, allow_blank: bool) -> Result<Option<&str>, Failure> {
     match r.get("entry_mode") {
