@@ -9564,7 +9564,7 @@ fn limits_r15_a_sign_in_renewed_while_the_stage_runs_reaches_its_file_in_place()
     let step = |tag: &str, at: u64| {
         format!(
             "printf '%s' '{text}' > {account}/next && mv {account}/next {account}/.credentials.json\n\
-             tmp=\"{clock}.tmp.$$\"; printf '%s\\n' {at} > \"$tmp\" && mv -f \"$tmp\" \"{clock}\"\n\
+             _ct=\"{clock}.tmp.$$\"; printf '%s\\n' {at} > \"$_ct\" && mv -f \"$_ct\" \"{clock}\"\n\
              for _ in $(seq 200); do grep -q invented-access-{tag} \"$STAGE_HOME.sign-in\" && break; sleep 0.1; done\n\
              stat -c '%i %s' \"$STAGE_HOME.sign-in\" >> {bin}/seen.inode\n\
              cp \"$STAGE_HOME.sign-in\" {bin}/seen.{tag}\n",
@@ -11374,11 +11374,11 @@ case $(cat "$here/mode" 2>/dev/null) in
   cut) init; printf '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"five_hour"},"session_id":"%s"}\n' "$sid"
        result 'You have hit your 5-hour limit · resets 6:30pm (UTC)' true error_during_execution ;;
   # A cut after the fake clock moved by the seconds of the file `shift`.
-  slowcut) init; tmp="@T@/clock.tmp.$$"; cat "$here/shift" > "$tmp" && mv -f "$tmp" "@T@/clock"
+  slowcut) init; _ct="@T@/clock.tmp.$$"; cat "$here/shift" > "$_ct" && mv -f "$_ct" "@T@/clock"
        printf '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"five_hour"},"session_id":"%s"}\n' "$sid"
        result 'You have hit your 5-hour limit · resets 6:30pm (UTC)' true error_during_execution ;;
   # The fake clock moves 120 s, so the launch on the PC ends `timeout` at `ap run`'s next poll.
-  hang) init; tmp="@T@/clock.tmp.$$"; printf '%s\n' 120 > "$tmp" && mv -f "$tmp" "@T@/clock"; sleep 600 ;;
+  hang) init; _ct="@T@/clock.tmp.$$"; printf '%s\n' 120 > "$_ct" && mv -f "$_ct" "@T@/clock"; sleep 600 ;;
   nores) exit 1 ;;
   # Two messages of 600000 cache reads each, then a session that waits (the token ceiling, R86).
   tokens) init
@@ -11433,7 +11433,7 @@ if [ "${2-}" = /usage ]; then
   { env | sort; printf 'ARGS=%s\n' "$*"; } > "$here/renew.env.$r"
   cp -- "$tok" "$here/renew.given.$r" 2>/dev/null
   [ ! -e "$here/renew-to" ] || cat "$here/renew-to" > "$tok"
-  [ ! -e "$here/renew-hang" ] || { tmp="@T@/clock.tmp.$$"; printf '%s\n' 1000 > "$tmp" && mv -f "$tmp" "@T@/clock"; sleep 600; }
+  [ ! -e "$here/renew-hang" ] || { _ct="@T@/clock.tmp.$$"; printf '%s\n' 1000 > "$_ct" && mv -f "$_ct" "@T@/clock"; sleep 600; }
   exit 0
 fi
 n=$(( $(cat "$here/agy.count" 2>/dev/null || echo 0) + 1 )); echo $n > "$here/agy.count"
@@ -15409,7 +15409,7 @@ impl Fake {
     fn cpu_due(&self, at: u64, reads: usize) -> String {
         let t = self.t.display();
         format!(
-            "tmp=\"{t}/clock.tmp.$$\"; printf '%s\\n' {at} > \"$tmp\" && mv -f \"$tmp\" \"{t}/clock\"\n\
+            "_ct=\"{t}/clock.tmp.$$\"; printf '%s\\n' {at} > \"$_ct\" && mv -f \"$_ct\" \"{t}/clock\"\n\
              for _ in $(seq 200); do [ \"$(cat '{t}/cpu.reads' 2>/dev/null | wc -l)\" -ge {reads} ] && break; sleep 0.1; done\n\
              sleep 0.3\n"
         )

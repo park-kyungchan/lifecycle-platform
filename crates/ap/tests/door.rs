@@ -4353,6 +4353,27 @@ fn r14_deliver_state_pins_read_order_invocation_id_and_retries_once_on_mid_read_
         let got = deliver_state(&mut h).unwrap();
         assert_eq!(got.invocation_id, None, "{shown:?}");
     }
+
+    // F6: failure of the second systemctl show on mid-read change fails closed.
+    let mut h = OrderedHost {
+        events: RefCell::new(Vec::new()),
+        records: RefCell::new(vec![
+            Some(br#"{"end":"old"}"#.to_vec()),
+            Some(br#"{"end":"new"}"#.to_vec()),
+        ]),
+        shows: RefCell::new(vec![
+            answer(
+                true,
+                0,
+                "ActiveState=inactive\nExecMainStatus=0\nInvocationID=11111111111111111111111111111111\n",
+            ),
+            answer(false, 1, ""),
+        ]),
+    };
+    assert_eq!(
+        deliver_state(&mut h),
+        Err("systemctl_show_failed".to_owned())
+    );
 }
 
 // spec: specs/ap/door.md#R2

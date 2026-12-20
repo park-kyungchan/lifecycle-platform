@@ -698,6 +698,9 @@ pub struct DeliverPending {
     /// The full 40-hex merged commit targeted by this pending delivery, None when unavailable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merged_commit: Option<String>,
+    /// The full 40-hex merged commit of the newest event coalesced for the `p.again` follow-up (F1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub again_merged_commit: Option<String>,
     /// True once this pending entry spent its single bounded recheck (M3/N1/N2/S2).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tip_rechecked: bool,
@@ -4031,6 +4034,14 @@ fn deliver_run_effect(
         }
         // A delivery already asked for may have fetched its tip before this merge.
         p.again |= p.requested || p.terminal.is_some();
+        if let Some(mc) = event
+            .payload
+            .get("merged_commit")
+            .and_then(Value::as_str)
+            .filter(|s| is_full_sha40(s))
+        {
+            p.again_merged_commit = Some(mc.to_owned());
+        }
         return EffectOutcome::Applied("coalesced".to_owned());
     }
     // Bounded non-sliding coalescing (`SF-05`): when `deliver_coalesce_seconds` is explicitly
@@ -4079,6 +4090,7 @@ fn deliver_run_effect(
                 from_again: false,
                 before_invocation_id: before.invocation_id,
                 merged_commit,
+                again_merged_commit: None,
                 tip_rechecked: false,
             });
             EffectOutcome::Applied("requested".to_owned())
@@ -4209,7 +4221,8 @@ fn poll_deliver_run(
                         RecordOwner::Own | RecordOwner::Malformed => {
                             let class = classify_deliver(st.exit, raw_bytes);
                             if matches!(class, DeliverClass::Success { .. })
-                                && let Some(mc) = p.merged_commit.as_deref()
+                                && let Some(mc) =
+                                    p.merged_commit.as_deref().filter(|s| is_full_sha40(s))
                                 && !tip_matches(mc, rec_tip.as_deref())
                                 && !p.tip_rechecked
                             {
@@ -4241,7 +4254,8 @@ fn poll_deliver_run(
                                 let inner = classify_deliver(None, raw_bytes);
                                 match inner {
                                     DeliverClass::Success { .. } => {
-                                        if let Some(mc) = p.merged_commit.as_deref()
+                                        if let Some(mc) =
+                                            p.merged_commit.as_deref().filter(|s| is_full_sha40(s))
                                             && !tip_matches(mc, rec_tip.as_deref())
                                             && !p.tip_rechecked
                                         {
@@ -4253,15 +4267,23 @@ fn poll_deliver_run(
                                         }
                                     }
                                     _ if !advanced => {
-                                        // N3 + S2: enforce grace FIRST, then advance digest only.
+                                        // N3 + S2 + F2: enforce grace FIRST; if a pre-existing
+                                        // running service finished past grace, spend one rearm
+                                        // before reporting false no_record.
                                         if epoch
                                             >= p.requested_epoch
                                                 .saturating_add(DELIVER_START_GRACE_SECONDS)
                                         {
-                                            decided = Some((
-                                                DeliverClass::Terminal("no_record".to_owned()),
-                                                false,
-                                            ));
+                                            if p.again && !p.tip_rechecked {
+                                                p.tip_rechecked = true;
+                                                request_now = true;
+                                                recheck_request = true;
+                                            } else {
+                                                decided = Some((
+                                                    DeliverClass::Terminal("no_record".to_owned()),
+                                                    false,
+                                                ));
+                                            }
                                         } else {
                                             p.before = cur_digest;
                                             state.deliver_run = Some(p);
@@ -4550,13 +4572,15 @@ fn deliver_conclude(
     let merged_commit = if event == p.event {
         p.merged_commit
     } else {
-        state
-            .inbox
-            .iter()
-            .find(|e| e.id == event)
-            .and_then(|e| e.payload.get("merged_commit").and_then(Value::as_str))
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
+        p.again_merged_commit.or_else(|| {
+            state
+                .inbox
+                .iter()
+                .find(|e| e.id == event)
+                .and_then(|e| e.payload.get("merged_commit").and_then(Value::as_str))
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
     };
     let mut next = DeliverPending {
         rule: rule.name.clone(),
@@ -4573,6 +4597,7 @@ fn deliver_conclude(
         from_again: true,
         before_invocation_id: None,
         merged_commit,
+        again_merged_commit: None,
         tip_rechecked: false,
     };
     match deliver_request(sys, &rule.name) {
