@@ -432,6 +432,10 @@ fn check(r: &Value) -> Result<(), String> {
                 .is_none_or(|v| v.as_u64().is_some_and(|n| n <= 900)),
         ),
         ("rollback", r.get("rollback").is_none_or(|v| *v == true)),
+        // Validate `ci_gate` and `ci_override` before Lead fields so E-5 always reports
+        // `field: "ci_override"` on unconfigured repos even without `by`/`reason`.
+        ("ci_gate", ci_gate_ok),
+        ("ci_override", ci_override_ok),
         ("by", !lead || text("by", 200).is_some()),
         ("reason", !lead || text("reason", 400).is_some()),
         (
@@ -447,8 +451,6 @@ fn check(r: &Value) -> Result<(), String> {
         ("engine", engine),
         ("etc", etc),
         ("checkouts", r.get("checkouts").is_none_or(checkouts)),
-        ("ci_gate", ci_gate_ok),
-        ("ci_override", ci_override_ok),
     ];
     match checks.iter().find(|(_, ok)| !ok) {
         Some((k, _)) => Err((*k).to_owned()),
@@ -1434,51 +1436,66 @@ fn ci_gate_step(
                         None,
                     ),
                     (Some(runs), Some(_)) => {
-                        let latest = runs
+                        let matching: Vec<&Value> = runs
                             .iter()
                             .filter(|r| {
                                 r["name"].as_str() == Some(required_check.as_str())
                                     && r["app"]["id"].as_u64() == Some(app_id)
                             })
-                            .max_by_key(|r| r["id"].as_u64().unwrap_or(0));
-                        match latest {
-                            None => (
-                                "pending",
-                                "deliver_ci_pending",
-                                json!({"why": "no_matching_check_run", "repository": repository, "tip": tip, "required_check": required_check, "app_id": app_id}),
+                            .collect();
+                        if matching
+                            .iter()
+                            .any(|r| r["id"].as_u64().is_none_or(|id| id == 0))
+                        {
+                            (
+                                "unverified",
+                                "deliver_ci_unverified",
+                                json!({"why": "invalid_check_run_id", "repository": repository, "tip": tip, "required_check": required_check, "app_id": app_id}),
                                 None,
-                            ),
-                            Some(run) => {
-                                let run_id = run["id"].as_u64();
-                                let status = run["status"].as_str().unwrap_or("");
-                                let conclusion = run["conclusion"].as_str();
-                                if status == "completed" && conclusion == Some("success") {
-                                    // E-5: CI passed; do not consume `owner_word` even if `ci_override` was supplied.
-                                    c.rec["ci_gate"] = json!({
-                                        "state": "passed",
-                                        "check_run_id": run_id,
-                                        "conclusion": "success",
-                                        "required_check": required_check,
-                                        "app_id": app_id
-                                    });
-                                    c.ci_override_word = None;
-                                    return Ok(());
-                                }
-                                // E-3: map `cancelled` to `deliver_ci_pending` (30m watch grace).
-                                if status != "completed" || conclusion == Some("cancelled") {
-                                    (
-                                        "pending",
-                                        "deliver_ci_pending",
-                                        json!({"status": status, "conclusion": run["conclusion"], "check_run_id": run_id, "repository": repository, "tip": tip, "required_check": required_check, "app_id": app_id}),
-                                        run_id,
-                                    )
-                                } else {
-                                    (
-                                        "failed",
-                                        "deliver_ci_failed",
-                                        json!({"status": status, "conclusion": run["conclusion"], "check_run_id": run_id, "repository": repository, "tip": tip, "required_check": required_check, "app_id": app_id}),
-                                        run_id,
-                                    )
+                            )
+                        } else {
+                            let latest = matching
+                                .into_iter()
+                                .max_by_key(|r| r["id"].as_u64().unwrap_or(0));
+                            match latest {
+                                None => (
+                                    "pending",
+                                    "deliver_ci_pending",
+                                    json!({"why": "no_matching_check_run", "repository": repository, "tip": tip, "required_check": required_check, "app_id": app_id}),
+                                    None,
+                                ),
+                                Some(run) => {
+                                    let run_id = run["id"].as_u64();
+                                    let status = run["status"].as_str().unwrap_or("");
+                                    let conclusion = run["conclusion"].as_str();
+                                    if status == "completed" && conclusion == Some("success") {
+                                        // E-5: CI passed; do not consume `owner_word` even if `ci_override` was supplied.
+                                        c.rec["ci_gate"] = json!({
+                                            "state": "passed",
+                                            "check_run_id": run_id,
+                                            "conclusion": "success",
+                                            "required_check": required_check,
+                                            "app_id": app_id
+                                        });
+                                        c.ci_override_word = None;
+                                        return Ok(());
+                                    }
+                                    // E-3: map `cancelled` to `deliver_ci_pending` (30m watch grace).
+                                    if status != "completed" || conclusion == Some("cancelled") {
+                                        (
+                                            "pending",
+                                            "deliver_ci_pending",
+                                            json!({"status": status, "conclusion": run["conclusion"], "check_run_id": run_id, "repository": repository, "tip": tip, "required_check": required_check, "app_id": app_id}),
+                                            run_id,
+                                        )
+                                    } else {
+                                        (
+                                            "failed",
+                                            "deliver_ci_failed",
+                                            json!({"status": status, "conclusion": run["conclusion"], "check_run_id": run_id, "repository": repository, "tip": tip, "required_check": required_check, "app_id": app_id}),
+                                            run_id,
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -1535,7 +1552,13 @@ fn ci_gate_step(
             json!({"why": "target_mismatch", "owner_word": override_key, "expected": expected_target}),
         ));
     }
-    let (prior, _) = search(s, c, "install", &[("owner_word", owner_word_id.clone())])?;
+    let (prior, _) =
+        search(s, c, "install", &[("owner_word", owner_word_id.clone())]).map_err(|_| {
+            No(
+                "deliver_ci_override_invalid",
+                json!({"why": "store_unreadable", "owner_word": override_key}),
+            )
+        })?;
     if !prior.is_empty() {
         return Err(No(
             "deliver_ci_override_invalid",
@@ -5576,6 +5599,7 @@ fn allow_why(why: &str) -> &'static str {
         "invalid_json" => "invalid_json",
         "missing_check_runs" => "missing_check_runs",
         "truncated_check_runs" => "truncated_check_runs",
+        "invalid_check_run_id" => "invalid_check_run_id",
         "no_matching_check_run" => "no_matching_check_run",
         "missing_or_unreadable" => "missing_or_unreadable",
         "status_not_granted" => "status_not_granted",
@@ -5583,6 +5607,7 @@ fn allow_why(why: &str) -> &'static str {
         "artifact_mismatch" => "artifact_mismatch",
         "target_mismatch" => "target_mismatch",
         "already_used" => "already_used",
+        "store_unreadable" => "store_unreadable",
         _ => "",
     }
 }

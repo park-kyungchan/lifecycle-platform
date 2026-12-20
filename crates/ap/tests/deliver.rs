@@ -11739,6 +11739,7 @@ fn r82_ci_gate_check_rejects_weakening_and_bad_policy() {
     }
 }
 
+// spec: specs/ap/deliver.md#R82
 // spec: specs/ap/deliver.md#R83
 #[test]
 fn r83_ci_gate_pending_and_cancelled_refuse_without_side_effects() {
@@ -11748,10 +11749,16 @@ fn r83_ci_gate_pending_and_cancelled_refuse_without_side_effects() {
         // E-3: cancelled -> deliver_ci_pending.
         json!({"total_count": 1, "check_runs": [{"id": 2, "name": "rust", "status": "completed", "conclusion": "cancelled", "app": {"id": 15368}}]}),
     ] {
-        let mut w = W::new();
+        let mut w = W::ops();
+        w.pg_corpus_present = true;
         w.gh_ci = Some(GhCiMock::OkJson(payload.clone()));
         let mut r = w.request();
         r["ci_gate"] = json!({"required_check": "rust", "app_id": 15368});
+        r["checkouts"] = json!([w.co_path("a")]);
+        r["pc"] = json!({"host": "pc", "ssh": "apcheck@pc", "bin": "/usr/local/bin/ont"});
+        r["pc_stage"] =
+            json!({"host": "pc-stage", "ssh": "apstage@pc-s", "bin": "/usr/local/bin/ont"});
+        r["cloud"] = json!({"host": "cloud", "ssh": "apcheck@cloud", "bin": "/usr/local/bin/ont"});
         let (v, exit) = w.run_with(&r);
         assert_eq!(
             (exit, end(&v)),
@@ -11759,6 +11766,21 @@ fn r83_ci_gate_pending_and_cancelled_refuse_without_side_effects() {
             "{payload}: {v}"
         );
         assert!(w.applies("start_install").is_empty(), "{payload}");
+        assert!(w.xcalls().is_empty(), "{payload}");
+        assert!(w.at_checkouts().is_empty(), "{payload}");
+        assert!(w.applies("mark_merge_installed").is_empty(), "{payload}");
+        assert!(
+            w.calls.iter().all(|(p, a, _)| {
+                p != "tailscale"
+                    && !(p == "bash"
+                        && a.get(2).map(String::as_str) == Some("ap-deliver-ont-pg-corpus"))
+            }),
+            "{payload}"
+        );
+        for spoke in ["etc", "checkouts", "merges", "pc", "pc_stage", "cloud"] {
+            assert!(v[spoke].is_null(), "spoke {spoke} should be null: {v}");
+        }
+        assert!(v.get("ont_pg_corpus").is_none_or(Value::is_null), "{v}");
     }
 }
 
@@ -11811,6 +11833,22 @@ fn r83_ci_gate_unverified_errors_and_truncation() {
         GhCiMock::OkJson(json!({
             "total_count": 2,
             "check_runs": [{"id": 1, "name": "rust", "status": "completed", "conclusion": "success", "app": {"id": 15368}}]
+        })),
+        // Missing / nonnumeric / zero check-run IDs must fail closed as unverified.
+        GhCiMock::OkJson(json!({
+            "total_count": 1,
+            "check_runs": [{"name": "rust", "status": "completed", "conclusion": "success", "app": {"id": 15368}}]
+        })),
+        GhCiMock::OkJson(json!({
+            "total_count": 1,
+            "check_runs": [{"id": "abc", "name": "rust", "status": "completed", "conclusion": "success", "app": {"id": 15368}}]
+        })),
+        GhCiMock::OkJson(json!({
+            "total_count": 2,
+            "check_runs": [
+                {"id": 100, "name": "rust", "status": "completed", "conclusion": "success", "app": {"id": 15368}},
+                {"id": 0, "name": "rust", "status": "completed", "conclusion": "failure", "app": {"id": 15368}}
+            ]
         })),
     ] {
         let mut w = W::new();
@@ -11866,11 +11904,19 @@ fn r83_ci_gate_wrong_app_id_and_rerun_selection() {
 fn r85_ci_override_validation_and_non_consume_on_pass() {
     let expected_target = format!("ci_override:o/r@{}", c(2));
 
-    // Reject ci_override on unconfigured repo (E-5), missing by, and with rollback.
+    // Reject ci_override on unconfigured repo (E-5), including timer form without by/reason.
     let w = W::new();
     let mut r = w.request();
     r["ci_override"] = json!("ow-1");
     let (v, exit) = check_request(&r);
+    assert_eq!((exit, end(&v)), (2, ("refused", "invalid_input")), "{v}");
+    assert_eq!(v["detail"]["field"], "ci_override", "{v}");
+
+    let mut r_timer = w.request();
+    r_timer.as_object_mut().unwrap().remove("by");
+    r_timer.as_object_mut().unwrap().remove("reason");
+    r_timer["ci_override"] = json!("ow-1");
+    let (v, exit) = check_request(&r_timer);
     assert_eq!((exit, end(&v)), (2, ("refused", "invalid_input")), "{v}");
     assert_eq!(v["detail"]["field"], "ci_override", "{v}");
 
@@ -12046,10 +12092,11 @@ fn r85_ci_override_engine_moves_attaches_only_to_target() {
 // spec: specs/ap/deliver.md#R85
 #[test]
 fn r85_rollback_skips_gh_and_all_post_deliver_spokes() {
-    // E-6: rollback makes 0 gh calls and leaves etc/checkouts/merges/pc/pc_stage/cloud untouched.
+    // E-6: rollback makes 0 gh calls and leaves etc/ont_pg_corpus/checkouts/merges/pc/pc_stage/cloud untouched.
     let mut w = W::ops();
     let repo = "park-kyungchan/lifecycle-platform";
     w.name = "lifecycle-platform";
+    w.pg_corpus_present = true;
     installed_by_a(&mut w);
     hf2_set_repo(&mut w, repo);
     w.gh_ci = Some(GhCiMock::Panic);
@@ -12062,7 +12109,50 @@ fn r85_rollback_skips_gh_and_all_post_deliver_spokes() {
     let (v, exit) = w.run_with(&r);
     assert_eq!((exit, end(&v)), (0, ("installed", "")), "{v}");
     assert!(w.gh_calls.is_empty());
+    assert!(w.xcalls().is_empty());
+    assert!(w.at_checkouts().is_empty());
+    assert!(w.applies("mark_merge_installed").is_empty());
+    assert!(w.calls.iter().all(|(p, a, _)| {
+        p != "tailscale"
+            && !(p == "bash" && a.get(2).map(String::as_str) == Some("ap-deliver-ont-pg-corpus"))
+    }));
     for spoke in ["etc", "checkouts", "merges", "pc", "pc_stage", "cloud"] {
         assert!(v[spoke].is_null(), "spoke {spoke} should be untouched: {v}");
     }
+    assert!(v.get("ont_pg_corpus").is_none_or(Value::is_null), "{v}");
+}
+
+// spec: specs/ap/deliver.md#R80
+// spec: specs/ap/deliver.md#R83
+#[test]
+fn r83_ap_pass_reports_ci_refusal_code() {
+    const CASE: &str = "AP_TEST_HF2_CI_PASS";
+    if std::env::var(CASE).is_ok() {
+        let mut w = W::new();
+        w.invocation = Some("inv-hf2-ci-pending".into());
+        w.gh_ci = Some(GhCiMock::OkJson(
+            json!({"total_count": 0, "check_runs": []}),
+        ));
+        let mut r = w.request();
+        r["ci_gate"] = json!({"required_check": "rust", "app_id": 15368});
+        let (v, exit) = w.run_with(&r);
+        assert_eq!(
+            (exit, end(&v)),
+            (2, ("refused", "deliver_ci_pending")),
+            "{v}"
+        );
+        return;
+    }
+    let err = run_pass_case("r83_ap_pass_reports_ci_refusal_code", CASE, "pending");
+    let pass = parse_one_pass_line(&err);
+    assert_eq!(
+        pass_member(&pass, "deliver")["member_result"],
+        "failed",
+        "{pass}"
+    );
+    assert_eq!(
+        pass_member(&pass, "deliver")["reason_code"],
+        "deliver_ci_pending",
+        "{pass}"
+    );
 }

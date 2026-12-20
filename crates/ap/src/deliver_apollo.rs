@@ -551,10 +551,14 @@ fn validate_request(req: &PlanRequest) -> Result<(), &'static str> {
 }
 
 /// Read `ci_check_status` offline from `<state_dir>/last.json` (zero network calls, E-8).
-fn read_ci_check_status_from_state_dir(state_dir: &str) -> Option<CiCheckStatus> {
+/// Only evidence whose `tip` matches `to_commit` is accepted; stale/mismatched `tip` yields `None`.
+fn read_ci_check_status_from_state_dir(state_dir: &str, to_commit: &str) -> Option<CiCheckStatus> {
     let path = std::path::Path::new(state_dir).join("last.json");
     let bytes = std::fs::read(path).ok()?;
     let last: Value = serde_json::from_slice(&bytes).ok()?;
+    if last.get("tip").and_then(Value::as_str) != Some(to_commit) {
+        return None;
+    }
     if last.get("end").and_then(Value::as_str) == Some("refused") {
         match last.get("code").and_then(Value::as_str) {
             Some("deliver_ci_pending") => return Some(CiCheckStatus::Pending),
@@ -611,7 +615,7 @@ pub fn plan_request(bytes: &[u8]) -> (Value, u8) {
                     .filter(|s| !s.trim().is_empty())
             })
     {
-        req.ci_check_status = read_ci_check_status_from_state_dir(&dir);
+        req.ci_check_status = read_ci_check_status_from_state_dir(&dir, &req.to_commit);
     }
     let plan = ConstraintCheck::evaluate(&req);
     let recall = req
@@ -1019,19 +1023,39 @@ mod tests {
         assert_eq!(exit, 0, "{out}");
         assert_eq!(out["status"], "planned", "{out}");
 
-        // Passed
-        std::fs::write(&last, r#"{"end":"installed","ci_gate":{"state":"passed"}}"#).unwrap();
+        // Stale tip in last.json is ignored (does not block a different to_commit).
+        std::fs::write(
+            &last,
+            r#"{"tip":"9999999999999999999999999999999999999999","end":"refused","code":"deliver_ci_failed"}"#,
+        )
+        .unwrap();
         let (out, exit) = run(false);
         assert_eq!(exit, 0, "{out}");
         assert_eq!(out["status"], "planned", "{out}");
 
-        // Pending / Failed / Unverified
+        // Passed (matching tip)
+        std::fs::write(
+            &last,
+            r#"{"tip":"2222222222222222222222222222222222222222","end":"installed","ci_gate":{"state":"passed"}}"#,
+        )
+        .unwrap();
+        let (out, exit) = run(false);
+        assert_eq!(exit, 0, "{out}");
+        assert_eq!(out["status"], "planned", "{out}");
+
+        // Pending / Failed / Unverified (matching tip)
         for code in [
             "deliver_ci_pending",
             "deliver_ci_failed",
             "deliver_ci_unverified",
         ] {
-            std::fs::write(&last, format!(r#"{{"end":"refused","code":"{code}"}}"#)).unwrap();
+            std::fs::write(
+                &last,
+                format!(
+                    r#"{{"tip":"2222222222222222222222222222222222222222","end":"refused","code":"{code}"}}"#
+                ),
+            )
+            .unwrap();
             let (out, exit) = run(false);
             assert_eq!(exit, 3, "{code}: {out}");
             assert_eq!(out["status"], "blocked", "{code}: {out}");
