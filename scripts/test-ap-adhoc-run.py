@@ -782,7 +782,9 @@ class ApAdhocRunTest(unittest.TestCase):
             "trace_id", "traceparent", "w3c_trace_id", "parent_span_id",
             "task_class", "lane", "runtime", "role", "model", "model_family", "effort",
             "account", "session", "started_at", "ended_at", "duration_seconds",
-            "exit_code", "timed_out", "dry_run", "failure_reason", "output_bytes", "output_sha256",
+            "exit_code", "timed_out", "dry_run", "failure_reason",
+            "prompt_bytes", "adversarial_preamble_injected", "adversarial_preamble_sha256",
+            "adversarial_preamble_opt_out", "output_bytes", "output_sha256",
             "output_path", "log_path", "author_family", "author_provenance", "author_sidecar",
             "target_artifact_sha256", "candidates_skipped", "fallback_reason",
         }

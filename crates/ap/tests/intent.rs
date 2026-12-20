@@ -2591,7 +2591,14 @@ fn r25_check_design_is_ok_on_a_table_and_on_a_none_line() {
         check_design(&[&path]),
         (
             Some(0),
-            json!({"status": "ok", "path": path, "ontology": "table", "rows": 2})
+            json!({
+                "status": "ok",
+                "path": path,
+                "ontology": "table",
+                "rows": 2,
+                "null_hypothesis": {"ok": false, "code": "design_null_hypothesis_missing"},
+                "warnings": [{"code": "design_null_hypothesis_missing", "field": "design", "detail": Value::Null}],
+            })
         )
     );
     let path = dir.file("NONE.md", b"## Ontology\nnone: no recurring decision\n");
@@ -2599,9 +2606,201 @@ fn r25_check_design_is_ok_on_a_table_and_on_a_none_line() {
         check_design(&[&path]),
         (
             Some(0),
-            json!({"status": "ok", "path": path, "ontology": "none", "rows": 0})
+            json!({
+                "status": "ok",
+                "path": path,
+                "ontology": "none",
+                "rows": 0,
+                "null_hypothesis": {"ok": false, "code": "design_null_hypothesis_missing"},
+                "warnings": [{"code": "design_null_hypothesis_missing", "field": "design", "detail": Value::Null}],
+            })
         )
     );
+}
+
+// spec: specs/ap/intent.md#R26
+#[test]
+fn r26_check_design_strict_null_hypothesis_and_commonmark_fences() {
+    let dir = Dir::new("null-hyp");
+    let onto = "## Ontology\nnone: no recurring decision\n\n";
+
+    // Valid forms: exact heading, numbered heading, Alternatives heading, CRLF, Korean prose.
+    for (name, body) in [
+        (
+            "exact.md",
+            format!(
+                "{onto}## Null Hypothesis & Alternatives Rejected\n| Scope | Null | Verdict |\n| --- | --- | --- |\n| Core | `NO` do not build | REJECTED |\n"
+            ),
+        ),
+        (
+            "numbered.md",
+            format!("{onto}## 2. Null Hypothesis\r\n- `NO` (legacy): **HELD**\r\n"),
+        ),
+        (
+            "alternatives.md",
+            format!("{onto}## Alternatives Rejected\n- 검토: construct=none 유지 -> ACCEPTED\n"),
+        ),
+        (
+            "short_heading.md",
+            format!("{onto}## Null Hypothesis\n한국어 설명 `NO` 유지: ACCEPTED.\n"),
+        ),
+    ] {
+        let p = dir.file(name, body.as_bytes());
+        let (st, v) = check_design(&["--strict", &p]);
+        assert_eq!(st, Some(0), "{name}: {v}");
+        assert_eq!(v["status"], "ok", "{name}: {v}");
+        assert_eq!(v["null_hypothesis"]["ok"], true, "{name}: {v}");
+        assert_eq!(v["null_hypothesis"]["code"], Value::Null, "{name}: {v}");
+        assert_eq!(v["warnings"], json!([]), "{name}: {v}");
+    }
+
+    // Fenced heading ignored (backtick, tilde, mismatched closer, shorter closer, backtick in info string).
+    let fenced_heading = format!(
+        "{onto}````markdown\n## Null Hypothesis\n| A | `NO` | REJECTED |\n```\n~~~~\n````\n"
+    );
+    let p_fh = dir.file("fenced_heading.md", fenced_heading.as_bytes());
+    let (st, v) = check_design(&["--strict", &p_fh]);
+    assert_eq!(st, Some(2), "{v}");
+    assert_eq!(v["status"], "design_null_hypothesis_missing", "{v}");
+
+    // Non-strict warns and exits 0 on missing heading.
+    let (st_warn, v_warn) = check_design(&[&p_fh]);
+    assert_eq!(st_warn, Some(0), "{v_warn}");
+    assert_eq!(v_warn["null_hypothesis"]["ok"], false);
+    assert_eq!(
+        v_warn["null_hypothesis"]["code"],
+        "design_null_hypothesis_missing"
+    );
+    assert_eq!(v_warn["warnings"].as_array().unwrap().len(), 1);
+
+    // Backtick inside info string does NOT open a CommonMark fence.
+    let info_bt = format!("{onto}```foo`bar\n## Null Hypothesis\n- `NO` | REJECTED\n");
+    let p_info = dir.file("info_bt.md", info_bt.as_bytes());
+    assert_eq!(check_design(&["--strict", &p_info]).0, Some(0));
+
+    // Empty / divider-only section -> design_null_hypothesis_empty.
+    let empty_sec =
+        format!("{onto}## Null Hypothesis\n\n| --- | --- |\n\n## Next\n- `NO` REJECTED\n");
+    let p_empty = dir.file("empty.md", empty_sec.as_bytes());
+    let (st, v) = check_design(&["--strict", &p_empty]);
+    assert_eq!(st, Some(2), "{v}");
+    assert_eq!(v["status"], "design_null_hypothesis_empty", "{v}");
+
+    // Markers solely inside a fence inside the section do NOT count as substantive rows.
+    let fenced_body = format!("{onto}## Null Hypothesis\n~~~text\n| `NO` | REJECTED |\n~~\n~~~\n");
+    let p_fb = dir.file("fenced_body.md", fenced_body.as_bytes());
+    let (st, v) = check_design(&["--strict", &p_fb]);
+    assert_eq!(st, Some(2), "{v}");
+    assert_eq!(v["status"], "design_null_hypothesis_empty", "{v}");
+
+    // Positive recovery: valid heading right after a properly closed fence passes strict.
+    let recovery = format!(
+        "{onto}```markdown\n## Null Hypothesis\n| A | `NO` | REJECTED |\n```\n\n## Null Hypothesis\n- `NO` | REJECTED\n"
+    );
+    let p_rec = dir.file("recovery.md", recovery.as_bytes());
+    let (st, v) = check_design(&["--strict", &p_rec]);
+    assert_eq!(st, Some(0), "{v}");
+    assert_eq!(v["null_hypothesis"]["rows"], 1, "{v}");
+
+    // Independent shorter-closer and mismatched-closer regression fixtures (fence stays open).
+    let shorter_closer =
+        format!("{onto}````markdown\n```\n## Null Hypothesis\n- `NO` REJECTED\n````\n");
+    let p_sc = dir.file("shorter_closer.md", shorter_closer.as_bytes());
+    let (st, v) = check_design(&["--strict", &p_sc]);
+    assert_eq!(st, Some(2), "{v}");
+    assert_eq!(v["status"], "design_null_hypothesis_missing", "{v}");
+
+    let mismatched_closer =
+        format!("{onto}```markdown\n~~~\n## Null Hypothesis\n- `NO` REJECTED\n```\n");
+    let p_mc = dir.file("mismatched_closer.md", mismatched_closer.as_bytes());
+    let (st, v) = check_design(&["--strict", &p_mc]);
+    assert_eq!(st, Some(2), "{v}");
+    assert_eq!(v["status"], "design_null_hypothesis_missing", "{v}");
+
+    // Top-level fence MUST NOT be closed early by a `> ``` ` line inside it (CommonMark §4.5).
+    let top_bq_inside =
+        format!("{onto}```markdown\n> ```\n## Null Hypothesis\n- `NO` REJECTED\n```\n");
+    let p_tbq = dir.file("top_bq_inside.md", top_bq_inside.as_bytes());
+    let (st, v) = check_design(&["--strict", &p_tbq]);
+    assert_eq!(st, Some(2), "{v}");
+    assert_eq!(v["status"], "design_null_hypothesis_missing", "{v}");
+
+    // Non-ASCII whitespace after `## ` is NOT stripped (R26 ASCII space/tab only).
+    let nbsp_heading = format!("{onto}## \u{00A0}Null Hypothesis\n- `NO` REJECTED\n");
+    let p_nbsp = dir.file("nbsp_heading.md", nbsp_heading.as_bytes());
+    let (st, v) = check_design(&["--strict", &p_nbsp]);
+    assert_eq!(st, Some(2), "{v}");
+    assert_eq!(v["status"], "design_null_hypothesis_missing", "{v}");
+
+    // Tab after `##` ends the section so the next section's verdict is not counted.
+    let tab_boundary = format!("{onto}## Null Hypothesis\n##\tImplementation\n- `NO` REJECTED\n");
+    let p_tab = dir.file("tab_boundary.md", tab_boundary.as_bytes());
+    let (st, v) = check_design(&["--strict", &p_tab]);
+    assert_eq!(st, Some(2), "{v}");
+    assert_eq!(v["status"], "design_null_hypothesis_empty", "{v}");
+
+    // Divider-only pipe table without outer pipes -> design_null_hypothesis_empty.
+    let no_outer_pipe = format!("{onto}## Null Hypothesis\n--- | ---\n");
+    let p_nop = dir.file("no_outer_pipe.md", no_outer_pipe.as_bytes());
+    let (st, v) = check_design(&["--strict", &p_nop]);
+    assert_eq!(st, Some(2), "{v}");
+    assert_eq!(v["status"], "design_null_hypothesis_empty", "{v}");
+
+    // Bare English prose ("there is no ..."), missing verdict, lowercase verdict, split rows,
+    // construct=none prefix match, and non-ASCII word boundary fail.
+    for (name, body) in [
+        (
+            "bare_no.md",
+            format!("{onto}## Null Hypothesis\nthere is no better option.\n"),
+        ),
+        (
+            "lowercase_verdict.md",
+            format!("{onto}## Null Hypothesis\n`NO` rejected\n"),
+        ),
+        (
+            "split_lines.md",
+            format!("{onto}## Null Hypothesis\n`NO`\nREJECTED\n"),
+        ),
+        (
+            "word_boundary.md",
+            format!("{onto}## Null Hypothesis\n`NO` UNREJECTED\n"),
+        ),
+        (
+            "construct_prefix.md",
+            format!("{onto}## Null Hypothesis\nconstruct=nonexistent REJECTED\n"),
+        ),
+        (
+            "unicode_word_boundary.md",
+            format!("{onto}## Null Hypothesis\n`NO` éREJECTEDé\n"),
+        ),
+    ] {
+        let p = dir.file(name, body.as_bytes());
+        let (st, v) = check_design(&["--strict", &p]);
+        assert_eq!(st, Some(2), "{name}: {v}");
+        assert_eq!(
+            v["status"], "design_null_hypothesis_no_option",
+            "{name}: {v}"
+        );
+    }
+
+    // Bad flags -> usage (exit 2).
+    for bad_args in [
+        vec!["--strict"],
+        vec!["--unknown", &p_fh],
+        vec!["--strict", "rel.md"],
+    ] {
+        let (st, v) = check_design(&bad_args);
+        assert_eq!(st, Some(2), "{bad_args:?}: {v}");
+        assert_eq!(v["status"], "usage", "{bad_args:?}: {v}");
+    }
+}
+
+// spec: specs/ap/intent.md#R26
+#[test]
+fn r26_null_hypothesis_rejects_over_limit_bytes() {
+    let big = vec![b'a'; 1_048_577];
+    let err = ap::intent::null_hypothesis(&big).unwrap_err();
+    assert_eq!(err.code, "design_unreadable");
 }
 
 // spec: specs/ap/intent.md#R26
