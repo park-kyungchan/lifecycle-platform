@@ -372,7 +372,7 @@ class TestUnitsAndDocs(unittest.TestCase):
         for key in ("Slice", "Nice"):
             self.assertEqual(self.value(svc, key), self.value(disk, key), key)
         self.assertNotIn("Environment=ONT_ROLE=", svc)
-        self.assertEqual(self.value(tmr, "OnCalendar"), ["*-*-* *:*:00 UTC"])
+        self.assertEqual(self.value(tmr, "OnCalendar"), ["*-*-* *:*:40 UTC"])
         self.assertEqual(self.value(tmr, "WantedBy"), ["timers.target"])
         self.assertEqual(self.value(tmr, "Persistent"), ["false"])
         timeout = int(self.value(svc, "TimeoutStartSec")[0])

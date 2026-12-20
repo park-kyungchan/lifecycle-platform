@@ -6,6 +6,8 @@ Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/dep
 # `ap deliver`'s `enable --now` of this new timer runs the triage two minutes after it, then daily (R54).
 OnActiveSec=2min
 OnUnitActiveSec=1d
+RandomizedDelaySec=5s
+AccuracySec=1s
 Unit=ap-record-triage.service
 
 [Install]

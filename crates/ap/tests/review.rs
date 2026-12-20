@@ -224,7 +224,7 @@ fn close_exact_calls_and_store() {
         ),
     ] {
         let h = hash(bytes);
-        let a = apply(
+        let mut a = apply(
             "close_unit_review",
             format!(
                 "rv-close-{}",
@@ -232,6 +232,8 @@ fn close_exact_calls_and_store() {
             ),
             json!({"review":id("review"),"verdict":verdict,"report":REPORT,"report_sha256":h,"account":"b","session":"session"}),
         );
+        // Wave 16 16.4: honest top-level session attribution flows from stdin `session`.
+        a.body["session"] = json!("session");
         let mut s = Script::new(vec![get("review", json!({"status": "running"})), a]);
         s.files.insert(REPORT.into(), bytes.to_vec());
         assert_eq!(
@@ -4204,11 +4206,13 @@ fn r10_close_auto_carries_unit_from_running_review() {
         json!({"review": id("review"), "report": REPORT, "session": "reviewer-sess-1"}),
         json!({"review": id("review"), "unit": null, "report": REPORT, "session": "reviewer-sess-1"}),
     ] {
-        let a = apply(
+        let mut a = apply(
             "close_unit_review",
             req_id.clone(),
             json!({"review": id("review"), "unit": unit, "session": "reviewer-sess-1", "verdict": "accept", "report": REPORT, "report_sha256": h}),
         );
+        // Wave 16 16.4: honest top-level session attribution flows from stdin `session`.
+        a.body["session"] = json!("reviewer-sess-1");
         let mut s = Script::new(vec![
             get("review", json!({"status": "running", "unit": unit})),
             a,

@@ -2,7 +2,7 @@
 //! expiry from `<dir>/.credentials.json` (the one exception to reading no credential file), recent
 //! `run` usage limits from the store, and the stage sign-ins no run used for 30 days, from the
 //! store's `run` objects and the policy's account directories only (no file of a sign-in is read).
-use super::{Read, Reading, Signal, epoch, utc};
+use super::{Read, Reading, Severity, Signal, epoch, utc};
 use crate::host::System;
 use crate::store;
 use serde_json::{Value, json};
@@ -95,19 +95,19 @@ fn collect_sign_in(
         match read_expiry(s, &path)? {
             None => out.push(Signal::new(
                 format!("sign-in {dir} absent"),
-                "act",
+                Severity::Act,
                 "Claude sign-in credentials are absent",
                 "credentials_absent".into(),
             )),
             Some(Expiry::NotJson) => out.push(Signal::new(
                 format!("sign-in {dir} absent"),
-                "act",
+                Severity::Act,
                 "Claude sign-in credentials could not be parsed",
                 "credentials_not_json".into(),
             )),
             Some(Expiry::Missing) => out.push(Signal::new(
                 format!("sign-in {dir} absent"),
-                "act",
+                Severity::Act,
                 "Claude sign-in credentials lack refreshTokenExpiresAt",
                 "credentials_expiry_missing".into(),
             )),
@@ -116,14 +116,14 @@ fn collect_sign_in(
                 if end <= now {
                     out.push(Signal::new(
                         format!("sign-in {dir}"),
-                        "urgent",
+                        Severity::Urgent,
                         "Claude sign-in has expired",
                         format!("expires_at {}", utc(end)),
                     ));
                 } else if end <= now.saturating_add(SIGN_IN_WINDOW) {
                     out.push(Signal::new(
                         format!("sign-in {dir}"),
-                        "act",
+                        Severity::Act,
                         "Claude sign-in expires within 72 hours",
                         format!("expires_at {}", utc(end)),
                     ));
@@ -262,7 +262,7 @@ fn collect_unused(
         };
         out.push(Signal::new(
             format!("unused {runtime} {account}"),
-            "info",
+            Severity::Info,
             &format!("no run used the {runtime} sign-in {account} for 30 days"),
             evidence,
         ));
@@ -320,7 +320,7 @@ fn collect_limits(now: u64, runs: &[(String, Value, u64)], out: &mut Vec<Signal>
         if let Some((wname, (_, run_key, u))) = high {
             out.push(Signal::new(
                 format!("limit {account}"),
-                "info",
+                Severity::Info,
                 &format!("account {account} usage limit {wname} reached {u}"),
                 format!("window {wname}, utilization {u}, run {run_key}"),
             ));

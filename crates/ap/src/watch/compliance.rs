@@ -7,7 +7,7 @@
 //!      `runs_cache` from `host`/`accounts` when already read) whose `model` matches the policy's
 //!      `models.never` glob patterns (default `["*-contributor", "*-xhigh"]`).
 use super::accounts::RunsCache;
-use super::{Read, Reading, Signal, epoch};
+use super::{Read, Reading, Severity, Signal, epoch};
 use crate::host::System;
 use crate::store;
 use serde_json::{Value, json};
@@ -165,7 +165,7 @@ pub(crate) fn detect(
                 );
                 r.signals.push(Signal::new(
                     "review_unit_missing".into(),
-                    "act",
+                    Severity::Act,
                     &what,
                     evidence,
                 ));
@@ -217,7 +217,7 @@ pub(crate) fn detect(
                 );
                 r.signals.push(Signal::new(
                     "banned_model_run".into(),
-                    "act",
+                    Severity::Act,
                     &what,
                     evidence,
                 ));

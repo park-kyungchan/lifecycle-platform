@@ -219,7 +219,7 @@ class Units(unittest.TestCase):
         self.assertIn("Environment=ONT_ROLE=watch", service)
         self.assertIn("Environment=HOME=/root", service)
         self.assertIn("Type=oneshot", service)
-        self.assertIn("OnCalendar=*:15:00", timer)
+        self.assertIn("OnCalendar=*-*-* *:11:25 UTC", timer)
         self.assertIn("WantedBy=timers.target", timer)
         readme = (REPO_ROOT / "deploy" / "README.md").read_text()
         self.assertIn("ap-bypass-audit.service", readme)

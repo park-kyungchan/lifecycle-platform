@@ -6,6 +6,7 @@ Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/dep
 OnBootSec=2min
 # A fallback sweep starts five minutes after the last one ended (matching ap-orchestrate.timer).
 OnUnitInactiveSec=5min
+RandomizedDelaySec=5s
 AccuracySec=1s
 
 [Install]

@@ -332,7 +332,7 @@ class Units(unittest.TestCase):
         timer = (REPO_ROOT / "deploy" / "ap-credit-feed.timer").read_text()
         self.assertIn("scripts/ap-credit-feed", service)
         self.assertIn("Environment=ONT_ROLE=watch", service)
-        self.assertIn("OnCalendar=*:45:00", timer)
+        self.assertIn("OnCalendar=*-*-* *:37:15 UTC", timer)
         self.assertIn("ap-credit-feed.service", (REPO_ROOT / "deploy" / "README.md").read_text())
 
 

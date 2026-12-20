@@ -5,7 +5,7 @@
 //!   2. `idle_lead_with_pending_work`: any `agent_session` in `idle` / `waiting` state while
 //!      open `severity=act` findings remain.
 //!   3. `host_state_stale`: any `host` row (`local`, `pc`) whose `observed_at` is older than 15m.
-use super::{Read, Reading, Signal, epoch};
+use super::{Read, Reading, Severity, Signal, epoch};
 use crate::host::System;
 use crate::store;
 use serde_json::{Value, json};
@@ -89,8 +89,12 @@ pub(crate) fn scan_silent_adhoc(dir: &Path, now: u64) -> Vec<(String, u64)> {
     silent
 }
 
-pub(crate) fn host_stale_severity(local_stale: bool) -> &'static str {
-    if local_stale { "act" } else { "info" }
+pub(crate) fn host_stale_severity(local_stale: bool) -> Severity {
+    if local_stale {
+        Severity::Act
+    } else {
+        Severity::Info
+    }
 }
 
 pub(crate) fn detect(s: &mut impl System, now: u64) -> Reading {
@@ -108,7 +112,7 @@ pub(crate) fn detect(s: &mut impl System, now: u64) -> Reading {
             .join(", ");
         r.signals.push(Signal::new(
             "silent_adhoc_run".into(),
-            "act",
+            Severity::Act,
             &format!(
                 "{} adhoc run log(s) silent >{SILENT_AFTER_SECONDS}s",
                 silent.len()
@@ -152,7 +156,7 @@ pub(crate) fn detect(s: &mut impl System, now: u64) -> Reading {
             if real_act_count > 0 {
                 r.signals.push(Signal::new(
                     "idle_lead_with_pending_work".into(),
-                    "act",
+                    Severity::Act,
                     &format!(
                         "{} idle/waiting lead session(s) while {real_act_count} open act finding(s) remain",
                         idle.len()
@@ -250,9 +254,10 @@ mod tests {
     #[test]
     fn host_stale_severity_uses_only_valid_finding_enum_values() {
         let allowed = ["info", "act", "urgent"];
-        assert_eq!(host_stale_severity(true), "act");
-        assert_eq!(host_stale_severity(false), "info");
-        assert!(allowed.contains(&host_stale_severity(true)));
-        assert!(allowed.contains(&host_stale_severity(false)));
+        assert_eq!(host_stale_severity(true), Severity::Act);
+        assert_eq!(host_stale_severity(false), Severity::Info);
+        assert_eq!(host_stale_severity(false).as_str(), "info");
+        assert!(allowed.contains(&host_stale_severity(true).as_str()));
+        assert!(allowed.contains(&host_stale_severity(false).as_str()));
     }
 }

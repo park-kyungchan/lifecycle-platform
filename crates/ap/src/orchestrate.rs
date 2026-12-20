@@ -934,6 +934,29 @@ pub struct TickReport {
     pub executions: Vec<RuleExecution>,
 }
 
+/// Read-only Automate rule health diagnostic (Wave 16 16.5; `specs/ap/orchestrate.md`).
+/// Status is strictly `"ok"`, `"degraded"`, or `"unknown"` — NEVER `"idle"`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RuleHealth {
+    pub rule: String,
+    pub status: String,
+    pub last_evaluated_at: Option<String>,
+    pub last_fired_at: Option<String>,
+    pub recent_error_count: usize,
+}
+
+/// Read-only breakdown of currently owed-use units reusing `is_typed_use_check` (Wave 16 16.5).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OwingUseSummary {
+    pub total: usize,
+    pub typed_use_check_pending: usize,
+    pub typed_use_check_units: Vec<String>,
+    pub manual_use_text_owing: usize,
+    pub manual_use_text_units: Vec<String>,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
 /// Read-only status snapshot returned by `ap orchestrate status`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatusReport {
@@ -952,6 +975,15 @@ pub struct StatusReport {
     /// The delivery `deliver:run` asked for and has not concluded (`specs/ap/orchestrate.md` R22).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deliver_run: Option<DeliverPending>,
+    /// Per-rule health diagnostics (`"ok" | "degraded" | "unknown"`, never `"idle"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_health: Option<Vec<RuleHealth>>,
+    /// Owed-use breakdown computed from live store read when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owing_use: Option<OwingUseSummary>,
+    /// Error code when live `owing_use` read failed (distinguishes unreachable store from 0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owing_use_error: Option<String>,
 }
 
 /// Canonical JSON serialization with recursively sorted object keys for stable digests.
@@ -2599,6 +2631,8 @@ impl Orchestrator {
             })
             .collect();
 
+        let rule_health = compute_rule_health(&state, &rule_runs);
+
         Ok(StatusReport {
             status: "ok".to_owned(),
             state_dir: self.state_dir.display().to_string(),
@@ -2613,7 +2647,23 @@ impl Orchestrator {
             rule_runs,
             outbox_recent,
             deliver_run: state.deliver_run.clone(),
+            rule_health: Some(rule_health),
+            owing_use: None,
+            owing_use_error: None,
         })
+    }
+
+    /// Read-only status enriched with live `owing_use` breakdown from the Ontology store.
+    pub fn status_with_store(
+        &self,
+        sys: &mut impl System,
+    ) -> Result<StatusReport, OrchestrateError> {
+        let mut report = self.status()?;
+        match read_owing_use_summary(sys, &self.store_dir) {
+            Ok(summary) => report.owing_use = Some(summary),
+            Err(err) => report.owing_use_error = Some(err),
+        }
+        Ok(report)
     }
 
     /// Return all ledger events currently persisted in `ledger.jsonl`.
@@ -5544,6 +5594,120 @@ fn read_merges_not_installed(
         .collect())
 }
 
+/// Exact predicate behind `read_units_owing_check` (reused by `owing_use` in `status`, SF-9).
+fn is_typed_use_check(fields: &Map<String, Value>) -> bool {
+    let use_text = field_str(fields, "use").unwrap_or_default();
+    let notes = field_str(fields, "notes").unwrap_or_default();
+    !use_text.starts_with("none:")
+        && (use_check_command(&use_text).is_some() || use_check_command(&notes).is_some())
+}
+
+/// Computes deterministic per-rule health (`"ok" | "degraded" | "unknown"`, never `"idle"`).
+/// Sorted by rule name; counts consecutive error outcomes since the newest healthy execution.
+fn compute_rule_health(
+    state: &DurableState,
+    rule_runs: &BTreeMap<String, RuleRunSummary>,
+) -> Vec<RuleHealth> {
+    let mut out: Vec<RuleHealth> = state
+        .rules
+        .values()
+        .map(|rule| {
+            let level_key = format!("level:{}", rule.effect_action);
+            let has_failing_condition = state
+                .failing_conditions
+                .get(&level_key)
+                .is_some_and(|s| s.contains(&rule.name));
+            let mut recent_error_count = usize::from(has_failing_condition);
+            let mut last_evaluated_at: Option<String> = None;
+            let mut seen_run = false;
+            let mut hit_healthy = false;
+            for exec in state.rule_runs.iter().rev() {
+                if exec.rule != rule.name {
+                    continue;
+                }
+                seen_run = true;
+                if last_evaluated_at.is_none() {
+                    last_evaluated_at = Some(exec.at.clone());
+                }
+                let is_err = matches!(
+                    exec.status.as_str(),
+                    "effect_failed" | "evaluation_failed" | "fallback_fired"
+                );
+                let is_healthy = exec.status == "fired";
+                if is_err && !hit_healthy {
+                    recent_error_count += 1;
+                } else if is_healthy {
+                    hit_healthy = true;
+                }
+            }
+            let last_fired_at = rule_runs
+                .get(&rule.name)
+                .and_then(|s| s.last_fired_at.clone())
+                .or_else(|| {
+                    rule.last_fired_at
+                        .map(|ep| stamp(UNIX_EPOCH + Duration::from_secs(ep)))
+                });
+            let status = if has_failing_condition || recent_error_count > 0 {
+                "degraded"
+            } else if rule.enabled && (seen_run || last_fired_at.is_some()) {
+                "ok"
+            } else {
+                // Source events cannot be cleanly derived: always "unknown", NEVER "idle".
+                "unknown"
+            };
+            RuleHealth {
+                rule: rule.name.clone(),
+                status: status.to_owned(),
+                last_evaluated_at,
+                last_fired_at,
+                recent_error_count,
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| a.rule.cmp(&b.rule));
+    out
+}
+
+fn read_owing_use_summary(
+    sys: &mut impl System,
+    store_dir: &Path,
+) -> Result<OwingUseSummary, String> {
+    let found = search_objects(
+        sys,
+        store_dir,
+        "unit",
+        json!({"all": [
+            {"in": ["state", ["merged", "done"]]},
+            {"unresolved": "used_at"}
+        ]}),
+        LEVEL_READ_MAX,
+    )?;
+    let truncated = found.len() >= LEVEL_READ_MAX;
+    let mut typed = Vec::new();
+    let mut manual = Vec::new();
+    for (key, fields) in found {
+        let use_text = field_str(&fields, "use").unwrap_or_default();
+        if use_text.starts_with("none:") {
+            continue;
+        }
+        if is_typed_use_check(&fields) {
+            typed.push(key);
+        } else {
+            manual.push(key);
+        }
+    }
+    typed.sort();
+    manual.sort();
+    Ok(OwingUseSummary {
+        total: typed.len() + manual.len(),
+        typed_use_check_pending: typed.len(),
+        typed_use_check_units: typed,
+        manual_use_text_owing: manual.len(),
+        manual_use_text_units: manual,
+        truncated,
+    })
+}
+
 /// The installed units owing a checked use (`specs/ap/orchestrate.md` R21): state `merged` or
 /// `done`, no `used_at`, and a line `use_check:` in their `use` or `notes`; each its key and the
 /// payload `{unit}`. A free-text use is a Lead's and is not listed.
@@ -5563,12 +5727,7 @@ fn read_units_owing_check(
     )?;
     Ok(found
         .into_iter()
-        .filter(|(_, fields)| {
-            let use_text = field_str(fields, "use").unwrap_or_default();
-            let notes = field_str(fields, "notes").unwrap_or_default();
-            !use_text.starts_with("none:")
-                && (use_check_command(&use_text).is_some() || use_check_command(&notes).is_some())
-        })
+        .filter(|(_, fields)| is_typed_use_check(fields))
         .map(|(key, _)| {
             let payload = json!({ "unit": key });
             (key, payload)
@@ -7437,7 +7596,7 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
             }
             Err(e) => emit_err(&e),
         },
-        "status" => match orch.status() {
+        "status" => match orch.status_with_store(&mut Host) {
             Ok(report) => match serde_json::to_value(report) {
                 Ok(v) => emit_json(&v),
                 Err(_) => emit_err(&OrchestrateError::new(
@@ -8596,5 +8755,111 @@ mod tests {
                 .iter()
                 .any(|(a, _)| a.starts_with(&["action".to_owned(), "apply".to_owned()]))
         );
+    }
+}
+
+#[cfg(test)]
+mod w16_health_tests {
+    use super::*;
+
+    fn mk_rule(name: &str, effect: &str, enabled: bool) -> AutomationRule {
+        AutomationRule {
+            name: name.to_owned(),
+            event_kind: "merge_installed".to_owned(),
+            condition: RuleCondition::default(),
+            effect_action: effect.to_owned(),
+            fallback_action: None,
+            enabled,
+            cooldown_seconds: 0,
+            last_fired_at: None,
+            max_retries: Some(3),
+            request: None,
+        }
+    }
+
+    #[test]
+    fn rule_health_reports_unknown_never_idle_and_detects_degraded_and_ok() {
+        let mut state = DurableState::default();
+        state
+            .rules
+            .insert("r-unknown".into(), mk_rule("r-unknown", "unit:used", true));
+        state.rules.insert(
+            "r-disabled".into(),
+            mk_rule("r-disabled", "unit:used", false),
+        );
+        state
+            .rules
+            .insert("r-ok".into(), mk_rule("r-ok", "notify:local", true));
+        state
+            .rules
+            .insert("r-deg".into(), mk_rule("r-deg", "deliver:run", true));
+        state.rule_runs.push(RuleExecution {
+            event_id: "e1".into(),
+            rule: "r-ok".into(),
+            status: "fired".into(),
+            action: "notify:local".into(),
+            at: "2026-12-20T04:00:00Z".into(),
+            reason: None,
+        });
+        state
+            .failing_conditions
+            .entry("level:deliver:run".into())
+            .or_default()
+            .insert("r-deg".into());
+
+        let runs = BTreeMap::new();
+        let health: BTreeMap<String, RuleHealth> = compute_rule_health(&state, &runs)
+            .into_iter()
+            .map(|h| (h.rule.clone(), h))
+            .collect();
+
+        assert_eq!(health["r-unknown"].status, "unknown");
+        assert_eq!(health["r-disabled"].status, "unknown");
+        assert_ne!(health["r-unknown"].status, "idle");
+        assert_eq!(health["r-ok"].status, "ok");
+        assert_eq!(health["r-deg"].status, "degraded");
+        assert_eq!(health["r-deg"].recent_error_count, 1);
+    }
+
+    #[test]
+    fn is_typed_use_check_matches_owing_use_split_contract() {
+        let mut typed = Map::new();
+        typed.insert(
+            "use".into(),
+            json!("use_check: {\"kind\":\"command\",\"argv\":[\"/bin/true\"]}"),
+        );
+        assert!(is_typed_use_check(&typed));
+
+        let mut manual = Map::new();
+        manual.insert("use".into(), json!("Lead checks live output"));
+        assert!(!is_typed_use_check(&manual));
+
+        let mut none_use = Map::new();
+        none_use.insert("use".into(), json!("none: internal refactor"));
+        assert!(!is_typed_use_check(&none_use));
+
+        let mut in_notes = Map::new();
+        in_notes.insert("use".into(), json!("see notes"));
+        in_notes.insert(
+            "notes".into(),
+            json!("- use_check: {\"kind\":\"owed\",\"event\":\"work@59\"}"),
+        );
+        assert!(is_typed_use_check(&in_notes));
+    }
+
+    #[test]
+    fn status_report_keeps_existing_fields_and_adds_rule_health() {
+        let dir = std::env::temp_dir().join(format!("w16-status-compat-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let orch = Orchestrator::with_store(&dir, "/fake/store");
+        let report = orch.status().expect("status ok");
+        let _ = fs::remove_dir_all(&dir);
+        let v = serde_json::to_value(&report).expect("serialize ok");
+        assert_eq!(v["status"], "ok");
+        assert!(v.get("sessions_count").is_some());
+        assert!(v.get("rule_runs").is_some());
+        assert!(v.get("rule_health").is_some());
+        assert!(v.get("owing_use").is_none());
     }
 }

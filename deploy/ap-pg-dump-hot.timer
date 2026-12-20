@@ -3,7 +3,9 @@ Description=Every-15-minute hot pg_dump (-N public) of ap-pg (UTC)
 Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/docs/runbooks/ap-pg.md
 
 [Timer]
-OnCalendar=*-*-* *:00,15,30,45:00 UTC
+OnCalendar=*-*-* *:03,18,33,48:15 UTC
+RandomizedDelaySec=10s
+FixedRandomDelay=yes
 AccuracySec=1s
 Persistent=true
 

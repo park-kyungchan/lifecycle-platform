@@ -1,9 +1,11 @@
 [Unit]
-Description=ap-bypass-audit every hour at :15
+Description=ap-bypass-audit every hour at :11:25 UTC
 Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/deploy/README.md
 
 [Timer]
-OnCalendar=*:15:00
+OnCalendar=*-*-* *:11:25 UTC
+RandomizedDelaySec=10s
+FixedRandomDelay=yes
 AccuracySec=1s
 # A run missed while the host was down is not made up: the next one reads the whole last day again.
 Persistent=false

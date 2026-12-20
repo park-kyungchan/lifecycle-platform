@@ -5,7 +5,7 @@ Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/dep
 [Timer]
 OnCalendar=*-*-01 04:00:00 UTC
 RandomizedDelaySec=1h
-AccuracySec=1m
+AccuracySec=1s
 Persistent=true
 
 [Install]

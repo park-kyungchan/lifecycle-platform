@@ -1731,11 +1731,17 @@ fn engine_dead(s: &mut impl System, c: &mut Call) -> Step<bool> {
         };
         let p = json!({"install": a["id"], "outcome": outcome, "to": to, "code": first_code(&ran)});
         close(s, c, &request, p, (kept, None));
-        if outcome == "failed_restored"
-            && has_pg_backend(s, &pg_store_dir(c))
-            && !ont_supports_pg_ddl(s, c)
-        {
-            c.rec["pg_ddl_readback"] = json!({"mode": "legacy_smoke"});
+        if outcome == "failed_restored" {
+            match detect_store_backend(s, &pg_store_dir(c)) {
+                StoreBackend::Pg if !ont_supports_pg_ddl(s, c) => {
+                    c.rec["pg_ddl_readback"] = json!({"mode": "legacy_smoke"});
+                }
+                StoreBackend::Unknown => {
+                    // M8: failure-diagnostic call site treats Unknown as false with warning.
+                    c.rec["pg_ddl_readback"] = json!({"warning": "unknown_backend"});
+                }
+                _ => {}
+            }
         }
         (c.rec["closed"], c.rec["attempt"], c.rec["from"]) = (
             json!({"install": a["id"], "outcome": outcome}),
@@ -2048,16 +2054,45 @@ fn pg_store_dir(c: &Call) -> String {
     var(&c.env, "ONT_STORE_DIR", "/var/lib/ontology-platform/ont/v2")
 }
 
-fn has_pg_backend(s: &impl System, store_dir: &str) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StoreBackend {
+    Pg,
+    Sqlite,
+    Unknown,
+}
+
+const PG_ARCHIVE_TIMER: &str = "ap-store-archive.timer";
+const SCHEMA_BACKUP_LOCK_WAIT_SEC: u64 = 180;
+
+const WORK_PG_DOMAIN: PgDomainSpec = PgDomainSpec {
+    domain: "work",
+    database: "corpus",
+    pg_schema: "work",
+    reader_role: None,
+};
+
+fn detect_store_backend(s: &impl System, store_dir: &str) -> StoreBackend {
     let path = format!("{store_dir}/backend.json");
-    let Ok(bytes) = s.read(&path) else {
-        return false;
-    };
-    serde_json::from_slice::<Value>(&bytes)
-        .ok()
-        .and_then(|v| v.get("backend").and_then(Value::as_str).map(str::to_string))
-        .as_deref()
-        == Some("postgresql")
+    match s.read(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if s.path_exists(store_dir) {
+                StoreBackend::Sqlite
+            } else {
+                StoreBackend::Unknown
+            }
+        }
+        Err(_) => StoreBackend::Unknown,
+        Ok(bytes) => {
+            let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
+                return StoreBackend::Unknown;
+            };
+            match v.get("backend").and_then(Value::as_str) {
+                Some("postgresql") => StoreBackend::Pg,
+                Some("sqlite") => StoreBackend::Sqlite,
+                _ => StoreBackend::Unknown,
+            }
+        }
+    }
 }
 
 struct PgDomainSpec {
@@ -2070,12 +2105,7 @@ struct PgDomainSpec {
 fn pg_ddl_domains(s: &mut impl System, _c: &Call, _store_dir: &str) -> Step<Vec<PgDomainSpec>> {
     // Always manage `work`; include `corpus` when present in `corpus` DB.
     // W10C-F8: distinguish domain discovery failure from corpus not installed.
-    let mut domains = vec![PgDomainSpec {
-        domain: "work",
-        database: "corpus",
-        pg_schema: "work",
-        reader_role: None,
-    }];
+    let mut domains = vec![WORK_PG_DOMAIN];
     let reply = s
         .call(
             "docker",
@@ -2210,39 +2240,63 @@ fn ap_pg_backup_and_verify(
     database: &str,
     pg_schema: &str,
 ) -> Step<(String, String)> {
+    ap_pg_backup_and_verify_wait(s, c, database, pg_schema, None)
+}
+
+fn ap_pg_backup_and_verify_wait(
+    s: &mut impl System,
+    c: &Call,
+    database: &str,
+    pg_schema: &str,
+    lock_wait_sec: Option<u64>,
+) -> Step<(String, String)> {
     let script = format!("{}/scripts/ap-pg", c.clone);
-    let dump_out = run(
-        s,
-        "/usr/bin/python3",
-        args(&[
-            "-I",
-            "-B",
-            &script,
-            "dump-domain",
-            "--database",
-            database,
-            "--schema",
-            pg_schema,
-        ]),
-        600_000,
-    )
-    .ok_or_else(|| {
-        No(
-            "pg_ddl_failed",
-            json!({"step": "dump-domain", "schema": pg_schema}),
-        )
-    })?;
-    let dump_json: Value = serde_json::from_str(dump_out.lines().last().unwrap_or_default())
+    let mut argv = vec![
+        "-I".to_owned(),
+        "-B".to_owned(),
+        script.clone(),
+        "dump-domain".to_owned(),
+        "--database".to_owned(),
+        database.to_owned(),
+        "--schema".to_owned(),
+        pg_schema.to_owned(),
+    ];
+    if let Some(sec) = lock_wait_sec {
+        argv.push("--lock-wait-sec".to_owned());
+        argv.push(sec.to_string());
+    }
+    let dump_timeout_ms = if lock_wait_sec.is_some() {
+        900_000
+    } else {
+        600_000
+    };
+    let dump_reply = s
+        .call("/usr/bin/python3", &argv, &Value::Null, dump_timeout_ms)
         .map_err(|_| {
             No(
                 "pg_ddl_failed",
-                json!({"step": "dump-domain-json", "schema": pg_schema}),
+                json!({"step": "dump-domain", "schema": pg_schema}),
             )
         })?;
+    let dump_last = std::str::from_utf8(&dump_reply.stdout)
+        .ok()
+        .and_then(|txt| txt.lines().last())
+        .unwrap_or_default();
+    let dump_json: Value = serde_json::from_str(dump_last).map_err(|_| {
+        No(
+            "pg_ddl_failed",
+            json!({"step": if dump_reply.success { "dump-domain-json" } else { "dump-domain" }, "schema": pg_schema}),
+        )
+    })?;
+    if !dump_reply.success || dump_json.get("ok") != Some(&json!(true)) {
+        return Err(No(
+            "pg_ddl_failed",
+            json!({"step": "dump-domain", "out": dump_json}),
+        ));
+    }
     let dump_file = dump_json
         .get("file")
         .and_then(Value::as_str)
-        .filter(|_| dump_json.get("ok") == Some(&json!(true)))
         .ok_or_else(|| {
             No(
                 "pg_ddl_failed",
@@ -2448,8 +2502,13 @@ fn run_refresh_and_verify(
 
 fn pg_ddl_step(s: &mut impl System, c: &mut Call, stage: PgDdlStage) -> Step<PgDdlOutcome> {
     let store_dir = pg_store_dir(c);
-    if !has_pg_backend(s, &store_dir) {
-        return Ok(PgDdlOutcome::NotConfigured);
+    match detect_store_backend(s, &store_dir) {
+        StoreBackend::Sqlite => return Ok(PgDdlOutcome::NotConfigured),
+        StoreBackend::Unknown => {
+            // M8: fail closed on unreadable/corrupt/unknown backend.json.
+            return Err(No("pg_ddl_failed", json!({"why": "unknown_backend"})));
+        }
+        StoreBackend::Pg => {}
     }
     // F4-2: Check ont capability BEFORE making ANY `ont pg` call.
     if !ont_supports_pg_ddl(s, c) {
@@ -2881,6 +2940,9 @@ fn schema_step(
         "from": from,
         "to": to,
         "backup": null,
+        "backup_manifest": null,
+        "backup_sha256": null,
+        "backup_error": null,
         "migrate": "none",
         "breaking": null,
         "plan_sha256": null,
@@ -2939,19 +3001,70 @@ fn schema_step(
     } else {
         None
     };
-    let backup = ont_ok(s, &["backup"]).and_then(|v| {
-        if let Some(files) = v["result"]["files"].as_array() {
-            files
-                .iter()
-                .find(|f| f["domain"] == "work")
-                .or_else(|| files.first())
-                .and_then(|f| f["path"].as_str())
-                .map(str::to_owned)
-        } else {
-            v["result"]["path"].as_str().map(str::to_owned)
+    match detect_store_backend(s, &pg_store_dir(c)) {
+        StoreBackend::Pg => {
+            // M1/M2: explicit match (never `?`), keep `backup_manifest` distinct from `backup`,
+            // paired with `backup_sha256` (dump sha256) matching `pg_ddl_step`.
+            match ap_pg_backup_and_verify_wait(
+                s,
+                c,
+                WORK_PG_DOMAIN.database,
+                WORK_PG_DOMAIN.pg_schema,
+                Some(SCHEMA_BACKUP_LOCK_WAIT_SEC),
+            ) {
+                Ok((manifest, dump_sha)) => {
+                    c.rec["schema"]["backup_manifest"] = json!(manifest);
+                    c.rec["schema"]["backup_sha256"] = json!(dump_sha);
+                }
+                Err(err) => {
+                    // M2: preserve inner ap-pg error code (e.g. lock_timeout, lock_busy, pg_dump_failed).
+                    let inner = err
+                        .1
+                        .get("out")
+                        .and_then(|o| o.get("error"))
+                        .and_then(Value::as_str)
+                        .unwrap_or(err.0);
+                    c.rec["schema"]["backup_error"] = json!(inner);
+                    return Err(No(
+                        "schema_install_failed",
+                        json!({
+                            "from": from,
+                            "to": to,
+                            "store": from,
+                            "why": "backup_failed",
+                            "backup_error": inner,
+                        }),
+                    ));
+                }
+            }
         }
-    });
-    c.rec["schema"]["backup"] = json!(backup.ok_or_else(|| failed(json!(from)))?);
+        StoreBackend::Unknown => {
+            return Err(No(
+                "schema_install_failed",
+                json!({
+                    "from": from,
+                    "to": to,
+                    "store": from,
+                    "why": "unknown_backend",
+                }),
+            ));
+        }
+        StoreBackend::Sqlite => {
+            let backup = ont_ok(s, &["backup"]).and_then(|v| {
+                if let Some(files) = v["result"]["files"].as_array() {
+                    files
+                        .iter()
+                        .find(|f| f["domain"] == "work")
+                        .or_else(|| files.first())
+                        .and_then(|f| f["path"].as_str())
+                        .map(str::to_owned)
+                } else {
+                    v["result"]["path"].as_str().map(str::to_owned)
+                }
+            });
+            c.rec["schema"]["backup"] = json!(backup.ok_or_else(|| failed(json!(from)))?);
+        }
+    }
     let pending = json!({"from": from, "to": to}).to_string();
     if owed && write(&format!("{}/{MARKER}", c.state), pending.as_bytes()).is_err() {
         return Err(failed(json!(from)));
@@ -4193,6 +4306,7 @@ fn units(s: &mut impl System, c: &mut Call, base: &str, to: &str, _rollback: boo
     // A reload only after a file was written or removed; one that fails ends the step.
     let reloaded = changed && systemctl(s, &["daemon-reload"]).is_some();
     failed |= changed && !reloaded;
+    let store_backend = detect_store_backend(s, &pg_store_dir(c));
     if reloaded {
         let present_timers: HashSet<String> = rows
             .iter()
@@ -4211,7 +4325,45 @@ fn units(s: &mut impl System, c: &mut Call, base: &str, to: &str, _rollback: boo
             if !is_timer && !is_standalone_installable {
                 continue;
             }
-            if r.new {
+            if is_timer
+                && r.name == PG_ARCHIVE_TIMER
+                && matches!(store_backend, StoreBackend::Pg | StoreBackend::Unknown)
+            {
+                // M4: never enable SQLite archive timer on PG17 (or unknown backend);
+                // reversibly disable if currently enabled/active.
+                let was_enabled = systemctl(s, &["is-enabled", &r.name])
+                    .is_some_and(|o| o.trim_end() == "enabled");
+                let was_active =
+                    systemctl(s, &["is-active", &r.name]).is_some_and(|o| o.trim_end() == "active");
+                if was_enabled || was_active {
+                    let disabled = systemctl(s, &["disable", "--now", &r.name]).is_some();
+                    r.enabled = json!(if disabled {
+                        "disabled_pg_archive_timer"
+                    } else {
+                        "disable_failed"
+                    });
+                    failed |= !disabled;
+                } else {
+                    r.enabled = json!("skipped_pg_archive_timer");
+                }
+                continue;
+            }
+            if is_timer {
+                // M4: changed timers take effect via `daemon-reload` ONLY; never `restart` or
+                // `try-restart` active timers during deploy, and never re-enable an existing
+                // timer that an operator intentionally disabled. Call `enable --now` ONLY on new timers.
+                if r.new {
+                    let started = systemctl(s, &["enable", "--now", &r.name]).is_some();
+                    let enabled = systemctl(s, &["is-enabled", &r.name])
+                        .is_some_and(|o| o.trim_end() == "enabled");
+                    r.enabled = json!(enabled);
+                    failed |= !started || !enabled;
+                } else {
+                    let enabled = systemctl(s, &["is-enabled", &r.name])
+                        .is_some_and(|o| o.trim_end() == "enabled");
+                    r.enabled = json!(enabled);
+                }
+            } else if r.new {
                 let started = systemctl(s, &["enable", "--now", &r.name]).is_some();
                 let enabled = systemctl(s, &["is-enabled", &r.name])
                     .is_some_and(|o| o.trim_end() == "enabled");
@@ -5835,7 +5987,7 @@ mod pg_ddl_tests {
     // spec: specs/ap/deliver.md#R81
     use super::*;
     use crate::host::{Answer, Reply};
-    use std::collections::VecDeque;
+    use std::collections::{BTreeMap, VecDeque};
 
     struct FakePg {
         has_pg_backend: bool,
@@ -5878,6 +6030,10 @@ mod pg_ddl_tests {
                 return Ok(br#"{"backend":"postgresql"}"#.to_vec());
             }
             Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+        }
+
+        fn path_exists(&self, path: &str) -> bool {
+            path == "/tmp/store" || !self.has_pg_backend
         }
     }
 
@@ -6423,5 +6579,448 @@ mod pg_ddl_tests {
             classify_corpus_help(Some(2), "", "permission denied"),
             CorpusDdlCap::Failed
         ));
+    }
+
+    struct SchemaFake {
+        backend: Option<Result<Vec<u8>, std::io::ErrorKind>>,
+        store_exists: bool,
+        responses: VecDeque<Answer>,
+        calls: Vec<(String, Vec<String>)>,
+    }
+
+    impl System for SchemaFake {
+        fn call(&mut self, program: &str, args: &[String], _input: &Value, _ms: u64) -> Answer {
+            self.calls.push((program.to_owned(), args.to_vec()));
+            if program == "git" && args.iter().any(|a| a == "ls-tree") {
+                return ok_out("");
+            }
+            self.responses.pop_front().unwrap_or_else(|| {
+                Ok(Reply {
+                    success: false,
+                    exit: Some(1),
+                    bytes: format!("unexpected call: {program} {args:?}").into_bytes(),
+                    stdout: Vec::new(),
+                })
+            })
+        }
+
+        fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
+            if path.ends_with("/backend.json") {
+                return match &self.backend {
+                    Some(Ok(b)) => Ok(b.clone()),
+                    Some(Err(k)) => Err(std::io::Error::from(*k)),
+                    None => Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+                };
+            }
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+        }
+
+        fn path_exists(&self, path: &str) -> bool {
+            self.store_exists && path == "/tmp/store"
+        }
+    }
+
+    fn schema_plan_ok() -> Answer {
+        ok_out(
+            &json!({
+                "status": "ok",
+                "breaking": false,
+                "plan_sha256": "a".repeat(64),
+                "uncovered": []
+            })
+            .to_string(),
+        )
+    }
+
+    fn schema_version_ok(v: u64) -> Answer {
+        ok_out(
+            &json!({
+                "status": "ok",
+                "schema": {"work": {"version": v}},
+                "result": {
+                    "basis": {"qualified": true},
+                    "objects": [],
+                    "continuation": null
+                }
+            })
+            .to_string(),
+        )
+    }
+
+    // spec: specs/ap/deliver.md#R44
+    #[test]
+    fn w16_schema_step_pg_backup_success() {
+        let r = json!({});
+        let mut c = fake_call(&r);
+        let mut s = SchemaFake {
+            backend: Some(Ok(br#"{"backend":"postgresql"}"#.to_vec())),
+            store_exists: true,
+            responses: VecDeque::from([
+                schema_plan_ok(),
+                ok_out(r#"{"ok":true,"file":"/var/lib/agent-platform/pg/ddl-backups/w.dump"}"#),
+                ok_out(
+                    r#"{"ok":true,"manifest":"/var/lib/agent-platform/pg/ddl-backups/w.dump.verify.json","dump_sha256":"deadbeef","staging_restore_verified":true}"#,
+                ),
+                ok_out(r#"{"status":"ok"}"#),
+                schema_version_ok(59),
+            ]),
+            calls: vec![],
+        };
+        schema_step(&mut s, &mut c, "from", "tip", 58, 59).expect("pg schema step ok");
+        assert_eq!(
+            c.rec["schema"]["backup_manifest"],
+            "/var/lib/agent-platform/pg/ddl-backups/w.dump.verify.json"
+        );
+        assert_eq!(c.rec["schema"]["backup_sha256"], "deadbeef");
+        assert!(c.rec["schema"]["backup"].is_null());
+        assert!(
+            s.calls.iter().any(|(p, a)| p == "/usr/bin/python3"
+                && a.windows(2).any(|w| w == ["--lock-wait-sec", "180"])),
+            "schema_step must pass --lock-wait-sec 180 to ap-pg dump-domain"
+        );
+        assert!(
+            !s.calls
+                .iter()
+                .any(|(p, a)| (p == "ont" || p.ends_with("/ont"))
+                    && a.first().map(String::as_str) == Some("backup")),
+            "PG schema_step must not call ont backup"
+        );
+    }
+
+    // spec: specs/ap/deliver.md#R44
+    #[test]
+    fn w16_schema_step_pg_backup_failure_aborts_ddl() {
+        let r = json!({});
+        let mut c = fake_call(&r);
+        let mut s = SchemaFake {
+            backend: Some(Ok(br#"{"backend":"postgresql"}"#.to_vec())),
+            store_exists: true,
+            responses: VecDeque::from([
+                schema_plan_ok(),
+                Ok(Reply {
+                    success: false,
+                    exit: Some(1),
+                    bytes: br#"{"ok":false,"error":"lock_timeout"}"#.to_vec(),
+                    stdout: br#"{"ok":false,"error":"lock_timeout"}"#.to_vec(),
+                }),
+            ]),
+            calls: vec![],
+        };
+        let err = schema_step(&mut s, &mut c, "from", "tip", 58, 59).expect_err("must fail");
+        assert_eq!(err.0, "schema_install_failed");
+        assert_eq!(c.rec["schema"]["backup_error"], "lock_timeout");
+        assert_eq!(err.1["backup_error"], "lock_timeout");
+        assert!(
+            !s.calls
+                .iter()
+                .any(|(p, a)| (p == "ont" || p.ends_with("/ont"))
+                    && a.starts_with(&["schema".to_owned(), "install".to_owned()])),
+            "ont schema install must never run when PG backup fails"
+        );
+    }
+
+    // spec: specs/ap/deliver.md#R44
+    #[test]
+    fn w16_schema_step_sqlite_preserved() {
+        let r = json!({});
+        let mut c = fake_call(&r);
+        let mut s = SchemaFake {
+            backend: None,
+            store_exists: true,
+            responses: VecDeque::from([
+                schema_plan_ok(),
+                ok_out(r#"{"status":"ok","result":{"path":"/tmp/store/work.bak"}}"#),
+                ok_out(r#"{"status":"ok"}"#),
+                schema_version_ok(59),
+            ]),
+            calls: vec![],
+        };
+        schema_step(&mut s, &mut c, "from", "tip", 58, 59).expect("sqlite schema step ok");
+        assert_eq!(c.rec["schema"]["backup"], "/tmp/store/work.bak");
+        assert!(
+            s.calls
+                .iter()
+                .any(|(p, a)| (p == "ont" || p.ends_with("/ont"))
+                    && a.first().map(String::as_str) == Some("backup"))
+        );
+    }
+
+    // spec: specs/ap/deliver.md#R44
+    #[test]
+    fn w16_schema_step_unknown_backend_fails_closed() {
+        for (backend, store_exists) in [
+            (Some(Ok(br#"{corrupt"#.to_vec())), true),
+            (Some(Ok(br#"{"backend":"mysql"}"#.to_vec())), true),
+            (Some(Err(std::io::ErrorKind::PermissionDenied)), true),
+            (None, false),
+        ] {
+            let r = json!({});
+            let mut c = fake_call(&r);
+            let mut s = SchemaFake {
+                backend,
+                store_exists,
+                responses: VecDeque::from([schema_plan_ok()]),
+                calls: vec![],
+            };
+            let err =
+                schema_step(&mut s, &mut c, "from", "tip", 58, 59).expect_err("must fail closed");
+            assert_eq!(err.0, "schema_install_failed");
+            assert_eq!(err.1["why"], "unknown_backend");
+            assert!(
+                !s.calls
+                    .iter()
+                    .any(|(p, a)| (p == "ont" || p.ends_with("/ont"))
+                        && a.first().map(String::as_str) == Some("backup")),
+                "unknown backend must not run ont backup"
+            );
+            assert!(
+                !s.calls
+                    .iter()
+                    .any(|(p, a)| (p == "ont" || p.ends_with("/ont"))
+                        && a.starts_with(&["schema".to_owned(), "install".to_owned()])),
+                "unknown backend must not run ont schema install"
+            );
+            assert!(
+                !s.calls.iter().any(|(p, _)| p == "/usr/bin/python3"),
+                "unknown backend must not run ap-pg"
+            );
+        }
+    }
+
+    #[test]
+    fn w16_detect_store_backend_three_states() {
+        let s_pg = SchemaFake {
+            backend: Some(Ok(br#"{"backend":"postgresql"}"#.to_vec())),
+            store_exists: true,
+            responses: VecDeque::new(),
+            calls: vec![],
+        };
+        assert_eq!(detect_store_backend(&s_pg, "/tmp/store"), StoreBackend::Pg);
+        let s_sq = SchemaFake {
+            backend: None,
+            store_exists: true,
+            responses: VecDeque::new(),
+            calls: vec![],
+        };
+        assert_eq!(
+            detect_store_backend(&s_sq, "/tmp/store"),
+            StoreBackend::Sqlite
+        );
+        let s_miss = SchemaFake {
+            backend: None,
+            store_exists: false,
+            responses: VecDeque::new(),
+            calls: vec![],
+        };
+        assert_eq!(
+            detect_store_backend(&s_miss, "/tmp/missing"),
+            StoreBackend::Unknown
+        );
+    }
+
+    struct UnitsFake {
+        backend: Option<Result<Vec<u8>, std::io::ErrorKind>>,
+        store_exists: bool,
+        is_enabled: bool,
+        is_active: bool,
+        calls: Vec<(String, Vec<String>)>,
+        files_base: BTreeMap<String, String>,
+        files_to: BTreeMap<String, String>,
+    }
+
+    impl System for UnitsFake {
+        fn call(&mut self, program: &str, args: &[String], _input: &Value, _ms: u64) -> Answer {
+            self.calls.push((program.to_owned(), args.to_vec()));
+            if program == "git" {
+                if let Some(pos) = args.iter().position(|a| a == "ls-tree") {
+                    let rev = args.get(pos + 1).map(String::as_str).unwrap_or("");
+                    let map = if rev == "base" {
+                        &self.files_base
+                    } else {
+                        &self.files_to
+                    };
+                    let out: String = map
+                        .keys()
+                        .map(|n| format!("100644 blob {}\tdeploy/{n}\n", "1".repeat(40)))
+                        .collect();
+                    return ok_out(&out);
+                }
+                if let Some(pos) = args.iter().position(|a| a == "show") {
+                    let spec = args.get(pos + 1).map(String::as_str).unwrap_or("");
+                    if let Some((rev, path)) = spec.split_once(":deploy/") {
+                        let map = if rev == "base" {
+                            &self.files_base
+                        } else {
+                            &self.files_to
+                        };
+                        if let Some(body) = map.get(path) {
+                            return ok_out(body);
+                        }
+                    }
+                    return Ok(Reply {
+                        success: false,
+                        exit: Some(128),
+                        bytes: Vec::new(),
+                        stdout: Vec::new(),
+                    });
+                }
+                if args.iter().any(|a| a == "rev-list") {
+                    return ok_out("base\n");
+                }
+            }
+            if program == "systemctl" {
+                return match args.first().map(String::as_str) {
+                    Some("is-enabled") => Ok(Reply {
+                        success: self.is_enabled,
+                        exit: Some(if self.is_enabled { 0 } else { 1 }),
+                        bytes: if self.is_enabled {
+                            b"enabled\n".to_vec()
+                        } else {
+                            b"disabled\n".to_vec()
+                        },
+                        stdout: if self.is_enabled {
+                            b"enabled\n".to_vec()
+                        } else {
+                            b"disabled\n".to_vec()
+                        },
+                    }),
+                    Some("is-active") => Ok(Reply {
+                        success: self.is_active,
+                        exit: Some(if self.is_active { 0 } else { 3 }),
+                        bytes: if self.is_active {
+                            b"active\n".to_vec()
+                        } else {
+                            b"inactive\n".to_vec()
+                        },
+                        stdout: if self.is_active {
+                            b"active\n".to_vec()
+                        } else {
+                            b"inactive\n".to_vec()
+                        },
+                    }),
+                    _ => ok_out(""),
+                };
+            }
+            ok_out("")
+        }
+
+        fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
+            if path.ends_with("/backend.json") {
+                return match &self.backend {
+                    Some(Ok(b)) => Ok(b.clone()),
+                    Some(Err(k)) => Err(std::io::Error::from(*k)),
+                    None => Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+                };
+            }
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+        }
+
+        fn path_exists(&self, path: &str) -> bool {
+            self.store_exists && path == "/tmp/store"
+        }
+    }
+
+    // spec: specs/ap/deliver.md#R50
+    #[test]
+    fn w16_units_pg_disables_archive_timer_and_never_restarts_changed_active_timer() {
+        let tmp = format!("/tmp/w16-units-test-{}", std::process::id());
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let old_archive = "[Timer]\nOnCalendar=*-*-* 04:10:00 UTC\n";
+        let new_archive = "[Timer]\nOnCalendar=*-*-* 04:10:00 UTC\nAccuracySec=1s\n";
+        let old_watch = "[Timer]\nOnCalendar=*:0/5\n";
+        let new_watch = "[Timer]\nOnCalendar=*-*-* *:01/5:30 UTC\nAccuracySec=1s\n";
+        std::fs::write(format!("{tmp}/{PG_ARCHIVE_TIMER}"), old_archive).unwrap();
+        std::fs::write(format!("{tmp}/ap-watch.timer"), old_watch).unwrap();
+
+        let r = json!({});
+        let mut c = fake_call(&r);
+        c.units = tmp.clone();
+        let mut s = UnitsFake {
+            backend: Some(Ok(br#"{"backend":"postgresql"}"#.to_vec())),
+            store_exists: true,
+            is_enabled: true,
+            is_active: true,
+            calls: vec![],
+            files_base: BTreeMap::from([
+                (PG_ARCHIVE_TIMER.to_owned(), old_archive.to_owned()),
+                ("ap-watch.timer".to_owned(), old_watch.to_owned()),
+            ]),
+            files_to: BTreeMap::from([
+                (PG_ARCHIVE_TIMER.to_owned(), new_archive.to_owned()),
+                ("ap-watch.timer".to_owned(), new_watch.to_owned()),
+            ]),
+        };
+
+        let code = units(&mut s, &mut c, "base", "to", false);
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(code.is_null(), "unexpected units code: {code}");
+        let sc: Vec<Vec<String>> = s
+            .calls
+            .iter()
+            .filter(|(p, _)| p == "systemctl")
+            .map(|(_, a)| a.clone())
+            .collect();
+        assert!(
+            !sc.iter().any(|a| matches!(
+                a.first().map(String::as_str),
+                Some("restart" | "try-restart")
+            )),
+            "M4: changed active timers must NEVER be restarted or try-restarted: {sc:?}"
+        );
+        assert!(
+            sc.iter()
+                .any(|a| a == &["disable", "--now", PG_ARCHIVE_TIMER]),
+            "M4: enabled ap-store-archive.timer on PG must be disabled --now: {sc:?}"
+        );
+        assert!(
+            !sc.iter()
+                .any(|a| a == &["enable", "--now", PG_ARCHIVE_TIMER]),
+            "M4: ap-store-archive.timer on PG must NEVER be enabled --now: {sc:?}"
+        );
+        let archive_row = c.rec["units"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|u| u["name"] == PG_ARCHIVE_TIMER)
+            .unwrap();
+        assert_eq!(archive_row["enabled"], "disabled_pg_archive_timer");
+    }
+
+    // spec: specs/ap/deliver.md#R50
+    // spec: specs/ap/deliver.md#R51
+    #[test]
+    fn w16_units_changed_disabled_timer_not_reenabled_and_code_null() {
+        let tmp = format!("/tmp/w16-units-dis-{}", std::process::id());
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let old_watch = "[Timer]\nOnCalendar=*:0/5\n";
+        let new_watch = "[Timer]\nOnCalendar=*-*-* *:01/5:30 UTC\nAccuracySec=1s\n";
+        std::fs::write(format!("{tmp}/ap-watch.timer"), old_watch).unwrap();
+        let r = json!({});
+        let mut c = fake_call(&r);
+        c.units = tmp.clone();
+        let mut s = UnitsFake {
+            backend: Some(Ok(br#"{"backend":"postgresql"}"#.to_vec())),
+            store_exists: true,
+            is_enabled: false,
+            is_active: false,
+            calls: vec![],
+            files_base: BTreeMap::from([("ap-watch.timer".to_owned(), old_watch.to_owned())]),
+            files_to: BTreeMap::from([("ap-watch.timer".to_owned(), new_watch.to_owned())]),
+        };
+        let code = units(&mut s, &mut c, "base", "to", false);
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(
+            code.is_null(),
+            "operator-disabled changed timer must not fail units: {code}"
+        );
+        assert!(
+            !s.calls
+                .iter()
+                .any(|(p, a)| p == "systemctl" && a.first().map(String::as_str) == Some("enable")),
+            "changed disabled timer must never be re-enabled"
+        );
+        assert_eq!(c.rec["units"][0]["enabled"], false);
     }
 }

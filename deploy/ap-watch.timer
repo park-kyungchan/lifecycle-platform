@@ -1,9 +1,11 @@
 [Unit]
-Description=ap watch every five minutes
+Description=ap watch every five minutes (offset :01/5:30 UTC)
 Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/deploy/README.md
 
 [Timer]
-OnCalendar=*:0/5
+OnCalendar=*-*-* *:01/5:30 UTC
+RandomizedDelaySec=5s
+FixedRandomDelay=yes
 AccuracySec=1s
 # A pass missed while the host was down is not made up: the next one comes at the next five minutes.
 Persistent=false

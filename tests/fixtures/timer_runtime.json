@@ -1,0 +1,19 @@
+{
+  "measured_at": "2026-12-20T04:11:00Z",
+  "source": "7-day journalctl runtime measurements on host (systemd 255)",
+  "notes": "Daily timers have n~7; p95 reflects observed max. Window bounds in test_systemd_timers.py use math.ceil.",
+  "timers": {
+    "ap-disk-series.timer":      {"group": "daily",  "n": 7,    "p95_sec": 497.7},
+    "ap-pg-dump.timer":          {"group": "daily",  "n": 7,    "p95_sec": 435.3},
+    "ap-storage-check.timer":    {"group": "daily",  "n": 7,    "p95_sec": 5.5},
+    "ap-size-report.timer":      {"group": "daily",  "n": 7,    "p95_sec": 12.4},
+    "ap-pg-dump-hot.timer":      {"group": "15min",  "n": 672,  "p95_sec": 109.8},
+    "ap-watch-settings.timer":   {"group": "hourly", "n": 168,  "p95_sec": 69.8},
+    "ap-bypass-audit.timer":     {"group": "hourly", "n": 168,  "p95_sec": 10.3},
+    "ap-quota-feed.timer":       {"group": "hourly", "n": 168,  "p95_sec": 78.0},
+    "ap-credit-feed.timer":      {"group": "hourly", "n": 168,  "p95_sec": 34.6},
+    "ap-measure-sessions.timer": {"group": "hourly", "n": 168,  "p95_sec": 206.3},
+    "ap-watch.timer":            {"group": "5min",   "n": 2016, "p95_sec": 88.4},
+    "ap-load-series.timer":      {"group": "1min",   "n": 10080,"p95_sec": 1.8}
+  }
+}

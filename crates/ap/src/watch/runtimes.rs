@@ -1,6 +1,6 @@
 //! The detector `runtimes` of `ap watch` (`specs/ap/watch.md` R20, R26): checks `--version` and
 //! `--help` flags of `claude` and `agy` without starting a session.
-use super::{RUNTIMES, Read, Reading, RuntimeSpec, Signal};
+use super::{RUNTIMES, Read, Reading, RuntimeSpec, Severity, Signal};
 use crate::host::{System, digest};
 use serde_json::{Map, Value, json};
 
@@ -54,7 +54,7 @@ fn check_runtime(
     let Some(ver_out) = run_cli(s, name, &["--version"]) else {
         out.push(Signal::new(
             format!("cli {name} absent"),
-            "act",
+            Severity::Act,
             &format!("runtime CLI {name} is absent or failed --version"),
             format!("{name} --version failed or not on PATH"),
         ));
@@ -72,7 +72,7 @@ fn check_runtime(
     let Some(help_texts) = run_cli(s, name, &["--help"]) else {
         out.push(Signal::new(
             format!("cli {name} help"),
-            "act",
+            Severity::Act,
             &format!("runtime CLI {name} failed --help"),
             format!("{name} --help failed or timed out"),
         ));
@@ -84,7 +84,7 @@ fn check_runtime(
             all_found = false;
             out.push(Signal::new(
                 format!("cli {name} flag {flag}"),
-                "act",
+                Severity::Act,
                 &format!("runtime CLI {name} help lacks {flag}"),
                 format!("{name} ({version}) --help lacks {flag}"),
             ));

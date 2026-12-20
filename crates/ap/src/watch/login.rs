@@ -2,7 +2,7 @@
 //! part by part, compared with the one `ap watch --record-login` wrote to `login.json`. The TOTP secret
 //! file is read by `stat` alone (its presence); no byte of it is read.
 use super::detect::{file_digest, kind, output, regular};
-use super::{Read, Reading, Signal};
+use super::{Read, Reading, Severity, Signal};
 use crate::host::{System, digest};
 use serde_json::{Map, Value, json};
 use std::path::Path;
@@ -156,8 +156,12 @@ pub(crate) fn detect(s: &mut impl System, dir: &Path) -> Reading {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let what = "no login reading is recorded: the Lead runs ap watch --record-login";
             let evidence = format!("{} is absent", dir.join("login.json").display());
-            r.signals
-                .push(Signal::new("no baseline".into(), "act", what, evidence));
+            r.signals.push(Signal::new(
+                "no baseline".into(),
+                Severity::Act,
+                what,
+                evidence,
+            ));
             r.unknown = PARTS.iter().map(|p| format!("login {p}")).collect();
             return Ok(r);
         }
@@ -181,7 +185,7 @@ pub(crate) fn detect(s: &mut impl System, dir: &Path) -> Reading {
             );
             r.signals.push(Signal::new(
                 format!("login {part}"),
-                "urgent",
+                Severity::Urgent,
                 what,
                 evidence,
             ));

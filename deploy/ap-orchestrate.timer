@@ -5,7 +5,8 @@ Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/spe
 [Timer]
 OnBootSec=2min
 OnUnitInactiveSec=5min
-AccuracySec=5s
+RandomizedDelaySec=5s
+AccuracySec=1s
 
 [Install]
 WantedBy=timers.target

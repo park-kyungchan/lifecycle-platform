@@ -118,6 +118,54 @@ class ApPgDumpLockTests(unittest.TestCase):
             self.pg.run = orig_run
             self.pg.container = orig_container
 
+    def test_lock_wait_sec_default_nonblocking_and_bounded_wait(self):
+        import threading
+        import time
+
+        # Default lock_wait_sec=0 fails immediately with lock_busy when held
+        with self.pg.dump_hot_lock(str(self.dumps), lock_wait_sec=0):
+            with self.assertRaises(self.pg.Fail) as ctx:
+                with self.pg.dump_hot_lock(str(self.dumps), lock_wait_sec=0):
+                    pass
+            self.assertEqual(ctx.exception.code, "lock_busy")
+
+        # lock_wait_sec=1 times out cleanly when lock remains held
+        with self.pg.dump_hot_lock(str(self.dumps), lock_wait_sec=0):
+            t0 = time.monotonic()
+            with self.assertRaises(self.pg.Fail) as ctx:
+                with self.pg.dump_hot_lock(str(self.dumps), lock_wait_sec=1):
+                    pass
+            self.assertEqual(ctx.exception.code, "lock_timeout")
+            self.assertGreaterEqual(time.monotonic() - t0, 0.9)
+
+        # lock_wait_sec=3 acquires cleanly once holder releases within timeout
+        acquired = []
+        lfd = os.open(self.dumps / ".dump-hot.lock", os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(lfd, fcntl.LOCK_EX)
+
+            def releaser():
+                time.sleep(0.35)
+                fcntl.flock(lfd, fcntl.LOCK_UN)
+
+            th = threading.Thread(target=releaser)
+            th.start()
+            with self.pg.dump_hot_lock(str(self.dumps), lock_wait_sec=3):
+                acquired.append(True)
+            th.join()
+        finally:
+            os.close(lfd)
+        self.assertEqual(acquired, [True])
+
+    def test_parse_lock_wait_sec(self):
+        self.assertEqual(self.pg._parse_lock_wait_sec(None), 0)
+        self.assertEqual(self.pg._parse_lock_wait_sec("0"), 0)
+        self.assertEqual(self.pg._parse_lock_wait_sec("180"), 180)
+        for bad in ("-1", "abc", "9999"):
+            with self.assertRaises(self.pg.Fail) as ctx:
+                self.pg._parse_lock_wait_sec(bad)
+            self.assertEqual(ctx.exception.code, "usage")
+
 
 if __name__ == "__main__":
     unittest.main()

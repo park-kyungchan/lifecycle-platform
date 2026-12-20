@@ -56,7 +56,7 @@ Codes of `ap` itself: `usage`, `invalid_input`, `input_too_large`, `role_in_envi
 
 ## Trust
 
-`agent` and `session` are the caller's claim. A review is never closed `accept` or `repair` without a report file the stage wrote, whose first two lines have the form of R14 and name the digest the reviewer was given. A cut call cannot be repeated (a second call's round and prompt differ, and the same request id with other content is refused): `abandon` or `finish` ends its review.
+`agent` and `session` are self-asserted operational attribution only and MUST NEVER be used as an authorization or access-control gate. When invoking Ontology review actions (`crates/ap/src/review.rs`), `agent` resolves from non-empty trimmed stdin `agent`, then env `AP_AGENT`, else is **omitted** (never synthesized as `"ap-review"`); `session` resolves from non-empty trimmed stdin `session`, then env `AP_SESSION`, else is **omitted** (never synthesized from `INVOCATION_ID`). A review is never closed `accept` or `repair` without a report file the stage wrote, whose first two lines have the form of R14 and name the digest the reviewer was given. A cut call cannot be repeated (a second call's round and prompt differ, and the same request id with other content is refused): `abandon` or `finish` ends its review.
 
 ## Not included
 

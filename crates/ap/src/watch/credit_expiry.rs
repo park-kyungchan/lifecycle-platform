@@ -96,9 +96,10 @@ pub(crate) fn credit_expiry_signals(pools: &[CreditPoolReading], now: u64) -> Ve
         .into_iter()
         .map(|a| super::Signal {
             signature: a.signature,
-            severity: "act",
+            severity: super::Severity::Act,
             summary: a.summary,
             evidence: a.evidence,
+            edge_triggered: false,
         })
         .collect()
 }
@@ -209,7 +210,7 @@ mod tests {
 
         let signals = credit_expiry_signals(&pools, now);
         assert_eq!(signals.len(), 2);
-        assert_eq!(signals[0].severity, "act");
+        assert_eq!(signals[0].severity, crate::watch::Severity::Act);
     }
 
     #[test]
