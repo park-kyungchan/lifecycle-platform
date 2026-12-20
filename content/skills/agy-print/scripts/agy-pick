@@ -1,33 +1,21 @@
 #!/usr/bin/env python3
 """agy-pick: select agy (model, effort, account) from policy.json and live quota.
 
-Usage: agy-pick (--task <extract|bounded|debug|review|design> [--family helium|neon|carbon] [--effort low|medium|high|xhigh] | <model>) [--floor <frac>] [--account <label|home>]
-Routes: extract=(helium,low), bounded=(helium,medium), debug=(helium,high), review/design=(neon,high).
-Gates final slug via models.allowed/never; refuses retired gemini-4-hydrogen-* (exit 2).
-Reads quota in a throwaway HOME holding only a copy of the OAuth token. Usable when weekly > floor
-(--floor else AGY_PICK_MIN_WEEKLY, default 0.0) and 5h > 0 (absent 5h does not limit). Largest weekly
-wins (ties: policy order). Forced --account at/below floor or unreadable -> exhausted (exit 3).
-Outputs one JSON line; exhausted -> exit 3, refused -> exit 2. Never prints tokens.
-Test hooks: AGY_PICK_POLICY, AGY_PICK_AGY, AGY_PICK_MIN_WEEKLY.
+Usage: agy-pick (--task <extract|bounded|debug|review|design> [--family helium|neon|carbon] [--effort low|medium|high|xhigh] | <model>) [--floor <frac>] [--min-5h <frac>] [--account <label|home>]
+Scale: 0..1 fraction. Usable: weekly > floor (--floor, AGY_PICK_MIN_WEEKLY, policy min_remaining_percent/100, else 0.0)
+and 5h is None or >= --min-5h (else AGY_PICK_MIN_5H, default 0.05). Ranks by weekly*capacity (ties: policy order).
+Exit: 0 ok, 2 refused, 3 exhausted. Never prints tokens.
 """
 import fnmatch, json, math, os, shutil, subprocess, sys, tempfile
 
 POLICY = os.environ.get("AGY_PICK_POLICY", "/etc/agent-platform/policy.json")
 AGY = os.environ.get("AGY_PICK_AGY", "/root/.local/bin/agy")
 TOKEN = os.path.join(".gemini", "antigravity-cli", "antigravity-oauth-token")
-
 TASK_ROUTES = {
-    "extract": ("helium", "low"),
-    "bounded": ("helium", "medium"),
-    "debug": ("helium", "high"),
-    "review": ("neon", "high"),
-    "design": ("neon", "high"),
+    "extract": ("helium", "low"), "bounded": ("helium", "medium"),
+    "debug": ("helium", "high"), "review": ("neon", "high"), "design": ("neon", "high"),
 }
-FAMILIES = {
-    "helium": "gemini-helium-",
-    "neon": "gemini-4-neon-",
-    "carbon": "gemini-4-carbon-",
-}
+FAMILIES = {"helium": "gemini-helium-", "neon": "gemini-4-neon-", "carbon": "gemini-4-carbon-"}
 EFFORTS = ("low", "medium", "high", "xhigh")
 RETIRED_PREFIXES = ("gemini-4-hydrogen-",)
 
@@ -49,79 +37,66 @@ def group_of(model):
     return "Gemini Models" if model.startswith("gemini") else "Claude and GPT models"
 
 
-def effort_of(model):
-    tail = model.rsplit("-", 1)[-1]
-    return tail if tail in EFFORTS else None
+def num_ok(x):
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
 
 
-def family_of(model):
-    for name, prefix in FAMILIES.items():
-        if model.startswith(prefix):
-            return name
-    return None
-
-
-def parse_min_weekly(override=None):
-    raw = os.environ.get("AGY_PICK_MIN_WEEKLY", "0.0") if override is None else override
+def parse_frac(raw, code, allow_one=False):
+    if isinstance(raw, bool):
+        refuse(code, str(raw))
     try:
-        val = float(raw)
-    except ValueError:
-        refuse("invalid_min_weekly", raw)
-    if not math.isfinite(val) or val < 0.0 or val >= 1.0:
-        refuse("invalid_min_weekly", raw)
-    return val
+        v = float(raw)
+    except (ValueError, TypeError):
+        refuse(code, str(raw))
+    if not math.isfinite(v) or v < 0.0 or (v > 1.0 if allow_one else v >= 1.0):
+        refuse(code, str(raw))
+    return v
 
 
 def parse_args(argv):
-    USAGE = "agy-pick (--task <extract|bounded|debug|review|design> [--family helium|neon|carbon] [--effort low|medium|high|xhigh] | <model>) [--floor <frac>] [--account <label|home>]"
+    u = "agy-pick (--task <class> [--family f] [--effort e] | <model>) [--floor <frac>] [--min-5h <frac>] [--account <label|home>]"
     if not argv:
-        refuse("usage", USAGE)
-    model = task = family = effort = forced = floor = None
+        refuse("usage", u)
+    model = task = family = effort = forced = floor = min_5h = None
     i = 0
     if argv[0] == "--task":
         if len(argv) < 2 or argv[1] not in TASK_ROUTES:
-            refuse("usage", USAGE)
+            refuse("usage", u)
         task = argv[1]
         family, effort = TASK_ROUTES[task]
         i = 2
     elif argv[0].startswith("-"):
-        refuse("usage", USAGE)
+        refuse("usage", u)
     else:
-        model = argv[0]
-        i = 1
+        model, i = argv[0], 1
     while i < len(argv):
-        if argv[i] == "--family":
-            if task is None or i + 1 >= len(argv) or argv[i + 1] not in FAMILIES:
-                refuse("usage", USAGE)
-            family = argv[i + 1]
-            i += 2
-        elif argv[i] == "--effort":
-            if task is None or i + 1 >= len(argv) or argv[i + 1] not in EFFORTS:
-                refuse("usage", USAGE)
-            effort = argv[i + 1]
-            i += 2
-        elif argv[i] == "--floor":
-            if floor is not None or i + 1 >= len(argv):
-                refuse("usage", USAGE)
-            floor = argv[i + 1]
-            i += 2
-        elif argv[i] == "--account":
-            if forced is not None or i + 1 >= len(argv):
-                refuse("usage", USAGE)
-            forced = argv[i + 1]
-            i += 2
+        k = argv[i]
+        if i + 1 >= len(argv):
+            refuse("usage", u)
+        v = argv[i + 1]
+        if k == "--family" and task and v in FAMILIES:
+            family = v
+        elif k == "--effort" and task and v in EFFORTS:
+            effort = v
+        elif k == "--floor" and floor is None:
+            floor = v
+        elif k == "--min-5h" and min_5h is None:
+            min_5h = v
+        elif k == "--account" and forced is None:
+            forced = v
         else:
-            refuse("usage", USAGE)
-    if task is not None:
+            refuse("usage", u)
+        i += 2
+    if task:
         model = f"{FAMILIES[family]}{effort}"
     else:
-        family = family_of(model)
-        effort = effort_of(model)
-    return model, task, family, effort, forced, floor
+        family = next((n for n, p in FAMILIES.items() if model.startswith(p)), None)
+        tail = model.rsplit("-", 1)[-1]
+        effort = tail if tail in EFFORTS else None
+    return model, task, family, effort, forced, floor, min_5h
 
 
 def usage(home):
-    """Return {group: {"weekly": (frac|None, reset), "5h": (frac|None, reset)}} or raise."""
     tok = os.path.join(home, TOKEN)
     if not os.path.isfile(tok):
         raise RuntimeError("agy_token_missing")
@@ -137,102 +112,118 @@ def usage(home):
         if r.returncode != 0:
             raise RuntimeError("agy_usage_failed")
         parsed = json.loads(r.stdout)
-        if not isinstance(parsed, dict):
-            raise RuntimeError("agy_usage_unreadable")
-        data = parsed["command"]["data"]["groups"]
+        data = parsed["command"]["data"]["groups"] if isinstance(parsed, dict) else None
         if not isinstance(data, list):
             raise RuntimeError("agy_usage_unreadable")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     res = {}
     for g in data:
-        if not isinstance(g, dict):
-            raise RuntimeError("agy_usage_unreadable")
-        buckets = g.get("buckets", [])
-        if not isinstance(buckets, list):
+        if not isinstance(g, dict) or not isinstance(g.get("buckets", []), list):
             raise RuntimeError("agy_usage_unreadable")
         w = {}
-        for b in buckets:
+        for b in g.get("buckets", []):
             if not isinstance(b, dict):
                 raise RuntimeError("agy_usage_unreadable")
-            f = b.get("remaining_fraction")
-            if b.get("disabled") is True:
-                f = 0.0
-            ok = isinstance(f, (int, float)) and not isinstance(f, bool) and math.isfinite(f)
-            w[b.get("window")] = (float(f) if ok else None, b.get("reset_time"))
+            f = 0.0 if b.get("disabled") is True else b.get("remaining_fraction")
+            w[b.get("window")] = (float(f) if num_ok(f) else None, b.get("reset_time"))
         res[g.get("name")] = w
     return res
 
 
-def main(argv):
-    model, task, family, effort, forced, floor = parse_args(argv)
-    min_weekly = parse_min_weekly(floor)
+def load_routing(pol):
+    qr = pol.get("quota_routing")
+    if qr is None:
+        return {}, None
+    if not isinstance(qr, dict):
+        raise ValueError("quota_routing_not_dict")
+    pol_min = None
+    mrp = qr.get("min_remaining_percent")
+    if mrp is not None:
+        if not num_ok(mrp) or not (0 <= mrp < 100):
+            raise ValueError("invalid_min_remaining_percent")
+        pol_min = float(mrp) / 100.0
+    raw_cap = qr.get("capacity")
+    cap_map = {}
+    if raw_cap is not None:
+        if not isinstance(raw_cap, dict):
+            raise ValueError("capacity_not_dict")
+        for k, v in raw_cap.items():
+            if not isinstance(k, str) or not num_ok(v) or v <= 0:
+                raise ValueError(f"invalid_capacity:{k}")
+            cap_map[os.path.normpath(k)] = float(v)
+    return cap_map, pol_min
+
+
+def main(argv, policy=None):
+    model, task, family, effort, forced, floor, min_5h_arg = parse_args(argv)
     if any(model.startswith(p) for p in RETIRED_PREFIXES):
         refuse("model_retired", model)
     try:
-        with open(POLICY) as fh:
-            pol = json.load(fh)
+        if policy is None:
+            with open(POLICY) as fh:
+                pol = json.load(fh)
+        else:
+            pol = policy
         allowed = pol["models"]["allowed"]
-        raw_never = pol["models"].get("never")
-        never = [] if raw_never is None else raw_never
+        never = [] if pol["models"].get("never") is None else pol["models"].get("never")
         homes = pol.get("accounts", {}).get("agy") or []
-        if not isinstance(allowed, list) or not isinstance(never, list) or not isinstance(homes, list):
-            raise ValueError
-        if any(not isinstance(pat, str) or not pat.strip() for pat in never):
-            raise ValueError
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        refuse("policy_unreadable")
-    model_l = model.lower()
-    candidates = (model_l, f"agy/{model_l}")
+        if not all(isinstance(x, list) for x in (allowed, never, homes)):
+            raise ValueError("bad_policy_shape")
+        if any(not isinstance(p, str) or not p.strip() for p in never):
+            raise ValueError("bad_never_entry")
+        cap_map, pol_min = load_routing(pol)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        refuse("policy_unreadable", str(exc))
+    if floor is not None:
+        min_weekly = parse_frac(floor, "invalid_min_weekly")
+    elif "AGY_PICK_MIN_WEEKLY" in os.environ:
+        min_weekly = parse_frac(os.environ["AGY_PICK_MIN_WEEKLY"], "invalid_min_weekly")
+    else:
+        min_weekly = 0.0 if pol_min is None else pol_min
+    min_5h = parse_frac(os.environ.get("AGY_PICK_MIN_5H", 0.05) if min_5h_arg is None else min_5h_arg, "invalid_min_5h", True)
+    ml = model.lower()
     for pat in never:
         p = pat.strip().lower()
-        if any(fnmatch.fnmatchcase(cand, p) for cand in candidates):
+        if any(fnmatch.fnmatchcase(c, p) for c in (ml, f"agy/{ml}")):
             refuse("model_never_allowed", f"{model} matches {pat}")
     if model not in allowed:
         refuse("model_not_allowed", model)
     if not homes:
         refuse("no_agy_accounts")
-    forced_norm = os.path.normpath(forced) if forced is not None else None
-    if forced_norm is not None:
-        if not any(forced_norm in (os.path.normpath(h), label(h)) for h in homes):
-            refuse("account_unknown", forced)
+    fn = os.path.normpath(forced) if forced is not None else None
+    if fn is not None and not any(fn in (os.path.normpath(h), label(h)) for h in homes):
+        refuse("account_unknown", forced)
     grp = group_of(model)
     rows = []
     for h in homes:
-        row = {"account": label(h), "home": h}
+        hn, acc = os.path.normpath(h), label(h)
+        cap = cap_map[hn] if hn in cap_map else cap_map.get(acc, 1.0)
+        csrc = "policy" if (hn in cap_map or acc in cap_map) else "default"
+        row = {"account": acc, "home": h, "capacity": cap, "capacity_source": csrc}
         try:
             w = usage(h).get(grp, {})
             row["weekly"], row["weekly_reset"] = w.get("weekly", (None, None))
             row["five_hour"], row["five_hour_reset"] = w.get("5h", (None, None))
-            wk = row["weekly"]
-            fh = row["five_hour"]
-            row["usable"] = wk is not None and wk > min_weekly and (fh is None or fh > 0)
-        except Exception as e:  # noqa: BLE001 - one unreadable account must not stop the others
+            wk, fh = row["weekly"], row["five_hour"]
+            row["weighted_weekly"] = wk * cap if wk is not None else None
+            row["usable"] = wk is not None and wk > min_weekly and (fh is None or fh >= min_5h)
+        except Exception as e:  # noqa: BLE001
             row["error"] = str(e) if str(e).startswith("agy_") else "agy_usage_unreadable"
-            row["usable"] = False
+            row["weighted_weekly"], row["usable"] = None, False
         rows.append(row)
-    base = {
-        "model": model,
-        "effort": effort,
-        "task": task,
-        "family": family,
-        "group": grp,
-        "min_weekly": min_weekly,
-        "accounts": rows,
-    }
-    if forced_norm is not None:
-        r = next(r for r in rows if forced_norm in (os.path.normpath(r["home"]), r["account"]))
-        if not r["usable"]:
-            out(dict(base, status="exhausted", account=r["account"], home=r["home"],
-                     weekly=r.get("weekly"), five_hour=r.get("five_hour")), 3)
-        out(dict(base, status="ok", account=r["account"], home=r["home"],
-                 weekly=r.get("weekly"), five_hour=r.get("five_hour"), reason="named by the user"))
+    base = {"model": model, "effort": effort, "task": task, "family": family, "group": grp,
+            "min_weekly": min_weekly, "five_hour_floor": min_5h, "accounts": rows}
+    def pick(r):
+        return {k: r.get(k) for k in ("account", "home", "weekly", "five_hour", "capacity", "capacity_source", "weighted_weekly")}
+    if fn is not None:
+        r = next(r for r in rows if fn in (os.path.normpath(r["home"]), r["account"]))
+        out(dict(base, **pick(r), **({"status": "ok", "reason": "named by the user"} if r["usable"] else {"status": "exhausted"})), 0 if r["usable"] else 3)
     usable = [r for r in rows if r["usable"]]
     if not usable:
         out(dict(base, status="exhausted"), 3)
-    best = max(usable, key=lambda r: (r["weekly"], -rows.index(r)))
-    out(dict(base, status="ok", account=best["account"], home=best["home"], weekly=best["weekly"],
-             five_hour=best["five_hour"], reason="largest weekly share above floor with 5h room"))
+    best = max(usable, key=lambda r: (r["weighted_weekly"], -rows.index(r)))
+    out(dict(base, status="ok", **pick(best), reason="largest capacity-weighted weekly share above floors"))
 
 
 if __name__ == "__main__":

@@ -12,7 +12,7 @@ Lead speaks for an objective (`lead_session` via `ap intent` `op: lead`). Ground
 Ask at plan and acceptance:
 1. First user, and which real run proves use (`use`)?
 2. Which existing mechanism is reused? Read code first.
-3. Smallest thing serving that use?
+3. Smallest thing serving that use, or NO (do not build)?
 
 Count domain use, not merges. Prefer SQL/code over agents (`ap status --sql-brief`), prune dead scaffolding, enforce invariants in CI, never fix a bottleneck with itself.
 
