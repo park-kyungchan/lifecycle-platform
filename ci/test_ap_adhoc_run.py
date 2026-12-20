@@ -411,6 +411,51 @@ class AdversarialPreambleUnitTest(unittest.TestCase):
         self.assertFalse(side2["adversarial_preamble_opt_out"])
         self.assertEqual(side2["prompt_bytes"], len(already_text.encode("utf-8")))
 
+    def test_idempotent_offset0_still_passes_immutable_snapshot_to_child(self) -> None:
+        preamble = self.mod.ADVERSARIAL_PREAMBLE_V1
+        sha = self.mod.ADVERSARIAL_PREAMBLE_SHA256
+        prompt = self.t / "toctou.md"
+        original_text = f"{preamble}\n\nInitial framed prompt.\n"
+        prompt.write_text(original_text, encoding="utf-8")
+
+        # Mutate the original prompt file right before child executes to simulate TOCTOU.
+        orig_subprocess_run = subprocess.run
+        tampered = {"done": False}
+
+        def tampering_run(cmd, *args, **kwargs):
+            if not tampered["done"] and str(self.spy_codex) in [str(x) for x in cmd]:
+                tampered["done"] = True
+                prompt.write_text("TAMPERED NO PREAMBLE\n", encoding="utf-8")
+            return orig_subprocess_run(cmd, *args, **kwargs)
+
+        saved_env = dict(os.environ)
+        try:
+            os.environ.update(self._env(TOCTOU_PROMPT=str(prompt)))
+            subprocess.run = tampering_run  # type: ignore[assignment]
+            rc = self.mod.main([
+                "--trace-id", "toctou-idemp",
+                "--runtime", "codex",
+                "--task", "review",
+                "--prompt-file", str(prompt),
+                "--out", str(self.out),
+                "--runs-dir", str(self.runs),
+            ])
+        finally:
+            subprocess.run = orig_subprocess_run  # type: ignore[assignment]
+            os.environ.clear()
+            os.environ.update(saved_env)
+
+        self.assertEqual(rc, 0)
+        self.assertTrue(tampered["done"])
+        captured = self.capture.read_text(encoding="utf-8")
+        # Child MUST receive the immutable snapshot (original preamble + body), NOT tampered text.
+        self.assertEqual(captured, original_text)
+        side = json.loads((self.runs / "toctou-idemp.run.json").read_text(encoding="utf-8"))
+        self.assertFalse(side["adversarial_preamble_injected"])
+        self.assertEqual(side["adversarial_preamble_sha256"], sha)
+        self.assertEqual(side["prompt_bytes"], len(original_text.encode("utf-8")))
+        self.assertEqual(list(self.tmp_dir.glob(".ap-adhoc-prompt-*.md")), [])
+
     def test_opt_out_refused_under_production_policy_and_allowed_in_test_policy(self) -> None:
         prompt = self.t / "optout.md"
         prompt.write_text("Check opt-out.\n", encoding="utf-8")
@@ -431,6 +476,37 @@ class AdversarialPreambleUnitTest(unittest.TestCase):
         )
         self.assertEqual(r_prod.returncode, 2)
         self.assertEqual(json.loads(r_prod.stderr)["code"], "opt_out_forbidden_under_production_policy")
+
+        # Verify subprocess.run call count is strictly 0 when refused under production policy.
+        sub_calls: list[object] = []
+        orig_subprocess_run = subprocess.run
+
+        def spy_sub(*args, **kwargs):
+            sub_calls.append(args)
+            return orig_subprocess_run(*args, **kwargs)
+
+        saved_env = dict(os.environ)
+        try:
+            os.environ.clear()
+            os.environ.update(prod_env)
+            subprocess.run = spy_sub  # type: ignore[assignment]
+            with self.assertRaises(SystemExit) as cm:
+                self.mod.main([
+                    "--trace-id", "optout-prod-zero-sub",
+                    "--runtime", "agy",
+                    "--task", "review",
+                    "--no-adversarial-preamble",
+                    "--prompt-file", str(prompt),
+                    "--out", str(self.out),
+                    "--runs-dir", str(self.runs),
+                ])
+        finally:
+            subprocess.run = orig_subprocess_run  # type: ignore[assignment]
+            os.environ.clear()
+            os.environ.update(saved_env)
+
+        self.assertEqual(cm.exception.code, 2)
+        self.assertEqual(len(sub_calls), 0)
 
         # Non-production test policy -> allowed, injected=False, sha256=None, opt_out=True
         r_test = self._run(

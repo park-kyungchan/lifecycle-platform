@@ -2693,7 +2693,46 @@ fn r26_check_design_strict_null_hypothesis_and_commonmark_fences() {
     assert_eq!(st, Some(2), "{v}");
     assert_eq!(v["status"], "design_null_hypothesis_empty", "{v}");
 
-    // Bare English prose ("there is no ..."), missing verdict, lowercase verdict, or split rows fail.
+    // Positive recovery: valid heading right after a properly closed fence passes strict.
+    let recovery = format!(
+        "{onto}```markdown\n## Null Hypothesis\n| A | `NO` | REJECTED |\n```\n\n## Null Hypothesis\n- `NO` | REJECTED\n"
+    );
+    let p_rec = dir.file("recovery.md", recovery.as_bytes());
+    let (st, v) = check_design(&["--strict", &p_rec]);
+    assert_eq!(st, Some(0), "{v}");
+    assert_eq!(v["null_hypothesis"]["rows"], 1, "{v}");
+
+    // CommonMark list-item and blockquote fenced code blocks cannot bypass strict check.
+    let list_fenced =
+        format!("{onto}- ```markdown\n  ## Null Hypothesis\n  | `NO` | REJECTED |\n  ```\n");
+    let p_lf = dir.file("list_fenced.md", list_fenced.as_bytes());
+    let (st, v) = check_design(&["--strict", &p_lf]);
+    assert_eq!(st, Some(2), "{v}");
+    assert_eq!(v["status"], "design_null_hypothesis_missing", "{v}");
+
+    let bq_fenced =
+        format!("{onto}> ```markdown\n> ## Null Hypothesis\n> | `NO` | REJECTED |\n> ```\n");
+    let p_bq = dir.file("bq_fenced.md", bq_fenced.as_bytes());
+    let (st, v) = check_design(&["--strict", &p_bq]);
+    assert_eq!(st, Some(2), "{v}");
+    assert_eq!(v["status"], "design_null_hypothesis_missing", "{v}");
+
+    // Tab after `##` ends the section so the next section's verdict is not counted.
+    let tab_boundary = format!("{onto}## Null Hypothesis\n##\tImplementation\n- `NO` REJECTED\n");
+    let p_tab = dir.file("tab_boundary.md", tab_boundary.as_bytes());
+    let (st, v) = check_design(&["--strict", &p_tab]);
+    assert_eq!(st, Some(2), "{v}");
+    assert_eq!(v["status"], "design_null_hypothesis_empty", "{v}");
+
+    // Divider-only pipe table without outer pipes -> design_null_hypothesis_empty.
+    let no_outer_pipe = format!("{onto}## Null Hypothesis\n--- | ---\n");
+    let p_nop = dir.file("no_outer_pipe.md", no_outer_pipe.as_bytes());
+    let (st, v) = check_design(&["--strict", &p_nop]);
+    assert_eq!(st, Some(2), "{v}");
+    assert_eq!(v["status"], "design_null_hypothesis_empty", "{v}");
+
+    // Bare English prose ("there is no ..."), missing verdict, lowercase verdict, split rows,
+    // construct=none prefix match, and non-ASCII word boundary fail.
     for (name, body) in [
         (
             "bare_no.md",
@@ -2710,6 +2749,14 @@ fn r26_check_design_strict_null_hypothesis_and_commonmark_fences() {
         (
             "word_boundary.md",
             format!("{onto}## Null Hypothesis\n`NO` UNREJECTED\n"),
+        ),
+        (
+            "construct_prefix.md",
+            format!("{onto}## Null Hypothesis\nconstruct=nonexistent REJECTED\n"),
+        ),
+        (
+            "unicode_word_boundary.md",
+            format!("{onto}## Null Hypothesis\n`NO` éREJECTEDé\n"),
         ),
     ] {
         let p = dir.file(name, body.as_bytes());

@@ -1229,8 +1229,10 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 prompt_bytes = prompt_text.encode("utf-8")
         needs_snapshot_tmp = (
-            target_bytes is not None and target_artifact_sha256 is not None
-        ) or adversarial_preamble_injected
+            (target_bytes is not None and target_artifact_sha256 is not None)
+            or adversarial_preamble_injected
+            or adversarial_preamble_sha256 is not None
+        )
         if needs_snapshot_tmp:
             fd, snap_name = tempfile.mkstemp(prefix=".ap-adhoc-prompt-", suffix=".md")
             try:

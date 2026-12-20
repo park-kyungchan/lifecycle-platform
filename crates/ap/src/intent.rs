@@ -381,6 +381,63 @@ fn leading_spaces(line: &str) -> (usize, &str) {
     let count = line.bytes().take_while(|&b| b == b' ').count();
     (count, &line[count..])
 }
+/// CommonMark §4.5 / §5.2 fence state tracked exclusively inside `null_hypothesis()`.
+#[derive(Debug, Clone, Copy)]
+struct FenceState {
+    ch: u8,
+    len: usize,
+    /// Minimum content indentation column for a list-item container fence (0 at top level).
+    container_indent: usize,
+}
+/// Strip CommonMark blockquote (`>`) markers and return remaining slice with stripped indent.
+fn strip_blockquotes(mut line: &str) -> &str {
+    loop {
+        let (indent, rest) = leading_spaces(line);
+        if indent > 3 {
+            break;
+        }
+        if let Some(after_bq) = rest.strip_prefix('>') {
+            line = after_bq.strip_prefix(' ').unwrap_or(after_bq);
+            continue;
+        }
+        break;
+    }
+    line
+}
+/// Strip one leading CommonMark list marker (`- `, `* `, `+ `, `1. `, `1) `) if present,
+/// returning `(content_slice, content_indent_spaces)`.
+fn strip_list_marker(line: &str) -> Option<(&str, usize)> {
+    let (indent, rest) = leading_spaces(line);
+    if indent > 3 {
+        return None;
+    }
+    let bytes = rest.as_bytes();
+    let marker_len = if matches!(bytes.first(), Some(b'-' | b'*' | b'+'))
+        && matches!(bytes.get(1), Some(b' ' | b'\t'))
+    {
+        1
+    } else {
+        let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+        if (1..=9).contains(&digits)
+            && matches!(bytes.get(digits), Some(b'.' | b')'))
+            && matches!(bytes.get(digits + 1), Some(b' ' | b'\t'))
+        {
+            digits + 1
+        } else {
+            return None;
+        }
+    };
+    let after_marker = &rest[marker_len..];
+    let ws_bytes = after_marker
+        .bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .count();
+    let mut col = indent + marker_len;
+    for b in after_marker.as_bytes()[..ws_bytes].iter() {
+        col += if *b == b'\t' { 4 - (col % 4) } else { 1 };
+    }
+    Some((&after_marker[ws_bytes..], col))
+}
 /// CommonMark §4.5 opening fence: 0..=3 spaces + >= 3 `` ` `` (no backtick in info string) or `~`.
 fn fence_open(line: &str) -> Option<(u8, usize)> {
     let (indent, rest) = leading_spaces(line);
@@ -400,6 +457,23 @@ fn fence_open(line: &str) -> Option<(u8, usize)> {
     }
     Some((ch, len))
 }
+/// Opening fence accounting for CommonMark §5.2 blockquote/list-item containers.
+fn fence_open_container(line: &str) -> Option<FenceState> {
+    let mut cur = strip_blockquotes(line);
+    let mut total_indent = 0usize;
+    loop {
+        if let Some((ch, len)) = fence_open(cur) {
+            return Some(FenceState {
+                ch,
+                len,
+                container_indent: total_indent,
+            });
+        }
+        let (next, add_indent) = strip_list_marker(cur)?;
+        total_indent += add_indent;
+        cur = strip_blockquotes(next);
+    }
+}
 /// CommonMark §4.5 closing fence: 0..=3 spaces + >= `min_len` of `ch` + optional spaces/tabs to EOL.
 fn fence_close(line: &str, ch: u8, min_len: usize) -> bool {
     let (indent, rest) = leading_spaces(line);
@@ -412,14 +486,69 @@ fn fence_close(line: &str, ch: u8, min_len: usize) -> bool {
     }
     rest[len..].bytes().all(|b| b == b' ' || b == b'\t')
 }
+/// Consume up to `target_cols` of leading spaces/tabs using CommonMark 4-column tab stops.
+/// Returns `Some(rest)` when the line reaches `target_cols`, or `None` if indented less.
+fn strip_indent_cols(line: &str, target_cols: usize) -> Option<&str> {
+    let mut col = 0usize;
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while col < target_cols {
+        match bytes.get(i) {
+            Some(b' ') => {
+                col += 1;
+                i += 1;
+            }
+            Some(b'\t') => {
+                col += 4 - (col % 4);
+                i += 1;
+            }
+            _ => return None,
+        }
+    }
+    Some(&line[i..])
+}
+/// Advance `fence` for `line`. Returns `true` if `line` is consumed as part of the fenced block.
+/// For list-item fences, a non-blank line indented less than `container_indent` terminates the
+/// list item and therefore the fenced block per CommonMark §5.2 (not consumed).
+fn advance_fence(fence: &mut Option<FenceState>, line: &str) -> bool {
+    if let Some(state) = *fence {
+        let cur = strip_blockquotes(line);
+        if state.container_indent > 0 {
+            if cur.trim().is_empty() {
+                return true;
+            }
+            if let Some(inner) = strip_indent_cols(cur, state.container_indent) {
+                if fence_close(inner, state.ch, state.len) {
+                    *fence = None;
+                }
+                return true;
+            }
+            // Container ended before this line: close fence and inspect this line normally.
+            *fence = None;
+        } else {
+            if fence_close(cur, state.ch, state.len) {
+                *fence = None;
+            }
+            return true;
+        }
+    }
+    if let Some(open) = fence_open_container(line) {
+        *fence = Some(open);
+        return true;
+    }
+    false
+}
 fn is_null_hypothesis_heading(line: &str) -> bool {
     let (indent, rest) = leading_spaces(line);
     if indent > 3 {
         return false;
     }
-    let Some(after_hashes) = rest.strip_prefix("## ") else {
+    let Some(after_hashes) = rest.strip_prefix("##") else {
         return false;
     };
+    if !matches!(after_hashes.as_bytes().first(), Some(b' ' | b'\t')) {
+        return false;
+    }
     let trimmed = after_hashes.trim_start().trim_end();
     let without_num = {
         let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
@@ -437,16 +566,21 @@ fn is_null_hypothesis_heading(line: &str) -> bool {
     let lower = without_num.to_ascii_lowercase();
     lower.starts_with("null hypothesis") || lower.starts_with("alternatives")
 }
+/// CommonMark §4.2 level-1 or level-2 ATX heading (`#` or `##` followed by space, tab, or EOL).
 fn is_section_boundary(line: &str) -> bool {
     let (indent, rest) = leading_spaces(line);
     if indent > 3 {
         return false;
     }
-    rest.starts_with("# ") || rest.starts_with("## ") || rest == "#" || rest == "##"
+    let hashes = rest.bytes().take_while(|&b| b == b'#').count();
+    if hashes != 1 && hashes != 2 {
+        return false;
+    }
+    matches!(rest.as_bytes().get(hashes), None | Some(b' ' | b'\t'))
 }
 fn is_table_divider(line: &str) -> bool {
     let trimmed = line.trim();
-    if !trimmed.starts_with('|') {
+    if !trimmed.contains('|') {
         return false;
     }
     let inner = trimmed.strip_prefix('|').unwrap_or(trimmed);
@@ -462,28 +596,31 @@ fn is_table_divider(line: &str) -> bool {
     }
     saw_cell
 }
-fn has_word(line: &str, token: &str) -> bool {
-    let bytes = line.as_bytes();
-    let tbytes = token.as_bytes();
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+fn has_token_boundary(line: &str, token: &str) -> bool {
     let mut start = 0;
     while let Some(pos) = line[start..].find(token) {
         let abs = start + pos;
-        let end = abs + tbytes.len();
-        let left_ok =
-            abs == 0 || !(bytes[abs - 1].is_ascii_alphanumeric() || bytes[abs - 1] == b'_');
-        let right_ok =
-            end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+        let end = abs + token.len();
+        let left_ok = line[..abs]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_word_char(c));
+        let right_ok = line[end..].chars().next().is_none_or(|c| !is_word_char(c));
         if left_ok && right_ok {
             return true;
         }
-        start = abs + 1;
+        start = end;
     }
     false
 }
 fn is_substantive_null_row(line: &str) -> bool {
-    let has_null_marker = line.contains("`NO`") || line.contains("construct=none");
-    let has_verdict =
-        has_word(line, "REJECTED") || has_word(line, "HELD") || has_word(line, "ACCEPTED");
+    let has_null_marker = line.contains("`NO`") || has_token_boundary(line, "construct=none");
+    let has_verdict = has_token_boundary(line, "REJECTED")
+        || has_token_boundary(line, "HELD")
+        || has_token_boundary(line, "ACCEPTED");
     has_null_marker && has_verdict
 }
 /// Checks the structured `## Null Hypothesis` / `## Alternatives` section of a design (R26).
@@ -494,17 +631,10 @@ pub fn null_hypothesis(bytes: &[u8]) -> Result<NullHypothesisCheck, Failure> {
     }
     let text = String::from_utf8_lossy(bytes);
     let lines: Vec<&str> = text.split('\n').map(|l| l.trim_end_matches('\r')).collect();
-    let mut fence: Option<(u8, usize)> = None;
+    let mut fence: Option<FenceState> = None;
     let mut heading_idx: Option<usize> = None;
     for (i, line) in lines.iter().enumerate() {
-        if let Some((ch, min_len)) = fence {
-            if fence_close(line, ch, min_len) {
-                fence = None;
-            }
-            continue;
-        }
-        if let Some(open) = fence_open(line) {
-            fence = Some(open);
+        if advance_fence(&mut fence, line) {
             continue;
         }
         if is_null_hypothesis_heading(line) {
@@ -517,16 +647,9 @@ pub fn null_hypothesis(bytes: &[u8]) -> Result<NullHypothesisCheck, Failure> {
     let heading = lines[heading_idx].trim().to_owned();
     let mut content_lines = 0usize;
     let mut valid_rows = 0usize;
-    let mut section_fence: Option<(u8, usize)> = None;
+    let mut section_fence: Option<FenceState> = None;
     for line in lines.iter().skip(heading_idx + 1) {
-        if let Some((ch, min_len)) = section_fence {
-            if fence_close(line, ch, min_len) {
-                section_fence = None;
-            }
-            continue;
-        }
-        if let Some(open) = fence_open(line) {
-            section_fence = Some(open);
+        if advance_fence(&mut section_fence, line) {
             continue;
         }
         if is_section_boundary(line) {
