@@ -17,6 +17,7 @@ Security invariants:
   response ID correlation, and concurrent stdin dispatch for server-to-client requests.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 import os
@@ -364,7 +365,11 @@ def validate_jsonrpc_message(raw_line):
     Returns (msg, kind, msg_id, error_json) where kind is one of:
     'request', 'notification', 'response', or None on validation error.
     """
-    if len(raw_line.encode("utf-8", errors="surrogatepass")) > MAX_INPUT_LINE_BYTES:
+    try:
+        raw_bytes = raw_line.encode("utf-8")
+    except UnicodeEncodeError:
+        return None, None, None, jsonrpc_error(None, -32600, "invalid_utf8")
+    if len(raw_bytes) > MAX_INPUT_LINE_BYTES:
         return None, None, None, jsonrpc_error(None, -32600, "request_too_large")
     if not check_json_depth(raw_line, MAX_JSON_DEPTH):
         return None, None, None, jsonrpc_error(None, -32600, "json_depth_exceeded")
@@ -607,9 +612,7 @@ class McpHttpBridge:
 
         expects_response = kind == "request"
         is_initialize = kind == "request" and msg.get("method") == "initialize"
-        body_bytes = json.dumps(
-            msg, ensure_ascii=False, allow_nan=False, separators=(",", ":")
-        ).encode("utf-8")
+        body_bytes = raw_line.encode("utf-8")
 
         for attempt in range(2):
             try:
@@ -745,7 +748,7 @@ def main(argv):
 
     stdout_lock = threading.Lock()
     request_sem = threading.BoundedSemaphore(MAX_INFLIGHT_REQUESTS)
-    response_sem = threading.BoundedSemaphore(MAX_INFLIGHT_RESPONSES)
+    aux_executor = ThreadPoolExecutor(max_workers=MAX_INFLIGHT_RESPONSES)
     threads = []
 
     def emit_line(text):
@@ -753,61 +756,64 @@ def main(argv):
             sys.stdout.write(text + "\n")
             sys.stdout.flush()
 
-    def run_line(line, sem):
+    def run_request(line):
         try:
             for out_line in bridge.iter_forward(line):
                 emit_line(out_line)
         finally:
-            sem.release()
+            request_sem.release()
 
-    while True:
-        raw_line = sys.stdin.readline(MAX_INPUT_LINE_BYTES + 1)
-        if not raw_line:
-            break
-        if len(raw_line) > MAX_INPUT_LINE_BYTES and not raw_line.endswith("\n"):
-            while True:
-                discard = sys.stdin.readline(65536)
-                if not discard or discard.endswith("\n"):
-                    break
-            emit_line(jsonrpc_error(None, -32600, "request_too_large"))
-            continue
-        line = raw_line.strip()
-        if not line:
-            continue
+    def run_aux(line):
+        for out_line in bridge.iter_forward(line):
+            emit_line(out_line)
 
-        # Run initialize and notifications/initialized synchronously so lifecycle handshake
-        # and session headers complete before subsequent operations; dispatch other messages
-        # concurrently. Never block the stdin reader on request_sem so client responses can
-        # always be read and forwarded even when all request slots are occupied.
-        msg, kind, msg_id, err = validate_jsonrpc_message(line)
-        if err is not None:
-            emit_line(err)
-            continue
-        if (kind == "request" and msg.get("method") == "initialize") or (
-            kind == "notification" and msg.get("method") == "notifications/initialized"
-        ):
-            for out_line in bridge.iter_forward(line):
-                emit_line(out_line)
-            continue
-
-        if kind == "response":
-            if not response_sem.acquire(blocking=False):
+    try:
+        while True:
+            raw_line = sys.stdin.readline(MAX_INPUT_LINE_BYTES + 1)
+            if not raw_line:
+                break
+            if len(raw_line) > MAX_INPUT_LINE_BYTES and not raw_line.endswith("\n"):
+                while True:
+                    discard = sys.stdin.readline(65536)
+                    if not discard or discard.endswith("\n"):
+                        break
+                emit_line(jsonrpc_error(None, -32600, "request_too_large"))
                 continue
-            sem = response_sem
-        else:
+            line = raw_line.strip()
+            if not line:
+                continue
+
+            # Run initialize and notifications/initialized synchronously so lifecycle handshake
+            # and session headers complete before subsequent operations. Client responses and
+            # other notifications are queued on aux_executor (never dropped, never blocking stdin);
+            # requests fail fast (-32008) when all request slots are occupied.
+            msg, kind, msg_id, err = validate_jsonrpc_message(line)
+            if err is not None:
+                emit_line(err)
+                continue
+            if (kind == "request" and msg.get("method") == "initialize") or (
+                kind == "notification" and msg.get("method") == "notifications/initialized"
+            ):
+                for out_line in bridge.iter_forward(line):
+                    emit_line(out_line)
+                continue
+
+            if kind in ("response", "notification"):
+                aux_executor.submit(run_aux, line)
+                continue
+
             if not request_sem.acquire(blocking=False):
-                if kind == "request":
-                    emit_line(jsonrpc_error(msg_id, -32008, "too_many_inflight_requests"))
+                emit_line(jsonrpc_error(msg_id, -32008, "too_many_inflight_requests"))
                 continue
-            sem = request_sem
 
-        t = threading.Thread(target=run_line, args=(line, sem), daemon=True)
-        t.start()
-        threads = [th for th in threads if th.is_alive()]
-        threads.append(t)
-
-    for th in threads:
-        th.join()
+            t = threading.Thread(target=run_request, args=(line,), daemon=True)
+            t.start()
+            threads = [th for th in threads if th.is_alive()]
+            threads.append(t)
+    finally:
+        for th in threads:
+            th.join()
+        aux_executor.shutdown(wait=True)
     return 0
 
 

@@ -889,9 +889,11 @@ class TestProxyProtocolAndSecurity(unittest.TestCase):
     def test_client_response_not_blocked_after_request_saturation(self):
         release_sse = threading.Event()
         resp_arrived = threading.Event()
+        cancel_arrived = threading.Event()
         opened_lock = threading.Lock()
         opened_count = [0]
         all_32_opened = threading.Event()
+        client_resps_seen = []
 
         class SatHandler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
@@ -901,11 +903,20 @@ class TestProxyProtocolAndSecurity(unittest.TestCase):
 
             def do_POST(self):
                 msg = json.loads(self.rfile.read(int(self.headers["Content-Length"])).decode())
-                if "method" not in msg and msg.get("id") == "srv-unblock":
+                if "method" not in msg:
+                    with opened_lock:
+                        client_resps_seen.append(msg.get("id"))
                     self.send_response(202)
                     self.send_header("Content-Length", "0")
                     self.end_headers()
-                    resp_arrived.set()
+                    if msg.get("id") == "srv-unblock":
+                        resp_arrived.set()
+                    return
+                if msg.get("method") == "notifications/cancelled":
+                    self.send_response(202)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    cancel_arrived.set()
                     return
                 with opened_lock:
                     opened_count[0] += 1
@@ -920,7 +931,10 @@ class TestProxyProtocolAndSecurity(unittest.TestCase):
                 self.wfile.write(f"data: {done}\n\n".encode())
                 self.wfile.flush()
 
-        srv = ThreadingHTTPServer(("127.0.0.1", 0), SatHandler)
+        class BigThreadingHTTPServer(ThreadingHTTPServer):
+            request_queue_size = 128
+
+        srv = BigThreadingHTTPServer(("127.0.0.1", 0), SatHandler)
         port = srv.server_address[1]
         threading.Thread(target=srv.serve_forever, daemon=True).start()
 
@@ -951,7 +965,14 @@ class TestProxyProtocolAndSecurity(unittest.TestCase):
 
                 # 33rd request must fail fast (-32008) without blocking stdin reader.
                 proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 33, "method": "overflow"}) + "\n")
-                # Client response after 33rd request MUST arrive while all 32 SSE slots are still held!
+                # Cancellation notification and 65 client responses MUST all be delivered without loss!
+                proc.stdin.write(
+                    json.dumps({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}}) + "\n"
+                )
+                for r_idx in range(64):
+                    proc.stdin.write(
+                        json.dumps({"jsonrpc": "2.0", "id": f"resp-{r_idx}", "result": {"n": r_idx}}) + "\n"
+                    )
                 proc.stdin.write(
                     json.dumps({"jsonrpc": "2.0", "id": "srv-unblock", "result": {"ok": True}}) + "\n"
                 )
@@ -963,6 +984,10 @@ class TestProxyProtocolAndSecurity(unittest.TestCase):
                 self.assertEqual(err33["id"], 33)
                 self.assertEqual(err33["error"]["code"], -32008)
 
+                self.assertTrue(
+                    cancel_arrived.wait(timeout=5.0),
+                    "cancellation notification was dropped or blocked during request saturation",
+                )
                 self.assertTrue(
                     resp_arrived.wait(timeout=5.0),
                     "client response was blocked while 32 SSE slots were saturated",
@@ -977,10 +1002,62 @@ class TestProxyProtocolAndSecurity(unittest.TestCase):
                 proc.wait(timeout=10)
                 self.assertEqual(proc.returncode, 0, stderr_text)
                 self.assertEqual({item["id"] for item in rest}, set(range(1, 33)))
+                self.assertEqual(len(client_resps_seen), 65, f"expected 65 client responses, got {len(client_resps_seen)}")
         finally:
             release_sse.set()
             srv.shutdown()
             srv.server_close()
+
+    def test_numeric_precision_preserved_when_forwarding(self):
+        captured_bodies = []
+
+        class NumHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                return
+
+            def do_POST(self):
+                raw = self.rfile.read(int(self.headers["Content-Length"])).decode("utf-8")
+                captured_bodies.append(raw)
+                msg = json.loads(raw)
+                body = json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"ok": True}}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = HTTPServer(("127.0.0.1", 0), NumHandler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                tok_cmd = self._make_fake_tok(td, ["NUM_TOK_1"])
+                env = {**os.environ, "AP_GOOGLE_MCP_TOKEN_CMD": tok_cmd}
+                raw_req = (
+                    '{"jsonrpc":"2.0","id":1,"method":"nums",'
+                    '"params":{"a":9007199254740993.0,"b":1e-400,"c":0.1234567890123456789}}'
+                )
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        "-I",
+                        str(PROXY_SCRIPT),
+                        "--url",
+                        f"http://127.0.0.1:{port}/mcp",
+                        "--allow-loopback-http",
+                    ],
+                    input=raw_req + "\n",
+                    text=True,
+                    capture_output=True,
+                    env=env,
+                    timeout=15,
+                )
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(captured_bodies, [raw_req])
 
 
 class TestApDriveEndToEnd(unittest.TestCase):
