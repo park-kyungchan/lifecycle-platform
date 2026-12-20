@@ -2666,6 +2666,76 @@ fn the_append_open_creates_the_fn_calls_index() {
     );
 }
 
+#[test]
+fn wave18_sqlite_engine_indexes_parity_backfill_and_query_plans() {
+    // spec: specs/ont/store-sql.md#R8
+    // 1. Single-source ENGINE_SQLITE_INDEXES matches schema.sql verbatim.
+    for (name, stmt) in ont_sql::ENGINE_SQLITE_INDEXES {
+        assert!(
+            ont_sql::SCHEMA.contains(stmt),
+            "ENGINE_SQLITE_INDEXES entry {name} missing verbatim from schema.sql: {stmt}"
+        );
+    }
+
+    let t = Temp::new();
+    drop(store_with(&t.0, &["alpha.schema.json"]));
+    let path = t.0.join("alpha.sqlite");
+    let idx_count = "SELECT count(*) FROM sqlite_master WHERE type='index' AND tbl_name='action_log' AND name='action_log_by_outcome_seq'";
+
+    // 2. Simulate legacy v2 file lacking action_log_by_outcome_seq.
+    {
+        let raw = Connection::open(&path).unwrap();
+        assert_eq!(count(&raw, idx_count), 1);
+        raw.execute_batch("DROP INDEX action_log_by_outcome_seq")
+            .unwrap();
+        assert_eq!(count(&raw, idx_count), 0);
+        // Seed both applied and refused rows so planner exercises the index.
+        raw.execute_batch(
+            "INSERT INTO action_log (action_id, action_type, domain, schema_domain, schema_version, actor, submitted_at, parameters, basis, edits, outcome, code, failed, request_id, elapsed_ms) VALUES \
+             ('a1', 't', 'alpha', 'alpha', 1, '{}', 1, '{}', '{}', '[]', 'applied', NULL, NULL, NULL, 1), \
+             (NULL, 't', 'alpha', 'alpha', 1, '{}', 2, '{}', '{}', '[]', 'refused', 'err', '{}', 'r1', 1);",
+        )
+        .unwrap();
+    }
+
+    // 3. Store::open and Store::open_read_only MUST NOT create the missing index.
+    let raw = Connection::open(&path).unwrap();
+    let _ro = Store::open_read_only(&t.0).unwrap();
+    assert_eq!(count(&raw, idx_count), 0);
+    let store = Store::open(&t.0).unwrap();
+    assert_eq!(count(&raw, idx_count), 0);
+
+    // 4. Store::write_domain creates the index with user_version = 2 unchanged.
+    let _ = store
+        .write_domain("alpha", |w| w.last_applied_seq())
+        .unwrap();
+    assert_eq!(count(&raw, idx_count), 1);
+    assert_eq!(count(&raw, "PRAGMA user_version"), 2);
+
+    // 5. EXPLAIN QUERY PLAN uses action_log_by_outcome_seq on all 4 engine queries.
+    let explain = |sql: &str| -> String {
+        let mut stmt = raw.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let details: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        details.join(" | ")
+    };
+    for sql in [
+        "SELECT seq FROM action_log WHERE outcome='applied' ORDER BY seq DESC LIMIT 50",
+        "SELECT seq FROM action_log WHERE outcome='refused' AND request_id IS NOT NULL ORDER BY seq DESC LIMIT 50",
+        "SELECT COUNT(*) FROM action_log WHERE outcome='applied'",
+        "SELECT MAX(seq) FROM action_log WHERE outcome='applied'",
+    ] {
+        let plan = explain(sql);
+        assert!(
+            plan.contains("action_log_by_outcome_seq"),
+            "expected action_log_by_outcome_seq in plan for {sql}: {plan}"
+        );
+    }
+}
+
 /// Exercise `StoreBackend`, `DomainRead`, and `DomainWrite` generically over
 /// any backend `S: StoreBackend` (no SQLite types).
 fn exercise_store_backend<S: StoreBackend>(store: &mut S, backup_target: &Path) {

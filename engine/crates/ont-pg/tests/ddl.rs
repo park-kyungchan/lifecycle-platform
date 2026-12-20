@@ -554,3 +554,27 @@ fn default_type_name_does_not_collide_with_default_partition() {
     assert!(!cleanup.contains("DROP TABLE"));
     assert!(!cleanup.contains("heads_t_default") && !cleanup.contains("heads_default"));
 }
+
+#[test]
+fn wave18_schema_sql_excludes_action_log_online_index() {
+    // M-3: action_log_by_outcome_seq MUST NOT be in ont-pg/schema.sql (ddl::TABLES),
+    // and TABLES must take zero ALTER TABLE / CREATE INDEX locks on action_log.
+    let tables = ont_pg::ddl::TABLES;
+    assert!(
+        !tables.contains("action_log_by_outcome_seq"),
+        "action_log_by_outcome_seq must be managed strictly by online CONCURRENTLY reconciler"
+    );
+    for stmt in tables.split(';') {
+        let up = stmt.to_ascii_uppercase();
+        if up.contains("ACTION_LOG") {
+            assert!(
+                !up.contains("ALTER TABLE"),
+                "unexpected ALTER TABLE touching action_log: {stmt}"
+            );
+            assert!(
+                !up.contains("CREATE INDEX"),
+                "unexpected CREATE INDEX touching action_log: {stmt}"
+            );
+        }
+    }
+}

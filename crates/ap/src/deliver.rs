@@ -2037,17 +2037,34 @@ fn ont_supports_pg_ddl(s: &mut impl System, c: &Call) -> bool {
     help_lists_pg_check_ddl(&out)
 }
 
-pub(crate) fn help_lists_pg_check_ddl(help_stdout: &str) -> bool {
+/// W18: Exact capability probe matching `pg reconcile-indexes` in `ont help`.
+fn ont_supports_pg_reconcile_indexes(s: &mut impl System, c: &Call) -> bool {
+    let ont = format!("{}/ont", c.ont_dir);
+    let Some(out) = run(s, &ont, args(&["help"]), 10_000) else {
+        return false;
+    };
+    help_lists_pg_reconcile_indexes(&out)
+}
+
+pub(crate) fn help_lists_pg_command(help_stdout: &str, command: &str) -> bool {
     if let Ok(v) = serde_json::from_str::<Value>(help_stdout)
         && let Some(cmds) = v.get("commands").and_then(Value::as_array)
     {
         return cmds
             .iter()
-            .any(|c| c.get("command").and_then(Value::as_str) == Some("pg check-ddl"));
+            .any(|c| c.get("command").and_then(Value::as_str) == Some(command));
     }
     help_stdout
         .split(['"', '\'', '\n', '\r', ','])
-        .any(|tok| tok.trim() == "pg check-ddl")
+        .any(|tok| tok.trim() == command)
+}
+
+pub(crate) fn help_lists_pg_check_ddl(help_stdout: &str) -> bool {
+    help_lists_pg_command(help_stdout, "pg check-ddl")
+}
+
+pub(crate) fn help_lists_pg_reconcile_indexes(help_stdout: &str) -> bool {
+    help_lists_pg_command(help_stdout, "pg reconcile-indexes")
 }
 
 fn pg_store_dir(c: &Call) -> String {
@@ -2156,15 +2173,15 @@ fn pg_ddl_domains(s: &mut impl System, _c: &Call, _store_dir: &str) -> Step<Vec<
     Ok(domains)
 }
 
-fn run_ont_pg(
+fn run_ont_pg_raw(
     s: &mut impl System,
     c: &Call,
     store_dir: &str,
     spec: &PgDomainSpec,
     subcmd: &[&str],
     timeout_ms: u64,
-) -> Option<String> {
-    if spec.domain == "corpus" {
+) -> Option<(Option<i32>, String)> {
+    let (program, cmd) = if spec.domain == "corpus" {
         let img = run(
             s,
             "docker",
@@ -2217,7 +2234,7 @@ fn run_ont_pg(
         if let Some(rr) = spec.reader_role {
             cmd.extend(["--reader-role".to_owned(), rr.to_owned()]);
         }
-        run(s, "docker", cmd, timeout_ms)
+        ("docker".to_owned(), cmd)
     } else {
         let ont = format!("{}/ont", c.ont_dir);
         let mut cmd = vec!["pg".to_owned()];
@@ -2230,8 +2247,27 @@ fn run_ont_pg(
             "--domain".to_owned(),
             spec.domain.to_owned(),
         ]);
-        run(s, &ont, cmd, timeout_ms)
-    }
+        (ont, cmd)
+    };
+    let reply = s.call(&program, &cmd, &Value::Null, timeout_ms).ok()?;
+    let out = if !reply.stdout.is_empty() {
+        String::from_utf8_lossy(&reply.stdout).into_owned()
+    } else {
+        String::from_utf8_lossy(&reply.bytes).into_owned()
+    };
+    Some((reply.exit, out))
+}
+
+fn run_ont_pg(
+    s: &mut impl System,
+    c: &Call,
+    store_dir: &str,
+    spec: &PgDomainSpec,
+    subcmd: &[&str],
+    timeout_ms: u64,
+) -> Option<String> {
+    let (exit, out) = run_ont_pg_raw(s, c, store_dir, spec, subcmd, timeout_ms)?;
+    (exit == Some(0)).then_some(out)
 }
 
 fn ap_pg_backup_and_verify(
@@ -2391,6 +2427,101 @@ fn corpus_ddl_capability(s: &mut impl System, c: &Call) -> CorpusDdlCap {
     classify_corpus_help(reply.exit, &stdout, &stderr)
 }
 
+fn corpus_supports_reconcile_indexes(s: &mut impl System, c: &Call) -> bool {
+    let bin = format!("{}/ont-pg-corpus", c.ont_dir);
+    let Ok(reply) = s.call(&bin, &args(&["help"]), &Value::Null, 10_000) else {
+        return false;
+    };
+    let stdout = String::from_utf8_lossy(&reply.stdout);
+    let stderr = if reply.stdout.is_empty() {
+        String::from_utf8_lossy(&reply.bytes)
+    } else {
+        std::borrow::Cow::Borrowed("")
+    };
+    reply.exit == Some(0)
+        && (stdout.contains("reconcile-indexes") || stderr.contains("reconcile-indexes"))
+}
+
+/// W18 (`M-1`, `MF-6c`, `S-1`, `S-7`): Run online `CONCURRENTLY` index
+/// reconciliation for one domain during `PgDdlStage::Activate`.
+/// Parent `ap` holds zero open PG connections or transactions while invoking
+/// the subprocess. `busy` / `build_invalid` warn and defer for the next
+/// deliver without rolling back binaries; `definition_mismatch` halts loudly.
+fn reconcile_domain_indexes(
+    s: &mut impl System,
+    c: &Call,
+    store_dir: &str,
+    spec: &PgDomainSpec,
+    has_cap: bool,
+) -> Step<Value> {
+    let skip_env = var(&c.env, "ONT_SKIP_ENGINE_INDEX_RECONCILE", "") == "1"
+        || c.r
+            .get("skip_engine_index_reconcile")
+            .and_then(Value::as_bool)
+            == Some(true);
+    if skip_env {
+        return Ok(json!({
+            "result": "skipped_by_env",
+            "opt_out": true,
+        }));
+    }
+    if !has_cap {
+        let _ = writeln!(
+            std::io::stderr(),
+            "ap-deliver: warning: domain={} lacks reconcile-indexes capability; skipping",
+            spec.domain
+        );
+        return Ok(json!({
+            "result": "skipped_no_capability",
+        }));
+    }
+    let Some((exit, raw_out)) =
+        run_ont_pg_raw(s, c, store_dir, spec, &["reconcile-indexes"], 330_000)
+    else {
+        return Err(No(
+            "pg_ddl_failed",
+            json!({"step": "reconcile-indexes", "domain": spec.domain, "why": "spawn_failed"}),
+        ));
+    };
+    let parsed: Value = serde_json::from_str(raw_out.lines().last().unwrap_or_default())
+        .unwrap_or_else(|_| json!({}));
+    if exit == Some(0) {
+        return Ok(parsed);
+    }
+    let code = parsed
+        .get("code")
+        .and_then(Value::as_str)
+        .unwrap_or("reconcile_failed");
+    let message = parsed
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if matches!(
+        code,
+        "engine_index_reconcile_busy" | "engine_index_build_invalid"
+    ) {
+        let _ = writeln!(
+            std::io::stderr(),
+            "ap-deliver: warning: domain={} engine index reconcile deferred ({code}): {message}",
+            spec.domain
+        );
+        return Ok(json!({
+            "result": "deferred",
+            "code": code,
+            "message": message,
+        }));
+    }
+    Err(No(
+        "pg_ddl_failed",
+        json!({
+            "step": "reconcile-indexes",
+            "domain": spec.domain,
+            "code": code,
+            "message": message,
+        }),
+    ))
+}
+
 fn verify_legacy_rollback_state(
     s: &mut impl System,
     c: &Call,
@@ -2520,11 +2651,20 @@ fn pg_ddl_step(s: &mut impl System, c: &mut Call, stage: PgDdlStage) -> Step<PgD
         return Ok(PgDdlOutcome::HeldLegacy);
     }
     let domains = pg_ddl_domains(s, c, &store_dir)?;
+    let ont_reconcile_cap =
+        stage == PgDdlStage::Activate && ont_supports_pg_reconcile_indexes(s, c);
     let mut results = Vec::new();
     let mut any_activated = false;
     let mut any_held = false;
     let mut work_expected_pack: Option<u64> = None;
     for spec in &domains {
+        let domain_reconcile_cap = if stage != PgDdlStage::Activate {
+            false
+        } else if spec.domain == "corpus" {
+            corpus_supports_reconcile_indexes(s, c)
+        } else {
+            ont_reconcile_cap
+        };
         if spec.domain == "corpus" {
             let mut cap = corpus_ddl_capability(s, c);
             if !matches!(cap, CorpusDdlCap::Ready)
@@ -2742,6 +2882,8 @@ fn pg_ddl_step(s: &mut impl System, c: &mut Call, stage: PgDdlStage) -> Step<PgD
                 }
                 let ref_json =
                     run_refresh_and_verify(s, c, &store_dir, spec, &manifest, Some(expected_pack))?;
+                let engine_indexes =
+                    reconcile_domain_indexes(s, c, &store_dir, spec, domain_reconcile_cap)?;
                 any_activated = true;
                 results.push(json!({
                     "domain": spec.domain,
@@ -2752,6 +2894,7 @@ fn pg_ddl_step(s: &mut impl System, c: &mut Call, stage: PgDdlStage) -> Step<PgD
                     "backup_manifest": manifest,
                     "backup_sha256": dump_sha,
                     "elapsed_ms": ref_json["elapsed_ms"],
+                    "engine_indexes": engine_indexes,
                 }));
                 continue;
             }
@@ -2772,12 +2915,18 @@ fn pg_ddl_step(s: &mut impl System, c: &mut Call, stage: PgDdlStage) -> Step<PgD
             })?;
             verify_legacy_rollback_state(s, c, &store_dir, spec, Some("operator"), true)?;
             any_held = true;
+            let engine_indexes = if stage == PgDdlStage::Activate {
+                reconcile_domain_indexes(s, c, &store_dir, spec, domain_reconcile_cap)?
+            } else {
+                Value::Null
+            };
             results.push(json!({
                 "domain": spec.domain,
                 "result": "held_legacy",
                 "phase": "rolled_back",
                 "mode": "rollback_resumed_operator",
                 "out": rb_out.lines().last(),
+                "engine_indexes": engine_indexes,
             }));
             continue;
         }
@@ -2787,12 +2936,15 @@ fn pg_ddl_step(s: &mut impl System, c: &mut Call, stage: PgDdlStage) -> Step<PgD
             if stage == PgDdlStage::PreSchema {
                 continue;
             }
+            let engine_indexes =
+                reconcile_domain_indexes(s, c, &store_dir, spec, domain_reconcile_cap)?;
             any_held = true;
             results.push(json!({
                 "domain": spec.domain,
                 "result": "held_legacy",
                 "phase": phase,
                 "rollback_reason": rollback_reason,
+                "engine_indexes": engine_indexes,
             }));
             continue;
         }
@@ -2836,6 +2988,8 @@ fn pg_ddl_step(s: &mut impl System, c: &mut Call, stage: PgDdlStage) -> Step<PgD
             }
             let ref_json =
                 run_refresh_and_verify(s, c, &store_dir, spec, &manifest, Some(expected_pack))?;
+            let engine_indexes =
+                reconcile_domain_indexes(s, c, &store_dir, spec, domain_reconcile_cap)?;
             any_activated = true;
             results.push(json!({
                 "domain": spec.domain,
@@ -2848,6 +3002,7 @@ fn pg_ddl_step(s: &mut impl System, c: &mut Call, stage: PgDdlStage) -> Step<PgD
                 "backup_manifest": manifest,
                 "backup_sha256": dump_sha,
                 "elapsed_ms": ref_json["elapsed_ms"],
+                "engine_indexes": engine_indexes,
             }));
             continue;
         }
@@ -2863,6 +3018,8 @@ fn pg_ddl_step(s: &mut impl System, c: &mut Call, stage: PgDdlStage) -> Step<PgD
                 ap_pg_backup_and_verify(s, c, spec.database, spec.pg_schema)?;
             let ref_json =
                 run_refresh_and_verify(s, c, &store_dir, spec, &manifest, Some(expected_pack))?;
+            let engine_indexes =
+                reconcile_domain_indexes(s, c, &store_dir, spec, domain_reconcile_cap)?;
             any_activated = true;
             results.push(json!({
                 "domain": spec.domain,
@@ -2874,6 +3031,7 @@ fn pg_ddl_step(s: &mut impl System, c: &mut Call, stage: PgDdlStage) -> Step<PgD
                 "backup_manifest": manifest,
                 "backup_sha256": dump_sha,
                 "elapsed_ms": ref_json["elapsed_ms"],
+                "engine_indexes": engine_indexes,
             }));
             continue;
         }
@@ -2884,18 +3042,25 @@ fn pg_ddl_step(s: &mut impl System, c: &mut Call, stage: PgDdlStage) -> Step<PgD
             continue;
         }
         if ok && phase == "active" && hot_pack_version == expected_pack {
+            // M-1: Unconditionally reconcile online engine indexes on EVERY
+            // Activate pass even when hot_fields ddl_digest is already current!
+            let engine_indexes =
+                reconcile_domain_indexes(s, c, &store_dir, spec, domain_reconcile_cap)?;
             results.push(json!({
                 "domain": spec.domain,
                 "result": "current",
                 "phase": phase,
                 "hot_pack_version": hot_pack_version,
                 "ddl_digest": chk["installed_ddl_digest"],
+                "engine_indexes": engine_indexes,
             }));
             continue;
         }
         let (manifest, dump_sha) = ap_pg_backup_and_verify(s, c, spec.database, spec.pg_schema)?;
         let ref_json =
             run_refresh_and_verify(s, c, &store_dir, spec, &manifest, Some(expected_pack))?;
+        let engine_indexes =
+            reconcile_domain_indexes(s, c, &store_dir, spec, domain_reconcile_cap)?;
         any_activated = true;
         results.push(json!({
             "domain": spec.domain,
@@ -2907,6 +3072,7 @@ fn pg_ddl_step(s: &mut impl System, c: &mut Call, stage: PgDdlStage) -> Step<PgD
             "backup_manifest": manifest,
             "backup_sha256": dump_sha,
             "elapsed_ms": ref_json["elapsed_ms"],
+            "engine_indexes": engine_indexes,
         }));
     }
     if stage == PgDdlStage::PreSchema {
@@ -6579,6 +6745,153 @@ mod pg_ddl_tests {
             classify_corpus_help(Some(2), "", "permission denied"),
             CorpusDdlCap::Failed
         ));
+    }
+
+    #[test]
+    fn wave18_current_domain_runs_reconcile_indexes_unconditionally() {
+        let r = json!({});
+        let mut c = fake_call(&r);
+        let mut s = FakePg {
+            has_pg_backend: true,
+            ont_help:
+                r#"{"commands":[{"command":"pg check-ddl"},{"command":"pg reconcile-indexes"}]}"#
+                    .into(),
+            responses: VecDeque::from([
+                ok_out(
+                    r#"{"status":"ok","ok":true,"phase":"active","hot_pack_version":2,"expected_hot_pack_version":2,"installed_ddl_digest":"dd","hold_auto_reactivate":false,"pack_upgrade_required":false,"pack_version_newer":false}"#,
+                ),
+                ok_out(
+                    r#"{"status":"ok","result":"already_valid","pg_schema":"work","warnings":[],"indexes":[{"name":"action_log_by_outcome_seq","result":"already_valid"}]}"#,
+                ),
+            ]),
+            calls: vec![],
+        };
+        let out = pg_ddl_step(&mut s, &mut c, PgDdlStage::Activate).expect("current ok");
+        assert_eq!(out, PgDdlOutcome::Current);
+        assert_eq!(c.rec["pg_ddl"]["domains"][0]["result"], "current");
+        assert_eq!(
+            c.rec["pg_ddl"]["domains"][0]["engine_indexes"]["result"],
+            "already_valid"
+        );
+        assert!(
+            s.calls
+                .iter()
+                .any(|(_, a)| a.first().map(String::as_str) == Some("pg")
+                    && a.get(1).map(String::as_str) == Some("reconcile-indexes")),
+            "M-1: must call pg reconcile-indexes even when ddl_digest is current: {:?}",
+            s.calls
+        );
+    }
+
+    #[test]
+    fn wave18_reconcile_indexes_capability_opt_out_and_error_semantics() {
+        // 1. Old binary lacking pg reconcile-indexes -> skipped_no_capability.
+        let r = json!({});
+        let mut c = fake_call(&r);
+        let mut s = FakePg {
+            has_pg_backend: true,
+            ont_help: r#"{"commands":[{"command":"pg check-ddl"}]}"#.into(),
+            responses: VecDeque::from([ok_out(
+                r#"{"status":"ok","ok":true,"phase":"active","hot_pack_version":2,"expected_hot_pack_version":2,"installed_ddl_digest":"dd","hold_auto_reactivate":false,"pack_upgrade_required":false,"pack_version_newer":false}"#,
+            )]),
+            calls: vec![],
+        };
+        let out = pg_ddl_step(&mut s, &mut c, PgDdlStage::Activate).expect("must not fail");
+        assert_eq!(out, PgDdlOutcome::Current);
+        assert_eq!(
+            c.rec["pg_ddl"]["domains"][0]["engine_indexes"]["result"],
+            "skipped_no_capability"
+        );
+
+        // 2. Opt-out via ONT_SKIP_ENGINE_INDEX_RECONCILE=1 -> skipped_by_env.
+        let r_opt = json!({});
+        let mut c_opt = fake_call(&r_opt);
+        c_opt
+            .env
+            .push(("ONT_SKIP_ENGINE_INDEX_RECONCILE".into(), "1".into()));
+        let mut s_opt = FakePg {
+            has_pg_backend: true,
+            ont_help:
+                r#"{"commands":[{"command":"pg check-ddl"},{"command":"pg reconcile-indexes"}]}"#
+                    .into(),
+            responses: VecDeque::from([ok_out(
+                r#"{"status":"ok","ok":true,"phase":"active","hot_pack_version":2,"expected_hot_pack_version":2,"installed_ddl_digest":"dd","hold_auto_reactivate":false,"pack_upgrade_required":false,"pack_version_newer":false}"#,
+            )]),
+            calls: vec![],
+        };
+        let out = pg_ddl_step(&mut s_opt, &mut c_opt, PgDdlStage::Activate).expect("opt out ok");
+        assert_eq!(out, PgDdlOutcome::Current);
+        assert_eq!(
+            c_opt.rec["pg_ddl"]["domains"][0]["engine_indexes"]["result"],
+            "skipped_by_env"
+        );
+        assert!(
+            !s_opt
+                .calls
+                .iter()
+                .any(|(_, a)| a.iter().any(|t| t == "reconcile-indexes"))
+        );
+
+        // 3. engine_index_reconcile_busy -> deferred (no deliver failure / rollback).
+        let r_busy = json!({});
+        let mut c_busy = fake_call(&r_busy);
+        let busy_body = r#"{"status":"refused","code":"engine_index_reconcile_busy","message":"snapshot active"}"#;
+        let mut s_busy = FakePg {
+            has_pg_backend: true,
+            ont_help:
+                r#"{"commands":[{"command":"pg check-ddl"},{"command":"pg reconcile-indexes"}]}"#
+                    .into(),
+            responses: VecDeque::from([
+                ok_out(
+                    r#"{"status":"ok","ok":true,"phase":"active","hot_pack_version":2,"expected_hot_pack_version":2,"installed_ddl_digest":"dd","hold_auto_reactivate":false,"pack_upgrade_required":false,"pack_version_newer":false}"#,
+                ),
+                Ok(Reply {
+                    success: false,
+                    exit: Some(2),
+                    bytes: busy_body.as_bytes().to_vec(),
+                    stdout: busy_body.as_bytes().to_vec(),
+                }),
+            ]),
+            calls: vec![],
+        };
+        let out = pg_ddl_step(&mut s_busy, &mut c_busy, PgDdlStage::Activate)
+            .expect("busy must warn & defer");
+        assert_eq!(out, PgDdlOutcome::Current);
+        assert_eq!(
+            c_busy.rec["pg_ddl"]["domains"][0]["engine_indexes"]["result"],
+            "deferred"
+        );
+        assert_eq!(
+            c_busy.rec["pg_ddl"]["domains"][0]["engine_indexes"]["code"],
+            "engine_index_reconcile_busy"
+        );
+
+        // 4. engine_index_definition_mismatch -> fail loud!
+        let r_mm = json!({});
+        let mut c_mm = fake_call(&r_mm);
+        let mm_body = r#"{"status":"refused","code":"engine_index_definition_mismatch","message":"wrong cols"}"#;
+        let mut s_mm = FakePg {
+            has_pg_backend: true,
+            ont_help:
+                r#"{"commands":[{"command":"pg check-ddl"},{"command":"pg reconcile-indexes"}]}"#
+                    .into(),
+            responses: VecDeque::from([
+                ok_out(
+                    r#"{"status":"ok","ok":true,"phase":"active","hot_pack_version":2,"expected_hot_pack_version":2,"installed_ddl_digest":"dd","hold_auto_reactivate":false,"pack_upgrade_required":false,"pack_version_newer":false}"#,
+                ),
+                Ok(Reply {
+                    success: false,
+                    exit: Some(2),
+                    bytes: mm_body.as_bytes().to_vec(),
+                    stdout: mm_body.as_bytes().to_vec(),
+                }),
+            ]),
+            calls: vec![],
+        };
+        let err = pg_ddl_step(&mut s_mm, &mut c_mm, PgDdlStage::Activate)
+            .expect_err("definition_mismatch must halt deliver");
+        assert_eq!(err.0, "pg_ddl_failed");
+        assert_eq!(err.1["code"], "engine_index_definition_mismatch");
     }
 
     struct SchemaFake {

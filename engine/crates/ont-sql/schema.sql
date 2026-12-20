@@ -91,3 +91,4 @@ CREATE TABLE fn_calls (
     OR (outcome='refused' AND code IS NOT NULL AND answer IS NULL AND answer_sha256 IS NULL))
 );
 CREATE INDEX IF NOT EXISTS fn_calls_by_call ON fn_calls(function, parameters_sha256, seq);
+CREATE INDEX IF NOT EXISTS action_log_by_outcome_seq ON action_log(outcome, seq DESC);

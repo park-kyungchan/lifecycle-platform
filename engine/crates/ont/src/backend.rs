@@ -129,6 +129,16 @@ impl Store {
         matches!(&self.backend, Backend::Pg(_))
     }
 
+    /// Return a `DdlTarget` for a configured PostgreSQL domain so CLI
+    /// post-commit hooks (`ont schema install`) can run online index
+    /// reconciliation on a separate direct connection outside any transaction.
+    pub(crate) fn domain_ddl_target(&self, domain: &str) -> Option<ont_pg::DdlTarget> {
+        match &self.backend {
+            Backend::Sql(_) => None,
+            Backend::Pg(p) => p.domain_ddl_target(domain),
+        }
+    }
+
     /// A command that writes files of the directory beside the domain files
     /// (`ont backup`, `ont scenario`) runs on SQLite only: on PostgreSQL it
     /// answers `store_failure` before any effect (`specs/ont/store-pg.md` R29, R40).

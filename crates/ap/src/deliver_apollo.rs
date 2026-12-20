@@ -527,6 +527,18 @@ fn summarize_check_ddl(parsed: &Value) -> Value {
         .get("pack_version_newer")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let skip_env = std::env::var("ONT_SKIP_ENGINE_INDEX_RECONCILE")
+        .ok()
+        .as_deref()
+        == Some("1");
+    let engine_indexes_ok = parsed.get("engine_indexes_ok").and_then(Value::as_bool);
+    let reconcile_step = if skip_env {
+        "skipped_by_env"
+    } else if engine_indexes_ok == Some(false) {
+        "reconcile_pending"
+    } else {
+        "always_on_activate"
+    };
     json!({
         "phase": phase,
         "ok": ok,
@@ -540,6 +552,9 @@ fn summarize_check_ddl(parsed: &Value) -> Value {
         "pack_version_newer": pack_version_newer,
         "installed_ddl_digest": parsed.get("installed_ddl_digest"),
         "expected_ddl_digest": parsed.get("expected_ddl_digest"),
+        "engine_indexes_ok": engine_indexes_ok,
+        "engine_indexes": parsed.get("engine_indexes"),
+        "engine_index_reconcile": reconcile_step,
     })
 }
 

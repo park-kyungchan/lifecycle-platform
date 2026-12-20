@@ -2,8 +2,8 @@
 //! backup trust verifier (`MF3-4`, `N4-6`, zero `unsafe`, zero new crates).
 use crate::{Answer, Failure, Refusal};
 use ont_pg::{
-    CheckOptions, DdlError, DdlTarget, PgConfig, RefreshOptions, RollbackOptions, RollbackReason,
-    check_ddl, refresh_ddl, rollback_ddl,
+    CheckOptions, DdlError, DdlTarget, PgConfig, ReconcileOptions, RefreshOptions, RollbackOptions,
+    RollbackReason, check_ddl, reconcile_engine_indexes_online, refresh_ddl, rollback_ddl,
 };
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -236,6 +236,21 @@ pub(crate) fn run_rollback(args: &PgDdlArgs) -> Result<Answer, Failure> {
     let mut results = Vec::new();
     for t in &targets {
         results.push(rollback_ddl(t, &opts, backup.as_ref()).map_err(ddl_failure)?);
+    }
+    let payload = if results.len() == 1 {
+        results.pop().unwrap_or(Value::Null)
+    } else {
+        json!({ "status": "ok", "domains": results })
+    };
+    Ok(Answer::Plain(payload))
+}
+
+pub(crate) fn run_reconcile_indexes(args: &PgDdlArgs) -> Result<Answer, Failure> {
+    let targets = resolve_targets(args)?;
+    let opts = ReconcileOptions::from_env();
+    let mut results = Vec::new();
+    for t in &targets {
+        results.push(reconcile_engine_indexes_online(t, opts).map_err(ddl_failure)?);
     }
     let payload = if results.len() == 1 {
         results.pop().unwrap_or(Value::Null)

@@ -228,7 +228,7 @@ fn refusal() -> Refusal {
     }
 }
 
-fn checked(name: &str) -> Result<&str, Refusal> {
+pub(crate) fn checked(name: &str) -> Result<&str, Refusal> {
     if valid_name(name) {
         Ok(name)
     } else {

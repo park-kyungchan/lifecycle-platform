@@ -409,7 +409,7 @@ fn reads_request(cli: &Cli, command: crate::usage::Command) -> bool {
         | ActionApply | ActionBatch | Scenario | Fn => true,
         Render => cli.render_options.is_empty() && cli.render_args.is_empty(),
         SchemaCheck | SchemaInstall | SchemaPlan | SchemaGen | Backup | Index | Mcp | Serve
-        | PgCheckDdl | PgRefreshDdl | PgRollbackDdl => false,
+        | PgCheckDdl | PgRefreshDdl | PgRollbackDdl | PgReconcileIndexes => false,
     }
 }
 
@@ -734,6 +734,7 @@ fn dispatch_command(
         PgCheckDdl => return crate::pg_ddl::run_check(&cli.pg_ddl),
         PgRefreshDdl => return crate::pg_ddl::run_refresh(&cli.pg_ddl),
         PgRollbackDdl => return crate::pg_ddl::run_rollback(&cli.pg_ddl),
+        PgReconcileIndexes => return crate::pg_ddl::run_reconcile_indexes(&cli.pg_ddl),
         // `run` answers these three before `dispatch`.
         SchemaGen | Mcp | Serve => return Err(invalid_argument("command").into()),
     };
