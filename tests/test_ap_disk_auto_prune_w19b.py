@@ -285,6 +285,10 @@ class TestWave19BAutoPrune(unittest.TestCase):
         self.assertTrue(f.exists())
 
     def test_unlink_verified_file_deletes_clean_file_ignoring_own_ffd(self):
+        # R7: use scratch AP_ARCHIVE_PROC so non-root CI runners never hit EACCES on /proc/<root-pid>/fd.
+        proc_dir = self.root / "proc"
+        (proc_dir / str(os.getpid()) / "fd").mkdir(parents=True)
+        os.environ["AP_ARCHIVE_PROC"] = str(proc_dir)
         f = self.root / "clean.bin"
         payload = b"clean-bytes-123"
         f.write_bytes(payload)
