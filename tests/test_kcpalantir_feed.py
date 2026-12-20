@@ -294,7 +294,8 @@ class KcPalantirFeedPg17Test(unittest.TestCase):
               ('a1', 'close_finding', 'work', 'work', 1, '{{}}', {now_epoch - 60}, '{{}}', '{{}}', '[]', 'applied', NULL, 12),
               ('a2', 'dismiss_finding', 'work', 'work', 1, '{{}}', {now_epoch - 120}, '{{}}', '{{}}', '[]', 'applied', NULL, 24),
               ('a3', 'reopen_finding', 'work', 'work', 1, '{{}}', {now_epoch - 180}, '{{}}', '{{}}', '[]', 'applied', NULL, 36),
-              (NULL, 'record_check_run', 'work', 'work', 1, '{{}}', {now_epoch - 30}, '{{}}', '{{}}', '[]', 'refused', 'req_reused', 8);
+              (NULL, 'record_check_run', 'work', 'work', 1, '{{}}', {now_epoch - 30}, '{{}}', '{{}}', '[]', 'refused', 'request_id_reused', 8);
+            ANALYZE work.action_log;
             """,
         )
 
@@ -349,6 +350,8 @@ class KcPalantirFeedPg17Test(unittest.TestCase):
         self.assertEqual(snap["active_leads"], 1)
         self.assertEqual(snap["rules_synced_rows"], 1)
         self.assertEqual(snap["finding_resurrection_14d"], {"resurrected_count": 1, "closed_count": 2, "rate_pct": 50.0})
+        self.assertEqual(snap["action_log_1h"]["req_reused"], 1)
+        self.assertEqual(snap["action_log_6h"]["req_reused"], 1)
 
         # Ensure private fields are stripped from quota_routes.
         self.assertEqual(snap["top_pool_provider"], "agy")
