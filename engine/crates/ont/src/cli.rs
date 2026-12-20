@@ -154,7 +154,11 @@ fn parse_args(args: &[String]) -> Result<Cli, Refusal> {
                 cli.store_given = true;
             }
             "--sql-store" => {
-                let p = PathBuf::from(it.next().ok_or_else(|| invalid_argument("--sql-store"))?);
+                let v = it.next().ok_or_else(|| invalid_argument("--sql-store"))?;
+                if v.starts_with("--") {
+                    return Err(invalid_argument("--sql-store"));
+                }
+                let p = PathBuf::from(v);
                 cli.pg_ddl.sql_store = Some(p.clone());
                 cli.sql_store = Some(p);
             }
