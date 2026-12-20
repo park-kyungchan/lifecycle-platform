@@ -56,7 +56,7 @@ jobs:
           fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/pull/{0}/merge', inputs.pull_request) || github.event_name == 'pull_request' && format('refs/pull/{0}/merge', github.event.pull_request.number) || github.sha }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/pull/{0}/merge', inputs.pull_request) || github.sha }}
           fetch-depth: 2
           persist-credentials: false
       - name: Check whether the pull request has conflicts
@@ -403,6 +403,10 @@ jobs:
           set -euo pipefail
           python3 -I -B ci/check-schema-use.py
           base_sha="${BASE_SHA:-}"
+          if [ -z "$base_sha" ] && [ "${GITHUB_EVENT_NAME:-}" != schedule ]; then
+            echo "base_sha_missing@.github/workflows/rust.yml: BASE_SHA required for event '${GITHUB_EVENT_NAME:-unknown}'" >&2
+            exit 1
+          fi
           if [ -n "$base_sha" ]; then
             if ! [[ "$base_sha" =~ ^[0-9a-f]{40}$ ]]; then
               echo "base_sha_invalid@.github/workflows/rust.yml: invalid BASE_SHA '$base_sha'" >&2

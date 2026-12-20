@@ -1120,12 +1120,18 @@ class WorkflowDraftAndScopeTest(unittest.TestCase):
                     self.assertIn("run_rust=true", gh)
                     self.assertIn("engine_changed=true", gh)
 
-            # R3-MF-2: unreadable zero/missing push BASE_SHA fails closed (exit 1).
+            # R3-MF-2: unreadable zero/missing push BASE_SHA fails closed (exit 1) using deterministic failing gh stub.
+            fail_bin = root / "fail_bin"
+            fail_bin.mkdir()
+            fail_gh = fail_bin / "gh"
+            fail_gh.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            fail_gh.chmod(0o755)
             for label, b_sha in (("zero_base", "0" * 40), ("missing_base", "1" * 40)):
                 with self.subTest(fail_closed=label):
                     gh_out = root / "gh.out"
                     env = dict(
                         git_env,
+                        PATH=f"{fail_bin}:{git_env['PATH']}",
                         BASE_SHA=b_sha,
                         HEAD_SHA=c_doc,
                         GITHUB_EVENT_NAME="push",
@@ -1259,11 +1265,7 @@ class WorkflowMarkedRunTest(unittest.TestCase):
                     self.assertEqual(gha_eval(depth, ctx_for("schedule")), 2)
                     if name == "scope":
                         self.assertEqual(gha_eval(ref, ctx_for("workflow_dispatch", pr="42")), "refs/pull/42/merge")
-                        self.assertEqual(
-                            gha_eval(ref, dict(ctx_for("pull_request", draft=False), **{"github.event.pull_request.number": "42"})),
-                            "refs/pull/42/merge",
-                        )
-                        for ctx in (ctx_for("push", sha=pin), ctx_for("schedule", sha=pin)):
+                        for ctx in (ctx_for("pull_request", draft=False, sha=pin), ctx_for("push", sha=pin), ctx_for("schedule", sha=pin)):
                             self.assertEqual(gha_eval(ref, ctx), pin)
                         continue
                     # later jobs: exactly the commit scope pinned, whatever the event, then verified

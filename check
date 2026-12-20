@@ -391,7 +391,7 @@ if not re.fullmatch(r"[0-9a-f]{32}", nonce):
     fail("pg_test_config_invalid", "ONT_PG_TEST_NONCE must be 32 lowercase hex chars")
 
 meta_path = os.path.join(runner_temp, "ont-pg-ci-provisioner.meta")
-flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
 try:
     fd = os.open(meta_path, flags)
 except OSError as exc:
@@ -402,9 +402,21 @@ try:
         fail("pg_test_ci_provenance_failed", "provisioner metadata is not a regular file")
     if st.st_uid != os.geteuid():
         fail("pg_test_ci_provenance_failed", "provisioner metadata owner mismatch")
-    if (st.st_mode & 0o777) != 0o600:
-        fail("pg_test_ci_provenance_failed", f"provisioner metadata mode must be 0600, got {oct(st.st_mode & 0o777)}")
-    raw = os.read(fd, 8192).decode("utf-8", "strict")
+    if stat.S_IMODE(st.st_mode) != 0o600:
+        fail("pg_test_ci_provenance_failed", f"provisioner metadata mode must be 0600, got {oct(stat.S_IMODE(st.st_mode))}")
+    if st.st_size > 8192:
+        fail("pg_test_ci_provenance_failed", f"provisioner metadata exceeds 8192 bytes ({st.st_size})")
+    chunks = []
+    total = 0
+    while True:
+        chunk = os.read(fd, 4096)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > 8192:
+            fail("pg_test_ci_provenance_failed", "provisioner metadata exceeds 8192 bytes")
+        chunks.append(chunk)
+    raw = b"".join(chunks).decode("utf-8", "strict")
 except (OSError, UnicodeDecodeError) as exc:
     fail("pg_test_ci_provenance_failed", f"provisioner metadata unreadable: {exc}")
 finally:

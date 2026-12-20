@@ -128,16 +128,28 @@ def _validate_ci_pg_env() -> tuple[str, str]:
         raise AssertionError("pg_test_ci_provenance_failed: RUNNER_TEMP must be a UID-owned directory")
 
     meta_path = os.path.join(runner_temp, "ont-pg-ci-provisioner.meta")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(meta_path, flags)
     except OSError as exc:
         raise AssertionError(f"pg_test_ci_provenance_failed: cannot open metadata {meta_path}: {exc}") from exc
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or (st.st_mode & 0o777) != 0o600:
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) != 0o600:
             raise AssertionError("pg_test_ci_provenance_failed: metadata must be UID-owned regular mode-0600 file")
-        raw = os.read(fd, 8192).decode("utf-8", "strict")
+        if st.st_size > 8192:
+            raise AssertionError(f"pg_test_ci_provenance_failed: metadata exceeds 8192 bytes ({st.st_size})")
+        chunks = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > 8192:
+                raise AssertionError("pg_test_ci_provenance_failed: metadata exceeds 8192 bytes")
+            chunks.append(chunk)
+        raw = b"".join(chunks).decode("utf-8", "strict")
     except (OSError, UnicodeDecodeError) as exc:
         raise AssertionError(f"pg_test_ci_provenance_failed: metadata unreadable: {exc}") from exc
     finally:

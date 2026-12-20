@@ -198,6 +198,8 @@ class CheckPgModesTest(unittest.TestCase):
                 ("mismatched_run_id", {"GITHUB_RUN_ID": "99999"}, base_meta, 0o600, "t|f", "pg_test_ci_provenance_failed"),
                 ("mismatched_job", {"GITHUB_JOB": "other"}, base_meta, 0o600, "t|f", "pg_test_ci_provenance_failed"),
                 ("bad_meta_mode", {}, base_meta, 0o644, "t|f", "pg_test_ci_provenance_failed"),
+                ("setuid_meta_mode", {}, base_meta, 0o4600, "t|f", "pg_test_ci_provenance_failed"),
+                ("oversized_meta", {}, {**base_meta, "pad": "x" * 9000}, 0o600, "t|f", "exceeds 8192"),
                 ("dsn_set", {"ONT_PG_TEST_DSN": "postgresql://127.0.0.1/x"}, base_meta, 0o600, "t|f", "pg_test_dsn_unsupported"),
                 ("uri_db", {"ONT_PG_TEST_DB": "postgresql://127.0.0.1/postgres"}, base_meta, 0o600, "t|f", "pg_test_config_invalid"),
                 ("kw_db", {"ONT_PG_TEST_DB": "host=127.0.0.1"}, base_meta, 0o600, "t|f", "pg_test_config_invalid"),
@@ -544,6 +546,131 @@ class SeamEliminationWorkflowTest(unittest.TestCase):
                         capture_output=True,
                     ).returncode
                     self.assertNotEqual(rc, 0)
+
+    def test_m3_gate3_dispatch_pr_body_fetch_and_failure(self) -> None:
+        py_steps = {s.get("name"): s for s in self.wf["jobs"]["python"]["steps"]}
+        script = py_steps["Ontology Gates 1-3 (fail-closed)"]["run"]
+        with tempfile.TemporaryDirectory(prefix="w21-m3.") as td:
+            root = Path(td)
+            repo = root / "repo"
+            bin_dir = root / "bin"
+            (repo / "ci").mkdir(parents=True)
+            (repo / "ontology").mkdir()
+            bin_dir.mkdir()
+            git_env = {"PATH": f"{bin_dir}:{os.environ['PATH']}", "HOME": str(root), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
+
+            def git(*args: str):
+                return subprocess.run(["git", *args], cwd=repo, env=git_env, check=True, capture_output=True, text=True).stdout.strip()
+
+            git("init", "-q", "-b", "main")
+            for stub in (
+                "check-schema-use.py",
+                "check-schema-design.py",
+                "check-schema-downgrade.py",
+                "check-schema-criteria.py",
+                "check-policy-model-lists.py",
+            ):
+                (repo / "ci" / stub).write_text("import sys; sys.exit(0)\n", encoding="utf-8")
+            (repo / "ci" / "check-ontology-pr.py").write_text(
+                "import os, sys\nprint('PR_BODY_SEEN=' + os.environ.get('PR_BODY', ''))\nsys.exit(0)\n",
+                encoding="utf-8",
+            )
+            (repo / "ontology" / "work.schema.json").write_text("{}\n", encoding="utf-8")
+            git("add", ".")
+            git("-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+            (repo / "ontology" / "work.schema.json").write_text('{"v":2}\n', encoding="utf-8")
+            git("-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qam", "change")
+
+            gh = bin_dir / "gh"
+            gh.write_text('#!/bin/sh\nif [ "$FAKE_GH_FAIL" = "1" ]; then exit 1; fi\nprintf "mock-pr-body\\n"\n', encoding="utf-8")
+            gh.chmod(0o755)
+
+            # Empty BASE_SHA on workflow_dispatch must fail closed (H1).
+            cp_empty = subprocess.run(
+                ["bash", "-c", script],
+                cwd=repo,
+                env=dict(git_env, GITHUB_EVENT_NAME="workflow_dispatch", BASE_SHA="", INPUT_PULL_REQUEST="9", GITHUB_REPOSITORY="o/r", FAKE_GH_FAIL="0"),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(cp_empty.returncode, 1)
+            self.assertIn("base_sha_missing@", cp_empty.stderr)
+
+            # Successful PR body fetch invokes check-ontology-pr.py with fetched body.
+            cp_ok = subprocess.run(
+                ["bash", "-c", script],
+                cwd=repo,
+                env=dict(git_env, GITHUB_EVENT_NAME="workflow_dispatch", BASE_SHA=base, INPUT_PULL_REQUEST="9", GITHUB_REPOSITORY="o/r", FAKE_GH_FAIL="0"),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(cp_ok.returncode, 0, cp_ok.stderr)
+            self.assertIn("PR_BODY_SEEN=mock-pr-body", cp_ok.stdout)
+
+            # Failed PR body fetch exits 1 with pr_body_unread@.
+            cp_fail = subprocess.run(
+                ["bash", "-c", script],
+                cwd=repo,
+                env=dict(git_env, GITHUB_EVENT_NAME="workflow_dispatch", BASE_SHA=base, INPUT_PULL_REQUEST="9", GITHUB_REPOSITORY="o/r", FAKE_GH_FAIL="1"),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(cp_fail.returncode, 1)
+            self.assertIn("pr_body_unread@", cp_fail.stderr)
+
+    def test_sf2_dual_concurrent_default_jobs4_tmpdir_isolation(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="w21-sf2.") as td:
+            root = Path(td)
+            tmp_base = root / "tmp"
+            tmp_base.mkdir()
+            repo = root / "repo"
+            for d in ("ci", "scripts", "tests", "github", "host/scripts"):
+                (repo / d).mkdir(parents=True)
+            shutil.copy2(CHECK, repo / "check")
+            (repo / "ci" / "quarantine.py").write_text("", encoding="utf-8")
+            log_file = root / "invocations.log"
+            stub = f"""import fcntl, json, os, sys, time
+rec = {{"run": os.environ["RUN_ID"], "tmpdir": os.environ.get("TMPDIR", ""), "pid": os.getpid(), "ts": time.monotonic()}}
+with open({str(log_file)!r}, "a", encoding="utf-8") as f:
+    fcntl.flock(f, fcntl.LOCK_EX)
+    f.write(json.dumps(rec) + "\\n")
+time.sleep(0.25)
+"""
+            for name in ("check-content", "check-host", "check-policy-model-lists", "check-map", "check-spec-trace", "check-citations", "check-schema-use", "check-schema-design", "skips"):
+                (repo / "ci" / f"{name}.py").write_text(stub, encoding="utf-8")
+            (repo / "scripts" / "test-ap-adhoc-run.py").write_text(stub, encoding="utf-8")
+            (repo / "tests" / "test_a.py").write_text(
+                stub + "\nimport unittest\nclass T(unittest.TestCase):\n    def test_ok(self): pass\n",
+                encoding="utf-8",
+            )
+            (repo / "github" / "test_gh.py").write_text(
+                stub + "\nimport unittest\nclass T(unittest.TestCase):\n    def test_ok(self): pass\n",
+                encoding="utf-8",
+            )
+            (repo / "ci" / "test_ci.py").write_text(
+                stub + "\nimport unittest\nclass T(unittest.TestCase):\n    def test_ok(self): pass\n",
+                encoding="utf-8",
+            )
+            env_a = _clean_env(TMPDIR=str(tmp_base), RUN_ID="A")
+            env_b = _clean_env(TMPDIR=str(tmp_base), RUN_ID="B")
+            p_a = subprocess.Popen(["bash", str(repo / "check"), "python"], cwd=repo, env=env_a, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            p_b = subprocess.Popen(["bash", str(repo / "check"), "python"], cwd=repo, env=env_b, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            out_a, err_a = p_a.communicate(timeout=60)
+            out_b, err_b = p_b.communicate(timeout=60)
+            self.assertEqual(p_a.returncode, 0, out_a + err_a)
+            self.assertEqual(p_b.returncode, 0, out_b + err_b)
+            rows = [json.loads(ln) for ln in log_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            tmpdirs = [r["tmpdir"] for r in rows]
+            self.assertEqual(len(tmpdirs), len(set(tmpdirs)), "every step across both runs must have a unique TMPDIR")
+            roots_a = {str(Path(r["tmpdir"]).parent) for r in rows if r["run"] == "A"}
+            roots_b = {str(Path(r["tmpdir"]).parent) for r in rows if r["run"] == "B"}
+            self.assertEqual(len(roots_a), 1)
+            self.assertEqual(len(roots_b), 1)
+            self.assertNotEqual(roots_a, roots_b)
+            # Zero leftover ap-check-python.* directories after both exit.
+            leftovers = [p.name for p in tmp_base.iterdir() if p.name.startswith("ap-check-python.")]
+            self.assertEqual(leftovers, [])
 
 
 if __name__ == "__main__":
