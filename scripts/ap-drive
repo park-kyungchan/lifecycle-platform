@@ -27,15 +27,17 @@ from pathlib import Path
 
 DRIVE_MCP_URL = "https://drivemcp.googleapis.com/mcp/v1"
 NOTEBOOK_MCP_URL = "https://notebook.googleapis.com/mcp"
-DEFAULT_POLICY_PATH = "/etc/agent-platform/policy.json"
+DEFAULT_POLICY_FILE = "/etc/agent-platform/policy.json"
 
 
 def configured_agy_homes(policy_path=None):
     """Return realpaths of exact AGY account homes configured in policy.json."""
-    path = Path(policy_path or os.environ.get("AP_POLICY_PATH") or DEFAULT_POLICY_PATH)
+    path = Path(policy_path or os.environ.get("AP_POLICY_FILE") or DEFAULT_POLICY_FILE)
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError, ValueError):
+        return frozenset()
+    if not isinstance(data, dict):
         return frozenset()
     accounts = data.get("accounts")
     if not isinstance(accounts, dict):

@@ -129,7 +129,7 @@ synth_agy="$tmp/synthetic/.agy-accounts/a"
 mkdir -p "$synth_agy"
 policy_json="$tmp/policy.json"
 printf '{"accounts":{"agy":["%s/real-agy"]}}\n' "$tmp" > "$policy_json"
-synth_status=$(HOME="$synth_agy" AP_POLICY_PATH="$policy_json" PATH="$fake_bin:$PATH" "$ap_drive" status --json)
+synth_status=$(HOME="$synth_agy" AP_POLICY_FILE="$policy_json" PATH="$fake_bin:$PATH" "$ap_drive" status --json)
 python3 -I -B - "$synth_status" "$synth_agy" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])

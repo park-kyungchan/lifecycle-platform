@@ -2,8 +2,10 @@
 """Unit and loopback integration tests for scripts/ap-google-mcp-proxy and scripts/ap-drive."""
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
+import select
 import subprocess
 import sys
 import tempfile
@@ -46,6 +48,11 @@ class TestUrlAllowlist(unittest.TestCase):
             "https://googleapis.com.evil.example/mcp",
             "https://evil-googleapis.com/mcp",
             "https://googleapis.com/mcp",
+            "https://storage.googleapis.com/mcp",
+            "https://notebook.googleapis.com/mcp/../other",
+            "https://notebook.googleapis.com/mcp/extra",
+            "https://notebook.googleapis.com/mcp?foo=bar",
+            "https://drivemcp.googleapis.com/mcp/v2",
             "https://a.b.googleapis.com/mcp",
             "https://user:pass@notebook.googleapis.com/mcp",
             "https://notebook.googleapis.com:8443/mcp",
@@ -116,7 +123,7 @@ class TestGcloudHardeningAndHomePromotion(unittest.TestCase):
         self.assertEqual(captured["env"]["CLOUDSDK_CORE_DISABLE_FILE_LOGGING"], "true")
         self.assertEqual(captured["env"]["CLOUDSDK_CORE_VERBOSITY"], "none")
 
-    def test_exact_configured_agy_home_promotion_only(self):
+    def test_exact_configured_agy_home_promotion_and_ap_policy_file(self):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             host_root = tmp / "host-root"
@@ -140,58 +147,82 @@ class TestGcloudHardeningAndHomePromotion(unittest.TestCase):
             # 1. Synthetic path with /.agy-accounts/ substring must NOT promote.
             with mock.patch.dict(
                 os.environ,
-                {"HOME": str(synthetic_agy), "GOOGLE_APPLICATION_CREDENTIALS": ""},
+                {
+                    "HOME": str(synthetic_agy),
+                    "GOOGLE_APPLICATION_CREDENTIALS": "",
+                    "AP_POLICY_FILE": str(policy_file),
+                },
                 clear=False,
             ):
-                p_env = proxy_mod.gcloud_env(policy_path=str(policy_file), host_root=str(host_root))
+                p_env = proxy_mod.gcloud_env(host_root=str(host_root))
                 self.assertEqual(p_env["HOME"], str(synthetic_agy))
-                d_home = drive_mod.resolve_host_home(
-                    synthetic_agy, policy_path=str(policy_file), host_root=str(host_root)
-                )
+                d_home = drive_mod.resolve_host_home(synthetic_agy, host_root=str(host_root))
                 self.assertEqual(str(d_home), str(synthetic_agy))
 
-            # 2. Exact configured AGY home (and symlink to it) DOES promote.
+            # 2. Exact configured AGY home (and symlink to it) DOES promote via AP_POLICY_FILE.
             for candidate in (allowed_agy, symlink_agy):
                 with mock.patch.dict(
                     os.environ,
-                    {"HOME": str(candidate), "GOOGLE_APPLICATION_CREDENTIALS": ""},
+                    {
+                        "HOME": str(candidate),
+                        "GOOGLE_APPLICATION_CREDENTIALS": "",
+                        "AP_POLICY_FILE": str(policy_file),
+                    },
                     clear=False,
                 ):
-                    p_env = proxy_mod.gcloud_env(policy_path=str(policy_file), host_root=str(host_root))
+                    p_env = proxy_mod.gcloud_env(host_root=str(host_root))
                     self.assertEqual(p_env["HOME"], str(host_root))
-                    d_home = drive_mod.resolve_host_home(
-                        candidate, policy_path=str(policy_file), host_root=str(host_root)
-                    )
+                    d_home = drive_mod.resolve_host_home(candidate, host_root=str(host_root))
                     self.assertEqual(str(d_home), str(host_root))
 
-            # 3. Missing policy file fails closed (no promotion).
-            missing_policy = str(tmp / "missing-policy.json")
-            with mock.patch.dict(
-                os.environ,
-                {"HOME": str(allowed_agy), "GOOGLE_APPLICATION_CREDENTIALS": ""},
-                clear=False,
-            ):
-                p_env = proxy_mod.gcloud_env(policy_path=missing_policy, host_root=str(host_root))
-                self.assertEqual(p_env["HOME"], str(allowed_agy))
-                d_home = drive_mod.resolve_host_home(
-                    allowed_agy, policy_path=missing_policy, host_root=str(host_root)
-                )
-                self.assertEqual(str(d_home), str(allowed_agy))
+            # 3. Missing policy file or JSON-array policy fails closed without AttributeError.
+            array_policy = tmp / "array-policy.json"
+            array_policy.write_text("[]", encoding="utf-8")
+            for bad_policy in (str(tmp / "missing-policy.json"), str(array_policy)):
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "HOME": str(allowed_agy),
+                        "GOOGLE_APPLICATION_CREDENTIALS": "",
+                        "AP_POLICY_FILE": bad_policy,
+                    },
+                    clear=False,
+                ):
+                    p_env = proxy_mod.gcloud_env(host_root=str(host_root))
+                    self.assertEqual(p_env["HOME"], str(allowed_agy))
+                    d_home = drive_mod.resolve_host_home(allowed_agy, host_root=str(host_root))
+                    self.assertEqual(str(d_home), str(allowed_agy))
 
-    def test_billing_project_resolution_precedence(self):
+    def test_billing_project_resolution_precedence_and_cloudsdk_config(self):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             adc_path = tmp / "adc.json"
             adc_path.write_text(json.dumps({"quota_project_id": "proj-from-adc"}), encoding="utf-8")
+            cfg_dir = tmp / "custom-gcloud"
+            cfg_dir.mkdir()
+            (cfg_dir / "application_default_credentials.json").write_text(
+                json.dumps({"quota_project_id": "proj-from-cloudsdk-config"}), encoding="utf-8"
+            )
             base_env = {
                 "AP_GOOGLE_BILLING_PROJECT": "",
                 "AP_GOOGLE_MCP_PROJECT": "",
                 "CLOUDSDK_CORE_PROJECT": "",
+                "CLOUDSDK_CONFIG": "",
                 "GOOGLE_APPLICATION_CREDENTIALS": str(adc_path),
             }
             with mock.patch.dict(os.environ, base_env, clear=False):
                 self.assertEqual(proxy_mod.resolve_billing_project("proj-cli"), "proj-cli")
                 self.assertEqual(proxy_mod.resolve_billing_project(""), "proj-from-adc")
+            with mock.patch.dict(
+                os.environ,
+                {
+                    **base_env,
+                    "GOOGLE_APPLICATION_CREDENTIALS": "",
+                    "CLOUDSDK_CONFIG": str(cfg_dir),
+                },
+                clear=False,
+            ):
+                self.assertEqual(proxy_mod.resolve_billing_project(""), "proj-from-cloudsdk-config")
             with mock.patch.dict(
                 os.environ, {**base_env, "CLOUDSDK_CORE_PROJECT": "proj-gcloud"}, clear=False
             ):
@@ -297,12 +328,10 @@ class TestProxyProtocolAndSecurity(unittest.TestCase):
         self.assertEqual(secondary_hits, [], "redirect target must never be contacted")
         self.assertNotIn("SUPER_SECRET_REDIR_TOKEN", proc.stdout)
         self.assertNotIn("SUPER_SECRET_REDIR_TOKEN", proc.stderr)
-        out = [json.loads(line) for line in proc.stdout.strip().splitlines()]
-        self.assertEqual(len(out), 2)
-        self.assertEqual(out[0]["id"], 1)
-        self.assertEqual(out[0]["error"]["code"], -32005)
-        self.assertEqual(out[1]["id"], 2)
+        out = {item["id"]: item for item in (json.loads(line) for line in proc.stdout.strip().splitlines())}
+        self.assertEqual(set(out.keys()), {1, 2})
         self.assertEqual(out[1]["error"]["code"], -32005)
+        self.assertEqual(out[2]["error"]["code"], -32005)
 
     def test_token_reflection_blocked_in_json_sse_and_after_rotation(self):
         class ReflectHandler(BaseHTTPRequestHandler):
@@ -338,7 +367,7 @@ class TestProxyProtocolAndSecurity(unittest.TestCase):
                     self.end_headers()
                     self.wfile.write(body)
 
-        srv = HTTPServer(("127.0.0.1", 0), ReflectHandler)
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), ReflectHandler)
         port = srv.server_address[1]
         threading.Thread(target=srv.serve_forever, daemon=True).start()
 
@@ -376,14 +405,15 @@ class TestProxyProtocolAndSecurity(unittest.TestCase):
         for secret in ("TOK_OLD_AAA", "TOK_NEW_BBB"):
             self.assertNotIn(secret, proc.stdout)
             self.assertNotIn(secret, proc.stderr)
-        out = [json.loads(line) for line in proc.stdout.strip().splitlines()]
-        self.assertEqual(len(out), 3)
-        for idx, item in enumerate(out, start=1):
-            self.assertEqual(item["id"], idx)
-            self.assertEqual(item["error"]["code"], -32006)
+        out = {item["id"]: item for item in (json.loads(line) for line in proc.stdout.strip().splitlines())}
+        self.assertEqual(set(out.keys()), {1, 2, 3})
+        for idx in (1, 2, 3):
+            self.assertEqual(out[idx]["error"]["code"], -32006)
 
-    def test_sse_multiline_framing_and_incremental_streaming(self):
+    def test_sse_multiline_framing_incremental_streaming_and_concurrent_client_response(self):
         gate = threading.Event()
+        client_resp_received = threading.Event()
+        client_resp_payload = {}
 
         class StreamHandler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
@@ -393,7 +423,16 @@ class TestProxyProtocolAndSecurity(unittest.TestCase):
 
             def do_POST(self):
                 msg = json.loads(self.rfile.read(int(self.headers["Content-Length"])).decode())
-                if msg["method"] == "multiline":
+                if "method" not in msg and msg.get("id") == "srv-req-1":
+                    client_resp_payload["result"] = msg.get("result")
+                    self.send_response(202)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    client_resp_received.set()
+                    return
+
+                m = msg.get("method")
+                if m == "multiline":
                     pretty = json.dumps(
                         {"jsonrpc": "2.0", "id": msg["id"], "result": {"text": "line1\nline2"}},
                         indent=2,
@@ -405,17 +444,31 @@ class TestProxyProtocolAndSecurity(unittest.TestCase):
                     self.send_header("Content-Length", str(len(data)))
                     self.end_headers()
                     self.wfile.write(data)
-                elif msg["method"] == "stream_two":
+                elif m == "stream_two":
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")
                     self.send_header("Connection", "close")
                     self.end_headers()
-                    ev1 = json.dumps({"jsonrpc": "2.0", "id": 10, "result": {"chunk": 1}})
+                    ev1 = json.dumps({"jsonrpc": "2.0", "method": "notifications/progress", "params": {"p": 1}})
                     self.wfile.write(f"data: {ev1}\n\n".encode())
                     self.wfile.flush()
-                    gate.wait(timeout=10)
-                    ev2 = json.dumps({"jsonrpc": "2.0", "id": 11, "result": {"chunk": 2}})
+                    if not gate.wait(timeout=10):
+                        return
+                    ev2 = json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"chunk": 2}})
                     self.wfile.write(f"data: {ev2}\n\n".encode())
+                    self.wfile.flush()
+                elif m == "server_asks_client":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    sreq = json.dumps({"jsonrpc": "2.0", "id": "srv-req-1", "method": "sampling/createMessage"})
+                    self.wfile.write(f"data: {sreq}\n\n".encode())
+                    self.wfile.flush()
+                    if not client_resp_received.wait(timeout=10):
+                        return
+                    final = json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"got": client_resp_payload["result"]}})
+                    self.wfile.write(f"data: {final}\n\n".encode())
                     self.wfile.flush()
 
         srv = ThreadingHTTPServer(("127.0.0.1", 0), StreamHandler)
@@ -444,38 +497,72 @@ class TestProxyProtocolAndSecurity(unittest.TestCase):
                 # 1. Multiline SSE must arrive as one compact JSON line.
                 proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "multiline"}) + "\n")
                 proc.stdin.flush()
-                line1 = proc.stdout.readline()
-                parsed1 = json.loads(line1)
+                ready, _, _ = select.select([proc.stdout], [], [], 5.0)
+                self.assertTrue(ready, "multiline response timed out")
+                parsed1 = json.loads(proc.stdout.readline())
                 self.assertEqual(parsed1["id"], 1)
                 self.assertEqual(parsed1["result"]["text"], "line1\nline2")
 
-                # 2. Incremental SSE: chunk 1 must arrive BEFORE gate is released!
+                # 2. Incremental SSE: progress event MUST arrive while gate is STILL unset!
                 proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 10, "method": "stream_two"}) + "\n")
                 proc.stdin.flush()
-                ev1_line = proc.stdout.readline()
-                self.assertEqual(json.loads(ev1_line)["result"]["chunk"], 1)
+                ready, _, _ = select.select([proc.stdout], [], [], 2.0)
+                self.assertTrue(ready, "SSE event 1 was buffered instead of streamed")
+                self.assertFalse(gate.is_set())
+                ev1 = json.loads(proc.stdout.readline())
+                self.assertEqual(ev1["method"], "notifications/progress")
                 gate.set()
-                ev2_line = proc.stdout.readline()
-                self.assertEqual(json.loads(ev2_line)["result"]["chunk"], 2)
+                ready, _, _ = select.select([proc.stdout], [], [], 5.0)
+                self.assertTrue(ready, "SSE event 2 timed out")
+                ev2 = json.loads(proc.stdout.readline())
+                self.assertEqual(ev2["id"], 10)
+                self.assertEqual(ev2["result"]["chunk"], 2)
+
+                # 3. Concurrent client response while upstream SSE is open (HTTP 202 accepted with 0 error).
+                proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 20, "method": "server_asks_client"}) + "\n")
+                proc.stdin.flush()
+                ready, _, _ = select.select([proc.stdout], [], [], 5.0)
+                self.assertTrue(ready, "server-to-client request timed out")
+                sreq = json.loads(proc.stdout.readline())
+                self.assertEqual(sreq["id"], "srv-req-1")
+                self.assertEqual(sreq["method"], "sampling/createMessage")
+
+                proc.stdin.write(
+                    json.dumps({"jsonrpc": "2.0", "id": "srv-req-1", "result": {"approved": True}}) + "\n"
+                )
+                proc.stdin.flush()
+                ready, _, _ = select.select([proc.stdout], [], [], 5.0)
+                self.assertTrue(ready, "final SSE response after client response timed out")
+                final = json.loads(proc.stdout.readline())
+                self.assertEqual(final["id"], 20)
+                self.assertEqual(final["result"]["got"], {"approved": True})
 
                 proc.stdin.close()
                 stderr_text = proc.stderr.read()
+                extra = proc.stdout.read()
                 proc.stdout.close()
                 proc.stderr.close()
                 proc.wait(timeout=10)
                 self.assertEqual(proc.returncode, 0, stderr_text)
+                self.assertEqual(extra.strip(), "", f"unexpected extra stdout lines: {extra!r}")
         finally:
             gate.set()
+            client_resp_received.set()
             srv.shutdown()
             srv.server_close()
 
-    def test_empty_responses_emit_errors_for_id_requests_and_ignore_notifications(self):
-        class EmptyHandler(BaseHTTPRequestHandler):
+    def test_empty_and_mismatched_responses_and_correlation(self):
+        class CorrHandler(BaseHTTPRequestHandler):
             def log_message(self, *args):
                 return
 
             def do_POST(self):
                 msg = json.loads(self.rfile.read(int(self.headers["Content-Length"])).decode())
+                if "method" not in msg:
+                    # Valid client response -> MCP HTTP 202
+                    self.send_response(202)
+                    self.end_headers()
+                    return
                 m = msg["method"]
                 if m == "empty200":
                     self.send_response(200)
@@ -492,14 +579,41 @@ class TestProxyProtocolAndSecurity(unittest.TestCase):
                     self.send_header("Content-Type", "text/event-stream")
                     self.end_headers()
                     self.wfile.write(b": keepalive\n\ndata: [DONE]\n\n")
+                elif m == "sse_only_progress":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    n = json.dumps({"jsonrpc": "2.0", "method": "notifications/progress", "params": {"n": 1}})
+                    self.wfile.write(f"data: {n}\n\n".encode())
+                elif m == "wrong_id":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"jsonrpc": "2.0", "id": 999, "result": {}}).encode())
+                elif m == "scalar_42":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(b"42")
+                elif m == "valid_then_malformed_sse":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    ok = json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"ok": True}})
+                    self.wfile.write(f"data: {ok}\n\ndata: {{bad-json\n\n".encode())
+                elif m == "surrogate_json":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(b'{"jsonrpc":"2.0","id":9,"result":{"bad":"\\ud800"}}')
 
-        srv = HTTPServer(("127.0.0.1", 0), EmptyHandler)
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), CorrHandler)
         port = srv.server_address[1]
         threading.Thread(target=srv.serve_forever, daemon=True).start()
 
         try:
             with tempfile.TemporaryDirectory() as td:
-                tok_cmd = self._make_fake_tok(td, ["EMPTY_TOK_1"])
+                tok_cmd = self._make_fake_tok(td, ["CORR_TOK_1"])
                 env = {**os.environ, "AP_GOOGLE_MCP_TOKEN_CMD": tok_cmd}
                 inp = "\n".join(
                     [
@@ -507,8 +621,13 @@ class TestProxyProtocolAndSecurity(unittest.TestCase):
                         json.dumps({"jsonrpc": "2.0", "id": 2, "method": "http202"}),
                         json.dumps({"jsonrpc": "2.0", "id": 3, "method": "http204"}),
                         json.dumps({"jsonrpc": "2.0", "id": 4, "method": "empty_sse"}),
+                        json.dumps({"jsonrpc": "2.0", "id": 5, "method": "sse_only_progress"}),
+                        json.dumps({"jsonrpc": "2.0", "id": 6, "method": "wrong_id"}),
+                        json.dumps({"jsonrpc": "2.0", "id": 7, "method": "scalar_42"}),
+                        json.dumps({"jsonrpc": "2.0", "id": 8, "method": "valid_then_malformed_sse"}),
+                        json.dumps({"jsonrpc": "2.0", "id": 9, "method": "surrogate_json"}),
                         json.dumps({"jsonrpc": "2.0", "method": "http202"}),
-                        json.dumps({"jsonrpc": "2.0", "method": "http204"}),
+                        json.dumps({"jsonrpc": "2.0", "id": "cli-resp-1", "result": {"ok": True}}),
                     ]
                 ) + "\n"
                 proc = subprocess.run(
@@ -531,10 +650,55 @@ class TestProxyProtocolAndSecurity(unittest.TestCase):
             srv.server_close()
 
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        out = [json.loads(line) for line in proc.stdout.strip().splitlines()]
-        self.assertEqual([item["id"] for item in out], [1, 2, 3, 4])
-        for item in out:
-            self.assertEqual(item["error"]["code"], -32004)
+        items = [json.loads(line) for line in proc.stdout.strip().splitlines()]
+        by_id = {}
+        progress_seen = False
+        for item in items:
+            if item.get("method") == "notifications/progress":
+                progress_seen = True
+                continue
+            by_id.setdefault(item["id"], []).append(item)
+
+        self.assertTrue(progress_seen)
+        self.assertNotIn("cli-resp-1", by_id, "accepted HTTP 202 client response must not emit error")
+        self.assertNotIn(999, by_id, "mismatched response id must not be forwarded")
+        for err_id in (1, 2, 3, 4, 5, 6, 7, 9):
+            self.assertEqual(len(by_id.get(err_id, [])), 1, f"expected 1 response for id={err_id}: {by_id}")
+            self.assertEqual(by_id[err_id][0]["error"]["code"], -32004)
+        # id=8 must emit ONLY the valid result, not a duplicate error from trailing malformed SSE.
+        self.assertEqual(len(by_id.get(8, [])), 1, f"duplicate response for id=8: {by_id.get(8)}")
+        self.assertEqual(by_id[8][0]["result"], {"ok": True})
+
+    def test_mid_body_timeout_handled_cleanly_in_json_and_sse(self):
+        class FakeTimeoutResp:
+            def __init__(self, ctype):
+                self.status = 200
+                self.headers = {"Content-Type": ctype}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, n=-1):
+                raise TimeoutError("simulated json read timeout")
+
+            def readline(self, n=-1):
+                raise TimeoutError("simulated sse read timeout")
+
+        class StaticToken:
+            def get(self, force_refresh=False):
+                return "STATIC_TOK"
+
+        bridge = proxy_mod.McpHttpBridge("http://127.0.0.1:9/mcp", "", StaticToken())
+        for ctype, req_id in (("application/json", 101), ("text/event-stream", 102)):
+            with mock.patch.object(bridge, "_open_once", return_value=FakeTimeoutResp(ctype)):
+                out = bridge.forward(json.dumps({"jsonrpc": "2.0", "id": req_id, "method": "ping"}))
+            self.assertEqual(len(out), 1)
+            parsed = json.loads(out[0])
+            self.assertEqual(parsed["id"], req_id)
+            self.assertEqual(parsed["error"]["code"], -32003)
 
     def test_invalid_inputs_rejected_locally_without_upstream_or_token_call(self):
         upstream_hits = []
@@ -558,12 +722,19 @@ class TestProxyProtocolAndSecurity(unittest.TestCase):
                 tok_cmd = self._make_fake_tok(td, ["SHOULD_NEVER_BE_FETCHED"])
                 env = {**os.environ, "AP_GOOGLE_MCP_TOKEN_CMD": tok_cmd}
                 deep = "[" * 5000 + "]" * 5000
+                huge_int = '{"jsonrpc":"2.0","id":1,"method":"ping","params":{"n":' + ("9" * 5000) + "}}"
                 bad_inputs = [
                     "42",
                     '"scalar"',
                     "true",
                     "[]",
                     "{not-json",
+                    '{"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":NaN}}',
+                    '{"jsonrpc":"2.0","id":null,"method":"ping"}',
+                    '{"jsonrpc":"2.0","id":1,"method":"ping","params":null}',
+                    '{"jsonrpc":"2.0","id":1,"error":"not-an-object"}',
+                    '{"jsonrpc":"2.0","id":1,"error":{"code":"bad","message":"x"}}',
+                    huge_int,
                     json.dumps({"id": 1, "method": "ping"}),
                     json.dumps({"jsonrpc": "1.0", "id": 2, "method": "ping"}),
                     json.dumps({"jsonrpc": "2.0", "id": 3}),
