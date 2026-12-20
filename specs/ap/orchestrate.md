@@ -33,7 +33,8 @@ Purpose: provide a zero-compute-when-idle durable event orchestrator for managed
 
 ## Interface
 
-- CLI: `ap orchestrate start|step|signal|emit|rule|tick|status [--state-dir <dir>] [--store <dir>]`
+- CLI: `ap orchestrate start|step|signal|emit|rule|tick|status|plan|pause|resume|set-coalesce [--state-dir <dir>] [--store <dir>]`
+- Deliver coalescing (Wave 15, `F-1`, `R2-MF-5`, `SF-R2-5`): `effective_coalesce_seconds` reads `deliver_coalesce_seconds` or defaults to `DEFAULT_DELIVER_COALESCE_SECONDS = 180` (`crates/ap/src/apollo_solver.rs:17`); `ap orchestrate set-coalesce <0..=3600|default>` acquires the `orchestrate.lock` exclusive flock (bounded 5 s wait), reloads `DurableState` inside the lock, updates `deliver_coalesce_seconds` (`default` -> `None`), and writes atomically. Because `first_uninstalled_merge_at` records tick observation time `now` and `ap-orchestrate.timer` period is `P = 300 + T_tick + 5s`, the exact worst-case delivery start bound is `(1 + ceil(coalesce_s / (300 + T_tick))) * (305 + T_tick)` (`~610s + 2 * T_tick` for default `180s`; `305 + T_tick` for `coalesce_s = 0`). On terminal delivery failure with `installed_tip != target_tip`, `first_uninstalled_merge_at` stays armed so drift remains visible. On coalesce, `again_merged_commit` is unconditionally overwritten (`N-1`), and redundant `again` is cleared when rearming with no newly coalesced merge (`N-2`).
 - The door's operation `deliver_run` and what it shows: `crates/ap/src/door.rs` (`specs/ap/door.md` R14)
 - State files: `<state-dir>/state.json`, `<state-dir>/ledger.jsonl`, `<state-dir>/outbox.jsonl`, `<state-dir>/orchestrate.lock`
 - Declared rules: `deploy/orchestrate-rules.json` (R21, R22, R23)

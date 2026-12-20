@@ -58,6 +58,7 @@ A refusal of the store passes on the store's code, such as `said_in_the_future`,
 ## Not included
 
 - No session record outside `<home>/.claude/projects/` or `<home>/.gemini/antigravity{,-cli,-ide}/brain/` gives verified words, and no symbolic link under them is resolved.
+- Internal headless worker invocations (`scripts/ap-adhoc-run`) set `AP_REQUEST_SKIP=1` in sanitized child environments (`crates/ap/src/request.rs:696-702` short-circuits hook recording when `AP_REQUEST_SKIP=1`), drop `TRACESTATE`, validate or mint strict W3C v00 non-zero `TRACEPARENT`, propagate it to child processes, and record `"traceparent"`, `"w3c_trace_id"`, and `"parent_span_id"` alongside existing `"trace_id"` in `<id>.run.json`.
 - No record by the hook of a message sent while a turn runs (a `queue-operation` line), of a subagent's prompt (`agent_id`), of a harness or channel envelope or a message of the general Lead beginning `ORCH` (R27 (b)), or of a slash command: these stay the agent's `ap request` (R7 (b) does not skip `ORCH`, so the user's own message so begun can still be recorded). The hook does not wait for the record, does not try again and keeps no state between two calls; it bounds no age of the message's line.
 - No write of a CLI's settings file by `ap request` itself: hook registration is delivered by `scripts/install-content.sh` from `deploy/hooks/`.
 - No verb for intents or criteria, and no `ap status`.

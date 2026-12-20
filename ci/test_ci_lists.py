@@ -1410,14 +1410,21 @@ class WorkflowMarkedRunTest(unittest.TestCase):
     # spec: specs/ap/ci.md#R11
     def test_no_skip_applies_to_a_pull_request_a_dispatched_run_or_a_train_candidate(self):
         # the skip of a head that passed (design row C2) is not part of this workflow
-        for needle in ("::notice", "::warning", "tested-tree", "tested_tree", "TESTED_TREE", "PR_HEAD_SHA", "GITHUB_STEP_SUMMARY"):
+        for needle in ("::notice", "::warning", "tested-tree", "tested_tree", "TESTED_TREE", "PR_HEAD_SHA"):
             self.assertNotIn(needle, self.text)
+        # Wave 15 allows GITHUB_STEP_SUMMARY strictly inside the non-blocking `scope_shadow` step.
+        without_shadow = self.text.split("      - name: Shadow scope resolution (non-blocking)")[0] + (
+            self.text.split("      - name: The engine of this tree")[1]
+            if "      - name: The engine of this tree" in self.text
+            else ""
+        )
+        self.assertNotIn("GITHUB_STEP_SUMMARY", without_shadow)
         scope = "\n".join(self.jobs["scope"])
         self.assertEqual(scope.count("ci/tree-checked.sh"), 1)
         self.assertIn("          if [[ \"$GITHUB_EVENT_NAME\" == push && \"$GITHUB_REF\" == refs/heads/main ]]; then\n            result=$(bash ci/tree-checked.sh)\n", scope)
         self.assertEqual(self.text.count("tree-checked.sh"), 1)
         self.assertEqual(
-            [ln.strip() for ln in self.jobs["scope"] if ln.strip().startswith("outputs:") or ln.startswith("      ") and ": ${{ steps." in ln],
+            [ln.strip() for ln in self.jobs["scope"] if ln.strip() == "outputs:" or (ln.startswith("      ") and not ln.startswith("       ") and ": ${{ steps." in ln)],
             ["outputs:", "commit: ${{ steps.pin.outputs.commit }}", "skip: ${{ steps.tree-checked.outputs.skip }}",
              "run_rust: ${{ steps.scope.outputs.run_rust }}", "engine_changed: ${{ steps.scope.outputs.engine_changed }}",
              "tree: ${{ steps.rule.outputs.tree }}"],

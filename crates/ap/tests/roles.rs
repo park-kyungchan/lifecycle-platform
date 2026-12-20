@@ -6,6 +6,7 @@
     clippy::expect_used,
     reason = "a test fails by panicking, so an unwrap or an expect in its helpers is how it reports"
 )]
+mod common;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -42,7 +43,7 @@ fn sorted(mut v: Vec<String>) -> Vec<String> {
 #[test]
 fn grants_hold_the_roles_of_the_table() {
     let s = schema();
-    assert_eq!(s["version"], 58);
+    assert_eq!(s["version"], common::current_work_schema_version());
     let grants = s["grants"].as_array().unwrap();
     assert_eq!(grants.len(), 14);
     // The grant without a role: the reads and derivations of all kept OTs, no actions, and every work function.

@@ -37,11 +37,22 @@ UNIT = RUN + (
     "        self.assertFalse(run(%r))\n"
 )
 # The steps of ./check's list in their order, as the stand-ins name them.
+# Note: Wave 15 auto-discovers tests/test_*.py in LC_ALL=C sorted order.
+TEST_FILES_SORTED = sorted([
+    "tests/test_ap_archive_wave12.py",
+    "tests/test_ap_archive_wave14.py",
+    "tests/test_ap_disk_archive_hook.py",
+    "tests/test_ap_pg_dump_lock.py",
+    "tests/test_ap_storage_audit.py",
+    "tests/test_ap_storage_check.py",
+    "tests/test_dashboard_sanitizer.py",
+    "tests/test_fk_compact_hook.py",
+    "tests/test_kcpalantir_feed.py",
+])
 ORDER = ["check-content", "github/test_gh.py", "check-host", "check-policy-model-lists", "check-map", "check-spec-trace",
          "check-citations", "check-schema-use", "check-schema-design", "check-schema-design", "skips",
-         "tests/test_dashboard_sanitizer.py", "tests/test_fk_compact_hook.py", "scripts/test-ap-adhoc-run.py", "tests/test_kcpalantir_feed.py",
-         "tests/test_ap_archive_wave12.py", "tests/test_ap_archive_wave14.py", "tests/test_ap_pg_dump_lock.py", "tests/test_ap_disk_archive_hook.py",
-         "tests/test_ap_storage_check.py", "tests/test_ap_storage_audit.py",
+         "scripts/test-ap-adhoc-run.py",
+         *TEST_FILES_SORTED,
          "ci/test_a.py", "ci/test_b.py"]
 SCRIPTS = ["check-content", "check-host", "check-policy-model-lists", "check-map", "check-spec-trace", "check-citations",
            "check-schema-use", "check-schema-design", "skips"]
@@ -248,17 +259,72 @@ class CheckJobs(unittest.TestCase):
         text = CHECK.read_text(encoding="utf-8")
         for step in ("ci/check-content.py", "ci/check-host.py", "ci/check-map.py", "ci/check-spec-trace.py",
                      "ci/check-citations.py", "ci/check-schema-use.py", "ci/skips.py declared", "-s github -p",
-                     "-s tests -p test_dashboard_sanitizer.py", "-s tests -p test_fk_compact_hook.py", "scripts/test-ap-adhoc-run.py",
-                     "-s tests -p test_kcpalantir_feed.py",
-                     "-s tests -p test_ap_archive_wave12.py",
-                     "-s tests -p test_ap_archive_wave14.py",
-                     "-s tests -p test_ap_pg_dump_lock.py",
-                     "-s tests -p test_ap_disk_archive_hook.py",
-                     "-s tests -p test_ap_storage_check.py",
-                     "-s tests -p test_ap_storage_audit.py"):
+                     "scripts/test-ap-adhoc-run.py"):
             self.assertEqual(len(re.findall(r"^python3 -I -B .*" + re.escape(step), text, re.M)), 1, step)
         self.assertEqual(len(re.findall(r"^python_step_list\(\)", text, re.M)), 1)
         self.assertRegex(text, r'(?m)^after_build="')
+        # Wave 15 auto-discovery: no hardcoded tests/test_*.py entries; uses TESTS_EXCLUDE and dynamic loop.
+        self.assertRegex(text, r'(?m)^TESTS_EXCLUDE=\(')
+        self.assertEqual(len(re.findall(r"^python3 -I -B -m unittest discover -s tests -p test_", text, re.M)), 0)
+        # Every tracked tests/test_*.py appears in dynamic discovery output unless listed in TESTS_EXCLUDE.
+        tracked_py = sorted(p.name for p in (REPO / "tests").glob("test_*.py"))
+        self.assertGreater(len(tracked_py), 0)
+        out = subprocess.check_output(
+            ["bash", "-c", "source <(sed -n '/^TESTS_EXCLUDE=/,/^}/p' check); python_step_list"],
+            cwd=REPO,
+            text=True,
+        )
+        discovered = re.findall(r"-s tests -p (test_\S+\.py)", out)
+        self.assertEqual(discovered, sorted(discovered))
+        self.assertEqual(discovered, tracked_py)
+
+    # Wave 15: TESTS_EXCLUDE contract (every entry exists on disk and has a documented reason).
+    def test_tests_exclude_entries_exist_and_have_reasons(self):
+        text = CHECK.read_text(encoding="utf-8")
+        m_ex = re.search(r"(?ms)^TESTS_EXCLUDE=\((.*?)\)", text)
+        m_rs = re.search(r"(?ms)^TESTS_EXCLUDE_REASONS=\((.*?)\)", text)
+        self.assertIsNotNone(m_ex, "TESTS_EXCLUDE array missing from check")
+        self.assertIsNotNone(m_rs, "TESTS_EXCLUDE_REASONS array missing from check")
+        excludes = re.findall(r'"([^"]+)"', m_ex.group(1))
+        reasons_raw = re.findall(r'"([^"]+)"', m_rs.group(1))
+        reasons = {}
+        for item in reasons_raw:
+            path, _, why = item.partition(":")
+            reasons[path] = why.strip()
+        for entry in excludes:
+            self.assertTrue((REPO / entry).is_file(), f"stale TESTS_EXCLUDE entry: {entry}")
+            self.assertTrue(reasons.get(entry), f"missing reason for TESTS_EXCLUDE entry: {entry}")
+        self.assertIn("discovered 0 tests/test_*.py", text)
+
+    # Wave 15 / F-3: empty tests/ negative test using git ls-files minimal copy (never cp -a .).
+    def test_empty_tests_dir_fails_closed(self):
+        with tempfile.TemporaryDirectory(prefix="check-empty-tests.") as td:
+            tmp_repo = Path(td)
+            tracked = subprocess.check_output(["git", "ls-files", "-z"], cwd=REPO)
+            for raw in tracked.split(b"\0"):
+                if not raw:
+                    continue
+                rel = raw.decode("utf-8", "surrogateescape")
+                if rel.startswith("tests/test_") and rel.endswith(".py"):
+                    continue
+                if rel.startswith(("ci/", "tests/", "scripts/", "github/")) or rel == "check":
+                    src = REPO / rel
+                    if not src.is_file():
+                        continue
+                    dst = tmp_repo / rel
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src, dst)
+            (tmp_repo / "tests").mkdir(exist_ok=True)
+            cp = subprocess.run(
+                ["bash", str(tmp_repo / "check"), "python", "--jobs", "1"],
+                cwd=tmp_repo,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                env=ENV,
+            )
+            self.assertNotEqual(cp.returncode, 0, cp.stdout + cp.stderr)
+            self.assertIn("discovered 0 tests/test_*.py", cp.stderr)
 
 
 if __name__ == "__main__":

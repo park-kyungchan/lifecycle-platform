@@ -3191,11 +3191,12 @@ fn on_pc(
         .saturating_duration_since(Instant::now())
         .as_secs()
         .max(1);
+    let traceparent = ctx
+        .var("TRACEPARENT")
+        .and_then(|v| parse_valid_w3c_traceparent(&v));
     let mut remote = format!(
-        "AP_MAX_SLOTS={} AP_CARGO_JOBS={} AP_SLOT_WAIT_SECONDS={} bash -c {} ap-check {} {key} {nonce} {left}",
-        pc.max_slots,
-        pc.cargo_jobs,
-        pc.slot_wait_seconds,
+        "{} bash -c {} ap-check {} {key} {nonce} {left}",
+        format_pc_env_prefix(pc, traceparent.as_deref()),
         quote(PC_SCRIPT),
         quote(&pc.work)
     );
@@ -3434,6 +3435,12 @@ fn record(
         line["run"] = json!(run);
         line["head_reported"] = json!(head_reported);
     }
+    if let Some(tp) = ctx
+        .var("TRACEPARENT")
+        .and_then(|v| parse_valid_w3c_traceparent(&v))
+    {
+        line["traceparent"] = json!(tp);
+    }
     append(ctx, &line);
 }
 /// What the door knows of a call it closed here or refused and the stage then ran here, and the
@@ -3464,7 +3471,7 @@ pub(crate) fn record_reported(ctx: &Ctx, r: &Reported) {
         .and_then(|d| r.end.checked_sub(d))
         .filter(|t| *t >= SystemTime::UNIX_EPOCH)
         .unwrap_or(SystemTime::UNIX_EPOCH);
-    let line = json!({
+    let mut line = json!({
         "start": stamp(start),
         "end": stamp(r.end),
         "seconds": r.seconds,
@@ -3488,6 +3495,12 @@ pub(crate) fn record_reported(ctx: &Ctx, r: &Reported) {
         "run": r.run,
         "reported_by": "stage",
     });
+    if let Some(tp) = ctx
+        .var("TRACEPARENT")
+        .and_then(|v| parse_valid_w3c_traceparent(&v))
+    {
+        line["traceparent"] = json!(tp);
+    }
     append(ctx, &line);
 }
 /// The head and the repository of the door's worktree, each as R2 reads it, each None where it
@@ -3501,19 +3514,141 @@ pub(crate) fn head_and_repository(ctx: &Ctx, dir: &str) -> (Option<String>, Opti
         .and_then(|u| github(&u));
     (head, repository)
 }
+/// Outcome of appending one JSONL record to `checks.jsonl` (Wave 15, `specs/ap/check.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppendOutcome {
+    /// Serialized under exclusive `rustix::fs::flock` on sibling `<path>.lock`.
+    Locked,
+    /// Broad fail-open fallback: lockfile open or `flock` failed/timed out, wrote once unlocked.
+    FallbackUnlocked,
+}
+
+/// Validates strict W3C Trace Context v00 `TRACEPARENT` (`00-<32hex>-<16hex>-<2hex>`).
+/// Rejects non-`00` versions (including `ff`), uppercase hex, wrong length, all-zero trace-id
+/// or parent-id, whitespace, quotes, and shell metacharacters.
+pub fn parse_valid_w3c_traceparent(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() != 55 {
+        return None;
+    }
+    if &bytes[0..3] != b"00-" || bytes[35] != b'-' || bytes[52] != b'-' {
+        return None;
+    }
+    let trace_id = &bytes[3..35];
+    let parent_id = &bytes[36..52];
+    let flags = &bytes[53..55];
+    let is_lower_hex = |s: &[u8]| {
+        s.iter()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+    };
+    if !is_lower_hex(trace_id) || !is_lower_hex(parent_id) || !is_lower_hex(flags) {
+        return None;
+    }
+    if trace_id.iter().all(|&b| b == b'0') || parent_id.iter().all(|&b| b == b'0') {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+/// Builds the POSIX environment prefix for the remote PC `bash -c` command (`check.rs:3195`).
+/// Prepends validated 55-byte lowercase hex `TRACEPARENT` when present.
+pub fn format_pc_env_prefix(pc: &Pc, traceparent: Option<&str>) -> String {
+    let valid_tp = traceparent.and_then(parse_valid_w3c_traceparent);
+    match valid_tp {
+        Some(tp) => format!(
+            "TRACEPARENT={tp} AP_MAX_SLOTS={} AP_CARGO_JOBS={} AP_SLOT_WAIT_SECONDS={}",
+            pc.max_slots, pc.cargo_jobs, pc.slot_wait_seconds
+        ),
+        None => format!(
+            "AP_MAX_SLOTS={} AP_CARGO_JOBS={} AP_SLOT_WAIT_SECONDS={}",
+            pc.max_slots, pc.cargo_jobs, pc.slot_wait_seconds
+        ),
+    }
+}
+
+/// Lock wait ceiling for `append_check_record_to` before broad fail-open fallback.
+const CHECKS_LOCK_WAIT: Duration = Duration::from_secs(3);
+const CHECKS_LOCK_POLL: Duration = Duration::from_millis(10);
+
+fn acquire_checks_lock(lock_path: &Path) -> Result<File, std::io::Error> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(lock_path)?;
+    let start = Instant::now();
+    loop {
+        match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => return Ok(file),
+            Err(rustix::io::Errno::INTR) => {
+                if start.elapsed() >= CHECKS_LOCK_WAIT {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "flock timeout after EINTR",
+                    ));
+                }
+            }
+            Err(rustix::io::Errno::WOULDBLOCK) => {
+                if start.elapsed() >= CHECKS_LOCK_WAIT {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "flock timeout (3s)",
+                    ));
+                }
+                std::thread::sleep(CHECKS_LOCK_POLL);
+            }
+            Err(errno) => return Err(std::io::Error::from_raw_os_error(errno.raw_os_error())),
+        }
+    }
+}
+
+/// Appends one serialized JSONL line atomically under exclusive `flock` on sibling `<path>.lock`.
+/// Lock-ordering invariant: serializes JSON into memory first, acquires `<path>.lock`, opens `path`
+/// with `O_APPEND`, writes the entire buffer with `write_all`, and drops the lock before returning.
+/// Broad fail-open (`SF-R2-6`): on ANY lockfile open or `flock` error (including `EACCES`, `ENOENT`,
+/// `EROFS`, `ENOLCK`, `EIO`, `EISDIR`, or 3s timeout), warns once per call to stderr and performs
+/// one unlocked `O_APPEND` `write_all`.
+pub fn append_check_record_to(
+    path: &Path,
+    record: &Value,
+) -> Result<AppendOutcome, std::io::Error> {
+    let mut buf = serde_json::to_vec(record)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    buf.push(b'\n');
+
+    let mut lock_os = path.as_os_str().to_os_string();
+    lock_os.push(".lock");
+    let lock_path = PathBuf::from(lock_os);
+
+    let (lock_guard, outcome) = match acquire_checks_lock(&lock_path) {
+        Ok(f) => (Some(f), AppendOutcome::Locked),
+        Err(err) => {
+            eprintln!("ap check: jsonl lock fallback ({err}); appending unlocked");
+            (None, AppendOutcome::FallbackUnlocked)
+        }
+    };
+
+    // A file made here is the caller's alone; one that exists keeps its mode and owner.
+    let mut f = OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .open(path)?;
+    f.write_all(&buf)?;
+    drop(f);
+    drop(lock_guard);
+    Ok(outcome)
+}
+
 /// One line of the checks log; a write that fails is said and changes no exit status (R15).
 fn append(ctx: &Ctx, line: &Value) {
     let path = ctx
         .var("AP_CHECKS_LOG")
         .unwrap_or_else(|| DEFAULT_LOG.to_owned());
-    // A file made here is the caller's alone; one that exists keeps its mode and owner.
-    let written = OpenOptions::new()
-        .append(true)
-        .create(true)
-        .mode(0o600)
-        .open(&path)
-        .and_then(|mut f| f.write_all(format!("{line}\n").as_bytes()));
-    if written.is_err() {
+    if append_check_record_to(Path::new(&path), line).is_err() {
         ctx.say(&format!(
             "check: the record could not be appended to {path}"
         ));

@@ -25,6 +25,18 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+/// Effective deliver coalescing window in seconds (single source of truth for runtime & status).
+pub fn effective_coalesce_seconds(state: &DurableState) -> u64 {
+    state
+        .deliver_coalesce_seconds
+        .unwrap_or(crate::apollo_solver::DEFAULT_DELIVER_COALESCE_SECONDS)
+}
+
+/// Bounded maximum value accepted by `ap orchestrate set-coalesce`.
+pub const MAX_DELIVER_COALESCE_SECONDS: u64 = 3600;
+const SET_COALESCE_LOCK_WAIT: Duration = Duration::from_secs(5);
+const SET_COALESCE_LOCK_POLL: Duration = Duration::from_millis(20);
+
 /// Default persistent directory for orchestrator WAL and state snapshot.
 pub const DEFAULT_STATE_DIR: &str = "/var/lib/agent-platform/orchestrator";
 
@@ -1083,6 +1095,80 @@ impl Orchestrator {
         rustix::fs::flock(&f, rustix::fs::FlockOperation::LockExclusive)
             .map_err(|_| OrchestrateError::new("busy", "lock", "cannot lock state directory"))?;
         Ok(f)
+    }
+
+    fn acquire_lock_bounded(&self, timeout: Duration) -> Result<File, OrchestrateError> {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        self.ensure_dir()?;
+        let f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(self.lock_path())
+            .map_err(|_| OrchestrateError::new("io_error", "lock", "cannot open lock file"))?;
+        f.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|_| OrchestrateError::new("io_error", "lock", "cannot chmod lock file"))?;
+        match_dir_owner(&self.state_dir, &f)?;
+        let start = std::time::Instant::now();
+        loop {
+            match rustix::fs::flock(&f, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+                Ok(()) => return Ok(f),
+                Err(rustix::io::Errno::INTR) => {
+                    if start.elapsed() >= timeout {
+                        return Err(OrchestrateError::new(
+                            "busy",
+                            "lock",
+                            "timed out waiting for orchestrator state lock (EINTR)",
+                        ));
+                    }
+                }
+                Err(rustix::io::Errno::WOULDBLOCK) => {
+                    if start.elapsed() >= timeout {
+                        return Err(OrchestrateError::new(
+                            "busy",
+                            "lock",
+                            "orchestrator state lock is busy (try again after current tick finishes)",
+                        ));
+                    }
+                    std::thread::sleep(SET_COALESCE_LOCK_POLL);
+                }
+                Err(_) => {
+                    return Err(OrchestrateError::new(
+                        "busy",
+                        "lock",
+                        "cannot lock state directory",
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Flock-protected runtime setter for `deliver_coalesce_seconds` (`R2-MF-5`, `NTH-6`).
+    /// Acquires the exact `state_dir/orchestrate.lock` exclusive flock with bounded wait,
+    /// reloads `DurableState` inside the lock, updates `deliver_coalesce_seconds`, and writes
+    /// atomically via `save_state_atomic`.
+    pub fn set_deliver_coalesce(&self, seconds: Option<u64>) -> Result<Value, OrchestrateError> {
+        if let Some(s) = seconds
+            && s > MAX_DELIVER_COALESCE_SECONDS
+        {
+            return Err(OrchestrateError::new(
+                "usage",
+                "seconds",
+                format!("coalesce seconds must be 0..={MAX_DELIVER_COALESCE_SECONDS} or default"),
+            ));
+        }
+        let _lock = self.acquire_lock_bounded(SET_COALESCE_LOCK_WAIT)?;
+        let mut state = self.load_state()?;
+        state.deliver_coalesce_seconds = seconds;
+        self.save_state_atomic(&state)?;
+        Ok(json!({
+            "status": "ok",
+            "deliver_coalesce_seconds": effective_coalesce_seconds(&state),
+            "override": state.deliver_coalesce_seconds,
+            "default": crate::apollo_solver::DEFAULT_DELIVER_COALESCE_SECONDS,
+        }))
     }
 
     pub fn load_state(&self) -> Result<DurableState, OrchestrateError> {
@@ -4034,18 +4120,17 @@ fn deliver_run_effect(
         }
         // A delivery already asked for may have fetched its tip before this merge.
         p.again |= p.requested || p.terminal.is_some();
-        if let Some(mc) = event
+        // Wave 13 N-1: unconditionally overwrite so a newer event without a 40-hex SHA clears stale commit.
+        p.again_merged_commit = event
             .payload
             .get("merged_commit")
             .and_then(Value::as_str)
             .filter(|s| is_full_sha40(s))
-        {
-            p.again_merged_commit = Some(mc.to_owned());
-        }
+            .map(str::to_owned);
         return EffectOutcome::Applied("coalesced".to_owned());
     }
-    // Bounded non-sliding coalescing (`SF-05`): when `deliver_coalesce_seconds` is explicitly
-    // configured (> 0), anchor the deadline to first_uninstalled_merge_at + coalesce_s (never sliding).
+    // Bounded non-sliding coalescing (`SF-05`): anchor the deadline to
+    // first_uninstalled_merge_at + effective_coalesce_seconds (never sliding).
     // Bypass coalescing (0s) on P0, rollback, or wave_closed events.
     let priority = event
         .payload
@@ -4059,7 +4144,7 @@ fn deliver_run_effect(
             .and_then(Value::as_bool)
             .unwrap_or(false)
         || event.event_kind == "wave_closed";
-    let coalesce_s = state.deliver_coalesce_seconds.unwrap_or(0);
+    let coalesce_s = effective_coalesce_seconds(state);
     if !is_bypass && coalesce_s > 0 {
         let first = *state.first_uninstalled_merge_at.get_or_insert(epoch);
         if epoch < first.saturating_add(coalesce_s) {
@@ -4193,6 +4278,10 @@ fn poll_deliver_run(
                         // N2: request merged into an already-running service that stopped without
                         // changing last.json; rearm once against the now-idle unit.
                         p.tip_rechecked = true;
+                        // Wave 13 N-2: clear redundant `again` on rearm unless a newer merge coalesced.
+                        if p.again_merged_commit.is_none() {
+                            p.again = false;
+                        }
                         request_now = true;
                         recheck_request = true;
                     } else if epoch
@@ -4228,6 +4317,10 @@ fn poll_deliver_run(
                             {
                                 // N2: tip check on every Success close (Own as well as Foreign).
                                 p.tip_rechecked = true;
+                                // Wave 13 N-2: clear redundant `again` on rearm unless a newer merge coalesced.
+                                if p.again_merged_commit.is_none() {
+                                    p.again = false;
+                                }
                                 request_now = true;
                                 recheck_request = true;
                             } else {
@@ -4276,6 +4369,10 @@ fn poll_deliver_run(
                                         {
                                             if p.again && !p.tip_rechecked {
                                                 p.tip_rechecked = true;
+                                                // Wave 13 N-2: clear redundant `again` on rearm unless a newer merge coalesced.
+                                                if p.again_merged_commit.is_none() {
+                                                    p.again = false;
+                                                }
                                                 request_now = true;
                                                 recheck_request = true;
                                             } else {
@@ -4521,6 +4618,11 @@ fn poll_deliver_run(
             ts,
         );
         counters.fallback_fired += 1;
+    }
+    // SF-R2-5: On terminal delivery failure, never leave drift silently cleared while the target
+    // tip has not been installed; keep/re-arm first_uninstalled_merge_at so drift stays visible.
+    if term.tip.as_deref() != p.merged_commit.as_deref() || p.merged_commit.is_none() {
+        state.first_uninstalled_merge_at.get_or_insert(epoch);
     }
     deliver_conclude(sys, state, &rule, p, epoch, ts, counters)
 }
@@ -7203,10 +7305,10 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
         return emit_err(&OrchestrateError::new(
             "usage",
             "args",
-            "expected subcommand: start, step, signal, emit, rule, tick, status, plan, pause, resume",
+            "expected subcommand: start, step, signal, emit, rule, tick, status, plan, pause, resume, set-coalesce",
         ));
     };
-    let opts = if matches!(sub, "plan" | "pause" | "resume") {
+    let opts = if matches!(sub, "plan" | "pause" | "resume" | "set-coalesce") {
         match parse_subcommand_dir_options(&argv[1..]) {
             Ok(o) => o,
             Err(e) => return emit_err(&e),
@@ -7461,6 +7563,45 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
                     }
                     emit_json(&json!({"status": "resumed", "rule": rule}))
                 }
+                Err(e) => emit_err(&e),
+            }
+        }
+        "set-coalesce" => {
+            let mut positional = Vec::new();
+            let mut idx = 1;
+            while idx < argv.len() {
+                let tok = argv[idx].to_string_lossy();
+                match tok.as_ref() {
+                    "--state-dir" | "--store" => idx += 2,
+                    _ => {
+                        positional.push(tok.into_owned());
+                        idx += 1;
+                    }
+                }
+            }
+            if positional.len() != 1 {
+                return emit_err(&OrchestrateError::new(
+                    "usage",
+                    "args",
+                    "usage: ap orchestrate set-coalesce <SECONDS|default>",
+                ));
+            }
+            let val = if positional[0] == "default" {
+                None
+            } else {
+                match positional[0].parse::<u64>() {
+                    Ok(s) => Some(s),
+                    Err(_) => {
+                        return emit_err(&OrchestrateError::new(
+                            "usage",
+                            "seconds",
+                            "expected non-negative integer seconds (0..=3600) or 'default'",
+                        ));
+                    }
+                }
+            };
+            match orch.set_deliver_coalesce(val) {
+                Ok(v) => emit_json(&v),
                 Err(e) => emit_err(&e),
             }
         }
@@ -7959,8 +8100,8 @@ impl Orchestrator {
         now: SystemTime,
     ) -> Result<Value, OrchestrateError> {
         use crate::apollo_solver::{
-            DEFAULT_DELIVER_COALESCE_SECONDS, DEFAULT_SCHEMA_FREEZE_PATH,
-            OrchestrateConstraintSolver, PartitionKey, ReportedState, WavePlanCandidate,
+            DEFAULT_SCHEMA_FREEZE_PATH, OrchestrateConstraintSolver, PartitionKey, ReportedState,
+            WavePlanCandidate,
         };
         let state = self.load_state()?;
         let now_secs = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
@@ -8047,7 +8188,7 @@ impl Orchestrator {
             .map(|b| b.unblock_action.clone());
         Ok(json!({
             "mode": "explain_read_only",
-            "deliver_coalesce_seconds": state.deliver_coalesce_seconds.unwrap_or(DEFAULT_DELIVER_COALESCE_SECONDS),
+            "deliver_coalesce_seconds": effective_coalesce_seconds(&state),
             "reported_state": reported,
             "plans": plans,
             "blocking_constraints": blocking_constraints,

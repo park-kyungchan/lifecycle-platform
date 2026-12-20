@@ -31,7 +31,12 @@ class ApStorageCheckTests(unittest.TestCase):
         )
         os.chmod(self.fake_ont, 0o755)
 
-    def _run(self, extra=()):
+    def _run(self, extra=(), env_overrides=None, strip_invocation_id=True):
+        env = dict(os.environ)
+        if strip_invocation_id:
+            env.pop("INVOCATION_ID", None)
+        if env_overrides:
+            env.update(env_overrides)
         return subprocess.run(
             [
                 sys.executable, "-I", "-B", str(CHECK),
@@ -43,7 +48,7 @@ class ApStorageCheckTests(unittest.TestCase):
                 "--fail-on-measurement-failure",
                 *extra,
             ],
-            capture_output=True, text=True, timeout=30,
+            capture_output=True, text=True, timeout=30, env=env,
         )
 
     def _write_hook(self, age_hours=1.0, status="ok", remote_ok=True, consec=0):
@@ -96,6 +101,38 @@ class ApStorageCheckTests(unittest.TestCase):
         self.assertEqual(cp.returncode, 1)
         d = json.loads(cp.stdout)
         self.assertTrue(any(m["metric"] == "archive_hook_config" for m in d["measurement_failed"]))
+
+    def test_fake_disk_json_honored_without_invocation_id_and_refused_with_systemd(self):
+        self._write_hook()
+        gib = 1 << 30
+        low_json = json.dumps({"total": 100 * gib, "used": 90 * gib, "free": 10 * gib})
+        # Without INVOCATION_ID: honored and triggers root_free_gib_critical.
+        cp = self._run(env_overrides={"AP_STORAGE_FAKE_DISK_JSON": low_json}, strip_invocation_id=True)
+        self.assertEqual(cp.returncode, 0, cp.stderr)
+        d = json.loads(cp.stdout)
+        self.assertEqual(d["root_free_gib"], 10.0)
+        self.assertTrue(any(t["metric"] == "root_free_gib_critical" for t in d["stage3_triggers"]))
+
+        # Invalid bounds: recorded in measurement_failed.
+        bad_json = json.dumps({"total": 100 * gib, "used": 90 * gib, "free": 20 * gib})
+        cp_bad = self._run(env_overrides={"AP_STORAGE_FAKE_DISK_JSON": bad_json}, strip_invocation_id=True)
+        self.assertEqual(cp_bad.returncode, 1)
+        d_bad = json.loads(cp_bad.stdout)
+        self.assertTrue(any(m["metric"] == "root_free_gib" for m in d_bad["measurement_failed"]))
+
+        # With INVOCATION_ID (systemd production guard): refused and warns on stderr.
+        live_gib = round(shutil.disk_usage("/").free / gib, 2)
+        distinct_gib = 1 if live_gib != 1.0 else 2
+        distinct_json = json.dumps({"total": 100 * gib, "used": (100 - distinct_gib) * gib, "free": distinct_gib * gib})
+        cp_sysd = self._run(
+            env_overrides={"AP_STORAGE_FAKE_DISK_JSON": distinct_json, "INVOCATION_ID": "test-systemd-invocation"},
+            strip_invocation_id=False,
+        )
+        self.assertEqual(cp_sysd.returncode, 0, cp_sysd.stderr)
+        self.assertIn("ignoring AP_STORAGE_FAKE_DISK_JSON because INVOCATION_ID is set", cp_sysd.stderr)
+        d_sysd = json.loads(cp_sysd.stdout)
+        # Must NOT have used the fake distinct_gib value.
+        self.assertNotEqual(d_sysd["root_free_gib"], float(distinct_gib))
 
 
 if __name__ == "__main__":
