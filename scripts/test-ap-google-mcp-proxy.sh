@@ -7,9 +7,13 @@ proxy="$repo_root/scripts/ap-google-mcp-proxy"
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 
-# 1. Refuse non-HTTPS remote URL without loopback override.
+# 1. Refuse non-HTTPS and non-allowlisted HTTPS remote URLs.
 if python3 -I "$proxy" --url "http://example.invalid/mcp" >/dev/null 2>&1; then
   echo "FAIL: non-HTTPS remote URL should be refused" >&2
+  exit 1
+fi
+if python3 -I "$proxy" --url "https://example.invalid/mcp" >/dev/null 2>&1; then
+  echo "FAIL: unapproved HTTPS host should be refused" >&2
   exit 1
 fi
 
@@ -35,7 +39,7 @@ import json, os, subprocess, sys, threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 proxy_path, fake_tok = sys.argv[1], sys.argv[2]
-seen = {"auth": [], "project": [], "session": []}
+seen = {"auth": [], "project": [], "session": [], "proto": []}
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
@@ -45,6 +49,7 @@ class Handler(BaseHTTPRequestHandler):
         seen["auth"].append(auth)
         seen["project"].append(self.headers.get("x-goog-user-project", ""))
         seen["session"].append(self.headers.get("Mcp-Session-Id", ""))
+        seen["proto"].append(self.headers.get("MCP-Protocol-Version", ""))
         length = int(self.headers.get("Content-Length", "0"))
         msg = json.loads(self.rfile.read(length).decode("utf-8"))
         if auth == "Bearer STALE_SECRET_TOKEN_111":
@@ -103,6 +108,7 @@ assert seen["auth"][0] == "Bearer STALE_SECRET_TOKEN_111"
 assert seen["auth"][1] == "Bearer FRESH_SECRET_TOKEN_222"
 assert seen["project"] == ["proj-test"] * len(seen["project"])
 assert seen["session"][-1] == "sess-test-1"
+assert seen["proto"][-1] == "2025-03-26"
 PY
 
 echo "test-ap-google-mcp-proxy: ok"

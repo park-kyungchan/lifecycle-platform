@@ -7,13 +7,18 @@ for clients such as Claude Code and Codex without storing static bearer tokens.
 
 Security invariants:
 - Never prints access tokens, Authorization headers, or credential file contents.
-- Requires https:// target URL (loopback http:// allowed only with --allow-loopback-http for tests).
-- Forces HOME=/root when invoking gcloud inside an AGY per-account HOME profile.
-- Passes x-goog-user-project so quota/billing attaches to the configured GCP project.
+- Restricts remote targets to approved Google HTTPS MCP endpoints (*.googleapis.com/mcp*)
+  with no userinfo, no non-443 ports, and zero HTTP 3xx redirects.
+  (Loopback http:// is allowed only with --allow-loopback-http for offline tests.)
+- Locks down gcloud subprocess logging (no HTTP body logging, no file logging).
+- Promotes HOME=/root only for exact configured AGY account homes in policy.json.
+- Blocks upstream bearer token reflection fail-closed before writing to stdout.
+- Streams SSE line-by-line with bounded buffers and single-line JSON-RPC stdio framing.
 """
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -22,24 +27,128 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-DEFAULT_PROJECT = "project-7a7ef156-6ea9-43dd-a46"
-ALLOWED_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+DEFAULT_POLICY_PATH = "/etc/agent-platform/policy.json"
+ALLOWED_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+GOOGLE_MCP_HOST_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.googleapis\.com$")
+
+MAX_INPUT_LINE_BYTES = 4 * 1024 * 1024
+MAX_JSON_DEPTH = 64
+MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+MAX_SSE_LINE_BYTES = 1 * 1024 * 1024
+MAX_SSE_EVENT_BYTES = 4 * 1024 * 1024
 
 
-def gcloud_env():
+def configured_agy_homes(policy_path=None):
+    """Return realpaths of exact AGY account homes configured in policy.json."""
+    path = Path(policy_path or os.environ.get("AP_POLICY_PATH") or DEFAULT_POLICY_PATH)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return frozenset()
+    accounts = data.get("accounts")
+    if not isinstance(accounts, dict):
+        return frozenset()
+    agy = accounts.get("agy")
+    if not isinstance(agy, list):
+        return frozenset()
+    homes = set()
+    for entry in agy:
+        if isinstance(entry, str) and entry.strip():
+            homes.add(os.path.realpath(entry.strip()))
+    return frozenset(homes)
+
+
+def resolve_host_home(home, policy_path=None, host_root="/root"):
+    """Promote HOME to host_root only when HOME matches an exact configured AGY home."""
+    raw = str(home or "").strip()
+    if not raw:
+        return Path(raw)
+    real_home = os.path.realpath(raw)
+    if real_home in configured_agy_homes(policy_path=policy_path):
+        return Path(host_root)
+    return Path(raw)
+
+
+def gcloud_env(policy_path=None, host_root="/root"):
     env = dict(os.environ)
-    if (
-        not env.get("GOOGLE_APPLICATION_CREDENTIALS")
-        and "/.agy-accounts/" in env.get("HOME", "")
-        and Path("/root/.config/gcloud/application_default_credentials.json").is_file()
-    ):
-        env["HOME"] = "/root"
+    # Lock down gcloud logging so OAuth tokens and HTTP bodies never hit stderr or disk.
+    env["CLOUDSDK_CORE_LOG_HTTP"] = "false"
+    env["CLOUDSDK_CORE_DISABLE_FILE_LOGGING"] = "true"
+    env["CLOUDSDK_CORE_VERBOSITY"] = "none"
+    env["CLOUDSDK_CORE_DISABLE_PROMPTS"] = "1"
+
+    if not env.get("GOOGLE_APPLICATION_CREDENTIALS"):
+        current_home = env.get("HOME", "")
+        host_home = resolve_host_home(current_home, policy_path=policy_path, host_root=host_root)
+        adc_path = Path(host_root) / ".config" / "gcloud" / "application_default_credentials.json"
+        if (
+            current_home
+            and os.path.realpath(str(host_home)) == os.path.realpath(host_root)
+            and os.path.realpath(current_home) != os.path.realpath(host_root)
+            and adc_path.is_file()
+        ):
+            env["HOME"] = str(host_root)
     return env
 
 
+def resolve_billing_project(cli_project=None, policy_path=None, host_root="/root"):
+    """Resolve x-goog-user-project from CLI flag, env vars, or ADC quota_project_id."""
+    if cli_project and cli_project.strip():
+        return cli_project.strip()
+    for key in ("AP_GOOGLE_BILLING_PROJECT", "AP_GOOGLE_MCP_PROJECT", "CLOUDSDK_CORE_PROJECT"):
+        val = os.environ.get(key, "").strip()
+        if val:
+            return val
+    env = gcloud_env(policy_path=policy_path, host_root=host_root)
+    adc_override = env.get("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
+    adc_path = (
+        Path(adc_override)
+        if adc_override
+        else Path(env.get("HOME", str(Path.home()))) / ".config" / "gcloud" / "application_default_credentials.json"
+    )
+    try:
+        data = json.loads(adc_path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            qp = data.get("quota_project_id")
+            if isinstance(qp, str) and qp.strip():
+                return qp.strip()
+    except (OSError, json.JSONDecodeError, ValueError):
+        pass
+    return ""
+
+
+class RedirectBlockedError(Exception):
+    def __init__(self, code):
+        super().__init__(f"redirect_blocked:{code}")
+        self.code = code
+
+
+class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject every HTTP 3xx redirect so Authorization headers can never be forwarded."""
+
+    def _block(self, req, fp, code, msg, headers):
+        if fp is not None:
+            try:
+                fp.close()
+            except Exception:
+                pass
+        raise RedirectBlockedError(code)
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        self._block(req, fp, code, msg, headers)
+
+    http_error_301 = _block
+    http_error_302 = _block
+    http_error_303 = _block
+    http_error_307 = _block
+    http_error_308 = _block
+
+
 class TokenProvider:
-    def __init__(self, ttl_seconds=300):
+    def __init__(self, ttl_seconds=300, policy_path=None, host_root="/root"):
         self._ttl = max(30, int(ttl_seconds))
+        self._policy_path = policy_path
+        self._host_root = host_root
         self._token = None
         self._fetched_at = 0.0
 
@@ -51,11 +160,19 @@ class TokenProvider:
         if cmd_override:
             argv = cmd_override.split()
         else:
-            argv = ["gcloud", "auth", "application-default", "print-access-token", "--quiet"]
+            argv = [
+                "gcloud",
+                "auth",
+                "application-default",
+                "print-access-token",
+                "--quiet",
+                "--no-log-http",
+                "--verbosity=none",
+            ]
         try:
             proc = subprocess.run(
                 argv,
-                env=gcloud_env(),
+                env=gcloud_env(policy_path=self._policy_path, host_root=self._host_root),
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
@@ -74,30 +191,60 @@ class TokenProvider:
 
 
 def validate_url(url, allow_loopback_http):
+    if not url or any(ch.isspace() or ord(ch) < 0x20 for ch in url):
+        raise ValueError("unsafe_url_characters")
     parsed = urllib.parse.urlparse(url)
-    if parsed.scheme == "https" and parsed.netloc:
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("unsafe_url_userinfo")
+    if parsed.fragment:
+        raise ValueError("unsafe_url_fragment")
+    try:
+        port = parsed.port
+    except ValueError:
+        raise ValueError("unsafe_url_port") from None
+    host = (parsed.hostname or "").lower()
+
+    if parsed.scheme == "https":
+        if port not in (None, 443):
+            raise ValueError("unsafe_url_port")
+        if not host or not GOOGLE_MCP_HOST_RE.fullmatch(host):
+            raise ValueError(f"unapproved_host:{host or 'none'}")
+        if not (parsed.path == "/mcp" or parsed.path.startswith("/mcp/")):
+            raise ValueError("unapproved_path")
         return url
-    if allow_loopback_http and parsed.scheme == "http" and parsed.hostname in ALLOWED_LOOPBACK_HOSTS:
-        return url
+
+    if allow_loopback_http and parsed.scheme == "http":
+        if host in ALLOWED_LOOPBACK_HOSTS:
+            return url
+        raise ValueError(f"unapproved_loopback_host:{host or 'none'}")
+
     raise ValueError(f"unsafe_url_scheme:{parsed.scheme or 'none'}")
 
 
-def extract_sse_messages(raw_text):
-    messages = []
-    data_lines = []
-    for line in raw_text.splitlines():
-        if line.startswith("data:"):
-            data_lines.append(line[5:].lstrip())
-        elif not line.strip() and data_lines:
-            payload = "\n".join(data_lines).strip()
-            data_lines = []
-            if payload and payload != "[DONE]":
-                messages.append(payload)
-    if data_lines:
-        payload = "\n".join(data_lines).strip()
-        if payload and payload != "[DONE]":
-            messages.append(payload)
-    return messages
+def check_json_depth(raw_text, max_depth=MAX_JSON_DEPTH):
+    """Iteratively verify JSON container nesting does not exceed max_depth."""
+    depth = 0
+    in_string = False
+    escape = False
+    for ch in raw_text:
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                return False
+        elif ch in "}]":
+            if depth > 0:
+                depth -= 1
+    return True
 
 
 def jsonrpc_error(msg_id, code, message):
@@ -108,7 +255,53 @@ def jsonrpc_error(msg_id, code, message):
             "error": {"code": code, "message": message},
         },
         ensure_ascii=False,
+        separators=(",", ":"),
     )
+
+
+def validate_jsonrpc_message(raw_line):
+    """Validate incoming stdio line as a bounded JSON-RPC 2.0 object before any HTTP call."""
+    if len(raw_line.encode("utf-8")) > MAX_INPUT_LINE_BYTES:
+        return None, False, None, jsonrpc_error(None, -32600, "request_too_large")
+    if not check_json_depth(raw_line, MAX_JSON_DEPTH):
+        return None, False, None, jsonrpc_error(None, -32600, "json_depth_exceeded")
+    try:
+        msg = json.loads(raw_line)
+    except (json.JSONDecodeError, RecursionError):
+        return None, False, None, jsonrpc_error(None, -32700, "invalid_json")
+
+    if not isinstance(msg, dict):
+        return None, False, None, jsonrpc_error(None, -32600, "invalid_request")
+
+    has_id = False
+    msg_id = None
+    if "id" in msg:
+        raw_id = msg["id"]
+        if raw_id is not None:
+            if isinstance(raw_id, bool) or not isinstance(raw_id, (str, int)):
+                return None, False, None, jsonrpc_error(None, -32600, "invalid_request_id")
+            has_id = True
+            msg_id = raw_id
+
+    if msg.get("jsonrpc") != "2.0":
+        return None, has_id, msg_id, jsonrpc_error(msg_id, -32600, "invalid_jsonrpc_version")
+
+    if "method" in msg:
+        method = msg["method"]
+        if not isinstance(method, str) or not method.strip():
+            return None, has_id, msg_id, jsonrpc_error(msg_id, -32600, "invalid_method")
+        if "result" in msg or "error" in msg:
+            return None, has_id, msg_id, jsonrpc_error(msg_id, -32600, "invalid_request_shape")
+        if "params" in msg and msg["params"] is not None and not isinstance(msg["params"], (dict, list)):
+            return None, has_id, msg_id, jsonrpc_error(msg_id, -32600, "invalid_params")
+        return msg, has_id, msg_id, None
+
+    has_result = "result" in msg
+    has_error = "error" in msg
+    if has_id and (has_result ^ has_error):
+        return msg, has_id, msg_id, None
+
+    return None, has_id, msg_id, jsonrpc_error(msg_id, -32600, "invalid_request_shape")
 
 
 class McpHttpBridge:
@@ -118,8 +311,26 @@ class McpHttpBridge:
         self._tokens = token_provider
         self._timeout = timeout
         self._session_id = None
+        self._protocol_version = None
+        self._known_tokens = set()
+        self._opener = urllib.request.build_opener(NoRedirectHandler())
 
-    def _post_once(self, body_bytes, token):
+    def _contains_token(self, text):
+        for tok in self._known_tokens:
+            if tok and tok in text:
+                return True
+        return False
+
+    def _capture_protocol_version(self, obj, is_initialize):
+        if not is_initialize or not isinstance(obj, dict):
+            return
+        result = obj.get("result")
+        if isinstance(result, dict):
+            pv = result.get("protocolVersion")
+            if isinstance(pv, str) and pv.strip():
+                self._protocol_version = pv.strip()
+
+    def _open_once(self, body_bytes, token):
         headers = {
             "Authorization": f"Bearer {token}",
             "Content-Type": "application/json",
@@ -129,57 +340,159 @@ class McpHttpBridge:
             headers["x-goog-user-project"] = self._project
         if self._session_id:
             headers["Mcp-Session-Id"] = self._session_id
+        if self._protocol_version:
+            headers["MCP-Protocol-Version"] = self._protocol_version
         req = urllib.request.Request(self._url, data=body_bytes, method="POST", headers=headers)
-        with urllib.request.urlopen(req, timeout=self._timeout) as resp:
-            sid = resp.headers.get("Mcp-Session-Id")
-            if sid:
-                self._session_id = sid
-            ctype = resp.headers.get("Content-Type", "").lower()
-            raw = resp.read().decode("utf-8", errors="replace")
-            return resp.status, ctype, raw
+        return self._opener.open(req, timeout=self._timeout)
 
-    def forward(self, raw_line):
+    def _sanitize_and_compact(self, raw_payload, has_id, msg_id, is_initialize):
+        if self._contains_token(raw_payload):
+            return None, (jsonrpc_error(msg_id, -32006, "upstream_token_reflection_blocked") if has_id else None)
+        if not check_json_depth(raw_payload, MAX_JSON_DEPTH):
+            return None, (jsonrpc_error(msg_id, -32004, "upstream_json_depth_exceeded") if has_id else None)
         try:
-            msg = json.loads(raw_line)
-        except json.JSONDecodeError:
-            return [jsonrpc_error(None, -32700, "invalid_json")]
+            obj = json.loads(raw_payload)
+        except (json.JSONDecodeError, RecursionError):
+            return None, (jsonrpc_error(msg_id, -32004, "upstream_invalid_json") if has_id else None)
+        compact = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+        if self._contains_token(compact):
+            return None, (jsonrpc_error(msg_id, -32006, "upstream_token_reflection_blocked") if has_id else None)
+        self._capture_protocol_version(obj, is_initialize)
+        return compact, None
 
-        has_id = isinstance(msg, dict) and "id" in msg and msg["id"] is not None
-        msg_id = msg.get("id") if has_id else None
+    def _stream_sse(self, resp, has_id, msg_id, is_initialize):
+        data_lines = []
+        event_bytes = 0
+        emitted = 0
+
+        def flush_event():
+            nonlocal data_lines, event_bytes, emitted
+            if not data_lines:
+                return None, None
+            payload = "\n".join(data_lines).strip()
+            data_lines = []
+            event_bytes = 0
+            if not payload or payload == "[DONE]":
+                return None, None
+            compact, err = self._sanitize_and_compact(payload, has_id, msg_id, is_initialize)
+            if err is not None:
+                return None, err
+            if compact is not None:
+                emitted += 1
+            return compact, None
+
+        while True:
+            raw_line = resp.readline(MAX_SSE_LINE_BYTES + 1)
+            if not raw_line:
+                break
+            if len(raw_line) > MAX_SSE_LINE_BYTES and not raw_line.endswith((b"\n", b"\r")):
+                if has_id:
+                    yield jsonrpc_error(msg_id, -32004, "upstream_sse_line_too_large")
+                return
+            line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+            if line.startswith(":"):
+                continue
+            if line == "":
+                out, err = flush_event()
+                if err is not None:
+                    yield err
+                    return
+                if out is not None:
+                    yield out
+                continue
+            if line.startswith("data:"):
+                val = line[5:]
+                if val.startswith(" "):
+                    val = val[1:]
+                event_bytes += len(val.encode("utf-8")) + 1
+                if event_bytes > MAX_SSE_EVENT_BYTES:
+                    if has_id:
+                        yield jsonrpc_error(msg_id, -32004, "upstream_sse_event_too_large")
+                    return
+                data_lines.append(val)
+
+        out, err = flush_event()
+        if err is not None:
+            yield err
+            return
+        if out is not None:
+            yield out
+
+        if emitted == 0 and has_id:
+            yield jsonrpc_error(msg_id, -32004, "upstream_empty_sse_stream")
+
+    def iter_forward(self, raw_line):
+        msg, has_id, msg_id, err = validate_jsonrpc_message(raw_line)
+        if err is not None:
+            yield err
+            return
+
+        is_initialize = msg.get("method") == "initialize"
         body_bytes = raw_line.encode("utf-8")
 
         for attempt in range(2):
             try:
                 token = self._tokens.get(force_refresh=(attempt == 1))
-                status, ctype, raw = self._post_once(body_bytes, token)
+                self._known_tokens.add(token)
+                resp = self._open_once(body_bytes, token)
+            except RedirectBlockedError as exc:
+                if has_id:
+                    yield jsonrpc_error(msg_id, -32005, f"upstream_redirect_blocked_{exc.code}")
+                return
             except urllib.error.HTTPError as exc:
                 if exc.code == 401 and attempt == 0:
                     continue
-                if not has_id:
-                    return []
-                return [jsonrpc_error(msg_id, -32001, f"upstream_http_{exc.code}")]
+                if has_id:
+                    yield jsonrpc_error(msg_id, -32001, f"upstream_http_{exc.code}")
+                return
             except RuntimeError as exc:
-                if not has_id:
-                    return []
-                return [jsonrpc_error(msg_id, -32002, str(exc))]
+                if has_id:
+                    yield jsonrpc_error(msg_id, -32002, str(exc))
+                return
             except Exception as exc:
-                if not has_id:
-                    return []
-                return [jsonrpc_error(msg_id, -32003, f"upstream_error:{type(exc).__name__}")]
+                if has_id:
+                    yield jsonrpc_error(msg_id, -32003, f"upstream_error:{type(exc).__name__}")
+                return
 
-            if status in (202, 204) or not raw.strip():
-                return []
-            if "text/event-stream" in ctype:
-                return extract_sse_messages(raw)
-            compact = raw.strip()
-            # Ensure single-line JSON-RPC output for stdio framing.
-            try:
-                return [json.dumps(json.loads(compact), ensure_ascii=False)]
-            except json.JSONDecodeError:
-                if not has_id:
-                    return []
-                return [jsonrpc_error(msg_id, -32004, "upstream_invalid_json")]
-        return [jsonrpc_error(msg_id, -32001, "upstream_http_401")] if has_id else []
+            with resp:
+                sid = resp.headers.get("Mcp-Session-Id")
+                if sid:
+                    self._session_id = sid
+                status = resp.status
+                ctype = resp.headers.get("Content-Type", "").lower()
+
+                if status in (202, 204):
+                    if has_id:
+                        yield jsonrpc_error(msg_id, -32004, f"upstream_empty_http_{status}")
+                    return
+
+                if "text/event-stream" in ctype:
+                    yield from self._stream_sse(resp, has_id, msg_id, is_initialize)
+                    return
+
+                raw_bytes = resp.read(MAX_RESPONSE_BYTES + 1)
+                if len(raw_bytes) > MAX_RESPONSE_BYTES:
+                    if has_id:
+                        yield jsonrpc_error(msg_id, -32004, "upstream_response_too_large")
+                    return
+                raw_text = raw_bytes.decode("utf-8", errors="replace").strip()
+                if not raw_text:
+                    if has_id:
+                        yield jsonrpc_error(msg_id, -32004, "upstream_empty_response")
+                    return
+                compact, cerr = self._sanitize_and_compact(raw_text, has_id, msg_id, is_initialize)
+                if cerr is not None:
+                    yield cerr
+                    return
+                if compact is not None:
+                    yield compact
+                return
+
+        if has_id:
+            yield jsonrpc_error(msg_id, -32001, "upstream_http_401")
+
+    def forward(self, raw_line):
+        return list(self.iter_forward(raw_line))
 
 
 def main(argv):
@@ -190,8 +503,8 @@ def main(argv):
     parser.add_argument("--url", required=True, help="Target remote MCP Streamable HTTP URL.")
     parser.add_argument(
         "--project",
-        default=os.environ.get("AP_GOOGLE_MCP_PROJECT", DEFAULT_PROJECT),
-        help="GCP project for x-goog-user-project header.",
+        default="",
+        help="GCP project for x-goog-user-project header (defaults to AP_GOOGLE_BILLING_PROJECT / CLOUDSDK_CORE_PROJECT / ADC quota_project_id).",
     )
     parser.add_argument("--token-ttl", type=int, default=300, help="In-memory token cache TTL in seconds.")
     parser.add_argument("--timeout", type=int, default=30, help="HTTP request timeout in seconds.")
@@ -208,18 +521,30 @@ def main(argv):
         print(json.dumps({"error": {"code": "invalid_url", "detail": str(exc)}}), file=sys.stderr)
         return 2
 
+    project = resolve_billing_project(args.project)
     bridge = McpHttpBridge(
         target_url,
-        args.project.strip(),
+        project,
         TokenProvider(ttl_seconds=args.token_ttl),
         timeout=args.timeout,
     )
 
-    for raw_line in sys.stdin:
+    while True:
+        raw_line = sys.stdin.readline(MAX_INPUT_LINE_BYTES + 1)
+        if not raw_line:
+            break
+        if len(raw_line) > MAX_INPUT_LINE_BYTES and not raw_line.endswith("\n"):
+            while True:
+                discard = sys.stdin.readline(65536)
+                if not discard or discard.endswith("\n"):
+                    break
+            sys.stdout.write(jsonrpc_error(None, -32600, "request_too_large") + "\n")
+            sys.stdout.flush()
+            continue
         line = raw_line.strip()
         if not line:
             continue
-        for out_line in bridge.forward(line):
+        for out_line in bridge.iter_forward(line):
             sys.stdout.write(out_line + "\n")
             sys.stdout.flush()
     return 0

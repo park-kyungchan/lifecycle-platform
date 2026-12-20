@@ -27,20 +27,48 @@ from pathlib import Path
 
 DRIVE_MCP_URL = "https://drivemcp.googleapis.com/mcp/v1"
 NOTEBOOK_MCP_URL = "https://notebook.googleapis.com/mcp"
+DEFAULT_POLICY_PATH = "/etc/agent-platform/policy.json"
 
 
-def resolve_host_home(home):
-    """Return host /root when running inside an AGY per-account HOME wrapper."""
-    raw = str(home)
-    if "/.agy-accounts/" in raw and Path("/root/.config").is_dir():
-        return Path("/root")
-    return Path(home)
+def configured_agy_homes(policy_path=None):
+    """Return realpaths of exact AGY account homes configured in policy.json."""
+    path = Path(policy_path or os.environ.get("AP_POLICY_PATH") or DEFAULT_POLICY_PATH)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return frozenset()
+    accounts = data.get("accounts")
+    if not isinstance(accounts, dict):
+        return frozenset()
+    agy = accounts.get("agy")
+    if not isinstance(agy, list):
+        return frozenset()
+    homes = set()
+    for entry in agy:
+        if isinstance(entry, str) and entry.strip():
+            homes.add(os.path.realpath(entry.strip()))
+    return frozenset(homes)
 
 
-def gcloud_env(home):
+def resolve_host_home(home, policy_path=None, host_root="/root"):
+    """Return host_root only when home matches an exact configured AGY account home."""
+    raw = str(home or "").strip()
+    if not raw:
+        return Path(raw)
+    real_home = os.path.realpath(raw)
+    if real_home in configured_agy_homes(policy_path=policy_path) and (Path(host_root) / ".config").is_dir():
+        return Path(host_root)
+    return Path(raw)
+
+
+def gcloud_env(home, policy_path=None, host_root="/root"):
     env = dict(os.environ)
-    host_home = resolve_host_home(home)
-    if host_home != Path(home):
+    env["CLOUDSDK_CORE_LOG_HTTP"] = "false"
+    env["CLOUDSDK_CORE_DISABLE_FILE_LOGGING"] = "true"
+    env["CLOUDSDK_CORE_VERBOSITY"] = "none"
+    env["CLOUDSDK_CORE_DISABLE_PROMPTS"] = "1"
+    host_home = resolve_host_home(home, policy_path=policy_path, host_root=host_root)
+    if os.path.realpath(str(host_home)) != os.path.realpath(str(home)):
         env["HOME"] = str(host_home)
     return env
 

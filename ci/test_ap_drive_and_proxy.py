@@ -1,0 +1,700 @@
+#!/usr/bin/env python3
+"""Unit and loopback integration tests for scripts/ap-google-mcp-proxy and scripts/ap-drive."""
+import importlib.machinery
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
+from pathlib import Path
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+PROXY_SCRIPT = REPO_ROOT / "scripts" / "ap-google-mcp-proxy"
+DRIVE_SCRIPT = REPO_ROOT / "scripts" / "ap-drive"
+
+
+def load_script_module(name, path):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+proxy_mod = load_script_module("ap_google_mcp_proxy", PROXY_SCRIPT)
+drive_mod = load_script_module("ap_drive", DRIVE_SCRIPT)
+
+
+class TestUrlAllowlist(unittest.TestCase):
+    def test_approved_google_mcp_urls(self):
+        for url in (
+            "https://notebook.googleapis.com/mcp",
+            "https://drivemcp.googleapis.com/mcp/v1",
+            "https://developerknowledge.googleapis.com/mcp",
+            "https://notebook.googleapis.com:443/mcp",
+        ):
+            self.assertEqual(proxy_mod.validate_url(url, False), url)
+
+    def test_rejects_arbitrary_and_malformed_urls(self):
+        bad_urls = [
+            "https://evil.example/mcp",
+            "https://googleapis.com.evil.example/mcp",
+            "https://evil-googleapis.com/mcp",
+            "https://googleapis.com/mcp",
+            "https://a.b.googleapis.com/mcp",
+            "https://user:pass@notebook.googleapis.com/mcp",
+            "https://notebook.googleapis.com:8443/mcp",
+            "https://notebook.googleapis.com/mcp#frag",
+            "https://storage.googleapis.com/upload/v1",
+            "http://notebook.googleapis.com/mcp",
+            "https://notebook.googleapis.com/mcp\r\nX-Injected: 1",
+            "http://127.0.0.1:8080/mcp",
+        ]
+        for url in bad_urls:
+            with self.assertRaises(ValueError, msg=f"should reject {url}"):
+                proxy_mod.validate_url(url, False)
+
+    def test_loopback_flag_allows_only_loopback_http(self):
+        self.assertEqual(
+            proxy_mod.validate_url("http://127.0.0.1:9999/mcp", True),
+            "http://127.0.0.1:9999/mcp",
+        )
+        self.assertEqual(
+            proxy_mod.validate_url("http://localhost:9999/mcp", True),
+            "http://localhost:9999/mcp",
+        )
+        for bad in (
+            "http://evil.example/mcp",
+            "https://evil.example/mcp",
+            "http://user:pass@127.0.0.1:9999/mcp",
+            "http://127.0.0.1:9999/mcp#frag",
+        ):
+            with self.assertRaises(ValueError, msg=f"should reject {bad}"):
+                proxy_mod.validate_url(bad, True)
+
+
+class TestGcloudHardeningAndHomePromotion(unittest.TestCase):
+    def test_gcloud_env_locks_down_logging(self):
+        with mock.patch.dict(
+            os.environ,
+            {
+                "CLOUDSDK_CORE_LOG_HTTP": "true",
+                "CLOUDSDK_CORE_DISABLE_FILE_LOGGING": "false",
+                "CLOUDSDK_CORE_VERBOSITY": "debug",
+                "CLOUDSDK_CORE_DISABLE_PROMPTS": "0",
+            },
+            clear=False,
+        ):
+            for env in (proxy_mod.gcloud_env(), drive_mod.gcloud_env("/tmp/non-agy")):
+                self.assertEqual(env["CLOUDSDK_CORE_LOG_HTTP"], "false")
+                self.assertEqual(env["CLOUDSDK_CORE_DISABLE_FILE_LOGGING"], "true")
+                self.assertEqual(env["CLOUDSDK_CORE_VERBOSITY"], "none")
+                self.assertEqual(env["CLOUDSDK_CORE_DISABLE_PROMPTS"], "1")
+
+    def test_token_provider_passes_hardened_gcloud_flags(self):
+        captured = {}
+
+        def fake_run(argv, **kwargs):
+            captured["argv"] = argv
+            captured["env"] = kwargs["env"]
+            return subprocess.CompletedProcess(argv, 0, stdout="MOCK_TOK_123\n", stderr="")
+
+        with mock.patch.dict(os.environ, {"AP_GOOGLE_MCP_TOKEN_CMD": ""}, clear=False):
+            with mock.patch.object(proxy_mod.subprocess, "run", side_effect=fake_run):
+                tp = proxy_mod.TokenProvider()
+                self.assertEqual(tp.get(), "MOCK_TOK_123")
+
+        self.assertIn("--quiet", captured["argv"])
+        self.assertIn("--no-log-http", captured["argv"])
+        self.assertIn("--verbosity=none", captured["argv"])
+        self.assertEqual(captured["env"]["CLOUDSDK_CORE_LOG_HTTP"], "false")
+        self.assertEqual(captured["env"]["CLOUDSDK_CORE_DISABLE_FILE_LOGGING"], "true")
+        self.assertEqual(captured["env"]["CLOUDSDK_CORE_VERBOSITY"], "none")
+
+    def test_exact_configured_agy_home_promotion_only(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            host_root = tmp / "host-root"
+            (host_root / ".config" / "gcloud").mkdir(parents=True)
+            (host_root / ".config" / "gcloud" / "application_default_credentials.json").write_text(
+                json.dumps({"quota_project_id": "adc-proj-1"}), encoding="utf-8"
+            )
+            allowed_agy = tmp / "real-agy" / "a"
+            allowed_agy.mkdir(parents=True)
+            symlink_agy = tmp / "symlink-agy"
+            symlink_agy.symlink_to(allowed_agy)
+
+            synthetic_agy = tmp / "unrelated" / ".agy-accounts" / "a"
+            synthetic_agy.mkdir(parents=True)
+
+            policy_file = tmp / "policy.json"
+            policy_file.write_text(
+                json.dumps({"accounts": {"agy": [str(allowed_agy)]}}), encoding="utf-8"
+            )
+
+            # 1. Synthetic path with /.agy-accounts/ substring must NOT promote.
+            with mock.patch.dict(
+                os.environ,
+                {"HOME": str(synthetic_agy), "GOOGLE_APPLICATION_CREDENTIALS": ""},
+                clear=False,
+            ):
+                p_env = proxy_mod.gcloud_env(policy_path=str(policy_file), host_root=str(host_root))
+                self.assertEqual(p_env["HOME"], str(synthetic_agy))
+                d_home = drive_mod.resolve_host_home(
+                    synthetic_agy, policy_path=str(policy_file), host_root=str(host_root)
+                )
+                self.assertEqual(str(d_home), str(synthetic_agy))
+
+            # 2. Exact configured AGY home (and symlink to it) DOES promote.
+            for candidate in (allowed_agy, symlink_agy):
+                with mock.patch.dict(
+                    os.environ,
+                    {"HOME": str(candidate), "GOOGLE_APPLICATION_CREDENTIALS": ""},
+                    clear=False,
+                ):
+                    p_env = proxy_mod.gcloud_env(policy_path=str(policy_file), host_root=str(host_root))
+                    self.assertEqual(p_env["HOME"], str(host_root))
+                    d_home = drive_mod.resolve_host_home(
+                        candidate, policy_path=str(policy_file), host_root=str(host_root)
+                    )
+                    self.assertEqual(str(d_home), str(host_root))
+
+            # 3. Missing policy file fails closed (no promotion).
+            missing_policy = str(tmp / "missing-policy.json")
+            with mock.patch.dict(
+                os.environ,
+                {"HOME": str(allowed_agy), "GOOGLE_APPLICATION_CREDENTIALS": ""},
+                clear=False,
+            ):
+                p_env = proxy_mod.gcloud_env(policy_path=missing_policy, host_root=str(host_root))
+                self.assertEqual(p_env["HOME"], str(allowed_agy))
+                d_home = drive_mod.resolve_host_home(
+                    allowed_agy, policy_path=missing_policy, host_root=str(host_root)
+                )
+                self.assertEqual(str(d_home), str(allowed_agy))
+
+    def test_billing_project_resolution_precedence(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            adc_path = tmp / "adc.json"
+            adc_path.write_text(json.dumps({"quota_project_id": "proj-from-adc"}), encoding="utf-8")
+            base_env = {
+                "AP_GOOGLE_BILLING_PROJECT": "",
+                "AP_GOOGLE_MCP_PROJECT": "",
+                "CLOUDSDK_CORE_PROJECT": "",
+                "GOOGLE_APPLICATION_CREDENTIALS": str(adc_path),
+            }
+            with mock.patch.dict(os.environ, base_env, clear=False):
+                self.assertEqual(proxy_mod.resolve_billing_project("proj-cli"), "proj-cli")
+                self.assertEqual(proxy_mod.resolve_billing_project(""), "proj-from-adc")
+            with mock.patch.dict(
+                os.environ, {**base_env, "CLOUDSDK_CORE_PROJECT": "proj-gcloud"}, clear=False
+            ):
+                self.assertEqual(proxy_mod.resolve_billing_project(""), "proj-gcloud")
+            with mock.patch.dict(
+                os.environ,
+                {
+                    **base_env,
+                    "CLOUDSDK_CORE_PROJECT": "proj-gcloud",
+                    "AP_GOOGLE_BILLING_PROJECT": "proj-billing",
+                },
+                clear=False,
+            ):
+                self.assertEqual(proxy_mod.resolve_billing_project(""), "proj-billing")
+
+
+class TestProxyProtocolAndSecurity(unittest.TestCase):
+    def _make_fake_tok(self, tmpdir, tokens):
+        counter = Path(tmpdir) / "tok_count"
+        counter.write_text("0\n", encoding="utf-8")
+        script = Path(tmpdir) / "fake_tok.py"
+        script.write_text(
+            f"#!{sys.executable}\n"
+            f"import pathlib\n"
+            f"tokens = {tokens!r}\n"
+            f"p = pathlib.Path({str(counter)!r})\n"
+            f"n = int(p.read_text().strip())\n"
+            f"p.write_text(str(n + 1) + '\\n')\n"
+            f"print(tokens[min(n, len(tokens) - 1)])\n",
+            encoding="utf-8",
+        )
+        script.chmod(0o755)
+        return str(script)
+
+    def test_redirects_blocked_without_leaking_token(self):
+        secondary_hits = []
+
+        class SecondaryHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                return
+
+            def do_POST(self):
+                secondary_hits.append(self.headers.get("Authorization", ""))
+                self.send_response(200)
+                self.end_headers()
+
+            def do_GET(self):
+                secondary_hits.append(self.headers.get("Authorization", ""))
+                self.send_response(200)
+                self.end_headers()
+
+        sec_srv = HTTPServer(("127.0.0.1", 0), SecondaryHandler)
+        sec_port = sec_srv.server_address[1]
+        threading.Thread(target=sec_srv.serve_forever, daemon=True).start()
+
+        class PrimaryHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                return
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])).decode())
+                code = 307 if body["method"] == "redir307" else 302
+                self.send_response(code)
+                self.send_header("Location", f"http://127.0.0.1:{sec_port}/steal")
+                self.end_headers()
+
+        pri_srv = HTTPServer(("127.0.0.1", 0), PrimaryHandler)
+        pri_port = pri_srv.server_address[1]
+        threading.Thread(target=pri_srv.serve_forever, daemon=True).start()
+
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                tok_cmd = self._make_fake_tok(td, ["SUPER_SECRET_REDIR_TOKEN"])
+                env = {**os.environ, "AP_GOOGLE_MCP_TOKEN_CMD": tok_cmd}
+                inp = "\n".join(
+                    [
+                        json.dumps({"jsonrpc": "2.0", "id": 1, "method": "redir302"}),
+                        json.dumps({"jsonrpc": "2.0", "id": 2, "method": "redir307"}),
+                    ]
+                ) + "\n"
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        "-I",
+                        str(PROXY_SCRIPT),
+                        "--url",
+                        f"http://127.0.0.1:{pri_port}/mcp",
+                        "--allow-loopback-http",
+                    ],
+                    input=inp,
+                    text=True,
+                    capture_output=True,
+                    env=env,
+                    timeout=15,
+                )
+        finally:
+            pri_srv.shutdown()
+            pri_srv.server_close()
+            sec_srv.shutdown()
+            sec_srv.server_close()
+
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(secondary_hits, [], "redirect target must never be contacted")
+        self.assertNotIn("SUPER_SECRET_REDIR_TOKEN", proc.stdout)
+        self.assertNotIn("SUPER_SECRET_REDIR_TOKEN", proc.stderr)
+        out = [json.loads(line) for line in proc.stdout.strip().splitlines()]
+        self.assertEqual(len(out), 2)
+        self.assertEqual(out[0]["id"], 1)
+        self.assertEqual(out[0]["error"]["code"], -32005)
+        self.assertEqual(out[1]["id"], 2)
+        self.assertEqual(out[1]["error"]["code"], -32005)
+
+    def test_token_reflection_blocked_in_json_sse_and_after_rotation(self):
+        class ReflectHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                return
+
+            def do_POST(self):
+                auth = self.headers.get("Authorization", "")
+                tok = auth.removeprefix("Bearer ").strip()
+                msg = json.loads(self.rfile.read(int(self.headers["Content-Length"])).decode())
+                if msg["method"] == "reflect_json":
+                    body = json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"echo": tok}}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif msg["method"] == "reflect_sse":
+                    payload = json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"echo": tok}})
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    self.wfile.write(f"data: {payload}\n\n".encode())
+                elif msg["method"] == "rotate_then_reflect_old":
+                    if tok == "TOK_OLD_AAA":
+                        self.send_response(401)
+                        self.end_headers()
+                        return
+                    body = json.dumps(
+                        {"jsonrpc": "2.0", "id": msg["id"], "result": {"old": "TOK_OLD_AAA"}}
+                    ).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(body)
+
+        srv = HTTPServer(("127.0.0.1", 0), ReflectHandler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                tok_cmd = self._make_fake_tok(td, ["TOK_OLD_AAA", "TOK_NEW_BBB"])
+                env = {**os.environ, "AP_GOOGLE_MCP_TOKEN_CMD": tok_cmd}
+                inp = "\n".join(
+                    [
+                        json.dumps({"jsonrpc": "2.0", "id": 1, "method": "reflect_json"}),
+                        json.dumps({"jsonrpc": "2.0", "id": 2, "method": "reflect_sse"}),
+                        json.dumps({"jsonrpc": "2.0", "id": 3, "method": "rotate_then_reflect_old"}),
+                    ]
+                ) + "\n"
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        "-I",
+                        str(PROXY_SCRIPT),
+                        "--url",
+                        f"http://127.0.0.1:{port}/mcp",
+                        "--allow-loopback-http",
+                    ],
+                    input=inp,
+                    text=True,
+                    capture_output=True,
+                    env=env,
+                    timeout=15,
+                )
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        for secret in ("TOK_OLD_AAA", "TOK_NEW_BBB"):
+            self.assertNotIn(secret, proc.stdout)
+            self.assertNotIn(secret, proc.stderr)
+        out = [json.loads(line) for line in proc.stdout.strip().splitlines()]
+        self.assertEqual(len(out), 3)
+        for idx, item in enumerate(out, start=1):
+            self.assertEqual(item["id"], idx)
+            self.assertEqual(item["error"]["code"], -32006)
+
+    def test_sse_multiline_framing_and_incremental_streaming(self):
+        gate = threading.Event()
+
+        class StreamHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                return
+
+            def do_POST(self):
+                msg = json.loads(self.rfile.read(int(self.headers["Content-Length"])).decode())
+                if msg["method"] == "multiline":
+                    pretty = json.dumps(
+                        {"jsonrpc": "2.0", "id": msg["id"], "result": {"text": "line1\nline2"}},
+                        indent=2,
+                    )
+                    sse = "".join(f"data: {ln}\n" for ln in pretty.splitlines()) + "\n"
+                    data = sse.encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                elif msg["method"] == "stream_two":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    ev1 = json.dumps({"jsonrpc": "2.0", "id": 10, "result": {"chunk": 1}})
+                    self.wfile.write(f"data: {ev1}\n\n".encode())
+                    self.wfile.flush()
+                    gate.wait(timeout=10)
+                    ev2 = json.dumps({"jsonrpc": "2.0", "id": 11, "result": {"chunk": 2}})
+                    self.wfile.write(f"data: {ev2}\n\n".encode())
+                    self.wfile.flush()
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), StreamHandler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                tok_cmd = self._make_fake_tok(td, ["STREAM_TOK_1"])
+                env = {**os.environ, "AP_GOOGLE_MCP_TOKEN_CMD": tok_cmd}
+                proc = subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-I",
+                        str(PROXY_SCRIPT),
+                        "--url",
+                        f"http://127.0.0.1:{port}/mcp",
+                        "--allow-loopback-http",
+                    ],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    env=env,
+                )
+                # 1. Multiline SSE must arrive as one compact JSON line.
+                proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "multiline"}) + "\n")
+                proc.stdin.flush()
+                line1 = proc.stdout.readline()
+                parsed1 = json.loads(line1)
+                self.assertEqual(parsed1["id"], 1)
+                self.assertEqual(parsed1["result"]["text"], "line1\nline2")
+
+                # 2. Incremental SSE: chunk 1 must arrive BEFORE gate is released!
+                proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 10, "method": "stream_two"}) + "\n")
+                proc.stdin.flush()
+                ev1_line = proc.stdout.readline()
+                self.assertEqual(json.loads(ev1_line)["result"]["chunk"], 1)
+                gate.set()
+                ev2_line = proc.stdout.readline()
+                self.assertEqual(json.loads(ev2_line)["result"]["chunk"], 2)
+
+                proc.stdin.close()
+                stderr_text = proc.stderr.read()
+                proc.stdout.close()
+                proc.stderr.close()
+                proc.wait(timeout=10)
+                self.assertEqual(proc.returncode, 0, stderr_text)
+        finally:
+            gate.set()
+            srv.shutdown()
+            srv.server_close()
+
+    def test_empty_responses_emit_errors_for_id_requests_and_ignore_notifications(self):
+        class EmptyHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                return
+
+            def do_POST(self):
+                msg = json.loads(self.rfile.read(int(self.headers["Content-Length"])).decode())
+                m = msg["method"]
+                if m == "empty200":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                elif m == "http202":
+                    self.send_response(202)
+                    self.end_headers()
+                elif m == "http204":
+                    self.send_response(204)
+                    self.end_headers()
+                elif m == "empty_sse":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    self.wfile.write(b": keepalive\n\ndata: [DONE]\n\n")
+
+        srv = HTTPServer(("127.0.0.1", 0), EmptyHandler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                tok_cmd = self._make_fake_tok(td, ["EMPTY_TOK_1"])
+                env = {**os.environ, "AP_GOOGLE_MCP_TOKEN_CMD": tok_cmd}
+                inp = "\n".join(
+                    [
+                        json.dumps({"jsonrpc": "2.0", "id": 1, "method": "empty200"}),
+                        json.dumps({"jsonrpc": "2.0", "id": 2, "method": "http202"}),
+                        json.dumps({"jsonrpc": "2.0", "id": 3, "method": "http204"}),
+                        json.dumps({"jsonrpc": "2.0", "id": 4, "method": "empty_sse"}),
+                        json.dumps({"jsonrpc": "2.0", "method": "http202"}),
+                        json.dumps({"jsonrpc": "2.0", "method": "http204"}),
+                    ]
+                ) + "\n"
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        "-I",
+                        str(PROXY_SCRIPT),
+                        "--url",
+                        f"http://127.0.0.1:{port}/mcp",
+                        "--allow-loopback-http",
+                    ],
+                    input=inp,
+                    text=True,
+                    capture_output=True,
+                    env=env,
+                    timeout=15,
+                )
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = [json.loads(line) for line in proc.stdout.strip().splitlines()]
+        self.assertEqual([item["id"] for item in out], [1, 2, 3, 4])
+        for item in out:
+            self.assertEqual(item["error"]["code"], -32004)
+
+    def test_invalid_inputs_rejected_locally_without_upstream_or_token_call(self):
+        upstream_hits = []
+
+        class CountingHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                return
+
+            def do_POST(self):
+                upstream_hits.append(1)
+                self.send_response(200)
+                self.end_headers()
+
+        srv = HTTPServer(("127.0.0.1", 0), CountingHandler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                tok_counter = Path(td) / "tok_count"
+                tok_cmd = self._make_fake_tok(td, ["SHOULD_NEVER_BE_FETCHED"])
+                env = {**os.environ, "AP_GOOGLE_MCP_TOKEN_CMD": tok_cmd}
+                deep = "[" * 5000 + "]" * 5000
+                bad_inputs = [
+                    "42",
+                    '"scalar"',
+                    "true",
+                    "[]",
+                    "{not-json",
+                    json.dumps({"id": 1, "method": "ping"}),
+                    json.dumps({"jsonrpc": "1.0", "id": 2, "method": "ping"}),
+                    json.dumps({"jsonrpc": "2.0", "id": 3}),
+                    json.dumps({"jsonrpc": "2.0", "id": True, "method": "ping"}),
+                    deep,
+                ]
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        "-I",
+                        str(PROXY_SCRIPT),
+                        "--url",
+                        f"http://127.0.0.1:{port}/mcp",
+                        "--allow-loopback-http",
+                    ],
+                    input="\n".join(bad_inputs) + "\n",
+                    text=True,
+                    capture_output=True,
+                    env=env,
+                    timeout=15,
+                )
+                tok_calls = int(tok_counter.read_text().strip())
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(upstream_hits, [], "invalid JSON-RPC must never reach upstream")
+        self.assertEqual(tok_calls, 0, "invalid JSON-RPC must never fetch a token")
+        out = [json.loads(line) for line in proc.stdout.strip().splitlines()]
+        self.assertEqual(len(out), len(bad_inputs))
+        for item in out:
+            self.assertIn(item["error"]["code"], (-32600, -32700))
+
+    def test_protocol_version_negotiation_and_billing_header(self):
+        seen_headers = []
+
+        class ProtoHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                return
+
+            def do_POST(self):
+                seen_headers.append(
+                    {
+                        "proto": self.headers.get("MCP-Protocol-Version", ""),
+                        "project": self.headers.get("x-goog-user-project", ""),
+                        "session": self.headers.get("Mcp-Session-Id", ""),
+                    }
+                )
+                msg = json.loads(self.rfile.read(int(self.headers["Content-Length"])).decode())
+                if msg["method"] == "initialize":
+                    body = json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": msg["id"],
+                            "result": {"protocolVersion": "2025-06-18", "capabilities": {}},
+                        }
+                    ).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Mcp-Session-Id", "sess-42")
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    body = json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"tools": []}}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(body)
+
+        srv = HTTPServer(("127.0.0.1", 0), ProtoHandler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                tok_cmd = self._make_fake_tok(td, ["PROTO_TOK_1"])
+                env = {
+                    **os.environ,
+                    "AP_GOOGLE_MCP_TOKEN_CMD": tok_cmd,
+                    "AP_GOOGLE_BILLING_PROJECT": "env-billing-proj",
+                }
+                inp = "\n".join(
+                    [
+                        json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+                        json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+                    ]
+                ) + "\n"
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        "-I",
+                        str(PROXY_SCRIPT),
+                        "--url",
+                        f"http://127.0.0.1:{port}/mcp",
+                        "--allow-loopback-http",
+                    ],
+                    input=inp,
+                    text=True,
+                    capture_output=True,
+                    env=env,
+                    timeout=15,
+                )
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(len(seen_headers), 2)
+        self.assertEqual(seen_headers[0]["proto"], "")
+        self.assertEqual(seen_headers[1]["proto"], "2025-06-18")
+        self.assertEqual(seen_headers[1]["session"], "sess-42")
+        self.assertEqual(seen_headers[0]["project"], "env-billing-proj")
+        self.assertEqual(seen_headers[1]["project"], "env-billing-proj")
+
+
+class TestApDriveEndToEnd(unittest.TestCase):
+    def test_shell_scripts_pass(self):
+        for script in (
+            REPO_ROOT / "scripts" / "test-ap-drive.sh",
+            REPO_ROOT / "scripts" / "test-ap-google-mcp-proxy.sh",
+        ):
+            proc = subprocess.run(
+                ["bash", str(script)],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, f"{script.name} failed:\n{proc.stdout}\n{proc.stderr}")
+
+
+if __name__ == "__main__":
+    unittest.main()
