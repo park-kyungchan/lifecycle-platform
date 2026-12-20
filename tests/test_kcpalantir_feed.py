@@ -294,9 +294,10 @@ class KcPalantirFeedPg17Test(unittest.TestCase):
               ('a1', 'close_finding', 'work', 'work', 1, '{{}}', {now_epoch - 60}, '{{}}', '{{}}', '[]', 'applied', NULL, 12),
               ('a2', 'dismiss_finding', 'work', 'work', 1, '{{}}', {now_epoch - 120}, '{{}}', '{{}}', '[]', 'applied', NULL, 24),
               ('a3', 'reopen_finding', 'work', 'work', 1, '{{}}', {now_epoch - 180}, '{{}}', '{{}}', '[]', 'applied', NULL, 36),
-              (NULL, 'record_check_run', 'work', 'work', 1, '{{}}', {now_epoch - 30}, '{{}}', '{{}}', '[]', 'refused', 'req_reused', 8);
+              (NULL, 'record_check_run', 'work', 'work', 1, '{{}}', {now_epoch - 30}, '{{}}', '{{}}', '[]', 'refused', 'request_id_reused', 8);
             """,
         )
+        _psql(cls.db_name, "ANALYZE work.action_log;")
 
     def _read_snapshot_as_ro(self) -> dict[str, object]:
         sql = """
@@ -328,6 +329,7 @@ class KcPalantirFeedPg17Test(unittest.TestCase):
         self.assertIn("DENIED_SQLSTATE=42501", proc.stderr, f"stmt={statement}\nstdout={proc.stdout}\nstderr={proc.stderr}")
 
     def test_submission_criteria_and_snapshot_aggregates(self) -> None:
+        _psql(self.db_name, "ANALYZE work.action_log;")
         snap = self._read_snapshot_as_ro()
         counts = snap["ontology_schema_counts"]
         self.assertEqual(counts["object_type_count"], 3)
@@ -349,6 +351,8 @@ class KcPalantirFeedPg17Test(unittest.TestCase):
         self.assertEqual(snap["active_leads"], 1)
         self.assertEqual(snap["rules_synced_rows"], 1)
         self.assertEqual(snap["finding_resurrection_14d"], {"resurrected_count": 1, "closed_count": 2, "rate_pct": 50.0})
+        self.assertEqual(snap["action_log_1h"]["req_reused"], 1)
+        self.assertEqual(snap["action_log_6h"]["req_reused"], 1)
 
         # Ensure private fields are stripped from quota_routes.
         self.assertEqual(snap["top_pool_provider"], "agy")
@@ -388,6 +392,47 @@ class KcPalantirFeedPg17Test(unittest.TestCase):
             "VALUES ('hold', 'x', '{}'::jsonb, 'r#1', 1, '{}', false)"
         )
         self._assert_sqlstate_42501("DELETE FROM work.heads WHERE type = 'hold'")
+
+    def test_sparse_multistep_probe_and_boundary_inversion(self) -> None:
+        now_epoch = int(time.time())
+        sql = f"""
+        BEGIN;
+        TRUNCATE work.action_log CASCADE;
+        ANALYZE work.action_log;
+        SET LOCAL ROLE kcpalantir_ro;
+        SELECT kcpalantir_feed.read_snapshot()::text;
+        RESET ROLE;
+        -- Sparse seq values > 1024 apart force multi-step exponential backward probing;
+        -- seq=16000 carries an inverted timestamp 120s earlier than seq=12000 inside the 6h window.
+        INSERT INTO work.action_log (
+          seq, action_id, action_type, domain, schema_domain, schema_version,
+          actor, submitted_at, parameters, basis, edits, outcome, code, elapsed_ms
+        ) VALUES
+          (10,    's1', 'close_finding',    'work', 'work', 1, '{{}}', {now_epoch - 1300000}, '{{}}', '{{}}', '[]', 'applied', NULL, 5),
+          (3000,  's2', 'reopen_finding',   'work', 'work', 1, '{{}}', {now_epoch - 900000},  '{{}}', '{{}}', '[]', 'applied', NULL, 5),
+          (12000, 's3', 'close_finding',    'work', 'work', 1, '{{}}', {now_epoch - 21400},   '{{}}', '{{}}', '[]', 'applied', NULL, 5),
+          (16000, 's4', 'record_check_run', 'work', 'work', 1, '{{}}', {now_epoch - 21520},   '{{}}', '{{}}', '[]', 'applied', NULL, 5),
+          (20000, 's5', 'record_check_run', 'work', 'work', 1, '{{}}', {now_epoch - 120},     '{{}}', '{{}}', '[]', 'applied', NULL, 5);
+        ANALYZE work.action_log;
+        SET LOCAL ROLE kcpalantir_ro;
+        SELECT kcpalantir_feed.read_snapshot()::text;
+        ROLLBACK;
+        """
+        try:
+            lines = [ln.strip() for ln in _psql(self.db_name, sql, tuples_only=True).stdout.splitlines() if ln.strip().startswith("{")]
+        finally:
+            # Rolled-back TRUNCATE resets PG17 n_live_tup to 0 until re-analyzed.
+            _psql(self.db_name, "ANALYZE work.action_log;")
+        self.assertEqual(len(lines), 2)
+        empty_snap, sparse_snap = json.loads(lines[0]), json.loads(lines[1])
+        self.assertEqual(empty_snap["core_tables"]["action_log"], 0)
+        self.assertEqual(empty_snap["action_log_6h"]["total"], 0)
+        self.assertEqual(empty_snap["finding_resurrection_14d"], {"resurrected_count": 0, "closed_count": 0, "rate_pct": None})
+        # Note: pg_stat_user_tables.n_live_tup reflects committed stats (checked in
+        # test_submission_criteria_and_snapshot_aggregates), so assert window aggregates here.
+        self.assertEqual(sparse_snap["action_log_6h"]["total"], 3)
+        self.assertEqual(sparse_snap["action_log_1h"]["total"], 1)
+        self.assertEqual(sparse_snap["finding_resurrection_14d"], {"resurrected_count": 1, "closed_count": 1, "rate_pct": 100.0})
 
 
 if __name__ == "__main__":

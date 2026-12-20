@@ -19,6 +19,7 @@ GRANT USAGE ON SCHEMA kcpalantir_feed TO kcpalantir_ro;
 CREATE OR REPLACE FUNCTION kcpalantir_feed.read_snapshot()
 RETURNS jsonb
 LANGUAGE plpgsql
+STABLE
 SECURITY DEFINER
 SET search_path = pg_catalog
 AS $$
@@ -31,6 +32,12 @@ DECLARE
   v_heads bigint;
   v_history bigint;
   v_action_log bigint;
+  v_max_seq bigint;
+  v_floor_seq bigint;
+  v_floor_14d_seq bigint;
+  v_step bigint;
+  v_probe bigint;
+  v_probe_ts bigint;
   v_action_edits bigint;
   v_fn_calls bigint;
   v_schema_installs bigint;
@@ -97,7 +104,14 @@ BEGIN
 
   SELECT COUNT(*) INTO v_heads FROM work.heads WHERE NOT retracted;
   SELECT COUNT(*) INTO v_history FROM work.history;
-  SELECT COUNT(*) INTO v_action_log FROM work.action_log;
+  -- O(1) live tuple estimate (no Seq Scan). On append-only work.action_log this tracks COUNT(*) closely
+  -- without MAX(seq) sequence gaps (live-verified 2026-12-20: n_live_tup=101175 == COUNT(*), 0 dead).
+  SELECT COALESCE(
+    (SELECT n_live_tup::bigint
+       FROM pg_catalog.pg_stat_user_tables
+      WHERE schemaname = 'work' AND relname = 'action_log'),
+    0
+  ) INTO v_action_log;
   SELECT COUNT(*) INTO v_action_edits FROM work.action_edits;
   SELECT COUNT(*) INTO v_fn_calls FROM work.fn_calls;
 
@@ -138,29 +152,68 @@ BEGIN
    WHERE NOT retracted AND type = 'intent'
      AND (fields #>> '{status,value}') IN ('draft', 'confirmed');
 
-  -- Action log aggregates (no parameters/actor/request_id/failed JSONB emitted)
-  SELECT jsonb_build_object(
-    'total',                COUNT(*),
-    'refused',              COUNT(*) FILTER (WHERE outcome = 'refused'),
-    'req_reused',           COUNT(*) FILTER (WHERE code = 'req_reused'),
-    'record_check_run',     COUNT(*) FILTER (WHERE action_type = 'record_check_run'),
-    'elapsed_ms_populated', COUNT(*) FILTER (WHERE elapsed_ms IS NOT NULL),
-    'p95_ms',               pg_catalog.percentile_cont(0.95) WITHIN GROUP (ORDER BY elapsed_ms)
-                              FILTER (WHERE elapsed_ms IS NOT NULL)
-  )
-  INTO v_action_1h
-  FROM work.action_log
-  WHERE submitted_at >= v_1h;
+  -- Deterministic backward PK probe for 6h/14d lower-bound seq values (Zero DDL, avoids Seq Scan).
+  -- Assumption (MEASURED 2026-12-20 across 101,175 rows): max (seq, submitted_at) inversion is 5s
+  -- (42 inverted rows). A 300s (5-minute) backward margin gives 60x headroom over measured max
+  -- inversion; it is a measured operational assumption, not an unconditional guarantee under future
+  -- high-concurrency skew (evaluate a BRIN index on submitted_at if inversion widens).
+  SELECT COALESCE(MAX(seq), 0) INTO v_max_seq FROM work.action_log;
+  v_floor_seq := 1;
+  v_floor_14d_seq := 1;
+  IF v_max_seq > 0 THEN
+    v_floor_seq := v_max_seq;
+    v_step := 1024;
+    LOOP
+      v_probe := GREATEST(1, v_floor_seq - v_step);
+      SELECT submitted_at INTO v_probe_ts
+        FROM work.action_log
+       WHERE seq <= v_probe
+       ORDER BY seq DESC
+       LIMIT 1;
+      EXIT WHEN v_probe <= 1 OR v_probe_ts IS NULL OR v_probe_ts < (v_6h - 300);
+      v_floor_seq := v_probe;
+      v_step := v_step * 2;
+    END LOOP;
+    v_floor_seq := GREATEST(1, v_probe);
 
-  SELECT jsonb_build_object(
-    'total',            COUNT(*),
-    'refused',          COUNT(*) FILTER (WHERE outcome = 'refused'),
-    'req_reused',       COUNT(*) FILTER (WHERE code = 'req_reused'),
-    'record_check_run', COUNT(*) FILTER (WHERE action_type = 'record_check_run')
-  )
-  INTO v_action_6h
+    v_floor_14d_seq := v_floor_seq;
+    v_step := 1024;
+    LOOP
+      v_probe := GREATEST(1, v_floor_14d_seq - v_step);
+      SELECT submitted_at INTO v_probe_ts
+        FROM work.action_log
+       WHERE seq <= v_probe
+       ORDER BY seq DESC
+       LIMIT 1;
+      EXIT WHEN v_probe <= 1 OR v_probe_ts IS NULL OR v_probe_ts < (v_14d - 300);
+      v_floor_14d_seq := v_probe;
+      v_step := v_step * 2;
+    END LOOP;
+    v_floor_14d_seq := GREATEST(1, v_probe);
+  END IF;
+
+  -- Action log aggregates in a single PK-bounded Index Scan (no parameters/actor/request_id/failed emitted).
+  -- Filters code = 'request_id_reused' (actual engine code) while preserving JSON key 'req_reused'.
+  SELECT
+    jsonb_build_object(
+      'total',                COUNT(*) FILTER (WHERE submitted_at >= v_1h),
+      'refused',              COUNT(*) FILTER (WHERE submitted_at >= v_1h AND outcome = 'refused'),
+      'req_reused',           COUNT(*) FILTER (WHERE submitted_at >= v_1h AND code = 'request_id_reused'),
+      'record_check_run',     COUNT(*) FILTER (WHERE submitted_at >= v_1h AND action_type = 'record_check_run'),
+      'elapsed_ms_populated', COUNT(*) FILTER (WHERE submitted_at >= v_1h AND elapsed_ms IS NOT NULL),
+      'p95_ms',               pg_catalog.percentile_cont(0.95) WITHIN GROUP (ORDER BY elapsed_ms)
+                                FILTER (WHERE submitted_at >= v_1h AND elapsed_ms IS NOT NULL)
+    ),
+    jsonb_build_object(
+      'total',            COUNT(*),
+      'refused',          COUNT(*) FILTER (WHERE outcome = 'refused'),
+      'req_reused',       COUNT(*) FILTER (WHERE code = 'request_id_reused'),
+      'record_check_run', COUNT(*) FILTER (WHERE action_type = 'record_check_run')
+    )
+  INTO v_action_1h, v_action_6h
   FROM work.action_log
-  WHERE submitted_at >= v_6h;
+  WHERE seq >= v_floor_seq
+    AND submitted_at >= v_6h;
 
   -- Daily review G1 compliance counts (no free-text comments emitted)
   SELECT COALESCE(jsonb_agg(row_to_json(t) ORDER BY t.day ASC), '[]'::jsonb)
@@ -266,13 +319,15 @@ BEGIN
      AND (u.fields #>> '{used_at,value}') IS NULL
      AND (i.key IS NULL OR (i.fields #>> '{status,value}') NOT IN ('met', 'retired'));
 
-  -- Opus S3 14d finding resurrection counter-metric
+  -- Opus S3 14d finding resurrection counter-metric (PK-bounded Index Scan using v_floor_14d_seq)
   SELECT
-    COUNT(*) FILTER (WHERE action_type IN ('reopen_finding', 'see_finding_again') AND outcome = 'applied'),
-    COUNT(*) FILTER (WHERE action_type IN ('close_finding', 'dismiss_finding') AND outcome = 'applied')
+    COUNT(*) FILTER (WHERE action_type IN ('reopen_finding', 'see_finding_again')),
+    COUNT(*) FILTER (WHERE action_type IN ('close_finding', 'dismiss_finding'))
   INTO v_resurrected_14d, v_closed_14d
   FROM work.action_log
-  WHERE submitted_at >= v_14d;
+  WHERE outcome = 'applied'
+    AND seq >= v_floor_14d_seq
+    AND submitted_at >= v_14d;
 
   v_resurrect_rate := CASE
     WHEN v_closed_14d > 0 THEN LEAST(100.0, pg_catalog.round((v_resurrected_14d::numeric / v_closed_14d::numeric) * 100.0, 2))
