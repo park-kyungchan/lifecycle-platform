@@ -82,6 +82,16 @@ impl GoogleCloudHook {
     }
 }
 
+/// Observed post-merge CI check status for delivery planning (`specs/ap/deliver.md` R86).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CiCheckStatus {
+    Passed,
+    Pending,
+    Failed,
+    Unverified,
+}
+
 /// Named constraint kinds evaluated by `ConstraintCheck`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -97,6 +107,7 @@ pub enum ConstraintKind {
     HostCapacity,
     QuotaFloor,
     AuthorizationHold,
+    CiCheck,
 }
 
 /// Transparent record of a constraint blocking a `ReleasePlan`.
@@ -156,6 +167,12 @@ pub struct PlanRequest {
     pub pre_migration_hold_active: Option<bool>,
     #[serde(default)]
     pub health_probes: Option<Vec<ProbeResult>>,
+    /// Observed post-merge CI status (`Passed | Pending | Failed | Unverified`, `specs/ap/deliver.md` R86).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ci_check_status: Option<CiCheckStatus>,
+    /// Optional offline deliver state directory containing `last.json` (fallback: `AP_DELIVER_STATE`, E-8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deliver_state_dir: Option<String>,
 }
 
 fn default_channel() -> String {
@@ -331,6 +348,37 @@ impl ConstraintCheck {
             }
         }
 
+        // 5.5. CiCheck: fail-closed on non-passing post-merge CI for forward plans; rollback bypasses (Apollo L48, R86).
+        if let Some(ci) = req.ci_check_status {
+            match (action, ci) {
+                (
+                    PlanAction::Rollback,
+                    CiCheckStatus::Pending | CiCheckStatus::Failed | CiCheckStatus::Unverified,
+                ) => {
+                    bypassed.push("ci_check".to_owned());
+                }
+                (PlanAction::NoOp, _) | (_, CiCheckStatus::Passed) => {}
+                (_, CiCheckStatus::Pending) => blocking.push(BlockingConstraint {
+                    kind: ConstraintKind::CiCheck,
+                    code: "deliver_ci_pending".to_owned(),
+                    detail: "post-merge CI check is pending".to_owned(),
+                    bypassable_by_rollback: true,
+                }),
+                (_, CiCheckStatus::Failed) => blocking.push(BlockingConstraint {
+                    kind: ConstraintKind::CiCheck,
+                    code: "deliver_ci_failed".to_owned(),
+                    detail: "post-merge CI check failed".to_owned(),
+                    bypassable_by_rollback: true,
+                }),
+                (_, CiCheckStatus::Unverified) => blocking.push(BlockingConstraint {
+                    kind: ConstraintKind::CiCheck,
+                    code: "deliver_ci_unverified".to_owned(),
+                    detail: "post-merge CI check could not be verified".to_owned(),
+                    bypassable_by_rollback: true,
+                }),
+            }
+        }
+
         // 6. Spoke reachability & mode posture:
         //    - Blocking safety constraints (e.g. manual suppression, schema compat) still report Blocked.
         //    - Otherwise, unreachable Intermittent/Detached spokes cleanly yield Deferred (never fatal!).
@@ -502,6 +550,30 @@ fn validate_request(req: &PlanRequest) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Read `ci_check_status` offline from `<state_dir>/last.json` (zero network calls, E-8).
+fn read_ci_check_status_from_state_dir(state_dir: &str) -> Option<CiCheckStatus> {
+    let path = std::path::Path::new(state_dir).join("last.json");
+    let bytes = std::fs::read(path).ok()?;
+    let last: Value = serde_json::from_slice(&bytes).ok()?;
+    if last.get("end").and_then(Value::as_str) == Some("refused") {
+        match last.get("code").and_then(Value::as_str) {
+            Some("deliver_ci_pending") => return Some(CiCheckStatus::Pending),
+            Some("deliver_ci_failed") => return Some(CiCheckStatus::Failed),
+            Some("deliver_ci_unverified") => return Some(CiCheckStatus::Unverified),
+            _ => {}
+        }
+    }
+    if last
+        .get("ci_gate")
+        .and_then(|g| g.get("state"))
+        .and_then(Value::as_str)
+        == Some("passed")
+    {
+        return Some(CiCheckStatus::Passed);
+    }
+    None
+}
+
 /// Execute `ap deliver plan < request.json`: evaluates constraints (and optional post-install
 /// health probes) and returns `(json_record, exit_code)`.
 ///
@@ -512,7 +584,7 @@ fn validate_request(req: &PlanRequest) -> Result<(), &'static str> {
 pub fn plan_request(bytes: &[u8]) -> (Value, u8) {
     // F4-2: Probe ont PG DDL capability at the entry of plan_request before any `ont pg` call.
     let pg_status = probe_pg_ddl_for_plan();
-    let req: PlanRequest = match serde_json::from_slice(bytes) {
+    let mut req: PlanRequest = match serde_json::from_slice(bytes) {
         Ok(r) => r,
         Err(_) => {
             return (
@@ -526,6 +598,20 @@ pub fn plan_request(bytes: &[u8]) -> (Value, u8) {
             json!({"end": "refused", "code": "invalid_input", "detail": {"field": field}}),
             2,
         );
+    }
+    if req.ci_check_status.is_none()
+        && let Some(dir) = req
+            .deliver_state_dir
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                std::env::var("AP_DELIVER_STATE")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
+    {
+        req.ci_check_status = read_ci_check_status_from_state_dir(&dir);
     }
     let plan = ConstraintCheck::evaluate(&req);
     let recall = req
@@ -838,5 +924,129 @@ mod tests {
         }));
         assert_eq!(down["pg_ddl_pending"], true);
         assert_eq!(down["pack_version_newer"], true);
+    }
+
+    // spec: specs/ap/deliver.md#R86
+    #[test]
+    fn r86_ci_check_constraint_and_rollback_bypass() {
+        let base = |ci_check_status, rollback, from_commit| PlanRequest {
+            product: "lifecycle-platform".to_owned(),
+            channel: "release".to_owned(),
+            spoke: "vps".to_owned(),
+            spoke_mode: None,
+            spoke_reachable: true,
+            from_commit,
+            to_commit: "2222222222222222222222222222222222222222".to_owned(),
+            rollback,
+            available_disk_mib: Some(DISK_FLOOR_MIB + 1024),
+            manual_suppression: None,
+            auto_suppression: None,
+            from_schema_version: Some(59),
+            to_schema_version: Some(59),
+            dependencies: Vec::new(),
+            google_cloud_hook: None,
+            pre_migration_backup_ready: None,
+            pre_migration_hold_active: None,
+            health_probes: None,
+            ci_check_status,
+            deliver_state_dir: None,
+        };
+        let from = Some("1111111111111111111111111111111111111111".to_owned());
+
+        for status in [None, Some(CiCheckStatus::Passed)] {
+            let plan = ConstraintCheck::evaluate(&base(status, false, from.clone()));
+            assert_eq!(plan.status, PlanStatus::Planned);
+            assert!(plan.blocking_constraints.is_empty());
+        }
+
+        for (status, want_code) in [
+            (CiCheckStatus::Pending, "deliver_ci_pending"),
+            (CiCheckStatus::Failed, "deliver_ci_failed"),
+            (CiCheckStatus::Unverified, "deliver_ci_unverified"),
+        ] {
+            let fwd = ConstraintCheck::evaluate(&base(Some(status), false, from.clone()));
+            assert_eq!(fwd.status, PlanStatus::Blocked);
+            assert_eq!(fwd.blocking_constraints.len(), 1);
+            assert_eq!(fwd.blocking_constraints[0].kind, ConstraintKind::CiCheck);
+            assert_eq!(fwd.blocking_constraints[0].code, want_code);
+            assert!(fwd.blocking_constraints[0].bypassable_by_rollback);
+
+            let noop = ConstraintCheck::evaluate(&base(
+                Some(status),
+                false,
+                Some("2222222222222222222222222222222222222222".to_owned()),
+            ));
+            assert_eq!(noop.action, PlanAction::NoOp);
+            assert_eq!(noop.status, PlanStatus::Planned);
+            assert!(noop.blocking_constraints.is_empty());
+
+            let rb = ConstraintCheck::evaluate(&base(Some(status), true, from.clone()));
+            assert_eq!(rb.action, PlanAction::Rollback);
+            assert_eq!(rb.status, PlanStatus::Planned);
+            assert!(rb.blocking_constraints.is_empty());
+            assert_eq!(rb.bypassed_constraints, vec!["ci_check".to_owned()]);
+        }
+    }
+
+    // spec: specs/ap/deliver.md#R86
+    #[test]
+    fn r86_plan_request_hydrates_ci_status_offline_from_last_json() {
+        let dir = std::env::temp_dir().join(format!(
+            "ap-hf2-apollo-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let last = dir.join("last.json");
+        let run = |rollback: bool| {
+            let body = json!({
+                "product": "lifecycle-platform",
+                "spoke": "vps",
+                "from_commit": "1111111111111111111111111111111111111111",
+                "to_commit": "2222222222222222222222222222222222222222",
+                "rollback": rollback,
+                "deliver_state_dir": dir.to_str().unwrap(),
+            })
+            .to_string();
+            plan_request(body.as_bytes())
+        };
+
+        // Missing last.json -> None -> Planned
+        let (out, exit) = run(false);
+        assert_eq!(exit, 0, "{out}");
+        assert_eq!(out["status"], "planned", "{out}");
+
+        // Passed
+        std::fs::write(&last, r#"{"end":"installed","ci_gate":{"state":"passed"}}"#).unwrap();
+        let (out, exit) = run(false);
+        assert_eq!(exit, 0, "{out}");
+        assert_eq!(out["status"], "planned", "{out}");
+
+        // Pending / Failed / Unverified
+        for code in [
+            "deliver_ci_pending",
+            "deliver_ci_failed",
+            "deliver_ci_unverified",
+        ] {
+            std::fs::write(&last, format!(r#"{{"end":"refused","code":"{code}"}}"#)).unwrap();
+            let (out, exit) = run(false);
+            assert_eq!(exit, 3, "{code}: {out}");
+            assert_eq!(out["status"], "blocked", "{code}: {out}");
+            assert_eq!(out["blocking_constraints"][0]["kind"], "ci_check");
+            assert_eq!(out["blocking_constraints"][0]["code"], code);
+            assert_eq!(
+                out["blocking_constraints"][0]["bypassable_by_rollback"],
+                true
+            );
+
+            let (rb, rb_exit) = run(true);
+            assert_eq!(rb_exit, 0, "{code} rollback: {rb}");
+            assert_eq!(rb["bypassed_constraints"], json!(["ci_check"]));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

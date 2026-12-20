@@ -9953,3 +9953,67 @@ fn w16_r56_unopened_info_unknown_family_freezes_streak() {
         "{v}"
     );
 }
+
+// spec: specs/ap/deliver.md#R84
+#[test]
+fn r84_deliver_ci_pending_grace_and_immediate_failed_unverified() {
+    // <= 30m pending is silent (keeps open unrelated `end` finding), > 30m escalates to Act.
+    let mut f = F::quiet();
+    let kp = k("delivery", "end refused deliver_ci_pending");
+    let other = k("delivery", "end refused dirty");
+    f.plant(
+        &other,
+        stored("delivery", "end refused dirty: x", "act", "open", BASE),
+    );
+    for m in [0, 10, 20, 30] {
+        let d = f.deliver.as_mut().unwrap();
+        (d["end"], d["code"]) = (json!("refused"), json!("deliver_ci_pending"));
+        f.at(m);
+        f.reset();
+        let v = f.pass();
+        assert_eq!(v["opened"], json!([]), "minute {m}: {v}");
+        assert_eq!(f.finding(&other)["state"], "open", "minute {m}");
+    }
+    f.at(35);
+    let v = f.pass();
+    assert_eq!(v["opened"], json!([kp]), "{v}");
+    assert_eq!(f.finding(&kp)["severity"], "act");
+
+    // Failed and unverified escalate immediately at t = 0.
+    for code in ["deliver_ci_failed", "deliver_ci_unverified"] {
+        let mut f = F::quiet();
+        let d = f.deliver.as_mut().unwrap();
+        (d["end"], d["code"]) = (json!("refused"), json!(code));
+        f.at(0);
+        let v = f.pass();
+        let want = k("delivery", &format!("end refused {code}"));
+        assert_eq!(v["opened"], json!([want]), "{code}: {v}");
+        assert_eq!(f.finding(&want)["severity"], "act", "{code}");
+    }
+}
+
+// spec: specs/ap/deliver.md#R84
+#[test]
+fn r84_deliver_ci_pending_cross_tip_starvation_escalates() {
+    // E-7: T1 pending for 20 min, then T2 pending for 15 min (35 min continuous) -> Severity::Act.
+    let mut f = F::quiet();
+    let kp = k("delivery", "end refused deliver_ci_pending");
+    for (m, tip) in [
+        (0, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        (20, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        (25, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+        (35, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+    ] {
+        let d = f.deliver.as_mut().unwrap();
+        (d["end"], d["code"], d["tip"]) =
+            (json!("refused"), json!("deliver_ci_pending"), json!(tip));
+        f.at(m);
+        let v = f.pass();
+        if m < 35 {
+            assert_eq!(v["opened"], json!([]), "minute {m}: {v}");
+        } else {
+            assert_eq!(v["opened"], json!([kp]), "minute {m}: {v}");
+            assert_eq!(f.finding(&kp)["severity"], "act");
+        }
+    }
+}

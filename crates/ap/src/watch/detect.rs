@@ -48,7 +48,12 @@ pub const TIMERS: [(&str, u64); 12] = [
 /// The command names of the agent CLIs `old cli` lists.
 const CLIS: [&str; 4] = ["claude", "muse", "agy", "codex"];
 /// Delivery's refusals that signal only after 30 minutes of the same end and code.
-const PASSING: [&str; 3] = ["build_busy", "busy", "attempt_running"];
+const PASSING: [&str; 4] = [
+    "build_busy",
+    "busy",
+    "attempt_running",
+    "deliver_ci_pending",
+];
 /// Delivery's refusals that yield no signal while an `end failed` is kept.
 const AFTER_FAILED: [&str; 3] = ["pair_differs", "suppressed", "held_by_rollback"];
 const MS: u64 = 10_000;
