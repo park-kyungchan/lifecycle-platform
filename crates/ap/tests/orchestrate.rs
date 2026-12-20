@@ -4842,6 +4842,7 @@ struct DeliverHost {
     calls: Vec<RecordedCall>,
     active: &'static str,
     exit: i32,
+    invocation_id: Option<&'static str>,
     record: Option<Vec<u8>>,
     start_exit: i32,
     store: VecDeque<(bool, Value)>,
@@ -4849,12 +4850,18 @@ struct DeliverHost {
     merges: Vec<Value>,
 }
 
+const TEST_SHA_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const TEST_SHA_C: &str = "c0ffee0000000000000000000000000000000000";
+const TEST_SHA_D: &str = "dddddddddddddddddddddddddddddddddddddddd";
+const INCIDENT_A_SHA: &str = "5f96b5a57b1853736ccef42942923036353db932";
+
 impl DeliverHost {
     fn new(record: Option<Value>) -> Self {
         Self {
             calls: Vec::new(),
             active: "inactive",
             exit: 0,
+            invocation_id: None,
             record: record.map(|r| serde_json::to_vec(&r).unwrap()),
             start_exit: 0,
             store: VecDeque::new(),
@@ -4863,11 +4870,14 @@ impl DeliverHost {
     }
     /// The merge of `unit` landed and not installed: listed by the level read from now on.
     fn merged(&mut self, unit: &str) {
+        self.merged_sha(unit, TEST_SHA_C);
+    }
+    fn merged_sha(&mut self, unit: &str, sha: &str) {
         self.merges.push(search_obj(
             "merge",
             &format!("m-{unit}"),
             &json!({
-                "status": "closed", "outcome": "landed", "merged_commit": "c0ffee",
+                "status": "closed", "outcome": "landed", "merged_commit": sha,
                 "unit": {"object_type": "unit", "native_key": unit}
             }),
         ));
@@ -4876,6 +4886,12 @@ impl DeliverHost {
         self.active = "inactive";
         self.exit = exit;
         self.record = Some(serde_json::to_vec(&record).unwrap());
+    }
+    fn ended_id(&mut self, record: Option<Value>, exit: i32, id: Option<&'static str>) {
+        self.active = "inactive";
+        self.exit = exit;
+        self.invocation_id = id;
+        self.record = record.map(|r| serde_json::to_vec(&r).unwrap());
     }
     fn starts(&self) -> usize {
         self.calls
@@ -4914,8 +4930,12 @@ impl System for DeliverHost {
             if args.first().map(String::as_str) == Some("start") {
                 return reply(self.start_exit == 0, self.start_exit, Vec::new());
             }
+            let inv = self
+                .invocation_id
+                .map(|id| format!("InvocationID={id}\n"))
+                .unwrap_or_default();
             let shown = format!(
-                "ActiveState={}\nExecMainStatus={}\n",
+                "ActiveState={}\nExecMainStatus={}\n{inv}",
                 self.active, self.exit
             );
             return reply(true, 0, shown.into_bytes());
@@ -4966,7 +4986,7 @@ fn deliver_rule() -> AutomationRule {
 fn deliver_record(at: u64, end: &str, code: Option<&str>, extra: Value) -> Value {
     let mut r = json!({
         "at": at, "by": "timer", "repository": "o/r", "target": "/usr/local/bin/ap",
-        "tip": "c0ffee", "from": "beef", "end": end, "outcome": null, "code": code,
+        "tip": TEST_SHA_C, "from": "beef", "end": end, "outcome": null, "code": code,
         "detail": null, "install": "ap.c0ffee.1", "attempt": 1, "installers": [],
         "units": null, "etc": null, "merges": null,
     });
@@ -5676,6 +5696,765 @@ fn r22_a_start_systemctl_refuses_is_retried_then_falls_back() {
     );
     orch.tick_with(&mut h, t(t0 + 40)).unwrap();
     assert_eq!(h.starts(), 3);
+}
+
+// spec: specs/ap/orchestrate.md#R22
+#[test]
+fn r22_w13_stale_exit_foreign_success_and_mismatched_timer_y() {
+    // T-03: stale prior exit (un-advanced) + foreign Lead Success matching full 40-hex tip.
+    let dir = TempDir::new("w13-t03");
+    let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
+    orch.upsert_rule(deliver_rule()).unwrap();
+    let t0 = 1_796_100_000;
+    let mut h = DeliverHost::new(Some(deliver_record(
+        0,
+        "refused",
+        Some("suppressed"),
+        json!({"by": "timer:69a240cbe07e4aff92d9106d71318e37"}),
+    )));
+    h.exit = 3;
+    h.invocation_id = Some("69a240cbe07e4aff92d9106d71318e37");
+    h.merged("u-t03");
+    orch.tick_with(&mut h, t(t0)).unwrap();
+    h.ended_id(
+        Some(deliver_record(
+            1,
+            "installed",
+            None,
+            json!({"by": "lead:wave11", "tip": TEST_SHA_C}),
+        )),
+        3,
+        Some("69a240cbe07e4aff92d9106d71318e37"),
+    );
+    let tick = orch.tick_with(&mut h, t(t0 + 10)).unwrap();
+    assert_eq!(statuses(&tick), [st("delivered", "installed")]);
+    assert!(h.applies().is_empty());
+    assert_eq!(h.starts(), 1);
+    assert!(
+        state_of(dir.path())
+            .rule_recent_outcomes
+            .get("deliver-run-on-merge")
+            .is_none_or(|v| v.iter().all(|o| o.ok))
+    );
+
+    // T-04(a): timer:Y wrote last.json, then X advanced without writing.
+    // X exit 0 -> Success; X exit 3 -> 1 recheck, then Terminal overwritten:exit_3.
+    let dir = TempDir::new("w13-t04a-ok");
+    let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
+    orch.upsert_rule(deliver_rule()).unwrap();
+    let mut h = DeliverHost::new(Some(deliver_record(
+        0,
+        "current",
+        None,
+        json!({"by": "timer:yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"}),
+    )));
+    h.invocation_id = Some("yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy");
+    h.merged("u-t04a");
+    orch.tick_with(&mut h, t(t0)).unwrap();
+    h.ended_id(
+        Some(deliver_record(
+            1,
+            "current",
+            None,
+            json!({"by": "timer:yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy", "tip": TEST_SHA_C}),
+        )),
+        0,
+        Some("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"),
+    );
+    let tick = orch.tick_with(&mut h, t(t0 + 10)).unwrap();
+    assert_eq!(statuses(&tick), [st("delivered", "current")]);
+
+    let dir = TempDir::new("w13-t04a-fail");
+    let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
+    orch.upsert_rule(deliver_rule()).unwrap();
+    let mut h = DeliverHost::new(Some(deliver_record(
+        0,
+        "current",
+        None,
+        json!({"by": "timer:yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"}),
+    )));
+    h.invocation_id = Some("yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy");
+    h.merged("u-t04af");
+    orch.tick_with(&mut h, t(t0)).unwrap();
+    h.ended_id(
+        Some(deliver_record(
+            1,
+            "current",
+            None,
+            json!({"by": "timer:yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy", "tip": TEST_SHA_C}),
+        )),
+        3,
+        Some("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"),
+    );
+    let tick = orch.tick_with(&mut h, t(t0 + 10)).unwrap();
+    assert_eq!(statuses(&tick), [st("deliver_requested", "recheck")]);
+    assert!(orch.status().unwrap().deliver_run.unwrap().tip_rechecked);
+    h.ended_id(
+        Some(deliver_record(
+            2,
+            "current",
+            None,
+            json!({"by": "timer:yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy", "tip": TEST_SHA_C}),
+        )),
+        3,
+        Some("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"),
+    );
+    h.store = vec![(true, applied_answer("applied"))].into();
+    let tick = orch.tick_with(&mut h, t(t0 + 20)).unwrap();
+    assert_eq!(
+        statuses(&tick)[0],
+        st("effect_failed", "overwritten:exit_3")
+    );
+
+    // T-04(b): un-advanced stale X (exit 3) with foreign timer:Y matching tip -> Success.
+    let dir = TempDir::new("w13-t04b");
+    let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
+    orch.upsert_rule(deliver_rule()).unwrap();
+    let mut h = DeliverHost::new(Some(deliver_record(
+        0,
+        "failed",
+        None,
+        json!({"by": "timer:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}),
+    )));
+    h.exit = 3;
+    h.invocation_id = Some("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx");
+    h.merged("u-t04b");
+    orch.tick_with(&mut h, t(t0)).unwrap();
+    h.ended_id(
+        Some(deliver_record(
+            1,
+            "installed",
+            None,
+            json!({"by": "timer:yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy", "tip": TEST_SHA_C}),
+        )),
+        3,
+        Some("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"),
+    );
+    let tick = orch.tick_with(&mut h, t(t0 + 10)).unwrap();
+    assert_eq!(statuses(&tick), [st("delivered", "installed")]);
+}
+
+// spec: specs/ap/orchestrate.md#R22
+#[test]
+fn r22_w13_own_exit_own_failure_and_malformed_by_fail_closed() {
+    let t0 = 1_796_100_000;
+    // T-05: matching own invocation_id + exit 3 -> installed:exit_3.
+    let dir = TempDir::new("w13-t05");
+    let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
+    orch.upsert_rule(deliver_rule()).unwrap();
+    let mut h = DeliverHost::new(Some(deliver_record(0, "current", None, json!({}))));
+    h.invocation_id = Some("11111111111111111111111111111111");
+    h.merged("u-t05");
+    orch.tick_with(&mut h, t(t0)).unwrap();
+    h.ended_id(
+        Some(deliver_record(
+            1,
+            "installed",
+            None,
+            json!({"by": "timer:ae412148a6b948ab9be9a4a5ca224370"}),
+        )),
+        3,
+        Some("ae412148a6b948ab9be9a4a5ca224370"),
+    );
+    h.store = vec![(true, applied_answer("applied"))].into();
+    let tick = orch.tick_with(&mut h, t(t0 + 10)).unwrap();
+    assert_eq!(statuses(&tick)[0], st("effect_failed", "installed:exit_3"));
+
+    // T-06: matching own invocation_id + refused:suppressed -> Terminal; refused:busy -> retry.
+    let dir = TempDir::new("w13-t06");
+    let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
+    orch.upsert_rule(deliver_rule()).unwrap();
+    let mut h = DeliverHost::new(None);
+    h.merged("u-t06");
+    orch.tick_with(&mut h, t(t0)).unwrap();
+    h.ended_id(
+        Some(deliver_record(
+            1,
+            "refused",
+            Some("busy"),
+            json!({"by": "timer:ae412148a6b948ab9be9a4a5ca224370"}),
+        )),
+        2,
+        Some("ae412148a6b948ab9be9a4a5ca224370"),
+    );
+    let tick = orch.tick_with(&mut h, t(t0 + 10)).unwrap();
+    assert_eq!(statuses(&tick), [st("deliver_retry", "busy")]);
+    orch.tick_with(&mut h, t(t0 + 11)).unwrap();
+    h.ended_id(
+        Some(deliver_record(
+            2,
+            "refused",
+            Some("suppressed"),
+            json!({"by": "timer:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}),
+        )),
+        3,
+        Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+    );
+    h.store = vec![(true, applied_answer("applied"))].into();
+    let tick = orch.tick_with(&mut h, t(t0 + 20)).unwrap();
+    assert_eq!(
+        statuses(&tick)[0],
+        st("effect_failed", "refused:suppressed")
+    );
+
+    // T-07: malformed "by" (omitted, "", "timer:", invalid JSON, deleted None record) -> fail closed.
+    let cases: Vec<(Option<Vec<u8>>, &str)> = vec![
+        (
+            Some(
+                serde_json::to_vec(&{
+                    let mut r = deliver_record(1, "installed", None, json!({}));
+                    r.as_object_mut().unwrap().remove("by");
+                    r
+                })
+                .unwrap(),
+            ),
+            "installed:exit_3",
+        ),
+        (
+            Some(
+                serde_json::to_vec(&deliver_record(1, "installed", None, json!({"by": ""})))
+                    .unwrap(),
+            ),
+            "installed:exit_3",
+        ),
+        (
+            Some(
+                serde_json::to_vec(&deliver_record(
+                    1,
+                    "installed",
+                    None,
+                    json!({"by": "timer:"}),
+                ))
+                .unwrap(),
+            ),
+            "installed:exit_3",
+        ),
+        (Some(b"not json".to_vec()), "exit_3"),
+        (None, "exit_3"),
+    ];
+    for (i, (rec, want)) in cases.into_iter().enumerate() {
+        let dir = TempDir::new(&format!("w13-t07-{i}"));
+        let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
+        orch.upsert_rule(deliver_rule()).unwrap();
+        let mut h = DeliverHost::new(Some(deliver_record(0, "current", None, json!({}))));
+        h.invocation_id = Some("11111111111111111111111111111111");
+        h.merged("u-t07");
+        orch.tick_with(&mut h, t(t0)).unwrap();
+        h.active = "inactive";
+        h.exit = 3;
+        h.invocation_id = Some("11111111111111111111111111111111");
+        h.record = rec;
+        h.store = vec![(true, applied_answer("applied"))].into();
+        let tick = orch.tick_with(&mut h, t(t0 + 10)).unwrap();
+        assert_eq!(statuses(&tick)[0], st("effect_failed", want), "case {i}");
+    }
+}
+
+// spec: specs/ap/orchestrate.md#R22
+#[test]
+fn r22_w13_grace_and_rearm_paths_t08_t09_t10_t13() {
+    let t0 = 1_796_100_000;
+    // T-08: advanced invocation crashed SIGKILL (9) before writing last.json -> no_record:exit_9.
+    let dir = TempDir::new("w13-t08");
+    let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
+    orch.upsert_rule(deliver_rule()).unwrap();
+    let mut h = DeliverHost::new(Some(deliver_record(0, "current", None, json!({}))));
+    h.invocation_id = Some("11111111111111111111111111111111");
+    h.merged("u-t08");
+    orch.tick_with(&mut h, t(t0)).unwrap();
+    h.invocation_id = Some("22222222222222222222222222222222");
+    h.exit = 9;
+    h.store = vec![(true, applied_answer("applied"))].into();
+    let tick = orch.tick_with(&mut h, t(t0 + 300)).unwrap();
+    assert_eq!(statuses(&tick)[0], st("effect_failed", "no_record:exit_9"));
+
+    // T-09: unstarted initial request (not advanced, exit 3) waits grace then bare no_record.
+    let dir = TempDir::new("w13-t09");
+    let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
+    orch.upsert_rule(deliver_rule()).unwrap();
+    let mut h = DeliverHost::new(Some(deliver_record(0, "current", None, json!({}))));
+    h.invocation_id = Some("69a240cbe07e4aff92d9106d71318e37");
+    h.exit = 3;
+    h.merged("u-t09");
+    orch.tick_with(&mut h, t(t0)).unwrap();
+    let tick = orch.tick_with(&mut h, t(t0 + 299)).unwrap();
+    assert!(tick.executions.is_empty());
+    h.store = vec![(true, applied_answer("applied"))].into();
+    let tick = orch.tick_with(&mut h, t(t0 + 300)).unwrap();
+    assert_eq!(statuses(&tick)[0], st("effect_failed", "no_record"));
+
+    // T-10: legacy host without InvocationID (None, None) fails closed -> no_record:exit_3.
+    let dir = TempDir::new("w13-t10");
+    let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
+    orch.upsert_rule(deliver_rule()).unwrap();
+    let mut h = DeliverHost::new(Some(deliver_record(0, "current", None, json!({}))));
+    h.exit = 3;
+    h.merged("u-t10");
+    orch.tick_with(&mut h, t(t0)).unwrap();
+    h.store = vec![(true, applied_answer("applied"))].into();
+    let tick = orch.tick_with(&mut h, t(t0 + 300)).unwrap();
+    assert_eq!(statuses(&tick)[0], st("effect_failed", "no_record:exit_3"));
+
+    // T-13(a): request_now (retry after transient exit 2) refreshes before_invocation_id;
+    // unstarted retry past grace emits bare no_record.
+    let dir = TempDir::new("w13-t13a");
+    let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
+    orch.upsert_rule(deliver_rule()).unwrap();
+    let mut h = DeliverHost::new(Some(deliver_record(0, "current", None, json!({}))));
+    h.invocation_id = Some("11111111111111111111111111111111");
+    h.merged("u-t13a");
+    orch.tick_with(&mut h, t(t0)).unwrap();
+    h.ended_id(
+        Some(deliver_record(
+            1,
+            "refused",
+            Some("busy"),
+            json!({"by": "timer:yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"}),
+        )),
+        2,
+        Some("yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"),
+    );
+    let tick = orch.tick_with(&mut h, t(t0 + 10)).unwrap();
+    assert_eq!(statuses(&tick), [st("deliver_retry", "busy")]);
+    let tick = orch.tick_with(&mut h, t(t0 + 11)).unwrap();
+    assert_eq!(statuses(&tick), [st("deliver_requested", "retry_1")]);
+    assert_eq!(
+        orch.status()
+            .unwrap()
+            .deliver_run
+            .unwrap()
+            .before_invocation_id
+            .as_deref(),
+        Some("yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy")
+    );
+    h.store = vec![(true, applied_answer("applied"))].into();
+    let tick = orch.tick_with(&mut h, t(t0 + 311)).unwrap();
+    assert_eq!(statuses(&tick)[0], st("effect_failed", "no_record"));
+
+    // T-13(b): deliver_conclude (p.again) refreshes before_invocation_id;
+    // unstarted follow-up after prior non-zero exit emits bare no_record.
+    let dir = TempDir::new("w13-t13b");
+    let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
+    orch.upsert_rule(deliver_rule()).unwrap();
+    let mut h = DeliverHost::new(Some(deliver_record(0, "current", None, json!({}))));
+    h.invocation_id = Some("11111111111111111111111111111111");
+    h.merged("u-t13b-1");
+    orch.tick_with(&mut h, t(t0)).unwrap();
+    h.active = "activating";
+    h.merged("u-t13b-2");
+    orch.tick_with(&mut h, t(t0 + 5)).unwrap();
+    // Pass 1 fails with exit 3 on invocation Y, triggering p.again follow-up.
+    h.ended_id(
+        Some(deliver_record(
+            1,
+            "failed",
+            None,
+            json!({"by": "timer:yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"}),
+        )),
+        3,
+        Some("yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"),
+    );
+    h.store = vec![(true, applied_answer("applied"))].into();
+    let tick = orch.tick_with(&mut h, t(t0 + 10)).unwrap();
+    assert!(
+        tick.executions
+            .iter()
+            .any(|e| e.status == "deliver_requested" && e.reason.as_deref() == Some("again"))
+    );
+    assert_eq!(
+        orch.status()
+            .unwrap()
+            .deliver_run
+            .unwrap()
+            .before_invocation_id
+            .as_deref(),
+        Some("yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy")
+    );
+    // Follow-up never advances (still Y, exit 3): past grace -> bare no_record.
+    h.store = vec![(true, applied_answer("applied"))].into();
+    let tick = orch.tick_with(&mut h, t(t0 + 310)).unwrap();
+    assert_eq!(statuses(&tick)[0], st("effect_failed", "no_record"));
+}
+
+// spec: specs/ap/orchestrate.md#R22
+#[test]
+fn r22_w13_serde_upgrade_compat_t11() {
+    let legacy = json!({
+        "rule": "deliver-run-on-merge",
+        "event": "level:merge:m-old",
+        "coalesced": [],
+        "again": false,
+        "pass": 1,
+        "requested": true,
+        "requested_epoch": 1795000000u64,
+        "before": null,
+        "retries": 0,
+        "finding_tries": 0,
+        "from_again": false
+    });
+    let p: ap::orchestrate::DeliverPending = serde_json::from_value(legacy).unwrap();
+    assert_eq!(p.before_invocation_id, None);
+    assert_eq!(p.merged_commit, None);
+    assert!(!p.tip_rechecked);
+    let out = serde_json::to_value(&p).unwrap();
+    assert!(out.get("before_invocation_id").is_none());
+    assert!(out.get("merged_commit").is_none());
+    assert!(out.get("tip_rechecked").is_none());
+}
+
+// spec: specs/ap/orchestrate.md#R22
+#[test]
+fn r22_w13_incident_a_n1_recheck_then_overwritten_exit_3_t14() {
+    let dir = TempDir::new("w13-t14");
+    let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
+    orch.upsert_rule(deliver_rule()).unwrap();
+    let t0 = 1_796_200_000;
+    let mut h = DeliverHost::new(Some(deliver_record(
+        0,
+        "refused",
+        Some("suppressed"),
+        json!({"by": "timer:ef62b415825940589f9fe9c90b8a1e03", "tip": INCIDENT_A_SHA}),
+    )));
+    h.invocation_id = Some("ef62b415825940589f9fe9c90b8a1e03");
+    h.exit = 3;
+    h.merged_sha("u-w11", INCIDENT_A_SHA);
+    orch.tick_with(&mut h, t(t0)).unwrap();
+
+    // First overwrite: own service advanced to 69a240... exit 3, Lead CLI overwrote last.json.
+    // N1: triggers ONE bounded recheck (tip_rechecked = true) instead of immediate Terminal.
+    h.ended_id(
+        Some(deliver_record(
+            1,
+            "installed",
+            None,
+            json!({"by": "lead:wave11", "tip": INCIDENT_A_SHA}),
+        )),
+        3,
+        Some("69a240cbe07e4aff92d9106d71318e37"),
+    );
+    let tick = orch.tick_with(&mut h, t(t0 + 10)).unwrap();
+    assert_eq!(statuses(&tick), [st("deliver_requested", "recheck")]);
+    assert!(orch.status().unwrap().deliver_run.unwrap().tip_rechecked);
+    assert_eq!(h.starts(), 2);
+
+    // Second overwrite on the recheck -> Terminal("overwritten:exit_3").
+    h.ended_id(
+        Some(deliver_record(
+            2,
+            "installed",
+            None,
+            json!({"by": "lead:wave11", "tip": INCIDENT_A_SHA}),
+        )),
+        3,
+        Some("77a240cbe07e4aff92d9106d71318e37"),
+    );
+    h.store = vec![(true, applied_answer("applied"))].into();
+    let tick = orch.tick_with(&mut h, t(t0 + 20)).unwrap();
+    assert_eq!(
+        statuses(&tick)[0],
+        st("effect_failed", "overwritten:exit_3")
+    );
+    assert_eq!(
+        h.applies()[0]["parameters"]["finding"]["native_key"],
+        "deliver-run-overwritten-exit-3"
+    );
+}
+
+// spec: specs/ap/orchestrate.md#R22
+#[test]
+fn r22_w13_tip_recheck_older_b_and_newer_d_t15() {
+    let t0 = 1_796_200_000;
+    // T-15a: foreign tip B < C -> one recheck installs C -> closes Success.
+    let dir = TempDir::new("w13-t15a");
+    let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
+    orch.upsert_rule(deliver_rule()).unwrap();
+    let mut h = DeliverHost::new(Some(deliver_record(0, "current", None, json!({}))));
+    h.invocation_id = Some("11111111111111111111111111111111");
+    h.exit = 3;
+    h.merged_sha("u-c", TEST_SHA_C);
+    orch.tick_with(&mut h, t(t0)).unwrap();
+    h.ended_id(
+        Some(deliver_record(
+            1,
+            "installed",
+            None,
+            json!({"by": "lead:wave11", "tip": TEST_SHA_B}),
+        )),
+        3,
+        Some("11111111111111111111111111111111"),
+    );
+    let tick = orch.tick_with(&mut h, t(t0 + 10)).unwrap();
+    assert_eq!(statuses(&tick), [st("deliver_requested", "recheck")]);
+    assert_eq!(h.starts(), 2);
+    h.ended_id(
+        Some(deliver_record(
+            2,
+            "installed",
+            None,
+            json!({"by": "timer:22222222222222222222222222222222", "tip": TEST_SHA_C}),
+        )),
+        0,
+        Some("22222222222222222222222222222222"),
+    );
+    let tick = orch.tick_with(&mut h, t(t0 + 20)).unwrap();
+    assert_eq!(statuses(&tick), [st("delivered", "installed")]);
+    assert!(orch.status().unwrap().deliver_run.is_none());
+
+    // T-15b: foreign tip D > C -> one recheck returns idempotent current with D -> closes Success;
+    // second foreign write with tip_rechecked == true does NOT loop.
+    let dir = TempDir::new("w13-t15b");
+    let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
+    orch.upsert_rule(deliver_rule()).unwrap();
+    let mut h = DeliverHost::new(Some(deliver_record(0, "current", None, json!({}))));
+    h.invocation_id = Some("11111111111111111111111111111111");
+    h.merged_sha("u-c2", TEST_SHA_C);
+    orch.tick_with(&mut h, t(t0)).unwrap();
+    h.ended_id(
+        Some(deliver_record(
+            1,
+            "installed",
+            None,
+            json!({"by": "lead:wave11", "tip": TEST_SHA_D}),
+        )),
+        0,
+        Some("11111111111111111111111111111111"),
+    );
+    let tick = orch.tick_with(&mut h, t(t0 + 10)).unwrap();
+    assert_eq!(statuses(&tick), [st("deliver_requested", "recheck")]);
+    h.ended_id(
+        Some(deliver_record(
+            2,
+            "installed",
+            None,
+            json!({"by": "lead:other", "tip": TEST_SHA_D}),
+        )),
+        0,
+        Some("11111111111111111111111111111111"),
+    );
+    let tick = orch.tick_with(&mut h, t(t0 + 20)).unwrap();
+    assert_eq!(statuses(&tick), [st("delivered", "installed")]);
+    assert_eq!(h.starts(), 2);
+}
+
+// spec: specs/ap/orchestrate.md#R22
+#[test]
+fn r22_w13_foreign_error_isolation_grace_and_ceiling_t16() {
+    let t0 = 1_796_200_000;
+    // T-16(a): un-advanced foreign non-Success advances p.before without resetting requested_epoch;
+    // repeated foreign writes across DELIVER_START_GRACE_SECONDS terminate as bare no_record (N3).
+    let dir = TempDir::new("w13-t16a");
+    let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
+    orch.upsert_rule(deliver_rule()).unwrap();
+    let mut h = DeliverHost::new(Some(deliver_record(0, "current", None, json!({}))));
+    h.invocation_id = Some("11111111111111111111111111111111");
+    h.merged("u-t16a");
+    orch.tick_with(&mut h, t(t0)).unwrap();
+    h.ended_id(
+        Some(deliver_record(
+            1,
+            "refused",
+            Some("busy"),
+            json!({"by": "lead:wave11"}),
+        )),
+        2,
+        Some("11111111111111111111111111111111"),
+    );
+    let tick = orch.tick_with(&mut h, t(t0 + 100)).unwrap();
+    assert!(tick.executions.is_empty());
+    let pending = orch.status().unwrap().deliver_run.unwrap();
+    assert_eq!(pending.requested_epoch, t0);
+    assert_eq!(
+        pending.before_invocation_id.as_deref(),
+        Some("11111111111111111111111111111111")
+    );
+    assert!(
+        state_of(dir.path())
+            .rule_recent_outcomes
+            .get("deliver-run-on-merge")
+            .is_none_or(|v| v.iter().all(|o| o.ok))
+    );
+    // Repeated foreign failure past grace (t0 + 300): expires as bare no_record.
+    h.ended_id(
+        Some(deliver_record(
+            2,
+            "failed",
+            None,
+            json!({"by": "lead:wave11"}),
+        )),
+        4,
+        Some("11111111111111111111111111111111"),
+    );
+    h.store = vec![(true, applied_answer("applied"))].into();
+    let tick = orch.tick_with(&mut h, t(t0 + 300)).unwrap();
+    assert_eq!(statuses(&tick)[0], st("effect_failed", "no_record"));
+
+    // T-16(b): advanced exit 0 + foreign error -> 1 bounded recheck, then overwritten:foreign_error.
+    let dir = TempDir::new("w13-t16b");
+    let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
+    orch.upsert_rule(deliver_rule()).unwrap();
+    let mut h = DeliverHost::new(Some(deliver_record(0, "current", None, json!({}))));
+    h.invocation_id = Some("11111111111111111111111111111111");
+    h.merged("u-t16b");
+    orch.tick_with(&mut h, t(t0)).unwrap();
+    h.ended_id(
+        Some(deliver_record(
+            1,
+            "refused",
+            Some("busy"),
+            json!({"by": "lead:wave11"}),
+        )),
+        0,
+        Some("22222222222222222222222222222222"),
+    );
+    let tick = orch.tick_with(&mut h, t(t0 + 10)).unwrap();
+    assert_eq!(statuses(&tick), [st("deliver_requested", "recheck")]);
+    assert!(
+        state_of(dir.path())
+            .rule_recent_outcomes
+            .get("deliver-run-on-merge")
+            .is_none_or(|v| v.iter().all(|o| o.ok))
+    );
+    h.ended_id(
+        Some(deliver_record(
+            2,
+            "failed",
+            None,
+            json!({"by": "lead:wave11"}),
+        )),
+        0,
+        Some("33333333333333333333333333333333"),
+    );
+    h.store = vec![(true, applied_answer("applied"))].into();
+    let tick = orch.tick_with(&mut h, t(t0 + 20)).unwrap();
+    assert_eq!(
+        statuses(&tick)[0],
+        st("effect_failed", "overwritten:foreign_error")
+    );
+    assert_eq!(
+        h.applies()[0]["parameters"]["finding"]["native_key"],
+        "deliver-run-overwritten-foreign-error"
+    );
+}
+
+// spec: specs/ap/orchestrate.md#R22
+#[test]
+fn r22_w13_already_running_merge_n2_t17() {
+    let t0 = 1_796_200_000;
+    // T-17(a): request merges into running service R that writes older tip B != C -> tip_rechecked.
+    let dir = TempDir::new("w13-t17a");
+    let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
+    orch.upsert_rule(deliver_rule()).unwrap();
+    let mut h = DeliverHost::new(Some(deliver_record(0, "current", None, json!({}))));
+    h.active = "activating";
+    h.invocation_id = Some("rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr");
+    h.merged_sha("u-t17a", TEST_SHA_C);
+    orch.tick_with(&mut h, t(t0)).unwrap();
+    assert!(orch.status().unwrap().deliver_run.unwrap().again);
+    h.ended_id(
+        Some(deliver_record(
+            1,
+            "installed",
+            None,
+            json!({"by": "timer:rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr", "tip": TEST_SHA_B}),
+        )),
+        0,
+        Some("rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"),
+    );
+    let tick = orch.tick_with(&mut h, t(t0 + 10)).unwrap();
+    assert_eq!(statuses(&tick), [st("deliver_requested", "recheck")]);
+    assert!(orch.status().unwrap().deliver_run.unwrap().tip_rechecked);
+    h.ended_id(
+        Some(deliver_record(
+            2,
+            "installed",
+            None,
+            json!({"by": "timer:cccccccccccccccccccccccccccccccc", "tip": TEST_SHA_C}),
+        )),
+        0,
+        Some("cccccccccccccccccccccccccccccccc"),
+    );
+    let tick = orch.tick_with(&mut h, t(t0 + 20)).unwrap();
+    assert_eq!(tick.executions[0].status, "delivered");
+
+    // T-17(b): running service R finishes without changing last.json (!fresh) -> rearms once cleanly.
+    let dir = TempDir::new("w13-t17b");
+    let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
+    orch.upsert_rule(deliver_rule()).unwrap();
+    let mut h = DeliverHost::new(Some(deliver_record(0, "current", None, json!({}))));
+    h.active = "activating";
+    h.invocation_id = Some("rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr");
+    h.merged_sha("u-t17b", TEST_SHA_C);
+    orch.tick_with(&mut h, t(t0)).unwrap();
+    h.active = "inactive";
+    let tick = orch.tick_with(&mut h, t(t0 + 10)).unwrap();
+    assert_eq!(statuses(&tick), [st("deliver_requested", "recheck")]);
+    assert!(orch.status().unwrap().deliver_run.unwrap().tip_rechecked);
+    assert_eq!(h.starts(), 2);
+}
+
+// spec: specs/ap/orchestrate.md#R22
+#[test]
+fn r22_w13_request_budget_and_pass2_keeps_tip_rechecked_t18() {
+    let dir = TempDir::new("w13-t18");
+    let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
+    orch.upsert_rule(deliver_rule()).unwrap();
+    let t0 = 1_796_200_000;
+    let mut h = DeliverHost::new(Some(deliver_record(0, "current", None, json!({}))));
+    h.invocation_id = Some("11111111111111111111111111111111");
+    h.merged_sha("u-t18", TEST_SHA_C);
+    // Start 1: initial request.
+    orch.tick_with(&mut h, t(t0)).unwrap();
+    assert_eq!(h.starts(), 1);
+    // Start 2: tip mismatch triggers tip_rechecked = true.
+    h.ended_id(
+        Some(deliver_record(
+            1,
+            "installed",
+            None,
+            json!({"by": "timer:22222222222222222222222222222222", "tip": TEST_SHA_B}),
+        )),
+        0,
+        Some("22222222222222222222222222222222"),
+    );
+    let tick = orch.tick_with(&mut h, t(t0 + 10)).unwrap();
+    assert_eq!(statuses(&tick), [st("deliver_requested", "recheck")]);
+    assert_eq!(h.starts(), 2);
+    // Start 3: engine install on pass 1 triggers pass 2 WITHOUT resetting tip_rechecked.
+    h.ended_id(
+        Some(deliver_record(
+            2,
+            "installed",
+            None,
+            json!({"by": "timer:33333333333333333333333333333333", "target": "/usr/local/bin/ont", "tip": TEST_SHA_C}),
+        )),
+        0,
+        Some("33333333333333333333333333333333"),
+    );
+    let tick = orch.tick_with(&mut h, t(t0 + 20)).unwrap();
+    assert_eq!(
+        statuses(&tick),
+        [
+            st("delivered", "installed_engine"),
+            st("deliver_requested", "second_pass")
+        ]
+    );
+    assert_eq!(h.starts(), 3);
+    assert!(orch.status().unwrap().deliver_run.unwrap().tip_rechecked);
+    // Pass 2 mismatched tip MUST NOT recheck again (budget exhausted at 3 starts).
+    h.ended_id(
+        Some(deliver_record(
+            3,
+            "installed",
+            None,
+            json!({"by": "timer:44444444444444444444444444444444", "tip": TEST_SHA_B}),
+        )),
+        0,
+        Some("44444444444444444444444444444444"),
+    );
+    let tick = orch.tick_with(&mut h, t(t0 + 30)).unwrap();
+    assert_eq!(statuses(&tick), [st("delivered", "installed")]);
+    assert_eq!(h.starts(), 3);
+    assert!(orch.status().unwrap().deliver_run.is_none());
 }
 
 fn lead_rule() -> AutomationRule {

@@ -61,7 +61,7 @@ fn fake_claude() -> String {
     assert!(FAKE.contains(init) && FAKE.contains(default));
     // `shiftcut`: a cut before any tool that moves the fake clock by the seconds of the file `shift-<account>`;
     // `shifthang`: the same move, then a session that ends with no result after 20 s.
-    let shift = "  shiftcut) init; cat \"$here/shift-$(basename \"$CLAUDE_CONFIG_DIR\")\" > \"$here/../clock\"; rejected; result true 'You have hit your 5-hour limit · resets 6:30pm (UTC)' 1 ;;\n  shifthang) init; cat \"$here/shift-$(basename \"$CLAUDE_CONFIG_DIR\")\" > \"$here/../clock\"; sleep 20 ;;\n  *)       init; said";
+    let shift = "  shiftcut) init; _ct=\"$here/../clock.tmp.$$\"; cat \"$here/shift-$(basename \"$CLAUDE_CONFIG_DIR\")\" > \"$_ct\" && mv -f \"$_ct\" \"$here/../clock\"; rejected; result true 'You have hit your 5-hour limit · resets 6:30pm (UTC)' 1 ;;\n  shifthang) init; _ct=\"$here/../clock.tmp.$$\"; cat \"$here/shift-$(basename \"$CLAUDE_CONFIG_DIR\")\" > \"$_ct\" && mv -f \"$_ct\" \"$here/../clock\"; sleep 20 ;;\n  *)       init; said";
     let quiet = quiet.replacen("  *)       init; said", shift, 1);
     FAKE.replacen(init, reads, 1).replacen(default, &quiet, 1)
 }
@@ -515,8 +515,17 @@ impl Fake {
     /// How far the fake's clocks (`now` and `wall`) stand ahead of the real ones: the seconds the
     /// file `<t>/clock` holds, which a test or a fake CLI writes, else none.
     fn shift(&self) -> std::time::Duration {
-        let text = std::fs::read_to_string(self.t.join("clock")).unwrap_or_default();
-        std::time::Duration::from_secs(text.trim().parse().unwrap_or(0))
+        let path = self.t.join("clock");
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                let secs: u64 = text.trim().parse().unwrap_or_else(|e| {
+                    panic!("corrupt fake clock {}: {:?} ({e})", path.display(), text)
+                });
+                std::time::Duration::from_secs(secs)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::time::Duration::ZERO,
+            Err(e) => panic!("unreadable fake clock {}: {e}", path.display()),
+        }
     }
     fn p(&self, rel: &str) -> String {
         self.t.join(rel).to_str().unwrap().to_owned()
@@ -9555,7 +9564,7 @@ fn limits_r15_a_sign_in_renewed_while_the_stage_runs_reaches_its_file_in_place()
     let step = |tag: &str, at: u64| {
         format!(
             "printf '%s' '{text}' > {account}/next && mv {account}/next {account}/.credentials.json\n\
-             echo {at} > {clock}\n\
+             tmp=\"{clock}.tmp.$$\"; printf '%s\\n' {at} > \"$tmp\" && mv -f \"$tmp\" \"{clock}\"\n\
              for _ in $(seq 200); do grep -q invented-access-{tag} \"$STAGE_HOME.sign-in\" && break; sleep 0.1; done\n\
              stat -c '%i %s' \"$STAGE_HOME.sign-in\" >> {bin}/seen.inode\n\
              cp \"$STAGE_HOME.sign-in\" {bin}/seen.{tag}\n",
@@ -11365,11 +11374,11 @@ case $(cat "$here/mode" 2>/dev/null) in
   cut) init; printf '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"five_hour"},"session_id":"%s"}\n' "$sid"
        result 'You have hit your 5-hour limit · resets 6:30pm (UTC)' true error_during_execution ;;
   # A cut after the fake clock moved by the seconds of the file `shift`.
-  slowcut) init; cat "$here/shift" > @T@/clock
+  slowcut) init; tmp="@T@/clock.tmp.$$"; cat "$here/shift" > "$tmp" && mv -f "$tmp" "@T@/clock"
        printf '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"five_hour"},"session_id":"%s"}\n' "$sid"
        result 'You have hit your 5-hour limit · resets 6:30pm (UTC)' true error_during_execution ;;
   # The fake clock moves 120 s, so the launch on the PC ends `timeout` at `ap run`'s next poll.
-  hang) init; echo 120 > @T@/clock; sleep 600 ;;
+  hang) init; tmp="@T@/clock.tmp.$$"; printf '%s\n' 120 > "$tmp" && mv -f "$tmp" "@T@/clock"; sleep 600 ;;
   nores) exit 1 ;;
   # Two messages of 600000 cache reads each, then a session that waits (the token ceiling, R86).
   tokens) init
@@ -11424,7 +11433,7 @@ if [ "${2-}" = /usage ]; then
   { env | sort; printf 'ARGS=%s\n' "$*"; } > "$here/renew.env.$r"
   cp -- "$tok" "$here/renew.given.$r" 2>/dev/null
   [ ! -e "$here/renew-to" ] || cat "$here/renew-to" > "$tok"
-  [ ! -e "$here/renew-hang" ] || { echo 1000 > @T@/clock; sleep 600; }
+  [ ! -e "$here/renew-hang" ] || { tmp="@T@/clock.tmp.$$"; printf '%s\n' 1000 > "$tmp" && mv -f "$tmp" "@T@/clock"; sleep 600; }
   exit 0
 fi
 n=$(( $(cat "$here/agy.count" 2>/dev/null || echo 0) + 1 )); echo $n > "$here/agy.count"
@@ -13686,6 +13695,23 @@ fn r62_the_way_back_gets_only_what_remains_of_the_deadline() {
     );
 }
 
+#[test]
+fn fake_clock_shift_returns_zero_when_missing() {
+    let f = Fake::new();
+    let _ = std::fs::remove_file(f.t.join("clock"));
+    assert_eq!(f.shift(), std::time::Duration::ZERO);
+    std::fs::write(f.t.join("clock"), "42\n").unwrap();
+    assert_eq!(f.shift(), std::time::Duration::from_secs(42));
+}
+
+#[test]
+#[should_panic(expected = "corrupt fake clock")]
+fn fake_clock_shift_panics_on_empty_or_corrupt_file() {
+    let f = Fake::new();
+    std::fs::write(f.t.join("clock"), "").unwrap();
+    let _ = f.shift();
+}
+
 /// A way back with less than the floor left is not launched: 3000 s of which 2800 are gone leave
 /// 200 s, under `max(300, 300)`.
 // spec: specs/ap/run.md#R62
@@ -15383,7 +15409,7 @@ impl Fake {
     fn cpu_due(&self, at: u64, reads: usize) -> String {
         let t = self.t.display();
         format!(
-            "echo {at} > '{t}/clock'\n\
+            "tmp=\"{t}/clock.tmp.$$\"; printf '%s\\n' {at} > \"$tmp\" && mv -f \"$tmp\" \"{t}/clock\"\n\
              for _ in $(seq 200); do [ \"$(cat '{t}/cpu.reads' 2>/dev/null | wc -l)\" -ge {reads} ] && break; sleep 0.1; done\n\
              sleep 0.3\n"
         )

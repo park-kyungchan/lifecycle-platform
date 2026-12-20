@@ -692,6 +692,26 @@ pub struct DeliverPending {
     /// True when this pending entry is a follow-up `again` request after a concluded delivery.
     #[serde(default)]
     pub from_again: bool,
+    /// The InvocationID of `ap-deliver.service` when the last request was made, None when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_invocation_id: Option<String>,
+    /// The full 40-hex merged commit targeted by this pending delivery, None when unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged_commit: Option<String>,
+    /// True once this pending entry spent its single bounded recheck (M3/N1/N2/S2).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tip_rechecked: bool,
+}
+
+impl DeliverPending {
+    /// Refreshes the pending snapshot atomically from `deliver_request`'s pre-start read (`N6`).
+    fn rearm(&mut self, b: DeliverBefore, epoch: u64) {
+        self.requested = true;
+        self.requested_epoch = epoch;
+        self.before = b.record;
+        self.before_invocation_id = b.invocation_id;
+        self.again |= b.running;
+    }
 }
 
 /// A terminal end of a delivery (`specs/ap/orchestrate.md` R22): the reason, the record's members
@@ -3872,13 +3892,84 @@ fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+/// Pre-start snapshot returned by `deliver_request` (`specs/ap/orchestrate.md` R22).
+struct DeliverBefore {
+    record: Option<String>,
+    invocation_id: Option<String>,
+    running: bool,
+}
+
+fn service_advanced(st: &crate::door::DeliverState, before_invocation_id: Option<&str>) -> bool {
+    match (st.invocation_id.as_deref(), before_invocation_id) {
+        (Some(cur), Some(prev)) => cur != prev,
+        (Some(_), None) => true,
+        (None, None) => true,
+        (None, Some(_)) => false,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecordOwner {
+    Own,
+    Malformed,
+    Foreign,
+}
+
+fn classify_record_owner(
+    st: &crate::door::DeliverState,
+    before_invocation_id: Option<&str>,
+    record: Option<&[u8]>,
+) -> (RecordOwner, Option<String>) {
+    let Some(bytes) = record else {
+        return (RecordOwner::Malformed, None);
+    };
+    let Ok(v) = serde_json::from_slice::<Value>(bytes) else {
+        return (RecordOwner::Malformed, None);
+    };
+    let tip = v.get("tip").and_then(Value::as_str).map(str::to_owned);
+    let Some(by) = v.get("by").and_then(Value::as_str) else {
+        return (RecordOwner::Malformed, tip);
+    };
+    if by.is_empty() {
+        return (RecordOwner::Malformed, tip);
+    }
+    if let Some(rec_id) = by.strip_prefix("timer:") {
+        if rec_id.is_empty() {
+            return (RecordOwner::Malformed, tip);
+        }
+        let owner = match st.invocation_id.as_deref() {
+            Some(svc_id) if svc_id == rec_id => RecordOwner::Own,
+            Some(_) => RecordOwner::Foreign,
+            None => RecordOwner::Malformed,
+        };
+        return (owner, tip);
+    }
+    if by == "timer" {
+        let owner = match (st.invocation_id.as_deref(), before_invocation_id) {
+            (Some(cur), Some(prev)) if cur == prev => RecordOwner::Foreign,
+            _ => RecordOwner::Own,
+        };
+        return (owner, tip);
+    }
+    (RecordOwner::Foreign, tip)
+}
+
+fn is_full_sha40(s: &str) -> bool {
+    s.len() == 40
+        && s.bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+fn tip_matches(merged_commit: &str, rec_tip: Option<&str>) -> bool {
+    is_full_sha40(merged_commit) && rec_tip.is_some_and(|t| is_full_sha40(t) && t == merged_commit)
+}
+
 /// Asks the door for `deliver_run` as the rule engine (`specs/ap/door.md` R11, R14) after reading
-/// the record as it stands: the record's digest before the request, and whether the service was
-/// already running (its run may predate the merge, so one more delivery follows it).
+/// the record and service state strictly before `systemctl start`.
 fn deliver_request(
     sys: &mut impl System,
     rule_name: &str,
-) -> Result<(Option<String>, bool), crate::door::DeliverError> {
+) -> Result<DeliverBefore, crate::door::DeliverError> {
     let st = crate::door::deliver_state(sys).map_err(crate::door::DeliverError::Failed)?;
     if let Some(sock) = crate::store::service_socket(sys) {
         let req = json!({
@@ -3914,7 +4005,11 @@ fn deliver_request(
     } else {
         crate::door::deliver_run(sys, &crate::door::Caller::RULE_ENGINE)?;
     }
-    Ok((st.record.as_deref().map(sha256_hex), st.running))
+    Ok(DeliverBefore {
+        record: st.record.as_deref().map(sha256_hex),
+        invocation_id: st.invocation_id,
+        running: st.running,
+    })
 }
 
 /// The `deliver:run` effect of `rule` on a `unit_merged` event (`specs/ap/orchestrate.md` R22):
@@ -3961,21 +4056,30 @@ fn deliver_run_effect(
         }
     }
     match deliver_request(sys, &rule.name) {
-        Ok((before, running)) => {
+        Ok(before) => {
             state.first_uninstalled_merge_at = None;
+            let merged_commit = event
+                .payload
+                .get("merged_commit")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
             state.deliver_run = Some(DeliverPending {
                 rule: rule.name.clone(),
                 event: event.id.clone(),
                 coalesced: Vec::new(),
-                again: running,
+                again: before.running,
                 pass: 1,
                 requested: true,
                 requested_epoch: epoch,
-                before,
+                before: before.record,
                 retries: 0,
                 terminal: None,
                 finding_tries: 0,
                 from_again: false,
+                before_invocation_id: before.invocation_id,
+                merged_commit,
+                tip_rechecked: false,
             });
             EffectOutcome::Applied("requested".to_owned())
         }
@@ -4045,6 +4149,7 @@ fn poll_deliver_run(
         return true;
     };
     let mut request_now = false;
+    let mut recheck_request = false;
     if p.terminal.is_none() {
         if !p.requested {
             request_now = true;
@@ -4067,69 +4172,174 @@ fn poll_deliver_run(
                 if st.running {
                     return false;
                 }
-                let fresh = st.record.as_deref().map(sha256_hex) != p.before;
-                let class = if !fresh {
-                    if epoch
+                let cur_digest = st.record.as_deref().map(sha256_hex);
+                let fresh = cur_digest != p.before;
+                let advanced = service_advanced(&st, p.before_invocation_id.as_deref());
+                let mut decided: Option<(DeliverClass, bool)> = None;
+                if !fresh {
+                    if p.again && !p.tip_rechecked {
+                        // N2: request merged into an already-running service that stopped without
+                        // changing last.json; rearm once against the now-idle unit.
+                        p.tip_rechecked = true;
+                        request_now = true;
+                        recheck_request = true;
+                    } else if epoch
                         < p.requested_epoch
                             .saturating_add(DELIVER_START_GRACE_SECONDS)
                     {
                         return false;
+                    } else {
+                        let attributed_exit = if advanced { st.exit } else { None };
+                        decided = Some((
+                            DeliverClass::Terminal(match attributed_exit {
+                                Some(n) if n != 0 => format!("no_record:exit_{n}"),
+                                _ => "no_record".to_owned(),
+                            }),
+                            false,
+                        ));
                     }
-                    DeliverClass::Terminal(match st.exit {
-                        Some(n) if n != 0 => format!("no_record:exit_{n}"),
-                        _ => "no_record".to_owned(),
-                    })
                 } else {
-                    classify_deliver(st.exit, st.record.as_deref().unwrap_or_default())
-                };
-                match class {
-                    DeliverClass::Success { end, engine } => {
-                        let reason = if engine { "installed_engine" } else { &end };
-                        deliver_record(
-                            state,
-                            counters,
-                            &p.event,
-                            &rule.name,
-                            "delivered",
-                            reason,
-                            ts,
-                        );
-                        if engine && p.pass == 1 && rule.enabled {
-                            p.pass = 2;
-                            p.retries = 0;
-                            p.requested = false;
-                            request_now = true;
-                        } else {
-                            let _ = apply_rule_outcome_locked(state, &rule.name, true, None, ts);
-                            return deliver_conclude(sys, state, &rule, p, epoch, ts, counters);
+                    let (owner, rec_tip) = classify_record_owner(
+                        &st,
+                        p.before_invocation_id.as_deref(),
+                        st.record.as_deref(),
+                    );
+                    let raw_bytes = st.record.as_deref().unwrap_or_default();
+                    match owner {
+                        RecordOwner::Own | RecordOwner::Malformed => {
+                            let class = classify_deliver(st.exit, raw_bytes);
+                            if matches!(class, DeliverClass::Success { .. })
+                                && let Some(mc) = p.merged_commit.as_deref()
+                                && !tip_matches(mc, rec_tip.as_deref())
+                                && !p.tip_rechecked
+                            {
+                                // N2: tip check on every Success close (Own as well as Foreign).
+                                p.tip_rechecked = true;
+                                request_now = true;
+                                recheck_request = true;
+                            } else {
+                                decided = Some((class, true));
+                            }
+                        }
+                        RecordOwner::Foreign => {
+                            if advanced
+                                && let Some(n) = st.exit
+                                && n != 0
+                            {
+                                // N1: bounded 1-recheck before overwritten:exit_<n>.
+                                if !p.tip_rechecked {
+                                    p.tip_rechecked = true;
+                                    request_now = true;
+                                    recheck_request = true;
+                                } else {
+                                    decided = Some((
+                                        DeliverClass::Terminal(format!("overwritten:exit_{n}")),
+                                        true,
+                                    ));
+                                }
+                            } else {
+                                let inner = classify_deliver(None, raw_bytes);
+                                match inner {
+                                    DeliverClass::Success { .. } => {
+                                        if let Some(mc) = p.merged_commit.as_deref()
+                                            && !tip_matches(mc, rec_tip.as_deref())
+                                            && !p.tip_rechecked
+                                        {
+                                            p.tip_rechecked = true;
+                                            request_now = true;
+                                            recheck_request = true;
+                                        } else {
+                                            decided = Some((inner, true));
+                                        }
+                                    }
+                                    _ if !advanced => {
+                                        // N3 + S2: enforce grace FIRST, then advance digest only.
+                                        if epoch
+                                            >= p.requested_epoch
+                                                .saturating_add(DELIVER_START_GRACE_SECONDS)
+                                        {
+                                            decided = Some((
+                                                DeliverClass::Terminal("no_record".to_owned()),
+                                                false,
+                                            ));
+                                        } else {
+                                            p.before = cur_digest;
+                                            state.deliver_run = Some(p);
+                                            return true;
+                                        }
+                                    }
+                                    _ => {
+                                        // N4 + S2: single bounded recheck after own exit 0/None.
+                                        if !p.tip_rechecked {
+                                            p.tip_rechecked = true;
+                                            request_now = true;
+                                            recheck_request = true;
+                                        } else {
+                                            decided = Some((
+                                                DeliverClass::Terminal(
+                                                    "overwritten:foreign_error".to_owned(),
+                                                ),
+                                                true,
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
-                    DeliverClass::Transient(code) => {
-                        if rule.enabled && p.retries < rule.effective_max_retries() {
-                            p.retries = p.retries.saturating_add(1);
-                            p.requested = false;
+                }
+                if let Some((class, keep_record)) = decided {
+                    match class {
+                        DeliverClass::Success { end, engine } => {
+                            let reason = if engine { "installed_engine" } else { &end };
                             deliver_record(
                                 state,
                                 counters,
                                 &p.event,
                                 &rule.name,
-                                "deliver_retry",
-                                &code,
+                                "delivered",
+                                reason,
                                 ts,
                             );
-                            state.deliver_run = Some(p);
-                            return true;
+                            if engine && p.pass == 1 && rule.enabled {
+                                // N5: pass 2 NEVER resets tip_rechecked.
+                                p.pass = 2;
+                                p.retries = 0;
+                                p.requested = false;
+                                request_now = true;
+                            } else {
+                                let _ =
+                                    apply_rule_outcome_locked(state, &rule.name, true, None, ts);
+                                return deliver_conclude(sys, state, &rule, p, epoch, ts, counters);
+                            }
                         }
-                        let reason = format!("left_to_timer:{code}");
-                        deliver_record(
-                            state, counters, &p.event, &rule.name, "skipped", &reason, ts,
-                        );
-                        return deliver_conclude(sys, state, &rule, p, epoch, ts, counters);
-                    }
-                    DeliverClass::Terminal(reason) => {
-                        // A record left unchanged is an earlier delivery's: none of its members.
-                        let record = st.record.as_deref().filter(|_| fresh);
-                        p.terminal = Some(deliver_terminal_of(&p, reason, record));
+                        DeliverClass::Transient(code) => {
+                            if rule.enabled && p.retries < rule.effective_max_retries() {
+                                p.retries = p.retries.saturating_add(1);
+                                p.requested = false;
+                                deliver_record(
+                                    state,
+                                    counters,
+                                    &p.event,
+                                    &rule.name,
+                                    "deliver_retry",
+                                    &code,
+                                    ts,
+                                );
+                                state.deliver_run = Some(p);
+                                return true;
+                            }
+                            let reason = format!("left_to_timer:{code}");
+                            deliver_record(
+                                state, counters, &p.event, &rule.name, "skipped", &reason, ts,
+                            );
+                            return deliver_conclude(sys, state, &rule, p, epoch, ts, counters);
+                        }
+                        DeliverClass::Terminal(reason) => {
+                            // A record left unchanged is an earlier delivery's: none of its members.
+                            let record = st.record.as_deref().filter(|_| keep_record);
+                            p.terminal = Some(deliver_terminal_of(&p, reason, record));
+                        }
                     }
                 }
             }
@@ -4150,12 +4360,11 @@ fn poll_deliver_run(
             return true;
         }
         match deliver_request(sys, &rule.name) {
-            Ok((before, running)) => {
-                p.requested = true;
-                p.requested_epoch = epoch;
-                p.before = before;
-                p.again |= running;
-                let reason = if p.pass == 2 && p.retries == 0 {
+            Ok(before) => {
+                p.rearm(before, epoch);
+                let reason = if recheck_request {
+                    "recheck".to_owned()
+                } else if p.pass == 2 && p.retries == 0 {
                     "second_pass".to_owned()
                 } else {
                     format!("retry_{}", p.retries)
@@ -4333,8 +4542,23 @@ fn deliver_conclude(
     if !(p.again && rule.enabled) {
         return true;
     }
-    let event = p.coalesced.last().cloned().unwrap_or(p.event);
-    let next = DeliverPending {
+    let event = p
+        .coalesced
+        .last()
+        .cloned()
+        .unwrap_or_else(|| p.event.clone());
+    let merged_commit = if event == p.event {
+        p.merged_commit
+    } else {
+        state
+            .inbox
+            .iter()
+            .find(|e| e.id == event)
+            .and_then(|e| e.payload.get("merged_commit").and_then(Value::as_str))
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let mut next = DeliverPending {
         rule: rule.name.clone(),
         event: event.clone(),
         coalesced: Vec::new(),
@@ -4347,15 +4571,14 @@ fn deliver_conclude(
         terminal: None,
         finding_tries: 0,
         from_again: true,
+        before_invocation_id: None,
+        merged_commit,
+        tip_rechecked: false,
     };
     match deliver_request(sys, &rule.name) {
-        Ok((before, running)) => {
-            state.deliver_run = Some(DeliverPending {
-                requested: true,
-                before,
-                again: running,
-                ..next
-            });
+        Ok(before) => {
+            next.rearm(before, epoch);
+            state.deliver_run = Some(next);
             deliver_record(
                 state,
                 counters,
