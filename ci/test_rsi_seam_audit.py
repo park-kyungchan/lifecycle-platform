@@ -311,6 +311,29 @@ class RsiSeamAuditTest(unittest.TestCase):
         self.assertIn(b"cost_proxy_formula", schema_bytes)
 
     # spec: specs/ap/rsi.md#R4
+    def test_rust_fn_extractor_handles_char_literals_block_comments_raw_strings_and_eof(self) -> None:
+        sample = (
+            b"fn demo<'a>(x: &'a str) {\n"
+            b"    let brace = '}';\n"
+            b"    let esc = '\\'';\n"
+            b"    /* } /* nested } */ } */\n"
+            b"    let raw = r#\"}\n"
+            b"}\"#;\n"
+            b"    let tail_marker = 42;\n"
+            b"}\n"
+            b"fn next_fn() {}\n"
+        )
+        out, trunc = self.mod._extract_rust_fn_block(sample, re.compile(r"^fn demo"), max_bytes=4096)
+        self.assertFalse(trunc)
+        self.assertIn(b"tail_marker = 42", out)
+        self.assertNotIn(b"next_fn", out)
+
+        # Unclosed function at EOF reports truncated=True.
+        unclosed = b"fn broken() {\n    let x = 1;\n"
+        _, trunc_u = self.mod._extract_rust_fn_block(unclosed, re.compile(r"^fn broken"), max_bytes=4096)
+        self.assertTrue(trunc_u)
+
+    # spec: specs/ap/rsi.md#R4
     def test_repeat_dry_runs_generate_unique_trace_and_artifact_paths(self) -> None:
         runs_dir = self.t / "repeat-runs"
         art1 = self.mod.run_seam_scan(

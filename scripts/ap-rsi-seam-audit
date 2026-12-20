@@ -552,7 +552,12 @@ def render_dismissal_block(active_dismissals: list[dict[str, str]]) -> str:
 def _extract_rust_fn_block(
     raw: bytes, fn_start_re: re.Pattern[str], *, max_bytes: int
 ) -> tuple[bytes, bool]:
-    """Extract a complete top-level Rust function body starting at fn_start_re."""
+    """Extract a complete top-level Rust function body starting at fn_start_re.
+
+    Tracks nested block comments (`/* ... */`), line comments (`//`), normal strings,
+    raw strings (`r#"..."#` / `br#"..."#`), and char literals (distinguishing lifetimes).
+    Reports `truncated=True` when hitting `max_bytes` or EOF while braces remain open.
+    """
     text = raw.decode("utf-8", "replace")
     lines = text.splitlines()
     start_idx: int | None = None
@@ -562,11 +567,16 @@ def _extract_rust_fn_block(
             break
     if start_idx is None:
         return b"", False
+
     depth = 0
     saw_open = False
+    block_comment_depth = 0
+    in_string = False
+    raw_string_hashes: int | None = None
     kept: list[str] = []
     used = 0
     truncated = False
+
     for idx in range(start_idx, len(lines)):
         line = lines[idx]
         entry = f"{idx + 1}: {line}\n"
@@ -576,23 +586,73 @@ def _extract_rust_fn_block(
             break
         kept.append(entry)
         used += b
-        # Track brace balance while skipping line comments and string/char literals.
+
         i = 0
         n = len(line)
         while i < n:
-            ch = line[i]
-            if ch == "/" and i + 1 < n and line[i + 1] == "/":
-                break
-            if ch == '"':
-                i += 1
-                while i < n:
-                    if line[i] == "\\":
-                        i += 2
-                        continue
-                    if line[i] == '"':
-                        i += 1
-                        break
+            if block_comment_depth > 0:
+                if line[i : i + 2] == "/*":
+                    block_comment_depth += 1
+                    i += 2
+                elif line[i : i + 2] == "*/":
+                    block_comment_depth -= 1
+                    i += 2
+                else:
                     i += 1
+                continue
+            if raw_string_hashes is not None:
+                if line[i] == '"' and line[i + 1 : i + 1 + raw_string_hashes] == "#" * raw_string_hashes:
+                    i += 1 + raw_string_hashes
+                    raw_string_hashes = None
+                else:
+                    i += 1
+                continue
+            if in_string:
+                if line[i] == "\\":
+                    i += 2
+                elif line[i] == '"':
+                    in_string = False
+                    i += 1
+                else:
+                    i += 1
+                continue
+
+            ch = line[i]
+            if line[i : i + 2] == "//":
+                break
+            if line[i : i + 2] == "/*":
+                block_comment_depth = 1
+                i += 2
+                continue
+            # Raw string literal: r"...", r#"..."#, br"...", br#"..."#
+            if ch == "r" or (ch == "b" and i + 1 < n and line[i + 1] == "r"):
+                j = i + (2 if ch == "b" else 1)
+                # Ensure not part of an identifier (e.g. `foo_r"`).
+                prev_ok = i == 0 or not (line[i - 1].isalnum() or line[i - 1] == "_")
+                if prev_ok:
+                    hashes = 0
+                    while j < n and line[j] == "#":
+                        hashes += 1
+                        j += 1
+                    if j < n and line[j] == '"':
+                        raw_string_hashes = hashes
+                        i = j + 1
+                        continue
+            if ch == '"':
+                in_string = True
+                i += 1
+                continue
+            # Char literal (avoid lifetimes like `'a` or `'static`).
+            if ch == "'":
+                if i + 2 < n and line[i + 1] == "\\":
+                    end_q = line.find("'", i + 2)
+                    if end_q != -1 and end_q <= i + 10:
+                        i = end_q + 1
+                        continue
+                elif i + 2 < n and line[i + 2] == "'":
+                    i += 3
+                    continue
+                i += 1
                 continue
             if ch == "{":
                 depth += 1
@@ -600,8 +660,12 @@ def _extract_rust_fn_block(
             elif ch == "}":
                 depth -= 1
             i += 1
-        if saw_open and depth <= 0:
+
+        if saw_open and depth <= 0 and block_comment_depth == 0 and not in_string and raw_string_hashes is None:
             break
+
+    if not saw_open or depth > 0 or block_comment_depth > 0 or in_string or raw_string_hashes is not None:
+        truncated = True
     return "".join(kept).encode("utf-8"), truncated
 
 
