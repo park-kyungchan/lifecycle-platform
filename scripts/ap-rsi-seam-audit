@@ -549,6 +549,62 @@ def render_dismissal_block(active_dismissals: list[dict[str, str]]) -> str:
     return text
 
 
+def _extract_rust_fn_block(
+    raw: bytes, fn_start_re: re.Pattern[str], *, max_bytes: int
+) -> tuple[bytes, bool]:
+    """Extract a complete top-level Rust function body starting at fn_start_re."""
+    text = raw.decode("utf-8", "replace")
+    lines = text.splitlines()
+    start_idx: int | None = None
+    for idx, line in enumerate(lines):
+        if fn_start_re.match(line):
+            start_idx = idx
+            break
+    if start_idx is None:
+        return b"", False
+    depth = 0
+    saw_open = False
+    kept: list[str] = []
+    used = 0
+    truncated = False
+    for idx in range(start_idx, len(lines)):
+        line = lines[idx]
+        entry = f"{idx + 1}: {line}\n"
+        b = len(entry.encode("utf-8"))
+        if used + b > max_bytes:
+            truncated = True
+            break
+        kept.append(entry)
+        used += b
+        # Track brace balance while skipping line comments and string/char literals.
+        i = 0
+        n = len(line)
+        while i < n:
+            ch = line[i]
+            if ch == "/" and i + 1 < n and line[i + 1] == "/":
+                break
+            if ch == '"':
+                i += 1
+                while i < n:
+                    if line[i] == "\\":
+                        i += 2
+                        continue
+                    if line[i] == '"':
+                        i += 1
+                        break
+                    i += 1
+                continue
+            if ch == "{":
+                depth += 1
+                saw_open = True
+            elif ch == "}":
+                depth -= 1
+            i += 1
+        if saw_open and depth <= 0:
+            break
+    return "".join(kept).encode("utf-8"), truncated
+
+
 def _extract_matching_lines(
     raw: bytes, pattern: re.Pattern[str], *, max_bytes: int
 ) -> tuple[bytes, bool]:
@@ -642,8 +698,12 @@ def _collect_axis_slices(
         )
         if "crates/ap/src/deliver.rs" in tree_set:
             raw = git_show_blob(repo, scanned_rev, "crates/ap/src/deliver.rs")
-            extracted, trunc = _extract_matching_lines(raw, DELIVER_LIFECYCLE_RE, max_bytes=20 * 1024)
-            add_slice("crates/ap/src/deliver.rs", "extract", extracted, trunc)
+            extracted, trunc_l = _extract_matching_lines(raw, DELIVER_LIFECYCLE_RE, max_bytes=8 * 1024)
+            units_body, trunc_u = _extract_rust_fn_block(
+                raw, re.compile(r"^fn units\("), max_bytes=16 * 1024
+            )
+            combined = extracted + (b"\n" if extracted and units_body else b"") + units_body
+            add_slice("crates/ap/src/deliver.rs", "extract", combined, trunc_l or trunc_u)
         if "crates/ap/src/watch/detect.rs" in tree_set:
             # Full file preserves complete TIMERS array elements and SqliteOnly gating.
             add_slice("crates/ap/src/watch/detect.rs", "full", git_show_blob(repo, scanned_rev, "crates/ap/src/watch/detect.rs"))

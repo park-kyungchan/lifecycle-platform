@@ -299,6 +299,10 @@ class RsiSeamAuditTest(unittest.TestCase):
         _, mut_bytes = self.mod._collect_axis_slices(ROOT, rev, "mutator-detector", tree_paths)
         self.assertIn(b'("ap-deliver", 600)', mut_bytes)
         self.assertIn(b"StoreBackend::Pg", mut_bytes)
+        # Full units() lifecycle body from deliver.rs (PG backend condition + disable --now).
+        self.assertIn(b"const PG_ARCHIVE_TIMER", mut_bytes)
+        self.assertIn(b"matches!(store_backend, StoreBackend::Pg | StoreBackend::Unknown)", mut_bytes)
+        self.assertIn(b'systemctl(s, &["disable", "--now", &r.name])', mut_bytes)
         # Verify the actual committed/current schema extractor captures STOPPING_RULES_SCHEMA.
         schema_bytes = self.mod._extract_metrics_schema_slice(SCRIPT.read_bytes())
         self.assertIn(b"STOPPING_RULES_SCHEMA", schema_bytes)
