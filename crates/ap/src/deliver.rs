@@ -19,7 +19,7 @@ use std::{
     os::unix::process::ExitStatusExt,
     path::{Component, Path},
     process::ExitCode,
-    time::SystemTime,
+    time::{Instant, SystemTime},
 };
 
 const MEMBERS: &str = "repository url state build_lock build_wait_seconds by reason past rollback engine etc checkouts pc pc_stage cloud ci_gate ci_override";
@@ -214,6 +214,12 @@ struct Call<'a> {
     archive_scripts_ran: bool,
     /// Validated single-use `owner_word` id for `ci_override` (E-1: attached ONLY to `deliver_pair` `TARGET`).
     ci_override_word: Option<Value>,
+    /// Pre-build lock/coalescing wait seconds measured in `room()`; `None` if unreached.
+    deliver_wait_seconds: Option<i64>,
+    /// Wall-clock timestamp captured at `start()` of the active install attempt.
+    attempt_start_wall: Option<SystemTime>,
+    /// Seconds spent compiling/installing target artifacts; `None` if unreached.
+    build_seconds: Option<i64>,
 }
 /// What one installer did: its exit (128 plus the signal for a signal), its code, and for the
 /// content/backup installers the backup path and SHA-256 they printed.
@@ -836,10 +842,39 @@ fn restore(
     let at = pair_at(s, c, &file, from);
     (if at { "failed_restored" } else { "failed" }, file)
 }
+fn elapsed_secs(now: Instant, start: Instant) -> Option<i64> {
+    i64::try_from(now.saturating_duration_since(start).as_secs()).ok()
+}
+fn elapsed_wall_secs(now: SystemTime, start: SystemTime) -> Option<i64> {
+    let dur = now.duration_since(start).ok()?;
+    i64::try_from(dur.as_secs()).ok()
+}
+fn duration_since_rfc3339(now: SystemTime, started_at: &str) -> Option<i64> {
+    let start_ep = crate::run::parse_rfc3339(started_at)?;
+    let now_ep = now.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_secs();
+    if now_ep < start_ep {
+        return None;
+    }
+    i64::try_from(now_ep.saturating_sub(start_ep)).ok()
+}
 /// `close_install` of one attempt with its handles (absent members dropped), and the record's members
 /// of the attempt. The record's `end` is the outcome, or `unrecorded` when the store did not apply it.
 fn close(s: &mut impl System, c: &mut Call, request: &str, mut p: Value, h: Handles) {
     (p["rollback_binary"], p["rollback_content"]) = (json!(h.0), json!(h.1));
+    if let Some(dur) = c
+        .attempt_start_wall
+        .and_then(|st| elapsed_wall_secs(s.wall(), st))
+    {
+        p["duration_seconds"] = json!(dur);
+    }
+    if let Some(wait) = c.deliver_wait_seconds {
+        p["deliver_wait_seconds"] = json!(wait);
+    }
+    if let Some(build) = c.build_seconds {
+        p["build_seconds"] = json!(build);
+    }
+    c.attempt_start_wall = None;
+    c.build_seconds = None;
     for k in [
         "install",
         "outcome",
@@ -900,6 +935,10 @@ fn dead(s: &mut impl System, c: &mut Call, a: &Value) -> Step<bool> {
             return Ok(repair(s, c, a, &request));
         }
     }
+    if let Some(dur) = duration_since_rfc3339(s.wall(), &f("started_at")) {
+        p["duration_seconds"] = json!(dur);
+    }
+    drop_nulls(&mut p);
     apply(s, c, "close_install", format!("{request}.close"), p.clone()).map_err(|_| running())?;
     c.rec["closed"] = json!({"install": a["id"], "outcome": p["outcome"]});
     Ok(false)
@@ -917,13 +956,22 @@ fn repair(s: &mut impl System, c: &mut Call, a: &Value, request: &str) -> bool {
     );
     let mut ran = vec![];
     if origin.as_deref().map(str::trim) == Some(commit.as_str()) {
+        let t_build = s.now();
+        let mut built = false;
         if version(s, c).as_deref() != Some(commit.as_str()) {
+            built = true;
             ran.push(installer(s, c, "ap", &["install", &commit]));
         }
         if ran.iter().all(|r| r.exit == Some(0)) && !tree_at(s, c, &commit) {
+            built = true;
             ran.push(installer(s, c, "content", &["install", &commit]));
         }
+        if built {
+            c.build_seconds = elapsed_secs(s.now(), t_build);
+        }
     }
+    c.attempt_start_wall = crate::run::parse_rfc3339(&f("started_at"))
+        .map(|ep| SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(ep));
     // A tarball the repair made of a half-swapped tree does not hold the tree of `from`.
     let tarball = content_handle(s, c, &from, None, Some(&f("started_at")));
     let h = (kept_copy(s, c, &f("from_sha256")), tarball);
@@ -1495,11 +1543,21 @@ const ROLLBACK_PATH_KEYS: [&str; 4] = [
 ];
 
 fn path_in_set(keep: &HashSet<String>, path: &str) -> bool {
+    if keep.contains(path) {
+        return true;
+    }
     let target = Path::new(path);
-    keep.contains(path)
-        || keep
-            .iter()
-            .any(|k| Path::new(k).components().eq(target.components()))
+    let target_canon = std::fs::canonicalize(target).ok();
+    keep.iter().any(|k| {
+        let kp = Path::new(k);
+        if kp.components().eq(target.components()) {
+            return true;
+        }
+        match (&target_canon, std::fs::canonicalize(kp).ok()) {
+            (Some(tc), Some(kc)) => *tc == kc,
+            _ => false,
+        }
+    })
 }
 
 fn collect_referenced_rollback_paths(
@@ -1716,12 +1774,16 @@ fn reconcile_w1_pre_staging(
         Some(key) => key.to_owned(),
         None => request_id(&prop(a, "kind"), &commit, field(a, "attempt")),
     };
-    let p = json!({
+    let mut p = json!({
         "install": a["id"],
         "outcome": "not_started",
         "to": from,
         "code": "dead_call",
     });
+    if let Some(dur) = duration_since_rfc3339(s.wall(), &started) {
+        p["duration_seconds"] = json!(dur);
+    }
+    drop_nulls(&mut p);
     apply(s, c, "close_install", format!("{req}.close"), p)
         .map_err(|_| No("attempt_running", json!({"install": a["id"]})))?;
     c.rec["closed"] = json!({"install": a["id"], "outcome": "not_started"});
@@ -1738,8 +1800,8 @@ fn reconcile_w1_pre_staging(
 /// - W5: old marker-unaware `ap` downgrade/move -> reconcile stale `committed`/`rolled_back` marker
 ///   against `pair_at(&from)`, `pair_at(&target)`, or a third commit `C` (closing any stranded
 ///   `running` `install_id` and removing the stale `A->B` marker).
-fn reconcile_deploy_state(
-    s: &mut impl System,
+fn reconcile_deploy_state<S: System>(
+    s: &mut S,
     c: &mut Call,
     running: &[Value],
 ) -> Step<Option<Value>> {
@@ -1787,7 +1849,12 @@ fn reconcile_deploy_state(
         .map(|a| a["id"].clone())
         .unwrap_or_else(|| id("install", &install_key));
 
-    let send_close = |s: &mut _,
+    let close_started_at = matched
+        .map(|a| prop(a, "started_at"))
+        .filter(|st| !st.is_empty())
+        .or_else(|| opt_str(&marker, "started_at").map(str::to_owned));
+
+    let send_close = |s: &mut S,
                       c: &mut Call,
                       outcome: &str,
                       to: &str,
@@ -1802,6 +1869,26 @@ fn reconcile_deploy_state(
             "rollback_binary": h.0,
             "rollback_content": h.1,
         });
+        if let Some(dur) = close_started_at
+            .as_deref()
+            .and_then(|st| duration_since_rfc3339(s.wall(), st))
+        {
+            p["duration_seconds"] = json!(dur);
+        }
+        if let Some(wait) = marker
+            .get("deliver_wait_seconds")
+            .and_then(Value::as_i64)
+            .filter(|&n| n >= 0)
+        {
+            p["deliver_wait_seconds"] = json!(wait);
+        }
+        if let Some(build) = marker
+            .get("build_seconds")
+            .and_then(Value::as_i64)
+            .filter(|&n| n >= 0)
+        {
+            p["build_seconds"] = json!(build);
+        }
         drop_nulls(&mut p);
         apply(s, c, "close_install", format!("{install_key}.close"), p).map(|_| ())
     };
@@ -1815,13 +1902,23 @@ fn reconcile_deploy_state(
                         json!({"stage": "reconcile_rollback_failed"}),
                     ));
                 }
+                let file = version(s, c);
+                let to = if !target.is_empty() && pair_at(s, c, &file, &target) {
+                    target.as_str()
+                } else {
+                    left_at("failed", &from)
+                };
+                let verified_cnt = rb_cnt_rec
+                    .as_deref()
+                    .filter(|p| takes_back(s, c, p))
+                    .map(str::to_owned);
                 let _ = send_close(
                     s,
                     c,
                     "failed",
-                    "neither",
+                    to,
                     json!("rollback_failed"),
-                    (&rb_bin_rec, &rb_cnt_rec),
+                    (&rb_bin_rec, &verified_cnt),
                 );
                 c.rec["closed"] = json!({"install": install_oid, "outcome": "failed"});
             }
@@ -2006,8 +2103,19 @@ fn reconcile_deploy_state(
                     } else {
                         ("failed_restored", from.as_str())
                     };
-                    send_close(s, c, outcome, to, Value::Null, (&rb_bin_rec, &rb_cnt_rec))
-                        .map_err(|_| No("attempt_running", json!({"install": install_oid})))?;
+                    let rb_cnt_verified = rb_cnt_rec
+                        .as_deref()
+                        .filter(|p| takes_back(s, c, p))
+                        .map(str::to_owned);
+                    send_close(
+                        s,
+                        c,
+                        outcome,
+                        to,
+                        Value::Null,
+                        (&rb_bin_rec, &rb_cnt_verified),
+                    )
+                    .map_err(|_| No("attempt_running", json!({"install": install_oid})))?;
                     c.rec["closed"] = json!({"install": install_oid, "outcome": outcome});
                 }
                 if remove_deploy_state(&c.state).is_err() {
@@ -2036,7 +2144,11 @@ fn reconcile_deploy_state(
                 } else {
                     ("failed_restored", from.as_str())
                 };
-                send_close(s, c, outcome, to, Value::Null, (&rb_bin_rec, &rb_cnt_rec))
+                let verified_cnt = rb_cnt_rec
+                    .as_deref()
+                    .filter(|p| takes_back(s, c, p))
+                    .map(str::to_owned);
+                send_close(s, c, outcome, to, Value::Null, (&rb_bin_rec, &verified_cnt))
                     .map_err(|_| No("attempt_running", json!({"install": install_oid})))?;
                 c.rec["closed"] = json!({"install": install_oid, "outcome": outcome});
                 return Ok(Some(install_oid));
@@ -2485,6 +2597,7 @@ fn room(s: &mut impl System, c: &mut Call) -> Step<()> {
     if free.is_none_or(|f| f < FREE_MIB) {
         return Err(No("disk_low", Value::Null));
     }
+    let t_wait = s.now();
     let build_lock = c.r["build_lock"].as_str().unwrap_or_default();
     if run(s, "flock", args(&["-n", build_lock, "true"]), 10_000).is_none() {
         let seconds = c.r["build_wait_seconds"].as_u64().unwrap_or(0);
@@ -2503,6 +2616,7 @@ fn room(s: &mut impl System, c: &mut Call) -> Step<()> {
         )
         .ok_or(No("build_busy", Value::Null))?;
     }
+    c.deliver_wait_seconds = elapsed_secs(s.now(), t_wait);
     Ok(())
 }
 /// Steps 8 to 12: the attempt of the pair, its installers, the reads, the close.
@@ -2670,6 +2784,9 @@ fn deliver_pair(
         "content_backup_path": content_backup_path,
         "content_backup_sha256": content_backup_sha256,
     });
+    if let Some(wait) = c.deliver_wait_seconds {
+        ds["deliver_wait_seconds"] = json!(wait);
+    }
     if write_deploy_state(&c.state, &ds).is_err() {
         if cleanup_failed_staging_marker(&c.state, &request, prior_marker_bytes.as_deref()).is_err()
         {
@@ -2694,10 +2811,12 @@ fn deliver_pair(
 
     //    (c) Swap content FIRST, binary LAST (parent holds only AP_DELIVER_LOCK).
     let content_idx = ran.len();
+    let t_build = s.now();
     ran.push(installer(s, c, "content", &["install", &tip]));
     if ran[content_idx].exit == Some(0) {
         ran.push(installer(s, c, "ap", &["install", &tip]));
     }
+    c.build_seconds = elapsed_secs(s.now(), t_build);
 
     // 10. Verify pair_at(..., &tip).
     let file = version(s, c);
@@ -2717,6 +2836,9 @@ fn deliver_pair(
             ds["state"] = json!("rollback_failed");
             ds["rollback_binary"] = json!(h.0);
             ds["rollback_content"] = json!(h.1);
+            if let Some(build) = c.build_seconds {
+                ds["build_seconds"] = json!(build);
+            }
             if write_deploy_state(&c.state, &ds).is_err() {
                 return Err(No(
                     "deploy_state_write_failed",
@@ -2738,6 +2860,9 @@ fn deliver_pair(
         ds["state"] = json!("committed");
         ds["rollback_binary"] = json!(h.0);
         ds["rollback_content"] = json!(h.1);
+        if let Some(build) = c.build_seconds {
+            ds["build_seconds"] = json!(build);
+        }
         if write_deploy_state(&c.state, &ds).is_err() {
             return Err(No(
                 "deploy_state_write_failed",
@@ -2793,6 +2918,9 @@ fn deliver_pair(
             ds["state"] = json!("rolled_back");
             ds["rollback_binary"] = json!(h.0);
             ds["rollback_content"] = json!(h.1);
+            if let Some(build) = c.build_seconds {
+                ds["build_seconds"] = json!(build);
+            }
             if write_deploy_state(&c.state, &ds).is_err() {
                 return Err(No(
                     "deploy_state_write_failed",
@@ -2811,6 +2939,9 @@ fn deliver_pair(
             ds["state"] = json!("rollback_failed");
             ds["rollback_binary"] = json!(h.0);
             ds["rollback_content"] = json!(h.1);
+            if let Some(build) = c.build_seconds {
+                ds["build_seconds"] = json!(build);
+            }
             if write_deploy_state(&c.state, &ds).is_err() {
                 return Err(No(
                     "deploy_state_write_failed",
@@ -2858,6 +2989,8 @@ fn start(
         return Err(store_unreadable(Value::Null));
     }
     if local {
+        c.attempt_start_wall = Some(s.wall());
+        c.build_seconds = None;
         (c.rec["install"], c.rec["attempt"]) = (edit["id"].clone(), json!(attempt));
         c.failed = None;
     }
@@ -3089,7 +3222,11 @@ fn engine_dead(s: &mut impl System, c: &mut Call) -> Step<bool> {
             return Err(running());
         }
         c.rec["target"] = json!(ENGINE);
+        c.attempt_start_wall = crate::run::parse_rfc3339(&f("started_at"))
+            .map(|ep| SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(ep));
+        let t_build = s.now();
         let ran = vec![installer(s, c, "ont-rollback", &["rollback"])];
+        c.build_seconds = elapsed_secs(s.now(), t_build);
         let now = engine_at(s, c);
         let (outcome, to) = match now.as_deref() {
             Some(v) if v == from => ("failed_restored", from.as_str()),
@@ -3129,6 +3266,10 @@ fn engine_dead(s: &mut impl System, c: &mut Call) -> Step<bool> {
         }
         return Ok(ends);
     }
+    if let Some(dur) = duration_since_rfc3339(s.wall(), &f("started_at")) {
+        p["duration_seconds"] = json!(dur);
+    }
+    drop_nulls(&mut p);
     apply(s, c, "close_install", format!("{request}.close"), p.clone()).map_err(|_| running())?;
     c.rec["closed"] = json!({"install": a["id"], "outcome": p["outcome"]});
     Ok(false)
@@ -3175,7 +3316,9 @@ fn engine_attempt(
         "head": head, "review": review, "reviews": reviews});
     let request = format!("ont.{pin}.{attempt}");
     start(s, c, id("host", "local"), request.clone(), p, attempt)?;
+    let t_build = s.now();
     let mut ran = vec![installer(s, c, "ont", &[&words[0], &words[1]])];
+    c.build_seconds = elapsed_secs(s.now(), t_build);
     let (outcome, to) = match engine_at(s, c) {
         Some(v) if v == pin => ("installed", pin),
         Some(v) if v == from => ("failed_restored", from),
@@ -5128,6 +5271,10 @@ fn reconcile_dead_remote(
             (p["outcome"], p["code"], p["to"]) =
                 (json!("failed"), json!("dead_call"), json!("neither"));
         }
+        if let Some(dur) = duration_since_rfc3339(s.wall(), &prop(a, "started_at")) {
+            p["duration_seconds"] = json!(dur);
+        }
+        drop_nulls(&mut p);
         apply_req(s, store_req, "close_install", format!("{request}.close"), p)
             .map_err(|_| No("attempt_running", json!({"install": a["id"]})))?;
     }
@@ -5471,6 +5618,7 @@ pub(crate) fn push_remote_engine(s: &mut impl System, req: &RemotePush<'_>) -> V
         "review": review,
         "reviews": reviews,
     });
+    let t_start = s.now();
     let install_id = match start_remote(
         s,
         req.store_req,
@@ -5508,6 +5656,7 @@ pub(crate) fn push_remote_engine(s: &mut impl System, req: &RemotePush<'_>) -> V
         crate::check::quote(&pin),
     );
     let cwd = req.scratch.to_str().unwrap_or("/");
+    let t_build = s.now();
     let pushed = tailscale_ssh(
         s,
         &SshCall {
@@ -5531,6 +5680,11 @@ pub(crate) fn push_remote_engine(s: &mut impl System, req: &RemotePush<'_>) -> V
             .map(|b| (*b).to_owned());
         Some((ok, outcome, code, backup))
     });
+    let build_seconds = if parsed.is_some() {
+        elapsed_secs(s.now(), t_build)
+    } else {
+        None
+    };
     let (outcome, close_to, rec_to, close_code, backup, after_sha) = match parsed {
         Some((true, ref o, _, backup)) if o == "installed" => (
             "installed",
@@ -5572,6 +5726,12 @@ pub(crate) fn push_remote_engine(s: &mut impl System, req: &RemotePush<'_>) -> V
         "code": close_code,
         "rollback_binary": backup,
     });
+    if let Some(dur) = elapsed_secs(s.now(), t_start) {
+        close_p["duration_seconds"] = json!(dur);
+    }
+    if let Some(build) = build_seconds {
+        close_p["build_seconds"] = json!(build);
+    }
     drop_nulls(&mut close_p);
     let closed = apply_req(
         s,
@@ -8056,6 +8216,9 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
         lib_dir: var(&env, "AP_LIB_DIR", "/usr/local/lib/agent-platform"),
         archive_scripts_ran: false,
         ci_override_word: None,
+        deliver_wait_seconds: None,
+        attempt_start_wall: None,
+        build_seconds: None,
         env,
     };
     if let Some(e) = r.get("etc") {
@@ -8394,6 +8557,9 @@ mod pg_ddl_tests {
             lib_dir: "/tmp/lib".into(),
             archive_scripts_ran: false,
             ci_override_word: None,
+            deliver_wait_seconds: None,
+            attempt_start_wall: None,
+            build_seconds: None,
         }
     }
 

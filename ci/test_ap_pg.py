@@ -580,6 +580,91 @@ class Dump(Bed):
         self.assertEqual((code, out["error"]), (1, "pg_dump_failed"))
         self.assertEqual([n for n in os.listdir(self.pg / "dumps") if n != ".dump-daily.lock"], [])
 
+    def test_dump_and_dump_hot_emit_ap_pass_on_stderr_only_with_invocation_id(self):
+        self.ap_pg("prepare")
+        # Empty / unset INVOCATION_ID emits nothing on stderr.
+        code, out, cp = self.ap_pg("dump", INVOCATION_ID="")
+        self.assertEqual((code, out["ok"]), (0, True), out)
+        self.assertEqual(len(cp.stdout.splitlines()), 1)
+        self.assertEqual(cp.stderr, "")
+
+        # Success paths emit exact AP_PASS schema on stderr while stdout remains one JSON line.
+        for verb, svc in (("dump", "ap-pg-dump.service"), ("dump-hot", "ap-pg-dump-hot.service")):
+            inv = f"inv-{verb}-ok-0001"
+            code, out, cp = self.ap_pg(verb, INVOCATION_ID=inv)
+            self.assertEqual((code, out["ok"], out["verb"]), (0, True, verb), out)
+            self.assertEqual(len(cp.stdout.splitlines()), 1)
+            lines = cp.stderr.splitlines()
+            self.assertEqual(len(lines), 1, cp.stderr)
+            self.assertTrue(lines[0].startswith("AP_PASS "), lines[0])
+            payload = json.loads(lines[0][len("AP_PASS "):])
+            self.assertEqual(payload, {
+                "schema": 1,
+                "service": svc,
+                "invocation": inv,
+                "members": [{
+                    "member": "pg_dump",
+                    "member_result": "ok",
+                    "reason_code": "ok",
+                    "detail": "",
+                }],
+            })
+
+        # Fail error paths emit failed AP_PASS with error code as reason_code.
+        for verb, svc in (("dump", "ap-pg-dump.service"), ("dump-hot", "ap-pg-dump-hot.service")):
+            inv = f"inv-{verb}-fail-0001"
+            code, out, cp = self.ap_pg(verb, INVOCATION_ID=inv, FAKE_DUMP_RC="1")
+            self.assertEqual((code, out["error"]), (1, "pg_dump_failed"), out)
+            self.assertEqual(len(cp.stdout.splitlines()), 1)
+            lines = cp.stderr.splitlines()
+            self.assertEqual(len(lines), 1, cp.stderr)
+            payload = json.loads(lines[0][len("AP_PASS "):])
+            self.assertEqual(payload, {
+                "schema": 1,
+                "service": svc,
+                "invocation": inv,
+                "members": [{
+                    "member": "pg_dump",
+                    "member_result": "failed",
+                    "reason_code": "pg_dump_failed",
+                    "detail": "",
+                }],
+            })
+
+        # Non-dump verbs emit no AP_PASS even when INVOCATION_ID is set.
+        code, out, cp = self.ap_pg("probe", INVOCATION_ID="inv-probe-0001")
+        self.assertEqual((code, out["ok"]), (0, True), out)
+        self.assertEqual(cp.stderr, "")
+
+    def test_dump_emits_ap_pass_on_os_error(self):
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        from unittest import mock
+
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, {"INVOCATION_ID": "inv-oserr-0001"}), \
+             mock.patch.dict(appg.VERBS, {"dump": mock.Mock(side_effect=OSError(13, "Permission denied", "/tmp/x"))}), \
+             redirect_stdout(out_buf), redirect_stderr(err_buf):
+            rc = appg.main(["dump"])
+        self.assertEqual(rc, 1)
+        out_lines = out_buf.getvalue().splitlines()
+        self.assertEqual(len(out_lines), 1)
+        self.assertEqual(json.loads(out_lines[0])["error"], "os_error")
+        err_lines = err_buf.getvalue().splitlines()
+        self.assertEqual(len(err_lines), 1)
+        payload = json.loads(err_lines[0][len("AP_PASS "):])
+        self.assertEqual(payload, {
+            "schema": 1,
+            "service": "ap-pg-dump.service",
+            "invocation": "inv-oserr-0001",
+            "members": [{
+                "member": "pg_dump",
+                "member_result": "failed",
+                "reason_code": "os_error",
+                "detail": "",
+            }],
+        })
+
     def test_dump_hot_lock_serializes_concurrent_runs_and_cleans_stale_temps(self):
         import fcntl
         from unittest import mock

@@ -1785,3 +1785,289 @@ fn r2_5_strict_rollback_handle_adoption_requires_rollback_check() {
         m.closes[0]
     );
 }
+
+#[test]
+fn w3_hardening_w3b_rollback_check_and_rollback_failed_to_target() {
+    // 1. W3b committed marker whose rollback_content fails rollback-check must omit it from close_install.
+    let mut m = Mock::new("w3b-rbcheck-fail");
+    let (ap_bk, ap_sha) = m.write_ap_backup(&c(0));
+    let (cnt_bk, cnt_sha) = m.write_content_backup(&c(0), "agents-before-20261221T000000Z-41.tar");
+    m.refuse_rollback_check_for = Some(cnt_bk.clone());
+    m.file = Some(c(1));
+    m.tree = Some(c(1));
+    m.write_live_pair(&c(1));
+    let id_key = format!("act-ap.{}.1", c(1));
+    m.installs.push(json!({
+        "id": oid("install", &id_key),
+        "head": {"fields": {
+            "target": {"value": target()},
+            "host": {"value": oid("host", "local")},
+            "kind": {"value": "forward"},
+            "commit": {"value": c(1)},
+            "attempt": {"value": 1},
+            "from": {"value": c(0)},
+            "from_sha256": {"value": ap_sha},
+            "status": {"value": "running"},
+            "started_at": {"value": "2026-12-21T00:00:00Z"},
+        }}
+    }));
+    fs::write(
+        m.marker_path(),
+        json!({
+            "schema": 1,
+            "install_id": id_key,
+            "state": "committed",
+            "from_commit": c(0),
+            "target_commit": c(1),
+            "started_at": "2026-12-21T00:00:00Z",
+            "rollback_binary": ap_bk,
+            "rollback_content": cnt_bk,
+            "ap_backup_path": ap_bk,
+            "ap_backup_sha256": ap_sha,
+            "content_backup_path": cnt_bk,
+            "content_backup_sha256": cnt_sha,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (v, exit) = m.run();
+    assert_eq!(exit, 0, "{v}");
+    assert!(
+        m.closes[0]["parameters"].get("rollback_content").is_none(),
+        "W3b must verify rollback_content via rollback-check before passing to close_install: {:?}",
+        m.closes[0]
+    );
+
+    // 2. W3b rollback_failed when pair_at(&target_commit) holds (e.g. PG DDL failure) passes to = target_commit.
+    let mut m = Mock::new("w3b-rbfail-at-tip");
+    let (ap_bk, ap_sha) = m.write_ap_backup(&c(0));
+    let (cnt_bk, cnt_sha) = m.write_content_backup(&c(0), "agents-before-20261221T000000Z-42.tar");
+    m.file = Some(c(1));
+    m.tree = Some(c(1));
+    m.write_live_pair(&c(1));
+    let id_key = format!("act-ap.{}.1", c(1));
+    m.installs.push(json!({
+        "id": oid("install", &id_key),
+        "head": {"fields": {
+            "target": {"value": target()},
+            "host": {"value": oid("host", "local")},
+            "kind": {"value": "forward"},
+            "commit": {"value": c(1)},
+            "attempt": {"value": 1},
+            "from": {"value": c(0)},
+            "from_sha256": {"value": ap_sha},
+            "status": {"value": "running"},
+            "started_at": {"value": "2026-12-21T00:00:00Z"},
+        }}
+    }));
+    fs::write(
+        m.marker_path(),
+        json!({
+            "schema": 1,
+            "install_id": id_key,
+            "state": "rollback_failed",
+            "from_commit": c(0),
+            "target_commit": c(1),
+            "started_at": "2026-12-21T00:00:00Z",
+            "rollback_binary": ap_bk,
+            "rollback_content": cnt_bk,
+            "ap_backup_path": ap_bk,
+            "ap_backup_sha256": ap_sha,
+            "content_backup_path": cnt_bk,
+            "content_backup_sha256": cnt_sha,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (v, exit) = m.run();
+    assert_eq!(exit, 4, "{v}");
+    assert_eq!(v["code"], "rollback_failed", "{v}");
+    let close = &m.closes[0]["parameters"];
+    assert_eq!(close["outcome"], "failed", "{close}");
+    assert_eq!(
+        close["to"],
+        c(1),
+        "rollback_failed at target_commit must close with to = target_commit: {close}"
+    );
+
+    // 3. Orphan deletion keeps tarball referenced through a symlink path (canonicalized equality).
+    let mut m = Mock::new("w3-orphan-canon");
+    let (cnt_bk, _cnt_sha) = m.write_content_backup(&c(0), "agents-before-20261221T000000Z-43.tar");
+    // Make bundle look incomplete so orphan cleanup would delete it if not retained via keep set.
+    let _ = fs::remove_file(format!("{cnt_bk}.paths"));
+    let link_dir = m.t.join("bk-symlink");
+    std::os::unix::fs::symlink(m.t.join("content-backup"), &link_dir).unwrap();
+    let link_path = link_dir.join("agents-before-20261221T000000Z-43.tar");
+    m.installs.push(json!({
+        "id": oid("install", &format!("act-ap.{}.1", c(0))),
+        "head": {"fields": {
+            "target": {"value": target()},
+            "host": {"value": oid("host", "local")},
+            "kind": {"value": "forward"},
+            "commit": {"value": c(0)},
+            "attempt": {"value": 1},
+            "status": {"value": "closed"},
+            "outcome": {"value": "installed"},
+            "to": {"value": c(0)},
+            "rollback_content": {"value": link_path.to_string_lossy()},
+        }}
+    }));
+    let (v, exit) = m.run();
+    assert_eq!(exit, 0, "{v}");
+    assert!(
+        Path::new(&cnt_bk).exists(),
+        "orphan cleanup must keep tarball referenced via canonicalized symlink path"
+    );
+}
+
+#[test]
+fn w3_close_install_timings_and_omit_unreached_phases() {
+    // 1. Successful forward install emits integer duration_seconds, deliver_wait_seconds, build_seconds.
+    let mut m = Mock::new("w3-timings-full");
+    let (v, exit) = m.run();
+    assert_eq!(exit, 0, "{v}");
+    assert_eq!(m.closes.len(), 1);
+    let close = &m.closes[0]["parameters"];
+    for k in ["duration_seconds", "deliver_wait_seconds", "build_seconds"] {
+        assert!(
+            close.get(k).and_then(Value::as_i64).is_some_and(|n| n >= 0),
+            "expected non-negative integer {k} on full install close_install: {close}"
+        );
+    }
+
+    // 2. Early abort before step 9c (rollback-check failure) omits build_seconds (unreached phase).
+    let mut m = Mock::new("w3-timings-early-abort");
+    m.refuse_rollback_check = true;
+    let (v, exit) = m.run();
+    assert_eq!(exit, 3, "{v}");
+    assert_eq!(m.closes.len(), 1);
+    let close = &m.closes[0]["parameters"];
+    assert!(
+        close.get("build_seconds").is_none(),
+        "early abort before build must omit build_seconds: {close}"
+    );
+    assert!(
+        close
+            .get("deliver_wait_seconds")
+            .and_then(Value::as_i64)
+            .is_some(),
+        "deliver_wait_seconds should be present after room(): {close}"
+    );
+    assert!(
+        close
+            .get("duration_seconds")
+            .and_then(Value::as_i64)
+            .is_some(),
+        "duration_seconds should be present after start(): {close}"
+    );
+
+    // 3. W3b dead recovery omits deliver_wait_seconds and build_seconds (neither reached).
+    let mut m = Mock::new("w3-timings-w3b");
+    let (ap_bk, ap_sha) = m.write_ap_backup(&c(0));
+    let (cnt_bk, cnt_sha) = m.write_content_backup(&c(0), "agents-before-20261221T000000Z-44.tar");
+    m.file = Some(c(1));
+    m.tree = Some(c(1));
+    m.write_live_pair(&c(1));
+    let id_key = format!("act-ap.{}.1", c(1));
+    m.installs.push(json!({
+        "id": oid("install", &id_key),
+        "head": {"fields": {
+            "target": {"value": target()},
+            "host": {"value": oid("host", "local")},
+            "kind": {"value": "forward"},
+            "commit": {"value": c(1)},
+            "attempt": {"value": 1},
+            "from": {"value": c(0)},
+            "from_sha256": {"value": ap_sha},
+            "status": {"value": "running"},
+            "started_at": {"value": "2026-12-21T00:00:00Z"},
+        }}
+    }));
+    fs::write(
+        m.marker_path(),
+        json!({
+            "schema": 1,
+            "install_id": id_key,
+            "state": "committed",
+            "from_commit": c(0),
+            "target_commit": c(1),
+            "started_at": "2026-12-21T00:00:00Z",
+            "rollback_binary": ap_bk,
+            "rollback_content": cnt_bk,
+            "ap_backup_path": ap_bk,
+            "ap_backup_sha256": ap_sha,
+            "content_backup_path": cnt_bk,
+            "content_backup_sha256": cnt_sha,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (v, exit) = m.run();
+    assert_eq!(exit, 0, "{v}");
+    let close = &m.closes[0]["parameters"];
+    assert!(
+        close.get("deliver_wait_seconds").is_none(),
+        "W3b recovery must omit unreached deliver_wait_seconds: {close}"
+    );
+    assert!(
+        close.get("build_seconds").is_none(),
+        "W3b recovery must omit unreached build_seconds: {close}"
+    );
+
+    // 4. W3b recovery forwards deliver_wait_seconds and build_seconds persisted in deploy-state.json.
+    let mut m = Mock::new("w3-timings-w3b-persisted");
+    let (ap_bk, ap_sha) = m.write_ap_backup(&c(0));
+    let (cnt_bk, cnt_sha) = m.write_content_backup(&c(0), "agents-before-20261221T000000Z-45.tar");
+    m.file = Some(c(1));
+    m.tree = Some(c(1));
+    m.write_live_pair(&c(1));
+    let id_key = format!("act-ap.{}.1", c(1));
+    m.installs.push(json!({
+        "id": oid("install", &id_key),
+        "head": {"fields": {
+            "target": {"value": target()},
+            "host": {"value": oid("host", "local")},
+            "kind": {"value": "forward"},
+            "commit": {"value": c(1)},
+            "attempt": {"value": 1},
+            "from": {"value": c(0)},
+            "from_sha256": {"value": ap_sha},
+            "status": {"value": "running"},
+            "started_at": {"value": "2026-12-21T00:00:00Z"},
+        }}
+    }));
+    fs::write(
+        m.marker_path(),
+        json!({
+            "schema": 1,
+            "install_id": id_key,
+            "state": "committed",
+            "from_commit": c(0),
+            "target_commit": c(1),
+            "started_at": "2026-12-21T00:00:00Z",
+            "deliver_wait_seconds": 12,
+            "build_seconds": 45,
+            "rollback_binary": ap_bk,
+            "rollback_content": cnt_bk,
+            "ap_backup_path": ap_bk,
+            "ap_backup_sha256": ap_sha,
+            "content_backup_path": cnt_bk,
+            "content_backup_sha256": cnt_sha,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (v, exit) = m.run();
+    assert_eq!(exit, 0, "{v}");
+    let close = &m.closes[0]["parameters"];
+    assert_eq!(
+        close.get("deliver_wait_seconds").and_then(Value::as_i64),
+        Some(12),
+        "W3b recovery must forward persisted deliver_wait_seconds: {close}"
+    );
+    assert_eq!(
+        close.get("build_seconds").and_then(Value::as_i64),
+        Some(45),
+        "W3b recovery must forward persisted build_seconds: {close}"
+    );
+}

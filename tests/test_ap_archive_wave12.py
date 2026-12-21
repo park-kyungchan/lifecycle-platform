@@ -6,12 +6,12 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import select
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
 
@@ -189,16 +189,22 @@ class ApArchiveWave12Tests(unittest.TestCase):
     def test_f3_orphan_rclone_holds_lock_after_parent_sigkill(self):
         fake_bin = self.tmp / "bin"
         fake_bin.mkdir()
-        marker = self.tmp / "rclone.pid"
+        fifo = self.tmp / "rclone.fifo"
+        os.mkfifo(fifo)
         (fake_bin / "rclone").write_text(
             "#!/usr/bin/env python3\n"
-            "import os, sys, time\n"
+            "import os, signal, sys\n"
             "if sys.argv[1] == 'lsjson':\n"
             "    print('[]'); sys.exit(0)\n"
             "if sys.argv[1] == 'rcat':\n"
-            f"    open({str(marker)!r}, 'w').write(str(os.getpid()))\n"
-            "    time.sleep(3.0)\n"
-            "    sys.exit(0)\n"
+            "    sys.stdin.buffer.read()\n"
+            f"    fd = os.open({str(fifo)!r}, os.O_WRONLY)\n"
+            "    try:\n"
+            "        os.write(fd, f'{os.getpid()}\\n'.encode())\n"
+            "    finally:\n"
+            "        os.close(fd)\n"
+            "    signal.alarm(60)\n"
+            "    signal.pause()\n"
         )
         os.chmod(fake_bin / "rclone", 0o755)
         (fake_bin / "gpg").write_text(
@@ -225,45 +231,80 @@ class ApArchiveWave12Tests(unittest.TestCase):
         env["PATH"] = f"{fake_bin}:{env.get('PATH', '/usr/bin:/bin')}"
         env["AP_ARCHIVE_ROOTS"] = str(self.tmp / "claude")
         env["AP_ARCHIVE_RECORD"] = "0"
-        proc = subprocess.Popen(
-            [sys.executable, "-I", "-B", str(AP_ARCHIVE), "upload", "session-records"],
-            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        )
-        deadline = time.monotonic() + 10.0
-        while not marker.exists() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        self.assertTrue(marker.exists(), "fake rclone never started")
-        rclone_pid = int(marker.read_text().strip())
-        # SIGKILL ap-archive parent while fake rclone is sleeping
-        os.kill(proc.pid, signal.SIGKILL)
-        proc.wait(timeout=5)
-        proc.stdout.close()
-        proc.stderr.close()
+
+        fifo_fd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+        proc = None
+        rclone_pid = None
+        pidfd = None
         try:
-            # Because rclone inherited state.lock_fd, lock must STILL be held -> busy
+            proc = subprocess.Popen(
+                [sys.executable, "-I", "-B", str(AP_ARCHIVE), "upload", "session-records"],
+                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            buf = b""
+            while b"\n" not in buf:
+                readable, _, _ = select.select([fifo_fd], [], [], 10.0)
+                self.assertTrue(readable, "fake rclone never signaled readiness via FIFO")
+                chunk = os.read(fifo_fd, 64)
+                if not chunk:
+                    break
+                buf += chunk
+            self.assertTrue(buf.strip(), "fake rclone closed FIFO without writing pid")
+            rclone_pid = int(buf.strip())
+            # Acquire pidfd before sending SIGKILL to either process to avoid PID reuse races.
+            pidfd = os.pidfd_open(rclone_pid, 0)
+            # SIGKILL ap-archive parent while fake rclone is paused after stdin EOF.
+            os.kill(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=5)
+            proc.stdout.close()
+            proc.stderr.close()
+            proc = None
+            # Because rclone inherited state.lock_fd and zstd/gpg already exited, lock must STILL be held -> busy
             reconcile = subprocess.run(
                 [sys.executable, "-I", "-B", str(AP_ARCHIVE), "upload", "--reconcile-only", "session-records"],
                 env=env, capture_output=True, text=True, timeout=5,
             )
             self.assertEqual(reconcile.returncode, 2, reconcile.stderr)
             self.assertIn('"busy"', reconcile.stderr)
+            # SIGKILL orphan fake rclone and wait on pidfd until kernel closes its fds.
+            os.kill(rclone_pid, signal.SIGKILL)
+            exited, _, _ = select.select([pidfd], [], [], 5.0)
+            self.assertTrue(exited, "orphan fake rclone did not exit after SIGKILL")
+            os.close(pidfd)
+            pidfd = None
+            rclone_pid = None
         finally:
-            try:
-                os.kill(rclone_pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        # Wait briefly for kernel to close orphan fd, then reconcile succeeds
-        ok_after = False
-        for _ in range(30):
-            r2 = subprocess.run(
-                [sys.executable, "-I", "-B", str(AP_ARCHIVE), "upload", "--reconcile-only", "session-records"],
-                env=env, capture_output=True, text=True, timeout=5,
-            )
-            if r2.returncode == 0:
-                ok_after = True
-                break
-            time.sleep(0.1)
-        self.assertTrue(ok_after, "reconcile-only did not succeed after orphan rclone exited")
+            if proc is not None:
+                if proc.poll() is None:
+                    try:
+                        os.kill(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    proc.wait(timeout=5)
+                if proc.stdout is not None:
+                    proc.stdout.close()
+                if proc.stderr is not None:
+                    proc.stderr.close()
+            if pidfd is not None:
+                try:
+                    try:
+                        signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    select.select([pidfd], [], [], 5.0)
+                finally:
+                    os.close(pidfd)
+            elif rclone_pid is not None:
+                try:
+                    os.kill(rclone_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            os.close(fifo_fd)
+        r2 = subprocess.run(
+            [sys.executable, "-I", "-B", str(AP_ARCHIVE), "upload", "--reconcile-only", "session-records"],
+            env=env, capture_output=True, text=True, timeout=5,
+        )
+        self.assertEqual(r2.returncode, 0, r2.stderr)
 
     # ExactHashingReader rejects shortened files (no zero-fill padding) and mismatched sha256
     def test_exact_hashing_reader_rejects_shortened_and_mismatch(self):

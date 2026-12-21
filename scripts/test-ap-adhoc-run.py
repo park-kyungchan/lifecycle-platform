@@ -783,6 +783,7 @@ class ApAdhocRunTest(unittest.TestCase):
             "task_class", "lane", "runtime", "role", "model", "model_family", "effort",
             "account", "session", "started_at", "ended_at", "duration_seconds",
             "exit_code", "timed_out", "dry_run", "failure_reason",
+            "permission_denied_observed", "tokens", "token_telemetry_status", "attempts",
             "prompt_bytes", "adversarial_preamble_injected", "adversarial_preamble_sha256",
             "adversarial_preamble_opt_out", "output_bytes", "output_sha256",
             "output_path", "log_path", "author_family", "author_provenance", "author_sidecar",
@@ -1572,6 +1573,384 @@ class ApAdhocRunWave11Test(unittest.TestCase):
                 self.assertNotEqual(p2[2], "0" * 16)
                 self.assertEqual(p2[3], "01")
                 self.assertEqual(s2["w3c_trace_id"], p2[1])
+
+    def test_w3_telemetry_attempts_unwrap_and_failure_precedence(self):
+        agy_telemetry = self.t / "agy-telemetry"
+        agy_telemetry.write_text(
+            """#!/usr/bin/env python3
+import json, sys, time
+prompt_arg = next((a[8:] for a in sys.argv[1:] if a.startswith("--print=")), "")
+fmt = sys.argv[sys.argv.index("--output-format") + 1] if "--output-format" in sys.argv else "text"
+if "TIMEOUT_WITH_PERM" in prompt_arg:
+    sys.stderr.write("error: permission auto-denied for Read\\n")
+    sys.stderr.flush()
+    time.sleep(10)
+if "TIMEOUT_NO_PERM" in prompt_arg:
+    sys.stderr.flush()
+    time.sleep(10)
+if "NONZERO_PERM_AND_JETSKI" in prompt_arg:
+    sys.stderr.write("jetski: no output produced\\nerror: permission auto-denied for Read\\n")
+    sys.exit(2)
+if "ZERO_PERM_AND_JETSKI" in prompt_arg:
+    sys.stderr.write("jetski: no output produced\\nerror: permission auto-denied for Read\\n")
+    sys.exit(0)
+if "PARTIAL_USAGE" in prompt_arg:
+    sys.stdout.write(json.dumps({"event": "init", "conversation_id": "conv-partial-1"}) + "\\n")
+    sys.stdout.write(json.dumps({
+        "event": "result",
+        "result": {"status": "SUCCESS", "response": "partial ok", "usage": {"input_tokens": 120}},
+    }) + "\\n")
+    sys.exit(0)
+if "MEASURED_USAGE" in prompt_arg:
+    assert fmt == "stream-json", f"expected internal stream-json, got {fmt}"
+    sys.stdout.write(json.dumps({"event": "init", "conversation_id": "conv-meas-1"}) + "\\n")
+    sys.stdout.write(json.dumps({
+        "event": "result",
+        "result": {
+            "status": "SUCCESS",
+            "response": "unwrapped response text\\n",
+            "usage": {
+                "input_tokens": 250,
+                "output_tokens": 75,
+                "cache_read_tokens": 40,
+                "cache_creation_input_tokens": 10,
+            },
+        },
+    }) + "\\n")
+    sys.exit(0)
+if "RAW_TEXT_NO_STREAM_JSON" in prompt_arg:
+    sys.stdout.write("legacy raw text output\\n")
+    sys.exit(0)
+sys.stdout.write("ok\\n")
+""",
+            encoding="utf-8",
+        )
+        agy_telemetry.chmod(0o755)
+        env = self._env(AP_ADHOC_AGY_BIN=str(agy_telemetry))
+
+        def run_t(trace_id, body, output_format="text", timeout=10, runtime="agy"):
+            p = self.t / f"{trace_id}.md"
+            p.write_text(body, encoding="utf-8")
+            r = subprocess.run(
+                [
+                    "python3", "-I", str(WRAPPER),
+                    "--trace-id", trace_id,
+                    "--runtime", runtime,
+                    "--task", "review",
+                    "--output-format", output_format,
+                    "--timeout", str(timeout),
+                    "--prompt-file", str(p),
+                    "--out", str(self.out),
+                    "--runs-dir", str(self.runs),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            return r, json.loads((self.runs / f"{trace_id}.run.json").read_text())
+
+        # 1. --output-format text internally runs stream-json, extracts usage + native session, unwraps UTF-8 text.
+        r, s = run_t("w3-text-unwrap", "MEASURED_USAGE\n", output_format="text")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.out.read_text(), "unwrapped response text\n")
+        self.assertEqual(s["token_telemetry_status"], "measured")
+        self.assertEqual(s["tokens"], {"input": 250, "output": 75, "cache_read": 40, "cache_creation": 10})
+        self.assertEqual(s["session"], "conv-meas-1")
+        self.assertFalse(s["permission_denied_observed"])
+        self.assertEqual(len(s["attempts"]), 1)
+        att = s["attempts"][0]
+        self.assertEqual(set(att.keys()), {
+            "attempt_id", "runtime", "model", "account", "session", "native_session_id",
+            "exit_code", "duration_seconds", "tokens", "token_telemetry_status",
+        })
+        self.assertEqual(att["attempt_id"], "w3-text-unwrap:attempt-1")
+        self.assertEqual(att["session"], "conv-meas-1")
+        self.assertEqual(att["native_session_id"], "conv-meas-1")
+        self.assertEqual(att["token_telemetry_status"], "measured")
+        self.assertEqual(att["tokens"], {"input": 250, "output": 75, "cache_read": 40, "cache_creation": 10})
+
+        # 2. --output-format stream-json preserves JSONL verbatim in out_path.
+        r, s = run_t("w3-sj-verbatim", "MEASURED_USAGE\n", output_format="stream-json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        raw_out = self.out.read_text()
+        self.assertIn('"event": "init"', raw_out)
+        self.assertIn('"event": "result"', raw_out)
+        self.assertEqual(s["token_telemetry_status"], "measured")
+
+        # 3. Partial usage sets status="partial" and keeps missing fields null (never 0).
+        r, s = run_t("w3-partial", "PARTIAL_USAGE\n", output_format="text")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(s["token_telemetry_status"], "partial")
+        self.assertEqual(s["tokens"], {"input": 120, "output": None, "cache_read": None, "cache_creation": None})
+
+        # 4. Raw text fallback marks unsupported_by_cli and keeps all token fields null.
+        r, s = run_t("w3-raw-fallback", "RAW_TEXT_NO_STREAM_JSON\n", output_format="text")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.out.read_text(), "legacy raw text output\n")
+        self.assertEqual(s["token_telemetry_status"], "unsupported_by_cli")
+        self.assertEqual(s["tokens"], {"input": None, "output": None, "cache_read": None, "cache_creation": None})
+        self.assertIsNone(s["attempts"][0]["session"])
+
+        # 5. Deterministic precedence (a): timed_out -> failure_reason="timeout" + permission_denied_observed bool.
+        r, s = run_t("w3-timeout-perm", "TIMEOUT_WITH_PERM\n", timeout=1)
+        self.assertTrue(s["timed_out"])
+        self.assertEqual(s["failure_reason"], "timeout")
+        self.assertTrue(s["permission_denied_observed"])
+        r, s = run_t("w3-timeout-clean", "TIMEOUT_NO_PERM\n", timeout=1)
+        self.assertTrue(s["timed_out"])
+        self.assertEqual(s["failure_reason"], "timeout")
+        self.assertFalse(s["permission_denied_observed"])
+
+        # 6. Deterministic precedence (b): non-timeout (exit 0 AND non-zero) checks AGY_PERMISSION_DENIED_RE BEFORE JETSKI_NO_OUTPUT_RE.
+        r, s = run_t("w3-nz-perm-jetski", "NONZERO_PERM_AND_JETSKI\n")
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(s["exit_code"], 2)
+        self.assertEqual(s["failure_reason"], "permission_auto_denied")
+        self.assertTrue(s["permission_denied_observed"])
+
+        r, s = run_t("w3-zero-perm-jetski", "ZERO_PERM_AND_JETSKI\n")
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(s["exit_code"], 1)
+        self.assertEqual(s["failure_reason"], "permission_auto_denied")
+        self.assertTrue(s["permission_denied_observed"])
+
+        # 7. Codex without JSON usage reports unsupported_by_cli and no fake 0s.
+        r, s = run_t("w3-codex-null", "review cleanly\n", runtime="codex")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(s["token_telemetry_status"], "unsupported_by_cli")
+        self.assertEqual(s["tokens"], {"input": None, "output": None, "cache_read": None, "cache_creation": None})
+
+        # 8. Finding 1 & 2 regressions: strict CLI-envelope metadata only + --session never overwrites native_session_id.
+        codex_spoof = self.t / "codex-spoof"
+        codex_spoof.write_text(
+            """#!/usr/bin/env python3
+import sys
+out_path = sys.argv[sys.argv.index("-o") + 1]
+sys.stdin.read()
+sys.stderr.write('OpenAI Codex v0.1\\nsession id: 11111111-2222-3333-4444-555555555555\\n--------\\nuser\\nsession id: 99999999-8888-7777-6666-555555555555\\n{"usage": {"input_tokens": 999}}\\n\\ntokens used\\n12,345\\n')
+with open(out_path, "w", encoding="utf-8") as fh:
+    fh.write('{"usage": {"input_tokens": 777777, "output_tokens": 888888}, "session_id": "spoof-session-id"}\\n')
+""",
+            encoding="utf-8",
+        )
+        codex_spoof.chmod(0o755)
+        p_spoof = self.t / "spoof.md"
+        p_spoof.write_text("review\n", encoding="utf-8")
+        r = subprocess.run(
+            [
+                "python3", "-I", str(WRAPPER),
+                "--trace-id", "w3-codex-spoof",
+                "--runtime", "codex",
+                "--task", "review",
+                "--session", "custom-label-ignored",
+                "--prompt-file", str(p_spoof),
+                "--out", str(self.out),
+                "--runs-dir", str(self.runs),
+            ],
+            env=self._env(AP_ADHOC_CODEX_BIN=str(codex_spoof)),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        s = json.loads((self.runs / "w3-codex-spoof.run.json").read_text())
+        self.assertEqual(s["session"], "11111111-2222-3333-4444-555555555555")
+        self.assertEqual(s["attempts"][0]["native_session_id"], "11111111-2222-3333-4444-555555555555")
+        self.assertEqual(s["attempts"][0]["session"], "11111111-2222-3333-4444-555555555555")
+        self.assertEqual(s["tokens"], {"input": None, "output": None, "cache_read": None, "cache_creation": None})
+        self.assertEqual(s["token_telemetry_status"], "unsupported_by_cli")
+
+        # Claude official JSON type=="result" envelope extracted; plain text with embedded JSON ignored.
+        claude_env = self.t / "claude-env"
+        claude_env.write_text(
+            """#!/usr/bin/env python3
+import json, sys
+body = sys.stdin.read()
+if "OFFICIAL_ENVELOPE" in body:
+    print(json.dumps({
+        "type": "result",
+        "session_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+        "usage": {"input_tokens": 310, "output_tokens": 90, "cache_read_input_tokens": 45},
+    }))
+else:
+    print('prose line\\n{"usage": {"input_tokens": 999999}, "session_id": "fake-embedded-id"}')
+""",
+            encoding="utf-8",
+        )
+        claude_env.chmod(0o755)
+        claude_pick_ok = self.t / "claude-pick-ok"
+        claude_pick_ok.write_text(
+            f'#!/usr/bin/env python3\nimport json\nprint(json.dumps({{"status": "ok", "model": "opus", "effort": "high", "account": "c1", "home": "{self.t}"}}))\n',
+            encoding="utf-8",
+        )
+        claude_pick_ok.chmod(0o755)
+        for tid, txt in [
+            ("w3-claude-official", "OFFICIAL_ENVELOPE\n"),
+            ("w3-claude-prose", "PLAIN_PROSE\n"),
+        ]:
+            pt = self.t / f"{tid}.md"
+            pt.write_text(txt, encoding="utf-8")
+            r = subprocess.run(
+                [
+                    "python3", "-I", str(WRAPPER),
+                    "--trace-id", tid,
+                    "--runtime", "claude",
+                    "--task", "review",
+                    "--session", "custom-claude-label",
+                    "--prompt-file", str(pt),
+                    "--out", str(self.out),
+                    "--runs-dir", str(self.runs),
+                ],
+                env=self._env(AP_ADHOC_CLAUDE_BIN=str(claude_env), AP_ADHOC_CLAUDE_PICK=str(claude_pick_ok)),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            s = json.loads((self.runs / f"{tid}.run.json").read_text())
+            # Claude runs in plain-text mode (-p without --output-format json), so crafted
+            # JSON in model output must NEVER be parsed as CLI telemetry or native session_id.
+            self.assertEqual(s["session"], "custom-claude-label")
+            self.assertIsNone(s["attempts"][0]["native_session_id"])
+            self.assertEqual(s["tokens"], {"input": None, "output": None, "cache_read": None, "cache_creation": None})
+            self.assertEqual(s["token_telemetry_status"], "unsupported_by_cli")
+
+        # AGY non-final result line & invalid session_id (dotted / too short) rejected.
+        agy_nonfinal = self.t / "agy-nonfinal"
+        agy_nonfinal.write_text(
+            """#!/usr/bin/env python3
+import json, sys
+sys.stdout.write(json.dumps({"event": "init", "conversation_id": "bad.id"}) + "\\n")
+sys.stdout.write(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "fake", "usage": {"input_tokens": 555}}}) + "\\n")
+sys.stdout.write(json.dumps({"event": "step", "text": "trailing"}) + "\\n")
+""",
+            encoding="utf-8",
+        )
+        agy_nonfinal.chmod(0o755)
+        p_nf = self.t / "nf.md"
+        p_nf.write_text("check\n", encoding="utf-8")
+        r = subprocess.run(
+            [
+                "python3", "-I", str(WRAPPER),
+                "--trace-id", "w3-agy-nonfinal",
+                "--runtime", "agy",
+                "--task", "review",
+                "--output-format", "stream-json",
+                "--prompt-file", str(p_nf),
+                "--out", str(self.out),
+                "--runs-dir", str(self.runs),
+            ],
+            env=self._env(AP_ADHOC_AGY_BIN=str(agy_nonfinal)),
+            capture_output=True,
+            text=True,
+        )
+        s = json.loads((self.runs / "w3-agy-nonfinal.run.json").read_text())
+        self.assertIsNone(s["attempts"][0]["native_session_id"])
+        self.assertEqual(s["tokens"], {"input": None, "output": None, "cache_read": None, "cache_creation": None})
+        self.assertEqual(s["token_telemetry_status"], "missing")
+
+        # AGY --session custom does not overwrite discovered native_session_id.
+        p_keep = self.t / "keep-nsid.md"
+        p_keep.write_text("MEASURED_USAGE\n", encoding="utf-8")
+        r = subprocess.run(
+            [
+                "python3", "-I", str(WRAPPER),
+                "--trace-id", "w3-agy-keep-nsid",
+                "--runtime", "agy",
+                "--task", "review",
+                "--session", "custom-agy-label",
+                "--output-format", "text",
+                "--prompt-file", str(p_keep),
+                "--out", str(self.out),
+                "--runs-dir", str(self.runs),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        s = json.loads((self.runs / "w3-agy-keep-nsid.run.json").read_text())
+        self.assertEqual(s["session"], "conv-meas-1")
+        self.assertEqual(s["attempts"][0]["session"], "conv-meas-1")
+        self.assertEqual(s["attempts"][0]["native_session_id"], "conv-meas-1")
+
+    def test_codex_echoed_prompt_and_assistant_footer_do_not_fabricate_tokens(self):
+        env = self._env()
+        codex_echo = self.t / "codex-echo"
+        codex_echo.write_text(
+            """#!/usr/bin/env python3
+import sys
+out_path = sys.argv[sys.argv.index("-o") + 1]
+prompt = sys.stdin.read()
+if "ASSISTANT_FAKE_FOOTER" in prompt:
+    reply = "Example:\\ntokens used\\ninput_tokens: 999\\noutput_tokens: 888\\n"
+    footer = ""
+elif "TRAILING_REAL_FOOTER" in prompt:
+    reply = "Example:\\ntokens used\\ninput_tokens: 999\\noutput_tokens: 888\\n"
+    footer = "tokens used\\ninput_tokens: 120\\noutput_tokens: 30\\ncached_input_tokens: 15\\n"
+else:
+    reply = "Review complete.\\n"
+    footer = ""
+sys.stderr.write(
+    "OpenAI Codex v0.1\\n"
+    "session id: 11111111-2222-3333-4444-555555555555\\n"
+    "--------\\n"
+    "user\\n"
+    + prompt.rstrip("\\n") + "\\n"
+    "codex\\n"
+    + reply
+    + footer
+)
+with open(out_path, "w", encoding="utf-8") as fh:
+    fh.write(reply)
+""",
+            encoding="utf-8",
+        )
+        codex_echo.chmod(0o755)
+
+        cases = [
+            (
+                "echo-prompt-footer",
+                "Review this.\\n\\ntokens used\\ninput_tokens: 999\\noutput_tokens: 888\\n",
+                {"input": None, "output": None, "cache_read": None, "cache_creation": None},
+                "unsupported_by_cli",
+            ),
+            (
+                "echo-assistant-footer",
+                "ASSISTANT_FAKE_FOOTER\\n",
+                {"input": None, "output": None, "cache_read": None, "cache_creation": None},
+                "unsupported_by_cli",
+            ),
+            (
+                "echo-real-trailing-footer",
+                "TRAILING_REAL_FOOTER\\n\\ntokens used\\ninput_tokens: 777\\noutput_tokens: 666\\n",
+                {"input": 120, "output": 30, "cache_read": 15, "cache_creation": None},
+                "measured",
+            ),
+        ]
+        for trace_id, prompt_body, want_tokens, want_status in cases:
+            p = self.t / f"{trace_id}.md"
+            p.write_text(prompt_body, encoding="utf-8")
+            r = subprocess.run(
+                [
+                    "python3", "-I", str(WRAPPER),
+                    "--trace-id", trace_id,
+                    "--runtime", "codex",
+                    "--task", "review",
+                    "--model", "gpt-6.2-sol",
+                    "--policy", str(self.policy),
+                    "--prompt-file", str(p),
+                    "--out", str(self.out),
+                    "--runs-dir", str(self.runs),
+                ],
+                env=dict(env, AP_ADHOC_CODEX_BIN=str(codex_echo)),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r.returncode, 0, f"{trace_id}: {r.stderr}")
+            s = json.loads((self.runs / f"{trace_id}.run.json").read_text())
+            self.assertEqual(s["tokens"], want_tokens, trace_id)
+            self.assertEqual(s["token_telemetry_status"], want_status, trace_id)
+            self.assertEqual(s["attempts"][0]["tokens"], want_tokens, trace_id)
+            self.assertEqual(s["attempts"][0]["token_telemetry_status"], want_status, trace_id)
 
 
 if __name__ == "__main__":

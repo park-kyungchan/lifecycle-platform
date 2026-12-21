@@ -45,6 +45,7 @@
     "work",
     "merge",
     "measure",
+    "measure_telemetry",
     "request",
     "wave",
     "program",

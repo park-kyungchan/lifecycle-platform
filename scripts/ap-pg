@@ -102,6 +102,10 @@ USAGE = ("ap-pg prepare | roles | probe | dump | dump-hot | dump-domain --databa
          " | verify-dump --file FILE --database DB --schema S [--verify-restore] [--from-hot-tar TAR]"
          " | scratch-create <name> | scratch-drop <name>"
          " | undo [--remove-data --confirm]")
+DUMP_SERVICES = {
+    "dump": "ap-pg-dump.service",
+    "dump-hot": "ap-pg-dump-hot.service",
+}
 
 
 class Fail(Exception):
@@ -114,6 +118,35 @@ class Fail(Exception):
 def emit(obj):
     sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
     sys.stdout.flush()
+
+
+def _clean_pass_str(value, cap=128):
+    text = "".join(" " if ord(ch) < 32 or ord(ch) == 127 else ch for ch in str(value))
+    raw = text.encode("utf-8")
+    if len(raw) <= cap:
+        return text
+    return raw[:cap].decode("utf-8", errors="ignore")
+
+
+def emit_pass(verb, member_result, reason_code):
+    """Emit one AP_PASS JSON line on stderr for dump/dump-hot when INVOCATION_ID is non-empty."""
+    service = DUMP_SERVICES.get(verb)
+    inv = os.environ.get("INVOCATION_ID") or ""
+    if not service or not inv:
+        return
+    payload = {
+        "schema": 1,
+        "service": service,
+        "invocation": _clean_pass_str(inv, 128),
+        "members": [{
+            "member": "pg_dump",
+            "member_result": member_result,
+            "reason_code": _clean_pass_str(reason_code or member_result, 128),
+            "detail": "",
+        }],
+    }
+    sys.stderr.write("AP_PASS " + json.dumps(payload, separators=(",", ":")) + "\n")
+    sys.stderr.flush()
 
 
 def pg_dir():
@@ -1286,12 +1319,19 @@ def main(argv):
         emit({"ok": False, "verb": verb, "error": "usage", "usage": USAGE})
         return 2
     try:
-        return VERBS[verb](args)
+        rc = VERBS[verb](args)
+        if verb in DUMP_SERVICES:
+            emit_pass(verb, "ok" if rc == 0 else "failed", "ok" if rc == 0 else f"exit_{rc}")
+        return rc
     except Fail as e:
         emit({"ok": False, "verb": verb, "error": e.code, "detail": e.detail})
+        if verb in DUMP_SERVICES:
+            emit_pass(verb, "failed", e.code)
         return 1
     except OSError as e:
         emit({"ok": False, "verb": verb, "error": "os_error", "detail": f"{e.strerror}: {e.filename}"})
+        if verb in DUMP_SERVICES:
+            emit_pass(verb, "failed", "os_error")
         return 1
 
 

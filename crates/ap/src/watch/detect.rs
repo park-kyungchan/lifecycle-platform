@@ -312,18 +312,22 @@ pub(crate) fn delivery(
     {
         end_codes.push(k.as_str());
     }
-    ingest_pass(
+    let observed = ingest_pass(
         s,
         now,
         prior,
         "ap-deliver.service",
         "deliver",
+        "",
         600,
         &end_codes,
         &mut r,
         &mut state,
         pass_failed,
     );
+    if !observed {
+        mark_pass_unknown(&mut r);
+    }
     r.state = Some(state);
     Ok(r)
 }
@@ -1100,7 +1104,7 @@ fn leading_at(line: &str) -> Option<u64> {
     epoch(stamp)
 }
 
-/// `records` (R13): the store's newest backup, the copy off the host, and `ont-backup.service` passes.
+/// `records` (R13): the store's newest backup, the copy off the host, and backup/dump service passes.
 pub(crate) fn records(
     s: &mut impl System,
     now: u64,
@@ -1178,18 +1182,34 @@ pub(crate) fn records(
         ));
     }
     let mut state = json!({"backup_at": utc(backup_at), "copied_at": utc(copied_at)});
-    ingest_pass(
-        s,
-        now,
-        prior,
-        "ont-backup.service",
-        "backup",
-        3_600,
-        &[],
-        &mut r,
-        &mut state,
-        pass_failed,
-    );
+    let mut observed = false;
+    for (service, short, prefix, interval) in [
+        ("ont-backup.service", "backup", "", 3_600),
+        (
+            "ap-pg-dump-hot.service",
+            "pg-dump-hot",
+            "pg_dump_hot_",
+            3_600,
+        ),
+        ("ap-pg-dump.service", "pg-dump", "pg_dump_", 86_400),
+    ] {
+        observed |= ingest_pass(
+            s,
+            now,
+            prior,
+            service,
+            short,
+            prefix,
+            interval,
+            &[],
+            &mut r,
+            &mut state,
+            pass_failed,
+        );
+    }
+    if !observed {
+        mark_pass_unknown(&mut r);
+    }
     r.state = Some(state);
     Ok(r)
 }
@@ -1538,8 +1558,17 @@ fn push_seen(seen: &mut Vec<String>, inv_id: &str) {
     }
 }
 
+fn mark_pass_unknown(r: &mut Read) {
+    if !r.unknown.iter().any(|u| u == "pass") {
+        r.unknown.push("pass".into());
+    }
+}
+
 fn emit_pass_active(service: &str, active: &serde_json::Map<String, Value>, r: &mut Read) {
     for (sig, ev) in active {
+        if r.signals.iter().any(|s| s.signature == *sig) {
+            continue;
+        }
         let evidence = ev.as_str().unwrap_or_default().to_owned();
         let what = format!("{service} pass member failure");
         r.signals
@@ -1549,23 +1578,25 @@ fn emit_pass_active(service: &str, active: &serde_json::Map<String, Value>, r: &
 
 fn write_pass_state(
     state: &mut Value,
+    state_prefix: &str,
     cursor: Option<String>,
     seen: Vec<String>,
     active: serde_json::Map<String, Value>,
 ) {
     if let Some(c) = cursor {
-        state["pass_cursor"] = json!(c);
+        state[format!("{state_prefix}pass_cursor")] = json!(c);
     }
     if !seen.is_empty() {
-        state["pass_seen"] = json!(seen);
+        state[format!("{state_prefix}pass_seen")] = json!(seen);
     }
     if !active.is_empty() {
-        state["pass_active"] = Value::Object(active);
+        state[format!("{state_prefix}pass_active")] = Value::Object(active);
     }
 }
 
 /// Ingest journald invocations for `service` by cursor into `record_service_pass` and emit
 /// `pass <member> <reason_code>` / `pass unit <result>` signals under the owning detector.
+/// Returns `true` when this service has at least one seen invocation or active finding.
 #[allow(
     clippy::too_many_arguments,
     reason = "shared ingestion helper for delivery and records detectors"
@@ -1576,19 +1607,23 @@ fn ingest_pass(
     prior: Option<&Value>,
     service: &str,
     short: &str,
+    state_prefix: &str,
     interval_secs: u64,
     end_codes: &[&str],
     r: &mut Read,
     state: &mut Value,
     pass_failed: &mut Vec<Value>,
-) {
+) -> bool {
+    let cursor_key = format!("{state_prefix}pass_cursor");
+    let seen_key = format!("{state_prefix}pass_seen");
+    let active_key = format!("{state_prefix}pass_active");
     let mut cursor = prior
-        .and_then(|p| p.get("pass_cursor"))
+        .and_then(|p| p.get(&cursor_key))
         .and_then(Value::as_str)
         .filter(|c| !c.is_empty())
         .map(str::to_owned);
     let mut seen: Vec<String> = prior
-        .and_then(|p| p.get("pass_seen"))
+        .and_then(|p| p.get(&seen_key))
         .and_then(Value::as_array)
         .map(|arr| {
             arr.iter()
@@ -1598,7 +1633,7 @@ fn ingest_pass(
         })
         .unwrap_or_default();
     let mut active: serde_json::Map<String, Value> = prior
-        .and_then(|p| p.get("pass_active"))
+        .and_then(|p| p.get(&active_key))
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
@@ -1645,10 +1680,11 @@ fn ingest_pass(
         }
     };
     let Ok(journal) = out else {
-        r.unknown.push("pass".into());
+        mark_pass_unknown(r);
         emit_pass_active(service, &active, r);
-        write_pass_state(state, cursor, seen, active);
-        return;
+        let observed = !seen.is_empty() || !active.is_empty();
+        write_pass_state(state, state_prefix, cursor, seen, active);
+        return observed;
     };
     let invocations = parse_journal_invocations(service, &journal);
     let host_ref = crate::store::subject_of("host", "local").map(|h| h.to_value());
@@ -1740,11 +1776,13 @@ fn ingest_pass(
             }
         }
     }
-    if record_failed || (seen.is_empty() && active.is_empty()) {
-        r.unknown.push("pass".into());
+    if record_failed {
+        mark_pass_unknown(r);
     }
+    let observed = !seen.is_empty() || !active.is_empty();
     emit_pass_active(service, &active, r);
-    write_pass_state(state, cursor, seen, active);
+    write_pass_state(state, state_prefix, cursor, seen, active);
+    observed
 }
 
 /// Offline check for `credit_pool` objects expiring within 5 days with `remaining_pct >= 20`.
