@@ -390,6 +390,8 @@ struct W {
     gh_ci: Option<GhCiMock>,
     /// Recorded `gh` argv invocations (HF-2 R82..R85).
     gh_calls: Vec<Vec<String>>,
+    /// Recorded `gh` env keys passed via `call_env` (never values).
+    gh_env_keys: Vec<Vec<String>>,
     /// Optional mock for PG DDL capability/check-ddl probes (R80 `pg_ddl` pass member).
     pg_ddl_mock: Option<PgDdlMock>,
 }
@@ -564,6 +566,7 @@ impl W {
             mark_merge_reply: None,
             gh_ci: None,
             gh_calls: vec![],
+            gh_env_keys: vec![],
             pg_ddl_mock: None,
         };
         w.lock = w.p("deliver.lock");
@@ -1733,6 +1736,20 @@ impl System for W {
             }
             _ => panic!("unexpected program {program} {a:?}"),
         }
+    }
+    fn call_env(
+        &mut self,
+        program: &str,
+        args: &[String],
+        input: &Value,
+        ms: u64,
+        env: &[(&str, &str)],
+    ) -> Answer {
+        if program == "gh" {
+            self.gh_env_keys
+                .push(env.iter().map(|(k, _)| (*k).to_owned()).collect());
+        }
+        self.call(program, args, input, ms)
     }
     fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
         if path == self.p("ont-bin/ont") {
@@ -13284,4 +13301,53 @@ fn r80_pass_line_pg_ddl_absent_on_sqlite() {
             .all(|m| m["member"] != "pg_ddl"),
         "unexpected pg_ddl member on sqlite backend: {p}"
     );
+}
+
+// spec: specs/ap/deliver.md#R82
+// spec: specs/ap/deliver.md#R83
+#[test]
+fn r82_ci_gate_uses_stage_tokens_and_fails_closed_on_bad_token() {
+    // Valid stage token injects GH_TOKEN via call_gh.
+    let mut w = W::new();
+    let tok_path = w.t.join("stage.tok");
+    let synthetic_tok = format!("{}{}", "github_pat_", "deliverTestToken0123456789");
+    std::fs::write(&tok_path, format!("{synthetic_tok}\n")).unwrap();
+    let pol_path = w.t.join("policy.json");
+    std::fs::write(
+        &pol_path,
+        json!({"units": {"github": {"stage_tokens": {"o/r": tok_path.to_str().unwrap()}}}})
+            .to_string(),
+    )
+    .unwrap();
+    w.policy = Some(pol_path.clone());
+    w.gh_ci = Some(GhCiMock::OkJson(hf2_live_rust_fixture()));
+    let mut r = w.request();
+    r["ci_gate"] = json!({"required_check": "rust", "app_id": 15368});
+    let (v, exit) = w.run_with(&r);
+    assert_eq!((exit, end(&v)), (0, ("installed", "")), "{v}");
+    assert_eq!(w.gh_calls.len(), 1);
+    assert_eq!(w.gh_env_keys, vec![vec!["GH_TOKEN".to_owned()]]);
+
+    // Malformed stage token fails closed as deliver_ci_unverified without invoking gh.
+    let mut w2 = W::new();
+    let bad_tok = w2.t.join("bad.tok");
+    std::fs::write(&bad_tok, "invalid-token-format\n").unwrap();
+    let bad_pol = w2.t.join("policy.json");
+    std::fs::write(
+        &bad_pol,
+        json!({"units": {"github": {"stage_tokens": {"o/r": bad_tok.to_str().unwrap()}}}})
+            .to_string(),
+    )
+    .unwrap();
+    w2.policy = Some(bad_pol);
+    w2.gh_ci = Some(GhCiMock::Panic);
+    let mut r2 = w2.request();
+    r2["ci_gate"] = json!({"required_check": "rust", "app_id": 15368});
+    let (v2, exit2) = w2.run_with(&r2);
+    assert_eq!(
+        (exit2, end(&v2)),
+        (2, ("refused", "deliver_ci_unverified")),
+        "{v2}"
+    );
+    assert!(w2.gh_calls.is_empty());
 }

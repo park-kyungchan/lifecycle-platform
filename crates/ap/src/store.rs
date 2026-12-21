@@ -1149,6 +1149,38 @@ pub fn logged(s: &mut impl System, store: Option<&str>, action: &str) -> Result<
         }
     }
 }
+/// The highest applied `action_log.seq` visible to the calling role via `ont log` with
+/// `{"outcome":"applied","limit":1,"head_seq":true}` (`MF-05`), plus the envelope's `now` clock.
+/// Returns `Ok((Some(seq), Some(now)))` when the caller has full domain log visibility, or
+/// `Ok((None, now))` when `head_seq` is withheld (`null`) or unsupported by an older engine.
+pub fn log_head_seq(
+    s: &mut impl System,
+    store: Option<&str>,
+) -> Result<(Option<u64>, Option<u64>), Failure> {
+    let q = json!({"outcome": "applied", "limit": 1, "head_seq": true});
+    let v = match call(s, store, &["log"], &q) {
+        Ok(v) => v,
+        Err(f)
+            if f.code == REFUSED
+                && f.detail["code"] == "invalid_request"
+                && f.detail["field"] == "/head_seq" =>
+        {
+            return Ok((None, None));
+        }
+        Err(f) => return Err(f),
+    };
+    let at = v["now"]
+        .as_u64()
+        .ok_or_else(|| error("store_answer_unreadable", "now"))?;
+    let head_seq = match v["result"].get("head_seq") {
+        None | Some(Value::Null) => None,
+        Some(n) => Some(
+            n.as_u64()
+                .ok_or_else(|| error("store_answer_unreadable", "log"))?,
+        ),
+    };
+    Ok((head_seq, Some(at)))
+}
 /// The derived `action_id` (`action.md` R9) for `(client, agent, request_id)`: `act-rq-` plus the
 /// first 32 hex digits of SHA-256 over each field prefixed by `<byte_len>:`.
 pub fn request_action_id(client: &str, agent: &str, request_id: &str) -> String {

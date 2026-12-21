@@ -2358,61 +2358,98 @@ fn deliver(s: &mut impl System, c: &mut Call) -> Step<()> {
     // 8. The attempt, applied before any installer.
     deliver_pair(s, c, &target, &tip, &from, accepted)
 }
-/// Step 6.5: fail-closed post-merge CI truth gate on GitHub check-runs (`specs/ap/deliver.md` R82, R83, R85).
-fn ci_gate_step(
-    s: &mut impl System,
-    c: &mut Call,
-    repository: &str,
-    tip: &str,
-    target: &Value,
-) -> Step<()> {
-    c.ci_override_word = None;
-    let Some((required_check, app_id)) = effective_ci_policy(c.r) else {
-        c.rec["ci_gate"] = json!({"state": "unconfigured"});
-        return Ok(());
+/// Reads the host policy file as JSON (`Value::Null` when absent, unreadable, or non-JSON).
+fn policy_of(s: &impl System) -> Value {
+    let file = s
+        .policy_file()
+        .and_then(|p| s.read(&p.to_string_lossy()).ok());
+    file.and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+/// Verdict of the shared fail-closed post-merge CI truth gate (`specs/ap/deliver.md` R82, R83).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum CiGateVerdict {
+    Unconfigured,
+    Passed {
+        check_run_id: Option<u64>,
+        required_check: String,
+        app_id: u64,
+    },
+    Pending {
+        check_run_id: Option<u64>,
+        required_check: String,
+        app_id: u64,
+        detail: Value,
+    },
+    Failed {
+        check_run_id: Option<u64>,
+        required_check: String,
+        app_id: u64,
+        detail: Value,
+    },
+    Unverified {
+        required_check: String,
+        app_id: u64,
+        detail: Value,
+    },
+}
+
+/// Evaluates the fail-closed post-merge CI truth gate for `tip` against `request`'s effective CI
+/// policy (`effective_ci_policy`, `filter=all`, required check + `app_id`, newest `check_run_id`,
+/// missing/truncated fail-closed, `cancelled` pending) using `crate::gate::call_gh`
+/// (`stage_tokens[repo]`). Shared by `deliver::ci_gate_step` and `orchestrate`.
+pub(crate) fn evaluate_ci_gate(s: &mut impl System, request: &Value, tip: &str) -> CiGateVerdict {
+    let Some((required_check, app_id)) = effective_ci_policy(request) else {
+        return CiGateVerdict::Unconfigured;
     };
+    let repository = request["repository"].as_str().unwrap_or_default();
     // E-4: always pass `filter=all` so reruns cannot be masked by `filter=latest`.
     let endpoint = format!(
         "/repos/{repository}/commits/{tip}/check-runs?check_name={required_check}&filter=all&per_page=100"
     );
-    let (state, code, detail, check_run_id): (&str, &'static str, Value, Option<u64>) = match s
-        .call("gh", &args(&["api", &endpoint]), &Value::Null, 15_000)
-    {
-        Err(_) => (
-            "unverified",
-            "deliver_ci_unverified",
-            json!({"why": "gh_error", "repository": repository, "tip": tip, "required_check": required_check}),
-            None,
-        ),
-        Ok(reply) if !reply.success => (
-            "unverified",
-            "deliver_ci_unverified",
-            json!({"why": "gh_exit", "exit": reply.exit, "repository": repository, "tip": tip, "required_check": required_check}),
-            None,
-        ),
+    let policy = policy_of(s);
+    let gh_args = args(&["api", &endpoint]);
+    match crate::gate::call_gh(s, &policy, Some(repository), &gh_args, &Value::Null, 15_000) {
+        Err(f) => {
+            let why = if f.code == "stage_token_unreadable" {
+                "stage_token_unreadable"
+            } else {
+                "gh_error"
+            };
+            CiGateVerdict::Unverified {
+                detail: json!({"why": why, "repository": repository, "tip": tip, "required_check": required_check}),
+                required_check,
+                app_id,
+            }
+        }
+        Ok(reply) if !reply.success => CiGateVerdict::Unverified {
+            detail: json!({"why": "gh_exit", "exit": reply.exit, "repository": repository, "tip": tip, "required_check": required_check}),
+            required_check,
+            app_id,
+        },
         Ok(reply) => match serde_json::from_slice::<Value>(&reply.stdout) {
-            Err(_) => (
-                "unverified",
-                "deliver_ci_unverified",
-                json!({"why": "invalid_json", "repository": repository, "tip": tip, "required_check": required_check}),
-                None,
-            ),
+            Err(_) => CiGateVerdict::Unverified {
+                detail: json!({"why": "invalid_json", "repository": repository, "tip": tip, "required_check": required_check}),
+                required_check,
+                app_id,
+            },
             Ok(body) => {
                 let runs = body.get("check_runs").and_then(Value::as_array);
                 let total = body.get("total_count").and_then(Value::as_u64);
                 match (runs, total) {
-                    (None, _) | (_, None) => (
-                        "unverified",
-                        "deliver_ci_unverified",
-                        json!({"why": "missing_check_runs", "repository": repository, "tip": tip, "required_check": required_check}),
-                        None,
-                    ),
-                    (Some(runs), Some(total)) if total > runs.len() as u64 => (
-                        "unverified",
-                        "deliver_ci_unverified",
-                        json!({"why": "truncated_check_runs", "total_count": total, "returned": runs.len(), "repository": repository, "tip": tip, "required_check": required_check}),
-                        None,
-                    ),
+                    (None, _) | (_, None) => CiGateVerdict::Unverified {
+                        detail: json!({"why": "missing_check_runs", "repository": repository, "tip": tip, "required_check": required_check}),
+                        required_check,
+                        app_id,
+                    },
+                    (Some(runs), Some(total)) if total > runs.len() as u64 => {
+                        CiGateVerdict::Unverified {
+                            detail: json!({"why": "truncated_check_runs", "total_count": total, "returned": runs.len(), "repository": repository, "tip": tip, "required_check": required_check}),
+                            required_check,
+                            app_id,
+                        }
+                    }
                     (Some(runs), Some(_)) => {
                         let matching: Vec<&Value> = runs
                             .iter()
@@ -2425,54 +2462,49 @@ fn ci_gate_step(
                             .iter()
                             .any(|r| r["id"].as_u64().is_none_or(|id| id == 0))
                         {
-                            (
-                                "unverified",
-                                "deliver_ci_unverified",
-                                json!({"why": "invalid_check_run_id", "repository": repository, "tip": tip, "required_check": required_check, "app_id": app_id}),
-                                None,
-                            )
+                            CiGateVerdict::Unverified {
+                                detail: json!({"why": "invalid_check_run_id", "repository": repository, "tip": tip, "required_check": required_check, "app_id": app_id}),
+                                required_check,
+                                app_id,
+                            }
                         } else {
                             let latest = matching
                                 .into_iter()
                                 .max_by_key(|r| r["id"].as_u64().unwrap_or(0));
                             match latest {
-                                None => (
-                                    "pending",
-                                    "deliver_ci_pending",
-                                    json!({"why": "no_matching_check_run", "repository": repository, "tip": tip, "required_check": required_check, "app_id": app_id}),
-                                    None,
-                                ),
+                                None => CiGateVerdict::Pending {
+                                    check_run_id: None,
+                                    detail: json!({"why": "no_matching_check_run", "repository": repository, "tip": tip, "required_check": required_check, "app_id": app_id}),
+                                    required_check,
+                                    app_id,
+                                },
                                 Some(run) => {
                                     let run_id = run["id"].as_u64();
                                     let status = run["status"].as_str().unwrap_or("");
                                     let conclusion = run["conclusion"].as_str();
                                     if status == "completed" && conclusion == Some("success") {
-                                        // E-5: CI passed; do not consume `owner_word` even if `ci_override` was supplied.
-                                        c.rec["ci_gate"] = json!({
-                                            "state": "passed",
-                                            "check_run_id": run_id,
-                                            "conclusion": "success",
-                                            "required_check": required_check,
-                                            "app_id": app_id
-                                        });
-                                        c.ci_override_word = None;
-                                        return Ok(());
-                                    }
-                                    // E-3: map `cancelled` to `deliver_ci_pending` (30m watch grace).
-                                    if status != "completed" || conclusion == Some("cancelled") {
-                                        (
-                                            "pending",
-                                            "deliver_ci_pending",
-                                            json!({"status": status, "conclusion": run["conclusion"], "check_run_id": run_id, "repository": repository, "tip": tip, "required_check": required_check, "app_id": app_id}),
-                                            run_id,
-                                        )
+                                        CiGateVerdict::Passed {
+                                            check_run_id: run_id,
+                                            required_check,
+                                            app_id,
+                                        }
+                                    } else if status != "completed"
+                                        || conclusion == Some("cancelled")
+                                    {
+                                        // E-3: map `cancelled` to `deliver_ci_pending` (30m watch grace).
+                                        CiGateVerdict::Pending {
+                                            check_run_id: run_id,
+                                            detail: json!({"status": status, "conclusion": run["conclusion"], "check_run_id": run_id, "repository": repository, "tip": tip, "required_check": required_check, "app_id": app_id}),
+                                            required_check,
+                                            app_id,
+                                        }
                                     } else {
-                                        (
-                                            "failed",
-                                            "deliver_ci_failed",
-                                            json!({"status": status, "conclusion": run["conclusion"], "check_run_id": run_id, "repository": repository, "tip": tip, "required_check": required_check, "app_id": app_id}),
-                                            run_id,
-                                        )
+                                        CiGateVerdict::Failed {
+                                            check_run_id: run_id,
+                                            detail: json!({"status": status, "conclusion": run["conclusion"], "check_run_id": run_id, "repository": repository, "tip": tip, "required_check": required_check, "app_id": app_id}),
+                                            required_check,
+                                            app_id,
+                                        }
                                     }
                                 }
                             }
@@ -2481,6 +2513,84 @@ fn ci_gate_step(
                 }
             }
         },
+    }
+}
+
+/// Step 6.5: fail-closed post-merge CI truth gate on GitHub check-runs (`specs/ap/deliver.md` R82, R83, R85).
+fn ci_gate_step(
+    s: &mut impl System,
+    c: &mut Call,
+    repository: &str,
+    tip: &str,
+    target: &Value,
+) -> Step<()> {
+    c.ci_override_word = None;
+    let (state, code, detail, check_run_id, required_check, app_id): (
+        &str,
+        &'static str,
+        Value,
+        Option<u64>,
+        String,
+        u64,
+    ) = match evaluate_ci_gate(s, c.r, tip) {
+        CiGateVerdict::Unconfigured => {
+            c.rec["ci_gate"] = json!({"state": "unconfigured"});
+            return Ok(());
+        }
+        CiGateVerdict::Passed {
+            check_run_id,
+            required_check,
+            app_id,
+        } => {
+            // E-5: CI passed; do not consume `owner_word` even if `ci_override` was supplied.
+            c.rec["ci_gate"] = json!({
+                "state": "passed",
+                "check_run_id": check_run_id,
+                "conclusion": "success",
+                "required_check": required_check,
+                "app_id": app_id
+            });
+            c.ci_override_word = None;
+            return Ok(());
+        }
+        CiGateVerdict::Pending {
+            check_run_id,
+            required_check,
+            app_id,
+            detail,
+        } => (
+            "pending",
+            "deliver_ci_pending",
+            detail,
+            check_run_id,
+            required_check,
+            app_id,
+        ),
+        CiGateVerdict::Failed {
+            check_run_id,
+            required_check,
+            app_id,
+            detail,
+        } => (
+            "failed",
+            "deliver_ci_failed",
+            detail,
+            check_run_id,
+            required_check,
+            app_id,
+        ),
+        CiGateVerdict::Unverified {
+            required_check,
+            app_id,
+            detail,
+        } => (
+            "unverified",
+            "deliver_ci_unverified",
+            detail,
+            None,
+            required_check,
+            app_id,
+        ),
     };
     let Some(override_key) = c.r.get("ci_override").and_then(Value::as_str) else {
         c.rec["ci_gate"] = json!({

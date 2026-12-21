@@ -184,7 +184,7 @@ const SPECS: &[Spec] = &[
         form: "log",
         options: &["--sql-store", "--door-assertion-fd"],
         stdin: true,
-        fields: "outcome?: applied|refused; action_type?; since?,until?: UTC; actor?: object; actor_trust?: uid|door|self_reported; parameters?: bool; limit?: 1-1000; continuation?; --sql-store: object?, action_id?, domain?, basis?: bool",
+        fields: "outcome?: applied|refused; action_type?; since?,until?: UTC; actor?: object; actor_trust?: uid|door|self_reported; parameters?: bool; limit?: 1-1000; continuation?; --sql-store: object?, action_id?, domain?, basis?: bool, head_seq?: bool",
         example: "echo {} | ont log",
     },
     Spec {

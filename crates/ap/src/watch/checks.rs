@@ -43,17 +43,6 @@ fn exit_label(r: &Reply) -> String {
     }
 }
 
-fn call_words(s: &mut impl System, program: &str, words: &[&str]) -> Result<Reply, String> {
-    let args: Vec<String> = words.iter().map(|w| (*w).to_owned()).collect();
-    s.call(program, &args, &Value::Null, GH_MS).map_err(|f| {
-        format!(
-            "{program} {} could not run ({})",
-            words.join(" "),
-            failure_cause(&f)
-        )
-    })
-}
-
 /// Runs `github/apply --check` through `System::call` with its 300 s bound (R1, R25).
 pub(crate) fn run_settings_check(s: &mut impl System) -> Result<Reply, Failure> {
     let apply_path = github_apply(s);
@@ -91,23 +80,33 @@ fn vuln_alert_repos(s: &impl System) -> Result<BTreeSet<String>, String> {
     Ok(enabled)
 }
 
-fn collect_main_red(s: &mut impl System, repo: &str, out: &mut Vec<Signal>) -> Result<(), String> {
-    let r = call_words(
-        s,
-        "gh",
-        &[
-            "run",
-            "list",
-            "-R",
-            repo,
-            "--branch",
-            "main",
-            "--limit",
-            "20",
-            "--json",
-            "workflowName,status,conclusion,headSha,createdAt",
-        ],
-    )?;
+fn collect_main_red(
+    s: &mut impl System,
+    policy: &Value,
+    repo: &str,
+    out: &mut Vec<Signal>,
+) -> Result<(), String> {
+    let words = [
+        "run",
+        "list",
+        "-R",
+        repo,
+        "--branch",
+        "main",
+        "--limit",
+        "20",
+        "--json",
+        "workflowName,status,conclusion,headSha,createdAt",
+    ];
+    let args: Vec<String> = words.iter().map(|w| (*w).to_owned()).collect();
+    let r =
+        crate::gate::call_gh(s, policy, Some(repo), &args, &Value::Null, GH_MS).map_err(|f| {
+            format!(
+                "gh {} could not run ({})",
+                words.join(" "),
+                failure_cause(&f)
+            )
+        })?;
     if !r.success {
         return Err(format!("gh run list {repo} failed ({})", exit_label(&r)));
     }
@@ -172,27 +171,14 @@ fn collect_main_red(s: &mut impl System, repo: &str, out: &mut Vec<Signal>) -> R
 }
 
 fn is_dependabot_off(reply: &Reply) -> bool {
+    const DISABLED_MSG: &str = "Dependabot alerts are disabled for this repository.";
     if let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(&reply.bytes) {
-        let status = obj.get("status");
-        let is_404 = status.is_some_and(|v| v == "404" || v == 404);
-        let is_403 = status.is_some_and(|v| v == "403" || v == 403);
+        let is_403 = obj.get("status").is_some_and(|v| v == "403" || v == 403);
         let msg = obj.get("message").and_then(Value::as_str);
-        if is_404 || (status.is_none() && msg == Some("Not Found")) {
-            return true;
-        }
-        if (is_403 || status.is_none())
-            && msg == Some("Dependabot alerts are disabled for this repository.")
-        {
-            return true;
-        }
-        return false;
+        return is_403 && msg == Some(DISABLED_MSG);
     }
     let text = String::from_utf8_lossy(&reply.bytes);
-    if text.contains("(HTTP 404)") {
-        return true;
-    }
-    text.contains("(HTTP 403)")
-        && text.contains("Dependabot alerts are disabled for this repository.")
+    text.contains("(HTTP 403)") && text.contains(DISABLED_MSG)
 }
 
 fn severity_rank(s: &str) -> u8 {
@@ -205,13 +191,50 @@ fn severity_rank(s: &str) -> u8 {
     }
 }
 
+/// Calls `gh` for Dependabot alerts (`specs/ap/watch.md` R24): NEVER uses `stage_tokens`; uses
+/// optional `units.github.watch_tokens[repo]` (strict `github_pat_`, failing closed if unreadable
+/// or malformed), else explicit `GH_CONFIG_DIR` (`/root/.config/gh` via `call_env`, independent
+/// of `$HOME`).
+fn call_gh_dependabot(
+    s: &mut impl System,
+    policy: &Value,
+    repo: &str,
+    endpoint: &str,
+) -> Result<Reply, String> {
+    let args = vec!["api".to_owned(), endpoint.to_owned()];
+    if let Some(tokens_val) = policy
+        .pointer("/units/github/watch_tokens")
+        .filter(|v| !v.is_null())
+    {
+        let tokens_obj = tokens_val
+            .as_object()
+            .ok_or_else(|| "policy units.github.watch_tokens is not an object".to_owned())?;
+        if let Some((_, path_val)) = crate::unit::object::member_of(tokens_obj, repo) {
+            let path = path_val
+                .as_str()
+                .filter(|p| !p.is_empty())
+                .ok_or_else(|| format!("watch token for {repo} is unusable (token_unreadable)"))?;
+            let token = read_stage_token(s, path)
+                .map_err(|status| format!("watch token for {repo} is unusable ({status})"))?;
+            let reply = s
+                .call_env("gh", &args, &Value::Null, GH_MS, &[("GH_TOKEN", &token)])
+                .map_err(|f| format!("gh api {endpoint} could not run ({})", failure_cause(&f)));
+            drop(token);
+            return reply;
+        }
+    }
+    crate::gate::call_gh_host_login(s, &args, &Value::Null, GH_MS)
+        .map_err(|f| format!("gh api {endpoint} could not run ({})", failure_cause(&f)))
+}
+
 fn collect_dependabot(
     s: &mut impl System,
+    policy: &Value,
     repo: &str,
     out: &mut Vec<Signal>,
 ) -> Result<(), String> {
     let endpoint = format!("repos/{repo}/dependabot/alerts?state=open&per_page=100");
-    let r = call_words(s, "gh", &["api", &endpoint])?;
+    let r = call_gh_dependabot(s, policy, repo, &endpoint)?;
     if !r.success {
         if is_dependabot_off(&r) {
             return Ok(());
@@ -713,9 +736,9 @@ pub(crate) fn detect(
         let repos: BTreeSet<String> = repos_map.keys().cloned().collect();
         let vuln_enabled = vuln_alert_repos(s)?;
         for repo in &repos {
-            collect_main_red(s, repo, &mut r.signals)?;
+            collect_main_red(s, policy, repo, &mut r.signals)?;
             if vuln_enabled.contains(repo) {
-                collect_dependabot(s, repo, &mut r.signals)?;
+                collect_dependabot(s, policy, repo, &mut r.signals)?;
             }
         }
         let (answer, failed_read) = read_settings(s, dir, now)?;
