@@ -1063,10 +1063,10 @@ fn r3_an_agy_lead_conversation_is_a_lead_run() {
         ("input_tokens", json!(1510)),
         ("cache_read_tokens", json!(10_000)),
         ("output_tokens", json!(305)),
-        ("cache_write_tokens", json!(0)),
     ] {
         assert_eq!(run[field], want, "{field}: {run}");
     }
+    assert!(run.get("cache_write_tokens").is_none(), "{run}");
     assert!(run.get("record").is_none(), "{run}");
     assert_eq!(
         days(&run),

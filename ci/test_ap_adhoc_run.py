@@ -44,6 +44,10 @@ ADDITIVE_SIDECAR_KEYS = frozenset({
     "adversarial_preamble_injected",
     "adversarial_preamble_sha256",
     "adversarial_preamble_opt_out",
+    "permission_denied_observed",
+    "tokens",
+    "token_telemetry_status",
+    "attempts",
 })
 
 FAKE_AGY_PICK = """#!/usr/bin/env python3
