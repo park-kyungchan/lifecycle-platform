@@ -6,7 +6,6 @@
 //! `verifier_same_family`, and the floors of a Claude-authored unit (`claude_verifiers`, R15):
 //! `effort_below_floor`.
 use crate::host::{Failure, System, fail};
-use crate::status::quota;
 use crate::store::{self, work::values};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -461,37 +460,50 @@ pub fn map_tests(r: &Routing, live: &BTreeSet<String>, u: &Value) -> Result<(), 
 }
 
 /// The family test of R5, right after the effort test and for every unit with both runtimes, a kind or none: with
-/// `cross_family`, a verifier whose runtime is its implementer's is `verifier_same_family`, unless `admit` answers
-/// true for the family of the implementer's model (every other family short, `specs/ap/policy.md` R22). `admit` is
-/// called only in that same-runtime case; a model without a family (`crate::review::family_of`) is not admitted.
-pub fn family(r: &Routing, u: &Value, admit: impl FnOnce(&str) -> bool) -> Result<(), Failure> {
+/// `cross_family`, a verifier whose runtime is its implementer's (or whose model family equals its implementer's
+/// known model family) is always `verifier_same_family` (fail-closed; never admitted via `others_short`).
+pub fn family(r: &Routing, u: &Value, _admit: impl FnOnce(&str) -> bool) -> Result<(), Failure> {
+    if !r.cross_family {
+        return Ok(());
+    }
     let runtime = |field: &str| u[field]["runtime"].as_str();
     match (runtime("implementer"), runtime("verifier")) {
-        (Some(i), Some(v)) if r.cross_family && i == v => {
-            let family = u["implementer"]["model"]
+        (Some(i), Some(v)) if i == v => Err(fail(
+            "verifier_same_family",
+            "verifier",
+            json!({"implementer": i}),
+        )),
+        (Some(i), Some(_)) => {
+            let imp_fam = u["implementer"]["model"]
                 .as_str()
                 .and_then(crate::review::family_of);
-            if family.is_some_and(admit) {
-                return Ok(());
+            let ver_fam = u["verifier"]["model"]
+                .as_str()
+                .and_then(crate::review::family_of);
+            if let (Some(im), Some(vm)) = (imp_fam, ver_fam)
+                && im == vm
+            {
+                return Err(fail(
+                    "verifier_same_family",
+                    "verifier",
+                    json!({"implementer": i, "family": im}),
+                ));
             }
-            Err(fail(
-                "verifier_same_family",
-                "verifier",
-                json!({"implementer": i}),
-            ))
+            Ok(())
         }
         _ => Ok(()),
     }
 }
 
-/// The admission of R5's family test for `family`: false without a valid, present `quota_routing` (no probe);
-/// else whether every other family is short on one snapshot of `ap status --quota` (`specs/ap/policy.md` R22).
-pub fn admitted(s: &mut impl System, policy: &Value, store: Option<&str>, family: &str) -> bool {
-    if !matches!(quota::config(policy), Ok(Some(_))) {
-        return false;
-    }
-    let snapshot = quota::report_with_store(s, policy, store);
-    quota::others_short(policy, &snapshot, family)
+/// Same-family admission override is disabled under fail-closed `routing.cross_family == true`
+/// (`specs/ap/routing.md` R5, `specs/ap/policy.md` R22): never admits same-family via `others_short`.
+pub fn admitted(
+    _s: &mut impl System,
+    _policy: &Value,
+    _store: Option<&str>,
+    _family: &str,
+) -> bool {
+    false
 }
 
 /// Whether the policy's `routing.cross_family` is `true` (R1): a look then never runs on the runtime of the work
@@ -561,7 +573,7 @@ pub fn check_unit(s: &mut impl System, store: Option<&str>, u: &Value) -> Result
         return Ok(());
     };
     effort(&r, u)?;
-    family(&r, u, |f| admitted(s, &policy, store, f))?;
+    family(&r, u, |_| false)?;
     if !checked(u) {
         return Ok(());
     }
@@ -577,7 +589,7 @@ pub fn check_ready(s: &mut impl System, store: Option<&str>, u: &Value) -> Resul
     };
     if let Some(r) = routing(&policy)? {
         effort(&r, u)?;
-        family(&r, u, |f| admitted(s, &policy, store, f))?;
+        family(&r, u, |_| false)?;
         if checked(u) {
             let live = live_bars(s, store)?;
             map_tests(&r, &live, u)?;

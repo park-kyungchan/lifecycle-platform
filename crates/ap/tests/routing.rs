@@ -475,16 +475,18 @@ fn cross_family_refuses_a_verifier_on_its_implementers_runtime() {
 // spec: specs/ap/routing.md#R5
 // spec: specs/ap/policy.md#R22
 #[test]
-fn the_family_test_admits_a_same_runtime_pair_only_when_the_admission_answers_true() {
+fn the_family_test_always_refuses_same_runtime_or_same_family_under_cross_family() {
     let mut routing = map();
     routing["cross_family"] = json!(true);
     let parsed = routing::routing(&json!({ "routing": routing }))
         .unwrap()
         .unwrap();
-    // A same-runtime unit: refused when the admission answers false, admitted when it answers true; the admission
-    // is asked for the family of the implementer's model.
+    // A same-runtime unit is always refused under cross_family==true; the admission callback is never invoked.
     let same = unit("u-same", "", OPUS, OPUS);
-    let e = routing::family(&parsed, &same, |_| false).unwrap_err();
+    let e = routing::family(&parsed, &same, |_| {
+        panic!("same-family admission override must not be invoked under cross_family==true")
+    })
+    .unwrap_err();
     assert_eq!(
         (e.code, e.field.as_str(), e.detail),
         (
@@ -493,25 +495,23 @@ fn the_family_test_admits_a_same_runtime_pair_only_when_the_admission_answers_tr
             json!({"implementer": "claude"})
         )
     );
-    let mut asked = vec![];
-    routing::family(&parsed, &same, |f| {
-        asked.push(f.to_owned());
-        true
-    })
-    .unwrap();
-    assert_eq!(asked, ["anthropic"]);
-    // A unit of two runtimes never asks.
+    // Different runtimes with the same model family (e.g. agy/claude-opus-5-5-high vs claude/opus) are refused.
+    let mut cross_rt_same_fam = unit("u-same-fam", "", "claude-opus-5-5-high", OPUS);
+    cross_rt_same_fam["implementer"]["runtime"] = json!("agy");
+    let e = routing::family(&parsed, &cross_rt_same_fam, |_| false).unwrap_err();
+    assert_eq!(e.code, "verifier_same_family");
+    // A unit of two runtimes and distinct families passes.
     let mut other = unit("u-other", "", OPUS, OPUS);
     other["verifier"] = json!({"runtime": "agy", "model": "gemini-4-neon-high", "effort": "high"});
     routing::family(&parsed, &other, |_| {
         panic!("asked for a unit of two runtimes")
     })
     .unwrap();
-    // A model without a family is not admitted, and the admission is not asked.
+    // A model without a family on the same runtime is refused.
     let unnamed = unit("u-unnamed", "", "invented-model", "invented-model");
     let e = routing::family(&parsed, &unnamed, |_| panic!("asked without a family")).unwrap_err();
     assert_eq!(e.code, "verifier_same_family");
-    // Without cross_family nothing is asked.
+    // Without cross_family nothing is refused or asked.
     let parsed = routing::routing(&json!({ "routing": map() }))
         .unwrap()
         .unwrap();
@@ -547,7 +547,7 @@ fn observed(f: &mut Fake, account: &str, used: f64) {
 // spec: specs/ap/routing.md#R5
 // spec: specs/ap/policy.md#R22
 #[test]
-fn add_admits_a_same_runtime_verifier_while_every_other_family_is_short() {
+fn add_refuses_same_runtime_verifier_even_when_every_other_family_is_short() {
     let quota_reads = |f: &Fake| f.names().iter().filter(|n| *n == "search run").count();
     // Without quota_routing: refused, and no quota snapshot is taken.
     let mut f = Fake::new();
@@ -555,30 +555,31 @@ fn add_admits_a_same_runtime_verifier_while_every_other_family_is_short() {
     let e = op(&mut f, &["add"], unit("u-none", "schema", OPUS, OPUS)).unwrap_err();
     assert_eq!(e.code, "verifier_same_family");
     assert_eq!(quota_reads(&f), 0, "{:?}", f.names());
-    // The other family unmeasured: refused (it fails closed).
+    // The other family unmeasured: refused, no quota snapshot taken.
     let mut f = Fake::new();
     admission_policy(&mut f, true);
     let e = op(&mut f, &["add"], unit("u-unmeasured", "schema", OPUS, OPUS)).unwrap_err();
     assert_eq!(e.code, "verifier_same_family");
-    assert_eq!(quota_reads(&f), 1, "{:?}", f.names());
+    assert_eq!(quota_reads(&f), 0, "{:?}", f.names());
     // The other family at 50 per cent: refused.
     let mut f = Fake::new();
     admission_policy(&mut f, true);
     observed(&mut f, "o", 0.5);
     let e = op(&mut f, &["add"], unit("u-enough", "schema", OPUS, OPUS)).unwrap_err();
     assert_eq!(e.code, "verifier_same_family");
-    // The other family at 5 per cent, under the minimum of 15: admitted.
+    // The other family at 5 per cent, under the minimum of 15: STILL refused fail-closed (no others_short override).
     let mut f = Fake::new();
     admission_policy(&mut f, true);
     observed(&mut f, "o", 0.95);
-    let a = op(&mut f, &["add"], unit("u-short", "schema", OPUS, OPUS)).unwrap();
-    assert_eq!(a["state"], "draft");
-    // A unit of two runtimes takes no snapshot.
-    let before = quota_reads(&f);
-    let mut other = unit("u-two", "schema", OPUS, OPUS);
-    other["verifier"] = json!({"runtime": "agy", "model": "gemini-4-neon-high", "effort": "high"});
-    let _ = op(&mut f, &["add"], other);
-    assert_eq!(quota_reads(&f), before, "{:?}", f.names());
+    let e = op(&mut f, &["add"], unit("u-short", "schema", OPUS, OPUS)).unwrap_err();
+    assert_eq!(e.code, "verifier_same_family");
+    assert_eq!(quota_reads(&f), 0, "{:?}", f.names());
+    assert!(!routing::admitted(
+        &mut f,
+        &json!({"routing": {"cross_family": true}}),
+        None,
+        "anthropic"
+    ));
 }
 
 // spec: specs/ap/routing.md#R3
