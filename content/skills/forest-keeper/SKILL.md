@@ -10,7 +10,7 @@ Session A over `work`; route via `/etc/agent-platform/policy.json`. No raw VPS `
 ## Roles & tabs
 
 - **A:** `ap request`, `ap intent`, gates, triage. Proof here only (`herdr` `forest-keeper` / `AP_FK_SESSION=1 AP_FK_ROLE=forest-keeper`).
-- **B:** `lead`, merges, `ap deliver plan <<< '{}'`. Draft PRs; ready after `ap check --verify-ready`.
+- **B:** `lead`, merges, `ap deliver plan <<< '{}'`. Draft PRs (exit 75); ready after `ap check --verify-ready`.
 - **Tabs:** `herdr` `ag-a`, single-quoted `-i '...'`, read `root_pane.pane_id`.
 
 ## Phase-0 & 3-SSoT

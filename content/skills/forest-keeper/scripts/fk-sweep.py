@@ -78,7 +78,7 @@ def _em(n,r,em,rm,pr,hm):
   if s.get(n)in RK:return s[n]
  m,v=rm.get(n),pr.get(n);m=m if m in RK else None;p=(v.get("mode")if v.get("mode")in RK else P0)if I(v,dict)else None
  return((A0 if r["enabled"]else D0)if m in(None,A0)else m)if p is None else(p if m is None or RK[p]>RK[m]else m)
-def p_o():
+def p_orch():
  d,e=_rj("orch",["ap","orchestrate","status"],8)
  if e:return{},e
  g,be=d.get,lambda m:({},_e("orch","bad_rules_schema",m));rs,rc=g("rules"),g("rules_count")
@@ -151,7 +151,7 @@ def lo(rs):
 def main(argv=None):
  a=AP.ArgumentParser();a.add_argument("--strict",action="store_true");args=a.parse_args(argv);t0,es=time.monotonic(),[]
  wo,rj,fp="write_set_overlaps",lambda p,c,t:(lambda d,e:(d or{},e))(*_rj(p,c,t)),lambda n:(f"ont_fn:{n}",lambda:p_fn(n),(None,None))
- ts=[("herdr",p_h,([],None)),("brief",lambda:rj("brief",["ap","status","--sql-brief"],10),({},None)),("orch",p_o,({},None)),("pg17",lambda:rj("pg17",["docker","exec","--user","postgres","ap-pg","psql","-U","postgres","-d","corpus","-Atc",PG_SQL],6),({},None)),("parity",p_g,({"ap_sha":"",OM:"",IM:None},[])),fp("sql_units_owing_use"),fp("sql_write_set_overlap")]
+ ts=[("herdr",p_h,([],None)),("brief",lambda:rj("brief",["ap","status","--sql-brief"],10),({},None)),("orch",p_orch,({},None)),("pg17",lambda:rj("pg17",["docker","exec","--user","postgres","ap-pg","psql","-U","postgres","-d","corpus","-Atc",PG_SQL],6),({},None)),("parity",p_g,({"ap_sha":"",OM:"",IM:None},[])),fp("sql_units_owing_use"),fp("sql_write_set_overlap")]
  def gr(n,f,df):
   try:return f.result()
   except Exception as x:es.append(_e(n,"exception",x));return df
