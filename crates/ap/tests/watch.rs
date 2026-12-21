@@ -8390,16 +8390,25 @@ fn telemetry_missing_keeps_open_findings_and_emits_root_free_critical() {
     })
     .to_string();
     put_storage(&mut f, STORAGE_CHECK, &[composite]);
-    let v = f.pass_close2();
+    let v1 = f.pass();
     assert_eq!(
-        v["detectors"]["storage"],
+        v1["detectors"]["storage"],
         json!({"state": "ok", "signals": 1})
     );
-    // Active [act] signal MUST still be emitted and opened.
-    assert_eq!(v["opened"], json!([root_crit.clone()]), "{v}");
+    // Active [act] signal MUST still be emitted and opened on the first pass.
+    assert_eq!(v1["opened"], json!([root_crit.clone()]), "{v1}");
     assert_eq!(f.finding(&root_crit)["severity"], "act");
-    // Open finding MUST NOT be auto-closed while unknown_metrics is non-empty.
-    assert!(!v["closed"].as_array().unwrap().contains(&json!(heads)), "{v}");
+    // Open finding MUST NOT be auto-closed on the first or second pass while unknown_metrics is non-empty.
+    assert_eq!(v1["closed"], json!([]), "{v1}");
+    assert_eq!(f.finding(&heads)["state"], "open");
+
+    let v2 = f.pass();
+    assert_eq!(
+        v2["detectors"]["storage"],
+        json!({"state": "ok", "signals": 1})
+    );
+    assert_eq!(v2["opened"], json!([]), "{v2}");
+    assert_eq!(v2["closed"], json!([]), "{v2}");
     assert_eq!(f.finding(&heads)["state"], "open");
 }
 
