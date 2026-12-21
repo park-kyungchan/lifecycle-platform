@@ -863,6 +863,8 @@ impl FakeStore {
 
 type CheckPollHook = Box<dyn FnMut(&mut FakeStore) + Send>;
 
+type EnvCall = (String, Vec<String>, Value, Vec<(String, String)>);
+
 struct Bed<'a> {
     repo: &'a BareRepo,
     store: FakeStore,
@@ -875,6 +877,8 @@ struct Bed<'a> {
     status_post_fails: bool,
     /// Recorded `gh` calls.
     gh_calls: Vec<Vec<String>>,
+    /// Recorded `call_env` calls: `(program, argv, input, env)`.
+    env_calls: Vec<EnvCall>,
     /// Recorded `git` push calls.
     git_pushes: Vec<Vec<String>>,
     /// Recorded `systemctl` calls.
@@ -941,6 +945,7 @@ impl<'a> Bed<'a> {
             status_posts: vec![],
             status_post_fails: false,
             gh_calls: vec![],
+            env_calls: vec![],
             git_pushes: vec![],
             systemctl_calls: vec![],
             systemctl_ok: true,
@@ -1059,6 +1064,25 @@ impl<'a> Bed<'a> {
 }
 
 impl System for Bed<'_> {
+    fn call_env(
+        &mut self,
+        program: &str,
+        argv: &[String],
+        input: &Value,
+        ms: u64,
+        env: &[(&str, &str)],
+    ) -> Answer {
+        self.env_calls.push((
+            program.to_owned(),
+            argv.to_vec(),
+            input.clone(),
+            env.iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+        ));
+        self.call(program, argv, input, ms)
+    }
+
     fn call(&mut self, program: &str, argv: &[String], input: &Value, ms: u64) -> Answer {
         if program == "/usr/bin/env" {
             return Host.call(program, argv, input, ms);
@@ -5077,4 +5101,42 @@ fn r2_request_auto_carries_unit_and_intent_from_accepting_review() {
         .to_owned();
     assert_eq!(bed5.store.merges[&m5]["unit"]["native_key"], "u-ac5");
     assert_eq!(bed5.store.merges[&m5]["intent"]["native_key"], "int-ac5");
+}
+
+#[test]
+fn merge_github_calls_use_stage_token_env_and_fail_closed() {
+    let repo = BareRepo::new("stage-token-auth");
+    let base = repo.tip("main");
+    let head = repo.commit_from("main", "feat/tok", "t.txt", "tok\n", "tok");
+    let mut bed = Bed::new(&repo);
+    bed.add_pr(50, "feat/tok", &head, &base);
+    bed.add_accept_review("rev-50", 50, &head);
+
+    // Map o/r to a valid stage token file.
+    let token = format!("github_pat_{}", "m".repeat(30));
+    let tok_file = repo.root.join("stage.token");
+    fs::write(&tok_file, format!("{token}\n")).unwrap();
+    let mut policy: Value =
+        serde_json::from_str(&fs::read_to_string(&repo.policy).unwrap()).unwrap();
+    policy["units"]["github"] = json!({
+        "stage_tokens": { REPO: tok_file.to_str().unwrap() }
+    });
+    fs::write(&repo.policy, policy.to_string()).unwrap();
+
+    let out = bed.req(&req_body(50, &head)).unwrap();
+    assert_eq!(out.exit, 0, "{:?}", out.value);
+    assert!(!bed.env_calls.is_empty());
+    for (prog, argv, _, env) in &bed.env_calls {
+        assert_eq!(prog, "gh");
+        assert_eq!(env, &vec![("GH_TOKEN".to_owned(), token.clone())]);
+        assert!(!argv.iter().any(|w| w.contains(&token)));
+    }
+
+    // Remove the stage token file -> must fail closed with stage_token_unreadable and zero new gh calls.
+    fs::remove_file(&tok_file).unwrap();
+    let before = bed.gh_calls.len();
+    let err = bed.req(&req_body(50, &head)).unwrap_err();
+    assert_eq!(err.code, "stage_token_unreadable");
+    assert_eq!(err.detail, json!({"reason": "read"}));
+    assert_eq!(bed.gh_calls.len(), before);
 }

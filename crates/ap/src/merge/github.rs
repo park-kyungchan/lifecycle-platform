@@ -1,7 +1,7 @@
 //! GitHub calls of `ap merge` (`specs/ap/merge.md` R2, R4, R7, R9): pull-request views,
 //! required-check polling (both PR GraphQL rollup in `up_to_date` mode and commit check-runs
 //! in `machine_merge` mode), base SHA re-sync (DRILL.md), and the merge button without bypass.
-use crate::host::{Failure, System, args, fail};
+use crate::host::{Answer, Failure, System, args, fail};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
@@ -48,6 +48,11 @@ fn gh_error(detail: &str) -> Failure {
     fail("process_failed", "gh", json!(detail))
 }
 
+fn call_gh(s: &mut impl System, repository: &str, argv: &[String], ms: u64) -> Answer {
+    let policy = crate::work::policy(s).ok().flatten().unwrap_or_default();
+    crate::gate::call_gh(s, &policy, Some(repository), argv, &Value::Null, ms)
+}
+
 /// Reads the pull request via `gh pr view`.
 pub(super) fn read_pr(
     s: &mut impl System,
@@ -55,8 +60,9 @@ pub(super) fn read_pr(
     number: u64,
 ) -> Result<PullRequest, Failure> {
     let num = number.to_string();
-    let reply = s.call(
-        "gh",
+    let reply = call_gh(
+        s,
+        repository,
         &args(&[
             "pr",
             "view",
@@ -66,7 +72,6 @@ pub(super) fn read_pr(
             "--json",
             "state,baseRefName,headRefName,headRefOid,isCrossRepository",
         ]),
-        &Value::Null,
         30_000,
     )?;
     if !reply.success {
@@ -123,7 +128,7 @@ pub(super) fn count_unresolved_threads(
         "-f",
         &format!("query={REVIEW_THREADS_QUERY}"),
     ]);
-    let reply = s.call("gh", &a, &Value::Null, 30_000)?;
+    let reply = call_gh(s, repository, &a, 30_000)?;
     if !reply.success {
         return Err(gh_error(&crate::unit::redact(&reply.bytes)));
     }
@@ -148,7 +153,7 @@ pub(super) fn read_pr_base_sha(
     number: u64,
 ) -> Result<String, Failure> {
     let path = format!("repos/{repository}/pulls/{number}");
-    let reply = s.call("gh", &args(&["api", &path]), &Value::Null, 30_000)?;
+    let reply = call_gh(s, repository, &args(&["api", &path]), 30_000)?;
     if !reply.success {
         return Err(gh_error(&crate::unit::redact(&reply.bytes)));
     }
@@ -171,10 +176,10 @@ pub(super) fn patch_pr_base(
 ) -> Result<(), Failure> {
     let path = format!("repos/{repository}/pulls/{number}");
     let base_arg = format!("base={trunk_branch}");
-    let reply = s.call(
-        "gh",
+    let reply = call_gh(
+        s,
+        repository,
         &args(&["api", "--method", "PATCH", &path, "-f", &base_arg]),
-        &Value::Null,
         30_000,
     )?;
     if !reply.success {
@@ -225,8 +230,9 @@ pub(super) fn pr_merge(
     head: &str,
 ) -> Result<(bool, String), Failure> {
     let num = number.to_string();
-    let reply = s.call(
-        "gh",
+    let reply = call_gh(
+        s,
+        repository,
         &args(&[
             "pr",
             "merge",
@@ -237,16 +243,9 @@ pub(super) fn pr_merge(
             "--match-head-commit",
             head,
         ]),
-        &Value::Null,
         60_000,
     )?;
     Ok((reply.success, crate::unit::redact(&reply.bytes)))
-}
-
-fn workflow_run_id(url: &str) -> Option<&str> {
-    let rest = url.split_once("/actions/runs/")?.1;
-    let id = rest.split(['/', '?', '#']).next()?;
-    (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())).then_some(id)
 }
 
 fn job_not_started(s: &mut impl System, repository: &str, check: &Value) -> bool {
@@ -256,11 +255,11 @@ fn job_not_started(s: &mut impl System, repository: &str, check: &Value) -> bool
     let Some(name) = check["name"].as_str() else {
         return false;
     };
-    let Some(run_id) = check["run"].as_str().and_then(workflow_run_id) else {
+    let Some(run_id) = check["run"].as_str().and_then(crate::gate::workflow_run_id) else {
         return false;
     };
     let path = format!("repos/{repository}/actions/runs/{run_id}/jobs?per_page=100");
-    let Ok(reply) = s.call("gh", &args(&["api", &path]), &Value::Null, 30_000) else {
+    let Ok(reply) = call_gh(s, repository, &args(&["api", &path]), 30_000) else {
         return false;
     };
     if !reply.success {
@@ -297,7 +296,7 @@ fn graphql_pr(
         a.extend(args(&["-f", &format!("after={c}")]));
     }
     a.extend(args(&["-f", &format!("query={PR_CHECKS_QUERY}")]));
-    let reply = s.call("gh", &a, &Value::Null, 60_000)?;
+    let reply = call_gh(s, repository, &a, 60_000)?;
     let v: Value = serde_json::from_slice(&reply.stdout).unwrap_or(Value::Null);
     if !reply.success {
         if v["errors"]
@@ -466,7 +465,7 @@ fn read_commit_check_run(
     after_id: Option<u64>,
 ) -> Result<Option<Value>, Failure> {
     let path = format!("repos/{repository}/commits/{commit}/check-runs?per_page=100");
-    let reply = s.call("gh", &args(&["api", &path]), &Value::Null, 30_000)?;
+    let reply = call_gh(s, repository, &args(&["api", &path]), 30_000)?;
     if !reply.success {
         if String::from_utf8_lossy(&reply.bytes).contains("gh auth login") {
             return Err(gh_error("no_login"));
@@ -509,7 +508,7 @@ pub(super) fn head_rust_passed(
     head: &str,
 ) -> Result<bool, Failure> {
     let path = format!("repos/{repository}/commits/{head}/check-runs?per_page=100");
-    let reply = s.call("gh", &args(&["api", &path]), &Value::Null, 30_000)?;
+    let reply = call_gh(s, repository, &args(&["api", &path]), 30_000)?;
     if !reply.success {
         return Err(gh_error(&crate::unit::redact(&reply.bytes)));
     }
@@ -537,10 +536,8 @@ pub(super) fn head_rust_passed(
     Ok(!latest.is_empty() && latest.iter().all(|e| e["state"] == "SUCCESS"))
 }
 
-fn gh_json(s: &mut impl System, path: &str) -> Option<Value> {
-    let reply = s
-        .call("gh", &args(&["api", path]), &Value::Null, 30_000)
-        .ok()?;
+fn gh_json(s: &mut impl System, repository: &str, path: &str) -> Option<Value> {
+    let reply = call_gh(s, repository, &args(&["api", path]), 30_000).ok()?;
     if !reply.success {
         return None;
     }
@@ -562,13 +559,18 @@ fn rerun_failed_jobs(
     // The first of the two addresses that names a workflow run.
     let run_id = ["html_url", "details_url"]
         .iter()
-        .find_map(|k| failed[k].as_str().and_then(workflow_run_id))?;
+        .find_map(|k| failed[k].as_str().and_then(crate::gate::workflow_run_id))?;
     if s.now() >= deadline {
         return None;
     }
-    let run = gh_json(s, &format!("repos/{repository}/actions/runs/{run_id}"))?;
+    let run = gh_json(
+        s,
+        repository,
+        &format!("repos/{repository}/actions/runs/{run_id}"),
+    )?;
     let jobs = gh_json(
         s,
+        repository,
         &format!("repos/{repository}/actions/runs/{run_id}/jobs?per_page=100"),
     )
     .and_then(|v| {
@@ -597,14 +599,13 @@ fn rerun_failed_jobs(
             // No rerun is asked once the time of the check is over: the failure stands.
             return None;
         }
-        let reply = s
-            .call(
-                "gh",
-                &args(&["api", "--method", "POST", &path]),
-                &Value::Null,
-                30_000,
-            )
-            .ok()?;
+        let reply = call_gh(
+            s,
+            repository,
+            &args(&["api", "--method", "POST", &path]),
+            30_000,
+        )
+        .ok()?;
         if reply.success {
             return Some((check_id, note));
         }
@@ -651,6 +652,7 @@ fn poll_commit_check(
         // yet: it is read again until the time of the check is over, which closes check_failed.
         let read = match read_commit_check_run(s, repository, candidate, after_id) {
             Ok(v) => v,
+            Err(f) if f.code == "stage_token_unreadable" => return Err(f),
             Err(_) if after_id.is_some() => None,
             Err(f) => return Err(f),
         };

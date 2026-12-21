@@ -3,7 +3,7 @@
 //! No reviewer is waited for unless named: the review of a unit is its own `verifier` stage. It decides nothing a person decides: it
 //! resolves no thread, posts no status, merges nothing and calls no store. Its only writes are the
 //! ready mark of a draft and the one toggle of draft and ready that asks for a review of the head.
-use crate::host::{Failure, System, args, error, fail, require, text};
+use crate::host::{Answer, Failure, System, args, error, fail, require, text};
 use serde_json::{Value, json};
 use std::{ffi::OsString, io::Read, io::Write, process::ExitCode, time::Duration};
 
@@ -99,16 +99,90 @@ fn request(r: &Value) -> Result<Request, Failure> {
         review: minutes(r, "autoreview_minutes", 40)?,
     })
 }
-/// A failed reading: `Some(cause)` when waiting cannot make it pass, `None` when it can.
-type Unread = Option<&'static str>;
+/// The stage-token prefix required by `units.github.stage_tokens` (`specs/ap/unit-run.md` R41).
+const STAGE_TOKEN_PREFIX: &str = "github_pat_";
+
+/// Reads the host policy file as JSON (`Value::Null` when absent, unreadable, or non-JSON).
+fn policy_of(s: &impl System) -> Value {
+    let file = s
+        .policy_file()
+        .and_then(|p| s.read(&p.to_string_lossy()).ok());
+    file.and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+/// Calls `gh` for `repository` using `policy["units"]["github"]["stage_tokens"]` when mapped.
+///
+/// When `repository` is mapped in `units.github.stage_tokens` (`unit::object::member_of`), reads
+/// the token file via `s.read`, validates strict `github_pat_` + 1..=255 ASCII alphanumeric/`_`
+/// (after optional trailing `\r\n`/`\n` trim), fails closed with `stage_token_unreadable`
+/// (`detail: {"reason": "read"|"form"}`) if unreadable or malformed (never falling back to
+/// `$HOME/.config/gh`), and invokes `s.call_env("gh", args, input, ms, &[("GH_TOKEN", &token)])`.
+/// When `repository` is unmapped in `stage_tokens`, delegates via `s.call_env("gh", ..., &[])`
+/// (which inherits any ambient `GH_TOKEN` on `Host` and delegates to `call` on default fakes).
+/// Valid JSON `stdout` is returned intact without truncation or redaction.
+pub(crate) fn call_gh(
+    s: &mut impl System,
+    policy: &Value,
+    repository: Option<&str>,
+    args: &[String],
+    input: &Value,
+    ms: u64,
+) -> Answer {
+    let mapped = repository.and_then(|repo| {
+        policy
+            .pointer("/units/github/stage_tokens")
+            .and_then(Value::as_object)
+            .and_then(|m| crate::unit::object::member_of(m, repo))
+            .map(|(_, v)| v)
+    });
+    let Some(entry) = mapped else {
+        return s.call_env("gh", args, input, ms, &[]);
+    };
+    let unreadable = |reason: &str| {
+        Err(fail(
+            "stage_token_unreadable",
+            "stage_token",
+            json!({"reason": reason}),
+        ))
+    };
+    let Some(path) = entry.as_str().filter(|p| !p.is_empty()) else {
+        return unreadable("read");
+    };
+    let Ok(bytes) = s.read(path) else {
+        return unreadable("read");
+    };
+    let text = match bytes.strip_suffix(b"\n") {
+        Some(t) => t.strip_suffix(b"\r").unwrap_or(t),
+        None => &bytes[..],
+    };
+    let rest = text.strip_prefix(STAGE_TOKEN_PREFIX.as_bytes());
+    let ok = rest.is_some_and(|r| {
+        (1..=255).contains(&r.len()) && r.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')
+    });
+    if !ok {
+        return unreadable("form");
+    }
+    let token = String::from_utf8_lossy(text).into_owned();
+    s.call_env("gh", args, input, ms, &[("GH_TOKEN", &token)])
+}
+
+/// A failed reading: `Fatal(cause)` when waiting cannot make it pass, `Transient` when it can,
+/// and `Token(failure)` when `stage_tokens` failed closed.
+enum Unread {
+    Transient,
+    Fatal(&'static str),
+    Token(Failure),
+}
 /// One GraphQL read of the pull request.
 fn graphql(
     s: &mut impl System,
+    policy: &Value,
     q: &Request,
     query: &str,
     after: Option<&str>,
 ) -> Result<Value, Unread> {
-    let (owner, name) = q.repository.split_once('/').ok_or(None)?;
+    let (owner, name) = q.repository.split_once('/').ok_or(Unread::Transient)?;
     // `-f`: the owner and the name stay strings (a repository named `123` or `true`).
     let (owner, name, n) = (
         format!("owner={owner}"),
@@ -120,24 +194,32 @@ fn graphql(
         a.extend(args(&["-f", &format!("after={c}")]));
     }
     a.extend(args(&["-f", &format!("query={query}")]));
-    let Ok(reply) = s.call("gh", &a, &Value::Null, 60_000) else {
-        let started = s
-            .call("gh", &args(&["--version"]), &Value::Null, 10_000)
-            .is_ok();
-        return Err((!started).then_some("gh_not_started"));
+    let reply = match call_gh(s, policy, Some(&q.repository), &a, &Value::Null, 60_000) {
+        Ok(reply) => reply,
+        Err(f) if f.code == "stage_token_unreadable" => return Err(Unread::Token(f)),
+        Err(_) => {
+            let started = s
+                .call("gh", &args(&["--version"]), &Value::Null, 10_000)
+                .is_ok();
+            return Err(if started {
+                Unread::Transient
+            } else {
+                Unread::Fatal("gh_not_started")
+            });
+        }
     };
     let v: Value = serde_json::from_slice(&reply.stdout).unwrap_or(Value::Null);
     let errors = v["errors"].as_array().into_iter().flatten();
     if errors.into_iter().any(|e| e["type"] == "NOT_FOUND") {
-        return Err(Some("not_found"));
+        return Err(Unread::Fatal("not_found"));
     }
     // `gh` exits 4 with this text when it has no login.
     if !reply.success && String::from_utf8_lossy(&reply.bytes).contains("gh auth login") {
-        return Err(Some("no_login"));
+        return Err(Unread::Fatal("no_login"));
     }
     match v.pointer("/data/repository/pullRequest") {
         Some(pr) if reply.success && pr.is_object() => Ok(pr.clone()),
-        _ => Err(None),
+        _ => Err(Unread::Transient),
     }
 }
 /// A login as the REST API spells it: a bot's carries `[bot]`, so a user cannot pass for one.
@@ -213,9 +295,12 @@ pub(crate) fn latest_per_name(entries: Vec<Value>) -> Vec<Value> {
         })
         .collect()
 }
-fn view(s: &mut impl System, q: &Request) -> Result<View, Unread> {
-    let pr = graphql(s, q, VIEW, None)?;
-    let head = pr["headRefOid"].as_str().ok_or(None)?.to_owned();
+fn view(s: &mut impl System, policy: &Value, q: &Request) -> Result<View, Unread> {
+    let pr = graphql(s, policy, q, VIEW, None)?;
+    let head = pr["headRefOid"]
+        .as_str()
+        .ok_or(Unread::Transient)?
+        .to_owned();
     let mut commit = pr["commits"]["nodes"][0]["commit"].clone();
     let mut checks = vec![];
     // A rollup of another commit is no reading of the head: its checks wait. Every page of the
@@ -259,14 +344,17 @@ fn view(s: &mut impl System, q: &Request) -> Result<View, Unread> {
             break;
         }
         // More entries and no cursor to read them with: no reading.
-        let cursor = contexts["pageInfo"]["endCursor"].as_str().ok_or(None)?;
+        let cursor = contexts["pageInfo"]["endCursor"]
+            .as_str()
+            .ok_or(Unread::Transient)?;
         pages += 1;
         if pages == 50 {
-            return Err(None);
+            return Err(Unread::Transient);
         }
-        commit = graphql(s, q, VIEW, Some(cursor))?["commits"]["nodes"][0]["commit"].clone();
+        commit =
+            graphql(s, policy, q, VIEW, Some(cursor))?["commits"]["nodes"][0]["commit"].clone();
         if commit["oid"] != head.as_str() {
-            return Err(None);
+            return Err(Unread::Transient);
         }
     }
     let checks = latest_per_name(checks);
@@ -288,8 +376,8 @@ fn view(s: &mut impl System, q: &Request) -> Result<View, Unread> {
         }
     }
     Ok(View {
-        state: pr["state"].as_str().ok_or(None)?.to_owned(),
-        draft: pr["isDraft"].as_bool().ok_or(None)?,
+        state: pr["state"].as_str().ok_or(Unread::Transient)?.to_owned(),
+        draft: pr["isDraft"].as_bool().ok_or(Unread::Transient)?,
         head,
         checks,
         marker,
@@ -299,11 +387,18 @@ fn view(s: &mut impl System, q: &Request) -> Result<View, Unread> {
 /// is the reviewer's and was made on `head` (`originalCommit`: the commit the comment was made on,
 /// where `commit` follows it to a later head); both `null` when a page could not be read, and the
 /// number also without a reviewer's login.
-fn threads(s: &mut impl System, q: &Request, head: &str) -> (Value, Value) {
+fn threads(
+    s: &mut impl System,
+    policy: &Value,
+    q: &Request,
+    head: &str,
+) -> Result<(Value, Value), Failure> {
     let (mut list, mut after, mut on_head) = (vec![], None::<String>, 0);
     for _ in 0..50 {
-        let Ok(pr) = graphql(s, q, THREADS, after.as_deref()) else {
-            return (Value::Null, Value::Null);
+        let pr = match graphql(s, policy, q, THREADS, after.as_deref()) {
+            Ok(pr) => pr,
+            Err(Unread::Token(f)) => return Err(f),
+            Err(_) => return Ok((Value::Null, Value::Null)),
         };
         let page = &pr["reviewThreads"];
         for t in page["nodes"].as_array().into_iter().flatten() {
@@ -327,57 +422,81 @@ fn threads(s: &mut impl System, q: &Request, head: &str) -> (Value, Value) {
         match page["pageInfo"]["endCursor"].as_str() {
             Some(c) if page["pageInfo"]["hasNextPage"] == true => after = Some(c.to_owned()),
             _ => {
-                return (
+                return Ok((
                     json!(list),
                     q.login.as_ref().map_or(Value::Null, |_| json!(on_head)),
-                );
+                ));
             }
         }
     }
-    (Value::Null, Value::Null)
+    Ok((Value::Null, Value::Null))
 }
-fn ready(s: &mut impl System, q: &Request, undo: bool) -> bool {
+fn ready(s: &mut impl System, policy: &Value, q: &Request, undo: bool) -> Result<bool, Failure> {
     let mut a = args(&["pr", "ready", &q.number.to_string(), "-R", &q.repository]);
     if undo {
         a.push("--undo".to_owned());
     }
-    s.call("gh", &a, &Value::Null, 60_000)
-        .is_ok_and(|r| r.success)
+    match call_gh(s, policy, Some(&q.repository), &a, &Value::Null, 60_000) {
+        Ok(r) => Ok(r.success),
+        Err(f) if f.code == "stage_token_unreadable" => Err(f),
+        Err(_) => Ok(false),
+    }
 }
 /// The numeric workflow run id of a GitHub Actions run URL (`.../actions/runs/<id>[/...]`).
-fn workflow_run_id(url: &str) -> Option<&str> {
+pub(crate) fn workflow_run_id(url: &str) -> Option<&str> {
     let rest = url.split_once("/actions/runs/")?.1;
     let id = rest.split(['/', '?', '#']).next()?;
     (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())).then_some(id)
 }
 /// Inspects the jobs of a failed workflow run via GitHub REST API: returns `Some(run_id)` when
 /// the required check's job has `steps: []` (runner outage / billing cap — never started).
-fn job_not_started(s: &mut impl System, q: &Request, check: &Value) -> Option<String> {
+fn job_not_started(
+    s: &mut impl System,
+    policy: &Value,
+    q: &Request,
+    check: &Value,
+) -> Result<Option<String>, Failure> {
     if check["state"] != "FAILURE" {
-        return None;
+        return Ok(None);
     }
-    let name = check["name"].as_str()?;
-    let run_id = check["run"].as_str().and_then(workflow_run_id)?;
+    let Some(name) = check["name"].as_str() else {
+        return Ok(None);
+    };
+    let Some(run_id) = check["run"].as_str().and_then(workflow_run_id) else {
+        return Ok(None);
+    };
     let path = format!(
         "repos/{}/actions/runs/{run_id}/jobs?per_page=100",
         q.repository
     );
-    let reply = s
-        .call("gh", &args(&["api", &path]), &Value::Null, 60_000)
-        .ok()?;
+    let reply = match call_gh(
+        s,
+        policy,
+        Some(&q.repository),
+        &args(&["api", &path]),
+        &Value::Null,
+        60_000,
+    ) {
+        Ok(r) => r,
+        Err(f) if f.code == "stage_token_unreadable" => return Err(f),
+        Err(_) => return Ok(None),
+    };
     if !reply.success {
-        return None;
+        return Ok(None);
     }
-    let v: Value = serde_json::from_slice(&reply.stdout).ok()?;
-    let jobs = v["jobs"].as_array()?;
-    let job = jobs
-        .iter()
-        .rev()
-        .find(|j| j["name"].as_str() == Some(name))?;
-    job["steps"]
+    let Ok(v) = serde_json::from_slice::<Value>(&reply.stdout) else {
+        return Ok(None);
+    };
+    let Some(jobs) = v["jobs"].as_array() else {
+        return Ok(None);
+    };
+    let Some(job) = jobs.iter().rev().find(|j| j["name"].as_str() == Some(name)) else {
+        return Ok(None);
+    };
+    Ok(job["steps"]
         .as_array()
         .is_some_and(Vec::is_empty)
-        .then(|| run_id.to_owned())
+        .then(|| run_id.to_owned()))
 }
 /// The exit code of each end.
 fn status(end: &str) -> u8 {
@@ -392,6 +511,7 @@ fn status(end: &str) -> u8 {
 /// `head_moved`, `check_failed`, `check_not_started`, `check_timeout`, `ready_failed`, `github_unreadable`.
 pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
     let q = request(r)?;
+    let policy = policy_of(s);
     let mut a = json!({"end": null, "repository": q.repository, "pull_request": q.number,
         "head": null, "marked_ready": false, "checks": [],
         "autoreview": {"login": q.login, "state": if q.login.is_some() { "waiting" } else { "off" },
@@ -400,15 +520,20 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
     // The head GitHub reported at the first reading; a caller's `head` is only compared with it.
     let (mut head, mut reviewing) = (None::<String>, false);
     let end = loop {
-        let v = match view(s, &q) {
+        let v = match view(s, &policy, &q) {
             Ok(v) => v,
+            Err(Unread::Token(f)) => return Err(f),
             // A cause that cannot pass, at the first reading, ends at once.
-            Err(Some(cause)) if head.is_none() => {
+            Err(Unread::Fatal(cause)) if head.is_none() => {
                 a["unreadable"] = json!(cause);
                 break "github_unreadable";
             }
-            Err(cause) if s.now() >= deadline => {
-                a["unreadable"] = json!(cause.unwrap_or("no_answer"));
+            Err(Unread::Fatal(cause)) if s.now() >= deadline => {
+                a["unreadable"] = json!(cause);
+                break "github_unreadable";
+            }
+            Err(Unread::Transient) if s.now() >= deadline => {
+                a["unreadable"] = json!("no_answer");
                 break "github_unreadable";
             }
             Err(_) => {
@@ -433,7 +558,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
         }
         if v.draft && a["marked_ready"] == false {
             // Mark a draft pull request ready once so the hosting service runs the required check.
-            if !ready(s, &q, false) {
+            if !ready(s, &policy, &q, false)? {
                 break "ready_failed";
             }
             a["marked_ready"] = json!(true);
@@ -449,7 +574,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
         let bad = judged.iter().find(|c| c["state"] != "SUCCESS" && !waits(c));
         if let Some(c) = bad {
             a["failed_check"] = (*c).clone();
-            if let Some(run_id) = job_not_started(s, &q, c) {
+            if let Some(run_id) = job_not_started(s, &policy, &q, c)? {
                 a["run_id"] = json!(run_id);
                 break "check_not_started";
             }
@@ -470,17 +595,17 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
             // A push to a ready pull request is not reviewed: when the summary names another
             // commit, draft and ready once, unless this gate's own ready mark asked for a review.
             if v.marker["commit_sha"] != v.head.as_str() && a["marked_ready"] == false {
-                if !ready(s, &q, true) {
+                if !ready(s, &policy, &q, true)? {
                     break "ready_failed";
                 }
                 // After the draft mark, ready is tried three times before the answer says so.
-                let mut back = ready(s, &q, false);
+                let mut back = ready(s, &policy, &q, false)?;
                 for _ in 0..2 {
                     if back {
                         break;
                     }
                     s.pause(POLL);
-                    back = ready(s, &q, false);
+                    back = ready(s, &policy, &q, false)?;
                 }
                 if !back {
                     a["left_draft"] = json!(true);
@@ -505,7 +630,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
     };
     a["end"] = json!(end);
     (a["threads"], a["autoreview"]["threads_on_head"]) = match &head {
-        Some(head) if end != "github_unreadable" => threads(s, &q, head),
+        Some(head) if end != "github_unreadable" => threads(s, &policy, &q, head)?,
         _ => (Value::Null, Value::Null),
     };
     Ok((a, status(end)))
@@ -537,4 +662,174 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
         writeln!(std::io::stderr(), "{line}")
     };
     ExitCode::from(if written.is_err() { 4 } else { code })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{call_gh, workflow_run_id};
+    use crate::host::{Answer, Reply, System};
+    use serde_json::{Value, json};
+    use std::collections::BTreeMap;
+
+    type EnvCall = (String, Vec<String>, Value, Vec<(String, String)>);
+
+    #[derive(Default)]
+    struct Fake {
+        files: BTreeMap<String, Vec<u8>>,
+        calls: Vec<EnvCall>,
+        reply_stdout: Vec<u8>,
+    }
+    impl System for Fake {
+        fn call(&mut self, program: &str, args: &[String], input: &Value, _ms: u64) -> Answer {
+            self.calls
+                .push((program.into(), args.to_vec(), input.clone(), vec![]));
+            Ok(Reply {
+                success: true,
+                exit: Some(0),
+                bytes: self.reply_stdout.clone(),
+                stdout: self.reply_stdout.clone(),
+            })
+        }
+        fn call_env(
+            &mut self,
+            program: &str,
+            args: &[String],
+            input: &Value,
+            _ms: u64,
+            env: &[(&str, &str)],
+        ) -> Answer {
+            self.calls.push((
+                program.into(),
+                args.to_vec(),
+                input.clone(),
+                env.iter()
+                    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                    .collect(),
+            ));
+            Ok(Reply {
+                success: true,
+                exit: Some(0),
+                bytes: self.reply_stdout.clone(),
+                stdout: self.reply_stdout.clone(),
+            })
+        }
+        fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
+            self.files
+                .get(path)
+                .cloned()
+                .ok_or_else(|| std::io::ErrorKind::NotFound.into())
+        }
+    }
+
+    #[test]
+    fn workflow_run_id_extracts_numeric_id() {
+        assert_eq!(
+            workflow_run_id("https://github.com/o/r/actions/runs/123456/job/789"),
+            Some("123456")
+        );
+        assert_eq!(
+            workflow_run_id("https://github.com/o/r/actions/runs/99?foo=1"),
+            Some("99")
+        );
+        assert_eq!(
+            workflow_run_id("https://github.com/o/r/actions/runs/abc"),
+            None
+        );
+        assert_eq!(workflow_run_id("https://example.invalid/1"), None);
+    }
+
+    #[test]
+    fn call_gh_injects_stage_token_and_fails_closed() {
+        let valid = format!("github_pat_{}", "a".repeat(30));
+        let token_path = "/secrets/repo.token";
+        let policy = json!({
+            "units": {
+                "github": {
+                    "stage_tokens": {
+                        "owner/repo": token_path
+                    }
+                }
+            }
+        });
+        let big_json = format!(r#"{{"ok":true,"pad":"{}"}}"#, "x".repeat(300));
+        let mut s = Fake {
+            files: BTreeMap::from([(token_path.into(), format!("{valid}\r\n").into_bytes())]),
+            calls: vec![],
+            reply_stdout: big_json.as_bytes().to_vec(),
+        };
+        let argv = vec!["api".into(), "repos/owner/repo".into()];
+        let reply = call_gh(
+            &mut s,
+            &policy,
+            Some("owner/repo"),
+            &argv,
+            &Value::Null,
+            30_000,
+        )
+        .expect("mapped valid token");
+        assert_eq!(reply.stdout, big_json.as_bytes());
+        assert_eq!(s.calls.len(), 1);
+        assert_eq!(s.calls[0].0, "gh");
+        assert_eq!(s.calls[0].1, argv);
+        assert_eq!(s.calls[0].3, vec![("GH_TOKEN".into(), valid.clone())]);
+
+        // Unreadable token file fails closed with reason "read" and zero gh calls.
+        let mut s_missing = Fake::default();
+        let err = call_gh(
+            &mut s_missing,
+            &policy,
+            Some("owner/repo"),
+            &argv,
+            &Value::Null,
+            30_000,
+        )
+        .err()
+        .expect("missing token must fail");
+        assert_eq!(err.code, "stage_token_unreadable");
+        assert_eq!(err.detail, json!({"reason": "read"}));
+        assert!(s_missing.calls.is_empty());
+
+        // Malformed tokens (including gh[opsur]_ login tokens) fail closed with reason "form".
+        let bad_login = format!("ghp_{}", "c".repeat(36));
+        let bad_long = format!("github_pat_{}", "a".repeat(256));
+        for bad in [
+            bad_login.as_str(),
+            "",
+            "github_pat_",
+            "github_pat_a-b",
+            bad_long.as_str(),
+        ] {
+            let mut s_bad = Fake {
+                files: BTreeMap::from([(token_path.into(), format!("{bad}\n").into_bytes())]),
+                ..Default::default()
+            };
+            let err = call_gh(
+                &mut s_bad,
+                &policy,
+                Some("owner/repo"),
+                &argv,
+                &Value::Null,
+                30_000,
+            )
+            .err()
+            .expect("malformed token must fail");
+            assert_eq!(err.code, "stage_token_unreadable", "{bad}");
+            assert_eq!(err.detail, json!({"reason": "form"}), "{bad}");
+            assert!(s_bad.calls.is_empty());
+        }
+
+        // Unmapped repository delegates with empty env.
+        let mut s_unmapped = Fake::default();
+        call_gh(
+            &mut s_unmapped,
+            &policy,
+            Some("owner/other"),
+            &argv,
+            &Value::Null,
+            30_000,
+        )
+        .expect("unmapped delegates");
+        assert_eq!(s_unmapped.calls.len(), 1);
+        assert!(s_unmapped.calls[0].3.is_empty());
+    }
 }

@@ -168,8 +168,11 @@ pub(crate) fn apply(
     Ok(v)
 }
 pub(crate) fn pr(s: &mut impl System, repository: &str, number: &Value) -> Result<Value, Failure> {
-    let reply = s.call(
-        "gh",
+    let policy = policy_of(s);
+    let reply = crate::gate::call_gh(
+        s,
+        &policy,
+        Some(repository),
         &args(&[
             "pr",
             "view",
@@ -1264,30 +1267,43 @@ fn dependabot_commit(c: &Value) -> bool {
         && c["committer"]["login"] == "web-flow"
         && c["commit"]["verification"]["verified"] == true
 }
-/// Every commit of the pull request, over its pages: at most `DEPENDABOT_COMMITS`, else `None`.
-fn pull_commits(s: &mut impl System, repository: &str, number: u64) -> Option<Vec<Value>> {
+/// Every commit of the pull request, over its pages: at most `DEPENDABOT_COMMITS`, else `Ok(None)`.
+fn pull_commits(
+    s: &mut impl System,
+    policy: &Value,
+    repository: &str,
+    number: u64,
+) -> Result<Option<Vec<Value>>, Failure> {
     let mut all: Vec<Value> = vec![];
     for page in 1..=(DEPENDABOT_COMMITS / DEPENDABOT_PAGE + 1) {
         let url = format!(
             "repos/{repository}/pulls/{number}/commits?per_page={DEPENDABOT_PAGE}&page={page}"
         );
-        let reply = s
-            .call("gh", &args(&["api", &url]), &Value::Null, 30_000)
-            .ok()
-            .filter(|r| r.success)?;
-        let Value::Array(got) = serde_json::from_slice(&reply.bytes).ok()? else {
-            return None;
+        let reply = match crate::gate::call_gh(
+            s,
+            policy,
+            Some(repository),
+            &args(&["api", &url]),
+            &Value::Null,
+            30_000,
+        ) {
+            Ok(r) if r.success => r,
+            Err(f) if f.code == "stage_token_unreadable" => return Err(f),
+            _ => return Ok(None),
+        };
+        let Ok(Value::Array(got)) = serde_json::from_slice(&reply.bytes) else {
+            return Ok(None);
         };
         let last = got.len() < DEPENDABOT_PAGE;
         all.extend(got);
         if all.len() > DEPENDABOT_COMMITS {
-            return None;
+            return Ok(None);
         }
         if last {
-            return Some(all);
+            return Ok(Some(all));
         }
     }
-    None
+    Ok(None)
 }
 /// The admission of `author_family` `dependabot` and its `dependency-changes.md` (`specs/ap/review.md` R9):
 /// the path and SHA-256 of the file, written beside the prompt before the reviewer starts and named in the prompt.
@@ -1307,25 +1323,28 @@ fn dependabot(s: &mut impl System, r: &Value) -> Result<(String, String), Failur
     require!(dir.starts_with(s.work_root())
         && !dir.components().any(|c| matches!(c, Component::ParentDir)) => "invalid_input", "task_dir");
 
+    let policy = policy_of(s);
     // The pull request: open, not from a fork, at the head.
-    let reply = s
-        .call(
-            "gh",
-            &args(&[
-                "pr",
-                "view",
-                &number.to_string(),
-                "--repo",
-                repository,
-                "--json",
-                "state,baseRefName,headRefOid,isCrossRepository",
-            ]),
-            &Value::Null,
-            30_000,
-        )
-        .ok()
-        .filter(|r| r.success)
-        .ok_or_else(|| not_dependabot("pull_request_unreadable"))?;
+    let reply = match crate::gate::call_gh(
+        s,
+        &policy,
+        Some(repository),
+        &args(&[
+            "pr",
+            "view",
+            &number.to_string(),
+            "--repo",
+            repository,
+            "--json",
+            "state,baseRefName,headRefOid,isCrossRepository",
+        ]),
+        &Value::Null,
+        30_000,
+    ) {
+        Ok(r) if r.success => r,
+        Err(f) if f.code == "stage_token_unreadable" => return Err(f),
+        _ => return Err(not_dependabot("pull_request_unreadable")),
+    };
     let p: Value = serde_json::from_slice(&reply.bytes)
         .map_err(|_| not_dependabot("pull_request_unreadable"))?;
     require!(p["state"] == "OPEN" && p["isCrossRepository"] == false => "author_not_dependabot", "author_family");
@@ -1333,7 +1352,7 @@ fn dependabot(s: &mut impl System, r: &Value) -> Result<(String, String), Failur
         return Err(fail("review_head_differs", "head", p["headRefOid"].clone()));
     }
     // Every commit: the account's id and type (not its login), signed by the service.
-    let commits = pull_commits(s, repository, number)
+    let commits = pull_commits(s, &policy, repository, number)?
         .ok_or_else(|| not_dependabot("commits_unreadable_or_too_many"))?;
     require!(!commits.is_empty() && commits.iter().all(dependabot_commit)
         && commits.last().is_some_and(|c| c["sha"] == head) => "author_not_dependabot", "author_family");
@@ -1706,6 +1725,25 @@ pub(crate) fn git(
 /// The fixed script of the App's RS256 signature: the signing input and the key's path are its
 /// arguments, never part of its text (`specs/ap/unit-run.md` R42).
 pub(crate) const SIGN: &str = r#"printf %s "$1" | openssl dgst -sha256 -sign "$2" -binary"#;
+/// Fixed shell script for App JWT GET calls (`specs/ap/unit-run.md` R42): writes Authorization
+/// and Accept headers from `AP_APP_JWT` to fd 3 and invokes `curl` with `-K /dev/fd/3` so zero
+/// JWT bytes appear in process `argv`.
+pub(crate) const APP_CURL_GET: &str = "\
+exec 3<<EOF
+header = \"Authorization: Bearer $AP_APP_JWT\"
+header = \"Accept: application/vnd.github+json\"
+EOF
+exec curl -sS --fail-with-body -K /dev/fd/3 \"$1\"";
+/// Fixed shell script for App JWT POST calls (`specs/ap/unit-run.md` R42): writes headers from
+/// `AP_APP_JWT` to fd 3 and invokes `curl` with `-K /dev/fd/3` while reading the JSON request body
+/// from stdin fd 0 (`--data-binary @-`), with zero JWT bytes in process `argv`.
+pub(crate) const APP_CURL_POST: &str = "\
+exec 3<<EOF
+header = \"Authorization: Bearer $AP_APP_JWT\"
+header = \"Accept: application/vnd.github+json\"
+header = \"Content-Type: application/json\"
+EOF
+exec curl -sS --fail-with-body -K /dev/fd/3 -X POST --data-binary @- \"$1\"";
 /// Base64url without padding.
 fn b64url(bytes: &[u8]) -> String {
     const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -1719,7 +1757,7 @@ fn b64url(bytes: &[u8]) -> String {
     }
     out
 }
-/// The Lead's App for a status on `repository` (R42): `None` (the one call of before) with no policy
+/// The Lead's App for a status on `repository` (R42): `None` (the fallback call) with no policy
 /// file, no JSON object, no `units.github.lead_app`, or a `stage_tokens` that does not name the
 /// repository, whose authors hold the host's login.
 fn lead_app(s: &impl System, repository: &str) -> Result<Option<(u64, String)>, Failure> {
@@ -1744,15 +1782,24 @@ fn lead_app(s: &impl System, repository: &str) -> Result<Option<(u64, String)>, 
 fn app_failed(field: &str, reply: &[u8]) -> Failure {
     fail("process_failed", field, json!(crate::unit::redact(reply)))
 }
-/// One `gh` call of the App within 30 seconds: the member `member` of its answer, or `Err` with the
-/// redacted reply of a failed call, or the member's name alone (no byte of the answer) (R42).
+/// One App JWT API call within 30 seconds via fd-3 curl (`AP_APP_JWT` in env, zero JWT bytes in
+/// `argv`): returns `member` of its JSON answer, or `Err` with the redacted reply of a failed
+/// call, or the step word (`installation` or `access_tokens`) alone on a missing member (R42).
 fn app_call(
     s: &mut impl System,
-    words: &[&str],
+    script: &str,
+    url: &str,
+    jwt: &str,
     input: &Value,
     member: &str,
 ) -> Result<Value, Failure> {
-    let reply = s.call("gh", &args(words), input, 30_000);
+    let reply = s.call_env(
+        "sh",
+        &args(&["-c", script, "sh", url]),
+        input,
+        30_000,
+        &[("AP_APP_JWT", jwt)],
+    );
     let reply = reply.map_err(|_| app_failed("gh", b""))?;
     if !reply.success {
         return Err(app_failed("gh", &reply.bytes));
@@ -1793,24 +1840,23 @@ fn installation_token(
         Ok(r) => return Err(app_failed("openssl", &r.bytes)),
         Err(_) => return Err(app_failed("openssl", b"")),
     };
-    let bearer = format!("Authorization: Bearer {input}.{}", b64url(&signature));
-    let path = format!("repos/{repository}/installation");
-    let found = app_call(s, &["api", "-H", &bearer, &path], &Value::Null, "id")?;
+    let jwt = format!("{input}.{}", b64url(&signature));
+    let url = format!("https://api.github.com/repos/{repository}/installation");
+    let found = app_call(s, APP_CURL_GET, &url, &jwt, &Value::Null, "id")?;
     let installation = found.as_u64().filter(|n| *n > 0);
     let installation =
         installation.ok_or_else(|| fail("process_failed", "gh", json!("installation")))?;
     let name = repository.split_once('/').map_or(repository, |(_, n)| n);
     let body = json!({"repositories": [name], "permissions": {"statuses": "write"}});
-    let path = format!("app/installations/{installation}/access_tokens");
-    let words = [
-        "api", "--method", "POST", "-H", &bearer, &path, "--input", "-",
-    ];
-    let token = app_call(s, &words, &body, "token")?;
+    let url = format!("https://api.github.com/app/installations/{installation}/access_tokens");
+    let token = app_call(s, APP_CURL_POST, &url, &jwt, &body, "token")?;
     let token = token.as_str().filter(|t| !t.is_empty()).map(str::to_owned);
     token.ok_or_else(|| fail("process_failed", "gh", json!("access_tokens")))
 }
-/// The status `lead-review` on a head: as the Lead's App where the policy names it and a stage token
-/// of the repository, else the one call of before with the host's login (`specs/ap/unit-run.md` R42).
+/// The status `lead-review` on a head: `units.github.lead_app` takes priority over `stage_tokens`
+/// when `lead_app` is configured and `stage_tokens` names `repository` (minting a fresh
+/// installation token via fd-3 curl and passing it via `GH_TOKEN` in `call_env`, zero token bytes
+/// in `argv`); otherwise falls back through `gate::call_gh` (`specs/ap/unit-run.md` R42).
 pub(crate) fn post(
     s: &mut impl System,
     f: &Value,
@@ -1819,12 +1865,8 @@ pub(crate) fn post(
 ) -> Result<(), Failure> {
     require!(description.len() <= 140 => "invalid_input", "description");
     let (repository, head) = (text(f, "repository")?, text(f, "head")?);
-    let mut words = args(&["api"]);
-    if let Some((id, key)) = lead_app(s, repository)? {
-        let token = installation_token(s, repository, (id, &key))?;
-        words.extend(args(&["-H", &format!("Authorization: Bearer {token}")]));
-    }
-    words.extend(args(&[
+    let words = args(&[
+        "api",
         "--method",
         "POST",
         &format!("repos/{repository}/statuses/{head}"),
@@ -1834,8 +1876,14 @@ pub(crate) fn post(
         "context=lead-review",
         "-f",
         &format!("description={description}"),
-    ]));
-    let reply = s.call("gh", &words, &Value::Null, 30_000)?;
+    ]);
+    let reply = if let Some((id, key)) = lead_app(s, repository)? {
+        let token = installation_token(s, repository, (id, &key))?;
+        s.call_env("gh", &words, &Value::Null, 30_000, &[("GH_TOKEN", &token)])?
+    } else {
+        let policy = policy_of(s);
+        crate::gate::call_gh(s, &policy, Some(repository), &words, &Value::Null, 30_000)?
+    };
     // A call that failed says why in its reply: redacted here, so every caller gets it redacted.
     match reply.success {
         true => Ok(()),

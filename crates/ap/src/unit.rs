@@ -129,20 +129,30 @@ fn names_head(line: Option<&str>, head: &str) -> bool {
 const REPLY: usize = 200;
 /// What replaces a credential in a reply.
 const REDACTED: &str = "<redacted>";
-/// The text of a failed `gh` call as a detail may hold it: every token, password of a URL, `…TOKEN=`
-/// value and value after `token` or `Bearer` replaced by `<redacted>`, then its last 200 bytes cut
-/// at a character boundary. The one redaction of every `gh` reply that reaches a detail.
-pub(crate) fn redact(bytes: &[u8]) -> String {
+/// All redaction matchers shared by `redact_full` and `redact`.
+const MATCHERS: [Matcher; 6] = [
+    gh_token,
+    github_pat,
+    jwt,
+    url_password,
+    token_variable,
+    token_value,
+];
+/// Redacts every token (`gh[opsur]_`, `github_pat_`), RS256 JWT, URL password, `…TOKEN=` value
+/// and value after `token` or `Bearer` with `<redacted>`, without 200-byte truncation.
+pub(crate) fn redact_full(bytes: &[u8]) -> String {
     let mut t = String::from_utf8_lossy(bytes).into_owned();
-    for find in [
-        gh_token,
-        github_pat,
-        url_password,
-        token_variable,
-        token_value,
-    ] {
+    for find in MATCHERS {
         t = replaced(&t, find);
     }
+    t
+}
+/// The text of a failed `gh` call as a detail may hold it: every token, JWT, password of a URL,
+/// `…TOKEN=` value and value after `token` or `Bearer` replaced by `<redacted>`, then its last
+/// 200 bytes cut at a character boundary. The one redaction of every `gh` reply that reaches a
+/// detail.
+pub(crate) fn redact(bytes: &[u8]) -> String {
+    let t = redact_full(bytes);
     let mut from = t.len().saturating_sub(REPLY);
     while !t.is_char_boundary(from) {
         from += 1;
@@ -196,6 +206,22 @@ fn github_pat(b: &[u8], i: usize) -> Option<(usize, usize)> {
     const P: &[u8] = b"github_pat_";
     let at = b.get(i..)?.starts_with(P).then_some(i + P.len())?;
     let end = some(b, at, |c| c.is_ascii_alphanumeric() || c == b'_')?;
+    Some((i, end))
+}
+/// `eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+`: compact JWS/JWT (e.g. RS256).
+fn jwt(b: &[u8], i: usize) -> Option<(usize, usize)> {
+    const P: &[u8] = b"eyJ";
+    let b64 = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'-';
+    let at = b.get(i..)?.starts_with(P).then_some(i + P.len())?;
+    let dot1 = some(b, at, b64)?;
+    if b.get(dot1) != Some(&b'.') {
+        return None;
+    }
+    let dot2 = some(b, dot1 + 1, b64)?;
+    if b.get(dot2) != Some(&b'.') {
+        return None;
+    }
+    let end = some(b, dot2 + 1, b64)?;
     Some((i, end))
 }
 /// `https?://[^:/@[:space:]]+:[^@[:space:]]+@`: a URL that carries a user and a password.
@@ -316,7 +342,7 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::redact;
+    use super::{redact, redact_full};
 
     /// Every pattern of the redaction, each replaced whole (or, after `token` and `Bearer`, its
     /// value), and the cut to the last 200 bytes at a character boundary.
@@ -357,5 +383,34 @@ mod tests {
             "{cut}"
         );
         assert_eq!(redact(b"\xff ok"), "\u{fffd} ok");
+    }
+
+    #[test]
+    fn redact_full_keeps_full_length_and_scrubs_jwt_and_ghs() {
+        let ghs = format!("ghs_{}", "b".repeat(36));
+        let pat = format!("github_pat_{}", "a".repeat(30));
+        let tok = format!(
+            "eyJ{}.eyJ{}.{}",
+            "h".repeat(12),
+            "p".repeat(16),
+            "s".repeat(20)
+        );
+        let pad = "z".repeat(260);
+        let raw = format!("prefix {pad} {ghs} {pat} {tok} suffix");
+        let full = redact_full(raw.as_bytes());
+        assert!(full.len() > 200, "{full}");
+        assert_eq!(
+            full,
+            format!("prefix {pad} <redacted> <redacted> <redacted> suffix")
+        );
+        for secret in [&ghs, &pat, &tok] {
+            assert!(!full.contains(secret.as_str()));
+            assert!(!redact(raw.as_bytes()).contains(secret.as_str()));
+        }
+        // Two-part or empty-header eyJ is not a JWT.
+        assert_eq!(
+            redact_full(b"eyJabc.def eyJ.eyJb.c"),
+            "eyJabc.def eyJ.eyJb.c"
+        );
     }
 }

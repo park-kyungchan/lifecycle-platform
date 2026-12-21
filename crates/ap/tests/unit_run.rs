@@ -60,6 +60,7 @@ const INSTALLATION: u64 = 77;
 const INSTALLATION_TOKEN: &str = "ghs_InventedInstallation42";
 /// The App id of the tests' policy: invented.
 const APP_ID: u64 = 424_242;
+type EnvCall = (String, Vec<String>, Value, Vec<(String, String)>);
 
 fn oid(kind: &str, key: &str) -> Value {
     json!({"object_type":kind,"namespace":{"instance":"vps://invented","account":"root"},"native_key":key})
@@ -279,8 +280,10 @@ struct F {
     /// The step of the App's status that fails (R42): `openssl`, `installation`, `access_tokens`,
     /// `status`; with `-missing` after it, the answer lacks its member.
     app_fails: Option<&'static str>,
-    /// The `Authorization` header of each status posted, when it had one.
-    status_headers: Vec<Option<String>>,
+    /// The `GH_TOKEN` env value of each status posted via `call_env`, when it had one.
+    status_tokens: Vec<Option<String>>,
+    /// Every `call_env` call: `(program, args, input, env)`.
+    env_calls: Vec<EnvCall>,
     /// The port's wall clock, when the test fixes it.
     wall: Option<SystemTime>,
     /// Monotonic UTC second clock for the in-memory fake store, immune to host clock steps.
@@ -399,7 +402,8 @@ impl F {
             comment_fails: false,
             creates: vec![],
             app_fails: None,
-            status_headers: vec![],
+            status_tokens: vec![],
+            env_calls: vec![],
             wall: None,
             store_epoch: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -1763,48 +1767,8 @@ impl F {
                     false => ok(json!({})),
                 }
             }
-            // The App's installation, its token and a status, by the path the call names (R42).
-            ("api", "--method" | "-H") if !a.iter().any(|w| w == "graphql") => {
-                let path = a
-                    .iter()
-                    .find(|w| w.starts_with("repos/") || w.starts_with("app/"))
-                    .unwrap()
-                    .clone();
-                let header = a.windows(2).find(|w| w[0] == "-H").map(|w| w[1].clone());
-                let fails = |step: &str| self.app_fails == Some(step);
-                let missing = |step: &str| {
-                    self.app_fails
-                        .is_some_and(|f| f == format!("{step}-missing"))
-                };
-                if path.ends_with("/installation") {
-                    return match () {
-                        _ if fails("installation") => said(self.gh_says),
-                        _ if missing("installation") => ok(json!({"message": "invented"})),
-                        _ => ok(json!({"id": INSTALLATION, "app_id": APP_ID})),
-                    };
-                }
-                if path.starts_with("app/installations/") {
-                    return match () {
-                        _ if fails("access_tokens") => said(self.gh_says),
-                        _ if missing("access_tokens") => ok(json!({"token": ""})),
-                        _ => ok(
-                            json!({"token": INSTALLATION_TOKEN, "expires_at": "2099-01-01T00:00:00Z"}),
-                        ),
-                    };
-                }
-                if fails("status") {
-                    return said(self.gh_says);
-                }
-                let head = path.rsplit('/').next().unwrap().to_owned();
-                let field = |k: &str| {
-                    let f = a.iter().find_map(|w| w.strip_prefix(&format!("{k}=")));
-                    f.unwrap().to_owned()
-                };
-                self.statuses
-                    .push((head, field("state"), field("description")));
-                self.status_headers.push(header);
-                ok(json!({}))
-            }
+            // Status POST when called through `call` directly (unmapped fallback).
+            ("api", "--method") if !a.iter().any(|w| w == "graphql") => self.gh_status(a, None),
             ("pr", "ready") => {
                 self.readies.push(a.to_vec());
                 if self.ready_fails {
@@ -1885,6 +1849,73 @@ impl F {
             _ => panic!("unexpected gh call {a:?}"),
         }
     }
+    /// Handles App JWT fd-3 curl calls (`installation` GET and `access_tokens` POST, R42).
+    fn app_curl(&mut self, a: &[String], input: &Value, env: &[(String, String)]) -> Answer {
+        let ok = |v: Value| reply(true, &v);
+        let script = &a[1];
+        let url = &a[3];
+        assert!(script.contains("/dev/fd/3"), "{script}");
+        assert!(script.contains("AP_APP_JWT"), "{script}");
+        let jwt = env
+            .iter()
+            .find(|(k, _)| k == "AP_APP_JWT")
+            .map(|(_, v)| v.as_str())
+            .expect("AP_APP_JWT in env");
+        assert!(
+            !a.iter().any(|w| w.contains(jwt)),
+            "JWT leaked into argv: {a:?}"
+        );
+        let fails = |step: &str| self.app_fails == Some(step);
+        let missing = |step: &str| {
+            self.app_fails
+                .is_some_and(|f| f == format!("{step}-missing"))
+        };
+        if url.ends_with("/installation") {
+            assert!(!script.contains("--data-binary"), "{script}");
+            assert!(input.is_null(), "{input}");
+            return match () {
+                _ if fails("installation") => said(self.gh_says),
+                _ if missing("installation") => ok(json!({"message": "invented"})),
+                _ => ok(json!({"id": INSTALLATION, "app_id": APP_ID})),
+            };
+        }
+        if url.contains("/app/installations/") && url.ends_with("/access_tokens") {
+            assert!(script.contains("--data-binary @-"), "{script}");
+            return match () {
+                _ if fails("access_tokens") => said(self.gh_says),
+                _ if missing("access_tokens") => ok(json!({"token": ""})),
+                _ => ok(json!({"token": INSTALLATION_TOKEN, "expires_at": "2099-01-01T00:00:00Z"})),
+            };
+        }
+        panic!("unexpected app curl url: {url}");
+    }
+    /// Handles `gh api --method POST repos/.../statuses/...` (R42).
+    fn gh_status(&mut self, a: &[String], gh_token: Option<String>) -> Answer {
+        let ok = |v: Value| reply(true, &v);
+        assert!(
+            !a.iter().any(|w| w == "-H"),
+            "status POST must not pass token via -H in argv: {a:?}"
+        );
+        if let Some(tok) = &gh_token {
+            assert!(
+                !a.iter().any(|w| w.contains(tok)),
+                "status POST leaked token in argv: {a:?}"
+            );
+        }
+        if self.app_fails == Some("status") {
+            return said(self.gh_says);
+        }
+        let path = a.iter().find(|w| w.starts_with("repos/")).unwrap().clone();
+        let head = path.rsplit('/').next().unwrap().to_owned();
+        let field = |k: &str| {
+            let f = a.iter().find_map(|w| w.strip_prefix(&format!("{k}=")));
+            f.unwrap().to_owned()
+        };
+        self.statuses
+            .push((head, field("state"), field("description")));
+        self.status_tokens.push(gh_token);
+        ok(json!({}))
+    }
 }
 impl Drop for F {
     fn drop(&mut self) {
@@ -1899,6 +1930,44 @@ impl Drop for F {
     }
 }
 impl System for F {
+    fn call_env(
+        &mut self,
+        program: &str,
+        args: &[String],
+        input: &Value,
+        ms: u64,
+        env: &[(&str, &str)],
+    ) -> Answer {
+        let pairs: Vec<(String, String)> = env
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        self.env_calls
+            .push((program.into(), args.to_vec(), input.clone(), pairs.clone()));
+        if program == "sh"
+            && args.len() == 4
+            && args[0] == "-c"
+            && args[2] == "sh"
+            && args[1].contains("/dev/fd/3")
+        {
+            self.calls
+                .push((program.into(), args.to_vec(), input.clone()));
+            return self.app_curl(args, input, &pairs);
+        }
+        if program == "gh"
+            && args.first().map(String::as_str) == Some("api")
+            && args.iter().any(|w| w.contains("/statuses/"))
+        {
+            let gh_token = pairs
+                .iter()
+                .find(|(k, _)| k == "GH_TOKEN")
+                .map(|(_, v)| v.clone());
+            self.calls
+                .push((program.into(), args.to_vec(), input.clone()));
+            return self.gh_status(args, gh_token);
+        }
+        self.call(program, args, input, ms)
+    }
     fn call(&mut self, program: &str, args: &[String], input: &Value, ms: u64) -> Answer {
         self.calls
             .push((program.into(), args.to_vec(), input.clone()));
@@ -7560,7 +7629,7 @@ fn r41_an_author_of_a_repository_without_a_stage_token_keeps_the_hosts_login() {
         }
         // Decision (4): `ap unit run` posts no `lead-review` status (the train posts it).
         assert!(status_calls(&f).is_empty());
-        assert!(f.status_headers.is_empty());
+        assert!(f.status_tokens.is_empty());
         assert!(!f.calls.iter().any(|c| c.0 == "sh" && c.1[1] == SIGN));
     }
 }
@@ -7708,54 +7777,79 @@ fn r42_the_status_is_posted_as_the_leads_app_with_a_fresh_installation_token() {
     let want = format!(r#"{{"iat":{},"exp":{},"iss":"{APP_ID}"}}"#, w - 60, w + 540);
     assert_eq!(String::from_utf8(unb64url(claims)).unwrap(), want);
     assert!(!input.contains(['=', '+', '/']), "{input}");
-    // (c) The installation, with the JWT: the input, a `.` and the signature.
+    // (c) The installation lookup via fd-3 curl with AP_APP_JWT in env (zero JWT in argv).
     let c = &calls[1];
-    let bearer = c.1[2].clone();
-    let jwt = bearer.strip_prefix("Authorization: Bearer ").unwrap();
+    assert_eq!(c.0, "sh");
+    assert_eq!(c.1.len(), 4, "{c:?}");
+    assert_eq!(c.1[0], "-c");
+    assert!(c.1[1].contains("exec 3<<EOF") && c.1[1].contains("-K /dev/fd/3"));
+    assert!(!c.1[1].contains("--data-binary"));
+    assert_eq!(c.1[2], "sh");
+    assert_eq!(
+        c.1[3],
+        "https://api.github.com/repos/invented/widgets/installation"
+    );
+    assert!(c.2.is_null());
+    let c_env = f
+        .env_calls
+        .iter()
+        .find(|e| {
+            e.0 == "sh"
+                && e.1.get(3).map(String::as_str)
+                    == Some("https://api.github.com/repos/invented/widgets/installation")
+        })
+        .unwrap();
+    let jwt = c_env
+        .3
+        .iter()
+        .find(|(k, _)| k == "AP_APP_JWT")
+        .map(|(_, v)| v.as_str())
+        .unwrap();
     let (signed, signature) = jwt.rsplit_once('.').unwrap();
     assert_eq!(
         (signed, unb64url(signature).as_slice()),
         (input.as_str(), SIGNATURE)
     );
-    assert_eq!(
-        (c.0.as_str(), c.1.clone(), c.2.clone()),
-        (
-            "gh",
-            ["api", "-H", &bearer, "repos/invented/widgets/installation"]
-                .map(str::to_owned)
-                .to_vec(),
-            Value::Null
-        )
-    );
-    // (d) The installation token for this repository and the statuses alone.
+    // (d) The installation token mint via fd-3 curl with AP_APP_JWT in env and JSON body on stdin.
     let d = &calls[2];
-    let path = format!("app/installations/{INSTALLATION}/access_tokens");
-    let words = [
-        "api", "--method", "POST", "-H", &bearer, &path, "--input", "-",
-    ];
+    assert_eq!(d.0, "sh");
+    assert_eq!(d.1.len(), 4, "{d:?}");
+    assert_eq!(d.1[0], "-c");
+    assert!(
+        d.1[1].contains("exec 3<<EOF")
+            && d.1[1].contains("-K /dev/fd/3")
+            && d.1[1].contains("--data-binary @-")
+    );
+    assert_eq!(d.1[2], "sh");
     assert_eq!(
-        (d.0.as_str(), d.1.clone()),
-        ("gh", words.map(str::to_owned).to_vec())
+        d.1[3],
+        format!("https://api.github.com/app/installations/{INSTALLATION}/access_tokens")
     );
     assert_eq!(
         d.2,
         json!({"repositories": ["widgets"], "permissions": {"statuses": "write"}})
     );
-    // (e) The status call of before, with the installation token's header after `api`.
-    let mut words = status_words(&head, "failure", "rejected by the Lead");
-    let header = format!("Authorization: Bearer {INSTALLATION_TOKEN}");
-    words.splice(1..1, ["-H".to_owned(), header.clone()]);
+    let d_env = f
+        .env_calls
+        .iter()
+        .find(|e| e.0 == "sh" && e.1.get(3).map(String::as_str) == Some(d.1[3].as_str()))
+        .unwrap();
+    assert_eq!(d_env.3, vec![("AP_APP_JWT".to_owned(), jwt.to_owned())]);
+    // (e) The status call of before, with GH_TOKEN in call_env and zero `-H` token in argv.
+    let words = status_words(&head, "failure", "rejected by the Lead");
     assert_eq!((calls[3].0.as_str(), &calls[3].1), ("gh", &words));
-    assert_eq!(f.status_headers, [Some(header)]);
-    assert!(!calls[3].1.iter().any(|w| w.contains(jwt)));
-    // The JWT and the installation token are words of (c) to (e) alone, and nowhere else.
-    let with = |t: &str| {
-        let calls = f.calls.iter();
-        calls
+    assert_eq!(f.status_tokens, [Some(INSTALLATION_TOKEN.to_owned())]);
+    // Zero JWT or installation token bytes in ANY process argv or stdin input.
+    let in_argv_or_input = |t: &str| {
+        f.calls
+            .iter()
             .filter(|c| c.1.iter().any(|w| w.contains(t)) || c.2.to_string().contains(t))
             .count()
     };
-    assert_eq!((with(jwt), with(INSTALLATION_TOKEN)), (2, 1));
+    assert_eq!(
+        (in_argv_or_input(jwt), in_argv_or_input(INSTALLATION_TOKEN)),
+        (0, 0)
+    );
     for secret in [jwt, INSTALLATION_TOKEN, token, signature] {
         nowhere(&f, &rej, secret);
     }
@@ -7783,7 +7877,8 @@ fn r42_the_status_is_posted_as_the_leads_app_with_a_fresh_installation_token() {
         assert!(f.statuses.is_empty(), "{step}");
         let failed = f.calls.iter().rposition(|c| match call {
             "sh" => c.0 == "sh" && c.1[1] == SIGN,
-            _ => c.0 == "gh" && c.1.iter().any(|w| w.contains(call)),
+            "/statuses/" => c.0 == "gh" && c.1.iter().any(|w| w.contains(call)),
+            _ => c.0 == "sh" && c.1.iter().any(|w| w.contains(call)),
         });
         let failed = failed.unwrap_or_else(|| panic!("{step}"));
         let later = f.calls[failed + 1..].iter();
@@ -7803,7 +7898,8 @@ fn r42_reject_posts_as_the_app_where_a_stage_token_exists_and_else_as_before() {
     let accepted = |tokens: bool| {
         let mut f = F::new();
         if tokens {
-            f.token("github_pat_InventedStageToken05");
+            let stage_tok = format!("github_pat_{}", "s".repeat(25));
+            f.token(&stage_tok);
         }
         f.set_unit(json!({"class": "contract"}));
         f.steps(&["implement", "accept"]);
@@ -7815,15 +7911,14 @@ fn r42_reject_posts_as_the_app_where_a_stage_token_exists_and_else_as_before() {
         let r = json!({"request_id": id, "reason": "The list shows a widget twice."});
         f.decide("reject", "lead-1", r).unwrap()["lead_review"].clone()
     };
-    // As the App: the signature, the installation, its token, the status with its header.
+    // As the App (lead_app takes priority over stage_tokens): signature, fd-3 curl installation +
+    // access_tokens with AP_APP_JWT in env, status POST with GH_TOKEN in env and zero -H in argv.
     let (mut f, head) = accepted(true);
     assert!(status_calls(&f).is_empty());
     assert_eq!(reject(&mut f, "rj-app"), "failure");
-    let header = format!("Authorization: Bearer {INSTALLATION_TOKEN}");
-    let mut words = status_words(&head, "failure", "rejected by the Lead");
-    words.splice(1..1, ["-H".to_owned(), header.clone()]);
+    let words = status_words(&head, "failure", "rejected by the Lead");
     assert_eq!(status_calls(&f), [words]);
-    assert_eq!(f.status_headers, [Some(header)]);
+    assert_eq!(f.status_tokens, [Some(INSTALLATION_TOKEN.to_owned())]);
     assert_eq!(
         f.calls
             .iter()
@@ -7849,7 +7944,7 @@ fn r42_reject_posts_as_the_app_where_a_stage_token_exists_and_else_as_before() {
         assert_eq!(reject(&mut f, &format!("rj-{policy}")), "failure");
         let words = status_words(&head, "failure", "rejected by the Lead");
         assert_eq!(status_calls(&f), [words], "{policy}");
-        assert_eq!(f.status_headers, [None]);
+        assert_eq!(f.status_tokens, [None]);
         assert!(!f.calls.iter().any(|c| c.0 == "sh" && c.1[1] == SIGN));
     }
 }
