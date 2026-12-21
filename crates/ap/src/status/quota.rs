@@ -1569,13 +1569,27 @@ pub(crate) fn agy_authors_pure_google(policy: &Value, cfg: &QuotaRouting) -> boo
     true
 }
 
-/// Whether a look refuses `route` (`specs/ap/policy.md` R22): on the multi-family `agy` runtime (which hosts
-/// distinct `Gemini Models` and `Claude and GPT models` pools), cross-family selection is admitted ONLY when
-/// `pure_agy_google` holds, `avoid.runtimes` is non-empty and consists solely of `"agy"`, `avoid.family` is
-/// `Some("google")`, and the candidate model's family (`crate::review::family_of`) is known and unequal to `"google"`.
-/// In every mixed-runtime history (`["claude", "agy"]`, `["agy", "claude"]`, `["codex", "agy"]`), non-`google` author
-/// family, unknown family, or single-family runtime (`claude`, `codex`), fails closed on `avoid.runtimes` or
-/// matching `avoid.family`.
+/// Shared predicate for multi-family `agy` cross-family verifier admission (`specs/ap/policy.md` R22): true ONLY
+/// when `pure_agy_google` holds, `avoid.runtimes` is non-empty and consists solely of `"agy"`, `avoid.family` is
+/// `Some("google")`, `candidate_runtime == "agy"`, and `candidate_model` has a known non-`"google"` family.
+pub(crate) fn allows_multi_family_agy(
+    pure_agy_google: bool,
+    avoid: &Avoid<'_>,
+    candidate_runtime: &str,
+    candidate_model: &str,
+) -> bool {
+    pure_agy_google
+        && candidate_runtime == "agy"
+        && !avoid.runtimes.is_empty()
+        && avoid.runtimes.iter().all(|r| r == "agy")
+        && avoid.family == Some("google")
+        && crate::review::family_of(candidate_model).is_some_and(|cand_fam| cand_fam != "google")
+}
+
+/// Whether a look refuses `route` (`specs/ap/policy.md` R22): admits a multi-family `agy` cross-family candidate
+/// iff [`allows_multi_family_agy`] holds; in every mixed-runtime history (`["claude", "agy"]`, `["agy", "claude"]`,
+/// `["codex", "agy"]`), non-`google` author family, unknown family, impure policy, or single-family runtime
+/// (`claude`, `codex`), fails closed on `avoid.runtimes` or matching `avoid.family`.
 fn avoids(
     avoid: &Avoid<'_>,
     admitted: bool,
@@ -1585,14 +1599,8 @@ fn avoids(
     if admitted {
         return false;
     }
-    if pure_agy_google
-        && route.runtime == "agy"
-        && !avoid.runtimes.is_empty()
-        && avoid.runtimes.iter().all(|r| r == "agy")
-        && avoid.family == Some("google")
-        && let Some(cand_fam) = crate::review::family_of(&route.model)
-    {
-        return cand_fam == "google";
+    if allows_multi_family_agy(pure_agy_google, avoid, &route.runtime, &route.model) {
+        return false;
     }
     avoid.runtimes.contains(&route.runtime)
         || avoid
@@ -1665,9 +1673,20 @@ pub(crate) fn select_judged_route_with_snapshot(
             .family
             .filter(|f| crate::review::family_of(&route.model) == Some(*f))
     };
-    let strict_cross_family = routing::cross_family(policy)
-        && is_review_role(role)
-        && (avoid.family.is_some() || !avoid.runtimes.is_empty());
+    let cross = routing::cross_family(policy);
+    if cross
+        && !is_review_role(role)
+        && requested.runtime == "agy"
+        && crate::review::family_of(&requested.model) != Some("google")
+    {
+        return Err(fail(
+            "verifier_same_family",
+            "implementer",
+            json!({"implementer": "agy"}),
+        ));
+    }
+    let strict_cross_family =
+        cross && is_review_role(role) && (avoid.family.is_some() || !avoid.runtimes.is_empty());
     let qualified = if qualify_schema {
         crate::policy::ontology(policy)?.filter(|q| !q.is_empty())
     } else {
@@ -1737,6 +1756,10 @@ pub(crate) fn select_judged_route_with_snapshot(
         strict_cross_family,
         |candidate| {
             avoids(avoid, admitted, pure_agy_google, candidate)
+                || (cross
+                    && !is_review_role(role)
+                    && candidate.runtime == "agy"
+                    && crate::review::family_of(&candidate.model) != Some("google"))
                 || (strict_cross_family && crate::review::family_of(&candidate.model).is_none())
                 || bars.as_ref().is_some_and(|(kind, keys)| {
                     keys.contains(&routing::bar_key(
@@ -4687,7 +4710,27 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.code, "cross_family_unavailable");
 
-        // 4. Unknown family or None `avoid.family` still blocks `avoid.runtimes` fail-closed.
+        // 4. Non-review author selection (`implementer`, `fixer`, `writer`) under `cross_family: true` refuses a static non-google `agy` route even outside `large`/`medium`.
+        let static_non_google_agy = SelectedRoute {
+            runtime: "agy".into(),
+            model: "claude-opus-5-5-high".into(),
+            effort: "high".into(),
+            accounts: vec!["/root/.agy-accounts/b".into()],
+        };
+        let err = select_live_route(
+            &mut NoProbe,
+            &policy,
+            None,
+            "implementer",
+            &static_non_google_agy,
+            None,
+            None,
+            &[],
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "verifier_same_family");
+
+        // 5. Unknown family or None `avoid.family` still blocks `avoid.runtimes` fail-closed.
         assert!(avoids(
             &Avoid {
                 runtimes: &["agy".to_owned()],

@@ -536,6 +536,14 @@ fn the_family_test_always_refuses_same_runtime_or_same_family_under_cross_family
     agy_non_google_imp["verifier"]["runtime"] = json!("agy");
     let e = routing::family(&parsed, &agy_non_google_imp, |_| false).unwrap_err();
     assert_eq!(e.code, "verifier_same_family");
+    // Even when a unit omits a `verifier` tier altogether, a non-google `agy` implementer is refused.
+    let mut agy_non_google_no_verifier = agy_non_google_imp.clone();
+    agy_non_google_no_verifier
+        .as_object_mut()
+        .unwrap()
+        .remove("verifier");
+    let e = routing::family(&parsed, &agy_non_google_no_verifier, |_| false).unwrap_err();
+    assert_eq!(e.code, "verifier_same_family");
     // A unit of two runtimes and distinct families passes.
     let mut other = unit("u-other", "", OPUS, OPUS);
     other["verifier"] = json!({"runtime": "agy", "model": "gemini-4-neon-high", "effort": "high"});
