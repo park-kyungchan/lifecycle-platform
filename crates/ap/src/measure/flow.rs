@@ -114,13 +114,15 @@ fn parse_stop_detail(detail: &Value) -> Value {
     }
 }
 
-/// Unique identifier for a verifier review round: `(unit_key, head, round)`.
-type RoundKey = (String, String, i64);
+/// Unique identifier for a verifier review round: `(unit_key, head, round_id)`.
+/// Explicit `round` values use `(true, n)` (preserving valid `round: 0`); missing rounds use `(false, idx + 1)`.
+type RoundKey = (String, String, (bool, i64));
 
 struct PacketReview {
     key: String,
     head: String,
-    round: i64,
+    round: Option<i64>,
+    round_id: (bool, i64),
     verdict: String,
     closed_at: String,
     label: DefectLabel,
@@ -223,7 +225,8 @@ fn collect_recall(
                 .push(PacketReview {
                     key,
                     head: text("head"),
-                    round: r["round"].as_i64().unwrap_or(0),
+                    round: r.get("round").and_then(Value::as_i64),
+                    round_id: (false, 0),
                     verdict: text("verdict"),
                     closed_at: text("closed_at"),
                     label: extract_label(&r),
@@ -243,16 +246,15 @@ fn collect_recall(
     for (unit_key, revs) in &mut reviews_by_unit {
         revs.sort_by(|a, b| ts_cmp(&a.closed_at, &b.closed_at).then_with(|| a.key.cmp(&b.key)));
         for (idx, rev) in revs.iter_mut().enumerate() {
-            if rev.round == 0 {
-                rev.round = (idx + 1) as i64;
-            }
-            let rk: RoundKey = (unit_key.clone(), rev.head.clone(), rev.round);
+            rev.round_id = match rev.round {
+                Some(n) => (true, n),
+                None => (false, (idx + 1) as i64),
+            };
+            let rk: RoundKey = (unit_key.clone(), rev.head.clone(), rev.round_id);
             if rev.verdict == "accept" {
                 accepted_rounds.insert(rk.clone());
             }
-            round_verdict
-                .entry(rk.clone())
-                .or_insert_with(|| rev.verdict.clone());
+            round_verdict.insert(rk.clone(), rev.verdict.clone());
             let entry = round_label.entry(rk.clone()).or_default();
             if entry.ground_truth.is_none() && rev.label.ground_truth.is_some() {
                 entry.ground_truth = rev.label.ground_truth;
@@ -282,7 +284,7 @@ fn collect_recall(
                 .rev()
                 .find(|r| r.verdict == "accept" && ts_lt(&r.closed_at, &stop.submitted_at));
             if let Some(rev) = preceding {
-                let rk: RoundKey = (unit_key.clone(), rev.head.clone(), rev.round);
+                let rk: RoundKey = (unit_key.clone(), rev.head.clone(), rev.round_id);
                 late_rejected_rounds.insert(rk.clone());
                 let entry = round_label.entry(rk.clone()).or_default();
                 if let Some(gt) = stop.label.ground_truth
@@ -317,7 +319,11 @@ fn collect_recall(
             continue;
         };
         labeled += 1;
-        let verdict = round_verdict.get(rk).map(String::as_str).unwrap_or("");
+        let verdict = if accepted_rounds.contains(rk) {
+            "accept"
+        } else {
+            round_verdict.get(rk).map(String::as_str).unwrap_or("")
+        };
         let predicted_defect = matches!(verdict, "repair" | "reject");
         match (actual_defect, predicted_defect) {
             (true, true) => tp += 1,

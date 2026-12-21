@@ -3282,6 +3282,100 @@ fn r11_flow_computes_labeled_recall_and_recurring_defect_classes() {
 
 // spec: specs/ap/measure.md#R11
 #[test]
+fn r11_flow_round_zero_and_one_and_missing_round_stay_distinct() {
+    let bed = Bed::new();
+    let mut f = Fake::new(&bed.dir);
+    f.put("intent", "gadget", json!({"status": "confirmed"}));
+    f.put(
+        "unit",
+        "u1",
+        json!({"state": "merged", "intent": oid("intent", "gadget"), "class": "plain"}),
+    );
+    f.log.push(json!({"action_type": "start_unit", "submitted_at": "2026-11-17T07:00:00Z", "parameters": {"unit": oid("unit", "u1")}}));
+    f.log.push(json!({"action_type": "merge_unit", "submitted_at": "2026-11-17T12:00:00Z", "parameters": {"unit": oid("unit", "u1")}}));
+    // Missing round at chronological index 0 -> (false, 1), distinct from explicit round: 1 -> (true, 1).
+    f.put(
+        "review",
+        "u1-rmiss",
+        json!({"unit": oid("unit", "u1"), "kind": "packet", "status": "closed", "head": "h1", "verdict": "accept", "closed_at": "2026-11-17T08:00:00Z"}),
+    );
+    // Explicit round: 0 -> (true, 0) must not be overwritten to 1 or collide with round: 1 -> (true, 1).
+    f.put(
+        "review",
+        "u1-r0",
+        json!({"unit": oid("unit", "u1"), "kind": "packet", "status": "closed", "head": "h1", "round": 0, "verdict": "accept", "closed_at": "2026-11-17T09:00:00Z"}),
+    );
+    f.put(
+        "review",
+        "u1-r1",
+        json!({"unit": oid("unit", "u1"), "kind": "packet", "status": "closed", "head": "h1", "round": 1, "verdict": "accept", "closed_at": "2026-11-17T10:00:00Z"}),
+    );
+    f.log.push(json!({"action_type": "stop_unit", "submitted_at": "2026-11-17T09:30:00Z", "parameters": {"unit": oid("unit", "u1"), "cause": "lead_rejected"}}));
+    f.log.push(json!({"action_type": "stop_unit", "submitted_at": "2026-11-17T10:30:00Z", "parameters": {"unit": oid("unit", "u1"), "cause": "lead_rejected"}}));
+
+    let a = flow(&mut f, window("gadget"));
+    assert_eq!(a["verifier_accepted_rounds"], 3);
+    assert_eq!(a["late_lead_rejected_rounds"], 2);
+    assert_eq!(a["late_lead_reject_rate"], 0.667);
+    assert!(a["recall"].is_null());
+    assert!(f.applies().is_empty());
+}
+
+// spec: specs/ap/measure.md#R11
+#[test]
+fn r11_flow_accept_supersedes_earlier_repair_on_same_round_key() {
+    let bed = Bed::new();
+    let mut f = Fake::new(&bed.dir);
+    f.put("intent", "gadget", json!({"status": "confirmed"}));
+    f.put(
+        "unit",
+        "u1",
+        json!({"state": "merged", "intent": oid("intent", "gadget"), "class": "plain"}),
+    );
+    f.log.push(json!({"action_type": "start_unit", "submitted_at": "2026-11-17T08:00:00Z", "parameters": {"unit": oid("unit", "u1")}}));
+    f.log.push(json!({"action_type": "merge_unit", "submitted_at": "2026-11-17T12:00:00Z", "parameters": {"unit": oid("unit", "u1")}}));
+    // Earlier repair followed by accept on the same (unit, head, round=1) -> effective verdict is accept (FN).
+    f.put(
+        "review",
+        "u1-r1-a",
+        json!({"unit": oid("unit", "u1"), "kind": "packet", "status": "closed", "head": "h1", "round": 1, "verdict": "repair", "closed_at": "2026-11-17T09:00:00Z", "ground_truth_defect": true, "defect_class": "missed_edge"}),
+    );
+    f.put(
+        "review",
+        "u1-r1-b",
+        json!({"unit": oid("unit", "u1"), "kind": "packet", "status": "closed", "head": "h1", "round": 1, "verdict": "accept", "closed_at": "2026-11-17T10:00:00Z"}),
+    );
+    // Earlier accept followed by repair on the same (unit, head, round=2) -> accepted_rounds keeps it as accept (FN).
+    f.put(
+        "review",
+        "u1-r2-a",
+        json!({"unit": oid("unit", "u1"), "kind": "packet", "status": "closed", "head": "h1", "round": 2, "verdict": "accept", "closed_at": "2026-11-17T10:30:00Z", "ground_truth_defect": true}),
+    );
+    f.put(
+        "review",
+        "u1-r2-b",
+        json!({"unit": oid("unit", "u1"), "kind": "packet", "status": "closed", "head": "h1", "round": 2, "verdict": "repair", "closed_at": "2026-11-17T10:45:00Z"}),
+    );
+    // Separate true positive round: repair on a labeled defect with no accept.
+    f.put(
+        "review",
+        "u1-r3",
+        json!({"unit": oid("unit", "u1"), "kind": "packet", "status": "closed", "head": "h2", "round": 3, "verdict": "repair", "closed_at": "2026-11-17T11:00:00Z", "ground_truth_defect": true}),
+    );
+
+    let a = flow(&mut f, window("gadget"));
+    assert_eq!(a["verifier_accepted_rounds"], 2);
+    assert_eq!(a["late_lead_rejected_rounds"], 0);
+    assert_eq!(a["late_lead_reject_rate"], 0.0);
+    assert_eq!(a["tp"], 1);
+    assert_eq!(a["fn"], 2);
+    assert_eq!(a["fp"], 0);
+    assert_eq!(a["recall"], 0.333);
+    assert!(f.applies().is_empty());
+}
+
+// spec: specs/ap/measure.md#R11
+#[test]
 fn r11_a_log_the_store_cut_marks_the_answer() {
     let bed = Bed::new();
     let mut f = Fake::new(&bed.dir);

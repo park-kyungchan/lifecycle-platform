@@ -968,6 +968,28 @@ chmod 0600 "$target"
 inst check "${M[12]}"
 ok "check detects drifted 0600 mode on matching policy.json bytes" equals "$OUT" "differs $target"
 ok "check of drifted 0600 policy.json exits 1" rc_is 1
+# Same-commit install heals drifted 0600 policy.json in place; second install at 0644 still refuses not_forward.
+before_inode=$(stat -c %i -- "$target")
+FAKE_DATE=20261107T000011Z inst install "${M[12]}"
+ok "same-commit install heals drifted 0600 policy.json" rc_is 0
+ok "same-commit install prints installed with kept none" equals "$OUT" "installed $target $(policy_text 12 | sha_of) kept none"
+ok "same-commit healed policy.json has mode 644" equals "$(mode_of "$target")" 644
+ok "same-commit healed policy.json kept its inode" equals "$(stat -c %i -- "$target")" "$before_inode"
+ok "same-commit healed policy.json leaves record mode 600" equals "$(mode_of "$record")" 600
+inst check "${M[12]}"
+ok "check is same after same-commit mode healing" equals "$OUT" same
+ok "check after same-commit mode healing exits 0" rc_is 0
+inst install "${M[12]}"
+ok "second same-commit install at 0644 is refused" rc_is 2
+ok "second same-commit install at 0644 names not_forward" equals "$ERR" "not_forward ${M[12]}"
+# Same-commit install with drifted mode and hand-edited target refuses target_changed.
+chmod 0600 "$target"
+echo "a hand edit" >"$target"
+inst install "${M[12]}"
+ok "same-commit drifted target with changed bytes exits 2" rc_is 2
+ok "same-commit drifted target with changed bytes is target_changed" equals "$ERR" "target_changed $target"
+ok "same-commit drifted target with changed bytes keeps mode 600" equals "$(mode_of "$target")" 600
+
 set_state - 12
 chmod 0600 "$target"
 before_inode=$(stat -c %i -- "$target")
