@@ -2816,7 +2816,12 @@ fn read_claude_ledger(path: &Path, since: &str) -> Vec<ExtraRun> {
 
 fn add_extra_runs(p: &mut Pass<'_>, extras: Vec<ExtraRun>) {
     for er in extras {
-        if p.runs.contains_key(&er.key) {
+        if let Some(existing_run) = p.runs.get_mut(&er.key) {
+            if existing_run.legacy_record.is_none()
+                && let Some(lr) = er.legacy_record
+            {
+                existing_run.legacy_record = Some(lr);
+            }
             continue;
         }
         let Some(day) = er.ended_at.get(..10).map(str::to_owned) else {

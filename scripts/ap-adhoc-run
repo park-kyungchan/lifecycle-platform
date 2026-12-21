@@ -791,10 +791,14 @@ def _extract_claude_result_envelope(text: str) -> tuple[dict[str, int | None], s
     return tokens, native_session, found_usage
 
 
-def _extract_codex_diag_metadata(diag: str) -> tuple[dict[str, int | None], str | None, bool]:
-    """Extract metadata ONLY from Codex CLI execution header and explicit usage footer.
+def _extract_codex_diag_metadata(
+    diag: str,
+    prompt_text: str = "",
+    assistant_text: str = "",
+) -> tuple[dict[str, int | None], str | None, bool]:
+    """Extract metadata ONLY from Codex CLI execution header and trailing usage footer.
 
-    Never inspects model stdout, echoed user prompt, or free stderr prose.
+    Never inspects model stdout, echoed user prompt, echoed assistant message, or free stderr prose.
     """
     tokens = _empty_tokens()
     native_session: str | None = None
@@ -802,16 +806,17 @@ def _extract_codex_diag_metadata(diag: str) -> tuple[dict[str, int | None], str 
     if not diag:
         return tokens, native_session, found_usage
 
+    diag_norm = diag.replace("\r\n", "\n")
     marker = "\n--------\nuser\n"
-    start = diag.find(marker)
+    start = diag_norm.find(marker)
     if start != -1:
-        head = diag[:start]
-        body = diag[start + len(marker):]
-    elif diag.startswith("--------\nuser\n"):
+        head = diag_norm[:start]
+        body = diag_norm[start + len(marker):]
+    elif diag_norm.startswith("--------\nuser\n"):
         head = ""
-        body = diag[len("--------\nuser\n"):]
+        body = diag_norm[len("--------\nuser\n"):]
     else:
-        head = diag
+        head = diag_norm
         body = ""
 
     m_sid = CODEX_SESSION_ID_RE.search(head)
@@ -819,22 +824,61 @@ def _extract_codex_diag_metadata(diag: str) -> tuple[dict[str, int | None], str 
         native_session = _validated_session_id(m_sid.group(1))
 
     if body:
-        tail_idx = body.rfind("\ntokens used\n")
-        if tail_idx != -1:
-            footer = body[tail_idx + len("\ntokens used\n"):]
-            raw_fields: dict[str, int] = {}
-            for m_tok in CODEX_FOOTER_FIELD_RE.finditer(footer):
-                key = m_tok.group(1)
-                val_str = m_tok.group(2).replace(",", "")
-                try:
-                    raw_fields[key] = int(val_str)
-                except ValueError:
-                    continue
-            if raw_fields:
-                extracted = _extract_usage_fields(raw_fields)
-                if any(v is not None for v in extracted.values()):
-                    found_usage = True
-                    _merge_tokens(tokens, extracted)
+        prompt_norm = prompt_text.replace("\r\n", "\n").rstrip("\n")
+        if prompt_norm and body.startswith(prompt_norm) and (
+            len(body) == len(prompt_norm) or body[len(prompt_norm)] == "\n"
+        ):
+            body = body[len(prompt_norm):]
+
+        assistant_norm = assistant_text.replace("\r\n", "\n").rstrip("\n")
+        tail_area = body
+        matched_assistant = False
+        if assistant_norm:
+            prefix = "codex\n" + assistant_norm
+            if body.startswith(prefix) and (
+                len(body) == len(prefix) or body[len(prefix)] == "\n"
+            ):
+                tail_area = body[len(prefix):]
+                matched_assistant = True
+            else:
+                codex_marker = "\ncodex\n" + assistant_norm
+                idx = body.rfind(codex_marker)
+                if idx != -1:
+                    end = idx + len(codex_marker)
+                    if end == len(body) or body[end] == "\n":
+                        tail_area = body[end:]
+                        matched_assistant = True
+        if not matched_assistant:
+            if body.startswith("codex\n"):
+                tail_area = body[len("codex\n"):]
+            else:
+                codex_idx = body.rfind("\ncodex\n")
+                if codex_idx != -1:
+                    tail_area = body[codex_idx + len("\ncodex\n"):]
+
+        tail_area = tail_area.lstrip("\n")
+        if tail_area.startswith("tokens used\n"):
+            footer = tail_area[len("tokens used\n"):].rstrip("\n")
+            if footer:
+                raw_fields: dict[str, int] = {}
+                all_valid = True
+                for line in footer.split("\n"):
+                    m_tok = CODEX_FOOTER_FIELD_RE.fullmatch(line)
+                    if not m_tok:
+                        all_valid = False
+                        break
+                    key = m_tok.group(1)
+                    val_str = m_tok.group(2).replace(",", "")
+                    try:
+                        raw_fields[key] = int(val_str)
+                    except ValueError:
+                        all_valid = False
+                        break
+                if all_valid and raw_fields:
+                    extracted = _extract_usage_fields(raw_fields)
+                    if any(v is not None for v in extracted.values()):
+                        found_usage = True
+                        _merge_tokens(tokens, extracted)
 
     return tokens, native_session, found_usage
 
@@ -1433,7 +1477,15 @@ def run_attempt(
         tokens, native_session, found_usage = _extract_claude_result_envelope(out_text)
         token_telemetry_status = _token_status(tokens, unsupported=not found_usage)
     else:
-        tokens, native_session, found_usage = _extract_codex_diag_metadata(diag)
+        assistant_text = ""
+        if out_path.is_file() and output_bytes > 0:
+            try:
+                assistant_text = out_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                assistant_text = ""
+        tokens, native_session, found_usage = _extract_codex_diag_metadata(
+            diag, prompt_text, assistant_text
+        )
         token_telemetry_status = _token_status(tokens, unsupported=not found_usage)
 
     # Deterministic failure precedence:

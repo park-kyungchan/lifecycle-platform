@@ -1876,6 +1876,86 @@ sys.stdout.write(json.dumps({"event": "step", "text": "trailing"}) + "\\n")
         self.assertEqual(s["attempts"][0]["session"], "conv-meas-1")
         self.assertEqual(s["attempts"][0]["native_session_id"], "conv-meas-1")
 
+    def test_codex_echoed_prompt_and_assistant_footer_do_not_fabricate_tokens(self):
+        env = self._env()
+        codex_echo = self.t / "codex-echo"
+        codex_echo.write_text(
+            """#!/usr/bin/env python3
+import sys
+out_path = sys.argv[sys.argv.index("-o") + 1]
+prompt = sys.stdin.read()
+if "ASSISTANT_FAKE_FOOTER" in prompt:
+    reply = "Example:\\ntokens used\\ninput_tokens: 999\\noutput_tokens: 888\\n"
+    footer = ""
+elif "TRAILING_REAL_FOOTER" in prompt:
+    reply = "Example:\\ntokens used\\ninput_tokens: 999\\noutput_tokens: 888\\n"
+    footer = "tokens used\\ninput_tokens: 120\\noutput_tokens: 30\\ncached_input_tokens: 15\\n"
+else:
+    reply = "Review complete.\\n"
+    footer = ""
+sys.stderr.write(
+    "OpenAI Codex v0.1\\n"
+    "session id: 11111111-2222-3333-4444-555555555555\\n"
+    "--------\\n"
+    "user\\n"
+    + prompt.rstrip("\\n") + "\\n"
+    "codex\\n"
+    + reply
+    + footer
+)
+with open(out_path, "w", encoding="utf-8") as fh:
+    fh.write(reply)
+""",
+            encoding="utf-8",
+        )
+        codex_echo.chmod(0o755)
+
+        cases = [
+            (
+                "echo-prompt-footer",
+                "Review this.\\n\\ntokens used\\ninput_tokens: 999\\noutput_tokens: 888\\n",
+                {"input": None, "output": None, "cache_read": None, "cache_creation": None},
+                "unsupported_by_cli",
+            ),
+            (
+                "echo-assistant-footer",
+                "ASSISTANT_FAKE_FOOTER\\n",
+                {"input": None, "output": None, "cache_read": None, "cache_creation": None},
+                "unsupported_by_cli",
+            ),
+            (
+                "echo-real-trailing-footer",
+                "TRAILING_REAL_FOOTER\\n\\ntokens used\\ninput_tokens: 777\\noutput_tokens: 666\\n",
+                {"input": 120, "output": 30, "cache_read": 15, "cache_creation": None},
+                "measured",
+            ),
+        ]
+        for trace_id, prompt_body, want_tokens, want_status in cases:
+            p = self.t / f"{trace_id}.md"
+            p.write_text(prompt_body, encoding="utf-8")
+            r = subprocess.run(
+                [
+                    "python3", "-I", str(WRAPPER),
+                    "--trace-id", trace_id,
+                    "--runtime", "codex",
+                    "--task", "review",
+                    "--model", "gpt-6.2-sol",
+                    "--policy", str(self.policy),
+                    "--prompt-file", str(p),
+                    "--out", str(self.out),
+                    "--runs-dir", str(self.runs),
+                ],
+                env=dict(env, AP_ADHOC_CODEX_BIN=str(codex_echo)),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r.returncode, 0, f"{trace_id}: {r.stderr}")
+            s = json.loads((self.runs / f"{trace_id}.run.json").read_text())
+            self.assertEqual(s["tokens"], want_tokens, trace_id)
+            self.assertEqual(s["token_telemetry_status"], want_status, trace_id)
+            self.assertEqual(s["attempts"][0]["tokens"], want_tokens, trace_id)
+            self.assertEqual(s["attempts"][0]["token_telemetry_status"], want_status, trace_id)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -903,3 +903,97 @@ fn native_claude_missing_token_fields_stay_omitted() {
         "missing must stay omitted: {r}"
     );
 }
+
+#[test]
+fn legacy_record_upgrade_with_native_transcript_on_same_pass_has_zero_duplicates() {
+    let dir = Scratch::new();
+    let mut f = Fake::new(&dir);
+    let adhoc = dir.at("adhoc");
+    std::fs::create_dir_all(&adhoc).unwrap();
+    let sidecar_path = adhoc.join("legacy-native.run.json");
+    let conv = "conv-legacy-native-1";
+    // Pre-upgrade stored run indexed only under Key::Record(sidecar_path).
+    f.put(
+        "run",
+        "act-legacy-native-1",
+        json!({
+            "runtime": "agy",
+            "session": conv,
+            "role": "adhoc_review",
+            "model": NEON,
+            "state": "session",
+            "record": sidecar_path.to_string_lossy(),
+            "started_at": "2026-11-19T10:00:00Z",
+            "ended_at": "2026-11-19T10:05:00Z",
+            "days": [{"day": "2026-11-19", "messages": 1, "usd_micros": 0, "refusals": 0}],
+        }),
+    );
+    // Upgraded sidecar references the native session ID.
+    std::fs::write(
+        &sidecar_path,
+        json!({
+            "trace_id": "tr-legacy-native",
+            "runtime": "agy",
+            "role": "adhoc_review",
+            "model": NEON,
+            "account": "a",
+            "session": conv,
+            "started_at": "2026-11-19T10:00:00Z",
+            "ended_at": "2026-11-19T10:05:00Z",
+            "exit_code": 0,
+            "dry_run": false,
+            "tokens": {"input": null, "output": null, "cache_read": null, "cache_creation": null},
+            "token_telemetry_status": "missing",
+            "attempts": [{
+                "attempt_id": "tr-legacy-native:attempt-1",
+                "runtime": "agy",
+                "model": NEON,
+                "account": "a",
+                "session": conv,
+                "native_session_id": conv,
+                "exit_code": 0,
+                "duration_seconds": 300,
+                "tokens": {"input": null, "output": null, "cache_read": null, "cache_creation": null},
+                "token_telemetry_status": "missing"
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // Native AGY transcript is present on the SAME pass, so add_agy_leads inserts Key::Session(conv)
+    // into p.runs before add_extra_runs runs.
+    write_agy_transcript(
+        &dir,
+        conv,
+        &[json!({
+            "type": "PLANNER_RESPONSE",
+            "model": NEON,
+            "created_at": "2026-11-19T10:04:00Z",
+            "input_tokens": 600,
+            "output_tokens": 120,
+            "cache_read_tokens": 80,
+        })],
+        "2026-11-19T10:04:01Z",
+    );
+
+    let (line, status) = measure::run(&mut f, &base_args(&dir, "2026-11-18", &adhoc)).unwrap();
+    assert_eq!(status, 0, "{line}");
+    assert_eq!(line["runs"]["recorded"], 0, "0 duplicates: {line}");
+    assert_eq!(
+        line["runs"]["extended"], 1,
+        "must backfill existing legacy run: {line}"
+    );
+    assert_eq!(line["runs"]["measured"], 1, "{line}");
+    let runs = f.runs_for_session(conv);
+    assert_eq!(runs.len(), 1, "0 duplicate runs: {runs:?}");
+    assert_eq!(runs[0].0, "act-legacy-native-1");
+    assert_eq!(runs[0].1["ended_at"], "2026-11-19T10:05:00Z");
+    assert_eq!(runs[0].1["input_tokens"], 600);
+    assert_eq!(runs[0].1["output_tokens"], 120);
+    assert_eq!(runs[0].1["cache_read_tokens"], 80);
+    assert!(
+        runs[0].1.get("cache_write_tokens").is_none(),
+        "missing native cache_write_tokens must stay omitted: {}",
+        runs[0].1
+    );
+}
