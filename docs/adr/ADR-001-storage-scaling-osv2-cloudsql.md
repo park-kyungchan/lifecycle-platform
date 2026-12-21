@@ -125,3 +125,18 @@ Basis: `designs/opus-pg-cutover-audit-20261218.md` (audit of `origin/main` `b9c3
    - `scripts/ap-storage-check` reads `<store_dir>/backend.json` and measures PG-backed domains over the marker's Unix socket (SQLite remains the default without a marker), and defaults vector telemetry to the served corpus release index (`<CORPUS_RELEASES>/current.json` -> `<release_id>/index.sqlite`) instead of the stale 2026-12-08 pre-context `corpus-vectors.sqlite` file.
    - `scripts/ap-store-archive` checks `<store_parent>/backend.json` and fails closed (exit 2, `pg_backend_uses_pg_dump`) for any domain served by PostgreSQL so it never runs SQLite archive/prune/VACUUM against a frozen SQLite file.
    - `deploy/ap-pg-dump.timer` stays daily at `03:40:00 UTC` while `scripts/ap-pg` still holds `KEEP = 3` (avoiding shrinking retention to 45 minutes). After PR #837 merges, tiered dump retention in `scripts/ap-pg` and the 15-minute `ap-pg-dump.timer` cadence (H12 e, `<=15 min` RPO after the 48-hour post-cutover window) land together.
+
+## 9. Amendment (2026-12-21): Local-First PG17 Storage SLOs and Retirement of the 500 MiB Cloud SQL Trigger
+
+Basis: R13 storage data-plane redesign (`p2-u4-storage-slo`). Live local PG17 runs at ~520 MiB with >30 GiB free root, so the legacy 500 MiB `db_mib` Stage 3 Cloud SQL trigger fires false alerts without any real capacity or latency bottleneck.
+
+1. **Retire the default 500 MiB `db_mib` Cloud SQL trigger.**
+   - `scripts/ap-storage-check` no longer fires `db_mib` at 500 MiB by default (`--max-db-mib` remains available only as an optional explicit override).
+   - `crates/ap/src/watch/storage.rs` and `specs/ap/watch.md#R52` replace `"plan the move to Cloud SQL"` with local-first PG17 storage SLO wording.
+2. **Active local-first storage SLOs.**
+   - **`root_free_gib_critical` (`< 15.0 GiB`):** always evaluated independently and emits `[act]` even when latency telemetry is missing or hook status is absent.
+   - **PG/SQLite growth SLO (`storage_growth_mib_per_day`, default `512.0 MiB/day`):** computed from the prior `--record` line when at least 1 hour older.
+   - **`describe_bytes` discovery-paging visibility (`>= 235,930`):** retained as a discovery-paging signal and JSON report field.
+   - **Query latency p95 SLO (`latency_p95_ms >= 500.0 ms`, minimum 20 samples):** when fewer than 20 samples are present, `latency_p95` is reported in `unknown_metrics` with `reason: "telemetry_missing"` (`status: "unknown"`). In `ap watch`, non-empty `unknown_metrics` marks family `stage3` unknown so open findings are never auto-closed, while active triggers in `stage3_triggers` (such as `root_free_gib_critical`) are still emitted as `[act]`.
+3. **Future scale triggers for Cloud SQL / OSv2 reconsideration.**
+   - Cloud SQL or OSv2 migration is rejected at ~520 MiB local PG17 and deferred until at least one measurable condition holds: `multi_host_active_write = true` (`>= 2` active writer hosts), sustained root free disk exhaustion (`< 15.0 GiB`) after cold-archive retention pruning, or sustained query p95 breach (`>= 500.0 ms` with `>= 20` samples) after index and query pushdown optimization.
