@@ -353,7 +353,7 @@ class AdversarialPreambleUnitTest(unittest.TestCase):
         self.assertLess(len(payload) + no_tools_overhead, self.mod.MAX_AGY_PROMPT_BYTES)
         prompt.write_bytes(payload)
 
-        # Review task prepends preamble -> crosses MAX_AGY_PROMPT_BYTES -> prompt_too_large (exit 2)
+        # Review task prepends preamble -> crosses MAX_AGY_PROMPT_BYTES -> context_size_exceeded (exit 2)
         r_rev = self._run(
             "--trace-id", "overflow-review",
             "--runtime", "agy",
@@ -364,7 +364,7 @@ class AdversarialPreambleUnitTest(unittest.TestCase):
             "--dry-run",
         )
         self.assertEqual(r_rev.returncode, 2)
-        self.assertEqual(json.loads(r_rev.stderr)["code"], "prompt_too_large")
+        self.assertEqual(json.loads(r_rev.stderr)["code"], "context_size_exceeded")
 
         # Bounded task skips adversarial preamble -> stays within limit -> succeeds
         r_bnd = self._run(
@@ -920,8 +920,39 @@ class AdversarialPreambleUnitTest(unittest.TestCase):
         prompt = self.t / "cx-strict.md"
         prompt.write_text("Review.\n", encoding="utf-8")
 
+        # Fresh matched primary window with duration_minutes null or omitted is accepted.
+        for label, extra_win in (
+            ("null_duration", {"duration_minutes": None}),
+            ("omitted_duration", {}),
+        ):
+            for pct, exp_rc, exp_code in ((80.0, 0, None), (10.0, 3, "codex_5h_quota_below_floor")):
+                with self.subTest(case=label, pct=pct):
+                    win = {"pool": "codex", "window": "primary", "remaining_percent": pct, "resets_at": reset}
+                    win.update(extra_win)
+                    q = json.dumps({
+                        "accounts": [{
+                            "runtime": "codex",
+                            "account": str(self.home_codex),
+                            "status": "live",
+                            "read_at": fresh,
+                            "windows": [win],
+                        }]
+                    })
+                    r = self._run(
+                        "--trace-id", f"cx-ok-{label}-{int(pct)}",
+                        "--runtime", "codex",
+                        "--task", "review",
+                        "--prompt-file", str(prompt),
+                        "--out", str(self.out),
+                        "--runs-dir", str(self.runs),
+                        env=self._env(AP_ADHOC_QUOTA_JSON=q),
+                    )
+                    self.assertEqual(r.returncode, exp_rc, f"{label} pct={pct}: {r.stderr}")
+                    if exp_code is not None:
+                        self.assertEqual(json.loads(r.stderr)["code"], exp_code, label)
+
         bad_windows = [
-            ("missing_duration", {"pool": "codex", "window": "primary", "remaining_percent": 90.0, "resets_at": reset}),
+            ("wrong_duration", {"pool": "codex", "window": "primary", "duration_minutes": 10080, "remaining_percent": 90.0, "resets_at": reset}),
             ("secondary_300m", {"pool": "codex", "window": "secondary", "duration_minutes": 300, "remaining_percent": 90.0, "resets_at": reset}),
             ("wrong_pool", {"pool": "other", "window": "primary", "duration_minutes": 300, "remaining_percent": 90.0, "resets_at": reset}),
             ("bool_duration", {"pool": "codex", "window": "primary", "duration_minutes": True, "remaining_percent": 90.0, "resets_at": reset}),

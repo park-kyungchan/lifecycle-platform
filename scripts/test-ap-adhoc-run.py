@@ -810,7 +810,7 @@ class ApAdhocRunTest(unittest.TestCase):
             text=True,
         )
         self.assertEqual(r_big.returncode, 2)
-        self.assertEqual(json.loads(r_big.stderr)["code"], "prompt_too_large")
+        self.assertEqual(json.loads(r_big.stderr)["code"], "context_size_exceeded")
 
     def test_output_validity_guards_stream_json_and_auto_fallback(self):
         expected_keys = {

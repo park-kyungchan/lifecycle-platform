@@ -73,7 +73,7 @@ def eo_(us,sd=None):
    hs=sorted({x for x in wa for y in wb if ph(x,y)and x not in s and y not in s})if ra==rb else[]
    if hs:
     kb=b[KY];ab,ba=ka in an[kb],kb in an[ka];sr=ab^ba;d_,u_=(b,a)if ab else(a,b)
-    ok=sr and(d_[S0]not in ST[1:]or u_[S0]=="merged")
+    ok=sr and(d_[S0]not in ST[1:3]or u_[S0]=="merged")
     (pl if ok else co).append(dict(zip(("unit","other_unit","intent","other_intent","repository",S0,"other_state","pattern","patterns",RE),(ka,kb,a.get("intent",""),b.get("intent",""),ra,a[S0],b[S0],hs[0],hs,"depends_on"if ok else("dep_active_before_upstream_merged"if sr else("cycle"if ab else"unserialized"))))))
  return pl,co,None
 def p_h():

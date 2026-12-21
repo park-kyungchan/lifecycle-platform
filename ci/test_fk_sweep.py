@@ -458,7 +458,7 @@ class FkSweepTest(unittest.TestCase):
         self.assertIn(("u-dep-ready", "u-up"), conc_pairs)
         self.assertIn(("u-dep-draft", "u-dep-ready"), conc_pairs)
 
-    def test_accepted_dependent_with_unmerged_upstream_is_concurrent(self):
+    def test_accepted_dependent_with_unmerged_upstream_is_planned(self):
         units = [
             {
                 "key": "u-up",
@@ -484,12 +484,9 @@ class FkSweepTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         planned_pairs = {(r["unit"], r["other_unit"]) for r in out["planned_dag_overlaps"]}
         conc_pairs = {(r["unit"], r["other_unit"]) for r in out["concurrent_write_set_overlaps"]}
-        self.assertEqual(planned_pairs, set())
-        self.assertEqual(conc_pairs, {("u-dep-accepted", "u-up")})
-        self.assertEqual(
-            out["concurrent_write_set_overlaps"][0]["reason"],
-            "dep_active_before_upstream_merged",
-        )
+        self.assertEqual(planned_pairs, {("u-dep-accepted", "u-up")})
+        self.assertEqual(conc_pairs, set())
+        self.assertEqual(out["planned_dag_overlaps"][0]["reason"], "depends_on")
 
     def test_deliver_drift_and_quota_window_alerts_and_skill_invariants(self):
         ts = fresh_ts()
