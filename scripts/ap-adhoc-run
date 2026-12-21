@@ -256,16 +256,29 @@ def apply_adversarial_preamble(
     )
 
 
-def apply_agy_no_tools_preamble(prompt_text: str) -> str:
+def apply_agy_no_tools_preamble(
+    prompt_text: str,
+    adversarial_preamble_injected: bool = False,
+    target_bytes: bytes | None = None,
+) -> str:
     """Inject AGY_NO_TOOLS_PREAMBLE into prompt text for AGY runs without displacing offset-0 ADVERSARIAL_PREAMBLE_V1."""
     if prompt_text.startswith(AGY_NO_TOOLS_PREAMBLE):
         return prompt_text
     if prompt_text.startswith(ADVERSARIAL_PREAMBLE_V1):
-        rest = prompt_text[len(ADVERSARIAL_PREAMBLE_V1):]
-        body = rest[2:] if rest.startswith("\n\n") else (rest[1:] if rest.startswith("\n") else rest)
-        if body.startswith(AGY_NO_TOOLS_PREAMBLE):
+        prefix = f"{ADVERSARIAL_PREAMBLE_V1}\n\n{AGY_NO_TOOLS_PREAMBLE}"
+        if prompt_text.startswith(f"{prefix}\n\n") or prompt_text == prefix:
             return prompt_text
-        return f"{ADVERSARIAL_PREAMBLE_V1}\n\n{AGY_NO_TOOLS_PREAMBLE}\n\n{body}"
+        if adversarial_preamble_injected:
+            body = prompt_text[len(ADVERSARIAL_PREAMBLE_V1) + 2:]
+            if body.startswith(AGY_NO_TOOLS_PREAMBLE):
+                return prompt_text
+            return f"{ADVERSARIAL_PREAMBLE_V1}\n\n{AGY_NO_TOOLS_PREAMBLE}\n\n{body}"
+        rest = prompt_text[len(ADVERSARIAL_PREAMBLE_V1):]
+        if target_bytes is not None and target_bytes not in rest.encode("utf-8"):
+            if prompt_text.endswith(f"\n\n{AGY_NO_TOOLS_PREAMBLE}"):
+                return prompt_text
+            return f"{prompt_text}\n\n{AGY_NO_TOOLS_PREAMBLE}"
+        return f"{ADVERSARIAL_PREAMBLE_V1}\n\n{AGY_NO_TOOLS_PREAMBLE}\n\n{rest}"
     return f"{AGY_NO_TOOLS_PREAMBLE}\n\n{prompt_text}"
 
 
@@ -1576,6 +1589,8 @@ def run_attempt(
     out_path: Path,
     log_path: Path,
     traceparent: str | None = None,
+    adversarial_preamble_injected: bool = False,
+    target_bytes: bytes | None = None,
 ) -> tuple[int, bool, int, str, str | None, bool, dict[str, int | None], str, str | None, int]:
     model = str(route["model"]).strip()
     effort = str(route.get("effort") or "").strip()
@@ -1596,7 +1611,11 @@ def run_attempt(
         agy_bin = os.environ.get("AP_ADHOC_AGY_BIN", DEFAULT_AGY_BIN)
         env["HOME"] = home
         env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
-        agy_prompt_text = apply_agy_no_tools_preamble(prompt_text)
+        agy_prompt_text = apply_agy_no_tools_preamble(
+            prompt_text,
+            adversarial_preamble_injected=adversarial_preamble_injected,
+            target_bytes=target_bytes,
+        )
         print_mins = (args.timeout // 60) + 1
         if args.output_format == "text":
             agy_effective_format = "stream-json"
@@ -1998,7 +2017,11 @@ def main(argv: list[str] | None = None) -> int:
                     f"{art_footer}\n"
                 )
                 prompt_bytes = prompt_text.encode("utf-8")
-        agy_prompt_bytes = apply_agy_no_tools_preamble(prompt_text).encode("utf-8")
+        agy_prompt_bytes = apply_agy_no_tools_preamble(
+            prompt_text,
+            adversarial_preamble_injected=adversarial_preamble_injected,
+            target_bytes=target_bytes,
+        ).encode("utf-8")
         needs_snapshot_tmp = (
             (target_bytes is not None and target_artifact_sha256 is not None)
             or bool(context_blocks)
@@ -2089,6 +2112,8 @@ def main(argv: list[str] | None = None) -> int:
                 ) = run_attempt(
                     runtime, route, args, effective_prompt_path, prompt_text, out_path, log_path,
                     traceparent=child_traceparent,
+                    adversarial_preamble_injected=adversarial_preamble_injected,
+                    target_bytes=target_bytes,
                 )
                 attempts.append({
                     "attempt_id": f"{args.trace_id}:attempt-{attempts_run}",

@@ -517,6 +517,83 @@ class FkSweepTest(unittest.TestCase):
         self.assertLessEqual(len((fk_dir / "SKILL.md").read_text(encoding="utf-8").splitlines()), 40)
         self.assertLessEqual(len((fk_dir / "references" / "external-gate.md").read_text(encoding="utf-8").splitlines()), 50)
 
+    def test_shared_docs_excluded_matching_overlap_beyond(self):
+        policy_path = Path(self.td.name) / "policy.json"
+        policy_path.write_text(
+            json.dumps(
+                {
+                    "repositories": {
+                        "park-kyungchan/lifecycle-platform": {
+                            "shared_docs": ["crates/ap/README.md", "deploy/README.md"],
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        units = [
+            {
+                "key": "u-doc-old",
+                "intent": "i-1",
+                "repository": "park-kyungchan/agent-platform",
+                "state": "running",
+                "write_set": ["crates/ap/README.md"],
+                "depends_on": [],
+            },
+            {
+                "key": "u-doc-new",
+                "intent": "i-2",
+                "repository": "park-kyungchan/lifecycle-platform",
+                "state": "ready",
+                "write_set": ["crates/ap/README.md"],
+                "depends_on": [],
+            },
+            {
+                "key": "u-code-a",
+                "intent": "i-3",
+                "repository": "park-kyungchan/lifecycle-platform",
+                "state": "running",
+                "write_set": ["crates/ap/README.md", "crates/ap/src/a.rs"],
+                "depends_on": [],
+            },
+            {
+                "key": "u-code-b",
+                "intent": "i-4",
+                "repository": "park-kyungchan/lifecycle-platform",
+                "state": "ready",
+                "write_set": ["crates/ap/README.md", "crates/ap/**"],
+                "depends_on": [],
+            },
+        ]
+        pg = healthy_pg_payload()
+        pg["active_units"] = units
+        fake_run, _ = make_runner({"docker exec --user": (0, json.dumps(pg), "")})
+        with mock.patch.dict(os.environ, {"AP_POLICY_FILE": str(policy_path)}, clear=False):
+            rc, out = self._run_main(fake_run, ["--strict"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(out["planned_dag_overlaps"], [])
+        # Only u-code-a vs u-code-b on crates/ap/src/a.rs counts; crates/ap/README.md is excluded
+        # both against itself (even across renamed repo names) and against crates/ap/**.
+        self.assertEqual(len(out["concurrent_write_set_overlaps"]), 1)
+        ov = out["concurrent_write_set_overlaps"][0]
+        self.assertEqual((ov["unit"], ov["other_unit"]), ("u-code-a", "u-code-b"))
+        self.assertEqual(ov["patterns"], ["crates/ap/src/a.rs"])
+
+    def test_orch_disabled_rules_null_returns_bad_rules_schema(self):
+        orch_payload = {
+            "rules_count": 1,
+            "sessions_count": 0,
+            "inbox_depth": 0,
+            "rules": [{"name": "rule-0", "enabled": True}],
+            "disabled_rules": None,
+        }
+        fake_run, _ = make_runner({"ap orchestrate status": (0, json.dumps(orch_payload), "")})
+        rc, out = self._run_main(fake_run, ["--strict"])
+        self.assertEqual(rc, 1)
+        errs = [e for e in out["probe_errors"] if e["probe"] == "orch"]
+        self.assertEqual(len(errs), 1)
+        self.assertEqual(errs[0]["code"], "bad_rules_schema")
+
 
 if __name__ == "__main__":
     unittest.main()

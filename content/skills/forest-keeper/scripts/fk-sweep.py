@@ -16,12 +16,12 @@ RM,RF,PV,UT,NK,OM="remaining_pct","reserve_floor_pct","provider","updated_at","n
 A0,P0,D0,S0,H,M="active","paused","disabled","state","high","medium"
 RN={f"{K0}agent-platform":f"{K0}lifecycle-platform",f"{K0}education-platform":f"{K0}academy-platform"}
 RK,F,Q,J={A0:0,"muted":1,P0:2,D0:3},"FROM work.object_","SELECT ","json_build_object"
-A,E,K,X,O,Z="json_agg","'{}'::json","'[]'::json","count(*)","WHERE state='open'","ORDER BY _key"
-ca=lambda x,d=K:f"coalesce((SELECT {x}),{d})"
-fc_=lambda d:f"{A}({J}('key',_key,'summary',left(summary,120)){Z}) {F}finding {O} AND detector='watch:{d}"
+A,E,K,X,O,Z,C,JB,FS,JA,K1,FD="json_agg","'{}'::json","'[]'::json","count(*)","WHERE state='open'","ORDER BY _key","coalesce","::jsonb","now()-first_seen_at::timestamptz<'","json_object_agg(","'key',_key,",f"{F}finding"
+ca=lambda x,d=K:f"{C}((SELECT {x}),{d})"
+fc_=lambda d:f"{A}({J}({K1}'summary',left(summary,120)){Z}) {FD} {O} AND detector='watch:{d}"
 ST=("draft","ready","running","accepted")
-PE,BS,RE,SU,OE,U8="parse_error","bad_shape","reason","services_unhealthy","os_error","utf-8"
-PG_SQL=f"{Q}{J}('agent_sessions',({Q}{X} {F}agent_session),'automation_rules',({Q}{X} {F}automation_rule),'open_act_findings',({Q}{X} {F}finding {O} AND severity='act'),'{FBS}',{ca(f'json_object_agg(state,c)FROM({Q}state,{X} c {F}finding GROUP BY 1)s',E)},'{OFA}',{ca(f'''json_object_agg(b,c)FROM({Q}CASE WHEN now()-first_seen_at::timestamptz<'24 hours'THEN'lt_24h'WHEN now()-first_seen_at::timestamptz<'7 days'THEN'd1_to_d7'WHEN now()-first_seen_at::timestamptz<'14 days'THEN'd7_to_d14'ELSE'gt_14d'END b,{X} c {F}finding {O} GROUP BY 1)a''',E)},'{UR}',{ca(f"{A}(left(coalesce(reading,''),80)){F}request WHERE status='current'AND route IS NULL")},'{QP}',{ca(f"{A}({J}('key',_key,'{PV}',{PV},'{RM}',{RM},'{RF}',{RF},'{UT}',{UT}){Z}){F}credit_pool WHERE _key LIKE'quota-%'")},'main_red',{ca(fc_('checks')+"'AND summary LIKE'main red %'")},'{DD}',{ca(fc_('delivery')+"'")},'{AU}',{ca(f"{A}({J}('key',_key,'intent',coalesce(intent::jsonb->>'{NK}',''),'repository',coalesce(repository,''),'state',state,'write_set',coalesce(write_set::jsonb,'[]'::jsonb),'depends_on',coalesce(depends_on::jsonb,'[]'::jsonb)){Z}){F}unit WHERE state IN{ST}")});"
+PE,BS,RE,SU,OE,U8,KY,MD,ER="parse_error","bad_shape","reason","services_unhealthy","os_error","utf-8","key","mode","read_error"
+PG_SQL=f"{Q}{J}('agent_sessions',({Q}{X} {F}agent_session),'automation_rules',({Q}{X} {F}automation_rule),'open_act_findings',({Q}{X} {FD} {O} AND severity='act'),'{FBS}',{ca(f'{JA}state,c)FROM({Q}state,{X} c {FD} GROUP BY 1)s',E)},'{OFA}',{ca(f'''{JA}b,c)FROM({Q}CASE WHEN {FS}24 hours'THEN'lt_24h'WHEN {FS}7 days'THEN'd1_to_d7'WHEN {FS}14 days'THEN'd7_to_d14'ELSE'gt_14d'END b,{X} c {FD} {O} GROUP BY 1)a''',E)},'{UR}',{ca(f"{A}(left({C}(reading,''),80)){F}request WHERE status='current'AND route IS NULL")},'{QP}',{ca(f"{A}({J}({K1}'{PV}',{PV},'{RM}',{RM},'{RF}',{RF},'{UT}',{UT}){Z}){F}credit_pool WHERE _key LIKE'quota-%'")},'main_red',{ca(fc_('checks')+"'AND summary LIKE'main red %'")},'{DD}',{ca(fc_('delivery')+"'")},'{AU}',{ca(f"{A}({J}({K1}'intent',{C}(intent{JB}->>'{NK}',''),'repository',{C}(repository,''),'state',state,'write_set',{C}(write_set{JB},'[]'{JB}),'depends_on',{C}(depends_on{JB},'[]'{JB})){Z}){F}unit WHERE state IN{ST}")});"
 def run(a,timeout=8):
  try:c=sp.run(a,stdin=-3,capture_output=True,text=True,timeout=timeout);return c.returncode,c.stdout.strip(),c.stderr.strip()
  except Exception as x:return-1,"",S(x)
@@ -53,19 +53,27 @@ def td(m,k):
   c=q.pop()
   if c not in s:s.add(c);q+=m.get(c,())
  return s
-def eo_(us):
+def l_sd():
+ o={}
+ try:rs=D(D(_j(P(G("AP_POLICY_FILE","/etc/agent-platform/policy.json")).read_text(U8))).get("repositories"))
+ except OSError:return o
+ for k,v in rs.items():
+  d=D(v).get("shared_docs")
+  if I(d,list):o.setdefault(nr(k),set()).update(x for x in d if I(x,S))
+ return o
+def eo_(us,sd=None):
  if us is None:return[],[],None
  if not I(us,list):return[],[],_e("ov",BS,"list")
- ac=[u for u in us if I(u,dict)and u.get(S0)in ST and I(u.get("key"),S)]
- m={u["key"]:dk(u)for u in ac};an={k:td(m,k)for k in m};pl,co=[],[]
- ws=sorted([(u,nr(u.get("repository")),[p for p in u.get("write_set")or[]if I(p,S)and p])for u in ac if u.get("write_set")],key=lambda x:x[0]["key"])
+ ac=[u for u in us if I(u,dict)and u.get(S0)in ST and I(u.get(KY),S)]
+ m={u[KY]:dk(u)for u in ac};an={k:td(m,k)for k in m};pl,co=[],[]
+ ws=sorted([(u,nr(u.get("repository")),[p for p in u.get("write_set")or[]if I(p,S)and p])for u in ac if u.get("write_set")],key=lambda x:x[0][KY])
  for i,(a,ra,wa)in enumerate(ws):
-  ka=a["key"]
+  ka,s=a[KY],(sd or{}).get(ra,())
   for b,rb,wb in ws[i+1:]:
-   hs=sorted({x for x in wa for y in wb if ph(x,y)})if ra==rb else[]
+   hs=sorted({x for x in wa for y in wb if ph(x,y)and x not in s and y not in s})if ra==rb else[]
    if hs:
-    kb=b["key"];ab,ba=ka in an[kb],kb in an[ka];sr=ab^ba;d_,u_=(b,a)if ab else(a,b)
-    ok=sr and(d_[S0]not in("ready","running","accepted")or u_[S0]=="merged")
+    kb=b[KY];ab,ba=ka in an[kb],kb in an[ka];sr=ab^ba;d_,u_=(b,a)if ab else(a,b)
+    ok=sr and(d_[S0]not in ST[1:]or u_[S0]=="merged")
     (pl if ok else co).append(dict(zip(("unit","other_unit","intent","other_intent","repository",S0,"other_state","pattern","patterns",RE),(ka,kb,a.get("intent",""),b.get("intent",""),ra,a[S0],b[S0],hs[0],hs,"depends_on"if ok else("dep_active_before_upstream_merged"if sr else("cycle"if ab else"unserialized"))))))
  return pl,co,None
 def p_h():
@@ -76,7 +84,7 @@ _on=lambda x:I(x,S)and bool(SRN.fullmatch(x))
 def _em(n,r,em,rm,pr,hm):
  for s in(em,hm):
   if s.get(n)in RK:return s[n]
- m,v=rm.get(n),pr.get(n);m=m if m in RK else None;p=(v.get("mode")if v.get("mode")in RK else P0)if I(v,dict)else None
+ m,v=rm.get(n),pr.get(n);m=m if m in RK else None;p=(v.get(MD)if v.get(MD)in RK else P0)if I(v,dict)else None
  return((A0 if r["enabled"]else D0)if m in(None,A0)else m)if p is None else(p if m is None or RK[p]>RK[m]else m)
 def p_orch():
  d,e=_rj("orch",["ap","orchestrate","status"],8)
@@ -91,18 +99,18 @@ def p_orch():
   if not _on(nm)or type(r.get("enabled"))is not bool:return be("rule")
   md=_em(nm,r,em,rm,pr,hm);eo[nm]=md
   if md!=A0 or S(r.get(S0)or"").lower()in(D0,P0,"auto_paused")or r.get(P0)is True:ds.add(nm)
- t_=d.get(DR)
- if t_ is not None:
+ if DR in d:
+  t_=d[DR]
   if not I(t_,list)or not all(_on(x)for x in t_):return be(D0)
   ds.update(t_)
  if DC in d and(type(d[DC])is not int or d[DC]!=L(ds)):return be("count")
  for rn,rv in sorted(pr.items()):
   if not _on(rn)or not I(rv,dict):return be(PR)
   if rv.get("manual")is False:
-   pat=rv.get("paused_at");t=_ts(pat);ag=None if t is None else int(nw-t);it=dict(rule=rn,mode=rv.get("mode"),paused_at=pat,age_s=ag)|{RE:rv.get(RE)};pa.append(it)
+   pat=rv.get("paused_at");t=_ts(pat);ag=None if t is None else int(nw-t);it=dict(rule=rn,mode=rv.get(MD),paused_at=pat,age_s=ag)|{RE:rv.get(RE)};pa.append(it)
    if ag is None or ag>900:st.append(it)
- dl,ou=sorted(ds),g(OU)if I(g(OU),dict)else None
- return{DC:L(dl),DR:dl,EM:eo,OU:ou,"rules_count":rc,"sessions_count":g("sessions_count",0),"inbox_depth":g("inbox_depth",0),"mode_conflicts":D(g("mode_conflicts")),"paused_auto":pa,"paused_auto_over_15m":st},None
+ dl,ou,PA=sorted(ds),g(OU)if I(g(OU),dict)else None,"paused_auto"
+ return{DC:L(dl),DR:dl,EM:eo,OU:ou,"rules_count":rc,"sessions_count":g("sessions_count",0),"inbox_depth":g("inbox_depth",0),"mode_conflicts":D(g("mode_conflicts")),PA:pa,f"{PA}_over_15m":st},None
 def ev_q(pg,pe):
  if pe:return[],[],_e("quota","pg_failed",pe["code"])
  ps=pg.get(QP)
@@ -110,7 +118,7 @@ def ev_q(pg,pe):
  is_,wa,nw=[],[],U()
  for r in ps:
   if not I(r,dict):is_.append({RE:"bad_row"});continue
-  p,fl,t=r.get(RM),r.get(RF),_ts(r.get(UT));bp=not I(p,(int,float))or I(p,bool)or not 0<=p<=100;b={"key":r.get("key"),PV:r.get(PV),RM:p}
+  p,fl,t=r.get(RM),r.get(RF),_ts(r.get(UT));bp=not I(p,(int,float))or I(p,bool)or not 0<=p<=100;b={KY:r.get(KY),PV:r.get(PV),RM:p}
   if bp or t is None or nw-t>10800:is_.append(b|{RE:"unavailable_pct"if bp else"stale_pool"})
   elif I(fl,(int,float))and not I(fl,bool)and p<=fl:wa.append(b|{RF:fl,RE:"below_reserve_floor"})
  return is_,wa+is_,(_e("quota","pool_unavailable",f"{L(is_)} bad")if is_ else None)
@@ -125,7 +133,7 @@ def p_a():
   try:
    ag=int(nw-p.stat().st_mtime)
    if 180<ag<1800 and not any((_j(l)or{}).get("event")=="result"for l in rd(p)[-5:]):sl.append(dict(log=p.name,silent_s=ag))
-  except OSError as x:st.append(_e("adhoc","read_error",f"{p.name}:{x}"))
+  except OSError as x:st.append(_e("adhoc",ER,f"{p.name}:{x}"))
  for n in("vertex","claude"):
   n+="-ledger.jsonl";lp=LEDGER_DIR/n
   if lp.is_file():
@@ -138,7 +146,7 @@ def p_a():
       if o.get("event")in("settle","settled")and o.get("rid"):rs.add(o["rid"])
      except ValueError as x:
       if i<L(ls)-1:st.append(_e(f"ledger:{n}",PE,x))
-   except OSError as x:st.append(_e(f"ledger:{n}","read_error",x))
+   except OSError as x:st.append(_e(f"ledger:{n}",ER,x))
    es[n]=L(rs)
  return dict(silent_adhoc_logs=sl,settled_batch_keys=es),st
 def lo(rs):
@@ -150,13 +158,13 @@ def lo(rs):
  return dict(unclassified=u,invalid_tags=iv)
 def main(argv=None):
  a=AP.ArgumentParser();a.add_argument("--strict",action="store_true");args=a.parse_args(argv);t0,es=time.monotonic(),[]
- wo,rj,fp="write_set_overlaps",lambda p,c,t:(lambda d,e:(d or{},e))(*_rj(p,c,t)),lambda n:(f"ont_fn:{n}",lambda:p_fn(n),(None,None))
- ts=[("herdr",p_h,([],None)),("brief",lambda:rj("brief",["ap","status","--sql-brief"],10),({},None)),("orch",p_orch,({},None)),("pg17",lambda:rj("pg17",["docker","exec","--user","postgres","ap-pg","psql","-U","postgres","-d","corpus","-Atc",PG_SQL],6),({},None)),("parity",p_g,({"ap_sha":"",OM:"",IM:None},[])),fp("sql_units_owing_use"),fp("sql_write_set_overlap")]
+ wo,rj,fp="write_set_overlaps",lambda p,c,t:(p,lambda:(lambda d,e:(d or{},e))(*_rj(p,c,t)),({},None)),lambda n:(f"ont_fn:{n}",lambda:p_fn(n),(None,None))
+ ts=[("herdr",p_h,([],None)),rj("brief",["ap","status","--sql-brief"],10),("orch",p_orch,({},None)),rj("pg17",["docker","exec","--user","postgres","ap-pg","psql","-U","postgres","-d","corpus","-Atc",PG_SQL],6),("parity",p_g,({"ap_sha":"",OM:"",IM:None},[])),fp("sql_units_owing_use"),fp("sql_write_set_overlap")]
  def gr(n,f,df):
   try:return f.result()
   except Exception as x:es.append(_e(n,"exception",x));return df
  with TPE(8)as ex:(ag,e),(br,e2),(oc,e3),(pg,pe),(pa,pl),(ow,e5),(ov,e6)=[gr(n,f,df)for(n,_,df),f in zip(ts,[ex.submit(fn)for _,fn,_ in ts])]
- qi,qa,qe=ev_q(pg,pe);po,co,oe=eo_(None if pe else pg.get(AU));ad,ae=p_a();es+=[x for x in(e,e2,e3,pe,e5,e6,qe,oe)if x]+pl+ae;fr={}
+ qi,qa,qe=ev_q(pg,pe);po,co,oe=eo_(None if pe else pg.get(AU),l_sd());ad,ae=p_a();es+=[x for x in(e,e2,e3,pe,e5,e6,qe,oe)if x]+pl+ae;fr={}
  if FREEZE_PATH.exists():
   try:fr=D(js.loads(FREEZE_PATH.read_text(U8)))
   except Exception as x:es.append(_e("freeze",PE,x))
@@ -167,8 +175,8 @@ def main(argv=None):
  dfd=pg.get(DD)if I(pg.get(DD),list)else[];bm=pa[IM]is False;dr=dict(drifted=bool(bm or dfd),installed_behind_main=bm,ap_sha=pa["ap_sha"],delivery_findings=dfd)|{OM:pa[OM]}
  ln,idl,sl=lo(pg.get(UR,[])),[x["name"]for x in ag if x["status"]=="idle"and x["cwd"]==S(WORK_DIR)],ad["silent_adhoc_logs"]
  mk=lambda s,k,d:dict(severity=s,code=k,detail=d)
- al=[mk(H,k,d)for c,k,d in((es,"probe_failed",es),(idl and pg.get("open_act_findings"),"idle_lead_with_open_act_work",idl),(pg.get("agent_sessions")==0 and ag and not pe,"session_liveness_untracked_in_store",L(ag)),(sl,"silent_headless_run_log",sl),(br.get(SU),SU,br.get("services")),(lk["build_lock"]["free"]is False,"build_lock_contended",S(BL)),(co,CO,co),(oc.get(DC),"orchestrate_rules_disabled",oc.get(DR,[])),(pg.get("main_red"),"main_ci_red",pg.get("main_red")))if c]+[mk(M,k,d)for c,k,d in((dp>=80,"root_disk_above_80pct",f"{dp}% ({df} GiB free, wt={wn})"),(qi,"quota_probe_unavailable",qi),(qa,QW,qa),(ln["invalid_tags"],"invalid_lane_tag",ln["invalid_tags"]),(bm,"installed_behind_main",pa),(dr["drifted"],DL,dr))if c]+[mk(H,"rule_paused_auto_over_15m",x)for x in oc.get("paused_auto_over_15m")or[]]
+ al=[mk(s,k,d)for s,xs in((H,((es,"probe_failed",es),(idl and pg.get("open_act_findings"),"idle_lead_with_open_act_work",idl),(pg.get("agent_sessions")==0 and ag and not pe,"session_liveness_untracked_in_store",L(ag)),(sl,"silent_headless_run_log",sl),(br.get(SU),SU,br.get("services")),(lk["build_lock"]["free"]is False,"build_lock_contended",S(BL)),(co,CO,co),(oc.get(DC),"orchestrate_rules_disabled",oc.get(DR,[])),(pg.get("main_red"),"main_ci_red",pg.get("main_red")))),(M,((dp>=80,"root_disk_above_80pct",f"{dp}% ({df} GiB free, wt={wn})"),(qi,"quota_probe_unavailable",qi),(qa,QW,qa),(ln["invalid_tags"],"invalid_lane_tag",ln["invalid_tags"]),(bm,"installed_behind_main",pa),(dr["drifted"],DL,dr))))for c,k,d in xs if c]+[mk(H,"rule_paused_auto_over_15m",x)for x in oc.get("paused_auto_over_15m")or[]]
  ws,ou=br.get(wo),oc.get(OU)
- print(js.dumps(dict(observed_at=DT.now(TZ.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),elapsed_ms=int((time.monotonic()-t0)*1000),parity=pa,schema_freeze_until=fr.get("soak_until"),disk_root=dict(used_pct=dp,free_gib=df,wt_dirs=wn),locks=lk,orch=oc,pg17={k:v for k,v in pg.items()if k not in(UR,FBS,OFA,QP,AU,DD)},backlog={wo:ov,PO:L(po),CO:L(co),FBS:pg.get(FBS,{}),OFA:pg.get(OFA,{}),"units_owing_use":ow,"owing_use_summary":ou,**{k:ou.get(k)if ou else None for k in("actionable_owing_use","manual_legacy_grandfathered","manual_post_cutoff_owing")}},brief={k:br.get(k)for k in("active_holds","open_findings",SU)}|{wo:L(ws)if I(ws,list)else 0},herdr_agents=ag,adhoc=ad,lanes=ln,quota_issues=qi,probe_errors=es,alerts=al)|{DL:dr,PO:po,CO:co,QW:qa,QP:pg.get(QP,[])},ensure_ascii=False))
+ print(js.dumps(dict(observed_at=DT.now(TZ.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),elapsed_ms=int((time.monotonic()-t0)*1000),parity=pa,schema_freeze_until=fr.get("soak_until"),disk_root=dict(used_pct=dp,free_gib=df,wt_dirs=wn),locks=lk,orch=oc,pg17={k:v for k,v in pg.items()if k not in(UR,FBS,OFA,QP,AU,DD)},backlog={wo:ov,PO:L(po),CO:L(co),FBS:pg.get(FBS,{}),OFA:pg.get(OFA,{}),"units_owing_use":ow,"owing_use_summary":ou,**{k:D(ou).get(k)for k in("actionable_owing_use","manual_legacy_grandfathered","manual_post_cutoff_owing")}},brief={k:br.get(k)for k in("active_holds","open_findings",SU)}|{wo:L(ws)if I(ws,list)else 0},herdr_agents=ag,adhoc=ad,lanes=ln,quota_issues=qi,probe_errors=es,alerts=al)|{DL:dr,PO:po,CO:co,QW:qa,QP:pg.get(QP,[])},ensure_ascii=False))
  return+(args.strict and bool(es))
 if __name__=="__main__":sys.exit(main())

@@ -18,4 +18,4 @@ No hardcoded models/schemas or live `/etc/agent-platform/policy.json` edits (PR+
 ## Rounds & Provenance
 `<=3`: R1 Neon, R2+ Helium surgical patch. Uncited=`[Must-Fix]`. Stop on drift/quota/cap.
 Stage 1 tests NO/`construct=none`; Stage 2 flags framing bias or omitted NO as `[Must-Fix]`.
-Sidecar: `exit_code==0`, `failure_reason==null`, `timed_out==false`, `dry_run==false`, `output_sha256` non-empty==review file SHA-256, `author_provenance` non-null (`verified_sidecar`|`explicit_flag`), `model_family` & `author_family` non-null `!="unknown"` and `model_family!=author_family`, `target_artifact_sha256`==design file SHA-256. SHA-256 proves local integrity.
+Sidecar: `exit_code==0`, `failure_reason==null`, `timed_out==false`, `dry_run==false`, `output_sha256`==review SHA-256 (non-empty), `author_provenance` in (`verified_sidecar`|`explicit_flag`), `model_family`!=`author_family` (both non-null, `!="unknown"`), `target_artifact_sha256`==design SHA-256. SHA-256 proves local integrity.

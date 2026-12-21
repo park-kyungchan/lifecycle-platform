@@ -265,7 +265,10 @@ class AdversarialPreambleUnitTest(unittest.TestCase):
                 self.assertEqual(side["adversarial_preamble_sha256"], sha)
                 self.assertFalse(side["adversarial_preamble_opt_out"])
 
-                expected_prompt = self.mod.apply_agy_no_tools_preamble(f"{preamble}\n\n{original_text}")
+                expected_prompt = self.mod.apply_agy_no_tools_preamble(
+                    f"{preamble}\n\n{original_text}",
+                    adversarial_preamble_injected=True,
+                )
                 self.assertEqual(side["prompt_bytes"], len(expected_prompt.encode("utf-8")))
                 self.assertEqual(self.capture.read_text(encoding="utf-8"), expected_prompt)
                 self.assertIn(self.mod.AGY_NO_TOOLS_PREAMBLE, expected_prompt)
@@ -1037,7 +1040,10 @@ class AdversarialPreambleUnitTest(unittest.TestCase):
         target_bytes = inline_target.encode("utf-8")
         adv_prompt, injected, _ = self.mod.apply_adversarial_preamble(inline_target, "review", False)
         self.assertTrue(injected)
-        agy_prompt = self.mod.apply_agy_no_tools_preamble(adv_prompt)
+        agy_prompt = self.mod.apply_agy_no_tools_preamble(
+            adv_prompt,
+            adversarial_preamble_injected=injected,
+        )
         expected_prefix = (
             f"{self.mod.ADVERSARIAL_PREAMBLE_V1}\n\n"
             f"{self.mod.AGY_NO_TOOLS_PREAMBLE}\n\n"
@@ -1065,6 +1071,74 @@ class AdversarialPreambleUnitTest(unittest.TestCase):
         prefix_bytes = expected_prefix.encode("utf-8")
         self.assertTrue(captured_bytes.startswith(prefix_bytes))
         self.assertEqual(captured_bytes[len(prefix_bytes):], target_bytes)
+
+    def test_agy_no_tools_preserves_target_with_single_newline_and_offset0_preamble(self) -> None:
+        preamble = self.mod.ADVERSARIAL_PREAMBLE_V1
+        no_tools = self.mod.AGY_NO_TOOLS_PREAMBLE
+
+        # Case 1: prompt starts with ADVERSARIAL_PREAMBLE_V1 + "\n" + target (not injected).
+        # Leading "\n" in rest MUST NOT be stripped so exact target_bytes remain intact.
+        for target in ("# Design\n\n## Ontology\n\n| row |\n", "\n# Leading blank\n"):
+            with self.subTest(target=target):
+                prompt_text = f"{preamble}\n{target}"
+                target_bytes = f"\n{target}".encode("utf-8")
+                final_prompt = self.mod.apply_agy_no_tools_preamble(
+                    prompt_text,
+                    adversarial_preamble_injected=False,
+                    target_bytes=target_bytes,
+                )
+                self.assertTrue(final_prompt.startswith(f"{preamble}\n\n{no_tools}\n\n\n{target}"))
+                self.assertIn(target_bytes, final_prompt.encode("utf-8"))
+                self.assertIn(target.encode("utf-8"), final_prompt.encode("utf-8"))
+                self.assertEqual(
+                    self.mod.apply_agy_no_tools_preamble(
+                        final_prompt,
+                        adversarial_preamble_injected=False,
+                        target_bytes=target_bytes,
+                    ),
+                    final_prompt,
+                )
+
+        # Case 2: target itself starts with offset-0 ADVERSARIAL_PREAMBLE_V1.
+        # AGY_NO_TOOLS_PREAMBLE is appended so target_bytes remain contiguous at offset 0.
+        target_with_preamble = f"{preamble}\n# Design\n\nBody text.\n"
+        target_with_preamble_bytes = target_with_preamble.encode("utf-8")
+        final_offset0 = self.mod.apply_agy_no_tools_preamble(
+            target_with_preamble,
+            adversarial_preamble_injected=False,
+            target_bytes=target_with_preamble_bytes,
+        )
+        self.assertEqual(final_offset0, f"{target_with_preamble}\n\n{no_tools}")
+        self.assertIn(target_with_preamble_bytes, final_offset0.encode("utf-8"))
+        self.assertEqual(
+            self.mod.apply_agy_no_tools_preamble(
+                final_offset0,
+                adversarial_preamble_injected=False,
+                target_bytes=target_with_preamble_bytes,
+            ),
+            final_offset0,
+        )
+
+        # End-to-end AGY CLI run with --target-artifact starting with ADVERSARIAL_PREAMBLE_V1.
+        prompt_file = self.t / "offset0-target.md"
+        prompt_file.write_bytes(target_with_preamble_bytes)
+        if self.capture.exists():
+            self.capture.unlink()
+        r = self._run(
+            "--trace-id", "agy-offset0-target",
+            "--runtime", "agy",
+            "--task", "review",
+            "--prompt-file", str(prompt_file),
+            "--target-artifact", str(prompt_file),
+            "--author-family", "openai",
+            "--out", str(self.out),
+            "--runs-dir", str(self.runs),
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        captured_bytes = self.capture.read_bytes()
+        self.assertIn(target_with_preamble_bytes, captured_bytes)
+        self.assertIn(no_tools.encode("utf-8"), captured_bytes)
+        self.assertEqual(captured_bytes, final_offset0.encode("utf-8"))
 
     def test_run_design_strict_gate_uses_0600_snapshot_bytes_and_unlinks(self) -> None:
         observed_file = self.t / "check-design-observed.json"
