@@ -3136,6 +3136,7 @@ fn exercise_store_backend<S: StoreBackend>(store: &mut S, backup_target: &Path) 
                 before_seq: Some(all_refused[0].seq),
                 inclusive: false,
                 require_request_id: false,
+                ..RefusedActionsQuery::default()
             },
             10,
         )
@@ -3175,6 +3176,115 @@ fn exercise_store_backend<S: StoreBackend>(store: &mut S, backup_target: &Path) 
         Some(all_applied[0].seq as u64)
     );
     drop(snap);
+
+    // action_type, outcome, and param_intent_key pushdown on applied and refused rows
+    // (including strict JSON-string parity rejecting numeric/bool/array/non-object shapes).
+    store
+        .write("alpha", |w| {
+            let applied_match = ActionRow {
+                action_id: Some("act-crit-1".into()),
+                action_type: "add_criterion".into(),
+                actor: json!({"principal": "agent"}),
+                submitted_at: 10,
+                parameters: json!({"intent": {"object_type": "intent", "native_key": "int-a"}}),
+                basis: json!({}),
+                edits: Vec::new(),
+                outcome: "applied".into(),
+                code: None,
+                failed: None,
+                request_id: None,
+                elapsed_ms: Some(1),
+                functions: Vec::new(),
+            };
+            w.log_action(&applied_match)?;
+            let applied_other = ActionRow {
+                action_id: Some("act-crit-2".into()),
+                parameters: json!({"intent": {"object_type": "intent", "native_key": "int-b"}}),
+                ..applied_match.clone()
+            };
+            w.log_action(&applied_other)?;
+            for (action_type, params) in [
+                ("add_criterion", json!({"intent": {"native_key": "int-a"}})),
+                ("add_criterion", json!({"intent": {"native_key": 123}})),
+                ("add_criterion", json!({"intent": {"native_key": true}})),
+                (
+                    "add_criterion",
+                    json!({"intent": {"native_key": ["int-a"]}}),
+                ),
+                ("add_criterion", json!({"intent": "int-a"})),
+                ("add_criterion", json!(["not-an-object"])),
+                ("other_action", json!({"intent": {"native_key": "int-a"}})),
+            ] {
+                w.log_action(&ActionRow {
+                    action_id: None,
+                    action_type: action_type.into(),
+                    actor: json!({"principal": "agent"}),
+                    submitted_at: 11,
+                    parameters: params,
+                    basis: json!({}),
+                    edits: Vec::new(),
+                    outcome: "refused".into(),
+                    code: Some("invalid_parameter".into()),
+                    failed: None,
+                    request_id: None,
+                    elapsed_ms: Some(1),
+                    functions: Vec::new(),
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let snap2 = store.snapshot("alpha").unwrap();
+    let crit_a = snap2
+        .action_log_page(
+            &ActionLogQuery {
+                action_type: Some("add_criterion".into()),
+                outcome: Some("applied".into()),
+                param_intent_key: Some("int-a".into()),
+                ..ActionLogQuery::default()
+            },
+            10,
+        )
+        .unwrap();
+    assert_eq!(crit_a.len(), 1);
+    assert_eq!(crit_a[0].action_id, "act-crit-1");
+    let ref_a = snap2
+        .refused_actions_page(
+            &RefusedActionsQuery {
+                action_type: Some("add_criterion".into()),
+                param_intent_key: Some("int-a".into()),
+                ..RefusedActionsQuery::default()
+            },
+            10,
+        )
+        .unwrap();
+    assert_eq!(ref_a.len(), 1);
+    assert_eq!(ref_a[0].parameters["intent"]["native_key"], "int-a");
+    for non_string_key in ["123", "true"] {
+        let none = snap2
+            .refused_actions_page(
+                &RefusedActionsQuery {
+                    param_intent_key: Some(non_string_key.into()),
+                    ..RefusedActionsQuery::default()
+                },
+                10,
+            )
+            .unwrap();
+        assert!(none.is_empty(), "non-string key {non_string_key} matched");
+    }
+    let ref_all_a = snap2
+        .refused_actions_page(
+            &RefusedActionsQuery {
+                param_intent_key: Some("int-a".into()),
+                ..RefusedActionsQuery::default()
+            },
+            10,
+        )
+        .unwrap();
+    assert_eq!(ref_all_a.len(), 2);
+    assert_eq!(ref_all_a[0].action_type, "other_action");
+    assert_eq!(ref_all_a[1].action_type, "add_criterion");
+    drop(snap2);
 
     // StoreBackend::backup_to creates a copy at backup_target.
     store.backup_to("alpha", backup_target).unwrap();

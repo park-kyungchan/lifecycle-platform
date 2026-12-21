@@ -1054,7 +1054,7 @@ fn criteria_logged_matching(
 ) -> Result<Vec<String>, Failure> {
     let limit = if needed.is_some() { 1000 } else { 200 };
     let mut q = json!({"action_type": "add_criterion", "outcome": "applied", "parameters": true,
-        "limit": limit});
+        "param_intent_key": key, "limit": limit});
     let mut newest_first = vec![];
     let mut seen = needed.map(|n| std::collections::HashSet::with_capacity(n.len()));
     'pages: loop {
@@ -1331,11 +1331,16 @@ pub fn intent_shown(
         "criteria",
     )?;
     criteria.sort_by_key(by("added_at"));
-    let all = vec![eq("status", json!("current")), eq("route", json!("intent"))];
+    let all = vec![
+        eq("intent", id("intent", key)),
+        eq("status", json!("current")),
+        eq("route", json!("intent")),
+    ];
     let mut requests = at(search(s, store, "request", all), "requests")?;
     requests.retain(|(_, f)| f["intent"]["native_key"] == key);
     // Schema version 24 on: a request routed to the intent as its subject.
     let all = vec![
+        eq("subject", id("intent", key)),
         eq("status", json!("current")),
         eq("route", json!("subject")),
     ];

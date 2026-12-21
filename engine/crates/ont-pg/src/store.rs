@@ -1879,9 +1879,16 @@ impl Reader<'_> {
         let s = self.s;
         let mut sql = format!(
             "SELECT seq,action_id,action_type,domain,schema_domain,schema_version,actor,submitted_at,parameters,basis,edits,outcome,functions \
-             FROM {s}.action_log WHERE outcome='applied'"
+             FROM {s}.action_log WHERE "
         );
         let mut args = Vec::new();
+        match query.outcome.as_deref() {
+            None | Some("applied") => sql.push_str("outcome='applied'"),
+            Some(outcome) => {
+                args.push(PgParam::text(outcome.to_string()));
+                sql.push_str(&format!("outcome = ${}", args.len()));
+            }
+        }
         if let Some(bound) = query.before_seq {
             args.push(PgParam::int8(bound));
             let op = if query.inclusive { "<=" } else { "<" };
@@ -1890,6 +1897,18 @@ impl Reader<'_> {
         if let Some(action_id) = &query.action_id {
             args.push(PgParam::text(action_id.clone()));
             sql.push_str(&format!(" AND action_id = ${}", args.len()));
+        }
+        if let Some(action_type) = &query.action_type {
+            args.push(PgParam::text(action_type.clone()));
+            sql.push_str(&format!(" AND action_type = ${}", args.len()));
+        }
+        if let Some(intent_key) = &query.param_intent_key {
+            args.push(PgParam::text(intent_key.clone()));
+            sql.push_str(&format!(
+                " AND ((parameters::jsonb -> 'intent') ->> 'native_key') = ${} \
+                 AND jsonb_typeof((parameters::jsonb -> 'intent') -> 'native_key') = 'string'",
+                args.len()
+            ));
         }
         if let Some((object_type, key)) = &query.object {
             args.push(PgParam::text(object_type.clone()));
@@ -1908,7 +1927,7 @@ impl Reader<'_> {
             .map(|r| {
                 Ok(AppliedAction {
                     seq: int(r, 0)?,
-                    action_id: txt(r, 1)?,
+                    action_id: opt(r, 1).unwrap_or_default(),
                     action_type: txt(r, 2)?,
                     domain: txt(r, 3)?,
                     schema_domain: txt(r, 4)?,
@@ -1943,6 +1962,18 @@ impl Reader<'_> {
         }
         if query.require_request_id {
             sql.push_str(" AND request_id IS NOT NULL");
+        }
+        if let Some(action_type) = &query.action_type {
+            args.push(PgParam::text(action_type.clone()));
+            sql.push_str(&format!(" AND action_type = ${}", args.len()));
+        }
+        if let Some(intent_key) = &query.param_intent_key {
+            args.push(PgParam::text(intent_key.clone()));
+            sql.push_str(&format!(
+                " AND ((parameters::jsonb -> 'intent') ->> 'native_key') = ${} \
+                 AND jsonb_typeof((parameters::jsonb -> 'intent') -> 'native_key') = 'string'",
+                args.len()
+            ));
         }
         args.push(PgParam::int8(limit_i64(limit)));
         sql.push_str(&format!(" ORDER BY seq DESC LIMIT ${}", args.len()));

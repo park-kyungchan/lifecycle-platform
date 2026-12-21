@@ -123,11 +123,14 @@ impl F {
         let kind = b["object_type"].as_str().unwrap();
         let all = b["where"]["all"].as_array().unwrap();
         let props = &self.schema["object_types"][kind]["properties"];
+        let ontology_owned = self.schema["object_types"][kind]["owner"] == "ontology";
         let mut qualified = self.unqualified != Some(kind);
         let prop = |c: &Value| c.as_object().unwrap().values().next().unwrap()[0].clone();
         for c in all {
-            // As on the engine: a filter on an optional property is not qualified.
-            qualified &= props[prop(c).as_str().unwrap()]["required"] == true;
+            // R11 (`engine/specs/ont/read-sql.md#R11`): optional properties on
+            // Ontology-owned types are null when absent and stay qualified;
+            // source-owned optional properties remain unqualified.
+            qualified &= ontology_owned || props[prop(c).as_str().unwrap()]["required"] == true;
         }
         let holds = |o: &Value| {
             all.iter().all(|c| match (c.get("eq"), c.get("in")) {
