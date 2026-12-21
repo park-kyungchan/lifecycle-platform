@@ -530,14 +530,29 @@ impl F {
         let kind = body["object_type"].as_str().unwrap();
         let all = body["where"]["all"].as_array().unwrap();
         let on = |c: &Value| c["eq"][0].as_str().unwrap().to_owned();
-        // R11 (`engine/specs/ont/read-sql.md#R11`): optional properties on Ontology-owned
-        // types (`request.intent`, `request.subject`) are null when absent and stay qualified.
-        let qualified = !self.unqualified;
+        // As on the engine with explicit `missing` values on `request.intent`/`request.subject`:
+        // filtering on optional `intent` or `subject` of a request is not qualified.
+        let by_opt_ref = kind == "request"
+            && all
+                .iter()
+                .any(|c| matches!(on(c).as_str(), "intent" | "subject"));
+        let qualified = !(self.unqualified || by_opt_ref);
+        let select: Option<Vec<&str>> = body
+            .get("select")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().map(|v| v.as_str().unwrap()).collect());
+        let fields_for = |o: &Value| {
+            let mut fields = Self::fields(o);
+            if let (Some(sel), Some(map)) = (&select, fields.as_object_mut()) {
+                map.retain(|k, _| sel.contains(&k.as_str()));
+            }
+            fields
+        };
         let matches =
             |o: &Value| o["object_type"] == kind && all.iter().all(|c| o[on(c)] == c["eq"][1]);
         let found: Vec<_> = (self.objects.iter())
             .filter(|(_, o)| matches(o))
-            .map(|(k, o)| json!({"id": oid(kind, k), "head": {"fields": Self::fields(o)}}))
+            .map(|(k, o)| json!({"id": oid(kind, k), "head": {"fields": fields_for(o)}}))
             .collect();
         let from: usize = body["continuation"]
             .as_str()
@@ -1780,20 +1795,22 @@ fn r18_show_reads_the_intent_its_criteria_and_its_requests_and_writes_nothing() 
     );
     assert_eq!(
         f.calls[2].1["where"],
-        json!({"all": [
-            {"eq": ["intent", oid("intent", "widget-report")]},
-            {"eq": ["status", "current"]},
-            {"eq": ["route", "intent"]}
-        ]})
+        json!({"all": [{"eq": ["status", "current"]}, {"eq": ["route", "intent"]}]})
     );
     assert_eq!(
-        f.calls[3].1["where"],
-        json!({"all": [
-            {"eq": ["subject", oid("intent", "widget-report")]},
-            {"eq": ["status", "current"]},
-            {"eq": ["route", "subject"]}
-        ]})
+        f.calls[2].1["select"],
+        json!(["intent", "topic", "kind", "said_at", "words_verified"])
     );
+    assert_eq!(f.calls[2].1["limit"], 1000);
+    assert_eq!(
+        f.calls[3].1["where"],
+        json!({"all": [{"eq": ["status", "current"]}, {"eq": ["route", "subject"]}]})
+    );
+    assert_eq!(
+        f.calls[3].1["select"],
+        json!(["subject", "topic", "kind", "said_at", "words_verified"])
+    );
+    assert_eq!(f.calls[3].1["limit"], 1000);
     assert_eq!(f.calls[4].1["param_intent_key"], "widget-report");
     assert!(f.applies().is_empty());
     let keys = |v: &Value, k: &str| {
@@ -2056,7 +2073,7 @@ fn r18_show_breaks_early_once_all_criteria_found_without_reading_trailing_log_pa
 
 // spec: specs/ap/intent.md#R18
 #[test]
-fn r18_show_pushes_param_intent_key_and_ref_filters_with_exact_ordering() {
+fn r18_show_pushes_param_intent_key_and_selects_request_fields_with_exact_ordering() {
     let mut f = F::new();
     // Seed 50 newer unrelated `add_criterion` log rows after our intent's criteria;
     // with `param_intent_key` pushdown, `ont log` returns only `widget-report`'s rows
@@ -2103,6 +2120,31 @@ fn r18_show_pushes_param_intent_key_and_ref_filters_with_exact_ordering() {
         .map(|r| r["request"].as_str().unwrap())
         .collect();
     assert_eq!(requests, ["q-start", "q-old", "q-free"]);
+    let req_searches: Vec<&Value> = f
+        .calls
+        .iter()
+        .filter(|c| c.0[0] == "search" && c.1["object_type"] == "request")
+        .map(|c| &c.1)
+        .collect();
+    assert_eq!(req_searches.len(), 2);
+    assert_eq!(
+        req_searches[0]["where"],
+        json!({"all": [{"eq": ["status", "current"]}, {"eq": ["route", "intent"]}]})
+    );
+    assert_eq!(
+        req_searches[0]["select"],
+        json!(["intent", "topic", "kind", "said_at", "words_verified"])
+    );
+    assert_eq!(req_searches[0]["limit"], 1000);
+    assert_eq!(
+        req_searches[1]["where"],
+        json!({"all": [{"eq": ["status", "current"]}, {"eq": ["route", "subject"]}]})
+    );
+    assert_eq!(
+        req_searches[1]["select"],
+        json!(["subject", "topic", "kind", "said_at", "words_verified"])
+    );
+    assert_eq!(req_searches[1]["limit"], 1000);
     let log_calls: Vec<&Value> = f
         .calls
         .iter()
