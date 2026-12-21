@@ -1168,18 +1168,38 @@ fn describe_with(ctx: &Context, describe: &DescribeRequest, dir: &Path) -> Resul
 /// `backup` (R30, R31): one verified copy of each domain's file under
 /// `DIR/backup`, then the newest three of each domain kept.
 pub(crate) fn backup(ctx: &Context, dir: &Path) -> Result<Answer, Failure> {
+    backup_with_options(ctx, dir, false)
+}
+
+/// `backup` with optional `--no-prune`.
+pub(crate) fn backup_with_options(
+    ctx: &Context,
+    dir: &Path,
+    no_prune: bool,
+) -> Result<Answer, Failure> {
     crate::refuse_read_only(ctx)?;
     let store = open(dir)?;
     // store-pg.md R40: a backup is a copy of files, which PostgreSQL has not.
     store.files_only()?;
     let revision = crate::principal::fresh_revision()?;
     let pins = store.schema_set().pins().clone();
-    let (files, retention_failure) = crate::backup::take_domains(&store, dir, ctx.now)?;
+    let (files, retention_failure) = crate::backup::take_domains(&store, dir, ctx.now, no_prune)?;
     Ok(Answer::Enveloped {
         pins,
         revision,
         result: json!({"files":files,"retention_failure":retention_failure}),
     })
+}
+
+/// `backup retire-stale-v2`: 4-phase POSIX/SQLite retirement of stale
+/// `academy_{memory,read}.sqlite*` under `ont/v2`.
+pub(crate) fn retire_stale_v2(
+    ctx: &Context,
+    args: &crate::backup::RetireArgs,
+    sql_store: Option<&Path>,
+) -> Result<Answer, Failure> {
+    crate::refuse_read_only(ctx)?;
+    crate::backup::retire_stale_v2(args, sql_store)
 }
 
 fn store_refusal(e: ont_sql::Refusal) -> StoreRefusal {

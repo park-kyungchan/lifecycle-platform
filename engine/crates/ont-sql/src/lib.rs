@@ -645,7 +645,8 @@ fn open_existing_read_only(dir: &Path, path: &Path) -> Result<(Connection, bool)
 
 /// Make a copy of [`Store::backup_to`] a domain file of this core and read
 /// back its pin (`specs/ont/store-sql.md` R27): a link at the path or a
-/// sidecar is `store_path_is_symlink`; the copy is opened read-write and never
+/// sidecar is `store_path_is_symlink`; a hard link (`st_nlink > 1`) is
+/// `store_path_is_hardlinked`; the copy is opened read-write and never
 /// created, its identity checked as R3, put in WAL mode, then its latest
 /// install must be `pin` and its bytes must check as installed bytes with
 /// that pin, else `backup_pin_mismatch`. The connection is closed before the
@@ -656,6 +657,66 @@ pub fn verify_copy(path: &Path, pin: &SchemaPin) -> Result<(), Refusal> {
     let answer = read_copy(&connection, pin);
     let closed = connection.close().map_err(|_| Refusal::store_failure());
     answer.and(closed)
+}
+
+/// Read-only verification of a SQLite domain copy (`file:<path>?immutable=1`,
+/// zero writes, zero WAL/SHM side-files): rejects symlinks
+/// (`store_path_is_symlink`) and hard links (`st_nlink != 1`,
+/// `store_path_is_hardlinked`), checks `PRAGMA application_id`,
+/// `PRAGMA user_version`, `PRAGMA integrity_check == "ok"`, `latest_install`
+/// pin, and `Schema::check_installed_bytes`.
+pub fn verify_copy_readonly(path: &Path, pin: &SchemaPin) -> Result<(), Refusal> {
+    use std::os::unix::fs::MetadataExt;
+    refuse_linked(path)?;
+    let meta = std::fs::symlink_metadata(path).map_err(|_| Refusal::store_failure())?;
+    if !meta.file_type().is_file() {
+        return Err(Refusal::store_failure());
+    }
+    if meta.nlink() != 1 {
+        return Err(Refusal::new("store_path_is_hardlinked"));
+    }
+    let uri = immutable_uri(path);
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_URI
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let connection = db(Connection::open_with_flags(&uri, flags))?;
+    let answer = read_copy_readonly(&connection, pin);
+    let closed = connection.close().map_err(|_| Refusal::store_failure());
+    answer.and(closed)
+}
+
+fn check_integrity_ok(connection: &Connection) -> Result<(), Refusal> {
+    let mut stmt = db(connection.prepare("PRAGMA integrity_check"))?;
+    let rows = db(stmt.query_map([], |r| r.get::<_, String>(0)))?;
+    let mut results = Vec::new();
+    for row in rows {
+        results.push(db(row)?);
+    }
+    if results.len() != 1 || results[0] != "ok" {
+        return Err(Refusal::store_failure());
+    }
+    Ok(())
+}
+
+fn read_copy_readonly(connection: &Connection, pin: &SchemaPin) -> Result<(), Refusal> {
+    db(connection.busy_timeout(BUSY_TIMEOUT))?;
+    db(connection.execute_batch("PRAGMA query_only=1;"))?;
+    let app: i64 = db(connection.query_row("PRAGMA application_id", [], |r| r.get(0)))?;
+    let version: i64 = db(connection.query_row("PRAGMA user_version", [], |r| r.get(0)))?;
+    if app != APPLICATION_ID || version != USER_VERSION {
+        return Err(Refusal::store_failure());
+    }
+    check_integrity_ok(connection)?;
+    let latest = latest_install(connection)?.ok_or_else(Refusal::store_failure)?;
+    let mismatch = || Refusal::new("backup_pin_mismatch");
+    if to_u64(latest.version)? != pin.version || latest.sha256 != pin.sha256 {
+        return Err(mismatch());
+    }
+    match Schema::check_installed_bytes(&latest.bytes, &BTreeSet::new()) {
+        Ok(checked) if checked.pin() == pin => Ok(()),
+        _ => Err(mismatch()),
+    }
 }
 
 fn read_copy(connection: &Connection, pin: &SchemaPin) -> Result<(), Refusal> {
@@ -677,10 +738,19 @@ fn read_copy(connection: &Connection, pin: &SchemaPin) -> Result<(), Refusal> {
     }
 }
 
-/// A symbolic link at `path` or at one of its sidecars is `store_path_is_symlink`.
+fn is_hardlinked(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file() && m.nlink() > 1)
+}
+
+/// A symbolic link at `path` or at one of its sidecars is `store_path_is_symlink`;
+/// a hard link (`st_nlink > 1`) is `store_path_is_hardlinked`.
 fn refuse_linked(path: &Path) -> Result<(), Refusal> {
     if is_link(path) || SIDECARS.iter().any(|s| is_link(&sidecar(path, s))) {
         return Err(Refusal::new("store_path_is_symlink"));
+    }
+    if is_hardlinked(path) || SIDECARS.iter().any(|s| is_hardlinked(&sidecar(path, s))) {
+        return Err(Refusal::new("store_path_is_hardlinked"));
     }
     Ok(())
 }

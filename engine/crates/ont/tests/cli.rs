@@ -1495,3 +1495,54 @@ fn a_command_that_reads_a_request_refuses_a_terminal_at_once() {
     let out = ont::cli::run_from(&args, &b"{}"[..], false, 0, 0);
     assert_eq!(out.code, 0, "{}", out.stdout);
 }
+
+#[test]
+fn backup_no_prune_and_retire_stale_v2_cli_options() {
+    // spec: specs/ont/read-sql.md#R30
+    // spec: specs/ont/read-sql.md#R31
+    let t = Temp::new();
+    assert_eq!(install_example(&t).0, 0);
+    let backup_dir = t.0.join("sql").join("backup");
+    for now in [1000u64, 2000, 3000, 4000] {
+        let (code, ans) = run(
+            &[
+                "--store",
+                &t.store(),
+                "--now",
+                &now.to_string(),
+                "backup",
+                "--no-prune",
+            ],
+            b"",
+        );
+        assert_eq!(code, 0, "now={now}: {ans}");
+    }
+    let names: Vec<String> = std::fs::read_dir(&backup_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names.len(), 4, "--no-prune keeps all 4 backups: {names:?}");
+
+    // --verify-receipt is never admitted.
+    let (code, ans) = run(
+        &[
+            "--store",
+            &t.store(),
+            "backup",
+            "--verify-receipt",
+            "/tmp/nope",
+        ],
+        b"",
+    );
+    assert_eq!(code, 2);
+    assert_eq!(ans["code"], "invalid_argument");
+
+    // backup retire-stale-v2 refuses --now and reports help cleanly.
+    let (code, ans) = run(&["backup", "retire-stale-v2", "--help"], b"");
+    assert_eq!(code, 0, "{ans}");
+    assert_eq!(ans["commands"][0]["command"], "backup retire-stale-v2");
+
+    let (code, ans) = run(&["--now", "2000000000", "backup", "retire-stale-v2"], b"");
+    assert_eq!(code, 2, "{ans}");
+    assert_eq!(ans["code"], "invalid_argument");
+}

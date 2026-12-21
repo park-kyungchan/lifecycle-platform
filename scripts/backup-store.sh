@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Back up the Ontology store with `ont backup` and copy each new backup, encrypted, to an rclone remote
 # (deploy/README.md, "The store's backup"). No argument. Settings: the JSON file named by AP_BACKUP_CONFIG
-# (default /etc/agent-platform/backup.json; a missing file means the defaults and no remote):
+# (default /etc/agent-platform/backup.json; a missing default file means the defaults and no remote; a missing
+# non-default AP_BACKUP_CONFIG is refused with exit 2):
 #   store     the store's path        (default /var/lib/ontology-platform/ont/v2)
 #   state     a directory             (default /var/lib/agent-platform/backup): lock, last.json
 #   remote    an rclone path such as name:dir/sub, or absent
@@ -52,6 +53,9 @@ detail_step=""
 detail_exit=""
 detail_class=""
 remote=""
+verify_restore=0
+ACADEMY_REMOTE_PRUNE_GATE_EPOCH=1797836220
+service_name=${AP_BACKUP_SERVICE:-ont-backup.service}
 
 _pass_clean() {
   local s=$1 cap=$2 out="" i ch len=${#1}
@@ -77,7 +81,7 @@ emit_pass() {
   if command -v python3 > /dev/null 2>&1; then
     line=$(python3 -I -c '
 import json, sys
-(inv, rc_s, cfg_r, cfg_c, lock_r, lock_c, bkp_r, bkp_c, ret_r, ret_c,
+(inv, rc_s, svc_name, cfg_r, cfg_c, lock_r, lock_c, bkp_r, bkp_c, ret_r, ret_c,
  enc_r, enc_c, copy_r, copy_c, list_r, list_c, ver_r, ver_c, prn_r, prn_c,
  fin_r, fin_c, dstep, dexit, dclass) = sys.argv[1:]
 MAX_BYTES = 32768
@@ -118,7 +122,7 @@ if not members:
     add("exit", "ok" if rc == 0 else "failed", "ok" if rc == 0 else f"exit_{rc}")
 inv_clean = clean(inv, 128)
 def render():
-    obj = {"schema": 1, "service": "ont-backup.service", "invocation": inv_clean, "members": members}
+    obj = {"schema": 1, "service": clean(svc_name, 128) or "ont-backup.service", "invocation": inv_clean, "members": members}
     return "AP_PASS " + json.dumps(obj, separators=(",", ":"))
 line = render()
 if len(line.encode("utf-8")) > MAX_LINE:
@@ -129,7 +133,7 @@ if len(line.encode("utf-8")) > MAX_LINE:
         if len(line.encode("utf-8")) <= MAX_LINE:
             break
 sys.stdout.write(line)
-' "$INVOCATION_ID" "$rc" \
+' "$INVOCATION_ID" "$rc" "$service_name" \
   "$pass_config" "$pass_config_code" \
   "$pass_lock" "$pass_lock_code" \
   "$pass_backup" "$pass_backup_code" \
@@ -182,20 +186,37 @@ sys.stdout.write(line)
   if [ -z "$json" ]; then
     if [ "$rc" -eq 0 ]; then _add_fb exit ok ok; else _add_fb exit failed "exit_${rc}"; fi
   fi
-  printf 'AP_PASS {"schema":1,"service":"ont-backup.service","invocation":"%s","members":[%s]}\n' "$inv_safe" "$json" >&2
+  local svc_safe
+  _pass_clean "$service_name" 128; svc_safe=${REPLY:-ont-backup.service}
+  printf 'AP_PASS {"schema":1,"service":"%s","invocation":"%s","members":[%s]}\n' "$svc_safe" "$inv_safe" "$json" >&2
 }
 trap emit_pass EXIT
 
-cfg=${AP_BACKUP_CONFIG-/etc/agent-platform/backup.json}
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --verify-restore) verify_restore=1; shift ;;
+    *) pass_config=failed; pass_config_code=config_invalid; echo "refuse: unknown argument" >&2; exit 2 ;;
+  esac
+done
+
+default_cfg=/etc/agent-platform/backup.json
+cfg=${AP_BACKUP_CONFIG-$default_cfg}
 [ -n "$cfg" ] || { pass_config=failed; pass_config_code=config_empty; echo "refuse: AP_BACKUP_CONFIG is empty" >&2; exit 2; }
+if [ "$cfg" != "$default_cfg" ] && [ ! -e "$cfg" ]; then
+  pass_config=failed; pass_config_code=config_missing
+  echo "refuse: AP_BACKUP_CONFIG does not exist" >&2
+  exit 2
+fi
 # The settings, validated, one per line: store, state, remote (empty: none), keep, keep_daily, recipient (empty: none).
 mapfile -t cfgv < <(python3 -I -c '
 import json, os, re, sys
-p = sys.argv[1]
+p, default_p = sys.argv[1], sys.argv[2]
 d = {}
 if os.path.exists(p):
     d = json.load(open(p))
     assert isinstance(d, dict)
+elif p != default_p:
+    sys.exit(2)
 def text(k, default):
     v = d.get(k, default)
     assert isinstance(v, str) and v and v.startswith("/") and not re.search(r"[\x00-\x1f]", v), k
@@ -210,7 +231,7 @@ keep_daily = d.get("keep_daily", 0)
 assert type(keep_daily) is int and 0 <= keep_daily <= 400, "keep_daily"
 recipient = text("recipient", "/") if "recipient" in d else ""
 print(store, state, remote, keep, keep_daily, recipient, sep="\n")
-' "$cfg" 2> /dev/null) || { pass_config=failed; pass_config_code=config_invalid; echo "refuse: the settings file is not valid" >&2; exit 2; }
+' "$cfg" "$default_cfg" 2> /dev/null) || { pass_config=failed; pass_config_code=config_invalid; echo "refuse: the settings file is not valid" >&2; exit 2; }
 [ "${#cfgv[@]}" -eq 6 ] || { pass_config=failed; pass_config_code=config_invalid; echo "refuse: the settings file is not valid" >&2; exit 2; }
 store=${cfgv[0]}; state=${cfgv[1]}; remote=${cfgv[2]}; keep=${cfgv[3]}; keep_daily=${cfgv[4]}; recipient=${cfgv[5]}
 [ -n "$store" ] && [ -n "$state" ] || { pass_config=failed; pass_config_code=config_invalid; echo "refuse: a path setting is empty" >&2; exit 2; }
@@ -320,7 +341,7 @@ if ! flock -n 9; then
   exit 0
 fi
 pass_lock=ok; pass_lock_code=ok
-rm -rf -- "$state"/.last.json.* "$state"/.enc.*   # files a killed run left; this run holds the lock
+rm -rf -- "$state"/.last.json.* "$state"/.enc.* "$state"/.tier1.*   # files a killed run left; this run holds the lock
 
 now() { date -u "$1"; }
 
@@ -353,7 +374,7 @@ detail_step=""; detail_exit=""; detail_class=""
 finish() {
   local tmp
   pass_finish=failed; pass_finish_code=finish_failed
-  rm -rf -- "$state"/.enc.*
+  rm -rf -- "$state"/.enc.* "$state"/.tier1.*
   tmp=$(mktemp "$state/.last.json.XXXXXX")
   python3 -I -c '
 import json, sys
@@ -511,6 +532,108 @@ except Exception:
   fi
 fi
 pass_backup=ok; pass_backup_code=ok
+
+# Tier-1 verification for academy* SQLite stores: verify the copied snapshot(s)
+# with `ONT_ROLE=academy ont --sql-store <t1dir> describe == ok` (zero PII printed).
+if [ "$mode" = sql ]; then
+  has_academy=0
+  for entry in "${sql_entries[@]}"; do
+    IFS=$'\t' read -r domain _ _ <<< "$entry"
+    if [[ "$domain" == academy* ]]; then
+      has_academy=1
+      break
+    fi
+  done
+  if [ "$has_academy" -eq 1 ]; then
+    t1dir=$(mktemp -d "$state/.tier1.XXXXXX") || {
+      pass_backup=failed; pass_backup_code=tier1_verify_failed
+      [ -z "$remote" ] || { pass_copy=skipped; pass_copy_code=tier1_verify_failed; }
+      code=tier1_verify_failed; remote_state=none; finish 4
+    }
+    chmod 0700 -- "$t1dir" || {
+      pass_backup=failed; pass_backup_code=tier1_verify_failed
+      [ -z "$remote" ] || { pass_copy=skipped; pass_copy_code=tier1_verify_failed; }
+      code=tier1_verify_failed; remote_state=none; finish 4
+    }
+    for entry in "${sql_entries[@]}"; do
+      IFS=$'\t' read -r domain _ fpath <<< "$entry"
+      cp -- "$fpath" "$t1dir/${domain}.sqlite" && chmod 0600 -- "$t1dir/${domain}.sqlite" || {
+        pass_backup=failed; pass_backup_code=tier1_verify_failed
+        [ -z "$remote" ] || { pass_copy=skipped; pass_copy_code=tier1_verify_failed; }
+        code=tier1_verify_failed; remote_state=none; finish 4
+      }
+    done
+    # Copy `<store>/roles.json` when present (matching `ont` principal.rs R113
+    # rules: regular non-symlink, owned by uid 0 or real uid, not group/other
+    # writable, <= 65536 bytes) into `$t1dir/roles.json` with mode 0600 so
+    # role-checked academy stores admit `ONT_ROLE=academy`.
+    python3 -I -c '
+import errno, os, stat, sys
+ROLES_MAX = 65536
+src = os.path.join(sys.argv[1], "roles.json")
+dst = os.path.join(sys.argv[2], "roles.json")
+rflags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0) | getattr(os, "O_CLOEXEC", 0)
+try:
+    fd = os.open(src, rflags)
+except OSError as e:
+    if e.errno == errno.ENOENT:
+        sys.exit(0)
+    sys.exit(1)
+try:
+    st = os.fstat(fd)
+    uid = os.getuid()
+    if not stat.S_ISREG(st.st_mode) or st.st_uid not in (0, uid) or (st.st_mode & 0o022) != 0:
+        sys.exit(1)
+    chunks = []
+    total = 0
+    while total <= ROLES_MAX:
+        chunk = os.read(fd, ROLES_MAX + 1 - total)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    if total > ROLES_MAX:
+        sys.exit(1)
+    data = b"".join(chunks)
+finally:
+    os.close(fd)
+wflags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+wfd = os.open(dst, wflags, 0o600)
+try:
+    os.fchmod(wfd, 0o600)
+    view = memoryview(data)
+    written = 0
+    while written < len(data):
+        n = os.write(wfd, view[written:])
+        if n <= 0:
+            sys.exit(1)
+        written += n
+finally:
+    os.close(wfd)
+' "$store" "$t1dir" 2> /dev/null || {
+      rm -rf -- "$t1dir"
+      pass_backup=failed; pass_backup_code=tier1_verify_failed
+      [ -z "$remote" ] || { pass_copy=skipped; pass_copy_code=tier1_verify_failed; }
+      code=tier1_verify_failed; remote_state=none; finish 4
+    }
+    t1_out=$(printf '{}' | ONT_ROLE=academy ont --sql-store "$t1dir" describe 2> /dev/null) || t1_out=""
+    t1_ok=$(python3 -I -c '
+import json, sys
+try:
+    a = json.loads(sys.argv[1])
+    print("ok" if isinstance(a, dict) and a.get("status") == "ok" else "")
+except Exception:
+    pass
+' "$t1_out" 2> /dev/null) || t1_ok=""
+    rm -rf -- "$t1dir"
+    if [ "$t1_ok" != ok ]; then
+      pass_backup=failed; pass_backup_code=tier1_verify_failed
+      [ -z "$remote" ] || { pass_copy=skipped; pass_copy_code=tier1_verify_failed; }
+      code=tier1_verify_failed; remote_state=none; finish 4
+    fi
+  fi
+fi
+
 if [ "$retention" != "null" ] && [ -n "$retention" ]; then
   pass_retention=failed
   pass_retention_code=$(python3 -I -c 'import json, sys
@@ -533,7 +656,7 @@ if [ -f "$recipient" ] && [ -s "$recipient" ]; then
   [[ "$rsha" =~ ^[0-9a-f]{64}$ ]] || rsha=""
 fi
 [ -n "$rsha" ] || { pass_encrypt=failed; pass_encrypt_code=encrypt_failed; code=encrypt_failed; finish 3; }
-if [ -n "$prev" ] && [ "$sha" = "$prev" ] && [ "$rsha" = "$prev_rsha" ]; then
+if [ "$verify_restore" -eq 0 ] && [ -n "$prev" ] && [ "$sha" = "$prev" ] && [ "$rsha" = "$prev_rsha" ]; then
   pass_copy=skipped; pass_copy_code=unchanged
   remote_state=unchanged; finish 0
 fi
@@ -642,8 +765,14 @@ if [ "$mode" = sql ]; then
   pass_verify=ok; pass_verify_code=ok
   remote_state=copied
   remote_name=$(IFS=,; printf '%s' "${remote_names[*]}")
+  os_epoch=$(date -u +%s)
+  all_gated=1
   for (( i = 0; i < ${#domains[@]}; i++ )); do
     domain=${domains[i]}; name=${remote_names[i]}
+    if [[ "$domain" == academy* ]] && [ "$os_epoch" -lt "$ACADEMY_REMOTE_PRUNE_GATE_EPOCH" ]; then
+      continue
+    fi
+    all_gated=0
     mapfile -t old < <(candidates "^${domain}-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\.sqlite(\.gpg)?$")
     mapfile -t gone < <(printf '%s\n' "${old[@]}" | prune_names "$keep" "$keep_daily" "$name")
     for g in "${gone[@]}"; do
@@ -651,7 +780,11 @@ if [ "$mode" = sql ]; then
       delete_one "$g"
     done
   done
-  pass_prune=ok; pass_prune_code=ok
+  if [ "$all_gated" -eq 1 ] && [ "${#domains[@]}" -gt 0 ]; then
+    pass_prune=skipped; pass_prune_code=pre_gate_blocked
+  else
+    pass_prune=ok; pass_prune_code=ok
+  fi
 elif [ "$mode" = pg ]; then
   enc=$work/backup.gpg
   encrypt_one "$backup" "$enc" || { pass_encrypt=failed; pass_encrypt_code=encrypt_failed; code=encrypt_failed; finish 3; }
