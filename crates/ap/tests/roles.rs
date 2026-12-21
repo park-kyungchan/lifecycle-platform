@@ -521,6 +521,7 @@ fn every_service_names_its_role() {
                 | "ap-load-series"
                 | "ap-size-report"
                 | "ap-pg"
+                | "ap-pg-archive-fn-calls"
                 | "ap-pg-dump"
                 | "ap-pg-dump-hot"
                 | "ap-store-archive"
