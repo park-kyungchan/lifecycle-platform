@@ -3776,7 +3776,7 @@ exit 2
     assert_eq!(cloud_rec["pc_min_wsl_available_mb"], 24576, "{cloud_rec}");
 
     // 2. PC down + whole check (`./check`, no command given), VM left running by part 1 -> runs on
-    // cloud without another start; each call emitted one `check_host_switch` event.
+    // cloud without another start; steady-state repeat emits no second `check_host_switch` event.
     let out = w.ap(&[&d]);
     assert_eq!(out.status.code(), Some(3), "{out:?}");
     assert_eq!(
@@ -3789,15 +3789,15 @@ exit 2
     assert_eq!(cloud_rec["reason"], "pc_unreachable", "{cloud_rec}");
     let orch_state: Value =
         serde_json::from_str(&fs::read_to_string(w.p("orchestrator/state.json")).unwrap()).unwrap();
-    for i in 0..2 {
-        let ev = &orch_state["inbox"][i];
-        assert_eq!(ev["event_kind"], "check_host_switch", "{orch_state}");
-        assert_eq!(
-            ev["payload"],
-            serde_json::json!({"reason": "pc_unreachable", "host": "cloud"}),
-            "{orch_state}"
-        );
-    }
+    let inbox = orch_state["inbox"].as_array().unwrap();
+    assert_eq!(inbox.len(), 1, "{orch_state}");
+    let ev = &inbox[0];
+    assert_eq!(ev["event_kind"], "check_host_switch", "{orch_state}");
+    assert_eq!(
+        ev["payload"],
+        serde_json::json!({"reason": "pc_unreachable", "host": "cloud"}),
+        "{orch_state}"
+    );
 
     // 3. PC down + light command, VM stopped and its start failing -> runs here
     // (`cloud_start_failed`).
