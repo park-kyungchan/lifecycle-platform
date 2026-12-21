@@ -26,7 +26,7 @@ use std::{
 /// The default mtime+size cache of parsed session JSONL summaries (used when `--store` is unset or
 /// `AP_SESSIONS_CACHE` names a path). Holds only numeric/metadata aggregates, never message text or tool inputs.
 const DEFAULT_CACHE: &str = "/var/lib/agent-platform/measure/sessions-cache.json";
-const CACHE_VERSION: u32 = 2;
+const CACHE_VERSION: u32 = 3;
 
 /// The prices `ap` was built with (R2).
 const PRICES: &str = include_str!("../../../../evals/prices.tsv");
@@ -486,12 +486,35 @@ const KINDS: usize = 5; // input, output, cache_read, cache_write_5m, cache_writ
 /// `None` means unmeasured / omitted by the CLI and MUST be omitted from `record_session`
 /// and `extend_session` (never fabricated as `0`).
 type NullableTokens = [Option<u64>; 4];
+fn merge_opt_max(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.max(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+fn merge_opt_sum(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x + y),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+fn opt_to_pricing(tok: &[Option<u64>; KINDS]) -> [u64; KINDS] {
+    [
+        tok[0].unwrap_or(0),
+        tok[1].unwrap_or(0),
+        tok[2].unwrap_or(0),
+        tok[3].unwrap_or(0),
+        tok[4].unwrap_or(0),
+    ]
+}
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Message {
     ts: String,
     model: Option<String>,
     sessions: BTreeSet<String>,
-    tok: [u64; KINDS],
+    tok: [Option<u64>; KINDS],
     cwd: String,
 }
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -596,8 +619,8 @@ struct Read {
     cached: u64,
     unreadable: u64,
 }
-fn num(v: &Value) -> u64 {
-    v.as_u64().unwrap_or(0)
+fn opt_num(v: Option<&Value>) -> Option<u64> {
+    v.and_then(Value::as_u64)
 }
 fn text_of(content: &Value) -> String {
     match content {
@@ -661,22 +684,18 @@ impl Read {
             Some("assistant") => {
                 let mid = m["id"].as_str();
                 if let (Some(mid), Some(u)) = (mid, m["usage"].as_object()) {
-                    let cc = &u.get("cache_creation").cloned().unwrap_or(Value::Null);
-                    let (w5, w1) = match cc.is_object() {
-                        true => (
-                            num(&cc["ephemeral_5m_input_tokens"]),
-                            num(&cc["ephemeral_1h_input_tokens"]),
+                    let cc = u.get("cache_creation");
+                    let (w5, w1) = match cc.and_then(Value::as_object) {
+                        Some(obj) => (
+                            opt_num(obj.get("ephemeral_5m_input_tokens")),
+                            opt_num(obj.get("ephemeral_1h_input_tokens")),
                         ),
-                        false => (
-                            num(u.get("cache_creation_input_tokens").unwrap_or(&Value::Null)),
-                            0,
-                        ),
+                        None => (opt_num(u.get("cache_creation_input_tokens")), None),
                     };
-                    let get = |k: &str| num(u.get(k).unwrap_or(&Value::Null));
                     let tok = [
-                        get("input_tokens"),
-                        get("output_tokens"),
-                        get("cache_read_input_tokens"),
+                        opt_num(u.get("input_tokens")),
+                        opt_num(u.get("output_tokens")),
+                        opt_num(u.get("cache_read_input_tokens")),
                         w5,
                         w1,
                     ];
@@ -696,7 +715,7 @@ impl Read {
                         }
                         Some(rec) => {
                             for (k, v) in tok.iter().enumerate() {
-                                rec.tok[k] = rec.tok[k].max(*v);
+                                rec.tok[k] = merge_opt_max(rec.tok[k], *v);
                             }
                             rec.sessions.insert(sid.to_owned());
                             if !ts.is_empty() && ts < rec.ts.as_str() {
@@ -809,7 +828,7 @@ impl Read {
                 }
                 Some(rec) => {
                     for (k, v) in m.tok.iter().enumerate() {
-                        rec.tok[k] = rec.tok[k].max(*v);
+                        rec.tok[k] = merge_opt_max(rec.tok[k], *v);
                     }
                     for s in &m.sessions {
                         rec.sessions.insert(s.clone());
@@ -1031,7 +1050,7 @@ struct Run {
     cwd: String,
     account: String,
     stage_read: bool,
-    messages: Vec<(String, [u64; KINDS])>,
+    messages: Vec<(String, [Option<u64>; KINDS])>,
     models: BTreeMap<String, u64>,
     days: BTreeMap<String, Day>,
     started_at: Option<String>,
@@ -1056,6 +1075,8 @@ struct Run {
     has_tokens: bool,
     /// True when the run originated from an authoritative native CLI transcript (Claude/AGY).
     is_native: bool,
+    /// Legacy `Key::Record(path)` sidecar path for pre-upgrade deduplication.
+    legacy_record: Option<String>,
 }
 
 fn under(path: &str, root: &str) -> bool {
@@ -1364,12 +1385,20 @@ fn assemble(
         let Some(key) = p.key_of(&session, &ts, &cwd) else {
             continue;
         };
-        let usd = price_or_track(model.as_deref(), &tok, &o.rates, &mut p.unpriced_models);
+        let tok_pricing = opt_to_pricing(&tok);
+        let usd = price_or_track(
+            model.as_deref(),
+            &tok_pricing,
+            &o.rates,
+            &mut p.unpriced_models,
+        );
         let Some(run) = p.runs.get_mut(&key) else {
             continue;
         };
         run.messages.push((ts.clone(), tok));
-        run.has_tokens = true;
+        if tok.iter().any(Option::is_some) {
+            run.has_tokens = true;
+        }
         run.is_native = true;
         *run.models
             .entry(model.unwrap_or_else(|| "unknown".into()))
@@ -1529,7 +1558,9 @@ fn assemble(
         run.has_tokens = st.has_tokens;
         run.nullable_tokens = Some(st.nullable_tokens);
         if st.has_tokens || msgs > 0 {
-            run.messages.push((started, st.tokens));
+            let nt = st.nullable_tokens;
+            run.messages
+                .push((started, [nt[0], nt[1], nt[2], nt[3], None]));
             *run.models.entry(st.model.clone()).or_default() += msgs.max(1);
         }
         let d = run.days.entry(day.to_owned()).or_default();
@@ -1728,26 +1759,26 @@ struct AgyLine {
     #[serde(default)]
     tool_calls: Option<Vec<Value>>,
 }
-/// A token count of a transcript line: a whole number or its decimal text; an absent member is 0.
-fn agy_count(v: Option<&Value>) -> Option<u64> {
+/// A token count of a transcript line: a whole number or its decimal text; an absent/null member is None.
+fn agy_count_opt(v: Option<&Value>) -> Result<Option<u64>, ()> {
     match v {
-        None => Some(0),
-        Some(Value::Number(n)) => n.as_u64(),
-        Some(Value::String(t)) => t.parse().ok(),
-        Some(_) => None,
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => n.as_u64().map(Some).ok_or(()),
+        Some(Value::String(t)) => t.parse::<u64>().map(Some).ok_or(()),
+        Some(_) => Err(()),
     }
 }
 /// One model call of a transcript line (a line with `input_tokens`): its time (UTC, to the second), model and
-/// tokens. `Err` for a line that is not such a call as it should be.
-/// A call: its time, its model and its tokens.
-type AgyCall = (String, String, [u64; KINDS]);
+/// per-field nullable tokens. `Err` for a line that is not such a call as it should be.
+/// A call: its time, its model and its nullable tokens.
+type AgyCall = (String, String, [Option<u64>; KINDS]);
 fn agy_call_from_line(line: &AgyLine) -> Result<Option<AgyCall>, ()> {
-    let Some(input) = line.input_tokens.as_ref() else {
+    if line.input_tokens.is_none() {
         return Ok(None);
-    };
-    let input = agy_count(Some(input)).ok_or(())?;
-    let read = agy_count(line.cache_read_tokens.as_ref()).ok_or(())?;
-    let output = agy_count(line.output_tokens.as_ref()).ok_or(())?;
+    }
+    let input = agy_count_opt(line.input_tokens.as_ref())?.ok_or(())?;
+    let read = agy_count_opt(line.cache_read_tokens.as_ref())?;
+    let output = agy_count_opt(line.output_tokens.as_ref())?;
     let at = (line.created_at.as_ref())
         .and_then(Value::as_str)
         .and_then(parse_rfc3339)
@@ -1757,7 +1788,11 @@ fn agy_call_from_line(line: &AgyLine) -> Result<Option<AgyCall>, ()> {
         .filter(|m| !m.is_empty())
         .unwrap_or("unknown")
         .to_owned();
-    Ok(Some((utc(at), model, [input, output, read, 0, 0])))
+    Ok(Some((
+        utc(at),
+        model,
+        [Some(input), output, read, None, None],
+    )))
 }
 /// Subagent `conversationId` values returned by `invoke_subagent` in a `GENERIC` tool-response line.
 /// Lines with `exit_code` are shell command outputs and are ignored to prevent false positives.
@@ -1797,6 +1832,8 @@ struct AgyRead {
     conversations: BTreeMap<String, AgyConvData>,
     /// By discovered subagent conversation: parent Lead's intent and its `AgyConvData`.
     subagents: BTreeMap<String, (String, AgyConvData)>,
+    /// By adhoc AGY native session id: role from sidecar and its `AgyConvData`.
+    adhoc: BTreeMap<String, (String, AgyConvData)>,
     read: u64,
     missing: u64,
     unreadable: u64,
@@ -1907,6 +1944,7 @@ fn read_agy_transcript(
 fn read_agy_leads(
     accounts: &[PathBuf],
     leads: &BTreeMap<String, String>,
+    adhoc_agy: &BTreeMap<String, String>,
     staged: &BTreeSet<&str>,
     since_epoch: u64,
     since: &str,
@@ -1981,6 +2019,31 @@ fn read_agy_leads(
             pending.push_back((child, parent_intent.clone()));
         }
     }
+    for (conversation, role) in adhoc_agy {
+        if staged.contains(conversation.as_str())
+            || leads.contains_key(conversation)
+            || !conversation_id(conversation)
+            || !seen.insert(conversation.clone())
+        {
+            continue;
+        }
+        if !include_academy && academy(conversation, false) {
+            *skipped += 1;
+            continue;
+        }
+        let Some((data, _subs)) = read_agy_transcript(
+            accounts,
+            conversation,
+            since_epoch,
+            since,
+            domain_clis,
+            false,
+            &mut r,
+        ) else {
+            continue;
+        };
+        r.adhoc.insert(conversation.clone(), (role.clone(), data));
+    }
     r
 }
 fn insert_agy_run(
@@ -2009,9 +2072,17 @@ fn insert_agy_run(
         if day.as_str() < p.o.since.as_str() {
             continue;
         }
-        let usd = price_or_track(Some(&model), &tok, &p.o.rates, &mut p.unpriced_models);
+        let tok_pricing = opt_to_pricing(&tok);
+        let usd = price_or_track(
+            Some(&model),
+            &tok_pricing,
+            &p.o.rates,
+            &mut p.unpriced_models,
+        );
         run.messages.push((ts, tok));
-        run.has_tokens = true;
+        if tok.iter().any(Option::is_some) {
+            run.has_tokens = true;
+        }
         *run.models.entry(model).or_default() += 1;
         let d = run.days.entry(day).or_default();
         d.messages += 1;
@@ -2041,6 +2112,9 @@ fn add_agy_leads(p: &mut Pass<'_>, agy: AgyRead, leads: &BTreeMap<String, String
     }
     for (conversation, (parent_intent, data)) in agy.subagents {
         insert_agy_run(p, conversation, SUBAGENT, Some(parent_intent), data);
+    }
+    for (conversation, (role, data)) in agy.adhoc {
+        insert_agy_run(p, conversation, &role, None, data);
     }
 }
 
@@ -2156,6 +2230,8 @@ struct ExtraRun {
     has_tokens: bool,
     is_batch: bool,
     stage_read: bool,
+    has_native_session: bool,
+    legacy_record: Option<String>,
 }
 
 /// Parses an RFC 3339 timestamp or `YYYY-MM-DD` date string into `(epoch, canonical_utc_second)`.
@@ -2269,6 +2345,22 @@ fn read_adhoc_runs(
             .filter(|a| !a.is_empty());
         if let Some(attempts) = attempts_arr {
             let single_attempt = attempts.len() == 1;
+            let top_session = text("session");
+            // Track occurrences of `session` across attempts for legacy sidecars lacking
+            // `native_session_id` so shared `--session` labels never collide or drop.
+            let mut legacy_session_counts: BTreeMap<String, usize> = BTreeMap::new();
+            for att_val in attempts {
+                if let Some(att) = att_val.as_object()
+                    && !att.contains_key("native_session_id")
+                    && let Some(s) = att
+                        .get("session")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                {
+                    *legacy_session_counts.entry(s.to_owned()).or_default() += 1;
+                }
+            }
+            let mut legacy_claimed = false;
             for (i, att_val) in attempts.iter().enumerate() {
                 let Some(att) = att_val.as_object() else {
                     continue;
@@ -2302,10 +2394,32 @@ fn read_adhoc_runs(
                             .map(str::to_owned)
                     })
                     .unwrap_or_else(|| top_account.clone());
-                let att_session = att_text("session");
-                let session = match att_session {
-                    Some(s) if Some(s.as_str()) != trace_id.as_deref() && s != attempt_id => s,
-                    _ => attempt_id.clone(),
+                let (session, has_native_session) = if att.contains_key("native_session_id") {
+                    match att_text("native_session_id") {
+                        Some(nsid) => (nsid, true),
+                        None => (attempt_id.clone(), false),
+                    }
+                } else {
+                    match att_text("session") {
+                        Some(s)
+                            if Some(s.as_str()) != trace_id.as_deref()
+                                && s != attempt_id
+                                && legacy_session_counts.get(&s).copied().unwrap_or(0) == 1 =>
+                        {
+                            (s, true)
+                        }
+                        _ => (attempt_id.clone(), false),
+                    }
+                };
+                let legacy_record = if !legacy_claimed
+                    && (single_attempt
+                        || Some(session.as_str()) == top_session.as_deref()
+                        || idx == attempts.len())
+                {
+                    legacy_claimed = true;
+                    Some(path_str.clone())
+                } else {
+                    None
                 };
                 let effort = effort_of(
                     att_text("effort").as_deref().or(text("effort").as_deref()),
@@ -2371,12 +2485,18 @@ fn read_adhoc_runs(
                     has_tokens,
                     is_batch: false,
                     stage_read: false,
+                    has_native_session,
+                    legacy_record,
                 });
             }
             continue;
         }
 
-        let session = text("session")
+        let explicit_session = text("session");
+        let has_native_session = explicit_session
+            .as_deref()
+            .is_some_and(|s| Some(s) != trace_id.as_deref());
+        let session = explicit_session
             .or_else(|| trace_id.clone())
             .unwrap_or_else(|| format!("adhoc-{}", &hex32(&top_runtime, "", &path_str)[..16]));
         let effort = effort_of(text("effort").as_deref(), &top_model);
@@ -2424,6 +2544,8 @@ fn read_adhoc_runs(
             has_tokens,
             is_batch: false,
             stage_read: false,
+            has_native_session,
+            legacy_record: Some(path_str),
         });
     }
     (out, skipped, unreadable)
@@ -2546,6 +2668,8 @@ fn read_vertex_ledger(path: &Path, since: &str) -> Vec<ExtraRun> {
             has_tokens,
             is_batch: true,
             stage_read: false,
+            has_native_session: false,
+            legacy_record: None,
         });
     }
     out
@@ -2683,6 +2807,8 @@ fn read_claude_ledger(path: &Path, since: &str) -> Vec<ExtraRun> {
             has_tokens: false,
             is_batch: true,
             stage_read: false,
+            has_native_session: false,
+            legacy_record: None,
         });
     }
     out
@@ -2729,10 +2855,13 @@ fn add_extra_runs(p: &mut Pass<'_>, extras: Vec<ExtraRun>) {
             nullable_tokens: Some(er.nullable_tokens),
             has_tokens: er.has_tokens,
             is_native: false,
+            legacy_record: er.legacy_record,
             ..Run::default()
         };
         if er.has_tokens || er.messages > 0 {
-            run.messages.push((er.started_at, er.tokens));
+            let nt = er.nullable_tokens;
+            run.messages
+                .push((er.started_at, [nt[0], nt[1], nt[2], nt[3], None]));
             *run.models.entry(er.model).or_default() += er.messages.max(1);
         }
         let d = run.days.entry(day).or_default();
@@ -2820,9 +2949,23 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
         .map(|st| st.session.as_str())
         .filter(|v| !v.is_empty())
         .collect();
+    let mut adhoc_agy: BTreeMap<String, String> = BTreeMap::new();
+    for er in &extras {
+        if er.runtime == RUNTIME_AGY
+            && !er.is_batch
+            && er.has_native_session
+            && conversation_id(&er.session)
+            && !leads.contains_key(&er.session)
+        {
+            adhoc_agy
+                .entry(er.session.clone())
+                .or_insert_with(|| er.role.clone());
+        }
+    }
     let agy = read_agy_leads(
         &agy_accounts,
         &leads,
+        &adhoc_agy,
         &staged,
         since_epoch,
         &o.since,
@@ -2878,12 +3021,25 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
     let mut keys: BTreeSet<Key> = p.runs.keys().cloned().collect();
     keys.extend(doors.keys().map(|r| Key::Record(r.clone())));
     keys.extend(by_key.keys().cloned());
+    let mut matched_legacy: BTreeSet<Key> = BTreeSet::new();
     for key in keys {
+        if matched_legacy.contains(&key) {
+            continue;
+        }
         let mine = p.runs.remove(&key);
         if mine.is_none() && p.skipped_route.contains(&key) {
             continue;
         }
-        let existing = by_key.get(&key);
+        let existing = by_key.get(&key).or_else(|| {
+            let lr = mine.as_ref()?.legacy_record.as_deref()?;
+            let lkey = Key::Record(lr.to_owned());
+            if by_key.contains_key(&lkey) {
+                matched_legacy.insert(lkey.clone());
+                by_key.get(&lkey)
+            } else {
+                None
+            }
+        });
         let record = match &key {
             Key::Record(r) => r.clone(),
             Key::Session(_) => String::new(),
@@ -2910,6 +3066,7 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
             Key::Record(r) => stage_by_path.get(r).map(|&i| &p.stages[i]),
             Key::Session(_) => None,
         };
+        let mut extended = false;
         let target: Value = match existing {
             Some((k, f)) => {
                 let started = f["started_at"].as_str().unwrap_or_default();
@@ -2923,7 +3080,7 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
                 // native transcript (even when `native.ended_at <= existing.ended_at`).
                 if let Some(run) = mine.as_ref().filter(|_| f["state"] == "session") {
                     let ended = f["ended_at"].as_str().unwrap_or_default().to_owned();
-                    let later: Vec<&(String, [u64; KINDS])> = run
+                    let later: Vec<&(String, [Option<u64>; KINDS])> = run
                         .messages
                         .iter()
                         .filter(|(ts, _)| second(ts) > ended)
@@ -2935,43 +3092,41 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
                         stored_opt("cache_read_tokens"),
                         stored_opt("cache_write_tokens"),
                     ];
-                    let sum_all = |i: &[usize]| -> u64 {
-                        run.messages
-                            .iter()
-                            .map(|(_, tok)| i.iter().map(|k| tok[*k]).sum::<u64>())
-                            .sum()
+                    let sum_msgs = |msgs: &[&(String, [Option<u64>; KINDS])]| -> NullableTokens {
+                        let mut acc: NullableTokens = [None; 4];
+                        for (_, tok) in msgs {
+                            acc[0] = merge_opt_sum(acc[0], tok[0]);
+                            acc[1] = merge_opt_sum(acc[1], tok[1]);
+                            acc[2] = merge_opt_sum(acc[2], tok[2]);
+                            let cw = merge_opt_sum(tok[3], tok[4]);
+                            acc[3] = merge_opt_sum(acc[3], cw);
+                        }
+                        acc
                     };
+                    let all_refs: Vec<&(String, [Option<u64>; KINDS])> =
+                        run.messages.iter().collect();
                     let arriving_tok: NullableTokens = if let Some(nt) = run.nullable_tokens {
                         nt
                     } else if run.has_tokens {
-                        [
-                            Some(sum_all(&[0])),
-                            Some(sum_all(&[1])),
-                            Some(sum_all(&[2])),
-                            Some(sum_all(&[3, 4])),
-                        ]
+                        sum_msgs(&all_refs)
                     } else {
                         [None; 4]
                     };
                     let has_later = !later.is_empty();
-                    let stored_has_null = stored_tok.iter().any(Option::is_none);
+                    let covers_session = started.get(..10).is_some_and(|d| d >= o.since.as_str());
+                    let fills_missing = stored_tok
+                        .iter()
+                        .zip(arriving_tok.iter())
+                        .any(|(st, arr)| matches!((st, arr), (None, Some(_))));
+                    let native_exceeds_stored = stored_tok
+                        .iter()
+                        .zip(arriving_tok.iter())
+                        .any(|(st, arr)| matches!((st, arr), (Some(s), Some(a)) if a > s));
                     let native_backfill = run.is_native
                         && run.has_tokens
-                        && (stored_has_null
-                            || stored_tok
-                                .iter()
-                                .zip(arriving_tok.iter())
-                                .any(|(st, arr)| match (st, arr) {
-                                    (None, Some(_)) => true,
-                                    (Some(s), Some(a)) if !has_later && a > s => true,
-                                    _ => false,
-                                }));
-                    let sidecar_backfill = !run.is_native
-                        && run.has_tokens
-                        && stored_tok
-                            .iter()
-                            .zip(arriving_tok.iter())
-                            .any(|(st, arr)| matches!((st, arr), (None, Some(_))));
+                        && (fills_missing
+                            || ((covers_session || !has_later) && native_exceeds_stored));
+                    let sidecar_backfill = !run.is_native && run.has_tokens && fills_missing;
                     let ext_payload: Option<Value> = if native_backfill {
                         let native_ended = run
                             .ended_at
@@ -3004,20 +3159,19 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
                             .map(|(ts, _)| second(ts))
                             .max()
                             .unwrap_or_default();
-                        let sum = |i: &[usize]| -> u64 {
-                            later
-                                .iter()
-                                .map(|(_, tok)| i.iter().map(|k| tok[*k]).sum::<u64>())
-                                .sum()
-                        };
-                        Some(json!({
-                            "run": id("run", k),
-                            "ended_at": last,
-                            "input_tokens": stored_tok[0].unwrap_or(0) + sum(&[0]),
-                            "cache_read_tokens": stored_tok[2].unwrap_or(0) + sum(&[2]),
-                            "cache_write_tokens": stored_tok[3].unwrap_or(0) + sum(&[3, 4]),
-                            "output_tokens": stored_tok[1].unwrap_or(0) + sum(&[1]),
-                        }))
+                        let later_tok = sum_msgs(&later);
+                        let mut x = json!({"run": id("run", k), "ended_at": last});
+                        for (name, (st, lt)) in [
+                            ("input_tokens", (stored_tok[0], later_tok[0])),
+                            ("output_tokens", (stored_tok[1], later_tok[1])),
+                            ("cache_read_tokens", (stored_tok[2], later_tok[2])),
+                            ("cache_write_tokens", (stored_tok[3], later_tok[3])),
+                        ] {
+                            if let Some(v) = merge_opt_sum(st, lt) {
+                                x[name] = json!(v);
+                            }
+                        }
+                        Some(x)
                     } else if sidecar_backfill {
                         let run_ended = run.ended_at.as_deref().map(second).unwrap_or_default();
                         let new_ended = if run_ended > ended {
@@ -3061,6 +3215,7 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
                         match store::unit_action(s, st, &actor, "extend_session", rid, x) {
                             Ok(a) if a.outcome == "applied" => {
                                 t.extended += 1;
+                                extended = true;
                                 changed.insert(k.clone());
                             }
                             Ok(_) => {}
@@ -3108,12 +3263,6 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
                         .max()
                         .unwrap_or_default()
                 });
-                let sum = |i: &[usize]| -> u64 {
-                    run.messages
-                        .iter()
-                        .map(|(_, tok)| i.iter().map(|k| tok[*k]).sum::<u64>())
-                        .sum()
-                };
                 let mut x = json!({"session": cut(&run.session, 200), "role": cut(&run.role, 40),
                     "runtime": cut(runtime, 40), "model": cut(&model, 80), "started_at": first, "ended_at": last,
                     "host": id("host", "local")});
@@ -3121,12 +3270,15 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
                 let tok_fields: NullableTokens = if let Some(nt) = run.nullable_tokens {
                     nt
                 } else if run.has_tokens {
-                    [
-                        Some(sum(&[0])),
-                        Some(sum(&[1])),
-                        Some(sum(&[2])),
-                        Some(sum(&[3, 4])),
-                    ]
+                    let mut acc: NullableTokens = [None; 4];
+                    for (_, tok) in &run.messages {
+                        acc[0] = merge_opt_sum(acc[0], tok[0]);
+                        acc[1] = merge_opt_sum(acc[1], tok[1]);
+                        acc[2] = merge_opt_sum(acc[2], tok[2]);
+                        let cw = merge_opt_sum(tok[3], tok[4]);
+                        acc[3] = merge_opt_sum(acc[3], cw);
+                    }
+                    acc
                 } else {
                     [None; 4]
                 };
@@ -3210,6 +3362,35 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
                 }
             }
         };
+        // Protect existing measured spend/tokens from being overwritten with 0 (or lower partial
+        // estimates) by an unmeasured or partial non-native sidecar when the native transcript is absent.
+        if let Some((_, f)) = existing
+            && let Some(run) = mine.as_ref()
+            && !run.is_native
+            && !run.stage_read
+        {
+            let existing_has_tokens = [
+                "input_tokens",
+                "output_tokens",
+                "cache_read_tokens",
+                "cache_write_tokens",
+            ]
+            .iter()
+            .any(|name| f.get(*name).and_then(Value::as_u64).is_some());
+            let existing_usd_sum: i64 = f["days"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|d| d["day"].as_str().is_some_and(|d| d >= o.since.as_str()))
+                .map(|d| d["usd_micros"].as_i64().unwrap_or(0))
+                .sum();
+            let incoming_usd_sum: i64 = days.values().map(|d| d.usd_micros).sum();
+            if (!extended && (existing_has_tokens || existing_usd_sum > 0) && !run.has_tokens)
+                || (existing_usd_sum > 0 && incoming_usd_sum < existing_usd_sum)
+            {
+                continue;
+            }
+        }
         // The days: the stored entries before `--since`'s day kept, those from it on the pass's.
         let mut entries: Vec<Value> = existing
             .and_then(|(_, f)| f["days"].as_array().cloned())

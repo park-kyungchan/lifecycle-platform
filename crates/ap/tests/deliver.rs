@@ -5057,6 +5057,21 @@ fn e_dead_engine_attempt_is_closed_by_a_read() {
             assert_eq!(w.launched()[0], "ont-rollback");
             assert_eq!(v["closed"], json!({"install": id, "outcome": want}));
         }
+        let close = &w.applies("close_install")[0]["parameters"];
+        assert!(
+            close
+                .get("duration_seconds")
+                .and_then(Value::as_i64)
+                .is_some_and(|n| n >= 0),
+            "engine_dead rollback must emit duration_seconds: {close}"
+        );
+        assert!(
+            close
+                .get("build_seconds")
+                .and_then(Value::as_i64)
+                .is_some_and(|n| n >= 0),
+            "engine_dead rollback must emit build_seconds: {close}"
+        );
     }
     // A clone without its installer cannot repair it: attempt_running.
     let mut w = W::engine();
@@ -11738,6 +11753,18 @@ fn spoke_cloud_unreachable_emits_expected_offline_in_ap_pass() {
             assert_eq!((exit, end(&v)), (0, ("current", "")), "{v}");
             assert_eq!(v["cloud"]["result"], "failed", "{v}");
             assert_eq!(v["cloud"]["code"], "cloud_push_failed", "{v}");
+            let close = &w.applies("close_install")[0]["parameters"];
+            assert!(
+                close.get("build_seconds").is_none(),
+                "remote push without RESULT must omit build_seconds: {close}"
+            );
+            assert!(
+                close
+                    .get("duration_seconds")
+                    .and_then(Value::as_i64)
+                    .is_some_and(|n| n >= 0),
+                "remote push close should keep duration_seconds: {close}"
+            );
         }
         return;
     }

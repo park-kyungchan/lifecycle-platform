@@ -553,7 +553,10 @@ fn sidecar_then_native_backfills_null_and_partial_even_when_native_ended_at_is_e
         assert_eq!(after["input_tokens"], 1200, "{label}: authoritative native");
         assert_eq!(after["output_tokens"], 300, "{label}");
         assert_eq!(after["cache_read_tokens"], 500, "{label}");
-        assert_eq!(after["cache_write_tokens"], 0, "{label}");
+        assert!(
+            after.get("cache_write_tokens").is_none(),
+            "{label}: missing native cache_write_tokens must remain omitted: {after}"
+        );
         assert!(!after.to_string().contains(secret), "no secret leakage");
 
         // Pass 3: idempotent (no duplicate extend_session or record_session).
@@ -635,5 +638,268 @@ fn native_then_sidecar_produces_zero_duplicates_and_preserves_native_tokens() {
     assert_eq!(runs[0].1["input_tokens"], 900);
     assert_eq!(runs[0].1["output_tokens"], 150);
     assert_eq!(runs[0].1["cache_read_tokens"], 400);
-    assert_eq!(runs[0].1["cache_write_tokens"], 0);
+    assert!(
+        runs[0].1.get("cache_write_tokens").is_none(),
+        "missing native cache_write_tokens must remain omitted: {}",
+        runs[0].1
+    );
+}
+
+#[test]
+fn multi_attempt_shared_session_label_uses_attempt_id_when_native_session_null() {
+    let dir = Scratch::new();
+    let mut f = Fake::new(&dir);
+    let adhoc = dir.at("adhoc");
+    std::fs::create_dir_all(&adhoc).unwrap();
+    std::fs::write(
+        adhoc.join("shared.run.json"),
+        json!({
+            "trace_id": "tr-shared",
+            "runtime": "agy",
+            "model": NEON,
+            "account": "a",
+            "session": "custom-shared-label",
+            "started_at": "2026-11-19T10:00:00Z",
+            "ended_at": "2026-11-19T10:02:00Z",
+            "exit_code": 0,
+            "dry_run": false,
+            "tokens": {"input": 100, "output": 20, "cache_read": null, "cache_creation": null},
+            "token_telemetry_status": "measured",
+            "attempts": [
+                {
+                    "attempt_id": "tr-shared:attempt-1",
+                    "runtime": "codex",
+                    "model": "gpt-6.2-sol",
+                    "account": ".codex",
+                    "session": "custom-shared-label",
+                    "native_session_id": null,
+                    "exit_code": 1,
+                    "duration_seconds": 30,
+                    "tokens": {"input": null, "output": null, "cache_read": null, "cache_creation": null},
+                    "token_telemetry_status": "unsupported_by_cli"
+                },
+                {
+                    "attempt_id": "tr-shared:attempt-2",
+                    "runtime": "agy",
+                    "model": NEON,
+                    "account": "a",
+                    "session": "custom-shared-label",
+                    "native_session_id": null,
+                    "exit_code": 0,
+                    "duration_seconds": 90,
+                    "tokens": {"input": 100, "output": 20, "cache_read": null, "cache_creation": null},
+                    "token_telemetry_status": "measured"
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (line, status) = measure::run(&mut f, &base_args(&dir, "2026-11-18", &adhoc)).unwrap();
+    assert_eq!(status, 0, "{line}");
+    assert_eq!(line["runs"]["recorded"], 2, "{line}");
+    assert_eq!(f.runs_for_session("tr-shared:attempt-1").len(), 1);
+    assert_eq!(f.runs_for_session("tr-shared:attempt-2").len(), 1);
+    assert!(f.runs_for_session("custom-shared-label").is_empty());
+}
+
+#[test]
+fn legacy_record_path_upgrade_dedups_and_protects_measured_spend() {
+    let dir = Scratch::new();
+    let mut f = Fake::new(&dir);
+    let adhoc = dir.at("adhoc");
+    std::fs::create_dir_all(&adhoc).unwrap();
+    let sidecar_path = adhoc.join("legacy-up.run.json");
+    // Pre-upgrade stored run keyed by Key::Record(sidecar_path) with measured spend.
+    f.put(
+        "run",
+        "act-legacy-1",
+        json!({
+            "runtime": "agy",
+            "session": "conv-legacy-1",
+            "role": "adhoc_review",
+            "model": NEON,
+            "state": "session",
+            "record": sidecar_path.to_string_lossy(),
+            "started_at": "2026-11-19T10:00:00Z",
+            "ended_at": "2026-11-19T10:05:00Z",
+            "input_tokens": 500,
+            "output_tokens": 100,
+            "days": [{"day": "2026-11-19", "messages": 1, "usd_micros": 9999, "refusals": 0}],
+            "measured_at": "2026-11-19T10:06:00Z",
+        }),
+    );
+    // Upgraded sidecar is unmeasured (native transcript absent).
+    std::fs::write(
+        &sidecar_path,
+        json!({
+            "trace_id": "tr-legacy",
+            "runtime": "agy",
+            "model": NEON,
+            "account": "a",
+            "session": "conv-legacy-1",
+            "started_at": "2026-11-19T10:00:00Z",
+            "ended_at": "2026-11-19T10:05:00Z",
+            "exit_code": 0,
+            "dry_run": false,
+            "tokens": {"input": null, "output": null, "cache_read": null, "cache_creation": null},
+            "token_telemetry_status": "missing",
+            "attempts": [{
+                "attempt_id": "tr-legacy:attempt-1",
+                "runtime": "agy",
+                "model": NEON,
+                "account": "a",
+                "session": "conv-legacy-1",
+                "native_session_id": "conv-legacy-1",
+                "exit_code": 0,
+                "duration_seconds": 300,
+                "tokens": {"input": null, "output": null, "cache_read": null, "cache_creation": null},
+                "token_telemetry_status": "missing"
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (line, status) = measure::run(&mut f, &base_args(&dir, "2026-11-18", &adhoc)).unwrap();
+    assert_eq!(status, 0, "{line}");
+    assert_eq!(line["runs"]["recorded"], 0, "0 duplicates: {line}");
+    assert_eq!(
+        line["runs"]["measured"], 0,
+        "must protect measured spend: {line}"
+    );
+    let runs = f.runs_for_session("conv-legacy-1");
+    assert_eq!(runs.len(), 1, "0 duplicate runs");
+    assert_eq!(runs[0].1["input_tokens"], 500);
+    assert_eq!(runs[0].1["days"][0]["usd_micros"], 9999);
+}
+
+#[test]
+fn sidecar_then_native_partial_backfill_uses_authoritative_total_without_intent() {
+    let dir = Scratch::new();
+    let mut f = Fake::new(&dir);
+    let conv = "conv-adhoc-no-intent";
+    // Intentionally NO intent object in Fake: tests Finding 7 (adhoc AGY transcript discovery)
+    // AND Finding 5 (authoritative total across ALL native messages even when has_later == true:
+    // stored input=10, native msg1=100 + msg2=20 -> 120, NOT 10+20=30).
+    let adhoc = dir.at("adhoc");
+    std::fs::create_dir_all(&adhoc).unwrap();
+    std::fs::write(
+        adhoc.join("no-intent.run.json"),
+        json!({
+            "trace_id": "tr-nointent",
+            "runtime": "agy",
+            "role": "adhoc_review",
+            "model": NEON,
+            "account": "a",
+            "session": conv,
+            "started_at": "2026-11-19T10:00:00Z",
+            "ended_at": "2026-11-19T10:05:00Z",
+            "exit_code": 0,
+            "dry_run": false,
+            "tokens": {"input": 10, "output": 5, "cache_read": 0, "cache_creation": 0},
+            "token_telemetry_status": "measured",
+            "attempts": [{
+                "attempt_id": "tr-nointent:attempt-1",
+                "runtime": "agy",
+                "model": NEON,
+                "account": "a",
+                "session": conv,
+                "native_session_id": conv,
+                "exit_code": 0,
+                "duration_seconds": 300,
+                "tokens": {"input": 10, "output": 5, "cache_read": 0, "cache_creation": 0},
+                "token_telemetry_status": "measured"
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Pass 1: sidecar only.
+    let (l1, s1) = measure::run(&mut f, &base_args(&dir, "2026-11-18", &adhoc)).unwrap();
+    assert_eq!(s1, 0, "{l1}");
+    assert_eq!(f.runs_for_session(conv)[0].1["input_tokens"], 10);
+
+    // Pass 2: native AGY transcript arrives with msg1 (10:02, input=100) + msg2 (10:08, input=20 > 10:05).
+    write_agy_transcript(
+        &dir,
+        conv,
+        &[
+            json!({
+                "type": "PLANNER_RESPONSE",
+                "model": NEON,
+                "created_at": "2026-11-19T10:02:00Z",
+                "input_tokens": 100,
+                "output_tokens": 40,
+            }),
+            json!({
+                "type": "PLANNER_RESPONSE",
+                "model": NEON,
+                "created_at": "2026-11-19T10:08:00Z",
+                "input_tokens": 20,
+                "output_tokens": 10,
+            }),
+        ],
+        "2026-11-19T10:08:01Z",
+    );
+    let (l2, s2) = measure::run(&mut f, &base_args(&dir, "2026-11-18", &adhoc)).unwrap();
+    assert_eq!(s2, 0, "{l2}");
+    assert_eq!(l2["runs"]["recorded"], 0, "0 duplicates: {l2}");
+    assert_eq!(
+        l2["runs"]["extended"], 1,
+        "must backfill without intent: {l2}"
+    );
+    assert_eq!(l2["runs"]["measured"], 1, "{l2}");
+    let after = f.runs_for_session(conv)[0].1;
+    assert_eq!(after["ended_at"], "2026-11-19T10:08:00Z");
+    assert_eq!(
+        after["input_tokens"], 120,
+        "authoritative total 100+20, not 10+20: {after}"
+    );
+    assert_eq!(after["output_tokens"], 50, "{after}");
+}
+
+#[test]
+fn native_claude_missing_token_fields_stay_omitted() {
+    let dir = Scratch::new();
+    let mut f = Fake::new(&dir);
+    let accounts = dir.at("accounts");
+    let claude_proj = accounts.join("c1/projects/proj");
+    std::fs::create_dir_all(&claude_proj).unwrap();
+    let jpath = claude_proj.join("s-partial-claude.jsonl");
+    std::fs::write(
+        &jpath,
+        format!(
+            "{}\n",
+            json!({
+                "type": "assistant",
+                "sessionId": "s-partial-claude",
+                "timestamp": "2026-11-19T10:00:00Z",
+                "cwd": dir.path("work/unit"),
+                "message": {
+                    "id": "msg-1",
+                    "model": "claude-opus-5-5",
+                    "usage": {"input_tokens": 250, "output_tokens": 50}
+                }
+            })
+        ),
+    )
+    .unwrap();
+    touch(&jpath, "2026-11-19T10:00:01Z");
+    let adhoc = dir.at("adhoc");
+    let (line, status) = measure::run(&mut f, &base_args(&dir, "2026-11-18", &adhoc)).unwrap();
+    assert_eq!(status, 0, "{line}");
+    let runs = f.runs_for_session("s-partial-claude");
+    assert_eq!(runs.len(), 1);
+    let r = runs[0].1;
+    assert_eq!(r["input_tokens"], 250);
+    assert_eq!(r["output_tokens"], 50);
+    assert!(
+        r.get("cache_read_tokens").is_none(),
+        "missing must stay omitted: {r}"
+    );
+    assert!(
+        r.get("cache_write_tokens").is_none(),
+        "missing must stay omitted: {r}"
+    );
 }

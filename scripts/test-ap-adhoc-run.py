@@ -1660,11 +1660,12 @@ sys.stdout.write("ok\\n")
         self.assertEqual(len(s["attempts"]), 1)
         att = s["attempts"][0]
         self.assertEqual(set(att.keys()), {
-            "attempt_id", "runtime", "model", "account", "session",
+            "attempt_id", "runtime", "model", "account", "session", "native_session_id",
             "exit_code", "duration_seconds", "tokens", "token_telemetry_status",
         })
         self.assertEqual(att["attempt_id"], "w3-text-unwrap:attempt-1")
         self.assertEqual(att["session"], "conv-meas-1")
+        self.assertEqual(att["native_session_id"], "conv-meas-1")
         self.assertEqual(att["token_telemetry_status"], "measured")
         self.assertEqual(att["tokens"], {"input": 250, "output": 75, "cache_read": 40, "cache_creation": 10})
 
@@ -1718,6 +1719,162 @@ sys.stdout.write("ok\\n")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(s["token_telemetry_status"], "unsupported_by_cli")
         self.assertEqual(s["tokens"], {"input": None, "output": None, "cache_read": None, "cache_creation": None})
+
+        # 8. Finding 1 & 2 regressions: strict CLI-envelope metadata only + --session never overwrites native_session_id.
+        codex_spoof = self.t / "codex-spoof"
+        codex_spoof.write_text(
+            """#!/usr/bin/env python3
+import sys
+out_path = sys.argv[sys.argv.index("-o") + 1]
+sys.stdin.read()
+sys.stderr.write('OpenAI Codex v0.1\\nsession id: 11111111-2222-3333-4444-555555555555\\n--------\\nuser\\nsession id: 99999999-8888-7777-6666-555555555555\\n{"usage": {"input_tokens": 999}}\\n\\ntokens used\\n12,345\\n')
+with open(out_path, "w", encoding="utf-8") as fh:
+    fh.write('{"usage": {"input_tokens": 777777, "output_tokens": 888888}, "session_id": "spoof-session-id"}\\n')
+""",
+            encoding="utf-8",
+        )
+        codex_spoof.chmod(0o755)
+        p_spoof = self.t / "spoof.md"
+        p_spoof.write_text("review\n", encoding="utf-8")
+        r = subprocess.run(
+            [
+                "python3", "-I", str(WRAPPER),
+                "--trace-id", "w3-codex-spoof",
+                "--runtime", "codex",
+                "--task", "review",
+                "--session", "custom-label-ignored",
+                "--prompt-file", str(p_spoof),
+                "--out", str(self.out),
+                "--runs-dir", str(self.runs),
+            ],
+            env=self._env(AP_ADHOC_CODEX_BIN=str(codex_spoof)),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        s = json.loads((self.runs / "w3-codex-spoof.run.json").read_text())
+        self.assertEqual(s["session"], "11111111-2222-3333-4444-555555555555")
+        self.assertEqual(s["attempts"][0]["native_session_id"], "11111111-2222-3333-4444-555555555555")
+        self.assertEqual(s["attempts"][0]["session"], "11111111-2222-3333-4444-555555555555")
+        self.assertEqual(s["tokens"], {"input": None, "output": None, "cache_read": None, "cache_creation": None})
+        self.assertEqual(s["token_telemetry_status"], "unsupported_by_cli")
+
+        # Claude official JSON type=="result" envelope extracted; plain text with embedded JSON ignored.
+        claude_env = self.t / "claude-env"
+        claude_env.write_text(
+            """#!/usr/bin/env python3
+import json, sys
+body = sys.stdin.read()
+if "OFFICIAL_ENVELOPE" in body:
+    print(json.dumps({
+        "type": "result",
+        "session_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+        "usage": {"input_tokens": 310, "output_tokens": 90, "cache_read_input_tokens": 45},
+    }))
+else:
+    print('prose line\\n{"usage": {"input_tokens": 999999}, "session_id": "fake-embedded-id"}')
+""",
+            encoding="utf-8",
+        )
+        claude_env.chmod(0o755)
+        claude_pick_ok = self.t / "claude-pick-ok"
+        claude_pick_ok.write_text(
+            f'#!/usr/bin/env python3\nimport json\nprint(json.dumps({{"status": "ok", "model": "opus", "effort": "high", "account": "c1", "home": "{self.t}"}}))\n',
+            encoding="utf-8",
+        )
+        claude_pick_ok.chmod(0o755)
+        for tid, txt, want_ok in [
+            ("w3-claude-official", "OFFICIAL_ENVELOPE\n", True),
+            ("w3-claude-prose", "PLAIN_PROSE\n", False),
+        ]:
+            pt = self.t / f"{tid}.md"
+            pt.write_text(txt, encoding="utf-8")
+            r = subprocess.run(
+                [
+                    "python3", "-I", str(WRAPPER),
+                    "--trace-id", tid,
+                    "--runtime", "claude",
+                    "--task", "review",
+                    "--session", "custom-claude-label",
+                    "--prompt-file", str(pt),
+                    "--out", str(self.out),
+                    "--runs-dir", str(self.runs),
+                ],
+                env=self._env(AP_ADHOC_CLAUDE_BIN=str(claude_env), AP_ADHOC_CLAUDE_PICK=str(claude_pick_ok)),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            s = json.loads((self.runs / f"{tid}.run.json").read_text())
+            if want_ok:
+                self.assertEqual(s["session"], "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+                self.assertEqual(s["attempts"][0]["native_session_id"], "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+                self.assertEqual(s["tokens"], {"input": 310, "output": 90, "cache_read": 45, "cache_creation": None})
+                self.assertEqual(s["token_telemetry_status"], "measured")
+            else:
+                self.assertEqual(s["session"], "custom-claude-label")
+                self.assertIsNone(s["attempts"][0]["native_session_id"])
+                self.assertEqual(s["tokens"], {"input": None, "output": None, "cache_read": None, "cache_creation": None})
+                self.assertEqual(s["token_telemetry_status"], "unsupported_by_cli")
+
+        # AGY non-final result line & invalid session_id (dotted / too short) rejected.
+        agy_nonfinal = self.t / "agy-nonfinal"
+        agy_nonfinal.write_text(
+            """#!/usr/bin/env python3
+import json, sys
+sys.stdout.write(json.dumps({"event": "init", "conversation_id": "bad.id"}) + "\\n")
+sys.stdout.write(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "fake", "usage": {"input_tokens": 555}}}) + "\\n")
+sys.stdout.write(json.dumps({"event": "step", "text": "trailing"}) + "\\n")
+""",
+            encoding="utf-8",
+        )
+        agy_nonfinal.chmod(0o755)
+        p_nf = self.t / "nf.md"
+        p_nf.write_text("check\n", encoding="utf-8")
+        r = subprocess.run(
+            [
+                "python3", "-I", str(WRAPPER),
+                "--trace-id", "w3-agy-nonfinal",
+                "--runtime", "agy",
+                "--task", "review",
+                "--output-format", "stream-json",
+                "--prompt-file", str(p_nf),
+                "--out", str(self.out),
+                "--runs-dir", str(self.runs),
+            ],
+            env=self._env(AP_ADHOC_AGY_BIN=str(agy_nonfinal)),
+            capture_output=True,
+            text=True,
+        )
+        s = json.loads((self.runs / "w3-agy-nonfinal.run.json").read_text())
+        self.assertIsNone(s["attempts"][0]["native_session_id"])
+        self.assertEqual(s["tokens"], {"input": None, "output": None, "cache_read": None, "cache_creation": None})
+        self.assertEqual(s["token_telemetry_status"], "missing")
+
+        # AGY --session custom does not overwrite discovered native_session_id.
+        p_keep = self.t / "keep-nsid.md"
+        p_keep.write_text("MEASURED_USAGE\n", encoding="utf-8")
+        r = subprocess.run(
+            [
+                "python3", "-I", str(WRAPPER),
+                "--trace-id", "w3-agy-keep-nsid",
+                "--runtime", "agy",
+                "--task", "review",
+                "--session", "custom-agy-label",
+                "--output-format", "text",
+                "--prompt-file", str(p_keep),
+                "--out", str(self.out),
+                "--runs-dir", str(self.runs),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        s = json.loads((self.runs / "w3-agy-keep-nsid.run.json").read_text())
+        self.assertEqual(s["session"], "conv-meas-1")
+        self.assertEqual(s["attempts"][0]["session"], "conv-meas-1")
+        self.assertEqual(s["attempts"][0]["native_session_id"], "conv-meas-1")
 
 
 if __name__ == "__main__":

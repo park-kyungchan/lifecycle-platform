@@ -1875,6 +1875,20 @@ fn reconcile_deploy_state<S: System>(
         {
             p["duration_seconds"] = json!(dur);
         }
+        if let Some(wait) = marker
+            .get("deliver_wait_seconds")
+            .and_then(Value::as_i64)
+            .filter(|&n| n >= 0)
+        {
+            p["deliver_wait_seconds"] = json!(wait);
+        }
+        if let Some(build) = marker
+            .get("build_seconds")
+            .and_then(Value::as_i64)
+            .filter(|&n| n >= 0)
+        {
+            p["build_seconds"] = json!(build);
+        }
         drop_nulls(&mut p);
         apply(s, c, "close_install", format!("{install_key}.close"), p).map(|_| ())
     };
@@ -2759,6 +2773,9 @@ fn deliver_pair(
         "content_backup_path": content_backup_path,
         "content_backup_sha256": content_backup_sha256,
     });
+    if let Some(wait) = c.deliver_wait_seconds {
+        ds["deliver_wait_seconds"] = json!(wait);
+    }
     if write_deploy_state(&c.state, &ds).is_err() {
         if cleanup_failed_staging_marker(&c.state, &request, prior_marker_bytes.as_deref()).is_err()
         {
@@ -2808,6 +2825,9 @@ fn deliver_pair(
             ds["state"] = json!("rollback_failed");
             ds["rollback_binary"] = json!(h.0);
             ds["rollback_content"] = json!(h.1);
+            if let Some(build) = c.build_seconds {
+                ds["build_seconds"] = json!(build);
+            }
             if write_deploy_state(&c.state, &ds).is_err() {
                 return Err(No(
                     "deploy_state_write_failed",
@@ -2829,6 +2849,9 @@ fn deliver_pair(
         ds["state"] = json!("committed");
         ds["rollback_binary"] = json!(h.0);
         ds["rollback_content"] = json!(h.1);
+        if let Some(build) = c.build_seconds {
+            ds["build_seconds"] = json!(build);
+        }
         if write_deploy_state(&c.state, &ds).is_err() {
             return Err(No(
                 "deploy_state_write_failed",
@@ -2884,6 +2907,9 @@ fn deliver_pair(
             ds["state"] = json!("rolled_back");
             ds["rollback_binary"] = json!(h.0);
             ds["rollback_content"] = json!(h.1);
+            if let Some(build) = c.build_seconds {
+                ds["build_seconds"] = json!(build);
+            }
             if write_deploy_state(&c.state, &ds).is_err() {
                 return Err(No(
                     "deploy_state_write_failed",
@@ -2902,6 +2928,9 @@ fn deliver_pair(
             ds["state"] = json!("rollback_failed");
             ds["rollback_binary"] = json!(h.0);
             ds["rollback_content"] = json!(h.1);
+            if let Some(build) = c.build_seconds {
+                ds["build_seconds"] = json!(build);
+            }
             if write_deploy_state(&c.state, &ds).is_err() {
                 return Err(No(
                     "deploy_state_write_failed",
@@ -3182,7 +3211,11 @@ fn engine_dead(s: &mut impl System, c: &mut Call) -> Step<bool> {
             return Err(running());
         }
         c.rec["target"] = json!(ENGINE);
+        c.attempt_start_wall = crate::run::parse_rfc3339(&f("started_at"))
+            .map(|ep| SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(ep));
+        let t_build = s.now();
         let ran = vec![installer(s, c, "ont-rollback", &["rollback"])];
+        c.build_seconds = elapsed_secs(s.now(), t_build);
         let now = engine_at(s, c);
         let (outcome, to) = match now.as_deref() {
             Some(v) if v == from => ("failed_restored", from.as_str()),
@@ -5625,7 +5658,6 @@ pub(crate) fn push_remote_engine(s: &mut impl System, req: &RemotePush<'_>) -> V
             scratch: req.scratch,
         },
     );
-    let build_seconds = elapsed_secs(s.now(), t_build);
     let parsed = pushed.and_then(|(ok, out, _)| {
         let line = out.lines().rev().find(|l| l.starts_with("RESULT "))?;
         let parts: Vec<&str> = line.split_whitespace().collect();
@@ -5637,6 +5669,11 @@ pub(crate) fn push_remote_engine(s: &mut impl System, req: &RemotePush<'_>) -> V
             .map(|b| (*b).to_owned());
         Some((ok, outcome, code, backup))
     });
+    let build_seconds = if parsed.is_some() {
+        elapsed_secs(s.now(), t_build)
+    } else {
+        None
+    };
     let (outcome, close_to, rec_to, close_code, backup, after_sha) = match parsed {
         Some((true, ref o, _, backup)) if o == "installed" => (
             "installed",

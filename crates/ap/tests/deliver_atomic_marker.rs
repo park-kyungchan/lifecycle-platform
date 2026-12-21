@@ -2013,4 +2013,61 @@ fn w3_close_install_timings_and_omit_unreached_phases() {
         close.get("build_seconds").is_none(),
         "W3b recovery must omit unreached build_seconds: {close}"
     );
+
+    // 4. W3b recovery forwards deliver_wait_seconds and build_seconds persisted in deploy-state.json.
+    let mut m = Mock::new("w3-timings-w3b-persisted");
+    let (ap_bk, ap_sha) = m.write_ap_backup(&c(0));
+    let (cnt_bk, cnt_sha) = m.write_content_backup(&c(0), "agents-before-20261221T000000Z-45.tar");
+    m.file = Some(c(1));
+    m.tree = Some(c(1));
+    m.write_live_pair(&c(1));
+    let id_key = format!("act-ap.{}.1", c(1));
+    m.installs.push(json!({
+        "id": oid("install", &id_key),
+        "head": {"fields": {
+            "target": {"value": target()},
+            "host": {"value": oid("host", "local")},
+            "kind": {"value": "forward"},
+            "commit": {"value": c(1)},
+            "attempt": {"value": 1},
+            "from": {"value": c(0)},
+            "from_sha256": {"value": ap_sha},
+            "status": {"value": "running"},
+            "started_at": {"value": "2026-12-21T00:00:00Z"},
+        }}
+    }));
+    fs::write(
+        m.marker_path(),
+        json!({
+            "schema": 1,
+            "install_id": id_key,
+            "state": "committed",
+            "from_commit": c(0),
+            "target_commit": c(1),
+            "started_at": "2026-12-21T00:00:00Z",
+            "deliver_wait_seconds": 12,
+            "build_seconds": 45,
+            "rollback_binary": ap_bk,
+            "rollback_content": cnt_bk,
+            "ap_backup_path": ap_bk,
+            "ap_backup_sha256": ap_sha,
+            "content_backup_path": cnt_bk,
+            "content_backup_sha256": cnt_sha,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (v, exit) = m.run();
+    assert_eq!(exit, 0, "{v}");
+    let close = &m.closes[0]["parameters"];
+    assert_eq!(
+        close.get("deliver_wait_seconds").and_then(Value::as_i64),
+        Some(12),
+        "W3b recovery must forward persisted deliver_wait_seconds: {close}"
+    );
+    assert_eq!(
+        close.get("build_seconds").and_then(Value::as_i64),
+        Some(45),
+        "W3b recovery must forward persisted build_seconds: {close}"
+    );
 }
