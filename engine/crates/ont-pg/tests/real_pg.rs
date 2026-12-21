@@ -1444,11 +1444,14 @@ fn wave18_online_engine_index_reconciler_and_usability() {
     assert_eq!(created["result"], "created", "{created}");
     let (ok_after, probed_after) = ont_pg::probe_engine_indexes(&mut conn, "work").unwrap();
     assert!(ok_after, "{probed_after:?}");
-    assert_eq!(probed_after[0]["present"], true);
-    assert_eq!(probed_after[0]["valid"], true);
-    assert_eq!(probed_after[0]["ready"], true);
-    assert_eq!(probed_after[0]["live"], true);
-    assert_eq!(probed_after[0]["canonical_match"], true);
+    assert_eq!(probed_after.len(), 2, "{probed_after:?}");
+    for idx in &probed_after {
+        assert_eq!(idx["present"], true, "{idx}");
+        assert_eq!(idx["valid"], true, "{idx}");
+        assert_eq!(idx["ready"], true, "{idx}");
+        assert_eq!(idx["live"], true, "{idx}");
+        assert_eq!(idx["canonical_match"], true, "{idx}");
+    }
 
     let again = ont_pg::reconcile_engine_indexes_on_conn(
         &mut conn,
@@ -1458,9 +1461,23 @@ fn wave18_online_engine_index_reconciler_and_usability() {
     .unwrap();
     assert_eq!(again["result"], "already_valid", "{again}");
 
-    // 9. Duplicate equivalent index under another name -> warning (S-8).
+    // 9. Duplicate equivalent index under another name -> warning (S-8),
+    // including partial index duplicate detection and non-partial non-collision.
     conn.batch_execute("CREATE INDEX action_log_dup_tmp ON work.action_log (outcome, seq DESC)")
         .unwrap();
+    conn.batch_execute(
+        "CREATE INDEX action_log_partial_dup_tmp ON work.action_log \
+         (((parameters::jsonb -> 'intent') ->> 'native_key'), seq DESC) \
+         WHERE outcome = 'applied' AND action_type = 'add_criterion'",
+    )
+    .unwrap();
+    // Different predicate must NOT trigger duplicate warning.
+    conn.batch_execute(
+        "CREATE INDEX action_log_other_pred_tmp ON work.action_log \
+         (((parameters::jsonb -> 'intent') ->> 'native_key'), seq DESC) \
+         WHERE outcome = 'refused'",
+    )
+    .unwrap();
     let with_dup = ont_pg::reconcile_engine_indexes_on_conn(
         &mut conn,
         "work",
@@ -1468,16 +1485,34 @@ fn wave18_online_engine_index_reconciler_and_usability() {
     )
     .unwrap();
     assert_eq!(with_dup["result"], "already_valid");
+    let warn_strs: Vec<&str> = with_dup["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
     assert!(
-        with_dup["warnings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|w| w.as_str().is_some_and(|s| s.contains("action_log_dup_tmp"))),
+        warn_strs.iter().any(|s| s.contains("action_log_dup_tmp")),
         "{with_dup}"
     );
-    conn.batch_execute("DROP INDEX work.action_log_dup_tmp")
-        .unwrap();
+    assert!(
+        warn_strs
+            .iter()
+            .any(|s| s.contains("action_log_partial_dup_tmp")),
+        "{with_dup}"
+    );
+    assert!(
+        !warn_strs
+            .iter()
+            .any(|s| s.contains("action_log_other_pred_tmp")),
+        "{with_dup}"
+    );
+    conn.batch_execute(
+        "DROP INDEX work.action_log_dup_tmp; \
+         DROP INDEX work.action_log_partial_dup_tmp; \
+         DROP INDEX work.action_log_other_pred_tmp",
+    )
+    .unwrap();
 
     // 10. INVALID remnant recovery -> recovered_and_created.
     conn.batch_execute(
@@ -1521,12 +1556,15 @@ fn wave18_online_engine_index_reconciler_and_usability() {
     )
     .unwrap();
 
-    // 12. Usability test (enable_seqscan = off) across all 4 engine queries.
+    // 12. Usability test (enable_seqscan = off) across engine queries and partial add_criterion index.
     conn.batch_execute(
         "INSERT INTO work.action_log (action_id, action_type, domain, schema_domain, schema_version, actor, submitted_at, parameters, basis, edits, outcome, code, failed, request_id, elapsed_ms) \
          SELECT \
            CASE WHEN g % 10 = 0 THEN NULL ELSE 'act-' || g END, \
-           't', 'work', 'work', 1, '{}', g, '{}', '{}', '[]', \
+           CASE WHEN g % 5 = 0 THEN 'add_criterion' ELSE 't' END, \
+           'work', 'work', 1, '{}', g, \
+           CASE WHEN g % 5 = 0 THEN jsonb_build_object('intent', jsonb_build_object('native_key', 'int-' || (g % 20)))::text ELSE '{}' END, \
+           '{}', '[]', \
            CASE WHEN g % 10 = 0 THEN 'refused' ELSE 'applied' END, \
            CASE WHEN g % 10 = 0 THEN 'err' ELSE NULL END, \
            CASE WHEN g % 10 = 0 THEN '{}' ELSE NULL END, \
@@ -1553,7 +1591,87 @@ fn wave18_online_engine_index_reconciler_and_usability() {
             "expected action_log_by_outcome_seq in plan for {sql}: {plan_text}"
         );
     }
+    let partial_plan = conn
+        .query(
+            "EXPLAIN (FORMAT JSON) SELECT seq FROM work.action_log \
+             WHERE outcome = 'applied' AND action_type = 'add_criterion' \
+               AND ((parameters::jsonb -> 'intent') ->> 'native_key') = 'int-5' \
+               AND jsonb_typeof((parameters::jsonb -> 'intent') -> 'native_key') = 'string' \
+             ORDER BY seq DESC LIMIT 50",
+            &[],
+        )
+        .unwrap();
+    let partial_plan_text = partial_plan.rows[0].get(0).unwrap();
+    assert!(
+        partial_plan_text.contains("action_log_add_criterion_intent_seq"),
+        "expected action_log_add_criterion_intent_seq in plan: {partial_plan_text}"
+    );
     conn.batch_execute("RESET enable_seqscan").unwrap();
+
+    // 12b. Real PG17 ActionLogQuery & RefusedActionsQuery MF-7 JSON-string parity.
+    conn.batch_execute(
+        "INSERT INTO work.action_log (action_id, action_type, domain, schema_domain, schema_version, actor, submitted_at, parameters, basis, edits, outcome, code, failed, request_id, elapsed_ms) VALUES \
+         (NULL, 'add_criterion', 'work', 'work', 1, '{}', 600, '{\"intent\":{\"native_key\":\"int-ref\"}}', '{}', '[]', 'refused', 'err', '{}', 'req-ref-str', 1), \
+         (NULL, 'add_criterion', 'work', 'work', 1, '{}', 601, '{\"intent\":{\"native_key\":123}}', '{}', '[]', 'refused', 'err', '{}', 'req-ref-num', 1), \
+         (NULL, 'add_criterion', 'work', 'work', 1, '{}', 602, '{\"intent\":{\"native_key\":true}}', '{}', '[]', 'refused', 'err', '{}', 'req-ref-bool', 1), \
+         (NULL, 'add_criterion', 'work', 'work', 1, '{}', 603, '{\"intent\":\"int-ref\"}', '{}', '[]', 'refused', 'err', '{}', 'req-ref-flat', 1), \
+         (NULL, 'add_criterion', 'work', 'work', 1, '{}', 604, '[\"not-an-object\"]', '{}', '[]', 'refused', 'err', '{}', 'req-ref-arr', 1)",
+    )
+    .unwrap();
+    let work_cfg = PgStoreConfig::with_domains(
+        db.wire(),
+        vec![PgDomain {
+            name: "work".into(),
+            pg_schema: "work".into(),
+            reader_role: None,
+        }],
+    )
+    .unwrap();
+    let work_store = PgStore::open(work_cfg).unwrap();
+    let work_snap = work_store.snapshot("work").unwrap();
+    let applied_int5 = work_snap
+        .action_log_page(
+            &ont_sql::ActionLogQuery {
+                action_type: Some("add_criterion".into()),
+                outcome: Some("applied".into()),
+                param_intent_key: Some("int-5".into()),
+                ..ont_sql::ActionLogQuery::default()
+            },
+            100,
+        )
+        .unwrap();
+    assert!(!applied_int5.is_empty());
+    assert!(applied_int5.iter().all(|r| {
+        r.action_type == "add_criterion"
+            && r.parameters["intent"]["native_key"].as_str() == Some("int-5")
+    }));
+    let refused_str = work_snap
+        .refused_actions_page(
+            &ont_sql::RefusedActionsQuery {
+                action_type: Some("add_criterion".into()),
+                param_intent_key: Some("int-ref".into()),
+                ..ont_sql::RefusedActionsQuery::default()
+            },
+            100,
+        )
+        .unwrap();
+    assert_eq!(refused_str.len(), 1);
+    assert_eq!(refused_str[0].request_id.as_deref(), Some("req-ref-str"));
+    for non_str in ["123", "true"] {
+        let none = work_snap
+            .refused_actions_page(
+                &ont_sql::RefusedActionsQuery {
+                    action_type: Some("add_criterion".into()),
+                    param_intent_key: Some(non_str.into()),
+                    ..ont_sql::RefusedActionsQuery::default()
+                },
+                100,
+            )
+            .unwrap();
+        assert!(none.is_empty(), "PG17 non-string key {non_str} matched");
+    }
+    drop(work_snap);
+    drop(work_store);
 
     // 13. Reserved-keyword/quoted schema identifier round-trip via format('%I', $1).
     let quoted_schema = "order";
@@ -1570,6 +1688,7 @@ fn wave18_online_engine_index_reconciler_and_usability() {
     let (qok, qprobe) = ont_pg::probe_engine_indexes(&mut conn, quoted_schema).unwrap();
     assert!(qok, "{qprobe:?}");
     assert_eq!(qprobe[0]["canonical_match"], true);
+    assert_eq!(qprobe[1]["canonical_match"], true);
     drop(conn);
     drop(db);
 }

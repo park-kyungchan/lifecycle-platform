@@ -1027,6 +1027,8 @@ struct SqlLogRequest {
     #[serde(default)]
     parameters: Option<bool>,
     #[serde(default)]
+    param_intent_key: Option<String>,
+    #[serde(default)]
     limit: Option<u64>,
     #[serde(default)]
     continuation: Option<String>,
@@ -1063,6 +1065,7 @@ pub(crate) fn log(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer, F
         actor,
         actor_trust,
         parameters,
+        param_intent_key,
         limit,
         continuation,
         object,
@@ -1079,6 +1082,7 @@ pub(crate) fn log(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer, F
         actor,
         actor_trust,
         parameters,
+        param_intent_key,
         limit,
         continuation,
     };

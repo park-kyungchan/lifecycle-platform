@@ -2833,3 +2833,123 @@ fn object_view_projected_page_ref_pushdown_sql_matches_ddl_hot_and_legacy() {
         );
     }
 }
+
+// spec: specs/ont/read-sql.md#R18
+// spec: specs/ont/read-sql.md#R20
+#[test]
+fn action_log_and_refused_queries_push_action_type_outcome_and_param_intent_key() {
+    let mock = corpus_mock(|sql, _| {
+        if sql.contains("FROM \"corpus\".action_log") {
+            return rows(
+                &[
+                    ("seq", OID_INT8),
+                    ("action_id", OID_TEXT),
+                    ("action_type", OID_TEXT),
+                    ("domain", OID_TEXT),
+                    ("schema_domain", OID_TEXT),
+                    ("schema_version", OID_INT8),
+                    ("actor", OID_TEXT),
+                    ("submitted_at", OID_INT8),
+                    ("parameters", OID_TEXT),
+                    ("basis", OID_TEXT),
+                    ("edits", OID_TEXT),
+                    ("outcome", OID_TEXT),
+                    ("functions", OID_TEXT),
+                ],
+                &[],
+            );
+        }
+        Reply::Done("OK")
+    });
+    let store = PgStore::open(mock.config()).unwrap();
+    let snap = store.snapshot(DOMAIN).unwrap();
+    mock.clear();
+
+    let applied_q = ont_sql::ActionLogQuery {
+        action_type: Some("add_criterion".into()),
+        outcome: Some("applied".into()),
+        param_intent_key: Some("int-1".into()),
+        ..ont_sql::ActionLogQuery::default()
+    };
+    let out = snap.action_log_page(&applied_q, 50).unwrap();
+    assert!(out.is_empty());
+    let seen = mock.find("FROM \"corpus\".action_log");
+    assert!(seen.sql.contains("WHERE outcome='applied'"), "{}", seen.sql);
+    assert!(seen.sql.contains("AND action_type = $1"), "{}", seen.sql);
+    assert!(
+        seen.sql
+            .contains("AND ((parameters::jsonb -> 'intent') ->> 'native_key') = $2"),
+        "{}",
+        seen.sql
+    );
+    assert!(
+        seen.sql.contains(
+            "AND jsonb_typeof((parameters::jsonb -> 'intent') -> 'native_key') = 'string'"
+        ),
+        "{}",
+        seen.sql
+    );
+    assert!(
+        seen.sql.contains("ORDER BY seq DESC LIMIT $3"),
+        "{}",
+        seen.sql
+    );
+    assert_eq!(seen.params[0].as_deref(), Some("add_criterion"));
+    assert_eq!(seen.params[1].as_deref(), Some("int-1"));
+    assert_eq!(seen.params[2].as_deref(), Some("50"));
+
+    mock.clear();
+    let custom_outcome = ont_sql::ActionLogQuery {
+        outcome: Some("refused".into()),
+        action_type: Some("add_criterion".into()),
+        param_intent_key: Some("int-2".into()),
+        ..ont_sql::ActionLogQuery::default()
+    };
+    let _ = snap.action_log_page(&custom_outcome, 10).unwrap();
+    let seen_custom = mock.find("FROM \"corpus\".action_log");
+    assert!(
+        seen_custom.sql.contains("WHERE outcome = $1"),
+        "{}",
+        seen_custom.sql
+    );
+    assert_eq!(seen_custom.params[0].as_deref(), Some("refused"));
+    assert_eq!(seen_custom.params[1].as_deref(), Some("add_criterion"));
+    assert_eq!(seen_custom.params[2].as_deref(), Some("int-2"));
+
+    mock.clear();
+    let refused_q = ont_sql::RefusedActionsQuery {
+        action_type: Some("add_criterion".into()),
+        param_intent_key: Some("int-3".into()),
+        ..ont_sql::RefusedActionsQuery::default()
+    };
+    let out = snap.refused_actions_page(&refused_q, 25).unwrap();
+    assert!(out.is_empty());
+    let seen_ref = mock.find("FROM \"corpus\".action_log WHERE outcome='refused'");
+    assert!(
+        seen_ref.sql.contains("AND action_type = $1"),
+        "{}",
+        seen_ref.sql
+    );
+    assert!(
+        seen_ref
+            .sql
+            .contains("AND ((parameters::jsonb -> 'intent') ->> 'native_key') = $2"),
+        "{}",
+        seen_ref.sql
+    );
+    assert!(
+        seen_ref.sql.contains(
+            "AND jsonb_typeof((parameters::jsonb -> 'intent') -> 'native_key') = 'string'"
+        ),
+        "{}",
+        seen_ref.sql
+    );
+    assert!(
+        seen_ref.sql.contains("ORDER BY seq DESC LIMIT $3"),
+        "{}",
+        seen_ref.sql
+    );
+    assert_eq!(seen_ref.params[0].as_deref(), Some("add_criterion"));
+    assert_eq!(seen_ref.params[1].as_deref(), Some("int-3"));
+    assert_eq!(seen_ref.params[2].as_deref(), Some("25"));
+}

@@ -97,6 +97,8 @@ pub struct LogRequest {
     #[serde(default)]
     pub parameters: Option<bool>,
     #[serde(default)]
+    pub param_intent_key: Option<String>,
+    #[serde(default)]
     pub limit: Option<u64>,
     #[serde(default)]
     pub continuation: Option<String>,
@@ -141,6 +143,7 @@ fn parse_utc(s: &str) -> Option<u64> {
 struct Filter {
     refused: bool,
     action_type: Option<String>,
+    param_intent_key: Option<String>,
     since: Option<u64>,
     until: Option<u64>,
     actor: BTreeMap<String, String>,
@@ -188,6 +191,7 @@ impl Filter {
         Ok(Self {
             refused,
             action_type: req.action_type.clone(),
+            param_intent_key: req.param_intent_key.clone(),
             since: time("/since", &req.since)?,
             until: time("/until", &req.until)?,
             actor: req.actor.clone().unwrap_or_default(),
@@ -208,6 +212,16 @@ impl Filter {
                 .actor_trust
                 .as_deref()
                 .is_none_or(|t| actor.get("actor_trust").and_then(Value::as_str) == Some(t))
+    }
+    /// Exact JSON string equality on `parameters.intent.native_key` (MF-7).
+    fn matches_parameters(&self, parameters: &Value) -> bool {
+        self.param_intent_key.as_deref().is_none_or(|key| {
+            parameters
+                .get("intent")
+                .and_then(|v| v.get("native_key"))
+                .and_then(Value::as_str)
+                == Some(key)
+        })
     }
 }
 
@@ -561,7 +575,7 @@ struct RefusedStream<'a> {
 }
 
 impl RefusedStream<'_> {
-    fn fill(&mut self, want: usize) -> Result<(), Failure> {
+    fn fill(&mut self, filter: &Filter, want: usize) -> Result<(), Failure> {
         if self.done || !self.buffer.is_empty() {
             return Ok(());
         }
@@ -569,6 +583,11 @@ impl RefusedStream<'_> {
             before_seq: Some(self.bound),
             inclusive: self.inclusive,
             require_request_id: false,
+            action_type: filter
+                .param_intent_key
+                .as_ref()
+                .and_then(|_| filter.action_type.clone()),
+            param_intent_key: filter.param_intent_key.clone(),
         };
         let rows = self
             .snapshot
@@ -616,11 +635,12 @@ impl RefusedStream<'_> {
 
 fn next_refused_stream(
     streams: &mut [RefusedStream<'_>],
+    filter: &Filter,
     want: usize,
 ) -> Result<Option<usize>, Failure> {
     let mut best: Option<(usize, i64)> = None;
     for (i, stream) in streams.iter_mut().enumerate() {
-        stream.fill(want)?;
+        stream.fill(filter, want)?;
         if let Some((seq, _)) = stream.buffer.front()
             && best.is_none_or(|(_, b)| *seq > b)
         {
@@ -672,7 +692,7 @@ fn read_refused_sql(
     let mut examined = 0usize;
     loop {
         if page.rows.len() == limit || examined == scan_limit {
-            let next = next_refused_stream(streams, 1)?
+            let next = next_refused_stream(streams, filter, 1)?
                 .and_then(|i| streams.get(i))
                 .and_then(|s| s.buffer.front().map(|(seq, _)| *seq));
             if let (Some(next), Some((seq, domain))) = (next, &last) {
@@ -687,7 +707,7 @@ fn read_refused_sql(
             return Ok(page);
         }
         let want = PAGE.min(scan_limit - examined);
-        let Some(i) = next_refused_stream(streams, want)? else {
+        let Some(i) = next_refused_stream(streams, filter, want)? else {
             return Ok(page);
         };
         let Some(stream) = streams.get_mut(i) else {
@@ -699,6 +719,7 @@ fn read_refused_sql(
         examined += 1;
         last = Some((seq, stream.domain.to_string()));
         if !filter.matches(&entry.action_type, entry.submitted_at, &entry.actor)
+            || !filter.matches_parameters(&entry.parameters)
             || filter.domain.as_ref().is_some_and(|d| *d != entry.domain)
         {
             continue;
@@ -734,7 +755,12 @@ struct Stream<'a> {
 
 impl Stream<'_> {
     /// Fill an empty buffer with up to `want` rows of the SQL selection (R18).
-    fn fill(&mut self, additions: &LogAdditions, want: usize) -> Result<(), Failure> {
+    fn fill(
+        &mut self,
+        filter: &Filter,
+        additions: &LogAdditions,
+        want: usize,
+    ) -> Result<(), Failure> {
         if self.done || !self.buffer.is_empty() {
             return Ok(());
         }
@@ -746,6 +772,9 @@ impl Stream<'_> {
                 .object
                 .as_ref()
                 .map(|id| (id.object_type.clone(), id.native_key.clone())),
+            action_type: filter.action_type.clone(),
+            outcome: Some("applied".to_string()),
+            param_intent_key: filter.param_intent_key.clone(),
         };
         let rows = self
             .snapshot
@@ -786,12 +815,13 @@ impl Stream<'_> {
 /// read to its end.
 fn next_stream(
     streams: &mut [Stream<'_>],
+    filter: &Filter,
     additions: &LogAdditions,
     want: usize,
 ) -> Result<Option<usize>, Failure> {
     let mut best: Option<(usize, i64)> = None;
     for (i, stream) in streams.iter_mut().enumerate() {
-        stream.fill(additions, want)?;
+        stream.fill(filter, additions, want)?;
         if let Some((seq, _, _)) = stream.buffer.front()
             && best.is_none_or(|(_, b)| *seq > b)
         {
@@ -818,7 +848,7 @@ fn read_applied_sql(
     let mut examined = 0usize;
     loop {
         if page.rows.len() == limit || examined == scan_limit {
-            let next = next_stream(streams, additions, 1)?
+            let next = next_stream(streams, filter, additions, 1)?
                 .and_then(|i| streams.get(i))
                 .and_then(|s| s.buffer.front().map(|(seq, _, _)| *seq));
             if let (Some(next), Some((seq, domain))) = (next, &last) {
@@ -833,7 +863,7 @@ fn read_applied_sql(
             return Ok(page);
         }
         let want = PAGE.min(scan_limit - examined);
-        let Some(i) = next_stream(streams, additions, want)? else {
+        let Some(i) = next_stream(streams, filter, additions, want)? else {
             return Ok(page);
         };
         let Some(stream) = streams.get_mut(i) else {
@@ -844,7 +874,9 @@ fn read_applied_sql(
         };
         examined += 1;
         last = Some((seq, stream.domain.to_string()));
-        if !filter.matches(&entry.action_type, entry.submitted_at, &entry.actor) {
+        if !filter.matches(&entry.action_type, entry.submitted_at, &entry.actor)
+            || !filter.matches_parameters(&entry.parameters)
+        {
             continue;
         }
         let edits = entry.edits.as_array().map(Vec::as_slice);
@@ -911,6 +943,11 @@ fn read_refused_by_id(
         before_seq: None,
         inclusive: false,
         require_request_id: true,
+        action_type: filter
+            .param_intent_key
+            .as_ref()
+            .and_then(|_| filter.action_type.clone()),
+        param_intent_key: filter.param_intent_key.clone(),
     };
     for (domain, snapshot) in &snapshots {
         let rows = snapshot
@@ -918,6 +955,9 @@ fn read_refused_by_id(
             .map_err(crate::sql::sql_err)?;
         let read = rows.len();
         for row in rows {
+            if !filter.matches_parameters(&row.parameters) {
+                continue;
+            }
             let Some(request_id) = row.request_id else {
                 continue;
             };
@@ -1097,8 +1137,17 @@ mod tests {
             Ok(Answer::Enveloped { result, .. }) => result,
             _ => panic!("log failed"),
         };
-        let mut req = LogRequest {
+        // Pushed `action_type` filters in SQL and returns 0 rows without hitting scan_limit.
+        let pushed_empty = result(&LogRequest {
             action_type: Some("none".into()),
+            ..LogRequest::default()
+        });
+        assert_eq!(pushed_empty["rows"], json!([]));
+        assert_eq!(pushed_empty["scan_limited"], false);
+        assert_eq!(pushed_empty["continuation"], Value::Null);
+        // Unpushed `actor` filter hits the scan bound on the SQL-selected rows.
+        let mut req = LogRequest {
+            actor: Some(BTreeMap::from([("role".into(), "nobody".into())])),
             ..LogRequest::default()
         };
         let mut calls = Vec::new();

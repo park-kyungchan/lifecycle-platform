@@ -1445,14 +1445,22 @@ fn log_merges_files_by_seq_with_ties_by_domain() {
         assert_eq!(code, 2, "{token}");
         refused(&answer, "invalid_continuation", "/continuation");
     }
-    // The bound counts the rows the SQL selection returns.
+    // The bound counts the rows the SQL selection returns; pushed `action_type`
+    // filters in SQL without hitting the scan bound, while unpushed `actor` does.
     std::fs::create_dir(root.join("big")).unwrap();
     let dir = tied(&root.join("big"), &[("alpha", 10_002)]);
-    let (page, _) = sql_log(&dir, &json!({"action_type":"none"}));
+    let (pushed_empty, _) = sql_log(&dir, &json!({"action_type":"none"}));
+    assert_eq!(rows(&pushed_empty), Vec::<Value>::new());
+    assert_eq!(pushed_empty["result"]["scan_limited"], false);
+    assert_eq!(pushed_empty["result"]["continuation"], Value::Null);
+    let (page, _) = sql_log(&dir, &json!({"actor":{"role":"nobody"}}));
     assert_eq!(rows(&page), Vec::<Value>::new());
     assert_eq!(page["result"]["scan_limited"], true);
     assert_eq!(page["result"]["continuation"], "l1:a3");
-    let (page, _) = sql_log(&dir, &json!({"action_type":"none","continuation":"l1:a3"}));
+    let (page, _) = sql_log(
+        &dir,
+        &json!({"actor":{"role":"nobody"},"continuation":"l1:a3"}),
+    );
     assert_eq!(page["result"]["scan_limited"], false);
     assert_eq!(page["result"]["continuation"], Value::Null);
     let (page, _) = sql_log(&dir, &json!({"action_id":"alpha-1"}));
@@ -1618,6 +1626,173 @@ fn aggregate_supports_dollar_key_filters() {
         "invalid_group_by",
         "/group_by/0",
     );
+}
+
+#[test]
+fn log_param_intent_key_pushdown_and_refused_parity() {
+    // spec: specs/ont/read-sql.md#R17
+    // spec: specs/ont/read-sql.md#R18
+    // spec: specs/ont/read-sql.md#R20
+    let t = Logs::new(&work());
+    let dir = t.dir();
+    let mut store = ont_sql::Store::open(&dir).unwrap();
+    store
+        .write("work", |w| {
+            // Applied rows across intents and action types.
+            for (aid, action_type, params) in [
+                (
+                    "a-1",
+                    "create_tag",
+                    json!({"intent": {"native_key": "int-1"}}),
+                ),
+                (
+                    "a-2",
+                    "create_tag",
+                    json!({"intent": {"native_key": "int-2"}}),
+                ),
+                (
+                    "a-3",
+                    "create_probe",
+                    json!({"intent": {"native_key": "int-1"}}),
+                ),
+                (
+                    "a-4",
+                    "create_tag",
+                    json!({"intent": {"native_key": "int-1"}}),
+                ),
+                ("a-5", "create_tag", json!({"intent": {"native_key": 123}})),
+            ] {
+                let mut row = action_row(aid, action_type);
+                row.parameters = params;
+                w.log_action(&row)?;
+            }
+            // Refused rows including non-string JSON values (MF-7 contract) and a
+            // grant-withheld action type (`create_tag` after v2).
+            for (action_type, params, req_id) in [
+                (
+                    "create_tag",
+                    json!({"intent": {"native_key": "int-1"}}),
+                    Some("r-1"),
+                ),
+                (
+                    "check_probe_kind",
+                    json!({"intent": {"native_key": "int-1"}}),
+                    Some("r-2"),
+                ),
+                (
+                    "check_probe_kind",
+                    json!({"intent": {"native_key": "int-2"}}),
+                    Some("r-3"),
+                ),
+                (
+                    "check_probe_kind",
+                    json!({"intent": {"native_key": 123}}),
+                    Some("r-4"),
+                ),
+                (
+                    "check_probe_kind",
+                    json!({"intent": {"native_key": true}}),
+                    Some("r-5"),
+                ),
+                (
+                    "check_probe_kind",
+                    json!({"intent": {"native_key": ["int-1"]}}),
+                    Some("r-6"),
+                ),
+                ("check_probe_kind", json!({"intent": "int-1"}), Some("r-7")),
+                ("check_probe_kind", json!(["not-an-object"]), Some("r-8")),
+                (
+                    "create_tag",
+                    json!({"intent": {"native_key": "int-1"}}),
+                    None,
+                ),
+            ] {
+                let mut row = action_row("", action_type);
+                row.action_id = None;
+                row.outcome = "refused".into();
+                row.code = Some("invalid_parameter".into());
+                row.parameters = params;
+                row.request_id = req_id.map(str::to_string);
+                row.submitted_at = 1000;
+                w.log_action(&row)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+
+    // Applied pushdown: action_type + param_intent_key in deterministic seq DESC order.
+    let (ans, code) = sql_log(
+        &dir,
+        &json!({"action_type":"create_tag","param_intent_key":"int-1","parameters":true}),
+    );
+    assert_eq!(code, 0, "{ans}");
+    let ans_rows = rows(&ans);
+    let aids: Vec<&str> = ans_rows
+        .iter()
+        .map(|r| r["action_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(aids, ["a-4", "a-1"]);
+    // Pagination with param_intent_key.
+    let (p1, code) = sql_log(
+        &dir,
+        &json!({"action_type":"create_tag","param_intent_key":"int-1","limit":1}),
+    );
+    assert_eq!(code, 0, "{p1}");
+    assert_eq!(rows(&p1)[0]["action_id"], "a-4");
+    let (p2, code) = sql_log(
+        &dir,
+        &json!({"action_type":"create_tag","param_intent_key":"int-1","limit":1,"continuation":p1["result"]["continuation"]}),
+    );
+    assert_eq!(code, 0, "{p2}");
+    assert_eq!(rows(&p2)[0]["action_id"], "a-1");
+    assert!(p2["result"]["continuation"].is_null());
+
+    // Install v2 revoking `create_tag` grant so `create_tag` rows are withheld.
+    let mut v2 = work();
+    v2["version"] = json!(2);
+    v2["grants"][0]["actions"] = json!(["create_probe", "check_probe_kind"]);
+    t.install(&v2);
+
+    // MF-7 parity check: compare `outcome == "refused"` with `param_intent_key`
+    // against unfiltered refused log filtered in Rust by exact JSON-string equality.
+    let (unfiltered_refused, code) = sql_log(&dir, &json!({"outcome":"refused","parameters":true}));
+    assert_eq!(code, 0, "{unfiltered_refused}");
+    let rust_filtered: Vec<Value> = rows(&unfiltered_refused)
+        .into_iter()
+        .filter(|r| r["parameters"]["intent"]["native_key"].as_str() == Some("int-1"))
+        .collect();
+
+    let (pushed_refused, code) = sql_log(
+        &dir,
+        &json!({"outcome":"refused","param_intent_key":"int-1","parameters":true}),
+    );
+    assert_eq!(code, 0, "{pushed_refused}");
+    assert_eq!(rows(&pushed_refused), rust_filtered);
+    // Two `create_tag` refused rows matched `int-1` and were withheld; one `check_probe_kind` returned.
+    assert_eq!(rows(&pushed_refused).len(), 1);
+    assert_eq!(rows(&pushed_refused)[0]["action_type"], "check_probe_kind");
+    assert_eq!(pushed_refused["result"]["withheld"], 2, "{pushed_refused}");
+
+    // With both `action_type` and `param_intent_key` on refused rows: exact withheld count.
+    let (pushed_withheld_only, code) = sql_log(
+        &dir,
+        &json!({"outcome":"refused","action_type":"create_tag","param_intent_key":"int-1"}),
+    );
+    assert_eq!(code, 0, "{pushed_withheld_only}");
+    assert!(rows(&pushed_withheld_only).is_empty());
+    assert_eq!(pushed_withheld_only["result"]["withheld"], 2);
+
+    // Non-string JSON values (`123`, `true`) must never match string `param_intent_key`.
+    for non_str in ["123", "true"] {
+        let (none, code) = sql_log(
+            &dir,
+            &json!({"outcome":"refused","param_intent_key":non_str}),
+        );
+        assert_eq!(code, 0, "{none}");
+        assert!(rows(&none).is_empty(), "{non_str}: {none}");
+        assert_eq!(none["result"]["withheld"], 0, "{non_str}: {none}");
+    }
 }
 
 #[test]

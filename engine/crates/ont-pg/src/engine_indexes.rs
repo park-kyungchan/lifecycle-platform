@@ -32,23 +32,60 @@ const MIN_VACUUM_BUDGET_SECS: u64 = 15;
 /// during rollback (`ONT_SKIP_ENGINE_INDEX_RECONCILE=1`).
 pub const SKIP_RECONCILE_ENV: &str = "ONT_SKIP_ENGINE_INDEX_RECONCILE";
 
+/// Normalize an index definition or partial-index predicate for comparison:
+/// trim outer whitespace and collapse internal ASCII whitespace runs to one space.
+fn normalize_sql_ws(sql: &str) -> String {
+    sql.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Normalize a partial-index `WHERE` predicate string by stripping any optional
+/// leading `WHERE` keyword and normalizing whitespace.
+fn normalize_predicate(predicate: &str) -> String {
+    let trimmed = predicate.trim();
+    let without_where = if trimmed.len() >= 6
+        && trimmed[..5].eq_ignore_ascii_case("WHERE")
+        && trimmed.as_bytes()[5].is_ascii_whitespace()
+    {
+        &trimmed[6..]
+    } else {
+        trimmed
+    };
+    normalize_sql_ws(without_where)
+}
+
 /// Declarative specification for one engine-internal online PG17 index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EngineIndexSpec {
     pub name: &'static str,
     pub table: &'static str,
     pub columns: &'static str,
+    /// Optional partial-index `WHERE` predicate (condition without leading `WHERE`).
+    pub predicate: Option<&'static str>,
     /// Canonical PG17 `pg_get_indexdef(oid)` template where `{schema}` is
     /// replaced with the server-side `pg_catalog.format('%I', schema)` output.
     pub canonical_def_template: &'static str,
 }
 
 impl EngineIndexSpec {
+    /// Normalized partial-index predicate (`None` for non-partial indexes).
+    fn normalized_predicate(&self) -> Option<String> {
+        self.predicate
+            .map(normalize_predicate)
+            .filter(|p| !p.is_empty())
+    }
+
     /// Render the canonical `pg_get_indexdef` string for a server-formatted
     /// schema identifier (`pg_catalog.format('%I', schema)`).
     pub fn canonical_def(&self, pg_formatted_schema: &str) -> String {
-        self.canonical_def_template
-            .replace("{schema}", pg_formatted_schema)
+        let base = self
+            .canonical_def_template
+            .replace("{schema}", pg_formatted_schema);
+        if let Some(pred) = self.normalized_predicate()
+            && !base.to_ascii_uppercase().contains(" WHERE ")
+        {
+            return format!("{base} WHERE ({pred})");
+        }
+        base
     }
 
     /// Render the canonical `pg_get_indexdef` string for a potentially
@@ -58,22 +95,47 @@ impl EngineIndexSpec {
         pg_formatted_schema: &str,
         pg_formatted_index_name: &str,
     ) -> String {
-        format!(
-            "CREATE INDEX {} ON {}.{} USING btree ({})",
-            pg_formatted_index_name, pg_formatted_schema, self.table, self.columns
-        )
+        let canonical = self.canonical_def(pg_formatted_schema);
+        for prefix in [
+            format!("CREATE INDEX {} ON ", self.name),
+            format!("CREATE INDEX {} ON ", quoted(self.name)),
+        ] {
+            if let Some(rest) = canonical.strip_prefix(&prefix) {
+                return format!("CREATE INDEX {pg_formatted_index_name} ON {rest}");
+            }
+        }
+        match self.normalized_predicate() {
+            Some(pred) => format!(
+                "CREATE INDEX {} ON {}.{} USING btree ({}) WHERE ({})",
+                pg_formatted_index_name, pg_formatted_schema, self.table, self.columns, pred
+            ),
+            None => format!(
+                "CREATE INDEX {} ON {}.{} USING btree ({})",
+                pg_formatted_index_name, pg_formatted_schema, self.table, self.columns
+            ),
+        }
     }
 
     /// Single-statement `CREATE INDEX CONCURRENTLY` DDL.
     /// NEVER schema-qualifies the index name (PG rejects it).
     pub fn create_sql(&self, pg_formatted_schema: &str) -> String {
-        format!(
-            "CREATE INDEX CONCURRENTLY IF NOT EXISTS {} ON {}.{} ({})",
-            quoted(self.name),
-            pg_formatted_schema,
-            quoted(self.table),
-            self.columns
-        )
+        match self.normalized_predicate() {
+            Some(pred) => format!(
+                "CREATE INDEX CONCURRENTLY IF NOT EXISTS {} ON {}.{} ({}) WHERE {}",
+                quoted(self.name),
+                pg_formatted_schema,
+                quoted(self.table),
+                self.columns,
+                pred
+            ),
+            None => format!(
+                "CREATE INDEX CONCURRENTLY IF NOT EXISTS {} ON {}.{} ({})",
+                quoted(self.name),
+                pg_formatted_schema,
+                quoted(self.table),
+                self.columns
+            ),
+        }
     }
 
     /// Single-statement `DROP INDEX CONCURRENTLY` DDL (schema-qualified).
@@ -86,13 +148,23 @@ impl EngineIndexSpec {
     }
 }
 
-/// Single-source manifest of Wave 18 engine-internal `action_log` indexes.
-pub const ENGINE_ACTION_LOG_INDEXES: &[EngineIndexSpec] = &[EngineIndexSpec {
-    name: "action_log_by_outcome_seq",
-    table: "action_log",
-    columns: "outcome, seq DESC",
-    canonical_def_template: "CREATE INDEX action_log_by_outcome_seq ON {schema}.action_log USING btree (outcome, seq DESC)",
-}];
+/// Single-source manifest of engine-internal `action_log` indexes.
+pub const ENGINE_ACTION_LOG_INDEXES: &[EngineIndexSpec] = &[
+    EngineIndexSpec {
+        name: "action_log_by_outcome_seq",
+        table: "action_log",
+        columns: "outcome, seq DESC",
+        predicate: None,
+        canonical_def_template: "CREATE INDEX action_log_by_outcome_seq ON {schema}.action_log USING btree (outcome, seq DESC)",
+    },
+    EngineIndexSpec {
+        name: "action_log_add_criterion_intent_seq",
+        table: "action_log",
+        columns: "((parameters::jsonb -> 'intent') ->> 'native_key'), seq DESC",
+        predicate: Some("outcome = 'applied' AND action_type = 'add_criterion'"),
+        canonical_def_template: "CREATE INDEX action_log_add_criterion_intent_seq ON {schema}.action_log USING btree (((((parameters)::jsonb -> 'intent'::text) ->> 'native_key'::text)), seq DESC) WHERE ((outcome = 'applied'::text) AND (action_type = 'add_criterion'::text))",
+    },
+];
 
 /// Options controlling `reconcile_engine_indexes_on_conn`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -305,7 +377,9 @@ fn find_duplicate_indexes(
         let Some(def) = col_text(r, 2) else {
             continue;
         };
-        if def == spec.equivalent_def_for(pg_formatted_schema, formatted_name) {
+        if normalize_sql_ws(def)
+            == normalize_sql_ws(&spec.equivalent_def_for(pg_formatted_schema, formatted_name))
+        {
             dups.push(name.to_string());
         }
     }
@@ -778,12 +852,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn manifest_contains_only_action_log_by_outcome_seq() {
-        assert_eq!(ENGINE_ACTION_LOG_INDEXES.len(), 1);
+    fn manifest_contains_outcome_seq_and_partial_add_criterion_indexes() {
+        assert_eq!(ENGINE_ACTION_LOG_INDEXES.len(), 2);
         let spec = &ENGINE_ACTION_LOG_INDEXES[0];
         assert_eq!(spec.name, "action_log_by_outcome_seq");
         assert_eq!(spec.table, "action_log");
         assert_eq!(spec.columns, "outcome, seq DESC");
+        assert_eq!(spec.predicate, None);
         assert_eq!(
             spec.create_sql("work"),
             "CREATE INDEX CONCURRENTLY IF NOT EXISTS \"action_log_by_outcome_seq\" ON work.\"action_log\" (outcome, seq DESC)"
@@ -803,6 +878,71 @@ mod tests {
         assert_eq!(
             spec.canonical_def("\"my-schema\""),
             "CREATE INDEX action_log_by_outcome_seq ON \"my-schema\".action_log USING btree (outcome, seq DESC)"
+        );
+        assert_eq!(
+            spec.equivalent_def_for("work", "other_idx"),
+            "CREATE INDEX other_idx ON work.action_log USING btree (outcome, seq DESC)"
+        );
+
+        let partial = &ENGINE_ACTION_LOG_INDEXES[1];
+        assert_eq!(partial.name, "action_log_add_criterion_intent_seq");
+        assert_eq!(partial.table, "action_log");
+        assert_eq!(
+            partial.predicate,
+            Some("outcome = 'applied' AND action_type = 'add_criterion'")
+        );
+        assert_eq!(
+            partial.create_sql("work"),
+            "CREATE INDEX CONCURRENTLY IF NOT EXISTS \"action_log_add_criterion_intent_seq\" ON work.\"action_log\" (((parameters::jsonb -> 'intent') ->> 'native_key'), seq DESC) WHERE outcome = 'applied' AND action_type = 'add_criterion'"
+        );
+        assert_eq!(
+            partial.create_sql("\"my-schema\""),
+            "CREATE INDEX CONCURRENTLY IF NOT EXISTS \"action_log_add_criterion_intent_seq\" ON \"my-schema\".\"action_log\" (((parameters::jsonb -> 'intent') ->> 'native_key'), seq DESC) WHERE outcome = 'applied' AND action_type = 'add_criterion'"
+        );
+        assert_eq!(
+            partial.canonical_def("work"),
+            "CREATE INDEX action_log_add_criterion_intent_seq ON work.action_log USING btree (((((parameters)::jsonb -> 'intent'::text) ->> 'native_key'::text)), seq DESC) WHERE ((outcome = 'applied'::text) AND (action_type = 'add_criterion'::text))"
+        );
+        assert_eq!(
+            partial.canonical_def("\"order\""),
+            "CREATE INDEX action_log_add_criterion_intent_seq ON \"order\".action_log USING btree (((((parameters)::jsonb -> 'intent'::text) ->> 'native_key'::text)), seq DESC) WHERE ((outcome = 'applied'::text) AND (action_type = 'add_criterion'::text))"
+        );
+        assert_eq!(
+            partial.equivalent_def_for("work", "dup_partial"),
+            "CREATE INDEX dup_partial ON work.action_log USING btree (((((parameters)::jsonb -> 'intent'::text) ->> 'native_key'::text)), seq DESC) WHERE ((outcome = 'applied'::text) AND (action_type = 'add_criterion'::text))"
+        );
+        assert_ne!(
+            partial.equivalent_def_for("work", "dup_partial"),
+            "CREATE INDEX dup_partial ON work.action_log USING btree (((((parameters)::jsonb -> 'intent'::text) ->> 'native_key'::text)), seq DESC)"
+        );
+    }
+
+    #[test]
+    fn partial_predicate_normalization_and_fallback_formatting() {
+        let custom = EngineIndexSpec {
+            name: "idx_custom_partial",
+            table: "action_log",
+            columns: "seq DESC",
+            predicate: Some("  WHERE  outcome = 'applied'   AND  action_type = 'add_criterion' "),
+            canonical_def_template: "CREATE INDEX idx_custom_partial ON {schema}.action_log USING btree (seq DESC)",
+        };
+        assert_eq!(
+            custom.create_sql("work"),
+            "CREATE INDEX CONCURRENTLY IF NOT EXISTS \"idx_custom_partial\" ON work.\"action_log\" (seq DESC) WHERE outcome = 'applied' AND action_type = 'add_criterion'"
+        );
+        assert_eq!(
+            custom.canonical_def("work"),
+            "CREATE INDEX idx_custom_partial ON work.action_log USING btree (seq DESC) WHERE (outcome = 'applied' AND action_type = 'add_criterion')"
+        );
+        assert_eq!(
+            custom.equivalent_def_for("work", "idx_dup"),
+            "CREATE INDEX idx_dup ON work.action_log USING btree (seq DESC) WHERE (outcome = 'applied' AND action_type = 'add_criterion')"
+        );
+        assert_eq!(
+            normalize_sql_ws(
+                "CREATE INDEX  idx_dup  ON work.action_log  USING btree (seq DESC)  WHERE (outcome = 'applied' AND action_type = 'add_criterion')"
+            ),
+            normalize_sql_ws(&custom.equivalent_def_for("work", "idx_dup"))
         );
     }
 
