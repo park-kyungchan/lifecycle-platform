@@ -759,6 +759,34 @@ AP_BACKUP_CONFIG=$t/c.json bash "$script" --verify-restore > "$t/out" 2> "$t/err
 AP_BACKUP_CONFIG=$t/c.json bash "$script" --unknown-flag > "$t/out" 2> "$t/err"; rc=$?
 [ "$rc" -eq 2 ] && ok "unknown argument refused with exit 2" || bad "unknown flag rc=$rc"
 
+# 5. Missing non-default AP_BACKUP_CONFIG fails closed (exit 2) before lock and never falls back to ont/v2 defaults.
+rm -rf "$state"; : > "$t/calls.log"
+INVOCATION_ID=bk-cfg-missing AP_BACKUP_SERVICE=ont-backup-academy.service \
+  AP_BACKUP_CONFIG="$t/nonexistent/backup-academy.json" bash "$script" > "$t/out" 2> "$t/err"; rc=$?
+{ [ "$rc" -eq 2 ] && [ ! -e "$state" ] && [ ! -s "$t/calls.log" ] && [ -z "$(cat "$t/out")" ] \
+  && python3 -I -c '
+import json, sys
+lines = [l for l in open(sys.argv[1], "r", encoding="utf-8") if l.startswith("AP_PASS ")]
+assert len(lines) == 1, lines
+obj = json.loads(lines[0][len("AP_PASS "):])
+assert obj["service"] == "ont-backup-academy.service", obj
+assert obj["invocation"] == "bk-cfg-missing", obj
+by_m = {m["member"]: m for m in obj["members"]}
+assert by_m["config"]["member_result"] == "failed" and by_m["config"]["reason_code"] == "config_missing", obj
+' "$t/err"; } \
+  && ok "missing non-default AP_BACKUP_CONFIG: exit 2, config_missing, zero calls, no fallback to ont/v2" \
+  || bad "missing non-default config rc=$rc out=$(cat "$t/out") err=$(cat "$t/err") calls=$(cat "$t/calls.log")"
+
+acad_wrap=$(dirname "$script")/ap-academy-backup
+if [ -x "$acad_wrap" ]; then
+  : > "$t/calls.log"
+  AP_BACKUP_STORE_SCRIPT="$script" AP_BACKUP_CONFIG="$t/nonexistent/backup-academy.json" \
+    bash "$acad_wrap" > "$t/out" 2> "$t/err"; rc=$?
+  { [ "$rc" -eq 2 ] && [ ! -s "$t/calls.log" ] && [ -z "$(cat "$t/out")" ]; } \
+    && ok "ap-academy-backup with missing config: exit 2, zero calls" \
+    || bad "ap-academy-backup missing config rc=$rc out=$(cat "$t/out") err=$(cat "$t/err")"
+fi
+
 # the home of the user was neither read nor written: HOME is still empty and GNUPGHOME was never made.
 [ -z "$(ls -A "$HOME")" ] && [ ! -e "$GNUPGHOME" ] && ok "the GnuPG home of the user is untouched (HOME empty, GNUPGHOME not made)" || bad "HOME or GNUPGHOME touched: $(ls -A "$HOME")"
 [ "$fails" -eq 0 ] && echo "test-backup-store: PASS" || { echo "test-backup-store: $fails FAILED"; exit 1; }

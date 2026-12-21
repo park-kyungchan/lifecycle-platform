@@ -1,5 +1,6 @@
 [Unit]
 Description=Back up the Academy Ontology store and copy the new backup off the host
+ConditionPathExists=/etc/agent-platform/backup-academy.json
 
 [Service]
 Type=oneshot

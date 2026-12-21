@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Back up the Ontology store with `ont backup` and copy each new backup, encrypted, to an rclone remote
 # (deploy/README.md, "The store's backup"). No argument. Settings: the JSON file named by AP_BACKUP_CONFIG
-# (default /etc/agent-platform/backup.json; a missing file means the defaults and no remote):
+# (default /etc/agent-platform/backup.json; a missing default file means the defaults and no remote; a missing
+# non-default AP_BACKUP_CONFIG is refused with exit 2):
 #   store     the store's path        (default /var/lib/ontology-platform/ont/v2)
 #   state     a directory             (default /var/lib/agent-platform/backup): lock, last.json
 #   remote    an rclone path such as name:dir/sub, or absent
@@ -198,16 +199,24 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-cfg=${AP_BACKUP_CONFIG-/etc/agent-platform/backup.json}
+default_cfg=/etc/agent-platform/backup.json
+cfg=${AP_BACKUP_CONFIG-$default_cfg}
 [ -n "$cfg" ] || { pass_config=failed; pass_config_code=config_empty; echo "refuse: AP_BACKUP_CONFIG is empty" >&2; exit 2; }
+if [ "$cfg" != "$default_cfg" ] && [ ! -e "$cfg" ]; then
+  pass_config=failed; pass_config_code=config_missing
+  echo "refuse: AP_BACKUP_CONFIG does not exist" >&2
+  exit 2
+fi
 # The settings, validated, one per line: store, state, remote (empty: none), keep, keep_daily, recipient (empty: none).
 mapfile -t cfgv < <(python3 -I -c '
 import json, os, re, sys
-p = sys.argv[1]
+p, default_p = sys.argv[1], sys.argv[2]
 d = {}
 if os.path.exists(p):
     d = json.load(open(p))
     assert isinstance(d, dict)
+elif p != default_p:
+    sys.exit(2)
 def text(k, default):
     v = d.get(k, default)
     assert isinstance(v, str) and v and v.startswith("/") and not re.search(r"[\x00-\x1f]", v), k
@@ -222,7 +231,7 @@ keep_daily = d.get("keep_daily", 0)
 assert type(keep_daily) is int and 0 <= keep_daily <= 400, "keep_daily"
 recipient = text("recipient", "/") if "recipient" in d else ""
 print(store, state, remote, keep, keep_daily, recipient, sep="\n")
-' "$cfg" 2> /dev/null) || { pass_config=failed; pass_config_code=config_invalid; echo "refuse: the settings file is not valid" >&2; exit 2; }
+' "$cfg" "$default_cfg" 2> /dev/null) || { pass_config=failed; pass_config_code=config_invalid; echo "refuse: the settings file is not valid" >&2; exit 2; }
 [ "${#cfgv[@]}" -eq 6 ] || { pass_config=failed; pass_config_code=config_invalid; echo "refuse: the settings file is not valid" >&2; exit 2; }
 store=${cfgv[0]}; state=${cfgv[1]}; remote=${cfgv[2]}; keep=${cfgv[3]}; keep_daily=${cfgv[4]}; recipient=${cfgv[5]}
 [ -n "$store" ] && [ -n "$state" ] || { pass_config=failed; pass_config_code=config_invalid; echo "refuse: a path setting is empty" >&2; exit 2; }

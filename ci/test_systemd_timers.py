@@ -475,6 +475,20 @@ class SystemdTimersInvariantTest(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, r"stale key.*UNWATCHED_BY_DESIGN.*ap-nonexistent"):
             validate_systemd_timers(DEPLOY_DIR, self.deliver_text, self.detect_text, bad)
 
+    # spec: specs/ap/deliver.md#R48
+    def test_ont_backup_academy_service_guards_missing_config(self) -> None:
+        sections = _parse_ini_sections(
+            (DEPLOY_DIR / "ont-backup-academy.service").read_text(encoding="utf-8")
+        )
+        self.assertIn(
+            ("ConditionPathExists", "/etc/agent-platform/backup-academy.json"),
+            sections.get("Unit", []),
+        )
+        self.assertIn(
+            ("Environment", "AP_BACKUP_CONFIG=/etc/agent-platform/backup-academy.json"),
+            sections.get("Service", []),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
