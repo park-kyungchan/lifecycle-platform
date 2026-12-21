@@ -1649,3 +1649,325 @@ fn status_with_store_surfaces_owing_use_cutoff_and_canonical_modes() {
     assert_eq!(ou.actionable_owing_use, 2);
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn muted_level_rule_evaluates_and_records_muted_audit_without_executing() {
+    let tmp = std::env::temp_dir().join(format!("ap-orch-v2-muted-lvl-{}", std::process::id()));
+    let store = tmp.join("store");
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&store).unwrap();
+    let orch = Orchestrator::with_store(&tmp, &store);
+    orch.upsert_rule(AutomationRule {
+        name: "muted-deliver".to_owned(),
+        event_kind: "unit_merged".to_owned(),
+        condition: RuleCondition {
+            always: true,
+            ..Default::default()
+        },
+        effect_action: "deliver:run".to_owned(),
+        fallback_action: Some("notify:local".to_owned()),
+        enabled: true,
+        cooldown_seconds: 0,
+        last_fired_at: None,
+        max_retries: Some(3),
+        request: None,
+    })
+    .unwrap();
+    let now = SystemTime::now();
+    let ts = utc_stamp(now);
+    let mut st = orch.load_state().unwrap();
+    st.rule_modes
+        .insert("muted-deliver".to_owned(), RuleMode::Muted);
+    st.paused_rules.insert(
+        "muted-deliver".to_owned(),
+        ap::orchestrate::AutoPauseRecord {
+            rule: "muted-deliver".to_owned(),
+            reason: "fail_rate_24_of_30".to_owned(),
+            paused_at: ts.clone(),
+            failure_signature: "flaky".to_owned(),
+            consecutive_failures: 0,
+            manual: false,
+            mode: RuleMode::Muted,
+        },
+    );
+    fs::write(
+        tmp.join("state.json"),
+        serde_json::to_vec_pretty(&st).unwrap(),
+    )
+    .unwrap();
+
+    // First tick evaluates the store level read, records muted audit, and NEVER executes deliver:run.
+    let mut fake = FakeTruthSystem::new();
+    fake.push_ont(wrap_search(
+        "merge",
+        vec![(
+            "m-muted-1",
+            json!({
+                "status": "closed",
+                "outcome": "landed",
+                "unit": {"native_key": "u-muted-1"},
+                "merged_commit": "0123456789abcdef0123456789abcdef01234567",
+            }),
+        )],
+    ));
+    let rep = orch.tick_with(&mut fake, now).unwrap();
+    assert_eq!(rep.rules_fired, 0);
+    assert_eq!(rep.fallback_fired, 0);
+    assert!(rep.executions.iter().any(|e| {
+        e.rule == "muted-deliver"
+            && e.event_id == "level:merge:m-muted-1"
+            && e.status == "muted"
+            && e.action == "deliver:run"
+            && e.reason.as_deref() == Some("rule_muted")
+    }));
+    let st_after = orch.load_state().unwrap();
+    assert!(st_after.deliver_run.is_none());
+    assert!(st_after.first_uninstalled_merge_at.is_none());
+    assert!(st_after.effect_attempts.is_empty());
+    assert!(!tmp.join("outbox.jsonl").exists());
+
+    // Second tick does not re-record the same muted level case.
+    fake.push_ont(wrap_search(
+        "merge",
+        vec![(
+            "m-muted-1",
+            json!({
+                "status": "closed",
+                "outcome": "landed",
+                "unit": {"native_key": "u-muted-1"},
+                "merged_commit": "0123456789abcdef0123456789abcdef01234567",
+            }),
+        )],
+    ));
+    let rep2 = orch.tick_with(&mut fake, now).unwrap();
+    assert_eq!(rep2.rules_fired, 0);
+    assert!(rep2.executions.is_empty());
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn causal_finding_uses_max_timestamp_across_reopen_and_planned_links() {
+    let tmp = std::env::temp_dir().join(format!("ap-orch-v2-reopen-{}", std::process::id()));
+    let store = tmp.join("store");
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&store).unwrap();
+    let orch = Orchestrator::with_store(&tmp, &store);
+    let t_pause = UNIX_EPOCH + Duration::from_secs(1_766_136_000);
+    let before = utc_stamp(t_pause - Duration::from_secs(300));
+    let after = utc_stamp(t_pause + Duration::from_secs(120));
+
+    let reset_auto_pause = || {
+        orch.upsert_rule(AutomationRule {
+            name: "reopen-rule".to_owned(),
+            event_kind: "unit_merged".to_owned(),
+            condition: RuleCondition {
+                always: true,
+                ..Default::default()
+            },
+            effect_action: "deliver:run".to_owned(),
+            fallback_action: None,
+            enabled: true,
+            cooldown_seconds: 0,
+            last_fired_at: None,
+            max_retries: Some(3),
+            request: None,
+        })
+        .unwrap();
+        for _ in 0..AUTO_PAUSE_CONSECUTIVE_FAILURES {
+            let _ = orch
+                .record_rule_outcome("reopen-rule", false, Some("reopen_sig"), t_pause)
+                .unwrap();
+        }
+    };
+
+    // Reopened finding: older ended_at < paused_at, newer last_seen_at >= paused_at -> passes max().
+    reset_auto_pause();
+    let mut fake = FakeTruthSystem::new();
+    fake.push_ont(wrap_obj(
+        "finding",
+        "f-reopen",
+        "h2",
+        json!({
+            "state": "closed",
+            "ended_at": before,
+            "updated_at": before,
+            "last_seen_at": after,
+            "summary": "reopen-rule fixed after reopen_finding",
+            "detector": "watch:delivery",
+        }),
+    ));
+    assert!(
+        orch.resume_rule_with_sys(&mut fake, "reopen-rule", Some("finding:f-reopen"), None)
+            .unwrap()
+            .enabled
+    );
+
+    // Closed finding with closed_at >= paused_at and older ended_at/updated_at -> passes max().
+    reset_auto_pause();
+    let mut fake_closed = FakeTruthSystem::new();
+    fake_closed.push_ont(wrap_obj(
+        "finding",
+        "f-closed-at",
+        "h3",
+        json!({
+            "state": "closed",
+            "ended_at": before,
+            "closed_at": after,
+            "summary": "reopen-rule closed",
+            "detector": "watch:delivery",
+        }),
+    ));
+    assert!(
+        orch.resume_rule_with_sys(
+            &mut fake_closed,
+            "reopen-rule",
+            Some("finding:f-closed-at"),
+            None
+        )
+        .unwrap()
+        .enabled
+    );
+
+    // Planned finding with older unit.added_at < paused_at and newer unit.amended_at >= paused_at -> passes max().
+    reset_auto_pause();
+    let mut fake_amend = FakeTruthSystem::new();
+    fake_amend.push_ont(wrap_obj(
+        "finding",
+        "f-amend",
+        "h4",
+        json!({
+            "state": "planned",
+            "last_seen_at": before,
+            "unit": {"native_key": "u-amend"},
+            "summary": "fix reopen_sig",
+            "detector": "watch:delivery",
+        }),
+    ));
+    fake_amend.push_ont(wrap_obj(
+        "unit",
+        "u-amend",
+        "h2",
+        json!({"added_at": before, "amended_at": after}),
+    ));
+    assert!(
+        orch.resume_rule_with_sys(
+            &mut fake_amend,
+            "reopen-rule",
+            Some("finding:f-amend"),
+            None
+        )
+        .unwrap()
+        .enabled
+    );
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn quota_account_slot_secrecy_and_unit_stalled_r_hash_preserved() {
+    let tmp = std::env::temp_dir().join(format!("ap-orch-v2-qwl-stall-{}", std::process::id()));
+    let store = tmp.join("store");
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&store).unwrap();
+    let orch = Orchestrator::with_store(&tmp, &store);
+    orch.upsert_rule(AutomationRule {
+        name: "qwl-rule".to_owned(),
+        event_kind: "quota_weekly_low".to_owned(),
+        condition: RuleCondition {
+            always: true,
+            ..Default::default()
+        },
+        effect_action: "notify:local".to_owned(),
+        fallback_action: None,
+        enabled: true,
+        cooldown_seconds: 0,
+        last_fired_at: None,
+        max_retries: Some(3),
+        request: None,
+    })
+    .unwrap();
+    let now = SystemTime::now();
+    let ts = utc_stamp(now);
+
+    let mut st: DurableState =
+        serde_json::from_slice(&fs::read(tmp.join("state.json")).unwrap()).unwrap();
+    st.outbox_pending = vec![
+        OutboxEntry {
+            id: "n1".into(),
+            at: ts.clone(),
+            rule: "r".into(),
+            event: "quota-weekly-low-agy-synthetic_private_marker-2026-W51".into(),
+            text: "quota_weekly_low: agy synthetic_private_marker 10% left, resets 2026-12-20T00:00:00Z".into(),
+        },
+        OutboxEntry {
+            id: "n2".into(),
+            at: ts.clone(),
+            rule: "r".into(),
+            event: "quota-weekly-low-agy-default-2026-W51".into(),
+            text: "quota_weekly_low: agy default 10% left, resets 2026-12-20T00:00:00Z".into(),
+        },
+        OutboxEntry {
+            id: "n3".into(),
+            at: ts.clone(),
+            rule: "r".into(),
+            event: "unit_stalled:demo-unit:r#7".into(),
+            text: "unit_stalled: demo-unit state=accepted revision=r#7 cause=merge_check_failed".into(),
+        },
+        OutboxEntry {
+            id: "n4".into(),
+            at: ts.clone(),
+            rule: "r".into(),
+            event: "unit_stalled:demo-unit:r#synthetic_private_marker".into(),
+            text: "unit_stalled: demo-unit state=accepted revision=r#7 cause=merge_check_failed".into(),
+        },
+    ];
+    st.outbox_seq = 4;
+    fs::write(
+        tmp.join("state.json"),
+        serde_json::to_vec_pretty(&st).unwrap(),
+    )
+    .unwrap();
+
+    // Live ingress with non-allowlisted account label normalizes to acct_sha12:<first12_sha256>.
+    orch.emit_event(
+        &ap::orchestrate::EmitRequest {
+            id: Some("quota-weekly-low-agy-synthetic_private_marker-2026-W51".to_owned()),
+            event_kind: "quota_weekly_low".to_owned(),
+            session: None,
+            signal_kind: None,
+            payload: json!({
+                "runtime": "agy",
+                "account": "synthetic_private_marker",
+                "remaining_pct": 10,
+                "resets_at": "2026-12-20T00:00:00Z",
+            }),
+        },
+        now,
+    )
+    .unwrap();
+
+    let mut fake = FakeTruthSystem::new();
+    orch.tick_with(&mut fake, now).unwrap();
+
+    let raw_outbox = fs::read_to_string(tmp.join("outbox.jsonl")).unwrap();
+    assert!(
+        !raw_outbox.contains("synthetic_private_marker"),
+        "outbox.jsonl leaked synthetic_private_marker: {raw_outbox}"
+    );
+    let entries: Vec<OutboxEntry> = raw_outbox
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(entries.len(), 5);
+    assert_eq!(entries[0].event, "[redacted_legacy_outbox_entry]");
+    assert_eq!(entries[0].text, "[redacted_legacy_outbox_entry]");
+    assert_eq!(entries[1].event, "quota-weekly-low-agy-default-2026-W51");
+    assert_eq!(
+        entries[1].text,
+        "quota_weekly_low: agy default 10% left, resets 2026-12-20T00:00:00Z"
+    );
+    assert_eq!(entries[2].event, "unit_stalled:demo-unit:r#7");
+    assert_eq!(entries[3].event, "[redacted_legacy_outbox_entry]");
+    assert!(entries[4].event.contains("acct_sha12:"));
+    assert!(entries[4].text.contains("acct_sha12:"));
+    let _ = fs::remove_dir_all(&tmp);
+}

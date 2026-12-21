@@ -3953,9 +3953,14 @@ fn default_quota_weekly_low_rule_turns_each_event_into_one_notify_local_line() {
     assert_eq!(outbox.lines().count(), 1, "{outbox}");
     let line: OutboxEntry = serde_json::from_str(outbox.lines().next().unwrap()).unwrap();
     assert_eq!(line.rule, "quota-weekly-low-notify");
+    let acct_hash = "acct_sha12:2e7d2c03a950";
+    assert_eq!(
+        line.event,
+        format!("quota-weekly-low-agy-{acct_hash}-2026-12-12T00:00:00Z")
+    );
     assert_eq!(
         line.text,
-        "quota_weekly_low: agy c 16% left, resets 2026-12-12T00:00:00Z"
+        format!("quota_weekly_low: agy {acct_hash} 16% left, resets 2026-12-12T00:00:00Z")
     );
 }
 
@@ -3991,6 +3996,7 @@ fn default_unit_stalled_rule_formats_and_deduplicates_by_revision() {
     assert_eq!(outbox.lines().count(), 1, "{outbox}");
     let line: OutboxEntry = serde_json::from_str(outbox.lines().next().unwrap()).unwrap();
     assert_eq!(line.rule, "unit-stalled-notify");
+    assert_eq!(line.event, "unit_stalled:demo-unit:r#7");
     assert_eq!(
         line.text,
         "unit_stalled: demo-unit state=accepted revision=r#7 cause=merge_check_failed"

@@ -2317,7 +2317,7 @@ impl Orchestrator {
         let has_level_work = state
             .rules
             .values()
-            .any(|r| is_rule_active(&state, r) && is_level_effect(&r.effect_action))
+            .any(|r| rule_evaluates(&state, r) && is_level_effect(&r.effect_action))
             || !state.lead_turns.is_empty();
 
         if state.outbox_pending.is_empty()
@@ -2606,11 +2606,44 @@ impl Orchestrator {
             let store_dir = self.store_dir.clone();
             let (cases, dirty) = read_level_cases(sys, &store_dir, &mut state, &ts, &mut counters);
             state_dirty |= dirty;
-            let started: Vec<(InboxEvent, String)> = cases
+            let (muted_started, started): (Vec<_>, Vec<_>) = cases
                 .into_iter()
                 .filter(|(event, rule_name)| level_case_due(&state, event, rule_name, epoch))
                 .take(LEVEL_DECISIONS_MAX)
-                .collect();
+                .partition(|(_, rule_name)| {
+                    state
+                        .rules
+                        .get(rule_name)
+                        .is_some_and(|r| effective_rule_mode(&state, r).0 == RuleMode::Muted)
+                });
+            for (event, rule_name) in &muted_started {
+                let Some(rule) = state.rules.get(rule_name).cloned() else {
+                    continue;
+                };
+                let already_recorded = state
+                    .cooldown_skipped_events
+                    .get(&event.id)
+                    .is_some_and(|rules| rules.contains(&rule.name));
+                if !already_recorded {
+                    state
+                        .cooldown_skipped_events
+                        .entry(event.id.clone())
+                        .or_default()
+                        .insert(rule.name.clone());
+                    let exec = RuleExecution {
+                        event_id: event.id.clone(),
+                        rule: rule.name.clone(),
+                        status: "muted".to_owned(),
+                        action: rule.effect_action.clone(),
+                        at: ts.to_owned(),
+                        reason: Some("rule_muted".to_owned()),
+                    };
+                    push_rule_run(&mut state, exec.clone());
+                    counters.executions.push(exec);
+                    counters.events_processed += 1;
+                    state_dirty = true;
+                }
+            }
             // Count each attempt before it runs and save it, so a tick cut during an effect still
             // spends one attempt of the rule's budget (`R21`).
             if !started.is_empty() {
@@ -3355,15 +3388,27 @@ fn is_valid_weekly_digest_text(text: &str) -> bool {
     items.len() <= 10 && items.iter().all(|it| is_finding_sha12(it))
 }
 
+const ALLOWED_QUOTA_ACCOUNT_LABELS: &[&str] = &["a", "b", "default", "agy", "codex", "claude"];
+
+fn acct_sha12(raw: &str) -> String {
+    let hex = sha256_hex(raw.as_bytes());
+    format!("acct_sha12:{}", &hex[..12])
+}
+
+fn is_acct_sha12(s: &str) -> bool {
+    s.strip_prefix("acct_sha12:").is_some_and(is_hex12)
+}
+
+fn normalize_quota_account_ingress(raw: &str) -> String {
+    if ALLOWED_QUOTA_ACCOUNT_LABELS.contains(&raw) {
+        raw.to_owned()
+    } else {
+        acct_sha12(raw)
+    }
+}
+
 fn is_safe_pool_account(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 32
-        && !s.contains("..")
-        && !s.starts_with('.')
-        && !s.ends_with('.')
-        && s.bytes().all(|b| {
-            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
-        })
+    ALLOWED_QUOTA_ACCOUNT_LABELS.contains(&s) || is_acct_sha12(s)
 }
 
 const KNOWN_CHECK_HOST_SWITCH_REASONS: &[&str] = &[
@@ -3474,42 +3519,52 @@ fn is_valid_auto_paused_text(text: &str) -> bool {
     is_safe_ident(rule, 128) && is_safe_reason_code(reason, 128)
 }
 
-fn is_valid_quota_weekly_low_event(event: &str) -> bool {
-    let Some(rest) = event.strip_prefix("quota-weekly-low-") else {
-        return false;
-    };
-    let Some(after_rt) = rest
-        .strip_prefix("agy-")
-        .or_else(|| rest.strip_prefix("codex-"))
-        .or_else(|| rest.strip_prefix("claude-"))
-    else {
-        return false;
+fn parse_quota_weekly_low_event(event: &str) -> Option<(&str, &str, &str)> {
+    let rest = event.strip_prefix("quota-weekly-low-")?;
+    let (runtime, after_rt) = if let Some(r) = rest.strip_prefix("agy-") {
+        ("agy", r)
+    } else if let Some(r) = rest.strip_prefix("codex-") {
+        ("codex", r)
+    } else {
+        ("claude", rest.strip_prefix("claude-")?)
     };
     // Suffix is either `-YYYY-Www` (9 bytes) or `-YYYY-MM-DDTHH:MM:SSZ` (21 bytes).
-    let account = if after_rt.len() > 21
+    if after_rt.len() > 21
         && after_rt.as_bytes()[after_rt.len() - 21] == b'-'
         && parse_utc_stamp(&after_rt[after_rt.len() - 20..]).is_some()
     {
-        &after_rt[..after_rt.len() - 21]
+        let account = &after_rt[..after_rt.len() - 21];
+        let suffix = &after_rt[after_rt.len() - 20..];
+        Some((runtime, account, suffix))
     } else if after_rt.len() > 9
         && after_rt.as_bytes()[after_rt.len() - 9] == b'-'
         && is_iso_week(&after_rt[after_rt.len() - 8..])
     {
-        &after_rt[..after_rt.len() - 9]
+        let account = &after_rt[..after_rt.len() - 9];
+        let suffix = &after_rt[after_rt.len() - 8..];
+        Some((runtime, account, suffix))
     } else {
-        return false;
-    };
-    is_safe_pool_account(account)
+        None
+    }
+}
+
+fn is_valid_quota_weekly_low_event(event: &str) -> bool {
+    parse_quota_weekly_low_event(event).is_some_and(|(_, account, _)| is_safe_pool_account(account))
 }
 
 /// Ingress-time event sanitization: unconditionally SHA-256 hashes raw `finding_key`
-/// even when the caller passes a string shaped like `finding_sha12:<hex>`.
+/// even when the caller passes a string shaped like `finding_sha12:<hex>`, and normalizes
+/// non-allowlisted `quota-weekly-low` account labels to `acct_sha12:<first12_sha256>`.
 fn sanitize_outbox_event_ingress(event: &str) -> String {
     if let Some(raw_key) = event
         .strip_prefix("finding-urgent:")
         .or_else(|| event.strip_prefix("finding_urgent:"))
     {
         return format!("finding-urgent:{}", finding_sha12(raw_key));
+    }
+    if let Some((runtime, account, suffix)) = parse_quota_weekly_low_event(event) {
+        let norm_acct = normalize_quota_account_ingress(account);
+        return format!("quota-weekly-low-{runtime}-{norm_acct}-{suffix}");
     }
     sanitize_outbox_event(event)
 }
@@ -3545,12 +3600,17 @@ fn sanitize_outbox_event(event: &str) -> String {
         };
     }
     if let Some(rest) = event.strip_prefix("unit_stalled:") {
-        return if rest.len() <= 160
-            && !rest.is_empty()
-            && rest
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
-        {
+        let valid = rest.len() <= 160
+            && rest.split_once(':').is_some_and(|(unit, rev)| {
+                is_safe_ident(unit, 128)
+                    && (rev.strip_prefix("r#").is_some_and(is_u64_digits)
+                        || (!rev.is_empty()
+                            && rev.len() <= 64
+                            && rev.bytes().all(|b| {
+                                b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':')
+                            })))
+            });
+        return if valid {
             event.to_owned()
         } else {
             REDACTED_LEGACY_ENTRY.to_owned()
@@ -6071,10 +6131,10 @@ fn format_outbox_text(event: &InboxEvent) -> String {
                 .get("remaining_pct")
                 .and_then(Value::as_i64)
                 .map_or_else(|| "unknown".to_owned(), |p| p.to_string());
+            let account = normalize_quota_account_ingress(text("account"));
             format!(
-                "quota_weekly_low: {} {} {pct}% left, resets {}",
+                "quota_weekly_low: {} {account} {pct}% left, resets {}",
                 text("runtime"),
-                text("account"),
                 event
                     .payload
                     .get("resets_at")
@@ -6102,13 +6162,14 @@ fn format_outbox_text(event: &InboxEvent) -> String {
     }
 }
 
-/// The first enabled rule by name whose effect is `effect`: the one rule that acts on a level read
-/// (`specs/ap/orchestrate.md` R21, R22, R23).
+/// The first evaluating (Active or Muted) rule by name whose effect is `effect`: the one rule
+/// that reads a level source (`specs/ap/orchestrate.md` R21, R22, R23). Muted rules evaluate and
+/// record a muted audit outcome without executing external side-effects.
 fn level_rule(state: &DurableState, effect: &str) -> Option<AutomationRule> {
     state
         .rules
         .values()
-        .find(|r| is_rule_active(state, r) && r.effect_action == effect)
+        .find(|r| rule_evaluates(state, r) && r.effect_action == effect)
         .cloned()
 }
 
@@ -7109,10 +7170,11 @@ fn lead_step(
         state.lead_turns.remove(&wave);
         dirty = true;
     }
-    // 2. The reads, with the rule enabled.
+    // 2. The reads, with the rule Active or Muted.
     let Some(rule) = level_rule(state, LEAD_START) else {
         return dirty;
     };
+    let is_muted = effective_rule_mode(state, &rule).0 == RuleMode::Muted;
     let before = state.lead_busy.len();
     state.lead_busy.retain(|_, until| *until > epoch);
     dirty |= state.lead_busy.len() != before;
@@ -7237,39 +7299,41 @@ fn lead_step(
     dirty |= state.last_shadow_digests.len() != before_digests;
     // Evaluate Apollo 5-Constraint Solver in shadow mode for active waves, writing deduplicated
     // entries strictly to `<state-dir>/plans-shadow.jsonl` (NEVER PG17 `orchestration_plan`).
-    let manual_pause = state
-        .paused_rules
-        .values()
-        .find(|p| p.manual)
-        .map(|p| format!("{}:{}", p.rule, p.reason));
-    let auto_pause = state
-        .paused_rules
-        .values()
-        .find(|p| !p.manual)
-        .map(|p| format!("{}:{}", p.rule, p.reason));
-    for (wave, fields) in &waves {
-        let repo = field_str(fields, "repository")
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "park-kyungchan/lifecycle-platform".to_owned());
-        let cand = crate::apollo_solver::WavePlanCandidate {
-            wave: wave.clone(),
-            repository: repo,
-            write_set: Vec::new(),
-            action: Default::default(),
-            prefers_pc: true,
-            requires_owner_word: false,
-            owner_word_granted: false,
-            manual_suppression: manual_pause.clone(),
-            auto_suppression: auto_pause.clone(),
-            dependencies_installed: Vec::new(),
-            required_dependencies: Vec::new(),
-        };
-        let plan = crate::apollo_solver::OrchestrateConstraintSolver::evaluate_wave(
-            &cand,
-            &shadow_reported,
-        );
-        if append_shadow_plan(state_dir, state, &plan, ts) {
-            dirty = true;
+    if !is_muted {
+        let manual_pause = state
+            .paused_rules
+            .values()
+            .find(|p| p.manual)
+            .map(|p| format!("{}:{}", p.rule, p.reason));
+        let auto_pause = state
+            .paused_rules
+            .values()
+            .find(|p| !p.manual)
+            .map(|p| format!("{}:{}", p.rule, p.reason));
+        for (wave, fields) in &waves {
+            let repo = field_str(fields, "repository")
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "park-kyungchan/lifecycle-platform".to_owned());
+            let cand = crate::apollo_solver::WavePlanCandidate {
+                wave: wave.clone(),
+                repository: repo,
+                write_set: Vec::new(),
+                action: Default::default(),
+                prefers_pc: true,
+                requires_owner_word: false,
+                owner_word_granted: false,
+                manual_suppression: manual_pause.clone(),
+                auto_suppression: auto_pause.clone(),
+                dependencies_installed: Vec::new(),
+                required_dependencies: Vec::new(),
+            };
+            let plan = crate::apollo_solver::OrchestrateConstraintSolver::evaluate_wave(
+                &cand,
+                &shadow_reported,
+            );
+            if append_shadow_plan(state_dir, state, &plan, ts) {
+                dirty = true;
+            }
         }
     }
     if !terminal_wave_events.is_empty() {
@@ -7302,12 +7366,36 @@ fn lead_step(
     for row in rows.iter().filter(|r| r.kind == "question_due") {
         let mark = format!("{}|{}", row.subject, row.detail);
         due_seen.insert(mark.clone());
+        let event = format!("question-due:{}", row.subject);
+        if is_muted {
+            let already_recorded = state
+                .cooldown_skipped_events
+                .get(&event)
+                .is_some_and(|rules| rules.contains(&rule.name));
+            if !already_recorded {
+                state
+                    .cooldown_skipped_events
+                    .entry(event.clone())
+                    .or_default()
+                    .insert(rule.name.clone());
+                let exec = lead_exec(
+                    &rule.name,
+                    &event,
+                    "muted",
+                    "notify:local",
+                    "rule_muted",
+                    ts,
+                );
+                lead_record(state, counters, exec);
+                dirty = true;
+            }
+            continue;
+        }
         if state.question_notified.contains(&mark)
             || state.outbox_pending.len() >= OUTBOX_PENDING_LIMIT
         {
             continue;
         }
-        let event = format!("question-due:{}", row.subject);
         stage_outbox_entry(
             state,
             file_max_outbox_seq,
@@ -7331,9 +7419,11 @@ fn lead_step(
         state.question_notified.insert(mark);
         dirty = true;
     }
-    let before = state.question_notified.len();
-    state.question_notified.retain(|m| due_seen.contains(m));
-    dirty |= state.question_notified.len() != before;
+    if !is_muted {
+        let before = state.question_notified.len();
+        state.question_notified.retain(|m| due_seen.contains(m));
+        dirty |= state.question_notified.len() != before;
+    }
     // 4. The cases a Lead is started for: approve rows first, one start per wave per tick.
     let mut cases: Vec<&WaveRow> = rows.iter().filter(|r| r.kind != "question_due").collect();
     cases.sort_by_key(|r| {
@@ -7344,6 +7434,30 @@ fn lead_step(
             r.subject.clone(),
         )
     });
+    if is_muted {
+        for row in cases {
+            let case = format!("{}|{}|{}", row.wave, row.kind, row.subject);
+            let event = format!("lead-case:{case}");
+            let already_recorded = state
+                .cooldown_skipped_events
+                .get(&event)
+                .is_some_and(|rules| rules.contains(&rule.name));
+            if !already_recorded {
+                state
+                    .cooldown_skipped_events
+                    .entry(event.clone())
+                    .or_default()
+                    .insert(rule.name.clone());
+                lead_record(
+                    state,
+                    counters,
+                    lead_exec(&rule.name, &event, "muted", LEAD_START, "rule_muted", ts),
+                );
+                dirty = true;
+            }
+        }
+        return dirty;
+    }
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut started_waves: BTreeSet<String> = BTreeSet::new();
     for row in cases {
@@ -8796,47 +8910,29 @@ fn verify_finding_evidence(
             "finding {key} state {state} is not closed or planned"
         )));
     }
-    let ev_ts = field_str(&fields, "ended_at")
-        .as_deref()
-        .and_then(parse_utc_stamp)
-        .or_else(|| {
-            field_str(&fields, "updated_at")
-                .as_deref()
-                .and_then(parse_utc_stamp)
-        })
-        .or_else(|| {
-            field_str(&fields, "last_seen_at")
-                .as_deref()
-                .and_then(parse_utc_stamp)
-        });
-    let mut causal_ok = ev_ts.is_some_and(|t| t >= paused_at_epoch);
-    if !causal_ok && state == "planned" {
+    let max_ts = |obj: &Map<String, Value>, keys: &[&str]| -> Option<u64> {
+        keys.iter()
+            .filter_map(|k| field_str(obj, k).as_deref().and_then(parse_utc_stamp))
+            .max()
+    };
+    let mut ev_ts = max_ts(
+        &fields,
+        &["updated_at", "closed_at", "ended_at", "last_seen_at"],
+    );
+    if ev_ts.is_none_or(|t| t < paused_at_epoch) && state == "planned" {
         if let Some(unit_key) = field_ref(&fields, "unit")
             && let Ok(Some(Value::Object(uf))) = store_get_fields(sys, store_dir, "unit", &unit_key)
-            && field_str(&uf, "added_at")
-                .as_deref()
-                .and_then(parse_utc_stamp)
-                .is_some_and(|t| t >= paused_at_epoch)
         {
-            causal_ok = true;
+            ev_ts = ev_ts.max(max_ts(&uf, &["added_at", "amended_at"]));
         }
-        if !causal_ok
-            && let Some(intent_key) = field_ref(&fields, "intent")
+        if let Some(intent_key) = field_ref(&fields, "intent")
             && let Ok(Some(Value::Object(inf))) =
                 store_get_fields(sys, store_dir, "intent", &intent_key)
-            && field_str(&inf, "added_at")
-                .as_deref()
-                .and_then(parse_utc_stamp)
-                .or_else(|| {
-                    field_str(&inf, "amended_at")
-                        .as_deref()
-                        .and_then(parse_utc_stamp)
-                })
-                .is_some_and(|t| t >= paused_at_epoch)
         {
-            causal_ok = true;
+            ev_ts = ev_ts.max(max_ts(&inf, &["added_at", "amended_at"]));
         }
     }
+    let causal_ok = ev_ts.is_some_and(|t| t >= paused_at_epoch);
     if !causal_ok {
         return Err(ev_unverified(format!(
             "finding {key} lacks causal timestamp >= paused_at"
