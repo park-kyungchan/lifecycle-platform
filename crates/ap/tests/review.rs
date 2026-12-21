@@ -49,11 +49,14 @@ fn raw(program: &'static str, argv: &str, body: Value, bytes: &[u8]) -> Step {
 fn step(program: &'static str, argv: &str, body: Value, reply: Value) -> Step {
     raw(program, argv, body, &serde_json::to_vec(&reply).unwrap())
 }
+type EnvCall = (String, Vec<String>, Value, Vec<(String, String)>);
+
 struct Script {
     steps: VecDeque<Step>,
     files: BTreeMap<String, Vec<u8>>,
     cwd: PathBuf,
     calls: Vec<(String, Vec<String>, Value)>,
+    env_calls: Vec<EnvCall>,
     policy: bool,
     env: Vec<(String, String)>,
 }
@@ -67,6 +70,7 @@ impl Script {
             ]),
             cwd: TASK.into(),
             calls: vec![],
+            env_calls: vec![],
             policy: false,
             env: vec![],
         }
@@ -83,6 +87,24 @@ impl Script {
     }
 }
 impl System for Script {
+    fn call_env(
+        &mut self,
+        program: &str,
+        argv: &[String],
+        body: &Value,
+        ms: u64,
+        env: &[(&str, &str)],
+    ) -> Answer {
+        self.env_calls.push((
+            program.into(),
+            argv.to_vec(),
+            body.clone(),
+            env.iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+        ));
+        self.call(program, argv, body, ms)
+    }
     fn call(&mut self, program: &str, argv: &[String], body: &Value, ms: u64) -> Answer {
         self.calls
             .push((program.into(), argv.to_vec(), body.clone()));
@@ -929,12 +951,14 @@ fn r1_review_accept_is_no_verb() {
 struct Hybrid {
     steps: VecDeque<Step>,
     calls: Vec<(String, Vec<String>, Value)>,
+    env_calls: Vec<EnvCall>,
 }
 impl Hybrid {
     fn new(steps: Vec<Step>) -> Self {
         Self {
             steps: steps.into(),
             calls: vec![],
+            env_calls: vec![],
         }
     }
     fn finish(&self) {
@@ -942,6 +966,24 @@ impl Hybrid {
     }
 }
 impl System for Hybrid {
+    fn call_env(
+        &mut self,
+        program: &str,
+        argv: &[String],
+        body: &Value,
+        ms: u64,
+        env: &[(&str, &str)],
+    ) -> Answer {
+        self.env_calls.push((
+            program.into(),
+            argv.to_vec(),
+            body.clone(),
+            env.iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+        ));
+        self.call(program, argv, body, ms)
+    }
     fn call(&mut self, program: &str, argv: &[String], body: &Value, ms: u64) -> Answer {
         if matches!(program, "git" | "bash") {
             return ap::host::Host.call(program, argv, body, ms);
@@ -3489,6 +3531,16 @@ struct DepSys {
     root: PathBuf,
 }
 impl System for DepSys {
+    fn call_env(
+        &mut self,
+        program: &str,
+        argv: &[String],
+        body: &Value,
+        ms: u64,
+        env: &[(&str, &str)],
+    ) -> Answer {
+        self.inner.call_env(program, argv, body, ms, env)
+    }
     fn call(&mut self, program: &str, argv: &[String], body: &Value, ms: u64) -> Answer {
         self.inner.call(program, argv, body, ms)
     }
@@ -4535,4 +4587,213 @@ fn r10_dependabot_pr_skips_branch_auto_link() {
     let (v, code) = execute(&mut s, "start", &dep_request(&work, &repo, &head)).unwrap();
     assert_eq!(code, 0, "{v}");
     s.inner.finish();
+}
+
+#[test]
+fn review_pr_uses_stage_token_env_and_fails_closed() {
+    let token = format!("github_pat_{}", "r".repeat(30));
+    let tok_path = "/secrets/owner-repo.token";
+    let policy = json!({
+        "units": {
+            "github": {
+                "stage_tokens": { "owner/repo": tok_path }
+            }
+        }
+    });
+    let mut pr_view = pr(HEAD, "OPEN", "main");
+    pr_view.argv = vec![
+        "pr".into(),
+        "view".into(),
+        "12".into(),
+        "--repo".into(),
+        "owner/repo".into(),
+        "--json".into(),
+        "state,baseRefName,headRefOid,headRefName,isCrossRepository".into(),
+    ];
+    let mut s = Script::new(vec![
+        pr_view,
+        step(
+            "ont",
+            "action apply --client lead",
+            json!({
+                "action_type": "start_unit_review",
+                "request_id": format!("rv-start-{}", &hash(format!("example\npacket\n{HEAD}\n{}", hash(b"Review this head\n")).as_bytes())[..40]),
+                "role": "lead",
+                "parameters": {
+                    "kind": "packet",
+                    "head": HEAD,
+                    "model": "opus",
+                    "effort": "high",
+                    "prompt": PROMPT,
+                    "prompt_sha256": hash(b"Review this head\n"),
+                    "family": "anthropic",
+                    "repository": "owner/repo",
+                    "pull_request": 12,
+                    "unit": id("unit"),
+                }
+            }),
+            json!({"status": "ok", "result": {"outcome": "applied", "edits": [{"change": "initial", "id": id("review")}]}}),
+        ),
+    ])
+    .with_policy(&policy);
+    s.files
+        .insert(tok_path.into(), format!("{token}\n").into_bytes());
+    let req = json!({
+        "task_dir": TASK,
+        "kind": "packet",
+        "head": HEAD,
+        "model": "opus",
+        "effort": "high",
+        "prompt": PROMPT,
+        "repository": "owner/repo",
+        "pull_request": 12,
+        "unit": id("unit"),
+    });
+    let (_, code) = execute(&mut s, "start", &req).unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(s.env_calls.len(), 1);
+    assert_eq!(s.env_calls[0].0, "gh");
+    assert_eq!(s.env_calls[0].3, vec![("GH_TOKEN".into(), token.clone())]);
+    assert!(!s.env_calls[0].1.iter().any(|w| w.contains(&token)));
+    s.finish();
+
+    // Missing token file fails closed with stage_token_unreadable and zero gh calls.
+    let mut s_bad = Script::new(vec![]).with_policy(&policy);
+    let err = execute(&mut s_bad, "start", &req).unwrap_err();
+    assert_eq!(err.code, "stage_token_unreadable");
+    assert_eq!(err.detail, json!({"reason": "read"}));
+    assert!(s_bad.calls.is_empty());
+}
+
+#[test]
+fn review_revoke_uses_lead_app_fd3_curl_and_gh_token_env() {
+    let stage_token = format!("github_pat_{}", "s".repeat(30));
+    let inst_token = format!("ghs_{}", "i".repeat(36));
+    let tok_path = "/secrets/owner-repo.token";
+    let key_path = "/secrets/app.pem";
+    let policy = json!({
+        "units": {
+            "github": {
+                "lead_app": {"id": 424242, "key": key_path},
+                "stage_tokens": {"owner/repo": tok_path},
+            }
+        }
+    });
+    let sign_script = r#"printf %s "$1" | openssl dgst -sha256 -sign "$2" -binary"#;
+    let curl_get = "\
+exec 3<<EOF
+header = \"Authorization: Bearer $AP_APP_JWT\"
+header = \"Accept: application/vnd.github+json\"
+EOF
+exec curl -sS --fail-with-body -K /dev/fd/3 \"$1\"";
+    let curl_post = "\
+exec 3<<EOF
+header = \"Authorization: Bearer $AP_APP_JWT\"
+header = \"Accept: application/vnd.github+json\"
+header = \"Content-Type: application/json\"
+EOF
+exec curl -sS --fail-with-body -K /dev/fd/3 -X POST --data-binary @- \"$1\"";
+
+    let b64 = |bytes: &[u8]| -> String {
+        const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let n = chunk
+                .iter()
+                .enumerate()
+                .fold(0u32, |n, (i, b)| n | (u32::from(*b) << (16 - 8 * i)));
+            for i in 0..=chunk.len() {
+                out.push(A[(n >> (18 - 6 * i)) as usize & 63] as char);
+            }
+        }
+        out
+    };
+    let signing_input = format!(
+        "{}.{}",
+        b64(br#"{"alg":"RS256","typ":"JWT"}"#),
+        b64(format!(
+            r#"{{"iat":{},"exp":{},"iss":"424242"}}"#,
+            NOW - 60,
+            NOW + 540
+        )
+        .as_bytes())
+    );
+    let sig = b"synthetic-sig-bytes";
+    let expected_jwt = format!("{signing_input}.{}", b64(sig));
+
+    let mut s = Script::new(vec![
+        get("review", review()),
+        revoke_apply("wrong report"),
+        Step {
+            program: "sh",
+            argv: vec![
+                "-c".into(),
+                sign_script.into(),
+                "sh".into(),
+                signing_input,
+                key_path.into(),
+            ],
+            body: Value::Null,
+            bytes: sig.to_vec(),
+            success: true,
+        },
+        Step {
+            program: "sh",
+            argv: vec![
+                "-c".into(),
+                curl_get.into(),
+                "sh".into(),
+                "https://api.github.com/repos/owner/repo/installation".into(),
+            ],
+            body: Value::Null,
+            bytes: serde_json::to_vec(&json!({"id": 77})).unwrap(),
+            success: true,
+        },
+        Step {
+            program: "sh",
+            argv: vec![
+                "-c".into(),
+                curl_post.into(),
+                "sh".into(),
+                "https://api.github.com/app/installations/77/access_tokens".into(),
+            ],
+            body: json!({"repositories": ["repo"], "permissions": {"statuses": "write"}}),
+            bytes: serde_json::to_vec(&json!({"token": inst_token})).unwrap(),
+            success: true,
+        },
+        status("failure", "revoked: wrong report"),
+    ])
+    .with_policy(&policy);
+    s.files
+        .insert(tok_path.into(), format!("{stage_token}\n").into_bytes());
+    let req = json!({"review": id("review"), "reason": "wrong report"});
+    let (v, code) = execute(&mut s, "revoke", &req).unwrap();
+    assert_eq!((v, code), (json!({"status": "revoked", "head": HEAD}), 0));
+    s.finish();
+
+    // Verify env_calls: 2 fd-3 curl calls with AP_APP_JWT, 1 gh status POST with GH_TOKEN=inst_token.
+    assert_eq!(s.env_calls.len(), 3);
+    assert_eq!(s.env_calls[0].0, "sh");
+    assert_eq!(
+        s.env_calls[0].3,
+        vec![("AP_APP_JWT".into(), expected_jwt.clone())]
+    );
+    assert_eq!(s.env_calls[1].0, "sh");
+    assert_eq!(
+        s.env_calls[1].3,
+        vec![("AP_APP_JWT".into(), expected_jwt.clone())]
+    );
+    assert_eq!(s.env_calls[2].0, "gh");
+    assert_eq!(
+        s.env_calls[2].3,
+        vec![("GH_TOKEN".into(), inst_token.clone())]
+    );
+    // Zero JWT or token bytes in any argv!
+    for (_, argv, _) in &s.calls {
+        for w in argv {
+            assert!(!w.contains(&expected_jwt));
+            assert!(!w.contains(&inst_token));
+            assert!(!w.contains(&stage_token));
+        }
+    }
 }

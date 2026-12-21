@@ -235,12 +235,27 @@ fn params_of(o: &Map<String, Value>, start_epoch: u64, end_epoch: u64) -> Option
     Some(p)
 }
 
-/// Runs `gh <argv>` and returns stdout bytes on exit 0; any failure returns `None` without failing
-/// the pass (`specs/ap/measure.md` R21).
-fn gh_call(s: &mut impl System, argv: &[&str]) -> Option<Vec<u8>> {
-    let reply = s
-        .call("gh", &args(argv), &Value::Null, GH_TIMEOUT_MS)
-        .ok()?;
+/// Reads the host policy file as JSON (`Value::Null` when absent, unreadable, or non-JSON).
+fn policy_of(s: &impl System) -> Value {
+    let file = s
+        .policy_file()
+        .and_then(|p| s.read(&p.to_string_lossy()).ok());
+    file.and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+/// Runs `gh <argv>` for `repo` via `gate::call_gh` and returns stdout bytes on exit 0; any failure
+/// returns `None` without failing the pass (`specs/ap/measure.md` R21).
+fn gh_call(s: &mut impl System, policy: &Value, repo: &str, argv: &[&str]) -> Option<Vec<u8>> {
+    let reply = crate::gate::call_gh(
+        s,
+        policy,
+        Some(repo),
+        &args(argv),
+        &Value::Null,
+        GH_TIMEOUT_MS,
+    )
+    .ok()?;
     reply.success.then_some(reply.stdout)
 }
 
@@ -278,12 +293,15 @@ fn parse_objects(bytes: &[u8], array_key: &str) -> Option<Vec<Map<String, Value>
 /// (R21 fallback when a run's `pull_requests` array is empty).
 fn fetch_pr_map(
     s: &mut impl System,
+    policy: &Value,
     repo: &str,
     since_day: &str,
 ) -> BTreeMap<(String, String), i64> {
     let search = format!("updated:>={since_day}");
     let Some(bytes) = gh_call(
         s,
+        policy,
+        repo,
         &[
             "pr",
             "list",
@@ -545,9 +563,15 @@ fn ingest_github(
     known_external_ids: &mut BTreeSet<String>,
     repositories: &[String],
 ) {
+    let policy = policy_of(s);
     for repo in repositories {
         let endpoint = format!("repos/{repo}/actions/runs?created=>={since_day}&per_page=100");
-        let Some(bytes) = gh_call(s, &["api", "--paginate", &endpoint, "--jq", RUNS_JQ]) else {
+        let Some(bytes) = gh_call(
+            s,
+            &policy,
+            repo,
+            &["api", "--paginate", &endpoint, "--jq", RUNS_JQ],
+        ) else {
             continue;
         };
         let Some(runs) = parse_objects(&bytes, "workflow_runs") else {
@@ -598,7 +622,7 @@ fn ingest_github(
                 && !br.is_empty()
                 && !sha.is_empty()
             {
-                let map = pr_map.get_or_insert_with(|| fetch_pr_map(s, repo, since_day));
+                let map = pr_map.get_or_insert_with(|| fetch_pr_map(s, &policy, repo, since_day));
                 pr_num = map.get(&(br.to_owned(), sha.to_ascii_lowercase())).copied();
             }
             let queued_seconds = if attempt == 1 {
@@ -631,8 +655,12 @@ fn ingest_github(
                 let jobs_ep = format!(
                     "repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100"
                 );
-                let Some(job_bytes) = gh_call(s, &["api", "--paginate", &jobs_ep, "--jq", JOBS_JQ])
-                else {
+                let Some(job_bytes) = gh_call(
+                    s,
+                    &policy,
+                    repo,
+                    &["api", "--paginate", &jobs_ep, "--jq", JOBS_JQ],
+                ) else {
                     continue;
                 };
                 let Some(jobs) = parse_objects(&job_bytes, "jobs") else {
@@ -741,4 +769,152 @@ pub(super) fn ingest(
         &store.repositories,
     );
     ctx.tally
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{gh_call, policy_of};
+    use crate::host::{Answer, Reply, System};
+    use serde_json::{Value, json};
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    type EnvCall = (String, Vec<String>, Value, Vec<(String, String)>);
+
+    struct FakeChecksSys {
+        policy_path: Option<PathBuf>,
+        files: BTreeMap<String, Vec<u8>>,
+        env_calls: Vec<EnvCall>,
+        stdout: Vec<u8>,
+    }
+
+    impl System for FakeChecksSys {
+        fn call(&mut self, program: &str, args: &[String], input: &Value, _ms: u64) -> Answer {
+            self.env_calls
+                .push((program.into(), args.to_vec(), input.clone(), vec![]));
+            Ok(Reply {
+                success: true,
+                exit: Some(0),
+                bytes: self.stdout.clone(),
+                stdout: self.stdout.clone(),
+            })
+        }
+
+        fn call_env(
+            &mut self,
+            program: &str,
+            args: &[String],
+            input: &Value,
+            _ms: u64,
+            env: &[(&str, &str)],
+        ) -> Answer {
+            self.env_calls.push((
+                program.into(),
+                args.to_vec(),
+                input.clone(),
+                env.iter()
+                    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                    .collect(),
+            ));
+            Ok(Reply {
+                success: true,
+                exit: Some(0),
+                bytes: self.stdout.clone(),
+                stdout: self.stdout.clone(),
+            })
+        }
+
+        fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
+            self.files
+                .get(path)
+                .cloned()
+                .ok_or_else(|| std::io::ErrorKind::NotFound.into())
+        }
+
+        fn policy_file(&self) -> Option<PathBuf> {
+            self.policy_path.clone()
+        }
+    }
+
+    #[test]
+    fn gh_call_injects_stage_token_and_fails_closed() {
+        let token = format!("github_pat_{}", "m".repeat(30));
+        let policy_path = "/etc/agent-platform/policy.json";
+        let token_path = "/secrets/widgets.token";
+        let policy_json = json!({
+            "units": {
+                "github": {
+                    "stage_tokens": {
+                        "owner/widgets": token_path
+                    }
+                }
+            }
+        });
+        let mut s = FakeChecksSys {
+            policy_path: Some(PathBuf::from(policy_path)),
+            files: BTreeMap::from([
+                (
+                    policy_path.into(),
+                    serde_json::to_vec(&policy_json).unwrap(),
+                ),
+                (token_path.into(), format!("{token}\n").into_bytes()),
+            ]),
+            env_calls: vec![],
+            stdout: br#"{"workflow_runs":[]}"#.to_vec(),
+        };
+        let policy = policy_of(&s);
+        let out = gh_call(
+            &mut s,
+            &policy,
+            "owner/widgets",
+            &["api", "repos/owner/widgets/actions/runs"],
+        )
+        .expect("mapped token succeeds");
+        assert_eq!(out, br#"{"workflow_runs":[]}"#);
+        assert_eq!(s.env_calls.len(), 1);
+        assert_eq!(s.env_calls[0].0, "gh");
+        assert_eq!(s.env_calls[0].3, vec![("GH_TOKEN".into(), token.clone())]);
+        assert!(!s.env_calls[0].1.iter().any(|w| w.contains(&token)));
+
+        // Unreadable token fails closed with zero gh calls.
+        s.files.remove(token_path);
+        s.env_calls.clear();
+        assert!(
+            gh_call(
+                &mut s,
+                &policy,
+                "owner/widgets",
+                &["api", "repos/owner/widgets/actions/runs"]
+            )
+            .is_none()
+        );
+        assert!(s.env_calls.is_empty());
+
+        // Malformed token fails closed with zero gh calls.
+        let bad = format!("gho_{}", "x".repeat(36));
+        s.files.insert(token_path.into(), bad.into_bytes());
+        assert!(
+            gh_call(
+                &mut s,
+                &policy,
+                "owner/widgets",
+                &["api", "repos/owner/widgets/actions/runs"]
+            )
+            .is_none()
+        );
+        assert!(s.env_calls.is_empty());
+
+        // Unmapped repository delegates with empty env.
+        assert!(
+            gh_call(
+                &mut s,
+                &policy,
+                "owner/other",
+                &["api", "repos/owner/other/actions/runs"]
+            )
+            .is_some()
+        );
+        assert_eq!(s.env_calls.len(), 1);
+        assert!(s.env_calls[0].3.is_empty());
+    }
 }

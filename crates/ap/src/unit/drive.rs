@@ -622,8 +622,16 @@ fn known_finding(
 /// reads it (R57): `green` when its newest run completed with `success`; `red`, `pending`,
 /// `missing` or `unreadable` otherwise.
 pub(crate) fn base_ci(s: &mut impl System, repo: &str, commit: &str) -> &'static str {
+    let policy = policy_of(s);
     let path = format!("repos/{repo}/commits/{commit}/check-runs?per_page=100");
-    let read = s.call("gh", &args(&["api", &path]), &Value::Null, BASE_CI_MS);
+    let read = crate::gate::call_gh(
+        s,
+        &policy,
+        Some(repo),
+        &args(&["api", &path]),
+        &Value::Null,
+        BASE_CI_MS,
+    );
     let Some(v) = read
         .ok()
         .filter(|r| r.success)
@@ -2534,18 +2542,38 @@ impl Run {
     fn gh(&self, s: &mut impl System, words: &str) -> Step<Value> {
         // A transient failure of the hosting service is tried again, twice at most, after 10 and
         // then 30 seconds (R9); a retry adds nothing to the store.
-        let mut reply = s.call("gh", &args(&w(words)), &Value::Null, 60_000);
+        let mut reply = crate::gate::call_gh(
+            s,
+            &self.policy,
+            Some(&self.repo),
+            &args(&w(words)),
+            &Value::Null,
+            60_000,
+        );
         for pause in [10, 30] {
             let transient = match &reply {
                 Ok(r) if r.success => false,
                 Ok(r) => transient(&crate::unit::redact(&r.bytes)),
+                Err(f) if f.code == "stage_token_unreadable" => false,
                 Err(_) => true,
             };
             if !transient {
                 break;
             }
             s.pause(Duration::from_secs(pause));
-            reply = s.call("gh", &args(&w(words)), &Value::Null, 60_000);
+            reply = crate::gate::call_gh(
+                s,
+                &self.policy,
+                Some(&self.repo),
+                &args(&w(words)),
+                &Value::Null,
+                60_000,
+            );
+        }
+        if let Err(f) = &reply
+            && f.code == "stage_token_unreadable"
+        {
+            return stop("stage_token_unreadable", f.detail.clone());
         }
         // A call that ran and failed keeps its reply, redacted, in the detail (R22, R25).
         if let Some(r) = reply.as_ref().ok().filter(|r| !r.success) {
@@ -3401,7 +3429,14 @@ impl Run {
             "--body-file",
             &file,
         ];
-        match s.call("gh", &args(&create), &Value::Null, 60_000) {
+        match crate::gate::call_gh(
+            s,
+            &self.policy,
+            Some(&self.repo),
+            &args(&create),
+            &Value::Null,
+            60_000,
+        ) {
             Ok(r) if r.success => Ok(()),
             Ok(r) => {
                 let reply = crate::unit::redact(&r.bytes);
@@ -3410,6 +3445,9 @@ impl Run {
                     json!({"head": head, "reply": reply}),
                     reply,
                 )
+            }
+            Err(f) if f.code == "stage_token_unreadable" => {
+                stop("stage_token_unreadable", f.detail)
             }
             Err(_) => stop("pull_request_failed", json!({"head": head})),
         }
@@ -3487,7 +3525,14 @@ impl Run {
             "--body-file",
             &file,
         ];
-        match s.call("gh", &args(&create), &Value::Null, 60_000) {
+        match crate::gate::call_gh(
+            s,
+            &self.policy,
+            Some(&self.repo),
+            &args(&create),
+            &Value::Null,
+            60_000,
+        ) {
             Ok(r) if r.success => {}
             Ok(r) => {
                 let reply = crate::unit::redact(&r.bytes);
@@ -3496,6 +3541,9 @@ impl Run {
                     json!({"head": head, "reply": reply}),
                     reply,
                 );
+            }
+            Err(f) if f.code == "stage_token_unreadable" => {
+                return stop("stage_token_unreadable", f.detail);
             }
             Err(_) => return stop("pull_request_failed", json!({"head": head})),
         }
@@ -4067,8 +4115,13 @@ impl Run {
         let mut rerun_of: Option<String> = None;
         loop {
             let gated = crate::gate::execute(s, &req);
-            let (a, _) =
-                gated.map_err(|f| Halt::Stop("github_unreadable".into(), f.code.into()))?;
+            let (a, _) = match gated {
+                Ok(v) => v,
+                Err(f) if f.code == "stage_token_unreadable" => {
+                    return stop("stage_token_unreadable", f.detail);
+                }
+                Err(f) => return Err(Halt::Stop("github_unreadable".into(), f.code.into())),
+            };
             let end = a["end"].as_str().unwrap_or("github_unreadable");
             if end == "check_not_started"
                 && self.resumed_not_started
@@ -4077,7 +4130,7 @@ impl Run {
             {
                 self.done.reran_not_started = true;
                 let rerun = args(&["run", "rerun", run_id, "--failed", "--repo", &self.repo]);
-                if s.call("gh", &rerun, &Value::Null, 60_000)
+                if crate::gate::call_gh_host_login(s, &rerun, &Value::Null, 60_000)
                     .is_ok_and(|r| r.success)
                 {
                     continue;
@@ -4097,8 +4150,7 @@ impl Run {
                 };
                 self.done.reran_failed.insert(head.to_owned());
                 let rerun = args(&["run", "rerun", run_id, "--failed", "--repo", &self.repo]);
-                if !s
-                    .call("gh", &rerun, &Value::Null, 60_000)
+                if !crate::gate::call_gh_host_login(s, &rerun, &Value::Null, 60_000)
                     .is_ok_and(|r| r.success)
                 {
                     return Ok(GateEnd::CheckFailed(failed, "unknown"));
@@ -4484,7 +4536,7 @@ impl Run {
             let detail = json!({"review": review, "cause": "writer_cannot_review"});
             return stop("verifier_failed", detail);
         }
-        // The report as ONE comment, with the host's login; its failure changes nothing (R43).
+        // The report as ONE comment, through `gate::call_gh`; its failure changes nothing (R43).
         let n = number.to_string();
         let words = [
             "pr",
@@ -4495,7 +4547,14 @@ impl Run {
             "--body-file",
             &out,
         ];
-        let _ = s.call("gh", &args(&words), &Value::Null, 60_000);
+        let _ = crate::gate::call_gh(
+            s,
+            &self.policy,
+            Some(&self.repo),
+            &args(&words),
+            &Value::Null,
+            60_000,
+        );
         // The moves of this call are counted again from this verdict.
         self.done.own = None;
         Ok((verdict.to_owned(), review))
@@ -5710,6 +5769,7 @@ impl Run {
                 stop("pull_request_not_open", f.detail)
             }
             "review_missing" => stop("merge_review_missing", f.detail),
+            "stage_token_unreadable" => stop("stage_token_unreadable", f.detail),
             "process_failed" if f.field == "gh" => {
                 let reply = f.detail.as_str().unwrap_or_default().to_owned();
                 said("github_unreadable", json!({"call": "pr view"}), reply)

@@ -15,6 +15,8 @@ const H: &str = "1111111111111111111111111111111111111111";
 const H2: &str = "2222222222222222222222222222222222222222";
 const OLD: &str = "0000000000000000000000000000000000000000";
 
+type EnvCall = (String, Vec<String>, Value, Vec<(String, String)>);
+
 struct Gh {
     /// The readings in order; the last one repeats.
     views: Vec<Value>,
@@ -34,6 +36,12 @@ struct Gh {
     threads_fail: bool,
     /// The repository the arguments must name.
     repo: (&'static str, &'static str),
+    /// Optional policy file path for testing `units.github.stage_tokens`.
+    policy_path: Option<std::path::PathBuf>,
+    /// Virtual files read via `System::read`.
+    files: std::collections::BTreeMap<String, Vec<u8>>,
+    /// Recorded `call_env` invocations: `(program, args, input, env)`.
+    env_calls: Vec<EnvCall>,
 }
 impl Gh {
     fn new(views: Vec<Value>) -> Self {
@@ -49,6 +57,9 @@ impl Gh {
             missing: false,
             threads_fail: false,
             repo: ("o", "r"),
+            policy_path: None,
+            files: Default::default(),
+            env_calls: vec![],
         }
     }
     fn readies(&self) -> Vec<String> {
@@ -57,6 +68,33 @@ impl Gh {
     }
 }
 impl System for Gh {
+    fn call_env(
+        &mut self,
+        program: &str,
+        args: &[String],
+        input: &Value,
+        ms: u64,
+        env: &[(&str, &str)],
+    ) -> Answer {
+        self.env_calls.push((
+            program.to_owned(),
+            args.to_vec(),
+            input.clone(),
+            env.iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+        ));
+        self.call(program, args, input, ms)
+    }
+    fn policy_file(&self) -> Option<std::path::PathBuf> {
+        self.policy_path.clone()
+    }
+    fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
+        self.files
+            .get(path)
+            .cloned()
+            .ok_or_else(|| std::io::ErrorKind::NotFound.into())
+    }
     fn call(&mut self, program: &str, args: &[String], _: &Value, _: u64) -> Answer {
         assert_eq!(program, "gh");
         self.calls.push(args.to_vec());
@@ -1180,4 +1218,79 @@ fn gate_ends_at_the_bound_when_no_run_follows_its_ready_mark() {
         "{v}"
     );
     assert_eq!(v["marked_ready"], true);
+}
+
+#[test]
+fn gate_uses_stage_token_env_when_mapped_and_fails_closed_otherwise() {
+    let token = format!("github_pat_{}", "g".repeat(30));
+    let policy_path = "/etc/agent-platform/policy.json";
+    let token_path = "/secrets/o-r.token";
+    let policy = json!({
+        "units": {
+            "github": {
+                "stage_tokens": {
+                    "o/r": token_path
+                }
+            }
+        }
+    });
+
+    // Mapped valid stage token injects GH_TOKEN via call_env on GraphQL and pr ready, with zero token in argv.
+    let mut gh = Gh::new(vec![
+        view(
+            "OPEN",
+            true,
+            H,
+            vec![check("rust", "COMPLETED", Some("SUCCESS"), true)],
+            vec![],
+        ),
+        green(vec![bot(H, "completed")]),
+    ]);
+    gh.policy_path = Some(policy_path.into());
+    gh.files
+        .insert(policy_path.into(), serde_json::to_vec(&policy).unwrap());
+    gh.files
+        .insert(token_path.into(), format!("{token}\r\n").into_bytes());
+    let (v, code) = gate(&mut gh, json!({}));
+    assert_eq!((v["end"].as_str(), code), (Some("passed"), 0), "{v}");
+    assert!(!gh.env_calls.is_empty());
+    for (prog, argv, _, env) in &gh.env_calls {
+        assert_eq!(prog, "gh");
+        assert_eq!(env, &vec![("GH_TOKEN".to_owned(), token.clone())]);
+        assert!(!argv.iter().any(|w| w.contains(&token)));
+    }
+
+    // Missing token file fails closed with stage_token_unreadable (reason: read) and zero gh calls.
+    let mut gh_missing = Gh::new(vec![green(vec![])]);
+    gh_missing.policy_path = Some(policy_path.into());
+    gh_missing
+        .files
+        .insert(policy_path.into(), serde_json::to_vec(&policy).unwrap());
+    let err = execute(
+        &mut gh_missing,
+        &json!({"repository": "o/r", "pull_request": 7}),
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "stage_token_unreadable");
+    assert_eq!(err.detail, json!({"reason": "read"}));
+    assert!(gh_missing.calls.is_empty());
+
+    // Malformed token (ghp_ login) fails closed with stage_token_unreadable (reason: form) and zero gh calls.
+    let bad = format!("ghp_{}", "x".repeat(36));
+    let mut gh_bad = Gh::new(vec![green(vec![])]);
+    gh_bad.policy_path = Some(policy_path.into());
+    gh_bad
+        .files
+        .insert(policy_path.into(), serde_json::to_vec(&policy).unwrap());
+    gh_bad
+        .files
+        .insert(token_path.into(), format!("{bad}\n").into_bytes());
+    let err = execute(
+        &mut gh_bad,
+        &json!({"repository": "o/r", "pull_request": 7}),
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "stage_token_unreadable");
+    assert_eq!(err.detail, json!({"reason": "form"}));
+    assert!(gh_bad.calls.is_empty());
 }
