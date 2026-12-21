@@ -7122,6 +7122,19 @@ fn fx6_ready_refuses_blank_and_whitespace_none_use_on_objective_draft() {
     assert_eq!(f.unit("u-obj-noneuse")["state"], "ready");
 }
 
+fn unit_class_for(write_set: &Value) -> &'static str {
+    let protected = write_set
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .any(|p| {
+            let first = p.split('/').next().unwrap_or(p);
+            matches!(first, "ci" | "host" | "deploy")
+        });
+    if protected { "contract" } else { "plain" }
+}
+
 fn ready_with_write_set(f: &mut F, key: &str, write_set: Value) -> Result<String, Box<Refusal>> {
     yes(
         f,
@@ -7129,6 +7142,7 @@ fn ready_with_write_set(f: &mut F, key: &str, write_set: Value) -> Result<String
         with(
             added(key),
             json!({
+                "class": unit_class_for(&write_set),
                 "repository": "invented/widgets",
                 "acceptance": [{"check": "true", "kind": "invariant"}],
                 "write_set": write_set,
@@ -7612,6 +7626,7 @@ fn closed_set_couplings_base_read_failed_on_git_and_parse_errors() {
             with(
                 added(key),
                 json!({
+                    "class": unit_class_for(&ws),
                     "repository": "invented/widgets",
                     "acceptance": [{"check": "true", "kind": "invariant"}],
                     "write_set": ws,
