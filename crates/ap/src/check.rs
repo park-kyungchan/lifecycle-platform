@@ -2105,6 +2105,27 @@ fn finish_cloud_budget(
 }
 
 const HOST_SWITCH_STATE_FILE: &str = "host-switch-state.json";
+const HOST_SWITCH_LOCK_FILE: &str = "host-switch-state.lock";
+
+fn lock_host_switch(dir: &Path) -> std::io::Result<File> {
+    use rustix::fs::{FlockOperation, flock};
+    fs::create_dir_all(dir)?;
+    let lock_path = dir.join(HOST_SWITCH_LOCK_FILE);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)?;
+    loop {
+        match flock(&file, FlockOperation::LockExclusive) {
+            Ok(()) => return Ok(file),
+            Err(rustix::io::Errno::INTR) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HostSwitchLatch {
@@ -2183,6 +2204,12 @@ fn save_host_switch_latch(dir: &Path, latch: &HostSwitchLatch) -> std::io::Resul
 /// Resets the host-switch latch back to `active_host = "pc"` on `Place::Pc` recovery so the next
 /// outage immediately emits a fresh `transition_id`.
 pub fn record_host_switch_pc_recovery(dir: &Path) {
+    if !dir.exists() {
+        return;
+    }
+    let Ok(_lock) = lock_host_switch(dir) else {
+        return;
+    };
     let target = dir.join(HOST_SWITCH_STATE_FILE);
     let latch = load_host_switch_latch(dir);
     if latch.active_host.as_deref() == Some("cloud")
@@ -2201,8 +2228,11 @@ pub fn record_host_switch_pc_recovery(dir: &Path) {
 
 /// Emits one deduplicated `check_host_switch` orchestrate event on cloud transition (R4).
 ///
+/// - Serializes with `record_host_switch_pc_recovery` via exclusive `flock` on
+///   `<dir>/host-switch-state.lock`.
 /// - On `pc -> cloud` (or any non-`host` state), mints deterministic `hsw-<epoch>-<host>-<reason>`.
-/// - Calls `orch.emit_event(id = Some(transition_id))`.
+/// - Persists the pending latch (`notified_transition_id: None`) atomically BEFORE calling
+///   `orch.emit_event(id = Some(transition_id))` so crash/retry reuses the exact `transition_id`.
 /// - Persists `notified_transition_id` atomically ONLY after `emit_event` returns `Ok`.
 /// - Suppresses steady-state repeats while `active_host == host` and `notified_transition_id == transition_id`.
 /// - Returns `Ok(Some(transition_id))` when emitted, `Ok(None)` when suppressed, or `Err(msg)` when emit failed.
@@ -2212,28 +2242,43 @@ pub fn emit_host_switch_in(
     reason: &str,
     host: &str,
 ) -> Result<Option<String>, String> {
+    let _lock = lock_host_switch(dir).map_err(|e| format!("host_switch_lock_failed: {e}"))?;
     let mut latch = load_host_switch_latch(dir);
     let epoch = wall
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let transition_id = if latch.active_host.as_deref() == Some(host) {
+    let (transition_id, emit_reason, emit_epoch) = if latch.active_host.as_deref() == Some(host) {
         if latch.notified_transition_id.is_some()
             && latch.notified_transition_id == latch.transition_id
         {
             return Ok(None);
         }
-        latch
-            .transition_id
-            .clone()
-            .unwrap_or_else(|| mint_host_switch_transition_id(epoch, host, reason))
+        if let Some(pending_tid) = latch.transition_id.clone() {
+            let pending_reason = latch.reason.clone().unwrap_or_else(|| reason.to_owned());
+            let pending_epoch = latch.epoch.unwrap_or(epoch);
+            (pending_tid, pending_reason, pending_epoch)
+        } else {
+            (
+                mint_host_switch_transition_id(epoch, host, reason),
+                reason.to_owned(),
+                epoch,
+            )
+        }
     } else {
-        mint_host_switch_transition_id(epoch, host, reason)
+        (
+            mint_host_switch_transition_id(epoch, host, reason),
+            reason.to_owned(),
+            epoch,
+        )
     };
     latch.active_host = Some(host.to_owned());
     latch.transition_id = Some(transition_id.clone());
-    latch.reason = Some(reason.to_owned());
-    latch.epoch = Some(epoch);
+    latch.notified_transition_id = None;
+    latch.reason = Some(emit_reason.clone());
+    latch.epoch = Some(emit_epoch);
+    save_host_switch_latch(dir, &latch)
+        .map_err(|e| format!("host_switch_pending_save_failed: {e}"))?;
 
     let orch = crate::orchestrate::Orchestrator::new(dir);
     let req = crate::orchestrate::EmitRequest {
@@ -2241,12 +2286,13 @@ pub fn emit_host_switch_in(
         event_kind: "check_host_switch".to_owned(),
         session: None,
         signal_kind: None,
-        payload: json!({"reason": reason, "host": host}),
+        payload: json!({"reason": emit_reason, "host": host}),
     };
     match orch.emit_event(&req, wall) {
         Ok(_) => {
             latch.notified_transition_id = Some(transition_id.clone());
-            let _ = save_host_switch_latch(dir, &latch);
+            save_host_switch_latch(dir, &latch)
+                .map_err(|e| format!("host_switch_notified_save_failed: {e}"))?;
             Ok(Some(transition_id))
         }
         Err(e) => Err(e.detail),

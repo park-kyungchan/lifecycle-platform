@@ -223,7 +223,8 @@ fn always_on_never_maps_to_expected_offline_and_on_demand_cloud_stays_expected_o
         ("failed", "stale_offline".to_owned())
     );
 
-    // Non-unreachable failures remain failed and do not clear offline_since_epoch.
+    // Non-unreachable results (failures, held, suppressed) clear offline_since_epoch while
+    // keeping genuine non-unreachable failures as member_result = "failed".
     assert_eq!(
         evaluate_spoke_pass(
             "failed",
@@ -236,5 +237,199 @@ fn always_on_never_maps_to_expected_offline_and_on_demand_cloud_stays_expected_o
         ),
         ("failed", "pc_push_failed".to_owned())
     );
-    assert_eq!(pc_entry.offline_since_epoch, Some(1000));
+    assert_eq!(pc_entry.offline_since_epoch, None);
+
+    // 71h offline -> reachable not_accepted failure -> 2h offline starts a fresh offline window
+    // (deferred_offline, NOT stale_offline).
+    let mut window = SpokeStateEntry::default();
+    let w0: u64 = 1_766_100_000;
+    assert_eq!(
+        evaluate_spoke_pass(
+            "unreachable",
+            "pc_unreachable",
+            AvailabilityClass::Intermittent,
+            72,
+            &mut window,
+            w0,
+            "2026-12-18T00:00:00Z"
+        ),
+        ("expected_offline", "deferred_offline".to_owned())
+    );
+    assert_eq!(
+        evaluate_spoke_pass(
+            "unreachable",
+            "pc_unreachable",
+            AvailabilityClass::Intermittent,
+            72,
+            &mut window,
+            w0 + 71 * 3_600,
+            "2026-12-20T23:00:00Z"
+        ),
+        ("expected_offline", "deferred_offline".to_owned())
+    );
+    assert_eq!(window.offline_since_epoch, Some(w0));
+    assert_eq!(
+        evaluate_spoke_pass(
+            "not_accepted",
+            "not_accepted",
+            AvailabilityClass::Intermittent,
+            72,
+            &mut window,
+            w0 + 71 * 3_600 + 60,
+            "2026-12-20T23:01:00Z"
+        ),
+        ("failed", "not_accepted".to_owned())
+    );
+    assert_eq!(window.offline_since_epoch, None);
+    let fresh_start = w0 + 73 * 3_600 + 60;
+    assert_eq!(
+        evaluate_spoke_pass(
+            "unreachable",
+            "pc_unreachable",
+            AvailabilityClass::Intermittent,
+            72,
+            &mut window,
+            fresh_start,
+            "2026-12-21T01:01:00Z"
+        ),
+        ("expected_offline", "deferred_offline".to_owned())
+    );
+    assert_eq!(window.offline_since_epoch, Some(fresh_start));
+
+    // held and suppressed(attempt_exists) also clear offline_since_epoch.
+    assert_eq!(
+        evaluate_spoke_pass(
+            "held",
+            "pc_held",
+            AvailabilityClass::Intermittent,
+            72,
+            &mut window,
+            fresh_start + 60,
+            "2026-12-21T01:02:00Z"
+        ),
+        ("skipped", "pc_held".to_owned())
+    );
+    assert_eq!(window.offline_since_epoch, None);
+
+    window.offline_since_epoch = Some(fresh_start);
+    assert_eq!(
+        evaluate_spoke_pass(
+            "suppressed",
+            "attempt_exists",
+            AvailabilityClass::Intermittent,
+            72,
+            &mut window,
+            fresh_start + 120,
+            "2026-12-21T01:03:00Z"
+        ),
+        ("skipped", "attempt_exists".to_owned())
+    );
+    assert_eq!(window.offline_since_epoch, None);
+}
+
+// spec: specs/ap/deliver.md#R48
+// spec: specs/ap/check.md#R16
+#[test]
+fn spoke_state_corrupt_unreadable_and_unwritable_fail_closed() {
+    use std::os::unix::fs::PermissionsExt;
+    let rec_unreach = json!({
+        "pc": {"result": "unreachable", "code": "pc_unreachable"}
+    });
+    let t0: u64 = 1_766_200_000;
+
+    // 1. Corrupt JSON fails closed with spoke_state_unreadable and is not overwritten.
+    let dir_corrupt = scratch_dir("corrupt");
+    let file_corrupt = dir_corrupt.join("spoke-state.json");
+    fs::write(&file_corrupt, "{not-valid-json").unwrap();
+    let v_corrupt = update_spoke_verdicts(
+        &rec_unreach,
+        None,
+        &dir_corrupt,
+        t0,
+        "2026-12-19T00:00:00Z",
+        true,
+    );
+    assert_eq!(
+        v_corrupt["pc"],
+        ("failed", "spoke_state_unreadable".to_owned())
+    );
+    assert_eq!(
+        fs::read_to_string(&file_corrupt).unwrap(),
+        "{not-valid-json"
+    );
+    let _ = fs::remove_dir_all(&dir_corrupt);
+
+    // 2. Invalid field type fails closed with spoke_state_unreadable.
+    let dir_bad_shape = scratch_dir("bad-shape");
+    fs::write(
+        dir_bad_shape.join("spoke-state.json"),
+        r#"{"pc":{"offline_since_epoch":"not-a-number"}}"#,
+    )
+    .unwrap();
+    let v_shape = update_spoke_verdicts(
+        &rec_unreach,
+        None,
+        &dir_bad_shape,
+        t0,
+        "2026-12-19T00:00:00Z",
+        true,
+    );
+    assert_eq!(
+        v_shape["pc"],
+        ("failed", "spoke_state_unreadable".to_owned())
+    );
+    let _ = fs::remove_dir_all(&dir_bad_shape);
+
+    // 3. spoke-state.json as a directory (IsADirectory even as root) fails closed.
+    let dir_is_dir = scratch_dir("state-is-dir");
+    fs::create_dir(dir_is_dir.join("spoke-state.json")).unwrap();
+    let v_is_dir = update_spoke_verdicts(
+        &rec_unreach,
+        None,
+        &dir_is_dir,
+        t0,
+        "2026-12-19T00:00:00Z",
+        true,
+    );
+    assert_eq!(
+        v_is_dir["pc"],
+        ("failed", "spoke_state_unreadable".to_owned())
+    );
+    let _ = fs::remove_dir_all(&dir_is_dir);
+
+    // 4. state_dir as a regular file (NotADirectory even as root) fails closed.
+    let parent = scratch_dir("state-dir-is-file");
+    let not_a_dir = parent.join("not-a-dir");
+    fs::write(&not_a_dir, b"file").unwrap();
+    let v_not_dir = update_spoke_verdicts(
+        &rec_unreach,
+        None,
+        &not_a_dir,
+        t0,
+        "2026-12-19T00:00:00Z",
+        true,
+    );
+    assert_eq!(
+        v_not_dir["pc"],
+        ("failed", "spoke_state_unreadable".to_owned())
+    );
+    let _ = fs::remove_dir_all(&parent);
+
+    // 5. Read-only state_dir fails closed with spoke_state_unwritable when OS enforces mode 0555.
+    let dir_ro = scratch_dir("readonly");
+    fs::set_permissions(&dir_ro, fs::Permissions::from_mode(0o555)).unwrap();
+    let writes_blocked = fs::write(dir_ro.join(".probe"), b"x").is_err();
+    if writes_blocked {
+        let v_ro = update_spoke_verdicts(
+            &rec_unreach,
+            None,
+            &dir_ro,
+            t0,
+            "2026-12-19T00:00:00Z",
+            true,
+        );
+        assert_eq!(v_ro["pc"], ("failed", "spoke_state_unwritable".to_owned()));
+    }
+    fs::set_permissions(&dir_ro, fs::Permissions::from_mode(0o755)).unwrap();
+    let _ = fs::remove_dir_all(&dir_ro);
 }
