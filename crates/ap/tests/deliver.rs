@@ -390,6 +390,15 @@ struct W {
     gh_ci: Option<GhCiMock>,
     /// Recorded `gh` argv invocations (HF-2 R82..R85).
     gh_calls: Vec<Vec<String>>,
+    /// Optional mock for PG DDL capability/check-ddl probes (R80 `pg_ddl` pass member).
+    pg_ddl_mock: Option<PgDdlMock>,
+}
+
+#[derive(Clone)]
+enum PgDdlMock {
+    HeldLegacy,
+    CurrentOk,
+    CheckDdlFailed,
 }
 
 #[derive(Clone)]
@@ -555,6 +564,7 @@ impl W {
             mark_merge_reply: None,
             gh_ci: None,
             gh_calls: vec![],
+            pg_ddl_mock: None,
         };
         w.lock = w.p("deliver.lock");
         for n in 1..=k {
@@ -1562,6 +1572,41 @@ impl System for W {
         }
         self.calls.push((program.into(), a.to_vec(), body.clone()));
         if program == self.p("ont-bin/ont") {
+            if let Some(mock) = &self.pg_ddl_mock {
+                if a == ["help"] {
+                    return match mock {
+                        PgDdlMock::HeldLegacy => {
+                            Self::text(true, r#"{"commands":[{"command":"schema check"}]}"#)
+                        }
+                        PgDdlMock::CurrentOk | PgDdlMock::CheckDdlFailed => {
+                            Self::text(true, r#"{"commands":[{"command":"pg check-ddl"}]}"#)
+                        }
+                    };
+                }
+                if a.first().map(String::as_str) == Some("pg")
+                    && a.get(1).map(String::as_str) == Some("check-ddl")
+                {
+                    return match mock {
+                        PgDdlMock::CurrentOk => Self::text(
+                            true,
+                            &json!({
+                                "ok": true,
+                                "phase": "active",
+                                "hot_pack_version": 2,
+                                "expected_hot_pack_version": 2,
+                                "pack_upgrade_required": false,
+                                "pack_version_newer": false,
+                                "installed_ddl_digest": "d".repeat(64),
+                            })
+                            .to_string(),
+                        ),
+                        PgDdlMock::CheckDdlFailed => Self::text(false, "pg check-ddl failed\n"),
+                        PgDdlMock::HeldLegacy => {
+                            panic!("unexpected ont pg check-ddl on HeldLegacy")
+                        }
+                    };
+                }
+            }
             assert_eq!(a, ["--version"]);
             if self.ont_version_bad {
                 return Self::text(true, "ont 0.1.0 unknown\n");
@@ -1660,6 +1705,7 @@ impl System for W {
                     Self::text(self.build_released, "")
                 }
             }
+            "docker" if self.pg_ddl_mock.is_some() => Self::text(true, ""),
             "gh" => {
                 self.gh_calls.push(a.to_vec());
                 match self.gh_ci.clone() {
@@ -13107,5 +13153,135 @@ fn r83_ap_pass_reports_ci_refusal_code() {
         pass_member(&pass, "deliver")["reason_code"],
         "deliver_ci_pending",
         "{pass}"
+    );
+}
+
+// spec: specs/ap/deliver.md#R80
+#[test]
+fn r80_pass_line_pg_ddl_ok_distinct_from_deliver() {
+    const CASE: &str = "AP_TEST_R80_PG_DDL_OK";
+    if let Ok(mode) = std::env::var(CASE) {
+        let mut w = W::at_pin();
+        (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+        let store = w.t.join("pg-store");
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(store.join("backend.json"), r#"{"backend":"postgresql"}"#).unwrap();
+        w.extra_env
+            .push(("ONT_STORE_DIR".into(), store.to_string_lossy().into_owned()));
+        w.invocation = Some("inv-pg-ddl-ok".into());
+        w.pg_ddl_mock = Some(match mode.as_str() {
+            "held_legacy" => PgDdlMock::HeldLegacy,
+            _ => PgDdlMock::CurrentOk,
+        });
+        let (v, exit) = w.run();
+        assert_eq!((exit, end(&v)), (0, ("current", "")), "{v}");
+        return;
+    }
+
+    let err_cur = run_pass_case(
+        "r80_pass_line_pg_ddl_ok_distinct_from_deliver",
+        CASE,
+        "current",
+    );
+    let p_cur = parse_one_pass_line(&err_cur);
+    assert_eq!(
+        pass_member(&p_cur, "deliver")["member_result"],
+        "ok",
+        "{p_cur}"
+    );
+    let pg_cur = pass_member(&p_cur, "pg_ddl");
+    assert_eq!(pg_cur["member_result"], "ok", "{p_cur}");
+    assert_eq!(pg_cur["reason_code"], "current", "{p_cur}");
+    assert_eq!(pg_cur["detail"], "domains=1", "{p_cur}");
+
+    let err_leg = run_pass_case(
+        "r80_pass_line_pg_ddl_ok_distinct_from_deliver",
+        CASE,
+        "held_legacy",
+    );
+    let p_leg = parse_one_pass_line(&err_leg);
+    assert_eq!(
+        pass_member(&p_leg, "deliver")["member_result"],
+        "ok",
+        "{p_leg}"
+    );
+    let pg_leg = pass_member(&p_leg, "pg_ddl");
+    assert_eq!(pg_leg["member_result"], "ok", "{p_leg}");
+    assert_eq!(pg_leg["reason_code"], "held_legacy", "{p_leg}");
+    assert_eq!(pg_leg["detail"], "mode=engine_lacks_pg", "{p_leg}");
+}
+
+// spec: specs/ap/deliver.md#R80
+#[test]
+fn r80_pass_line_pg_ddl_failed_emits_pg_ddl_failed() {
+    const CASE: &str = "AP_TEST_R80_PG_DDL_FAIL";
+    if let Ok(mode) = std::env::var(CASE) {
+        let mut w = W::at_pin();
+        (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+        let store = w.t.join("pg-store");
+        std::fs::create_dir_all(&store).unwrap();
+        let backend = match mode.as_str() {
+            "unknown_backend" => r#"{"backend":"mystery"}"#,
+            _ => r#"{"backend":"postgresql"}"#,
+        };
+        std::fs::write(store.join("backend.json"), backend).unwrap();
+        w.extra_env
+            .push(("ONT_STORE_DIR".into(), store.to_string_lossy().into_owned()));
+        w.invocation = Some("inv-pg-ddl-fail".into());
+        w.pg_ddl_mock = Some(PgDdlMock::CheckDdlFailed);
+        let (v, exit) = w.run();
+        assert_eq!((exit, end(&v)), (2, ("refused", "pg_ddl_failed")), "{v}");
+        return;
+    }
+
+    let err_chk = run_pass_case(
+        "r80_pass_line_pg_ddl_failed_emits_pg_ddl_failed",
+        CASE,
+        "check_ddl",
+    );
+    let p_chk = parse_one_pass_line(&err_chk);
+    let d_chk = pass_member(&p_chk, "deliver");
+    assert_eq!(d_chk["member_result"], "failed", "{p_chk}");
+    assert_eq!(d_chk["reason_code"], "pg_ddl_failed", "{p_chk}");
+    let pg_chk = pass_member(&p_chk, "pg_ddl");
+    assert_eq!(pg_chk["member_result"], "failed", "{p_chk}");
+    assert_eq!(pg_chk["reason_code"], "pg_ddl_failed", "{p_chk}");
+    assert_eq!(pg_chk["detail"], "step=check-ddl,domain=work", "{p_chk}");
+
+    let err_unk = run_pass_case(
+        "r80_pass_line_pg_ddl_failed_emits_pg_ddl_failed",
+        CASE,
+        "unknown_backend",
+    );
+    let p_unk = parse_one_pass_line(&err_unk);
+    let pg_unk = pass_member(&p_unk, "pg_ddl");
+    assert_eq!(pg_unk["member_result"], "failed", "{p_unk}");
+    assert_eq!(pg_unk["reason_code"], "pg_ddl_failed", "{p_unk}");
+    assert_eq!(pg_unk["detail"], "why=unknown_backend", "{p_unk}");
+}
+
+// spec: specs/ap/deliver.md#R80
+#[test]
+fn r80_pass_line_pg_ddl_absent_on_sqlite() {
+    const CASE: &str = "AP_TEST_R80_PG_DDL_ABSENT";
+    if std::env::var(CASE).is_ok() {
+        let mut w = W::at_pin();
+        (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+        w.invocation = Some("inv-pg-ddl-absent".into());
+        let (v, exit) = w.run();
+        assert_eq!((exit, end(&v)), (0, ("current", "")), "{v}");
+        return;
+    }
+
+    let err = run_pass_case("r80_pass_line_pg_ddl_absent_on_sqlite", CASE, "1");
+    let p = parse_one_pass_line(&err);
+    assert_eq!(pass_member(&p, "deliver")["member_result"], "ok", "{p}");
+    assert!(
+        p["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["member"] != "pg_ddl"),
+        "unexpected pg_ddl member on sqlite backend: {p}"
     );
 }
