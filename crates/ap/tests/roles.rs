@@ -515,6 +515,7 @@ fn every_service_names_its_role() {
         if matches!(
             service,
             "ont-backup"
+                | "ont-backup-academy"
                 | "ont-serve"
                 | "ap-disk-series"
                 | "ap-load-series"

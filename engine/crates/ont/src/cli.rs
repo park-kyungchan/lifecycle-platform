@@ -69,6 +69,8 @@ struct Cli {
     /// Standard input is a terminal: a command that reads a JSON request
     /// from it is refused before the read (`specs/ont/cli.md` R16).
     stdin_terminal: bool,
+    no_prune: bool,
+    retire: crate::backup::RetireArgs,
     pg_ddl: crate::pg_ddl::PgDdlArgs,
 }
 
@@ -134,6 +136,8 @@ fn parse_args(args: &[String]) -> Result<Cli, Refusal> {
         markdown: false,
         accepted_by: None,
         stdin_terminal: false,
+        no_prune: false,
+        retire: Default::default(),
         pg_ddl: Default::default(),
     };
     let mut it = args.iter();
@@ -382,6 +386,35 @@ fn parse_args(args: &[String]) -> Result<Cli, Refusal> {
                 cli.pg_ddl.reason = Some(parsed);
             }
             "--drop-column" => cli.pg_ddl.drop_column = true,
+            "--no-prune" => cli.no_prune = true,
+            "--v2-dir" => {
+                let v = it.next().ok_or_else(|| invalid_argument("--v2-dir"))?;
+                if v.starts_with("--") {
+                    return Err(invalid_argument("--v2-dir"));
+                }
+                cli.retire.v2_dir = Some(PathBuf::from(v));
+            }
+            "--academy-dir" => {
+                let v = it.next().ok_or_else(|| invalid_argument("--academy-dir"))?;
+                if v.starts_with("--") {
+                    return Err(invalid_argument("--academy-dir"));
+                }
+                cli.retire.academy_dir = Some(PathBuf::from(v));
+            }
+            "--shim" => {
+                let v = it.next().ok_or_else(|| invalid_argument("--shim"))?;
+                if v.starts_with("--") {
+                    return Err(invalid_argument("--shim"));
+                }
+                cli.retire.shim = Some(PathBuf::from(v));
+            }
+            "--tier2-dir" => {
+                let v = it.next().ok_or_else(|| invalid_argument("--tier2-dir"))?;
+                if v.starts_with("--") {
+                    return Err(invalid_argument("--tier2-dir"));
+                }
+                cli.retire.tier2_dir = Some(PathBuf::from(v));
+            }
             "--version" => cli.version = true,
             "--help" | "-h" => cli.help = true,
             _ if arg.starts_with("--") => return Err(invalid_argument(arg)),
@@ -408,8 +441,10 @@ fn reads_request(cli: &Cli, command: crate::usage::Command) -> bool {
         Describe | Get | Search | Around | Aggregate | Log | ActionList | ActionValidate
         | ActionApply | ActionBatch | Scenario | Fn => true,
         Render => cli.render_options.is_empty() && cli.render_args.is_empty(),
-        SchemaCheck | SchemaInstall | SchemaPlan | SchemaGen | Backup | Index | Mcp | Serve
-        | PgCheckDdl | PgRefreshDdl | PgRollbackDdl | PgReconcileIndexes => false,
+        SchemaCheck | SchemaInstall | SchemaPlan | SchemaGen | Backup | BackupRetireStaleV2
+        | Index | Mcp | Serve | PgCheckDdl | PgRefreshDdl | PgRollbackDdl | PgReconcileIndexes => {
+            false
+        }
     }
 }
 
@@ -577,7 +612,10 @@ pub enum Op {
 fn writes(cli: &Cli) -> bool {
     use crate::usage::Command::*;
     match crate::usage::resolve(&cli.command) {
-        Ok(SchemaInstall | Backup | Index | ActionApply | ActionBatch | Scenario | Serve) => true,
+        Ok(
+            SchemaInstall | Backup | BackupRetireStaleV2 | Index | ActionApply | ActionBatch
+            | Scenario | Serve,
+        ) => true,
         Ok(Render) => cli.render_options.contains_key("--write"),
         _ => false,
     }
@@ -660,7 +698,11 @@ fn dispatch_command(
         Log => Op::Log,
         Describe => Op::Describe,
         Render => return render_command(cli, stdin, ctx, dir),
-        Backup => return crate::sql::backup(ctx, dir),
+        Backup => return crate::sql::backup_with_options(ctx, dir, cli.no_prune),
+        // Dedicated 4-phase `ont backup retire-stale-v2` subcommand.
+        BackupRetireStaleV2 => {
+            return crate::sql::retire_stale_v2(ctx, &cli.retire, cli.sql_store.as_deref());
+        }
         SchemaCheck => {
             let file = Path::new(&cli.command[2]);
             let answer = crate::schema_sql::check(file, dir)?;

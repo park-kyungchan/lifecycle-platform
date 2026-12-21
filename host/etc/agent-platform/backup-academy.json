@@ -1,0 +1,8 @@
+{
+  "store": "/var/lib/ontology-platform/academy",
+  "state": "/var/lib/agent-platform/backup-academy",
+  "remote": "gdrive-lifecycle:vps-academy-backup-enc",
+  "keep": 14,
+  "keep_daily": 30,
+  "recipient": "/etc/agent-platform/backup-recipient.asc"
+}

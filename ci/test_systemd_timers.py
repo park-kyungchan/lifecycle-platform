@@ -51,6 +51,7 @@ UNWATCHED_BY_DESIGN: dict[str, str] = {
     "ap-pg-dump-hot": "15-minute hot pg_dump complementing daily ap-pg-dump (watched)",
     "ap-record-triage": "post-delivery and daily record triage helper",
     "ap-size-report": "daily store-size and slice-memory report collector",
+    "ont-backup-academy": "hourly isolated academy store backup; separate from main ont-backup watch",
 }
 
 

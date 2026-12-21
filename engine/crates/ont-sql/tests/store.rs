@@ -3192,3 +3192,112 @@ fn store_backend_and_domain_traits_work_generically() {
     let pin = store.schema_set().pin("alpha").unwrap().clone();
     ont_sql::verify_copy(&backup, &pin).unwrap();
 }
+
+#[test]
+fn verify_copy_readonly_checks_integrity_rejects_hardlinks_and_makes_zero_writes() {
+    // spec: specs/ont/store-sql.md#R26
+    // spec: specs/ont/store-sql.md#R27
+    use std::os::unix::fs::PermissionsExt;
+    let t = Temp::new();
+    let dir = t.0.join("store");
+    let ro_dir = t.0.join("readonly");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::create_dir(&ro_dir).unwrap();
+    let mut store = store_with(&dir, &["alpha.schema.json", "beta.schema.json"]);
+    shelf(&mut store, "s1");
+    let alpha = store.schema_set().pin("alpha").unwrap().clone();
+    let beta = store.schema_set().pin("beta").unwrap().clone();
+
+    let copy = ro_dir.join("alpha.sqlite");
+    store.backup_to("alpha", &copy).unwrap();
+    let before_bytes = std::fs::read(&copy).unwrap();
+    let before_mtime = std::fs::metadata(&copy).unwrap().modified().unwrap();
+
+    // Lock down file and directory read-only: verify_copy_readonly must make zero writes
+    // and create zero -wal/-shm sidecar files.
+    std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o400)).unwrap();
+    std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+    ont_sql::verify_copy_readonly(&copy, &alpha).unwrap();
+    assert_eq!(
+        ont_sql::verify_copy_readonly(&copy, &beta)
+            .unwrap_err()
+            .code,
+        "backup_pin_mismatch"
+    );
+
+    // Restore permissions so assertions/cleanup work cleanly.
+    std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    assert_eq!(std::fs::read(&copy).unwrap(), before_bytes);
+    assert_eq!(
+        std::fs::metadata(&copy).unwrap().modified().unwrap(),
+        before_mtime
+    );
+    let mut entries: Vec<String> = std::fs::read_dir(&ro_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    entries.sort();
+    assert_eq!(entries, ["alpha.sqlite"]);
+
+    // Hard link (st_nlink > 1) must be refused with store_path_is_hardlinked
+    // by verify_copy_readonly, verify_copy, and backup_to.
+    let hard = ro_dir.join("alpha-hard.sqlite");
+    std::fs::hard_link(&copy, &hard).unwrap();
+    assert_eq!(
+        ont_sql::verify_copy_readonly(&copy, &alpha)
+            .unwrap_err()
+            .code,
+        "store_path_is_hardlinked"
+    );
+    assert_eq!(
+        ont_sql::verify_copy(&copy, &alpha).unwrap_err().code,
+        "store_path_is_hardlinked"
+    );
+    assert_eq!(
+        store.backup_to("alpha", &copy).unwrap_err().code,
+        "store_path_is_hardlinked"
+    );
+    std::fs::remove_file(&hard).unwrap();
+
+    // Hard-linked sidecar is also rejected with store_path_is_hardlinked.
+    let foreign = t.0.join("foreign.bin");
+    std::fs::write(&foreign, b"foreign").unwrap();
+    let wal_hard = ro_dir.join("alpha.sqlite-wal");
+    std::fs::hard_link(&foreign, &wal_hard).unwrap();
+    assert_eq!(
+        ont_sql::verify_copy_readonly(&copy, &alpha)
+            .unwrap_err()
+            .code,
+        "store_path_is_hardlinked"
+    );
+    std::fs::remove_file(&wal_hard).unwrap();
+
+    // Symlink rejected with store_path_is_symlink.
+    let sym = ro_dir.join("alpha-sym.sqlite");
+    std::os::unix::fs::symlink(&copy, &sym).unwrap();
+    assert_eq!(
+        ont_sql::verify_copy_readonly(&sym, &alpha)
+            .unwrap_err()
+            .code,
+        "store_path_is_symlink"
+    );
+    std::fs::remove_file(&sym).unwrap();
+
+    // Corrupt SQLite database B-tree page (after 100-byte file header) fails PRAGMA integrity_check -> store_failure.
+    let corrupt = ro_dir.join("corrupt.sqlite");
+    std::fs::copy(&copy, &corrupt).unwrap();
+    let mut raw = std::fs::read(&corrupt).unwrap();
+    for b in &mut raw[100..256] {
+        *b ^= 0xFF;
+    }
+    std::fs::write(&corrupt, &raw).unwrap();
+    assert_eq!(
+        ont_sql::verify_copy_readonly(&corrupt, &alpha)
+            .unwrap_err()
+            .code,
+        "store_failure"
+    );
+}

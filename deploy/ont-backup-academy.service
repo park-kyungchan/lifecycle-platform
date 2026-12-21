@@ -1,0 +1,22 @@
+[Unit]
+Description=Back up the Academy Ontology store and copy the new backup off the host
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/agent-platform/backup-store.sh
+Slice=agents.slice
+Nice=10
+Environment=HOME=/root
+Environment=AP_BACKUP_CONFIG=/etc/agent-platform/backup-academy.json
+Environment=AP_BACKUP_SERVICE=ont-backup-academy.service
+NoNewPrivileges=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+ProtectSystem=full

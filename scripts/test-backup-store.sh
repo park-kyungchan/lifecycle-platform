@@ -19,6 +19,14 @@ fake=$t/bin; fakegpg=$t/fakegpg; mkdir -p "$fake" "$fakegpg" "$t/remote/r" "$t/h
 # ONT_FAIL=1 refuses; ONT_BAD_SHA=1 corrupts a reported sha256; ONT_EMPTY_FILES=1 returns empty files=[].
 cat > "$fake/ont" <<'FAKE'
 #!/usr/bin/env bash
+if [ "$1" = --sql-store ] && [ "$3" = describe ] && [ "$#" -eq 3 ]; then
+  echo "ont --role=${ONT_ROLE:-} $*" >> "$FAKE_LOG"
+  [ "${ONT_ROLE:-}" = academy ] || { echo '{"code":"role_not_admitted","status":"refused"}'; exit 2; }
+  [ -d "$2" ] || { echo '{"code":"store_not_found","status":"refused"}'; exit 2; }
+  [ -z "${ONT_DESCRIBE_FAIL:-}" ] || { echo '{"code":"store_failure","status":"refused"}'; exit 2; }
+  echo '{"status":"ok","result":{"domains":["academy_memory","academy_read"]}}'
+  exit 0
+fi
 [ "$1" = --store ] && [ "$3" = backup ] && [ "$#" -eq 3 ] || { echo "fake ont: unexpected: $*" >> "$FAKE_LOG"; exit 9; }
 echo "ont $*" >> "$FAKE_LOG"
 [ -z "${ONT_FAIL:-}" ] || { echo '{"code":"store_not_found","status":"refused"}'; exit 2; }
@@ -284,7 +292,7 @@ for pair in "LSF_BAD=size" "LSF_BAD=md5" "LSF_BAD=emptyhash" "LSF_DROP=gpg\$"; d
     && ok "remote_verify_failed ($pair): exit 3, remote failed, nothing deleted, no detail, no secret" || bad "verify $pair rc=$rc $(cat "$t/out" "$t/err")"
 done
 # the same with several domains: one domain's file wrong (LSF_BAD_RE) fails the run, nothing deleted.
-vsql=$t/vsql; mkdir -p "$vsql"; printf 'SQLite format 3\0w1' > "$vsql/work.sqlite"; printf 'SQLite format 3\0a1' > "$vsql/academy_memory.sqlite"
+vsql=$t/vsql; mkdir -p "$vsql"; printf 'SQLite format 3\0w1' > "$vsql/work.sqlite"; printf 'SQLite format 3\0a1' > "$vsql/notes.sqlite"
 rm -rf "$t/remote/r/dir"; mkdir -p "$t/remote/r/dir"; : > "$t/remote/r/dir/work-20200101T000000Z-cccccccccccc.sqlite.gpg"; : > "$t/remote/r/dir/work-20200201T000000Z-dddddddddddd.sqlite.gpg"
 printf '{"store":"%s","state":"%s","remote":"r:dir","recipient":"%s","keep":1}\n' "$vsql" "$state" "$rcp" > "$t/c.json"; : > "$t/calls.log"
 LSF_BAD=md5 LSF_BAD_RE='^work-2026' run
@@ -436,17 +444,17 @@ ONT_FAIL=1 AP_PG_DIR="$t/iso-pg" AP_PG_BIN="$t/iso-ap-pg" run
 # 2. Multi-domain SQL-core backup: copies & encrypts every domain, verifies sha256, prunes per domain, detects unchanged/changed.
 sqldir=$t/sql\ v2; mkdir -p "$sqldir"
 printf 'SQLite format 3\0work-v1' > "$sqldir/work.sqlite"
-printf 'SQLite format 3\0acad-v1' > "$sqldir/academy_memory.sqlite"
+printf 'SQLite format 3\0notes-v1' > "$sqldir/notes.sqlite"
 rm -rf "$state" "$t/remote/r/dir"; mkdir -p "$t/remote/r/dir"
 printf '{"store":"%s","state":"%s","remote":"r:dir","recipient":"%s","keep":2}\n' "$sqldir" "$state" "$rcp" > "$t/c.json"
 : > "$t/calls.log"; run
 rnames=$(rec 'r["remote_name"]')
 IFS=, read -r n1 n2 <<< "$rnames"
 { [ "$rc" -eq 0 ] && [ "$(rec 'r["remote"]')" = copied ] && [ "$(rec 'r["code"]')" = null ] \
-  && [[ "$n1" =~ ^academy_memory-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\.sqlite\.gpg$ ]] \
+  && [[ "$n1" =~ ^notes-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\.sqlite\.gpg$ ]] \
   && [[ "$n2" =~ ^work-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\.sqlite\.gpg$ ]] \
   && [ "$(gcalls)" -eq 2 ] && [ "$(calls copyto)" -eq 2 ] \
-  && tail -n +2 "$t/remote/r/dir/$n1" | cmp -s - "$sqldir/academy_memory.sqlite" \
+  && tail -n +2 "$t/remote/r/dir/$n1" | cmp -s - "$sqldir/notes.sqlite" \
   && tail -n +2 "$t/remote/r/dir/$n2" | cmp -s - "$sqldir/work.sqlite" \
   && ! grep -q PLAIN_COPIED "$t/calls.log" && state_clean; } \
   && ok "sql multi-domain: encrypts and copies each domain separately, records comma-joined remote_name" \
@@ -458,22 +466,22 @@ IFS=, read -r n1 n2 <<< "$rnames"
   && ok "sql multi-domain unchanged: no gpg and no rclone calls" || bad "sql unchanged rc=$rc"
 
 # Changing one domain triggers re-copy, and per-domain pruning keeps newest keep=2 per domain.
-: > "$t/remote/r/dir/academy_memory-20200101T000000Z-aaaaaaaaaaaa.sqlite.gpg"
-: > "$t/remote/r/dir/academy_memory-20200201T000000Z-bbbbbbbbbbbb.sqlite.gpg"
+: > "$t/remote/r/dir/notes-20200101T000000Z-aaaaaaaaaaaa.sqlite.gpg"
+: > "$t/remote/r/dir/notes-20200201T000000Z-bbbbbbbbbbbb.sqlite.gpg"
 : > "$t/remote/r/dir/work-20200101T000000Z-cccccccccccc.sqlite.gpg"
 : > "$t/remote/r/dir/work-20200201T000000Z-dddddddddddd.sqlite.gpg"
 : > "$t/remote/r/dir/foreign.txt"
 sleep 1
 printf 'SQLite format 3\0work-v2' > "$sqldir/work.sqlite"
 : > "$t/calls.log"; run
-acad_cnt=$(ls "$t/remote/r/dir" | grep -cE '^academy_memory-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\.sqlite\.gpg$')
+notes_cnt=$(ls "$t/remote/r/dir" | grep -cE '^notes-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\.sqlite\.gpg$')
 work_cnt=$(ls "$t/remote/r/dir" | grep -cE '^work-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\.sqlite\.gpg$')
-{ [ "$rc" -eq 0 ] && [ "$(rec 'r["remote"]')" = copied ] && [ "$acad_cnt" -eq 2 ] && [ "$work_cnt" -eq 2 ] \
+{ [ "$rc" -eq 0 ] && [ "$(rec 'r["remote"]')" = copied ] && [ "$notes_cnt" -eq 2 ] && [ "$work_cnt" -eq 2 ] \
   && [ -e "$t/remote/r/dir/foreign.txt" ] \
-  && [ ! -e "$t/remote/r/dir/academy_memory-20200101T000000Z-aaaaaaaaaaaa.sqlite.gpg" ] \
+  && [ ! -e "$t/remote/r/dir/notes-20200101T000000Z-aaaaaaaaaaaa.sqlite.gpg" ] \
   && [ ! -e "$t/remote/r/dir/work-20200101T000000Z-cccccccccccc.sqlite.gpg" ]; } \
   && ok "sql multi-domain pruning: keeps newest keep=2 per domain independently, foreign kept" \
-  || bad "sql prune rc=$rc acad=$acad_cnt work=$work_cnt $(remote_files)"
+  || bad "sql prune rc=$rc notes=$notes_cnt work=$work_cnt $(remote_files)"
 
 # Mismatched sha256 or empty files[] refuses with backup_failed (exit 4) and runs no gpg/rclone.
 : > "$t/calls.log"; ONT_BAD_SHA=1 run
@@ -692,6 +700,64 @@ env -u AP_PG_BIN AP_BACKUP_CONFIG="$t/c.json" bash "$sib/backup-store.sh" > "$t/
 : > "$t/calls.log"; AP_PG_BIN=$fake/ap-pg AP_PG_BAD_PATH=badname run
 { [ "$rc" -eq 4 ] && [ "$(rec 'r["code"]')" = backup_failed ] && nothing_left && state_clean; } \
   && ok "pg dump-hot invalid dump basename: exit 4, backup_failed, nothing encrypted or copied" || bad "pg bad path name rc=$rc"
+
+# Academy SQLite store: Tier-1 `ONT_ROLE=academy ont --sql-store <dir> describe == ok`,
+# `--verify-restore` closes the same-digest unchanged bypass, and OS clock remote prune gate (< 1797836220)
+# blocks `rclone deletefile` for academy* domains while preserving older remote copies.
+acad_store=$t/acad-store; mkdir -p "$acad_store"
+printf 'SQLite format 3\0acad-mem-1' > "$acad_store/academy_memory.sqlite"
+printf 'SQLite format 3\0acad-read-1' > "$acad_store/academy_read.sqlite"
+rm -rf "$state" "$t/remote/r/dir"; mkdir -p "$t/remote/r/dir"
+: > "$t/remote/r/dir/academy_memory-20200101T000000Z-aaaaaaaaaaaa.sqlite.gpg"
+: > "$t/remote/r/dir/academy_memory-20200201T000000Z-bbbbbbbbbbbb.sqlite.gpg"
+: > "$t/remote/r/dir/academy_read-20200101T000000Z-cccccccccccc.sqlite.gpg"
+: > "$t/remote/r/dir/academy_read-20200201T000000Z-dddddddddddd.sqlite.gpg"
+printf '{"store":"%s","state":"%s","remote":"r:dir","recipient":"%s","keep":1}\n' "$acad_store" "$state" "$rcp" > "$t/c.json"
+
+# 1. Academy Tier-1 verify failure -> exit 4, code tier1_verify_failed, zero gpg/rclone calls.
+: > "$t/calls.log"; ONT_DESCRIBE_FAIL=1 run
+{ [ "$rc" -eq 4 ] && [ "$(rec 'r["code"]')" = tier1_verify_failed ] && nothing_left && state_clean; } \
+  && ok "academy Tier-1 describe failure: exit 4, tier1_verify_failed, nothing encrypted or copied" \
+  || bad "academy tier1 fail rc=$rc $(cat "$t/out" "$t/err" "$t/calls.log")"
+
+# 2. Academy Tier-1 describe == ok -> uploads encrypted copies; before 2026-12-21T06:57:00Z (1797836220)
+# remote deletefile is blocked on academy* domains even with keep=1.
+: > "$t/calls.log"; run
+now_epoch=$(date -u +%s)
+if [ "$now_epoch" -lt 1797836220 ]; then
+  { [ "$rc" -eq 0 ] && [ "$(rec 'r["remote"]')" = copied ] \
+    && grep -q '^ont --role=academy --sql-store ' "$t/calls.log" \
+    && [ "$(calls deletefile)" -eq 0 ] \
+    && [ -e "$t/remote/r/dir/academy_memory-20200101T000000Z-aaaaaaaaaaaa.sqlite.gpg" ] \
+    && [ -e "$t/remote/r/dir/academy_read-20200101T000000Z-cccccccccccc.sqlite.gpg" ] \
+    && state_clean; } \
+    && ok "academy Tier-1 ok + pre-gate OS clock (< 1797836220) blocks remote deletefile" \
+    || bad "academy pre-gate rc=$rc deletes=$(calls deletefile) $(cat "$t/calls.log" "$state/last.json")"
+else
+  { [ "$rc" -eq 0 ] && [ "$(rec 'r["remote"]')" = copied ] \
+    && grep -q '^ont --role=academy --sql-store ' "$t/calls.log" \
+    && state_clean; } \
+    && ok "academy Tier-1 ok (post-gate OS clock >= 1797836220)" \
+    || bad "academy post-gate rc=$rc $(cat "$t/calls.log" "$state/last.json")"
+fi
+
+# 3. Same digest WITHOUT --verify-restore -> unchanged (0 gpg, 0 rclone);
+# same digest WITH --verify-restore -> closes bypass (runs encrypt + copy + verify!).
+: > "$t/calls.log"; run
+{ [ "$rc" -eq 0 ] && [ "$(rec 'r["remote"]')" = unchanged ] && nothing_left; } \
+  && ok "academy same-digest without --verify-restore: unchanged" \
+  || bad "academy unchanged rc=$rc $(cat "$t/calls.log")"
+: > "$t/calls.log"
+AP_BACKUP_CONFIG=$t/c.json bash "$script" --verify-restore > "$t/out" 2> "$t/err"; rc=$?
+{ [ "$rc" -eq 0 ] && [ "$(rec 'r["remote"]')" = copied ] \
+  && grep -q '^ont --role=academy --sql-store ' "$t/calls.log" \
+  && [ "$(gcalls)" -eq 2 ] && [ "$(calls copyto)" -eq 2 ] && state_clean; } \
+  && ok "academy --verify-restore closes same-digest bypass (Tier-1 + encrypt + copy + verify)" \
+  || bad "academy verify-restore rc=$rc $(cat "$t/calls.log" "$state/last.json")"
+
+# 4. Unknown CLI flag -> exit 2 before lock.
+AP_BACKUP_CONFIG=$t/c.json bash "$script" --unknown-flag > "$t/out" 2> "$t/err"; rc=$?
+[ "$rc" -eq 2 ] && ok "unknown argument refused with exit 2" || bad "unknown flag rc=$rc"
 
 # the home of the user was neither read nor written: HOME is still empty and GNUPGHOME was never made.
 [ -z "$(ls -A "$HOME")" ] && [ ! -e "$GNUPGHOME" ] && ok "the GnuPG home of the user is untouched (HOME empty, GNUPGHOME not made)" || bad "HOME or GNUPGHOME touched: $(ls -A "$HOME")"

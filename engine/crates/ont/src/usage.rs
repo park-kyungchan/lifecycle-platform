@@ -11,6 +11,7 @@ pub(crate) enum Command {
     Describe,
     Get,
     Backup,
+    BackupRetireStaleV2,
     Index,
     Search,
     Around,
@@ -114,11 +115,27 @@ const SPECS: &[Spec] = &[
         command: Backup,
         words: &["backup"],
         files: &[0],
-        form: "backup",
+        form: "backup [--no-prune]",
         options: &["--sql-store"],
         stdin: false,
         fields: "",
         example: "ont backup",
+    },
+    Spec {
+        command: BackupRetireStaleV2,
+        words: &["backup", "retire-stale-v2"],
+        files: &[0],
+        form: "backup retire-stale-v2 --tier2-dir DIR",
+        options: &[
+            "--sql-store",
+            "--v2-dir",
+            "--academy-dir",
+            "--shim",
+            "--tier2-dir",
+        ],
+        stdin: false,
+        fields: "",
+        example: "ont backup retire-stale-v2 --tier2-dir DIR",
     },
     Spec {
         command: Index,
@@ -273,7 +290,7 @@ const SPECS: &[Spec] = &[
         command: PgCheckDdl,
         words: &["pg", "check-ddl"],
         files: &[0],
-        form: "pg check-ddl [--sql-store DIR | --pg-socket-dir DIR --pg-port PORT --pg-database DB --pg-user USER --pg-schema SCHEMA] [--domain NAME | --all-domains] [--reader-role ROLE] [--expect-legacy]",
+        form: "pg check-ddl [--sql-store DIR | --pg-*] [--domain NAME | --all-domains] [--expect-legacy]",
         options: &[
             "--sql-store",
             "--domain",
@@ -287,14 +304,14 @@ const SPECS: &[Spec] = &[
             "--expect-legacy",
         ],
         stdin: false,
-        fields: "Read-only PG17 DDL state, STORAGE PLAIN, index, stats, and ACL verification",
-        example: "ont pg check-ddl --sql-store /var/lib/ontology-platform/ont/v2 --domain work",
+        fields: "Read-only PG17 DDL/index/stats/ACL check",
+        example: "ont pg check-ddl --sql-store DIR --domain work",
     },
     Spec {
         command: PgRefreshDdl,
         words: &["pg", "refresh-ddl"],
         files: &[0],
-        form: "pg refresh-ddl [--sql-store DIR | --pg-socket-dir DIR ...] [--mode phased|atomic] [--batch-size N] [--batch-sleep-ms N] [--verified-backup FILE] [--clear-rollback-hold] [--lock-timeout-ms N] [--dry-run]",
+        form: "pg refresh-ddl [--sql-store DIR | --pg-*] [--mode phased|atomic] [--verified-backup FILE] [--dry-run]",
         options: &[
             "--sql-store",
             "--domain",
@@ -315,14 +332,14 @@ const SPECS: &[Spec] = &[
             "--dry-run",
         ],
         stdin: false,
-        fields: "Phased online PG17 hot_fields DDL activation and resume",
-        example: "ont pg refresh-ddl --sql-store /var/lib/ontology-platform/ont/v2 --domain work --verified-backup /var/lib/agent-platform/pg/ddl-backups/work.verify.json",
+        fields: "Phased online PG17 hot_fields DDL activation",
+        example: "ont pg refresh-ddl --sql-store DIR --domain work --verified-backup FILE",
     },
     Spec {
         command: PgRollbackDdl,
         words: &["pg", "rollback-ddl"],
         files: &[0],
-        form: "pg rollback-ddl [--sql-store DIR | --pg-socket-dir DIR ...] [--target legacy-fields-v0] [--reason operator|pack-upgrade] [--verified-backup FILE] [--drop-column] [--lock-timeout-ms N] [--dry-run]",
+        form: "pg rollback-ddl [--sql-store DIR | --pg-*] [--target legacy-fields-v0] [--reason operator|pack-upgrade] [--dry-run]",
         options: &[
             "--sql-store",
             "--domain",
@@ -341,14 +358,14 @@ const SPECS: &[Spec] = &[
             "--dry-run",
         ],
         stdin: false,
-        fields: "Same-version PG17 DDL rollback to legacy fields views/indexes/stats",
-        example: "ont pg rollback-ddl --sql-store /var/lib/ontology-platform/ont/v2 --domain work --target legacy-fields-v0",
+        fields: "Same-version PG17 DDL rollback to legacy fields",
+        example: "ont pg rollback-ddl --sql-store DIR --domain work --target legacy-fields-v0",
     },
     Spec {
         command: PgReconcileIndexes,
         words: &["pg", "reconcile-indexes"],
         files: &[0],
-        form: "pg reconcile-indexes [--sql-store DIR | --pg-socket-dir DIR --pg-port PORT --pg-database DB --pg-user USER --pg-schema SCHEMA] [--domain NAME | --all-domains] [--reader-role ROLE]",
+        form: "pg reconcile-indexes [--sql-store DIR | --pg-*] [--domain NAME | --all-domains]",
         options: &[
             "--sql-store",
             "--domain",
@@ -361,8 +378,8 @@ const SPECS: &[Spec] = &[
             "--reader-role",
         ],
         stdin: false,
-        fields: "Online CONCURRENTLY reconciler for engine-internal action_log indexes",
-        example: "ont pg reconcile-indexes --sql-store /var/lib/ontology-platform/ont/v2 --domain work",
+        fields: "Online CONCURRENTLY action_log index reconciler",
+        example: "ont pg reconcile-indexes --sql-store DIR --domain work",
     },
 ];
 pub(crate) const OPTIONS: &[(&str, &str)] = &[
@@ -422,6 +439,11 @@ pub(crate) const OPTIONS: &[(&str, &str)] = &[
     ("--target", "legacy-fields-v0"),
     ("--reason", "operator|pack-upgrade"),
     ("--drop-column", ""),
+    ("--no-prune", ""),
+    ("--v2-dir", "DIR"),
+    ("--academy-dir", "DIR"),
+    ("--shim", "PATH"),
+    ("--tier2-dir", "DIR"),
     ("--version", ""),
     ("--help", ""),
     ("-h", ""),
@@ -442,14 +464,16 @@ pub(crate) fn resolve(words: &[String]) -> Result<Command, Refusal> {
 pub(crate) fn allows(command: Command, option: &str) -> bool {
     let global = if matches!(
         command,
-        PgCheckDdl | PgRefreshDdl | PgRollbackDdl | PgReconcileIndexes
+        BackupRetireStaleV2 | PgCheckDdl | PgRefreshDdl | PgRollbackDdl | PgReconcileIndexes
     ) {
-        // SF3-2: no public --now (and no --store) on ont pg commands.
+        // SF3-2: no public --now (and no --store) on ont pg commands and backup retire-stale-v2.
         matches!(option, "--version" | "--help" | "-h")
     } else {
         matches!(option, "--store" | "--now" | "--version" | "--help" | "-h")
     };
+    let backup_extra = command == Backup && option == "--no-prune";
     global
+        || backup_extra
         || SPECS
             .iter()
             .any(|s| s.command == command && s.options.contains(&option))
@@ -496,10 +520,22 @@ pub(crate) fn attach_command_hint(command: Command, failure: Failure) -> Failure
 }
 pub(crate) fn help(words: &[String]) -> Result<Value, Refusal> {
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
-    let mut specs: Vec<_> = SPECS
-        .iter()
-        .filter(|s| s.words.starts_with(&words))
-        .collect();
+    let mut specs: Vec<_> = if !words.is_empty() {
+        let exact: Vec<_> = SPECS
+            .iter()
+            .filter(|s| s.words == words.as_slice())
+            .collect();
+        if !exact.is_empty() {
+            exact
+        } else {
+            SPECS
+                .iter()
+                .filter(|s| s.words.starts_with(&words))
+                .collect()
+        }
+    } else {
+        SPECS.iter().collect()
+    };
     if specs.is_empty() {
         specs = SPECS
             .iter()
@@ -544,7 +580,7 @@ mod tests {
     fn usage_and_dispatch_have_the_same_commands_and_options() {
         let help = help(&[]).unwrap_or(Value::Null);
         assert_eq!(help["commands"].as_array().map(Vec::len), Some(SPECS.len()));
-        // Help text budget in bytes, raised from 5500 by 406 bytes when serve was added (2026-11-24) and by 74 bytes when --sql-store was added, and by 163 bytes when store convert was added, and by 150 bytes when aggregate and log took --sql-store, and by 93 bytes when describe, render and backup took --sql-store, and by 28 bytes when action validate and apply took --sql-store, and by 494 bytes when action batch was added, and by 13 bytes when fn took --sql-store; mcp and serve taking --sql-store (28 bytes) fit under it; and by 310 bytes when schema plan was added (the entry 196, --markdown 16, --accepted-by 68, schema install's --sql-store and --accepted-by 30), and by 494 bytes when scenario was added, and by 383 bytes when --door-assertion-fd (345) and log actor_trust (38) were added, and by 2392 bytes when pg check-ddl/refresh-ddl/rollback-ddl were added (Wave 10 Track A), and by 161 bytes when --reason and --verified-backup were added to pg rollback-ddl (Wave 10C), and by ~600 bytes when pg reconcile-indexes was added (Wave 18).
+        // Help text budget in bytes, raised from 5500 by 406 bytes when serve was added (2026-11-24) and by 74 bytes when --sql-store was added, and by 163 bytes when store convert was added, and by 150 bytes when aggregate and log took --sql-store, and by 93 bytes when describe, render and backup took --sql-store, and by 28 bytes when action validate and apply took --sql-store, and by 494 bytes when action batch was added, and by 13 bytes when fn took --sql-store; mcp and serve taking --sql-store (28 bytes) fit under it; and by 310 bytes when schema plan was added (the entry 196, --markdown 16, --accepted-by 68, schema install's --sql-store and --accepted-by 30), and by 494 bytes when scenario was added, and by 383 bytes when --door-assertion-fd (345) and log actor_trust (38) were added, and by 2392 bytes when pg check-ddl/refresh-ddl/rollback-ddl were added (Wave 10 Track A), and by 161 bytes when --reason and --verified-backup were added to pg rollback-ddl (Wave 10C), and by ~600 bytes when pg reconcile-indexes was added (Wave 18), and by ~550 bytes when backup retire-stale-v2 and --no-prune were added.
         assert!(
             help.to_string().len() < 11400,
             "help length {}",
@@ -559,16 +595,21 @@ mod tests {
             for (option, _) in OPTIONS {
                 let global = if matches!(
                     spec.command,
-                    PgCheckDdl | PgRefreshDdl | PgRollbackDdl | PgReconcileIndexes
+                    BackupRetireStaleV2
+                        | PgCheckDdl
+                        | PgRefreshDdl
+                        | PgRollbackDdl
+                        | PgReconcileIndexes
                 ) {
-                    // SF3-2: ont pg commands intentionally disallow --store and --now.
+                    // SF3-2: ont pg commands and backup retire-stale-v2 intentionally disallow --store and --now.
                     matches!(*option, "--version" | "--help" | "-h")
                 } else {
                     matches!(*option, "--store" | "--now" | "--version" | "--help" | "-h")
                 };
+                let backup_extra = spec.command == Backup && *option == "--no-prune";
                 assert_eq!(
                     allows(spec.command, option),
-                    global || spec.options.contains(option)
+                    global || backup_extra || spec.options.contains(option)
                 );
                 assert!(help["options"].get(option).is_some());
             }

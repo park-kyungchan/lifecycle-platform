@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Academy Ontology store backup wrapper: invokes backup-store.sh with
+# /etc/agent-platform/backup-academy.json (Tier-1 integrity verification,
+# encrypted upload, pre-gate prune blocked, zero PII printed).
+set -euo pipefail
+
+export AP_BACKUP_CONFIG=${AP_BACKUP_CONFIG:-/etc/agent-platform/backup-academy.json}
+export AP_BACKUP_SERVICE=${AP_BACKUP_SERVICE:-ont-backup-academy.service}
+
+self_dir=$(cd "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+if [ -n "${AP_BACKUP_STORE_SCRIPT:-}" ]; then
+  backup_script=$AP_BACKUP_STORE_SCRIPT
+elif [ -f "$self_dir/backup-store.sh" ]; then
+  backup_script=$self_dir/backup-store.sh
+else
+  backup_script=/usr/local/lib/agent-platform/backup-store.sh
+fi
+
+exec bash "$backup_script" "$@"
