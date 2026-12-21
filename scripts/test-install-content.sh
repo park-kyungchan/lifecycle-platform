@@ -613,4 +613,37 @@ AP_CONTENT_DST=$t/dstchk AP_CONTENT_BACKUP_DIR=$t/bkchk inst check; rc_ck=$?
   && ok "W11 check detects non-executable fk-compact-hook.sh" \
   || bad "W11 hook mode check rc=$rc ck=$rc_ck out=$(cat "$t/out")"
 
+# W11-10: backup / --backup-only creates full fsynced rollback bundle (.tar, .sha256, .paths, .owned-before, .hooks, .symlinks),
+# passes rollback-check, prints backup= and sha256=, and leaves target untouched.
+rm -rf "$t/dstbk" "$t/bkbk" "$t/csk-bk" "$t/hbk"
+mkdir -p "$t/csk-bk" "$t/hbk"
+printf '{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"herdr stop"}]}]}}\n' > "$t/hbk/settings.json"
+cp -p "$t/hbk/settings.json" "$t/hbk-orig.json"
+AP_CONTENT_DST=$t/dstbk AP_CONTENT_BACKUP_DIR=$t/bkbk \
+  AP_CODEX_SKILLS_DIR=$t/csk-bk AP_CLAUDE_SETTINGS_FILES="$t/hbk/settings.json" \
+  inst install "$c_hk"; rc=$?
+cp -p "$t/hbk/settings.json" "$t/hbk-orig.json"
+dstbk_before=$(tree "$t/dstbk")
+echo "new-after-backup" > content/AGENTS.md; c_bk=$(commit bk-target)
+AP_CONTENT_DST=$t/dstbk AP_CONTENT_BACKUP_DIR=$t/bkbk \
+  AP_CODEX_SKILLS_DIR=$t/csk-bk AP_CLAUDE_SETTINGS_FILES="$t/hbk/settings.json" \
+  inst backup "$c_bk"; rc_bk=$?
+tar_bk=$(sed -n 's/^backup=//p' "$t/out")
+sha_bk=$(sed -n 's/^sha256=//p' "$t/out")
+actual_sha_bk=$(sha256sum "$tar_bk" 2>/dev/null | awk '{print $1}')
+AP_CONTENT_DST=$absent inst rollback-check "$tar_bk"; rc_rbc=$?
+{ [ "$rc" -eq 0 ] && [ "$rc_bk" -eq 0 ] && [ "$rc_rbc" -eq 0 ] \
+  && [ -n "$tar_bk" ] && [ -f "$tar_bk" ] && [ -f "$tar_bk.sha256" ] \
+  && [ -f "$tar_bk.paths" ] && [ -f "$tar_bk.owned-before" ] \
+  && [ -f "$tar_bk.hooks" ] && [ -f "$tar_bk.hooks.sha256" ] \
+  && [ -f "$tar_bk.symlinks" ] && [ -f "$tar_bk.symlinks.sha256" ] \
+  && [ "$(stat -c '%a' "$t/bkbk")" = 700 ] \
+  && [ "$(stat -c '%a' "$tar_bk")" = 600 ] \
+  && [ "$(stat -c '%a' "$tar_bk.sha256")" = 600 ] \
+  && [ "$sha_bk" = "$actual_sha_bk" ] \
+  && [ "$(tree "$t/dstbk")" = "$dstbk_before" ] \
+  && cmp -s "$t/hbk/settings.json" "$t/hbk-orig.json"; } \
+  && ok "backup mode creates full fsynced 0600 bundle passing rollback-check with zero target mutation" \
+  || bad "backup mode rc=$rc/$rc_bk/$rc_rbc sha=$sha_bk/$actual_sha_bk err=$(cat "$t/err")"
+
 [ "$fails" -eq 0 ] && echo "test-install-content: PASS" || { echo "test-install-content: $fails FAILED"; exit 1; }

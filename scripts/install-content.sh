@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Install content/ of this repository as the shared instructions of the host, or put a kept copy back.
 #   scripts/install-content.sh install <commit>           from this checkout, which must be clean at <commit> on origin/main
+#   scripts/install-content.sh backup [<commit>]          create, fsync, and verify a pre-mutation rollback bundle without mutating target
 #   scripts/install-content.sh rollback <tarball>         a tarball this script wrote before an install
 #   scripts/install-content.sh rollback-check <tarball>   every check of rollback that does not read the target;
 #                                                         writes nothing; exit 0, or 2 with the line rollback prints
@@ -1242,7 +1243,101 @@ kept_copy_ok() {
   fi
 }
 
+fsync_path() {
+  local target=$1
+  python3 -I -B - "$target" <<'PY'
+import os, sys
+p = sys.argv[1]
+flags = os.O_RDONLY | (getattr(os, "O_DIRECTORY", 0) if os.path.isdir(p) else 0)
+fd = os.open(p, flags)
+try:
+    os.fsync(fd)
+finally:
+    os.close(fd)
+PY
+}
+
+fsync_backup_bundle() {
+  local tb=$1 f
+  for f in "$tb" "$tb.sha256" "$tb.paths" "$tb.owned-before" "$tb.hooks" "$tb.hooks.sha256" "$tb.symlinks" "$tb.symlinks.sha256"; do
+    if [ -f "$f" ] && [ ! -L "$f" ]; then
+      fsync_path "$f" || refuse "fsync failed for $f"
+    fi
+  done
+  fsync_path "$BK" || refuse "fsync failed for backup dir $BK"
+}
+
+prepare_backup_bundle() {
+  mkdir -p -- "$DST" "$BK"; chmod 0700 "$BK"
+  meta_stage=$BK/.meta-$stamp
+  rm -rf -- "$meta_stage"; mkdir -p -- "$meta_stage"
+  collect_hook_targets
+  hooks_active=0
+  if [ -d "$REPO/deploy/hooks" ] && [ "${#hook_targets[@]}" -gt 0 ]; then
+    hooks_active=1
+  fi
+  printf '2\n' > "$meta_stage/.backup-contract-version"
+  meta_members=(".backup-contract-version")
+  if [ "$hooks_active" -eq 1 ]; then
+    : > "$meta_stage/.backup-requires-hooks"
+    meta_members+=(".backup-requires-hooks")
+  fi
+  tarball=$BK/agents-before-$stamp.tar; have=()
+  for p in "${paths[@]:-}"; do [ -n "$p" ] || continue; there "$DST/$p" && have+=("$p"); done
+  if [ "${#paths[@]}" -gt 0 ]; then
+    printf '%s\n' "${paths[@]}" > "$tarball.paths"
+  else
+    : > "$tarball.paths"
+  fi
+  if [ "${#have[@]}" -gt 0 ]; then
+    tar -C "$DST" -cpf "$tarball" "${have[@]}" -C "$meta_stage" "${meta_members[@]}"
+  else
+    tar -C "$meta_stage" -cpf "$tarball" "${meta_members[@]}"
+  fi
+  tar -tf "$tarball" > /dev/null || refuse "the kept copy cannot be read back"
+  (cd "$BK" && sha256sum "$(basename "$tarball")" > "$tarball.sha256")
+  chmod 0600 -- "$tarball" "$tarball.sha256" "$tarball.paths"
+  [ -f "$DST/.content-paths" ] && { cp -p -- "$DST/.content-paths" "$tarball.owned-before"; chmod 0600 -- "$tarball.owned-before"; }
+  if [ "$hooks_active" -eq 1 ]; then
+    hooks_tool backup "$REPO/deploy/hooks" "$tarball.hooks" "${hook_targets[@]}"
+  fi
+  symlinks_tool backup "$tarball.symlinks" "$DST/skills/" "${skill_names[@]:-}" -- "${managed_skill_dirs[@]:-}"
+  fsync_backup_bundle "$tarball"
+  kept_copy_ok "$tarball"
+  tarball_sha256=$(awk '{print $1}' "$tarball.sha256")
+}
+
 case "${1:-}" in
+backup|--backup-only)
+  [ "$#" -le 2 ] || refuse "usage: backup [<commit>]"
+  SRC=$REPO/content
+  if [ "$#" -eq 2 ]; then
+    want=$2
+    [ "$(git -C "$REPO" rev-parse HEAD)" = "$want" ] || refuse "checkout is not at $want"
+    [ -z "$(git -C "$REPO" status --porcelain -- content)" ] || refuse "content/ has uncommitted changes"
+    if [ -d "$REPO/deploy/hooks" ]; then
+      [ -z "$(git -C "$REPO" status --porcelain -- deploy/hooks)" ] || refuse "deploy/hooks/ has uncommitted changes"
+    fi
+    git -C "$REPO" merge-base --is-ancestor "$want" origin/main || refuse "$want is not on origin/main"
+    (cd "$SRC" && sha256sum -c --quiet SHA256SUMS) || refuse "content/ does not match its SHA256SUMS"
+    mapfile -t new < <(paths_of "$SRC/SHA256SUMS")
+  else
+    new=()
+  fi
+  prev=(); [ -f "$DST/.content-paths" ] && mapfile -t prev < "$DST/.content-paths"
+  mapfile -t paths < <(printf '%s\n' "${new[@]:-}" "${prev[@]:-}" | grep . | sort -u)
+  for p in "${paths[@]:-}"; do [ -n "$p" ] || continue; owned_ok "$p" || refuse "unexpected owned path: $p"; done
+  collect_managed_skill_dirs
+  collect_skill_names "${paths[@]:-}"
+  preflight_skill_collisions
+  meta_stage=""
+  trap 'rm -rf -- "${meta_stage:-}"' EXIT
+  prepare_backup_bundle
+  rm -rf -- "$meta_stage"; meta_stage=""
+  trap - EXIT
+  echo "backup=$tarball"
+  echo "sha256=$tarball_sha256"
+  ;;
 install)
   [ "$#" -eq 2 ] || refuse "usage: install <commit>"
   want=$2; SRC=$REPO/content
@@ -1266,33 +1361,7 @@ install)
   trap 'rm -rf -- "$stage" "$meta_stage"' EXIT
   for p in "${new[@]}"; do cp -a -- "$SRC/$p" "$stage/$p"; done
   (cd "$stage" && sha256sum -c --quiet "$SRC/SHA256SUMS") || refuse "the staged copy does not match"
-  collect_hook_targets
-  hooks_active=0
-  if [ -d "$REPO/deploy/hooks" ] && [ "${#hook_targets[@]}" -gt 0 ]; then
-    hooks_active=1
-  fi
-  printf '2\n' > "$meta_stage/.backup-contract-version"
-  meta_members=(".backup-contract-version")
-  if [ "$hooks_active" -eq 1 ]; then
-    : > "$meta_stage/.backup-requires-hooks"
-    meta_members+=(".backup-requires-hooks")
-  fi
-  tarball=$BK/agents-before-$stamp.tar; have=()
-  for p in "${paths[@]}"; do there "$DST/$p" && have+=("$p"); done
-  printf '%s\n' "${paths[@]}" > "$tarball.paths"
-  if [ "${#have[@]}" -gt 0 ]; then
-    tar -C "$DST" -cpf "$tarball" "${have[@]}" -C "$meta_stage" "${meta_members[@]}"
-  else
-    tar -C "$meta_stage" -cpf "$tarball" "${meta_members[@]}"
-  fi
-  tar -tf "$tarball" > /dev/null || refuse "the kept copy cannot be read back"
-  (cd "$BK" && sha256sum "$(basename "$tarball")" > "$tarball.sha256")
-  chmod 0600 -- "$tarball" "$tarball.sha256" "$tarball.paths"
-  [ -f "$DST/.content-paths" ] && { cp -p -- "$DST/.content-paths" "$tarball.owned-before"; chmod 0600 -- "$tarball.owned-before"; }
-  if [ "$hooks_active" -eq 1 ]; then
-    hooks_tool backup "$REPO/deploy/hooks" "$tarball.hooks" "${hook_targets[@]}"
-  fi
-  symlinks_tool backup "$tarball.symlinks" "$DST/skills/" "${skill_names[@]:-}" -- "${managed_skill_dirs[@]:-}"
+  prepare_backup_bundle
 
   rollback_install() {
     symlinks_tool restore "$tarball.symlinks" || true
@@ -1502,5 +1571,5 @@ check)
   fi
   exit 1
   ;;
-*) echo "usage: $0 (install <commit>|rollback <tarball>|rollback-check <tarball>|restore-symlinks <json>|verify-symlinks <json>|check)" >&2; exit 2 ;;
+*) echo "usage: $0 (install <commit>|backup [<commit>]|rollback <tarball>|rollback-check <tarball>|restore-symlinks <json>|verify-symlinks <json>|check)" >&2; exit 2 ;;
 esac

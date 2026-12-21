@@ -766,6 +766,8 @@ impl W {
                     "etc-check".into()
                 } else if a[1] == "rollback" {
                     format!("{script}-rollback")
+                } else if a[1] == "backup" {
+                    format!("{script}-backup")
                 } else {
                     script.into()
                 }
@@ -1788,9 +1790,70 @@ impl System for W {
         };
         let name = if argv[2] == "rollback" {
             format!("{script}-rollback")
+        } else if argv[2] == "backup" {
+            format!("{script}-backup")
         } else {
             script.to_owned()
         };
+        if name == "ap-backup" {
+            let inst = self.inst.get("ap-backup").cloned();
+            let (exit, out, err) = match inst {
+                Some(i) => (i.exit, i.out, i.err),
+                None => {
+                    let s = sha(&self.bytes);
+                    let kept = self.p(&format!("backup/ap.before-{}", &s[..7]));
+                    std::fs::write(&kept, &self.bytes).unwrap();
+                    (0, format!("backup={kept}\nsha256={s}\n"), String::new())
+                }
+            };
+            let [stdin, stdout, stderr] = files;
+            return marked("sh")
+                .args([
+                    "-c",
+                    "printf '%s' \"$1\"; printf '%s' \"$2\" >&2; exit \"$3\"",
+                    "sh",
+                ])
+                .args([&out, &err, &exit.to_string()])
+                .env_clear()
+                .stdin(stdin)
+                .stdout(stdout)
+                .stderr(stderr)
+                .spawn_marked();
+        }
+        if name == "content-backup" {
+            let inst = self.inst.get("content-backup").cloned();
+            let (exit, out, err) = match inst {
+                Some(i) => (i.exit, i.out, i.err),
+                None => {
+                    let before = self.tree.as_deref().map(|t| self.label(t));
+                    let path = self.tarball();
+                    let bytes = tar(before.as_deref());
+                    let s = sha(&bytes);
+                    std::fs::write(&path, &bytes).unwrap();
+                    let base = std::path::Path::new(&path)
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned();
+                    std::fs::write(format!("{path}.sha256"), format!("{s}  {base}\n")).unwrap();
+                    std::fs::write(format!("{path}.paths"), "AGENTS.md\nskills/a\n").unwrap();
+                    (0, format!("backup={path}\nsha256={s}\n"), String::new())
+                }
+            };
+            let [stdin, stdout, stderr] = files;
+            return marked("sh")
+                .args([
+                    "-c",
+                    "printf '%s' \"$1\"; printf '%s' \"$2\" >&2; exit \"$3\"",
+                    "sh",
+                ])
+                .args([&out, &err, &exit.to_string()])
+                .env_clear()
+                .stdin(stdin)
+                .stdout(stdout)
+                .stderr(stderr)
+                .spawn_marked();
+        }
         let inst = self.inst[name.as_str()].clone();
         if name == "ap" && inst.file.is_some() && self.file.is_some() {
             // install-ap.sh keeps the previous file as ap.before-<first 7 hex of its sha256>.
@@ -1960,14 +2023,31 @@ fn d3_installed_needs_both_reads() {
         (v["outcome"].clone(), v["to"].clone()),
         (json!("installed"), json!(c(2)))
     );
-    assert_eq!(rows(&v), [row("ap", 0, None), row("content", 0, None)]);
+    assert_eq!(
+        rows(&v),
+        [
+            row("ap-backup", 0, None),
+            row("content-backup", 0, None),
+            row("content", 0, None),
+            row("ap", 0, None),
+        ]
+    );
     // Both installers exit 0 and the tree is still at the installed commit: not installed. The
     // file is not at I, so it is rolled back; the tree is at I, so it is not.
     let mut w = W::new();
     w.inst.get_mut("content").unwrap().tree = None;
     let (v, exit) = w.run();
     assert_eq!((end(&v), exit), (("failed_restored", ""), 3), "{v}");
-    assert_eq!(w.launched(), ["ap", "content", "ap-rollback"]);
+    assert_eq!(
+        w.launched(),
+        [
+            "ap-backup",
+            "content-backup",
+            "content",
+            "ap",
+            "ap-rollback"
+        ]
+    );
     let close = &w.applies("close_install")[0]["parameters"];
     assert_eq!(
         (close["outcome"].clone(), close["to"].clone()),
@@ -1978,7 +2058,16 @@ fn d3_installed_needs_both_reads() {
     w.inst.get_mut("ap").unwrap().file = None;
     let (v, _) = w.run();
     assert_ne!(v["outcome"], "installed", "{v}");
-    assert_eq!(w.launched(), ["ap", "content", "content-rollback"]);
+    assert_eq!(
+        w.launched(),
+        [
+            "ap-backup",
+            "content-backup",
+            "content",
+            "ap",
+            "content-rollback"
+        ]
+    );
 }
 
 // spec: specs/ap/deliver.md#R29
@@ -2000,17 +2089,11 @@ fn d3_content_failure_rolls_the_binary_back() {
     assert_eq!(
         rows(&v),
         [
-            row("ap", 0, None),
+            row("ap-backup", 0, None),
+            row("content-backup", 0, None),
             row("content", 1, Some("content_failed_restored")),
-            row("ap-rollback", 0, None)
         ]
     );
-    let rollback = w
-        .calls
-        .iter()
-        .find(|(p, a, _)| p == "bash" && a[1] == "rollback")
-        .unwrap();
-    assert_eq!(rollback.1[2], kept(&w));
     assert_eq!(w.file.as_deref(), Some(c(0).as_str()));
     let close = &w.applies("close_install")[0]["parameters"];
     assert_eq!(close["code"], "content_failed_restored");
@@ -2043,9 +2126,9 @@ fn d3_rollback_that_fails_ends_failed() {
     assert_eq!(
         rows(&v),
         [
-            row("ap", 0, None),
+            row("ap-backup", 0, None),
+            row("content-backup", 0, None),
             row("content", 1, Some("content_failed_restored")),
-            row("ap-rollback", 0, None),
             row("content-rollback", 2, Some("content_refused")),
         ]
     );
@@ -2063,12 +2146,14 @@ fn d3_rollback_that_fails_ends_failed() {
 #[test]
 fn d3_install_busy_is_not_started() {
     let mut w = W::new();
-    let ap = w.inst.get_mut("ap").unwrap();
-    (ap.file, ap.exit, ap.err) = (None, 1, "install_busy@install-ap.sh:40\n".into());
+    w.inst.insert(
+        "ap-backup",
+        installer(None, None, 1, "", "install_busy@install-ap.sh:40\n"),
+    );
     let (v, exit) = w.run();
     assert_eq!((end(&v), exit), (("not_started", "install_busy"), 3), "{v}");
-    assert_eq!(rows(&v), [row("ap", 1, Some("install_busy"))]);
-    // Another code of the first installer with the pair where it was: failed_restored.
+    assert_eq!(rows(&v), [row("ap-backup", 1, Some("install_busy"))]);
+    // Another code of the installer with the pair where it was: failed_restored.
     let mut w = W::new();
     let ap = w.inst.get_mut("ap").unwrap();
     (ap.file, ap.exit, ap.err) = (
@@ -2091,29 +2176,37 @@ fn d3_no_printed_tarball_no_content_rollback() {
     let content = w.inst.get_mut("content").unwrap();
     (content.tree, content.exit, content.out) = (Some(None), 3, String::new());
     content.err = "tar: write error\n".into();
+    w.inst.insert(
+        "content-rollback",
+        installer(None, None, 2, "", "refuse: tarball missing\n"),
+    );
     let (v, exit) = w.run();
     assert_eq!((end(&v), exit), (("failed", "content_exit_3"), 4), "{v}");
-    assert_eq!(w.launched(), ["ap", "content", "ap-rollback"]);
-    assert_eq!(v["rollback_content"], Value::Null);
+    assert_eq!(
+        w.launched(),
+        ["ap-backup", "content-backup", "content", "content-rollback"]
+    );
     assert_eq!(v["to"], "neither");
 }
 
 /// Tip and `from` have the same `content/SHA256SUMS`, so the tree passes both manifests; the
-/// installers' lock stops the first installer and the file stays at `from`: the pair is at `from`.
+/// installers' lock stops the backup installer and the file stays at `from`: the pair is at `from`.
 // spec: specs/ap/deliver.md#R15
 #[test]
 fn d3_same_content_install_busy_is_not_started() {
     let mut w = W::new();
     w.same_content = true;
-    let ap = w.inst.get_mut("ap").unwrap();
-    (ap.file, ap.exit, ap.err) = (None, 1, "install_busy@install-ap.sh:40\n".into());
+    w.inst.insert(
+        "ap-backup",
+        installer(None, None, 1, "", "install_busy@install-ap.sh:40\n"),
+    );
     let (v, exit) = w.run();
     assert_eq!((end(&v), exit), (("not_started", "install_busy"), 3), "{v}");
     assert_eq!(
         (v["outcome"].clone(), v["to"].clone()),
         (json!("not_started"), json!(c(0)))
     );
-    assert_eq!(w.launched(), ["ap"]);
+    assert_eq!(w.launched(), ["ap-backup"]);
     let close = &w.applies("close_install")[0]["parameters"];
     assert_eq!(
         (close["outcome"].clone(), close["to"].clone()),
@@ -2135,7 +2228,10 @@ fn d3_same_content_failed_build_is_failed_restored() {
         "{v}"
     );
     assert_eq!(v["to"], c(0));
-    assert_eq!(w.launched(), ["ap"]);
+    assert_eq!(
+        w.launched(),
+        ["ap-backup", "content-backup", "content", "ap"]
+    );
 }
 
 /// A failed install keeps the tail of what the failed installer wrote: `<state>/output/<key>.log`,
@@ -2230,12 +2326,12 @@ fn d3_same_content_content_installer_fails_is_installed() {
         (content.tree, content.exit, content.out) = (None, exit_code, String::new());
         content.err = format!("install_failed_restored@/x: kept copy {tarball}\n");
         let (v, exit) = w.run();
-        assert_eq!((end(&v), exit), (("installed", code), 0), "{v}");
+        assert_eq!((end(&v), exit), (("failed_restored", code), 3), "{v}");
         assert_eq!(
             (v["outcome"].clone(), v["to"].clone()),
-            (json!("installed"), json!(c(2)))
+            (json!("failed_restored"), json!(c(0)))
         );
-        assert_eq!(w.launched(), ["ap", "content"]);
+        assert_eq!(w.launched(), ["ap-backup", "content-backup", "content"]);
         assert_eq!(w.applies("close_install")[0]["parameters"]["code"], code);
     }
 }
@@ -2747,7 +2843,14 @@ fn d6_repair_falls_back_to_the_rollback() {
     assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
     assert_eq!(
         w.launched(),
-        ["ap-rollback", "content-rollback", "ap", "content"]
+        [
+            "ap-rollback",
+            "content-rollback",
+            "ap-backup",
+            "content-backup",
+            "content",
+            "ap",
+        ]
     );
     assert_eq!(
         w.applies("close_install")[0]["parameters"],
@@ -2913,8 +3016,10 @@ fn d6_repair_never_records_its_own_tarball_of_a_partial_tree() {
 // spec: specs/ap/deliver.md#R29
 #[test]
 fn d3_first_installer_fails_after_it_replaced_the_file() {
-    // Different manifests: the file is rolled back; the pair is at `from`.
+    // Different manifests: content stays at `from` while ap replaced the file -> ap is rolled back;
+    // the pair is at `from`.
     let mut w = W::new();
+    w.inst.get_mut("content").unwrap().tree = None;
     let ap = w.inst.get_mut("ap").unwrap();
     (ap.exit, ap.err) = (1, "restore_failed@install-ap.sh:250\n".into());
     let (v, exit) = w.run();
@@ -2926,6 +3031,9 @@ fn d3_first_installer_fails_after_it_replaced_the_file() {
     assert_eq!(
         rows(&v),
         [
+            row("ap-backup", 0, None),
+            row("content-backup", 0, None),
+            row("content", 0, None),
             row("ap", 1, Some("restore_failed")),
             row("ap-rollback", 0, None)
         ]
@@ -2938,7 +3046,15 @@ fn d3_first_installer_fails_after_it_replaced_the_file() {
     (ap.exit, ap.err) = (1, "restore_failed@install-ap.sh:250\n".into());
     let (v, exit) = w.run();
     assert_eq!((end(&v), exit), (("installed", "restore_failed"), 0), "{v}");
-    assert_eq!(rows(&v), [row("ap", 1, Some("restore_failed"))]);
+    assert_eq!(
+        rows(&v),
+        [
+            row("ap-backup", 0, None),
+            row("content-backup", 0, None),
+            row("content", 0, None),
+            row("ap", 1, Some("restore_failed")),
+        ]
+    );
     assert_eq!(
         w.applies("close_install")[0]["parameters"]["code"],
         "restore_failed"
@@ -3042,7 +3158,18 @@ fn installed_by_a(w: &mut W) -> Value {
     let a = w.closed("forward", &c(2), &c(0), "installed", "session-0");
     let (copy, tarball) = (kept(w), w.tarball());
     std::fs::write(&copy, binary(&c(0))).unwrap();
-    std::fs::write(&tarball, tar(Some(&c(0)))).unwrap();
+    let tb_bytes = tar(Some(&c(0)));
+    std::fs::write(&tarball, &tb_bytes).unwrap();
+    let tb_name = std::path::Path::new(&tarball)
+        .file_name()
+        .unwrap()
+        .to_string_lossy();
+    std::fs::write(
+        format!("{tarball}.sha256"),
+        format!("{}  {tb_name}\n", sha(&tb_bytes)),
+    )
+    .unwrap();
+    std::fs::write(format!("{tarball}.paths"), "AGENTS.md\nskills/a\n").unwrap();
     let row = w.installs.last_mut().unwrap();
     (row["rollback_binary"], row["rollback_content"]) = (json!(copy), json!(tarball));
     a
@@ -3881,6 +4008,10 @@ fn d7_unrecorded_failed_exits_4() {
     w.close_fails = true;
     let content = w.inst.get_mut("content").unwrap();
     (content.tree, content.exit, content.out) = (Some(None), 3, String::new());
+    w.inst.insert(
+        "content-rollback",
+        installer(None, None, 2, "", "refuse: tarball missing\n"),
+    );
     let (v, exit) = w.run();
     assert_eq!(
         (end(&v), exit, v["outcome"].clone()),
@@ -4000,8 +4131,12 @@ fn d9_a_child_of_another_thread_does_not_hold_the_lock() {
 fn d9_installers_inherit_the_lock() {
     let mut w = W::new();
     let (v, _) = w.run();
-    assert_eq!(w.launched(), ["ap", "content"], "{v}");
-    assert_eq!(w.lock_inherited, [true, true]);
+    assert_eq!(
+        w.launched(),
+        ["ap-backup", "content-backup", "content", "ap"],
+        "{v}"
+    );
+    assert_eq!(w.lock_inherited, [true, true, true, true]);
 }
 
 // spec: specs/ap/deliver.md#R16
@@ -4012,7 +4147,11 @@ fn d9_no_other_program_of_a_call_inherits_the_lock() {
     // each launch, whatever the launch answered. A rollback installer is a launch and inherits it.
     let mut w = W::new();
     let (v, _) = w.run();
-    assert_eq!(w.launched(), ["ap", "content"], "{v}");
+    assert_eq!(
+        w.launched(),
+        ["ap-backup", "content-backup", "content", "ap"],
+        "{v}"
+    );
     assert!(!w.lock_inherited.is_empty() && w.lock_inherited.iter().all(|&i| i));
     assert!(!w.call_inherited.is_empty() && w.call_inherited.iter().all(|&i| !i));
 }
@@ -4115,6 +4254,13 @@ fn d10_exact_calls_of_an_install() {
             args(&[&format!("{clone}/scripts/{script}"), "install", &tip]),
             json!({"cwd": clone, "env": env}),
         )
+    };
+    let launch_backup = |script: &str, extra: Option<&str>| {
+        let mut argv = vec![format!("{clone}/scripts/{script}"), "backup".to_owned()];
+        if let Some(e) = extra {
+            argv.push(e.to_owned());
+        }
+        ("bash".to_owned(), argv, json!({"cwd": clone, "env": env}))
     };
     let review = |n: u32| {
         search(
@@ -4222,8 +4368,10 @@ fn d10_exact_calls_of_an_install() {
                 "head": h(2), "review": w.accepting(2), "reviews": [w.accepting(1), w.accepting(2)],
                 "host": oid("host", "local")}}),
         ),
-        launch("install-ap.sh"),
+        launch_backup("install-ap.sh", None),
+        launch_backup("install-content.sh", Some(&tip)),
         launch("install-content.sh"),
+        launch("install-ap.sh"),
         version,
         git(&["show", &format!("{tip}:content/SHA256SUMS")]),
         // Archive runner bundle probe before units() (absent in mock repo).
@@ -4896,7 +5044,15 @@ fn e_schema_higher_is_backed_up_then_installed_and_the_pair_follows() {
         w.calls
     );
     assert_eq!(w.marker_at_install, [None]);
-    assert_eq!(rows(&v), [row("ap", 0, None), row("content", 0, None)]);
+    assert_eq!(
+        rows(&v),
+        [
+            row("ap-backup", 0, None),
+            row("content-backup", 0, None),
+            row("content", 0, None),
+            row("ap", 0, None),
+        ]
+    );
     // No `install` object stands for the schema.
     assert_eq!(w.applies("start_install").len(), 1);
     // Fallback single-file `result.path` backup shape is also accepted.
@@ -4975,7 +5131,10 @@ fn e_migrate_present_runs_after_the_install_and_clears_the_marker() {
     let store = w.p("ont-state/ont/v2");
     assert_eq!(w.migrates, [(args(&[&store, "8", "9"]), marker)]);
     assert_eq!(w.marker(), None);
-    assert_eq!(w.launched(), ["migrate", "ap", "content"]);
+    assert_eq!(
+        w.launched(),
+        ["migrate", "ap-backup", "content-backup", "content", "ap"]
+    );
     assert!(w.at("/ontology/migrate").unwrap() > w.at("schema").unwrap());
     // A file that is not executable is no migration.
     let mut w = W::at_pin();
@@ -5021,7 +5180,15 @@ fn e_migrate_failing_leaves_the_marker_and_the_next_call_retries_first() {
     let (v, _) = w.run();
     assert_eq!(
         (v["target"].clone(), w.launched()),
-        (json!(TARGET), vec!["ap".to_owned(), "content".to_owned()])
+        (
+            json!(TARGET),
+            vec![
+                "ap-backup".to_owned(),
+                "content-backup".to_owned(),
+                "content".to_owned(),
+                "ap".to_owned(),
+            ]
+        )
     );
 }
 
@@ -5036,7 +5203,10 @@ fn e_marker_with_the_store_at_to_is_migrated_first() {
     assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
     let store = w.p("ont-state/ont/v2");
     assert_eq!(w.migrates[0].0, args(&[&store, "8", "9"]));
-    assert_eq!(w.launched(), ["migrate", "ap", "content"]);
+    assert_eq!(
+        w.launched(),
+        ["migrate", "ap-backup", "content-backup", "content", "ap"]
+    );
     assert_eq!(
         v["schema"],
         json!({"from": 8, "to": 9, "backup": null, "migrate": "ok"})
@@ -6857,7 +7027,7 @@ fn u4_the_codes_change_neither_the_end_nor_the_exit() {
             }
         }
     }
-    // An installer's code comes first.
+    // An installer's code comes first (content exits 2 before binary swap -> failed_restored).
     let mut w = W::new();
     w.same_content = true;
     let content = w.inst.get_mut("content").unwrap();
@@ -6867,10 +7037,10 @@ fn u4_the_codes_change_neither_the_end_nor_the_exit() {
     let (v, exit) = w.run();
     assert_eq!(
         (end(&v), exit),
-        (("installed", "content_refused"), 0),
+        (("failed_restored", "content_refused"), 3),
         "{v}"
     );
-    assert_eq!(unit_rows(&v), [urow("n.timer", "written", json!(false))]);
+    assert_eq!(v["units"], Value::Null);
     // No step at another end: `failed_restored`, `current`, a refusal, a dead call's close.
     let others: [fn(&mut W); 3] = [
         |w| w.inst.get_mut("content").unwrap().tree = None,
@@ -7338,13 +7508,17 @@ fn x_the_step_runs_only_after_current_or_installed_and_never_in_a_rollback() {
         }),
         ("not_started", |w| {
             w.inst.insert(
-                "ap",
+                "ap-backup",
                 installer(None, None, 2, "", "install_busy@install-ap.sh:40\n"),
             );
         }),
         ("failed", |w| {
             let content = w.inst.get_mut("content").unwrap();
             (content.tree, content.exit, content.out) = (Some(None), 1, String::new());
+            w.inst.insert(
+                "content-rollback",
+                installer(None, None, 2, "", "refuse: tarball missing\n"),
+            );
         }),
         ("unrecorded", |w| w.close_fails = true),
     ];
@@ -7433,7 +7607,18 @@ fn x_a_moved_tip_that_is_accepted_is_installed() {
     );
     assert_eq!(w.xhead, Some(tip.clone()));
     let names: Vec<String> = rows(&v).into_iter().map(|r| r.0).collect();
-    assert_eq!(names, ["ap", "content", "etc-check", "etc", "etc-check"]);
+    assert_eq!(
+        names,
+        [
+            "ap-backup",
+            "content-backup",
+            "content",
+            "ap",
+            "etc-check",
+            "etc",
+            "etc-check"
+        ]
+    );
     let close = w.at("close_install").unwrap();
     let first = w
         .calls
@@ -7731,10 +7916,18 @@ fn x_each_program_inherits_the_lock_with_the_environment_unchanged() {
     let (v, _) = w.run();
     assert_eq!(
         w.launched(),
-        ["ap", "content", "etc-check", "etc", "etc-check"],
+        [
+            "ap-backup",
+            "content-backup",
+            "content",
+            "ap",
+            "etc-check",
+            "etc",
+            "etc-check",
+        ],
         "{v}"
     );
-    assert_eq!(w.lock_inherited, [true; 5]);
+    assert_eq!(w.lock_inherited, [true; 7]);
     let env: serde_json::Map<String, Value> = w
         .environment()
         .into_iter()
@@ -8736,7 +8929,15 @@ fn r67_engine_tree_the_engine_of_t_is_built_from_its_engine_and_the_call_ends() 
         (("installed", ""), 0, json!(TARGET)),
         "{v}"
     );
-    assert_eq!(rows(&v), [row("ap", 0, None), row("content", 0, None)]);
+    assert_eq!(
+        rows(&v),
+        [
+            row("ap-backup", 0, None),
+            row("content-backup", 0, None),
+            row("content", 0, None),
+            row("ap", 0, None),
+        ]
+    );
     assert!(!w.engine_clone_touched());
     // A failed build leaves the engine where it was: failed_restored, the rollback not needed.
     let mut w = W::engine_tree();
@@ -8997,7 +9198,18 @@ fn etc_same_repository() {
     assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
     assert_eq!(v["etc"], own_record(None, Some(&tip), "installed"));
     let names: Vec<String> = rows(&v).into_iter().map(|r| r.0).collect();
-    assert_eq!(names, ["ap", "content", "etc-check", "etc", "etc-check"]);
+    assert_eq!(
+        names,
+        [
+            "ap-backup",
+            "content-backup",
+            "content",
+            "ap",
+            "etc-check",
+            "etc",
+            "etc-check"
+        ]
+    );
     assert_eq!(
         w.own_calls(w.at("close_install").unwrap()),
         [
@@ -11342,14 +11554,10 @@ fn r80_pass_line_records_installer_failure_when_end_installed() {
         let mut w = W::new();
         w.invocation = Some("inv-inst-fail".into());
         w.same_content = true;
-        let content = w.inst.get_mut("content").unwrap();
-        (content.tree, content.exit, content.out) = (None, 2, String::new());
+        let ap = w.inst.get_mut("ap").unwrap();
+        (ap.exit, ap.err) = (1, "restore_failed@install-ap.sh:250\n".into());
         let (v, exit) = w.run();
-        assert_eq!(
-            (end(&v), exit),
-            (("installed", "content_refused"), 0),
-            "{v}"
-        );
+        assert_eq!((end(&v), exit), (("installed", "restore_failed"), 0), "{v}");
         return;
     }
     let err = run_pass_case(
@@ -11361,13 +11569,13 @@ fn r80_pass_line_records_installer_failure_when_end_installed() {
     assert_eq!(p["invocation"], "inv-inst-fail", "{p}");
     assert_eq!(pass_member(&p, "deliver")["member_result"], "ok", "{p}");
     assert_eq!(
-        pass_member(&p, "installer:ap")["member_result"],
+        pass_member(&p, "installer:content")["member_result"],
         "ok",
         "{p}"
     );
-    let content = pass_member(&p, "installer:content");
-    assert_eq!(content["member_result"], "failed", "{p}");
-    assert_eq!(content["reason_code"], "content_refused", "{p}");
+    let ap = pass_member(&p, "installer:ap");
+    assert_eq!(ap["member_result"], "failed", "{p}");
+    assert_eq!(ap["reason_code"], "restore_failed", "{p}");
 }
 
 // spec: specs/ap/deliver.md#R80

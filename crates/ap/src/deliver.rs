@@ -29,6 +29,8 @@ const DEFAULT_CI_APP_ID: u64 = 15368;
 const TARGET: &str = "/usr/local/bin/ap";
 const ENGINE: &str = "/usr/local/bin/ont";
 const MARKER: &str = "migrate.pending";
+/// Atomic deploy-state marker tracking the 5-window rollout/recovery state machine under `<state>`.
+const DEPLOY_STATE: &str = "deploy-state.json";
 /// The last `etc.tip` a same-repository call recorded, under `<state>` (R72).
 const ETC_TIP: &str = "etc.tip";
 const SCHEMA: &str = "ontology/work.schema.json";
@@ -214,11 +216,13 @@ struct Call<'a> {
     ci_override_word: Option<Value>,
 }
 /// What one installer did: its exit (128 plus the signal for a signal), its code, and for the
-/// content installer the tarball it printed.
+/// content/backup installers the backup path and SHA-256 they printed.
 struct Ran {
     exit: Option<i32>,
     code: Value,
     tarball: Option<String>,
+    backup_path: Option<String>,
+    backup_sha256: Option<String>,
 }
 
 fn hex40(s: &str) -> bool {
@@ -370,7 +374,9 @@ fn check(r: &Value) -> Result<(), String> {
     fn named_by(v: &Value, part: impl Fn(&str) -> bool) -> Option<(&str, &str)> {
         let name = v.as_str().filter(|v| !v.is_empty() && v.len() <= 200);
         name.and_then(|v| v.split_once('/')).filter(|(o, n)| {
-            part(o) && part(n) && ![".", "..", "target", "last.json", ETC_TIP].contains(n)
+            part(o)
+                && part(n)
+                && ![".", "..", "target", "last.json", ETC_TIP, DEPLOY_STATE].contains(n)
         })
     }
     let url_of = |v: &Value| {
@@ -1203,9 +1209,24 @@ fn installer(s: &mut impl System, c: &mut Call, name: &str, words: &[&str]) -> R
             .find_map(|l| l.split_once(marker).map(|(_, p)| p.trim().to_owned()));
         path.filter(|p| p.starts_with('/'))
     };
+    let sha_after = |text: &str, marker: &str| {
+        let sha = text
+            .lines()
+            .rev()
+            .find_map(|l| l.split_once(marker).map(|(_, p)| p.trim().to_owned()));
+        sha.filter(|v| hex64(v))
+    };
     let tarball = match (name, exit) {
         ("content", Some(0)) => after(&out, "backup="),
         ("content", Some(1)) => after(&err, "kept copy "),
+        _ => None,
+    };
+    let backup_path = match (name, exit) {
+        ("ap-backup" | "content-backup", Some(0)) => after(&out, "backup="),
+        _ => None,
+    };
+    let backup_sha256 = match (name, exit) {
+        ("ap-backup" | "content-backup", Some(0)) => sha_after(&out, "sha256="),
         _ => None,
     };
     // A failed installer's output is kept for the attempt's file (R65); `etc-check` exits 1 to say
@@ -1223,8 +1244,527 @@ fn installer(s: &mut impl System, c: &mut Call, name: &str, words: &[&str]) -> R
         exit,
         code,
         tarball,
+        backup_path,
+        backup_sha256,
     }
 }
+/// Atomically write `<state>/deploy-state.json` (mode 0600, temp + fsync + rename + parent dir fsync).
+fn write_deploy_state(state_dir: &str, marker: &Value) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = Path::new(state_dir).join(DEPLOY_STATE);
+    let mut bytes = serde_json::to_vec_pretty(marker).map_err(std::io::Error::other)?;
+    bytes.push(b'\n');
+    let nanos = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let mut opened = None;
+    for n in 0..8 {
+        let tmp = Path::new(state_dir).join(format!(
+            ".{DEPLOY_STATE}.{}-{nanos}-{n}.tmp",
+            std::process::id()
+        ));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+        {
+            Ok(f) => {
+                opened = Some((tmp, f));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let (tmp, mut f) = opened.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "deploy-state tmp exhausted",
+        )
+    })?;
+    let res = (|| {
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, &path)?;
+        File::open(state_dir)?.sync_all()?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
+/// Read and validate `<state>/deploy-state.json` (schema == 1 and known state).
+fn read_deploy_state(state_dir: &str) -> Result<Option<Value>, ()> {
+    let path = Path::new(state_dir).join(DEPLOY_STATE);
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    let v: Value = serde_json::from_slice(&bytes).map_err(|_| ())?;
+    if !v.is_object() {
+        return Err(());
+    }
+    if v["schema"].as_u64() != Some(1) {
+        return Err(());
+    }
+    let state = v["state"].as_str().ok_or(())?;
+    if !matches!(
+        state,
+        "staging" | "committed" | "rolled_back" | "rollback_failed"
+    ) {
+        return Err(());
+    }
+    let from = v["from_commit"].as_str().ok_or(())?;
+    let target = v["target_commit"].as_str().ok_or(())?;
+    if !hex40(from) || !hex40(target) {
+        return Err(());
+    }
+    Ok(Some(v))
+}
+
+fn fsync_file_if_present(path: &Path) -> std::io::Result<()> {
+    match File::open(path) {
+        Ok(f) => f.sync_all(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Fsync swapped/restored binary + content files + all parent directories strictly before writing
+/// terminal `committed` / `rolled_back` state.
+fn fsync_pair_artifacts(s: &mut impl System, c: &Call, commit: &str) -> std::io::Result<()> {
+    let mut dirs = HashSet::<std::path::PathBuf>::new();
+    let bin = Path::new(&c.dir).join("ap");
+    if bin.exists() {
+        fsync_file_if_present(&bin)?;
+    }
+    let bin_dir = Path::new(&c.dir);
+    if bin_dir.is_dir() {
+        fsync_file_if_present(bin_dir)?;
+    }
+    let dst = Path::new(&c.dst);
+    if dst.is_dir() {
+        if let Some(sums) = manifest(s, c, commit) {
+            for line in sums.lines().filter(|l| !l.is_empty()) {
+                if let Some(rel) = line.get(66..) {
+                    let full = dst.join(rel);
+                    if full.exists() {
+                        fsync_file_if_present(&full)?;
+                    }
+                    let mut cur = full.parent();
+                    while let Some(p) = cur {
+                        if p.is_dir() {
+                            dirs.insert(p.to_path_buf());
+                        }
+                        if p == dst {
+                            break;
+                        }
+                        cur = p.parent();
+                    }
+                }
+            }
+        }
+        let owned = dst.join(".content-paths");
+        if owned.exists() {
+            fsync_file_if_present(&owned)?;
+        }
+        dirs.insert(dst.to_path_buf());
+    }
+    for dir in dirs {
+        fsync_file_if_present(&dir)?;
+    }
+    Ok(())
+}
+
+/// Verify an `ap` backup file exists inside `c.backup`, matches its expected 64-hex SHA-256,
+/// and matches its `ap.before-<7-hex>` filename prefix.
+fn verify_ap_backup(s: &impl System, c: &Call, path: &str, expected_sha: &str) -> bool {
+    if path.is_empty() || !hex64(expected_sha) {
+        return false;
+    }
+    let want = kept(c, expected_sha);
+    if path != want {
+        return false;
+    }
+    s.read(path).is_ok_and(|b| digest(&b) == expected_sha)
+}
+
+/// Verify a content backup bundle: readable tarball matching `expected_sha` (when provided),
+/// tar members pass `from` manifest, and `install-content.sh rollback-check` exits 0.
+fn verify_content_backup(
+    s: &mut impl System,
+    c: &Call,
+    from: &str,
+    path: &str,
+    expected_sha: Option<&str>,
+) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    let Ok(bytes) = s.read(path) else {
+        return false;
+    };
+    if let Some(sha) = expected_sha
+        && (!hex64(sha) || digest(&bytes) != sha)
+    {
+        return false;
+    }
+    let Some(files) = members(&bytes) else {
+        return false;
+    };
+    passes(s, c, from, |_, p| files.get(p).cloned()) && takes_back(s, c, path)
+}
+
+fn opt_str<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+    v.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
+}
+
+fn marker_request_id(a: Option<&Value>, install_id: &Value, target: &str) -> String {
+    if let Some(a) = a {
+        let kind = prop(a, "kind");
+        let commit = prop(a, "commit");
+        let attempt = field(a, "attempt");
+        if !kind.is_empty() && !commit.is_empty() && !attempt.is_null() {
+            return request_id(&kind, &commit, attempt);
+        }
+    }
+    if let Some(key) = install_id["native_key"].as_str() {
+        return key.strip_prefix("act-").unwrap_or(key).to_owned();
+    }
+    if let Some(s) = install_id.as_str() {
+        return s.to_owned();
+    }
+    format!("ap.{target}.1")
+}
+
+/// Window 1 cleanup: remove orphan backup temp files/dirs and (when `clean_tarballs` is true)
+/// incomplete content backup bundles left before `deploy-state.json` was written (never touching
+/// bundles referenced by `keep`).
+fn clean_orphan_backups(c: &Call, keep: &[&str], clean_tarballs: bool) {
+    if let Ok(entries) = std::fs::read_dir(&c.backup) {
+        for e in entries.flatten() {
+            let name = e.file_name();
+            let s = name.to_string_lossy();
+            if s.starts_with(".ap.backup.") {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(&c.bk) {
+        for e in entries.flatten() {
+            let name = e.file_name();
+            let s = name.to_string_lossy();
+            if s.starts_with(".meta-") {
+                let _ = std::fs::remove_dir_all(e.path());
+                continue;
+            }
+            if clean_tarballs && s.starts_with("agents-before-") && s.ends_with(".tar") {
+                let full = format!("{}/{s}", c.bk);
+                if keep.iter().any(|k| *k == full) {
+                    continue;
+                }
+                let sha_ok = Path::new(&format!("{full}.sha256")).is_file();
+                let paths_ok = Path::new(&format!("{full}.paths")).is_file();
+                if !sha_ok || !paths_ok {
+                    for suffix in [
+                        "",
+                        ".sha256",
+                        ".paths",
+                        ".owned-before",
+                        ".hooks",
+                        ".hooks.sha256",
+                        ".symlinks",
+                        ".symlinks.sha256",
+                    ] {
+                        let _ = std::fs::remove_file(format!("{full}{suffix}"));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Reconcile `<state>/deploy-state.json` across all 5 crash windows before any mutation:
+/// - W1: orphan backup temps / incomplete bundles -> clean & continue.
+/// - W2: `staging` & `!pair_at(&target)` -> verify bundle & restore content + binary -> W4.
+/// - W3: `staging` & `pair_at(&target)` -> fsync swapped artifacts -> `committed` (0 rollback) and idempotent `close_install`; OR terminal marker with store `install_id` still `running` closes idempotently with exact `to` and both rollback handles.
+/// - W4: rollback verification -> `rolled_back` (`failed_restored`, `from_commit`) or
+///   `rollback_failed` (`failed`, `"neither"`) halting further auto-rollouts.
+/// - W5: old marker-unaware `ap` downgrade -> reconcile stale `committed`/`rolled_back` marker
+///   against `pair_at(&from)` & `pair_at(&target)` (missing-marker running attempts pass to `dead()`).
+fn reconcile_deploy_state(
+    s: &mut impl System,
+    c: &mut Call,
+    running: &[Value],
+) -> Step<Option<Value>> {
+    let marker = match read_deploy_state(&c.state) {
+        Ok(Some(m)) => m,
+        Ok(None) => {
+            let clean_tarballs =
+                c.r.get("rollback").is_none() && !running.iter().any(is_local_host);
+            clean_orphan_backups(c, &[], clean_tarballs);
+            return Ok(None);
+        }
+        Err(()) => {
+            let path = Path::new(&c.state).join(DEPLOY_STATE);
+            return Err(No(
+                "deploy_state_unreadable",
+                json!({"path": path.to_string_lossy()}),
+            ));
+        }
+    };
+    let mut ds = marker.clone();
+    let state = marker["state"].as_str().unwrap_or_default();
+    let from = marker["from_commit"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let target = marker["target_commit"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let install_id = marker["install_id"].clone();
+    let ap_bk = opt_str(&marker, "ap_backup_path").map(str::to_owned);
+    let ap_sha = opt_str(&marker, "ap_backup_sha256").map(str::to_owned);
+    let cnt_bk = opt_str(&marker, "content_backup_path").map(str::to_owned);
+    let cnt_sha = opt_str(&marker, "content_backup_sha256").map(str::to_owned);
+    let rb_bin_rec = opt_str(&marker, "rollback_binary")
+        .map(str::to_owned)
+        .or_else(|| ap_bk.clone());
+    let rb_cnt_rec = opt_str(&marker, "rollback_content")
+        .map(str::to_owned)
+        .or_else(|| cnt_bk.clone());
+
+    let matched = running
+        .iter()
+        .find(|a| is_local_host(a) && !install_id.is_null() && a["id"] == install_id);
+    let req = marker_request_id(matched, &install_id, &target);
+
+    let send_close = |s: &mut _,
+                      c: &mut Call,
+                      outcome: &str,
+                      to: &str,
+                      code: Value,
+                      h: (&Option<String>, &Option<String>)|
+     -> Step<()> {
+        let mut p = json!({
+            "install": install_id,
+            "outcome": outcome,
+            "to": to,
+            "code": code,
+            "rollback_binary": h.0,
+            "rollback_content": h.1,
+        });
+        drop_nulls(&mut p);
+        apply(s, c, "close_install", format!("{req}.close"), p).map(|_| ())
+    };
+
+    match state {
+        "rollback_failed" => {
+            if matched.is_some() {
+                let _ = send_close(
+                    s,
+                    c,
+                    "failed",
+                    "neither",
+                    json!("rollback_failed"),
+                    (&rb_bin_rec, &rb_cnt_rec),
+                );
+                c.rec["closed"] = json!({"install": install_id, "outcome": "failed"});
+            }
+            Err(No(
+                "rollback_failed",
+                json!({"install": install_id, "from_commit": from, "target_commit": target}),
+            ))
+        }
+        "staging" => {
+            let file = version(s, c);
+            if pair_at(s, c, &file, &target) {
+                // W3a: staging & pair_at(&target) -> fsync swapped artifacts -> committed, 0 rollback.
+                if fsync_pair_artifacts(s, c, &target).is_err() {
+                    return Err(No("fsync_failed", json!({"stage": "reconcile_committed"})));
+                }
+                let bin_h = ap_bk
+                    .as_deref()
+                    .zip(ap_sha.as_deref())
+                    .filter(|(p, sha)| verify_ap_backup(s, c, p, sha))
+                    .map(|(p, _)| p.to_owned())
+                    .or_else(|| rb_bin_rec.clone());
+                let cnt_h = cnt_bk
+                    .as_deref()
+                    .filter(|p| verify_content_backup(s, c, &from, p, cnt_sha.as_deref()))
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        // Also respect tarballs invalidated before close; do not invent a bad handle.
+                        rb_cnt_rec.clone().filter(|p| {
+                            s.read(p).is_ok()
+                                && Path::new(&format!("{p}.sha256")).is_file()
+                                && Path::new(&format!("{p}.paths")).is_file()
+                        })
+                    });
+                ds["state"] = json!("committed");
+                ds["rollback_binary"] = json!(bin_h);
+                ds["rollback_content"] = json!(cnt_h);
+                if write_deploy_state(&c.state, &ds).is_err() {
+                    return Err(No(
+                        "deploy_state_write_failed",
+                        json!({"stage": "reconcile_committed"}),
+                    ));
+                }
+                if matched.is_some() {
+                    send_close(s, c, "installed", &target, Value::Null, (&bin_h, &cnt_h))
+                        .map_err(|_| No("attempt_running", json!({"install": install_id})))?;
+                    c.rec["closed"] = json!({"install": install_id, "outcome": "installed"});
+                    return Ok(Some(install_id));
+                }
+                Ok(None)
+            } else {
+                // W2 -> W4: staging & !pair_at(&target) -> verify bundle & restore content + binary.
+                if manifest(s, c, &target).is_none() && manifest(s, c, &from).is_none() {
+                    return Err(No("attempt_running", json!({"install": install_id})));
+                }
+                if !checkout(s, &c.clone, &target) && !checkout(s, &c.clone, &from) {
+                    return Err(No("attempt_running", json!({"install": install_id})));
+                }
+                let fallback_from_sha = matched.map(|a| prop(a, "from_sha256"));
+                let ap_sha_eff = ap_sha
+                    .as_deref()
+                    .or_else(|| fallback_from_sha.as_deref().filter(|s| hex64(s)));
+                let valid_bin = ap_bk
+                    .as_deref()
+                    .zip(ap_sha_eff)
+                    .filter(|(p, sha)| verify_ap_backup(s, c, p, sha))
+                    .map(|(p, _)| p.to_owned());
+                let valid_cnt = cnt_bk
+                    .as_deref()
+                    .filter(|p| verify_content_backup(s, c, &from, p, cnt_sha.as_deref()))
+                    .map(str::to_owned);
+                if let Some(t) = &valid_cnt
+                    && !tree_at(s, c, &from)
+                {
+                    let _ = installer(s, c, "content-rollback", &["rollback", t]);
+                }
+                if let Some(b) = &valid_bin
+                    && version(s, c).as_deref() != Some(from.as_str())
+                {
+                    let _ = installer(s, c, "ap-rollback", &["rollback", b]);
+                }
+                let after_file = version(s, c);
+                let out_bin = valid_bin.or(rb_bin_rec);
+                let out_cnt = valid_cnt.or(rb_cnt_rec);
+                if pair_at(s, c, &after_file, &from) {
+                    if fsync_pair_artifacts(s, c, &from).is_err() {
+                        return Err(No(
+                            "fsync_failed",
+                            json!({"stage": "reconcile_rolled_back"}),
+                        ));
+                    }
+                    ds["state"] = json!("rolled_back");
+                    ds["rollback_binary"] = json!(out_bin);
+                    ds["rollback_content"] = json!(out_cnt);
+                    if write_deploy_state(&c.state, &ds).is_err() {
+                        return Err(No(
+                            "deploy_state_write_failed",
+                            json!({"stage": "reconcile_rolled_back"}),
+                        ));
+                    }
+                    if matched.is_some() {
+                        send_close(
+                            s,
+                            c,
+                            "failed_restored",
+                            &from,
+                            json!("dead_call"),
+                            (&out_bin, &out_cnt),
+                        )
+                        .map_err(|_| No("attempt_running", json!({"install": install_id})))?;
+                        c.rec["closed"] =
+                            json!({"install": install_id, "outcome": "failed_restored"});
+                        return Ok(Some(install_id));
+                    }
+                    Ok(None)
+                } else {
+                    ds["state"] = json!("rollback_failed");
+                    ds["rollback_binary"] = json!(out_bin);
+                    ds["rollback_content"] = json!(out_cnt);
+                    let _ = write_deploy_state(&c.state, &ds);
+                    if matched.is_some() {
+                        let _ = send_close(
+                            s,
+                            c,
+                            "failed",
+                            "neither",
+                            json!("rollback_failed"),
+                            (&out_bin, &out_cnt),
+                        );
+                        c.rec["closed"] = json!({"install": install_id, "outcome": "failed"});
+                    }
+                    Err(No(
+                        "rollback_failed",
+                        json!({"install": install_id, "from_commit": from, "target_commit": target}),
+                    ))
+                }
+            }
+        }
+        "committed" | "rolled_back" => {
+            let mut keep = vec![];
+            if let Some(p) = &cnt_bk {
+                keep.push(p.as_str());
+            }
+            if let Some(p) = &rb_cnt_rec {
+                keep.push(p.as_str());
+            }
+            let clean_tarballs =
+                c.r.get("rollback").is_none() && !running.iter().any(is_local_host);
+            clean_orphan_backups(c, &keep, clean_tarballs);
+            if matched.is_some() {
+                // W3b: terminal marker with store install_id still running -> idempotent close_install.
+                let (outcome, to) = if state == "committed" {
+                    ("installed", target.as_str())
+                } else {
+                    ("failed_restored", from.as_str())
+                };
+                send_close(s, c, outcome, to, Value::Null, (&rb_bin_rec, &rb_cnt_rec))
+                    .map_err(|_| No("attempt_running", json!({"install": install_id})))?;
+                c.rec["closed"] = json!({"install": install_id, "outcome": outcome});
+                return Ok(Some(install_id));
+            }
+            // W5a: old marker-unaware ap downgrade -> reconcile stale marker against pair_at(&from) / pair_at(&target).
+            if manifest(s, c, &from).is_some() && manifest(s, c, &target).is_some() {
+                let file = version(s, c);
+                if state == "committed"
+                    && !pair_at(s, c, &file, &target)
+                    && pair_at(s, c, &file, &from)
+                {
+                    let _ = fsync_pair_artifacts(s, c, &from);
+                    ds["state"] = json!("rolled_back");
+                    let _ = write_deploy_state(&c.state, &ds);
+                } else if state == "rolled_back"
+                    && !pair_at(s, c, &file, &from)
+                    && pair_at(s, c, &file, &target)
+                {
+                    let _ = fsync_pair_artifacts(s, c, &target);
+                    ds["state"] = json!("committed");
+                    let _ = write_deploy_state(&c.state, &ds);
+                }
+            }
+            Ok(None)
+        }
+        _ => {
+            let path = Path::new(&c.state).join(DEPLOY_STATE);
+            Err(No(
+                "deploy_state_unreadable",
+                json!({"path": path.to_string_lossy()}),
+            ))
+        }
+    }
+}
+
 /// Steps 2 to 12 of README "Delivery"; a refusal ends the call, every other end is in the record.
 fn deliver(s: &mut impl System, c: &mut Call) -> Step<()> {
     let target = id("installed_artifact", TARGET);
@@ -1235,10 +1775,11 @@ fn deliver(s: &mut impl System, c: &mut Call) -> Step<()> {
         &[("target", target.clone()), ("status", json!("running"))],
     )?;
     let schema = answer["schema"]["work"]["version"].clone();
+    let handled_id = reconcile_deploy_state(s, c, &running)?;
     let started = |o: &&Value| prop(o, "started_at");
     if let Some(a) = running
         .iter()
-        .filter(|a| is_local_host(a))
+        .filter(|a| is_local_host(a) && handled_id.as_ref() != Some(&a["id"]))
         .max_by_key(started)
         && dead(s, c, a)?
     {
@@ -1683,22 +2224,198 @@ fn deliver_pair(
         p,
         attempt,
     )?;
-    // 9. The installers, then 10. the reads decide the outcome: is the pair at the tip, is it at
-    // `from`; each rollback on its own question.
-    let mut ran = vec![installer(s, c, "ap", &["install", &tip])];
-    if ran[0].exit == Some(0) {
-        ran.push(installer(s, c, "content", &["install", &tip]));
+    let started_at = stamp(s.wall());
+    let install_id = c.rec["install"].clone();
+    let request = format!("ap.{tip}.{attempt}");
+    // 9. 4-stage atomic rollout:
+    //    (a) Backup BEFORE any mutation: install-ap.sh backup (fsync + SHA-256 readback) and
+    //        install-content.sh backup (full bundle + fsync + SHA-256 + rollback-check).
+    let mut ran = vec![installer(s, c, "ap-backup", &["backup"])];
+    if ran[0].exit != Some(0) {
+        let file = version(s, c);
+        let at_from = pair_at(s, c, &file, &from);
+        let (outcome, to) = if at_from {
+            ("not_started", from.as_str())
+        } else {
+            ("failed", "neither")
+        };
+        let code = if ran[0].code.is_null() {
+            json!("ap_backup_failed")
+        } else {
+            ran[0].code.clone()
+        };
+        let p = json!({"install": install_id, "outcome": outcome, "to": to, "code": code});
+        let h = (kept_copy(s, c, &from_sha256), None);
+        close(s, c, &request, p, h);
+        c.rec["index"]["after"] = json!(index(s, c));
+        return Ok(());
     }
+    let ap_bk_path = ran[0].backup_path.clone();
+    let ap_bk_sha = ran[0].backup_sha256.clone();
+    let ap_bk_ok = match (&ap_bk_path, &ap_bk_sha) {
+        (Some(p), Some(sha)) if sha == &from_sha256 => verify_ap_backup(s, c, p, sha),
+        _ => false,
+    };
+    if !ap_bk_ok {
+        let p = json!({
+            "install": install_id,
+            "outcome": "not_started",
+            "to": from,
+            "code": "ap_backup_sha256_mismatch",
+        });
+        close(s, c, &request, p, (kept_copy(s, c, &from_sha256), None));
+        c.rec["index"]["after"] = json!(index(s, c));
+        return Ok(());
+    }
+    let ap_backup_path = ap_bk_path.unwrap_or_default();
+    let ap_backup_sha256 = ap_bk_sha.unwrap_or_default();
+
+    ran.push(installer(s, c, "content-backup", &["backup", &tip]));
+    if ran[1].exit != Some(0) {
+        let code = if ran[1].code.is_null() {
+            json!("content_backup_failed")
+        } else {
+            ran[1].code.clone()
+        };
+        let p = json!({"install": install_id, "outcome": "not_started", "to": from, "code": code});
+        close(s, c, &request, p, (Some(ap_backup_path), None));
+        c.rec["index"]["after"] = json!(index(s, c));
+        return Ok(());
+    }
+    let cnt_bk_path = ran[1].backup_path.clone();
+    let cnt_bk_sha = ran[1].backup_sha256.clone();
+    let cnt_sha_ok = match (&cnt_bk_path, &cnt_bk_sha) {
+        (Some(p), Some(sha)) => s.read(p).is_ok_and(|b| digest(&b) == *sha),
+        _ => false,
+    };
+    if !cnt_sha_ok {
+        let p = json!({
+            "install": install_id,
+            "outcome": "not_started",
+            "to": from,
+            "code": "content_backup_sha256_mismatch",
+        });
+        close(s, c, &request, p, (Some(ap_backup_path), None));
+        c.rec["index"]["after"] = json!(index(s, c));
+        return Ok(());
+    }
+    let content_backup_path = cnt_bk_path.unwrap_or_default();
+    let content_backup_sha256 = cnt_bk_sha.unwrap_or_default();
+    if !verify_content_backup(
+        s,
+        c,
+        &from,
+        &content_backup_path,
+        Some(&content_backup_sha256),
+    ) {
+        let p = json!({
+            "install": install_id,
+            "outcome": "not_started",
+            "to": from,
+            "code": "rollback_check_failed",
+        });
+        close(s, c, &request, p, (Some(ap_backup_path), None));
+        c.rec["index"]["after"] = json!(index(s, c));
+        return Ok(());
+    }
+
+    //    (b) Write deploy-state.json (state: "staging") atomically (mode 0600).
+    let mut ds = json!({
+        "schema": 1,
+        "install_id": install_id,
+        "state": "staging",
+        "from_commit": from,
+        "target_commit": tip,
+        "started_at": started_at,
+        "rollback_binary": ap_backup_path,
+        "rollback_content": content_backup_path,
+        "ap_backup_path": ap_backup_path,
+        "ap_backup_sha256": ap_backup_sha256,
+        "content_backup_path": content_backup_path,
+        "content_backup_sha256": content_backup_sha256,
+    });
+    if write_deploy_state(&c.state, &ds).is_err() {
+        let p = json!({
+            "install": install_id,
+            "outcome": "not_started",
+            "to": from,
+            "code": "deploy_state_write_failed",
+        });
+        close(
+            s,
+            c,
+            &request,
+            p,
+            (Some(ap_backup_path), Some(content_backup_path)),
+        );
+        c.rec["index"]["after"] = json!(index(s, c));
+        return Ok(());
+    }
+
+    //    (c) Swap content FIRST, binary LAST (parent holds only AP_DELIVER_LOCK).
+    let content_idx = ran.len();
+    ran.push(installer(s, c, "content", &["install", &tip]));
+    if ran[content_idx].exit == Some(0) {
+        ran.push(installer(s, c, "ap", &["install", &tip]));
+    }
+
+    // 10. Verify pair_at(..., &tip).
     let file = version(s, c);
-    let printed = ran.get(1).and_then(|r| r.tarball.clone());
-    let h = (
-        kept_copy(s, c, &from_sha256),
-        content_handle(s, c, &from, printed, None),
-    );
+    let printed = ran[content_idx].tarball.clone();
+    let bin_handle = kept_copy(s, c, &from_sha256);
+    let cnt_handle =
+        if content_handle(s, c, &from, Some(content_backup_path.clone()), None).is_some() {
+            Some(content_backup_path.clone())
+        } else {
+            content_handle(s, c, &from, printed, None)
+        };
+    let mut h = (bin_handle, cnt_handle);
+    let mut code = first_code(&ran[content_idx..]);
     let (outcome, to) = if pair_at(s, c, &file, &tip) {
+        // Activate/verify PG DDL before marking committed and closing installed.
+        if let Err(e) = pg_ddl_step(s, c, PgDdlStage::Activate) {
+            let p =
+                json!({"install": c.rec["install"], "outcome": "failed", "to": tip, "code": e.0});
+            close(s, c, &request, p, h);
+            c.rec["index"]["after"] = json!(index(s, c));
+            return Err(e);
+        }
+        // Fsync swapped binary + swapped content/ files + parent dirs strictly before writing committed.
+        if fsync_pair_artifacts(s, c, &tip).is_err() {
+            let p = json!({"install": c.rec["install"], "outcome": "failed", "to": tip, "code": "fsync_failed"});
+            close(s, c, &request, p, h);
+            c.rec["index"]["after"] = json!(index(s, c));
+            return Err(No("fsync_failed", json!({"stage": "committed"})));
+        }
+        ds["state"] = json!("committed");
+        ds["rollback_binary"] = json!(h.0);
+        ds["rollback_content"] = json!(h.1);
+        if write_deploy_state(&c.state, &ds).is_err() {
+            let p = json!({"install": c.rec["install"], "outcome": "failed", "to": tip, "code": "deploy_state_write_failed"});
+            close(s, c, &request, p, h);
+            c.rec["index"]["after"] = json!(index(s, c));
+            return Err(No(
+                "deploy_state_write_failed",
+                json!({"stage": "committed"}),
+            ));
+        }
         ("installed", tip.as_str())
     } else if pair_at(s, c, &file, &from) {
-        let busy = ran[0].code == "install_busy";
+        let busy = ran
+            .get(content_idx + 1)
+            .is_some_and(|r| r.code == "install_busy");
+        if fsync_pair_artifacts(s, c, &from).is_err() {
+            ds["state"] = json!("rollback_failed");
+            let _ = write_deploy_state(&c.state, &ds);
+            let p = json!({"install": c.rec["install"], "outcome": "failed", "to": "neither", "code": "fsync_failed"});
+            close(s, c, &request, p, h);
+            c.rec["index"]["after"] = json!(index(s, c));
+            return Ok(());
+        }
+        ds["state"] = json!("rolled_back");
+        ds["rollback_binary"] = json!(h.0);
+        ds["rollback_content"] = json!(h.1);
+        let _ = write_deploy_state(&c.state, &ds);
         (
             if busy {
                 "not_started"
@@ -1708,29 +2425,55 @@ fn deliver_pair(
             from.as_str(),
         )
     } else {
-        let (outcome, file) = restore(s, c, file, &from, &h, &mut ran);
-        let at = outcome == "failed" && pair_at(s, c, &file, &tip);
-        (
-            outcome,
-            if at {
-                tip.as_str()
-            } else {
-                left_at(outcome, &from)
-            },
+        // Verify rollback bundle (SHA-256 + rollback-check), restore content + binary, then verify pair_at(&from).
+        let rb_bin = verify_ap_backup(s, c, &ap_backup_path, &ap_backup_sha256)
+            .then(|| ap_backup_path.clone());
+        let rb_cnt = verify_content_backup(
+            s,
+            c,
+            &from,
+            &content_backup_path,
+            Some(&content_backup_sha256),
         )
+        .then(|| content_backup_path.clone())
+        .or_else(|| h.1.clone());
+        if let Some(t) = &rb_cnt
+            && !tree_at(s, c, &from)
+        {
+            ran.push(installer(s, c, "content-rollback", &["rollback", t]));
+        }
+        if let Some(b) = &rb_bin
+            && file.as_deref() != Some(from.as_str())
+        {
+            ran.push(installer(s, c, "ap-rollback", &["rollback", b]));
+        }
+        let after_file = version(s, c);
+        h = (rb_bin.or(h.0), rb_cnt.or(h.1));
+        if pair_at(s, c, &after_file, &from) {
+            if fsync_pair_artifacts(s, c, &from).is_err() {
+                ds["state"] = json!("rollback_failed");
+                ds["rollback_binary"] = json!(h.0);
+                ds["rollback_content"] = json!(h.1);
+                let _ = write_deploy_state(&c.state, &ds);
+                ("failed", "neither")
+            } else {
+                ds["state"] = json!("rolled_back");
+                ds["rollback_binary"] = json!(h.0);
+                ds["rollback_content"] = json!(h.1);
+                let _ = write_deploy_state(&c.state, &ds);
+                ("failed_restored", from.as_str())
+            }
+        } else {
+            ds["state"] = json!("rollback_failed");
+            ds["rollback_binary"] = json!(h.0);
+            ds["rollback_content"] = json!(h.1);
+            let _ = write_deploy_state(&c.state, &ds);
+            ("failed", left_at("failed", &from))
+        }
     };
     // The unit files, only when the read found the pair at T (R48); then 11. the close, after the
     // read; 12. the index again.
-    let mut code = first_code(&ran[..ran.len().min(2)]);
     if outcome == "installed" {
-        // Activate/verify PG DDL before closing the pair attempt as installed.
-        if let Err(e) = pg_ddl_step(s, c, PgDdlStage::Activate) {
-            let p =
-                json!({"install": c.rec["install"], "outcome": "failed", "to": to, "code": e.0});
-            close(s, c, &format!("ap.{tip}.{attempt}"), p, h);
-            c.rec["index"]["after"] = json!(index(s, c));
-            return Err(e);
-        }
         c.pair_installed = Some((tip.clone(), Some(from.clone())));
         c.scripts_at = Some((from.clone(), tip.clone()));
         let archive_ready = archive_scripts(s, c, &from, &tip);
@@ -1740,7 +2483,7 @@ fn deliver_pair(
         }
     }
     let p = json!({"install": c.rec["install"], "outcome": outcome, "to": to, "code": code});
-    close(s, c, &format!("ap.{tip}.{attempt}"), p, h);
+    close(s, c, &request, p, h);
     c.rec["index"]["after"] = json!(index(s, c));
     Ok(())
 }
@@ -6030,7 +6773,9 @@ fn allow_why(why: &str) -> &'static str {
 fn allow_installer_name(name: &str) -> &'static str {
     match name {
         "ap" => "ap",
+        "ap-backup" => "ap-backup",
         "content" => "content",
+        "content-backup" => "content-backup",
         "ap-rollback" => "ap-rollback",
         "content-rollback" => "content-rollback",
         "ont" => "ont",
@@ -6654,9 +7399,10 @@ pub fn spoke_policy_for(
 /// - `unreachable` (`res == "unreachable"` or `pc_unreachable`/`cloud_unreachable`) tracks
 ///   offline duration.
 /// - `installed` / `same`: clears `offline_since_epoch`, sets `last_seen_ok_at`, returns `("ok", code)`.
-/// - `held` or `suppressed` (`attempt_exists`): preserves `offline_since_epoch`, returns `("skipped", code)`.
-/// - Other pre-probe local outcomes (`suppressed` with other codes, `engine_unreadable`):
-///   preserve `offline_since_epoch`, return `("failed", code)`.
+/// - `held`: preserves `offline_since_epoch`, returns `("skipped", code)`.
+/// - `suppressed` (`attempt_exists`): post-probe; clears `offline_since_epoch`, returns `("skipped", code)`.
+/// - Other `suppressed` codes: post-probe; clear `offline_since_epoch`, return `("failed", code)`.
+/// - `engine_unreadable`: pre-probe local outcome; preserves `offline_since_epoch`, returns `("failed", code)`.
 /// - Post-probe non-unreachable failures (e.g. `not_accepted`, `pc_push_failed`):
 ///   clear `offline_since_epoch`, return `("failed", code)`.
 /// - `always_on`: failures/unreachable NEVER map to `expected_offline`.
@@ -6690,14 +7436,16 @@ pub fn evaluate_spoke_pass(
             ("ok", reason)
         }
         "held" => ("skipped", reason),
-        "suppressed" if scode == "attempt_exists" => ("skipped", reason),
+        "suppressed" if scode == "attempt_exists" => {
+            entry.offline_since_epoch = None;
+            ("skipped", reason)
+        }
         _ => {
             let is_unreachable =
                 res == "unreachable" || matches!(scode, "pc_unreachable" | "cloud_unreachable");
             if !is_unreachable {
                 // Pre-probe local outcomes never contacted the spoke; keep offline_since_epoch.
-                let is_pre_probe =
-                    matches!(res, "held" | "suppressed") || scode == "engine_unreadable";
+                let is_pre_probe = res == "held" || scode == "engine_unreadable";
                 if !is_pre_probe {
                     entry.offline_since_epoch = None;
                 }
@@ -7022,6 +7770,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
             "schema_install_failed",
             "migrate_failed",
             "roles_install_failed",
+            "rollback_failed",
         ]
         .contains(&code);
         let end = if after { "failed" } else { "refused" };
