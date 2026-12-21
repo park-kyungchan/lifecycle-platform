@@ -1,6 +1,6 @@
 ## A repair round
 
-The verifier of your pull request returned `Verdict: repair`, or the hosting service's required check failed after the verifier accepted. The report is the file named under "The round" below; the page above is the page you built from. Read the report completely, then the page again.
+The verifier of your pull request returned `Verdict: repair`, or the hosting service's required check failed after the verifier accepted. The report is the file named under "The round" below; the page above is the page you built from. For a required-check repair, inspect the mounted read-only `<n>.failure.log` and `<n>.check-repair.md` first instead of probing network APIs. Read the report completely, then the page again.
 
 - Work only on the report's BLOCKING findings. Its notes are not your task in this round: take none of them.
 - A blocking finding that can only be met by changing what the page fixes (the objective, an invariant, an acceptance check, the write set, a cited clause, "Not built"): change nothing for it, and say so in your final message with the fixed part and the reason. The page is changed only by the Lead.

@@ -208,10 +208,18 @@ struct F {
     split_commands: Vec<Vec<String>>,
     /// The answer of the read of the base's check runs (R57); `None`: the read fails.
     base_ci: Option<Value>,
+    /// Optional check name for the required check (defaults to `"rust"`).
+    check_name: Option<String>,
     /// Optional workflow run URL for the required check (defaults to `https://example.invalid/1`).
     check_run_url: Option<String>,
     /// Optional REST jobs reply for `repos/.../actions/runs/<id>/jobs?per_page=100`.
     check_jobs: Option<Value>,
+    /// Optional reply for `gh run view <id> --repo <repo> --log-failed` (defaults to synthetic log).
+    failed_log: Option<Result<String, &'static str>>,
+    /// Optional per-job logs for `repos/.../actions/jobs/<id>/logs`.
+    job_logs: std::collections::BTreeMap<u64, String>,
+    /// Recorded `gh run view --log-failed` and `gh api .../actions/jobs/.../logs` argument lists.
+    log_calls: Vec<Vec<String>>,
     /// What `self.check` becomes after a `gh run rerun <id> --failed` call (if `Some`).
     check_after_rerun: Option<&'static str>,
     /// Recorded `gh run rerun ...` argument lists.
@@ -368,8 +376,12 @@ impl F {
             split_dirs: vec![],
             split_commands: vec![],
             base_ci: None,
+            check_name: None,
             check_run_url: None,
             check_jobs: None,
+            failed_log: None,
+            job_logs: std::collections::BTreeMap::new(),
+            log_calls: vec![],
             check_after_rerun: None,
             reruns: vec![],
             threads: vec![],
@@ -1808,8 +1820,9 @@ impl F {
                         .check_run_url
                         .as_deref()
                         .unwrap_or("https://example.invalid/1");
+                    let check_name = self.check_name.as_deref().unwrap_or("rust");
                     vec![
-                        json!({"__typename":"CheckRun","name":"rust","status":"COMPLETED",
+                        json!({"__typename":"CheckRun","name":check_name,"status":"COMPLETED",
                         "conclusion":conclusion,"isRequired":true,"checkSuite":{"workflowRun":{"url":url}}}),
                     ]
                 };
@@ -1836,6 +1849,50 @@ impl F {
                         bytes: b"not found".to_vec(),
                         stdout: vec![],
                     }),
+                }
+            }
+            ("api", path) if path.contains("/actions/jobs/") && path.ends_with("/logs") => {
+                self.log_calls.push(a.to_vec());
+                let job_id = path
+                    .split("/actions/jobs/")
+                    .nth(1)
+                    .and_then(|s| s.strip_suffix("/logs"))
+                    .and_then(|s| s.parse::<u64>().ok());
+                match job_id.and_then(|id| self.job_logs.get(&id)) {
+                    Some(text) => {
+                        let bytes = text.as_bytes().to_vec();
+                        Ok(Reply {
+                            success: true,
+                            exit: Some(0),
+                            stdout: bytes.clone(),
+                            bytes,
+                        })
+                    }
+                    None => said("HTTP 404: job log not found"),
+                }
+            }
+            ("run", "view") if a.iter().any(|w| w == "--log-failed") => {
+                self.log_calls.push(a.to_vec());
+                match &self.failed_log {
+                    Some(Ok(text)) => {
+                        let bytes = text.as_bytes().to_vec();
+                        Ok(Reply {
+                            success: true,
+                            exit: Some(0),
+                            stdout: bytes.clone(),
+                            bytes,
+                        })
+                    }
+                    Some(Err(err)) => said(err),
+                    None => {
+                        let bytes = b"error: synthetic required check failure\n".to_vec();
+                        Ok(Reply {
+                            success: true,
+                            exit: Some(0),
+                            stdout: bytes.clone(),
+                            bytes,
+                        })
+                    }
                 }
             }
             ("run", "rerun") => {
@@ -4448,6 +4505,291 @@ fn gate_failed_check_without_a_run_goes_to_the_fixer_attributed_unknown() {
         reports[0]
     );
     assert!(f.bodies("open_finding").is_empty());
+}
+
+/// The `*.failure.log` paths a unit's directory holds, sorted.
+fn failure_log_paths(f: &F) -> Vec<PathBuf> {
+    let dir = f.t.join("units").join(KEY);
+    let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".failure.log"))
+        .map(|e| e.path())
+        .collect();
+    found.sort();
+    found
+}
+
+// spec: specs/ap/unit-run.md#R21
+#[test]
+fn r21_check_repair_materializes_redacted_failure_log_0600_and_mounts_ro() {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = "invented/widgets";
+    let pat = format!("github_pat_{}", "a".repeat(30));
+    let ghs = format!("ghs_{}", "b".repeat(36));
+    let jwt = format!(
+        "eyJ{}.eyJ{}.{}",
+        "c".repeat(20),
+        "d".repeat(20),
+        "e".repeat(20)
+    );
+    let mut f = F::new();
+    f.check_queue = vec!["FAILURE", "SUCCESS"];
+    f.check_name = Some(format!("rust {pat}"));
+    f.check_run_url = Some(format!(
+        "https://github.com/{repo}/actions/runs/777101?token={ghs}"
+    ));
+    let big_body = format!("{} {jwt}\nFINAL_ERR_LINE\n", "한글".repeat(12_000));
+    f.failed_log = Some(Ok(big_body));
+    f.steps(&["implement", "accept", "fix", "accept"]);
+    let (a, status) = f.ok();
+    assert_eq!(
+        (a["state"].as_str(), status, a["repairs"].as_u64()),
+        (Some("merged"), 0, Some(1)),
+        "{a}"
+    );
+    assert_eq!(f.launches, 4);
+    assert_eq!(
+        f.log_calls,
+        vec![vec![
+            "run",
+            "view",
+            "777101",
+            "--repo",
+            repo,
+            "--log-failed"
+        ]]
+    );
+    let logs = failure_log_paths(&f);
+    assert_eq!(logs.len(), 1, "{logs:?}");
+    let log_path = logs[0].to_string_lossy().into_owned();
+    let meta = std::fs::symlink_metadata(&logs[0]).unwrap();
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    let content = std::fs::read_to_string(&logs[0]).unwrap();
+    assert!(content.len() <= 65_536, "len={}", content.len());
+    assert!(content.starts_with("Check: rust <redacted>\nState: FAILURE\n"));
+    assert!(content.ends_with("FINAL_ERR_LINE\n"));
+    for secret in [&pat, &ghs, &jwt] {
+        assert!(!content.contains(secret), "secret leaked in failure.log");
+    }
+    let reports = check_repair_reports(&f);
+    assert_eq!(reports.len(), 1);
+    assert!(
+        reports[0].contains(&format!("\nFailure log: {log_path}\n")),
+        "{}",
+        reports[0]
+    );
+    for secret in [&pat, &ghs, &jwt] {
+        assert!(
+            !reports[0].contains(secret),
+            "secret leaked in check-repair.md"
+        );
+    }
+    let report_name = logs[0]
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .replace(".failure.log", ".check-repair.md");
+    let log_name = logs[0].file_name().unwrap().to_string_lossy().into_owned();
+    let n = report_name.strip_suffix(".check-repair.md").unwrap();
+    let repair_dir = logs[0].with_file_name(format!("{n}.repair"));
+    let mounted_report = repair_dir.join(&report_name);
+    let mounted_log = repair_dir.join(&log_name);
+    assert_eq!(
+        std::fs::symlink_metadata(&repair_dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(&mounted_log)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    let (_, fixer_prompt) = f.launch(3);
+    assert!(fixer_prompt.contains(FIXER));
+    assert!(fixer_prompt.contains(&format!("Failure log: {}\n", mounted_log.display())));
+    assert!(fixer_prompt.contains(&format!("Check report: {}\n", mounted_report.display())));
+    let fixer_rec_path = std::fs::read_dir(f.home())
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.to_string_lossy().ends_with(".fixer.md.run.json"))
+        .unwrap();
+    let fixer_rec: Value = serde_json::from_slice(&std::fs::read(fixer_rec_path).unwrap()).unwrap();
+    let ro = fixer_rec["limits"]["read_only"].as_array().unwrap();
+    assert_eq!(ro.len(), 8, "{ro:?}");
+    assert!(
+        ro.contains(&json!(repair_dir.to_string_lossy().into_owned())),
+        "{ro:?}"
+    );
+}
+
+// spec: specs/ap/unit-run.md#R21
+#[test]
+fn r21_check_repair_falls_back_to_jobs_api_when_run_view_fails_or_empty() {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = "invented/widgets";
+    for failed_log in [Err("HTTP 500: unavailable"), Ok("   \n")] {
+        let mut f = F::new();
+        f.check_queue = vec!["FAILURE", "SUCCESS"];
+        f.check_run_url = Some(format!("https://github.com/{repo}/actions/runs/777102"));
+        f.failed_log = Some(failed_log.map(str::to_owned));
+        f.check_jobs = Some(json!({
+            "jobs": [
+                {"id": 9000, "name": "lint", "conclusion": "success"},
+                {"id": 9001, "name": "rust", "conclusion": "failure"},
+            ]
+        }));
+        f.job_logs
+            .insert(9001, "job fallback log line\n".to_owned());
+        f.steps(&["implement", "accept", "fix", "accept"]);
+        let (a, status) = f.ok();
+        assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
+        assert_eq!(
+            f.log_calls,
+            vec![
+                vec![
+                    "run".to_owned(),
+                    "view".to_owned(),
+                    "777102".to_owned(),
+                    "--repo".to_owned(),
+                    repo.to_owned(),
+                    "--log-failed".to_owned(),
+                ],
+                vec![
+                    "api".to_owned(),
+                    format!("repos/{repo}/actions/jobs/9001/logs"),
+                ],
+            ]
+        );
+        let logs = failure_log_paths(&f);
+        assert_eq!(logs.len(), 1);
+        let meta = std::fs::symlink_metadata(&logs[0]).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        let content = std::fs::read_to_string(&logs[0]).unwrap();
+        assert!(content.contains("job fallback log line\n"), "{content}");
+    }
+}
+
+// spec: specs/ap/unit-run.md#R21
+#[test]
+fn r21_check_repair_stops_unavailable_before_launching_fixer() {
+    let repo = "invented/widgets";
+
+    // 1. Invalid workflow run id stops before launching fixer.
+    let mut f = F::new();
+    f.check = "FAILURE";
+    f.check_run_url = Some(format!(
+        "https://github.com/{repo}/actions/runs/not-a-number"
+    ));
+    f.steps(&["implement", "accept"]);
+    f.stopped("fixer_failure_log_unavailable");
+    assert_eq!(f.launches, 2, "no fixer launched");
+    assert!(failure_log_paths(&f).is_empty());
+    assert!(check_repair_reports(&f).is_empty());
+
+    // 2. Both primary and fallback log fetch fail.
+    let mut f = F::new();
+    f.check = "FAILURE";
+    f.check_run_url = Some(format!("https://github.com/{repo}/actions/runs/777103"));
+    f.failed_log = Some(Err("HTTP 404: not found"));
+    f.check_jobs = None;
+    f.steps(&["implement", "accept"]);
+    f.stopped("fixer_failure_log_unavailable");
+    assert_eq!(f.launches, 2, "no fixer launched");
+    assert!(failure_log_paths(&f).is_empty());
+
+    // 3. Empty/whitespace logs from both primary and fallback.
+    let mut f = F::new();
+    f.check = "FAILURE";
+    f.check_run_url = Some(format!("https://github.com/{repo}/actions/runs/777104"));
+    f.failed_log = Some(Ok(String::new()));
+    f.check_jobs = Some(json!({
+        "jobs": [{"id": 9002, "name": "rust", "conclusion": "failure"}]
+    }));
+    f.job_logs.insert(9002, "  \n\t ".to_owned());
+    f.steps(&["implement", "accept"]);
+    f.stopped("fixer_failure_log_unavailable");
+    assert_eq!(f.launches, 2, "no fixer launched");
+    assert!(failure_log_paths(&f).is_empty());
+}
+
+// spec: specs/ap/unit-run.md#R21
+#[test]
+fn r21_check_repair_resume_rematerializes_missing_failure_log() {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = "invented/widgets";
+    let mut f = F::new();
+    f.check_queue = vec!["FAILURE", "SUCCESS"];
+    f.check_run_url = Some(format!("https://github.com/{repo}/actions/runs/777105"));
+    f.steps(&["implement", "accept", "local", "settle", "accept"]);
+    f.die_at_launch = Some(3);
+    assert_eq!(f.refusal().status, 3);
+    let fixer_rec_path = std::fs::read_dir(f.home())
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.to_string_lossy().ends_with(".fixer.md.run.json"))
+        .unwrap();
+    f.cut(&fixer_rec_path);
+    let logs = failure_log_paths(&f);
+    assert_eq!(logs.len(), 1, "{logs:?}");
+    let log_path = logs[0].clone();
+    std::fs::remove_file(&log_path).unwrap();
+    assert!(!log_path.exists());
+    f.log_calls.clear();
+    f.failed_log = Some(Ok("rematerialized log line\n".to_owned()));
+    let (a, status) = f.ok();
+    assert_eq!(
+        (a["state"].as_str(), status, a["repairs"].as_u64()),
+        (Some("merged"), 0, Some(1)),
+        "{a}"
+    );
+    assert_eq!(
+        f.log_calls,
+        vec![vec![
+            "run",
+            "view",
+            "777105",
+            "--repo",
+            repo,
+            "--log-failed"
+        ]]
+    );
+    let meta = std::fs::symlink_metadata(&log_path).unwrap();
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    let content = std::fs::read_to_string(&log_path).unwrap();
+    assert!(content.contains("rematerialized log line\n"), "{content}");
+    let log_name = log_path.file_name().unwrap().to_string_lossy();
+    let n = log_name.strip_suffix(".failure.log").unwrap();
+    let repair_dir = log_path.with_file_name(format!("{n}.repair"));
+    let mounted_log = repair_dir.join(log_name.as_ref());
+    assert!(
+        std::fs::read_to_string(&mounted_log)
+            .unwrap()
+            .contains("rematerialized log line\n")
+    );
+    let mut fixer_recs: Vec<_> = std::fs::read_dir(f.home())
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.to_string_lossy().ends_with(".fixer.md.run.json"))
+        .collect();
+    fixer_recs.sort();
+    let resumed_rec: Value =
+        serde_json::from_slice(&std::fs::read(fixer_recs.last().unwrap()).unwrap()).unwrap();
+    let ro = resumed_rec["limits"]["read_only"].as_array().unwrap();
+    assert_eq!(ro.len(), 8, "{ro:?}");
+    assert!(
+        ro.contains(&json!(repair_dir.to_string_lossy().into_owned())),
+        "{ro:?}"
+    );
 }
 
 // spec: specs/ap/unit-run.md#R18
