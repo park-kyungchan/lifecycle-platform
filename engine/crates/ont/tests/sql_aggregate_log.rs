@@ -1517,6 +1517,110 @@ fn log_reads_refusals_from_the_sql_store_directory() {
 }
 
 #[test]
+fn aggregate_supports_dollar_key_filters() {
+    // spec: specs/ont/read-sql.md#R47
+    // spec: specs/ont/read.md#R80
+    let p = Pair::new();
+    let unit = |key: &str, tenant: &str, status: &str, cost: i64| {
+        p.one(
+            "unit",
+            key,
+            tenant,
+            &[
+                ("status", val(json!(status))),
+                ("kind", val(json!("a"))),
+                ("cost", val(json!(cost))),
+            ],
+        );
+    };
+    unit("u1", "public", "open", 10);
+    unit("u2", "public", "done", 20);
+    unit("u3", "public", "done", 30);
+    unit("u4", "private", "done", 40);
+    unit("other", "public", "open", 5);
+
+    // eq on $key (heads_by_keys fast-path)
+    let eq = p.same(
+        "aggregate",
+        &json!({"object_type":"unit","where":{"eq":["$key","u2"]},"metrics":["count"]}),
+    );
+    assert_eq!(groups(&eq), json!([{"key":{},"count":1}]));
+    assert_eq!(basis(&eq)["scanned"], 1);
+    assert_eq!(basis(&eq)["unresolved_excluded"], 0);
+    assert_eq!(basis(&eq)["qualified"], true);
+
+    // in on $key with duplicates, nonexistent, and hidden keys + group_by + sum
+    let in_ans = p.sql(&json!({
+        "object_type":"unit",
+        "where":{"in":["$key",["u3","u1","u3","missing","u4"]]},
+        "group_by":["status"],
+        "metrics":["count",{"sum":"cost"}]
+    }));
+    assert_eq!(
+        groups(&in_ans),
+        json!([
+            {"key":{"status":"open"},"count":1,"sum":{"cost":10}},
+            {"key":{"status":"done"},"count":1,"sum":{"cost":30}}
+        ])
+    );
+    assert_eq!(basis(&in_ans)["scanned"], 2);
+    assert_eq!(basis(&in_ans)["unresolved_excluded"], 0);
+    assert_eq!(basis(&in_ans)["qualified"], true);
+
+    // Compound all combining $key and declared property
+    let compound = p.same(
+        "aggregate",
+        &json!({
+            "object_type":"unit",
+            "where":{"all":[{"eq":["status","done"]},{"in":["$key",["u1","u2","u3"]]}]},
+            "metrics":["count"]
+        }),
+    );
+    assert_eq!(groups(&compound), json!([{"key":{},"count":2}]));
+    assert_eq!(basis(&compound)["qualified"], true);
+
+    // prefix, ne, and ordering on $key
+    let prefix_ne = p.same(
+        "aggregate",
+        &json!({
+            "object_type":"unit",
+            "where":{"all":[{"prefix":["$key","u"]},{"ne":["$key","u2"]}]},
+            "metrics":["count"]
+        }),
+    );
+    assert_eq!(groups(&prefix_ne), json!([{"key":{},"count":2}]));
+    assert_eq!(basis(&prefix_ne)["qualified"], true);
+
+    let ordered = p.same(
+        "aggregate",
+        &json!({
+            "object_type":"unit",
+            "where":{"all":[{"ge":["$key","u2"]},{"lt":["$key","u3"]}]},
+            "metrics":["count"]
+        }),
+    );
+    assert_eq!(groups(&ordered), json!([{"key":{},"count":1}]));
+    assert_eq!(basis(&ordered)["qualified"], true);
+
+    // Refusals: unresolved on $key, non-string value on $key, $key as group_by
+    refused(
+        &p.sql(&json!({"object_type":"unit","where":{"unresolved":"$key"},"metrics":["count"]})),
+        "undeclared_property",
+        "/where",
+    );
+    refused(
+        &p.sql(&json!({"object_type":"unit","where":{"eq":["$key",123]},"metrics":["count"]})),
+        "wrong_value_type",
+        "/where",
+    );
+    refused(
+        &p.sql(&json!({"object_type":"unit","group_by":["$key"],"metrics":["count"]})),
+        "invalid_group_by",
+        "/group_by/0",
+    );
+}
+
+#[test]
 fn help_lists_sql_store_for_aggregate_and_log() {
     // spec: specs/ont/read-sql.md#R1
     for command in ["aggregate", "log"] {

@@ -337,19 +337,10 @@ pub(crate) fn eval(f: &Filter, fields: &BTreeMap<String, Knowledge>) -> Tri {
     eval_with_key(f, fields, &BTreeSet::new(), None)
 }
 
-/// `eval` with the properties in `nulls` known to hold no value
-/// (`specs/ont/read-sql.md` R11): a comparison of one is false, `ne` and
-/// `unresolved` are true. With an empty `nulls` it answers as `eval`.
-pub(crate) fn eval_null(
-    f: &Filter,
-    fields: &BTreeMap<String, Knowledge>,
-    nulls: &BTreeSet<String>,
-) -> Tri {
-    eval_with_key(f, fields, nulls, None)
-}
-
-/// `eval_null` with the object's native key bound to the virtual property
-/// `"$key"` (`specs/ont/read-sql.md` R47).
+/// Evaluate `f` with the properties in `nulls` known to hold no value
+/// (`specs/ont/read-sql.md` R11: a comparison of one is false, `ne` and
+/// `unresolved` are true) and the object's native key bound to the virtual
+/// property `"$key"` (`specs/ont/read-sql.md` R47).
 pub(crate) fn eval_with_key(
     f: &Filter,
     fields: &BTreeMap<String, Knowledge>,
