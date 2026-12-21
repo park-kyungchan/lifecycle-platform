@@ -4,17 +4,19 @@
 //! `ddl`, then counts and SHA-256 digests read from each side; and the
 //! export back (R41): the six tables of a PostgreSQL schema read in one
 //! `REPEATABLE READ READ ONLY` transaction into a new SQLite file.
-use crate::ddl::{BASE_TABLES, install_ddl, quoted};
+use crate::ddl::{BASE_TABLES, derived_names, install_ddl, pg_ident, quoted};
 use crate::store::{LOCK_TIMEOUT_MS, canonical_json, sha256_hex};
 use crate::wire::{
-    OID_BOOL, OID_BYTEA, OID_INT8, OID_JSONB, OID_TEXT, PgConn, PgParam, PgRow, bytea_bytes,
+    OID_BOOL, OID_BYTEA, OID_INT8, OID_JSONB, OID_TEXT, PgConfig, PgConn, PgConnectionScope,
+    PgParam, PgRow, bytea_bytes, check_pg_connection_policy,
 };
 use ont_core::schema::{Schema, valid_name};
 use ont_sql::Refusal;
 use ont_sql::rusqlite::types::{Value as LiteValue, ValueRef};
 use ont_sql::rusqlite::{self, Connection};
-use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use serde_json::{Map, Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Instant;
 
 /// How a column is sent: `int8`, `text`, `bytea`, `jsonb` or `bool`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,7 +205,29 @@ pub fn param(kind: Kind, value: ValueRef<'_>) -> Result<PgParam, Refusal> {
 /// six tables (PG17 recurses into leaf partitions and updates per-partition
 /// `stat_ont_*` statistics). The answer is the rows copied by table. With no
 /// `reader_role` the DDL grants no reader anything (R14).
+#[cfg(feature = "test-wire")]
 pub fn copy_domain(
+    pg: &mut PgConn,
+    sqlite: &Connection,
+    schema: &Schema,
+    pg_schema: &str,
+    reader_role: Option<&str>,
+) -> Result<BTreeMap<String, u64>, Refusal> {
+    copy_domain_inner(pg, sqlite, schema, pg_schema, reader_role)
+}
+
+#[cfg(not(feature = "test-wire"))]
+pub(crate) fn copy_domain(
+    pg: &mut PgConn,
+    sqlite: &Connection,
+    schema: &Schema,
+    pg_schema: &str,
+    reader_role: Option<&str>,
+) -> Result<BTreeMap<String, u64>, Refusal> {
+    copy_domain_inner(pg, sqlite, schema, pg_schema, reader_role)
+}
+
+fn copy_domain_inner(
     pg: &mut PgConn,
     sqlite: &Connection,
     schema: &Schema,
@@ -213,7 +237,11 @@ pub fn copy_domain(
     if !valid_name(pg_schema) {
         return Err(failure());
     }
-    let ddl = install_ddl(schema, pg_schema, reader_role)?;
+    pg.assert_schema_allowed(pg_schema)
+        .map_err(|e| e.refusal())?;
+    check_pg_connection_policy(pg.database(), &schema.domain, pg_schema, Some(schema))
+        .map_err(|e| e.refusal())?;
+    let ddl = install_ddl(schema, pg.database(), pg_schema, reader_role)?;
     let s = quoted(pg_schema);
     let copied = (|| {
         pg.batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED")
@@ -448,10 +476,23 @@ fn int(r: &PgRow, i: usize) -> Result<i64, Refusal> {
 }
 
 /// The reconciliation of the PostgreSQL side, schema `pg_schema`.
+#[cfg(feature = "test-wire")]
 pub fn reconcile_pg(pg: &mut PgConn, pg_schema: &str) -> Result<Reconciled, Refusal> {
+    reconcile_pg_inner(pg, pg_schema)
+}
+
+/// The reconciliation of the PostgreSQL side, schema `pg_schema`.
+#[cfg(not(feature = "test-wire"))]
+pub(crate) fn reconcile_pg(pg: &mut PgConn, pg_schema: &str) -> Result<Reconciled, Refusal> {
+    reconcile_pg_inner(pg, pg_schema)
+}
+
+fn reconcile_pg_inner(pg: &mut PgConn, pg_schema: &str) -> Result<Reconciled, Refusal> {
     if !valid_name(pg_schema) {
         return Err(failure());
     }
+    pg.assert_schema_allowed(pg_schema)
+        .map_err(|e| e.refusal())?;
     let s = quoted(pg_schema);
     let q = |pg: &mut PgConn, sql: &str| pg.query(sql, &[]).map_err(|e| e.refusal());
     let mut tables = BTreeMap::new();
@@ -548,7 +589,25 @@ pub fn lite_value(kind: Kind, cell: Option<&str>) -> Result<LiteValue, Refusal> 
 /// then both commit. The answer is the rows written by table and that
 /// reconciliation. It sends no DDL, `TRUNCATE`, `INSERT` or `COPY` to
 /// PostgreSQL. On a failure neither side commits.
+#[cfg(feature = "test-wire")]
 pub fn export_domain(
+    pg: &mut PgConn,
+    pg_schema: &str,
+    sqlite: &mut Connection,
+) -> Result<(BTreeMap<String, u64>, Reconciled), Refusal> {
+    export_domain_inner(pg, pg_schema, sqlite)
+}
+
+#[cfg(not(feature = "test-wire"))]
+pub(crate) fn export_domain(
+    pg: &mut PgConn,
+    pg_schema: &str,
+    sqlite: &mut Connection,
+) -> Result<(BTreeMap<String, u64>, Reconciled), Refusal> {
+    export_domain_inner(pg, pg_schema, sqlite)
+}
+
+fn export_domain_inner(
     pg: &mut PgConn,
     pg_schema: &str,
     sqlite: &mut Connection,
@@ -556,6 +615,8 @@ pub fn export_domain(
     if !valid_name(pg_schema) {
         return Err(failure());
     }
+    pg.assert_schema_allowed(pg_schema)
+        .map_err(|e| e.refusal())?;
     let s = quoted(pg_schema);
     let tx = lite(sqlite.transaction())?;
     let read = (|| {
@@ -622,4 +683,265 @@ fn export_table(pg: &mut PgConn, tx: &Connection, s: &str, table: &Table) -> Res
     pg.batch_execute("CLOSE ont_export")
         .map_err(|e| e.refusal())?;
     Ok(count)
+}
+
+fn elapsed_ms(start: Instant) -> f64 {
+    (start.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0
+}
+
+/// Two-tier reader verification (R14, R30):
+/// - Tier 1: connects via `PgConn::connect_checked` with
+///   `PgConnectionScope::Domain { domain, pg_schema, schema }`, enforcing
+///   zero-PII policy, `SET search_path = ''`, `SELECT current_database()`,
+///   and `allowed_schemas` WITHOUT querying `schema_installs` as the reader
+///   role (preserving R14 SQLSTATE `42501` for restricted readers such as
+///   `corpus_reader` and `kcpalantir_ro`).
+/// - Tier 2: verifies `SELECT count(*)` on `view` succeeds and `SELECT 1`
+///   on every table in `denied_tables` returns SQLSTATE `42501`.
+pub fn reader_check_schema(
+    config: &PgConfig,
+    domain: &str,
+    pg_schema: &str,
+    schema: Option<&Schema>,
+    view: &str,
+    denied_tables: &[&str],
+) -> (Value, bool) {
+    let role = config.user.as_str();
+    if !valid_name(pg_schema) || !valid_name(view) || denied_tables.iter().any(|t| !valid_name(t)) {
+        return (
+            json!({"role": role, "connect": "store_failure: invalid identifier"}),
+            false,
+        );
+    }
+    let mut conn = match PgConn::connect_checked(
+        config,
+        PgConnectionScope::Domain {
+            domain,
+            pg_schema,
+            schema,
+        },
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            return (json!({"role": role, "connect": e.to_string()}), false);
+        }
+    };
+    if let Err(e) = conn.assert_schema_allowed(pg_schema) {
+        return (json!({"role": role, "connect": e.to_string()}), false);
+    }
+    let s = quoted(pg_schema);
+    let view_q = quoted(&pg_ident(view));
+    let mut out = Map::new();
+    out.insert("role".into(), json!(role));
+    let read = conn.query(&format!("SELECT count(*) FROM {s}.{view_q}"), &[]);
+    let mut ok = read.is_ok();
+    out.insert(
+        view.into(),
+        match read {
+            Ok(_) => json!("ok"),
+            Err(e) => json!(e.sqlstate.unwrap_or_else(|| e.code.to_string())),
+        },
+    );
+    for table in denied_tables {
+        let table_q = quoted(table);
+        let answer = match conn.query(&format!("SELECT 1 FROM {s}.{table_q} LIMIT 1"), &[]) {
+            Ok(_) => "readable".to_string(),
+            Err(e) => e.sqlstate.unwrap_or_else(|| e.code.to_string()),
+        };
+        ok &= answer == "42501";
+        out.insert((*table).into(), json!(answer));
+    }
+    (Value::Object(out), ok)
+}
+
+/// Install `schema`'s DDL into a fresh PostgreSQL schema `pg_schema` that must
+/// not yet exist (R42), returning `(statement_count, elapsed_ms)`.
+pub fn install_fresh_schema(
+    config: &PgConfig,
+    schema: &Schema,
+    pg_schema: &str,
+    reader_role: Option<&str>,
+) -> Result<(usize, f64), String> {
+    let _ = install_ddl(schema, &config.database, pg_schema, reader_role)
+        .map_err(|e| format!("the DDL: {e}"))?;
+    let mut conn = PgConn::connect_checked(
+        config,
+        PgConnectionScope::Domain {
+            domain: &schema.domain,
+            pg_schema,
+            schema: Some(schema),
+        },
+    )
+    .map_err(|e| format!("cannot connect to PostgreSQL: {e}"))?;
+    conn.assert_schema_allowed(pg_schema)
+        .map_err(|e| format!("install: {e}"))?;
+    let ddl = install_ddl(schema, conn.database(), pg_schema, reader_role)
+        .map_err(|e| format!("the DDL: {e}"))?;
+    let start = Instant::now();
+    let installed = (|| {
+        conn.batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .map_err(|e| format!("install: {e}"))?;
+        conn.batch_execute(&format!("SET LOCAL lock_timeout = {LOCK_TIMEOUT_MS}"))
+            .map_err(|e| format!("install: {e}"))?;
+        let rows = conn
+            .query(
+                "SELECT count(*) FROM pg_catalog.pg_namespace WHERE nspname = $1",
+                &[PgParam::text(pg_schema)],
+            )
+            .map_err(|e| format!("install: {e}"))?;
+        if rows.rows.first().and_then(|r| r.get(0)) != Some("0") {
+            return Err(format!("the schema {pg_schema} exists"));
+        }
+        for statement in &ddl {
+            conn.batch_execute(statement)
+                .map_err(|e| format!("install: {e}"))?;
+        }
+        conn.commit().map_err(|e| format!("install: {e}"))
+    })();
+    if installed.is_err() && !conn.is_broken() {
+        let _ = conn.rollback();
+    }
+    installed?;
+    Ok((ddl.len(), elapsed_ms(start)))
+}
+
+/// Connect via `PgConn::connect_checked` and export `pg_schema` into `sqlite`
+/// in one `REPEATABLE READ READ ONLY` transaction (R41).
+pub fn export_schema_to_sqlite(
+    config: &PgConfig,
+    domain: &str,
+    pg_schema: &str,
+    sqlite: &mut Connection,
+) -> Result<(BTreeMap<String, u64>, Reconciled), String> {
+    let mut conn = PgConn::connect_checked(
+        config,
+        PgConnectionScope::Domain {
+            domain,
+            pg_schema,
+            schema: None,
+        },
+    )
+    .map_err(|e| format!("cannot connect to PostgreSQL: {e}"))?;
+    export_domain(&mut conn, pg_schema, sqlite).map_err(|e| format!("export: {e}"))
+}
+
+/// The derived indexes, statistics objects, and `heads` partitions in catalog.
+fn derived_check(
+    conn: &mut PgConn,
+    schema: &Schema,
+    pg_schema: &str,
+) -> Result<(Value, bool), String> {
+    conn.assert_schema_allowed(pg_schema)
+        .map_err(|e| format!("catalog: {e}"))?;
+    let (indexes, stats) = derived_names(schema).map_err(|e| format!("derived names: {e}"))?;
+    let names = |conn: &mut PgConn, sql: &str| -> Result<BTreeSet<String>, String> {
+        let rows = conn
+            .query(sql, &[PgParam::text(pg_schema)])
+            .map_err(|e| format!("catalog: {e}"))?;
+        Ok(rows
+            .rows
+            .iter()
+            .filter_map(|r| r.get(0).map(str::to_string))
+            .collect())
+    };
+    let have_indexes = names(
+        conn,
+        "SELECT c.relname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relkind = 'i' AND c.relname LIKE 'idx\\_ont\\_%'",
+    )?;
+    let have_stats = names(
+        conn,
+        "SELECT x.stxname FROM pg_catalog.pg_statistic_ext x JOIN pg_catalog.pg_namespace n ON n.oid = x.stxnamespace WHERE n.nspname = $1 AND x.stxname LIKE 'stat\\_ont\\_%'",
+    )?;
+    let heads_rows = conn
+        .query(
+            "SELECT c.relkind::text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = 'heads'",
+            &[PgParam::text(pg_schema)],
+        )
+        .map_err(|e| format!("catalog: {e}"))?;
+    let heads_partitioned = heads_rows.rows.first().and_then(|r| r.get(0)) == Some("p");
+    let have_parts = names(
+        conn,
+        "SELECT c.relname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relkind = 'r' AND c.relispartition",
+    )?;
+    let mut expected_parts = Vec::with_capacity(schema.object_types.len() + 1);
+    expected_parts.push("heads_default".to_string());
+    for name in schema.object_types.keys() {
+        expected_parts.push(pg_ident(&format!("heads_t_{name}")));
+    }
+    let missing = |want: &[String], have: &BTreeSet<String>| -> Vec<String> {
+        want.iter()
+            .filter(|n| !have.contains(*n))
+            .cloned()
+            .collect()
+    };
+    let (mi, mst, mp) = (
+        missing(&indexes, &have_indexes),
+        missing(&stats, &have_stats),
+        missing(&expected_parts, &have_parts),
+    );
+    let ok = mi.is_empty() && mst.is_empty() && heads_partitioned && mp.is_empty();
+    Ok((
+        json!({
+            "idx_ont": {"expected": indexes.len(), "present": have_indexes.len(), "missing": mi},
+            "stat_ont": {"expected": stats.len(), "present": have_stats.len(), "missing": mst},
+            "partitions": {
+                "heads_partitioned": heads_partitioned,
+                "expected": expected_parts.len(),
+                "present": have_parts.len(),
+                "missing": mp,
+            },
+        }),
+        ok,
+    ))
+}
+
+/// Result of [`copy_and_reconcile_domain`].
+pub struct CopyAndReconcile {
+    pub copied: BTreeMap<String, u64>,
+    pub copy_ms: f64,
+    pub lite_sums: Reconciled,
+    pub pg_sums: Reconciled,
+    pub reconcile_ms: f64,
+    pub derived: Value,
+    pub derived_ok: bool,
+}
+
+/// Connect via `PgConn::connect_checked`, copy `sqlite` into `pg_schema`
+/// (`copy_domain`), reconcile both sides (`reconcile_sqlite`, `reconcile_pg`),
+/// and verify derived indexes, statistics, and `heads` partitions (R30).
+pub fn copy_and_reconcile_domain(
+    config: &PgConfig,
+    sqlite: &Connection,
+    schema: &Schema,
+    pg_schema: &str,
+    reader_role: Option<&str>,
+) -> Result<CopyAndReconcile, String> {
+    let mut conn = PgConn::connect_checked(
+        config,
+        PgConnectionScope::Domain {
+            domain: &schema.domain,
+            pg_schema,
+            schema: Some(schema),
+        },
+    )
+    .map_err(|e| format!("cannot connect to PostgreSQL: {e}"))?;
+    let start = Instant::now();
+    let copied = copy_domain(&mut conn, sqlite, schema, pg_schema, reader_role)
+        .map_err(|e| format!("copy: {e}"))?;
+    let copy_ms = elapsed_ms(start);
+    let start = Instant::now();
+    let lite_sums = reconcile_sqlite(sqlite).map_err(|e| format!("SQLite sums: {e}"))?;
+    let pg_sums =
+        reconcile_pg(&mut conn, pg_schema).map_err(|e| format!("PostgreSQL sums: {e}"))?;
+    let reconcile_ms = elapsed_ms(start);
+    let (derived, derived_ok) = derived_check(&mut conn, schema, pg_schema)?;
+    Ok(CopyAndReconcile {
+        copied,
+        copy_ms,
+        lite_sums,
+        pg_sums,
+        reconcile_ms,
+        derived,
+        derived_ok,
+    })
 }

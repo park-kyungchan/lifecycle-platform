@@ -73,6 +73,12 @@ pub(crate) fn detect(
         .as_array()
         .ok_or_else(|| format!("{path}: the newest line has no stage3_triggers"))?;
     let mut r = Read::default();
+    if last["unknown_metrics"]
+        .as_array()
+        .is_some_and(|items| !items.is_empty())
+    {
+        r.unknown.push(FAMILY.to_owned());
+    }
     for t in triggers {
         let metric = t["metric"]
             .as_str()
@@ -88,7 +94,7 @@ pub(crate) fn detect(
         }
         let (value, threshold) = (shown(&t["value"]), shown(&t["threshold"]));
         let what = format!(
-            "the ADR-001 Stage 3 trigger {metric} is met ({value} >= {threshold}): plan the move to Cloud SQL"
+            "local-first storage SLO trigger {metric} is met ({value}, threshold {threshold}): inspect local PG17 capacity, growth, or paging"
         );
         let evidence =
             format!("{path}: at {at_text}; {name}: value {value}, threshold {threshold}");

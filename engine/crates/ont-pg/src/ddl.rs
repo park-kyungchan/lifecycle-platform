@@ -941,10 +941,11 @@ fn stat_tag(on: &[String]) -> String {
 /// the revokes from `PUBLIC` stay and no grant is made (R14).
 pub fn install_ddl(
     schema: &Schema,
+    database: &str,
     pg_schema: &str,
     reader_role: Option<&str>,
 ) -> Result<Vec<String>, Refusal> {
-    install_ddl_with_mode(schema, pg_schema, reader_role, DdlMode::Legacy)
+    install_ddl_with_mode(schema, database, pg_schema, reader_role, DdlMode::Legacy)
 }
 
 /// The DDL of `schema` in `pg_schema` for the requested [`DdlMode`].
@@ -954,6 +955,7 @@ pub fn install_ddl(
 /// `ont_heads_hot_fields_fn` (`F4-1`).
 pub fn install_ddl_with_mode(
     schema: &Schema,
+    database: &str,
     pg_schema: &str,
     reader_role: Option<&str>,
     mode: DdlMode,
@@ -971,6 +973,8 @@ pub fn install_ddl_with_mode(
     if pg_schema == "work" && reader_raw == Some("kcpalantir_ro") {
         return Err(refusal());
     }
+    crate::wire::check_pg_connection_policy(database, &schema.domain, pg_schema, Some(schema))
+        .map_err(|e| e.refusal())?;
     let reader = reader_raw.map(quoted);
     let mut out = vec![format!("CREATE SCHEMA IF NOT EXISTS {s}")];
     out.extend(

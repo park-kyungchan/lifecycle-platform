@@ -19,11 +19,12 @@
 //! by the reader check only. Passwords come only from `--secrets-json` and
 //! appear in no argument, output or error.
 use ont_core::schema::{FunctionKind, PropertyType, ScalarType, Schema};
-use ont_pg::ddl::{derived_names, pg_ident, quoted};
-use ont_pg::install_ddl;
-use ont_pg::store::{DEFAULT_READER_ROLE, DOMAIN, LOCK_TIMEOUT_MS};
-use ont_pg::sync::{Reconciled, copy_domain, export_domain, reconcile_pg, reconcile_sqlite};
-use ont_pg::{Password, PgConfig, PgConn, PgDomain, PgParam, PgStore, PgStoreConfig};
+use ont_pg::store::{DEFAULT_READER_ROLE, DOMAIN};
+use ont_pg::sync::{
+    Reconciled, copy_and_reconcile_domain, export_schema_to_sqlite, install_fresh_schema,
+    reader_check_schema, reconcile_sqlite,
+};
+use ont_pg::{Password, PgConfig, PgDomain, PgStore, PgStoreConfig};
 use ont_sql::{
     DomainRead, HEADS_BY_KEYS_MAX, Head, HeadWithRow, ObjectViewRow, Refusal, SelectRefusal,
     SelectRows, SqlCell, StoreBackend,
@@ -512,107 +513,16 @@ fn reader_wire(args: &Args, password: Password) -> PgConfig {
 }
 
 /// The reader's rights: the view answers, each base table is SQLSTATE 42501.
-fn reader_check(args: &Args, password: Password) -> (Value, bool) {
+fn reader_check(args: &Args, schema: &Schema, password: Password) -> (Value, bool) {
     let config = reader_wire(args, password);
-    let mut conn = match PgConn::connect(&config) {
-        Ok(c) => c,
-        Err(e) => {
-            return (
-                json!({"role": READER_ROLE, "connect": e.to_string()}),
-                false,
-            );
-        }
-    };
-    let s = quoted(&args.schema);
-    let view = quoted(&pg_ident(READER_VIEW));
-    let mut out = Map::new();
-    out.insert("role".into(), json!(READER_ROLE));
-    let read = conn.query(&format!("SELECT count(*) FROM {s}.{view}"), &[]);
-    let mut ok = read.is_ok();
-    out.insert(
-        READER_VIEW.into(),
-        match read {
-            Ok(_) => json!("ok"),
-            Err(e) => json!(e.sqlstate.unwrap_or_else(|| e.code.to_string())),
-        },
-    );
-    for table in READER_DENIED {
-        let answer = match conn.query(&format!("SELECT 1 FROM {s}.{table} LIMIT 1"), &[]) {
-            Ok(_) => "readable".to_string(),
-            Err(e) => e.sqlstate.unwrap_or_else(|| e.code.to_string()),
-        };
-        ok &= answer == "42501";
-        out.insert(table.into(), json!(answer));
-    }
-    (Value::Object(out), ok)
-}
-
-/// The derived indexes and statistics objects the catalog holds.
-fn derived_check(
-    conn: &mut PgConn,
-    schema: &Schema,
-    pg_schema: &str,
-) -> Result<(Value, bool), String> {
-    let (indexes, stats) = derived_names(schema).map_err(|e| format!("derived names: {e}"))?;
-    let names = |conn: &mut PgConn, sql: &str| -> Result<BTreeSet<String>, String> {
-        let rows = conn
-            .query(sql, &[PgParam::text(pg_schema)])
-            .map_err(|e| format!("catalog: {e}"))?;
-        Ok(rows
-            .rows
-            .iter()
-            .filter_map(|r| r.get(0).map(str::to_string))
-            .collect())
-    };
-    let have_indexes = names(
-        conn,
-        "SELECT c.relname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relkind = 'i' AND c.relname LIKE 'idx\\_ont\\_%'",
-    )?;
-    let have_stats = names(
-        conn,
-        "SELECT x.stxname FROM pg_catalog.pg_statistic_ext x JOIN pg_catalog.pg_namespace n ON n.oid = x.stxnamespace WHERE n.nspname = $1 AND x.stxname LIKE 'stat\\_ont\\_%'",
-    )?;
-    let heads_rows = conn
-        .query(
-            "SELECT c.relkind::text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = 'heads'",
-            &[PgParam::text(pg_schema)],
-        )
-        .map_err(|e| format!("catalog: {e}"))?;
-    let heads_partitioned = heads_rows.rows.first().and_then(|r| r.get(0)) == Some("p");
-    let have_parts = names(
-        conn,
-        "SELECT c.relname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relkind = 'r' AND c.relispartition",
-    )?;
-    let mut expected_parts = Vec::with_capacity(schema.object_types.len() + 1);
-    expected_parts.push("heads_default".to_string());
-    for name in schema.object_types.keys() {
-        expected_parts.push(pg_ident(&format!("heads_t_{name}")));
-    }
-    let missing = |want: &[String], have: &BTreeSet<String>| -> Vec<String> {
-        want.iter()
-            .filter(|n| !have.contains(*n))
-            .cloned()
-            .collect()
-    };
-    let (mi, mst, mp) = (
-        missing(&indexes, &have_indexes),
-        missing(&stats, &have_stats),
-        missing(&expected_parts, &have_parts),
-    );
-    let ok = mi.is_empty() && mst.is_empty() && heads_partitioned && mp.is_empty();
-    Ok((
-        json!({
-            "idx_ont": {"expected": indexes.len(), "present": have_indexes.len(), "missing": mi},
-            "stat_ont": {"expected": stats.len(), "present": have_stats.len(), "missing": mst},
-            "partitions": {
-                "heads_partitioned": heads_partitioned,
-                "expected": expected_parts.len(),
-                "present": have_parts.len(),
-                "missing": mp,
-            },
-        }),
-        ok,
-    ))
+    reader_check_schema(
+        &config,
+        &args.domain,
+        &args.schema,
+        Some(schema),
+        READER_VIEW,
+        &READER_DENIED,
+    )
 }
 
 fn now_secs() -> u64 {
@@ -873,41 +783,18 @@ fn run_install_ddl(args: &Args) -> Result<bool, String> {
         .schema(&args.domain)
         .cloned()
         .ok_or_else(|| format!("the SQLite store has no domain {}", args.domain))?;
-    let ddl = install_ddl(&schema, &args.schema, args.reader_role())
-        .map_err(|e| format!("the DDL: {e}"))?;
-    let mut conn = PgConn::connect(&own_wire(&wire(args, password), args.io_timeout_ms))
-        .map_err(|e| format!("cannot connect to PostgreSQL: {e}"))?;
-    let start = Instant::now();
-    let installed = (|| {
-        conn.batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED")
-            .map_err(|e| format!("install: {e}"))?;
-        conn.batch_execute(&format!("SET LOCAL lock_timeout = {LOCK_TIMEOUT_MS}"))
-            .map_err(|e| format!("install: {e}"))?;
-        let rows = conn
-            .query(
-                "SELECT count(*) FROM pg_catalog.pg_namespace WHERE nspname = $1",
-                &[PgParam::text(&args.schema)],
-            )
-            .map_err(|e| format!("install: {e}"))?;
-        if rows.rows.first().and_then(|r| r.get(0)) != Some("0") {
-            return Err(format!("the schema {} exists", args.schema));
-        }
-        for statement in &ddl {
-            conn.batch_execute(statement)
-                .map_err(|e| format!("install: {e}"))?;
-        }
-        conn.commit().map_err(|e| format!("install: {e}"))
-    })();
-    if installed.is_err() && !conn.is_broken() {
-        let _ = conn.rollback();
-    }
-    installed?;
+    let (statements, elapsed_ms) = install_fresh_schema(
+        &own_wire(&wire(args, password), args.io_timeout_ms),
+        &schema,
+        &args.schema,
+        args.reader_role(),
+    )?;
     let summary = json!({
         "ok": true,
         "domain": args.domain,
         "schema": args.schema,
-        "statements": ddl.len(),
-        "ms": ms(start),
+        "statements": statements,
+        "ms": elapsed_ms,
         "load_1m": load_1m(),
     });
     println!("{summary}");
@@ -1001,8 +888,7 @@ fn run_export(args: &Args) -> Result<bool, String> {
         }
         None => None,
     };
-    let mut conn = PgConn::connect(&own_wire(&wire(args, password), args.io_timeout_ms))
-        .map_err(|e| format!("cannot connect to PostgreSQL: {e}"))?;
+    let export_cfg = own_wire(&wire(args, password), args.io_timeout_ms);
     std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1012,8 +898,8 @@ fn run_export(args: &Args) -> Result<bool, String> {
     let start = Instant::now();
     let exported = (|| {
         let mut lite = open_export(&to)?;
-        let (rows, pg_sums) = export_domain(&mut conn, &args.schema, &mut lite)
-            .map_err(|e| format!("export: {e}"))?;
+        let (rows, pg_sums) =
+            export_schema_to_sqlite(&export_cfg, &args.domain, &args.schema, &mut lite)?;
         lite.close()
             .map_err(|_| "the new file does not close".to_string())?;
         let export_ms = ms(start);
@@ -1603,24 +1489,14 @@ fn run(argv: &[String]) -> Result<bool, String> {
         .map_err(|e| format!("SQLite snapshot: {e}"))?;
 
     let wire = wire(&args, password);
-    let mut conn = PgConn::connect(&copy_wire(&wire, args.io_timeout_ms))
-        .map_err(|e| format!("cannot connect to PostgreSQL: {e}"))?;
-    let start = Instant::now();
-    let copied = copy_domain(
-        &mut conn,
+    let synced = copy_and_reconcile_domain(
+        &copy_wire(&wire, args.io_timeout_ms),
         lite.connection(),
         &schema,
         &args.schema,
         reader_role,
-    )
-    .map_err(|e| format!("copy: {e}"))?;
-    let copy_ms = ms(start);
-    let start = Instant::now();
-    let lite_sums = reconcile_sqlite(lite.connection()).map_err(|e| format!("SQLite sums: {e}"))?;
-    let pg_sums =
-        reconcile_pg(&mut conn, &args.schema).map_err(|e| format!("PostgreSQL sums: {e}"))?;
-    let reconcile_ms = ms(start);
-    let (sums, sums_ok) = reconcile_json(&lite_sums, &pg_sums);
+    )?;
+    let (sums, sums_ok) = reconcile_json(&synced.lite_sums, &synced.pg_sums);
 
     let config = args.store_config(wire)?;
     let store =
@@ -1634,11 +1510,10 @@ fn run(argv: &[String]) -> Result<bool, String> {
     drop(pg);
     // A domain without a reader role has no reader to check: `reader: null`.
     let (reader_rights, reader_ok) = match reader {
-        Some(password) => reader_check(&args, password),
+        Some(password) => reader_check(&args, &schema, password),
         None => (Value::Null, true),
     };
-    let (derived, derived_ok) = derived_check(&mut conn, &schema, &args.schema)?;
-    let ok = sums_ok && pin_ok && functions_ok && reads_ok && reader_ok && derived_ok;
+    let ok = sums_ok && pin_ok && functions_ok && reads_ok && reader_ok && synced.derived_ok;
     let summary = json!({
         "ok": ok,
         "domain": args.domain,
@@ -1646,13 +1521,13 @@ fn run(argv: &[String]) -> Result<bool, String> {
         "pin": {"domain": pin.domain, "version": pin.version, "sha256": pin.sha256, "equal": pin_ok},
         "runs": args.runs,
         "load_1m": load_1m(),
-        "copy": {"ms": copy_ms, "rows": copied},
+        "copy": {"ms": synced.copy_ms, "rows": synced.copied},
         "reconcile": sums,
-        "reconcile_ms": reconcile_ms,
+        "reconcile_ms": synced.reconcile_ms,
         "functions": functions,
         "reads": reads,
         "reader": reader_rights,
-        "derived": derived,
+        "derived": synced.derived,
     });
     println!("{summary}");
     Ok(ok)

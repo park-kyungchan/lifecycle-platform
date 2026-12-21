@@ -211,6 +211,7 @@ name = "ont-pg"
 version = "0.1.0"
 dependencies = [
  "ont-core",
+ "ont-pg",
  "ont-sql",
  "rustix",
  "serde_json",
