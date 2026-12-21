@@ -16,7 +16,10 @@ use crate::ddl::{
     pack_function_sql, pack_function_tag, plain_hot_fields_stmt, quoted, revoke_packer_sql,
     stat_specs, trigger_function_sql, view_sqls,
 };
-use crate::wire::{PgConfig, PgConn, PgError, PgParam, PgRow, bytea_bytes};
+use crate::wire::{
+    PgConfig, PgConn, PgConnectionScope, PgError, PgParam, PgRow, bytea_bytes,
+    check_pg_connection_policy,
+};
 use ont_core::schema::{Schema, valid_name};
 use ont_sql::Refusal;
 use serde_json::{Value, json};
@@ -245,7 +248,8 @@ fn escape_lit(s: &str) -> String {
 
 /// Shared helper for `store.rs`: acquire transaction-scoped advisory lock
 /// sharing the exact lock space with `refresh-ddl` / `rollback-ddl` (`MF3-2`).
-pub fn try_advisory_xact_lock(conn: &mut PgConn, pg_schema: &str) -> Result<bool, PgError> {
+pub(crate) fn try_advisory_xact_lock(conn: &mut PgConn, pg_schema: &str) -> Result<bool, PgError> {
+    conn.assert_schema_allowed(pg_schema)?;
     let key = format!("{DDL_LOCK_PREFIX}{pg_schema}");
     let rows = conn.query(
         "SELECT pg_catalog.pg_try_advisory_xact_lock(pg_catalog.hashtextextended($1, 0))",
@@ -281,7 +285,11 @@ fn unlock_advisory_session(conn: &mut PgConn, pg_schema: &str) {
 
 /// Shared helper for `store.rs`: read persisted `ont_ddl_state_v1` from
 /// `COMMENT ON SCHEMA`. Fails closed on malformed or unsupported comments.
-pub fn read_ddl_state(conn: &mut PgConn, pg_schema: &str) -> Result<Option<DdlState>, PgError> {
+pub(crate) fn read_ddl_state(
+    conn: &mut PgConn,
+    pg_schema: &str,
+) -> Result<Option<DdlState>, PgError> {
+    conn.assert_schema_allowed(pg_schema)?;
     let rows = conn.query(
         "SELECT pg_catalog.obj_description(n.oid, 'pg_namespace') \
          FROM pg_catalog.pg_namespace n WHERE n.nspname = $1",
@@ -319,11 +327,12 @@ pub fn read_ddl_state(conn: &mut PgConn, pg_schema: &str) -> Result<Option<DdlSt
 /// Shared helper for `store.rs`: snapshot non-owner `SELECT` / `USAGE` grants
 /// (excluding `public`, owner, and `reader_role`) so view recreation keeps
 /// `ont_engine` read access on `corpus`.
-pub fn snapshot_preserved_grants(
+pub(crate) fn snapshot_preserved_grants(
     conn: &mut PgConn,
     pg_schema: &str,
     reader_role: Option<&str>,
 ) -> Result<PreservedGrants, PgError> {
+    conn.assert_schema_allowed(pg_schema)?;
     let mut out = PreservedGrants::default();
     let owner_rows = conn.query(
         "SELECT pg_catalog.pg_get_userbyid(n.nspowner) FROM pg_catalog.pg_namespace n WHERE n.nspname = $1",
@@ -525,7 +534,8 @@ fn has_function(conn: &mut PgConn, pg_schema: &str, name: &str) -> Result<bool, 
 
 /// Complete pre-flight ownership check across schema, all managed relations,
 /// partitions, views, indexes, and existing managed functions (`MF3-5`).
-pub fn check_ownership(conn: &mut PgConn, pg_schema: &str) -> Result<(), DdlError> {
+pub(crate) fn check_ownership(conn: &mut PgConn, pg_schema: &str) -> Result<(), DdlError> {
+    conn.assert_schema_allowed(pg_schema).map_err(pg_err)?;
     let me_rows = conn
         .query(
             "SELECT current_user, rolsuper FROM pg_catalog.pg_roles WHERE rolname = current_user",
@@ -694,12 +704,13 @@ fn audit_packer_functions(
 
 /// Audit ACL invariants inside a TX or during `check-ddl`. Always uses
 /// lowercase `'public'` (`N4-1`).
-pub fn audit_acls(
+pub(crate) fn audit_acls(
     conn: &mut PgConn,
     pg_schema: &str,
     reader_role: Option<&str>,
     expect_views: &[String],
 ) -> Result<Vec<String>, DdlError> {
+    conn.assert_schema_allowed(pg_schema).map_err(pg_err)?;
     let mut issues = Vec::new();
     let s = quoted(pg_schema);
     // 0. W10C-F11: forbid kcpalantir_ro as reader_role on work (R14 would grant view SELECT).
@@ -1015,10 +1026,27 @@ fn verify_backup_manifest(
 /// on `hot_fields` and `x`/`m` on the other 5 varlena columns per `N4-2`),
 /// trigger, packer tag, leaf indexes, statistics, and ACLs (`N4-1`).
 pub fn check_ddl(target: &DdlTarget, opts: &CheckOptions) -> Result<Value, DdlError> {
-    let mut conn = PgConn::connect(&target.config).map_err(pg_err)?;
+    let mut conn = PgConn::connect_checked(
+        &target.config,
+        PgConnectionScope::Domain {
+            domain: &target.domain,
+            pg_schema: &target.pg_schema,
+            schema: None,
+        },
+    )
+    .map_err(pg_err)?;
+    conn.assert_schema_allowed(&target.pg_schema)
+        .map_err(pg_err)?;
     check_ownership(&mut conn, &target.pg_schema)?;
     let pin = read_latest_schema(&mut conn, &target.pg_schema)?;
     let schema = parse_schema(&pin.bytes)?;
+    check_pg_connection_policy(
+        conn.database(),
+        &target.domain,
+        &target.pg_schema,
+        Some(&schema),
+    )
+    .map_err(pg_err)?;
     let state = read_ddl_state(&mut conn, &target.pg_schema).map_err(pg_err)?;
     let expected_hot_digest = ddl_digest(
         &schema,
@@ -1681,7 +1709,17 @@ pub fn refresh_ddl(
             ),
         ));
     }
-    let mut conn = PgConn::connect(&target.config).map_err(pg_err)?;
+    let mut conn = PgConn::connect_checked(
+        &target.config,
+        PgConnectionScope::Domain {
+            domain: &target.domain,
+            pg_schema: &target.pg_schema,
+            schema: None,
+        },
+    )
+    .map_err(pg_err)?;
+    conn.assert_schema_allowed(&target.pg_schema)
+        .map_err(pg_err)?;
     check_ownership(&mut conn, &target.pg_schema)?;
     if !try_advisory_session_lock(&mut conn, &target.pg_schema).map_err(pg_err)? {
         return Err(DdlError::new(
@@ -1701,9 +1739,18 @@ fn refresh_ddl_locked(
     backup: Option<&VerifiedBackup>,
     t0: Instant,
 ) -> Result<Value, DdlError> {
+    conn.assert_schema_allowed(&target.pg_schema)
+        .map_err(pg_err)?;
     // Re-read live schema pin AFTER acquiring advisory lock (closing TOCTOU, MF3-4).
     let pin = read_latest_schema(conn, &target.pg_schema)?;
     let schema = parse_schema(&pin.bytes)?;
+    check_pg_connection_policy(
+        conn.database(),
+        &target.domain,
+        &target.pg_schema,
+        Some(&schema),
+    )
+    .map_err(pg_err)?;
     let partitions = list_leaf_partitions(conn, &target.pg_schema)?;
     let expected_digest = ddl_digest(
         &schema,
@@ -2331,7 +2378,17 @@ pub fn rollback_ddl(
             "target must be legacy-fields-v0",
         ));
     }
-    let mut conn = PgConn::connect(&target.config).map_err(pg_err)?;
+    let mut conn = PgConn::connect_checked(
+        &target.config,
+        PgConnectionScope::Domain {
+            domain: &target.domain,
+            pg_schema: &target.pg_schema,
+            schema: None,
+        },
+    )
+    .map_err(pg_err)?;
+    conn.assert_schema_allowed(&target.pg_schema)
+        .map_err(pg_err)?;
     check_ownership(&mut conn, &target.pg_schema)?;
     if !try_advisory_session_lock(&mut conn, &target.pg_schema).map_err(pg_err)? {
         return Err(DdlError::new(
@@ -2351,9 +2408,18 @@ fn rollback_ddl_locked(
     backup: Option<&VerifiedBackup>,
     t0: Instant,
 ) -> Result<Value, DdlError> {
+    conn.assert_schema_allowed(&target.pg_schema)
+        .map_err(pg_err)?;
     // W10C-F5 / W10C-F9: re-read pin, partitions, and DDL state AFTER acquiring advisory lock.
     let pin = read_latest_schema(conn, &target.pg_schema)?;
     let schema = parse_schema(&pin.bytes)?;
+    check_pg_connection_policy(
+        conn.database(),
+        &target.domain,
+        &target.pg_schema,
+        Some(&schema),
+    )
+    .map_err(pg_err)?;
     let partitions = list_leaf_partitions(conn, &target.pg_schema)?;
     let current = read_ddl_state(conn, &target.pg_schema).map_err(pg_err)?;
     let cur_phase = current
@@ -2828,10 +2894,12 @@ fn rollback_ddl_locked(
 /// Used by `store.rs` `install_schema`/`install_planned` to pick the correct
 /// `DdlMode` and check the `MF3-2` intermediate-phase + `F4-1` pack-version
 /// guards right after acquiring `LOCK TABLE schema_installs` + advisory xact lock.
-pub fn guard_schema_install(
+pub(crate) fn guard_schema_install(
     conn: &mut PgConn,
     pg_schema: &str,
 ) -> Result<(DdlMode, Option<DdlState>), Refusal> {
+    conn.assert_schema_allowed(pg_schema)
+        .map_err(|e| e.refusal())?;
     if !try_advisory_xact_lock(conn, pg_schema).map_err(|_| Refusal {
         code: "store_failure",
         violations: Vec::new(),

@@ -14,6 +14,9 @@ pub mod engine_indexes;
 pub mod scram;
 pub mod store;
 pub mod sync;
+#[cfg(not(feature = "test-wire"))]
+pub(crate) mod wire;
+#[cfg(feature = "test-wire")]
 pub mod wire;
 
 pub use backup_trust::{DEFAULT_BACKUP_ROOT, load_verified_backup, load_verified_backup_with_root};
@@ -25,13 +28,20 @@ pub use ddl::{
 };
 pub use ddl_ops::{
     CheckOptions, DdlError, DdlTarget, RefreshOptions, RollbackOptions, RollbackReason,
-    VerifiedBackup, check_ddl, guard_schema_install, is_scratch_db_name, refresh_ddl, rollback_ddl,
+    VerifiedBackup, check_ddl, is_scratch_db_name, refresh_ddl, rollback_ddl,
 };
 pub use dialect::{TranslatedSql, translate_select, translate_select_views};
 pub use engine_indexes::{
     DEFAULT_MIN_XACT_AGE_SECS, DEFAULT_RECONCILE_BUDGET_SECS, ENGINE_ACTION_LOG_INDEXES,
     ENGINE_INDEX_LOCK_NS, EngineIndexSpec, ReconcileOptions, SKIP_RECONCILE_ENV,
-    probe_engine_indexes, reconcile_engine_indexes_on_conn, reconcile_engine_indexes_online,
+    reconcile_engine_indexes_online,
 };
+#[cfg(feature = "test-wire")]
+pub use engine_indexes::{probe_engine_indexes, reconcile_engine_indexes_on_conn};
 pub use store::{PgDomain, PgSnapshot, PgStore, PgStoreConfig, PgWrite};
-pub use wire::{Password, PgColumn, PgConfig, PgConn, PgError, PgParam, PgRow, PgRows, code_of};
+pub use wire::{
+    Password, PgColumn, PgConfig, PgError, PgParam, PgRow, PgRows, check_pg_connection_policy,
+    code_of,
+};
+#[cfg(feature = "test-wire")]
+pub use wire::{PgConn, PgConnectionScope};

@@ -67,6 +67,7 @@ fn preserve_packer_never_emits_create_or_replace_on_packer_or_trigger_fn() {
     let s = sample_schema();
     let ddl = install_ddl_with_mode(
         &s,
+        "scratch",
         "ont_desk",
         Some("desk_reader"),
         DdlMode::HotFields {
@@ -249,8 +250,8 @@ fn ddl_digest_is_deterministic_and_mode_sensitive() {
     let d_leg = ddl_digest(&s, &"a".repeat(64), "ont_desk", None, 0).unwrap();
     assert_eq!(d_hot, d_hot2);
     assert_ne!(d_hot, d_leg);
-    // Legacy install_ddl remains unchanged in signature and works.
-    let legacy = install_ddl(&s, "ont_desk", None).unwrap();
+    // Legacy install_ddl works with explicit database parameter.
+    let legacy = install_ddl(&s, "scratch", "ont_desk", None).unwrap();
     assert!(!legacy.iter().any(|x| x.contains("ont_pack_hot_fields")));
 }
 
@@ -259,6 +260,7 @@ fn install_ddl_forbids_kcpalantir_ro_as_reader_role_on_work() {
     let s = sample_schema();
     let err = install_ddl_with_mode(
         &s,
+        "scratch",
         "work",
         Some("kcpalantir_ro"),
         DdlMode::HotFields {
