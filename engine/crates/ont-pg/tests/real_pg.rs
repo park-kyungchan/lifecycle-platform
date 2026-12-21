@@ -1688,6 +1688,7 @@ fn wave18_online_engine_index_reconciler_and_usability() {
     let (qok, qprobe) = ont_pg::probe_engine_indexes(&mut conn, quoted_schema).unwrap();
     assert!(qok, "{qprobe:?}");
     assert_eq!(qprobe[0]["canonical_match"], true);
+    assert_eq!(qprobe[1]["canonical_match"], true);
     drop(conn);
     drop(db);
 }

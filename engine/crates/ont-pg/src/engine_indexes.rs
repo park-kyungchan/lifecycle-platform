@@ -162,7 +162,7 @@ pub const ENGINE_ACTION_LOG_INDEXES: &[EngineIndexSpec] = &[
         table: "action_log",
         columns: "((parameters::jsonb -> 'intent') ->> 'native_key'), seq DESC",
         predicate: Some("outcome = 'applied' AND action_type = 'add_criterion'"),
-        canonical_def_template: "CREATE INDEX action_log_add_criterion_intent_seq ON {schema}.action_log USING btree ((((parameters)::jsonb -> 'intent'::text) ->> 'native_key'::text), seq DESC) WHERE ((outcome = 'applied'::text) AND (action_type = 'add_criterion'::text))",
+        canonical_def_template: "CREATE INDEX action_log_add_criterion_intent_seq ON {schema}.action_log USING btree (((((parameters)::jsonb -> 'intent'::text) ->> 'native_key'::text)), seq DESC) WHERE ((outcome = 'applied'::text) AND (action_type = 'add_criterion'::text))",
     },
 ];
 
@@ -901,15 +901,19 @@ mod tests {
         );
         assert_eq!(
             partial.canonical_def("work"),
-            "CREATE INDEX action_log_add_criterion_intent_seq ON work.action_log USING btree ((((parameters)::jsonb -> 'intent'::text) ->> 'native_key'::text), seq DESC) WHERE ((outcome = 'applied'::text) AND (action_type = 'add_criterion'::text))"
+            "CREATE INDEX action_log_add_criterion_intent_seq ON work.action_log USING btree (((((parameters)::jsonb -> 'intent'::text) ->> 'native_key'::text)), seq DESC) WHERE ((outcome = 'applied'::text) AND (action_type = 'add_criterion'::text))"
+        );
+        assert_eq!(
+            partial.canonical_def("\"order\""),
+            "CREATE INDEX action_log_add_criterion_intent_seq ON \"order\".action_log USING btree (((((parameters)::jsonb -> 'intent'::text) ->> 'native_key'::text)), seq DESC) WHERE ((outcome = 'applied'::text) AND (action_type = 'add_criterion'::text))"
         );
         assert_eq!(
             partial.equivalent_def_for("work", "dup_partial"),
-            "CREATE INDEX dup_partial ON work.action_log USING btree ((((parameters)::jsonb -> 'intent'::text) ->> 'native_key'::text), seq DESC) WHERE ((outcome = 'applied'::text) AND (action_type = 'add_criterion'::text))"
+            "CREATE INDEX dup_partial ON work.action_log USING btree (((((parameters)::jsonb -> 'intent'::text) ->> 'native_key'::text)), seq DESC) WHERE ((outcome = 'applied'::text) AND (action_type = 'add_criterion'::text))"
         );
         assert_ne!(
             partial.equivalent_def_for("work", "dup_partial"),
-            "CREATE INDEX dup_partial ON work.action_log USING btree ((((parameters)::jsonb -> 'intent'::text) ->> 'native_key'::text), seq DESC)"
+            "CREATE INDEX dup_partial ON work.action_log USING btree (((((parameters)::jsonb -> 'intent'::text) ->> 'native_key'::text)), seq DESC)"
         );
     }
 
