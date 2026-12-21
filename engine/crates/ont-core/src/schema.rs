@@ -2452,6 +2452,18 @@ fn check_views(schema: &Schema) -> Vec<Violation> {
     out
 }
 
+/// PII classification declared by a schema.
+///
+/// Legacy zero-PII domains (`"work"`, `"corpus"`) default to [`Self::None`] when
+/// omitted; all other domains must explicitly declare `"none"` for installation
+/// into the zero-PII `corpus` PostgreSQL database. No runtime override exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PiiClassification {
+    None,
+    Restricted,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Schema {
@@ -2461,6 +2473,9 @@ pub struct Schema {
     pub domain: String,
     pub version: u64,
     pub namespace: Namespace,
+    /// Optional PII classification (`"none"` or `"restricted"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pii_classification: Option<PiiClassification>,
     #[serde(default)]
     pub scope_keys: Vec<String>,
     #[serde(default)]
@@ -2522,6 +2537,22 @@ impl CheckedSchema {
 }
 
 impl Schema {
+    /// Effective PII classification of this schema: the explicit
+    /// `pii_classification` when set, else `Some(PiiClassification::None)` for
+    /// legacy zero-PII domains (`"work"`, `"corpus"`), else `None` (unclassified).
+    pub fn effective_pii_classification(&self) -> Option<PiiClassification> {
+        self.pii_classification.or_else(|| {
+            matches!(self.domain.as_str(), "work" | "corpus").then_some(PiiClassification::None)
+        })
+    }
+
+    /// Whether this schema is permitted on the zero-PII `corpus` PostgreSQL
+    /// database: true only when [`Self::effective_pii_classification`] is
+    /// `Some(PiiClassification::None)`.
+    pub fn is_zero_pii(&self) -> bool {
+        self.effective_pii_classification() == Some(PiiClassification::None)
+    }
+
     /// The object types of this schema that implement the interface `name`,
     /// in byte order (none when `name` is no interface of this schema).
     pub fn implementers(&self, name: &str) -> Vec<&String> {

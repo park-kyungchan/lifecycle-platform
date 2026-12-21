@@ -872,6 +872,12 @@ fn parse_marker(bytes: &[u8]) -> Result<Option<PgStoreConfig>, Failure> {
         if !schemas.insert(pg_schema.clone()) {
             return Err(invalid(&format!("{at}/pg_schema"), "each schema once"));
         }
+        if ont_pg::check_pg_connection_policy(&database, &name, &pg_schema, None).is_err() {
+            return Err(invalid(
+                &at,
+                "domain and pg_schema must satisfy PostgreSQL zero-PII isolation policy",
+            ));
+        }
         domains.push(PgDomain {
             name,
             pg_schema,

@@ -47,10 +47,10 @@ fn find<'a>(ddl: &'a [String], prefix: &str) -> &'a str {
 #[test]
 fn checks_names_and_is_deterministic_and_rerunnable() {
     let schema = desk();
-    let ddl = install_ddl(&schema, "ont_desk", Some("ont_reader")).unwrap();
+    let ddl = install_ddl(&schema, "scratch", "ont_desk", Some("ont_reader")).unwrap();
     assert_eq!(
         ddl,
-        install_ddl(&schema, "ont_desk", Some("ont_reader")).unwrap()
+        install_ddl(&schema, "scratch", "ont_desk", Some("ont_reader")).unwrap()
     );
     for s in &ddl {
         let rerunnable = s.contains("IF NOT EXISTS")
@@ -68,7 +68,9 @@ fn checks_names_and_is_deterministic_and_rerunnable() {
     }
     for (pg, reader) in [("Bad", "r"), ("s", "bad-role"), ("", "r"), ("s", "")] {
         assert_eq!(
-            install_ddl(&schema, pg, Some(reader)).unwrap_err().code,
+            install_ddl(&schema, "scratch", pg, Some(reader))
+                .unwrap_err()
+                .code,
             "store_failure"
         );
     }
@@ -83,7 +85,7 @@ fn checks_names_and_is_deterministic_and_rerunnable() {
 // spec: specs/ont/store-pg.md#R10
 #[test]
 fn creates_the_tables_and_the_time_functions() {
-    let ddl = install_ddl(&desk(), "ont_desk", Some("ont_reader")).unwrap();
+    let ddl = install_ddl(&desk(), "scratch", "ont_desk", Some("ont_reader")).unwrap();
     assert_eq!(ddl[0], "CREATE SCHEMA IF NOT EXISTS \"ont_desk\"");
     for table in [
         "schema_installs",
@@ -154,7 +156,7 @@ fn creates_the_tables_and_the_time_functions() {
 // spec: specs/ont/store-pg.md#R11
 #[test]
 fn indexes_and_statistics_per_type() {
-    let ddl = install_ddl(&desk(), "ont_desk", Some("ont_reader")).unwrap();
+    let ddl = install_ddl(&desk(), "scratch", "ont_desk", Some("ont_reader")).unwrap();
     assert!(ddl.contains(&"CREATE INDEX IF NOT EXISTS \"idx_ont_desk_task_status\" ON \"ont_desk\".\"heads_t_desk_task\" ((((fields #>> '{status,value}') COLLATE \"C\"))) WHERE NOT retracted".to_string()));
     assert!(ddl.contains(&"CREATE INDEX IF NOT EXISTS \"idx_ont_desk_task_due\" ON \"ont_desk\".\"heads_t_desk_task\" ((CAST((fields #>> '{due,value}') AS bigint))) WHERE NOT retracted".to_string()));
     assert!(ddl.iter().any(|s| s.contains("\"idx_ont_desk_task_owner\"")
@@ -207,7 +209,13 @@ fn indexes_and_statistics_per_type() {
         );
     }
     // At most 8 columns and expressions, prioritizing status/state/role/etc.
-    let work = install_ddl(&repo_schema("work.schema.json"), "work", Some("ont_reader")).unwrap();
+    let work = install_ddl(
+        &repo_schema("work.schema.json"),
+        "corpus",
+        "work",
+        Some("ont_reader"),
+    )
+    .unwrap();
     for s in work.iter().filter(|s| s.starts_with("CREATE STATISTICS")) {
         assert!(s.matches("(fields").count() <= 6, "{s}");
     }
@@ -245,7 +253,7 @@ fn indexes_and_statistics_per_type() {
 // spec: specs/ont/store-pg.md#R12
 #[test]
 fn owner_rights_views() {
-    let ddl = install_ddl(&desk(), "ont_desk", Some("ont_reader")).unwrap();
+    let ddl = install_ddl(&desk(), "scratch", "ont_desk", Some("ont_reader")).unwrap();
     assert_eq!(
         find(&ddl, "CREATE VIEW \"ont_desk\".\"object_desk_task\""),
         "CREATE VIEW \"ont_desk\".\"object_desk_task\" WITH (security_invoker = false) AS SELECT key AS _key, revision AS _revision, sequence AS _sequence, scope AS _scope, \
@@ -275,7 +283,7 @@ CAST(CAST((fields #>> '{urgent,value}') AS boolean) AS integer) AS \"urgent\" FR
 // spec: specs/ont/store-pg.md#R13
 #[test]
 fn drops_stale_views_indexes_and_statistics_first() {
-    let ddl = install_ddl(&desk(), "ont_desk", Some("ont_reader")).unwrap();
+    let ddl = install_ddl(&desk(), "scratch", "ont_desk", Some("ont_reader")).unwrap();
     let at = |p: &str| ddl.iter().position(|s| s.starts_with(p)).unwrap();
     let cleanup_at = at("DO $ont$ DECLARE");
     let block = &ddl[cleanup_at];
@@ -297,7 +305,7 @@ fn drops_stale_views_indexes_and_statistics_first() {
 // spec: specs/ont/store-pg.md#R14
 #[test]
 fn reader_role_reads_views_only() {
-    let ddl = install_ddl(&desk(), "ont_desk", Some("ont_reader")).unwrap();
+    let ddl = install_ddl(&desk(), "scratch", "ont_desk", Some("ont_reader")).unwrap();
     let tail: Vec<&String> = ddl
         .iter()
         .filter(|s| s.starts_with("REVOKE") || s.starts_with("GRANT"))
@@ -321,7 +329,7 @@ fn reader_role_reads_views_only() {
         ("work.schema.json", "work"),
     ] {
         let schema = repo_schema(file);
-        let ddl = install_ddl(&schema, pg, Some("ont_reader")).unwrap();
+        let ddl = install_ddl(&schema, "corpus", pg, Some("ont_reader")).unwrap();
         let grant = ddl.last().unwrap();
         assert!(grant.starts_with("GRANT SELECT ON"));
         for t in schema.object_types.keys() {
@@ -351,7 +359,12 @@ fn install_ddl_without_reader_grants_nothing() {
         (repo_schema("corpus.schema.json"), "corpus"),
         (repo_schema("work.schema.json"), "work"),
     ] {
-        let none = install_ddl(&schema, pg, None).unwrap();
+        let db = if schema.domain == "desk" {
+            "scratch"
+        } else {
+            "corpus"
+        };
+        let none = install_ddl(&schema, db, pg, None).unwrap();
         assert!(!none.iter().any(|s| s.starts_with("GRANT")), "{none:?}");
         assert!(!none.iter().any(|s| s.contains("ont_reader")), "{none:?}");
         let s = format!("\"{pg}\"");
@@ -378,7 +391,7 @@ fn install_ddl_without_reader_grants_nothing() {
         // With a reader the statements are the same ones as before, plus
         // the three revokes also name the reader, the partition revoke DO
         // block, then the usage, execute and view grants follow.
-        let some = install_ddl(&schema, pg, Some("ont_reader")).unwrap();
+        let some = install_ddl(&schema, db, pg, Some("ont_reader")).unwrap();
         let reader = "\"ont_reader\"";
         let mut expected: Vec<String> = none
             .iter()
@@ -408,7 +421,7 @@ fn install_ddl_without_reader_grants_nothing() {
         assert_eq!(some, expected);
     }
     assert_eq!(
-        install_ddl(&desk(), "ont_desk", Some("bad-role"))
+        install_ddl(&desk(), "scratch", "ont_desk", Some("bad-role"))
             .unwrap_err()
             .code,
         "store_failure"
@@ -419,7 +432,7 @@ fn install_ddl_without_reader_grants_nothing() {
 /// `DO` block masked, one statement a line, as SHA-256 hex.
 fn masked_sha256(schema: &Schema, pg: &str, reader: Option<&str>) -> String {
     use sha2::{Digest, Sha256};
-    let ddl = install_ddl(schema, pg, reader).unwrap();
+    let ddl = install_ddl(schema, "scratch", pg, reader).unwrap();
     let masked: Vec<&str> = ddl
         .iter()
         .map(|s| {
@@ -462,7 +475,12 @@ fn statistics_objects_are_mcv_only() {
         (repo_schema("corpus.schema.json"), "corpus"),
         (repo_schema("work.schema.json"), "work"),
     ] {
-        let ddl = install_ddl(&schema, pg, Some("ont_reader")).unwrap();
+        let db = if schema.domain == "desk" {
+            "scratch"
+        } else {
+            "corpus"
+        };
+        let ddl = install_ddl(&schema, db, pg, Some("ont_reader")).unwrap();
         let stats: Vec<&String> = ddl
             .iter()
             .filter(|s| {
@@ -498,7 +516,7 @@ fn statistics_objects_are_mcv_only() {
 // spec: specs/ont/store-pg.md#R13
 #[test]
 fn cleanup_drops_statistics_of_other_kinds() {
-    let ddl = install_ddl(&desk(), "ont_desk", Some("ont_reader")).unwrap();
+    let ddl = install_ddl(&desk(), "scratch", "ont_desk", Some("ont_reader")).unwrap();
     let at = |p: &str| ddl.iter().position(|s| s.starts_with(p)).unwrap();
     let cleanup_at = at("DO $ont$ DECLARE");
     let block = &ddl[cleanup_at];
@@ -525,7 +543,7 @@ fn default_type_name_does_not_collide_with_default_partition() {
             "default":{"owner":"ontology","primary_key":{"from":"$action_id"},
                 "properties":{"name":{"type":"string","required":true}}}}});
     let schema = Schema::parse(v.to_string().as_bytes()).unwrap();
-    let ddl = install_ddl(&schema, "ont_desk", None).unwrap();
+    let ddl = install_ddl(&schema, "scratch", "ont_desk", None).unwrap();
     find(
         &ddl,
         "CREATE TABLE IF NOT EXISTS \"ont_desk\".heads_default PARTITION OF \"ont_desk\".heads DEFAULT",
@@ -546,6 +564,7 @@ fn default_type_name_does_not_collide_with_default_partition() {
                 "properties":{"name":{"type":"string","required":true}}}}});
     let ddl2 = install_ddl(
         &Schema::parse(v2.to_string().as_bytes()).unwrap(),
+        "scratch",
         "ont_desk",
         None,
     )

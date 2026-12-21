@@ -159,7 +159,16 @@ fn hex(bytes: &[u8]) -> String {
 /// The answer of the mock to one statement: the install row of the
 /// fixture (or `42P01`, no table, when not installed), no row for any
 /// other read and a command tag for the rest.
-fn rule(sql: &str, installed: bool) -> Reply {
+fn rule(sql: &str, database: &str, installed: bool) -> Reply {
+    if sql == "SET search_path = ''" {
+        return Reply::Done("SET");
+    }
+    if sql == "SELECT current_database()" {
+        return Reply::Rows(
+            vec![("current_database", 25)],
+            vec![vec![Some(database.to_string())]],
+        );
+    }
     let cols = vec![("version", 20), ("sha256", 25), ("bytes", 17)];
     let version: Value = serde_json::from_slice::<Value>(FIXTURE).unwrap()["version"].clone();
     let sha = ont_pg::store::sha256_hex(FIXTURE);
@@ -258,6 +267,11 @@ fn serve(mut s: UnixStream, installed: bool, log: &Mutex<Seen>) {
         let v = cstr(&startup, &mut at);
         params.push((k, v));
     }
+    let database = params
+        .iter()
+        .find(|(k, _)| k == "database")
+        .map(|(_, v)| v.clone())
+        .unwrap_or_default();
     log.lock().unwrap().startups.push(params);
     send(&mut s, b'R', &0i32.to_be_bytes());
     send(&mut s, b'S', b"server_version\x0017.2\x00");
@@ -269,7 +283,7 @@ fn serve(mut s: UnixStream, installed: bool, log: &Mutex<Seen>) {
             b'Q' => {
                 let text = cstr(&body, &mut at);
                 log.lock().unwrap().sqls.push(text.clone());
-                answer(&mut s, &rule(&text, installed));
+                answer(&mut s, &rule(&text, &database, installed));
                 send(&mut s, b'Z', b"I");
             }
             b'P' => {
@@ -280,7 +294,7 @@ fn serve(mut s: UnixStream, installed: bool, log: &Mutex<Seen>) {
                 log.lock().unwrap().sqls.push(sql.clone());
                 send(&mut s, b'1', &[]);
                 send(&mut s, b'2', &[]);
-                answer(&mut s, &rule(&sql, installed));
+                answer(&mut s, &rule(&sql, &database, installed));
                 send(&mut s, b'Z', b"I");
             }
             b'X' => return,
@@ -594,13 +608,55 @@ fn schema_install_on_pg_is_store_failure() {
         // No file of the directory was written: no backup, no copy.
         assert_eq!(listing(&t.dir()), before, "{args:?}");
     }
-    // Only the statements of the open (the latest install) reached the
-    // server: no DDL, no INSERT, no lock.
-    for sql in mock.sqls() {
+    // Only the statements of the open (connect hardening + latest install)
+    // reached the server: no DDL, no INSERT, no lock.
+    let sqls = mock.sqls();
+    assert!(
+        sqls.iter().any(|s| s == "SET search_path = ''"),
+        "{sqls:#?}"
+    );
+    assert!(
+        sqls.iter().any(|s| s == "SELECT current_database()"),
+        "{sqls:#?}"
+    );
+    for sql in sqls {
         assert!(
-            sql.contains("schema_installs ORDER BY version DESC"),
+            sql == "SET search_path = ''"
+                || sql == "SELECT current_database()"
+                || sql.contains("schema_installs ORDER BY version DESC"),
             "{sql}"
         );
     }
     assert_eq!(mock.connections(), calls.len());
+}
+
+// spec: specs/ont/store-pg.md#R37
+// spec: specs/ont/store-pg.md#R48
+#[test]
+fn marker_refuses_academy_domain_or_schema_on_corpus_before_connecting() {
+    let t = T::new();
+    let mock = Mock::new(&t, true);
+    for domains in [
+        json!([{"name":"academy","pg_schema":"academy"}]),
+        json!([{"name":"academy_memory","pg_schema":"academy_memory"}]),
+        json!([{"name":"work","pg_schema":"academy_pg"}]),
+        json!([{"name":"academy_work","pg_schema":"work"}]),
+    ] {
+        let marker = json!({
+            "backend": "postgresql",
+            "socket_dir": t.socket_dir(),
+            "port": PORT,
+            "database": "corpus",
+            "user": "ont_engine",
+            "domains": domains,
+        });
+        t.mark(&serde_json::to_vec(&marker).unwrap());
+        let out = t.run(&["describe"], &json!({}));
+        let answer = answer_of(&out);
+        assert_eq!(answer["status"], "refused", "{answer}");
+        assert_eq!(answer["code"], "backend_marker_invalid", "{answer}");
+        assert_eq!(answer["field"], "--sql-store", "{answer}");
+        assert_eq!(answer["detail"], "/domains/0", "{answer}");
+    }
+    assert_eq!(mock.connections(), 0);
 }

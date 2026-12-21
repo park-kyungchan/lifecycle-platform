@@ -15,7 +15,8 @@ use ont_pg::ddl::{derived_names, install_ddl, pg_ident};
 use ont_pg::store::{DOMAIN, sha256_hex};
 use ont_pg::sync::{copy_domain, reconcile_pg, reconcile_sqlite};
 use ont_pg::{
-    Password, PgConfig, PgConn, PgDomain, PgParam, PgStore, PgStoreConfig, translate_select,
+    Password, PgConfig, PgConn, PgConnectionScope, PgDomain, PgParam, PgStore, PgStoreConfig,
+    translate_select,
 };
 use ont_sql::{DomainRead, DomainWrite, Edit, Install, StoreBackend};
 use serde_json::{Value, json};
@@ -83,7 +84,7 @@ impl TestDb {
             COUNTER.fetch_add(1, Ordering::Relaxed)
         );
         let db = Self { env, name };
-        let mut admin = PgConn::connect(&db.env.wire(&db.env.database)).unwrap();
+        let mut admin = PgConn::connect_for_test(&db.env.wire(&db.env.database)).unwrap();
         admin
             .batch_execute(&format!("CREATE DATABASE \"{}\"", db.name))
             .unwrap();
@@ -103,17 +104,29 @@ impl TestDb {
         PgStoreConfig::with_domains(self.wire(), vec![domain]).unwrap()
     }
     fn conn(&self) -> PgConn {
-        PgConn::connect(&self.wire()).unwrap()
+        PgConn::connect_for_test(&self.wire()).unwrap()
+    }
+    fn conn_for(&self, domain: &str, pg_schema: &str) -> PgConn {
+        PgConn::connect_checked(
+            &self.wire(),
+            PgConnectionScope::Domain {
+                domain,
+                pg_schema,
+                schema: None,
+            },
+        )
+        .unwrap()
     }
 }
 impl Drop for TestDb {
     fn drop(&mut self) {
-        let dropped = PgConn::connect(&self.env.wire(&self.env.database)).and_then(|mut admin| {
-            admin.batch_execute(&format!(
-                "DROP DATABASE IF EXISTS \"{}\" WITH (FORCE)",
-                self.name
-            ))
-        });
+        let dropped =
+            PgConn::connect_for_test(&self.env.wire(&self.env.database)).and_then(|mut admin| {
+                admin.batch_execute(&format!(
+                    "DROP DATABASE IF EXISTS \"{}\" WITH (FORCE)",
+                    self.name
+                ))
+            });
         if let Err(e) = dropped {
             eprintln!("could not drop {}: {e}", self.name);
         }
@@ -204,7 +217,7 @@ fn scram_password_connect() {
     // Another password is refused by the server.
     let mut wrong = db.wire();
     wrong.password = Some(Password::new(format!("{}-wrong", db.env.password)));
-    assert!(PgConn::connect(&wrong).is_err());
+    assert!(PgConn::connect_for_test(&wrong).is_err());
 }
 
 // spec: specs/ont/store-pg.md#R24
@@ -535,7 +548,7 @@ fn unpartitioned_heads_guard_refuses_cleanly() {
     )
     .unwrap();
     let schema = Schema::parse(&corpus_bytes()).unwrap();
-    let ddl = install_ddl(&schema, "corpus", None).unwrap();
+    let ddl = install_ddl(&schema, &db.name, "corpus", None).unwrap();
     let mut saw_42809 = false;
     for stmt in ddl {
         if let Err(e) = conn.batch_execute(&stmt) {
@@ -565,7 +578,7 @@ fn sync_truncate_insert_analyze_on_partitioned_heads() {
     let edit = publication("item-sync-1", Change::Initial);
     lite_store.write(DOMAIN, |w| w.append(&edit)).unwrap();
     let lite_snap = lite_store.snapshot(DOMAIN).unwrap();
-    let mut conn = db.conn();
+    let mut conn = db.conn_for(DOMAIN, "corpus");
 
     // Run copy_domain twice to verify idempotent TRUNCATE + INSERT + ANALYZE.
     copy_domain(&mut conn, lite_snap.connection(), &schema, "corpus", None).unwrap();
@@ -747,7 +760,7 @@ WHERE n.nspname = 'corpus' AND x.stxname = 'stat_ont_item'",
     assert!(old_tag.is_empty(), "{old_tag}");
 
     // Re-running install_ddl replaces the stale stat with the prioritized one.
-    let ddl = install_ddl(&schema, DOMAIN, None).unwrap();
+    let ddl = install_ddl(&schema, &db.name, DOMAIN, None).unwrap();
     for stmt in &ddl {
         conn.batch_execute(stmt).unwrap();
     }
@@ -1037,7 +1050,7 @@ fn reader_role_reads_materialized_cte_view_only() {
     }
     impl Drop for DropRole {
         fn drop(&mut self) {
-            if let Ok(mut c) = PgConn::connect(&self.env.wire(&self.env.database)) {
+            if let Ok(mut c) = PgConn::connect_for_test(&self.env.wire(&self.env.database)) {
                 let _ = c.batch_execute(&format!("DROP ROLE IF EXISTS \"{}\"", self.role));
             }
         }
@@ -1264,7 +1277,34 @@ fn work55_plan_install_and_sql_functions() {
 fn wave18_online_engine_index_reconciler_and_usability() {
     let Some(env) = Env::read() else { return };
     let db = TestDb::create(env);
-    let mut conn = db.conn();
+    let mut conn = PgConn::connect_checked(
+        &db.wire(),
+        PgConnectionScope::StoreDomains {
+            domains: &[
+                PgDomain {
+                    name: "missing_schema".into(),
+                    pg_schema: "missing_schema".into(),
+                    reader_role: None,
+                },
+                PgDomain {
+                    name: "empty_s".into(),
+                    pg_schema: "empty_s".into(),
+                    reader_role: None,
+                },
+                PgDomain {
+                    name: "work".into(),
+                    pg_schema: "work".into(),
+                    reader_role: None,
+                },
+                PgDomain {
+                    name: "order".into(),
+                    pg_schema: "order".into(),
+                    reader_role: None,
+                },
+            ],
+        },
+    )
+    .unwrap();
 
     // 1. skip_env short-circuits cleanly without issuing DDL.
     let skipped = ont_pg::reconcile_engine_indexes_on_conn(
@@ -1326,7 +1366,7 @@ fn wave18_online_engine_index_reconciler_and_usability() {
     }))
     .unwrap();
     let schema = Schema::parse(&schema_json).unwrap();
-    for stmt in install_ddl(&schema, "work", None).unwrap() {
+    for stmt in install_ddl(&schema, &db.name, "work", None).unwrap() {
         conn.batch_execute(&stmt).unwrap();
     }
     conn.query(
@@ -1517,7 +1557,7 @@ fn wave18_online_engine_index_reconciler_and_usability() {
 
     // 13. Reserved-keyword/quoted schema identifier round-trip via format('%I', $1).
     let quoted_schema = "order";
-    for stmt in install_ddl(&schema, quoted_schema, None).unwrap() {
+    for stmt in install_ddl(&schema, &db.name, quoted_schema, None).unwrap() {
         conn.batch_execute(&stmt).unwrap();
     }
     let qres = ont_pg::reconcile_engine_indexes_on_conn(

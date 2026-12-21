@@ -10,7 +10,7 @@
 //! connection (`lock_timeout = 0`, bounded `statement_timeout`).
 use crate::ddl::{checked, quoted};
 use crate::ddl_ops::{DdlError, DdlTarget};
-use crate::wire::{PgConn, PgError, PgParam, PgRow};
+use crate::wire::{PgConn, PgConnectionScope, PgError, PgParam, PgRow};
 use serde_json::{Value, json};
 
 /// Two-key session advisory lock namespace (`'ont1'` = `0x6f6e7431`).
@@ -316,10 +316,27 @@ fn find_duplicate_indexes(
 ///
 /// Surfaces missing or `INVALID` engine indexes without triggering `idx_ont_%`
 /// catalog drift checks or `hot_fields` DDL refreshes.
+#[cfg(feature = "test-wire")]
 pub fn probe_engine_indexes(
     conn: &mut PgConn,
     pg_schema: &str,
 ) -> Result<(bool, Vec<Value>), DdlError> {
+    probe_engine_indexes_inner(conn, pg_schema)
+}
+
+#[cfg(not(feature = "test-wire"))]
+pub(crate) fn probe_engine_indexes(
+    conn: &mut PgConn,
+    pg_schema: &str,
+) -> Result<(bool, Vec<Value>), DdlError> {
+    probe_engine_indexes_inner(conn, pg_schema)
+}
+
+fn probe_engine_indexes_inner(
+    conn: &mut PgConn,
+    pg_schema: &str,
+) -> Result<(bool, Vec<Value>), DdlError> {
+    conn.assert_schema_allowed(pg_schema).map_err(pg_err)?;
     let formatted_schema = pg_format_ident(conn, pg_schema)?;
     let mut all_ok = true;
     let mut out = Vec::new();
@@ -404,7 +421,15 @@ pub fn reconcile_engine_indexes_online(
             "indexes": [],
         }));
     }
-    let mut conn = PgConn::connect(&target.config).map_err(pg_err)?;
+    let mut conn = PgConn::connect_checked(
+        &target.config,
+        PgConnectionScope::Domain {
+            domain: &target.domain,
+            pg_schema: &target.pg_schema,
+            schema: None,
+        },
+    )
+    .map_err(pg_err)?;
     let mut payload = reconcile_engine_indexes_on_conn(&mut conn, &target.pg_schema, opts)?;
     if let Some(obj) = payload.as_object_mut() {
         obj.insert("domain".to_string(), json!(target.domain));
@@ -417,7 +442,27 @@ pub fn reconcile_engine_indexes_online(
 
 /// Reconcile `ENGINE_ACTION_LOG_INDEXES` using an already-open direct
 /// connection outside any transaction block.
+#[cfg(feature = "test-wire")]
 pub fn reconcile_engine_indexes_on_conn(
+    conn: &mut PgConn,
+    pg_schema: &str,
+    opts: ReconcileOptions,
+) -> Result<Value, DdlError> {
+    reconcile_engine_indexes_on_conn_inner(conn, pg_schema, opts)
+}
+
+/// Reconcile `ENGINE_ACTION_LOG_INDEXES` using an already-open direct
+/// connection outside any transaction block.
+#[cfg(not(feature = "test-wire"))]
+pub(crate) fn reconcile_engine_indexes_on_conn(
+    conn: &mut PgConn,
+    pg_schema: &str,
+    opts: ReconcileOptions,
+) -> Result<Value, DdlError> {
+    reconcile_engine_indexes_on_conn_inner(conn, pg_schema, opts)
+}
+
+fn reconcile_engine_indexes_on_conn_inner(
     conn: &mut PgConn,
     pg_schema: &str,
     opts: ReconcileOptions,
@@ -432,6 +477,7 @@ pub fn reconcile_engine_indexes_on_conn(
         }));
     }
     checked(pg_schema).map_err(|r| DdlError::new(r.code, "invalid PostgreSQL schema name"))?;
+    conn.assert_schema_allowed(pg_schema).map_err(pg_err)?;
     if conn.transaction_status() != b'I' {
         return Err(DdlError::new(
             "concurrent_ddl_in_transaction",

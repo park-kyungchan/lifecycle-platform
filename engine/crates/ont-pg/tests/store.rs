@@ -8,7 +8,9 @@ use ont_core::{Change, Coverage, Knowledge, Lineage, Observation, Scope};
 use ont_pg::store::{DOMAIN, cell, sha256_hex};
 use ont_pg::sync::{Kind, TABLES, copy_domain, export_domain, reconcile_pg, reconcile_sqlite};
 use ont_pg::wire::{OID_BOOL, OID_FLOAT8, OID_INT4, OID_INT8, OID_JSONB, OID_NUMERIC, OID_TEXT};
-use ont_pg::{Password, PgConfig, PgConn, PgDomain, PgStore, PgStoreConfig, install_ddl};
+use ont_pg::{
+    Password, PgConfig, PgConn, PgConnectionScope, PgDomain, PgStore, PgStoreConfig, install_ddl,
+};
 use ont_sql::{
     ActionRow, DomainRead, DomainWrite, Edit, FnCall, HEADS_BY_KEYS_MAX, Install, SelectRefusal,
     SqlCell, StoreBackend,
@@ -83,11 +85,20 @@ impl Mock {
     fn config(&self) -> PgStoreConfig {
         PgStoreConfig::new(self.wire())
     }
+    fn all_sqls(&self) -> Vec<String> {
+        self.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|s| s.sql.clone())
+            .collect()
+    }
     fn sqls(&self) -> Vec<String> {
         self.seen
             .lock()
             .unwrap()
             .iter()
+            .filter(|s| s.sql != "SET search_path = ''" && s.sql != "SELECT current_database()")
             .map(|s| s.sql.clone())
             .collect()
     }
@@ -192,6 +203,15 @@ fn serve(mut s: TcpStream, rule: &Rule, log: &Mutex<Vec<Seen>>) {
     if s.read_exact(&mut startup).is_err() {
         return;
     }
+    let mut database = "corpus".to_string();
+    let mut sat = 4;
+    while sat < startup.len() && startup[sat] != 0 {
+        let k = cstr(&startup, &mut sat);
+        let v = cstr(&startup, &mut sat);
+        if k == "database" {
+            database = v;
+        }
+    }
     send(&mut s, b'R', &0i32.to_be_bytes());
     send(&mut s, b'S', b"server_version\x0017.2\x00");
     send(&mut s, b'Z', b"I");
@@ -210,7 +230,12 @@ fn serve(mut s: TcpStream, rule: &Rule, log: &Mutex<Vec<Seen>>) {
                     parsed: false,
                     closed: Vec::new(),
                 });
-                answer(&mut s, &rule(&text, &[]), 0);
+                let reply = if text == "SET search_path = ''" {
+                    Reply::Done("SET")
+                } else {
+                    rule(&text, &[])
+                };
+                answer(&mut s, &reply, 0);
                 send(&mut s, b'Z', b"I");
             }
             b'P' => {
@@ -268,7 +293,12 @@ fn serve(mut s: TcpStream, rule: &Rule, log: &Mutex<Vec<Seen>>) {
                 parsed = false;
                 send(&mut s, b'1', &[]);
                 send(&mut s, b'2', &[]);
-                answer(&mut s, &rule(&sql, &params), max_rows);
+                let reply = if sql == "SELECT current_database()" {
+                    one("current_database", OID_TEXT, &database)
+                } else {
+                    rule(&sql, &params)
+                };
+                answer(&mut s, &reply, max_rows);
                 send(&mut s, b'Z', b"I");
             }
             b'X' => return,
@@ -549,7 +579,7 @@ fn installs_the_ddl_then_the_row_under_the_lock() {
     let pin = store.install_schema(&bytes, &install).unwrap();
     assert_eq!(pin.sha256, sha256_hex(&bytes));
     assert_eq!(store.domains(), ["corpus"]);
-    let ddl = install_ddl(&corpus(), "corpus", Some("corpus_reader")).unwrap();
+    let ddl = install_ddl(&corpus(), "corpus", "corpus", Some("corpus_reader")).unwrap();
     let sqls = mock.sqls();
     assert_eq!(sqls[0], "BEGIN ISOLATION LEVEL READ COMMITTED");
     assert_eq!(sqls[1], "SET LOCAL lock_timeout = 10000");
@@ -1537,8 +1567,20 @@ fn copies_the_six_tables_and_reconciles_both_sides() {
         }
         Reply::Done("OK")
     });
-    let mut conn = PgConn::connect(&mock.wire()).unwrap();
     let schema = corpus();
+    let mut conn = PgConn::connect_checked(
+        &mock.wire(),
+        PgConnectionScope::Domain {
+            domain: "corpus",
+            pg_schema: "corpus",
+            schema: Some(&schema),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        mock.all_sqls(),
+        ["SET search_path = ''", "SELECT current_database()"]
+    );
     let copied = copy_domain(&mut conn, lite, &schema, "corpus", Some("corpus_reader")).unwrap();
     assert_eq!(
         copied,
@@ -1552,7 +1594,7 @@ fn copies_the_six_tables_and_reconciles_both_sides() {
         ])
     );
     let sqls = mock.sqls();
-    let ddl = install_ddl(&schema, "corpus", Some("corpus_reader")).unwrap();
+    let ddl = install_ddl(&schema, "corpus", "corpus", Some("corpus_reader")).unwrap();
     assert_eq!(sqls[0], "BEGIN ISOLATION LEVEL READ COMMITTED");
     assert_eq!(&sqls[2..2 + ddl.len()], &ddl[..]);
     assert_eq!(
@@ -1789,11 +1831,21 @@ fn with_domains_refuses_names_that_are_not_schema_names_or_repeat() {
     mock.clear();
     assert_eq!(PgStore::open(bad).unwrap_err().code, "store_failure");
     assert!(mock.sqls().is_empty(), "{:?}", mock.sqls());
-    // No domain at all serves nothing.
-    let none = PgStoreConfig::with_domains(mock.wire(), vec![]).unwrap();
-    let store = PgStore::open(none).unwrap();
-    assert!(store.domains().is_empty());
-    assert_eq!(store.snapshot(DOMAIN).unwrap_err().code, "unknown_domain");
+    // Empty domain list is refused pre-socket (StoreDomains requires >= 1 domain).
+    assert_eq!(
+        PgStoreConfig::with_domains(mock.wire(), vec![])
+            .unwrap_err()
+            .code,
+        "store_failure"
+    );
+    let empty_cfg = PgStoreConfig {
+        wire: mock.wire(),
+        domains: vec![],
+        select_timeout_ms: 5000,
+    };
+    mock.clear();
+    assert_eq!(PgStore::open(empty_cfg).unwrap_err().code, "store_failure");
+    assert!(mock.all_sqls().is_empty(), "{:?}", mock.all_sqls());
 }
 
 // spec: specs/ont/store-pg.md#R22
@@ -2048,7 +2100,7 @@ fn unconfigured_domain_is_unknown_domain() {
     let pin = store.install_schema(&work, &install).unwrap();
     assert_eq!(pin.sha256, sha256_hex(&work));
     assert_eq!(store.domains(), [DOMAIN, "work"]);
-    let ddl = install_ddl(&Schema::parse(&work).unwrap(), "work", None).unwrap();
+    let ddl = install_ddl(&Schema::parse(&work).unwrap(), "corpus", "work", None).unwrap();
     let sqls = half.sqls();
     let ddl_start = sqls
         .iter()
@@ -2276,7 +2328,15 @@ fn export_is_one_repeatable_read_snapshot() {
     std::fs::create_dir(&out_dir).unwrap();
     let path = out_dir.join("corpus.sqlite");
     let mut lite = new_lite(&path);
-    let mut conn = PgConn::connect(&mock.wire()).unwrap();
+    let mut conn = PgConn::connect_checked(
+        &mock.wire(),
+        PgConnectionScope::Domain {
+            domain: "corpus",
+            pg_schema: "corpus",
+            schema: None,
+        },
+    )
+    .unwrap();
     let (written, pg_sums) = export_domain(&mut conn, "corpus", &mut lite).unwrap();
     drop(lite);
     assert_eq!(
@@ -2401,7 +2461,7 @@ fn install_ddl_times_the_ddl_into_a_schema_that_does_not_exist() {
     let secrets = temp.0.join("secrets.json");
     std::fs::write(&secrets, json!({"postgres": PASSWORD}).to_string()).unwrap();
     let bin = env!("CARGO_BIN_EXE_ont-pg-corpus");
-    let ddl = install_ddl(&corpus(), "probe", Some("corpus_reader")).unwrap();
+    let ddl = install_ddl(&corpus(), "corpus", "probe", Some("corpus_reader")).unwrap();
     for (present, code) in [("0", 0), ("1", 2)] {
         let mock = Mock::new(move |sql, _| {
             if sql.starts_with("SELECT count(*) FROM pg_catalog.pg_namespace") {

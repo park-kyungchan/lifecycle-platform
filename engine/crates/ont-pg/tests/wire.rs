@@ -228,7 +228,7 @@ fn connects_with_scram_and_runs_queries() {
         log.push(read_msg(&mut s).unwrap());
         (startup, log)
     });
-    let mut conn = PgConn::connect(&config(port)).unwrap();
+    let mut conn = PgConn::connect_for_test(&config(port)).unwrap();
     assert_eq!(conn.transaction_status(), b'I');
     assert_eq!(conn.server_parameter("server_version"), Some("17.2"));
     let sets = conn.simple_query("SELECT 'a' AS x").unwrap();
@@ -309,7 +309,7 @@ fn refuses_other_methods_and_a_false_server() {
             send(&mut s, b'R', &auth(kind, b"salt"));
             read_msg(&mut s)
         });
-        let err = PgConn::connect(&config(port)).unwrap_err();
+        let err = PgConn::connect_for_test(&config(port)).unwrap_err();
         assert_eq!(err.code, "store_failure");
         assert!(err.message.contains("only SCRAM-SHA-256"), "{err}");
         assert_eq!(server.join().unwrap(), None, "no password message was sent");
@@ -319,7 +319,7 @@ fn refuses_other_methods_and_a_false_server() {
         send(&mut s, b'R', &auth(10, b"SCRAM-SHA-256-PLUS\x00\x00"));
         read_msg(&mut s)
     });
-    assert!(PgConn::connect(&config(port)).is_err());
+    assert!(PgConn::connect_for_test(&config(port)).is_err());
     assert_eq!(server.join().unwrap(), None);
     let (port, server) = mock(|mut s| {
         read_startup(&mut s);
@@ -327,7 +327,7 @@ fn refuses_other_methods_and_a_false_server() {
         after_auth(&mut s);
         ok
     });
-    let err = PgConn::connect(&config(port)).unwrap_err();
+    let err = PgConn::connect_for_test(&config(port)).unwrap_err();
     assert!(err.message.contains("signature"), "{err}");
     assert!(server.join().unwrap());
     // A server that skips the final message cannot end the exchange.
@@ -337,7 +337,7 @@ fn refuses_other_methods_and_a_false_server() {
         read_msg(&mut s);
         after_auth(&mut s);
     });
-    assert!(PgConn::connect(&config(port)).is_err());
+    assert!(PgConn::connect_for_test(&config(port)).is_err());
     server.join().unwrap();
     // Trust: AuthenticationOk at once.
     let (port, server) = mock(|mut s| {
@@ -345,7 +345,7 @@ fn refuses_other_methods_and_a_false_server() {
         after_auth(&mut s);
         read_msg(&mut s)
     });
-    let conn = PgConn::connect(&PgConfig::new("127.0.0.1", port, "u", "d")).unwrap();
+    let conn = PgConn::connect_for_test(&PgConfig::new("127.0.0.1", port, "u", "d")).unwrap();
     drop(conn);
     assert_eq!(server.join().unwrap().map(|m| m.0), Some(b'X'));
 }
@@ -394,7 +394,7 @@ fn keeps_the_password_out_of_sight_and_breaks_on_bad_frames() {
             ),
         );
     });
-    let err = PgConn::connect(&config(port)).unwrap_err();
+    let err = PgConn::connect_for_test(&config(port)).unwrap_err();
     server.join().unwrap();
     assert_eq!(err.sqlstate.as_deref(), Some("28P01"));
     assert!(!err.to_string().contains(PASSWORD) && !format!("{err:?}").contains(PASSWORD));
@@ -406,7 +406,7 @@ fn keeps_the_password_out_of_sight_and_breaks_on_bad_frames() {
         s.write_all(&[b'Z', 0, 0, 0, 2]).unwrap();
         read_msg(&mut s)
     });
-    let mut conn = PgConn::connect(&config(port)).unwrap();
+    let mut conn = PgConn::connect_for_test(&config(port)).unwrap();
     assert_eq!(
         conn.simple_query("SELECT 1").unwrap_err().code,
         "store_failure"
@@ -423,7 +423,7 @@ fn keeps_the_password_out_of_sight_and_breaks_on_bad_frames() {
         send(&mut s, b'D', b"\x00\x01\x00\x00\x00\x05ab");
         read_msg(&mut s)
     });
-    let mut conn = PgConn::connect(&config(port)).unwrap();
+    let mut conn = PgConn::connect_for_test(&config(port)).unwrap();
     assert_eq!(
         conn.simple_query("SELECT 1").unwrap_err().code,
         "store_failure"
@@ -450,7 +450,7 @@ fn keeps_the_password_out_of_sight_and_breaks_on_bad_frames() {
             ),
         );
     });
-    let mut conn = PgConn::connect(&config(port)).unwrap();
+    let mut conn = PgConn::connect_for_test(&config(port)).unwrap();
     let fatal = conn.simple_query("SELECT 1").unwrap_err();
     assert_eq!(fatal.sqlstate.as_deref(), Some("57P01"));
     assert!(fatal.message.contains("terminating connection"), "{fatal}");
@@ -494,7 +494,7 @@ fn connects_over_unix_socket() {
     });
     let mut c = PgConfig::new(&host, 5432, "ont_engine", "corpus");
     c.connect_timeout = Duration::from_secs(5);
-    let mut conn = PgConn::connect(&c).unwrap();
+    let mut conn = PgConn::connect_for_test(&c).unwrap();
     assert_eq!(conn.server_parameter("server_version"), Some("17.2"));
     let sets = conn.simple_query("SELECT 1 AS x").unwrap();
     assert_eq!(sets[0].rows[0].get(0), Some("1"));
@@ -513,7 +513,8 @@ fn connects_over_unix_socket() {
         send(&mut s, b'R', &auth(10, b"SCRAM-SHA-256\x00\x00"));
         read_msg(&mut s)
     });
-    let err = PgConn::connect(&PgConfig::new(&host, 5433, "ont_engine", "corpus")).unwrap_err();
+    let err =
+        PgConn::connect_for_test(&PgConfig::new(&host, 5433, "ont_engine", "corpus")).unwrap_err();
     assert_eq!(err.code, "store_failure");
     assert!(err.message.contains("password"), "{err}");
     assert_eq!(server.join().unwrap(), None);
@@ -530,7 +531,7 @@ fn connects_over_unix_socket() {
     });
     let mut c = PgConfig::new(&host, 5434, "ont_engine", "corpus");
     c.io_timeout = Some(Duration::from_millis(200));
-    let mut conn = PgConn::connect(&c).unwrap();
+    let mut conn = PgConn::connect_for_test(&c).unwrap();
     let err = conn.simple_query("SELECT 1").unwrap_err();
     assert_eq!(err.code, "store_failure");
     assert!(err.message.contains("store connection failed"), "{err}");
@@ -546,8 +547,8 @@ fn connects_over_unix_socket() {
     std::fs::remove_file(dir.join(".s.PGSQL.5434")).unwrap();
     // No socket, or no directory: the same refusal as a closed TCP port.
     for missing in [host.clone(), format!("{host}/none")] {
-        let err =
-            PgConn::connect(&PgConfig::new(&missing, 5432, "ont_engine", "corpus")).unwrap_err();
+        let err = PgConn::connect_for_test(&PgConfig::new(&missing, 5432, "ont_engine", "corpus"))
+            .unwrap_err();
         assert_eq!(err.code, "store_failure");
         assert_eq!(err.message, "cannot connect to the store");
         assert!(!err.message.contains(&host), "no path in the error");
@@ -555,7 +556,7 @@ fn connects_over_unix_socket() {
     let closed = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = closed.local_addr().unwrap().port();
     drop(closed);
-    let tcp = PgConn::connect(&PgConfig::new("127.0.0.1", port, "u", "d")).unwrap_err();
+    let tcp = PgConn::connect_for_test(&PgConfig::new("127.0.0.1", port, "u", "d")).unwrap_err();
     assert_eq!(tcp.code, "store_failure");
     assert_eq!(tcp.message, "cannot connect to the store");
     std::fs::remove_dir_all(&dir).unwrap();
@@ -676,7 +677,7 @@ fn prepared_cache_hits_separates_oids_and_handles_errors() {
         }
         batches
     });
-    let mut conn = PgConn::connect(&config(port)).unwrap();
+    let mut conn = PgConn::connect_for_test(&config(port)).unwrap();
     // 1: miss
     let r1 = conn
         .query_prepared("SELECT $1", &[PgParam::text("a")])
@@ -800,7 +801,7 @@ fn prepared_cache_evicts_lru_and_retries_stale_once() {
         }
         (closed, parses)
     });
-    let mut conn = PgConn::connect(&config(port)).unwrap();
+    let mut conn = PgConn::connect_for_test(&config(port)).unwrap();
     for i in 0..MAX_PREPARED_STATEMENTS {
         conn.query_prepared(&format!("SELECT {i}"), &[]).unwrap();
     }
@@ -882,7 +883,7 @@ fn unacknowledged_close_is_resent_after_error() {
         }
         closed_batches
     });
-    let mut conn = PgConn::connect(&config(port)).unwrap();
+    let mut conn = PgConn::connect_for_test(&config(port)).unwrap();
     conn.query_prepared("SELECT 1", &[]).unwrap();
     conn.clear_prepared();
     let err = conn.query_prepared("SELECT 2", &[]).unwrap_err();
@@ -973,7 +974,7 @@ fn stale_statement_inside_failed_tx_does_not_retry() {
         }
         batches
     });
-    let mut conn = PgConn::connect(&config(port)).unwrap();
+    let mut conn = PgConn::connect_for_test(&config(port)).unwrap();
     conn.query_prepared("SELECT 1", &[]).unwrap();
     let e2 = conn.query_prepared("SELECT 1", &[]).unwrap_err();
     assert_eq!(e2.sqlstate.as_deref(), Some("26000"));
@@ -1063,7 +1064,7 @@ fn query_raw_formats_reads_binary_bytea_and_text_columns() {
         }
         requested_formats
     });
-    let mut conn = PgConn::connect(&config(port)).unwrap();
+    let mut conn = PgConn::connect_for_test(&config(port)).unwrap();
     let res = conn
         .query_raw_formats("SELECT version, sha256, bytes FROM t", &[], &[0, 0, 1])
         .unwrap();
