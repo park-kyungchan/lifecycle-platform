@@ -1297,7 +1297,7 @@ fn write_deploy_state(state_dir: &str, marker: &Value) -> std::io::Result<()> {
     res
 }
 
-/// Read and validate `<state>/deploy-state.json` (schema == 1 and known state).
+/// Read and validate `<state>/deploy-state.json` (schema == 1, string native `install_id`, known state).
 fn read_deploy_state(state_dir: &str) -> Result<Option<Value>, ()> {
     let path = Path::new(state_dir).join(DEPLOY_STATE);
     let bytes = match std::fs::read(&path) {
@@ -1310,6 +1310,9 @@ fn read_deploy_state(state_dir: &str) -> Result<Option<Value>, ()> {
         return Err(());
     }
     if v["schema"].as_u64() != Some(1) {
+        return Err(());
+    }
+    if !v["install_id"].as_str().is_some_and(|s| !s.is_empty()) {
         return Err(());
     }
     let state = v["state"].as_str().ok_or(())?;
@@ -1325,6 +1328,15 @@ fn read_deploy_state(state_dir: &str) -> Result<Option<Value>, ()> {
         return Err(());
     }
     Ok(Some(v))
+}
+
+fn remove_deploy_state(state_dir: &str) -> std::io::Result<()> {
+    let path = Path::new(state_dir).join(DEPLOY_STATE);
+    match std::fs::remove_file(&path) {
+        Ok(()) => File::open(state_dir)?.sync_all(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 fn fsync_file_if_present(path: &Path) -> std::io::Result<()> {
@@ -1424,22 +1436,28 @@ fn opt_str<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
 }
 
-fn marker_request_id(a: Option<&Value>, install_id: &Value, target: &str) -> String {
-    if let Some(a) = a {
-        let kind = prop(a, "kind");
-        let commit = prop(a, "commit");
-        let attempt = field(a, "attempt");
-        if !kind.is_empty() && !commit.is_empty() && !attempt.is_null() {
-            return request_id(&kind, &commit, attempt);
-        }
+const CONTENT_BUNDLE_SUFFIXES: [&str; 9] = [
+    "",
+    ".sha256",
+    ".paths",
+    ".owned-before",
+    ".owned-before.sha256",
+    ".hooks",
+    ".hooks.sha256",
+    ".symlinks",
+    ".symlinks.sha256",
+];
+
+fn remove_content_bundle(tarball: &str) {
+    for suffix in CONTENT_BUNDLE_SUFFIXES {
+        let _ = std::fs::remove_file(format!("{tarball}{suffix}"));
     }
-    if let Some(key) = install_id["native_key"].as_str() {
-        return key.strip_prefix("act-").unwrap_or(key).to_owned();
+}
+
+fn clean_orphan_tarballs_since(bk: &str, since: &str) {
+    for tb in tarballs(bk, since) {
+        remove_content_bundle(&tb);
     }
-    if let Some(s) = install_id.as_str() {
-        return s.to_owned();
-    }
-    format!("ap.{target}.1")
 }
 
 /// Window 1 cleanup: remove orphan backup temp files/dirs and (when `clean_tarballs` is true)
@@ -1471,18 +1489,7 @@ fn clean_orphan_backups(c: &Call, keep: &[&str], clean_tarballs: bool) {
                 let sha_ok = Path::new(&format!("{full}.sha256")).is_file();
                 let paths_ok = Path::new(&format!("{full}.paths")).is_file();
                 if !sha_ok || !paths_ok {
-                    for suffix in [
-                        "",
-                        ".sha256",
-                        ".paths",
-                        ".owned-before",
-                        ".hooks",
-                        ".hooks.sha256",
-                        ".symlinks",
-                        ".symlinks.sha256",
-                    ] {
-                        let _ = std::fs::remove_file(format!("{full}{suffix}"));
-                    }
+                    remove_content_bundle(&full);
                 }
             }
         }
@@ -1490,13 +1497,15 @@ fn clean_orphan_backups(c: &Call, keep: &[&str], clean_tarballs: bool) {
 }
 
 /// Reconcile `<state>/deploy-state.json` across all 5 crash windows before any mutation:
-/// - W1: orphan backup temps / incomplete bundles -> clean & continue.
-/// - W2: `staging` & `!pair_at(&target)` -> verify bundle & restore content + binary -> W4.
+/// - W1: orphan backup temps / incomplete bundles (and tarballs after `started_at` when a `running`
+///   pre-staging forward attempt sits at `from`) -> clean & close unstarted attempt cleanly.
+/// - W2: `staging` & `!pair_at(&target)` -> verify bundle & unconditionally restore content + binary -> W4.
 /// - W3: `staging` & `pair_at(&target)` -> fsync swapped artifacts -> `committed` (0 rollback) and idempotent `close_install`; OR terminal marker with store `install_id` still `running` closes idempotently with exact `to` and both rollback handles.
 /// - W4: rollback verification -> `rolled_back` (`failed_restored`, `from_commit`) or
 ///   `rollback_failed` (`failed`, `"neither"`) halting further auto-rollouts.
-/// - W5: old marker-unaware `ap` downgrade -> reconcile stale `committed`/`rolled_back` marker
-///   against `pair_at(&from)` & `pair_at(&target)` (missing-marker running attempts pass to `dead()`).
+/// - W5: old marker-unaware `ap` downgrade/move -> reconcile stale `committed`/`rolled_back` marker
+///   against `pair_at(&from)`, `pair_at(&target)`, or a third commit `C` (closing any stranded
+///   `running` `install_id` and removing the stale `A->B` marker).
 fn reconcile_deploy_state(
     s: &mut impl System,
     c: &mut Call,
@@ -1508,6 +1517,36 @@ fn reconcile_deploy_state(
             let clean_tarballs =
                 c.r.get("rollback").is_none() && !running.iter().any(is_local_host);
             clean_orphan_backups(c, &[], clean_tarballs);
+            if c.r.get("rollback").is_none()
+                && let Some(a) = running
+                    .iter()
+                    .filter(|a| is_local_host(a) && prop(a, "kind") == "forward")
+                    .max_by_key(|a| prop(a, "started_at"))
+            {
+                let from = prop(a, "from");
+                let commit = prop(a, "commit");
+                let started = prop(a, "started_at");
+                let file = version(s, c);
+                if !from.is_empty() && from != commit && pair_at(s, c, &file, &from) {
+                    if !started.is_empty() {
+                        clean_orphan_tarballs_since(&c.bk, &started);
+                    }
+                    let req = match a["id"]["native_key"].as_str().filter(|k| !k.is_empty()) {
+                        Some(key) => key.to_owned(),
+                        None => request_id(&prop(a, "kind"), &commit, field(a, "attempt")),
+                    };
+                    let p = json!({
+                        "install": a["id"],
+                        "outcome": "not_started",
+                        "to": from,
+                        "code": "dead_call",
+                    });
+                    apply(s, c, "close_install", format!("{req}.close"), p)
+                        .map_err(|_| No("attempt_running", json!({"install": a["id"]})))?;
+                    c.rec["closed"] = json!({"install": a["id"], "outcome": "not_started"});
+                    return Ok(Some(a["id"].clone()));
+                }
+            }
             return Ok(None);
         }
         Err(()) => {
@@ -1528,7 +1567,7 @@ fn reconcile_deploy_state(
         .as_str()
         .unwrap_or_default()
         .to_owned();
-    let install_id = marker["install_id"].clone();
+    let install_key = marker["install_id"].as_str().unwrap_or_default().to_owned();
     let ap_bk = opt_str(&marker, "ap_backup_path").map(str::to_owned);
     let ap_sha = opt_str(&marker, "ap_backup_sha256").map(str::to_owned);
     let cnt_bk = opt_str(&marker, "content_backup_path").map(str::to_owned);
@@ -1542,8 +1581,10 @@ fn reconcile_deploy_state(
 
     let matched = running
         .iter()
-        .find(|a| is_local_host(a) && !install_id.is_null() && a["id"] == install_id);
-    let req = marker_request_id(matched, &install_id, &target);
+        .find(|a| is_local_host(a) && a["id"]["native_key"].as_str() == Some(install_key.as_str()));
+    let install_oid = matched
+        .map(|a| a["id"].clone())
+        .unwrap_or_else(|| id("install", &install_key));
 
     let send_close = |s: &mut _,
                       c: &mut Call,
@@ -1553,7 +1594,7 @@ fn reconcile_deploy_state(
                       h: (&Option<String>, &Option<String>)|
      -> Step<()> {
         let mut p = json!({
-            "install": install_id,
+            "install": install_oid,
             "outcome": outcome,
             "to": to,
             "code": code,
@@ -1561,7 +1602,7 @@ fn reconcile_deploy_state(
             "rollback_content": h.1,
         });
         drop_nulls(&mut p);
-        apply(s, c, "close_install", format!("{req}.close"), p).map(|_| ())
+        apply(s, c, "close_install", format!("{install_key}.close"), p).map(|_| ())
     };
 
     match state {
@@ -1575,11 +1616,11 @@ fn reconcile_deploy_state(
                     json!("rollback_failed"),
                     (&rb_bin_rec, &rb_cnt_rec),
                 );
-                c.rec["closed"] = json!({"install": install_id, "outcome": "failed"});
+                c.rec["closed"] = json!({"install": install_oid, "outcome": "failed"});
             }
             Err(No(
                 "rollback_failed",
-                json!({"install": install_id, "from_commit": from, "target_commit": target}),
+                json!({"install": install_oid, "from_commit": from, "target_commit": target}),
             ))
         }
         "staging" => {
@@ -1618,18 +1659,18 @@ fn reconcile_deploy_state(
                 }
                 if matched.is_some() {
                     send_close(s, c, "installed", &target, Value::Null, (&bin_h, &cnt_h))
-                        .map_err(|_| No("attempt_running", json!({"install": install_id})))?;
-                    c.rec["closed"] = json!({"install": install_id, "outcome": "installed"});
-                    return Ok(Some(install_id));
+                        .map_err(|_| No("attempt_running", json!({"install": install_oid})))?;
+                    c.rec["closed"] = json!({"install": install_oid, "outcome": "installed"});
+                    return Ok(Some(install_oid));
                 }
                 Ok(None)
             } else {
-                // W2 -> W4: staging & !pair_at(&target) -> verify bundle & restore content + binary.
+                // W2 -> W4: staging & !pair_at(&target) -> verify bundle & unconditionally restore content + binary.
                 if manifest(s, c, &target).is_none() && manifest(s, c, &from).is_none() {
-                    return Err(No("attempt_running", json!({"install": install_id})));
+                    return Err(No("attempt_running", json!({"install": install_oid})));
                 }
                 if !checkout(s, &c.clone, &target) && !checkout(s, &c.clone, &from) {
-                    return Err(No("attempt_running", json!({"install": install_id})));
+                    return Err(No("attempt_running", json!({"install": install_oid})));
                 }
                 let fallback_from_sha = matched.map(|a| prop(a, "from_sha256"));
                 let ap_sha_eff = ap_sha
@@ -1644,20 +1685,22 @@ fn reconcile_deploy_state(
                     .as_deref()
                     .filter(|p| verify_content_backup(s, c, &from, p, cnt_sha.as_deref()))
                     .map(str::to_owned);
-                if let Some(t) = &valid_cnt
-                    && !tree_at(s, c, &from)
-                {
-                    let _ = installer(s, c, "content-rollback", &["rollback", t]);
-                }
-                if let Some(b) = &valid_bin
-                    && version(s, c).as_deref() != Some(from.as_str())
-                {
-                    let _ = installer(s, c, "ap-rollback", &["rollback", b]);
-                }
+                // Always run content rollback even if tree_at(&from) appears true (catches additive
+                // skills / updated .content-paths / hooks / symlinks).
+                let content_rb_ok = valid_cnt.as_ref().is_some_and(|t| {
+                    installer(s, c, "content-rollback", &["rollback", t]).exit == Some(0)
+                });
+                let bin_rb_ok = if version(s, c).as_deref() == Some(from.as_str()) {
+                    true
+                } else {
+                    valid_bin.as_ref().is_some_and(|b| {
+                        installer(s, c, "ap-rollback", &["rollback", b]).exit == Some(0)
+                    })
+                };
                 let after_file = version(s, c);
                 let out_bin = valid_bin.or(rb_bin_rec);
                 let out_cnt = valid_cnt.or(rb_cnt_rec);
-                if pair_at(s, c, &after_file, &from) {
+                if content_rb_ok && bin_rb_ok && pair_at(s, c, &after_file, &from) {
                     if fsync_pair_artifacts(s, c, &from).is_err() {
                         return Err(No(
                             "fsync_failed",
@@ -1682,17 +1725,22 @@ fn reconcile_deploy_state(
                             json!("dead_call"),
                             (&out_bin, &out_cnt),
                         )
-                        .map_err(|_| No("attempt_running", json!({"install": install_id})))?;
+                        .map_err(|_| No("attempt_running", json!({"install": install_oid})))?;
                         c.rec["closed"] =
-                            json!({"install": install_id, "outcome": "failed_restored"});
-                        return Ok(Some(install_id));
+                            json!({"install": install_oid, "outcome": "failed_restored"});
+                        return Ok(Some(install_oid));
                     }
                     Ok(None)
                 } else {
                     ds["state"] = json!("rollback_failed");
                     ds["rollback_binary"] = json!(out_bin);
                     ds["rollback_content"] = json!(out_cnt);
-                    let _ = write_deploy_state(&c.state, &ds);
+                    if write_deploy_state(&c.state, &ds).is_err() {
+                        return Err(No(
+                            "deploy_state_write_failed",
+                            json!({"stage": "reconcile_rollback_failed"}),
+                        ));
+                    }
                     if matched.is_some() {
                         let _ = send_close(
                             s,
@@ -1702,11 +1750,11 @@ fn reconcile_deploy_state(
                             json!("rollback_failed"),
                             (&out_bin, &out_cnt),
                         );
-                        c.rec["closed"] = json!({"install": install_id, "outcome": "failed"});
+                        c.rec["closed"] = json!({"install": install_oid, "outcome": "failed"});
                     }
                     Err(No(
                         "rollback_failed",
-                        json!({"install": install_id, "from_commit": from, "target_commit": target}),
+                        json!({"install": install_oid, "from_commit": from, "target_commit": target}),
                     ))
                 }
             }
@@ -1722,6 +1770,37 @@ fn reconcile_deploy_state(
             let clean_tarballs =
                 c.r.get("rollback").is_none() && !running.iter().any(is_local_host);
             clean_orphan_backups(c, &keep, clean_tarballs);
+            let file = version(s, c);
+            // W5b: old marker-unaware ap moved host to commit C (C != from && C != target).
+            if let Some(cur) = file.as_deref()
+                && cur != from
+                && cur != target
+                && pair_at(s, c, &file, cur)
+            {
+                if fsync_pair_artifacts(s, c, cur).is_err() {
+                    return Err(No(
+                        "fsync_failed",
+                        json!({"stage": "reconcile_stale_marker"}),
+                    ));
+                }
+                if matched.is_some() {
+                    let (outcome, to) = if state == "committed" {
+                        ("installed", target.as_str())
+                    } else {
+                        ("failed_restored", from.as_str())
+                    };
+                    send_close(s, c, outcome, to, Value::Null, (&rb_bin_rec, &rb_cnt_rec))
+                        .map_err(|_| No("attempt_running", json!({"install": install_oid})))?;
+                    c.rec["closed"] = json!({"install": install_oid, "outcome": outcome});
+                }
+                if remove_deploy_state(&c.state).is_err() {
+                    return Err(No(
+                        "deploy_state_write_failed",
+                        json!({"stage": "reconcile_stale_marker"}),
+                    ));
+                }
+                return Ok(matched.map(|_| install_oid));
+            }
             if matched.is_some() {
                 // W3b: terminal marker with store install_id still running -> idempotent close_install.
                 let (outcome, to) = if state == "committed" {
@@ -1730,27 +1809,40 @@ fn reconcile_deploy_state(
                     ("failed_restored", from.as_str())
                 };
                 send_close(s, c, outcome, to, Value::Null, (&rb_bin_rec, &rb_cnt_rec))
-                    .map_err(|_| No("attempt_running", json!({"install": install_id})))?;
-                c.rec["closed"] = json!({"install": install_id, "outcome": outcome});
-                return Ok(Some(install_id));
+                    .map_err(|_| No("attempt_running", json!({"install": install_oid})))?;
+                c.rec["closed"] = json!({"install": install_oid, "outcome": outcome});
+                return Ok(Some(install_oid));
             }
             // W5a: old marker-unaware ap downgrade -> reconcile stale marker against pair_at(&from) / pair_at(&target).
             if manifest(s, c, &from).is_some() && manifest(s, c, &target).is_some() {
-                let file = version(s, c);
                 if state == "committed"
                     && !pair_at(s, c, &file, &target)
                     && pair_at(s, c, &file, &from)
                 {
-                    let _ = fsync_pair_artifacts(s, c, &from);
+                    if fsync_pair_artifacts(s, c, &from).is_err() {
+                        return Err(No("fsync_failed", json!({"stage": "reconcile_downgrade"})));
+                    }
                     ds["state"] = json!("rolled_back");
-                    let _ = write_deploy_state(&c.state, &ds);
+                    if write_deploy_state(&c.state, &ds).is_err() {
+                        return Err(No(
+                            "deploy_state_write_failed",
+                            json!({"stage": "reconcile_downgrade"}),
+                        ));
+                    }
                 } else if state == "rolled_back"
                     && !pair_at(s, c, &file, &from)
                     && pair_at(s, c, &file, &target)
                 {
-                    let _ = fsync_pair_artifacts(s, c, &target);
+                    if fsync_pair_artifacts(s, c, &target).is_err() {
+                        return Err(No("fsync_failed", json!({"stage": "reconcile_upgrade"})));
+                    }
                     ds["state"] = json!("committed");
-                    let _ = write_deploy_state(&c.state, &ds);
+                    if write_deploy_state(&c.state, &ds).is_err() {
+                        return Err(No(
+                            "deploy_state_write_failed",
+                            json!({"stage": "reconcile_upgrade"}),
+                        ));
+                    }
                 }
             }
             Ok(None)
@@ -2226,7 +2318,10 @@ fn deliver_pair(
     )?;
     let started_at = stamp(s.wall());
     let install_id = c.rec["install"].clone();
-    let request = format!("ap.{tip}.{attempt}");
+    let request = install_id["native_key"]
+        .as_str()
+        .filter(|k| !k.is_empty())
+        .map_or_else(|| format!("ap.{tip}.{attempt}"), str::to_owned);
     // 9. 4-stage atomic rollout:
     //    (a) Backup BEFORE any mutation: install-ap.sh backup (fsync + SHA-256 readback) and
     //        install-content.sh backup (full bundle + fsync + SHA-256 + rollback-check).
@@ -2322,7 +2417,7 @@ fn deliver_pair(
     //    (b) Write deploy-state.json (state: "staging") atomically (mode 0600).
     let mut ds = json!({
         "schema": 1,
-        "install_id": install_id,
+        "install_id": request,
         "state": "staging",
         "from_commit": from,
         "target_commit": tip,
@@ -2381,51 +2476,28 @@ fn deliver_pair(
             return Err(e);
         }
         // Fsync swapped binary + swapped content/ files + parent dirs strictly before writing committed.
+        // On fsync or terminal marker write failure, leave marker=staging and store=running so the next
+        // startup's W3a retries fsync -> committed -> close_install(installed).
         if fsync_pair_artifacts(s, c, &tip).is_err() {
-            let p = json!({"install": c.rec["install"], "outcome": "failed", "to": tip, "code": "fsync_failed"});
-            close(s, c, &request, p, h);
-            c.rec["index"]["after"] = json!(index(s, c));
             return Err(No("fsync_failed", json!({"stage": "committed"})));
         }
         ds["state"] = json!("committed");
         ds["rollback_binary"] = json!(h.0);
         ds["rollback_content"] = json!(h.1);
         if write_deploy_state(&c.state, &ds).is_err() {
-            let p = json!({"install": c.rec["install"], "outcome": "failed", "to": tip, "code": "deploy_state_write_failed"});
-            close(s, c, &request, p, h);
-            c.rec["index"]["after"] = json!(index(s, c));
             return Err(No(
                 "deploy_state_write_failed",
                 json!({"stage": "committed"}),
             ));
         }
         ("installed", tip.as_str())
-    } else if pair_at(s, c, &file, &from) {
+    } else {
+        // Verify rollback bundle (SHA-256 + rollback-check), unconditionally restore content
+        // (catches additive new skills / updated .content-paths even when tree_at(&from) appears true)
+        // and binary if needed, then verify pair_at(&from) and fsync before writing rolled_back.
         let busy = ran
             .get(content_idx + 1)
             .is_some_and(|r| r.code == "install_busy");
-        if fsync_pair_artifacts(s, c, &from).is_err() {
-            ds["state"] = json!("rollback_failed");
-            let _ = write_deploy_state(&c.state, &ds);
-            let p = json!({"install": c.rec["install"], "outcome": "failed", "to": "neither", "code": "fsync_failed"});
-            close(s, c, &request, p, h);
-            c.rec["index"]["after"] = json!(index(s, c));
-            return Ok(());
-        }
-        ds["state"] = json!("rolled_back");
-        ds["rollback_binary"] = json!(h.0);
-        ds["rollback_content"] = json!(h.1);
-        let _ = write_deploy_state(&c.state, &ds);
-        (
-            if busy {
-                "not_started"
-            } else {
-                "failed_restored"
-            },
-            from.as_str(),
-        )
-    } else {
-        // Verify rollback bundle (SHA-256 + rollback-check), restore content + binary, then verify pair_at(&from).
         let rb_bin = verify_ap_backup(s, c, &ap_backup_path, &ap_backup_sha256)
             .then(|| ap_backup_path.clone());
         let rb_cnt = verify_content_backup(
@@ -2437,37 +2509,60 @@ fn deliver_pair(
         )
         .then(|| content_backup_path.clone())
         .or_else(|| h.1.clone());
-        if let Some(t) = &rb_cnt
-            && !tree_at(s, c, &from)
-        {
-            ran.push(installer(s, c, "content-rollback", &["rollback", t]));
-        }
-        if let Some(b) = &rb_bin
-            && file.as_deref() != Some(from.as_str())
-        {
-            ran.push(installer(s, c, "ap-rollback", &["rollback", b]));
+        let content_rb_ok = if let Some(t) = &rb_cnt {
+            let r = installer(s, c, "content-rollback", &["rollback", t]);
+            let ok = r.exit == Some(0);
+            ran.push(r);
+            ok
+        } else {
+            false
+        };
+        let bin_rb_ok = if file.as_deref() == Some(from.as_str()) {
+            true
+        } else if let Some(b) = &rb_bin {
+            let r = installer(s, c, "ap-rollback", &["rollback", b]);
+            let ok = r.exit == Some(0);
+            ran.push(r);
+            ok
+        } else {
+            false
+        };
+        if code.is_null() {
+            code = first_code(&ran[content_idx..]);
         }
         let after_file = version(s, c);
         h = (rb_bin.or(h.0), rb_cnt.or(h.1));
-        if pair_at(s, c, &after_file, &from) {
+        if content_rb_ok && bin_rb_ok && pair_at(s, c, &after_file, &from) {
             if fsync_pair_artifacts(s, c, &from).is_err() {
-                ds["state"] = json!("rollback_failed");
-                ds["rollback_binary"] = json!(h.0);
-                ds["rollback_content"] = json!(h.1);
-                let _ = write_deploy_state(&c.state, &ds);
-                ("failed", "neither")
-            } else {
-                ds["state"] = json!("rolled_back");
-                ds["rollback_binary"] = json!(h.0);
-                ds["rollback_content"] = json!(h.1);
-                let _ = write_deploy_state(&c.state, &ds);
-                ("failed_restored", from.as_str())
+                return Err(No("fsync_failed", json!({"stage": "rolled_back"})));
             }
+            ds["state"] = json!("rolled_back");
+            ds["rollback_binary"] = json!(h.0);
+            ds["rollback_content"] = json!(h.1);
+            if write_deploy_state(&c.state, &ds).is_err() {
+                return Err(No(
+                    "deploy_state_write_failed",
+                    json!({"stage": "rolled_back"}),
+                ));
+            }
+            (
+                if busy {
+                    "not_started"
+                } else {
+                    "failed_restored"
+                },
+                from.as_str(),
+            )
         } else {
             ds["state"] = json!("rollback_failed");
             ds["rollback_binary"] = json!(h.0);
             ds["rollback_content"] = json!(h.1);
-            let _ = write_deploy_state(&c.state, &ds);
+            if write_deploy_state(&c.state, &ds).is_err() {
+                return Err(No(
+                    "deploy_state_write_failed",
+                    json!({"stage": "rollback_failed"}),
+                ));
+            }
             ("failed", left_at("failed", &from))
         }
     };

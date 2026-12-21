@@ -109,6 +109,8 @@ fn spawn_status(exit: i32, out: &str, err: &str, files: [File; 3]) -> std::io::R
         .spawn()
 }
 
+type Hook = Box<dyn Fn(&Path)>;
+
 struct Mock {
     t: PathBuf,
     file: Option<String>,
@@ -139,6 +141,7 @@ struct Mock {
     ap_rb_file_after: Option<Option<String>>,
     close_fails: bool,
     timer_mode: bool,
+    on_ap_hook: Option<Hook>,
 }
 
 impl Mock {
@@ -175,6 +178,7 @@ impl Mock {
             ap_rb_file_after: Some(Some(c(0))),
             close_fails: false,
             timer_mode: false,
+            on_ap_hook: None,
         };
         m.write_live_pair(&from);
         let report_path = m.p("report.md");
@@ -330,7 +334,7 @@ impl System for Mock {
                         if let Some((commit, path)) = spec.split_once(':') {
                             match path {
                                 "content/SHA256SUMS" => {
-                                    if commit == c(0) || commit == c(1) {
+                                    if commit == c(0) || commit == c(1) || commit == c(2) {
                                         Self::text(true, &manifest_for(commit))
                                     } else {
                                         Self::text(false, "")
@@ -585,6 +589,9 @@ impl System for Mock {
                     self.bytes = binary_bytes(f.as_deref().unwrap_or("none"));
                     fs::write(self.t.join("bin/ap"), &self.bytes).unwrap();
                 }
+                if let Some(hook) = &self.on_ap_hook {
+                    hook(&self.t);
+                }
                 spawn_status(self.ap_exit, "", "", files)
             }
             "content-rollback" => {
@@ -632,6 +639,7 @@ fn four_stage_rollout_lock_handoff_and_committed_marker() {
     // deploy-state.json was staging (mode 0600) when content swap started.
     let staging = m.marker_on_content_start.as_ref().unwrap();
     assert_eq!(staging["schema"], 1);
+    assert_eq!(staging["install_id"], format!("act-ap.{}.1", c(1)));
     assert_eq!(staging["state"], "staging");
     assert_eq!(staging["from_commit"], c(0));
     assert_eq!(staging["target_commit"], c(1));
@@ -640,6 +648,7 @@ fn four_stage_rollout_lock_handoff_and_committed_marker() {
     let final_m = m.read_marker().unwrap();
     assert_eq!(fs::metadata(m.marker_path()).unwrap().mode() & 0o777, 0o600);
     assert_eq!(final_m["schema"], 1);
+    assert_eq!(final_m["install_id"], format!("act-ap.{}.1", c(1)));
     assert_eq!(final_m["state"], "committed");
     assert_eq!(final_m["from_commit"], c(0));
     assert_eq!(final_m["target_commit"], c(1));
@@ -650,7 +659,11 @@ fn four_stage_rollout_lock_handoff_and_committed_marker() {
     assert_eq!(final_m["content_backup_sha256"].as_str().unwrap().len(), 64);
     assert_eq!(final_m["rollback_binary"], final_m["ap_backup_path"]);
     assert_eq!(final_m["rollback_content"], final_m["content_backup_path"]);
-    // close_install carries outcome=installed, to=target_commit, and both handles.
+    // close_install carries request_id=<install_id>.close, outcome=installed, to=target_commit, and both handles.
+    assert_eq!(
+        m.closes[0]["request_id"],
+        format!("act-ap.{}.1.close", c(1))
+    );
     let close = &m.closes[0]["parameters"];
     assert_eq!(close["outcome"], "installed");
     assert_eq!(close["to"], c(1));
@@ -738,7 +751,8 @@ fn w2_and_w4_staging_not_at_target_verifies_bundle_restores_and_closes() {
     let (cnt_bk, cnt_sha) = m.write_content_backup(&c(0), "agents-before-20261221T000000Z-7.tar");
     // Simulate mid-swap crash: content half-swapped, ap still at c(0).
     m.tree = None;
-    let id = oid("install", &format!("act-ap.{}.1", c(1)));
+    let id_key = format!("act-ap.{}.1", c(1));
+    let id = oid("install", &id_key);
     m.installs.push(json!({
         "id": id,
         "head": {"fields": {
@@ -757,7 +771,7 @@ fn w2_and_w4_staging_not_at_target_verifies_bundle_restores_and_closes() {
         m.marker_path(),
         json!({
             "schema": 1,
-            "install_id": id,
+            "install_id": id_key,
             "state": "staging",
             "from_commit": c(0),
             "target_commit": c(1),
@@ -779,6 +793,7 @@ fn w2_and_w4_staging_not_at_target_verifies_bundle_restores_and_closes() {
     assert_eq!(exit, 3, "{v}");
     assert_eq!(v["code"], "suppressed", "{v}");
     assert_eq!(m.launched, ["content-rollback"]);
+    assert_eq!(m.closes[0]["request_id"], format!("{id_key}.close"));
     let close = &m.closes[0]["parameters"];
     assert_eq!(close["outcome"], "failed_restored");
     assert_eq!(close["to"], c(0));
@@ -798,7 +813,8 @@ fn w3a_staging_at_target_commits_with_zero_rollback_and_closes() {
     m.tree = Some(c(1));
     m.bytes = binary_bytes(&c(1));
     m.write_live_pair(&c(1));
-    let id = oid("install", &format!("act-ap.{}.1", c(1)));
+    let id_key = format!("act-ap.{}.1", c(1));
+    let id = oid("install", &id_key);
     m.installs.push(json!({
         "id": id,
         "head": {"fields": {
@@ -817,7 +833,7 @@ fn w3a_staging_at_target_commits_with_zero_rollback_and_closes() {
         m.marker_path(),
         json!({
             "schema": 1,
-            "install_id": id,
+            "install_id": id_key,
             "state": "staging",
             "from_commit": c(0),
             "target_commit": c(1),
@@ -842,6 +858,7 @@ fn w3a_staging_at_target_commits_with_zero_rollback_and_closes() {
         m.launched
     );
     assert_eq!(m.read_marker().unwrap()["state"], "committed");
+    assert_eq!(m.closes[0]["request_id"], format!("{id_key}.close"));
     let close = &m.closes[0]["parameters"];
     assert_eq!(close["outcome"], "installed");
     assert_eq!(close["to"], c(1));
@@ -865,7 +882,8 @@ fn w3b_terminal_marker_reconciles_running_install_idempotently() {
             m.tree = Some(c(1));
             m.write_live_pair(&c(1));
         }
-        let id = oid("install", &format!("act-ap.{}.1", c(1)));
+        let id_key = format!("act-ap.{}.1", c(1));
+        let id = oid("install", &id_key);
         m.installs.push(json!({
             "id": id,
             "head": {"fields": {
@@ -884,7 +902,7 @@ fn w3b_terminal_marker_reconciles_running_install_idempotently() {
             m.marker_path(),
             json!({
                 "schema": 1,
-                "install_id": id,
+                "install_id": id_key,
                 "state": state,
                 "from_commit": c(0),
                 "target_commit": c(1),
@@ -907,7 +925,7 @@ fn w3b_terminal_marker_reconciles_running_install_idempotently() {
         assert_eq!(close["to"], want_to, "state={state}");
         assert_eq!(close["rollback_binary"], ap_bk, "state={state}");
         assert_eq!(close["rollback_content"], cnt_bk, "state={state}");
-        assert_eq!(m.closes[0]["request_id"], format!("ap.{}.1.close", c(1)));
+        assert_eq!(m.closes[0]["request_id"], format!("{id_key}.close"));
     }
 }
 
@@ -963,7 +981,7 @@ fn w5_old_ap_downgrade_reconciles_stale_marker_and_corrupt_marker_fails_closed()
         m.marker_path(),
         json!({
             "schema": 1,
-            "install_id": oid("install", "old-1"),
+            "install_id": "old-1",
             "state": "committed",
             "from_commit": c(0),
             "target_commit": c(1),
@@ -998,7 +1016,7 @@ fn w5_old_ap_downgrade_reconciles_stale_marker_and_corrupt_marker_fails_closed()
         m.marker_path(),
         json!({
             "schema": 1,
-            "install_id": oid("install", "old-2"),
+            "install_id": "old-2",
             "state": "rolled_back",
             "from_commit": c(0),
             "target_commit": c(1),
@@ -1025,4 +1043,307 @@ fn w5_old_ap_downgrade_reconciles_stale_marker_and_corrupt_marker_fails_closed()
     assert_eq!(exit, 2, "{v}");
     assert_eq!(v["code"], "deploy_state_unreadable", "{v}");
     assert!(m.launched.is_empty());
+
+    // Non-string (legacy object) install_id fails closed with deploy_state_unreadable.
+    let mut m = Mock::new("w5-obj-id");
+    fs::write(
+        m.marker_path(),
+        json!({
+            "schema": 1,
+            "install_id": oid("install", "act-ap.obj.1"),
+            "state": "staging",
+            "from_commit": c(0),
+            "target_commit": c(1),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (v, exit) = m.run();
+    assert_eq!(exit, 2, "{v}");
+    assert_eq!(v["code"], "deploy_state_unreadable", "{v}");
+    assert!(m.launched.is_empty());
+}
+
+#[test]
+fn w1_pre_staging_crash_with_running_install_cleans_orphan_tarballs_and_closes() {
+    let mut m = Mock::new("w1-running");
+    let ap_tmp = m.t.join("backup/.ap.backup.orphan");
+    let meta_dir = m.t.join("content-backup/.meta-orphan");
+    fs::write(&ap_tmp, b"tmp").unwrap();
+    fs::create_dir_all(&meta_dir).unwrap();
+    fs::write(meta_dir.join("x"), b"meta").unwrap();
+    // Complete tarball created BEFORE started_at must stay.
+    let (old_tar, _) = m.write_content_backup(&c(0), "agents-before-20261220T235959Z-1.tar");
+    fs::write(format!("{old_tar}.owned-before"), "AGENTS.md\n").unwrap();
+    fs::write(
+        format!("{old_tar}.owned-before.sha256"),
+        format!(
+            "{}  agents-before-20261220T235959Z-1.tar.owned-before\n",
+            sha(b"AGENTS.md\n")
+        ),
+    )
+    .unwrap();
+    // Complete tarball created AFTER started_at by the crashed backup must be cleaned.
+    let (orphan_tar, _) = m.write_content_backup(&c(0), "agents-before-20261221T000005Z-2.tar");
+    fs::write(format!("{orphan_tar}.owned-before"), "AGENTS.md\n").unwrap();
+    fs::write(
+        format!("{orphan_tar}.owned-before.sha256"),
+        format!(
+            "{}  agents-before-20261221T000005Z-2.tar.owned-before\n",
+            sha(b"AGENTS.md\n")
+        ),
+    )
+    .unwrap();
+
+    let id_key = format!("act-ap.{}.1", c(1));
+    let id = oid("install", &id_key);
+    let ap_sha = sha(&binary_bytes(&c(0)));
+    m.installs.push(json!({
+        "id": id,
+        "head": {"fields": {
+            "target": {"value": target()},
+            "host": {"value": oid("host", "local")},
+            "kind": {"value": "forward"},
+            "commit": {"value": c(1)},
+            "attempt": {"value": 1},
+            "from": {"value": c(0)},
+            "from_sha256": {"value": ap_sha},
+            "status": {"value": "running"},
+            "started_at": {"value": "2026-12-21T00:00:00Z"},
+        }}
+    }));
+
+    let (v, exit) = m.run();
+    assert_eq!(exit, 0, "{v}");
+    assert_eq!(v["end"], "installed", "{v}");
+    assert!(!ap_tmp.exists());
+    assert!(!meta_dir.exists());
+    assert!(!Path::new(&orphan_tar).exists());
+    assert!(!Path::new(&format!("{orphan_tar}.owned-before")).exists());
+    assert!(!Path::new(&format!("{orphan_tar}.owned-before.sha256")).exists());
+    assert!(
+        Path::new(&old_tar).exists(),
+        "older backup bundle must stay"
+    );
+    assert_eq!(m.closes[0]["request_id"], format!("{id_key}.close"));
+    assert_eq!(m.closes[0]["parameters"]["outcome"], "not_started");
+    assert_eq!(m.closes[0]["parameters"]["to"], c(0));
+    assert_eq!(m.closes[0]["parameters"]["code"], "dead_call");
+    assert_eq!(
+        v["closed"],
+        json!({"install": id, "outcome": "not_started"})
+    );
+}
+
+#[test]
+fn w2_and_live_rollback_always_run_content_rollback_even_when_tree_at_from() {
+    // 1. Live rollback: content succeeded (leaving tree matching c(0) manifest, e.g. additive skill)
+    //    and ap failed -> MUST still invoke content-rollback.
+    let mut m = Mock::new("live-uncond-rb");
+    m.content_tree_after = Some(Some(c(0)));
+    m.ap_exit = 1;
+    m.ap_file_after = Some(Some(c(0)));
+    let (v, exit) = m.run();
+    assert_eq!(exit, 3, "{v}");
+    assert_eq!(v["outcome"], "failed_restored", "{v}");
+    assert_eq!(
+        m.launched,
+        [
+            "ap-backup",
+            "content-backup",
+            "content",
+            "ap",
+            "content-rollback"
+        ]
+    );
+    assert_eq!(m.read_marker().unwrap()["state"], "rolled_back");
+
+    // 2. W2 recovery: staging marker, file at c(0), tree still passing c(0) manifest -> MUST still
+    //    invoke content-rollback, and if content-rollback fails -> rollback_failed ("neither").
+    let mut m = Mock::new("w2-uncond-rb-fail");
+    let (ap_bk, ap_sha) = m.write_ap_backup(&c(0));
+    let (cnt_bk, cnt_sha) = m.write_content_backup(&c(0), "agents-before-20261221T000000Z-10.tar");
+    m.content_rb_exit = 1;
+    let id_key = format!("act-ap.{}.1", c(1));
+    let id = oid("install", &id_key);
+    m.installs.push(json!({
+        "id": id,
+        "head": {"fields": {
+            "target": {"value": target()},
+            "host": {"value": oid("host", "local")},
+            "kind": {"value": "forward"},
+            "commit": {"value": c(1)},
+            "attempt": {"value": 1},
+            "from": {"value": c(0)},
+            "from_sha256": {"value": ap_sha},
+            "status": {"value": "running"},
+            "started_at": {"value": "2026-12-21T00:00:00Z"},
+        }}
+    }));
+    fs::write(
+        m.marker_path(),
+        json!({
+            "schema": 1,
+            "install_id": id_key,
+            "state": "staging",
+            "from_commit": c(0),
+            "target_commit": c(1),
+            "started_at": "2026-12-21T00:00:00Z",
+            "rollback_binary": ap_bk,
+            "rollback_content": cnt_bk,
+            "ap_backup_path": ap_bk,
+            "ap_backup_sha256": ap_sha,
+            "content_backup_path": cnt_bk,
+            "content_backup_sha256": cnt_sha,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (v, exit) = m.run();
+    assert_eq!(exit, 4, "{v}");
+    assert_eq!(v["code"], "rollback_failed", "{v}");
+    assert_eq!(m.launched, ["content-rollback"]);
+    assert_eq!(m.read_marker().unwrap()["state"], "rollback_failed");
+    assert_eq!(m.closes[0]["request_id"], format!("{id_key}.close"));
+    assert_eq!(m.closes[0]["parameters"]["outcome"], "failed");
+    assert_eq!(m.closes[0]["parameters"]["to"], "neither");
+}
+
+#[test]
+fn w3_fsync_failure_leaves_staging_and_running_without_closing_failed() {
+    let mut m = Mock::new("w3-fsync-fail");
+    // Symlinking dst/.content-paths to /dev/null forces fsync() to fail with EINVAL even as root.
+    m.on_ap_hook = Some(Box::new(|t| {
+        let p = t.join("dst/.content-paths");
+        let _ = fs::remove_file(&p);
+        std::os::unix::fs::symlink("/dev/null", &p).unwrap();
+    }));
+    let (v, exit) = m.run();
+    assert_eq!(exit, 2, "{v}");
+    assert_eq!(v["code"], "fsync_failed", "{v}");
+    assert!(
+        m.closes.is_empty(),
+        "must NOT close install as failed when fsync fails after pair_at(&tip)"
+    );
+    assert_eq!(m.read_marker().unwrap()["state"], "staging");
+    assert_eq!(
+        m.installs[0]["head"]["fields"]["status"]["value"],
+        "running"
+    );
+
+    // Next startup W3a retries fsync -> writes committed -> closes installed.
+    let _ = fs::remove_file(m.t.join("dst/.content-paths"));
+    fs::write(m.t.join("dst/.content-paths"), "AGENTS.md\nskills/a\n").unwrap();
+    m.on_ap_hook = None;
+    m.launched.clear();
+    let (v2, exit2) = m.run();
+    assert_eq!(exit2, 0, "{v2}");
+    assert_eq!(v2["end"], "current", "{v2}");
+    assert!(m.launched.is_empty());
+    assert_eq!(m.read_marker().unwrap()["state"], "committed");
+    assert_eq!(m.closes[0]["parameters"]["outcome"], "installed");
+    assert_eq!(m.closes[0]["parameters"]["to"], c(1));
+    assert_eq!(
+        m.closes[0]["request_id"],
+        format!("act-ap.{}.1.close", c(1))
+    );
+}
+
+#[test]
+fn w3_terminal_marker_write_error_blocks_close_install() {
+    let mut m = Mock::new("w3-marker-write-fail");
+    // Replacing state/deploy-state.json with a directory forces atomic rename() to fail with EISDIR even as root.
+    m.on_ap_hook = Some(Box::new(|t| {
+        let mp = t.join("state/deploy-state.json");
+        let saved = t.join("staging-saved.json");
+        fs::rename(&mp, &saved).unwrap();
+        fs::create_dir(&mp).unwrap();
+    }));
+    let (v, exit) = m.run();
+    // Restore the saved staging marker before asserting and running W3a recovery.
+    fs::remove_dir(m.marker_path()).unwrap();
+    fs::rename(m.t.join("staging-saved.json"), m.marker_path()).unwrap();
+
+    assert_eq!(exit, 2, "{v}");
+    assert_eq!(v["code"], "deploy_state_write_failed", "{v}");
+    assert!(
+        m.closes.is_empty(),
+        "must NEVER call close_install when terminal marker write fails"
+    );
+    assert_eq!(m.read_marker().unwrap()["state"], "staging");
+    assert_eq!(
+        m.installs[0]["head"]["fields"]["status"]["value"],
+        "running"
+    );
+
+    // Next startup W3a commits cleanly and closes installed.
+    m.on_ap_hook = None;
+    let (v2, exit2) = m.run();
+    assert_eq!(exit2, 0, "{v2}");
+    assert_eq!(m.read_marker().unwrap()["state"], "committed");
+    assert_eq!(m.closes[0]["parameters"]["outcome"], "installed");
+    assert_eq!(
+        m.closes[0]["request_id"],
+        format!("act-ap.{}.1.close", c(1))
+    );
+}
+
+#[test]
+fn w5_stale_marker_when_host_moved_to_third_commit_closes_and_removes() {
+    let mut m = Mock::new("w5-third-commit");
+    let (ap_bk, ap_sha) = m.write_ap_backup(&c(0));
+    let (cnt_bk, cnt_sha) = m.write_content_backup(&c(0), "agents-before-20261221T000000Z-11.tar");
+    // Host moved to c(2) by a marker-unaware old ap while stale c(0)->c(1) marker & running install remained.
+    m.file = Some(c(2));
+    m.tree = Some(c(2));
+    m.bytes = binary_bytes(&c(2));
+    m.write_live_pair(&c(2));
+    let id_key = format!("act-ap.{}.1", c(1));
+    let id = oid("install", &id_key);
+    m.installs.push(json!({
+        "id": id,
+        "head": {"fields": {
+            "target": {"value": target()},
+            "host": {"value": oid("host", "local")},
+            "kind": {"value": "forward"},
+            "commit": {"value": c(1)},
+            "attempt": {"value": 1},
+            "from": {"value": c(0)},
+            "from_sha256": {"value": ap_sha},
+            "status": {"value": "running"},
+            "started_at": {"value": "2026-12-21T00:00:00Z"},
+        }}
+    }));
+    fs::write(
+        m.marker_path(),
+        json!({
+            "schema": 1,
+            "install_id": id_key,
+            "state": "committed",
+            "from_commit": c(0),
+            "target_commit": c(1),
+            "started_at": "2026-12-21T00:00:00Z",
+            "rollback_binary": ap_bk,
+            "rollback_content": cnt_bk,
+            "ap_backup_path": ap_bk,
+            "ap_backup_sha256": ap_sha,
+            "content_backup_path": cnt_bk,
+            "content_backup_sha256": cnt_sha,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // Stop after reconciliation (no review for c(1) from c(2)).
+    m.reviews.clear();
+    let (v, exit) = m.run();
+    assert_eq!(exit, 2, "{v}");
+    assert_eq!(v["code"], "not_accepted", "{v}");
+    assert!(
+        m.read_marker().is_none(),
+        "stale A->B marker must be removed when host is at C"
+    );
+    assert_eq!(m.closes[0]["request_id"], format!("{id_key}.close"));
+    assert_eq!(m.closes[0]["parameters"]["outcome"], "installed");
+    assert_eq!(m.closes[0]["parameters"]["to"], c(1));
+    assert_eq!(v["closed"], json!({"install": id, "outcome": "installed"}));
 }

@@ -2032,8 +2032,8 @@ fn d3_installed_needs_both_reads() {
             row("ap", 0, None),
         ]
     );
-    // Both installers exit 0 and the tree is still at the installed commit: not installed. The
-    // file is not at I, so it is rolled back; the tree is at I, so it is not.
+    // Both installers exit 0 and the tree is still at the installed commit: not installed. Both
+    // content (unconditionally, to revert any additive skills / .content-paths) and binary roll back.
     let mut w = W::new();
     w.inst.get_mut("content").unwrap().tree = None;
     let (v, exit) = w.run();
@@ -2045,6 +2045,7 @@ fn d3_installed_needs_both_reads() {
             "content-backup",
             "content",
             "ap",
+            "content-rollback",
             "ap-rollback"
         ]
     );
@@ -2092,6 +2093,7 @@ fn d3_content_failure_rolls_the_binary_back() {
             row("ap-backup", 0, None),
             row("content-backup", 0, None),
             row("content", 1, Some("content_failed_restored")),
+            row("content-rollback", 0, None),
         ]
     );
     assert_eq!(w.file.as_deref(), Some(c(0).as_str()));
@@ -2230,7 +2232,13 @@ fn d3_same_content_failed_build_is_failed_restored() {
     assert_eq!(v["to"], c(0));
     assert_eq!(
         w.launched(),
-        ["ap-backup", "content-backup", "content", "ap"]
+        [
+            "ap-backup",
+            "content-backup",
+            "content",
+            "ap",
+            "content-rollback"
+        ]
     );
 }
 
@@ -2331,7 +2339,10 @@ fn d3_same_content_content_installer_fails_is_installed() {
             (v["outcome"].clone(), v["to"].clone()),
             (json!("failed_restored"), json!(c(0)))
         );
-        assert_eq!(w.launched(), ["ap-backup", "content-backup", "content"]);
+        assert_eq!(
+            w.launched(),
+            ["ap-backup", "content-backup", "content", "content-rollback"]
+        );
         assert_eq!(w.applies("close_install")[0]["parameters"]["code"], code);
     }
 }
@@ -2707,7 +2718,7 @@ fn d6_dead_call_at_from_is_closed_not_started() {
         closes[0]["parameters"],
         json!({"install": id, "outcome": "not_started", "to": c(0), "code": "dead_call"})
     );
-    assert_eq!(closes[0]["request_id"], format!("ap.{}.1.close", c(2)));
+    assert_eq!(closes[0]["request_id"], "act-dead.close");
     assert_eq!(
         v["closed"],
         json!({"install": id, "outcome": "not_started"})
@@ -3035,6 +3046,7 @@ fn d3_first_installer_fails_after_it_replaced_the_file() {
             row("content-backup", 0, None),
             row("content", 0, None),
             row("ap", 1, Some("restore_failed")),
+            row("content-rollback", 0, None),
             row("ap-rollback", 0, None)
         ]
     );
@@ -4387,7 +4399,7 @@ fn d10_exact_calls_of_an_install() {
         git(&["ls-tree", &tip, "deploy/"]),
         git(&["ls-tree", &from, "deploy/"]),
         apply(
-            json!({"action_type": "close_install", "request_id": format!("ap.{tip}.1.close"), "agent": "ap-deliver", "role": "deliver",
+            json!({"action_type": "close_install", "request_id": format!("act-ap.{tip}.1.close"), "agent": "ap-deliver", "role": "deliver",
             "parameters": {"install": oid("install", &format!("act-ap.{tip}.1")), "outcome": "installed", "to": tip,
                 "rollback_binary": kept, "rollback_content": w.tarball()}}),
         ),

@@ -1216,6 +1216,32 @@ tar_contract_version() {
   fi
 }
 
+owned_before_ok() {
+  local tarball=$1 req=0
+  local -a checksum_lines
+  if tar_has_member "$tarball" ".backup-requires-owned-before"; then
+    req=1
+  fi
+  if [ "$req" -eq 1 ]; then
+    [ -f "$tarball.owned-before" ] && [ ! -L "$tarball.owned-before" ] &&
+      [ -f "$tarball.owned-before.sha256" ] && [ ! -L "$tarball.owned-before.sha256" ] ||
+      refuse "owned-before backup or .owned-before.sha256 missing"
+  elif [ -f "$tarball.owned-before.sha256" ] || [ -L "$tarball.owned-before.sha256" ]; then
+    [ -f "$tarball.owned-before" ] && [ ! -L "$tarball.owned-before" ] &&
+      [ -f "$tarball.owned-before.sha256" ] && [ ! -L "$tarball.owned-before.sha256" ] ||
+      refuse "owned-before backup or .owned-before.sha256 missing"
+  else
+    return 0
+  fi
+  mapfile -t checksum_lines < "$tarball.owned-before.sha256"
+  local checksum=${checksum_lines[0]:-}
+  [ "${#checksum_lines[@]}" -eq 1 ] && [[ "$checksum" =~ ^[[:xdigit:]]{64}\ [\ \*] ]] &&
+    [ "${checksum:66}" = "$(basename -- "$tarball").owned-before" ] ||
+    refuse "the owned-before checksum file names another file"
+  (cd "$(dirname -- "$tarball")" && sha256sum -c --quiet "$(basename -- "$tarball").owned-before.sha256") ||
+    refuse "the owned-before backup does not match its checksum"
+}
+
 kept_copy_ok() {
   local p tarball=$1 checksum
   local -a checksum_lines
@@ -1225,11 +1251,12 @@ kept_copy_ok() {
   [ "${#checksum_lines[@]}" -eq 1 ] && [[ "$checksum" =~ ^[[:xdigit:]]{64}\ [\ \*] ]] &&
     [ "${checksum:66}" = "$(basename -- "$tarball")" ] || refuse "the checksum file names another file than the tarball"
   (cd "$(dirname -- "$tarball")" && sha256sum -c --quiet "$(basename -- "$tarball").sha256") || refuse "the tarball does not match its checksum"
-  if tar -tf "$tarball" | grep -Ev '^(\.backup-contract-version|\.backup-requires-hooks|AGENTS\.md|runtime-references(/.*)?|skills/[A-Za-z0-9_-]+(/.*)?)$' | grep -q .; then
+  if tar -tf "$tarball" | grep -Ev '^(\.backup-contract-version|\.backup-requires-hooks|\.backup-requires-owned-before|AGENTS\.md|runtime-references(/.*)?|skills/[A-Za-z0-9_-]+(/.*)?)$' | grep -q .; then
     refuse "the tarball lists a path that is not the installer's"
   fi
   mapfile -t paths < "$tarball.paths"
   for p in "${paths[@]}"; do owned_ok "$p" || refuse "unexpected path in .paths: $p"; done
+  owned_before_ok "$tarball"
   contract_version=$(tar_contract_version "$tarball")
   if tar_has_member "$tarball" ".backup-requires-hooks"; then
     hooks_tool verify-backup "$tarball.hooks" --required
@@ -1258,11 +1285,17 @@ PY
 }
 
 fsync_backup_bundle() {
-  local tb=$1 f
-  for f in "$tb" "$tb.sha256" "$tb.paths" "$tb.owned-before" "$tb.hooks" "$tb.hooks.sha256" "$tb.symlinks" "$tb.symlinks.sha256"; do
-    if [ -f "$f" ] && [ ! -L "$f" ]; then
-      fsync_path "$f" || refuse "fsync failed for $f"
-    fi
+  local tb=$1 req_owned=${2:-0} req_hooks=${3:-0} f
+  local -a required=("$tb" "$tb.sha256" "$tb.paths" "$tb.symlinks" "$tb.symlinks.sha256")
+  if [ "$req_owned" -eq 1 ]; then
+    required+=("$tb.owned-before" "$tb.owned-before.sha256")
+  fi
+  if [ "$req_hooks" -eq 1 ]; then
+    required+=("$tb.hooks" "$tb.hooks.sha256")
+  fi
+  for f in "${required[@]}"; do
+    [ -f "$f" ] && [ ! -L "$f" ] || refuse "required backup bundle file missing: $f"
+    fsync_path "$f" || refuse "fsync failed for $f"
   done
   fsync_path "$BK" || refuse "fsync failed for backup dir $BK"
 }
@@ -1276,11 +1309,19 @@ prepare_backup_bundle() {
   if [ -d "$REPO/deploy/hooks" ] && [ "${#hook_targets[@]}" -gt 0 ]; then
     hooks_active=1
   fi
+  owned_before_active=0
+  if [ -f "$DST/.content-paths" ]; then
+    owned_before_active=1
+  fi
   printf '2\n' > "$meta_stage/.backup-contract-version"
   meta_members=(".backup-contract-version")
   if [ "$hooks_active" -eq 1 ]; then
     : > "$meta_stage/.backup-requires-hooks"
     meta_members+=(".backup-requires-hooks")
+  fi
+  if [ "$owned_before_active" -eq 1 ]; then
+    : > "$meta_stage/.backup-requires-owned-before"
+    meta_members+=(".backup-requires-owned-before")
   fi
   tarball=$BK/agents-before-$stamp.tar; have=()
   for p in "${paths[@]:-}"; do [ -n "$p" ] || continue; there "$DST/$p" && have+=("$p"); done
@@ -1297,12 +1338,16 @@ prepare_backup_bundle() {
   tar -tf "$tarball" > /dev/null || refuse "the kept copy cannot be read back"
   (cd "$BK" && sha256sum "$(basename "$tarball")" > "$tarball.sha256")
   chmod 0600 -- "$tarball" "$tarball.sha256" "$tarball.paths"
-  [ -f "$DST/.content-paths" ] && { cp -p -- "$DST/.content-paths" "$tarball.owned-before"; chmod 0600 -- "$tarball.owned-before"; }
+  if [ "$owned_before_active" -eq 1 ]; then
+    cp -p -- "$DST/.content-paths" "$tarball.owned-before" || refuse "owned-before copy failed"
+    (cd "$BK" && sha256sum "$(basename -- "$tarball").owned-before" > "$tarball.owned-before.sha256") || refuse "owned-before checksum failed"
+    chmod 0600 -- "$tarball.owned-before" "$tarball.owned-before.sha256"
+  fi
   if [ "$hooks_active" -eq 1 ]; then
     hooks_tool backup "$REPO/deploy/hooks" "$tarball.hooks" "${hook_targets[@]}"
   fi
   symlinks_tool backup "$tarball.symlinks" "$DST/skills/" "${skill_names[@]:-}" -- "${managed_skill_dirs[@]:-}"
-  fsync_backup_bundle "$tarball"
+  fsync_backup_bundle "$tarball" "$owned_before_active" "$hooks_active"
   kept_copy_ok "$tarball"
   tarball_sha256=$(awk '{print $1}' "$tarball.sha256")
 }
@@ -1412,7 +1457,7 @@ rollback)
   stage=$DST/.new-$stamp; rb_tmp=$(mktemp -d)
   rm -rf -- "$stage"; mkdir -p -- "$stage"
   trap 'rm -rf -- "$stage" "$rb_tmp"' EXIT
-  tar -C "$stage" -xpf "$tarball" --exclude='.backup-contract-version' --exclude='.backup-requires-hooks'
+  tar -C "$stage" -xpf "$tarball" --exclude='.backup-contract-version' --exclude='.backup-requires-hooks' --exclude='.backup-requires-owned-before'
   # Snapshot pre-rollback state covering BOTH currently configured dirs AND every exact path/dir in $tarball.symlinks
   # using NUL-delimited JSON extraction so leading/trailing tabs or whitespace are preserved verbatim (W11-R4-S3).
   if [ -f "$tarball.symlinks" ]; then
