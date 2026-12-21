@@ -182,18 +182,19 @@ class FakePgConn:
                         best_b[key] = r["seq"]
             return [[str(s)] for s in sorted(best_b.values())]
 
-        if "AND answer IS NULL AND answer_sha256 IS NOT NULL" in norm:
+        if "WHERE answer IS NULL AND answer_sha256 IS NOT NULL" in norm:
             m = re.search(r"called_at >= (\d+) OR seq > (\d+)", norm)
             assert m is not None
             cutoff, max_seq = int(m.group(1)), int(m.group(2))
-            out = [
-                [str(r["seq"]), r["answer_sha256"]]
+            return [
+                [
+                    str(r["seq"]),
+                    r["answer_sha256"],
+                    "t" if (r["called_at"] >= cutoff or r["seq"] > max_seq) else "f",
+                ]
                 for r in sorted(self._active_rows(), key=lambda x: x["seq"])
-                if (r["called_at"] >= cutoff or r["seq"] > max_seq)
-                and r["answer"] is None
-                and r["answer_sha256"] is not None
+                if r["answer"] is None and r["answer_sha256"] is not None
             ]
-            return out
 
         if "(called_at < " in norm and "AND seq <= " in norm and "WHERE answer IS NOT NULL AND answer_sha256 IS NOT NULL" in norm:
             m = re.search(r"called_at < (\d+) AND seq <= (\d+)", norm)
@@ -318,6 +319,22 @@ class TestPgArchiveRules(unittest.TestCase):
             self.assertNotIn("action_log", q)
             self.assertNotIn("history", q)
             self.assertNotIn("heads_t_check_run", q)
+
+    def test_rule_c_protects_anchor_for_rule_a_retained_old_null_row(self):
+        # Regression test: an old answer IS NULL row retained by Rule A (seq 2) must
+        # still have its strictly preceding non-NULL anchor (seq 1) protected by Rule C,
+        # even when a later row from another (function, parameters_sha256) (seq 3) is
+        # protected by Rule B.
+        rows = [
+            _make_row(1, self.old, function="f1", params_sha="p1", answer='{"ok":true}', answer_sha="h1"),
+            _make_row(2, self.old + 1, function="f1", params_sha="p1", answer=None, answer_sha="h1"),
+            _make_row(3, self.old + 2, function="f2", params_sha="p2", answer='{"ok":true}', answer_sha="h1"),
+        ]
+        conn = FakePgConn(rows)
+        plan = MOD.snapshot_plan(conn, "work", self.cutoff)
+        self.assertEqual(plan["protected_rule_c_count"], 1)
+        self.assertEqual(plan["retained_null_count"], 1)
+        self.assertEqual([item[0] for item in plan["candidate_rows"]], [])
 
     def test_stalled_mvcc_writer_and_frozen_digest_delete(self):
         rows = [

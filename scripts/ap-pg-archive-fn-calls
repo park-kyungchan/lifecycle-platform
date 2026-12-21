@@ -489,18 +489,24 @@ def snapshot_plan(conn: PgUnixConn, pg_schema: str, cutoff_epoch: int) -> dict:
         )
         rule_b = {int(r[0]) for r in rule_b_rows if r[0] is not None}
 
-        # Rule C: newest answer IS NOT NULL row strictly preceding every retained answer IS NULL row.
+        # Rule C: newest answer IS NOT NULL row strictly preceding every retained answer IS NULL row
+        # (including old answer IS NULL rows retained by Rule A; Rule B only retains non-NULL rows).
         retained_null_raw = conn.query(
             f"""
-            SELECT seq, answer_sha256
+            SELECT seq, answer_sha256, (called_at >= {int(cutoff_epoch)} OR seq > {max_candidate_seq})
             FROM {tbl}
-            WHERE (called_at >= {int(cutoff_epoch)} OR seq > {max_candidate_seq})
-              AND answer IS NULL
+            WHERE answer IS NULL
               AND answer_sha256 IS NOT NULL
             ORDER BY seq
             """
         )
-        retained_null = [(int(r[0]), str(r[1])) for r in retained_null_raw if r[0] is not None and r[1] is not None]
+        retained_null = [
+            (int(r[0]), str(r[1]))
+            for r in retained_null_raw
+            if r[0] is not None
+            and r[1] is not None
+            and (r[2] in ("t", "true", "TRUE", "1") or int(r[0]) in rule_a)
+        ]
 
         non_null_raw = conn.query(
             f"""
