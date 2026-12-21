@@ -9,7 +9,7 @@ use crate::store::work::{self, Id, ObjectType, actions, objects, values};
 use crate::store::{self, Actor, at, bad, shaped, sized};
 use serde_json::{Map, Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     io::{Read, Seek, SeekFrom, Write},
     os::unix::fs::{DirBuilderExt, PermissionsExt},
@@ -2179,8 +2179,333 @@ pub fn base_copy(
     }
     make(s)
 }
+/// The manifests and test targets coupled to closed-set write-set paths.
+const TEST_SHARDS: &str = "ci/test-shards.json";
+const HOST_ARTIFACTS: &str = "host/deployments/host-artifacts.json";
+const DEPLOY_README: &str = "deploy/README.md";
+const ROLES_TEST: &str = "crates/ap/tests/roles.rs";
+const RULE_TEST_SHARDS: &str = "test_shards_coupling";
+const RULE_HOST_ARTIFACTS: &str = "host_artifacts_coupling";
+const RULE_ROLES_SERVICE: &str = "roles_service_coupling";
+
+/// An entry of a tree at `base_commit`: its mode, object type, and object id.
+struct BaseNode {
+    kind: String,
+    object: String,
+}
+fn base_read_fail(detail: Value) -> Failure {
+    fail("base_read_failed", "clone", detail)
+}
+/// Runs a Git read against `base_commit`, failing closed with `base_read_failed` on execution or exit errors.
+fn base_git_bytes(
+    s: &mut impl System,
+    words: &[&str],
+    step: &'static str,
+    path: &str,
+) -> Result<Vec<u8>, Failure> {
+    let args: Vec<String> = words.iter().map(|w| (*w).to_owned()).collect();
+    let reply = s
+        .call("git", &args, &Value::Null, 60_000)
+        .map_err(|e| base_read_fail(json!({"step": step, "path": path, "error": e.code})))?;
+    if !reply.success || reply.exit.is_some_and(|c| c != 0) {
+        return Err(base_read_fail(
+            json!({"step": step, "path": path, "exit": reply.exit}),
+        ));
+    }
+    Ok(reply.stdout)
+}
+/// Cached reader for tree existence and blob contents at `base_commit`.
+struct BaseReader<'a, S: System> {
+    s: &'a mut S,
+    clone: &'a str,
+    base: &'a str,
+    nodes: BTreeMap<String, Option<BaseNode>>,
+    host_artifacts: Option<Option<BTreeSet<String>>>,
+}
+impl<'a, S: System> BaseReader<'a, S> {
+    fn new(s: &'a mut S, clone: &'a str, base: &'a str) -> Self {
+        Self {
+            s,
+            clone,
+            base,
+            nodes: BTreeMap::new(),
+            host_artifacts: None,
+        }
+    }
+    /// Looks up `path` in `base_commit`'s tree, distinguishing genuine absence (`Ok(None)`) from
+    /// git execution, exit, UTF-8, or parse errors (`Err(base_read_failed)`).
+    fn node(&mut self, path: &str) -> Result<Option<&BaseNode>, Failure> {
+        if !self.nodes.contains_key(path) {
+            let valid = !path.is_empty()
+                && path
+                    .split('/')
+                    .all(|c| !c.is_empty() && c != "." && c != "..");
+            let found = if !valid {
+                None
+            } else {
+                let words = [
+                    "-C",
+                    self.clone,
+                    "--literal-pathspecs",
+                    "ls-tree",
+                    "-z",
+                    "--full-tree",
+                    self.base,
+                    "--",
+                    path,
+                ];
+                let listed = base_git_bytes(self.s, &words, "ls-tree", path)?;
+                let mut entry = None;
+                for raw in listed.split(|b| *b == 0) {
+                    if raw.is_empty() {
+                        continue;
+                    }
+                    let line = std::str::from_utf8(raw).map_err(|_| {
+                        base_read_fail(json!({"step": "ls-tree", "path": path, "error": "utf8"}))
+                    })?;
+                    let (head, name) = line.split_once('\t').ok_or_else(|| {
+                        base_read_fail(json!({"step": "ls-tree", "path": path, "error": "parse"}))
+                    })?;
+                    let parts: Vec<&str> = head.split(' ').collect();
+                    let [_mode, kind, object] = parts[..] else {
+                        return Err(base_read_fail(
+                            json!({"step": "ls-tree", "path": path, "error": "parse"}),
+                        ));
+                    };
+                    if name == path {
+                        entry = Some(BaseNode {
+                            kind: kind.to_owned(),
+                            object: object.to_owned(),
+                        });
+                        break;
+                    }
+                }
+                entry
+            };
+            self.nodes.insert(path.to_owned(), found);
+        }
+        Ok(self.nodes.get(path).and_then(Option::as_ref))
+    }
+    fn exists(&mut self, path: &str) -> Result<bool, Failure> {
+        Ok(self.node(path)?.is_some_and(|n| n.kind == "blob"))
+    }
+    /// Parses `host/deployments/host-artifacts.json` at `base_commit` into `host/<destination>` paths.
+    fn host_artifacts(&mut self) -> Result<Option<&BTreeSet<String>>, Failure> {
+        if self.host_artifacts.is_none() {
+            let parsed = match self.node(HOST_ARTIFACTS)? {
+                None => None,
+                Some(n) => {
+                    if n.kind != "blob" {
+                        return Err(base_read_fail(
+                            json!({"step": "ls-tree", "path": HOST_ARTIFACTS, "error": "not_blob"}),
+                        ));
+                    }
+                    let object = n.object.clone();
+                    let bytes = base_git_bytes(
+                        self.s,
+                        &["-C", self.clone, "cat-file", "blob", &object],
+                        "cat-file",
+                        HOST_ARTIFACTS,
+                    )?;
+                    let text = std::str::from_utf8(&bytes).map_err(|_| {
+                        base_read_fail(
+                            json!({"step": "cat-file", "path": HOST_ARTIFACTS, "error": "utf8"}),
+                        )
+                    })?;
+                    Some(parse_host_artifacts(text)?)
+                }
+            };
+            self.host_artifacts = Some(parsed);
+        }
+        Ok(self.host_artifacts.as_ref().and_then(Option::as_ref))
+    }
+}
+fn parse_host_artifacts(text: &str) -> Result<BTreeSet<String>, Failure> {
+    let v: Value = serde_json::from_str(text).map_err(|_| {
+        base_read_fail(json!({"step": "parse", "path": HOST_ARTIFACTS, "error": "invalid_json"}))
+    })?;
+    let rows = v.as_array().ok_or_else(|| {
+        base_read_fail(json!({"step": "parse", "path": HOST_ARTIFACTS, "error": "not_array"}))
+    })?;
+    let mut destinations = BTreeSet::new();
+    for row in rows {
+        let dest = row
+            .as_object()
+            .and_then(|obj| obj.get("destination"))
+            .and_then(Value::as_str)
+            .filter(|d| !d.is_empty())
+            .ok_or_else(|| {
+                base_read_fail(json!({"step": "parse", "path": HOST_ARTIFACTS, "error": "bad_row"}))
+            })?;
+        destinations.insert(format!("host/{dest}"));
+    }
+    Ok(destinations)
+}
+/// Whether `target` is covered by an exact or glob entry in `write_set`.
+fn covers(write_set: &[&str], target: &str) -> bool {
+    write_set
+        .iter()
+        .any(|p| match write_set_pattern(p).reading {
+            Reading::Exact(exact) => exact == target,
+            Reading::Below(dir) => strictly_under(target, dir),
+        })
+}
+fn is_direct_rs_test(path: &str) -> bool {
+    path.strip_prefix("crates/ap/tests/")
+        .is_some_and(|rest| !rest.contains('/') && rest.ends_with(".rs") && rest.len() > 3)
+}
+fn is_direct_deploy_ext(path: &str, ext: &str) -> bool {
+    path.strip_prefix("deploy/")
+        .is_some_and(|rest| !rest.contains('/') && rest.ends_with(ext) && rest.len() > ext.len())
+}
+fn require_if_present(
+    reader: &mut BaseReader<'_, impl System>,
+    missing: &mut BTreeSet<&'static str>,
+    rules: &mut BTreeSet<&'static str>,
+    write_set: &[&str],
+    target: &'static str,
+    rule: &'static str,
+) -> Result<(), Failure> {
+    if !covers(write_set, target) && reader.exists(target)? {
+        missing.insert(target);
+        rules.insert(rule);
+    }
+    Ok(())
+}
+/// Closed-set repository manifest coupling pre-flight against `base_commit`: refuses a draft unit
+/// whose `write_set` omits a coupled manifest present at `base_commit` with
+/// `write_set_missing_coupled_file`, or fails closed with `base_read_failed` on git/read/parse errors.
+fn closed_set_couplings_judged(
+    s: &mut impl System,
+    clone: &str,
+    base: &str,
+    write_set: &[&str],
+) -> Result<(), Failure> {
+    let mut reader = BaseReader::new(s, clone, base);
+    let mut missing: BTreeSet<&'static str> = BTreeSet::new();
+    let mut rules: BTreeSet<&'static str> = BTreeSet::new();
+    for &raw in write_set {
+        match write_set_pattern(raw).reading {
+            Reading::Below(_) => {
+                if meets(raw, "crates/ap/tests/**") {
+                    require_if_present(
+                        &mut reader,
+                        &mut missing,
+                        &mut rules,
+                        write_set,
+                        TEST_SHARDS,
+                        RULE_TEST_SHARDS,
+                    )?;
+                }
+                if meets(raw, "host/deployments/**")
+                    && !covers(write_set, HOST_ARTIFACTS)
+                    && reader.host_artifacts()?.is_some()
+                {
+                    missing.insert(HOST_ARTIFACTS);
+                    rules.insert(RULE_HOST_ARTIFACTS);
+                }
+                if meets(raw, "deploy/**") {
+                    require_if_present(
+                        &mut reader,
+                        &mut missing,
+                        &mut rules,
+                        write_set,
+                        DEPLOY_README,
+                        RULE_ROLES_SERVICE,
+                    )?;
+                    require_if_present(
+                        &mut reader,
+                        &mut missing,
+                        &mut rules,
+                        write_set,
+                        ROLES_TEST,
+                        RULE_ROLES_SERVICE,
+                    )?;
+                }
+            }
+            Reading::Exact(path) => {
+                if is_direct_rs_test(path)
+                    && !covers(write_set, TEST_SHARDS)
+                    && reader.exists(TEST_SHARDS)?
+                    && !reader.exists(path)?
+                {
+                    missing.insert(TEST_SHARDS);
+                    rules.insert(RULE_TEST_SHARDS);
+                }
+                if path.starts_with("host/") && !covers(write_set, HOST_ARTIFACTS) {
+                    let (has_manifest, is_listed) = match reader.host_artifacts()? {
+                        None => (false, false),
+                        Some(destinations) => (true, destinations.contains(path)),
+                    };
+                    let listed_or_new = has_manifest
+                        && (is_listed
+                            || (path.starts_with("host/deployments/")
+                                && path != HOST_ARTIFACTS
+                                && !path.ends_with("/README.md")
+                                && !reader.exists(path)?));
+                    if listed_or_new {
+                        missing.insert(HOST_ARTIFACTS);
+                        rules.insert(RULE_HOST_ARTIFACTS);
+                    }
+                }
+                if path == "deploy/roles.json" {
+                    require_if_present(
+                        &mut reader,
+                        &mut missing,
+                        &mut rules,
+                        write_set,
+                        ROLES_TEST,
+                        RULE_ROLES_SERVICE,
+                    )?;
+                } else if is_direct_deploy_ext(path, ".service") {
+                    if (!covers(write_set, ROLES_TEST) || !covers(write_set, DEPLOY_README))
+                        && !reader.exists(path)?
+                    {
+                        require_if_present(
+                            &mut reader,
+                            &mut missing,
+                            &mut rules,
+                            write_set,
+                            ROLES_TEST,
+                            RULE_ROLES_SERVICE,
+                        )?;
+                        require_if_present(
+                            &mut reader,
+                            &mut missing,
+                            &mut rules,
+                            write_set,
+                            DEPLOY_README,
+                            RULE_ROLES_SERVICE,
+                        )?;
+                    }
+                } else if is_direct_deploy_ext(path, ".timer")
+                    && !covers(write_set, DEPLOY_README)
+                    && !reader.exists(path)?
+                {
+                    require_if_present(
+                        &mut reader,
+                        &mut missing,
+                        &mut rules,
+                        write_set,
+                        DEPLOY_README,
+                        RULE_ROLES_SERVICE,
+                    )?;
+                }
+            }
+        }
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(fail(
+        "write_set_missing_coupled_file",
+        "write_set",
+        json!({"missing": missing, "rules": rules}),
+    ))
+}
 /// The acceptance checks of `u` on the base, in a throwaway copy (R23 to R27): the base and the checks.
-/// Before the copy, the citations on the base (R46) and the clauses the unit cites (R63).
+/// Before the copy, the citations on the base (R46), the cited clauses (R63), and the closed-set
+/// repository manifest couplings.
 fn on_base(
     s: &mut impl System,
     store: Option<&str>,
@@ -2189,12 +2514,13 @@ fn on_base(
     let Some(repository) = u["repository"].as_str().filter(|r| !r.is_empty()) else {
         return checks_judged(s, u, None, None);
     };
-    // The fetch, then the citations on the base (R46), the cited clauses (R63), then the copy and
-    // the checks.
+    // The fetch, then the citations on the base (R46), the cited clauses (R63), the closed-set
+    // manifest couplings, then the copy and the checks.
     let clone = clone_of(s, repository)?;
     let base = fetch(s, &clone)?;
     citations_judged(s, store, u, &clone, &base)?;
     clauses_judged(s, u, &clone, &base)?;
+    closed_set_couplings_judged(s, &clone, &base, &patterns(u.get("write_set")))?;
     checks_judged(s, u, Some((repository, &clone)), Some(&base))
 }
 /// The criteria of the store's `ready_unit` on the page itself, in the store's order, judged from the
