@@ -6675,3 +6675,148 @@ fn r34_again_alone_is_refused_past_the_third_look() {
         )
     );
 }
+
+// spec: specs/ap/policy.md#R22
+// spec: specs/ap/unit-review.md#R8
+#[test]
+fn cross_family_page_resume_reselects_healthy_or_fails_closed() {
+    let setup = |f: &mut F, a1_used: Option<f64>, a2_used: Option<f64>| {
+        let pages_dir = f.t.join("pages").join("u1");
+        std::fs::create_dir_all(&pages_dir).unwrap();
+        std::fs::write(
+            pages_dir.join("1.amend.json.run.json"),
+            json!({
+                "runtime": "agy",
+                "model": "gemini-helium-medium",
+                "run_object": {"key": "run-writer-1"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let path = f.t.join("policy.json");
+        let mut policy: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        policy["models"]["allowed"] = json!(["opus", "gpt-6.2-sol", "gemini-helium-high"]);
+        policy["accounts"] = json!({
+            "claude/opus": [f.p("a1")],
+            "claude/gpt-6.2-sol": [f.p("a2")],
+            "agy/gemini-helium-high": [f.p("ag")]
+        });
+        policy["reviews"]["runtime"] = json!("claude");
+        policy["reviews"]["model"] = json!("opus");
+        policy["reviews"]["effort"] = json!("high");
+        policy["reviews"]["account"] = json!(f.p("a1"));
+        policy["reviews"]["models"] = json!(["opus", "gpt-6.2-sol", "gemini-helium-high"]);
+        policy["writer"] = json!({
+            "runtime": "agy",
+            "model": "gemini-helium-medium",
+            "effort": "medium",
+            "directory": f.p("pages")
+        });
+        policy["routing"] = json!({
+            "cross_family": true,
+            "order": [["agy", "gemini-helium-high"], ["claude", "opus"]],
+            "large_lines": 500,
+            "map": {
+                "default": {
+                    "small": {"implementer": ["agy", "gemini-helium-high"], "verifier": ["claude", "opus"]},
+                    "large": {"implementer": ["agy", "gemini-helium-high"], "verifier": ["claude", "opus"]}
+                }
+            },
+            "bar": {"rate": 0.34, "window_days": 14, "min_merged": 5}
+        });
+        f.objects.get_mut(&k("unit", "u1")).unwrap()["implementer"] = json!({
+            "runtime": "agy",
+            "model": "gemini-helium-high",
+            "effort": "high"
+        });
+        f.objects.get_mut(&k("unit", "u1")).unwrap()["verifier"] = json!({
+            "runtime": "claude",
+            "model": "opus",
+            "effort": "high"
+        });
+        policy["quota_routing"] = json!({
+            "min_remaining_percent": 15,
+            "tiers": {
+                "review_large": [
+                    {"runtime": "claude", "model": "opus", "effort": "high"},
+                    {"runtime": "claude", "model": "gpt-6.2-sol", "effort": "high"},
+                    {"runtime": "agy", "model": "gemini-helium-high", "effort": "high"}
+                ]
+            }
+        });
+        std::fs::write(path, policy.to_string()).unwrap();
+        let at = stamp(f.clock);
+        for (acct, used) in [("a1", a1_used), ("a2", a2_used)] {
+            f.objects.remove(&k("run", acct));
+            if let Some(u) = used {
+                f.put(
+                    "run",
+                    acct,
+                    json!({
+                        "runtime": "claude",
+                        "account": acct,
+                        "started_at": at,
+                        "ended_at": at,
+                        "limit": json!({"window": "five_hour", "utilization": u}).to_string()
+                    }),
+                );
+            }
+        }
+    };
+
+    // 1. Healthy cross-family resumed reviewer (70% >= 15%, anthropic != google) resumes session.
+    let mut f = F::new();
+    setup(&mut f, Some(0.30), Some(0.40));
+    let first = first_look(&mut f, "repair");
+    f.tick(5);
+    f.amend("u1");
+    f.tick(5);
+    let (second, status) = f.ok(&resume(&f, &first["review"]));
+    assert_eq!(status, 0, "{second}");
+    assert_eq!(second["session"], first["session"], "{second}");
+
+    // 2. Exhausted resumed reviewer (a1 at 5%) with healthy cross-family alternative (a2 at 55%):
+    // drops resume and re-selects fresh cross-family candidate (`gpt-6.2-sol` on `a2`).
+    let mut f = F::new();
+    setup(&mut f, Some(0.30), Some(0.45));
+    let first = first_look(&mut f, "repair");
+    f.tick(5);
+    f.amend("u1");
+    f.tick(5);
+    setup(&mut f, Some(0.95), Some(0.45));
+    let (second, status) = f.ok(&resume(&f, &first["review"]));
+    assert_eq!(status, 0, "{second}");
+    assert_ne!(second["session"], first["session"], "{second}");
+    let look = f.get("review", second["review"].as_str().unwrap());
+    let stage = record(look["report"].as_str().unwrap());
+    assert_eq!(stage["model"], "gpt-6.2-sol", "{stage}");
+    assert_eq!(stage["account"], f.p("a2"), "{stage}");
+
+    // 3. Exhausted resumed reviewer (a1 at 5%) AND unmeasured alternative (a2 = None):
+    // fails closed with `cross_family_unavailable` before any review start or stage launch.
+    let mut f = F::new();
+    setup(&mut f, Some(0.30), None);
+    let first = first_look(&mut f, "repair");
+    f.tick(5);
+    f.amend("u1");
+    f.tick(5);
+    setup(&mut f, Some(0.95), None);
+    let actions = f.actions();
+    let launches = f.launches;
+    let refused = f.refusal(&resume(&f, &first["review"]));
+    assert_eq!(refused.code, "cross_family_unavailable", "{refused:?}");
+    assert_eq!(f.actions(), actions);
+    assert_eq!(f.launches, launches);
+
+    // 4. Unmeasured resumed reviewer (a1 = None) AND exhausted alternative (a2 at 5%):
+    // fails closed with `cross_family_unavailable`.
+    let mut f = F::new();
+    setup(&mut f, Some(0.30), Some(0.95));
+    let first = first_look(&mut f, "repair");
+    f.tick(5);
+    f.amend("u1");
+    f.tick(5);
+    setup(&mut f, None, Some(0.95));
+    let refused = f.refusal(&resume(&f, &first["review"]));
+    assert_eq!(refused.code, "cross_family_unavailable", "{refused:?}");
+}

@@ -945,21 +945,139 @@ fn measured(snapshot: &Value, runtime: &str, model: &str, account: &str) -> Opti
         .reduce(f64::min)
 }
 
-/// Whether every other family is short (`specs/ap/policy.md` R22): true exactly when the policy has a valid
-/// `quota_routing`, at least one candidate of its tiers (all tiers) has a model whose family
-/// (`crate::review::family_of`) is not `family`, and every such candidate is short: the accounts
-/// `route_accounts(policy, runtime, model, "reviewer")` gives it are not empty and every one is measured
-/// ([`measured`], on the pool of the candidate's model) below `min_remaining_percent`. A candidate without accounts, an unmeasured account, an invalid or
-/// absent `quota_routing`, or no candidate of another family makes it false: it fails closed. A candidate whose
-/// model has no family counts as another family. Pure: it reads the snapshot of `report_with_store`, no probe.
+/// Candidates applicable to the `reviewer` role across tiers: `review_large` else `large`,
+/// `review_medium` else `medium` (mirroring [`tier_for`] for role `"reviewer"`).
+fn reviewer_tiers(cfg: &QuotaRouting) -> Vec<&RouteCandidate> {
+    let mut out = Vec::new();
+    for (review, base) in [("review_large", "large"), ("review_medium", "medium")] {
+        if let Some(list) = cfg.tiers.get(review).or_else(|| cfg.tiers.get(base)) {
+            out.extend(list.iter());
+        }
+    }
+    out
+}
+
+/// Whether `(runtime, model, account)` is measured (at least one non-disabled numeric routed window
+/// in `0.0..=100.0`) AND its routed minimum remaining percentage is at least `cfg.min_remaining_percent`.
+pub(crate) fn route_measured_healthy(
+    cfg: &QuotaRouting,
+    snapshot: &Value,
+    runtime: &str,
+    model: &str,
+    account: &str,
+) -> bool {
+    measured(snapshot, runtime, model, account).is_some()
+        && route_remaining(snapshot, runtime, model, account)
+            .is_some_and(|r| r >= cfg.min_remaining_percent)
+}
+
+/// Resolve eligible configured `(runtime, account)` pairs for standalone `ap review start` of `model`
+/// from `quota_routing.tiers` (reviewer-applicable tiers first, then remaining tiers), `policy.accounts`
+/// (`<runtime>/<model>` keys), and `policy.reviews` (when `reviews.model == model`), using R6's
+/// `<runtime>/reviewer`, `<runtime>/<model>`, `<runtime>` precedence.
+pub(crate) fn review_model_accounts(
+    policy: &Value,
+    cfg: &QuotaRouting,
+    model: &str,
+) -> Vec<(String, String)> {
+    let mut runtimes: Vec<String> = Vec::new();
+    let push_rt = |runtimes: &mut Vec<String>, rt: &str| {
+        if matches!(rt, "claude" | "agy" | "codex") && !runtimes.iter().any(|r| r == rt) {
+            runtimes.push(rt.to_owned());
+        }
+    };
+    for c in reviewer_tiers(cfg) {
+        if c.model == model {
+            push_rt(&mut runtimes, &c.runtime);
+        }
+    }
+    if runtimes.is_empty() {
+        for list in cfg.tiers.values() {
+            for c in list {
+                if c.model == model {
+                    push_rt(&mut runtimes, &c.runtime);
+                }
+            }
+        }
+    }
+    if let Some(accounts_obj) = policy.get("accounts").and_then(Value::as_object) {
+        for key in accounts_obj.keys() {
+            if let Some((rt, suffix)) = key.split_once('/')
+                && suffix == model
+            {
+                push_rt(&mut runtimes, rt);
+            }
+        }
+    }
+    if policy.pointer("/reviews/model").and_then(Value::as_str) == Some(model) {
+        let rt = policy
+            .pointer("/reviews/runtime")
+            .and_then(Value::as_str)
+            .unwrap_or("claude");
+        push_rt(&mut runtimes, rt);
+    }
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for rt in runtimes {
+        for acct in route_accounts(policy, &rt, model, "reviewer") {
+            let norm = acct.trim_end_matches('/');
+            if !pairs
+                .iter()
+                .any(|(r, a)| r == &rt && a.trim_end_matches('/') == norm)
+            {
+                pairs.push((rt.clone(), acct));
+            }
+        }
+    }
+    pairs
+}
+
+/// Whether every other family is short (`specs/ap/policy.md` R22), scoped to the reviewer-applicable
+/// tiers (`review_large` else `large`, `review_medium` else `medium`, matching [`tier_for`] for role
+/// `"reviewer"`): true exactly when the policy has a valid `quota_routing`, at least one candidate in
+/// those tiers has a model whose family (`crate::review::family_of`) is not `family`, and every such
+/// candidate is short: the accounts `route_accounts(policy, runtime, model, "reviewer")` gives it are
+/// not empty and every one is measured ([`measured`], on the pool of the candidate's model) below
+/// `min_remaining_percent`. A candidate without accounts, an unmeasured account, an invalid or absent
+/// `quota_routing`, or no candidate of another family makes it false: it fails closed.
+#[allow(
+    dead_code,
+    reason = "pure R22 helper scoped to reviewer tiers; cross_family never lifts avoids via others_short"
+)]
 pub(crate) fn others_short(policy: &Value, snapshot: &Value, family: &str) -> bool {
     let Ok(Some(cfg)) = config(policy) else {
         return false;
     };
-    let mut others = cfg
-        .tiers
-        .values()
-        .flatten()
+    others_short_in_candidates(policy, &cfg, snapshot, reviewer_tiers(&cfg), family)
+}
+
+/// [`others_short`] scoped to the single role-applicable tier returned by [`tier_for`].
+#[cfg(test)]
+fn others_short_for(
+    policy: &Value,
+    snapshot: &Value,
+    role: &str,
+    runtime: &str,
+    model: &str,
+    family: &str,
+) -> bool {
+    let Ok(Some(cfg)) = config(policy) else {
+        return false;
+    };
+    let Some(list) = tier_for(&cfg, role, runtime, model) else {
+        return false;
+    };
+    others_short_in_candidates(policy, &cfg, snapshot, list.iter(), family)
+}
+
+fn others_short_in_candidates<'a>(
+    policy: &Value,
+    cfg: &QuotaRouting,
+    snapshot: &Value,
+    candidates: impl IntoIterator<Item = &'a RouteCandidate>,
+    family: &str,
+) -> bool {
+    let mut others = candidates
+        .into_iter()
         .filter(|c| crate::review::family_of(&c.model) != Some(family))
         .peekable();
     if others.peek().is_none() {
@@ -1122,23 +1240,50 @@ fn order_route_accounts(
 }
 
 /// Keep the requested route while it has quota; only when it is short, pick the eligible candidate and
-/// account with the most quota (`specs/ap/policy.md` R22). Short: the route is barred or not allowed, or
-/// every one of its accounts is measured below `min_remaining_percent`. An account with no measurement is
-/// not short: the static route stays, as it does when no candidate qualifies.
-fn select_route(
+/// account with the most quota (`specs/ap/policy.md` R22). When `strict_cross_family` is true (a
+/// reviewer/verifier lookup under `routing.cross_family == true`), unmeasured accounts do NOT bypass
+/// `short`, returned `accounts` exclude all unmeasured and short accounts, and failure to find a
+/// healthy measured eligible candidate fails closed with `cross_family_unavailable`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "route selection inputs: policy, config, snapshot, role, request, allowed models, strictness, bar filter"
+)]
+fn select_route_inner(
     policy: &Value,
     cfg: &QuotaRouting,
     snapshot: &Value,
     role: &str,
     requested: &SelectedRoute,
     allowed_models: Option<&[Value]>,
+    strict_cross_family: bool,
     barred: impl Fn(&RouteCandidate) -> bool,
-) -> SelectedRoute {
+) -> Result<SelectedRoute, Failure> {
     if !matches!(requested.runtime.as_str(), "claude" | "agy" | "codex") {
-        return requested.clone();
+        if strict_cross_family {
+            return Err(fail(
+                "cross_family_unavailable",
+                "verifier",
+                json!({
+                    "reason": "unsupported_runtime",
+                    "runtime": requested.runtime,
+                }),
+            ));
+        }
+        return Ok(requested.clone());
     }
     let Some(candidates) = tier_for(cfg, role, &requested.runtime, &requested.model) else {
-        return requested.clone();
+        if strict_cross_family {
+            return Err(fail(
+                "cross_family_unavailable",
+                "verifier",
+                json!({
+                    "reason": "tier_unavailable",
+                    "runtime": requested.runtime,
+                    "model": requested.model,
+                }),
+            ));
+        }
+        return Ok(requested.clone());
     };
     let own = RouteCandidate {
         runtime: requested.runtime.clone(),
@@ -1149,23 +1294,34 @@ fn select_route(
         .is_none_or(|models| models.iter().any(|m| m == requested.model.as_str()))
         && !barred(&own);
     if eligible {
-        let measured: Vec<(String, Option<f64>)> = requested
+        let measured_list: Vec<(String, Option<f64>)> = requested
             .accounts
             .iter()
             .map(|a| {
-                (
-                    a.clone(),
-                    route_remaining(snapshot, &requested.runtime, &requested.model, a),
-                )
+                let pct = if strict_cross_family {
+                    route_measured_healthy(cfg, snapshot, &requested.runtime, &requested.model, a)
+                        .then(|| route_remaining(snapshot, &requested.runtime, &requested.model, a))
+                        .flatten()
+                } else {
+                    route_remaining(snapshot, &requested.runtime, &requested.model, a)
+                };
+                (a.clone(), pct)
             })
             .collect();
-        let short = !measured.is_empty()
-            && measured
-                .iter()
-                .all(|(_, r)| r.is_some_and(|r| r < cfg.min_remaining_percent));
+        let short = if strict_cross_family {
+            measured_list.is_empty()
+                || measured_list
+                    .iter()
+                    .all(|(_, r)| r.is_none_or(|r| r < cfg.min_remaining_percent))
+        } else {
+            !measured_list.is_empty()
+                && measured_list
+                    .iter()
+                    .all(|(_, r)| r.is_some_and(|r| r < cfg.min_remaining_percent))
+        };
         if !short {
             // Enough quota: the requested route, its measured accounts with enough first (most capacity first).
-            let mut ok: Vec<(String, f64)> = measured
+            let mut ok: Vec<(String, f64)> = measured_list
                 .iter()
                 .filter_map(|(a, r)| {
                     r.filter(|r| *r >= cfg.min_remaining_percent)
@@ -1173,20 +1329,22 @@ fn select_route(
                 })
                 .collect();
             ok.sort_by(|a, b| b.1.total_cmp(&a.1));
-            // Then the unmeasured accounts, the short ones last.
             let mut accounts: Vec<String> = ok.into_iter().map(|(a, _)| a).collect();
-            for (a, _) in measured.iter().filter(|(_, r)| r.is_none()) {
-                accounts.push(a.clone());
-            }
-            for (a, _) in &measured {
-                if !accounts.contains(a) {
+            if !strict_cross_family {
+                // Then the unmeasured accounts, the short ones last.
+                for (a, _) in measured_list.iter().filter(|(_, r)| r.is_none()) {
                     accounts.push(a.clone());
                 }
+                for (a, _) in &measured_list {
+                    if !accounts.contains(a) {
+                        accounts.push(a.clone());
+                    }
+                }
             }
-            return SelectedRoute {
+            return Ok(SelectedRoute {
                 accounts,
                 ..requested.clone()
-            };
+            });
         }
     }
     let mut best: Option<(f64, &RouteCandidate, String, Vec<String>)> = None;
@@ -1196,6 +1354,17 @@ fn select_route(
     }) {
         let paths = route_accounts(policy, &candidate.runtime, &candidate.model, role);
         for account in &paths {
+            if strict_cross_family
+                && !route_measured_healthy(
+                    cfg,
+                    snapshot,
+                    &candidate.runtime,
+                    &candidate.model,
+                    account,
+                )
+            {
+                continue;
+            }
             let Some(remaining) =
                 route_remaining(snapshot, &candidate.runtime, &candidate.model, account)
             else {
@@ -1214,7 +1383,18 @@ fn select_route(
         }
     }
     let Some((_, candidate, best_account, all_paths)) = best else {
-        return if matches!(requested.runtime.as_str(), "agy" | "codex") {
+        if strict_cross_family {
+            return Err(fail(
+                "cross_family_unavailable",
+                "verifier",
+                json!({
+                    "reason": "no_healthy_cross_family_candidate",
+                    "requested_runtime": requested.runtime,
+                    "requested_model": requested.model,
+                }),
+            ));
+        }
+        return Ok(if matches!(requested.runtime.as_str(), "agy" | "codex") {
             SelectedRoute {
                 accounts: order_route_accounts(
                     cfg,
@@ -1227,7 +1407,7 @@ fn select_route(
             }
         } else {
             requested.clone()
-        };
+        });
     };
     let requested_effort = requested.effort.as_str();
     let effort = match candidate.runtime.as_str() {
@@ -1250,22 +1430,64 @@ fn select_route(
         }
     };
     let accounts = if candidate.runtime == "claude" {
-        let mut ordered = vec![best_account.clone()];
-        for p in all_paths {
-            if p != best_account {
-                ordered.push(p);
+        if strict_cross_family {
+            let mut ok: Vec<(String, f64)> = all_paths
+                .into_iter()
+                .filter(|p| {
+                    route_measured_healthy(cfg, snapshot, &candidate.runtime, &candidate.model, p)
+                })
+                .filter_map(|p| {
+                    route_remaining(snapshot, &candidate.runtime, &candidate.model, &p)
+                        .map(|r| (p.clone(), r * account_capacity(cfg, &p)))
+                })
+                .collect();
+            ok.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let mut ordered: Vec<String> = ok.into_iter().map(|(a, _)| a).collect();
+            if !ordered.contains(&best_account) {
+                ordered.insert(0, best_account);
             }
+            ordered
+        } else {
+            let mut ordered = vec![best_account.clone()];
+            for p in all_paths {
+                if p != best_account {
+                    ordered.push(p);
+                }
+            }
+            ordered
         }
-        ordered
     } else {
         vec![best_account]
     };
-    SelectedRoute {
+    Ok(SelectedRoute {
         runtime: candidate.runtime.clone(),
         model: candidate.model.clone(),
         effort,
         accounts,
-    }
+    })
+}
+
+#[cfg(test)]
+fn select_route(
+    policy: &Value,
+    cfg: &QuotaRouting,
+    snapshot: &Value,
+    role: &str,
+    requested: &SelectedRoute,
+    allowed_models: Option<&[Value]>,
+    barred: impl Fn(&RouteCandidate) -> bool,
+) -> SelectedRoute {
+    select_route_inner(
+        policy,
+        cfg,
+        snapshot,
+        role,
+        requested,
+        allowed_models,
+        false,
+        barred,
+    )
+    .unwrap_or_else(|_| requested.clone())
 }
 
 /// Validate quota routing before reading live bars or probing quota. `implementer_kind` is set only
@@ -1333,10 +1555,9 @@ pub(crate) struct LiveRoute {
 
 /// [`select_live_route`] for a look that knows the family of the work it judges (`specs/ap/policy.md` R22): the
 /// filter ([`avoids`]) refuses the static route and every candidate of `avoid.runtimes` or of the family
-/// `avoid.family`, and is lifted when every other family than `avoid.family` is short on the snapshot the
-/// selection already takes; the static route still comes first. The answer says whether the selected route is of
-/// that family and, if so, whether it was admitted. A route of that family that the selection does not read (no
-/// valid `quota_routing`: not admitted, no probe; a route outside the tiers: one snapshot) is answered the same way.
+/// `avoid.family`, and under `routing.cross_family == true` NEVER lifts avoids via `others_short` and fails
+/// closed (`cross_family_unavailable`) when `quota_routing` is absent, `tier_for` is `None`, or no eligible
+/// measured cross-family candidate meets `min_remaining_percent`.
 #[allow(
     clippy::too_many_arguments,
     reason = "a route's inputs: the host, the policy, the store, the role, the request and three filters"
@@ -1352,17 +1573,62 @@ pub(crate) fn select_judged_route(
     allowed_models: Option<&[Value]>,
     avoid: &Avoid<'_>,
 ) -> Result<LiveRoute, Failure> {
+    select_judged_route_with_snapshot(
+        s,
+        policy,
+        store,
+        role,
+        requested,
+        implementer_kind,
+        qualify_schema,
+        allowed_models,
+        avoid,
+        None,
+    )
+}
+
+/// [`select_judged_route`] reusing an already-probed `existing_snapshot` when supplied.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "a route's inputs: the host, the policy, the store, the role, the request, three filters, and optional snapshot"
+)]
+pub(crate) fn select_judged_route_with_snapshot(
+    s: &mut impl System,
+    policy: &Value,
+    store: Option<&str>,
+    role: &str,
+    requested: &SelectedRoute,
+    implementer_kind: Option<&str>,
+    qualify_schema: bool,
+    allowed_models: Option<&[Value]>,
+    avoid: &Avoid<'_>,
+    existing_snapshot: Option<&Value>,
+) -> Result<LiveRoute, Failure> {
     let judged = |route: &SelectedRoute| {
         avoid
             .family
             .filter(|f| crate::review::family_of(&route.model) == Some(*f))
     };
+    let strict_cross_family = routing::cross_family(policy)
+        && is_review_role(role)
+        && (avoid.family.is_some() || !avoid.runtimes.is_empty());
     let qualified = if qualify_schema {
         crate::policy::ontology(policy)?.filter(|q| !q.is_empty())
     } else {
         None
     };
     let Some(cfg) = config(policy)? else {
+        if strict_cross_family {
+            return Err(fail(
+                "cross_family_unavailable",
+                "verifier",
+                json!({
+                    "reason": "quota_routing_absent",
+                    "avoid_family": avoid.family,
+                    "avoid_runtimes": avoid.runtimes,
+                }),
+            ));
+        }
         return Ok(LiveRoute {
             route: requested.clone(),
             same_family: judged(requested).map(|_| false),
@@ -1371,13 +1637,20 @@ pub(crate) fn select_judged_route(
     if !matches!(requested.runtime.as_str(), "claude" | "agy" | "codex")
         || tier_for(&cfg, role, &requested.runtime, &requested.model).is_none()
     {
-        let same_family = judged(requested).map(|f| {
-            let snapshot = report_with_store(s, policy, store);
-            others_short(policy, &snapshot, f)
-        });
+        if strict_cross_family {
+            return Err(fail(
+                "cross_family_unavailable",
+                "verifier",
+                json!({
+                    "reason": "tier_unavailable",
+                    "runtime": requested.runtime,
+                    "model": requested.model,
+                }),
+            ));
+        }
         return Ok(LiveRoute {
             route: requested.clone(),
-            same_family,
+            same_family: judged(requested).map(|_| false),
         });
     }
     let bars = if let Some(kind) = implementer_kind
@@ -1387,19 +1660,27 @@ pub(crate) fn select_judged_route(
     } else {
         None
     };
-    let snapshot = report_with_store(s, policy, store);
-    let admitted = avoid
-        .family
-        .is_some_and(|f| others_short(policy, &snapshot, f));
-    let route = select_route(
+    let owned_snapshot;
+    let snapshot = match existing_snapshot {
+        Some(snap) => snap,
+        None => {
+            owned_snapshot = report_with_store(s, policy, store);
+            &owned_snapshot
+        }
+    };
+    // Never lift avoids via others_short (fail-closed cross-family, specs/ap/policy.md R22).
+    let admitted = false;
+    let route = select_route_inner(
         policy,
         &cfg,
-        &snapshot,
+        snapshot,
         role,
         requested,
         allowed_models,
+        strict_cross_family,
         |candidate| {
             avoids(avoid, admitted, candidate)
+                || (strict_cross_family && crate::review::family_of(&candidate.model).is_none())
                 || bars.as_ref().is_some_and(|(kind, keys)| {
                     keys.contains(&routing::bar_key(
                         &candidate.runtime,
@@ -1412,8 +1693,8 @@ pub(crate) fn select_judged_route(
                         .any(|(c, m)| c == &candidate.runtime && m == &candidate.model)
                 })
         },
-    );
-    let same_family = judged(&route).map(|_| admitted);
+    )?;
+    let same_family = judged(&route).map(|_| false);
     Ok(LiveRoute { route, same_family })
 }
 
@@ -2625,13 +2906,14 @@ mod tests {
 
     // spec: specs/ap/policy.md#R22
     #[test]
-    fn a_judged_look_lifts_its_avoid_list_only_while_every_other_family_is_short() {
+    fn a_judged_look_never_lifts_its_avoid_list_via_others_short() {
         // Two Claude-run candidates: opus (Anthropic, account claude-own) and gpt-6.2-sol (OpenAI, account
         // claude-other); a look judging Anthropic work, on the static gpt-6.2-sol route, avoids Claude.
         let mut policy = sample_quota_policy();
         policy["models"]["allowed"] = json!(["opus", "gpt-6.2-sol"]);
         policy["accounts"] =
             json!({"claude/opus": ["/claude-own"], "claude/gpt-6.2-sol": ["/claude-other"]});
+        policy["routing"] = json!({"cross_family": true});
         policy["quota_routing"] = json!({"min_remaining_percent": 15, "tiers": {"large": [
             {"runtime": "claude", "model": "gpt-6.2-sol", "effort": "high"},
             {"runtime": "claude", "model": "opus", "effort": "high"}]}});
@@ -2647,34 +2929,283 @@ mod tests {
             family: Some("anthropic"),
         };
         let store = Some("/test/store");
-        let select = |runs: Vec<(&'static str, f64)>, avoid: &Avoid<'_>| {
-            let mut host = Observed { reads: 0, runs };
-            let live = select_judged_route(
-                &mut host, &policy, store, "reviewer", &requested, None, false, None, avoid,
-            )
-            .unwrap();
-            (live, host.reads)
+        // Even when the other family is at 5% and own family is at 80%, cross_family never lifts avoids
+        // and fails closed with cross_family_unavailable.
+        let mut host = Observed {
+            reads: 0,
+            runs: vec![("claude-other", 0.95), ("claude-own", 0.2)],
         };
-        // The other family at 5 per cent: lifted, the look lands on opus, admitted, on one snapshot.
-        let (live, reads) = select(vec![("claude-other", 0.95), ("claude-own", 0.2)], &judged);
+        let err = select_judged_route(
+            &mut host, &policy, store, "reviewer", &requested, None, false, None, &judged,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "cross_family_unavailable");
+        assert_eq!(host.reads, 1);
+        // Without cross_family=true, avoids is still never lifted via others_short; non-strict keeps static.
+        let mut non_strict = policy.clone();
+        non_strict["routing"] = json!({"cross_family": false});
+        let mut host = Observed {
+            reads: 0,
+            runs: vec![("claude-other", 0.95), ("claude-own", 0.2)],
+        };
+        let live = select_judged_route(
+            &mut host,
+            &non_strict,
+            store,
+            "reviewer",
+            &requested,
+            None,
+            false,
+            None,
+            &judged,
+        )
+        .unwrap();
+        assert_eq!(live.route, requested);
+        assert_eq!(live.same_family, None);
+    }
+
+    // spec: specs/ap/policy.md#R22
+    #[test]
+    fn cross_family_strict_selection_regressions() {
+        let host_policy: Value = serde_json::from_slice(include_bytes!(
+            "../../../../host/etc/agent-platform/policy.json"
+        ))
+        .unwrap();
+        let cfg = config(&host_policy).unwrap().unwrap();
+        assert!(routing::cross_family(&host_policy));
+
+        // (1) agy implementer + claude 9% + codex 45% -> selects codex (from review_large).
+        let snap1 = short_snapshot(&[
+            ("agy", "/root/.agy-accounts/a", agy_window(json!(95.0))),
+            ("agy", "/root/.agy-accounts/b", agy_window(json!(95.0))),
+            (
+                "claude",
+                "/root/.claude",
+                json!({"window": "five_hour", "remaining_percent": 9.0}),
+            ),
+            ("codex", "/root/.codex-template", codex_window(json!(45.0))),
+        ]);
+        let req_opus = SelectedRoute {
+            runtime: "claude".into(),
+            model: "opus".into(),
+            effort: "high".into(),
+            accounts: vec!["/root/.claude".into()],
+        };
+        let avoid_agy_runtimes = ["agy".to_owned()];
+        let avoid_agy = Avoid {
+            runtimes: &avoid_agy_runtimes,
+            family: Some("google"),
+        };
+        let picked = select_judged_route_with_snapshot(
+            &mut NoProbe,
+            &host_policy,
+            None,
+            "reviewer",
+            &req_opus,
+            None,
+            false,
+            None,
+            &avoid_agy,
+            Some(&snap1),
+        )
+        .unwrap();
         assert_eq!(
-            (live.route.runtime.as_str(), live.route.model.as_str()),
-            ("claude", "opus")
+            (
+                picked.route.runtime.as_str(),
+                picked.route.model.as_str(),
+                picked.route.accounts.as_slice()
+            ),
+            (
+                "codex",
+                "gpt-6.2-sol",
+                &["/root/.codex-template".to_owned()][..]
+            )
         );
-        assert_eq!(live.same_family, Some(true));
-        assert_eq!(reads, 1);
-        // The other family at 50 per cent: not lifted, the static route stays, another family.
-        let (live, _) = select(vec![("claude-other", 0.5), ("claude-own", 0.2)], &judged);
-        assert_eq!(live.route, requested);
-        assert_eq!(live.same_family, None);
-        // Without the family (a writer, an implementer), the avoid list holds as on the base.
-        let writer = Avoid {
-            runtimes: &runtimes,
-            family: None,
+        assert_eq!(picked.same_family, None);
+
+        // (2) mixed 80%/5%/None next_accounts -> only 80% account returned (both static kept & replacement).
+        let mut multi_policy = host_policy.clone();
+        multi_policy["accounts"]["claude/reviewer"] =
+            json!(["/c-short", "/c-unmeasured", "/c-healthy"]);
+        let snap2 = short_snapshot(&[
+            (
+                "claude",
+                "/c-healthy",
+                json!({"window": "five_hour", "remaining_percent": 80.0}),
+            ),
+            (
+                "claude",
+                "/c-short",
+                json!({"window": "five_hour", "remaining_percent": 5.0}),
+            ),
+            ("codex", "/root/.codex-template", codex_window(json!(5.0))),
+        ]);
+        let req_multi = SelectedRoute {
+            runtime: "claude".into(),
+            model: "opus".into(),
+            effort: "high".into(),
+            accounts: vec![
+                "/c-short".into(),
+                "/c-unmeasured".into(),
+                "/c-healthy".into(),
+            ],
         };
-        let (live, _) = select(vec![("claude-other", 0.95), ("claude-own", 0.2)], &writer);
-        assert_eq!(live.route, requested);
-        assert_eq!(live.same_family, None);
+        let kept = select_judged_route_with_snapshot(
+            &mut NoProbe,
+            &multi_policy,
+            None,
+            "reviewer",
+            &req_multi,
+            None,
+            false,
+            None,
+            &avoid_agy,
+            Some(&snap2),
+        )
+        .unwrap();
+        assert_eq!(kept.route.accounts, vec!["/c-healthy"]);
+        // Also when switching from short codex to multi-account claude candidate:
+        let req_codex = SelectedRoute {
+            runtime: "codex".into(),
+            model: "gpt-6.2-sol".into(),
+            effort: "high".into(),
+            accounts: vec!["/root/.codex-template".into()],
+        };
+        let switched = select_judged_route_with_snapshot(
+            &mut NoProbe,
+            &multi_policy,
+            None,
+            "reviewer",
+            &req_codex,
+            None,
+            false,
+            None,
+            &avoid_agy,
+            Some(&snap2),
+        )
+        .unwrap();
+        assert_eq!(switched.route.runtime, "claude");
+        assert_eq!(switched.route.accounts, vec!["/c-healthy"]);
+
+        // (3) requested already cross-family (claude/opus) with claude 9% and codex 0% -> Err(cross_family_unavailable).
+        let snap3 = short_snapshot(&[
+            ("agy", "/root/.agy-accounts/a", agy_window(json!(95.0))),
+            ("agy", "/root/.agy-accounts/b", agy_window(json!(95.0))),
+            (
+                "claude",
+                "/root/.claude",
+                json!({"window": "five_hour", "remaining_percent": 9.0}),
+            ),
+            ("codex", "/root/.codex-template", codex_window(json!(0.0))),
+        ]);
+        let err3 = select_judged_route_with_snapshot(
+            &mut NoProbe,
+            &host_policy,
+            None,
+            "reviewer",
+            &req_opus,
+            None,
+            false,
+            None,
+            &avoid_agy,
+            Some(&snap3),
+        )
+        .unwrap_err();
+        assert_eq!(err3.code, "cross_family_unavailable");
+
+        // (4) unmeasured reviewer account (None) -> Err(cross_family_unavailable) (does not bypass short).
+        let snap4 = short_snapshot(&[
+            ("agy", "/root/.agy-accounts/a", agy_window(json!(95.0))),
+            ("agy", "/root/.agy-accounts/b", agy_window(json!(95.0))),
+        ]);
+        let err4 = select_judged_route_with_snapshot(
+            &mut NoProbe,
+            &host_policy,
+            None,
+            "reviewer",
+            &req_opus,
+            None,
+            false,
+            None,
+            &avoid_agy,
+            Some(&snap4),
+        )
+        .unwrap_err();
+        assert_eq!(err4.code, "cross_family_unavailable");
+
+        // (5a) missing quota_routing -> fail closed with cross_family_unavailable (no probe).
+        let mut no_qr = host_policy.clone();
+        no_qr.as_object_mut().unwrap().remove("quota_routing");
+        let err5a = select_judged_route(
+            &mut NoProbe,
+            &no_qr,
+            None,
+            "reviewer",
+            &req_opus,
+            None,
+            false,
+            None,
+            &avoid_agy,
+        )
+        .unwrap_err();
+        assert_eq!(err5a.code, "cross_family_unavailable");
+
+        // (5b) tier_for == None -> fail closed with cross_family_unavailable (no probe).
+        let req_unknown_tier = SelectedRoute {
+            runtime: "claude".into(),
+            model: "haiku".into(),
+            effort: "high".into(),
+            accounts: vec!["/root/.claude".into()],
+        };
+        assert!(tier_for(&cfg, "reviewer", "claude", "haiku").is_none());
+        let err5b = select_judged_route(
+            &mut NoProbe,
+            &host_policy,
+            None,
+            "reviewer",
+            &req_unknown_tier,
+            None,
+            false,
+            None,
+            &avoid_agy,
+        )
+        .unwrap_err();
+        assert_eq!(err5b.code, "cross_family_unavailable");
+
+        // others_short scopes to reviewer-applicable tiers (review_large/review_medium), ignoring
+        // implementer-only candidates in large/medium when review tiers exist.
+        let mut scoped_policy = sample_quota_policy();
+        scoped_policy["quota_routing"]["tiers"]["review_large"] = json!([
+            {"runtime": "claude", "model": "opus", "effort": "high"},
+            {"runtime": "codex", "model": "gpt-6.2-sol", "effort": "high"}
+        ]);
+        scoped_policy["quota_routing"]["tiers"]["review_medium"] = json!([
+            {"runtime": "claude", "model": "opus", "effort": "medium"},
+            {"runtime": "codex", "model": "gpt-6.2-sol", "effort": "medium"}
+        ]);
+        // AGY is healthy (90%) in implementer `large`/`medium`, while codex is short (5%) in review tiers.
+        let scoped_snap = short_snapshot(&[
+            ("agy", "/agy-a", agy_window(json!(90.0))),
+            ("agy", "/agy-b", agy_window(json!(90.0))),
+            ("codex", "/codex-a", codex_window(json!(5.0))),
+        ]);
+        assert!(others_short(&scoped_policy, &scoped_snap, "anthropic"));
+        assert!(others_short_for(
+            &scoped_policy,
+            &scoped_snap,
+            "reviewer",
+            "claude",
+            "opus",
+            "anthropic"
+        ));
+        assert!(!others_short_for(
+            &scoped_policy,
+            &scoped_snap,
+            "implementer",
+            "claude",
+            "opus",
+            "anthropic"
+        ));
     }
 
     /// A host on which any call fails the test: no probe may run.
@@ -2982,11 +3513,26 @@ mod tests {
             (other.runtime.as_str(), other.model.as_str()),
             ("codex", "gpt-6.2-sol")
         );
-        // Codex short too, every other family is short: the look is admitted and keeps its static route.
+        // Codex short too, every other family is short: under fail-closed cross_family, avoids are NOT lifted.
         let short = pooled_snapshot(3.5, 93.0, 5.0, 99.0);
-        assert_eq!(look(&policy, &short, &judged, &opus), opus);
-        // Not admitted (Codex without accounts is not short) and no other family at the minimum: the static route
-        // stays (the unit stops on it).
+        let mut cross_policy = policy.clone();
+        cross_policy["routing"] = json!({"cross_family": true});
+        let err = select_judged_route_with_snapshot(
+            &mut NoProbe,
+            &cross_policy,
+            None,
+            "reviewer",
+            &opus,
+            None,
+            false,
+            None,
+            &judged,
+            Some(&short),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "cross_family_unavailable");
+        // Not admitted (Codex without accounts is not short) and no other family at the minimum: non-strict
+        // keeps static route while strict fails closed.
         let mut unmeasured = policy.clone();
         unmeasured["accounts"] = json!({"agy": ["/agy-a", "/agy-b"], "claude": ["/claude-a"]});
         assert!(!others_short(&unmeasured, &short, "anthropic"));

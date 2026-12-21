@@ -1225,9 +1225,23 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
     assert_eq!(p["reviews"]["account"], json!("/root/.claude"));
     // A Claude look runs as root in `auto`: `bypassPermissions` is refused there.
     assert_eq!(p["reviews"]["permission_mode"], json!("auto"));
-    // Same-family independent review permitted while non-Google quotas are exhausted
-    // (owner request act-rq-0603d86bd9769fbdaab59bd93aa87ac5).
-    assert_eq!(p["routing"]["cross_family"], json!(false));
+    // Cross-family enforcement enabled with dedicated review tiers and Local PC headroom
+    // (owner requests act-rq-c42d43e94f01ce5f77b13e073d051c39,
+    // act-rq-3978dd02423be2f0f7554df679b5db6d, act-rq-4b8a8e56215adcde26886b24ec5b1759).
+    assert_eq!(p["routing"]["cross_family"], json!(true));
+    assert_eq!(p["work"]["slots"], json!(5));
+    assert_eq!(p["hosts"]["pc"]["min_available_mb"], json!(3072));
+    assert_eq!(p["hosts"]["pc"]["max_slots"], json!(4));
+    assert_eq!(p["hosts"]["pc"]["cargo_jobs"], json!(8));
+    assert_eq!(
+        p["stage_tokens"],
+        json!({
+            "implementer": 40_000_000,
+            "fixer": 40_000_000,
+            "verifier": 20_000_000,
+            "reviewer": 20_000_000
+        })
+    );
     assert!(
         p["quota_routing"]["tiers"]["large"].as_array().is_some_and(
             |l| l.contains(&json!({"runtime": "claude", "model": "opus", "effort": "high"}))
@@ -1283,9 +1297,8 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
     let live = std::collections::BTreeSet::new();
     assert!(ap::unit::routing::judge(&r, &live, &large).is_ok());
     assert!(r.guarded.contains(&"engine/**".to_owned()));
-    // Multi-provider quota_routing tiers (large + medium), all efforts <= high.
+    // Multi-provider quota_routing tiers (large, medium, review_large, review_medium), all efforts <= high.
     assert_eq!(p["quota_routing"]["min_remaining_percent"], json!(15));
-    // AGY-first quota_routing tiers (codex/claude stay behind agy for shared cross-family/others_short pool checks).
     assert_eq!(
         p["quota_routing"]["tiers"],
         json!({
@@ -1299,11 +1312,22 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
                 {"runtime": "agy", "model": "gemini-helium-low", "effort": "low"},
                 {"runtime": "codex", "model": "gpt-6.2-sol", "effort": "medium"},
                 {"runtime": "claude", "model": "opus", "effort": "medium"}
+            ],
+            "review_large": [
+                {"runtime": "claude", "model": "opus", "effort": "high"},
+                {"runtime": "codex", "model": "gpt-6.2-sol", "effort": "high"},
+                {"runtime": "agy", "model": "gemini-4-neon-high", "effort": "high"},
+                {"runtime": "agy", "model": "gemini-helium-high", "effort": "high"}
+            ],
+            "review_medium": [
+                {"runtime": "claude", "model": "opus", "effort": "medium"},
+                {"runtime": "codex", "model": "gpt-6.2-sol", "effort": "medium"},
+                {"runtime": "agy", "model": "gemini-helium-medium", "effort": "medium"}
             ]
         })
     );
     let order = p["routing"]["order"].as_array().expect("routing.order");
-    for tier_name in ["large", "medium"] {
+    for tier_name in ["large", "medium", "review_large", "review_medium"] {
         let entries = p["quota_routing"]["tiers"][tier_name]
             .as_array()
             .unwrap_or_else(|| panic!("quota_routing.tiers.{tier_name} is not an array"));

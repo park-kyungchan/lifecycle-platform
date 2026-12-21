@@ -2451,60 +2451,37 @@ fn admission_request(model: &str, author_family: Option<&str>) -> Value {
     r
 }
 
+/// One `ont search` of `run` returning arbitrary `(account_basename, utilization)` Claude observations.
+fn quota_search_accounts(rows: &[(&str, f64)]) -> Step {
+    let at = "2026-11-14T09:00:00Z";
+    let field = |v: &str| json!({"kind": "value", "value": v});
+    let objects: Vec<Value> = rows
+        .iter()
+        .map(|(acct, used)| {
+            let limit = json!({"window": "five_hour", "utilization": used}).to_string();
+            json!({"id": id("run"), "head": {"fields": {
+                "account": field(acct), "ended_at": field(at), "limit": field(&limit)}}})
+        })
+        .collect();
+    step(
+        "ont",
+        "search",
+        json!({"object_type": "run", "where": {"all": [
+            {"eq": ["runtime", "claude"]}, {"ge": ["started_at", "2026-11-06T09:30:00Z"]}]},
+            "limit": 15}),
+        json!({"status": "ok", "result": {"basis": {"qualified": true}, "objects": objects,
+            "continuation": null}}),
+    )
+}
+
 // spec: specs/ap/review.md#R6
 #[test]
-fn start_admits_same_family_when_others_short() {
-    // The look on the author's family while the other family reads 5 per cent under the minimum of 15: admitted,
-    // after one read of the quota's runs and before the pull request and the apply.
+fn start_enforces_cross_family_and_measured_quota_fail_closed() {
     let policy = admission_policy(Some(true));
+    // Cross-family review (`opus` vs `openai`) with measured healthy account `/scratch/a` (60% remaining):
+    // succeeds with no `same_family_admitted`.
     let mut s = Script::new(vec![
-        quota_search(Some(0.95)),
-        search_reviews(vec![]),
-        pr(HEAD, "OPEN", "main"),
-        admission_apply(
-            "opus",
-            "anthropic",
-            json!({"author_family": "anthropic", "same_family_admitted": true}),
-        ),
-    ])
-    .with_policy(&policy);
-    let (v, code) = execute(
-        &mut s,
-        "start",
-        &admission_request("opus", Some("anthropic")),
-    )
-    .unwrap();
-    assert_eq!((code, v["outcome"].as_str()), (0, Some("applied")), "{v}");
-    s.finish();
-    // The same for the look on the openai family while Claude's own account reads short.
-    let mut s = Script::new(vec![
-        step(
-            "ont",
-            "search",
-            json!({"object_type": "run", "where": {"all": [
-                {"eq": ["runtime", "claude"]}, {"ge": ["started_at", "2026-11-06T09:30:00Z"]}]},
-                "limit": 15}),
-            json!({"status": "ok", "result": {"basis": {"qualified": true}, "objects": [
-                {"id": id("run"), "head": {"fields": {
-                    "account": {"kind": "value", "value": "a"},
-                    "ended_at": {"kind": "value", "value": "2026-11-14T09:00:00Z"},
-                    "limit": {"kind": "value", "value": json!({"window": "five_hour", "utilization": 0.9}).to_string()}}}}],
-                "continuation": null}}),
-        ),
-        search_reviews(vec![]),
-        pr(HEAD, "OPEN", "main"),
-        admission_apply(
-            "gpt-6.2-sol",
-            "openai",
-            json!({"author_family": "openai", "same_family_admitted": true}),
-        ),
-    ])
-    .with_policy(&policy);
-    let req = admission_request("gpt-6.2-sol", Some("openai"));
-    assert_eq!(execute(&mut s, "start", &req).unwrap().1, 0);
-    s.finish();
-    // A review of another family than the author's records no admission and reads no quota.
-    let mut s = Script::new(vec![
+        quota_search_accounts(&[("a", 0.40)]),
         search_reviews(vec![]),
         pr(HEAD, "OPEN", "main"),
         admission_apply("opus", "anthropic", json!({"author_family": "openai"})),
@@ -2517,6 +2494,106 @@ fn start_admits_same_family_when_others_short() {
         0
     );
     s.finish();
+
+    // Cross-family review with optional `account` matching healthy configured account: succeeds.
+    let mut req_acct = admission_request("opus", Some("openai"));
+    req_acct["account"] = json!("/scratch/a");
+    let mut s = Script::new(vec![
+        quota_search_accounts(&[("a", 0.40)]),
+        search_reviews(vec![]),
+        pr(HEAD, "OPEN", "main"),
+        admission_apply("opus", "anthropic", json!({"author_family": "openai"})),
+    ])
+    .with_policy(&policy);
+    assert_eq!(execute(&mut s, "start", &req_acct).unwrap().1, 0);
+    s.finish();
+
+    // Cross-family review with multi-account pool: healthy second account passes without `account`,
+    // while specifying the exhausted first account via `account` fails closed `cross_family_unavailable`.
+    let mut multi_policy = admission_policy(Some(true));
+    multi_policy["accounts"]["claude"] = json!(["/scratch/a", "/scratch/b"]);
+    let mut s = Script::new(vec![
+        quota_search_accounts(&[("a", 0.95), ("b", 0.25)]),
+        search_reviews(vec![]),
+        pr(HEAD, "OPEN", "main"),
+        admission_apply("opus", "anthropic", json!({"author_family": "openai"})),
+    ])
+    .with_policy(&multi_policy);
+    assert_eq!(
+        execute(&mut s, "start", &admission_request("opus", Some("openai")))
+            .unwrap()
+            .1,
+        0
+    );
+    s.finish();
+
+    let mut req_exhausted_acct = admission_request("opus", Some("openai"));
+    req_exhausted_acct["account"] = json!("/scratch/a");
+    let mut s = Script::new(vec![quota_search_accounts(&[("a", 0.95), ("b", 0.25)])])
+        .with_policy(&multi_policy);
+    s.files.remove(PROMPT);
+    refusal(
+        &mut s,
+        "start",
+        &req_exhausted_acct,
+        "cross_family_unavailable",
+        "model",
+    );
+
+    // Explicit `account` not configured for model fails closed without probing.
+    let mut req_unknown_acct = admission_request("opus", Some("openai"));
+    req_unknown_acct["account"] = json!("/scratch/not-configured");
+    let mut s = Script::new(vec![]).with_policy(&policy);
+    s.files.remove(PROMPT);
+    refusal(
+        &mut s,
+        "start",
+        &req_unknown_acct,
+        "cross_family_unavailable",
+        "model",
+    );
+
+    // Malformed optional `account` refuses `invalid_input` (field `account`).
+    for bad in [json!(""), json!("   "), json!(42)] {
+        let mut req_bad = admission_request("opus", Some("openai"));
+        req_bad["account"] = bad;
+        let mut s = Script::new(vec![]).with_policy(&policy);
+        refusal(&mut s, "start", &req_bad, "invalid_input", "account");
+    }
+
+    // Exhausted (5% remaining), unmeasured (None), or missing `quota_routing` fails closed `cross_family_unavailable`.
+    let no_quota = {
+        let mut p = admission_policy(Some(true));
+        p.as_object_mut().unwrap().remove("quota_routing");
+        p
+    };
+    for (pol, steps) in [
+        (&policy, vec![quota_search_accounts(&[("a", 0.95)])]),
+        (&policy, vec![quota_search_accounts(&[])]),
+        (&no_quota, vec![]),
+    ] {
+        let mut s = Script::new(steps).with_policy(pol);
+        s.files.remove(PROMPT);
+        refusal(
+            &mut s,
+            "start",
+            &admission_request("opus", Some("openai")),
+            "cross_family_unavailable",
+            "model",
+        );
+    }
+
+    // Unknown model family (`family_of(model) == None`) fails closed `cross_family_unavailable` before probing.
+    let mut s = Script::new(vec![]).with_policy(&policy);
+    s.files.remove(PROMPT);
+    refusal(
+        &mut s,
+        "start",
+        &admission_request("invented-model", Some("openai")),
+        "cross_family_unavailable",
+        "model",
+    );
+
     // With `cross_family` false and equal families the admission is recorded without a quota read.
     let mut s = Script::new(vec![
         search_reviews(vec![]),
@@ -2531,6 +2608,7 @@ fn start_admits_same_family_when_others_short() {
     let req = admission_request("opus", Some("anthropic"));
     assert_eq!(execute(&mut s, "start", &req).unwrap().1, 0);
     s.finish();
+
     // Without the member, and without a policy, nothing is recorded.
     for policy in [Some(admission_policy(None)), None] {
         let mut s = Script::new(vec![
@@ -2545,6 +2623,7 @@ fn start_admits_same_family_when_others_short() {
         assert_eq!(execute(&mut s, "start", &req).unwrap().1, 0);
         s.finish();
     }
+
     // A review with a unit starts as on the base: no author family needed, no admission, no quota read.
     let mut s = Script::new(vec![
         pr(HEAD, "OPEN", "main"),
@@ -2559,28 +2638,24 @@ fn start_admits_same_family_when_others_short() {
 
 // spec: specs/ap/review.md#R6
 #[test]
-fn start_refuses_same_family_when_others_not_short() {
+fn start_always_refuses_same_family_under_cross_family_without_others_short_override() {
     let policy = admission_policy(Some(true));
     let want = json!({"family": "anthropic", "author_family": "anthropic"});
-    // The other family at 50 per cent used (50 remaining, over the minimum), unmeasured, or the policy without
-    // `quota_routing`: refused after the one read of the runs (none without `quota_routing`), before the pull
-    // request, the apply and the prompt file (removed here).
+    // Same-family is ALWAYS refused `review_same_family` under `cross_family: true` before any quota probe,
+    // regardless of whether `quota_routing` is present or other families are short.
     let no_quota = {
         let mut p = admission_policy(Some(true));
         p.as_object_mut().unwrap().remove("quota_routing");
         p
     };
-    for (policy, steps) in [
-        (&policy, vec![quota_search(Some(0.5))]),
-        (&policy, vec![quota_search(None)]),
-        (&no_quota, vec![]),
-    ] {
-        let mut s = Script::new(steps).with_policy(policy);
+    for pol in [&policy, &no_quota] {
+        let mut s = Script::new(vec![]).with_policy(pol);
         s.files.remove(PROMPT);
         let req = admission_request("opus", Some("anthropic"));
         let detail = refusal(&mut s, "start", &req, "review_same_family", "model");
         assert_eq!(detail, want);
     }
+    let _ = quota_search;
 }
 
 // spec: specs/ap/review.md#R6
