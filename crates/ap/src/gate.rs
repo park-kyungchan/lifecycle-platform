@@ -792,8 +792,8 @@ mod tests {
         let big_json = format!(r#"{{"ok":true,"pad":"{}"}}"#, "x".repeat(300));
         let mut s = Fake {
             files: BTreeMap::from([(token_path.into(), format!("{valid}\r\n").into_bytes())]),
-            calls: vec![],
             reply_stdout: big_json.as_bytes().to_vec(),
+            ..Default::default()
         };
         let argv = vec!["api".into(), "repos/owner/repo".into()];
         let reply = call_gh(
