@@ -1323,6 +1323,96 @@ class AdversarialPreambleUnitTest(unittest.TestCase):
                 self.assertIn("codex_skipped:codex_5h_quota_unmeasured", side["candidates_skipped"])
                 self.assertIn("codex_dispatch_skipped:codex_5h_quota_unmeasured", side["fallback_reason"] or "")
 
+    def test_codex_quota_symlink_dotdot_resolves_realpath(self) -> None:
+        now = datetime.now(timezone.utc)
+        fresh = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+        reset = (now + timedelta(hours=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        low_dir = self.t / "codex-low-real"
+        low_sub = low_dir / "nested"
+        low_sub.mkdir(parents=True)
+        high_dir = self.t / "codex-high-lex"
+        high_dir.mkdir()
+        link = high_dir / "escape"
+        link.symlink_to(low_sub)
+        tricky = f"{link}/.."
+        self.assertEqual(os.path.normpath(tricky), os.path.normpath(str(high_dir)))
+        self.assertEqual(os.path.realpath(tricky), os.path.realpath(str(low_dir)))
+        self.assertEqual(self.mod._norm_account_path(tricky), os.path.realpath(str(low_dir)))
+
+        prompt = self.t / "cx-symlink.md"
+        prompt.write_text("Review symlink path.\n", encoding="utf-8")
+
+        quota_low = json.dumps({
+            "accounts": [
+                {
+                    "runtime": "codex",
+                    "account": str(high_dir),
+                    "status": "live",
+                    "read_at": fresh,
+                    "windows": [{"pool": "codex", "window": "primary", "duration_minutes": 300, "remaining_percent": 90.0, "resets_at": reset}],
+                },
+                {
+                    "runtime": "codex",
+                    "account": str(low_dir),
+                    "status": "live",
+                    "read_at": fresh,
+                    "windows": [{"pool": "codex", "window": "primary", "duration_minutes": 300, "remaining_percent": 1.0, "resets_at": reset}],
+                },
+            ]
+        })
+        r_low = self._run(
+            "--trace-id", "cx-sym-low",
+            "--runtime", "codex",
+            "--task", "review",
+            "--prompt-file", str(prompt),
+            "--out", str(self.out),
+            "--runs-dir", str(self.runs),
+            env=self._env(AP_ADHOC_CODEX_HOME=tricky, AP_ADHOC_QUOTA_JSON=quota_low),
+        )
+        self.assertEqual(r_low.returncode, 3, r_low.stderr)
+        self.assertEqual(json.loads(r_low.stderr)["code"], "codex_5h_quota_below_floor")
+
+        # When the realpath target is eligible, CODEX_HOME passed to codex is canonical realpath.
+        seen_home = self.t / "seen-codex-home.txt"
+        spy_home = self.t / "spy-codex-home"
+        spy_home.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, pathlib, sys\n"
+            "pathlib.Path(os.environ['SEEN_HOME']).write_text(os.environ.get('CODEX_HOME', ''), encoding='utf-8')\n"
+            "args = sys.argv[1:]\n"
+            "out = args[args.index('-o') + 1]\n"
+            "pathlib.Path(out).write_text('ok\\n', encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        spy_home.chmod(0o755)
+        quota_ok = json.dumps({
+            "accounts": [
+                {
+                    "runtime": "codex",
+                    "account": str(low_dir),
+                    "status": "live",
+                    "read_at": fresh,
+                    "windows": [{"pool": "codex", "window": "primary", "duration_minutes": 300, "remaining_percent": 80.0, "resets_at": reset}],
+                },
+            ]
+        })
+        r_ok = self._run(
+            "--trace-id", "cx-sym-ok",
+            "--runtime", "codex",
+            "--task", "review",
+            "--prompt-file", str(prompt),
+            "--out", str(self.out),
+            "--runs-dir", str(self.runs),
+            env=self._env(
+                AP_ADHOC_CODEX_HOME=tricky,
+                AP_ADHOC_CODEX_BIN=str(spy_home),
+                AP_ADHOC_QUOTA_JSON=quota_ok,
+                SEEN_HOME=str(seen_home),
+            ),
+        )
+        self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+        self.assertEqual(seen_home.read_text(encoding="utf-8"), os.path.realpath(str(low_dir)))
+
 
 if __name__ == "__main__":
     unittest.main()

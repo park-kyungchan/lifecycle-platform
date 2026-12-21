@@ -373,7 +373,7 @@ def _norm_account_path(raw: str) -> str:
     s = raw.strip()
     if not s:
         return ""
-    return os.path.normpath(s)
+    return os.path.realpath(s)
 
 
 def _load_policy_dict(policy_path: Path) -> dict:
@@ -387,7 +387,7 @@ def _load_policy_dict(policy_path: Path) -> dict:
 def _resolve_codex_home(policy_path: Path | None = None) -> str:
     env_home = os.environ.get("AP_ADHOC_CODEX_HOME", "").strip()
     if env_home:
-        return env_home
+        return os.path.realpath(env_home)
     if policy_path is not None:
         pol = _load_policy_dict(policy_path)
         accts = pol.get("accounts")
@@ -396,8 +396,8 @@ def _resolve_codex_home(policy_path: Path | None = None) -> str:
             if isinstance(codex_list, list):
                 for item in codex_list:
                     if isinstance(item, str) and item.strip():
-                        return item.strip()
-    return DEFAULT_CODEX_HOME
+                        return os.path.realpath(item.strip())
+    return os.path.realpath(DEFAULT_CODEX_HOME)
 
 
 def _codex_quota_floor(args: argparse.Namespace, policy_path: Path) -> float:
@@ -1676,7 +1676,7 @@ def run_attempt(
                     cp = subprocess.run(fallback_cmd, stdin=subprocess.DEVNULL, stdout=out_fh, stderr=log_fh, env=env)
     elif runtime == "codex":
         codex_bin = os.environ.get("AP_ADHOC_CODEX_BIN", DEFAULT_CODEX_BIN)
-        env["CODEX_HOME"] = home
+        env["CODEX_HOME"] = os.path.realpath(home)
         cmd = [
             "timeout",
             "-k",
