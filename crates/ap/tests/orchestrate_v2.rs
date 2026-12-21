@@ -69,7 +69,11 @@ impl System for FakeTruthSystem {
             self.ont_calls.push((args.to_vec(), input.clone()));
             return match self.ont_replies.pop_front() {
                 Some(Ok(v)) => {
-                    let bytes = serde_json::to_vec(&v).unwrap();
+                    let bytes = serde_json::to_vec(&v).map_err(|e| Failure {
+                        code: "encode_failed",
+                        field: "ont".to_owned(),
+                        detail: json!(e.to_string()),
+                    })?;
                     Ok(Reply {
                         success: v["status"] != "refused",
                         exit: Some(if v["status"] != "refused" { 0 } else { 1 }),
@@ -85,7 +89,7 @@ impl System for FakeTruthSystem {
                 }),
             };
         }
-        if args.as_slice() == ["--version"] {
+        if args.len() == 1 && args[0] == "--version" {
             let bytes = self.ap_version.as_bytes().to_vec();
             return Ok(Reply {
                 success: !self.ap_version.is_empty(),
@@ -118,8 +122,8 @@ impl System for FakeTruthSystem {
 fn wrap_obj(kind: &str, key: &str, head: &str, fields: Value) -> Value {
     let wrapped: serde_json::Map<String, Value> = fields
         .as_object()
-        .unwrap()
-        .iter()
+        .into_iter()
+        .flatten()
         .map(|(k, v)| (k.clone(), json!({"kind": "value", "value": v})))
         .collect();
     json!({
@@ -140,8 +144,8 @@ fn wrap_search(kind: &str, objects: Vec<(&str, Value)>) -> Value {
         .map(|(key, fields)| {
             let wrapped: serde_json::Map<String, Value> = fields
                 .as_object()
-                .unwrap()
-                .iter()
+                .into_iter()
+                .flatten()
                 .map(|(k, v)| (k.clone(), json!({"kind": "value", "value": v})))
                 .collect();
             json!({

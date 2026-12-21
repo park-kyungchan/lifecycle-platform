@@ -6233,17 +6233,21 @@ pub(crate) fn classify_owing_use_units(found: StoreObjects, cutoff: &str) -> Owi
     manual.sort();
     manual_legacy.sort();
     manual_post.sort();
+    let typed_len = typed.len();
+    let manual_len = manual.len();
+    let manual_legacy_len = manual_legacy.len();
+    let manual_post_len = manual_post.len();
     OwingUseSummary {
-        total: typed.len() + manual.len(),
-        typed_use_check_pending: typed.len(),
+        total: typed_len + manual_len,
+        typed_use_check_pending: typed_len,
         typed_use_check_units: typed,
-        manual_use_text_owing: manual.len(),
+        manual_use_text_owing: manual_len,
         manual_use_text_units: manual,
-        manual_legacy_grandfathered: manual_legacy.len(),
+        manual_legacy_grandfathered: manual_legacy_len,
         manual_legacy_grandfathered_units: manual_legacy,
-        manual_post_cutoff_owing: manual_post.len(),
+        manual_post_cutoff_owing: manual_post_len,
         manual_post_cutoff_units: manual_post,
-        actionable_owing_use: typed.len() + manual_post.len(),
+        actionable_owing_use: typed_len + manual_post_len,
         legacy_manual_cutoff: cutoff.to_owned(),
         truncated,
     }
