@@ -2094,6 +2094,19 @@ def main(argv: list[str] | None = None) -> int:
                         _append_bounded(fallback_transitions, "agy_prompt_too_large")
                         continue
                     refuse(_agy_size_error_code(args), f"{len(agy_prompt_bytes)} bytes > {MAX_AGY_PROMPT_BYTES} (MAX_ARG_STRLEN guard)", exit_code=2)
+                if cand_rt == "codex":
+                    q_ok, q_why = check_codex_5h_quota(cand_home, args, policy_path)
+                    if not q_ok:
+                        q_code = q_why or "codex_5h_quota_unmeasured"
+                        _append_bounded(skipped, f"codex_skipped:{q_code}")
+                        _append_bounded(fallback_transitions, f"codex_dispatch_skipped:{q_code}")
+                        if args.runtime == "auto" and idx + 1 < len(candidates):
+                            continue
+                        if attempts_run == 0:
+                            refuse(q_code, f"runtime=codex reason={q_code}", exit_code=3)
+                        exit_code = 3
+                        failure_reason = q_code
+                        break
                 runtime, route = cand_rt, cand_route
                 model = cand_model
                 effort = str(cand_route.get("effort") or "").strip()

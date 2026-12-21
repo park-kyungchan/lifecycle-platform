@@ -1233,6 +1233,96 @@ class AdversarialPreambleUnitTest(unittest.TestCase):
             else:
                 os.environ["AP_ADHOC_AP_BIN"] = orig_ap_bin
 
+    def test_codex_quota_revalidated_before_dispatch_in_auto_fallback(self) -> None:
+        home_claude = self.t / "home-claude"
+        home_claude.mkdir()
+        fake_claude_pick = self.t / "claude-pick"
+        fake_claude_pick.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os\n"
+            "print(json.dumps({'status':'ok','model':'opus','effort':'high',"
+            "'account':'c1','home':os.environ['FAKE_CLAUDE_HOME']}))\n",
+            encoding="utf-8",
+        )
+        fake_claude_pick.chmod(0o755)
+        fake_claude_bin = self.t / "fake-claude"
+        fake_claude_bin.write_text(
+            "#!/usr/bin/env python3\nimport sys\nsys.stderr.write('exhausted\\n')\nsys.exit(3)\n",
+            encoding="utf-8",
+        )
+        fake_claude_bin.chmod(0o755)
+
+        codex_marker = self.t / "codex-invoked.marker"
+        spy_codex = self.t / "spy-codex-marker"
+        spy_codex.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, pathlib, sys\n"
+            "pathlib.Path(os.environ['CODEX_MARKER']).write_text('called', encoding='utf-8')\n"
+            "sys.stdout.write('codex output\\n')\n",
+            encoding="utf-8",
+        )
+        spy_codex.chmod(0o755)
+
+        prompt = self.t / "cx-toctou.md"
+        prompt.write_text("Review auto fallback.\n", encoding="utf-8")
+
+        fresh_q = self._quota_json(account=str(self.home_codex), remaining=80.0)
+        stale_q = self._quota_json(account=str(self.home_codex), remaining=80.0, read_at="2020-01-01T00:00:00Z")
+
+        for label, extra_env, exp_rc, exp_attempts, exp_failure in (
+            ("codex_last_fails_closed", {"AP_ADHOC_AGY_BIN": str(self.t / "no-agy")}, 3, ["claude"], "codex_5h_quota_unmeasured"),
+            ("falls_through_to_agy", {}, 0, ["claude", "agy"], None),
+        ):
+            with self.subTest(case=label):
+                if codex_marker.exists():
+                    codex_marker.unlink()
+                counter = self.t / f"q-count-{label}.txt"
+                fake_ap = self.t / f"fake-ap-quota-{label}"
+                fake_ap.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import os, pathlib, sys\n"
+                    "if sys.argv[1:3] == ['status', '--quota']:\n"
+                    "    c = pathlib.Path(os.environ['Q_COUNTER'])\n"
+                    "    n = int(c.read_text()) if c.exists() else 0\n"
+                    "    c.write_text(str(n + 1))\n"
+                    "    print(os.environ['FRESH_Q'] if n == 0 else os.environ['STALE_Q'])\n"
+                    "    sys.exit(0)\n"
+                    "sys.exit(1)\n",
+                    encoding="utf-8",
+                )
+                fake_ap.chmod(0o755)
+                env = self._env(
+                    FAKE_CLAUDE_HOME=str(home_claude),
+                    AP_ADHOC_CLAUDE_PICK=str(fake_claude_pick),
+                    AP_ADHOC_CLAUDE_BIN=str(fake_claude_bin),
+                    AP_ADHOC_CODEX_BIN=str(spy_codex),
+                    AP_ADHOC_AP_BIN=str(fake_ap),
+                    CODEX_MARKER=str(codex_marker),
+                    Q_COUNTER=str(counter),
+                    FRESH_Q=fresh_q,
+                    STALE_Q=stale_q,
+                    **extra_env,
+                )
+                env.pop("AP_ADHOC_QUOTA_JSON", None)
+                trace_id = f"cx-toctou-{label}"
+                r = self._run(
+                    "--trace-id", trace_id,
+                    "--runtime", "auto",
+                    "--task", "review",
+                    "--prompt-file", str(prompt),
+                    "--out", str(self.out),
+                    "--runs-dir", str(self.runs),
+                    env=env,
+                )
+                self.assertEqual(r.returncode, exp_rc, r.stderr + r.stdout)
+                self.assertFalse(codex_marker.exists(), "codex must not be invoked with stale quota")
+                self.assertEqual(int(counter.read_text()), 2)
+                side = json.loads((self.runs / f"{trace_id}.run.json").read_text(encoding="utf-8"))
+                self.assertEqual([a["runtime"] for a in side["attempts"]], exp_attempts)
+                self.assertEqual(side["failure_reason"], exp_failure)
+                self.assertIn("codex_skipped:codex_5h_quota_unmeasured", side["candidates_skipped"])
+                self.assertIn("codex_dispatch_skipped:codex_5h_quota_unmeasured", side["fallback_reason"] or "")
+
 
 if __name__ == "__main__":
     unittest.main()
