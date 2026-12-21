@@ -8187,7 +8187,7 @@ fn mf04_deliver_ci_wait_persists_coalesces_and_promotes_across_all_three_sites()
     h.ci_runs(TEST_SHA_C, passed_run(12));
     let tick3 = orch_restarted.tick_with(&mut h, t(t0 + 60)).unwrap();
     assert_eq!(h.starts(), 1);
-    assert_eq!(statuses(&tick3), [st("deliver_requested", "requested")]);
+    assert_eq!(statuses(&tick3), [st("fired", "requested")]);
     let st3 = orch_restarted.load_state().unwrap();
     assert!(st3.deliver_ci_wait.is_none());
     let pending = st3.deliver_run.expect("promoted to deliver_run");
@@ -8274,11 +8274,197 @@ fn mf04_deliver_ci_wait_persists_coalesces_and_promotes_across_all_three_sites()
         .expect("recheck parked in deliver_ci_wait");
     assert_eq!(w_rec.target_commit, TEST_SHA_C);
 
-    // CI turns green -> promotes!
+    // CI turns green -> promotes as a recheck preserving tip_rechecked = true!
     h3.ci_runs(TEST_SHA_C, passed_run(32));
     let tick_r2 = orch3.tick_with(&mut h3, t(t0 + 40)).unwrap();
-    assert_eq!(statuses(&tick_r2), [st("deliver_requested", "requested")]);
+    assert_eq!(statuses(&tick_r2), [st("deliver_requested", "recheck")]);
     assert_eq!(h3.starts(), 2);
+    assert!(
+        orch3
+            .load_state()
+            .unwrap()
+            .deliver_run
+            .as_ref()
+            .unwrap()
+            .tip_rechecked,
+        "promoted recheck must preserve tip_rechecked = true"
+    );
+
+    // Second mismatched delivery closes cleanly without exceeding the 1-recheck budget!
+    h3.ended(
+        deliver_record(2, "installed", None, json!({"tip": TEST_SHA_B})),
+        0,
+    );
+    let tick_r3 = orch3.tick_with(&mut h3, t(t0 + 60)).unwrap();
+    assert_eq!(statuses(&tick_r3), [st("delivered", "installed")]);
+    assert_eq!(
+        h3.starts(),
+        2,
+        "second mismatched delivery must not trigger another recheck"
+    );
+    assert!(orch3.load_state().unwrap().deliver_run.is_none());
+    assert!(orch3.load_state().unwrap().deliver_ci_wait.is_none());
+}
+
+// spec: specs/ap/orchestrate.md#R22
+#[test]
+fn mf04_repair_mid_wait_new_merge_blocks_promotion_when_prior_commit_turns_green() {
+    let t0 = 1_796_420_000;
+    let passed_run = |id: u64| json!([{"id": id, "name": "rust", "status": "completed", "conclusion": "success", "app": {"id": 15368}}]);
+    let pending_run = |id: u64| json!([{"id": id, "name": "rust", "status": "in_progress", "conclusion": null, "app": {"id": 15368}}]);
+
+    let dir = TempDir::new("mf04-repair-mid-wait-coalesce");
+    let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
+    orch.upsert_rule(deliver_rule()).unwrap();
+    orch.set_deliver_coalesce(Some(0)).unwrap();
+
+    let mut h =
+        DeliverHost::new(Some(deliver_record(0, "current", None, json!({})))).with_ci_gate();
+    h.merged_sha("u-a", TEST_SHA_B);
+    h.ci_runs(TEST_SHA_B, pending_run(100));
+
+    // Tick 1: commit A has pending CI -> parks in deliver_ci_wait.
+    orch.tick_with(&mut h, t(t0)).unwrap();
+    assert_eq!(h.starts(), 0);
+    assert_eq!(
+        orch.load_state()
+            .unwrap()
+            .deliver_ci_wait
+            .unwrap()
+            .target_commit,
+        TEST_SHA_B
+    );
+
+    // Tick 2: commit A turns GREEN, while commit B arrives with PENDING CI on the same tick!
+    // Promotion MUST NOT start for A before B is coalesced and evaluated.
+    h.ci_runs(TEST_SHA_B, passed_run(101));
+    h.merged_sha("u-b", TEST_SHA_C);
+    h.ci_runs(TEST_SHA_C, pending_run(102));
+    let tick2 = orch.tick_with(&mut h, t(t0 + 30)).unwrap();
+    assert!(tick2.executions.is_empty());
+    assert_eq!(
+        h.starts(),
+        0,
+        "new merge B with pending CI must block promotion even though A turned green"
+    );
+    let w2 = orch.load_state().unwrap().deliver_ci_wait.unwrap();
+    assert_eq!(w2.event, "level:merge:m-u-a");
+    assert_eq!(w2.coalesced, vec!["level:merge:m-u-b"]);
+    assert_eq!(w2.target_commit, TEST_SHA_C);
+    assert_eq!(w2.started_at, t0 + 30);
+
+    // Tick 3: commit B turns GREEN, while commit C ALSO arrives in the same tick with PENDING CI!
+    h.ci_runs(TEST_SHA_C, passed_run(103));
+    h.merged_sha("u-c", TEST_SHA_D);
+    h.ci_runs(TEST_SHA_D, pending_run(104));
+    let tick3 = orch.tick_with(&mut h, t(t0 + 60)).unwrap();
+    assert!(tick3.executions.is_empty());
+    assert_eq!(h.starts(), 0, "commit C pending CI must block promotion");
+    let w3 = orch.load_state().unwrap().deliver_ci_wait.unwrap();
+    assert_eq!(w3.coalesced, vec!["level:merge:m-u-b", "level:merge:m-u-c"]);
+    assert_eq!(w3.target_commit, TEST_SHA_D);
+    assert_eq!(w3.started_at, t0 + 60);
+
+    // Tick 4: commit C turns GREEN with no newer merges -> promotes with fired/requested!
+    h.ci_runs(TEST_SHA_D, passed_run(105));
+    let tick4 = orch.tick_with(&mut h, t(t0 + 90)).unwrap();
+    assert_eq!(h.starts(), 1);
+    assert_eq!(statuses(&tick4), [st("fired", "requested")]);
+    let st4 = orch.load_state().unwrap();
+    assert!(st4.deliver_ci_wait.is_none());
+    let pending = st4.deliver_run.unwrap();
+    assert_eq!(pending.event, "level:merge:m-u-a");
+    assert_eq!(
+        pending.coalesced,
+        vec!["level:merge:m-u-b", "level:merge:m-u-c"]
+    );
+    assert_eq!(pending.merged_commit.as_deref(), Some(TEST_SHA_D));
+}
+
+// spec: specs/ap/orchestrate.md#R22
+#[test]
+fn mf04_repair_parked_recheck_preserves_pass_and_retries_budget() {
+    let t0 = 1_796_430_000;
+    let passed_run = |id: u64| json!([{"id": id, "name": "rust", "status": "completed", "conclusion": "success", "app": {"id": 15368}}]);
+    let pending_run = |id: u64| json!([{"id": id, "name": "rust", "status": "in_progress", "conclusion": null, "app": {"id": 15368}}]);
+
+    let dir = TempDir::new("mf04-repair-recheck-budget");
+    let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
+    orch.upsert_rule(deliver_rule()).unwrap(); // max_retries = 2
+    orch.set_deliver_coalesce(Some(0)).unwrap();
+
+    let mut h =
+        DeliverHost::new(Some(deliver_record(0, "current", None, json!({})))).with_ci_gate();
+    h.merged_sha("u-bgt", TEST_SHA_C);
+    h.ci_runs(TEST_SHA_C, passed_run(200));
+
+    // Initial delivery starts (pass=1, retries=0).
+    orch.tick_with(&mut h, t(t0)).unwrap();
+    assert_eq!(h.starts(), 1);
+
+    // Pass 1 installs engine only -> triggers pass 2 (`second_pass`, pass=2, retries=0).
+    h.ended(
+        deliver_record(
+            1,
+            "installed",
+            None,
+            json!({"target": "/usr/local/bin/ont", "tip": TEST_SHA_C}),
+        ),
+        0,
+    );
+    let tick_p2 = orch.tick_with(&mut h, t(t0 + 10)).unwrap();
+    assert_eq!(
+        statuses(&tick_p2),
+        [
+            st("delivered", "installed_engine"),
+            st("deliver_requested", "second_pass"),
+        ]
+    );
+    assert_eq!(h.starts(), 2);
+
+    // Spend both transient retries on pass 2 (retries reaches max_retries=2).
+    for (idx, at) in [(2, t0 + 20), (3, t0 + 40)] {
+        h.ended(deliver_record(idx, "refused", Some("busy"), json!({})), 2);
+        orch.tick_with(&mut h, t(at)).unwrap();
+        orch.tick_with(&mut h, t(at + 10)).unwrap();
+    }
+    let st_pre = orch.load_state().unwrap();
+    let dr_pre = st_pre.deliver_run.as_ref().unwrap();
+    assert_eq!(dr_pre.pass, 2);
+    assert_eq!(dr_pre.retries, 2);
+    assert!(!dr_pre.tip_rechecked);
+    let starts_before_recheck = h.starts();
+
+    // Now delivery finishes with an old tip while CI for TEST_SHA_C is pending -> parks recheck!
+    h.ci_runs(TEST_SHA_C, pending_run(201));
+    h.ended(
+        deliver_record(4, "installed", None, json!({"tip": TEST_SHA_B})),
+        0,
+    );
+    orch.tick_with(&mut h, t(t0 + 70)).unwrap();
+    assert_eq!(h.starts(), starts_before_recheck);
+    let w = orch.load_state().unwrap().deliver_ci_wait.unwrap();
+    assert!(w.tip_rechecked);
+    assert_eq!(w.pass, 2);
+    assert_eq!(w.retries, 2);
+
+    // Restart and turn CI green -> promotes preserving tip_rechecked=true, pass=2, retries=2!
+    let orch2 = Orchestrator::with_store(dir.path(), "/fake/sql-store");
+    h.ci_runs(TEST_SHA_C, passed_run(202));
+    let tick_prom = orch2.tick_with(&mut h, t(t0 + 90)).unwrap();
+    assert_eq!(statuses(&tick_prom), [st("deliver_requested", "recheck")]);
+    assert_eq!(h.starts(), starts_before_recheck + 1);
+    let dr_post = orch2.load_state().unwrap().deliver_run.unwrap();
+    assert!(dr_post.tip_rechecked);
+    assert_eq!(dr_post.pass, 2);
+    assert_eq!(dr_post.retries, 2);
+
+    // Another transient `busy` end MUST NOT retry (budget exhausted -> skipped/left_to_timer:busy)!
+    h.ended(deliver_record(5, "refused", Some("busy"), json!({})), 2);
+    let tick_end = orch2.tick_with(&mut h, t(t0 + 110)).unwrap();
+    assert_eq!(statuses(&tick_end), [st("skipped", "left_to_timer:busy")]);
+    assert_eq!(h.starts(), starts_before_recheck + 1);
+    assert!(orch2.load_state().unwrap().deliver_run.is_none());
 }
 
 // spec: specs/ap/orchestrate.md#R22

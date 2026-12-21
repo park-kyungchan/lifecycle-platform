@@ -797,9 +797,22 @@ pub struct LeadTurn {
     pub started: u64,
 }
 
+fn default_deliver_pass() -> u8 {
+    1
+}
+
+fn is_default_deliver_pass(pass: &u8) -> bool {
+    *pass == 1
+}
+
+fn is_zero_u8(n: &u8) -> bool {
+    *n == 0
+}
+
 /// Durable post-merge CI wait for `deliver:run` (`MF-04`, `MF-04a`, `specs/ap/orchestrate.md` R22):
 /// survives restarts, coalesces incoming merges, and promotes to `deliver_run` once `evaluate_ci_gate`
-/// passes while the rule remains active.
+/// passes while the rule remains active. Optional budget fields preserve `poll_deliver_run`
+/// `tip_rechecked` recheck bounds across parking/promotion and are omitted when at defaults.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeliverCiWait {
     pub rule: String,
@@ -810,6 +823,19 @@ pub struct DeliverCiWait {
     pub coalesced: Vec<String>,
     #[serde(default)]
     pub from_again: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tip_rechecked: bool,
+    #[serde(
+        default = "default_deliver_pass",
+        skip_serializing_if = "is_default_deliver_pass"
+    )]
+    pub pass: u8,
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub retries: u8,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub again: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub again_merged_commit: Option<String>,
 }
 
 /// The delivery a `deliver:run` rule asked the delivery service for, kept until it concludes
@@ -2487,7 +2513,7 @@ impl Orchestrator {
         } else {
             0
         };
-        let deliver_poll = poll_deliver_run(
+        if poll_deliver_run(
             sys,
             &self.store_dir,
             &mut state,
@@ -2495,18 +2521,7 @@ impl Orchestrator {
             epoch,
             deliver_file_max,
             &mut counters,
-        );
-        if deliver_poll.dirty {
-            state_dirty = true;
-        }
-        // 2c. Independent `poll_deliver_ci_wait` on EVERY tick when `deliver_run.is_none()` and
-        // `deliver_ci_wait.is_some()` (`MF-04`, `MF-04a`), skipping a redundant check when step 2b
-        // just parked a `tip_rechecked` recheck after evaluating CI in this same tick.
-        if !deliver_poll.ci_wait_checked
-            && state.deliver_run.is_none()
-            && state.deliver_ci_wait.is_some()
-            && poll_deliver_ci_wait(sys, &mut state, &ts, epoch, &mut counters)
-        {
+        ) {
             state_dirty = true;
         }
 
@@ -2523,6 +2538,7 @@ impl Orchestrator {
             && synthetic_events.is_empty()
             && !state_dirty
             && !has_level_work
+            && state.deliver_ci_wait.is_none()
         {
             let (ready, running, waiting) = classify_sessions(&state.sessions);
             return Ok(TickReport {
@@ -2542,12 +2558,15 @@ impl Orchestrator {
 
         // Read highest existing `n<seq>` in outbox.jsonl before staging so a rolled-back
         // `state.json` never reuses an existing id.
-        let file_max_outbox_seq =
-            if pending_indices.is_empty() && synthetic_events.is_empty() && !has_level_work {
-                0
-            } else {
-                self.max_outbox_seq_in_file()
-            };
+        let file_max_outbox_seq = if pending_indices.is_empty()
+            && synthetic_events.is_empty()
+            && !has_level_work
+            && state.deliver_ci_wait.is_none()
+        {
+            0
+        } else {
+            self.max_outbox_seq_in_file()
+        };
 
         // 3. Decide in memory: drain persistent inbox events.
         for idx in pending_indices {
@@ -2636,6 +2655,7 @@ impl Orchestrator {
         }
         // 4b. The level rules (R21, R22, R23): read the store, decide what the read owes, consume
         // no inbox event.
+        let mut skip_ci_wait_poll = false;
         if has_level_work {
             let store_dir = self.store_dir.clone();
             let (cases, dirty) = read_level_cases(sys, &store_dir, &mut state, &ts, &mut counters);
@@ -2724,6 +2744,11 @@ impl Orchestrator {
                     // `EffectOutcome::Pending` (`SF-05`, `MF-04`).
                     state_dirty = true;
                 }
+                if state.deliver_ci_wait != before_ci_wait {
+                    // Freshly created in `deliver_run_effect` after evaluating CI: skip a redundant
+                    // `poll_deliver_ci_wait` in Step 4c unless a later merge coalesces into it.
+                    skip_ci_wait_poll = before_ci_wait.is_none() && state.deliver_ci_wait.is_some();
+                }
             }
             // An attempt counted above that did not run to an end this tick (a full outbox, a
             // command check still under way) gives its count back.
@@ -2748,6 +2773,25 @@ impl Orchestrator {
             ) {
                 state_dirty = true;
             }
+        }
+
+        // 4c. Independent `poll_deliver_ci_wait` on EVERY tick when `deliver_run.is_none()` and
+        // `deliver_ci_wait.is_some()` (`MF-04`, `MF-04a`), running AFTER Step 4b so any newly
+        // merged commits coalesce into `deliver_ci_wait` before promotion evaluates CI.
+        if !skip_ci_wait_poll
+            && state.deliver_run.is_none()
+            && state.deliver_ci_wait.is_some()
+            && poll_deliver_ci_wait(
+                sys,
+                &self.store_dir,
+                &mut state,
+                &ts,
+                epoch,
+                file_max_outbox_seq,
+                &mut counters,
+            )
+        {
+            state_dirty = true;
         }
 
         // 5. Commit once: append ledger events and atomically save state.json with `outbox_pending`.
@@ -5014,25 +5058,41 @@ fn deliver_run_effect(
                         rule: rule.name.clone(),
                         event: w.event,
                         coalesced: w.coalesced,
-                        again: before.running,
-                        pass: 1,
+                        again: w.again || before.running,
+                        pass: if w.tip_rechecked { w.pass.max(1) } else { 1 },
                         requested: true,
                         requested_epoch: epoch,
                         before: before.record,
-                        retries: 0,
+                        retries: if w.tip_rechecked { w.retries } else { 0 },
                         terminal: None,
                         finding_tries: 0,
                         from_again: w.from_again,
                         before_invocation_id: before.invocation_id,
                         merged_commit: merged_commit
                             .or_else(|| (!w.target_commit.is_empty()).then_some(w.target_commit)),
-                        again_merged_commit: None,
-                        tip_rechecked: false,
+                        again_merged_commit: if w.tip_rechecked {
+                            w.again_merged_commit
+                        } else {
+                            None
+                        },
+                        tip_rechecked: w.tip_rechecked,
                     });
                     return EffectOutcome::Applied("requested".to_owned());
                 }
                 Err(crate::door::DeliverError::Refused(code, field)) => {
                     state.deliver_ci_wait = None;
+                    state
+                        .event_rule_done
+                        .entry(w.event.clone())
+                        .or_default()
+                        .insert(rule.name.clone());
+                    for cid in &w.coalesced {
+                        state
+                            .event_rule_done
+                            .entry(cid.clone())
+                            .or_default()
+                            .insert(rule.name.clone());
+                    }
                     return EffectOutcome::Failed(format!("door_{code}_{field}"), false);
                 }
                 Err(crate::door::DeliverError::Failed(reason)) => {
@@ -5045,7 +5105,8 @@ fn deliver_run_effect(
             return EffectOutcome::Pending;
         }
         // Mid-wait merge coalescing (`MF-04`): update `target_commit`, append to `coalesced`,
-        // reset `started_at = epoch`, and re-evaluate `evaluate_ci_gate`.
+        // reset `started_at = epoch`, and defer `evaluate_ci_gate` + promotion to Step 4c
+        // (`poll_deliver_ci_wait`) once all newly arrived merges in this tick are coalesced.
         if w.coalesced.len() < DELIVER_COALESCED_MAX {
             w.coalesced.push(event.id.clone());
         }
@@ -5054,70 +5115,12 @@ fn deliver_run_effect(
             .filter(|s| is_full_sha40(s))
             .map(str::to_owned)
             .unwrap_or_default();
+        if w.again {
+            w.again_merged_commit = (!w.target_commit.is_empty()).then(|| w.target_commit.clone());
+        }
         w.started_at = epoch;
-        let verdict = check_deliver_ci_gate(
-            sys,
-            (!w.target_commit.is_empty()).then_some(w.target_commit.as_str()),
-        );
-        if !ci_gate_ready(&verdict) {
-            state.deliver_ci_wait = Some(w);
-            return EffectOutcome::Pending;
-        }
-        if !is_rule_active(state, rule) {
-            state.deliver_ci_wait = None;
-            return EffectOutcome::Skipped("rule_disabled".to_owned());
-        }
-        match deliver_request(sys, &rule.name) {
-            Ok(before) => {
-                state.deliver_ci_wait = None;
-                state.first_uninstalled_merge_at = None;
-                state
-                    .event_rule_done
-                    .entry(w.event.clone())
-                    .or_default()
-                    .insert(rule.name.clone());
-                for cid in &w.coalesced {
-                    state
-                        .event_rule_done
-                        .entry(cid.clone())
-                        .or_default()
-                        .insert(rule.name.clone());
-                }
-                state.deliver_run = Some(DeliverPending {
-                    rule: rule.name.clone(),
-                    event: w.event,
-                    coalesced: w.coalesced,
-                    again: before.running,
-                    pass: 1,
-                    requested: true,
-                    requested_epoch: epoch,
-                    before: before.record,
-                    retries: 0,
-                    terminal: None,
-                    finding_tries: 0,
-                    from_again: w.from_again,
-                    before_invocation_id: before.invocation_id,
-                    merged_commit: (!w.target_commit.is_empty()).then_some(w.target_commit),
-                    again_merged_commit: None,
-                    tip_rechecked: false,
-                });
-                return EffectOutcome::Applied("requested".to_owned());
-            }
-            Err(crate::door::DeliverError::Refused("not_admitted", "rule_scope"))
-                if w.from_again =>
-            {
-                state.deliver_ci_wait = None;
-                return EffectOutcome::Skipped("nothing_left".to_owned());
-            }
-            Err(crate::door::DeliverError::Refused(code, field)) => {
-                state.deliver_ci_wait = None;
-                return EffectOutcome::Failed(format!("door_{code}_{field}"), false);
-            }
-            Err(crate::door::DeliverError::Failed(reason)) => {
-                state.deliver_ci_wait = Some(w);
-                return EffectOutcome::Failed(reason, true);
-            }
-        }
+        state.deliver_ci_wait = Some(w);
+        return EffectOutcome::Pending;
     }
 
     let coalesce_s = effective_coalesce_seconds(state);
@@ -5138,6 +5141,11 @@ fn deliver_run_effect(
                 started_at: epoch,
                 coalesced: Vec::new(),
                 from_again: false,
+                tip_rechecked: false,
+                pass: 1,
+                retries: 0,
+                again: false,
+                again_merged_commit: None,
             });
             return EffectOutcome::Pending;
         }
@@ -5204,28 +5212,8 @@ fn deliver_record(
 /// The longest a delivery may stay pending while the service's state cannot be read.
 const DELIVER_WAIT_MAX_SECONDS: u64 = 7_200;
 
-struct PollDeliverOutcome {
-    dirty: bool,
-    ci_wait_checked: bool,
-}
-
-impl PollDeliverOutcome {
-    fn unchanged() -> Self {
-        Self {
-            dirty: false,
-            ci_wait_checked: false,
-        }
-    }
-    fn dirty() -> Self {
-        Self {
-            dirty: true,
-            ci_wait_checked: false,
-        }
-    }
-}
-
 /// Follows the one pending delivery of `deliver:run` (`specs/ap/orchestrate.md` R22); returns
-/// whether the state changed and whether `deliver_ci_wait` was already checked this tick.
+/// whether the state changed.
 fn poll_deliver_run(
     sys: &mut impl System,
     store_dir: &Path,
@@ -5234,9 +5222,9 @@ fn poll_deliver_run(
     epoch: u64,
     file_max_outbox_seq: u64,
     counters: &mut TickCounters,
-) -> PollDeliverOutcome {
+) -> bool {
     let Some(mut p) = state.deliver_run.clone() else {
-        return PollDeliverOutcome::unchanged();
+        return false;
     };
     let Some(rule) = state
         .rules
@@ -5245,7 +5233,7 @@ fn poll_deliver_run(
         .cloned()
     else {
         state.deliver_run = None;
-        return PollDeliverOutcome::dirty();
+        return true;
     };
     let mut request_now = false;
     let mut recheck_request = false;
@@ -5257,7 +5245,7 @@ fn poll_deliver_run(
                 Ok(st) => Some(st),
                 Err(reason) => {
                     if epoch < p.requested_epoch.saturating_add(DELIVER_WAIT_MAX_SECONDS) {
-                        return PollDeliverOutcome::unchanged();
+                        return false;
                     }
                     p.terminal = Some(deliver_terminal_of(
                         &p,
@@ -5269,7 +5257,7 @@ fn poll_deliver_run(
             };
             if let Some(st) = read {
                 if st.running {
-                    return PollDeliverOutcome::unchanged();
+                    return false;
                 }
                 let cur_digest = st.record.as_deref().map(sha256_hex);
                 let fresh = cur_digest != p.before;
@@ -5290,7 +5278,7 @@ fn poll_deliver_run(
                         < p.requested_epoch
                             .saturating_add(DELIVER_START_GRACE_SECONDS)
                     {
-                        return PollDeliverOutcome::unchanged();
+                        return false;
                     } else {
                         let attributed_exit = if advanced { st.exit } else { None };
                         decided = Some((
@@ -5386,7 +5374,7 @@ fn poll_deliver_run(
                                         } else {
                                             p.before = cur_digest;
                                             state.deliver_run = Some(p);
-                                            return PollDeliverOutcome::dirty();
+                                            return true;
                                         }
                                     }
                                     _ => {
@@ -5438,7 +5426,7 @@ fn poll_deliver_run(
                                     file_max_outbox_seq,
                                 );
                                 deliver_conclude(state, &rule, p, epoch);
-                                return PollDeliverOutcome::dirty();
+                                return true;
                             }
                         }
                         DeliverClass::Transient(code) => {
@@ -5457,14 +5445,14 @@ fn poll_deliver_run(
                                     ts,
                                 );
                                 state.deliver_run = Some(p);
-                                return PollDeliverOutcome::dirty();
+                                return true;
                             }
                             let reason = format!("left_to_timer:{code}");
                             deliver_record(
                                 state, counters, &p.event, &rule.name, "skipped", &reason, ts,
                             );
                             deliver_conclude(state, &rule, p, epoch);
-                            return PollDeliverOutcome::dirty();
+                            return true;
                         }
                         DeliverClass::Terminal(reason) => {
                             // A record left unchanged is an earlier delivery's: none of its members.
@@ -5488,36 +5476,37 @@ fn poll_deliver_run(
                 ts,
             );
             state.deliver_run = None;
-            return PollDeliverOutcome::dirty();
+            return true;
         }
         if recheck_request {
             let check_commit = p
                 .again_merged_commit
                 .as_deref()
                 .or(p.merged_commit.as_deref());
-            let verdict = check_deliver_ci_gate(sys, check_commit);
-            if !ci_gate_ready(&verdict) {
-                state.deliver_run = None;
-                state.deliver_ci_wait = Some(DeliverCiWait {
-                    rule: rule.name.clone(),
-                    event: p.event.clone(),
-                    target_commit: check_commit.unwrap_or_default().to_owned(),
-                    started_at: epoch,
-                    coalesced: p.coalesced.clone(),
-                    from_again: p.from_again,
-                });
-                return PollDeliverOutcome {
-                    dirty: true,
-                    ci_wait_checked: true,
-                };
-            }
+            // Park recheck into `deliver_ci_wait` preserving its bounded request budget
+            // (`tip_rechecked`, `pass`, `retries`, `again`, `again_merged_commit`), so Step 4b
+            // coalesces any new merges and Step 4c (`poll_deliver_ci_wait`) evaluates CI and
+            // promotes once green.
+            state.deliver_run = None;
+            state.deliver_ci_wait = Some(DeliverCiWait {
+                rule: rule.name.clone(),
+                event: p.event.clone(),
+                target_commit: check_commit.unwrap_or_default().to_owned(),
+                started_at: epoch,
+                coalesced: p.coalesced.clone(),
+                from_again: p.from_again,
+                tip_rechecked: p.tip_rechecked,
+                pass: p.pass,
+                retries: p.retries,
+                again: p.again,
+                again_merged_commit: p.again_merged_commit.clone(),
+            });
+            return true;
         }
         match deliver_request(sys, &rule.name) {
             Ok(before) => {
                 p.rearm(before, epoch);
-                let reason = if recheck_request {
-                    "recheck".to_owned()
-                } else if p.pass == 2 && p.retries == 0 {
+                let reason = if p.pass == 2 && p.retries == 0 {
                     "second_pass".to_owned()
                 } else {
                     format!("retry_{}", p.retries)
@@ -5532,14 +5521,14 @@ fn poll_deliver_run(
                     ts,
                 );
                 state.deliver_run = Some(p);
-                return PollDeliverOutcome::dirty();
+                return true;
             }
             Err(crate::door::DeliverError::Failed(_))
                 if p.retries < rule.effective_max_retries() =>
             {
                 p.retries = p.retries.saturating_add(1);
                 state.deliver_run = Some(p);
-                return PollDeliverOutcome::dirty();
+                return true;
             }
             Err(crate::door::DeliverError::Refused("not_admitted", "rule_scope"))
                 if p.from_again =>
@@ -5554,7 +5543,7 @@ fn poll_deliver_run(
                     ts,
                 );
                 state.deliver_run = None;
-                return PollDeliverOutcome::dirty();
+                return true;
             }
             Err(e) => {
                 let reason = match e {
@@ -5567,16 +5556,53 @@ fn poll_deliver_run(
             }
         }
     }
+    if p.terminal.is_none() {
+        state.deliver_run = Some(p);
+        return true;
+    }
+    finish_deliver_terminal(
+        sys,
+        store_dir,
+        state,
+        &rule,
+        p,
+        ts,
+        epoch,
+        file_max_outbox_seq,
+        counters,
+    );
+    true
+}
+
+/// Concludes a pending delivery that has reached a terminal error (`p.terminal.is_some()`):
+/// opens its finding (retrying on retryable store errors without re-requesting delivery), emits
+/// `deliver_terminal`, records `effect_failed` + fallback, preserves drift timestamp, and
+/// concludes `p`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal terminal conclusion helper shared by poll_deliver_run and poll_deliver_ci_wait"
+)]
+fn finish_deliver_terminal(
+    sys: &mut impl System,
+    store_dir: &Path,
+    state: &mut DurableState,
+    rule: &AutomationRule,
+    mut p: DeliverPending,
+    ts: &str,
+    epoch: u64,
+    file_max_outbox_seq: u64,
+    counters: &mut TickCounters,
+) {
     let Some(term) = p.terminal.clone() else {
         state.deliver_run = Some(p);
-        return PollDeliverOutcome::dirty();
+        return;
     };
-    let finding = match deliver_finding(sys, store_dir, &rule, &term) {
+    let finding = match deliver_finding(sys, store_dir, rule, &term) {
         Ok(key) => Ok(key),
         Err(EffectOutcome::Failed(_, true)) if p.finding_tries < rule.effective_max_retries() => {
             p.finding_tries = p.finding_tries.saturating_add(1);
             state.deliver_run = Some(p);
-            return PollDeliverOutcome::dirty();
+            return;
         }
         Err(EffectOutcome::Failed(code, _)) => Err(code),
         Err(_) => Err("finding_not_opened".to_owned()),
@@ -5662,25 +5688,57 @@ fn poll_deliver_run(
     // Never leave drift silently cleared on a terminal failure — even if the failed build already
     // fetched `target_tip` (`term.tip == p.merged_commit`) without installing it.
     state.first_uninstalled_merge_at.get_or_insert(epoch);
-    deliver_conclude(state, &rule, p, epoch);
-    PollDeliverOutcome::dirty()
+    deliver_conclude(state, rule, p, epoch);
 }
 
 /// Independent CI wait poller (`MF-04`, `MF-04a`): runs on EVERY tick when `deliver_run.is_none()`
-/// and `deliver_ci_wait.is_some()`. Re-checks `is_rule_active` on every tick and immediately before
-/// `deliver_request`; clears `deliver_ci_wait` with `skipped`/`rule_disabled` without calling
-/// `deliver_request` whenever the rule is missing, disabled, muted, or paused.
+/// and `deliver_ci_wait.is_some()` (after Step 4b merge coalescing). Re-checks `is_rule_active`
+/// on every tick and immediately before `deliver_request`; clears `deliver_ci_wait` with
+/// `skipped`/`rule_disabled` without calling `deliver_request` whenever the rule is missing,
+/// disabled, muted, or paused.
 fn poll_deliver_ci_wait(
     sys: &mut impl System,
+    store_dir: &Path,
     state: &mut DurableState,
     ts: &str,
     epoch: u64,
+    file_max_outbox_seq: u64,
     counters: &mut TickCounters,
 ) -> bool {
+    poll_deliver_ci_wait_with(
+        sys,
+        store_dir,
+        state,
+        ts,
+        epoch,
+        file_max_outbox_seq,
+        counters,
+        deliver_request,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal CI wait poller with injectable deliver_request for deterministic refusal tests"
+)]
+fn poll_deliver_ci_wait_with<S, F>(
+    sys: &mut S,
+    store_dir: &Path,
+    state: &mut DurableState,
+    ts: &str,
+    epoch: u64,
+    file_max_outbox_seq: u64,
+    counters: &mut TickCounters,
+    mut request_fn: F,
+) -> bool
+where
+    S: System,
+    F: FnMut(&mut S, &str) -> Result<DeliverBefore, crate::door::DeliverError>,
+{
     if state.deliver_run.is_some() {
         return false;
     }
-    let Some(w) = state.deliver_ci_wait.clone() else {
+    let Some(mut w) = state.deliver_ci_wait.clone() else {
         return false;
     };
     let rule = state
@@ -5722,54 +5780,115 @@ fn poll_deliver_ci_wait(
         state.deliver_ci_wait = None;
         return true;
     }
-    state.deliver_ci_wait = None;
-    state.first_uninstalled_merge_at = None;
-    state
-        .event_rule_done
-        .entry(w.event.clone())
-        .or_default()
-        .insert(rule.name.clone());
-    for cid in &w.coalesced {
+    let is_recheck = w.tip_rechecked;
+    let is_initial = !w.from_again && !is_recheck;
+    let mark_done = |state: &mut DurableState, w: &DeliverCiWait| {
         state
             .event_rule_done
-            .entry(cid.clone())
+            .entry(w.event.clone())
             .or_default()
             .insert(rule.name.clone());
-    }
+        for cid in &w.coalesced {
+            state
+                .event_rule_done
+                .entry(cid.clone())
+                .or_default()
+                .insert(rule.name.clone());
+        }
+    };
+    let stage_initial_fallback =
+        |state: &mut DurableState, counters: &mut TickCounters, event_id: &str, reason: &str| {
+            if rule.fallback_action.as_deref() == Some("notify:local")
+                && state.outbox_pending.len() < OUTBOX_PENDING_LIMIT
+            {
+                let subject = state
+                    .inbox
+                    .iter()
+                    .find(|e| e.id == event_id)
+                    .and_then(|e| e.payload.get("unit").and_then(Value::as_str))
+                    .or_else(|| event_id.strip_prefix(LEVEL_MERGE_PREFIX))
+                    .map_or_else(|| event_id.to_owned(), str::to_owned);
+                stage_outbox_entry(
+                    state,
+                    file_max_outbox_seq,
+                    ts,
+                    &rule.name,
+                    event_id,
+                    format!("[fallback] {DELIVER_RUN} {subject}: {reason}"),
+                );
+                deliver_record(
+                    state,
+                    counters,
+                    event_id,
+                    &rule.name,
+                    "fallback_fired",
+                    reason,
+                    ts,
+                );
+                counters.fallback_fired += 1;
+            }
+        };
     let mut next = DeliverPending {
         rule: rule.name.clone(),
         event: w.event.clone(),
         coalesced: w.coalesced.clone(),
-        again: false,
-        pass: 1,
+        again: w.again,
+        pass: if is_recheck { w.pass.max(1) } else { 1 },
         requested: false,
         requested_epoch: epoch,
         before: None,
-        retries: 0,
+        retries: if is_recheck { w.retries } else { 0 },
         terminal: None,
         finding_tries: 0,
         from_again: w.from_again,
         before_invocation_id: None,
-        merged_commit: (!w.target_commit.is_empty()).then_some(w.target_commit),
-        again_merged_commit: None,
-        tip_rechecked: false,
+        merged_commit: (!w.target_commit.is_empty()).then(|| w.target_commit.clone()),
+        again_merged_commit: if is_recheck {
+            w.again_merged_commit.clone()
+        } else {
+            None
+        },
+        tip_rechecked: is_recheck,
     };
-    match deliver_request(sys, &rule.name) {
+    match request_fn(sys, &rule.name) {
         Ok(before) => {
+            state.deliver_ci_wait = None;
+            state.first_uninstalled_merge_at = None;
+            mark_done(state, &w);
             next.rearm(before, epoch);
             state.deliver_run = Some(next);
-            let reason = if w.from_again { "again" } else { "requested" };
-            deliver_record(
-                state,
-                counters,
-                &w.event,
-                &rule.name,
-                "deliver_requested",
-                reason,
-                ts,
-            );
-            if !w.from_again {
+            if is_recheck {
+                deliver_record(
+                    state,
+                    counters,
+                    &w.event,
+                    &rule.name,
+                    "deliver_requested",
+                    "recheck",
+                    ts,
+                );
+            } else if w.from_again {
+                deliver_record(
+                    state,
+                    counters,
+                    &w.event,
+                    &rule.name,
+                    "deliver_requested",
+                    "again",
+                    ts,
+                );
+            } else {
+                deliver_record(
+                    state,
+                    counters,
+                    &w.event,
+                    &rule.name,
+                    "fired",
+                    "requested",
+                    ts,
+                );
                 counters.rules_fired += 1;
+                counters.events_processed += 1;
                 if let Some(r_mut) = state.rules.get_mut(&rule.name) {
                     r_mut.last_fired_at = Some(epoch);
                 }
@@ -5782,9 +5901,12 @@ fn poll_deliver_ci_wait(
                     });
                 stats.fired += 1;
                 stats.last_fired_at = Some(ts.to_owned());
+                prune_rule_from_event_map(&mut state.cooldown_skipped_events, &rule.name);
             }
         }
         Err(crate::door::DeliverError::Refused("not_admitted", "rule_scope")) if w.from_again => {
+            state.deliver_ci_wait = None;
+            mark_done(state, &w);
             deliver_record(
                 state,
                 counters,
@@ -5795,8 +5917,91 @@ fn poll_deliver_ci_wait(
                 ts,
             );
         }
-        // Asked again on the next tick, within the rule's retries.
-        Err(_) => state.deliver_run = Some(next),
+        Err(crate::door::DeliverError::Refused(code, field)) if is_initial => {
+            state.deliver_ci_wait = None;
+            mark_done(state, &w);
+            let reason = format!("door_{code}_{field}");
+            deliver_record(
+                state,
+                counters,
+                &w.event,
+                &rule.name,
+                "effect_failed",
+                &reason,
+                ts,
+            );
+            counters.events_processed += 1;
+            stage_initial_fallback(state, counters, &w.event, &reason);
+        }
+        Err(crate::door::DeliverError::Refused(code, field)) => {
+            state.deliver_ci_wait = None;
+            mark_done(state, &w);
+            let reason = format!("door_{code}_{field}");
+            next.requested = true;
+            next.terminal = Some(deliver_terminal_of(&next, reason, None));
+            finish_deliver_terminal(
+                sys,
+                store_dir,
+                state,
+                &rule,
+                next,
+                ts,
+                epoch,
+                file_max_outbox_seq,
+                counters,
+            );
+        }
+        Err(crate::door::DeliverError::Failed(reason)) if is_initial => {
+            let first = w.retries == 0;
+            w.retries = w.retries.saturating_add(1);
+            let budget = rule.effective_max_retries().saturating_add(1);
+            if first {
+                deliver_record(
+                    state,
+                    counters,
+                    &w.event,
+                    &rule.name,
+                    "effect_failed",
+                    &reason,
+                    ts,
+                );
+            }
+            counters.events_processed += 1;
+            if w.retries < budget {
+                state.deliver_ci_wait = Some(w);
+            } else {
+                state.deliver_ci_wait = None;
+                mark_done(state, &w);
+                stage_initial_fallback(state, counters, &w.event, &reason);
+            }
+        }
+        Err(crate::door::DeliverError::Failed(reason)) => {
+            state.deliver_ci_wait = None;
+            mark_done(state, &w);
+            if next.retries < rule.effective_max_retries() {
+                next.retries = next.retries.saturating_add(1);
+                next.requested = false;
+                state.deliver_run = Some(next);
+            } else {
+                next.requested = true;
+                next.terminal = Some(deliver_terminal_of(
+                    &next,
+                    format!("request_failed:{reason}"),
+                    None,
+                ));
+                finish_deliver_terminal(
+                    sys,
+                    store_dir,
+                    state,
+                    &rule,
+                    next,
+                    ts,
+                    epoch,
+                    file_max_outbox_seq,
+                    counters,
+                );
+            }
+        }
     }
     true
 }
@@ -5863,6 +6068,11 @@ fn deliver_conclude(
         started_at: epoch,
         coalesced: Vec::new(),
         from_again: true,
+        tip_rechecked: false,
+        pass: 1,
+        retries: 0,
+        again: false,
+        again_merged_commit: None,
     });
 }
 
@@ -10943,5 +11153,259 @@ mod w16_health_tests {
             assert!(st.deliver_ci_wait.is_none());
             assert!(st.deliver_run.is_some());
         }
+    }
+
+    // spec: specs/ap/orchestrate.md#R22
+    #[test]
+    fn mf04_repair_initial_door_refusal_is_final_and_never_retried() {
+        use crate::host::{Answer, Reply};
+        struct PassedCiSys {
+            ci_body: Value,
+            store_calls: usize,
+        }
+        impl System for PassedCiSys {
+            fn call(
+                &mut self,
+                program: &str,
+                _args: &[String],
+                _input: &Value,
+                _ms: u64,
+            ) -> Answer {
+                let ok = |bytes: Vec<u8>| {
+                    Ok(Reply {
+                        success: true,
+                        exit: Some(0),
+                        bytes: bytes.clone(),
+                        stdout: bytes,
+                    })
+                };
+                if program == "gh" {
+                    return ok(serde_json::to_vec(&self.ci_body).unwrap());
+                }
+                if program == "ont" {
+                    self.store_calls += 1;
+                    return ok(serde_json::to_vec(
+                        &json!({"status": "ok", "result": {"outcome": "applied"}}),
+                    )
+                    .unwrap());
+                }
+                panic!("unexpected call {program}");
+            }
+            fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
+                if path == crate::door::DELIVER_REQUEST {
+                    return Ok(br#"{"repository":"o/r","state":"/fake/deliver","ci_gate":{"required_check":"rust","app_id":15368}}"#.to_vec());
+                }
+                Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+            }
+        }
+
+        let sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let passed_ci = json!({
+            "total_count": 1,
+            "check_runs": [{"id": 7, "name": "rust", "status": "completed", "conclusion": "success", "app": {"id": 15368}}]
+        });
+        let rule = AutomationRule {
+            name: "deliver-run-on-merge".to_owned(),
+            event_kind: "unit_merged".to_owned(),
+            condition: RuleCondition {
+                always: true,
+                ..Default::default()
+            },
+            effect_action: DELIVER_RUN.to_owned(),
+            fallback_action: Some("notify:local".to_owned()),
+            enabled: true,
+            cooldown_seconds: 0,
+            last_fired_at: None,
+            max_retries: Some(2),
+            request: None,
+        };
+
+        // 1. Legacy 6-field DeliverCiWait JSON deserializes with safe defaults and omits defaults on serialize.
+        let legacy: DeliverCiWait = serde_json::from_value(json!({
+            "rule": "deliver-run-on-merge",
+            "event": "level:merge:m-1",
+            "target_commit": sha,
+            "started_at": 1000,
+            "coalesced": ["level:merge:m-2"],
+            "from_again": false
+        }))
+        .unwrap();
+        assert!(!legacy.tip_rechecked);
+        assert_eq!(legacy.pass, 1);
+        assert_eq!(legacy.retries, 0);
+        let serialized = serde_json::to_value(&legacy).unwrap();
+        let obj = serialized.as_object().unwrap();
+        assert_eq!(obj.len(), 6, "defaults must be omitted: {serialized}");
+
+        // 2. Initial door refusal after CI-wait promotion is a FINAL effect_failed + fallback_fired:
+        //    deliver_run stays None, event_rule_done is marked, and a later tick NEVER retries.
+        let mut st = DurableState::default();
+        st.rules.insert(rule.name.clone(), rule.clone());
+        st.deliver_ci_wait = Some(legacy);
+        let mut sys = PassedCiSys {
+            ci_body: passed_ci.clone(),
+            store_calls: 0,
+        };
+        let mut counters = TickCounters::default();
+        let mut request_calls = 0usize;
+        let dirty = poll_deliver_ci_wait_with(
+            &mut sys,
+            Path::new("/fake/store"),
+            &mut st,
+            "2026-12-21T00:01:00Z",
+            1060,
+            0,
+            &mut counters,
+            |_sys, _rule| {
+                request_calls += 1;
+                Err(crate::door::DeliverError::Refused("not_admitted", "role"))
+            },
+        );
+        assert!(dirty);
+        assert_eq!(request_calls, 1);
+        assert!(st.deliver_ci_wait.is_none());
+        assert!(
+            st.deliver_run.is_none(),
+            "initial door refusal must NOT enqueue deliver_run for retry"
+        );
+        assert!(st.event_rule_done["level:merge:m-1"].contains(&rule.name));
+        assert!(st.event_rule_done["level:merge:m-2"].contains(&rule.name));
+        let execs: Vec<(&str, Option<&str>)> = counters
+            .executions
+            .iter()
+            .map(|e| (e.status.as_str(), e.reason.as_deref()))
+            .collect();
+        assert_eq!(
+            execs,
+            vec![
+                ("effect_failed", Some("door_not_admitted_role")),
+                ("fallback_fired", Some("door_not_admitted_role")),
+            ]
+        );
+        assert_eq!(st.outbox_pending.len(), 1);
+        assert!(
+            st.outbox_pending[0]
+                .text
+                .contains("[fallback] deliver:run m-1: door_not_admitted_role")
+        );
+        // Subsequent poll_deliver_run + poll_deliver_ci_wait must do nothing (0 retries).
+        let mut counters2 = TickCounters::default();
+        assert!(!poll_deliver_run(
+            &mut sys,
+            Path::new("/fake/store"),
+            &mut st,
+            "2026-12-21T00:02:00Z",
+            1120,
+            0,
+            &mut counters2,
+        ));
+        assert!(!poll_deliver_ci_wait_with(
+            &mut sys,
+            Path::new("/fake/store"),
+            &mut st,
+            "2026-12-21T00:02:00Z",
+            1120,
+            0,
+            &mut counters2,
+            |_sys, _rule| {
+                request_calls += 1;
+                Err(crate::door::DeliverError::Refused("not_admitted", "role"))
+            },
+        ));
+        assert_eq!(request_calls, 1, "initial door refusal must never retry");
+
+        // 3. Initial transient systemctl failure retries within 1 + max_retries (3 attempts),
+        //    recording effect_failed once and fallback_fired when exhausted.
+        let mut st_f = DurableState::default();
+        st_f.rules.insert(rule.name.clone(), rule.clone());
+        st_f.deliver_ci_wait = Some(DeliverCiWait {
+            rule: rule.name.clone(),
+            event: "level:merge:m-fail".to_owned(),
+            target_commit: sha.to_owned(),
+            started_at: 1000,
+            coalesced: Vec::new(),
+            from_again: false,
+            tip_rechecked: false,
+            pass: 1,
+            retries: 0,
+            again: false,
+            again_merged_commit: None,
+        });
+        let mut fail_calls = 0usize;
+        for attempt in 1..=3 {
+            let mut c = TickCounters::default();
+            assert!(poll_deliver_ci_wait_with(
+                &mut sys,
+                Path::new("/fake/store"),
+                &mut st_f,
+                "2026-12-21T00:01:00Z",
+                1060 + attempt,
+                0,
+                &mut c,
+                |_sys, _rule| {
+                    fail_calls += 1;
+                    Err(crate::door::DeliverError::Failed(
+                        "systemctl_exit_5".to_owned(),
+                    ))
+                },
+            ));
+            let ex: Vec<(&str, Option<&str>)> = c
+                .executions
+                .iter()
+                .map(|e| (e.status.as_str(), e.reason.as_deref()))
+                .collect();
+            match attempt {
+                1 => {
+                    assert_eq!(ex, vec![("effect_failed", Some("systemctl_exit_5"))]);
+                    assert!(st_f.deliver_ci_wait.is_some());
+                }
+                2 => {
+                    assert!(ex.is_empty());
+                    assert!(st_f.deliver_ci_wait.is_some());
+                }
+                3 => {
+                    assert_eq!(ex, vec![("fallback_fired", Some("systemctl_exit_5"))]);
+                    assert!(st_f.deliver_ci_wait.is_none());
+                    assert!(st_f.deliver_run.is_none());
+                    assert!(st_f.event_rule_done["level:merge:m-fail"].contains(&rule.name));
+                }
+                _ => unreachable!(),
+            }
+        }
+        assert_eq!(fail_calls, 3);
+
+        // 4. Parked recheck door refusal concludes terminally without setting requested=false.
+        let mut st_r = DurableState::default();
+        st_r.rules.insert(rule.name.clone(), rule.clone());
+        st_r.deliver_ci_wait = Some(DeliverCiWait {
+            rule: rule.name.clone(),
+            event: "level:merge:m-rec".to_owned(),
+            target_commit: sha.to_owned(),
+            started_at: 1000,
+            coalesced: Vec::new(),
+            from_again: false,
+            tip_rechecked: true,
+            pass: 2,
+            retries: 1,
+            again: false,
+            again_merged_commit: None,
+        });
+        let mut c_r = TickCounters::default();
+        assert!(poll_deliver_ci_wait_with(
+            &mut sys,
+            Path::new("/fake/store"),
+            &mut st_r,
+            "2026-12-21T00:03:00Z",
+            1180,
+            0,
+            &mut c_r,
+            |_sys, _rule| Err(crate::door::DeliverError::Refused("not_admitted", "uid")),
+        ));
+        assert!(st_r.deliver_ci_wait.is_none());
+        assert!(st_r.deliver_run.is_none());
+        assert!(
+            c_r.executions.iter().any(|e| e.status == "effect_failed"
+                && e.reason.as_deref() == Some("door_not_admitted_uid"))
+        );
     }
 }
