@@ -11,7 +11,8 @@ use crate::ddl_ops::{
 use crate::dialect::{TranslatedSql, translate_select_views};
 use crate::wire::{
     OID_BOOL, OID_BYTEA, OID_FLOAT4, OID_FLOAT8, OID_INT2, OID_INT4, OID_INT8, OID_JSON, OID_JSONB,
-    OID_NUMERIC, OID_OID, OID_TEXT, PgConfig, PgConn, PgError, PgParam, PgRow, PgRows, bytea_bytes,
+    OID_NUMERIC, OID_OID, OID_TEXT, PgConfig, PgConn, PgConnectionScope, PgError, PgParam, PgRow,
+    PgRows, bytea_bytes, check_pg_connection_policy,
 };
 use ont_core::schema::{
     CheckedSchema, FunctionDef, PropertyType, ScalarType, Schema, SchemaPin, SchemaSet, Violation,
@@ -139,10 +140,14 @@ impl PgStoreConfig {
     }
 
     /// `wire` with `domains` and a SELECT time limit of 5000 ms (R33). A
-    /// name, schema or role that is not a schema name, or a name or schema
-    /// given twice, is `store_failure`.
+    /// name, schema or role that is not a schema name, a name or schema
+    /// given twice, an empty domain list, or a zero-PII policy violation
+    /// is `store_failure`.
     pub fn with_domains(wire: PgConfig, domains: Vec<PgDomain>) -> Result<Self, Refusal> {
         check_domains(&domains)?;
+        for d in &domains {
+            check_pg_connection_policy(&wire.database, &d.name, &d.pg_schema, None).map_err(pg)?;
+        }
         Ok(Self {
             wire,
             domains,
@@ -156,8 +161,11 @@ impl PgStoreConfig {
     }
 }
 
-/// Every name a schema name, no name and no PostgreSQL schema twice.
+/// Non-empty list, every name a schema name, no name and no PostgreSQL schema twice.
 fn check_domains(domains: &[PgDomain]) -> Result<(), Refusal> {
+    if domains.is_empty() {
+        return Err(failure());
+    }
     let mut names = BTreeSet::new();
     let mut schemas = BTreeSet::new();
     for d in domains {
@@ -486,14 +494,21 @@ impl PgStore {
     /// `store_failure` before any connection.
     pub fn open(config: PgStoreConfig) -> Result<Self, Refusal> {
         check_domains(&config.domains)?;
-        let mut conn = PgConn::connect(&config.wire).map_err(pg)?;
+        let mut conn = PgConn::connect_checked(
+            &config.wire,
+            PgConnectionScope::StoreDomains {
+                domains: &config.domains,
+            },
+        )
+        .map_err(pg)?;
         let ordered: BTreeMap<&str, &PgDomain> = config
             .domains
             .iter()
             .map(|d| (d.name.as_str(), d))
             .collect();
         let mut installs = Vec::new();
-        for d in ordered.into_values() {
+        for d in ordered.values() {
+            conn.assert_schema_allowed(&d.pg_schema).map_err(pg)?;
             match latest_install(&mut conn, &quoted(&d.pg_schema), true) {
                 Ok(None) => {}
                 Ok(Some(latest)) => installs.push((d.name.as_str(), latest)),
@@ -502,6 +517,12 @@ impl PgStore {
             }
         }
         let set = load_set(&installs)?;
+        for d in ordered.values() {
+            if let Some(schema) = set.schema(&d.name) {
+                check_pg_connection_policy(conn.database(), &d.name, &d.pg_schema, Some(schema))
+                    .map_err(pg)?;
+            }
+        }
         drop(installs);
         Ok(Self {
             config,
@@ -542,7 +563,13 @@ impl PgStore {
     fn ready(&self) -> Result<(), Refusal> {
         let mut conn = self.conn.try_borrow_mut().map_err(|_| failure())?;
         if conn.is_broken() {
-            *conn = PgConn::connect(&self.config.wire).map_err(pg)?;
+            *conn = PgConn::connect_checked(
+                &self.config.wire,
+                PgConnectionScope::StoreDomains {
+                    domains: &self.config.domains,
+                },
+            )
+            .map_err(pg)?;
         }
         Ok(())
     }
@@ -563,6 +590,7 @@ impl PgStore {
         };
         let begun = (|| {
             let mut c = self.conn.try_borrow_mut().map_err(|_| failure())?;
+            c.assert_schema_allowed(&domain.pg_schema).map_err(pg)?;
             c.batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED")
                 .map_err(pg)?;
             c.batch_execute(&format!("SET LOCAL lock_timeout = {LOCK_TIMEOUT_MS}"))
@@ -571,7 +599,7 @@ impl PgStore {
                 "LOCK TABLE {schema_q}.schema_installs IN EXCLUSIVE MODE"
             ))
             .map_err(pg)?;
-            refresh(&mut c, &schema_q, &domain.name, set)
+            refresh(&mut c, &schema_q, &domain.name, &domain.pg_schema, set)
         })();
         let refreshed = match begun {
             Ok(r) => r,
@@ -619,6 +647,13 @@ impl PgStore {
         };
         let checked = Schema::check_bytes(bytes, &other_types(&self.set, &candidate))
             .map_err(schema_refusal)?;
+        check_pg_connection_policy(
+            &self.config.wire.database,
+            &domain.name,
+            &domain.pg_schema,
+            Some(checked.schema()),
+        )
+        .map_err(pg)?;
         let next = self
             .set
             .with_domain(checked.clone())
@@ -628,6 +663,14 @@ impl PgStore {
         let has_table = self.set.pin(&candidate).is_some();
         let s = quoted(&domain.pg_schema);
         let mut c = self.conn.try_borrow_mut().map_err(|_| failure())?;
+        c.assert_schema_allowed(&domain.pg_schema).map_err(pg)?;
+        check_pg_connection_policy(
+            c.database(),
+            &domain.name,
+            &domain.pg_schema,
+            Some(checked.schema()),
+        )
+        .map_err(pg)?;
         let run = (|| -> Result<bool, Refusal> {
             c.batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED")
                 .map_err(pg)?;
@@ -658,6 +701,7 @@ impl PgStore {
             };
             let ddl = install_ddl_with_mode(
                 checked.schema(),
+                c.database(),
                 &domain.pg_schema,
                 domain.reader_role.as_deref(),
                 ddl_mode,
@@ -786,6 +830,13 @@ impl PgStore {
         };
         let checked = Schema::check_bytes(bytes, &other_types(&self.set, &candidate))
             .map_err(schema_refusal)?;
+        check_pg_connection_policy(
+            &self.config.wire.database,
+            &domain.name,
+            &domain.pg_schema,
+            Some(checked.schema()),
+        )
+        .map_err(pg)?;
         self.set
             .with_domain(checked.clone())
             .map_err(schema_refusal)?;
@@ -806,6 +857,14 @@ impl PgStore {
         self.ready()?;
         let s = quoted(&domain.pg_schema);
         let mut c = self.conn.try_borrow_mut().map_err(|_| failure())?;
+        c.assert_schema_allowed(&domain.pg_schema).map_err(pg)?;
+        check_pg_connection_policy(
+            c.database(),
+            &domain.name,
+            &domain.pg_schema,
+            Some(checked.schema()),
+        )
+        .map_err(pg)?;
         let latest = latest_for_plan(&mut c, &s).map_err(pg)?;
         match latest {
             None => Ok(Plan {
@@ -835,6 +894,13 @@ impl PgStore {
         };
         let checked = Schema::check_bytes(bytes, &other_types(&self.set, &candidate))
             .map_err(schema_refusal)?;
+        check_pg_connection_policy(
+            &self.config.wire.database,
+            &domain.name,
+            &domain.pg_schema,
+            Some(checked.schema()),
+        )
+        .map_err(pg)?;
         let next = self
             .set
             .with_domain(checked.clone())
@@ -844,6 +910,14 @@ impl PgStore {
         let has_table = self.set.pin(&candidate).is_some();
         let s = quoted(&domain.pg_schema);
         let mut c = self.conn.try_borrow_mut().map_err(|_| failure())?;
+        c.assert_schema_allowed(&domain.pg_schema).map_err(pg)?;
+        check_pg_connection_policy(
+            c.database(),
+            &domain.name,
+            &domain.pg_schema,
+            Some(checked.schema()),
+        )
+        .map_err(pg)?;
         let plan_gate =
             |latest: Option<(Latest, Option<String>)>| -> Result<(Plan, bool), Refusal> {
                 match latest {
@@ -927,6 +1001,7 @@ impl PgStore {
             };
             let ddl = install_ddl_with_mode(
                 checked.schema(),
+                c.database(),
                 &domain.pg_schema,
                 domain.reader_role.as_deref(),
                 ddl_mode,
@@ -1065,8 +1140,10 @@ fn refresh(
     conn: &mut PgConn,
     s: &str,
     domain: &str,
+    pg_schema: &str,
     set: &SchemaSet,
 ) -> Result<Option<SchemaSet>, Refusal> {
+    conn.assert_schema_allowed(pg_schema).map_err(pg)?;
     let latest = latest_install(conn, s, false)
         .map_err(pg)?
         .ok_or_else(failure)?;
@@ -1077,6 +1154,8 @@ fn refresh(
         .map_err(pg)?
         .ok_or_else(failure)?;
     let checked = checked_install(&latest, domain, &other_types(set, domain))?;
+    check_pg_connection_policy(conn.database(), domain, pg_schema, Some(checked.schema()))
+        .map_err(pg)?;
     Ok(Some(set.with_domain(checked).map_err(schema_refusal)?))
 }
 
@@ -1095,12 +1174,11 @@ impl StoreBackend for PgStore {
     }
     fn snapshot(&self, domain: &str) -> Result<PgSnapshot, Refusal> {
         let d = self.check_domain(domain)?;
-        let object_types = self
-            .set
-            .schema(domain)
+        let schema = self.set.schema(domain);
+        let object_types = schema
             .map(|s| s.object_types.keys().cloned().collect())
             .unwrap_or_default();
-        PgSnapshot::begin(&self.config, &d, self.set.pin(domain), object_types)
+        PgSnapshot::begin(&self.config, &d, self.set.pin(domain), schema, object_types)
     }
     fn write<T>(
         &mut self,
@@ -1199,9 +1277,19 @@ impl PgSnapshot {
         config: &PgStoreConfig,
         domain: &PgDomain,
         pin: Option<&SchemaPin>,
+        schema: Option<&Schema>,
         object_types: BTreeSet<String>,
     ) -> Result<Self, Refusal> {
-        let mut conn = PgConn::connect(&config.wire).map_err(pg)?;
+        let mut conn = PgConn::connect_checked(
+            &config.wire,
+            PgConnectionScope::Domain {
+                domain: &domain.name,
+                pg_schema: &domain.pg_schema,
+                schema,
+            },
+        )
+        .map_err(pg)?;
+        conn.assert_schema_allowed(&domain.pg_schema).map_err(pg)?;
         let schema_q = quoted(&domain.pg_schema);
         conn.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .map_err(pg)?;
@@ -1365,11 +1453,13 @@ fn head_with_row(r: &PgRow, domain: &str, object_type: &str, key: &str) -> HeadW
 impl Reader<'_> {
     fn q(&self, sql: &str, params: &[PgParam]) -> Result<PgRows, Refusal> {
         let mut c = self.conn.try_borrow_mut().map_err(|_| failure())?;
+        c.assert_schema_allowed(self.pg_schema).map_err(pg)?;
         c.query(sql, params).map_err(pg)
     }
 
     fn qp(&self, sql: &str, params: &[PgParam]) -> Result<PgRows, Refusal> {
         let mut c = self.conn.try_borrow_mut().map_err(|_| failure())?;
+        c.assert_schema_allowed(self.pg_schema).map_err(pg)?;
         c.query_prepared(sql, params).map_err(pg)
     }
 
@@ -1870,6 +1960,8 @@ impl Reader<'_> {
             .conn
             .try_borrow_mut()
             .map_err(|_| SelectRefusal::Step("connection is busy".into()))?;
+        c.assert_schema_allowed(self.pg_schema)
+            .map_err(|e| SelectRefusal::Step(cut(&e.message)))?;
         bounded_select(&mut c, &t.sql, &params, self.select_timeout_ms)
     }
 
@@ -2737,12 +2829,11 @@ impl DomainWrite for PgWrite<'_> {
         let Some(configured) = self.config.domain(domain) else {
             return Err(refusal("unknown_domain"));
         };
-        let object_types = self
-            .set
-            .schema(domain)
+        let schema = self.set.schema(domain);
+        let object_types = schema
             .map(|s| s.object_types.keys().cloned().collect())
             .unwrap_or_default();
-        PgSnapshot::begin(self.config, configured, Some(pin), object_types)
+        PgSnapshot::begin(self.config, configured, Some(pin), schema, object_types)
     }
 }
 

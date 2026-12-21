@@ -4,9 +4,10 @@
 //! SCRAM-SHA-256, the simple and the extended query with text parameters,
 //! transactions and the mapping of SQLSTATE to the store's codes.
 use crate::scram::{ScramClient, base64_encode};
-use ont_core::schema::valid_name;
+use crate::store::PgDomain;
+use ont_core::schema::{PiiClassification, Schema, valid_name};
 use ont_sql::Refusal;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::io::{BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -295,6 +296,7 @@ const fn hex_nibble(b: u8) -> Option<u8> {
 /// Raw rows of an extended query with explicit per-column result formats
 /// (`0` = text, `1` = binary).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(not(feature = "test-wire"), allow(dead_code))]
 pub struct PgRawRows {
     pub columns: Vec<PgColumn>,
     pub format_codes: Vec<i16>,
@@ -491,6 +493,100 @@ fn unix_connect(path: std::path::PathBuf, timeout: Duration) -> Result<UnixStrea
     }
 }
 
+/// Enforce zero-PII isolation policy for PostgreSQL connections and DDL.
+///
+/// - Rejects any `academy*` domain, `pg_schema`, or `schema.domain` (ASCII
+///   case-insensitive) on the zero-PII `corpus` database.
+/// - Rejects any schema declaring [`PiiClassification::Restricted`] on
+///   PostgreSQL (first install and upgrade alike; no runtime override exists).
+/// - On the `corpus` database, when a [`Schema`] is provided, requires
+///   `schema.is_zero_pii()` (`"work"` and `"corpus"` default to `"none"` when
+///   omitted; all other domains require explicit `"pii_classification": "none"`).
+pub fn check_pg_connection_policy(
+    database: &str,
+    domain: &str,
+    pg_schema: &str,
+    schema: Option<&Schema>,
+) -> Result<(), PgError> {
+    let is_corpus_db = database.eq_ignore_ascii_case("corpus");
+    let is_academy = |name: &str| {
+        name.len() >= 7
+            && name
+                .get(..7)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("academy"))
+    };
+    if is_corpus_db
+        && (is_academy(domain)
+            || is_academy(pg_schema)
+            || schema.is_some_and(|s| is_academy(&s.domain)))
+    {
+        return Err(PgError::client(
+            "pii policy violation: academy domain or schema is forbidden on corpus database",
+        ));
+    }
+    if let Some(s) = schema {
+        if s.pii_classification == Some(PiiClassification::Restricted) {
+            return Err(PgError::client(
+                "pii policy violation: restricted schema is forbidden on PostgreSQL",
+            ));
+        }
+        if is_corpus_db && !s.is_zero_pii() {
+            return Err(PgError::client(
+                "pii policy violation: non-legacy domain requires explicit pii_classification=\"none\" on corpus database",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Connection scope validated pre-socket and post-connect on every production
+/// PostgreSQL connection.
+#[derive(Debug, Clone, Copy)]
+pub enum PgConnectionScope<'a> {
+    /// A single domain and its PostgreSQL schema, optionally bound to a schema.
+    Domain {
+        domain: &'a str,
+        pg_schema: &'a str,
+        schema: Option<&'a Schema>,
+    },
+    /// A non-empty slice of configured store domains.
+    StoreDomains { domains: &'a [PgDomain] },
+}
+
+impl PgConnectionScope<'_> {
+    fn validate(&self, database: &str) -> Result<BTreeSet<String>, PgError> {
+        let mut allowed = BTreeSet::new();
+        match self {
+            Self::Domain {
+                domain,
+                pg_schema,
+                schema,
+            } => {
+                if !valid_name(domain) || !valid_name(pg_schema) {
+                    return Err(PgError::client("invalid domain or schema name"));
+                }
+                check_pg_connection_policy(database, domain, pg_schema, *schema)?;
+                allowed.insert((*pg_schema).to_string());
+            }
+            Self::StoreDomains { domains } => {
+                if domains.is_empty() {
+                    return Err(PgError::client(
+                        "store connection scope requires at least one configured domain",
+                    ));
+                }
+                for d in *domains {
+                    if !valid_name(&d.name) || !valid_name(&d.pg_schema) {
+                        return Err(PgError::client("invalid domain or schema name"));
+                    }
+                    check_pg_connection_policy(database, &d.name, &d.pg_schema, None)?;
+                    allowed.insert(d.pg_schema.clone());
+                }
+            }
+        }
+        Ok(allowed)
+    }
+}
+
 /// A connection. A socket or protocol failure breaks it: every later call
 /// answers `store_failure` (R8).
 pub struct PgConn {
@@ -506,6 +602,8 @@ pub struct PgConn {
     pending_parse: Option<(StmtKey, String)>,
     next_stmt_id: u64,
     stmt_clock: u64,
+    database: String,
+    allowed_schemas: BTreeSet<String>,
 }
 
 impl fmt::Debug for PgConn {
@@ -513,6 +611,8 @@ impl fmt::Debug for PgConn {
         f.debug_struct("PgConn")
             .field("status", &char::from(self.status))
             .field("broken", &self.broken)
+            .field("database", &self.database)
+            .field("allowed_schemas", &self.allowed_schemas)
             .finish_non_exhaustive()
     }
 }
@@ -526,9 +626,10 @@ impl Drop for PgConn {
 }
 
 impl PgConn {
-    /// Connect, authenticate and wait for the first ReadyForQuery (R2, R3);
-    /// a host beginning with `/` is a socket directory (R35).
-    pub fn connect(config: &PgConfig) -> Result<Self, PgError> {
+    /// Raw connect, authenticate and wait for the first ReadyForQuery (R2, R3);
+    /// a host beginning with `/` is a socket directory (R35). Private so every
+    /// production connection must pass through [`Self::connect_checked`].
+    fn connect_raw(config: &PgConfig) -> Result<Self, PgError> {
         let stream = open_stream(config)?;
         let setup = |s: &Stream| -> std::io::Result<Stream> {
             s.set_timeouts(config.io_timeout)?;
@@ -548,9 +649,102 @@ impl PgConn {
             pending_parse: None,
             next_stmt_id: 0,
             stmt_clock: 0,
+            database: config.database.clone(),
+            allowed_schemas: BTreeSet::new(),
         };
         conn.startup(config).inspect_err(|_| conn.mark_broken())?;
         Ok(conn)
+    }
+
+    /// Connect with pre-socket and post-connect zero-PII isolation enforcement,
+    /// `SET search_path = ''`, `SELECT current_database()`, and explicit
+    /// `allowed_schemas` pinning.
+    #[cfg(feature = "test-wire")]
+    pub fn connect_checked(
+        config: &PgConfig,
+        scope: PgConnectionScope<'_>,
+    ) -> Result<Self, PgError> {
+        Self::connect_checked_inner(config, scope)
+    }
+
+    /// Connect with pre-socket and post-connect zero-PII isolation enforcement,
+    /// `SET search_path = ''`, `SELECT current_database()`, and explicit
+    /// `allowed_schemas` pinning.
+    #[cfg(not(feature = "test-wire"))]
+    pub(crate) fn connect_checked(
+        config: &PgConfig,
+        scope: PgConnectionScope<'_>,
+    ) -> Result<Self, PgError> {
+        Self::connect_checked_inner(config, scope)
+    }
+
+    fn connect_checked_inner(
+        config: &PgConfig,
+        scope: PgConnectionScope<'_>,
+    ) -> Result<Self, PgError> {
+        let allowed_schemas = scope.validate(&config.database)?;
+        let mut conn = Self::connect_raw(config)?;
+        conn.batch_execute_inner("SET search_path = ''")?;
+        let db_rows = conn.query_inner("SELECT current_database()", &[])?;
+        let actual_db = db_rows
+            .rows
+            .first()
+            .and_then(|r| r.get(0))
+            .filter(|db| !db.is_empty())
+            .ok_or_else(|| PgError::client("cannot determine current_database()"))?
+            .to_string();
+        scope.validate(&actual_db)?;
+        conn.database = actual_db;
+        conn.allowed_schemas = allowed_schemas;
+        Ok(conn)
+    }
+
+    /// Test-only raw connect bypassing `connect_checked` (available only with
+    /// the dev-only `test-wire` feature).
+    #[cfg(feature = "test-wire")]
+    pub fn connect_for_test(config: &PgConfig) -> Result<Self, PgError> {
+        Self::connect_raw(config)
+    }
+
+    /// The validated PostgreSQL database name of this connection.
+    #[cfg(feature = "test-wire")]
+    pub fn database(&self) -> &str {
+        &self.database
+    }
+
+    /// The validated PostgreSQL database name of this connection.
+    #[cfg(not(feature = "test-wire"))]
+    pub(crate) fn database(&self) -> &str {
+        &self.database
+    }
+
+    /// The PostgreSQL schemas allowed on this connection.
+    #[cfg(feature = "test-wire")]
+    pub fn allowed_schemas(&self) -> &BTreeSet<String> {
+        &self.allowed_schemas
+    }
+
+    /// Refuse access to any PostgreSQL schema outside this connection's
+    /// validated `allowed_schemas` set.
+    #[cfg(feature = "test-wire")]
+    pub fn assert_schema_allowed(&self, pg_schema: &str) -> Result<(), PgError> {
+        self.assert_schema_allowed_inner(pg_schema)
+    }
+
+    /// Refuse access to any PostgreSQL schema outside this connection's
+    /// validated `allowed_schemas` set.
+    #[cfg(not(feature = "test-wire"))]
+    pub(crate) fn assert_schema_allowed(&self, pg_schema: &str) -> Result<(), PgError> {
+        self.assert_schema_allowed_inner(pg_schema)
+    }
+
+    fn assert_schema_allowed_inner(&self, pg_schema: &str) -> Result<(), PgError> {
+        if !valid_name(pg_schema) || !self.allowed_schemas.contains(pg_schema) {
+            return Err(PgError::client(
+                "schema access denied: schema not in connection allowed_schemas",
+            ));
+        }
+        Ok(())
     }
 
     /// The status of the last ReadyForQuery: `I` idle, `T` in a
@@ -565,6 +759,7 @@ impl PgConn {
     }
 
     /// A run-time parameter the server reported (`server_version`, ...).
+    #[cfg_attr(not(feature = "test-wire"), allow(dead_code))]
     pub fn server_parameter(&self, name: &str) -> Option<&str> {
         self.parameters
             .iter()
@@ -659,7 +854,19 @@ impl PgConn {
 
     /// Run one or more statements with the simple query protocol; one
     /// answer per statement (R4).
+    #[cfg(feature = "test-wire")]
     pub fn simple_query(&mut self, sql: &str) -> Result<Vec<PgRows>, PgError> {
+        self.simple_query_inner(sql)
+    }
+
+    /// Run one or more statements with the simple query protocol; one
+    /// answer per statement (R4).
+    #[cfg(not(feature = "test-wire"))]
+    pub(crate) fn simple_query(&mut self, sql: &str) -> Result<Vec<PgRows>, PgError> {
+        self.simple_query_inner(sql)
+    }
+
+    fn simple_query_inner(&mut self, sql: &str) -> Result<Vec<PgRows>, PgError> {
         let mut body = Vec::new();
         cstr(&mut body, sql)?;
         self.send_frame(b'Q', &body)?;
@@ -667,20 +874,58 @@ impl PgConn {
     }
 
     /// [`Self::simple_query`] without its answers.
+    #[cfg(feature = "test-wire")]
     pub fn batch_execute(&mut self, sql: &str) -> Result<(), PgError> {
-        self.simple_query(sql).map(|_| ())
+        self.batch_execute_inner(sql)
+    }
+
+    /// [`Self::simple_query`] without its answers.
+    #[cfg(not(feature = "test-wire"))]
+    pub(crate) fn batch_execute(&mut self, sql: &str) -> Result<(), PgError> {
+        self.batch_execute_inner(sql)
+    }
+
+    fn batch_execute_inner(&mut self, sql: &str) -> Result<(), PgError> {
+        self.simple_query_inner(sql).map(|_| ())
     }
 
     /// One statement with `$1..$n` bound to `params` in text form, by
     /// Parse, Bind, Describe, Execute and Sync (R5).
+    #[cfg(feature = "test-wire")]
     pub fn query(&mut self, sql: &str, params: &[PgParam]) -> Result<PgRows, PgError> {
+        self.query_inner(sql, params)
+    }
+
+    /// One statement with `$1..$n` bound to `params` in text form, by
+    /// Parse, Bind, Describe, Execute and Sync (R5).
+    #[cfg(not(feature = "test-wire"))]
+    pub(crate) fn query(&mut self, sql: &str, params: &[PgParam]) -> Result<PgRows, PgError> {
+        self.query_inner(sql, params)
+    }
+
+    fn query_inner(&mut self, sql: &str, params: &[PgParam]) -> Result<PgRows, PgError> {
         self.extended(sql, params, 0).map(|(rows, _)| rows)
     }
 
     /// [`Self::query`] whose Execute asks for at most `max_rows` rows (0 is
     /// no limit); the flag answers whether the server suspended the portal
     /// with rows left (PortalSuspended), the rest then dropped by Sync.
+    #[cfg(feature = "test-wire")]
     pub fn query_bounded(
+        &mut self,
+        sql: &str,
+        params: &[PgParam],
+        max_rows: u32,
+    ) -> Result<(PgRows, bool), PgError> {
+        self.extended(sql, params, max_rows)
+    }
+
+    /// [`Self::query`] whose Execute asks for at most `max_rows` rows (0 is
+    /// no limit); the flag answers whether the server suspended the portal
+    /// with rows left (PortalSuspended), the rest then dropped by Sync.
+    #[cfg(not(feature = "test-wire"))]
+    #[allow(dead_code)]
+    pub(crate) fn query_bounded(
         &mut self,
         sql: &str,
         params: &[PgParam],
@@ -691,13 +936,38 @@ impl PgConn {
 
     /// [`Self::query`] using a per-connection LRU cache of named prepared
     /// statements (keyed by SQL text and parameter type OIDs).
+    #[cfg(feature = "test-wire")]
     pub fn query_prepared(&mut self, sql: &str, params: &[PgParam]) -> Result<PgRows, PgError> {
+        self.extended_prepared(sql, params, 0).map(|(rows, _)| rows)
+    }
+
+    /// [`Self::query`] using a per-connection LRU cache of named prepared
+    /// statements (keyed by SQL text and parameter type OIDs).
+    #[cfg(not(feature = "test-wire"))]
+    pub(crate) fn query_prepared(
+        &mut self,
+        sql: &str,
+        params: &[PgParam],
+    ) -> Result<PgRows, PgError> {
         self.extended_prepared(sql, params, 0).map(|(rows, _)| rows)
     }
 
     /// [`Self::query_bounded`] using a per-connection LRU cache of named
     /// prepared statements (keyed by SQL text and parameter type OIDs).
+    #[cfg(feature = "test-wire")]
     pub fn query_bounded_prepared(
+        &mut self,
+        sql: &str,
+        params: &[PgParam],
+        max_rows: u32,
+    ) -> Result<(PgRows, bool), PgError> {
+        self.extended_prepared(sql, params, max_rows)
+    }
+
+    /// [`Self::query_bounded`] using a per-connection LRU cache of named
+    /// prepared statements (keyed by SQL text and parameter type OIDs).
+    #[cfg(not(feature = "test-wire"))]
+    pub(crate) fn query_bounded_prepared(
         &mut self,
         sql: &str,
         params: &[PgParam],
@@ -708,7 +978,19 @@ impl PgConn {
 
     /// Drop every cached prepared statement on this connection and queue
     /// pipelined `Close` messages to send with the next prepared query.
+    #[cfg(feature = "test-wire")]
     pub fn clear_prepared(&mut self) {
+        self.clear_prepared_inner();
+    }
+
+    /// Drop every cached prepared statement on this connection and queue
+    /// pipelined `Close` messages to send with the next prepared query.
+    #[cfg(not(feature = "test-wire"))]
+    pub(crate) fn clear_prepared(&mut self) {
+        self.clear_prepared_inner();
+    }
+
+    fn clear_prepared_inner(&mut self) {
         for (_, stmt) in self.prepared.drain() {
             self.pending_close.push(stmt.name);
         }
@@ -716,7 +998,29 @@ impl PgConn {
 
     /// One statement with `$1..$n` bound to `params` in text form and
     /// explicit per-column result format codes (`0` = text, `1` = binary).
+    #[cfg(feature = "test-wire")]
     pub fn query_raw_formats(
+        &mut self,
+        sql: &str,
+        params: &[PgParam],
+        result_formats: &[i16],
+    ) -> Result<PgRawRows, PgError> {
+        self.query_raw_formats_inner(sql, params, result_formats)
+    }
+
+    /// One statement with `$1..$n` bound to `params` in text form and
+    /// explicit per-column result format codes (`0` = text, `1` = binary).
+    #[cfg(not(feature = "test-wire"))]
+    pub(crate) fn query_raw_formats(
+        &mut self,
+        sql: &str,
+        params: &[PgParam],
+        result_formats: &[i16],
+    ) -> Result<PgRawRows, PgError> {
+        self.query_raw_formats_inner(sql, params, result_formats)
+    }
+
+    fn query_raw_formats_inner(
         &mut self,
         sql: &str,
         params: &[PgParam],
@@ -812,28 +1116,72 @@ impl PgConn {
     }
 
     /// [`Self::query`]'s count of rows affected.
+    #[cfg(feature = "test-wire")]
     pub fn execute(&mut self, sql: &str, params: &[PgParam]) -> Result<u64, PgError> {
-        self.query(sql, params).map(|r| r.rows_affected())
+        self.query_inner(sql, params).map(|r| r.rows_affected())
     }
 
+    /// [`Self::query`]'s count of rows affected.
+    #[cfg(not(feature = "test-wire"))]
+    pub(crate) fn execute(&mut self, sql: &str, params: &[PgParam]) -> Result<u64, PgError> {
+        self.query_inner(sql, params).map(|r| r.rows_affected())
+    }
+
+    #[cfg(feature = "test-wire")]
     pub fn begin(&mut self) -> Result<(), PgError> {
-        self.batch_execute("BEGIN")
+        self.batch_execute_inner("BEGIN")
     }
+    #[cfg(not(feature = "test-wire"))]
+    #[allow(dead_code)]
+    pub(crate) fn begin(&mut self) -> Result<(), PgError> {
+        self.batch_execute_inner("BEGIN")
+    }
+
+    #[cfg(feature = "test-wire")]
     pub fn commit(&mut self) -> Result<(), PgError> {
-        self.batch_execute("COMMIT")
+        self.batch_execute_inner("COMMIT")
     }
+    #[cfg(not(feature = "test-wire"))]
+    pub(crate) fn commit(&mut self) -> Result<(), PgError> {
+        self.batch_execute_inner("COMMIT")
+    }
+
+    #[cfg(feature = "test-wire")]
     pub fn rollback(&mut self) -> Result<(), PgError> {
-        self.batch_execute("ROLLBACK")
+        self.batch_execute_inner("ROLLBACK")
+    }
+    #[cfg(not(feature = "test-wire"))]
+    pub(crate) fn rollback(&mut self) -> Result<(), PgError> {
+        self.batch_execute_inner("ROLLBACK")
+    }
+
+    /// `SAVEPOINT <name>`; a name that is not a schema name is refused.
+    #[cfg(feature = "test-wire")]
+    pub fn savepoint(&mut self, name: &str) -> Result<(), PgError> {
+        self.batch_execute_inner(&format!("SAVEPOINT {}", savepoint_name(name)?))
     }
     /// `SAVEPOINT <name>`; a name that is not a schema name is refused.
-    pub fn savepoint(&mut self, name: &str) -> Result<(), PgError> {
-        self.batch_execute(&format!("SAVEPOINT {}", savepoint_name(name)?))
+    #[cfg(not(feature = "test-wire"))]
+    pub(crate) fn savepoint(&mut self, name: &str) -> Result<(), PgError> {
+        self.batch_execute_inner(&format!("SAVEPOINT {}", savepoint_name(name)?))
     }
+
+    #[cfg(feature = "test-wire")]
     pub fn release_savepoint(&mut self, name: &str) -> Result<(), PgError> {
-        self.batch_execute(&format!("RELEASE SAVEPOINT {}", savepoint_name(name)?))
+        self.batch_execute_inner(&format!("RELEASE SAVEPOINT {}", savepoint_name(name)?))
     }
+    #[cfg(not(feature = "test-wire"))]
+    pub(crate) fn release_savepoint(&mut self, name: &str) -> Result<(), PgError> {
+        self.batch_execute_inner(&format!("RELEASE SAVEPOINT {}", savepoint_name(name)?))
+    }
+
+    #[cfg(feature = "test-wire")]
     pub fn rollback_to_savepoint(&mut self, name: &str) -> Result<(), PgError> {
-        self.batch_execute(&format!("ROLLBACK TO SAVEPOINT {}", savepoint_name(name)?))
+        self.batch_execute_inner(&format!("ROLLBACK TO SAVEPOINT {}", savepoint_name(name)?))
+    }
+    #[cfg(not(feature = "test-wire"))]
+    pub(crate) fn rollback_to_savepoint(&mut self, name: &str) -> Result<(), PgError> {
+        self.batch_execute_inner(&format!("ROLLBACK TO SAVEPOINT {}", savepoint_name(name)?))
     }
 
     /// Read to ReadyForQuery; the first ErrorResponse is the answer (R5).
