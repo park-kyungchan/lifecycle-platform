@@ -863,9 +863,12 @@ fn sidecar_then_native_partial_backfill_uses_authoritative_total_without_intent(
 fn native_claude_missing_token_fields_stay_omitted() {
     let dir = Scratch::new();
     let mut f = Fake::new(&dir);
+    f.put("account", "accounts", json!({}));
     let accounts = dir.at("accounts");
-    let claude_proj = accounts.join("c1/projects/proj");
+    let claude_proj = accounts.join("projects/proj");
+    let work_unit = dir.at("work/unit");
     std::fs::create_dir_all(&claude_proj).unwrap();
+    std::fs::create_dir_all(&work_unit).unwrap();
     let jpath = claude_proj.join("s-partial-claude.jsonl");
     std::fs::write(
         &jpath,
@@ -875,7 +878,7 @@ fn native_claude_missing_token_fields_stay_omitted() {
                 "type": "assistant",
                 "sessionId": "s-partial-claude",
                 "timestamp": "2026-11-19T10:00:00Z",
-                "cwd": dir.path("work/unit"),
+                "cwd": work_unit.to_string_lossy(),
                 "message": {
                     "id": "msg-1",
                     "model": "claude-opus-5-5",
@@ -890,7 +893,7 @@ fn native_claude_missing_token_fields_stay_omitted() {
     let (line, status) = measure::run(&mut f, &base_args(&dir, "2026-11-18", &adhoc)).unwrap();
     assert_eq!(status, 0, "{line}");
     let runs = f.runs_for_session("s-partial-claude");
-    assert_eq!(runs.len(), 1);
+    assert_eq!(runs.len(), 1, "runs empty; line={line}");
     let r = runs[0].1;
     assert_eq!(r["input_tokens"], 250);
     assert_eq!(r["output_tokens"], 50);

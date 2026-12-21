@@ -1764,7 +1764,7 @@ fn agy_count_opt(v: Option<&Value>) -> Result<Option<u64>, ()> {
     match v {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Number(n)) => n.as_u64().map(Some).ok_or(()),
-        Some(Value::String(t)) => t.parse::<u64>().map(Some).ok_or(()),
+        Some(Value::String(t)) => t.parse::<u64>().map(Some).map_err(|_| ()),
         Some(_) => Err(()),
     }
 }
