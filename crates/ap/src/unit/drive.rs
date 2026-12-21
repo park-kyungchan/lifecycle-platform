@@ -88,6 +88,158 @@ const MERGER: [&str; 4] = [
     "GIT_COMMITTER_EMAIL=ap-unit@agents.invalid",
 ];
 
+/// The most bytes of a materialized GitHub Actions failure log (`<n>.failure.log`).
+const FAILURE_LOG_LIMIT: usize = 65_536;
+/// Whether `url` is a GitHub Actions workflow run URL (`.../actions/runs/...`).
+fn is_github_actions_run_url(url: &str) -> bool {
+    url.contains("/actions/runs/")
+}
+/// The sibling `<n>.failure.log` path of a `<n>.check-repair.md` report path.
+fn failure_log_path(report: &str) -> Option<String> {
+    let p = Path::new(report);
+    let name = p.file_name()?.to_str()?;
+    let n = name.strip_suffix(".check-repair.md")?;
+    (!n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).then(|| {
+        p.with_file_name(format!("{n}.failure.log"))
+            .to_string_lossy()
+            .into_owned()
+    })
+}
+/// Extracts `(name, state, run)` from a `<n>.check-repair.md` report.
+fn check_repair_fields(text: &str) -> (String, String, String) {
+    let field = |prefix: &str, default: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(prefix))
+            .unwrap_or(default)
+            .to_owned()
+    };
+    (
+        field("Check: ", "unknown"),
+        field("State: ", "FAILURE"),
+        field("Run: ", "none"),
+    )
+}
+/// Assembles `<n>.failure.log` header + body, redacts the entire text with `unit::redact_full`,
+/// and caps the final UTF-8 size at `FAILURE_LOG_LIMIT` (64 KiB): keeps the redacted header and
+/// tail-trims the redacted body on a UTF-8 char boundary, clamping the header only if it alone
+/// exceeds 64 KiB.
+fn format_failure_log(name: &str, state: &str, run: &str, body: &str) -> String {
+    let header = format!("Check: {name}\nState: {state}\nRun: {run}\n\n");
+    let redacted = crate::unit::redact_full(format!("{header}{body}").as_bytes());
+    if redacted.len() <= FAILURE_LOG_LIMIT {
+        return redacted;
+    }
+    let redacted_header = crate::unit::redact_full(header.as_bytes());
+    let (h, b) = if redacted.starts_with(&redacted_header) {
+        redacted.split_at(redacted_header.len())
+    } else {
+        let mut h_end = redacted_header.len().min(redacted.len());
+        while h_end > 0 && !redacted.is_char_boundary(h_end) {
+            h_end -= 1;
+        }
+        redacted.split_at(h_end)
+    };
+    if h.len() >= FAILURE_LOG_LIMIT {
+        let mut end = FAILURE_LOG_LIMIT;
+        while end > 0 && !h.is_char_boundary(end) {
+            end -= 1;
+        }
+        return h[..end].to_owned();
+    }
+    let keep = FAILURE_LOG_LIMIT - h.len();
+    let mut from = b.len().saturating_sub(keep);
+    while from < b.len() && !b.is_char_boundary(from) {
+        from += 1;
+    }
+    format!("{h}{}", &b[from..])
+}
+/// Writes `text` to `path` with mode 0600, refusing symlinks/non-files and replacing an empty file.
+fn write_private_file(path: &str, text: &str) -> Step<()> {
+    let p = Path::new(path);
+    if let Ok(meta) = std::fs::symlink_metadata(p) {
+        if meta.is_file() && meta.len() == 0 {
+            std::fs::remove_file(p).map_err(|_| Halt::Stop("io_error".into(), path.into()))?;
+        } else {
+            return stop(
+                "fixer_failure_log_unavailable",
+                json!({"reason": "invalid_path"}),
+            );
+        }
+    }
+    let mut options = std::fs::OpenOptions::new();
+    let file = options.write(true).create_new(true).mode(0o600).open(p);
+    let written = file.and_then(|mut f| f.write_all(text.as_bytes()));
+    written.map_err(|_| Halt::Stop("io_error".into(), path.into()))
+}
+/// Stages `<n>.check-repair.md` and `<n>.failure.log` inside a mode-0700 sibling directory
+/// `<home>/<n>.repair/` so both files mount read-only via one `limits.read_only` entry within
+/// `run.rs`'s 8-entry cap (7 fixed Git entries + 1 repair dir).
+/// Returns `(mount_dir, mounted_report_path, mounted_failure_log_path)`.
+fn stage_check_repair_ro_dir(report: &str, failure_log: &str) -> Step<(String, String, String)> {
+    let report_p = Path::new(report);
+    let log_p = Path::new(failure_log);
+    let (Some(parent), Some(report_name), Some(log_name)) =
+        (report_p.parent(), report_p.file_name(), log_p.file_name())
+    else {
+        return stop(
+            "fixer_failure_log_unavailable",
+            json!({"reason": "invalid_path"}),
+        );
+    };
+    let n = report_name
+        .to_str()
+        .and_then(|s| s.strip_suffix(".check-repair.md"))
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .ok_or_else(|| {
+            Halt::Stop(
+                "fixer_failure_log_unavailable".into(),
+                json!({"reason": "invalid_path"}).to_string(),
+            )
+        })?;
+    let dir = parent.join(format!("{n}.repair"));
+    if let Err(e) = std::fs::DirBuilder::new().mode(0o700).create(&dir)
+        && e.kind() != std::io::ErrorKind::AlreadyExists
+    {
+        return Err(Halt::Stop(
+            "io_error".into(),
+            dir.to_string_lossy().into_owned(),
+        ));
+    }
+    if !real_dir(&dir) {
+        return stop(
+            "fixer_failure_log_unavailable",
+            json!({"reason": "invalid_path"}),
+        );
+    }
+    let place = |src: &Path, name: &std::ffi::OsStr| -> Step<String> {
+        let dst = dir.join(name);
+        if let Ok(meta) = std::fs::symlink_metadata(&dst) {
+            if !meta.is_file() {
+                return stop(
+                    "fixer_failure_log_unavailable",
+                    json!({"reason": "invalid_path"}),
+                );
+            }
+            std::fs::remove_file(&dst)
+                .map_err(|_| Halt::Stop("io_error".into(), dst.to_string_lossy().into_owned()))?;
+        }
+        if std::fs::hard_link(src, &dst).is_err() {
+            std::fs::copy(src, &dst)
+                .map_err(|_| Halt::Stop("io_error".into(), dst.to_string_lossy().into_owned()))?;
+            let perms =
+                <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600);
+            let _ = std::fs::set_permissions(&dst, perms);
+        }
+        Ok(dst.to_string_lossy().into_owned())
+    };
+    let mounted_report = place(report_p, report_name)?;
+    let mounted_log = place(log_p, log_name)?;
+    Ok((
+        dir.to_string_lossy().into_owned(),
+        mounted_report,
+        mounted_log,
+    ))
+}
 /// What `gate` answers on an accepted head (R17): either the required check passed with no
 /// unresolved review threads, or a required check failed and goes to repair (R21).
 enum GateEnd {
@@ -3220,11 +3372,26 @@ impl Run {
         };
         if inline {
             for file in files {
-                let report = std::fs::read(file).unwrap_or_default();
-                let report = String::from_utf8_lossy(&report[..report.len().min(1 << 20)]);
-                base.push_str(&format!(
-                    "\n## The report, written here\n\nThe file named under \"The round\", as the run read it:\n\n{report}\n"
-                ));
+                let paths = if Path::new(file).is_dir() {
+                    let mut entries: Vec<_> = std::fs::read_dir(file)
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file()))
+                        .collect();
+                    entries.sort();
+                    entries
+                } else {
+                    vec![PathBuf::from(file)]
+                };
+                for path in paths {
+                    let report = std::fs::read(&path).unwrap_or_default();
+                    let report = String::from_utf8_lossy(&report[..report.len().min(1 << 20)]);
+                    base.push_str(&format!(
+                        "\n## The report, written here\n\nThe file named under \"The round\", as the run read it:\n\n{report}\n"
+                    ));
+                }
             }
         }
         loop {
@@ -3597,7 +3764,8 @@ impl Run {
                 if repairs >= 3 {
                     return stop("repair_limit", json!({"repairs": repairs}));
                 }
-                return self.run_fixer(s, &judged, "Check report", &report);
+                let failure_log = self.ensure_check_repair_failure_log(s, &report)?;
+                return self.run_fixer(s, &judged, "Check report", &report, failure_log.as_deref());
             }
         }
         match newest.filter(|a| session(&a.rec).is_some()) {
@@ -4609,17 +4777,193 @@ impl Run {
     fn total_repairs(&self, v: &Verdicts) -> usize {
         v.repairs() + self.check_repairs().len()
     }
-    /// Ensures `<n>.check-repair.md` exists for `head` after `amended_at`, writing it once per head
-    /// (R17, R21).
+    /// Fetches failed GitHub Actions job logs on the host via `gate::call_gh` (R21).
+    /// Tries `gh run view <run_id> --repo <repo> --log-failed`, falling back to
+    /// `repos/{repo}/actions/runs/{run_id}/jobs?per_page=100` + `repos/{repo}/actions/jobs/{job_id}/logs`.
+    fn fetch_failed_job_logs(&self, s: &mut impl System, run: &str) -> Step<String> {
+        let Some(run_id) = crate::gate::workflow_run_id(run) else {
+            return stop(
+                "fixer_failure_log_unavailable",
+                json!({
+                    "reason": "invalid_run_id",
+                    "run": crate::unit::redact(run.as_bytes()),
+                }),
+            );
+        };
+        let mut last_reply = Vec::new();
+        let primary = args(&["run", "view", run_id, "--repo", &self.repo, "--log-failed"]);
+        match crate::gate::call_gh(
+            s,
+            &self.policy,
+            Some(&self.repo),
+            &primary,
+            &Value::Null,
+            60_000,
+        ) {
+            Ok(r) if r.success => {
+                let text = String::from_utf8_lossy(&r.stdout).into_owned();
+                if !text.trim().is_empty() {
+                    return Ok(text);
+                }
+            }
+            Ok(r) => last_reply = r.bytes,
+            Err(f) if f.code == "stage_token_unreadable" => {
+                return stop("stage_token_unreadable", f.detail);
+            }
+            Err(_) => {}
+        }
+        let jobs_path = format!(
+            "repos/{}/actions/runs/{run_id}/jobs?per_page=100",
+            self.repo
+        );
+        let jobs_reply = match crate::gate::call_gh(
+            s,
+            &self.policy,
+            Some(&self.repo),
+            &args(&["api", &jobs_path]),
+            &Value::Null,
+            60_000,
+        ) {
+            Ok(r) => r,
+            Err(f) if f.code == "stage_token_unreadable" => {
+                return stop("stage_token_unreadable", f.detail);
+            }
+            Err(_) => {
+                return stop(
+                    "fixer_failure_log_unavailable",
+                    json!({
+                        "reason": "fetch_failed",
+                        "run_id": run_id,
+                        "reply": crate::unit::redact(&last_reply),
+                    }),
+                );
+            }
+        };
+        if !jobs_reply.success {
+            return stop(
+                "fixer_failure_log_unavailable",
+                json!({
+                    "reason": "fetch_failed",
+                    "run_id": run_id,
+                    "reply": crate::unit::redact(&jobs_reply.bytes),
+                }),
+            );
+        }
+        let jobs_json: Value = serde_json::from_slice(&jobs_reply.stdout).unwrap_or(Value::Null);
+        let jobs = jobs_json["jobs"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let mut failed_jobs: Vec<(u64, &str)> = jobs
+            .iter()
+            .filter(|j| {
+                matches!(
+                    j["conclusion"].as_str(),
+                    Some("failure" | "timed_out" | "startup_failure")
+                )
+            })
+            .filter_map(|j| Some((j["id"].as_u64()?, j["name"].as_str().unwrap_or("job"))))
+            .collect();
+        if failed_jobs.is_empty() {
+            failed_jobs = jobs
+                .iter()
+                .filter(|j| j["conclusion"].as_str() == Some("cancelled"))
+                .filter_map(|j| Some((j["id"].as_u64()?, j["name"].as_str().unwrap_or("job"))))
+                .collect();
+        }
+        let mut sections = Vec::new();
+        for (job_id, job_name) in failed_jobs {
+            let log_api = format!("repos/{}/actions/jobs/{job_id}/logs", self.repo);
+            match crate::gate::call_gh(
+                s,
+                &self.policy,
+                Some(&self.repo),
+                &args(&["api", &log_api]),
+                &Value::Null,
+                60_000,
+            ) {
+                Ok(r) if r.success => {
+                    let text = String::from_utf8_lossy(&r.stdout);
+                    if !text.trim().is_empty() {
+                        sections.push(format!("=== {job_name} (job {job_id}) ===\n{text}\n"));
+                    }
+                }
+                Ok(r) => last_reply = r.bytes,
+                Err(f) if f.code == "stage_token_unreadable" => {
+                    return stop("stage_token_unreadable", f.detail);
+                }
+                Err(_) => {}
+            }
+        }
+        if !sections.is_empty() {
+            return Ok(sections.join("\n"));
+        }
+        let mut detail = json!({"reason": "empty", "run_id": run_id});
+        if !last_reply.is_empty() {
+            detail["reason"] = json!("fetch_failed");
+            detail["reply"] = json!(crate::unit::redact(&last_reply));
+        }
+        stop("fixer_failure_log_unavailable", detail)
+    }
+    /// Fetches, redacts, caps (`<= 64 KiB` UTF-8), and writes `<n>.failure.log` with mode 0600.
+    fn materialize_failure_log(
+        &self,
+        s: &mut impl System,
+        log_path: &str,
+        name: &str,
+        state: &str,
+        run: &str,
+    ) -> Step<()> {
+        let body = self.fetch_failed_job_logs(s, run)?;
+        let content = format_failure_log(name, state, run, &body);
+        write_private_file(log_path, &content)
+    }
+    /// Ensures the sibling `<n>.failure.log` exists on disk for a GitHub Actions `<n>.check-repair.md`,
+    /// re-fetching and re-materializing it if missing or empty (R21).
+    fn ensure_check_repair_failure_log(
+        &self,
+        s: &mut impl System,
+        report: &str,
+    ) -> Step<Option<String>> {
+        let text = std::fs::read_to_string(report)
+            .map_err(|_| Halt::Stop("io_error".into(), report.into()))?;
+        let (name, state, run) = check_repair_fields(&text);
+        if !is_github_actions_run_url(&run) {
+            return Ok(None);
+        }
+        let Some(log_path) = failure_log_path(report) else {
+            return stop(
+                "fixer_failure_log_unavailable",
+                json!({"reason": "invalid_path"}),
+            );
+        };
+        if let Ok(meta) = std::fs::symlink_metadata(&log_path) {
+            if meta.is_file() && meta.len() > 0 {
+                return Ok(Some(log_path));
+            }
+            if !meta.is_file() {
+                return stop(
+                    "fixer_failure_log_unavailable",
+                    json!({"reason": "invalid_path"}),
+                );
+            }
+        }
+        self.materialize_failure_log(s, &log_path, &name, &state, &run)?;
+        Ok(Some(log_path))
+    }
+    /// Ensures `<n>.check-repair.md` (and `<n>.failure.log` for GitHub Actions runs) exists for
+    /// `head` after `amended_at`, writing `<n>.check-repair.md` once per head and re-materializing
+    /// an absent `<n>.failure.log` on resume (R17, R21).
     fn ensure_check_repair_report(
         &mut self,
         s: &mut impl System,
         head: &str,
         failed_check: &Value,
         attribution: &str,
-    ) -> Step<String> {
+    ) -> Step<(String, Option<String>)> {
         if let Some((_, existing)) = self.check_repairs().into_iter().find(|(h, _)| h == head) {
-            return Ok(existing);
+            let failure_log = self.ensure_check_repair_failure_log(s, &existing)?;
+            return Ok((existing, failure_log));
         }
         let amended = self.u["amended_at"].as_str().unwrap_or_default().to_owned();
         let mut recorded_at = crate::run::stamp(s.wall());
@@ -4630,27 +4974,61 @@ impl Run {
         let name = failed_check["name"].as_str().unwrap_or("unknown");
         let state = failed_check["state"].as_str().unwrap_or("FAILURE");
         let run = failed_check["run"].as_str().unwrap_or("none");
-        let text = format!(
-            "# Required check failed\n\nHead: {head}\nRecorded at: {recorded_at}\nCheck: {name}\nState: {state}\nRun: {run}\nAttribution: {attribution}\n\nThe verifier accepted this head, the pull request was marked ready, and the hosting service's required check failed on this head. Fix the cause of the failure, commit and push a new head.\n"
+        let n = self.next();
+        let (safe_name, safe_state, safe_run) = (
+            crate::unit::redact_full(name.as_bytes()),
+            crate::unit::redact_full(state.as_bytes()),
+            crate::unit::redact_full(run.as_bytes()),
         );
-        self.prompt(&format!("{}.check-repair.md", self.next()), &text)
+        let failure_log = if is_github_actions_run_url(run) {
+            let log_path = self
+                .home
+                .join(format!("{n}.failure.log"))
+                .to_string_lossy()
+                .into_owned();
+            self.materialize_failure_log(s, &log_path, name, state, run)?;
+            Some(log_path)
+        } else {
+            None
+        };
+        let log_line = failure_log
+            .as_deref()
+            .map(|p| format!("Failure log: {p}\n"))
+            .unwrap_or_default();
+        let text = format!(
+            "# Required check failed\n\nHead: {head}\nRecorded at: {recorded_at}\nCheck: {safe_name}\nState: {safe_state}\nRun: {safe_run}\n{log_line}Attribution: {attribution}\n\nThe verifier accepted this head, the pull request was marked ready, and the hosting service's required check failed on this head. Fix the cause of the failure, commit and push a new head.\n"
+        );
+        let report = self.prompt(&format!("{n}.check-repair.md"), &text)?;
+        Ok((report, failure_log))
     }
-    /// Launches the fixer stage for `judged` with `report` mounted read-only under `label` (R21).
-    fn run_fixer(&mut self, s: &mut impl System, judged: &str, label: &str, report: &str) -> Step {
+    /// Launches the fixer stage for `judged` with `report` (and optional `failure_log`) mounted
+    /// read-only under `label` (R21).
+    fn run_fixer(
+        &mut self,
+        s: &mut impl System,
+        judged: &str,
+        label: &str,
+        report: &str,
+        failure_log: Option<&str>,
+    ) -> Step {
         let authors = self.authors();
         let Some(from) = authors.last().filter(|a| session(&a.rec).is_some()) else {
             return stop("stage_refused", json!({"code": "no_author_session"}));
         };
         let page = self.page(s, Role::Implementer)?;
-        let round = format!("Head judged: {judged}\n{label}: {report}\n");
+        let mut round = format!("Head judged: {judged}\n");
+        let files = if let Some(log) = failure_log {
+            let (mount_dir, mounted_report, mounted_log) = stage_check_repair_ro_dir(report, log)?;
+            round.push_str(&format!(
+                "{label}: {mounted_report}\nFailure log: {mounted_log}\n"
+            ));
+            vec![mount_dir]
+        } else {
+            round.push_str(&format!("{label}: {report}\n"));
+            vec![report.to_owned()]
+        };
         let frame = format!("{FIXER}\n## The round\n\n{round}");
-        let (rec, out) = self.author(
-            s,
-            "fixer",
-            Some(from),
-            (&page, &frame),
-            &[report.to_owned()],
-        )?;
+        let (rec, out) = self.author(s, "fixer", Some(from), (&page, &frame), &files)?;
         let now = self.git(s, &self.wt, &["rev-parse", "HEAD"])?;
         if now == judged {
             return stop("repair_refused", Self::answered(&out, &rec));
@@ -4665,7 +5043,7 @@ impl Run {
             return stop("repair_limit", json!({"repairs": repairs}));
         }
         let report = self.report(review).unwrap_or_default();
-        self.run_fixer(s, judged, "Verifier report", &report)
+        self.run_fixer(s, judged, "Verifier report", &report, None)
     }
     /// The repair step after the hosting service's required check failed on an accepted head (R17,
     /// R21, `specs/ap/ci.md` R7).
@@ -4677,12 +5055,13 @@ impl Run {
         attribution: &str,
         v: &Verdicts,
     ) -> Step {
-        let report = self.ensure_check_repair_report(s, head, failed_check, attribution)?;
+        let (report, failure_log) =
+            self.ensure_check_repair_report(s, head, failed_check, attribution)?;
         let repairs = self.total_repairs(v);
         if repairs >= 3 {
             return stop("repair_limit", json!({"repairs": repairs}));
         }
-        self.run_fixer(s, head, "Check report", &report)
+        self.run_fixer(s, head, "Check report", &report, failure_log.as_deref())
     }
 
     /// The accept of the head the run's own updates moved from, carried to `head` without a verifier
@@ -7163,5 +7542,76 @@ mod tests {
             b""
         ));
         assert!(!platform_end(Some(3), b"step failed\n", b""));
+    }
+    // spec: specs/ap/unit-run.md#R21
+    #[test]
+    fn r21_format_failure_log_redacts_header_and_body_and_caps_utf8() {
+        use super::{FAILURE_LOG_LIMIT, format_failure_log};
+        let pat = format!("github_pat_{}", "a".repeat(30));
+        let ghs = format!("ghs_{}", "b".repeat(36));
+        let jwt = format!(
+            "eyJ{}.eyJ{}.{}",
+            "c".repeat(20),
+            "d".repeat(20),
+            "e".repeat(20)
+        );
+        let out = format_failure_log(
+            &format!("rust {pat}"),
+            "FAILURE",
+            &format!("https://github.com/o/r/actions/runs/42?token={ghs}"),
+            &format!("line1 {jwt}\nline2 ok\n"),
+        );
+        assert!(!out.contains(&pat), "{out}");
+        assert!(!out.contains(&ghs), "{out}");
+        assert!(!out.contains(&jwt), "{out}");
+        assert!(out.contains("line2 ok"), "{out}");
+
+        // Tail-trim on UTF-8 char boundary while preserving the redacted header.
+        let body = format!("{}{}TAIL_MARK", "한글".repeat(12_000), "x".repeat(100));
+        let capped = format_failure_log(
+            "rust",
+            "FAILURE",
+            "https://github.com/o/r/actions/runs/42",
+            &body,
+        );
+        assert!(capped.len() <= FAILURE_LOG_LIMIT, "len={}", capped.len());
+        assert!(capped.starts_with(
+            "Check: rust\nState: FAILURE\nRun: https://github.com/o/r/actions/runs/42\n\n"
+        ));
+        assert!(capped.ends_with("TAIL_MARK"));
+
+        // Header alone exceeding 64 KiB is clamped on a UTF-8 char boundary.
+        let big_name = "é".repeat(40_000);
+        let header_capped = format_failure_log(
+            &big_name,
+            "FAILURE",
+            "https://github.com/o/r/actions/runs/42",
+            "ignored",
+        );
+        assert!(
+            header_capped.len() <= FAILURE_LOG_LIMIT,
+            "len={}",
+            header_capped.len()
+        );
+        assert!(header_capped.starts_with("Check: "));
+    }
+    // spec: specs/ap/unit-run.md#R21
+    #[test]
+    fn r21_failure_log_path_and_url_helpers() {
+        use super::{failure_log_path, is_github_actions_run_url};
+        assert_eq!(
+            failure_log_path("/var/lib/u/3.check-repair.md").as_deref(),
+            Some("/var/lib/u/3.failure.log")
+        );
+        assert_eq!(failure_log_path("/var/lib/u/notnum.check-repair.md"), None);
+        assert_eq!(failure_log_path("/var/lib/u/3.other.md"), None);
+        assert!(is_github_actions_run_url(
+            "https://github.com/o/r/actions/runs/123"
+        ));
+        assert!(is_github_actions_run_url(
+            "https://github.com/o/r/actions/runs/abc"
+        ));
+        assert!(!is_github_actions_run_url("https://example.invalid/1"));
+        assert!(!is_github_actions_run_url("none"));
     }
 }
