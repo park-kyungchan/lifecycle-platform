@@ -283,6 +283,66 @@ fn decode_continuation(token: &str, refused: bool) -> Result<u64, Failure> {
         })
 }
 
+/// Whether `applying` (strictly `GrantView::for_role`, never `for_read`) holds
+/// full log visibility for `domain` (`specs/ont/log.md` R35): 100% of domain
+/// actions, 100% of domain object-read types plus any cross-domain edit target
+/// types referenced by action rules in `domain`, and 100% of functions when
+/// `domain` is role-checked.
+pub(crate) fn has_full_domain_log_visibility(
+    set: &SchemaSet,
+    applying: &GrantView,
+    function_grants: &BTreeMap<String, BTreeSet<String>>,
+    domain: &str,
+) -> bool {
+    let Some(schema) = set.schema(domain) else {
+        return false;
+    };
+    let granted_actions = applying.action_types(domain);
+    if !schema
+        .action_types
+        .keys()
+        .all(|a| granted_actions.contains(a))
+    {
+        return false;
+    }
+    let granted_reads = applying.read_types(domain);
+    if !schema
+        .object_types
+        .keys()
+        .all(|ty| granted_reads.contains(ty))
+    {
+        return false;
+    }
+    for action in schema.action_types.values() {
+        for rule in &action.rules {
+            let edited = [
+                rule.create_object.as_deref(),
+                rule.modify_object.as_deref(),
+                rule.create_or_modify_object.as_deref(),
+                rule.delete_object.as_deref(),
+                rule.set_reference.as_ref().map(|r| r.object_type.as_str()),
+                rule.clear_reference
+                    .as_ref()
+                    .map(|r| r.object_type.as_str()),
+            ];
+            for ty in edited.into_iter().flatten() {
+                let readable = set.schema_of(ty).is_some_and(|target_schema| {
+                    applying.read_types(&target_schema.domain).contains(ty)
+                });
+                if !readable {
+                    return false;
+                }
+            }
+        }
+    }
+    if let Some(granted_fns) = function_grants.get(domain)
+        && !schema.functions.keys().all(|f| granted_fns.contains(f))
+    {
+        return false;
+    }
+    true
+}
+
 /// What one call collected.
 #[derive(Default)]
 struct Page {
@@ -291,19 +351,29 @@ struct Page {
     withheld: u64,
     skipped: u64,
     scan_limited: bool,
+    /// `None` when `head_seq` was not requested; `Some(Some(seq))` when
+    /// requested and fully visible; `Some(None)` when requested and withheld.
+    head_seq: Option<Option<u64>>,
 }
 
 fn answer(set: &SchemaSet, revision: u64, page: Page) -> Answer {
+    let mut result = json!({
+        "rows":page.rows,
+        "continuation":page.continuation,
+        "withheld":page.withheld,
+        "skipped":page.skipped,
+        "scan_limited":page.scan_limited
+    });
+    if let Some(head_seq) = page.head_seq {
+        result["head_seq"] = match head_seq {
+            Some(seq) => json!(seq),
+            None => Value::Null,
+        };
+    }
     Answer::Enveloped {
         pins: set.pins().clone(),
         revision,
-        result: json!({
-            "rows":page.rows,
-            "continuation":page.continuation,
-            "withheld":page.withheld,
-            "skipped":page.skipped,
-            "scan_limited":page.scan_limited
-        }),
+        result,
     }
 }
 
@@ -354,6 +424,9 @@ pub(crate) struct LogAdditions {
     pub(crate) domain: Option<String>,
     /// Each applied row with its logged `basis` (R21).
     pub(crate) basis: bool,
+    /// Include `head_seq` (the highest applied `seq` across queried domains)
+    /// when the caller holds full domain log visibility (`log.md` R35).
+    pub(crate) head_seq: bool,
 }
 
 /// The applied rows to read: below `seq`, and with `after` the rows of
@@ -431,6 +504,7 @@ fn read_log_sql_bounded(
         let given = [
             ("/object", additions.object.is_some()),
             ("/basis", additions.basis),
+            ("/head_seq", additions.head_seq),
         ];
         if let Some((field, _)) = given.iter().find(|(_, given)| *given) {
             return Err(
@@ -539,7 +613,30 @@ fn read_log_sql_bounded(
             done: !searched,
         });
     }
-    let page = read_applied_sql(
+    let head_seq = if additions.head_seq {
+        let full_visibility = !streams.is_empty()
+            && streams.iter().all(|s| {
+                has_full_domain_log_visibility(set, &applying, &function_grants, s.domain)
+            });
+        if full_visibility {
+            let mut max_seq = 0u64;
+            for stream in &streams {
+                if let Some(seq) = stream
+                    .snapshot
+                    .last_applied_seq()
+                    .map_err(crate::sql::sql_err)?
+                {
+                    max_seq = max_seq.max(seq);
+                }
+            }
+            Some(Some(max_seq))
+        } else {
+            Some(None)
+        }
+    } else {
+        None
+    };
+    let mut page = read_applied_sql(
         &mut streams,
         &filter,
         additions,
@@ -547,6 +644,7 @@ fn read_log_sql_bounded(
         limit,
         scan_limit,
     )?;
+    page.head_seq = head_seq;
     Ok(answer(set, principal.revision()?, page))
 }
 

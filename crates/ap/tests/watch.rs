@@ -1297,6 +1297,20 @@ impl System for F {
                 .get(token)
                 .map_or_else(|| broken("gh"), dup);
         }
+        if program == "gh" {
+            if args.first().map(String::as_str) == Some("run") {
+                assert_eq!(args[1], "list");
+                assert_eq!(args[2], "-R");
+                return self.gh_runs.get(&args[3]).map_or_else(|| ok("[]"), dup);
+            }
+            if args.first().map(String::as_str) == Some("api") {
+                let rest = args[1]
+                    .strip_prefix("repos/")
+                    .and_then(|r| r.strip_suffix("/dependabot/alerts?state=open&per_page=100"))
+                    .unwrap_or_else(|| panic!("unexpected gh api {args:?}"));
+                return self.gh_alerts.get(rest).map_or_else(|| ok("[]"), dup);
+            }
+        }
         panic!("unexpected call_env {program} {args:?}")
     }
     fn policy_file(&self) -> Option<PathBuf> {
@@ -4369,13 +4383,13 @@ fn r24_checks_dependabot_alerts_off_vs_open_vs_other_403() {
             .iter()
             .any(|(p, a)| p == "gh" && a[0] == "api" && a[1].contains(r3))
     );
-    // r2 returning 404 -> still off.
+    // r2 returning 404 -> unreadable (strict R24: ONLY HTTP 403 disabled message is off).
     f.gh_alerts.insert(
         r2.into(),
         json_reply(false, &json!({"message": "Not Found", "status": "404"})),
     );
     f.at(5);
-    assert_eq!(f.pass()["detectors"]["checks"]["state"], "ok");
+    assert_eq!(f.pass()["detectors"]["checks"]["state"], "unreadable");
     // r2 returning another 403 -> unreadable.
     f.gh_alerts.insert(
         r2.into(),
@@ -4387,6 +4401,129 @@ fn r24_checks_dependabot_alerts_off_vs_open_vs_other_403() {
     f.at(10);
     let v = f.pass();
     assert_eq!(v["detectors"]["checks"]["state"], "unreadable");
+}
+
+// spec: specs/ap/watch.md#R23
+// spec: specs/ap/watch.md#R24
+#[test]
+fn r23_r24_checks_main_red_uses_stage_tokens_and_dependabot_uses_watch_tokens_or_gh_config_dir() {
+    let mut f = F::quiet();
+    let repo = "example-owner/alpha";
+    let stage_tok_path = "/tmp/fake-stage-token-alpha";
+    let watch_tok_path = "/tmp/fake-watch-token-alpha";
+    let synthetic_stage = format!("{}{}", "github_pat_", "stageAlpha0123456789");
+    let synthetic_watch = format!("{}{}", "github_pat_", "watchAlpha0123456789");
+    f.files.insert(
+        stage_tok_path.into(),
+        format!("{synthetic_stage}\n").into_bytes(),
+    );
+    f.files.insert(
+        watch_tok_path.into(),
+        format!("{synthetic_watch}\n").into_bytes(),
+    );
+    f.gh_rate_limit.insert(
+        synthetic_stage.clone(),
+        Ok(Reply {
+            success: true,
+            exit: Some(0),
+            bytes: Vec::new(),
+            stdout: "HTTP/2.0 200 OK\r\ngithub-authentication-token-expiration: 2027-06-01 00:00:00 UTC\r\n\r\n{}"
+                .as_bytes()
+                .to_vec(),
+        }),
+    );
+    f.files.insert(
+        GITHUB_REPOSITORIES.into(),
+        json!({
+            "rulesets": [],
+            "repositories": [{"repository": repo, "vulnerability_alerts": true}]
+        })
+        .to_string()
+        .into_bytes(),
+    );
+    // Case 1: stage_tokens configured, watch_tokens absent -> main_red injects GH_TOKEN,
+    // dependabot MUST NOT use stage_tokens and instead passes GH_CONFIG_DIR.
+    set_policy(
+        &mut f,
+        json!({
+            "repositories": {repo: {}},
+            "units": {"github": {"stage_tokens": {repo: stage_tok_path}}}
+        }),
+    );
+    f.extra_env
+        .push(("HOME".into(), "/nonexistent-home".into()));
+    let v = f.pass();
+    assert_eq!(v["detectors"]["checks"]["state"], "ok", "{v}");
+    let env_keys = f.env_keys.borrow().clone();
+    let main_red_keys = env_keys
+        .iter()
+        .find(|(p, a, _)| p == "gh" && a.first().map(String::as_str) == Some("run"))
+        .map(|(_, _, k)| k.clone())
+        .expect("gh run list recorded");
+    assert_eq!(main_red_keys, vec!["GH_TOKEN".to_owned()]);
+    let dep_keys = env_keys
+        .iter()
+        .find(|(p, a, _)| {
+            p == "gh"
+                && a.first().map(String::as_str) == Some("api")
+                && a.get(1).is_some_and(|u| u.contains("dependabot/alerts"))
+        })
+        .map(|(_, _, k)| k.clone())
+        .expect("gh api dependabot recorded");
+    assert_eq!(
+        dep_keys,
+        vec!["GH_CONFIG_DIR".to_owned()],
+        "dependabot must use GH_CONFIG_DIR, never stage_tokens"
+    );
+
+    // Case 2: watch_tokens configured -> dependabot injects GH_TOKEN from watch_tokens.
+    f.env_keys.borrow_mut().clear();
+    set_policy(
+        &mut f,
+        json!({
+            "repositories": {repo: {}},
+            "units": {
+                "github": {
+                    "stage_tokens": {repo: stage_tok_path},
+                    "watch_tokens": {repo: watch_tok_path}
+                }
+            }
+        }),
+    );
+    f.at(5);
+    let v = f.pass();
+    assert_eq!(v["detectors"]["checks"]["state"], "ok", "{v}");
+    let env_keys = f.env_keys.borrow().clone();
+    let dep_keys = env_keys
+        .iter()
+        .find(|(p, a, _)| {
+            p == "gh"
+                && a.first().map(String::as_str) == Some("api")
+                && a.get(1).is_some_and(|u| u.contains("dependabot/alerts"))
+        })
+        .map(|(_, _, k)| k.clone())
+        .expect("gh api dependabot recorded");
+    assert_eq!(dep_keys, vec!["GH_TOKEN".to_owned()]);
+
+    // Case 3: malformed watch_token fails closed (never falls back to GH_CONFIG_DIR).
+    f.files
+        .insert(watch_tok_path.into(), b"not-a-valid-pat\n".to_vec());
+    f.env_keys.borrow_mut().clear();
+    f.at(10);
+    let v = f.pass();
+    assert_eq!(v["detectors"]["checks"]["state"], "unreadable", "{v}");
+    assert!(
+        !f.env_keys.borrow().iter().any(|(p, a, _)| {
+            p == "gh" && a.get(1).is_some_and(|u| u.contains("dependabot/alerts"))
+        }),
+        "malformed watch_token must fail closed without calling gh"
+    );
+
+    // Case 4: unreadable stage_token fails closed on main_red.
+    f.unreadable.insert(stage_tok_path.into());
+    f.at(15);
+    let v = f.pass();
+    assert_eq!(v["detectors"]["checks"]["state"], "unreadable", "{v}");
 }
 
 // spec: specs/ap/watch.md#R25

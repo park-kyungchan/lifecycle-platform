@@ -1040,6 +1040,8 @@ struct SqlLogRequest {
     domain: Option<String>,
     #[serde(default)]
     basis: Option<bool>,
+    #[serde(default)]
+    head_seq: Option<bool>,
     /// Refused when true (R44, `log.md` R34).
     #[serde(default)]
     export: bool,
@@ -1072,6 +1074,7 @@ pub(crate) fn log(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer, F
         action_id,
         domain,
         basis,
+        head_seq,
         export: _,
     } = req;
     let log = crate::log::LogRequest {
@@ -1091,6 +1094,7 @@ pub(crate) fn log(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer, F
         action_id,
         domain,
         basis: basis.unwrap_or(false),
+        head_seq: head_seq.unwrap_or(false),
     };
     crate::log::read_log_sql(ctx, &log, &additions, dir, || open_read_only(dir))
 }

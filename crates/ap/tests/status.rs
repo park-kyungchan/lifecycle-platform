@@ -63,6 +63,10 @@ struct F {
     log_page: usize,
     withheld: BTreeMap<&'static str, u64>,
     log_loops: bool,
+    /// Optional `head_seq` returned for `ont log` requests with `"head_seq": true`:
+    /// `Some(Some(n))` returns `head_seq: n`; `Some(None)` returns `head_seq: null`;
+    /// `None` returns `head_seq: null`.
+    head_seq: Option<u64>,
     /// The working directory of the process; none cannot be read.
     cwd: Option<String>,
     /// Pre-canned `ont fn <name>` answers keyed by function name.
@@ -92,6 +96,7 @@ impl F {
             log_page: 100,
             withheld: BTreeMap::new(),
             log_loops: false,
+            head_seq: None,
             cwd: None,
             fns: BTreeMap::new(),
             fn_refusals: BTreeMap::new(),
@@ -226,9 +231,20 @@ impl F {
                 "truncated": self.truncated, "view": view}),
         )
     }
-    /// `ont log`: the rows of one action type newest first, `limit` of them to a page.
+    /// `ont log`: the rows of one action type newest first, `limit` of them to a page; or
+    /// `head_seq: true` lightweight check (`MF-05`).
     fn log(&self, b: &Value) -> Answer {
         assert_eq!(b["outcome"], "applied");
+        if b.get("head_seq").and_then(Value::as_bool) == Some(true) {
+            return self.ok(json!({
+                "rows": [],
+                "continuation": null,
+                "scan_limited": false,
+                "skipped": 0,
+                "withheld": 0,
+                "head_seq": self.head_seq,
+            }));
+        }
         assert_eq!(b["parameters"], true, "the parameters name the unit");
         assert_eq!(b["limit"], 100);
         let action = b["action_type"].as_str().unwrap();
@@ -2345,6 +2361,8 @@ struct Wt {
     reads: std::cell::RefCell<Vec<String>>,
     base: Instant,
     clock: Cell<Duration>,
+    /// Expected duration of each `pause` call (30s for default wait, 5s for `--since-seq`).
+    expected_pause: Duration,
 }
 impl Wt {
     /// The intent `walk` and a policy file whose units directory is under the temporary directory.
@@ -2374,6 +2392,7 @@ impl Wt {
             reads: Default::default(),
             base: Instant::now(),
             clock: Cell::default(),
+            expected_pause: Duration::from_secs(30),
         };
         w.policy_is(json!({"work": {"prefix": PREFIX, "slice": "aptrial1.slice"}}));
         w
@@ -2409,6 +2428,16 @@ impl Wt {
     }
     fn wait(&mut self, store: Option<&str>, timeout: u64) -> Result<Value, Failure> {
         let call = Call::Wait("walk".into(), timeout);
+        execute(self, store, &call)
+    }
+    fn wait_since_seq(
+        &mut self,
+        store: Option<&str>,
+        timeout: u64,
+        since_seq: u64,
+    ) -> Result<Value, Failure> {
+        self.expected_pause = Duration::from_secs(5);
+        let call = Call::WaitSinceSeq("walk".into(), timeout, since_seq);
         execute(self, store, &call)
     }
     /// The answer of a wait that must end in one.
@@ -2482,7 +2511,7 @@ impl System for Wt {
         self.base + self.clock.get()
     }
     fn pause(&mut self, d: Duration) {
-        assert_eq!(d, Duration::from_secs(30), "the pause between readings");
+        assert_eq!(d, self.expected_pause, "the pause between readings");
         self.clock.set(self.clock.get() + d);
         self.pauses += 1;
         self.starts.push(self.f.calls.len());
@@ -3742,6 +3771,93 @@ fn r33_a_timeout_ends_with_the_last_error_when_no_reading_succeeded() {
     wu(&mut w.f, "u", "running", json!({"repository": null}));
     w.then(|w| w.down = true);
     assert_eq!(w.answer(30), timeout_at(&w, 0));
+}
+
+// spec: specs/ap/status.md#R23
+// spec: specs/ap/status.md#R25
+#[test]
+fn mf05_wait_since_seq_parsing_immediate_wake_5s_poll_fallback_and_idle_cadence() {
+    // 1. CLI parsing for --since-seq.
+    let parsed = args(&["--wait", "walk", "--since-seq", "0"]).unwrap();
+    assert!(matches!(parsed.call, Call::WaitSinceSeq(ref i, 14_400, 0) if i == "walk"));
+    let parsed2 = args(&[
+        "--wait",
+        "walk",
+        "--timeout",
+        "60",
+        "--since-seq",
+        "42",
+        "--store",
+        "/s",
+    ])
+    .unwrap();
+    assert!(matches!(parsed2.call, Call::WaitSinceSeq(ref i, 60, 42) if i == "walk"));
+    for bad in [
+        vec!["--since-seq", "10"],
+        vec!["--wait", "walk", "--since-seq"],
+        vec!["--wait", "walk", "--since-seq", ""],
+        vec!["--wait", "walk", "--since-seq", "-1"],
+        vec!["--wait", "walk", "--since-seq", "+1"],
+        vec!["--wait", "walk", "--since-seq", "abc"],
+        vec!["--wait", "walk", "--since-seq", "1", "--since-seq", "2"],
+        vec!["--wait", "walk", "--since-seq", "1", "--text"],
+    ] {
+        let e = args(&bad).err().unwrap_or_else(|| panic!("{bad:?} parsed"));
+        assert_eq!((e.code, e.field.as_str()), ("usage", "args"), "{bad:?}");
+    }
+
+    // 2. Unknown intent still exits 2 immediately even with --since-seq and advanced head_seq.
+    let mut w = Wt::new();
+    w.f.head_seq = Some(99);
+    w.expected_pause = Duration::from_secs(5);
+    let call = Call::WaitSinceSeq("nobody".into(), 60, 10);
+    let e = execute(&mut w, None, &call).expect_err("unknown intent");
+    assert_eq!((e.code, e.field.as_str()), ("unknown_intent", "intent"));
+    assert_eq!((w.pauses, w.f.calls.len(), w.systemctl), (0, 1, 0));
+    assert_eq!(ap::status::exit_code(true, &e), 2);
+
+    // 3. Immediate wake BEFORE first pause when head_seq > since_seq.
+    let mut w = Wt::new();
+    wu(&mut w.f, "u-1", "running", json!({"repository": null}));
+    w.f.head_seq = Some(15);
+    let v = w.wait_since_seq(None, 60, 10).unwrap();
+    assert_eq!(v["reason"], "seq_advanced", "{v}");
+    assert_eq!(v["seq_from"], 10);
+    assert_eq!(v["seq_to"], 15);
+    assert!(v["unit"].is_null() && v["finding"].is_null());
+    assert_eq!(w.pauses, 0, "must wake before first pause");
+    assert_eq!(w.systemctl, 0);
+
+    // 4. 5s poll wake when head_seq advances on the next tick.
+    let mut w = Wt::new();
+    wu(&mut w.f, "u-1", "running", json!({"repository": null}));
+    w.f.head_seq = Some(10);
+    w.then(|w| w.f.head_seq = Some(11));
+    let v = w.wait_since_seq(None, 60, 10).unwrap();
+    assert_eq!(v["reason"], "seq_advanced", "{v}");
+    assert_eq!(v["seq_from"], 10);
+    assert_eq!(v["seq_to"], 11);
+    assert_eq!(w.pauses, 1);
+    assert_eq!(w.clock.get(), Duration::from_secs(5));
+
+    // 5. Restricted role (head_seq: null) falls back to reading() every 5s while keeping 30s
+    //    idle() cadence (only 2 systemctl calls across 0..=30s -> unit_idle at 30s).
+    let mut w = Wt::new();
+    wu(&mut w.f, "cut", "running", json!({}));
+    w.f.head_seq = None;
+    let v = w.wait_since_seq(None, 120, 10).unwrap();
+    assert_eq!(v["reason"], "unit_idle", "{v}");
+    assert_eq!(v["unit"], "cut");
+    assert_eq!(w.clock.get(), Duration::from_secs(30));
+    assert_eq!(w.pauses, 6, "6 pauses of 5s = 30s");
+    assert_eq!(w.systemctl, 2, "idle() only runs at 0s and 30s");
+
+    // 6. 3-consecutive-error stop preserved with --since-seq (exit 3).
+    let mut w = Wt::new();
+    w.down = true;
+    let e = w.wait_since_seq(None, 60, 10).expect_err("3 errors");
+    assert_eq!((e.code, w.pauses), ("process_failed", 2));
+    assert_eq!(ap::status::exit_code(true, &e), 3);
 }
 
 // The indicators (R34 to R41): a store of merged units with the log rows the engine would hold.

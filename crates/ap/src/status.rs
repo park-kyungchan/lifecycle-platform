@@ -49,6 +49,8 @@ pub enum Call {
     Term(String),
     /// `--wait <intent>` with its timeout in seconds.
     Wait(String, u64),
+    /// `--wait <intent>` with its timeout in seconds and `--since-seq <seq>` (`MF-05`).
+    WaitSinceSeq(String, u64, u64),
     /// `--indicators`, of one intent or of every merged unit.
     Indicators(Option<String>),
     /// `--brief <intent>`: the forty lines a Lead reads first.
@@ -66,13 +68,13 @@ pub struct Args {
     pub call: Call,
 }
 /// `--store <absolute path>`, `--text`, `--term <word>`, one key and `--requests` (with a key only), each at
-/// most once; or `--wait <intent>` with `--timeout <seconds>` and `--store`; or `--indicators` with an optional
-/// intent, `--text` and `--store`; or `--brief` with an intent or with `--directory <absolute path>`, and
-/// `--store`.
+/// most once; or `--wait <intent>` with `--timeout <seconds>`, `--since-seq <seq>` and `--store`; or
+/// `--indicators` with an optional intent, `--text` and `--store`; or `--brief` with an intent or with
+/// `--directory <absolute path>`, and `--store`.
 pub fn parse(argv: &[OsString]) -> Result<Args, Failure> {
     let usage = || error("usage", "args");
     let (mut store, mut text, mut term, mut key) = (None, false, None, None);
-    let (mut wait, mut timeout, mut indicators) = (None, None, false);
+    let (mut wait, mut timeout, mut since_seq, mut indicators) = (None, None, None, false);
     let (mut brief, mut requests, mut directory, mut sql_brief) = (None, false, None, false);
     let plain = |k: &str| {
         !k.starts_with('-') && (1..=512).contains(&k.len()) && !k.chars().any(char::is_control)
@@ -121,11 +123,20 @@ pub fn parse(argv: &[OsString]) -> Result<Args, Failure> {
                 let n = n.and_then(|t| t.parse::<u64>().ok());
                 timeout = Some(n.filter(|n| (30..=86_400).contains(n)).ok_or_else(usage)?);
             }
+            "--since-seq" if since_seq.is_none() => {
+                let digits = |t: &&str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
+                let n = it.next().flatten().filter(digits);
+                let n = n.and_then(|t| t.parse::<u64>().ok());
+                since_seq = Some(n.ok_or_else(usage)?);
+            }
             k if key.is_none() && plain(k) => key = Some(k.to_owned()),
             _ => return Err(usage()),
         }
     }
     if directory.is_some() && brief.is_none() {
+        return Err(usage());
+    }
+    if since_seq.is_some() && wait.is_none() {
         return Err(usage());
     }
     let call = match (
@@ -135,9 +146,10 @@ pub fn parse(argv: &[OsString]) -> Result<Args, Failure> {
         (None, Some(k), None, None, false, None, false, false) => Call::Key(k),
         (None, Some(k), None, None, false, None, true, false) => Call::KeyAll(k),
         (Some(w), None, None, None, false, None, false, false) => Call::Term(w),
-        (None, None, Some(i), t, false, None, false, false) if !text => {
-            Call::Wait(i.to_owned(), t.unwrap_or(14_400))
-        }
+        (None, None, Some(i), t, false, None, false, false) if !text => match since_seq {
+            Some(seq) => Call::WaitSinceSeq(i.to_owned(), t.unwrap_or(14_400), seq),
+            None => Call::Wait(i.to_owned(), t.unwrap_or(14_400)),
+        },
         (None, k, None, None, true, None, false, false) => Call::Indicators(k),
         (None, None, None, None, false, Some(Some(i)), false, false)
             if !text && directory.is_none() =>
@@ -1122,7 +1134,10 @@ fn dispatch(
         Call::Brief(intent) => brief(s, store, intent, remote),
         Call::Open(directory) => open_briefs(s, store, directory.as_deref(), remote),
         Call::Term(word) => term(s, store, word),
-        Call::Wait(intent, timeout) => wait(s, store, intent, *timeout, remote),
+        Call::Wait(intent, timeout) => wait(s, store, intent, *timeout, None, remote),
+        Call::WaitSinceSeq(intent, timeout, since_seq) => {
+            wait(s, store, intent, *timeout, Some(*since_seq), remote)
+        }
         Call::Indicators(intent) => indicators(s, store, intent.as_deref()),
         Call::SqlBrief => sql_brief(s, store),
     }
@@ -1676,11 +1691,12 @@ fn idle(
     }
     Ok(idle)
 }
-fn reading(
+fn reading_with_idle(
     s: &mut impl System,
     store: Option<&str>,
     intent: &str,
     remote: bool,
+    check_idle: bool,
 ) -> Result<Reading, Failure> {
     let Some((_, _, now)) = at(store::head_now(s, store, "intent", intent), "intent")? else {
         return Err(error("unknown_intent", "intent"));
@@ -1707,7 +1723,11 @@ fn reading(
                     .is_some_and(|uk| unit_keys.contains(uk)))
     });
     merges.sort_by_key(|(k, _)| k.clone());
-    let idle = idle(s, store, intent, &units, remote)?;
+    let idle = if check_idle {
+        idle(s, store, intent, &units, remote)?
+    } else {
+        BTreeSet::new()
+    };
     Ok(Reading {
         at,
         units,
@@ -1717,8 +1737,26 @@ fn reading(
         idle,
     })
 }
+fn reading(
+    s: &mut impl System,
+    store: Option<&str>,
+    intent: &str,
+    remote: bool,
+) -> Result<Reading, Failure> {
+    reading_with_idle(s, store, intent, remote, true)
+}
 fn answer(reason: &str, unit: Option<&String>, finding: Option<&String>, at: u64) -> Value {
     json!({"reason": reason, "unit": unit, "finding": finding, "at": utc(at)})
+}
+fn seq_answer(seq_from: u64, seq_to: u64, at: u64) -> Value {
+    json!({
+        "reason": "seq_advanced",
+        "unit": Value::Null,
+        "finding": Value::Null,
+        "seq_from": seq_from,
+        "seq_to": seq_to,
+        "at": utc(at),
+    })
 }
 fn merge_answer(reason: &str, unit: Value, merge: &str, outcome: &Value, at: u64) -> Value {
     json!({
@@ -1792,39 +1830,170 @@ fn reason(r: &Reading, b: &Reading, before: &BTreeSet<String>) -> Option<Value> 
     .flatten()
     .next()
 }
-/// `ap status --wait`: reads every 30 seconds until a reason holds or the timeout passes; one answer. A
-/// reading that fails is no reason; the third in a row ends the wait with its error.
+/// `ap status --wait`: without `--since-seq`, reads every 30 seconds until a reason holds or the
+/// timeout passes. With `--since-seq <seq>` (`MF-05`), polls every 5 seconds: verifies the intent
+/// exists (`unknown_intent` exit 2) and checks `head_seq` before the first pause (`reason:
+/// "seq_advanced"`, `seq_from`, `seq_to` when `head_seq > since_seq`), falls back to `reading()`
+/// when `head_seq` is `null`, keeps the 30s `idle()` cadence and the 3-error stop.
 fn wait(
     s: &mut impl System,
     store: Option<&str>,
     intent: &str,
     timeout: u64,
+    since_seq: Option<u64>,
     remote: bool,
 ) -> Result<Value, Failure> {
+    let Some(seq_from) = since_seq else {
+        let began = s.now();
+        let (mut first, mut before, mut failed, mut last_at, mut last) =
+            (None, BTreeSet::new(), 0, None, None);
+        loop {
+            match reading(s, store, intent, remote) {
+                Err(f) if f.code == "unknown_intent" || failed == 2 => return Err(f),
+                Err(f) => (failed, last) = (failed + 1, Some(f)),
+                Ok(r) => {
+                    failed = 0;
+                    last_at = Some(r.at);
+                    let b = first.get_or_insert_with(|| r.clone());
+                    if let Some(v) = reason(&r, b, &before) {
+                        return Ok(v);
+                    }
+                    before = r.idle;
+                }
+            }
+            if s.now().duration_since(began) >= Duration::from_secs(timeout) {
+                let last = || last.unwrap_or_else(|| error("store_answer_unreadable", "now"));
+                return last_at
+                    .map(|at| answer("timeout", None, None, at))
+                    .ok_or_else(last);
+            }
+            s.pause(Duration::from_secs(30));
+        }
+    };
+
+    const POLL_SECS: u64 = 5;
+    const IDLE_CADENCE_SECS: u64 = 30;
     let began = s.now();
     let (mut first, mut before, mut failed, mut last_at, mut last) =
-        (None, BTreeSet::new(), 0, None, None);
+        (None, BTreeSet::new(), 0u8, None, None);
+    let mut last_idle_at: Option<std::time::Instant> = None;
+    let mut head_seq_supported = true;
+
     loop {
-        match reading(s, store, intent, remote) {
-            Err(f) if f.code == "unknown_intent" || failed == 2 => return Err(f),
-            Err(f) => (failed, last) = (failed + 1, Some(f)),
-            Ok(r) => {
-                failed = 0;
-                last_at = Some(r.at);
-                let b = first.get_or_insert_with(|| r.clone());
-                if let Some(v) = reason(&r, b, &before) {
-                    return Ok(v);
+        let now = s.now();
+        let check_idle = last_idle_at
+            .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(IDLE_CADENCE_SECS));
+        let mut tick_err: Option<Failure> = None;
+
+        if head_seq_supported {
+            if first.is_none() {
+                match at(store::head_now(s, store, "intent", intent), "intent") {
+                    Ok(None) => return Err(error("unknown_intent", "intent")),
+                    Err(f) => tick_err = Some(f),
+                    Ok(Some((_, _, None))) => {
+                        tick_err = Some(error("store_answer_unreadable", "now"));
+                    }
+                    Ok(Some((_, _, Some(intent_at)))) => match store::log_head_seq(s, store) {
+                        Err(f) => tick_err = Some(f),
+                        Ok((Some(seq_to), log_at)) => {
+                            let at_ts = log_at.unwrap_or(intent_at);
+                            last_at = Some(at_ts);
+                            if seq_to > seq_from {
+                                return Ok(seq_answer(seq_from, seq_to, at_ts));
+                            }
+                            match reading_with_idle(s, store, intent, remote, true) {
+                                Err(f) if f.code == "unknown_intent" => return Err(f),
+                                Err(f) => tick_err = Some(f),
+                                Ok(r) => {
+                                    failed = 0;
+                                    last_at = Some(r.at);
+                                    let b = first.get_or_insert_with(|| r.clone());
+                                    if let Some(v) = reason(&r, b, &before) {
+                                        return Ok(v);
+                                    }
+                                    before = r.idle;
+                                    last_idle_at = Some(now);
+                                }
+                            }
+                        }
+                        Ok((None, _)) => {
+                            head_seq_supported = false;
+                        }
+                    },
                 }
-                before = r.idle;
+            } else {
+                match store::log_head_seq(s, store) {
+                    Err(f) => tick_err = Some(f),
+                    Ok((Some(seq_to), log_at)) => {
+                        if let Some(at_ts) = log_at {
+                            last_at = Some(at_ts);
+                        }
+                        if seq_to > seq_from {
+                            let at_ts = log_at
+                                .or(last_at)
+                                .ok_or_else(|| error("store_answer_unreadable", "now"))?;
+                            return Ok(seq_answer(seq_from, seq_to, at_ts));
+                        }
+                        if check_idle {
+                            match reading_with_idle(s, store, intent, remote, true) {
+                                Err(f) if f.code == "unknown_intent" => return Err(f),
+                                Err(f) => tick_err = Some(f),
+                                Ok(r) => {
+                                    failed = 0;
+                                    last_at = Some(r.at);
+                                    let b = first.get_or_insert_with(|| r.clone());
+                                    if let Some(v) = reason(&r, b, &before) {
+                                        return Ok(v);
+                                    }
+                                    before = r.idle;
+                                    last_idle_at = Some(now);
+                                }
+                            }
+                        } else {
+                            failed = 0;
+                        }
+                    }
+                    Ok((None, _)) => {
+                        head_seq_supported = false;
+                    }
+                }
             }
         }
+
+        if !head_seq_supported && tick_err.is_none() {
+            match reading_with_idle(s, store, intent, remote, check_idle) {
+                Err(f) if f.code == "unknown_intent" => return Err(f),
+                Err(f) => tick_err = Some(f),
+                Ok(r) => {
+                    failed = 0;
+                    last_at = Some(r.at);
+                    let b = first.get_or_insert_with(|| r.clone());
+                    if let Some(v) = reason(&r, b, &before) {
+                        return Ok(v);
+                    }
+                    if check_idle {
+                        before = r.idle;
+                        last_idle_at = Some(now);
+                    }
+                }
+            }
+        }
+
+        if let Some(f) = tick_err {
+            if f.code == "unknown_intent" || failed == 2 {
+                return Err(f);
+            }
+            failed += 1;
+            last = Some(f);
+        }
+
         if s.now().duration_since(began) >= Duration::from_secs(timeout) {
             let last = || last.unwrap_or_else(|| error("store_answer_unreadable", "now"));
             return last_at
                 .map(|at| answer("timeout", None, None, at))
                 .ok_or_else(last);
         }
-        s.pause(Duration::from_secs(30));
+        s.pause(Duration::from_secs(POLL_SECS));
     }
 }
 
@@ -2341,7 +2510,7 @@ pub fn text_of(call: &Call, v: &Value) -> String {
     match call {
         Call::Indicators(_) => indicators_text(v),
         Call::Overview => overview_text(v),
-        Call::Wait(..) => format!("{v}\n"),
+        Call::Wait(..) | Call::WaitSinceSeq(..) => format!("{v}\n"),
         Call::Brief(_) | Call::Open(_) => {
             let lines = v["brief"].as_array().into_iter().flatten();
             lines.map(|l| format!("{}\n", text(l))).collect()
@@ -2395,7 +2564,7 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
     });
     let waiting = configured
         .as_ref()
-        .is_ok_and(|(a, _)| matches!(a.call, Call::Wait(..)));
+        .is_ok_and(|(a, _)| matches!(a.call, Call::Wait(..) | Call::WaitSinceSeq(..)));
     let result = configured.and_then(|(a, remote)| {
         let v = execute_with(&mut Host, a.store.as_deref(), &a.call, remote)?;
         Ok(

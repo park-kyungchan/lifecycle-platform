@@ -41,3 +41,7 @@ commands over archived source retain their historical names.
 ## Export
 
 - R34: With `--sql-store`, `log` takes the optional boolean member `export`: `export: true` is refused `export_forbidden_on_log` at `/export` after the request is parsed and before any other check (`read-sql.md` R44), since a row's `parameters` are the raw words of a call that no property mark covers; `export: false` or no member answers as before.
+
+## Head sequence
+
+- R35: With `--sql-store`, `log` takes the optional boolean member `head_seq` (default false; `head_seq: true` with `outcome: "refused"` is refused `invalid_request` at `/head_seq`). When `head_seq` is false or absent, `result` omits `head_seq`. When `head_seq` is true on applied rows, `result.head_seq` is the maximum `last_applied_seq()` (0 when no action has applied yet) across all queried domain snapshots if and only if the calling role's applying grants (`GrantView::for_role`, never the read-expanded `for_read`) hold full domain log visibility for every queried domain: 100% of that domain's action types, 100% of its object-read types plus every object type targeted by its action rules (including cross-domain edit targets), and 100% of its functions when role-checked; otherwise `result.head_seq` is `null`.

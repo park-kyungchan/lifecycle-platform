@@ -1806,5 +1806,259 @@ fn help_lists_sql_store_for_aggregate_and_log() {
             json!(["--sql-store", "--door-assertion-fd"]),
             "{help}"
         );
+        if command == "log" {
+            let fields = help["commands"][0]["fields"].as_str().unwrap();
+            assert!(fields.contains("head_seq?: bool"), "{fields}");
+        }
     }
+}
+
+#[test]
+fn log_head_seq_is_gated_on_full_applying_domain_visibility() {
+    // spec: specs/ont/log.md#R35
+    // Child-process role runner so `ONT_ROLE` is never mutated in the parent process.
+    const ROOT_ENV: &str = "ONT_HEAD_SEQ_TEST_ROOT";
+    const STEP_ENV: &str = "ONT_HEAD_SEQ_TEST_STEP";
+    if let (Ok(root_str), Ok(step)) = (std::env::var(ROOT_ENV), std::env::var(STEP_ENV)) {
+        let dir = PathBuf::from(root_str).join("sql");
+        match step.as_str() {
+            "lead_empty" => {
+                let (ans, code) = sql_log(
+                    &dir,
+                    &json!({"outcome": "applied", "limit": 1, "head_seq": true}),
+                );
+                assert_eq!(code, 0, "{ans}");
+                assert_eq!(ans["result"]["head_seq"], json!(0), "{ans}");
+            }
+            "lead_after_apply" => {
+                let (ans, code) = sql_log(
+                    &dir,
+                    &json!({"outcome": "applied", "limit": 1, "head_seq": true}),
+                );
+                assert_eq!(code, 0, "{ans}");
+                assert_eq!(ans["result"]["head_seq"], json!(2), "{ans}");
+                // When head_seq is absent or false, the key is omitted.
+                let (omitted, code) = sql_log(&dir, &json!({"outcome": "applied", "limit": 1}));
+                assert_eq!(code, 0, "{omitted}");
+                assert!(omitted["result"].get("head_seq").is_none(), "{omitted}");
+                let (false_ans, code) = sql_log(
+                    &dir,
+                    &json!({"outcome": "applied", "limit": 1, "head_seq": false}),
+                );
+                assert_eq!(code, 0, "{false_ans}");
+                assert!(false_ans["result"].get("head_seq").is_none(), "{false_ans}");
+                // Refused outcome + head_seq: true is refused.
+                let (ref_ans, code) =
+                    sql_log(&dir, &json!({"outcome": "refused", "head_seq": true}));
+                assert_eq!(code, 2, "{ref_ans}");
+                refused(&ref_ans, "invalid_request", "/head_seq");
+            }
+            "restricted_null" => {
+                let (ans, code) = sql_log(
+                    &dir,
+                    &json!({"outcome": "applied", "limit": 1, "head_seq": true}),
+                );
+                assert_eq!(code, 0, "{ans}");
+                assert!(ans["result"].get("head_seq").is_some(), "{ans}");
+                assert!(
+                    ans["result"]["head_seq"].is_null(),
+                    "restricted role must get null head_seq: {ans}"
+                );
+            }
+            other => panic!("unexpected step {other}"),
+        }
+        return;
+    }
+
+    let root = temp_root("head-seq");
+    let dir = root.join("sql");
+    std::fs::create_dir(&dir).unwrap();
+
+    // Two domains: `base` (object type `ref_item`) and `work` (cross-domain edit ref to `ref_item`
+    // via `modify_object`? No, cross-domain read ref via `set_reference` or domain object types +
+    // role-checked actions + functions).
+    let base_schema = json!({
+        "format": "ontology-schema/v1",
+        "domain": "base",
+        "version": 1,
+        "namespace": {"instance": "test", "account": "base"},
+        "object_types": {
+            "ref_item": {
+                "owner": "ontology",
+                "primary_key": {"from": "$action_id"},
+                "properties": {
+                    "label": {"type": "string", "required": true}
+                }
+            }
+        },
+        "action_types": {
+            "create_ref_item": {
+                "parameters": {
+                    "label": {"type": "string", "required": true}
+                },
+                "rules": [{
+                    "create_object": "ref_item",
+                    "set": {"label": "$label"}
+                }]
+            }
+        },
+        "grants": [
+            {"principal": "agent", "role": "lead", "scope": {}, "read": ["ref_item"], "actions": ["create_ref_item"]},
+            {"principal": "agent", "role": "watch", "scope": {}, "read": ["ref_item"], "actions": []},
+            {"principal": "agent", "role": "no_fn", "scope": {}, "read": ["ref_item"], "actions": ["create_ref_item"]},
+            {"principal": "agent", "role": "no_read", "scope": {}, "read": ["ref_item"], "actions": ["create_ref_item"]},
+            {"principal": "agent", "role": "no_xref", "scope": {}, "read": [], "actions": ["create_ref_item"]}
+        ]
+    });
+    let work_schema = json!({
+        "format": "ontology-schema/v1",
+        "domain": "work",
+        "version": 1,
+        "namespace": {"instance": "test", "account": "work"},
+        "object_types": {
+            "task": {
+                "owner": "ontology",
+                "primary_key": {"from": "$action_id"},
+                "properties": {
+                    "title": {"type": "string", "required": true}
+                }
+            },
+            "secret_note": {
+                "owner": "ontology",
+                "primary_key": {"from": "$action_id"},
+                "properties": {
+                    "body": {"type": "string", "required": true}
+                }
+            }
+        },
+        "action_types": {
+            "create_task": {
+                "parameters": {
+                    "title": {"type": "string", "required": true}
+                },
+                "rules": [{
+                    "create_object": "task",
+                    "set": {"title": "$title"}
+                }]
+            },
+            "create_note": {
+                "parameters": {
+                    "body": {"type": "string", "required": true}
+                },
+                "rules": [{
+                    "create_object": "secret_note",
+                    "set": {"body": "$body"}
+                }]
+            }
+        },
+        "functions": {
+            "f_one": {
+                "kind": "sql",
+                "parameters": {},
+                "returns": "integer",
+                "sql": "SELECT count(*) FROM object_task",
+                "answer_bytes": 64
+            }
+        },
+        "grants": [
+            {"principal": "agent", "scope": {}, "read": [], "actions": [], "functions": []},
+            {"principal": "agent", "role": "lead", "scope": {}, "read": ["task", "secret_note"], "actions": ["create_task", "create_note"], "functions": ["f_one"]},
+            {"principal": "agent", "role": "watch", "scope": {}, "read": ["task", "secret_note"], "actions": ["create_task"], "functions": ["f_one"]},
+            {"principal": "agent", "role": "no_fn", "scope": {}, "read": ["task", "secret_note"], "actions": ["create_task", "create_note"], "functions": []},
+            {"principal": "agent", "role": "no_read", "scope": {}, "read": ["task"], "actions": ["create_task", "create_note"], "functions": ["f_one"]},
+            {"principal": "agent", "role": "no_xref", "scope": {}, "read": ["task", "secret_note"], "actions": ["create_task", "create_note"], "functions": ["f_one"]}
+        ]
+    });
+
+    let mut sql = ont_sql::Store::open(&dir).unwrap();
+    for s in [&base_schema, &work_schema] {
+        sql.install_schema(
+            &serde_json::to_vec(s).unwrap(),
+            &ont_sql::Install {
+                installed_at: 1,
+                ..ont_sql::Install::default()
+            },
+        )
+        .unwrap();
+    }
+    drop(sql);
+    let uid_text = std::fs::read_to_string("/proc/self/status").unwrap();
+    let uid = uid_text
+        .lines()
+        .find(|l| l.starts_with("Uid:"))
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .to_string();
+    let roles_json = json!({
+        "principals": {
+            format!("uid:{uid}"): ["lead", "watch", "no_fn", "no_read", "no_xref"],
+            "uid:0": ["lead", "watch", "no_fn", "no_read", "no_xref"]
+        }
+    });
+    std::fs::write(
+        dir.join("roles.json"),
+        serde_json::to_vec(&roles_json).unwrap(),
+    )
+    .unwrap();
+
+    let rerun = |step: &str, role: &str| {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "log_head_seq_is_gated_on_full_applying_domain_visibility",
+                "--nocapture",
+                "--test-threads",
+                "1",
+            ])
+            .env(ROOT_ENV, &root)
+            .env(STEP_ENV, step)
+            .env("ONT_ROLE", role)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success() && stdout.contains("test result: ok. 1 passed;"),
+            "step={step} role={role}\nstdout={stdout}\nstderr={stderr}"
+        );
+    };
+
+    // Empty store: lead sees head_seq = 0; restricted roles see null.
+    rerun("lead_empty", "lead");
+    rerun("restricted_null", "watch");
+
+    // Apply two actions in `work`.
+    for (k, req_id) in [("t1", "r1"), ("t2", "r2")] {
+        let req = json!({
+            "action_type": "create_task",
+            "role": "lead",
+            "request_id": req_id,
+            "parameters": {"title": k}
+        });
+        let args = vec![
+            "--sql-store".into(),
+            dir.display().to_string(),
+            "--now".into(),
+            NOW.to_string(),
+            "action".into(),
+            "apply".into(),
+        ];
+        let (ans, code) = outcome(&args, req.to_string().as_bytes());
+        assert_eq!(code, 0, "{ans}");
+    }
+
+    // Lead has 100% actions, 100% read types, 100% functions across both domains -> head_seq = 2.
+    rerun("lead_after_apply", "lead");
+    // Watch has partial applying actions (1/2) despite for_read() expanding actions -> null.
+    rerun("restricted_null", "watch");
+    // Missing function grant -> null.
+    rerun("restricted_null", "no_fn");
+    // Missing object read type -> null.
+    rerun("restricted_null", "no_read");
+    // Missing read type in second domain -> null.
+    rerun("restricted_null", "no_xref");
+
+    let _ = std::fs::remove_dir_all(&root);
 }
