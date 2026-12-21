@@ -7121,3 +7121,573 @@ fn fx6_ready_refuses_blank_and_whitespace_none_use_on_objective_draft() {
     assert_eq!(v_none["outcome"], "applied", "{v_none}");
     assert_eq!(f.unit("u-obj-noneuse")["state"], "ready");
 }
+
+fn unit_class_for(write_set: &Value) -> &'static str {
+    let protected = write_set
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .any(|p| {
+            let first = p.split('/').next().unwrap_or(p);
+            matches!(first, "ci" | "host" | "deploy")
+        });
+    if protected { "contract" } else { "plain" }
+}
+
+fn ready_with_write_set(f: &mut F, key: &str, write_set: Value) -> Result<String, Box<Refusal>> {
+    yes(
+        f,
+        &["add"],
+        with(
+            added(key),
+            json!({
+                "class": unit_class_for(&write_set),
+                "repository": "invented/widgets",
+                "acceptance": [{"check": "true", "kind": "invariant"}],
+                "write_set": write_set,
+            }),
+        ),
+    );
+    ready(f, key)
+}
+
+fn assert_coupled_refusal(
+    err: Box<Refusal>,
+    key: &str,
+    want_missing: &[&str],
+    want_rules: &[&str],
+    f: &F,
+) {
+    assert_eq!(err.code, "write_set_missing_coupled_file", "{err:?}");
+    assert_eq!(err.field, "write_set", "{err:?}");
+    assert_eq!(err.after, None, "{err:?}");
+    assert_eq!(
+        err.detail,
+        json!({"missing": want_missing, "rules": want_rules}),
+        "{err:?}"
+    );
+    assert!(
+        !f.applies()
+            .iter()
+            .any(|a| a["action_type"] == "ready_unit"
+                && a["parameters"]["unit"]["native_key"] == key),
+        "must not apply ready_unit for {key} on coupling refusal"
+    );
+}
+
+#[test]
+fn closed_set_couplings_test_shards_exact_and_glob() {
+    let r = Repo::new(&[
+        ("ci/test-shards.json", "{}\n"),
+        ("crates/ap/tests/unit_object.rs", "fn main() {}\n"),
+    ]);
+    let mut f = F::new();
+    f.policy = Some(r.policy.clone());
+
+    // Exact existing test file passes without ci/test-shards.json.
+    let v: Value = serde_json::from_str(
+        &ready_with_write_set(
+            &mut f,
+            "ts-existing",
+            json!(["crates/ap/tests/unit_object.rs"]),
+        )
+        .expect("existing exact test file must pass"),
+    )
+    .unwrap();
+    assert_eq!(v["outcome"], "applied");
+
+    // Exact new nested file (not direct .rs child) passes without ci/test-shards.json.
+    let v: Value = serde_json::from_str(
+        &ready_with_write_set(
+            &mut f,
+            "ts-nested",
+            json!(["crates/ap/tests/helpers/util.rs"]),
+        )
+        .expect("nested test helper must pass"),
+    )
+    .unwrap();
+    assert_eq!(v["outcome"], "applied");
+
+    // Exact new direct .rs child (including dot-stem `.rs`) rejected without ci/test-shards.json.
+    for (key, path) in [
+        ("ts-new-bad", "crates/ap/tests/new_suite.rs"),
+        ("ts-dot-bad", "crates/ap/tests/.rs"),
+    ] {
+        let err = ready_with_write_set(&mut f, key, json!([path])).unwrap_err();
+        assert_coupled_refusal(
+            err,
+            key,
+            &["ci/test-shards.json"],
+            &["test_shards_coupling"],
+            &f,
+        );
+    }
+
+    // Exact new direct .rs child admitted with exact manifest or glob covering it.
+    for (key, ws) in [
+        (
+            "ts-new-exact",
+            json!(["crates/ap/tests/new_suite.rs", "ci/test-shards.json"]),
+        ),
+        (
+            "ts-dot-exact",
+            json!(["crates/ap/tests/.rs", "ci/test-shards.json"]),
+        ),
+        (
+            "ts-new-glob",
+            json!(["crates/ap/tests/new_suite.rs", "ci/**"]),
+        ),
+    ] {
+        let v: Value =
+            serde_json::from_str(&ready_with_write_set(&mut f, key, ws).unwrap()).unwrap();
+        assert_eq!(v["outcome"], "applied", "{key}");
+    }
+
+    // Broad globs intersecting crates/ap/tests/** rejected without manifest, admitted with it.
+    for (key, ws) in [
+        ("ts-glob-tests", json!(["crates/ap/tests/**"])),
+        ("ts-glob-ap", json!(["crates/ap/**"])),
+    ] {
+        let err = ready_with_write_set(&mut f, key, ws).unwrap_err();
+        assert_coupled_refusal(
+            err,
+            key,
+            &["ci/test-shards.json"],
+            &["test_shards_coupling"],
+            &f,
+        );
+    }
+    let v: Value = serde_json::from_str(
+        &ready_with_write_set(
+            &mut f,
+            "ts-glob-ok",
+            json!(["crates/ap/tests/**", "ci/test-shards.json"]),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(v["outcome"], "applied");
+}
+
+#[test]
+fn closed_set_couplings_host_artifacts_and_readme_exemption() {
+    let inventory = json!([
+        {
+            "source": "/etc/ssh/sshd_config.d/90-tailscale-only.conf",
+            "destination": "deployments/ssh/90-tailscale-only.conf",
+            "sha256": "0".repeat(64),
+        },
+        {
+            "source": "/etc/custom.conf",
+            "destination": "etc/custom.conf",
+            "sha256": "1".repeat(64),
+        },
+    ]);
+    let r = Repo::new(&[
+        (
+            "host/deployments/host-artifacts.json",
+            &inventory.to_string(),
+        ),
+        ("host/deployments/ssh/90-tailscale-only.conf", "cfg\n"),
+        ("host/deployments/ssh/README.md", "# ssh\n"),
+        ("host/deployments/ssh/existing-unlisted.conf", "old\n"),
+        ("host/etc/custom.conf", "custom\n"),
+    ]);
+    let mut f = F::new();
+    f.policy = Some(r.policy.clone());
+
+    // Listed host/<dest> paths require host-artifacts.json.
+    for (key, path) in [
+        (
+            "ha-listed-deploy",
+            "host/deployments/ssh/90-tailscale-only.conf",
+        ),
+        ("ha-listed-etc", "host/etc/custom.conf"),
+    ] {
+        let err = ready_with_write_set(&mut f, key, json!([path])).unwrap_err();
+        assert_coupled_refusal(
+            err,
+            key,
+            &["host/deployments/host-artifacts.json"],
+            &["host_artifacts_coupling"],
+            &f,
+        );
+    }
+
+    // Exact new non-README file under host/deployments/ requires host-artifacts.json.
+    let err = ready_with_write_set(
+        &mut f,
+        "ha-new-bad",
+        json!(["host/deployments/ssh/new.conf"]),
+    )
+    .unwrap_err();
+    assert_coupled_refusal(
+        err,
+        "ha-new-bad",
+        &["host/deployments/host-artifacts.json"],
+        &["host_artifacts_coupling"],
+        &f,
+    );
+
+    // Broad glob intersecting host/deployments/** requires host-artifacts.json when not covered.
+    let err = ready_with_write_set(&mut f, "ha-glob-bad", json!(["host/deployments/ssh/**"]))
+        .unwrap_err();
+    assert_coupled_refusal(
+        err,
+        "ha-glob-bad",
+        &["host/deployments/host-artifacts.json"],
+        &["host_artifacts_coupling"],
+        &f,
+    );
+
+    // Exemptions and admitted forms: README.md (existing and new), existing unlisted, host/etc/**,
+    // host/deployments/** (covers inventory), and explicit inventory pairing.
+    for (key, ws) in [
+        (
+            "ha-readme-existing",
+            json!(["host/deployments/ssh/README.md"]),
+        ),
+        (
+            "ha-readme-new",
+            json!(["host/deployments/new-dir/README.md"]),
+        ),
+        (
+            "ha-existing-unlisted",
+            json!(["host/deployments/ssh/existing-unlisted.conf"]),
+        ),
+        ("ha-etc-glob", json!(["host/etc/**"])),
+        ("ha-glob-self", json!(["host/deployments/**"])),
+        (
+            "ha-new-ok",
+            json!([
+                "host/deployments/ssh/new.conf",
+                "host/deployments/host-artifacts.json"
+            ]),
+        ),
+    ] {
+        let v: Value =
+            serde_json::from_str(&ready_with_write_set(&mut f, key, ws).unwrap()).unwrap();
+        assert_eq!(v["outcome"], "applied", "{key}");
+    }
+}
+
+#[test]
+fn closed_set_couplings_roles_service_and_timer() {
+    let r = Repo::new(&[
+        ("deploy/README.md", "# deploy\n"),
+        ("deploy/roles.json", "{}\n"),
+        ("deploy/existing.service", "[Unit]\n"),
+        ("deploy/existing.timer", "[Timer]\n"),
+        ("crates/ap/tests/roles.rs", "fn main() {}\n"),
+    ]);
+    let mut f = F::new();
+    f.policy = Some(r.policy.clone());
+
+    // deploy/roles.json requires crates/ap/tests/roles.rs (not deploy/README.md).
+    let err =
+        ready_with_write_set(&mut f, "rs-roles-bad", json!(["deploy/roles.json"])).unwrap_err();
+    assert_coupled_refusal(
+        err,
+        "rs-roles-bad",
+        &["crates/ap/tests/roles.rs"],
+        &["roles_service_coupling"],
+        &f,
+    );
+
+    // New deploy/*.service (including dot-stem `.service`) requires both roles.rs and deploy/README.md.
+    for (key, path) in [
+        ("rs-svc-bad", "deploy/new.service"),
+        ("rs-dot-svc-bad", "deploy/.service"),
+    ] {
+        let err = ready_with_write_set(&mut f, key, json!([path])).unwrap_err();
+        assert_coupled_refusal(
+            err,
+            key,
+            &["crates/ap/tests/roles.rs", "deploy/README.md"],
+            &["roles_service_coupling"],
+            &f,
+        );
+    }
+    let err = ready_with_write_set(
+        &mut f,
+        "rs-svc-partial",
+        json!(["deploy/new.service", "deploy/README.md"]),
+    )
+    .unwrap_err();
+    assert_coupled_refusal(
+        err,
+        "rs-svc-partial",
+        &["crates/ap/tests/roles.rs"],
+        &["roles_service_coupling"],
+        &f,
+    );
+
+    // Standalone new deploy/*.timer (including dot-stem `.timer`) requires deploy/README.md ONLY (not roles.rs).
+    for (key, path) in [
+        ("rs-timer-bad", "deploy/new.timer"),
+        ("rs-dot-timer-bad", "deploy/.timer"),
+    ] {
+        let err = ready_with_write_set(&mut f, key, json!([path])).unwrap_err();
+        assert_coupled_refusal(
+            err,
+            key,
+            &["deploy/README.md"],
+            &["roles_service_coupling"],
+            &f,
+        );
+    }
+
+    // Broad globs intersecting deploy/**.
+    let err =
+        ready_with_write_set(&mut f, "rs-glob-hooks", json!(["deploy/hooks/**"])).unwrap_err();
+    assert_coupled_refusal(
+        err,
+        "rs-glob-hooks",
+        &["crates/ap/tests/roles.rs", "deploy/README.md"],
+        &["roles_service_coupling"],
+        &f,
+    );
+    let err = ready_with_write_set(&mut f, "rs-glob-deploy", json!(["deploy/**"])).unwrap_err();
+    assert_coupled_refusal(
+        err,
+        "rs-glob-deploy",
+        &["crates/ap/tests/roles.rs"],
+        &["roles_service_coupling"],
+        &f,
+    );
+
+    // Admitted cases.
+    for (key, ws) in [
+        (
+            "rs-roles-ok",
+            json!(["deploy/roles.json", "crates/ap/tests/roles.rs"]),
+        ),
+        (
+            "rs-svc-ok",
+            json!([
+                "deploy/new.service",
+                "deploy/README.md",
+                "crates/ap/tests/roles.rs"
+            ]),
+        ),
+        (
+            "rs-dot-svc-ok",
+            json!([
+                "deploy/.service",
+                "deploy/README.md",
+                "crates/ap/tests/roles.rs"
+            ]),
+        ),
+        ("rs-svc-existing", json!(["deploy/existing.service"])),
+        (
+            "rs-timer-ok",
+            json!(["deploy/new.timer", "deploy/README.md"]),
+        ),
+        (
+            "rs-dot-timer-ok",
+            json!(["deploy/.timer", "deploy/README.md"]),
+        ),
+        ("rs-timer-existing", json!(["deploy/existing.timer"])),
+        (
+            "rs-glob-deploy-ok",
+            json!(["deploy/**", "crates/ap/tests/roles.rs"]),
+        ),
+    ] {
+        let v: Value =
+            serde_json::from_str(&ready_with_write_set(&mut f, key, ws).unwrap()).unwrap();
+        assert_eq!(v["outcome"], "applied", "{key}");
+    }
+}
+
+#[test]
+fn closed_set_couplings_multi_rule_and_repo_without_manifests() {
+    let r = Repo::new(&[
+        ("ci/test-shards.json", "{}\n"),
+        ("host/deployments/host-artifacts.json", "[]\n"),
+        ("deploy/README.md", "# deploy\n"),
+        ("crates/ap/tests/roles.rs", "fn main() {}\n"),
+    ]);
+    let mut f = F::new();
+    f.policy = Some(r.policy.clone());
+
+    let err = ready_with_write_set(
+        &mut f,
+        "multi-bad",
+        json!([
+            "crates/ap/tests/new_suite.rs",
+            "host/deployments/ssh/new.conf",
+            "deploy/new.service",
+            "deploy/new.timer",
+        ]),
+    )
+    .unwrap_err();
+    assert_coupled_refusal(
+        err,
+        "multi-bad",
+        &[
+            "ci/test-shards.json",
+            "crates/ap/tests/roles.rs",
+            "deploy/README.md",
+            "host/deployments/host-artifacts.json",
+        ],
+        &[
+            "host_artifacts_coupling",
+            "roles_service_coupling",
+            "test_shards_coupling",
+        ],
+        &f,
+    );
+
+    // Repository without any coupled manifests passes with zero false positives.
+    let empty_repo = Repo::new(&[("README.md", "# empty\n")]);
+    let mut ef = F::new();
+    ef.policy = Some(empty_repo.policy.clone());
+    for (key, ws) in [
+        ("empty-test-new", json!(["crates/ap/tests/new_suite.rs"])),
+        ("empty-test-glob", json!(["crates/ap/tests/**"])),
+        ("empty-host-new", json!(["host/deployments/ssh/new.conf"])),
+        ("empty-roles", json!(["deploy/roles.json"])),
+        ("empty-service", json!(["deploy/new.service"])),
+        ("empty-timer", json!(["deploy/new.timer"])),
+        ("empty-deploy-glob", json!(["deploy/hooks/**"])),
+    ] {
+        let v: Value =
+            serde_json::from_str(&ready_with_write_set(&mut ef, key, ws).unwrap()).unwrap();
+        assert_eq!(v["outcome"], "applied", "{key}");
+    }
+}
+
+#[test]
+fn closed_set_couplings_base_read_failed_on_git_and_parse_errors() {
+    struct GitFail<'a> {
+        inner: &'a mut F,
+        step: &'static str,
+        mode: &'static str,
+    }
+    impl System for GitFail<'_> {
+        fn call(&mut self, program: &str, args: &[String], input: &Value, ms: u64) -> Answer {
+            if program == "git" && args.iter().any(|a| a == self.step) {
+                return match self.mode {
+                    "err" => Err(Failure {
+                        code: "process_failed",
+                        field: "git".into(),
+                        detail: Value::Null,
+                    }),
+                    "exit" => Ok(Reply {
+                        success: false,
+                        exit: Some(128),
+                        bytes: b"fatal: bad object".to_vec(),
+                        stdout: vec![],
+                    }),
+                    "utf8" => Ok(Reply {
+                        success: true,
+                        exit: Some(0),
+                        bytes: vec![0xff, 0xfe],
+                        stdout: vec![0xff, 0xfe],
+                    }),
+                    other => panic!("unexpected mode {other}"),
+                };
+            }
+            self.inner.call(program, args, input, ms)
+        }
+        fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
+            self.inner.read(path)
+        }
+        fn units(&self) -> bool {
+            self.inner.units()
+        }
+        fn policy_file(&self) -> Option<PathBuf> {
+            self.inner.policy_file()
+        }
+        fn environment(&self) -> Vec<(String, String)> {
+            self.inner.environment()
+        }
+    }
+
+    let r = Repo::new(&[
+        ("ci/test-shards.json", "{}\n"),
+        ("host/deployments/host-artifacts.json", "[]\n"),
+    ]);
+    let mut f = F::new();
+    f.policy = Some(r.policy.clone());
+
+    for (key, step, mode, ws) in [
+        (
+            "bf-ls-err",
+            "ls-tree",
+            "err",
+            json!(["crates/ap/tests/new_suite.rs"]),
+        ),
+        (
+            "bf-ls-exit",
+            "ls-tree",
+            "exit",
+            json!(["crates/ap/tests/new_suite.rs"]),
+        ),
+        (
+            "bf-ls-utf8",
+            "ls-tree",
+            "utf8",
+            json!(["crates/ap/tests/new_suite.rs"]),
+        ),
+        (
+            "bf-cat-err",
+            "cat-file",
+            "err",
+            json!(["host/deployments/ssh/new.conf"]),
+        ),
+        (
+            "bf-cat-utf8",
+            "cat-file",
+            "utf8",
+            json!(["host/deployments/ssh/new.conf"]),
+        ),
+    ] {
+        yes(
+            &mut f,
+            &["add"],
+            with(
+                added(key),
+                json!({
+                    "class": unit_class_for(&ws),
+                    "repository": "invented/widgets",
+                    "acceptance": [{"check": "true", "kind": "invariant"}],
+                    "write_set": ws,
+                }),
+            ),
+        );
+        let mut wf = GitFail {
+            inner: &mut f,
+            step,
+            mode,
+        };
+        let req = with(writer(&format!("r-{key}")), json!({"unit": key}));
+        let parsed = arguments(&[
+            "ready".into(),
+            "--store".into(),
+            "/scratch/store.sqlite".into(),
+        ])
+        .unwrap();
+        let err = execute(&mut wf, &parsed, &req).unwrap_err();
+        assert_eq!(err.code, "base_read_failed", "{key}: {err:?}");
+        assert_eq!(err.field, "clone", "{key}: {err:?}");
+        assert_eq!(err.after, None, "{key}: {err:?}");
+    }
+
+    // Malformed host-artifacts.json fails closed with base_read_failed.
+    for (idx, bad_json) in ["not json", "{}", r#"[{"source":"/etc/a"}]"#]
+        .into_iter()
+        .enumerate()
+    {
+        let br = Repo::new(&[("host/deployments/host-artifacts.json", bad_json)]);
+        let mut bf = F::new();
+        bf.policy = Some(br.policy.clone());
+        let key = format!("bf-json-{idx}");
+        let err = ready_with_write_set(&mut bf, &key, json!(["host/deployments/ssh/new.conf"]))
+            .unwrap_err();
+        assert_eq!(err.code, "base_read_failed", "{bad_json}: {err:?}");
+        assert_eq!(err.field, "clone", "{bad_json}: {err:?}");
+        assert_eq!(err.after, None, "{bad_json}: {err:?}");
+    }
+}
