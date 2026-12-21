@@ -8349,6 +8349,70 @@ fn a_stale_or_bad_storage_line_makes_the_detector_unreadable() {
 }
 
 // spec: specs/ap/watch.md#R52
+// spec: specs/ap/watch.md#R7
+// spec: specs/ap/watch.md#R6
+#[test]
+fn telemetry_missing_keeps_open_findings_and_emits_root_free_critical() {
+    let mut f = F::quiet();
+    let heads = k("storage", "stage3 heads all_domains");
+    let root_crit = k("storage", "stage3 root_free_gib_critical /");
+    f.at(5);
+    let initial = storage_line(
+        f.now() - 60,
+        &json!([{"metric": "heads", "target": "all_domains", "value": 55_000, "threshold": 50_000}]),
+    );
+    put_storage(&mut f, STORAGE_CHECK, &[initial]);
+    let v = f.pass();
+    assert_eq!(v["opened"], json!([heads.clone()]), "{v}");
+    // Verify obsolete Cloud SQL wording is gone.
+    let summary = f.finding(&heads)["summary"].as_str().unwrap();
+    assert!(!summary.contains("plan the move to Cloud SQL"), "{summary}");
+
+    // MF-11 composite fixture: telemetry_missing (< 20 p95 samples) + root_free_gib_critical (< 15.0 GiB).
+    f.at(10);
+    let composite = json!({
+        "at": utc(f.now() - 60),
+        "status": "warn",
+        "stage3_triggers": [
+            {"metric": "root_free_gib_critical", "target": "/", "value": 12.4, "threshold": 15.0}
+        ],
+        "unknown_metrics": [
+            {
+                "metric": "latency_p95",
+                "target": "query",
+                "status": "unknown",
+                "reason": "telemetry_missing",
+                "samples": 5,
+                "min_samples": 20
+            }
+        ],
+        "measurement_failed": []
+    })
+    .to_string();
+    put_storage(&mut f, STORAGE_CHECK, &[composite]);
+    let v1 = f.pass();
+    assert_eq!(
+        v1["detectors"]["storage"],
+        json!({"state": "ok", "signals": 1})
+    );
+    // Active [act] signal MUST still be emitted and opened on the first pass.
+    assert_eq!(v1["opened"], json!([root_crit.clone()]), "{v1}");
+    assert_eq!(f.finding(&root_crit)["severity"], "act");
+    // Open finding MUST NOT be auto-closed on the first or second pass while unknown_metrics is non-empty.
+    assert_eq!(v1["closed"], json!([]), "{v1}");
+    assert_eq!(f.finding(&heads)["state"], "open");
+
+    let v2 = f.pass();
+    assert_eq!(
+        v2["detectors"]["storage"],
+        json!({"state": "ok", "signals": 1})
+    );
+    assert_eq!(v2["opened"], json!([]), "{v2}");
+    assert_eq!(v2["closed"], json!([]), "{v2}");
+    assert_eq!(f.finding(&heads)["state"], "open");
+}
+
+// spec: specs/ap/watch.md#R52
 #[test]
 fn the_storage_record_is_the_one_the_policys_measure_member_names() {
     let mut f = F::quiet();

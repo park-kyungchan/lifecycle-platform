@@ -314,6 +314,7 @@ class StorageCheckPgAndVectorsTest(unittest.TestCase):
                         "--store-dir", str(store_dir),
                         "--corpus-releases-dir", str(releases_dir),
                         "--ont", str(fake_ont),
+                        "--root-free-bytes", str(int(30.9 * 1024 * 1024 * 1024)),
                         "--fail-on-measurement-failure",
                     ],
                     self.base_env,
@@ -323,10 +324,121 @@ class StorageCheckPgAndVectorsTest(unittest.TestCase):
             self.assertEqual(data["backend"], "pg")
             self.assertEqual(data["status"], "warn")
             self.assertEqual(data["measurement_failed"], [])
-            self.assertEqual({t["metric"] for t in data["stage3_triggers"]}, {"heads", "db_mib"})
+            # Retired 500 MiB db_mib trigger must NOT fire by default on 520 MiB local PG17.
+            self.assertEqual({t["metric"] for t in data["stage3_triggers"]}, {"heads"})
+            self.assertEqual(data["root_free_gib"], 30.9)
             self.assertFalse(data["vectors"]["present"])
             self.assertEqual(data["vectors"]["reason"], "current_json_missing")
             self.assertIsNone(data["vectors"]["path"])
+
+    def test_520mib_pg17_with_free_root_has_zero_cloud_sql_alerts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store_dir = root / "ont"
+            store_dir.mkdir()
+            sock_dir = root / "pgsock"
+            sock_dir.mkdir()
+            releases_dir = root / "releases"
+            releases_dir.mkdir()
+            fake_ont = make_fake_ont(root / "ont-bin", describe_bytes=120_000)
+            (store_dir / "backend.json").write_text(
+                json.dumps(
+                    {
+                        "backend": "postgresql",
+                        "socket_dir": str(sock_dir),
+                        "port": 5432,
+                        "database": "work",
+                        "user": "ont_engine",
+                        "domains": [{"name": "work", "pg_schema": "work"}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            pg_row = [600 * 1024 * 1024, 520 * 1024 * 1024, 10_000, 9_000, 20_000, 5_000, 120]
+            with FakePgUnixServer(sock_dir, 5432, rows=[pg_row]):
+                proc = run_check(
+                    [
+                        "--store-dir", str(store_dir),
+                        "--corpus-releases-dir", str(releases_dir),
+                        "--ont", str(fake_ont),
+                        "--root-free-bytes", str(int(30.9 * 1024 * 1024 * 1024)),
+                        "--fail-on-measurement-failure",
+                    ],
+                    self.base_env,
+                )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            data = json.loads(proc.stdout)
+            self.assertEqual(data["status"], "ok")
+            self.assertEqual(data["stage3_triggers"], [])
+            self.assertEqual(data["measurement_failed"], [])
+            self.assertEqual(data["root_free_gib"], 30.9)
+            self.assertEqual(data["describe"]["describe_bytes"], 120_000)
+            self.assertEqual(data["latency_p95"]["reason"], "telemetry_missing")
+            self.assertEqual(data["unknown_metrics"][0]["metric"], "latency_p95")
+            self.assertEqual(data["unknown_metrics"][0]["reason"], "telemetry_missing")
+
+    def test_mf11_telemetry_missing_does_not_suppress_root_free_critical(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store_dir = root / "ont"
+            store_dir.mkdir()
+            releases_dir = root / "releases"
+            releases_dir.mkdir()
+            fake_ont = make_fake_ont(root / "ont-bin", describe_bytes=120_000)
+            samples_file = root / "latency.json"
+            samples_file.write_text(json.dumps({"samples_ms": [120, 180, 210, 190, 150]}), encoding="utf-8")
+            proc = run_check(
+                [
+                    "--store-dir", str(store_dir),
+                    "--corpus-releases-dir", str(releases_dir),
+                    "--ont", str(fake_ont),
+                    "--root-free-bytes", str(int(12.4 * 1024 * 1024 * 1024)),
+                    "--latency-samples-file", str(samples_file),
+                    "--fail-on-measurement-failure",
+                ],
+                self.base_env,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            data = json.loads(proc.stdout)
+            self.assertEqual(data["status"], "warn")
+            self.assertEqual(data["measurement_failed"], [])
+            self.assertEqual(
+                [t["metric"] for t in data["stage3_triggers"]],
+                ["root_free_gib_critical"],
+            )
+            self.assertEqual(data["latency_p95"]["status"], "unknown")
+            self.assertEqual(data["latency_p95"]["reason"], "telemetry_missing")
+            self.assertEqual(data["latency_p95"]["samples"], 5)
+            self.assertEqual(data["unknown_metrics"][0]["reason"], "telemetry_missing")
+
+    def test_latency_p95_triggers_when_enough_samples(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store_dir = root / "ont"
+            store_dir.mkdir()
+            releases_dir = root / "releases"
+            releases_dir.mkdir()
+            fake_ont = make_fake_ont(root / "ont-bin", describe_bytes=120_000)
+            samples_file = root / "latency.json"
+            samples = [100.0] * 18 + [550.0, 620.0]
+            samples_file.write_text(json.dumps(samples), encoding="utf-8")
+            proc = run_check(
+                [
+                    "--store-dir", str(store_dir),
+                    "--corpus-releases-dir", str(releases_dir),
+                    "--ont", str(fake_ont),
+                    "--root-free-bytes", str(int(30.9 * 1024 * 1024 * 1024)),
+                    "--latency-samples-file", str(samples_file),
+                ],
+                self.base_env,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            data = json.loads(proc.stdout)
+            self.assertEqual(data["status"], "warn")
+            self.assertEqual(data["unknown_metrics"], [])
+            self.assertEqual(data["latency_p95"]["status"], "breach")
+            self.assertEqual(data["latency_p95"]["p95_ms"], 550.0)
+            self.assertEqual([t["metric"] for t in data["stage3_triggers"]], ["latency_p95_ms"])
 
     def test_pg_errors_and_invalid_markers_report_measurement_failed_without_secrets(self):
         with tempfile.TemporaryDirectory() as tmp:
