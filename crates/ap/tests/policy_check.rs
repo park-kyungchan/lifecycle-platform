@@ -1300,7 +1300,7 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
     assert!(ap::unit::routing::judge(&r, &live, &large).is_ok());
     assert!(r.guarded.contains(&"engine/**".to_owned()));
     // Multi-provider quota_routing tiers (large, medium, review_large, review_medium), all efforts <= high.
-    assert_eq!(p["quota_routing"]["min_remaining_percent"], json!(15));
+    assert_eq!(p["quota_routing"]["min_remaining_percent"], json!(2));
     assert_eq!(
         p["quota_routing"]["tiers"],
         json!({

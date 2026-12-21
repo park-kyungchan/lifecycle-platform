@@ -616,7 +616,7 @@
     }
   },
   "quota_routing": {
-    "min_remaining_percent": 15,
+    "min_remaining_percent": 2,
     "capacity": {
       "/root/.agy-accounts/a": 20,
       "/root/.agy-accounts/b": 1,
