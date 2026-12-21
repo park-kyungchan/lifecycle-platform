@@ -6072,3 +6072,42 @@ fn r58_sql_brief_reports_service_health() {
     let err = execute(&mut f, None, &Call::SqlBrief).unwrap_err();
     assert_eq!(ap::store::code(&err), "not_granted");
 }
+
+// spec: specs/ap/status.md#R55
+#[test]
+fn sql_brief_marks_any_non_ok_or_silent_service_degraded() {
+    let svc = |name: &str, outcome: &str, silent: bool| {
+        json!({
+            "service": name,
+            "last_outcome": outcome,
+            "last_ended_at": "2026-12-20T00:10:00Z",
+            "last_ok_at": "2026-12-19T23:00:00Z",
+            "next_due_by": "2026-12-20T00:20:00Z",
+            "silent": silent,
+            "failed_reasons": "",
+            "repeated_failed_reasons": "",
+        })
+    };
+    let mut f = F::empty();
+    f.fns.insert("sql_work_brief".into(), json!([]));
+    f.fns.insert("sql_route_model".into(), json!([]));
+    f.fns.insert("sql_write_set_overlap".into(), json!([]));
+    f.fns.insert("sql_next_units".into(), json!([]));
+    f.fns.insert(
+        "sql_service_health".into(),
+        json!([
+            svc("ap-deliver.service", "stale", false),
+            svc("ap-watch.service", "ok", true),
+            svc("ap-merge.service", "ok", false),
+        ]),
+    );
+    let v = run(&mut f, &Call::SqlBrief);
+    assert_eq!(v["services_total"], 3);
+    assert_eq!(v["services_unhealthy"], 2);
+    let rows = v["services"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["service"], "ap-deliver.service");
+    assert_eq!(rows[0]["service_degraded"], true);
+    assert_eq!(rows[1]["service"], "ap-watch.service");
+    assert_eq!(rows[1]["service_degraded"], true);
+}

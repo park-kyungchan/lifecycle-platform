@@ -11204,6 +11204,23 @@ fn r80_pass_line_failed_spoke_followed_by_ok_spoke() {
         let v2 = fake_ont_script(&ec(2));
         std::fs::write(w.p("ont-bin/ont"), &v2).unwrap();
         plant_local_ont_installed(&mut w, &ec(2), 2);
+        let policy_path = w.t.join("policy.json");
+        std::fs::write(
+            &policy_path,
+            json!({
+                "hosts": {
+                    "pc": {
+                        "ssh": "apcheck@ap-checks",
+                        "work": "/home/apcheck/work/ap-checks",
+                        "busy_load": 1.0,
+                        "availability_class": "always_on"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        w.policy = Some(policy_path);
         w.pc = Some(pc_target(&w));
         w.pc_ssh = PcSsh::LocalExcept("apcheck@ap-checks".into());
         w.invocation = Some("inv-spokes-456".into());

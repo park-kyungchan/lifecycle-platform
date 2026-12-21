@@ -25,10 +25,12 @@
     "unit",
     "routing",
     "gate",
-    "deliver"
+    "deliver",
+    "deliver_spoke_availability"
   ],
   "check": [
     "check",
+    "check_host_switch_dedup",
     "watch",
     "door",
     "door_service",

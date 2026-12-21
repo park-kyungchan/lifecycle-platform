@@ -6413,7 +6413,11 @@ fn compute_rule_health(
 
 pub(crate) fn classify_owing_use_units(found: StoreObjects, cutoff: &str) -> OwingUseSummary {
     let truncated = found.len() >= LEVEL_READ_MAX;
-    let cutoff_epoch = parse_utc_stamp(cutoff);
+    let cutoff_epoch = parse_utc_stamp(cutoff).or_else(|| {
+        crate::check::parse_rfc3339_utc_secs(cutoff)
+            .filter(|s| s.is_finite() && *s >= 0.0)
+            .map(|s| s as u64)
+    });
     let mut typed = Vec::new();
     let mut manual = Vec::new();
     let mut manual_legacy = Vec::new();
@@ -6477,6 +6481,14 @@ fn read_owing_use_summary(
     sys: &mut impl System,
     store_dir: &Path,
 ) -> Result<OwingUseSummary, String> {
+    let policy = crate::work::policy(sys).ok().flatten();
+    let cutoff = policy
+        .as_ref()
+        .and_then(|p| p.get("owing_use"))
+        .and_then(|o| o.get("legacy_manual_cutoff"))
+        .and_then(Value::as_str)
+        .filter(|s| crate::check::parse_rfc3339_utc_secs(s).is_some())
+        .unwrap_or(DEFAULT_LEGACY_MANUAL_CUTOFF);
     let found = search_objects(
         sys,
         store_dir,
@@ -6487,10 +6499,7 @@ fn read_owing_use_summary(
         ]}),
         LEVEL_READ_MAX,
     )?;
-    Ok(classify_owing_use_units(
-        found,
-        DEFAULT_LEGACY_MANUAL_CUTOFF,
-    ))
+    Ok(classify_owing_use_units(found, cutoff))
 }
 
 /// The installed units owing a checked use (`specs/ap/orchestrate.md` R21): state `merged` or
@@ -10427,5 +10436,22 @@ mod w16_health_tests {
         assert_eq!(s.actionable_owing_use, 5);
         assert_eq!(s.total, 8);
         assert_eq!(s.manual_use_text_owing, 7);
+
+        // Custom RFC3339 offset cutoff (+09:00 == 2026-12-20T15:00:00Z).
+        let s_offset = classify_owing_use_units(
+            vec![
+                (
+                    "u-before".into(),
+                    mk_unit(&[("use", "manual"), ("merged_at", "2026-12-20T14:59:59Z")]),
+                ),
+                (
+                    "u-after".into(),
+                    mk_unit(&[("use", "manual"), ("merged_at", "2026-12-20T15:00:01Z")]),
+                ),
+            ],
+            "2026-12-21T00:00:00+09:00",
+        );
+        assert_eq!(s_offset.manual_legacy_grandfathered_units, vec!["u-before"]);
+        assert_eq!(s_offset.manual_post_cutoff_units, vec!["u-after"]);
     }
 }

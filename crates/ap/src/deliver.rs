@@ -6232,7 +6232,11 @@ fn format_pass_line(invocation: &str, mut members: Vec<PassMember>) -> String {
     line
 }
 
-fn collect_pass_members(rec: &Value, is_rollback: bool) -> Vec<PassMember> {
+fn collect_pass_members_with_verdicts(
+    rec: &Value,
+    is_rollback: bool,
+    spoke_verdicts: &HashMap<&'static str, (&'static str, String)>,
+) -> Vec<PassMember> {
     let mut members = Vec::new();
     let end = rec["end"].as_str().unwrap_or("unknown");
     let code = rec["code"].as_str().unwrap_or("");
@@ -6566,30 +6570,30 @@ fn collect_pass_members(rec: &Value, is_rollback: bool) -> Vec<PassMember> {
     for spoke in ["pc", "pc_stage", "cloud"] {
         if let Some(val) = rec.get(spoke) {
             if let Some(obj) = val.as_object() {
-                let res = obj
-                    .get("result")
-                    .and_then(Value::as_str)
-                    .unwrap_or("failed");
-                let scode = obj.get("code").and_then(Value::as_str).unwrap_or("");
-                let mr = match res {
-                    "installed" | "same" => "ok",
-                    "held" => "skipped",
-                    "suppressed" if scode == "attempt_exists" => "skipped",
-                    "unreachable" if spoke == "cloud" && scode == "cloud_unreachable" => {
-                        "expected_offline"
-                    }
-                    _ => "failed",
-                };
-                members.push(PassMember {
-                    member: format!("spoke:{spoke}"),
-                    member_result: mr,
-                    reason_code: if scode.is_empty() {
-                        res.to_owned()
-                    } else {
-                        scode.to_owned()
-                    },
-                    detail: String::new(),
-                });
+                if let Some((mr, rc)) = spoke_verdicts.get(spoke) {
+                    members.push(PassMember {
+                        member: format!("spoke:{spoke}"),
+                        member_result: mr,
+                        reason_code: rc.clone(),
+                        detail: String::new(),
+                    });
+                } else {
+                    let res = obj
+                        .get("result")
+                        .and_then(Value::as_str)
+                        .unwrap_or("failed");
+                    let scode = obj.get("code").and_then(Value::as_str).unwrap_or("");
+                    let (class, slo_hours) = default_spoke_policy(spoke);
+                    let mut entry = SpokeStateEntry::default();
+                    let (mr, rc) =
+                        evaluate_spoke_pass(res, scode, class, slo_hours, &mut entry, 0, "");
+                    members.push(PassMember {
+                        member: format!("spoke:{spoke}"),
+                        member_result: mr,
+                        reason_code: rc,
+                        detail: String::new(),
+                    });
+                }
             } else {
                 members.push(PassMember {
                     member: format!("spoke:{spoke}"),
@@ -6604,9 +6608,299 @@ fn collect_pass_members(rec: &Value, is_rollback: bool) -> Vec<PassMember> {
     members
 }
 
+/// Durable per-spoke availability tracking persisted atomically at `<state>/spoke-state.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SpokeStateEntry {
+    pub offline_since_epoch: Option<u64>,
+    pub last_seen_ok_at: Option<String>,
+}
+
+const SPOKE_STATE_FILE: &str = "spoke-state.json";
+
+fn default_spoke_policy(spoke: &str) -> (crate::check::AvailabilityClass, u64) {
+    match spoke {
+        "pc" | "pc_stage" => (
+            crate::check::AvailabilityClass::Intermittent,
+            crate::check::DEFAULT_STALENESS_SLO_HOURS,
+        ),
+        "cloud" => (
+            crate::check::AvailabilityClass::OnDemand,
+            crate::check::DEFAULT_STALENESS_SLO_HOURS,
+        ),
+        _ => (crate::check::AvailabilityClass::AlwaysOn, 0),
+    }
+}
+
+/// Resolves `(availability_class, staleness_slo_hours)` for a spoke from optional host policy JSON.
+pub fn spoke_policy_for(
+    policy: Option<&Value>,
+    spoke: &str,
+) -> (crate::check::AvailabilityClass, u64) {
+    let host_key = match spoke {
+        "pc" | "pc_stage" => "pc",
+        "cloud" => "cloud",
+        _ => return (crate::check::AvailabilityClass::AlwaysOn, 0),
+    };
+    if let Some(pol) = policy
+        && let Ok(avail) = crate::check::host_availability(pol, host_key)
+    {
+        return avail;
+    }
+    default_spoke_policy(spoke)
+}
+
+/// Classifies one spoke pass result and updates its durable `SpokeStateEntry`.
+///
+/// - `unreachable` (`res == "unreachable"` or `pc_unreachable`/`cloud_unreachable`) tracks
+///   offline duration.
+/// - `installed` / `same`: clears `offline_since_epoch`, sets `last_seen_ok_at`, returns `("ok", code)`.
+/// - `held` or `suppressed` (`attempt_exists`): preserves `offline_since_epoch`, returns `("skipped", code)`.
+/// - Other pre-probe local outcomes (`suppressed` with other codes, `engine_unreadable`):
+///   preserve `offline_since_epoch`, return `("failed", code)`.
+/// - Post-probe non-unreachable failures (e.g. `not_accepted`, `pc_push_failed`):
+///   clear `offline_since_epoch`, return `("failed", code)`.
+/// - `always_on`: failures/unreachable NEVER map to `expected_offline`.
+/// - `intermittent`: unreachable `< slo_hours` -> `("expected_offline", "deferred_offline")`;
+///   unreachable `>= slo_hours` -> `("failed", "stale_offline")`.
+/// - `on_demand`: unreachable -> `("expected_offline", code)`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "pure spoke evaluator takes explicit policy, entry, and clock inputs for deterministic tests"
+)]
+pub fn evaluate_spoke_pass(
+    res: &str,
+    scode: &str,
+    class: crate::check::AvailabilityClass,
+    slo_hours: u64,
+    entry: &mut SpokeStateEntry,
+    now_epoch: u64,
+    now_stamp: &str,
+) -> (&'static str, String) {
+    let reason = if scode.is_empty() {
+        res.to_owned()
+    } else {
+        scode.to_owned()
+    };
+    match res {
+        "installed" | "same" => {
+            entry.offline_since_epoch = None;
+            if !now_stamp.is_empty() {
+                entry.last_seen_ok_at = Some(now_stamp.to_owned());
+            }
+            ("ok", reason)
+        }
+        "held" => ("skipped", reason),
+        "suppressed" if scode == "attempt_exists" => ("skipped", reason),
+        _ => {
+            let is_unreachable =
+                res == "unreachable" || matches!(scode, "pc_unreachable" | "cloud_unreachable");
+            if !is_unreachable {
+                // Pre-probe local outcomes never contacted the spoke; keep offline_since_epoch.
+                let is_pre_probe =
+                    matches!(res, "held" | "suppressed") || scode == "engine_unreadable";
+                if !is_pre_probe {
+                    entry.offline_since_epoch = None;
+                }
+                return ("failed", reason);
+            }
+            match class {
+                crate::check::AvailabilityClass::AlwaysOn => ("failed", reason),
+                crate::check::AvailabilityClass::OnDemand => ("expected_offline", reason),
+                crate::check::AvailabilityClass::Intermittent => {
+                    let since = entry.offline_since_epoch.unwrap_or(now_epoch);
+                    entry.offline_since_epoch = Some(since);
+                    let slo_secs = slo_hours.saturating_mul(3_600);
+                    if now_epoch.saturating_sub(since) >= slo_secs {
+                        ("failed", "stale_offline".to_owned())
+                    } else {
+                        ("expected_offline", "deferred_offline".to_owned())
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn load_spoke_state_file(path: &Path) -> Result<HashMap<String, SpokeStateEntry>, ()> {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(_) => return Err(()),
+    };
+    let Value::Object(map) = serde_json::from_slice::<Value>(&bytes).map_err(|_| ())? else {
+        return Err(());
+    };
+    let mut out = HashMap::new();
+    for (k, v) in map {
+        let Some(obj) = v.as_object() else {
+            return Err(());
+        };
+        let offline_since_epoch = match obj.get("offline_since_epoch") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_u64().ok_or(())?),
+        };
+        let last_seen_ok_at = match obj.get("last_seen_ok_at") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_str().ok_or(())?.to_owned()),
+        };
+        out.insert(
+            k,
+            SpokeStateEntry {
+                offline_since_epoch,
+                last_seen_ok_at,
+            },
+        );
+    }
+    Ok(out)
+}
+
+fn save_spoke_state_file(
+    state_dir: &Path,
+    entries: &HashMap<String, SpokeStateEntry>,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    std::fs::create_dir_all(state_dir)?;
+    let mut map = serde_json::Map::new();
+    let mut keys: Vec<&String> = entries.keys().collect();
+    keys.sort();
+    for k in keys {
+        let e = &entries[k];
+        map.insert(
+            k.clone(),
+            json!({
+                "offline_since_epoch": e.offline_since_epoch,
+                "last_seen_ok_at": e.last_seen_ok_at,
+            }),
+        );
+    }
+    let body = serde_json::to_vec_pretty(&Value::Object(map))
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = state_dir.join(format!(
+        ".{SPOKE_STATE_FILE}.{}.{seq}.tmp",
+        std::process::id()
+    ));
+    let target = state_dir.join(SPOKE_STATE_FILE);
+    let res = (|| {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        f.write_all(&body)?;
+        f.write_all(b"\n")?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, &target)?;
+        let dir = File::open(state_dir)?;
+        dir.sync_all()?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal helper injects load/save for fail-closed durability tests"
+)]
+fn update_spoke_verdicts_with<L, S>(
+    rec: &Value,
+    policy: Option<&Value>,
+    state_dir: &Path,
+    now_epoch: u64,
+    now_stamp: &str,
+    persist: bool,
+    load: L,
+    save: S,
+) -> HashMap<&'static str, (&'static str, String)>
+where
+    L: FnOnce(&Path) -> Result<HashMap<String, SpokeStateEntry>, ()>,
+    S: FnOnce(&Path, &HashMap<String, SpokeStateEntry>) -> std::io::Result<()>,
+{
+    let present: Vec<(&'static str, &serde_json::Map<String, Value>)> = ["pc", "pc_stage", "cloud"]
+        .into_iter()
+        .filter_map(|spoke| {
+            rec.get(spoke)
+                .and_then(Value::as_object)
+                .map(|obj| (spoke, obj))
+        })
+        .collect();
+    if present.is_empty() {
+        return HashMap::new();
+    }
+    let state_path = state_dir.join(SPOKE_STATE_FILE);
+    let Ok(mut entries) = load(&state_path) else {
+        return present
+            .into_iter()
+            .map(|(spoke, _)| (spoke, ("failed", "spoke_state_unreadable".to_owned())))
+            .collect();
+    };
+    let mut verdicts = HashMap::new();
+    for (spoke, obj) in present {
+        let res = obj
+            .get("result")
+            .and_then(Value::as_str)
+            .unwrap_or("failed");
+        let scode = obj.get("code").and_then(Value::as_str).unwrap_or("");
+        let (class, slo_hours) = spoke_policy_for(policy, spoke);
+        let entry = entries.entry(spoke.to_owned()).or_default();
+        let verdict =
+            evaluate_spoke_pass(res, scode, class, slo_hours, entry, now_epoch, now_stamp);
+        verdicts.insert(spoke, verdict);
+    }
+    if persist && save(state_dir, &entries).is_err() {
+        for verdict in verdicts.values_mut() {
+            *verdict = ("failed", "spoke_state_unwritable".to_owned());
+        }
+    }
+    verdicts
+}
+
+/// Evaluates all spoke objects present in `rec`, persists `<state_dir>/spoke-state.json`
+/// atomically when `persist` is true and at least one spoke object was present, and returns
+/// the `(member_result, reason_code)` verdict per spoke.
+///
+/// Fails closed with `("failed", "spoke_state_unreadable")` on any non-`NotFound` read or parse
+/// error of an existing `spoke-state.json`, and with `("failed", "spoke_state_unwritable")` for
+/// every evaluated spoke when persisting fails (including write, rename, or parent-dir `fsync`).
+pub fn update_spoke_verdicts(
+    rec: &Value,
+    policy: Option<&Value>,
+    state_dir: &Path,
+    now_epoch: u64,
+    now_stamp: &str,
+    persist: bool,
+) -> HashMap<&'static str, (&'static str, String)> {
+    update_spoke_verdicts_with(
+        rec,
+        policy,
+        state_dir,
+        now_epoch,
+        now_stamp,
+        persist,
+        load_spoke_state_file,
+        save_spoke_state_file,
+    )
+}
+
 fn emit_pass_line(env: &[(String, String)], rec: &Value, is_rollback: bool) {
+    emit_pass_line_with_verdicts(env, rec, is_rollback, &HashMap::new());
+}
+
+fn emit_pass_line_with_verdicts(
+    env: &[(String, String)],
+    rec: &Value,
+    is_rollback: bool,
+    spoke_verdicts: &HashMap<&'static str, (&'static str, String)>,
+) {
     if let Some(inv) = invocation_id(env) {
-        let members = collect_pass_members(rec, is_rollback);
+        let members = collect_pass_members_with_verdicts(rec, is_rollback, spoke_verdicts);
         let line = format_pass_line(inv, members);
         let _ = writeln!(std::io::stderr(), "{line}");
     }
@@ -6813,8 +7107,30 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
             format!("{}\n", c.rec).as_bytes(),
         );
     }
+    let has_spoke = ["pc", "pc_stage", "cloud"]
+        .iter()
+        .any(|k| c.rec.get(*k).is_some_and(Value::is_object));
+    let spoke_verdicts = if has_spoke {
+        let wall = s.wall();
+        let now_epoch = wall
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let now_stamp = stamp(wall);
+        let policy = crate::work::policy(s).ok().flatten();
+        update_spoke_verdicts(
+            &c.rec,
+            policy.as_ref(),
+            Path::new(&c.state),
+            now_epoch,
+            &now_stamp,
+            made,
+        )
+    } else {
+        HashMap::new()
+    };
     drop(c.lock);
-    emit_pass_line(&c.env, &c.rec, r.get("rollback").is_some());
+    emit_pass_line_with_verdicts(&c.env, &c.rec, r.get("rollback").is_some(), &spoke_verdicts);
     (c.rec, exit)
 }
 /// `ap deliver check`: the request check of `execute` and nothing after it: no state directory, no
@@ -8142,5 +8458,107 @@ mod pg_ddl_tests {
             "leftover staging files: {leftovers:?}"
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    // spec: specs/ap/deliver.md#R48
+    #[test]
+    fn spoke_state_save_error_fails_closed_as_unwritable() {
+        let rec_unreach = json!({
+            "pc": {"result": "unreachable", "code": "pc_unreachable"}
+        });
+        let verdicts = update_spoke_verdicts_with(
+            &rec_unreach,
+            None,
+            Path::new("/nonexistent/spoke-state"),
+            1_766_000_000,
+            "2026-12-17T00:00:00Z",
+            true,
+            |_| Ok(HashMap::new()),
+            |_, _| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "ro",
+                ))
+            },
+        );
+        assert_eq!(
+            verdicts["pc"],
+            ("failed", "spoke_state_unwritable".to_owned())
+        );
+
+        let rec_load_err = json!({
+            "pc": {"result": "unreachable", "code": "pc_unreachable"}
+        });
+        let load_err_verdicts = update_spoke_verdicts_with(
+            &rec_load_err,
+            None,
+            Path::new("/nonexistent/spoke-state"),
+            1_766_000_000,
+            "2026-12-17T00:00:00Z",
+            true,
+            |_| Err(()),
+            |_, _| panic!("must not overwrite unreadable spoke state"),
+        );
+        assert_eq!(
+            load_err_verdicts["pc"],
+            ("failed", "spoke_state_unreadable".to_owned())
+        );
+
+        // Save failure fails closed unconditionally for every evaluated spoke (including stale,
+        // unchanged ok, and skipped entries).
+        let mut stale = HashMap::new();
+        stale.insert(
+            "pc".to_owned(),
+            SpokeStateEntry {
+                offline_since_epoch: Some(1_000),
+                last_seen_ok_at: None,
+            },
+        );
+        let stale_verdicts = update_spoke_verdicts_with(
+            &rec_unreach,
+            None,
+            Path::new("/nonexistent/spoke-state"),
+            1_000 + 72 * 3_600,
+            "2026-12-17T00:00:00Z",
+            true,
+            |_| Ok(stale),
+            |_, _| Err(std::io::Error::other("dir fsync failed")),
+        );
+        assert_eq!(
+            stale_verdicts["pc"],
+            ("failed", "spoke_state_unwritable".to_owned())
+        );
+
+        let rec_mixed = json!({
+            "pc": {"result": "same", "code": "same"},
+            "pc_stage": {"result": "held", "code": "pc_held"}
+        });
+        let mut unchanged = HashMap::new();
+        unchanged.insert(
+            "pc".to_owned(),
+            SpokeStateEntry {
+                offline_since_epoch: None,
+                last_seen_ok_at: Some("2026-12-17T00:00:00Z".to_owned()),
+            },
+        );
+        unchanged.insert("pc_stage".to_owned(), SpokeStateEntry::default());
+        let mixed_verdicts = update_spoke_verdicts_with(
+            &rec_mixed,
+            None,
+            Path::new("/nonexistent/spoke-state"),
+            1_766_000_000,
+            "2026-12-17T00:00:00Z",
+            true,
+            |_| Ok(unchanged),
+            |_, _| Err(std::io::Error::other("rename failed")),
+        );
+        assert_eq!(
+            mixed_verdicts["pc"],
+            ("failed", "spoke_state_unwritable".to_owned())
+        );
+        assert_eq!(
+            mixed_verdicts["pc_stage"],
+            ("failed", "spoke_state_unwritable".to_owned())
+        );
     }
 }

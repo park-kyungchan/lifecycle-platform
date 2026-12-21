@@ -1172,14 +1172,14 @@ fn cap_routes(raw: Value) -> (Value, usize) {
     (Value::Array(rows[..ROUTE_LIMIT].to_vec()), total)
 }
 
-/// True when a `sql_service_health` row reports a degraded, failed or silent service.
+/// True when a `sql_service_health` row reports a non-ok outcome or silent service.
 fn is_unhealthy_service(row: &Value) -> bool {
-    matches!(row["last_outcome"].as_str(), Some("degraded" | "failed"))
-        || row["silent"].as_bool() == Some(true)
+    row["last_outcome"].as_str().is_some_and(|s| s != "ok") || row["silent"].as_bool() == Some(true)
 }
 
-/// Keep only unhealthy `sql_service_health` rows, capped to `SERVICE_LIMIT`, preserving SQL order.
-/// Returns `(capped_unhealthy, services_total, services_unhealthy)`.
+/// Keep only unhealthy `sql_service_health` rows, marking `service_degraded: true`, capped to
+/// `SERVICE_LIMIT`, preserving SQL order. Returns `(capped_unhealthy, services_total,
+/// services_unhealthy)`.
 fn cap_services(raw: Value) -> (Value, Value, Value) {
     let Some(rows) = raw.as_array() else {
         return (raw, Value::Null, Value::Null);
@@ -1188,7 +1188,13 @@ fn cap_services(raw: Value) -> (Value, Value, Value) {
     let mut unhealthy: Vec<Value> = rows
         .iter()
         .filter(|r| is_unhealthy_service(r))
-        .cloned()
+        .map(|r| {
+            let mut row = r.clone();
+            if let Some(obj) = row.as_object_mut() {
+                obj.insert("service_degraded".to_owned(), json!(true));
+            }
+            row
+        })
         .collect();
     let unhealthy_total = unhealthy.len();
     unhealthy.truncate(SERVICE_LIMIT);
