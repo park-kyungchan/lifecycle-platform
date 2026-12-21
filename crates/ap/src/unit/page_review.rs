@@ -1289,10 +1289,13 @@ fn look_at(
         let pure_agy_google = cfg_opt
             .as_ref()
             .is_some_and(|cfg| quota::agy_authors_pure_google(&policy, cfg));
-        let runtime_ok = !avoid.runtimes.iter().any(|r| r == r_runtime)
-            || r_model.is_some_and(|m| {
+        let runtime_ok = if r_runtime == "agy" && r_family != Some("google") {
+            r_model.is_some_and(|m| {
                 quota::allows_multi_family_agy(pure_agy_google, &avoid, r_runtime, m)
-            });
+            })
+        } else {
+            !avoid.runtimes.iter().any(|r| r == r_runtime)
+        };
         let cross_ok = matches!(r_runtime, "claude" | "agy" | "codex")
             && runtime_ok
             && r_model

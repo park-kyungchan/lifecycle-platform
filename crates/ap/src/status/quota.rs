@@ -1586,21 +1586,21 @@ pub(crate) fn allows_multi_family_agy(
         && crate::review::family_of(candidate_model).is_some_and(|cand_fam| cand_fam != "google")
 }
 
-/// Whether a look refuses `route` (`specs/ap/policy.md` R22): admits a multi-family `agy` cross-family candidate
-/// iff [`allows_multi_family_agy`] holds; in every mixed-runtime history (`["claude", "agy"]`, `["agy", "claude"]`,
-/// `["codex", "agy"]`), non-`google` author family, unknown family, impure policy, or single-family runtime
-/// (`claude`, `codex`), fails closed on `avoid.runtimes` or matching `avoid.family`.
+/// Whether a look refuses `route` (`specs/ap/policy.md` R22): any `agy` candidate whose model family is not `"google"`
+/// (such as `agy/claude-opus-5-5-high`) is admitted ONLY when [`allows_multi_family_agy`] holds (pure-`google` `agy`
+/// author configuration and history), blocking `[claude, codex]` -> `agy/claude-*` as well as `[claude, agy]` and
+/// `[agy, claude]`; every other candidate fails closed on `avoid.runtimes` or matching `avoid.family`.
 fn avoids(
     avoid: &Avoid<'_>,
     admitted: bool,
     pure_agy_google: bool,
     route: &RouteCandidate,
 ) -> bool {
-    if admitted {
+    if admitted || (avoid.runtimes.is_empty() && avoid.family.is_none()) {
         return false;
     }
-    if allows_multi_family_agy(pure_agy_google, avoid, &route.runtime, &route.model) {
-        return false;
+    if route.runtime == "agy" && crate::review::family_of(&route.model) != Some("google") {
+        return !allows_multi_family_agy(pure_agy_google, avoid, &route.runtime, &route.model);
     }
     avoid.runtimes.contains(&route.runtime)
         || avoid
@@ -1681,7 +1681,7 @@ pub(crate) fn select_judged_route_with_snapshot(
     {
         return Err(fail(
             "verifier_same_family",
-            "implementer",
+            "verifier",
             json!({"implementer": "agy"}),
         ));
     }
@@ -4687,7 +4687,29 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.code, "cross_family_unavailable");
 
-        // 3c. If a policy places a non-google `agy` model in an author tier (`large`), `agy_authors_pure_google` turns false and `agy/claude-opus-5-5-high` is refused fail-closed.
+        // 3c. `implementer=claude/opus` (`anthropic`) + `fixer=codex/gpt-6.2-sol` (`openai`) ->
+        // `avoid = {runtimes: [claude, codex], family: openai}` with Gemini short: `agy/claude-opus-5-5-high`
+        // (`anthropic`) MUST be refused even though `"agy"` is not in `avoid.runtimes` and `"anthropic" != "openai"`.
+        let avoid_mixed_claude_then_codex = Avoid {
+            runtimes: &["claude".to_owned(), "codex".to_owned()],
+            family: Some("openai"),
+        };
+        let err = select_judged_route_with_snapshot(
+            &mut NoProbe,
+            &policy,
+            None,
+            "reviewer",
+            &requested,
+            None,
+            false,
+            None,
+            &avoid_mixed_claude_then_codex,
+            Some(&snapshot_gemini_short),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "cross_family_unavailable");
+
+        // 3d. If a policy places a non-google `agy` model in an author tier (`large`), `agy_authors_pure_google` turns false and `agy/claude-opus-5-5-high` is refused fail-closed.
         let mut impure_policy = policy.clone();
         impure_policy["quota_routing"]["tiers"]["large"]
             .as_array_mut()
