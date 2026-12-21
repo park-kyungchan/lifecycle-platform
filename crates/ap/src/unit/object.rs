@@ -1255,6 +1255,56 @@ fn page_size(call: &work::Call, op: &str, p: &Value) -> Result<(), Failure> {
         false => Ok(()),
     }
 }
+/// The top-level subsystems counted by the non-blocking scope advisory (R64).
+const SCOPE_SUBSYSTEMS: [&str; 6] = ["crates/", "scripts/", "content/", "host/", "deploy/", "ci/"];
+const SCOPE_SUBSYSTEM_THRESHOLD: usize = 3;
+const SCOPE_SOURCE_FILE_THRESHOLD: usize = 12;
+
+/// True when a write-set path matches a test exclusion (`tests/**`, `**/tests/**`, `test_*`, `*_test.*`).
+fn is_test_path(path: &str) -> bool {
+    let mut last = "";
+    for part in path.split('/') {
+        if part == "tests" {
+            return true;
+        }
+        last = part;
+    }
+    last.starts_with("test_") || last.contains("_test.")
+}
+
+/// Non-blocking scope advisory for `add`/`amend` (R64): emitted when the unit's write set spans
+/// at least 3 of the 6 top-level subsystems or at least 12 distinct non-test source entries.
+fn scope_advisory(page: &Value) -> Option<Value> {
+    let mut subsystems = BTreeSet::new();
+    let mut source_files = BTreeSet::new();
+    for raw in patterns(page.get("write_set")) {
+        let path = match write_set_pattern(raw).reading {
+            Reading::Exact(p) | Reading::Below(p) => p,
+        };
+        for prefix in SCOPE_SUBSYSTEMS {
+            let root = prefix.trim_end_matches('/');
+            if path == root || path.starts_with(prefix) {
+                subsystems.insert(prefix);
+                break;
+            }
+        }
+        if !is_test_path(path) {
+            source_files.insert(path);
+        }
+    }
+    if subsystems.len() >= SCOPE_SUBSYSTEM_THRESHOLD
+        || source_files.len() >= SCOPE_SOURCE_FILE_THRESHOLD
+    {
+        Some(json!({
+            "code": "multi_subsystem_scope_advisory",
+            "subsystems": subsystems.len(),
+            "source_files": source_files.len(),
+        }))
+    } else {
+        None
+    }
+}
+
 /// The page budget (R64): `page_over_budget` (field `page`) when the bytes of `objective`, `use`, `interface`,
 /// `invariants` and the acceptance checks' text together pass `BUDGET_BYTES`, the checks pass `BUDGET_CHECKS`
 /// or `estimate_lines` passes `BUDGET_LINES`; `detail` names each limit passed, in that order, with its value.
@@ -1496,6 +1546,11 @@ fn write(
             && back["repository"].as_str().is_none_or(str::is_empty)
             && !accepted_page(s, store, key, &render::page_digest(key, &back))?;
         answer["page_review_outdated"] = json!(outdated);
+    }
+    if (op == "add" || op == "amend")
+        && let Some(advisory) = scope_advisory(&back)
+    {
+        answer["advisories"] = json!([advisory]);
     }
     Ok(answer)
 }

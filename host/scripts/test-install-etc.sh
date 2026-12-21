@@ -962,6 +962,61 @@ set_state "${M[30]}" 30
 FAKE_AP_GUARD_SCRIPT=/nonexistent/guard.py inst install "${M[40]}"
 ok "a guard that fails otherwise is guard_failed" equals "$ERR" "guard_failed ${M[40]}"
 
+# ---- canonical 0644 mode enforcement and healing for policy.json only ---------------------------------------------
+set_state "${M[12]}" 12
+chmod 0600 "$target"
+inst check "${M[12]}"
+ok "check detects drifted 0600 mode on matching policy.json bytes" equals "$OUT" "differs $target"
+ok "check of drifted 0600 policy.json exits 1" rc_is 1
+set_state - 12
+chmod 0600 "$target"
+before_inode=$(stat -c %i -- "$target")
+FAKE_DATE=20261107T000012Z inst install "${M[12]}"
+ok "install heals drifted 0600 policy.json when bytes match" rc_is 0
+ok "healed matching policy.json has mode 644" equals "$(mode_of "$target")" 644
+ok "healed matching policy.json kept its inode" equals "$(stat -c %i -- "$target")" "$before_inode"
+ok "healed matching policy.json leaves record mode 600" equals "$(mode_of "$record")" 600
+inst check "${M[12]}"
+ok "check is same after mode healing" equals "$OUT" same
+ok "check after mode healing exits 0" rc_is 0
+
+# New bytes written over a drifted 0600 target receive canonical 0644, while readback failure rolls back to prev_mode 0600.
+set_state "${M[11]}" 11
+chmod 0600 "$target"
+FAKE_CMP_BAD=$target FAKE_DATE=20261107T000012Z inst install "${M[12]}"
+ok "readback mismatch on drifted 0600 target exits 1" rc_is 1
+ok "readback mismatch restores prev_mode 600" equals "$(mode_of "$target")" 600
+ok "readback mismatch restores previous bytes" target_is 11
+FAKE_DATE=20261107T000013Z inst install "${M[12]}"
+ok "install of new bytes over drifted 0600 target succeeds" rc_is 0
+ok "install of new bytes sets canonical mode 644" equals "$(mode_of "$target")" 644
+ok "install of new bytes keeps record mode 600" equals "$(mode_of "$record")" 600
+
+# Non-policy.json files keep 0600 and never widen to 0644.
+secret_script=$scratch/install-secret.sh
+sed -e 's|^SOURCE_REL=.*|SOURCE_REL=host/etc/agent-platform/secret.conf|' \
+  -e 's|^NAME=.*|NAME=secret.conf|' \
+  "$script" >"$secret_script"
+secret_work=$scratch/secret-work
+secret_clone=$scratch/secret-clone
+secret_target=$root/etc/agent-platform/secret.conf
+git init -q -b main "$secret_work"
+mkdir -p "$secret_work/host/etc/agent-platform"
+printf 'secret=1\n' >"$secret_work/host/etc/agent-platform/secret.conf"
+git -C "$secret_work" add -A
+git -C "$secret_work" commit -q -m "secret 1"
+secret_c1=$(git -C "$secret_work" rev-parse HEAD)
+git init -q "$secret_clone"
+git -C "$secret_clone" fetch -q --no-tags "file://$secret_work" '+refs/heads/main:refs/remotes/origin/main'
+git -C "$secret_clone" checkout -q --force --detach refs/remotes/origin/main
+mkdir -p "$root/etc/agent-platform"
+printf 'secret=1\n' >"$secret_target"
+chmod 0600 "$secret_target"
+run_in "$secret_clone" bash "$secret_script" check "$secret_c1"
+ok "non-policy.json file with mode 0600 checks as same" equals "$OUT" same
+ok "non-policy.json check exits 0" rc_is 0
+ok "non-policy.json file remains mode 0600" equals "$(mode_of "$secret_target")" 600
+
 if [[ $failures -ne 0 ]]; then
   printf 'test-install-etc: failed (%d of %d)\n' "$failures" "$checks" >&2
   exit 1
