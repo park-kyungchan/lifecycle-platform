@@ -3346,7 +3346,9 @@ fn r19_a_pass_only_reads_and_writes_only_its_directory() {
             "systemctl" => assert!(a[0] == "show" || a[0] == "--failed", "{a:?}"),
             "journalctl" => assert!(
                 a.windows(2).any(|w| w == ["-u", "ap-deliver.service"]
-                    || w == ["-u", "ont-backup.service"]),
+                    || w == ["-u", "ont-backup.service"]
+                    || w == ["-u", "ap-pg-dump-hot.service"]
+                    || w == ["-u", "ap-pg-dump.service"]),
                 "{a:?}"
             ),
             "ont" => assert!(
@@ -10080,4 +10082,160 @@ fn r84_deliver_ci_pending_cross_tip_starvation_escalates() {
             assert_eq!(f.finding(&kp)["severity"], "act");
         }
     }
+}
+
+// spec: specs/ap/watch.md#R9
+// spec: specs/ap/watch.md#R13
+#[test]
+fn records_ingests_pg_dump_services_with_scoped_state_and_independent_findings() {
+    let mut f = F::quiet();
+    let t = f.now() - 120;
+    let inv_b = "aaaa0000000044448888aaaaaaaa0001";
+    let inv_h = "bbbb0000000044448888aaaaaaaa0001";
+    let inv_d = "cccc0000000044448888aaaaaaaa0001";
+
+    f.journalctl_out.insert(
+        "ont-backup.service".into(),
+        ok(&j_pass(
+            "ont-backup.service",
+            inv_b,
+            t,
+            "b1",
+            json!([{"member": "backup", "member_result": "ok", "reason_code": "ok", "detail": ""}]),
+        )),
+    );
+    f.journalctl_out.insert(
+        "ap-pg-dump-hot.service".into(),
+        ok(&j_pass(
+            "ap-pg-dump-hot.service",
+            inv_h,
+            t + 10,
+            "h1",
+            json!([{"member": "pg_dump", "member_result": "failed", "reason_code": "pg_dump_failed", "detail": ""}]),
+        )),
+    );
+    f.journalctl_out.insert(
+        "ap-pg-dump.service".into(),
+        ok(&j_pass(
+            "ap-pg-dump.service",
+            inv_d,
+            t + 20,
+            "d1",
+            json!([{"member": "pg_dump", "member_result": "ok", "reason_code": "ok", "detail": ""}]),
+        )),
+    );
+
+    let v1 = f.pass();
+    let pk = k("records", "pass pg_dump pg_dump_failed");
+    assert_eq!(v1["opened"], json!([pk]), "{v1}");
+    assert_eq!(
+        f.service_passes["sp-backup-aaaa0000000044448888aaaaaaaa0001"]["outcome"],
+        "ok"
+    );
+    assert_eq!(
+        f.service_passes["sp-pg-dump-hot-bbbb0000000044448888aaaaaaaa0001"]["outcome"],
+        "failed"
+    );
+    assert_eq!(
+        f.service_passes["sp-pg-dump-hot-bbbb0000000044448888aaaaaaaa0001"]["next_due_by"],
+        utc(t + 10 + 3 * 3_600)
+    );
+    assert_eq!(
+        f.service_passes["sp-pg-dump-cccc0000000044448888aaaaaaaa0001"]["outcome"],
+        "ok"
+    );
+    assert_eq!(
+        f.service_passes["sp-pg-dump-cccc0000000044448888aaaaaaaa0001"]["next_due_by"],
+        utc(t + 20 + 3 * 86_400)
+    );
+
+    // State keys are strictly scoped per service; ont-backup.service keys remain intact.
+    let rec = &f.state()["records"];
+    assert_eq!(rec["pass_cursor"], "b1");
+    assert_eq!(rec["pass_seen"], json!([inv_b]));
+    assert!(rec.get("pass_active").is_none());
+    assert_eq!(rec["pg_dump_hot_pass_cursor"], "h1");
+    assert_eq!(rec["pg_dump_hot_pass_seen"], json!([inv_h]));
+    assert!(
+        rec["pg_dump_hot_pass_active"]
+            .get("pass pg_dump pg_dump_failed")
+            .is_some()
+    );
+    assert_eq!(rec["pg_dump_pass_cursor"], "d1");
+    assert_eq!(rec["pg_dump_pass_seen"], json!([inv_d]));
+    assert!(rec.get("pg_dump_pass_active").is_none());
+
+    // Passing daily dump or failing hot journalctl must NOT clear the hot failure finding.
+    let inv_d2 = "cccc0000000044448888aaaaaaaa0002";
+    f.journalctl_out.insert(
+        "ap-pg-dump-hot.service".into(),
+        failed("journal unavailable"),
+    );
+    f.journalctl_out.insert(
+        "ap-pg-dump.service".into(),
+        ok(&j_pass(
+            "ap-pg-dump.service",
+            inv_d2,
+            t + 300,
+            "d2",
+            json!([{"member": "pg_dump", "member_result": "ok", "reason_code": "ok", "detail": ""}]),
+        )),
+    );
+    let v2 = f.pass();
+    assert_eq!(v2["detectors"]["records"]["state"], "ok", "{v2}");
+    assert_eq!(v2["closed"], json!([]), "{v2}");
+    assert_eq!(f.finding(&pk)["state"], "open");
+    assert_eq!(f.state()["records"]["pg_dump_hot_pass_cursor"], "h1");
+    assert_eq!(f.state()["records"]["pg_dump_pass_cursor"], "d2");
+    assert_eq!(f.state()["records"]["pass_cursor"], "b1");
+
+    // Hot dump recovers -> finding closes cleanly.
+    let inv_h2 = "bbbb0000000044448888aaaaaaaa0002";
+    f.journalctl_out.insert(
+        "ap-pg-dump-hot.service".into(),
+        ok(&j_pass(
+            "ap-pg-dump-hot.service",
+            inv_h2,
+            t + 600,
+            "h2",
+            json!([{"member": "pg_dump", "member_result": "ok", "reason_code": "ok", "detail": ""}]),
+        )),
+    );
+    let v3 = f.pass_close2();
+    assert_eq!(v3["closed"], json!([pk]), "{v3}");
+    assert_eq!(f.state()["records"]["pg_dump_hot_pass_cursor"], "h2");
+}
+
+// spec: specs/ap/watch.md#R13
+#[test]
+fn records_deduplicates_identical_pg_dump_failure_signals_across_services() {
+    let mut f = F::quiet();
+    let t = f.now() - 60;
+    let inv_h = "dddd0000000044448888aaaaaaaa0001";
+    let inv_d = "eeee0000000044448888aaaaaaaa0001";
+    f.journalctl_out.insert(
+        "ap-pg-dump-hot.service".into(),
+        ok(&j_pass(
+            "ap-pg-dump-hot.service",
+            inv_h,
+            t,
+            "dh1",
+            json!([{"member": "pg_dump", "member_result": "failed", "reason_code": "pg_dump_failed", "detail": ""}]),
+        )),
+    );
+    f.journalctl_out.insert(
+        "ap-pg-dump.service".into(),
+        ok(&j_pass(
+            "ap-pg-dump.service",
+            inv_d,
+            t + 5,
+            "dd1",
+            json!([{"member": "pg_dump", "member_result": "failed", "reason_code": "pg_dump_failed", "detail": ""}]),
+        )),
+    );
+    let v = f.pass();
+    let pk = k("records", "pass pg_dump pg_dump_failed");
+    assert_eq!(v["opened"], json!([pk]), "{v}");
+    assert_eq!(v["detectors"]["records"]["signals"], 1, "{v}");
+    assert_eq!(v["failed"], json!([]), "{v}");
 }
