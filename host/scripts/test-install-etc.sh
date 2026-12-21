@@ -982,7 +982,17 @@ ok "check after same-commit mode healing exits 0" rc_is 0
 inst install "${M[12]}"
 ok "second same-commit install at 0644 is refused" rc_is 2
 ok "second same-commit install at 0644 names not_forward" equals "$ERR" "not_forward ${M[12]}"
+# Same-commit 0644 refuses not_forward before invoking ap policy check (even when the commit's blob fails check).
+mkdir -p "$root/etc/agent-platform" "$state"
+chmod 0700 "$state"
+printf 'INVALID\n' >"$target"
+chmod 0644 "$target"
+printf 'commit %s\nsha256 policy.json %s\n' "${M[10]}" "$(printf 'INVALID\n' | sha_of)" >"$record"
+inst install "${M[10]}"
+ok "same-commit 0644 exits 2 before ap policy check" rc_is 2
+ok "same-commit 0644 refuses not_forward before ap policy check" equals "$ERR" "not_forward ${M[10]}"
 # Same-commit install with drifted mode and hand-edited target refuses target_changed.
+set_state "${M[12]}" 12
 chmod 0600 "$target"
 echo "a hand edit" >"$target"
 inst install "${M[12]}"

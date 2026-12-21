@@ -591,15 +591,14 @@ do_install() {
   prepare_repo
   # Same-commit mode healing for policy.json: when bytes match and mode drifted from 0644,
   # heal in place without requiring a forward commit; otherwise keep the not_forward refusal.
-  if [[ $NAME == policy.json && -n $REC_COMMIT && $REC_COMMIT == "$commit" && ${#PAST_COMMITS[@]} -eq 0 ]]; then
+  if [[ $NAME == policy.json && -n $REC_COMMIT && $REC_COMMIT == "$commit" && ${#PAST_COMMITS[@]} -eq 0 ]] && plain_dir "$TARGET_DIR" && [[ -f $TARGET && ! -L $TARGET && "$(stat -c %a -- "$TARGET")" != 644 ]]; then
     commit_known "$commit" || refuse "commit_unknown $commit"
+    target_checks
     source_ok "$commit" || refuse "source_missing $commit:$SOURCE_REL"
     STAGE=$(mktemp -d "${TMPDIR:-/tmp}/etc-stage.XXXXXX")
     src=$STAGE/$NAME
     g cat-file blob "$commit:$SOURCE_REL" >"$src" || refuse "source_missing $commit:$SOURCE_REL"
-    verify "$src"
     sum=$(digest "$src")
-    target_checks
     cur=$(digest "$TARGET")
     if [[ $cur != "$sum" ]]; then
       if [[ -z $REC_SHA || $cur != "$REC_SHA" ]]; then
@@ -607,16 +606,14 @@ do_install() {
       fi
       refuse "not_forward $commit"
     fi
-    if [[ "$(stat -c %a -- "$TARGET")" != 644 ]]; then
-      [[ -f $TARGET && ! -L $TARGET ]] || refuse "target_not_regular $TARGET"
-      chmod 0644 -- "$TARGET"
-      [[ "$(stat -c %a -- "$TARGET")" == 644 ]] || fail "chmod_failed $TARGET"
-      KEPT=none
-      write_record "$commit" "$sum" || fail "record_failed $RECORD: the target holds the new bytes; the kept copy is $KEPT"
-      printf 'installed %s %s kept %s\n' "$TARGET" "$sum" "$KEPT"
-      return 0
-    fi
-    refuse "not_forward $commit"
+    verify "$src"
+    [[ -f $TARGET && ! -L $TARGET ]] || refuse "target_not_regular $TARGET"
+    chmod 0644 -- "$TARGET"
+    [[ "$(stat -c %a -- "$TARGET")" == 644 ]] || fail "chmod_failed $TARGET"
+    KEPT=none
+    write_record "$commit" "$sum" || fail "record_failed $RECORD: the target holds the new bytes; the kept copy is $KEPT"
+    printf 'installed %s %s kept %s\n' "$TARGET" "$sum" "$KEPT"
+    return 0
   fi
   accepted_chain "$commit"
   source_ok "$commit" || refuse "source_missing $commit:$SOURCE_REL"
