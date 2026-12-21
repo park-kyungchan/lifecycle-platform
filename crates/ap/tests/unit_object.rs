@@ -7209,26 +7209,30 @@ fn closed_set_couplings_test_shards_exact_and_glob() {
     .unwrap();
     assert_eq!(v["outcome"], "applied");
 
-    // Exact new direct .rs child rejected without ci/test-shards.json.
-    let err = ready_with_write_set(
-        &mut f,
-        "ts-new-bad",
-        json!(["crates/ap/tests/new_suite.rs"]),
-    )
-    .unwrap_err();
-    assert_coupled_refusal(
-        err,
-        "ts-new-bad",
-        &["ci/test-shards.json"],
-        &["test_shards_coupling"],
-        &f,
-    );
+    // Exact new direct .rs child (including dot-stem `.rs`) rejected without ci/test-shards.json.
+    for (key, path) in [
+        ("ts-new-bad", "crates/ap/tests/new_suite.rs"),
+        ("ts-dot-bad", "crates/ap/tests/.rs"),
+    ] {
+        let err = ready_with_write_set(&mut f, key, json!([path])).unwrap_err();
+        assert_coupled_refusal(
+            err,
+            key,
+            &["ci/test-shards.json"],
+            &["test_shards_coupling"],
+            &f,
+        );
+    }
 
     // Exact new direct .rs child admitted with exact manifest or glob covering it.
     for (key, ws) in [
         (
             "ts-new-exact",
             json!(["crates/ap/tests/new_suite.rs", "ci/test-shards.json"]),
+        ),
+        (
+            "ts-dot-exact",
+            json!(["crates/ap/tests/.rs", "ci/test-shards.json"]),
         ),
         (
             "ts-new-glob",
@@ -7391,16 +7395,20 @@ fn closed_set_couplings_roles_service_and_timer() {
         &f,
     );
 
-    // New deploy/*.service requires both roles.rs and deploy/README.md.
-    let err =
-        ready_with_write_set(&mut f, "rs-svc-bad", json!(["deploy/new.service"])).unwrap_err();
-    assert_coupled_refusal(
-        err,
-        "rs-svc-bad",
-        &["crates/ap/tests/roles.rs", "deploy/README.md"],
-        &["roles_service_coupling"],
-        &f,
-    );
+    // New deploy/*.service (including dot-stem `.service`) requires both roles.rs and deploy/README.md.
+    for (key, path) in [
+        ("rs-svc-bad", "deploy/new.service"),
+        ("rs-dot-svc-bad", "deploy/.service"),
+    ] {
+        let err = ready_with_write_set(&mut f, key, json!([path])).unwrap_err();
+        assert_coupled_refusal(
+            err,
+            key,
+            &["crates/ap/tests/roles.rs", "deploy/README.md"],
+            &["roles_service_coupling"],
+            &f,
+        );
+    }
     let err = ready_with_write_set(
         &mut f,
         "rs-svc-partial",
@@ -7415,16 +7423,20 @@ fn closed_set_couplings_roles_service_and_timer() {
         &f,
     );
 
-    // Standalone new deploy/*.timer requires deploy/README.md ONLY (not roles.rs).
-    let err =
-        ready_with_write_set(&mut f, "rs-timer-bad", json!(["deploy/new.timer"])).unwrap_err();
-    assert_coupled_refusal(
-        err,
-        "rs-timer-bad",
-        &["deploy/README.md"],
-        &["roles_service_coupling"],
-        &f,
-    );
+    // Standalone new deploy/*.timer (including dot-stem `.timer`) requires deploy/README.md ONLY (not roles.rs).
+    for (key, path) in [
+        ("rs-timer-bad", "deploy/new.timer"),
+        ("rs-dot-timer-bad", "deploy/.timer"),
+    ] {
+        let err = ready_with_write_set(&mut f, key, json!([path])).unwrap_err();
+        assert_coupled_refusal(
+            err,
+            key,
+            &["deploy/README.md"],
+            &["roles_service_coupling"],
+            &f,
+        );
+    }
 
     // Broad globs intersecting deploy/**.
     let err =
@@ -7459,10 +7471,22 @@ fn closed_set_couplings_roles_service_and_timer() {
                 "crates/ap/tests/roles.rs"
             ]),
         ),
+        (
+            "rs-dot-svc-ok",
+            json!([
+                "deploy/.service",
+                "deploy/README.md",
+                "crates/ap/tests/roles.rs"
+            ]),
+        ),
         ("rs-svc-existing", json!(["deploy/existing.service"])),
         (
             "rs-timer-ok",
             json!(["deploy/new.timer", "deploy/README.md"]),
+        ),
+        (
+            "rs-dot-timer-ok",
+            json!(["deploy/.timer", "deploy/README.md"]),
         ),
         ("rs-timer-existing", json!(["deploy/existing.timer"])),
         (

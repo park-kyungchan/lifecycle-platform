@@ -2352,11 +2352,11 @@ fn covers(write_set: &[&str], target: &str) -> bool {
 }
 fn is_direct_rs_test(path: &str) -> bool {
     path.strip_prefix("crates/ap/tests/")
-        .is_some_and(|rest| !rest.contains('/') && rest.ends_with(".rs") && rest.len() > 3)
+        .is_some_and(|rest| !rest.contains('/') && !rest.is_empty() && rest.ends_with(".rs"))
 }
 fn is_direct_deploy_ext(path: &str, ext: &str) -> bool {
     path.strip_prefix("deploy/")
-        .is_some_and(|rest| !rest.contains('/') && rest.ends_with(ext) && rest.len() > ext.len())
+        .is_some_and(|rest| !rest.contains('/') && !rest.is_empty() && rest.ends_with(ext))
 }
 fn require_if_present(
     reader: &mut BaseReader<'_, impl System>,
@@ -2546,13 +2546,17 @@ pub(super) fn complete(u: &Value) -> Result<(), Failure> {
 }
 /// The acceptance checks of `u` (R23 to R27): with `clone`, in a throwaway copy of it at `fetched` (the
 /// commit `origin/main` named after a fetch the caller made), or at the commit a fetch made here names;
-/// without, in an empty directory. The base and the checks.
+/// without, in an empty directory. With both `clone` and `fetched`, closed-set repository manifest
+/// couplings are judged before creating the scratch copy. The base and the checks.
 pub(super) fn checks_on_base(
     s: &mut impl System,
     u: &Value,
     clone: Option<&str>,
     fetched: Option<&str>,
 ) -> Result<(Value, Vec<Value>), Failure> {
+    if let (Some(c), Some(b)) = (clone, fetched) {
+        closed_set_couplings_judged(s, c, b, &patterns(u.get("write_set")))?;
+    }
     checks_run(s, u, clone.map(|c| ("", c)), fetched, false)
 }
 /// The checks of `ready` (R23 to R27): `checks_on_base`, with `at` the repository and its clone, and
@@ -2778,4 +2782,100 @@ fn stopped(s: &mut impl System, unit: &str) -> bool {
     );
     let state = reply.map(|r| String::from_utf8_lossy(&r.stdout).trim().to_owned());
     state.is_ok_and(|st| !st.is_empty() && !ALIVE.contains(&st.as_str()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::{Answer, Reply};
+    use std::cell::Cell;
+
+    struct FakeBase {
+        files: BTreeSet<&'static str>,
+        fail_git: bool,
+        touched_uuid: Cell<bool>,
+        git_calls: usize,
+    }
+
+    impl System for FakeBase {
+        fn call(&mut self, program: &str, args: &[String], _input: &Value, _ms: u64) -> Answer {
+            assert_eq!(program, "git", "unexpected program {program} {args:?}");
+            self.git_calls += 1;
+            if self.fail_git {
+                return Ok(Reply {
+                    success: false,
+                    exit: Some(128),
+                    stdout: Vec::new(),
+                    bytes: Vec::new(),
+                });
+            }
+            assert!(
+                args.iter().any(|a| a == "ls-tree"),
+                "expected ls-tree before scratch copy, got {args:?}"
+            );
+            let path = args.last().map(String::as_str).unwrap_or_default();
+            let stdout = if self.files.contains(path) {
+                format!("100644 blob 0123456789abcdef0123456789abcdef01234567\t{path}\0")
+                    .into_bytes()
+            } else {
+                Vec::new()
+            };
+            Ok(Reply {
+                success: true,
+                exit: Some(0),
+                stdout,
+                bytes: Vec::new(),
+            })
+        }
+
+        fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
+            if path == "/proc/sys/kernel/random/uuid" {
+                self.touched_uuid.set(true);
+            }
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("unexpected read {path}"),
+            ))
+        }
+    }
+
+    #[test]
+    fn checks_on_base_enforces_closed_set_couplings_before_scratch() {
+        let mut s = FakeBase {
+            files: BTreeSet::from([TEST_SHARDS]),
+            fail_git: false,
+            touched_uuid: Cell::new(false),
+            git_calls: 0,
+        };
+        let u = json!({
+            "write_set": ["crates/ap/tests/new_suite.rs"],
+            "acceptance": [],
+        });
+        let err = checks_on_base(&mut s, &u, Some("/fake/clone"), Some("deadbeef"))
+            .expect_err("checks_on_base must refuse missing coupled manifest");
+        assert_eq!(err.code, "write_set_missing_coupled_file", "{err:?}");
+        assert_eq!(err.field, "write_set", "{err:?}");
+        assert_eq!(
+            err.detail,
+            json!({"missing": [TEST_SHARDS], "rules": [RULE_TEST_SHARDS]}),
+            "{err:?}"
+        );
+        assert!(s.git_calls > 0, "expected base tree reads");
+        assert!(
+            !s.touched_uuid.get(),
+            "closed_set_couplings_judged must run before Scratch::new"
+        );
+
+        let mut failing = FakeBase {
+            files: BTreeSet::new(),
+            fail_git: true,
+            touched_uuid: Cell::new(false),
+            git_calls: 0,
+        };
+        let err = checks_on_base(&mut failing, &u, Some("/fake/clone"), Some("deadbeef"))
+            .expect_err("checks_on_base must fail closed on git read error");
+        assert_eq!(err.code, "base_read_failed", "{err:?}");
+        assert_eq!(err.field, "clone", "{err:?}");
+        assert!(!failing.touched_uuid.get());
+    }
 }
