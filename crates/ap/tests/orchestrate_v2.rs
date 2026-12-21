@@ -1971,3 +1971,351 @@ fn quota_account_slot_secrecy_and_unit_stalled_r_hash_preserved() {
     assert!(entries[4].text.contains("acct_sha12:"));
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn muted_deliver_with_17_merges_does_not_starve_item_17_or_active_unit_used() {
+    let tmp = std::env::temp_dir().join(format!("ap-orch-v2-muted-starve-{}", std::process::id()));
+    let store = tmp.join("store");
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&store).unwrap();
+    let orch = Orchestrator::with_store(&tmp, &store);
+    orch.upsert_rule(AutomationRule {
+        name: "muted-deliver".to_owned(),
+        event_kind: "unit_merged".to_owned(),
+        condition: RuleCondition {
+            always: true,
+            ..Default::default()
+        },
+        effect_action: "deliver:run".to_owned(),
+        fallback_action: Some("notify:local".to_owned()),
+        enabled: true,
+        cooldown_seconds: 0,
+        last_fired_at: None,
+        max_retries: Some(3),
+        request: None,
+    })
+    .unwrap();
+    orch.upsert_rule(AutomationRule {
+        name: "active-used".to_owned(),
+        event_kind: "merge_installed".to_owned(),
+        condition: RuleCondition {
+            always: true,
+            ..Default::default()
+        },
+        effect_action: "unit:used".to_owned(),
+        fallback_action: None,
+        enabled: true,
+        cooldown_seconds: 0,
+        last_fired_at: None,
+        max_retries: Some(3),
+        request: None,
+    })
+    .unwrap();
+    let now = SystemTime::now();
+    let ts = utc_stamp(now);
+    let mut st = orch.load_state().unwrap();
+    st.rule_modes
+        .insert("muted-deliver".to_owned(), RuleMode::Muted);
+    st.paused_rules.insert(
+        "muted-deliver".to_owned(),
+        ap::orchestrate::AutoPauseRecord {
+            rule: "muted-deliver".to_owned(),
+            reason: "fail_rate_24_of_30".to_owned(),
+            paused_at: ts,
+            failure_signature: "flaky".to_owned(),
+            consecutive_failures: 0,
+            manual: false,
+            mode: RuleMode::Muted,
+        },
+    );
+    fs::write(
+        tmp.join("state.json"),
+        serde_json::to_vec_pretty(&st).unwrap(),
+    )
+    .unwrap();
+
+    let merge_keys: Vec<String> = (1..=17).map(|i| format!("m-starve-{i:02}")).collect();
+    let make_merges = || {
+        let objs: Vec<(&str, Value)> = merge_keys
+            .iter()
+            .enumerate()
+            .map(|(idx, k)| {
+                (
+                    k.as_str(),
+                    json!({
+                        "status": "closed",
+                        "outcome": "landed",
+                        "unit": {"native_key": format!("u-starve-{:02}", idx + 1)},
+                        "merged_commit": "0123456789abcdef0123456789abcdef01234567",
+                    }),
+                )
+            })
+            .collect();
+        wrap_search("merge", objs)
+    };
+    let make_owed_units = || {
+        wrap_search(
+            "unit",
+            vec![(
+                "u-owed-1",
+                json!({
+                    "state": "merged",
+                    "use": "use_check: {\"kind\":\"owed\",\"event\":\"live-check\"}",
+                }),
+            )],
+        )
+    };
+    let make_owed_unit_get = || {
+        wrap_obj(
+            "unit",
+            "u-owed-1",
+            "h1",
+            json!({
+                "state": "merged",
+                "use": "use_check: {\"kind\":\"owed\",\"event\":\"live-check\"}",
+            }),
+        )
+    };
+
+    // Tick 1: first 16 muted merges are audited (LEVEL_DECISIONS_MAX = 16).
+    let mut fake = FakeTruthSystem::new();
+    fake.push_ont(make_merges());
+    fake.push_ont(make_owed_units());
+    let rep1 = orch.tick_with(&mut fake, now).unwrap();
+    let muted_tick1: Vec<&str> = rep1
+        .executions
+        .iter()
+        .filter(|e| e.rule == "muted-deliver" && e.status == "muted")
+        .map(|e| e.event_id.as_str())
+        .collect();
+    assert_eq!(muted_tick1.len(), 16, "tick 1 should audit first 16 cases");
+    assert!(!muted_tick1.contains(&"level:merge:m-starve-17"));
+
+    // Tick 2: already-audited muted cases 1..=16 are filtered BEFORE take(LEVEL_DECISIONS_MAX),
+    // so item 17 AND active unit:used are both processed.
+    fake.push_ont(make_merges());
+    fake.push_ont(make_owed_units());
+    fake.push_ont(make_owed_unit_get());
+    let rep2 = orch.tick_with(&mut fake, now).unwrap();
+    assert!(
+        rep2.executions.iter().any(|e| {
+            e.rule == "muted-deliver"
+                && e.event_id == "level:merge:m-starve-17"
+                && e.status == "muted"
+                && e.reason.as_deref() == Some("rule_muted")
+        }),
+        "item 17 must be audited on tick 2: {:?}",
+        rep2.executions
+    );
+    assert!(
+        rep2.executions.iter().any(|e| {
+            e.rule == "active-used"
+                && e.event_id == "level:use:u-owed-1"
+                && e.status == "skipped"
+                && e.reason.as_deref() == Some("use_owed")
+        }),
+        "active unit:used must run on tick 2: {:?}",
+        rep2.executions
+    );
+
+    // Tick 3: all 17 muted merges are already audited and u-owed-1 is done; nothing repeats.
+    fake.push_ont(make_merges());
+    fake.push_ont(make_owed_units());
+    let rep3 = orch.tick_with(&mut fake, now).unwrap();
+    assert!(
+        rep3.executions.is_empty(),
+        "tick 3 should be idle: {:?}",
+        rep3.executions
+    );
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn muted_lead_start_cleans_stale_cases_and_reaudits_reappearing_lead_case() {
+    let tmp = std::env::temp_dir().join(format!("ap-orch-v2-muted-lead-{}", std::process::id()));
+    let store = tmp.join("store");
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&store).unwrap();
+    let orch = Orchestrator::with_store(&tmp, &store);
+    orch.upsert_rule(AutomationRule {
+        name: "muted-lead".to_owned(),
+        event_kind: "wave_exception".to_owned(),
+        condition: RuleCondition {
+            always: true,
+            ..Default::default()
+        },
+        effect_action: "lead:start".to_owned(),
+        fallback_action: None,
+        enabled: true,
+        cooldown_seconds: 0,
+        last_fired_at: None,
+        max_retries: Some(3),
+        request: Some("req-muted-lead".to_owned()),
+    })
+    .unwrap();
+    let now = SystemTime::now();
+    let epoch = now.duration_since(UNIX_EPOCH).unwrap().as_secs();
+    let ts = utc_stamp(now);
+    let mut st = orch.load_state().unwrap();
+    st.rule_modes
+        .insert("muted-lead".to_owned(), RuleMode::Muted);
+    st.paused_rules.insert(
+        "muted-lead".to_owned(),
+        ap::orchestrate::AutoPauseRecord {
+            rule: "muted-lead".to_owned(),
+            reason: "fail_rate_24_of_30".to_owned(),
+            paused_at: ts,
+            failure_signature: "flaky".to_owned(),
+            consecutive_failures: 0,
+            manual: false,
+            mode: RuleMode::Muted,
+        },
+    );
+    // Seed stale question_notified, stale lead_case, live-turn lead_case, and stale skipped events.
+    st.question_notified
+        .insert("q-stale|2026-12-20T00:00:00Z".to_owned());
+    st.lead_cases.insert(
+        "w-stale|approve|u-stale".to_owned(),
+        ap::orchestrate::LeadCase {
+            first_seen: epoch.saturating_sub(100),
+            starts: 1,
+            last_start: epoch.saturating_sub(50),
+            asked: false,
+        },
+    );
+    st.lead_cases.insert(
+        "w-live|approve|u-live".to_owned(),
+        ap::orchestrate::LeadCase {
+            first_seen: epoch.saturating_sub(100),
+            starts: 1,
+            last_start: epoch.saturating_sub(10),
+            asked: false,
+        },
+    );
+    st.lead_turns.insert(
+        "w-live".to_owned(),
+        ap::orchestrate::LeadTurn {
+            rule: "muted-lead".to_owned(),
+            case: "w-live|approve|u-live".to_owned(),
+            wave: "w-live".to_owned(),
+            intent: "i-live".to_owned(),
+            unit: "u-live".to_owned(),
+            head: "h1".to_owned(),
+            digest: "d1".to_owned(),
+            session: "s1".to_owned(),
+            service: "svc-live".to_owned(),
+            out: "/nonexistent/live-turn".to_owned(),
+            started: epoch,
+        },
+    );
+    st.cooldown_skipped_events
+        .entry("lead-case:w-stale|approve|u-stale".to_owned())
+        .or_default()
+        .insert("muted-lead".to_owned());
+    st.cooldown_skipped_events
+        .entry("question-due:q-stale".to_owned())
+        .or_default()
+        .insert("muted-lead".to_owned());
+    st.cooldown_skipped_events
+        .entry("question-due:q-stale".to_owned())
+        .or_default()
+        .insert("other-rule".to_owned());
+    fs::write(
+        tmp.join("state.json"),
+        serde_json::to_vec_pretty(&st).unwrap(),
+    )
+    .unwrap();
+
+    let push_wave_and_rows = |fake: &mut FakeTruthSystem, rows: Value| {
+        fake.push_ont(wrap_search(
+            "wave",
+            vec![(
+                "w-1",
+                json!({"state": "running", "intent": {"native_key": "i-1"}}),
+            )],
+        ));
+        fake.push_ont(json!({
+            "status": "ok",
+            "function": "sql_wave_exceptions",
+            "answer": rows,
+        }));
+    };
+
+    // Tick 1: wave has one approve case and one question_due row.
+    let mut fake = FakeTruthSystem::new();
+    push_wave_and_rows(
+        &mut fake,
+        json!([
+            {"kind": "approve", "subject": "u-1", "detail": "ready"},
+            {"kind": "question_due", "subject": "q-1", "detail": "2026-12-21T00:00:00Z"},
+        ]),
+    );
+    let rep1 = orch.tick_with(&mut fake, now).unwrap();
+    assert!(rep1.executions.iter().any(|e| {
+        e.rule == "muted-lead"
+            && e.event_id == "lead-case:w-1|approve|u-1"
+            && e.status == "muted"
+            && e.action == "lead:start"
+    }));
+    assert!(rep1.executions.iter().any(|e| {
+        e.rule == "muted-lead"
+            && e.event_id == "question-due:q-1"
+            && e.status == "muted"
+            && e.action == "notify:local"
+    }));
+    let st1 = orch.load_state().unwrap();
+    assert!(
+        st1.question_notified.is_empty(),
+        "stale question_notified must be pruned: {:?}",
+        st1.question_notified
+    );
+    assert!(
+        !st1.lead_cases.contains_key("w-stale|approve|u-stale"),
+        "stale lead_case must be pruned"
+    );
+    assert!(
+        st1.lead_cases.contains_key("w-live|approve|u-live"),
+        "lead_case with active turn must be retained"
+    );
+    assert!(
+        !st1.cooldown_skipped_events
+            .contains_key("lead-case:w-stale|approve|u-stale"),
+        "empty pruned lead-case set must be removed"
+    );
+    let q_stale_rules = st1
+        .cooldown_skipped_events
+        .get("question-due:q-stale")
+        .expect("other-rule entry must remain");
+    assert!(!q_stale_rules.contains("muted-lead"));
+    assert!(q_stale_rules.contains("other-rule"));
+
+    // Tick 2: case and question disappear -> their muted-lead skip markers are pruned.
+    push_wave_and_rows(&mut fake, json!([]));
+    let rep2 = orch.tick_with(&mut fake, now).unwrap();
+    assert!(rep2.executions.is_empty());
+    let st2 = orch.load_state().unwrap();
+    assert!(
+        !st2.cooldown_skipped_events
+            .contains_key("lead-case:w-1|approve|u-1")
+    );
+    assert!(!st2.cooldown_skipped_events.contains_key("question-due:q-1"));
+
+    // Tick 3: same case reappears -> records a fresh muted audit.
+    push_wave_and_rows(
+        &mut fake,
+        json!([{"kind": "approve", "subject": "u-1", "detail": "ready"}]),
+    );
+    let rep3 = orch.tick_with(&mut fake, now).unwrap();
+    assert!(
+        rep3.executions.iter().any(|e| {
+            e.rule == "muted-lead"
+                && e.event_id == "lead-case:w-1|approve|u-1"
+                && e.status == "muted"
+                && e.action == "lead:start"
+                && e.reason.as_deref() == Some("rule_muted")
+        }),
+        "reappearing lead-case must record fresh muted audit: {:?}",
+        rep3.executions
+    );
+    let _ = fs::remove_dir_all(&tmp);
+}

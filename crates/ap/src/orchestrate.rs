@@ -6227,13 +6227,22 @@ fn read_level_cases(
     (cases, dirty)
 }
 
-/// Whether the level rule `rule_name` acts on `event` this tick: it is not done with it, the
-/// rule's condition matches and its cooldown has passed (a case in cooldown waits, recording
-/// nothing, since the next read lists it again).
+/// Whether the level rule `rule_name` acts on `event` this tick: it is not done with it, an
+/// already-audited muted case is skipped so it cannot starve later cases under
+/// `LEVEL_DECISIONS_MAX`, the rule's condition matches and its cooldown has passed (a case in
+/// cooldown waits, recording nothing, since the next read lists it again).
 fn level_case_due(state: &DurableState, event: &InboxEvent, rule_name: &str, epoch: u64) -> bool {
     let Some(rule) = state.rules.get(rule_name) else {
         return false;
     };
+    if effective_rule_mode(state, rule).0 == RuleMode::Muted
+        && state
+            .cooldown_skipped_events
+            .get(&event.id)
+            .is_some_and(|d| d.contains(rule_name))
+    {
+        return false;
+    }
     let done = state
         .event_rule_done
         .get(&event.id)
@@ -7363,11 +7372,13 @@ fn lead_step(
     }
     // 3. `question_due`: one line per question and `due_at`; the question is not changed.
     let mut due_seen: BTreeSet<String> = BTreeSet::new();
+    let mut active_muted_events: BTreeSet<String> = BTreeSet::new();
     for row in rows.iter().filter(|r| r.kind == "question_due") {
         let mark = format!("{}|{}", row.subject, row.detail);
         due_seen.insert(mark.clone());
         let event = format!("question-due:{}", row.subject);
         if is_muted {
+            active_muted_events.insert(event.clone());
             let already_recorded = state
                 .cooldown_skipped_events
                 .get(&event)
@@ -7419,11 +7430,9 @@ fn lead_step(
         state.question_notified.insert(mark);
         dirty = true;
     }
-    if !is_muted {
-        let before = state.question_notified.len();
-        state.question_notified.retain(|m| due_seen.contains(m));
-        dirty |= state.question_notified.len() != before;
-    }
+    let before = state.question_notified.len();
+    state.question_notified.retain(|m| due_seen.contains(m));
+    dirty |= state.question_notified.len() != before;
     // 4. The cases a Lead is started for: approve rows first, one start per wave per tick.
     let mut cases: Vec<&WaveRow> = rows.iter().filter(|r| r.kind != "question_due").collect();
     cases.sort_by_key(|r| {
@@ -7435,9 +7444,12 @@ fn lead_step(
         )
     });
     if is_muted {
+        let mut seen: BTreeSet<String> = BTreeSet::new();
         for row in cases {
             let case = format!("{}|{}|{}", row.wave, row.kind, row.subject);
+            seen.insert(case.clone());
             let event = format!("lead-case:{case}");
+            active_muted_events.insert(event.clone());
             let already_recorded = state
                 .cooldown_skipped_events
                 .get(&event)
@@ -7456,6 +7468,21 @@ fn lead_step(
                 dirty = true;
             }
         }
+        let mut pruned_skipped = false;
+        state.cooldown_skipped_events.retain(|ev_id, rules| {
+            let is_lead_ev = ev_id.starts_with("question-due:") || ev_id.starts_with("lead-case:");
+            if is_lead_ev && !active_muted_events.contains(ev_id) && rules.remove(&rule.name) {
+                pruned_skipped = true;
+                return !rules.is_empty();
+            }
+            true
+        });
+        dirty |= pruned_skipped;
+        let before_cases = state.lead_cases.len();
+        state
+            .lead_cases
+            .retain(|k, _| seen.contains(k) || state.lead_turns.values().any(|t| t.case == *k));
+        dirty |= state.lead_cases.len() != before_cases;
         return dirty;
     }
     let mut seen: BTreeSet<String> = BTreeSet::new();
