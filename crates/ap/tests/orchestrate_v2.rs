@@ -2153,6 +2153,22 @@ fn muted_lead_start_cleans_stale_cases_and_reaudits_reappearing_lead_case() {
         request: Some("req-muted-lead".to_owned()),
     })
     .unwrap();
+    orch.upsert_rule(AutomationRule {
+        name: "other-rule".to_owned(),
+        event_kind: "wave_exception".to_owned(),
+        condition: RuleCondition {
+            always: true,
+            ..Default::default()
+        },
+        effect_action: "notify:local".to_owned(),
+        fallback_action: None,
+        enabled: true,
+        cooldown_seconds: 0,
+        last_fired_at: None,
+        max_retries: Some(3),
+        request: None,
+    })
+    .unwrap();
     let now = SystemTime::now();
     let epoch = now.duration_since(UNIX_EPOCH).unwrap().as_secs();
     let ts = utc_stamp(now);
