@@ -231,6 +231,38 @@ impl Ctx {
     }
 }
 
+/// Default staleness SLO in hours for intermittent/on-demand spokes (R16).
+pub const DEFAULT_STALENESS_SLO_HOURS: u64 = 72;
+const MIN_STALENESS_SLO_HOURS: u64 = 1;
+const MAX_STALENESS_SLO_HOURS: u64 = 8_760;
+
+/// Declarative spoke availability class for `hosts.pc` and `hosts.cloud` (R16).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AvailabilityClass {
+    AlwaysOn,
+    Intermittent,
+    OnDemand,
+}
+
+impl AvailabilityClass {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AlwaysOn => "always_on",
+            Self::Intermittent => "intermittent",
+            Self::OnDemand => "on_demand",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "always_on" => Some(Self::AlwaysOn),
+            "intermittent" => Some(Self::Intermittent),
+            "on_demand" => Some(Self::OnDemand),
+            _ => None,
+        }
+    }
+}
+
 /// The policy's member `hosts.pc` (R16).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pc {
@@ -333,6 +365,55 @@ fn token_ok(s: &str) -> bool {
             .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
 }
 
+fn parse_availability(
+    m: &serde_json::Map<String, Value>,
+    prefix: &str,
+    default_class: AvailabilityClass,
+) -> Result<(AvailabilityClass, u64), Failure> {
+    let availability_class = match m.get("availability_class") {
+        None => default_class,
+        Some(v) => v
+            .as_str()
+            .and_then(AvailabilityClass::parse)
+            .ok_or_else(|| {
+                invalid(
+                    &format!("{prefix}.availability_class"),
+                    "is not always_on, intermittent or on_demand",
+                )
+            })?,
+    };
+    let staleness_slo_hours = match m.get("staleness_slo_hours") {
+        None => DEFAULT_STALENESS_SLO_HOURS,
+        Some(v) => v
+            .as_u64()
+            .filter(|n| (MIN_STALENESS_SLO_HOURS..=MAX_STALENESS_SLO_HOURS).contains(n))
+            .ok_or_else(|| {
+                invalid(
+                    &format!("{prefix}.staleness_slo_hours"),
+                    "is not a whole number from 1 to 8760",
+                )
+            })?,
+    };
+    Ok((availability_class, staleness_slo_hours))
+}
+
+/// Reads `(availability_class, staleness_slo_hours)` for `hosts.<host>` (`"pc"` or `"cloud"`),
+/// falling back to `intermittent` / 72h for `"pc"` and `on_demand` / 72h for `"cloud"` when absent.
+pub fn host_availability(policy: &Value, host: &str) -> Result<(AvailabilityClass, u64), Failure> {
+    let default_class = match host {
+        "cloud" => AvailabilityClass::OnDemand,
+        _ => AvailabilityClass::Intermittent,
+    };
+    let Some(m) = policy
+        .get("hosts")
+        .and_then(|h| h.get(host))
+        .and_then(Value::as_object)
+    else {
+        return Ok((default_class, DEFAULT_STALENESS_SLO_HOURS));
+    };
+    parse_availability(m, &format!("hosts.{host}"), default_class)
+}
+
 /// The reader of the policy's `hosts` (R16): None without the member, else `pc` and optional `cloud`.
 pub fn all_hosts(policy: &Value) -> Result<Option<Hosts>, Failure> {
     let Some(hosts) = policy.get("hosts") else {
@@ -359,6 +440,8 @@ pub fn all_hosts(policy: &Value) -> Result<Option<Hosts>, Failure> {
                         "max_slots",
                         "cargo_jobs",
                         "slot_wait_seconds",
+                        "availability_class",
+                        "staleness_slo_hours",
                     ]
                     .contains(&k.as_str())
                 })
@@ -366,7 +449,7 @@ pub fn all_hosts(policy: &Value) -> Result<Option<Hosts>, Failure> {
         .ok_or_else(|| {
             invalid(
                 "hosts.pc",
-                "is not an object with exactly ssh, work and busy_load, and at most min_available_mb, stages, max_slots, cargo_jobs and slot_wait_seconds besides",
+                "is not an object with exactly ssh, work and busy_load, and at most min_available_mb, stages, max_slots, cargo_jobs, slot_wait_seconds, availability_class and staleness_slo_hours besides",
             )
         })?;
     let ssh = (m["ssh"].as_str())
@@ -446,6 +529,7 @@ pub fn all_hosts(policy: &Value) -> Result<Option<Hosts>, Failure> {
             })
         }
     };
+    let _ = parse_availability(m, "hosts.pc", AvailabilityClass::Intermittent)?;
     let pc = Pc {
         ssh: ssh.to_owned(),
         work: work.to_owned(),
@@ -474,6 +558,8 @@ pub fn all_hosts(policy: &Value) -> Result<Option<Hosts>, Failure> {
                                 "start",
                                 "wait_seconds",
                                 "monthly_hours",
+                                "availability_class",
+                                "staleness_slo_hours",
                             ]
                             .contains(&k.as_str())
                         })
@@ -481,7 +567,7 @@ pub fn all_hosts(policy: &Value) -> Result<Option<Hosts>, Failure> {
                 .ok_or_else(|| {
                     invalid(
                         "hosts.cloud",
-                        "is not an object with ssh, work, busy_load and start, and at most min_available_mb, wait_seconds and monthly_hours besides",
+                        "is not an object with ssh, work, busy_load and start, and at most min_available_mb, wait_seconds, monthly_hours, availability_class and staleness_slo_hours besides",
                     )
                 })?;
             let ssh = (cm["ssh"].as_str())
@@ -559,6 +645,7 @@ pub fn all_hosts(policy: &Value) -> Result<Option<Hosts>, Failure> {
                         )
                     })?,
             };
+            let _ = parse_availability(cm, "hosts.cloud", AvailabilityClass::OnDemand)?;
             Some(Cloud {
                 ssh: ssh.to_owned(),
                 work: work.to_owned(),
@@ -1429,7 +1516,12 @@ pub fn place_hosts_noted(
                 } else {
                     match placement(&hosts.pc, &probe) {
                         Some(reason) => Place::Here(reason, Some(probe)),
-                        None => Place::Pc { probe, head },
+                        None => {
+                            let dir = env_val(&env, "AP_ORCHESTRATE_DIR")
+                                .unwrap_or(crate::orchestrate::DEFAULT_STATE_DIR);
+                            record_host_switch_pc_recovery(Path::new(dir));
+                            Place::Pc { probe, head }
+                        }
                     }
                 }
             }
@@ -1489,7 +1581,7 @@ fn days_in_month(y: i64, m: i64) -> i64 {
 
 /// Parses an RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SS(.frac)?(Z|[+-]HH:MM)`) as UTC seconds
 /// since the Unix epoch.
-fn parse_rfc3339_utc_secs(raw: &str) -> Option<f64> {
+pub(crate) fn parse_rfc3339_utc_secs(raw: &str) -> Option<f64> {
     let s = raw.trim();
     let b = s.as_bytes();
     if b.len() < 20
@@ -2012,19 +2104,160 @@ fn finish_cloud_budget(
     Place::Here("cloud_budget", None)
 }
 
-/// Emits one `check_host_switch` orchestrate event on cloud placement (R4); failure never fails
-/// the check.
-fn emit_host_switch(env: &[(String, String)], wall: SystemTime, reason: &str, host: &str) {
-    let dir = env_val(env, "AP_ORCHESTRATE_DIR").unwrap_or(crate::orchestrate::DEFAULT_STATE_DIR);
+const HOST_SWITCH_STATE_FILE: &str = "host-switch-state.json";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HostSwitchLatch {
+    pub active_host: Option<String>,
+    pub transition_id: Option<String>,
+    pub notified_transition_id: Option<String>,
+    pub reason: Option<String>,
+    pub epoch: Option<u64>,
+}
+
+/// Deterministic `check_host_switch` transition identifier (`hsw-<epoch>-<host>-<reason>`).
+pub fn mint_host_switch_transition_id(epoch: u64, host: &str, reason: &str) -> String {
+    format!("hsw-{epoch}-{host}-{reason}")
+}
+
+/// Reads the durable host-switch dedup latch from `<dir>/host-switch-state.json`.
+pub fn load_host_switch_latch(dir: &Path) -> HostSwitchLatch {
+    let Ok(bytes) = fs::read(dir.join(HOST_SWITCH_STATE_FILE)) else {
+        return HostSwitchLatch::default();
+    };
+    let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
+        return HostSwitchLatch::default();
+    };
+    HostSwitchLatch {
+        active_host: v["active_host"].as_str().map(str::to_owned),
+        transition_id: v["transition_id"].as_str().map(str::to_owned),
+        notified_transition_id: v["notified_transition_id"].as_str().map(str::to_owned),
+        reason: v["reason"].as_str().map(str::to_owned),
+        epoch: v["epoch"].as_u64(),
+    }
+}
+
+fn save_host_switch_latch(dir: &Path, latch: &HostSwitchLatch) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    fs::create_dir_all(dir)?;
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(
+        ".{HOST_SWITCH_STATE_FILE}.{}.{seq}.tmp",
+        std::process::id()
+    ));
+    let target = dir.join(HOST_SWITCH_STATE_FILE);
+    let body = json!({
+        "active_host": latch.active_host,
+        "transition_id": latch.transition_id,
+        "notified_transition_id": latch.notified_transition_id,
+        "reason": latch.reason,
+        "epoch": latch.epoch,
+    });
+    let bytes = serde_json::to_vec_pretty(&body)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let res = (|| {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.set_permissions(fs::Permissions::from_mode(0o600))?;
+        f.write_all(&bytes)?;
+        f.write_all(b"\n")?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, &target)?;
+        if let Ok(d) = File::open(dir) {
+            let _ = d.sync_all();
+        }
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
+}
+
+/// Resets the host-switch latch back to `active_host = "pc"` on `Place::Pc` recovery so the next
+/// outage immediately emits a fresh `transition_id`.
+pub fn record_host_switch_pc_recovery(dir: &Path) {
+    let target = dir.join(HOST_SWITCH_STATE_FILE);
+    let latch = load_host_switch_latch(dir);
+    if latch.active_host.as_deref() == Some("cloud")
+        || (target.exists() && latch.active_host.as_deref() != Some("pc"))
+    {
+        let reset = HostSwitchLatch {
+            active_host: Some("pc".to_owned()),
+            transition_id: None,
+            notified_transition_id: None,
+            reason: None,
+            epoch: None,
+        };
+        let _ = save_host_switch_latch(dir, &reset);
+    }
+}
+
+/// Emits one deduplicated `check_host_switch` orchestrate event on cloud transition (R4).
+///
+/// - On `pc -> cloud` (or any non-`host` state), mints deterministic `hsw-<epoch>-<host>-<reason>`.
+/// - Calls `orch.emit_event(id = Some(transition_id))`.
+/// - Persists `notified_transition_id` atomically ONLY after `emit_event` returns `Ok`.
+/// - Suppresses steady-state repeats while `active_host == host` and `notified_transition_id == transition_id`.
+/// - Returns `Ok(Some(transition_id))` when emitted, `Ok(None)` when suppressed, or `Err(msg)` when emit failed.
+pub fn emit_host_switch_in(
+    dir: &Path,
+    wall: SystemTime,
+    reason: &str,
+    host: &str,
+) -> Result<Option<String>, String> {
+    let mut latch = load_host_switch_latch(dir);
+    let epoch = wall
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let transition_id = if latch.active_host.as_deref() == Some(host) {
+        if latch.notified_transition_id.is_some()
+            && latch.notified_transition_id == latch.transition_id
+        {
+            return Ok(None);
+        }
+        latch
+            .transition_id
+            .clone()
+            .unwrap_or_else(|| mint_host_switch_transition_id(epoch, host, reason))
+    } else {
+        mint_host_switch_transition_id(epoch, host, reason)
+    };
+    latch.active_host = Some(host.to_owned());
+    latch.transition_id = Some(transition_id.clone());
+    latch.reason = Some(reason.to_owned());
+    latch.epoch = Some(epoch);
+
     let orch = crate::orchestrate::Orchestrator::new(dir);
     let req = crate::orchestrate::EmitRequest {
-        id: None,
+        id: Some(transition_id.clone()),
         event_kind: "check_host_switch".to_owned(),
         session: None,
         signal_kind: None,
         payload: json!({"reason": reason, "host": host}),
     };
-    let _ = orch.emit_event(&req, wall);
+    match orch.emit_event(&req, wall) {
+        Ok(_) => {
+            latch.notified_transition_id = Some(transition_id.clone());
+            let _ = save_host_switch_latch(dir, &latch);
+            Ok(Some(transition_id))
+        }
+        Err(e) => Err(e.detail),
+    }
+}
+
+/// Emits one `check_host_switch` orchestrate event on cloud placement (R4); failure never fails
+/// the check.
+fn emit_host_switch(env: &[(String, String)], wall: SystemTime, reason: &str, host: &str) {
+    let dir = env_val(env, "AP_ORCHESTRATE_DIR").unwrap_or(crate::orchestrate::DEFAULT_STATE_DIR);
+    let _ = emit_host_switch_in(Path::new(dir), wall, reason, host);
 }
 
 fn note_cloud_unreachable(
