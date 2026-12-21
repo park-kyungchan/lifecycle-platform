@@ -563,6 +563,59 @@ if [ "$mode" = sql ]; then
         code=tier1_verify_failed; remote_state=none; finish 4
       }
     done
+    # Copy `<store>/roles.json` when present (matching `ont` principal.rs R113
+    # rules: regular non-symlink, owned by uid 0 or real uid, not group/other
+    # writable, <= 65536 bytes) into `$t1dir/roles.json` with mode 0600 so
+    # role-checked academy stores admit `ONT_ROLE=academy`.
+    python3 -I -c '
+import errno, os, stat, sys
+ROLES_MAX = 65536
+src = os.path.join(sys.argv[1], "roles.json")
+dst = os.path.join(sys.argv[2], "roles.json")
+rflags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0) | getattr(os, "O_CLOEXEC", 0)
+try:
+    fd = os.open(src, rflags)
+except OSError as e:
+    if e.errno == errno.ENOENT:
+        sys.exit(0)
+    sys.exit(1)
+try:
+    st = os.fstat(fd)
+    uid = os.getuid()
+    if not stat.S_ISREG(st.st_mode) or st.st_uid not in (0, uid) or (st.st_mode & 0o022) != 0:
+        sys.exit(1)
+    chunks = []
+    total = 0
+    while total <= ROLES_MAX:
+        chunk = os.read(fd, ROLES_MAX + 1 - total)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    if total > ROLES_MAX:
+        sys.exit(1)
+    data = b"".join(chunks)
+finally:
+    os.close(fd)
+wflags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+wfd = os.open(dst, wflags, 0o600)
+try:
+    os.fchmod(wfd, 0o600)
+    view = memoryview(data)
+    written = 0
+    while written < len(data):
+        n = os.write(wfd, view[written:])
+        if n <= 0:
+            sys.exit(1)
+        written += n
+finally:
+    os.close(wfd)
+' "$store" "$t1dir" 2> /dev/null || {
+      rm -rf -- "$t1dir"
+      pass_backup=failed; pass_backup_code=tier1_verify_failed
+      [ -z "$remote" ] || { pass_copy=skipped; pass_copy_code=tier1_verify_failed; }
+      code=tier1_verify_failed; remote_state=none; finish 4
+    }
     t1_out=$(printf '{}' | ONT_ROLE=academy ont --sql-store "$t1dir" describe 2> /dev/null) || t1_out=""
     t1_ok=$(python3 -I -c '
 import json, sys

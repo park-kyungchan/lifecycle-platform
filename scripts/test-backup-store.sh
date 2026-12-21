@@ -24,6 +24,29 @@ if [ "$1" = --sql-store ] && [ "$3" = describe ] && [ "$#" -eq 3 ]; then
   [ "${ONT_ROLE:-}" = academy ] || { echo '{"code":"role_not_admitted","status":"refused"}'; exit 2; }
   [ -d "$2" ] || { echo '{"code":"store_not_found","status":"refused"}'; exit 2; }
   [ -z "${ONT_DESCRIBE_FAIL:-}" ] || { echo '{"code":"store_failure","status":"refused"}'; exit 2; }
+  roles_res=$(python3 -I -c '
+import json, os, stat, sys
+p = os.path.join(sys.argv[1], "roles.json")
+if not os.path.lexists(p):
+    print("roles_file_absent")
+    sys.exit(0)
+try:
+    st = os.lstat(p)
+    uid = os.getuid()
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        print("roles_file_unusable"); sys.exit(0)
+    if st.st_uid not in (0, uid) or (st.st_mode & 0o777) != 0o600:
+        print("roles_file_unusable"); sys.exit(0)
+    data = json.load(open(p, "r", encoding="utf-8"))
+    roles = data.get("principals", {}).get(f"uid:{uid}", [])
+    if isinstance(roles, list) and "academy" in roles:
+        print("ok")
+    else:
+        print("role_not_listed")
+except Exception:
+    print("roles_file_unusable")
+' "$2")
+  [ "$roles_res" = ok ] || { printf '{"code":"role_not_admitted","detail":"%s","status":"refused"}\n' "$roles_res"; exit 2; }
   echo '{"status":"ok","result":{"domains":["academy_memory","academy_read"]}}'
   exit 0
 fi
@@ -714,7 +737,46 @@ rm -rf "$state" "$t/remote/r/dir"; mkdir -p "$t/remote/r/dir"
 : > "$t/remote/r/dir/academy_read-20200201T000000Z-dddddddddddd.sqlite.gpg"
 printf '{"store":"%s","state":"%s","remote":"r:dir","recipient":"%s","keep":1}\n' "$acad_store" "$state" "$rcp" > "$t/c.json"
 
-# 1. Academy Tier-1 verify failure -> exit 4, code tier1_verify_failed, zero gpg/rclone calls.
+# 1a. Missing roles.json on a role-checked academy store -> exit 4, tier1_verify_failed, zero gpg/rclone calls.
+: > "$t/calls.log"; run
+{ [ "$rc" -eq 4 ] && [ "$(rec 'r["code"]')" = tier1_verify_failed ] && nothing_left && state_clean; } \
+  && ok "academy missing roles.json: exit 4, tier1_verify_failed, nothing encrypted or copied" \
+  || bad "academy missing roles.json rc=$rc $(cat "$t/out" "$t/err" "$t/calls.log")"
+
+# 1b. Symlink roles.json -> rejected before invoking describe (exit 4, tier1_verify_failed).
+acad_uid=$(id -u)
+printf '{"principals":{"uid:%s":["academy"]}}\n' "$acad_uid" > "$t/outside-roles.json"
+chmod 0600 "$t/outside-roles.json"
+ln -s "$t/outside-roles.json" "$acad_store/roles.json"
+: > "$t/calls.log"; run
+{ [ "$rc" -eq 4 ] && [ "$(rec 'r["code"]')" = tier1_verify_failed ] && ! grep -q '^ont --role=academy' "$t/calls.log" && nothing_left && state_clean; } \
+  && ok "academy symlink roles.json: exit 4, tier1_verify_failed before describe" \
+  || bad "academy symlink roles.json rc=$rc $(cat "$t/out" "$t/err" "$t/calls.log")"
+rm -f "$acad_store/roles.json"
+
+# 1c. Group-writable or world-writable roles.json -> rejected before invoking describe (exit 4, tier1_verify_failed).
+printf '{"principals":{"uid:%s":["academy"]}}\n' "$acad_uid" > "$acad_store/roles.json"
+for bad_mode in 0660 0646; do
+  chmod "$bad_mode" "$acad_store/roles.json"
+  : > "$t/calls.log"; run
+  { [ "$rc" -eq 4 ] && [ "$(rec 'r["code"]')" = tier1_verify_failed ] && ! grep -q '^ont --role=academy' "$t/calls.log" && nothing_left && state_clean; } \
+    && ok "academy roles.json mode $bad_mode: exit 4, tier1_verify_failed before describe" \
+    || bad "academy roles.json mode $bad_mode rc=$rc $(cat "$t/out" "$t/err" "$t/calls.log")"
+done
+
+# 1d. Valid regular roles.json that does not admit academy -> exit 4, tier1_verify_failed.
+printf '{"principals":{"uid:%s":["reader"]}}\n' "$acad_uid" > "$acad_store/roles.json"
+chmod 0644 "$acad_store/roles.json"
+: > "$t/calls.log"; run
+{ [ "$rc" -eq 4 ] && [ "$(rec 'r["code"]')" = tier1_verify_failed ] && grep -q '^ont --role=academy --sql-store ' "$t/calls.log" && nothing_left && state_clean; } \
+  && ok "academy roles.json without academy role: exit 4, tier1_verify_failed" \
+  || bad "academy roles.json unlisted rc=$rc $(cat "$t/out" "$t/err" "$t/calls.log")"
+
+# Install valid 0644 roles.json admitting academy for the current uid (copied as 0600 into t1dir).
+printf '{"principals":{"uid:%s":["academy"]}}\n' "$acad_uid" > "$acad_store/roles.json"
+chmod 0644 "$acad_store/roles.json"
+
+# 1e. Academy Tier-1 verify failure -> exit 4, code tier1_verify_failed, zero gpg/rclone calls.
 : > "$t/calls.log"; ONT_DESCRIBE_FAIL=1 run
 { [ "$rc" -eq 4 ] && [ "$(rec 'r["code"]')" = tier1_verify_failed ] && nothing_left && state_clean; } \
   && ok "academy Tier-1 describe failure: exit 4, tier1_verify_failed, nothing encrypted or copied" \
