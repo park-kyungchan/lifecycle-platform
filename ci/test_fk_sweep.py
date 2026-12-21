@@ -307,6 +307,37 @@ class FkSweepTest(unittest.TestCase):
             "2026-12-21T00:00:00Z",
         )
 
+    def test_rule_name_with_colon_and_length_over_64_accepted(self):
+        long_name = "rule:valid-" + ("x" * 80)
+        orch_payload = {
+            "rules_count": 2,
+            "sessions_count": 0,
+            "inbox_depth": 0,
+            "rules": [
+                {"name": "rule:valid", "enabled": True},
+                {"name": long_name, "enabled": False},
+            ],
+            "effective_modes": {"rule:valid": "active", long_name: "paused"},
+            "paused_rules": {
+                long_name: {
+                    "rule": long_name,
+                    "reason": "operator_hold",
+                    "paused_at": fresh_ts(),
+                    "failure_signature": "manual",
+                    "consecutive_failures": 0,
+                    "manual": True,
+                    "mode": "paused",
+                }
+            },
+        }
+        fake_run, _ = make_runner({"ap orchestrate status": (0, json.dumps(orch_payload), "")})
+        rc, out = self._run_main(fake_run, ["--strict"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(out["probe_errors"], [])
+        self.assertEqual(out["orch"]["effective_modes"]["rule:valid"], "active")
+        self.assertEqual(out["orch"]["effective_modes"][long_name], "paused")
+        self.assertEqual(out["orch"]["disabled_rules"], [long_name])
+
 
 if __name__ == "__main__":
     unittest.main()

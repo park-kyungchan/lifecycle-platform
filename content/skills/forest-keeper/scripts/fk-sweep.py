@@ -8,7 +8,7 @@ G,D,S,I,U,L=os.environ.get,lambda x:x if isinstance(x,dict)else{},str,isinstance
 W,R,V,B=P(G("FK_WORK_DIR","/root/workspace/work/ws-work-consolidation")),P(G("FK_REPO_DIR","/root/workspace/platforms/lifecycle-platform")),"/var/lib/","/var/lib/agent-platform"
 FREEZE_PATH,ADHOC_DIR,LEDGER_DIR=P(G("FK_FREEZE_PATH",f"{V}ontology-platform/ont/v2/schema-freeze.json")),P(G("FK_ADHOC_DIR",f"{B}/runs/adhoc")),P(G("FK_LEDGER_DIR",f"{B}/api"))
 WORK_DIR,REPO_DIR,BUILD_LOCK_PATH,ARCHIVE_LOCK_PATH=W,R,P(f"{B}/build.lock"),P(f"{B}/archive/lock")
-LR,AL,SRN=re.compile(r"\[lane:(execution_order|design_intake|side_artifact|preference|stop)\]"),re.compile(r"\[lane:([^\]]+)\]"),re.compile(r"[A-Za-z0-9._-]{1,64}")
+LR,AL,SRN=re.compile(r"\[lane:(execution_order|design_intake|side_artifact|preference|stop)\]"),re.compile(r"\[lane:([^\]]+)\]"),re.compile(r"[A-Za-z0-9._:-]{1,128}")
 OFA,FBS,QP,UR="open_findings_by_age","findings_by_state","quota_pools","unrouted_readings"
 RK,F,Q,J,C={"active":0,"muted":1,"paused":2,"disabled":3},"FROM work.object_","SELECT ","json_build_object","coalesce((SELECT "
 A,E,K,X,O,Z="json_agg","'{}'::json","'[]'::json","count(*)","WHERE state='open'","ORDER BY _key"

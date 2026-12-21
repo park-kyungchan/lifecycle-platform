@@ -1060,13 +1060,14 @@ fn causal_resume_verifies_all_three_evidence_kinds_and_rejects_bad_or_noop() {
         .unwrap_err();
     assert_eq!(e2.code, "evidence_ref_unverified");
 
-    // 3. No-op deliver/last.json end=current rejected for installed_commit.
+    // 3. No-op deliver/last.json end=current with NO valid post-pause install object is rejected.
     let mut fake_noop = FakeTruthSystem::new();
     fake_noop.ap_version = format!("ap 0.1.0 {sha}\n");
     fake_noop.files.insert(
         "/var/lib/agent-platform/deliver/last.json".to_owned(),
         serde_json::to_vec(&json!({"end": "current", "tip": sha})).unwrap(),
     );
+    fake_noop.push_ont(wrap_search("install", vec![]));
     let e3 = orch
         .resume_rule_with_sys(
             &mut fake_noop,
@@ -1077,9 +1078,14 @@ fn causal_resume_verifies_all_three_evidence_kinds_and_rejects_bad_or_noop() {
         .unwrap_err();
     assert_eq!(e3.code, "evidence_ref_unverified");
 
-    // 4. Valid installed_commit with closed installed object after paused_at succeeds atomically.
+    // 4. Valid installed_commit with closed installed object after paused_at succeeds even if
+    //    a later periodic deliver tick wrote deliver/last.json end=current.
     let mut fake_ok = FakeTruthSystem::new();
     fake_ok.ap_version = format!("ap 0.1.0 {sha}\n");
+    fake_ok.files.insert(
+        "/var/lib/agent-platform/deliver/last.json".to_owned(),
+        serde_json::to_vec(&json!({"end": "current", "tip": sha})).unwrap(),
+    );
     fake_ok.push_ont(wrap_search(
         "install",
         vec![(
@@ -1157,6 +1163,63 @@ fn causal_resume_verifies_all_three_evidence_kinds_and_rejects_bad_or_noop() {
         .unwrap_err()
         .code,
         "evidence_ref_unverified"
+    );
+
+    // 8. pause_rule and disable_rule on an auto-paused rule preserve manual=false, paused_at, failure_signature.
+    reset_auto_pause();
+    let orig = orch.load_state().unwrap().paused_rules["causal-rule"].clone();
+    let paused = orch
+        .pause_rule(
+            "causal-rule",
+            "manual_note",
+            t_pause + Duration::from_secs(300),
+        )
+        .unwrap();
+    assert!(!paused.manual);
+    assert_eq!(paused.paused_at, orig.paused_at);
+    assert_eq!(paused.failure_signature, orig.failure_signature);
+    let disabled = orch
+        .disable_rule(
+            "causal-rule",
+            "owner_stop",
+            t_pause + Duration::from_secs(600),
+        )
+        .unwrap();
+    assert!(!disabled.manual);
+    assert_eq!(disabled.mode, RuleMode::Disabled);
+    assert_eq!(disabled.paused_at, orig.paused_at);
+    assert_eq!(disabled.failure_signature, orig.failure_signature);
+    assert_eq!(
+        orch.resume_rule_with_sys(&mut fake, "causal-rule", None, None)
+            .unwrap_err()
+            .code,
+        "evidence_ref_unverified"
+    );
+
+    // 9. Planned finding with pre-pause last_seen_at succeeds via linked unit.added_at >= paused_at.
+    let mut fake_link = FakeTruthSystem::new();
+    fake_link.push_ont(wrap_obj(
+        "finding",
+        "f-plan-link",
+        "h1",
+        json!({
+            "state": "planned",
+            "last_seen_at": before,
+            "unit": {"native_key": "u-fix"},
+            "summary": "fix boom_sig",
+            "detector": "watch:delivery"
+        }),
+    ));
+    fake_link.push_ont(wrap_obj("unit", "u-fix", "h1", json!({"added_at": after})));
+    assert!(
+        orch.resume_rule_with_sys(
+            &mut fake_link,
+            "causal-rule",
+            Some("finding:f-plan-link"),
+            None
+        )
+        .unwrap()
+        .enabled
     );
     let _ = fs::remove_dir_all(&tmp);
 }
@@ -1341,35 +1404,75 @@ fn outbox_sanitization_zero_secret_leakage_across_text_event_and_legacy_pending(
             event: "digest:2026-W51".into(),
             text: format!("weekly digest 2026-W51: urgent=1 act=1 info=0; oldest_act=[{sec_dig}]"),
         },
+        OutboxEntry {
+            id: "n6".into(),
+            at: ts.clone(),
+            rule: "r".into(),
+            event: "synthetic_private_marker".into(),
+            text: "check_host_switch: host=mars reason=pc_unreachable".into(),
+        },
+        OutboxEntry {
+            id: "n7".into(),
+            at: ts.clone(),
+            rule: "r".into(),
+            event: "check_host_switch".into(),
+            text: "check_host_switch: host=cloud reason=not_in_closed_enum".into(),
+        },
+        OutboxEntry {
+            id: "n8".into(),
+            at: ts.clone(),
+            rule: "r".into(),
+            event: "quota-weekly-low-openai-acct-2026-W51".into(),
+            text: "quota_weekly_low: openai acct 10% left, resets 2026-12-20T00:00:00Z".into(),
+        },
     ];
-    st.outbox_seq = 5;
+    st.outbox_seq = 8;
     fs::write(
         tmp.join("state.json"),
         serde_json::to_vec_pretty(&st).unwrap(),
     )
     .unwrap();
 
-    // Tick processes legacy pending + live urgent finding with synthetic secrets in key/detector/summary.
+    // Tick processes legacy pending + live urgent finding with synthetic secrets in key/detector/summary,
+    // plus a finding whose raw key is already shaped like `finding_sha12:<hex>` (must still be hashed).
+    let spoofing_key = "finding_sha12:0123456789ab";
     let mut fake = FakeTruthSystem::new();
     fake.push_ont(wrap_search(
         "finding",
-        vec![(
-            sec_key,
-            json!({
-                "severity": "urgent",
-                "kind": "bogus_kind",
-                "detector": sec_det,
-                "summary": sec_sum,
-                "first_seen_at": ts,
-            }),
-        )],
+        vec![
+            (
+                sec_key,
+                json!({
+                    "severity": "urgent",
+                    "kind": "bogus_kind",
+                    "detector": sec_det,
+                    "summary": sec_sum,
+                    "first_seen_at": ts,
+                }),
+            ),
+            (
+                spoofing_key,
+                json!({
+                    "severity": "urgent",
+                    "kind": "incident",
+                    "detector": "watch:services",
+                    "summary": "spoof",
+                    "first_seen_at": ts,
+                }),
+            ),
+        ],
     ));
     let rep = orch.tick_with(&mut fake, now).unwrap();
-    assert_eq!(rep.rules_fired, 1);
+    assert_eq!(rep.rules_fired, 2);
 
     // Check raw outbox.jsonl has 0/N secret leakage.
     let raw_outbox = fs::read_to_string(tmp.join("outbox.jsonl")).unwrap();
-    for s in secrets {
+    for s in secrets.into_iter().chain([
+        "synthetic_private_marker",
+        "not_in_closed_enum",
+        "openai",
+        spoofing_key,
+    ]) {
         assert!(
             !raw_outbox.contains(s),
             "outbox.jsonl leaked {s}: {raw_outbox}"
@@ -1383,7 +1486,12 @@ fn outbox_sanitization_zero_secret_leakage_across_text_event_and_legacy_pending(
     fake.push_ont(wrap_search("unit", vec![]));
     let status = orch.status_with_store(&mut fake).unwrap();
     for e in &status.outbox_recent {
-        for s in secrets {
+        for s in secrets.into_iter().chain([
+            "synthetic_private_marker",
+            "not_in_closed_enum",
+            "openai",
+            spoofing_key,
+        ]) {
             assert!(
                 !e.event.contains(s),
                 "outbox_recent.event leaked {s}: {:?}",
@@ -1396,6 +1504,98 @@ fn outbox_sanitization_zero_secret_leakage_across_text_event_and_legacy_pending(
             );
         }
     }
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn muted_rule_evaluates_and_records_muted_without_dispatching_outbox() {
+    let tmp = std::env::temp_dir().join(format!("ap-orch-v2-muted-{}", std::process::id()));
+    let store = tmp.join("store");
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&store).unwrap();
+    let orch = Orchestrator::with_store(&tmp, &store);
+    orch.upsert_rule(AutomationRule {
+        name: "muted-urgent".to_owned(),
+        event_kind: "finding_urgent".to_owned(),
+        condition: RuleCondition {
+            always: true,
+            ..Default::default()
+        },
+        effect_action: "notify:local".to_owned(),
+        fallback_action: None,
+        enabled: true,
+        cooldown_seconds: 0,
+        last_fired_at: None,
+        max_retries: Some(3),
+        request: None,
+    })
+    .unwrap();
+    let now = SystemTime::now();
+    let ts = utc_stamp(now);
+    let mut st = orch.load_state().unwrap();
+    st.rule_modes
+        .insert("muted-urgent".to_owned(), RuleMode::Muted);
+    st.paused_rules.insert(
+        "muted-urgent".to_owned(),
+        ap::orchestrate::AutoPauseRecord {
+            rule: "muted-urgent".to_owned(),
+            reason: "fail_rate_24_of_30".to_owned(),
+            paused_at: ts.clone(),
+            failure_signature: "flaky".to_owned(),
+            consecutive_failures: 0,
+            manual: false,
+            mode: RuleMode::Muted,
+        },
+    );
+    st.outbox_pending.clear();
+    fs::write(
+        tmp.join("state.json"),
+        serde_json::to_vec_pretty(&st).unwrap(),
+    )
+    .unwrap();
+
+    let mut fake = FakeTruthSystem::new();
+    fake.push_ont(wrap_search(
+        "finding",
+        vec![(
+            "f-mute-1",
+            json!({
+                "severity": "urgent",
+                "kind": "incident",
+                "detector": "watch:services",
+                "summary": "muted finding",
+                "first_seen_at": ts,
+            }),
+        )],
+    ));
+    let rep = orch.tick_with(&mut fake, now).unwrap();
+    assert_eq!(rep.rules_fired, 0);
+    assert!(
+        rep.executions
+            .iter()
+            .any(|e| e.rule == "muted-urgent" && e.status == "muted")
+    );
+    assert!(!tmp.join("outbox.jsonl").exists());
+    let st_after = orch.load_state().unwrap();
+    assert!(st_after.notified.is_empty());
+
+    // Second tick does not re-record the same muted event.
+    fake.push_ont(wrap_search(
+        "finding",
+        vec![(
+            "f-mute-1",
+            json!({
+                "severity": "urgent",
+                "kind": "incident",
+                "detector": "watch:services",
+                "summary": "muted finding",
+                "first_seen_at": ts,
+            }),
+        )],
+    ));
+    let rep2 = orch.tick_with(&mut fake, now).unwrap();
+    assert_eq!(rep2.rules_fired, 0);
+    assert!(rep2.executions.is_empty());
     let _ = fs::remove_dir_all(&tmp);
 }
 

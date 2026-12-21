@@ -632,6 +632,18 @@ fn rule_mode_str(mode: RuleMode) -> &'static str {
     }
 }
 
+fn normalized_pause_mode(rec: &AutoPauseRecord) -> RuleMode {
+    if rec.mode != RuleMode::Active {
+        rec.mode
+    } else if rec.manual {
+        RuleMode::Paused
+    } else if rec.reason.starts_with("fail_rate_") {
+        RuleMode::Muted
+    } else {
+        RuleMode::Paused
+    }
+}
+
 /// Canonical single-source effective rule mode with precedence `Disabled(3) > Paused(2) > Muted(1) > Active(0)`.
 /// Covers all 10 partition rows of `{enabled} x {rule_modes} x {paused_rules}`:
 /// - Row 1: `(None, None, true)` -> `(Active, None)`
@@ -639,9 +651,9 @@ fn rule_mode_str(mode: RuleMode) -> &'static str {
 /// - Row 3: `(Some(Active), None, true)` -> `(Active, None)`
 /// - Row 4: `(Some(Active), None, false)` -> `(Disabled, Some(EnabledFalseWithActiveMode))`
 /// - Rows 5-7: `(Some(Muted|Paused|Disabled), None, _)` -> `(m_map, None)`
-/// - Row 8: `(None, Some(rec), _)` -> `(rec.mode, None)`
-/// - Row 9: `(Some(m), Some(rec), _)` with `m == rec.mode && m != Active` -> `(m, None)`
-/// - Row 10: `(Some(m), Some(rec), _)` otherwise -> `(max_severity(m, rec.mode), Some(ZombieOrModeMismatch))`
+/// - Row 8: `(None, Some(rec), _)` -> `(normalized_pause_mode(rec), None)`
+/// - Row 9: `(Some(m), Some(rec), _)` with `m == normalized_pause_mode(rec) && m != Active` -> `(m, None)`
+/// - Row 10: `(Some(m), Some(rec), _)` otherwise -> `(max_severity(m, normalized_pause_mode(rec)), Some(ZombieOrModeMismatch))`
 pub(crate) fn effective_rule_mode(
     state: &DurableState,
     rule: &AutomationRule,
@@ -668,15 +680,16 @@ pub(crate) fn effective_rule_mode(
             }
         }
         (Some(m_map), None) => (m_map, None),
-        (None, Some(rec)) => (rec.mode, None),
+        (None, Some(rec)) => (normalized_pause_mode(rec), None),
         (Some(m_map), Some(rec)) => {
-            if m_map == rec.mode && m_map != RuleMode::Active {
+            let rec_mode = normalized_pause_mode(rec);
+            if m_map == rec_mode && m_map != RuleMode::Active {
                 (m_map, None)
             } else {
-                let max_mode = if rule_mode_severity(m_map) >= rule_mode_severity(rec.mode) {
+                let max_mode = if rule_mode_severity(m_map) >= rule_mode_severity(rec_mode) {
                     m_map
                 } else {
-                    rec.mode
+                    rec_mode
                 };
                 (max_mode, Some(ConflictKind::ZombieOrModeMismatch))
             }
@@ -686,6 +699,14 @@ pub(crate) fn effective_rule_mode(
 
 fn is_rule_active(state: &DurableState, rule: &AutomationRule) -> bool {
     effective_rule_mode(state, rule).0 == RuleMode::Active
+}
+
+/// Active and Muted rules evaluate conditions and record audit outcomes; only Paused/Disabled skip evaluation.
+fn rule_evaluates(state: &DurableState, rule: &AutomationRule) -> bool {
+    matches!(
+        effective_rule_mode(state, rule).0,
+        RuleMode::Active | RuleMode::Muted
+    )
 }
 
 /// Default legacy manual owing-use cutoff timestamp (UTC ISO-8601).
@@ -709,7 +730,6 @@ const KNOWN_DETECTORS: &[&str] = &[
 
 const REDACTED_LEGACY_ENTRY: &str = "[redacted_legacy_outbox_entry]";
 const DEFAULT_INSTALLED_AP: &str = "/usr/local/bin/ap";
-const DEFAULT_DELIVER_LAST_JSON: &str = "/var/lib/agent-platform/deliver/last.json";
 
 /// Consecutive identical terminal failures that trigger Automatic Pausing.
 pub const AUTO_PAUSE_CONSECUTIVE_FAILURES: usize = 3;
@@ -2284,11 +2304,11 @@ impl Orchestrator {
         let has_finding_urgent_rule = state
             .rules
             .values()
-            .any(|r| is_rule_active(&state, r) && r.event_kind == "finding_urgent");
+            .any(|r| rule_evaluates(&state, r) && r.event_kind == "finding_urgent");
         let has_weekly_digest_rule = state
             .rules
             .values()
-            .any(|r| is_rule_active(&state, r) && r.event_kind == "weekly_digest");
+            .any(|r| rule_evaluates(&state, r) && r.event_kind == "weekly_digest");
         let current_week = iso_week_year(now);
         let needs_weekly_digest = has_weekly_digest_rule
             && state.last_digest_week.as_deref() != Some(current_week.as_str());
@@ -3335,6 +3355,33 @@ fn is_valid_weekly_digest_text(text: &str) -> bool {
     items.len() <= 10 && items.iter().all(|it| is_finding_sha12(it))
 }
 
+fn is_safe_pool_account(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 32
+        && !s.contains("..")
+        && !s.starts_with('.')
+        && !s.ends_with('.')
+        && s.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
+        })
+}
+
+const KNOWN_CHECK_HOST_SWITCH_REASONS: &[&str] = &[
+    "pc_unreachable",
+    "pc_held",
+    "pc_busy",
+    "pc_memory_low",
+    "pc_engine_differs",
+    "pc_cmd_timeout",
+    "cloud_unreachable",
+    "cloud_budget",
+    "cloud_start_failed",
+    "cloud_engine_differs",
+    "cloud_busy",
+    "cloud_memory_low",
+    "unknown",
+];
+
 fn is_valid_check_host_switch_text(text: &str) -> bool {
     let body = text.strip_prefix("[fallback] ").unwrap_or(text);
     let Some(rest) = body.strip_prefix("check_host_switch: host=") else {
@@ -3343,7 +3390,7 @@ fn is_valid_check_host_switch_text(text: &str) -> bool {
     let Some((host, reason)) = rest.split_once(" reason=") else {
         return false;
     };
-    is_safe_ident(host, 64) && is_safe_reason_code(reason, 64)
+    matches!(host, "pc" | "cloud" | "local") && KNOWN_CHECK_HOST_SWITCH_REASONS.contains(&reason)
 }
 
 fn is_valid_quota_weekly_low_text(text: &str) -> bool {
@@ -3362,7 +3409,10 @@ fn is_valid_quota_weekly_low_text(text: &str) -> bool {
     };
     let pct_ok = pct == "unknown" || pct.parse::<i64>().is_ok_and(|p| (0..=100).contains(&p));
     let reset_ok = resets_at == "at an unknown time" || parse_utc_stamp(resets_at).is_some();
-    is_safe_ident(runtime, 32) && is_safe_ident(account, 64) && pct_ok && reset_ok
+    matches!(runtime, "agy" | "codex" | "claude")
+        && is_safe_pool_account(account)
+        && pct_ok
+        && reset_ok
 }
 
 fn is_valid_action_fallback_text(text: &str) -> bool {
@@ -3375,7 +3425,7 @@ fn is_valid_action_fallback_text(text: &str) -> bool {
     let Some((subject, reason)) = rest.split_once(": ") else {
         return false;
     };
-    is_safe_token(subject, 160) && is_safe_reason_code(reason, 128)
+    is_safe_ident(subject, 128) && is_safe_reason_code(reason, 128)
 }
 
 fn is_valid_unit_stalled_text(text: &str) -> bool {
@@ -3424,6 +3474,48 @@ fn is_valid_auto_paused_text(text: &str) -> bool {
     is_safe_ident(rule, 128) && is_safe_reason_code(reason, 128)
 }
 
+fn is_valid_quota_weekly_low_event(event: &str) -> bool {
+    let Some(rest) = event.strip_prefix("quota-weekly-low-") else {
+        return false;
+    };
+    let Some(after_rt) = rest
+        .strip_prefix("agy-")
+        .or_else(|| rest.strip_prefix("codex-"))
+        .or_else(|| rest.strip_prefix("claude-"))
+    else {
+        return false;
+    };
+    // Suffix is either `-YYYY-Www` (9 bytes) or `-YYYY-MM-DDTHH:MM:SSZ` (21 bytes).
+    let account = if after_rt.len() > 21
+        && after_rt.as_bytes()[after_rt.len() - 21] == b'-'
+        && parse_utc_stamp(&after_rt[after_rt.len() - 20..]).is_some()
+    {
+        &after_rt[..after_rt.len() - 21]
+    } else if after_rt.len() > 9
+        && after_rt.as_bytes()[after_rt.len() - 9] == b'-'
+        && is_iso_week(&after_rt[after_rt.len() - 8..])
+    {
+        &after_rt[..after_rt.len() - 9]
+    } else {
+        return false;
+    };
+    is_safe_pool_account(account)
+}
+
+/// Ingress-time event sanitization: unconditionally SHA-256 hashes raw `finding_key`
+/// even when the caller passes a string shaped like `finding_sha12:<hex>`.
+fn sanitize_outbox_event_ingress(event: &str) -> String {
+    if let Some(raw_key) = event
+        .strip_prefix("finding-urgent:")
+        .or_else(|| event.strip_prefix("finding_urgent:"))
+    {
+        return format!("finding-urgent:{}", finding_sha12(raw_key));
+    }
+    sanitize_outbox_event(event)
+}
+
+/// Serializer/read boundary event sanitization: preserves already-formatted `finding_sha12:<12hex>`
+/// and strictly rejects unknown event names or invalid variable slots.
 fn sanitize_outbox_event(event: &str) -> String {
     if let Some(raw_key) = event
         .strip_prefix("finding-urgent:")
@@ -3453,17 +3545,29 @@ fn sanitize_outbox_event(event: &str) -> String {
         };
     }
     if let Some(rest) = event.strip_prefix("unit_stalled:") {
-        return if is_safe_token(rest, 160) {
+        return if rest.len() <= 160
+            && !rest.is_empty()
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+        {
             event.to_owned()
         } else {
             REDACTED_LEGACY_ENTRY.to_owned()
         };
     }
-    if event.starts_with("quota-weekly-low-")
-        || event.starts_with("quota_weekly_low")
-        || event.starts_with("check_host_switch")
-    {
-        return if is_safe_token(event, 160) {
+    if event.starts_with("quota-weekly-low-") {
+        return if is_valid_quota_weekly_low_event(event) {
+            event.to_owned()
+        } else {
+            REDACTED_LEGACY_ENTRY.to_owned()
+        };
+    }
+    if event == "quota_weekly_low" || event == "check_host_switch" {
+        return event.to_owned();
+    }
+    if let Some(seq) = event.strip_prefix("evt-") {
+        return if is_u64_digits(seq) {
             event.to_owned()
         } else {
             REDACTED_LEGACY_ENTRY.to_owned()
@@ -3480,11 +3584,7 @@ fn sanitize_outbox_event(event: &str) -> String {
             REDACTED_LEGACY_ENTRY.to_owned()
         };
     }
-    if is_safe_ident(event, 128) {
-        event.to_owned()
-    } else {
-        REDACTED_LEGACY_ENTRY.to_owned()
-    }
+    REDACTED_LEGACY_ENTRY.to_owned()
 }
 
 fn sanitize_outbox_text(text: &str) -> String {
@@ -3529,13 +3629,13 @@ fn stage_outbox_entry(
         .max()
         .unwrap_or(0);
     state.outbox_seq = state.outbox_seq.max(file_max_outbox_seq).max(pending_max) + 1;
-    let entry = sanitize_outbox_entry(&OutboxEntry {
+    let entry = OutboxEntry {
         id: format!("n{}", state.outbox_seq),
         at: ts.to_owned(),
         rule: rule_name.to_owned(),
-        event: event_id.to_owned(),
-        text,
-    });
+        event: sanitize_outbox_event_ingress(event_id),
+        text: sanitize_outbox_text(&text),
+    };
     state.outbox_pending.push(entry);
 }
 
@@ -3646,13 +3746,16 @@ fn evaluate_rules_for_event(
             continue;
         };
         // A level effect reads the store on each tick and never runs on an inbox event.
+        // Only Paused and Disabled skip evaluation; Muted evaluates conditions and records a muted outcome.
         if rule.event_kind != event.event_kind
-            || !is_rule_active(state, &rule)
+            || !rule_evaluates(state, &rule)
             || is_level_effect(&rule.effect_action)
         {
             continue;
         }
-        if let Some(SyntheticKind::FindingUrgent(key)) = syn_kind
+        let is_muted = effective_rule_mode(state, &rule).0 == RuleMode::Muted;
+        if !is_muted
+            && let Some(SyntheticKind::FindingUrgent(key)) = syn_kind
             && state
                 .notified
                 .get(key)
@@ -3671,6 +3774,41 @@ fn evaluate_rules_for_event(
             continue;
         }
         if !rule.condition.matches(&event.payload) {
+            continue;
+        }
+        if is_muted {
+            let already_recorded = syn_kind.is_some()
+                && state
+                    .cooldown_skipped_events
+                    .get(&event.id)
+                    .is_some_and(|rules| rules.contains(&rule.name));
+            if !already_recorded {
+                if syn_kind.is_some() {
+                    state
+                        .cooldown_skipped_events
+                        .entry(event.id.clone())
+                        .or_default()
+                        .insert(rule.name.clone());
+                } else {
+                    state
+                        .event_rule_done
+                        .entry(event.id.clone())
+                        .or_default()
+                        .insert(rule.name.clone());
+                }
+                let exec = RuleExecution {
+                    event_id: event.id.clone(),
+                    rule: rule.name.clone(),
+                    status: "muted".to_owned(),
+                    action: rule.effect_action.clone(),
+                    at: ts.to_owned(),
+                    reason: Some("rule_muted".to_owned()),
+                };
+                push_rule_run(state, exec.clone());
+                counters.executions.push(exec);
+                any_recorded = true;
+                state_mutated = true;
+            }
             continue;
         }
         if let Some(last) = rule.last_fired_at
@@ -5580,6 +5718,12 @@ fn prune_notified_rules(state: &mut DurableState) -> bool {
         .filter(|r| is_rule_active(state, r))
         .map(|r| r.name.clone())
         .collect();
+    let evaluating_rules: BTreeSet<String> = state
+        .rules
+        .values()
+        .filter(|r| rule_evaluates(state, r))
+        .map(|r| r.name.clone())
+        .collect();
     let active_urgent_rules: BTreeSet<String> = state
         .rules
         .values()
@@ -5598,7 +5742,7 @@ fn prune_notified_rules(state: &mut DurableState) -> bool {
     state.failing_conditions.retain(|kind, rules_set| {
         let before = rules_set.len();
         rules_set.retain(|rule_name| {
-            active_rules.contains(rule_name)
+            evaluating_rules.contains(rule_name)
                 && state.rules.get(rule_name).is_some_and(|r| {
                     r.event_kind == *kind
                         || kind.strip_prefix("level:") == Some(r.effect_action.as_str())
@@ -5612,7 +5756,7 @@ fn prune_notified_rules(state: &mut DurableState) -> bool {
     if retain_active_event_rule_markers(
         &mut state.cooldown_skipped_events,
         &state.rules,
-        &active_rules,
+        &evaluating_rules,
         false,
     ) {
         changed = true;
@@ -5811,7 +5955,7 @@ fn record_condition_failure(
             continue;
         };
         if rule.event_kind != event_kind
-            || !is_rule_active(state, &rule)
+            || !rule_evaluates(state, &rule)
             || rule.effect_action != "notify:local"
         {
             continue;
@@ -5852,7 +5996,7 @@ fn format_outbox_text(event: &InboxEvent) -> String {
                 .and_then(Value::as_str)
                 .or_else(|| event.id.strip_prefix("finding-urgent:"))
                 .unwrap_or(&event.id);
-            let hashed_key = ensure_finding_sha12(raw_key);
+            let hashed_key = finding_sha12(raw_key);
             let severity = sanitize_finding_severity(
                 event
                     .payload
@@ -5894,7 +6038,7 @@ fn format_outbox_text(event: &InboxEvent) -> String {
                 .into_iter()
                 .flatten()
                 .filter_map(Value::as_str)
-                .map(ensure_finding_sha12)
+                .map(finding_sha12)
                 .collect();
             format!(
                 "weekly digest {week}: urgent={urgent} act={act} info={info}; oldest_act=[{}]",
@@ -6213,12 +6357,18 @@ pub(crate) fn classify_owing_use_units(found: StoreObjects, cutoff: &str) -> Owi
             typed.push(key);
         } else {
             manual.push(key.clone());
-            // Read `merged_at`, falling back to `ended_at` (never `done_at`).
+            // Read `merged_at`, falling back to `ended_at` (never `done_at`), including when
+            // `merged_at` is present but unparseable.
             // Missing or unparseable timestamps are never silently grandfathered (always actionable).
-            let raw_ts = field_str(&fields, "merged_at")
-                .filter(|s| !s.is_empty())
-                .or_else(|| field_str(&fields, "ended_at").filter(|s| !s.is_empty()));
-            let is_legacy = match (raw_ts.as_deref().and_then(parse_utc_stamp), cutoff_epoch) {
+            let parsed_ts = field_str(&fields, "merged_at")
+                .as_deref()
+                .and_then(parse_utc_stamp)
+                .or_else(|| {
+                    field_str(&fields, "ended_at")
+                        .as_deref()
+                        .and_then(parse_utc_stamp)
+                });
+            let is_legacy = match (parsed_ts, cutoff_epoch) {
                 (Some(ep), Some(cut)) => ep <= cut,
                 _ => false,
             };
@@ -8647,18 +8797,49 @@ fn verify_finding_evidence(
         )));
     }
     let ev_ts = field_str(&fields, "ended_at")
-        .filter(|s| !s.is_empty())
-        .or_else(|| field_str(&fields, "updated_at").filter(|s| !s.is_empty()))
-        .or_else(|| field_str(&fields, "last_seen_at").filter(|s| !s.is_empty()))
-        .and_then(|s| parse_utc_stamp(&s))
-        .ok_or_else(|| {
-            ev_unverified(format!(
-                "finding {key} lacks parseable updated/closed timestamp"
-            ))
-        })?;
-    if ev_ts < paused_at_epoch {
+        .as_deref()
+        .and_then(parse_utc_stamp)
+        .or_else(|| {
+            field_str(&fields, "updated_at")
+                .as_deref()
+                .and_then(parse_utc_stamp)
+        })
+        .or_else(|| {
+            field_str(&fields, "last_seen_at")
+                .as_deref()
+                .and_then(parse_utc_stamp)
+        });
+    let mut causal_ok = ev_ts.is_some_and(|t| t >= paused_at_epoch);
+    if !causal_ok && state == "planned" {
+        if let Some(unit_key) = field_ref(&fields, "unit")
+            && let Ok(Some(Value::Object(uf))) = store_get_fields(sys, store_dir, "unit", &unit_key)
+            && field_str(&uf, "added_at")
+                .as_deref()
+                .and_then(parse_utc_stamp)
+                .is_some_and(|t| t >= paused_at_epoch)
+        {
+            causal_ok = true;
+        }
+        if !causal_ok
+            && let Some(intent_key) = field_ref(&fields, "intent")
+            && let Ok(Some(Value::Object(inf))) =
+                store_get_fields(sys, store_dir, "intent", &intent_key)
+            && field_str(&inf, "added_at")
+                .as_deref()
+                .and_then(parse_utc_stamp)
+                .or_else(|| {
+                    field_str(&inf, "amended_at")
+                        .as_deref()
+                        .and_then(parse_utc_stamp)
+                })
+                .is_some_and(|t| t >= paused_at_epoch)
+        {
+            causal_ok = true;
+        }
+    }
+    if !causal_ok {
         return Err(ev_unverified(format!(
-            "finding {key} timestamp precedes paused_at"
+            "finding {key} lacks causal timestamp >= paused_at"
         )));
     }
     let rule_lc = rule_name.to_ascii_lowercase();
@@ -8741,39 +8922,13 @@ fn verify_installed_commit_evidence(
         ));
     }
     let sha = sha_raw.to_ascii_lowercase();
-    let env = sys.environment();
-    let ap_bin = env
-        .iter()
-        .find(|(k, _)| k == "AP_ORCHESTRATE_INSTALLED_AP")
-        .map(|(_, v)| v.as_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_INSTALLED_AP);
-    let last_json_path = env
-        .iter()
-        .find(|(k, _)| k == "AP_ORCHESTRATE_DELIVER_LAST_JSON")
-        .map(|(_, v)| v.as_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_DELIVER_LAST_JSON);
-
-    // Reject no-op deliver/last.json (`end == "current"`) matching this commit (or unspecified commit).
-    if let Ok(bytes) = sys.read(last_json_path)
-        && let Ok(v) = serde_json::from_slice::<Value>(&bytes)
-        && v["end"].as_str() == Some("current")
-    {
-        let tip = v["tip"].as_str().map(str::to_ascii_lowercase);
-        let to = v["to"].as_str().map(str::to_ascii_lowercase);
-        let from = v["from"].as_str().map(str::to_ascii_lowercase);
-        let matches_sha = tip.as_deref() == Some(sha.as_str())
-            || to.as_deref() == Some(sha.as_str())
-            || from.as_deref() == Some(sha.as_str())
-            || (tip.is_none() && to.is_none() && from.is_none());
-        if matches_sha {
-            return Err(ev_unverified("deliver/last.json reports no-op end=current"));
-        }
-    }
-
     let ver_reply = sys
-        .call(ap_bin, &["--version".to_owned()], &Value::Null, 10_000)
+        .call(
+            DEFAULT_INSTALLED_AP,
+            &["--version".to_owned()],
+            &Value::Null,
+            10_000,
+        )
         .map_err(|_| ev_unverified("cannot run installed ap --version"))?;
     if !ver_reply.success {
         return Err(ev_unverified("installed ap --version failed"));
@@ -9165,17 +9320,38 @@ impl Orchestrator {
             .get_mut(rule_name)
             .ok_or_else(|| OrchestrateError::new("unknown_rule", "rule", rule_name))?;
         rule.enabled = false;
-        state
-            .rule_modes
-            .insert(rule_name.to_owned(), RuleMode::Paused);
-        let rec = AutoPauseRecord {
-            rule: rule_name.to_owned(),
-            reason: reason.to_owned(),
-            paused_at: crate::run::stamp(now),
-            failure_signature: "manual".to_owned(),
-            consecutive_failures: 0,
-            manual: true,
-            mode: RuleMode::Paused,
+        let existing_auto = state
+            .paused_rules
+            .get(rule_name)
+            .filter(|r| !r.manual)
+            .cloned();
+        let next_mode = existing_auto
+            .as_ref()
+            .map(normalized_pause_mode)
+            .filter(|m| rule_mode_severity(*m) > rule_mode_severity(RuleMode::Paused))
+            .unwrap_or(RuleMode::Paused);
+        state.rule_modes.insert(rule_name.to_owned(), next_mode);
+        let rec = if let Some(prev) = existing_auto {
+            // Preserve auto-pause provenance so manual pause cannot bypass `--evidence-ref`.
+            AutoPauseRecord {
+                rule: rule_name.to_owned(),
+                reason: prev.reason,
+                paused_at: prev.paused_at,
+                failure_signature: prev.failure_signature,
+                consecutive_failures: prev.consecutive_failures,
+                manual: false,
+                mode: next_mode,
+            }
+        } else {
+            AutoPauseRecord {
+                rule: rule_name.to_owned(),
+                reason: reason.to_owned(),
+                paused_at: crate::run::stamp(now),
+                failure_signature: "manual".to_owned(),
+                consecutive_failures: 0,
+                manual: true,
+                mode: RuleMode::Paused,
+            }
         };
         state.paused_rules.insert(rule_name.to_owned(), rec.clone());
         self.save_state_atomic(&state)?;
@@ -9198,14 +9374,32 @@ impl Orchestrator {
         state
             .rule_modes
             .insert(rule_name.to_owned(), RuleMode::Disabled);
-        let rec = AutoPauseRecord {
-            rule: rule_name.to_owned(),
-            reason: reason.to_owned(),
-            paused_at: crate::run::stamp(now),
-            failure_signature: "manual_disable".to_owned(),
-            consecutive_failures: 0,
-            manual: true,
-            mode: RuleMode::Disabled,
+        let existing_auto = state
+            .paused_rules
+            .get(rule_name)
+            .filter(|r| !r.manual)
+            .cloned();
+        let rec = if let Some(prev) = existing_auto {
+            // Preserve auto-pause provenance so manual disable cannot bypass `--evidence-ref`.
+            AutoPauseRecord {
+                rule: rule_name.to_owned(),
+                reason: reason.to_owned(),
+                paused_at: prev.paused_at,
+                failure_signature: prev.failure_signature,
+                consecutive_failures: prev.consecutive_failures,
+                manual: false,
+                mode: RuleMode::Disabled,
+            }
+        } else {
+            AutoPauseRecord {
+                rule: rule_name.to_owned(),
+                reason: reason.to_owned(),
+                paused_at: crate::run::stamp(now),
+                failure_signature: "manual_disable".to_owned(),
+                consecutive_failures: 0,
+                manual: true,
+                mode: RuleMode::Disabled,
+            }
         };
         state.paused_rules.insert(rule_name.to_owned(), rec.clone());
         self.save_state_atomic(&state)?;
@@ -9983,9 +10177,45 @@ mod w16_health_tests {
             eval(false, Some(RuleMode::Paused), Some(RuleMode::Muted)),
             (RuleMode::Paused, Some(ConflictKind::ZombieOrModeMismatch))
         );
+        // Legacy paused_rules record with mode=Active/missing normalizes to Paused (or Muted for fail_rate_*).
         assert_eq!(
             eval(true, Some(RuleMode::Active), Some(RuleMode::Active)),
-            (RuleMode::Active, Some(ConflictKind::ZombieOrModeMismatch))
+            (RuleMode::Paused, Some(ConflictKind::ZombieOrModeMismatch))
+        );
+        // Verify Row 8 legacy normalization never returns Active.
+        let mut legacy_state = DurableState::default();
+        let legacy_rule = mk_rule("r", "notify:local", true);
+        legacy_state.paused_rules.insert(
+            "r".into(),
+            AutoPauseRecord {
+                rule: "r".into(),
+                reason: "fail_rate_24_of_30".into(),
+                paused_at: "2026-12-20T00:00:00Z".into(),
+                failure_signature: "busy".into(),
+                consecutive_failures: 1,
+                manual: false,
+                mode: RuleMode::Active,
+            },
+        );
+        assert_eq!(
+            effective_rule_mode(&legacy_state, &legacy_rule),
+            (RuleMode::Muted, None)
+        );
+        legacy_state.paused_rules.insert(
+            "r".into(),
+            AutoPauseRecord {
+                rule: "r".into(),
+                reason: "operator_hold".into(),
+                paused_at: "2026-12-20T00:00:00Z".into(),
+                failure_signature: "manual".into(),
+                consecutive_failures: 0,
+                manual: true,
+                mode: RuleMode::Active,
+            },
+        );
+        assert_eq!(
+            effective_rule_mode(&legacy_state, &legacy_rule),
+            (RuleMode::Paused, None)
         );
     }
 
@@ -10038,16 +10268,28 @@ mod w16_health_tests {
                     ("ended_at", "2026-01-01T00:00:00Z"),
                 ]),
             ),
+            (
+                "u-unparseable-both".into(),
+                mk_unit(&[
+                    ("use", "manual check"),
+                    ("merged_at", "not-a-date"),
+                    ("ended_at", "also-bad"),
+                ]),
+            ),
             ("u-missing-ts".into(), mk_unit(&[("use", "manual check")])),
             ("u-none".into(), mk_unit(&[("use", "none: refactor")])),
         ];
         let s = classify_owing_use_units(found, DEFAULT_LEGACY_MANUAL_CUTOFF);
         assert_eq!(s.legacy_manual_cutoff, "2026-12-21T00:00:00Z");
         assert_eq!(s.typed_use_check_pending, 1);
-        assert_eq!(s.manual_legacy_grandfathered, 2);
+        assert_eq!(s.manual_legacy_grandfathered, 3);
         assert_eq!(
             s.manual_legacy_grandfathered_units,
-            vec!["u-legacy-ended-fallback", "u-legacy-merged"]
+            vec![
+                "u-legacy-ended-fallback",
+                "u-legacy-merged",
+                "u-unparseable-merged",
+            ]
         );
         assert_eq!(s.manual_post_cutoff_owing, 4);
         assert_eq!(
@@ -10056,11 +10298,11 @@ mod w16_health_tests {
                 "u-done-at-only",
                 "u-missing-ts",
                 "u-post-cutoff",
-                "u-unparseable-merged",
+                "u-unparseable-both",
             ]
         );
         assert_eq!(s.actionable_owing_use, 5);
-        assert_eq!(s.total, 7);
-        assert_eq!(s.manual_use_text_owing, 6);
+        assert_eq!(s.total, 8);
+        assert_eq!(s.manual_use_text_owing, 7);
     }
 }

@@ -3296,7 +3296,7 @@ fn fallback_runs_only_after_bounded_retries_and_store_refusal_records_evaluation
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
     assert_eq!(lines.len(), 1);
-    assert_eq!(lines[0].event, "ev-retry-fb");
+    assert_eq!(lines[0].event, "[redacted_legacy_outbox_entry]");
     assert_eq!(lines[0].text, "[redacted_legacy_outbox_entry]");
 
     // Subsequent tick is idle; fallback is not retried.
