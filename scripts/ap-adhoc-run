@@ -32,6 +32,7 @@ from datetime import datetime, timezone
 import fnmatch
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -71,6 +72,13 @@ ADVERSARIAL_TASKS: frozenset[str] = frozenset({"design", "review"})
 ADVERSARIAL_PREAMBLE_SHA256 = hashlib.sha256(
     ADVERSARIAL_PREAMBLE_V1.encode("utf-8")
 ).hexdigest()
+AGY_NO_TOOLS_PREAMBLE = """--- AP AGY NO-TOOLS PREAMBLE (v1) ---
+Tool calls are strictly FORBIDDEN in this session.
+Do NOT invoke any tool, shell command, file read/write, search, or MCP call.
+Answer ONLY from the prompt and context already provided below.
+--- END AP AGY NO-TOOLS PREAMBLE ---"""
+DEFAULT_CODEX_QUOTA_FLOOR = 15.0
+CODEX_QUOTA_MAX_AGE_SECONDS = 900
 MAX_SIDECAR_BYTES = 65536
 MAX_SKIPPED_DIAGNOSTICS = 16
 TRACE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -246,6 +254,295 @@ def apply_adversarial_preamble(
         True,
         ADVERSARIAL_PREAMBLE_SHA256,
     )
+
+
+def apply_agy_no_tools_preamble(
+    prompt_text: str,
+    adversarial_preamble_injected: bool = False,
+    target_bytes: bytes | None = None,
+) -> str:
+    """Inject AGY_NO_TOOLS_PREAMBLE into prompt text for AGY runs without displacing offset-0 ADVERSARIAL_PREAMBLE_V1."""
+    if prompt_text.startswith(AGY_NO_TOOLS_PREAMBLE):
+        return prompt_text
+    if prompt_text.startswith(ADVERSARIAL_PREAMBLE_V1):
+        prefix = f"{ADVERSARIAL_PREAMBLE_V1}\n\n{AGY_NO_TOOLS_PREAMBLE}"
+        if prompt_text.startswith(f"{prefix}\n\n") or prompt_text == prefix:
+            return prompt_text
+        if adversarial_preamble_injected:
+            body = prompt_text[len(ADVERSARIAL_PREAMBLE_V1) + 2:]
+            if body.startswith(AGY_NO_TOOLS_PREAMBLE):
+                return prompt_text
+            return f"{ADVERSARIAL_PREAMBLE_V1}\n\n{AGY_NO_TOOLS_PREAMBLE}\n\n{body}"
+        rest = prompt_text[len(ADVERSARIAL_PREAMBLE_V1):]
+        if target_bytes is not None and target_bytes not in rest.encode("utf-8"):
+            return f"{ADVERSARIAL_PREAMBLE_V1}\n\n{AGY_NO_TOOLS_PREAMBLE}\n\n{prompt_text}"
+        return f"{ADVERSARIAL_PREAMBLE_V1}\n\n{AGY_NO_TOOLS_PREAMBLE}\n\n{rest}"
+    return f"{AGY_NO_TOOLS_PREAMBLE}\n\n{prompt_text}"
+
+
+def _read_utf8_input_file(path: Path, missing_code: str, nul_code: str, unreadable_code: str) -> bytes:
+    if not path.is_file():
+        refuse(missing_code, str(path), exit_code=2)
+    try:
+        data = path.read_bytes()
+        if b"\x00" in data:
+            refuse(nul_code, str(path), exit_code=2)
+        data.decode("utf-8")
+        return data
+    except (OSError, UnicodeDecodeError) as exc:
+        refuse(unreadable_code, f"{type(exc).__name__}: {path}", exit_code=2)
+        raise AssertionError("unreachable")
+
+
+def _is_design_markdown(target_path: Path, target_bytes: bytes | None = None) -> bool:
+    candidates = [target_path]
+    try:
+        candidates.append(target_path.resolve(strict=False))
+    except OSError:
+        pass
+    if not any(p.suffix.lower() == ".md" for p in candidates):
+        return False
+    for p in candidates:
+        if "designs" in p.parts:
+            return True
+        if fnmatch.fnmatch(p.name.lower(), "design*.md"):
+            return True
+    try:
+        text = target_bytes.decode("utf-8") if target_bytes is not None else target_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return False
+    return bool(re.search(r"^##[ \t]+Ontology\b", text, re.M))
+
+
+def run_design_strict_gate(
+    target_artifact: str | None,
+    *,
+    target_bytes: bytes | None = None,
+    task: str,
+    traceparent: str | None,
+) -> None:
+    """Run 0-token `ap intent check-design --strict <tmp-snapshot>` pre-LLM against exact snapshot bytes."""
+    if not target_artifact:
+        refuse("design_gate_failed", "--check-design-strict requires --target-artifact", exit_code=2)
+    if target_bytes is None:
+        target_path = Path(target_artifact)
+        if not target_path.is_file():
+            refuse("design_gate_failed", f"target artifact missing: {target_path}", exit_code=2)
+        target_bytes = _read_utf8_input_file(
+            target_path,
+            "design_gate_failed",
+            "design_gate_failed",
+            "design_gate_failed",
+        )
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb", prefix=".ap-adhoc-design-", suffix=".md", delete=False
+        ) as tf:
+            tmp_path = tf.name
+            os.fchmod(tf.fileno(), 0o600)
+            tf.write(target_bytes)
+        ap_bin = os.environ.get("AP_ADHOC_AP_BIN", "ap")
+        cmd = [ap_bin, "intent", "check-design", "--strict", tmp_path]
+        try:
+            cp = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                env=sanitize_env(task=task, traceparent=traceparent),
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            refuse("design_gate_failed", f"check-design execution failed: {type(exc).__name__}", exit_code=2)
+            return
+        if cp.returncode != 0:
+            detail = (cp.stdout or cp.stderr or f"exit={cp.returncode}").strip().replace("\n", " ")[:300]
+            refuse("design_gate_failed", detail, exit_code=2)
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def _norm_account_path(raw: str) -> str:
+    s = raw.strip()
+    if not s:
+        return ""
+    return os.path.realpath(s)
+
+
+def _load_policy_dict(policy_path: Path) -> dict:
+    try:
+        data = json.loads(policy_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _resolve_codex_home(policy_path: Path | None = None) -> str:
+    env_home = os.environ.get("AP_ADHOC_CODEX_HOME", "").strip()
+    if env_home:
+        return os.path.realpath(env_home)
+    if policy_path is not None:
+        pol = _load_policy_dict(policy_path)
+        accts = pol.get("accounts")
+        if isinstance(accts, dict):
+            codex_list = accts.get("codex")
+            if isinstance(codex_list, list):
+                for item in codex_list:
+                    if isinstance(item, str) and item.strip():
+                        return os.path.realpath(item.strip())
+    return os.path.realpath(DEFAULT_CODEX_HOME)
+
+
+def _codex_quota_floor(args: argparse.Namespace, policy_path: Path) -> float:
+    if args.floor is not None:
+        return float(args.floor)
+    pol = _load_policy_dict(policy_path)
+    qr = pol.get("quota_routing")
+    if isinstance(qr, dict):
+        val = qr.get("min_remaining_percent")
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            fval = float(val)
+            if math.isfinite(fval) and 0.0 <= fval <= 100.0:
+                return fval
+    return DEFAULT_CODEX_QUOTA_FLOOR
+
+
+def _load_quota_payload(task: str | None = None) -> dict | None:
+    override = os.environ.get("AP_ADHOC_QUOTA_JSON")
+    if override is not None:
+        raw = override.strip()
+        if not raw:
+            return None
+        try:
+            if raw.startswith("{"):
+                data = json.loads(raw, parse_constant=_reject_json_constant)
+            else:
+                data = json.loads(Path(raw).read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
+            return data if isinstance(data, dict) else None
+        except (OSError, ValueError):
+            return None
+    ap_bin = os.environ.get("AP_ADHOC_AP_BIN", "ap")
+    try:
+        cp = subprocess.run(
+            [ap_bin, "status", "--quota"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=sanitize_env(task=task),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if cp.returncode != 0:
+        return None
+    try:
+        data = json.loads(cp.stdout, parse_constant=_reject_json_constant)
+        return data if isinstance(data, dict) else None
+    except ValueError:
+        return None
+
+
+def _parse_utc_epoch(raw: object) -> float | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def check_codex_5h_quota(
+    home: str,
+    args: argparse.Namespace,
+    policy_path: Path,
+) -> tuple[bool, str | None]:
+    """Fail-closed per-account Codex 5h primary quota check."""
+    payload = _load_quota_payload(task=args.task)
+    if not isinstance(payload, dict):
+        return False, "codex_5h_quota_unmeasured"
+    rows = payload.get("accounts")
+    if not isinstance(rows, list):
+        return False, "codex_5h_quota_unmeasured"
+
+    pol = _load_policy_dict(policy_path)
+    raw_aliases = pol.get("account_aliases")
+    norm_home = _norm_account_path(home)
+    if not norm_home:
+        return False, "codex_5h_quota_unmeasured"
+    allowed_accounts: set[str] = {norm_home}
+    if isinstance(raw_aliases, dict):
+        for k, v in raw_aliases.items():
+            if isinstance(k, str) and isinstance(v, str) and _norm_account_path(k) == norm_home:
+                nv = _norm_account_path(v)
+                if nv:
+                    allowed_accounts.add(nv)
+
+    matched = [
+        r
+        for r in rows
+        if isinstance(r, dict)
+        and r.get("runtime") == "codex"
+        and isinstance(r.get("account"), str)
+        and _norm_account_path(r["account"]) in allowed_accounts
+    ]
+    if len(matched) != 1:
+        return False, "codex_5h_quota_unmeasured"
+    row = matched[0]
+    if row.get("status") not in ("live", "observed"):
+        return False, "codex_5h_quota_unmeasured"
+    now = time.time()
+    read_ts = _parse_utc_epoch(row.get("read_at"))
+    if read_ts is None or (now - read_ts) > CODEX_QUOTA_MAX_AGE_SECONDS or (read_ts - now) > 60:
+        return False, "codex_5h_quota_unmeasured"
+    windows = row.get("windows")
+    if not isinstance(windows, list) or not windows:
+        return False, "codex_5h_quota_unmeasured"
+    candidates = [
+        w
+        for w in windows
+        if isinstance(w, dict)
+        and w.get("pool") == "codex"
+        and w.get("window") == "primary"
+        and (
+            w.get("duration_minutes") is None
+            or (type(w.get("duration_minutes")) is int and w.get("duration_minutes") == 300)
+        )
+    ]
+    if not candidates:
+        return False, "codex_5h_quota_unmeasured"
+
+    pcts: list[float] = []
+    for w in candidates:
+        if w.get("disabled") is True:
+            return False, "codex_5h_quota_unmeasured"
+        resets_raw = w.get("resets_at")
+        if resets_raw is not None:
+            reset_ts = _parse_utc_epoch(resets_raw)
+            if reset_ts is None or reset_ts <= now:
+                return False, "codex_5h_quota_unmeasured"
+        rem = w.get("remaining_percent")
+        if (
+            not isinstance(rem, (int, float))
+            or isinstance(rem, bool)
+            or not math.isfinite(float(rem))
+            or not (0.0 <= float(rem) <= 100.0)
+        ):
+            return False, "codex_5h_quota_unmeasured"
+        pcts.append(float(rem))
+
+    remaining = min(pcts)
+    floor = _codex_quota_floor(args, policy_path)
+    if remaining < floor:
+        return False, "codex_5h_quota_below_floor"
+    return True, None
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -539,11 +836,20 @@ def resolve_author_family(
             exit_code=2,
         )
 
+    if target_bytes is None and args.target_artifact:
+        target_bytes = _read_utf8_input_file(
+            Path(args.target_artifact),
+            "target_artifact_missing",
+            "target_artifact_contains_nul",
+            "target_artifact_unreadable",
+        )
+        target_sha = sha256_bytes(target_bytes)
+
     if derived:
         return derived, sidecar_ref, "verified_sidecar", target_sha, target_bytes
     if args.author_family:
-        return args.author_family, None, "explicit_flag", None, None
-    return None, None, None, None, None
+        return args.author_family, None, "explicit_flag", target_sha, target_bytes
+    return None, None, None, target_sha, target_bytes
 
 
 def run_picker(cmd: list[str], *, task: str | None = None) -> tuple[int, dict]:
@@ -987,12 +1293,12 @@ def _bin_ok(binary: str) -> bool:
     return (Path(binary).is_file() and os.access(binary, os.X_OK)) if os.sep in binary else bool(shutil.which(binary))
 
 
-def _codex_route(args: argparse.Namespace) -> dict:
+def _codex_route(args: argparse.Namespace, policy_path: Path | None = None) -> dict:
     return {
         "model": args.model or os.environ.get("AP_ADHOC_CODEX_MODEL", DEFAULT_CODEX_MODEL),
         "effort": args.effort or "high",
         "account": ".codex",
-        "home": os.environ.get("AP_ADHOC_CODEX_HOME", DEFAULT_CODEX_HOME),
+        "home": _resolve_codex_home(policy_path),
     }
 
 
@@ -1005,9 +1311,9 @@ def _agy_opus_route(args: argparse.Namespace) -> dict:
     }
 
 
-def _codex_available(home: str | None = None) -> bool:
+def _codex_available(home: str | None = None, policy_path: Path | None = None) -> bool:
     codex_bin = os.environ.get("AP_ADHOC_CODEX_BIN", DEFAULT_CODEX_BIN)
-    codex_home = Path(home if home is not None else os.environ.get("AP_ADHOC_CODEX_HOME", DEFAULT_CODEX_HOME))
+    codex_home = Path(home if home is not None else _resolve_codex_home(policy_path))
     return _bin_ok(codex_bin) and codex_home.is_dir()
 
 
@@ -1055,6 +1361,10 @@ def _pick_claude(args: argparse.Namespace, task: str) -> tuple[int, dict]:
     return run_picker(cmd, task=task)
 
 
+def _agy_size_error_code(args: argparse.Namespace) -> str:
+    return "context_size_exceeded"
+
+
 def check_candidate_eligible(
     runtime: str,
     route: dict,
@@ -1063,6 +1373,8 @@ def check_candidate_eligible(
     policy_path: Path,
     policy_families: dict[str, str] | None,
     effective_author_family: str | None,
+    *,
+    agy_prompt_len: int | None = None,
 ) -> tuple[bool, str | None, int]:
     """Unified eligibility gate returning (eligible, safe_reason, explicit_exit_code)."""
     model = str(route.get("model") or "").strip()
@@ -1081,17 +1393,23 @@ def check_candidate_eligible(
         ok_compat, why_compat = check_runtime_model_compat(runtime, model, args.task, policy_families)
         if not ok_compat:
             return False, why_compat, 2
-    if runtime == "agy" and prompt_len > MAX_AGY_PROMPT_BYTES:
-        return False, "prompt_too_large", 2
+    if runtime == "agy":
+        eff_len = prompt_len if agy_prompt_len is None else agy_prompt_len
+        if eff_len > MAX_AGY_PROMPT_BYTES:
+            return False, _agy_size_error_code(args), 2
     if runtime == "claude" and not _claude_available(home):
         return False, "claude_unavailable", 3
-    if runtime == "codex" and not _codex_available(home):
+    if runtime == "codex" and not _codex_available(home, policy_path):
         return False, "codex_unavailable", 3
     if runtime == "agy" and not _agy_available(home):
         return False, "agy_unavailable", 3
     if effective_author_family is not None:
         if fam in (effective_author_family, "unknown"):
             return False, "same_family_reviewer_forbidden", 2
+    if runtime == "codex":
+        q_ok, q_why = check_codex_5h_quota(home, args, policy_path)
+        if not q_ok:
+            return False, q_why, 3
     return True, None, 0
 
 
@@ -1101,6 +1419,8 @@ def resolve_candidates(
     policy_path: Path,
     policy_families: dict[str, str] | None,
     effective_author_family: str | None,
+    *,
+    agy_prompt_len: int | None = None,
 ) -> tuple[list[tuple[str, dict]], list[str], list[str]]:
     """Build ordered (runtime, route) list, skipped diagnostics, and initial fallback transitions."""
     skipped: list[str] = []
@@ -1123,7 +1443,8 @@ def resolve_candidates(
                 info["model"] = args.model
             route = info
         ok, why, ec = check_candidate_eligible(
-            "agy", route, args, prompt_len, policy_path, policy_families, effective_author_family
+            "agy", route, args, prompt_len, policy_path, policy_families, effective_author_family,
+            agy_prompt_len=agy_prompt_len,
         )
         if not ok:
             code = "model_not_allowed" if why == "model_denied_by_never" else (why or "agy_ineligible")
@@ -1133,9 +1454,10 @@ def resolve_candidates(
     if args.runtime == "codex":
         if args.task != "review":
             refuse("codex_review_only", f"task={args.task} requires task=review", exit_code=2)
-        route = _codex_route(args)
+        route = _codex_route(args, policy_path)
         ok, why, ec = check_candidate_eligible(
-            "codex", route, args, prompt_len, policy_path, policy_families, effective_author_family
+            "codex", route, args, prompt_len, policy_path, policy_families, effective_author_family,
+            agy_prompt_len=agy_prompt_len,
         )
         if not ok:
             code = "model_not_allowed" if why == "model_denied_by_never" else (why or "codex_ineligible")
@@ -1156,7 +1478,8 @@ def resolve_candidates(
         if args.model:
             info["model"] = args.model
         ok, why, ec = check_candidate_eligible(
-            "claude", info, args, prompt_len, policy_path, policy_families, effective_author_family
+            "claude", info, args, prompt_len, policy_path, policy_families, effective_author_family,
+            agy_prompt_len=agy_prompt_len,
         )
         if not ok:
             code = "model_not_allowed" if why == "model_denied_by_never" else (why or "claude_ineligible")
@@ -1183,7 +1506,8 @@ def resolve_candidates(
             rc, info = _pick_claude(args, args.task)
             if rc == 0 and info.get("status") == "ok":
                 ok, why, _ = check_candidate_eligible(
-                    "claude", info, args, prompt_len, policy_path, policy_families, effective_author_family
+                    "claude", info, args, prompt_len, policy_path, policy_families, effective_author_family,
+                    agy_prompt_len=agy_prompt_len,
                 )
                 if ok:
                     candidates.append(("claude", info))
@@ -1198,9 +1522,10 @@ def resolve_candidates(
 
     # Tier 2: codex (review only)
     if args.task == "review":
-        c_route = _codex_route(args)
+        c_route = _codex_route(args, policy_path)
         c_ok, c_why, _ = check_candidate_eligible(
-            "codex", c_route, args, prompt_len, policy_path, policy_families, effective_author_family
+            "codex", c_route, args, prompt_len, policy_path, policy_families, effective_author_family,
+            agy_prompt_len=agy_prompt_len,
         )
         if c_ok:
             candidates.append(("codex", c_route))
@@ -1211,7 +1536,8 @@ def resolve_candidates(
     if args.task == "review":
         o_route = _agy_opus_route(args)
         o_ok, o_why, _ = check_candidate_eligible(
-            "agy", o_route, args, prompt_len, policy_path, policy_families, effective_author_family
+            "agy", o_route, args, prompt_len, policy_path, policy_families, effective_author_family,
+            agy_prompt_len=agy_prompt_len,
         )
         if o_ok:
             candidates.append(("agy", o_route))
@@ -1229,7 +1555,8 @@ def resolve_candidates(
     arc, ainfo = _pick_agy(args, fallback_task, include_account=False)
     if arc == 0 and ainfo.get("status") == "ok":
         a_ok, a_why, _ = check_candidate_eligible(
-            "agy", ainfo, args, prompt_len, policy_path, policy_families, effective_author_family
+            "agy", ainfo, args, prompt_len, policy_path, policy_families, effective_author_family,
+            agy_prompt_len=agy_prompt_len,
         )
         if a_ok:
             candidates.append(("agy", ainfo))
@@ -1243,6 +1570,8 @@ def resolve_candidates(
         record_skip(f"agy_pick_refused:{normalize_picker_code(arc, ainfo)}")
 
     if not candidates:
+        if any(s.endswith(":context_size_exceeded") for s in skipped):
+            refuse("context_size_exceeded", f"agy prompt exceeds {MAX_AGY_PROMPT_BYTES} bytes; skipped={skipped}", exit_code=2)
         code = "no_cross_family_reviewer" if effective_author_family is not None else "no_runnable_candidate"
         refuse(code, f"author_family={effective_author_family} skipped={skipped}", exit_code=3)
 
@@ -1260,6 +1589,8 @@ def run_attempt(
     out_path: Path,
     log_path: Path,
     traceparent: str | None = None,
+    adversarial_preamble_injected: bool = False,
+    target_bytes: bytes | None = None,
 ) -> tuple[int, bool, int, str, str | None, bool, dict[str, int | None], str, str | None, int]:
     model = str(route["model"]).strip()
     effort = str(route.get("effort") or "").strip()
@@ -1280,6 +1611,11 @@ def run_attempt(
         agy_bin = os.environ.get("AP_ADHOC_AGY_BIN", DEFAULT_AGY_BIN)
         env["HOME"] = home
         env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
+        agy_prompt_text = apply_agy_no_tools_preamble(
+            prompt_text,
+            adversarial_preamble_injected=adversarial_preamble_injected,
+            target_bytes=target_bytes,
+        )
         print_mins = (args.timeout // 60) + 1
         if args.output_format == "text":
             agy_effective_format = "stream-json"
@@ -1296,7 +1632,7 @@ def run_attempt(
             agy_effective_format,
             "--print-timeout",
             f"{print_mins}m",
-            f"--print={prompt_text}",
+            f"--print={agy_prompt_text}",
         ]
         with open(out_path, "wb") as out_fh, open(log_path, "ab") as log_fh:
             log_fh.write(f"=== attempt runtime=agy model={model} ===\n".encode("utf-8"))
@@ -1330,7 +1666,7 @@ def run_attempt(
                     "text",
                     "--print-timeout",
                     f"{print_mins}m",
-                    f"--print={prompt_text}",
+                    f"--print={agy_prompt_text}",
                 ]
                 with open(out_path, "wb") as out_fh, open(log_path, "ab") as log_fh:
                     log_fh.write(f"=== attempt runtime=agy model={model} fallback=text ===\n".encode("utf-8"))
@@ -1338,7 +1674,7 @@ def run_attempt(
                     cp = subprocess.run(fallback_cmd, stdin=subprocess.DEVNULL, stdout=out_fh, stderr=log_fh, env=env)
     elif runtime == "codex":
         codex_bin = os.environ.get("AP_ADHOC_CODEX_BIN", DEFAULT_CODEX_BIN)
-        env["CODEX_HOME"] = home
+        env["CODEX_HOME"] = os.path.realpath(home)
         cmd = [
             "timeout",
             "-k",
@@ -1546,6 +1882,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--author-sidecar", default=None, help="Path to verified Stage 1 design ap-adhoc-run sidecar JSON.")
     p.add_argument("--target-artifact", default=None, help="Path to the artifact under review; required with --author-sidecar.")
     p.add_argument("--prompt-file", required=True, help="Path to UTF-8 prompt file.")
+    p.add_argument("--context-file", action="append", default=[], help="Optional UTF-8 context file assembled into prompt (repeatable).")
+    p.add_argument("--check-design-strict", action="store_true", help="Run `ap intent check-design --strict` on --target-artifact before LLM execution.")
     p.add_argument("--out", required=True, help="Path to write stdout output.")
     p.add_argument("--log", default=None, help="Path to write stderr log (default: <runs-dir>/<trace-id>.err).")
     p.add_argument("--runs-dir", default=DEFAULT_RUNS_DIR, help="Sidecar directory (must NOT be under /root/workspace/work/).")
@@ -1571,28 +1909,41 @@ def main(argv: list[str] | None = None) -> int:
         refuse("invalid_trace_id", args.trace_id, exit_code=2)
     if args.timeout <= 0 or args.timeout > MAX_TIMEOUT_SECONDS:
         refuse("timeout_out_of_bounds", f"{args.timeout} (allowed 1..{MAX_TIMEOUT_SECONDS})", exit_code=2)
+    if args.floor is not None and (not math.isfinite(args.floor) or args.floor < 0.0 or args.floor > 100.0):
+        refuse("invalid_floor", f"{args.floor} (allowed finite 0..100)", exit_code=2)
     runs_dir = Path(args.runs_dir)
     if is_under_work_dir(runs_dir):
         refuse("forbidden_runs_dir", str(runs_dir), exit_code=2)
     prompt_path = Path(args.prompt_file)
-    if not prompt_path.is_file():
-        refuse("prompt_file_missing", str(prompt_path), exit_code=2)
-    try:
-        prompt_bytes = prompt_path.read_bytes()
-        if b"\x00" in prompt_bytes:
-            refuse("prompt_contains_nul", str(prompt_path), exit_code=2)
-        prompt_text = prompt_bytes.decode("utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
-        refuse("prompt_file_unreadable", f"{type(exc).__name__}: {prompt_path}", exit_code=2)
-        return 2
+    prompt_bytes = _read_utf8_input_file(
+        prompt_path, "prompt_file_missing", "prompt_contains_nul", "prompt_file_unreadable"
+    )
+    prompt_text = prompt_bytes.decode("utf-8")
+
+    context_blocks: list[str] = []
+    for cf in args.context_file:
+        cf_path = Path(cf)
+        cf_bytes = _read_utf8_input_file(
+            cf_path, "context_file_missing", "context_contains_nul", "context_file_unreadable"
+        )
+        context_blocks.append(
+            f"--- CONTEXT FILE ({cf_path}) ---\n{cf_bytes.decode('utf-8')}\n--- END CONTEXT FILE ---"
+        )
 
     policy_path = Path(args.policy or os.environ.get("AP_ADHOC_POLICY", DEFAULT_POLICY_PATH))
-    if args.no_adversarial_preamble and is_production_policy(policy_path):
-        refuse(
-            "opt_out_forbidden_under_production_policy",
-            "no_adversarial_preamble is forbidden under production policy",
-            exit_code=2,
-        )
+    if is_production_policy(policy_path):
+        if args.no_adversarial_preamble:
+            refuse(
+                "opt_out_forbidden_under_production_policy",
+                "no_adversarial_preamble is forbidden under production policy",
+                exit_code=2,
+            )
+        if os.environ.get("AP_ADHOC_QUOTA_JSON") is not None or os.environ.get("AP_ADHOC_AP_BIN") is not None:
+            refuse(
+                "test_override_forbidden_under_production_policy",
+                "AP_ADHOC_QUOTA_JSON and AP_ADHOC_AP_BIN are forbidden under production policy",
+                exit_code=2,
+            )
     if not is_production_policy(policy_path):
         try:
             resolved_runs = runs_dir.resolve(strict=False)
@@ -1606,9 +1957,34 @@ def main(argv: list[str] | None = None) -> int:
         resolve_author_family(args, policy_path, policy_families)
     )
 
+    # 0-token pre-LLM strict design gate (explicit flag or auto-enabled for design reviews).
+    should_check_design = bool(args.check_design_strict) or (
+        args.task == "review"
+        and bool(args.target_artifact)
+        and (
+            author_provenance == "verified_sidecar"
+            or _is_design_markdown(Path(args.target_artifact), target_bytes=target_bytes)
+        )
+    )
+    if should_check_design:
+        if args.target_artifact and target_bytes is None:
+            target_bytes = _read_utf8_input_file(
+                Path(args.target_artifact),
+                "target_artifact_missing",
+                "target_artifact_contains_nul",
+                "target_artifact_unreadable",
+            )
+            target_artifact_sha256 = sha256_bytes(target_bytes)
+        run_design_strict_gate(
+            args.target_artifact,
+            target_bytes=target_bytes,
+            task=args.task,
+            traceparent=child_traceparent,
+        )
+
     # Prepend ADVERSARIAL_PREAMBLE_V1 at offset 0 BEFORE target-artifact binding so an artifact
-    # quoting the preamble cannot spoof suppression, then bind target_bytes if absent from the
-    # original caller prompt and recompute prompt_bytes before candidate/size checks.
+    # quoting the preamble cannot spoof suppression, then assemble --context-file(s) and bind
+    # target_bytes if absent from the original caller prompt before candidate/size checks.
     original_prompt_bytes = prompt_bytes
     original_prompt_text = prompt_text
     prompt_text, adversarial_preamble_injected, adversarial_preamble_sha256 = (
@@ -1616,6 +1992,9 @@ def main(argv: list[str] | None = None) -> int:
             original_prompt_text, args.task, bool(args.no_adversarial_preamble)
         )
     )
+    if context_blocks:
+        sep = "" if prompt_text.endswith("\n") else "\n"
+        prompt_text = f"{prompt_text}{sep}\n" + "\n\n".join(context_blocks) + "\n"
     prompt_bytes = prompt_text.encode("utf-8")
 
     effective_prompt_path = prompt_path
@@ -1625,15 +2004,27 @@ def main(argv: list[str] | None = None) -> int:
             if target_bytes not in original_prompt_bytes:
                 target_text = target_bytes.decode("utf-8")
                 sep = "" if prompt_text.endswith("\n") else "\n"
+                if author_provenance == "verified_sidecar":
+                    art_header = f"--- VERIFIED TARGET ARTIFACT (sha256={target_artifact_sha256}) ---"
+                    art_footer = "--- END VERIFIED TARGET ARTIFACT ---"
+                else:
+                    art_header = f"--- TARGET ARTIFACT (sha256={target_artifact_sha256}) ---"
+                    art_footer = "--- END TARGET ARTIFACT ---"
                 prompt_text = (
                     f"{prompt_text}{sep}\n"
-                    f"--- VERIFIED TARGET ARTIFACT (sha256={target_artifact_sha256}) ---\n"
+                    f"{art_header}\n"
                     f"{target_text}\n"
-                    f"--- END VERIFIED TARGET ARTIFACT ---\n"
+                    f"{art_footer}\n"
                 )
                 prompt_bytes = prompt_text.encode("utf-8")
+        agy_prompt_bytes = apply_agy_no_tools_preamble(
+            prompt_text,
+            adversarial_preamble_injected=adversarial_preamble_injected,
+            target_bytes=target_bytes,
+        ).encode("utf-8")
         needs_snapshot_tmp = (
             (target_bytes is not None and target_artifact_sha256 is not None)
+            or bool(context_blocks)
             or adversarial_preamble_injected
             or adversarial_preamble_sha256 is not None
         )
@@ -1658,7 +2049,8 @@ def main(argv: list[str] | None = None) -> int:
         session = args.session or args.trace_id
 
         candidates, skipped, fallback_transitions = resolve_candidates(
-            args, len(prompt_bytes), policy_path, policy_families, effective_author_family
+            args, len(prompt_bytes), policy_path, policy_families, effective_author_family,
+            agy_prompt_len=len(agy_prompt_bytes),
         )
         runtime, route = candidates[0]
         model = str(route.get("model") or "").strip()
@@ -1695,11 +2087,24 @@ def main(argv: list[str] | None = None) -> int:
                         f"runtime={cand_rt} model={cand_model} family={cand_fam} author_family={effective_author_family}",
                         exit_code=2,
                     )
-                if cand_rt == "agy" and len(prompt_bytes) > MAX_AGY_PROMPT_BYTES:
+                if cand_rt == "agy" and len(agy_prompt_bytes) > MAX_AGY_PROMPT_BYTES:
                     if idx + 1 < len(candidates):
                         _append_bounded(fallback_transitions, "agy_prompt_too_large")
                         continue
-                    refuse("prompt_too_large", f"{len(prompt_bytes)} bytes > {MAX_AGY_PROMPT_BYTES} (MAX_ARG_STRLEN guard)", exit_code=2)
+                    refuse(_agy_size_error_code(args), f"{len(agy_prompt_bytes)} bytes > {MAX_AGY_PROMPT_BYTES} (MAX_ARG_STRLEN guard)", exit_code=2)
+                if cand_rt == "codex":
+                    q_ok, q_why = check_codex_5h_quota(cand_home, args, policy_path)
+                    if not q_ok:
+                        q_code = q_why or "codex_5h_quota_unmeasured"
+                        _append_bounded(skipped, f"codex_skipped:{q_code}")
+                        _append_bounded(fallback_transitions, f"codex_dispatch_skipped:{q_code}")
+                        if args.runtime == "auto" and idx + 1 < len(candidates):
+                            continue
+                        if attempts_run == 0:
+                            refuse(q_code, f"runtime=codex reason={q_code}", exit_code=3)
+                        exit_code = 3
+                        failure_reason = q_code
+                        break
                 runtime, route = cand_rt, cand_route
                 model = cand_model
                 effort = str(cand_route.get("effort") or "").strip()
@@ -1720,6 +2125,8 @@ def main(argv: list[str] | None = None) -> int:
                 ) = run_attempt(
                     runtime, route, args, effective_prompt_path, prompt_text, out_path, log_path,
                     traceparent=child_traceparent,
+                    adversarial_preamble_injected=adversarial_preamble_injected,
+                    target_bytes=target_bytes,
                 )
                 attempts.append({
                     "attempt_id": f"{args.trace_id}:attempt-{attempts_run}",
@@ -1808,7 +2215,7 @@ def main(argv: list[str] | None = None) -> int:
             "tokens": final_tokens,
             "token_telemetry_status": final_token_status,
             "attempts": attempts,
-            "prompt_bytes": len(prompt_bytes),
+            "prompt_bytes": len(agy_prompt_bytes) if runtime == "agy" else len(prompt_bytes),
             "adversarial_preamble_injected": adversarial_preamble_injected,
             "adversarial_preamble_sha256": adversarial_preamble_sha256,
             "adversarial_preamble_opt_out": bool(args.no_adversarial_preamble),

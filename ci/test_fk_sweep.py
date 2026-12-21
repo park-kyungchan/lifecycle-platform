@@ -347,6 +347,250 @@ class FkSweepTest(unittest.TestCase):
         self.assertEqual(out["orch"]["effective_modes"][long_name], "paused")
         self.assertEqual(out["orch"]["disabled_rules"], ["rule#valid", long_name])
 
+    def test_unbounded_position_51_collision_and_renamed_repos(self):
+        # 50 stopped rows + position-51 cross-intent collision must NOT truncate.
+        units = [
+            {
+                "key": f"u-stop-{i:02d}",
+                "intent": "i-a",
+                "repository": "park-kyungchan/lifecycle-platform",
+                "state": "stopped",
+                "write_set": ["shared/file.py"],
+                "depends_on": [],
+            }
+            for i in range(50)
+        ] + [
+            {
+                "key": "u-pos-51-a",
+                "intent": "i-1",
+                "repository": "park-kyungchan/agent-platform",
+                "state": "draft",
+                "write_set": ["crates/ap/**"],
+                "depends_on": [],
+            },
+            {
+                "key": "u-pos-51-b",
+                "intent": "i-2",
+                "repository": "park-kyungchan/lifecycle-platform",
+                "state": "ready",
+                "write_set": ["crates/ap/src/main.rs"],
+                "depends_on": [],
+            },
+            {
+                "key": "u-edu-a",
+                "intent": "i-3",
+                "repository": "park-kyungchan/education-platform",
+                "state": "accepted",
+                "write_set": ["apps/web/index.ts"],
+                "depends_on": [],
+            },
+            {
+                "key": "u-edu-b",
+                "intent": "i-4",
+                "repository": "park-kyungchan/academy-platform",
+                "state": "draft",
+                "write_set": ["apps/web/index.ts"],
+                "depends_on": [],
+            },
+            {
+                "key": "u-non-hit",
+                "intent": "i-5",
+                "repository": "park-kyungchan/lifecycle-platform",
+                "state": "draft",
+                "write_set": ["crates/ap-extra/lib.rs"],
+                "depends_on": [],
+            },
+        ]
+        pg = healthy_pg_payload()
+        pg["active_units"] = units
+        fake_run, _ = make_runner({"docker exec --user": (0, json.dumps(pg), "")})
+        rc, out = self._run_main(fake_run, ["--strict"])
+        self.assertEqual(rc, 0)
+        pairs = {(r["unit"], r["other_unit"]) for r in out["concurrent_write_set_overlaps"]}
+        self.assertEqual(pairs, {("u-pos-51-a", "u-pos-51-b"), ("u-edu-a", "u-edu-b")})
+        self.assertEqual(out["planned_dag_overlaps"], [])
+        self.assertEqual(out["backlog"]["concurrent_write_set_overlaps"], 2)
+        self.assertIn("concurrent_write_set_overlaps", {a["code"] for a in out["alerts"]})
+
+    def test_planned_dag_vs_concurrent_transitive_depends_on(self):
+        units = [
+            {
+                "key": "u-up",
+                "intent": "i-a",
+                "repository": "park-kyungchan/lifecycle-platform",
+                "state": "running",
+                "write_set": ["scripts/x.py"],
+                "depends_on": [],
+            },
+            {
+                "key": "u-mid",
+                "intent": "i-a",
+                "repository": "park-kyungchan/lifecycle-platform",
+                "state": "draft",
+                "write_set": [],
+                "depends_on": [{"native_key": "u-up"}],
+            },
+            {
+                "key": "u-dep-draft",
+                "intent": "i-b",
+                "repository": "park-kyungchan/lifecycle-platform",
+                "state": "draft",
+                "write_set": ["scripts/x.py"],
+                "depends_on": [{"native_key": "u-mid"}],
+            },
+            {
+                "key": "u-dep-ready",
+                "intent": "i-c",
+                "repository": "park-kyungchan/lifecycle-platform",
+                "state": "ready",
+                "write_set": ["scripts/x.py"],
+                "depends_on": ["u-up"],
+            },
+        ]
+        pg = healthy_pg_payload()
+        pg["active_units"] = units
+        fake_run, _ = make_runner({"docker exec --user": (0, json.dumps(pg), "")})
+        rc, out = self._run_main(fake_run, ["--strict"])
+        self.assertEqual(rc, 0)
+        planned_pairs = {(r["unit"], r["other_unit"]) for r in out["planned_dag_overlaps"]}
+        conc_pairs = {(r["unit"], r["other_unit"]) for r in out["concurrent_write_set_overlaps"]}
+        self.assertIn(("u-dep-draft", "u-up"), planned_pairs)
+        self.assertIn(("u-dep-ready", "u-up"), conc_pairs)
+        self.assertIn(("u-dep-draft", "u-dep-ready"), conc_pairs)
+
+    def test_accepted_dependent_with_unmerged_upstream_is_planned(self):
+        units = [
+            {
+                "key": "u-up",
+                "intent": "i-a",
+                "repository": "park-kyungchan/lifecycle-platform",
+                "state": "running",
+                "write_set": ["scripts/y.py"],
+                "depends_on": [],
+            },
+            {
+                "key": "u-dep-accepted",
+                "intent": "i-b",
+                "repository": "park-kyungchan/lifecycle-platform",
+                "state": "accepted",
+                "write_set": ["scripts/y.py"],
+                "depends_on": ["u-up"],
+            },
+        ]
+        pg = healthy_pg_payload()
+        pg["active_units"] = units
+        fake_run, _ = make_runner({"docker exec --user": (0, json.dumps(pg), "")})
+        rc, out = self._run_main(fake_run, ["--strict"])
+        self.assertEqual(rc, 0)
+        planned_pairs = {(r["unit"], r["other_unit"]) for r in out["planned_dag_overlaps"]}
+        conc_pairs = {(r["unit"], r["other_unit"]) for r in out["concurrent_write_set_overlaps"]}
+        self.assertEqual(planned_pairs, {("u-dep-accepted", "u-up")})
+        self.assertEqual(conc_pairs, set())
+        self.assertEqual(out["planned_dag_overlaps"][0]["reason"], "depends_on")
+
+    def test_deliver_drift_and_quota_window_alerts_and_skill_invariants(self):
+        ts = fresh_ts()
+        pg = healthy_pg_payload([
+            {"key": "quota-codex", "provider": "codex", "remaining_pct": 10, "reserve_floor_pct": 15, "updated_at": ts},
+        ])
+        pg["deliver_drift"] = [{"key": "watch-delivery-1", "summary": "deliver lag 2h"}]
+        fake_run, _ = make_runner({
+            "docker exec --user": (0, json.dumps(pg), ""),
+            "ap --version": (0, "ap 11111111", ""),
+            f"git -C {self.mod.RD}": (0, "22222222", ""),
+        })
+        rc, out = self._run_main(fake_run, ["--strict"])
+        self.assertEqual(rc, 0)
+        codes = {a["code"] for a in out["alerts"]}
+        self.assertIn("deliver_drift_or_lag", codes)
+        self.assertIn("quota_window_alert", codes)
+        self.assertTrue(out["deliver_drift_or_lag"]["drifted"])
+        self.assertEqual(len(out["quota_window_alert"]), 1)
+
+        fk_dir = REPO_ROOT / "content" / "skills" / "forest-keeper"
+        for p in fk_dir.rglob("*"):
+            if p.is_file():
+                self.assertNotIn("--dangerously-skip-permissions", p.read_text(encoding="utf-8"), str(p))
+        self.assertLessEqual(len((fk_dir / "SKILL.md").read_text(encoding="utf-8").splitlines()), 40)
+        self.assertLessEqual(len((fk_dir / "references" / "external-gate.md").read_text(encoding="utf-8").splitlines()), 50)
+
+    def test_shared_docs_excluded_matching_overlap_beyond(self):
+        policy_path = Path(self.td.name) / "policy.json"
+        policy_path.write_text(
+            json.dumps(
+                {
+                    "repositories": {
+                        "park-kyungchan/lifecycle-platform": {
+                            "shared_docs": ["crates/ap/README.md", "deploy/README.md"],
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        units = [
+            {
+                "key": "u-doc-old",
+                "intent": "i-1",
+                "repository": "park-kyungchan/agent-platform",
+                "state": "running",
+                "write_set": ["crates/ap/README.md"],
+                "depends_on": [],
+            },
+            {
+                "key": "u-doc-new",
+                "intent": "i-2",
+                "repository": "park-kyungchan/lifecycle-platform",
+                "state": "ready",
+                "write_set": ["crates/ap/README.md"],
+                "depends_on": [],
+            },
+            {
+                "key": "u-code-a",
+                "intent": "i-3",
+                "repository": "park-kyungchan/lifecycle-platform",
+                "state": "running",
+                "write_set": ["crates/ap/README.md", "crates/ap/src/a.rs"],
+                "depends_on": [],
+            },
+            {
+                "key": "u-code-b",
+                "intent": "i-4",
+                "repository": "park-kyungchan/lifecycle-platform",
+                "state": "ready",
+                "write_set": ["crates/ap/README.md", "crates/ap/**"],
+                "depends_on": [],
+            },
+        ]
+        pg = healthy_pg_payload()
+        pg["active_units"] = units
+        fake_run, _ = make_runner({"docker exec --user": (0, json.dumps(pg), "")})
+        with mock.patch.dict(os.environ, {"AP_POLICY_FILE": str(policy_path)}, clear=False):
+            rc, out = self._run_main(fake_run, ["--strict"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(out["planned_dag_overlaps"], [])
+        # Only u-code-a vs u-code-b on crates/ap/src/a.rs counts; crates/ap/README.md is excluded
+        # both against itself (even across renamed repo names) and against crates/ap/**.
+        self.assertEqual(len(out["concurrent_write_set_overlaps"]), 1)
+        ov = out["concurrent_write_set_overlaps"][0]
+        self.assertEqual((ov["unit"], ov["other_unit"]), ("u-code-a", "u-code-b"))
+        self.assertEqual(ov["patterns"], ["crates/ap/src/a.rs"])
+
+    def test_orch_disabled_rules_null_returns_bad_rules_schema(self):
+        orch_payload = {
+            "rules_count": 1,
+            "sessions_count": 0,
+            "inbox_depth": 0,
+            "rules": [{"name": "rule-0", "enabled": True}],
+            "disabled_rules": None,
+        }
+        fake_run, _ = make_runner({"ap orchestrate status": (0, json.dumps(orch_payload), "")})
+        rc, out = self._run_main(fake_run, ["--strict"])
+        self.assertEqual(rc, 1)
+        errs = [e for e in out["probe_errors"] if e["probe"] == "orch"]
+        self.assertEqual(len(errs), 1)
+        self.assertEqual(errs[0]["code"], "bad_rules_schema")
+
 
 if __name__ == "__main__":
     unittest.main()
