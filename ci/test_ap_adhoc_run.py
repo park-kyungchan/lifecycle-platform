@@ -632,10 +632,11 @@ class AdversarialPreambleUnitTest(unittest.TestCase):
         fake_ap = self.t / "fake-ap"
         fake_ap.write_text(
             "#!/usr/bin/env python3\n"
-            "import json, sys\n"
+            "import json, pathlib, sys\n"
             "if sys.argv[1:4] == ['intent', 'check-design', '--strict']:\n"
             "    path = sys.argv[4]\n"
-            "    if 'bad' in path:\n"
+            "    txt = pathlib.Path(path).read_text(encoding='utf-8')\n"
+            "    if '## Null hypothesis' not in txt:\n"
             "        print(json.dumps({'status': 'design_null_hypothesis_missing', 'field': 'null_hypothesis', 'detail': 'missing'}))\n"
             "        sys.exit(2)\n"
             "    print(json.dumps({'status': 'ok', 'path': path}))\n"
@@ -1029,6 +1030,103 @@ class AdversarialPreambleUnitTest(unittest.TestCase):
                 )
                 self.assertEqual(r.returncode, 2, r.stderr)
                 self.assertEqual(json.loads(r.stderr)["code"], "test_override_forbidden_under_production_policy")
+
+
+    def test_agy_no_tools_preserves_leading_blank_lines_of_inline_target(self) -> None:
+        inline_target = "\n\n\n# Design\n\n## Ontology\n\n| row |\n"
+        target_bytes = inline_target.encode("utf-8")
+        adv_prompt, injected, _ = self.mod.apply_adversarial_preamble(inline_target, "review", False)
+        self.assertTrue(injected)
+        agy_prompt = self.mod.apply_agy_no_tools_preamble(adv_prompt)
+        expected_prefix = (
+            f"{self.mod.ADVERSARIAL_PREAMBLE_V1}\n\n"
+            f"{self.mod.AGY_NO_TOOLS_PREAMBLE}\n\n"
+        )
+        self.assertTrue(agy_prompt.startswith(expected_prefix))
+        self.assertEqual(agy_prompt[len(expected_prefix):].encode("utf-8"), target_bytes)
+        # Idempotent on repeated application.
+        self.assertEqual(self.mod.apply_agy_no_tools_preamble(agy_prompt), agy_prompt)
+
+        # End-to-end AGY CLI run preserves exact target bytes after the two preambles.
+        prompt_file = self.t / "inline-leading-blanks.md"
+        prompt_file.write_bytes(target_bytes)
+        if self.capture.exists():
+            self.capture.unlink()
+        r = self._run(
+            "--trace-id", "agy-leading-blanks",
+            "--runtime", "agy",
+            "--task", "review",
+            "--prompt-file", str(prompt_file),
+            "--out", str(self.out),
+            "--runs-dir", str(self.runs),
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        captured_bytes = self.capture.read_bytes()
+        prefix_bytes = expected_prefix.encode("utf-8")
+        self.assertTrue(captured_bytes.startswith(prefix_bytes))
+        self.assertEqual(captured_bytes[len(prefix_bytes):], target_bytes)
+
+    def test_run_design_strict_gate_uses_0600_snapshot_bytes_and_unlinks(self) -> None:
+        observed_file = self.t / "check-design-observed.json"
+        fake_ap = self.t / "fake-ap-snapshot"
+        fake_ap.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, pathlib, stat, sys\n"
+            f"obs = pathlib.Path({str(observed_file)!r})\n"
+            "if sys.argv[1:4] == ['intent', 'check-design', '--strict']:\n"
+            "    p = pathlib.Path(sys.argv[4])\n"
+            "    mode = stat.S_IMODE(os.stat(p).st_mode)\n"
+            "    data = p.read_text(encoding='utf-8')\n"
+            "    obs.write_text(json.dumps({'path': str(p), 'mode': mode, 'data': data}), encoding='utf-8')\n"
+            "    ok = '## Null hypothesis' in data\n"
+            "    print(json.dumps({'status': 'ok' if ok else 'design_null_hypothesis_missing'}))\n"
+            "    sys.exit(0 if ok else 2)\n"
+            "sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        fake_ap.chmod(0o755)
+
+        disk_artifact = self.t / "design-toctou.md"
+        # Mutated on-disk content lacks ## Null hypothesis, while snapshot bytes contain it.
+        disk_artifact.write_text("# Design\n\n## Ontology\n\n| mutated |\n", encoding="utf-8")
+        snapshot_bytes = b"# Design\n\n## Ontology\n\n| snap |\n\n## Null hypothesis\n\n`NO` REJECTED\n"
+        orig_ap_bin = os.environ.get("AP_ADHOC_AP_BIN")
+        os.environ["AP_ADHOC_AP_BIN"] = str(fake_ap)
+        try:
+            self.mod.run_design_strict_gate(
+                str(disk_artifact),
+                target_bytes=snapshot_bytes,
+                task="review",
+                traceparent=None,
+            )
+            obs_ok = json.loads(observed_file.read_text(encoding="utf-8"))
+            self.assertNotEqual(obs_ok["path"], str(disk_artifact.resolve()))
+            self.assertTrue(obs_ok["path"].endswith(".md"))
+            self.assertEqual(obs_ok["mode"], 0o600)
+            self.assertEqual(obs_ok["data"].encode("utf-8"), snapshot_bytes)
+            self.assertFalse(Path(obs_ok["path"]).exists())
+
+            # Failure path also inspects snapshot bytes (even when disk has valid content) and unlinks tmp file.
+            disk_artifact.write_bytes(snapshot_bytes)
+            bad_snapshot = b"# Design\n\n## Ontology\n\n| bad-snap |\n"
+            with self.assertRaises(SystemExit) as cm:
+                self.mod.run_design_strict_gate(
+                    str(disk_artifact),
+                    target_bytes=bad_snapshot,
+                    task="review",
+                    traceparent=None,
+                )
+            self.assertEqual(cm.exception.code, 2)
+            obs_bad = json.loads(observed_file.read_text(encoding="utf-8"))
+            self.assertNotEqual(obs_bad["path"], str(disk_artifact.resolve()))
+            self.assertEqual(obs_bad["mode"], 0o600)
+            self.assertEqual(obs_bad["data"].encode("utf-8"), bad_snapshot)
+            self.assertFalse(Path(obs_bad["path"]).exists())
+        finally:
+            if orig_ap_bin is None:
+                os.environ.pop("AP_ADHOC_AP_BIN", None)
+            else:
+                os.environ["AP_ADHOC_AP_BIN"] = orig_ap_bin
 
 
 if __name__ == "__main__":

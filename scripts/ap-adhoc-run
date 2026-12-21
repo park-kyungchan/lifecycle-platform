@@ -262,10 +262,10 @@ def apply_agy_no_tools_preamble(prompt_text: str) -> str:
         return prompt_text
     if prompt_text.startswith(ADVERSARIAL_PREAMBLE_V1):
         rest = prompt_text[len(ADVERSARIAL_PREAMBLE_V1):]
-        stripped_rest = rest.lstrip("\r\n")
-        if stripped_rest.startswith(AGY_NO_TOOLS_PREAMBLE):
+        body = rest[2:] if rest.startswith("\n\n") else (rest[1:] if rest.startswith("\n") else rest)
+        if body.startswith(AGY_NO_TOOLS_PREAMBLE):
             return prompt_text
-        return f"{ADVERSARIAL_PREAMBLE_V1}\n\n{AGY_NO_TOOLS_PREAMBLE}\n\n{stripped_rest}"
+        return f"{ADVERSARIAL_PREAMBLE_V1}\n\n{AGY_NO_TOOLS_PREAMBLE}\n\n{body}"
     return f"{AGY_NO_TOOLS_PREAMBLE}\n\n{prompt_text}"
 
 
@@ -283,7 +283,7 @@ def _read_utf8_input_file(path: Path, missing_code: str, nul_code: str, unreadab
         raise AssertionError("unreachable")
 
 
-def _is_design_markdown(target_path: Path) -> bool:
+def _is_design_markdown(target_path: Path, target_bytes: bytes | None = None) -> bool:
     candidates = [target_path]
     try:
         candidates.append(target_path.resolve(strict=False))
@@ -297,37 +297,63 @@ def _is_design_markdown(target_path: Path) -> bool:
         if fnmatch.fnmatch(p.name.lower(), "design*.md"):
             return True
     try:
-        text = target_path.read_text(encoding="utf-8")
+        text = target_bytes.decode("utf-8") if target_bytes is not None else target_path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         return False
     return bool(re.search(r"^##[ \t]+Ontology\b", text, re.M))
 
 
-def run_design_strict_gate(target_artifact: str | None, *, task: str, traceparent: str | None) -> None:
-    """Run 0-token `ap intent check-design --strict <abs-path>` pre-LLM."""
+def run_design_strict_gate(
+    target_artifact: str | None,
+    *,
+    target_bytes: bytes | None = None,
+    task: str,
+    traceparent: str | None,
+) -> None:
+    """Run 0-token `ap intent check-design --strict <tmp-snapshot>` pre-LLM against exact snapshot bytes."""
     if not target_artifact:
         refuse("design_gate_failed", "--check-design-strict requires --target-artifact", exit_code=2)
-    target_path = Path(target_artifact)
-    if not target_path.is_file():
-        refuse("design_gate_failed", f"target artifact missing: {target_path}", exit_code=2)
-    abs_path = str(target_path.resolve())
-    ap_bin = os.environ.get("AP_ADHOC_AP_BIN", "ap")
-    cmd = [ap_bin, "intent", "check-design", "--strict", abs_path]
-    try:
-        cp = subprocess.run(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=30,
-            env=sanitize_env(task=task, traceparent=traceparent),
+    if target_bytes is None:
+        target_path = Path(target_artifact)
+        if not target_path.is_file():
+            refuse("design_gate_failed", f"target artifact missing: {target_path}", exit_code=2)
+        target_bytes = _read_utf8_input_file(
+            target_path,
+            "design_gate_failed",
+            "design_gate_failed",
+            "design_gate_failed",
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        refuse("design_gate_failed", f"check-design execution failed: {type(exc).__name__}", exit_code=2)
-        return
-    if cp.returncode != 0:
-        detail = (cp.stdout or cp.stderr or f"exit={cp.returncode}").strip().replace("\n", " ")[:300]
-        refuse("design_gate_failed", detail, exit_code=2)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb", prefix=".ap-adhoc-design-", suffix=".md", delete=False
+        ) as tf:
+            tmp_path = tf.name
+            os.fchmod(tf.fileno(), 0o600)
+            tf.write(target_bytes)
+        ap_bin = os.environ.get("AP_ADHOC_AP_BIN", "ap")
+        cmd = [ap_bin, "intent", "check-design", "--strict", tmp_path]
+        try:
+            cp = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                env=sanitize_env(task=task, traceparent=traceparent),
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            refuse("design_gate_failed", f"check-design execution failed: {type(exc).__name__}", exit_code=2)
+            return
+        if cp.returncode != 0:
+            detail = (cp.stdout or cp.stderr or f"exit={cp.returncode}").strip().replace("\n", " ")[:300]
+            refuse("design_gate_failed", detail, exit_code=2)
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 def _norm_account_path(raw: str) -> str:
@@ -1918,11 +1944,24 @@ def main(argv: list[str] | None = None) -> int:
         and bool(args.target_artifact)
         and (
             author_provenance == "verified_sidecar"
-            or _is_design_markdown(Path(args.target_artifact))
+            or _is_design_markdown(Path(args.target_artifact), target_bytes=target_bytes)
         )
     )
     if should_check_design:
-        run_design_strict_gate(args.target_artifact, task=args.task, traceparent=child_traceparent)
+        if args.target_artifact and target_bytes is None:
+            target_bytes = _read_utf8_input_file(
+                Path(args.target_artifact),
+                "target_artifact_missing",
+                "target_artifact_contains_nul",
+                "target_artifact_unreadable",
+            )
+            target_artifact_sha256 = sha256_bytes(target_bytes)
+        run_design_strict_gate(
+            args.target_artifact,
+            target_bytes=target_bytes,
+            task=args.task,
+            traceparent=child_traceparent,
+        )
 
     # Prepend ADVERSARIAL_PREAMBLE_V1 at offset 0 BEFORE target-artifact binding so an artifact
     # quoting the preamble cannot spoof suppression, then assemble --context-file(s) and bind
