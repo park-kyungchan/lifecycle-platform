@@ -6651,12 +6651,14 @@ pub fn spoke_policy_for(
 
 /// Classifies one spoke pass result and updates its durable `SpokeStateEntry`.
 ///
-/// - Only `unreachable` (`res == "unreachable"` or `pc_unreachable`/`cloud_unreachable`) tracks
-///   offline duration. Any non-unreachable result clears `offline_since_epoch`.
+/// - `unreachable` (`res == "unreachable"` or `pc_unreachable`/`cloud_unreachable`) tracks
+///   offline duration.
 /// - `installed` / `same`: clears `offline_since_epoch`, sets `last_seen_ok_at`, returns `("ok", code)`.
-/// - `held` or `suppressed` (`attempt_exists`): clears `offline_since_epoch`, returns `("skipped", code)`.
-/// - Other non-unreachable results (e.g. `not_accepted`, `pc_push_failed`, other `suppressed`):
-///   clears `offline_since_epoch`, returns `("failed", code)`.
+/// - `held` or `suppressed` (`attempt_exists`): preserves `offline_since_epoch`, returns `("skipped", code)`.
+/// - Other pre-probe local outcomes (`suppressed` with other codes, `engine_unreadable`):
+///   preserve `offline_since_epoch`, return `("failed", code)`.
+/// - Post-probe non-unreachable failures (e.g. `not_accepted`, `pc_push_failed`):
+///   clear `offline_since_epoch`, return `("failed", code)`.
 /// - `always_on`: failures/unreachable NEVER map to `expected_offline`.
 /// - `intermittent`: unreachable `< slo_hours` -> `("expected_offline", "deferred_offline")`;
 ///   unreachable `>= slo_hours` -> `("failed", "stale_offline")`.
@@ -6687,19 +6689,18 @@ pub fn evaluate_spoke_pass(
             }
             ("ok", reason)
         }
-        "held" => {
-            entry.offline_since_epoch = None;
-            ("skipped", reason)
-        }
-        "suppressed" if scode == "attempt_exists" => {
-            entry.offline_since_epoch = None;
-            ("skipped", reason)
-        }
+        "held" => ("skipped", reason),
+        "suppressed" if scode == "attempt_exists" => ("skipped", reason),
         _ => {
             let is_unreachable =
                 res == "unreachable" || matches!(scode, "pc_unreachable" | "cloud_unreachable");
             if !is_unreachable {
-                entry.offline_since_epoch = None;
+                // Pre-probe local outcomes never contacted the spoke; keep offline_since_epoch.
+                let is_pre_probe =
+                    matches!(res, "held" | "suppressed") || scode == "engine_unreadable";
+                if !is_pre_probe {
+                    entry.offline_since_epoch = None;
+                }
                 return ("failed", reason);
             }
             match class {
@@ -6841,7 +6842,6 @@ where
             .collect();
     };
     let mut verdicts = HashMap::new();
-    let mut dirty = HashSet::new();
     for (spoke, obj) in present {
         let res = obj
             .get("result")
@@ -6850,19 +6850,13 @@ where
         let scode = obj.get("code").and_then(Value::as_str).unwrap_or("");
         let (class, slo_hours) = spoke_policy_for(policy, spoke);
         let entry = entries.entry(spoke.to_owned()).or_default();
-        let before = entry.clone();
         let verdict =
             evaluate_spoke_pass(res, scode, class, slo_hours, entry, now_epoch, now_stamp);
-        if *entry != before {
-            dirty.insert(spoke);
-        }
         verdicts.insert(spoke, verdict);
     }
     if persist && save(state_dir, &entries).is_err() {
-        for (spoke, verdict) in &mut verdicts {
-            if verdict.0 != "failed" && (verdict.0 == "expected_offline" || dirty.contains(spoke)) {
-                *verdict = ("failed", "spoke_state_unwritable".to_owned());
-            }
+        for verdict in verdicts.values_mut() {
+            *verdict = ("failed", "spoke_state_unwritable".to_owned());
         }
     }
     verdicts
@@ -6873,8 +6867,8 @@ where
 /// the `(member_result, reason_code)` verdict per spoke.
 ///
 /// Fails closed with `("failed", "spoke_state_unreadable")` on any non-`NotFound` read or parse
-/// error of an existing `spoke-state.json`, and with `("failed", "spoke_state_unwritable")` when
-/// persisting an offline or modified spoke fails (including parent-dir `fsync`).
+/// error of an existing `spoke-state.json`, and with `("failed", "spoke_state_unwritable")` for
+/// every evaluated spoke when persisting fails (including write, rename, or parent-dir `fsync`).
 pub fn update_spoke_verdicts(
     rec: &Value,
     policy: Option<&Value>,
@@ -8510,7 +8504,8 @@ mod pg_ddl_tests {
             ("failed", "spoke_state_unreadable".to_owned())
         );
 
-        // Already-stale offline failure preserves stale_offline on save failure.
+        // Save failure fails closed unconditionally for every evaluated spoke (including stale,
+        // unchanged ok, and skipped entries).
         let mut stale = HashMap::new();
         stale.insert(
             "pc".to_owned(),
@@ -8529,6 +8524,41 @@ mod pg_ddl_tests {
             |_| Ok(stale),
             |_, _| Err(std::io::Error::other("dir fsync failed")),
         );
-        assert_eq!(stale_verdicts["pc"], ("failed", "stale_offline".to_owned()));
+        assert_eq!(
+            stale_verdicts["pc"],
+            ("failed", "spoke_state_unwritable".to_owned())
+        );
+
+        let rec_mixed = json!({
+            "pc": {"result": "same", "code": "same"},
+            "pc_stage": {"result": "held", "code": "pc_held"}
+        });
+        let mut unchanged = HashMap::new();
+        unchanged.insert(
+            "pc".to_owned(),
+            SpokeStateEntry {
+                offline_since_epoch: None,
+                last_seen_ok_at: Some("2026-12-17T00:00:00Z".to_owned()),
+            },
+        );
+        unchanged.insert("pc_stage".to_owned(), SpokeStateEntry::default());
+        let mixed_verdicts = update_spoke_verdicts_with(
+            &rec_mixed,
+            None,
+            Path::new("/nonexistent/spoke-state"),
+            1_766_000_000,
+            "2026-12-17T00:00:00Z",
+            true,
+            |_| Ok(unchanged),
+            |_, _| Err(std::io::Error::other("rename failed")),
+        );
+        assert_eq!(
+            mixed_verdicts["pc"],
+            ("failed", "spoke_state_unwritable".to_owned())
+        );
+        assert_eq!(
+            mixed_verdicts["pc_stage"],
+            ("failed", "spoke_state_unwritable".to_owned())
+        );
     }
 }

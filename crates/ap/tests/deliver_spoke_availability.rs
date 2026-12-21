@@ -223,8 +223,8 @@ fn always_on_never_maps_to_expected_offline_and_on_demand_cloud_stays_expected_o
         ("failed", "stale_offline".to_owned())
     );
 
-    // Non-unreachable results (failures, held, suppressed) clear offline_since_epoch while
-    // keeping genuine non-unreachable failures as member_result = "failed".
+    // Post-probe non-unreachable failures clear offline_since_epoch while keeping
+    // member_result = "failed".
     assert_eq!(
         evaluate_spoke_pass(
             "failed",
@@ -296,35 +296,85 @@ fn always_on_never_maps_to_expected_offline_and_on_demand_cloud_stays_expected_o
     );
     assert_eq!(window.offline_since_epoch, Some(fresh_start));
 
-    // held and suppressed(attempt_exists) also clear offline_since_epoch.
+    // Pre-probe local outcomes (held, suppressed, engine_unreadable) NEVER probed the spoke and
+    // must preserve offline_since_epoch untouched: 71h offline -> held -> 2h offline -> stale_offline.
+    let mut held_window = SpokeStateEntry {
+        offline_since_epoch: Some(w0),
+        last_seen_ok_at: None,
+    };
     assert_eq!(
         evaluate_spoke_pass(
             "held",
             "pc_held",
             AvailabilityClass::Intermittent,
             72,
-            &mut window,
-            fresh_start + 60,
-            "2026-12-21T01:02:00Z"
+            &mut held_window,
+            w0 + 71 * 3_600,
+            "2026-12-20T23:00:00Z"
         ),
         ("skipped", "pc_held".to_owned())
     );
-    assert_eq!(window.offline_since_epoch, None);
+    assert_eq!(held_window.offline_since_epoch, Some(w0));
+    assert_eq!(
+        evaluate_spoke_pass(
+            "unreachable",
+            "pc_unreachable",
+            AvailabilityClass::Intermittent,
+            72,
+            &mut held_window,
+            w0 + 73 * 3_600,
+            "2026-12-21T01:00:00Z"
+        ),
+        ("failed", "stale_offline".to_owned())
+    );
+    assert_eq!(held_window.offline_since_epoch, Some(w0));
 
-    window.offline_since_epoch = Some(fresh_start);
+    // engine_unreadable and suppressed (both attempt_exists and failure codes) also preserve it.
+    let mut preprobe_window = SpokeStateEntry {
+        offline_since_epoch: Some(fresh_start),
+        last_seen_ok_at: None,
+    };
+    assert_eq!(
+        evaluate_spoke_pass(
+            "failed",
+            "engine_unreadable",
+            AvailabilityClass::Intermittent,
+            72,
+            &mut preprobe_window,
+            fresh_start + 60,
+            "2026-12-21T01:02:00Z"
+        ),
+        ("failed", "engine_unreadable".to_owned())
+    );
+    assert_eq!(preprobe_window.offline_since_epoch, Some(fresh_start));
+
     assert_eq!(
         evaluate_spoke_pass(
             "suppressed",
             "attempt_exists",
             AvailabilityClass::Intermittent,
             72,
-            &mut window,
+            &mut preprobe_window,
             fresh_start + 120,
             "2026-12-21T01:03:00Z"
         ),
         ("skipped", "attempt_exists".to_owned())
     );
-    assert_eq!(window.offline_since_epoch, None);
+    assert_eq!(preprobe_window.offline_since_epoch, Some(fresh_start));
+
+    assert_eq!(
+        evaluate_spoke_pass(
+            "suppressed",
+            "held_by_rollback",
+            AvailabilityClass::Intermittent,
+            72,
+            &mut preprobe_window,
+            fresh_start + 180,
+            "2026-12-21T01:04:00Z"
+        ),
+        ("failed", "held_by_rollback".to_owned())
+    );
+    assert_eq!(preprobe_window.offline_since_epoch, Some(fresh_start));
 }
 
 // spec: specs/ap/deliver.md#R48
