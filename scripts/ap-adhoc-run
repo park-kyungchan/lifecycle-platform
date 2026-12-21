@@ -816,12 +816,16 @@ def _extract_codex_diag_metadata(
         head = ""
         body = diag_norm[len("--------\nuser\n"):]
     else:
-        head = diag_norm
+        head = ""
         body = ""
 
-    m_sid = CODEX_SESSION_ID_RE.search(head)
-    if m_sid:
-        native_session = _validated_session_id(m_sid.group(1))
+    has_codex_header = any(
+        tok in head for tok in ("OpenAI Codex", "model:", "workdir:", "provider:")
+    )
+    if head and has_codex_header:
+        m_sid = CODEX_SESSION_ID_RE.search(head)
+        if m_sid:
+            native_session = _validated_session_id(m_sid.group(1))
 
     if body:
         prompt_norm = prompt_text.replace("\r\n", "\n").rstrip("\n")
@@ -1463,14 +1467,12 @@ def run_attempt(
             token_telemetry_status = "unsupported_by_cli"
             validate_format = "text"
     elif runtime == "claude":
-        out_text = ""
-        if out_path.is_file() and output_bytes > 0:
-            try:
-                out_text = out_path.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                out_text = ""
-        tokens, native_session, found_usage = _extract_claude_result_envelope(out_text)
-        token_telemetry_status = _token_status(tokens, unsupported=not found_usage)
+        # Claude is invoked in plain text mode (-p without --output-format json),
+        # so out_path contains model text rather than a CLI JSON envelope. Never parse
+        # arbitrary JSON out of model text as telemetry; native transcripts backfill tokens.
+        tokens = _empty_tokens()
+        native_session = None
+        token_telemetry_status = "unsupported_by_cli"
     else:
         assistant_text = ""
         if out_path.is_file() and output_bytes > 0:

@@ -1783,9 +1783,9 @@ else:
             encoding="utf-8",
         )
         claude_pick_ok.chmod(0o755)
-        for tid, txt, want_ok in [
-            ("w3-claude-official", "OFFICIAL_ENVELOPE\n", True),
-            ("w3-claude-prose", "PLAIN_PROSE\n", False),
+        for tid, txt in [
+            ("w3-claude-official", "OFFICIAL_ENVELOPE\n"),
+            ("w3-claude-prose", "PLAIN_PROSE\n"),
         ]:
             pt = self.t / f"{tid}.md"
             pt.write_text(txt, encoding="utf-8")
@@ -1806,16 +1806,12 @@ else:
             )
             self.assertEqual(r.returncode, 0, r.stderr)
             s = json.loads((self.runs / f"{tid}.run.json").read_text())
-            if want_ok:
-                self.assertEqual(s["session"], "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
-                self.assertEqual(s["attempts"][0]["native_session_id"], "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
-                self.assertEqual(s["tokens"], {"input": 310, "output": 90, "cache_read": 45, "cache_creation": None})
-                self.assertEqual(s["token_telemetry_status"], "measured")
-            else:
-                self.assertEqual(s["session"], "custom-claude-label")
-                self.assertIsNone(s["attempts"][0]["native_session_id"])
-                self.assertEqual(s["tokens"], {"input": None, "output": None, "cache_read": None, "cache_creation": None})
-                self.assertEqual(s["token_telemetry_status"], "unsupported_by_cli")
+            # Claude runs in plain-text mode (-p without --output-format json), so crafted
+            # JSON in model output must NEVER be parsed as CLI telemetry or native session_id.
+            self.assertEqual(s["session"], "custom-claude-label")
+            self.assertIsNone(s["attempts"][0]["native_session_id"])
+            self.assertEqual(s["tokens"], {"input": None, "output": None, "cache_read": None, "cache_creation": None})
+            self.assertEqual(s["token_telemetry_status"], "unsupported_by_cli")
 
         # AGY non-final result line & invalid session_id (dotted / too short) rejected.
         agy_nonfinal = self.t / "agy-nonfinal"

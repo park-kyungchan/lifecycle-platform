@@ -2967,6 +2967,23 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
                 .or_insert_with(|| er.role.clone());
         }
     }
+    // Also retain previously recorded AGY sessions across the `--since` boundary so multi-day
+    // adhoc AGY sessions whose sidecar ended before `--since` still discover newer native turns.
+    for (_, f) in &found {
+        if f["runtime"].as_str() == Some(RUNTIME_AGY)
+            && let Some(sess) = f["session"].as_str().filter(|v| conversation_id(v))
+            && !leads.contains_key(sess)
+            && !staged.contains(sess)
+        {
+            let role = f["role"]
+                .as_str()
+                .filter(|r| !r.is_empty())
+                .unwrap_or("adhoc_review");
+            adhoc_agy
+                .entry(sess.to_owned())
+                .or_insert_with(|| role.to_owned());
+        }
+    }
     let agy = read_agy_leads(
         &agy_accounts,
         &leads,
@@ -3002,13 +3019,24 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
     let doors = door_lines(s, &o.since);
     // The store's runs by the key of the pass: `record` first, then the session of a run of state `session`.
     let mut by_key: BTreeMap<Key, (String, Value)> = BTreeMap::new();
+    let mut by_legacy_session: BTreeMap<String, Key> = BTreeMap::new();
     for (k, f) in found.iter().rev() {
         let key = match (
             f["record"].as_str(),
             f["state"] == "session",
             f["session"].as_str(),
         ) {
-            (Some(r), _, _) => Key::Record(r.to_owned()),
+            (Some(r), _, sess) => {
+                let rec_key = Key::Record(r.to_owned());
+                if r.ends_with(".run.json")
+                    && let Some(s) = sess.filter(|v| !v.is_empty())
+                {
+                    by_legacy_session
+                        .entry(s.to_owned())
+                        .or_insert_with(|| rec_key.clone());
+                }
+                rec_key
+            }
             (None, true, Some(session)) => Key::Session(session.to_owned()),
             _ => continue,
         };
@@ -3035,16 +3063,30 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
         if mine.is_none() && p.skipped_route.contains(&key) {
             continue;
         }
-        let existing = by_key.get(&key).or_else(|| {
-            let lr = mine.as_ref()?.legacy_record.as_deref()?;
-            let lkey = Key::Record(lr.to_owned());
-            if by_key.contains_key(&lkey) {
-                matched_legacy.insert(lkey.clone());
-                by_key.get(&lkey)
-            } else {
-                None
-            }
-        });
+        let existing = by_key
+            .get(&key)
+            .or_else(|| {
+                let lr = mine.as_ref()?.legacy_record.as_deref()?;
+                let lkey = Key::Record(lr.to_owned());
+                if by_key.contains_key(&lkey) {
+                    matched_legacy.insert(lkey.clone());
+                    by_key.get(&lkey)
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                let Key::Session(sess) = &key else {
+                    return None;
+                };
+                let lkey = by_legacy_session.get(sess)?;
+                if by_key.contains_key(lkey) {
+                    matched_legacy.insert(lkey.clone());
+                    by_key.get(lkey)
+                } else {
+                    None
+                }
+            });
         let record = match &key {
             Key::Record(r) => r.clone(),
             Key::Session(_) => String::new(),
@@ -3130,7 +3172,7 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
                     let native_backfill = run.is_native
                         && run.has_tokens
                         && covers_session
-                        && (fills_missing || native_exceeds_stored);
+                        && (fills_missing || native_exceeds_stored || has_later);
                     let sidecar_backfill = run.has_tokens
                         && fills_missing
                         && (!run.is_native || (!covers_session && !has_later));
@@ -3149,13 +3191,13 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
                             ended.clone()
                         };
                         let mut x = json!({"run": id("run", k), "ended_at": new_ended});
-                        for (name, val) in [
-                            ("input_tokens", arriving_tok[0]),
-                            ("output_tokens", arriving_tok[1]),
-                            ("cache_read_tokens", arriving_tok[2]),
-                            ("cache_write_tokens", arriving_tok[3]),
+                        for (name, (st, arr)) in [
+                            ("input_tokens", (stored_tok[0], arriving_tok[0])),
+                            ("output_tokens", (stored_tok[1], arriving_tok[1])),
+                            ("cache_read_tokens", (stored_tok[2], arriving_tok[2])),
+                            ("cache_write_tokens", (stored_tok[3], arriving_tok[3])),
                         ] {
-                            if let Some(v) = val {
+                            if let Some(v) = merge_opt_max(st, arr) {
                                 x[name] = json!(v);
                             }
                         }
@@ -3369,8 +3411,8 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
                 }
             }
         };
-        // Protect existing measured spend/tokens from being overwritten with 0 (or lower partial
-        // estimates) by an unmeasured or partial non-native sidecar when the native transcript is absent.
+        // Protect existing measured spend/days from being overwritten by a non-native sidecar
+        // when the native transcript is absent (preserving multi-day native entries even if totals match).
         if let Some((_, f)) = existing
             && let Some(run) = mine.as_ref()
             && !run.is_native
@@ -3384,17 +3426,16 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
             ]
             .iter()
             .any(|name| f.get(*name).and_then(Value::as_u64).is_some());
-            let existing_usd_sum: i64 = f["days"]
+            let existing_has_measured_days = f["days"]
                 .as_array()
                 .into_iter()
                 .flatten()
                 .filter(|d| d["day"].as_str().is_some_and(|d| d >= o.since.as_str()))
-                .map(|d| d["usd_micros"].as_i64().unwrap_or(0))
-                .sum();
-            let incoming_usd_sum: i64 = days.values().map(|d| d.usd_micros).sum();
-            if (!extended && (existing_has_tokens || existing_usd_sum > 0) && !run.has_tokens)
-                || (existing_usd_sum > 0 && incoming_usd_sum < existing_usd_sum)
-            {
+                .any(|d| {
+                    d["usd_micros"].as_i64().unwrap_or(0) > 0
+                        || d["messages"].as_u64().unwrap_or(0) > 0
+                });
+            if !extended && (existing_has_tokens || existing_has_measured_days) {
                 continue;
             }
         }
