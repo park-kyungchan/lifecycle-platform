@@ -7,16 +7,21 @@ over the marker's Unix socket (peer auth, no password) for size, row counts and 
 indexes; domains not in a PostgreSQL marker are inspected as `*.sqlite` files. Also measures
 the size of `ont --sql-store <store> describe` answers, and the served corpus release index
 (`/var/lib/agent-platform/corpus-releases/<release_id>/index.sqlite` via `current.json`, or
-an explicit `--vectors-db` / `AP_CORPUS_VECTORS_DB` override), comparing live sizes and row
-counts against ADR-001 thresholds:
+an explicit `--vectors-db` / `AP_CORPUS_VECTORS_DB` override), comparing live sizes, row counts, free space, growth, and latency against local-first PG17
+storage SLOs (ADR-001 amendment 2026-12-21; the obsolete 500 MiB Cloud SQL `db_mib` trigger
+is retired by default and kept only as an explicit `--max-db-mib` override):
   - heads >= 50,000
-  - db_size >= 500 MiB
+  - root_free_gib_critical < 15.0 GiB
   - vector_chunks >= 150,000
   - describe_bytes >= 235,930 (90% of 262,144 MCP answer limit; reclassified as a
     discovery-paging trigger by ADR-001 amendment 2026-12-18): the largest domain's whole
     describe answer, `whole_bytes` of that domain in the index `describe {}` answers
     (engine/specs/ont/read-sql.md R40); an answer that is no index counts its own bytes.
     `describe_answer_bytes` is the bytes of the `{}` answer itself (bounded at 131,072).
+  - latency_p95_ms >= 500.0 ms when at least 20 samples are provided; fewer than 20 samples
+    marks `latency_p95` as `telemetry_missing` (`unknown`) in `unknown_metrics` without
+    suppressing `root_free_gib_critical` or other triggers.
+  - db_mib >= `--max-db-mib` (optional override only; disabled by default).
 
 Outputs structured JSON with `status: "ok" | "warn"`, `backend`, `stage3_triggers: [...]`,
 and `measurement_failed: [...]` (populated when a measurement such as `describe_bytes`,
@@ -30,6 +35,7 @@ import argparse
 import datetime as dt
 import errno
 import json
+import math
 import os
 import re
 import shutil
@@ -66,8 +72,11 @@ PG_MARKER_KEYS = frozenset({"backend", "socket_dir", "port", "database", "user",
 DOMAIN_MARKER_KEYS = frozenset({"name", "pg_schema"})
 
 DEFAULT_MAX_HEADS = 50_000
-DEFAULT_MAX_DB_MIB = 500.0
+DEFAULT_MAX_DB_MIB: float | None = None
 DEFAULT_MAX_VECTOR_CHUNKS = 150_000
+DEFAULT_MAX_LATENCY_P95_MS = 500.0
+DEFAULT_MIN_LATENCY_SAMPLES = 20
+DEFAULT_MAX_GROWTH_MIB_PER_DAY = 512.0
 MCP_ANSWER_LIMIT_BYTES = 262_144
 DEFAULT_MAX_DESCRIBE_BYTES = 235_930  # 90% of 262,144
 DESCRIBE_TIMEOUT_SECONDS = 30
@@ -600,7 +609,30 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--max-db-mib",
         type=float,
         default=DEFAULT_MAX_DB_MIB,
-        help=f"Stage 3 single-DB size threshold in MiB (default: {DEFAULT_MAX_DB_MIB})",
+        help="Optional single-DB size override in MiB (default: disabled; 500 MiB Cloud SQL trigger retired)",
+    )
+    p.add_argument(
+        "--max-latency-p95-ms",
+        type=float,
+        default=DEFAULT_MAX_LATENCY_P95_MS,
+        help=f"Query latency p95 SLO threshold in ms (default: {DEFAULT_MAX_LATENCY_P95_MS:g})",
+    )
+    p.add_argument(
+        "--min-latency-samples",
+        type=int,
+        default=DEFAULT_MIN_LATENCY_SAMPLES,
+        help=f"Minimum samples required for query latency p95 SLO (default: {DEFAULT_MIN_LATENCY_SAMPLES})",
+    )
+    p.add_argument(
+        "--latency-samples-file",
+        default=os.environ.get("AP_STORAGE_LATENCY_SAMPLES_FILE"),
+        help="Optional JSON file containing latency_ms samples (array of numbers or {\"samples_ms\": [...]})",
+    )
+    p.add_argument(
+        "--max-growth-mib-per-day",
+        type=float,
+        default=DEFAULT_MAX_GROWTH_MIB_PER_DAY,
+        help=f"Local PG/SQLite growth SLO threshold in MiB/day when a prior record line exists (default: {DEFAULT_MAX_GROWTH_MIB_PER_DAY:g})",
     )
     p.add_argument(
         "--max-vector-chunks",
@@ -812,6 +844,126 @@ def inspect_archive_hook(
     return summary, mf, tr
 
 
+def evaluate_latency_p95(
+    samples_file: str | None,
+    min_samples: int,
+    threshold_ms: float,
+) -> tuple[dict, list[dict], list[dict]]:
+    """Evaluate query p95 latency SLO. Fewer than `min_samples` yields telemetry_missing/unknown."""
+    samples: list[float] = []
+    if samples_file:
+        path = Path(samples_file)
+        if path.is_file() and not path.is_symlink():
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                arr = raw.get("samples_ms") if isinstance(raw, dict) else raw
+                if isinstance(arr, list):
+                    for item in arr:
+                        if isinstance(item, (int, float)) and not isinstance(item, bool) and math.isfinite(item) and item >= 0:
+                            samples.append(float(item))
+            except (OSError, ValueError, TypeError):
+                samples = []
+    n = len(samples)
+    if n < min_samples:
+        unknown_entry = {
+            "metric": "latency_p95",
+            "target": "query",
+            "status": "unknown",
+            "reason": "telemetry_missing",
+            "samples": n,
+            "min_samples": min_samples,
+        }
+        summary = {
+            "p95_ms": None,
+            "samples": n,
+            "status": "unknown",
+            "reason": "telemetry_missing",
+            "threshold_ms": threshold_ms,
+            "min_samples": min_samples,
+        }
+        return summary, [unknown_entry], []
+    ordered = sorted(samples)
+    idx = max(0, math.ceil(0.95 * n) - 1)
+    p95_ms = round(ordered[idx], 2)
+    breach = p95_ms >= threshold_ms
+    tr = (
+        [
+            {
+                "metric": "latency_p95_ms",
+                "target": "query",
+                "value": p95_ms,
+                "threshold": threshold_ms,
+            }
+        ]
+        if breach
+        else []
+    )
+    summary = {
+        "p95_ms": p95_ms,
+        "samples": n,
+        "status": "breach" if breach else "ok",
+        "reason": None,
+        "threshold_ms": threshold_ms,
+        "min_samples": min_samples,
+    }
+    return summary, [], tr
+
+
+def evaluate_storage_growth(
+    record_path: str | None,
+    current_mib: float,
+    now_dt: dt.datetime,
+    threshold_mib_per_day: float,
+) -> tuple[dict, list[dict]]:
+    """Compute local DB growth rate (MiB/day) from the prior `--record` line when >= 1 hour older."""
+    empty = {
+        "growth_mib_per_day": None,
+        "baseline_at": None,
+        "baseline_mib": None,
+        "threshold_mib_per_day": threshold_mib_per_day,
+    }
+    if not record_path:
+        return empty, []
+    path = Path(record_path)
+    if not path.is_file() or path.is_symlink():
+        return empty, []
+    try:
+        lines = [ln for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    except OSError:
+        return empty, []
+    if not lines:
+        return empty, []
+    try:
+        prev = json.loads(lines[-1])
+        prev_at = dt.datetime.strptime(prev["at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
+        prev_mib = float(prev["totals"]["ont_db_mib"])
+    except (KeyError, TypeError, ValueError):
+        return empty, []
+    elapsed_days = (now_dt - prev_at).total_seconds() / 86_400.0
+    if elapsed_days < (1.0 / 24.0):
+        return empty, []
+    rate = round((current_mib - prev_mib) / elapsed_days, 2)
+    summary = {
+        "growth_mib_per_day": rate,
+        "baseline_at": prev["at"],
+        "baseline_mib": prev_mib,
+        "threshold_mib_per_day": threshold_mib_per_day,
+    }
+    tr = (
+        [
+            {
+                "metric": "storage_growth_mib_per_day",
+                "target": "all_domains",
+                "value": rate,
+                "threshold": threshold_mib_per_day,
+            }
+        ]
+        if rate >= threshold_mib_per_day
+        else []
+    )
+    return summary, tr
+
+
 def main(argv: list[str]) -> int:
     args = parse_args(argv)
     store_dir = Path(args.store_dir)
@@ -878,6 +1030,7 @@ def main(argv: list[str]) -> int:
     max_db_mib = max(all_db_mibs) if all_db_mibs else 0.0
 
     triggers: list[dict] = []
+    unknown_metrics: list[dict] = []
     if total_heads >= args.max_heads:
         triggers.append(
             {
@@ -887,25 +1040,26 @@ def main(argv: list[str]) -> int:
                 "threshold": args.max_heads,
             }
         )
-    for d in domains:
-        if d["total_mib"] >= args.max_db_mib:
+    if args.max_db_mib is not None:
+        for d in domains:
+            if d["total_mib"] >= args.max_db_mib:
+                triggers.append(
+                    {
+                        "metric": "db_mib",
+                        "target": d["domain"],
+                        "value": d["total_mib"],
+                        "threshold": args.max_db_mib,
+                    }
+                )
+        if vectors["present"] and vectors["total_mib"] >= args.max_db_mib:
             triggers.append(
                 {
                     "metric": "db_mib",
-                    "target": d["domain"],
-                    "value": d["total_mib"],
+                    "target": "corpus-vectors",
+                    "value": vectors["total_mib"],
                     "threshold": args.max_db_mib,
                 }
             )
-    if vectors["present"] and vectors["total_mib"] >= args.max_db_mib:
-        triggers.append(
-            {
-                "metric": "db_mib",
-                "target": "corpus-vectors",
-                "value": vectors["total_mib"],
-                "threshold": args.max_db_mib,
-            }
-        )
     if vectors["vector_chunks"] >= args.max_vector_chunks:
         triggers.append(
             {
@@ -1011,21 +1165,44 @@ def main(argv: list[str]) -> int:
             }
         )
 
+    ont_db_mib = round(ont_total_bytes / MIB, 2)
+    storage_growth, growth_tr = evaluate_storage_growth(
+        args.record,
+        ont_db_mib,
+        now_dt,
+        args.max_growth_mib_per_day,
+    )
+    triggers.extend(growth_tr)
+
+    latency_p95, latency_unknown, latency_tr = evaluate_latency_p95(
+        args.latency_samples_file,
+        args.min_latency_samples,
+        args.max_latency_p95_ms,
+    )
+    unknown_metrics.extend(latency_unknown)
+    triggers.extend(latency_tr)
+
     status = "warn" if (triggers or measurement_failed) else "ok"
     report = {
         "at": now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "status": status,
         "backend": backend_label,
         "stage3_triggers": triggers,
+        "unknown_metrics": unknown_metrics,
         "measurement_failed": measurement_failed,
         "archive_hook": archive_hook,
         "root_free_gib": root_free_gib,
+        "storage_growth": storage_growth,
+        "latency_p95": latency_p95,
         "thresholds": {
             "heads": args.max_heads,
             "db_mib": args.max_db_mib,
             "vector_chunks": args.max_vector_chunks,
             "describe_bytes": args.max_describe_bytes,
             "min_root_free_gib": args.min_root_free_gib,
+            "max_latency_p95_ms": args.max_latency_p95_ms,
+            "min_latency_samples": args.min_latency_samples,
+            "max_growth_mib_per_day": args.max_growth_mib_per_day,
             "hook_max_age_hours": args.hook_max_age_hours,
             "hook_max_degraded_cycles": args.hook_max_degraded_cycles,
         },
@@ -1043,7 +1220,7 @@ def main(argv: list[str]) -> int:
             "history": total_history,
             "action_log": total_action_log,
             "idx_ont": total_idx_ont,
-            "ont_db_mib": round(ont_total_bytes / MIB, 2),
+            "ont_db_mib": ont_db_mib,
             "max_db_mib": max_db_mib,
             "vector_chunks": vectors["vector_chunks"],
             "describe_bytes": describe_bytes,
