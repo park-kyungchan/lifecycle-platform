@@ -93,15 +93,20 @@ pub struct InstallProvenance {
     pub source_path: Option<String>,
 }
 
-/// Filter for [`DomainRead::action_log_page`]: applied rows newest first
-/// (`ORDER BY seq DESC`), optionally bounded by `before_seq` (`<` unless
-/// `inclusive` is true), `action_id`, and `(object_type, key)`.
+/// Filter for [`DomainRead::action_log_page`]: rows newest first
+/// (`ORDER BY seq DESC`), defaulting to `outcome='applied'` when `outcome` is
+/// `None`, optionally bounded by `before_seq` (`<` unless `inclusive` is true),
+/// `action_id`, `(object_type, key)`, `action_type`, `outcome`, and
+/// `param_intent_key` (`parameters->'intent'->>'native_key'`, JSON string only).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ActionLogQuery {
     pub before_seq: Option<i64>,
     pub inclusive: bool,
     pub action_id: Option<String>,
     pub object: Option<(String, String)>,
+    pub action_type: Option<String>,
+    pub outcome: Option<String>,
+    pub param_intent_key: Option<String>,
 }
 
 /// One applied row of `action_log` returned by [`DomainRead::action_log_page`].
@@ -124,12 +129,16 @@ pub struct AppliedAction {
 
 /// Filter for [`DomainRead::refused_actions_page`]: refused rows newest first
 /// (`ORDER BY seq DESC`), optionally bounded by `before_seq` (`<` unless
-/// `inclusive` is true) and requiring a non-null `request_id`.
+/// `inclusive` is true), requiring a non-null `request_id`, and filtered by
+/// `action_type` and `param_intent_key` (JSON string equality on
+/// `parameters->'intent'->>'native_key'`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RefusedActionsQuery {
     pub before_seq: Option<i64>,
     pub inclusive: bool,
     pub require_request_id: bool,
+    pub action_type: Option<String>,
+    pub param_intent_key: Option<String>,
 }
 
 /// One refused row of `action_log` returned by [`DomainRead::refused_actions_page`].
@@ -434,7 +443,7 @@ pub(crate) fn read_latest_install_provenance(
     ))
 }
 
-/// Filtered page of applied `action_log` rows, newest first.
+/// Filtered page of `action_log` rows, newest first (defaults to `outcome='applied'`).
 pub(crate) fn read_action_log_page(
     connection: &Connection,
     query: &ActionLogQuery,
@@ -442,9 +451,16 @@ pub(crate) fn read_action_log_page(
 ) -> Result<Vec<AppliedAction>, Refusal> {
     let mut sql = String::from(
         "SELECT seq,action_id,action_type,domain,schema_domain,schema_version,actor,submitted_at,parameters,basis,edits,outcome,functions \
-         FROM action_log WHERE outcome='applied'",
+         FROM action_log WHERE ",
     );
     let mut args = Vec::new();
+    match query.outcome.as_deref() {
+        None | Some("applied") => sql.push_str("outcome='applied'"),
+        Some(outcome) => {
+            args.push(SqlValue::Text(outcome.to_string()));
+            sql.push_str(&format!("outcome = ?{}", args.len()));
+        }
+    }
     if let Some(bound) = query.before_seq {
         args.push(SqlValue::Integer(bound));
         let op = if query.inclusive { "<=" } else { "<" };
@@ -453,6 +469,17 @@ pub(crate) fn read_action_log_page(
     if let Some(action_id) = &query.action_id {
         args.push(SqlValue::Text(action_id.clone()));
         sql.push_str(&format!(" AND action_id = ?{}", args.len()));
+    }
+    if let Some(action_type) = &query.action_type {
+        args.push(SqlValue::Text(action_type.clone()));
+        sql.push_str(&format!(" AND action_type = ?{}", args.len()));
+    }
+    if let Some(intent_key) = &query.param_intent_key {
+        args.push(SqlValue::Text(intent_key.clone()));
+        sql.push_str(&format!(
+            " AND json_type(parameters, '$.intent.native_key') = 'text' AND json_extract(parameters, '$.intent.native_key') = ?{}",
+            args.len()
+        ));
     }
     if let Some((object_type, key)) = &query.object {
         args.push(SqlValue::Text(object_type.clone()));
@@ -469,7 +496,7 @@ pub(crate) fn read_action_log_page(
     let raw = db(stmt.query_map(params_from_iter(args), |r| {
         Ok((
             r.get::<_, i64>(0)?,
-            r.get::<_, String>(1)?,
+            r.get::<_, Option<String>>(1)?,
             r.get::<_, String>(2)?,
             r.get::<_, String>(3)?,
             r.get::<_, String>(4)?,
@@ -502,7 +529,7 @@ pub(crate) fn read_action_log_page(
         ) = db(row)?;
         out.push(AppliedAction {
             seq,
-            action_id,
+            action_id: action_id.unwrap_or_default(),
             action_type,
             domain,
             schema_domain,
@@ -537,6 +564,17 @@ pub(crate) fn read_refused_actions_page(
     }
     if query.require_request_id {
         sql.push_str(" AND request_id IS NOT NULL");
+    }
+    if let Some(action_type) = &query.action_type {
+        args.push(SqlValue::Text(action_type.clone()));
+        sql.push_str(&format!(" AND action_type = ?{}", args.len()));
+    }
+    if let Some(intent_key) = &query.param_intent_key {
+        args.push(SqlValue::Text(intent_key.clone()));
+        sql.push_str(&format!(
+            " AND json_type(parameters, '$.intent.native_key') = 'text' AND json_extract(parameters, '$.intent.native_key') = ?{}",
+            args.len()
+        ));
     }
     args.push(SqlValue::Integer(limit_i64(limit)));
     sql.push_str(&format!(" ORDER BY seq DESC LIMIT ?{}", args.len()));

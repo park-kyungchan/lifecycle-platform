@@ -483,7 +483,16 @@ impl F {
         assert_eq!(body["parameters"], true, "the parameters name the intent");
         let limit = body["limit"].as_u64().unwrap() as usize;
         assert!((1..=1000).contains(&limit));
-        let newest: Vec<&Value> = self.rows.iter().rev().collect();
+        let intent_key = body["param_intent_key"].as_str();
+        let newest: Vec<&Value> = self
+            .rows
+            .iter()
+            .rev()
+            .filter(|row| {
+                intent_key
+                    .is_none_or(|k| row["parameters"]["intent"]["native_key"].as_str() == Some(k))
+            })
+            .collect();
         let from: usize = body["continuation"]
             .as_str()
             .map_or(0, |c| c.parse().unwrap());
@@ -521,14 +530,29 @@ impl F {
         let kind = body["object_type"].as_str().unwrap();
         let all = body["where"]["all"].as_array().unwrap();
         let on = |c: &Value| c["eq"][0].as_str().unwrap().to_owned();
-        // As on the engine: a filter on the optional reference `intent` of a request is not qualified.
-        let by_intent = kind == "request" && all.iter().any(|c| on(c) == "intent");
-        let qualified = !(self.unqualified || by_intent);
+        // As on the engine with explicit `missing` values on `request.intent`/`request.subject`:
+        // filtering on optional `intent` or `subject` of a request is not qualified.
+        let by_opt_ref = kind == "request"
+            && all
+                .iter()
+                .any(|c| matches!(on(c).as_str(), "intent" | "subject"));
+        let qualified = !(self.unqualified || by_opt_ref);
+        let select: Option<Vec<&str>> = body
+            .get("select")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().map(|v| v.as_str().unwrap()).collect());
+        let fields_for = |o: &Value| {
+            let mut fields = Self::fields(o);
+            if let (Some(sel), Some(map)) = (&select, fields.as_object_mut()) {
+                map.retain(|k, _| sel.contains(&k.as_str()));
+            }
+            fields
+        };
         let matches =
             |o: &Value| o["object_type"] == kind && all.iter().all(|c| o[on(c)] == c["eq"][1]);
         let found: Vec<_> = (self.objects.iter())
             .filter(|(_, o)| matches(o))
-            .map(|(k, o)| json!({"id": oid(kind, k), "head": {"fields": Self::fields(o)}}))
+            .map(|(k, o)| json!({"id": oid(kind, k), "head": {"fields": fields_for(o)}}))
             .collect();
         let from: usize = body["continuation"]
             .as_str()
@@ -1774,9 +1798,20 @@ fn r18_show_reads_the_intent_its_criteria_and_its_requests_and_writes_nothing() 
         json!({"all": [{"eq": ["status", "current"]}, {"eq": ["route", "intent"]}]})
     );
     assert_eq!(
+        f.calls[2].1["select"],
+        json!(["intent", "topic", "kind", "said_at", "words_verified"])
+    );
+    assert_eq!(f.calls[2].1["limit"], 1000);
+    assert_eq!(
         f.calls[3].1["where"],
         json!({"all": [{"eq": ["status", "current"]}, {"eq": ["route", "subject"]}]})
     );
+    assert_eq!(
+        f.calls[3].1["select"],
+        json!(["subject", "topic", "kind", "said_at", "words_verified"])
+    );
+    assert_eq!(f.calls[3].1["limit"], 1000);
+    assert_eq!(f.calls[4].1["param_intent_key"], "widget-report");
     assert!(f.applies().is_empty());
     let keys = |v: &Value, k: &str| {
         v[k].as_array()
@@ -2033,6 +2068,91 @@ fn r18_show_breaks_early_once_all_criteria_found_without_reading_trailing_log_pa
         "must stop paging ont log as soon as all intent criteria are found"
     );
     assert_eq!(log_calls[0]["limit"], 1000);
+    assert_eq!(log_calls[0]["param_intent_key"], "widget-report");
+}
+
+// spec: specs/ap/intent.md#R18
+#[test]
+fn r18_show_pushes_param_intent_key_and_selects_request_fields_with_exact_ordering() {
+    let mut f = F::new();
+    // Seed 50 newer unrelated `add_criterion` log rows after our intent's criteria;
+    // with `param_intent_key` pushdown, `ont log` returns only `widget-report`'s rows
+    // in a single page without scanning unrelated intents.
+    f.keys = vec!["k-zz", "k-aa", "k-mm"];
+    f.now = "2026-11-17T12:00:01Z".into();
+    run(
+        &mut f,
+        &with(
+            draft(),
+            json!({"criteria": [
+                {"statement": "First.", "check": "c1"},
+                {"statement": "Second.", "check": "c2"},
+                {"statement": "Third.", "check": "c3"}
+            ]}),
+        ),
+    );
+    for i in 0..50 {
+        f.rows.push(json!({
+            "action_type": "add_criterion",
+            "outcome": "applied",
+            "parameters": {"intent": oid("intent", "other-intent")},
+            "edits": [{"change": "initial", "id": oid("criterion", &format!("other-{i}"))}]
+        }));
+    }
+    f.route("q-old", "widget-report");
+    f.route_subject("q-free", oid("intent", "widget-report"));
+    f.route("q-two", "other-intent");
+    f.page = 10;
+    f.calls.clear();
+
+    let v = show(&mut f);
+    let criteria: Vec<&str> = v["criteria"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["criterion"].as_str().unwrap())
+        .collect();
+    assert_eq!(criteria, ["k-zz", "k-aa", "k-mm"]);
+    let requests: Vec<&str> = v["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["request"].as_str().unwrap())
+        .collect();
+    assert_eq!(requests, ["q-start", "q-old", "q-free"]);
+    let req_searches: Vec<&Value> = f
+        .calls
+        .iter()
+        .filter(|c| c.0[0] == "search" && c.1["object_type"] == "request")
+        .map(|c| &c.1)
+        .collect();
+    assert_eq!(req_searches.len(), 2);
+    assert_eq!(
+        req_searches[0]["where"],
+        json!({"all": [{"eq": ["status", "current"]}, {"eq": ["route", "intent"]}]})
+    );
+    assert_eq!(
+        req_searches[0]["select"],
+        json!(["intent", "topic", "kind", "said_at", "words_verified"])
+    );
+    assert_eq!(req_searches[0]["limit"], 1000);
+    assert_eq!(
+        req_searches[1]["where"],
+        json!({"all": [{"eq": ["status", "current"]}, {"eq": ["route", "subject"]}]})
+    );
+    assert_eq!(
+        req_searches[1]["select"],
+        json!(["subject", "topic", "kind", "said_at", "words_verified"])
+    );
+    assert_eq!(req_searches[1]["limit"], 1000);
+    let log_calls: Vec<&Value> = f
+        .calls
+        .iter()
+        .filter(|c| c.0[0] == "log")
+        .map(|c| &c.1)
+        .collect();
+    assert_eq!(log_calls.len(), 1, "pushdown must skip unrelated intents");
+    assert_eq!(log_calls[0]["param_intent_key"], "widget-report");
 }
 
 // spec: specs/ap/intent.md#R19

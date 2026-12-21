@@ -760,7 +760,7 @@ pub fn search_seen(
     all: Vec<Value>,
     seen: &mut Seen,
 ) -> Result<Vec<Found>, Failure> {
-    search_paged(s, store, kind, all, (PAGE, false), seen)
+    search_paged(s, store, kind, all, None, (PAGE, false), seen)
 }
 /// `search_seen` with an explicit starting page size (`STATUS_PAGE` or `BULK_PAGE`), adaptively
 /// halving on `output_too_large`.
@@ -772,7 +772,27 @@ pub fn search_limit(
     limit: u64,
     seen: &mut Seen,
 ) -> Result<Vec<Found>, Failure> {
-    search_paged(s, store, kind, all, (limit, false), seen)
+    search_paged(s, store, kind, all, None, (limit, false), seen)
+}
+/// `search` projecting only the named `select` properties (`read-sql.md#R9`) at `limit` objects
+/// per page, adaptively halving on `output_too_large` while requiring every page to be qualified.
+pub fn search_selected(
+    s: &mut impl System,
+    store: Option<&str>,
+    kind: &str,
+    all: Vec<Value>,
+    select: &[&str],
+    limit: u64,
+) -> Result<Vec<Found>, Failure> {
+    search_paged(
+        s,
+        store,
+        kind,
+        all,
+        Some(select),
+        (limit, false),
+        &mut Seen::default(),
+    )
 }
 /// Bulk `search`: starts at `BULK_PAGE` (1,000 objects per page) and adaptively halves the page limit
 /// if `ont` exceeds `host::ANSWER_LIMIT` (`output_too_large`), eliminating subprocess storms while
@@ -788,6 +808,7 @@ pub fn search_bulk(
         store,
         kind,
         all,
+        None,
         (BULK_PAGE, false),
         &mut Seen::default(),
     )
@@ -800,7 +821,7 @@ pub fn search_bulk_seen(
     all: Vec<Value>,
     seen: &mut Seen,
 ) -> Result<Vec<Found>, Failure> {
-    search_paged(s, store, kind, all, (BULK_PAGE, false), seen)
+    search_paged(s, store, kind, all, None, (BULK_PAGE, false), seen)
 }
 /// `search_bulk` that also halves the limit of a page that ends on its time bound (a `timeout` of the one call), down
 /// to 1, where the failure is returned; an unqualified page is refused as `search_bulk` refuses it.
@@ -810,7 +831,15 @@ pub fn search_bulk_timed(
     kind: &str,
     all: Vec<Value>,
 ) -> Result<Vec<Found>, Failure> {
-    search_paged(s, store, kind, all, (BULK_PAGE, true), &mut Seen::default())
+    search_paged(
+        s,
+        store,
+        kind,
+        all,
+        None,
+        (BULK_PAGE, true),
+        &mut Seen::default(),
+    )
 }
 /// Whether a page that failed with `f` is asked again with half its limit: on `output_too_large` (`host::ANSWER_LIMIT`),
 /// and with `late` also on `timeout` (the call's time bound).
@@ -823,11 +852,15 @@ fn search_paged(
     store: Option<&str>,
     kind: &str,
     all: Vec<Value>,
+    select: Option<&[&str]>,
     (start_limit, late): (u64, bool),
     seen: &mut Seen,
 ) -> Result<Vec<Found>, Failure> {
     let mut limit = start_limit.clamp(1, BULK_PAGE);
     let mut q = json!({"object_type": kind, "where": {"all": all}, "limit": limit});
+    if let Some(fields) = select {
+        q["select"] = json!(fields);
+    }
     let mut found = vec![];
     loop {
         q["limit"] = json!(limit);
@@ -1054,7 +1087,7 @@ fn criteria_logged_matching(
 ) -> Result<Vec<String>, Failure> {
     let limit = if needed.is_some() { 1000 } else { 200 };
     let mut q = json!({"action_type": "add_criterion", "outcome": "applied", "parameters": true,
-        "limit": limit});
+        "param_intent_key": key, "limit": limit});
     let mut newest_first = vec![];
     let mut seen = needed.map(|n| std::collections::HashSet::with_capacity(n.len()));
     'pages: loop {
@@ -1326,20 +1359,41 @@ pub fn intent_shown(
         move |o: &Found| (o.1[t].as_str().unwrap_or_default().to_owned(), o.0.clone())
     };
     let eq = |k: &str, v: Value| json!({"eq": [k, v]});
+    let intent_id = id("intent", key);
     let mut criteria = at(
-        search(s, store, "criterion", vec![eq("intent", id("intent", key))]),
+        search(s, store, "criterion", vec![eq("intent", intent_id)]),
         "criteria",
     )?;
     criteria.sort_by_key(by("added_at"));
     let all = vec![eq("status", json!("current")), eq("route", json!("intent"))];
-    let mut requests = at(search(s, store, "request", all), "requests")?;
+    let mut requests = at(
+        search_selected(
+            s,
+            store,
+            "request",
+            all,
+            &["intent", "topic", "kind", "said_at", "words_verified"],
+            BULK_PAGE,
+        ),
+        "requests",
+    )?;
     requests.retain(|(_, f)| f["intent"]["native_key"] == key);
     // Schema version 24 on: a request routed to the intent as its subject.
     let all = vec![
         eq("status", json!("current")),
         eq("route", json!("subject")),
     ];
-    let mut routed = at(search(s, store, "request", all), "requests")?;
+    let mut routed = at(
+        search_selected(
+            s,
+            store,
+            "request",
+            all,
+            &["subject", "topic", "kind", "said_at", "words_verified"],
+            BULK_PAGE,
+        ),
+        "requests",
+    )?;
     routed.retain(|(_, f)| {
         f["subject"]["object_type"] == "intent" && f["subject"]["native_key"] == key
     });
