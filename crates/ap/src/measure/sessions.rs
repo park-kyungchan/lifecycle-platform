@@ -344,6 +344,7 @@ struct Stage {
     state: String,
     turns: u64,
     tokens: [u64; KINDS],
+    nullable_tokens: NullableTokens,
     has_tokens: bool,
     from_store: bool,
 }
@@ -449,6 +450,7 @@ fn read_stages(
             tok_of("cache_creation"),
         );
         let has_tokens = ti.is_some() || to.is_some() || tcr.is_some() || tcc.is_some();
+        let nullable_tokens: NullableTokens = [ti, to, tcr, tcc];
         let tokens = [
             ti.unwrap_or(0),
             to.unwrap_or(0),
@@ -469,6 +471,7 @@ fn read_stages(
             state: text("state", ""),
             turns: o.get("turns").and_then(Value::as_u64).unwrap_or(0),
             tokens,
+            nullable_tokens,
             has_tokens,
             from_store,
         });
@@ -479,6 +482,10 @@ fn read_stages(
 // The session records (R4, R7).
 
 const KINDS: usize = 5; // input, output, cache_read, cache_write_5m, cache_write_1h
+/// Per-field nullable token counts (`input`, `output`, `cache_read`, `cache_write`).
+/// `None` means unmeasured / omitted by the CLI and MUST be omitted from `record_session`
+/// and `extend_session` (never fabricated as `0`).
+type NullableTokens = [Option<u64>; 4];
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Message {
     ts: String,
@@ -1043,6 +1050,12 @@ struct Run {
     end_state: Option<String>,
     /// When true, request id uses `measure-batch-<sha256[:32]>`.
     is_batch: bool,
+    /// Explicit per-field nullable token counts when tracked (sidecars, stages, batch ledgers).
+    nullable_tokens: Option<NullableTokens>,
+    /// True when the run carries at least one measured token field (or native transcript messages).
+    has_tokens: bool,
+    /// True when the run originated from an authoritative native CLI transcript (Claude/AGY).
+    is_native: bool,
 }
 
 fn under(path: &str, root: &str) -> bool {
@@ -1262,6 +1275,7 @@ impl Pass<'_> {
             cwd,
             account,
             stage_read: stage.is_some(),
+            is_native: true,
             ..Run::default()
         });
         Some(key)
@@ -1355,6 +1369,8 @@ fn assemble(
             continue;
         };
         run.messages.push((ts.clone(), tok));
+        run.has_tokens = true;
+        run.is_native = true;
         *run.models
             .entry(model.unwrap_or_else(|| "unknown".into()))
             .or_default() += 1;
@@ -1509,6 +1525,9 @@ fn assemble(
         run.stage_read = true;
         run.started_at = Some(started.clone());
         run.ended_at = Some(ended);
+        run.is_native = false;
+        run.has_tokens = st.has_tokens;
+        run.nullable_tokens = Some(st.nullable_tokens);
         if st.has_tokens || msgs > 0 {
             run.messages.push((started, st.tokens));
             *run.models.entry(st.model.clone()).or_default() += msgs.max(1);
@@ -1981,6 +2000,8 @@ fn insert_agy_run(
         role: role.to_owned(),
         account: data.account,
         lead_of,
+        is_native: true,
+        has_tokens: !data.calls.is_empty(),
         ..Run::default()
     };
     for (ts, model, tok) in data.calls {
@@ -1990,6 +2011,7 @@ fn insert_agy_run(
         }
         let usd = price_or_track(Some(&model), &tok, &p.o.rates, &mut p.unpriced_models);
         run.messages.push((ts, tok));
+        run.has_tokens = true;
         *run.models.entry(model).or_default() += 1;
         let d = run.days.entry(day).or_default();
         d.messages += 1;
@@ -2036,17 +2058,17 @@ fn infer_runtime(model: &str) -> &'static str {
     }
 }
 
-/// Extracts numeric token totals from an AGY stream JSONL `event: "result"` line.
+/// Extracts per-field nullable numeric token totals from an AGY stream JSONL `event: "result"` line.
+/// Missing or null fields remain `None` (never fabricated as `0`).
 /// Never stores or returns prompt, response, thinking, or command text.
-fn read_usage_from_log(log_path: &str) -> (bool, [u64; KINDS]) {
+fn read_usage_from_log(log_path: &str) -> (bool, NullableTokens) {
     if log_path.is_empty() {
-        return (false, [0; KINDS]);
+        return (false, [None; 4]);
     }
     let Ok(bytes) = std::fs::read(log_path) else {
-        return (false, [0; KINDS]);
+        return (false, [None; 4]);
     };
-    let mut found = false;
-    let mut tok = [0u64; KINDS];
+    let mut tok: NullableTokens = [None; 4];
     for raw in String::from_utf8_lossy(&bytes).lines() {
         if raw.trim().is_empty() {
             continue;
@@ -2064,14 +2086,53 @@ fn read_usage_from_log(log_path: &str) -> (bool, [u64; KINDS]) {
         else {
             continue;
         };
-        let get = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
-        tok[0] = get("input_tokens");
-        tok[1] = get("output_tokens");
-        tok[2] = get("cache_read_tokens");
-        tok[3] = get("cache_creation_input_tokens");
-        found = true;
+        let get = |keys: &[&str]| keys.iter().find_map(|k| u.get(*k).and_then(Value::as_u64));
+        if let Some(v) = get(&["input_tokens", "input"]) {
+            tok[0] = Some(v);
+        }
+        if let Some(v) = get(&["output_tokens", "output"]) {
+            tok[1] = Some(v);
+        }
+        if let Some(v) = get(&["cache_read_tokens", "cache_read_input_tokens", "cache_read"]) {
+            tok[2] = Some(v);
+        }
+        if let Some(v) = get(&[
+            "cache_creation_input_tokens",
+            "cache_creation",
+            "cache_write_tokens",
+        ]) {
+            tok[3] = Some(v);
+        }
     }
-    (found, tok)
+    (tok.iter().any(Option::is_some), tok)
+}
+
+fn parse_nullable_tokens(obj: &serde_json::Map<String, Value>) -> NullableTokens {
+    let get = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|k| obj.get(*k).and_then(Value::as_u64))
+    };
+    [
+        get(&["input", "input_tokens"]),
+        get(&["output", "output_tokens"]),
+        get(&["cache_read", "cache_read_tokens", "cache_read_input_tokens"]),
+        get(&[
+            "cache_creation",
+            "cache_write",
+            "cache_creation_input_tokens",
+            "cache_write_tokens",
+        ]),
+    ]
+}
+
+fn nullable_to_pricing(nt: &NullableTokens) -> [u64; KINDS] {
+    [
+        nt[0].unwrap_or(0),
+        nt[1].unwrap_or(0),
+        nt[2].unwrap_or(0),
+        nt[3].unwrap_or(0),
+        0,
+    ]
 }
 
 struct ExtraRun {
@@ -2091,6 +2152,7 @@ struct ExtraRun {
     priced: bool,
     messages: u64,
     tokens: [u64; KINDS],
+    nullable_tokens: NullableTokens,
     has_tokens: bool,
     is_batch: bool,
     stage_read: bool,
@@ -2148,6 +2210,7 @@ fn read_adhoc_runs(
         };
         if text("state").as_deref() == Some("running")
             || text("end_state").as_deref() == Some("running")
+            || o.get("dry_run").and_then(Value::as_bool) == Some(true)
         {
             continue;
         }
@@ -2175,20 +2238,17 @@ fn read_adhoc_runs(
         if &ended_at[..10] < since {
             continue;
         }
-        let duration_seconds = o
+        let top_duration = o
             .get("duration_seconds")
             .and_then(Value::as_i64)
             .filter(|&d| d >= 0)
             .or_else(|| i64::try_from(end_ep.saturating_sub(start_ep)).ok());
-        let model = text("model").unwrap_or_else(|| "unknown".to_owned());
-        let runtime = text("runtime").unwrap_or_else(|| infer_runtime(&model).to_owned());
+        let top_model = text("model").unwrap_or_else(|| "unknown".to_owned());
+        let top_runtime = text("runtime").unwrap_or_else(|| infer_runtime(&top_model).to_owned());
         let role = text("role").unwrap_or_else(|| "adhoc".to_owned());
         let trace_id = text("trace_id");
         let path_str = f.to_string_lossy().into_owned();
-        let session = text("session")
-            .or_else(|| trace_id.clone())
-            .unwrap_or_else(|| format!("adhoc-{}", &hex32(&runtime, "", &path_str)[..16]));
-        let account = text("account")
+        let top_account = text("account")
             .and_then(|a| {
                 Path::new(&a)
                     .file_name()
@@ -2196,44 +2256,163 @@ fn read_adhoc_runs(
                     .map(str::to_owned)
             })
             .unwrap_or_default();
-        let effort = effort_of(text("effort").as_deref(), &model);
+        let settled_usd_micros = o
+            .get("settled_usd_micros")
+            .and_then(Value::as_i64)
+            .filter(|&v| v >= 0);
+        let top_log_path = text("log_path");
+        let top_status = text("token_telemetry_status");
+
+        let attempts_arr = o
+            .get("attempts")
+            .and_then(Value::as_array)
+            .filter(|a| !a.is_empty());
+        if let Some(attempts) = attempts_arr {
+            let single_attempt = attempts.len() == 1;
+            for (i, att_val) in attempts.iter().enumerate() {
+                let Some(att) = att_val.as_object() else {
+                    continue;
+                };
+                let att_text = |k: &str| {
+                    att.get(k)
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                };
+                let idx = i + 1;
+                let attempt_id = att_text("attempt_id").unwrap_or_else(|| {
+                    let base_tid = trace_id.clone().unwrap_or_else(|| {
+                        format!("adhoc-{}", &hex32(&top_runtime, "", &path_str)[..16])
+                    });
+                    format!("{base_tid}:attempt-{idx}")
+                });
+                let model = att_text("model").unwrap_or_else(|| top_model.clone());
+                let runtime = att_text("runtime")
+                    .or_else(|| {
+                        att.get("model")
+                            .and_then(Value::as_str)
+                            .map(|m| infer_runtime(m).to_owned())
+                    })
+                    .unwrap_or_else(|| top_runtime.clone());
+                let account = att_text("account")
+                    .and_then(|a| {
+                        Path::new(&a)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_else(|| top_account.clone());
+                let att_session = att_text("session");
+                let session = match att_session {
+                    Some(s) if Some(s.as_str()) != trace_id.as_deref() && s != attempt_id => s,
+                    _ => attempt_id.clone(),
+                };
+                let effort = effort_of(
+                    att_text("effort").as_deref().or(text("effort").as_deref()),
+                    &model,
+                );
+                let duration_seconds = att
+                    .get("duration_seconds")
+                    .and_then(Value::as_i64)
+                    .filter(|&d| d >= 0)
+                    .or(top_duration);
+                let end_state = att_text("end_state").or_else(|| {
+                    att.get("exit_code")
+                        .and_then(Value::as_i64)
+                        .map(|c| if c == 0 { "ok" } else { "failed" }.to_owned())
+                });
+                let att_status = att_text("token_telemetry_status").or_else(|| top_status.clone());
+                let (mut has_tokens, mut nullable_tokens) =
+                    if let Some(t) = att.get("tokens").and_then(Value::as_object) {
+                        let nt = parse_nullable_tokens(t);
+                        (nt.iter().any(Option::is_some), nt)
+                    } else {
+                        (false, [None; 4])
+                    };
+                if !has_tokens
+                    && single_attempt
+                    && att_status.as_deref() != Some("unsupported_by_cli")
+                    && let Some(lp) = top_log_path.as_deref()
+                {
+                    let (lf, lnt) = read_usage_from_log(lp);
+                    if lf {
+                        has_tokens = true;
+                        nullable_tokens = lnt;
+                    }
+                }
+                let tokens = nullable_to_pricing(&nullable_tokens);
+                let att_settled = att
+                    .get("settled_usd_micros")
+                    .and_then(Value::as_i64)
+                    .filter(|&v| v >= 0)
+                    .or(if single_attempt {
+                        settled_usd_micros
+                    } else {
+                        None
+                    });
+                out.push(ExtraRun {
+                    key: Key::Session(session.clone()),
+                    runtime,
+                    session,
+                    role: role.clone(),
+                    model,
+                    account,
+                    started_at: started_at.clone(),
+                    ended_at: ended_at.clone(),
+                    duration_seconds,
+                    end_state,
+                    effort,
+                    trace_id: trace_id.clone(),
+                    settled_usd_micros: att_settled,
+                    priced: true,
+                    messages: 1,
+                    tokens,
+                    nullable_tokens,
+                    has_tokens,
+                    is_batch: false,
+                    stage_read: false,
+                });
+            }
+            continue;
+        }
+
+        let session = text("session")
+            .or_else(|| trace_id.clone())
+            .unwrap_or_else(|| format!("adhoc-{}", &hex32(&top_runtime, "", &path_str)[..16]));
+        let effort = effort_of(text("effort").as_deref(), &top_model);
         let end_state = text("end_state").or_else(|| text("state")).or_else(|| {
             o.get("exit_code")
                 .and_then(Value::as_i64)
                 .map(|c| if c == 0 { "ok" } else { "failed" }.to_owned())
         });
-        let tok_obj = o.get("tokens").and_then(Value::as_object);
-        let (has_tokens, tokens) = if let Some(t) = tok_obj {
-            let get = |k: &str| t.get(k).and_then(Value::as_u64).unwrap_or(0);
-            (
-                true,
-                [
-                    get("input"),
-                    get("output"),
-                    get("cache_read"),
-                    get("cache_creation"),
-                    0,
-                ],
-            )
-        } else if let Some(lp) = text("log_path") {
-            read_usage_from_log(&lp)
-        } else {
-            (false, [0; KINDS])
-        };
-        let settled_usd_micros = o
-            .get("settled_usd_micros")
-            .and_then(Value::as_i64)
-            .filter(|&v| v >= 0);
+        let (mut has_tokens, mut nullable_tokens) =
+            if let Some(t) = o.get("tokens").and_then(Value::as_object) {
+                let nt = parse_nullable_tokens(t);
+                (nt.iter().any(Option::is_some), nt)
+            } else {
+                (false, [None; 4])
+            };
+        if !has_tokens
+            && top_status.as_deref() != Some("unsupported_by_cli")
+            && let Some(lp) = top_log_path.as_deref()
+        {
+            let (lf, lnt) = read_usage_from_log(lp);
+            if lf {
+                has_tokens = true;
+                nullable_tokens = lnt;
+            }
+        }
+        let tokens = nullable_to_pricing(&nullable_tokens);
         out.push(ExtraRun {
-            key: Key::Record(path_str),
-            runtime,
+            key: Key::Session(session.clone()),
+            runtime: top_runtime,
             session,
             role,
-            model,
-            account,
+            model: top_model,
+            account: top_account,
             started_at,
             ended_at,
-            duration_seconds,
+            duration_seconds: top_duration,
             end_state,
             effort,
             trace_id,
@@ -2241,9 +2420,10 @@ fn read_adhoc_runs(
             priced: true,
             messages: 1,
             tokens,
+            nullable_tokens,
             has_tokens,
             is_batch: false,
-            stage_read: true,
+            stage_read: false,
         });
     }
     (out, skipped, unreadable)
@@ -2322,20 +2502,13 @@ fn read_vertex_ledger(path: &Path, since: &str) -> Vec<ExtraRun> {
             _ => base_model.to_owned(),
         };
         let tok_obj = o.get("tokens").and_then(Value::as_object);
-        let get_tok = |k: &str| {
-            tok_obj
-                .and_then(|t| t.get(k))
-                .and_then(Value::as_u64)
-                .unwrap_or(0)
+        let nullable_tokens: NullableTokens = if let Some(t) = tok_obj {
+            parse_nullable_tokens(t)
+        } else {
+            [None; 4]
         };
-        let tokens = [
-            get_tok("input"),
-            get_tok("output"),
-            get_tok("cache_read"),
-            get_tok("cache_write").max(get_tok("cache_creation")),
-            0,
-        ];
-        let has_tokens = tok_obj.is_some();
+        let tokens = nullable_to_pricing(&nullable_tokens);
+        let has_tokens = nullable_tokens.iter().any(Option::is_some);
         let settled_usd_micros = o
             .get("usd_micros")
             .and_then(Value::as_i64)
@@ -2369,6 +2542,7 @@ fn read_vertex_ledger(path: &Path, since: &str) -> Vec<ExtraRun> {
             priced,
             messages: requests,
             tokens,
+            nullable_tokens,
             has_tokens,
             is_batch: true,
             stage_read: false,
@@ -2505,6 +2679,7 @@ fn read_claude_ledger(path: &Path, since: &str) -> Vec<ExtraRun> {
             priced: true,
             messages: requests,
             tokens: [0; KINDS],
+            nullable_tokens: [None; 4],
             has_tokens: false,
             is_batch: true,
             stage_read: false,
@@ -2551,6 +2726,9 @@ fn add_extra_runs(p: &mut Pass<'_>, extras: Vec<ExtraRun>) {
             duration_seconds: er.duration_seconds,
             end_state: er.end_state,
             is_batch: er.is_batch,
+            nullable_tokens: Some(er.nullable_tokens),
+            has_tokens: er.has_tokens,
+            is_native: false,
             ..Run::default()
         };
         if er.has_tokens || er.messages > 0 {
@@ -2741,7 +2919,8 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
                 if !holds && !fresh {
                     continue;
                 }
-                // A session's run that grew: the later messages extend it.
+                // A session's run that grew, or an unmeasured/partial run backfilled by an authoritative
+                // native transcript (even when `native.ended_at <= existing.ended_at`).
                 if let Some(run) = mine.as_ref().filter(|_| f["state"] == "session") {
                     let ended = f["ended_at"].as_str().unwrap_or_default().to_owned();
                     let later: Vec<&(String, [u64; KINDS])> = run
@@ -2749,19 +2928,121 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
                         .iter()
                         .filter(|(ts, _)| second(ts) > ended)
                         .collect();
-                    if let Some(last) = later.iter().map(|(ts, _)| second(ts)).max() {
+                    let stored_opt = |name: &str| f.get(name).and_then(Value::as_u64);
+                    let stored_tok: NullableTokens = [
+                        stored_opt("input_tokens"),
+                        stored_opt("output_tokens"),
+                        stored_opt("cache_read_tokens"),
+                        stored_opt("cache_write_tokens"),
+                    ];
+                    let sum_all = |i: &[usize]| -> u64 {
+                        run.messages
+                            .iter()
+                            .map(|(_, tok)| i.iter().map(|k| tok[*k]).sum::<u64>())
+                            .sum()
+                    };
+                    let arriving_tok: NullableTokens = if let Some(nt) = run.nullable_tokens {
+                        nt
+                    } else if run.has_tokens {
+                        [
+                            Some(sum_all(&[0])),
+                            Some(sum_all(&[1])),
+                            Some(sum_all(&[2])),
+                            Some(sum_all(&[3, 4])),
+                        ]
+                    } else {
+                        [None; 4]
+                    };
+                    let has_later = !later.is_empty();
+                    let stored_has_null = stored_tok.iter().any(Option::is_none);
+                    let native_backfill = run.is_native
+                        && run.has_tokens
+                        && (stored_has_null
+                            || stored_tok
+                                .iter()
+                                .zip(arriving_tok.iter())
+                                .any(|(st, arr)| match (st, arr) {
+                                    (None, Some(_)) => true,
+                                    (Some(s), Some(a)) if !has_later && a > s => true,
+                                    _ => false,
+                                }));
+                    let sidecar_backfill = !run.is_native
+                        && run.has_tokens
+                        && stored_tok
+                            .iter()
+                            .zip(arriving_tok.iter())
+                            .any(|(st, arr)| matches!((st, arr), (None, Some(_))));
+                    let ext_payload: Option<Value> = if native_backfill {
+                        let native_ended = run
+                            .ended_at
+                            .as_deref()
+                            .map(second)
+                            .into_iter()
+                            .chain(run.messages.iter().map(|(ts, _)| second(ts)))
+                            .max()
+                            .unwrap_or_default();
+                        let new_ended = if native_ended > ended {
+                            native_ended
+                        } else {
+                            ended.clone()
+                        };
+                        let mut x = json!({"run": id("run", k), "ended_at": new_ended});
+                        for (name, val) in [
+                            ("input_tokens", arriving_tok[0]),
+                            ("output_tokens", arriving_tok[1]),
+                            ("cache_read_tokens", arriving_tok[2]),
+                            ("cache_write_tokens", arriving_tok[3]),
+                        ] {
+                            if let Some(v) = val {
+                                x[name] = json!(v);
+                            }
+                        }
+                        Some(x)
+                    } else if has_later && run.is_native {
+                        let last = later
+                            .iter()
+                            .map(|(ts, _)| second(ts))
+                            .max()
+                            .unwrap_or_default();
                         let sum = |i: &[usize]| -> u64 {
                             later
                                 .iter()
                                 .map(|(_, tok)| i.iter().map(|k| tok[*k]).sum::<u64>())
                                 .sum()
                         };
-                        let stored = |name: &str| f[name].as_u64().unwrap_or(0);
-                        let mut x = json!({"run": id("run", k), "ended_at": last,
-                            "input_tokens": stored("input_tokens") + sum(&[0]),
-                            "cache_read_tokens": stored("cache_read_tokens") + sum(&[2]),
-                            "cache_write_tokens": stored("cache_write_tokens") + sum(&[3, 4]),
-                            "output_tokens": stored("output_tokens") + sum(&[1])});
+                        Some(json!({
+                            "run": id("run", k),
+                            "ended_at": last,
+                            "input_tokens": stored_tok[0].unwrap_or(0) + sum(&[0]),
+                            "cache_read_tokens": stored_tok[2].unwrap_or(0) + sum(&[2]),
+                            "cache_write_tokens": stored_tok[3].unwrap_or(0) + sum(&[3, 4]),
+                            "output_tokens": stored_tok[1].unwrap_or(0) + sum(&[1]),
+                        }))
+                    } else if sidecar_backfill {
+                        let run_ended = run.ended_at.as_deref().map(second).unwrap_or_default();
+                        let new_ended = if run_ended > ended {
+                            run_ended
+                        } else {
+                            ended.clone()
+                        };
+                        let mut x = json!({"run": id("run", k), "ended_at": new_ended});
+                        for (name, (st, arr)) in [
+                            ("input_tokens", (stored_tok[0], arriving_tok[0])),
+                            ("output_tokens", (stored_tok[1], arriving_tok[1])),
+                            ("cache_read_tokens", (stored_tok[2], arriving_tok[2])),
+                            ("cache_write_tokens", (stored_tok[3], arriving_tok[3])),
+                        ] {
+                            if st.is_none()
+                                && let Some(v) = arr
+                            {
+                                x[name] = json!(v);
+                            }
+                        }
+                        Some(x)
+                    } else {
+                        None
+                    };
+                    if let Some(mut x) = ext_payload {
                         let ext_model = run
                             .models
                             .iter()
@@ -2835,9 +3116,30 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
                 };
                 let mut x = json!({"session": cut(&run.session, 200), "role": cut(&run.role, 40),
                     "runtime": cut(runtime, 40), "model": cut(&model, 80), "started_at": first, "ended_at": last,
-                    "host": id("host", "local"),
-                    "input_tokens": sum(&[0]), "cache_read_tokens": sum(&[2]),
-                    "cache_write_tokens": sum(&[3, 4]), "output_tokens": sum(&[1])});
+                    "host": id("host", "local")});
+                // Emit each *_tokens param IFF Some(v); never fabricate 0 for unmeasured fields.
+                let tok_fields: NullableTokens = if let Some(nt) = run.nullable_tokens {
+                    nt
+                } else if run.has_tokens {
+                    [
+                        Some(sum(&[0])),
+                        Some(sum(&[1])),
+                        Some(sum(&[2])),
+                        Some(sum(&[3, 4])),
+                    ]
+                } else {
+                    [None; 4]
+                };
+                for (name, val) in [
+                    ("input_tokens", tok_fields[0]),
+                    ("output_tokens", tok_fields[1]),
+                    ("cache_read_tokens", tok_fields[2]),
+                    ("cache_write_tokens", tok_fields[3]),
+                ] {
+                    if let Some(v) = val {
+                        x[name] = json!(v);
+                    }
+                }
                 if !run.account.is_empty() {
                     x["account"] = json!(cut(&run.account, 200));
                     x["uses"] = id("account", &run.account);

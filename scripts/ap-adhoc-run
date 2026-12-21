@@ -264,6 +264,22 @@ def ensure_dir_0750(path: Path) -> None:
         pass
 
 
+def write_atomic_bytes(path: Path, data: bytes, mode: int = 0o644) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".tmp-", suffix=".out")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        os.chmod(tmp_name, mode)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 def write_atomic_json(path: Path, payload: dict) -> None:
     ensure_dir_0750(path.parent)
     fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".tmp-", suffix=".run.json")
@@ -609,6 +625,180 @@ JETSKI_NO_OUTPUT_RE = re.compile(
     re.I | re.M,
 )
 
+VALID_TOKEN_TELEMETRY_STATUSES = ("measured", "partial", "unsupported_by_cli", "missing")
+
+
+def _empty_tokens() -> dict[str, int | None]:
+    return {"input": None, "output": None, "cache_read": None, "cache_creation": None}
+
+
+def _nonneg_int(val: object) -> int | None:
+    if type(val) is int and val >= 0:
+        return val
+    return None
+
+
+def _token_status(tokens: dict[str, int | None], *, unsupported: bool = False) -> str:
+    if tokens.get("input") is not None and tokens.get("output") is not None:
+        return "measured"
+    if any(v is not None for v in tokens.values()):
+        return "partial"
+    if unsupported:
+        return "unsupported_by_cli"
+    return "missing"
+
+
+def _extract_usage_fields(u: dict) -> dict[str, int | None]:
+    def first_int(*keys: str) -> int | None:
+        for k in keys:
+            v = _nonneg_int(u.get(k))
+            if v is not None:
+                return v
+        return None
+
+    cc = first_int("cache_creation", "cache_creation_input_tokens", "cache_write_tokens", "cache_write")
+    if cc is None and isinstance(u.get("cache_creation"), dict):
+        nested = u["cache_creation"]
+        w5 = _nonneg_int(nested.get("ephemeral_5m_input_tokens"))
+        w1 = _nonneg_int(nested.get("ephemeral_1h_input_tokens"))
+        if w5 is not None or w1 is not None:
+            cc = (w5 or 0) + (w1 or 0)
+
+    return {
+        "input": first_int("input", "input_tokens"),
+        "output": first_int("output", "output_tokens"),
+        "cache_read": first_int("cache_read", "cache_read_tokens", "cache_read_input_tokens", "cached_input_tokens"),
+        "cache_creation": cc,
+    }
+
+
+def _merge_tokens(dst: dict[str, int | None], src: dict[str, int | None]) -> None:
+    for k in ("input", "output", "cache_read", "cache_creation"):
+        v = _nonneg_int(src.get(k))
+        if v is not None:
+            dst[k] = v
+
+
+def _validated_session_id(raw: object) -> str | None:
+    if isinstance(raw, str):
+        s = raw.strip()
+        if TRACE_RE.match(s):
+            return s
+    return None
+
+
+def _extract_agy_stream_json(raw_bytes: bytes) -> tuple[bool, bool, list[dict], str | None, dict[str, int | None], bool]:
+    """Parse AGY stream-json JSONL strictly.
+
+    Returns (parsed_ok, saw_event_json, events, native_session, tokens, has_usage_dict).
+    """
+    tokens = _empty_tokens()
+    has_usage = False
+    native_session: str | None = None
+    saw_event_json = False
+    events: list[dict] = []
+    if not raw_bytes:
+        return False, False, events, native_session, tokens, has_usage
+    try:
+        raw_text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        stripped_head = raw_bytes.lstrip()[:32]
+        saw_event_json = b'{"event"' in stripped_head or stripped_head.startswith(b'{"')
+        return False, saw_event_json, events, native_session, tokens, has_usage
+
+    parsed_ok = True
+    for line in raw_text.split("\n"):
+        stripped = line.strip(" \t\r")
+        if not stripped:
+            continue
+        if stripped.startswith('{"event"'):
+            saw_event_json = True
+        try:
+            obj = json.loads(stripped, parse_constant=_reject_json_constant)
+        except ValueError:
+            parsed_ok = False
+            continue
+        if not isinstance(obj, dict):
+            parsed_ok = False
+            continue
+        if isinstance(obj.get("event"), str):
+            saw_event_json = True
+        events.append(obj)
+        ev = obj.get("event")
+        if ev == "init":
+            init_body = obj.get("init") if isinstance(obj.get("init"), dict) else {}
+            sid = (
+                _validated_session_id(obj.get("conversation_id"))
+                or _validated_session_id(obj.get("session_id"))
+                or _validated_session_id(init_body.get("conversation_id"))
+                or _validated_session_id(init_body.get("session_id"))
+            )
+            if sid and native_session is None:
+                native_session = sid
+        elif ev == "result" and isinstance(obj.get("result"), dict):
+            res_body = obj["result"]
+            sid = (
+                _validated_session_id(res_body.get("conversation_id"))
+                or _validated_session_id(res_body.get("session_id"))
+                or _validated_session_id(obj.get("conversation_id"))
+            )
+            if sid and native_session is None:
+                native_session = sid
+            if isinstance(res_body.get("usage"), dict):
+                has_usage = True
+                _merge_tokens(tokens, _extract_usage_fields(res_body["usage"]))
+    if not events:
+        parsed_ok = False
+    return parsed_ok, saw_event_json, events, native_session, tokens, has_usage
+
+
+def _extract_json_usage_from_text(text: str) -> tuple[dict[str, int | None], str | None, bool]:
+    """Extract structured JSON token usage and optional session_id from CLI stdout or stripped diag."""
+    tokens = _empty_tokens()
+    native_session: str | None = None
+    found_usage = False
+    if not text:
+        return tokens, native_session, found_usage
+
+    def inspect(obj: object) -> None:
+        nonlocal native_session, found_usage
+        if not isinstance(obj, dict):
+            return
+        sid = _validated_session_id(obj.get("session_id")) or _validated_session_id(obj.get("conversation_id"))
+        if sid and native_session is None:
+            native_session = sid
+        if isinstance(obj.get("usage"), dict):
+            extracted = _extract_usage_fields(obj["usage"])
+            if any(v is not None for v in extracted.values()):
+                found_usage = True
+                _merge_tokens(tokens, extracted)
+        if isinstance(obj.get("result"), dict):
+            res = obj["result"]
+            rsid = _validated_session_id(res.get("session_id")) or _validated_session_id(res.get("conversation_id"))
+            if rsid and native_session is None:
+                native_session = rsid
+            if isinstance(res.get("usage"), dict):
+                extracted = _extract_usage_fields(res["usage"])
+                if any(v is not None for v in extracted.values()):
+                    found_usage = True
+                    _merge_tokens(tokens, extracted)
+
+    stripped_all = text.strip()
+    if stripped_all.startswith("{") and stripped_all.endswith("}"):
+        try:
+            inspect(json.loads(stripped_all, parse_constant=_reject_json_constant))
+        except ValueError:
+            pass
+    for line in text.splitlines():
+        s = line.strip()
+        if not (s.startswith("{") and s.endswith("}")):
+            continue
+        try:
+            inspect(json.loads(s, parse_constant=_reject_json_constant))
+        except ValueError:
+            continue
+    return tokens, native_session, found_usage
+
 
 def _strip_codex_prompt_echo(diag: str, prompt_text: str = "") -> str:
     """Drop Codex's echoed user prompt and final assistant message, keeping execution diagnostics."""
@@ -656,10 +846,10 @@ def validate_attempt_output(
     perm_denied = bool(AGY_PERMISSION_DENIED_RE.search(scan_diag))
 
     if runtime == "agy" and output_format == "stream-json":
-        if jetski_no_output:
-            return "empty_output_jetski_no_output"
         if perm_denied:
             return "permission_auto_denied"
+        if jetski_no_output:
+            return "empty_output_jetski_no_output"
         if not out_path.is_file() or output_bytes == 0:
             return "empty_output"
         try:
@@ -691,10 +881,10 @@ def validate_attempt_output(
             return "empty_output"
         return None
 
-    if jetski_no_output:
-        return "empty_output_jetski_no_output"
     if perm_denied:
         return "permission_auto_denied"
+    if jetski_no_output:
+        return "empty_output_jetski_no_output"
     if not out_path.is_file() or output_bytes == 0:
         return "empty_output"
     try:
@@ -988,7 +1178,7 @@ def run_attempt(
     out_path: Path,
     log_path: Path,
     traceparent: str | None = None,
-) -> tuple[int, bool, int, str, str | None]:
+) -> tuple[int, bool, int, str, str | None, bool, dict[str, int | None], str, str | None, int]:
     model = str(route["model"]).strip()
     effort = str(route.get("effort") or "").strip()
     home = str(route["home"]).strip()
@@ -1000,12 +1190,18 @@ def run_attempt(
     env = sanitize_env(task=args.task, traceparent=traceparent)
     log_offset = log_path.stat().st_size if log_path.exists() else 0
     codex_diag: str | None = None
+    attempt_t0 = time.monotonic()
+    agy_effective_format = args.output_format
+    agy_internal_stream_json = False
 
     if runtime == "agy":
         agy_bin = os.environ.get("AP_ADHOC_AGY_BIN", DEFAULT_AGY_BIN)
         env["HOME"] = home
         env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
         print_mins = (args.timeout // 60) + 1
+        if args.output_format == "text":
+            agy_effective_format = "stream-json"
+            agy_internal_stream_json = True
         cmd = [
             "timeout",
             "-k",
@@ -1015,7 +1211,7 @@ def run_attempt(
             "--model",
             model,
             "--output-format",
-            args.output_format,
+            agy_effective_format,
             "--print-timeout",
             f"{print_mins}m",
             f"--print={prompt_text}",
@@ -1024,6 +1220,40 @@ def run_attempt(
             log_fh.write(f"=== attempt runtime=agy model={model} ===\n".encode("utf-8"))
             log_fh.flush()
             cp = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=out_fh, stderr=log_fh, env=env)
+        if agy_internal_stream_json and cp.returncode not in (0, 124, 137):
+            try:
+                with open(log_path, "rb") as lf:
+                    lf.seek(log_offset)
+                    early_diag = lf.read().decode("utf-8", errors="replace").lower()
+            except OSError:
+                early_diag = ""
+            if (
+                "stream-json" in early_diag
+                and any(tok in early_diag for tok in ("unknown", "invalid", "unsupported", "unrecognized"))
+                and not AGY_PERMISSION_DENIED_RE.search(early_diag)
+            ):
+                agy_internal_stream_json = False
+                agy_effective_format = "text"
+                if out_path.exists():
+                    out_path.unlink()
+                fallback_cmd = [
+                    "timeout",
+                    "-k",
+                    str(KILL_GRACE_SECONDS),
+                    str(args.timeout),
+                    agy_bin,
+                    "--model",
+                    model,
+                    "--output-format",
+                    "text",
+                    "--print-timeout",
+                    f"{print_mins}m",
+                    f"--print={prompt_text}",
+                ]
+                with open(out_path, "wb") as out_fh, open(log_path, "ab") as log_fh:
+                    log_fh.write(f"=== attempt runtime=agy model={model} fallback=text ===\n".encode("utf-8"))
+                    log_fh.flush()
+                    cp = subprocess.run(fallback_cmd, stdin=subprocess.DEVNULL, stdout=out_fh, stderr=log_fh, env=env)
     elif runtime == "codex":
         codex_bin = os.environ.get("AP_ADHOC_CODEX_BIN", DEFAULT_CODEX_BIN)
         env["CODEX_HOME"] = home
@@ -1089,6 +1319,7 @@ def run_attempt(
             log_fh.flush()
             cp = subprocess.run(cmd, stdin=in_fh, stdout=out_fh, stderr=log_fh, env=env)
 
+    attempt_duration_seconds = int(round(time.monotonic() - attempt_t0))
     exit_code = cp.returncode
     timed_out = exit_code in (124, 137)
     try:
@@ -1104,21 +1335,113 @@ def run_attempt(
                 diag = lf.read().decode("utf-8", errors="replace")
         except OSError:
             diag = ""
+
+    scan_diag = _strip_codex_prompt_echo(diag, prompt_text) if runtime == "codex" else diag
+    permission_denied_observed = bool(AGY_PERMISSION_DENIED_RE.search(scan_diag))
+
+    tokens = _empty_tokens()
+    token_telemetry_status = "missing"
+    native_session: str | None = None
+    validate_format = args.output_format
+
+    if runtime == "agy":
+        raw_out = b""
+        if out_path.is_file() and output_bytes > 0:
+            try:
+                raw_out = out_path.read_bytes()
+            except OSError:
+                raw_out = b""
+        if agy_internal_stream_json:
+            parsed_ok, saw_event_json, events, native_session, parsed_tok, _has_usage = _extract_agy_stream_json(raw_out)
+            if parsed_ok and events and events[-1].get("event") == "result":
+                tokens = parsed_tok
+                token_telemetry_status = _token_status(tokens, unsupported=False)
+                res_body = events[-1].get("result")
+                if (
+                    isinstance(res_body, dict)
+                    and res_body.get("status") == "SUCCESS"
+                    and isinstance(res_body.get("response"), str)
+                    and res_body["response"].strip()
+                ):
+                    unwrapped = res_body["response"].encode("utf-8")
+                    write_atomic_bytes(out_path, unwrapped)
+                    output_bytes = len(unwrapped)
+                    validate_format = "text"
+                else:
+                    validate_format = "stream-json"
+            elif saw_event_json:
+                tokens = parsed_tok
+                token_telemetry_status = _token_status(tokens, unsupported=False)
+                validate_format = "stream-json"
+            else:
+                token_telemetry_status = "unsupported_by_cli"
+                validate_format = "text"
+        elif args.output_format == "stream-json":
+            _parsed_ok, _saw_ev, _events, native_session, parsed_tok, _has_usage = _extract_agy_stream_json(raw_out)
+            tokens = parsed_tok
+            token_telemetry_status = _token_status(tokens, unsupported=False)
+            validate_format = "stream-json"
+        else:
+            token_telemetry_status = "unsupported_by_cli"
+            validate_format = "text"
+    else:
+        out_text = ""
+        if out_path.is_file() and output_bytes > 0:
+            try:
+                out_text = out_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                out_text = ""
+        tok_out, sid_out, found_out = _extract_json_usage_from_text(out_text)
+        tokens = tok_out
+        native_session = sid_out
+        found_usage = found_out
+        if runtime == "codex" and not found_usage:
+            tok_diag, sid_diag, found_diag = _extract_json_usage_from_text(scan_diag)
+            if found_diag:
+                tokens = tok_diag
+                found_usage = True
+            if native_session is None:
+                native_session = sid_diag
+        token_telemetry_status = _token_status(tokens, unsupported=not found_usage)
+
+    # Deterministic failure precedence:
+    # (a) timed_out (124|137) -> failure_reason="timeout" + permission_denied_observed
+    # (b) non-timeout (exit 0 OR non-zero) -> AGY_PERMISSION_DENIED_RE BEFORE JETSKI_NO_OUTPUT_RE -> "permission_auto_denied"
+    # (c) remaining validate_attempt_output checks (exit 0)
     failure_reason: str | None = None
     if timed_out:
         failure_reason = "timeout"
+    elif permission_denied_observed:
+        failure_reason = "permission_auto_denied"
+        if exit_code == 0:
+            exit_code = 1
+        with open(log_path, "ab") as log_fh:
+            log_fh.write(
+                f"=== output_invalid runtime={runtime} format={validate_format} reason=permission_auto_denied bytes={output_bytes} ===\n".encode("utf-8")
+            )
     elif exit_code == 0:
-        invalid_reason = validate_attempt_output(runtime, args.output_format, out_path, output_bytes, diag, prompt_text)
+        invalid_reason = validate_attempt_output(runtime, validate_format, out_path, output_bytes, diag, prompt_text)
         if invalid_reason is not None:
             exit_code = 1
             failure_reason = invalid_reason
             with open(log_path, "ab") as log_fh:
                 log_fh.write(
-                    f"=== output_invalid runtime={runtime} format={args.output_format} reason={invalid_reason} bytes={output_bytes} ===\n".encode("utf-8")
+                    f"=== output_invalid runtime={runtime} format={validate_format} reason={invalid_reason} bytes={output_bytes} ===\n".encode("utf-8")
                 )
     if failure_reason is not None and exit_code == 0:
         exit_code = 1
-    return exit_code, timed_out, output_bytes, diag, failure_reason
+    return (
+        exit_code,
+        timed_out,
+        output_bytes,
+        diag,
+        failure_reason,
+        permission_denied_observed,
+        tokens,
+        token_telemetry_status,
+        native_session,
+        attempt_duration_seconds,
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1270,6 +1593,11 @@ def main(argv: list[str] | None = None) -> int:
         timed_out = False
         output_bytes = 0
         failure_reason: str | None = None
+        permission_denied_observed = False
+        final_tokens: dict[str, int | None] = _empty_tokens()
+        final_token_status = "missing"
+        final_native_session: str | None = None
+        attempts: list[dict] = []
 
         if not args.dry_run:
             attempts_run = 0
@@ -1297,10 +1625,32 @@ def main(argv: list[str] | None = None) -> int:
                 account = str(cand_route.get("account") or "").strip()
                 home = cand_home
                 attempts_run += 1
-                exit_code, timed_out, output_bytes, diag, failure_reason = run_attempt(
+                (
+                    exit_code,
+                    timed_out,
+                    output_bytes,
+                    diag,
+                    failure_reason,
+                    permission_denied_observed,
+                    final_tokens,
+                    final_token_status,
+                    final_native_session,
+                    attempt_duration_seconds,
+                ) = run_attempt(
                     runtime, route, args, effective_prompt_path, prompt_text, out_path, log_path,
                     traceparent=child_traceparent,
                 )
+                attempts.append({
+                    "attempt_id": f"{args.trace_id}:attempt-{attempts_run}",
+                    "runtime": runtime,
+                    "model": model,
+                    "account": account,
+                    "session": args.session or final_native_session,
+                    "exit_code": exit_code,
+                    "duration_seconds": attempt_duration_seconds,
+                    "tokens": dict(final_tokens),
+                    "token_telemetry_status": final_token_status,
+                })
                 if failure_reason is not None and exit_code == 0:
                     exit_code = 1
                 if exit_code == 0 and failure_reason is None:
@@ -1337,6 +1687,9 @@ def main(argv: list[str] | None = None) -> int:
         if failure_reason is not None and exit_code == 0:
             exit_code = 1
 
+        if not args.session and final_native_session:
+            session = final_native_session
+
         output_sha256: str | None = None
         if exit_code == 0 and not timed_out and not args.dry_run and failure_reason is None and output_bytes > 0:
             try:
@@ -1369,6 +1722,10 @@ def main(argv: list[str] | None = None) -> int:
             "timed_out": timed_out,
             "dry_run": bool(args.dry_run),
             "failure_reason": failure_reason,
+            "permission_denied_observed": permission_denied_observed,
+            "tokens": final_tokens,
+            "token_telemetry_status": final_token_status,
+            "attempts": attempts,
             "prompt_bytes": len(prompt_bytes),
             "adversarial_preamble_injected": adversarial_preamble_injected,
             "adversarial_preamble_sha256": adversarial_preamble_sha256,

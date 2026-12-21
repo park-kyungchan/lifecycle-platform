@@ -783,6 +783,7 @@ class ApAdhocRunTest(unittest.TestCase):
             "task_class", "lane", "runtime", "role", "model", "model_family", "effort",
             "account", "session", "started_at", "ended_at", "duration_seconds",
             "exit_code", "timed_out", "dry_run", "failure_reason",
+            "permission_denied_observed", "tokens", "token_telemetry_status", "attempts",
             "prompt_bytes", "adversarial_preamble_injected", "adversarial_preamble_sha256",
             "adversarial_preamble_opt_out", "output_bytes", "output_sha256",
             "output_path", "log_path", "author_family", "author_provenance", "author_sidecar",
@@ -1572,6 +1573,151 @@ class ApAdhocRunWave11Test(unittest.TestCase):
                 self.assertNotEqual(p2[2], "0" * 16)
                 self.assertEqual(p2[3], "01")
                 self.assertEqual(s2["w3c_trace_id"], p2[1])
+
+    def test_w3_telemetry_attempts_unwrap_and_failure_precedence(self):
+        agy_telemetry = self.t / "agy-telemetry"
+        agy_telemetry.write_text(
+            """#!/usr/bin/env python3
+import json, sys, time
+prompt_arg = next((a[8:] for a in sys.argv[1:] if a.startswith("--print=")), "")
+fmt = sys.argv[sys.argv.index("--output-format") + 1] if "--output-format" in sys.argv else "text"
+if "TIMEOUT_WITH_PERM" in prompt_arg:
+    sys.stderr.write("error: permission auto-denied for Read\\n")
+    sys.stderr.flush()
+    time.sleep(10)
+if "TIMEOUT_NO_PERM" in prompt_arg:
+    sys.stderr.flush()
+    time.sleep(10)
+if "NONZERO_PERM_AND_JETSKI" in prompt_arg:
+    sys.stderr.write("jetski: no output produced\\nerror: permission auto-denied for Read\\n")
+    sys.exit(2)
+if "ZERO_PERM_AND_JETSKI" in prompt_arg:
+    sys.stderr.write("jetski: no output produced\\nerror: permission auto-denied for Read\\n")
+    sys.exit(0)
+if "PARTIAL_USAGE" in prompt_arg:
+    sys.stdout.write(json.dumps({"event": "init", "conversation_id": "conv-partial-1"}) + "\\n")
+    sys.stdout.write(json.dumps({
+        "event": "result",
+        "result": {"status": "SUCCESS", "response": "partial ok", "usage": {"input_tokens": 120}},
+    }) + "\\n")
+    sys.exit(0)
+if "MEASURED_USAGE" in prompt_arg:
+    assert fmt == "stream-json", f"expected internal stream-json, got {fmt}"
+    sys.stdout.write(json.dumps({"event": "init", "conversation_id": "conv-meas-1"}) + "\\n")
+    sys.stdout.write(json.dumps({
+        "event": "result",
+        "result": {
+            "status": "SUCCESS",
+            "response": "unwrapped response text\\n",
+            "usage": {
+                "input_tokens": 250,
+                "output_tokens": 75,
+                "cache_read_tokens": 40,
+                "cache_creation_input_tokens": 10,
+            },
+        },
+    }) + "\\n")
+    sys.exit(0)
+if "RAW_TEXT_NO_STREAM_JSON" in prompt_arg:
+    sys.stdout.write("legacy raw text output\\n")
+    sys.exit(0)
+sys.stdout.write("ok\\n")
+""",
+            encoding="utf-8",
+        )
+        agy_telemetry.chmod(0o755)
+        env = self._env(AP_ADHOC_AGY_BIN=str(agy_telemetry))
+
+        def run_t(trace_id, body, output_format="text", timeout=10, runtime="agy"):
+            p = self.t / f"{trace_id}.md"
+            p.write_text(body, encoding="utf-8")
+            r = subprocess.run(
+                [
+                    "python3", "-I", str(WRAPPER),
+                    "--trace-id", trace_id,
+                    "--runtime", runtime,
+                    "--task", "review",
+                    "--output-format", output_format,
+                    "--timeout", str(timeout),
+                    "--prompt-file", str(p),
+                    "--out", str(self.out),
+                    "--runs-dir", str(self.runs),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            return r, json.loads((self.runs / f"{trace_id}.run.json").read_text())
+
+        # 1. --output-format text internally runs stream-json, extracts usage + native session, unwraps UTF-8 text.
+        r, s = run_t("w3-text-unwrap", "MEASURED_USAGE\n", output_format="text")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.out.read_text(), "unwrapped response text\n")
+        self.assertEqual(s["token_telemetry_status"], "measured")
+        self.assertEqual(s["tokens"], {"input": 250, "output": 75, "cache_read": 40, "cache_creation": 10})
+        self.assertEqual(s["session"], "conv-meas-1")
+        self.assertFalse(s["permission_denied_observed"])
+        self.assertEqual(len(s["attempts"]), 1)
+        att = s["attempts"][0]
+        self.assertEqual(set(att.keys()), {
+            "attempt_id", "runtime", "model", "account", "session",
+            "exit_code", "duration_seconds", "tokens", "token_telemetry_status",
+        })
+        self.assertEqual(att["attempt_id"], "w3-text-unwrap:attempt-1")
+        self.assertEqual(att["session"], "conv-meas-1")
+        self.assertEqual(att["token_telemetry_status"], "measured")
+        self.assertEqual(att["tokens"], {"input": 250, "output": 75, "cache_read": 40, "cache_creation": 10})
+
+        # 2. --output-format stream-json preserves JSONL verbatim in out_path.
+        r, s = run_t("w3-sj-verbatim", "MEASURED_USAGE\n", output_format="stream-json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        raw_out = self.out.read_text()
+        self.assertIn('"event": "init"', raw_out)
+        self.assertIn('"event": "result"', raw_out)
+        self.assertEqual(s["token_telemetry_status"], "measured")
+
+        # 3. Partial usage sets status="partial" and keeps missing fields null (never 0).
+        r, s = run_t("w3-partial", "PARTIAL_USAGE\n", output_format="text")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(s["token_telemetry_status"], "partial")
+        self.assertEqual(s["tokens"], {"input": 120, "output": None, "cache_read": None, "cache_creation": None})
+
+        # 4. Raw text fallback marks unsupported_by_cli and keeps all token fields null.
+        r, s = run_t("w3-raw-fallback", "RAW_TEXT_NO_STREAM_JSON\n", output_format="text")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.out.read_text(), "legacy raw text output\n")
+        self.assertEqual(s["token_telemetry_status"], "unsupported_by_cli")
+        self.assertEqual(s["tokens"], {"input": None, "output": None, "cache_read": None, "cache_creation": None})
+        self.assertIsNone(s["attempts"][0]["session"])
+
+        # 5. Deterministic precedence (a): timed_out -> failure_reason="timeout" + permission_denied_observed bool.
+        r, s = run_t("w3-timeout-perm", "TIMEOUT_WITH_PERM\n", timeout=1)
+        self.assertTrue(s["timed_out"])
+        self.assertEqual(s["failure_reason"], "timeout")
+        self.assertTrue(s["permission_denied_observed"])
+        r, s = run_t("w3-timeout-clean", "TIMEOUT_NO_PERM\n", timeout=1)
+        self.assertTrue(s["timed_out"])
+        self.assertEqual(s["failure_reason"], "timeout")
+        self.assertFalse(s["permission_denied_observed"])
+
+        # 6. Deterministic precedence (b): non-timeout (exit 0 AND non-zero) checks AGY_PERMISSION_DENIED_RE BEFORE JETSKI_NO_OUTPUT_RE.
+        r, s = run_t("w3-nz-perm-jetski", "NONZERO_PERM_AND_JETSKI\n")
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(s["exit_code"], 2)
+        self.assertEqual(s["failure_reason"], "permission_auto_denied")
+        self.assertTrue(s["permission_denied_observed"])
+
+        r, s = run_t("w3-zero-perm-jetski", "ZERO_PERM_AND_JETSKI\n")
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(s["exit_code"], 1)
+        self.assertEqual(s["failure_reason"], "permission_auto_denied")
+        self.assertTrue(s["permission_denied_observed"])
+
+        # 7. Codex without JSON usage reports unsupported_by_cli and no fake 0s.
+        r, s = run_t("w3-codex-null", "review cleanly\n", runtime="codex")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(s["token_telemetry_status"], "unsupported_by_cli")
+        self.assertEqual(s["tokens"], {"input": None, "output": None, "cache_read": None, "cache_creation": None})
 
 
 if __name__ == "__main__":
