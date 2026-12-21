@@ -7138,7 +7138,13 @@ fn ready_with_write_set(f: &mut F, key: &str, write_set: Value) -> Result<String
     ready(f, key)
 }
 
-fn assert_coupled_refusal(err: Box<Refusal>, want_missing: &[&str], want_rules: &[&str], f: &F) {
+fn assert_coupled_refusal(
+    err: Box<Refusal>,
+    key: &str,
+    want_missing: &[&str],
+    want_rules: &[&str],
+    f: &F,
+) {
     assert_eq!(err.code, "write_set_missing_coupled_file", "{err:?}");
     assert_eq!(err.field, "write_set", "{err:?}");
     assert_eq!(err.after, None, "{err:?}");
@@ -7148,8 +7154,11 @@ fn assert_coupled_refusal(err: Box<Refusal>, want_missing: &[&str], want_rules: 
         "{err:?}"
     );
     assert!(
-        !f.applies().iter().any(|a| a["action_type"] == "ready_unit"),
-        "must not apply ready_unit on coupling refusal"
+        !f.applies()
+            .iter()
+            .any(|a| a["action_type"] == "ready_unit"
+                && a["parameters"]["unit"]["native_key"] == key),
+        "must not apply ready_unit for {key} on coupling refusal"
     );
 }
 
@@ -7193,7 +7202,13 @@ fn closed_set_couplings_test_shards_exact_and_glob() {
         json!(["crates/ap/tests/new_suite.rs"]),
     )
     .unwrap_err();
-    assert_coupled_refusal(err, &["ci/test-shards.json"], &["test_shards_coupling"], &f);
+    assert_coupled_refusal(
+        err,
+        "ts-new-bad",
+        &["ci/test-shards.json"],
+        &["test_shards_coupling"],
+        &f,
+    );
 
     // Exact new direct .rs child admitted with exact manifest or glob covering it.
     for (key, ws) in [
@@ -7217,7 +7232,13 @@ fn closed_set_couplings_test_shards_exact_and_glob() {
         ("ts-glob-ap", json!(["crates/ap/**"])),
     ] {
         let err = ready_with_write_set(&mut f, key, ws).unwrap_err();
-        assert_coupled_refusal(err, &["ci/test-shards.json"], &["test_shards_coupling"], &f);
+        assert_coupled_refusal(
+            err,
+            key,
+            &["ci/test-shards.json"],
+            &["test_shards_coupling"],
+            &f,
+        );
     }
     let v: Value = serde_json::from_str(
         &ready_with_write_set(
@@ -7269,6 +7290,7 @@ fn closed_set_couplings_host_artifacts_and_readme_exemption() {
         let err = ready_with_write_set(&mut f, key, json!([path])).unwrap_err();
         assert_coupled_refusal(
             err,
+            key,
             &["host/deployments/host-artifacts.json"],
             &["host_artifacts_coupling"],
             &f,
@@ -7284,6 +7306,7 @@ fn closed_set_couplings_host_artifacts_and_readme_exemption() {
     .unwrap_err();
     assert_coupled_refusal(
         err,
+        "ha-new-bad",
         &["host/deployments/host-artifacts.json"],
         &["host_artifacts_coupling"],
         &f,
@@ -7294,6 +7317,7 @@ fn closed_set_couplings_host_artifacts_and_readme_exemption() {
         .unwrap_err();
     assert_coupled_refusal(
         err,
+        "ha-glob-bad",
         &["host/deployments/host-artifacts.json"],
         &["host_artifacts_coupling"],
         &f,
@@ -7347,6 +7371,7 @@ fn closed_set_couplings_roles_service_and_timer() {
         ready_with_write_set(&mut f, "rs-roles-bad", json!(["deploy/roles.json"])).unwrap_err();
     assert_coupled_refusal(
         err,
+        "rs-roles-bad",
         &["crates/ap/tests/roles.rs"],
         &["roles_service_coupling"],
         &f,
@@ -7357,6 +7382,7 @@ fn closed_set_couplings_roles_service_and_timer() {
         ready_with_write_set(&mut f, "rs-svc-bad", json!(["deploy/new.service"])).unwrap_err();
     assert_coupled_refusal(
         err,
+        "rs-svc-bad",
         &["crates/ap/tests/roles.rs", "deploy/README.md"],
         &["roles_service_coupling"],
         &f,
@@ -7369,6 +7395,7 @@ fn closed_set_couplings_roles_service_and_timer() {
     .unwrap_err();
     assert_coupled_refusal(
         err,
+        "rs-svc-partial",
         &["crates/ap/tests/roles.rs"],
         &["roles_service_coupling"],
         &f,
@@ -7377,13 +7404,20 @@ fn closed_set_couplings_roles_service_and_timer() {
     // Standalone new deploy/*.timer requires deploy/README.md ONLY (not roles.rs).
     let err =
         ready_with_write_set(&mut f, "rs-timer-bad", json!(["deploy/new.timer"])).unwrap_err();
-    assert_coupled_refusal(err, &["deploy/README.md"], &["roles_service_coupling"], &f);
+    assert_coupled_refusal(
+        err,
+        "rs-timer-bad",
+        &["deploy/README.md"],
+        &["roles_service_coupling"],
+        &f,
+    );
 
     // Broad globs intersecting deploy/**.
     let err =
         ready_with_write_set(&mut f, "rs-glob-hooks", json!(["deploy/hooks/**"])).unwrap_err();
     assert_coupled_refusal(
         err,
+        "rs-glob-hooks",
         &["crates/ap/tests/roles.rs", "deploy/README.md"],
         &["roles_service_coupling"],
         &f,
@@ -7391,6 +7425,7 @@ fn closed_set_couplings_roles_service_and_timer() {
     let err = ready_with_write_set(&mut f, "rs-glob-deploy", json!(["deploy/**"])).unwrap_err();
     assert_coupled_refusal(
         err,
+        "rs-glob-deploy",
         &["crates/ap/tests/roles.rs"],
         &["roles_service_coupling"],
         &f,
@@ -7451,6 +7486,7 @@ fn closed_set_couplings_multi_rule_and_repo_without_manifests() {
     .unwrap_err();
     assert_coupled_refusal(
         err,
+        "multi-bad",
         &[
             "ci/test-shards.json",
             "crates/ap/tests/roles.rs",
