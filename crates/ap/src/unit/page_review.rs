@@ -1285,8 +1285,16 @@ fn look_at(
             (Some(rf), Some(af)) => rf != af,
             _ => false,
         };
-        let runtime_ok =
-            !avoid.runtimes.iter().any(|r| r == r_runtime) || (r_runtime == "agy" && family_ok);
+        let pure_agy_google = quota::config(&policy)?
+            .as_ref()
+            .is_some_and(|cfg| quota::agy_authors_pure_google(&policy, cfg));
+        let runtime_ok = !avoid.runtimes.iter().any(|r| r == r_runtime)
+            || (pure_agy_google
+                && r_runtime == "agy"
+                && !avoid.runtimes.is_empty()
+                && avoid.runtimes.iter().all(|r| r == "agy")
+                && avoid.family == Some("google")
+                && family_ok);
         let cross_ok = matches!(r_runtime, "claude" | "agy" | "codex")
             && runtime_ok
             && r_model

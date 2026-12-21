@@ -1349,6 +1349,12 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
                 order.contains(&json!([runtime, model])),
                 "quota_routing.tiers.{tier_name} pair ({runtime}, {model}) missing from routing.order"
             );
+            if matches!(tier_name, "large" | "medium") && runtime == "agy" {
+                assert!(
+                    model.starts_with("gemini-"),
+                    "non-review author tier quota_routing.tiers.{tier_name} must keep agy models strictly google (got {model})"
+                );
+            }
             let pool = match runtime {
                 "agy" if model.starts_with("gemini") => "agy:gemini",
                 "agy" => "agy:claude-gpt",

@@ -1404,31 +1404,33 @@ fn select_route_inner(
             }
         }
     };
-    let accounts = if strict_cross_family {
-        let mut ok: Vec<(String, f64)> = all_paths
-            .into_iter()
-            .filter(|p| {
-                route_measured_healthy(cfg, snapshot, &candidate.runtime, &candidate.model, p)
-            })
-            .filter_map(|p| {
-                route_remaining(snapshot, &candidate.runtime, &candidate.model, &p)
-                    .map(|r| (p.clone(), r * account_capacity(cfg, &p)))
-            })
-            .collect();
-        ok.sort_by(|a, b| b.1.total_cmp(&a.1));
-        let mut ordered: Vec<String> = ok.into_iter().map(|(a, _)| a).collect();
-        if !ordered.contains(&best_account) {
-            ordered.insert(0, best_account);
-        }
-        ordered
-    } else if candidate.runtime == "claude" {
-        let mut ordered = vec![best_account.clone()];
-        for p in all_paths {
-            if p != best_account {
-                ordered.push(p);
+    let accounts = if candidate.runtime == "claude" {
+        if strict_cross_family {
+            let mut ok: Vec<(String, f64)> = all_paths
+                .into_iter()
+                .filter(|p| {
+                    route_measured_healthy(cfg, snapshot, &candidate.runtime, &candidate.model, p)
+                })
+                .filter_map(|p| {
+                    route_remaining(snapshot, &candidate.runtime, &candidate.model, &p)
+                        .map(|r| (p.clone(), r * account_capacity(cfg, &p)))
+                })
+                .collect();
+            ok.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let mut ordered: Vec<String> = ok.into_iter().map(|(a, _)| a).collect();
+            if !ordered.contains(&best_account) {
+                ordered.insert(0, best_account);
             }
+            ordered
+        } else {
+            let mut ordered = vec![best_account.clone()];
+            for p in all_paths {
+                if p != best_account {
+                    ordered.push(p);
+                }
+            }
+            ordered
         }
-        ordered
     } else {
         vec![best_account]
     };
@@ -1506,20 +1508,91 @@ pub(crate) struct Avoid<'a> {
     pub family: Option<&'a str>,
 }
 
+/// Whether every configured `agy` author route in `policy` and `cfg` (`quota_routing.tiers.{large,medium}`,
+/// `routing.map.*.{small,large}.implementer`, and `writer{,.small,.large}`) belongs to the `google` model family.
+/// When true and every avoided runtime is `agy`, no earlier `agy` author/fixer/writer stage could have run a
+/// non-`google` family.
+pub(crate) fn agy_authors_pure_google(policy: &Value, cfg: &QuotaRouting) -> bool {
+    for tier_name in ["large", "medium"] {
+        if let Some(entries) = cfg.tiers.get(tier_name)
+            && entries
+                .iter()
+                .any(|c| c.runtime == "agy" && crate::review::family_of(&c.model) != Some("google"))
+        {
+            return false;
+        }
+    }
+    if let Some(map_obj) = policy.pointer("/routing/map").and_then(Value::as_object) {
+        for row in map_obj.values() {
+            for size in ["small", "large"] {
+                if let Some(imp) = row
+                    .get(size)
+                    .and_then(|s| s.get("implementer"))
+                    .and_then(Value::as_array)
+                    && imp.first().and_then(Value::as_str) == Some("agy")
+                    && imp
+                        .get(1)
+                        .and_then(Value::as_str)
+                        .and_then(crate::review::family_of)
+                        != Some("google")
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    if let Some(w) = policy.get("writer").and_then(Value::as_object) {
+        let top_rt = w.get("runtime").and_then(Value::as_str).unwrap_or("claude");
+        if top_rt == "agy"
+            && w.get("model")
+                .and_then(Value::as_str)
+                .and_then(crate::review::family_of)
+                != Some("google")
+        {
+            return false;
+        }
+        for sub in ["small", "large"] {
+            if let Some(sw) = w.get(sub).and_then(Value::as_object) {
+                let rt = sw.get("runtime").and_then(Value::as_str).unwrap_or(top_rt);
+                if rt == "agy"
+                    && sw
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .and_then(crate::review::family_of)
+                        != Some("google")
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 /// Whether a look refuses `route` (`specs/ap/policy.md` R22): on the multi-family `agy` runtime (which hosts
-/// distinct `Gemini Models` and `Claude and GPT models` pools), when both `avoid.family` and the candidate model's
-/// family (`crate::review::family_of`) are known, refuses iff they are equal (admitting `agy/claude-opus-5-5-high`
-/// `anthropic` for `agy/gemini-*` `google` while refusing same-family); on single-family runtimes (`claude`, `codex`)
-/// or when either family is unknown (`None`), fails closed on `avoid.runtimes` or matching `avoid.family`.
-pub(crate) fn avoids(avoid: &Avoid<'_>, admitted: bool, route: &RouteCandidate) -> bool {
+/// distinct `Gemini Models` and `Claude and GPT models` pools), cross-family selection is admitted ONLY when
+/// `pure_agy_google` holds, `avoid.runtimes` is non-empty and consists solely of `"agy"`, `avoid.family` is
+/// `Some("google")`, and the candidate model's family (`crate::review::family_of`) is known and unequal to `"google"`.
+/// In every mixed-runtime history (`["claude", "agy"]`, `["agy", "claude"]`, `["codex", "agy"]`), non-`google` author
+/// family, unknown family, or single-family runtime (`claude`, `codex`), fails closed on `avoid.runtimes` or
+/// matching `avoid.family`.
+fn avoids(
+    avoid: &Avoid<'_>,
+    admitted: bool,
+    pure_agy_google: bool,
+    route: &RouteCandidate,
+) -> bool {
     if admitted {
         return false;
     }
-    if route.runtime == "agy"
-        && let (Some(author_fam), Some(cand_fam)) =
-            (avoid.family, crate::review::family_of(&route.model))
+    if pure_agy_google
+        && route.runtime == "agy"
+        && !avoid.runtimes.is_empty()
+        && avoid.runtimes.iter().all(|r| r == "agy")
+        && avoid.family == Some("google")
+        && let Some(cand_fam) = crate::review::family_of(&route.model)
     {
-        return cand_fam == author_fam;
+        return cand_fam == "google";
     }
     avoid.runtimes.contains(&route.runtime)
         || avoid
@@ -1653,6 +1726,7 @@ pub(crate) fn select_judged_route_with_snapshot(
     };
     // Never lift avoids via others_short (fail-closed cross-family, specs/ap/policy.md R22).
     let admitted = false;
+    let pure_agy_google = agy_authors_pure_google(policy, &cfg);
     let route = select_route_inner(
         policy,
         &cfg,
@@ -1662,7 +1736,7 @@ pub(crate) fn select_judged_route_with_snapshot(
         allowed_models,
         strict_cross_family,
         |candidate| {
-            avoids(avoid, admitted, candidate)
+            avoids(avoid, admitted, pure_agy_google, candidate)
                 || (strict_cross_family && crate::review::family_of(&candidate.model).is_none())
                 || bars.as_ref().is_some_and(|(kind, keys)| {
                     keys.contains(&routing::bar_key(
@@ -3465,11 +3539,12 @@ mod tests {
         let look =
             |policy: &Value, snapshot: &Value, avoid: &Avoid<'_>, requested: &SelectedRoute| {
                 let cfg = config(policy).unwrap().unwrap();
+                let pure = agy_authors_pure_google(policy, &cfg);
                 let admitted = avoid
                     .family
                     .is_some_and(|f| others_short(policy, snapshot, f));
                 select_route(policy, &cfg, snapshot, "reviewer", requested, None, |c| {
-                    avoids(avoid, admitted, c)
+                    avoids(avoid, admitted, pure, c)
                 })
             };
         let moved = look(&policy, &snapshot, &judged, &opus);
@@ -3520,7 +3595,12 @@ mod tests {
         unmeasured["accounts"] = json!({"agy": ["/agy-a", "/agy-b"], "claude": ["/claude-a"]});
         assert!(!others_short(&unmeasured, &short, "anthropic"));
         let kept = select_route(&unmeasured, &cfg, &short, "reviewer", &opus, None, |c| {
-            avoids(&judged, false, c)
+            avoids(
+                &judged,
+                false,
+                agy_authors_pure_google(&unmeasured, &cfg),
+                c,
+            )
         });
         assert_eq!(kept, opus);
         // Writers and implementers pass no avoided runtimes or family.
@@ -4478,29 +4558,42 @@ mod tests {
             {"runtime": "agy", "account": "/root/.agy-accounts/b", "windows": [pool("Gemini Models", 98.0), pool("Claude and GPT models", 100.0)]}
         ]});
 
-        // 1. Google implementer (`agy/gemini-*`) with claude=9% and codex=14% selects `agy/claude-opus-5-5-high` (`anthropic`) on healthy Account B (`100%`), excluding short Account A (`10%`).
+        // 1. Google implementer (`agy/gemini-*`) with claude=9% and codex=14% selects `agy/claude-opus-5-5-high` (`anthropic`) on healthy Account B (`100%`), single account for bare `agy` runtime.
+        let cfg = config(&policy).unwrap().unwrap();
+        assert!(agy_authors_pure_google(&policy, &cfg));
+        let snapshot_both_agy_healthy = json!({"accounts": [
+            {"runtime": "claude", "account": "/root/.claude", "windows": [{"window": "seven_day", "remaining_percent": 9.0}]},
+            {"runtime": "codex", "account": "/root/.codex-template", "windows": [{"pool": "codex", "window": "primary", "remaining_percent": 14.0}]},
+            {"runtime": "agy", "account": "/root/.agy-accounts/a", "windows": [pool("Gemini Models", 77.0), pool("Claude and GPT models", 16.35)]},
+            {"runtime": "agy", "account": "/root/.agy-accounts/b", "windows": [pool("Gemini Models", 98.0), pool("Claude and GPT models", 100.0)]}
+        ]});
         let avoid_google = Avoid {
             runtimes: &["agy".to_owned()],
             family: Some("google"),
         };
-        let live = select_judged_route_with_snapshot(
-            &mut NoProbe,
-            &policy,
-            None,
-            "reviewer",
-            &requested,
-            None,
-            false,
-            None,
-            &avoid_google,
-            Some(&snapshot),
-        )
-        .unwrap();
-        assert_eq!(live.same_family, None);
-        assert_eq!(live.route.runtime, "agy");
-        assert_eq!(live.route.model, "claude-opus-5-5-high");
-        assert_eq!(live.route.effort, "high");
-        assert_eq!(live.route.accounts, vec!["/root/.agy-accounts/b"]);
+        for (snap, expected_acct) in [
+            (&snapshot, "/root/.agy-accounts/b"),
+            (&snapshot_both_agy_healthy, "/root/.agy-accounts/a"),
+        ] {
+            let live = select_judged_route_with_snapshot(
+                &mut NoProbe,
+                &policy,
+                None,
+                "reviewer",
+                &requested,
+                None,
+                false,
+                None,
+                &avoid_google,
+                Some(snap),
+            )
+            .unwrap();
+            assert_eq!(live.same_family, None);
+            assert_eq!(live.route.runtime, "agy");
+            assert_eq!(live.route.model, "claude-opus-5-5-high");
+            assert_eq!(live.route.effort, "high");
+            assert_eq!(live.route.accounts, vec![expected_acct]);
+        }
 
         // 2. Anthropic implementer (`claude/opus`) refuses `agy/claude-opus-5-5-high` (`anthropic == anthropic`); with codex=14% and agy Gemini short, fails closed `cross_family_unavailable`.
         let snapshot_gemini_short = json!({"accounts": [
@@ -4528,13 +4621,80 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.code, "cross_family_unavailable");
 
-        // 3. Unknown family or None `avoid.family` still blocks `avoid.runtimes` fail-closed.
+        // 3. Mixed multi-stage author histories (`[claude, agy]` or `[agy, claude]`) fail closed in BOTH directions!
+        // 3a. `implementer=claude/opus` + `fixer=agy/gemini-*` -> `avoid = {runtimes: [claude, agy], family: google}`:
+        // `agy/claude-opus-5-5-high` MUST be refused (since `claude` touched the unit), failing closed when codex is short.
+        let avoid_mixed_claude_then_agy = Avoid {
+            runtimes: &["claude".to_owned(), "agy".to_owned()],
+            family: Some("google"),
+        };
+        let err = select_judged_route_with_snapshot(
+            &mut NoProbe,
+            &policy,
+            None,
+            "reviewer",
+            &requested,
+            None,
+            false,
+            None,
+            &avoid_mixed_claude_then_agy,
+            Some(&snapshot),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "cross_family_unavailable");
+
+        // 3b. `implementer=agy/gemini-*` + `fixer=claude/opus` -> `avoid = {runtimes: [agy, claude], family: anthropic}`:
+        // `agy/gemini-4-neon-high` MUST be refused (since `agy` touched the unit), failing closed when codex is short.
+        let avoid_mixed_agy_then_claude = Avoid {
+            runtimes: &["agy".to_owned(), "claude".to_owned()],
+            family: Some("anthropic"),
+        };
+        let err = select_judged_route_with_snapshot(
+            &mut NoProbe,
+            &policy,
+            None,
+            "reviewer",
+            &requested,
+            None,
+            false,
+            None,
+            &avoid_mixed_agy_then_claude,
+            Some(&snapshot),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "cross_family_unavailable");
+
+        // 3c. If a policy places a non-google `agy` model in an author tier (`large`), `agy_authors_pure_google` turns false and `agy/claude-opus-5-5-high` is refused fail-closed.
+        let mut impure_policy = policy.clone();
+        impure_policy["quota_routing"]["tiers"]["large"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"runtime": "agy", "model": "claude-opus-5-5-high", "effort": "high"}));
+        let impure_cfg = config(&impure_policy).unwrap().unwrap();
+        assert!(!agy_authors_pure_google(&impure_policy, &impure_cfg));
+        let err = select_judged_route_with_snapshot(
+            &mut NoProbe,
+            &impure_policy,
+            None,
+            "reviewer",
+            &requested,
+            None,
+            false,
+            None,
+            &avoid_google,
+            Some(&snapshot),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "cross_family_unavailable");
+
+        // 4. Unknown family or None `avoid.family` still blocks `avoid.runtimes` fail-closed.
         assert!(avoids(
             &Avoid {
                 runtimes: &["agy".to_owned()],
                 family: None
             },
             false,
+            true,
             &RouteCandidate {
                 runtime: "agy".into(),
                 model: "claude-opus-5-5-high".into(),
@@ -4544,6 +4704,7 @@ mod tests {
         assert!(avoids(
             &avoid_google,
             false,
+            true,
             &RouteCandidate {
                 runtime: "agy".into(),
                 model: "invented-unknown-high".into(),
