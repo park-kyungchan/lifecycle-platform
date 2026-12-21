@@ -275,9 +275,7 @@ def apply_agy_no_tools_preamble(
             return f"{ADVERSARIAL_PREAMBLE_V1}\n\n{AGY_NO_TOOLS_PREAMBLE}\n\n{body}"
         rest = prompt_text[len(ADVERSARIAL_PREAMBLE_V1):]
         if target_bytes is not None and target_bytes not in rest.encode("utf-8"):
-            if prompt_text.endswith(f"\n\n{AGY_NO_TOOLS_PREAMBLE}"):
-                return prompt_text
-            return f"{prompt_text}\n\n{AGY_NO_TOOLS_PREAMBLE}"
+            return f"{ADVERSARIAL_PREAMBLE_V1}\n\n{AGY_NO_TOOLS_PREAMBLE}\n\n{prompt_text}"
         return f"{ADVERSARIAL_PREAMBLE_V1}\n\n{AGY_NO_TOOLS_PREAMBLE}\n\n{rest}"
     return f"{AGY_NO_TOOLS_PREAMBLE}\n\n{prompt_text}"
 

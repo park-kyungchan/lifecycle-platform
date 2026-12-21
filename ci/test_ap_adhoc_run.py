@@ -1131,7 +1131,7 @@ class AdversarialPreambleUnitTest(unittest.TestCase):
                 )
 
         # Case 2: target itself starts with offset-0 ADVERSARIAL_PREAMBLE_V1.
-        # AGY_NO_TOOLS_PREAMBLE is appended so target_bytes remain contiguous at offset 0.
+        # Both preambles are placed before target_bytes so the artifact stays intact and contiguous.
         target_with_preamble = f"{preamble}\n# Design\n\nBody text.\n"
         target_with_preamble_bytes = target_with_preamble.encode("utf-8")
         final_offset0 = self.mod.apply_agy_no_tools_preamble(
@@ -1139,8 +1139,9 @@ class AdversarialPreambleUnitTest(unittest.TestCase):
             adversarial_preamble_injected=False,
             target_bytes=target_with_preamble_bytes,
         )
-        self.assertEqual(final_offset0, f"{target_with_preamble}\n\n{no_tools}")
+        self.assertEqual(final_offset0, f"{preamble}\n\n{no_tools}\n\n{target_with_preamble}")
         self.assertIn(target_with_preamble_bytes, final_offset0.encode("utf-8"))
+        self.assertLess(final_offset0.index(no_tools), final_offset0.index(target_with_preamble))
         self.assertEqual(
             self.mod.apply_agy_no_tools_preamble(
                 final_offset0,
