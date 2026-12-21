@@ -3400,7 +3400,13 @@ fn d12_rollback_exact_calls() {
     ];
     assert_eq!(w.calls.len(), want.len(), "{:#?}", w.calls);
     for (n, (got, want)) in w.calls.iter().zip(&want).enumerate() {
-        assert_eq!(got, want, "call {n}");
+        if got.2["action_type"] == "close_install" {
+            let mut norm = got.clone();
+            norm.2["parameters"] = close_without_timings(&got.2["parameters"], false);
+            assert_eq!(&norm, want, "call {n}");
+        } else {
+            assert_eq!(got, want, "call {n}");
+        }
     }
     let rec = json!({"by": "session-1", "tip": null, "from": here, "end": "installed", "outcome": "installed",
         "code": null, "install": id, "attempt": 1, "to": back, "rollback_binary": null, "rollback_content": null,
@@ -4489,7 +4495,21 @@ fn d10_exact_calls_of_an_install() {
         .collect();
     assert_eq!(got_calls.len(), want.len(), "{got_calls:#?}");
     for (n, (got, want)) in got_calls.iter().zip(&want).enumerate() {
-        assert_eq!(got, want, "call {n}");
+        if got.2["action_type"] == "close_install" {
+            let mut norm = got.clone();
+            let obj = norm.2["parameters"].as_object_mut().unwrap();
+            for k in ["duration_seconds", "deliver_wait_seconds", "build_seconds"] {
+                let v = obj.remove(k);
+                assert!(
+                    v.as_ref().and_then(Value::as_i64).is_some_and(|x| x >= 0),
+                    "expected non-negative integer {k} in {}",
+                    got.2["parameters"]
+                );
+            }
+            assert_eq!(&norm, want, "call {n}");
+        } else {
+            assert_eq!(got, want, "call {n}");
+        }
     }
 }
 

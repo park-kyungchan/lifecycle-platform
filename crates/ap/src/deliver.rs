@@ -1554,7 +1554,7 @@ fn path_in_set(keep: &HashSet<String>, path: &str) -> bool {
             return true;
         }
         match (&target_canon, std::fs::canonicalize(kp).ok()) {
-            (Some(tc), Some(kc)) => tc == kc,
+            (Some(tc), Some(kc)) => *tc == kc,
             _ => false,
         }
     })
@@ -1800,8 +1800,8 @@ fn reconcile_w1_pre_staging(
 /// - W5: old marker-unaware `ap` downgrade/move -> reconcile stale `committed`/`rolled_back` marker
 ///   against `pair_at(&from)`, `pair_at(&target)`, or a third commit `C` (closing any stranded
 ///   `running` `install_id` and removing the stale `A->B` marker).
-fn reconcile_deploy_state(
-    s: &mut impl System,
+fn reconcile_deploy_state<S: System>(
+    s: &mut S,
     c: &mut Call,
     running: &[Value],
 ) -> Step<Option<Value>> {
@@ -1854,7 +1854,7 @@ fn reconcile_deploy_state(
         .filter(|st| !st.is_empty())
         .or_else(|| opt_str(&marker, "started_at").map(str::to_owned));
 
-    let send_close = |s: &mut _,
+    let send_close = |s: &mut S,
                       c: &mut Call,
                       outcome: &str,
                       to: &str,
@@ -8509,6 +8509,9 @@ mod pg_ddl_tests {
             lib_dir: "/tmp/lib".into(),
             archive_scripts_ran: false,
             ci_override_word: None,
+            deliver_wait_seconds: None,
+            attempt_start_wall: None,
+            build_seconds: None,
         }
     }
 

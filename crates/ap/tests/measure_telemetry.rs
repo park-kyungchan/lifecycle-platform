@@ -85,7 +85,7 @@ impl Fake {
             &policy_path,
             json!({
                 "models": {"allowed": [NEON, "claude-opus-5-5", "gpt-6.2-sol"]},
-                "agy_accounts": [dir.path("agy/a")],
+                "accounts": {"agy": [dir.path("agy/a")]},
             })
             .to_string(),
         )
@@ -125,9 +125,10 @@ impl Fake {
         let action = input["action_type"].as_str().unwrap().to_owned();
         let rid = input["request_id"].as_str().unwrap().to_owned();
         let p = &input["parameters"];
-        if let Some((old_p, ans)) = self.requests.get(&rid) {
+        if let Some((old_p, edits)) = self.requests.get(&rid) {
             if old_p == p {
-                return self.ok(ans.clone());
+                let edits = edits.clone();
+                return self.ok(json!({"outcome": "already_applied", "edits": edits}));
             }
             return reply(&json!({"status": "refused", "code": "idempotency_conflict"}));
         }
@@ -164,17 +165,23 @@ impl Fake {
             }
             other => panic!("unexpected action {other}"),
         };
-        let ans = json!({
-            "outcome": "applied",
-            "edits": [{"object_type": "run", "id": oid("run", &key), "change": "initial"}]
-        });
-        self.requests.insert(rid, (p.clone(), ans.clone()));
-        self.ok(ans)
+        let change = if action == "record_session" {
+            "initial"
+        } else {
+            "update"
+        };
+        let edits = json!([{"object_type": "run", "id": oid("run", &key), "change": change}]);
+        self.requests.insert(rid, (p.clone(), edits.clone()));
+        self.ok(json!({"outcome": "applied", "edits": edits}))
     }
 
-    fn ok(&self, body: Value) -> Answer {
-        let mut v = body;
-        v["status"] = json!("ok");
+    fn ok(&self, result: Value) -> Answer {
+        let v = json!({
+            "status": "ok",
+            "now": self.wall,
+            "schema": {"work": {"version": 19}},
+            "result": result,
+        });
         reply(&v)
     }
 }
@@ -196,35 +203,45 @@ impl System for Fake {
     fn environment(&self) -> Vec<(String, String)> {
         self.env.clone()
     }
-    fn policy_file(&self) -> PathBuf {
-        self.policy.clone().unwrap()
+    fn policy_file(&self) -> Option<PathBuf> {
+        self.policy.clone()
     }
-    fn call(&mut self, program: &str, args: &[OsString], input: &Value, _ms: u64) -> Answer {
+    fn call(&mut self, program: &str, args: &[String], input: &Value, _ms: u64) -> Answer {
         assert_eq!(program, "ont");
-        match args[0].to_str().unwrap() {
+        match args[0].as_str() {
             "search" => {
                 let kind = input["object_type"].as_str().unwrap();
+                let all = input["where"]["all"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
                 let mut rows = vec![];
                 for ((k, key), f) in &self.objects {
                     if k != kind {
                         continue;
                     }
-                    if kind == "run"
-                        && let Some(rt_filter) =
-                            input.pointer("/where/all/0/in/1").and_then(Value::as_array)
-                    {
-                        let rt = f["runtime"].as_str().unwrap_or_default();
-                        if !rt_filter.iter().any(|v| v.as_str() == Some(rt)) {
-                            continue;
-                        }
+                    let matched = all.iter().all(|c| match (c.get("eq"), c.get("in")) {
+                        (Some(e), _) => f[e[0].as_str().unwrap()] == e[1],
+                        (_, Some(i)) => i[1]
+                            .as_array()
+                            .unwrap()
+                            .contains(&f[i[0].as_str().unwrap()]),
+                        _ => true,
+                    });
+                    if !matched {
+                        continue;
                     }
                     let mut fields = serde_json::Map::new();
                     for (fk, fv) in f.as_object().unwrap() {
-                        fields.insert(fk.clone(), json!({"value": fv}));
+                        fields.insert(fk.clone(), json!({"kind": "value", "value": fv}));
                     }
                     rows.push(json!({"id": oid(kind, key), "head": {"fields": fields}}));
                 }
-                self.ok(json!({"objects": rows, "continuation": null, "complete": true}))
+                self.ok(json!({
+                    "basis": {"qualified": true},
+                    "objects": rows,
+                    "continuation": Value::Null,
+                }))
             }
             "action" => self.apply_action(input),
             other => panic!("unexpected ont verb {other}"),
@@ -264,7 +281,7 @@ fn base_args(dir: &Scratch, since: &str, adhoc_dir: &std::path::Path) -> Vec<OsS
 
 fn write_agy_transcript(dir: &Scratch, conv: &str, lines: &[Value], mtime: &str) {
     let path = dir.at(&format!(
-        "agy/a/.gemini/antigravity-cli/brain/{conv}/.system_generated/logs/transcript.jsonl"
+        "agy/a/.gemini/antigravity-cli/brain/{conv}/.system_generated/logs/transcript_full.jsonl"
     ));
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let mut text = String::new();
@@ -509,6 +526,7 @@ fn sidecar_then_native_backfills_null_and_partial_even_when_native_ended_at_is_e
             &dir,
             &conv,
             &[json!({
+                "type": "PLANNER_RESPONSE",
                 "model": NEON,
                 "created_at": "2026-11-19T10:05:00Z",
                 "input_tokens": 1200,
@@ -564,6 +582,7 @@ fn native_then_sidecar_produces_zero_duplicates_and_preserves_native_tokens() {
         &dir,
         conv,
         &[json!({
+            "type": "PLANNER_RESPONSE",
             "model": NEON,
             "created_at": "2026-11-19T09:00:00Z",
             "input_tokens": 900,
