@@ -1832,7 +1832,7 @@ fn ref_pushdown_differential_r6_parity_and_nk_index_match() {
             .unwrap()
             .unwrap();
         let full = snap.object_view_page("request", None, 500).unwrap();
-        assert_eq!(full.len(), 209);
+        assert_eq!(full.len(), 210);
         assert!(
             pushed.len() < 20,
             "is_hot={is_hot}: pushdown must filter 200 filler rows server-side, got {}",
