@@ -2891,10 +2891,10 @@ mod tests {
             ])
         };
         // Multi-pool tiers (claude, agy, codex): others_short reflects non-anthropic pools directly.
-        assert!(others_short(&policy, &snapshot(12.0), "anthropic"));
+        assert!(others_short(&policy, &snapshot(1.2), "anthropic"));
         assert!(!others_short(&policy, &snapshot(16.0), "anthropic"));
         // Claude at 60 is not short: the non-Google pool has room.
-        assert!(!others_short(&policy, &snapshot(12.0), "google"));
+        assert!(!others_short(&policy, &snapshot(1.2), "google"));
         // Every tier spans at least two runtimes.
         let cfg = config(&policy).unwrap().unwrap();
         for list in cfg.tiers.values() {
@@ -2909,7 +2909,7 @@ mod tests {
                 (
                     "claude",
                     "/root/.claude",
-                    json!({"window": "five_hour", "remaining_percent": 3.0}),
+                    json!({"window": "five_hour", "remaining_percent": 1.0}),
                 ),
                 ("codex", "/root/.codex-template", codex_window(json!(codex))),
             ])
@@ -2930,7 +2930,7 @@ mod tests {
             |_| false,
         );
         assert_ne!(swapped.runtime, "claude", "{swapped:?}");
-        for snap in [snapshot(12.0), low_claude(0.0, 0.0)] {
+        for snap in [snapshot(1.2), low_claude(0.0, 0.0)] {
             let r = select_route(
                 &policy,
                 &cfg,
@@ -3054,14 +3054,14 @@ mod tests {
         let cfg = config(&host_policy).unwrap().unwrap();
         assert!(routing::cross_family(&host_policy));
 
-        // (1) agy implementer + claude 9% + codex 45% -> selects codex (from review_large).
+        // (1) agy implementer + claude 1% (< min_remaining_percent) + codex 45% -> selects codex (from review_large).
         let snap1 = short_snapshot(&[
             ("agy", "/root/.agy-accounts/a", agy_window(json!(95.0))),
             ("agy", "/root/.agy-accounts/b", agy_window(json!(95.0))),
             (
                 "claude",
                 "/root/.claude",
-                json!({"window": "five_hour", "remaining_percent": 9.0}),
+                json!({"window": "five_hour", "remaining_percent": 1.0}),
             ),
             ("codex", "/root/.codex-template", codex_window(json!(45.0))),
         ]);
@@ -3116,9 +3116,9 @@ mod tests {
             (
                 "claude",
                 "/c-short",
-                json!({"window": "five_hour", "remaining_percent": 5.0}),
+                json!({"window": "five_hour", "remaining_percent": 1.0}),
             ),
-            ("codex", "/root/.codex-template", codex_window(json!(5.0))),
+            ("codex", "/root/.codex-template", codex_window(json!(1.0))),
         ]);
         let req_multi = SelectedRoute {
             runtime: "claude".into(),
@@ -3167,14 +3167,14 @@ mod tests {
         assert_eq!(switched.route.runtime, "claude");
         assert_eq!(switched.route.accounts, vec!["/c-healthy"]);
 
-        // (3) requested already cross-family (claude/opus) with claude 9% and codex 0% -> Err(cross_family_unavailable).
+        // (3) requested already cross-family (claude/opus) with claude 1% and codex 0% -> Err(cross_family_unavailable).
         let snap3 = short_snapshot(&[
             ("agy", "/root/.agy-accounts/a", agy_window(json!(95.0))),
             ("agy", "/root/.agy-accounts/b", agy_window(json!(95.0))),
             (
                 "claude",
                 "/root/.claude",
-                json!({"window": "five_hour", "remaining_percent": 9.0}),
+                json!({"window": "five_hour", "remaining_percent": 1.0}),
             ),
             ("codex", "/root/.codex-template", codex_window(json!(0.0))),
         ]);
@@ -3963,7 +3963,7 @@ mod tests {
         let cfg = config(&policy).unwrap().unwrap();
         let pool = |name: &str, pct: f64| json!({"pool": name, "window": "5h", "remaining_percent": pct, "disabled": false});
         let snapshot = json!({"accounts": [
-            {"runtime": "agy", "account": "/root/.agy-accounts/a", "windows": [pool("Gemini Models", 3.0), pool("Claude and GPT models", 93.0)]},
+            {"runtime": "agy", "account": "/root/.agy-accounts/a", "windows": [pool("Gemini Models", 1.0), pool("Claude and GPT models", 93.0)]},
             {"runtime": "claude", "account": "/root/.claude", "windows": [{"window": "five_hour", "remaining_percent": 41.0}]},
             {"runtime": "codex", "account": "/root/.codex-template", "windows": [{"pool": "codex", "window": "primary", "remaining_percent": 0.0}]}
         ]});
@@ -3995,7 +3995,7 @@ mod tests {
         .unwrap();
         let cfg = config(&policy).unwrap().unwrap();
         let snapshot = json!({"accounts": [
-            {"runtime": "agy", "account": "/root/.agy-accounts/a", "windows": [{"pool": "Gemini Models", "window": "5h", "remaining_percent": 12.0, "disabled": false}]},
+            {"runtime": "agy", "account": "/root/.agy-accounts/a", "windows": [{"pool": "Gemini Models", "window": "5h", "remaining_percent": 1.2, "disabled": false}]},
             {"runtime": "claude", "account": "/root/.claude", "windows": [{"window": "five_hour", "remaining_percent": 60.0}]},
             {"runtime": "codex", "account": "/root/.codex-template", "windows": [{"pool": "codex", "window": "primary", "remaining_percent": 0.0}]}
         ]});
@@ -4575,19 +4575,20 @@ mod tests {
         };
         let pool = |name: &str, pct: f64| json!({"pool": name, "window": "weekly", "remaining_percent": pct, "disabled": false});
         let snapshot = json!({"accounts": [
-            {"runtime": "claude", "account": "/root/.claude", "windows": [{"window": "seven_day", "remaining_percent": 9.0}]},
-            {"runtime": "codex", "account": "/root/.codex-template", "windows": [{"pool": "codex", "window": "primary", "remaining_percent": 14.0}]},
-            {"runtime": "agy", "account": "/root/.agy-accounts/a", "windows": [pool("Gemini Models", 77.0), pool("Claude and GPT models", 10.0)]},
+            {"runtime": "claude", "account": "/root/.claude", "windows": [{"window": "seven_day", "remaining_percent": 1.0}]},
+            {"runtime": "codex", "account": "/root/.codex-template", "windows": [{"pool": "codex", "window": "primary", "remaining_percent": 1.4}]},
+            {"runtime": "agy", "account": "/root/.agy-accounts/a", "windows": [pool("Gemini Models", 77.0), pool("Claude and GPT models", 1.0)]},
             {"runtime": "agy", "account": "/root/.agy-accounts/b", "windows": [pool("Gemini Models", 98.0), pool("Claude and GPT models", 100.0)]}
         ]});
 
-        // 1. Google implementer (`agy/gemini-*`) with claude=9% and codex=14% selects `agy/claude-opus-5-5-high` (`anthropic`) on healthy Account B (`100%`), single account for bare `agy` runtime.
+        // 1. Google implementer (`agy/gemini-*`) with claude=1.0% and codex=1.4% (< 2%) selects `agy/claude-opus-5-5-high` (`anthropic`) on healthy Account B (`100%`), single account for bare `agy` runtime.
         let cfg = config(&policy).unwrap().unwrap();
+        assert_eq!(cfg.min_remaining_percent, 2.0);
         assert!(agy_authors_pure_google(&policy, &cfg));
         let snapshot_both_agy_healthy = json!({"accounts": [
-            {"runtime": "claude", "account": "/root/.claude", "windows": [{"window": "seven_day", "remaining_percent": 9.0}]},
-            {"runtime": "codex", "account": "/root/.codex-template", "windows": [{"pool": "codex", "window": "primary", "remaining_percent": 14.0}]},
-            {"runtime": "agy", "account": "/root/.agy-accounts/a", "windows": [pool("Gemini Models", 77.0), pool("Claude and GPT models", 16.35)]},
+            {"runtime": "claude", "account": "/root/.claude", "windows": [{"window": "seven_day", "remaining_percent": 1.0}]},
+            {"runtime": "codex", "account": "/root/.codex-template", "windows": [{"pool": "codex", "window": "primary", "remaining_percent": 1.4}]},
+            {"runtime": "agy", "account": "/root/.agy-accounts/a", "windows": [pool("Gemini Models", 77.0), pool("Claude and GPT models", 8.5)]},
             {"runtime": "agy", "account": "/root/.agy-accounts/b", "windows": [pool("Gemini Models", 98.0), pool("Claude and GPT models", 100.0)]}
         ]});
         let avoid_google = Avoid {
@@ -4618,12 +4619,12 @@ mod tests {
             assert_eq!(live.route.accounts, vec![expected_acct]);
         }
 
-        // 2. Anthropic implementer (`claude/opus`) refuses `agy/claude-opus-5-5-high` (`anthropic == anthropic`); with codex=14% and agy Gemini short, fails closed `cross_family_unavailable`.
+        // 2. Anthropic implementer (`claude/opus`) refuses `agy/claude-opus-5-5-high` (`anthropic == anthropic`); with codex=1.4% and agy Gemini short (0.5% < 2%), fails closed `cross_family_unavailable`.
         let snapshot_gemini_short = json!({"accounts": [
-            {"runtime": "claude", "account": "/root/.claude", "windows": [{"window": "seven_day", "remaining_percent": 9.0}]},
-            {"runtime": "codex", "account": "/root/.codex-template", "windows": [{"pool": "codex", "window": "primary", "remaining_percent": 14.0}]},
-            {"runtime": "agy", "account": "/root/.agy-accounts/a", "windows": [pool("Gemini Models", 5.0), pool("Claude and GPT models", 100.0)]},
-            {"runtime": "agy", "account": "/root/.agy-accounts/b", "windows": [pool("Gemini Models", 5.0), pool("Claude and GPT models", 100.0)]}
+            {"runtime": "claude", "account": "/root/.claude", "windows": [{"window": "seven_day", "remaining_percent": 1.0}]},
+            {"runtime": "codex", "account": "/root/.codex-template", "windows": [{"pool": "codex", "window": "primary", "remaining_percent": 1.4}]},
+            {"runtime": "agy", "account": "/root/.agy-accounts/a", "windows": [pool("Gemini Models", 0.5), pool("Claude and GPT models", 100.0)]},
+            {"runtime": "agy", "account": "/root/.agy-accounts/b", "windows": [pool("Gemini Models", 0.5), pool("Claude and GPT models", 100.0)]}
         ]});
         let avoid_anthropic = Avoid {
             runtimes: &["claude".to_owned()],
