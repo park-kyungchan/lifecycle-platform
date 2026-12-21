@@ -3139,7 +3139,7 @@ fn d6_dead_rollback_at_neither_refuses() {
     ) = (json!("rollback"), json!(c(0)), json!(c(2)));
     let (v, _) = w.run();
     let close = &w.applies("close_install")[0];
-    assert_eq!(close["request_id"], format!("ap.{}.rb1.close", c(0)));
+    assert_eq!(close["request_id"], "act-dead.close");
     assert_eq!(
         close["parameters"],
         json!({"install": id, "outcome": "not_started", "to": c(2), "code": "dead_call"}),

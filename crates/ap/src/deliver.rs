@@ -864,7 +864,10 @@ fn close(s: &mut impl System, c: &mut Call, request: &str, mut p: Value, h: Hand
 fn dead(s: &mut impl System, c: &mut Call, a: &Value) -> Step<bool> {
     let f = |k: &str| prop(a, k);
     let (commit, from, kind) = (f("commit"), f("from"), f("kind"));
-    let request = request_id(&kind, &commit, field(a, "attempt"));
+    let request = match a["id"]["native_key"].as_str().filter(|k| !k.is_empty()) {
+        Some(key) => key.to_owned(),
+        None => request_id(&kind, &commit, field(a, "attempt")),
+    };
     let running = || No("attempt_running", json!({"install": a["id"]}));
     let file = version(s, c).filter(|v| (*v == from || *v == commit) && tree_at(s, c, v));
     let mut p = json!({"install": a["id"], "to": file});
@@ -1248,12 +1251,11 @@ fn installer(s: &mut impl System, c: &mut Call, name: &str, words: &[&str]) -> R
         backup_sha256,
     }
 }
-/// Atomically write `<state>/deploy-state.json` (mode 0600, temp + fsync + rename + parent dir fsync).
-fn write_deploy_state(state_dir: &str, marker: &Value) -> std::io::Result<()> {
+/// Atomically write raw bytes to `<state>/deploy-state.json` (mode 0600, temp + fsync + rename +
+/// parent dir fsync).
+fn write_deploy_state_bytes(state_dir: &str, bytes: &[u8]) -> std::io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     let path = Path::new(state_dir).join(DEPLOY_STATE);
-    let mut bytes = serde_json::to_vec_pretty(marker).map_err(std::io::Error::other)?;
-    bytes.push(b'\n');
     let nanos = SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
@@ -1284,7 +1286,7 @@ fn write_deploy_state(state_dir: &str, marker: &Value) -> std::io::Result<()> {
         )
     })?;
     let res = (|| {
-        f.write_all(&bytes)?;
+        f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
         std::fs::rename(&tmp, &path)?;
@@ -1295,6 +1297,43 @@ fn write_deploy_state(state_dir: &str, marker: &Value) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
     }
     res
+}
+
+/// Atomically write `<state>/deploy-state.json` (mode 0600, temp + fsync + rename + parent dir fsync).
+fn write_deploy_state(state_dir: &str, marker: &Value) -> std::io::Result<()> {
+    let mut bytes = serde_json::to_vec_pretty(marker).map_err(std::io::Error::other)?;
+    bytes.push(b'\n');
+    write_deploy_state_bytes(state_dir, &bytes)
+}
+
+/// Ensure `<state>/deploy-state.json` and its parent directory are fsynced before closing the store.
+fn fsync_deploy_state_and_dir(state_dir: &str) -> std::io::Result<()> {
+    let path = Path::new(state_dir).join(DEPLOY_STATE);
+    File::open(&path)?.sync_all()?;
+    File::open(state_dir)?.sync_all()?;
+    Ok(())
+}
+
+/// If writing `staging` failed (e.g. rename succeeded and parent dir fsync failed), restore the
+/// prior marker bytes or remove the newly-written un-fsynced `staging` marker for `install_key`
+/// before closing `not_started`. Returns `Err` if cleanup cannot complete or the marker is unreadable.
+fn cleanup_failed_staging_marker(
+    state_dir: &str,
+    install_key: &str,
+    prior_bytes: Option<&[u8]>,
+) -> std::io::Result<()> {
+    match read_deploy_state(state_dir) {
+        Ok(Some(m)) if m["state"] == "staging" && m["install_id"].as_str() == Some(install_key) => {
+            match prior_bytes {
+                Some(bytes) => write_deploy_state_bytes(state_dir, bytes),
+                None => remove_deploy_state(state_dir),
+            }
+        }
+        Ok(_) => Ok(()),
+        Err(()) => Err(std::io::Error::other(
+            "deploy-state unreadable after staging write failure",
+        )),
+    }
 }
 
 /// Read and validate `<state>/deploy-state.json` (schema == 1, string native `install_id`, known state).
@@ -1448,28 +1487,98 @@ const CONTENT_BUNDLE_SUFFIXES: [&str; 9] = [
     ".symlinks.sha256",
 ];
 
-fn remove_content_bundle(tarball: &str) {
+const ROLLBACK_PATH_KEYS: [&str; 4] = [
+    "rollback_content",
+    "rollback_binary",
+    "content_backup_path",
+    "ap_backup_path",
+];
+
+fn path_in_set(keep: &HashSet<String>, path: &str) -> bool {
+    let target = Path::new(path);
+    keep.contains(path)
+        || keep
+            .iter()
+            .any(|k| Path::new(k).components().eq(target.components()))
+}
+
+fn collect_referenced_rollback_paths(
+    s: &mut impl System,
+    c: &Call,
+    marker: Option<&Value>,
+) -> Step<HashSet<String>> {
+    let mut set = HashSet::new();
+    if let Some(m) = marker {
+        for k in ROLLBACK_PATH_KEYS {
+            if let Some(p) = opt_str(m, k) {
+                set.insert(p.to_owned());
+            }
+        }
+    }
+    let (all, _) = search(
+        s,
+        c,
+        "install",
+        &[("target", id("installed_artifact", TARGET))],
+    )?;
+    for obj in all {
+        for k in ROLLBACK_PATH_KEYS {
+            let p = prop(&obj, k);
+            if !p.is_empty() {
+                set.insert(p);
+            }
+        }
+    }
+    Ok(set)
+}
+
+fn remove_file_checked(path: &Path) -> Result<(), (String, String)> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err((path.to_string_lossy().into_owned(), e.to_string())),
+    }
+}
+
+fn remove_dir_all_checked(path: &Path) -> Result<(), (String, String)> {
+    match std::fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err((path.to_string_lossy().into_owned(), e.to_string())),
+    }
+}
+
+fn remove_content_bundle(tarball: &str) -> Vec<(String, String)> {
+    let mut errors = Vec::new();
     for suffix in CONTENT_BUNDLE_SUFFIXES {
-        let _ = std::fs::remove_file(format!("{tarball}{suffix}"));
+        let p = format!("{tarball}{suffix}");
+        if let Err(err) = remove_file_checked(Path::new(&p)) {
+            errors.push(err);
+        }
     }
+    errors
 }
 
-fn clean_orphan_tarballs_since(bk: &str, since: &str) {
+fn clean_orphan_tarballs_since(
+    bk: &str,
+    since: &str,
+    keep: &HashSet<String>,
+) -> Vec<(String, String)> {
+    let mut errors = Vec::new();
     for tb in tarballs(bk, since) {
-        remove_content_bundle(&tb);
+        if path_in_set(keep, &tb) {
+            continue;
+        }
+        errors.extend(remove_content_bundle(&tb));
     }
+    errors
 }
 
-/// Window 1 cleanup: remove orphan backup temp files/dirs and (when `clean_tarballs` is true)
-/// incomplete content backup bundles left before `deploy-state.json` was written (never touching
-/// bundles referenced by `keep`).
-fn clean_orphan_backups(c: &Call, keep: &[&str], clean_tarballs: bool) {
+fn has_orphan_backup_candidates(c: &Call, clean_tarballs: bool) -> bool {
     if let Ok(entries) = std::fs::read_dir(&c.backup) {
         for e in entries.flatten() {
-            let name = e.file_name();
-            let s = name.to_string_lossy();
-            if s.starts_with(".ap.backup.") {
-                let _ = std::fs::remove_file(e.path());
+            if e.file_name().to_string_lossy().starts_with(".ap.backup.") {
+                return true;
             }
         }
     }
@@ -1478,22 +1587,145 @@ fn clean_orphan_backups(c: &Call, keep: &[&str], clean_tarballs: bool) {
             let name = e.file_name();
             let s = name.to_string_lossy();
             if s.starts_with(".meta-") {
-                let _ = std::fs::remove_dir_all(e.path());
+                return true;
+            }
+            if clean_tarballs && s.starts_with("agents-before-") && s.ends_with(".tar") {
+                let full = format!("{}/{s}", c.bk);
+                let sha_ok = Path::new(&format!("{full}.sha256")).is_file();
+                let paths_ok = Path::new(&format!("{full}.paths")).is_file();
+                if !sha_ok || !paths_ok {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Window 1 cleanup: remove orphan backup temp files/dirs and (when `clean_tarballs` is true)
+/// incomplete content backup bundles left before `deploy-state.json` was written (never touching
+/// backups/bundles referenced by `keep`). Returns any deletion failures instead of ignoring them.
+fn clean_orphan_backups(
+    c: &Call,
+    keep: &HashSet<String>,
+    clean_tarballs: bool,
+) -> Vec<(String, String)> {
+    let mut errors = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&c.backup) {
+        for e in entries.flatten() {
+            let name = e.file_name();
+            let s = name.to_string_lossy();
+            if s.starts_with(".ap.backup.") {
+                let full = format!("{}/{s}", c.backup);
+                if path_in_set(keep, &full) {
+                    continue;
+                }
+                if let Err(err) = remove_file_checked(&e.path()) {
+                    errors.push(err);
+                }
+            }
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(&c.bk) {
+        for e in entries.flatten() {
+            let name = e.file_name();
+            let s = name.to_string_lossy();
+            if s.starts_with(".meta-") {
+                if let Err(err) = remove_dir_all_checked(&e.path()) {
+                    errors.push(err);
+                }
                 continue;
             }
             if clean_tarballs && s.starts_with("agents-before-") && s.ends_with(".tar") {
                 let full = format!("{}/{s}", c.bk);
-                if keep.iter().any(|k| *k == full) {
+                if path_in_set(keep, &full) {
                     continue;
                 }
                 let sha_ok = Path::new(&format!("{full}.sha256")).is_file();
                 let paths_ok = Path::new(&format!("{full}.paths")).is_file();
                 if !sha_ok || !paths_ok {
-                    remove_content_bundle(&full);
+                    errors.extend(remove_content_bundle(&full));
                 }
             }
         }
     }
+    errors
+}
+
+fn clean_orphan_backups_checked(
+    s: &mut impl System,
+    c: &Call,
+    marker: Option<&Value>,
+    clean_tarballs: bool,
+) -> Step<()> {
+    if !has_orphan_backup_candidates(c, clean_tarballs) {
+        return Ok(());
+    }
+    let keep = collect_referenced_rollback_paths(s, c, marker)?;
+    let errors = clean_orphan_backups(c, &keep, clean_tarballs);
+    if !errors.is_empty() {
+        return Err(No("orphan_cleanup_failed", json!({"errors": errors})));
+    }
+    Ok(())
+}
+
+/// Window 1 pre-staging cleanup for a `running` local forward attempt sitting at `from`
+/// (with no `staging` marker for that attempt): cleans orphan backups/tarballs created since
+/// `started_at` (never touching paths referenced by `marker` or any store `install` record),
+/// propagates any deletion errors, and closes the dead attempt with `<native_key>.close`.
+fn reconcile_w1_pre_staging(
+    s: &mut impl System,
+    c: &mut Call,
+    marker: Option<&Value>,
+    running: &[Value],
+    exclude_key: Option<&str>,
+) -> Step<Option<Value>> {
+    if c.r.get("rollback").is_some() {
+        return Ok(None);
+    }
+    let Some(a) = running
+        .iter()
+        .filter(|a| {
+            is_local_host(a)
+                && prop(a, "kind") == "forward"
+                && exclude_key.is_none_or(|k| a["id"]["native_key"].as_str() != Some(k))
+        })
+        .max_by_key(|a| prop(a, "started_at"))
+    else {
+        return Ok(None);
+    };
+    let from = prop(a, "from");
+    let commit = prop(a, "commit");
+    let started = prop(a, "started_at");
+    let file = version(s, c);
+    if from.is_empty() || from == commit || !pair_at(s, c, &file, &from) {
+        return Ok(None);
+    }
+    let has_since = !started.is_empty() && !tarballs(&c.bk, &started).is_empty();
+    if has_since || has_orphan_backup_candidates(c, true) {
+        let keep = collect_referenced_rollback_paths(s, c, marker)?;
+        let mut errors = clean_orphan_backups(c, &keep, true);
+        if !started.is_empty() {
+            errors.extend(clean_orphan_tarballs_since(&c.bk, &started, &keep));
+        }
+        if !errors.is_empty() {
+            return Err(No("orphan_cleanup_failed", json!({"errors": errors})));
+        }
+    }
+    let req = match a["id"]["native_key"].as_str().filter(|k| !k.is_empty()) {
+        Some(key) => key.to_owned(),
+        None => request_id(&prop(a, "kind"), &commit, field(a, "attempt")),
+    };
+    let p = json!({
+        "install": a["id"],
+        "outcome": "not_started",
+        "to": from,
+        "code": "dead_call",
+    });
+    apply(s, c, "close_install", format!("{req}.close"), p)
+        .map_err(|_| No("attempt_running", json!({"install": a["id"]})))?;
+    c.rec["closed"] = json!({"install": a["id"], "outcome": "not_started"});
+    Ok(Some(a["id"].clone()))
 }
 
 /// Reconcile `<state>/deploy-state.json` across all 5 crash windows before any mutation:
@@ -1516,38 +1748,8 @@ fn reconcile_deploy_state(
         Ok(None) => {
             let clean_tarballs =
                 c.r.get("rollback").is_none() && !running.iter().any(is_local_host);
-            clean_orphan_backups(c, &[], clean_tarballs);
-            if c.r.get("rollback").is_none()
-                && let Some(a) = running
-                    .iter()
-                    .filter(|a| is_local_host(a) && prop(a, "kind") == "forward")
-                    .max_by_key(|a| prop(a, "started_at"))
-            {
-                let from = prop(a, "from");
-                let commit = prop(a, "commit");
-                let started = prop(a, "started_at");
-                let file = version(s, c);
-                if !from.is_empty() && from != commit && pair_at(s, c, &file, &from) {
-                    if !started.is_empty() {
-                        clean_orphan_tarballs_since(&c.bk, &started);
-                    }
-                    let req = match a["id"]["native_key"].as_str().filter(|k| !k.is_empty()) {
-                        Some(key) => key.to_owned(),
-                        None => request_id(&prop(a, "kind"), &commit, field(a, "attempt")),
-                    };
-                    let p = json!({
-                        "install": a["id"],
-                        "outcome": "not_started",
-                        "to": from,
-                        "code": "dead_call",
-                    });
-                    apply(s, c, "close_install", format!("{req}.close"), p)
-                        .map_err(|_| No("attempt_running", json!({"install": a["id"]})))?;
-                    c.rec["closed"] = json!({"install": a["id"], "outcome": "not_started"});
-                    return Ok(Some(a["id"].clone()));
-                }
-            }
-            return Ok(None);
+            clean_orphan_backups_checked(s, c, None, clean_tarballs)?;
+            return reconcile_w1_pre_staging(s, c, None, running, None);
         }
         Err(()) => {
             let path = Path::new(&c.state).join(DEPLOY_STATE);
@@ -1575,9 +1777,8 @@ fn reconcile_deploy_state(
     let rb_bin_rec = opt_str(&marker, "rollback_binary")
         .map(str::to_owned)
         .or_else(|| ap_bk.clone());
-    let rb_cnt_rec = opt_str(&marker, "rollback_content")
-        .map(str::to_owned)
-        .or_else(|| cnt_bk.clone());
+    // Never blindly adopt `content_backup_path` as `rollback_content` without rollback-check.
+    let rb_cnt_rec = opt_str(&marker, "rollback_content").map(str::to_owned);
 
     let matched = running
         .iter()
@@ -1608,6 +1809,12 @@ fn reconcile_deploy_state(
     match state {
         "rollback_failed" => {
             if matched.is_some() {
+                if fsync_deploy_state_and_dir(&c.state).is_err() {
+                    return Err(No(
+                        "fsync_failed",
+                        json!({"stage": "reconcile_rollback_failed"}),
+                    ));
+                }
                 let _ = send_close(
                     s,
                     c,
@@ -1626,7 +1833,18 @@ fn reconcile_deploy_state(
         "staging" => {
             let file = version(s, c);
             if pair_at(s, c, &file, &target) {
-                // W3a: staging & pair_at(&target) -> fsync swapped artifacts -> committed, 0 rollback.
+                // W3a: verify store install_id is still running before transitioning staging -> committed.
+                if matched.is_none() {
+                    return Err(No(
+                        "deploy_state_unreadable",
+                        json!({
+                            "path": Path::new(&c.state).join(DEPLOY_STATE).to_string_lossy(),
+                            "install": install_oid,
+                            "why": "install_not_running",
+                        }),
+                    ));
+                }
+                // staging & pair_at(&target) -> fsync swapped artifacts -> committed, 0 rollback.
                 if fsync_pair_artifacts(s, c, &target).is_err() {
                     return Err(No("fsync_failed", json!({"stage": "reconcile_committed"})));
                 }
@@ -1641,12 +1859,13 @@ fn reconcile_deploy_state(
                     .filter(|p| verify_content_backup(s, c, &from, p, cnt_sha.as_deref()))
                     .map(str::to_owned)
                     .or_else(|| {
-                        // Also respect tarballs invalidated before close; do not invent a bad handle.
-                        rb_cnt_rec.clone().filter(|p| {
-                            s.read(p).is_ok()
-                                && Path::new(&format!("{p}.sha256")).is_file()
-                                && Path::new(&format!("{p}.paths")).is_file()
-                        })
+                        rb_cnt_rec
+                            .as_deref()
+                            .filter(|p| {
+                                cnt_bk.as_deref() != Some(*p)
+                                    && verify_content_backup(s, c, &from, p, None)
+                            })
+                            .map(str::to_owned)
                     });
                 ds["state"] = json!("committed");
                 ds["rollback_binary"] = json!(bin_h);
@@ -1657,13 +1876,10 @@ fn reconcile_deploy_state(
                         json!({"stage": "reconcile_committed"}),
                     ));
                 }
-                if matched.is_some() {
-                    send_close(s, c, "installed", &target, Value::Null, (&bin_h, &cnt_h))
-                        .map_err(|_| No("attempt_running", json!({"install": install_oid})))?;
-                    c.rec["closed"] = json!({"install": install_oid, "outcome": "installed"});
-                    return Ok(Some(install_oid));
-                }
-                Ok(None)
+                send_close(s, c, "installed", &target, Value::Null, (&bin_h, &cnt_h))
+                    .map_err(|_| No("attempt_running", json!({"install": install_oid})))?;
+                c.rec["closed"] = json!({"install": install_oid, "outcome": "installed"});
+                Ok(Some(install_oid))
             } else {
                 // W2 -> W4: staging & !pair_at(&target) -> verify bundle & unconditionally restore content + binary.
                 if manifest(s, c, &target).is_none() && manifest(s, c, &from).is_none() {
@@ -1699,7 +1915,15 @@ fn reconcile_deploy_state(
                 };
                 let after_file = version(s, c);
                 let out_bin = valid_bin.or(rb_bin_rec);
-                let out_cnt = valid_cnt.or(rb_cnt_rec);
+                let out_cnt = valid_cnt.or_else(|| {
+                    rb_cnt_rec
+                        .as_deref()
+                        .filter(|p| {
+                            cnt_bk.as_deref() != Some(*p)
+                                && verify_content_backup(s, c, &from, p, None)
+                        })
+                        .map(str::to_owned)
+                });
                 if content_rb_ok && bin_rb_ok && pair_at(s, c, &after_file, &from) {
                     if fsync_pair_artifacts(s, c, &from).is_err() {
                         return Err(No(
@@ -1760,16 +1984,9 @@ fn reconcile_deploy_state(
             }
         }
         "committed" | "rolled_back" => {
-            let mut keep = vec![];
-            if let Some(p) = &cnt_bk {
-                keep.push(p.as_str());
-            }
-            if let Some(p) = &rb_cnt_rec {
-                keep.push(p.as_str());
-            }
             let clean_tarballs =
                 c.r.get("rollback").is_none() && !running.iter().any(is_local_host);
-            clean_orphan_backups(c, &keep, clean_tarballs);
+            clean_orphan_backups_checked(s, c, Some(&marker), clean_tarballs)?;
             let file = version(s, c);
             // W5b: old marker-unaware ap moved host to commit C (C != from && C != target).
             if let Some(cur) = file.as_deref()
@@ -1799,10 +2016,21 @@ fn reconcile_deploy_state(
                         json!({"stage": "reconcile_stale_marker"}),
                     ));
                 }
-                return Ok(matched.map(|_| install_oid));
+                if matched.is_some() {
+                    return Ok(Some(install_oid));
+                }
+                return reconcile_w1_pre_staging(s, c, Some(&marker), running, Some(&install_key));
             }
             if matched.is_some() {
-                // W3b: terminal marker with store install_id still running -> idempotent close_install.
+                // W3b: terminal marker with store install_id still running -> ensure marker and
+                // parent dir are durable (recovering a rename-ok/dir-fsync-failed write) before
+                // idempotent close_install.
+                if fsync_deploy_state_and_dir(&c.state).is_err() {
+                    return Err(No(
+                        "fsync_failed",
+                        json!({"stage": "reconcile_terminal_marker"}),
+                    ));
+                }
                 let (outcome, to) = if state == "committed" {
                     ("installed", target.as_str())
                 } else {
@@ -1845,7 +2073,10 @@ fn reconcile_deploy_state(
                     }
                 }
             }
-            Ok(None)
+            // W1 with an older terminal marker A->B: a running B->C install that crashed pre-staging
+            // while pair_at(&from) holds must still clean orphan backups/tarballs (preserving A->B's
+            // and all store-referenced handles) and close with `<native_key>.close`.
+            reconcile_w1_pre_staging(s, c, Some(&marker), running, Some(&install_key))
         }
         _ => {
             let path = Path::new(&c.state).join(DEPLOY_STATE);
@@ -2415,6 +2646,16 @@ fn deliver_pair(
     }
 
     //    (b) Write deploy-state.json (state: "staging") atomically (mode 0600).
+    let prior_marker_bytes = match std::fs::read(Path::new(&c.state).join(DEPLOY_STATE)) {
+        Ok(b) => Some(b),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => {
+            return Err(No(
+                "deploy_state_unreadable",
+                json!({"path": Path::new(&c.state).join(DEPLOY_STATE).to_string_lossy()}),
+            ));
+        }
+    };
     let mut ds = json!({
         "schema": 1,
         "install_id": request,
@@ -2430,6 +2671,10 @@ fn deliver_pair(
         "content_backup_sha256": content_backup_sha256,
     });
     if write_deploy_state(&c.state, &ds).is_err() {
+        if cleanup_failed_staging_marker(&c.state, &request, prior_marker_bytes.as_deref()).is_err()
+        {
+            return Err(No("deploy_state_write_failed", json!({"stage": "staging"})));
+        }
         let p = json!({
             "install": install_id,
             "outcome": "not_started",
@@ -2469,6 +2714,15 @@ fn deliver_pair(
     let (outcome, to) = if pair_at(s, c, &file, &tip) {
         // Activate/verify PG DDL before marking committed and closing installed.
         if let Err(e) = pg_ddl_step(s, c, PgDdlStage::Activate) {
+            ds["state"] = json!("rollback_failed");
+            ds["rollback_binary"] = json!(h.0);
+            ds["rollback_content"] = json!(h.1);
+            if write_deploy_state(&c.state, &ds).is_err() {
+                return Err(No(
+                    "deploy_state_write_failed",
+                    json!({"stage": "pg_ddl_activate_failed"}),
+                ));
+            }
             let p =
                 json!({"install": c.rec["install"], "outcome": "failed", "to": tip, "code": e.0});
             close(s, c, &request, p, h);
@@ -9404,5 +9658,64 @@ mod pg_ddl_tests {
             mixed_verdicts["pc_stage"],
             ("failed", "spoke_state_unwritable".to_owned())
         );
+    }
+
+    #[test]
+    fn r2_cleanup_failed_staging_marker_restores_or_removes_and_fails_closed() {
+        let dir = std::env::temp_dir().join(format!(
+            "ap-r2-staging-cleanup-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = dir.to_str().unwrap();
+        let path = dir.join(DEPLOY_STATE);
+        let c0 = format!("{:040x}", 0);
+        let c1 = format!("{:040x}", 1);
+        let c2 = format!("{:040x}", 2);
+
+        // 1. Prior marker absent, new un-fsynced staging marker for install_key -> removed.
+        let staging = json!({
+            "schema": 1,
+            "install_id": "act-new",
+            "state": "staging",
+            "from_commit": c1,
+            "target_commit": c2,
+        });
+        write_deploy_state(state, &staging).unwrap();
+        cleanup_failed_staging_marker(state, "act-new", None).unwrap();
+        assert!(!path.exists());
+
+        // 2. Prior terminal marker present, new un-fsynced staging marker for install_key -> restored verbatim.
+        let prior = format!(
+            "{{\"schema\":1,\"install_id\":\"act-old\",\"state\":\"committed\",\"from_commit\":\"{c0}\",\"target_commit\":\"{c1}\"}}\n"
+        );
+        write_deploy_state(state, &staging).unwrap();
+        cleanup_failed_staging_marker(state, "act-new", Some(prior.as_bytes())).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), prior);
+        fsync_deploy_state_and_dir(state).unwrap();
+
+        // 3. Staging marker belonging to a different install_id is left untouched.
+        write_deploy_state(state, &staging).unwrap();
+        cleanup_failed_staging_marker(state, "act-other", None).unwrap();
+        assert_eq!(
+            read_deploy_state(state).unwrap().unwrap()["install_id"],
+            "act-new"
+        );
+
+        // 4. Unreadable marker path (directory) fails closed so caller leaves store running;
+        //    non-fsyncable symlink to /dev/null makes fsync_deploy_state_and_dir fail with EINVAL.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(cleanup_failed_staging_marker(state, "act-new", None).is_err());
+        std::fs::remove_dir(&path).unwrap();
+        std::os::unix::fs::symlink("/dev/null", &path).unwrap();
+        assert!(fsync_deploy_state_and_dir(state).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

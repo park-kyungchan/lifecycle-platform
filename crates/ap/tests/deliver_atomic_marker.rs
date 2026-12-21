@@ -142,6 +142,8 @@ struct Mock {
     close_fails: bool,
     timer_mode: bool,
     on_ap_hook: Option<Hook>,
+    on_content_backup_hook: Option<Hook>,
+    refuse_rollback_check_for: Option<String>,
 }
 
 impl Mock {
@@ -179,6 +181,8 @@ impl Mock {
             close_fails: false,
             timer_mode: false,
             on_ap_hook: None,
+            on_content_backup_hook: None,
+            refuse_rollback_check_for: None,
         };
         m.write_live_pair(&from);
         let report_path = m.p("report.md");
@@ -281,7 +285,12 @@ impl System for Mock {
     fn call(&mut self, program: &str, a: &[String], body: &Value, _ms: u64) -> Answer {
         if program == "bash" && a.len() == 3 && a[1] == "rollback-check" {
             self.checks.push((a[0].clone(), a[2].clone()));
+            let refused_path = self
+                .refuse_rollback_check_for
+                .as_deref()
+                .is_some_and(|p| p == a[2]);
             let ok = !self.refuse_rollback_check
+                && !refused_path
                 && Path::new(&format!("{}.sha256", a[2])).is_file()
                 && Path::new(&format!("{}.paths", a[2])).is_file();
             return Self::text(ok, "");
@@ -560,6 +569,9 @@ impl System for Mock {
                 } else {
                     s
                 };
+                if let Some(hook) = &self.on_content_backup_hook {
+                    hook(&self.t);
+                }
                 spawn_status(
                     0,
                     &format!("backup={path}\nsha256={printed_sha}\n"),
@@ -1346,4 +1358,430 @@ fn w5_stale_marker_when_host_moved_to_third_commit_closes_and_removes() {
     assert_eq!(m.closes[0]["parameters"]["outcome"], "installed");
     assert_eq!(m.closes[0]["parameters"]["to"], c(1));
     assert_eq!(v["closed"], json!({"install": id, "outcome": "installed"}));
+}
+
+#[test]
+fn r2_1_staging_marker_write_failure_leaves_store_running_and_no_swap() {
+    let mut m = Mock::new("r2-staging-write-fail");
+    // Replace state/deploy-state.json with a directory after content-backup so writing staging
+    // fails with EISDIR and cleanup cannot verify/remove the marker path.
+    m.on_content_backup_hook = Some(Box::new(|t| {
+        fs::create_dir(t.join("state/deploy-state.json")).unwrap();
+    }));
+    let (v, exit) = m.run();
+    let _ = fs::remove_dir(m.marker_path());
+    assert_eq!(exit, 2, "{v}");
+    assert_eq!(v["code"], "deploy_state_unreadable", "{v}");
+    assert_eq!(m.launched, ["ap-backup", "content-backup"]);
+    assert!(
+        m.closes.is_empty(),
+        "must leave store running when staging marker write/cleanup fails"
+    );
+    assert_eq!(
+        m.installs[0]["head"]["fields"]["status"]["value"],
+        "running"
+    );
+}
+
+#[test]
+fn r2_2_pg_ddl_activate_failure_writes_rollback_failed_and_w3a_requires_running() {
+    // 1. Live pg_ddl_step(Activate) failure after pair_at(&tip) writes rollback_failed BEFORE
+    //    closing store failed, so next startup never flips staging -> committed.
+    let mut m = Mock::new("r2-pg-ddl-fail");
+    m.on_ap_hook = Some(Box::new(|t| {
+        fs::write(t.join("ont-state/ont/v2/backend.json"), "{corrupt").unwrap();
+    }));
+    let (v, exit) = m.run();
+    assert_eq!(exit, 4, "{v}");
+    assert_eq!(v["code"], "pg_ddl_failed", "{v}");
+    assert_eq!(m.read_marker().unwrap()["state"], "rollback_failed");
+    assert_eq!(m.closes.len(), 1);
+    assert_eq!(m.closes[0]["parameters"]["outcome"], "failed");
+    assert_eq!(m.closes[0]["parameters"]["code"], "pg_ddl_failed");
+    // Next startup halts on rollback_failed instead of flipping to committed.
+    m.launched.clear();
+    m.on_ap_hook = None;
+    let (v2, exit2) = m.run();
+    assert_eq!(exit2, 4, "{v2}");
+    assert_eq!(v2["code"], "rollback_failed", "{v2}");
+    assert_eq!(m.read_marker().unwrap()["state"], "rollback_failed");
+    assert!(m.launched.is_empty());
+
+    // 2. W3a recovery with staging marker + pair_at(&target) but store install NOT running
+    //    must refuse without flipping staging -> committed.
+    let mut m = Mock::new("r2-w3a-not-running");
+    let (ap_bk, ap_sha) = m.write_ap_backup(&c(0));
+    let (cnt_bk, cnt_sha) = m.write_content_backup(&c(0), "agents-before-20261221T000000Z-20.tar");
+    m.file = Some(c(1));
+    m.tree = Some(c(1));
+    m.bytes = binary_bytes(&c(1));
+    m.write_live_pair(&c(1));
+    let id_key = format!("act-ap.{}.1", c(1));
+    m.installs.push(json!({
+        "id": oid("install", &id_key),
+        "head": {"fields": {
+            "target": {"value": target()},
+            "host": {"value": oid("host", "local")},
+            "kind": {"value": "forward"},
+            "commit": {"value": c(1)},
+            "attempt": {"value": 1},
+            "from": {"value": c(0)},
+            "from_sha256": {"value": ap_sha},
+            "status": {"value": "closed"},
+            "outcome": {"value": "failed"},
+            "started_at": {"value": "2026-12-21T00:00:00Z"},
+        }}
+    }));
+    fs::write(
+        m.marker_path(),
+        json!({
+            "schema": 1,
+            "install_id": id_key,
+            "state": "staging",
+            "from_commit": c(0),
+            "target_commit": c(1),
+            "started_at": "2026-12-21T00:00:00Z",
+            "rollback_binary": ap_bk,
+            "rollback_content": cnt_bk,
+            "ap_backup_path": ap_bk,
+            "ap_backup_sha256": ap_sha,
+            "content_backup_path": cnt_bk,
+            "content_backup_sha256": cnt_sha,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (v, exit) = m.run();
+    assert_eq!(exit, 2, "{v}");
+    assert_eq!(v["code"], "deploy_state_unreadable", "{v}");
+    assert_eq!(v["detail"]["why"], "install_not_running", "{v}");
+    assert_eq!(m.read_marker().unwrap()["state"], "staging");
+    assert!(m.closes.is_empty());
+}
+
+#[test]
+fn r2_3_w1_with_prior_terminal_marker_cleans_orphans_preserves_handles_and_uses_native_key() {
+    let mut m = Mock::new("r2-w1-prior-marker");
+    // Host is currently at B = c(1); deploy-state.json holds committed A->B (c(0)->c(1)).
+    m.file = Some(c(1));
+    m.tree = Some(c(1));
+    m.bytes = binary_bytes(&c(1));
+    m.write_live_pair(&c(1));
+    let (ab_ap_bk, ab_ap_sha) = m.write_ap_backup(&c(0));
+    let (ab_cnt_bk, ab_cnt_sha) =
+        m.write_content_backup(&c(0), "agents-before-20261221T000000Z-1.tar");
+    // Orphan tarball created in B->C's pre-staging crash.
+    let (bc_orphan_tar, _) = m.write_content_backup(&c(1), "agents-before-20261221T000005Z-2.tar");
+
+    let ab_key = format!("act-ap.{}.1", c(1));
+    let bc_key = format!("act-ap.{}.1", c(2));
+    let bc_id = oid("install", &bc_key);
+    m.installs.push(json!({
+        "id": oid("install", &ab_key),
+        "head": {"fields": {
+            "target": {"value": target()},
+            "host": {"value": oid("host", "local")},
+            "kind": {"value": "forward"},
+            "commit": {"value": c(1)},
+            "attempt": {"value": 1},
+            "from": {"value": c(0)},
+            "from_sha256": {"value": ab_ap_sha},
+            "status": {"value": "closed"},
+            "outcome": {"value": "installed"},
+            "rollback_binary": {"value": ab_ap_bk},
+            "rollback_content": {"value": ab_cnt_bk},
+            "started_at": {"value": "2026-12-20T23:59:59Z"},
+        }}
+    }));
+    // Running B->C install with started_at in the EXACT SAME second as A->B's tarball.
+    m.installs.push(json!({
+        "id": bc_id,
+        "head": {"fields": {
+            "target": {"value": target()},
+            "host": {"value": oid("host", "local")},
+            "kind": {"value": "forward"},
+            "commit": {"value": c(2)},
+            "attempt": {"value": 1},
+            "from": {"value": c(1)},
+            "from_sha256": {"value": sha(&binary_bytes(&c(1)))},
+            "status": {"value": "running"},
+            "started_at": {"value": "2026-12-21T00:00:00Z"},
+        }}
+    }));
+    fs::write(
+        m.marker_path(),
+        json!({
+            "schema": 1,
+            "install_id": ab_key,
+            "state": "committed",
+            "from_commit": c(0),
+            "target_commit": c(1),
+            "started_at": "2026-12-20T23:59:59Z",
+            "rollback_binary": ab_ap_bk,
+            "rollback_content": ab_cnt_bk,
+            "ap_backup_path": ab_ap_bk,
+            "ap_backup_sha256": ab_ap_sha,
+            "content_backup_path": ab_cnt_bk,
+            "content_backup_sha256": ab_cnt_sha,
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let (v, exit) = m.run();
+    assert_eq!(exit, 0, "{v}");
+    assert!(
+        Path::new(&ab_cnt_bk).exists(),
+        "A->B referenced tarball created in same second MUST be preserved"
+    );
+    assert!(
+        !Path::new(&bc_orphan_tar).exists(),
+        "B->C orphan tarball MUST be removed"
+    );
+    assert_eq!(m.closes[0]["request_id"], format!("{bc_key}.close"));
+    assert_eq!(m.closes[0]["parameters"]["outcome"], "not_started");
+    assert_eq!(m.closes[0]["parameters"]["to"], c(1));
+    assert_eq!(m.closes[0]["parameters"]["code"], "dead_call");
+    assert_eq!(
+        v["closed"],
+        json!({"install": bc_id, "outcome": "not_started"})
+    );
+}
+
+#[test]
+fn r2_4_safe_orphan_deletion_protects_store_refs_and_propagates_errors() {
+    // 1. No deploy-state.json: closed store install references tarball created in SAME second
+    //    as running install's started_at -> referenced tarball preserved, unreferenced deleted.
+    let mut m = Mock::new("r2-orphan-store-ref");
+    let (ref_tar, _) = m.write_content_backup(&c(0), "agents-before-20261221T000000Z-1.tar");
+    let (orphan_tar, _) = m.write_content_backup(&c(0), "agents-before-20261221T000000Z-2.tar");
+    m.installs.push(json!({
+        "id": oid("install", "act-prev"),
+        "head": {"fields": {
+            "target": {"value": target()},
+            "host": {"value": oid("host", "local")},
+            "kind": {"value": "forward"},
+            "commit": {"value": c(0)},
+            "attempt": {"value": 1},
+            "from": {"value": c(0)},
+            "status": {"value": "closed"},
+            "outcome": {"value": "installed"},
+            "rollback_content": {"value": ref_tar},
+            "started_at": {"value": "2026-12-20T23:59:59Z"},
+        }}
+    }));
+    let run_key = format!("act-ap.{}.1", c(1));
+    m.installs.push(json!({
+        "id": oid("install", &run_key),
+        "head": {"fields": {
+            "target": {"value": target()},
+            "host": {"value": oid("host", "local")},
+            "kind": {"value": "forward"},
+            "commit": {"value": c(1)},
+            "attempt": {"value": 1},
+            "from": {"value": c(0)},
+            "from_sha256": {"value": sha(&binary_bytes(&c(0)))},
+            "status": {"value": "running"},
+            "started_at": {"value": "2026-12-21T00:00:00Z"},
+        }}
+    }));
+    let (v, exit) = m.run();
+    assert_eq!(exit, 0, "{v}");
+    assert!(
+        Path::new(&ref_tar).exists(),
+        "store-referenced tarball must never be deleted even in same second as started_at"
+    );
+    assert!(
+        !Path::new(&orphan_tar).exists(),
+        "unreferenced orphan tarball in same second must be deleted"
+    );
+
+    // 2. Undeletable orphan tarball (directory -> EISDIR even as root) propagates orphan_cleanup_failed.
+    let mut m = Mock::new("r2-orphan-del-err");
+    let bad_orphan =
+        m.t.join("content-backup/agents-before-20261221T000005Z-99.tar");
+    fs::create_dir(&bad_orphan).unwrap();
+    let run_key = format!("act-ap.{}.1", c(1));
+    m.installs.push(json!({
+        "id": oid("install", &run_key),
+        "head": {"fields": {
+            "target": {"value": target()},
+            "host": {"value": oid("host", "local")},
+            "kind": {"value": "forward"},
+            "commit": {"value": c(1)},
+            "attempt": {"value": 1},
+            "from": {"value": c(0)},
+            "from_sha256": {"value": sha(&binary_bytes(&c(0)))},
+            "status": {"value": "running"},
+            "started_at": {"value": "2026-12-21T00:00:00Z"},
+        }}
+    }));
+    let (v, exit) = m.run();
+    assert_eq!(exit, 2, "{v}");
+    assert_eq!(v["code"], "orphan_cleanup_failed", "{v}");
+    assert!(
+        v["detail"]["errors"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()),
+        "deletion error must be recorded: {v}"
+    );
+    assert!(
+        m.closes.is_empty(),
+        "must not close attempt when orphan cleanup failed"
+    );
+}
+
+#[test]
+fn r2_5_strict_rollback_handle_adoption_requires_rollback_check() {
+    // 1. W3a: tarball + .sha256 + .paths exist, rollback-check fails -> rollback_content MUST be null/omitted.
+    let mut m = Mock::new("r2-w3a-no-adopt");
+    let (ap_bk, ap_sha) = m.write_ap_backup(&c(0));
+    let (cnt_bk, cnt_sha) = m.write_content_backup(&c(0), "agents-before-20261221T000000Z-30.tar");
+    m.refuse_rollback_check_for = Some(cnt_bk.clone());
+    m.file = Some(c(1));
+    m.tree = Some(c(1));
+    m.bytes = binary_bytes(&c(1));
+    m.write_live_pair(&c(1));
+    let id_key = format!("act-ap.{}.1", c(1));
+    m.installs.push(json!({
+        "id": oid("install", &id_key),
+        "head": {"fields": {
+            "target": {"value": target()},
+            "host": {"value": oid("host", "local")},
+            "kind": {"value": "forward"},
+            "commit": {"value": c(1)},
+            "attempt": {"value": 1},
+            "from": {"value": c(0)},
+            "from_sha256": {"value": ap_sha},
+            "status": {"value": "running"},
+            "started_at": {"value": "2026-12-21T00:00:00Z"},
+        }}
+    }));
+    fs::write(
+        m.marker_path(),
+        json!({
+            "schema": 1,
+            "install_id": id_key,
+            "state": "staging",
+            "from_commit": c(0),
+            "target_commit": c(1),
+            "started_at": "2026-12-21T00:00:00Z",
+            "rollback_binary": ap_bk,
+            "rollback_content": cnt_bk,
+            "ap_backup_path": ap_bk,
+            "ap_backup_sha256": ap_sha,
+            "content_backup_path": cnt_bk,
+            "content_backup_sha256": cnt_sha,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (v, exit) = m.run();
+    assert_eq!(exit, 0, "{v}");
+    assert!(m.read_marker().unwrap()["rollback_content"].is_null());
+    assert!(
+        m.closes[0]["parameters"].get("rollback_content").is_none(),
+        "must not record rollback_content when rollback-check fails: {:?}",
+        m.closes[0]
+    );
+
+    // 2. W2 -> W4: tarball + .sha256 + .paths exist, rollback-check fails -> rollback_failed with null rollback_content.
+    let mut m = Mock::new("r2-w2-no-adopt");
+    let (ap_bk, ap_sha) = m.write_ap_backup(&c(0));
+    let (cnt_bk, cnt_sha) = m.write_content_backup(&c(0), "agents-before-20261221T000000Z-31.tar");
+    m.refuse_rollback_check_for = Some(cnt_bk.clone());
+    m.tree = None;
+    let id_key = format!("act-ap.{}.1", c(1));
+    m.installs.push(json!({
+        "id": oid("install", &id_key),
+        "head": {"fields": {
+            "target": {"value": target()},
+            "host": {"value": oid("host", "local")},
+            "kind": {"value": "forward"},
+            "commit": {"value": c(1)},
+            "attempt": {"value": 1},
+            "from": {"value": c(0)},
+            "from_sha256": {"value": ap_sha},
+            "status": {"value": "running"},
+            "started_at": {"value": "2026-12-21T00:00:00Z"},
+        }}
+    }));
+    fs::write(
+        m.marker_path(),
+        json!({
+            "schema": 1,
+            "install_id": id_key,
+            "state": "staging",
+            "from_commit": c(0),
+            "target_commit": c(1),
+            "started_at": "2026-12-21T00:00:00Z",
+            "rollback_binary": ap_bk,
+            "rollback_content": cnt_bk,
+            "ap_backup_path": ap_bk,
+            "ap_backup_sha256": ap_sha,
+            "content_backup_path": cnt_bk,
+            "content_backup_sha256": cnt_sha,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (v, exit) = m.run();
+    assert_eq!(exit, 4, "{v}");
+    assert_eq!(v["code"], "rollback_failed", "{v}");
+    assert!(m.read_marker().unwrap()["rollback_content"].is_null());
+    assert_eq!(m.closes[0]["parameters"]["to"], "neither");
+    assert!(
+        m.closes[0]["parameters"].get("rollback_content").is_none(),
+        "must not adopt unverified rollback_content in W2->W4: {:?}",
+        m.closes[0]
+    );
+
+    // 3. W3b: committed marker with rollback_content: null must NOT adopt content_backup_path.
+    let mut m = Mock::new("r2-w3b-no-fallback");
+    let (ap_bk, ap_sha) = m.write_ap_backup(&c(0));
+    let (cnt_bk, cnt_sha) = m.write_content_backup(&c(0), "agents-before-20261221T000000Z-32.tar");
+    m.file = Some(c(1));
+    m.tree = Some(c(1));
+    m.write_live_pair(&c(1));
+    let id_key = format!("act-ap.{}.1", c(1));
+    m.installs.push(json!({
+        "id": oid("install", &id_key),
+        "head": {"fields": {
+            "target": {"value": target()},
+            "host": {"value": oid("host", "local")},
+            "kind": {"value": "forward"},
+            "commit": {"value": c(1)},
+            "attempt": {"value": 1},
+            "from": {"value": c(0)},
+            "from_sha256": {"value": ap_sha},
+            "status": {"value": "running"},
+            "started_at": {"value": "2026-12-21T00:00:00Z"},
+        }}
+    }));
+    fs::write(
+        m.marker_path(),
+        json!({
+            "schema": 1,
+            "install_id": id_key,
+            "state": "committed",
+            "from_commit": c(0),
+            "target_commit": c(1),
+            "started_at": "2026-12-21T00:00:00Z",
+            "rollback_binary": ap_bk,
+            "rollback_content": null,
+            "ap_backup_path": ap_bk,
+            "ap_backup_sha256": ap_sha,
+            "content_backup_path": cnt_bk,
+            "content_backup_sha256": cnt_sha,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (v, exit) = m.run();
+    assert_eq!(exit, 0, "{v}");
+    assert!(
+        m.closes[0]["parameters"].get("rollback_content").is_none(),
+        "W3b must not fall back from null rollback_content to content_backup_path: {:?}",
+        m.closes[0]
+    );
 }
