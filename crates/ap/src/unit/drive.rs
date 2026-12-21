@@ -4130,19 +4130,10 @@ impl Run {
             {
                 self.done.reran_not_started = true;
                 let rerun = args(&["run", "rerun", run_id, "--failed", "--repo", &self.repo]);
-                match crate::gate::call_gh(
-                    s,
-                    &self.policy,
-                    Some(&self.repo),
-                    &rerun,
-                    &Value::Null,
-                    60_000,
-                ) {
-                    Ok(r) if r.success => continue,
-                    Err(f) if f.code == "stage_token_unreadable" => {
-                        return stop("stage_token_unreadable", f.detail);
-                    }
-                    _ => {}
+                if crate::gate::call_gh_host_login(s, &rerun, &Value::Null, 60_000)
+                    .is_ok_and(|r| r.success)
+                {
+                    continue;
                 }
             }
             if end == "check_failed" {
@@ -4159,19 +4150,10 @@ impl Run {
                 };
                 self.done.reran_failed.insert(head.to_owned());
                 let rerun = args(&["run", "rerun", run_id, "--failed", "--repo", &self.repo]);
-                match crate::gate::call_gh(
-                    s,
-                    &self.policy,
-                    Some(&self.repo),
-                    &rerun,
-                    &Value::Null,
-                    60_000,
-                ) {
-                    Ok(r) if r.success => {}
-                    Err(f) if f.code == "stage_token_unreadable" => {
-                        return stop("stage_token_unreadable", f.detail);
-                    }
-                    _ => return Ok(GateEnd::CheckFailed(failed, "unknown")),
+                if !crate::gate::call_gh_host_login(s, &rerun, &Value::Null, 60_000)
+                    .is_ok_and(|r| r.success)
+                {
+                    return Ok(GateEnd::CheckFailed(failed, "unknown"));
                 }
                 rerun_of = Some(failed["name"].as_str().unwrap_or("unknown").to_owned());
                 // The hosting service may still show the failed run for a moment.

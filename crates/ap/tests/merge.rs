@@ -904,6 +904,7 @@ struct Bed<'a> {
     /// `gated` reads as pending.
     check_gate: Option<(u64, u64)>,
     env_role: Option<String>,
+    env_home: Option<String>,
     base_instant: Instant,
     clock: Duration,
     wall_base_secs: u64,
@@ -960,6 +961,7 @@ impl<'a> Bed<'a> {
             land_extra_after_push: None,
             check_gate: None,
             env_role: None,
+            env_home: None,
             base_instant: Instant::now(),
             clock: Duration::ZERO,
             wall_base_secs: 1_796_860_800, // 2026-12-10T00:00:00Z
@@ -1458,7 +1460,9 @@ impl System for Bed<'_> {
             ),
             (
                 "HOME".to_owned(),
-                self.repo.root.to_str().unwrap().to_owned(),
+                self.env_home
+                    .clone()
+                    .unwrap_or_else(|| self.repo.root.to_str().unwrap().to_owned()),
             ),
             (
                 "AP_MERGE_LOCK".to_owned(),
@@ -5139,4 +5143,71 @@ fn merge_github_calls_use_stage_token_env_and_fail_closed() {
     assert_eq!(err.code, "stage_token_unreadable");
     assert_eq!(err.detail, json!({"reason": "read"}));
     assert_eq!(bed.gh_calls.len(), before);
+}
+
+#[test]
+fn r18_rerun_failed_jobs_uses_host_login_config_dir_without_home_or_stage_token() {
+    let repo = BareRepo::new("r18-host-login-rerun");
+    let token = format!("github_pat_{}", "q".repeat(30));
+    let tok_file = repo.root.join("stage.token");
+    fs::write(&tok_file, format!("{token}\n")).unwrap();
+
+    let (mut bed, m, _tip) = rerun_bed(
+        &repo,
+        51,
+        &[
+            vec![rust_run(10, "completed", json!("failure"))],
+            vec![
+                rust_run(10, "completed", json!("failure")),
+                rust_run(11, "completed", json!("success")),
+            ],
+        ],
+    );
+    let mut policy: Value =
+        serde_json::from_str(&fs::read_to_string(&repo.policy).unwrap()).unwrap();
+    policy["units"]["github"] = json!({
+        "stage_tokens": { REPO: tok_file.to_str().unwrap() }
+    });
+    fs::write(&repo.policy, policy.to_string()).unwrap();
+    bed.env_home = Some("/nonexistent-empty-home".to_owned());
+    bed.env_calls.clear();
+
+    let out = bed.run_all().unwrap();
+    assert_eq!(out.exit, 0, "{}", out.value);
+    assert_eq!(bed.store.merges[&m]["outcome"], "landed", "{}", out.value);
+
+    let expected_dir = ap::host::System::home(&bed)
+        .map(|h| h.join(".config/gh").to_string_lossy().into_owned())
+        .unwrap_or_else(|| "/root/.config/gh".to_owned());
+    assert!(!expected_dir.starts_with("/nonexistent-empty-home"));
+
+    let rerun_calls: Vec<_> = bed
+        .env_calls
+        .iter()
+        .filter(|(p, a, _, _)| p == "gh" && a.iter().any(|w| w.contains("/rerun-failed-jobs")))
+        .collect();
+    assert_eq!(rerun_calls.len(), 1, "{rerun_calls:?}");
+    assert_eq!(
+        rerun_calls[0].3,
+        vec![("GH_CONFIG_DIR".to_owned(), expected_dir)]
+    );
+    assert!(
+        !rerun_calls[0].3.iter().any(|(k, _)| k == "GH_TOKEN"),
+        "rerun-failed-jobs must not inject stage_tokens GH_TOKEN: {:?}",
+        rerun_calls[0].3
+    );
+
+    let stage_calls: Vec<_> = bed
+        .env_calls
+        .iter()
+        .filter(|(p, a, _, _)| p == "gh" && !a.iter().any(|w| w.contains("/rerun-failed-jobs")))
+        .collect();
+    assert!(!stage_calls.is_empty());
+    for (_, argv, _, env) in stage_calls {
+        assert_eq!(
+            env,
+            &vec![("GH_TOKEN".to_owned(), token.clone())],
+            "non-rerun gh call must keep stage_tokens GH_TOKEN: {argv:?}"
+        );
+    }
 }

@@ -599,10 +599,10 @@ fn rerun_failed_jobs(
             // No rerun is asked once the time of the check is over: the failure stands.
             return None;
         }
-        let reply = call_gh(
+        let reply = crate::gate::call_gh_host_login(
             s,
-            repository,
             &args(&["api", "--method", "POST", &path]),
+            &Value::Null,
             30_000,
         )
         .ok()?;

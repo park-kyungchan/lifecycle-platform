@@ -12949,3 +12949,90 @@ fn an_unguarded_policy_approved_unit_and_a_plain_unit_write_no_approval_packet()
     assert!(a.get("approval_packet").is_none(), "{a}");
     assert!(!f.actions().contains(&"record_approval_packet".to_owned()));
 }
+
+// spec: specs/ap/unit-run.md#R41
+// spec: specs/ap/unit-run.md#R65
+#[test]
+fn actions_write_reruns_use_host_login_config_dir_without_home_or_stage_token() {
+    let repo = "invented/widgets";
+    let tok = format!("github_pat_{}", "r".repeat(30));
+    let set_empty_home = |f: &mut F| {
+        f.env.retain(|(k, _)| k != "HOME" && k != "GH_CONFIG_DIR");
+        f.env
+            .push(("HOME".into(), "/nonexistent-empty-home".into()));
+    };
+    let check_env = |f: &F, run_id: &str| {
+        let expected_dir = ap::host::System::home(f)
+            .map(|h| h.join(".config/gh").to_string_lossy().into_owned())
+            .unwrap_or_else(|| "/root/.config/gh".to_owned());
+        assert!(!expected_dir.starts_with("/nonexistent-empty-home"));
+
+        let rerun_calls: Vec<_> = f
+            .env_calls
+            .iter()
+            .filter(|(p, a, _, _)| {
+                p == "gh" && a.get(0..2) == Some(&["run".into(), "rerun".into()])
+            })
+            .collect();
+        assert_eq!(rerun_calls.len(), 1, "{rerun_calls:?}");
+        assert_eq!(
+            rerun_calls[0].1,
+            vec!["run", "rerun", run_id, "--failed", "--repo", repo]
+        );
+        assert_eq!(
+            rerun_calls[0].3,
+            vec![("GH_CONFIG_DIR".into(), expected_dir.clone())]
+        );
+        assert!(
+            !rerun_calls[0].3.iter().any(|(k, _)| k == "GH_TOKEN"),
+            "rerun must not inject stage_tokens GH_TOKEN: {:?}",
+            rerun_calls[0].3
+        );
+
+        let stage_calls: Vec<_> = f
+            .env_calls
+            .iter()
+            .filter(|(p, a, _, _)| {
+                p == "gh"
+                    && a.get(0..2) != Some(&["run".into(), "rerun".into()])
+                    && !a
+                        .iter()
+                        .any(|w| w == "--version" || w.contains("/statuses/"))
+            })
+            .collect();
+        assert!(!stage_calls.is_empty());
+        for (_, argv, _, env) in stage_calls {
+            assert_eq!(
+                env,
+                &vec![("GH_TOKEN".into(), tok.clone())],
+                "non-rerun gh call must keep stage_tokens GH_TOKEN: {argv:?}"
+            );
+        }
+    };
+
+    // 1. `check_not_started` resume rerun (`unit/drive.rs`).
+    let mut f = F::new();
+    f.token(&format!("{tok}\n"));
+    set_empty_home(&mut f);
+    f.check = "FAILURE";
+    f.check_run_url = Some(format!("https://github.com/{repo}/actions/runs/555200"));
+    f.check_jobs = Some(json!({"jobs": [{"name": "rust", "conclusion": "failure", "steps": []}]}));
+    f.steps(&["implement", "accept"]);
+    f.stopped("check_not_started");
+    f.check_after_rerun = Some("SUCCESS");
+    let (a, status) = f.ok();
+    assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
+    check_env(&f, "555200");
+
+    // 2. R65 `check_failed` rerun (`unit/drive.rs`).
+    let mut f = F::new();
+    f.token(&format!("{tok}\n"));
+    set_empty_home(&mut f);
+    f.check = "FAILURE";
+    f.check_run_url = Some(format!("https://github.com/{repo}/actions/runs/777200"));
+    f.check_after_rerun = Some("SUCCESS");
+    f.steps(&["implement", "accept"]);
+    let (a, status) = f.ok();
+    assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
+    check_env(&f, "777200");
+}

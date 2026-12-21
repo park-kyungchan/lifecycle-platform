@@ -167,6 +167,35 @@ pub(crate) fn call_gh(
     s.call_env("gh", args, input, ms, &[("GH_TOKEN", &token)])
 }
 
+/// Calls `gh` using the host's `gh` login config directory without depending on `$HOME` and
+/// without injecting `GH_TOKEN` from `units.github.stage_tokens`.
+///
+/// Reserved for `Actions: write` rerun endpoints (`gh run rerun` / `rerun-failed-jobs`) because
+/// fine-grained `stage_tokens` have `Actions: read-only` (`github/README.md`). Resolves
+/// `GH_CONFIG_DIR` from a non-empty `GH_CONFIG_DIR` in `s.environment()`, else
+/// `s.home().join(".config/gh")` (from `/etc/passwd`, independent of `$HOME`), else
+/// `"/root/.config/gh"`.
+pub(crate) fn call_gh_host_login(
+    s: &mut impl System,
+    args: &[String],
+    input: &Value,
+    ms: u64,
+) -> Answer {
+    let gh_config_dir = s
+        .environment()
+        .into_iter()
+        .rev()
+        .find(|(k, _)| k == "GH_CONFIG_DIR")
+        .map(|(_, v)| v)
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| {
+            s.home()
+                .map(|h| h.join(".config/gh").to_string_lossy().into_owned())
+                .unwrap_or_else(|| "/root/.config/gh".to_owned())
+        });
+    s.call_env("gh", args, input, ms, &[("GH_CONFIG_DIR", &gh_config_dir)])
+}
+
 /// A failed reading: `Fatal(cause)` when waiting cannot make it pass, `Transient` when it can,
 /// and `Token(failure)` when `stage_tokens` failed closed.
 enum Unread {
@@ -666,10 +695,11 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{call_gh, workflow_run_id};
+    use super::{call_gh, call_gh_host_login, workflow_run_id};
     use crate::host::{Answer, Reply, System};
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
+    use std::path::PathBuf;
 
     type EnvCall = (String, Vec<String>, Value, Vec<(String, String)>);
 
@@ -678,6 +708,8 @@ mod tests {
         files: BTreeMap<String, Vec<u8>>,
         calls: Vec<EnvCall>,
         reply_stdout: Vec<u8>,
+        env: Vec<(String, String)>,
+        passwd_home: Option<PathBuf>,
     }
     impl System for Fake {
         fn call(&mut self, program: &str, args: &[String], input: &Value, _ms: u64) -> Answer {
@@ -712,6 +744,12 @@ mod tests {
                 bytes: self.reply_stdout.clone(),
                 stdout: self.reply_stdout.clone(),
             })
+        }
+        fn environment(&self) -> Vec<(String, String)> {
+            self.env.clone()
+        }
+        fn home(&self) -> Option<PathBuf> {
+            self.passwd_home.clone()
         }
         fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
             self.files
@@ -831,5 +869,55 @@ mod tests {
         .expect("unmapped delegates");
         assert_eq!(s_unmapped.calls.len(), 1);
         assert!(s_unmapped.calls[0].3.is_empty());
+    }
+
+    #[test]
+    fn call_gh_host_login_resolves_config_dir_without_home() {
+        let argv = vec!["run".into(), "rerun".into(), "42".into(), "--failed".into()];
+
+        // 1. Explicit non-empty GH_CONFIG_DIR wins even when HOME points elsewhere.
+        let mut s_env = Fake {
+            env: vec![
+                ("HOME".into(), "/nonexistent-empty-home".into()),
+                ("GH_CONFIG_DIR".into(), "/custom/gh-config".into()),
+            ],
+            passwd_home: Some(PathBuf::from("/srv/ap")),
+            ..Default::default()
+        };
+        call_gh_host_login(&mut s_env, &argv, &Value::Null, 30_000).expect("explicit config dir");
+        assert_eq!(s_env.calls.len(), 1);
+        assert_eq!(s_env.calls[0].0, "gh");
+        assert_eq!(s_env.calls[0].1, argv);
+        assert_eq!(
+            s_env.calls[0].3,
+            vec![("GH_CONFIG_DIR".into(), "/custom/gh-config".into())]
+        );
+
+        // 2. Empty or absent GH_CONFIG_DIR falls back to System::home() (/.config/gh), ignoring $HOME.
+        let mut s_passwd = Fake {
+            env: vec![
+                ("HOME".into(), "/nonexistent-empty-home".into()),
+                ("GH_CONFIG_DIR".into(), String::new()),
+            ],
+            passwd_home: Some(PathBuf::from("/srv/ap")),
+            ..Default::default()
+        };
+        call_gh_host_login(&mut s_passwd, &argv, &Value::Null, 30_000).expect("passwd home");
+        assert_eq!(
+            s_passwd.calls[0].3,
+            vec![("GH_CONFIG_DIR".into(), "/srv/ap/.config/gh".into())]
+        );
+
+        // 3. Absent GH_CONFIG_DIR and None System::home() falls back to /root/.config/gh.
+        let mut s_default = Fake {
+            env: vec![("HOME".into(), "/nonexistent-empty-home".into())],
+            passwd_home: None,
+            ..Default::default()
+        };
+        call_gh_host_login(&mut s_default, &argv, &Value::Null, 30_000).expect("root fallback");
+        assert_eq!(
+            s_default.calls[0].3,
+            vec![("GH_CONFIG_DIR".into(), "/root/.config/gh".into())]
+        );
     }
 }
