@@ -606,6 +606,111 @@ pub enum RuleMode {
     Disabled,
 }
 
+/// Conflict detected when resolving [`effective_rule_mode`] across `{enabled} x {rule_modes} x {paused_rules}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConflictKind {
+    EnabledFalseWithActiveMode,
+    ZombieOrModeMismatch,
+}
+
+fn rule_mode_severity(mode: RuleMode) -> u8 {
+    match mode {
+        RuleMode::Active => 0,
+        RuleMode::Muted => 1,
+        RuleMode::Paused => 2,
+        RuleMode::Disabled => 3,
+    }
+}
+
+fn rule_mode_str(mode: RuleMode) -> &'static str {
+    match mode {
+        RuleMode::Active => "active",
+        RuleMode::Muted => "muted",
+        RuleMode::Paused => "paused",
+        RuleMode::Disabled => "disabled",
+    }
+}
+
+/// Canonical single-source effective rule mode with precedence `Disabled(3) > Paused(2) > Muted(1) > Active(0)`.
+/// Covers all 10 partition rows of `{enabled} x {rule_modes} x {paused_rules}`:
+/// - Row 1: `(None, None, true)` -> `(Active, None)`
+/// - Row 2: `(None, None, false)` -> `(Disabled, None)`
+/// - Row 3: `(Some(Active), None, true)` -> `(Active, None)`
+/// - Row 4: `(Some(Active), None, false)` -> `(Disabled, Some(EnabledFalseWithActiveMode))`
+/// - Rows 5-7: `(Some(Muted|Paused|Disabled), None, _)` -> `(m_map, None)`
+/// - Row 8: `(None, Some(rec), _)` -> `(rec.mode, None)`
+/// - Row 9: `(Some(m), Some(rec), _)` with `m == rec.mode && m != Active` -> `(m, None)`
+/// - Row 10: `(Some(m), Some(rec), _)` otherwise -> `(max_severity(m, rec.mode), Some(ZombieOrModeMismatch))`
+pub(crate) fn effective_rule_mode(
+    state: &DurableState,
+    rule: &AutomationRule,
+) -> (RuleMode, Option<ConflictKind>) {
+    match (
+        state.rule_modes.get(&rule.name).copied(),
+        state.paused_rules.get(&rule.name),
+    ) {
+        (None, None) => {
+            if rule.enabled {
+                (RuleMode::Active, None)
+            } else {
+                (RuleMode::Disabled, None)
+            }
+        }
+        (Some(RuleMode::Active), None) => {
+            if rule.enabled {
+                (RuleMode::Active, None)
+            } else {
+                (
+                    RuleMode::Disabled,
+                    Some(ConflictKind::EnabledFalseWithActiveMode),
+                )
+            }
+        }
+        (Some(m_map), None) => (m_map, None),
+        (None, Some(rec)) => (rec.mode, None),
+        (Some(m_map), Some(rec)) => {
+            if m_map == rec.mode && m_map != RuleMode::Active {
+                (m_map, None)
+            } else {
+                let max_mode = if rule_mode_severity(m_map) >= rule_mode_severity(rec.mode) {
+                    m_map
+                } else {
+                    rec.mode
+                };
+                (max_mode, Some(ConflictKind::ZombieOrModeMismatch))
+            }
+        }
+    }
+}
+
+fn is_rule_active(state: &DurableState, rule: &AutomationRule) -> bool {
+    effective_rule_mode(state, rule).0 == RuleMode::Active
+}
+
+/// Default legacy manual owing-use cutoff timestamp (UTC ISO-8601).
+pub const DEFAULT_LEGACY_MANUAL_CUTOFF: &str = "2026-12-21T00:00:00Z";
+
+/// Static allowlist of detectors permitted in outbox entries; anything else becomes `unknown_detector`.
+const KNOWN_DETECTORS: &[&str] = &[
+    "watch:services",
+    "watch:checks",
+    "watch:delivery",
+    "watch:storage",
+    "watch:compliance",
+    "watch:accounts",
+    "watch:sessions",
+    "watch:transcripts",
+    "measure:catalog",
+    "ap-routing",
+    "forest-keeper",
+    "orchestrate",
+];
+
+const REDACTED_LEGACY_ENTRY: &str = "[redacted_legacy_outbox_entry]";
+const DEFAULT_INSTALLED_AP: &str = "/usr/local/bin/ap";
+const DEFAULT_DELIVER_LAST_JSON: &str = "/var/lib/agent-platform/deliver/last.json";
+
 /// Consecutive identical terminal failures that trigger Automatic Pausing.
 pub const AUTO_PAUSE_CONSECUTIVE_FAILURES: usize = 3;
 /// Failure count over a 30-run trailing window that triggers Auto-Mute (80%, Palantir `muting-pausing-expiration.md:19`).
@@ -943,6 +1048,10 @@ pub struct RuleHealth {
     pub last_evaluated_at: Option<String>,
     pub last_fired_at: Option<String>,
     pub recent_error_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_mode: Option<RuleMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_conflict: Option<ConflictKind>,
 }
 
 /// Read-only breakdown of currently owed-use units reusing `is_typed_use_check` (Wave 16 16.5).
@@ -953,6 +1062,18 @@ pub struct OwingUseSummary {
     pub typed_use_check_units: Vec<String>,
     pub manual_use_text_owing: usize,
     pub manual_use_text_units: Vec<String>,
+    #[serde(default)]
+    pub manual_legacy_grandfathered: usize,
+    #[serde(default)]
+    pub manual_legacy_grandfathered_units: Vec<String>,
+    #[serde(default)]
+    pub manual_post_cutoff_owing: usize,
+    #[serde(default)]
+    pub manual_post_cutoff_units: Vec<String>,
+    #[serde(default)]
+    pub actionable_owing_use: usize,
+    #[serde(default)]
+    pub legacy_manual_cutoff: String,
     #[serde(default)]
     pub truncated: bool,
 }
@@ -984,6 +1105,18 @@ pub struct StatusReport {
     /// Error code when live `owing_use` read failed (distinguishes unreachable store from 0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owing_use_error: Option<String>,
+    /// Canonical effective rule mode per rule from [`effective_rule_mode`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub effective_modes: BTreeMap<String, RuleMode>,
+    /// Mode conflicts reported by [`effective_rule_mode`], keyed by rule name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mode_conflicts: BTreeMap<String, ConflictKind>,
+    /// Explicit persisted rule mode map (`Active | Muted | Paused | Disabled`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rule_modes: BTreeMap<String, RuleMode>,
+    /// Auto and manual pause/disable records, keyed by rule name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub paused_rules: BTreeMap<String, AutoPauseRecord>,
 }
 
 /// Canonical JSON serialization with recursively sorted object keys for stable digests.
@@ -1888,7 +2021,8 @@ impl Orchestrator {
         use std::io::{Seek, SeekFrom};
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         self.ensure_dir()?;
-        let mut line = serde_json::to_vec(entry).map_err(|_| {
+        let sanitized = sanitize_outbox_entry(entry);
+        let mut line = serde_json::to_vec(&sanitized).map_err(|_| {
             OrchestrateError::new("io_error", "outbox", "cannot serialize outbox entry")
         })?;
         line.push(b'\n');
@@ -1936,9 +2070,13 @@ impl Orchestrator {
         if pending.is_empty() {
             return Ok(());
         }
-        let existing = self.read_outbox_entries()?;
+        let existing: Vec<OutboxEntry> = self
+            .read_outbox_entries()?
+            .iter()
+            .map(sanitize_outbox_entry)
+            .collect();
         let tail_start = existing.len().saturating_sub(pending.len());
-        // Deduplicate on `(id, rule, event)` so a restored `state.json` reusing an id
+        // Deduplicate on sanitized `(id, rule, event)` so a restored `state.json` reusing an id
         // cannot suppress a different `(rule, event)` notification.
         let tail_ids: BTreeSet<(&str, &str, &str)> = existing[tail_start..]
             .iter()
@@ -1946,8 +2084,13 @@ impl Orchestrator {
             .map(|e| (e.id.as_str(), e.rule.as_str(), e.event.as_str()))
             .collect();
         for entry in pending {
-            if !tail_ids.contains(&(entry.id.as_str(), entry.rule.as_str(), entry.event.as_str())) {
-                self.append_outbox(entry)?;
+            let sanitized = sanitize_outbox_entry(entry);
+            if !tail_ids.contains(&(
+                sanitized.id.as_str(),
+                sanitized.rule.as_str(),
+                sanitized.event.as_str(),
+            )) {
+                self.append_outbox(&sanitized)?;
             }
         }
         Ok(())
@@ -2036,10 +2179,20 @@ impl Orchestrator {
         }
         let _lock = self.acquire_lock()?;
         let mut state = self.load_state()?;
-        state.rules.insert(rule.name.clone(), rule.clone());
+        // Never clear or overwrite non-Active entries in `rule_modes` or `paused_rules`.
+        let has_non_active_mode = state
+            .rule_modes
+            .get(&rule.name)
+            .is_some_and(|m| *m != RuleMode::Active);
+        let has_pause_record = state.paused_rules.contains_key(&rule.name);
+        let mut saved = rule;
+        if has_non_active_mode || has_pause_record {
+            saved.enabled = false;
+        }
+        state.rules.insert(saved.name.clone(), saved.clone());
         prune_notified_rules(&mut state);
         self.save_state_atomic(&state)?;
-        Ok(rule)
+        Ok(saved)
     }
 
     /// Enqueue an event into the durable always-on inbox (`specs/ap/orchestrate.md` R7).
@@ -2131,11 +2284,11 @@ impl Orchestrator {
         let has_finding_urgent_rule = state
             .rules
             .values()
-            .any(|r| r.enabled && r.event_kind == "finding_urgent");
+            .any(|r| is_rule_active(&state, r) && r.event_kind == "finding_urgent");
         let has_weekly_digest_rule = state
             .rules
             .values()
-            .any(|r| r.enabled && r.event_kind == "weekly_digest");
+            .any(|r| is_rule_active(&state, r) && r.event_kind == "weekly_digest");
         let current_week = iso_week_year(now);
         let needs_weekly_digest = has_weekly_digest_rule
             && state.last_digest_week.as_deref() != Some(current_week.as_str());
@@ -2144,7 +2297,7 @@ impl Orchestrator {
         let has_level_work = state
             .rules
             .values()
-            .any(|r| r.enabled && is_level_effect(&r.effect_action))
+            .any(|r| is_rule_active(&state, r) && is_level_effect(&r.effect_action))
             || !state.lead_turns.is_empty();
 
         if state.outbox_pending.is_empty()
@@ -2625,13 +2778,23 @@ impl Orchestrator {
             .rev()
             .filter(|e| parse_utc_stamp(&e.at).is_some_and(|ep| ep >= cutoff))
             .take(OUTBOX_RECENT_LIMIT)
-            .map(|mut e| {
-                e.text = truncate_utf8(&e.text, OUTBOX_RECENT_TEXT_MAX_BYTES);
-                e
+            .map(|e| {
+                let mut sanitized = sanitize_outbox_entry(&e);
+                sanitized.text = truncate_utf8(&sanitized.text, OUTBOX_RECENT_TEXT_MAX_BYTES);
+                sanitized
             })
             .collect();
 
         let rule_health = compute_rule_health(&state, &rule_runs);
+        let mut effective_modes = BTreeMap::new();
+        let mut mode_conflicts = BTreeMap::new();
+        for rule in state.rules.values() {
+            let (eff, conflict) = effective_rule_mode(&state, rule);
+            effective_modes.insert(rule.name.clone(), eff);
+            if let Some(c) = conflict {
+                mode_conflicts.insert(rule.name.clone(), c);
+            }
+        }
 
         Ok(StatusReport {
             status: "ok".to_owned(),
@@ -2650,6 +2813,10 @@ impl Orchestrator {
             rule_health: Some(rule_health),
             owing_use: None,
             owing_use_error: None,
+            effective_modes,
+            mode_conflicts,
+            rule_modes: state.rule_modes.clone(),
+            paused_rules: state.paused_rules.clone(),
         })
     }
 
@@ -2727,13 +2894,17 @@ impl Orchestrator {
                     continue;
                 }
             };
+            let (eff_mode, _conflict) = effective_rule_mode(&state, rule);
+            let eff_mode_str = rule_mode_str(eff_mode);
+            let eff_enabled = eff_mode == RuleMode::Active;
             let matches = existing.as_ref().is_some_and(|f| {
                 f["event_kind"].as_str() == Some(rule.event_kind.as_str())
                     && f["condition"].as_str() == Some(cond.as_str())
                     && f["effect_action"].as_str() == Some(rule.effect_action.as_str())
                     && norm_opt(f["fallback_action"].as_str())
                         == norm_opt(rule.fallback_action.as_deref())
-                    && f["enabled"].as_bool() == Some(rule.enabled)
+                    && f["enabled"].as_bool() == Some(eff_enabled)
+                    && f["mode"].as_str() == Some(eff_mode_str)
                     && f["cooldown_seconds"].as_i64() == Some(cooldown)
                     && f["last_fired_at"].as_str() == last_fired_at.as_deref()
             });
@@ -2746,7 +2917,8 @@ impl Orchestrator {
                 "event_kind": rule.event_kind,
                 "condition": cond,
                 "effect_action": rule.effect_action,
-                "enabled": rule.enabled,
+                "enabled": eff_enabled,
+                "mode": eff_mode_str,
                 "cooldown_seconds": cooldown,
             });
             if let Some(fb) = norm_opt(rule.fallback_action.as_deref()) {
@@ -3012,6 +3184,336 @@ fn push_rule_run(state: &mut DurableState, exec: RuleExecution) {
     }
 }
 
+pub(crate) fn finding_sha12(key: &str) -> String {
+    let hex = sha256_hex(key.as_bytes());
+    format!("finding_sha12:{}", &hex[..12])
+}
+
+fn is_hex12(s: &str) -> bool {
+    s.len() == 12
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn is_finding_sha12(s: &str) -> bool {
+    s.strip_prefix("finding_sha12:").is_some_and(is_hex12)
+}
+
+fn ensure_finding_sha12(raw: &str) -> String {
+    if is_finding_sha12(raw) {
+        raw.to_owned()
+    } else {
+        finding_sha12(raw)
+    }
+}
+
+fn sanitize_finding_severity(raw: &str) -> &'static str {
+    match raw {
+        "urgent" => "urgent",
+        "act" => "act",
+        "info" => "info",
+        _ => "invalid",
+    }
+}
+
+fn sanitize_finding_kind(raw: &str) -> &'static str {
+    match raw {
+        "incident" => "incident",
+        "security" => "security",
+        "drift" => "drift",
+        "bottleneck" => "bottleneck",
+        "lesson" => "lesson",
+        "note" => "note",
+        _ => "invalid",
+    }
+}
+
+fn sanitize_detector(raw: &str) -> &'static str {
+    KNOWN_DETECTORS
+        .iter()
+        .copied()
+        .find(|d| *d == raw)
+        .unwrap_or("unknown_detector")
+}
+
+fn is_safe_ident(s: &str, max: usize) -> bool {
+    !s.is_empty()
+        && s.len() <= max
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn is_safe_reason_code(s: &str, max: usize) -> bool {
+    !s.is_empty()
+        && s.len() <= max
+        && s.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.' | b':')
+        })
+}
+
+fn is_safe_token(s: &str, max: usize) -> bool {
+    !s.is_empty()
+        && s.len() <= max
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'#' | b'/')
+        })
+}
+
+fn is_iso_week(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 8
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'-'
+        && b[5] == b'W'
+        && b[6..8].iter().all(u8::is_ascii_digit)
+        && s[6..8].parse::<u32>().is_ok_and(|w| (1..=53).contains(&w))
+}
+
+fn is_u64_digits(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 10 && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_valid_finding_urgent_text(text: &str) -> bool {
+    let body = text.strip_prefix("[fallback] ").unwrap_or(text);
+    let Some(rest) = body.strip_prefix('[') else {
+        return false;
+    };
+    let Some((sev, rest)) = rest.split_once("] ") else {
+        return false;
+    };
+    if !matches!(sev, "urgent" | "act" | "info" | "invalid") {
+        return false;
+    }
+    let Some((key, rest)) = rest.split_once(" (") else {
+        return false;
+    };
+    if !is_finding_sha12(key) {
+        return false;
+    }
+    let Some(inner) = rest.strip_suffix(')') else {
+        return false;
+    };
+    let Some((kind, detector)) = inner.split_once('/') else {
+        return false;
+    };
+    matches!(
+        kind,
+        "incident" | "security" | "drift" | "bottleneck" | "lesson" | "note" | "invalid"
+    ) && (detector == "unknown_detector" || KNOWN_DETECTORS.contains(&detector))
+}
+
+fn is_valid_weekly_digest_text(text: &str) -> bool {
+    let body = text.strip_prefix("[fallback] ").unwrap_or(text);
+    let Some(rest) = body.strip_prefix("weekly digest ") else {
+        return false;
+    };
+    let Some((week, rest)) = rest.split_once(": urgent=") else {
+        return false;
+    };
+    if !is_iso_week(week) {
+        return false;
+    }
+    let Some((urgent, rest)) = rest.split_once(" act=") else {
+        return false;
+    };
+    let Some((act, rest)) = rest.split_once(" info=") else {
+        return false;
+    };
+    let Some((info, rest)) = rest.split_once("; oldest_act=[") else {
+        return false;
+    };
+    let Some(items_raw) = rest.strip_suffix(']') else {
+        return false;
+    };
+    if !is_u64_digits(urgent) || !is_u64_digits(act) || !is_u64_digits(info) {
+        return false;
+    }
+    if items_raw.is_empty() {
+        return true;
+    }
+    let items: Vec<&str> = items_raw.split(", ").collect();
+    items.len() <= 10 && items.iter().all(|it| is_finding_sha12(it))
+}
+
+fn is_valid_check_host_switch_text(text: &str) -> bool {
+    let body = text.strip_prefix("[fallback] ").unwrap_or(text);
+    let Some(rest) = body.strip_prefix("check_host_switch: host=") else {
+        return false;
+    };
+    let Some((host, reason)) = rest.split_once(" reason=") else {
+        return false;
+    };
+    is_safe_ident(host, 64) && is_safe_reason_code(reason, 64)
+}
+
+fn is_valid_quota_weekly_low_text(text: &str) -> bool {
+    let body = text.strip_prefix("[fallback] ").unwrap_or(text);
+    let Some(rest) = body.strip_prefix("quota_weekly_low: ") else {
+        return false;
+    };
+    let Some((runtime, rest)) = rest.split_once(' ') else {
+        return false;
+    };
+    let Some((account, rest)) = rest.split_once(' ') else {
+        return false;
+    };
+    let Some((pct, resets_at)) = rest.split_once("% left, resets ") else {
+        return false;
+    };
+    let pct_ok = pct == "unknown" || pct.parse::<i64>().is_ok_and(|p| (0..=100).contains(&p));
+    let reset_ok = resets_at == "at an unknown time" || parse_utc_stamp(resets_at).is_some();
+    is_safe_ident(runtime, 32) && is_safe_ident(account, 64) && pct_ok && reset_ok
+}
+
+fn is_valid_action_fallback_text(text: &str) -> bool {
+    let rest = text
+        .strip_prefix("[fallback] deliver:run ")
+        .or_else(|| text.strip_prefix("[fallback] unit:used "));
+    let Some(rest) = rest else {
+        return false;
+    };
+    let Some((subject, reason)) = rest.split_once(": ") else {
+        return false;
+    };
+    is_safe_token(subject, 160) && is_safe_reason_code(reason, 128)
+}
+
+fn is_valid_unit_stalled_text(text: &str) -> bool {
+    let body = text.strip_prefix("[fallback] ").unwrap_or(text);
+    let Some(rest) = body.strip_prefix("unit_stalled: ") else {
+        return false;
+    };
+    let Some((unit, rest)) = rest.split_once(" state=") else {
+        return false;
+    };
+    let Some((state, rest)) = rest.split_once(" revision=") else {
+        return false;
+    };
+    let Some((revision, cause)) = rest.split_once(" cause=") else {
+        return false;
+    };
+    is_safe_ident(unit, 128)
+        && is_safe_ident(state, 64)
+        && is_safe_token(revision, 64)
+        && is_safe_reason_code(cause, 128)
+}
+
+fn is_valid_question_due_text(text: &str) -> bool {
+    let Some(rest) = text.strip_prefix("question_due: ") else {
+        return false;
+    };
+    let Some((subject, rest)) = rest.split_once(" wave=") else {
+        return false;
+    };
+    let Some((wave, due_at)) = rest.split_once(" due_at=") else {
+        return false;
+    };
+    is_safe_ident(subject, 128) && is_safe_ident(wave, 128) && parse_utc_stamp(due_at).is_some()
+}
+
+fn is_valid_auto_paused_text(text: &str) -> bool {
+    let rest = text
+        .strip_prefix("[auto-paused] ")
+        .or_else(|| text.strip_prefix("[auto-muted] "));
+    let Some(rest) = rest else {
+        return false;
+    };
+    let Some((rule, reason)) = rest.split_once(": ") else {
+        return false;
+    };
+    is_safe_ident(rule, 128) && is_safe_reason_code(reason, 128)
+}
+
+fn sanitize_outbox_event(event: &str) -> String {
+    if let Some(raw_key) = event
+        .strip_prefix("finding-urgent:")
+        .or_else(|| event.strip_prefix("finding_urgent:"))
+    {
+        return format!("finding-urgent:{}", ensure_finding_sha12(raw_key));
+    }
+    if let Some(week) = event.strip_prefix("digest:") {
+        return if is_iso_week(week) {
+            event.to_owned()
+        } else {
+            REDACTED_LEGACY_ENTRY.to_owned()
+        };
+    }
+    if let Some(rule) = event.strip_prefix("auto_paused:") {
+        return if is_safe_ident(rule, 128) {
+            event.to_owned()
+        } else {
+            REDACTED_LEGACY_ENTRY.to_owned()
+        };
+    }
+    if let Some(subj) = event.strip_prefix("question-due:") {
+        return if is_safe_ident(subj, 128) {
+            event.to_owned()
+        } else {
+            REDACTED_LEGACY_ENTRY.to_owned()
+        };
+    }
+    if let Some(rest) = event.strip_prefix("unit_stalled:") {
+        return if is_safe_token(rest, 160) {
+            event.to_owned()
+        } else {
+            REDACTED_LEGACY_ENTRY.to_owned()
+        };
+    }
+    if event.starts_with("quota-weekly-low-")
+        || event.starts_with("quota_weekly_low")
+        || event.starts_with("check_host_switch")
+    {
+        return if is_safe_token(event, 160) {
+            event.to_owned()
+        } else {
+            REDACTED_LEGACY_ENTRY.to_owned()
+        };
+    }
+    if let Some(rest) = event
+        .strip_prefix("level:merge:")
+        .or_else(|| event.strip_prefix("level:use:"))
+        .or_else(|| event.strip_prefix("deliver-terminal:"))
+    {
+        return if is_safe_ident(rest, 128) {
+            event.to_owned()
+        } else {
+            REDACTED_LEGACY_ENTRY.to_owned()
+        };
+    }
+    if is_safe_ident(event, 128) {
+        event.to_owned()
+    } else {
+        REDACTED_LEGACY_ENTRY.to_owned()
+    }
+}
+
+fn sanitize_outbox_text(text: &str) -> String {
+    if text == REDACTED_LEGACY_ENTRY
+        || is_valid_finding_urgent_text(text)
+        || is_valid_weekly_digest_text(text)
+        || is_valid_check_host_switch_text(text)
+        || is_valid_quota_weekly_low_text(text)
+        || is_valid_action_fallback_text(text)
+        || is_valid_unit_stalled_text(text)
+        || is_valid_question_due_text(text)
+        || is_valid_auto_paused_text(text)
+    {
+        text.to_owned()
+    } else {
+        REDACTED_LEGACY_ENTRY.to_owned()
+    }
+}
+
+fn sanitize_outbox_entry(entry: &OutboxEntry) -> OutboxEntry {
+    OutboxEntry {
+        id: entry.id.clone(),
+        at: entry.at.clone(),
+        rule: entry.rule.clone(),
+        event: sanitize_outbox_event(&entry.event),
+        text: sanitize_outbox_text(&entry.text),
+    }
+}
+
 fn stage_outbox_entry(
     state: &mut DurableState,
     file_max_outbox_seq: u64,
@@ -3027,13 +3529,14 @@ fn stage_outbox_entry(
         .max()
         .unwrap_or(0);
     state.outbox_seq = state.outbox_seq.max(file_max_outbox_seq).max(pending_max) + 1;
-    state.outbox_pending.push(OutboxEntry {
+    let entry = sanitize_outbox_entry(&OutboxEntry {
         id: format!("n{}", state.outbox_seq),
         at: ts.to_owned(),
         rule: rule_name.to_owned(),
         event: event_id.to_owned(),
         text,
     });
+    state.outbox_pending.push(entry);
 }
 
 fn rule_will_stage_outbox_line(
@@ -3043,7 +3546,9 @@ fn rule_will_stage_outbox_line(
     syn_kind: Option<&SyntheticKind>,
     epoch: u64,
 ) -> bool {
-    if !rule.enabled || rule.event_kind != event.event_kind || is_level_effect(&rule.effect_action)
+    if !is_rule_active(state, rule)
+        || rule.event_kind != event.event_kind
+        || is_level_effect(&rule.effect_action)
     {
         return false;
     }
@@ -3142,7 +3647,7 @@ fn evaluate_rules_for_event(
         };
         // A level effect reads the store on each tick and never runs on an inbox event.
         if rule.event_kind != event.event_kind
-            || !rule.enabled
+            || !is_rule_active(state, &rule)
             || is_level_effect(&rule.effect_action)
         {
             continue;
@@ -4470,20 +4975,28 @@ fn poll_deliver_run(
                                 reason,
                                 ts,
                             );
-                            if engine && p.pass == 1 && rule.enabled {
+                            if engine && p.pass == 1 && is_rule_active(state, &rule) {
                                 // N5: pass 2 NEVER resets tip_rechecked.
                                 p.pass = 2;
                                 p.retries = 0;
                                 p.requested = false;
                                 request_now = true;
                             } else {
-                                let _ =
-                                    apply_rule_outcome_locked(state, &rule.name, true, None, ts);
+                                let _ = apply_rule_outcome_locked(
+                                    state,
+                                    &rule.name,
+                                    true,
+                                    None,
+                                    ts,
+                                    file_max_outbox_seq,
+                                );
                                 return deliver_conclude(sys, state, &rule, p, epoch, ts, counters);
                             }
                         }
                         DeliverClass::Transient(code) => {
-                            if rule.enabled && p.retries < rule.effective_max_retries() {
+                            if is_rule_active(state, &rule)
+                                && p.retries < rule.effective_max_retries()
+                            {
                                 p.retries = p.retries.saturating_add(1);
                                 p.requested = false;
                                 deliver_record(
@@ -4515,7 +5028,7 @@ fn poll_deliver_run(
         }
     }
     if request_now {
-        if !rule.enabled {
+        if !is_rule_active(state, &rule) {
             deliver_record(
                 state,
                 counters,
@@ -4600,9 +5113,14 @@ fn poll_deliver_run(
     let key = finding.as_ref().ok().cloned();
     let id = format!("deliver-terminal:{}", term.digest);
     if !state.inbox.iter().any(|e| e.id == id) {
-        if let Some(paused) =
-            apply_rule_outcome_locked(state, &rule.name, false, Some(&term.reason), ts)
-        {
+        if let Some(paused) = apply_rule_outcome_locked(
+            state,
+            &rule.name,
+            false,
+            Some(&term.reason),
+            ts,
+            file_max_outbox_seq,
+        ) {
             let _ = open_auto_pause_finding(sys, store_dir, &paused);
         }
         state.inbox.push(InboxEvent {
@@ -4712,7 +5230,7 @@ fn deliver_conclude(
     counters: &mut TickCounters,
 ) -> bool {
     state.deliver_run = None;
-    if !(p.again && rule.enabled) {
+    if !(p.again && is_rule_active(state, rule)) {
         return true;
     }
     let event = p
@@ -5056,10 +5574,16 @@ fn run_use_check_store(
 }
 
 fn prune_notified_rules(state: &mut DurableState) -> bool {
+    let active_rules: BTreeSet<String> = state
+        .rules
+        .values()
+        .filter(|r| is_rule_active(state, r))
+        .map(|r| r.name.clone())
+        .collect();
     let active_urgent_rules: BTreeSet<String> = state
         .rules
         .values()
-        .filter(|r| r.enabled && r.event_kind == "finding_urgent")
+        .filter(|r| active_rules.contains(&r.name) && r.event_kind == "finding_urgent")
         .map(|r| r.name.clone())
         .collect();
     let mut changed = false;
@@ -5074,21 +5598,31 @@ fn prune_notified_rules(state: &mut DurableState) -> bool {
     state.failing_conditions.retain(|kind, rules_set| {
         let before = rules_set.len();
         rules_set.retain(|rule_name| {
-            state.rules.get(rule_name).is_some_and(|r| {
-                r.enabled
-                    && (r.event_kind == *kind
-                        || kind.strip_prefix("level:") == Some(r.effect_action.as_str()))
-            })
+            active_rules.contains(rule_name)
+                && state.rules.get(rule_name).is_some_and(|r| {
+                    r.event_kind == *kind
+                        || kind.strip_prefix("level:") == Some(r.effect_action.as_str())
+                })
         });
         if rules_set.len() != before {
             changed = true;
         }
         !rules_set.is_empty()
     });
-    if retain_active_event_rule_markers(&mut state.cooldown_skipped_events, &state.rules, false) {
+    if retain_active_event_rule_markers(
+        &mut state.cooldown_skipped_events,
+        &state.rules,
+        &active_rules,
+        false,
+    ) {
         changed = true;
     }
-    if retain_active_event_rule_markers(&mut state.not_executed_events, &state.rules, true) {
+    if retain_active_event_rule_markers(
+        &mut state.not_executed_events,
+        &state.rules,
+        &active_rules,
+        true,
+    ) {
         changed = true;
     }
     changed
@@ -5130,6 +5664,7 @@ fn retain_current_digest_markers(
 fn retain_active_event_rule_markers(
     map: &mut BTreeMap<String, BTreeSet<String>>,
     rules: &BTreeMap<String, AutomationRule>,
+    active_rules: &BTreeSet<String>,
     require_legacy: bool,
 ) -> bool {
     let mut changed = false;
@@ -5139,7 +5674,7 @@ fn retain_active_event_rule_markers(
             let Some(rule) = rules.get(rule_name) else {
                 return false;
             };
-            if !rule.enabled {
+            if !active_rules.contains(rule_name) {
                 return false;
             }
             if require_legacy && ALLOWED_EFFECTS.contains(&rule.effect_action.as_str()) {
@@ -5275,7 +5810,10 @@ fn record_condition_failure(
         let Some(rule) = state.rules.get(&rule_name).cloned() else {
             continue;
         };
-        if rule.event_kind != event_kind || !rule.enabled || rule.effect_action != "notify:local" {
+        if rule.event_kind != event_kind
+            || !is_rule_active(state, &rule)
+            || rule.effect_action != "notify:local"
+        {
             continue;
         }
         let already_failing = state
@@ -5308,31 +5846,36 @@ fn record_condition_failure(
 fn format_outbox_text(event: &InboxEvent) -> String {
     match event.event_kind.as_str() {
         "finding_urgent" => {
-            let key = event
+            let raw_key = event
                 .payload
                 .get("finding")
                 .and_then(Value::as_str)
+                .or_else(|| event.id.strip_prefix("finding-urgent:"))
                 .unwrap_or(&event.id);
-            let kind = event
-                .payload
-                .get("kind")
-                .and_then(Value::as_str)
-                .unwrap_or("finding");
-            let detector = event
-                .payload
-                .get("detector")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown");
-            let summary = event
-                .payload
-                .get("summary")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if summary.is_empty() {
-                format!("[urgent] {key} ({kind}/{detector})")
-            } else {
-                format!("[urgent] {key} ({kind}/{detector}): {summary}")
-            }
+            let hashed_key = ensure_finding_sha12(raw_key);
+            let severity = sanitize_finding_severity(
+                event
+                    .payload
+                    .get("severity")
+                    .and_then(Value::as_str)
+                    .unwrap_or("urgent"),
+            );
+            let kind = sanitize_finding_kind(
+                event
+                    .payload
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+            );
+            let detector = sanitize_detector(
+                event
+                    .payload
+                    .get("detector")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+            );
+            // Never interpolate `finding.summary`.
+            format!("[{severity}] {hashed_key} ({kind}/{detector})")
         }
         "weekly_digest" => {
             let week = event
@@ -5344,13 +5887,14 @@ fn format_outbox_text(event: &InboxEvent) -> String {
             let urgent = counts.get("urgent").and_then(Value::as_u64).unwrap_or(0);
             let act = counts.get("act").and_then(Value::as_u64).unwrap_or(0);
             let info = counts.get("info").and_then(Value::as_u64).unwrap_or(0);
-            let oldest: Vec<&str> = event
+            let oldest: Vec<String> = event
                 .payload
                 .get("oldest_act")
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
                 .filter_map(Value::as_str)
+                .map(ensure_finding_sha12)
                 .collect();
             format!(
                 "weekly digest {week}: urgent={urgent} act={act} info={info}; oldest_act=[{}]",
@@ -5410,25 +5954,7 @@ fn format_outbox_text(event: &InboxEvent) -> String {
                 text("cause")
             )
         }
-        _ => {
-            if let Some(t) = event
-                .payload
-                .get("text")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                t.to_owned()
-            } else if let Some(s) = event
-                .payload
-                .get("summary")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                format!("{}: {s}", event.event_kind)
-            } else {
-                format!("{}: {}", event.event_kind, event.id)
-            }
-        }
+        _ => REDACTED_LEGACY_ENTRY.to_owned(),
     }
 }
 
@@ -5438,7 +5964,7 @@ fn level_rule(state: &DurableState, effect: &str) -> Option<AutomationRule> {
     state
         .rules
         .values()
-        .find(|r| r.enabled && r.effect_action == effect)
+        .find(|r| is_rule_active(state, r) && r.effect_action == effect)
         .cloned()
 }
 
@@ -5647,9 +6173,10 @@ fn compute_rule_health(
                     rule.last_fired_at
                         .map(|ep| stamp(UNIX_EPOCH + Duration::from_secs(ep)))
                 });
+            let (eff_mode, mode_conflict) = effective_rule_mode(state, rule);
             let status = if has_failing_condition || recent_error_count > 0 {
                 "degraded"
-            } else if rule.enabled && (seen_run || last_fired_at.is_some()) {
+            } else if eff_mode == RuleMode::Active && (seen_run || last_fired_at.is_some()) {
                 "ok"
             } else {
                 // Source events cannot be cleanly derived: always "unknown", NEVER "idle".
@@ -5661,11 +6188,65 @@ fn compute_rule_health(
                 last_evaluated_at,
                 last_fired_at,
                 recent_error_count,
+                effective_mode: Some(eff_mode),
+                mode_conflict,
             }
         })
         .collect();
     out.sort_by(|a, b| a.rule.cmp(&b.rule));
     out
+}
+
+pub(crate) fn classify_owing_use_units(found: StoreObjects, cutoff: &str) -> OwingUseSummary {
+    let truncated = found.len() >= LEVEL_READ_MAX;
+    let cutoff_epoch = parse_utc_stamp(cutoff);
+    let mut typed = Vec::new();
+    let mut manual = Vec::new();
+    let mut manual_legacy = Vec::new();
+    let mut manual_post = Vec::new();
+    for (key, fields) in found {
+        let use_text = field_str(&fields, "use").unwrap_or_default();
+        if use_text.starts_with("none:") {
+            continue;
+        }
+        if is_typed_use_check(&fields) {
+            typed.push(key);
+        } else {
+            manual.push(key.clone());
+            // Read `merged_at`, falling back to `ended_at` (never `done_at`).
+            // Missing or unparseable timestamps are never silently grandfathered (always actionable).
+            let raw_ts = field_str(&fields, "merged_at")
+                .filter(|s| !s.is_empty())
+                .or_else(|| field_str(&fields, "ended_at").filter(|s| !s.is_empty()));
+            let is_legacy = match (raw_ts.as_deref().and_then(parse_utc_stamp), cutoff_epoch) {
+                (Some(ep), Some(cut)) => ep <= cut,
+                _ => false,
+            };
+            if is_legacy {
+                manual_legacy.push(key);
+            } else {
+                manual_post.push(key);
+            }
+        }
+    }
+    typed.sort();
+    manual.sort();
+    manual_legacy.sort();
+    manual_post.sort();
+    OwingUseSummary {
+        total: typed.len() + manual.len(),
+        typed_use_check_pending: typed.len(),
+        typed_use_check_units: typed,
+        manual_use_text_owing: manual.len(),
+        manual_use_text_units: manual,
+        manual_legacy_grandfathered: manual_legacy.len(),
+        manual_legacy_grandfathered_units: manual_legacy,
+        manual_post_cutoff_owing: manual_post.len(),
+        manual_post_cutoff_units: manual_post,
+        actionable_owing_use: typed.len() + manual_post.len(),
+        legacy_manual_cutoff: cutoff.to_owned(),
+        truncated,
+    }
 }
 
 fn read_owing_use_summary(
@@ -5682,30 +6263,10 @@ fn read_owing_use_summary(
         ]}),
         LEVEL_READ_MAX,
     )?;
-    let truncated = found.len() >= LEVEL_READ_MAX;
-    let mut typed = Vec::new();
-    let mut manual = Vec::new();
-    for (key, fields) in found {
-        let use_text = field_str(&fields, "use").unwrap_or_default();
-        if use_text.starts_with("none:") {
-            continue;
-        }
-        if is_typed_use_check(&fields) {
-            typed.push(key);
-        } else {
-            manual.push(key);
-        }
-    }
-    typed.sort();
-    manual.sort();
-    Ok(OwingUseSummary {
-        total: typed.len() + manual.len(),
-        typed_use_check_pending: typed.len(),
-        typed_use_check_units: typed,
-        manual_use_text_owing: manual.len(),
-        manual_use_text_units: manual,
-        truncated,
-    })
+    Ok(classify_owing_use_units(
+        found,
+        DEFAULT_LEGACY_MANUAL_CUTOFF,
+    ))
 }
 
 /// The installed units owing a checked use (`specs/ap/orchestrate.md` R21): state `merged` or
@@ -7445,7 +8006,7 @@ fn parse_subcommand_dir_options(rest: &[OsString]) -> Result<CliOptions, Orchest
                 store_dir = Some(PathBuf::from(val));
             }
             i += 2;
-        } else if tok == "--wave" || tok == "--reason" {
+        } else if tok == "--wave" || tok == "--reason" || tok == "--evidence-ref" {
             i += 2;
         } else {
             i += 1;
@@ -7457,16 +8018,19 @@ fn parse_subcommand_dir_options(rest: &[OsString]) -> Result<CliOptions, Orchest
     })
 }
 
-/// CLI entrypoint for `ap orchestrate <start|step|signal|emit|rule|tick|status|plan|pause|resume> [--state-dir <dir>] [--store <dir>]`.
+/// CLI entrypoint for `ap orchestrate <start|step|signal|emit|rule|tick|status|plan|pause|disable|resume|run|set-coalesce> [--state-dir <dir>] [--store <dir>]`.
 pub fn cli(argv: &[OsString]) -> ExitCode {
     let Some(sub) = argv.first().and_then(|s| s.to_str()) else {
         return emit_err(&OrchestrateError::new(
             "usage",
             "args",
-            "expected subcommand: start, step, signal, emit, rule, tick, status, plan, pause, resume, set-coalesce",
+            "expected subcommand: start, step, signal, emit, rule, tick, status, plan, pause, disable, resume, run, set-coalesce",
         ));
     };
-    let opts = if matches!(sub, "plan" | "pause" | "resume" | "set-coalesce") {
+    let opts = if matches!(
+        sub,
+        "plan" | "pause" | "disable" | "resume" | "run" | "set-coalesce"
+    ) {
         match parse_subcommand_dir_options(&argv[1..]) {
             Ok(o) => o,
             Err(e) => return emit_err(&e),
@@ -7680,13 +8244,32 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
                 Err(e) => emit_err(&e),
             }
         }
-        "resume" => {
+        "disable" => {
             let mut positional = Vec::new();
+            let mut reason = "manual_disable".to_owned();
             let mut idx = 1;
             while idx < argv.len() {
                 let tok = argv[idx].to_string_lossy();
                 match tok.as_ref() {
                     "--state-dir" | "--store" => idx += 2,
+                    "--reason" => {
+                        let Some(r) = argv.get(idx + 1) else {
+                            return emit_err(&OrchestrateError::new(
+                                "usage",
+                                "reason",
+                                "expected slug value after --reason",
+                            ));
+                        };
+                        reason = r.to_string_lossy().into_owned();
+                        if !valid_identifier(&reason, 128) {
+                            return emit_err(&OrchestrateError::new(
+                                "invalid_input",
+                                "reason",
+                                "reason must be 1..=128 safe identifier characters",
+                            ));
+                        }
+                        idx += 2;
+                    }
                     _ => {
                         positional.push(tok.into_owned());
                         idx += 1;
@@ -7700,7 +8283,163 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
                     "expected rule name",
                 ));
             };
-            match orch.resume_rule(name) {
+            match orch.disable_rule(name, &reason, now) {
+                Ok(rec) => {
+                    if orch.store_dir.join("roles.json").exists()
+                        || crate::store::service_socket(&Host).is_some()
+                    {
+                        let sync = orch.sync_to_store(&mut Host);
+                        if let Some(reason) = sync.skipped {
+                            let _ = writeln!(
+                                std::io::stderr(),
+                                "orchestrate: sync_to_store skipped after disable: {reason}"
+                            );
+                        } else if sync.rules_failed > 0 || sync.last_error.is_some() {
+                            let _ = writeln!(
+                                std::io::stderr(),
+                                "orchestrate: sync_to_store failed after disable: err={}",
+                                sync.last_error.as_deref().unwrap_or("unknown")
+                            );
+                        }
+                    }
+                    emit_json(&json!({"status": "disabled", "pause": rec}))
+                }
+                Err(e) => emit_err(&e),
+            }
+        }
+        "run" => {
+            let mut positional = Vec::new();
+            let mut manual = false;
+            let mut idx = 1;
+            while idx < argv.len() {
+                let tok = argv[idx].to_string_lossy();
+                match tok.as_ref() {
+                    "--state-dir" | "--store" => idx += 2,
+                    "--manual" => {
+                        manual = true;
+                        idx += 1;
+                    }
+                    other if other.starts_with('-') => {
+                        return emit_err(&OrchestrateError::new(
+                            "usage",
+                            "args",
+                            format!("unknown option: {other}"),
+                        ));
+                    }
+                    _ => {
+                        positional.push(tok.into_owned());
+                        idx += 1;
+                    }
+                }
+            }
+            let Some(name) = positional.first() else {
+                return emit_err(&OrchestrateError::new(
+                    "usage",
+                    "args",
+                    "usage: ap orchestrate run <rule> --manual",
+                ));
+            };
+            if !manual {
+                return emit_err(&OrchestrateError::new(
+                    "usage",
+                    "args",
+                    "usage: ap orchestrate run <rule> --manual",
+                ));
+            }
+            match orch.check_manual_run_allowed(name) {
+                Ok(()) => {
+                    let state = match orch.load_state() {
+                        Ok(s) => s,
+                        Err(e) => return emit_err(&e),
+                    };
+                    let mode = state
+                        .rules
+                        .get(name)
+                        .map(|r| effective_rule_mode(&state, r).0)
+                        .unwrap_or(RuleMode::Active);
+                    emit_json(&json!({
+                        "status": "ok",
+                        "rule": name,
+                        "manual": true,
+                        "mode": mode,
+                        "note": "manual run admitted",
+                    }))
+                }
+                Err(e) => emit_err(&e),
+            }
+        }
+        "resume" => {
+            let mut positional = Vec::new();
+            let mut evidence_ref: Option<String> = None;
+            let mut reason: Option<String> = None;
+            let mut idx = 1;
+            while idx < argv.len() {
+                let tok = argv[idx].to_string_lossy();
+                match tok.as_ref() {
+                    "--state-dir" | "--store" => idx += 2,
+                    "--evidence-ref" => {
+                        let Some(v) = argv.get(idx + 1) else {
+                            return emit_err(&OrchestrateError::new(
+                                "usage",
+                                "evidence_ref",
+                                "expected value after --evidence-ref",
+                            ));
+                        };
+                        if evidence_ref.is_some() {
+                            return emit_err(&OrchestrateError::new(
+                                "usage",
+                                "evidence_ref",
+                                "duplicate --evidence-ref",
+                            ));
+                        }
+                        evidence_ref = Some(v.to_string_lossy().into_owned());
+                        idx += 2;
+                    }
+                    "--reason" => {
+                        let Some(v) = argv.get(idx + 1) else {
+                            return emit_err(&OrchestrateError::new(
+                                "usage",
+                                "reason",
+                                "expected slug value after --reason",
+                            ));
+                        };
+                        if reason.is_some() {
+                            return emit_err(&OrchestrateError::new(
+                                "usage",
+                                "reason",
+                                "duplicate --reason",
+                            ));
+                        }
+                        let r = v.to_string_lossy().into_owned();
+                        if !valid_identifier(&r, 128) {
+                            return emit_err(&OrchestrateError::new(
+                                "invalid_input",
+                                "reason",
+                                "reason must be 1..=128 safe identifier characters",
+                            ));
+                        }
+                        reason = Some(r);
+                        idx += 2;
+                    }
+                    _ => {
+                        positional.push(tok.into_owned());
+                        idx += 1;
+                    }
+                }
+            }
+            let Some(name) = positional.first() else {
+                return emit_err(&OrchestrateError::new(
+                    "usage",
+                    "args",
+                    "expected rule name",
+                ));
+            };
+            match orch.resume_rule_with_sys(
+                &mut Host,
+                name,
+                evidence_ref.as_deref(),
+                reason.as_deref(),
+            ) {
                 Ok(rule) => {
                     if orch.store_dir.join("roles.json").exists()
                         || crate::store::service_socket(&Host).is_some()
@@ -7719,7 +8458,14 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
                             );
                         }
                     }
-                    emit_json(&json!({"status": "resumed", "rule": rule}))
+                    let mut out = json!({"status": "resumed", "rule": rule});
+                    if let Some(ev) = evidence_ref {
+                        out["evidence_ref"] = json!(ev);
+                    }
+                    if let Some(r) = reason {
+                        out["reason"] = json!(r);
+                    }
+                    emit_json(&out)
                 }
                 Err(e) => emit_err(&e),
             }
@@ -7777,6 +8523,7 @@ fn apply_rule_outcome_locked(
     ok: bool,
     failure_signature: Option<&str>,
     at: &str,
+    file_max_outbox_seq: u64,
 ) -> Option<AutoPauseRecord> {
     if !state.rules.contains_key(rule_name) {
         return None;
@@ -7835,23 +8582,262 @@ fn apply_rule_outcome_locked(
             mode,
         };
         state.paused_rules.insert(rule_name.to_owned(), rec.clone());
-        state.outbox_seq += 1;
-        let oid = format!("n{}", state.outbox_seq);
         let label = if mode == RuleMode::Muted {
             "auto-muted"
         } else {
             "auto-paused"
         };
-        state.outbox_pending.push(OutboxEntry {
-            id: oid,
-            at: at.to_owned(),
-            rule: rule_name.to_owned(),
-            event: format!("auto_paused:{rule_name}"),
-            text: format!("[{label}] {rule_name}: {reason}"),
-        });
+        stage_outbox_entry(
+            state,
+            file_max_outbox_seq,
+            at,
+            rule_name,
+            &format!("auto_paused:{rule_name}"),
+            format!("[{label}] {rule_name}: {reason}"),
+        );
         Some(rec)
     } else {
         None
+    }
+}
+
+fn ev_unverified(detail: impl Into<String>) -> OrchestrateError {
+    OrchestrateError::new("evidence_ref_unverified", "evidence_ref", detail)
+}
+
+fn parse_ap_version_sha(stdout: &str) -> Option<String> {
+    let first = stdout.lines().next().unwrap_or_default();
+    let words: Vec<&str> = first.split_whitespace().collect();
+    let cand = match words.as_slice() {
+        ["ap", _, k] => Some(*k),
+        ["ap", k] => Some(*k),
+        _ => None,
+    }?;
+    if cand.len() == 40 && cand.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(cand.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn verify_finding_evidence(
+    sys: &mut impl System,
+    store_dir: &Path,
+    rule_name: &str,
+    rec: &AutoPauseRecord,
+    paused_at_epoch: u64,
+    key: &str,
+) -> Result<(), OrchestrateError> {
+    if !valid_identifier(key, 128) {
+        return Err(ev_unverified("finding key invalid"));
+    }
+    let Some(Value::Object(fields)) = store_get_fields(sys, store_dir, "finding", key)
+        .map_err(|_| ev_unverified("finding read failed"))?
+    else {
+        return Err(ev_unverified(format!("finding {key} not found")));
+    };
+    let state = field_str(&fields, "state").unwrap_or_default();
+    if !matches!(state.as_str(), "closed" | "planned") {
+        return Err(ev_unverified(format!(
+            "finding {key} state {state} is not closed or planned"
+        )));
+    }
+    let ev_ts = field_str(&fields, "ended_at")
+        .filter(|s| !s.is_empty())
+        .or_else(|| field_str(&fields, "updated_at").filter(|s| !s.is_empty()))
+        .or_else(|| field_str(&fields, "last_seen_at").filter(|s| !s.is_empty()))
+        .and_then(|s| parse_utc_stamp(&s))
+        .ok_or_else(|| {
+            ev_unverified(format!(
+                "finding {key} lacks parseable updated/closed timestamp"
+            ))
+        })?;
+    if ev_ts < paused_at_epoch {
+        return Err(ev_unverified(format!(
+            "finding {key} timestamp precedes paused_at"
+        )));
+    }
+    let rule_lc = rule_name.to_ascii_lowercase();
+    let sig_lc = rec.failure_signature.to_ascii_lowercase();
+    let has_sig = !sig_lc.is_empty() && sig_lc != "unknown";
+    let hay = [
+        field_str(&fields, "summary").unwrap_or_default(),
+        field_str(&fields, "evidence").unwrap_or_default(),
+        field_str(&fields, "detector").unwrap_or_default(),
+    ]
+    .join(" ")
+    .to_ascii_lowercase();
+    if !hay.contains(&rule_lc) && !(has_sig && hay.contains(&sig_lc)) {
+        return Err(ev_unverified(format!(
+            "finding {key} does not name rule {rule_name} or failure_signature"
+        )));
+    }
+    Ok(())
+}
+
+fn verify_request_evidence(
+    sys: &mut impl System,
+    store_dir: &Path,
+    rule_name: &str,
+    paused_at_epoch: u64,
+    key: &str,
+) -> Result<(), OrchestrateError> {
+    if !valid_identifier(key, 128) {
+        return Err(ev_unverified("request key invalid"));
+    }
+    let Some(Value::Object(fields)) = store_get_fields(sys, store_dir, "request", key)
+        .map_err(|_| ev_unverified("request read failed"))?
+    else {
+        return Err(ev_unverified(format!("request {key} not found")));
+    };
+    let status = field_str(&fields, "status").unwrap_or_default();
+    if status != "current" {
+        return Err(ev_unverified(format!(
+            "request {key} status {status} is not current"
+        )));
+    }
+    let kind = field_str(&fields, "kind").unwrap_or_default();
+    if !matches!(kind.as_str(), "decision" | "order") {
+        return Err(ev_unverified(format!(
+            "request {key} kind {kind} is not decision or order"
+        )));
+    }
+    let said_at = field_str(&fields, "said_at")
+        .and_then(|s| parse_utc_stamp(&s))
+        .ok_or_else(|| ev_unverified(format!("request {key} lacks parseable said_at")))?;
+    if said_at < paused_at_epoch {
+        return Err(ev_unverified(format!(
+            "request {key} said_at precedes paused_at"
+        )));
+    }
+    let rule_lc = rule_name.to_ascii_lowercase();
+    let hay = [
+        field_str(&fields, "words").unwrap_or_default(),
+        field_str(&fields, "reading").unwrap_or_default(),
+    ]
+    .join(" ")
+    .to_ascii_lowercase();
+    if !hay.contains(&rule_lc) && !hay.contains("resume") {
+        return Err(ev_unverified(format!(
+            "request {key} does not name rule {rule_name} or resume"
+        )));
+    }
+    Ok(())
+}
+
+fn verify_installed_commit_evidence(
+    sys: &mut impl System,
+    store_dir: &Path,
+    paused_at_epoch: u64,
+    sha_raw: &str,
+) -> Result<(), OrchestrateError> {
+    if sha_raw.len() != 40 || !sha_raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(ev_unverified(
+            "installed_commit must be a 40-hex commit SHA",
+        ));
+    }
+    let sha = sha_raw.to_ascii_lowercase();
+    let env = sys.environment();
+    let ap_bin = env
+        .iter()
+        .find(|(k, _)| k == "AP_ORCHESTRATE_INSTALLED_AP")
+        .map(|(_, v)| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_INSTALLED_AP);
+    let last_json_path = env
+        .iter()
+        .find(|(k, _)| k == "AP_ORCHESTRATE_DELIVER_LAST_JSON")
+        .map(|(_, v)| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_DELIVER_LAST_JSON);
+
+    // Reject no-op deliver/last.json (`end == "current"`) matching this commit (or unspecified commit).
+    if let Ok(bytes) = sys.read(last_json_path)
+        && let Ok(v) = serde_json::from_slice::<Value>(&bytes)
+        && v["end"].as_str() == Some("current")
+    {
+        let tip = v["tip"].as_str().map(str::to_ascii_lowercase);
+        let to = v["to"].as_str().map(str::to_ascii_lowercase);
+        let from = v["from"].as_str().map(str::to_ascii_lowercase);
+        let matches_sha = tip.as_deref() == Some(sha.as_str())
+            || to.as_deref() == Some(sha.as_str())
+            || from.as_deref() == Some(sha.as_str())
+            || (tip.is_none() && to.is_none() && from.is_none());
+        if matches_sha {
+            return Err(ev_unverified("deliver/last.json reports no-op end=current"));
+        }
+    }
+
+    let ver_reply = sys
+        .call(ap_bin, &["--version".to_owned()], &Value::Null, 10_000)
+        .map_err(|_| ev_unverified("cannot run installed ap --version"))?;
+    if !ver_reply.success {
+        return Err(ev_unverified("installed ap --version failed"));
+    }
+    let stdout = String::from_utf8_lossy(&ver_reply.stdout);
+    let installed_sha = parse_ap_version_sha(&stdout)
+        .ok_or_else(|| ev_unverified("installed ap --version names no 40-hex commit SHA"))?;
+    if installed_sha != sha {
+        return Err(ev_unverified(format!(
+            "installed ap SHA {installed_sha} does not match {sha}"
+        )));
+    }
+
+    let installs = search_objects(
+        sys,
+        store_dir,
+        "install",
+        json!({
+            "all": [
+                {"eq": ["status", "closed"]},
+                {"eq": ["outcome", "installed"]},
+                {"eq": ["to", sha]}
+            ]
+        }),
+        100,
+    )
+    .map_err(|_| ev_unverified("work store install lookup failed"))?;
+    let verified = installs.into_iter().any(|(_, fields)| {
+        let status = field_str(&fields, "status").unwrap_or_default();
+        let outcome = field_str(&fields, "outcome").unwrap_or_default();
+        let to = field_str(&fields, "to")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let started_at = field_str(&fields, "started_at").and_then(|s| parse_utc_stamp(&s));
+        let closed_at = field_str(&fields, "closed_at").and_then(|s| parse_utc_stamp(&s));
+        status == "closed"
+            && outcome == "installed"
+            && to == sha
+            && started_at.is_some_and(|t| t >= paused_at_epoch)
+            && closed_at.is_some_and(|t| t > paused_at_epoch)
+    });
+    if !verified {
+        return Err(ev_unverified(format!(
+            "no closed installed work-store install object for {sha} after paused_at"
+        )));
+    }
+    Ok(())
+}
+
+fn verify_resume_evidence(
+    sys: &mut impl System,
+    store_dir: &Path,
+    rule_name: &str,
+    rec: &AutoPauseRecord,
+    evidence_ref: &str,
+) -> Result<(), OrchestrateError> {
+    let paused_at_epoch = parse_utc_stamp(&rec.paused_at)
+        .ok_or_else(|| ev_unverified("pause record lacks parseable paused_at"))?;
+    if let Some(key) = evidence_ref.strip_prefix("finding:") {
+        verify_finding_evidence(sys, store_dir, rule_name, rec, paused_at_epoch, key)
+    } else if let Some(key) = evidence_ref.strip_prefix("request:") {
+        verify_request_evidence(sys, store_dir, rule_name, paused_at_epoch, key)
+    } else if let Some(sha) = evidence_ref.strip_prefix("installed_commit:") {
+        verify_installed_commit_evidence(sys, store_dir, paused_at_epoch, sha)
+    } else {
+        Err(ev_unverified(
+            "evidence_ref must use finding:<key>, request:<key>, or installed_commit:<sha>",
+        ))
     }
 }
 
@@ -8155,7 +9141,9 @@ impl Orchestrator {
             return Err(OrchestrateError::new("unknown_rule", "rule", rule_name));
         }
         let at = crate::run::stamp(now);
-        let paused = apply_rule_outcome_locked(&mut state, rule_name, ok, failure_signature, &at);
+        let file_max = self.max_outbox_seq_in_file();
+        let paused =
+            apply_rule_outcome_locked(&mut state, rule_name, ok, failure_signature, &at, file_max);
         self.save_state_atomic(&state)?;
         Ok(paused)
     }
@@ -8223,7 +9211,11 @@ impl Orchestrator {
     /// Check whether a manual run of `rule_name` is permitted (`Disabled` refuses manual runs, `SF-02`).
     pub fn check_manual_run_allowed(&self, rule_name: &str) -> Result<(), OrchestrateError> {
         let state = self.load_state()?;
-        if state.rule_modes.get(rule_name) == Some(&RuleMode::Disabled) {
+        let rule = state
+            .rules
+            .get(rule_name)
+            .ok_or_else(|| OrchestrateError::new("unknown_rule", "rule", rule_name))?;
+        if effective_rule_mode(&state, rule).0 == RuleMode::Disabled {
             return Err(OrchestrateError::new(
                 "rule_disabled",
                 "rule",
@@ -8234,8 +9226,45 @@ impl Orchestrator {
     }
 
     pub fn resume_rule(&self, rule_name: &str) -> Result<AutomationRule, OrchestrateError> {
+        self.resume_rule_with_sys(&mut Host, rule_name, None, None)
+    }
+
+    pub fn resume_rule_with_evidence(
+        &self,
+        rule_name: &str,
+        evidence_ref: Option<&str>,
+        reason: Option<&str>,
+    ) -> Result<AutomationRule, OrchestrateError> {
+        self.resume_rule_with_sys(&mut Host, rule_name, evidence_ref, reason)
+    }
+
+    pub fn resume_rule_with_sys(
+        &self,
+        sys: &mut impl System,
+        rule_name: &str,
+        evidence_ref: Option<&str>,
+        _reason: Option<&str>,
+    ) -> Result<AutomationRule, OrchestrateError> {
         let _lock = self.acquire_lock()?;
         let mut state = self.load_state()?;
+        if !state.rules.contains_key(rule_name) {
+            return Err(OrchestrateError::new("unknown_rule", "rule", rule_name));
+        }
+        if let Some(rec) = state.paused_rules.get(rule_name) {
+            let trimmed_ev = evidence_ref.map(str::trim).filter(|s| !s.is_empty());
+            if !rec.manual {
+                let Some(ev_ref) = trimmed_ev else {
+                    return Err(OrchestrateError::new(
+                        "evidence_ref_unverified",
+                        "evidence_ref",
+                        format!("auto-paused rule {rule_name} requires verified --evidence-ref"),
+                    ));
+                };
+                verify_resume_evidence(sys, &self.store_dir, rule_name, rec, ev_ref)?;
+            } else if let Some(ev_ref) = trimmed_ev {
+                verify_resume_evidence(sys, &self.store_dir, rule_name, rec, ev_ref)?;
+            }
+        }
         let rule = state
             .rules
             .get_mut(rule_name)
@@ -8861,5 +9890,173 @@ mod w16_health_tests {
         assert!(v.get("rule_runs").is_some());
         assert!(v.get("rule_health").is_some());
         assert!(v.get("owing_use").is_none());
+    }
+
+    #[test]
+    fn effective_rule_mode_covers_all_10_partition_rows() {
+        let mk_rec = |mode: RuleMode| AutoPauseRecord {
+            rule: "r".into(),
+            reason: "sig".into(),
+            paused_at: "2026-12-20T00:00:00Z".into(),
+            failure_signature: "sig".into(),
+            consecutive_failures: 3,
+            manual: false,
+            mode,
+        };
+        let eval = |enabled: bool, map_m: Option<RuleMode>, rec_m: Option<RuleMode>| {
+            let mut state = DurableState::default();
+            let rule = mk_rule("r", "notify:local", enabled);
+            if let Some(m) = map_m {
+                state.rule_modes.insert("r".into(), m);
+            }
+            if let Some(m) = rec_m {
+                state.paused_rules.insert("r".into(), mk_rec(m));
+            }
+            effective_rule_mode(&state, &rule)
+        };
+        // Row 1: None, None, enabled=true -> Active, None
+        assert_eq!(eval(true, None, None), (RuleMode::Active, None));
+        // Row 2: None, None, enabled=false -> Disabled, None
+        assert_eq!(eval(false, None, None), (RuleMode::Disabled, None));
+        // Row 3: Some(Active), None, enabled=true -> Active, None
+        assert_eq!(
+            eval(true, Some(RuleMode::Active), None),
+            (RuleMode::Active, None)
+        );
+        // Row 4: Some(Active), None, enabled=false -> Disabled, EnabledFalseWithActiveMode
+        assert_eq!(
+            eval(false, Some(RuleMode::Active), None),
+            (
+                RuleMode::Disabled,
+                Some(ConflictKind::EnabledFalseWithActiveMode)
+            )
+        );
+        // Rows 5-7: Some(Muted|Paused|Disabled), None -> m_map, None
+        assert_eq!(
+            eval(true, Some(RuleMode::Muted), None),
+            (RuleMode::Muted, None)
+        );
+        assert_eq!(
+            eval(false, Some(RuleMode::Paused), None),
+            (RuleMode::Paused, None)
+        );
+        assert_eq!(
+            eval(true, Some(RuleMode::Disabled), None),
+            (RuleMode::Disabled, None)
+        );
+        // Row 8: None, Some(rec) -> rec.mode, None
+        assert_eq!(
+            eval(true, None, Some(RuleMode::Paused)),
+            (RuleMode::Paused, None)
+        );
+        assert_eq!(
+            eval(false, None, Some(RuleMode::Muted)),
+            (RuleMode::Muted, None)
+        );
+        // Row 9: equal non-Active -> x, None
+        assert_eq!(
+            eval(false, Some(RuleMode::Paused), Some(RuleMode::Paused)),
+            (RuleMode::Paused, None)
+        );
+        assert_eq!(
+            eval(false, Some(RuleMode::Disabled), Some(RuleMode::Disabled)),
+            (RuleMode::Disabled, None)
+        );
+        assert_eq!(
+            eval(false, Some(RuleMode::Muted), Some(RuleMode::Muted)),
+            (RuleMode::Muted, None)
+        );
+        // Row 10: mismatch or Active+paused -> max_severity, ZombieOrModeMismatch
+        assert_eq!(
+            eval(true, Some(RuleMode::Active), Some(RuleMode::Paused)),
+            (RuleMode::Paused, Some(ConflictKind::ZombieOrModeMismatch))
+        );
+        assert_eq!(
+            eval(false, Some(RuleMode::Muted), Some(RuleMode::Disabled)),
+            (RuleMode::Disabled, Some(ConflictKind::ZombieOrModeMismatch))
+        );
+        assert_eq!(
+            eval(false, Some(RuleMode::Paused), Some(RuleMode::Muted)),
+            (RuleMode::Paused, Some(ConflictKind::ZombieOrModeMismatch))
+        );
+        assert_eq!(
+            eval(true, Some(RuleMode::Active), Some(RuleMode::Active)),
+            (RuleMode::Active, Some(ConflictKind::ZombieOrModeMismatch))
+        );
+    }
+
+    #[test]
+    fn classify_owing_use_units_splits_legacy_cutoff_and_never_uses_done_at() {
+        let mk_unit = |entries: &[(&str, &str)]| -> Map<String, Value> {
+            entries
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), json!({"kind": "value", "value": *v})))
+                .collect()
+        };
+        let found = vec![
+            (
+                "u-typed".into(),
+                mk_unit(&[
+                    ("use", "use_check: {\"kind\":\"owed\",\"event\":\"e\"}"),
+                    ("merged_at", "2026-12-01T00:00:00Z"),
+                ]),
+            ),
+            (
+                "u-legacy-merged".into(),
+                mk_unit(&[
+                    ("use", "manual check"),
+                    ("merged_at", "2026-12-21T00:00:00Z"),
+                ]),
+            ),
+            (
+                "u-legacy-ended-fallback".into(),
+                mk_unit(&[
+                    ("use", "manual check"),
+                    ("ended_at", "2026-12-20T23:59:59Z"),
+                ]),
+            ),
+            (
+                "u-post-cutoff".into(),
+                mk_unit(&[
+                    ("use", "manual check"),
+                    ("merged_at", "2026-12-21T00:00:01Z"),
+                ]),
+            ),
+            (
+                "u-done-at-only".into(),
+                mk_unit(&[("use", "manual check"), ("done_at", "2026-01-01T00:00:00Z")]),
+            ),
+            (
+                "u-unparseable-merged".into(),
+                mk_unit(&[
+                    ("use", "manual check"),
+                    ("merged_at", "not-a-date"),
+                    ("ended_at", "2026-01-01T00:00:00Z"),
+                ]),
+            ),
+            ("u-missing-ts".into(), mk_unit(&[("use", "manual check")])),
+            ("u-none".into(), mk_unit(&[("use", "none: refactor")])),
+        ];
+        let s = classify_owing_use_units(found, DEFAULT_LEGACY_MANUAL_CUTOFF);
+        assert_eq!(s.legacy_manual_cutoff, "2026-12-21T00:00:00Z");
+        assert_eq!(s.typed_use_check_pending, 1);
+        assert_eq!(s.manual_legacy_grandfathered, 2);
+        assert_eq!(
+            s.manual_legacy_grandfathered_units,
+            vec!["u-legacy-ended-fallback", "u-legacy-merged"]
+        );
+        assert_eq!(s.manual_post_cutoff_owing, 4);
+        assert_eq!(
+            s.manual_post_cutoff_units,
+            vec![
+                "u-done-at-only",
+                "u-missing-ts",
+                "u-post-cutoff",
+                "u-unparseable-merged",
+            ]
+        );
+        assert_eq!(s.actionable_owing_use, 5);
+        assert_eq!(s.total, 7);
+        assert_eq!(s.manual_use_text_owing, 6);
     }
 }

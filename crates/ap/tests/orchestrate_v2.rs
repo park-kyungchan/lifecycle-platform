@@ -8,12 +8,157 @@ use ap::apollo_solver::{
 use ap::deliver_apollo::{
     ConstraintKind, DISK_FLOOR_MIB, DISPATCH_DISK_FLOOR_MIB, PlanStatus, SpokeMode,
 };
+use ap::host::{Answer, Failure, Reply, System};
 use ap::orchestrate::{
     AUTO_PAUSE_CONSECUTIVE_FAILURES, AUTO_PAUSE_WINDOW_FAILURES, AUTO_PAUSE_WINDOW_SIZE,
-    AutomationRule, Orchestrator, RuleMode,
+    AutomationRule, DEFAULT_LEGACY_MANUAL_CUTOFF, DurableState, Orchestrator, OutboxEntry,
+    RuleCondition, RuleMode,
 };
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+struct FakeTruthSystem {
+    ont_replies: VecDeque<Result<Value, Failure>>,
+    ont_calls: Vec<(Vec<String>, Value)>,
+    ap_version: String,
+    files: BTreeMap<String, Vec<u8>>,
+    env: Vec<(String, String)>,
+}
+
+impl FakeTruthSystem {
+    fn new() -> Self {
+        Self {
+            ont_replies: VecDeque::new(),
+            ont_calls: Vec::new(),
+            ap_version: String::new(),
+            files: BTreeMap::new(),
+            env: Vec::new(),
+        }
+    }
+
+    fn push_ont(&mut self, v: Value) {
+        self.ont_replies.push_back(Ok(v));
+    }
+}
+
+fn utc_stamp(t: SystemTime) -> String {
+    let secs = t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    let hh = rem / 3_600;
+    let mm = (rem % 3_600) / 60;
+    let ss = rem % 60;
+    format!("{year:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
+}
+
+impl System for FakeTruthSystem {
+    fn call(&mut self, program: &str, args: &[String], input: &Value, _ms: u64) -> Answer {
+        if program == "ont" {
+            self.ont_calls.push((args.to_vec(), input.clone()));
+            return match self.ont_replies.pop_front() {
+                Some(Ok(v)) => {
+                    let bytes = serde_json::to_vec(&v).unwrap();
+                    Ok(Reply {
+                        success: v["status"] != "refused",
+                        exit: Some(if v["status"] != "refused" { 0 } else { 1 }),
+                        stdout: bytes.clone(),
+                        bytes,
+                    })
+                }
+                Some(Err(f)) => Err(f),
+                None => Err(Failure {
+                    code: "unexpected_ont_call",
+                    field: "ont".to_owned(),
+                    detail: json!({"args": args, "input": input}),
+                }),
+            };
+        }
+        if args.as_slice() == ["--version"] {
+            let bytes = self.ap_version.as_bytes().to_vec();
+            return Ok(Reply {
+                success: !self.ap_version.is_empty(),
+                exit: Some(if !self.ap_version.is_empty() { 0 } else { 1 }),
+                stdout: bytes.clone(),
+                bytes,
+            });
+        }
+        Err(Failure {
+            code: "unexpected_program",
+            field: program.to_owned(),
+            detail: json!({"program": program, "args": args}),
+        })
+    }
+
+    fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
+        self.files
+            .get(path)
+            .cloned()
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, path))
+    }
+
+    fn environment(&self) -> Vec<(String, String)> {
+        self.env.clone()
+    }
+
+    fn pause(&mut self, _d: Duration) {}
+}
+
+fn wrap_obj(kind: &str, key: &str, head: &str, fields: Value) -> Value {
+    let wrapped: serde_json::Map<String, Value> = fields
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(k, v)| (k.clone(), json!({"kind": "value", "value": v})))
+        .collect();
+    json!({
+        "status": "ok",
+        "result": {
+            "objects": [{
+                "id": {"type": kind, "native_key": key},
+                "head": head,
+                "observations": [{"revision": head, "fields": wrapped}]
+            }]
+        }
+    })
+}
+
+fn wrap_search(kind: &str, objects: Vec<(&str, Value)>) -> Value {
+    let objs: Vec<Value> = objects
+        .into_iter()
+        .map(|(key, fields)| {
+            let wrapped: serde_json::Map<String, Value> = fields
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(k, v)| (k.clone(), json!({"kind": "value", "value": v})))
+                .collect();
+            json!({
+                "id": {"type": kind, "native_key": key},
+                "head": {"revision": "h1", "fields": wrapped}
+            })
+        })
+        .collect();
+    json!({
+        "status": "ok",
+        "result": {
+            "basis": {"qualified": true},
+            "objects": objs,
+            "continuation": null
+        }
+    })
+}
 
 #[test]
 fn scn_01_write_set_partition_collision_and_dashboard_parallel() {
@@ -408,14 +553,49 @@ fn scn_05_auto_pause_circuit_breaker_and_manual_resume() {
     assert!(st.paused_rules.contains_key("deliver-run-on-merge"));
     assert_eq!(st.outbox_pending.len(), 1);
 
-    // Manual resume re-enables and clears auto-pause record.
-    let resumed = orch.resume_rule("deliver-run-on-merge").unwrap();
+    // Bare resume on auto-paused rule MUST fail closed with evidence_ref_unverified and 0 mutation.
+    let err = orch.resume_rule("deliver-run-on-merge").unwrap_err();
+    assert_eq!(err.code, "evidence_ref_unverified");
+    assert!(!orch.load_state().unwrap().rules["deliver-run-on-merge"].enabled);
+    assert!(
+        orch.load_state()
+            .unwrap()
+            .paused_rules
+            .contains_key("deliver-run-on-merge")
+    );
+
+    // Causal resume with verified finding re-enables and clears auto-pause record.
+    let after_ts = utc_stamp(now + Duration::from_secs(60));
+    let mut fake = FakeTruthSystem::new();
+    fake.push_ont(wrap_obj(
+        "finding",
+        "f-fix-1",
+        "h1",
+        json!({
+            "state": "closed",
+            "ended_at": after_ts,
+            "summary": "resolved deliver-run-on-merge etc_differs",
+            "evidence": "fixed",
+            "detector": "watch:delivery"
+        }),
+    ));
+    let resumed = orch
+        .resume_rule_with_sys(
+            &mut fake,
+            "deliver-run-on-merge",
+            Some("finding:f-fix-1"),
+            Some("fixed_etc"),
+        )
+        .unwrap();
     assert!(resumed.enabled);
     let st2 = orch.load_state().unwrap();
     assert!(!st2.paused_rules.contains_key("deliver-run-on-merge"));
+    assert!(
+        !st2.rule_recent_outcomes
+            .contains_key("deliver-run-on-merge")
+    );
 
     // Intervening success resets consecutive failure count and prevents false auto-pause.
-    let _ = orch.resume_rule("deliver-run-on-merge").unwrap();
     assert!(
         orch.record_rule_outcome("deliver-run-on-merge", false, Some("etc_differs"), now)
             .unwrap()
@@ -468,7 +648,26 @@ fn scn_05_auto_pause_circuit_breaker_and_manual_resume() {
     );
 
     // Post-resume single transient failure must NOT re-trip Auto-Mute (`SF-02`).
-    let _ = orch.resume_rule("deliver-run-on-merge").unwrap();
+    fake.push_ont(wrap_obj(
+        "request",
+        "req-resume-1",
+        "h1",
+        json!({
+            "status": "current",
+            "kind": "order",
+            "said_at": after_ts,
+            "words": "resume deliver-run-on-merge",
+            "reading": "owner orders resume"
+        }),
+    ));
+    let _ = orch
+        .resume_rule_with_sys(
+            &mut fake,
+            "deliver-run-on-merge",
+            Some("request:req-resume-1"),
+            None,
+        )
+        .unwrap();
     assert!(
         orch.record_rule_outcome("deliver-run-on-merge", false, Some("transient-1"), now)
             .unwrap()
@@ -691,4 +890,558 @@ fn work55_schema_criteria_and_grants_contract() {
             assert!(fns.contains(&"sql_orchestrator_queue"), "role={role:?}");
         }
     }
+}
+
+#[test]
+fn upsert_rule_never_clears_or_overwrites_non_active_mode_or_pause_record() {
+    let tmp = std::env::temp_dir().join(format!("ap-orch-v2-upsert-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    let orch = Orchestrator::with_store(&tmp, "/nonexistent/store");
+    let rule = AutomationRule {
+        name: "guarded-rule".to_owned(),
+        event_kind: "unit_merged".to_owned(),
+        condition: RuleCondition {
+            always: true,
+            ..Default::default()
+        },
+        effect_action: "notify:local".to_owned(),
+        fallback_action: None,
+        enabled: true,
+        cooldown_seconds: 0,
+        last_fired_at: None,
+        max_retries: Some(3),
+        request: None,
+    };
+    orch.upsert_rule(rule.clone()).unwrap();
+    let now = UNIX_EPOCH + Duration::from_secs(1_766_136_000);
+    orch.pause_rule("guarded-rule", "owner_hold", now).unwrap();
+
+    // Upserting again with enabled=true MUST keep rule_modes, paused_rules, and effective disabled state.
+    let saved = orch.upsert_rule(rule).unwrap();
+    assert!(!saved.enabled);
+    let st = orch.load_state().unwrap();
+    assert_eq!(st.rule_modes.get("guarded-rule"), Some(&RuleMode::Paused));
+    assert!(st.paused_rules.contains_key("guarded-rule"));
+    assert!(!st.rules["guarded-rule"].enabled);
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn sync_to_store_compares_and_writes_mode_and_enabled_on_muted_to_paused() {
+    let tmp = std::env::temp_dir().join(format!("ap-orch-v2-sync-{}", std::process::id()));
+    let store = tmp.join("store");
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&store).unwrap();
+    let orch = Orchestrator::with_store(&tmp, &store);
+    orch.upsert_rule(AutomationRule {
+        name: "sync-mode-rule".to_owned(),
+        event_kind: "unit_merged".to_owned(),
+        condition: RuleCondition {
+            always: true,
+            ..Default::default()
+        },
+        effect_action: "notify:local".to_owned(),
+        fallback_action: None,
+        enabled: true,
+        cooldown_seconds: 0,
+        last_fired_at: None,
+        max_retries: Some(3),
+        request: None,
+    })
+    .unwrap();
+    let now = UNIX_EPOCH + Duration::from_secs(1_766_136_000);
+    orch.pause_rule("sync-mode-rule", "manual_hold", now)
+        .unwrap();
+
+    // Store currently has mode=muted, enabled=false -> MUST sync because mode changed Muted -> Paused!
+    let cond = serde_json::to_string(&RuleCondition {
+        always: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut fake = FakeTruthSystem::new();
+    fake.push_ont(wrap_obj(
+        "automation_rule",
+        "sync-mode-rule",
+        "h1",
+        json!({
+            "event_kind": "unit_merged",
+            "condition": cond,
+            "effect_action": "notify:local",
+            "enabled": false,
+            "mode": "muted",
+            "cooldown_seconds": 0,
+        }),
+    ));
+    fake.push_ont(json!({"status": "ok", "result": {"outcome": "applied"}}));
+    let rep = orch.sync_to_store_for_euid(&mut fake, 0);
+    assert_eq!(rep.rules_synced, 1);
+    assert_eq!(rep.rules_unchanged, 0);
+    let apply_call = fake
+        .ont_calls
+        .iter()
+        .find(|(a, _)| a.first().map(String::as_str) == Some("action"))
+        .unwrap();
+    assert_eq!(apply_call.1["parameters"]["mode"], "paused");
+    assert_eq!(apply_call.1["parameters"]["enabled"], false);
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn causal_resume_verifies_all_three_evidence_kinds_and_rejects_bad_or_noop() {
+    let tmp = std::env::temp_dir().join(format!("ap-orch-v2-causal-{}", std::process::id()));
+    let store = tmp.join("store");
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&store).unwrap();
+    let orch = Orchestrator::with_store(&tmp, &store);
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    let t_pause = UNIX_EPOCH + Duration::from_secs(1_766_136_000);
+    let before = utc_stamp(t_pause - Duration::from_secs(10));
+    let after = utc_stamp(t_pause + Duration::from_secs(60));
+    let after_close = utc_stamp(t_pause + Duration::from_secs(90));
+
+    let reset_auto_pause = || {
+        orch.upsert_rule(AutomationRule {
+            name: "causal-rule".to_owned(),
+            event_kind: "unit_merged".to_owned(),
+            condition: RuleCondition {
+                always: true,
+                ..Default::default()
+            },
+            effect_action: "deliver:run".to_owned(),
+            fallback_action: None,
+            enabled: true,
+            cooldown_seconds: 0,
+            last_fired_at: None,
+            max_retries: Some(3),
+            request: None,
+        })
+        .unwrap();
+        for _ in 0..AUTO_PAUSE_CONSECUTIVE_FAILURES {
+            let _ = orch
+                .record_rule_outcome("causal-rule", false, Some("boom_sig"), t_pause)
+                .unwrap();
+        }
+    };
+
+    // 1. Pre-pause finding rejected with zero state mutation.
+    reset_auto_pause();
+    let mut fake = FakeTruthSystem::new();
+    fake.push_ont(wrap_obj(
+        "finding",
+        "f-old",
+        "h1",
+        json!({"state": "closed", "ended_at": before, "summary": "causal-rule", "detector": "watch:delivery"}),
+    ));
+    let e = orch
+        .resume_rule_with_sys(&mut fake, "causal-rule", Some("finding:f-old"), None)
+        .unwrap_err();
+    assert_eq!(e.code, "evidence_ref_unverified");
+    assert!(
+        orch.load_state()
+            .unwrap()
+            .paused_rules
+            .contains_key("causal-rule")
+    );
+
+    // 2. Unknown prefix rejected with zero state mutation.
+    let e2 = orch
+        .resume_rule_with_sys(
+            &mut fake,
+            "causal-rule",
+            Some("url:https://example.com"),
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(e2.code, "evidence_ref_unverified");
+
+    // 3. No-op deliver/last.json end=current rejected for installed_commit.
+    let mut fake_noop = FakeTruthSystem::new();
+    fake_noop.ap_version = format!("ap 0.1.0 {sha}\n");
+    fake_noop.files.insert(
+        "/var/lib/agent-platform/deliver/last.json".to_owned(),
+        serde_json::to_vec(&json!({"end": "current", "tip": sha})).unwrap(),
+    );
+    let e3 = orch
+        .resume_rule_with_sys(
+            &mut fake_noop,
+            "causal-rule",
+            Some(&format!("installed_commit:{sha}")),
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(e3.code, "evidence_ref_unverified");
+
+    // 4. Valid installed_commit with closed installed object after paused_at succeeds atomically.
+    let mut fake_ok = FakeTruthSystem::new();
+    fake_ok.ap_version = format!("ap 0.1.0 {sha}\n");
+    fake_ok.push_ont(wrap_search(
+        "install",
+        vec![(
+            "inst-1",
+            json!({
+                "status": "closed",
+                "outcome": "installed",
+                "to": sha,
+                "started_at": after,
+                "closed_at": after_close,
+            }),
+        )],
+    ));
+    let resumed = orch
+        .resume_rule_with_sys(
+            &mut fake_ok,
+            "causal-rule",
+            Some(&format!("installed_commit:{sha}")),
+            Some("deployed_fix"),
+        )
+        .unwrap();
+    assert!(resumed.enabled);
+    let st = orch.load_state().unwrap();
+    assert_eq!(st.rule_modes.get("causal-rule"), Some(&RuleMode::Active));
+    assert!(st.rules["causal-rule"].enabled);
+    assert!(!st.paused_rules.contains_key("causal-rule"));
+    assert!(!st.rule_recent_outcomes.contains_key("causal-rule"));
+
+    // 5. Planned finding naming failure_signature succeeds.
+    reset_auto_pause();
+    let mut fake_f = FakeTruthSystem::new();
+    fake_f.push_ont(wrap_obj(
+        "finding",
+        "f-plan",
+        "h1",
+        json!({"state": "planned", "last_seen_at": after, "summary": "fix boom_sig", "detector": "watch:delivery"}),
+    ));
+    assert!(
+        orch.resume_rule_with_sys(&mut fake_f, "causal-rule", Some("finding:f-plan"), None)
+            .unwrap()
+            .enabled
+    );
+
+    // 6. Current request (order/decision) with said_at >= paused_at naming rule or 'resume' succeeds.
+    reset_auto_pause();
+    let mut fake_r = FakeTruthSystem::new();
+    fake_r.push_ont(wrap_obj(
+        "request",
+        "req-1",
+        "h1",
+        json!({"status": "current", "kind": "decision", "said_at": after, "words": "ok resume it", "reading": "resume"}),
+    ));
+    assert!(
+        orch.resume_rule_with_sys(&mut fake_r, "causal-rule", Some("request:req-1"), None)
+            .unwrap()
+            .enabled
+    );
+
+    // 7. Pre-pause request rejected.
+    reset_auto_pause();
+    let mut fake_r_old = FakeTruthSystem::new();
+    fake_r_old.push_ont(wrap_obj(
+        "request",
+        "req-old",
+        "h1",
+        json!({"status": "current", "kind": "order", "said_at": before, "words": "resume causal-rule", "reading": "resume"}),
+    ));
+    assert_eq!(
+        orch.resume_rule_with_sys(
+            &mut fake_r_old,
+            "causal-rule",
+            Some("request:req-old"),
+            None
+        )
+        .unwrap_err()
+        .code,
+        "evidence_ref_unverified"
+    );
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cli_orchestrate_disable_and_run_manual_refuse_disabled() {
+    let tmp = std::env::temp_dir().join(format!("ap-orch-v2-dis-{}", std::process::id()));
+    let store = tmp.join("store");
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&store).unwrap();
+    let bin = env!("CARGO_BIN_EXE_ap");
+    let tmp_s = tmp.to_str().unwrap();
+    let store_s = store.to_str().unwrap();
+    let orch = Orchestrator::with_store(&tmp, &store);
+    orch.upsert_rule(AutomationRule {
+        name: "cli-dis-rule".to_owned(),
+        event_kind: "unit_merged".to_owned(),
+        condition: Default::default(),
+        effect_action: "notify:local".to_owned(),
+        fallback_action: None,
+        enabled: true,
+        cooldown_seconds: 0,
+        last_fired_at: None,
+        max_retries: Some(3),
+        request: None,
+    })
+    .unwrap();
+
+    // Active rule admits --manual.
+    let run_ok = std::process::Command::new(bin)
+        .args([
+            "orchestrate",
+            "run",
+            "cli-dis-rule",
+            "--manual",
+            "--state-dir",
+            tmp_s,
+            "--store",
+            store_s,
+        ])
+        .output()
+        .unwrap();
+    assert!(run_ok.status.success());
+
+    // Disable via CLI.
+    let dis = std::process::Command::new(bin)
+        .args([
+            "orchestrate",
+            "disable",
+            "cli-dis-rule",
+            "--reason",
+            "owner_stop",
+            "--state-dir",
+            tmp_s,
+            "--store",
+            store_s,
+        ])
+        .output()
+        .unwrap();
+    assert!(dis.status.success());
+    let dv: Value = serde_json::from_slice(&dis.stdout).unwrap();
+    assert_eq!(dv["status"], "disabled");
+    assert_eq!(dv["pause"]["mode"], "disabled");
+
+    // Disabled rule refuses --manual.
+    let run_no = std::process::Command::new(bin)
+        .args([
+            "orchestrate",
+            "run",
+            "cli-dis-rule",
+            "--manual",
+            "--state-dir",
+            tmp_s,
+            "--store",
+            store_s,
+        ])
+        .output()
+        .unwrap();
+    assert!(!run_no.status.success());
+    assert!(String::from_utf8_lossy(&run_no.stderr).contains("rule_disabled"));
+
+    // Auto-pause rule refuses bare CLI resume with evidence_ref_unverified.
+    orch.resume_rule("cli-dis-rule").unwrap();
+    let now = SystemTime::now();
+    for _ in 0..AUTO_PAUSE_CONSECUTIVE_FAILURES {
+        let _ = orch.record_rule_outcome("cli-dis-rule", false, Some("bad_sig"), now);
+    }
+    let bad_res = std::process::Command::new(bin)
+        .args([
+            "orchestrate",
+            "resume",
+            "cli-dis-rule",
+            "--state-dir",
+            tmp_s,
+            "--store",
+            store_s,
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_res.status.success());
+    assert!(String::from_utf8_lossy(&bad_res.stderr).contains("evidence_ref_unverified"));
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn outbox_sanitization_zero_secret_leakage_across_text_event_and_legacy_pending() {
+    let tmp = std::env::temp_dir().join(format!("ap-orch-v2-sec-{}", std::process::id()));
+    let store = tmp.join("store");
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&store).unwrap();
+    let orch = Orchestrator::with_store(&tmp, &store);
+    orch.upsert_rule(AutomationRule {
+        name: "urgent-rule".to_owned(),
+        event_kind: "finding_urgent".to_owned(),
+        condition: RuleCondition {
+            always: true,
+            ..Default::default()
+        },
+        effect_action: "notify:local".to_owned(),
+        fallback_action: None,
+        enabled: true,
+        cooldown_seconds: 0,
+        last_fired_at: None,
+        max_retries: Some(3),
+        request: None,
+    })
+    .unwrap();
+
+    let sec_key = "SECRET_KEY_9911";
+    let sec_det = "PRIVATE_DETECTOR_8822";
+    let sec_sum = "TOP_SECRET_SUMMARY_7733";
+    let sec_leg = "LEGACY_TOKEN_6644";
+    let sec_chs = "CHS_SECRET_5533";
+    let sec_qwl = "QWL_PII_4422";
+    let sec_dlv = "DLV_SECRET_3311";
+    let sec_dig = "DIG_SECRET_2200";
+    let secrets = [
+        sec_key, sec_det, sec_sum, sec_leg, sec_chs, sec_qwl, sec_dlv, sec_dig,
+    ];
+
+    let now = SystemTime::now();
+    let ts = utc_stamp(now);
+
+    // Seed legacy outbox_pending entries for all 5 structured templates with unsafe variable slots.
+    let mut st: DurableState =
+        serde_json::from_slice(&fs::read(tmp.join("state.json")).unwrap()).unwrap();
+    st.outbox_pending = vec![
+        OutboxEntry {
+            id: "n1".into(),
+            at: ts.clone(),
+            rule: "r".into(),
+            event: format!("finding-urgent:{sec_leg}"),
+            text: format!("[urgent] {sec_leg} (incident/watch:services): {sec_sum}"),
+        },
+        OutboxEntry {
+            id: "n2".into(),
+            at: ts.clone(),
+            rule: "r".into(),
+            event: "check_host_switch".into(),
+            text: format!("check_host_switch: host=cloud reason={sec_chs}=bad"),
+        },
+        OutboxEntry {
+            id: "n3".into(),
+            at: ts.clone(),
+            rule: "r".into(),
+            event: "quota_weekly_low".into(),
+            text: format!(
+                "quota_weekly_low: agy {sec_qwl}@corp 10% left, resets 2026-12-20T00:00:00Z"
+            ),
+        },
+        OutboxEntry {
+            id: "n4".into(),
+            at: ts.clone(),
+            rule: "r".into(),
+            event: "level:merge:u-1".into(),
+            text: format!("[fallback] deliver:run u-1: {sec_dlv} leak"),
+        },
+        OutboxEntry {
+            id: "n5".into(),
+            at: ts.clone(),
+            rule: "r".into(),
+            event: "digest:2026-W51".into(),
+            text: format!("weekly digest 2026-W51: urgent=1 act=1 info=0; oldest_act=[{sec_dig}]"),
+        },
+    ];
+    st.outbox_seq = 5;
+    fs::write(
+        tmp.join("state.json"),
+        serde_json::to_vec_pretty(&st).unwrap(),
+    )
+    .unwrap();
+
+    // Tick processes legacy pending + live urgent finding with synthetic secrets in key/detector/summary.
+    let mut fake = FakeTruthSystem::new();
+    fake.push_ont(wrap_search(
+        "finding",
+        vec![(
+            sec_key,
+            json!({
+                "severity": "urgent",
+                "kind": "bogus_kind",
+                "detector": sec_det,
+                "summary": sec_sum,
+                "first_seen_at": ts,
+            }),
+        )],
+    ));
+    let rep = orch.tick_with(&mut fake, now).unwrap();
+    assert_eq!(rep.rules_fired, 1);
+
+    // Check raw outbox.jsonl has 0/N secret leakage.
+    let raw_outbox = fs::read_to_string(tmp.join("outbox.jsonl")).unwrap();
+    for s in secrets {
+        assert!(
+            !raw_outbox.contains(s),
+            "outbox.jsonl leaked {s}: {raw_outbox}"
+        );
+    }
+    assert!(raw_outbox.contains("finding_sha12:"));
+    assert!(raw_outbox.contains("(invalid/unknown_detector)"));
+    assert!(raw_outbox.contains("[redacted_legacy_outbox_entry]"));
+
+    // Check status_with_store outbox_recent has 0/N secret leakage across both event and text.
+    fake.push_ont(wrap_search("unit", vec![]));
+    let status = orch.status_with_store(&mut fake).unwrap();
+    for e in &status.outbox_recent {
+        for s in secrets {
+            assert!(
+                !e.event.contains(s),
+                "outbox_recent.event leaked {s}: {:?}",
+                e
+            );
+            assert!(
+                !e.text.contains(s),
+                "outbox_recent.text leaked {s}: {:?}",
+                e
+            );
+        }
+    }
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn status_with_store_surfaces_owing_use_cutoff_and_canonical_modes() {
+    let tmp = std::env::temp_dir().join(format!("ap-orch-v2-stat-{}", std::process::id()));
+    let store = tmp.join("store");
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&store).unwrap();
+    let orch = Orchestrator::with_store(&tmp, &store);
+    orch.upsert_rule(AutomationRule {
+        name: "r-active".to_owned(),
+        event_kind: "unit_merged".to_owned(),
+        condition: Default::default(),
+        effect_action: "notify:local".to_owned(),
+        fallback_action: None,
+        enabled: true,
+        cooldown_seconds: 0,
+        last_fired_at: None,
+        max_retries: Some(3),
+        request: None,
+    })
+    .unwrap();
+    let mut fake = FakeTruthSystem::new();
+    fake.push_ont(wrap_search(
+        "unit",
+        vec![
+            (
+                "u-leg",
+                json!({"use": "manual check", "merged_at": "2026-12-20T00:00:00Z"}),
+            ),
+            (
+                "u-post",
+                json!({"use": "manual check", "ended_at": "2026-12-22T00:00:00Z"}),
+            ),
+            (
+                "u-miss",
+                json!({"use": "manual check", "done_at": "2025-01-01T00:00:00Z"}),
+            ),
+        ],
+    ));
+    let report = orch.status_with_store(&mut fake).unwrap();
+    assert_eq!(
+        report.effective_modes.get("r-active"),
+        Some(&RuleMode::Active)
+    );
+    let ou = report.owing_use.unwrap();
+    assert_eq!(ou.legacy_manual_cutoff, DEFAULT_LEGACY_MANUAL_CUTOFF);
+    assert_eq!(ou.manual_legacy_grandfathered, 1);
+    assert_eq!(ou.manual_post_cutoff_owing, 2);
+    assert_eq!(ou.actionable_owing_use, 2);
+    let _ = fs::remove_dir_all(&tmp);
 }

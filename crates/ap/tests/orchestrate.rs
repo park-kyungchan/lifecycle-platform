@@ -16,6 +16,19 @@ use ap::orchestrate::{
     use_check_unit_args,
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+fn f_sha(key: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(key.as_bytes());
+    let d = h.finalize();
+    let hex: String = d.iter().map(|b| format!("{b:02x}")).collect();
+    format!("finding_sha12:{}", &hex[..12])
+}
+
+fn f_ev(key: &str) -> String {
+    format!("finding-urgent:{}", f_sha(key))
+}
 use std::{
     collections::{BTreeMap, VecDeque},
     fs,
@@ -989,8 +1002,10 @@ fn urgent_finding_notifies_once_and_skips_repeat_next_tick() {
     assert_eq!(lines.len(), 2);
     assert_eq!(lines[0].id, "n1");
     assert_eq!(lines[1].id, "n2");
-    assert_eq!(lines[0].event, "finding-urgent:f-1");
-    assert_eq!(lines[1].event, "finding-urgent:f-2");
+    assert_eq!(lines[0].event, f_ev("f-1"));
+    assert_eq!(lines[1].event, f_ev("f-2"));
+    assert!(!lines[0].text.contains("disk > 90%"));
+    assert!(lines[0].text.contains(&f_sha("f-1")));
     assert_eq!(lines[0].rule, "urgent-notify");
 
     // Synthetic events are never persisted in `inbox`.
@@ -1366,9 +1381,10 @@ fn weekly_digest_once_per_iso_week_across_year_boundary_and_missed_monday() {
     assert_eq!(outbox_lines.len(), 1);
     assert_eq!(outbox_lines[0].event, "digest:2025-W01");
     assert!(outbox_lines[0].text.contains("urgent=1 act=12 info=3"));
-    assert!(outbox_lines[0].text.contains("act-01"));
-    assert!(outbox_lines[0].text.contains("act-10"));
-    assert!(!outbox_lines[0].text.contains("act-11"));
+    assert!(outbox_lines[0].text.contains(&f_sha("act-01")));
+    assert!(outbox_lines[0].text.contains(&f_sha("act-10")));
+    assert!(!outbox_lines[0].text.contains("act-01"));
+    assert!(!outbox_lines[0].text.contains(&f_sha("act-11")));
     assert!(!outbox_lines[0].text.contains("secret-summary"));
 
     // Tick 2: Wednesday 2025-01-01 (new calendar year, STILL ISO 2025-W01) -> zero ont calls, idle!
@@ -1520,9 +1536,9 @@ fn status_shows_rule_runs_and_outbox_recent_bounded() {
     assert_eq!(st.rule_runs["unused-rule"].last_fired_at, None);
 
     assert_eq!(st.outbox_recent.len(), 3);
-    assert_eq!(st.outbox_recent[0].event, "finding-urgent:f-4");
-    assert_eq!(st.outbox_recent[1].event, "finding-urgent:f-3");
-    assert_eq!(st.outbox_recent[2].event, "finding-urgent:f-2");
+    assert_eq!(st.outbox_recent[0].event, f_ev("f-4"));
+    assert_eq!(st.outbox_recent[1].event, f_ev("f-3"));
+    assert_eq!(st.outbox_recent[2].event, f_ev("f-2"));
 
     let dir2 = TempDir::new("status-trunc");
     let orch2 = Orchestrator::with_store(dir2.path(), "/fake/sql-store");
@@ -1550,13 +1566,15 @@ fn status_shows_rule_runs_and_outbox_recent_bounded() {
             .unwrap(),
     )
     .unwrap();
-    assert!(raw_entry.text.len() > 200);
+    assert!(!raw_entry.text.contains(&long_summary));
+    assert!(!raw_entry.text.contains("f-long"));
+    assert!(raw_entry.text.contains(&f_sha("f-long")));
     let st2 = orch2.status_at(cli_now).unwrap();
     assert_eq!(st2.outbox_recent.len(), 1);
     assert!(st2.outbox_recent[0].text.len() <= 200);
-    assert!(st2.outbox_recent[0].text.len() < raw_entry.text.len());
-    assert!(raw_entry.text.starts_with(&st2.outbox_recent[0].text));
-    assert!(st2.outbox_recent[0].text.contains("f-long"));
+    assert!(st2.outbox_recent[0].text.contains(&f_sha("f-long")));
+    assert!(!st2.outbox_recent[0].text.contains("f-long"));
+    assert!(!st2.outbox_recent[0].text.contains(&long_summary));
 
     // Verify CLI status JSON includes rule_runs and outbox_recent, and accepts --store.
     let sd2 = dir2.path().to_str().unwrap();
@@ -1823,8 +1841,8 @@ fn transactional_outbox_reescalation_after_resolve_with_pending_undelivered() {
     assert_eq!(delivered.len(), 2);
     assert_eq!(delivered[0].id, "n1");
     assert_eq!(delivered[1].id, "n2");
-    assert_eq!(delivered[0].event, "finding-urgent:f-1");
-    assert_eq!(delivered[1].event, "finding-urgent:f-1");
+    assert_eq!(delivered[0].event, f_ev("f-1"));
+    assert_eq!(delivered[1].event, f_ev("f-1"));
 
     // Re-stage crash after delivering n1 & n2 before clearing outbox_pending -> id check prevents duplicates.
     let mut st3: DurableState =
@@ -1986,7 +2004,7 @@ fn truncation_of_outbox_then_reescalation_notifies() {
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
     assert_eq!(after_trimmed.len(), 2);
-    assert_eq!(after_trimmed[1].event, "finding-urgent:f-1");
+    assert_eq!(after_trimmed[1].event, f_ev("f-1"));
 
     // 5. f-1 resolves again, outbox is manually truncated to empty, then f-1 re-escalates -> notifies.
     fake.push_ok(f0_only_reply);
@@ -2001,7 +2019,7 @@ fn truncation_of_outbox_then_reescalation_notifies() {
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
     assert_eq!(after_empty.len(), 1);
-    assert_eq!(after_empty[0].event, "finding-urgent:f-1");
+    assert_eq!(after_empty[0].event, f_ev("f-1"));
 
     // 6. Manual truncation while pending lines exist re-appends pending lines cleanly without suppressing any,
     // and replay when one of those lines is already in the file skips that line via id check.
@@ -2078,7 +2096,7 @@ fn transactional_outbox_corrupt_or_unreadable_keeps_pending_and_records_effect_f
     fs::write(dir_partial.path().join("outbox.jsonl"), &partial_content).unwrap();
     let st_p = orch_p.status_at(utc_secs(2026, 12, 8, 12)).unwrap();
     assert_eq!(st_p.outbox_recent.len(), 1);
-    assert_eq!(st_p.outbox_recent[0].event, "finding-urgent:f-1");
+    assert_eq!(st_p.outbox_recent[0].event, f_ev("f-1"));
     assert_eq!(
         fs::read_to_string(dir_partial.path().join("outbox.jsonl")).unwrap(),
         partial_content
@@ -2908,7 +2926,7 @@ fn outbox_eof_fragment_before_reappend_tolerated_by_status_and_tick() {
     let status = orch.status_at(utc_secs(2026, 12, 8, 11)).unwrap();
     assert_eq!(status.outbox_recent.len(), 1);
     assert_eq!(status.outbox_recent[0].id, "n1");
-    assert_eq!(status.outbox_recent[0].event, "finding-urgent:f-1");
+    assert_eq!(status.outbox_recent[0].event, f_ev("f-1"));
 
     // Next tick with a new urgent finding f-2 delivers n2 cleanly without outbox_corrupt.
     fake.push_ok(json!({
@@ -3144,9 +3162,9 @@ fn state_rollback_raises_outbox_seq_and_dedup_checks_rule_and_event() {
         .collect();
     assert_eq!(outbox.len(), 2);
     assert_eq!(outbox[0].id, "n1");
-    assert_eq!(outbox[0].event, "finding-urgent:f-1");
+    assert_eq!(outbox[0].event, f_ev("f-1"));
     assert_eq!(outbox[1].id, "n2");
-    assert_eq!(outbox[1].event, "finding-urgent:f-2");
+    assert_eq!(outbox[1].event, f_ev("f-2"));
 
     // Part B: Even if a pending entry shares id "n1" with an existing line in outbox.jsonl for a
     // different (rule, event), delivery must NOT suppress it.
@@ -3156,8 +3174,8 @@ fn state_rollback_raises_outbox_seq_and_dedup_checks_rule_and_event() {
         id: "n1".to_owned(),
         at: "2026-12-08T10:00:00Z".to_owned(),
         rule: "urgent-notify".to_owned(),
-        event: "finding-urgent:f-1".to_owned(),
-        text: "[urgent] f-1".to_owned(),
+        event: f_ev("f-1"),
+        text: format!("[urgent] {} (incident/watch:services)", f_sha("f-1")),
     };
     fs::write(
         dir_b.path().join("outbox.jsonl"),
@@ -3188,8 +3206,8 @@ fn state_rollback_raises_outbox_seq_and_dedup_checks_rule_and_event() {
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
     assert_eq!(outbox_b.len(), 2);
-    assert_eq!(outbox_b[0].event, "finding-urgent:f-1");
-    assert_eq!(outbox_b[1].event, "finding-urgent:f-2");
+    assert_eq!(outbox_b[0].event, f_ev("f-1"));
+    assert_eq!(outbox_b[1].event, f_ev("f-2"));
 }
 
 // spec: specs/ap/orchestrate.md#R6
@@ -3279,7 +3297,7 @@ fn fallback_runs_only_after_bounded_retries_and_store_refusal_records_evaluation
         .collect();
     assert_eq!(lines.len(), 1);
     assert_eq!(lines[0].event, "ev-retry-fb");
-    assert!(lines[0].text.contains("primary boom"));
+    assert_eq!(lines[0].text, "[redacted_legacy_outbox_entry]");
 
     // Subsequent tick is idle; fallback is not retried.
     fake.push_ok(json!({
@@ -3628,11 +3646,12 @@ fn outbox_utf8_mid_character_eof_fragment_tolerated_by_status_and_tick() {
         r2.executions
     );
 
-    // status_at succeeds with the non-last mid-UTF-8 crash fragment present and returns n1.
+    // status_at succeeds with the non-last mid-UTF-8 crash fragment present and returns sanitized n1.
     let status = orch.status_at(utc_secs(2026, 12, 8, 11)).unwrap();
     assert_eq!(status.outbox_recent.len(), 1);
     assert_eq!(status.outbox_recent[0].id, "n1");
-    assert!(status.outbox_recent[0].text.contains(summary_ko));
+    assert_eq!(status.outbox_recent[0].event, f_ev("f-1"));
+    assert!(!status.outbox_recent[0].text.contains(summary_ko));
 
     // Next tick with a new urgent finding f-2 delivers n2 cleanly without outbox_corrupt.
     fake.push_ok(json!({
@@ -7652,6 +7671,7 @@ fn sync_to_store_projects_rules_and_sessions_idempotently() {
         "effect_action": val(json!("deliver:run")),
         "fallback_action": val(json!("notify:local")),
         "enabled": val(json!(true)),
+        "mode": val(json!("active")),
         "cooldown_seconds": val(json!(0)),
     }));
     r_del["result"]["objects"][0]["id"]["native_key"] = json!("deliver-run-on-merge");
@@ -7661,6 +7681,7 @@ fn sync_to_store_projects_rules_and_sessions_idempotently() {
         "effect_action": val(json!("notify:local")),
         "fallback_action": val(json!("notify:local")),
         "enabled": val(json!(true)),
+        "mode": val(json!("active")),
         "cooldown_seconds": val(json!(0)),
     }));
     r_a["result"]["objects"][0]["id"]["native_key"] = json!("rule-a");
