@@ -460,39 +460,54 @@ pub fn map_tests(r: &Routing, live: &BTreeSet<String>, u: &Value) -> Result<(), 
 }
 
 /// The family test of R5, right after the effort test and for every unit with both runtimes, a kind or none: with
-/// `cross_family`, a verifier whose runtime is its implementer's (or whose model family equals its implementer's
-/// known model family) is always `verifier_same_family` (fail-closed; never admitted via `others_short`).
+/// `cross_family`, on the multi-family `agy` runtime when both model families (`crate::review::family_of`) are known,
+/// refuses iff they are equal (admitting `agy/gemini-*` + `agy/claude-opus-5-5-high` while refusing same-family); on
+/// single-family runtimes (`claude`, `codex`), unknown family, or equal family across distinct runtimes, refuses
+/// `verifier_same_family` fail-closed.
 pub fn family(r: &Routing, u: &Value, _admit: impl FnOnce(&str) -> bool) -> Result<(), Failure> {
     if !r.cross_family {
         return Ok(());
     }
     let runtime = |field: &str| u[field]["runtime"].as_str();
-    match (runtime("implementer"), runtime("verifier")) {
-        (Some(i), Some(v)) if i == v => Err(fail(
+    let (Some(i), Some(v)) = (runtime("implementer"), runtime("verifier")) else {
+        return Ok(());
+    };
+    let imp_fam = u["implementer"]["model"]
+        .as_str()
+        .and_then(crate::review::family_of);
+    let ver_fam = u["verifier"]["model"]
+        .as_str()
+        .and_then(crate::review::family_of);
+    if i == "agy"
+        && v == "agy"
+        && let (Some(im), Some(vm)) = (imp_fam, ver_fam)
+    {
+        if im == vm {
+            return Err(fail(
+                "verifier_same_family",
+                "verifier",
+                json!({"implementer": i}),
+            ));
+        }
+        return Ok(());
+    }
+    if i == v {
+        return Err(fail(
             "verifier_same_family",
             "verifier",
             json!({"implementer": i}),
-        )),
-        (Some(i), Some(_)) => {
-            let imp_fam = u["implementer"]["model"]
-                .as_str()
-                .and_then(crate::review::family_of);
-            let ver_fam = u["verifier"]["model"]
-                .as_str()
-                .and_then(crate::review::family_of);
-            if let (Some(im), Some(vm)) = (imp_fam, ver_fam)
-                && im == vm
-            {
-                return Err(fail(
-                    "verifier_same_family",
-                    "verifier",
-                    json!({"implementer": i, "family": im}),
-                ));
-            }
-            Ok(())
-        }
-        _ => Ok(()),
+        ));
     }
+    if let (Some(im), Some(vm)) = (imp_fam, ver_fam)
+        && im == vm
+    {
+        return Err(fail(
+            "verifier_same_family",
+            "verifier",
+            json!({"implementer": i, "family": im}),
+        ));
+    }
+    Ok(())
 }
 
 /// Same-family admission override is disabled under fail-closed `routing.cross_family == true`

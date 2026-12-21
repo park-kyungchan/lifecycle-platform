@@ -500,6 +500,30 @@ fn the_family_test_always_refuses_same_runtime_or_same_family_under_cross_family
     cross_rt_same_fam["implementer"]["runtime"] = json!("agy");
     let e = routing::family(&parsed, &cross_rt_same_fam, |_| false).unwrap_err();
     assert_eq!(e.code, "verifier_same_family");
+    // Same multi-family runtime (`agy`) with distinct known families (`google` vs `anthropic`) passes,
+    // while same runtime with same family (`google` vs `google`) is refused.
+    let mut agy_cross_fam = unit(
+        "u-agy-cross-fam",
+        "",
+        "gemini-helium-high",
+        "claude-opus-5-5-high",
+    );
+    agy_cross_fam["implementer"]["runtime"] = json!("agy");
+    agy_cross_fam["verifier"]["runtime"] = json!("agy");
+    routing::family(&parsed, &agy_cross_fam, |_| {
+        panic!("distinct families must not ask same-family admission")
+    })
+    .unwrap();
+    let mut agy_same_fam = unit(
+        "u-agy-same-fam",
+        "",
+        "gemini-helium-high",
+        "gemini-4-neon-high",
+    );
+    agy_same_fam["implementer"]["runtime"] = json!("agy");
+    agy_same_fam["verifier"]["runtime"] = json!("agy");
+    let e = routing::family(&parsed, &agy_same_fam, |_| false).unwrap_err();
+    assert_eq!(e.code, "verifier_same_family");
     // A unit of two runtimes and distinct families passes.
     let mut other = unit("u-other", "", OPUS, OPUS);
     other["verifier"] = json!({"runtime": "agy", "model": "gemini-4-neon-high", "effort": "high"});

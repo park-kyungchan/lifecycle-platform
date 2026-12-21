@@ -1138,6 +1138,7 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
         "agy/gemini-helium-low",
         "agy/gemini-helium-medium",
         "agy/gemini-helium-high",
+        "agy/claude-opus-5-5-high",
     ] {
         assert_eq!(accounts.get(key), Some(&agy_tpl), "accounts.{key}");
     }
@@ -1182,6 +1183,7 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
             ["agy", "gemini-4-neon-medium"],
             ["agy", "gemini-4-neon-high"],
             ["codex", "gpt-6.2-sol"],
+            ["agy", "claude-opus-5-5-high"],
             ["claude", "opus"]
         ])
     );
@@ -1316,12 +1318,14 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
             "review_large": [
                 {"runtime": "claude", "model": "opus", "effort": "high"},
                 {"runtime": "codex", "model": "gpt-6.2-sol", "effort": "high"},
+                {"runtime": "agy", "model": "claude-opus-5-5-high", "effort": "high"},
                 {"runtime": "agy", "model": "gemini-4-neon-high", "effort": "high"},
                 {"runtime": "agy", "model": "gemini-helium-high", "effort": "high"}
             ],
             "review_medium": [
                 {"runtime": "claude", "model": "opus", "effort": "medium"},
                 {"runtime": "codex", "model": "gpt-6.2-sol", "effort": "medium"},
+                {"runtime": "agy", "model": "claude-opus-5-5-high", "effort": "high"},
                 {"runtime": "agy", "model": "gemini-helium-medium", "effort": "medium"}
             ]
         })

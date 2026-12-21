@@ -1281,11 +1281,17 @@ fn look_at(
         let r_model = rec.get("model").and_then(Value::as_str);
         let r_account = rec.get("account").and_then(Value::as_str);
         let r_family = r_model.and_then(crate::review::family_of);
+        let family_ok = match (r_family, avoid.family) {
+            (Some(rf), Some(af)) => rf != af,
+            _ => false,
+        };
+        let runtime_ok =
+            !avoid.runtimes.iter().any(|r| r == r_runtime) || (r_runtime == "agy" && family_ok);
         let cross_ok = matches!(r_runtime, "claude" | "agy" | "codex")
-            && !avoid.runtimes.iter().any(|r| r == r_runtime)
+            && runtime_ok
             && r_model
                 .is_some_and(|m| allowed_models.is_none_or(|models| models.iter().any(|a| a == m)))
-            && matches!((r_family, avoid.family), (Some(rf), Some(af)) if rf != af);
+            && family_ok;
         let quota_ok = if cross_ok
             && let (Some(m), Some(acct)) = (r_model, r_account)
             && let Some(cfg) = quota::config(&policy)?
