@@ -75,7 +75,7 @@ inst install "$c1"; rc=$?; [ "$rc" -eq 2 ] && ok "checkout at another commit ref
 # wrote passes; each refusal is the line and the exit rollback prints for the same inputs; no file changes.
 snap() { (cd "$1" && find . -type f -o -type d | sort | xargs -d '\n' stat -c '%n %s %Y' | sha256sum | cut -c1-16); }
 ck=$t/ck; mkdir -p "$ck"; absent=$t/no-such-target
-fresh() { rm -f "$ck"/k.tar*; cp "$tar2" "$ck/k.tar"; cp "$tar2.paths" "$ck/k.tar.paths"; (cd "$ck" && sha256sum k.tar > k.tar.sha256); if [ -f "$tar2.symlinks" ]; then cp "$tar2.symlinks" "$ck/k.tar.symlinks"; (cd "$ck" && sha256sum k.tar.symlinks > k.tar.symlinks.sha256); fi; }
+fresh() { rm -f "$ck"/k.tar*; cp "$tar2" "$ck/k.tar"; cp "$tar2.paths" "$ck/k.tar.paths"; (cd "$ck" && sha256sum k.tar > k.tar.sha256); if [ -f "$tar2.owned-before" ]; then cp "$tar2.owned-before" "$ck/k.tar.owned-before"; (cd "$ck" && sha256sum k.tar.owned-before > k.tar.owned-before.sha256); fi; if [ -f "$tar2.symlinks" ]; then cp "$tar2.symlinks" "$ck/k.tar.symlinks"; (cd "$ck" && sha256sum k.tar.symlinks > k.tar.symlinks.sha256); fi; }
 rcheck() { # <name> <expected stderr prefix>: rollback-check refuses as rollback does, and changes nothing
   local before after rc1 rc2 e1 e2; before=$(snap "$ck")
   AP_CONTENT_DST=$absent inst rollback-check "$ck/k.tar"; rc1=$?; e1=$(cat "$t/err")
@@ -612,5 +612,58 @@ AP_CONTENT_DST=$t/dstchk AP_CONTENT_BACKUP_DIR=$t/bkchk inst check; rc_ck=$?
 { [ "$rc" -eq 0 ] && [ "$rc_ck" -eq 1 ] && grep -q 'mode_644' "$t/out"; } \
   && ok "W11 check detects non-executable fk-compact-hook.sh" \
   || bad "W11 hook mode check rc=$rc ck=$rc_ck out=$(cat "$t/out")"
+
+# W11-10: backup / --backup-only creates full fsynced rollback bundle (.tar, .sha256, .paths, .owned-before, .hooks, .symlinks),
+# passes rollback-check, prints backup= and sha256=, and leaves target untouched.
+rm -rf "$t/dstbk" "$t/bkbk" "$t/csk-bk" "$t/hbk"
+mkdir -p "$t/csk-bk" "$t/hbk"
+printf '{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"herdr stop"}]}]}}\n' > "$t/hbk/settings.json"
+cp -p "$t/hbk/settings.json" "$t/hbk-orig.json"
+AP_CONTENT_DST=$t/dstbk AP_CONTENT_BACKUP_DIR=$t/bkbk \
+  AP_CODEX_SKILLS_DIR=$t/csk-bk AP_CLAUDE_SETTINGS_FILES="$t/hbk/settings.json" \
+  inst install "$c_hk"; rc=$?
+cp -p "$t/hbk/settings.json" "$t/hbk-orig.json"
+dstbk_before=$(tree "$t/dstbk")
+echo "new-after-backup" > content/AGENTS.md; c_bk=$(commit bk-target)
+AP_CONTENT_DST=$t/dstbk AP_CONTENT_BACKUP_DIR=$t/bkbk \
+  AP_CODEX_SKILLS_DIR=$t/csk-bk AP_CLAUDE_SETTINGS_FILES="$t/hbk/settings.json" \
+  inst backup "$c_bk"; rc_bk=$?
+tar_bk=$(sed -n 's/^backup=//p' "$t/out")
+sha_bk=$(sed -n 's/^sha256=//p' "$t/out")
+actual_sha_bk=$(sha256sum "$tar_bk" 2>/dev/null | awk '{print $1}')
+AP_CONTENT_DST=$absent inst rollback-check "$tar_bk"; rc_rbc=$?
+{ [ "$rc" -eq 0 ] && [ "$rc_bk" -eq 0 ] && [ "$rc_rbc" -eq 0 ] \
+  && [ -n "$tar_bk" ] && [ -f "$tar_bk" ] && [ -f "$tar_bk.sha256" ] \
+  && [ -f "$tar_bk.paths" ] && [ -f "$tar_bk.owned-before" ] && [ -f "$tar_bk.owned-before.sha256" ] \
+  && [ -f "$tar_bk.hooks" ] && [ -f "$tar_bk.hooks.sha256" ] \
+  && [ -f "$tar_bk.symlinks" ] && [ -f "$tar_bk.symlinks.sha256" ] \
+  && tar -tf "$tar_bk" | grep -qxF '.backup-requires-owned-before' \
+  && [ "$(stat -c '%a' "$t/bkbk")" = 700 ] \
+  && [ "$(stat -c '%a' "$tar_bk")" = 600 ] \
+  && [ "$(stat -c '%a' "$tar_bk.sha256")" = 600 ] \
+  && [ "$(stat -c '%a' "$tar_bk.owned-before")" = 600 ] \
+  && [ "$(stat -c '%a' "$tar_bk.owned-before.sha256")" = 600 ] \
+  && [ "$sha_bk" = "$actual_sha_bk" ] \
+  && [ "$(tree "$t/dstbk")" = "$dstbk_before" ] \
+  && cmp -s "$t/hbk/settings.json" "$t/hbk-orig.json"; } \
+  && ok "backup mode creates full fsynced 0600 bundle passing rollback-check with zero target mutation" \
+  || bad "backup mode rc=$rc/$rc_bk/$rc_rbc sha=$sha_bk/$actual_sha_bk err=$(cat "$t/err")"
+
+# W11-11: rollback-check fails closed when .backup-requires-owned-before is set and .owned-before or .owned-before.sha256 is missing or tampered.
+cp -p "$tar_bk.owned-before" "$t/ob-saved"
+cp -p "$tar_bk.owned-before.sha256" "$t/ob-sha-saved"
+rm -f "$tar_bk.owned-before"
+AP_CONTENT_DST=$absent inst rollback-check "$tar_bk"; rc_ob_miss=$?
+cp -p "$t/ob-saved" "$tar_bk.owned-before"
+rm -f "$tar_bk.owned-before.sha256"
+AP_CONTENT_DST=$absent inst rollback-check "$tar_bk"; rc_ob_sh_miss=$?
+cp -p "$t/ob-sha-saved" "$tar_bk.owned-before.sha256"
+echo "tampered" >> "$tar_bk.owned-before"
+AP_CONTENT_DST=$absent inst rollback-check "$tar_bk"; rc_ob_bad=$?
+cp -p "$t/ob-saved" "$tar_bk.owned-before"
+AP_CONTENT_DST=$absent inst rollback-check "$tar_bk"; rc_ob_ok=$?
+{ [ "$rc_ob_miss" -ne 0 ] && [ "$rc_ob_sh_miss" -ne 0 ] && [ "$rc_ob_bad" -ne 0 ] && [ "$rc_ob_ok" -eq 0 ]; } \
+  && ok "rollback-check enforces .owned-before existence and SHA-256" \
+  || bad "owned-before rollback-check rc=$rc_ob_miss/$rc_ob_sh_miss/$rc_ob_bad/$rc_ob_ok err=$(cat "$t/err")"
 
 [ "$fails" -eq 0 ] && echo "test-install-content: PASS" || { echo "test-install-content: $fails FAILED"; exit 1; }

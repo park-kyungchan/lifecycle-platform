@@ -47,6 +47,20 @@ cleanup_worktree() {
   fi
 }
 
+fsync_path() {
+  local target="$1"
+  python3 -I -B - "$target" <<'PY'
+import os, sys
+p = sys.argv[1]
+flags = os.O_RDONLY | (getattr(os, "O_DIRECTORY", 0) if os.path.isdir(p) else 0)
+fd = os.open(p, flags)
+try:
+    os.fsync(fd)
+finally:
+    os.close(fd)
+PY
+}
+
 acquire_install_lock() {
   if ! { exec 9>"$INSTALL_LOCK_FILE"; } 2>/dev/null; then
     refuse "install_lock_unavailable" "$LINENO"
@@ -496,6 +510,10 @@ do_install() {
       rm -f -- "$BACKUP_TMP"
       refuse "backup_failed" "$LINENO"
     fi
+    if ! fsync_path "$BACKUP_TMP"; then
+      rm -f -- "$BACKUP_TMP"
+      refuse "backup_failed" "$LINENO"
+    fi
     local backup_sha=""
     backup_sha="$(sha256sum "$BACKUP_TMP" 2>/dev/null | awk '{print $1}' || true)"
     if [[ "$backup_sha" != "$current_sha" ]]; then
@@ -507,6 +525,9 @@ do_install() {
       refuse "backup_failed" "$LINENO"
     fi
     BACKUP_TMP=""
+    if ! fsync_path "$BACKUP_DIR"; then
+      refuse "backup_failed" "$LINENO"
+    fi
   fi
   local tmp=""
   tmp="$(mktemp "$INSTALL_DIR/.ap.install.XXXXXX")"
@@ -540,12 +561,20 @@ do_install() {
       fi
     fi
   fi
+  if ! fsync_path "$tmp"; then
+    rm -f "$tmp"
+    STAGED_TMP=""
+    refuse "install_failed" "$LINENO"
+  fi
   if ! mv "$tmp" "$INSTALLED"; then
     rm -f "$tmp"
     STAGED_TMP=""
     refuse "install_move_failed" "$LINENO"
   fi
   STAGED_TMP=""
+  if ! fsync_path "$INSTALL_DIR"; then
+    refuse "install_move_failed" "$LINENO"
+  fi
   local new_version=""
   new_version="$("$INSTALLED" --version 2>/dev/null || true)"
   new_version="${new_version%%$'\n'*}"
@@ -623,8 +652,15 @@ do_rollback() {
     rm -f "$tmp"
     refuse "rollback_install_failed" "$LINENO"
   fi
+  if ! fsync_path "$tmp"; then
+    rm -f "$tmp"
+    refuse "rollback_install_failed" "$LINENO"
+  fi
   if ! mv "$tmp" "$INSTALLED"; then
     rm -f "$tmp"
+    refuse "rollback_move_failed" "$LINENO"
+  fi
+  if ! fsync_path "$INSTALL_DIR"; then
     refuse "rollback_move_failed" "$LINENO"
   fi
   local out=""
@@ -635,6 +671,62 @@ do_rollback() {
   else
     printf '%s\n' "no_version_output"
   fi
+}
+
+do_backup() {
+  if [[ $# -ne 0 ]]; then
+    refuse "backup_takes_no_arguments" "$LINENO"
+  fi
+  check_install_dir_usable
+  acquire_install_lock
+  check_backup_dir_usable yes
+  if [[ ! -f "$INSTALLED" || -L "$INSTALLED" ]]; then
+    refuse "installed_binary_missing" "$LINENO"
+  fi
+  local current_sha=""
+  current_sha="$(sha256sum "$INSTALLED" | awk '{print $1}')"
+  if [[ -z "$current_sha" || ! "$current_sha" =~ ^[0-9a-f]{64}$ ]]; then
+    refuse "installed_sha_unavailable" "$LINENO"
+  fi
+  local backup="$BACKUP_DIR/ap.before-${current_sha:0:7}"
+  trap cleanup_worktree EXIT
+  if ! BACKUP_TMP="$(mktemp "$BACKUP_DIR/.ap.backup.XXXXXX")"; then
+    BACKUP_TMP=""
+    refuse "backup_failed" "$LINENO"
+  fi
+  if ! cp "$INSTALLED" "$BACKUP_TMP"; then
+    rm -f -- "$BACKUP_TMP"
+    BACKUP_TMP=""
+    refuse "backup_failed" "$LINENO"
+  fi
+  if ! fsync_path "$BACKUP_TMP"; then
+    rm -f -- "$BACKUP_TMP"
+    BACKUP_TMP=""
+    refuse "backup_failed" "$LINENO"
+  fi
+  local backup_sha=""
+  backup_sha="$(sha256sum "$BACKUP_TMP" 2>/dev/null | awk '{print $1}' || true)"
+  if [[ "$backup_sha" != "$current_sha" ]]; then
+    rm -f -- "$BACKUP_TMP"
+    BACKUP_TMP=""
+    refuse "backup_failed" "$LINENO"
+  fi
+  if ! mv -T -- "$BACKUP_TMP" "$backup"; then
+    rm -f -- "$BACKUP_TMP"
+    BACKUP_TMP=""
+    refuse "backup_failed" "$LINENO"
+  fi
+  BACKUP_TMP=""
+  if ! fsync_path "$BACKUP_DIR"; then
+    refuse "backup_failed" "$LINENO"
+  fi
+  local final_sha=""
+  final_sha="$(sha256sum "$backup" 2>/dev/null | awk '{print $1}' || true)"
+  if [[ "$final_sha" != "$current_sha" ]]; then
+    refuse "backup_failed" "$LINENO"
+  fi
+  trap - EXIT
+  printf 'backup=%s\nsha256=%s\n' "$backup" "$final_sha"
 }
 
 main() {
@@ -648,6 +740,10 @@ main() {
         refuse "check_takes_no_arguments" "$LINENO"
       fi
       do_check
+      ;;
+    backup|--backup-only)
+      shift
+      do_backup "$@"
       ;;
     install)
       shift

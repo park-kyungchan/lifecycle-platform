@@ -329,7 +329,9 @@ fn always_on_never_maps_to_expected_offline_and_on_demand_cloud_stays_expected_o
     );
     assert_eq!(held_window.offline_since_epoch, Some(w0));
 
-    // engine_unreadable and suppressed (both attempt_exists and failure codes) also preserve it.
+    // Pre-probe local outcomes (held, engine_unreadable) preserve offline_since_epoch.
+    // Post-probe suppressed outcomes (attempt_exists and other codes) occur AFTER pc_probe_with
+    // succeeded, so they clear offline_since_epoch.
     let mut preprobe_window = SpokeStateEntry {
         offline_since_epoch: Some(fresh_start),
         last_seen_ok_at: None,
@@ -360,8 +362,9 @@ fn always_on_never_maps_to_expected_offline_and_on_demand_cloud_stays_expected_o
         ),
         ("skipped", "attempt_exists".to_owned())
     );
-    assert_eq!(preprobe_window.offline_since_epoch, Some(fresh_start));
+    assert_eq!(preprobe_window.offline_since_epoch, None);
 
+    preprobe_window.offline_since_epoch = Some(fresh_start);
     assert_eq!(
         evaluate_spoke_pass(
             "suppressed",
@@ -374,7 +377,63 @@ fn always_on_never_maps_to_expected_offline_and_on_demand_cloud_stays_expected_o
         ),
         ("failed", "held_by_rollback".to_owned())
     );
-    assert_eq!(preprobe_window.offline_since_epoch, Some(fresh_start));
+    assert_eq!(preprobe_window.offline_since_epoch, None);
+}
+
+// spec: specs/ap/deliver.md#R48
+// spec: specs/ap/check.md#R16
+#[test]
+fn post_probe_suppressed_resets_intermittent_offline_window() {
+    let t0: u64 = 1_766_300_000;
+    for (scode, want_verdict) in [
+        ("attempt_exists", "skipped"),
+        ("held_by_rollback", "failed"),
+        ("attempts_exhausted", "failed"),
+    ] {
+        let mut entry = SpokeStateEntry::default();
+        assert_eq!(
+            evaluate_spoke_pass(
+                "unreachable",
+                "pc_unreachable",
+                AvailabilityClass::Intermittent,
+                72,
+                &mut entry,
+                t0,
+                "2026-12-18T00:00:00Z"
+            ),
+            ("expected_offline", "deferred_offline".to_owned())
+        );
+        assert_eq!(entry.offline_since_epoch, Some(t0));
+        // 71h offline -> suppressed (pc_probe_with succeeded) -> clears offline_since_epoch.
+        assert_eq!(
+            evaluate_spoke_pass(
+                "suppressed",
+                scode,
+                AvailabilityClass::Intermittent,
+                72,
+                &mut entry,
+                t0 + 71 * 3_600,
+                "2026-12-20T23:00:00Z"
+            ),
+            (want_verdict, scode.to_owned())
+        );
+        assert_eq!(entry.offline_since_epoch, None, "scode={scode}");
+        // Next unreachable 2h later starts a fresh window (deferred_offline, not stale_offline).
+        let fresh = t0 + 73 * 3_600;
+        assert_eq!(
+            evaluate_spoke_pass(
+                "unreachable",
+                "pc_unreachable",
+                AvailabilityClass::Intermittent,
+                72,
+                &mut entry,
+                fresh,
+                "2026-12-21T01:00:00Z"
+            ),
+            ("expected_offline", "deferred_offline".to_owned())
+        );
+        assert_eq!(entry.offline_since_epoch, Some(fresh));
+    }
 }
 
 // spec: specs/ap/deliver.md#R48

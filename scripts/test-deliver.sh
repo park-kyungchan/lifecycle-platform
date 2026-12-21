@@ -277,6 +277,16 @@ cmp -s "$AP_UNIT_DIR/walk.service" "$O/deploy/walk.service" && cmp -s "$AP_UNIT_
   [ "$(member 'r["code"]')" = null ] || fail "pass a: the record's units"
 [ "$(stat -c %a "$AP_UNIT_DIR/walk.timer")" = 644 ] || fail "pass a: the mode of a unit file"
 [ "$(attempt_host "$M")" = local ] || fail "pass a: the attempt's host"
+[ -f "$W/state/deploy-state.json" ] || fail "pass a: deploy-state.json missing"
+[ "$(stat -c %a "$W/state/deploy-state.json")" = 600 ] || fail "pass a: deploy-state.json mode"
+python3 -I - "$W/state/deploy-state.json" "$M" "$C0" <<'PY' || fail "pass a: deploy-state.json fields"
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["schema"] == 1 and d["state"] == "committed", d
+assert d["target_commit"] == sys.argv[2] and d["from_commit"] == sys.argv[3], d
+assert d["ap_backup_path"] and len(d["ap_backup_sha256"]) == 64, d
+assert d["content_backup_path"] and len(d["content_backup_sha256"]) == 64, d
+PY
 line a 0 "$(pair)" "$(member 'r["outcome"]')"
 
 # spec: specs/ap/deliver.md#R21
