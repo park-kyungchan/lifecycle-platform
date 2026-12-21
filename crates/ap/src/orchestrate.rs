@@ -2660,11 +2660,17 @@ impl Orchestrator {
             let store_dir = self.store_dir.clone();
             let (cases, dirty) = read_level_cases(sys, &store_dir, &mut state, &ts, &mut counters);
             state_dirty |= dirty;
-            let (muted_started, started): (Vec<_>, Vec<_>) = cases
+            let mut due: Vec<(InboxEvent, String)> = cases
                 .into_iter()
                 .filter(|(event, rule_name)| level_case_due(&state, event, rule_name, epoch))
-                .take(LEVEL_DECISIONS_MAX)
-                .partition(|(_, rule_name)| {
+                .collect();
+            let overflow = if due.len() > LEVEL_DECISIONS_MAX {
+                due.split_off(LEVEL_DECISIONS_MAX)
+            } else {
+                Vec::new()
+            };
+            let (muted_started, started): (Vec<_>, Vec<_>) =
+                due.into_iter().partition(|(_, rule_name)| {
                     state
                         .rules
                         .get(rule_name)
@@ -2748,6 +2754,30 @@ impl Orchestrator {
                     // Freshly created in `deliver_run_effect` after evaluating CI: skip a redundant
                     // `poll_deliver_ci_wait` in Step 4c unless a later merge coalesces into it.
                     skip_ci_wait_poll = before_ci_wait.is_none() && state.deliver_ci_wait.is_some();
+                }
+            }
+            // If `deliver_ci_wait` is active and more due active `deliver:run` merges arrived on
+            // this tick beyond `LEVEL_DECISIONS_MAX`, coalesce them in memory before Step 4c
+            // (`poll_deliver_ci_wait`) evaluates CI so a merge burst never promotes a stale commit
+            // while a newer merge's CI is still pending (`MF-04`, R22).
+            if state.deliver_ci_wait.is_some() {
+                for (event, rule_name) in &overflow {
+                    let Some(rule) = state.rules.get(rule_name) else {
+                        continue;
+                    };
+                    if rule.effect_action != DELIVER_RUN
+                        || !is_rule_active(&state, rule)
+                        || !level_case_due(&state, event, rule_name, epoch)
+                    {
+                        continue;
+                    }
+                    if let Some(w) = state.deliver_ci_wait.as_mut()
+                        && w.rule == rule.name
+                        && coalesce_into_deliver_ci_wait(w, event, epoch)
+                    {
+                        state_dirty = true;
+                        skip_ci_wait_poll = false;
+                    }
                 }
             }
             // An attempt counted above that did not run to an end this tick (a full outbox, a
@@ -4966,6 +4996,44 @@ fn ci_gate_ready(verdict: &crate::deliver::CiGateVerdict) -> bool {
     )
 }
 
+fn event_is_p0_or_rollback(event: &InboxEvent) -> bool {
+    let priority = event
+        .payload
+        .get("priority")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    priority.eq_ignore_ascii_case("p0")
+        || event
+            .payload
+            .get("rollback")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+}
+
+/// Folds a newly arrived merge event into an existing `DeliverCiWait`, returning `true` when
+/// `w` was updated (`MF-04`, R22).
+fn coalesce_into_deliver_ci_wait(w: &mut DeliverCiWait, event: &InboxEvent, epoch: u64) -> bool {
+    if w.event == event.id || w.coalesced.contains(&event.id) {
+        return false;
+    }
+    if w.coalesced.len() < DELIVER_COALESCED_MAX {
+        w.coalesced.push(event.id.clone());
+    }
+    let merged_commit = event
+        .payload
+        .get("merged_commit")
+        .and_then(Value::as_str)
+        .filter(|s| is_full_sha40(s))
+        .map(str::to_owned)
+        .unwrap_or_default();
+    w.target_commit = merged_commit;
+    if w.again {
+        w.again_merged_commit = (!w.target_commit.is_empty()).then(|| w.target_commit.clone());
+    }
+    w.started_at = epoch;
+    true
+}
+
 /// The `deliver:run` effect of `rule` on a `unit_merged` event (`specs/ap/orchestrate.md` R22):
 /// with a delivery pending, the event is folded into it (`coalesced`); with a CI wait pending,
 /// new merges coalesce into `deliver_ci_wait` (updating `target_commit`, appending to `coalesced`,
@@ -5001,17 +5069,7 @@ fn deliver_run_effect(
     // first_uninstalled_merge_at + effective_coalesce_seconds (never sliding).
     // `wave_closed` bypasses coalesce only while still respecting `evaluate_ci_gate`;
     // `p0` / `rollback` bypasses BOTH coalesce and `evaluate_ci_gate` (`MF-04`).
-    let priority = event
-        .payload
-        .get("priority")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let is_p0_or_rollback = priority.eq_ignore_ascii_case("p0")
-        || event
-            .payload
-            .get("rollback")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+    let is_p0_or_rollback = event_is_p0_or_rollback(event);
     let is_coalesce_bypass = is_p0_or_rollback
         || event.event_kind == "wave_closed"
         || event
@@ -5100,26 +5158,13 @@ fn deliver_run_effect(
                 }
             }
         }
-        // Already tracked in `deliver_ci_wait`: wait without resetting `started_at` or re-polling.
-        if w.event == event.id || w.coalesced.contains(&event.id) {
-            return EffectOutcome::Pending;
+        // Mid-wait merge coalescing (`MF-04`): if not already tracked, update `target_commit`,
+        // append to `coalesced`, reset `started_at = epoch`, and defer `evaluate_ci_gate` +
+        // promotion to Step 4c (`poll_deliver_ci_wait`) once all newly arrived merges in this tick
+        // are coalesced.
+        if coalesce_into_deliver_ci_wait(&mut w, event, epoch) {
+            state.deliver_ci_wait = Some(w);
         }
-        // Mid-wait merge coalescing (`MF-04`): update `target_commit`, append to `coalesced`,
-        // reset `started_at = epoch`, and defer `evaluate_ci_gate` + promotion to Step 4c
-        // (`poll_deliver_ci_wait`) once all newly arrived merges in this tick are coalesced.
-        if w.coalesced.len() < DELIVER_COALESCED_MAX {
-            w.coalesced.push(event.id.clone());
-        }
-        w.target_commit = merged_commit
-            .as_deref()
-            .filter(|s| is_full_sha40(s))
-            .map(str::to_owned)
-            .unwrap_or_default();
-        if w.again {
-            w.again_merged_commit = (!w.target_commit.is_empty()).then(|| w.target_commit.clone());
-        }
-        w.started_at = epoch;
-        state.deliver_ci_wait = Some(w);
         return EffectOutcome::Pending;
     }
 
@@ -6806,18 +6851,29 @@ fn read_level_cases(
 }
 
 /// Whether the level rule `rule_name` acts on `event` this tick: it is not done with it, an
-/// already-audited muted case is skipped so it cannot starve later cases under
-/// `LEVEL_DECISIONS_MAX`, the rule's condition matches and its cooldown has passed (a case in
-/// cooldown waits, recording nothing, since the next read lists it again).
+/// already-audited muted case or a merge already tracked in `deliver_ci_wait` is skipped so it
+/// cannot starve later cases under `LEVEL_DECISIONS_MAX`, the rule's condition matches and its
+/// cooldown has passed (a case in cooldown waits, recording nothing, since the next read lists it
+/// again).
 fn level_case_due(state: &DurableState, event: &InboxEvent, rule_name: &str, epoch: u64) -> bool {
     let Some(rule) = state.rules.get(rule_name) else {
         return false;
     };
-    if effective_rule_mode(state, rule).0 == RuleMode::Muted
+    let mode = effective_rule_mode(state, rule).0;
+    if mode == RuleMode::Muted
         && state
             .cooldown_skipped_events
             .get(&event.id)
             .is_some_and(|d| d.contains(rule_name))
+    {
+        return false;
+    }
+    if mode == RuleMode::Active
+        && rule.effect_action == DELIVER_RUN
+        && !event_is_p0_or_rollback(event)
+        && state.deliver_ci_wait.as_ref().is_some_and(|w| {
+            w.rule == rule_name && (w.event == event.id || w.coalesced.contains(&event.id))
+        })
     {
         return false;
     }

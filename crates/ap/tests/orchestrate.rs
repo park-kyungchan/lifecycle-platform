@@ -8540,3 +8540,114 @@ fn mf04a_poll_deliver_ci_wait_honors_rule_disabled_paused_muted_missing_and_bypa
         );
     }
 }
+
+// spec: specs/ap/orchestrate.md#R22
+#[test]
+fn mf04_repair_mid_wait_over_tick_limit_coalesces_before_promotion() {
+    let t0 = 1_796_440_000;
+    let sha_for = |n: usize| format!("{n:040x}");
+    let passed_run = |id: u64| json!([{"id": id, "name": "rust", "status": "completed", "conclusion": "success", "app": {"id": 15368}}]);
+    let pending_run = |id: u64| json!([{"id": id, "name": "rust", "status": "in_progress", "conclusion": null, "app": {"id": 15368}}]);
+
+    // 1. Exact 16 + 1 regression: Tick 1 parks a delivery with 16 pending merges; Tick 2 adds a
+    //    17th merge with pending CI while merge 16 turns green -> 0 starts, merge 17 coalesced.
+    let dir = TempDir::new("mf04-repair-16-plus-1");
+    let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
+    orch.upsert_rule(deliver_rule()).unwrap();
+    orch.set_deliver_coalesce(Some(0)).unwrap();
+
+    let mut h =
+        DeliverHost::new(Some(deliver_record(0, "current", None, json!({})))).with_ci_gate();
+    for i in 1..=16 {
+        let sha = sha_for(i);
+        h.merged_sha(&format!("u-{i:02}"), &sha);
+        h.ci_runs(&sha, pending_run(i as u64));
+    }
+
+    let tick1 = orch.tick_with(&mut h, t(t0)).unwrap();
+    assert!(tick1.executions.is_empty());
+    assert_eq!(h.starts(), 0);
+    let w1 = orch.load_state().unwrap().deliver_ci_wait.unwrap();
+    assert_eq!(w1.event, "level:merge:m-u-01");
+    assert_eq!(w1.coalesced.len(), 15);
+    assert_eq!(w1.target_commit, sha_for(16));
+
+    // Tick 2: merge 16 turns GREEN while merge 17 arrives with PENDING CI.
+    h.ci_runs(&sha_for(16), passed_run(116));
+    let sha17 = sha_for(17);
+    h.merged_sha("u-17", &sha17);
+    h.ci_runs(&sha17, pending_run(117));
+    let tick2 = orch.tick_with(&mut h, t(t0 + 30)).unwrap();
+    assert!(tick2.executions.is_empty());
+    assert_eq!(
+        h.starts(),
+        0,
+        "already-tracked 16 merges must not consume tick slots and allow stale promotion"
+    );
+    let w2 = orch.load_state().unwrap().deliver_ci_wait.unwrap();
+    assert_eq!(w2.event, "level:merge:m-u-01");
+    assert_eq!(w2.coalesced.len(), 16);
+    assert_eq!(
+        w2.coalesced.last().map(String::as_str),
+        Some("level:merge:m-u-17")
+    );
+    assert_eq!(w2.target_commit, sha17);
+    assert_eq!(w2.started_at, t0 + 30);
+
+    // Tick 3: merge 17 turns GREEN -> promotes cleanly with all 17 merges tracked.
+    h.ci_runs(&sha17, passed_run(217));
+    let tick3 = orch.tick_with(&mut h, t(t0 + 60)).unwrap();
+    assert_eq!(h.starts(), 1);
+    assert_eq!(statuses(&tick3), [st("fired", "requested")]);
+    let st3 = orch.load_state().unwrap();
+    assert!(st3.deliver_ci_wait.is_none());
+    let pending = st3.deliver_run.unwrap();
+    assert_eq!(pending.event, "level:merge:m-u-01");
+    assert_eq!(pending.coalesced.len(), 16);
+    assert_eq!(pending.merged_commit.as_deref(), Some(sha17.as_str()));
+
+    // 2. Single-tick burst > 16 merges: merge 1 pending, merges 2..=17 green, merge 18 pending ->
+    //    overflow coalescing folds merges 17..=18 before poll_deliver_ci_wait evaluates CI!
+    let dir2 = TempDir::new("mf04-repair-burst-18");
+    let orch2 = Orchestrator::with_store(dir2.path(), "/fake/sql-store");
+    orch2.upsert_rule(deliver_rule()).unwrap();
+    orch2.set_deliver_coalesce(Some(0)).unwrap();
+
+    let mut h2 =
+        DeliverHost::new(Some(deliver_record(0, "current", None, json!({})))).with_ci_gate();
+    for i in 1..=18 {
+        let sha = sha_for(100 + i);
+        h2.merged_sha(&format!("b-{i:02}"), &sha);
+        if i == 1 || i == 18 {
+            h2.ci_runs(&sha, pending_run(300 + i as u64));
+        } else {
+            h2.ci_runs(&sha, passed_run(300 + i as u64));
+        }
+    }
+    let burst1 = orch2.tick_with(&mut h2, t(t0)).unwrap();
+    assert!(burst1.executions.is_empty());
+    assert_eq!(
+        h2.starts(),
+        0,
+        "single-tick burst > 16 must coalesce merge 18 before polling CI"
+    );
+    let wb = orch2.load_state().unwrap().deliver_ci_wait.unwrap();
+    assert_eq!(wb.event, "level:merge:m-b-01");
+    assert_eq!(wb.coalesced.len(), 17);
+    assert_eq!(wb.target_commit, sha_for(118));
+
+    h2.ci_runs(&sha_for(118), passed_run(418));
+    let burst2 = orch2.tick_with(&mut h2, t(t0 + 30)).unwrap();
+    assert_eq!(h2.starts(), 1);
+    assert_eq!(statuses(&burst2), [st("fired", "requested")]);
+    assert_eq!(
+        orch2
+            .load_state()
+            .unwrap()
+            .deliver_run
+            .unwrap()
+            .merged_commit
+            .as_deref(),
+        Some(sha_for(118).as_str())
+    );
+}
