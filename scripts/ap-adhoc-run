@@ -32,6 +32,7 @@ from datetime import datetime, timezone
 import fnmatch
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -283,16 +284,18 @@ def _read_utf8_input_file(path: Path, missing_code: str, nul_code: str, unreadab
 
 
 def _is_design_markdown(target_path: Path) -> bool:
-    if target_path.suffix.lower() != ".md":
-        return False
-    if "designs" in target_path.parts:
-        return True
+    candidates = [target_path]
     try:
-        resolved_parts = target_path.resolve(strict=False).parts
-        if "designs" in resolved_parts:
-            return True
+        candidates.append(target_path.resolve(strict=False))
     except OSError:
         pass
+    if not any(p.suffix.lower() == ".md" for p in candidates):
+        return False
+    for p in candidates:
+        if "designs" in p.parts:
+            return True
+        if fnmatch.fnmatch(p.name.lower(), "design*.md"):
+            return True
     try:
         text = target_path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
@@ -366,7 +369,9 @@ def _codex_quota_floor(args: argparse.Namespace, policy_path: Path) -> float:
     if isinstance(qr, dict):
         val = qr.get("min_remaining_percent")
         if isinstance(val, (int, float)) and not isinstance(val, bool):
-            return float(val)
+            fval = float(val)
+            if math.isfinite(fval) and 0.0 <= fval <= 100.0:
+                return fval
     return DEFAULT_CODEX_QUOTA_FLOOR
 
 
@@ -378,9 +383,9 @@ def _load_quota_payload(task: str | None = None) -> dict | None:
             return None
         try:
             if raw.startswith("{"):
-                data = json.loads(raw)
+                data = json.loads(raw, parse_constant=_reject_json_constant)
             else:
-                data = json.loads(Path(raw).read_text(encoding="utf-8"))
+                data = json.loads(Path(raw).read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
             return data if isinstance(data, dict) else None
         except (OSError, ValueError):
             return None
@@ -399,7 +404,7 @@ def _load_quota_payload(task: str | None = None) -> dict | None:
     if cp.returncode != 0:
         return None
     try:
-        data = json.loads(cp.stdout)
+        data = json.loads(cp.stdout, parse_constant=_reject_json_constant)
         return data if isinstance(data, dict) else None
     except ValueError:
         return None
@@ -463,17 +468,15 @@ def check_codex_5h_quota(
     windows = row.get("windows")
     if not isinstance(windows, list) or not windows:
         return False, "codex_5h_quota_unmeasured"
-    primary_all = [
+    candidates = [
         w
         for w in windows
         if isinstance(w, dict)
-        and (
-            w.get("duration_minutes") == 300
-            or (w.get("window") == "primary" and w.get("duration_minutes") in (None, 300))
-        )
+        and w.get("pool") == "codex"
+        and w.get("window") == "primary"
+        and type(w.get("duration_minutes")) is int
+        and w.get("duration_minutes") == 300
     ]
-    codex_pool = [w for w in primary_all if w.get("pool") == "codex"]
-    candidates = codex_pool if codex_pool else primary_all
     if not candidates:
         return False, "codex_5h_quota_unmeasured"
 
@@ -487,7 +490,12 @@ def check_codex_5h_quota(
             if reset_ts is None or reset_ts <= now:
                 return False, "codex_5h_quota_unmeasured"
         rem = w.get("remaining_percent")
-        if not isinstance(rem, (int, float)) or isinstance(rem, bool) or not (0.0 <= float(rem) <= 100.0):
+        if (
+            not isinstance(rem, (int, float))
+            or isinstance(rem, bool)
+            or not math.isfinite(float(rem))
+            or not (0.0 <= float(rem) <= 100.0)
+        ):
             return False, "codex_5h_quota_unmeasured"
         pcts.append(float(rem))
 
@@ -789,11 +797,20 @@ def resolve_author_family(
             exit_code=2,
         )
 
+    if target_bytes is None and args.target_artifact:
+        target_bytes = _read_utf8_input_file(
+            Path(args.target_artifact),
+            "target_artifact_missing",
+            "target_artifact_contains_nul",
+            "target_artifact_unreadable",
+        )
+        target_sha = sha256_bytes(target_bytes)
+
     if derived:
         return derived, sidecar_ref, "verified_sidecar", target_sha, target_bytes
     if args.author_family:
-        return args.author_family, None, "explicit_flag", None, None
-    return None, None, None, None, None
+        return args.author_family, None, "explicit_flag", target_sha, target_bytes
+    return None, None, None, target_sha, target_bytes
 
 
 def run_picker(cmd: list[str], *, task: str | None = None) -> tuple[int, dict]:
@@ -1847,6 +1864,8 @@ def main(argv: list[str] | None = None) -> int:
         refuse("invalid_trace_id", args.trace_id, exit_code=2)
     if args.timeout <= 0 or args.timeout > MAX_TIMEOUT_SECONDS:
         refuse("timeout_out_of_bounds", f"{args.timeout} (allowed 1..{MAX_TIMEOUT_SECONDS})", exit_code=2)
+    if args.floor is not None and (not math.isfinite(args.floor) or args.floor < 0.0 or args.floor > 100.0):
+        refuse("invalid_floor", f"{args.floor} (allowed finite 0..100)", exit_code=2)
     runs_dir = Path(args.runs_dir)
     if is_under_work_dir(runs_dir):
         refuse("forbidden_runs_dir", str(runs_dir), exit_code=2)
@@ -1867,12 +1886,19 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     policy_path = Path(args.policy or os.environ.get("AP_ADHOC_POLICY", DEFAULT_POLICY_PATH))
-    if args.no_adversarial_preamble and is_production_policy(policy_path):
-        refuse(
-            "opt_out_forbidden_under_production_policy",
-            "no_adversarial_preamble is forbidden under production policy",
-            exit_code=2,
-        )
+    if is_production_policy(policy_path):
+        if args.no_adversarial_preamble:
+            refuse(
+                "opt_out_forbidden_under_production_policy",
+                "no_adversarial_preamble is forbidden under production policy",
+                exit_code=2,
+            )
+        if os.environ.get("AP_ADHOC_QUOTA_JSON") is not None or os.environ.get("AP_ADHOC_AP_BIN") is not None:
+            refuse(
+                "test_override_forbidden_under_production_policy",
+                "AP_ADHOC_QUOTA_JSON and AP_ADHOC_AP_BIN are forbidden under production policy",
+                exit_code=2,
+            )
     if not is_production_policy(policy_path):
         try:
             resolved_runs = runs_dir.resolve(strict=False)
@@ -1886,11 +1912,14 @@ def main(argv: list[str] | None = None) -> int:
         resolve_author_family(args, policy_path, policy_families)
     )
 
-    # 0-token pre-LLM strict design gate (explicit flag or auto-enabled for design markdown review).
+    # 0-token pre-LLM strict design gate (explicit flag or auto-enabled for design reviews).
     should_check_design = bool(args.check_design_strict) or (
         args.task == "review"
         and bool(args.target_artifact)
-        and _is_design_markdown(Path(args.target_artifact))
+        and (
+            author_provenance == "verified_sidecar"
+            or _is_design_markdown(Path(args.target_artifact))
+        )
     )
     if should_check_design:
         run_design_strict_gate(args.target_artifact, task=args.task, traceparent=child_traceparent)
@@ -1917,11 +1946,17 @@ def main(argv: list[str] | None = None) -> int:
             if target_bytes not in original_prompt_bytes:
                 target_text = target_bytes.decode("utf-8")
                 sep = "" if prompt_text.endswith("\n") else "\n"
+                if author_provenance == "verified_sidecar":
+                    art_header = f"--- VERIFIED TARGET ARTIFACT (sha256={target_artifact_sha256}) ---"
+                    art_footer = "--- END VERIFIED TARGET ARTIFACT ---"
+                else:
+                    art_header = f"--- TARGET ARTIFACT (sha256={target_artifact_sha256}) ---"
+                    art_footer = "--- END TARGET ARTIFACT ---"
                 prompt_text = (
                     f"{prompt_text}{sep}\n"
-                    f"--- VERIFIED TARGET ARTIFACT (sha256={target_artifact_sha256}) ---\n"
+                    f"{art_header}\n"
                     f"{target_text}\n"
-                    f"--- END VERIFIED TARGET ARTIFACT ---\n"
+                    f"{art_footer}\n"
                 )
                 prompt_bytes = prompt_text.encode("utf-8")
         agy_prompt_bytes = apply_agy_no_tools_preamble(prompt_text).encode("utf-8")

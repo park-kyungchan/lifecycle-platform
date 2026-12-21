@@ -1,19 +1,20 @@
-# External Design & Cross-Family Gate
+# External Design Gate
 
-Route via policy & `ap-adhoc-run`. No hardcoded models/schemas or live `/etc/agent-platform/policy.json` edits (PR+deliver).
+Policy & `ap-adhoc-run`. No hardcoded models/schemas/live `/etc/agent-platform/policy.json` edits (PR+deliver).
 
 |Scope|S1 / S2|Check|
 |-|-|-|
 |Whole-host/orch/delivery|`agy --task design` / `auto --task review --author-sidecar <s1> --target-artifact <design>`|`ap intent check-design --strict`+`mark_design_reviewed`|
-|Schema/Engine/Security/Policy/`content/skills/`|REQUIRED|`ci/check-ontology-pr.py`+`ci/check-content.py`|
+|Schema/Engine/Security/Policy|REQUIRED|`ci/check-ontology-pr.py`+`ci/check-schema-criteria.py`|
+|Cross-repo `content/skills/` or `AGENTS.md`|REQUIRED|`ci/check-content.py`+`ci/check-ontology-pr.py`|
 |Medium/Low|Optional/Exempt|`ap check`|
 
 ## Guards
 
-- **0-token gate:** `--check-design-strict` (auto on design `.md` review) runs `ap intent check-design --strict`; fail=`design_gate_failed`.
-- **Budget:** `--context-file` post-assembly (`ADVERSARIAL_PREAMBLE_V1`+AGY no-tools+context+target) `<= MAX_AGY_PROMPT_BYTES` else `context_size_exceeded`.
-- **AGY no-tools:** tool-forbidden preamble (no skip-permissions flag).
-- **Codex 5h floor:** strict home match (`account_aliases`); `<floor`=`codex_5h_quota_below_floor`; unmatched/missing/stale=`codex_5h_quota_unmeasured`.
+- 0-token gate: `--check-design-strict` (auto on design `.md`) runs `ap intent check-design --strict`; fail=`design_gate_failed`.
+- Budget: `--context-file` post-assembly (`ADVERSARIAL_PREAMBLE_V1`+AGY no-tools+context+target) `<= MAX_AGY_PROMPT_BYTES` else `context_size_exceeded`.
+- AGY no-tools: tool-forbidden preamble; no skip-permissions.
+- Codex 5h floor: strict home match (`account_aliases`); `<floor`=`codex_5h_quota_below_floor`; unmatched/missing/stale=`codex_5h_quota_unmeasured`.
 
 ## Rounds & Provenance
 

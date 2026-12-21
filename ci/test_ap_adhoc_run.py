@@ -384,7 +384,10 @@ class AdversarialPreambleUnitTest(unittest.TestCase):
 
         # Stage 1 design artifact whose body quotes the preamble header verbatim
         design_art = self.t / "design-quoting.md"
-        art_text = f"Quoted example:\n{preamble}\nEnd quote.\n"
+        art_text = (
+            f"Quoted example:\n{preamble}\nEnd quote.\n\n"
+            "## Ontology\n\nnone: test fixture\n\n## Null hypothesis\n\n- `NO`: **REJECTED**.\n"
+        )
         design_art.write_text(art_text, encoding="utf-8")
         art_sha = hashlib.sha256(design_art.read_bytes()).hexdigest()
         s1 = self.runs / "s1-quote.run.json"
@@ -401,6 +404,19 @@ class AdversarialPreambleUnitTest(unittest.TestCase):
             "output_bytes": len(design_art.read_bytes()),
             "output_sha256": art_sha,
         }), encoding="utf-8")
+        fake_ap = self.t / "fake-ap-spoof"
+        fake_ap.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, pathlib, sys\n"
+            "if sys.argv[1:4] == ['intent', 'check-design', '--strict']:\n"
+            "    txt = pathlib.Path(sys.argv[4]).read_text(encoding='utf-8')\n"
+            "    ok = '## Ontology' in txt and '## Null hypothesis' in txt and '`NO`' in txt\n"
+            "    print(json.dumps({'status': 'ok' if ok else 'design_ontology_missing'}))\n"
+            "    sys.exit(0 if ok else 2)\n"
+            "sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        fake_ap.chmod(0o755)
 
         caller_prompt = self.t / "caller-review.md"
         caller_prompt.write_text("Review the attached design.\n", encoding="utf-8")
@@ -413,6 +429,7 @@ class AdversarialPreambleUnitTest(unittest.TestCase):
             "--prompt-file", str(caller_prompt),
             "--out", str(self.out),
             "--runs-dir", str(self.runs),
+            env=self._env(AP_ADHOC_AP_BIN=str(fake_ap)),
         )
         self.assertEqual(r.returncode, 0, r.stderr)
         side = json.loads((self.runs / "s2-spoof-check.run.json").read_text(encoding="utf-8"))
@@ -763,6 +780,255 @@ class AdversarialPreambleUnitTest(unittest.TestCase):
         )
         self.assertEqual(r_stale.returncode, 3)
         self.assertEqual(json.loads(r_stale.stderr)["code"], "codex_5h_quota_unmeasured")
+
+    def test_target_artifact_without_sidecar_binds_prompt_and_counts_size(self) -> None:
+        art = self.t / "notes.txt"
+        art_body = "Standalone target artifact payload.\n"
+        art.write_text(art_body, encoding="utf-8")
+        art_sha = hashlib.sha256(art.read_bytes()).hexdigest()
+        prompt = self.t / "rev-no-sc.md"
+        prompt.write_text("Review the target.\n", encoding="utf-8")
+
+        if self.capture.exists():
+            self.capture.unlink()
+        r = self._run(
+            "--trace-id", "ta-no-sc-ok",
+            "--runtime", "agy",
+            "--task", "review",
+            "--author-family", "openai",
+            "--target-artifact", str(art),
+            "--prompt-file", str(prompt),
+            "--out", str(self.out),
+            "--runs-dir", str(self.runs),
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        captured = self.capture.read_text(encoding="utf-8")
+        self.assertIn(f"--- TARGET ARTIFACT (sha256={art_sha}) ---", captured)
+        self.assertIn(art_body, captured)
+        side = json.loads((self.runs / "ta-no-sc-ok.run.json").read_text(encoding="utf-8"))
+        self.assertEqual(side["author_provenance"], "explicit_flag")
+        self.assertEqual(side["target_artifact_sha256"], art_sha)
+        self.assertEqual(side["prompt_bytes"], len(captured.encode("utf-8")))
+
+        # Oversized target artifact without --author-sidecar must trigger context_size_exceeded.
+        big_art = self.t / "big-notes.txt"
+        big_art.write_bytes(b"z" * (self.mod.MAX_AGY_PROMPT_BYTES - 50))
+        r_ov = self._run(
+            "--trace-id", "ta-no-sc-ov",
+            "--runtime", "agy",
+            "--task", "review",
+            "--author-family", "openai",
+            "--target-artifact", str(big_art),
+            "--prompt-file", str(prompt),
+            "--out", str(self.out),
+            "--runs-dir", str(self.runs),
+        )
+        self.assertEqual(r_ov.returncode, 2)
+        self.assertEqual(json.loads(r_ov.stderr)["code"], "context_size_exceeded")
+
+        # Missing target artifact without sidecar refuses exit 2.
+        r_miss = self._run(
+            "--trace-id", "ta-no-sc-miss",
+            "--runtime", "agy",
+            "--task", "review",
+            "--target-artifact", str(self.t / "nope.txt"),
+            "--prompt-file", str(prompt),
+            "--out", str(self.out),
+            "--runs-dir", str(self.runs),
+        )
+        self.assertEqual(r_miss.returncode, 2)
+        self.assertEqual(json.loads(r_miss.stderr)["code"], "target_artifact_missing")
+
+    def test_auto_check_design_strict_on_sidecar_and_design_filename(self) -> None:
+        fake_ap = self.t / "fake-ap-strict"
+        fake_ap.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, pathlib, sys\n"
+            "if sys.argv[1:4] == ['intent', 'check-design', '--strict']:\n"
+            "    txt = pathlib.Path(sys.argv[4]).read_text(encoding='utf-8')\n"
+            "    ok = '## Ontology' in txt and '## Null hypothesis' in txt and '`NO`' in txt\n"
+            "    print(json.dumps({'status': 'ok' if ok else 'design_ontology_missing'}))\n"
+            "    sys.exit(0 if ok else 2)\n"
+            "sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        fake_ap.chmod(0o755)
+        prompt = self.t / "rev-auto.md"
+        prompt.write_text("Review.\n", encoding="utf-8")
+
+        # Case 1: verified design sidecar whose artifact is outside designs/, not named design*.md, and lacks ## Ontology.
+        plain_art = self.t / "proposal.txt"
+        plain_art.write_text("Missing ontology heading.\n", encoding="utf-8")
+        plain_sha = hashlib.sha256(plain_art.read_bytes()).hexdigest()
+        s1 = self.runs / "s1-plain.run.json"
+        s1.write_text(json.dumps({
+            "trace_id": "s1-plain",
+            "task_class": "design",
+            "runtime": "agy",
+            "model": "gemini-4-neon-high",
+            "model_family": "google",
+            "exit_code": 0,
+            "dry_run": False,
+            "timed_out": False,
+            "failure_reason": None,
+            "output_bytes": len(plain_art.read_bytes()),
+            "output_sha256": plain_sha,
+        }), encoding="utf-8")
+        if self.capture.exists():
+            self.capture.unlink()
+        r_sc = self._run(
+            "--trace-id", "auto-sc-bad",
+            "--runtime", "codex",
+            "--task", "review",
+            "--author-sidecar", str(s1),
+            "--target-artifact", str(plain_art),
+            "--prompt-file", str(prompt),
+            "--out", str(self.out),
+            "--runs-dir", str(self.runs),
+            env=self._env(AP_ADHOC_AP_BIN=str(fake_ap)),
+        )
+        self.assertEqual(r_sc.returncode, 2)
+        self.assertEqual(json.loads(r_sc.stderr)["code"], "design_gate_failed")
+        self.assertFalse(self.capture.exists())
+
+        # Case 2: design*.md / DESIGN*.md outside designs/ without ## Ontology auto-triggers gate.
+        for fname in ("design-foo.md", "DESIGN.md"):
+            with self.subTest(fname=fname):
+                d_art = self.t / fname
+                d_art.write_text("# Draft without ontology\n", encoding="utf-8")
+                r_fn = self._run(
+                    "--trace-id", f"auto-fn-{fname}",
+                    "--runtime", "agy",
+                    "--task", "review",
+                    "--target-artifact", str(d_art),
+                    "--prompt-file", str(prompt),
+                    "--out", str(self.out),
+                    "--runs-dir", str(self.runs),
+                    env=self._env(AP_ADHOC_AP_BIN=str(fake_ap)),
+                )
+                self.assertEqual(r_fn.returncode, 2)
+                self.assertEqual(json.loads(r_fn.stderr)["code"], "design_gate_failed")
+
+    def test_codex_5h_window_filter_strict_and_floor_validation(self) -> None:
+        now = datetime.now(timezone.utc)
+        fresh = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+        reset = (now + timedelta(hours=4)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        prompt = self.t / "cx-strict.md"
+        prompt.write_text("Review.\n", encoding="utf-8")
+
+        bad_windows = [
+            ("missing_duration", {"pool": "codex", "window": "primary", "remaining_percent": 90.0, "resets_at": reset}),
+            ("secondary_300m", {"pool": "codex", "window": "secondary", "duration_minutes": 300, "remaining_percent": 90.0, "resets_at": reset}),
+            ("wrong_pool", {"pool": "other", "window": "primary", "duration_minutes": 300, "remaining_percent": 90.0, "resets_at": reset}),
+            ("bool_duration", {"pool": "codex", "window": "primary", "duration_minutes": True, "remaining_percent": 90.0, "resets_at": reset}),
+            ("float_duration", {"pool": "codex", "window": "primary", "duration_minutes": 300.0, "remaining_percent": 90.0, "resets_at": reset}),
+            ("nan_remaining", {"pool": "codex", "window": "primary", "duration_minutes": 300, "remaining_percent": float("nan"), "resets_at": reset}),
+            ("inf_remaining", {"pool": "codex", "window": "primary", "duration_minutes": 300, "remaining_percent": float("inf"), "resets_at": reset}),
+        ]
+        for label, win in bad_windows:
+            with self.subTest(case=label):
+                q = json.dumps({
+                    "accounts": [{
+                        "runtime": "codex",
+                        "account": str(self.home_codex),
+                        "status": "live",
+                        "read_at": fresh,
+                        "windows": [win],
+                    }]
+                })
+                r = self._run(
+                    "--trace-id", f"cx-bad-{label}",
+                    "--runtime", "codex",
+                    "--task", "review",
+                    "--prompt-file", str(prompt),
+                    "--out", str(self.out),
+                    "--runs-dir", str(self.runs),
+                    env=self._env(AP_ADHOC_QUOTA_JSON=q),
+                )
+                self.assertEqual(r.returncode, 3, f"{label}: {r.stderr}")
+                self.assertEqual(json.loads(r.stderr)["code"], "codex_5h_quota_unmeasured", label)
+
+        # Direct check with in-memory NaN/inf float (bypassing JSON parser).
+        class _Args:
+            task = "review"
+            floor = None
+        for bad_rem in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(direct_rem=str(bad_rem)):
+                payload = {
+                    "accounts": [{
+                        "runtime": "codex",
+                        "account": str(self.home_codex),
+                        "status": "live",
+                        "read_at": fresh,
+                        "windows": [{"pool": "codex", "window": "primary", "duration_minutes": 300, "remaining_percent": bad_rem, "resets_at": reset}],
+                    }]
+                }
+                orig_loader = self.mod._load_quota_payload
+                try:
+                    self.mod._load_quota_payload = lambda task=None, _p=payload: _p
+                    ok, reason = self.mod.check_codex_5h_quota(str(self.home_codex), _Args(), self.policy)
+                finally:
+                    self.mod._load_quota_payload = orig_loader
+                self.assertEqual((ok, reason), (False, "codex_5h_quota_unmeasured"))
+
+        # --floor validation: reject NaN, inf, -inf, < 0, > 100.
+        for bad_floor in ("nan", "inf", "-inf", "-0.1", "100.1"):
+            with self.subTest(bad_floor=bad_floor):
+                r = self._run(
+                    "--trace-id", f"floor-bad-{bad_floor.replace('.', '_')}",
+                    "--runtime", "agy",
+                    "--task", "review",
+                    f"--floor={bad_floor}",
+                    "--prompt-file", str(prompt),
+                    "--out", str(self.out),
+                    "--runs-dir", str(self.runs),
+                    "--dry-run",
+                )
+                self.assertEqual(r.returncode, 2, f"{bad_floor}: {r.stderr}")
+                self.assertEqual(json.loads(r.stderr)["code"], "invalid_floor", bad_floor)
+
+        # Boundary values 0 and 100 are accepted.
+        for good_floor in ("0", "100"):
+            with self.subTest(good_floor=good_floor):
+                r = self._run(
+                    "--trace-id", f"floor-ok-{good_floor}",
+                    "--runtime", "agy",
+                    "--task", "review",
+                    "--floor", good_floor,
+                    "--prompt-file", str(prompt),
+                    "--out", str(self.out),
+                    "--runs-dir", str(self.runs),
+                    "--dry-run",
+                )
+                self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_production_policy_forbids_quota_and_ap_bin_overrides(self) -> None:
+        prompt = self.t / "prod-ovr.md"
+        prompt.write_text("Check override guard.\n", encoding="utf-8")
+        for var, val in (
+            ("AP_ADHOC_QUOTA_JSON", "{}"),
+            ("AP_ADHOC_QUOTA_JSON", ""),
+            ("AP_ADHOC_AP_BIN", "/tmp/fake-ap"),
+            ("AP_ADHOC_AP_BIN", ""),
+        ):
+            with self.subTest(var=var, val=val):
+                env = self._env()
+                env.pop("AP_ADHOC_POLICY", None)
+                env.pop("AP_ADHOC_QUOTA_JSON", None)
+                env.pop("AP_ADHOC_AP_BIN", None)
+                env[var] = val
+                r = self._run(
+                    "--trace-id", "prod-ovr-refuse",
+                    "--runtime", "agy",
+                    "--task", "review",
+                    "--prompt-file", str(prompt),
+                    "--out", str(self.out),
+                    "--runs-dir", str(self.runs),
+                    "--dry-run",
+                    env=env,
+                )
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertEqual(json.loads(r.stderr)["code"], "test_override_forbidden_under_production_policy")
 
 
 if __name__ == "__main__":

@@ -150,6 +150,14 @@ if "AGY_MULTIFAIL_STALE" in prompt_arg and model == "claude-opus-5-5-high":
 if "AGY_MULTIFAIL_STALE" in prompt_arg:
     sys.stdout.write("clean final agy output\\n")
     sys.exit(0)
+if "VALID_DESIGN_FIXTURE" in prompt_arg:
+    sys.stdout.write(
+        f"agy ok ({model})\\n\\n"
+        "## Ontology\\n\\nnone: test fixture\\n\\n"
+        "## Null hypothesis\\n\\n- `NO`: **REJECTED**.\\n"
+    )
+    sys.stdout.flush()
+    sys.exit(0)
 data = sys.stdin.read()
 assert data == "", f"expected empty DEVNULL stdin, got {data!r}"
 sys.stdout.write(f"agy ok ({model})\\n")
@@ -980,6 +988,19 @@ class ApAdhocRunWave11Test(unittest.TestCase):
         self.codex_bin = self.t / "codex"
         self.codex_bin.write_text(FAKE_CODEX_BIN)
         self.codex_bin.chmod(0o755)
+        self.fake_ap = self.t / "fake-ap"
+        self.fake_ap.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, pathlib, sys\n"
+            "if sys.argv[1:4] == ['intent', 'check-design', '--strict']:\n"
+            "    txt = pathlib.Path(sys.argv[4]).read_text(encoding='utf-8')\n"
+            "    ok = '## Ontology' in txt and '## Null hypothesis' in txt and '`NO`' in txt\n"
+            "    print(json.dumps({'status': 'ok' if ok else 'design_ontology_missing'}))\n"
+            "    sys.exit(0 if ok else 2)\n"
+            "sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        self.fake_ap.chmod(0o755)
 
     def _load_mod(self):
         import importlib.machinery, importlib.util
@@ -1004,6 +1025,7 @@ class ApAdhocRunWave11Test(unittest.TestCase):
             AP_ADHOC_CODEX_BIN=str(self.codex_bin),
             AP_ADHOC_CODEX_HOME=str(self.home_codex),
             AP_ADHOC_QUOTA_JSON=_codex_quota_json(str(self.home_codex)),
+            AP_ADHOC_AP_BIN=str(self.fake_ap),
             AP_ADHOC_AGY_OPUS_HOME=str(self.home_a),
             FAKE_HOME=str(self.home_a),
             FAKE_CLAUDE_HOME=str(self.home_claude),
@@ -1011,9 +1033,9 @@ class ApAdhocRunWave11Test(unittest.TestCase):
         env.update(overrides)
         return env
 
-    def _run_stage1_design(self, artifact_path: Path, trace_id: str = "s1-design"):
+    def _run_stage1_design(self, artifact_path: Path, trace_id: str = "s1-design", body: str = "Write design doc.\n"):
         p = self.t / f"{trace_id}-prompt.md"
-        p.write_text("Write design doc.\n", encoding="utf-8")
+        p.write_text(body, encoding="utf-8")
         r = subprocess.run(
             [
                 "python3", "-I", str(WRAPPER),
@@ -1131,7 +1153,7 @@ class ApAdhocRunWave11Test(unittest.TestCase):
     def test_author_sidecar_valid_verified_with_target_artifact_and_snapshot_binding(self):
         import hashlib
         design = self.t / "design.md"
-        sc_path = self._run_stage1_design(design, "s1-bind")
+        sc_path = self._run_stage1_design(design, "s1-bind", "VALID_DESIGN_FIXTURE Write design doc.\n")
         # Spy codex binary asserts prompt contains the verified artifact snapshot even when --prompt-file doesn't.
         spy_codex = self.t / "spy-codex"
         spy_codex.write_text(
@@ -1249,6 +1271,9 @@ class ApAdhocRunWave11Test(unittest.TestCase):
     def test_production_policy_rejects_untrusted_author_sidecar_dir(self):
         design = self.t / "design.md"
         sc_path = self._run_stage1_design(design, "s1-untrusted")
+        prod_env = self._env()
+        prod_env.pop("AP_ADHOC_QUOTA_JSON", None)
+        prod_env.pop("AP_ADHOC_AP_BIN", None)
         # Using real production policy path must reject sidecar outside /var/lib/agent-platform/runs/adhoc/
         r = subprocess.run(
             [
@@ -1259,7 +1284,7 @@ class ApAdhocRunWave11Test(unittest.TestCase):
                 "--prompt-file", str(self.prompt), "--out", str(self.out),
                 "--runs-dir", str(self.runs), "--dry-run",
             ],
-            env=self._env(), capture_output=True, text=True,
+            env=prod_env, capture_output=True, text=True,
         )
         self.assertEqual(r.returncode, 2)
         self.assertEqual(json.loads(r.stderr)["code"], "author_sidecar_invalid")
