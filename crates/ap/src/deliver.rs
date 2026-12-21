@@ -7279,6 +7279,80 @@ fn allow_why(why: &str) -> &'static str {
     }
 }
 
+fn allow_pg_ddl_domain(domain: &str) -> Option<&'static str> {
+    match domain {
+        "work" => Some("work"),
+        "corpus" => Some("corpus"),
+        _ => None,
+    }
+}
+
+fn allow_pg_ddl_step(step: &str) -> Option<&'static str> {
+    match step {
+        "discover-domains" => Some("discover-domains"),
+        "dump-domain" => Some("dump-domain"),
+        "dump-domain-json" => Some("dump-domain-json"),
+        "verify-dump" => Some("verify-dump"),
+        "verify-dump-json" => Some("verify-dump-json"),
+        "reconcile-indexes" => Some("reconcile-indexes"),
+        "rollback-readback" => Some("rollback-readback"),
+        "rollback-readback-json" => Some("rollback-readback-json"),
+        "refresh-ddl" => Some("refresh-ddl"),
+        "refresh-ddl-json" => Some("refresh-ddl-json"),
+        "post-check-ddl" => Some("post-check-ddl"),
+        "post-check-ddl-json" => Some("post-check-ddl-json"),
+        "corpus-capability-missing" => Some("corpus-capability-missing"),
+        "corpus-probe" => Some("corpus-probe"),
+        "corpus-tree-mismatch" => Some("corpus-tree-mismatch"),
+        "check-ddl" => Some("check-ddl"),
+        "check-ddl-json" => Some("check-ddl-json"),
+        "corpus-recheck-ddl" => Some("corpus-recheck-ddl"),
+        "corpus-recheck-ddl-json" => Some("corpus-recheck-ddl-json"),
+        "corpus-pack-version-mismatch" => Some("corpus-pack-version-mismatch"),
+        "check-ddl-missing-version-metadata" => Some("check-ddl-missing-version-metadata"),
+        "rollback-resume-pack-upgrade" => Some("rollback-resume-pack-upgrade"),
+        "rollback-resume" => Some("rollback-resume"),
+        "pack-upgrade-rollback" => Some("pack-upgrade-rollback"),
+        _ => None,
+    }
+}
+
+fn allow_pg_ddl_why(why: &str) -> Option<&'static str> {
+    match why {
+        "unknown_backend" => Some("unknown_backend"),
+        "spawn_failed" => Some("spawn_failed"),
+        _ => None,
+    }
+}
+
+fn pg_ddl_failure_detail(rec: &Value) -> String {
+    let mut parts = Vec::new();
+    if let Some(detail) = rec["detail"].as_object() {
+        if let Some(step) = detail
+            .get("step")
+            .and_then(Value::as_str)
+            .and_then(allow_pg_ddl_step)
+        {
+            parts.push(format!("step={step}"));
+        }
+        if let Some(domain) = detail
+            .get("domain")
+            .and_then(Value::as_str)
+            .and_then(allow_pg_ddl_domain)
+        {
+            parts.push(format!("domain={domain}"));
+        }
+        if let Some(why) = detail
+            .get("why")
+            .and_then(Value::as_str)
+            .and_then(allow_pg_ddl_why)
+        {
+            parts.push(format!("why={why}"));
+        }
+    }
+    parts.join(",")
+}
+
 fn allow_installer_name(name: &str) -> &'static str {
     match name {
         "ap" => "ap",
@@ -7336,6 +7410,8 @@ fn allow_installer_code(code: &str, exit: Option<i64>) -> String {
         "schema_install_failed",
         "migrate_failed",
         "roles_install_failed",
+        "pg_ddl_failed",
+        "pg_pack_version_downgrade",
         "units_failed",
         "units_host_differs",
         "content_refused",
@@ -7608,6 +7684,113 @@ fn collect_pass_members_with_verdicts(
             member_result: mr,
             reason_code: rc.to_owned(),
             detail: String::new(),
+        });
+    }
+
+    if let Some(pg_ddl) = rec.get("pg_ddl").and_then(Value::as_object) {
+        let status = pg_ddl
+            .get("status")
+            .or_else(|| pg_ddl.get("result"))
+            .and_then(Value::as_str);
+        let domains = pg_ddl.get("domains").and_then(Value::as_array);
+        let mut failed_domains = 0usize;
+        let mut deferred_indexes = 0usize;
+        if let Some(ds) = domains {
+            for d in ds {
+                let dres = d.get("result").and_then(Value::as_str);
+                if !matches!(dres, Some("current" | "activated" | "held_legacy" | "ok")) {
+                    failed_domains += 1;
+                }
+                if d.get("engine_indexes")
+                    .and_then(|ei| ei.get("result"))
+                    .and_then(Value::as_str)
+                    == Some("deferred")
+                {
+                    deferred_indexes += 1;
+                }
+            }
+        }
+        let is_pg_fail_code = matches!(code, "pg_ddl_failed" | "pg_pack_version_downgrade");
+        let status_ok = matches!(status, Some("current" | "activated" | "held_legacy" | "ok"));
+        let (mr, rc, detail) = if is_pg_fail_code || !status_ok || failed_domains > 0 {
+            let reason = if code == "pg_pack_version_downgrade" {
+                "pg_pack_version_downgrade"
+            } else {
+                "pg_ddl_failed"
+            };
+            let det = match domains {
+                Some(ds) if failed_domains > 0 => {
+                    format!("domains={},failed={failed_domains}", ds.len())
+                }
+                _ => pg_ddl_failure_detail(rec),
+            };
+            ("failed", reason.to_owned(), det)
+        } else {
+            let det = if pg_ddl.get("mode").and_then(Value::as_str) == Some("engine_lacks_pg") {
+                "mode=engine_lacks_pg".to_owned()
+            } else if let Some(ds) = domains {
+                if deferred_indexes > 0 {
+                    format!("domains={},deferred={deferred_indexes}", ds.len())
+                } else {
+                    format!("domains={}", ds.len())
+                }
+            } else {
+                String::new()
+            };
+            ("ok", status.unwrap_or("ok").to_owned(), det)
+        };
+        members.push(PassMember {
+            member: "pg_ddl".to_owned(),
+            member_result: mr,
+            reason_code: rc,
+            detail,
+        });
+    } else if matches!(code, "pg_ddl_failed" | "pg_pack_version_downgrade") {
+        members.push(PassMember {
+            member: "pg_ddl".to_owned(),
+            member_result: "failed",
+            reason_code: code.to_owned(),
+            detail: pg_ddl_failure_detail(rec),
+        });
+    } else if let Some(pre) = rec
+        .get("pg_ddl_pre_schema")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+    {
+        let failed = pre
+            .iter()
+            .filter(|d| {
+                !matches!(
+                    d.get("result").and_then(Value::as_str),
+                    Some(
+                        "activated"
+                            | "held_legacy"
+                            | "pack_upgrade_rollback_resumed_for_schema"
+                            | "pack_upgrade_rolled_back_for_schema"
+                            | "current"
+                            | "ok"
+                    )
+                )
+            })
+            .count();
+        let (mr, rc, detail) = if failed > 0 {
+            (
+                "failed",
+                "pg_ddl_failed".to_owned(),
+                format!("domains={},failed={failed}", pre.len()),
+            )
+        } else {
+            (
+                "ok",
+                "pre_schema".to_owned(),
+                format!("domains={}", pre.len()),
+            )
+        };
+        members.push(PassMember {
+            member: "pg_ddl".to_owned(),
+            member_result: mr,
+            reason_code: rc,
+            detail,
         });
     }
 
@@ -9883,5 +10066,163 @@ mod pg_ddl_tests {
         assert!(fsync_deploy_state_and_dir(state).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pg_ddl_pass_members_ok_failed_absent_and_distinct_from_deliver() {
+        fn find<'a>(ms: &'a [PassMember], name: &str) -> Option<&'a PassMember> {
+            ms.iter().find(|m| m.member == name)
+        }
+
+        // 1. Clean `current` with deferred engine index reconcile -> pg_ddl=ok, distinct from deliver=ok.
+        let mut rec = record();
+        rec["end"] = json!("current");
+        rec["pg_ddl"] = json!({
+            "status": "current",
+            "domains": [{"domain": "work", "result": "current", "engine_indexes": {"result": "deferred"}}],
+        });
+        let ms = collect_pass_members_with_verdicts(&rec, false, &HashMap::new());
+        let d = find(&ms, "deliver").unwrap();
+        let p = find(&ms, "pg_ddl").unwrap();
+        assert_eq!((d.member_result, d.reason_code.as_str()), ("ok", "current"));
+        assert_eq!(
+            (p.member_result, p.reason_code.as_str(), p.detail.as_str()),
+            ("ok", "current", "domains=1,deferred=1")
+        );
+
+        // 2. Clean `activated` -> pg_ddl=ok with reason_code=activated.
+        let mut rec = record();
+        rec["end"] = json!("ddl_activated");
+        rec["pg_ddl"] = json!({
+            "status": "activated",
+            "domains": [{"domain": "work", "result": "activated"}, {"domain": "corpus", "result": "current"}],
+        });
+        let ms = collect_pass_members_with_verdicts(&rec, false, &HashMap::new());
+        let p = find(&ms, "pg_ddl").unwrap();
+        assert_eq!(
+            (p.member_result, p.reason_code.as_str(), p.detail.as_str()),
+            ("ok", "activated", "domains=2")
+        );
+
+        // 3. `held_legacy` (`engine_lacks_pg`) -> pg_ddl=ok with mode detail.
+        let mut rec = record();
+        rec["end"] = json!("current");
+        rec["pg_ddl"] = json!({
+            "result": "held_legacy",
+            "mode": "engine_lacks_pg",
+            "readback": "legacy_smoke",
+        });
+        let ms = collect_pass_members_with_verdicts(&rec, false, &HashMap::new());
+        let p = find(&ms, "pg_ddl").unwrap();
+        assert_eq!(
+            (p.member_result, p.reason_code.as_str(), p.detail.as_str()),
+            ("ok", "held_legacy", "mode=engine_lacks_pg")
+        );
+
+        // 4. `pg_ddl` failed while `deliver=ok` -> NEVER overloaded onto deliver=ok.
+        let mut rec = record();
+        rec["end"] = json!("current");
+        rec["pg_ddl"] = json!({"status": "failed"});
+        let ms = collect_pass_members_with_verdicts(&rec, false, &HashMap::new());
+        assert_eq!(find(&ms, "deliver").unwrap().member_result, "ok");
+        let p = find(&ms, "pg_ddl").unwrap();
+        assert_eq!(
+            (p.member_result, p.reason_code.as_str()),
+            ("failed", "pg_ddl_failed")
+        );
+
+        // 5. Domain-level failure overrides outer status=current.
+        let mut rec = record();
+        rec["end"] = json!("current");
+        rec["pg_ddl"] = json!({
+            "status": "current",
+            "domains": [{"domain": "work", "result": "failed"}],
+        });
+        let ms = collect_pass_members_with_verdicts(&rec, false, &HashMap::new());
+        assert_eq!(find(&ms, "deliver").unwrap().member_result, "ok");
+        let p = find(&ms, "pg_ddl").unwrap();
+        assert_eq!(
+            (p.member_result, p.reason_code.as_str(), p.detail.as_str()),
+            ("failed", "pg_ddl_failed", "domains=1,failed=1")
+        );
+
+        // 6. Unknown pg_ddl status fails closed.
+        let mut rec = record();
+        rec["end"] = json!("current");
+        rec["pg_ddl"] = json!({"status": "unexpected"});
+        let ms = collect_pass_members_with_verdicts(&rec, false, &HashMap::new());
+        let p = find(&ms, "pg_ddl").unwrap();
+        assert_eq!(
+            (p.member_result, p.reason_code.as_str()),
+            ("failed", "pg_ddl_failed")
+        );
+
+        // 7. Absent `pg_ddl` with `code=pg_ddl_failed` emits failed and redacts free-form detail.
+        let mut rec = record();
+        rec["end"] = json!("refused");
+        rec["code"] = json!("pg_ddl_failed");
+        rec["detail"] = json!({"step": "check-ddl", "domain": "work", "out": "SECRET_DATA"});
+        let ms = collect_pass_members_with_verdicts(&rec, false, &HashMap::new());
+        let d = find(&ms, "deliver").unwrap();
+        let p = find(&ms, "pg_ddl").unwrap();
+        assert_eq!(
+            (d.member_result, d.reason_code.as_str()),
+            ("failed", "pg_ddl_failed")
+        );
+        assert_eq!(
+            (p.member_result, p.reason_code.as_str(), p.detail.as_str()),
+            ("failed", "pg_ddl_failed", "step=check-ddl,domain=work")
+        );
+        let line = format_pass_line("inv-pg-ddl", ms);
+        assert!(!line.contains("SECRET_DATA"), "secret leaked: {line}");
+        assert!(line.len() < PASS_MAX_BYTES, "line too long: {}", line.len());
+
+        // 8. `pg_pack_version_downgrade` preserves exact reason_code.
+        let mut rec = record();
+        rec["end"] = json!("refused");
+        rec["code"] = json!("pg_pack_version_downgrade");
+        rec["detail"] = json!({"domain": "corpus"});
+        let ms = collect_pass_members_with_verdicts(&rec, false, &HashMap::new());
+        let p = find(&ms, "pg_ddl").unwrap();
+        assert_eq!(
+            (p.member_result, p.reason_code.as_str(), p.detail.as_str()),
+            ("failed", "pg_pack_version_downgrade", "domain=corpus")
+        );
+
+        // 9. `pg_ddl_pre_schema` emitted when Activate never ran.
+        let mut rec = record();
+        rec["end"] = json!("failed");
+        rec["code"] = json!("schema_install_failed");
+        rec["pg_ddl_pre_schema"] = json!([
+            {"domain": "work", "result": "pack_upgrade_rolled_back_for_schema"},
+        ]);
+        let ms = collect_pass_members_with_verdicts(&rec, false, &HashMap::new());
+        let p = find(&ms, "pg_ddl").unwrap();
+        assert_eq!(
+            (p.member_result, p.reason_code.as_str(), p.detail.as_str()),
+            ("ok", "pre_schema", "domains=1")
+        );
+
+        // 10. Pre-schema failure emitted as pg_ddl_failed.
+        let mut rec = record();
+        rec["end"] = json!("failed");
+        rec["code"] = json!("schema_install_failed");
+        rec["pg_ddl_pre_schema"] = json!([{"domain": "work", "result": "failed"}]);
+        let ms = collect_pass_members_with_verdicts(&rec, false, &HashMap::new());
+        let p = find(&ms, "pg_ddl").unwrap();
+        assert_eq!(
+            (p.member_result, p.reason_code.as_str(), p.detail.as_str()),
+            ("failed", "pg_ddl_failed", "domains=1,failed=1")
+        );
+
+        // 11. Absent (SQLite) and failure-diagnostic `pg_ddl_readback` emit no `pg_ddl` member.
+        let mut rec = record();
+        rec["end"] = json!("current");
+        let ms = collect_pass_members_with_verdicts(&rec, false, &HashMap::new());
+        assert!(find(&ms, "pg_ddl").is_none(), "unexpected pg_ddl member");
+        rec["end"] = json!("failed_restored");
+        rec["pg_ddl_readback"] = json!({"mode": "legacy_smoke"});
+        let ms = collect_pass_members_with_verdicts(&rec, false, &HashMap::new());
+        assert!(find(&ms, "pg_ddl").is_none(), "unexpected pg_ddl member");
     }
 }
