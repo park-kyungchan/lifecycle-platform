@@ -256,6 +256,14 @@ impl Checker<'_> {
         })
     }
     fn comparison(&mut self, property: &str, values: &[Value], op: Op) -> Result<(), Failure> {
+        if property == "$key" {
+            for value in values {
+                if !value.is_string() {
+                    return Err(refuse_property("wrong_value_type", property));
+                }
+            }
+            return Ok(());
+        }
         let def_ty = self.declared(property)?;
         let base = base_of(self.schema, def_ty);
         let allowed = match op {
@@ -324,8 +332,9 @@ fn compare(a: &Value, b: &Value) -> Option<Ordering> {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn eval(f: &Filter, fields: &BTreeMap<String, Knowledge>) -> Tri {
-    eval_null(f, fields, &BTreeSet::new())
+    eval_with_key(f, fields, &BTreeSet::new(), None)
 }
 
 /// `eval` with the properties in `nulls` known to hold no value
@@ -336,14 +345,31 @@ pub(crate) fn eval_null(
     fields: &BTreeMap<String, Knowledge>,
     nulls: &BTreeSet<String>,
 ) -> Tri {
+    eval_with_key(f, fields, nulls, None)
+}
+
+/// `eval_null` with the object's native key bound to the virtual property
+/// `"$key"` (`specs/ont/read-sql.md` R47).
+pub(crate) fn eval_with_key(
+    f: &Filter,
+    fields: &BTreeMap<String, Knowledge>,
+    nulls: &BTreeSet<String>,
+    key: Option<&str>,
+) -> Tri {
     if let Some(p) = leaf_property(f)
         && nulls.contains(p)
     {
         return Tri::from(matches!(f, Filter::Ne(..) | Filter::Unresolved(_)));
     }
-    let value_of = |p: &str| match fields.get(p) {
-        Some(Knowledge::Value(v)) => Some(v),
-        _ => None,
+    let key_val = key.map(|k| Value::String(k.to_string()));
+    let value_of = |p: &str| -> Option<&Value> {
+        if p == "$key" {
+            return key_val.as_ref();
+        }
+        match fields.get(p) {
+            Some(Knowledge::Value(v)) => Some(v),
+            _ => None,
+        }
     };
     let order = |p: &String, v: &Value, ok: fn(Ordering) -> bool| match value_of(p) {
         None => Tri::Unknown,
@@ -368,7 +394,7 @@ pub(crate) fn eval_null(
         Filter::All(v) => {
             let mut out = Tri::True;
             for child in v {
-                match eval_null(child, fields, nulls) {
+                match eval_with_key(child, fields, nulls, key) {
                     Tri::False => return Tri::False,
                     Tri::Unknown => out = Tri::Unknown,
                     Tri::True => {}
@@ -379,7 +405,7 @@ pub(crate) fn eval_null(
         Filter::Any(v) => {
             let mut out = Tri::False;
             for child in v {
-                match eval_null(child, fields, nulls) {
+                match eval_with_key(child, fields, nulls, key) {
                     Tri::True => return Tri::True,
                     Tri::Unknown => out = Tri::Unknown,
                     Tri::False => {}
@@ -387,12 +413,22 @@ pub(crate) fn eval_null(
             }
             out
         }
-        Filter::NoneOf(v) => eval_null(&Filter::Any(v.clone()), fields, nulls).not(),
+        Filter::NoneOf(v) => eval_with_key(&Filter::Any(v.clone()), fields, nulls, key).not(),
     }
 }
 
-/// Collect every property referenced by any leaf of `f` (including
-/// `Filter::Unresolved`), keeping comparison-only `Checker::used` unchanged.
+/// Whether `f` contains any `Filter::Unresolved` leaf anywhere in its tree.
+pub(crate) fn filter_has_unresolved(f: &Filter) -> bool {
+    match f {
+        Filter::Unresolved(_) => true,
+        Filter::All(v) | Filter::Any(v) | Filter::NoneOf(v) => v.iter().any(filter_has_unresolved),
+        _ => false,
+    }
+}
+
+/// Collect every declared property referenced by any leaf of `f` (including
+/// `Filter::Unresolved`, excluding virtual `"$key"`), keeping comparison-only
+/// `Checker::used` unchanged.
 fn collect_filter_props(f: &Filter, out: &mut BTreeSet<String>) {
     match f {
         Filter::All(v) | Filter::Any(v) | Filter::NoneOf(v) => {
@@ -409,7 +445,9 @@ fn collect_filter_props(f: &Filter, out: &mut BTreeSet<String>) {
         | Filter::Ge(p, _)
         | Filter::Prefix(p, _)
         | Filter::Unresolved(p) => {
-            out.insert(p.clone());
+            if p != "$key" {
+                out.insert(p.clone());
+            }
         }
     }
 }
@@ -550,23 +588,38 @@ pub(crate) fn readable_implementers(
         .collect()
 }
 
-/// Select the first necessary equality leaf; disjunction/negation cannot
-/// supply one. Other used properties retain their unresolved basis effects.
+/// Select a necessary equality leaf (preferring `"$key"` for O(1) lookup,
+/// otherwise the first equality leaf); disjunction/negation cannot supply one.
+/// Tracks whether the root filter contains any `unresolved` clause.
 pub(crate) fn candidate_condition(
     filter: Option<&Filter>,
     used: &BTreeSet<String>,
 ) -> Option<CandidateCondition> {
-    let (property, values) = match filter? {
-        Filter::Eq(p, v) => (p.clone(), vec![v.clone()]),
-        Filter::In(p, vs) => (p.clone(), vs.clone()),
-        Filter::All(fs) => return fs.iter().find_map(|f| candidate_condition(Some(f), used)),
-        _ => return None,
-    };
+    let root = filter?;
+    let has_unresolved = filter_has_unresolved(root);
+    fn find_key_leaf(f: &Filter) -> Option<(String, Vec<Value>)> {
+        match f {
+            Filter::Eq(p, v) if p == "$key" => Some((p.clone(), vec![v.clone()])),
+            Filter::In(p, vs) if p == "$key" => Some((p.clone(), vs.clone())),
+            Filter::All(fs) => fs.iter().find_map(find_key_leaf),
+            _ => None,
+        }
+    }
+    fn find_first_leaf(f: &Filter) -> Option<(String, Vec<Value>)> {
+        match f {
+            Filter::Eq(p, v) => Some((p.clone(), vec![v.clone()])),
+            Filter::In(p, vs) => Some((p.clone(), vs.clone())),
+            Filter::All(fs) => fs.iter().find_map(find_first_leaf),
+            _ => None,
+        }
+    }
+    let (property, values) = find_key_leaf(root).or_else(|| find_first_leaf(root))?;
     Some(CandidateCondition {
         property,
         values,
         used: used.clone(),
         absent: true,
+        has_unresolved,
     })
 }
 
@@ -790,12 +843,15 @@ impl Page<'_, '_> {
                 256
             };
             if let Some(filter) = self.filter
+                && self.condition.is_none_or(|c| c.property != "$key")
                 && let Some(projected_props) = {
                     let mut props = self.used.clone();
                     collect_filter_props(filter, &mut props);
                     if let Some(c) = self.condition {
-                        props.insert(c.property.clone());
-                        props.extend(c.used.iter().cloned());
+                        if c.property != "$key" {
+                            props.insert(c.property.clone());
+                        }
+                        props.extend(c.used.iter().filter(|p| p.as_str() != "$key").cloned());
                     }
                     (!props.is_empty()).then_some(props)
                 }
@@ -860,7 +916,13 @@ impl Page<'_, '_> {
                     } else {
                         BTreeSet::new()
                     };
-                    if eval_null(filter, &item.fields, &nulls) == Tri::False {
+                    if eval_with_key(
+                        filter,
+                        &item.fields,
+                        &nulls,
+                        Some(&item.access.id.native_key),
+                    ) == Tri::False
+                    {
                         skip_false[i] = true;
                     } else {
                         wanted.push(i);
@@ -986,7 +1048,8 @@ impl Page<'_, '_> {
                     if !used_resolved {
                         basis.used_unresolved = true;
                     }
-                    let verdict = eval_null(filter, &obs.fields, &nulls);
+                    let verdict =
+                        eval_with_key(filter, &obs.fields, &nulls, Some(&head.id.native_key));
                     match verdict {
                         Tri::False => {}
                         Tri::Unknown => basis.unresolved_excluded += 1,
@@ -1136,7 +1199,7 @@ impl Page<'_, '_> {
                 }
                 let verdict = match self.filter {
                     None => Tri::True,
-                    Some(f) => eval_null(f, &obs.fields, &nulls),
+                    Some(f) => eval_with_key(f, &obs.fields, &nulls, Some(&head.id.native_key)),
                 };
                 match verdict {
                     Tri::False => {}
