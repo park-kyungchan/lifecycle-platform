@@ -2706,6 +2706,39 @@ fn d5_pair_differs() {
 
 // ---- D6 a dead call's attempt is closed only by a read ------------------------------------------
 
+/// Strip and validate timing fields added to `close_install` by unit p1-w3-telemetry-adhoc.
+/// Dead-call and repair closes happen before `room()`, so `deliver_wait_seconds` must be absent;
+/// `build_seconds` must be present iff an installer ran during repair.
+fn close_without_timings(p: &Value, expect_build: bool) -> Value {
+    let mut out = p.clone();
+    let obj = out.as_object_mut().unwrap();
+    let dur = obj.remove("duration_seconds");
+    assert!(
+        dur.as_ref().and_then(Value::as_i64).is_some_and(|n| n >= 0),
+        "expected non-negative integer duration_seconds in {p}"
+    );
+    assert!(
+        obj.get("deliver_wait_seconds").is_none(),
+        "unexpected deliver_wait_seconds in dead/repair close: {p}"
+    );
+    let build = obj.remove("build_seconds");
+    if expect_build {
+        assert!(
+            build
+                .as_ref()
+                .and_then(Value::as_i64)
+                .is_some_and(|n| n >= 0),
+            "expected non-negative integer build_seconds in {p}"
+        );
+    } else {
+        assert!(
+            build.is_none(),
+            "unexpected build_seconds when no installer ran: {p}"
+        );
+    }
+    out
+}
+
 // spec: specs/ap/deliver.md#R21
 #[test]
 fn d6_dead_call_at_from_is_closed_not_started() {
@@ -2715,7 +2748,7 @@ fn d6_dead_call_at_from_is_closed_not_started() {
     assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
     let closes = w.applies("close_install");
     assert_eq!(
-        closes[0]["parameters"],
+        close_without_timings(&closes[0]["parameters"], false),
         json!({"install": id, "outcome": "not_started", "to": c(0), "code": "dead_call"})
     );
     assert_eq!(closes[0]["request_id"], "act-dead.close");
@@ -2746,7 +2779,7 @@ fn d6_dead_call_at_commit_is_closed_installed() {
     assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
     let close = &w.applies("close_install")[0]["parameters"];
     assert_eq!(
-        *close,
+        close_without_timings(close, false),
         json!({"install": id, "outcome": "installed", "to": c(2), "rollback_binary": kept(&w)})
     );
     assert_eq!(v["closed"], json!({"install": id, "outcome": "installed"}));
@@ -2774,7 +2807,7 @@ fn d6_dead_call_at_commit_records_the_oldest_tarball() {
     let (v, _) = w.run();
     let close = &w.applies("close_install")[0]["parameters"];
     assert_eq!(
-        *close,
+        close_without_timings(close, false),
         json!({"install": id, "outcome": "installed", "to": c(2), "rollback_content": oldest}),
         "{v}"
     );
@@ -2809,7 +2842,7 @@ fn d6_repair_forward_installs_the_missing_part() {
     assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
     assert_eq!(w.launched(), ["content"]);
     assert_eq!(
-        w.applies("close_install")[0]["parameters"],
+        close_without_timings(&w.applies("close_install")[0]["parameters"], true),
         json!({"install": id, "outcome": "installed", "to": c(2), "rollback_binary": kept(&w),
             "rollback_content": w.tarball()})
     );
@@ -2821,7 +2854,7 @@ fn d6_repair_forward_installs_the_missing_part() {
     assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
     assert_eq!(w.launched(), ["ap"]);
     assert_eq!(
-        w.applies("close_install")[0]["parameters"],
+        close_without_timings(&w.applies("close_install")[0]["parameters"], true),
         json!({"install": id, "outcome": "installed", "to": c(2), "rollback_binary": kept(&w)})
     );
     // Both at neither: both installers, for the attempt's commit.
@@ -2864,7 +2897,7 @@ fn d6_repair_falls_back_to_the_rollback() {
         ]
     );
     assert_eq!(
-        w.applies("close_install")[0]["parameters"],
+        close_without_timings(&w.applies("close_install")[0]["parameters"], false),
         json!({"install": id, "outcome": "failed_restored", "to": c(0), "rollback_binary": kept(&w),
             "rollback_content": tarball})
     );
@@ -2890,7 +2923,7 @@ fn d6_repair_falls_back_to_the_rollback() {
     );
     let close = &w.applies("close_install")[0]["parameters"];
     assert_eq!(
-        *close,
+        close_without_timings(close, true),
         json!({"install": id, "outcome": "failed_restored", "to": c(0), "rollback_binary": kept(&w),
             "rollback_content": tarball, "code": "content_refused"})
     );
@@ -2938,7 +2971,7 @@ fn d6_handle_is_the_tarball_that_holds_the_tree_of_from() {
     let held = tarball_at(&w, "100000Z-2", Some(0));
     w.run();
     assert_eq!(
-        w.applies("close_install")[0]["parameters"],
+        close_without_timings(&w.applies("close_install")[0]["parameters"], false),
         json!({"install": id, "outcome": "installed", "to": c(2), "rollback_binary": kept(&w),
             "rollback_content": held})
     );
@@ -2954,7 +2987,7 @@ fn d6_handle_is_the_tarball_that_holds_the_tree_of_from() {
     .unwrap();
     w.run();
     assert_eq!(
-        w.applies("close_install")[0]["parameters"],
+        close_without_timings(&w.applies("close_install")[0]["parameters"], false),
         json!({"install": id, "outcome": "installed", "to": c(2), "rollback_binary": kept(&w)})
     );
 }
@@ -2980,7 +3013,7 @@ fn d6_a_close_after_an_unrecorded_repair_records_no_partial_tree() {
     assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
     let closes = w.applies("close_install");
     assert_eq!(
-        closes.last().unwrap()["parameters"],
+        close_without_timings(&closes.last().unwrap()["parameters"], false),
         json!({"install": id, "outcome": "installed", "to": c(2), "rollback_binary": kept(&w)})
     );
 }
@@ -2997,7 +3030,7 @@ fn d6_repair_never_records_its_own_tarball_of_a_partial_tree() {
     assert_eq!(w.launched(), ["content"]);
     assert!(std::fs::exists(w.tarball()).unwrap());
     assert_eq!(
-        w.applies("close_install")[0]["parameters"],
+        close_without_timings(&w.applies("close_install")[0]["parameters"], true),
         json!({"install": id, "outcome": "installed", "to": c(2), "rollback_binary": kept(&w)})
     );
     // The same with the fallback: no content rollback with that tarball.
@@ -3018,7 +3051,7 @@ fn d6_repair_never_records_its_own_tarball_of_a_partial_tree() {
     let id = dead_forward(&mut w, Some(2), Some(0));
     w.run();
     assert_eq!(
-        w.applies("close_install")[0]["parameters"],
+        close_without_timings(&w.applies("close_install")[0]["parameters"], true),
         json!({"install": id, "outcome": "installed", "to": c(2), "rollback_binary": kept(&w),
             "rollback_content": w.tarball()})
     );
@@ -3141,7 +3174,7 @@ fn d6_dead_rollback_at_neither_refuses() {
     let close = &w.applies("close_install")[0];
     assert_eq!(close["request_id"], "act-dead.close");
     assert_eq!(
-        close["parameters"],
+        close_without_timings(&close["parameters"], false),
         json!({"install": id, "outcome": "not_started", "to": c(2), "code": "dead_call"}),
         "{v}"
     );
@@ -4477,7 +4510,7 @@ fn d6_a_tarball_the_installer_would_refuse_is_no_handle() {
     w.refused = vec![refused.clone()];
     w.run();
     assert_eq!(
-        w.applies("close_install")[0]["parameters"],
+        close_without_timings(&w.applies("close_install")[0]["parameters"], false),
         json!({"install": id, "outcome": "installed", "to": c(2), "rollback_binary": kept(&w),
             "rollback_content": taken})
     );
@@ -4493,7 +4526,7 @@ fn d6_a_tarball_the_installer_would_refuse_is_no_handle() {
     w.refused = vec![only];
     w.run();
     assert_eq!(
-        w.applies("close_install")[0]["parameters"],
+        close_without_timings(&w.applies("close_install")[0]["parameters"], false),
         json!({"install": id, "outcome": "installed", "to": c(2), "rollback_binary": kept(&w)})
     );
     // A script that does not know the verb answers exit 2: the tarball is no handle.
@@ -4503,7 +4536,7 @@ fn d6_a_tarball_the_installer_would_refuse_is_no_handle() {
     w.old_script = true;
     w.run();
     assert_eq!(
-        w.applies("close_install")[0]["parameters"],
+        close_without_timings(&w.applies("close_install")[0]["parameters"], false),
         json!({"install": id, "outcome": "installed", "to": c(2), "rollback_binary": kept(&w)})
     );
     // The tarball the content installer printed in this call is judged the same way.
@@ -8432,7 +8465,7 @@ fn r61_pc_attempts_are_isolated_from_local_and_pc_dead_clears_running_attempts()
     assert_eq!(closes.len(), 2, "{closes:?}");
     assert_eq!(closes[0]["request_id"], format!("pc.pc.{}.1.close", ec(2)));
     assert_eq!(
-        closes[0]["parameters"],
+        close_without_timings(&closes[0]["parameters"], false),
         json!({"install": dead_id, "outcome": "failed", "code": "dead_call", "to": "neither"})
     );
     assert!(w.launched().iter().all(|l| l != "ont-rollback"));
@@ -8453,7 +8486,7 @@ fn r61_pc_attempts_are_isolated_from_local_and_pc_dead_clears_running_attempts()
     let closes = w.applies("close_install");
     assert_eq!(closes.len(), 1);
     assert_eq!(
-        closes[0]["parameters"],
+        close_without_timings(&closes[0]["parameters"], false),
         json!({"install": dead_id, "outcome": "installed", "to": ec(2)})
     );
     assert_eq!(v["pc"]["result"], "same");
@@ -8484,7 +8517,7 @@ fn r61_pc_attempts_are_isolated_from_local_and_pc_dead_clears_running_attempts()
     let closes = w.applies("close_install");
     assert_eq!(closes.len(), 2, "{closes:?}");
     assert_eq!(
-        closes[0]["parameters"],
+        close_without_timings(&closes[0]["parameters"], false),
         json!({"install": dead_id, "outcome": "not_started", "code": "dead_call", "to": ec(0)})
     );
     assert_eq!(v["pc"]["result"], "installed");
