@@ -428,7 +428,7 @@ target_checks() {
 # mismatch, where the kept bytes go back by the same rename.
 KEPT=
 put_bytes() {
-  local src=$1 sum=$2 stamp mode owner restore
+  local src=$1 sum=$2 stamp prev_mode target_mode owner restore
   target_checks
   if [[ ! -e $BACKUP_DIR && ! -L $BACKUP_DIR ]]; then
     mkdir -p -- "$(dirname -- "$BACKUP_DIR")"
@@ -447,12 +447,18 @@ put_bytes() {
     rm -f -- "$KEPT"
     refuse "kept_unreadable $KEPT"
   fi
-  mode=$(stat -c %a -- "$TARGET")
+  prev_mode=$(stat -c %a -- "$TARGET")
+  prev_mode=${prev_mode:-0600}
+  if [[ $NAME == policy.json ]]; then
+    target_mode=0644
+  else
+    target_mode=$prev_mode
+  fi
   owner=$(stat -c %u:%g -- "$TARGET")
   TMP_TARGET=$(mktemp "$TARGET_DIR/.$NAME.XXXXXX")
   cat -- "$src" >"$TMP_TARGET"
   [[ "$(digest "$TMP_TARGET")" == "$sum" ]] || refuse "staged_changed $TARGET"
-  chmod "$mode" -- "$TMP_TARGET"
+  chmod "$target_mode" -- "$TMP_TARGET"
   chown "$owner" -- "$TMP_TARGET"
   [[ -f $TARGET && ! -L $TARGET ]] || refuse "target_not_regular $TARGET"
   mv -T -- "$TMP_TARGET" "$TARGET"
@@ -461,7 +467,7 @@ put_bytes() {
     restore=$(mktemp "$TARGET_DIR/.$NAME.XXXXXX")
     TMP_TARGET=$restore
     cat -- "$KEPT" >"$restore"
-    chmod "$mode" -- "$restore"
+    chmod "$prev_mode" -- "$restore"
     chown "$owner" -- "$restore"
     mv -T -- "$restore" "$TARGET"
     TMP_TARGET=
@@ -583,6 +589,32 @@ do_install() {
   take_lock
   read_record
   prepare_repo
+  # Same-commit mode healing for policy.json: when bytes match and mode drifted from 0644,
+  # heal in place without requiring a forward commit; otherwise keep the not_forward refusal.
+  if [[ $NAME == policy.json && -n $REC_COMMIT && $REC_COMMIT == "$commit" && ${#PAST_COMMITS[@]} -eq 0 ]] && plain_dir "$TARGET_DIR" && [[ -f $TARGET && ! -L $TARGET && "$(stat -c %a -- "$TARGET")" != 644 ]]; then
+    commit_known "$commit" || refuse "commit_unknown $commit"
+    target_checks
+    source_ok "$commit" || refuse "source_missing $commit:$SOURCE_REL"
+    STAGE=$(mktemp -d "${TMPDIR:-/tmp}/etc-stage.XXXXXX")
+    src=$STAGE/$NAME
+    g cat-file blob "$commit:$SOURCE_REL" >"$src" || refuse "source_missing $commit:$SOURCE_REL"
+    sum=$(digest "$src")
+    cur=$(digest "$TARGET")
+    if [[ $cur != "$sum" ]]; then
+      if [[ -z $REC_SHA || $cur != "$REC_SHA" ]]; then
+        refuse "target_changed $TARGET"
+      fi
+      refuse "not_forward $commit"
+    fi
+    verify "$src"
+    [[ -f $TARGET && ! -L $TARGET ]] || refuse "target_not_regular $TARGET"
+    chmod 0644 -- "$TARGET"
+    [[ "$(stat -c %a -- "$TARGET")" == 644 ]] || fail "chmod_failed $TARGET"
+    KEPT=none
+    write_record "$commit" "$sum" || fail "record_failed $RECORD: the target holds the new bytes; the kept copy is $KEPT"
+    printf 'installed %s %s kept %s\n' "$TARGET" "$sum" "$KEPT"
+    return 0
+  fi
   accepted_chain "$commit"
   source_ok "$commit" || refuse "source_missing $commit:$SOURCE_REL"
   STAGE=$(mktemp -d "${TMPDIR:-/tmp}/etc-stage.XXXXXX")
@@ -596,10 +628,14 @@ do_install() {
     refuse "target_changed $TARGET"
   fi
   guard_lists "$commit" "$src"
-  # The target already holds the bytes: no write and no kept copy; the record still follows the commit.
+  # The target already holds the bytes: no write and no kept copy; heal drifted policy.json mode to 0644.
   KEPT=none
   if [[ $cur != "$sum" ]]; then
     put_bytes "$src" "$sum"
+  elif [[ $NAME == policy.json && "$(stat -c %a -- "$TARGET")" != 644 ]]; then
+    [[ -f $TARGET && ! -L $TARGET ]] || refuse "target_not_regular $TARGET"
+    chmod 0644 -- "$TARGET"
+    [[ "$(stat -c %a -- "$TARGET")" == 644 ]] || fail "chmod_failed $TARGET"
   fi
   write_record "$commit" "$sum" || fail "record_failed $RECORD: the target holds the new bytes; the kept copy is $KEPT"
   printf 'installed %s %s kept %s\n' "$TARGET" "$sum" "$KEPT"
@@ -618,8 +654,10 @@ do_check() {
   src=$STAGE/$NAME
   g cat-file blob "$commit:$SOURCE_REL" >"$src" || refuse "source_missing $commit:$SOURCE_REL"
   if [[ -f $TARGET && ! -L $TARGET ]] && cmp -s -- "$src" "$TARGET"; then
-    echo same
-    return 0
+    if [[ $NAME != policy.json || "$(stat -c %a -- "$TARGET")" == 644 ]]; then
+      echo same
+      return 0
+    fi
   fi
   echo "differs $TARGET"
   return 1
