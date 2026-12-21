@@ -645,6 +645,40 @@ EOF
   fi
 fi
 
+# backup mode: creates fsynced backup + SHA-256 readback without mutating installed binary,
+# and refuses when AP_INSTALL_LOCK is busy or installed binary is missing.
+BACKUP_MODE_DIR="$TMP_ROOT/backup-mode-install"
+BACKUP_MODE_BK="$TMP_ROOT/backup-mode-bk"
+mkdir -p "$BACKUP_MODE_DIR" "$BACKUP_MODE_BK"
+make_fake_ap "$BACKUP_MODE_DIR/ap" dddddddddddddddddddddddddddddddddddddddd
+BM_SRC_SHA="$(sha256sum "$BACKUP_MODE_DIR/ap" | awk '{print $1}')"
+if env AP_INSTALL_DIR="$BACKUP_MODE_DIR" AP_BACKUP_DIR="$BACKUP_MODE_BK" AP_INSTALL_LOCK="$LOCK_FILE" bash "$INSTALL_SCRIPT" backup >"$TMP_ROOT/backup_mode.out" 2>"$TMP_ROOT/backup_mode.err"; then
+  BM_PATH="$(sed -n 's/^backup=//p' "$TMP_ROOT/backup_mode.out")"
+  BM_OUT_SHA="$(sed -n 's/^sha256=//p' "$TMP_ROOT/backup_mode.out")"
+  if [[ -f "$BM_PATH" && "$BM_OUT_SHA" == "$BM_SRC_SHA" && "$(sha256sum "$BM_PATH" | awk '{print $1}')" == "$BM_SRC_SHA" && "$(sha256sum "$BACKUP_MODE_DIR/ap" | awk '{print $1}')" == "$BM_SRC_SHA" ]]; then
+    report ok backup_mode_creates_verified_copy
+  else
+    report FAIL backup_mode_creates_verified_copy
+  fi
+else
+  report FAIL backup_mode_creates_verified_copy
+fi
+
+expect_refusal backup_mode_missing_binary installed_binary_missing \
+  env AP_INSTALL_DIR="$TMP_ROOT/backup-empty" AP_BACKUP_DIR="$BACKUP_MODE_BK" AP_INSTALL_LOCK="$LOCK_FILE" bash -c 'mkdir -p "$AP_INSTALL_DIR" && exec bash "$1" backup' _ "$INSTALL_SCRIPT"
+
+BM_HOLDER_READY="$TMP_ROOT/bm_holder.ready"
+( exec 8>"$LOCK_FILE"; flock 8; printf 'ready\n' >"$BM_HOLDER_READY"; sleep 5 ) &
+BM_HOLDER_PID=$!
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  [[ -f "$BM_HOLDER_READY" ]] && break
+  sleep 0.1
+done
+expect_refusal backup_mode_install_busy install_busy \
+  env AP_INSTALL_DIR="$BACKUP_MODE_DIR" AP_BACKUP_DIR="$BACKUP_MODE_BK" AP_INSTALL_LOCK="$LOCK_FILE" bash "$INSTALL_SCRIPT" --backup-only
+kill "$BM_HOLDER_PID" 2>/dev/null || true
+wait "$BM_HOLDER_PID" 2>/dev/null || true
+
 if [[ "$FAILURES" -ne 0 ]]; then
   exit 1
 fi

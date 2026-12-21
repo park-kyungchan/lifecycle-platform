@@ -26,6 +26,7 @@
     "routing",
     "gate",
     "deliver",
+    "deliver_atomic_marker",
     "deliver_spoke_availability"
   ],
   "check": [
