@@ -184,12 +184,14 @@ class ApArchiveWave12Tests(unittest.TestCase):
         out2 = self.mod.do_reconcile_only("evals-gt7d")
         self.assertEqual(out2["state"], "nothing_to_reconcile")
 
-    # spec: specs/ap/archive.md#R14
-    # F3: lock FD inheritance keeps AP_ARCHIVE_STATE/lock held after SIGKILL of parent while orphan rclone lives
-    def test_f3_orphan_rclone_holds_lock_after_parent_sigkill(self):
-        fake_bin = self.tmp / "bin"
+    # F3 helper: lock FD inheritance keeps AP_ARCHIVE_STATE/lock held after SIGKILL of parent while orphan rclone lives
+    def _run_f3_orphan_rclone_holds_lock(self, workdir, *, force_fake_zstd=False):
+        workdir.mkdir(parents=True)
+        state_dir = workdir / "state"
+        state_dir.mkdir(mode=0o700)
+        fake_bin = workdir / "bin"
         fake_bin.mkdir()
-        fifo = self.tmp / "rclone.fifo"
+        fifo = workdir / "rclone.fifo"
         os.mkfifo(fifo)
         (fake_bin / "rclone").write_text(
             "#!/usr/bin/env python3\n"
@@ -219,8 +221,11 @@ class ApArchiveWave12Tests(unittest.TestCase):
         os.chmod(fake_bin / "gpg", 0o755)
         (fake_bin / "gpgconf").write_text("#!/bin/sh\nexit 0\n")
         os.chmod(fake_bin / "gpgconf", 0o755)
+        if force_fake_zstd or shutil.which("zstd") is None:
+            (fake_bin / "zstd").write_text("#!/bin/sh\nexec cat\n")
+            os.chmod(fake_bin / "zstd", 0o755)
 
-        root = self.tmp / "claude" / "projects" / "p1"
+        root = workdir / "claude" / "projects" / "p1"
         root.mkdir(parents=True)
         sf = root / "s1.jsonl"
         sf.write_text('{"ok":1}\n')
@@ -229,7 +234,8 @@ class ApArchiveWave12Tests(unittest.TestCase):
 
         env = dict(os.environ)
         env["PATH"] = f"{fake_bin}:{env.get('PATH', '/usr/bin:/bin')}"
-        env["AP_ARCHIVE_ROOTS"] = str(self.tmp / "claude")
+        env["AP_ARCHIVE_STATE"] = str(state_dir)
+        env["AP_ARCHIVE_ROOTS"] = str(workdir / "claude")
         env["AP_ARCHIVE_RECORD"] = "0"
 
         fifo_fd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
@@ -305,6 +311,17 @@ class ApArchiveWave12Tests(unittest.TestCase):
             env=env, capture_output=True, text=True, timeout=5,
         )
         self.assertEqual(r2.returncode, 0, r2.stderr)
+
+    # spec: specs/ap/archive.md#R14
+    # F3: lock FD inheritance keeps AP_ARCHIVE_STATE/lock held after SIGKILL of parent while orphan rclone lives
+    def test_f3_orphan_rclone_holds_lock_after_parent_sigkill(self):
+        if shutil.which("zstd") is not None:
+            with self.subTest(zstd="system"):
+                self._run_f3_orphan_rclone_holds_lock(self.tmp / "system", force_fake_zstd=False)
+            with self.subTest(zstd="fake_shim"):
+                self._run_f3_orphan_rclone_holds_lock(self.tmp / "fake_shim", force_fake_zstd=True)
+        else:
+            self._run_f3_orphan_rclone_holds_lock(self.tmp / "fallback")
 
     # ExactHashingReader rejects shortened files (no zero-fill padding) and mismatched sha256
     def test_exact_hashing_reader_rejects_shortened_and_mismatch(self):

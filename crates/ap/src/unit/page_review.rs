@@ -4,7 +4,7 @@
 use super::object::{self, clone_of};
 use super::render::{self, Role};
 use crate::host::{Failure, Host, System, digest, error, fail};
-use crate::status::quota::{self, SelectedRoute, select_judged_route};
+use crate::status::quota::{self, SelectedRoute, select_judged_route_with_snapshot};
 use crate::store::work::{self, Id, actions, objects, properties, values};
 use crate::store::{self, Actor, Found, at, bad, only, shaped, sized};
 use serde_json::{Map, Value, json};
@@ -746,7 +746,7 @@ fn inherit_route(stage: &mut Map<String, Value>, record: &Value) {
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "a look's route: the host, the store, the policy, its defaults, the request, a resume and two filters"
+    reason = "a look's route: the host, the store, the policy, its defaults, the request, a resume, filters, and optional snapshot"
 )]
 fn reviewer_stage(
     s: &mut impl System,
@@ -757,6 +757,7 @@ fn reviewer_stage(
     resumed_rec: Option<&Value>,
     allowed_models: Option<&[Value]>,
     avoid: &quota::Avoid<'_>,
+    existing_snapshot: Option<&Value>,
 ) -> Result<Map<String, Value>, Failure> {
     // The look's runtime is settled before any default is read (R4, R8): the resumed record's, else
     // the request's, else the policy's, else Claude. A default bound to a runtime (the model, the
@@ -830,7 +831,9 @@ fn reviewer_stage(
     {
         stage.insert("next_accounts".into(), json!(&paths[1..]));
     }
-    if resumed_rec.is_none() && policy.get("quota_routing").is_some() {
+    let strict_cross_family = crate::unit::routing::cross_family(policy)
+        && (avoid.family.is_some() || !avoid.runtimes.is_empty());
+    if resumed_rec.is_none() && (policy.get("quota_routing").is_some() || strict_cross_family) {
         let mut static_accounts = Vec::new();
         if let Some(a) = stage.get("account").and_then(Value::as_str) {
             static_accounts.push(a.to_owned());
@@ -851,7 +854,7 @@ fn reviewer_stage(
             effort,
             accounts: static_accounts,
         };
-        let selected = select_judged_route(
+        let selected = select_judged_route_with_snapshot(
             s,
             policy,
             store,
@@ -861,6 +864,7 @@ fn reviewer_stage(
             false,
             allowed_models,
             avoid,
+            existing_snapshot,
         )?
         .route;
         apply_route(&mut stage, &requested, &selected);
@@ -1136,19 +1140,48 @@ fn look_at(
         .map(Vec::as_slice);
     let found = |k: &str| list.iter().find(|(key, _)| key == k).map(|(_, v)| v);
     let text_of = |v: &Value, k: &str| v[k].as_str().filter(|t| !t.is_empty()).map(str::to_owned);
-    // With `cross_family` true a page look avoids its writers' runtimes, lifted while every family other than the
-    // last writer stage's is short (`specs/ap/policy.md` R22); a page look records no admission.
+    // With `cross_family` true a page look avoids its writers' runtimes and family (fail-closed,
+    // `specs/ap/policy.md` R22); a page look records no admission.
+    let cross = crate::unit::routing::cross_family(&policy);
     let runtimes = writer_runtimes(&policy, look);
-    let writer_family = writer_author(&policy, look)
-        .and_then(|(_, family)| family)
-        .filter(|_| !runtimes.is_empty());
+    let writer_info = writer_author(&policy, look);
+    let avoid_family: Option<&'static str> = if look.page && cross {
+        match &writer_info {
+            Some((_, Some(family))) => Some(family.as_str()),
+            Some((_, None)) => {
+                return Err(fail(
+                    "cross_family_unavailable",
+                    "verifier",
+                    json!({"reason": "author_family_unknown"}),
+                ));
+            }
+            None => {
+                if policy.get("writer").is_none() {
+                    Some("anthropic")
+                } else if let Some(fam) = policy["writer"]["model"]
+                    .as_str()
+                    .and_then(crate::review::family_of)
+                {
+                    Some(fam)
+                } else {
+                    return Err(fail(
+                        "cross_family_unavailable",
+                        "verifier",
+                        json!({"reason": "author_family_unknown"}),
+                    ));
+                }
+            }
+        }
+    } else {
+        None
+    };
     let avoid = quota::Avoid {
         runtimes: &runtimes,
-        family: writer_family.as_ref().map(values::ModelFamily::as_str),
+        family: avoid_family,
     };
     let mut fresh_stage = None;
     let chosen;
-    let (resume, earlier_keys) = match new.history {
+    let (resume, mut earlier_keys) = match new.history {
         History::Latest => {
             chosen = chosen_history(s, look, &list, reviews);
             (
@@ -1167,13 +1200,16 @@ fn look_at(
                 None,
                 allowed_models,
                 &avoid,
+                None,
             )?;
             let can_resume = stage["runtime"] != "codex"
                 && found(key)
                     .and_then(|v| text_of(v, "report"))
                     .and_then(|report| json_file(&format!("{report}.run.json")))
                     .is_some_and(|rec| {
-                        rec["runtime"] == stage["runtime"] && rec["account"] == stage["account"]
+                        rec["runtime"] == stage["runtime"]
+                            && rec["model"] == stage["model"]
+                            && rec["account"] == stage["account"]
                     });
             fresh_stage = Some(stage);
             if can_resume {
@@ -1227,6 +1263,52 @@ fn look_at(
         resumed_rec = Some(rec);
         resumed = Some((record, cwd, wd));
     }
+    let mut resume_snapshot: Option<Value> = None;
+    if let Some(rec) = &resumed_rec
+        && look.page
+        && cross
+    {
+        // On resume under cross_family==true, verify family != author_family (both known),
+        // runtime not avoided, model allowed, model in a reviewer-applicable tier, AND resumed
+        // account measured >= min_remaining_percent; otherwise drop resume and re-select a healthy
+        // measured cross-family candidate or fail closed.
+        let reviews_runtime = reviews.get("runtime").and_then(Value::as_str);
+        let r_runtime = rec
+            .get("runtime")
+            .and_then(Value::as_str)
+            .or(reviews_runtime)
+            .unwrap_or("claude");
+        let r_model = rec.get("model").and_then(Value::as_str);
+        let r_account = rec.get("account").and_then(Value::as_str);
+        let r_family = r_model.and_then(crate::review::family_of);
+        let cross_ok = matches!(r_runtime, "claude" | "agy" | "codex")
+            && !avoid.runtimes.iter().any(|r| r == r_runtime)
+            && r_model
+                .is_some_and(|m| allowed_models.is_none_or(|models| models.iter().any(|a| a == m)))
+            && matches!((r_family, avoid.family), (Some(rf), Some(af)) if rf != af);
+        let quota_ok = if cross_ok
+            && let (Some(m), Some(acct)) = (r_model, r_account)
+            && let Some(cfg) = quota::config(&policy)?
+            && quota::tier_for(&cfg, "reviewer", r_runtime, m).is_some()
+        {
+            let snap = quota::report_with_store(s, &policy, look.store);
+            let ok = quota::route_measured_healthy(&cfg, &snap, r_runtime, m, acct);
+            resume_snapshot = Some(snap);
+            ok
+        } else {
+            false
+        };
+        if !(cross_ok && quota_ok) {
+            resumed = None;
+            resumed_rec = None;
+            fresh_stage = None;
+            if let Some(k) = resume
+                && !earlier_keys.contains(&k)
+            {
+                earlier_keys.push(k);
+            }
+        }
+    }
     let stage = match fresh_stage {
         Some(mut stage) => {
             if let Some(rec) = &resumed_rec {
@@ -1245,6 +1327,7 @@ fn look_at(
             resumed_rec.as_ref(),
             allowed_models,
             &avoid,
+            resume_snapshot.as_ref(),
         )?,
     };
     let runtime = stage
@@ -2441,7 +2524,7 @@ mod tests {
             ("effort".into(), json!("high")),
         ]);
         let stage = reviewer_stage(
-            &mut Probe, None, &policy, &reviews, &unpinned, None, None, &avoid,
+            &mut Probe, None, &policy, &reviews, &unpinned, None, None, &avoid, None,
         )
         .unwrap();
         assert_eq!(stage["account"], b);
@@ -2455,7 +2538,7 @@ mod tests {
             ("account".into(), json!(a)),
         ]);
         let stage = reviewer_stage(
-            &mut Probe, None, &policy, &reviews, &pinned, None, None, &avoid,
+            &mut Probe, None, &policy, &reviews, &pinned, None, None, &avoid, None,
         )
         .unwrap();
         assert_eq!(stage["account"], a);
@@ -2481,6 +2564,7 @@ mod tests {
             None,
             None,
             &avoid_codex,
+            None,
         )
         .unwrap();
         assert_eq!(stage["account"], "/codex-a");

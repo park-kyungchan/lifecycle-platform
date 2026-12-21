@@ -1137,12 +1137,24 @@ fn names_unit(r: &Value) -> bool {
     r.get("unit").is_some_and(|u| !u.is_null())
 }
 /// The admission of a start of a pull request without a unit (`specs/ap/review.md` R6): whether the review records
-/// `same_family_admitted` `true`. With `routing.cross_family` true a look on the author's family is admitted while
-/// every other family is short (`routing::admitted`, one quota snapshot), else refused `review_same_family`; with it
-/// false a look on the author's family is admitted; an absent policy or member admits nothing. It reads `model`, the
-/// policy and the snapshot only, before the prompt file and any write.
-fn start_admission(s: &mut impl System, r: &Value) -> Result<bool, Failure> {
+/// `same_family_admitted` `true`. With `routing.cross_family` true (for non-carry, non-dependabot PR reviews without
+/// a unit), both `author_family` and `family_of(model)` must be known and unequal (else `invalid_input`,
+/// `cross_family_unavailable`, or `review_same_family`; never admitted via `others_short`), eligible runtimes
+/// for `model` are resolved strictly from reviewer-applicable tiers of `quota_routing.tiers` (`review_large`
+/// else `large`, `review_medium` else `medium`) and mapped to configured accounts via `policy.accounts` R6
+/// precedence (filtered to exact `requested_account` when supplied), and at least one resolved pair must be
+/// measured at or above `quota_routing.min_remaining_percent` on one snapshot (else `cross_family_unavailable`). With `cross_family`
+/// false a look on the author's family records `same_family_admitted: true`; an absent policy or member admits
+/// nothing. Reads `model`, optional `account`, policy and snapshot only, before the prompt file and any write.
+fn start_admission(
+    s: &mut impl System,
+    r: &Value,
+    requested_account: Option<&str>,
+) -> Result<bool, Failure> {
     if r.get("pull_request").is_none() || names_unit(r) {
+        return Ok(false);
+    }
+    if r.get("author_family").is_some_and(|v| v == "dependabot") {
         return Ok(false);
     }
     let policy = policy_of(s);
@@ -1152,36 +1164,85 @@ fn start_admission(s: &mut impl System, r: &Value) -> Result<bool, Failure> {
     else {
         return Ok(false);
     };
+    if !cross {
+        let Some(author) = r
+            .get("author_family")
+            .and_then(Value::as_str)
+            .filter(|f| matches!(*f, "anthropic" | "google" | "openai"))
+        else {
+            return Ok(false);
+        };
+        let Some(model) = r.get("model").and_then(Value::as_str) else {
+            return Ok(false);
+        };
+        return Ok(family_of(model) == Some(author));
+    }
     let author = match r.get("author_family") {
-        None if cross => return Err(error("invalid_input", "author_family")),
-        // A value that is not a family is refused `invalid_input` where the members are read.
-        None => return Ok(false),
-        Some(v) => match v
+        Some(v) => v
             .as_str()
             .filter(|f| matches!(*f, "anthropic" | "google" | "openai"))
-        {
-            Some(f) => f,
-            None => return Ok(false),
-        },
+            .ok_or_else(|| error("invalid_input", "author_family"))?,
+        None => return Err(error("invalid_input", "author_family")),
     };
-    let Some(model) = r.get("model").and_then(Value::as_str) else {
-        return Ok(false);
+    let model = text(r, "model")?;
+    let Some(model_family) = family_of(model) else {
+        return Err(fail(
+            "cross_family_unavailable",
+            "model",
+            json!({
+                "reason": "model_family_unknown",
+                "model": model,
+                "author_family": author,
+            }),
+        ));
     };
-    if family_of(model) != Some(author) {
-        return Ok(false);
+    if model_family == author {
+        return Err(fail(
+            "review_same_family",
+            "model",
+            json!({"family": model_family, "author_family": author}),
+        ));
     }
-    if !cross {
-        return Ok(true);
+    let Some(cfg) = crate::status::quota::config(&policy)? else {
+        return Err(fail(
+            "cross_family_unavailable",
+            "model",
+            json!({"reason": "quota_routing_absent", "model": model}),
+        ));
+    };
+    let mut pairs = crate::status::quota::review_model_accounts(&policy, &cfg, model);
+    if let Some(req_acct) = requested_account {
+        let needle = req_acct.trim_end_matches('/');
+        pairs.retain(|(_, a)| a.trim_end_matches('/') == needle);
+    }
+    if pairs.is_empty() {
+        return Err(fail(
+            "cross_family_unavailable",
+            "model",
+            json!({
+                "reason": "account_not_configured",
+                "model": model,
+                "account": requested_account,
+            }),
+        ));
     }
     let store = r.get("store").and_then(Value::as_str);
-    if crate::unit::routing::admitted(s, &policy, store, author) {
-        return Ok(true);
+    let snapshot = crate::status::quota::report_with_store(s, &policy, store);
+    let healthy = pairs.iter().any(|(rt, acct)| {
+        crate::status::quota::route_measured_healthy(&cfg, &snapshot, rt, model, acct)
+    });
+    if !healthy {
+        return Err(fail(
+            "cross_family_unavailable",
+            "model",
+            json!({
+                "reason": "quota_exhausted_or_unmeasured",
+                "model": model,
+                "account": requested_account,
+            }),
+        ));
     }
-    Err(fail(
-        "review_same_family",
-        "model",
-        json!({"family": author, "author_family": author}),
-    ))
+    Ok(false)
 }
 /// The id and type of the account of Dependabot's own commits.
 const DEPENDABOT_ID: u64 = 49_699_333;
@@ -1441,7 +1502,15 @@ pub(crate) fn start(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
             .ok_or_else(|| error("invalid_input", "task_dir"))?,
         None => r["repository"].as_str().unwrap_or("review"),
     };
-    let admitted = start_admission(s, r)?;
+    let requested_account = match r.get("account") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_str()
+                .filter(|a| !a.trim().is_empty())
+                .ok_or_else(|| error("invalid_input", "account"))?,
+        ),
+    };
+    let admitted = start_admission(s, r, requested_account)?;
     let dependency_changes = if r.get("author_family").is_some_and(|v| v == "dependabot") {
         Some(dependabot(s, r)?)
     } else {

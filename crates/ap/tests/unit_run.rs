@@ -10925,25 +10925,28 @@ fn r19_the_default_policy_records_no_admission_and_stops_nothing_new() {
 // spec: specs/ap/unit-run.md#R19
 // spec: specs/ap/policy.md#R22
 #[test]
-fn r19_a_same_family_look_under_cross_family_records_its_admission_or_stops_before_the_stage() {
-    // Every other family under 15 per cent (the account at 5): the look runs, admitted, and records it.
+fn r19_a_same_family_look_under_cross_family_stops_fail_closed_before_the_stage() {
+    // Under fail-closed `routing.cross_family: true`, even when every other family reads under 15%
+    // (account at 5%), same-family is NEVER admitted: the unit stops `cross_family_unavailable`
+    // before `start_unit_review` and no verifier stage is launched.
+    for used in [0.95, 0.5] {
+        let mut f = F::new();
+        admission_fixture(&mut f, used);
+        f.steps(&["implement", "accept"]);
+        let a = f.stopped("cross_family_unavailable");
+        assert!(f.bodies("start_unit_review").is_empty(), "{used}: {a}");
+        assert_eq!(f.launches, 1, "{used}: {a}");
+    }
+    // Missing `quota_routing` under `cross_family: true` also stops fail-closed before the stage.
     let mut f = F::new();
-    admission_fixture(&mut f, 0.95);
+    f.policy(json!({
+        "models": {"allowed": ["opus", "gpt-5"], "never": []},
+        "accounts": accounts_with(&f, json!({})),
+        "routing": {"cross_family": true}
+    }));
+    f.set_unit(json!({"verifier": {"runtime": "claude", "model": "gpt-5", "effort": "high"}}));
     f.steps(&["implement", "accept"]);
-    let (a, status) = f.ok();
-    assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
-    let start = f.bodies("start_unit_review");
-    assert_eq!(start.len(), 1);
-    let p = &start[0]["parameters"];
-    assert_eq!(p["family"], "anthropic");
-    assert_eq!(p["author_family"], "anthropic");
-    assert_eq!(p["same_family_admitted"], true, "{p}");
-    assert_eq!(f.packets()[0].1["same_family_admitted"], true);
-    // The other family at 50 per cent: not admitted, the unit stops before the stage, no look is spent.
-    let mut f = F::new();
-    admission_fixture(&mut f, 0.5);
-    f.steps(&["implement", "accept"]);
-    let a = f.stopped("verifier_same_family");
+    let a = f.stopped("cross_family_unavailable");
     assert!(f.bodies("start_unit_review").is_empty(), "{a}");
     assert_eq!(f.launches, 1, "{a}");
 }
@@ -10958,24 +10961,66 @@ fn r19_cross_family_false_records_a_same_family_look_and_a_cross_family_look_rec
     assert_eq!(a["state"], "merged", "{a}");
     let start = f.bodies("start_unit_review");
     assert_eq!(start[0]["parameters"]["same_family_admitted"], true);
-    // A look on another family passes no member, under cross_family false or true.
-    for cross in [false, true] {
-        let mut f = F::new();
-        f.policy(
-            json!({"models": {"allowed": ["opus", "gpt-5"], "never": []},
-            "routing": {"cross_family": cross}}),
-        );
-        f.set_unit(json!({"verifier": {"runtime": "claude", "model": "gpt-5", "effort": "xhigh"}}));
-        f.steps(&["implement", "accept"]);
-        let (a, _) = f.ok();
-        assert_eq!(a["state"], "merged", "{cross}: {a}");
-        let start = f.bodies("start_unit_review");
-        assert_eq!(start[0]["parameters"]["family"], "openai");
-        assert!(
-            start[0]["parameters"].get("same_family_admitted").is_none(),
-            "{cross}: {start:?}"
-        );
-    }
+    // A look on another family passes no member under `cross_family: false`.
+    let mut f = F::new();
+    f.policy(
+        json!({"models": {"allowed": ["opus", "gpt-5"], "never": []},
+        "routing": {"cross_family": false}}),
+    );
+    f.set_unit(json!({"verifier": {"runtime": "claude", "model": "gpt-5", "effort": "xhigh"}}));
+    f.steps(&["implement", "accept"]);
+    let (a, _) = f.ok();
+    assert_eq!(a["state"], "merged", "{a}");
+    let start = f.bodies("start_unit_review");
+    assert_eq!(start[0]["parameters"]["family"], "openai");
+    assert!(
+        start[0]["parameters"].get("same_family_admitted").is_none(),
+        "{start:?}"
+    );
+    // Under `cross_family: true` with an `agy` implementer and measured healthy `claude/opus` verifier:
+    // merges cleanly with `same_family_admitted` omitted.
+    let mut f = F::new();
+    f.agy_tiers();
+    f.policy(json!({
+        "models": {"allowed": ["opus", "gemini-4-neon-high", "gemini-4-neon-medium"], "never": []},
+        "accounts": {
+            "agy/implementer": [f.p("a4"), f.p("a5")],
+            "agy/reviewer": [f.p("a5")],
+            "claude/reviewer": [f.p("a2")],
+            "claude": [f.p("a2")]
+        },
+        "routing": {"cross_family": true},
+        "quota_routing": {
+            "min_remaining_percent": 15,
+            "tiers": {
+                "review_large": [
+                    {"runtime": "claude", "model": "opus", "effort": "high"},
+                    {"runtime": "agy", "model": "gemini-4-neon-high", "effort": "high"}
+                ]
+            }
+        }
+    }));
+    f.set_unit(json!({
+        "implementer": {"runtime": "agy", "model": "gemini-4-neon-high", "effort": "high"},
+        "verifier": {"runtime": "claude", "model": "opus", "effort": "high"}
+    }));
+    let at = now();
+    f.put(
+        "run",
+        "quota-a2",
+        json!({"runtime": "claude", "account": "a2", "started_at": at, "ended_at": at,
+            "limit": json!({"window": "five_hour", "utilization": 0.25}).to_string()}),
+    );
+    f.steps(&["implement", "accept"]);
+    let (a, _) = f.ok();
+    assert_eq!(a["state"], "merged", "{a}");
+    let start = f.bodies("start_unit_review");
+    assert_eq!(start[0]["parameters"]["family"], "anthropic");
+    assert_eq!(start[0]["parameters"]["author_family"], "google");
+    assert!(
+        start[0]["parameters"].get("same_family_admitted").is_none(),
+        "{start:?}"
+    );
 }
 
 // spec: specs/ap/unit-run.md#R37

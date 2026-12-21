@@ -4294,13 +4294,18 @@ impl Run {
             .policy
             .pointer("/routing/cross_family")
             .and_then(Value::as_bool);
-        // With `cross_family` true, the avoided runtimes are lifted while every other family is short
-        // (`specs/ap/policy.md` R22).
+        if cross == Some(true) && author_word.is_none() {
+            return stop(
+                "cross_family_unavailable",
+                json!({"reason": "author_family_unknown"}),
+            );
+        }
+        // With `cross_family` true, avoids are never lifted via `others_short` (fail-closed, `specs/ap/policy.md` R22).
         let judged = Avoid {
             runtimes: &avoid,
             family: author_word.filter(|_| cross == Some(true)),
         };
-        let (tier, same_family) = self.verifier.judged(
+        let (tier, _same_family) = match self.verifier.judged(
             s,
             &self.policy,
             self.store(),
@@ -4308,19 +4313,32 @@ impl Run {
             None,
             text(&self.u, "kind") == Some("schema"),
             &judged,
-        )?;
-        // A look on the author's family records its admission at its start (R19): with `cross_family` true only
-        // when every other family is short (else the unit stops before the stage, no look is spent on a review
-        // the merge would refuse), with `cross_family` false always; without the member nothing is recorded.
+        ) {
+            Ok(selected) => selected,
+            Err(f) if matches!(f.code, "cross_family_unavailable" | "verifier_same_family") => {
+                return stop(f.code, f.detail);
+            }
+            Err(f) => return Err(f.into()),
+        };
+        // Under `cross_family` true, never admit same-family; fail closed if either family is unknown or equal (R19).
+        // Under `cross_family` false, same-family records `same_family_admitted: true`; without the member nothing is recorded.
         let look_family = tier["model"].as_str().and_then(crate::review::family_of);
         let on_author_family = look_family.is_some() && look_family == author_word;
         let same_family_admitted = match cross {
-            Some(true) if on_author_family => {
-                if same_family != Some(true) {
+            Some(true) => {
+                if author_word.is_none() || look_family.is_none() {
+                    let detail = json!({
+                        "author_family": author_word,
+                        "family": look_family,
+                        "runtime": tier["runtime"],
+                    });
+                    return stop("cross_family_unavailable", detail);
+                }
+                if on_author_family {
                     let detail = json!({"family": author_word, "runtime": tier["runtime"]});
                     return stop("verifier_same_family", detail);
                 }
-                Some(true)
+                None
             }
             Some(false) if on_author_family => Some(true),
             _ => None,
@@ -5393,11 +5411,17 @@ impl Run {
             .policy
             .pointer("/routing/cross_family")
             .and_then(Value::as_bool);
+        if cross == Some(true) && author_word.is_none() {
+            return stop(
+                "cross_family_unavailable",
+                json!({"reason": "author_family_unknown"}),
+            );
+        }
         let judged = Avoid {
             runtimes: &avoid,
             family: author_word.filter(|_| cross == Some(true)),
         };
-        let (tier, same_family) = self.verifier.judged(
+        let (tier, _same_family) = match self.verifier.judged(
             s,
             &self.policy,
             self.store(),
@@ -5405,16 +5429,30 @@ impl Run {
             None,
             text(&self.u, "kind") == Some("schema"),
             &judged,
-        )?;
+        ) {
+            Ok(selected) => selected,
+            Err(f) if matches!(f.code, "cross_family_unavailable" | "verifier_same_family") => {
+                return stop(f.code, f.detail);
+            }
+            Err(f) => return Err(f.into()),
+        };
         let look_family = tier["model"].as_str().and_then(crate::review::family_of);
         let on_author_family = look_family.is_some() && look_family == author_word;
         let same_family_admitted = match cross {
-            Some(true) if on_author_family => {
-                if same_family != Some(true) {
+            Some(true) => {
+                if author_word.is_none() || look_family.is_none() {
+                    let detail = json!({
+                        "author_family": author_word,
+                        "family": look_family,
+                        "runtime": tier["runtime"],
+                    });
+                    return stop("cross_family_unavailable", detail);
+                }
+                if on_author_family {
                     let detail = json!({"family": author_word, "runtime": tier["runtime"]});
                     return stop("verifier_same_family", detail);
                 }
-                Some(true)
+                None
             }
             Some(false) if on_author_family => Some(true),
             _ => None,

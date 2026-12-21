@@ -224,7 +224,7 @@
     "reviewer": 20000000
   },
   "work": {
-    "slots": 4,
+    "slots": 5,
     "slice": "agents.slice",
     "prefix": "ap-unit",
     "pages": 0
@@ -234,9 +234,9 @@
       "ssh": "apcheck@ap-checks",
       "work": "/home/apcheck/work/ap-checks",
       "busy_load": 1.0,
-      "min_available_mb": 4096,
-      "max_slots": 3,
-      "cargo_jobs": 6,
+      "min_available_mb": 3072,
+      "max_slots": 4,
+      "cargo_jobs": 8,
       "availability_class": "intermittent",
       "stages": {
         "ssh": "apstage@ap-stages",
@@ -326,7 +326,7 @@
     }
   },
   "routing": {
-    "cross_family": false,
+    "cross_family": true,
     "claude_verifiers": {
       "guarded": [
         "claude",
@@ -652,6 +652,45 @@
         {
           "runtime": "claude",
           "model": "opus",
+          "effort": "medium"
+        }
+      ],
+      "review_large": [
+        {
+          "runtime": "claude",
+          "model": "opus",
+          "effort": "high"
+        },
+        {
+          "runtime": "codex",
+          "model": "gpt-6.2-sol",
+          "effort": "high"
+        },
+        {
+          "runtime": "agy",
+          "model": "gemini-4-neon-high",
+          "effort": "high"
+        },
+        {
+          "runtime": "agy",
+          "model": "gemini-helium-high",
+          "effort": "high"
+        }
+      ],
+      "review_medium": [
+        {
+          "runtime": "claude",
+          "model": "opus",
+          "effort": "medium"
+        },
+        {
+          "runtime": "codex",
+          "model": "gpt-6.2-sol",
+          "effort": "medium"
+        },
+        {
+          "runtime": "agy",
+          "model": "gemini-helium-medium",
           "effort": "medium"
         }
       ]

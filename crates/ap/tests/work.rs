@@ -3140,10 +3140,10 @@ fn r27_pass_holds_an_implementer_effort_outside_the_list() {
 // spec: specs/ap/routing.md#R8
 // spec: specs/ap/policy.md#R22
 #[test]
-fn r27_a_same_runtime_pair_starts_while_every_other_family_is_short_on_one_snapshot_a_pass() {
-    // Two ready Claude-on-Claude units under cross_family; the other family (gpt-5, read on account a2) observed
-    // at 5 per cent remaining (admitted) or at 50 (held).
-    for (used, admitted) in [(0.95, true), (0.5, false)] {
+fn r27_a_same_runtime_pair_is_held_even_when_every_other_family_is_short() {
+    // Two ready Claude-on-Claude units under cross_family: always held as `verifier same family`
+    // even when every other family reads under min_remaining_percent (no others_short dispatch override).
+    for used in [0.95, 0.5] {
         let mut w = W::new();
         let mut map = routing_map();
         map["cross_family"] = json!(true);
@@ -3165,24 +3165,20 @@ fn r27_a_same_runtime_pair_starts_while_every_other_family_is_short_on_one_snaps
                 "limit": json!({"window": "five_hour", "utilization": used}).to_string()}),
         );
         let v = w.ok();
-        if admitted {
-            assert_eq!(keys(&v["started"]), ["one", "two"], "{v}");
-        } else {
-            assert!(v["started"].as_array().unwrap().is_empty(), "{v}");
-            let held = [
-                ("one", "verifier same family"),
-                ("two", "verifier same family"),
-            ];
-            assert_eq!(waiting(&v), pairs(&held));
-        }
-        // One quota snapshot for the pass, not one a candidate.
+        assert!(v["started"].as_array().unwrap().is_empty(), "{used}: {v}");
+        let held = [
+            ("one", "verifier same family"),
+            ("two", "verifier same family"),
+        ];
+        assert_eq!(waiting(&v), pairs(&held));
+        // Fail-closed dispatch takes no quota snapshot for same-family override.
         let calls = w.calls.borrow().clone();
         let reads = calls.iter().filter(|c| {
             c.0 == "ont"
                 && c.1[0] == "search"
                 && c.2["where"]["all"][0] == json!({"eq": ["runtime", "claude"]})
         });
-        assert_eq!(reads.count(), 1, "{used}");
+        assert_eq!(reads.count(), 0, "{used}");
     }
 }
 
