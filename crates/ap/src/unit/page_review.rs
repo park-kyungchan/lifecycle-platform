@@ -1281,18 +1281,33 @@ fn look_at(
         let r_model = rec.get("model").and_then(Value::as_str);
         let r_account = rec.get("account").and_then(Value::as_str);
         let r_family = r_model.and_then(crate::review::family_of);
+        let family_ok = match (r_family, avoid.family) {
+            (Some(rf), Some(af)) => rf != af,
+            _ => false,
+        };
+        let cfg_opt = quota::config(&policy)?;
+        let pure_agy_google = cfg_opt
+            .as_ref()
+            .is_some_and(|cfg| quota::agy_authors_pure_google(&policy, cfg));
+        let runtime_ok = if r_runtime == "agy" && r_family != Some("google") {
+            r_model.is_some_and(|m| {
+                quota::allows_multi_family_agy(pure_agy_google, &avoid, r_runtime, m)
+            })
+        } else {
+            !avoid.runtimes.iter().any(|r| r == r_runtime)
+        };
         let cross_ok = matches!(r_runtime, "claude" | "agy" | "codex")
-            && !avoid.runtimes.iter().any(|r| r == r_runtime)
+            && runtime_ok
             && r_model
                 .is_some_and(|m| allowed_models.is_none_or(|models| models.iter().any(|a| a == m)))
-            && matches!((r_family, avoid.family), (Some(rf), Some(af)) if rf != af);
+            && family_ok;
         let quota_ok = if cross_ok
             && let (Some(m), Some(acct)) = (r_model, r_account)
-            && let Some(cfg) = quota::config(&policy)?
-            && quota::tier_for(&cfg, "reviewer", r_runtime, m).is_some()
+            && let Some(cfg) = &cfg_opt
+            && quota::tier_for(cfg, "reviewer", r_runtime, m).is_some()
         {
             let snap = quota::report_with_store(s, &policy, look.store);
-            let ok = quota::route_measured_healthy(&cfg, &snap, r_runtime, m, acct);
+            let ok = quota::route_measured_healthy(cfg, &snap, r_runtime, m, acct);
             resume_snapshot = Some(snap);
             ok
         } else {
