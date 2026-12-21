@@ -208,6 +208,145 @@ class FkSweepTest(unittest.TestCase):
         self.assertEqual(matching[0]["severity"], "high")
         self.assertEqual(matching[0]["detail"], red_rows)
 
+    def test_paused_auto_over_15m_emits_high_alert_and_under_15m_does_not(self):
+        from datetime import timedelta
+
+        now = datetime.now(timezone.utc)
+        old_ts = (now - timedelta(seconds=1200)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        fresh_pa = (now - timedelta(seconds=300)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        orch_payload = {
+            "rules_count": 3,
+            "sessions_count": 1,
+            "inbox_depth": 0,
+            "rules": [
+                {"name": "deliver-run-on-merge", "enabled": False},
+                {"name": "unit-used-on-install", "enabled": False},
+                {"name": "manual-paused-rule", "enabled": False},
+            ],
+            "effective_modes": {
+                "deliver-run-on-merge": "paused",
+                "unit-used-on-install": "muted",
+                "manual-paused-rule": "paused",
+            },
+            "paused_rules": {
+                "deliver-run-on-merge": {
+                    "rule": "deliver-run-on-merge",
+                    "reason": "3x_consecutive:etc_differs",
+                    "paused_at": old_ts,
+                    "failure_signature": "etc_differs",
+                    "consecutive_failures": 3,
+                    "manual": False,
+                    "mode": "paused",
+                },
+                "unit-used-on-install": {
+                    "rule": "unit-used-on-install",
+                    "reason": "fail_rate_24_of_30",
+                    "paused_at": fresh_pa,
+                    "failure_signature": "busy",
+                    "consecutive_failures": 1,
+                    "manual": False,
+                    "mode": "muted",
+                },
+                "manual-paused-rule": {
+                    "rule": "manual-paused-rule",
+                    "reason": "operator_hold",
+                    "paused_at": old_ts,
+                    "failure_signature": "manual",
+                    "consecutive_failures": 0,
+                    "manual": True,
+                    "mode": "paused",
+                },
+            },
+        }
+        fake_run, _ = make_runner({"ap orchestrate status": (0, json.dumps(orch_payload), "")})
+        rc, out = self._run_main(fake_run, ["--strict"])
+        self.assertEqual(rc, 0)
+        stale = [a for a in out["alerts"] if a["code"] == "rule_paused_auto_over_15m"]
+        self.assertEqual(len(stale), 1)
+        self.assertEqual(stale[0]["severity"], "high")
+        self.assertEqual(stale[0]["detail"]["rule"], "deliver-run-on-merge")
+        # <15m auto-pause and manual pause must NOT trigger rule_paused_auto_over_15m.
+        self.assertEqual(len(out["orch"]["paused_auto"]), 2)
+        self.assertEqual(len(out["orch"]["paused_auto_over_15m"]), 1)
+        self.assertEqual(out["orch"]["effective_modes"]["unit-used-on-install"], "muted")
+        self.assertEqual(
+            out["orch"]["disabled_rules"],
+            ["deliver-run-on-merge", "manual-paused-rule", "unit-used-on-install"],
+        )
+
+    def test_owing_use_cutoff_split_surfaced_from_orchestrate_status(self):
+        orch_payload = {
+            "rules_count": 1,
+            "sessions_count": 0,
+            "inbox_depth": 0,
+            "rules": [{"name": "rule-0", "enabled": True}],
+            "effective_modes": {"rule-0": "active"},
+            "owing_use": {
+                "total": 10,
+                "typed_use_check_pending": 2,
+                "typed_use_check_units": ["u-t1", "u-t2"],
+                "manual_use_text_owing": 8,
+                "manual_use_text_units": [],
+                "manual_legacy_grandfathered": 5,
+                "manual_legacy_grandfathered_units": [],
+                "manual_post_cutoff_owing": 3,
+                "manual_post_cutoff_units": ["u-p1", "u-p2", "u-p3"],
+                "actionable_owing_use": 5,
+                "legacy_manual_cutoff": "2026-12-21T00:00:00Z",
+                "truncated": False,
+            },
+        }
+        fake_run, _ = make_runner({"ap orchestrate status": (0, json.dumps(orch_payload), "")})
+        rc, out = self._run_main(fake_run, ["--strict"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(out["backlog"]["actionable_owing_use"], 5)
+        self.assertEqual(out["backlog"]["manual_legacy_grandfathered"], 5)
+        self.assertEqual(out["backlog"]["manual_post_cutoff_owing"], 3)
+        self.assertEqual(
+            out["backlog"]["owing_use_summary"]["legacy_manual_cutoff"],
+            "2026-12-21T00:00:00Z",
+        )
+
+    def test_rule_name_with_colon_slash_hash_and_length_over_64_accepted(self):
+        long_name = "rule:valid-" + ("x" * 80)
+        orch_payload = {
+            "rules_count": 4,
+            "sessions_count": 0,
+            "inbox_depth": 0,
+            "rules": [
+                {"name": "rule:valid", "enabled": True},
+                {"name": "rule/valid", "enabled": True},
+                {"name": "rule#valid", "enabled": True},
+                {"name": long_name, "enabled": False},
+            ],
+            "effective_modes": {
+                "rule:valid": "active",
+                "rule/valid": "active",
+                "rule#valid": "muted",
+                long_name: "paused",
+            },
+            "paused_rules": {
+                long_name: {
+                    "rule": long_name,
+                    "reason": "operator_hold",
+                    "paused_at": fresh_ts(),
+                    "failure_signature": "manual",
+                    "consecutive_failures": 0,
+                    "manual": True,
+                    "mode": "paused",
+                }
+            },
+        }
+        fake_run, _ = make_runner({"ap orchestrate status": (0, json.dumps(orch_payload), "")})
+        rc, out = self._run_main(fake_run, ["--strict"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(out["probe_errors"], [])
+        self.assertEqual(out["orch"]["effective_modes"]["rule:valid"], "active")
+        self.assertEqual(out["orch"]["effective_modes"]["rule/valid"], "active")
+        self.assertEqual(out["orch"]["effective_modes"]["rule#valid"], "muted")
+        self.assertEqual(out["orch"]["effective_modes"][long_name], "paused")
+        self.assertEqual(out["orch"]["disabled_rules"], ["rule#valid", long_name])
+
 
 if __name__ == "__main__":
     unittest.main()
