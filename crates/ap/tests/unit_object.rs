@@ -1483,6 +1483,103 @@ fn page_over_budget_refuses_add_and_amend_past_each_limit() {
     );
 }
 
+// spec: specs/ap/unit.md#R64
+#[test]
+fn multi_subsystem_scope_advisory_is_non_blocking_and_omitted_below_thresholds() {
+    let mut f = F::new();
+    // Below both thresholds: 2 subsystems (`crates/`, `scripts/`) and 11 non-test entries + 5 test entries.
+    let below = json!([
+        "crates/ap/src/a.rs",
+        "crates/ap/src/b.rs",
+        "crates/ap/src/c.rs",
+        "crates/ap/src/d.rs",
+        "crates/ap/src/e.rs",
+        "crates/ap/src/f.rs",
+        "crates/ap/src/g.rs",
+        "crates/ap/src/h.rs",
+        "crates/ap/src/i.rs",
+        "crates/ap/src/j.rs",
+        "scripts/run.sh",
+        "tests/top.rs",
+        "crates/ap/tests/unit.rs",
+        "crates/ap/src/sub/tests/mod.rs",
+        "scripts/test_helper.sh",
+        "crates/ap/src/widget_test.rs"
+    ]);
+    let v = yes(
+        &mut f,
+        &["add"],
+        with(
+            added("u-below"),
+            json!({"class": "contract", "write_set": below}),
+        ),
+    );
+    assert!(
+        v.get("advisories").is_none(),
+        "below thresholds must omit advisories: {v}"
+    );
+    // Crossing the subsystem threshold (>= 3 subsystems) emits non-blocking advisory on add.
+    let three_sub = json!(["crates/**", "host/**", "deploy/**"]);
+    let v = yes(
+        &mut f,
+        &["add"],
+        with(
+            added("u-sub3"),
+            json!({"class": "contract", "write_set": three_sub}),
+        ),
+    );
+    assert_eq!(v["outcome"], "applied");
+    assert_eq!(
+        v["advisories"],
+        json!([{
+            "code": "multi_subsystem_scope_advisory",
+            "subsystems": 3,
+            "source_files": 3
+        }])
+    );
+    // Crossing the non-test source file threshold (>= 12) in 1 subsystem emits advisory on add.
+    let twelve: Vec<String> = (0..12).map(|i| format!("crates/ap/src/f{i}.rs")).collect();
+    let mut with_tests = twelve;
+    with_tests.push("crates/ap/tests/ignored.rs".into());
+    with_tests.push("crates/ap/src/foo_test.rs".into());
+    with_tests.push("crates/ap/src/test_bar.rs".into());
+    let v = yes(
+        &mut f,
+        &["add"],
+        with(added("u-files12"), json!({"write_set": with_tests})),
+    );
+    assert_eq!(v["outcome"], "applied");
+    assert_eq!(
+        v["advisories"],
+        json!([{
+            "code": "multi_subsystem_scope_advisory",
+            "subsystems": 1,
+            "source_files": 12
+        }])
+    );
+    // Amending u-below to add a third subsystem triggers the advisory while keeping amend members.
+    let mut expanded = below.as_array().unwrap().clone();
+    expanded.push(json!("ci/check.py"));
+    let v = yes(
+        &mut f,
+        &["amend"],
+        with(
+            with(writer("m-scope"), json!({"unit": "u-below"})),
+            json!({"class": "contract", "write_set": expanded}),
+        ),
+    );
+    assert_eq!(v["outcome"], "applied");
+    assert!(v.get("page_review_outdated").is_some());
+    assert_eq!(
+        v["advisories"],
+        json!([{
+            "code": "multi_subsystem_scope_advisory",
+            "subsystems": 3,
+            "source_files": 12
+        }])
+    );
+}
+
 // spec: specs/ap/unit.md#R9
 #[test]
 fn r9_the_repository_is_owner_slash_name() {

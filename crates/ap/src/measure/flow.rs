@@ -1,11 +1,14 @@
 //! The function `flow` (`specs/ap/measure.md` R11): how an intent's merged units of a window flowed, from the rows of
-//! `ap status --indicators` and the units' reviews of kind `page`. It reads the store only.
+//! `ap status --indicators`, the units' reviews of kind `page`, and read-only verifier disagreement & recall telemetry
+//! across both `merged` and `stopped` units of the intent. It reads the store only.
 use super::cost::{DAY, window};
 use super::sessions::day_start;
 use crate::host::{Failure, System, error};
 use crate::status::{self, Call};
 use crate::store;
+use crate::watch::epoch;
 use serde_json::{Value, json};
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The parameters of `flow` and `share` (R9, R11, R12): the window and the intent, which `flow` requires and `share`
@@ -47,6 +50,329 @@ fn ratio(n: usize, of: usize, steps: f64) -> Value {
         0 => Value::Null,
         d => json!((n as f64 / d as f64 * steps).round() / steps),
     }
+}
+
+/// Compare two RFC 3339 timestamps chronologically, falling back to byte order if either does not parse.
+fn ts_cmp(a: &str, b: &str) -> Ordering {
+    match (epoch(a), epoch(b)) {
+        (Some(ea), Some(eb)) => ea.cmp(&eb),
+        _ => a.cmp(b),
+    }
+}
+
+/// True when timestamp `a` is strictly prior to timestamp `b`.
+fn ts_lt(a: &str, b: &str) -> bool {
+    !a.is_empty() && !b.is_empty() && ts_cmp(a, b) == Ordering::Less
+}
+
+/// Structured ground-truth defect label extracted from a review or a parsed `stop_unit` `detail` JSON object.
+#[derive(Default)]
+struct DefectLabel {
+    ground_truth: Option<bool>,
+    classes: BTreeSet<String>,
+}
+
+fn extract_label(obj: &Value) -> DefectLabel {
+    let mut label = DefectLabel::default();
+    if let Some(b) = obj.get("ground_truth_defect").and_then(Value::as_bool) {
+        label.ground_truth = Some(b);
+    }
+    if let Some(c) = obj
+        .get("defect_class")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        label.classes.insert(c.to_owned());
+    }
+    if let Some(arr) = obj.get("defect_classes").and_then(Value::as_array) {
+        for c in arr
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            label.classes.insert(c.to_owned());
+        }
+    }
+    if !label.classes.is_empty() && label.ground_truth.is_none() {
+        label.ground_truth = Some(true);
+    }
+    label
+}
+
+fn parse_stop_detail(detail: &Value) -> Value {
+    match detail {
+        Value::Object(_) => detail.clone(),
+        Value::String(s) => {
+            let t = s.trim();
+            if t.starts_with('{') {
+                serde_json::from_str::<Value>(t).unwrap_or(Value::Null)
+            } else {
+                Value::Null
+            }
+        }
+        _ => Value::Null,
+    }
+}
+
+/// Unique identifier for a verifier review round: `(unit_key, head, round_id)`.
+/// Explicit `round` values use `(true, n)` (preserving valid `round: 0`); missing rounds use `(false, idx + 1)`.
+type RoundKey = (String, String, (bool, i64));
+
+struct PacketReview {
+    key: String,
+    head: String,
+    round: Option<i64>,
+    round_id: (bool, i64),
+    verdict: String,
+    closed_at: String,
+    label: DefectLabel,
+}
+
+struct LateStop {
+    submitted_at: String,
+    label: DefectLabel,
+}
+
+/// Verifier disagreement & recall telemetry across both `merged` and `stopped` units in `[since, until]`.
+struct RecallTelemetry {
+    late_lead_rejected_rounds: usize,
+    verifier_accepted_rounds: usize,
+    late_lead_reject_rate: Value,
+    recall: Value,
+    tp: Value,
+    fn_count: Value,
+    fp: Value,
+    recurring_defect_classes: Value,
+    stop_log_cut: bool,
+}
+
+fn collect_recall(
+    s: &mut impl System,
+    st: Option<&str>,
+    intent: &str,
+    in_window: &dyn Fn(&str) -> bool,
+    merged_keys: &BTreeSet<&str>,
+) -> Result<RecallTelemetry, Failure> {
+    let all_units = store::search_every(s, st, "unit", store::STATUS_PAGE)?.0;
+    let mut stopped_units: BTreeMap<String, Value> = BTreeMap::new();
+    for (k, u) in all_units {
+        if u["intent"]["native_key"] == intent && u["state"] == "stopped" {
+            stopped_units.insert(k, u);
+        }
+    }
+
+    let mut stop_log_cut = false;
+    let mut late_stops_by_unit: BTreeMap<String, Vec<LateStop>> = BTreeMap::new();
+    let mut stopped_in_window: BTreeSet<String> = BTreeSet::new();
+    for (k, u) in &stopped_units {
+        if u["ended_at"]
+            .as_str()
+            .and_then(|t| t.get(..10))
+            .is_some_and(in_window)
+        {
+            stopped_in_window.insert(k.clone());
+        }
+    }
+
+    if !merged_keys.is_empty() || !stopped_units.is_empty() {
+        let stop_log = store::logged(s, st, "stop_unit")?;
+        stop_log_cut = stop_log.withheld > 0;
+        for row in stop_log.rows {
+            let params = &row["parameters"];
+            let Some(uk) = params["unit"]["native_key"].as_str() else {
+                continue;
+            };
+            let submitted_at = row["submitted_at"].as_str().unwrap_or_default();
+            if stopped_units.contains_key(uk) && submitted_at.get(..10).is_some_and(in_window) {
+                stopped_in_window.insert(uk.to_owned());
+            }
+            if params["cause"] == "lead_rejected" {
+                let detail = parse_stop_detail(&params["detail"]);
+                let label = extract_label(&detail);
+                late_stops_by_unit
+                    .entry(uk.to_owned())
+                    .or_default()
+                    .push(LateStop {
+                        submitted_at: submitted_at.to_owned(),
+                        label,
+                    });
+            }
+        }
+    }
+
+    let mut scope_units: BTreeSet<String> = merged_keys.iter().map(|u| (*u).to_owned()).collect();
+    scope_units.extend(stopped_in_window);
+
+    let mut reviews_by_unit: BTreeMap<String, Vec<PacketReview>> = BTreeMap::new();
+    if !scope_units.is_empty() {
+        let filter = json!({"all": [{"eq": ["kind", "packet"]}, {"eq": ["status", "closed"]}]});
+        for (key, r) in
+            store::search_every_where(s, st, "review", Some(filter), store::STATUS_PAGE)?.0
+        {
+            let Some(unit) = r["unit"]["native_key"]
+                .as_str()
+                .filter(|u| scope_units.contains(*u))
+            else {
+                continue;
+            };
+            if r["kind"] != "packet" || r["status"] != "closed" {
+                continue;
+            }
+            let text = |m: &str| r[m].as_str().unwrap_or_default().to_owned();
+            reviews_by_unit
+                .entry(unit.to_owned())
+                .or_default()
+                .push(PacketReview {
+                    key,
+                    head: text("head"),
+                    round: r.get("round").and_then(Value::as_i64),
+                    round_id: (false, 0),
+                    verdict: text("verdict"),
+                    closed_at: text("closed_at"),
+                    label: extract_label(&r),
+                });
+        }
+    }
+
+    // Track distinct accepted rounds, per-round ground-truth labels, and defect class counts.
+    let mut accepted_rounds: BTreeSet<RoundKey> = BTreeSet::new();
+    let mut late_rejected_rounds: BTreeSet<RoundKey> = BTreeSet::new();
+    let mut round_verdict: BTreeMap<RoundKey, String> = BTreeMap::new();
+    let mut round_label: BTreeMap<RoundKey, DefectLabel> = BTreeMap::new();
+    let mut defect_counts: BTreeMap<String, u64> = BTreeMap::new();
+    let mut round_defect_counted: BTreeSet<(RoundKey, String)> = BTreeSet::new();
+    let mut unpaired_defect_counted: BTreeSet<(String, String, String)> = BTreeSet::new();
+
+    for (unit_key, revs) in &mut reviews_by_unit {
+        revs.sort_by(|a, b| ts_cmp(&a.closed_at, &b.closed_at).then_with(|| a.key.cmp(&b.key)));
+        for (idx, rev) in revs.iter_mut().enumerate() {
+            rev.round_id = match rev.round {
+                Some(n) => (true, n),
+                None => (false, (idx + 1) as i64),
+            };
+            let rk: RoundKey = (unit_key.clone(), rev.head.clone(), rev.round_id);
+            if rev.verdict == "accept" {
+                accepted_rounds.insert(rk.clone());
+            }
+            round_verdict.insert(rk.clone(), rev.verdict.clone());
+            let entry = round_label.entry(rk.clone()).or_default();
+            if entry.ground_truth.is_none() && rev.label.ground_truth.is_some() {
+                entry.ground_truth = rev.label.ground_truth;
+            }
+            for cls in &rev.label.classes {
+                entry.classes.insert(cls.clone());
+                if round_defect_counted.insert((rk.clone(), cls.clone())) {
+                    *defect_counts.entry(cls.clone()).or_default() += 1;
+                }
+            }
+        }
+    }
+
+    for unit_key in &scope_units {
+        let Some(stops) = late_stops_by_unit.get_mut(unit_key) else {
+            continue;
+        };
+        stops.sort_by(|a, b| ts_cmp(&a.submitted_at, &b.submitted_at));
+        let empty_revs: &[PacketReview] = &[];
+        let revs = reviews_by_unit
+            .get(unit_key)
+            .map_or(empty_revs, Vec::as_slice);
+        for stop in stops {
+            // Pair with the immediately preceding closed `accept` packet review prior to the stop timestamp.
+            let preceding = revs
+                .iter()
+                .rev()
+                .find(|r| r.verdict == "accept" && ts_lt(&r.closed_at, &stop.submitted_at));
+            if let Some(rev) = preceding {
+                let rk: RoundKey = (unit_key.clone(), rev.head.clone(), rev.round_id);
+                late_rejected_rounds.insert(rk.clone());
+                let entry = round_label.entry(rk.clone()).or_default();
+                if let Some(gt) = stop.label.ground_truth
+                    && (gt || entry.ground_truth.is_none())
+                {
+                    entry.ground_truth = Some(gt);
+                }
+                for cls in &stop.label.classes {
+                    entry.classes.insert(cls.clone());
+                    if round_defect_counted.insert((rk.clone(), cls.clone())) {
+                        *defect_counts.entry(cls.clone()).or_default() += 1;
+                    }
+                }
+            } else {
+                for cls in &stop.label.classes {
+                    if unpaired_defect_counted.insert((
+                        unit_key.clone(),
+                        stop.submitted_at.clone(),
+                        cls.clone(),
+                    )) {
+                        *defect_counts.entry(cls.clone()).or_default() += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut labeled = 0usize;
+    let (mut tp, mut fn_count, mut fp) = (0usize, 0usize, 0usize);
+    for (rk, label) in &round_label {
+        let Some(actual_defect) = label.ground_truth else {
+            continue;
+        };
+        labeled += 1;
+        let verdict = if accepted_rounds.contains(rk) {
+            "accept"
+        } else {
+            round_verdict.get(rk).map(String::as_str).unwrap_or("")
+        };
+        let predicted_defect = matches!(verdict, "repair" | "reject");
+        match (actual_defect, predicted_defect) {
+            (true, true) => tp += 1,
+            (true, false) => fn_count += 1,
+            (false, true) => fp += 1,
+            (false, false) => {}
+        }
+    }
+
+    let mut recurring: Vec<(String, u64)> = defect_counts
+        .into_iter()
+        .filter(|(_, count)| *count >= 2)
+        .collect();
+    recurring.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let recurring_defect_classes: Value = recurring
+        .into_iter()
+        .map(|(cls, count)| {
+            json!({
+                "defect_class": cls,
+                "count": count,
+                "promotion_candidate": true,
+            })
+        })
+        .collect();
+
+    let accepted_n = accepted_rounds.len();
+    let late_n = late_rejected_rounds.len();
+    let (recall, tp_v, fn_v, fp_v) = if labeled == 0 {
+        (Value::Null, Value::Null, Value::Null, Value::Null)
+    } else {
+        (
+            ratio(tp, tp + fn_count, 1000.0),
+            json!(tp),
+            json!(fn_count),
+            json!(fp),
+        )
+    };
+
+    Ok(RecallTelemetry {
+        late_lead_rejected_rounds: late_n,
+        verifier_accepted_rounds: accepted_n,
+        late_lead_reject_rate: ratio(late_n, accepted_n, 1000.0),
+        recall,
+        tp: tp_v,
+        fn_count: fn_v,
+        fp: fp_v,
+        recurring_defect_classes,
+        stop_log_cut,
+    })
 }
 
 /// The group of a unit in `flow` by `tier` (R17): its runtime, model and kind, each ordered with null last.
@@ -174,6 +500,8 @@ pub(super) fn flow(s: &mut impl System, st: Option<&str>, p: &Value) -> Result<V
             after += l.len() - n - 1;
         }
     }
+    let recall = collect_recall(s, st, &intent, &in_window, &mine)?;
+    let log_cut = rows.iter().any(|r| r["log_cut"] == true) || recall.stop_log_cut;
     let mut answer = json!({"intent": intent, "since": since, "until": until, "merged": merged,
         "merged_a_day": (merged as f64 / days as f64 * 100.0).round() / 100.0,
         "median_minutes": median(numbers),
@@ -182,7 +510,15 @@ pub(super) fn flow(s: &mut impl System, st: Option<&str>, p: &Value) -> Result<V
         "page_looks": ratio(total, merged, 100.0),
         "looks_after_accept": ratio(after, merged, 100.0),
         "first_accept": ratio(first, merged, 1000.0),
-        "log_cut": rows.iter().any(|r| r["log_cut"] == true)});
+        "log_cut": log_cut,
+        "late_lead_rejected_rounds": recall.late_lead_rejected_rounds,
+        "verifier_accepted_rounds": recall.verifier_accepted_rounds,
+        "late_lead_reject_rate": recall.late_lead_reject_rate,
+        "recall": recall.recall,
+        "tp": recall.tp,
+        "fn": recall.fn_count,
+        "fp": recall.fp,
+        "recurring_defect_classes": recall.recurring_defect_classes});
     if tier {
         answer["groups"] = tiers(&rows);
     }
