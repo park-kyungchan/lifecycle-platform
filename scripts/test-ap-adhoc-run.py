@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Unit tests for scripts/ap-adhoc-run (3-tier cross-family fallback, policy gate, sidecar, timeouts)."""
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,30 @@ import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
 WRAPPER = ROOT / "scripts" / "ap-adhoc-run"
+
+
+def _codex_quota_json(account: str, remaining: float = 80.0) -> str:
+    now = datetime.now(timezone.utc)
+    return json.dumps({
+        "accounts": [{
+            "runtime": "codex",
+            "account": str(account),
+            "routes": ["codex"],
+            "source": "live",
+            "status": "live",
+            "read_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "windows": [{
+                "pool": "codex",
+                "limit_id": "codex",
+                "window": "primary",
+                "duration_minutes": 300,
+                "remaining_percent": remaining,
+                "resets_at": (now + timedelta(hours=3)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            }],
+            "reason": None,
+        }],
+        "allowed_models": ["gpt-6.2-sol"],
+    })
 
 POLICY_JSON = {
     "models": {
@@ -276,7 +301,8 @@ class ApAdhocRunTest(unittest.TestCase):
         self.codex_bin.write_text(FAKE_CODEX_BIN)
         self.codex_bin.chmod(0o755)
 
-    def env(self, *, claude_pick=None, codex_bin=None, codex_home=None):
+    def env(self, *, claude_pick=None, codex_bin=None, codex_home=None, quota_json=None):
+        eff_codex_home = str(codex_home if codex_home is not None else self.home_codex)
         return dict(
             os.environ,
             ANTHROPIC_API_KEY="sk-ant-should-be-stripped",
@@ -287,7 +313,8 @@ class ApAdhocRunTest(unittest.TestCase):
             AP_ADHOC_AGY_BIN=str(self.agy_bin),
             AP_ADHOC_CLAUDE_BIN=str(self.claude_bin),
             AP_ADHOC_CODEX_BIN=str(codex_bin if codex_bin is not None else self.codex_bin),
-            AP_ADHOC_CODEX_HOME=str(codex_home if codex_home is not None else self.home_codex),
+            AP_ADHOC_CODEX_HOME=eff_codex_home,
+            AP_ADHOC_QUOTA_JSON=quota_json if quota_json is not None else _codex_quota_json(eff_codex_home),
             AP_ADHOC_AGY_OPUS_HOME=str(self.home_a),
             FAKE_HOME=str(self.home_a),
             FAKE_CLAUDE_HOME=str(self.home_claude),
@@ -976,6 +1003,7 @@ class ApAdhocRunWave11Test(unittest.TestCase):
             AP_ADHOC_CLAUDE_BIN=str(self.claude_bin),
             AP_ADHOC_CODEX_BIN=str(self.codex_bin),
             AP_ADHOC_CODEX_HOME=str(self.home_codex),
+            AP_ADHOC_QUOTA_JSON=_codex_quota_json(str(self.home_codex)),
             AP_ADHOC_AGY_OPUS_HOME=str(self.home_a),
             FAKE_HOME=str(self.home_a),
             FAKE_CLAUDE_HOME=str(self.home_claude),

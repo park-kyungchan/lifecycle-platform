@@ -2,6 +2,7 @@
 """Hermetic unit tests for scripts/ap-adhoc-run adversarial preamble & prompt_bytes (Wave 21 PR-2, Unit 21.2a)."""
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -134,6 +135,30 @@ class AdversarialPreambleUnitTest(unittest.TestCase):
         self.spy_codex.chmod(0o755)
         self.mod = _load_wrapper_module()
 
+    def _quota_json(self, account: str | None = None, remaining: float = 80.0, **overrides) -> str:
+        now = datetime.now(timezone.utc)
+        row = {
+            "runtime": "codex",
+            "account": str(account if account is not None else self.home_codex),
+            "routes": ["codex"],
+            "source": "live",
+            "status": "live",
+            "read_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "windows": [
+                {
+                    "pool": "codex",
+                    "limit_id": "codex",
+                    "window": "primary",
+                    "duration_minutes": 300,
+                    "remaining_percent": remaining,
+                    "resets_at": (now + timedelta(hours=3)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                }
+            ],
+            "reason": None,
+        }
+        row.update(overrides)
+        return json.dumps({"accounts": [row], "allowed_models": ["gpt-6.2-sol"]})
+
     def _env(self, **extra: str) -> dict[str, str]:
         env = dict(os.environ)
         env.pop("ANTHROPIC_API_KEY", None)
@@ -147,6 +172,7 @@ class AdversarialPreambleUnitTest(unittest.TestCase):
             "AP_ADHOC_AGY_BIN": str(self.spy_agy),
             "AP_ADHOC_CODEX_BIN": str(self.spy_codex),
             "AP_ADHOC_CODEX_HOME": str(self.home_codex),
+            "AP_ADHOC_QUOTA_JSON": self._quota_json(),
             "CODEX_HOME": str(self.home_codex),
             "CAPTURE_FILE": str(self.capture),
         })
@@ -239,9 +265,10 @@ class AdversarialPreambleUnitTest(unittest.TestCase):
                 self.assertEqual(side["adversarial_preamble_sha256"], sha)
                 self.assertFalse(side["adversarial_preamble_opt_out"])
 
-                expected_prompt = f"{preamble}\n\n{original_text}"
+                expected_prompt = self.mod.apply_agy_no_tools_preamble(f"{preamble}\n\n{original_text}")
                 self.assertEqual(side["prompt_bytes"], len(expected_prompt.encode("utf-8")))
                 self.assertEqual(self.capture.read_text(encoding="utf-8"), expected_prompt)
+                self.assertIn(self.mod.AGY_NO_TOOLS_PREAMBLE, expected_prompt)
                 # Original caller prompt file untouched
                 self.assertEqual(prompt.read_text(encoding="utf-8"), original_text)
                 # No leftover temp snapshot files in TMPDIR
@@ -313,13 +340,14 @@ class AdversarialPreambleUnitTest(unittest.TestCase):
                 self.assertFalse(side["adversarial_preamble_injected"])
                 self.assertIsNone(side["adversarial_preamble_sha256"])
                 self.assertFalse(side["adversarial_preamble_opt_out"])
-                self.assertEqual(side["prompt_bytes"], len(text.encode("utf-8")))
+                self.assertEqual(side["prompt_bytes"], len(self.mod.apply_agy_no_tools_preamble(text).encode("utf-8")))
 
     def test_overflow_boundary_after_preamble_prepend(self) -> None:
-        # 122,780 B < 122,880 B (MAX_AGY_PROMPT_BYTES), but after prepending preamble it overflows.
+        # Payload fits with AGY_NO_TOOLS_PREAMBLE alone, but overflows once ADVERSARIAL_PREAMBLE_V1 is prepended.
         prompt = self.t / "boundary.md"
-        payload = b"a" * 122780
-        self.assertLess(len(payload), self.mod.MAX_AGY_PROMPT_BYTES)
+        no_tools_overhead = len(self.mod.apply_agy_no_tools_preamble("").encode("utf-8"))
+        payload = b"a" * (self.mod.MAX_AGY_PROMPT_BYTES - no_tools_overhead - 50)
+        self.assertLess(len(payload) + no_tools_overhead, self.mod.MAX_AGY_PROMPT_BYTES)
         prompt.write_bytes(payload)
 
         # Review task prepends preamble -> crosses MAX_AGY_PROMPT_BYTES -> prompt_too_large (exit 2)
@@ -335,7 +363,7 @@ class AdversarialPreambleUnitTest(unittest.TestCase):
         self.assertEqual(r_rev.returncode, 2)
         self.assertEqual(json.loads(r_rev.stderr)["code"], "prompt_too_large")
 
-        # Bounded task skips preamble -> stays within limit -> succeeds
+        # Bounded task skips adversarial preamble -> stays within limit -> succeeds
         r_bnd = self._run(
             "--trace-id", "overflow-bounded",
             "--runtime", "agy",
@@ -347,7 +375,7 @@ class AdversarialPreambleUnitTest(unittest.TestCase):
         )
         self.assertEqual(r_bnd.returncode, 0, r_bnd.stderr)
         side = json.loads((self.runs / "overflow-bounded.run.json").read_text(encoding="utf-8"))
-        self.assertEqual(side["prompt_bytes"], 122780)
+        self.assertEqual(side["prompt_bytes"], len(payload) + no_tools_overhead)
         self.assertFalse(side["adversarial_preamble_injected"])
 
     def test_anti_spoofing_artifact_quoting_preamble_and_offset0_idempotence(self) -> None:
@@ -414,7 +442,7 @@ class AdversarialPreambleUnitTest(unittest.TestCase):
         self.assertFalse(side2["adversarial_preamble_injected"])
         self.assertEqual(side2["adversarial_preamble_sha256"], sha)
         self.assertFalse(side2["adversarial_preamble_opt_out"])
-        self.assertEqual(side2["prompt_bytes"], len(already_text.encode("utf-8")))
+        self.assertEqual(side2["prompt_bytes"], len(self.mod.apply_agy_no_tools_preamble(already_text).encode("utf-8")))
 
     def test_idempotent_offset0_still_passes_immutable_snapshot_to_child(self) -> None:
         preamble = self.mod.ADVERSARIAL_PREAMBLE_V1
@@ -529,7 +557,212 @@ class AdversarialPreambleUnitTest(unittest.TestCase):
         self.assertFalse(side["adversarial_preamble_injected"])
         self.assertIsNone(side["adversarial_preamble_sha256"])
         self.assertTrue(side["adversarial_preamble_opt_out"])
-        self.assertEqual(side["prompt_bytes"], len("Check opt-out.\n".encode("utf-8")))
+        self.assertEqual(side["prompt_bytes"], len(self.mod.apply_agy_no_tools_preamble("Check opt-out.\n").encode("utf-8")))
+
+    def test_agy_no_tools_context_file_and_post_assembly_context_size_exceeded(self) -> None:
+        prompt = self.t / "ctx-prompt.md"
+        prompt.write_text("Analyze context.\n", encoding="utf-8")
+        ctx1 = self.t / "ctx1.md"
+        ctx1.write_text("first context snippet\n", encoding="utf-8")
+        ctx2 = self.t / "ctx2.md"
+        ctx2.write_text("second context snippet\n", encoding="utf-8")
+        r = self._run(
+            "--trace-id", "agy-ctx-ok",
+            "--runtime", "agy",
+            "--task", "bounded",
+            "--prompt-file", str(prompt),
+            "--context-file", str(ctx1),
+            "--context-file", str(ctx2),
+            "--out", str(self.out),
+            "--runs-dir", str(self.runs),
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        captured = self.capture.read_text(encoding="utf-8")
+        self.assertTrue(captured.startswith(self.mod.AGY_NO_TOOLS_PREAMBLE))
+        self.assertIn("first context snippet", captured)
+        self.assertIn("second context snippet", captured)
+        # Codex must NOT receive AGY_NO_TOOLS_PREAMBLE.
+        if self.capture.exists():
+            self.capture.unlink()
+        r_cx = self._run(
+            "--trace-id", "codex-no-agy-preamble",
+            "--runtime", "codex",
+            "--task", "review",
+            "--prompt-file", str(prompt),
+            "--context-file", str(ctx1),
+            "--out", str(self.out),
+            "--runs-dir", str(self.runs),
+        )
+        self.assertEqual(r_cx.returncode, 0, r_cx.stderr)
+        self.assertNotIn("AGY NO-TOOLS PREAMBLE", self.capture.read_text(encoding="utf-8"))
+
+        # Post-assembly overflow with --context-file refuses context_size_exceeded (exit 2, 0 tokens).
+        big_ctx = self.t / "big-ctx.md"
+        big_ctx.write_bytes(b"c" * (self.mod.MAX_AGY_PROMPT_BYTES - 100))
+        r_ov = self._run(
+            "--trace-id", "agy-ctx-overflow",
+            "--runtime", "agy",
+            "--task", "review",
+            "--prompt-file", str(prompt),
+            "--context-file", str(big_ctx),
+            "--out", str(self.out),
+            "--runs-dir", str(self.runs),
+        )
+        self.assertEqual(r_ov.returncode, 2)
+        self.assertEqual(json.loads(r_ov.stderr)["code"], "context_size_exceeded")
+
+    def test_check_design_strict_explicit_and_auto_refuse_zero_tokens(self) -> None:
+        fake_ap = self.t / "fake-ap"
+        fake_ap.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "if sys.argv[1:4] == ['intent', 'check-design', '--strict']:\n"
+            "    path = sys.argv[4]\n"
+            "    if 'bad' in path:\n"
+            "        print(json.dumps({'status': 'design_null_hypothesis_missing', 'field': 'null_hypothesis', 'detail': 'missing'}))\n"
+            "        sys.exit(2)\n"
+            "    print(json.dumps({'status': 'ok', 'path': path}))\n"
+            "    sys.exit(0)\n"
+            "sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        fake_ap.chmod(0o755)
+        designs_dir = self.t / "designs"
+        designs_dir.mkdir()
+        bad_design = designs_dir / "bad-design.md"
+        bad_design.write_text("# Design\n\n## Ontology\n\n| row |\n", encoding="utf-8")
+        good_design = designs_dir / "good-design.md"
+        good_design.write_text("# Design\n\n## Ontology\n\n| row |\n\n## Null hypothesis\n\n`NO` REJECTED\n", encoding="utf-8")
+        prompt = self.t / "rev-design.md"
+        prompt.write_text("Review design.\n", encoding="utf-8")
+
+        # Auto-enabled on design markdown review -> fails pre-LLM with design_gate_failed (exit 2).
+        if self.capture.exists():
+            self.capture.unlink()
+        r_bad = self._run(
+            "--trace-id", "dg-bad-auto",
+            "--runtime", "agy",
+            "--task", "review",
+            "--target-artifact", str(bad_design),
+            "--prompt-file", str(prompt),
+            "--out", str(self.out),
+            "--runs-dir", str(self.runs),
+            env=self._env(AP_ADHOC_AP_BIN=str(fake_ap)),
+        )
+        self.assertEqual(r_bad.returncode, 2)
+        self.assertEqual(json.loads(r_bad.stderr)["code"], "design_gate_failed")
+        self.assertFalse(self.capture.exists())
+
+        # Good design passes gate and runs AGY cleanly.
+        r_good = self._run(
+            "--trace-id", "dg-good-auto",
+            "--runtime", "agy",
+            "--task", "review",
+            "--target-artifact", str(good_design),
+            "--prompt-file", str(prompt),
+            "--out", str(self.out),
+            "--runs-dir", str(self.runs),
+            env=self._env(AP_ADHOC_AP_BIN=str(fake_ap)),
+        )
+        self.assertEqual(r_good.returncode, 0, r_good.stderr)
+        self.assertTrue(self.capture.exists())
+
+        # Explicit --check-design-strict without --target-artifact refuses design_gate_failed.
+        r_no_art = self._run(
+            "--trace-id", "dg-no-art",
+            "--runtime", "agy",
+            "--task", "review",
+            "--check-design-strict",
+            "--prompt-file", str(prompt),
+            "--out", str(self.out),
+            "--runs-dir", str(self.runs),
+            env=self._env(AP_ADHOC_AP_BIN=str(fake_ap)),
+        )
+        self.assertEqual(r_no_art.returncode, 2)
+        self.assertEqual(json.loads(r_no_art.stderr)["code"], "design_gate_failed")
+
+    def test_strict_per_account_codex_5h_quota_floor(self) -> None:
+        now = datetime.now(timezone.utc)
+        fresh = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+        reset = (now + timedelta(hours=4)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        home_ok = self.t / "codex-ok"
+        home_ok.mkdir()
+        home_low = self.t / "codex-low"
+        home_low.mkdir()
+        home_unmatched = self.t / "codex-template"
+        home_unmatched.mkdir()
+        prompt = self.t / "cx-q.md"
+        prompt.write_text("Review.\n", encoding="utf-8")
+
+        multi_quota = json.dumps({
+            "accounts": [
+                {
+                    "runtime": "codex",
+                    "account": str(home_ok),
+                    "status": "live",
+                    "read_at": fresh,
+                    "windows": [{"pool": "codex", "window": "primary", "duration_minutes": 300, "remaining_percent": 40.0, "resets_at": reset}],
+                },
+                {
+                    "runtime": "codex",
+                    "account": str(home_low),
+                    "status": "live",
+                    "read_at": fresh,
+                    "windows": [{"pool": "codex", "window": "primary", "duration_minutes": 300, "remaining_percent": 10.0, "resets_at": reset}],
+                },
+            ]
+        })
+
+        # Account >= floor (40 >= 15) succeeds.
+        r_ok = self._run(
+            "--trace-id", "cx-q-ok", "--runtime", "codex", "--task", "review",
+            "--prompt-file", str(prompt), "--out", str(self.out), "--runs-dir", str(self.runs),
+            env=self._env(AP_ADHOC_CODEX_HOME=str(home_ok), AP_ADHOC_QUOTA_JSON=multi_quota),
+        )
+        self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+
+        # Distinct account < floor (10 < 15) refuses codex_5h_quota_below_floor (exit 3).
+        r_low = self._run(
+            "--trace-id", "cx-q-low", "--runtime", "codex", "--task", "review",
+            "--prompt-file", str(prompt), "--out", str(self.out), "--runs-dir", str(self.runs),
+            env=self._env(AP_ADHOC_CODEX_HOME=str(home_low), AP_ADHOC_QUOTA_JSON=multi_quota),
+        )
+        self.assertEqual(r_low.returncode, 3)
+        self.assertEqual(json.loads(r_low.stderr)["code"], "codex_5h_quota_below_floor")
+
+        # Unmatched /root/.codex vs /root/.codex-template (no implicit alias) fails closed with codex_5h_quota_unmeasured.
+        r_un = self._run(
+            "--trace-id", "cx-q-unmatched", "--runtime", "codex", "--task", "review",
+            "--prompt-file", str(prompt), "--out", str(self.out), "--runs-dir", str(self.runs),
+            env=self._env(AP_ADHOC_CODEX_HOME=str(home_unmatched), AP_ADHOC_QUOTA_JSON=multi_quota),
+        )
+        self.assertEqual(r_un.returncode, 3)
+        self.assertEqual(json.loads(r_un.stderr)["code"], "codex_5h_quota_unmeasured")
+
+        # Explicit policy account_aliases allows matching home_unmatched -> home_ok.
+        alias_pol = self.t / "alias-policy.json"
+        alias_pol.write_text(json.dumps({
+            **POLICY_JSON,
+            "account_aliases": {str(home_unmatched): str(home_ok)},
+            "quota_routing": {"min_remaining_percent": 20},
+        }), encoding="utf-8")
+        r_alias = self._run(
+            "--trace-id", "cx-q-alias", "--runtime", "codex", "--task", "review",
+            "--policy", str(alias_pol),
+            "--prompt-file", str(prompt), "--out", str(self.out), "--runs-dir", str(self.runs),
+            env=self._env(AP_ADHOC_CODEX_HOME=str(home_unmatched), AP_ADHOC_QUOTA_JSON=multi_quota),
+        )
+        self.assertEqual(r_alias.returncode, 0, r_alias.stderr)
+
+        # Stale read_at fails closed with codex_5h_quota_unmeasured.
+        stale_quota = self._quota_json(account=str(home_ok), remaining=90.0, read_at="2020-01-01T00:00:00Z")
+        r_stale = self._run(
+            "--trace-id", "cx-q-stale", "--runtime", "codex", "--task", "review",
+            "--prompt-file", str(prompt), "--out", str(self.out), "--runs-dir", str(self.runs),
+            env=self._env(AP_ADHOC_CODEX_HOME=str(home_ok), AP_ADHOC_QUOTA_JSON=stale_quota),
+        )
+        self.assertEqual(r_stale.returncode, 3)
+        self.assertEqual(json.loads(r_stale.stderr)["code"], "codex_5h_quota_unmeasured")
 
 
 if __name__ == "__main__":

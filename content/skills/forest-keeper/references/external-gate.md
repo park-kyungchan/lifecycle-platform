@@ -1,23 +1,20 @@
-# External Design & Cross-Family Review Gate
+# External Design & Cross-Family Gate
 
-Route via `/etc/agent-platform/policy.json` and `/usr/local/bin/ap-adhoc-run`. Never hardcode model names or schema versions.
+Route via `/etc/agent-platform/policy.json` and `/usr/local/bin/ap-adhoc-run`. No hardcoded model ids/schema versions or live `/etc/agent-platform/policy.json` edits (PR + deliver repo copy).
 
-## Trigger Matrix
+|Scope|S1 / S2|Check|
+|-|-|-|
+|Whole-host/orchestration/delivery|`agy --task design` / `auto --task review --author-sidecar <s1> --target-artifact <design>`|`ap intent check-design --strict`+`mark_design_reviewed`|
+|Schema/Engine/Security/Policy/`content/skills/`|REQUIRED|`ci/check-ontology-pr.py`+`ci/check-content.py`|
+|Medium/Low|Optional/Exempt|`ap check`|
 
-| Scope | Stage 1 Design | Stage 2 Review | Check |
-| --- | --- | --- | --- |
-| Whole-host / orchestration / delivery | `ap-adhoc-run --runtime agy --task design` | `ap-adhoc-run --runtime auto --task review --author-sidecar <s1> --target-artifact <design>` | `ap intent check-design` + `mark_design_reviewed` |
-| Schema / Engine / Security / Policy | REQUIRED | REQUIRED | `ci/check-ontology-pr.py` + `ci/check-schema-criteria.py` |
-| Cross-repo `content/skills/` or `AGENTS.md` | REQUIRED | REQUIRED | `ci/check-content.py` + `ci/check-ontology-pr.py` |
-| Medium single-module change | Optional | PR diff review | `ap check` + CI |
-| Low doc/typo/JSON edit | Exempt | Exempt | `ap check` |
+## Guards
 
-## Sidecar Provenance (`/var/lib/agent-platform/runs/adhoc/<trace>.run.json`)
+- **0-token gate:** `--check-design-strict` (auto on design `.md` review) runs `ap intent check-design --strict`; fail=`design_gate_failed`.
+- **Budget:** `--context-file` post-assembly (`ADVERSARIAL_PREAMBLE_V1`+AGY no-tools+context+target) `<= MAX_AGY_PROMPT_BYTES` else `context_size_exceeded`.
+- **AGY no-tools:** tool-forbidden preamble (no skip-permissions flag).
+- **Codex 5h floor:** strict home match (or policy `account_aliases`); `<floor`=`codex_5h_quota_below_floor`; unmatched/missing/stale=`codex_5h_quota_unmeasured`.
 
-Metadata-only, atomic (never under `/root/workspace/work/`). Fields: `task_class`, `runtime`, `model`, `model_family`, `exit_code`, `timed_out`, `dry_run`, `failure_reason`, `output_bytes`, `output_sha256`, `author_family`, `author_provenance` (`verified_sidecar|explicit_flag|null`), `author_sidecar`, `target_artifact_sha256`, `candidates_skipped`, `fallback_reason`.
+## Rounds & Provenance
 
-Pre-existing/external designs pass `--author-family {anthropic,google,openai}` (`explicit_flag`) and log origin, family, SHA-256, and check note in the review log.
-
-## Gate & Refusals
-
-Stage 1 tests NO/`construct=none`; Stage 2 flags framing bias or omitted NO as `[Must-Fix]`. Before `mark_design_reviewed`: clear `[Must-Fix]`, confirm `exit_code == 0`, `failure_reason == null`, non-empty review == `output_sha256`, `author_provenance` in `(verified_sidecar, explicit_flag)` (never `null`), `model_family not in (author_family, "unknown")`, and for `verified_sidecar` design == `target_artifact_sha256` (`explicit_flag` logs external SHA-256). SHA-256 proves local integrity. Refusals: `author_sidecar_invalid`, `author_sidecar_artifact_mismatch`, `author_family_mismatch`, `same_family_reviewer_forbidden`, `no_cross_family_reviewer`. On exhaustion, stop.
+`<=3` rounds: R1 Neon, R2+ Helium surgical patch. Uncited=`[Must-Fix]`. Sidecar (`/var/lib/agent-platform/runs/adhoc/<trace>.run.json`): `exit_code==0`, `failure_reason==null`, `output_sha256`, `author_provenance`, `model_family!=author_family`, `target_artifact_sha256`. Stop on drift/quota/cap.
