@@ -2600,7 +2600,7 @@ fn object_view_projected_page_projects_only_requested_props_and_guards_type() {
     let snap = store.snapshot(DOMAIN).unwrap();
     mock.clear();
     let rows = snap
-        .object_view_projected_page("publication", None, 10, &["path", "missing_prop"])
+        .object_view_projected_page("publication", None, 10, &["path", "missing_prop"], None)
         .unwrap()
         .unwrap();
     assert_eq!(rows.len(), 1);
@@ -2613,18 +2613,18 @@ fn object_view_projected_page_projects_only_requested_props_and_guards_type() {
     assert!(sqls[0].contains("(hd.fields -> $2)::text, (hd.fields -> $3)::text"));
     assert!(!sqls[0].contains("hd.fields::text"));
     assert!(
-        snap.object_view_projected_page("publication", None, 10, &[])
+        snap.object_view_projected_page("publication", None, 10, &[], None)
             .unwrap()
             .is_none()
     );
     assert_eq!(
-        snap.object_view_projected_page("unknown_type", None, 10, &["path"])
+        snap.object_view_projected_page("unknown_type", None, 10, &["path"], None)
             .unwrap_err()
             .code,
         "store_failure"
     );
     assert_eq!(
-        snap.object_view_projected_page("Bad name", None, 10, &["path"])
+        snap.object_view_projected_page("Bad name", None, 10, &["path"], None)
             .unwrap_err()
             .code,
         "store_failure"
@@ -2659,9 +2659,177 @@ fn object_view_projected_page_projects_only_requested_props_and_guards_type() {
     let trunc_snap = trunc_store.snapshot(DOMAIN).unwrap();
     assert_eq!(
         trunc_snap
-            .object_view_projected_page("publication", None, 10, &["path"])
+            .object_view_projected_page("publication", None, 10, &["path"], None)
             .unwrap_err()
             .code,
         "store_failure"
     );
+}
+
+// spec: specs/ont/read-sql.md#R46
+#[test]
+fn object_view_projected_page_ref_pushdown_sql_matches_ddl_hot_and_legacy() {
+    let work_bytes = repo_bytes("work.schema.json");
+    let work_schema = Schema::parse(&work_bytes).unwrap();
+    let work_sha = sha256_hex(&work_bytes);
+    let hot_comment = ont_pg::ddl::DdlState {
+        format: ont_pg::ddl::DDL_STATE_FORMAT.into(),
+        ddl_digest: Some("b".repeat(64)),
+        hot_pack_version: ont_pg::ddl::HOT_PACK_VERSION,
+        schema_version: work_schema.version,
+        schema_sha256: work_sha.clone(),
+        reader_role: None,
+        phase: "active".into(),
+        backfill_mode: None,
+        backfill_cursor: None,
+        needs_full_recompute: false,
+        hold_auto_reactivate: false,
+        rollback_reason: None,
+        target_pack_version: None,
+        updated_at: 100,
+    }
+    .to_json()
+    .to_string();
+
+    for is_hot in [false, true] {
+        let bytes = work_bytes.clone();
+        let sha = work_sha.clone();
+        let comment = hot_comment.clone();
+        let mock = Mock::new(move |sql, _| {
+            if sql.contains("obj_description") {
+                return if is_hot {
+                    one("v", OID_TEXT, &comment)
+                } else {
+                    rows(&[("v", OID_TEXT)], &[])
+                };
+            }
+            if let Some(r) = install_row(sql, &bytes, &sha) {
+                return r;
+            }
+            if sql.contains("(hd.fields -> $2)::text") {
+                return rows(
+                    &[
+                        ("key", OID_TEXT),
+                        ("scope", OID_TEXT),
+                        ("coverage", OID_TEXT),
+                        ("fresh_until", OID_INT8),
+                        ("schema_version", OID_INT8),
+                        ("sha256", OID_TEXT),
+                        ("p1", OID_TEXT),
+                        ("p2", OID_TEXT),
+                    ],
+                    &[],
+                );
+            }
+            Reply::Done("OK")
+        });
+        let cfg = PgStoreConfig::with_domains(
+            mock.wire(),
+            vec![PgDomain {
+                name: "work".into(),
+                pg_schema: "work".into(),
+                reader_role: None,
+            }],
+        )
+        .unwrap();
+        let store = PgStore::open(cfg).unwrap();
+        let snap = store.snapshot("work").unwrap();
+        mock.clear();
+        let pd = ont_sql::CandidatePushdown {
+            property: "intent".into(),
+            native_keys: vec!["int-1".into(), "int-2".into()],
+            is_ref: true,
+            current_schema_version: work_schema.version,
+            now_unix: 1000,
+            other_used_props: vec!["status".into()],
+        };
+        let out = snap
+            .object_view_projected_page("request", None, 50, &["intent", "status"], Some(&pd))
+            .unwrap()
+            .unwrap();
+        assert!(out.is_empty());
+        // Second call reuses cached hot_fields_active without re-querying obj_description.
+        let _ = snap
+            .object_view_projected_page(
+                "request",
+                Some("req-1"),
+                50,
+                &["intent", "status"],
+                Some(&pd),
+            )
+            .unwrap()
+            .unwrap();
+        let sqls = mock.sqls();
+        assert_eq!(
+            sqls.iter()
+                .filter(|s| s.contains("obj_description"))
+                .count(),
+            1,
+            "hot_fields_active must be cached per snapshot: {sqls:#?}"
+        );
+        let q = mock.find("(hd.fields -> $2)::text");
+        let specs = ont_pg::ddl::leaf_index_specs(&work_schema, "work", is_hot).unwrap();
+        let nk_spec = specs
+            .iter()
+            .find(|s| s.canonical_name == "idx_ont_request_intent_nk")
+            .unwrap();
+        let expected_nk = nk_spec
+            .expr
+            .replace("hot_fields", "hd.hot_fields")
+            .replace("(fields", "(hd.fields");
+        assert!(
+            q.sql
+                .contains(&format!("(({expected_nk}) = ANY($4::text[]))")),
+            "expected exact DDL _nk expr ({is_hot}):\n  want: {expected_nk}\n  got:  {}",
+            q.sql
+        );
+        assert!(
+            !q.sql.contains("ARRAY[$"),
+            "must never parameterize property: {}",
+            q.sql
+        );
+        assert!(
+            q.sql
+                .contains("AND ((hd.fields #>> '{intent,kind}') = 'value'))")
+        );
+        assert!(q.sql.contains("OR hi.coverage <> 'complete'"));
+        assert!(q.sql.contains("OR hi.schema_version <> $5"));
+        assert!(q.sql.contains("OR hi.fresh_until <= $6"));
+        assert!(
+            q.sql
+                .contains("OR (hd.fields #>> '{intent,kind}') IS DISTINCT FROM 'value'")
+        );
+        assert!(
+            q.sql
+                .contains("OR (hd.fields #>> '{status,kind}') IS DISTINCT FROM 'value'")
+        );
+        assert_eq!(q.params[3].as_deref(), Some(r#"{"int-1","int-2"}"#));
+        assert_eq!(
+            q.params[4].as_deref(),
+            Some(work_schema.version.to_string().as_str())
+        );
+        assert_eq!(q.params[5].as_deref(), Some("1000"));
+
+        // Invalid property name or >4 other_used_props fails closed.
+        let bad_prop = ont_sql::CandidatePushdown {
+            property: "bad;prop".into(),
+            ..pd.clone()
+        };
+        assert_eq!(
+            snap.object_view_projected_page("request", None, 10, &["intent"], Some(&bad_prop))
+                .unwrap_err()
+                .code,
+            "store_failure"
+        );
+        let too_many = ont_sql::CandidatePushdown {
+            other_used_props: vec!["a".into(), "b".into(), "c".into(), "d".into(), "e".into()],
+            ..pd
+        };
+        assert_eq!(
+            snap.object_view_projected_page("request", None, 10, &["intent"], Some(&too_many))
+                .unwrap_err()
+                .code,
+            "store_failure"
+        );
+    }
 }

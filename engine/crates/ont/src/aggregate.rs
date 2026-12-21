@@ -591,10 +591,9 @@ pub(crate) fn read_plan(
                 excluded += 1;
                 continue;
             }
-            match plan
-                .filter
-                .map_or(Tri::True, |f| search::eval_null(f, &obs.fields, &nulls))
-            {
+            match plan.filter.map_or(Tri::True, |f| {
+                search::eval_with_key(f, &obs.fields, &nulls, Some(&head.id.native_key))
+            }) {
                 Tri::False => continue,
                 Tri::Unknown => {
                     excluded += 1;

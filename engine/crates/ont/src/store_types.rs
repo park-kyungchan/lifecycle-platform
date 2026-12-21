@@ -26,6 +26,7 @@ pub struct CandidateCondition {
     pub values: Vec<Value>,
     pub used: BTreeSet<String>,
     pub absent: bool,
+    pub has_unresolved: bool,
 }
 
 /// A store refusal: a stable code, and for `schema_violation` the first

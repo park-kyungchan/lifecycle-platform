@@ -124,6 +124,16 @@ fn validate_argument(
     let Some((property, properties)) = pair[0].as_str().zip(set.properties(object_type)) else {
         return Ok(());
     };
+    if property == "$key" {
+        if value.is_empty() || value.len() > 512 {
+            return Err(invalid(
+                name,
+                "argument must satisfy the compared property's value constraints",
+            )
+            .with("property", json!(property)));
+        }
+        return Ok(());
+    }
     // Schema admission limits placeholders to strings and eq references.
     if properties
         .get(property)

@@ -2361,3 +2361,52 @@ fn table_view_shape_errors_keep_the_base_answers() {
     let (exit, answer) = t.run(&["schema", "check", &file], json!({}));
     assert_eq!(exit, 0, "{answer}");
 }
+
+#[test]
+fn render_supports_dollar_key_filters_and_args() {
+    // spec: specs/ont/read-sql.md#R47
+    let t = Temp::new();
+    let mut s = schema();
+    let mut by_key = s["views"]["items"].clone();
+    by_key["args"] = json!(["id"]);
+    by_key["filter"] = json!({"eq": ["$key", "$id"]});
+    s["views"]["by_key"] = by_key;
+
+    let mut by_keys = s["views"]["items"].clone();
+    by_keys["args"] = json!(["a", "b"]);
+    by_keys["filter"] = json!({"in": ["$key", ["$a", "$b"]]});
+    s["views"]["by_keys"] = by_keys;
+
+    let mut by_prefix = s["views"]["items"].clone();
+    by_prefix["args"] = json!(["pfx"]);
+    by_prefix["filter"] = json!({"prefix": ["$key", "$pfx"]});
+    s["views"]["by_prefix"] = by_prefix;
+
+    t.install(s);
+    for (k, rank) in [("req-1", 1), ("req-2", 2), ("unit-1", 3)] {
+        append(&t, k, fields(k, rank), Change::Initial, 2000);
+    }
+
+    let (code, answer) = t.render("by_key", json!({"id": "req-2"}));
+    assert_eq!(code, 0, "{answer}");
+    assert_eq!(answer["rows"], 1);
+    assert!(
+        answer["markdown"]
+            .as_str()
+            .unwrap()
+            .contains("| req-2 | req-2 | 2 |")
+    );
+    assert!(!answer["markdown"].as_str().unwrap().contains("req-1"));
+
+    let (code, answer) = t.render("by_keys", json!({"a": "unit-1", "b": "req-1"}));
+    assert_eq!(code, 0, "{answer}");
+    assert_eq!(answer["rows"], 2);
+    let md = answer["markdown"].as_str().unwrap();
+    assert!(md.contains("| req-1 |") && md.contains("| unit-1 |") && !md.contains("| req-2 |"));
+
+    let (code, answer) = t.render("by_prefix", json!({"pfx": "req-"}));
+    assert_eq!(code, 0, "{answer}");
+    assert_eq!(answer["rows"], 2);
+    let md = answer["markdown"].as_str().unwrap();
+    assert!(md.contains("| req-1 |") && md.contains("| req-2 |") && !md.contains("| unit-1 |"));
+}

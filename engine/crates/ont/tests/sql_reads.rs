@@ -1957,3 +1957,149 @@ fn export_drops_restricted_properties() {
         assert_eq!(prop.get("restricted").is_some(), marked, "{prop}");
     }
 }
+
+#[test]
+fn search_and_around_support_dollar_key_filters() {
+    // spec: specs/ont/read-sql.md#R47
+    let p = Pair::new();
+    p.one(
+        "item",
+        "req-1",
+        "public",
+        &[("code", val(json!("a"))), ("name", val(json!("One")))],
+    );
+    p.one(
+        "item",
+        "req-2",
+        "public",
+        &[("code", val(json!("b"))), ("name", val(json!("Two")))],
+    );
+    p.one(
+        "item",
+        "req-3",
+        "public",
+        &[("code", val(json!("a"))), ("name", val(json!("Three")))],
+    );
+    p.one(
+        "item",
+        "req-hidden",
+        "private",
+        &[("code", val(json!("a"))), ("name", val(json!("Hidden")))],
+    );
+    p.one(
+        "item",
+        "req-retracted",
+        "public",
+        &[("code", val(json!("a"))), ("name", val(json!("Gone")))],
+    );
+    p.put(
+        "item",
+        "req-retracted",
+        "public",
+        obs("r1", Change::Retraction, Some("r0"), BTreeMap::new()),
+    );
+    p.one("part", "req-2", "public", &[("name", val(json!("P2")))]);
+    p.one("part", "p-target", "public", &[("name", val(json!("PT")))]);
+    p.one(
+        "item",
+        "req-link",
+        "public",
+        &[
+            ("code", val(json!("c"))),
+            ("name", val(json!("Link"))),
+            ("main", val(id("part", "p-target"))),
+        ],
+    );
+
+    // eq, in (with duplicates, nonexistent, hidden, retracted), compound all, ne, prefix, ordering
+    let ans = p.same(
+        "search",
+        &json!({"object_type": "item", "where": {"eq": ["$key", "req-2"]}}),
+    );
+    assert_eq!(keys(&ans), ["req-2"]);
+    assert_eq!(ans["result"]["basis"]["qualified"], true);
+
+    let ans = p.same(
+        "search",
+        &json!({"object_type": "item", "where": {"in": ["$key", ["req-3", "req-1", "req-3", "missing", "req-hidden", "req-retracted"]]}}),
+    );
+    assert_eq!(keys(&ans), ["req-1", "req-3"]);
+    assert_eq!(ans["result"]["basis"]["qualified"], true);
+
+    // Pagination over $key `in` filter.
+    let page1 = p.same(
+        "search",
+        &json!({"object_type": "item", "where": {"in": ["$key", ["req-1", "req-2", "req-3"]]}, "limit": 2}),
+    );
+    assert_eq!(keys(&page1), ["req-1", "req-2"]);
+    let cont = page1["result"]["continuation"].as_str().unwrap();
+    let page2 = p.same(
+        "search",
+        &json!({"object_type": "item", "where": {"in": ["$key", ["req-1", "req-2", "req-3"]]}, "limit": 2, "continuation": cont}),
+    );
+    assert_eq!(keys(&page2), ["req-3"]);
+    assert!(page2["result"]["continuation"].is_null());
+
+    // Compound `all` with $key second still narrows and evaluates cleanly.
+    let ans = p.same(
+        "search",
+        &json!({"object_type": "item", "where": {"all": [{"eq": ["code", "a"]}, {"in": ["$key", ["req-1", "req-2", "req-3"]]}]}}),
+    );
+    assert_eq!(keys(&ans), ["req-1", "req-3"]);
+    assert_eq!(ans["result"]["basis"]["qualified"], true);
+
+    // prefix, ne, range ordering on $key.
+    let ans = p.same(
+        "search",
+        &json!({"object_type": "item", "where": {"all": [{"prefix": ["$key", "req-"]}, {"ne": ["$key", "req-2"]}]}}),
+    );
+    assert_eq!(keys(&ans), ["req-1", "req-3", "req-link"]);
+
+    let ans = p.same(
+        "search",
+        &json!({"object_type": "item", "where": {"all": [{"ge": ["$key", "req-2"]}, {"lt": ["$key", "req-3"]}]}}),
+    );
+    assert_eq!(keys(&ans), ["req-2"]);
+
+    // Interface search with $key.
+    let ans = p.same(
+        "search",
+        &json!({"object_type": "thing", "where": {"eq": ["$key", "req-2"]}}),
+    );
+    let pairs: Vec<(&str, &str)> = ans["result"]["objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| {
+            (
+                o["id"]["object_type"].as_str().unwrap(),
+                o["id"]["native_key"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(pairs, [("item", "req-2"), ("part", "req-2")]);
+
+    // Non-string value on $key is wrong_value_type; unresolved on $key is undeclared_property.
+    let (bad_val, code) = p.one_core(
+        true,
+        "search",
+        &json!({"object_type": "item", "where": {"eq": ["$key", 123]}}),
+    );
+    assert_eq!(code, 2);
+    refused(&bad_val, "wrong_value_type", "/where");
+
+    let (bad_unres, code) = p.one_core(
+        true,
+        "search",
+        &json!({"object_type": "item", "where": {"unresolved": "$key"}}),
+    );
+    assert_eq!(code, 2);
+    refused(&bad_unres, "undeclared_property", "/where");
+
+    // around `from.where` with $key.
+    let around_ans = p.same(
+        "around",
+        &json!({"from": {"object_type": "item", "where": {"eq": ["$key", "req-link"]}}, "path": ["main"]}),
+    );
+    assert_eq!(keys(&around_ans), ["p-target"]);
+}

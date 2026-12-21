@@ -306,6 +306,25 @@ fn hot_jsonb_base(prefix: &str, property: &str) -> String {
     )
 }
 
+/// Shared static SQL expression for a `PropertyType::Ref(_)` property's
+/// `native_key` (`idx_ont_<type>_<prop>_nk`), qualifying `fields` / `hot_fields`
+/// with `prefix` (`""` in DDL indexes, `"hd."` in runtime queries). Uses static
+/// validated property literals (never parameterized `ARRAY[$P, 'value']`) so
+/// PostgreSQL 17 matches the `_nk` expression index byte-for-byte.
+pub(crate) fn ref_nk_expr(prefix: &str, property: &str, is_hot: bool) -> Result<String, Refusal> {
+    let property = checked(property)?;
+    if is_hot {
+        let inner = hot_jsonb_base(prefix, property);
+        Ok(format!(
+            "((({inner})) OPERATOR(pg_catalog.#>>) '{{native_key}}') COLLATE \"C\""
+        ))
+    } else {
+        Ok(format!(
+            "({prefix}fields #> '{{{property},value}}') #>> '{{native_key}}'"
+        ))
+    }
+}
+
 /// The unified view/index expression over `hot_fields` with canonical
 /// fallback to `fields` (Wave 10 Track A §1.2.C). Uses exact R12 typed
 /// wrappers (including `CAST(CAST(... AS boolean) AS integer)` so invalid
@@ -684,11 +703,7 @@ pub fn leaf_index_specs(
                 is_hot,
             });
             if matches!(def.ty, PropertyType::Ref(_)) {
-                let nk_expr = if is_hot {
-                    format!("(({expr}) OPERATOR(pg_catalog.#>>) '{{native_key}}') COLLATE \"C\"")
-                } else {
-                    format!("{expr} #>> '{{native_key}}'")
-                };
+                let nk_expr = ref_nk_expr("", property, is_hot)?;
                 let canonical_name = pg_ident(&format!("idx_ont_{name}_{property}_nk"));
                 let staged_hot_name = pg_ident(&format!("idx_ont_s1_{name}_{property}_nk"));
                 let staged_legacy_name = pg_ident(&format!("idx_ont_r0_{name}_{property}_nk"));

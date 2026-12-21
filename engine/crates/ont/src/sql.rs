@@ -1244,6 +1244,12 @@ impl SqlRead<'_> {
         row: &ObjectViewRow,
         now: u64,
     ) -> bool {
+        if condition.property == "$key" {
+            return condition
+                .values
+                .iter()
+                .any(|x| x.as_str() == Some(row.key.as_str()));
+        }
         let current = self.set.pin(&row.schema.domain) == Some(&row.schema);
         let exact = row.coverage == Coverage::Complete && current;
         let declared = |p: &String| ty.properties.contains_key(p);
@@ -1308,6 +1314,59 @@ impl SqlRead<'_> {
         };
         let mut out = Vec::new();
         if limit == 0 {
+            return Ok(out);
+        }
+        if let Some(c) = condition
+            && c.property == "$key"
+        {
+            let mut keys: Vec<&str> = c
+                .values
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|k| !k.is_empty() && after.is_none_or(|a| *k > a.native_key.as_str()))
+                .collect();
+            keys.sort_unstable();
+            keys.dedup();
+            for chunk in keys.chunks(ont_sql::HEADS_BY_KEYS_MAX) {
+                let pairs: Vec<(&str, &str)> = chunk.iter().map(|k| (ty, *k)).collect();
+                let found = snapshot.heads_by_keys(&pairs).map_err(store_refusal)?;
+                if found.len() != chunk.len() {
+                    return Err(store_failure());
+                }
+                for slot in found {
+                    let Some((head, row)) = slot.map_err(store_refusal)? else {
+                        continue;
+                    };
+                    if head.retracted || !scopes.iter().any(|s| s.matches(&head.scope)) {
+                        continue;
+                    }
+                    if let Some((ranges, used)) = narrow {
+                        let view_row = ObjectViewRow {
+                            key: head.key.clone(),
+                            scope: head.scope.clone(),
+                            fields: head.fields,
+                            coverage: row.coverage,
+                            fresh_until: row.fresh_until,
+                            schema: row.schema,
+                        };
+                        if self.excluded(ty_def, ranges, used, &view_row, now) {
+                            continue;
+                        }
+                    }
+                    out.push(HeadAccess {
+                        id: Id {
+                            object_type: ty.to_string(),
+                            namespace: schema.namespace.clone(),
+                            native_key: head.key,
+                        },
+                        scope: head.scope,
+                        retracted: false,
+                    });
+                    if out.len() == limit {
+                        return Ok(out);
+                    }
+                }
+            }
             return Ok(out);
         }
         if condition.is_none() && narrow.is_none() {
@@ -1406,9 +1465,67 @@ impl SqlRead<'_> {
             .iter()
             .all(|p| matches!(row.fields.get(p), Some(Knowledge::Value(_))) || nulls.contains(p));
         resolved
-            && ranges
-                .iter()
-                .any(|leaf| search::eval_null(leaf, &row.fields, &nulls) == search::Tri::False)
+            && ranges.iter().any(|leaf| {
+                search::eval_with_key(leaf, &row.fields, &nulls, Some(&row.key))
+                    == search::Tri::False
+            })
+    }
+    /// Build a [`ont_sql::CandidatePushdown`] ONLY when `cond` is an `Eq`/`In`
+    /// condition on an indexed `PropertyType::Ref(_)` property (which carries
+    /// an `_nk` index), `cond.used` has at most 4 declared properties, and the
+    /// filter contains no `unresolved` clause (`specs/ont/read-sql.md` R46).
+    fn build_candidate_pushdown(
+        &self,
+        schema: &Schema,
+        ty_def: &ObjectType,
+        cond: &CandidateCondition,
+        now: u64,
+    ) -> Option<ont_sql::CandidatePushdown> {
+        if cond.has_unresolved {
+            return None;
+        }
+        let prop_def = ty_def.properties.get(&cond.property)?;
+        if !matches!(prop_def.ty, ont_core::schema::PropertyType::Ref(_)) {
+            return None;
+        }
+        if !ont_core::schema::valid_name(&cond.property) {
+            return None;
+        }
+        let declared_used: Vec<String> = cond
+            .used
+            .iter()
+            .filter(|p| ty_def.properties.contains_key(*p))
+            .cloned()
+            .collect();
+        if declared_used.len() > 4 {
+            return None;
+        }
+        let other_used_props: Vec<String> = declared_used
+            .into_iter()
+            .filter(|p| p != &cond.property)
+            .collect();
+        if other_used_props
+            .iter()
+            .any(|p| !ont_core::schema::valid_name(p))
+        {
+            return None;
+        }
+        let current_schema_version = self.set.pin(&schema.domain)?.version;
+        let mut native_keys = Vec::with_capacity(cond.values.len());
+        for v in &cond.values {
+            let nk = v.get("native_key").and_then(Value::as_str)?;
+            native_keys.push(nk.to_string());
+        }
+        native_keys.sort();
+        native_keys.dedup();
+        Some(ont_sql::CandidatePushdown {
+            property: cond.property.clone(),
+            native_keys,
+            is_ref: true,
+            current_schema_version,
+            now_unix: now,
+            other_used_props,
+        })
     }
 }
 
@@ -1505,12 +1622,13 @@ impl AroundSource for SqlRead<'_> {
         let Some(cond) = condition else {
             return Ok(None);
         };
-        if !self.null_rule || limit == 0 {
+        if !self.null_rule || limit == 0 || cond.property == "$key" {
             return Ok(None);
         }
         let mut all_props = used.clone();
         all_props.insert(cond.property.clone());
         all_props.extend(cond.used.iter().cloned());
+        all_props.remove("$key");
         if all_props.is_empty() || all_props.len() > 16 {
             return Ok(None);
         }
@@ -1523,16 +1641,18 @@ impl AroundSource for SqlRead<'_> {
         let Some(ty_def) = schema.object_types.get(ty) else {
             return Err(store_failure());
         };
+        let pushdown = self.build_candidate_pushdown(schema, ty_def, cond, now);
         let props: Vec<&str> = all_props.iter().map(String::as_str).collect();
         let mut out = Vec::new();
         let mut cursor = after.map(|id| id.native_key.clone());
         loop {
             let Some(rows) = snapshot
-                .object_view_projected_page(ty, cursor.as_deref(), PAGE, &props)
+                .object_view_projected_page(ty, cursor.as_deref(), PAGE, &props, pushdown.as_ref())
                 .map_err(store_refusal)?
             else {
                 return Ok(None);
             };
+            let exhausted = rows.len() < PAGE;
             let Some(last) = rows.last() else {
                 return Ok(Some(out));
             };
@@ -1541,9 +1661,7 @@ impl AroundSource for SqlRead<'_> {
                 if !scopes.iter().any(|s| s.matches(&row.scope)) {
                     continue;
                 }
-                if let Some(c) = condition
-                    && !self.candidate(ty_def, c, &row, now)
-                {
+                if !self.candidate(ty_def, cond, &row, now) {
                     continue;
                 }
                 out.push(crate::around::ProjectedCandidate {
@@ -1563,6 +1681,9 @@ impl AroundSource for SqlRead<'_> {
                 if out.len() == limit {
                     return Ok(Some(out));
                 }
+            }
+            if exhausted {
+                return Ok(Some(out));
             }
         }
     }
@@ -1884,6 +2005,7 @@ fn file_linked(
         used: BTreeSet::new(),
         // linked already answers not linked when the backing field has no value.
         absent: false,
+        has_unresolved: false,
     };
     read.candidate_access(ty, Some(&condition), now, limit, after, scopes)
         .map_err(store_err)
@@ -2811,5 +2933,656 @@ mod tests {
                 assert_eq!(rows, 0, "{domain} {table}");
             }
         }
+    }
+
+    struct PushdownSpy {
+        rows: Vec<(Head, ont_sql::HistoryRow)>,
+        enable_pushdown_filter: bool,
+        seen_pushdowns: std::cell::RefCell<Vec<Option<ont_sql::CandidatePushdown>>>,
+        heads_by_keys_calls: std::cell::Cell<usize>,
+        forbid_scans: bool,
+    }
+
+    impl PushdownSpy {
+        fn view_row(head: &Head, row: &ont_sql::HistoryRow) -> ObjectViewRow {
+            ObjectViewRow {
+                key: head.key.clone(),
+                scope: head.scope.clone(),
+                fields: head.fields.clone(),
+                coverage: row.coverage.clone(),
+                fresh_until: row.fresh_until,
+                schema: row.schema.clone(),
+            }
+        }
+        /// Simulates the exact PG SQL superset predicate from `ont-pg/src/store.rs`.
+        fn pg_superset_matches(
+            head: &Head,
+            row: &ont_sql::HistoryRow,
+            pd: &ont_sql::CandidatePushdown,
+        ) -> bool {
+            let is_val = |p: &str| matches!(head.fields.get(p), Some(Knowledge::Value(_)));
+            let nk_matches = match head.fields.get(&pd.property) {
+                Some(Knowledge::Value(v)) => v
+                    .get("native_key")
+                    .and_then(Value::as_str)
+                    .is_some_and(|nk| pd.native_keys.iter().any(|k| k == nk)),
+                _ => false,
+            };
+            (nk_matches && is_val(&pd.property))
+                || row.coverage != Coverage::Complete
+                || row.schema.version != pd.current_schema_version
+                || row.fresh_until <= pd.now_unix
+                || !is_val(&pd.property)
+                || pd.other_used_props.iter().any(|p| !is_val(p))
+        }
+    }
+
+    impl DomainRead for PushdownSpy {
+        fn head(&self, object_type: &str, key: &str) -> Result<Option<Head>, ont_sql::Refusal> {
+            Ok(self
+                .rows
+                .iter()
+                .find(|(h, _)| h.object_type == object_type && h.key == key)
+                .map(|(h, _)| h.clone()))
+        }
+        fn history(
+            &self,
+            _object_type: &str,
+            _key: &str,
+        ) -> Result<Vec<ont_sql::HistoryRow>, ont_sql::Refusal> {
+            Ok(Vec::new())
+        }
+        fn head_row(&self, head: &Head) -> Result<ont_sql::HistoryRow, ont_sql::Refusal> {
+            self.rows
+                .iter()
+                .find(|(h, _)| h.sequence == head.sequence)
+                .map(|(_, r)| r.clone())
+                .ok_or_else(|| ont_sql::Refusal {
+                    code: "store_failure",
+                    violations: Vec::new(),
+                })
+        }
+        fn heads_by_keys(
+            &self,
+            keys: &[(&str, &str)],
+        ) -> Result<Vec<ont_sql::HeadWithRow>, ont_sql::Refusal> {
+            self.heads_by_keys_calls
+                .set(self.heads_by_keys_calls.get() + 1);
+            Ok(keys
+                .iter()
+                .map(|(ty, k)| {
+                    Ok(self
+                        .rows
+                        .iter()
+                        .find(|(h, _)| h.object_type == *ty && h.key == *k)
+                        .cloned())
+                })
+                .collect())
+        }
+        fn head_access(
+            &self,
+            object_type: &str,
+            key: &str,
+        ) -> Result<Option<ont_sql::HeadAccess>, ont_sql::Refusal> {
+            Ok(self
+                .rows
+                .iter()
+                .find(|(h, _)| h.object_type == object_type && h.key == key)
+                .map(|(h, _)| ont_sql::HeadAccess {
+                    key: h.key.clone(),
+                    scope: h.scope.clone(),
+                    retracted: h.retracted,
+                }))
+        }
+        fn scan_heads(
+            &self,
+            _object_type: &str,
+            _after_key: Option<&str>,
+            _limit: usize,
+        ) -> Result<Vec<ont_sql::HeadAccess>, ont_sql::Refusal> {
+            assert!(
+                !self.forbid_scans,
+                "scan_heads must not be called on $key fast-path"
+            );
+            Ok(Vec::new())
+        }
+        fn live_keys(
+            &self,
+            _object_type: &str,
+            _limit: usize,
+        ) -> Result<Vec<String>, ont_sql::Refusal> {
+            Ok(Vec::new())
+        }
+        fn object_view_page(
+            &self,
+            object_type: &str,
+            after_key: Option<&str>,
+            limit: usize,
+        ) -> Result<Vec<ObjectViewRow>, ont_sql::Refusal> {
+            assert!(
+                !self.forbid_scans,
+                "object_view_page must not be called on $key fast-path"
+            );
+            Ok(self
+                .rows
+                .iter()
+                .filter(|(h, _)| {
+                    h.object_type == object_type
+                        && !h.retracted
+                        && after_key.is_none_or(|a| h.key.as_str() > a)
+                })
+                .take(limit)
+                .map(|(h, r)| Self::view_row(h, r))
+                .collect())
+        }
+        fn object_view_projected_page(
+            &self,
+            object_type: &str,
+            after_key: Option<&str>,
+            limit: usize,
+            props: &[&str],
+            pushdown: Option<&ont_sql::CandidatePushdown>,
+        ) -> Result<Option<Vec<ObjectViewRow>>, ont_sql::Refusal> {
+            assert!(
+                !self.forbid_scans,
+                "object_view_projected_page must not be called on $key fast-path"
+            );
+            self.seen_pushdowns.borrow_mut().push(pushdown.cloned());
+            if !self.enable_pushdown_filter {
+                return Ok(None);
+            }
+            let out = self
+                .rows
+                .iter()
+                .filter(|(h, r)| {
+                    h.object_type == object_type
+                        && !h.retracted
+                        && after_key.is_none_or(|a| h.key.as_str() > a)
+                        && pushdown
+                            .filter(|pd| pd.is_ref)
+                            .is_none_or(|pd| Self::pg_superset_matches(h, r, pd))
+                })
+                .take(limit)
+                .map(|(h, r)| {
+                    let mut vr = Self::view_row(h, r);
+                    vr.fields.retain(|k, _| props.contains(&k.as_str()));
+                    vr
+                })
+                .collect();
+            Ok(Some(out))
+        }
+        fn latest_install_provenance(
+            &self,
+        ) -> Result<ont_sql::InstallProvenance, ont_sql::Refusal> {
+            Ok(ont_sql::InstallProvenance::default())
+        }
+        fn history_page(
+            &self,
+            _before_seq: Option<i64>,
+            _limit: usize,
+        ) -> Result<Vec<ont_sql::HistoryRow>, ont_sql::Refusal> {
+            Ok(Vec::new())
+        }
+        fn action_log_page(
+            &self,
+            _query: &ont_sql::ActionLogQuery,
+            _limit: usize,
+        ) -> Result<Vec<ont_sql::AppliedAction>, ont_sql::Refusal> {
+            Ok(Vec::new())
+        }
+        fn refused_actions_page(
+            &self,
+            _query: &ont_sql::RefusedActionsQuery,
+            _limit: usize,
+        ) -> Result<Vec<ont_sql::RefusedAction>, ont_sql::Refusal> {
+            Ok(Vec::new())
+        }
+        fn types_read(
+            &self,
+            _schema: &Schema,
+            _def: &FunctionDef,
+        ) -> Result<BTreeSet<String>, ont_sql::SelectRefusal> {
+            Ok(BTreeSet::new())
+        }
+        fn run_select(
+            &self,
+            _schema: &Schema,
+            _def: &FunctionDef,
+            _args: &BTreeMap<String, Value>,
+            _now: u64,
+        ) -> Result<ont_sql::SelectRows, ont_sql::SelectRefusal> {
+            Ok(ont_sql::SelectRows {
+                columns: Vec::new(),
+                rows: Vec::new(),
+            })
+        }
+        fn action_count(&self) -> Result<usize, ont_sql::Refusal> {
+            Ok(0)
+        }
+        fn find_action(
+            &self,
+            _action_id: &str,
+        ) -> Result<Option<ont_sql::LoggedAction>, ont_sql::Refusal> {
+            Ok(None)
+        }
+        fn last_applied_seq(&self) -> Result<Option<u64>, ont_sql::Refusal> {
+            Ok(None)
+        }
+    }
+
+    fn pushdown_test_set() -> SchemaSet {
+        let raw = serde_json::to_vec(&json!({
+            "format": "ontology-schema/v1",
+            "domain": "work",
+            "version": 2,
+            "namespace": {"instance": "test", "account": "root"},
+            "scope_keys": ["tenant"],
+            "object_types": {
+                "intent": {
+                    "owner": "ontology",
+                    "primary_key": {"from": "$action_id"},
+                    "properties": {"title": {"type": "string", "required": true}}
+                },
+                "request": {
+                    "owner": "ontology",
+                    "primary_key": {"from": "$action_id"},
+                    "properties": {
+                        "intent": {"type": {"ref": "intent"}, "required": false},
+                        "refs": {"type": {"array": {"ref": "intent"}}, "required": false},
+                        "status": {"type": "string", "required": true},
+                        "owner": {"type": "string", "required": false},
+                        "p3": {"type": "string", "required": false},
+                        "p4": {"type": "string", "required": false},
+                        "p5": {"type": "string", "required": false}
+                    }
+                }
+            },
+            "grants": [{
+                "principal": "agent",
+                "scope": {"tenant": "public"},
+                "read": ["intent", "request"],
+                "derive": [],
+                "actions": []
+            }]
+        }))
+        .unwrap();
+        let checked = ont_core::schema::Schema::check_bytes(&raw, &BTreeSet::new()).unwrap();
+        SchemaSet::new(vec![checked]).unwrap()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spy_row(
+        seq: i64,
+        key: &str,
+        tenant: &str,
+        coverage: Coverage,
+        fresh_until: u64,
+        schema: ont_core::schema::SchemaPin,
+        retracted: bool,
+        fields: BTreeMap<String, Knowledge>,
+    ) -> (Head, ont_sql::HistoryRow) {
+        let sc = Scope::Domain {
+            namespace: Namespace {
+                instance: "test".into(),
+                account: "root".into(),
+            },
+            domain: "work".into(),
+            keys: BTreeMap::from([("tenant".into(), tenant.into())]),
+        };
+        let head = Head {
+            object_type: "request".into(),
+            key: key.into(),
+            fields: fields.clone(),
+            revision: format!("r{seq}"),
+            sequence: seq,
+            scope: sc,
+            retracted,
+        };
+        let row = ont_sql::HistoryRow {
+            sequence: seq,
+            object_type: "request".into(),
+            key: key.into(),
+            revision: format!("r{seq}"),
+            source_revision: format!("s{seq}"),
+            observed_at: 10,
+            fresh_until,
+            change: Change::Initial,
+            supersedes: None,
+            coverage,
+            changes: fields.into_iter().map(|(k, v)| (k, Some(v))).collect(),
+            lineage: Lineage {
+                artifact_sha256: "a".repeat(64),
+                pointer: "/0".into(),
+            },
+            ingested_at: 20,
+            schema,
+        };
+        (head, row)
+    }
+
+    #[test]
+    fn pushdown_eligibility_and_differential_r6_equivalence() {
+        // spec: specs/ont/read-sql.md#R6
+        // spec: specs/ont/read-sql.md#R46
+        let set = pushdown_test_set();
+        let schema = set.schema("work").unwrap();
+        let cur_pin = set.pin("work").unwrap().clone();
+        let old_pin = ont_core::schema::SchemaPin {
+            domain: "work".into(),
+            version: 1,
+            sha256: "b".repeat(64),
+        };
+        let ref_id = |nk: &str| {
+            json!({
+                "object_type": "intent",
+                "namespace": {"instance": "test", "account": "root"},
+                "native_key": nk
+            })
+        };
+        let rows = vec![
+            spy_row(
+                1,
+                "k01_match",
+                "public",
+                Coverage::Complete,
+                5000,
+                cur_pin.clone(),
+                false,
+                BTreeMap::from([
+                    ("intent".into(), Knowledge::Value(ref_id("int-1"))),
+                    ("status".into(), Knowledge::Value(json!("open"))),
+                    ("owner".into(), Knowledge::Value(json!("alice"))),
+                ]),
+            ),
+            spy_row(
+                2,
+                "k02_other",
+                "public",
+                Coverage::Complete,
+                5000,
+                cur_pin.clone(),
+                false,
+                BTreeMap::from([
+                    ("intent".into(), Knowledge::Value(ref_id("int-2"))),
+                    ("status".into(), Knowledge::Value(json!("open"))),
+                    ("owner".into(), Knowledge::Value(json!("bob"))),
+                ]),
+            ),
+            spy_row(
+                3,
+                "k03_partial",
+                "public",
+                Coverage::Partial,
+                5000,
+                cur_pin.clone(),
+                false,
+                BTreeMap::from([
+                    ("intent".into(), Knowledge::Value(ref_id("int-2"))),
+                    ("status".into(), Knowledge::Value(json!("open"))),
+                ]),
+            ),
+            spy_row(
+                4,
+                "k04_stale",
+                "public",
+                Coverage::Complete,
+                900,
+                cur_pin.clone(),
+                false,
+                BTreeMap::from([
+                    ("intent".into(), Knowledge::Value(ref_id("int-2"))),
+                    ("status".into(), Knowledge::Value(json!("open"))),
+                ]),
+            ),
+            spy_row(
+                5,
+                "k05_old_pin",
+                "public",
+                Coverage::Complete,
+                5000,
+                old_pin,
+                false,
+                BTreeMap::from([
+                    ("intent".into(), Knowledge::Value(ref_id("int-2"))),
+                    ("status".into(), Knowledge::Value(json!("open"))),
+                ]),
+            ),
+            spy_row(
+                6,
+                "k06_missing_ref",
+                "public",
+                Coverage::Complete,
+                5000,
+                cur_pin.clone(),
+                false,
+                BTreeMap::from([
+                    ("intent".into(), Knowledge::Missing),
+                    ("status".into(), Knowledge::Value(json!("open"))),
+                ]),
+            ),
+            spy_row(
+                7,
+                "k07_unknown_status",
+                "public",
+                Coverage::Complete,
+                5000,
+                cur_pin.clone(),
+                false,
+                BTreeMap::from([
+                    ("intent".into(), Knowledge::Value(ref_id("int-2"))),
+                    ("status".into(), Knowledge::Unknown),
+                ]),
+            ),
+            spy_row(
+                8,
+                "k08_r11_null_owner",
+                "public",
+                Coverage::Complete,
+                5000,
+                cur_pin.clone(),
+                false,
+                BTreeMap::from([
+                    ("intent".into(), Knowledge::Value(ref_id("int-2"))),
+                    ("status".into(), Knowledge::Value(json!("open"))),
+                ]),
+            ),
+            spy_row(
+                9,
+                "k09_hidden",
+                "private",
+                Coverage::Complete,
+                5000,
+                cur_pin.clone(),
+                false,
+                BTreeMap::from([
+                    ("intent".into(), Knowledge::Value(ref_id("int-1"))),
+                    ("status".into(), Knowledge::Value(json!("open"))),
+                ]),
+            ),
+            spy_row(
+                10,
+                "k10_retracted",
+                "public",
+                Coverage::Complete,
+                5000,
+                cur_pin.clone(),
+                true,
+                BTreeMap::new(),
+            ),
+        ];
+
+        let run_diff = |filter: Filter, expect_pushdown: bool| {
+            let ctx = Context::new(PathBuf::new(), 1000);
+            let principal = crate::principal::Principal::bind(&set).unwrap();
+            let req = SearchRequest {
+                op: None,
+                object_type: "request".into(),
+                filter: Some(filter),
+                limit: Some(50),
+                continuation: None,
+            };
+            let legacy_spy = PushdownSpy {
+                rows: rows.clone(),
+                enable_pushdown_filter: false,
+                seen_pushdowns: std::cell::RefCell::new(Vec::new()),
+                heads_by_keys_calls: std::cell::Cell::new(0),
+                forbid_scans: false,
+            };
+            let pushed_spy = PushdownSpy {
+                rows: rows.clone(),
+                enable_pushdown_filter: true,
+                seen_pushdowns: std::cell::RefCell::new(Vec::new()),
+                heads_by_keys_calls: std::cell::Cell::new(0),
+                forbid_scans: false,
+            };
+            let legacy_rd = SqlRead {
+                set: &set,
+                source: Some((&legacy_spy, schema)),
+                null_rule: true,
+                window: 100,
+            };
+            let pushed_rd = SqlRead {
+                set: &set,
+                source: Some((&pushed_spy, schema)),
+                null_rule: true,
+                window: 100,
+            };
+            let a_legacy =
+                search::read_search(&ctx, &req, 50, SCAN_LIMIT, &legacy_rd, &principal).unwrap();
+            let a_pushed =
+                search::read_search(&ctx, &req, 50, SCAN_LIMIT, &pushed_rd, &principal).unwrap();
+            let (Answer::Enveloped { result: rl, .. }, Answer::Enveloped { result: rp, .. }) =
+                (a_legacy, a_pushed)
+            else {
+                panic!("expected enveloped answers");
+            };
+            assert_eq!(rp, rl, "differential R6 mismatch for {:?}", req.filter);
+            let seen = pushed_spy.seen_pushdowns.borrow();
+            assert!(!seen.is_empty());
+            assert_eq!(
+                seen[0].is_some(),
+                expect_pushdown,
+                "pushdown eligibility mismatch for {:?}: {:?}",
+                req.filter,
+                seen[0]
+            );
+        };
+
+        // Eligible: Eq on Ref, In on Ref, compound All with <= 4 declared props and no unresolved.
+        run_diff(Filter::Eq("intent".into(), ref_id("int-1")), true);
+        run_diff(
+            Filter::In("intent".into(), vec![ref_id("int-1"), ref_id("int-9")]),
+            true,
+        );
+        run_diff(
+            Filter::All(vec![
+                Filter::Eq("intent".into(), ref_id("int-1")),
+                Filter::Eq("status".into(), json!("open")),
+                Filter::Eq("owner".into(), json!("alice")),
+                Filter::Ne("p3".into(), json!("x")),
+            ]),
+            true,
+        );
+
+        // Ineligible: >4 declared props, unresolved clause (direct or nested), scalar Eq, array-of-ref Eq.
+        run_diff(
+            Filter::All(vec![
+                Filter::Eq("intent".into(), ref_id("int-1")),
+                Filter::Eq("status".into(), json!("open")),
+                Filter::Eq("owner".into(), json!("alice")),
+                Filter::Eq("p3".into(), json!("a")),
+                Filter::Eq("p4".into(), json!("b")),
+            ]),
+            false,
+        );
+        run_diff(
+            Filter::All(vec![
+                Filter::Eq("intent".into(), ref_id("int-1")),
+                Filter::NoneOf(vec![Filter::Unresolved("owner".into())]),
+            ]),
+            false,
+        );
+        run_diff(Filter::Eq("status".into(), json!("open")), false);
+        run_diff(Filter::Eq("refs".into(), json!([ref_id("int-1")])), false);
+    }
+
+    #[test]
+    fn dollar_key_uses_heads_by_keys_fast_path() {
+        // spec: specs/ont/read-sql.md#R47
+        let set = pushdown_test_set();
+        let schema = set.schema("work").unwrap();
+        let pin = set.pin("work").unwrap().clone();
+        let rows = vec![
+            spy_row(
+                1,
+                "k1",
+                "public",
+                Coverage::Complete,
+                5000,
+                pin.clone(),
+                false,
+                BTreeMap::from([("status".into(), Knowledge::Value(json!("open")))]),
+            ),
+            spy_row(
+                2,
+                "k2",
+                "public",
+                Coverage::Complete,
+                5000,
+                pin.clone(),
+                false,
+                BTreeMap::from([("status".into(), Knowledge::Value(json!("closed")))]),
+            ),
+            spy_row(
+                3,
+                "k3",
+                "public",
+                Coverage::Complete,
+                5000,
+                pin,
+                false,
+                BTreeMap::from([("status".into(), Knowledge::Value(json!("open")))]),
+            ),
+        ];
+        let spy = PushdownSpy {
+            rows,
+            enable_pushdown_filter: true,
+            seen_pushdowns: std::cell::RefCell::new(Vec::new()),
+            heads_by_keys_calls: std::cell::Cell::new(0),
+            forbid_scans: true,
+        };
+        let rd = SqlRead {
+            set: &set,
+            source: Some((&spy, schema)),
+            null_rule: true,
+            window: 100,
+        };
+        let ctx = Context::new(PathBuf::new(), 1000);
+        let principal = crate::principal::Principal::bind(&set).unwrap();
+
+        let req = SearchRequest {
+            op: None,
+            object_type: "request".into(),
+            filter: Some(Filter::All(vec![
+                Filter::Eq("status".into(), json!("open")),
+                Filter::In("$key".into(), vec![json!("k3"), json!("k1"), json!("k2")]),
+            ])),
+            limit: Some(10),
+            continuation: None,
+        };
+        let Answer::Enveloped { result, .. } =
+            search::read_search(&ctx, &req, 10, SCAN_LIMIT, &rd, &principal).unwrap()
+        else {
+            panic!("expected enveloped answer");
+        };
+        assert!(spy.heads_by_keys_calls.get() >= 1);
+        let got: Vec<&str> = result["objects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["id"]["native_key"].as_str().unwrap())
+            .collect();
+        assert_eq!(got, ["k1", "k3"]);
+        assert_eq!(result["basis"]["qualified"], json!(true));
     }
 }

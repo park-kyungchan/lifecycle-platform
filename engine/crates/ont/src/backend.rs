@@ -367,9 +367,10 @@ macro_rules! delegate_reads {
             after_key: Option<&str>,
             limit: usize,
             props: &[&str],
+            pushdown: Option<&ont_sql::CandidatePushdown>,
         ) -> Result<Option<Vec<ObjectViewRow>>, ont_sql::Refusal> {
             self.read()
-                .object_view_projected_page(object_type, after_key, limit, props)
+                .object_view_projected_page(object_type, after_key, limit, props, pushdown)
         }
         fn latest_install_provenance(&self) -> Result<InstallProvenance, ont_sql::Refusal> {
             self.read().latest_install_provenance()

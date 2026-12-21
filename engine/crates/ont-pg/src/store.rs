@@ -4,7 +4,10 @@
 //! `DomainWrite` and `DomainRead`, over the tables, views and functions of
 //! `ddl` in one PostgreSQL schema a domain, with the codes of the SQLite
 //! backend.
-use crate::ddl::{DdlMode, HOT_PACK_VERSION, ddl_digest, install_ddl_with_mode, pg_ident, quoted};
+use crate::ddl::{
+    DdlMode, DdlState, HOT_PACK_VERSION, ddl_digest, install_ddl_with_mode, pg_ident, quoted,
+    ref_nk_expr,
+};
 use crate::ddl_ops::{
     guard_schema_install, restore_preserved_grants_sql, snapshot_preserved_grants,
 };
@@ -20,15 +23,15 @@ use ont_core::schema::{
 };
 use ont_core::{Change, Id, Knowledge, Observation, Scope};
 use ont_sql::{
-    ActionLogQuery, ActionRow, AppliedAction, DomainRead, DomainWrite, Edit, FnCall,
-    HEADS_BY_KEYS_MAX, Head, HeadAccess, HeadWithRow, HistoryRow, Install, InstallProvenance,
-    LoggedAction, MAX_LOGGED_ANSWER_BYTES, MAX_SELECT_ROWS, ObjectViewRow, Plan, Planned, Refusal,
-    RefusedAction, RefusedActionsQuery, SelectRefusal, SelectRows, SqlCell, StoreBackend, fold,
-    plan_non_breaking,
+    ActionLogQuery, ActionRow, AppliedAction, CandidatePushdown, DomainRead, DomainWrite, Edit,
+    FnCall, HEADS_BY_KEYS_MAX, Head, HeadAccess, HeadWithRow, HistoryRow, Install,
+    InstallProvenance, LoggedAction, MAX_LOGGED_ANSWER_BYTES, MAX_SELECT_ROWS, ObjectViewRow, Plan,
+    Planned, Refusal, RefusedAction, RefusedActionsQuery, SelectRefusal, SelectRows, SqlCell,
+    StoreBackend, fold, plan_non_breaking,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
@@ -1240,6 +1243,7 @@ struct SelectMemo {
     pin: Option<SchemaPin>,
     object_types: BTreeSet<String>,
     cache: RefCell<SelectCache>,
+    hot_fields_active: Cell<Option<bool>>,
 }
 
 /// A read snapshot of one domain: its own connection inside one
@@ -1302,6 +1306,7 @@ impl PgSnapshot {
                 pin: pin.cloned(),
                 object_types,
                 cache: RefCell::new(SelectCache::default()),
+                hot_fields_active: Cell::new(None),
             }),
             select_timeout_ms: config.select_timeout_ms,
         };
@@ -1324,6 +1329,7 @@ impl PgSnapshot {
             pin: self.memo.pin.as_ref(),
             known_types: KnownTypes::Set(&self.memo.object_types),
             select_cache: &self.memo.cache,
+            hot_fields_active: &self.memo.hot_fields_active,
             select_timeout_ms: self.select_timeout_ms,
         }
     }
@@ -1341,6 +1347,7 @@ pub struct PgWrite<'a> {
     schema: &'a Schema,
     pin: &'a SchemaPin,
     select_cache: RefCell<SelectCache>,
+    hot_fields_active: Cell<Option<bool>>,
     select_timeout_ms: u64,
     step: bool,
 }
@@ -1378,6 +1385,7 @@ struct Reader<'a> {
     pin: Option<&'a SchemaPin>,
     known_types: KnownTypes<'a>,
     select_cache: &'a RefCell<SelectCache>,
+    hot_fields_active: &'a Cell<Option<bool>>,
     select_timeout_ms: u64,
 }
 
@@ -1704,12 +1712,34 @@ impl Reader<'_> {
             .collect()
     }
 
+    fn is_hot_fields_active(&self) -> Result<bool, Refusal> {
+        if let Some(active) = self.hot_fields_active.get() {
+            return Ok(active);
+        }
+        let rows = self.q(
+            "SELECT pg_catalog.obj_description(n.oid, 'pg_namespace') \
+             FROM pg_catalog.pg_namespace n WHERE n.nspname = $1",
+            &[PgParam::text(self.pg_schema)],
+        )?;
+        let active = rows
+            .rows
+            .first()
+            .and_then(|r| r.get(0))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(DdlState::parse_comment)
+            .is_some_and(|st| st.phase == "active");
+        self.hot_fields_active.set(Some(active));
+        Ok(active)
+    }
+
     fn object_view_projected_page(
         &self,
         object_type: &str,
         after_key: Option<&str>,
         limit: usize,
         props: &[&str],
+        pushdown: Option<&CandidatePushdown>,
     ) -> Result<Option<Vec<ObjectViewRow>>, Refusal> {
         if !valid_name(object_type) || !self.known_types.contains(object_type) {
             return Err(failure());
@@ -1719,20 +1749,54 @@ impl Reader<'_> {
         }
         let s = self.s;
         let part = quoted(&pg_ident(&format!("heads_t_{object_type}")));
-        let mut params = Vec::with_capacity(props.len() + 3);
+        let mut params = Vec::with_capacity(props.len() + 6);
         params.push(PgParam::text(object_type));
         let mut projections = String::new();
         for p in props {
             params.push(PgParam::text(*p));
             projections.push_str(&format!(", (hd.fields -> ${})::text", params.len()));
         }
-        let head = format!(
+        let mut head = format!(
             "SELECT hd.key, hd.scope, hi.coverage, hi.fresh_until, hi.schema_version, si.sha256{projections} \
              FROM {s}.{part} hd \
              JOIN {s}.history hi ON hi.sequence=hd.sequence \
              JOIN {s}.schema_installs si ON si.version=hi.schema_version \
              WHERE hd.type=$1 AND NOT hd.retracted"
         );
+        if let Some(pd) = pushdown
+            && pd.is_ref
+        {
+            if !valid_name(&pd.property)
+                || pd.other_used_props.len() > 4
+                || pd.other_used_props.iter().any(|p| !valid_name(p))
+            {
+                return Err(failure());
+            }
+            let is_hot = self.is_hot_fields_active()?;
+            let nk_expr = ref_nk_expr("hd.", &pd.property, is_hot)?;
+            let ref_kind = format!("(hd.fields #>> '{{{prop},kind}}')", prop = pd.property);
+            params.push(PgParam::text_array(&pd.native_keys));
+            let keys_idx = params.len();
+            params.push(PgParam::int8(to_i64(pd.current_schema_version)?));
+            let ver_idx = params.len();
+            params.push(PgParam::int8(to_i64(pd.now_unix)?));
+            let now_idx = params.len();
+            head.push_str(&format!(
+                " AND (((({nk_expr}) = ANY(${keys_idx}::text[])) AND ({ref_kind} = 'value')) \
+                 OR hi.coverage <> 'complete' \
+                 OR hi.schema_version <> ${ver_idx} \
+                 OR hi.fresh_until <= ${now_idx} \
+                 OR {ref_kind} IS DISTINCT FROM 'value'"
+            ));
+            for other in &pd.other_used_props {
+                if other != &pd.property {
+                    head.push_str(&format!(
+                        " OR (hd.fields #>> '{{{other},kind}}') IS DISTINCT FROM 'value'"
+                    ));
+                }
+            }
+            head.push(')');
+        }
         let sql = match after_key {
             Some(after) => {
                 params.push(PgParam::text(after));
@@ -2226,9 +2290,10 @@ macro_rules! domain_read_methods {
             after_key: Option<&str>,
             limit: usize,
             props: &[&str],
+            pushdown: Option<&CandidatePushdown>,
         ) -> Result<Option<Vec<ObjectViewRow>>, Refusal> {
             self.rd()
-                .object_view_projected_page(object_type, after_key, limit, props)
+                .object_view_projected_page(object_type, after_key, limit, props, pushdown)
         }
         fn latest_install_provenance(&self) -> Result<InstallProvenance, Refusal> {
             self.rd().latest_install_provenance()
@@ -2369,6 +2434,7 @@ impl<'a> PgWrite<'a> {
             schema,
             pin,
             select_cache: RefCell::new(SelectCache::default()),
+            hot_fields_active: Cell::new(None),
             select_timeout_ms: config.select_timeout_ms,
             step: false,
         })
@@ -2383,6 +2449,7 @@ impl<'a> PgWrite<'a> {
             pin: Some(self.pin),
             known_types: KnownTypes::Map(&self.schema.object_types),
             select_cache: &self.select_cache,
+            hot_fields_active: &self.hot_fields_active,
             select_timeout_ms: self.select_timeout_ms,
         }
     }
@@ -2902,5 +2969,53 @@ mod tests {
     fn pg_snapshot_stays_compact_for_backend_enum() {
         let size = std::mem::size_of::<PgSnapshot>();
         assert!(size <= 240, "PgSnapshot grew to {size} bytes");
+    }
+
+    // spec: specs/ont/read-sql.md#R46
+    #[test]
+    fn ref_nk_expr_matches_ddl_hot_and_legacy_byte_for_byte() {
+        let schema = Schema::parse(
+            br#"{
+                "format": "ontology-schema/v1",
+                "domain": "desk",
+                "version": 1,
+                "namespace": {"instance": "test", "account": "root"},
+                "object_types": {
+                    "intent": {
+                        "owner": "ontology",
+                        "primary_key": {"from": "$action_id"},
+                        "properties": {"title": {"type": "string", "required": true}}
+                    },
+                    "request": {
+                        "owner": "ontology",
+                        "primary_key": {"from": "$action_id"},
+                        "properties": {"intent": {"type": {"ref": "intent"}, "required": false}}
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        for is_hot in [false, true] {
+            let specs = crate::ddl::leaf_index_specs(&schema, "desk", is_hot).unwrap();
+            let nk = specs
+                .iter()
+                .find(|s| s.canonical_name == "idx_ont_request_intent_nk")
+                .expect("expected _nk index spec");
+            assert_eq!(ref_nk_expr("", "intent", is_hot).unwrap(), nk.expr);
+            let qualified = ref_nk_expr("hd.", "intent", is_hot).unwrap();
+            assert!(!qualified.contains("ARRAY[$"));
+            if is_hot {
+                assert!(qualified.contains("hd.hot_fields"));
+                assert!(qualified.contains("hd.fields"));
+                assert!(qualified.contains("ARRAY['intent', 'value']"));
+                assert!(qualified.ends_with("COLLATE \"C\""));
+            } else {
+                assert_eq!(
+                    qualified,
+                    "(hd.fields #> '{intent,value}') #>> '{native_key}'"
+                );
+            }
+        }
+        assert!(ref_nk_expr("hd.", "bad;name", false).is_err());
     }
 }
