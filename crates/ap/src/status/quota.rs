@@ -819,7 +819,7 @@ fn is_review_role(role: &str) -> bool {
     role == "reviewer"
 }
 
-fn tier_for<'a>(
+pub(crate) fn tier_for<'a>(
     cfg: &'a QuotaRouting,
     role: &str,
     runtime: &str,
@@ -972,49 +972,23 @@ pub(crate) fn route_measured_healthy(
 }
 
 /// Resolve eligible configured `(runtime, account)` pairs for standalone `ap review start` of `model`
-/// from `quota_routing.tiers` (reviewer-applicable tiers first, then remaining tiers), `policy.accounts`
-/// (`<runtime>/<model>` keys), and `policy.reviews` (when `reviews.model == model`), using R6's
-/// `<runtime>/reviewer`, `<runtime>/<model>`, `<runtime>` precedence.
+/// strictly from reviewer-applicable tiers (`reviewer_tiers(cfg)`: `review_large` else `large`,
+/// `review_medium` else `medium`), mapping each matching runtime to accounts via R6's
+/// `<runtime>/reviewer`, `<runtime>/<model>`, `<runtime>` precedence. A model absent from
+/// `reviewer_tiers(cfg)` returns empty pairs so standalone review fails closed.
 pub(crate) fn review_model_accounts(
     policy: &Value,
     cfg: &QuotaRouting,
     model: &str,
 ) -> Vec<(String, String)> {
     let mut runtimes: Vec<String> = Vec::new();
-    let push_rt = |runtimes: &mut Vec<String>, rt: &str| {
-        if matches!(rt, "claude" | "agy" | "codex") && !runtimes.iter().any(|r| r == rt) {
-            runtimes.push(rt.to_owned());
-        }
-    };
     for c in reviewer_tiers(cfg) {
-        if c.model == model {
-            push_rt(&mut runtimes, &c.runtime);
+        if c.model == model
+            && matches!(c.runtime.as_str(), "claude" | "agy" | "codex")
+            && !runtimes.iter().any(|r| r == &c.runtime)
+        {
+            runtimes.push(c.runtime.clone());
         }
-    }
-    if runtimes.is_empty() {
-        for list in cfg.tiers.values() {
-            for c in list {
-                if c.model == model {
-                    push_rt(&mut runtimes, &c.runtime);
-                }
-            }
-        }
-    }
-    if let Some(accounts_obj) = policy.get("accounts").and_then(Value::as_object) {
-        for key in accounts_obj.keys() {
-            if let Some((rt, suffix)) = key.split_once('/')
-                && suffix == model
-            {
-                push_rt(&mut runtimes, rt);
-            }
-        }
-    }
-    if policy.pointer("/reviews/model").and_then(Value::as_str) == Some(model) {
-        let rt = policy
-            .pointer("/reviews/runtime")
-            .and_then(Value::as_str)
-            .unwrap_or("claude");
-        push_rt(&mut runtimes, rt);
     }
     let mut pairs: Vec<(String, String)> = Vec::new();
     for rt in runtimes {

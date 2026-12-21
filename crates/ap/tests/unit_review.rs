@@ -6819,4 +6819,247 @@ fn cross_family_page_resume_reselects_healthy_or_fails_closed() {
     setup(&mut f, None, Some(0.95));
     let refused = f.refusal(&resume(&f, &first["review"]));
     assert_eq!(refused.code, "cross_family_unavailable", "{refused:?}");
+
+    // 5. Resumed model outside reviewer tiers (`tier_for == None`, e.g. `haiku`) drops resume
+    // even when its account is healthy and cross-family: re-selects a valid reviewer-tier model
+    // when available, or fails closed `cross_family_unavailable` when the fresh request is also
+    // outside reviewer tiers.
+    let mut f = F::new();
+    setup(&mut f, Some(0.30), Some(0.45));
+    let first = first_look(&mut f, "repair");
+    let first_report = first["report"].as_str().unwrap();
+    let rec_path = format!("{first_report}.run.json");
+    let mut rec = record(first_report);
+    rec["model"] = json!("haiku");
+    std::fs::write(&rec_path, rec.to_string()).unwrap();
+    let policy_path = f.t.join("policy.json");
+    let mut policy: Value = serde_json::from_slice(&std::fs::read(&policy_path).unwrap()).unwrap();
+    policy["models"]["allowed"] = json!(["opus", "gpt-6.2-sol", "gemini-helium-high", "haiku"]);
+    policy["reviews"]["models"] = json!(["opus", "gpt-6.2-sol", "gemini-helium-high", "haiku"]);
+    policy["accounts"]["claude/haiku"] = json!([f.p("a1")]);
+    std::fs::write(&policy_path, policy.to_string()).unwrap();
+    f.tick(5);
+    f.amend("u1");
+    f.tick(5);
+    // 5a. Static reviews.model is still `opus` (in `review_large`, healthy): drops `haiku` resume
+    // and starts a fresh `opus` session.
+    let (second, status) = f.ok(&resume(&f, &first["review"]));
+    assert_eq!(status, 0, "{second}");
+    assert_ne!(second["session"], first["session"], "{second}");
+    let look = f.get("review", second["review"].as_str().unwrap());
+    let stage = record(look["report"].as_str().unwrap());
+    assert_eq!(stage["model"], "opus", "{stage}");
+    // 5b. When the fresh request also asks for `haiku` (`tier_for == None`): fails closed.
+    let mut policy: Value = serde_json::from_slice(&std::fs::read(&policy_path).unwrap()).unwrap();
+    policy["reviews"]["model"] = json!("haiku");
+    std::fs::write(&policy_path, policy.to_string()).unwrap();
+    f.tick(5);
+    f.amend("u1");
+    f.tick(5);
+    let actions = f.actions();
+    let launches = f.launches;
+    let refused = f.refusal(&resume(&f, &first["review"]));
+    assert_eq!(refused.code, "cross_family_unavailable", "{refused:?}");
+    assert_eq!(refused.detail["reason"], "tier_unavailable", "{refused:?}");
+    assert_eq!(f.actions(), actions);
+    assert_eq!(f.launches, launches);
+}
+
+// spec: specs/ap/policy.md#R22
+// spec: specs/ap/unit-review.md#R8
+#[test]
+fn cross_family_page_look_without_writer_record_enforces_policy_writer_family() {
+    let configure = |f: &mut F, writer: Option<Value>, static_model: &str, tiers: Value| {
+        // Deliberately create NO `<n>.amend.json.run.json` writer record (e.g. Lead-written page).
+        let path = f.t.join("policy.json");
+        let mut policy: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        policy["models"]["allowed"] = json!(["opus", "gpt-6.2-sol", "gemini-helium-high"]);
+        policy["accounts"] = json!({
+            "claude/gemini-helium-high": [f.p("a1")],
+            "claude/opus": [f.p("a2")],
+            "agy/gemini-helium-high": [f.p("ag")]
+        });
+        policy["reviews"]["runtime"] = json!("claude");
+        policy["reviews"]["model"] = json!(static_model);
+        policy["reviews"]["effort"] = json!("high");
+        policy["reviews"]["account"] = json!(f.p("a1"));
+        policy["reviews"]["models"] = json!(["opus", "gpt-6.2-sol", "gemini-helium-high"]);
+        match writer {
+            Some(w) => policy["writer"] = w,
+            None => {
+                policy.as_object_mut().unwrap().remove("writer");
+            }
+        }
+        policy["routing"] = json!({
+            "cross_family": true,
+            "order": [["agy", "gemini-helium-high"], ["claude", "opus"]],
+            "large_lines": 500,
+            "map": {
+                "default": {
+                    "small": {"implementer": ["agy", "gemini-helium-high"], "verifier": ["claude", "opus"]},
+                    "large": {"implementer": ["agy", "gemini-helium-high"], "verifier": ["claude", "opus"]}
+                }
+            },
+            "bar": {"rate": 0.34, "window_days": 14, "min_merged": 5}
+        });
+        f.objects.get_mut(&k("unit", "u1")).unwrap()["implementer"] = json!({
+            "runtime": "agy",
+            "model": "gemini-helium-high",
+            "effort": "high"
+        });
+        f.objects.get_mut(&k("unit", "u1")).unwrap()["verifier"] = json!({
+            "runtime": "claude",
+            "model": "opus",
+            "effort": "high"
+        });
+        policy["quota_routing"] = json!({
+            "min_remaining_percent": 15,
+            "tiers": tiers
+        });
+        std::fs::write(path, policy.to_string()).unwrap();
+        let at = stamp(f.clock);
+        for (acct, used) in [("a1", 0.30), ("a2", 0.35)] {
+            f.put(
+                "run",
+                acct,
+                json!({
+                    "runtime": "claude",
+                    "account": acct,
+                    "started_at": at,
+                    "ended_at": at,
+                    "limit": json!({"window": "five_hour", "utilization": used}).to_string()
+                }),
+            );
+        }
+    };
+
+    // 1. No `.amend.json.run.json` record, `policy.writer.model` is google (`gemini-helium-medium`)
+    // on runtime `agy`: static reviewer `claude/gemini-helium-high` (different runtime from `agy`,
+    // SAME family `google`) MUST be avoided via `policy.writer.model` fallback family, selecting
+    // cross-family `claude/opus` instead.
+    let mut f = F::new();
+    let pages = f.p("pages");
+    configure(
+        &mut f,
+        Some(json!({
+            "runtime": "agy",
+            "model": "gemini-helium-medium",
+            "effort": "medium",
+            "directory": pages
+        })),
+        "gemini-helium-high",
+        json!({
+            "review_large": [
+                {"runtime": "claude", "model": "gemini-helium-high", "effort": "high"},
+                {"runtime": "claude", "model": "opus", "effort": "high"}
+            ]
+        }),
+    );
+    let first = first_look(&mut f, "repair");
+    let first_stage = record(first["report"].as_str().unwrap());
+    assert_eq!(first_stage["model"], "opus", "{first_stage}");
+    assert_eq!(first_stage["account"], f.p("a2"), "{first_stage}");
+
+    // 2. Resuming that healthy cross-family `opus` look with NO writer record still has
+    // `avoid.family == Some("google")` and resumes cleanly.
+    f.tick(5);
+    f.amend("u1");
+    f.tick(5);
+    let (resumed, status) = f.ok(&resume(&f, &first["review"]));
+    assert_eq!(status, 0, "{resumed}");
+    assert_eq!(resumed["session"], first["session"], "{resumed}");
+
+    // 2b. Rewriting the resumed record to same-family `claude/gemini-helium-high` (different
+    // runtime from `agy`, same family `google`) with NO writer record drops resume and re-selects
+    // fresh cross-family `opus`.
+    let first_report = first["report"].as_str().unwrap();
+    let rec_path = format!("{first_report}.run.json");
+    let mut rec = record(first_report);
+    rec["model"] = json!("gemini-helium-high");
+    rec["account"] = json!(f.p("a1"));
+    std::fs::write(&rec_path, rec.to_string()).unwrap();
+    f.tick(5);
+    f.amend("u1");
+    f.tick(5);
+    let (reselected, status) = f.ok(&resume(&f, &first["review"]));
+    assert_eq!(status, 0, "{reselected}");
+    assert_ne!(reselected["session"], first["session"], "{reselected}");
+    let reselected_stage = record(reselected["report"].as_str().unwrap());
+    assert_eq!(reselected_stage["model"], "opus", "{reselected_stage}");
+
+    // 3. When ONLY a same-family candidate (`claude/gemini-helium-high`, different runtime from
+    // `agy`) is in `review_large` and no `.amend.json.run.json` exists, fresh look fails closed.
+    let mut f = F::new();
+    let pages = f.p("pages");
+    configure(
+        &mut f,
+        Some(json!({
+            "runtime": "agy",
+            "model": "gemini-helium-medium",
+            "effort": "medium",
+            "directory": pages
+        })),
+        "gemini-helium-high",
+        json!({
+            "review_large": [
+                {"runtime": "claude", "model": "gemini-helium-high", "effort": "high"}
+            ]
+        }),
+    );
+    let actions = f.actions();
+    let launches = f.launches;
+    let refused = f.refusal(&f.req("unit", "u1"));
+    assert_eq!(refused.code, "cross_family_unavailable", "{refused:?}");
+    assert_eq!(f.actions(), actions);
+    assert_eq!(f.launches, launches);
+
+    // 4. When `policy.writer` is present with missing or unknown `writer.model` family and no
+    // `.amend.json.run.json` exists, fail closed with `cross_family_unavailable`
+    // (`reason: "author_family_unknown"`).
+    for bad_writer in [
+        json!({"runtime": "agy", "directory": "/tmp/pages-missing-model"}),
+        json!({"runtime": "agy", "model": "custom-unknown-model", "directory": "/tmp/pages-unknown-model"}),
+    ] {
+        let mut f = F::new();
+        configure(
+            &mut f,
+            Some(bad_writer),
+            "opus",
+            json!({
+                "review_large": [
+                    {"runtime": "claude", "model": "opus", "effort": "high"}
+                ]
+            }),
+        );
+        let actions = f.actions();
+        let launches = f.launches;
+        let refused = f.refusal(&f.req("unit", "u1"));
+        assert_eq!(refused.code, "cross_family_unavailable", "{refused:?}");
+        assert_eq!(
+            refused.detail["reason"], "author_family_unknown",
+            "{refused:?}"
+        );
+        assert_eq!(f.actions(), actions);
+        assert_eq!(f.launches, launches);
+    }
+
+    // 5. When `policy.writer` is absent altogether, fallback writer family is `anthropic` (and
+    // runtime `claude`), so `claude/opus` fails closed when no non-anthropic candidate is healthy.
+    let mut f = F::new();
+    configure(
+        &mut f,
+        None,
+        "opus",
+        json!({
+            "review_large": [
+                {"runtime": "claude", "model": "opus", "effort": "high"}
+            ]
+        }),
+    );
+    let refused = f.refusal(&f.req("unit", "u1"));
+    assert_eq!(refused.code, "cross_family_unavailable", "{refused:?}");
+    assert_ne!(
+        refused.detail["reason"], "author_family_unknown",
+        "{refused:?}"
+    );
 }

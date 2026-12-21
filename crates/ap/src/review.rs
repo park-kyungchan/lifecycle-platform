@@ -1139,10 +1139,11 @@ fn names_unit(r: &Value) -> bool {
 /// The admission of a start of a pull request without a unit (`specs/ap/review.md` R6): whether the review records
 /// `same_family_admitted` `true`. With `routing.cross_family` true (for non-carry, non-dependabot PR reviews without
 /// a unit), both `author_family` and `family_of(model)` must be known and unequal (else `invalid_input`,
-/// `cross_family_unavailable`, or `review_same_family`; never admitted via `others_short`), eligible configured
-/// `(runtime, account)` pairs for `model` are resolved from `policy.accounts` / `quota_routing` (filtered to exact
-/// `requested_account` when supplied), and at least one resolved pair must be measured at or above
-/// `quota_routing.min_remaining_percent` on one snapshot (else `cross_family_unavailable`). With `cross_family`
+/// `cross_family_unavailable`, or `review_same_family`; never admitted via `others_short`), eligible runtimes
+/// for `model` are resolved strictly from reviewer-applicable tiers of `quota_routing.tiers` (`review_large`
+/// else `large`, `review_medium` else `medium`) and mapped to configured accounts via `policy.accounts` R6
+/// precedence (filtered to exact `requested_account` when supplied), and at least one resolved pair must be
+/// measured at or above `quota_routing.min_remaining_percent` on one snapshot (else `cross_family_unavailable`). With `cross_family`
 /// false a look on the author's family records `same_family_admitted: true`; an absent policy or member admits
 /// nothing. Reads `model`, optional `account`, policy and snapshot only, before the prompt file and any write.
 fn start_admission(

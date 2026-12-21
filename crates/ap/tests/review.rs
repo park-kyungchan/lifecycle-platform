@@ -2594,6 +2594,35 @@ fn start_enforces_cross_family_and_measured_quota_fail_closed() {
         "model",
     );
 
+    // Known cross-family model outside reviewer-applicable tiers (`haiku`) fails closed
+    // `cross_family_unavailable` before probing, even when configured in `policy.accounts`,
+    // `policy.reviews.model`, and non-review `quota_routing.tiers.medium`.
+    let mut haiku_policy = admission_policy(Some(true));
+    haiku_policy["models"]["allowed"] = json!(["opus", "gpt-6.2-sol", "sonnet", "haiku"]);
+    haiku_policy["accounts"]["claude/haiku"] = json!(["/scratch/a"]);
+    haiku_policy["reviews"] = json!({"runtime": "claude", "model": "haiku"});
+    haiku_policy["quota_routing"]["tiers"] = json!({
+        "review_large": [
+            {"runtime": "claude", "model": "opus", "effort": "high"},
+            {"runtime": "claude", "model": "gpt-6.2-sol", "effort": "high"}
+        ],
+        "review_medium": [
+            {"runtime": "claude", "model": "sonnet", "effort": "medium"}
+        ],
+        "medium": [
+            {"runtime": "claude", "model": "haiku", "effort": "medium"}
+        ]
+    });
+    let mut s = Script::new(vec![]).with_policy(&haiku_policy);
+    s.files.remove(PROMPT);
+    refusal(
+        &mut s,
+        "start",
+        &admission_request("haiku", Some("openai")),
+        "cross_family_unavailable",
+        "model",
+    );
+
     // With `cross_family` false and equal families the admission is recorded without a quota read.
     let mut s = Script::new(vec![
         search_reviews(vec![]),

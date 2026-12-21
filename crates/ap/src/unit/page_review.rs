@@ -1145,22 +1145,40 @@ fn look_at(
     let cross = crate::unit::routing::cross_family(&policy);
     let runtimes = writer_runtimes(&policy, look);
     let writer_info = writer_author(&policy, look);
-    let writer_had_unknown_family = look.page && cross && matches!(writer_info, Some((_, None)));
-    let writer_family = writer_info
-        .as_ref()
-        .and_then(|(_, family)| family.as_ref())
-        .filter(|_| !runtimes.is_empty());
+    let avoid_family: Option<&'static str> = if look.page && cross {
+        match &writer_info {
+            Some((_, Some(family))) => Some(family.as_str()),
+            Some((_, None)) => {
+                return Err(fail(
+                    "cross_family_unavailable",
+                    "verifier",
+                    json!({"reason": "author_family_unknown"}),
+                ));
+            }
+            None => {
+                if policy.get("writer").is_none() {
+                    Some("anthropic")
+                } else if let Some(fam) = policy["writer"]["model"]
+                    .as_str()
+                    .and_then(crate::review::family_of)
+                {
+                    Some(fam)
+                } else {
+                    return Err(fail(
+                        "cross_family_unavailable",
+                        "verifier",
+                        json!({"reason": "author_family_unknown"}),
+                    ));
+                }
+            }
+        }
+    } else {
+        None
+    };
     let avoid = quota::Avoid {
         runtimes: &runtimes,
-        family: writer_family.map(values::ModelFamily::as_str),
+        family: avoid_family,
     };
-    if writer_had_unknown_family {
-        return Err(fail(
-            "cross_family_unavailable",
-            "verifier",
-            json!({"reason": "author_family_unknown"}),
-        ));
-    }
     let mut fresh_stage = None;
     let chosen;
     let (resume, mut earlier_keys) = match new.history {
@@ -1251,8 +1269,9 @@ fn look_at(
         && cross
     {
         // On resume under cross_family==true, verify family != author_family (both known),
-        // runtime not avoided, model allowed, AND resumed account measured >= min_remaining_percent;
-        // otherwise drop resume and re-select a healthy measured cross-family candidate or fail closed.
+        // runtime not avoided, model allowed, model in a reviewer-applicable tier, AND resumed
+        // account measured >= min_remaining_percent; otherwise drop resume and re-select a healthy
+        // measured cross-family candidate or fail closed.
         let reviews_runtime = reviews.get("runtime").and_then(Value::as_str);
         let r_runtime = rec
             .get("runtime")
@@ -1270,6 +1289,7 @@ fn look_at(
         let quota_ok = if cross_ok
             && let (Some(m), Some(acct)) = (r_model, r_account)
             && let Some(cfg) = quota::config(&policy)?
+            && quota::tier_for(&cfg, "reviewer", r_runtime, m).is_some()
         {
             let snap = quota::report_with_store(s, &policy, look.store);
             let ok = quota::route_measured_healthy(&cfg, &snap, r_runtime, m, acct);
