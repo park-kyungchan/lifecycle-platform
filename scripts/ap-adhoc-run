@@ -849,12 +849,7 @@ def _extract_codex_diag_metadata(
                         tail_area = body[end:]
                         matched_assistant = True
         if not matched_assistant:
-            if body.startswith("codex\n"):
-                tail_area = body[len("codex\n"):]
-            else:
-                codex_idx = body.rfind("\ncodex\n")
-                if codex_idx != -1:
-                    tail_area = body[codex_idx + len("\ncodex\n"):]
+            tail_area = ""
 
         tail_area = tail_area.lstrip("\n")
         if tail_area.startswith("tokens used\n"):

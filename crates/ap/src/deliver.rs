@@ -2103,8 +2103,19 @@ fn reconcile_deploy_state<S: System>(
                     } else {
                         ("failed_restored", from.as_str())
                     };
-                    send_close(s, c, outcome, to, Value::Null, (&rb_bin_rec, &rb_cnt_rec))
-                        .map_err(|_| No("attempt_running", json!({"install": install_oid})))?;
+                    let rb_cnt_verified = rb_cnt_rec
+                        .as_deref()
+                        .filter(|p| takes_back(s, c, p))
+                        .map(str::to_owned);
+                    send_close(
+                        s,
+                        c,
+                        outcome,
+                        to,
+                        Value::Null,
+                        (&rb_bin_rec, &rb_cnt_verified),
+                    )
+                    .map_err(|_| No("attempt_running", json!({"install": install_oid})))?;
                     c.rec["closed"] = json!({"install": install_oid, "outcome": outcome});
                 }
                 if remove_deploy_state(&c.state).is_err() {

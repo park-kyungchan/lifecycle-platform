@@ -495,7 +495,7 @@ fn merge_opt_max(a: Option<u64>, b: Option<u64>) -> Option<u64> {
 }
 fn merge_opt_sum(a: Option<u64>, b: Option<u64>) -> Option<u64> {
     match (a, b) {
-        (Some(x), Some(y)) => Some(x + y),
+        (Some(x), Some(y)) => Some(x.saturating_add(y)),
         (Some(x), None) | (None, Some(x)) => Some(x),
         (None, None) => None,
     }
@@ -3129,9 +3129,11 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
                         .any(|(st, arr)| matches!((st, arr), (Some(s), Some(a)) if a > s));
                     let native_backfill = run.is_native
                         && run.has_tokens
-                        && (fills_missing
-                            || ((covers_session || !has_later) && native_exceeds_stored));
-                    let sidecar_backfill = !run.is_native && run.has_tokens && fills_missing;
+                        && covers_session
+                        && (fills_missing || native_exceeds_stored);
+                    let sidecar_backfill = run.has_tokens
+                        && fills_missing
+                        && (!run.is_native || (!covers_session && !has_later));
                     let ext_payload: Option<Value> = if native_backfill {
                         let native_ended = run
                             .ended_at
