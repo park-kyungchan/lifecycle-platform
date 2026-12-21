@@ -1218,12 +1218,14 @@ struct JournalInvocation {
     last_cursor: Option<String>,
 }
 
-fn pass_member_always_covered(service: &str, member: &str) -> bool {
-    service == "ap-deliver.service"
-        && (member == "deliver"
-            || member == "checkouts"
-            || member.starts_with("checkout:")
-            || member == "spoke:pc")
+fn pass_member_always_covered(service: &str, member: &str, reason: &str) -> bool {
+    if service != "ap-deliver.service" {
+        return false;
+    }
+    if member == "spoke:pc" {
+        return reason != "stale_offline";
+    }
+    member == "deliver" || member == "checkouts" || member.starts_with("checkout:")
 }
 
 fn pass_member_covered_by_end(
@@ -1474,14 +1476,17 @@ fn update_pass_active(
         let Some(name) = m.get("member").and_then(Value::as_str) else {
             continue;
         };
-        if pass_member_always_covered(service, name) {
-            continue;
-        }
         let res = normalize_member_result(m.get("member_result").and_then(Value::as_str));
         let raw_reason = m.get("reason_code").and_then(Value::as_str).unwrap_or("");
         let reason = clean_token(raw_reason, 128, "failed");
         let detail = m.get("detail").and_then(Value::as_str).unwrap_or("");
         let prefix = format!("pass {name} ");
+        if pass_member_always_covered(service, name, &reason) {
+            if res == "ok" && name == "spoke:pc" {
+                active.retain(|k, _| !k.starts_with(&prefix));
+            }
+            continue;
+        }
         let intermittent_spoke =
             service == "ap-deliver.service" && matches!(name, "spoke:pc_stage" | "spoke:cloud");
         match res {
@@ -1784,5 +1789,59 @@ mod tests {
         assert_eq!(leading_at(r#"{"at":"2026-11-18T23:55:00Z""#), Some(flow_at));
         assert_eq!(leading_at(r#"{"at":"2026-11-18T23:55:00Z"#), None);
         assert_eq!(leading_at(r#" {"at":"2026-11-18T23:55:00Z","#), None);
+    }
+
+    // spec: specs/ap/watch.md#R52
+    #[test]
+    fn pass_member_always_covered_exempts_stale_offline_and_closes_on_recovery() {
+        assert!(pass_member_always_covered(
+            "ap-deliver.service",
+            "spoke:pc",
+            "engine_differs"
+        ));
+        assert!(!pass_member_always_covered(
+            "ap-deliver.service",
+            "spoke:pc",
+            "stale_offline"
+        ));
+        assert!(pass_member_always_covered(
+            "ap-deliver.service",
+            "deliver",
+            "stale_offline"
+        ));
+
+        let mut active = serde_json::Map::new();
+        update_pass_active(
+            "ap-deliver.service",
+            "inv-1",
+            "2026-12-20T00:00:00Z",
+            &[json!({
+                "member": "spoke:pc",
+                "member_result": "failed",
+                "reason_code": "stale_offline",
+                "detail": ""
+            })],
+            false,
+            &[],
+            &mut active,
+        );
+        assert!(active.contains_key("pass spoke:pc stale_offline"));
+
+        // Recovery clears the open stale_offline finding on spoke:pc.
+        update_pass_active(
+            "ap-deliver.service",
+            "inv-2",
+            "2026-12-20T01:00:00Z",
+            &[json!({
+                "member": "spoke:pc",
+                "member_result": "ok",
+                "reason_code": "same",
+                "detail": ""
+            })],
+            false,
+            &[],
+            &mut active,
+        );
+        assert!(!active.contains_key("pass spoke:pc stale_offline"));
     }
 }

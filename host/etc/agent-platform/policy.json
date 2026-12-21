@@ -237,6 +237,7 @@
       "min_available_mb": 4096,
       "max_slots": 3,
       "cargo_jobs": 6,
+      "availability_class": "intermittent",
       "stages": {
         "ssh": "apstage@ap-stages",
         "work": "/home/apstage/work/ap-stages"
@@ -247,6 +248,7 @@
       "work": "/home/apcheck/work/ap-checks",
       "busy_load": 1.0,
       "min_available_mb": 2560,
+      "availability_class": "on_demand",
       "start": {
         "project": "project-7a7ef156-6ea9-43dd-a46",
         "zone": "asia-northeast3-a",
@@ -700,5 +702,8 @@
         "opus"
       ]
     ]
+  },
+  "owing_use": {
+    "legacy_manual_cutoff": "2026-12-21T00:00:00Z"
   }
 }
