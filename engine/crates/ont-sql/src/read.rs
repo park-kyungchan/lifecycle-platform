@@ -63,6 +63,28 @@ pub struct ObjectViewRow {
     pub schema: SchemaPin,
 }
 
+/// Optional R6-preserving predicate pushdown hint for
+/// [`DomainRead::object_view_projected_page`]: narrows scanned live heads to a
+/// sound superset of the R6 candidates for an equality / `in` condition on a
+/// single declared reference property while Rust post-verification keeps exact
+/// R6 parity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CandidatePushdown {
+    /// Declared equality / `in` property name (validated schema identifier).
+    pub property: String,
+    /// Native keys to match on `property` (when `is_ref` is true).
+    pub native_keys: Vec<String>,
+    /// Whether `property` is an indexed `PropertyType::Ref(_)` with an `_nk` index.
+    pub is_ref: bool,
+    /// Installed current schema version of the domain.
+    pub current_schema_version: u64,
+    /// Current query timestamp (`ctx.now`).
+    pub now_unix: u64,
+    /// Other validated declared property names from `condition.used` whose
+    /// non-`'value'` Knowledge state must admit the head.
+    pub other_used_props: Vec<String>,
+}
+
 /// Source provenance of the latest `schema_installs` row.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InstallProvenance {
@@ -886,6 +908,8 @@ pub trait DomainRead {
     ) -> Result<Vec<ObjectViewRow>, Refusal>;
     /// One page of live heads of `object_type` after `after_key`, projecting
     /// only `props` into `ObjectViewRow::fields` when the backend supports it.
+    /// When `pushdown` is `Some`, a backend may narrow scanned rows to a sound
+    /// R6-preserving superset; callers still retain full Rust post-verification.
     /// Returns `Ok(None)` when no projected fast path is implemented.
     fn object_view_projected_page(
         &self,
@@ -893,6 +917,7 @@ pub trait DomainRead {
         _after_key: Option<&str>,
         _limit: usize,
         _props: &[&str],
+        _pushdown: Option<&CandidatePushdown>,
     ) -> Result<Option<Vec<ObjectViewRow>>, Refusal> {
         Ok(None)
     }

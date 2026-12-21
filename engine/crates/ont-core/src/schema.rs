@@ -2239,10 +2239,19 @@ fn check_view_filter(
     let Some(a) = arg.as_array().filter(|a| a.len() == 2) else {
         return false;
     };
-    let Some(def) = a[0].as_str().and_then(|p| props.get(p)) else {
+    let Some(prop_name) = a[0].as_str() else {
         return false;
     };
-    let base = match &def.ty {
+    let key_ty = PropertyType::Scalar(ScalarType::String);
+    let prop_ty = if prop_name == "$key" {
+        &key_ty
+    } else {
+        let Some(def) = props.get(prop_name) else {
+            return false;
+        };
+        &def.ty
+    };
+    let base = match prop_ty {
         PropertyType::Scalar(s) => Some(*s),
         PropertyType::ValueType(r) => schema.value_types.get(&r.value_type).map(|d| d.base),
         _ => None,
@@ -2288,11 +2297,11 @@ fn check_view_filter(
         if has_arg(v) {
             (base == Some(ScalarType::String)
                 || (op == "eq"
-                    && matches!(&def.ty, PropertyType::Ref(r)
+                    && matches!(prop_ty, PropertyType::Ref(r)
                         if schema.object_types.contains_key(&r.target))))
                 && v.is_string()
         } else {
-            validate_value(schema, &def.ty, v) != Err(codes::WRONG_VALUE_TYPE)
+            validate_value(schema, prop_ty, v) != Err(codes::WRONG_VALUE_TYPE)
         }
     };
     if op == "in" {

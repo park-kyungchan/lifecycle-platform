@@ -1486,3 +1486,51 @@ fn restricted_marks_a_property_and_no_parameter() {
         assert!(ont_core::schema::codes::ALL.contains(&code), "{code}");
     }
 }
+
+#[test]
+fn view_filter_allows_dollar_key_comparisons_only() {
+    // spec: specs/ont/read-sql.md#R47
+    let with_view = |args: Value, filter: Value| {
+        let mut m = base_value();
+        m["views"] = json!({
+            "v": {
+                "object_type": "thing",
+                "args": args,
+                "filter": filter,
+                "order": [{"property": "$key", "direction": "asc"}],
+                "columns": [{"header": "K", "property": "$key"}]
+            }
+        });
+        check_of(m)
+            .into_iter()
+            .map(|v| (v.code, v.pointer))
+            .collect::<Vec<_>>()
+    };
+    for (args, filter) in [
+        (json!([]), json!({"eq": ["$key", "k1"]})),
+        (json!(["id"]), json!({"eq": ["$key", "$id"]})),
+        (json!(["key"]), json!({"eq": ["$key", "$key"]})),
+        (
+            json!(["a", "b"]),
+            json!({"in": ["$key", ["$a", "$b", "lit"]]}),
+        ),
+        (json!(["pfx"]), json!({"prefix": ["$key", "$pfx"]})),
+        (json!([]), json!({"ne": ["$key", "k1"]})),
+        (json!([]), json!({"ge": ["$key", "a"]})),
+        (json!([]), json!({"lt": ["$key", "z"]})),
+    ] {
+        assert_eq!(with_view(args, filter.clone()), vec![], "{filter}");
+    }
+    for (args, filter) in [
+        (json!([]), json!({"eq": ["$key", 42]})),
+        (json!([]), json!({"eq": ["$key", "$undeclared"]})),
+        (json!([]), json!({"in": ["$key", ["ok", 7]]})),
+        (json!([]), json!({"unresolved": "$key"})),
+    ] {
+        assert_eq!(
+            with_view(args, filter.clone()),
+            vec![("invalid_schema", "/views/v/filter".to_string())],
+            "{filter}"
+        );
+    }
+}

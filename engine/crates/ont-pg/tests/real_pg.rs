@@ -1573,3 +1573,373 @@ fn wave18_online_engine_index_reconciler_and_usability() {
     drop(conn);
     drop(db);
 }
+
+// spec: specs/ont/read-sql.md#R6
+// spec: specs/ont/read-sql.md#R46
+#[test]
+fn ref_pushdown_differential_r6_parity_and_nk_index_match() {
+    let Some(db) = database() else { return };
+    let schema_v1 = json!({
+        "format": "ontology-schema/v1",
+        "domain": "work",
+        "version": 1,
+        "namespace": {"instance": "test", "account": "root"},
+        "scope_keys": [],
+        "object_types": {
+            "intent": {
+                "owner": "ontology",
+                "primary_key": {"from": "$action_id"},
+                "properties": {"title": {"type": "string", "required": true}}
+            },
+            "request": {
+                "owner": "ontology",
+                "primary_key": {"from": "$action_id"},
+                "properties": {
+                    "intent": {"type": {"ref": "intent"}, "required": false},
+                    "status": {"type": "string", "required": false}
+                }
+            }
+        },
+        "grants": [{
+            "principal": "agent",
+            "scope": {},
+            "read": ["intent", "request"],
+            "derive": [],
+            "actions": []
+        }]
+    });
+    let mut schema_v2 = schema_v1.clone();
+    schema_v2["version"] = json!(2);
+    schema_v2["object_types"]["request"]["properties"]["note"] =
+        json!({"type": "string", "required": false});
+    let v1_bytes = serde_json::to_vec(&schema_v1).unwrap();
+    let v2_bytes = serde_json::to_vec(&schema_v2).unwrap();
+    let cfg = PgStoreConfig::with_domains(
+        db.wire(),
+        vec![PgDomain {
+            name: "work".into(),
+            pg_schema: "work".into(),
+            reader_role: None,
+        }],
+    )
+    .unwrap();
+    let mut store = PgStore::open(cfg.clone()).unwrap();
+    store.install_schema(&v1_bytes, &install()).unwrap();
+    let ns = Namespace {
+        instance: "test".into(),
+        account: "root".into(),
+    };
+    let sc = Scope::Domain {
+        namespace: ns.clone(),
+        domain: "work".into(),
+        keys: BTreeMap::new(),
+    };
+    let ref_val = |nk: &str| {
+        Knowledge::Value(json!({
+            "object_type": "intent",
+            "namespace": ns,
+            "native_key": nk
+        }))
+    };
+    let mk_edit = |key: &str,
+                   coverage: Coverage,
+                   fresh_until: u64,
+                   fields: BTreeMap<String, Knowledge>| Edit {
+        object_type: "request".into(),
+        key: key.into(),
+        scope: sc.clone(),
+        observation: Observation {
+            revision: format!("r-{key}"),
+            source_revision: format!("s-{key}"),
+            observed_at: 10,
+            fresh_until,
+            change: Change::Initial,
+            supersedes: None,
+            coverage,
+            fields,
+            lineage: Lineage {
+                artifact_sha256: "a".repeat(64),
+                pointer: "/0".into(),
+            },
+        },
+        ingested_at: 30,
+    };
+    // Insert an old-schema-version (v1) non-matching row before upgrading to v2.
+    store
+        .write("work", |w| {
+            w.append(&mk_edit(
+                "r05_old_ver",
+                Coverage::Complete,
+                5000,
+                BTreeMap::from([
+                    ("intent".into(), ref_val("int-other")),
+                    ("status".into(), Knowledge::Value(json!("open"))),
+                ]),
+            ))
+        })
+        .unwrap();
+    store.install_schema(&v2_bytes, &install()).unwrap();
+
+    // Populate diverse R6 edge cases + 200 non-matching complete/fresh/current filler rows.
+    store
+        .write("work", |w| {
+            let cases = vec![
+                mk_edit(
+                    "r01_match",
+                    Coverage::Complete,
+                    5000,
+                    BTreeMap::from([
+                        ("intent".into(), ref_val("int-target")),
+                        ("status".into(), Knowledge::Value(json!("open"))),
+                    ]),
+                ),
+                mk_edit(
+                    "r02_other",
+                    Coverage::Complete,
+                    5000,
+                    BTreeMap::from([
+                        ("intent".into(), ref_val("int-other")),
+                        ("status".into(), Knowledge::Value(json!("open"))),
+                    ]),
+                ),
+                mk_edit(
+                    "r03_partial",
+                    Coverage::Partial,
+                    5000,
+                    BTreeMap::from([
+                        ("intent".into(), ref_val("int-other")),
+                        ("status".into(), Knowledge::Value(json!("open"))),
+                    ]),
+                ),
+                mk_edit(
+                    "r04_stale",
+                    Coverage::Complete,
+                    900,
+                    BTreeMap::from([
+                        ("intent".into(), ref_val("int-other")),
+                        ("status".into(), Knowledge::Value(json!("open"))),
+                    ]),
+                ),
+                mk_edit(
+                    "r06_missing_ref",
+                    Coverage::Complete,
+                    5000,
+                    BTreeMap::from([
+                        ("intent".into(), Knowledge::Missing),
+                        ("status".into(), Knowledge::Value(json!("open"))),
+                    ]),
+                ),
+                mk_edit(
+                    "r07_unknown_ref",
+                    Coverage::Complete,
+                    5000,
+                    BTreeMap::from([
+                        ("intent".into(), Knowledge::Unknown),
+                        ("status".into(), Knowledge::Value(json!("open"))),
+                    ]),
+                ),
+                mk_edit(
+                    "r08_absent_ref",
+                    Coverage::Complete,
+                    5000,
+                    BTreeMap::from([("status".into(), Knowledge::Value(json!("open")))]),
+                ),
+                mk_edit(
+                    "r09_missing_status",
+                    Coverage::Complete,
+                    5000,
+                    BTreeMap::from([
+                        ("intent".into(), ref_val("int-other")),
+                        ("status".into(), Knowledge::Missing),
+                    ]),
+                ),
+                mk_edit(
+                    "r10_absent_status",
+                    Coverage::Complete,
+                    5000,
+                    BTreeMap::from([("intent".into(), ref_val("int-other"))]),
+                ),
+            ];
+            for e in cases {
+                w.append(&e)?;
+            }
+            for i in 0..200 {
+                w.append(&mk_edit(
+                    &format!("z_filler_{i:03}"),
+                    Coverage::Complete,
+                    5000,
+                    BTreeMap::from([
+                        ("intent".into(), ref_val("int-other")),
+                        ("status".into(), Knowledge::Value(json!("open"))),
+                    ]),
+                ))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let mut conn = db.conn();
+    conn.batch_execute("VACUUM (ANALYZE) work.heads_t_request")
+        .unwrap();
+
+    let target_id = json!({
+        "object_type": "intent",
+        "namespace": ns,
+        "native_key": "int-target"
+    });
+    let now = 1000u64;
+    let verify_mode = |conn: &mut PgConn, is_hot: bool| {
+        let parsed = Schema::parse(&v2_bytes).unwrap();
+        let specs = ont_pg::ddl::leaf_index_specs(&parsed, "work", is_hot).unwrap();
+        let nk_spec = specs
+            .iter()
+            .find(|s| s.canonical_name == "idx_ont_request_intent_nk")
+            .unwrap();
+        let nk_hd = nk_spec
+            .expr
+            .replace("hot_fields", "hd.hot_fields")
+            .replace("(fields", "(hd.fields");
+        conn.batch_execute("SET enable_seqscan = off").unwrap();
+        let plan = conn
+            .query(
+                &format!(
+                    "EXPLAIN (FORMAT JSON) SELECT hd.key FROM work.heads_t_request hd \
+                     WHERE hd.type = 'request' AND NOT hd.retracted \
+                     AND (({nk_hd}) = ANY($1::text[]))"
+                ),
+                &[PgParam::text_array(&["int-target"])],
+            )
+            .unwrap();
+        conn.batch_execute("RESET enable_seqscan").unwrap();
+        let plan_text = plan.rows[0].get(0).unwrap();
+        assert!(
+            plan_text.contains("idx_ont_request_intent_nk"),
+            "is_hot={is_hot}: expected idx_ont_request_intent_nk in plan: {plan_text}"
+        );
+
+        let reopened = PgStore::open(cfg.clone()).unwrap();
+        let snap = reopened.snapshot("work").unwrap();
+        let pd = ont_sql::CandidatePushdown {
+            property: "intent".into(),
+            native_keys: vec!["int-target".into()],
+            is_ref: true,
+            current_schema_version: 2,
+            now_unix: now,
+            other_used_props: vec!["status".into()],
+        };
+        let pushed = snap
+            .object_view_projected_page("request", None, 500, &["intent", "status"], Some(&pd))
+            .unwrap()
+            .unwrap();
+        let full = snap.object_view_page("request", None, 500).unwrap();
+        assert_eq!(full.len(), 210);
+        assert!(
+            pushed.len() < 20,
+            "is_hot={is_hot}: pushdown must filter 200 filler rows server-side, got {}",
+            pushed.len()
+        );
+        // Post-filter both pushed and full with identical R6 candidate predicate (with R11 nulls).
+        let r6_admit = |row: &ont_sql::ObjectViewRow| -> bool {
+            let exact = row.coverage == Coverage::Complete && row.schema.version == 2;
+            if exact
+                && matches!(row.fields.get("intent"), Some(Knowledge::Value(v)) if v == &target_id)
+            {
+                return true;
+            }
+            for p in ["intent", "status"] {
+                match row.fields.get(p) {
+                    Some(Knowledge::Value(_)) => {
+                        if !exact {
+                            return true;
+                        }
+                    }
+                    Some(_) => return true,
+                    None => {} // both are optional on Ontology-owned request (R11 null)
+                }
+            }
+            row.fresh_until < now
+        };
+        let pushed_keys: Vec<&str> = pushed
+            .iter()
+            .filter(|r| r6_admit(r))
+            .map(|r| r.key.as_str())
+            .collect();
+        let full_keys: Vec<&str> = full
+            .iter()
+            .filter(|r| r6_admit(r))
+            .map(|r| r.key.as_str())
+            .collect();
+        assert_eq!(
+            pushed_keys, full_keys,
+            "is_hot={is_hot}: R6 candidate set mismatch"
+        );
+        assert_eq!(
+            pushed_keys,
+            vec![
+                "r01_match",
+                "r03_partial",
+                "r04_stale",
+                "r05_old_ver",
+                "r06_missing_ref",
+                "r07_unknown_ref",
+                "r09_missing_status",
+            ]
+        );
+    };
+
+    // 1. Legacy mode verification.
+    verify_mode(&mut conn, false);
+
+    // 2. Activate hot_fields DDL mode and re-verify exact _nk index match and R6 parity.
+    conn.batch_execute("ALTER TABLE work.heads ADD COLUMN IF NOT EXISTS hot_fields jsonb")
+        .unwrap();
+    let parsed_v2 = Schema::parse(&v2_bytes).unwrap();
+    for stmt in ont_pg::ddl::install_ddl_with_mode(
+        &parsed_v2,
+        &db.name,
+        "work",
+        None,
+        ont_pg::ddl::DdlMode::HotFields {
+            preserve_packer: false,
+        },
+    )
+    .unwrap()
+    {
+        conn.batch_execute(&stmt).unwrap();
+    }
+    conn.batch_execute("UPDATE work.heads SET hot_fields = work.ont_pack_hot_fields(fields)")
+        .unwrap();
+    let hot_state = ont_pg::ddl::DdlState {
+        format: ont_pg::ddl::DDL_STATE_FORMAT.into(),
+        ddl_digest: Some(
+            ont_pg::ddl::ddl_digest(
+                &parsed_v2,
+                &sha256_hex(&v2_bytes),
+                "work",
+                None,
+                ont_pg::ddl::HOT_PACK_VERSION,
+            )
+            .unwrap(),
+        ),
+        hot_pack_version: ont_pg::ddl::HOT_PACK_VERSION,
+        schema_version: 2,
+        schema_sha256: sha256_hex(&v2_bytes),
+        reader_role: None,
+        phase: "active".into(),
+        backfill_mode: None,
+        backfill_cursor: None,
+        needs_full_recompute: false,
+        hold_auto_reactivate: false,
+        rollback_reason: None,
+        target_pack_version: None,
+        updated_at: 100,
+    };
+    conn.batch_execute(&hot_state.to_comment_sql("work").unwrap())
+        .unwrap();
+    conn.batch_execute("VACUUM (ANALYZE) work.heads_t_request")
+        .unwrap();
+    verify_mode(&mut conn, true);
+
+    drop(conn);
+    drop(db);
+}

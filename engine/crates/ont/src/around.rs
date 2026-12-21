@@ -528,12 +528,9 @@ pub(crate) fn read_around(
         {
             reader.basis.used_unresolved = true;
         }
-        match req
-            .from
-            .filter
-            .as_ref()
-            .map_or(Tri::True, |f| search::eval(f, fields))
-        {
+        match req.from.filter.as_ref().map_or(Tri::True, |f| {
+            search::eval_with_key(f, fields, &BTreeSet::new(), Some(&head.id.native_key))
+        }) {
             Tri::True => {
                 current.insert(head.id.clone(), head);
             }
