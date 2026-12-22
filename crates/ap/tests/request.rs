@@ -3835,3 +3835,347 @@ fn r30_antigravity_unwraps_user_request_envelope_in_preinvocation_and_stop() {
     assert_eq!(upgraded.1["words"], stop_words);
     assert_eq!(upgraded.1["record"], agy_record_2);
 }
+
+/// Builds invented credential-shaped strings at run time from parts so no source line holds a form.
+fn invented_run(n: usize) -> String {
+    "aB3dE5".chars().cycle().take(n).collect()
+}
+fn invented_b64(bytes: &[u8]) -> String {
+    const ABC: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(ABC[((n >> 18) & 63) as usize] as char);
+        out.push(ABC[((n >> 12) & 63) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(ABC[((n >> 6) & 63) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(ABC[(n & 63) as usize] as char);
+        }
+    }
+    out
+}
+
+// spec: specs/ap/request.md#R32
+#[test]
+fn r32_mask_secrets_masks_google_codes_redirect_urls_and_scan_forms_only() {
+    use ap::request::mask_secrets;
+    let gcode = ["4", "/", "0", &"Gc7Fake".repeat(4)].concat();
+    let gcode_other_digit = ["1", "/", "9", &"Gx2Fake".repeat(4)].concat();
+    let gcode_encoded = ["4", "%2F", "0", &"Ge5Fake".repeat(4)].concat();
+    let gcode_encoded_lower = ["4", "%2f", "0", &"Gl8Fake".repeat(4)].concat();
+    let grefresh = ["1", "//", "0", &"Gr4Fake".repeat(4)].concat();
+    let opaque_code = ["Oq9Code", "AbCdEfGhIjKlMnOpQr"].concat();
+    let gh_classic = ["gh", "p_", &invented_run(36)].concat();
+    let gh_pat = ["github", "_pat_", &invented_run(22)].concat();
+    let sk_key = ["sk", "-", &invented_run(32)].concat();
+    let aiza_key = ["AI", "za", &invented_run(35)].concat();
+    let ts_key = ["tskey", "-", &invented_run(20)].concat();
+    let assigned_val = invented_run(32);
+    let pem_begin = ["-----", "BEGIN ", "RSA ", "PRIVATE KEY-----"].concat();
+    let pem_end = ["-----", "END ", "RSA ", "PRIVATE KEY-----"].concat();
+    let pem_block = format!("{pem_begin}\nMIIEfakeBodyLine123456\n{pem_end}");
+    let enc_json = format!(
+        "{{\"{}\":\"Enc9Fake\",\"expiry\":\"2026-12-31T00:00:00Z\"}}",
+        "refresh_token"
+    );
+    let enc_tok = invented_b64(enc_json.as_bytes());
+
+    let cases = [
+        (gcode.clone(), "[removed: google sign-in code]".to_owned()),
+        (
+            format!("코드입니다: {gcode} 감사합니다"),
+            "코드입니다: [removed: google sign-in code] 감사합니다".to_owned(),
+        ),
+        (
+            format!("other {gcode_other_digit}!"),
+            "other [removed: google sign-in code]!".to_owned(),
+        ),
+        (
+            format!("copied {gcode_encoded} done"),
+            "copied [removed: google sign-in code] done".to_owned(),
+        ),
+        (
+            format!("refresh {grefresh} ok"),
+            "refresh [removed: google sign-in code] ok".to_owned(),
+        ),
+        (
+            format!("http://localhost:8085/?code={gcode}&scope=email"),
+            "http://localhost:8085/?code=[removed: google sign-in code]&scope=email".to_owned(),
+        ),
+        (
+            format!("http://localhost:8085/cb?state=s1&code={gcode_encoded}&scope=openid"),
+            "http://localhost:8085/cb?state=s1&code=[removed: google sign-in code]&scope=openid"
+                .to_owned(),
+        ),
+        (
+            format!("http://localhost:8085/?code={gcode_encoded_lower}%3D&scope=email"),
+            "http://localhost:8085/?code=[removed: google sign-in code]&scope=email".to_owned(),
+        ),
+        (
+            format!("http://localhost:8085/?code={gcode}==&scope=email"),
+            "http://localhost:8085/?code=[removed: google sign-in code]&scope=email".to_owned(),
+        ),
+        (
+            format!("http://localhost:8085/cb?code={opaque_code}&state=abc"),
+            "http://localhost:8085/cb?code=[removed: sign-in code]&state=abc".to_owned(),
+        ),
+        (
+            format!("gh {gh_classic} and {gh_pat}"),
+            "gh [removed: github token] and [removed: github token]".to_owned(),
+        ),
+        (
+            format!("models {sk_key} / {aiza_key}"),
+            "models [removed: model key] / [removed: model key]".to_owned(),
+        ),
+        (
+            format!("net {ts_key}"),
+            "net [removed: tailnet key]".to_owned(),
+        ),
+        (
+            format!("api_key = \"{assigned_val}\""),
+            "api_key = \"[removed: secret value]\"".to_owned(),
+        ),
+        (
+            format!("token:={assigned_val}"),
+            "token:=[removed: secret value]".to_owned(),
+        ),
+        // Specific form wins over `assigned_value` when both cover the same value.
+        (
+            format!("token = \"{gh_classic}\""),
+            "token = \"[removed: github token]\"".to_owned(),
+        ),
+        (
+            format!("token = \"{gcode}\""),
+            "token = \"[removed: google sign-in code]\"".to_owned(),
+        ),
+        // Multi-line PEM private key block is removed whole, keeping text before and after.
+        (
+            format!("before\n{pem_block}\nafter"),
+            "before\n[removed: private key]\nafter".to_owned(),
+        ),
+        // Unclosed private key header masks through the end of the text.
+        (
+            format!("before\n{pem_begin}\nMIIEunclosedBody987654"),
+            "before\n[removed: private key]".to_owned(),
+        ),
+        // Base64-encoded JSON token object with optional trailing `==` padding.
+        (
+            format!("pasted {enc_tok}== end"),
+            "pasted [removed: encoded token] end".to_owned(),
+        ),
+    ];
+    for (input, want) in &cases {
+        let got = mask_secrets(input);
+        assert_eq!(&got, want, "input: {input}");
+        // Masking is idempotent and leaves zero hits for both existing secret scans.
+        assert_eq!(mask_secrets(&got), got, "not idempotent: {got}");
+        for line in got.lines() {
+            assert_eq!(
+                ap::unit::scan::form(line.as_bytes()),
+                None,
+                "unit::scan hit after mask: {line}"
+            );
+            assert_eq!(
+                ap::watch::record_scan::form(line.as_bytes()),
+                None,
+                "record_scan hit after mask: {line}"
+            );
+        }
+    }
+
+    // Near-misses and ordinary text are never altered.
+    let short_code = ["4", "/", "0", &"aB3".repeat(6), "x"].concat();
+    let keep = [
+        "  keep whitespace and 가나다 \u{1}  ".to_owned(),
+        format!("iVBORw0KGgoA{gcode}+AAAA=="),
+        format!("https://example.com/{gcode}"),
+        format!("short {short_code} end"),
+        "1/some-long-english-relative-path-name".to_owned(),
+        "http://localhost:8085/?code=404&state=ok".to_owned(),
+        "https://play.rust-lang.org/?code=fn%20main_12345678901234567890()".to_owned(),
+        format!("token = \"{}\"", "a".repeat(32)),
+    ];
+    for text in &keep {
+        assert_eq!(mask_secrets(text), *text, "unexpectedly masked: {text}");
+    }
+}
+
+// spec: specs/ap/request.md#R32
+#[test]
+fn r32_ap_request_and_hooks_mask_before_writing_and_preserve_verification_and_stop_upgrade() {
+    let gcode = ["4", "/", "0", &"Rq8Fake".repeat(4)].concat();
+    let gh_tok = ["gh", "p_", &invented_run(36)].concat();
+    let url = format!(
+        "http://localhost:8085/?state=s&code={}&scope=email",
+        gcode.replace('/', "%2F")
+    );
+    let prompt_with_code = format!("Here is the redirect {url} and {gh_tok}");
+    let expected_masked = "Here is the redirect http://localhost:8085/?state=s&code=[removed: google sign-in code]&scope=email and [removed: github token]";
+
+    // 1. Explicit `op: "record"` with `words`, `words_file`, and `words_from`, plus `supersede`.
+    let mut f = F::new();
+    let r_direct = run(&mut f, &with(rec(), "words", json!(prompt_with_code)));
+    assert_eq!(r_direct["words_bytes"], expected_masked.len());
+    assert_eq!(
+        f.request(r_direct["request"].as_str().unwrap())["words"],
+        expected_masked
+    );
+
+    f.files.insert(
+        "/tmp/words-secret.txt".into(),
+        prompt_with_code.as_bytes().to_vec(),
+    );
+    let q_file = with(
+        with(
+            without(rec(), "words"),
+            "words_file",
+            json!("/tmp/words-secret.txt"),
+        ),
+        "request_id",
+        json!("m-file"),
+    );
+    let r_file = run(&mut f, &q_file);
+    assert_eq!(
+        f.request(r_file["request"].as_str().unwrap())["words"],
+        expected_masked
+    );
+
+    let rec_path = format!("{DIR}secret-session.jsonl");
+    let claude_line = json!({
+        "type": "user",
+        "origin": {"kind": "human"},
+        "timestamp": "2026-11-16T03:04:05.123Z",
+        "message": {"content": prompt_with_code}
+    });
+    f.files
+        .insert(rec_path.clone(), format!("{claude_line}\n").into_bytes());
+    let mut q_from = from("2026-11-16T03:04:05");
+    q_from["request_id"] = json!("m-from");
+    q_from["words_from"]["record"] = json!(rec_path);
+    let r_from = run(&mut f, &q_from);
+    assert_eq!(r_from["words_verified"], true);
+    assert_eq!(
+        f.request(r_from["request"].as_str().unwrap())["words"],
+        expected_masked
+    );
+
+    let q_sup = json!({
+        "op": "supersede",
+        "request": r_direct["request"],
+        "request_id": "m-sup",
+        "agent": "lead",
+        "session": "s1",
+        "topic": "walk/one",
+        "kind": "correction",
+        "reading": "corrected",
+        "words": format!("code: {gcode}"),
+        "said_at": "2026-11-16T03:04:06Z"
+    });
+    let r_sup = run(&mut f, &q_sup);
+    assert_eq!(
+        f.request(r_sup["request"].as_str().unwrap())["words"],
+        "code: [removed: google sign-in code]"
+    );
+
+    // 2. Claude Code `UserPromptSubmit` hook (verified against raw transcript) masks before writing.
+    let claude_hook = json!({
+        "hook_event_name": "UserPromptSubmit",
+        "session_id": "s-claude-mask",
+        "transcript_path": rec_path,
+        "cwd": "/w/work/ws-mask",
+        "prompt": prompt_with_code
+    });
+    let out_c = hook(&mut f, None, &claude_hook).unwrap();
+    assert!(
+        out_c.contains("(verified, unrouted) by the hook"),
+        "{out_c}"
+    );
+    let c_row = f
+        .requests()
+        .into_iter()
+        .find(|(_, o)| o["session"] == "s-claude-mask" && o["status"] == "current")
+        .unwrap();
+    assert_eq!(c_row.1["words_verified"], true);
+    assert_eq!(c_row.1["words"], expected_masked);
+
+    // 3. Antigravity `PreInvocation` unverified -> `Stop` upgrades to verified once transcript appears.
+    let home = f.home.as_ref().unwrap().to_str().unwrap().to_owned();
+    let agy_rec = format!(
+        "{home}/.gemini/antigravity-cli/brain/conv-mask/.system_generated/logs/transcript.jsonl"
+    );
+    let pre = json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": "conv-mask",
+        "lastUserInput": prompt_with_code,
+        "transcriptPath": agy_rec,
+        "cwd": "/w/work/ws-mask"
+    });
+    let out_a = hook(&mut f, None, &pre).unwrap();
+    assert!(
+        out_a.contains("(unverified, unrouted) by the hook"),
+        "{out_a}"
+    );
+    let unv_key = f
+        .requests()
+        .into_iter()
+        .find(|(_, o)| o["session"] == "conv-mask" && o["status"] == "current")
+        .unwrap()
+        .0
+        .clone();
+    assert_eq!(f.request(&unv_key)["words"], expected_masked);
+
+    let agy_line = json!({
+        "step_index": 0,
+        "source": "USER_EXPLICIT",
+        "type": "USER_INPUT",
+        "status": "DONE",
+        "created_at": "2026-11-17T12:00:00Z",
+        "content": format!("<USER_REQUEST>\n{prompt_with_code}\n</USER_REQUEST>")
+    });
+    f.files
+        .insert(agy_rec.clone(), format!("{agy_line}\n").into_bytes());
+    let stop = json!({
+        "hookEventName": "Stop",
+        "conversationId": "conv-mask",
+        "transcriptPath": agy_rec,
+        "continuationActive": false
+    });
+    let _ = hook(&mut f, None, &stop).unwrap();
+    assert_eq!(f.request(&unv_key)["status"], "superseded");
+    let upgraded = f
+        .requests()
+        .into_iter()
+        .find(|(_, o)| o["session"] == "conv-mask" && o["status"] == "current")
+        .unwrap();
+    assert_eq!(upgraded.1["words_verified"], true);
+    assert_eq!(upgraded.1["words"], expected_masked);
+
+    // 4. Secret straddling the 4,000-byte truncation cut of a >24,000-byte prompt is masked first.
+    let long_prompt = format!("{} {} {}", "x".repeat(3_990), gcode, "y".repeat(21_000));
+    let r_long = run(
+        &mut f,
+        &with(
+            with(rec(), "request_id", json!("m-long")),
+            "words",
+            json!(long_prompt),
+        ),
+    );
+    assert_eq!(r_long["truncated"], true);
+    let stored_long = f.request(r_long["request"].as_str().unwrap())["words"]
+        .as_str()
+        .unwrap();
+    assert!(stored_long.len() <= 4_000);
+    assert!(!stored_long.contains("Rq8Fake"), "{stored_long}");
+
+    // 5. No raw secret bytes reached ANY call to `ont`.
+    for (_, input) in &f.calls {
+        let s = input.to_string();
+        assert!(!s.contains("Rq8Fake"), "raw google code sent to store: {s}");
+        assert!(!s.contains(&gh_tok), "raw github token sent to store: {s}");
+    }
+}

@@ -28,6 +28,13 @@ pub struct Hit {
     pub line: u64,
     pub form: &'static str,
 }
+/// One matched secret span within a byte slice: its half-open byte range and its form name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Span {
+    pub start: usize,
+    pub end: usize,
+    pub form: &'static str,
+}
 
 fn name_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
@@ -36,22 +43,45 @@ fn name_byte(b: u8) -> bool {
 fn run(bytes: &[u8], from: usize, class: impl Fn(u8) -> bool) -> usize {
     bytes[from..].iter().take_while(|b| class(**b)).count()
 }
-/// Whether `bytes` holds the header of a private key from `at`.
-fn private_key(bytes: &[u8], at: usize) -> bool {
+fn find(hay: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
+    hay.get(from..)?
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .map(|p| from + p)
+}
+/// The exclusive end offset of a private key block starting at `at`, through its `-----END ...-----`
+/// footer or the end of `bytes`, or `None` when no private key header starts there.
+fn private_key_end(bytes: &[u8], at: usize) -> Option<usize> {
     const BEGIN: &[u8] = b"-----BEGIN ";
     const KEY: &[u8] = b"PRIVATE KEY";
     if !bytes[at..].starts_with(BEGIN) {
-        return false;
+        return None;
     }
     let from = at + BEGIN.len();
     let n = run(bytes, from, |b| {
         b.is_ascii_uppercase() || b.is_ascii_digit() || b == b' '
     });
-    bytes[from..from + n].windows(KEY.len()).any(|w| w == KEY)
+    if !bytes[from..from + n].windows(KEY.len()).any(|w| w == KEY) {
+        return None;
+    }
+    let end = find(bytes, from + n, b"-----END ")
+        .and_then(|e| find(bytes, e + 9, b"-----"))
+        .map_or(bytes.len(), |e| e + 5);
+    Some(end)
 }
-/// Whether the prefix `p` is at `at`, followed by a run of at least `min` bytes of `class`.
-fn prefixed(bytes: &[u8], at: usize, p: &[u8], min: usize, class: fn(u8) -> bool) -> bool {
-    bytes[at..].starts_with(p) && run(bytes, at + p.len(), class) >= min
+/// The exclusive end offset when the prefix `p` is at `at`, followed by at least `min` bytes of `class`.
+fn prefixed_end(
+    bytes: &[u8],
+    at: usize,
+    p: &[u8],
+    min: usize,
+    class: fn(u8) -> bool,
+) -> Option<usize> {
+    if !bytes[at..].starts_with(p) {
+        return None;
+    }
+    let n = run(bytes, at + p.len(), class);
+    (n >= min).then_some(at + p.len() + n)
 }
 fn alnum(b: u8) -> bool {
     b.is_ascii_alphanumeric()
@@ -65,21 +95,22 @@ fn alnum_underscore_dash(b: u8) -> bool {
 fn alnum_dash(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'-'
 }
-fn github_token(bytes: &[u8], at: usize) -> bool {
+fn github_token_end(bytes: &[u8], at: usize) -> Option<usize> {
     let rest = &bytes[at..];
-    let classic = rest.len() > 3
-        && rest.starts_with(b"gh")
-        && b"opsur".contains(&rest[2])
-        && rest[3] == b'_'
-        && run(bytes, at + 4, alnum) >= 36;
-    classic || prefixed(bytes, at, b"github_pat_", 22, alnum_underscore)
+    if rest.len() > 3 && rest.starts_with(b"gh") && b"opsur".contains(&rest[2]) && rest[3] == b'_' {
+        let n = run(bytes, at + 4, alnum);
+        if n >= 36 {
+            return Some(at + 4 + n);
+        }
+    }
+    prefixed_end(bytes, at, b"github_pat_", 22, alnum_underscore)
 }
-fn model_key(bytes: &[u8], at: usize) -> bool {
-    prefixed(bytes, at, b"sk-", 32, alnum_underscore_dash)
-        || prefixed(bytes, at, b"AIza", 35, alnum_underscore_dash)
+fn model_key_end(bytes: &[u8], at: usize) -> Option<usize> {
+    prefixed_end(bytes, at, b"sk-", 32, alnum_underscore_dash)
+        .or_else(|| prefixed_end(bytes, at, b"AIza", 35, alnum_underscore_dash))
 }
-fn tailnet_key(bytes: &[u8], at: usize) -> bool {
-    prefixed(bytes, at, b"tskey-", 20, alnum_dash)
+fn tailnet_key_end(bytes: &[u8], at: usize) -> Option<usize> {
+    prefixed_end(bytes, at, b"tskey-", 20, alnum_dash)
 }
 /// The words of a name that make a value a secret.
 const NAMES: [&str; 9] = [
@@ -133,15 +164,19 @@ impl Values {
         self.end[at] - at >= 32 && self.digit[at] && self.letter[at]
     }
 }
-/// Whether the name `bytes[start..end]` holds a word of `NAMES` and is followed by a separator and
-/// a value of (e).
-fn assigned(bytes: &[u8], (start, end): (usize, usize), values: &Values) -> bool {
+/// The value span `(start, end)` when the name `bytes[start..end]` holds a word of `NAMES` and is
+/// followed by a separator and a value of (e).
+fn assigned_span(
+    bytes: &[u8],
+    (start, end): (usize, usize),
+    values: &Values,
+) -> Option<(usize, usize)> {
     let name = bytes[start..end].to_ascii_lowercase();
     if !NAMES
         .iter()
         .any(|n| name.windows(n.len()).any(|w| w == n.as_bytes()))
     {
-        return false;
+        return None;
     }
     let mut at = end;
     if bytes.get(at).is_some_and(|b| quote(*b)) {
@@ -149,19 +184,19 @@ fn assigned(bytes: &[u8], (start, end): (usize, usize), values: &Values) -> bool
     }
     at += run(bytes, at, blank);
     // `:=`, `=` and `:` are each tried: the value may begin with the `=` of a `:`.
-    [&b":="[..], b"=", b":"].iter().any(|sep| {
+    [&b":="[..], b"=", b":"].iter().find_map(|sep| {
         if !bytes[at..].starts_with(sep) {
-            return false;
+            return None;
         }
         let mut v = at + sep.len();
         v += run(bytes, v, blank);
         if bytes.get(v).is_some_and(|b| quote(*b)) {
             v += 1;
         }
-        values.secret(v)
+        values.secret(v).then_some((v, values.end[v]))
     })
 }
-fn assigned_value(bytes: &[u8]) -> bool {
+fn each_assigned(bytes: &[u8], mut f: impl FnMut(usize, usize) -> bool) -> bool {
     let mut values = None;
     let mut i = 0;
     while i < bytes.len() {
@@ -173,28 +208,77 @@ fn assigned_value(bytes: &[u8]) -> bool {
             continue;
         }
         let values = values.get_or_insert_with(|| Values::of(bytes));
-        if assigned(bytes, (i, i + n), values) {
+        if let Some((start, end)) = assigned_span(bytes, (i, i + n), values)
+            && f(start, end)
+        {
             return true;
         }
         i += n;
     }
     false
 }
+/// Every secret span of the five forms of `form` that `bytes` holds.
+pub(crate) fn spans(bytes: &[u8]) -> Vec<Span> {
+    let mut out = vec![];
+    let at_boundary = |i: usize| i == 0 || !name_byte(bytes[i - 1]);
+    for i in 0..bytes.len() {
+        if let Some(end) = private_key_end(bytes, i) {
+            out.push(Span {
+                start: i,
+                end,
+                form: "private_key",
+            });
+            continue;
+        }
+        if !at_boundary(i) {
+            continue;
+        }
+        if let Some(end) = github_token_end(bytes, i) {
+            out.push(Span {
+                start: i,
+                end,
+                form: "github_token",
+            });
+        } else if let Some(end) = model_key_end(bytes, i) {
+            out.push(Span {
+                start: i,
+                end,
+                form: "model_key",
+            });
+        } else if let Some(end) = tailnet_key_end(bytes, i) {
+            out.push(Span {
+                start: i,
+                end,
+                form: "tailnet_key",
+            });
+        }
+    }
+    each_assigned(bytes, |start, end| {
+        out.push(Span {
+            start,
+            end,
+            form: "assigned_value",
+        });
+        false
+    });
+    out
+}
 /// The first form, in the order of the specification, that the line holds.
 pub fn form(line: &[u8]) -> Option<&'static str> {
     let at_boundary = |i: usize| i == 0 || !name_byte(line[i - 1]);
-    let any = |f: fn(&[u8], usize) -> bool| (0..line.len()).any(|i| f(line, i));
-    let any_bounded =
-        |f: fn(&[u8], usize) -> bool| (0..line.len()).any(|i| at_boundary(i) && f(line, i));
-    if any(private_key) {
+    let any = |f: fn(&[u8], usize) -> Option<usize>| (0..line.len()).any(|i| f(line, i).is_some());
+    let any_bounded = |f: fn(&[u8], usize) -> Option<usize>| {
+        (0..line.len()).any(|i| at_boundary(i) && f(line, i).is_some())
+    };
+    if any(private_key_end) {
         Some("private_key")
-    } else if any_bounded(github_token) {
+    } else if any_bounded(github_token_end) {
         Some("github_token")
-    } else if any_bounded(model_key) {
+    } else if any_bounded(model_key_end) {
         Some("model_key")
-    } else if any_bounded(tailnet_key) {
+    } else if any_bounded(tailnet_key_end) {
         Some("tailnet_key")
-    } else if assigned_value(line) {
+    } else if each_assigned(line, |_, _| true) {
         Some("assigned_value")
     } else {
         None
