@@ -3063,26 +3063,16 @@ fn deliver_pair(
         };
     let mut h = (bin_handle, cnt_handle);
     let mut code = first_code(&ran[content_idx..]);
+    let mut pg_err = None;
     let (outcome, to) = if pair_at(s, c, &file, &tip) {
-        // Activate/verify PG DDL before marking committed and closing installed.
+        // Activate or verify PostgreSQL DDL after the pair is at the tip. A failure still fsyncs,
+        // writes the committed marker, runs the unit step, and closes the attempt installed with
+        // the DDL error code so the next call repairs it on the current path.
         if let Err(e) = pg_ddl_step(s, c, PgDdlStage::Activate) {
-            ds["state"] = json!("rollback_failed");
-            ds["rollback_binary"] = json!(h.0);
-            ds["rollback_content"] = json!(h.1);
-            if let Some(build) = c.build_seconds {
-                ds["build_seconds"] = json!(build);
+            if code.is_null() {
+                code = json!(e.0);
             }
-            if write_deploy_state(&c.state, &ds).is_err() {
-                return Err(No(
-                    "deploy_state_write_failed",
-                    json!({"stage": "pg_ddl_activate_failed"}),
-                ));
-            }
-            let p =
-                json!({"install": c.rec["install"], "outcome": "failed", "to": tip, "code": e.0});
-            close(s, c, &request, p, h);
-            c.rec["index"]["after"] = json!(index(s, c));
-            return Err(e);
+            pg_err = Some(e);
         }
         // Fsync swapped binary + swapped content/ files + parent dirs strictly before writing committed.
         // On fsync or terminal marker write failure, leave marker=staging and store=running so the next
@@ -3197,6 +3187,9 @@ fn deliver_pair(
     let p = json!({"install": c.rec["install"], "outcome": outcome, "to": to, "code": code});
     close(s, c, &request, p, h);
     c.rec["index"]["after"] = json!(index(s, c));
+    if let Some(e) = pg_err {
+        return Err(e);
+    }
     Ok(())
 }
 /// `start_install` (absent members dropped); only an answer `applied` that names the created

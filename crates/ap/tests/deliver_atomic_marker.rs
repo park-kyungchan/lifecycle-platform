@@ -113,6 +113,8 @@ type Hook = Box<dyn Fn(&Path)>;
 
 struct Mock {
     t: PathBuf,
+    tip_num: u32,
+    backup_seq: u32,
     file: Option<String>,
     tree: Option<String>,
     bytes: Vec<u8>,
@@ -152,6 +154,8 @@ impl Mock {
         let from = c(0);
         let mut m = Self {
             t,
+            tip_num: 1,
+            backup_seq: 0,
             file: Some(from.clone()),
             tree: Some(from.clone()),
             bytes: binary_bytes(&from),
@@ -323,7 +327,7 @@ impl System for Mock {
                 match words.as_slice() {
                     ["init", ..] | ["fetch", ..] | ["checkout", ..] => Self::text(true, ""),
                     ["rev-parse", "--verify", "refs/remotes/origin/main^{commit}"] => {
-                        Self::text(true, &format!("{}\n", c(1)))
+                        Self::text(true, &format!("{}\n", c(self.tip_num)))
                     }
                     ["rev-parse", "--git-path", "objects"] => {
                         Self::text(true, &format!("{}\n", self.p("state/r/objects")))
@@ -332,7 +336,10 @@ impl System for Mock {
                         let t = format!("{:040x}", 0x999u32);
                         Self::text(true, &format!("{t}\n{t}\n"))
                     }
-                    ["merge-base", _a, _b] => Self::text(true, &format!("{}\n", c(0))),
+                    ["merge-base", a, _b] => {
+                        let clean = a.strip_suffix("^{commit}").unwrap_or(a);
+                        Self::text(true, &format!("{clean}\n"))
+                    }
                     ["ls-tree", _, "--", "engine"] => {
                         Self::text(true, &format!("040000 tree {}\tengine\n", ec(0)))
                     }
@@ -356,16 +363,24 @@ impl System for Mock {
                             Self::text(false, "")
                         }
                     }
-                    ["rev-list", "--first-parent", "--parents", _range] => {
-                        Self::text(true, &format!("{} {} {}\n", c(1), c(0), h(1)))
-                    }
+                    ["rev-list", "--first-parent", "--parents", _range] => Self::text(
+                        true,
+                        &format!(
+                            "{} {} {}\n",
+                            c(self.tip_num),
+                            c(self.tip_num - 1),
+                            h(self.tip_num)
+                        ),
+                    ),
                     ["rev-list", "--first-parent", _range] => {
-                        Self::text(true, &format!("{}\n", c(1)))
+                        Self::text(true, &format!("{}\n", c(self.tip_num)))
                     }
                     ["rev-list", "--parents", "-n", "1", commit] => {
                         let clean = commit.strip_suffix("^{commit}").unwrap_or(commit);
                         if clean == c(1) {
                             Self::text(true, &format!("{} {} {}\n", c(1), c(0), h(1)))
+                        } else if clean == c(2) {
+                            Self::text(true, &format!("{} {} {}\n", c(2), c(1), h(2)))
                         } else {
                             Self::text(false, "")
                         }
@@ -405,7 +420,21 @@ impl System for Mock {
                                 .cloned()
                                 .collect::<Vec<_>>()
                         }
-                        "review" | "unit_review" => self.reviews.clone(),
+                        "review" | "unit_review" => {
+                            let want_head = body["where"]["all"].as_array().and_then(|all| {
+                                all.iter().find_map(|x| {
+                                    (x["eq"][0] == "head").then(|| x["eq"][1].as_str().unwrap())
+                                })
+                            });
+                            self.reviews
+                                .iter()
+                                .filter(|o| {
+                                    want_head
+                                        .is_none_or(|hd| o["head"]["fields"]["head"]["value"] == hd)
+                                })
+                                .cloned()
+                                .collect::<Vec<_>>()
+                        }
                         "merge" => self.merges.clone(),
                         _ => vec![],
                     };
@@ -562,8 +591,9 @@ impl System for Mock {
             }
             "content-backup" => {
                 let from = self.tree.clone().unwrap_or_else(|| c(0));
-                let (path, s) =
-                    self.write_content_backup(&from, "agents-before-20261221T000000Z-1.tar");
+                self.backup_seq += 1;
+                let tar_name = format!("agents-before-20261221T000000Z-{}.tar", self.backup_seq);
+                let (path, s) = self.write_content_backup(&from, &tar_name);
                 let printed_sha = if self.bad_content_backup_sha {
                     "f".repeat(64)
                 } else {
@@ -1384,31 +1414,90 @@ fn r2_1_staging_marker_write_failure_leaves_store_running_and_no_swap() {
 }
 
 #[test]
-fn r2_2_pg_ddl_activate_failure_writes_rollback_failed_and_w3a_requires_running() {
-    // 1. Live pg_ddl_step(Activate) failure after pair_at(&tip) writes rollback_failed BEFORE
-    //    closing store failed, so next startup never flips staging -> committed.
+fn r2_2_pg_ddl_activate_failure_commits_and_resumes_and_w3a_requires_running() {
+    // 1. A failed pg_ddl_step(Activate) after pair_at(&tip) still writes committed, runs the
+    //    unit step, closes the attempt installed with pg_ddl_failed, and returns the error so the
+    //    next call repairs DDL on the current path once the cause is cleared.
     let mut m = Mock::new("r2-pg-ddl-fail");
+    m.timer_mode = true;
     m.on_ap_hook = Some(Box::new(|t| {
         fs::write(t.join("ont-state/ont/v2/backend.json"), "{corrupt").unwrap();
     }));
     let (v, exit) = m.run();
-    assert_eq!(exit, 4, "{v}");
+    assert_eq!(exit, 2, "{v}");
+    assert_eq!(v["end"], "refused", "{v}");
     assert_eq!(v["code"], "pg_ddl_failed", "{v}");
-    assert_eq!(m.read_marker().unwrap()["state"], "rollback_failed");
+    assert!(
+        v["units"].is_array(),
+        "unit step must run before close: {v}"
+    );
+    assert_eq!(m.read_marker().unwrap()["state"], "committed");
     assert_eq!(m.closes.len(), 1);
-    assert_eq!(m.closes[0]["parameters"]["outcome"], "failed");
+    assert_eq!(m.closes[0]["parameters"]["outcome"], "installed");
+    assert_eq!(m.closes[0]["parameters"]["to"], c(1));
     assert_eq!(m.closes[0]["parameters"]["code"], "pg_ddl_failed");
-    // Next startup halts on rollback_failed instead of flipping to committed.
+
+    // Once the store step cause is cleared, the next call repairs on the current path.
+    fs::remove_file(m.t.join("ont-state/ont/v2/backend.json")).unwrap();
     m.launched.clear();
     m.on_ap_hook = None;
     let (v2, exit2) = m.run();
-    assert_eq!(exit2, 4, "{v2}");
-    assert_eq!(v2["code"], "rollback_failed", "{v2}");
-    assert_eq!(m.read_marker().unwrap()["state"], "rollback_failed");
+    assert_eq!(exit2, 0, "{v2}");
+    assert!(
+        matches!(v2["end"].as_str(), Some("current" | "ddl_activated")),
+        "{v2}"
+    );
+    assert_eq!(m.read_marker().unwrap()["state"], "committed");
     assert!(m.launched.is_empty());
 
-    // 2. W3a recovery with staging marker + pair_at(&target) but store install NOT running
-    //    must refuse without flipping staging -> committed.
+    // 2. While the store step still fails, a new tip T2 can still be delivered.
+    let mut m = Mock::new("r2-pg-ddl-new-tip");
+    m.timer_mode = true;
+    m.on_ap_hook = Some(Box::new(|t| {
+        fs::write(t.join("ont-state/ont/v2/backend.json"), "{corrupt").unwrap();
+    }));
+    let (v1, exit1) = m.run();
+    assert_eq!(exit1, 2, "{v1}");
+    assert_eq!(v1["code"], "pg_ddl_failed", "{v1}");
+    assert_eq!(m.read_marker().unwrap()["state"], "committed");
+
+    // Leave backend.json corrupt so the store step still fails, and advance origin/main to T2.
+    m.launched.clear();
+    m.on_ap_hook = None;
+    m.tip_num = 2;
+    m.content_tree_after = Some(Some(c(2)));
+    m.ap_file_after = Some(Some(c(2)));
+    let report_path = m.p("report.md");
+    let report_sha = sha(&fs::read(&report_path).unwrap());
+    m.reviews.push(json!({
+        "id": oid("unit_review", "rv-2"),
+        "head": {"fields": {
+            "kind": {"value": "packet"},
+            "repository": {"value": "o/r"},
+            "head": {"value": h(2)},
+            "verdict": {"value": "accept"},
+            "status": {"value": "closed"},
+            "report": {"value": report_path},
+            "report_sha256": {"value": report_sha},
+        }}
+    }));
+    let (v2, exit2) = m.run();
+    assert_eq!(exit2, 2, "{v2}");
+    assert_eq!(v2["code"], "pg_ddl_failed", "{v2}");
+    assert!(
+        m.launched.contains(&"content".to_owned()) && m.launched.contains(&"ap".to_owned()),
+        "installers for T2 must run even while the store step still fails: {:?}",
+        m.launched
+    );
+    assert_eq!(m.read_marker().unwrap()["state"], "committed");
+    assert_eq!(m.read_marker().unwrap()["target_commit"], c(2));
+    assert_eq!(m.closes.len(), 2);
+    assert_eq!(m.closes[1]["parameters"]["outcome"], "installed");
+    assert_eq!(m.closes[1]["parameters"]["to"], c(2));
+    assert_eq!(m.closes[1]["parameters"]["code"], "pg_ddl_failed");
+
+    // 3. W3a recovery with a staging marker at target when the store install is not running
+    //    must refuse without flipping staging to committed.
     let mut m = Mock::new("r2-w3a-not-running");
     let (ap_bk, ap_sha) = m.write_ap_backup(&c(0));
     let (cnt_bk, cnt_sha) = m.write_content_backup(&c(0), "agents-before-20261221T000000Z-20.tar");
