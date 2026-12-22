@@ -10406,5 +10406,4 @@ mod pg_ddl_tests {
         drop(copy);
         let _ = std::fs::remove_file(path);
     }
-
 }
