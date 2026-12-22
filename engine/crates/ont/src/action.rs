@@ -473,7 +473,7 @@ fn parse_decimal_ok(s: &str) -> bool {
         && int.bytes().all(|b| b.is_ascii_digit())
         && frac.is_none_or(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()))
 }
-fn valid_date(s: &str) -> bool {
+pub(crate) fn valid_date(s: &str) -> bool {
     let b = s.as_bytes();
     b.len() == 10
         && b[4] == b'-'
@@ -556,19 +556,49 @@ pub(crate) struct DeclaredParameter<'a> {
     pub max_bytes: Option<u64>,
 }
 
-/// Check supplied parameters against their declarations, in declaration
-/// order: an undeclared one, a missing required one and a value of the
-/// wrong type are `invalid_parameter` (`declared_by` names where the
-/// caller finds the declarations); a `null` optional one is left out.
+/// Check supplied parameters against their declarations. Every undeclared
+/// one, every missing required one and every value of the wrong type is
+/// reported in one `invalid_parameter` (`declared_by` names where the caller
+/// finds the declarations); a `null` optional one is left out.
 pub(crate) fn check_parameter_values(
     schema: &Schema,
     declared: &[DeclaredParameter<'_>],
     params: &Value,
     declared_by: &str,
 ) -> Result<BTreeMap<String, Value>, Failure> {
+    let (out, problems) = parameter_problems(schema, declared, params, declared_by)?;
+    refuse_problems(schema, declared, problems)?;
+    Ok(out)
+}
+
+/// One fault of a supplied parameter.
+struct Problem {
+    field: String,
+    rule: String,
+    hint: String,
+}
+impl Problem {
+    fn new(field: String, rule: impl Into<String>, hint: String) -> Self {
+        Self {
+            field,
+            rule: rule.into(),
+            hint,
+        }
+    }
+}
+
+/// The accepted values and every fault: undeclared names first, then the
+/// declared parameters in declaration order.
+fn parameter_problems(
+    schema: &Schema,
+    declared: &[DeclaredParameter<'_>],
+    params: &Value,
+    declared_by: &str,
+) -> Result<(BTreeMap<String, Value>, Vec<Problem>), Failure> {
     let Some(obj) = params.as_object() else {
         return Err(Refusal::input("invalid_request", "/parameters", "a JSON object").into());
     };
+    let mut problems = Vec::new();
     for key in obj.keys() {
         if !declared.iter().any(|d| d.name == key) {
             let hint = if declared.is_empty() {
@@ -583,9 +613,9 @@ pub(crate) fn check_parameter_values(
                     .collect();
                 format!("Declared parameters: {}", list.join(", "))
             };
-            return Err(invalid_parameter_with_hint(
-                &parameter_field(key),
-                &format!("parameter must be declared by {declared_by}"),
+            problems.push(Problem::new(
+                parameter_field(key),
+                format!("parameter must be declared by {declared_by}"),
                 hint,
             ));
         }
@@ -596,8 +626,8 @@ pub(crate) fn check_parameter_values(
         match obj.get(name) {
             None => {
                 if def.required {
-                    return Err(invalid_parameter_with_hint(
-                        &parameter_field(name),
+                    problems.push(Problem::new(
+                        parameter_field(name),
                         "required parameter",
                         format!(
                             "Pass required parameter '{name}' of type {}.",
@@ -609,35 +639,154 @@ pub(crate) fn check_parameter_values(
             Some(Value::Null) if !def.required => {}
             Some(v) => {
                 if !value_matches(schema, def.ty, v) {
-                    return Err(invalid_parameter_with_hint(
-                        &parameter_field(name),
-                        &format!(
-                            "must satisfy declared type {} and its value-type constraints",
-                            serde_json::to_value(def.ty).unwrap_or(Value::Null)
-                        ),
+                    let hint = if base_type(schema, def.ty) == Some(ScalarType::Date)
+                        && v.as_str().is_some_and(is_time)
+                    {
+                        format!("Parameter '{name}' takes a date YYYY-MM-DD, not a time.")
+                    } else {
                         format!(
                             "Parameter '{name}' requires type {}.",
                             describe_parameter_type(schema, def.ty)
+                        )
+                    };
+                    problems.push(Problem::new(
+                        parameter_field(name),
+                        format!(
+                            "must satisfy declared type {} and its value-type constraints",
+                            serde_json::to_value(def.ty).unwrap_or(Value::Null)
                         ),
+                        hint,
                     ));
-                }
-                if let (Some(limit), Value::String(s)) = (def.max_bytes, v)
+                } else if let (Some(limit), Value::String(s)) = (def.max_bytes, v)
                     && s.len() as u64 > limit
                 {
-                    return Err(invalid_parameter_with_hint(
-                        &parameter_field(name),
-                        &format!("string at most {limit} UTF-8 bytes"),
+                    problems.push(Problem::new(
+                        parameter_field(name),
+                        format!("string at most {limit} UTF-8 bytes"),
                         format!(
                             "Parameter '{name}' (type {}) must be at most {limit} UTF-8 bytes.",
                             describe_parameter_type(schema, def.ty)
                         ),
                     ));
+                } else {
+                    out.insert(name.to_string(), v.clone());
                 }
-                out.insert(name.to_string(), v.clone());
             }
         }
     }
-    Ok(out)
+    Ok((out, problems))
+}
+
+/// The one refusal of `problems`: `field`, `rule` and `parameter` of the first,
+/// every one under `problems`, the declared `parameters` and, when one can be
+/// built from the types alone, an `example` of the required ones.
+fn refuse_problems(
+    schema: &Schema,
+    declared: &[DeclaredParameter<'_>],
+    problems: Vec<Problem>,
+) -> Result<(), Failure> {
+    let Some(first) = problems.first() else {
+        return Ok(());
+    };
+    let hints: Vec<&str> = problems.iter().map(|p| p.hint.as_str()).collect();
+    let listed: Vec<Value> = problems
+        .iter()
+        .map(|p| {
+            let mut one = parameter_refusal(&p.field, &p.rule).extra;
+            one.insert("hint".into(), json!(p.hint));
+            Value::Object(one)
+        })
+        .collect();
+    let parameters: Vec<Value> = declared
+        .iter()
+        .map(|d| json!({"name":d.name,"type":d.ty,"required":d.required}))
+        .collect();
+    let mut refusal = parameter_refusal(&first.field, &first.rule)
+        .with("hint", json!(hints.join(" ")))
+        .with("problems", Value::Array(listed))
+        .with("parameters", Value::Array(parameters));
+    let example: Option<Map<String, Value>> = declared
+        .iter()
+        .filter(|d| d.required)
+        .map(|d| {
+            example_value(schema, d.ty)
+                .filter(|v| {
+                    d.max_bytes
+                        .zip(v.as_str())
+                        .is_none_or(|(limit, s)| s.len() as u64 <= limit)
+                })
+                .map(|v| (d.name.to_string(), v))
+        })
+        .collect();
+    if let Some(example) = example {
+        refusal = refusal.with("example", Value::Object(example));
+    }
+    Err(refusal.into())
+}
+
+/// A synthetic value of `ty` that passes its type check, if one is found.
+fn example_value(schema: &Schema, ty: &PropertyType) -> Option<Value> {
+    let zeros = |n: usize| json!("0".repeat(n));
+    let candidates = match ty {
+        PropertyType::Scalar(s) => vec![match s {
+            ScalarType::String => json!("example"),
+            ScalarType::Integer => json!(1),
+            ScalarType::Boolean => json!(true),
+            ScalarType::Decimal => json!("1"),
+            ScalarType::Timestamp => json!(1_767_225_600),
+            ScalarType::Date => json!("2026-01-01"),
+        }],
+        PropertyType::Ref(r) => schema
+            .object_types
+            .keys()
+            .filter(|t| schema.reference_admits(&r.target, t))
+            .map(|t| {
+                json!({"object_type":t,"native_key":"example","namespace":{
+                    "instance":schema.namespace.instance,"account":schema.namespace.account}})
+            })
+            .collect(),
+        PropertyType::Array(a) => vec![json!([example_value(schema, &a.array)?])],
+        PropertyType::Struct(st) => vec![Value::Object(
+            st.struct_
+                .iter()
+                .map(|(k, t)| Some((k.clone(), example_value(schema, t)?)))
+                .collect::<Option<_>>()?,
+        )],
+        PropertyType::ValueType(vt) => {
+            let def = schema.value_types.get(&vt.value_type)?;
+            let mut all: Vec<Value> = def.enum_values.clone().unwrap_or_default();
+            all.extend(def.min.clone());
+            all.extend(def.max.clone());
+            all.extend(example_value(schema, &PropertyType::Scalar(def.base)));
+            all.extend([
+                json!("2026-01-01T00:00:00Z"),
+                zeros(16),
+                zeros(32),
+                zeros(40),
+                zeros(64),
+                json!("/tmp/example"),
+                json!("example.service"),
+            ]);
+            all
+        }
+    };
+    candidates
+        .into_iter()
+        .find(|v| value_matches(schema, ty, v))
+}
+
+/// The scalar a type rests on: its own, or its value type's base.
+pub(crate) fn base_type(schema: &Schema, ty: &PropertyType) -> Option<ScalarType> {
+    match ty {
+        PropertyType::Scalar(s) => Some(*s),
+        PropertyType::ValueType(vt) => schema.value_types.get(&vt.value_type).map(|d| d.base),
+        _ => None,
+    }
+}
+
+/// A date followed by a time of day.
+fn is_time(s: &str) -> bool {
+    s.get(..10).is_some_and(valid_date) && matches!(s.as_bytes().get(10), Some(b'T' | b' '))
 }
 
 pub(crate) fn validate_parameters(
@@ -655,7 +804,7 @@ pub(crate) fn validate_parameters(
             max_bytes: def.max_bytes,
         })
         .collect();
-    let out = check_parameter_values(schema, &declared, params, "action list")?;
+    let (out, mut problems) = parameter_problems(schema, &declared, params, "action list")?;
     // The validated id supplies the local creation key, so its namespace must
     // name this domain too. Both entry points and the apply transaction use this.
     for rule in &at.rules {
@@ -671,8 +820,8 @@ pub(crate) fn validate_parameters(
             && let Some(id) = out.get(name).and_then(id_from_value)
             && id.namespace != schema.namespace
         {
-            return Err(invalid_parameter_with_hint(
-                &format!("{}/namespace", parameter_field(name)),
+            problems.push(Problem::new(
+                format!("{}/namespace", parameter_field(name)),
                 "key reference namespace must equal the action domain namespace",
                 format!(
                     "Parameter '{name}' (type {}) must use namespace {{\"instance\":\"{}\",\"account\":\"{}\"}}.",
@@ -686,6 +835,7 @@ pub(crate) fn validate_parameters(
             ));
         }
     }
+    refuse_problems(schema, &declared, problems)?;
     Ok(out)
 }
 

@@ -63,6 +63,8 @@ struct Cli {
     render_args: std::collections::BTreeMap<String, String>,
     /// `--markdown`: `schema plan` answers its Markdown table.
     markdown: bool,
+    /// `--full`: `action list` answers the full definitions.
+    full: bool,
     /// `--accepted-by KEY`: the request that accepted the plan of a
     /// `schema install` on the second store core.
     accepted_by: Option<String>,
@@ -134,6 +136,7 @@ fn parse_args(args: &[String]) -> Result<Cli, Refusal> {
         render_options: Default::default(),
         render_args: Default::default(),
         markdown: false,
+        full: false,
         accepted_by: None,
         stdin_terminal: false,
         no_prune: false,
@@ -257,6 +260,7 @@ fn parse_args(args: &[String]) -> Result<Cli, Refusal> {
                 }
             }
             "--markdown" => cli.markdown = true,
+            "--full" => cli.full = true,
             "--accepted-by" => {
                 cli.accepted_by = Some(
                     it.next()
@@ -650,7 +654,10 @@ fn dispatch_command(
 ) -> Result<Answer, Failure> {
     check_options(cli, command)?;
     check_legacy_default(cli)?;
-    if cli.stdin_terminal && reads_request(cli, command) {
+    if cli.stdin_terminal
+        && reads_request(cli, command)
+        && !(command == crate::usage::Command::Fn && cli.command.len() > 2)
+    {
         return Err(Refusal::input(
             "invalid_request",
             "",
@@ -732,11 +739,12 @@ fn dispatch_command(
             );
         }
         ActionList => {
-            return crate::action::list_actions_sql(
+            let answer = crate::action::list_actions_sql(
                 ctx,
                 &ListActionsRequest::parse(&read_request(stdin)?)?,
                 dir,
-            );
+            )?;
+            return narrow_actions(answer, cli.command.get(2).map(String::as_str), cli.full);
         }
         ActionValidate => {
             let (request, ctx) = action_request(stdin, ctx)?;
@@ -767,11 +775,18 @@ fn dispatch_command(
             );
         }
         Fn => {
-            return crate::function::call_sql(
-                ctx,
-                &crate::function::FnRequest::parse_stdin(&cli.command[1], &read_request(stdin)?)?,
-                dir,
-            );
+            let pairs = cli.command.get(2..).unwrap_or_default();
+            // With `key=value` arguments a terminal holds no request.
+            let input = if cli.stdin_terminal && !pairs.is_empty() {
+                Vec::new()
+            } else {
+                read_request(stdin)?
+            };
+            let mut request = crate::function::FnRequest::parse_stdin(&cli.command[1], &input)?;
+            if !pairs.is_empty() {
+                crate::function::add_arguments(&mut request, pairs, dir)?;
+            }
+            return crate::function::call_sql(ctx, &request, dir);
         }
         PgCheckDdl => return crate::pg_ddl::run_check(&cli.pg_ddl),
         PgRefreshDdl => return crate::pg_ddl::run_refresh(&cli.pg_ddl),
@@ -781,6 +796,37 @@ fn dispatch_command(
         SchemaGen | Mcp | Serve => return Err(invalid_argument("command").into()),
     };
     execute_sql(op, &read_request(stdin)?, ctx, dir)
+}
+
+/// The answer of the command `action list` (`specs/ont/action.md` R121): with
+/// a NAME the full definitions of that action, with `--full` every one, else
+/// the domain, name and first description line of each.
+fn narrow_actions(mut answer: Answer, name: Option<&str>, full: bool) -> Result<Answer, Failure> {
+    let Answer::Enveloped { result, .. } = &mut answer else {
+        return Ok(answer);
+    };
+    let Some(actions) = result.get_mut("actions").and_then(Value::as_array_mut) else {
+        return Ok(answer);
+    };
+    if let Some(name) = name {
+        actions.retain(|a| a["name"] == name);
+        if actions.is_empty() {
+            return Err(Refusal::input(
+                "unknown_action",
+                "NAME",
+                "an installed action type; use action list",
+            )
+            .into());
+        }
+    } else if !full {
+        for action in actions {
+            let line = action["description"]
+                .as_str()
+                .and_then(|d| d.lines().next());
+            *action = json!({"domain":action["domain"],"name":action["name"],"description":line});
+        }
+    }
+    Ok(answer)
 }
 
 /// The request of `schema install --from CHECKOUT --commit SHA --path PATH`;
@@ -874,7 +920,6 @@ pub(crate) fn render(result: Result<Answer, Failure>, now: u64) -> Outcome {
             body.insert("status".into(), json!("refused"));
             body.insert("code".into(), json!(refusal.code));
             body.extend(refusal.extra);
-            body.entry("trust_limit").or_insert(json!(TRUST_LIMIT));
             Outcome::line(&Value::Object(body), 2)
         }
         Err(Failure::Internal(i)) => Outcome {

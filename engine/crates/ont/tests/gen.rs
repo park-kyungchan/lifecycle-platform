@@ -49,7 +49,7 @@ fn refusal(out: &ont::Outcome) -> Value {
     assert_eq!(out.stdout.matches('\n').count(), 1, "{}", out.stdout);
     let body: Value = serde_json::from_str(&out.stdout).unwrap();
     assert_eq!(body["status"], "refused", "{body}");
-    assert!(body["trust_limit"].is_string(), "{body}");
+    assert!(body.get("trust_limit").is_none(), "{body}");
     body
 }
 
