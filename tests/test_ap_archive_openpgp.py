@@ -60,6 +60,8 @@ class UploadStreamTests(unittest.TestCase):
     # spec: specs/ap/archive.md#R44
     def test_a_key_that_asks_for_aead_is_accepted(self):
         recipient, gpg = self.aead_recipient()
+        # A GnuPG of some distributions writes no AEAD whatever the key asks for, so the run forces the packet.
+        self.fake("gpg", f'exec "{shutil.which("gpg")}" --force-ocb "$@"')
         ok, count, code = self.stream(recipient)
         self.assertEqual((ok, code), (True, None))
         self.assertEqual(count, self.sent.stat().st_size)
