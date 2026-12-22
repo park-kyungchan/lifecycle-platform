@@ -8014,7 +8014,7 @@ mod tests {
         assert_eq!(
             notes,
             [
-                "check: waiting up to 240s for the cloud (cloud_engine_differs)",
+                "check: waiting up to 60s for the cloud (cloud_engine_differs)",
                 "check: cloud engine sync refused (deliver_lock_busy)"
             ]
         );

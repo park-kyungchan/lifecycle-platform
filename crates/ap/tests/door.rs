@@ -1105,7 +1105,7 @@ fn door_refuses_a_whole_suite_of_every_stage_role() {
     if on_pc() {
         return;
     }
-    let whole: [&[&str]; 33] = [
+    let whole: [&[&str]; 34] = [
         &["./check"],
         &["./check", "all"],
         &["./check", "all", "more"],

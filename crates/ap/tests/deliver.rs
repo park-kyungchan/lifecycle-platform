@@ -5020,13 +5020,10 @@ fn r62_a_new_engine_reaches_the_pc_before_anything_else_of_the_call() {
         "{v}"
     );
     assert_eq!(v["checkouts"][0]["result"], "forwarded", "{v}");
-    let at = |found: &dyn Fn(&(String, Vec<String>, Value)) -> bool| {
-        let hits: Vec<usize> = (0..w.calls.len()).filter(|&i| found(&w.calls[i])).collect();
-        (hits[0], hits[hits.len() - 1])
-    };
-    let pushes = at(&|(p, _, _)| p == "tailscale");
-    let checkouts = at(&|(p, a, _)| p == "git" && a[0] == "--no-optional-locks");
-    assert!(pushes.1 < checkouts.0, "{pushes:?} {checkouts:?}");
+    let last_push = w.calls.iter().rposition(|(p, _, _)| p == "tailscale");
+    let first_checkout =
+        (w.calls.iter()).position(|(p, a, _)| p == "git" && a[0] == "--no-optional-locks");
+    assert!(last_push.is_some() && last_push < first_checkout);
     // The whole time an installer of the call runs, the delivery says that it wants the build lock.
     assert!(!w.build_wanted.is_empty() && w.build_wanted.iter().all(|&b| b));
     assert!(!record_locked(&w.p("build.lock")), "after the call");
