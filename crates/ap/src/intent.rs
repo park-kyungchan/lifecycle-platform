@@ -1584,15 +1584,7 @@ fn refusal(f: Failure, mut done: Done) -> Box<Refusal> {
 /// The call: the answer, or the refusal with how far the call went.
 pub fn execute(s: &mut impl System, store: Option<&str>, r: &Value) -> Result<Value, Box<Refusal>> {
     let mut done = Done::default();
-    let result = match crate::client::resolve(s, store) {
-        Ok(Some(endpoint)) => {
-            let mut transport = crate::client::Transport::new(s, endpoint);
-            run(&mut transport, store, r, &mut done)
-        }
-        Ok(None) => run(s, store, r, &mut done),
-        Err(f) => Err(f),
-    };
-    result.map_err(|f| refusal(f, done))
+    run(s, store, r, &mut done).map_err(|f| refusal(f, done))
 }
 pub fn cli(argv: &[OsString]) -> ExitCode {
     if argv.first().is_some_and(|v| v == "check-design") {

@@ -844,69 +844,16 @@ pub fn hook(s: &mut impl System, store: Option<&str>, r: &Value) -> Option<Strin
         return None;
     }
     if let Some(event) = r["hook_event_name"].as_str() {
-        let remote = match crate::client::resolve(s, store) {
-            Ok(endpoint) => endpoint,
-            Err(f) => {
-                return (event == "UserPromptSubmit").then(|| {
-                    let path = r["transcript_path"].as_str().filter(|p| admitted(s, p));
-                    let record =
-                        path.map_or(String::new(), |p| format!("; its session record is {p}"));
-                    let code = store::code(&f);
-                    format!(
-                        "ap request: not recorded by the hook ({code}). If this message is the user's, record it \
-                         with ap request{record}."
-                    )
-                });
-            }
-        };
-        return match (event, remote) {
-            ("UserPromptSubmit", Some(ep)) => {
-                let mut transport = crate::client::Transport::new(s, ep);
-                prompt_hook(&mut transport, store, r)
-            }
-            ("UserPromptSubmit", None) => prompt_hook(s, store, r),
-            ("Stop", Some(ep)) => {
-                let mut transport = crate::client::Transport::new(s, ep);
-                stop_hook(&mut transport, store, r)
-            }
-            ("Stop", None) => stop_hook(s, store, r),
+        return match event {
+            "UserPromptSubmit" => prompt_hook(s, store, r),
+            "Stop" => stop_hook(s, store, r),
             _ => None,
         };
     }
     let event = r["hookEventName"].as_str()?;
-    if !matches!(event, "PreInvocation" | "Stop") {
-        return None;
-    }
-    let remote = match crate::client::resolve(s, store) {
-        Ok(endpoint) => endpoint,
-        Err(f) => {
-            return match event {
-                "PreInvocation" => {
-                    let path = r["transcriptPath"].as_str().filter(|p| admitted(s, p));
-                    let record =
-                        path.map_or(String::new(), |p| format!("; its session record is {p}"));
-                    let code = store::code(&f);
-                    Some(agy_inject_notice(&format!(
-                        "ap request: not recorded by the hook ({code}). If this message is the user's, record it \
-                         with ap request{record}."
-                    )))
-                }
-                "Stop" => Some("{}".to_owned()),
-                _ => None,
-            };
-        }
-    };
-    match (event, remote) {
-        ("PreInvocation", Some(ep)) => {
-            let mut transport = crate::client::Transport::new(s, ep);
-            Some(agy_prompt_hook(&mut transport, store, r))
-        }
-        ("PreInvocation", None) => Some(agy_prompt_hook(s, store, r)),
-        ("Stop", Some(ep)) => {
-            let mut transport = crate::client::Transport::new(s, ep);
-            Some(agy_stop_hook(&mut transport, store, r))
-        }
-        ("Stop", None) => Some(agy_stop_hook(s, store, r)),
+    match event {
+        "PreInvocation" => Some(agy_prompt_hook(s, store, r)),
+        "Stop" => Some(agy_stop_hook(s, store, r)),
         _ => None,
     }
 }
@@ -1584,15 +1531,7 @@ pub fn execute_status(
     r: &Value,
 ) -> Result<(Value, u8), Refusal> {
     let mut done = None;
-    let result = match crate::client::resolve(s, store) {
-        Ok(Some(endpoint)) => {
-            let mut transport = crate::client::Transport::new(s, endpoint);
-            run(&mut transport, store, r, &mut done)
-        }
-        Ok(None) => run(s, store, r, &mut done),
-        Err(f) => Err(f),
-    };
-    result.map_err(|f| refusal(f, done))
+    run(s, store, r, &mut done).map_err(|f| refusal(f, done))
 }
 /// The call: the answer, or the refusal with how far the call went.
 pub fn execute(s: &mut impl System, store: Option<&str>, r: &Value) -> Result<Value, Refusal> {

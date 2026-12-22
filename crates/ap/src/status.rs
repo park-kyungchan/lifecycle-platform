@@ -451,7 +451,7 @@ fn delivery(s: &impl System) -> Option<Value> {
     Some(json!({"at": at("at"), "end": at("end"), "tip": at("tip"), "target": at("target")}))
 }
 
-fn overview(s: &mut impl System, store: Option<&str>, remote: bool) -> Result<Value, Failure> {
+fn overview(s: &mut impl System, store: Option<&str>) -> Result<Value, Failure> {
     let mut seen = Seen::default();
     let unrouted = vec![eq("status", "current"), eq("route", "unrouted")];
     let mut requests = at(
@@ -510,7 +510,7 @@ fn overview(s: &mut impl System, store: Option<&str>, remote: bool) -> Result<Va
     sort_findings(&mut findings);
     let mut holds = active_holds(s, store)?;
     sort_holds(&mut holds);
-    let delivered = if remote { None } else { delivery(s) };
+    let delivered = delivery(s);
     let mut need = vec![];
     let mut push = |kind: &str, (k, why): (&String, &Value)| {
         need.push(json!({"kind": kind, "key": k, "why": why}))
@@ -830,7 +830,7 @@ struct Facts {
     holds: Vec<Found>,
     delivered: Option<Value>,
 }
-fn facts(s: &mut impl System, store: Option<&str>, remote: bool) -> Result<Facts, Failure> {
+fn facts(s: &mut impl System, store: Option<&str>) -> Result<Facts, Failure> {
     let mut seen = Seen::default();
     let mut units = at(
         store::search_limit(
@@ -854,7 +854,7 @@ fn facts(s: &mut impl System, store: Option<&str>, remote: bool) -> Result<Facts
     findings.sort_by_key(|(k, f)| (Reverse(text(&f["last_seen_at"]).to_owned()), k.clone()));
     let mut holds = active_holds(s, store)?;
     sort_holds(&mut holds);
-    let delivered = if remote { None } else { delivery(s) };
+    let delivered = delivery(s);
     Ok(Facts {
         now,
         units,
@@ -1040,16 +1040,11 @@ fn brief_block(
 }
 /// `ap status --brief <intent>`: one block of at most `BRIEF_LINES` lines of `BRIEF_BYTES` bytes, in the
 /// sections of R45. It reads what `ap status <intent>` and `ap status --all` read, and writes nothing.
-fn brief(
-    s: &mut impl System,
-    store: Option<&str>,
-    key: &str,
-    remote: bool,
-) -> Result<Value, Failure> {
+fn brief(s: &mut impl System, store: Option<&str>, key: &str) -> Result<Value, Failure> {
     let Some(i) = at(store::get(s, store, "intent", key), "intent")? else {
         return Err(error("unknown_intent", "intent"));
     };
-    let facts = facts(s, store, remote)?;
+    let facts = facts(s, store)?;
     Ok(json!({"brief": brief_block(s, store, key, &i, &facts)?}))
 }
 
@@ -1076,7 +1071,6 @@ fn front_door(
     s: &mut impl System,
     store: Option<&str>,
     directory: Option<&str>,
-    remote: bool,
 ) -> Result<Value, Failure> {
     let dir = match directory {
         Some(d) => d.to_owned(),
@@ -1099,7 +1093,7 @@ fn front_door(
             rows
         }
     };
-    let record = if remote { None } else { delivery(s) };
+    let record = delivery(s);
     let installed = match record {
         None => "installed: no record of a delivery can be read here".to_owned(),
         Some(d) => format!(
@@ -1418,27 +1412,9 @@ fn searched_rows(
     Ok(rows)
 }
 
-fn execute_with(
-    s: &mut impl System,
-    store: Option<&str>,
-    call: &Call,
-    remote: Option<crate::client::Endpoint>,
-) -> Result<Value, Failure> {
-    if let Some(endpoint) = remote {
-        let mut transport = crate::client::Transport::new(s, endpoint);
-        return dispatch(&mut transport, store, call, true);
-    }
-    dispatch(s, store, call, false)
-}
-
-fn dispatch(
-    s: &mut impl System,
-    store: Option<&str>,
-    call: &Call,
-    remote: bool,
-) -> Result<Value, Failure> {
+pub fn execute(s: &mut impl System, store: Option<&str>, call: &Call) -> Result<Value, Failure> {
     match call {
-        Call::Overview => overview(s, store, remote),
+        Call::Overview => overview(s, store),
         Call::Key(key) => keyed(s, store, key, false, false),
         Call::KeyAll(key) => keyed(s, store, key, true, false),
         Call::KeyFull(key) => keyed(s, store, key, false, true),
@@ -1455,11 +1431,11 @@ fn dispatch(
             *installed,
             *timeout,
         ),
-        Call::Brief(intent) => brief(s, store, intent, remote),
-        Call::Open(directory) => front_door(s, store, directory.as_deref(), remote),
-        Call::Wait(intent, timeout) => wait(s, store, intent, *timeout, None, remote),
+        Call::Brief(intent) => brief(s, store, intent),
+        Call::Open(directory) => front_door(s, store, directory.as_deref()),
+        Call::Wait(intent, timeout) => wait(s, store, intent, *timeout, None),
         Call::WaitSinceSeq(intent, timeout, since_seq) => {
-            wait(s, store, intent, *timeout, Some(*since_seq), remote)
+            wait(s, store, intent, *timeout, Some(*since_seq))
         }
         Call::Indicators(intent) => indicators(s, store, intent.as_deref()),
         Call::SqlBrief => sql_brief(s, store),
@@ -1653,11 +1629,6 @@ fn sql_brief(s: &mut impl System, store: Option<&str>) -> Result<Value, Failure>
         "services_total": services_total,
         "services_unhealthy": services_unhealthy,
     }))
-}
-
-pub fn execute(s: &mut impl System, store: Option<&str>, call: &Call) -> Result<Value, Failure> {
-    let remote = crate::client::resolve(s, store)?;
-    execute_with(s, store, call, remote)
 }
 
 /// The sum of one token member over the runs of a role, null where every run has none.
@@ -1977,11 +1948,7 @@ fn idle(
     store: Option<&str>,
     intent: &str,
     units: &[Found],
-    remote: bool,
 ) -> Result<BTreeSet<String>, Failure> {
-    if remote {
-        return Ok(BTreeSet::new());
-    }
     let Some((root, prefix)) = watched(s, store)? else {
         return Ok(BTreeSet::new());
     };
@@ -2018,7 +1985,6 @@ fn reading_with_idle(
     s: &mut impl System,
     store: Option<&str>,
     intent: &str,
-    remote: bool,
     check_idle: bool,
 ) -> Result<Reading, Failure> {
     let Some((_, _, now)) = at(store::head_now(s, store, "intent", intent), "intent")? else {
@@ -2047,7 +2013,7 @@ fn reading_with_idle(
     });
     merges.sort_by_key(|(k, _)| k.clone());
     let idle = if check_idle {
-        idle(s, store, intent, &units, remote)?
+        idle(s, store, intent, &units)?
     } else {
         BTreeSet::new()
     };
@@ -2060,13 +2026,8 @@ fn reading_with_idle(
         idle,
     })
 }
-fn reading(
-    s: &mut impl System,
-    store: Option<&str>,
-    intent: &str,
-    remote: bool,
-) -> Result<Reading, Failure> {
-    reading_with_idle(s, store, intent, remote, true)
+fn reading(s: &mut impl System, store: Option<&str>, intent: &str) -> Result<Reading, Failure> {
+    reading_with_idle(s, store, intent, true)
 }
 fn answer(reason: &str, unit: Option<&String>, finding: Option<&String>, at: u64) -> Value {
     json!({"reason": reason, "unit": unit, "finding": finding, "at": utc(at)})
@@ -2164,14 +2125,13 @@ fn wait(
     intent: &str,
     timeout: u64,
     since_seq: Option<u64>,
-    remote: bool,
 ) -> Result<Value, Failure> {
     let Some(seq_from) = since_seq else {
         let began = s.now();
         let (mut first, mut before, mut failed, mut last_at, mut last) =
             (None, BTreeSet::new(), 0, None, None);
         loop {
-            match reading(s, store, intent, remote) {
+            match reading(s, store, intent) {
                 Err(f) if f.code == "unknown_intent" || failed == 2 => return Err(f),
                 Err(f) => (failed, last) = (failed + 1, Some(f)),
                 Ok(r) => {
@@ -2224,7 +2184,7 @@ fn wait(
                             if seq_to > seq_from {
                                 return Ok(seq_answer(seq_from, seq_to, at_ts));
                             }
-                            match reading_with_idle(s, store, intent, remote, true) {
+                            match reading_with_idle(s, store, intent, true) {
                                 Err(f) if f.code == "unknown_intent" => return Err(f),
                                 Err(f) => tick_err = Some(f),
                                 Ok(r) => {
@@ -2258,7 +2218,7 @@ fn wait(
                             return Ok(seq_answer(seq_from, seq_to, at_ts));
                         }
                         if check_idle {
-                            match reading_with_idle(s, store, intent, remote, true) {
+                            match reading_with_idle(s, store, intent, true) {
                                 Err(f) if f.code == "unknown_intent" => return Err(f),
                                 Err(f) => tick_err = Some(f),
                                 Ok(r) => {
@@ -2284,7 +2244,7 @@ fn wait(
         }
 
         if !head_seq_supported && tick_err.is_none() {
-            match reading_with_idle(s, store, intent, remote, check_idle) {
+            match reading_with_idle(s, store, intent, check_idle) {
                 Err(f) if f.code == "unknown_intent" => return Err(f),
                 Err(f) => tick_err = Some(f),
                 Ok(r) => {
@@ -2939,12 +2899,12 @@ pub fn text_of(call: &Call, v: &Value) -> String {
     }
 }
 
-/// The exit status of a refusal: 3 for a wait's error but `unknown_intent` and
-/// `store_url_invalid`, else 2.
+/// The exit status of a refusal: 3 for a wait's error except `unknown_intent`,
+/// `unknown_pull_request`, and `ambiguous_repository`, else 2.
 pub fn exit_code(waiting: bool, f: &Failure) -> u8 {
     let asked = matches!(
         f.code,
-        "unknown_intent" | "unknown_pull_request" | "ambiguous_repository" | "store_url_invalid"
+        "unknown_intent" | "unknown_pull_request" | "ambiguous_repository"
     );
     2 + u8::from(waiting && !asked)
 }
@@ -2954,18 +2914,14 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
         return quota::cli(argv.len() == 2);
     }
     let parsed = parse(argv);
-    let configured = parsed.and_then(|a| {
-        let remote = crate::client::resolve(&Host, a.store.as_deref())?;
-        Ok((a, remote))
-    });
-    let waiting = configured.as_ref().is_ok_and(|(a, _)| {
+    let waiting = parsed.as_ref().is_ok_and(|a| {
         matches!(
             a.call,
             Call::Wait(..) | Call::WaitSinceSeq(..) | Call::WaitPr { .. }
         )
     });
-    let result = configured.and_then(|(a, remote)| {
-        let v = execute_with(&mut Host, a.store.as_deref(), &a.call, remote)?;
+    let result = parsed.and_then(|a| {
+        let v = execute(&mut Host, a.store.as_deref(), &a.call)?;
         Ok(
             if a.text || matches!(a.call, Call::Brief(_) | Call::Open(_)) {
                 text_of(&a.call, &v)

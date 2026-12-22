@@ -85,7 +85,6 @@ struct F {
     applied: BTreeMap<String, (Value, Value)>,
     calls: Vec<(String, Vec<String>, Value)>,
     env: Vec<(String, String)>,
-    store_url: Option<OsString>,
     deliver_request: Option<Value>,
     deliver_record: Option<Value>,
     writer_answers: VecDeque<Value>,
@@ -148,7 +147,6 @@ impl F {
                 ("HOME".into(), "/root".into()),
                 ("LANG".into(), "C.UTF-8".into()),
             ],
-            store_url: None,
             deliver_request: None,
             deliver_record: None,
             writer_answers: VecDeque::new(),
@@ -534,9 +532,6 @@ impl System for F {
     fn environment(&self) -> Vec<(String, String)> {
         self.env.clone()
     }
-    fn store_url_env(&self) -> Option<OsString> {
-        self.store_url.clone()
-    }
 }
 
 fn unit_block(key: &str, deps: &[&str], with_acceptance: bool) -> Value {
@@ -849,17 +844,6 @@ fn wave_plan_refuses_stage_role_door_and_pc_principal() {
         ("role_not_admitted", "principal")
     );
     f.env.pop();
-
-    // Remote PC mode (AP_STORE_URL without --store) refused.
-    f.store_url = Some(OsString::from("http://100.95.133.99:7432"));
-    let mut remote_args = plan_args("w8b", &plan_path);
-    remote_args.store = None;
-    let err = plan(&mut f, &remote_args).unwrap_err();
-    assert_eq!(
-        (err.code, err.field.as_str()),
-        ("remote_mode_unsupported", "verb")
-    );
-    f.store_url = None;
 
     assert!(
         f.calls.is_empty(),
