@@ -38,25 +38,24 @@ Every statement below about WSL or Tailscale that this README does not cite to a
 
 ## The distribution
 
-As the user prepared it on 2026-11-21. One line per property, with its read command and the expected answer. The user reads them all again at step 1 of "The order".
+A worker is built and checked by `host/bootstrap-worker.sh`, on Ubuntu 24.04 or later, WSL or native. The user copies the file to the new machine and runs `sh bootstrap-worker.sh install` once as root (`wsl -d ap-checks --user root --exec sh <path of the copy> install`). It sets up the packages, the pinned Rust toolchain and bun, the account `apcheck` (no sudo, password locked), the sandbox, on WSL `/etc/wsl.conf` and a second `tailscaled` in userspace-networking mode, and it joins the tailnet (see "The node"). It asks for one Tailscale sign-in and places no credential and no engine. Where it says that `wsl.conf` changed or that systemd is not running, the user runs `wsl --terminate ap-checks`, starts the distribution and runs the script again.
+
+The readback of the whole list is the script's `verify` mode, which writes nothing and prints one line for each difference. On the VPS:
+
+```sh
+tailscale ssh apcheck@ap-checks sh -s verify < host/bootstrap-worker.sh
+```
+
+Expected: `"result":"ok"` and exit 0. What the script does not read stays with the user:
 
 | Property | Read command | Expected answer |
 | --- | --- | --- |
-| systemd on, automount off, interop off, default user | `wsl -d ap-checks --exec cat /etc/wsl.conf` | `[boot]` `systemd=true`; `[automount]` `enabled=false`; `[interop]` `enabled=false` and `appendWindowsPath=false`; `[user]` `default=apcheck` |
-| no Windows drive mounted | `wsl -d ap-checks --exec grep -c drvfs /proc/mounts` | `0` (and exit 1) |
-| `apcheck` is uid 1000 and in neither group `sudo` nor `adm` | `wsl -d ap-checks --exec id apcheck` | `uid=1000(apcheck)`; the groups name neither `sudo` nor `adm` |
-| no sudo | `wsl -d ap-checks --exec sudo -n true` | refused, `$LASTEXITCODE` `1` |
-| password locked | `wsl -d ap-checks --user root --exec passwd -S apcheck` | second field `L` |
-| Rust 1.100.0 from rustup on the `PATH` through `~/.profile` (the PC's side of `ap check` reads `$HOME/.profile`), rustup's default | `wsl -d ap-checks --exec sh -c '. ~/.profile; rustup default; rustc --version; cargo --version; cargo clippy --version; rustfmt --version'` | `rustup default` names `1.100.0-<target>` as default; `rustc` and `cargo` print `1.100.0`; clippy and rustfmt each print a version line and no error. The toolchain must be the default because the step that fetches the dependencies ignores the tree's `rust-toolchain.toml` |
 | no cargo home of the checks before the first call | `wsl -d ap-checks --exec test -e /home/apcheck/work/ap-checks/cargo-home` | `$LASTEXITCODE` `1`. Where it exists, the user removes it once (`wsl -d ap-checks --exec rm -rf /home/apcheck/work/ap-checks/cargo-home`), because only the step that fetches the dependencies may fill it |
-| the resolver file exists (that step is shown it) | `wsl -d ap-checks --exec readlink -f /etc/resolv.conf` and `wsl -d ap-checks --exec stat -L -c %F /etc/resolv.conf` | a path, and `regular file` |
-| `bwrap` runs a command in a new user namespace | `wsl -d ap-checks --exec bwrap --unshare-user --uid 0 --gid 0 --ro-bind / / id -u` | `0` |
-| the programs the PC's side calls, and `python3`, which lifecycle-platform's `./check` calls | `wsl -d ap-checks --exec bash -c 'command -v bash git tar flock timeout nice setsid find python3 bwrap'` | ten paths, one per name |
-| the engine, read through `~/.profile` | `wsl -d ap-checks --exec sh -c '. ~/.profile; command -v ont; ont --version'` | `/home/apcheck/.cargo/bin/ont`, then `ont 0.1.0 <id>`. The id is the Git tree id of lifecycle-platform's `engine/` at main (`git rev-parse origin/main:engine`), which the VPS's `/usr/local/bin/ont --version` also names. Step 1 of "The order" places this file, which is not there yet |
+| the engine, read through `~/.profile` | `wsl -d ap-checks --exec sh -c '. ~/.profile; command -v ont; ont --version'` | `/home/apcheck/.cargo/bin/ont`, then `ont 0.1.0 <id>`. The id is the Git tree id of lifecycle-platform's `engine/` at main (`git rev-parse origin/main:engine`), which the VPS's `/usr/local/bin/ont --version` also names. Delivery pushes this file (lifecycle-platform `deploy/README.md`, "The PC checks engine"); `verify` prints its version as `engine` |
 | glibc for the VPS's dynamically linked `ont` | `wsl -d ap-checks --exec ldd --version` | first line ends with `2.39` or a later version. Where `ont` does not start, the user stops and tells the Lead |
 | no Windows program starts | the user copies a Windows program (for example `whoami.exe`) into `\\wsl.localhost\ap-checks\home\apcheck\`, runs `wsl -d ap-checks --exec /home/apcheck/whoami.exe`, then removes the copy | an error and a non-zero `$LASTEXITCODE`; nothing of Windows prints |
 
-`ap check` keeps a call on the VPS (`pc_engine_differs`) only when `engine/` is unmodified, an engine installed on the VPS names its id and the account's `ont` does not; every other call is placed by reachability, load and memory. On the PC the fetch brings `engine/Cargo.lock`'s dependencies too, and lifecycle-platform's `./check` builds `engine/` in the worktree's target when the account's `ont` does not name the id: an engine the account lacks is built from the tree, offline, and no credential is needed (lifecycle-platform `specs/ap/check.md` R18, R19, R25).
+A replacement machine takes the name `ap-checks` after the old node is removed in the admin console, and nothing in this repository changes. To run both for a while, the user names the new node with `WORKER_NAME=<name>` before `install`, and `hosts.pc.ssh` in the policy moves to it when the old one is retired. A native machine needs no keepalive task; it must not suspend.
 
 ## What the two distributions share
 
@@ -71,7 +70,7 @@ As the user prepared it on 2026-11-21. One line per property, with its read comm
 
 ## The node
 
-These are the user's steps that make `ap-checks` a tailnet node of its own, beside the user's node in the one network, in this order. Every command of this section is a proposal with its readback. Tailscale's pages show these flags (`https://tailscale.com/kb/1112/userspace-networking`, `https://tailscale.com/kb/1241/tailscale-up`, `https://tailscale.com/kb/1278/tailscaled`, `https://tailscale.com/kb/1080/cli`, `https://tailscale.com/kb/1068/tags`). They do not show that Tailscale SSH answers on a userspace-networking node beside a second `tailscaled`, nor how the package and its unit are set up here. When a readback differs, the user stops and tells the Lead.
+`ap-checks` is a tailnet node of its own, beside the user's node in the one network. Before `install`, the tag exists in the tailnet's policy (the user). The second step is the script's.
 
 1. **The tags first** (the user). In the tailnet policy file, the user adds a `tagOwners` entry for `tag:ap-checks` and one for `tag:vps`, and nothing else of "The tailnet's rule" yet:
 
@@ -84,22 +83,7 @@ These are the user's steps that make `ap-checks` a tailnet node of its own, besi
 
    The policy file is not the default one (`deployments/tsidp/compose.yaml` shows a node `idp` with `tag:tsidp`), so the two keys go beside what its `tagOwners` already holds. A tag must exist in the policy file before a node can take it, and whoever joins the node must be among its owners (`https://tailscale.com/kb/1068/tags`). The user saves the file and reads both tags in the admin console, for example in a machine's "Edit tags" list. Expected: both are listed. Undo: the previous policy file, saved again.
 
-2. **The package** (the user). Tailscale is installed in `ap-checks` from Tailscale's own package for the distribution, as root (`--user root`). Readback: `wsl -d ap-checks --exec tailscale version` prints a version.
-
-3. **The daemon's mode** (the user). The `tailscaled` of `ap-checks` runs with `--tun=userspace-networking`, so that it does not take the interface of the user's `tailscaled`. It runs with `--port=<ap-port>`, a UDP port other than the one the user's `tailscaled` uses (`--port`, `https://tailscale.com/kb/1278/tailscaled`), and with no proxy flag (neither `--socks5-server` nor `--outbound-http-proxy-listen`). Proposal: where the package's unit reads `/etc/default/tailscaled`, set `PORT="<ap-port>"` and `FLAGS="--tun=userspace-networking"` there as root, then `wsl -d ap-checks --user root --exec systemctl restart tailscaled`. Readbacks:
-   - `ps -o args= -C tailscaled`, run in the user's distribution, shows the user's own daemon and its port; `<ap-port>` differs from it.
-   - `wsl -d ap-checks --exec ps -o args= -C tailscaled` prints one line containing `--tun=userspace-networking` and `--port=<ap-port>`, with neither proxy flag.
-   - `wsl -d ap-checks --exec systemctl is-active tailscaled` prints `active`.
-   - `wsl -d ap-checks --exec ss -H -uln` lists `<ap-port>` once and the user's port once.
-
-   Undo: the previous `/etc/default/tailscaled`, and the same restart.
-
-4. **The join** (the user). `wsl -d ap-checks --user root --exec tailscale up --hostname=ap-checks --ssh --advertise-tags=tag:ap-checks` prints an interactive sign-in link. The user opens it in their own browser and signs in. No auth key is made, and the link, a key and the policy file go into no chat, no message and no file of a repository. Readbacks:
-   - `wsl -d ap-checks --exec tailscale status --self=true --peers=false` names `ap-checks` with the owner `tagged-devices`.
-   - The admin console lists the machine `ap-checks` with `tag:ap-checks`.
-   - `tailscale status` in the user's own distribution still shows the user's node online.
-
-   Undo: `wsl -d ap-checks --user root --exec tailscale logout`, then the machine removed in the admin console.
+2. **The package, the daemon's mode and the join** (the user, by `install` of "The distribution"). The script installs Tailscale from Tailscale's own repository, on WSL sets `--tun=userspace-networking` and `--port=41642` in `/etc/default/tailscaled` with no proxy flag, and runs `tailscale up --ssh --advertise-tags=tag:ap-checks`, which prints an interactive sign-in link. The user opens it in their own browser. No auth key is made, and the link, a key and the policy file go into no chat, no message and no file of a repository. The user's own daemon must use another port. Readbacks beside `verify`: the admin console lists the machine with `tag:ap-checks`, and on WSL `tailscale status` in the user's own distribution still shows the user's node online. Undo: `wsl -d ap-checks --user root --exec tailscale logout`, then the machine removed in the admin console.
 
 `tailscale ping ap-checks` on the VPS is read only at step 3 of "The order", after the grant.
 
@@ -202,7 +186,7 @@ Each step names who acts, its readback and its undo.
    - `wsl -d ap-checks --exec stat -c '%U %a' /home/apcheck/.cargo/bin/ont` prints `apcheck 755`.
 
    Undo: remove the file.
-2. **The node** (the user; "The node"). The two tags are saved and read, then the package, the daemon's mode, the join and their readbacks. The undo is each sub-step's own.
+2. **The node** (the user; "The node"). The two tags are saved and read, then `install` and its readbacks. The undo is each sub-step's own.
 3. **The rule** (the user, except where the Lead is named), in this order:
    1. The list (Lead: L2 again; user: the rest).
    2. The `ssh` rule, the grants and the tests are saved, and the rules with a `*` source are narrowed.
