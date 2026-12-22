@@ -216,7 +216,7 @@ def write_overlaps(units, shared):
             b_depends_on_a = a["key"] in upstream[b["key"]]
             serialised = a_depends_on_b != b_depends_on_a
             downstream, first = (a, b) if a_depends_on_b else (b, a)
-            # A dependent that is already running or accepted before its upstream merged is not held back.
+            # A dependent that is already ready or running before its upstream merged is not held back.
             held = serialised and (downstream["state"] not in ("ready", "running") or first["state"] == "merged")
             if held:
                 reason = "depends_on"
@@ -362,7 +362,8 @@ def quota_report(pg, pg_error):
     pools = pg.get("quota_pools")
     if not isinstance(pools, list) or not pools:
         missing = [{"status": "missing", "reason": "no_quota_credit_pools"}]
-        return missing, missing, probe_error("quota", "empty", "empty")
+        # Two lists: the report shortens each on its own.
+        return missing, list(missing), probe_error("quota", "empty", "empty")
     unusable, low, now = [], [], time.time()
     for pool in pools:
         if not isinstance(pool, dict):
