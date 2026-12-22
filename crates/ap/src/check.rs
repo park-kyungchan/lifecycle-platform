@@ -6227,6 +6227,165 @@ mod tests {
         assert!(std::ptr::eq(a, b));
     }
 
+    /// The PC's answer to a probe: `mb` available, its account's engine at `engine`.
+    fn pc_probe(mb: u64, engine: &str) -> (i32, String) {
+        (0, format!("12 0.10 {} \nont 0.1.0 {engine}\n", mb * 1024))
+    }
+    const OLD: &str = "0000000000000000000000000000000000000001";
+    const NEW: &str = "1111111111111111111111111111111111111111";
+    /// The world of the waiting tests: the PC answers, the cloud host runs, the worktree names `NEW`.
+    fn answering_pc(replies: &[(i32, String)]) -> FakeCloudSys {
+        let mut sys = FakeCloudSys::new(NEW);
+        sys.pc_ping_ok = true;
+        sys.gcloud_describe = Ok(r#"{"status":"RUNNING"}"#.into());
+        sys.ssh_replies.extend(replies.iter().cloned());
+        sys
+    }
+    /// The placement of a call with `timeout`, the lines it says and the seconds it waits.
+    fn placed(
+        sys: &mut FakeCloudSys,
+        slot_wait_seconds: u64,
+        timeout: u64,
+    ) -> (Place, Vec<String>, u64) {
+        let mut hosts = FakeCloudSys::hosts_with_cloud(240);
+        hosts.pc.slot_wait_seconds = slot_wait_seconds;
+        let (scratch, begun, mut said) = (std::env::temp_dir(), sys.now(), vec![]);
+        let place = place_hosts_noted(
+            sys,
+            &hosts,
+            &Placement {
+                key: "0123456789abcdef",
+                pin: Some(NEW),
+                repository: "park-kyungchan/lifecycle-platform",
+                store_req: &json!({}),
+                deadline: begun + Duration::from_secs(timeout),
+                scratch: &scratch,
+            },
+            &mut |line| said.push(line.to_owned()),
+        );
+        (place, said, (sys.now() - begun).as_secs())
+    }
+    fn deliver_lock_held(sys: &FakeCloudSys) -> File {
+        let lock = File::create(sys.root.join("ap-deliver.lock")).unwrap();
+        rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).unwrap();
+        lock
+    }
+    fn on_cloud_for(place: &Place) -> Option<&'static str> {
+        match place {
+            Place::Cloud { reason, .. } => Some(reason),
+            _ => None,
+        }
+    }
+
+    // spec: specs/ap/check.md#R19
+    #[test]
+    fn a_pc_at_the_old_engine_is_waited_for_while_a_delivery_runs() {
+        let mut sys = answering_pc(&[pc_probe(8192, OLD), pc_probe(8192, NEW)]);
+        let _delivery = deliver_lock_held(&sys);
+        let (place, said, waited) = placed(&mut sys, 180, 2700);
+        assert!(matches!(place, Place::Pc { .. }), "{place:?}");
+        assert_eq!(
+            said,
+            ["check: waiting up to 180s for the pc (pc_engine_differs)"]
+        );
+        assert_eq!(waited, 5);
+        // The delivery pushes; this call does not, and wakes nothing.
+        assert!(sys.start_install_hosts.is_empty());
+        assert!(sys.calls.iter().all(|(p, _)| p != "gcloud"));
+    }
+
+    // spec: specs/ap/check.md#R19
+    // spec: specs/ap/deliver.md#R62
+    #[test]
+    fn a_pc_that_comes_back_at_the_old_engine_gets_the_new_one_before_the_call() {
+        let mut sys = answering_pc(&[
+            pc_probe(8192, OLD),
+            (
+                0,
+                format!("SHA256 {}\nVERSION ont 0.1.0 {OLD}\n", "a".repeat(64)),
+            ),
+            (0, "RESULT installed ok -\n".into()),
+            pc_probe(8192, NEW),
+        ]);
+        let (place, said, waited) = placed(&mut sys, 180, 2700);
+        assert!(matches!(place, Place::Pc { .. }), "{place:?}");
+        assert_eq!((said, waited), (vec![], 0));
+        assert_eq!(sys.start_install_hosts, ["pc"]);
+        assert_eq!(sys.close_install_outcomes, ["installed"]);
+    }
+
+    // spec: specs/ap/check.md#R4
+    // spec: specs/ap/check.md#R19
+    #[test]
+    fn a_wait_for_the_pc_ends_at_its_bound_on_the_cloud_host() {
+        // Looks at 0, 5 and 10 seconds, then the cloud host, with the PC's reason.
+        let old = pc_probe(8192, OLD);
+        let mut sys = answering_pc(&[old.clone(), old.clone(), old.clone(), pc_probe(8192, NEW)]);
+        let _delivery = deliver_lock_held(&sys);
+        let (place, said, waited) = placed(&mut sys, 10, 2700);
+        assert_eq!(on_cloud_for(&place), Some("pc_engine_differs"), "{place:?}");
+        assert_eq!((said.len(), waited), (1, 10), "{said:?}");
+        // At most half of what is left of the timeout; too little is left to wake a cloud host.
+        let mut sys = answering_pc(&[old.clone(), old.clone(), old]);
+        let _delivery = deliver_lock_held(&sys);
+        let (place, said, waited) = placed(&mut sys, 180, 8);
+        assert!(
+            matches!(place, Place::Here("pc_engine_differs", Some(_))),
+            "{place:?}"
+        );
+        assert_eq!(
+            (said[0].as_str(), waited),
+            ("check: waiting up to 4s for the pc (pc_engine_differs)", 4)
+        );
+    }
+
+    // spec: specs/ap/check.md#R4
+    #[test]
+    fn a_pc_short_of_memory_is_waited_for_and_then_the_cloud_host_takes_the_call() {
+        let low = pc_probe(100, NEW);
+        let mut sys = answering_pc(&[low.clone(), pc_probe(8192, NEW)]);
+        let (place, said, waited) = placed(&mut sys, 180, 2700);
+        assert!(matches!(place, Place::Pc { .. }), "{place:?}");
+        assert_eq!(
+            (said[0].as_str(), waited),
+            ("check: waiting up to 180s for the pc (pc_memory_low)", 5)
+        );
+        let mut sys = answering_pc(&[low.clone(), low.clone(), pc_probe(8192, NEW)]);
+        let (place, _, _) = placed(&mut sys, 5, 2700);
+        assert_eq!(on_cloud_for(&place), Some("pc_memory_low"), "{place:?}");
+        // Neither takes it: this host, with the PC's reason and readings, and the cloud's reason said.
+        let mut sys = answering_pc(&[low]);
+        sys.gcloud_describe = Err(());
+        let (place, said, _) = placed(&mut sys, 0, 2700);
+        assert!(
+            matches!(&place, Place::Here("pc_memory_low", Some(p)) if p.available_mb() == 100),
+            "{place:?}"
+        );
+        assert_eq!(said, ["check: cloud not used (cloud_start_failed)"]);
+    }
+
+    // spec: specs/ap/check.md#R19
+    #[test]
+    fn a_refused_push_to_the_pc_is_said_and_not_waited_for() {
+        let mut sys = answering_pc(&[
+            pc_probe(8192, OLD),
+            (
+                0,
+                format!("SHA256 {}\nVERSION ont 0.1.0 {OLD}\n", "a".repeat(64)),
+            ),
+            pc_probe(8192, NEW),
+        ]);
+        sys.accepted_review = false;
+        let (place, said, waited) = placed(&mut sys, 180, 2700);
+        assert_eq!(on_cloud_for(&place), Some("pc_engine_differs"), "{place:?}");
+        assert_eq!(
+            said,
+            ["check: pc engine sync refused (not_accepted: no_local_installed_attempt)"]
+        );
+        assert_eq!(waited, 0);
+        assert!(sys.start_install_hosts.is_empty());
+    }
+
     // spec: specs/ap/check.md#R4
     #[test]
     fn cloud_absent_from_policy_keeps_pc_unreachable_without_gcloud() {
