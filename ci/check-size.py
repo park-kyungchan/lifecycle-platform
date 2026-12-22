@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The size ratchet (specs/ap/check.md R44): source lines of an area may not grow unseen.
+"""The size ratchet (specs/ap/check.md R45): source lines of an area may not grow unseen.
 
 Usage: check-size.py [--write] [<repository root>]   (default: the current directory)
 
