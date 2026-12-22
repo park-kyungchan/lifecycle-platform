@@ -34,6 +34,16 @@ fn shown(v: &Value) -> String {
     }
 }
 
+/// Map an `unknown_metrics` metric name to the `stage3_triggers` metric name it freezes
+/// (`scripts/ap-storage-check` writes `latency_p95` in `unknown_metrics` and `latency_p95_ms` in
+/// `stage3_triggers`).
+fn unknown_trigger_metric(metric: &str) -> &str {
+    match metric {
+        "latency_p95" => "latency_p95_ms",
+        other => other,
+    }
+}
+
 /// `storage` (R52): no record, or a record without a line, makes the family `stage3` unknown; a
 /// record that cannot be read, a newest line that is not one JSON object with an `at` of the form
 /// `YYYY-MM-DDTHH:MM:SSZ` no more than 48 hours before the pass and an array `stage3_triggers` of
@@ -73,11 +83,16 @@ pub(crate) fn detect(
         .as_array()
         .ok_or_else(|| format!("{path}: the newest line has no stage3_triggers"))?;
     let mut r = Read::default();
-    if last["unknown_metrics"]
-        .as_array()
-        .is_some_and(|items| !items.is_empty())
-    {
-        r.unknown.push(FAMILY.to_owned());
+    if let Some(items) = last["unknown_metrics"].as_array() {
+        for item in items {
+            let fam = match item["metric"].as_str().filter(|m| !m.is_empty()) {
+                Some(metric) => format!("{FAMILY} {}", unknown_trigger_metric(metric)),
+                None => FAMILY.to_owned(),
+            };
+            if !r.unknown.contains(&fam) {
+                r.unknown.push(fam);
+            }
+        }
     }
     for t in triggers {
         let metric = t["metric"]

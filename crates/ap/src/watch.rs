@@ -257,11 +257,27 @@ pub fn families(detector: &str) -> Vec<String> {
     all.push("unreadable".to_owned());
     all
 }
-/// The family of a finding of `detector`: the longest family that is a prefix of its summary.
+/// The family of a finding of `detector`: the longest family that is a prefix of its summary
+/// (for `storage`, each `stage3 <metric>` is its own family).
 pub fn family(detector: &str, summary: &str) -> Option<String> {
+    if detector == "storage"
+        && let Some(metric) = summary
+            .strip_prefix("stage3 ")
+            .and_then(|rest| rest.split([' ', ':']).next())
+            .filter(|m| !m.is_empty())
+    {
+        return Some(format!("stage3 {metric}"));
+    }
     let all = families(detector).into_iter();
     all.filter(|f| summary.starts_with(f.as_str()))
         .max_by_key(String::len)
+}
+/// Whether `fam` is frozen by `unknown` (`stage3` freezes every `stage3 <metric>` for `storage`
+/// when the record is absent or empty).
+fn family_unknown(detector: &str, unknown: &[String], fam: &str) -> bool {
+    unknown
+        .iter()
+        .any(|u| u == fam || (detector == "storage" && u == "stage3" && fam.starts_with("stage3 ")))
 }
 /// The native key of a signal's finding: `watch-<detector>-<16 hex of the SHA-256 of the signature>`.
 pub fn key(detector: &str, signature: &str) -> String {
@@ -559,6 +575,9 @@ struct Pass {
     closed: Vec<String>,
     failed: Vec<Value>,
     hysteresis: BTreeMap<String, StreakState>,
+    /// Per-record `transcripts` signatures already judged under a dismissed legacy `secret <form>`
+    /// finding before the move to per-record signatures, kept as path digests only (never paths).
+    transcripts_judged: Option<BTreeSet<String>>,
 }
 
 /// Loads `hysteresis` from `state.json` tolerantly: missing member yields empty map, and legacy
@@ -646,7 +665,14 @@ impl Pass {
         }
     }
     /// The actions of one detector (R4, R5): per signal by its finding's state, then the closes.
-    fn act(&mut self, s: &mut impl System, d: &str, reading: &Reading, unreadable_count: u64) {
+    fn act(
+        &mut self,
+        s: &mut impl System,
+        d: &str,
+        reading: &Reading,
+        unreadable_count: u64,
+        prior_member: Option<&Value>,
+    ) {
         let detector = format!("watch:{d}");
         let kind = match d {
             "login" | "transcripts" => "security",
@@ -664,6 +690,19 @@ impl Pass {
                 return self.failed.push(json!({"key": detector, "code": code}));
             }
         };
+        if d == "transcripts" && reading.is_ok() && self.transcripts_judged.is_none() {
+            let mut judged = BTreeSet::new();
+            for (legacy_sig, rec_sig) in record_scan::prior_signatures(prior_member) {
+                let dismissed = found
+                    .get(&key("transcripts", &legacy_sig))
+                    .and_then(|f| f["state"].as_str())
+                    == Some("dismissed");
+                if dismissed {
+                    judged.insert(rec_sig);
+                }
+            }
+            self.transcripts_judged = Some(judged);
+        }
         let own;
         let (signals, unknown) = match reading {
             Ok(r) => (&r.signals, Some(&r.unknown)),
@@ -685,6 +724,14 @@ impl Pass {
         };
         let mut yielded = BTreeSet::new();
         for sig in signals {
+            if d == "transcripts"
+                && self
+                    .transcripts_judged
+                    .as_ref()
+                    .is_some_and(|j| j.contains(&sig.signature))
+            {
+                continue;
+            }
             let key = key(d, &sig.signature);
             yielded.insert(key.clone());
             let finding = id("finding", &key);
@@ -794,6 +841,11 @@ impl Pass {
         let Some(unknown) = unknown else {
             return;
         };
+        if d == "transcripts"
+            && let Some(judged) = self.transcripts_judged.as_mut()
+        {
+            judged.retain(|sig| signals.iter().any(|s| s.signature == *sig));
+        }
         for (key, f) in &found {
             if yielded.contains(key) {
                 continue;
@@ -801,7 +853,7 @@ impl Pass {
             let live = matches!(f["state"].as_str(), Some("open" | "planned"));
             let summary = f["summary"].as_str().unwrap_or_default();
             let fam = family(d, summary).unwrap_or_default();
-            let known = fam.is_empty() || !unknown.contains(&fam);
+            let known = fam.is_empty() || !family_unknown(d, unknown, &fam);
             if !known {
                 // Unknown family: freeze both streaks (R56).
                 continue;
@@ -852,12 +904,12 @@ impl Pass {
             }
             // Keep frozen entries for unknown families (using stored `family` even when unopened,
             // falling back to stored finding summary if present).
-            if !st.family.is_empty() && unknown.contains(&st.family) {
+            if !st.family.is_empty() && family_unknown(d, unknown, &st.family) {
                 return true;
             }
             if let Some(f) = found.get(k) {
                 let summary = f["summary"].as_str().unwrap_or_default();
-                let known = family(d, summary).is_none_or(|fam| !unknown.contains(&fam));
+                let known = family(d, summary).is_none_or(|fam| !family_unknown(d, unknown, &fam));
                 if !known {
                     return true;
                 }
@@ -993,6 +1045,17 @@ fn pass(s: &mut impl System, dir: &Path) -> (Value, u8) {
                 && prior_unreadable.and_then(|u| u.get(*d)).is_none()
         })
         .collect();
+    let transcripts_judged = prior
+        .as_ref()
+        .and_then(|p| p.get("transcripts_judged"))
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        });
     let mut p = Pass {
         session: format!("ww-{}", &drawn[..16]),
         prefix: format!("ww-{}", &drawn[..16]),
@@ -1005,10 +1068,11 @@ fn pass(s: &mut impl System, dir: &Path) -> (Value, u8) {
         closed: vec![],
         failed: pass_failed,
         hysteresis: load_hysteresis(prior.as_ref()),
+        transcripts_judged,
     };
     for (((d, reading), &count), &idle) in readings.iter().zip(&counts).zip(&idle) {
         if !idle {
-            p.act(s, d, reading, count);
+            p.act(s, d, reading, count, member(d));
         }
     }
     let mut next = Map::new();
@@ -1035,6 +1099,9 @@ fn pass(s: &mut impl System, dir: &Path) -> (Value, u8) {
     }
     next.insert("unreadable".to_owned(), Value::Object(unreadable));
     next.insert("hysteresis".to_owned(), json!(p.hysteresis));
+    if let Some(judged) = &p.transcripts_judged {
+        next.insert("transcripts_judged".to_owned(), json!(judged));
+    }
     let bytes = format!("{}\n", Value::Object(next));
     // The open findings the owner is told of off the host (R57), each class, unit and code once.
     let open: BTreeSet<[String; 3]> = p
@@ -1047,10 +1114,13 @@ fn pass(s: &mut impl System, dir: &Path) -> (Value, u8) {
         .map(|[class, unit, code]| json!({"class": class, "unit": unit, "code": code}))
         .collect();
     let alerts = format!("{}\n", json!({"at": at, "alerts": open}));
-    for (name, bytes) in [("state.json", bytes), ("alerts.json", alerts)] {
-        if replace_file(dir, name, bytes.as_bytes()).is_err() {
-            p.failed.push(json!({"key": name, "code": "io_error"}));
-        }
+    if replace_file(dir, "state.json", bytes.as_bytes()).is_err() {
+        p.failed
+            .push(json!({"key": "state.json", "code": "io_error"}));
+    }
+    if p.failed.is_empty() && replace_file(dir, "alerts.json", alerts.as_bytes()).is_err() {
+        p.failed
+            .push(json!({"key": "alerts.json", "code": "io_error"}));
     }
     let exit = u8::from(!p.failed.is_empty());
     let v = json!({"at": at, "detectors": detectors, "opened": p.opened, "seen": p.seen,
