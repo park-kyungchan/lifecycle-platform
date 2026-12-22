@@ -17,7 +17,6 @@ TRIAL = re.compile(r"^(?:%s\n%s\n(?P<table>(?:\|(?:[^|\n]*\|){5}\n)+)\n*)?%s$" %
 DEFAULT_CORPUS = "/root/workspace/external/reference-docs"
 CITE_SECTIONS = ("object_types", "link_types", "action_types", "functions", "interfaces")
 PROSE_KEYS = frozenset(("description", "example"))
-CRIT_KEYS = frozenset(("code", "message", "all", "any", "none", "blocking", "on_fail", "severity"))
 FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})")
 DOCS_REF_RE = re.compile(r"(?<![A-Za-z0-9_./-])(?:/root/workspace/external/reference-docs/)?(?P<fpath>palantir/docs/[A-Za-z0-9_./-]+\.md)(?::(?P<range>[0-9A-Za-z_-]*))?(?![A-Za-z0-9_:-])")
 RANGE_RE = re.compile(r"^(?P<a>[0-9]+)(?:-(?P<b>[0-9]+))?$")
@@ -57,32 +56,34 @@ def load_git_schema(schema_path, ref):
 
 def ptr(base_ptr, token): return "%s/%s" % (base_ptr, str(token).replace("~", "~0").replace("/", "~1"))
 
-def is_blocking_criterion(crit):
-    return (isinstance(crit, dict) and set(crit).issubset(CRIT_KEYS) and isinstance(crit.get("code"), str) and bool(crit["code"].strip())
-            and isinstance(crit.get("message"), str) and crit.get("blocking", True) is True and crit.get("on_fail", "block") == "block"
-            and crit.get("severity", "block") in ("block", "error") and any(isinstance(crit.get(k), list) and crit[k] for k in ("all", "any", "none")))
+def json_equal(a, b):
+    if a is b: return True
+    if type(a) is not type(b): return False
+    if isinstance(a, dict): return len(a) == len(b) and all(k in b and json_equal(v, b[k]) for k, v in a.items())
+    if isinstance(a, list): return len(a) == len(b) and all(json_equal(x, y) for x, y in zip(a, b))
+    return a == b
 
 def diff_indexes(old_present, bv, new_present, hv, path, ptrs):
     if not new_present or (not old_present and not isinstance(hv, (dict, list))): ptrs.append(path)
     elif not old_present: return
-    elif isinstance(bv, dict) and isinstance(hv, dict): ptrs.extend(ptr(path, k) for k in sorted(bv) if k not in hv or bv[k] != hv[k])
-    elif not (isinstance(bv, list) and isinstance(hv, list) and len(hv) >= len(bv) and hv[:len(bv)] == bv): ptrs.append(path)
+    elif isinstance(bv, dict) and isinstance(hv, dict): ptrs.extend(ptr(path, k) for k in sorted(bv) if k not in hv or not json_equal(bv[k], hv[k]))
+    elif not (isinstance(bv, list) and isinstance(hv, list) and len(hv) >= len(bv) and json_equal(hv[:len(bv)], bv)): ptrs.append(path)
 
+# Every added criterion is authority: on a protective action (such as a hold or revocation), a blocking criterion disables the guard.
 def diff_criteria(old_present, bv, new_present, hv, path, ptrs):
-    bc = bv if old_present else []
-    if not new_present or not isinstance(bc, list) or not isinstance(hv, list): return ptrs.append(path)
-    pos, matched = 0, set()
-    for i, bitem in enumerate(bc):
-        found = next((j for j in range(pos, len(hv)) if bitem == hv[j] or (
-            isinstance(bitem, dict) and isinstance(hv[j], dict) and isinstance(bitem.get("message"), str) and isinstance(hv[j].get("message"), str)
-            and {k: v for k, v in bitem.items() if k != "message"} == {k: v for k, v in hv[j].items() if k != "message"})), None)
-        if found is None: ptrs.append(ptr(path, i))
-        else: matched.add(found); pos = found + 1
-    ptrs.extend(ptr(path, j) for j, hitem in enumerate(hv) if j not in matched and not is_blocking_criterion(hitem))
+    if not old_present or not new_present or not isinstance(bv, list) or not isinstance(hv, list): return ptrs.append(path)
+    for i in range(max(len(bv), len(hv))):
+        ip = ptr(path, i)
+        if i >= len(bv) or i >= len(hv): ptrs.append(ip)
+        elif json_equal(bv[i], hv[i]): continue
+        elif not (isinstance(bv[i], dict) and isinstance(hv[i], dict)
+                  and isinstance(bv[i].get("message"), str) and isinstance(hv[i].get("message"), str)
+                  and json_equal({k: v for k, v in bv[i].items() if k != "message"}, {k: v for k, v in hv[i].items() if k != "message"})):
+            ptrs.append(ip)
 
 def diff_prose(old, new, path, ptrs, allow_title=False, sub_map=None, opt_prop=False, indexes=False, criteria=False):
     for k in sorted(old.keys() | new.keys()):
-        if k in old and k in new and old[k] == new[k]: continue
+        if k in old and k in new and json_equal(old[k], new[k]): continue
         kp = ptr(path, k)
         if (k in PROSE_KEYS or (allow_title and k == "title")) and k in new and isinstance(new[k], str) and (k not in old or isinstance(old[k], str)): continue
         if indexes and k == "indexes": diff_indexes(k in old, old.get(k), k in new, new.get(k), kp, ptrs)
@@ -94,7 +95,7 @@ def diff_prose(old, new, path, ptrs, allow_title=False, sub_map=None, opt_prop=F
 def diff_map(old, new, path, ptrs, on_add=None, on_edit=diff_prose):
     if not isinstance(old, dict) or not isinstance(new, dict): return ptrs.append(path)
     for k in sorted(old.keys() | new.keys()):
-        if k in old and k in new and old[k] == new[k]: continue
+        if k in old and k in new and json_equal(old[k], new[k]): continue
         kp = ptr(path, k)
         if k not in old:
             if not (on_add and on_add(k, new[k], kp, ptrs)): ptrs.append(kp)
@@ -114,7 +115,7 @@ def change_class(base, head):
     def add_obj(_, val, kp, ps):
         if not isinstance(val, dict): return False
         if val.get("implements"): ps.append(ptr(kp, "implements"))
-        elif isinstance(val.get("owner"), dict) or val.get("owner") == "source": ps.append(ptr(kp, "owner"))
+        if val.get("owner", "ontology") != "ontology": ps.append(ptr(kp, "owner"))
         return True
     def add_fn(name, val, _p, _ps):
         nonlocal fn_refs
@@ -140,7 +141,7 @@ def change_class(base, head):
         "action_types": (None, lambda o, n, p, ps: diff_prose(o, n, p, ps, sub_map="parameters", criteria=True)),
     }
     for top in sorted(base.keys() | head.keys()):
-        if top in base and top in head and base[top] == head[top]: continue
+        if top in base and top in head and json_equal(base[top], head[top]): continue
         p, bv, hv = ptr("", top), base.get(top), head.get(top)
         if top not in head: ptrs.append(p)
         elif top == "version":
@@ -159,7 +160,7 @@ def changed_constructs(base, head):
     for section in CITE_SECTIONS:
         bs, hs = base.get(section) or {}, head.get(section) or {}
         if not isinstance(bs, dict) or not isinstance(hs, dict): raise ValueError("%s is not a JSON object" % section)
-        out.extend((section, name) for name in sorted(hs) if name not in bs or strip_description(bs[name]) != strip_description(hs[name]))
+        out.extend((section, name) for name in sorted(hs) if name not in bs or not json_equal(strip_description(bs[name]), strip_description(hs[name])))
     return out
 
 def validate_ref(match, corpus_dir, docs_root, cache):

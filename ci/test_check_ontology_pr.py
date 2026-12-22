@@ -214,8 +214,6 @@ class CheckOntologyPrTest(unittest.TestCase):
             ("add_opt_prop_false", set_at(bumped, ("object_types", "unit", "properties", "extra_note"), {"type": "string", "required": False})),
             ("add_top_index", set_at(bumped, ("indexes",), {"unit_state_idx": {"object_type": "unit", "properties": ["state"]}})),
             ("add_obj_index", set_at(bumped, ("object_types", "unit", "indexes"), [{"properties": ["state"]}])),
-            ("add_blocking_crit", set_at(bumped, ("action_types", "merge_unit", "submission_criteria"), [*mc, new_crit])),
-            ("add_crit_and_msg", set_at(bumped, ("action_types", "merge_unit", "submission_criteria"), [set_at(mc[0], ("message",), "Clarified."), *mc[1:], new_crit])),
             ("add_unreferenced_fn", set_at(bumped, ("functions", "sql_unused_probe"), {"kind": "sql", "sql": "SELECT 1", "returns": "integer"})),
         ]
         for label, head in harmless:
@@ -225,6 +223,8 @@ class CheckOntologyPrTest(unittest.TestCase):
                                ("action_types", "merge_unit", "submission_criteria"), [*mc, {"code": "g", "message": "m", "all": [{"eq": [{"fn": "sql_new_gate", "args": {}}, 1]}]}])
         unrole = {"version": 1, "grants": [{"principal": "agent", "scope": {}, "read": ["a"], "derive": [], "actions": []}], "functions": {}}
         idx_base = {"version": 1, "indexes": {"i1": {"properties": ["a"]}}}
+        start_merge_int_bool = set_at(bumped, ("action_types", "start_merge", "submission_criteria", 10, "none", 0, "all", 0, "eq", 1), 1)
+        carry_review_int_bool = set_at(bumped, ("action_types", "carry_review", "submission_criteria", 5, "none", 0, "all", 1, "eq", 1), 1)
         authority = [
             ("enum_add", base, set_at(bumped, ("value_types", "model_family", "enum"), [*base["value_types"]["model_family"]["enum"], "other"])),
             ("add_view_restricted", base, set_at(bumped, ("views", "leak_hold"), {"object_type": "hold", "order": [{"property": "effect", "direction": "asc"}], "columns": [{"header": "E", "property": "effect"}]})),
@@ -234,9 +234,23 @@ class CheckOntologyPrTest(unittest.TestCase):
             ("add_obj_implements", base, set_at(bumped, ("object_types", "new_sub"), {"owner": "ontology", "implements": ["subject"], "properties": {}})),
             ("add_obj_source", base, set_at(bumped, ("object_types", "new_src"), {"owner": {"source": "installed_binaries"}, "properties": {}})),
             ("add_link_shadow", base, set_at(bumped, ("link_types", "dup"), {"from": "hold", "via": "subject", "to": "subject", "cardinality": "many_to_one", "names": {"forward": "x", "reverse": "subject_holds"}})),
+            # Every added criterion is authority: on protective actions (holds, revocations) a blocking criterion disables the guard.
+            *[(f"add_crit_{act}", base, set_at(bumped, ("action_types", act, "submission_criteria"),
+                [*base["action_types"][act]["submission_criteria"], {"code": "frozen", "message": "m", "none": [{"exists": f"${param}"}]}]))
+              for act, param in (("set_hold", "subject"), ("revoke_standing_prune_policy", "policy"), ("revoke_owner_word", "owner_word"), ("revoke_review", "review"))],
+            ("add_blocking_crit_merge", base, set_at(bumped, ("action_types", "merge_unit", "submission_criteria"), [*mc, new_crit])),
+            ("add_crit_and_msg", base, set_at(bumped, ("action_types", "merge_unit", "submission_criteria"), [set_at(mc[0], ("message",), "Clarified."), *mc[1:], new_crit])),
+            ("add_criteria_list", {"version": 1, "action_types": {"a": {"rules": []}}}, {"version": 2, "action_types": {"a": {"rules": [], "submission_criteria": [new_crit]}}}),
             ("crit_nonblocking", base, set_at(bumped, ("action_types", "merge_unit", "submission_criteria"), [*mc, {**new_crit, "blocking": False}])),
             ("crit_warn", base, set_at(bumped, ("action_types", "merge_unit", "submission_criteria"), [*mc, {**new_crit, "on_fail": "warn"}])),
             ("crit_vacuous", base, set_at(bumped, ("action_types", "merge_unit", "submission_criteria"), [*mc, {"code": "empty", "message": "m", "all": []}])),
+            # Strict JSON equality: True != 1, False != 0, and 1 != 1.0.
+            ("bool_to_int_start_merge", base, start_merge_int_bool),
+            ("bool_to_int_carry_review", base, carry_review_int_bool),
+            ("false_to_zero", {"version": 1, "object_types": {"t": {"properties": {"p": {"type": "string", "required": False}}}}},
+             {"version": 2, "object_types": {"t": {"properties": {"p": {"type": "string", "required": 0}}}}}),
+            ("int_to_float", {"version": 1, "action_types": {"a": {"submission_criteria": [{"code": "c", "message": "m", "all": [{"eq": ["$x", 1]}]}]}}},
+             {"version": 2, "action_types": {"a": {"submission_criteria": [{"code": "c", "message": "m", "all": [{"eq": ["$x", 1.0]}]}]}}}),
             ("add_fn_crit_ref", base, with_ref_crit),
             ("add_fn_grant_ref", base, set_at(set_at(bumped, ("functions", "sql_new"), {"kind": "sql", "sql": "SELECT 1"}), ("grants", 0, "functions"), [*base["grants"][0]["functions"], "sql_new"])),
             ("add_fn_unrolechecked", unrole, {**unrole, "version": 2, "functions": {"new_prog": {"program": "/usr/bin/true"}}}),
@@ -249,6 +263,7 @@ class CheckOntologyPrTest(unittest.TestCase):
                 cls, ptrs = mod.change_class(b, h)
                 self.assertEqual(cls, "authority", f"{label} was {cls}")
                 self.assertTrue(ptrs, f"{label} had no pointers")
+        self.assertEqual(mod.changed_constructs(base, start_merge_int_bool), [("action_types", "start_merge")])
 
     def test_citation_required_for_each_added_or_changed_construct(self):
         for section in ("object_types", "link_types", "action_types", "functions", "interfaces"):
