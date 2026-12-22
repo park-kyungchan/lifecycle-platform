@@ -590,6 +590,14 @@ fn r4_the_pc_runs_the_call_when_it_answers_and_is_not_busy() {
     let tree = w.tree();
     let tree = tree.to_str().unwrap();
     let where_ = ["--", "sh", "-c", "echo \"in $PWD\""];
+    // No wait for a PC short of memory (R4): the unit tests of `check.rs` hold the wait.
+    let policy = |more: &str| {
+        w.policy(&format!(
+            r#"{{"hosts": {{"pc": {{"ssh": "tester@fake-pc", "work": "{}", "busy_load": 0.75, "slot_wait_seconds": 0{more}}}}}}}"#,
+            w.s("pc/work")
+        ));
+    };
+    policy("");
     let run = |reason: &str, place: &str| {
         let out = w.ap(&[&[d.as_str()][..], &where_].concat());
         assert_eq!(out.status.code(), Some(0), "{out:?}");
@@ -687,10 +695,7 @@ fn r4_the_pc_runs_the_call_when_it_answers_and_is_not_busy() {
     );
     fs::rename(w.p("pc/powershell.off"), w.p("pc/powershell.exe")).unwrap();
     // The policy's bound is the one taken.
-    w.policy(&format!(
-        r#"{{"hosts": {{"pc": {{"ssh": "tester@fake-pc", "work": "{}", "busy_load": 0.75, "min_available_mb": 4096}}}}}}"#,
-        w.s("pc/work")
-    ));
+    policy(r#", "min_available_mb": 4096"#);
     assert_eq!(
         run("check: on this host (pc_memory_low)", &d),
         ("local".into(), "pc_memory_low".into())
@@ -796,7 +801,7 @@ fn r1_the_option_here_runs_the_command_here_at_once_at_the_lowest_priority() {
     let mut c = w.command(&[&d, "--here", "--", "true"]);
     let e = error(&c.env("AP_DOOR", w.p("no-door")).output().unwrap());
     assert_eq!(
-        (e["error"]["code"].as_str(), e["error"]["field"].as_str()),
+        (e["code"].as_str(), e["field"].as_str()),
         (Some("invalid_input"), Some("here"))
     );
 }
@@ -3109,6 +3114,7 @@ fn r19_a_clean_engine_this_host_has_and_the_pc_lacks_keeps_the_call_here() {
 }
 
 // spec: specs/ap/check.md#R19
+// spec: specs/ap/check.md#R44
 #[test]
 fn r19_a_call_waits_for_a_pc_whose_engine_a_running_delivery_renews() {
     let w = World::new();
@@ -3260,7 +3266,6 @@ fn r36_a_cargo_command_runs_with_the_engine_of_its_tree() {
     for on_pc in [true, false] {
         let w = World::new();
         let d = w.dir();
-        let id_of = |w: &World| sh(&w.repo, "git rev-parse HEAD:engine").trim().to_owned();
         write(&w.repo.join("engine/Cargo.toml"), "[workspace]\n", 0o644);
         write(
             &w.repo.join("ci/engine.sh"),
@@ -3268,7 +3273,6 @@ fn r36_a_cargo_command_runs_with_the_engine_of_its_tree() {
             0o755,
         );
         w.commit("engine");
-        let id = id_of(&w);
         let other = "fedcba9876543210fedcba9876543210fedcba98";
         write(
             &w.p("pc/bin/ont"),
@@ -3280,24 +3284,21 @@ fn r36_a_cargo_command_runs_with_the_engine_of_its_tree() {
             &format!("ont 0.1.0 {other}\n"),
             0o644,
         );
-        if !on_pc {
-            // An engine this host has that the PC lacks: the call runs here as pc_engine_differs.
-            w.host_ont(&format!("bin/ont-{id}"), &w.root, &id, 0o755);
-        }
         let cargo = PIN_CARGO.replace("@W@", &w.s(""));
         write(&w.p("bin/cargo"), &cargo, 0o755);
         write(&w.p("pc/bin/cargo"), &cargo, 0o755);
         let place = if on_pc {
             "check: on pc (4 CPUs, load 0.10, 8192 MB available)"
         } else {
-            "check: on this host (pc_engine_differs)"
+            "check: on this host (here_asked)"
         };
         let top = if on_pc { w.tree() } else { w.repo.clone() };
         let top = top.to_str().unwrap().to_owned();
         let run = |what: &str, words: &[&str], caller_bin: Option<&str>| {
             let _ = fs::remove_file(w.p("engine-runs"));
             let _ = fs::remove_file(w.p("cargo-ran"));
-            let args = [&[d.as_str(), "--"][..], words].concat();
+            let placed: &[&str] = if on_pc { &["--"] } else { &["--here", "--"] };
+            let args = [&[d.as_str()][..], placed, words].concat();
             let mut c = w.command(&args);
             c.env_remove("ONT_BIN");
             if let Some(v) = caller_bin {
@@ -3789,6 +3790,7 @@ fn r27_an_owed_closing_of_another_form_is_no_door() {
 }
 
 // spec: specs/ap/check.md#R4
+// spec: specs/ap/check.md#R44
 // spec: specs/ap/check.md#R9
 // spec: specs/ap/check.md#R11
 // spec: specs/ap/check.md#R15

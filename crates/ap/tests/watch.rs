@@ -7210,7 +7210,8 @@ fn r30_r33_stopped_cloud_is_never_pc_down_or_drift_and_drift_runs_only_when_it_a
     let v = f.pass();
     assert_eq!(v["detectors"]["host"]["state"], "ok", "{v}");
     assert_eq!(drift_state(&v), "ok", "{v}");
-    assert_eq!(opened(&v), Vec::<String>::new(), "{v}");
+    // The calls that fell back to this host are the finding of R58, and no other.
+    assert_eq!(opened(&v), [k("host", "check fallback")], "{v}");
     assert!(
         !f.programs().iter().any(|(p, _)| p == "gcloud"),
         "watch must never invoke gcloud"
