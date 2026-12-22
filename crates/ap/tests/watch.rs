@@ -10882,3 +10882,258 @@ fn ok_pass_clears_vanished_member_keeps_unreachable_spoke_and_never_reopens() {
     assert_eq!(f.finding(&rpk)["state"], "closed");
     assert_eq!(f.finding(&rk)["state"], "closed");
 }
+
+// spec: specs/ap/watch.md#R10
+#[test]
+fn delivery_current_pass_keeps_omitted_install_only_failures() {
+    let mut f = F::quiet();
+    let t = f.now() - 600;
+
+    // Invocation 1: an install succeeds on the pair, but units (and other install-only members),
+    // etc/installer:etc, and a vanished member fail. The second ExecStart of the same invocation
+    // finds the pair current and omits install-only members (never emitting fake skipped lines).
+    let inv1 = "eeee0000000044448888aaaaaaaa0001";
+    let journal1 = [
+        j_start("ap-deliver.service", inv1, t, "u1"),
+        j_pass(
+            "ap-deliver.service",
+            inv1,
+            t + 20,
+            "u2",
+            json!([
+                {"member": "deliver", "member_result": "ok", "reason_code": "installed", "detail": ""},
+                {"member": "installer:ap", "member_result": "failed", "reason_code": "exit_1", "detail": ""},
+                {"member": "roles", "member_result": "failed", "reason_code": "roles_check_failed", "detail": ""},
+                {"member": "schema", "member_result": "failed", "reason_code": "schema_check_failed", "detail": ""},
+                {"member": "units", "member_result": "failed", "reason_code": "units_failed", "detail": "failed=1"},
+                {"member": "installer:etc", "member_result": "failed", "reason_code": "guard_failed", "detail": ""},
+                {"member": "etc", "member_result": "failed", "reason_code": "guard_failed", "detail": ""},
+                {"member": "archive_scripts:old", "member_result": "failed", "reason_code": "write_failed", "detail": ""}
+            ]),
+        ),
+        j_pass(
+            "ap-deliver.service",
+            inv1,
+            t + 30,
+            "u3",
+            json!([
+                {"member": "deliver", "member_result": "ok", "reason_code": "current", "detail": ""},
+                {"member": "pg_ddl", "member_result": "ok", "reason_code": "current", "detail": ""},
+                {"member": "installer:etc-check", "member_result": "ok", "reason_code": "ok", "detail": ""},
+                {"member": "etc", "member_result": "failed", "reason_code": "guard_failed", "detail": ""}
+            ]),
+        ),
+        j_finished("ap-deliver.service", inv1, t + 31, "u4"),
+    ]
+    .join("\n");
+    f.journalctl_out
+        .insert("ap-deliver.service".into(), ok(&journal1));
+    let v1 = f.pass();
+    let uk = k("delivery", "pass units units_failed");
+    let rk = k("delivery", "pass roles roles_check_failed");
+    let sk = k("delivery", "pass schema schema_check_failed");
+    let iak = k("delivery", "pass installer:ap exit_1");
+    let iek = k("delivery", "pass installer:etc guard_failed");
+    let ek = k("delivery", "pass etc guard_failed");
+    let ak = k("delivery", "pass archive_scripts:old write_failed");
+    let opened1: BTreeSet<String> = v1["opened"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        opened1,
+        BTreeSet::from([
+            uk.clone(),
+            rk.clone(),
+            sk.clone(),
+            iak.clone(),
+            iek.clone(),
+            ek.clone(),
+            ak.clone(),
+        ]),
+        "{v1}"
+    );
+
+    // Invocation 2 (10 minutes later): a separate clean `current` invocation omits units, roles,
+    // schema, installer:ap, installer:etc (etc-check exited 0 so installer:etc did not run), and
+    // archive_scripts:old. Install-only failures must stay open while etc, installer:etc, and the
+    // vanished archive_scripts:old member close.
+    let inv2 = "eeee0000000044448888aaaaaaaa0002";
+    let journal2 = [
+        j_start("ap-deliver.service", inv2, t + 120, "u5"),
+        j_pass(
+            "ap-deliver.service",
+            inv2,
+            t + 122,
+            "u6",
+            json!([
+                {"member": "deliver", "member_result": "ok", "reason_code": "current", "detail": ""},
+                {"member": "pg_ddl", "member_result": "ok", "reason_code": "current", "detail": ""},
+                {"member": "installer:etc-check", "member_result": "ok", "reason_code": "ok", "detail": ""},
+                {"member": "etc", "member_result": "ok", "reason_code": "same", "detail": ""},
+                {"member": "backup_script", "member_result": "ok", "reason_code": "same", "detail": ""},
+                {"member": "merges", "member_result": "ok", "reason_code": "ok", "detail": ""}
+            ]),
+        ),
+        j_finished("ap-deliver.service", inv2, t + 123, "u7"),
+    ]
+    .join("\n");
+    f.journalctl_out
+        .insert("ap-deliver.service".into(), ok(&journal2));
+    let v2 = f.pass_close2();
+    let closed2: BTreeSet<String> = v2["closed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        closed2,
+        BTreeSet::from([ek.clone(), iek.clone(), ak.clone()]),
+        "{v2}"
+    );
+    assert_eq!(f.finding(&uk)["state"], "open");
+    assert_eq!(f.finding(&rk)["state"], "open");
+    assert_eq!(f.finding(&sk)["state"], "open");
+    assert_eq!(f.finding(&iak)["state"], "open");
+
+    // Invocation 3: a clean `ddl_activated` invocation (also from == tip, no install step) also
+    // omits install-only members and must keep them open.
+    let inv3 = "eeee0000000044448888aaaaaaaa0003";
+    let journal3 = [
+        j_start("ap-deliver.service", inv3, t + 240, "u8"),
+        j_pass(
+            "ap-deliver.service",
+            inv3,
+            t + 242,
+            "u9",
+            json!([
+                {"member": "deliver", "member_result": "ok", "reason_code": "ddl_activated", "detail": ""},
+                {"member": "pg_ddl", "member_result": "ok", "reason_code": "activated", "detail": ""},
+                {"member": "installer:etc-check", "member_result": "ok", "reason_code": "ok", "detail": ""},
+                {"member": "etc", "member_result": "ok", "reason_code": "same", "detail": ""}
+            ]),
+        ),
+        j_finished("ap-deliver.service", inv3, t + 243, "u10"),
+    ]
+    .join("\n");
+    f.journalctl_out
+        .insert("ap-deliver.service".into(), ok(&journal3));
+    let _ = f.pass();
+    let v3 = f.pass();
+    assert_eq!(v3["closed"], json!([]), "{v3}");
+    assert_eq!(f.finding(&uk)["state"], "open");
+    assert_eq!(f.finding(&rk)["state"], "open");
+    assert_eq!(f.finding(&sk)["state"], "open");
+    assert_eq!(f.finding(&iak)["state"], "open");
+
+    // Invocation 4: a later install runs those steps and reports them ok (followed by the second
+    // ExecStart reporting current and omitting them). All four close and never reopen.
+    let inv4 = "eeee0000000044448888aaaaaaaa0004";
+    let journal4 = [
+        j_start("ap-deliver.service", inv4, t + 360, "u11"),
+        j_pass(
+            "ap-deliver.service",
+            inv4,
+            t + 370,
+            "u12",
+            json!([
+                {"member": "deliver", "member_result": "ok", "reason_code": "installed", "detail": ""},
+                {"member": "installer:ap", "member_result": "ok", "reason_code": "ok", "detail": ""},
+                {"member": "roles", "member_result": "ok", "reason_code": "same", "detail": ""},
+                {"member": "schema", "member_result": "ok", "reason_code": "migrated", "detail": ""},
+                {"member": "units", "member_result": "ok", "reason_code": "ok", "detail": ""},
+                {"member": "installer:etc-check", "member_result": "ok", "reason_code": "ok", "detail": ""},
+                {"member": "etc", "member_result": "ok", "reason_code": "same", "detail": ""}
+            ]),
+        ),
+        j_pass(
+            "ap-deliver.service",
+            inv4,
+            t + 375,
+            "u13",
+            json!([
+                {"member": "deliver", "member_result": "ok", "reason_code": "current", "detail": ""},
+                {"member": "pg_ddl", "member_result": "ok", "reason_code": "current", "detail": ""},
+                {"member": "installer:etc-check", "member_result": "ok", "reason_code": "ok", "detail": ""},
+                {"member": "etc", "member_result": "ok", "reason_code": "same", "detail": ""}
+            ]),
+        ),
+        j_finished("ap-deliver.service", inv4, t + 376, "u14"),
+    ]
+    .join("\n");
+    f.journalctl_out
+        .insert("ap-deliver.service".into(), ok(&journal4));
+    let v4 = f.pass_close2();
+    let closed4: BTreeSet<String> = v4["closed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        closed4,
+        BTreeSet::from([uk.clone(), rk.clone(), sk.clone(), iak.clone()]),
+        "{v4}"
+    );
+    f.journalctl_out.insert("ap-deliver.service".into(), ok(""));
+    let v5 = f.pass();
+    assert_eq!(v5["reopened"], json!([]), "{v5}");
+    assert!(f.state()["delivery"].get("pass_active").is_none());
+
+    // Rollback pass with `etc` skipped must not clear remembered `installer:etc` failures either.
+    let inv5 = "eeee0000000044448888aaaaaaaa0005";
+    let journal5 = [
+        j_start("ap-deliver.service", inv5, t + 420, "u15"),
+        j_pass(
+            "ap-deliver.service",
+            inv5,
+            t + 422,
+            "u16",
+            json!([
+                {"member": "deliver", "member_result": "ok", "reason_code": "current", "detail": ""},
+                {"member": "installer:etc", "member_result": "failed", "reason_code": "guard_failed", "detail": ""},
+                {"member": "etc", "member_result": "failed", "reason_code": "guard_failed", "detail": ""}
+            ]),
+        ),
+        j_finished("ap-deliver.service", inv5, t + 423, "u17"),
+    ]
+    .join("\n");
+    f.journalctl_out
+        .insert("ap-deliver.service".into(), ok(&journal5));
+    let v6 = f.pass();
+    let reopened6: BTreeSet<String> = v6["reopened"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(reopened6, BTreeSet::from([ek.clone(), iek.clone()]), "{v6}");
+
+    let inv6 = "eeee0000000044448888aaaaaaaa0006";
+    let journal6 = [
+        j_start("ap-deliver.service", inv6, t + 480, "u18"),
+        j_pass(
+            "ap-deliver.service",
+            inv6,
+            t + 482,
+            "u19",
+            json!([
+                {"member": "deliver", "member_result": "ok", "reason_code": "installed", "detail": ""},
+                {"member": "units", "member_result": "ok", "reason_code": "ok", "detail": ""},
+                {"member": "etc", "member_result": "skipped", "reason_code": "rollback", "detail": ""}
+            ]),
+        ),
+        j_finished("ap-deliver.service", inv6, t + 483, "u20"),
+    ]
+    .join("\n");
+    f.journalctl_out
+        .insert("ap-deliver.service".into(), ok(&journal6));
+    let _ = f.pass();
+    let v7 = f.pass();
+    assert_eq!(v7["closed"], json!([]), "{v7}");
+    assert_eq!(f.finding(&ek)["state"], "open");
+    assert_eq!(f.finding(&iek)["state"], "open");
+}

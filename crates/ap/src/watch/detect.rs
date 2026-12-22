@@ -1668,17 +1668,28 @@ fn update_pass_active(
         has_busy |= res != "ok" && (reason == "busy" || reason.ends_with("_busy"));
         if matches!(res, "skipped" | "expected_offline") || spoke_unreachable {
             keep_prefixes.push(format!("pass {name} "));
+            if service == "ap-deliver.service" && name == "etc" && res == "skipped" {
+                keep_prefixes.push("pass installer:etc ".into());
+                keep_prefixes.push("pass installer:etc-check ".into());
+            }
         }
     }
     if !is_unit_only && has_ok && !has_failed && !has_busy {
         // A clean non-busy AP_PASS pass is the source of truth: clear remembered failures of this
-        // service except members skipped/expected_offline, spokes unreachable in this pass, and
-        // absent intermittent delivery spokes (`spoke:pc_stage`, `spoke:cloud`).
+        // service except members skipped/expected_offline, spokes unreachable in this pass, and for
+        // delivery: absent intermittent spokes (`spoke:pc_stage`, `spoke:cloud`) and absent
+        // install-only members (`units`, `roles`, `schema`, and non-`etc` `installer:*`).
         active.retain(|k, _| {
             keep_prefixes.iter().any(|p| k.starts_with(p))
                 || (service == "ap-deliver.service"
                     && (k.starts_with("pass spoke:pc_stage ")
-                        || k.starts_with("pass spoke:cloud ")))
+                        || k.starts_with("pass spoke:cloud ")
+                        || k.starts_with("pass units ")
+                        || k.starts_with("pass roles ")
+                        || k.starts_with("pass schema ")
+                        || (k.starts_with("pass installer:")
+                            && !k.starts_with("pass installer:etc ")
+                            && !k.starts_with("pass installer:etc-check "))))
         });
     }
 }
